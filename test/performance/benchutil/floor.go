@@ -127,6 +127,67 @@ type TolerantLoop struct {
 	// Calls holds the names of the plain (unqualified) functions it calls,
 	// so a harness can check a classification such as tolerable as well.
 	Calls map[string]bool
+	// Recorded reports whether every statement list (a block, or the body of
+	// a case or select clause) that directly holds a counter statement
+	// ("errored++" or "errCount.Add(...)") also directly holds a call of a
+	// method named RecordError, so each counted failure reaches the result's
+	// recorder. A counter anywhere else, such as in a condition or an assignment,
+	// makes Recorded false. The scan does not check order, early exits between
+	// the two, or how many counters share one RecordError.
+	Recorded bool
+}
+
+// isCounterStmt reports whether st counts a failed operation: "errored++" or
+// a call of errCount.Add.
+func isCounterStmt(st ast.Stmt) bool {
+	switch x := st.(type) {
+	case *ast.IncDecStmt:
+		id, ok := x.X.(*ast.Ident)
+		return ok && id.Name == "errored" && x.Tok == token.INC
+	case *ast.ExprStmt:
+		call, ok := x.X.(*ast.CallExpr)
+		if !ok {
+			return false
+		}
+		f, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok {
+			return false
+		}
+		id, ok := f.X.(*ast.Ident)
+		return ok && id.Name == "errCount" && f.Sel.Name == "Add"
+	}
+	return false
+}
+
+// isRecordStmt reports whether st is a call of a method named RecordError.
+func isRecordStmt(st ast.Stmt) bool {
+	es, ok := st.(*ast.ExprStmt)
+	if !ok {
+		return false
+	}
+	call, ok := es.X.(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	f, ok := call.Fun.(*ast.SelectorExpr)
+	return ok && f.Sel.Name == "RecordError"
+}
+
+// recordedCounts returns the number of counter statements that are direct
+// members of list, or 0 when list holds no RecordError call.
+func recordedCounts(list []ast.Stmt) int {
+	var counts int
+	var records bool
+	for _, st := range list {
+		if isCounterStmt(st) {
+			counts++
+		}
+		records = records || isRecordStmt(st)
+	}
+	if !records {
+		return 0
+	}
+	return counts
 }
 
 // TolerantLoops parses a harness source file and returns every function that
@@ -147,19 +208,25 @@ func TolerantLoops(path string) ([]TolerantLoop, error) {
 			continue
 		}
 		loop := TolerantLoop{Func: fn.Name.Name, Calls: make(map[string]bool)}
-		var counts bool
+		var counted, recorded int
 		ast.Inspect(fn.Body, func(n ast.Node) bool {
 			switch x := n.(type) {
+			case *ast.BlockStmt:
+				recorded += recordedCounts(x.List)
+			case *ast.CaseClause:
+				recorded += recordedCounts(x.Body)
+			case *ast.CommClause:
+				recorded += recordedCounts(x.Body)
 			case *ast.IncDecStmt:
 				if id, ok := x.X.(*ast.Ident); ok && id.Name == "errored" && x.Tok == token.INC {
-					counts = true
+					counted++
 				}
 			case *ast.CallExpr:
 				switch f := x.Fun.(type) {
 				case *ast.SelectorExpr:
 					if id, ok := f.X.(*ast.Ident); ok {
 						if id.Name == "errCount" && f.Sel.Name == "Add" {
-							counts = true
+							counted++
 						}
 						if id.Name == "benchutil" && f.Sel.Name == "RequireFloor" {
 							loop.Floored = true
@@ -171,7 +238,8 @@ func TolerantLoops(path string) ([]TolerantLoop, error) {
 			}
 			return true
 		})
-		if counts {
+		if counted > 0 {
+			loop.Recorded = recorded == counted
 			loops = append(loops, loop)
 		}
 	}

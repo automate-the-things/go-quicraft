@@ -314,8 +314,9 @@ func TestReleaseGates_FuzzEveryPackage(t *testing.T) {
 }
 
 // suiteCommand returns the one command of a crash-suite step's run script,
-// or ok false. Continued lines are joined first; the script must then be
-// exactly one non-blank line, with no "&&", ";", "|" or "#" in it. A suite
+// or ok false. Continued lines are joined first, with nothing between
+// them, as the shell does; the script must then be exactly one non-blank
+// line, with no "&&", ";", "|" or "#" in it. A suite
 // step is found only when that one command is the suite's command, so a
 // commented-out, printed (echo, over one line or several), heredoc-quoted,
 // short-circuited, chained or conditional command does not count, and nor
@@ -323,7 +324,7 @@ func TestReleaseGates_FuzzEveryPackage(t *testing.T) {
 // script holds nothing but the command.
 func suiteCommand(run string) (cmd string, ok bool) {
 	var lines []string
-	for _, l := range strings.Split(strings.ReplaceAll(run, "\\\n", " "), "\n") {
+	for _, l := range strings.Split(strings.ReplaceAll(run, "\\\n", ""), "\n") {
 		if strings.TrimSpace(l) != "" {
 			lines = append(lines, strings.TrimSpace(l))
 		}
@@ -629,6 +630,8 @@ func TestReleaseGates_CrashSuiteCommands(t *testing.T) {
 			{"as release.yml has it", suite.cmd, true},
 			{"indented between blank lines", "\n  " + suite.cmd + "\n\n", true},
 			{"continued over two lines", replace(suite.name+" continued over two lines", suite.cmd, suite.split, " \\\n  "+strings.TrimPrefix(suite.split, " ")), true},
+			{"continued inside a word", replace(suite.name+" continued inside a word", suite.cmd, "make ", "ma\\\nke "), true},
+			{"two words joined by a continuation", replace(suite.name+" two words joined by a continuation", suite.cmd, suite.split, "\\\n"+strings.TrimPrefix(suite.split, " ")), false},
 			{"after set -euo pipefail", "set -euo pipefail\n" + suite.cmd + "\n", false},
 			{"after a one-line if", "if [ -n \"$CI\" ]; then echo ci; fi\n" + suite.cmd, false},
 			{"comment", "# " + suite.cmd, false},

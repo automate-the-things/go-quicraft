@@ -150,6 +150,7 @@ func TestImageTags_FollowTheContentTheyHash(t *testing.T) {
 		{name: "changed tool pins", change: add(toolPinFile, "# more\n"), integration: true, toolchain: true},
 		{name: "changed go.mod", change: add("go.mod", "// more\n"), integration: true, toolchain: true},
 		{name: "changed go.sum", change: add("go.sum", "example.com/m v1.0.0 h1:x\n"), integration: true, toolchain: true},
+		{name: "given GO_IMAGE", vars: []string{"GO_IMAGE=example.com/go:other"}, integration: true},
 		{name: "changed gotestsum go.mod", change: add(gotestsumModFile, "// more\n"), integration: true, toolchain: true},
 		{name: "changed gotestsum go.sum", change: add(gotestsumSumFile, "example.com/m v1.0.0 h1:x\n"), integration: true, toolchain: true},
 		{name: "given APK_INDEX_SUM", vars: []string{"APK_INDEX_SUM=abc"}, integration: true},
