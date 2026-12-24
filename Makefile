@@ -1569,7 +1569,7 @@ lint: check-lint-toolchain
 	exit $$rc
 
 # The repository's own gates: actionlint over the workflows and the API check
-# against the last release tag. CI runs this in the Lint Gates job beside the
+# against the last release or candidate tag. CI runs this in the Lint Gates job beside the
 # image job's make lint (ci-template v1.27), so each gate runs once. Both are
 # attempted even after a failure, as in lint.
 .PHONY: lint-gates
@@ -1580,7 +1580,7 @@ lint-gates:
 	exit $$rc
 
 # Compares the exported API of every public package (root module and
-# contrib/dragonboat) with the last release tag, using apidiff pinned by the
+# contrib/dragonboat) with the last release or candidate tag, using apidiff pinned by the
 # root go.mod's tool directive. Before v1.0.0 incompatible changes are
 # printed and pass; from v1.0.0 one fails unless VERSION is a new major. See
 # scripts/api-check.sh and docs/compatibility/engineering.md.
@@ -2394,19 +2394,20 @@ test "$$local_main" = "$$remote_main" || { echo "ERROR: the local main $$local_m
 # tree and release-main-check. It records the checked main commit in the git
 # directory (quicraft-release-validated), and release-wire-gate runs its
 # scripts only from a worktree of that recorded commit. A failed check leaves
-# no record, and the record of an earlier run is cleared before any check, so
-# it never outlives the run that wrote it. A git status that fails refuses: a
-# state that cannot be read is not a clean tree. release-body still makes
+# no record, and the record of an earlier run is removed as the first step,
+# before release-entry-checks, so no later run reads it. A git status that
+# fails refuses: a state that cannot be read is not a clean tree. release-body still makes
 # every check itself afterwards, because time passes while the gates run, and
 # in release and release-candidate (REL_ONE_COMMIT) it writes nothing unless
 # main is still the recorded commit: every gate and the release parent use
 # one checked commit. release-alpha runs no gate and no preflight, and reads
 # no record.
 define release-preflight
+@validated_file="$$(git rev-parse --git-path quicraft-release-validated)" && rm -f "$$validated_file" || { echo "ERROR: could not clear the record of the checked main commit. Nothing has been written."; exit 1; }
 $(release-entry-checks)
 @st="$$(git status --porcelain)" || { echo 'ERROR: could not read the working tree state: git status failed. A state that cannot be read is not a clean tree, so the release gates do not run. Nothing has been written.'; exit 1; }; \
 test -z "$$st" || { echo 'ERROR: working tree not clean. The release gates run scripts of the commit being released, so they run only on a clean main that the release remote holds. Nothing has been written.'; exit 1; }
-@validated_file="$$(git rev-parse --git-path quicraft-release-validated)" && rm -f "$$validated_file" || { echo "ERROR: could not clear the record of the checked main commit. Nothing has been written."; exit 1; }; \
+@validated_file="$$(git rev-parse --git-path quicraft-release-validated)" || { echo "ERROR: could not locate the record of the checked main commit. Nothing has been written."; exit 1; }; \
 $(release-main-check); \
 printf '%s\n' "$$local_main" > "$$validated_file" || { echo "ERROR: could not record the checked main commit. Nothing has been written."; exit 1; }
 endef
@@ -2598,6 +2599,7 @@ release-alpha: export override REL_TARGET  := release-alpha
 release-alpha: export override REL_FORM    := vX.Y.Z-alpha
 release-alpha: export override REL_PATTERN := ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-alpha$$
 release-alpha: export override REL_ONE_COMMIT :=
+release-alpha: export override REL_UPGRADE_GATE :=
 release-alpha:
 	$(release-body)
 
@@ -2652,6 +2654,7 @@ release: export override REL_TARGET  := release
 release: export override REL_FORM    := vX.Y.Z
 release: export override REL_PATTERN := ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$$
 release: export override REL_ONE_COMMIT := 1
+release: export override REL_UPGRADE_GATE :=
 release:
 	$(release-preflight)
 	$(release-wire-gate)

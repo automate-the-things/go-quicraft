@@ -123,6 +123,35 @@ func TestStartTermFloor_KeepsAStoredTermAboveTheSnapshot(t *testing.T) {
 	}
 }
 
+// TestStartTermFloor_ComparesWithTheSnapshotRecordedNow pins which snapshot
+// the start compares the stored term with: the one the log store records now.
+// A replica that recorded a snapshot at index 40 term 9 and then one at index
+// 60 term 3 holds stored term 3, which is not below the term of the snapshot
+// it records now, so the start leaves it at 3.
+func TestStartTermFloor_ComparesWithTheSnapshotRecordedNow(t *testing.T) {
+	cfg := testHostConfig(t)
+	h, db, closeHost := openImportTermWALHost(t, cfg)
+	for _, ss := range []logdb.Snapshot{{Index: 40, Term: 9}, {Index: 60, Term: 3}} {
+		if err := db.SaveSnapshot(startTermFloorShard, 1, ss); err != nil {
+			t.Fatalf("SaveSnapshot %+v: %v", ss, err)
+		}
+	}
+	want := logdb.State{Term: 3, Commit: 60}
+	if err := db.SaveState([]logdb.Update{{ShardID: startTermFloorShard, ReplicaID: 1, State: want}}); err != nil {
+		t.Fatalf("SaveState: %v", err)
+	}
+	// Any write the start makes fails, so a raise would fail the recovery.
+	db.arm(1)
+	if _, err := h.recoverLogReader(logdb.NewLogReader(startTermFloorShard, 1, h.logdb), startTermFloorShard, 1); err != nil {
+		t.Fatalf("recoverLogReader wrote to a store whose term is not below its snapshot's: %v", err)
+	}
+	closeHost()
+	_, db2, _ := openImportTermWALHost(t, cfg)
+	if got := importTermReadState(t, db2, startTermFloorShard); !reflect.DeepEqual(got, want) {
+		t.Fatalf("stored state after a reopen = %+v, want %+v unchanged", got, want)
+	}
+}
+
 // TestStartTermFloor_FailedWriteFailsTheStart: when the term write fails, the
 // start returns the error.
 func TestStartTermFloor_FailedWriteFailsTheStart(t *testing.T) {
