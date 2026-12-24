@@ -223,6 +223,7 @@ func (mb *MessageBatch) Reset() {
 	mb.BinVer = 0
 	mb.DeploymentID = 0
 	mb.SourceEpoch = 0
+	mb.MaxBinVer = 0
 	mb.SourceAddress = ""
 	for i := range mb.Requests {
 		mb.Requests[i].Reset()
