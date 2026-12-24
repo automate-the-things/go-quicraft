@@ -49,20 +49,21 @@ func waitUntil(timeout time.Duration, cond func() bool) bool {
 // TestSweepPendingReads_ExpiresUnconfirmedAliasGroup is a regression
 // test. Coalesced ReadIndex alias keys are reachable ONLY through the batch
 // key's pendingRead: OnReadyToRead looks up the batch key and walks
-// pr.aliases. When the sweeper expires the batch key while the group is
-// unconfirmed, deadline-less aliases would otherwise hang forever and their
-// RequestStates would never return to the pool.
+// pr.aliases. When the sweeper expires the batch key and no alias waits
+// beyond it, the whole unconfirmed group expires and every RequestState
+// returns to the pool.
 func TestSweepPendingReads_ExpiresUnconfirmedAliasGroup(t *testing.T) {
 	h := newTestHost(t)
 	addTestNodeState(h, 1, 1)
 	ns := testLoadNode(h, 1)
 	pool := NewRequestStatePool()
 
-	// Batch key with a passed deadline; two deadline-less aliases.
+	// Batch key and both aliases with passed deadlines: nothing waits on
+	// the batch any more, so the whole group expires and the map empties.
 	deadline := time.Now().Add(-1 * time.Second)
 	batchRS := newRequestState(pool, 100, deadline, true)
-	alias1RS := newRequestState(pool, 101, time.Time{}, true)
-	alias2RS := newRequestState(pool, 102, time.Time{}, true)
+	alias1RS := newRequestState(pool, 101, deadline, true)
+	alias2RS := newRequestState(pool, 102, deadline, true)
 	batchRS.acquireRef()
 	alias1RS.acquireRef()
 	alias2RS.acquireRef()
@@ -85,11 +86,158 @@ func TestSweepPendingReads_ExpiresUnconfirmedAliasGroup(t *testing.T) {
 				t.Errorf("read %d result.Err = %v, want ErrTimeout", i, result.Err)
 			}
 		default:
-			t.Fatalf("read %d was not completed — orphaned alias would hang forever", i)
+			t.Fatalf("read %d was not completed", i)
 		}
 		rs.Release()
 	}
 
+	ns.pendingReadsMu.Lock()
+	remaining := len(ns.pendingReads)
+	ns.pendingReadsMu.Unlock()
+	if remaining != 0 {
+		t.Errorf("pendingReads has %d entries, want 0", remaining)
+	}
+	if got := h.pendingOps.Load(); got != 0 {
+		t.Errorf("pendingOps = %d, want 0", got)
+	}
+}
+
+// TestSweepPendingReads_LaterAliasSurvivesBatchKeyExpiry: when the first
+// read of a batch expires, its caller gets ErrTimeout but its entry stays as
+// the key the batch's confirmation arrives under while an unconfirmed alias
+// with a later or no deadline waits. The confirmation then completes those
+// aliases, and the kept entry goes with them.
+func TestSweepPendingReads_LaterAliasSurvivesBatchKeyExpiry(t *testing.T) {
+	h := newTestHost(t)
+	addTestNodeState(h, 1, 1)
+	ns := testLoadNode(h, 1)
+	ns.lastApplied.Store(10)
+	pool := NewRequestStatePool()
+
+	batchRS := newRequestState(pool, 110, time.Now().Add(-time.Second), true)
+	laterRS := newRequestState(pool, 111, time.Now().Add(time.Hour), true)
+	noDeadlineRS := newRequestState(pool, 112, time.Time{}, true)
+	for _, rs := range []*RequestState{batchRS, laterRS, noDeadlineRS} {
+		rs.acquireRef()
+		h.addPendingOp()
+	}
+	ns.pendingReadsMu.Lock()
+	ns.pendingReads[110] = &pendingRead{rs: batchRS, aliases: []uint64{111, 112}}
+	ns.pendingReads[111] = &pendingRead{rs: laterRS}
+	ns.pendingReads[112] = &pendingRead{rs: noDeadlineRS}
+	ns.pendingReadsMu.Unlock()
+
+	h.sweepExpiredPending()
+	h.sweepExpiredPending()
+
+	select {
+	case result := <-batchRS.ResultC():
+		if !errors.Is(result.Err, ErrTimeout) {
+			t.Fatalf("expired batch read: err = %v, want ErrTimeout", result.Err)
+		}
+	default:
+		t.Fatal("expired batch read was not completed")
+	}
+	for i, rs := range []*RequestState{laterRS, noDeadlineRS} {
+		select {
+		case result := <-rs.ResultC():
+			t.Fatalf("alias %d ended with the batch key's expiry: %v", i, result.Err)
+		default:
+		}
+	}
+	ns.pendingReadsMu.Lock()
+	pr, kept := ns.pendingReads[110]
+	ns.pendingReadsMu.Unlock()
+	if !kept || !pr.expired {
+		t.Fatal("expired batch key must stay, marked expired, while its aliases wait")
+	}
+
+	cb := &hostEngineCallback{h: h}
+	cb.OnReadyToRead(1, []proto.ReadyToRead{{Key: 110, Index: 5}})
+
+	for i, rs := range []*RequestState{laterRS, noDeadlineRS} {
+		select {
+		case result := <-rs.ResultC():
+			if result.Err != nil || result.Value != 5 {
+				t.Errorf("alias %d: result = %+v, want read index 5 and no error", i, result)
+			}
+		default:
+			t.Fatalf("alias %d was not completed by the batch's confirmation", i)
+		}
+	}
+	for _, rs := range []*RequestState{batchRS, laterRS, noDeadlineRS} {
+		rs.Release()
+	}
+	ns.pendingReadsMu.Lock()
+	remaining := len(ns.pendingReads)
+	ns.pendingReadsMu.Unlock()
+	if remaining != 0 {
+		t.Errorf("pendingReads has %d entries, want 0", remaining)
+	}
+	if got := h.pendingOps.Load(); got != 0 {
+		t.Errorf("pendingOps = %d, want 0", got)
+	}
+}
+
+// TestSweepPendingReads_KeptBatchKeyEndsDeadlineLessAlias: a deadline-less
+// alias kept waiting behind an expired batch key still ends when nothing can
+// answer it: a failure of the batch reaches it through the kept entry, and a
+// kept entry whose aliases are all gone is removed by the next sweep.
+func TestSweepPendingReads_KeptBatchKeyEndsDeadlineLessAlias(t *testing.T) {
+	h := newTestHost(t)
+	addTestNodeState(h, 1, 1)
+	ns := testLoadNode(h, 1)
+	pool := NewRequestStatePool()
+
+	batchRS := newRequestState(pool, 120, time.Now().Add(-time.Second), true)
+	aliasRS := newRequestState(pool, 121, time.Time{}, true)
+	soonRS := newRequestState(pool, 122, time.Now().Add(time.Hour), true)
+	for _, rs := range []*RequestState{batchRS, aliasRS, soonRS} {
+		rs.acquireRef()
+		h.addPendingOp()
+	}
+	ns.pendingReadsMu.Lock()
+	ns.pendingReads[120] = &pendingRead{rs: batchRS, aliases: []uint64{121, 122}}
+	ns.pendingReads[121] = &pendingRead{rs: aliasRS}
+	ns.pendingReads[122] = &pendingRead{rs: soonRS}
+	ns.pendingReadsMu.Unlock()
+	h.sweepExpiredPending()
+
+	cb := &hostEngineCallback{h: h}
+	cb.OnReadIndexFailed(1, []uint64{120}, ErrReadIndexNotReady)
+	for i, rs := range []*RequestState{aliasRS, soonRS} {
+		select {
+		case result := <-rs.ResultC():
+			if result.Err == nil {
+				t.Errorf("alias %d: want the batch's failure, got success", i)
+			}
+		default:
+			t.Fatalf("alias %d was not failed through the kept batch key", i)
+		}
+	}
+
+	// A kept entry whose aliases ended on their own is removed by a sweep.
+	batch2RS := newRequestState(pool, 130, time.Now().Add(-time.Second), true)
+	alias2RS := newRequestState(pool, 131, time.Time{}, true)
+	for _, rs := range []*RequestState{batch2RS, alias2RS} {
+		rs.acquireRef()
+		h.addPendingOp()
+	}
+	ns.pendingReadsMu.Lock()
+	ns.pendingReads[130] = &pendingRead{rs: batch2RS, aliases: []uint64{131}}
+	ns.pendingReads[131] = &pendingRead{rs: alias2RS}
+	ns.pendingReadsMu.Unlock()
+	h.sweepExpiredPending()
+	ns.pendingReadsMu.Lock()
+	delete(ns.pendingReads, 131)
+	ns.pendingReadsMu.Unlock()
+	alias2RS.releaseRef()
+	h.completePendingOp()
+	h.sweepExpiredPending()
+
+	for _, rs := range []*RequestState{batchRS, aliasRS, soonRS, batch2RS, alias2RS} {
+		rs.Release()
+	}
 	ns.pendingReadsMu.Lock()
 	remaining := len(ns.pendingReads)
 	ns.pendingReadsMu.Unlock()
@@ -161,36 +309,64 @@ func TestSweepPendingReads_KeepsConfirmedAliases(t *testing.T) {
 	aliasRS.Release()
 }
 
-// TestOnReadIndexBatched_BatchKeyAlreadyRemovedFailsAliases covers the
+// TestOnReadIndexBatched_BatchKeyAlreadyRemovedPromotesAlias covers the
 // edge where the batch key was swept BEFORE the aliases could attach to it:
-// the raft confirmation arrives keyed by the batch key, so aliases
-// registered against a removed batch entry are unreachable from birth and
-// must be failed rather than left to hang.
-func TestOnReadIndexBatched_BatchKeyAlreadyRemovedFailsAliases(t *testing.T) {
+// the raft confirmation arrives keyed by the batch key, so the first alias
+// still pending takes its place and the batch's confirmation completes every
+// alias, instead of failing reads whose own deadlines have not passed.
+func TestOnReadIndexBatched_BatchKeyAlreadyRemovedPromotesAlias(t *testing.T) {
 	h := newTestHost(t)
 	addTestNodeState(h, 1, 1)
 	ns := testLoadNode(h, 1)
+	ns.lastApplied.Store(10)
 	pool := NewRequestStatePool()
 
 	aliasRS := newRequestState(pool, 301, time.Time{}, true)
-	aliasRS.acquireRef()
+	alias2RS := newRequestState(pool, 302, time.Now().Add(time.Hour), true)
+	for _, rs := range []*RequestState{aliasRS, alias2RS} {
+		rs.acquireRef()
+		h.addPendingOp()
+	}
 	ns.pendingReadsMu.Lock()
 	ns.pendingReads[301] = &pendingRead{rs: aliasRS} // batch key 300 absent
+	ns.pendingReads[302] = &pendingRead{rs: alias2RS}
 	ns.pendingReadsMu.Unlock()
-	h.addPendingOp()
 
 	cb := &hostEngineCallback{h: h}
-	cb.OnReadIndexBatched(1, 300, []uint64{301})
+	cb.OnReadIndexBatched(1, 300, []uint64{301, 302})
 
-	select {
-	case result := <-aliasRS.ResultC():
-		if !errors.Is(result.Err, ErrTimeout) {
-			t.Errorf("alias result.Err = %v, want ErrTimeout", result.Err)
+	for i, rs := range []*RequestState{aliasRS, alias2RS} {
+		select {
+		case result := <-rs.ResultC():
+			t.Fatalf("alias %d ended before the batch was answered: %v", i, result.Err)
+		default:
 		}
-	default:
-		t.Fatal("alias attached to a removed batch key was not failed — deadline-less caller would hang")
 	}
-	aliasRS.Release()
+	ns.pendingReadsMu.Lock()
+	_, underBatch := ns.pendingReads[300]
+	ns.pendingReadsMu.Unlock()
+	if !underBatch {
+		t.Fatal("no entry under the batch key: the confirmation could reach no alias")
+	}
+
+	cb.OnReadyToRead(1, []proto.ReadyToRead{{Key: 300, Index: 4}})
+	for i, rs := range []*RequestState{aliasRS, alias2RS} {
+		select {
+		case result := <-rs.ResultC():
+			if result.Err != nil || result.Value != 4 {
+				t.Errorf("alias %d: result = %+v, want read index 4", i, result)
+			}
+		default:
+			t.Fatalf("alias %d was not completed by the batch's confirmation", i)
+		}
+		rs.Release()
+	}
+	ns.pendingReadsMu.Lock()
+	remaining := len(ns.pendingReads)
+	ns.pendingReadsMu.Unlock()
+	if remaining != 0 {
+		t.Errorf("pendingReads has %d entries, want 0", remaining)
+	}
 	if got := h.pendingOps.Load(); got != 0 {
 		t.Errorf("pendingOps = %d, want 0", got)
 	}
