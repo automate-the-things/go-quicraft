@@ -630,16 +630,21 @@ func TestLogMemory_RestartAboveLimitRefusesUntilSnapshot(t *testing.T) {
 			lmGuard, lmLogMemory(c, 0, shardID), uint64(limit))
 	}
 
+	t.Logf("SaveSnapshot entered; the host holds %d log bytes", lmLogMemory(c, 0, shardID))
+
 	guard := time.NewTimer(lmGuard)
 	defer guard.Stop()
-	for {
+	for attempt := 1; ; attempt++ {
 		err := lmPropose(h, shardID, lmCmd(writes))
 		if errors.Is(err, quicraft.ErrSystemBusy) {
+			t.Logf("refused with ErrSystemBusy at attempt %d holding %d log bytes", attempt, lmLogMemory(c, 0, shardID))
 			break
 		}
-		if err == nil {
-			t.Fatalf("a proposal was accepted while the restarted host holds %d log bytes over its %d byte limit",
-				lmLogMemory(c, 0, shardID), uint64(limit))
+		if err == nil || errors.Is(err, quicraft.ErrTimeout) {
+			// A timeout is a proposal the host admitted: only its result is
+			// unknown, because apply waits behind the held save.
+			t.Fatalf("a proposal was admitted (%v) while the restarted host holds %d log bytes over its %d byte limit",
+				err, lmLogMemory(c, 0, shardID), uint64(limit))
 		}
 		lmWaitTick(t, guard.C, fmt.Sprintf("restarted host neither refuses nor accepts (last error %v)", err))
 	}
