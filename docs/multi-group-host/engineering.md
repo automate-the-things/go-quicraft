@@ -969,6 +969,7 @@ Client
   v
 Step worker (tick or work notification)
   | drain queues -> peer.Handle(...)
+  | commitC full: send free-order messages only, skip this shard this pass
   | peer.GetUpdate() -> Update:
   |   EntriesToSave, CommittedEntries, Messages, State, ReadyToRead
   | send free-order messages (pipelined with persist); InstallSnapshot goes
@@ -990,6 +991,21 @@ Apply dispatcher -> per-shard goroutine (ordered per shard)
   | lastApplied.Store(last); commitPending.Store(false); notify step worker
   | automatic snapshot when SnapshotEntries or SnapshotLogBytes is reached
 ```
+
+Who may call a shard's `Peer` follows `commitPending`. While no commit is
+pending (the flag is clear), the step worker owns the `Peer` alone and calls it
+without a lock, except for `Tick`, which always takes `raftMu`. While a commit
+is pending, the step and commit workers share it, and every call holds the
+per-shard `raftMu`; the step worker extracts no further `Update` until the
+commit or apply worker that finishes the cycle clears the flag.
+
+A full `commitC` (in memory mode, a full `applyC`) does not block the step
+worker. Before `GetUpdate`, the worker checks the channel; when it is full it
+sends that shard's free-order messages (`Peer.DrainFreeOrderMessages`:
+heartbeats, `Replicate`, `Ping`, `Quiesce` and pre-vote traffic) so the shard's
+followers and leader keep hearing from it, extracts no `Update`, and moves on to
+the next shard. Ordered messages wait for the next cycle. The blocking send
+with the `stopC` escape is reached only once the check has passed.
 
 ## Error handling and shard failure
 
@@ -1145,7 +1161,7 @@ Propose
   -> per-shard limiter         *BusyError
   -> proposalQ (256 entries)   full: ErrDropped
   -> step worker
-  -> commitC (CommitCBufferSize)  full: step worker blocks
+  -> commitC (CommitCBufferSize)  full: step worker skips the shard, sends free-order messages
   -> LogDB.SaveState           fsync latency bounds throughput
   -> applyC                    full: commit worker blocks
   -> StateMachine.Update

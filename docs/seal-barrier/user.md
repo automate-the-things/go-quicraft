@@ -695,6 +695,14 @@ sealed blob at a time; the fence detects the violation but is not a lock. A
 (`ErrDirLocked`), which covers a blob persisted inside them; a blob persisted
 anywhere else needs its own exclusive lock or a compare-and-swap persister.
 
+**`*StatePersistError` with `Op` `"claim"` from `Unseal`**: your
+`StatePersister` returned an error while `Unseal` claimed the blob, and the
+barrier stays sealed. The persister may still have stored the blob. Call
+`Unseal` again on the same barrier once storage works; do not load the blob
+again with `SetSealedRootKey` first, because a stored claim then looks like a
+second process and the barrier answers `ErrBarrierSuperseded`. If you already
+loaded it again and got `ErrBarrierSuperseded`, restart the process.
+
 **`ErrSealedEpochRollback`**: the blob you loaded is older than `MinEpoch`, or
 older than the state the barrier already holds. Either you restored a backup, or
 someone rolled the file back. Do not lower `MinEpoch` to make it load.

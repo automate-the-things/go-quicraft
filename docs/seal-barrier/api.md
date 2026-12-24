@@ -307,8 +307,10 @@ Implementer obligations:
 - `Close` must be idempotent.
 - **`BarrierEncryptor` returning `(nil, nil)` is correct and intended.** It
   means "I seal only the root key; the barrier derives epoch DEKs and does all
-  bulk encryption itself." Every non-hardware strategy returns it, including
-  this repository's `SoftwareStrategy` and `NoneStrategy`. A non-nil return
+  bulk encryption itself." Every strategy that seals a root key returns it,
+  including this repository's `SoftwareStrategy`. `NoneStrategy` is the
+  exception: it returns a pass-through encryptor that adds an 8-byte zero
+  epoch prefix and encrypts nothing. A non-nil return
   delegates the entire data path; see [`architecture.md`](architecture.md).
 - `Available()` is a startup diagnostic, not an auto-selection mechanism. There
   is no default strategy and no preference order anywhere in `pkg/seal`;
