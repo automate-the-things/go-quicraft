@@ -366,7 +366,7 @@ carry the recovered value as `panic`, formatted with `fmt.Sprint`, except
 | `panic in snapshot rejection notification` | host | `shard`, `from`, `to` |
 | `panic recovered completing a membership-changing batch; claimed proposals already completed and released` | host | `shard_id`, `stack` |
 | `shard halted: failure latch tripped, refusing reads and proposals until the shard is reloaded` | host | `shard_id`, `replica_id`, `error` |
-| `panic recovered in a resilient run; resuming it` | shutdown/cleanup paths | |
+| `user code ended a resilient run; resuming it` | shutdown/cleanup paths, on a panic or a `runtime.Goexit` | `panic` (the panic value, or `ErrGoexit`) |
 
 A shard failure additionally reaches `EventListener.OnShardFailed` with the
 typed cause in `ShardFailedInfo.Err` (`WorkerPanicError`, `SMPanicError` and

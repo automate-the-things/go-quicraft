@@ -658,11 +658,13 @@ Procedure:
    missing the importing replica, an empty address, an identity that is not this
    host's) is refused with `ErrImportMembershipInvalid`. An artifact whose index
    does not advance the replica's recorded snapshot is refused with
-   `*ImportSnapshotOutOfDateError`. A replica whose `RemoveData` failed before it
-   retired the replica ID is refused with an error matching
-   `ErrInvalidOperation`; retry `RemoveData` to finish it first. Once the ID is
-   retired the import returns `ErrShardNotFound`: finish the removal if it had
-   failed, then use a new replica ID.
+   `*ImportSnapshotOutOfDateError`. A replica with no bootstrap record (one joined
+   before joins were recorded) and a pending `RemoveData` (one that failed
+   part-way) is refused with an error matching `ErrInvalidOperation`; retry
+   `RemoveData` to finish it first. With a bootstrap record the import goes into
+   the tree that record names, which a later `RemoveData` also removes.
+   Once `RemoveData` has retired the ID the import returns `ErrShardNotFound`:
+   finish the removal if it had failed, then use a new replica ID.
 
    Go on only after `ImportSnapshot` has returned nil, or after the completed
    import described below: a replica started without the import elects itself

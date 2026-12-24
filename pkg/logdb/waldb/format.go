@@ -126,13 +126,15 @@ var ErrWALFormatMalformed = errors.New("waldb: WAL format marker is malformed")
 // exported snapshot.
 var ErrWALFormatUnsupportedVersion = errors.New("waldb: WAL directory was written in an on-disk format this build cannot read; wipe the data directory and re-sync this node")
 
-// ErrWALFormatMissing is returned when a WAL directory holds segments but no
-// format marker.
+// ErrWALFormatMissing is returned when a WAL directory holds segments but its
+// format marker is absent or all zero. The directory either predates the
+// marker or lost it.
 //
 // Every directory this build creates is marked before its first segment exists,
-// so an unmarked but populated directory was written by a build that predates
-// the marker — which is also a build that predates the durability sequence in
-// the chunk header. Its segments cannot be parsed by this one. Opening anyway
+// so an unmarked but populated directory either lost its marker or was written
+// by a build that predates the marker — which is also a build that predates the
+// durability sequence in the chunk header. This build cannot tell the two
+// apart, and it cannot parse the segments of the older build. Opening anyway
 // would fail every CRC from the first chunk, produce an empty clean prefix, and
 // let the torn-tail repair truncate the entire log to zero: data destruction
 // reported as a successful recovery.
