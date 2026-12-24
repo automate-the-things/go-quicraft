@@ -151,6 +151,19 @@ func newLogMemoryCluster(t *testing.T, specs []lmSpec) (*testCluster, []*lmNode)
 	hosts := make([]*quicraft.Host, len(specs))
 	addrs := make([]string, len(specs))
 	dirs := make([]string, len(specs))
+	// Until the cluster owns the hosts, a host that fails to open must not
+	// leave the ones before it running.
+	built := false
+	t.Cleanup(func() {
+		if built {
+			return
+		}
+		for _, h := range hosts {
+			if h != nil {
+				h.Close()
+			}
+		}
+	})
 	for i, sp := range specs {
 		nodes[i] = &lmNode{
 			walDir:      t.TempDir(),
@@ -175,6 +188,7 @@ func newLogMemoryCluster(t *testing.T, specs []lmSpec) (*testCluster, []*lmNode)
 		ids:          nodeIdentities(hosts),
 		t:            t,
 	}
+	built = true
 	t.Cleanup(c.close)
 	return c, nodes
 }
@@ -204,17 +218,22 @@ func lmStartShard(t *testing.T, c *testCluster, i int, create sm.CreateFunc, cfg
 // node's current limits, and starts the shard on it.
 func lmReopen(t *testing.T, c *testCluster, nodes []*lmNode, i int, create sm.CreateFunc, cfg config.Config) *quicraft.Host {
 	t.Helper()
-	lk := c.nodeLock(i)
-	lk.Lock()
-	if old := c.takeHost(i); old != nil {
-		old.Close()
-	}
-	h := nodes[i].open(t)
-	c.hostsMu.Lock()
-	c.hosts[i] = h
-	c.stopped[i].Store(false)
-	c.hostsMu.Unlock()
-	lk.Unlock()
+	// The lock is released even when open stops the test, or the
+	// cluster's cleanup would wait on it for ever.
+	h := func() *quicraft.Host {
+		lk := c.nodeLock(i)
+		lk.Lock()
+		defer lk.Unlock()
+		if old := c.takeHost(i); old != nil {
+			old.Close()
+		}
+		h := nodes[i].open(t)
+		c.hostsMu.Lock()
+		c.hosts[i] = h
+		c.stopped[i].Store(false)
+		c.hostsMu.Unlock()
+		return h
+	}()
 	lmStartShard(t, c, i, create, cfg)
 	return h
 }
@@ -324,9 +343,60 @@ func singleSM(machine *snapshotControlSM) sm.CreateFunc {
 	return func(_, _ uint64) interface{} { return machine }
 }
 
-// lmPropose makes one proposal directly on h.
+// lmWriteAvoiding writes cmd through the shard's leader under lmGuard. A
+// replica over its limit refuses as leader too, so whenever node avoid holds
+// the lead, after an unplanned election or not, the lead moves to node away
+// and the write is retried.
+func lmWriteAvoiding(t *testing.T, c *testCluster, shardID uint64, avoid, away int, cmd []byte) {
+	t.Helper()
+	guard := time.NewTimer(lmGuard)
+	defer guard.Stop()
+	var lastErr error
+	for {
+		idx := c.findLeader(shardID)
+		if idx == avoid {
+			transferLeadershipTo(t, c, shardID, away, lmGuard)
+			continue
+		}
+		if idx >= 0 {
+			err := lmProposeWithin(lmHost(c, idx), shardID, cmd, lmGuard)
+			if err == nil {
+				return
+			}
+			lastErr = err
+		}
+		lmWaitTick(t, guard.C, fmt.Sprintf("no write accepted with the lead off node[%d] (last error %v)", avoid, lastErr))
+	}
+}
+
+// lmProposeOnce makes the one proposal on node idx that must be refused,
+// retrying only while the replica's role is still changing and the answer
+// is "not leader".
+func lmProposeOnce(t *testing.T, c *testCluster, idx int, shardID uint64, cmd []byte) error {
+	t.Helper()
+	guard := time.NewTimer(lmGuard)
+	defer guard.Stop()
+	for {
+		err := lmPropose(lmHost(c, idx), shardID, cmd)
+		if !errors.Is(err, quicraft.ErrNotLeader) {
+			return err
+		}
+		lmWaitTick(t, guard.C, fmt.Sprintf("node[%d] still answers %v", idx, err))
+	}
+}
+
+// lmPropose makes one proposal directly on h with a short deadline. It is
+// used where the proposal must be refused, so the deadline only bounds how
+// long a wrongly admitted one is waited on.
 func lmPropose(h *quicraft.Host, shardID uint64, cmd []byte) error {
-	ctx, cancel := context.WithTimeout(context.Background(), lmProposeTimeout)
+	return lmProposeWithin(h, shardID, cmd, lmProposeTimeout)
+}
+
+// lmProposeWithin makes one proposal directly on h with deadline d. Where a
+// proposal must succeed d is lmGuard, since a slow sync alone can take
+// seconds.
+func lmProposeWithin(h *quicraft.Host, shardID uint64, cmd []byte, d time.Duration) error {
+	ctx, cancel := context.WithTimeout(context.Background(), d)
 	defer cancel()
 	_, err := h.SyncPropose(ctx, shardID, cmd) //quicraft:direct-propose the host under its own limit is the subject; ErrSystemBusy is decided on it, never forwarded
 	return err
@@ -385,6 +455,8 @@ func TestLogMemory_LargeProposalsFollowerDown(t *testing.T) {
 		trackIdx   = -1
 		trackTerm  uint64
 		unresolved int
+		settled    bool
+		unsettled  int
 		lastErr    error
 	)
 	writes := total / lmValueSize
@@ -412,7 +484,16 @@ func TestLogMemory_LargeProposalsFollowerDown(t *testing.T) {
 			// sent counts as unresolved until this sample is taken.
 			if info, ierr := h.ShardInfo(shardID); ierr == nil {
 				if idx != trackIdx || info.Term != trackTerm {
-					trackIdx, trackTerm, unresolved = idx, info.Term, 0
+					trackIdx, trackTerm, unresolved, settled = idx, info.Term, 0, false
+				}
+				if info.IsLeader && !settled {
+					// A new leader can take over a log the old one left
+					// above the limit; the bound holds again from its first
+					// sample at or below the limit.
+					settled = info.LogMemory <= limit
+					if !settled {
+						unsettled++
+					}
 				} else if info.IsLeader {
 					bound := lmBound(limit, unresolved+1, entry)
 					samples++
@@ -448,8 +529,8 @@ func TestLogMemory_LargeProposalsFollowerDown(t *testing.T) {
 	if acked != total {
 		t.Fatalf("acknowledged %d bytes, want %d", acked, uint64(total))
 	}
-	t.Logf("leader peak LogMemory %d bytes against bound %d (limit %d) over %d samples",
-		peak, peakBound, uint64(limit), samples)
+	t.Logf("leader peak LogMemory %d bytes against bound %d (limit %d) over %d samples (%d samples above the limit after a change of leader)",
+		peak, peakBound, uint64(limit), samples, unsettled)
 
 	heap := lmLiveHeap()
 	growth := int64(heap) - int64(baseline)
@@ -506,7 +587,7 @@ func TestLogMemory_SnapshotsFailingThenRecovering(t *testing.T) {
 	i := 0
 	for ; ; i++ {
 		cmd := lmCmd(i)
-		err := lmPropose(h, shardID, cmd)
+		err := lmProposeWithin(h, shardID, cmd, lmGuard)
 		if errors.Is(err, quicraft.ErrSystemBusy) {
 			// A refusal at the edge can come from an entry counted both as
 			// not yet applied and as stored; it passes once applied. The
@@ -572,7 +653,7 @@ func TestLogMemory_SnapshotsFailingThenRecovering(t *testing.T) {
 	guard := time.NewTimer(lmGuard)
 	defer guard.Stop()
 	for {
-		err := lmPropose(h, shardID, cmd)
+		err := lmProposeWithin(h, shardID, cmd, lmGuard)
 		calls := machine.callCount() - before
 		if err == nil {
 			if calls > 2 {
@@ -615,7 +696,7 @@ func TestLogMemory_RestartAboveLimitRefusesUntilSnapshot(t *testing.T) {
 	c.waitForClusterLeader(shardID, lmGuard)
 	writes := total / lmValueSize
 	for i := 0; i < writes; i++ {
-		if err := lmPropose(lmHost(c, 0), shardID, lmCmd(i)); err != nil {
+		if err := lmProposeWithin(lmHost(c, 0), shardID, lmCmd(i), lmGuard); err != nil {
 			t.Fatalf("proposal %d without a limit failed: %v", i, err)
 		}
 	}
@@ -667,7 +748,7 @@ func TestLogMemory_RestartAboveLimitRefusesUntilSnapshot(t *testing.T) {
 
 	openGate()
 	for {
-		err := lmPropose(h, shardID, lmCmd(writes))
+		err := lmProposeWithin(h, shardID, lmCmd(writes), lmGuard)
 		if err == nil {
 			break
 		}
@@ -714,9 +795,10 @@ func TestLogMemory_FullFollowerStillReplicates(t *testing.T) {
 		transferLeadershipTo(t, c, shardID, (full+1)%len(nodes), lmGuard)
 	}
 
+	away := (full + 1) % len(nodes)
 	writes := phase / lmValueSize
 	for i := 0; i < writes; i++ {
-		proposeToLeader(t, c, shardID, lmCmd(i), lmGuard)
+		lmWriteAvoiding(t, c, shardID, full, away, lmCmd(i))
 	}
 	waitForConditionDiag(t, lmGuard, fmt.Sprintf("follower node[%d] holds more than its %d byte limit", full, uint64(limit)),
 		func() bool { return lmLogMemory(c, full, shardID) > limit },
@@ -724,12 +806,12 @@ func TestLogMemory_FullFollowerStillReplicates(t *testing.T) {
 			return fmt.Sprintf("LogMemory=%d\n%s", lmLogMemory(c, full, shardID), shardStateDump(c, shardID))
 		})
 
-	if err := lmPropose(lmHost(c, full), shardID, lmCmd(writes)); !errors.Is(err, quicraft.ErrSystemBusy) {
+	if err := lmProposeOnce(t, c, full, shardID, lmCmd(writes)); !errors.Is(err, quicraft.ErrSystemBusy) {
 		t.Fatalf("a proposal through the full follower returned %v, want ErrSystemBusy", err)
 	}
 
 	for i := writes; i < 2*writes; i++ {
-		proposeToLeader(t, c, shardID, lmCmd(i), lmGuard)
+		lmWriteAvoiding(t, c, shardID, full, away, lmCmd(i))
 	}
 	leader := c.waitForClusterLeader(shardID, lmGuard)
 	leaderApplied := lmInfo(t, c, leader, shardID).LastApplied
@@ -749,7 +831,7 @@ func TestLogMemory_FullFollowerStillReplicates(t *testing.T) {
 		lmLogMemory(c, full, shardID), uint64(limit), machine.LastApplied())
 
 	transferLeadershipTo(t, c, shardID, full, lmGuard)
-	if err := lmPropose(lmHost(c, full), shardID, lmCmd(2*writes)); !errors.Is(err, quicraft.ErrSystemBusy) {
+	if err := lmProposeOnce(t, c, full, shardID, lmCmd(2*writes)); !errors.Is(err, quicraft.ErrSystemBusy) {
 		t.Fatalf("a proposal through the full replica after it took the lead returned %v, want ErrSystemBusy", err)
 	}
 }
