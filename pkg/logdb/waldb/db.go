@@ -2238,7 +2238,7 @@ const maxCmdLen = 8 * 1024 * 1024 // 8 MB
 func (s *walShard) replayEntries(data []byte, segID uint64) error {
 	pos := 0
 	// Track the batch's node key and index span so a leader-overwrite (the
-	// first replayed index already present in the entry map) can prune the
+	// first replayed index at or below the index's last entry) can prune the
 	// now-orphaned higher indices after the batch is stored — mirroring the
 	// write path (applyTo). idx.Append already truncates the superseded index
 	// suffix, but the entry MAP would otherwise retain indices above the
@@ -2311,8 +2311,17 @@ func (s *walShard) replayEntries(data []byte, segID uint64) error {
 
 		key := nodeKey{ShardID: shardID, ReplicaID: replicaID}
 
-		// Update the entry index.
+		// Update the entry index. A leader-overwrite is detected once, on
+		// the first replayed index, against the index's last entry before
+		// the append: at or below it, the batch supersedes an earlier one at
+		// the same node, also when it starts below the first stored entry.
 		idx := s.getOrCreateIndex(key)
+		if !batchStarted {
+			prevLast, hadEntries := idx.Last()
+			batchKey = key
+			overwrite = hadEntries && raftIndex <= prevLast.Index
+			batchStarted = true
+		}
 		idx.Append(indexEntry{
 			Index:     raftIndex,
 			Term:      term,
@@ -2326,13 +2335,6 @@ func (s *walShard) replayEntries(data []byte, segID uint64) error {
 		if nodeEntries == nil {
 			nodeEntries = make(map[uint64]logdb.Entry)
 			s.entries[key] = nodeEntries
-		}
-		// Detect a leader-overwrite once, on the first replayed index: if it is
-		// already present the batch supersedes an earlier one at the same node.
-		if !batchStarted {
-			batchKey = key
-			_, overwrite = nodeEntries[raftIndex]
-			batchStarted = true
 		}
 		lastRaftIndex = raftIndex
 		s.putEntry(key, nodeEntries, logdb.Entry{
@@ -3868,6 +3870,11 @@ func (p *pendingMemUpdates) applyTo(s *walShard) {
 	for i := range p.entries {
 		eu := &p.entries[i]
 		idx := s.getOrCreateIndex(eu.key)
+		// The index's last entry BEFORE the append decides whether the batch
+		// overwrites: a first new index at or below it truncates the index,
+		// also when it lies below the first stored entry, which the entry map
+		// does not hold.
+		prevLast, hadEntries := idx.Last()
 		idx.Append(eu.indexes...)
 
 		// Advance the commit high-water mark to the segment these entries
@@ -3886,13 +3893,13 @@ func (p *pendingMemUpdates) applyTo(s *walShard) {
 		if len(eu.entries) == 0 {
 			continue
 		}
-		// Detect a leader-overwrite (the first new index already has an entry):
-		// the index slice is truncated to the new suffix, but the entry MAP
-		// would otherwise retain the now-orphaned higher indices until
-		// compaction. Prune them so the leak is bounded. The O(n) scan runs
-		// only on actual overwrites (leader churn), not on normal appends.
-		firstIdx := eu.entries[0].Index
-		_, overwrite := nodeEntries[firstIdx]
+		// Detect a leader-overwrite (the first new index at or below the
+		// index's last entry before the append): the index slice is truncated
+		// to the new suffix, but the entry MAP would otherwise retain the
+		// now-orphaned higher indices until compaction. Prune them so the
+		// leak is bounded. The O(n) scan runs only on actual overwrites
+		// (leader churn), not on normal appends.
+		overwrite := hadEntries && eu.entries[0].Index <= prevLast.Index
 		for j := range eu.entries {
 			s.putEntry(eu.key, nodeEntries, eu.entries[j])
 		}
