@@ -728,6 +728,39 @@ func TestRelocate_NestedNodeHostDirsRefused(t *testing.T) {
 	}
 }
 
+// TestRelocate_RelativeNodeHostDirNestedRefused: a host opened with a
+// relative NodeHostDir refuses a DataDir inside it named by an absolute
+// path, as it refuses one named relative to the same directory; a sibling
+// directory is still accepted.
+func TestRelocate_RelativeNodeHostDirNestedRefused(t *testing.T) {
+	root := t.TempDir()
+	t.Chdir(root)
+	d := relocateDirs{wal: filepath.Join(root, "wal"), node: "node"}
+	seedRelocateReplica(t, d, "", true)
+	inside := filepath.Join(root, "node", "copy")
+	sibling := filepath.Join(root, "copy")
+	copyTree(t, filepath.Join(d.node, "snapshots"), inside)
+	copyTree(t, filepath.Join(d.node, "snapshots"), sibling)
+	h := newRelocateHost(t, d)
+	defer mustCloseHost(t, h)
+	before, err := h.logdb.GetSnapshot(relocateShard, relocateReplica)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = h.RelocateReplica(relocateShard, relocateReplica, inside)
+	var re *RelocateReplicaError
+	if !errors.As(err, &re) || !errors.Is(err, ErrInvalidOperation) {
+		t.Fatalf("RelocateReplica into %s inside the relative NodeHostDir = %v, want *RelocateReplicaError matching ErrInvalidOperation", inside, err)
+	}
+	after, err := h.logdb.GetSnapshot(relocateShard, relocateReplica)
+	if err != nil || after.Filepath != before.Filepath {
+		t.Fatalf("snapshot record after the refusal = %q, %v; want %q", after.Filepath, err, before.Filepath)
+	}
+	if res, err := h.RelocateReplica(relocateShard, relocateReplica, sibling); err != nil || !res.Changed {
+		t.Fatalf("RelocateReplica into the sibling %s = %+v, %v; want changed", sibling, res, err)
+	}
+}
+
 // TestRelocate_LegacyNestedNodeHostDirsRefused (plan 1706, R6): a replica
 // recorded without a bootstrap and with DataDir "" has its snapshot under the
 // original NodeHostDir's snapshots/ tree. The old root is that NodeHostDir,
