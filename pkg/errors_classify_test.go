@@ -75,6 +75,9 @@ func sentinelTable() []sentinelClassification {
 		{"ErrAtRestEncryptionConflict", ErrAtRestEncryptionConflict, false},
 		{"ErrNextWireWindowOutsideTest", ErrNextWireWindowOutsideTest, false},
 		{"ErrDirLocked", ErrDirLocked, false},
+		// Permanent: the copy at the target lacks the recorded snapshot; only
+		// copying the directory again changes the answer.
+		{"ErrRelocateStale", ErrRelocateStale, false},
 		{"ErrHostIdentityMismatch", ErrHostIdentityMismatch, false},
 		{"ErrBarrierPlaintextLogDB", ErrBarrierPlaintextLogDB, false},
 		{"ErrShardBarriersPlaintextWAL", ErrShardBarriersPlaintextWAL, false},
