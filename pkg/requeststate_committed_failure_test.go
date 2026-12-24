@@ -23,10 +23,11 @@ import (
 )
 
 // A request that fails after it was admitted (registered as a pending
-// proposal) reports its error on ResultC and never signals CommittedC, even
-// with NotifyCommit on and a commit callback for its entry arriving after the
-// failure. A caller that waits on CommittedC alone would wait forever, which
-// is why the CommittedC comment tells callers to select on ResultC as well.
+// proposal) but before its entry is saved locally reports its error on
+// ResultC and never signals CommittedC, even with NotifyCommit on and a commit
+// callback for its entry arriving after the failure. A caller that waits on
+// CommittedC alone would wait forever, which is why the CommittedC comment
+// tells callers to select on ResultC as well.
 func TestCommittedC_FailedAdmittedRequestNeverSignals(t *testing.T) {
 	failures := []struct {
 		name string
@@ -70,4 +71,48 @@ func TestCommittedC_FailedAdmittedRequestNeverSignals(t *testing.T) {
 			rs.Release()
 		})
 	}
+}
+
+// A signal on CommittedC is not a final outcome: a request whose commit was
+// signalled can still fail afterwards, and that error arrives on ResultC.
+// OnCommitted then OnProposalFailed gives exactly one value on CommittedC and
+// an error on ResultC.
+func TestCommittedC_SignalIsNotFinalOutcome(t *testing.T) {
+	h := newNotifyCommitTestHost(t, true)
+	ns := testLoadNode(h, 1)
+	cb := &hostEngineCallback{h: h}
+	pool := NewRequestStatePool()
+
+	key := uint64(9200)
+	rs := newRequestState(pool, key, time.Time{}, true)
+	// Registration holds a map reference, as Propose does.
+	rs.acquireRef()
+	ns.pendingProposals.Store(key, &pendingProposal{rs: rs})
+	entries := []proto.Entry{{Index: 11, Key: key}}
+
+	cb.OnCommitted(1, entries)
+	select {
+	case c := <-rs.CommittedC():
+		if c.Err != nil {
+			t.Fatalf("CommittedC delivered %+v, want a commit without an error", c)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("CommittedC delivered nothing within 10s after OnCommitted")
+	}
+
+	cb.OnProposalFailed(1, entries, errors.New("injected failure after commit"))
+	select {
+	case r := <-rs.ResultC():
+		if r.Err == nil {
+			t.Fatalf("ResultC delivered %+v, want the failure after the commit", r)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("ResultC delivered nothing within 10s for a request that failed after its commit")
+	}
+	select {
+	case c := <-rs.CommittedC():
+		t.Fatalf("CommittedC signalled a second time: %+v", c)
+	default:
+	}
+	rs.Release()
 }
