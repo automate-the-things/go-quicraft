@@ -158,7 +158,7 @@ ENV HOME=/tmp
 # python3 and py3-yaml (PyYAML) run the build-gate template scripts
 # (test/buildgates/testdata/*-tests.py, some of which import yaml) in the unit
 # stage as they run on a hosted runner (devcontainer_pyyaml_test.go).
-RUN apk add --no-cache bash make git curl jq shellcheck \
+RUN set -eu; apk add --no-cache bash make git curl jq shellcheck \
       coreutils grep sed gawk findutils diffutils tar xz openssh-keygen \
       python3 py3-yaml; \
     git config --system --add safe.directory '*'
