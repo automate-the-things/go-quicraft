@@ -54,9 +54,21 @@ type LogDB interface {
 	// SaveState persists a batch of Updates atomically.
 	// Each Update contains entries and/or hard state for a single shard.
 	//
-	// A store that writes to disk returns only once the batch is durable. A
-	// crash may lose an Update's state while keeping its entries, never the
-	// reverse: a recovered commit index must not point past the last entry.
+	// A store that writes to disk returns only once the batch is durable. Of
+	// an Update's entries and state, a crash may lose the state while keeping
+	// the entries, never the reverse. It may also keep an Update's state and
+	// lose its snapshot (waldb writes the snapshot record last), so a
+	// recovered commit index can point past what the log and snapshot still
+	// hold; recovery lowers it.
+	//
+	// How far a recovered commit index reaches: recovery takes the larger of
+	// the stored state's commit and the durable snapshot's index (a snapshot
+	// is committed by construction), then lowers it to the last index the log
+	// holds, which is the last stored entry or, when the log holds no entry
+	// above it, the snapshot's index. A durable snapshot covering entries the
+	// log no longer holds therefore keeps the commit index at least at that
+	// snapshot's index, and past it only as far as the stored state's commit
+	// and the stored entries both reach.
 	//
 	// Update.Entries is in ascending index order without gaps, and a node's
 	// log starts at index 1. An Update whose first entry is already stored

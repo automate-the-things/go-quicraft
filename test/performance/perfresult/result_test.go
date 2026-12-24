@@ -16,7 +16,10 @@ package perfresult
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -356,5 +359,114 @@ func TestWriteSuiteToPartialWriteErrors(t *testing.T) {
 	err := WriteSuiteTo(lw, suite)
 	if err == nil {
 		t.Fatal("expected error from limit writer")
+	}
+}
+
+// TestAddResultRecordsFailedOperations pins the error count end to end through
+// the stored form: three samples and one failure store "errors": 1, and the
+// failure is not in the latency count.
+func TestAddResultRecordsFailedOperations(t *testing.T) {
+	suite := NewBenchmarkSuite("quicraft", "test")
+	rec := NewLatencyRecorder(4)
+	for i := 1; i <= 3; i++ {
+		rec.Record(time.Duration(i) * time.Millisecond)
+	}
+	rec.RecordError()
+	suite.AddResult(ScenarioProposeSEQWAL, 3, 10*time.Millisecond, rec)
+
+	data, err := json.Marshal(suite)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if !bytes.Contains(data, []byte(`"errors":1`)) {
+		t.Fatalf("stored result does not carry the failure count: %s", data)
+	}
+	var back BenchmarkSuite
+	if err := json.Unmarshal(data, &back); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	r := back.Results[ScenarioProposeSEQWAL]
+	if got := r.FailedOps(); got != 1 {
+		t.Fatalf("FailedOps() = %d, want 1", got)
+	}
+	if r.Latency.Count != 3 {
+		t.Fatalf("latency count = %d, want 3: percentiles cover successes only", r.Latency.Count)
+	}
+}
+
+// TestStoredResultWithoutErrorCountIsNotRecorded pins that a result written
+// before the field existed reads as "not recorded", not as a parse failure or
+// as zero failures stated as a fact.
+func TestStoredResultWithoutErrorCountIsNotRecorded(t *testing.T) {
+	var r ScenarioResult
+	if err := json.Unmarshal([]byte(`{"ops":5,"duration_ns":10,"ops_per_sec":1}`), &r); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if r.Errors != nil {
+		t.Fatalf("Errors = %d, want nil for a result that never recorded it", *r.Errors)
+	}
+	if r.FailedOps() != 0 {
+		t.Fatalf("FailedOps() = %d, want 0", r.FailedOps())
+	}
+}
+
+// completeSuite returns a suite with every scenario system's harness always
+// runs, each with one operation.
+func completeSuite(system string) *BenchmarkSuite {
+	s := NewBenchmarkSuite(system, "test")
+	for _, name := range RequiredScenarios(system) {
+		s.AddResult(name, 1, time.Millisecond, nil)
+	}
+	return s
+}
+
+// TestCheckCompleteNamesEmptyAndMissingScenarios pins that a suite with one
+// zero-operation row and one missing row is refused, and that the error names
+// both, so the operator knows which benchmark to look at.
+func TestCheckCompleteNamesEmptyAndMissingScenarios(t *testing.T) {
+	s := completeSuite("dragonboat")
+	if err := CheckComplete(s); err != nil {
+		t.Fatalf("a complete suite was refused: %v", err)
+	}
+	s.Results[ScenarioSyncReadWAL].Ops = 0
+	delete(s.Results, ScenarioStaleRead5NWAL)
+
+	err := CheckComplete(s)
+	var inc *IncompleteSuiteError
+	if !errors.As(err, &inc) {
+		t.Fatalf("error = %T (%v); want *IncompleteSuiteError", err, err)
+	}
+	for _, name := range []string{ScenarioSyncReadWAL, ScenarioStaleRead5NWAL} {
+		if !strings.Contains(err.Error(), name) {
+			t.Errorf("error does not name %s: %v", name, err)
+		}
+	}
+	if len(inc.Empty) != 1 || len(inc.Missing) != 1 {
+		t.Fatalf("Empty=%v Missing=%v; want one of each", inc.Empty, inc.Missing)
+	}
+}
+
+// TestCheckCompleteKeepsDocumentedExceptions pins the documented gaps: OpenRaft
+// may have or lack the single-node election rows, and a harness's optional row
+// is not demanded of another.
+func TestCheckCompleteKeepsDocumentedExceptions(t *testing.T) {
+	s := completeSuite("openraft")
+	if err := CheckComplete(s); err != nil {
+		t.Fatalf("openraft without single-node election rows refused: %v", err)
+	}
+	s.AddResult(ScenarioElectionWAL, 1, time.Millisecond, nil)
+	s.AddResult(ScenarioElectionMemory, 1, time.Millisecond, nil)
+	if err := CheckComplete(s); err != nil {
+		t.Fatalf("openraft with single-node election rows refused: %v", err)
+	}
+	for _, sys := range []string{"quicraft", "dragonboat", "etcd"} {
+		if len(RequiredScenarios(sys)) == 0 {
+			t.Fatalf("%s has no required scenarios: the check would accept anything", sys)
+		}
+		for _, name := range RequiredScenarios(sys) {
+			if !slices.Contains(AllScenarios, name) {
+				t.Errorf("%s requires %q, which is not a known scenario", sys, name)
+			}
+		}
 	}
 }

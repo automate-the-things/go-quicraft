@@ -153,6 +153,10 @@ const maxDetachedLookups = 64
 // initializes cannot wedge the caller forever.
 const defaultWaitReadyTimeout = 30 * time.Second
 
+// waitReadyTimeout is the wait waitShardReady applies. It is a variable only
+// so a test can shorten it; production code never changes it.
+var waitReadyTimeout = defaultWaitReadyTimeout
+
 // waitReadyPollInterval is how often the WaitReady loop re-checks shard
 // readiness.
 const waitReadyPollInterval = 5 * time.Millisecond
@@ -392,8 +396,10 @@ func validateNodeHostConfig(cfg *dbConfig.NodeHostConfig) error {
 
 // NewNodeHost creates a new NodeHost by converting the dragonboat-
 // compatible configuration to quicraft's HostConfig, then constructing
-// a quicraft Host with in-memory LogDB and no transport for test
-// isolation, or full transport for production use.
+// a quicraft Host with the LogDB and the transport that configuration
+// describes. It never builds an in-memory log or skips the transport; for
+// those, use NewNodeHostWithOptions with quicraft.WithMemoryLogDB and
+// quicraft.WithoutTransport.
 //
 // Like Dragonboat, the host stores its Raft log and snapshots UNENCRYPTED at
 // rest (quicraft.WithoutEncryption). To encrypt, use NewNodeHostWithOptions
@@ -613,19 +619,26 @@ func (nh *NodeHost) startReplica(initialMembers map[uint64]Target, join bool, cr
 // as soon as the node is registered, so bootstrap code that proposes right
 // after Start*Replica would otherwise fail as not ready.
 func (nh *NodeHost) waitShardReady(shardID uint64) {
-	deadline := time.NewTimer(defaultWaitReadyTimeout)
+	timeout := waitReadyTimeout
+	deadline := time.NewTimer(timeout)
 	defer deadline.Stop()
 	ticker := time.NewTicker(waitReadyPollInterval)
 	defer ticker.Stop()
 	for {
-		if _, _, valid, err := nh.host.LeaderIDAndTerm(shardID); err == nil && valid {
+		_, _, valid, err := nh.host.LeaderIDAndTerm(shardID)
+		if err == nil && valid {
+			return
+		}
+		// A closed host or a stopped shard never becomes ready: stop
+		// polling instead of waiting out the full timeout.
+		if errors.Is(err, quicraft.ErrClosed) || errors.Is(err, quicraft.ErrShardNotFound) {
 			return
 		}
 		select {
 		case <-ticker.C:
 		case <-deadline.C:
 			slog.Warn("dragonboat adapter: WaitReady timed out before the shard became ready",
-				"shard_id", shardID, "timeout", defaultWaitReadyTimeout)
+				"shard_id", shardID, "timeout", timeout)
 			return
 		}
 	}
@@ -634,12 +647,22 @@ func (nh *NodeHost) waitShardReady(shardID uint64) {
 // StartReplica starts a regular state machine replica on this host.
 // The initialMembers map is only used when bootstrapping a new shard.
 func (nh *NodeHost) StartReplica(initialMembers map[uint64]Target, join bool, create dbSM.CreateStateMachineFunc, cfg dbConfig.Config) error {
+	if create == nil {
+		// Refused before anything is stored or registered: a nil create
+		// function would otherwise panic inside the host's StartShard.
+		return ErrInvalidShardSettings
+	}
 	return nh.startReplica(initialMembers, join, dbSM.WrapCreateFunc(create), cfg)
 }
 
 // StartConcurrentReplica starts a concurrent state machine replica on
 // this host. Concurrent state machines support batched updates.
 func (nh *NodeHost) StartConcurrentReplica(initialMembers map[uint64]Target, join bool, create dbSM.CreateConcurrentStateMachineFunc, cfg dbConfig.Config) error {
+	if create == nil {
+		// Refused before anything is stored or registered: a nil create
+		// function would otherwise panic inside the host's StartShard.
+		return ErrInvalidShardSettings
+	}
 	return nh.startReplica(initialMembers, join, dbSM.WrapConcurrentCreateFunc(create), cfg)
 }
 
@@ -647,6 +670,11 @@ func (nh *NodeHost) StartConcurrentReplica(initialMembers map[uint64]Target, joi
 // On-disk state machines persist their state externally and only use
 // snapshots for recovery.
 func (nh *NodeHost) StartOnDiskReplica(initialMembers map[uint64]Target, join bool, create dbSM.CreateOnDiskStateMachineFunc, cfg dbConfig.Config) error {
+	if create == nil {
+		// Refused before anything is stored or registered: a nil create
+		// function would otherwise panic inside the host's StartShard.
+		return ErrInvalidShardSettings
+	}
 	return nh.startReplica(initialMembers, join, dbSM.WrapOnDiskCreateFunc(create), cfg)
 }
 
@@ -1019,7 +1047,7 @@ func (nh *NodeHost) Propose(session *dbClient.Session, cmd []byte, timeout time.
 			cancel()
 			return nil, translateError(err)
 		}
-		return wrapRequestState(rs, session.ShardID, cancel, nh.config.NotifyCommit), nil
+		return wrapShardRequestState(rs, session.ShardID, cancel, nh.config.NotifyCommit), nil
 	}
 	if !session.ValidForProposal(session.ShardID) {
 		cancel()
@@ -1031,7 +1059,7 @@ func (nh *NodeHost) Propose(session *dbClient.Session, cmd []byte, timeout time.
 		cancel()
 		return nil, translateError(err)
 	}
-	return wrapRequestState(rs, session.ShardID, cancel, nh.config.NotifyCommit), nil
+	return wrapShardRequestState(rs, session.ShardID, cancel, nh.config.NotifyCommit), nil
 }
 
 // ProposeSession submits a session proposal (registration or
@@ -1085,7 +1113,7 @@ func (nh *NodeHost) ProposeSession(session *dbClient.Session, timeout time.Durat
 		return newAsyncOpRequestState(cancel, func() RequestResult {
 			registered, err := nh.host.RegisterSession(ctx, inner)
 			if err != nil {
-				return translateResult(quicraft.RequestResult{Err: err})
+				return registerSessionResult(err)
 			}
 			// Atomically swap the inner quicraft session pointer so
 			// concurrent readers never observe a partially written
@@ -1105,7 +1133,21 @@ func (nh *NodeHost) ProposeSession(session *dbClient.Session, timeout time.Durat
 		cancel()
 		return nil, translateError(err)
 	}
-	return wrapRequestState(rs, session.ShardID, cancel, nh.config.NotifyCommit), nil
+	return wrapShardRequestState(rs, session.ShardID, cancel, nh.config.NotifyCommit), nil
+}
+
+// registerSessionResult translates a failed session registration. The state
+// machine refusing the registration (it returned a value other than the
+// client ID) is a *quicraft.SessionError for op "register" wrapping
+// ErrInvalidOperation. Dragonboat reports a refused registration as
+// Rejected(), not as the generic RequestAborted.
+func registerSessionResult(err error) RequestResult {
+	r := translateResult(quicraft.RequestResult{Err: err})
+	var se *quicraft.SessionError
+	if errors.As(err, &se) && se.Op == "register" && errors.Is(se.Err, quicraft.ErrInvalidOperation) {
+		r.code = RequestRejected
+	}
+	return r
 }
 
 // ReadIndex requests a linearizable read index. The returned RequestState
@@ -1122,7 +1164,7 @@ func (nh *NodeHost) ReadIndex(shardID uint64, timeout time.Duration) (*RequestSt
 		cancel()
 		return nil, translateError(err)
 	}
-	return wrapRequestState(rs, shardID, cancel, nh.config.NotifyCommit), nil
+	return wrapShardRequestState(rs, shardID, cancel, nh.config.NotifyCommit), nil
 }
 
 // ReadLocalNode queries the local state machine after a ReadIndex has
@@ -1526,7 +1568,7 @@ func (nh *NodeHost) RequestAddReplicaWithIdentity(shardID, replicaID uint64, tar
 		cancel()
 		return nil, translateError(err)
 	}
-	return wrapRequestState(rs, shardID, cancel, nh.config.NotifyCommit), nil
+	return wrapShardRequestState(rs, shardID, cancel, nh.config.NotifyCommit), nil
 }
 
 // RequestAddNonVoting requests adding a non-voting observer asynchronously.
@@ -1552,7 +1594,7 @@ func (nh *NodeHost) RequestAddNonVotingWithIdentity(shardID, replicaID uint64, t
 		cancel()
 		return nil, translateError(err)
 	}
-	return wrapRequestState(rs, shardID, cancel, nh.config.NotifyCommit), nil
+	return wrapShardRequestState(rs, shardID, cancel, nh.config.NotifyCommit), nil
 }
 
 // RequestAddWitness requests adding a voting witness asynchronously. Unlike upstream
@@ -1582,7 +1624,7 @@ func (nh *NodeHost) RequestAddWitnessWithIdentity(shardID, replicaID uint64, tar
 		cancel()
 		return nil, translateError(err)
 	}
-	return wrapRequestState(rs, shardID, cancel, nh.config.NotifyCommit), nil
+	return wrapShardRequestState(rs, shardID, cancel, nh.config.NotifyCommit), nil
 }
 
 // RequestDeleteReplica requests removing a replica asynchronously. Unlike upstream
@@ -1602,7 +1644,7 @@ func (nh *NodeHost) RequestDeleteReplica(shardID, replicaID uint64, configChange
 		cancel()
 		return nil, translateError(err)
 	}
-	return wrapRequestState(rs, shardID, cancel, nh.config.NotifyCommit), nil
+	return wrapShardRequestState(rs, shardID, cancel, nh.config.NotifyCommit), nil
 }
 
 // ---------------------------------------------------------------------------
@@ -1683,6 +1725,8 @@ func (nh *NodeHost) RequestSnapshot(shardID uint64, opt SnapshotOption, timeout 
 		cancel()
 		return nil, translateError(err)
 	}
+	// Not wrapShardRequestState: a snapshot's ErrAborted also means a
+	// transient refusal that a retry clears, so it stays RequestAborted.
 	return wrapRequestState(rs, shardID, cancel, nh.config.NotifyCommit), nil
 }
 
@@ -1858,10 +1902,12 @@ func (nh *NodeHost) QueryRaftLog(shardID, firstIndex, lastIndex, maxSize uint64)
 
 // availableLogRange reports the log range currently retained for the
 // shard in the shim's half-open form [FirstIndex, LastIndex): LastIndex is
-// one past the newest retained entry, as on the completed-query path, so
-// the range can be passed straight back to QueryRaftLog and yields every
-// retained entry. The host's range has both bounds inclusive, so its last
-// index gets 1 added. A log that never held an entry (the host reports 0
+// one past the newest retained entry, as on the completed-query path. The
+// range is what can be read: one query over it returns at most the entry
+// count a single log read is capped at and at most its maxSize bytes, so it
+// may stop short of the newest entry; a caller continues from the completed
+// result's exclusive LastIndex until it reaches this LastIndex. The host's
+// range has both bounds inclusive, so its last index gets 1 added. A log that never held an entry (the host reports 0
 // and 0) is the zero LogRange; a log compacted up to m (the host reports
 // m+1 and m) is the empty range [m+1, m+1). A lookup failure yields the
 // zero LogRange: the range is advisory pagination detail, never the reason

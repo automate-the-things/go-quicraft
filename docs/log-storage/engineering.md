@@ -860,7 +860,8 @@ highest-numbered segment anywhere. Tests only.
 4. **`fileOffset` moves only by whole blocks, after the block is complete on
    disk.**
 5. **An fsync failure is terminal for the DB**, and so is a rollback that cannot
-   finish. After `poison`, every write
+   finish, and so is a failed fsync of the WAL root or of the shard directory
+   when a segment is created. After `poison`, every write
    returns `ErrDBPoisoned` until the process restarts into recovery.
 6. **Only `ErrNotExist` reads as absence.** Any other error from the `Stat` of a
    shard directory fails the open. Treating `EACCES`, `EIO` or `ENOTDIR` as
@@ -930,7 +931,9 @@ pruning, which would read as a gap.
   committed. Without this, a concurrent `Compact` could take the shard lock
   between a batch's durable write and its index update and reclaim the segment
   just written;
-- not referenced by any entry index or by any node's meta-record pin.
+- not referenced by any entry index or by any node's meta-record pin;
+- not a segment that replaced part of a node's log while an older segment
+  still holds the replaced entries (below).
 
 **Meta-record pins.** State, snapshot, bootstrap, compaction and log-hold records
 are not in any entry index, so a segment whose entries were all compacted can still hold
@@ -940,11 +943,34 @@ the latest record of each kind, with an explicit presence flag because segment 0
 is a valid pin. Pins are set at each write's commit point and during replay,
 last writer wins, and are folded into the live set before collection.
 
+**Replaced suffixes.** Replay reads segments in ID order, so a batch that
+replaces part of a node's log (a new leader overwriting entries the node never
+committed) stays effective only while its segment is replayed after the older
+segments that hold the replaced entries. Compaction can remove the replacing
+segment's last index entry while an older segment is kept for another node;
+collecting it then would let the next open replay the replaced entries with
+nothing after them to replace them. When a batch truncates the index, on the
+write path at its commit point and in replay, the shard notes, per node, the
+replacing segment, the older segments that held the truncated entries, the
+lowest index the batch wrote and the highest index it truncated. The live set of
+`Compact` and of the node-removal reclaim keeps every noted replacing segment.
+A note goes only after a pass that completed and whose directory fsync succeeded
+leaves none of its older segments on disk, so the older and the replacing
+segment are never unlinked in one pass and no crash can keep an older segment
+alone; the next pass may collect the replacing segment. A note also goes once
+the node's durable compaction floor covers every index it replaced, since the
+open drops those entries whatever segment holds them, and when the node is
+dropped. A replacement of a replacement follows from the same rule: the second
+segment outlives the first, which outlives the oldest. A batch that writes no
+index above an earlier note's lowest index absorbs that note, so the notes of a
+node have increasing lowest indexes. Nothing of this is on disk: a rollback
+undoes a batch before its commit point, so it never sees a note, and the open
+rebuilds every note whose segments survive.
+
 **Deletion durability.** After deleting, the shard directory is fsynced, or a
 metadata-lazy filesystem could resurrect a deleted segment after a crash. A
-failed directory fsync is logged at `WARN` and not retried on its own. The next
-fsync of that directory covers it, for example when a new segment is created,
-when a later compaction deletes a segment, or in `RemoveNodeData`.
+failed directory fsync is logged at `WARN` and retried by the next compaction,
+which syncs the directory even when it deletes nothing.
 
 **The epoch floor is raised only on proven deletions.** After a successful
 collection and directory fsync, the shard recomputes its minimum live epoch from
@@ -1147,7 +1173,7 @@ These surface from `Open`. Three fail a running DB instead:
 
 | Error | Raised when | Recovery |
 |---|---|---|
-| `ErrDBPoisoned` | an `fdatasync` (a batch, a standalone write or the closing sync of a rotated segment), the directory fsync after publishing a retirement, or the rollback of a failed write failed | restart the process into recovery; there is no in-process reset |
+| `ErrDBPoisoned` | an `fdatasync` (a batch, a standalone write or the closing sync of a rotated segment), the directory fsync of the WAL root or of the shard directory when a segment is created, the directory fsync after publishing a retirement, or the rollback of a failed write failed | restart the process into recovery; there is no in-process reset |
 | `ErrBarrierContextBindingChanged` | a shard latched "cannot bind" and the barrier now reports it can | the barrier was resealed under another strategy; restart the node |
 | `ErrLandingSegmentOverflow` | a sealed record no longer fits the segment its AAD names | unreachable with the software barrier; give a delegated encryptor more segment headroom |
 

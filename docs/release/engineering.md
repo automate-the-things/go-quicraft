@@ -26,7 +26,10 @@ repository today; the rows' plans are in [`docs/plans/`](../plans/).
   person checks each one.
 - The signature of the tag inside `release.yml`. The Makefile recipe verifies
   the signatures before it pushes; the workflow checks the tag's form, its
-  `VERSION` file and its changelog section.
+  `VERSION` file and its changelog section. For a candidate or final tag it
+  also requires a successful `main` push run of `ci.yml` on the tagged commit
+  or, for a release commit pushed with its tag, on the commit it was cut from;
+  a hand-made alpha is not checked.
 
 ## A. Before the candidate is cut
 
@@ -42,7 +45,7 @@ repository today; the rows' plans are in [`docs/plans/`](../plans/).
 | 6 | The consensus nightly is green 7 nights in a row on `main` | `consensus-nightly.yml` | yes |
 | 7 | The scan nightly is green | `nightly.yml`; its failures are dependency updates and scans, and each is landed or refused | yes |
 | 8 | No open issue or pull request is major or serious | The issue list | by hand |
-| 9 | Every suite passes on one `main` commit | `make ci-full`, `make test-clusterproof`, and the `CI Gate` of that commit | yes |
+| 9 | Every suite passes on one `main` commit | `make ci-full`, `make test-clusterproof`, and the `CI Gate` of that commit; `release.yml` checks the CI run of that commit | yes |
 | 10 | The public API is final | `API_BASE=v1.0.0-rc.2 make api-check`, every listed change reviewed | yes |
 | 11 | All texts give one rule for formats and upgrades, and every row says what is true | `docs/SPEC.md`, the changelog and the runbooks are read once against the code | by hand |
 
@@ -85,6 +88,11 @@ are not signed. Rerunning a CI run whose release is already published
 dispatches nothing and ends successfully.
 
 ### What `release.yml` does with the tag
+
+Before the gates, the `validate` job requires, for a candidate or final tag,
+a successful `main` push run of `ci.yml` on the tagged commit or, for a release
+commit pushed with its tag, on the commit it was cut from; a hand-made alpha is
+not checked.
 
 The gates are lint, security, trivy, integration, netfault, errfs, mixed wire
 versions, upgrade, process-crash, FIPS, 0-RTT, fuzz, the nested modules and

@@ -48,8 +48,8 @@ ci-full` compiles and runs every tag. It leaves out `make test-upgrade`,
 | Suite | `ci.yml` job | Other workflows |
 |---|---|---|
 | Unit | `unit` (4 shards), then `coverage` | `release.yml` |
-| Integration | `integration` (package shards, plus WAL-sync legs) | `release.yml` (`test/integration/` and `test/durable/`) |
-| Process crashes | `toolchain-suites` | `release.yml` |
+| Integration | `integration` (package shards, plus WAL-sync legs) | `release.yml` (`test/integration/` only) |
+| Process crashes | `toolchain-suites` | `consensus-nightly.yml`, 50 cycles; `release.yml` (`process-crash`, with `test/durable/`) |
 | Rolling upgrade | `toolchain-suites` | `release.yml`, for a tag after `v1.0.0-rc.2` that is not an alpha |
 | Mixed wire versions | `toolchain-suites` | `release.yml` |
 | I/O fault injection | `toolchain-suites` | `release.yml` |
@@ -190,6 +190,14 @@ loss with delay and reordering, membership churn, snapshot recovery, leadership
 transfer, and all of them at once, each under the Porcupine checker. Replay a
 failure with `QUICRAFT_FAULT_SEED=<logged seed>`.
 
+`TestFaults_Partitions` runs once with ReadIndex reads and once with LeaseRead
+on. Its plan runs each kind of cut (isolated leader, minority split, one
+blocked link) once in a seeded order and draws only the fourth phase; every
+cut outlasts the election timeout, so it outlasts any lease. While the leader
+is cut off, the case writes a key through the majority and then reads it from
+the old leader: the read is called after that write returned, so a stale
+answer fails the checker, and a refused or timed-out read still counts.
+
 The tests in `partition_test.go`, `asymmetric_partition_test.go` and
 `quorum_loss_test.go` use `stopNode`, so they do not cover the
 deposed-live-leader case.
@@ -298,10 +306,10 @@ Durations are for the default tick; they lengthen with the WAL fsync on.
 | `3Node_Normal` | 3 | 8 | 5s | none |
 | `3Node_SingleKeyContention` | 3 | 8 | 5s | none, one key |
 | `3Node_LeaseRead` | 3 | 8 | 5s | none, LeaseRead path |
-| `3Node_SessionProposal` | 3 | 4 | 5s | none, at-most-once sessions |
+| `3Node_SessionProposal` | 3 | 4 | 5s | none, at-most-once sessions; fails unless a duplicate under a reused series returned |
 | `3Node_LeaderFailover` | 3 | 4 | 5s | leader stopped |
 | `5Node_MinorityDown` | 5 | 8 | 8s | two followers stopped |
-| `3Node_SnapshotDuringLoad` | 3 | 8 | 10s | snapshot under load |
+| `3Node_SnapshotDuringLoad` | 3 | 8 | 10s | snapshot under load; fails unless a snapshot save completed |
 | `4Node_ElectionSafety` | 4 | 4 | 12s | leadership churn |
 | `3Node_FollowerRestart` | 3 | 4 | 12s | follower restarted on its own WAL |
 | `3Node_LeaderRestart` | 3 | 4 | 12s | leader restarted, rejoins as follower |
@@ -321,6 +329,14 @@ snapshot, and restarts it on the same data;
 proposal keys stay unique across restarts; the `TestFaults_` cases described
 above; the history-pruning and partition-diagnosis tests behind the checker;
 and the pin tests for the election budget and the WAL-sync mode.
+
+A restarted or added node is waited for with `waitForCatchUp`, which needs
+its applied index near the leader's, not only a running shard. The
+leader/term guard keeps each term's leader for the whole test, so two
+replicas leading one term fail it even when no single poll saw both. The
+chaos soak picks its faults from sorted node indexes with its seed (the seed
+replays the choices, not their timing) and, after the last heal, waits for
+every replica to reach the same applied index and compares their state.
 
 What makes the suite meaningful is the operation floor. An empty history, or
 one with only writes or only reads, is trivially linearizable.
