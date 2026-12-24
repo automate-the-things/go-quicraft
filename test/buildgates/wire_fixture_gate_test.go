@@ -74,6 +74,24 @@ func TestWireFixtureGate_ScriptTests(t *testing.T) {
 	}
 }
 
+// TestWireFixtureGate_ScriptTestsRunDirectly runs the script as its header
+// says, with the caller's environment and a global configuration that
+// refuses every commit: the script itself must withhold it from its fixture
+// repositories.
+func TestWireFixtureGate_ScriptTestsRunDirectly(t *testing.T) {
+	t.Setenv("GIT_CONFIG_GLOBAL", refusingGitConfig(t))
+	cmd := exec.CommandContext(t.Context(), "bash", "scripts/check-wire-version-tests.sh")
+	cmd.Dir = repoRoot
+	cmd.Env = gitFixtureEnv(os.Environ())
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("scripts/check-wire-version-tests.sh: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "check-wire-version-tests: all cases passed") {
+		t.Fatalf("scripts/check-wire-version-tests.sh did not report all cases passed:\n%s", out)
+	}
+}
+
 // runWireGateScriptTests runs scripts/check-wire-version-tests.sh under dir
 // with the caller's git configuration withheld.
 func runWireGateScriptTests(t *testing.T, dir string) ([]byte, error) {

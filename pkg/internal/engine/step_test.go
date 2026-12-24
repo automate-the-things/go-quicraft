@@ -802,7 +802,8 @@ func TestStepWorker_ReadIndexBatching_AliasesRegisteredBeforeHandle(t *testing.T
 // commitPending fast path (processCommitPendingInbox). When the
 // commit pipeline is in-flight, ReadIndex keys are still drained and
 // submitted under raftMu. The aliases must be registered before
-// Handle(ReadIndex) to prevent the race.
+// Handle(ReadIndex) to prevent the race. A single voter resolves the
+// read in the same cycle, so both callbacks are required, in order.
 func TestStepWorker_ReadIndexBatching_AliasesBeforeHandle_CommitPending(t *testing.T) {
 	sender := newTestSender()
 	ws := NewWorkSignal(1)
@@ -812,16 +813,18 @@ func TestStepWorker_ReadIndexBatching_AliasesBeforeHandle_CommitPending(t *testi
 	cb := newOrderingCallback()
 	sw := newStepWorker(0, time.Millisecond, sender, ws, commitC, cb, stopC, nil)
 
-	// Use a 3-node cluster leader for testing the commitPending path.
-	peer, lr := newMultiNodeLeaderTestPeer(t, 1, 1)
+	// Single-node peer: ReadIndex resolves inside Handle, so the read
+	// state comes back in the same commitPending cycle and the order of
+	// the two callbacks is observable.
+	peer, lr := newTestPeer(t, 1, 1)
 	cfg := config.Config{ShardID: 1, ReplicaID: 1}
 	cfg.SetDefaults()
-	testSm := newTestSM()
-	rsmSM := newTestApplier(testSm)
-	node := NewNode(peer, rsmSM, lr, cfg, nil, "", nil)
+	node := NewNode(peer, nil, lr, cfg, nil, "", nil)
 	sw.loadNode(node)
 
-	// Drain election state.
+	tickPeerToLeader(peer)
+
+	// Drain the election update.
 	ws.Notify(1)
 	sw.processReady()
 	select {
@@ -833,15 +836,13 @@ func TestStepWorker_ReadIndexBatching_AliasesBeforeHandle_CommitPending(t *testi
 	default:
 	}
 
-	// Force commitPending to enter the fast path.
+	// Force the commitPending fast path.
 	node.commitPending.Store(true)
 
-	// Clear events.
 	cb.seqMu.Lock()
 	cb.events = nil
 	cb.seqMu.Unlock()
 
-	// Deliver multiple ReadIndex keys while commitPending is true.
 	for i := uint64(600); i < 604; i++ {
 		if !node.DeliverReadIndex(i) {
 			t.Fatalf("DeliverReadIndex(%d) should succeed", i)
@@ -852,36 +853,28 @@ func TestStepWorker_ReadIndexBatching_AliasesBeforeHandle_CommitPending(t *testi
 	sw.processReady()
 
 	events := cb.getEvents()
-
-	// In the commitPending path with a multi-node cluster, ReadIndex
-	// may not resolve immediately (needs heartbeat quorum). But the
-	// OnReadIndexBatched call must still happen, and if OnReadyToRead
-	// fires in the same cycle, it must come after.
-	batchedIdx := -1
+	batchedIdx, readyIdx := -1, -1
 	for i, ev := range events {
-		if ev.kind == eventBatched {
+		if ev.kind == eventBatched && batchedIdx == -1 {
 			batchedIdx = i
-			break
+		}
+		if ev.kind == eventReadyToRead && readyIdx == -1 {
+			readyIdx = i
 		}
 	}
 	if batchedIdx == -1 {
 		t.Fatal("OnReadIndexBatched was not called during commitPending path")
 	}
-
-	// If OnReadyToRead also fired (single-node or quorum already
-	// satisfied), verify ordering.
-	for i, ev := range events {
-		if ev.kind == eventReadyToRead {
-			if i <= batchedIdx {
-				t.Fatalf("OnReadyToRead (event %d) fired before "+
-					"OnReadIndexBatched (event %d) during commitPending",
-					i, batchedIdx)
-			}
-			break
-		}
+	if readyIdx == -1 {
+		t.Fatal("OnReadyToRead was not called during commitPending path; " +
+			"a single voter resolves the read in the same cycle")
+	}
+	if batchedIdx >= readyIdx {
+		t.Fatalf("OnReadIndexBatched (event %d) must fire BEFORE "+
+			"OnReadyToRead (event %d) during commitPending; aliases would be orphaned",
+			batchedIdx, readyIdx)
 	}
 
-	// Verify batch content.
 	batchEvent := events[batchedIdx]
 	if batchEvent.batchKey != 600 {
 		t.Errorf("batchKey = %d, want 600", batchEvent.batchKey)
@@ -893,6 +886,16 @@ func TestStepWorker_ReadIndexBatching_AliasesBeforeHandle_CommitPending(t *testi
 		if batchEvent.keys[i] != want {
 			t.Errorf("aliasKeys[%d] = %d, want %d", i, batchEvent.keys[i], want)
 		}
+	}
+	found := false
+	for _, key := range events[readyIdx].keys {
+		if key == 600 {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Errorf("OnReadyToRead did not contain batchKey 600; keys: %v", events[readyIdx].keys)
 	}
 
 	if remaining := node.DrainReadIndex(nil); len(remaining) != 0 {

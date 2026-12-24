@@ -22,7 +22,9 @@ package sm
 // Reserved Result.Value constants used internally by the RSM layer to
 // signal session-related conditions back through the apply pipeline.
 // These values occupy the high end of the uint64 range (alongside the
-// session series ID sentinels) and must not be used by application code.
+// session series ID sentinels). Application code must not return
+// ResultSessionExpired. A state machine returns ResultInvalidCommand for an
+// entry it cannot decode, and only then.
 const (
 	// ResultSessionExpired is the reserved Result.Value set by the RSM
 	// when a session-managed entry references an unregistered clientID.

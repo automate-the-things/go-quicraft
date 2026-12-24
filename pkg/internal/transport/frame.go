@@ -88,10 +88,15 @@ const (
 const MaxReplicationPayloadBytes = int(MaxFrameSize) - FrameHeaderSize - batchFramingReserve
 
 // config.MaxReplicationPayloadBytes duplicates this value because this package
-// imports pkg/config (so config cannot import back). This assertion fails the
-// build if the two ever drift: config uses it to reject a MaxApplyEntrySize
-// that would make raft build replication batches this transport cannot frame.
-const _ = uint64(MaxReplicationPayloadBytes) - config.MaxReplicationPayloadBytes
+// imports pkg/config (so config cannot import back). These two assertions fail
+// the build if the two ever drift: each subtraction overflows uint64 when its
+// right side is the larger value. config uses the value to reject a
+// MaxApplyEntrySize that would make raft build replication batches this
+// transport cannot frame.
+const (
+	_ = uint64(MaxReplicationPayloadBytes) - config.MaxReplicationPayloadBytes
+	_ = config.MaxReplicationPayloadBytes - uint64(MaxReplicationPayloadBytes)
+)
 
 // Send-side framing admission control.
 //
