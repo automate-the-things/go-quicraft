@@ -2132,30 +2132,23 @@ func (p *snapshotPool) recordedCompactionRemoves(req snapshotRequest, node *Node
 // recordedArtifactDir returns the directory of the recorded snapshot's
 // artifact, resolved as recovery resolves it (chooseRecoverySnapshot): the
 // recorded Filepath, or, for a record without one, the directory on disk
-// named for the recorded index. Recovery replaces removed entries from that
-// directory, so it is checked before any entry goes. Only a replica with
-// no snapshotter (a witness) has no artifact; it returns "". A record with
+// named for the recorded index (recordedSnapshotDir, under the
+// snapshot-directory lock that rule needs). Recovery replaces removed entries
+// from that directory, so it is checked before any entry goes. An empty
+// Filepath does not mean a witness: only a replica configured as a witness
+// has no artifact to verify, and it returns "". A record with
 // no Filepath and no directory for its index is ErrSnapshotNotFound, as it
 // is for recovery: nothing could replace what compaction removed.
 func (p *snapshotPool) recordedArtifactDir(req snapshotRequest, node *Node, rec logdb.Snapshot) (string, error) {
+	if node.Config().IsWitness {
+		return "", nil
+	}
 	if rec.Filepath != "" {
 		return rec.Filepath, nil
 	}
-	if node.Snapshotter() == nil {
-		return "", nil
-	}
 	node.LockSnapshotDir()
-	dirs, err := listSnapshotDirs(node.SnapshotDir(), req.shardID, req.replicaID)
-	node.UnlockSnapshotDir()
-	if err != nil {
-		return "", err
-	}
-	for _, d := range dirs {
-		if d.index == rec.Index {
-			return d.path, nil
-		}
-	}
-	return "", ErrSnapshotNotFound
+	defer node.UnlockSnapshotDir()
+	return recordedSnapshotDir(node.SnapshotDir(), req.shardID, req.replicaID, rec)
 }
 
 func (p *snapshotPool) compactCoveredLog(req snapshotRequest, node *Node, snapshotIndex uint64) (LogCompaction, bool) {
@@ -2711,11 +2704,8 @@ func (p *snapshotPool) chooseRecoverySnapshot(req snapshotRequest) (logdb.Snapsh
 		return logdb.Snapshot{}, "", 0, nil
 	}
 	// Prefer the filepath stored in LogDB metadata; fall back to the directory
-	// on disk named for the recorded index.
-	if logdbSnap.Filepath != "" {
-		return logdbSnap, logdbSnap.Filepath, logdbSnap.Index, nil
-	}
-	dirs, dirErr := listSnapshotDirs(req.node.SnapshotDir(), req.shardID, req.replicaID)
+	// on disk named for the recorded index (recordedSnapshotDir).
+	dir, dirErr := recordedSnapshotDir(req.node.SnapshotDir(), req.shardID, req.replicaID, logdbSnap)
 	if dirErr != nil {
 		return logdb.Snapshot{}, "", 0, &SnapshotError{
 			ShardID:   req.shardID,
@@ -2724,20 +2714,33 @@ func (p *snapshotPool) chooseRecoverySnapshot(req snapshotRequest) (logdb.Snapsh
 			Err:       dirErr,
 		}
 	}
+	return logdbSnap, dir, logdbSnap.Index, nil
+}
+
+
+// recordedSnapshotDir resolves the directory of a recorded snapshot's
+// artifact, the one rule recovery (chooseRecoverySnapshot) and a compaction
+// against the record (recordedArtifactDir) share: the recorded Filepath, or,
+// for a record without one, the directory under snapDir named for the
+// recorded index. Any other directory holds state at a different index than
+// the one the apply frontier is stamped with: a newer one would replay
+// entries twice, an older one would skip them, so no such directory is
+// taken; the result is ErrSnapshotNotFound. The caller holds the node's
+// snapshot-directory lock (Node.LockSnapshotDir) when the path is empty.
+func recordedSnapshotDir(snapDir string, shardID, replicaID uint64, rec logdb.Snapshot) (string, error) {
+	if rec.Filepath != "" {
+		return rec.Filepath, nil
+	}
+	dirs, err := listSnapshotDirs(snapDir, shardID, replicaID)
+	if err != nil {
+		return "", err
+	}
 	for _, d := range dirs {
-		if d.index == logdbSnap.Index {
-			return logdbSnap, d.path, logdbSnap.Index, nil
+		if d.index == rec.Index {
+			return d.path, nil
 		}
 	}
-	// Any other directory holds state at a different index than the one the
-	// apply frontier is stamped with: a newer one would replay entries twice,
-	// an older one would skip them. Refuse rather than guess.
-	return logdb.Snapshot{}, "", 0, &SnapshotError{
-		ShardID:   req.shardID,
-		ReplicaID: req.replicaID,
-		Save:      false,
-		Err:       ErrSnapshotNotFound,
-	}
+	return "", ErrSnapshotNotFound
 }
 
 // decryptSnapshotToAnonymousScratch decrypts the encrypted snapshot data file
