@@ -16,6 +16,7 @@ package waldb
 
 import (
 	"errors"
+	"io/fs"
 	"log/slog"
 	"path/filepath"
 	"sort"
@@ -105,7 +106,9 @@ type RepairResult struct {
 
 	// SegmentsDeleted lists the higher-numbered segments removed from the same
 	// shard. They sit above a truncation point, so they are unreachable by the
-	// prefix-validity rule whatever they contain.
+	// prefix-validity rule whatever they contain. A Repair that fails after it
+	// has started deleting still lists the segments already removed, beside
+	// the error.
 	SegmentsDeleted []uint64
 }
 
@@ -206,11 +209,17 @@ func Repair(dir string, target RepairTarget, opts ...Option) (RepairResult, erro
 	// — readmitting exactly the records the operator authorized destroying, with
 	// a hole where the cut was. That is the double-vote case syncDirFS exists
 	// for, arrived at from the one code path an operator drives by hand.
+	//
+	// A failure from here on is reported with the segments already gone, so
+	// the operator's record of what this node lost is complete even when the
+	// repair stopped part way: a failed discard lists the segments it removed
+	// before it stopped (removed, but not proven durable, when the directory
+	// fsync is what failed), and a failed truncation lists them all.
 	if err := shard.discardSegmentsAbove(orphans); err != nil {
-		return RepairResult{}, err
+		return RepairResult{SegmentsDeleted: shard.segmentsGone(orphans)}, err
 	}
 	if err := shard.truncateCorruptSegment(target.SegmentID, cleanEnd); err != nil {
-		return RepairResult{}, &RecoveryError{SegmentID: target.SegmentID, Err: err}
+		return RepairResult{SegmentsDeleted: orphans}, &RecoveryError{SegmentID: target.SegmentID, Err: err}
 	}
 
 	slog.Warn("waldb: WAL repair complete; this node has lost its most recent "+
@@ -323,6 +332,21 @@ func (s *walShard) segmentIDsAbove(segID uint64) ([]uint64, error) {
 	}
 	sort.Slice(above, func(i, j int) bool { return above[i] < above[j] })
 	return above, nil
+}
+
+// segmentsGone returns the IDs, in the order given, whose segment files no
+// longer exist in the shard directory. A failed Repair reports them so the
+// result names every segment it destroyed before it stopped; a file whose
+// absence cannot be confirmed is not listed.
+func (s *walShard) segmentsGone(ids []uint64) []uint64 {
+	var gone []uint64
+	for _, id := range ids {
+		_, err := s.fs.Stat(filepath.Join(s.dir, segmentFilename(id)))
+		if errors.Is(err, fs.ErrNotExist) {
+			gone = append(gone, id)
+		}
+	}
+	return gone
 }
 
 // RepairOffsetMismatchError reports a repair whose TruncateAt is not the clean

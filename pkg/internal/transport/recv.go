@@ -732,6 +732,12 @@ func (t *QUICTransport) verifyInboundPeer(conn *quic.Conn) bool {
 	ctx, cancel := context.WithTimeout(conn.Context(), t.cfg.DialTimeout)
 	defer cancel()
 	if err := verifyPeerInbound(ctx, conn, v, t.cfg.Wire); err != nil {
+		if t.peerProofLost(err) != nil {
+			// The connection went away, or this host is stopping: not
+			// admitted, and not reported as a refused peer.
+			_ = conn.CloseWithError(QUICErrShutdown, "connection ended during peer verification")
+			return false
+		}
 		_ = conn.CloseWithError(QUICErrPeerProof, closeReasonRedacted)
 		t.reportPeerRefused(remoteAddrOf(conn), err)
 		// A refused dial reaches OnPeerVerificationFailed with its
@@ -742,20 +748,32 @@ func (t *QUICTransport) verifyInboundPeer(conn *quic.Conn) bool {
 	return true
 }
 
+// peerProofLost returns the error of a peer-verification exchange that
+// ended because its connection did (errPeerProofConnLost) or because this
+// host is stopping, or nil when err is the peer's refusal. Such a
+// connection is not admitted, but its peer is not reported as refused.
+func (t *QUICTransport) peerProofLost(err error) error {
+	if errors.Is(err, errPeerProofConnLost) {
+		return err
+	}
+	if cause := context.Cause(t.shutdownCtx); cause != nil {
+		return fmt.Errorf("%w: this host is stopping: %w", errPeerProofConnLost, cause)
+	}
+	return nil
+}
+
 // reportPeerRefused records one peer refused by the peer-verification
 // exchange: it counts it as a protocol violation, logs it at that sampled
 // rate with the full reason (the peer was sent only the redacted phrase),
 // and hands it to Config.OnPeerRefused. The metrics collector and
-// OnPeerRefused run under recover and the log line on the contained
-// diagnostics worker (supervise.LogContained), so none of the three can
-// stop the refusal or its events.
+// OnPeerRefused run isolated (deliverEvent) and the log line on the
+// contained diagnostics worker (supervise.LogContained), so a panic or
+// runtime.Goexit in any of the three can stop neither the refusal nor the
+// events and the cooldown its caller settles after it.
 func (t *QUICTransport) reportPeerRefused(remote string, err error) {
 	t.peerRefusals.Add(1)
 	if m := t.metrics; m != nil {
-		func() {
-			defer func() { _ = recover() }()
-			m.IncMessagesDropped(0, 0, dropReasonProtocolViolation)
-		}()
+		deliverEvent(func() { m.IncMessagesDropped(0, 0, dropReasonProtocolViolation) })
 	}
 	if t.protocolViolationLogDue() {
 		supervise.LogContained(func() {
@@ -766,12 +784,9 @@ func (t *QUICTransport) reportPeerRefused(remote string, err error) {
 			)
 		})
 	}
-	cb := t.cfg.OnPeerRefused
-	if cb == nil {
-		return
+	if cb := t.cfg.OnPeerRefused; cb != nil {
+		deliverEvent(func() { cb(remote, err) })
 	}
-	defer func() { _ = recover() }()
-	cb(remote, err)
 }
 
 // PeerRefusals returns how many peers the peer-verification exchange has
