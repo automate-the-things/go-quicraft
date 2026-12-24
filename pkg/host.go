@@ -8375,7 +8375,7 @@ func (h *Host) RequestLeaderTransfer(ctx context.Context, shardID, targetReplica
 	}
 
 	// A failed shard steps nothing, so a transfer is refused as every other
-	// request on it is, not queued into an inbox nobody drains.
+	// request on it is, not reported as ErrSystemBusy by its closed inbox.
 	if engNode := h.engine.GetNode(shardID); engNode != nil && engNode.IsFailed() {
 		return ErrShardFailed
 	}
