@@ -41,8 +41,8 @@ type reclaimFS struct {
 	failFlush   func(flush, unlinked int) bool
 	failReadDir func(unlinked int) bool
 	failRemove  func(unlinked int) bool
-	// afterRemove runs once a file is gone.
-	afterRemove func()
+	// afterRemove runs once a file is gone; Remove returns its error.
+	afterRemove func() error
 }
 
 // arm sets the directory, clears the counts and installs the hooks set does.
@@ -99,7 +99,7 @@ func (f *reclaimFS) Remove(name string) error {
 	after := f.afterRemove
 	f.mu.Unlock()
 	if after != nil {
-		after()
+		return after()
 	}
 	return nil
 }
@@ -513,6 +513,88 @@ func TestReclaim_PartialCollectionIsFlushed(t *testing.T) {
 // TestReclaim_AbnormalUnlinkIsFlushedByNextPass ends the collection abnormally
 // right after its only unlink. The next compaction unlinks nothing and still
 // flushes the directory, before it raises the epoch floor.
+// TestReclaim_FailedFirstRemoval stops the collection before it counts a
+// deleted file. A removal that reported an error may have unlinked the file
+// all the same, so the directory is flushed before the epoch floor rises and
+// before the note of the replaced suffix goes. A collection that could not
+// list the directory removed nothing and flushes nothing.
+func TestReclaim_FailedFirstRemoval(t *testing.T) {
+	always := func(int) bool { return true }
+	for _, tc := range []struct {
+		name              string
+		set               func(f *reclaimFS)
+		unlinked, flushes int
+	}{
+		{"file gone", func(f *reclaimFS) { f.afterRemove = func() error { return errReclaimFault } }, 1, 1},
+		{"file left", func(f *reclaimFS) { f.failRemove = always }, 0, 1},
+		{"directory not listed", func(f *reclaimFS) { f.failReadDir = always }, 0, 0},
+	} {
+		for _, p := range []reclaimPath{
+			{"Compact", func(db *DB) error { return db.Compact(replacedShardID, replicaA) }},
+			{"RemoveNodeData", func(db *DB) error { return db.RemoveNodeData(replacedShardID, replicaC) }},
+		} {
+			t.Run(tc.name+"/"+p.name, func(t *testing.T) {
+				barrier := newTestBarrier(t)
+				fsys := &reclaimFS{FS: defaultFS()}
+				db := openReplacedDB(t, t.TempDir(), WithFS(fsys), WithBarrier(barrier))
+				defer func() { _ = db.Close() }()
+
+				// The older segment holds epoch 1 and entries 6-10 of
+				// replicaA, which the active segment replaces at epoch 2.
+				mustSave(t, db, replicaA, makeEntries(1, 10, 1))
+				rotateTo(t, db, replacedShardID)
+				if _, err := barrier.Rotate(context.Background()); err != nil {
+					t.Fatalf("barrier.Rotate: %v", err)
+				}
+				mustSave(t, db, replicaA, makeEntries(6, 2, 2))
+				mustSave(t, db, replicaB, makeEntries(1, 5, 1))
+				mustSave(t, db, replicaC, makeEntries(1, 5, 1))
+				mustRemoveTo(t, db, replicaA, 5)
+
+				// Publishing the compaction floors flushes the same directory,
+				// so it is done before the flushes are counted.
+				shard := db.getShard(replacedShardID)
+				shard.mu.Lock()
+				err := shard.publishCompactionFloorsLocked()
+				shard.mu.Unlock()
+				if err != nil {
+					t.Fatalf("publishCompactionFloorsLocked: %v", err)
+				}
+
+				fsys.arm(shard.dir, tc.set)
+				err = p.run(db)
+				if p.name == "Compact" && !errors.Is(err, errReclaimFault) {
+					t.Fatalf("Compact = %v, want the injected failure", err)
+				}
+				if p.name != "Compact" && err != nil {
+					t.Fatalf("%s: %v", p.name, err)
+				}
+				if n, flushes := fsys.counts(); n != tc.unlinked || flushes != tc.flushes {
+					t.Fatalf("unlinked %d segments with %d flushes, want %d and %d",
+						n, flushes, tc.unlinked, tc.flushes)
+				}
+				assertEpochFloor(t, db, 1)
+				if notes := replacementNotes(db); len(notes) != 1 {
+					t.Fatalf("notes after the failed pass = %+v, want one", notes)
+				}
+				assertStopped(t, db, false)
+
+				// Only a file the first pass left is unlinked and flushed now.
+				fsys.arm(shard.dir, nil)
+				mustCompactShard(t, db)
+				want := 1 - tc.unlinked
+				if n, flushes := fsys.counts(); n != want || flushes != want {
+					t.Fatalf("the second pass unlinked %d segments with %d flushes, want %d of each", n, flushes, want)
+				}
+				assertEpochFloor(t, db, 2)
+				if notes := replacementNotes(db); len(notes) != 0 {
+					t.Fatalf("notes after the second pass = %+v, want none", notes)
+				}
+			})
+		}
+	}
+}
+
 func TestReclaim_AbnormalUnlinkIsFlushedByNextPass(t *testing.T) {
 	for _, p := range reclaimPaths {
 		t.Run(p.name, func(t *testing.T) {
@@ -520,7 +602,7 @@ func TestReclaim_AbnormalUnlinkIsFlushedByNextPass(t *testing.T) {
 			db := buildReclaimable(t, fsys, 1)
 			dir := db.getShard(replacedShardID).dir
 			fsys.arm(dir, func(f *reclaimFS) {
-				f.afterRemove = func() { panic("abnormal remove") }
+				f.afterRemove = func() error { panic("abnormal remove") }
 			})
 			runAbnormal(t, p.name, func() { _ = p.run(db) })
 			if n, _ := fsys.counts(); n != 1 {
