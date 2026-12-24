@@ -1510,26 +1510,40 @@ func (t *QUICTransport) retryStreamOnFreshConn(shard *streamShard, key streamKey
 	// a live stream at this key. Overwriting it would leak that stream
 	// (and its flow-control window), which is exactly the peer-restart
 	// churn scenario this path handles.
+	var stale *quic.Stream
 	shard.mu.Lock()
 	if existingRetry, ok := shard.streams[key]; ok {
 		retryOwner := shard.owners[key]
-		shard.mu.Unlock()
-		closeStreamQuietly(retryStream, "transport: duplicate retry stream close failed", target, shardID)
-		if !t.connServes(retryOwner, want) {
-			// Cached meanwhile on a connection to another peer.
-			return nil, &DialError{Target: target, Err: &DialIdentityError{}}
+		if retryOwner == nil || t.isLivePooled(target, retryOwner) {
+			shard.mu.Unlock()
+			closeStreamQuietly(retryStream, "transport: duplicate retry stream close failed", target, shardID)
+			if !t.connServes(retryOwner, want) {
+				// Cached meanwhile on a connection to another peer.
+				return nil, &DialError{Target: target, Err: &DialIdentityError{}}
+			}
+			return existingRetry, nil
 		}
-		return existingRetry, nil
+		// The entry's connection has left the pool and its streams are
+		// about to be evicted: judging it by identity would read the
+		// already removed peer entry. Replace it instead.
+		shard.drop(key)
+		stale = existingRetry
 	}
 	if !t.isLivePooled(target, retryConn) {
 		// The retry's connection left the pool too: fail this send rather
 		// than pool a stream nothing sweeps, and do not retry again.
 		shard.mu.Unlock()
+		if stale != nil {
+			closeStreamQuietly(stale, "transport: stale retry stream close failed", target, shardID)
+		}
 		closeStreamQuietly(retryStream, "transport: unpooled retry stream close failed", target, shardID)
 		return nil, ErrStreamClosed
 	}
 	shard.put(key, retryStream, retryConn)
 	shard.mu.Unlock()
+	if stale != nil {
+		closeStreamQuietly(stale, "transport: stale retry stream close failed", target, shardID)
+	}
 	return retryStream, nil
 }
 
@@ -2696,8 +2710,9 @@ func (t *QUICTransport) evictStream(target string, shardID uint64, isHeartbeat b
 
 // dropFailedStreamConn tears down the connection a stream write failed on,
 // and only that connection. The failed stream's owner is read from its shard
-// first; the shard lock is released before connMu is taken (the two are
-// never nested) and every close runs with neither held.
+// first; the shard lock is released before connMu is taken (where both are
+// held, the order is shard.mu, then connMu: see isLivePooled) and every
+// close runs with neither held.
 //
 //   - Still pooled with a known owner: the owner is unpooled by
 //     compare-and-delete, so a healthy connection that replaced it for the

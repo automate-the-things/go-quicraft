@@ -9,3 +9,6 @@
 - transport: a stream opened on a connection that left the pool before the
   stream was pooled (for example after `CloseMember`) is no longer pooled on
   it; the send retries once on the pooled connection (#1202).
+- transport: when a send's retry on a fresh connection finds a stream pooled
+  on a connection that has just left the pool, it replaces that stream instead
+  of failing the send as `identity_mismatch` (#1202).

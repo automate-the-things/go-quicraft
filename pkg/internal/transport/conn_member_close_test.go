@@ -832,6 +832,56 @@ func TestGetStream_ConnectionClosedByCloseMemberBeforeInsert(t *testing.T) {
 	}
 }
 
+// TestRetryStreamOnFreshConn_UnpooledEntryIsReplaced: a stream already at the
+// key on a connection that has left the pool (its peer entry deleted, its
+// streams not yet evicted) is replaced by the retry, not judged by identity:
+// the send succeeds on the pooled connection.
+func TestRetryStreamOnFreshConn_UnpooledEntryIsReplaced(t *testing.T) {
+	ms := newMembers(t, 2)
+	a, b := ms[0], ms[1]
+	target := b.addr()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	c0 := a.dial(t, b)
+	staleStream, err := c0.OpenStreamSync(ctx)
+	if err != nil {
+		t.Fatalf("open stream on C0: %v", err)
+	}
+	a.tr.removeConnection(target, c0)
+	c1 := a.dial(t, b)
+	if c1 == c0 {
+		t.Fatal("second dial returned the unpooled connection")
+	}
+	s1, err := c1.OpenStreamSync(ctx)
+	if err != nil {
+		t.Fatalf("open stream on C1: %v", err)
+	}
+	a.tr.removeConnection(target, c1)
+
+	idx := a.tr.streamIndexFor(1, false)
+	shard := &a.tr.streamShards[idx&(streamShardCount-1)]
+	key := streamKey{target: target, idx: idx}
+	shard.mu.Lock()
+	shard.put(key, staleStream, c0)
+	shard.mu.Unlock()
+
+	stream, err := a.tr.retryStreamOnFreshConn(shard, key, 1, b.id, c1, s1)
+	if err != nil {
+		t.Fatalf("retryStreamOnFreshConn: %v, want the stale entry replaced", err)
+	}
+	current := a.pooledTo(b)
+	if current == nil || current == c0 || current == c1 {
+		t.Fatalf("pooled connection after the retry: %v, want a fresh one", current)
+	}
+	shard.mu.Lock()
+	pooled, owner := shard.streams[key], shard.owners[key]
+	shard.mu.Unlock()
+	if pooled != stream || owner != current {
+		t.Fatalf("pooled stream is the returned one: %v, owned by the pooled connection: %v; want both", pooled == stream, owner == current)
+	}
+}
+
 // TestPreOpenHeartbeatStream_UnpooledConnectionIsNotInserted verifies that a
 // heartbeat pre-open whose connection left the pool, while still open, does
 // not pool its stream on that connection.
