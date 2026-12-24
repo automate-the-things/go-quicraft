@@ -10058,7 +10058,9 @@ func (h *Host) ImportSnapshot(ctx context.Context, shardID uint64, r io.Reader, 
 	// Admitted as RemoveData is, so Close waits for the import before it
 	// closes the LogDB and releases NodeHostDir. Close cancels the import's
 	// context when it begins; the import then rolls back and returns
-	// ErrClosed.
+	// ErrClosed. Any other error is joined with ErrClosed, not replaced: once
+	// the snapshot is recorded the import does not roll back, and its error
+	// (a failed log floor advance, say) is what tells the caller to repeat it.
 	if !h.admitCloseWaiter(&h.importWG) {
 		return ErrClosed
 	}
@@ -10073,10 +10075,20 @@ func (h *Host) ImportSnapshot(ctx context.Context, shardID uint64, r io.Reader, 
 		}
 	}()
 	err := h.importSnapshot(ctx, shardID, r, opts...)
-	if err != nil && errors.Is(context.Cause(ctx), ErrClosed) {
+	if err == nil {
+		return nil
+	}
+	// Close has begun when closeStartC is closed, whether or not the watcher
+	// above has cancelled ctx yet.
+	select {
+	case <-h.closeStartC:
+	default:
+		return err
+	}
+	if errors.Is(err, ErrCanceled) || errors.Is(err, context.Canceled) || errors.Is(err, ErrClosed) {
 		return ErrClosed
 	}
-	return err
+	return errors.Join(ErrClosed, err)
 }
 
 // importSnapshot is ImportSnapshot once the call is admitted.
@@ -11479,7 +11491,8 @@ func (h *Host) Close() error {
 		// launched before exiting. The transport is still up, so these sends
 		// complete normally. Because no new sends can be started after
 		// engine.Stop(), this Wait() races with no concurrent Add.
-		// The wait has no timeout: each send ends at its chunk deadlines.
+		// The wait has no timeout: each send ends when it completes or a
+		// chunk deadline passes.
 		if ts, ok := h.sender.(*transportSender); ok {
 			h.waitWarnSlow(ts.Wait, "host close still waiting for snapshot sends; "+
 				"each ends when it completes or a chunk deadline passes, and "+

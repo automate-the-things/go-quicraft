@@ -15,6 +15,7 @@
 package quicraft
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -28,6 +29,9 @@ import (
 	"time"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
+	"github.com/jeremyhahn/go-quicraft/pkg/internal/engine"
+	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
+	"github.com/jeremyhahn/go-quicraft/pkg/logdb/memdb"
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 )
 
@@ -252,6 +256,12 @@ func TestHostClose_CloseWaitsForRunningImport(t *testing.T) {
 		t.Fatalf("ImportSnapshot = %v, want ErrClosed", err)
 	}
 	final := treeState(t, root)
+	snapName := filepath.Base(engine.SnapshotSaveDir("", f.shardID, f.replicaID, 42))
+	for path := range final {
+		if name := filepath.Base(path); strings.HasPrefix(name, engine.ImportStageDirPrefix) || name == snapName {
+			t.Fatalf("%s is left after the cancelled import: it did not roll back", path)
+		}
+	}
 	for path, st := range final {
 		if after[path] != st {
 			t.Fatalf("%s changed after Close returned (%q, then %q): the import still "+
@@ -308,5 +318,103 @@ func TestHostClose_WarnsOnHeldSnapshotSend(t *testing.T) {
 	}
 	if n := strings.Count(logs.String(), want); n != 1 {
 		t.Fatalf("WARN logged %d times, want once", n)
+	}
+}
+
+// TestHostClose_CloseWaitsForRunningStopReplica: a Close that begins while a
+// StopReplica is still in its state machine's Close waits for it as it does
+// for a StopShard, and joins its error into its own result.
+func TestHostClose_CloseWaitsForRunningStopReplica(t *testing.T) {
+	h := newTestHost(t)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+	create := func(uint64, uint64) interface{} {
+		return &gatedCloseSM{entered: entered, release: release}
+	}
+	if err := h.StartShard(map[uint64]string{1: "127.0.0.1:5000"}, false, create, testShardConfig(1, 1)); err != nil {
+		t.Fatalf("StartShard: %v", err)
+	}
+
+	stopErr := make(chan error, 1)
+	go func() { stopErr <- h.StopReplica(1, 1) }()
+	awaitSignal(t, entered, "StopReplica did not reach the state machine's Close")
+
+	closeErr := make(chan error, 1)
+	go func() { closeErr <- h.Close() }()
+	if err := waitForGoroutineIn(closeWaitsDeadline, "(*Host).awaitCloseWaiters"); err != nil {
+		t.Fatalf("Close did not wait for the running StopReplica: %v", err)
+	}
+	select {
+	case err := <-closeErr:
+		t.Fatalf("Close returned %v while StopReplica was still closing the state machine", err)
+	default:
+	}
+
+	releaseOnce.Do(func() { close(release) })
+	if err := awaitCloseResult(t, stopErr, "StopReplica"); !errors.Is(err, errCloseSM) {
+		t.Fatalf("StopReplica = %v, want the state machine's Close error", err)
+	}
+	if err := awaitCloseResult(t, closeErr, "Close"); !errors.Is(err, errCloseSM) {
+		t.Fatalf("Close = %v, want it to join the state machine Close error of the "+
+			"StopReplica it waited for", err)
+	}
+}
+
+// closeGatedFloorDB fails RemoveEntriesTo once Close has begun: it signals
+// entered, waits for begun to close and returns errImportTransient.
+type closeGatedFloorDB struct {
+	logdb.LogDB
+	entered chan struct{}
+	begun   <-chan struct{}
+}
+
+func (d *closeGatedFloorDB) RemoveEntriesTo(uint64, uint64, uint64) error {
+	close(d.entered)
+	select {
+	case <-d.begun:
+	case <-time.After(closeWaitsDeadline):
+	}
+	return errImportTransient
+}
+
+// TestHostClose_ImportErrorAfterCloseBeganIsKept: an import that recorded its
+// snapshot and then failed to advance the log floor after Close began returns
+// that failure joined with ErrClosed, not a bare ErrClosed that reads as
+// "rolled back".
+func TestHostClose_ImportErrorAfterCloseBeganIsKept(t *testing.T) {
+	const shardID, replicaID uint64 = 7, 3
+	cfg := testHostConfig(t)
+	real := memdb.New()
+	db := &closeGatedFloorDB{LogDB: real, entered: make(chan struct{})}
+	h, err := NewHost(cfg, WithLogDB(db), WithoutTransport(), WithoutEncryption())
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+	db.begun = h.closeStartC
+	if err := real.SaveBootstrap(shardID, replicaID, logdb.Bootstrap{
+		Addresses: map[uint64]string{replicaID: "127.0.0.1:5000"},
+	}); err != nil {
+		t.Fatalf("SaveBootstrap: %v", err)
+	}
+	artifact := buildSnapshotArtifact(t, 900, 5, 0, proto.Membership{},
+		snapshotEnvelope([]byte("CLOSE-DURING-FLOOR")))
+
+	importErr := make(chan error, 1)
+	go func() {
+		importErr <- h.ImportSnapshot(context.Background(), shardID, bytes.NewReader(artifact))
+	}()
+	awaitSignal(t, db.entered, "the import did not reach the log floor advance")
+
+	closeErr := make(chan error, 1)
+	go func() { closeErr <- h.Close() }()
+	err = awaitCloseResult(t, importErr, "ImportSnapshot")
+	if !errors.Is(err, ErrClosed) || !errors.Is(err, errImportTransient) {
+		t.Fatalf("ImportSnapshot = %v, want both ErrClosed and the log store's error", err)
+	}
+	if err := awaitCloseResult(t, closeErr, "Close"); err != nil {
+		t.Fatalf("Close = %v", err)
 	}
 }

@@ -762,7 +762,8 @@ Host.Close()
   |  6. engine.Stop() (ordered, below), then wait for wire-version switches
   |     in progress
   |  7. transportSender.Wait(): join snapshot sends the step workers started
-  |     (no timeout: each send ends at its chunk deadlines; a WARN after 2s)
+  |     (no timeout: each send ends when it completes or a chunk deadline
+  |     passes; a WARN after 2s)
   |  8. transport.Stop()
   |  9. For each shard: claim teardown (a concurrent StopShard owns a shard it
   |     claimed first), mark unloaded, cancel an in-progress

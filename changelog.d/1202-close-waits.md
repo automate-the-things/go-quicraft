@@ -10,5 +10,10 @@
   returns `ErrClosed`. A reader blocked in `Read` holds `Close` until `Read`
   returns.
 - host: when `Host.Close` has waited 2 seconds for snapshot sends still running,
-  it logs one WARN. The wait has no timeout: each send ends at its chunk
-  deadlines.
+  it logs one WARN. The wait has no timeout: each send ends when it completes
+  or a chunk deadline passes, so a large send that keeps making progress holds
+  `Close` for the whole transfer.
+- host: an `ImportSnapshot` that `Close` interrupted with an error other than
+  its cancellation returns that error joined with `ErrClosed`; an import whose
+  snapshot is already recorded is not rolled back and must be repeated with the
+  same artifact.

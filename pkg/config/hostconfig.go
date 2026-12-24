@@ -166,6 +166,10 @@ type MetricsConfig struct {
 // OnNodeDeleted, OnProposalDropped, OnReadIndexDropped and
 // OnNodeHostShuttingDown on the goroutine calling the Host method that caused
 // them. There is no ordering guarantee between the two classes.
+//
+// OnNodeUnloaded runs inside the StopShard or StopReplica that Close waits
+// for, so it must not call Close: the stop and Close would wait for each
+// other. The same holds for a state machine's Close and an import's reader.
 type EventListener struct {
 	// Raft events
 
@@ -420,6 +424,8 @@ type HostConfig struct {
 	// chunk deadline passes; Close logs a WARN when the wait passes 2s), for
 	// a StopShard or StopReplica still closing its state machine, and for an
 	// ImportSnapshot it cancelled whose reader is still blocked in Read.
+	// Each send's deadline is per chunk, so a large send that keeps making
+	// progress holds Close for the whole transfer.
 	ShutdownTimeout time.Duration
 
 	// MaxWALDiskSize is a disk ceiling in bytes for the filesystem holding
