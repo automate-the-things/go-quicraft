@@ -171,7 +171,7 @@ func TestRequestConfigChange_PreRegister_StopShardLeavesNoAddress(t *testing.T) 
 		if res.err == nil {
 			res.rs.Release()
 		}
-		t.Fatalf("the promotion on a stopped shard = %v, want ErrShardNotFound", res.err)
+		t.Errorf("the promotion on a stopped shard = %v, want ErrShardNotFound", res.err)
 	}
 	if got, err := h.registry.Resolve(1, replica); err == nil {
 		t.Fatalf("Resolve(1, %d) = %q after the stopped shard's rollback, want no address", replica, got)
