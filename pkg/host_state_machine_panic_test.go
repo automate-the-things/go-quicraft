@@ -27,8 +27,9 @@ import (
 )
 
 // The tests below pin how a panic in Lookup, Sync or PrepareSnapshot is
-// contained (docs/state-machines/engineering.md, "Propagation"): these only
-// read the state machine, so the panic must not fail the shard.
+// contained (docs/state-machines/engineering.md, "Propagation"): none of
+// them applies an entry, so the shard keeps running and the panic must not
+// fail it.
 
 // panicKind names the user callback a panicSwitch makes panic.
 type panicKind int32

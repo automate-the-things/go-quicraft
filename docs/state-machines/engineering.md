@@ -873,7 +873,7 @@ These live in the internal package to avoid an import cycle with `pkg`.
   Pending reads get the bare error. Requests arriving after the shard has
   failed are refused with the bare `ErrShardFailed`.
 - A panic in `Sync`, `PrepareSnapshot` or `SaveSnapshot` is the exception:
-  these only read your state, so the shard keeps running, and the requester
+  none of them applies an entry, so the shard keeps running, and the requester
   gets a `*SnapshotSavePanicError` inside its save error, which does not match
   `ErrShardFailed`.
 - `ErrApplyGap` fails the shard, deliberately.
