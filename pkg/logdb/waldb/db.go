@@ -5345,7 +5345,8 @@ func (db *DB) Compact(shardID, _ uint64) error {
 	// on it, and it proves nothing. An open that failed issued no flush, so
 	// it is returned and tried again at the next compaction.
 	dirSynced := true
-	if deleted > 0 || shard.unlinkUnsynced {
+	retriedUnlink := shard.unlinkUnsynced
+	if deleted > 0 || retriedUnlink {
 		flushFailed, syncErr := syncDirAfterUnlink(shard.fs, shard.dir)
 		shard.unlinkUnsynced = syncErr != nil
 		if syncErr != nil {
@@ -5372,9 +5373,10 @@ func (db *DB) Compact(shardID, _ uint64) error {
 	// floor past an epoch that segment still needs. The recompute is skipped
 	// entirely when GC failed (conservative: a too-low floor only defers DEK
 	// purging, never breaks recovery) and only needed when segments were
-	// actually deleted and a barrier is configured (otherwise segmentEpochs is
-	// empty).
-	if err == nil && deleted > 0 && dirSynced && shard.barrier != nil {
+	// actually deleted — by this pass, or by an earlier one whose directory
+	// sync this pass made good — and a barrier is configured (otherwise
+	// segmentEpochs is empty).
+	if err == nil && (deleted > 0 || retriedUnlink) && dirSynced && shard.barrier != nil {
 		shard.recomputeMinWriteEpochFromDisk()
 	}
 	shard.settleReplacementsLocked(durableSurvivors(comp.survivors, err == nil && dirSynced))
