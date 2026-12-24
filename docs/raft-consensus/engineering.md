@@ -1584,11 +1584,10 @@ follower paused in snapshot state until the next proposal.
 
 During quiesce the leader sends liveness probes (plain `broadcastHeartbeat`)
 instead of the normal heartbeat cadence, and **CheckQuorum keeps running**,
-paced by `livenessInterval` rather than `electionTimeout`. Freezing
-`electionTick` there would freeze the read lease as well: acks recorded before
-or during quiesce would never age, `hasValidLease` would compute a negative
-expiry and accept all of them, and a partitioned leader would keep answering
-ReadIndex from a stale committed index for the whole partition. Losing quorum
+paced by `livenessInterval` rather than `electionTimeout`. Without it a
+partitioned leader would never step down while quiesced. The read lease does
+not depend on this check: it ages by elapsed real time (Section 15) and lapses
+between liveness probes. Losing quorum
 steps the leader down exactly as in the normal path, and out of quiesce (see
 role changes below), so it campaigns after the normal election timeout.
 
@@ -1617,11 +1616,10 @@ NOT self-quiesce: entering quiesce on its own election timeout would suppress
 exactly the election a leaderless follower must run.
 
 **Activity detection**: `raft.recordActivity()` resets the inactivity counter
-and exits quiesce if active. Exiting also invalidates the read lease and zeroes
-`electionTick`, because the acks that earned the lease were recorded against a
-clock paced by the liveness interval, which says nothing about the followers'
-election timers once normal ticking resumes. Activity is recorded in five
-places:
+and exits quiesce if active. Exiting also discards the acks that earned the
+read lease, so the lease must be earned again, and zeroes `electionTick`, so the
+quorum check starts a full window at the normal cadence. Activity is recorded in
+five places:
 
 1. **Follower proposals** (`stepFollower`): a `Propose` at a follower exits
    quiesce before it is forwarded, or refused for want of a leader, so its
@@ -1635,8 +1633,10 @@ places:
    read is forwarded or refused for want of a leader.
 
 A leader that wakes does not tell its followers: there is no wake message.
-A follower stays quiesced until its own activity, an inbound `Replicate`, or
-its quiesced election timeout wakes it.
+A follower stays quiesced until its own activity, an inbound `Replicate`, its
+quiesced election timeout, or a message with a higher term that names no leader
+or a new one (a `RequestVote` it does not drop, for example) wakes it. A
+`RequestPreVote` does not, because it advances no term.
 
 **Role changes**: `becomeFollower` exits quiesce, and resets the idle count,
 when the replica was not a follower or when the leader becomes unknown or
@@ -2477,7 +2477,7 @@ Drains proposals from the MPSC `EntryQueue` and ReadIndex requests from the dedi
 
 **Campaign detection**: Scans outbound `RequestVote`/`RequestPreVote` messages and dispatches `OnCampaignLaunched(shardID, replicaID, term)` once for the first one in an update: a cold path (elections are seconds apart).
 
-**Message pipelining**: Separates `InstallSnapshot` messages (routed to `sender.SendSnapshot()` for chunked streaming) from regular protocol messages (batched through `sender.Send()`). Only free-order messages leave here, before the entries are persisted; that is what overlaps network and disk I/O. `Peer.FreeOrder` makes the split, so a `Replicate` of a term this update is the first to save waits for that save (Section 18). Ordered messages are carried on the `commitItem` and released by the commit worker after `SaveState`.
+**Message pipelining**: Separates `InstallSnapshot` messages (routed to `sender.SendSnapshot()` for chunked streaming) from regular protocol messages (batched through `sender.Send()`). Only free-order messages leave here, before the entries are persisted; that is what overlaps network and disk I/O. `Peer.FreeOrder` makes the split, so a `Replicate` of a term this update is the first to save waits for that save (Section 18). Ordered messages are carried on the `commitItem` and released by the commit worker after `SaveState`. `InstallSnapshot` is ordered, so the step worker sends it only where nothing is persisted: a read-only update, or memory mode, where it leaves after `Peer.Commit`.
 
 **In-flight guard**: `processReady` checks `node.commitPending.Load()`. When it is set the step worker does not call `GetUpdate`; it runs `processCommitPendingInbox` instead. That steps the queued messages, reads and proposals into the Peer under `raftMu`, confirms reads first (a `HeartbeatResp` can complete one), sends the free-order messages that result, and leaves the ordered ones for the next `GetUpdate`. It does not run while the shard's batch is held by a sealed barrier.
 
@@ -2485,7 +2485,7 @@ Drains proposals from the MPSC `EntryQueue` and ReadIndex requests from the dedi
 
 What prevents `Tick()` racing `Commit()` is the per-node `raftMu` mutex. Contention is small: both are short counter and marker updates. `raftMu` is **not reentrant**: event callbacks such as `OnLeaderUpdated` are invoked outside it, because a callback running under `raftMu` would block the commit worker for every shard that worker owns.
 
-`Peer.DrainFreeOrderMessages()` extracts only the free-order set (`Replicate`, `Ping`, `Heartbeat`, `Quiesce`, `RequestPreVote`, `RequestPreVoteResp`), plus a `HeartbeatResp` whose step left the hard state and log unchanged (Section 18); a `Replicate` stays while the leader's term is not yet durable (Section 18), and leaves ordered messages in the outbound buffer for the next `GetUpdate` cycle. Using the plain `DrainMessages()` here would silently drop a `RequestVoteResp` produced by `processCommitPendingInbox`, so elections could not complete during a commit+apply cycle. Nothing ordered is ever sent before the WAL persist completes.
+`Peer.DrainFreeOrderMessages()` extracts only the free-order set (`Replicate`, `Ping`, `Heartbeat`, `Quiesce`, `RequestPreVote`, `RequestPreVoteResp`, and a `ReadIndexResp` with `Reject` set), plus a `HeartbeatResp` whose step left the hard state and log unchanged (Section 18); a `Replicate` stays while the leader's term is not yet durable (Section 18), and leaves ordered messages in the outbound buffer for the next `GetUpdate` cycle. Using the plain `DrainMessages()` here would silently drop a `RequestVoteResp` produced by `processCommitPendingInbox`, so elections could not complete during a commit+apply cycle. Nothing ordered is ever sent before the WAL persist completes.
 
 **Deferred InstallSnapshot redelivery**: An `InstallSnapshot` that arrives while `commitPending` is set, or while the shard is recovering, is kept in `deferredSnapshots` rather than put back in the inbox (which would burn CPU in a drain-redeliver loop). Only the newest one per shard is kept; the sender of a superseded one is answered. When the shard becomes processable again, `redeliverDeferredSnapshots` puts it back in the inbox with its origin unchanged, and keeps it for a later retry if the inbox is full. Only an install the host itself submitted, after its chunked receive completed, is accepted: an `InstallSnapshot` of remote origin is dropped and logged at WARN. Pausing a shard discards its queued and deferred messages; the leader sends them again.
 

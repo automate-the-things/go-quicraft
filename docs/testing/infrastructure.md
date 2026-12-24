@@ -187,8 +187,9 @@ target runs it.
 
 `make ci-fault-linearizability` runs every `TestFaults_` case: partitions,
 loss with delay and reordering, membership churn, snapshot recovery, leadership
-transfer, and all of them at once, each under the Porcupine checker. Replay a
-failure with `QUICRAFT_FAULT_SEED=<logged seed>`.
+transfer, and all of them at once, each under the Porcupine checker, plus the
+harness checks that start no cluster. Replay a failure with
+`QUICRAFT_FAULT_SEED=<logged seed>`.
 
 `TestFaults_Partitions` runs once with ReadIndex reads and once with LeaseRead
 on. Its plan runs each kind of cut (isolated leader, minority split, one
