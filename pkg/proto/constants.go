@@ -532,6 +532,16 @@ func ConfigChangeTypeName(t uint64) string {
 // storage. Violating this invariant can cause split-brain: a follower
 // could grant VoteResp before persisting its vote, crash, then vote
 // again for a different candidate in the same term.
+//
+// Replicate is free-order only once the leader's term and vote are on stable
+// storage. The reason is Log Matching: a leader that forgets its term in a
+// crash can win the same term again and send a different entry at the same
+// index and term. Raft Figure 2 asks only that currentTerm and votedFor be
+// saved before a server responds to RPCs. Every leader but a sole voter saved
+// them before its RequestVote left; a sole voter wins inside the step that
+// raised its term. The raft package holds a Replicate as ordered while its
+// term is not durable (see IsFreeOrder); this predicate, which sees only the
+// type, cannot.
 func IsFreeOrderMessage(msgType uint64) bool {
 	return msgType == Replicate || msgType == Ping ||
 		msgType == Heartbeat || msgType == Quiesce ||
@@ -555,6 +565,17 @@ func IsFreeOrderMessage(msgType uint64) bool {
 // vote, owed vote window and log at their durable values. That needs
 // the follower's durable state, which no message predicate can see, so the
 // decision lives in the raft package.
+//
+// Replicate is the reverse case: free-order here, but ordered while the
+// leader's term or vote differs from its hard state on stable storage. A
+// leader sends no entry of a term it could forget in a crash: it could win
+// the same term again and send a different entry at the same index and term,
+// which breaks Log Matching. Every drain in the engine, and every split but
+// one, asks the raft package (Peer.FreeOrder, Peer.DrainFreeOrderMessages),
+// which applies this predicate plus that rule. executePiggyback
+// (engine/commit.go) splits a piggyback update with IsFreeOrder alone; that
+// is safe because GetPiggybackUpdate has already withheld every Replicate of
+// a term not yet durable, so none reaches that split.
 func IsFreeOrder(m *Message) bool {
 	return IsFreeOrderMessage(m.Type) || (m.Type == ReadIndexResp && m.Reject)
 }

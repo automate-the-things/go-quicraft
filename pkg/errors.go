@@ -383,7 +383,8 @@ var (
 
 	// ErrLeaderHandlerNotRegistered is returned by ExecuteOnLeader when the
 	// shard's leader has no LeaderHandler registered for the shard (see
-	// Host.RegisterLeaderHandler). The request was not executed.
+	// Host.RegisterLeaderHandler). This leader did not execute the request;
+	// an attempt under an earlier term may have.
 	ErrLeaderHandlerNotRegistered = errors.New("quicraft: no leader handler registered for shard")
 
 	// ErrDraining is returned when a new proposal or read-index request
@@ -412,7 +413,8 @@ var (
 	// FileSize the snapshot's LogDB record claims. The second is the cause
 	// inside a *HostInitError with Field "snapshot_integrity" from StartShard;
 	// a runtime recovery that meets it is rejected rather than failing the shard
-	// (see SnapshotError). It is the engine's own sentinel, so both match.
+	// (see SnapshotError). ExportSnapshot refuses such a file too, before it
+	// writes anything. It is the engine's own sentinel, so both match.
 	ErrSnapshotSizeMismatch = engine.ErrSnapshotSizeMismatch
 
 	// ErrSnapshotCorrupt is returned when an encrypted snapshot frame has a
@@ -470,6 +472,11 @@ var (
 	// when a member in the initial members map has a zero replica ID or an
 	// empty address.
 	ErrInvalidMember = errors.New("quicraft: invalid member")
+
+	// ErrInvalidNodeIdentity is returned by Host.CloseMemberConnections when
+	// the identity is not "spki:" followed by 64 hex digits, the form
+	// Host.NodeIdentity and NodeIdentityFromCertificate return.
+	ErrInvalidNodeIdentity = errors.New("quicraft: invalid node identity")
 
 	// ErrSnapshotTooLarge is the sentinel form of SnapshotTooLargeError,
 	// returned when an imported snapshot artifact exceeds the configured

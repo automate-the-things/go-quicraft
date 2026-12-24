@@ -720,8 +720,14 @@ Directory fsyncs:
   may create several levels, and POSIX durability needs each new directory's
   parent synced, or a crash after an acknowledged write can take the tree with
   it and the node boots with no term and no vote. The walk is
-  `fsutil.MkdirAllSyncedWith`, run through the database's `FS`, and it reaches
-  the filesystem root when nothing above the WAL root existed.
+  `fsutil.MkdirAllSyncedWith`, run through the database's `FS`. It fsyncs the
+  parent of the deepest existing ancestor, then creates the missing levels
+  top-down, fsyncing the directory that holds each new entry before it creates
+  the next level, and fsyncs the WAL root last; it reaches the filesystem root
+  when nothing above the WAL root existed. A level is created only after the
+  entry above it is durable, so an `Open` repeated after one that failed or was
+  killed part way makes every level durable, unless the parent of the deepest
+  existing level cannot be opened for lack of permission, which is tolerated.
 - When a lazy shard creates its directory, the WAL root is fsynced.
 - After each new segment is created, the shard directory is fsynced. If that
   fails, the segment is closed and the write fails.
@@ -825,6 +831,9 @@ file of another length is refused when the shard starts.
    write.
 3. Per node: log hold, bootstrap, latest snapshot metadata, compaction floor, the live
    entry range in 64 MiB batches (`reencryptBatchBytes`), then hard state.
+   A node known only by its compaction floor, which `ListNodeInfo` does not
+   return, is copied too and counted like any node: its floor is what refuses a
+   start on the compacted log. A retired replica's floor is not copied.
 
 - **Hard state goes last.** Each step is fsynced and the destination recovers at
   a prefix, so a crash mid-migration can lose state while keeping entries, never
@@ -844,8 +853,9 @@ file of another length is refused when the shard starts.
   `Reencrypt` fails with `ErrSnapshotReencryptRequired` rather than copy
   metadata pointing at a file the destination cannot decrypt. A node with no
   snapshot (`logdb.ErrNoSnapshot`) is copied without one.
-- **`dstDir` must be absent or empty.** It is checked before anything is
-  created or changed there; a destination holding anything is refused
+- **`dstDir` must be absent or empty.** A lock file left by an earlier open
+  does not count. It is checked before anything is created or changed there;
+  a destination holding anything else is refused
   (`Op` `"dest-not-empty"`, wrapping `fs.ErrExist`). The caller verifies the result and swaps the
   directories; a partial run never changes the source's Raft-visible content.
 - **Closing the destination is part of the migration.** Its error is reported
@@ -1001,6 +1011,42 @@ the DEK go while the segment reappears, and the next restart would fail with
 `*WALDecryptError`. Deferring the raise is always safe. A record that is sealed
 but not yet counted in the floor holds its epoch in the barrier, so a purge in
 between cannot take its DEK.
+
+### Compaction by stored log bytes
+
+The engine compacts a shard whose stored log passes `Config.SnapshotLogBytes`,
+or the shard holding the most when the host passes half of
+`HostConfig.MaxTotalInMemLogSize`. These rules decide what it removes:
+
+- **Every set limit has a trigger.** `SnapshotLogBytes` defaults to half of a
+  set `MaxInMemLogSize`, and to 1 when that half is 0, so a one-byte limit
+  still compacts. A host limit with no shard limit gets its own byte budget,
+  so it does not wait for the entry-count overhead.
+- **The kept suffix is counted in bytes.** Entries are read from the newest
+  end in batches of at most 64 entries and at most the bytes still allowed.
+  The read stops as soon as the kept bytes reach the budget, because a read
+  of size 0 means no limit. One large entry therefore cannot pull the whole
+  log into memory, or keep it from being removed.
+- **A retry against the recorded snapshot.** When a byte-triggered save
+  cannot advance past the recorded snapshot, the engine compacts against that
+  record. It reads the stored range first and does nothing, without opening
+  the artifact, when no stored entry lies at or below the compaction point.
+  Otherwise it verifies the artifact as recovery does, resolving an empty
+  `Filepath` to the snapshot directory at the record's index. Only a witness,
+  which keeps no artifact, skips the check. An artifact that is missing or
+  does not verify removes nothing.
+
+Nothing is removed that a verified snapshot does not cover, and never more
+than a lagging follower's retention allows.
+
+**Admission after a refusal.** A leader whose log memory is full refuses a
+follower's forwarded proposals with a `RateLimit` message carrying the full
+hint. The step worker sends that refusal without waiting for the pending
+commit, because it promises no persisted state. A follower applies it at once,
+without the ten-tick debounce that ordinary reports use. A follower above its
+limit keeps reporting while the shard is quiesced, and the report does not end
+quiesce. After a shard releases its last entry it holds no debounce, so the
+next oversized entry is refused at once.
 
 ### RemoveNodeData and retirement
 

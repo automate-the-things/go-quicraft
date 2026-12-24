@@ -122,6 +122,7 @@ func sentinelTable() []sentinelClassification {
 		{"ErrReplicaNotFound", ErrReplicaNotFound, false},
 		{"ErrInvalidRange", ErrInvalidRange, false},
 		{"ErrInvalidMember", ErrInvalidMember, false},
+		{"ErrInvalidNodeIdentity", ErrInvalidNodeIdentity, false},
 		{"ErrSnapshotTooLarge", ErrSnapshotTooLarge, false},
 		{"ErrTooManyWitnesses", ErrTooManyWitnesses, false},
 		{"ErrBreaksFullReplicaMajority", ErrBreaksFullReplicaMajority, false},

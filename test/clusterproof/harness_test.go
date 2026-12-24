@@ -2,12 +2,16 @@
 
 // Package clusterproof runs a three-replica quicraft cluster as three OS
 // processes, SIGKILLs a random replica for a number of cycles under
-// concurrent writes, restarts it on the same directories, and checks after
-// every cycle and at the end that every acknowledged write is on every
-// replica, read back through linearizable reads.
+// concurrent writes, and all three at once every fourth cycle, restarts
+// them on the same directories, and checks after every cycle and at the end
+// that every acknowledged write is on every replica, read back through
+// linearizable reads. A one-replica cycle also proves that writes and reads
+// were answered while the replica was down, and every replica's state
+// machine fails on an entry applied twice or out of order.
 //
 // Run it with `make test-clusterproof`; CLUSTERPROOF_ARGS passes the flags
-// below, e.g. CLUSTERPROOF_ARGS='-clusterproof.cycles=50 -clusterproof.seed=7'.
+// below, e.g. CLUSTERPROOF_TIMEOUT=1500s
+// CLUSTERPROOF_ARGS='-clusterproof.cycles=50 -clusterproof.seed=7'.
 // A failure prints the seed that reproduces the kill schedule.
 package clusterproof
 
@@ -58,6 +62,9 @@ const (
 	// downMin and downJitter set how long a killed replica stays down.
 	downMin    = 300 * time.Millisecond
 	downJitter = 1200 * time.Millisecond
+	// allKillEvery: every allKillEvery-th cycle SIGKILLs all replicas at
+	// once instead of one.
+	allKillEvery = 4
 	// warmupAcks is how many writes the cluster must acknowledge before the
 	// first kill.
 	warmupAcks = 50
@@ -117,12 +124,21 @@ func (p *proc) kill() error {
 		return p.exitFault()
 	default:
 	}
+	if err := p.sigkill(); err != nil {
+		return err
+	}
+	<-p.exited
+	return p.exitFault()
+}
+
+// sigkill marks the process killed and sends it SIGKILL without waiting for
+// it to be gone.
+func (p *proc) sigkill() error {
 	p.killed.Store(true)
 	if err := p.cmd.Process.Signal(syscall.SIGKILL); err != nil && !errors.Is(err, os.ErrProcessDone) {
 		return fmt.Errorf("SIGKILL: %w", err)
 	}
-	<-p.exited
-	return p.exitFault()
+	return nil
 }
 
 // exitFault is nil while the process runs and after an exit by the SIGKILL
@@ -160,15 +176,18 @@ func (h *harness) replicaExits() error {
 
 // harness owns the replica processes and the clients.
 type harness struct {
-	t      *testing.T
-	seed   uint64
-	reps   [replicas]*replica
-	http   *http.Client
-	acks   *ackLog
-	stop   atomic.Bool
-	wg     sync.WaitGroup
-	puts   atomic.Int64 // acknowledged writes
-	reads  atomic.Int64 // answered linearizable reads of acknowledged writes
+	t     *testing.T
+	seed  uint64
+	reps  [replicas]*replica
+	http  *http.Client
+	acks  *ackLog
+	stop  atomic.Bool
+	wg    sync.WaitGroup
+	puts  atomic.Int64 // acknowledged writes
+	reads atomic.Int64 // answered linearizable reads of acknowledged writes
+	// down counts the writes and reads called while a replica is down
+	// that were answered before its restart.
+	down   downWindow
 	failMu sync.Mutex
 	// clientErr is the first violation or harness error a client goroutine
 	// saw; the main goroutine fails the test with it.
@@ -184,8 +203,44 @@ func (h *harness) fatalf(format string, args ...any) {
 			h.t.Logf("replica %d log tail (%s):\n%s", r.id+1, r.logPath, logTail(r.logPath, 30))
 		}
 	}
-	h.t.Fatalf("clusterproof seed=%d: %s\nreproduce: make test-clusterproof CLUSTERPROOF_ARGS='%s'",
-		h.seed, fmt.Sprintf(format, args...), reproduceArgs(h.seed))
+	h.t.Fatalf("clusterproof seed=%d: %s\nreproduce: %s",
+		h.seed, fmt.Sprintf(format, args...), reproduceCommand(h.seed, testTimeout()))
+}
+
+// reproduceCommand is the command that reruns this schedule with the run's
+// time limit: without it the Makefile's default CLUSTERPROOF_TIMEOUT, made
+// for the default cycles, can stop a longer run before the failure it
+// repeats.
+func reproduceCommand(seed uint64, timeout string) string {
+	return fmt.Sprintf("make test-clusterproof CLUSTERPROOF_TIMEOUT=%s CLUSTERPROOF_ARGS='%s'", timeout, reproduceArgs(seed))
+}
+
+// testTimeout is the running test binary's -test.timeout, as go test's
+// -timeout accepts it.
+func testTimeout() string {
+	if f := flag.Lookup("test.timeout"); f != nil {
+		return f.Value.String()
+	}
+	return "0"
+}
+
+func TestClusterproof_ReproduceCommand(t *testing.T) {
+	got := reproduceCommand(7, "25m0s")
+	want := "make test-clusterproof CLUSTERPROOF_TIMEOUT=25m0s CLUSTERPROOF_ARGS='" + reproduceArgs(7) + "'"
+	if got != want {
+		t.Errorf("reproduceCommand(7, 25m0s) = %q, want %q", got, want)
+	}
+	if !strings.Contains(got, "-clusterproof.seed=7 ") {
+		t.Errorf("%q does not rerun seed 7", got)
+	}
+	// The running binary's limit, as go test -timeout takes it.
+	d, err := time.ParseDuration(testTimeout())
+	if err != nil {
+		t.Fatalf("testTimeout() = %q: %v", testTimeout(), err)
+	}
+	if want := flag.Lookup("test.timeout").Value.(flag.Getter).Get().(time.Duration); d != want {
+		t.Errorf("testTimeout() = %s, want the running -test.timeout %s", d, want)
+	}
 }
 
 // reproduceArgs is the CLUSTERPROOF_ARGS that rerun this schedule: the seed
@@ -249,6 +304,124 @@ func (h *harness) kill(r *replica) {
 	if err := r.proc.kill(); err != nil {
 		h.fatalf("kill replica %d: %v", r.id+1, err)
 	}
+}
+
+// killAll SIGKILLs every replica at once: each signal is sent before the
+// harness waits for any process to be gone. A process that had already
+// exited some other way fails the test.
+func (h *harness) killAll() {
+	h.t.Helper()
+	h.checkClients()
+	for _, r := range h.reps {
+		if err := r.proc.sigkill(); err != nil {
+			h.fatalf("kill replica %d: %v", r.id+1, err)
+		}
+	}
+	for _, r := range h.reps {
+		<-r.proc.exited
+		if err := r.proc.exitFault(); err != nil {
+			h.fatalf("kill replica %d: %v", r.id+1, err)
+		}
+	}
+}
+
+// waitAcks waits, within serveWait, until the cluster has acknowledged more
+// than before writes, and fails naming what if it does not.
+func (h *harness) waitAcks(before int64, what string) {
+	h.t.Helper()
+	deadline := time.Now().Add(serveWait)
+	for h.puts.Load() <= before {
+		if time.Now().After(deadline) {
+			h.fatalf("%s: no write was acknowledged within %v", what, serveWait)
+		}
+		h.checkClients()
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// downWindow counts the client operations called after a kill that were
+// answered before the restart. open starts a window and close ends it; an
+// operation counts only when begin and done see the same open window, so
+// one called before the kill, or answered after the restart, does not.
+type downWindow struct {
+	gen           atomic.Uint64 // odd while a window is open
+	writes, reads atomic.Int64
+}
+
+// open starts a window with both counts at zero; the previous one must be
+// closed.
+func (d *downWindow) open() {
+	d.writes.Store(0)
+	d.reads.Store(0)
+	d.gen.Add(1)
+}
+
+func (d *downWindow) close() { d.gen.Add(1) }
+
+// begin is called before an operation is sent; done, once it was answered,
+// with begin's token.
+func (d *downWindow) begin() uint64 { return d.gen.Load() }
+
+func (d *downWindow) done(tok uint64, write bool) {
+	if tok%2 == 0 || d.gen.Load() != tok {
+		return
+	}
+	if write {
+		d.writes.Add(1)
+	} else {
+		d.reads.Add(1)
+	}
+}
+
+// hold waits until at least minDown has passed since start and the open
+// window has counted a write and, with needReads, a read; it returns the
+// counts. Past limit from start it returns them with an error. check runs
+// on every poll.
+func (d *downWindow) hold(start time.Time, minDown, limit time.Duration, needReads bool, check func()) (int64, int64, error) {
+	for {
+		check()
+		w, r := d.writes.Load(), d.reads.Load()
+		if time.Since(start) >= minDown && w > 0 && (r > 0 || !needReads) {
+			return w, r, nil
+		}
+		if time.Since(start) > limit {
+			return w, r, fmt.Errorf("%d writes and %d reads called after the kill were answered before the restart within %v; want both above zero", w, r, limit)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// TestClusterproof_CheckerDownLoad: a down window whose writes are blocked
+// fails hold with its message, even with reads answered; an operation
+// called before the window opened, or answered after it closed, does not
+// count; a window with a write and a read answered passes.
+func TestClusterproof_CheckerDownLoad(t *testing.T) {
+	var d downWindow
+	early := d.begin()
+	d.open()
+	blocked := d.begin() // a write that is never answered while down
+	d.done(early, true)
+	d.done(d.begin(), false)
+	w, r, err := d.hold(time.Now(), 0, 100*time.Millisecond, true, func() {})
+	if err == nil || !strings.Contains(err.Error(), "called after the kill were answered before the restart") {
+		t.Fatalf("hold with writes blocked = (%d, %d, %v), want the down-load failure", w, r, err)
+	}
+	if w != 0 || r != 1 {
+		t.Fatalf("hold counted %d writes and %d reads, want 0 and 1", w, r)
+	}
+	d.close()
+	d.done(blocked, true)
+	if n := d.writes.Load(); n != 0 {
+		t.Fatalf("a write answered after the restart counted: %d", n)
+	}
+
+	d.open()
+	d.done(d.begin(), true)
+	d.done(d.begin(), false)
+	if w, r, err := d.hold(time.Now(), 0, time.Second, true, func() {}); err != nil || w != 1 || r != 1 {
+		t.Fatalf("hold with a write and a read answered = (%d, %d, %v), want (1, 1, nil)", w, r, err)
+	}
+	d.close()
 }
 
 func (h *harness) url(r *replica, path string, q url.Values) string {
@@ -384,6 +557,39 @@ func (h *harness) waitServing(r *replica) {
 	h.fatalf("replica %d did not serve a linearizable read within %v: %v", r.id+1, serveWait, err)
 }
 
+// allKillCycle is cycle c with every replica SIGKILLed at once: no quorum
+// survives, so every acknowledged write must come back from the replicas'
+// own disks. Each replica must have saved a snapshot and compacted its log
+// before the kill and recover from a snapshot after the restart; the cluster
+// stays down for down, then must serve, acknowledge new writes and hold
+// every acknowledged write on every replica.
+func (h *harness) allKillCycle(c int, down time.Duration) {
+	h.t.Helper()
+	var pre, post [replicas]snapStatus
+	for i, r := range h.reps {
+		pre[i] = h.waitSnap(r, "a snapshot save and a log compaction before the kill", preKillReady)
+	}
+	h.killAll()
+	// Every replica is down: the time it stays so is the seed's schedule,
+	// not a wait for a condition.
+	time.Sleep(down)
+	before := h.puts.Load()
+	for _, r := range h.reps {
+		h.start(r)
+	}
+	for i, r := range h.reps {
+		h.waitServing(r)
+		post[i] = h.waitSnap(r, "a recovery from a snapshot after the restart",
+			func(s snapStatus) bool { return s.Recovered > 0 && s.SMRecoveries > 0 })
+	}
+	what := fmt.Sprintf("cycle %d", c)
+	n := h.converge(what, false)
+	h.waitAcks(before, what+": after all replicas restarted")
+	h.checkClients()
+	h.t.Logf("cycle %d: SIGKILLed all %d replicas at once for %v (snapshots at %v); recovered from snapshots %v; writes acknowledged after the restart; all %d acknowledged writes on every replica",
+		c, replicas, down.Round(time.Millisecond), pre, post, n)
+}
+
 // writer proposes unique keys to random replicas, a dead one included, and
 // records each write durably before counting it as acknowledged.
 func (h *harness) writer(w int) {
@@ -398,11 +604,15 @@ func (h *harness) writer(w int) {
 				return
 			}
 			h.puts.Add(1)
+			tok := h.down.begin()
 			if h.put(r, k, v) != nil {
 				time.Sleep(20 * time.Millisecond)
+			} else {
+				h.down.done(tok, true)
 			}
 			continue
 		}
+		tok := h.down.begin()
 		if err := h.put(r, k, v); err != nil {
 			time.Sleep(20 * time.Millisecond)
 			continue
@@ -411,6 +621,7 @@ func (h *harness) writer(w int) {
 			h.clientFail(fmt.Errorf("ack log: %w", err))
 			return
 		}
+		h.down.done(tok, true)
 		h.puts.Add(1)
 	}
 }
@@ -428,6 +639,7 @@ func (h *harness) reader(n int) {
 			continue
 		}
 		r := h.reps[rng.IntN(replicas)]
+		tok := h.down.begin()
 		got, found, err := h.get(r, k)
 		if err != nil {
 			time.Sleep(20 * time.Millisecond)
@@ -438,6 +650,7 @@ func (h *harness) reader(n int) {
 				k, r.id+1, got, found, want))
 			return
 		}
+		h.down.done(tok, false)
 		h.reads.Add(1)
 	}
 }
@@ -632,9 +845,10 @@ func probeIdentity(t *testing.T, files testpki.Files) string {
 }
 
 // TestClusterproof_SIGKILL is the harness: three replica processes with WAL
-// fsync on, a random replica SIGKILLed and restarted each cycle under
-// concurrent writes and linearizable reads, and every acknowledged write
-// checked on every replica after each cycle and at the end.
+// fsync on, a random replica SIGKILLed and restarted each cycle (all three
+// every allKillEvery-th cycle) under concurrent writes and linearizable
+// reads, and every acknowledged write checked on every replica after each
+// cycle and at the end.
 func TestClusterproof_SIGKILL(t *testing.T) {
 	if os.Getenv(nodeChildEnv) == "1" {
 		t.Skip("replica process")
@@ -739,26 +953,34 @@ func TestClusterproof_SIGKILL(t *testing.T) {
 	for c := 1; c <= *flagCycles; c++ {
 		victim := h.reps[rng.IntN(replicas)]
 		down := downMin + time.Duration(rng.Int64N(int64(downJitter)))
+		if c%allKillEvery == 0 {
+			h.allKillCycle(c, down)
+			continue
+		}
 		// The kill must land on a replica that has saved a snapshot and
 		// compacted its log in this process, so the restart has to recover
 		// from a snapshot, not replay the whole log.
 		pre := h.waitSnap(victim, "a snapshot save and a log compaction before the kill",
 			preKillReady)
-		before := h.puts.Load()
 		h.kill(victim)
-		time.Sleep(down)
+		// The replica stays down for down and, within serveWait, until a
+		// write and (with readers on) a read called after the kill were
+		// answered by the other two: proof the cluster served while it
+		// was down.
+		h.down.open()
+		writes, reads, err := h.down.hold(time.Now(), down, serveWait, *flagReaders > 0, h.checkClients)
+		h.down.close()
+		if err != nil {
+			h.fatalf("cycle %d: replica %d down: %v", c, victim.id+1, err)
+		}
 		h.start(victim)
 		h.waitServing(victim)
 		post := h.waitSnap(victim, "a recovery from a snapshot after the restart",
 			func(s snapStatus) bool { return s.Recovered > 0 && s.SMRecoveries > 0 })
 		n := h.converge(fmt.Sprintf("cycle %d", c), false)
 		h.checkClients()
-		during := h.puts.Load() - before
-		if during == 0 {
-			h.fatalf("cycle %d: no write was acknowledged while replica %d was killed and restarted", c, victim.id+1)
-		}
-		t.Logf("cycle %d: SIGKILLed replica %d for %v (snapshot at index %d, log compacted through %d); recovered from snapshot index %d; %d writes acknowledged during the cycle; all %d acknowledged writes on every replica",
-			c, victim.id+1, down.Round(time.Millisecond), pre.Created, pre.Compacted, post.Recovered, during, n)
+		t.Logf("cycle %d: SIGKILLed replica %d (snapshot at index %d, log compacted through %d); %d writes and %d reads called after the kill answered before the restart; recovered from snapshot index %d; all %d acknowledged writes on every replica",
+			c, victim.id+1, pre.Created, pre.Compacted, writes, reads, post.Recovered, n)
 	}
 
 	h.stop.Store(true)

@@ -2095,16 +2095,26 @@ func (p *snapshotPool) saveSnapshotCompacting(req snapshotRequest) (uint64, LogC
 // that does not verify removes nothing and is returned as the save's error,
 // so the byte trigger backs off; the record is kept.
 func (p *snapshotPool) compactAgainstRecorded(req snapshotRequest, node *Node, rec logdb.Snapshot, snapshotIndex uint64) (LogCompaction, error) {
+	// Whether any entry can go is told first, from the store's range and
+	// the kept suffix, before the artifact is read: the retries of a shard
+	// whose removal already succeeded find nothing to remove, and must not
+	// read the whole recorded snapshot every time they ask.
+	if !p.recordedCompactionRemoves(req, node, snapshotIndex) {
+		return LogCompaction{}, nil
+	}
 	// recordedArtifactExists is enough to skip a save, not to remove the log
 	// the recorded snapshot is to replace: verify the artifact as recovery
 	// would, its metadata, integrity and recorded size, before any entry
-	// goes. A record with no artifact (a witness snapshot) has nothing to
-	// verify. The check runs before the write lease is taken, so no write
+	// goes. The check runs before the write lease is taken, so no write
 	// waits for it. A recorded directory the GC removes meanwhile was
 	// replaced by a newer record, which covers more of the log than this one.
-	if rec.Filepath != "" {
-		dataPath := filepath.Join(rec.Filepath, snapshotDataFile)
-		if err := verifyRecoveryArtifact(rec.Filepath, dataPath, rec); err != nil {
+	dir, err := p.recordedArtifactDir(req, node, rec)
+	if err != nil {
+		return LogCompaction{}, err
+	}
+	if dir != "" {
+		dataPath := filepath.Join(dir, snapshotDataFile)
+		if err := verifyRecoveryArtifact(dir, dataPath, rec); err != nil {
 			return LogCompaction{}, err
 		}
 	}
@@ -2114,6 +2124,59 @@ func (p *snapshotPool) compactAgainstRecorded(req snapshotRequest, node *Node, r
 	defer node.ReleaseWriteLease()
 	compaction, _ := p.compactCoveredLog(req, node, snapshotIndex)
 	return compaction, nil
+}
+
+// recordedCompactionRemoves reports whether compacting against a recorded
+// snapshot at snapshotIndex can remove any stored entry: whether the store
+// holds an entry at or below the compaction point, snapshotIndex less the
+// kept suffix. A store that cannot tell its range is asked to compact, as
+// before. compactCoveredLog computes the kept suffix again under the write
+// lease; this one only decides whether the artifact is read at all.
+func (p *snapshotPool) recordedCompactionRemoves(req snapshotRequest, node *Node, snapshotIndex uint64) bool {
+	if p.logdb == nil {
+		return true
+	}
+	first, count, err := p.logdb.EntryRange(req.shardID, req.replicaID)
+	if err != nil {
+		return true
+	}
+	if count == 0 || first > snapshotIndex {
+		return false
+	}
+	overhead := p.compactionOverheadByBytes(req, node.Config(), snapshotIndex)
+	if req.overrideCompaction {
+		overhead = req.compactionOverhead
+	}
+	return snapshotIndex > overhead && first <= snapshotIndex-overhead
+}
+
+// recordedArtifactDir returns the directory of the recorded snapshot's
+// artifact, resolved as recovery resolves it (chooseRecoverySnapshot): the
+// recorded Filepath, or, for a record without one, the directory on disk
+// named for the recorded index. Recovery replaces removed entries from that
+// directory, so it is checked before any entry goes. Only a replica with
+// no snapshotter (a witness) has no artifact; it returns "". A record with
+// no Filepath and no directory for its index is ErrSnapshotNotFound, as it
+// is for recovery: nothing could replace what compaction removed.
+func (p *snapshotPool) recordedArtifactDir(req snapshotRequest, node *Node, rec logdb.Snapshot) (string, error) {
+	if rec.Filepath != "" {
+		return rec.Filepath, nil
+	}
+	if node.Snapshotter() == nil {
+		return "", nil
+	}
+	node.LockSnapshotDir()
+	dirs, err := listSnapshotDirs(node.SnapshotDir(), req.shardID, req.replicaID)
+	node.UnlockSnapshotDir()
+	if err != nil {
+		return "", err
+	}
+	for _, d := range dirs {
+		if d.index == rec.Index {
+			return d.path, nil
+		}
+	}
+	return "", ErrSnapshotNotFound
 }
 
 func (p *snapshotPool) compactCoveredLog(req snapshotRequest, node *Node, snapshotIndex uint64) (LogCompaction, bool) {
@@ -4183,6 +4246,11 @@ func (p *snapshotPool) keptSuffixByBytes(req snapshotRequest, low, high, budget 
 		return true
 	}
 	for high > low {
+		if kept >= budget {
+			// No entry fits any more, and a read of what is left would be
+			// unbounded: IterateEntries takes a size of 0 as no limit.
+			return n, true
+		}
 		lo := low
 		if high-low > keptSuffixBatch {
 			lo = high - keptSuffixBatch
@@ -4927,8 +4995,7 @@ func publishSnapshotExport(exportPath, dataTmp, metaTmp, syncRoot string) (err e
 			backup.restore(exportPath, published)
 			return
 		}
-		backup.discard()
-		sweepExportOrphans(exportPath)
+		sweepExportOrphans(exportPath, backup.discard())
 	}()
 
 	if err = exportRename(dataTmp, filepath.Join(exportPath, snapshotDataFile)); err != nil {
@@ -4954,11 +5021,13 @@ func publishSnapshotExport(exportPath, dataTmp, metaTmp, syncRoot string) (err e
 // temp cleanup only know their own export's names. Exports into one
 // directory are not run concurrently, so every such entry is an orphan.
 //
-// The removals are made durable with an fsync of exportPath, so a power loss
-// after the export returns cannot bring a removed plaintext leftover back. A
+// removed reports whether the caller already removed an entry of exportPath,
+// the previous pair's backup. That removal and the sweep's own are made
+// durable with one fsync of exportPath, so a power loss after the export
+// returns cannot bring a removed plaintext leftover back. A
 // removal or fsync that fails is warned and left: the export itself has
 // succeeded, and the next successful export sweeps again.
-func sweepExportOrphans(exportPath string) {
+func sweepExportOrphans(exportPath string, removed bool) {
 	// List exportPath literally and match each entry's base name: exportPath
 	// is any absolute directory the caller names, and joined into a glob its
 	// own '*', '?', '[' or '\\' would be read as pattern syntax, so the sweep
@@ -4969,9 +5038,9 @@ func sweepExportOrphans(exportPath string) {
 			"path", exportPath,
 			"error", err,
 		)
-		return
+		// entries holds what was read before the failure; a removal already
+		// made still needs the fsync below.
 	}
-	removed := false
 	for _, entry := range entries {
 		if !isExportOrphanName(entry.Name()) {
 			continue
@@ -4990,7 +5059,7 @@ func sweepExportOrphans(exportPath string) {
 		return
 	}
 	if err := exportSyncDir(exportPath); err != nil {
-		slog.Warn("snapshot export: removing a crashed export's leftovers is not durable",
+		slog.Warn("snapshot export: removing the previous export or a crashed export's leftovers is not durable",
 			"path", exportPath,
 			"error", err,
 		)
@@ -5108,17 +5177,20 @@ func (b *exportBackup) restore(exportPath string, published []string) {
 }
 
 // discard removes the backup once the new pair is durable. A backup that
-// cannot be removed is warned: it holds the previous export's plaintext.
-func (b *exportBackup) discard() {
+// cannot be removed is warned: it holds the previous export's plaintext. It
+// reports whether a backup was removed; the caller fsyncs the export directory.
+func (b *exportBackup) discard() bool {
 	if b.dir == "" {
-		return
+		return false
 	}
 	if err := os.RemoveAll(b.dir); err != nil {
 		slog.Warn("snapshot export: failed to remove the previous export's backup",
 			"path", b.dir,
 			"error", err,
 		)
+		return false
 	}
+	return true
 }
 
 // writeExportTemp copies r into a new temp file in dir, fsyncs and closes it,
