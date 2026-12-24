@@ -362,6 +362,13 @@ func NewStateMachine(
 	// session manager with limits it is about to replace.
 	s.sessionPolicy = s.effectiveSessionPolicy()
 	if err := s.checkSessionPolicy(s.sessionPolicy); err != nil {
+		// The factory may already hold resources (a store it opened in the
+		// constructor); the caller never gets this StateMachine to close, so
+		// close what the factory made here. Open was never called on it.
+		if cerr := wrapper.Close(context.Background()); cerr != nil {
+			s.log().Warn("state machine close failed after a session policy mismatch",
+				"shard_id", shardID, "replica_id", replicaID, "error", cerr)
+		}
 		return nil, err
 	}
 	s.sessions = session.NewManager(
