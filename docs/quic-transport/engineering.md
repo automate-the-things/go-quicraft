@@ -539,11 +539,13 @@ sendQueueWorker
     |   (heartbeats drained before data; up to 16 hb / 256 data per batch)
     |-- sendToTarget: heartbeat-only batch -> sendHeartbeatBatch (fast path)
     |                 otherwise            -> sendBatch
+    |-- clear the batch once written, so sent entries are not kept reachable
     v
 sendBatch(target, msgs)
     |-- loop: sendableGroup(headerSize, msgs) -> how many fit ONE frame
     |   |-- msgs[0] unframeable? drop it ("unsendable"), continue
     |   |-- sendFrame(target, msgs[:n], payloadSize)
+    |   |-- heartbeats waiting in hbCh? write up to 16 now, before the next frame
     v
 sendFrame
     |-- build MessageBatch{BinVer, DeploymentID, SourceEpoch, MaxBinVer, SourceAddress, Requests}
@@ -595,8 +597,28 @@ Key properties:
   `SourceAddress`), overwrites its `BinVer` with the lowest committed wire
   version among the batch's shards, computes the frame size from the constant
   `proto.HeartbeatMessageSize` (100 bytes), and skips compression. The wire result is an ordinary `FlagNone` frame.
+- **Heartbeat metrics.** `sendHeartbeatBatch` counts each heartbeat it writes
+  with `IncMessagesSent` and observes one `ObserveSendLatency` per write, as
+  `sendFrame` does for data, without an allocation per heartbeat.
+- **Heartbeats between data frames.** The one worker per peer writes both data
+  and heartbeats. After each data frame of a batch it writes the heartbeats
+  waiting in `hbCh` (at most 16 per write), so a heartbeat waits for at most
+  the data frame being written. Data order is unchanged, and each frame keeps
+  its own netfault identities.
 - **Write deadline.** `sendWriteDeadline` is 2 s, kept short so a peer restart is
-  detected quickly instead of stalling replication.
+  detected quickly instead of stalling replication. `heartbeatWriteDeadline` is
+  the same 2 s. One frame is one `Write` under that deadline, so the link must
+  carry a whole frame in 2 s. `sendableGroup` packs queued messages into a frame
+  of up to `MaxFrameSize` (16 MiB) before Snappy, and one Replicate message
+  carries up to `Config.MaxApplyEntrySize` of entries (default
+  `MaxReplicationPayloadBytes`, about 16 MB). A full frame of incompressible
+  entries therefore needs about 8 MB/s (about 64 Mbit/s) of goodput to the
+  peer. A slower link fails the write, evicts the connection and drops the
+  frame; raft sends the same entries again and the follower does not catch up.
+  On a slower link lower `MaxApplyEntrySize` to about link rate × 2 s, with
+  margin. Remaining limit: this bounds each message, not each frame. When
+  several Replicate messages for one peer are queued together, the worker still
+  packs them into one frame of up to `MaxFrameSize`.
 
 ### Replication payload sizing
 
