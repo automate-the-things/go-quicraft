@@ -2304,19 +2304,40 @@ overtakes the ordered messages of the step that produced it. The decision is
 in memory only: no wire field, no format change. The `GetUpdate`, piggyback
 and memory-mode paths keep `HeartbeatResp` ordered.
 
+**A `Replicate` of a term not yet durable is ordered.** Figure 2 has a server
+save `currentTerm` and `votedFor` before it sends any RPC, and Log Matching
+needs a leader never to hand out entries of a term it could forget in a crash.
+A leader with two or more voters saved its term and vote before its
+`RequestVote` left, but a replica that is the only voter wins inside the step
+that raised its term, so its first `Replicate` messages exist before that save.
+While the term or vote differs from `Peer.durableState` (`Peer.termDurable`),
+every `Replicate` is therefore treated as ordered: it leaves with the commit
+worker after the `SaveState` that records the term, on every path that splits
+or drains messages (`Peer.FreeOrder` in `enqueueForCommit`,
+`DrainFreeOrderMessages` while a commit is pending or the commit channel is
+full, and the piggyback path). Held messages keep their order per target and
+are neither lost nor sent twice. Once the term is durable a `Replicate` is
+free-order again, so pipelining for a leader that already saved its term is
+unchanged. Heartbeats stay free-order: they carry no entries.
+`proto.IsFreeOrder` cannot decide this from the message, so the raft package
+decides it (`releasable`).
+
 Three drains apply the rule:
 
 - `drainMessages()` takes everything (the normal `GetUpdate` path, which is
   followed by persistence).
-- `drainFreeOrderMessages()` takes only the free-order messages and leaves the
-  ordered ones in `r.msgs`. The step worker uses it during `commitPending`
+- `drainFreeOrderMessages()` (`drainReleasable` with the `Replicate` rule
+  above) takes only the free-order messages and leaves the ordered ones in
+  `r.msgs`. The step worker uses it during `commitPending`
   ticks and when the output channel is full, so heartbeats keep flowing for
   leader liveness while ordered messages wait for the WAL. Without this,
   a SaveState retry backoff would silence every shard the worker owns and
   trigger elections against a live leader.
-- `withholdOrderedMessages(msgs)` is the drain-first counterpart used by
-  `GetPiggybackUpdate`: it compacts free-order messages to the front of an
-  ALREADY-DRAINED batch and pushes the ordered ones back into `r.msgs`. It
+- `withholdOrderedMessages(msgs, holdOrdered, holdReplicate)` is the
+  drain-first counterpart used by `GetPiggybackUpdate`: it compacts the
+  releasable messages to the front of an ALREADY-DRAINED batch and pushes the
+  rest back into `r.msgs`. `holdOrdered` is set while entries are unsaved,
+  `holdReplicate` while the term is not durable. It
   exists separately because `drainFreeOrderMessages` returns `r.freeMsgBuf`, a
   single buffer owned by the step worker, and the commit worker calls this one
   while the step worker is concurrently inside `processCommitPendingInbox`.
@@ -2417,7 +2438,7 @@ Drains proposals from the MPSC `EntryQueue` and ReadIndex requests from the dedi
 
 **Campaign detection**: Scans outbound `RequestVote`/`RequestPreVote` messages and dispatches `OnCampaignLaunched(shardID, replicaID, term)` once for the first one in an update: a cold path (elections are seconds apart).
 
-**Message pipelining**: Separates `InstallSnapshot` messages (routed to `sender.SendSnapshot()` for chunked streaming) from regular protocol messages (batched through `sender.Send()`). Only free-order messages leave here, before the entries are persisted; that is what overlaps network and disk I/O. Ordered messages are carried on the `commitItem` and released by the commit worker after `SaveState`.
+**Message pipelining**: Separates `InstallSnapshot` messages (routed to `sender.SendSnapshot()` for chunked streaming) from regular protocol messages (batched through `sender.Send()`). Only free-order messages leave here, before the entries are persisted; that is what overlaps network and disk I/O. `Peer.FreeOrder` makes the split, so a `Replicate` of a term this update is the first to save waits for that save (Section 18). Ordered messages are carried on the `commitItem` and released by the commit worker after `SaveState`.
 
 **In-flight guard**: `processReady` checks `node.commitPending.Load()`. When it is set the step worker does not call `GetUpdate`; it runs `processCommitPendingInbox` instead. That steps the queued messages, reads and proposals into the Peer under `raftMu`, confirms reads first (a `HeartbeatResp` can complete one), sends the free-order messages that result, and leaves the ordered ones for the next `GetUpdate`. It does not run while the shard's batch is held by a sealed barrier.
 
@@ -2425,7 +2446,7 @@ Drains proposals from the MPSC `EntryQueue` and ReadIndex requests from the dedi
 
 What prevents `Tick()` racing `Commit()` is the per-node `raftMu` mutex. Contention is small: both are short counter and marker updates. `raftMu` is **not reentrant**: event callbacks such as `OnLeaderUpdated` are invoked outside it, because a callback running under `raftMu` would block the commit worker for every shard that worker owns.
 
-`Peer.DrainFreeOrderMessages()` extracts only the free-order set (`Replicate`, `Ping`, `Heartbeat`, `Quiesce`, `RequestPreVote`, `RequestPreVoteResp`), plus a `HeartbeatResp` whose step left the hard state and log unchanged (Section 18), and leaves ordered messages in the outbound buffer for the next `GetUpdate` cycle. Using the plain `DrainMessages()` here would silently drop a `RequestVoteResp` produced by `processCommitPendingInbox`, so elections could not complete during a commit+apply cycle. Nothing ordered is ever sent before the WAL persist completes.
+`Peer.DrainFreeOrderMessages()` extracts only the free-order set (`Replicate`, `Ping`, `Heartbeat`, `Quiesce`, `RequestPreVote`, `RequestPreVoteResp`), plus a `HeartbeatResp` whose step left the hard state and log unchanged (Section 18); a `Replicate` stays while the leader's term is not yet durable (Section 18), and leaves ordered messages in the outbound buffer for the next `GetUpdate` cycle. Using the plain `DrainMessages()` here would silently drop a `RequestVoteResp` produced by `processCommitPendingInbox`, so elections could not complete during a commit+apply cycle. Nothing ordered is ever sent before the WAL persist completes.
 
 **Deferred InstallSnapshot redelivery**: An `InstallSnapshot` that arrives while `commitPending` is set, or while the shard is recovering, is kept in `deferredSnapshots` rather than put back in the inbox (which would burn CPU in a drain-redeliver loop). Only the newest one per shard is kept; the sender of a superseded one is answered. When the shard becomes processable again, `redeliverDeferredSnapshots` puts it back in the inbox with its origin unchanged, and keeps it for a later retry if the inbox is full. Only an install the host itself submitted, after its chunked receive completed, is accepted: an `InstallSnapshot` of remote origin is dropped and logged at WARN. Pausing a shard discards its queued and deferred messages; the leader sends them again.
 
