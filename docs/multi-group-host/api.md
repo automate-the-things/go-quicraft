@@ -1160,7 +1160,10 @@ before the shard is in the engine, and `ErrShardFailed` once the failure latch
 has tripped.
 `NodeHostInfo` returns a snapshot of all loaded shards; pass
 `NodeHostInfoOption{SkipLogInfo: true}` to skip the per-shard log info, which is
-the expensive part.
+the expensive part. `LogInfo` lists the replicas the log store holds data for,
+loaded on this host or not, by shard and replica identifier only. It is nil with
+`SkipLogInfo` and also nil when the log store's listing failed; the host logs a
+failed listing at WARN.
 
 `WireWindow` returns the wire versions this host speaks: `Current`, the newest it
 advertises, and `Previous`, the oldest it still reads and sends.
@@ -1534,7 +1537,8 @@ human-readable role with its timers (`leader(hb=1 et=4)`), followed by
 `DiagRemotes` read the snapshot the step worker publishes each tick; the first
 call enables publication, so it reports `(diagnostics warming up)`.
 `RemotesDiag.Text` renders the leader's view of each remote, and is
-`not leader` elsewhere; use `ShardInfo.Replicas` for the same state structured.
+`not leader` elsewhere, including on a paused replica and on one held on a log
+write the sealed barrier refused; use `ShardInfo.Replicas` for the same state structured.
 Neither `State` nor `Text` is a format to parse.
 
 `DiagShardGates` reports the two gates that suspend state machine work. While
@@ -3076,8 +3080,12 @@ true between `PauseShard` and `ResumeShard`.
 
 `Replicas` covers every remote member the leader tracks: voters, observers
 (learners) and witnesses, each tagged with its `Role`. It is empty on a
-follower, which tracks no such state, and on the first call for a shard, because
-it is published on the next tick. Callers that want voters only, for quorum or
+follower, which tracks no such state, on a paused replica and on one held on a
+log write the sealed barrier refused, which lead nothing, and on the first call
+for a shard, because it is published on the next tick. A held replica, like a
+paused one, reports `LeaderID` 0, `IsLeader` false and, unless a snapshot or the
+failure latch says more, `Health` `ShardNoLeader` until the write succeeds after
+the unseal. Callers that want voters only, for quorum or
 health arithmetic, filter on `Role`.
 
 ### ReplicaProgress
@@ -3118,7 +3126,7 @@ type NodeHostInfoOption struct {
 type NodeHostInfo struct {
     RaftAddress   string           `json:"raft_address"`
     ShardInfoList []ShardInfo      `json:"shard_info_list"`
-    LogInfo       []logdb.NodeInfo `json:"log_info,omitempty"` // nil with SkipLogInfo
+    LogInfo       []logdb.NodeInfo `json:"log_info,omitempty"` // nil with SkipLogInfo or a failed listing
 }
 
 type LogRange struct {
