@@ -382,6 +382,9 @@ func TestDurableTerm_HigherTermBeforeCommitKeepsOldReplicateHeld(t *testing.T) {
 	if u2.State.Term != term+1 {
 		t.Fatalf("second update saves term %d, want %d", u2.State.Term, term+1)
 	}
+	if len(replicatesIn(u2.Messages)) == 0 {
+		t.Fatal("the second update carries no Replicate: the loop below checks nothing")
+	}
 	for i := range u2.Messages {
 		if u2.Messages[i].Type == proto.Replicate && p.FreeOrder(&u2.Messages[i]) {
 			t.Fatalf("Replicate %+v is free-order before term %d is saved", u2.Messages[i], term+1)
