@@ -169,7 +169,8 @@ type MetricsConfig struct {
 //
 // OnNodeUnloaded runs inside the StopShard or StopReplica that Close waits
 // for, so it must not call Close: the stop and Close would wait for each
-// other. The same holds for a state machine's Close and an import's reader.
+// other. The same holds for OnNodeDeleted, which runs inside the RemoveData
+// that Close waits for, for a state machine's Close and for an import's reader.
 type EventListener struct {
 	// Raft events
 

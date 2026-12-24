@@ -1592,9 +1592,9 @@ that keeps making progress holds `Close` for the whole transfer, and `Close`
 logs a WARN once the wait passes 2 seconds.
 
 Because `Close` waits for these, it must not be called from an
-`OnNodeUnloaded` listener, from a state machine's `Close`, or from an import's
-reader: each runs inside the stop or import that `Close` waits for, so both
-wait for each other and neither returns.
+`OnNodeUnloaded` or `OnNodeDeleted` listener, from a state machine's `Close`, or
+from an import's reader: each runs inside the stop, `RemoveData` or import that
+`Close` waits for, so both wait for each other and neither returns.
 
 Order: mark the host closed and fire `OnNodeHostShuttingDown` (first caller
 only), drain, stop key rotation, stop the pending-request sweeper, end every
@@ -2916,8 +2916,9 @@ change or readiness notification is re-published on the next tick, and any
 other dispatched notification is dropped and logged at ERROR
 (`listener notification dropped`, naming the event). Other callbacks run synchronously on the goroutine that produced
 them. Every callback must return promptly. `OnNodeUnloaded` runs inside the
-`StopShard` or `StopReplica` that `Close` waits for, so it must not call `Close`
-either: the stop and `Close` would wait for each other.
+`StopShard` or `StopReplica` that `Close` waits for, and `OnNodeDeleted` inside
+the `RemoveData` it waits for, so neither may call `Close`: the two calls would
+wait for each other.
 
 Raft events:
 
