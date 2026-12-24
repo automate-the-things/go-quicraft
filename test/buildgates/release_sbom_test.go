@@ -942,7 +942,7 @@ func TestReleaseSBOMImageSignatures(t *testing.T) {
 
 func TestReleaseOnPushTagAndDispatch(t *testing.T) {
 	step := workflowStep(t, "release-on-push.yml", "alpha", "Tag and dispatch the release")
-	for _, mode := range []string{"retry", "retry-missing-sibling", "retry-draft", "released", "release-lookup-error", "older", "hand-tag", "conflicting-sibling", "divergent", "not-main", "missing-run", "wrong-sha", "fetch-error", "invalid-version"} {
+	for _, mode := range []string{"retry", "retry-missing-sibling", "retry-draft", "released", "release-lookup-error", "draft-empty", "draft-unexpected", "older", "hand-tag", "conflicting-sibling", "divergent", "not-main", "missing-run", "wrong-sha", "fetch-error", "invalid-version"} {
 		t.Run(mode, func(t *testing.T) {
 			work, remote, env := newTagGuardRepos(t)
 			git := func(args ...string) string {
@@ -998,10 +998,13 @@ esac
 			writeFile(t, filepath.Join(bin, "gh"), `#!/bin/bash
 set -eu
 if [ "$1" = release ]; then
-    [ "$1 $2 $3" = "release view $NEXT_TAG" ] || exit 2
+    # Only the draft state of this release is answered.
+    [ "$*" = "release view $NEXT_TAG --json isDraft --jq .isDraft" ] || exit 2
     case "$RELEASE" in
       exists) printf 'false\n'; exit 0 ;;
       draft) printf 'true\n'; exit 0 ;;
+      empty) printf '\n'; exit 0 ;;
+      unexpected) printf 'null\n'; exit 0 ;;
       error) echo "HTTP 502: Bad Gateway" >&2; exit 1 ;;
       *) echo "release not found" >&2; exit 1 ;;
     esac
@@ -1039,7 +1042,8 @@ printf '%s\n' "$*" >> "$TRACE"
 				}
 				return err
 			}
-			if mode == "retry" || mode == "retry-missing-sibling" || mode == "retry-draft" || mode == "released" || mode == "release-lookup-error" {
+			lookups := map[string]string{"released": "exists", "release-lookup-error": "error", "draft-empty": "empty", "draft-unexpected": "unexpected"}
+			if _, lookup := lookups[mode]; lookup || mode == "retry" || mode == "retry-missing-sibling" || mode == "retry-draft" {
 				if err := run("1"); err == nil {
 					t.Fatal("dispatch failure did not fail the workflow")
 				}
@@ -1063,11 +1067,12 @@ printf '%s\n' "$*" >> "$TRACE"
 					return
 				}
 				want := "workflow run release.yml --ref " + tag + " -f automatic_alpha=true\n"
-				if mode == "released" || mode == "release-lookup-error" {
+				if state, lookup := lookups[mode]; lookup {
 					// A rerun of a green CI run whose release is already
 					// published ends successfully without a second dispatch;
-					// a failed release lookup dispatches nothing.
-					release = map[string]string{"released": "exists", "release-lookup-error": "error"}[mode]
+					// a failed release lookup, or one that answers with an
+					// empty or unknown draft state, dispatches nothing.
+					release = state
 					if err := run("0"); (err == nil) != (mode == "released") {
 						t.Fatalf("rerun result = %v", err)
 					}
