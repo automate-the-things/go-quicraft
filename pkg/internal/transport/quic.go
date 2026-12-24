@@ -411,6 +411,10 @@ type QUICTransport struct {
 	// hold a write in progress, or changes the pool under it.
 	frameWriteHook func()
 
+	// snapshotStreamClosedHook, when set (tests only), runs at the end of
+	// closeSnapshotStream with the stream a snapshot send has just ended.
+	snapshotStreamClosedHook func(*quic.Stream)
+
 	// revocationChecker performs CRL/OCSP certificate revocation checking.
 	// Nil when revocation checking is disabled. Created in NewQUICTransport
 	// when Config.RevocationConfig is non-nil.
@@ -2077,7 +2081,7 @@ func (t *QUICTransport) drainSendQueue(target string, sq *sendQueue) {
 		// by a backlog of data messages in the main channel.
 		select {
 		case msg := <-sq.hbCh:
-			t.sendHeartbeatsFrom(target, sq, msg)
+			t.sendHeartbeatsFrom(target, sq, msg, maxHeartbeatsPerWrite)
 			resetIdleTimer()
 			continue
 		default:
@@ -2089,7 +2093,7 @@ func (t *QUICTransport) drainSendQueue(target string, sq *sendQueue) {
 			t.closeSendQueue(sq)
 			return
 		case msg := <-sq.hbCh:
-			t.sendHeartbeatsFrom(target, sq, msg)
+			t.sendHeartbeatsFrom(target, sq, msg, maxHeartbeatsPerWrite)
 		case <-idleTimer.C:
 			// No messages sent for sendQueueIdleTimeout. Remove
 			// ourselves from the map and exit. The next Send to
@@ -2159,14 +2163,15 @@ func (t *QUICTransport) drainSendQueue(target string, sq *sendQueue) {
 // from hbCh for one write.
 const maxHeartbeatsPerWrite = 16
 
-// sendHeartbeatsFrom writes first and up to maxHeartbeatsPerWrite-1 more
-// heartbeats waiting in sq.hbCh as one batch, then clears the batch. Only
-// sq's worker calls it.
-func (t *QUICTransport) sendHeartbeatsFrom(target string, sq *sendQueue, first proto.Message) {
+// sendHeartbeatsFrom writes first and up to min(limit, maxHeartbeatsPerWrite)-1
+// more heartbeats waiting in sq.hbCh as one batch, then clears the batch, and
+// returns the number of heartbeats it wrote. Only sq's worker calls it.
+func (t *QUICTransport) sendHeartbeatsFrom(target string, sq *sendQueue, first proto.Message, limit int) int {
+	limit = min(limit, maxHeartbeatsPerWrite)
 	hb := sq.hbBatch[:0]
 	hb = append(hb, first)
 drain:
-	for len(hb) < maxHeartbeatsPerWrite {
+	for len(hb) < limit {
 		select {
 		case m := <-sq.hbCh:
 			hb = append(hb, m)
@@ -2174,13 +2179,16 @@ drain:
 			break drain
 		}
 	}
+	n := len(hb)
 	sq.hbBatch = hb[:0]
 	t.sendQueuedFrom(target, sq, hb, nil)
 	clear(hb)
+	return n
 }
 
-// sendHeartbeatsBetweenFrames writes the heartbeats waiting in sq.hbCh, if
-// any, between two data frames of the batch sq's worker is writing: a
+// sendHeartbeatsBetweenFrames writes every heartbeat waiting in sq.hbCh when
+// it is called, in groups of at most maxHeartbeatsPerWrite, between two data
+// frames of the batch sq's worker is writing: a
 // heartbeat then waits for at most the data frame being written, not for the
 // whole batch. A nil sq (a batch no worker took, or a heartbeat batch) does
 // nothing. The data frames keep their order, and each keeps its own netfault
@@ -2189,10 +2197,15 @@ func (t *QUICTransport) sendHeartbeatsBetweenFrames(target string, sq *sendQueue
 	if sq == nil {
 		return
 	}
-	select {
-	case m := <-sq.hbCh:
-		t.sendHeartbeatsFrom(target, sq, m)
-	default:
+	// The count is read once: heartbeats queued while these are written wait
+	// for the next frame, so a fast producer cannot hold the data frames back.
+	for n := len(sq.hbCh); n > 0; {
+		select {
+		case m := <-sq.hbCh:
+			n -= t.sendHeartbeatsFrom(target, sq, m, n)
+		default:
+			return
+		}
 	}
 }
 
@@ -2910,6 +2923,9 @@ func (t *QUICTransport) closeSnapshotStream(stream *quic.Stream, shardID, replic
 		})
 	}
 	stream.CancelRead(0)
+	if t.snapshotStreamClosedHook != nil {
+		t.snapshotStreamClosedHook(stream)
+	}
 }
 
 // cancelSnapshotWriteOnStop arms a watcher that resets the snapshot stream's

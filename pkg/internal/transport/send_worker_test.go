@@ -1,11 +1,14 @@
 package transport
 
 import (
+	"errors"
 	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/quic-go/quic-go"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 )
@@ -38,7 +41,7 @@ func (r *sentRecorder) sent() []uint64 {
 // it with a function that starts its worker, and a channel closed when that
 // worker returns.
 func startIdleWorker(tr *QUICTransport, target string) (*sendQueue, func(), <-chan struct{}) {
-	q := &sendQueue{ch: make(chan proto.Message, 8), hbCh: make(chan proto.Message, 8)}
+	q := &sendQueue{ch: make(chan proto.Message, 8), hbCh: make(chan proto.Message, 64)}
 	tr.sendQueuesMu.Lock()
 	tr.sendQueues[target] = q
 	tr.sendQueuesMu.Unlock()
@@ -102,12 +105,14 @@ func TestSendWorker_HeartbeatBetweenDataFrames(t *testing.T) {
 	close(unblock)
 
 	waitForMessageCount(t, h2, 4, 60*time.Second)
+	// The worker counts a message after its write: read the record only once
+	// the worker has returned.
+	stop()
+	waitForChan(t, done, 10*time.Second, "the send worker did not return after Stop")
 	want := []uint64{proto.Replicate, proto.Heartbeat, proto.Replicate, proto.Replicate}
 	if got := rec.sent(); !slices.Equal(got, want) {
 		t.Fatalf("messages sent in order %v, want %v: the heartbeat must follow the data frame being written", got, want)
 	}
-	stop()
-	waitForChan(t, done, 10*time.Second, "the send worker did not return after Stop")
 }
 
 // TestSendHeartbeatBatch_CountsSent checks that a heartbeat written on the
@@ -164,5 +169,123 @@ func TestSendWorker_ClearsBatchAfterSend(t *testing.T) {
 					name, i, m.Type, len(m.Entries))
 			}
 		}
+	}
+}
+
+// TestSendWorker_AllWaitingHeartbeatsBetweenDataFrames holds the first of
+// three data frames of one batch in its write and queues more heartbeats than
+// one heartbeat write takes: every one of them must be written before the
+// second data frame.
+func TestSendWorker_AllWaitingHeartbeatsBetweenDataFrames(t *testing.T) {
+	const heartbeats = 40
+	rec := &sentRecorder{}
+	h2 := newTestHandler()
+	t1, t2, cleanup := transportPairWith(t, 42, newTestHandler(), h2,
+		func(c *Config) { c.Metrics = rec })
+	stop := stopOnce(t, cleanup)
+	target := t2.Addr().String()
+	q, start, done := startIdleWorker(t1, target)
+
+	entered := make(chan struct{})
+	unblock := make(chan struct{})
+	var calls atomic.Int64
+	t1.frameWriteHook = func() {
+		if calls.Add(1) == 1 {
+			close(entered)
+			<-unblock
+		}
+	}
+	// 9MB each: no two fit one frame, so the batch is three frames.
+	for i := range 3 {
+		q.ch <- proto.Message{
+			Type: proto.Replicate, ShardID: 1, From: 1, To: 2, Term: 1,
+			LogIndex: uint64(i + 1), LogTerm: 1,
+			Entries: compressibleEntriesOfSize(t, 9, 1024*1024, uint64(10*i+1)),
+		}
+	}
+	start()
+	select {
+	case <-entered:
+	case <-time.After(30 * time.Second):
+		close(unblock)
+		t.Fatal("the first data frame's write never started")
+	}
+	for range heartbeats {
+		q.hbCh <- proto.Message{Type: proto.Heartbeat, ShardID: 1, From: 1, To: 2, Term: 1}
+	}
+	close(unblock)
+
+	waitForMessageCount(t, h2, 3+heartbeats, 60*time.Second)
+	stop()
+	waitForChan(t, done, 10*time.Second, "the send worker did not return after Stop")
+	want := []uint64{proto.Replicate}
+	for range heartbeats {
+		want = append(want, proto.Heartbeat)
+	}
+	want = append(want, proto.Replicate, proto.Replicate)
+	if got := rec.sent(); !slices.Equal(got, want) {
+		t.Fatalf("messages sent in order %v, want %v: every waiting heartbeat must follow the data frame being written", got, want)
+	}
+}
+
+// TestSendSnapshot_EndsTheStreamsReadSide checks that a snapshot send that
+// completed ends its stream's read side as well as its write side: a stream
+// whose receive direction stays open is never released.
+func TestSendSnapshot_EndsTheStreamsReadSide(t *testing.T) {
+	const chunkCount = 3
+	chunks := make([]proto.SnapshotChunk, chunkCount)
+	for i := range chunks {
+		chunks[i] = proto.SnapshotChunk{
+			BinVer: proto.WireVersion, ShardID: 1, ReplicaID: 2, Index: 200, Term: 10,
+			ChunkID: uint64(i), ChunkCount: chunkCount, Data: []byte("chunk-data"),
+		}
+	}
+	tests := []struct {
+		name string
+		send func(*QUICTransport) error
+	}{
+		{"SendSnapshot", func(tr *QUICTransport) error { return tr.SendSnapshot(chunks) }},
+		{"SendSnapshotStreaming", func(tr *QUICTransport) error {
+			meta := SnapshotHeader{ShardID: 1, ReplicaID: 2, Index: 200, Term: 10, ChunkCount: chunkCount}
+			return tr.SendSnapshotStreaming(meta, func(emit func(proto.SnapshotChunk) error) error {
+				for _, c := range chunks {
+					if err := emit(c); err != nil {
+						return err
+					}
+				}
+				return nil
+			})
+		}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t1, _, _, h2, cleanup := transportPair(t, 42)
+			defer cleanup()
+			closed := make(chan *quic.Stream, 1)
+			t1.snapshotStreamClosedHook = func(s *quic.Stream) { closed <- s }
+
+			if err := tc.send(t1); err != nil {
+				t.Fatalf("%s failed: %v", tc.name, err)
+			}
+			var stream *quic.Stream
+			select {
+			case stream = <-closed:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the snapshot stream was never closed")
+			}
+			h2.waitSnapshot(t, 10*time.Second)
+			if snaps := h2.getSnapshots(); len(snaps) == 0 || len(snaps[0]) != chunkCount {
+				t.Fatalf("receiver got %v, want one snapshot of %d chunks", snaps, chunkCount)
+			}
+
+			if err := stream.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+				t.Fatalf("SetReadDeadline: %v", err)
+			}
+			_, err := stream.Read(make([]byte, 1))
+			var se *quic.StreamError
+			if !errors.As(err, &se) || se.Remote || se.ErrorCode != 0 {
+				t.Fatalf("Read on the sent snapshot's stream returned %v, want the local read cancellation with code 0: the stream's read side is still open", err)
+			}
+		})
 	}
 }
