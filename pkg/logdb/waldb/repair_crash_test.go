@@ -479,3 +479,51 @@ func TestRepair_DiscardFailureReportsSegmentsRemovedSoFar(t *testing.T) {
 		}
 	})
 }
+
+// TestRepair_RepeatAfterDirectorySyncFailureIsDurable verifies that a repair
+// run again after its directory fsync failed, which finds no segment left to
+// remove, fsyncs the directory before it cuts the named segment.
+func TestRepair_RepeatAfterDirectorySyncFailureIsDurable(t *testing.T) {
+	// firstRepair runs the repair whose directory fsync fails once every
+	// segment above the cut is unlinked.
+	firstRepair := func(t *testing.T) (*repairCrashCase, *crashFS, *repairCrashFS, error) {
+		t.Helper()
+		c := newRepairCrashCase(t)
+		cfs := loadIntoCrashFS(t, c.dir)
+		rfs := newRepairCrashFS(cfs)
+		injected := errors.New("simulated EIO on the directory fsync")
+		rfs.failSync[c.shardDir] = injected
+		if _, err := Repair(c.dir, c.target, c.opts(rfs)...); !errors.Is(err, injected) {
+			t.Fatalf("first Repair = %v, want the injected failure", err)
+		}
+		if left := c.survivingOrphans(cfs); len(left) > 0 {
+			t.Fatalf("the first Repair left segments %v, want all of them unlinked", left)
+		}
+		return c, cfs, rfs, injected
+	}
+	t.Run("the repeated fsync succeeds", func(t *testing.T) {
+		c, cfs, rfs, _ := firstRepair(t)
+		delete(rfs.failSync, c.shardDir)
+		if _, err := Repair(c.dir, c.target, c.opts(rfs)...); err != nil {
+			t.Fatalf("second Repair: %v", err)
+		}
+		rfs.cut()
+		if left := c.survivingOrphans(cfs); len(left) > 0 {
+			t.Errorf("segments %v came back after a repair that reported success", left)
+		}
+		c.checkNoReadmission(t, cfs)
+		c.finish(t, cfs)
+	})
+	t.Run("the repeated fsync fails", func(t *testing.T) {
+		c, cfs, rfs, injected := firstRepair(t)
+		if _, err := Repair(c.dir, c.target, c.opts(rfs)...); !errors.Is(err, injected) {
+			t.Errorf("second Repair = %v, want the injected failure", err)
+		}
+		if !bytes.Equal(cfs.nodes[c.segPath].live, c.original) {
+			t.Error("the named segment was cut although the directory fsync failed")
+		}
+		rfs.cut()
+		c.checkNoReadmission(t, cfs)
+		c.finish(t, cfs)
+	})
+}
