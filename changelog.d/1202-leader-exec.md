@@ -24,9 +24,11 @@
 - `ExecuteOnLeader`: a leader whose Raft leads the request's term while its
   host's leadership view still trails, at an earlier term or at that term
   naming no leader yet, waits for the view instead of refusing as not
-  leading, and a remote caller whose handler ended because the
-  leader's host closed retries on the next leader instead of getting a
-  `*LeaderHandlerError` (#1202).
+  leading, and a remote caller whose handler returned its context's error
+  because the leader's host closed retries on the next leader instead of
+  getting a `*LeaderHandlerError` (#1202). A handler that returns another
+  error, such as the `ErrClosed` a host call gives once `Close` has begun,
+  is still reported as a `*LeaderHandlerError`.
 - `PauseShard` and `Close` hand leadership over when the replica's Raft leads
   while the host's leadership view, which a listener callback still running
   can hold back, does not yet say so (#1202).
