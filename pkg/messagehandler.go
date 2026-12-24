@@ -77,15 +77,15 @@ type hostMessageHandler struct {
 	recvMu       sync.Mutex
 	recvRefusals map[string]*WireVersionMismatchError
 
-	// inflightSnapshotRecv serializes concurrent HandleSnapshot calls for the
-	// same (shard, replica, index). The snapshot directory is deterministic
-	// per index and the dedup guard only consults LogDB — which is written
-	// LAST — so without this claim two concurrent receives of the same index
-	// would both O_TRUNC and interleave writes into the same snapshot.dat,
-	// and the loser's cleanup would RemoveAll a directory the winner may
-	// already have recorded in LogDB. Keys are claimed with LoadOrStore at
-	// entry and released at exit; the duplicate takes the same early-return
-	// path as the LogDB dedup.
+	// inflightSnapshotRecv lets one HandleSnapshot call run at a time for one
+	// node and snapshot index (snapshotRecvKey). LogDB is written last, so its
+	// record cannot stop a second receive of the same index that arrives
+	// during the first. Each receive writes in its own staging directory, so
+	// the two would not share a file, but the second would write the whole
+	// snapshot again and then compete to publish it. Keys are claimed with
+	// LoadOrStore at entry and deleted on every exit; the duplicate returns
+	// without writing. Receives admitted on two incarnations of a replica do
+	// not exclude each other.
 	inflightSnapshotRecv sync.Map
 
 	// recoveryRetryAttempts and recoveryRetryBackoff bound how long

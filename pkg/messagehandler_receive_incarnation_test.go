@@ -343,8 +343,21 @@ func TestReceiveIncarnation_InFlightGuardNamesTheNode(t *testing.T) {
 
 	release()
 	select {
-	case <-done:
+	case err := <-done:
+		if err == nil {
+			t.Fatal("the stopped incarnation's receive succeeded")
+		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("the old incarnation's receive did not return within 10s of its write being released")
 	}
+	// The failed receive removed its own stage and nothing of the snapshot
+	// the new incarnation recorded.
+	if _, err := os.Stat(filepath.Join(ss.Filepath, "snapshot.dat")); err != nil {
+		t.Fatalf("the recorded snapshot's data after the old receive failed: %v", err)
+	}
+	assertNoRecvStage(t, filepath.Dir(ss.Filepath))
+	handler.inflightSnapshotRecv.Range(func(key, _ any) bool {
+		t.Errorf("in-flight entry %+v remains after both receives returned", key)
+		return true
+	})
 }
