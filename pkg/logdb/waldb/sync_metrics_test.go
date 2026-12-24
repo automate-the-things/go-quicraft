@@ -463,7 +463,6 @@ func TestClose_AbnormalCollector(t *testing.T) {
 	}
 }
 
-
 // TestOpen_AbnormalCollectorOnMergedState opens a log whose last state
 // record went back, so the open writes and syncs the merged state
 // (persistMergedStates), with a collector that panics or calls
