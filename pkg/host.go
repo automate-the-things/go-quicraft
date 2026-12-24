@@ -4833,7 +4833,6 @@ func (h *Host) detachLogMemorySource() {
 	}
 }
 
-
 // unregisterShardMetrics calls the metrics collector's UnregisterShard once
 // for each node in stopped. The collector is embedder code running inside
 // Close's stopOnce, so the calls run isolated, as in detachLogMemorySource:

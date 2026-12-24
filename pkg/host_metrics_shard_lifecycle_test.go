@@ -459,7 +459,6 @@ func TestHostMetricsShardLifecycle_RecordingCollector(t *testing.T) {
 	}
 }
 
-
 // TestHostClose_UnregistersEachShardOnce: Host.Close unregisters every shard
 // it stops from the metrics collector exactly once, and a shard stopped
 // before Close, already unregistered by its own teardown, is not
