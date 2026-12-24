@@ -458,6 +458,21 @@ func (t *QUICTransport) dialAndPool(target, want string) (*quic.Conn, func(), er
 			delete(t.pending, conn)
 			t.connMu.Unlock()
 		}()
+		// A connection CloseMember swept ends the dial at once, so a local
+		// Verify hook still running does not hold every coalesced send to
+		// this target until DialTimeout. Only a swept connection cancels:
+		// a peer that sends a bad proof and closes must still be reported
+		// as refused, not as a lost connection. CloseMember deletes the
+		// pending entry before it closes, so the check is exact.
+		stop := context.AfterFunc(conn.Context(), func() {
+			t.connMu.RLock()
+			_, still := t.pending[conn]
+			t.connMu.RUnlock()
+			if !still {
+				cancel()
+			}
+		})
+		defer stop()
 	}
 	if err == nil && t.peerVerifier != nil {
 		// The exchange runs before the connection enters the pool, so no
