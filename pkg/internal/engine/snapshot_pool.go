@@ -3707,8 +3707,8 @@ func IsSnapshotImportStage(name string) bool {
 // two have different liveness proofs. An import staging directory is protected
 // by the shard's import lock, which StartShard holds while it sweeps; a
 // receive holds no such lock, so a sweeper matching this prefix must run only
-// where no receive is possible — Host.StartShard, before the shard's node
-// exists to route an InstallSnapshot to.
+// where no receive of the current incarnation is possible — Host.StartShard,
+// before the shard's node exists to route an InstallSnapshot to.
 //
 // Like an import staging directory, this one holds CIPHERTEXT whenever the
 // shard has an encrypting barrier: the receive encrypts inline as it writes.
@@ -3742,9 +3742,12 @@ func IsSnapshotRecvStage(name string) bool {
 // name is invisible to listSnapshotDirs by construction, so snapshot garbage
 // collection, the recovery fallback and the DEK purge-floor scan all skip it.
 //
-// The caller must ensure no receive is in flight for the shard. Host.StartShard
-// is the only such place: a receive needs the shard's engine node to route to,
-// and StartShard runs before that node exists.
+// The caller must ensure no receive of the current incarnation is in flight
+// for the shard. Host.StartShard is the only such place: a receive needs the
+// shard's engine node to route to, and StartShard runs before that node
+// exists. A receive admitted by a PREVIOUS incarnation still writing when the
+// sweep runs loses its stage and fails — it could not have published anyway,
+// since its stopped node refuses the lease.
 //
 // Errors are logged and counted through the same reporting path a failed
 // scratch sweep uses; a failed cleanup must not abort startup.

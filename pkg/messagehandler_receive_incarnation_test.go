@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -197,12 +198,13 @@ func TestReceiveIncarnation_StopAtStageCreationLeavesNoReplicaDirectory(t *testi
 }
 
 // blockingWriteFS blocks the first write to a receive stage's snapshot.dat
-// until release is closed, and closes entered when it does.
+// until release is closed, and closes entered when it does. Only that write
+// blocks: a later one, of another receive, goes through while it waits.
 type blockingWriteFS struct {
 	osSnapshotFS
 	entered chan struct{}
 	release chan struct{}
-	once    sync.Once
+	first   atomic.Bool
 }
 
 func (f *blockingWriteFS) OpenFile(name string, flag int, perm fs.FileMode) (snapshotFile, error) {
@@ -220,10 +222,10 @@ type blockingWriteFile struct {
 }
 
 func (b *blockingWriteFile) Write(p []byte) (int, error) {
-	b.fs.once.Do(func() {
+	if b.fs.first.CompareAndSwap(false, true) {
 		close(b.fs.entered)
 		<-b.fs.release
-	})
+	}
 	return b.SnapshotFile.Write(p)
 }
 
@@ -234,6 +236,7 @@ func TestReceiveIncarnation_StopDuringSlowWriteDoesNotWait(t *testing.T) {
 	eng, h, _ := newRoutingHandlerFixture(t)
 	const shardID, localReplicaID, fromReplicaID = uint64(43), uint64(1), uint64(2)
 	authorizeSnapshotPath(t, eng, h, shardID, localReplicaID, fromReplicaID)
+	stageParent := filepath.Dir(eng.GetNode(shardID).SnapshotSaveDir(900))
 	bfs := &blockingWriteFS{entered: make(chan struct{}), release: make(chan struct{})}
 	var releaseOnce sync.Once
 	release := func() { releaseOnce.Do(func() { close(bfs.release) }) }
@@ -271,5 +274,77 @@ func TestReceiveIncarnation_StopDuringSlowWriteDoesNotWait(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("HandleSnapshot did not return within 10s of its write being released")
+	}
+	// The failed receive removes the stage it did not publish, although the
+	// node has stopped and nothing removed the replica's tree.
+	assertNoRecvStage(t, stageParent)
+}
+
+// assertNoRecvStage fails when dir holds a receive stage.
+func assertNoRecvStage(t *testing.T, dir string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatalf("ReadDir(%s): %v", dir, err)
+	}
+	for _, e := range entries {
+		if engine.IsSnapshotRecvStage(e.Name()) {
+			t.Fatalf("receive stage %s remains in %s after the failed receive returned", e.Name(), dir)
+		}
+	}
+}
+
+// TestReceiveIncarnation_InFlightGuardNamesTheNode: the in-flight guard was
+// keyed by shard, replica and index alone, so a receive still writing for a
+// stopped incarnation made the guard drop the same snapshot sent to the
+// incarnation StartShard loaded after it. The guard now names the node, and
+// the new incarnation records the snapshot while the old write is blocked.
+func TestReceiveIncarnation_InFlightGuardNamesTheNode(t *testing.T) {
+	eng, h, _ := newRoutingHandlerFixture(t)
+	const shardID, localReplicaID, fromReplicaID = uint64(43), uint64(1), uint64(2)
+	const snapIndex = uint64(900)
+	authorizeSnapshotPath(t, eng, h, shardID, localReplicaID, fromReplicaID)
+	old := eng.GetNode(shardID)
+	bfs := &blockingWriteFS{entered: make(chan struct{}), release: make(chan struct{})}
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(bfs.release) }) }
+	t.Cleanup(release)
+	h.fsys = bfs
+
+	chunks := verdictTestChunks(shardID, localReplicaID, fromReplicaID, snapIndex)
+	// One handler for both receives: the guard is the handler's.
+	handler := &hostMessageHandler{engine: eng, host: h}
+	done := make(chan error, 1)
+	go func() {
+		done <- handler.HandleSnapshot(chunks, authorizeAllSenders)
+	}()
+	select {
+	case <-bfs.entered:
+	case err := <-done:
+		t.Fatalf("HandleSnapshot returned (%v) before writing the snapshot", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the receive did not reach its data write within 10s")
+	}
+
+	eng.UnloadNode(shardID)
+	fresh := freshIncarnation(t, old, shardID, localReplicaID, snapshotPathMembership(localReplicaID, fromReplicaID).Addresses)
+	eng.LoadNode(fresh)
+
+	// The result is not under test: the recovery of a node no step worker
+	// has started may be refused. The record is.
+	_ = handler.HandleSnapshot(chunks, authorizeAllSenders)
+	ss, err := h.logdb.GetSnapshot(shardID, localReplicaID)
+	if err != nil {
+		t.Fatalf("the snapshot sent to the new incarnation was not recorded while the old receive wrote: %v", err)
+	}
+	if ss.Index != snapIndex {
+		t.Fatalf("recorded snapshot index %d, want %d", ss.Index, snapIndex)
+	}
+
+	release()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the old incarnation's receive did not return within 10s of its write being released")
 	}
 }
