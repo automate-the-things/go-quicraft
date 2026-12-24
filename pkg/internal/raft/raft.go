@@ -496,7 +496,10 @@ type raft struct {
 	// until voteHoldDuration has elapsed on its monotonic clock since
 	// voteHoldStart, the instant it was constructed: the longer of the
 	// window a previous incarnation may still owe (voteWindowOwed, as
-	// recovered) and the window this one promises (voteWindow).
+	// recovered) and the window this one promises (voteWindow). On a
+	// LeaseRead shard a replica that promises no window, an observer, still
+	// holds one election span once the tick interval is known
+	// (sizeVoteHoldDown).
 	voteHoldArmed    bool          // a hold-down applies: LeaseRead, or a window is owed
 	voteHoldStart    time.Time     // construction time: the window's anchor
 	voteHoldDuration time.Duration // the hold-down's length; 0 = not yet known
@@ -525,8 +528,9 @@ type raft struct {
 	// voteWindowOwed is the persisted VoteWindow of the hard state: the
 	// longest vote window this replica may have promised in a heartbeat ack
 	// and not yet outlived, in nanoseconds. It is raised to the current
-	// promise before any ack carries it, and lowered to it once the
-	// hold-down has outlived every earlier promise. See voteWindow.
+	// promise before any ack carries it, and once the hold-down has outlived
+	// every earlier incarnation's promise it is lowered to the longest
+	// promise that may still run (lowerVoteWindowOwed). See voteWindow.
 	voteWindowOwed uint64
 
 	// pendingConfigChange tracks whether a config change entry has been
@@ -926,8 +930,10 @@ func (r *raft) checkSelfRole(inConfig, listedWitness, listedObserver bool) {
 // membership.go), and a snapshot can carry a configuration that lists this
 // replica as an observer. Either way a non-voter must not be leading or
 // running a campaign whose quorum counts its own vote, so it steps down.
-// The vote window already owed is kept: sizeVoteHoldDown only ever raises the
-// record, and the promises already made must still be honoured.
+// The vote window already owed is kept while a promise already made still
+// runs: sizeVoteHoldDown only ever raises the record, and while a promise is
+// outstanding voteHeldDown lowers it no further than one election span
+// (lowerVoteWindowOwed).
 func (r *raft) setObserver(observer bool) {
 	if r.isObserver == observer {
 		return
@@ -1061,13 +1067,15 @@ func (r *raft) recordUnreadableLogVoteDenial(from uint64) {
 // receiving AppendEntries from the winning leader), the vote must be
 // preserved to prevent double-voting.
 func (r *raft) becomeFollower(term, leaderID uint64) {
-	// A role change, and a leader that is unknown or another than the one
-	// this replica followed, ends quiesce and restarts the idle count: the
-	// quiesced clock belongs to the leader that quiesced the shard. A leader
+	// A role change, a new term (even under the same leader), and a leader
+	// that is unknown or another than the one this replica followed, end
+	// quiesce and restart the idle count: the quiesced clock belongs to the
+	// leader that quiesced the shard in its term. The term is compared
+	// before it is updated below. A leader
 	// that steps down for lack of a quorum while quiesced would otherwise
 	// wait the quiesced election timeout (30 election timeouts) before it
 	// campaigns.
-	if r.state != follower || leaderID == noLeader || leaderID != r.leaderID {
+	if r.state != follower || term != r.term || leaderID == noLeader || leaderID != r.leaderID {
 		r.exitQuiesce()
 	}
 	r.stepFunc = stepFollower
@@ -1538,7 +1546,10 @@ func stepFollower(r *raft, msg proto.Message) error {
 		//
 		// Client activity, recorded before any refusal: it exits quiesce so
 		// the election timer runs at normal speed, and a leaderless replica
-		// that a client is waiting on campaigns after the normal timeout.
+		// that a client is waiting on campaigns after the normal timeout. For
+		// a leaderless replica the exit is a second guard: every path that
+		// clears the leader leaves quiesce first, so it is not quiesced here;
+		// what this resets for it is the idle count.
 		r.recordActivity()
 		var notLeader error
 		if r.leaderID == noLeader {
@@ -1734,8 +1745,9 @@ func tickFollower(r *raft) {
 		// suppress the election and then run at quiesceElectionTimeout (30x
 		// the normal timeout). Nothing on the follower path resets the
 		// quiesce counter for heartbeats either (recordActivity is reached
-		// only from the write paths), so it would advance exactly while the
-		// follower was leaderless — a liveness hazard.
+		// only for proposals, reads and an inbound Replicate), so it would
+		// advance exactly while the follower was leaderless — a liveness
+		// hazard.
 		//
 		// Quiesce is leader-driven by design: the leader enters it and calls
 		// broadcastQuiesce, and followers enter via handleQuiesceMessage,
@@ -2684,6 +2696,11 @@ func (r *raft) admitForwardedEntries(msg proto.Message) ([]proto.Entry, error) {
 
 // handleLeaderPropose handles a proposal on the leader.
 func (r *raft) handleLeaderPropose(msg proto.Message) error {
+	// A proposal is activity whether or not it is appended, as a read is in
+	// handleLeaderReadIndex: a follower that forwarded it has left quiesce,
+	// and a leader that stayed asleep after refusing it would leave that
+	// follower to campaign against it.
+	r.recordActivity()
 	if r.transferTarget != noNode {
 		return ErrTransferInProgress
 	}
@@ -2803,8 +2820,6 @@ func (r *raft) handleLeaderPropose(msg proto.Message) error {
 			return refused
 		}
 	}
-
-	r.recordActivity()
 
 	// All entries validated — safe to mutate state.
 	if foundCC {
@@ -4859,10 +4874,12 @@ func (r *raft) hasCommittedEntryAtCurrentTerm() bool {
 // quorum round instead. A pause can only shorten the lease, never extend
 // it.
 //
-// It assumes every replica runs the same ElectionRTT and tick interval
-// (RTTMillisecond) and that clock rates differ by less than the drift
-// bound. It does not survive a clock that stops or jumps backward, which
-// Go's monotonic clock does not do.
+// It does not assume the replicas run the same ElectionRTT and tick
+// interval: each ack carries the window its sender promises, and one
+// shorter than this leader's lease span backs no lease (ackBacksLease). It
+// assumes that clock rates differ by less than the drift bound. It does not
+// survive a clock that stops or jumps backward, which Go's monotonic clock
+// does not do.
 func (r *raft) hasValidLease() bool {
 	if !r.leaseRead || r.state != leader || r.remoteLastAck == nil || r.leaseDuration <= 0 {
 		return false
@@ -4955,7 +4972,8 @@ func (r *raft) armVoteHoldDown(owed uint64) {
 // 0, which voteHeldDown reads as not yet known: a replica that was promoted
 // in a configuration it has not yet learned would withhold its vote forever.
 // While the tick interval is unknown electionSpan is 0 and the hold-down
-// keeps holding.
+// keeps holding, except when a window recorded before the restart is owed:
+// its length is known, and the hold-down sized here lasts that window.
 func (r *raft) sizeVoteHoldDown() {
 	promise := r.voteWindow()
 	if promise > r.voteWindowOwed {
@@ -5063,21 +5081,53 @@ func (r *raft) ackBacksLease(msg proto.Message) bool {
 		time.Duration(msg.LogTerm) >= r.leaseSpan
 }
 
-// voteHeldDown reports whether a recently restarted replica must still withhold every vote, its own included, because a leader may count a pre-restart ack toward a lease; latched once elapsed.
+// voteHeldDown reports whether a recently restarted replica must still
+// withhold every vote, its own included, because a leader may count a
+// pre-restart ack toward a lease; latched once elapsed.
+//
+// Once the hold-down has elapsed, every promise an earlier incarnation made
+// has been outlived, and the owed window is lowered to the longest promise
+// this incarnation may still have running (lowerVoteWindowOwed): never below
+// one election span while a promise runs, since a voter demoted to observer
+// during its own hold-down promises nothing any more, yet the leader it acked
+// still counts that ack, and a restart must keep honouring it.
 func (r *raft) voteHeldDown() bool {
-	if !r.voteHoldArmed || r.voteHoldOver {
+	if !r.voteHoldArmed {
+		return false
+	}
+	if r.voteHoldOver {
+		r.lowerVoteWindowOwed()
 		return false
 	}
 	if r.voteHoldDuration > 0 && r.now().Sub(r.voteHoldStart) >= r.voteHoldDuration {
 		r.voteHoldOver = true
-		// Every promise an earlier incarnation made has now been outlived, so
-		// only this incarnation's own is still owed. Lowering the record is
-		// what lets a later restart into a configuration that promises less
-		// stop paying for a promise nobody holds any more.
-		r.voteWindowOwed = r.voteWindow()
+		r.lowerVoteWindowOwed()
 		return false
 	}
 	return true
+}
+
+// lowerVoteWindowOwed lowers the owed window to the longest promise that may
+// still run: the current promise (voteWindow) and, while a promise this
+// incarnation made still runs (votePromised), one electionSpan, which is how
+// long every promise of this incarnation lasts. So a follower whose live
+// leader renews its promise on every heartbeat still lowers a longer record
+// left by an earlier incarnation, and a voter demoted to observer keeps the
+// record of the promise it made until that promise has run out. Lowering the
+// record is what lets a later restart into a configuration that promises less
+// stop paying for a promise nobody holds any more. It reads the clock only
+// while the record is above the current promise.
+func (r *raft) lowerVoteWindowOwed() {
+	w := r.voteWindow()
+	if r.voteWindowOwed <= w {
+		return
+	}
+	if span := uint64(r.electionSpan); r.electionSpan > 0 && span > w && r.votePromised() {
+		w = span
+	}
+	if r.voteWindowOwed > w {
+		r.voteWindowOwed = w
+	}
 }
 
 // nextLeaseRound returns the heartbeat round a broadcast about to be sent
