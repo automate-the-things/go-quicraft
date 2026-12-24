@@ -194,10 +194,20 @@ failure with `QUICRAFT_FAULT_SEED=<logged seed>`.
 `TestFaults_Partitions` runs once with ReadIndex reads and once with LeaseRead
 on. Its plan runs each kind of cut (isolated leader, minority split, one
 blocked link) once in a seeded order and draws only the fourth phase; every
-cut outlasts the election timeout, so it outlasts any lease. While the leader
-is cut off, the case writes a key through the majority and then reads it from
-the old leader: the read is called after that write returned, so a stale
-answer fails the checker, and a refused or timed-out read still counts.
+cut outlasts the election timeout, so it outlasts any lease. From the moment
+the leader is cut off, the case waits for a majority node to lead a later term,
+writes a key through the majority and then reads it from the old leader for as
+long as that one still reports that it leads, and once more after it steps
+down. Every read is called after the write returned, so a stale answer fails
+the checker, and a refused or timed-out read still counts. The case logs how
+many reads met the old leader while it still reported that it led: those are
+the reads a lease the old leader wrongly trusted would serve, and a lease check
+forced to pass fails the LeaseRead run on them. A read sent after the
+step-down proves only that the old leader stepped down. With LeaseRead on, an
+isolated-leader phase repeats, up to four runs of each, until one probe read
+has met the old leader while it still reported that it led; a run in which
+none did is reported as skipped, since it did not test the lease, and every
+run logs how often the phase was repeated.
 
 The tests in `partition_test.go`, `asymmetric_partition_test.go` and
 `quorum_loss_test.go` use `stopNode`, so they do not cover the
@@ -252,6 +262,7 @@ Every package has a `make fuzz-<pkg>` target and the `quicraft_fuzz` tag:
 | `pkg/crypto/shamir` | `fuzz-shamir` | secret sharing |
 | `pkg/sm/kv` | `fuzz-kv` | KV command decoding, agreement between the two stores |
 | `pkg/internal/rsm` | `fuzz-rsm` | client-session entries give the same results in any batch shape |
+| `pkg` | `fuzz-host` | the host identity file and the snapshot artifact's header and trailer, each through its production decoder |
 
 Every target has `f.Add` seeds. The committed corpus is under
 `<pkg>/testdata/fuzz/<Target>/`. The nightly run and `fuzz.yml` upload the
@@ -276,7 +287,7 @@ Three different things are called fuzzing here:
   without a calibrated budget fails the gate instead of running unbounded.
 
   The target covers the packages in `FUZZ_MUT_PKGS`; `release.yml` runs it for
-  every package in the table above, `pkg/internal/rsm` included.
+  every package in the table above, `pkg/internal/rsm` and `pkg` included.
 
 The search stays off the pull-request path: a crash it finds depends on the RNG
 schedule, and failing unrelated pull requests at random is how a gate stops
@@ -285,7 +296,7 @@ being trusted.
 | Workflow | Starts | Targets | Budget per target |
 |---|---|---|---|
 | `consensus-nightly.yml` | daily | every raft, session and engine target, one at a time (`fuzz-one`) | 360s |
-| `fuzz.yml` | by hand | the twelve packages in the table above | a calibrated execution count, or the `execs` input |
+| `fuzz.yml` | by hand | the thirteen packages in the table above | a calibrated execution count, or the `execs` input |
 | `batch.yml`, `fuzz` job | by hand, `jobs` set to `all` or `fuzz` | every target, over 8 shards | the `fuzztime` input, default 20m |
 
 `fuzz.yml` and the release gate budget by execution count. With a duration

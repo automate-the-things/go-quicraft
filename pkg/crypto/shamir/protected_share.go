@@ -1296,7 +1296,7 @@ func shareSetLockedBytes(raw []json.RawMessage) int {
 // it and this refuses it, so a ceremony cannot read back a set the library
 // itself produced. Priced per value the two agree by construction — this sum is
 // exactly splitLockedBytes' total*lockedBytes(encoded) term, and that function
-// adds four more positive terms on top — so whatever a split admits, this
+// adds three more positive terms on top — so whatever a split admits, this
 // admits.
 //
 // The value is read out as a RAW token, so its length is the length of the
