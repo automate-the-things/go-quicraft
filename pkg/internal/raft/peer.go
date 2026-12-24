@@ -529,6 +529,16 @@ func (p *Peer) PendingMemberIdentity(replicaID uint64) (string, bool) {
 // to the mutable membership (config changes, snapshot restore).
 func (p *Peer) publishMembership() {
 	snap := p.membership.snapshot()
+	// A membership that lists this replica with a witness role it was not
+	// configured with must not be readable before the refusal is: a host
+	// role check that reads the new membership first would otherwise still
+	// find the latch clear. Only setting is done here; checkSelfRole, run by
+	// syncRaftRemotes after this call, owns clearing it, and it latches the
+	// same value on the raft side.
+	if p.membership.isMember(p.replicaID) &&
+		p.membership.isWitness(p.replicaID) != p.r.isWitness {
+		p.roleMismatch.Store(true)
+	}
 	p.membershipSnap.Store(snap)
 }
 

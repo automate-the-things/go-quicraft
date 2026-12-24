@@ -664,7 +664,8 @@ var connServesHook func()
 // from one look at the pool: leaving the pool also deletes the connection's
 // peer entry, so an identity read after a separate liveness check would take a
 // connection that has just left for one to another peer. served means nothing
-// for a conn that is not live. A caller may hold a stream shard lock (see
+// for a conn that is not live, except for a retry entry without an owner,
+// which only tests create. A caller may hold a stream shard lock (see
 // isLivePooled).
 func (t *QUICTransport) connServes(target string, conn *quic.Conn, want string) (live, served bool) {
 	t.connMu.RLock()

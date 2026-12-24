@@ -4,6 +4,7 @@ package engine
 
 import (
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -29,8 +30,8 @@ func TestNode_MarkFailedReleasesInboxAndReadQueue(t *testing.T) {
 		t.Fatal("markFailed did not report failing the node")
 	}
 
-	if got := node.inboxQ.Swap(nil); len(got) != 0 {
-		t.Fatalf("failed node's inbox holds %d messages, want none: %+v", len(got), got)
+	if n := node.inboxQ.Len(); n != 0 {
+		t.Fatalf("failed node's inbox holds %d messages, want none", n)
 	}
 	if got := node.readIndexQ.Swap(nil); len(got) != 0 {
 		t.Fatalf("failed node's read queue holds %d keys, want none: %v", len(got), got)
@@ -38,8 +39,51 @@ func TestNode_MarkFailedReleasesInboxAndReadQueue(t *testing.T) {
 	if node.Deliver(proto.Message{Type: proto.Replicate, ShardID: 1, From: 2, To: 1, Term: 1}) {
 		t.Fatal("a failed node accepted a Replicate")
 	}
-	if got := node.inboxQ.Swap(nil); len(got) != 0 {
-		t.Fatalf("failed node's inbox holds %d messages after a refused delivery: %+v", len(got), got)
+	if n := node.inboxQ.Len(); n != 0 {
+		t.Fatalf("failed node's inbox holds %d messages after a refused delivery", n)
+	}
+}
+
+// TestNode_MarkFailedDropsConcurrentDeliveries: a peer's message accepted
+// while markFailed runs is released too, not left in the closed inbox until
+// the shard is unloaded.
+func TestNode_MarkFailedDropsConcurrentDeliveries(t *testing.T) {
+	for round := 0; round < 200; round++ {
+		node := NewNode(nil, nil, nil, config.Config{ShardID: 1, ReplicaID: 1}, nil, "", nil)
+		var wg sync.WaitGroup
+		stop := make(chan struct{})
+		for g := 0; g < 4; g++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				msg := proto.Message{Type: proto.Replicate, ShardID: 1, From: 2, To: 1, Term: 1}
+				for {
+					select {
+					case <-stop:
+						return
+					default:
+					}
+					node.Deliver(msg)
+				}
+			}()
+		}
+		// halt stops the delivering goroutines; the cleanup runs it too, so a
+		// wait that times out does not leave them running.
+		halt := sync.OnceFunc(func() {
+			close(stop)
+			wg.Wait()
+		})
+		t.Cleanup(halt)
+		// markFailed must meet deliveries in flight, so wait until one has
+		// reached the inbox.
+		waitFor(t, 10*time.Second, time.Millisecond, "no delivery reached the inbox before markFailed", func() bool {
+			return node.inboxQ.Len() > 0
+		})
+		node.markFailed()
+		halt()
+		if n := node.inboxQ.Len(); n != 0 {
+			t.Fatalf("round %d: failed node's inbox holds %d messages, want none", round, n)
+		}
 	}
 }
 
@@ -72,12 +116,13 @@ func TestEngine_FailedNodeRefusesWireMessages(t *testing.T) {
 	node := NewNode(peer, newTestApplier(newTestSM()), lr, nodeCfg, nil, "", nil)
 	e.LoadNode(node)
 
-	waitFor(t, 10*time.Second, time.Millisecond, "the node never failed on its failing SaveState", node.IsFailed)
-
-	if e.DeliverMessage(1, proto.Message{Type: proto.Replicate, ShardID: 1, From: 2, To: 1, Term: 5}) {
-		t.Fatal("DeliverMessage accepted a Replicate for a failed node")
-	}
-	if got := node.inboxQ.Swap(nil); len(got) != 0 {
-		t.Fatalf("failed node's inbox holds %d messages, want none: %+v", len(got), got)
+	// markFailed sets the failed flag before it closes the inbox, so wait for
+	// the delivery to be refused, not for IsFailed.
+	msg := proto.Message{Type: proto.Replicate, ShardID: 1, From: 2, To: 1, Term: 5}
+	waitFor(t, 10*time.Second, time.Millisecond,
+		"DeliverMessage still accepts a Replicate after the failing SaveState",
+		func() bool { return node.IsFailed() && !e.DeliverMessage(1, msg) })
+	if n := node.inboxQ.Len(); n != 0 {
+		t.Fatalf("failed node's inbox holds %d messages, want none", n)
 	}
 }

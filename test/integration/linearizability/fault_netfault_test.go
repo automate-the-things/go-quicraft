@@ -1375,27 +1375,51 @@ func pickFollower(t *testing.T, c *testCluster, shardID uint64, n int, draw int)
 // staleReadKey is the key the stale-read probe rewrites and reads back.
 const staleReadKey = "key-0"
 
-// staleReadProbe writes a fresh value of staleReadKey through the majority
-// side of a cut that isolates the old leader, retrying until a write is
-// acknowledged, and then reads the key from the old leader, still cut off.
-// Both are recorded, and the read is called after the write returned, so the
-// checker orders it after that commit: an old leader that served the read
-// from its own state (a lease it still trusted, a read index it confirmed
-// alone) returns the value the write replaced and fails the case. A refused
-// or timed-out read is the correct outcome and still counts as called. It
-// returns the recorder mark taken as the write returned and the read's record.
-func (w *faultWorkload) staleReadProbe(phase, oldLeader int, majority []int) (written int64, read *opRecord) {
+// staleReadProbe runs from the moment a cut isolates the old leader, which
+// led oldTerm. Once a majority node leads a later term it writes a fresh
+// value of staleReadKey through the majority side, retrying until a write is
+// acknowledged, and then reads the key from the old leader, still cut off,
+// for as long as the old leader reports that it leads oldTerm, and once more
+// after. Every read is called after the write returned, so the checker orders
+// it after that commit: an old leader that served a read from its own state
+// (a lease it still trusted, a read index it confirmed alone) returns the
+// value the write replaced and fails the case. A refused or timed-out read is
+// the correct outcome and still counts as called.
+//
+// When the old leader has stepped down through CheckQuorum before the new
+// leader's write is acknowledged, the one read meets a follower, and the
+// probe proves only that step-down; whileLeader, the number of reads sent
+// while the old leader still reported that it led, says which case a run met.
+// It returns the recorder mark taken as the write returned and the reads:
+// whileLeader+1 of them, unless a stale read ended the probe early.
+func (w *faultWorkload) staleReadProbe(phase, oldLeader int, oldTerm uint64, majority []int) (written int64, reads []*opRecord, whileLeader int) {
 	w.t.Helper()
 	c := w.cluster
 	clientID := int(w.readers.Add(1))
+	newLeader := -1
+	var newTerm uint64
+	waitForCondition(w.t, failoverTimeout, "a majority node leads a term past the old leader's", func() bool {
+		for _, i := range majority {
+			if v, ok := viewOf(c, i, w.shardID); ok && v.isLeader && v.term > oldTerm {
+				newLeader, newTerm = i, v.term
+				return true
+			}
+		}
+		return false
+	})
 	attempt := 0
 	var value string
 	waitForCondition(w.t, failoverTimeout, "the majority side acknowledges a write of "+staleReadKey, func() bool {
-		node := majority[attempt%len(majority)]
+		node := newLeader
+		if attempt > 0 {
+			node = majority[attempt%len(majority)]
+		}
 		c.hostsMu.RLock()
 		host := c.hosts[node]
 		c.hostsMu.RUnlock()
-		value = fmt.Sprintf("probe-%d-%d", phase, attempt)
+		// clientID is new for every probe, so a repeat of the phase writes a
+		// value no earlier probe wrote.
+		value = fmt.Sprintf("probe-%d-%d-%d", phase, clientID, attempt)
 		attempt++
 		return w.put(clientID, node, host, staleReadKey, value) == nil
 	})
@@ -1403,37 +1427,69 @@ func (w *faultWorkload) staleReadProbe(phase, oldLeader int, majority []int) (wr
 	c.hostsMu.RLock()
 	host := c.hosts[oldLeader]
 	c.hostsMu.RUnlock()
-	err := w.get(clientID, oldLeader, host, staleReadKey)
-	w.mu.Lock()
-	for i := len(w.ops) - 1; i >= 0; i-- {
-		if op := w.ops[i]; op.node == oldLeader && op.rec.clientID == clientID && op.rec.input.Op == "get" {
-			read = op.rec
+	// Read the old leader for as long as it reports that it leads oldTerm,
+	// and once more after: the loop ends after the first read sent once the
+	// old leader no longer reports that it leads, so the reads number one
+	// more than whileLeader. Every read is called after the write returned.
+	deadline := time.Now().Add(failoverTimeout)
+	for {
+		v, ok := viewOf(c, oldLeader, w.shardID)
+		leading := ok && v.isLeader && v.term == oldTerm
+		if leading && time.Now().After(deadline) {
+			w.t.Fatalf("phase %d: node[%d], cut off, still reports that it leads term %d %v after a write in term %d",
+				phase, oldLeader, oldTerm, failoverTimeout, newTerm)
+		}
+		if leading {
+			whileLeader++
+		}
+		err := w.get(clientID, oldLeader, host, staleReadKey)
+		read := w.lastGet(oldLeader, clientID)
+		if read == nil {
+			w.t.Fatalf("the stale-read probe's read on node[%d] was not recorded", oldLeader)
+		}
+		reads = append(reads, read)
+		switch {
+		case err != nil:
+		case read.output.Value != value:
+			// One stale read fails the case; the checker sees it too.
+			w.t.Errorf("phase %d: node[%d], cut off (leading=%v), served a stale read of %s: %q, after the majority acknowledged %q",
+				phase, oldLeader, leading, staleReadKey, read.output.Value, value)
+			return written, reads, whileLeader
+		default:
+			w.t.Logf("phase %d: node[%d], cut off (leading=%v), served %s=%q", phase, oldLeader, leading, staleReadKey, value)
+		}
+		if !leading {
 			break
 		}
 	}
-	w.mu.Unlock()
-	if read == nil {
-		w.t.Fatalf("the stale-read probe's read on node[%d] was not recorded", oldLeader)
+	w.t.Logf("phase %d: node[%d] led term %d; node[%d] led term %d and wrote %s=%q; %d reads on the old leader, %d sent while it reported that it led",
+		phase, oldLeader, oldTerm, newLeader, newTerm, staleReadKey, value, len(reads), whileLeader)
+	return written, reads, whileLeader
+}
+
+// lastGet returns the record of the latest get clientID sent to node, or nil.
+func (w *faultWorkload) lastGet(node, clientID int) *opRecord {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for i := len(w.ops) - 1; i >= 0; i-- {
+		if op := w.ops[i]; op.node == node && op.rec.clientID == clientID && op.rec.input.Op == "get" {
+			return op.rec
+		}
 	}
-	switch {
-	case err != nil:
-		w.t.Logf("phase %d: node[%d], cut off, refused a read of %s after the majority wrote %q: %v",
-			phase, oldLeader, staleReadKey, value, err)
-	case read.output.Value != value:
-		w.t.Errorf("phase %d: node[%d], cut off, served a stale read of %s: %q, after the majority acknowledged %q",
-			phase, oldLeader, staleReadKey, read.output.Value, value)
-	default:
-		w.t.Logf("phase %d: node[%d], cut off, served %s=%q", phase, oldLeader, staleReadKey, value)
-	}
-	return written, read
+	return nil
 }
 
 // TestFaults_Partitions cuts live replicas off under load: an isolated
 // leader that keeps believing it leads, a minority/majority split and an
 // asymmetric cut, each run once in an order the seed chooses and a fourth
 // phase drawn from them. It runs with ReadIndex reads and with LeaseRead on;
-// every cut outlasts any lease, and while the leader is cut off the case
-// reads, from that old leader, a key the majority rewrote during the cut.
+// every cut outlasts any lease. From the moment the leader is cut off, the
+// case waits for a new leader, rewrites a key through the majority and reads
+// it from the old leader until that one steps down, and once more after (see
+// staleReadProbe). With LeaseRead on, the isolated-leader phase repeats, a
+// bounded number of times, until a probe read meets the old leader while it
+// still reports that it leads; a run in which none did is skipped, as it did
+// not test the lease.
 func TestFaults_Partitions(t *testing.T) {
 	t.Run("ReadIndex", func(t *testing.T) { runPartitions(t, false) })
 	t.Run("LeaseRead", func(t *testing.T) { runPartitions(t, true) })
@@ -1474,31 +1530,63 @@ func runPartitions(t *testing.T, leaseRead bool) {
 
 	w := startFaultWorkload(t, cluster, shardID, numClients, numKeys, recorder)
 
-	probes := 0
+	// isolateLeader cuts the live leader off for at least ph.hold, runs the
+	// stale-read probe against it and rejoins it. It returns the number of
+	// probe reads sent while the old leader still reported that it led.
+	isolateLeader := func(p, attempt int, ph partitionPhase) int {
+		leader := cluster.waitForClusterLeader(shardID, failoverTimeout)
+		rest := otherNodes(numNodes, []int{leader})
+		r := uint64(leader + 1)
+		lv, ok := viewOf(cluster, leader, shardID)
+		if !ok || !lv.isLeader {
+			t.Fatalf("phase %d: node[%d] did not report that it leads before the cut", p, leader)
+		}
+		t.Logf("phase %d (attempt %d): isolate leader replica %d (term %d) for at least %v (LeaseRead=%v)",
+			p, attempt, r, lv.term, ph.hold, leaseRead)
+		netfault.Isolate(r)
+		cutAt := time.Now()
+		requireInstalled(t)
+		end := w.phase(fmt.Sprintf("%d.%d: isolate leader replica %d", p, attempt, r), rest, []int{leader})
+		written, reads, whileLeader := w.staleReadProbe(p, leader, lv.term, rest)
+		for _, read := range reads {
+			if read.callSeq <= written {
+				t.Fatalf("phase %d: a read on the old leader was called at %d, not after the write returned at %d",
+					p, read.callSeq, written)
+			}
+		}
+		if !t.Failed() && len(reads) != whileLeader+1 {
+			t.Fatalf("phase %d: the probe sent %d reads on the old leader, %d of them while it led: not one read after the step-down",
+				p, len(reads), whileLeader)
+		}
+		holdCut(t, cluster, shardID, []int{leader}, rest, ph.hold-time.Since(cutAt))
+		if held := time.Since(cutAt); held <= partitionLeaseCeiling {
+			t.Fatalf("phase %d: the cut stood %v, not past the lease ceiling %v", p, held, partitionLeaseCeiling)
+		}
+		end()
+		netfault.Rejoin(r)
+		return whileLeader
+	}
+
+	// With LeaseRead on, a run tests the lease only if a probe read met the
+	// old leader while it still reported that it led; until one has, an
+	// isolated-leader phase is repeated, up to leaseAttempts runs of each.
+	const leaseAttempts = 4
+	probes, probeReadsWhileLeader, leaseRepeats := 0, 0, 0
 	for p, ph := range plan {
 		sleepFor(time.Second)
 		switch ph.kind {
 		case 0:
-			leader := cluster.waitForClusterLeader(shardID, failoverTimeout)
-			rest := otherNodes(numNodes, []int{leader})
-			r := uint64(leader + 1)
-			t.Logf("phase %d: isolate leader replica %d for at least %v (LeaseRead=%v)", p, r, ph.hold, leaseRead)
-			netfault.Isolate(r)
-			cutAt := time.Now()
-			requireInstalled(t)
-			end := w.phase(fmt.Sprintf("%d: isolate leader replica %d", p, r), rest, []int{leader})
-			holdCut(t, cluster, shardID, []int{leader}, rest, ph.hold)
-			if held := time.Since(cutAt); held <= partitionLeaseCeiling {
-				t.Fatalf("phase %d: the cut stood %v, not past the lease ceiling %v", p, held, partitionLeaseCeiling)
+			for attempt := 0; ; attempt++ {
+				probes++
+				probeReadsWhileLeader += isolateLeader(p, attempt, ph)
+				if !leaseRead || probeReadsWhileLeader > 0 || attempt+1 >= leaseAttempts {
+					break
+				}
+				leaseRepeats++
+				t.Logf("phase %d: no probe read has met a leading old leader yet; repeating the isolated-leader phase", p)
+				cluster.waitForClusterLeader(shardID, failoverTimeout)
+				sleepFor(time.Second)
 			}
-			written, read := w.staleReadProbe(p, leader, rest)
-			if read.callSeq <= written {
-				t.Fatalf("phase %d: the read on the old leader was called at %d, not after the write returned at %d",
-					p, read.callSeq, written)
-			}
-			probes++
-			end()
-			netfault.Rejoin(r)
 		case 1:
 			cut, rest := ph.perm[:numNodes/2], ph.perm[numNodes/2:]
 			minority, majority := replicas(cut), replicas(rest)
@@ -1538,9 +1626,15 @@ func runPartitions(t *testing.T, leaseRead bool) {
 	if probes == 0 {
 		t.Fatalf("no phase isolated the leader, so no read was sent to a cut-off leader")
 	}
+	t.Logf("%d isolated-leader probes sent %d reads while the old leader still reported that it led; the phase was repeated %d times (LeaseRead=%v)",
+		probes, probeReadsWhileLeader, leaseRepeats, leaseRead)
 
 	w.stop(testDur, noLinkFaults, numNodes)
 	checkLinearizability(t, recorder, faultFloor(numClients, testDur/2))
+	if leaseRead && probeReadsWhileLeader == 0 {
+		t.Skipf("no probe read met the old leader while it still reported that it led, in %d isolated-leader probes (%d repeats): this run did not test the lease",
+			probes, leaseRepeats)
+	}
 }
 
 // TestFaults_LossDelayReorder puts a seeded loss, delay, duplicate and

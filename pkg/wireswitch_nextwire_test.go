@@ -159,9 +159,8 @@ func newNextWireCluster(t *testing.T) *nextWireCluster {
 	return newNextWireClusterWith(t, false, testCreateFunc, nil)
 }
 
-// newNextWireClusterWith builds the three hosts with the WAL fsync setting
-// and state machine factory the scenario needs.
-// newNextWireClusterWith builds three hosts on this build. barriers, when not
+// newNextWireClusterWith builds three hosts on this build with the WAL fsync
+// setting and state machine factory the scenario needs. barriers, when not
 // nil, holds one barrier per host, reused when the host restarts; nil runs
 // without encryption.
 func newNextWireClusterWith(t *testing.T, syncWAL bool, create func(shardID, replicaID uint64) interface{},
@@ -459,27 +458,38 @@ func TestNextWire_DowngradeBeforeTheSwitch(t *testing.T) {
 	c.leadOn(0)
 	write("upgraded-1-2")
 	// Something to undo: the leader has seen replica 2 run the next build.
+	c.leadOn(0)
 	c.waitPeerWire(0, 2, next)
 
 	c.downgrade(1)
+	c.leadOn(0)
 	c.waitPeerWire(0, 2, proto.WireVersion)
 	write("downgraded-2")
 	c.requirePrevious("after replica 2 went back")
 
 	c.upgrade(2)
+	c.leadOn(0)
 	c.waitPeerWire(0, 3, next)
 	c.leadOn(0)
 	write("upgraded-3")
-	// Kept: the absence of a switch in this window is the behaviour under
-	// test. Replica 2 advertises the previous version, so an upgraded leader
-	// that saw every other advertisement must not propose the switch.
-	time.Sleep(3 * wireSwitchRetryInterval)
-	if l := c.leader(); l != 0 && l != 2 {
-		t.Fatalf("leadership left the upgraded replicas during the window (leader %d)", l+1)
-	}
-	c.requirePrevious("replica 2 went back and replicas 1 and 3 run the next build")
+	// Replica 2 advertises the previous version, so an upgraded leader that
+	// saw every other advertisement must not propose the switch. Only replica
+	// 1's records of the others are checked, so a window counts only when
+	// replica 1 led for all of it; any other window is repeated.
+	step := "replica 2 went back and replicas 1 and 3 run the next build"
+	c.upgradedWindows(step, 0, func(l int) bool { return l == 0 }, func(w int) {
+		for replica, want := range map[uint64]uint64{2: proto.WireVersion, 3: next} {
+			if v, ok := c.peerWire(0, replica); !ok || v != want {
+				t.Fatalf("%s, window %d: replica 1 records replica %d at %d (recorded %v), want %d",
+					step, w+1, replica, v, ok, want)
+			}
+		}
+		c.requirePrevious(step)
+	})
 
 	c.downgrade(2)
+	c.leadOn(0)
+	c.waitPeerWire(0, 3, proto.WireVersion)
 	write("downgraded-3")
 	c.downgrade(0)
 	c.leadOn(0)
@@ -489,6 +499,36 @@ func TestNextWire_DowngradeBeforeTheSwitch(t *testing.T) {
 
 	c.rollingUpgrade()
 	c.requireAcked(append(acked, rollingUpgradeCheckpoints...))
+}
+
+// TestNextWire_LeaderNeedsAgreement checks the rule by which the mixed-version
+// windows decide that one replica leads, from one Raft peer report per
+// replica.
+func TestNextWire_LeaderNeedsAgreement(t *testing.T) {
+	tests := []struct {
+		name    string
+		reports []leaderReport
+		leader  uint64
+		term    uint64
+	}{
+		{"every replica names the leader", []leaderReport{{2, 5}, {2, 5}, {2, 5}}, 2, 5},
+		{"a follower in the term knows no leader yet", []leaderReport{{1, 5}, {1, 5}, {0, 5}}, 1, 5},
+		{"two leaders in one term", []leaderReport{{1, 5}, {2, 5}, {2, 5}}, 0, 0},
+		{"one replica in a higher term", []leaderReport{{1, 5}, {1, 5}, {0, 6}}, 0, 0},
+		{"a replica names the leader of an earlier term", []leaderReport{{1, 4}, {2, 5}, {2, 5}}, 2, 5},
+		{"the named leader knows no leader", []leaderReport{{2, 5}, {0, 5}, {2, 5}}, 0, 0},
+		{"the named leader is in an earlier term", []leaderReport{{2, 5}, {1, 4}, {2, 5}}, 0, 0},
+		{"no leader", []leaderReport{{0, 5}, {0, 5}, {0, 4}}, 0, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			leader, term := agreedLeader(tt.reports)
+			if leader != tt.leader || term != tt.term {
+				t.Fatalf("agreedLeader(%v) = leader %d term %d, want leader %d term %d",
+					tt.reports, leader, term, tt.leader, tt.term)
+			}
+		})
+	}
 }
 
 // TestNextWire_RollingUpgradeEncrypted runs one rolling upgrade with every
@@ -553,15 +593,69 @@ func (c *nextWireCluster) rollingUpgrade() {
 // a whole one.
 const nextWireMaxWindows = 5
 
-// leaderTerm is the index of the replica that reports itself leader and the
-// term of the leadership it published, or -1 and 0.
-func (c *nextWireCluster) leaderTerm() (int, uint64) {
-	for i, n := range c.nodes {
-		if info, err := n.host.ShardInfo(nextWireShard); err == nil && info.IsLeader {
-			return i, info.Term
+// leaderReport is what one replica's Raft peer says: the replica ID of the
+// leader it knows, 0 for none, and its current term.
+type leaderReport struct {
+	leader, term uint64
+}
+
+// agreedLeader decides from one report per replica, replica j+1 at index j,
+// which replica leads and in which term. The term is the highest one in
+// which some replica knows a leader. There is a leader only when every
+// replica in that term that knows a leader names the same one, the named
+// leader's own report is that term and itself, and no replica reports a
+// higher term; otherwise it returns 0 and 0.
+func agreedLeader(reports []leaderReport) (uint64, uint64) {
+	var term uint64
+	for _, r := range reports {
+		if r.leader != 0 && r.term > term {
+			term = r.term
 		}
 	}
-	return -1, 0
+	var leader uint64
+	for _, r := range reports {
+		if r.leader == 0 || r.term != term {
+			continue
+		}
+		if leader != 0 && r.leader != leader {
+			return 0, 0
+		}
+		leader = r.leader
+	}
+	if leader == 0 || leader > uint64(len(reports)) {
+		return 0, 0
+	}
+	if own := reports[leader-1]; own.term != term || own.leader != leader {
+		return 0, 0
+	}
+	for _, r := range reports {
+		if r.term > term {
+			return 0, 0
+		}
+	}
+	return leader, term
+}
+
+// leaderTerm reads the leader and term straight from every replica's Raft
+// peer, not from ShardInfo, whose leader and term are published later and
+// may still describe an earlier term, and returns the index of the replica
+// agreedLeader finds and that term, or -1 and 0. A replica whose host or
+// shard is not open reports no leader in term 0.
+func (c *nextWireCluster) leaderTerm() (int, uint64) {
+	reports := make([]leaderReport, len(c.nodes))
+	for i, n := range c.nodes {
+		if n.host == nil {
+			continue
+		}
+		if node := n.host.engine.GetNode(nextWireShard); node != nil && node.Peer() != nil {
+			reports[i].leader, reports[i].term = node.Peer().LeaderAndTerm()
+		}
+	}
+	leader, term := agreedLeader(reports)
+	if leader == 0 {
+		return -1, 0
+	}
+	return int(leader) - 1, term
 }
 
 // mixedWindows runs the observation window of the mixed step in which
@@ -574,12 +668,31 @@ func (c *nextWireCluster) leaderTerm() (int, uint64) {
 // After every window, one that held or not, no replica may have committed a
 // WireVersion other than previous.
 func (c *nextWireCluster) mixedWindows(i int, previous uint64) {
+	c.t.Helper()
+	step := fmt.Sprintf("after upgrading %d of 3", i+1)
+	c.upgradedWindows(step, i, func(l int) bool { return l <= i }, func(w int) {
+		for j, n := range c.nodes {
+			if v := n.host.engine.GetNode(nextWireShard).Peer().WireVersion(); v != previous {
+				c.t.Fatalf("%s, replica %d committed WireVersion %d, want %d (window %d)",
+					step, j+1, v, previous, w+1)
+			}
+		}
+	})
+}
+
+// upgradedWindows runs observation windows until one counts: one in which a
+// replica that upgraded accepts led for all of it, the same leader in the
+// same term at its start and its end, read by leaderTerm. A window that did
+// not hold is logged and repeated, with leadership moved back to replica
+// lead, up to nextWireMaxWindows times. check runs after every window, one
+// that held or not.
+func (c *nextWireCluster) upgradedWindows(step string, lead int, upgraded func(int) bool, check func(w int)) {
 	t := c.t
 	t.Helper()
 	var seen []string
 	for w := range nextWireMaxWindows {
 		if w > 0 {
-			c.leadOn(i)
+			c.leadOn(lead)
 		}
 		startLeader, startTerm := c.leaderTerm()
 		// Kept: the absence of a switch in this window is the behaviour under test.
@@ -588,20 +701,17 @@ func (c *nextWireCluster) mixedWindows(i int, previous uint64) {
 		// would cut it off.
 		time.Sleep(3 * wireSwitchRetryInterval)
 		endLeader, endTerm := c.leaderTerm()
-		for j, n := range c.nodes {
-			if v := n.host.engine.GetNode(nextWireShard).Peer().WireVersion(); v != previous {
-				t.Fatalf("after upgrading %d of 3, replica %d committed WireVersion %d, want %d (window %d)",
-					i+1, j+1, v, previous, w+1)
-			}
-		}
-		if startLeader >= 0 && startLeader <= i && endLeader == startLeader && endTerm == startTerm {
+		check(w)
+		if startLeader >= 0 && upgraded(startLeader) && endLeader == startLeader && endTerm == startTerm {
 			return
 		}
-		seen = append(seen, fmt.Sprintf("window %d: leader %d term %d at start, leader %d term %d at end",
-			w+1, startLeader+1, startTerm, endLeader+1, endTerm))
+		held := fmt.Sprintf("window %d: leader %d term %d at start, leader %d term %d at end",
+			w+1, startLeader+1, startTerm, endLeader+1, endTerm)
+		t.Logf("%s, %s (leader 0 = none): repeated", step, held)
+		seen = append(seen, held)
 	}
-	t.Fatalf("after upgrading %d of 3, no upgraded replica led for a whole window in %d windows (leader 0 = none): %s",
-		i+1, nextWireMaxWindows, strings.Join(seen, "; "))
+	t.Fatalf("%s, no upgraded replica led for a whole window in %d windows (leader 0 = none): %s",
+		step, nextWireMaxWindows, strings.Join(seen, "; "))
 }
 
 // nextWireKeySM records every applied command as a key. Lookup takes the
