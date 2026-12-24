@@ -238,6 +238,11 @@ type dbOptions struct {
 	diskMonOpts     []DiskMonitorOption
 	metrics         LogDBMetrics
 	fs              FS
+	// requireEmpty makes Open refuse, under the directory lock, a root that
+	// holds anything but the lock file. Re-encryption sets it for the
+	// destination only: its early check runs before the lock is taken, and a
+	// writer that fills the directory in between is caught here.
+	requireEmpty bool
 }
 
 // defaultDBOptions returns options with production defaults.
@@ -886,6 +891,21 @@ func Open(dir string, opts ...Option) (*DB, error) {
 		}
 	}
 
+	// A destination that must be empty is checked under the lock, before the
+	// format marker is read or written: what an earlier holder left is never
+	// replayed or added to.
+	if o.requireEmpty {
+		found, _, scanErr := scanWALRoot(o.fs, dir)
+		if scanErr != nil {
+			releaseLock()
+			return nil, &DBOpenError{Dir: dir, Err: scanErr}
+		}
+		if found != "" {
+			releaseLock()
+			return nil, &walRootNotEmptyError{dir: dir, found: found}
+		}
+	}
+
 	// Refuse a block size, or an on-disk format version, that differs from the
 	// one this directory was written with, BEFORE touching a single segment.
 	// Neither is recorded in the segments themselves, so getting either wrong
@@ -1162,10 +1182,9 @@ func (db *DB) validateBatchLocked(updates []logdb.Update) error {
 		}
 		shard := db.getShard(u.ShardID)
 		key := nodeKey{ShardID: u.ShardID, ReplicaID: u.ReplicaID}
-		floor, ok := shard.compactedTo[key]
-		if !ok {
-			continue
-		}
+		// A node with no recorded floor has floor 0: every log starts at
+		// index 1, so an entry at index 0 is refused as memdb refuses it.
+		floor := shard.compactedTo[key]
 		if first := u.Entries[0].Index; first <= floor {
 			return &logdb.EntriesBelowCompactionFloorError{
 				ShardID:     u.ShardID,
@@ -1489,7 +1508,7 @@ func (s *walShard) recover() error {
 				// before the low segment is cut, and encoding that here means a
 				// future relaxation of the non-final rule cannot silently skip
 				// it. Repair, which shares this code, does pass a non-empty set.
-				if dErr := s.discardSegmentsAbove(segIDs[i+1:]); dErr != nil {
+				if _, dErr := s.discardSegmentsAbove(segIDs[i+1:]); dErr != nil {
 					return dErr
 				}
 				if tErr := s.truncateCorruptSegment(segID, cleanEnd); tErr != nil {
@@ -1708,6 +1727,10 @@ func (s *walShard) reconcileCompactionFloors() error {
 // segment before replay, so even a lingering orphan can never be ordered
 // after freshly written segments.
 //
+// It returns the IDs, in the order given, of the orphans it removed, found
+// absent or emptied, also when it fails: Repair reports them as the segments
+// it destroyed before it stopped. recover() needs only the error.
+//
 // Clearing meta pins is purely tidiness. A pin set during replay of a
 // now-discarded higher segment would otherwise survive as a phantom: a
 // non-existent segment ID that addMetaSegmentsToLive folds into liveSegments,
@@ -1715,23 +1738,26 @@ func (s *walShard) reconcileCompactionFloors() error {
 // rollbackShard does NOT need this same cleanup: meta pins are set only at the
 // Phase-3 commit point, after a successful durable write, so a rolled-back
 // batch never reached the point of setting a pin in the first place.
-func (s *walShard) discardSegmentsAbove(orphans []uint64) error {
+func (s *walShard) discardSegmentsAbove(orphans []uint64) ([]uint64, error) {
 	if len(orphans) == 0 {
-		return nil
+		return nil, nil
 	}
+	discarded := make([]uint64, 0, len(orphans))
 	for _, segID := range orphans {
 		delete(s.knownSegments, segID)
 		s.clearMetaSegmentPins(segID)
 		name := filepath.Join(s.dir, segmentFilename(segID))
 		err := s.fs.Remove(name)
 		if err == nil || errors.Is(err, fs.ErrNotExist) {
+			discarded = append(discarded, segID)
 			continue
 		}
 		slog.Warn("waldb: failed to delete orphaned segment after truncation recovery; truncating to zero length",
 			"dir", s.dir, "segment", segID, "error", err)
 		if tErr := s.truncateOrphanToZero(name); tErr != nil {
-			return &RecoveryError{SegmentID: segID, Err: tErr}
+			return discarded, &RecoveryError{SegmentID: segID, Err: tErr}
 		}
+		discarded = append(discarded, segID)
 	}
 	// The unlinks are not durable until the directory entry updates are, and
 	// this failure is FATAL rather than a warning. recover() happens to repeat
@@ -1745,9 +1771,9 @@ func (s *walShard) discardSegmentsAbove(orphans []uint64) error {
 		slog.Error("waldb: could not make the discard of orphaned WAL segments "+
 			"durable; their deletion may not survive a crash",
 			"dir", s.dir, "orphans", orphans, "error", err)
-		return err
+		return discarded, err
 	}
-	return nil
+	return discarded, nil
 }
 
 // truncateCorruptSegment cuts a segment back to the clean prefix that recovery
@@ -2239,7 +2265,7 @@ const maxCmdLen = 8 * 1024 * 1024 // 8 MB
 func (s *walShard) replayEntries(data []byte, segID uint64) error {
 	pos := 0
 	// Track the batch's node key and index span so a leader-overwrite (the
-	// first replayed index already present in the entry map) can prune the
+	// first replayed index at or below the index's last entry) can prune the
 	// now-orphaned higher indices after the batch is stored — mirroring the
 	// write path (applyTo). idx.Append already truncates the superseded index
 	// suffix, but the entry MAP would otherwise retain indices above the
@@ -2312,8 +2338,17 @@ func (s *walShard) replayEntries(data []byte, segID uint64) error {
 
 		key := nodeKey{ShardID: shardID, ReplicaID: replicaID}
 
-		// Update the entry index.
+		// Update the entry index. A leader-overwrite is detected once, on
+		// the first replayed index, against the index's last entry before
+		// the append: at or below it, the batch supersedes an earlier one at
+		// the same node, also when it starts below the first stored entry.
 		idx := s.getOrCreateIndex(key)
+		if !batchStarted {
+			prevLast, hadEntries := idx.Last()
+			batchKey = key
+			overwrite = hadEntries && raftIndex <= prevLast.Index
+			batchStarted = true
+		}
 		idx.Append(indexEntry{
 			Index:     raftIndex,
 			Term:      term,
@@ -2327,13 +2362,6 @@ func (s *walShard) replayEntries(data []byte, segID uint64) error {
 		if nodeEntries == nil {
 			nodeEntries = make(map[uint64]logdb.Entry)
 			s.entries[key] = nodeEntries
-		}
-		// Detect a leader-overwrite once, on the first replayed index: if it is
-		// already present the batch supersedes an earlier one at the same node.
-		if !batchStarted {
-			batchKey = key
-			_, overwrite = nodeEntries[raftIndex]
-			batchStarted = true
 		}
 		lastRaftIndex = raftIndex
 		s.putEntry(key, nodeEntries, logdb.Entry{
@@ -3869,6 +3897,11 @@ func (p *pendingMemUpdates) applyTo(s *walShard) {
 	for i := range p.entries {
 		eu := &p.entries[i]
 		idx := s.getOrCreateIndex(eu.key)
+		// The index's last entry BEFORE the append decides whether the batch
+		// overwrites: a first new index at or below it truncates the index,
+		// also when it lies below the first stored entry, which the entry map
+		// does not hold.
+		prevLast, hadEntries := idx.Last()
 		idx.Append(eu.indexes...)
 
 		// Advance the commit high-water mark to the segment these entries
@@ -3887,13 +3920,13 @@ func (p *pendingMemUpdates) applyTo(s *walShard) {
 		if len(eu.entries) == 0 {
 			continue
 		}
-		// Detect a leader-overwrite (the first new index already has an entry):
-		// the index slice is truncated to the new suffix, but the entry MAP
-		// would otherwise retain the now-orphaned higher indices until
-		// compaction. Prune them so the leak is bounded. The O(n) scan runs
-		// only on actual overwrites (leader churn), not on normal appends.
-		firstIdx := eu.entries[0].Index
-		_, overwrite := nodeEntries[firstIdx]
+		// Detect a leader-overwrite (the first new index at or below the
+		// index's last entry before the append): the index slice is truncated
+		// to the new suffix, but the entry MAP would otherwise retain the
+		// now-orphaned higher indices until compaction. Prune them so the
+		// leak is bounded. The O(n) scan runs only on actual overwrites
+		// (leader churn), not on normal appends.
+		overwrite := hadEntries && eu.entries[0].Index <= prevLast.Index
 		for j := range eu.entries {
 			s.putEntry(eu.key, nodeEntries, eu.entries[j])
 		}
@@ -5323,6 +5356,32 @@ func (db *DB) removedNodes() []logdb.NodeInfo {
 	result := make([]logdb.NodeInfo, 0, len(keys))
 	for _, k := range keys {
 		result = append(result, logdb.NodeInfo{ShardID: k.ShardID, ReplicaID: k.ReplicaID})
+	}
+	return result
+}
+
+// floorOnlyNodes lists the nodes that hold a compaction floor but that
+// ListNodeInfo does not return, because they have no entries, state,
+// bootstrap, snapshot or log hold. Such a node still carries information: its
+// floor is what refuses a start on a log that was compacted. A retired node is
+// left out, its floor must not come back through a copy.
+func (db *DB) floorOnlyNodes(listed []logdb.NodeInfo) []logdb.NodeInfo {
+	known := make(map[nodeKey]bool, len(listed))
+	for _, ni := range listed {
+		known[nodeKey{ShardID: ni.ShardID, ReplicaID: ni.ReplicaID}] = true
+	}
+	var result []logdb.NodeInfo
+	for i := 0; i < DefaultShardCount; i++ {
+		shard := db.shards[i]
+		shard.dataMu.RLock()
+		for key, floor := range shard.compactedTo {
+			if floor == 0 || known[key] || db.retired.contains(key) {
+				continue
+			}
+			known[key] = true
+			result = append(result, logdb.NodeInfo{ShardID: key.ShardID, ReplicaID: key.ReplicaID})
+		}
+		shard.dataMu.RUnlock()
 	}
 	return result
 }

@@ -17,10 +17,12 @@ package quicraft
 import (
 	"errors"
 	"math"
+	"sync/atomic"
 	"testing"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb/memdb"
+	"github.com/jeremyhahn/go-quicraft/pkg/logdb/waldb"
 )
 
 // TestRecoverLogReader_LogHoldAloneIsRestart: a replica whose log, hard state
@@ -125,5 +127,81 @@ func TestRecoverLogReader_LogHoldReadErrorFails(t *testing.T) {
 
 	if _, err := h.recoverLogReader(logdb.NewLogReader(1, 1, db), 1, 1); !errors.Is(err, errLogHoldInjected) {
 		t.Fatalf("recoverLogReader = %v, want the GetLogHold error", err)
+	}
+}
+
+// logHoldStartShard is the shard the TestStartShard_LogHold* tests start.
+const logHoldStartShard uint64 = 78
+
+// logHoldStartMembers is a three-member shard of which only replica 1 runs.
+var logHoldStartMembers = map[uint64]string{1: "127.0.0.1:5000", 2: "127.0.0.1:5001", 3: "127.0.0.1:5002"}
+
+// TestStartShard_LogHoldAloneLeavesTheLogEmpty saves only a log hold in a
+// waldb and starts replica 1 of a three-member shard on it, with no other
+// member running: the hold makes the start a restart, so the bootstrap entry
+// is not written over the log the replica lost and no entry is written.
+func TestStartShard_LogHoldAloneLeavesTheLogEmpty(t *testing.T) {
+	cfg := testHostConfig(t)
+	wal, err := waldb.Open(cfg.WALDir)
+	if err != nil {
+		t.Fatalf("waldb.Open: %v", err)
+	}
+	hold := logdb.LogHold{Index: math.MaxUint64, Cause: logdb.LogHoldCauseEmptyDirectory}
+	if err := wal.SaveLogHold(logHoldStartShard, 1, hold); err != nil {
+		t.Fatalf("SaveLogHold: %v", err)
+	}
+	if err := wal.Close(); err != nil {
+		t.Fatalf("close the WAL: %v", err)
+	}
+
+	// The WAL is handed to the host directly: a wrapper that embeds
+	// logdb.LogDB would hide LogHoldStore and the host would see no hold.
+	db, err := waldb.Open(cfg.WALDir)
+	if err != nil {
+		t.Fatalf("waldb.Open: %v", err)
+	}
+	h, err := NewHost(cfg, WithLogDB(db), WithoutTransport(), WithoutEncryption())
+	if err != nil {
+		_ = db.Close()
+		t.Fatalf("NewHost: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := h.Close(); err != nil {
+			t.Errorf("Close: %v", err)
+		}
+	})
+	if _, held, err := db.GetLogHold(logHoldStartShard, 1); err != nil || !held {
+		t.Fatalf("GetLogHold after the reopen = %v, %v, want the hold: the test would prove nothing", held, err)
+	}
+	var calls atomic.Int64
+	if err := h.StartShard(logHoldStartMembers, false, repairCompactedCreate(&calls),
+		testShardConfig(logHoldStartShard, 1)); err != nil {
+		t.Fatalf("StartShard: %v", err)
+	}
+	if _, n, err := db.EntryRange(logHoldStartShard, 1); err != nil || n != 0 {
+		t.Fatalf("EntryRange after the start = %d entries, %v, want 0, nil: the start "+
+			"wrote the bootstrap entry over a held log", n, err)
+	}
+}
+
+// TestStartShard_LogHoldReadErrorIsReported fails GetLogHold: StartShard
+// reports the failure as a log recovery error instead of reading the replica
+// as never started.
+func TestStartShard_LogHoldReadErrorIsReported(t *testing.T) {
+	db := failingLogHoldDB{MemDB: memdb.New()}
+	h, err := NewHost(testHostConfig(t), WithLogDB(db), WithoutTransport(), WithoutEncryption())
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	defer h.Close()
+
+	var calls atomic.Int64
+	err = h.StartShard(logHoldStartMembers, false, repairCompactedCreate(&calls), testShardConfig(logHoldStartShard, 1))
+	var initErr *HostInitError
+	if !errors.As(err, &initErr) || initErr.Field != "log_recovery" || !errors.Is(err, errLogHoldInjected) {
+		t.Fatalf("StartShard = %v, want a *HostInitError with Field log_recovery wrapping the GetLogHold error", err)
+	}
+	if n := calls.Load(); n != 0 {
+		t.Fatalf("the refused start created a state machine %d times, want 0", n)
 	}
 }
