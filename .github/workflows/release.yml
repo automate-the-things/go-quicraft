@@ -497,6 +497,7 @@ jobs:
           - ./pkg/internal/transport/revocation
           - ./pkg/sm/kv
           - ./pkg/internal/rsm
+          - ./pkg
     steps:
       # LOCAL (go-quicraft): actions/checkout v7.0.1 ahead of template ci-template v1.86.0, from Dependabot #1415; drop when an adoption reaches it.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
