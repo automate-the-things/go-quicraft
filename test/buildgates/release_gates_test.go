@@ -156,10 +156,11 @@ func makeTargetLines(makefile, name string) (prereqs, recipe []string, ok bool) 
 
 // gatesJob is the part of a release.yml job these tests read.
 type gatesJob struct {
-	Needs           yaml.Node       `yaml:"needs"`
-	If              string          `yaml:"if"`
-	ContinueOnError any             `yaml:"continue-on-error"`
-	Defaults        releaseDefaults `yaml:"defaults"`
+	Needs           yaml.Node         `yaml:"needs"`
+	If              string            `yaml:"if"`
+	ContinueOnError any               `yaml:"continue-on-error"`
+	Defaults        releaseDefaults   `yaml:"defaults"`
+	Env             map[string]string `yaml:"env"`
 	Strategy        struct {
 		Matrix struct {
 			Package []string `yaml:"package"`
@@ -170,6 +171,7 @@ type gatesJob struct {
 
 type gatesWorkflow struct {
 	Defaults releaseDefaults     `yaml:"defaults"`
+	Env      map[string]string   `yaml:"env"`
 	Jobs     map[string]gatesJob `yaml:"jobs"`
 }
 
@@ -389,10 +391,29 @@ func swallowsFailure(run string) string {
 	return ""
 }
 
+// makeEnvVars are the environment variables make reads its options or extra
+// makefiles from: with MAKEFLAGS=-n (or GNUMAKEFLAGS=-n, or a MAKEFILES that
+// redefines the target) make prints the suite's commands and exits 0, although
+// the step's command is the suite's word for word.
+var makeEnvVars = []string{"MAKEFLAGS", "GNUMAKEFLAGS", "MAKEFILES"}
+
 // unconditionalProblems names every way a suite step, or the job holding it,
-// could be skipped or pass on the suite's failure.
-func unconditionalProblems(what string, st releaseStep, shell string) []string {
+// could be skipped or pass on the suite's failure: its if, continue-on-error,
+// shell (from the step, the job's defaults or the workflow's), run command,
+// and a make variable in the env of the step, the job or the workflow.
+func unconditionalProblems(what string, st releaseStep, job gatesJob, wf gatesWorkflow) []string {
 	var problems []string
+	shell := effectiveShell(st, job, wf)
+	for _, level := range []struct {
+		name string
+		env  map[string]string
+	}{{"step", st.Env}, {"job", job.Env}, {"workflow", wf.Env}} {
+		for _, v := range makeEnvVars {
+			if val, ok := level.env[v]; ok {
+				problems = append(problems, fmt.Sprintf("%s step has %s=%q in its %s env, so make may run nothing", what, v, val, level.name))
+			}
+		}
+	}
 	if st.If != "" {
 		problems = append(problems, what+" step runs only if: "+st.If)
 	}
@@ -431,11 +452,11 @@ func processCrashWorkflowProblems(wf gatesWorkflow) []string {
 		for _, st := range job.Steps {
 			if isClusterproofStep(st) {
 				clusterproof = true
-				problems = append(problems, unconditionalProblems(processCrashJob+": the clusterproof", st, effectiveShell(st, job, wf))...)
+				problems = append(problems, unconditionalProblems(processCrashJob+": the clusterproof", st, job, wf)...)
 			}
 			if isDurableStep(st) {
 				durable = true
-				problems = append(problems, unconditionalProblems(processCrashJob+": the test/durable", st, effectiveShell(st, job, wf))...)
+				problems = append(problems, unconditionalProblems(processCrashJob+": the test/durable", st, job, wf)...)
 			}
 		}
 		if !clusterproof {
@@ -678,6 +699,64 @@ func TestReleaseGates_CrashSuiteShell(t *testing.T) {
 		{"workflow defaults sh", func(wf *gatesWorkflow, _ *gatesJob, _ *releaseStep) { wf.Defaults.Run.Shell = sh }, false},
 		{"workflow defaults pwsh", func(wf *gatesWorkflow, _ *gatesJob, _ *releaseStep) { wf.Defaults.Run.Shell = "pwsh" }, false},
 	} {
+		for _, suite := range []struct {
+			name string
+			is   func(releaseStep) bool
+		}{
+			{"clusterproof", isClusterproofStep},
+			{"test/durable", isDurableStep},
+		} {
+			wf, err := parseGatesWorkflow(string(readWorkflow(t, "release.yml")))
+			if err != nil {
+				t.Fatalf("parse release.yml: %v", err)
+			}
+			job := wf.Jobs[processCrashJob]
+			i := slices.IndexFunc(job.Steps, suite.is)
+			if i < 0 {
+				t.Fatalf("release.yml has no %s step", suite.name)
+			}
+			tc.alter(&wf, &job, &job.Steps[i])
+			wf.Jobs[processCrashJob] = job
+			problems := processCrashWorkflowProblems(wf)
+			if tc.ok && len(problems) > 0 {
+				t.Errorf("%s on the %s step: unexpected problems %q", tc.name, suite.name, problems)
+			}
+			if !tc.ok && len(problems) == 0 {
+				t.Errorf("%s on the %s step went unnoticed", tc.name, suite.name)
+			}
+		}
+	}
+}
+
+// TestReleaseGates_CrashSuiteMakeEnv pins that a suite step is reported when
+// MAKEFLAGS, GNUMAKEFLAGS or MAKEFILES is set in the env of the step, its job
+// or the workflow: with MAKEFLAGS=-n make prints the suite and exits 0, although
+// the step's command is the suite's word for word. Any other variable passes.
+func TestReleaseGates_CrashSuiteMakeEnv(t *testing.T) {
+	set := func(env *map[string]string, k, v string) {
+		if *env == nil {
+			*env = map[string]string{}
+		}
+		(*env)[k] = v
+	}
+	type alter func(wf *gatesWorkflow, job *gatesJob, st *releaseStep)
+	type envCase struct {
+		name  string
+		alter alter
+		ok    bool
+	}
+	cases := []envCase{
+		{"as release.yml has it", func(*gatesWorkflow, *gatesJob, *releaseStep) {}, true},
+		{"other step env", func(_ *gatesWorkflow, _ *gatesJob, st *releaseStep) { set(&st.Env, "GOFLAGS", "-count=1") }, true},
+	}
+	for _, v := range makeEnvVars {
+		cases = append(cases,
+			envCase{"step " + v, func(_ *gatesWorkflow, _ *gatesJob, st *releaseStep) { set(&st.Env, v, "-n") }, false},
+			envCase{"job " + v, func(_ *gatesWorkflow, job *gatesJob, _ *releaseStep) { set(&job.Env, v, "-n") }, false},
+			envCase{"workflow " + v, func(wf *gatesWorkflow, _ *gatesJob, _ *releaseStep) { set(&wf.Env, v, "-n") }, false},
+		)
+	}
+	for _, tc := range cases {
 		for _, suite := range []struct {
 			name string
 			is   func(releaseStep) bool
