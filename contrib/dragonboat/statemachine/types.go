@@ -46,7 +46,10 @@ type Entry struct {
 
 // Result is the outcome of a state machine Update operation.
 type Result struct {
-	// Value is an application-defined result code.
+	// Value is an application-defined result code. One value is reserved:
+	// math.MaxUint64 - 2 (quicraft's sm.ResultSessionExpired). An Update
+	// that returns it reaches the caller as a session-expired error, not as
+	// a completed result, so a state machine must not return it.
 	Value uint64
 
 	// Data carries optional result payload.

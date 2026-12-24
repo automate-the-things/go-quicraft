@@ -3,7 +3,7 @@
 > **Status: NORMATIVE** · Scope: go-quicraft metrics, logging and event
 > notifications: `pkg/metrics.go`, `pkg/metrics_safe.go`,
 > `pkg/metrics_prometheus.go`, `config.MetricsConfig`, `config.LogConfig`,
-> `config.EventListener` · Last verified: 2026-10-13
+> `config.EventListener` · Last verified: 2026-12-23
 > Conflicts with this document are defects. Fix them here first.
 
 ## The problem

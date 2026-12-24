@@ -21,9 +21,10 @@
 //
 // Client sessions expose a different shape. Dragonboat's client.Session
 // exports ShardID, ClientID, SeriesID and RespondedTo as struct FIELDS.
-// This adapter's client.Session exports only ShardID as a field; ClientID,
-// SeriesID and RespondedTo are METHODS. Code that reads those fields fails
-// to compile (loudly, never silently) and must be changed to method calls.
+// This adapter's client.Session exports only ShardID as a field; ClientID and
+// SeriesID are METHODS, and RespondedTo is read through Inner().RespondedTo().
+// Code that reads those fields fails to compile (loudly, never silently) and
+// must be changed to the calls.
 //
 // On-disk state machines ignore quicraft's managed snapshot directory.
 // Dragonboat's IOnDiskStateMachine.Open(stopc) takes no directory, so the

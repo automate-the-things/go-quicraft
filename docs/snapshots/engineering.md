@@ -1,7 +1,7 @@
 # Snapshots — Engineering Contract
 
 > **Status: NORMATIVE** · Scope: go-quicraft snapshot creation, streaming,
-> import/export and re-encryption · Last verified: 2026-11-12
+> import/export and re-encryption · Last verified: 2026-12-23
 > Conflicts with this document are defects. Fix them here first.
 
 Design rationale, the frame format, the AAD layout and the scope fence are in
@@ -53,9 +53,15 @@ func engine.NewSnapshotAAD(shardID, replicaID, index uint64, barrier contextAADB
 ```
 
 `SnapshotOption`'s zero value uses the shard's defaults. `ExportPath` must be
-absolute and is created if absent. `Exported` is derived from `ExportPath`
-(`IsExport`) and callers should not set it. An exported snapshot is also written
-to the standard snapshot directory, so log compaction still happens.
+absolute and is created if absent. `ExportPath` alone makes the request an export
+(`IsExport`), so callers need not set `Exported`. `Validate` refuses `Exported`
+without `ExportPath`: an export must name its destination. An exported snapshot
+is also written to the standard snapshot directory, so log compaction still
+happens.
+A request on a replica that has applied nothing writes no snapshot: without
+`ExportPath` it completes at index 0 with no error, and with `ExportPath` it
+fails with a `*SnapshotFailedError` whose cause is
+`ErrSnapshotIndexNotAdvanced`, because the export it asked for cannot be made.
 `CompactionOverhead` takes effect only with `OverrideCompactionOverhead`.
 
 ## 2. Invariants
@@ -193,10 +199,12 @@ workers, so a large save or recovery cannot stall step, commit or apply.
 | `*SnapshotDestinationError` | a re-encryption destination already holds `snapshot.dat` (`fs.ErrExist`), cannot be looked up, or the source or destination path is not in clean form (`fs.ErrInvalid`); refused before anything is written | yes |
 | `*SnapshotCommittedNotDurableError` | see below | partially; read this one |
 | `*ImportSnapshotDirExistsError` | the import destination directory already exists | yes |
-| `*ImportSnapshotOutOfDateError` | the imported snapshot is older than what the replica holds | yes |
+| `*ImportSnapshotOutOfDateError` | the imported snapshot is not newer than the one the replica holds. Exception: when an earlier import recorded the snapshot but failed to advance the log floor, a retry with the same artifact and options completes that import | yes |
 | `*ImportDataDirMismatchError` | `WithImportDataDir` names a directory that is not this replica's | yes |
 | `*ImportLayoutUnknownError` | the on-disk layout cannot be determined | yes |
 | `*ImportMembershipInvalidError` | the membership or identities supplied are unusable | yes |
+| `*ImportMembershipUnsafeError` | `WithImportMembership` names more than the importing replica, or the replica's log goes past the snapshot; refused before anything is written | yes |
+| `*ImportWireVersionError` | the artifact's membership commits the shard to a wire version outside the host's window | yes |
 | `*ReplicaRetiredError` (`ErrReplicaRetired`) | the target replica ID was retired by `RemoveData` | yes |
 | `engine.ErrScratchNotUnlinked` | a decrypt scratch could not be unlinked; recovery or send is retried later | yes |
 
@@ -227,7 +235,8 @@ Per shard, on `config.Config`:
 | Field | Default | Meaning |
 |---|---|---|
 | `SnapshotEntries` | 100000 | applied entries between automatic snapshots. Zero selects the default; `config.SnapshotsDisabled` turns automatic snapshots off. |
-| `CompactionOverhead` | 5000 | entries kept below the snapshot when the log is compacted |
+| `CompactionOverhead` | 5000 | entries kept below the snapshot when the log is compacted, or fewer when their bytes pass the byte bound (below) |
+| `SnapshotLogBytes` | half `MaxInMemLogSize` | stored log bytes at which a snapshot is asked for, on apply and on every tick. 0 with no shard limit, or `config.NoLimit`, turns it off. |
 | `MaxSnapshotSize` | 4 GiB | measured on the state machine's output after compression and before sealing, not on the framed ciphertext |
 | `SnapshotCompressionType` | `config.NoCompression` | `NoCompression` (0) or `Snappy` (1) |
 
@@ -238,6 +247,27 @@ Per host, on `config.TransportConfig`:
 | `MaxSnapshotReceiveRate` | 256 MiB/s | inbound bandwidth limit |
 | `MaxConcurrentSnapshotReceives` | 4 | concurrent inbound transfers |
 | `MaxSnapshotReceiveMemory` | 1 GiB | total receive buffer pool |
+
+**Snapshots by stored log bytes.** One rule decides when a byte-triggered save
+may be asked, by the shard's trigger or by the host's (half of
+`HostConfig.MaxTotalInMemLogSize`, largest shard first): the shard is running,
+has no snapshot in flight, and is not backing off. Whether anything is applied
+past the last snapshot is not asked: that marker is seeded with the applied
+index on restart, where no snapshot need exist, and moves before compaction,
+which can fail. A save that cannot advance past the recorded snapshot compacts
+against it instead, so a failed removal is retried with nothing applied since.
+The outcome is judged on every exit of the snapshot worker, panic and
+`runtime.Goexit` included: a failed save, or one that leaves the shard at its
+trigger or, when the host asked, the host at its trigger, backs the shard off
+from 1 s, doubling to 1 min.
+
+Compaction keeps `CompactionOverhead` entries, or the newest that fit in the
+byte bound, counted by their real bytes: the smallest of a quarter of
+`MaxInMemLogSize`, half of `SnapshotLogBytes`, and, when the host asked, what
+the shard may keep once the host is down to a quarter of its limit. The
+entries are read only when the shard's stored bytes pass the bound, on the
+snapshot worker; the trigger reads counters only. Compaction never passes the
+index a durable snapshot covers.
 
 With compression and encryption both on, the order is compress, then encrypt.
 The compression an artifact was written with is recorded with it and travels on
@@ -287,6 +317,11 @@ log compaction floor. The membership inside that record carries the WAL's own
 `membershipSectionVersion`, separate from `proto.WireVersion`; see
 [the log-storage engineering doc](../log-storage/engineering.md#record-layouts).
 
+A start keeps the stored term at or above the recorded snapshot's term: when
+the hard state is missing or below it, `StartShard` stores the snapshot's term
+with the vote cleared, keeping commit and vote window, before the replica's
+Raft is built, logs it at WARN, and fails the start if that write fails.
+
 ## 6. Test strategy
 
 Run with `go test ./pkg/ ./pkg/internal/engine/` (both are part of `make test`).
@@ -305,7 +340,7 @@ Run with `go test ./pkg/ ./pkg/internal/engine/` (both are part of `make test`).
 | `snapshot_recv_staging_test.go` | bounded receive and staging |
 | `snapshot_sender_test.go` | chunked send |
 | `snapshot_option_test.go` | `SnapshotOption.Validate` |
-| `host_import_*_test.go` (ten files) | import: artifact, compaction, layout, lock lifetime, membership, non-destructive, ordering, retry, staging sweep, start exclusion |
+| `host_import_*_test.go` | import: artifact, compaction, layout, lock lifetime, member list, membership, non-destructive, ordering, retry, staging sweep, start exclusion, term, typed errors |
 | `host_snapshot_catchup_wedge_test.go`, `host_snapshot_gc_test.go` | the catch-up wedge and snapshot GC |
 | `host_snapshot_failure_events_test.go`, `host_snapshot_noop_save_events_test.go` | a failed save does not fail the shard; a pre-restore recovery failure is rejected, not latched; a `SaveSnapshot` panic reaches the requester as a failed save; a no-op save fires no event |
 | `snapshot_listener_dispatch_test.go`, `host_snapshot_reject_dispatch_test.go` | the engine's snapshot callbacks reach the user's listener; an inbound transfer the receiver rejected is delivered on the listener dispatcher |
@@ -365,6 +400,20 @@ the pool cannot admit (its request queue is full) is not an attempt: it is
 retried after the same backoff, counts nothing and reports nothing, so each
 `OnSnapshotRejected` is one real attempt. The re-drive uses no goroutine or
 timer of its own, so a stopped or unloaded node simply stops being re-driven.
+
+The same re-drive keeps a received snapshot's recovery owed when it cannot be
+queued at once. A save in progress holds the node's snapshotting slot, an
+automatic one until its stream ends, and a receive retries for a bounded time
+(100 tries, 50 ms apart). When that ends with the slot still held, the receive
+arms the re-drive without counting an attempt, logs that the recovery waits for
+the running save, and succeeds: the snapshot is recorded and raft has adopted
+it, so the leader does not send it again. The step worker queues the recovery
+once the slot is free. A receive whose node has stopped, or holds no adopted
+snapshot, arms nothing and fails as before; the next start recovers from the
+record. A recovery that finishes for an older snapshot leaves the recovery of a
+newer one, adopted by raft while the older one was restored, owed: the
+re-drive is armed again whenever the node still holds entries above what was
+just restored.
 
 A recovery holds the node's write lease from before the recovering gate is
 raised until `RecoverFromSnapshot` returns, so `UnloadNode`, which waits out

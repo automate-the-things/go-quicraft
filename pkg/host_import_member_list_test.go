@@ -167,7 +167,11 @@ func TestImportSnapshot_NewMemberListRefusals(t *testing.T) {
 				t.Fatalf("error names shard %d replica %d, want %d/%d",
 					unsafe.ShardID, unsafe.ReplicaID, memberListShard, memberListReplica)
 			}
-			for _, want := range []string{"remove the replica's data", "new replica ID"} {
+			for _, want := range []string{
+				"new replica ID",
+				"on a host holding no data for the shard",
+				"keep every surviving replica's data",
+			} {
 				if !strings.Contains(err.Error(), want) {
 					t.Fatalf("error %q does not name the remedy (%q)", err, want)
 				}

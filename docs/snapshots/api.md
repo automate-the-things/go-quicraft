@@ -1,7 +1,7 @@
 # Snapshots — API
 
 > **Status: NORMATIVE** · Scope: go-quicraft snapshot creation, streaming,
-> import/export and re-encryption · Last verified: 2026-11-12
+> import/export and re-encryption · Last verified: 2026-12-23
 > Conflicts with this document are defects. Fix them here first.
 
 ## Transport coverage
@@ -13,10 +13,6 @@ go-quicraft is a library. The Go API is the API.
 | **Embedded (Go call)** | the surface below |
 | **QUIC** | snapshot transfer between replicas: `proto.SnapshotChunk` frames on a dedicated frame path, outside the stream pool. Not a client-facing API: no caller can request a snapshot over it. |
 | Unix socket / REST / gRPC / MCP | n/a: this repository serves none of them |
-
-These are not missing-capability rows. The feature is part of the go-quicraft
-Raft row, which the portfolio register marks as consumed by implementing
-interfaces, not by calling a client.
 
 ## Go API
 
@@ -33,7 +29,7 @@ func (h *Host) SyncRequestSnapshot(ctx context.Context, shardID uint64, opt Snap
 |---|---|
 | Request | the shard and a `SnapshotOption`; `DefaultSnapshotOption` (the zero value) uses the shard's defaults |
 | Response | a `*RequestState` whose result carries the snapshot index, or the index directly from the sync form |
-| Errors | on submit: `*SnapshotOptionError` (`ErrInvalidSnapshotOption`), `ErrShardNotFound`, `ErrBarrierSealed` (the shard's barrier is sealed), `ErrShardNotReady`, `ErrSnapshotInProgress`, `ErrBusy`, `ErrClosed`, and `ErrCanceled` / `ErrTimeout` for a context already done (nothing is started). From the save: `*SnapshotFailedError` (wrapping `*SnapshotSavePanicError` when `SaveSnapshot` panicked), `*SnapshotTooLargeError`, `ErrSnapshotBarrierSealed`, `ErrStopped` (the snapshot pool stopped), `ErrAborted` (transient; retry). The sync form also returns `ErrTimeout` or `ErrCanceled`. |
+| Errors | on submit: `*SnapshotOptionError` (`ErrInvalidSnapshotOption`), `ErrShardNotFound`, `ErrShardPaused`, `ErrBarrierSealed` (the shard's barrier is sealed), `ErrShardNotReady`, `ErrSnapshotInProgress`, `ErrBusy`, `ErrDraining`, `ErrClosed`, and `ErrCanceled` / `ErrTimeout` for a context already done (nothing is started). From the save: `*SnapshotFailedError` (wrapping `*SnapshotSavePanicError` when `SaveSnapshot` panicked), `*SnapshotTooLargeError`, `ErrSnapshotBarrierSealed`, `ErrStopped` (the snapshot pool stopped), `ErrAborted` (transient; retry). The sync form also returns `ErrTimeout` or `ErrCanceled`. |
 | Permission | none; in-process call |
 
 ```go
@@ -41,11 +37,15 @@ type SnapshotOption struct {
     ExportPath                 string   // absolute; created if absent
     CompactionOverhead         uint64   // used only with OverrideCompactionOverhead
     OverrideCompactionOverhead bool
-    Exported                   bool     // derived from ExportPath; do not set
+    Exported                   bool     // implied by ExportPath; refused without one
 }
 func (o *SnapshotOption) IsExport() bool
 func (o *SnapshotOption) Validate() error
 ```
+
+An export must name its destination: `Exported` without `ExportPath` is refused
+at the request with `*SnapshotOptionError` for the field `ExportPath`, as is a
+relative `ExportPath`. Set `ExportPath` alone to export.
 
 An exported snapshot is also written to the standard snapshot directory, so log
 compaction still happens.
@@ -56,8 +56,13 @@ compaction still happens.
 func (h *Host) RequestCompaction(shardID, replicaID uint64) error
 ```
 
-Compacts the log below the most recent snapshot, keeping `CompactionOverhead`
-entries.
+Deletes the replica's WAL segments that no longer hold a live record. It does not
+move the point the log is compacted to: a snapshot save does that, keeping
+`CompactionOverhead` entries. So after `RequestCompaction` alone every entry
+still in the log is still there; take a snapshot first to free more.
+
+Errors: `*ReplicaNotFoundError`, `ErrShardPaused`, `ErrClosed`, and the log
+store's own errors.
 
 ### Export a snapshot to a writer
 
@@ -69,7 +74,7 @@ func (h *Host) ExportSnapshot(ctx context.Context, shardID uint64, w io.Writer) 
 |---|---|
 | Request | the shard and a destination writer |
 | Response | none; the artifact is streamed to `w` |
-| Errors | `ErrSnapshotNotFound` (the shard has no snapshot yet, or its data file cannot be opened), `ErrSnapshotCorrupt` (the stored file fails its recorded length or hash, or a frame fails to decrypt), `ErrSnapshotEncryptedBarrierUnavailable` (an encrypted snapshot and no barrier, or a sealed one), `ErrShardNotFound`, `ErrShardBarrierUnresolved`, `ErrClosed`, `ErrCanceled` / `ErrTimeout` |
+| Errors | `ErrSnapshotNotFound` (the shard has no snapshot yet, or its data file is missing; any other failure to open the file is returned as the wrapped I/O error), `ErrSnapshotCorrupt` (the stored file fails its recorded length or hash, or a frame fails to decrypt), `ErrSnapshotSizeMismatch` (before anything is written: the data file's size differs from the size the snapshot's LogDB record states), `ErrSnapshotEncryptedBarrierUnavailable` (an encrypted snapshot and no barrier, or a sealed one), `ErrShardNotFound`, `ErrShardBarrierUnresolved`, `ErrClosed`, `ErrCanceled` / `ErrTimeout` |
 | Permission | none |
 
 Needs a live `Host` that knows the shard. The artifact is a header, the
@@ -91,21 +96,33 @@ func WithImportMemberIdentities(identities map[uint64]string) ImportOption
 |---|---|
 | Request | the shard, a reader, and optionally the shard's data directory, a replacement membership, and node identities for the resulting membership |
 | Response | none |
-| Errors | `*SnapshotArtifactError` (also `ErrSnapshotCorrupt` on a length or hash mismatch), `*ImportSnapshotDirExistsError`, `*ImportSnapshotOutOfDateError`, `*ImportDataDirMismatchError`, `*ImportLayoutUnknownError`, `*ImportMembershipInvalidError`, `*ReplicaRetiredError`, `ErrSnapshotBarrierSealed`. Before anything is read: `ErrInvalidOperation` (the shard is running on this host, this host holds data for more than one of its replicas, or a `RemoveData` of the replica is pending: retry `RemoveData` to finish it), `ErrShardNotFound` (no replica of the shard on this host), `ErrDiskFull`, `ErrClosed`, `ErrCanceled` / `ErrTimeout` |
+| Errors | `*SnapshotArtifactError` (also `ErrSnapshotCorrupt` on a length or hash mismatch), `*ImportSnapshotDirExistsError`, `*ImportSnapshotOutOfDateError`, `*ImportDataDirMismatchError`, `*ImportLayoutUnknownError`, `*ImportMembershipInvalidError`, `*ImportMembershipUnsafeError`, `*ImportWireVersionError` (matches `proto.ErrUnsupportedVersion`), `*ReplicaRetiredError`, `ErrSnapshotBarrierSealed`, `ErrShardBarrierUnresolved`. Before anything is read: `ErrInvalidOperation` (the shard is running on this host, this host holds data for more than one of its replicas, or a `RemoveData` of a replica with no bootstrap record is pending: retry `RemoveData` to finish it; a replica with a bootstrap record imports into the tree that record names, which a later `RemoveData` also removes), `ErrShardNotFound` (this host has no record of a replica of the shard: start it once and stop it first), `ErrShardPaused`, `ErrDiskFull`, `ErrClosed`, `ErrCanceled` / `ErrTimeout` |
 | Permission | none in this library |
 
 **This rewrites the replica's membership.** It is an offline, deliberate
-operation, and the refusals are the point: `*ImportSnapshotDirExistsError`
+operation, and the refusals are the point: `StartShard` of the shard fails with
+`ErrImportInProgress` while an import runs, `*ImportSnapshotDirExistsError`
 stops a silent overwrite, `*ImportSnapshotOutOfDateError` stops it moving a
 replica backwards, and `*ImportDataDirMismatchError` stops it targeting the
 wrong replica. The data is checked against the trailer as it is written, and a
 truncated, damaged or trailerless artifact is refused before anything is
-published or recorded.
+published or recorded. If an import recorded the snapshot but failed to advance
+the log floor, retry with the same artifact and options: the retry completes
+that import instead of returning `*ImportSnapshotOutOfDateError`.
 
 On a host with a transport, every member of the resulting configuration needs a
-node identity. `WithImportMemberIdentities` supplies or overrides them. An entry
-for a replica the configuration gives no role, or for a replica the artifact
-records as removed, is refused with `*ImportMembershipInvalidError`.
+node identity. `WithImportMemberIdentities` supplies or overrides them.
+`*ImportMembershipInvalidError` refuses an identity for a replica the
+configuration gives no role, one identity held by two replicas, an identity the
+artifact records as removed, a missing identity, and an importing replica whose
+identity is not this host's.
+
+`WithImportMembership` replaces the artifact's member list and restarts one
+replica as the only member. A list naming more than the importing replica, or a
+replica whose log goes past the snapshot, is refused with
+`*ImportMembershipUnsafeError` before anything is written. Use it on exactly one
+host, then add the other replicas back with new replica IDs, one at a time. The
+order of a full restore is in [user.md](user.md#import-a-snapshot).
 
 ### Re-encrypt a snapshot under a different barrier
 
@@ -166,7 +183,8 @@ the typed errors `*SnapshotFailedError`, `*SnapshotTooLargeError`,
 `*SnapshotOptionError`, `*SnapshotDestinationError`, `*SnapshotCommittedNotDurableError`,
 `*ImportSnapshotDirExistsError`, `*ImportSnapshotOutOfDateError`,
 `*ImportDataDirMismatchError`, `*ImportLayoutUnknownError`,
-`*ImportMembershipInvalidError`, `*ReplicaRetiredError`.
+`*ImportMembershipInvalidError`, `*ImportMembershipUnsafeError`,
+`*ImportWireVersionError`, `*ReplicaRetiredError`.
 
 ### Events and failure reporting
 
@@ -228,9 +246,9 @@ encryption is on. See [the state-machine API](../state-machines/api.md).
 - The encrypted frame layout carries no version discriminator and needs none:
   each frame's epoch and algorithm ID are in its own header, and the AAD magic
   identifies the binding scheme.
-- `proto.SnapshotChunk` is accepted only when `BinVer` equals
-  `proto.WireVersion`, and its embedded `Membership` carries its own section
-  version.
-- Format versions stay pinned until the first production release; see
-  [Compatibility](../compatibility/architecture.md).
+- `proto.SnapshotChunk` is accepted only when `BinVer` is in the host's wire
+  window (`Host.WireWindow()`: the current and previous wire versions). Its
+  embedded `Membership` carries its own section version.
+- The versioning rule for every wire and disk format is in
+  [Compatibility](../compatibility/architecture.md#format-versioning).
 - Nothing here is deprecated.

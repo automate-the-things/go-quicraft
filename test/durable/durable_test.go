@@ -74,6 +74,7 @@ type holdFS struct {
 	index   atomic.Uint64 // log index of the held entry, once seen
 	fsynced atomic.Int64  // gated Syncs that were released and returned nil
 	saved   atomic.Bool   // a SaveState carrying the held entry returned nil after a gated fsync
+	stored  atomic.Bool   // a SaveState carrying the held entry returned nil, fsynced or not
 }
 
 func newHoldFS() *holdFS { return &holdFS{FS: waldb.DefaultFS()} }
@@ -159,6 +160,11 @@ func (d *holdDB) SaveState(updates []logdb.Update) error {
 	// stored before SaveState returns, so before the replica can ack.
 	if err == nil && d.fs.fsynced.Load() > before {
 		d.fs.saved.Store(true)
+	}
+	// stored records that this SaveState returned nil at all, whether or not
+	// a gated fsync ran: a replica that skipped the Sync could ack from it.
+	if err == nil {
+		d.fs.stored.Store(true)
 	}
 	return err
 }
@@ -428,4 +434,93 @@ func TestDefaultWriteAcknowledgedOnlyAfterQuorumFsync(t *testing.T) {
 		t.Fatalf("the held follower's fsync of entry %d returned while it was held", index)
 	}
 	followers[1].fs.unhold()
+}
+
+// TestWALDurableWriteAcknowledgedAfterLeaderFsync proves what the opt-in
+// writemode.WALDurable mode promises (pkg/writemode/mode.go,
+// HostConfig.NotifyCommit): a write is acknowledged once the leader's WAL has
+// persisted it, and not before. On a three-replica shard the leader's fsync of
+// the held write is blocked, and so is the fsync of the same entry on both
+// followers; the write is not acknowledged within holdWindow, and releasing
+// only the leader's fsync acknowledges it while no follower has saved the
+// entry, so the acknowledgement waits for the leader's persist and for
+// nothing else.
+func TestWALDurableWriteAcknowledgedAfterLeaderFsync(t *testing.T) {
+	mode := writemode.WALDurable
+	nodes := startCluster(t, mode)
+	leader := waitLeader(t, nodes)
+	ln := nodes[leader]
+
+	ctx, cancel := context.WithTimeout(context.Background(), ackTimeout)
+	defer cancel()
+
+	// A first write with nothing held: the shard is live.
+	if err := <-acknowledge(ctx, t, ln.host, mode, []byte("warm")); err != nil {
+		t.Fatalf("warm-up write: %v", err)
+	}
+
+	held := []byte("wal-durable-held-proposal")
+	var followers []*node
+	for i, n := range nodes {
+		if i != leader {
+			followers = append(followers, n)
+		}
+	}
+	// The followers' fsync of the same entry is held too, so the
+	// acknowledgement cannot come from a follower's save (a quorum commit).
+	for _, n := range nodes {
+		n.fs.hold(held)
+		t.Cleanup(n.fs.unhold)
+	}
+
+	done := acknowledge(ctx, t, ln.host, mode, held)
+
+	// The leader must be blocked in the fsync of the SaveState that carries
+	// the held entry. No other Sync is held, so a blocked Sync is that one.
+	deadline := time.Now().Add(ackTimeout)
+	for ln.fs.waiting.Load() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the leader never reached the WAL fsync of the held write")
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("write acknowledged (err=%v) before the leader reached its fsync", err)
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+	index := ln.fs.index.Load()
+	if index == 0 {
+		t.Fatal("the leader's held SaveState carried no entry index")
+	}
+
+	select {
+	case err := <-done:
+		t.Fatalf("write acknowledged (err=%v) while the leader's fsync of entry %d was held: "+
+			"WAL-durable acknowledges before the leader's WAL persist", err, index)
+	case <-time.After(holdWindow):
+	}
+
+	// The leader's fsync returns: the write is durable on the leader. The
+	// followers stay held, so the write is not committed by a quorum.
+	ln.fs.unhold()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("write not acknowledged after the leader fsynced entry %d while both followers were held: %v", index, err)
+		}
+	case <-time.After(ackTimeout):
+		t.Fatalf("write not acknowledged after the leader fsynced entry %d while both followers were held", index)
+	}
+	if !ln.fs.saved.Load() {
+		t.Fatalf("write acknowledged before the leader's fsync of entry %d completed", index)
+	}
+	for i, f := range followers {
+		if f.fs.stored.Load() {
+			t.Fatalf("follower %d saved entry %d while held: the acknowledgement may have waited for it", i, index)
+		}
+	}
+	for _, f := range followers {
+		f.fs.unhold()
+	}
 }

@@ -259,6 +259,10 @@ var errorMappings = []errorMapping{
 	// most common cause") and, unlike ErrNotLeader, satisfies IsTempError
 	// in a migrated retry loop.
 	{quicraft.ErrNotLeader, ErrShardNotReady},
+	// A leadership transfer in flight refuses the request before it enters
+	// the log. The transfer ends on its own and the identical request then
+	// succeeds, so it maps to the retryable ErrShardNotReady (IsTempError).
+	{quicraft.ErrTransferInProgress, ErrShardNotReady},
 	{quicraft.ErrStaleConfigChange, ErrStaleConfigChange},
 	{quicraft.ErrSnapshotNotFound, ErrSnapshotNotFound},
 	{quicraft.ErrSnapshotInProgress, ErrSnapshotInProgress},
@@ -289,6 +293,38 @@ var errorMappings = []errorMapping{
 	{quicraft.ErrResponseLimitExceeded, ErrPayloadTooBig},
 	// Invalid SM type: map to ErrInvalidShardSettings.
 	{quicraft.ErrInvalidSMType, ErrInvalidShardSettings},
+	// StartShard refused because RemoveData retired the replica ID on this
+	// host. The retirement is permanent and survives a restart, which is
+	// dragonboat's ErrReplicaRemoved. The shim's own removal marker does
+	// not cover a marker that was lost or a removal made through the host,
+	// so the host's refusal is mapped too. The native error stays reachable
+	// (see mappingsKeepingNative).
+	{quicraft.ErrReplicaRetired, ErrReplicaRemoved},
+}
+
+// mappingsKeepingNative lists the quicraft sentinels whose translation keeps
+// the native error reachable with errors.Is alongside the dragonboat
+// sentinel, because the native error carries detail (the retired shard and
+// replica IDs) a caller can still act on.
+var mappingsKeepingNative = map[error]bool{
+	quicraft.ErrReplicaRetired: true,
+}
+
+// translatedError is a dragonboat sentinel that keeps the native quicraft
+// error it was translated from: errors.Is matches both.
+type translatedError struct {
+	mapped error
+	native error
+}
+
+// Error reports the dragonboat sentinel followed by the native error.
+func (e *translatedError) Error() string {
+	return e.mapped.Error() + ": " + e.native.Error()
+}
+
+// Unwrap returns the dragonboat sentinel and the native error.
+func (e *translatedError) Unwrap() []error {
+	return []error{e.mapped, e.native}
 }
 
 // translateError converts a quicraft error to the closest dragonboat-
@@ -326,13 +362,21 @@ func translateError(err error) error {
 	if err == nil {
 		return nil
 	}
+	var te *translatedError
+	if errors.As(err, &te) {
+		return err
+	}
 
 	for _, m := range errorMappings {
 		if errors.Is(err, m.quicraftErr) {
-			if quicraft.MaybeApplied(err) {
-				return &quicraft.MaybeAppliedError{Err: m.dragonboatErr}
+			out := m.dragonboatErr
+			if mappingsKeepingNative[m.quicraftErr] {
+				out = &translatedError{mapped: m.dragonboatErr, native: err}
 			}
-			return m.dragonboatErr
+			if quicraft.MaybeApplied(err) {
+				return &quicraft.MaybeAppliedError{Err: out}
+			}
+			return out
 		}
 	}
 

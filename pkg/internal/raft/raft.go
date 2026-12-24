@@ -28,7 +28,6 @@ import (
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
 	"github.com/jeremyhahn/go-quicraft/pkg/internal/invariant"
 	"github.com/jeremyhahn/go-quicraft/pkg/internal/server"
-	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 )
 
@@ -497,7 +496,10 @@ type raft struct {
 	// until voteHoldDuration has elapsed on its monotonic clock since
 	// voteHoldStart, the instant it was constructed: the longer of the
 	// window a previous incarnation may still owe (voteWindowOwed, as
-	// recovered) and the window this one promises (voteWindow).
+	// recovered) and the window this one promises (voteWindow). On a
+	// LeaseRead shard a replica that promises no window, an observer, still
+	// holds one election span once the tick interval is known
+	// (sizeVoteHoldDown).
 	voteHoldArmed    bool          // a hold-down applies: LeaseRead, or a window is owed
 	voteHoldStart    time.Time     // construction time: the window's anchor
 	voteHoldDuration time.Duration // the hold-down's length; 0 = not yet known
@@ -526,8 +528,9 @@ type raft struct {
 	// voteWindowOwed is the persisted VoteWindow of the hard state: the
 	// longest vote window this replica may have promised in a heartbeat ack
 	// and not yet outlived, in nanoseconds. It is raised to the current
-	// promise before any ack carries it, and lowered to it once the
-	// hold-down has outlived every earlier promise. See voteWindow.
+	// promise before any ack carries it, and once the hold-down has outlived
+	// every earlier incarnation's promise it is lowered to the longest
+	// promise that may still run (lowerVoteWindowOwed). See voteWindow.
 	voteWindowOwed uint64
 
 	// pendingConfigChange tracks whether a config change entry has been
@@ -595,6 +598,10 @@ type raft struct {
 	// Followers send their in-memory log size to the leader every
 	// election timeout.
 	rateLimitTick int
+	// rateLimitReportedFull is true when the last report this follower
+	// sent while quiesced named more bytes than its limit, so it owes the
+	// leader one more report once it is below (tickQuiescedRateLimit).
+	rateLimitReportedFull bool
 
 	// PRNG for election jitter, seeded from crypto/rand.
 	rng *mathrand.Rand
@@ -758,6 +765,7 @@ func newRaft(cfg config.Config, logdb LogReader) (*raft, error) {
 	// with the raftLog local variable 'rl'.
 	if cfg.MaxInMemLogSize > 0 && cfg.MaxInMemLogSize != config.NoLimit {
 		r.rl = server.NewInMemRateLimiter(cfg.MaxInMemLogSize)
+		r.rl.SetReportInterval(uint64(r.electionTimeout))
 		r.log.inmem.rl = r.rl
 	}
 
@@ -765,7 +773,8 @@ func newRaft(cfg config.Config, logdb LogReader) (*raft, error) {
 }
 
 // checkPersistedBounds refuses recovered state whose term or log position
-// lies at or above proto.MaxTerm / proto.MaxLogIndex. See newRaft.
+// lies at or above persistedCeiling (math.MaxUint64 - 8), not the admission
+// bounds proto.MaxTerm / proto.MaxLogIndex. See newRaft.
 func checkPersistedBounds(logdb LogReader) error {
 	ss := logdb.Snapshot()
 	if ss.Index >= persistedCeiling {
@@ -908,10 +917,11 @@ func (r *raft) checkSelfRole(inConfig, listedWitness, listedObserver bool) {
 // heartbeat acks now promise (voteWindow). sizeVoteHoldDown records that
 // window as owed in the hard state BEFORE any ack carries it — the hard state
 // is persisted ahead of every message the next update sends — so a restart
-// straight after the promotion still honours the promise. It also sizes a
-// LeaseRead replica's post-restart hold-down, which an observer (promising
-// nothing) left at zero, i.e. holding votes down indefinitely; without this
-// the promoted replica could never vote or campaign.
+// straight after the promotion still honours the promise. It also lengthens a
+// post-restart hold-down still running to the window now owed. An observer's
+// own hold-down on a LeaseRead shard lasts one election span once the tick
+// interval is known (it promises nothing, so nothing longer is owed), so the
+// observer votes after that span whether or not the promotion has reached it.
 //
 // DEMOTION (voter to observer) is not something a live voter can be asked for
 // — validateAddNonVoting refuses an add whose target is already a member — but
@@ -920,8 +930,10 @@ func (r *raft) checkSelfRole(inConfig, listedWitness, listedObserver bool) {
 // membership.go), and a snapshot can carry a configuration that lists this
 // replica as an observer. Either way a non-voter must not be leading or
 // running a campaign whose quorum counts its own vote, so it steps down.
-// The vote window already owed is kept: sizeVoteHoldDown only ever raises the
-// record, and the promises already made must still be honoured.
+// The vote window already owed is kept while a promise already made still
+// runs: sizeVoteHoldDown only ever raises the record, and while a promise is
+// outstanding voteHeldDown lowers it no further than one election span
+// (lowerVoteWindowOwed).
 func (r *raft) setObserver(observer bool) {
 	if r.isObserver == observer {
 		return
@@ -1055,6 +1067,17 @@ func (r *raft) recordUnreadableLogVoteDenial(from uint64) {
 // receiving AppendEntries from the winning leader), the vote must be
 // preserved to prevent double-voting.
 func (r *raft) becomeFollower(term, leaderID uint64) {
+	// A role change, a new term (even under the same leader), and a leader
+	// that is unknown or another than the one this replica followed, end
+	// quiesce and restart the idle count: the quiesced clock belongs to the
+	// leader that quiesced the shard in its term. The term is compared
+	// before it is updated below. A leader
+	// that steps down for lack of a quorum while quiesced would otherwise
+	// wait the quiesced election timeout (30 election timeouts) before it
+	// campaigns.
+	if r.state != follower || term != r.term || leaderID == noLeader || leaderID != r.leaderID {
+		r.exitQuiesce()
+	}
 	r.stepFunc = stepFollower
 	r.tickFunc = tickFollower
 	r.state = follower
@@ -1104,6 +1127,7 @@ func (r *raft) becomeCandidate() {
 	r.transferTarget = noNode
 	r.transferElapsed = 0
 	r.pendingConfigChange = false
+	r.exitQuiesce() // role change: see becomeFollower
 	r.resetElectionTimeout()
 	r.electionTick = 0
 	r.resetVotes()
@@ -1126,6 +1150,7 @@ func (r *raft) becomePreCandidate() {
 	r.transferTarget = noNode
 	r.transferElapsed = 0
 	r.pendingConfigChange = false
+	r.exitQuiesce() // role change: see becomeFollower
 	r.resetElectionTimeout()
 	r.electionTick = 0
 	r.resetVotes()
@@ -1171,6 +1196,9 @@ func (r *raft) becomeLeader() error {
 			"term", r.term)
 		return ErrTooManyVotingMembers
 	}
+	// Role change: see becomeFollower. The new leader counts its idle
+	// ticks from its election, not from an earlier tenure.
+	r.exitQuiesce()
 	r.stepFunc = stepLeader
 	r.tickFunc = tickLeader
 	r.state = leader
@@ -1194,6 +1222,9 @@ func (r *raft) becomeLeader() error {
 	// limiting during the new term.
 	if r.rl != nil {
 		r.rl.Reset()
+		// Count the unapplied entries this node still holds, whatever an
+		// earlier term's accounting left behind.
+		r.rl.Set(getEntrySliceInMemSize(r.log.inmem.entries))
 	}
 
 	// Reset lease tracking. The lease must be earned through the first
@@ -1506,10 +1537,20 @@ func stepFollower(r *raft, msg proto.Message) error {
 		return r.handleFollowerReadIndex(msg)
 	case proto.ReadIndexResp:
 		return r.handleReadIndexResp(msg)
+	case proto.RateLimit:
+		return r.handleFollowerRateLimit(msg)
 	case proto.Propose:
 		// Checked before the no-leader refusal so the binding is consumed
 		// either way, and before forwarding, which would drop it. A bound
 		// change is refused for its own entry; the others go on.
+		//
+		// Client activity, recorded before any refusal: it exits quiesce so
+		// the election timer runs at normal speed, and a leaderless replica
+		// that a client is waiting on campaigns after the normal timeout. For
+		// a leaderless replica the exit is a second guard: every path that
+		// clears the leader leaves quiesce first, so it is not quiesced here;
+		// what this resets for it is the idle count.
+		r.recordActivity()
 		var notLeader error
 		if r.leaderID == noLeader {
 			notLeader = &NotLeaderError{LeaderID: 0}
@@ -1522,9 +1563,6 @@ func stepFollower(r *raft, msg proto.Message) error {
 			return notLeader
 		}
 		msg.Entries = entries
-		// Client activity: exit quiesce so the election timer runs at
-		// normal speed while proposals are in flight.
-		r.recordActivity()
 		// Forward to leader.
 		//
 		// COPY the entries first: msg.Entries aliases the step worker's REUSABLE
@@ -1559,14 +1597,9 @@ func stepFollower(r *raft, msg proto.Message) error {
 	}
 }
 
-// stepCandidate handles messages when the node is a candidate or
-// pre-candidate. Vote responses are filtered by state to prevent
-// stale PreVoteResp messages from being counted as real votes
-// after a preCandidate→candidate transition within the same inbox
-// batch. Without this guard, multiple candidates can independently
-// reach quorum at the same term, violating Raft's safety property.
 // stepDownToFollower abandons a candidacy because a leader for this term (or
-// a later one) has made itself known.
+// a later one) has made itself known, or because a term-less local install
+// arrived (see below).
 //
 // It must never REGRESS the term. A locally injected message carries no term
 // -- the snapshot receive path builds InstallSnapshot with Term 0 -- and
@@ -1576,7 +1609,18 @@ func stepFollower(r *raft, msg proto.Message) error {
 // Election Safety violation: two leaders in one term. Reachable in production
 // whenever a follower catching up by snapshot has its election timer fire
 // mid-transfer and the install lands on the resulting candidate.
+//
+// A term-less InstallSnapshot is no evidence of who leads the current term, so
+// it steps down at the replica's own term with no leader: the term and the vote
+// are left as they are (becomeFollower clears the vote only when the term
+// changes), and handleSnapshot leaves the leader unrecorded. Every other
+// message, and any message that carries a term, steps down to max(msg.Term,
+// r.term) with msg.From as the leader.
 func (r *raft) stepDownToFollower(msg proto.Message) {
+	if msg.Type == proto.InstallSnapshot && msg.Term == 0 {
+		r.becomeFollower(r.term, noLeader)
+		return
+	}
 	term := msg.Term
 	if term < r.term {
 		term = r.term
@@ -1584,6 +1628,12 @@ func (r *raft) stepDownToFollower(msg proto.Message) {
 	r.becomeFollower(term, msg.From)
 }
 
+// stepCandidate handles messages when the node is a candidate or
+// pre-candidate. Vote responses are filtered by state to prevent
+// stale PreVoteResp messages from being counted as real votes
+// after a preCandidate→candidate transition within the same inbox
+// batch. Without this guard, multiple candidates can independently
+// reach quorum at the same term, violating Raft's safety property.
 func stepCandidate(r *raft, msg proto.Message) error {
 	switch msg.Type {
 	case proto.RequestVoteResp:
@@ -1664,7 +1714,9 @@ func stepLeader(r *raft, msg proto.Message) error {
 // tickFollower advances the follower tick. Starts an election if the
 // election timer expires.
 func tickFollower(r *raft) {
+	r.tickLimiter()
 	if r.quiesce.active {
+		r.tickQuiescedRateLimit()
 		// In quiesce mode, use longer election timeout.
 		r.electionTick++
 		if r.electionTick >= r.quiesce.quiesceElectionTimeout() {
@@ -1693,8 +1745,9 @@ func tickFollower(r *raft) {
 		// suppress the election and then run at quiesceElectionTimeout (30x
 		// the normal timeout). Nothing on the follower path resets the
 		// quiesce counter for heartbeats either (recordActivity is reached
-		// only from the write paths), so it would advance exactly while the
-		// follower was leaderless — a liveness hazard.
+		// only for proposals, reads and an inbound Replicate), so it would
+		// advance exactly while the follower was leaderless — a liveness
+		// hazard.
 		//
 		// Quiesce is leader-driven by design: the leader enters it and calls
 		// broadcastQuiesce, and followers enter via handleQuiesceMessage,
@@ -1707,6 +1760,7 @@ func tickFollower(r *raft) {
 // tickCandidate advances the candidate tick. Restarts the election if
 // the election timer expires.
 func tickCandidate(r *raft) {
+	r.tickLimiter()
 	r.electionTick++
 	if r.electionTick >= r.randomizedElectionTimeout {
 		slog.Debug("election timeout reached",
@@ -1731,6 +1785,8 @@ func tickLeader(r *raft) {
 	// quiesce early-return would freeze an armed countdown and strand
 	// the follower paused in snapshot state until the next proposal.
 	r.tickSnapshotWaits()
+	// The limiter ticks while quiesced too (see tickLimiter).
+	r.tickLimiter()
 
 	if r.quiesce.active {
 		// During quiesce, only send liveness probes.
@@ -1763,11 +1819,6 @@ func tickLeader(r *raft) {
 			}
 		}
 		return
-	}
-
-	if r.rl != nil {
-		r.rl.Tick()
-		r.rateLimited()
 	}
 
 	r.heartbeatTick++
@@ -1826,10 +1877,10 @@ func tickLeader(r *raft) {
 	}
 
 	// Try to enter quiesce. Block quiesce entry when a leader transfer
-	// is active, because quiesce freezes the electionTick counter and
-	// transferElapsed would never increment, causing the transfer timer
-	// to stall indefinitely. The leader would reject proposals with
-	// ErrTransferInProgress until manually restarted.
+	// is active, because the quiesced path above returns before the
+	// transfer timeout check: transferElapsed would never increment and
+	// the transfer would never time out. The leader would reject
+	// proposals with ErrTransferInProgress until something woke it.
 	if r.transferTarget == noNode && r.quiesce.tryEnter() {
 		// Invalidate the lease on quiesce entry and restart the quiesced
 		// CheckQuorum cycle from zero so the lease must be re-earned
@@ -1838,6 +1889,14 @@ func tickLeader(r *raft) {
 		r.resetLeaseAcks()
 		r.electionTick = 0
 		r.broadcastQuiesce()
+		// One round of heartbeats on entry. The quiesced CheckQuorum
+		// counts only the acknowledgements recorded since the last
+		// check, and the next probe goes out on the same tick as the
+		// first quiesced check, too late for its answers to count. With
+		// HeartbeatRTT above 1 the last normal round can precede the
+		// last normal check, so without this round a leader whose peers
+		// are all alive would find no quorum and step down.
+		r.broadcastHeartbeat()
 	}
 }
 
@@ -1866,8 +1925,9 @@ func tickLeader(r *raft) {
 //
 // This is O(1). Scanning the whole unapplied range instead, from becomeLeader on
 // the step worker, does not scale: on a restart processed starts at the
-// snapshot index and Config.SnapshotEntries has no default, so a default
-// deployment never compacts and the range is the ENTIRE log — 200k unapplied
+// snapshot index and the range is every entry since the last snapshot, up to
+// Config.SnapshotEntries (100000 by default) and the ENTIRE log on a
+// deployment that disables snapshots — 200k unapplied
 // 1KB entries would mean ~200MB read synchronously before the first heartbeat
 // could go out, so the election that had just been won would time out again.
 // The bound is maintained incrementally by the log itself
@@ -2047,6 +2107,8 @@ func (r *raft) startElection() {
 			"replica", r.replicaID,
 			"term", r.term,
 			"last_index", r.log.lastIndex())
+		// Same stale-leaderID hazard as the refusing branches above.
+		r.leaderID = noLeader
 		return
 	}
 	if r.onCampaign != nil {
@@ -2611,11 +2673,42 @@ func wholeConfigChange(e *proto.Entry) bool {
 	return err == nil && n == len(e.Cmd)
 }
 
+// admitForwardedEntries returns the entries of msg this leader takes under
+// its log memory limits. A forwarded proposal is checked against this
+// leader's limits, not only the forwarding follower's. A membership change
+// always passes: an operator must be able to remove a dead replica from a
+// full shard. The other entries of the batch are refused, and the forwarding
+// replica is told, so it refuses its next proposals itself. It returns
+// ErrLogMemoryFull when no entry is left.
+func (r *raft) admitForwardedEntries(msg proto.Message) ([]proto.Entry, error) {
+	if !isForwardedPropose(msg) || !r.logMemoryFull() {
+		return msg.Entries, nil
+	}
+	kept := configChangeEntries(msg.Entries)
+	if len(kept) < len(msg.Entries) {
+		r.sendLogMemoryFull(msg.From)
+	}
+	if len(kept) == 0 {
+		return nil, ErrLogMemoryFull
+	}
+	return kept, nil
+}
+
 // handleLeaderPropose handles a proposal on the leader.
 func (r *raft) handleLeaderPropose(msg proto.Message) error {
+	// A proposal is activity whether or not it is appended, as a read is in
+	// handleLeaderReadIndex: a follower that forwarded it has left quiesce,
+	// and a leader that stayed asleep after refusing it would leave that
+	// follower to campaign against it.
+	r.recordActivity()
 	if r.transferTarget != noNode {
 		return ErrTransferInProgress
 	}
+	admitted, admitErr := r.admitForwardedEntries(msg)
+	if admitErr != nil {
+		return admitErr
+	}
+	msg.Entries = admitted
 	// The log stops growing at the admission bound. A leader whose log would
 	// pass proto.MaxLogIndex with this batch — unreachable by running,
 	// reachable only from admitted state just below it — must not append it,
@@ -2728,8 +2821,6 @@ func (r *raft) handleLeaderPropose(msg proto.Message) error {
 		}
 	}
 
-	r.recordActivity()
-
 	// All entries validated — safe to mutate state.
 	if foundCC {
 		r.pendingConfigChange = true
@@ -2833,8 +2924,10 @@ func (r *raft) validateProposedConfigChange(key uint64, cmd []byte) (logRefusal 
 // a Propose carrying a config change bound on this replica
 // (BindConfigChange). The binding is in-memory and the encoded entry carries
 // ConfigChangeID 0, so forwarding it would let the leader admit it as an
-// unbound change, perhaps after another membership change committed. The
-// whole batch is refused, nothing is forwarded, and the binding is consumed.
+// unbound change, perhaps after another membership change committed. Only
+// that entry is refused and its binding consumed; the other entries of the
+// batch are forwarded to the leader, or refused with NotLeaderError when no
+// leader is known.
 // It matches ErrStaleConfigChange with errors.Is: the caller re-reads the
 // membership and retries, against the current leader.
 var ErrBoundConfigChangeNotLeader = fmt.Errorf("%w: bound config change proposed on a replica that is not the leader", ErrStaleConfigChange)
@@ -3026,6 +3119,17 @@ func (r *raft) broadcastAppend() {
 	}
 }
 
+// replicateQueued reports whether a Replicate of the current term to the
+// given peer still waits in the outbound buffer.
+func (r *raft) replicateQueued(to uint64) bool {
+	for i := range r.msgs {
+		if r.msgs[i].Type == proto.Replicate && r.msgs[i].To == to && r.msgs[i].Term == r.term {
+			return true
+		}
+	}
+	return false
+}
+
 // sendAppend sends append (Replicate) messages to the given peer. In
 // Replicate state, multiple batches are sent in a pipeline loop: after
 // each send, optimisticUpdate advances rm.next, so the next iteration
@@ -3103,7 +3207,7 @@ func (r *raft) sendAppend(to uint64) {
 			// The first probe after the peer left the snapshot wait starts
 			// the retry timer and records the last entry it carried (see
 			// remote.armSnapshotProbe).
-			rm.armSnapshotProbe(snapshotAckWaitMultiplier*r.electionTimeout, lastSent(prevLogIndex, entries))
+			rm.armSnapshotProbe(snapshotAckWaitMultiplier*r.electionTimeout, lastSent(prevLogIndex, entries), len(entries) == 0)
 		}
 		return
 	}
@@ -3181,7 +3285,7 @@ func (r *raft) sendWitnessAppend(to uint64) {
 			// The first probe after the peer left the snapshot wait starts
 			// the retry timer and records the last entry it carried (see
 			// remote.armSnapshotProbe).
-			rm.armSnapshotProbe(snapshotAckWaitMultiplier*r.electionTimeout, lastSent(prevLogIndex, entries))
+			rm.armSnapshotProbe(snapshotAckWaitMultiplier*r.electionTimeout, lastSent(prevLogIndex, entries), len(entries) == 0)
 		}
 		return
 	}
@@ -3331,7 +3435,10 @@ func (r *raft) handleAppend(msg proto.Message) error {
 		}
 	}
 
-	lastIdx, ok, truncated, err := r.appendAfter(msg)
+	// The previous entry's term is looked up once: the append and, when it
+	// is rejected, the hint below are decided on this one result.
+	prevTerm, prevErr := r.log.term(msg.LogIndex)
+	lastIdx, ok, truncated, err := r.appendAfter(msg, prevTerm, prevErr)
 	if err != nil {
 		// The previous entry's term, or a term conflict detection
 		// needed, could not be read, or the batch is gapped. Drop the
@@ -3383,7 +3490,8 @@ func (r *raft) handleAppend(msg proto.Message) error {
 			// Term mismatch at msg.LogIndex. Include the conflicting
 			// term and the first index of that term for term-based
 			// backtracking.
-			conflictTerm, termErr := r.log.term(msg.LogIndex)
+			// The term read before the append, not a second lookup.
+			conflictTerm, termErr := prevTerm, prevErr
 			if termErr != nil {
 				// Entry compacted or unavailable; fall back to
 				// index-based hint.
@@ -3409,9 +3517,10 @@ func (r *raft) handleAppend(msg proto.Message) error {
 	return nil
 }
 
-// appendAfter runs the follower side of an append: tryAppend, except when the
-// previous entry is the follower's committed entry and only its term cannot
-// be read.
+// appendAfter runs the follower side of an append: tryAppend on prevTerm and
+// terr, the result of handleAppend's one lookup of the previous entry's term,
+// except when the previous entry is the follower's committed entry and only
+// its term cannot be read.
 //
 // That entry is known to match. It is committed, so every leader of a later
 // term holds it (Leader Completeness, Raft section 5.4.3), and the leader of
@@ -3420,26 +3529,46 @@ func (r *raft) handleAppend(msg proto.Message) error {
 // Log Matching every entry below it matches as well. The append goes on from
 // it. Without this, a follower whose log ends at its commit index with that
 // term unreadable acknowledges a snapshot below the index (the "behind
-// committed index" branch of handleInstallSnapshot answers with the commit
-// index) and then drops each probe at the index, so the leader sends the
-// snapshot again every retry interval until a newer one covers the index.
+// committed index" branch of handleSnapshot answers with the commit index)
+// and then drops each probe at the index, so the leader sends the snapshot
+// again every retry interval until a newer one covers the index.
 //
-// Everything else keeps tryAppend's handling: a term read at the committed
-// index (matching or not), an unreadable term above it (dropped unanswered),
-// a compacted one. Entries above the committed index are checked as
-// tryAppend checks them, with the term read once, and nothing at or below
-// the committed index is ever replaced. When the entry after the committed
-// one cannot be read either, or holds another term, the append is dropped
-// unanswered as today: replacing a tail needs the conflict handling of
-// tryAppend, which a later append that reaches it gets.
-func (r *raft) appendAfter(msg proto.Message) (lastIdx uint64, ok bool, truncated bool, err error) {
+// Neither store of this repository returns ErrTermUnreadable today.
+// logdb.LogReader.Term reads the term from the entry's own record, so with
+// memdb or waldb a term that cannot be read means the entry is missing or
+// damaged, or the store is closed, and the append below is refused: the path
+// that goes on is reached only through a LogReader that reports the entry as
+// held with its term unreadable, and with these stores the repeated snapshot
+// described above is not prevented by it.
+//
+// The argument needs the entry to be there: only its term may be unknown.
+// The append goes on only when the lookup error is ErrTermUnreadable, which
+// says exactly that, and carries no other cause (onlyTermUnreadable): not one
+// of the errors that say the entry is missing (logdb.ErrLogGapDetected,
+// logdb.ErrUnavailable) or compacted, and no other error joined to it. Every
+// other error, a store's corruption error, a closed store and any error this
+// code does not know, is refused: it is returned as it is, nothing is
+// appended and handleAppend drops the message unanswered. An unknown error
+// goes to the refusal because refusing is always safe, the leader retries
+// or sends a snapshot, while appending above an entry that is missing would
+// leave a hole under entries the follower acknowledged.
+//
+// The previous entry's term is looked up once, by handleAppend, and its
+// result, a term or an error, decides the path; the tryAppend checks then run
+// on that result (raftLog.appendAt) without a second lookup, and a rejection
+// builds its hint from it too. Everything else keeps
+// tryAppend's handling: a term read at the committed index (matching or
+// not), an unreadable term above it (dropped unanswered), a compacted one.
+// Entries above the committed index are checked as tryAppend checks them,
+// with each term read once, and nothing at or below the committed index is
+// ever replaced. When the entry after the committed one cannot be read
+// either, or holds another term, the append is dropped unanswered: replacing
+// a tail needs the conflict handling of tryAppend, which a later append that
+// reaches it gets.
+func (r *raft) appendAfter(msg proto.Message, prevTerm uint64, terr error) (lastIdx uint64, ok bool, truncated bool, err error) {
 	c := r.log.committed
-	if msg.LogIndex != c || c > r.log.lastIndex() {
-		return r.log.tryAppend(msg.LogIndex, msg.LogTerm, msg.Entries)
-	}
-	_, terr := r.log.term(c)
-	if terr == nil || errors.Is(terr, logdb.ErrCompacted) || errors.Is(terr, logdb.ErrUnavailable) {
-		return r.log.tryAppend(msg.LogIndex, msg.LogTerm, msg.Entries)
+	if msg.LogIndex != c || c > r.log.lastIndex() || !onlyTermUnreadable(terr) {
+		return r.log.appendAt(msg.LogIndex, msg.LogTerm, prevTerm, terr, msg.Entries)
 	}
 	ents := msg.Entries
 	for i := range ents {
@@ -3463,7 +3592,8 @@ func (r *raft) appendAfter(msg proto.Message) (lastIdx uint64, ok bool, truncate
 		return ents[len(ents)-1].Index, true, false, nil
 	}
 	// The entry after the committed one is the new previous entry, read
-	// once: its term must match the batch's first entry.
+	// once: its term must match the batch's first entry, and the term read
+	// here is the one the rest of the append is checked against.
 	next, nerr := r.log.term(c + 1)
 	if nerr != nil {
 		return 0, false, false, nerr
@@ -3472,7 +3602,35 @@ func (r *raft) appendAfter(msg proto.Message) (lastIdx uint64, ok bool, truncate
 		return 0, false, false, fmt.Errorf("%w: term %d at %d above the unreadable committed entry, batch has %d",
 			terr, next, c+1, ents[0].Term)
 	}
-	return r.log.tryAppend(c+1, ents[0].Term, ents[1:])
+	return r.log.appendAt(c+1, ents[0].Term, next, nil, ents[1:])
+}
+
+// onlyTermUnreadable reports whether a term lookup failed only because the
+// entry's term cannot be read, the entry itself being held: every error the
+// chain ends in, following each wrapped error and each error of a joined one,
+// is ErrTermUnreadable itself. It is an allow list, so an error that carries
+// any other cause as well, one that says the entry is missing or compacted,
+// an unknown one or a new one, is refused (see appendAfter).
+func onlyTermUnreadable(err error) bool {
+	switch u := err.(type) {
+	case nil:
+		return false
+	case interface{ Unwrap() []error }:
+		errs := u.Unwrap()
+		if len(errs) == 0 {
+			return false
+		}
+		for _, e := range errs {
+			if !onlyTermUnreadable(e) {
+				return false
+			}
+		}
+		return true
+	case interface{ Unwrap() error }:
+		return onlyTermUnreadable(u.Unwrap())
+	default:
+		return err == ErrTermUnreadable
+	}
 }
 
 // declineRemote handles a rejected AppendEntries response using the
@@ -3536,13 +3694,13 @@ func (r *raft) declineRemote(rm *remote, rejectedIndex, hintIndex, hintTerm uint
 		//
 		// Unclamped, a buggy or malicious follower replies with
 		// Hint: 1<<62 and drives next past the end of the leader's log.
-		// sendAppend's term() lookup then fails forever, and it falls through
-		// to sendSnapshot — which, on a shard that has never compacted,
-		// returns without touching rm.state or rm.next. No message is ever
-		// sent to that peer again, so no rejection can arrive to backtrack it:
-		// the replica removes itself from replication permanently while the
-		// leader still reports it healthy. remote.declineFrom already applies
-		// the identical clamp; this branch was the one that did not.
+		// sendAppend's term() lookup then fails, and it falls through to
+		// sendSnapshot, which on a shard that has never compacted has no
+		// snapshot to send and only resets the peer to probe at match+1
+		// (becomeProbe): the peer recovers, at the cost of a probe round
+		// and a warning per such reply. With the clamp, next stays at or
+		// below the rejected index, which the leader can read. remote.declineFrom
+		// applies the identical clamp.
 		rm.next = min(hintIndex, rejectedIndex)
 	}
 
@@ -3614,6 +3772,10 @@ func (r *raft) handleAppendResp(msg proto.Message) error {
 	answers := rm.answersSnapshotProbe(msg.LogIndex)
 	if answers {
 		rm.snapshotProbeAnswered()
+	} else {
+		// One at the index an empty probe checks leads to one more probe
+		// when the timer runs out (remote.noteSnapshotProbeAck).
+		rm.noteSnapshotProbeAck(msg.LogIndex)
 	}
 	updated := rm.update(msg.LogIndex)
 	if answers {
@@ -3899,6 +4061,11 @@ func (r *raft) handleHeartbeatResp(msg proto.Message) error {
 	// to send pending entries:
 	//   - Probe: clear probeSent to unblock the single in-flight probe.
 	//     The original MsgApp may have been lost during connection setup.
+	//     A probe that has not left yet cannot have been lost, so while a
+	//     Replicate of this term to the peer still waits in r.msgs (held
+	//     until the term is durable, see drainReleasable) it is not
+	//     repeated; the term check keeps a leftover of an older term from
+	//     suppressing the current probe.
 	//   - Replicate with stalled inflights: the leader has optimistically
 	//     advanced next past the last log entry but still has unacknowledged
 	//     in-flight messages. This means the transport silently dropped
@@ -3944,7 +4111,9 @@ func (r *raft) handleHeartbeatResp(msg proto.Message) error {
 	forceSend := false
 	switch {
 	case rm.state == remoteProbe:
-		rm.probeSent = false
+		if !r.replicateQueued(msg.From) {
+			rm.probeSent = false
+		}
 	case rm.state == remoteReplicate &&
 		rm.next > r.log.lastIndex() &&
 		rm.inflights.Count() > 0:
@@ -4088,8 +4257,9 @@ func votingBitsFor(addresses, witnesses, observers map[uint64]string, self uint6
 // chose. Election Safety says there is one leader per term, so a second claimant
 // at the current term is a stale duplicate or a forgery.
 //
-// The two unconditional writes below are why the gate has to come first rather
-// than only guarding the accepting branches. They run even on the REJECT path
+// The writes below (the timer reset, and the leader record) are why the gate
+// has to come first rather than only guarding the accepting branches. They run
+// even on the REJECT path
 // (a snapshot at or below the committed index), so before this gate any
 // authenticated shard member could hold a healthy follower's election timer at
 // zero indefinitely — and install itself as that follower's leaderID, which
@@ -4109,10 +4279,20 @@ func votingBitsFor(addresses, witnesses, observers map[uint64]string, self uint6
 // step()'s term gate does not run for it. Within raft the sender check below is
 // its only gate: the install is adopted only from the replica this one already
 // follows, or when it follows no one yet — the same power a member already has
-// through a higher-term message. stepCandidate
-// reaches the same state through stepDownToFollower. A replica with no leader
-// for this term yet (leaderID == noLeader) accepts, which is what keeps first
-// contact after an election working.
+// through a higher-term message. A replica with no leader for this term yet
+// (leaderID == noLeader) accepts, which is what keeps first contact after an
+// election working.
+//
+// LEADER RECORD. Only a message that carries a term names its sender as the
+// leader of that term. A term-less install accepted with no leader known
+// installs the snapshot, resets the election timer and answers the sender, but
+// leaves leaderID unset: the next Replicate or Heartbeat of the current term
+// records the leader. Recording the sender would name a leader for a term the
+// message says nothing about, and the leader-lease test would then deny
+// PreVotes and drop higher-term RequestVotes on its word, and refuse the real
+// leader of the term. stepCandidate reaches the same state through
+// stepDownToFollower, which steps down at the replica's own term with no
+// leader.
 //
 // LIVENESS: refusing costs at most one snapshot retry interval, and only in the
 // case where this replica has already accepted a DIFFERENT leader — which by
@@ -4182,7 +4362,13 @@ func (r *raft) handleSnapshot(msg proto.Message) error {
 	}
 
 	r.electionTick = 0
-	r.leaderID = msg.From
+	// Only a message that carries a term is evidence of who leads it. A
+	// term-less install (the host's local injection) reaches here only from
+	// the known leader, which stays recorded, or with no leader known, which
+	// stays so until a Replicate or Heartbeat of the current term names one.
+	if msg.Term != 0 {
+		r.leaderID = msg.From
+	}
 
 	ss := msg.Snapshot
 	if ss.Index <= r.log.committed {
@@ -4419,9 +4605,23 @@ func (r *raft) handleSnapshotStatus(msg proto.Message) error {
 // heartbeats would re-send it for the rest of the term. Unanswered for the
 // interval, the leader sends its latest snapshot again.
 func (r *raft) tickSnapshotWaits() {
-	expire := func(peers map[uint64]*remote) {
+	expire := func(peers map[uint64]*remote, sendProbe func(uint64)) {
 		for id, rm := range peers {
 			if rm.tickSnapshotProbe() {
+				if rm.extraSnapshotProbe() {
+					// The probe was acknowledged only at the index it checks,
+					// which the snapshot's own acknowledgement also carries:
+					// one more probe, not the snapshot
+					// (remote.noteSnapshotProbeAck).
+					slog.Debug("probe after a snapshot acknowledged only at its index, probing again",
+						"shard", r.shardID,
+						"replica", r.replicaID,
+						"peer", id,
+						"next", rm.next,
+					)
+					sendProbe(id)
+					continue
+				}
 				slog.Warn("probe after a snapshot unanswered, sending the latest snapshot",
 					"shard", r.shardID,
 					"replica", r.replicaID,
@@ -4444,9 +4644,9 @@ func (r *raft) tickSnapshotWaits() {
 			}
 		}
 	}
-	expire(r.remotes)
-	expire(r.observers)
-	expire(r.witnesses)
+	expire(r.remotes, r.sendAppend)
+	expire(r.observers, r.sendAppend)
+	expire(r.witnesses, r.sendWitnessAppend)
 }
 
 // lastSent returns the index of the last entry of an append whose previous
@@ -4488,6 +4688,30 @@ func (r *raft) tickRateLimit() {
 	}
 }
 
+// tickQuiescedRateLimit is tickRateLimit for a quiesced follower. A
+// follower below its limit sends no report while quiesced, as before. One
+// above it keeps reporting at the same interval: the leader ticks its
+// limiter while quiesced too and drops a report after two intervals, so
+// without this a quiesced leader would admit proposals while this follower
+// is still full. Once below, the follower sends one more report, so the
+// leader need not wait for the full one to expire. A report is not activity:
+// the leader records it without leaving quiesce (handleLeaderRateLimit).
+func (r *raft) tickQuiescedRateLimit() {
+	if r.rl == nil || !r.rl.Enabled() {
+		return
+	}
+	full := r.rl.HeldBytes() > r.rl.MaxSize()
+	if !full && !r.rateLimitReportedFull {
+		return
+	}
+	r.rateLimitTick++
+	if r.rateLimitTick >= r.electionTimeout {
+		r.rateLimitTick = 0
+		r.sendRateLimitMessage()
+		r.rateLimitReportedFull = full
+	}
+}
+
 // sendRateLimitMessage sends the local in-memory log size to the leader
 // via a RateLimit message. The Hint field carries the size.
 func (r *raft) sendRateLimitMessage() {
@@ -4497,7 +4721,7 @@ func (r *raft) sendRateLimitMessage() {
 	r.send(proto.Message{
 		Type: proto.RateLimit,
 		To:   r.leaderID,
-		Hint: r.rl.Get(),
+		Hint: r.rl.HeldBytes(),
 	})
 }
 
@@ -4517,6 +4741,111 @@ func (r *raft) rateLimited() bool {
 		return false
 	}
 	return r.rl.RateLimited()
+}
+
+// logMemoryFull reports whether the shard or the host log memory limiter
+// is limited.
+func (r *raft) logMemoryFull() bool {
+	if r.rateLimited() {
+		return true
+	}
+	g := r.log.inmem.globalRL
+	return g != nil && g.RateLimited()
+}
+
+// isForwardedPropose reports whether a Propose came from another replica
+// over the wire rather than from this process.
+func isForwardedPropose(msg proto.Message) bool {
+	return !msg.Origin.IsLocal()
+}
+
+// configChangeEntries returns the membership changes among entries. It
+// returns entries itself when every entry is one, and a new slice
+// otherwise, so the caller's buffer is never written.
+func configChangeEntries(entries []proto.Entry) []proto.Entry {
+	n := 0
+	for i := range entries {
+		if entries[i].Type&proto.EntryTypeMask == proto.EntryConfigChange {
+			n++
+		}
+	}
+	if n == len(entries) {
+		return entries
+	}
+	if n == 0 {
+		return nil
+	}
+	kept := make([]proto.Entry, 0, n)
+	for i := range entries {
+		if entries[i].Type&proto.EntryTypeMask == proto.EntryConfigChange {
+			kept = append(kept, entries[i])
+		}
+	}
+	return kept
+}
+
+// logMemoryFullHint is the size a leader reports to a replica whose
+// forwarded proposal it refused for log memory: larger than any limit, so
+// the replica's limiter is limited until the report expires.
+const logMemoryFullHint = ^uint64(0)
+
+// IsFreeOrder is proto.IsFreeOrder plus the one message of this package
+// that the type alone cannot place: a leader's log-memory refusal, a
+// RateLimit with Hint logMemoryFullHint (sendLogMemoryFull). It names no
+// index and depends on no state the leader persists, so it has nothing to
+// wait for; held as ordered, it waited while a commit was pending, and the
+// replica it tells to stop forwarding kept forwarding. A follower's own
+// size report stays ordered, so no message that carries a promise about
+// persisted state changes its order. Every free-order/ordered split of
+// raft messages applies this predicate, and orders a Replicate as well while
+// its term is not yet durable (releasable).
+func IsFreeOrder(m *proto.Message) bool {
+	return proto.IsFreeOrder(m) || (m.Type == proto.RateLimit && m.Hint == logMemoryFullHint)
+}
+
+// sendLogMemoryFull tells the replica that forwarded a refused proposal
+// that this leader is full. The replica records the report as it would a
+// follower's (handleFollowerRateLimit) and refuses its own proposals until
+// the report expires, two report intervals after the last refusal. A
+// replica built before this report existed ignores it, as followers always
+// ignored RateLimit.
+func (r *raft) sendLogMemoryFull(to uint64) {
+	r.send(proto.Message{
+		Type: proto.RateLimit,
+		To:   to,
+		Hint: logMemoryFullHint,
+	})
+}
+
+// handleFollowerRateLimit records the leader's report that it refused a
+// proposal this replica forwarded. Only the current leader's report
+// counts; without a shard limit there is no limiter to record it in, and
+// the refused proposal's caller learns at its deadline.
+func (r *raft) handleFollowerRateLimit(msg proto.Message) error {
+	if r.rl == nil || !r.rl.Enabled() || msg.From != r.leaderID {
+		return nil
+	}
+	r.rl.SetFollowerState(msg.From, msg.Hint)
+	if msg.Hint == logMemoryFullHint {
+		// An explicit refusal takes effect at once: the debounce is for
+		// sizes that move around the limit, and this one names none.
+		r.rl.LimitNow()
+	}
+	r.rateLimited()
+	return nil
+}
+
+// tickLimiter advances the shard limiter, so a report expires and the
+// cached limited state follows the held bytes, which a snapshot can free
+// with no proposal in flight. Every role calls it on every tick, quiesced
+// or not: a replica that refuses proposals on a stale limited state never
+// sees the activity that ends quiesce, so it would refuse them for good.
+func (r *raft) tickLimiter() {
+	if r.rl == nil || !r.rl.Enabled() {
+		return
+	}
+	r.rl.Tick()
+	r.rateLimited()
 }
 
 // --------------------------------------------------------------------------
@@ -4565,10 +4894,12 @@ func (r *raft) hasCommittedEntryAtCurrentTerm() bool {
 // quorum round instead. A pause can only shorten the lease, never extend
 // it.
 //
-// It assumes every replica runs the same ElectionRTT and tick interval
-// (RTTMillisecond) and that clock rates differ by less than the drift
-// bound. It does not survive a clock that stops or jumps backward, which
-// Go's monotonic clock does not do.
+// It does not assume the replicas run the same ElectionRTT and tick
+// interval: each ack carries the window its sender promises, and one
+// shorter than this leader's lease span backs no lease (ackBacksLease). It
+// assumes that clock rates differ by less than the drift bound. It does not
+// survive a clock that stops or jumps backward, which Go's monotonic clock
+// does not do.
 func (r *raft) hasValidLease() bool {
 	if !r.leaseRead || r.state != leader || r.remoteLastAck == nil || r.leaseDuration <= 0 {
 		return false
@@ -4653,13 +4984,27 @@ func (r *raft) armVoteHoldDown(owed uint64) {
 // and hard state is persisted before any ordered message — a HeartbeatResp
 // among them — leaves this replica (the engine's SaveState-then-send order),
 // so the promise is durable before the first ack that makes it.
+//
+// On a LeaseRead shard, once the tick interval is known, the hold-down also
+// lasts at least one election span whatever the role. An observer promises
+// nothing (voteWindow is 0, so nothing is recorded as owed for it), yet it
+// answers RequestVote, and without the floor its hold-down would have length
+// 0, which voteHeldDown reads as not yet known: a replica that was promoted
+// in a configuration it has not yet learned would withhold its vote forever.
+// While the tick interval is unknown electionSpan is 0 and the hold-down
+// keeps holding, except when a window recorded before the restart is owed:
+// its length is known, and the hold-down sized here lasts that window.
 func (r *raft) sizeVoteHoldDown() {
 	promise := r.voteWindow()
 	if promise > r.voteWindowOwed {
 		r.voteWindowOwed = promise
 	}
 	if r.voteHoldArmed && !r.voteHoldOver {
-		r.voteHoldDuration = time.Duration(min(r.voteWindowOwed, uint64(math.MaxInt64)))
+		hold := r.voteWindowOwed
+		if r.leaseRead && r.electionSpan > 0 {
+			hold = max(hold, uint64(r.electionSpan))
+		}
+		r.voteHoldDuration = time.Duration(min(hold, uint64(math.MaxInt64)))
 	}
 }
 
@@ -4732,8 +5077,9 @@ func (r *raft) transferReleasesPromise(msg proto.Message) bool {
 //
 // It is 0 — no promise — without LeaseRead, so a shard that does not use
 // lease reads never records a window, reads no clock per heartbeat and never
-// holds its votes down; on an observer, whose ack no lease quorum counts and
-// who has no vote to withhold; and until the tick interval is known.
+// holds its votes down; on an observer, whose ack no lease quorum counts (its own
+// post-restart hold-down still lasts one election span, see
+// sizeVoteHoldDown); and until the tick interval is known.
 func (r *raft) voteWindow() uint64 {
 	if !r.leaseRead || r.isObserver || r.electionSpan <= 0 {
 		return 0
@@ -4755,21 +5101,53 @@ func (r *raft) ackBacksLease(msg proto.Message) bool {
 		time.Duration(msg.LogTerm) >= r.leaseSpan
 }
 
-// voteHeldDown reports whether a recently restarted replica must still withhold every vote, its own included, because a leader may count a pre-restart ack toward a lease; latched once elapsed.
+// voteHeldDown reports whether a recently restarted replica must still
+// withhold every vote, its own included, because a leader may count a
+// pre-restart ack toward a lease; latched once elapsed.
+//
+// Once the hold-down has elapsed, every promise an earlier incarnation made
+// has been outlived, and the owed window is lowered to the longest promise
+// this incarnation may still have running (lowerVoteWindowOwed): never below
+// one election span while a promise runs, since a voter demoted to observer
+// during its own hold-down promises nothing any more, yet the leader it acked
+// still counts that ack, and a restart must keep honouring it.
 func (r *raft) voteHeldDown() bool {
-	if !r.voteHoldArmed || r.voteHoldOver {
+	if !r.voteHoldArmed {
+		return false
+	}
+	if r.voteHoldOver {
+		r.lowerVoteWindowOwed()
 		return false
 	}
 	if r.voteHoldDuration > 0 && r.now().Sub(r.voteHoldStart) >= r.voteHoldDuration {
 		r.voteHoldOver = true
-		// Every promise an earlier incarnation made has now been outlived, so
-		// only this incarnation's own is still owed. Lowering the record is
-		// what lets a later restart into a configuration that promises less
-		// stop paying for a promise nobody holds any more.
-		r.voteWindowOwed = r.voteWindow()
+		r.lowerVoteWindowOwed()
 		return false
 	}
 	return true
+}
+
+// lowerVoteWindowOwed lowers the owed window to the longest promise that may
+// still run: the current promise (voteWindow) and, while a promise this
+// incarnation made still runs (votePromised), one electionSpan, which is how
+// long every promise of this incarnation lasts. So a follower whose live
+// leader renews its promise on every heartbeat still lowers a longer record
+// left by an earlier incarnation, and a voter demoted to observer keeps the
+// record of the promise it made until that promise has run out. Lowering the
+// record is what lets a later restart into a configuration that promises less
+// stop paying for a promise nobody holds any more. It reads the clock only
+// while the record is above the current promise.
+func (r *raft) lowerVoteWindowOwed() {
+	w := r.voteWindow()
+	if r.voteWindowOwed <= w {
+		return
+	}
+	if span := uint64(r.electionSpan); r.electionSpan > 0 && span > w && r.votePromised() {
+		w = span
+	}
+	if r.voteWindowOwed > w {
+		r.voteWindowOwed = w
+	}
 }
 
 // nextLeaseRound returns the heartbeat round a broadcast about to be sent
@@ -4947,6 +5325,11 @@ func (r *raft) handleFollowerReadIndex(msg proto.Message) error {
 	if r.roleMismatch {
 		return ErrWitnessRoleMismatch
 	}
+	// Client activity, recorded before the refusals below: a read waits on
+	// a leader, so a quiesced replica wakes and its election timer runs at
+	// normal speed, whether it forwards the read or has no leader to send
+	// it to.
+	r.recordActivity()
 	if r.leaderID == noLeader {
 		return &NotLeaderError{LeaderID: 0}
 	}
@@ -5308,9 +5691,10 @@ func (r *raft) handleTimeoutNow(msg proto.Message) error {
 	// is repeated here rather than left to the shared campaign() call below —
 	// the same reason every gate above it is repeated.
 	//
-	// Refusing costs only liveness, and only for this round: the leader retries
-	// the transfer on its transfer timeout, and the ordinary election timeout
-	// campaigns normally once the log becomes readable again.
+	// Refusing costs only liveness, and only for this round: the leader
+	// abandons the transfer when its transfer timeout (one election timeout)
+	// lapses and resumes serving, and the ordinary election timeout campaigns
+	// normally once the log becomes readable again.
 	if _, ok := r.log.lastTerm(); !ok {
 		slog.Warn("ignoring TimeoutNow: local last log term unreadable",
 			"shard", r.shardID,
@@ -5437,15 +5821,23 @@ func (r *raft) drainMessages() []proto.Message {
 // inside processCommitPendingInbox, so reusing freeMsgBuf there would let one
 // worker overwrite the batch the other is still sending. Operating on the
 // caller's already-swapped drainMessages() slice keeps each worker on its own
-// storage while applying the identical proto.IsFreeOrder rule.
+// storage while applying the identical rule (releasable).
+//
+// holdOrdered withholds every ordered message; holdReplicate withholds every
+// Replicate, which is how a Replicate of a term not yet on stable storage
+// waits for the cycle that saves it. With both false nothing is withheld.
 //
 // The in-place compaction is safe because the write index never runs ahead of
 // the read index, and r.msgs is the OTHER half of the drainMessages double
 // buffer, so appending to it cannot alias msgs.
-func (r *raft) withholdOrderedMessages(msgs []proto.Message) []proto.Message {
+func (r *raft) withholdOrderedMessages(msgs []proto.Message, holdOrdered, holdReplicate bool) []proto.Message {
 	n := 0
 	for i := range msgs {
-		if proto.IsFreeOrder(&msgs[i]) {
+		keep := !holdOrdered || releasable(&msgs[i], !holdReplicate)
+		if msgs[i].Type == proto.Replicate {
+			keep = !holdReplicate
+		}
+		if keep {
 			msgs[n] = msgs[i]
 			n++
 		} else {
@@ -5476,6 +5868,28 @@ func (r *raft) requeueMessages(msgs []proto.Message) {
 
 // drainFreeOrderMessages extracts free-order messages, plus HeartbeatResp when heartbeatRespFree and not held, leaving ordered messages for the next GetUpdate.
 func (r *raft) drainFreeOrderMessages(heartbeatRespFree bool) []proto.Message {
+	return r.drainReleasable(heartbeatRespFree, true)
+}
+
+// releasable is the free-order rule this package applies on every drain and
+// split: IsFreeOrder, except that a Replicate is ordered while
+// replicateFree is false, that is while the term or vote it is sent under is
+// not yet on stable storage (Peer.termDurable). The reason is Log Matching: a
+// leader that forgets its term in a crash can win the same term again and
+// hand out a different entry at the same index and term. Raft Figure 2 asks
+// only that currentTerm and votedFor be saved before a server responds to
+// RPCs.
+func releasable(m *proto.Message, replicateFree bool) bool {
+	if m.Type == proto.Replicate {
+		return replicateFree
+	}
+	return IsFreeOrder(m)
+}
+
+// drainReleasable is drainFreeOrderMessages with the Replicate rule of
+// releasable: while replicateFree is false every Replicate stays in r.msgs,
+// in order, for the cycle that saves the term.
+func (r *raft) drainReleasable(heartbeatRespFree, replicateFree bool) []proto.Message {
 	if len(r.msgs) == 0 {
 		return nil
 	}
@@ -5483,7 +5897,7 @@ func (r *raft) drainFreeOrderMessages(heartbeatRespFree bool) []proto.Message {
 	r.freeMsgBuf = r.freeMsgBuf[:0]
 	n := 0
 	for i := range r.msgs {
-		if proto.IsFreeOrder(&r.msgs[i]) ||
+		if releasable(&r.msgs[i], replicateFree) ||
 			(heartbeatRespFree && i >= held && r.msgs[i].Type == proto.HeartbeatResp) {
 			r.freeMsgBuf = append(r.freeMsgBuf, r.msgs[i])
 		} else {
@@ -5501,8 +5915,6 @@ func (r *raft) drainFreeOrderMessages(heartbeatRespFree bool) []proto.Message {
 	return r.freeMsgBuf
 }
 
-// getRemote returns the remote tracker for a peer. Checks remotes first,
-// then observers, then witnesses. Returns nil if not found.
 // membershipKnown reports whether this replica knows a configuration at all.
 //
 // It cannot be answered from the remotes/observers/witnesses maps alone: those
@@ -5527,6 +5939,8 @@ func (r *raft) isKnownMember(id uint64) bool {
 	return id == r.replicaID || r.getRemote(id) != nil
 }
 
+// getRemote returns the remote tracker for a peer. Checks remotes first,
+// then observers, then witnesses. Returns nil if not found.
 func (r *raft) getRemote(id uint64) *remote {
 	if rm, ok := r.remotes[id]; ok {
 		return rm

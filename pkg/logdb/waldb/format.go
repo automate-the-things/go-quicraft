@@ -109,11 +109,13 @@ func acceptsWALFormatVersion(v uint32) bool {
 }
 
 // ErrWALFormatMalformed is returned when the WAL format marker exists but
-// cannot be parsed: wrong length, wrong magic, or an unknown version. It fails
+// cannot be parsed: wrong length, wrong magic, or an invalid recorded block
+// size. A well-formed marker from an unknown version returns
+// *WALFormatVersionError (ErrWALFormatUnsupportedVersion) instead. It fails
 // the open rather than being ignored — a marker we cannot read is a geometry we
 // cannot verify, and proceeding would be exactly the unchecked assumption the
 // marker exists to remove.
-var ErrWALFormatMalformed = errors.New("waldb: WAL format marker is malformed or from an unknown version")
+var ErrWALFormatMalformed = errors.New("waldb: WAL format marker is malformed")
 
 // ErrWALFormatUnsupportedVersion is returned when the marker parses cleanly but
 // records a format version this build cannot read. It is deliberately distinct
@@ -127,13 +129,15 @@ var ErrWALFormatMalformed = errors.New("waldb: WAL format marker is malformed or
 // re-sync from its peers, or restore from an exported snapshot.
 var ErrWALFormatUnsupportedVersion = errors.New("waldb: WAL directory was written in an on-disk format this build cannot read; wipe the data directory and re-sync this node")
 
-// ErrWALFormatMissing is returned when a WAL directory holds segments but no
-// format marker.
+// ErrWALFormatMissing is returned when a WAL directory holds segments but its
+// format marker is absent or all zero. The directory either predates the
+// marker or lost it.
 //
 // Every directory this build creates is marked before its first segment exists,
-// so an unmarked but populated directory was written by a build that predates
-// the marker — which is also a build that predates the durability sequence in
-// the chunk header. Its segments cannot be parsed by this one. Opening anyway
+// so an unmarked but populated directory either lost its marker or was written
+// by a build that predates the marker — which is also a build that predates the
+// durability sequence in the chunk header. This build cannot tell the two
+// apart, and it cannot parse the segments of the older build. Opening anyway
 // would fail every CRC from the first chunk, produce an empty clean prefix, and
 // let the torn-tail repair truncate the entire log to zero: data destruction
 // reported as a successful recovery.

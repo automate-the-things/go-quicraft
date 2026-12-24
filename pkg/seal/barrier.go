@@ -22,8 +22,10 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"runtime"
 	"slices"
 	"sync"
@@ -380,8 +382,9 @@ type Barrier struct {
 // is an operator who can see that mprotect or munmap is being denied, or that
 // RLIMIT_MEMLOCK is being held, and that a sweep at shutdown is owed.
 //
-// Detected canary corruption still panics inside Destroy; that is go-enclave's
-// one deliberate panic and is not caught here.
+// Detected canary corruption is returned by Destroy as an error, not a panic
+// (go-enclave's Destroy never panics), and is logged here like any other
+// refused release.
 func releaseEnclave(e enclave.ByteAccess, what string) {
 	if e == nil {
 		return
@@ -654,7 +657,6 @@ func (b *Barrier) initializeWithRootKey(ctx context.Context, strategy SealingStr
 	// before the MAC below covers it, so the very first persisted state already
 	// carries a generation and the next loader has something to increment.
 	sealed.LoadGeneration = firstLoadGeneration
-	b.loadGeneration = firstLoadGeneration
 	// Record the DEK-derivation layout so a future version can still derive
 	// this deployment's keys after the layout changes again.
 	sealed.HKDFVersion = b.hkdfVersion
@@ -690,14 +692,10 @@ func (b *Barrier) initializeWithRootKey(ctx context.Context, strategy SealingStr
 	if err := b.checkContextAADPolicy(binding); err != nil {
 		return err
 	}
-	b.binding = binding
-	b.strategyID = strategy.ID()
-	b.strategyHardwareBacked = strategy.HardwareBacked()
-	// Derived from the binding, not from the strategy ID alone: a strategy that
-	// names itself "none" but supplies no encryptor takes the real epoch-AEAD
-	// path, and reporting it as plaintext would be a lie in the direction that
-	// hides an actual capability.
-	b.plaintextMode = binding == ContextBindingPlaintext
+	// Nothing below until a commit section assigns barrier state: a failure
+	// on the way leaves the barrier exactly as it was, uninitialized, with no
+	// claimed load generation and an unresolved binding, so Initialize can be
+	// retried or a stored sealed key loaded instead.
 
 	if hwEnc != nil {
 		// Hardware mode: skip DEK derivation, use hardware encryptor.
@@ -727,6 +725,8 @@ func (b *Barrier) initializeWithRootKey(ctx context.Context, strategy SealingStr
 		b.epoch = initialEpoch
 		b.knownEpochs[initialEpoch] = struct{}{}
 		b.sealed = sealed
+		b.loadGeneration = firstLoadGeneration
+		b.commitInitialBinding(strategy, binding)
 		b.state = barrierUnsealed
 		b.setUnsealed(true)
 		b.firstBoot = true
@@ -769,6 +769,8 @@ func (b *Barrier) initializeWithRootKey(ctx context.Context, strategy SealingStr
 	b.ciphers[initialEpoch] = aead
 	b.knownEpochs[initialEpoch] = struct{}{}
 	b.sealed = sealed
+	b.loadGeneration = firstLoadGeneration
+	b.commitInitialBinding(strategy, binding)
 	b.state = barrierUnsealed
 	b.setUnsealed(true)
 	// This process created the epoch, so its counter starts at a known zero and
@@ -780,6 +782,21 @@ func (b *Barrier) initializeWithRootKey(ctx context.Context, strategy SealingStr
 
 	slog.Info("barrier initialized", "epoch", initialEpoch, "algorithm", b.config.Algorithm.String())
 	return nil
+}
+
+// commitInitialBinding records the strategy and context-binding fields of a
+// successful Initialize. It is called only from initializeWithRootKey's commit
+// sections, after every step that can fail, so a failed Initialize changes none
+// of them.
+func (b *Barrier) commitInitialBinding(strategy SealingStrategy, binding ContextBinding) {
+	b.binding = binding
+	b.strategyID = strategy.ID()
+	b.strategyHardwareBacked = strategy.HardwareBacked()
+	// Derived from the binding, not from the strategy ID alone: a strategy that
+	// names itself "none" but supplies no encryptor takes the real epoch-AEAD
+	// path, and reporting it as plaintext would be a lie in the direction that
+	// hides an actual capability.
+	b.plaintextMode = binding == ContextBindingPlaintext
 }
 
 // unsealPreconditionLocked reports why this barrier may not attempt an unseal
@@ -2240,6 +2257,12 @@ func (b *Barrier) decryptLocked(dst, ciphertext []byte, aead cipher.AEAD, alg Sy
 // a blob SetSealedRootKey refuses to load. Call PurgeEpochsBefore with the
 // minimum live epoch to make room.
 //
+// At the largest epoch (math.MaxUint64) Rotate fails closed with an error
+// wrapping ErrInvalidSealedEpoch, changing nothing: there is no next epoch,
+// and no purge can make one. This check runs before the known-epoch check, so
+// a barrier at both limits reports ErrInvalidSealedEpoch, and before the root
+// key is opened, so it is reported even when ctx has already ended.
+//
 // Ordering — derive, persist, commit, then fail-safe tracker reset:
 //
 //  1. Derive the new DEK and AEAD cipher. On a derivation error nothing has
@@ -2323,6 +2346,15 @@ func (b *Barrier) rotateLocked(ctx context.Context) (uint64, error) {
 	if persist == nil {
 		return 0, ErrNoStatePersister
 	}
+	// The maximum epoch has no successor: the next one would be 0, which no
+	// blob may name. Refuse before deriving or persisting anything. This check
+	// comes before the epoch-set limit below: a barrier at the maximum epoch
+	// that also holds MaxKnownEpochs epochs must report the error no purge can
+	// clear, not ErrKnownEpochsExhausted, which a caller repairs by purging.
+	if b.epoch == math.MaxUint64 {
+		return 0, fmt.Errorf("quicraft/seal: cannot rotate past epoch %d: %w", b.epoch, ErrInvalidSealedEpoch)
+	}
+
 	// One more epoch would persist a blob SetSealedRootKey refuses to load
 	// (ErrTooManyKnownEpochs), leaving a node that cannot start. Refuse
 	// before deriving or persisting anything.
@@ -2990,7 +3022,8 @@ func sealedStateMACAt(version byte, rootKey []byte, deploymentID uint64, s *Seal
 // A blob with NO tag is a blob written before the barrier authenticated its own
 // metadata. Accepting it would make the whole mechanism
 // optional at the attacker's discretion — strip the field, keep the forgery —
-// so it is refused, and the remedy is to wipe and reseal.
+// so it is refused. The remedy is to restore the genuine sealed state; wipe and
+// reseal only a blob in a format this build does not read.
 func (b *Barrier) verifySealedStateMAC(rootKey []byte) error {
 	if b.sealed == nil {
 		return ErrNilSealedData
@@ -2999,7 +3032,7 @@ func (b *Barrier) verifySealedStateMAC(rootKey []byte) error {
 		slog.Error("quicraft/seal: unseal refused; sealed root key carries no metadata MAC",
 			"epoch", b.sealed.Epoch,
 			"deployment_id", b.config.DeploymentID,
-			"remedy", "wipe and reseal",
+			"remedy", "restore the genuine sealed state; wipe and reseal only a blob in a format this build does not read",
 		)
 		return ErrSealedStateUnauthenticated
 	}

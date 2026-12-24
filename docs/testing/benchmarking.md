@@ -2,7 +2,7 @@
 
 > **Status: REFERENCE** · Scope: `make bench-compare` / `make bench-baseline`,
 > `scripts/bench-compare.sh`, and the `make perf-*` comparison harness ·
-> Last verified: 2026-10-02
+> Last verified: 2026-12-23
 
 Changes to the hot path (append, replicate, apply) are benchmarked before they
 merge. This page describes the harness that makes that check meaningful, and why
@@ -20,11 +20,8 @@ BenchmarkInMemoryMerge-24    5507 ns/op
 ```
 
 Any regression smaller than that 5x spread is invisible, and the noise invents
-regressions that do not exist. A naive block-versus-block comparison of two
-revisions once reported a 2x regression on `BenchmarkInMemoryMerge` and
-`BenchmarkRaftLogAppend`. Re-run with the interleaved method below, the same
-revisions differed by -0.2% and -0.4%: the blocks had simply run under
-different machine conditions.
+regressions that do not exist. Running all of one revision and then all of the
+other has the same fault: the two blocks run under different machine conditions.
 
 ## The method
 
@@ -184,8 +181,11 @@ the ±2–3% a clock-pinned machine gives.
 ## Running in CI
 
 The harness runs unattended: no prompts, no TTY, and with `PERF_HOST` unset no
-ssh. Output and the baseline worktree live under `build/` and are removed on
-every exit path. No workflow in `.github/workflows/` runs `bench-compare` today.
+ssh. Everything it writes is under `build/`; results stay in
+`build/bench-compare/`, and the baseline worktree and test binaries are removed
+on every exit path. No workflow in `.github/workflows/` runs `bench-compare`.
+The `bench` job of `batch.yml`, started by hand, runs the `./pkg/...`
+benchmarks five times on one revision; it compares nothing.
 A job that does needs:
 
 - `fetch-depth: 0` on checkout. The baseline is checked out into a git
@@ -209,9 +209,9 @@ The script exits non-zero instead of emitting plausible-looking numbers on:
   that would attach the wrong provenance to the result;
 - `BENCH_ITERS` given as a duration;
 - a package that fails to build at the baseline revision;
-- a `BENCH_FILTER` that matches no benchmarks. The check is on combined output,
-  so a filter that matches in one package and not another still passes; confirm
-  you got samples from every package you expected.
+- a `BENCH_FILTER` that matches no benchmark in the first package of
+  `BENCH_PKGS`. A later package without a match still passes, so confirm you got
+  samples from every package you expected.
 
 Cleanup always runs: the baseline worktree (unless `BENCH_KEEP_WORKTREE=1`),
 local binaries, and the remote temporary directory.
@@ -233,6 +233,11 @@ make perf-env      PERF_PROFILE=<profile>                     # capture this mac
 make perf-compare-all                                         # terminal report only, no profile
 make perf-compare SYSTEMS="quicraft etcd"
 ```
+
+`PERF_SYSTEMS` takes names separated by spaces, for every target:
+`PERF_SYSTEMS="quicraft dragonboat"`. `perf-generate` and `run-remote.sh` join
+them with commas for `--systems`, so `perf-all` and `perf-remote` take several
+systems too. Leave it unset for all of them.
 
 `PERF_PROFILE` has no default, because a throughput number without its machine
 cannot be interpreted. `make perf-remote` stages the tree on the target, runs

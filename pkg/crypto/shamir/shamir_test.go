@@ -221,8 +221,17 @@ func TestCombineBytes_ForgedLowThreshold(t *testing.T) {
 	secret := []byte("forged threshold test secret")
 	values := splitValues(t, secret, 4, 7)
 
+	// Two shares of a 4-of-7 split, combined under a forged threshold of 2,
+	// pass every structural check: CombineBytes cannot tell, so it returns a
+	// secret of the right length that is not the original.
 	got, err := CombineBytes(pick(values, 0, 1), 2)
-	if err == nil && bytes.Equal(got, secret) {
+	if err != nil {
+		t.Fatalf("CombineBytes with a forged threshold: %v, want nil (no self-verification)", err)
+	}
+	if len(got) != len(secret) {
+		t.Fatalf("CombineBytes returned %d bytes, want %d", len(got), len(secret))
+	}
+	if bytes.Equal(got, secret) {
 		t.Fatal("forged low-threshold combine unexpectedly reconstructed the original secret")
 	}
 }
@@ -341,13 +350,19 @@ func TestWipe(t *testing.T) {
 // TestVerifyShare_NilShare pins that a nil share reports a validation failure
 // rather than panicking, whether it is the share or one of the others.
 func TestVerifyShare_NilShare(t *testing.T) {
-	if err := VerifyShare(nil, nil); err == nil {
-		t.Fatal("VerifyShare(nil, nil) returned nil, want a validation error")
+	var ve *ValidationError
+	if err := VerifyShare(nil, nil); !errors.As(err, &ve) {
+		t.Fatalf("VerifyShare(nil, nil) = %v, want a *ValidationError", err)
 	}
 
 	valid := splitProtectedShares(t, []byte("root key material"), 2, 3)
-	if err := VerifyShare(valid[0], []*ProtectedShare{nil}); err == nil {
-		t.Fatal("VerifyShare with a nil other-share returned nil, want a validation error")
+	err := VerifyShare(valid[0], []*ProtectedShare{valid[1], nil})
+	if !errors.As(err, &ve) {
+		t.Fatalf("VerifyShare with a nil other-share = %v, want a *ValidationError", err)
+	}
+	if ve.Field != "share" || !strings.Contains(ve.Reason, "other share 1 ") {
+		t.Fatalf("VerifyShare with a nil other-share at position 1: Field=%q Reason=%q, want Field \"share\" and a reason naming position 1",
+			ve.Field, ve.Reason)
 	}
 }
 

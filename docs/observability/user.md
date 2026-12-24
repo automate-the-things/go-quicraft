@@ -1,7 +1,7 @@
 # Observability: usage
 
 > **Status: NORMATIVE** · Scope: go-quicraft metrics, logging and event
-> notifications · Last verified: 2026-10-13
+> notifications · Last verified: 2026-12-23
 > Conflicts with this document are defects. Fix them here first.
 
 Everything here is opt-in. A host with no collector and no listener runs fine
@@ -17,20 +17,32 @@ and logs to stderr at info level.
 
 ## Turn on metrics
 
+`cfg` is your `config.HostConfig`; building one is in
+[`../multi-group-host/user.md`](../multi-group-host/user.md).
+
 ```go
+import (
+    "log"
+    "net/http"
+
+    quicraft "github.com/jeremyhahn/go-quicraft/pkg"
+    "github.com/prometheus/client_golang/prometheus/promhttp"
+)
+
 c := quicraft.NewPrometheusMetricsCollector()
 host, err := quicraft.NewHost(cfg, quicraft.WithMetrics(c), quicraft.WithoutEncryption())
 
-// The library serves nothing. Expose the registry yourself:
+// The library serves nothing. Expose the registry on your own HTTP server:
 http.Handle("/metrics", promhttp.HandlerFor(c.Registry, promhttp.HandlerOpts{}))
+go func() { log.Fatal(http.ListenAndServe("127.0.0.1:2112", nil)) }()
 ```
 
 `ExampleNewPrometheusMetricsCollector` in
 [`pkg/example_metrics_test.go`](../../pkg/example_metrics_test.go) runs this
 setup and scrapes the registry.
 
-The registry is dedicated, not the Prometheus default, so two hosts in one
-process do not collide and your own metrics are untouched. (`WithoutEncryption`
+The registry is dedicated, not the Prometheus default, so your own metrics are
+untouched. Give each host in a process its own collector. (`WithoutEncryption`
 stands in for whichever at-rest encryption choice your deployment makes.)
 
 For a per-shard breakdown of latency, batch size and snapshot volume:
@@ -44,8 +56,9 @@ c := quicraft.NewPrometheusMetricsCollectorWithConfig(config.MetricsConfig{
 `ExampleNewPrometheusMetricsCollectorWithConfig` runs this and reads the mode
 back from `quicraft_metrics_per_shard_enabled`.
 
-Know what this costs. With it off, each active shard adds about 6 series; with
-it on, about 113. You lose no alerts by leaving it off: elections, dropped
+Know what this costs. With it off, each started shard adds 2 series; with it on,
+116. Either way, each distinct `reason` a drop or security counter records for
+the shard adds one more, at most 25. You lose no alerts by leaving it off: elections, dropped
 proposals, transport drops and security counters keep their `shard_id` label in
 both modes. The gauge `quicraft_metrics_per_shard_enabled` reports the active
 mode.
@@ -115,7 +128,7 @@ you want every line in one place.
 |---|---|
 | `quicraft_security_unauthorized_messages_dropped_total{reason="identity_mismatch"}` | The connection presented a different node identity from the one committed for that replica, so the sender does not hold its private key: a forged sender or a stale identity after key rotation. Never routine. |
 | `quicraft_security_unauthorized_messages_dropped_total{reason="removed_identity"}` | A removed node's identity claiming some other replica's ID. No accident produces this. |
-| `quicraft_raft_elections_total` rising steadily | Heartbeats delayed past the election timeout. Check [`../quic-transport/user.md`](../quic-transport/user.md) and [`../log-storage/user.md`](../log-storage/user.md) before concluding a node failed. |
+| `quicraft_raft_elections_total` rising steadily | Heartbeats delayed past the election timeout. The counter counts rounds of vote requests a replica sent: a pre-vote round and a vote round each count one, and a single-voter shard sends none. Check [`../quic-transport/user.md`](../quic-transport/user.md) and [`../log-storage/user.md`](../log-storage/user.md) before concluding a node failed. |
 | `quicraft_logdb_fsync_latency_seconds` p99 | Separates a slow disk from a slow pipeline. |
 | `quicraft_transport_messages_dropped_total{reason="queue_full"}` | A peer that cannot keep up. |
 | `quicraft_raft_proposals_dropped_total` | Back-pressure reaching clients. |
@@ -144,7 +157,8 @@ shard.
 cfg.EventListener = &config.EventListener{
     OnShardFailed: func(info config.ShardFailedInfo) {
         // Runs on the listener dispatcher, which holds no engine lock,
-        // so calling any Host API here is safe, including StopShard.
+        // so calling any Host API but Close is safe here, StopShard
+        // included. Close waits for the dispatcher, so for this handler.
         _ = host.StopShard(info.ShardID)
     },
 }
@@ -188,10 +202,9 @@ if you want a graph. For incident response, `host.ShardInfo`,
 **No metrics appear.** You passed nil to `WithMetrics`, or you are scraping the
 Prometheus default registry instead of `c.Registry`.
 
-**Registration panic at startup.** Two collectors registered on one registry.
-Each `NewPrometheusMetricsCollector` creates its own; don't merge them. The
-batch aggregator registers on the Prometheus default registry unless you pass
-`batch.WithRegistry`.
+**Batch metrics are missing from the scrape.** The batch aggregator registers on
+the Prometheus default registry unless you pass `batch.WithRegistry(c.Registry)`.
+Aggregators that share a registry share one set of batch metrics.
 
 **Cardinality blew up.** `PerShardMetrics` on with thousands of shards, or
 `EnablePerMessageMetrics` left on. Both are off by default for this reason.

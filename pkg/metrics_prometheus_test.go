@@ -15,7 +15,9 @@
 package quicraft
 
 import (
+	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -221,6 +223,48 @@ func TestNewPrometheusMetricsCollector(t *testing.T) {
 		if !found {
 			t.Errorf("expected metric family %q not found in registry", name)
 		}
+	}
+}
+
+// TestPrometheusMetrics_CommitAndApplyHelpDescribeObservedValue verifies,
+// in both the per-shard and the aggregated mode, that the gathered Help of
+// the commit and apply metrics describes what the engine observes: shard
+// updates per commit-worker save, hand-off to the end of the commit worker's
+// save to the log store, and time
+// in the state machine's apply calls.
+func TestPrometheusMetrics_CommitAndApplyHelpDescribeObservedValue(t *testing.T) {
+	want := map[string]string{
+		"quicraft_raft_commit_batch_size":      "Number of shard updates in one commit-worker save, one per shard with work; not a number of log entries.",
+		"quicraft_raft_commit_latency_seconds": "Time from the step worker's hand-off of a shard update to the end of the commit worker's save of its batch to the log store, retries included, on every replica; excludes proposal queueing and the quorum wait.",
+		"quicraft_raft_apply_latency_seconds":  "Time spent in the state machine's apply calls for one batch of committed entries; excludes the wait in the apply queue.",
+	}
+	for _, perShard := range []bool{true, false} {
+		t.Run(fmt.Sprintf("perShard=%v", perShard), func(t *testing.T) {
+			c := NewPrometheusMetricsCollectorWithConfig(config.MetricsConfig{PerShardMetrics: perShard})
+			c.ObserveCommitBatchSize(3)
+			c.ObserveCommitLatency(1, time.Millisecond)
+			c.ObserveApplyLatency(1, time.Millisecond)
+			families, err := c.Registry.Gather()
+			if err != nil {
+				t.Fatalf("Gather() failed: %v", err)
+			}
+			seen := 0
+			for _, mf := range families {
+				help, ok := want[mf.GetName()]
+				if !ok {
+					continue
+				}
+				seen++
+				// The aggregated mode appends a sentence naming the
+				// PerShardMetrics option; the description itself leads.
+				if got := mf.GetHelp(); got != help && (perShard || !strings.HasPrefix(got, help+" ")) {
+					t.Errorf("%s Help = %q, want %q", mf.GetName(), got, help)
+				}
+			}
+			if seen != len(want) {
+				t.Fatalf("gathered %d of the %d commit/apply families", seen, len(want))
+			}
+		})
 	}
 }
 
@@ -1196,6 +1240,84 @@ func shardSeriesExists(t *testing.T, reg *prometheus.Registry, name, shardID str
 	return false
 }
 
+// touchEveryShardFamily drives every per-shard sample of the collector once
+// for shardID, so a gather shows every family that can carry its shard_id.
+func touchEveryShardFamily(c *PrometheusMetricsCollector, shardID uint64) {
+	c.ObserveProposalLatency(shardID, time.Millisecond)
+	c.ObserveCommitLatency(shardID, time.Millisecond)
+	c.ObserveApplyLatency(shardID, time.Millisecond)
+	c.ObserveReadIndexLatency(shardID, time.Millisecond)
+	c.IncProposalDropped(shardID)
+	c.ObserveProposalBatchSize(shardID, 4)
+	c.IncElection(shardID)
+	c.IncSnapshot(shardID)
+	c.IncPiggybackCommit(shardID)
+	c.IncMessagesSent(shardID, 2, 1)
+	c.IncMessagesReceived(shardID, 2, 1)
+	c.IncSnapshotsSent(shardID, 1024, time.Millisecond)
+	c.IncSnapshotsReceived(shardID, 1024, time.Millisecond)
+	c.IncSnapshotsRejected(shardID, "malformed")
+	c.IncMessagesDropped(shardID, 2, "queue_full")
+	c.IncUnauthorizedMessageDropped(shardID, 2, "not_member")
+	c.IncUnauthorizedSnapshotDropped(shardID, 2)
+}
+
+// shardFamilies gathers reg and returns the names of the families with at
+// least one series labelled shard_id=shardID.
+func shardFamilies(t *testing.T, reg *prometheus.Registry, shardID string) []string {
+	t.Helper()
+	families, err := reg.Gather()
+	if err != nil {
+		t.Fatalf("Gather: %v", err)
+	}
+	var names []string
+	for _, mf := range families {
+	series:
+		for _, m := range mf.GetMetric() {
+			for _, l := range m.GetLabel() {
+				if l.GetName() == "shard_id" && l.GetValue() == shardID {
+					names = append(names, mf.GetName())
+					break series
+				}
+			}
+		}
+	}
+	return names
+}
+
+// TestPrometheus_UnregisterShard_RemovesEveryShardSeries: UnregisterShard
+// removes every series carrying the shard's shard_id, the security counters
+// and the per-message counters included, and a late sample for the
+// unregistered shard does not create one again. The families are found by
+// gathering, so a family added later is covered without editing a list.
+func TestPrometheus_UnregisterShard_RemovesEveryShardSeries(t *testing.T) {
+	for _, perShard := range []bool{false, true} {
+		t.Run(fmt.Sprintf("PerShardMetrics=%v", perShard), func(t *testing.T) {
+			c := NewPrometheusMetricsCollectorWithConfig(config.MetricsConfig{PerShardMetrics: perShard})
+			c.EnablePerMessageMetrics = true
+			const shard = uint64(77)
+			const sid = "77"
+
+			c.RegisterShard(shard)
+			touchEveryShardFamily(c, shard)
+			before := shardFamilies(t, c.Registry, sid)
+			if len(before) == 0 {
+				t.Fatal("no gathered family carries the shard's shard_id before UnregisterShard")
+			}
+
+			c.UnregisterShard(shard)
+			if got := shardFamilies(t, c.Registry, sid); len(got) != 0 {
+				t.Fatalf("after UnregisterShard these families still carry shard_id=%s: %v (before: %v)", sid, got, before)
+			}
+
+			touchEveryShardFamily(c, shard)
+			if got := shardFamilies(t, c.Registry, sid); len(got) != 0 {
+				t.Fatalf("late samples re-created shard_id=%s series in: %v", sid, got)
+			}
+		})
+	}
+}
+
 // TestPrometheus_UnauthorizedMessageMetric_BoundedCardinality is a
 // regression test: the security drop counter must not key on the attacker
 // controlled "from" replica id, or it accumulates unbounded child series.
@@ -1266,6 +1388,91 @@ func TestPrometheus_UnregisterShard_DeletesSeries(t *testing.T) {
 	c.UnregisterShard(shard)
 	if shardSeriesExists(t, c.Registry, name, "42") {
 		t.Fatal("per-shard series must be deleted after UnregisterShard (cardinality leak)")
+	}
+}
+
+// TestPrometheus_UnregisterShard_OverlappingFallbackSampleStaysDeleted holds a
+// fallback sample between its tombstone check and its series lookup while
+// UnregisterShard runs. The teardown must wait for the lookup and then delete
+// what it created; if the check and the lookup were two steps, the teardown
+// would finish first and the sample would re-create the deleted series.
+func TestPrometheus_UnregisterShard_OverlappingFallbackSampleStaysDeleted(t *testing.T) {
+	c := newPerShardTestCollector()
+	const shard = uint64(43)
+	const name = "quicraft_raft_elections_total"
+
+	checked := make(chan struct{})
+	release := make(chan struct{})
+	c.afterFallbackCheck = func() {
+		close(checked)
+		<-release
+	}
+
+	sampled := make(chan struct{})
+	go func() {
+		defer close(sampled)
+		c.IncElection(shard)
+	}()
+	<-checked
+	c.afterFallbackCheck = nil
+
+	unregistered := make(chan struct{})
+	go func() {
+		defer close(unregistered)
+		c.UnregisterShard(shard)
+	}()
+	select {
+	case <-unregistered:
+		// The teardown did not wait for the lookup in flight. Let the
+		// sample finish; the assertion below reports the re-created series.
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	<-sampled
+	<-unregistered
+
+	if shardSeriesExists(t, c.Registry, name, "43") {
+		t.Fatal("a fallback sample overlapping UnregisterShard re-created the deleted series")
+	}
+	c.IncElection(shard)
+	if shardSeriesExists(t, c.Registry, name, "43") {
+		t.Fatal("a sample after UnregisterShard re-created the deleted series")
+	}
+}
+
+// TestPrometheus_RegisteredShardPathTakesNoLockAndDoesNotAllocate shows the
+// pre-bound path is untouched by the teardown lock: it records while the
+// lock is held for writing, and it allocates nothing.
+func TestPrometheus_RegisteredShardPathTakesNoLockAndDoesNotAllocate(t *testing.T) {
+	c := newPerShardTestCollector()
+	const shard = uint64(44)
+	c.RegisterShard(shard)
+	c.EnablePerMessageMetrics = false
+
+	record := func() {
+		c.ObserveProposalLatency(shard, time.Millisecond)
+		c.IncElection(shard)
+		c.IncSnapshot(shard)
+		c.IncSnapshotsSent(shard, 10, time.Millisecond)
+		c.IncMessagesSent(shard, 2, 3)
+	}
+
+	c.teardownMu.Lock()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		record()
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		c.teardownMu.Unlock()
+		t.Fatal("the pre-bound path blocked on the teardown lock")
+	}
+	c.teardownMu.Unlock()
+
+	if allocs := testing.AllocsPerRun(100, record); allocs != 0 {
+		t.Fatalf("pre-bound path allocates %v times per run, want 0", allocs)
 	}
 }
 

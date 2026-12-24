@@ -80,7 +80,13 @@ const (
 	snapshotRejectMalformed snapshotRejectReason = "malformed"
 
 	// snapshotRejectIO covers stream read failures during the header or
-	// chunk stages.
+	// chunk stages (a read cut short by a stop counts as shutdown), a
+	// transfer that ended before every declared chunk arrived, and a
+	// complete transfer whose snapshot handler returned an error: a refused
+	// chunk set, a refusal (paused or stopped shard, sender not a member,
+	// identity mismatch, superseded install), a failure to store the
+	// snapshot, or a recovery that could not be queued after the snapshot was
+	// recorded.
 	snapshotRejectIO snapshotRejectReason = "io_error"
 
 	// snapshotRejectPolicy covers transfers refused by a security policy
@@ -351,6 +357,13 @@ type Config struct {
 	// not trigger a flush or cap a batch, and a batch that encodes larger
 	// gets a buffer of the size it needs. Default: 64 KB.
 	SendBatchMaxSize int
+
+	// MaxSendQueueBytes bounds the bytes of the data messages one peer's send
+	// queue holds. A message that would pass it is dropped with reason
+	// queue_full and Raft resends it; a queue holding nothing always takes
+	// one message, however large. Heartbeats are not counted. 0 or
+	// math.MaxUint64 means no limit, and nothing is counted.
+	MaxSendQueueBytes uint64
 
 	// MaxDecompressedSize is the maximum allowed decompressed payload size.
 	// Prevents decompression bombs. It must equal MaxFrameSize; zero selects
