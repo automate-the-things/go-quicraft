@@ -15,6 +15,7 @@
 package quicraft
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -28,6 +29,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jeremyhahn/go-quicraft/pkg/config"
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb/waldb"
 	"github.com/jeremyhahn/go-quicraft/pkg/sm"
@@ -285,6 +287,172 @@ func TestRepairCompacted_DamageBelowTheSnapshotRecordRefusesTheStart(t *testing.
 	}
 	requireRepairCompactedRefused(t, h)
 	requireRepairCompactedRefused(t, h)
+}
+
+// repairCompactedExport exports the shard's latest snapshot.
+func repairCompactedExport(t *testing.T, h *Host) []byte {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var buf bytes.Buffer
+	if err := h.ExportSnapshot(ctx, repairCompactedShard, &buf); err != nil {
+		t.Fatalf("ExportSnapshot: %v", err)
+	}
+	return buf.Bytes()
+}
+
+// repairCompactedRemoveSnapshotsAbove removes every snapshot directory under
+// root whose index is above keep, and fails unless it removed one.
+func repairCompactedRemoveSnapshotsAbove(t *testing.T, root string, keep uint64) {
+	t.Helper()
+	var doomed []string
+	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		var idx uint64
+		if !d.IsDir() {
+			return nil
+		}
+		if _, scanErr := fmt.Sscanf(d.Name(), "snapshot-%d", &idx); scanErr != nil || idx <= keep {
+			return nil
+		}
+		doomed = append(doomed, p)
+		return filepath.SkipDir
+	})
+	if err != nil {
+		t.Fatalf("walk %s: %v", root, err)
+	}
+	if len(doomed) == 0 {
+		t.Fatalf("no snapshot directory above index %d under %s", keep, root)
+	}
+	for _, p := range doomed {
+		if err := os.RemoveAll(p); err != nil {
+			t.Fatalf("remove %s: %v", p, err)
+		}
+	}
+}
+
+// repairCompactedOlderRecord writes, saves snapshot S1, writes, takes the
+// mark, saves snapshot S2, and cuts the WAL from the mark: the S2 record is
+// lost, the S1 record survives and the durable floor stays at S2. With mid,
+// a snapshot between the mark and S2 is saved and exported too, and returned
+// as aMid: its index is above the S1 record and below the floor. It returns
+// S1 and the export of S2, and checks the state the cut left: the S1 record and an
+// empty entry range.
+func repairCompactedOlderRecord(t *testing.T, cfg config.HostConfig, mid bool) (s1 uint64, aMid, a2 []byte) {
+	t.Helper()
+	open := func() (*Host, *importCrashLogDB, func()) { return openImportTermWALHost(t, cfg) }
+
+	h, _, closeHost := repairCompactedRun(t, open)
+	repairCompactedWrite(t, h, 0, 20)
+	closeHost()
+
+	h, db, closeHost := repairCompactedRun(t, open)
+	s1 = repairCompactedSnapshot(t, h, db)
+	repairCompactedWrite(t, h, 20, 25)
+	seg, mark := repairCompactedMark(t, cfg.WALDir)
+	if mid {
+		sMid := repairCompactedSnapshot(t, h, db)
+		aMid = repairCompactedExport(t, h)
+		if sMid <= s1 {
+			t.Fatalf("the middle snapshot at %d is not above S1 at %d: the test would prove nothing", sMid, s1)
+		}
+	}
+	repairCompactedWrite(t, h, 25, 30)
+	s2 := repairCompactedSnapshot(t, h, db)
+	a2 = repairCompactedExport(t, h)
+	closeHost()
+	if s2 <= s1 {
+		t.Fatalf("snapshot S2 at %d is not above S1 at %d: the test would prove nothing", s2, s1)
+	}
+
+	repairCompactedDamage(t, cfg.WALDir, seg, mark)
+
+	wal, err := waldb.Open(cfg.WALDir)
+	if err != nil {
+		t.Fatalf("waldb.Open after the repair: %v", err)
+	}
+	defer func() { _ = wal.Close() }()
+	ss, err := wal.GetSnapshot(repairCompactedShard, 1)
+	if err != nil || ss.Index != s1 {
+		t.Fatalf("GetSnapshot after the repair = %+v, %v, want the S1 record at %d", ss, err, s1)
+	}
+	if first, n, err := wal.EntryRange(repairCompactedShard, 1); err != nil || n != 0 {
+		t.Fatalf("EntryRange after the repair = (%d, %d, %v), want an empty range", first, n, err)
+	}
+	return s1, aMid, a2
+}
+
+// TestRepairCompacted_DamageAboveAnOlderSnapshotRecordRefusesTheStart cuts
+// the WAL between two snapshots: the older record survives, below the floor
+// the newer one set, so the entries between the two are gone and nothing
+// covers them. The start fails, applies nothing, and fails the same way
+// again.
+func TestRepairCompacted_DamageAboveAnOlderSnapshotRecordRefusesTheStart(t *testing.T) {
+	cfg := testHostConfig(t)
+	repairCompactedOlderRecord(t, cfg, false)
+
+	h, _, _ := openImportTermWALHost(t, cfg)
+	requireRepairCompactedRefused(t, h)
+	requireRepairCompactedRefused(t, h)
+}
+
+// TestRepairCompacted_RecordBelowTheFloorRefusesTheStart stores a snapshot
+// record with a nonzero index below the durable compaction floor and no
+// entry: the start is refused before any state machine is created.
+func TestRepairCompacted_RecordBelowTheFloorRefusesTheStart(t *testing.T) {
+	cfg := testHostConfig(t)
+	wal, err := waldb.Open(cfg.WALDir)
+	if err != nil {
+		t.Fatalf("waldb.Open: %v", err)
+	}
+	if err := wal.SaveSnapshot(repairCompactedShard, 1, logdb.Snapshot{Index: 10, Term: 1}); err != nil {
+		t.Fatalf("SaveSnapshot: %v", err)
+	}
+	if err := wal.RemoveEntriesTo(repairCompactedShard, 1, 25); err != nil {
+		t.Fatalf("RemoveEntriesTo: %v", err)
+	}
+	if first, n, err := wal.EntryRange(repairCompactedShard, 1); err != nil || n != 0 {
+		t.Fatalf("EntryRange = (%d, %d, %v), want an empty range", first, n, err)
+	}
+	if err := wal.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	h, _, _ := openImportTermWALHost(t, cfg)
+	requireRepairCompactedRefused(t, h)
+}
+
+// TestRepairCompacted_ImportAtOrAboveTheFloorStarts restores a refused
+// replica from an exported snapshot. An import below the index the log is
+// compacted to is accepted, but leaves the floor above the record, so the
+// next start is refused again; an import at or above that index starts the
+// shard with every key the snapshot holds.
+func TestRepairCompacted_ImportAtOrAboveTheFloorStarts(t *testing.T) {
+	cfg := testHostConfig(t)
+	s1, aMid, a2 := repairCompactedOlderRecord(t, cfg, true)
+
+	h, _, _ := openImportTermWALHost(t, cfg)
+	requireRepairCompactedRefused(t, h)
+	// The snapshot directories the lost records named are still on disk,
+	// and an import refuses to overwrite a directory it did not create.
+	repairCompactedRemoveSnapshotsAbove(t, cfg.NodeHostDir, s1)
+
+	if err := h.ImportSnapshot(context.Background(), repairCompactedShard, bytes.NewReader(aMid)); err != nil {
+		t.Fatalf("ImportSnapshot of the snapshot below the floor: %v", err)
+	}
+	requireRepairCompactedRefused(t, h)
+
+	if err := h.ImportSnapshot(context.Background(), repairCompactedShard, bytes.NewReader(a2)); err != nil {
+		t.Fatalf("ImportSnapshot of the snapshot at the floor: %v", err)
+	}
+	var calls atomic.Int64
+	if err := repairCompactedStart(h, &calls); err != nil {
+		t.Fatalf("StartShard after the import at the floor: %v", err)
+	}
+	waitForLeader(t, h, repairCompactedShard)
+	requireRepairCompactedKeys(t, h, 30)
 }
 
 // TestRepairCompacted_DamageAboveTheSnapshotRecordStarts cuts the WAL above
