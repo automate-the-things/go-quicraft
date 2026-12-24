@@ -241,6 +241,31 @@ covers the removed address. Matching there is by **certificate**, not by remote
 address: a connection's remote address carries the peer's ephemeral source port,
 which never equals the Raft address a membership change names.
 
+`CloseMember(identity)` closes the connections of a member that **stays** a
+member, matched by the node identity each connection presented (`connPeer` for
+pooled outbounds, `peerNodeIdentity` for the rest), so two members on one host or
+on loopback are told apart exactly. Under `connMu` it takes every matching entry
+out of `conns` (with `connPeer` and `connEpoch`), `draining` (taking over the close
+obligation, so `closeAfterDrain` does not close it again) and `pending`; outside
+the lock it collects the matching `inboundConns`, closes everything once with
+`QUICErrMemberClosed` and the redacted reason, and evicts the pooled streams of
+the closed outbounds. It differs from `CloseTarget` on purpose: it is not
+deferred by a snapshot in flight (only a transfer on a closed connection is cut),
+it does not skip a peer that shares this node's host name, and it keeps the
+member's send queue, peer incarnation and remembered dial refusals.
+
+`pending` (connection to presented identity, guarded by `connMu`) makes a dial
+visible to that sweep from the moment its handshake and identity pin pass,
+before `verifyPeerOutbound` starts. `dialAndPool` pools the connection only if it
+is still pending, in the critical section that removes the entry; every other
+exit removes it. A dial whose connection the sweep took fails with a plain dial
+error (`errMemberClosed`), not a remembered refusal, so the next send dials at
+once. Inbound connections are already visible before their proof exchange:
+`publishInboundConn` runs before `verifyInboundPeer`. So every connection with
+the member that outlives the call had its proof judged by a `Verify` call that
+started after the call did; a caller that means to refuse the member changes what
+its hook answers first, then calls.
+
 ### Connection close codes
 
 `CloseWithError` codes are what a peer sees when this node drops a connection.
@@ -260,6 +285,7 @@ the code stays distinct per verdict because that is the protocol contract.
 | `0x8` | `QUICErrPeerRemoved` | A committed membership change removed this peer |
 | `0x9` | `QUICErrDialIdentity` | The peer did not present the identity bound to the destination: a fresh dial that failed the pin, or a pooled connection whose peer is no longer bound at the address (`replaceUnboundPeer`) |
 | `0xA` | `QUICErrPeerProof` | The peer-verification exchange refused the peer: no proof, a proof the hook refused, a late frame, or a connection that used 0-RTT (see [Peer verification](#peer-verification)) |
+| `0xB` | `QUICErrMemberClosed` | `CloseMember` closed this member's connections; it stays a member and its next connection runs the handshake and peer proof again |
 
 Stream-level codes: `QUICStreamErrReceiverGone` (`0x1`) means this receiver has
 abandoned the stream, `QUICStreamErrShutdown` (`0x2`) cancels a snapshot write
