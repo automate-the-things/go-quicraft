@@ -391,11 +391,14 @@ func swallowsFailure(run string) string {
 	return ""
 }
 
-// makeEnvVars are the environment variables make reads its options or extra
-// makefiles from: with MAKEFLAGS=-n (or GNUMAKEFLAGS=-n, or a MAKEFILES that
+// makeEnvVars are the environment variables that change what make runs. make
+// reads its options or extra makefiles from the first three: with MAKEFLAGS=-n (or GNUMAKEFLAGS=-n, or a MAKEFILES that
 // redefines the target) make prints the suite's commands and exits 0, although
-// the step's command is the suite's word for word.
-var makeEnvVars = []string{"MAKEFLAGS", "GNUMAKEFLAGS", "MAKEFILES"}
+// the step's command is the suite's word for word. IT_CMD is the command
+// integration-test runs; the Makefile sets it with ?=, so a value from the
+// environment replaces the suite. A variable an earlier step writes to
+// $GITHUB_ENV is not seen here.
+var makeEnvVars = []string{"MAKEFLAGS", "GNUMAKEFLAGS", "MAKEFILES", "IT_CMD"}
 
 // unconditionalProblems names every way a suite step, or the job holding it,
 // could be skipped or pass on the suite's failure: its if, continue-on-error,
@@ -729,9 +732,9 @@ func TestReleaseGates_CrashSuiteShell(t *testing.T) {
 }
 
 // TestReleaseGates_CrashSuiteMakeEnv pins that a suite step is reported when
-// MAKEFLAGS, GNUMAKEFLAGS or MAKEFILES is set in the env of the step, its job
-// or the workflow: with MAKEFLAGS=-n make prints the suite and exits 0, although
-// the step's command is the suite's word for word. Any other variable passes.
+// one of makeEnvVars is set in the env of the step, its job or the workflow:
+// with MAKEFLAGS=-n make prints the suite and exits 0, although the step's
+// command is the suite's word for word. A variable not in that list passes.
 func TestReleaseGates_CrashSuiteMakeEnv(t *testing.T) {
 	set := func(env *map[string]string, k, v string) {
 		if *env == nil {
