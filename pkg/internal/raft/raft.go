@@ -594,6 +594,10 @@ type raft struct {
 	// Followers send their in-memory log size to the leader every
 	// election timeout.
 	rateLimitTick int
+	// rateLimitReportedFull is true when the last report this follower
+	// sent while quiesced named more bytes than its limit, so it owes the
+	// leader one more report once it is below (tickQuiescedRateLimit).
+	rateLimitReportedFull bool
 
 	// PRNG for election jitter, seeded from crypto/rand.
 	rng *mathrand.Rand
@@ -1701,6 +1705,7 @@ func stepLeader(r *raft, msg proto.Message) error {
 func tickFollower(r *raft) {
 	r.tickLimiter()
 	if r.quiesce.active {
+		r.tickQuiescedRateLimit()
 		// In quiesce mode, use longer election timeout.
 		r.electionTick++
 		if r.electionTick >= r.quiesce.quiesceElectionTimeout() {
@@ -4648,6 +4653,30 @@ func (r *raft) tickRateLimit() {
 	}
 }
 
+// tickQuiescedRateLimit is tickRateLimit for a quiesced follower. A
+// follower below its limit sends no report while quiesced, as before. One
+// above it keeps reporting at the same interval: the leader ticks its
+// limiter while quiesced too and drops a report after two intervals, so
+// without this a quiesced leader would admit proposals while this follower
+// is still full. Once below, the follower sends one more report, so the
+// leader need not wait for the full one to expire. A report is not activity:
+// the leader records it without leaving quiesce (handleLeaderRateLimit).
+func (r *raft) tickQuiescedRateLimit() {
+	if r.rl == nil || !r.rl.Enabled() {
+		return
+	}
+	full := r.rl.HeldBytes() > r.rl.MaxSize()
+	if !full && !r.rateLimitReportedFull {
+		return
+	}
+	r.rateLimitTick++
+	if r.rateLimitTick >= r.electionTimeout {
+		r.rateLimitTick = 0
+		r.sendRateLimitMessage()
+		r.rateLimitReportedFull = full
+	}
+}
+
 // sendRateLimitMessage sends the local in-memory log size to the leader
 // via a RateLimit message. The Hint field carries the size.
 func (r *raft) sendRateLimitMessage() {
@@ -4725,6 +4754,20 @@ func configChangeEntries(entries []proto.Entry) []proto.Entry {
 // the replica's limiter is limited until the report expires.
 const logMemoryFullHint = ^uint64(0)
 
+// IsFreeOrder is proto.IsFreeOrder plus the one message of this package
+// that the type alone cannot place: a leader's log-memory refusal, a
+// RateLimit with Hint logMemoryFullHint (sendLogMemoryFull). It names no
+// index and depends on no state the leader persists, so it has nothing to
+// wait for; held as ordered, it waited while a commit was pending, and the
+// replica it tells to stop forwarding kept forwarding. A follower's own
+// size report stays ordered, so no message that carries a promise about
+// persisted state changes its order. Every free-order/ordered split of
+// raft messages applies this predicate, and orders a Replicate as well while
+// its term is not yet durable (releasable).
+func IsFreeOrder(m *proto.Message) bool {
+	return proto.IsFreeOrder(m) || (m.Type == proto.RateLimit && m.Hint == logMemoryFullHint)
+}
+
 // sendLogMemoryFull tells the replica that forwarded a refused proposal
 // that this leader is full. The replica records the report as it would a
 // follower's (handleFollowerRateLimit) and refuses its own proposals until
@@ -4748,6 +4791,11 @@ func (r *raft) handleFollowerRateLimit(msg proto.Message) error {
 		return nil
 	}
 	r.rl.SetFollowerState(msg.From, msg.Hint)
+	if msg.Hint == logMemoryFullHint {
+		// An explicit refusal takes effect at once: the debounce is for
+		// sizes that move around the limit, and this one names none.
+		r.rl.LimitNow()
+	}
 	r.rateLimited()
 	return nil
 }
@@ -5703,15 +5751,23 @@ func (r *raft) drainMessages() []proto.Message {
 // inside processCommitPendingInbox, so reusing freeMsgBuf there would let one
 // worker overwrite the batch the other is still sending. Operating on the
 // caller's already-swapped drainMessages() slice keeps each worker on its own
-// storage while applying the identical proto.IsFreeOrder rule.
+// storage while applying the identical rule (releasable).
+//
+// holdOrdered withholds every ordered message; holdReplicate withholds every
+// Replicate, which is how a Replicate of a term not yet on stable storage
+// waits for the cycle that saves it. With both false nothing is withheld.
 //
 // The in-place compaction is safe because the write index never runs ahead of
 // the read index, and r.msgs is the OTHER half of the drainMessages double
 // buffer, so appending to it cannot alias msgs.
-func (r *raft) withholdOrderedMessages(msgs []proto.Message) []proto.Message {
+func (r *raft) withholdOrderedMessages(msgs []proto.Message, holdOrdered, holdReplicate bool) []proto.Message {
 	n := 0
 	for i := range msgs {
-		if proto.IsFreeOrder(&msgs[i]) {
+		keep := !holdOrdered || releasable(&msgs[i], !holdReplicate)
+		if msgs[i].Type == proto.Replicate {
+			keep = !holdReplicate
+		}
+		if keep {
 			msgs[n] = msgs[i]
 			n++
 		} else {
@@ -5742,6 +5798,26 @@ func (r *raft) requeueMessages(msgs []proto.Message) {
 
 // drainFreeOrderMessages extracts free-order messages, plus HeartbeatResp when heartbeatRespFree and not held, leaving ordered messages for the next GetUpdate.
 func (r *raft) drainFreeOrderMessages(heartbeatRespFree bool) []proto.Message {
+	return r.drainReleasable(heartbeatRespFree, true)
+}
+
+// releasable is the free-order rule this package applies on every drain and
+// split: IsFreeOrder, except that a Replicate is ordered while
+// replicateFree is false, that is while the term or vote it is sent under is
+// not yet on stable storage (Peer.termDurable). Raft Figure 2 has a server
+// save currentTerm and votedFor before it responds to or sends any RPC, so a
+// leader must not hand out entries of a term it could forget in a crash.
+func releasable(m *proto.Message, replicateFree bool) bool {
+	if m.Type == proto.Replicate {
+		return replicateFree
+	}
+	return IsFreeOrder(m)
+}
+
+// drainReleasable is drainFreeOrderMessages with the Replicate rule of
+// releasable: while replicateFree is false every Replicate stays in r.msgs,
+// in order, for the cycle that saves the term.
+func (r *raft) drainReleasable(heartbeatRespFree, replicateFree bool) []proto.Message {
 	if len(r.msgs) == 0 {
 		return nil
 	}
@@ -5749,7 +5825,7 @@ func (r *raft) drainFreeOrderMessages(heartbeatRespFree bool) []proto.Message {
 	r.freeMsgBuf = r.freeMsgBuf[:0]
 	n := 0
 	for i := range r.msgs {
-		if proto.IsFreeOrder(&r.msgs[i]) ||
+		if releasable(&r.msgs[i], replicateFree) ||
 			(heartbeatRespFree && i >= held && r.msgs[i].Type == proto.HeartbeatResp) {
 			r.freeMsgBuf = append(r.freeMsgBuf, r.msgs[i])
 		} else {
