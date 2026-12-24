@@ -85,9 +85,11 @@ func tempEntries(t *testing.T, nodeHostDir string) []string {
 }
 
 // TestStateFile_RemoveDataIntentWriteFailures: a failed sync of the temp
-// file, a failed rename and a failed directory sync each return the error,
-// and the intent recorded before stays readable: an earlier intent is not
-// replaced by a partial one, and none is published when none was recorded.
+// file, a failed rename and a failed directory sync each return the error
+// and leave a readable intent. Before the rename the intent recorded before
+// is kept (an earlier one naming another data directory is not replaced, and
+// none is published when none was recorded); a failed directory sync comes
+// after the rename, so there the new intent is already published.
 func TestStateFile_RemoveDataIntentWriteFailures(t *testing.T) {
 	const shardID, replicaID = 7, 3
 	cases := []struct {
@@ -108,8 +110,10 @@ func TestStateFile_RemoveDataIntentWriteFailures(t *testing.T) {
 			for _, earlier := range []bool{false, true} {
 				fsys := &stateFileFaultFS{}
 				h, snapDir := newStateFileHost(t, fsys, shardID, replicaID)
+				oldDir := engine.ReplicaSnapshotDir(
+					shardSnapshotBaseDir("", t.TempDir(), shardID), shardID, replicaID)
 				if earlier {
-					if err := h.writeRemoveDataIntent(shardID, replicaID, snapDir); err != nil {
+					if err := h.writeRemoveDataIntent(shardID, replicaID, oldDir); err != nil {
 						t.Fatalf("earlier intent: %v", err)
 					}
 				}
@@ -123,10 +127,16 @@ func TestStateFile_RemoveDataIntentWriteFailures(t *testing.T) {
 				if readErr != nil {
 					t.Fatalf("earlier=%v: the intent is not readable after the failure: %v", earlier, readErr)
 				}
-				wantPending := earlier || tc.published
-				if pending != wantPending || (pending && got != snapDir) {
-					t.Fatalf("earlier=%v: intent = %q pending %v, want pending %v naming %q",
-						earlier, got, pending, wantPending, snapDir)
+				want := ""
+				switch {
+				case tc.published:
+					want = snapDir
+				case earlier:
+					want = oldDir
+				}
+				if pending != (want != "") || got != want {
+					t.Fatalf("earlier=%v: intent = %q pending %v, want %q pending %v",
+						earlier, got, pending, want, want != "")
 				}
 				if tmps := tempEntries(t, h.cfg.NodeHostDir); len(tmps) != 0 {
 					t.Fatalf("earlier=%v: the failed write left temp files %v", earlier, tmps)
@@ -138,7 +148,7 @@ func TestStateFile_RemoveDataIntentWriteFailures(t *testing.T) {
 
 // TestStateFile_ClearRemoveDataIntentFailures: a failed removal of the intent
 // returns the error and leaves the intent readable; a failed sync of its
-// directory returns the error.
+// directory returns the error, with the intent already removed.
 func TestStateFile_ClearRemoveDataIntentFailures(t *testing.T) {
 	const shardID, replicaID = 7, 3
 	t.Run("remove", func(t *testing.T) {
@@ -169,8 +179,12 @@ func TestStateFile_ClearRemoveDataIntentFailures(t *testing.T) {
 			t.Fatalf("clearRemoveDataIntent err = %v, want %v", err, errInjectedStateFile)
 		}
 		fsys.failDirSync = ""
-		if _, _, err := h.readRemoveDataIntent(shardID, replicaID); err != nil {
-			t.Fatalf("after the failed directory sync the intent state is not readable: %v", err)
+		// The intent is removed before its directory is synced, so it is
+		// no longer pending even though the sync failed.
+		got, pending, err := h.readRemoveDataIntent(shardID, replicaID)
+		if err != nil || pending {
+			t.Fatalf("after the failed directory sync: intent %q pending %v err %v, want none pending",
+				got, pending, err)
 		}
 	})
 }
