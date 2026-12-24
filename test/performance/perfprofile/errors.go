@@ -117,5 +117,5 @@ func (e *IncompleteResultsError) Error() string {
 		"; re-run that system rather than generating from a partial or misnamed run"
 }
 
-// Unwrap returns the underlying incompleteness.
+// Unwrap returns the underlying *perfresult.IncompleteSuiteError or *perfresult.SystemMismatchError.
 func (e *IncompleteResultsError) Unwrap() error { return e.Err }

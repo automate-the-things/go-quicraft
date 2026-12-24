@@ -447,8 +447,8 @@ func TestCheckCompleteNamesEmptyAndMissingScenarios(t *testing.T) {
 }
 
 // TestCheckCompleteForRefusesAnotherSystem pins that a suite naming no, an
-// unknown or another system is refused for the system it was run for, although
-// CheckComplete alone passes each of them with no rows at all.
+// unknown or another system is refused for the system it was run for.
+// CheckComplete alone passes the empty and the unknown name with no rows at all.
 func TestCheckCompleteForRefusesAnotherSystem(t *testing.T) {
 	for _, name := range []string{"", "unknown", "etcd"} {
 		s := &BenchmarkSuite{System: name, Results: map[string]*ScenarioResult{}}

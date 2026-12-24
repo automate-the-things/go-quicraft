@@ -27,7 +27,8 @@ import (
 // TestEveryTolerantLoopIsFloored gates every loop in etcd_bench.go that
 // counts a failed operation and carries on: it must hand its counts to
 // benchutil.RequireFloor, or a run in which every operation failed reports no
-// samples and passes clean. The scan parses the file, so it needs no cluster.
+// samples and passes clean. Each counter must also have a RecordError call
+// beside it. The scan parses the file, so it needs no cluster.
 func TestEveryTolerantLoopIsFloored(t *testing.T) {
 	loops, err := benchutil.TolerantLoops("etcd_bench.go")
 	if err != nil {

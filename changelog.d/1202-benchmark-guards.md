@@ -5,4 +5,5 @@
   ran, before saving it over another system's file, and reading a profile
   refuses a result file whose suite does not name its file. The harness scan
   now also requires every site that counts a failed operation to record it,
-  so a dropped RecordError call fails the harness's unit test.
+  so a dropped RecordError call fails the harness's unit test; a counter it
+  cannot pair with a RecordError, such as one in a condition, fails it too.
