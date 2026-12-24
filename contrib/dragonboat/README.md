@@ -1,7 +1,7 @@
 # contrib/dragonboat
 
 > **Status: REFERENCE** · Scope: the Dragonboat-compatible shim over QuicRaft in
-> this directory · Last verified: 2026-12-23
+> this directory · Last verified: 2026-12-24
 
 A [Dragonboat](https://github.com/lni/dragonboat) v4 compatible layer for
 [QuicRaft](../../README.md). Its `NodeHost` exposes Dragonboat's method names
