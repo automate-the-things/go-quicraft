@@ -501,12 +501,23 @@ func TestLogMemory_SnapshotsFailingThenRecovering(t *testing.T) {
 	h := lmHost(c, 0)
 
 	var written uint64
+	fillGuard := time.NewTimer(lmGuard)
+	defer fillGuard.Stop()
 	i := 0
 	for ; ; i++ {
 		cmd := lmCmd(i)
 		err := lmPropose(h, shardID, cmd)
 		if errors.Is(err, quicraft.ErrSystemBusy) {
-			break
+			// A refusal at the edge can come from an entry counted both as
+			// not yet applied and as stored; it passes once applied. The
+			// host is full for good once its stored bytes alone pass the
+			// limit, since only a snapshot, which fails, frees them.
+			if lmLogMemory(c, 0, shardID) > limit {
+				break
+			}
+			lmWaitTick(t, fillGuard.C, fmt.Sprintf("host refuses at %d stored bytes, under its limit", lmLogMemory(c, 0, shardID)))
+			i--
+			continue
 		}
 		if err != nil {
 			t.Fatalf("proposal %d failed with %v before the host refused any", i, err)
