@@ -127,6 +127,59 @@ type TolerantLoop struct {
 	// Calls holds the names of the plain (unqualified) functions it calls,
 	// so a harness can check a classification such as tolerable as well.
 	Calls map[string]bool
+	// Recorded reports whether every statement list (a block, or the body of
+	// a case or select clause) that directly holds a counter statement
+	// ("errored++" or "errCount.Add(...)") also directly holds a call of a
+	// method named RecordError, so each counted failure reaches the result's
+	// recorder. One counting site without it makes Recorded false.
+	Recorded bool
+}
+
+// isCounterStmt reports whether st counts a failed operation: "errored++" or
+// a call of errCount.Add.
+func isCounterStmt(st ast.Stmt) bool {
+	switch x := st.(type) {
+	case *ast.IncDecStmt:
+		id, ok := x.X.(*ast.Ident)
+		return ok && id.Name == "errored" && x.Tok == token.INC
+	case *ast.ExprStmt:
+		call, ok := x.X.(*ast.CallExpr)
+		if !ok {
+			return false
+		}
+		f, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok {
+			return false
+		}
+		id, ok := f.X.(*ast.Ident)
+		return ok && id.Name == "errCount" && f.Sel.Name == "Add"
+	}
+	return false
+}
+
+// isRecordStmt reports whether st is a call of a method named RecordError.
+func isRecordStmt(st ast.Stmt) bool {
+	es, ok := st.(*ast.ExprStmt)
+	if !ok {
+		return false
+	}
+	call, ok := es.X.(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	f, ok := call.Fun.(*ast.SelectorExpr)
+	return ok && f.Sel.Name == "RecordError"
+}
+
+// unrecordedCount reports whether list counts a failed operation without
+// also recording it.
+func unrecordedCount(list []ast.Stmt) bool {
+	var counts, records bool
+	for _, st := range list {
+		counts = counts || isCounterStmt(st)
+		records = records || isRecordStmt(st)
+	}
+	return counts && !records
 }
 
 // TolerantLoops parses a harness source file and returns every function that
@@ -147,9 +200,15 @@ func TolerantLoops(path string) ([]TolerantLoop, error) {
 			continue
 		}
 		loop := TolerantLoop{Func: fn.Name.Name, Calls: make(map[string]bool)}
-		var counts bool
+		var counts, unrecorded bool
 		ast.Inspect(fn.Body, func(n ast.Node) bool {
 			switch x := n.(type) {
+			case *ast.BlockStmt:
+				unrecorded = unrecorded || unrecordedCount(x.List)
+			case *ast.CaseClause:
+				unrecorded = unrecorded || unrecordedCount(x.Body)
+			case *ast.CommClause:
+				unrecorded = unrecorded || unrecordedCount(x.Body)
 			case *ast.IncDecStmt:
 				if id, ok := x.X.(*ast.Ident); ok && id.Name == "errored" && x.Tok == token.INC {
 					counts = true
@@ -172,6 +231,7 @@ func TolerantLoops(path string) ([]TolerantLoop, error) {
 			return true
 		})
 		if counts {
+			loop.Recorded = !unrecorded
 			loops = append(loops, loop)
 		}
 	}

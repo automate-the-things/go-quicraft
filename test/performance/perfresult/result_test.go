@@ -446,6 +446,31 @@ func TestCheckCompleteNamesEmptyAndMissingScenarios(t *testing.T) {
 	}
 }
 
+// TestCheckCompleteForRefusesAnotherSystem pins that a suite naming no, an
+// unknown or another system is refused for the system it was run for, although
+// CheckComplete alone passes each of them with no rows at all.
+func TestCheckCompleteForRefusesAnotherSystem(t *testing.T) {
+	for _, name := range []string{"", "unknown", "etcd"} {
+		s := &BenchmarkSuite{System: name, Results: map[string]*ScenarioResult{}}
+		if name != "etcd" {
+			if err := CheckComplete(s); err != nil {
+				t.Fatalf("precondition: CheckComplete refused %q: %v", name, err)
+			}
+		}
+		err := CheckCompleteFor("quicraft", s)
+		var mismatch *SystemMismatchError
+		if !errors.As(err, &mismatch) {
+			t.Fatalf("suite %q: error = %T (%v); want *SystemMismatchError", name, err, err)
+		}
+		if mismatch.Want != "quicraft" || mismatch.Got != name {
+			t.Errorf("suite %q: mismatch = %+v", name, mismatch)
+		}
+	}
+	if err := CheckCompleteFor("dragonboat", completeSuite("dragonboat")); err != nil {
+		t.Fatalf("a complete suite of the right system was refused: %v", err)
+	}
+}
+
 // TestCheckCompleteKeepsDocumentedExceptions pins the documented gaps: OpenRaft
 // may have or lack the single-node election rows, and a harness's optional row
 // is not demanded of another.
