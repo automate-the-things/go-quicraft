@@ -2782,7 +2782,7 @@ func (c *hostEngineCallback) OnReadIndexBatched(shardID uint64, batchKey uint64,
 		// confirmation arrives keyed by batchKey — so without it they could
 		// never complete. Fail them now instead of leaving deadline-less
 		// callers blocked forever.
-		aliasErr := error(ErrTimeout)
+		aliasErr := ErrTimeout
 		if c.h.roleMismatch(ns) {
 			aliasErr = ErrInvalidOperation
 		}
