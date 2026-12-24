@@ -197,12 +197,8 @@ if _, removed := m.Removed[replicaID]; !removed {
     return errors.Join(errors.New("removal not committed; keep the replica"), removeErr)
 }
 
-// 3. On that node: stop the replica, then delete its data. ErrShardNotFound:
-//    already stopped, perhaps by an earlier attempt. ErrReplicaNotFound: the
-//    host now runs another replica of the shard, which is left running.
-err = removedHost.StopReplica(shardID, replicaID)
-if err != nil && !errors.Is(err, quicraft.ErrShardNotFound) &&
-    !errors.Is(err, quicraft.ErrReplicaNotFound) {
+// 3. On that node: stop the shard, then delete its data.
+if err := removedHost.StopShard(shardID); err != nil {
     return err
 }
 if err := removedHost.RemoveData(shardID, replicaID); err != nil {
@@ -219,9 +215,6 @@ When `MaybeApplied` is true for the removal's error, the outcome is unknown: the
 change may have committed, or may still commit. Read the membership again with
 `SyncGetShardMembership`. Until `Removed` names the replica, leave it running
 and keep its data.
-
-If you are interrupted during step 3, run it again once `Removed` names the
-replica: a replica that is already stopped does not prevent `RemoveData`.
 
 Step 3 does not reach consensus. It acts on the local copy, and `RemoveData`
 deletes it. `*ShardNotStoppedError` catches deleting before stopping. Right

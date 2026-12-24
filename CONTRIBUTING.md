@@ -53,7 +53,7 @@ fetch them first (`git fetch --tags`).
 | `make fmt` | Fails if `gofmt -l` reports any file |
 | `make vet` | `go vet ./...` |
 | `make lint` | gofmt, `go vet`, then golangci-lint in every module |
-| `make lint-gates` | The repository's own gates: actionlint over the workflows, then the API check against the last release tag |
+| `make lint-gates` | The repository's own gates: actionlint over the workflows, then the API check against the last release or candidate tag |
 | `make security` | gosec, govulncheck, `go mod verify`, Trivy |
 | `make coverage` | Coverage over `./...`, the total and every package under `pkg/` enforced against `COVER_MIN` (91%) |
 | `make coverage-<pkg>` | One package, against the same floor. `make coverage-packages` is an alias of `make coverage` |
@@ -122,10 +122,9 @@ The copy carries `.git`, because the releasability gate in `make test` reads
 the git index. Run it from a regular clone: in a `git
 worktree`, `.git` is only a pointer to a path on your machine.
 
-`make docker-make` bind-mounts nothing, so it works against a remote daemon
-through `DOCKER_HOST`; `make docker-shell` bind-mounts the checkout. Images are
-tagged by a hash of what they are built from, so checkouts that differ do not
-overwrite each other's images, and identical ones share them.
+Nothing is bind-mounted, so the same command works against a remote daemon
+through `DOCKER_HOST`. Images are tagged per checkout, so checkouts sharing a
+daemon do not overwrite each other.
 
 ## Code style
 

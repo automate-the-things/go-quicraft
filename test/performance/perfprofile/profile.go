@@ -173,7 +173,7 @@ func (p *Profile) LoadResults() (map[string]*perfresult.BenchmarkSuite, error) {
 		if err := json.Unmarshal(data, &suite); err != nil {
 			return nil, &EnvParseError{Path: path, Detail: err.Error()}
 		}
-		if err := perfresult.CheckComplete(&suite); err != nil {
+		if err := perfresult.CheckCompleteFor(strings.TrimSuffix(entry.Name(), ".json"), &suite); err != nil {
 			return nil, &IncompleteResultsError{Path: path, Err: err}
 		}
 		suites[suite.System] = &suite

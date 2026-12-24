@@ -20,11 +20,15 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"runtime"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
 	"github.com/jeremyhahn/go-quicraft/pkg/internal/transport"
+	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 )
 
 // newLogMemoryHost builds a memory-store host with the given host limit
@@ -71,12 +75,29 @@ func startFullLogShard(t *testing.T, h *Host, shardID, shardLimit uint64) {
 // for its leader.
 func startShardWithConfig(t *testing.T, h *Host, cfg config.Config) {
 	t.Helper()
-	shardID := cfg.ShardID
 	members := map[uint64]string{1: "127.0.0.1:5000"}
 	if err := h.StartShard(members, false, testCreateFunc, cfg); err != nil {
-		t.Fatalf("StartShard(%d): %v", shardID, err)
+		t.Fatalf("StartShard(%d): %v", cfg.ShardID, err)
 	}
-	waitForLeader(t, h, shardID)
+	waitForLeader(t, h, cfg.ShardID)
+}
+
+// proposeUntilAdmitted proposes cmd until one is admitted. It fails the
+// test when none is admitted in time.
+func proposeUntilAdmitted(t *testing.T, h *Host, shardID uint64, cmd []byte) {
+	t.Helper()
+	deadline := time.Now().Add(15 * time.Second)
+	var err error
+	for time.Now().Before(deadline) {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_, err = h.SyncPropose(ctx, shardID, cmd)
+		cancel()
+		if err == nil {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("shard %d admitted no proposal before the deadline: %v", shardID, err)
 }
 
 // proposeUntilRefused proposes 4 KiB commands until one is refused and
@@ -146,6 +167,171 @@ func TestConfigChange_AdmittedWhenFull(t *testing.T) {
 	if err := h.SyncRequestRemoveNode(ctx, shardID, 2, 0); err != nil {
 		t.Fatalf("remove replica on a full host: %v", err)
 	}
+}
+
+// TestLogMemory_HostHeldBytesBounded checks the total admission itself reads,
+// the tracked unapplied bytes plus the stored ones: with one proposer and no
+// snapshots it passes the host limit by at most the one entry already
+// admitted, which may be counted both as unapplied and as stored.
+func TestLogMemory_HostHeldBytesBounded(t *testing.T) {
+	const (
+		shardID = 77
+		limit   = 1 << 20
+		// raftSlack covers the entries Raft adds itself, which no proposal
+		// accounts for.
+		raftSlack = 4 << 10
+		guard     = 30 * time.Second
+	)
+	h := newLogMemoryHost(t, limit, nil)
+	startFullLogShard(t, h, shardID, 0)
+	rl := h.engine.GlobalRateLimiter()
+
+	cmd := make([]byte, 64<<10)
+	entry := uint64((&proto.Entry{Cmd: cmd}).Size())
+	most := limit + 2*entry + raftSlack
+
+	// The sampler reads the total while proposals run. HeldBytes adds two
+	// counters read one after the other, so a sample is checked only when no
+	// proposal began and the tracked bytes did not change while it was read:
+	// any other sum may be one the host never held.
+	var (
+		started atomic.Uint64
+		checked atomic.Uint64
+		peak    atomic.Uint64
+		wg      sync.WaitGroup
+	)
+	stop := make(chan struct{})
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			n, tracked := started.Load(), rl.Get()
+			held := rl.HeldBytes()
+			if n > 0 && rl.Get() == tracked && started.Load() == n {
+				checked.Add(1)
+				peak.Store(max(peak.Load(), held))
+			}
+			runtime.Gosched()
+		}
+	}()
+	stopSampler := sync.OnceFunc(func() {
+		close(stop)
+		wg.Wait()
+	})
+	defer stopSampler()
+
+	deadline := time.Now().Add(guard)
+	var admitted, refusals uint64
+	for {
+		started.Add(1)
+		ctx, cancel := context.WithTimeout(context.Background(), guard)
+		_, err := h.SyncPropose(ctx, shardID, cmd)
+		cancel()
+		held, stored := rl.HeldBytes(), rl.Stored()
+		if held > most {
+			t.Fatalf("host holds %d bytes after proposal %d, over the bound %d (limit %d + 2 entries of %d bytes + %d)",
+				held, started.Load(), most, uint64(limit), entry, uint64(raftSlack))
+		}
+		if err == nil {
+			admitted++
+			if admitted*entry > 2*limit {
+				t.Fatalf("no lasting refusal after %d entries of %d bytes, twice the %d byte limit (held %d)",
+					admitted, entry, uint64(limit), held)
+			}
+			continue
+		}
+		if !errors.Is(err, ErrSystemBusy) {
+			t.Fatalf("proposal %d = %v, want admission or ErrSystemBusy", started.Load(), err)
+		}
+		refusals++
+		// An entry still counted twice can refuse a proposal at the edge, and
+		// that refusal passes once the entry is no longer tracked. The one
+		// that lasts is the one the stored bytes alone cause.
+		if stored > limit {
+			if held <= limit {
+				t.Fatalf("refused while the host holds %d bytes, want more than the %d byte limit", held, uint64(limit))
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("still refused after %v with %d bytes held and %d stored, under the %d byte limit",
+				guard, held, stored, uint64(limit))
+		}
+		runtime.Gosched()
+	}
+	// The sampler may not have run yet on a loaded machine; the host is full
+	// and idle now, so this ends as soon as it does.
+	for checked.Load() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("the sampler checked no sample within %v", guard)
+		}
+		runtime.Gosched()
+	}
+	stopSampler()
+	if p := peak.Load(); p > most {
+		t.Fatalf("host held %d bytes during the workload, over the bound %d (limit %d + 2 entries of %d bytes + %d)",
+			p, most, uint64(limit), entry, uint64(raftSlack))
+	}
+	t.Logf("peak %d bytes over %d concurrent samples, bound %d; %d entries admitted, %d refusals",
+		peak.Load(), checked.Load(), most, admitted, refusals)
+}
+
+// TestShardLimit_OneByteAdmitsAgainAfterSnapshot checks that a one-byte
+// shard limit gets a byte trigger: the first entry is admitted, the next is
+// refused, and once the snapshot compacts the log the shard admits again.
+func TestShardLimit_OneByteAdmitsAgainAfterSnapshot(t *testing.T) {
+	h := newLogMemoryHost(t, 0, nil)
+	const shardID = 74
+	startLimitedShard(t, h, shardID, 1)
+	var busy *BusyError
+	if err := proposeUntilRefused(t, h, shardID); !errors.As(err, &busy) {
+		t.Fatalf("refusal = %v, want *BusyError", err)
+	}
+	proposeUntilAdmitted(t, h, shardID, []byte("x"))
+}
+
+// TestHostLimit_AdmitsAgainAfterSnapshot checks that a host limit with no
+// shard limit, reached with far fewer entries than the compaction overhead,
+// is freed by the host-triggered snapshot.
+func TestHostLimit_AdmitsAgainAfterSnapshot(t *testing.T) {
+	h := newLogMemoryHost(t, 64*1024, nil)
+	const shardID = 75
+	startLimitedShard(t, h, shardID, 0)
+	if err := proposeUntilRefused(t, h, shardID); !errors.Is(err, ErrSystemBusy) {
+		t.Fatalf("refusal = %v, want ErrSystemBusy", err)
+	}
+	proposeUntilAdmitted(t, h, shardID, []byte("x"))
+}
+
+// TestShardLimit_AdmitsAgainAfterOversizedEntry checks that one entry of
+// twice the shard limit behind many small ones does not keep the shard
+// refusing: the kept suffix is bounded by bytes, not by entry count.
+func TestShardLimit_AdmitsAgainAfterOversizedEntry(t *testing.T) {
+	h := newLogMemoryHost(t, 0, nil)
+	const shardID = 76
+	const limit = 64 * 1024
+	startLimitedShard(t, h, shardID, limit)
+	small := make([]byte, 64)
+	for i := range 100 {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_, err := h.SyncPropose(ctx, shardID, small)
+		cancel()
+		if err != nil {
+			t.Fatalf("small proposal %d: %v", i, err)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	_, err := h.SyncPropose(ctx, shardID, make([]byte, 2*limit))
+	cancel()
+	if err != nil {
+		t.Fatalf("oversized proposal: %v", err)
+	}
+	proposeUntilAdmitted(t, h, shardID, small)
 }
 
 // lines returns the buffer's log lines. lockedBuffer is declared in

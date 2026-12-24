@@ -14,8 +14,9 @@
 
 package proto
 
-// membershipV1 is layout revision 1 of the persisted Membership, the revision
-// this build writes.
+// membershipV1 is the one persisted Membership layout this build reads or
+// writes, and — under the pre-release pinning policy in the package comment —
+// the only one that will exist until the first production release.
 //
 // The v1 layout is:
 //
@@ -24,22 +25,25 @@ package proto
 //	[MaxSessionsPerOwner:8][WireVersion:8]
 //	[Addresses][Observers][Witnesses][Removed][Identities][RemovedIdentities]
 //
-// This layout never changes in place: a layout change takes a new number, and
-// the build that makes it still decodes this one. See the retained-directory
-// rule in the package comment.
+// The number is 1 because the project is pre-release, not because the layout
+// is the first one ever written: earlier development commits wrote other
+// layouts under other numbers, and those bytes are gone with the dev clusters
+// that held them. Under the pinning policy a layout change is made IN PLACE at
+// version 1 and the consuming repos are updated to match, so this constant
+// does not move again until 1.0.
 const membershipV1 uint8 = 1
 
 // membershipFormatVersion is the PERSISTED Membership layout revision this
-// build writes, stamped as the section's first byte. The read set is this
-// revision and previousMembershipFormatVersion. Membership is always embedded
-// in a larger buffer, so neither a length check nor a trailing-byte check can
-// discriminate layouts; the explicit byte is the only in-band discriminator,
-// and it is what makes a layout bump possible.
+// build writes AND the only one it reads, stamped as the section's first byte.
+// Membership is always embedded in a larger buffer, so neither a length check
+// nor a trailing-byte check can discriminate layouts; the explicit byte is the
+// only in-band discriminator, and it is retained through the pinned period
+// precisely so the 1.0 bump has a mechanism to use.
 //
 // This constant is DELIBERATELY NOT derived from WireVersion, and must
 // never become so. The two version namespaces have different scopes and must
-// be free to move independently (see the compatibility contract in the package
-// comment):
+// be free to move independently at the first production release (see the
+// compatibility contract in the package comment):
 //
 //   - WireVersion is TRANSPORT-scoped. It stamps MessageBatch.BinVer and
 //     SnapshotChunk.BinVer, both of which are decoded by a live peer and
@@ -73,14 +77,15 @@ func acceptsMembershipFormatVersion(v uint8) bool {
 // version must be at least the PERSISTED Membership version.
 //
 // Membership rides the wire inside Snapshot -> Message -> MessageBatch and
-// directly inside SnapshotChunk, and both of those gate on
-// BinVer being in the receiver's WireWindow. A Membership layout bump that left
+// directly inside SnapshotChunk, and both of those accept BinVer only when it
+// is WireVersion or PreviousWireVersion. A Membership layout bump that left
 // WireVersion alone would therefore change the transport bytes while leaving
 // the transport discriminator unchanged — two dialects behind one version
 // number, which is exactly the ambiguity the version byte exists to remove.
 //
-// The assertion holds trivially while both are 1. It is what stops the two
-// numbers drifting apart at the first bump.
+// The assertion holds trivially while both are pinned at 1, and that is the
+// point of keeping it: the pinning ends at the first production release, and
+// this is what stops the two numbers drifting apart at the bump that matters.
 //
 // The relation is >= and not ==: a transport-only change (a new SnapshotChunk
 // field) must be free to move WireVersion without touching a single persisted
@@ -193,9 +198,9 @@ func (p SessionPolicy) IsSet() bool {
 // The wire format encodes a version byte and the fixed fields
 // (ConfigChangeID, MaxWitnesses, RequireFullReplicaMajority,
 // SessionExpiryEntries, MaxTotalSessions, MaxResponsesPerSession,
-// MaxSessionsPerOwner, WireVersion) followed by six maps (Addresses,
-// Observers, Witnesses, Removed, Identities, RemovedIdentities), each with
-// sorted keys for deterministic output.
+// MaxSessionsPerOwner) followed by six maps (Addresses, Observers, Witnesses,
+// Removed, Identities, RemovedIdentities), each with sorted keys for
+// deterministic output.
 type Membership struct {
 	// ConfigChangeID is the log index of the configuration change
 	// that produced this membership.

@@ -42,9 +42,8 @@ const (
 	// format in this repository it was PINNED at 1 until v1.0.0-rc.1: a layout
 	// change was made in place and every peer was rebuilt. From v1.0.0-rc.1 it
 	// bumps with every frame layout change, as the transport version does.
-	// Receivers accept the closed set {WireVersion, PreviousWireVersion}, the
-	// rolling-upgrade window; see ValidateFrameHeaderWindow and
-	// docs/compatibility/architecture.md.
+	// Receivers accept it or PreviousWireVersion, a closed set; see
+	// ValidateFrameHeader and docs/compatibility/architecture.md.
 	WireVersion byte = 0x01
 
 	// PreviousWireVersion is the previous MINOR's frame version, the second
@@ -89,10 +88,15 @@ const (
 const MaxReplicationPayloadBytes = int(MaxFrameSize) - FrameHeaderSize - batchFramingReserve
 
 // config.MaxReplicationPayloadBytes duplicates this value because this package
-// imports pkg/config (so config cannot import back). This assertion fails the
-// build if the two ever drift: config uses it to reject a MaxApplyEntrySize
-// that would make raft build replication batches this transport cannot frame.
-const _ = uint64(MaxReplicationPayloadBytes) - config.MaxReplicationPayloadBytes
+// imports pkg/config (so config cannot import back). These two assertions fail
+// the build if the two ever drift: each subtraction overflows uint64 when its
+// right side is the larger value. config uses the value to reject a
+// MaxApplyEntrySize that would make raft build replication batches this
+// transport cannot frame.
+const (
+	_ = uint64(MaxReplicationPayloadBytes) - config.MaxReplicationPayloadBytes
+	_ = config.MaxReplicationPayloadBytes - uint64(MaxReplicationPayloadBytes)
+)
 
 // Send-side framing admission control.
 //

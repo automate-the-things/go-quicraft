@@ -19,6 +19,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/jeremyhahn/go-quicraft/pkg/internal/server"
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 )
 
@@ -141,6 +142,9 @@ func TestQuiesceWake_LeaderThatLosesQuorumCampaignsAtTheNormalTimeout(t *testing
 
 // TestQuiesceWake_LeaderlessFollowerWakesOnAProposal pins that a proposal at
 // a quiesced follower with no leader counts as activity before it is refused.
+// No code path reaches this state: every path that clears the leader leaves
+// quiesce first (TestQuiesceWake_TransitionsEndQuiesce). The test pins the
+// second guard in stepFollower.
 func TestQuiesceWake_LeaderlessFollowerWakesOnAProposal(t *testing.T) {
 	r := newTestRaftQuiesce(2)
 	r.becomeFollower(1, noLeader)
@@ -193,7 +197,9 @@ func TestQuiesceWake_FollowerThatForwardsAReadWakes(t *testing.T) {
 // CheckQuorum cycles: the first quiesced CheckQuorum must see the peers'
 // answers to a round sent at entry.
 func TestQuiesceWake_LeaderKeepsItsQuorumThroughQuiesceEntry(t *testing.T) {
-	const heartbeatRTT, electionRTT, idle = 3, 10, 250
+	// idle covers quiesce entry (ten election timeouts) and two quiesced
+	// CheckQuorum windows (ten election timeouts each) after it.
+	const heartbeatRTT, electionRTT, idle = 3, 10, 350
 	for offset := range heartbeatRTT * electionRTT {
 		n := newQuiesceNet(t, heartbeatRTT, electionRTT)
 		ld := n.nodes[1]
@@ -217,5 +223,149 @@ func TestQuiesceWake_LeaderKeepsItsQuorumThroughQuiesceEntry(t *testing.T) {
 				t.Fatalf("offset %d: replica %d follows %d, want 1", offset, id, r.leaderID)
 			}
 		}
+	}
+}
+
+// quiesceLeader ticks n until its leader, replica 1, has quiesced, and
+// returns it.
+func quiesceLeader(t *testing.T, n *quiesceNet) *raft {
+	t.Helper()
+	ld := n.nodes[1]
+	for i := 0; !ld.quiesce.active; i++ {
+		if i > 2*ld.quiesce.threshold {
+			t.Fatalf("leader not quiesced after %d ticks", i)
+		}
+		n.tick()
+	}
+	if ld.state != leader {
+		t.Fatalf("replica 1 is %s once quiesced, want leader", ld.state)
+	}
+	return ld
+}
+
+// TestQuiesceWake_LeaderWakesOnARefusedForwardedProposal pins that a quiesced
+// leader that refuses a forwarded proposal, here because the host-wide log
+// memory limit is reached, still leaves quiesce: the follower that forwarded
+// it is awake, and a leader that stayed asleep would see it campaign.
+func TestQuiesceWake_LeaderWakesOnARefusedForwardedProposal(t *testing.T) {
+	n := newQuiesceNet(t, 1, 10)
+	ld := quiesceLeader(t, n)
+	g := server.NewRateLimiter(100)
+	g.SetStoredSource(fullStoredSource)
+	ld.log.inmem.globalRL = g
+
+	err := ld.step(forwardedPropose(ld, proto.Entry{Cmd: []byte("forwarded")}))
+	if !errors.Is(err, ErrLogMemoryFull) {
+		t.Fatalf("forwarded propose at a full leader: %v, want ErrLogMemoryFull", err)
+	}
+	if ld.quiesce.active {
+		t.Fatal("leader still quiesced after refusing a forwarded proposal")
+	}
+	if ld.quiesce.tick != 0 {
+		t.Fatalf("idle count %d after a refused proposal, want 0", ld.quiesce.tick)
+	}
+}
+
+// TestQuiesceWake_TransitionsEndQuiesce pins, transition by transition, which
+// changes of role or leader end quiesce and restart the idle count, and that
+// the same leader named again keeps it. Each start state is reached through
+// the transitions a running replica takes; the idle count is then set so a
+// reset is visible.
+func TestQuiesceWake_TransitionsEndQuiesce(t *testing.T) {
+	const idleCount = 3
+	// quiescedFollower is replica 2 following 1 at term 1, quiesced by it.
+	quiescedFollower := func(t *testing.T) *raft {
+		r := newTestRaftQuiesce(2)
+		if err := r.step(proto.Message{Type: proto.Heartbeat, From: 1, Term: 1}); err != nil {
+			t.Fatalf("heartbeat: %v", err)
+		}
+		if err := r.step(proto.Message{Type: proto.Quiesce, From: 1, Term: 1}); err != nil {
+			t.Fatalf("quiesce: %v", err)
+		}
+		r.drainMessages()
+		return r
+	}
+	cases := []struct {
+		name       string
+		start      func(t *testing.T) *raft
+		transition func(t *testing.T, r *raft)
+		wantActive bool
+		wantTick   int
+	}{
+		{
+			name: "leaderless read",
+			start: func(t *testing.T) *raft {
+				r := newTestRaftQuiesce(2)
+				r.becomeFollower(1, noLeader)
+				return r
+			},
+			transition: func(t *testing.T, r *raft) {
+				if err := r.step(proto.Message{Type: proto.ReadIndex, From: 2, Origin: proto.OriginLocal, Hint: 7}); err == nil {
+					t.Fatal("read without a leader was not refused")
+				}
+			},
+		},
+		{
+			name: "becomeLeader",
+			start: func(t *testing.T) *raft {
+				r := quiescedFollower(t)
+				r.becomeCandidate()
+				return r
+			},
+			transition: func(t *testing.T, r *raft) {
+				if err := r.becomeLeader(); err != nil {
+					t.Fatalf("becomeLeader: %v", err)
+				}
+			},
+		},
+		{
+			name:       "becomeCandidate",
+			start:      quiescedFollower,
+			transition: func(t *testing.T, r *raft) { r.becomeCandidate() },
+		},
+		{
+			name:       "becomePreCandidate",
+			start:      quiescedFollower,
+			transition: func(t *testing.T, r *raft) { r.becomePreCandidate() },
+		},
+		{
+			name:       "another known leader",
+			start:      quiescedFollower,
+			transition: func(t *testing.T, r *raft) { r.becomeFollower(r.term, 3) },
+		},
+		{
+			name:       "leader becomes unknown",
+			start:      quiescedFollower,
+			transition: func(t *testing.T, r *raft) { r.becomeFollower(r.term, noLeader) },
+		},
+		{
+			name:  "same leader in a newer term",
+			start: quiescedFollower,
+			transition: func(t *testing.T, r *raft) {
+				if err := r.step(proto.Message{Type: proto.Heartbeat, From: 1, Term: r.term + 2}); err != nil {
+					t.Fatalf("heartbeat: %v", err)
+				}
+			},
+		},
+		{
+			name:       "same leader again",
+			start:      quiescedFollower,
+			transition: func(t *testing.T, r *raft) { r.becomeFollower(r.term, 1) },
+			wantActive: true,
+			wantTick:   idleCount,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := tc.start(t)
+			r.quiesce.tick = idleCount
+			tc.transition(t, r)
+			if r.quiesce.active != tc.wantActive {
+				t.Fatalf("quiesce.active = %v after the transition, want %v", r.quiesce.active, tc.wantActive)
+			}
+			if r.quiesce.tick != tc.wantTick {
+				t.Fatalf("quiesce.tick = %d after the transition, want %d", r.quiesce.tick, tc.wantTick)
+			}
+		})
 	}
 }

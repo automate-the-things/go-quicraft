@@ -252,6 +252,11 @@ func (o SnapshotOption) Validate() error {
 // check before starting the snapshot request.
 func checkExportPath(o SnapshotOption) error {
 	if o.ExportPath == "" {
+		if o.Exported {
+			// Dragonboat checks the export directory whenever Exported is
+			// set; an empty path names no directory.
+			return ErrDirNotExist
+		}
 		return nil
 	}
 	info, err := os.Stat(o.ExportPath)
@@ -851,7 +856,11 @@ func (nh *NodeHost) StopReplica(shardID, replicaID uint64) error {
 // reported with quicraft.MaybeApplied true (a *quicraft.MaybeAppliedError
 // wrapping ErrTimeout or ErrCanceled) for both session kinds: the entry
 // may still commit and apply.
+//
+// cmd is copied before it is handed to the host, so the caller may reuse
+// the buffer as soon as the call returns, as Dragonboat allows.
 func (nh *NodeHost) SyncPropose(ctx context.Context, session *dbClient.Session, cmd []byte) (dbSM.Result, error) {
+	cmd = bytes.Clone(cmd)
 	if err := checkContextDeadline(ctx); err != nil {
 		return dbSM.Result{}, err
 	}
@@ -861,7 +870,7 @@ func (nh *NodeHost) SyncPropose(ctx context.Context, session *dbClient.Session, 
 	if session.IsNoOPSession() {
 		result, err := nh.host.SyncPropose(ctx, session.ShardID, cmd)
 		if err != nil {
-			return dbSM.Result{}, translateError(err)
+			return dbSM.Result{}, translateSyncError(err)
 		}
 		return dbSM.Result{Value: result.Value, Data: result.Data}, nil
 	}
@@ -887,7 +896,7 @@ func (nh *NodeHost) SyncPropose(ctx context.Context, session *dbClient.Session, 
 	// rule for a session used before it was advanced.
 	rs, err := nh.host.ProposeWithSession(ctx, session.Inner(), cmd)
 	if err != nil {
-		return dbSM.Result{}, translateError(err)
+		return dbSM.Result{}, translateSyncError(err)
 	}
 	defer rs.Release()
 
@@ -896,7 +905,7 @@ func (nh *NodeHost) SyncPropose(ctx context.Context, session *dbClient.Session, 
 	// have been handed off, definite when its queue closed before hand-off.
 	result, err := waitRequest(ctx, rs)
 	if err != nil {
-		return dbSM.Result{}, translateError(err)
+		return dbSM.Result{}, translateSyncError(err)
 	}
 	return dbSM.Result{Value: result.Value, Data: result.Data}, nil
 }
@@ -915,7 +924,7 @@ func (nh *NodeHost) SyncRead(ctx context.Context, shardID uint64, query interfac
 	}
 	result, err := nh.host.SyncRead(ctx, shardID, query)
 	if err != nil {
-		return nil, translateError(err)
+		return nil, translateSyncError(err)
 	}
 	return result, nil
 }
@@ -949,9 +958,19 @@ func (nh *NodeHost) SyncGetSession(ctx context.Context, shardID uint64) (*dbClie
 	}
 	session, err := nh.host.NewSession(ctx, shardID)
 	if err != nil {
-		return nil, translateError(err)
+		return nil, syncGetSessionError(err)
 	}
 	return dbClient.WrapSession(session), nil
+}
+
+// syncGetSessionError maps a failed NewSession: a registration the
+// state machine refused is ErrRejected, as dragonboat reports a refused
+// SyncGetSession; anything else is a Sync call's error.
+func syncGetSessionError(err error) error {
+	if registrationRefused(err) {
+		return ErrRejected
+	}
+	return translateSyncError(err)
 }
 
 // SyncCloseSession closes a client session by proposing unregistration
@@ -967,7 +986,7 @@ func (nh *NodeHost) SyncCloseSession(ctx context.Context, cs *dbClient.Session) 
 
 	rs, err := nh.host.CloseSession(ctx, cs.ShardID, cs.Inner())
 	if err != nil {
-		return translateError(err)
+		return translateSyncError(err)
 	}
 	defer rs.Release()
 
@@ -976,7 +995,7 @@ func (nh *NodeHost) SyncCloseSession(ctx context.Context, cs *dbClient.Session) 
 	// before hand-off.
 	result, err := waitRequest(ctx, rs)
 	if err != nil {
-		return translateError(err)
+		return translateSyncError(err)
 	}
 	return validateCloseSessionResult(result.Value, cs.ClientID())
 }
@@ -1032,7 +1051,11 @@ func validateCloseSessionResult(resultValue, clientID uint64) error {
 // The context is NOT canceled when this method returns because the async
 // operation may still be in flight. Instead, the cancel function is attached
 // to the returned RequestState and invoked when Release() is called.
+//
+// cmd is copied before it is handed to the host, so the caller may reuse
+// the buffer as soon as the call returns, as Dragonboat allows.
 func (nh *NodeHost) Propose(session *dbClient.Session, cmd []byte, timeout time.Duration) (*RequestState, error) {
+	cmd = bytes.Clone(cmd)
 	if err := nh.checkTimeout(timeout); err != nil {
 		return nil, err
 	}
@@ -1143,11 +1166,38 @@ func (nh *NodeHost) ProposeSession(session *dbClient.Session, timeout time.Durat
 // Rejected(), not as the generic RequestAborted.
 func registerSessionResult(err error) RequestResult {
 	r := translateResult(quicraft.RequestResult{Err: err})
-	var se *quicraft.SessionError
-	if errors.As(err, &se) && se.Op == "register" && errors.Is(se.Err, quicraft.ErrInvalidOperation) {
+	switch {
+	case registrationRefused(err):
 		r.code = RequestRejected
+	case errors.Is(err, quicraft.ErrAborted):
+		// The shard stopped with the registration in flight, also when the
+		// error says it may have been applied: dragonboat reports a request
+		// its shard's stop ended as RequestTerminated.
+		r.code = RequestTerminated
 	}
 	return r
+}
+
+// registrationRefused reports whether err is a session registration the
+// state machine refused.
+func registrationRefused(err error) bool {
+	var se *quicraft.SessionError
+	return errors.As(err, &se) && se.Op == "register" && errors.Is(se.Err, quicraft.ErrInvalidOperation)
+}
+
+// translateSyncError is translateError for a Sync call: a request its
+// shard's stop ended (quicraft.ErrAborted) returns ErrShardClosed, as
+// dragonboat's Sync calls do for a RequestTerminated result. A snapshot
+// request keeps translateError, since there ErrAborted also means retry.
+// An outcome that may have been applied keeps saying so.
+func translateSyncError(err error) error {
+	if !errors.Is(err, quicraft.ErrAborted) {
+		return translateError(err)
+	}
+	if quicraft.MaybeApplied(err) {
+		return &quicraft.MaybeAppliedError{Err: ErrShardClosed}
+	}
+	return ErrShardClosed
 }
 
 // ReadIndex requests a linearizable read index. The returned RequestState
@@ -1358,7 +1408,7 @@ func (nh *NodeHost) SyncGetShardMembership(ctx context.Context, shardID uint64) 
 	}
 	m, err := nh.host.SyncGetShardMembership(ctx, shardID)
 	if err != nil {
-		return nil, translateError(err)
+		return nil, translateSyncError(err)
 	}
 	return fromQuicraftMembership(m), nil
 }
@@ -1419,7 +1469,7 @@ func (nh *NodeHost) SyncRequestAddReplica(ctx context.Context, shardID, replicaI
 	if !dbConfig.IsValidAddress(target) {
 		return ErrInvalidAddress
 	}
-	return translateError(nh.host.SyncRequestAddNode(ctx, shardID, replicaID, target, nh.effectiveConfigChangeIndex(shardID, configChangeIndex), nh.configChangeOpts(shardID)...))
+	return translateSyncError(nh.host.SyncRequestAddNode(ctx, shardID, replicaID, target, nh.effectiveConfigChangeIndex(shardID, configChangeIndex), nh.configChangeOpts(shardID)...))
 }
 
 // SyncRequestAddReplicaWithIdentity is SyncRequestAddReplica carrying the node
@@ -1434,7 +1484,7 @@ func (nh *NodeHost) SyncRequestAddReplicaWithIdentity(ctx context.Context, shard
 	if !dbConfig.IsValidAddress(target) {
 		return ErrInvalidAddress
 	}
-	return translateError(nh.host.SyncRequestAddNodeWithIdentity(ctx, shardID, replicaID, target, identity, nh.effectiveConfigChangeIndex(shardID, configChangeIndex), nh.configChangeOpts(shardID)...))
+	return translateSyncError(nh.host.SyncRequestAddNodeWithIdentity(ctx, shardID, replicaID, target, identity, nh.effectiveConfigChangeIndex(shardID, configChangeIndex), nh.configChangeOpts(shardID)...))
 }
 
 // SyncRequestAddNonVotingWithIdentity is SyncRequestAddNonVoting carrying the
@@ -1446,7 +1496,7 @@ func (nh *NodeHost) SyncRequestAddNonVotingWithIdentity(ctx context.Context, sha
 	if !dbConfig.IsValidAddress(target) {
 		return ErrInvalidAddress
 	}
-	return translateError(nh.host.SyncRequestAddObserverWithIdentity(ctx, shardID, replicaID, target, identity, nh.effectiveConfigChangeIndex(shardID, configChangeIndex), nh.configChangeOpts(shardID)...))
+	return translateSyncError(nh.host.SyncRequestAddObserverWithIdentity(ctx, shardID, replicaID, target, identity, nh.effectiveConfigChangeIndex(shardID, configChangeIndex), nh.configChangeOpts(shardID)...))
 }
 
 // SyncRequestAddWitnessWithIdentity is SyncRequestAddWitness carrying the node
@@ -1458,7 +1508,7 @@ func (nh *NodeHost) SyncRequestAddWitnessWithIdentity(ctx context.Context, shard
 	if !dbConfig.IsValidAddress(target) {
 		return ErrInvalidAddress
 	}
-	return translateError(nh.host.SyncRequestAddWitnessWithIdentity(ctx, shardID, replicaID, target, identity, nh.effectiveConfigChangeIndex(shardID, configChangeIndex), nh.configChangeOpts(shardID)...))
+	return translateSyncError(nh.host.SyncRequestAddWitnessWithIdentity(ctx, shardID, replicaID, target, identity, nh.effectiveConfigChangeIndex(shardID, configChangeIndex), nh.configChangeOpts(shardID)...))
 }
 
 // NodeIdentity returns this NodeHost's stable node identity — the value
@@ -1498,7 +1548,7 @@ func (nh *NodeHost) SyncRequestAddNonVoting(ctx context.Context, shardID, replic
 	if !dbConfig.IsValidAddress(target) {
 		return ErrInvalidAddress
 	}
-	return translateError(nh.host.SyncRequestAddObserver(ctx, shardID, replicaID, target, nh.effectiveConfigChangeIndex(shardID, configChangeIndex), nh.configChangeOpts(shardID)...))
+	return translateSyncError(nh.host.SyncRequestAddObserver(ctx, shardID, replicaID, target, nh.effectiveConfigChangeIndex(shardID, configChangeIndex), nh.configChangeOpts(shardID)...))
 }
 
 // SyncRequestAddWitness adds a voting witness replica and blocks until
@@ -1510,7 +1560,7 @@ func (nh *NodeHost) SyncRequestAddWitness(ctx context.Context, shardID, replicaI
 	if !dbConfig.IsValidAddress(target) {
 		return ErrInvalidAddress
 	}
-	return translateError(nh.host.SyncRequestAddWitness(ctx, shardID, replicaID, target, nh.effectiveConfigChangeIndex(shardID, configChangeIndex), nh.configChangeOpts(shardID)...))
+	return translateSyncError(nh.host.SyncRequestAddWitness(ctx, shardID, replicaID, target, nh.effectiveConfigChangeIndex(shardID, configChangeIndex), nh.configChangeOpts(shardID)...))
 }
 
 // SyncRequestDeleteReplica removes a replica from the shard and blocks
@@ -1519,7 +1569,7 @@ func (nh *NodeHost) SyncRequestDeleteReplica(ctx context.Context, shardID, repli
 	if err := checkContextDeadline(ctx); err != nil {
 		return err
 	}
-	return translateError(nh.host.SyncRequestRemoveNode(ctx, shardID, replicaID, nh.effectiveConfigChangeIndex(shardID, configChangeIndex)))
+	return translateSyncError(nh.host.SyncRequestRemoveNode(ctx, shardID, replicaID, nh.effectiveConfigChangeIndex(shardID, configChangeIndex)))
 }
 
 // RequestLeaderTransfer requests leadership transfer to the specified
@@ -1703,6 +1753,11 @@ func (nh *NodeHost) SyncRequestSnapshot(ctx context.Context, shardID uint64, opt
 	if err != nil {
 		return 0, translateError(err)
 	}
+	if idx == 0 {
+		// Nothing new since the last snapshot, so none was taken:
+		// dragonboat reports this as ErrRejected.
+		return 0, ErrRejected
+	}
 	return idx, nil
 }
 
@@ -1726,8 +1781,9 @@ func (nh *NodeHost) RequestSnapshot(shardID uint64, opt SnapshotOption, timeout 
 		return nil, translateError(err)
 	}
 	// Not wrapShardRequestState: a snapshot's ErrAborted also means a
-	// transient refusal that a retry clears, so it stays RequestAborted.
-	return wrapRequestState(rs, shardID, cancel, nh.config.NotifyCommit), nil
+	// transient refusal that a retry clears, so it stays RequestAborted. A
+	// request that found nothing new to save reports RequestRejected.
+	return wrapSnapshotRequestState(rs, shardID, cancel, nh.config.NotifyCommit), nil
 }
 
 // ExportSnapshot streams the latest snapshot data for the given shard
@@ -1854,6 +1910,24 @@ func (nh *NodeHost) HasNodeInfo(shardID, replicaID uint64) bool {
 // from ResultC() immediately; it will never block.
 func (nh *NodeHost) QueryRaftLog(shardID, firstIndex, lastIndex, maxSize uint64) (*RequestState, error) {
 	ctx := context.Background()
+	// Dragonboat returns committed entries only: the upper bound is limited
+	// to the commit index, and the range is out of range only when it starts
+	// above it. The host's log also holds entries not yet committed, and the
+	// host exposes no commit index, so the bound is the last applied index,
+	// which never passes the commit index.
+	committed := uint64(0)
+	if firstIndex < lastIndex && maxSize > 0 {
+		if info, infoErr := nh.host.ShardInfo(shardID); infoErr == nil {
+			committed = info.LastApplied
+			if firstIndex > committed {
+				return newResolvedRequestState(RequestResult{
+					code:     RequestOutOfRange,
+					logRange: nh.committedLogRange(shardID, committed),
+				}), nil
+			}
+			lastIndex = min(lastIndex, committed+1)
+		}
+	}
 	protoEntries, err := nh.host.QueryRaftLog(ctx, shardID, firstIndex, lastIndex, maxSize)
 	if err != nil {
 		// A range outside the entries currently retained is not a caller
@@ -1864,7 +1938,7 @@ func (nh *NodeHost) QueryRaftLog(shardID, firstIndex, lastIndex, maxSize uint64)
 		if errors.Is(err, qcLogDB.ErrCompacted) || errors.Is(err, qcLogDB.ErrUnavailable) {
 			return newResolvedRequestState(RequestResult{
 				code:     RequestOutOfRange,
-				logRange: nh.availableLogRange(shardID),
+				logRange: nh.committedLogRange(shardID, committed),
 			}), nil
 		}
 		return nil, translateError(err)
@@ -1923,6 +1997,16 @@ func (nh *NodeHost) availableLogRange(shardID uint64) LogRange {
 	return LogRange{FirstIndex: r.FirstIndex, LastIndex: r.LastIndex + 1}
 }
 
+// committedLogRange is availableLogRange limited to the entries up to
+// committed, as Dragonboat reports the range of a query out of range.
+func (nh *NodeHost) committedLogRange(shardID, committed uint64) LogRange {
+	lr := nh.availableLogRange(shardID)
+	if committed != 0 && lr.LastIndex > committed+1 {
+		lr.LastIndex = max(committed+1, lr.FirstIndex)
+	}
+	return lr
+}
+
 // GetLogReader returns a read-only view of the Raft log for the shard.
 // Dragonboat reports both a closed LogDB and an unknown shard as
 // ErrLogDBNotCreatedOrClosed, so the adapter does the same rather than
@@ -1944,11 +2028,55 @@ func (nh *NodeHost) GetLogReader(shardID uint64) (ReadonlyLogReader, error) {
 // durable removal marker is persisted so the replica stays rejected after
 // a restart; a marker persistence failure is returned as a
 // RemovalMarkerError (the data has already been removed at that point).
+//
+// As in dragonboat, ctx must carry a deadline (ErrDeadlineNotSet
+// otherwise), a running replica is refused at once with
+// ErrShardNotStopped, and a replica that is still stopping (its state
+// machine has not closed yet) is waited for: the removal is retried until
+// it succeeds or ctx ends.
 func (nh *NodeHost) SyncRemoveData(ctx context.Context, shardID, replicaID uint64) error {
-	if err := translateError(nh.host.SyncRemoveData(ctx, shardID, replicaID)); err != nil {
+	if err := checkContextDeadline(ctx); err != nil {
 		return err
 	}
-	return nh.markRemoved(shardID, replicaID)
+	for {
+		if nh.replicaRunning(shardID, replicaID) {
+			return ErrShardNotStopped
+		}
+		err := nh.host.SyncRemoveData(ctx, shardID, replicaID)
+		if err == nil {
+			return nh.markRemoved(shardID, replicaID)
+		}
+		if !removalTransient(err) {
+			return translateError(err)
+		}
+		timer := time.NewTimer(removeDataRetryInterval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return translateError(nh.host.SyncRemoveData(ctx, shardID, replicaID))
+		case <-timer.C:
+		}
+	}
+}
+
+// removeDataRetryInterval is how long SyncRemoveData waits before it
+// retries a removal refused while the replica is still stopping.
+const removeDataRetryInterval = 10 * time.Millisecond
+
+// replicaRunning reports whether the replica is loaded and not stopping:
+// ShardInfo fails once StopShard has claimed the shard.
+func (nh *NodeHost) replicaRunning(shardID, replicaID uint64) bool {
+	info, err := nh.host.ShardInfo(shardID)
+	return err == nil && info.ReplicaID == replicaID
+}
+
+// removalTransient reports whether RemoveData refused the removal only
+// because the replica is still stopping or a start or import holds the
+// shard, so a retry can succeed.
+func removalTransient(err error) bool {
+	return errors.Is(err, quicraft.ErrShardNotStopped) ||
+		errors.Is(err, quicraft.ErrShardNotReady) ||
+		errors.Is(err, quicraft.ErrImportInProgress)
 }
 
 // RemoveData removes all LogDB data for the given shard/replica pair.

@@ -238,15 +238,15 @@ func (w WitnessConfig) GetRequireFullReplicaMajority() bool {
 
 // Config is per-shard Raft configuration. It controls election timing,
 // log compaction, entry size limits, session limits, and compression.
-// The caller must set ShardID and ReplicaID: Host.StartShard refuses zero
-// for either.
+// ShardID and ReplicaID are set internally by Host.StartShard() and
+// should not be set by users directly.
 type Config struct {
 	// ShardID is the globally unique identifier for the Raft shard.
-	// Must not be zero.
+	// Set internally by Host.StartShard().
 	ShardID uint64
 
 	// ReplicaID is the unique identifier for this replica within the shard.
-	// Must not be zero.
+	// Set internally by Host.StartShard().
 	ReplicaID uint64
 
 	// IsObserver marks this replica as a non-voting learner that receives
@@ -402,14 +402,12 @@ type Config struct {
 	// SnapshotLogBytes is the size in bytes of the entries the log store holds
 	// for the shard, applied ones included, at which the shard requests a
 	// snapshot so the log can be compacted and its memory freed. It is checked
-	// when entries are applied and on ticks. It triggers nothing when the log
-	// store does not implement the optional logdb.LogMemoryReporter (the
-	// built-in stores do); keep SnapshotEntries on with such a store.
-	// Zero selects the default: half of MaxInMemLogSize when that limit is
-	// set, otherwise 0 (off). NoLimit turns the byte trigger off, as
+	// when entries are applied and on ticks.
+	// Zero selects the default: half of MaxInMemLogSize, and at least 1,
+	// when that limit is set, otherwise 0 (off). NoLimit turns the byte trigger off, as
 	// SnapshotsDisabled does for SnapshotEntries. When MaxInMemLogSize is
 	// set (neither 0 nor NoLimit), Validate requires NoLimit or a value
-	// below it: a trigger at or above the limit would leave a full shard
+	// below it (or 1 under a one-byte limit): a trigger at or above the limit would leave a full shard
 	// refusing the proposals whose apply triggers the snapshot that frees
 	// it.
 	SnapshotLogBytes uint64
@@ -525,7 +523,12 @@ type Config struct {
 	EntryCompressionType CompressionType
 
 	// Quiesce enables quiescence for idle shards, reducing CPU usage when
-	// there are no pending proposals.
+	// there are no pending proposals. A shard is idle when its leader has
+	// seen no proposal, read or replication for ten election timeouts; it
+	// then sends one liveness heartbeat every ten election timeouts instead
+	// of one every heartbeat interval. The cost is that a dead leader is
+	// noticed later: a quiesced follower campaigns only after thirty
+	// election timeouts without a probe, instead of one to two.
 	Quiesce bool
 
 	// OrderedConfigChange has no effect. Membership changes are always
@@ -755,9 +758,12 @@ func (c *Config) SetDefaults() {
 		c.MaxInMemLogSize = DefaultMaxInMemLogSize
 	}
 	// The snapshot trigger follows the per-shard limit: half of it when the
-	// limit is set, off when the limit is off (0) or removed (NoLimit).
+	// limit is set, off when the limit is off (0) or removed (NoLimit). A
+	// set limit always gets a trigger of at least 1: half of a one-byte
+	// limit is 0, which would turn the trigger off and leave the shard full
+	// after the one entry it admits.
 	if c.SnapshotLogBytes == 0 && c.MaxInMemLogSize != 0 && c.MaxInMemLogSize != NoLimit {
-		c.SnapshotLogBytes = c.MaxInMemLogSize / 2
+		c.SnapshotLogBytes = max(c.MaxInMemLogSize/2, 1)
 	}
 }
 
@@ -895,8 +901,12 @@ func (c *Config) validateSizeLimits() error {
 	}
 	// A byte trigger at or above a set shard log limit is never reached
 	// before the shard refuses proposals, so the log could not be freed.
+	// The one exception is a trigger of 1 under a one-byte limit, the only
+	// trigger that limit has: the shard admits one entry when it holds
+	// nothing, and any entry it then stores reaches the trigger.
 	if c.MaxInMemLogSize != 0 && c.MaxInMemLogSize != NoLimit &&
-		c.SnapshotLogBytes != NoLimit && c.SnapshotLogBytes >= c.MaxInMemLogSize {
+		c.SnapshotLogBytes != NoLimit && c.SnapshotLogBytes >= c.MaxInMemLogSize &&
+		c.SnapshotLogBytes > 1 {
 		return newValidationError("SnapshotLogBytes", "must be < MaxInMemLogSize")
 	}
 	if c.MaxProposalPayloadSize == 0 {

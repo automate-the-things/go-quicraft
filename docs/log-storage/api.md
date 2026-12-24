@@ -34,6 +34,7 @@ type LogDB interface {
     ListNodeInfo() ([]NodeInfo, error)
     SaveBootstrap(shardID, replicaID uint64, bootstrap Bootstrap) error
     GetBootstrap(shardID, replicaID uint64) (Bootstrap, bool, error)
+    RelocateNode(shardID, replicaID uint64, dataDir, snapshotPath string) error
     Close() error
 }
 
@@ -45,8 +46,7 @@ type LogHoldStore interface {
 ```
 
 `LogHoldStore` is optional, like `LogMemoryReporter`: it is not part of
-`LogDB`, so a `LogDB` written against v1.0.0-rc.1 still compiles. waldb and
-memdb implement it. A `LogDB` that does not can hold no hold, and the host
+`LogDB`, so a `LogDB` compiles without it. waldb and memdb implement it. A `LogDB` that does not can hold no hold, and the host
 reads it as holding none.
 
 `LogHold{Index, Term, Cause uint64}` is a replica's log hold: it must not vote
@@ -57,6 +57,11 @@ refuses a hold with a zero `Index` or an unknown `Cause` with
 `ErrInvalidLogHold` (`ValidLogHold` reports the same rule). `ClearLogHold`
 durably ends the hold and does nothing for a replica that has none.
 `RemoveNodeData` drops the hold. Nothing in this release sets one.
+
+`RelocateNode` replaces the `DataDir` of a stopped node's bootstrap record and
+the `Filepath` of its snapshot record together, so that a crash leaves both old
+values or both new ones. For a node with a snapshot and no bootstrap record it
+replaces the path alone. A `LogDB` written against v1.0.0-rc.2 has to add it.
 
 The doc comments on the declaration (`pkg/logdb/logdb.go`) carry the
 per-method contract; [engineering.md](engineering.md) restates what an
@@ -124,7 +129,8 @@ snapshot silently.
 |---|---|
 | `ErrNoState` | no saved hard state for this node |
 | `ErrNoSnapshot` | no saved snapshot |
-| `ErrNoBootstrap` | no saved bootstrap record; `GetBootstrap` does not return it, it answers `(Bootstrap{}, false, nil)` |
+| `ErrNoBootstrap` | no saved bootstrap record; `GetBootstrap` does not return it, it answers `(Bootstrap{}, false, nil)`; from `RelocateNode`, no snapshot record naming a file either |
+| `ErrRelocateSnapshotPath` | `RelocateNode` with a snapshot path for a node that has none recorded, or without one for a node that has. Nothing is changed. |
 | `ErrClosed` | the store is closed |
 | `ErrCompacted` | `low` is at or below the node's compaction floor |
 | `ErrUnavailable` | unknown node, or a range holding no entries |
@@ -193,30 +199,11 @@ persistence change independently. Every field must be persisted; see
 is dropped.
 
 `LogReader` (`NewLogReader(shardID, replicaID, logdb)`) is the read-side
-adapter the Raft peer uses.
-
-```go
-func (lr *LogReader) IndexRange() (first, last uint64) // (0, 0) when it has no entries
-func (lr *LogReader) GetRange(low, high, maxSize uint64) ([]proto.Entry, error)
-func (lr *LogReader) GetRangeCopy(low, high, maxSize uint64) ([]proto.Entry, error)
-func (lr *LogReader) Term(index uint64) (uint64, error)
-func (lr *LogReader) SetRange(firstIndex, length uint64) error
-func (lr *LogReader) SetState(state proto.State)
-func (lr *LogReader) Append(entries []proto.Entry) error
-func (lr *LogReader) PersistBootstrap(entries []proto.Entry, state proto.State) error
-func (lr *LogReader) NodeState() (proto.State, proto.Membership)
-func (lr *LogReader) SetMembership(m proto.Membership)
-func (lr *LogReader) CreateSnapshot(ss proto.Snapshot) error
-func (lr *LogReader) ApplySnapshot(ss proto.Snapshot) error
-func (lr *LogReader) Snapshot() proto.Snapshot
-func (lr *LogReader) RefreshSnapshotFileSize(index, fileSize uint64) error
-func (lr *LogReader) Compact(index uint64) error
-func (lr *LogReader) CompactTo(index uint64) (bool, error)
-```
-
-`GetRange` returns a reused buffer and is for the step worker only; any other
-goroutine uses `GetRangeCopy`, which returns entries the caller owns. `CompactTo`
-is `Compact` that also reports whether the start of the log moved.
+adapter the Raft peer uses. Its `IndexRange` returns the first and last
+available entry indices. The reader holds no entries when the first is above
+the last, as after a snapshot at N with nothing past it, where it returns
+(N+1, N), or when both are 0, for a reader with neither entries nor a
+snapshot.
 
 ```go
 const EntryOverheadBytes = 84
@@ -254,10 +241,7 @@ available; a stub reporting zero on non-Linux).
 `WithCheckEvery(0)` logs a WARN and uses the default. `DiskUsageFunc` is
 `func(dir string) (usedBytes uint64, err error)`.
 At or past the full threshold `SaveState` returns `ErrDiskFull`. A
-`DiskMonitor` can also be built on its own with `NewDiskMonitor`. Its
-`MaybeCheck() error` counts a write and samples when one is due,
-`ForceCheck() error` samples at once, and `WriteCount() uint64` returns the
-count. `DiskSample.Seq` orders the samples of monitors that share a clock.
+`DiskMonitor` can also be built on its own with `NewDiskMonitor`.
 
 A directory has one writer. `Open` takes a non-blocking exclusive lock on
 `dir/LOCK` (flock on unix, `LockFileEx` on Windows) before it replays a
@@ -312,7 +296,7 @@ an offset that is not the clean-prefix end (`ErrRepairOffsetMismatch`,
 (`ErrRepairShardOutOfRange`). A repair discards data, which is why recovery
 never runs one on its own. A repair that fails after it has started deleting
 segments still returns, beside the error, a `RepairResult` whose
-`SegmentsDeleted` lists the segments already removed.
+`SegmentsDeleted` lists the segments already removed or emptied.
 
 ### Re-encrypt a WAL
 
@@ -324,7 +308,8 @@ type SnapshotReencryptFunc func(shardID, replicaID uint64, snap logdb.Snapshot) 
 ```
 
 Copies every node into an empty `dstDir` and returns how many nodes it copied.
-`dstDir` must be absent or empty; this is checked before anything is created
+`dstDir` must be absent or empty (a lock file left by an earlier open does
+not count); this is checked before anything is created
 or changed there, and any other destination is refused with a
 `*ReencryptError` whose `Op` is `"dest-not-empty"`, wrapping `fs.ErrExist`. A
 destination another opener holds is refused as before (`Op` `"open-dest"`,
@@ -410,7 +395,8 @@ Sentinels: `ErrCorruptedRecord`, `ErrMidSegmentCorruption`,
 `ErrSnapshotReencryptRequired`, the replay decode errors
 (`ErrTruncatedEntryRecord`, `ErrTruncatedStateRecord`,
 `ErrTruncatedSnapshotRecord`, `ErrTruncatedBootstrapRecord`,
-`ErrTruncatedCompactionRecord`), the option errors (`ErrEmptyWALDir`,
+`ErrTruncatedCompactionRecord`, `ErrTruncatedRelocateRecord`),
+`ErrRelocateRecordUnresolved`, the option errors (`ErrEmptyWALDir`,
 `ErrInvalidBlockSize`, `ErrInvalidMaxFileSize`, `ErrSegmentTooSmallForEntry`)
 and the repair sentinels above.
 
@@ -420,14 +406,7 @@ Typed errors: `*SegmentCorruptionError`, `*RecoveryError`, `*DBOpenError`,
 `*DirSyncError`, `*DiskUsageError`, `*CompactionDeleteError`,
 `*CompactionReadDirError`, `*ReencryptError`, `*WALFormatVersionError`,
 `*WALGeometryMismatchError`, `*RepairOffsetMismatchError`,
-`*WriteBootstrapBatchModeError`.
-
-Fields that help to find the cause: `SegmentReadError.Offset` is the file offset
-of the failed read; `WALWriteError.WriteErr`, `TruncateErr` and `SwitchErr` are
-the failed write and the two steps of its recovery; `BatchWriteError.WriteErr`
-is the failed write and `DiscardErrors` holds the rollback failures, one per
-shard; `WALFormatVersionError.Supported` is the version this build reads; `RepairOffsetMismatchError.Requested` is the
-offset the caller gave.
+`*WriteBootstrapBatchModeError`, `*RelocateError`.
 
 `IsCleanRefusal(err, cause error) bool` reports whether `err` is a write refused
 because of `cause` with nothing left behind: the error wraps `cause` and carries

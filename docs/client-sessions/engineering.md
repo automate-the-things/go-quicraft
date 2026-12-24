@@ -248,11 +248,8 @@ Nothing is mutated unless both pass. `index` becomes `registeredIndex` and
 - `ErrSessionNotFound` if the client is not registered.
 - `ErrSessionNotFound` if `index < registeredIndex`: the entry belongs to an
   earlier incarnation of the same client ID (expired, then re-registered with a
-  persisted ID). This is a guard only: entries apply in index order, so an entry
-  applied after the re-registration has a higher index. An old session's
-  proposal appended after the re-registration is treated as the new session's
-  proposal; see [Choose the client ID
-  yourself](user.md#choose-the-client-id-yourself).
+  persisted ID). The new incarnation starts with an empty cache, so without this
+  floor the stale entry would look new and apply twice.
 - `ErrResponseEvicted` if `seriesID <= respondedTo`: already acknowledged and
   evicted.
 - The cached result and `true` if present (`lastActiveIndex` advances).
@@ -309,7 +306,7 @@ restored count cannot disagree with the table.
 |---|---|
 | `ErrSessionAlreadyExists` | `Register` on an active client ID |
 | `ErrSessionNotFound` | unknown client, or an entry below `registeredIndex` |
-| `ErrSessionLimitExceeded` | shard or owner cap; the host reports it as `*SessionError` wrapping `ErrInvalidOperation`, never as `quicraft.ErrTooManySessions` |
+| `ErrSessionLimitExceeded` | shard or owner cap; the public `quicraft.ErrTooManySessions` is an alias of `quicraft.ErrSessionLimitExceeded` |
 | `ErrResponseLimitExceeded` | cache full after eviction; becomes `ResultSessionExpired` |
 | `ErrResponseEvicted` | series already acknowledged and evicted; becomes `ResultSessionExpired` |
 | `ErrSnapshotCorrupted` | sentinel matched by `*BoundsError` when a decoded count exceeds its limit |

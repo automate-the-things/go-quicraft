@@ -177,6 +177,18 @@ type LogDB interface {
 	// ErrSnapshotOutOfDate. A snapshot newer than the log removes no entry:
 	// only RemoveEntriesTo does. A node RemoveNodeData retired returns
 	// ErrReplicaRetired, and a closed store ErrClosed.
+	//
+	// After an error the caller may delete the snapshot's files, so a failed
+	// call must say when its record may still be replayed at the next open: it
+	// returns waldb.ErrDBPoisoned joined with the cause (errors.Join, or an
+	// error with several causes), or an error that carries a
+	// *waldb.BatchWriteError or a *waldb.WALWriteError. ErrDBPoisoned alone,
+	// or under single-error wrapping, states that this call wrote nothing, as
+	// does every other error. A store that wraps another keeps its errors on
+	// the errors.Is/As chain in this shape. The host takes ErrDBPoisoned alone
+	// as "nothing written" only from waldb itself: after ErrDBPoisoned in any
+	// shape from another store, one that wraps waldb included, an import keeps
+	// the snapshot's files.
 	SaveSnapshot(shardID uint64, replicaID uint64, snapshot Snapshot) error
 
 	// GetSnapshot returns the most recent snapshot metadata for the given node.
@@ -212,6 +224,25 @@ type LogDB interface {
 	// The bool return value indicates whether bootstrap info was found: a
 	// node without it returns (Bootstrap{}, false, nil), not ErrNoBootstrap.
 	GetBootstrap(shardID uint64, replicaID uint64) (Bootstrap, bool, error)
+
+	// RelocateNode records that a stopped node continues under another data
+	// directory: it replaces the DataDir of the node's bootstrap record and
+	// the Filepath of its snapshot record, both at once. Durable backends
+	// write it as one record, so after a crash either both fields hold their
+	// old values or both hold the new ones. dataDir "" is a stated value, as
+	// in SaveBootstrap. Nothing else changes: not the addresses, the hard
+	// state, the log or the snapshot's index.
+	//
+	// A node with a snapshot record naming a file and no bootstrap record
+	// (one that joined before joins were recorded) has only its snapshot
+	// Filepath replaced, and no bootstrap record is created.
+	//
+	// It returns ErrNoBootstrap when the node has neither a bootstrap record
+	// nor a snapshot record naming a file, ErrRelocateSnapshotPath when snapshotPath is "" for a node whose
+	// snapshot record names a file or is not "" for a node with none, and
+	// ErrReplicaRetired for a node RemoveNodeData removed. The caller makes
+	// sure the node is not running.
+	RelocateNode(shardID uint64, replicaID uint64, dataDir string, snapshotPath string) error
 
 	// Close closes the LogDB and releases resources.
 	Close() error
@@ -322,8 +353,9 @@ type BarrierShardEnumerator interface {
 // NOT the same question as "is this LogDB encrypted". waldb.DB implements
 // PerBarrierEpochAwareLogDB whether or not it was opened WithBarrier, so a type
 // assertion accepts a store that writes every command to disk in cleartext. The
-// states below separate the two facts a caller must not conflate: reaching
-// durable storage at all, and being sealed once there.
+// three states below are the smallest set that separates the two facts a caller
+// must not conflate: reaching durable storage at all, and being sealed once
+// there.
 type AtRestProtection uint8
 
 const (

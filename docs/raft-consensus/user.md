@@ -202,11 +202,8 @@ hostCfg.EventListener = &config.EventListener{
 `OnShardFailed` and the snapshot and compaction notifications
 (`OnSnapshotCreated`, `OnSnapshotCompacted`, `OnSnapshotRecovered`,
 `OnLogCompacted`, `OnLogDBCompacted`, `OnSnapshotRejected`) run on a dedicated
-goroutine that holds no engine lock, so your handler may call any `Host` API
-except `Close`, including the synchronous `StopShard`. Move a call that waits
-for a later notification to another goroutine: `ExecuteOnLeader` waits for the
-next `OnLeaderUpdated` while no leader is known, and that cannot run until your
-handler returns. The other `EventListener` callbacks run on
+goroutine that holds no engine lock, so your handler may call any `Host` API,
+including the synchronous `StopShard`. The other `EventListener` callbacks run on
 the goroutine that produced the event and must return quickly without calling
 back into the `Host`. Do not assume any ordering
 between the two groups.
@@ -294,8 +291,8 @@ defect; report it.
 
 **Everything stalls after a listener callback, or `Host.Close` never returns**:
 a callback that does not run on the dispatcher is blocking or calling back into the
-`Host`. Only the dispatched callbacks listed above may do that, and even they must
-not call `Host.Close`: it waits for the callback to return. `Host.Close` also waits for every `Update` in progress, so a state machine that blocks in
+`Host`. Only the dispatched callbacks listed above may do that. `Host.Close`
+also waits for every `Update` in progress, so a state machine that blocks in
 `Update` blocks `Close`.
 
 **Two replicas disagree about applied state**: not a consensus bug. Consensus
