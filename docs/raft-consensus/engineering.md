@@ -768,7 +768,9 @@ states:
 ```
 
 **Probe**: one message in flight, gated by `probeSent`. The leader waits for
-the response to discover the follower's position.
+the response to discover the follower's position. A `HeartbeatResp` repeats
+the probe only when no `Replicate` of the current term to that peer still
+waits to be sent.
 
 **Replicate**: sliding window of up to `maxInflightMsgs` (256) entries in
 flight. `rm.next` advances optimistically on send.
