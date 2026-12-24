@@ -183,8 +183,15 @@ func ReencryptSized(srcDir string, srcBarrier WALBarrier, dstDir string, dstBarr
 	if dstBarrier != nil {
 		dstOpts = append(dstOpts, WithBarrier(dstBarrier))
 	}
+	dstOpts = append(dstOpts, withRequireEmpty())
 	dst, err := Open(dstDir, dstOpts...)
 	if err != nil {
+		// The early check ran before the lock: a writer that filled the
+		// destination since is refused by Open, under the lock.
+		var notEmpty *walRootNotEmptyError
+		if errors.As(err, &notEmpty) {
+			return 0, &ReencryptError{Op: "dest-not-empty", Err: notEmpty}
+		}
 		return 0, &ReencryptError{Op: "open-dest", Err: err}
 	}
 	// The DESTINATION close is NOT: DB.Close flushes, truncates and closes every
@@ -242,23 +249,12 @@ func checkReencryptDest(dstDir string, opts []Option) error {
 	for _, opt := range opts {
 		opt(&o)
 	}
-	entries, err := o.fs.ReadDir(dstDir)
+	found, hasLock, err := scanWALRoot(o.fs, dstDir)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil
 		}
 		return &ReencryptError{Op: "open-dest", Err: &DBOpenError{Dir: dstDir, Err: err}}
-	}
-	var found string
-	hasLock := false
-	for _, de := range entries {
-		if de.Name() == walLockFilename && !de.IsDir() {
-			hasLock = true
-			continue
-		}
-		if found == "" {
-			found = de.Name()
-		}
 	}
 	if found == "" {
 		return nil
@@ -273,9 +269,49 @@ func checkReencryptDest(dstDir string, opts []Option) error {
 				"dir", dstDir, "error", cerr)
 		}
 	}
-	return &ReencryptError{Op: "dest-not-empty", Err: fmt.Errorf(
-		"waldb: re-encryption destination %s is not empty (it holds %q): %w",
-		dstDir, found, fs.ErrExist)}
+	return &ReencryptError{Op: "dest-not-empty", Err: &walRootNotEmptyError{dir: dstDir, found: found}}
+}
+
+// withRequireEmpty makes Open refuse a root that holds anything but the lock
+// file; see dbOptions.requireEmpty.
+func withRequireEmpty() Option {
+	return func(o *dbOptions) {
+		o.requireEmpty = true
+	}
+}
+
+// walRootNotEmptyError reports a WAL root that had to be empty and is not. It
+// wraps fs.ErrExist.
+type walRootNotEmptyError struct {
+	dir   string
+	found string
+}
+
+func (e *walRootNotEmptyError) Error() string {
+	return fmt.Sprintf("waldb: re-encryption destination %s is not empty (it holds %q): %v",
+		e.dir, e.found, fs.ErrExist)
+}
+
+func (e *walRootNotEmptyError) Unwrap() error { return fs.ErrExist }
+
+// scanWALRoot reads dir and returns the name of its first entry that is not
+// the lock file (empty if there is none) and whether the lock file is there.
+// A lock file left by an earlier open does not make the root non-empty.
+func scanWALRoot(fsys FS, dir string) (found string, hasLock bool, err error) {
+	entries, err := fsys.ReadDir(dir)
+	if err != nil {
+		return "", false, err
+	}
+	for _, de := range entries {
+		if de.Name() == walLockFilename && !de.IsDir() {
+			hasLock = true
+			continue
+		}
+		if found == "" {
+			found = de.Name()
+		}
+	}
+	return found, hasLock, nil
 }
 
 // closeReencryptSource closes the source DB of a Reencrypt and leaves its

@@ -238,6 +238,11 @@ type dbOptions struct {
 	diskMonOpts     []DiskMonitorOption
 	metrics         LogDBMetrics
 	fs              FS
+	// requireEmpty makes Open refuse, under the directory lock, a root that
+	// holds anything but the lock file. Re-encryption sets it for the
+	// destination only: its early check runs before the lock is taken, and a
+	// writer that fills the directory in between is caught here.
+	requireEmpty bool
 }
 
 // defaultDBOptions returns options with production defaults.
@@ -883,6 +888,21 @@ func Open(dir string, opts ...Option) (*DB, error) {
 		if err := lock.Close(); err != nil {
 			slog.Debug("waldb: releasing the directory lock after a failed open failed",
 				"dir", dir, "error", err)
+		}
+	}
+
+	// A destination that must be empty is checked under the lock, before the
+	// format marker is read or written: what an earlier holder left is never
+	// replayed or added to.
+	if o.requireEmpty {
+		found, _, scanErr := scanWALRoot(o.fs, dir)
+		if scanErr != nil {
+			releaseLock()
+			return nil, &DBOpenError{Dir: dir, Err: scanErr}
+		}
+		if found != "" {
+			releaseLock()
+			return nil, &walRootNotEmptyError{dir: dir, found: found}
 		}
 	}
 

@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -223,6 +224,66 @@ func TestReencrypt_AcceptsAnAbsentOrEmptyDestination(t *testing.T) {
 				t.Fatalf("destination entry range = (%d, %d), want (1, 6)", first, length)
 			}
 		})
+	}
+}
+
+// fillOnLockFS runs fill once, on the first LockDir of dir, before it takes
+// the lock: a writer that fills the directory between the early check and the
+// open.
+type fillOnLockFS struct {
+	FS
+	dir    string
+	filled bool
+	fill   func()
+}
+
+func (f *fillOnLockFS) LockDir(dir, name string) (io.Closer, error) {
+	if dir == f.dir && !f.filled {
+		f.filled = true
+		f.fill()
+	}
+	return f.FS.(DirLocker).LockDir(dir, name)
+}
+
+// TestReencrypt_RefusesADestinationFilledAfterTheCheck verifies a destination
+// that another run fills after the early check passed is refused by the open,
+// under the lock, and left holding only what that run wrote.
+func TestReencrypt_RefusesADestinationFilledAfterTheCheck(t *testing.T) {
+	srcDir := filepath.Join(t.TempDir(), "wal")
+	otherDir := filepath.Join(t.TempDir(), "other")
+	dstDir := filepath.Join(t.TempDir(), "wal.new")
+	writePlainWAL(t, srcDir, 3, 1, 6)
+	writePlainWAL(t, otherDir, 77, 2, 4)
+
+	var before map[string][]byte
+	wrapped := &fillOnLockFS{FS: defaultFS(), dir: dstDir, fill: func() {
+		if n, err := Reencrypt(otherDir, nil, dstDir, nil, nil); err != nil || n != 1 {
+			t.Fatalf("the other run = (%d, %v), want (1, nil)", n, err)
+		}
+		before = treeImage(t, dstDir)
+	}}
+
+	n, err := Reencrypt(srcDir, nil, dstDir, nil, nil, WithFS(wrapped))
+	if !wrapped.filled {
+		t.Fatal("the destination was never locked: the test would prove nothing")
+	}
+	requireDestNotEmpty(t, err)
+	if n != 0 {
+		t.Fatalf("the refused run reported %d nodes migrated, want 0", n)
+	}
+	requireSameTree(t, dstDir, before)
+
+	db, err := Open(dstDir)
+	if err != nil {
+		t.Fatalf("Open destination: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	nodes, err := db.ListNodeInfo()
+	if err != nil {
+		t.Fatalf("ListNodeInfo: %v", err)
+	}
+	if len(nodes) != 1 || nodes[0].ShardID != 77 || nodes[0].ReplicaID != 2 {
+		t.Fatalf("destination holds %v, want only the other run's node 77/2", nodes)
 	}
 }
 
