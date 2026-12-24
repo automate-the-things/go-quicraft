@@ -756,8 +756,10 @@ Host.Close()
   |  4. Stop the pending-request sweeper: close(sweepStopC), <-sweepDone
   |  5. Close the leader-exec router: local callers get ErrStopped, handlers
   |     serving remote callers see their context end, and Close waits for them;
-  |     a remote caller whose handler ended so is answered as deposed and
-  |     retries on the next leader
+  |     a remote caller whose handler returned its context's error is
+  |     answered as deposed and retries on the next leader; Close refused
+  |     host calls at step 1, so a handler that returns another error (an
+  |     ErrClosed from a host call) is a handler failure, *LeaderHandlerError
   |  6. engine.Stop() (ordered, below), then wait for wire-version switches
   |     in progress
   |  7. transportSender.Wait(): join snapshot sends the step workers started

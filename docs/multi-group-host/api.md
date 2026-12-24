@@ -1082,25 +1082,29 @@ retries included, as a proposal or a read is; a deadline of the caller's own
 is kept, however long. The bound is released once the call has returned and
 its last in-process execution has ended: a handler the call abandoned keeps
 its `ctx` until it returns. `Close` waits for every execution it is running,
-for remote and local callers, so a handler must honour `ctx`; a remote caller
-whose handler ended because its leader's host closed is answered as by a
-deposed leader and retries on the next one. Handlers run concurrently; one host executes at most 1024 remote requests at
+for remote and local callers, so a handler must honour `ctx`. A remote caller
+whose handler returned its `ctx`'s error because its leader's host closed is
+answered as by a deposed leader and retries on the next one. `Close` refuses
+host calls with `ErrClosed` before it ends handler contexts, so a handler that
+returns another error, such as an `ErrClosed` from a host call, is a handler
+failure: the caller gets a `*LeaderHandlerError`, even after its `ctx` ended.
+Handlers run concurrently; one host executes at most 1024 remote requests at
 once.
 
 **Errors:**
 
 | Error | Meaning |
 |---|---|
-| `*LeaderUnavailableError` | `ctx`, or the five-minute bound of a `ctx` without a deadline, ended while waiting for a leader. `errors.Is` matches `ErrNoLeader` (none known) or `ErrLeadershipChanged` (leadership moving), and `ErrTimeout` or `ErrCanceled`. Temporary. The handler may have run under an earlier term. |
+| `*LeaderUnavailableError` | `ctx`, or the five-minute bound of a `ctx` without a deadline, ended while waiting for a leader. `errors.Is` matches `ErrNoLeader` (none known) or `ErrLeadershipChanged` (leadership moving), and `ErrTimeout` or `ErrCanceled`. Temporary. The handler may have run. |
 | `ErrTimeout` / `ErrCanceled` | `ctx` had already ended when the call was made, or ended with an attempt still in flight to a leader the view still names. `ErrTimeout` also ends a call whose `ctx` has no deadline after five minutes. The handler may have run. |
 | `*LeaderHandlerError` | The handler ran and failed, panicked, ended its goroutine with `runtime.Goexit`, or returned a reply over the payload limit. Carries the leader, the term and the error text. |
 | `ErrLeaderHandlerNotRegistered` | The leader has no handler for the shard. This leader did not run the request; an attempt under an earlier term may have. |
 | `ErrBusy` | The leader is already executing 1024 remote requests. This leader ran nothing; an attempt under an earlier term may have run. |
 | `ErrShardPaused` | This replica's shard, or the leader's, is paused by `PauseShard`. That leader did not run the request; an attempt under an earlier term may have. `Temporary` |
 | `ErrBarrierSealed` | This replica's barrier, or the leader's, is sealed. That leader did not run the request; an attempt under an earlier term may have. |
-| `*EntryTooLargeError` | The request exceeds the shard's proposal payload limit. |
-| `ErrStopped` | The shard or the host stopped while the request waited. |
-| `ErrShardFailed` | This replica's failure latch tripped (an apply or persistence failure). Permanent until the shard is reloaded. |
+| `*EntryTooLargeError` | The request exceeds the shard's proposal payload limit. This leader ran nothing; an attempt under an earlier term may have run. |
+| `ErrStopped` | The shard or the host stopped while the request waited. The handler may have run. |
+| `ErrShardFailed` | This replica's failure latch tripped (an apply or persistence failure). Permanent until the shard is reloaded. The handler may have run. |
 | `ErrClosed`, `ErrDraining`, `ErrShardNotFound` | Refused before anything was sent. |
 
 `RegisterLeaderHandler` returns `ErrClosed` on a closed host and
