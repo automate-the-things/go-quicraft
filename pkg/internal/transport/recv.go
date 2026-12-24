@@ -595,9 +595,10 @@ func (t *QUICTransport) handleStream(inboundConn *quic.Conn, stream *quic.Stream
 		// connection property, so this is a cheap repeated read, not a new
 		// handshake decision.
 		//
-		// 0-RTT is default-off, and this node never SENDS early data
-		// (dialAndPool uses Dial, not DialEarly), so enabling it today buys
-		// latency only for non-quicraft clients — all risk, no benefit.
+		// No client can send early data to this listener today: early data
+		// needs a resumed TLS session, and the listener issues no session
+		// ticket (buildMTLSTLS sets SessionTicketsDisabled). The check stays
+		// as a second line of defence.
 		if inboundConn != nil && inboundConn.ConnectionState().Used0RTT {
 			cnt := t.zeroRTTRefusals.Add(1)
 			if LogSampled(&t.lastZeroRTTLog, protocolViolationLogInterval) {

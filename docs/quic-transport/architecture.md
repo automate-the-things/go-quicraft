@@ -23,8 +23,9 @@ QUIC 1.0 (RFC 9000) gives:
 
 - **Multiplexed streams**, so one stalled shard does not head-of-line-block
   the others. This is the reason for the choice; the rest is a bonus.
-- **Built-in TLS 1.3.** 0-RTT is available and off by default, because 0-RTT
-  data is replayable.
+- **Built-in TLS 1.3.** Members resume no TLS session, so there is no 0-RTT:
+  `Enable0RTT` is still accepted, and still requires `MTLSConfig`, but has no
+  effect.
 - **Stream 0 reserved for heartbeats**, pre-opened per connection and reused
   across ticks. Heartbeats also ride a separate priority channel drained ahead
   of data, so a large replication batch cannot delay one past the election

@@ -33,15 +33,16 @@ authenticated. The properties that made QUIC the right substrate:
 - **No session resumption.** No TLS session is resumed between members: the
   client keeps no session cache and the server issues no session tickets, so
   every connection, a reconnect included, is a full handshake that verifies the
-  chain against the current pool and checks the leaf for revocation. A
+  chain against the current pool and, when `RevocationConfig` is set, checks the
+  leaf for revocation. A
   reconnect costs one certificate flight and one handshake signature per side;
   TLS 1.3 resumption without early data saves no round trip.
 
-0-RTT exists as a config knob (`Enable0RTT`) but buys this library nothing and
-is off by default. 0-RTT data is replayable (RFC 9001 §8), the dial path uses
-`Dial` rather than `DialEarly` so this node never *sends* early data, and the
-receive path refuses any message frame or snapshot that arrived over 0-RTT.
-Turning it on only opens a replay surface for non-quicraft clients.
+`Enable0RTT` has no effect. Early data needs a resumed TLS session, and members
+resume none, so no connection carries early data whatever the value. The option
+is still accepted and still requires `MTLSConfig`. The receive path still
+refuses any message frame or snapshot that arrived over 0-RTT, as a second line
+of defence: 0-RTT data is replayable (RFC 9001 §8).
 
 The transport is implemented in `pkg/internal/transport/` as a concrete
 `QUICTransport` type. There is no `Transport` interface: the engine holds
@@ -1408,8 +1409,10 @@ at-rest side.
   config and `GetConfigForClient` returns it, so every path that serves a
   handshake, before and after `ReloadMTLS`, has tickets disabled
   (`TestMTLSConfig_NoTicketsNoCache`). A session can therefore never carry a
-  chain the current pool did not verify, or a leaf revoked since: every
-  handshake verifies the chain and runs `VerifyConnection`. The cost is the
+  chain the current pool did not verify: every handshake verifies the chain
+  against the current pool. When `RevocationConfig` is set, every handshake also
+  runs `VerifyConnection`, so no connection carries a leaf revoked since; without
+  it no leaf is revocation-checked. The cost is the
   certificate flight, one chain verification and one handshake signature per
   side per reconnect; connections are pooled and long-lived, so it is paid on
   reconnects only (a leaf key in hardware pays one hardware signature per
@@ -1720,7 +1723,7 @@ is dropped at Debug level and counted as `unresolved_target`.
 | `SendBatchMaxSize`              | int           | 64 KB          | Initial capacity of pooled send buffers; it does not cap a batch |
 | `UDPRecvBufSize`                | int           | 7 MB           | `SO_RCVBUF`; 0 takes the default, a negative value leaves the OS default |
 | `UDPSendBufSize`                | int           | 7 MB           | `SO_SNDBUF`; 0 takes the default, a negative value leaves the OS default |
-| `Enable0RTT`                    | bool          | false          | 0-RTT reconnection; replayable, and the receive path refuses 0-RTT frames anyway |
+| `Enable0RTT`                    | bool          | false          | No effect: members resume no TLS session, so there is no early data; still accepted, still requires `MTLSConfig` |
 | `DisableCompression`            | bool          | false          | Disable Snappy compression           |
 | `TransportDisabled`             | bool          | false          | Skip mTLS validation and skip building the transport (same effect as `WithoutTransport()`) |
 

@@ -105,7 +105,8 @@ func parseCACertificates(caPEM []byte) ([]*x509.Certificate, error) {
 // No TLS session is ever resumed between members: the client keeps no
 // session cache and the server issues no session tickets, so every
 // connection, a reconnect included, is a full handshake that verifies the
-// peer's chain against the current pool and checks its leaf for revocation.
+// peer's chain against the current pool and, when a revocation checker is
+// provided (RevocationConfig is set), checks its leaf for revocation.
 // The cost is one certificate flight and one handshake signature per side
 // per reconnect; connections are pooled and long-lived, so it is paid on
 // reconnects only.
@@ -146,8 +147,10 @@ func buildMTLSTLS(mtls *MTLSConfig, checker *revocation.Checker) (*tlsPair, erro
 
 	// Build the VerifyConnection callback when revocation checking is enabled.
 	// VerifyConnection runs after the chain is verified on every handshake.
-	// No session is resumed (see the function comment), so every connection
-	// is revocation-checked against the leaf it presented in that handshake.
+	// No session is resumed (see the function comment), so with a checker
+	// every connection is revocation-checked against the leaf it presented in
+	// that handshake. Without one, the chain is still verified against the
+	// current pool on every handshake, but no leaf is revocation-checked.
 	var verifyConn func(tls.ConnectionState) error
 	if checker != nil {
 		// The pair's own issuer snapshot, parsed from the bundle its pool
