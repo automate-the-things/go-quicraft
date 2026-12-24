@@ -937,7 +937,7 @@ does not hold, or for an identity the artifact's tombstones hold, is refused.
 
 | Error | Condition |
 |---|---|
-| `ErrClosed` | Host closed |
+| `ErrClosed` | Host closed, including a `Close` that began while the import ran: `Close` cancels the import, which rolls back, and waits for it. A reader blocked in `Read` holds `Close` until `Read` returns |
 | `ErrInvalidOperation` (wrapped) | The shard is running (including one started while the import waited for its lock), there is no LogDB, or this host holds data for more than one replica of the shard. Remove the stale replica's data (`RemoveData`) first. Also returned while an earlier `RemoveData` of the replica is pending (it failed or crashed after recording its intent): retry `RemoveData` to finish it |
 | `ErrShardNotFound` | This host has no record of the shard. Start it here once, stop it, then import. No option replaces the record |
 | `*ImportLayoutUnknownError` | Layout not discoverable and none supplied |
@@ -1580,6 +1580,15 @@ that writes were lost.
 
 A concurrent or repeated `Close` blocks until the running shutdown finishes, then
 returns the same error.
+
+`Close` waits for a `StopShard` or `StopReplica` already running when it began.
+The stopped state machine's `Close` error is returned to the stop's caller and
+joined into `Close`'s result. It also cancels an `ImportSnapshot` already
+running, which returns `ErrClosed`, and waits for it before it releases
+`NodeHostDir`. A reader blocked in `Read` holds `Close` until `Read` returns. A
+snapshot send still running when the engine stops is waited for with no
+timeout; it ends at its chunk deadlines, and `Close` logs a WARN once the wait
+passes 2 seconds.
 
 Order: mark the host closed and fire `OnNodeHostShuttingDown` (first caller
 only), drain, stop key rotation, stop the pending-request sweeper, end every
