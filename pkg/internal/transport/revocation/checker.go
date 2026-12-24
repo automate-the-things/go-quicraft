@@ -281,8 +281,9 @@ type issuerSets struct {
 // are cached with configurable TTL to avoid per-handshake HTTP calls.
 //
 // Checker is safe for concurrent use by multiple goroutines. The TLS
-// handshake path (IsRevoked) uses read locks and atomic cache lookups
-// to minimize contention with the background CRL reload goroutine.
+// handshake path (IsRevokedUnder) takes only read locks on the CRL state and
+// the OCSP cache, and loads the issuer sets atomically, to minimize
+// contention with the background CRL reload goroutine.
 type Checker struct {
 	// mu protects revokedSet, adminRevoked, crlHashes, and crlCurrent.
 	mu         sync.RWMutex
@@ -471,7 +472,6 @@ func containsCert(set []*x509.Certificate, cert *x509.Certificate) bool {
 	return slices.ContainsFunc(set, cert.Equal)
 }
 
-// issuerSet returns the current candidate issuers.
 // issuerSnapshot returns the current issuer sets as one value. A lookup that
 // needs both sets reads them from one snapshot. It never returns nil.
 func (c *Checker) issuerSnapshot() *issuerSets {

@@ -152,9 +152,9 @@ key does not.
 
 ## Trust boundary
 
-- **Per-shard authorization is a deny-list**, not an allow-list. A removed
-  member's messages, and any connection presenting a removed identity, are
-  refused for that shard. Details in [`engineering.md`](engineering.md).
+- **Every inbound sender must prove which replica it is.** A removed member's
+  messages, any connection presenting a removed identity, and a sender that no
+  configuration this replica holds names are refused for that shard. Details in [`engineering.md`](engineering.md).
 - **A config change is a proposal**, so it inherits the same authorization as
   any other: the sender must be a committed member of the shard.
 - **Membership travels inside snapshots**, so importing a snapshot changes who
