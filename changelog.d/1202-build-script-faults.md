@@ -1,8 +1,9 @@
 ### Fixed
 
-- The benchmark comparison names no winner when the best value is shared
-  (#1202); it used to pick one of the equal systems at random. Its report prints `tie` for such a metric, and the
-  speedup lines also when both metrics tie.
+- The benchmark comparison report names no winner when the best value is
+  shared (#1202); it used to pick one of the equal systems at random. The
+  terminal report prints `tie` for such a metric, and the speedup lines also
+  when both metrics tie.
 - `make bench-compare` and `make bench-baseline` record a tree with untracked
   Go or assembly files as dirty, since `go test -c` compiles them (#1202).
 - The devcontainer image tags follow `tools/gotestsum/go.mod` and `go.sum`,
