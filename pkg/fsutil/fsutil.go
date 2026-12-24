@@ -15,6 +15,7 @@
 package fsutil
 
 import (
+	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -167,18 +168,42 @@ func SyncDirChainWith(syncDir func(string) error, leaf, stopAt string) error {
 // MkdirAllSynced creates path and any missing parents with perm, then fsyncs
 // each directory it created and the pre-existing parent of the topmost one, so
 // every new directory entry is durable. For an existing path it fsyncs path
-// alone.
+// and its parent, so a call repeated after one that failed before the
+// parent's sync makes the entry naming path durable; a parent that cannot be
+// opened for lack of permission is tolerated, and a path without a parent
+// (the root, ".") is synced once. Ancestors above the parent are not synced
+// on such a repeat: when the failed call created several levels, the repeat
+// makes durable only path and the entry that names it.
 func MkdirAllSynced(path string, perm fs.FileMode) error {
 	return MkdirAllSyncedWith(osFS{}, SyncDir, path, perm)
 }
 
 // MkdirAllSyncedWith performs MkdirAllSynced through fsys, fsyncing each
 // directory with syncDir. The deepest existing ancestor is recorded before the
-// MkdirAll, so the chain sync covers exactly the directories it created.
+// MkdirAll, so the chain sync covers exactly the directories it created and
+// the parent of the topmost one; for a path that already existed it syncs the
+// path and its parent, as MkdirAllSynced describes.
 func MkdirAllSyncedWith(fsys FS, syncDir func(string) error, path string, perm fs.FileMode) error {
 	stopAt := DeepestExistingAncestorWith(fsys.Stat, path)
 	if err := fsys.MkdirAll(path, perm); err != nil {
 		return err
 	}
-	return SyncDirChainWith(syncDir, path, stopAt)
+	leaf := filepath.Clean(path)
+	if filepath.Clean(stopAt) != leaf {
+		return SyncDirChainWith(syncDir, path, stopAt)
+	}
+	// path existed before the call. An earlier call may have created it and
+	// failed before its parent's entry was durable, so the parent is synced
+	// too.
+	if err := syncDir(leaf); err != nil {
+		return err
+	}
+	parent := filepath.Dir(leaf)
+	if parent == leaf {
+		return nil
+	}
+	if err := syncDir(parent); err != nil && !errors.Is(err, fs.ErrPermission) {
+		return err
+	}
+	return nil
 }
