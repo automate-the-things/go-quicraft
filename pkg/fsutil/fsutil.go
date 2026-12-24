@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 )
 
 // Dir is the handle SyncDirWith needs from an opened directory.
@@ -202,8 +203,22 @@ func MkdirAllSyncedWith(fsys FS, syncDir func(string) error, path string, perm f
 	if parent == leaf {
 		return nil
 	}
-	if err := syncDir(parent); err != nil && !errors.Is(err, fs.ErrPermission) {
+	// The parent is outside what this call created, so a parent this
+	// process may not open (permission), or whose filesystem has no
+	// directory sync (EINVAL, ENOTSUP), does not refuse the call. Every error
+	// of the directory itself, above, and every other error of the parent is
+	// returned.
+	if err := syncDir(parent); err != nil && !parentSyncTolerable(err) {
 		return err
 	}
 	return nil
+}
+
+// parentSyncTolerable reports whether a failed sync of an existing
+// directory's parent is one MkdirAllSyncedWith tolerates: the parent may not
+// be opened, or its filesystem does not support a directory sync.
+func parentSyncTolerable(err error) bool {
+	return errors.Is(err, fs.ErrPermission) ||
+		errors.Is(err, syscall.EINVAL) ||
+		errors.Is(err, syscall.ENOTSUP)
 }
