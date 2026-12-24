@@ -47,6 +47,7 @@ package errfs_test
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -230,7 +231,14 @@ var walWriteOps = []string{errfs.OpWriteAt, errfs.OpWrite}
 // walSyncOps is the flush an acknowledgement rests on.
 var walSyncOps = []string{errfs.OpSync}
 
+// errSweepSkip is what a sweep's writeFn returns when the fault stopped it
+// before the write under test, for example in Open: the sweep moves to the
+// next target. It carries the earlier failure as text only, so it never wraps
+// errInjectedIO.
+var errSweepSkip = errors.New("errfs_test: the fault fired before the write under test")
+
 // sweepUntilOpError tries injectAt 1, 2, ... until writeFn fails with errInjectedIO on one of ops, returning the target and op.
+// A writeFn that returns errSweepSkip moves the sweep to the next target.
 func sweepUntilOpError(
 	t *testing.T,
 	srcDir string,
@@ -244,7 +252,7 @@ func sweepUntilOpError(
 			t.Fatalf("copyDir(target=%d): %v", target, err)
 		}
 		err := writeFn(iterDir, injectOnOps(target, ops))
-		if err == nil || !errors.Is(err, errInjectedIO) {
+		if err == nil || errors.Is(err, errSweepSkip) || !errors.Is(err, errInjectedIO) {
 			continue
 		}
 		var ie *errfs.InjectedError
@@ -327,7 +335,7 @@ func TestErrorFS_WAL_SyncFailure(t *testing.T) {
 		// WithNoSync NOT set: sync is enabled, so an fsync actually happens.
 		db, openErr := openDBWithEFS(t, dir, efs)
 		if openErr != nil {
-			return nil
+			return fmt.Errorf("%w: %v", errSweepSkip, openErr)
 		}
 		writeErr := db.SaveEntries(shardID, replicaID, []logdb.Entry{testEntry(4, 1)})
 		lenientClose(t, db)
@@ -391,7 +399,7 @@ func TestErrorFS_LogDB_SaveStateWriteFailure(t *testing.T) {
 	firedAt, firedOp := sweepUntilOpError(t, baseDir, walWriteOps, func(dir string, efs *errfs.ErrorFS) error {
 		db, openErr := openDBWithEFS(t, dir, efs)
 		if openErr != nil {
-			return nil
+			return fmt.Errorf("%w: %v", errSweepSkip, openErr)
 		}
 		writeErr := db.SaveState([]logdb.Update{{
 			ShardID:   shardID,
@@ -477,7 +485,7 @@ func TestErrorFS_LogDB_SuccessfulReOpenAfterFailure(t *testing.T) {
 
 	// Phase 2: perform many injected write attempts (each on a fresh copy)
 	// to simulate repeated crash scenarios across the op range.
-	probeCount := int64(0)
+	var probeCount int64
 	{
 		passthrough := errfs.New(waldb.DefaultFS(), 0, errInjectedIO)
 		probeDB, err := waldb.Open(dir,
@@ -726,7 +734,7 @@ func TestErrorFS_WAL_MultipleShards_PartialBatch(t *testing.T) {
 	firedAt, firedOp := sweepUntilOpError(t, baseDir, walWriteOps, func(dir string, efs *errfs.ErrorFS) error {
 		db, openErr := openDBWithEFS(t, dir, efs)
 		if openErr != nil {
-			return nil
+			return fmt.Errorf("%w: %v", errSweepSkip, openErr)
 		}
 		batchErr := db.SaveState([]logdb.Update{
 			{ShardID: shardA, ReplicaID: repID, Entries: []logdb.Entry{testEntryLarge(3, 2)}},
@@ -927,7 +935,7 @@ func TestErrorFS_WAL_CmdPayloadIntegrity(t *testing.T) {
 	firedAt, firedOp := sweepUntilOpError(t, baseDir, walWriteOps, func(dir string, efs *errfs.ErrorFS) error {
 		db, openErr := openDBWithEFS(t, dir, efs)
 		if openErr != nil {
-			return nil
+			return fmt.Errorf("%w: %v", errSweepSkip, openErr)
 		}
 		writeErr := db.SaveEntries(shardID, replicaID, []logdb.Entry{testEntryLarge(baseCount+1, 1)})
 		lenientClose(t, db)
@@ -1342,7 +1350,7 @@ func TestErrorFS_WAL_IdempotentRecovery(t *testing.T) {
 	firedAt, firedOp := sweepUntilOpError(t, baseDir, walWriteOps, func(d string, efs *errfs.ErrorFS) error {
 		db, openErr := openDBWithEFS(t, d, efs)
 		if openErr != nil {
-			return nil
+			return fmt.Errorf("%w: %v", errSweepSkip, openErr)
 		}
 		writeErr := db.SaveEntries(shardID, replicaID, []logdb.Entry{testEntryLarge(6, 2)})
 		lenientClose(t, db)

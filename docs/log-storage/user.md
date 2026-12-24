@@ -323,8 +323,12 @@ Two consequences to plan for:
   of the snapshot its log was compacted to, repairing again does not help.
   `StartShard` then fails with a `*quicraft.HostInitError` that wraps
   `logdb.ErrLogGapDetected`, and applies nothing. Restore that replica from a
-  backup or an exported snapshot ([snapshots](../snapshots/user.md)), or replace
-  it with a new replica.
+  backup, or from an exported snapshot ([snapshots](../snapshots/user.md)) whose
+  index is at or above the index the log is compacted to; otherwise replace it
+  with a new replica. An exported snapshot below that index is imported without
+  an error, but the next start is refused again. The import refuses to overwrite
+  a snapshot directory it did not create, so remove the directory a lost
+  snapshot record named before importing a snapshot at the same index.
 
 ## Test against I/O failures
 

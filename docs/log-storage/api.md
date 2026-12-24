@@ -201,7 +201,11 @@ persistence change independently. Every field must be persisted; see
 is dropped.
 
 `LogReader` (`NewLogReader(shardID, replicaID, logdb)`) is the read-side
-adapter the Raft peer uses.
+adapter the Raft peer uses. Its `IndexRange` returns the first and last
+available entry indices. The reader holds no entries when the first is above
+the last, as after `ApplySnapshot` of a snapshot at N, where it returns
+(N+1, N), or when both are 0, for a reader with no entries whose log starts at
+index 0. `CreateSnapshot` records a snapshot and leaves the range as it was.
 
 ```go
 func (lr *LogReader) IndexRange() (first, last uint64) // no entries when first > last, or (0, 0)
@@ -329,7 +333,7 @@ never runs one on its own. Recovery itself truncates only an interrupted write,
 which was never acknowledged; it never discards acknowledged data.
 A repair that fails after it has started deleting
 segments still returns, beside the error, a `RepairResult` whose
-`SegmentsDeleted` lists the segments already removed.
+`SegmentsDeleted` lists the segments already removed or emptied.
 
 ### Re-encrypt a WAL
 
@@ -341,7 +345,8 @@ type SnapshotReencryptFunc func(shardID, replicaID uint64, snap logdb.Snapshot) 
 ```
 
 Copies every node into an empty `dstDir` and returns how many nodes it copied.
-`dstDir` must be absent or empty; this is checked before anything is created
+`dstDir` must be absent or empty (a lock file left by an earlier open does
+not count); this is checked before anything is created
 or changed there, and any other destination is refused with a
 `*ReencryptError` whose `Op` is `"dest-not-empty"`, wrapping `fs.ErrExist`. A
 destination another opener holds is refused as before (`Op` `"open-dest"`,
