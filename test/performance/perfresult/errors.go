@@ -14,6 +14,30 @@
 
 package perfresult
 
+import "strings"
+
+// IncompleteSuiteError reports a suite that cannot be scored: Empty names the
+// scenarios with zero operations, Missing the scenarios the system's harness
+// always runs that the suite does not have. Either would let a comparison
+// score the engines over different rows, or over a row with no samples.
+type IncompleteSuiteError struct {
+	System  string
+	Empty   []string
+	Missing []string
+}
+
+// Error implements the error interface.
+func (e *IncompleteSuiteError) Error() string {
+	var parts []string
+	if len(e.Empty) > 0 {
+		parts = append(parts, "zero operations in "+strings.Join(e.Empty, ", "))
+	}
+	if len(e.Missing) > 0 {
+		parts = append(parts, "missing "+strings.Join(e.Missing, ", "))
+	}
+	return "incomplete " + e.System + " results: " + strings.Join(parts, "; ")
+}
+
 // NoResultsError indicates that no benchmark results were collected.
 type NoResultsError struct{}
 

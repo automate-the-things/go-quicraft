@@ -15,10 +15,12 @@
 package fsutil
 
 import (
+	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 )
 
 // Dir is the handle SyncDirWith needs from an opened directory.
@@ -164,21 +166,80 @@ func SyncDirChainWith(syncDir func(string) error, leaf, stopAt string) error {
 	}
 }
 
-// MkdirAllSynced creates path and any missing parents with perm, then fsyncs
-// each directory it created and the pre-existing parent of the topmost one, so
-// every new directory entry is durable. For an existing path it fsyncs path
-// alone.
+// MkdirAllSynced creates path and any missing parents with perm, so that
+// every directory entry on the way is durable. It works top-down: it fsyncs
+// the parent of the deepest existing ancestor, then creates each missing
+// level and fsyncs the directory that holds its entry before it creates the
+// next, and finally fsyncs path. A level is therefore created only after the
+// entry naming the level above it is durable, so a call repeated after one
+// that failed or was killed part way makes every level durable: the only
+// entry the earlier call can have left undurable is the one naming the
+// deepest existing ancestor, which the repeat syncs first. A failed sync of
+// that ancestor's parent is tolerated when the parent cannot be opened for
+// lack of permission, or when its filesystem answers a directory sync with
+// EINVAL or ENOTSUP; a path without a parent (the root, ".") is synced once.
 func MkdirAllSynced(path string, perm fs.FileMode) error {
 	return MkdirAllSyncedWith(osFS{}, SyncDir, path, perm)
 }
 
 // MkdirAllSyncedWith performs MkdirAllSynced through fsys, fsyncing each
-// directory with syncDir. The deepest existing ancestor is recorded before the
-// MkdirAll, so the chain sync covers exactly the directories it created.
+// directory with syncDir, in the order MkdirAllSynced describes.
 func MkdirAllSyncedWith(fsys FS, syncDir func(string) error, path string, perm fs.FileMode) error {
-	stopAt := DeepestExistingAncestorWith(fsys.Stat, path)
-	if err := fsys.MkdirAll(path, perm); err != nil {
-		return err
+	leaf := filepath.Clean(path)
+	base := DeepestExistingAncestorWith(fsys.Stat, leaf)
+	// The entry naming base may have been created by an earlier call that
+	// failed before it was durable, so base's parent is synced first. base
+	// itself was not created by this call, so a parent this process may not
+	// open (permission), or whose filesystem has no directory sync (EINVAL,
+	// ENOTSUP), does not refuse the call; every other error is returned.
+	if parent := filepath.Dir(base); parent != base {
+		if err := syncDir(parent); err != nil && !parentSyncTolerable(err) {
+			return err
+		}
 	}
-	return SyncDirChainWith(syncDir, path, stopAt)
+	// The missing levels, from the one below base down to leaf.
+	var missing []string
+	for dir := leaf; dir != base; {
+		missing = append(missing, dir)
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+	if len(missing) == 0 {
+		// path exists. MkdirAll still runs so that a path naming something
+		// other than a directory is refused.
+		if err := fsys.MkdirAll(leaf, perm); err != nil {
+			return err
+		}
+	}
+	// Each level is created only after the entry naming the level above it
+	// is durable, and its own entry is synced before the next level is
+	// created. A repeat after any failure then finds at most one entry not
+	// yet durable, the one naming its base, which the sync above covers.
+	for i := len(missing) - 1; i >= 0; i-- {
+		level := missing[i]
+		if err := fsys.MkdirAll(level, perm); err != nil {
+			return err
+		}
+		if err := syncDir(filepath.Dir(level)); err != nil {
+			return err
+		}
+	}
+	return syncDir(leaf)
+}
+
+// parentSyncTolerable reports whether a failed sync of an existing
+// directory's parent is one MkdirAllSyncedWith tolerates: the parent may not
+// be opened (a permission error from the open only; one from the flush or
+// the close is returned), or its filesystem does not support a directory
+// sync.
+func parentSyncTolerable(err error) bool {
+	var pathErr *fs.PathError
+	if errors.As(err, &pathErr) && pathErr.Op == "open" && errors.Is(err, fs.ErrPermission) {
+		return true
+	}
+	return errors.Is(err, syscall.EINVAL) ||
+		errors.Is(err, syscall.ENOTSUP)
 }

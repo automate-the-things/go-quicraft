@@ -183,7 +183,10 @@ cfg.Quiesce = true
 Worth it with thousands of mostly idle shards. An idle shard's leader replaces
 regular heartbeats with infrequent liveness probes, and its followers stretch
 their election timeouts. The shard wakes on the next proposal, read, config
-change or inbound replication.
+change or inbound replication, and a replica wakes when its role changes or
+its leader is lost. A leader that wakes does not tell its followers: a
+follower wakes when the leader next replicates to it, on its own client work,
+or when its stretched election timeout lapses.
 
 ## React to leadership changes
 

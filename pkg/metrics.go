@@ -23,9 +23,10 @@ type RaftMetrics interface {
 	ObserveProposalLatency(shardID uint64, d time.Duration)
 
 	// ObserveCommitLatency records, for the given shard, the time from the
-	// step worker's hand-off of an update to the end of its durable local
-	// log save. It is observed on every replica, leader or follower, and
-	// excludes proposal queueing and the quorum wait.
+	// step worker's hand-off of an update to the end of the commit worker's
+	// save of its batch to the log store, retries included. How durable that
+	// save is depends on the log store. It is observed on every replica,
+	// leader or follower, and excludes proposal queueing and the quorum wait.
 	ObserveCommitLatency(shardID uint64, d time.Duration)
 
 	// ObserveApplyLatency records, for the given shard, the time spent in
@@ -103,9 +104,12 @@ type TransportMetrics interface {
 
 	// IncSnapshotsRejected counts an inbound snapshot transfer discarded
 	// before it reached the state machine: one the transport refused or that
-	// ended early, and also a complete transfer the host failed to store
-	// (counted as "io_error"; a duplicate or declined snapshot is not
-	// counted). reason comes from a closed set
+	// ended early, and also a complete transfer whose snapshot handler
+	// returned an error (counted as "io_error"): a refused chunk set, a
+	// refusal (paused or stopped shard, sender not a member, identity
+	// mismatch, superseded install), a failure to store the snapshot, or a
+	// recovery that could not be queued after the snapshot was recorded. A duplicate or declined snapshot is
+	// not counted, and a read cut short by a stop counts as "shutdown". reason comes from a closed set
 	// defined by the transport: "shutdown", "concurrency_limit",
 	// "memory_budget", "liveness", "malformed", "io_error", "policy",
 	// "unauthorized", "not_accepting".

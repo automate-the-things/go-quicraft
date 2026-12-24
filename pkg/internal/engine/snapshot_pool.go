@@ -184,6 +184,17 @@ type snapshotResult struct {
 // the need for reflect.Select. Per-shard dedup via sync.Map ensures
 // only one snapshot per shard is in-flight at a time.
 type snapshotPool struct {
+	// purgeMu is held across each epoch purge, from the floor scan to the
+	// purge it decides, and by HoldSnapshotPurge. A purge scan captures the
+	// loaded replicas and their snapshot directories up front; a replica that
+	// moves while the scan runs would be read at a directory that may be gone.
+	// It is a one-slot semaphore rather than a mutex so that a wait for it
+	// can end with its caller's context or the pool's stopC (holdPurge), and
+	// a save's own purge can skip it when it is held (tryHoldPurge): a holder
+	// whose barrier provider blocks must not stall Close, nor the unload of
+	// another shard's node.
+	purgeSem chan struct{}
+
 	workers int
 	logdb   logdb.LogDB
 	barrier SnapshotBarrier
@@ -336,6 +347,7 @@ func newSnapshotPool(workers int, ldb logdb.LogDB, barrier SnapshotBarrier, call
 		workers = 2
 	}
 	p := &snapshotPool{
+		purgeSem:   make(chan struct{}, 1),
 		workers:    workers,
 		logdb:      ldb,
 		barrier:    barrier,
@@ -638,8 +650,17 @@ func (p *snapshotPool) settleRecovery(req snapshotRequest, err error, stopped bo
 		)
 		failShard(req.node, p.callback, err, nil)
 	default:
-		// The recovery completed: nothing is owed any more.
+		// The recovery completed: nothing is owed for its snapshot, so the
+		// episode's attempts are forgotten. Raft may have adopted a newer
+		// snapshot while this one was restored, and a deferral recorded for
+		// it (DeferSnapshotRecovery) is wiped by the reset with the rest; a
+		// node still holding entries above what was just restored therefore
+		// owes a recovery again, armed here. An arm when nothing is held is
+		// harmless: redriveRecovery clears it on the next step cycle.
 		req.node.redrive.reset()
+		if _, holding := adoptedSnapshotIndex(req.node); holding {
+			req.node.redrive.deferred(time.Now())
+		}
 	}
 	req.node.SetRecovering(false)
 	if p.workSignal != nil {
@@ -2036,7 +2057,7 @@ func (p *snapshotPool) saveSnapshotCompacting(req snapshotRequest) (uint64, LogC
 	// Purge old barrier epoch DEKs after compaction and GC. This ensures
 	// key material for epochs no longer referenced by any retained
 	// snapshot or WAL segment is zeroed from memory.
-	p.purgeOldEpochs(node.SnapshotDir(), req.shardID, req.replicaID)
+	p.purgeAfterSave(req.shardID, req.replicaID)
 
 	return snapshotIndex, compaction, nil
 }
@@ -3458,7 +3479,37 @@ func (p *snapshotPool) carryBootstrapForward(shardID, replicaID uint64) {
 // keep purging normally. In single-barrier mode every shard shares one keyring,
 // so there is no smaller scope to fall back to — suppression is host-wide by
 // construction, not by conservatism.
-func (p *snapshotPool) purgeOldEpochs(_ string, shardID, replicaID uint64) {
+//
+// It takes no replica ID: the purge depends only on the shard's barrier, and a
+// caller outside a node's save has no replica to name in the log (0).
+func (p *snapshotPool) purgeOldEpochs(_ string, shardID uint64) {
+	// It waits for the purge lock; the pool stopping ends the wait.
+	if !p.holdPurge(p.stopC) {
+		return
+	}
+	defer p.releasePurge()
+	p.purgeOldEpochsHeld(shardID, 0)
+}
+
+// purgeAfterSave is the epoch purge a snapshot save runs under its node's
+// write lease. It is discretionary (plan 1706, R3): when another purge, or
+// RelocateReplica, holds the purge lock it is skipped, not waited for, and the
+// next save purges. A wait would hold the saving node's write lease, and with
+// it that node's unload, behind another shard's purge whose barrier provider
+// may block; skipping keeps every key, so no purge runs below the floor.
+func (p *snapshotPool) purgeAfterSave(shardID, replicaID uint64) {
+	if !p.tryHoldPurge() {
+		slog.Debug("epoch purge after snapshot skipped: the purge lock is held; the next snapshot purges",
+			"shard_id", shardID, "replica_id", replicaID)
+		return
+	}
+	defer p.releasePurge()
+	p.purgeOldEpochsHeld(shardID, replicaID)
+}
+
+// purgeOldEpochsHeld is the purge itself, for a caller that holds the purge
+// lock from the floor scan to the purge.
+func (p *snapshotPool) purgeOldEpochsHeld(shardID, replicaID uint64) {
 	if p.shardBarriers == nil {
 		// Original global single-barrier path, unchanged.
 		if p.barrier == nil || p.barrier.IsSealed() {
@@ -3483,6 +3534,38 @@ func (p *snapshotPool) purgeOldEpochs(_ string, shardID, replicaID uint64) {
 		return // fail safe: floor unknown or nothing encrypted retained for this barrier
 	}
 	p.applyPurge(barrier, purgeFloor, shardID, replicaID)
+}
+
+// holdPurge takes the purge lock (purgeSem), or gives up and returns false,
+// holding nothing, when done closes while it waits; a nil channel never ends
+// the wait. A free lock is taken whatever done says: only a wait ends with
+// it, and the purge under the lock honours its own cancellation.
+func (p *snapshotPool) holdPurge(done <-chan struct{}) bool {
+	if p.tryHoldPurge() {
+		return true
+	}
+	select {
+	case p.purgeSem <- struct{}{}:
+		return true
+	case <-done:
+		return false
+	}
+}
+
+// tryHoldPurge takes the purge lock if it is free and reports whether it did;
+// it never waits.
+func (p *snapshotPool) tryHoldPurge() bool {
+	select {
+	case p.purgeSem <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+// releasePurge releases the purge lock holdPurge took.
+func (p *snapshotPool) releasePurge() {
+	<-p.purgeSem
 }
 
 // lifetimeContext returns a context cancelled when the pool's stopC closes, for

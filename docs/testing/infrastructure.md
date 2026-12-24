@@ -49,7 +49,7 @@ ci-full` compiles and runs every tag. It leaves out `make test-upgrade`,
 |---|---|---|
 | Unit | `unit` (4 shards), then `coverage` | `release.yml` |
 | Integration | `integration` (package shards, plus WAL-sync legs) | `release.yml` (`test/integration/` only) |
-| Process crashes | `toolchain-suites` | none |
+| Process crashes | `toolchain-suites` | `consensus-nightly.yml`, 50 cycles; `release.yml` (`process-crash`, with `test/durable/`) |
 | Rolling upgrade | `toolchain-suites` | `release.yml`, for a tag after `v1.0.0-rc.2` that is not an alpha |
 | Mixed wire versions | `toolchain-suites` | `release.yml` |
 | I/O fault injection | `toolchain-suites` | `release.yml` |
@@ -70,9 +70,10 @@ wire-version paths. Without the label the merge queue is the first run of these
 suites.
 
 `consensus-nightly.yml` runs daily at 02:35 UTC: fresh simulated-cluster seeds
-for 30 minutes, `make ci-netfault`, `make ci-fault-linearizability`, and the
-raft, session and engine fuzz targets for `FUZZ_TIME=180s` each. A failure opens
-or updates one issue, with the commands that replay the failing seeds.
+for 30 minutes, `make ci-netfault`, `make ci-fault-linearizability`, each raft,
+session and engine fuzz target alone for `FUZZ_TIME=360s`, and 50 cycles of
+`make test-clusterproof` on a fresh seed. A failure opens or updates one issue,
+with the commands that replay the failing seeds.
 `nightly.yml` holds the dependency and vulnerability scans; it runs no test
 suite.
 
@@ -190,6 +191,24 @@ loss with delay and reordering, membership churn, snapshot recovery, leadership
 transfer, and all of them at once, each under the Porcupine checker. Replay a
 failure with `QUICRAFT_FAULT_SEED=<logged seed>`.
 
+`TestFaults_Partitions` runs once with ReadIndex reads and once with LeaseRead
+on. Its plan runs each kind of cut (isolated leader, minority split, one
+blocked link) once in a seeded order and draws only the fourth phase; every
+cut outlasts the election timeout, so it outlasts any lease. From the moment
+the leader is cut off, the case waits for a majority node to lead a later term,
+writes a key through the majority and then reads it from the old leader for as
+long as that one still reports that it leads, and once more after it steps
+down. Every read is called after the write returned, so a stale answer fails
+the checker, and a refused or timed-out read still counts. The case logs how
+many reads met the old leader while it still reported that it led: those are
+the reads a lease the old leader wrongly trusted would serve, and a lease check
+forced to pass fails the LeaseRead run on them. A read sent after the
+step-down proves only that the old leader stepped down. With LeaseRead on, an
+isolated-leader phase repeats, up to four runs of each, until one probe read
+has met the old leader while it still reported that it led; a run in which
+none did is reported as skipped, since it did not test the lease, and every
+run logs how often the phase was repeated.
+
 The tests in `partition_test.go`, `asymmetric_partition_test.go` and
 `quorum_loss_test.go` use `stopNode`, so they do not cover the
 deposed-live-leader case.
@@ -232,7 +251,7 @@ Every package has a `make fuzz-<pkg>` target and the `quicraft_fuzz` tag:
 | Package | Target | Surface |
 |---|---|---|
 | `pkg/proto` | `fuzz-proto` | Entry, Message, MessageBatch, State, Membership, ConfigChange, Snapshot, SnapshotChunk: round-trip and crash |
-| `pkg/logdb/waldb` | `fuzz-waldb` | WAL record codec and recovery |
+| `pkg/logdb/waldb` | `fuzz-waldb` | WAL record codec and recovery; the replayed record payloads, the COMPACTED and RETIRED files, the WAL format marker and the snapshot record's membership maps, each through its production decoder |
 | `pkg/internal/transport` | `fuzz-transport` | frame headers, heartbeat detection, frames with payload, the message-frame receive path |
 | `pkg/internal/transport/revocation` | `fuzz-revocation` | certificate revocation list parsing |
 | `pkg/internal/session` | `fuzz-session` | session encoding boundaries |
@@ -243,6 +262,7 @@ Every package has a `make fuzz-<pkg>` target and the `quicraft_fuzz` tag:
 | `pkg/crypto/shamir` | `fuzz-shamir` | secret sharing |
 | `pkg/sm/kv` | `fuzz-kv` | KV command decoding, agreement between the two stores |
 | `pkg/internal/rsm` | `fuzz-rsm` | client-session entries give the same results in any batch shape |
+| `pkg` | `fuzz-host` | the host identity file and the snapshot artifact's header and trailer, each through its production decoder |
 
 Every target has `f.Add` seeds. The committed corpus is under
 `<pkg>/testdata/fuzz/<Target>/`. The nightly run and `fuzz.yml` upload the
@@ -267,7 +287,7 @@ Three different things are called fuzzing here:
   without a calibrated budget fails the gate instead of running unbounded.
 
   The target covers the packages in `FUZZ_MUT_PKGS`; `release.yml` runs it for
-  every package in the table above, `pkg/internal/rsm` included.
+  every package in the table above, `pkg/internal/rsm` and `pkg` included.
 
 The search stays off the pull-request path: a crash it finds depends on the RNG
 schedule, and failing unrelated pull requests at random is how a gate stops
@@ -275,8 +295,8 @@ being trusted.
 
 | Workflow | Starts | Targets | Budget per target |
 |---|---|---|---|
-| `consensus-nightly.yml` | daily | `fuzz-raft`, `fuzz-session`, `fuzz-engine` | 180s |
-| `fuzz.yml` | by hand | the twelve packages in the table above | a calibrated execution count, or the `execs` input |
+| `consensus-nightly.yml` | daily | every raft, session and engine target, one at a time (`fuzz-one`) | 360s |
+| `fuzz.yml` | by hand | the thirteen packages in the table above | a calibrated execution count, or the `execs` input |
 | `batch.yml`, `fuzz` job | by hand, `jobs` set to `all` or `fuzz` | every target, over 8 shards | the `fuzztime` input, default 20m |
 
 `fuzz.yml` and the release gate budget by execution count. With a duration
@@ -299,10 +319,10 @@ Durations are for the default tick; they lengthen with the WAL fsync on.
 | `5Node_Normal` | 5 | 8 | 5s | none |
 | `3Node_SingleKeyContention` | 3 | 8 | 5s | none, one key |
 | `3Node_LeaseRead` | 3 | 8 | 5s | none, LeaseRead path |
-| `3Node_SessionProposal` | 3 | 4 | 5s | none, at-most-once sessions |
+| `3Node_SessionProposal` | 3 | 4 | 5s | none, at-most-once sessions; fails unless a duplicate under a reused series returned |
 | `3Node_LeaderFailover` | 3 | 4 | 5s | leader stopped |
 | `5Node_MinorityDown` | 5 | 8 | 8s | two followers stopped |
-| `3Node_SnapshotDuringLoad` | 3 | 8 | 10s | snapshot under load |
+| `3Node_SnapshotDuringLoad` | 3 | 8 | 10s | snapshot under load; fails unless a snapshot save completed |
 | `4Node_ElectionSafety` | 4 | 4 | 12s | leadership churn |
 | `3Node_FollowerRestart` | 3 | 4 | 12s | follower restarted on its own WAL |
 | `3Node_LeaderRestart` | 3 | 4 | 12s | leader restarted, rejoins as follower |
@@ -322,6 +342,14 @@ snapshot, and restarts it on the same data;
 proposal keys stay unique across restarts; the `TestFaults_` cases described
 above; the history-pruning and partition-diagnosis tests behind the checker;
 and the pin tests for the election budget and the WAL-sync mode.
+
+A restarted or added node is waited for with `waitForCatchUp`, which needs
+its applied index near the leader's, not only a running shard. The
+leader/term guard keeps each term's leader for the whole test, so two
+replicas leading one term fail it even when no single poll saw both. The
+chaos soak picks its faults from sorted node indexes with its seed (the seed
+replays the choices, not their timing) and, after the last heal, waits for
+every replica to reach the same applied index and compares their state.
 
 What makes the suite meaningful is the operation floor. An empty history, or
 one with only writes or only reads, is trivially linearizable.

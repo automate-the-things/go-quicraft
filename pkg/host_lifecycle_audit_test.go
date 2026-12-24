@@ -112,7 +112,11 @@ func TestAudit_LocalReadParkedBehindUpdateAcrossStopShard(t *testing.T) {
 	h, block, release := startBlockedShard(t)
 	block()
 
-	ctx, cancel := context.WithTimeout(context.Background(), contextCancelBound)
+	// No deadline on the read: two bounded waits run before release(), so
+	// a read context of the same length could expire on a slow machine and
+	// fail correct code with ErrTimeout. The waits below bound the test, and
+	// cancel ends the read if one of them fails.
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	readErr := make(chan error, 1)
 	go func() {

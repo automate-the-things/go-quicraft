@@ -226,8 +226,10 @@ type EventListener struct {
 	// OnConnectionEstablished fires when an outbound connection to a peer
 	// is established.
 	OnConnectionEstablished func(info ConnectionInfo)
-	// OnConnectionFailed fires when a connection to a peer fails to
-	// establish or is lost.
+	// OnConnectionFailed fires for every failed dial to a peer. For an
+	// established connection it fires only when the periodic connection
+	// sweep finds it closed: a loss that a send notices first is followed by
+	// a re-dial without this event.
 	OnConnectionFailed func(info ConnectionInfo)
 	// OnPeerVerificationFailed fires when the peer-verification exchange
 	// (WithPeerVerifier) refuses a peer on one connection, inbound or
@@ -577,7 +579,7 @@ func (hc *HostConfig) Validate() error {
 		}
 	}
 	if hc.KeyRotationInterval > 0 && hc.MaxRetainedEpochs == 0 {
-		slog.Warn("KeyRotationInterval is set but MaxRetainedEpochs is 0: all epochs will be retained (unbounded growth)",
+		slog.Warn("KeyRotationInterval is set but MaxRetainedEpochs is 0: rotation purges nothing; only a snapshot save purges unneeded epochs",
 			"key_rotation_interval", hc.KeyRotationInterval,
 		)
 	}
