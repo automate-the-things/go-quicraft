@@ -12,7 +12,7 @@ linearizable read sees it.
 
 ```sh
 make test-clusterproof
-make test-clusterproof CLUSTERPROOF_ARGS='-clusterproof.cycles=50 -clusterproof.seed=7'
+make test-clusterproof CLUSTERPROOF_TIMEOUT=1500s CLUSTERPROOF_ARGS='-clusterproof.cycles=50 -clusterproof.seed=7'
 ```
 
 You need Go and a C compiler (the race detector uses cgo); no container and no
@@ -30,8 +30,9 @@ A long `-clusterproof.cycles` run must fit in those 600 s.
 | `-clusterproof.ack-before-commit` | false | negative check, see below |
 
 A failure names the lost writes or the stale read, prints the tail of each
-replica's log, and prints the `CLUSTERPROOF_ARGS` that rerun the same kill
-schedule (the seed fixes which replica dies and for how long; timing still
+replica's log, and prints the `make test-clusterproof` command that reruns
+the same kill schedule with the run's `CLUSTERPROOF_TIMEOUT` and its
+`CLUSTERPROOF_ARGS` (the seed fixes which replica dies and for how long; timing still
 varies between runs).
 
 ## What it does

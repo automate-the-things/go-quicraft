@@ -34,6 +34,7 @@ type LogDB interface {
     ListNodeInfo() ([]NodeInfo, error)
     SaveBootstrap(shardID, replicaID uint64, bootstrap Bootstrap) error
     GetBootstrap(shardID, replicaID uint64) (Bootstrap, bool, error)
+    RelocateNode(shardID, replicaID uint64, dataDir, snapshotPath string) error
     Close() error
 }
 
@@ -45,8 +46,7 @@ type LogHoldStore interface {
 ```
 
 `LogHoldStore` is optional, like `LogMemoryReporter`: it is not part of
-`LogDB`, so a `LogDB` written against v1.0.0-rc.1 still compiles. waldb and
-memdb implement it. A `LogDB` that does not can hold no hold, and the host
+`LogDB`, so a `LogDB` compiles without it. waldb and memdb implement it. A `LogDB` that does not can hold no hold, and the host
 reads it as holding none.
 
 `LogHold{Index, Term, Cause uint64}` is a replica's log hold: it must not vote
@@ -57,6 +57,11 @@ refuses a hold with a zero `Index` or an unknown `Cause` with
 `ErrInvalidLogHold` (`ValidLogHold` reports the same rule). `ClearLogHold`
 durably ends the hold and does nothing for a replica that has none.
 `RemoveNodeData` drops the hold. Nothing in this release sets one.
+
+`RelocateNode` replaces the `DataDir` of a stopped node's bootstrap record and
+the `Filepath` of its snapshot record together, so that a crash leaves both old
+values or both new ones. For a node with a snapshot and no bootstrap record it
+replaces the path alone. A `LogDB` written against v1.0.0-rc.2 has to add it.
 
 The doc comments on the declaration (`pkg/logdb/logdb.go`) carry the
 per-method contract; [engineering.md](engineering.md) restates what an
@@ -125,7 +130,8 @@ snapshot silently.
 |---|---|
 | `ErrNoState` | no saved hard state for this node |
 | `ErrNoSnapshot` | no saved snapshot |
-| `ErrNoBootstrap` | no saved bootstrap record; `GetBootstrap` does not return it, it answers `(Bootstrap{}, false, nil)` |
+| `ErrNoBootstrap` | no saved bootstrap record; `GetBootstrap` does not return it, it answers `(Bootstrap{}, false, nil)`; from `RelocateNode`, no snapshot record naming a file either |
+| `ErrRelocateSnapshotPath` | `RelocateNode` with a snapshot path for a node that has none recorded, or without one for a node that has. Nothing is changed. |
 | `ErrClosed` | the store is closed |
 | `ErrCompacted` | `low` is at or below the node's compaction floor |
 | `ErrUnavailable` | unknown node, or a range holding no entries |
@@ -427,7 +433,8 @@ Sentinels: `ErrCorruptedRecord`, `ErrMidSegmentCorruption`,
 `ErrSnapshotReencryptRequired`, the replay decode errors
 (`ErrTruncatedEntryRecord`, `ErrTruncatedStateRecord`,
 `ErrTruncatedSnapshotRecord`, `ErrTruncatedBootstrapRecord`,
-`ErrTruncatedCompactionRecord`), the option errors (`ErrEmptyWALDir`,
+`ErrTruncatedCompactionRecord`, `ErrTruncatedRelocateRecord`),
+`ErrRelocateRecordUnresolved`, the option errors (`ErrEmptyWALDir`,
 `ErrInvalidBlockSize`, `ErrInvalidMaxFileSize`, `ErrSegmentTooSmallForEntry`)
 and the repair sentinels above.
 
@@ -437,7 +444,7 @@ Typed errors: `*SegmentCorruptionError`, `*RecoveryError`, `*DBOpenError`,
 `*DirSyncError`, `*DiskUsageError`, `*CompactionDeleteError`,
 `*CompactionReadDirError`, `*ReencryptError`, `*WALFormatVersionError`,
 `*WALGeometryMismatchError`, `*RepairOffsetMismatchError`,
-`*WriteBootstrapBatchModeError`.
+`*WriteBootstrapBatchModeError`, `*RelocateError`.
 
 Fields that help to find the cause: `SegmentReadError.Offset` is the file offset
 of the failed read; `WALWriteError.WriteErr`, `TruncateErr` and `SwitchErr` are

@@ -109,6 +109,7 @@ const nightlyClusterproofJob = "clusterproof"
 type nightlyStep struct {
 	ID   string            `yaml:"id"`
 	Name string            `yaml:"name"`
+	If   string            `yaml:"if"`
 	Uses string            `yaml:"uses"`
 	Run  string            `yaml:"run"`
 	With map[string]string `yaml:"with"`
@@ -188,11 +189,11 @@ func isMessageLine(l string) bool {
 	return len(fields) > 0 && (fields[0] == "echo" || fields[0] == "printf")
 }
 
-// TestIsMessageLine_EchoAndPrintfAnyBlank verifies that a line printing a
+// TestConsensusNightly_EchoAndPrintfAnyBlank verifies that a line printing a
 // suite's command with echo or printf, whether a space or a tab follows the
 // command word, does not count as a run of the suite, and that the bare
 // suite command does.
-func TestIsMessageLine_EchoAndPrintfAnyBlank(t *testing.T) {
+func TestConsensusNightly_EchoAndPrintfAnyBlank(t *testing.T) {
 	suite := consensusSuites[2] // make ci-netfault
 	for _, tc := range []struct {
 		name string
@@ -720,8 +721,9 @@ func envOf(wf *nightlyWorkflow, j nightlyJob, st nightlyStep) map[string]string 
 	return env
 }
 
-// assignedArg returns the value a command line assigns to name (name=value,
-// as a make argument or a command prefix), without its quotes. A line that
+// assignedArg returns the value a replay command quoted in a message line
+// assigns to name (name=value), without its quotes; commandAssignment reads
+// a command the step runs. A line that
 // assigns name more than once gives the last value: GNU make takes the last
 // of its command-line assignments, and a make argument overrides a prefix.
 func assignedArg(line, name string) (string, bool) {
@@ -739,6 +741,13 @@ func assignedArg(line, name string) (string, bool) {
 // the value cannot be resolved.
 func effectiveValue(line, name string, env map[string]string) (string, bool) {
 	v, assigned := assignedArg(line, name)
+	return resolveValue(v, assigned, name, env)
+}
+
+// resolveValue resolves the value v assigned to name (assigned false: none,
+// so the environment's name, which make takes for a ?= variable); a $VAR is
+// resolved through env.
+func resolveValue(v string, assigned bool, name string, env map[string]string) (string, bool) {
 	if !assigned {
 		v, ok := env[name]
 		return v, ok
@@ -748,6 +757,110 @@ func effectiveValue(line, name string, env map[string]string) (string, bool) {
 		return r, ok
 	}
 	return v, !strings.Contains(v, "$")
+}
+
+// shellWord is one word of a bash command line, its quotes removed.
+// literalDollar is set when a $ in it was single-quoted or backslash-escaped
+// (bare or inside double quotes): bash leaves it, and make expands it as one of
+// its own variables.
+type shellWord struct {
+	text          string
+	literalDollar bool
+}
+
+// shellWords splits a line of a bash script into words as bash does: quotes
+// removed, backslash escapes taken, ending at an unquoted # that starts a
+// word. code is the line before that comment.
+func shellWords(line string) (words []shellWord, code string) {
+	var cur strings.Builder
+	in, lit := false, false
+	flush := func() {
+		if in {
+			words = append(words, shellWord{cur.String(), lit})
+		}
+		cur.Reset()
+		in, lit = false, false
+	}
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		switch {
+		case c == ' ' || c == '\t':
+			flush()
+		case c == '#' && !in:
+			flush()
+			return words, line[:i]
+		case c == '\\' && i+1 < len(line):
+			i++
+			lit = lit || line[i] == '$'
+			cur.WriteByte(line[i])
+			in = true
+		case c == '\'':
+			end := strings.IndexByte(line[i+1:], '\'')
+			if end < 0 {
+				end = len(line) - i - 1
+			}
+			seg := line[i+1 : i+1+end]
+			lit = lit || strings.Contains(seg, "$")
+			cur.WriteString(seg)
+			i += 1 + end
+			in = true
+		case c == '"':
+			for i++; i < len(line) && line[i] != '"'; i++ {
+				if line[i] == '\\' && i+1 < len(line) && strings.IndexByte("$`\"\\", line[i+1]) >= 0 {
+					i++
+					lit = lit || line[i] == '$'
+				}
+				cur.WriteByte(line[i])
+			}
+			in = true
+		default:
+			cur.WriteByte(c)
+			in = true
+		}
+	}
+	flush()
+	return words, line
+}
+
+// makeAssign is a GNU make command-line variable definition: a name, an
+// assignment operator (longest first) and the value after it.
+var makeAssign = regexp.MustCompile(`^\s*(\w+)\s*(:::=|::=|:=|\?=|\+=|!=|=)\s*`)
+
+// commandAssignment returns the value the command on line assigns to name:
+// the last plain name=value among its words, as make takes the last of its
+// command-line assignments and an argument overrides a prefix; a trailing
+// comment is no argument. Any other assignment form of name (:=, ::=, :::=,
+// ?=, +=, !=) is an error: its value is not the text after the operator (it
+// is expanded, appended to, or the output of a command), so the gate cannot
+// tell the value make gets. So is a single-quoted or escaped $, which make
+// expands.
+func commandAssignment(line, name string) (string, bool, error) {
+	words, _ := shellWords(line)
+	v, assigned, lit := "", false, false
+	for _, w := range words {
+		m := makeAssign.FindStringSubmatch(w.text)
+		if m == nil || m[1] != name {
+			continue
+		}
+		if m[2] != "=" {
+			return "", false, fmt.Errorf("the line %q assigns %s with %s, which the gate cannot resolve: assign it as %s=<value>", strings.TrimSpace(line), name, m[2], name)
+		}
+		v, assigned, lit = w.text[len(m[0]):], true, w.literalDollar
+	}
+	if lit {
+		return "", false, fmt.Errorf("the line %q assigns %s a single-quoted or escaped $, which make expands and the gate cannot resolve", strings.TrimSpace(line), name)
+	}
+	return v, assigned, nil
+}
+
+// commandValue is effectiveValue for a command the step runs.
+func commandValue(line, name string, env map[string]string) (string, bool, error) {
+	v, assigned, err := commandAssignment(line, name)
+	if err != nil {
+		return "", false, err
+	}
+	r, ok := resolveValue(v, assigned, name, env)
+	return r, ok, nil
 }
 
 // seedFromRun reports whether a seed argument's value comes from the run:
@@ -786,6 +899,27 @@ func seedFromRun(run, line, val string, env map[string]string) bool {
 // clusterproof job runs nightlyClusterproofCycles cycles on a seed of the
 // run, FUZZ_TIME times fuzzTargets is nightlyFuzzBudget, and each job's
 // timeout-minutes exceeds its budget by its headroom.
+// scriptLines splits a step script into its command lines as bash reads them:
+// a line that ends in an unescaped backslash goes on with the next, the
+// backslash and newline removed.
+func scriptLines(run string) []string {
+	var lines []string
+	cur := ""
+	for _, l := range strings.Split(run, "\n") {
+		trail := len(l) - len(strings.TrimRight(l, `\`))
+		if trail%2 == 1 {
+			cur += l[:len(l)-1]
+			continue
+		}
+		lines = append(lines, cur+l)
+		cur = ""
+	}
+	if cur != "" {
+		lines = append(lines, cur)
+	}
+	return lines
+}
+
 func nightlyLengthProblems(wf *nightlyWorkflow, fuzzTargets int) []string {
 	var problems []string
 
@@ -800,26 +934,31 @@ func nightlyLengthProblems(wf *nightlyWorkflow, fuzzTargets int) []string {
 				continue
 			}
 			env := envOf(wf, cp, st)
-			for _, l := range strings.Split(st.Run, "\n") {
-				if isMessageLine(l) || !strings.Contains(l, clusterproofSuite.markers[0]) {
+			lines := scriptLines(st.Run)
+			for _, l := range lines {
+				// A trailing comment is no argument.
+				_, code := shellWords(l)
+				if isMessageLine(l) || !strings.Contains(code, clusterproofSuite.markers[0]) {
 					continue
 				}
 				ran = true
-				if m := cyclesArg.FindStringSubmatch(l); m == nil || m[1] != strconv.Itoa(nightlyClusterproofCycles) {
+				if m := cyclesArg.FindStringSubmatch(code); m == nil || m[1] != strconv.Itoa(nightlyClusterproofCycles) {
 					got := "none"
 					if m != nil {
 						got = m[1]
 					}
 					problems = append(problems, fmt.Sprintf("%s runs %s clusterproof cycles, want %d", nightlyClusterproofJob, got, nightlyClusterproofCycles))
 				}
-				if m := seedArg.FindStringSubmatch(l); m == nil || !seedFromRun(st.Run, l, m[1], env) {
+				if m := seedArg.FindStringSubmatch(code); m == nil || !seedFromRun(strings.Join(lines, "\n"), l, m[1], env) {
 					problems = append(problems, nightlyClusterproofJob+" passes no -clusterproof.seed taken from the run")
 				}
 				// The timeout make test-clusterproof gets: the command's
 				// own CLUSTERPROOF_TIMEOUT=, else the environment's.
-				raw, ok := effectiveValue(l, "CLUSTERPROOF_TIMEOUT", env)
+				raw, ok, unresolved := commandValue(l, "CLUSTERPROOF_TIMEOUT", env)
 				d, err := time.ParseDuration(raw)
 				switch {
+				case unresolved != nil:
+					problems = append(problems, fmt.Sprintf("%s: %v", nightlyClusterproofJob, unresolved))
 				case !ok || err != nil:
 					problems = append(problems, fmt.Sprintf("%s: CLUSTERPROOF_TIMEOUT %q is not a duration", nightlyClusterproofJob, raw))
 				case d < nightlyClusterproofMinTimeout:
@@ -848,14 +987,19 @@ func nightlyLengthProblems(wf *nightlyWorkflow, fuzzTargets int) []string {
 			fuzzed = true
 			env := envOf(wf, j, st)
 			calls := 0
-			for _, l := range strings.Split(st.Run, "\n") {
-				if isMessageLine(l) || !strings.Contains(l, "make ") || !strings.Contains(l, "fuzz-one") {
+			for _, l := range scriptLines(st.Run) {
+				_, code := shellWords(l)
+				if isMessageLine(l) || !strings.Contains(code, "make ") || !strings.Contains(code, "fuzz-one") {
 					continue
 				}
 				calls++
 				// The time each target gets: the command's own FUZZ_TIME=,
 				// else the environment's.
-				raw, _ := effectiveValue(l, "FUZZ_TIME", env)
+				raw, _, unresolved := commandValue(l, "FUZZ_TIME", env)
+				if unresolved != nil {
+					problems = append(problems, fmt.Sprintf("job %s: %v", name, unresolved))
+					continue
+				}
 				per, err := time.ParseDuration(raw)
 				if err != nil {
 					problems = append(problems, fmt.Sprintf("job %s: FUZZ_TIME %q is not a duration", name, raw))
@@ -895,7 +1039,7 @@ func clusterproofReplayProblems(wf *nightlyWorkflow, runTimeout string) []string
 		replays := 0
 		for _, st := range j.Steps {
 			env := envOf(wf, j, st)
-			for _, l := range strings.Split(st.Run, "\n") {
+			for _, l := range scriptLines(st.Run) {
 				if !strings.Contains(l, clusterproofSuite.markers[0]) || (!isMessageLine(l) && !strings.Contains(l, "lines+=")) {
 					continue
 				}
@@ -1000,6 +1144,25 @@ func TestConsensusNightly_Lengths_FailOnChangedCopies(t *testing.T) {
 				}
 			})
 		}},
+		// A trailing comment is no argument: cycles named only there are
+		// none.
+		{"runs none clusterproof cycles", func(wf *nightlyWorkflow) {
+			replaceInRuns(wf, `CLUSTERPROOF_ARGS="-clusterproof.cycles=50 -clusterproof.seed=$seed" 2>&1 | tee "$log" || rc=$?`,
+				`CLUSTERPROOF_ARGS="-clusterproof.seed=$seed" 2>&1 | tee "$log" || rc=$? # -clusterproof.cycles=50`)
+		}},
+		// A backslash-escaped $, bare or inside double quotes, reaches make,
+		// which expands it as its own variable: the gate cannot tell it.
+		{"assigns CLUSTERPROOF_TIMEOUT a single-quoted or escaped $", func(wf *nightlyWorkflow) {
+			replaceInRuns(wf, `CLUSTERPROOF_TIMEOUT="$CLUSTERPROOF_TIMEOUT" `, `CLUSTERPROOF_TIMEOUT=\$CLUSTERPROOF_TIMEOUT `)
+		}},
+		{"assigns FUZZ_TIME a single-quoted or escaped $", func(wf *nightlyWorkflow) {
+			replaceInRuns(wf, `FUZZ_TIME="$FUZZ_TIME"`, `FUZZ_TIME="\$FUZZ_TIME"`)
+		}},
+		// A line that ends in a backslash goes on with the next: an
+		// assignment on the continued line is the command's.
+		{"CLUSTERPROOF_TIMEOUT 10m0s is under", func(wf *nightlyWorkflow) {
+			replaceInRuns(wf, `CLUSTERPROOF_TIMEOUT="$CLUSTERPROOF_TIMEOUT" `, "CLUSTERPROOF_TIMEOUT=\"$CLUSTERPROOF_TIMEOUT\" \\\n            CLUSTERPROOF_TIMEOUT=600s ")
+		}},
 		{"timeout-minutes 60 does not exceed 1h0m0s of fuzzing", func(wf *nightlyWorkflow) {
 			setJob(wf, "fuzz", func(j *nightlyJob) { j.TimeoutMinutes = 60 })
 		}},
@@ -1025,6 +1188,34 @@ func TestConsensusNightly_Lengths_FailOnChangedCopies(t *testing.T) {
 			}
 		})
 	}
+	// make resolves every other assignment form itself (expanded, appended,
+	// a command's output, set only when unset): the gate refuses each, in
+	// the line that has it, also after the night's plain value.
+	for _, op := range []string{":=", "::=", ":::=", "?=", "+=", "!="} {
+		for _, c := range []struct{ name, old string }{
+			{"CLUSTERPROOF_TIMEOUT", `CLUSTERPROOF_TIMEOUT="$CLUSTERPROOF_TIMEOUT" `},
+			{"FUZZ_TIME", `FUZZ_TIME="$FUZZ_TIME" `},
+		} {
+			t.Run(c.name+op, func(t *testing.T) {
+				wf := readConsensusNightly(t)
+				replaceInRuns(wf, c.old, c.old+c.name+op+"600s ")
+				got := strings.Join(nightlyLengthProblems(wf, n), "\n")
+				want := "assigns " + c.name + " with " + op + ","
+				if !strings.Contains(got, want) || !strings.Contains(got, c.name+op+"600s") {
+					t.Errorf("problems lack %q and the line; got:\n%s", want, got)
+				}
+			})
+		}
+	}
+	// A trailing comment is no argument: what it names is not the length.
+	t.Run("a trailing comment", func(t *testing.T) {
+		wf := readConsensusNightly(t)
+		replaceInRuns(wf, `-clusterproof.seed=$seed" 2>&1 | tee "$log" || rc=$?`, `-clusterproof.seed=$seed" 2>&1 | tee "$log" || rc=$? # CLUSTERPROOF_TIMEOUT=600s`)
+		replaceInRuns(wf, `FUZZ_TIME="$FUZZ_TIME" > "$log" 2>&1 || status=$?`, `FUZZ_TIME="$FUZZ_TIME" > "$log" 2>&1 || status=$? # FUZZ_TIME=180s`)
+		if got := nightlyLengthProblems(wf, n); len(got) != 0 {
+			t.Errorf("a comment counted as an argument: %v", got)
+		}
+	})
 	// One target more without a new FUZZ_TIME is no longer 60 minutes.
 	if got := strings.Join(nightlyLengthProblems(readConsensusNightly(t), n+1), "\n"); !strings.Contains(got, "of fuzzing, want 1h0m0s") {
 		t.Errorf("an added fuzz target passed; got:\n%s", got)
@@ -1117,8 +1308,12 @@ func TestConsensusNightly_FuzzStepFailsOnIncompleteFuzzing(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(bin, "make"), []byte(fuzzStepStubMake), 0o755); err != nil { // #nosec G306 -- a test stub that must run
 				t.Fatal(err)
 			}
+			// The step lists new failing inputs with git, in the checkout.
+			if out, err := exec.CommandContext(t.Context(), "git", "init", "-q", dir).CombinedOutput(); err != nil {
+				t.Fatalf("git init: %v\n%s", err, out)
+			}
 			ran := filepath.Join(dir, "ran")
-			cmd := exec.CommandContext(t.Context(), bash, "-c", script) // #nosec G204 -- the workflow's own step
+			cmd := exec.CommandContext(t.Context(), bash, "-e", "-c", script) // #nosec G204 -- the workflow's own step
 			cmd.Dir = dir
 			cmd.Env = append(os.Environ(),
 				"PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"),
@@ -1161,8 +1356,8 @@ type nightlyStepRun struct {
 	seeds  string // the seeds= the step wrote to GITHUB_OUTPUT
 }
 
-// runNightlyStep runs the real script of step id in job under bash, with the
-// named stub tools first on PATH and env added to the environment.
+// runNightlyStep runs the real script of step id in job with bash -e -c, as
+// the runner starts a step that sets no shell, with the named stub tools first on PATH and env added to the environment.
 func runNightlyStep(t *testing.T, job, id string, stubs map[string]string, env ...string) nightlyStepRun {
 	t.Helper()
 	bash, err := exec.LookPath("bash")
@@ -1189,7 +1384,7 @@ func runNightlyStep(t *testing.T, job, id string, stubs map[string]string, env .
 		}
 	}
 	output := filepath.Join(dir, "output")
-	cmd := exec.CommandContext(t.Context(), bash, "-c", script) // #nosec G204 -- the workflow's own step
+	cmd := exec.CommandContext(t.Context(), bash, "-e", "-c", script) // #nosec G204 -- the workflow's own step
 	cmd.Dir = dir
 	cmd.Env = append(append(os.Environ(),
 		"PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"),
@@ -1213,6 +1408,16 @@ func runNightlyStep(t *testing.T, job, id string, stubs map[string]string, env .
 // failure issue's comment names it with the command that reruns it.
 func TestConsensusNightly_FixedSeedReachesTheIssue(t *testing.T) {
 	stubs := map[string]string{"go": nightlyStubTool}
+	// Output as go test -v prints it (go1.27): a subtest's --- line comes
+	// when its parent ends, so a run that times out in TestClusterSim_KnownSeeds
+	// prints none for its seeds, and its panic lists the tests running.
+	const (
+		simRun = "=== RUN   TestClusterSim_KnownSeeds\n=== RUN   TestClusterSim_KnownSeeds/seed=1\n=== RUN   TestClusterSim_KnownSeeds/seed=2\n"
+		// A finished test whose seed 7 failed.
+		simOtherFailed = "=== RUN   TestClusterSim_Other\n=== RUN   TestClusterSim_Other/seed=7\n    cluster_sim_test.go:9: seed=7: two leaders\n--- FAIL: TestClusterSim_Other (0.10s)\n    --- FAIL: TestClusterSim_Other/seed=7 (0.10s)\n"
+		simTimeout     = "panic: test timed out after 15m0s\n\trunning tests:\n\t\tTestClusterSim_KnownSeeds (15m0s)\n\t\tTestClusterSim_KnownSeeds/seed=2 (14m59s)\n\ngoroutine 9 [running]:\ntesting.(*M).startAlarm.func1()\n\t/usr/local/go/src/testing/testing.go:2961 +0x34a\nFAIL\tgithub.com/x/pkg/internal/raft\t900.01s\nFAIL\n"
+		simPassed      = "--- PASS: TestClusterSim_KnownSeeds (0.20s)\n    --- PASS: TestClusterSim_KnownSeeds/seed=1 (0.10s)\n    --- PASS: TestClusterSim_KnownSeeds/seed=2 (0.10s)\nPASS\nok  \tgithub.com/x/pkg/internal/raft\t0.3s\n"
+	)
 	for _, c := range []struct {
 		name, out, rc string
 		passes        bool
@@ -1220,12 +1425,27 @@ func TestConsensusNightly_FixedSeedReachesTheIssue(t *testing.T) {
 	}{
 		{"a failing fixed seed", "--- FAIL: TestClusterSim_KnownSeeds (0.50s)\n    --- FAIL: TestClusterSim_KnownSeeds/seed=1459 (0.10s)\n        cluster_sim_test.go:9: seed=1459 mode=gated step=12: two leaders\nFAIL\n", "1", false, "TestClusterSim_KnownSeeds/seed=1459"},
 		{"a failure with no seed", "--- FAIL: TestClusterSim_InvariantReportsDivergentPrefix (0.00s)\nFAIL\n", "1", false, ""},
+		// A run that times out prints no --- line for the subtest it was in.
+		{"a timed-out seed", simRun + simTimeout, "2", false, "TestClusterSim_KnownSeeds/seed=2"},
+		{"a failed and a timed-out seed", simOtherFailed + simRun + simTimeout, "2", false, "TestClusterSim_Other/seed=7 TestClusterSim_KnownSeeds/seed=2"},
+		{"no failure, verbose", simRun + simPassed, "0", true, ""},
 		{"no failure", "ok  \tgithub.com/x/pkg/internal/raft\t1.2s\n", "0", true, ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			r := runNightlyStep(t, "cluster-sim", "fixed", stubs, "STUB_OUT="+c.out, "STUB_RC="+c.rc)
 			if r.passed != c.passes || r.seeds != c.seeds {
 				t.Fatalf("passed=%v seeds=%q, want %v %q; output:\n%s", r.passed, r.seeds, c.passes, c.seeds, r.out)
+			}
+			// Each seed's rerun command once; the job log without the
+			// verbose run's RUN and PASS lines.
+			for _, seed := range strings.Fields(c.seeds) {
+				test, n, _ := strings.Cut(seed, "/seed=")
+				if cmd := "-run '^" + test + "$/^seed=" + n + "$'"; strings.Count(r.out, cmd) != 1 {
+					t.Errorf("the output names %q %d times, want once:\n%s", cmd, strings.Count(r.out, cmd), r.out)
+				}
+			}
+			if strings.Contains(r.out, "=== RUN") || strings.Contains(r.out, "--- PASS") {
+				t.Errorf("the job log shows the verbose lines:\n%s", r.out)
 			}
 		})
 	}
@@ -1240,12 +1460,56 @@ func TestConsensusNightly_FixedSeedReachesTheIssue(t *testing.T) {
 	r := runNightlyStep(t, seedsJob, "", map[string]string{
 		"gh": "#!/usr/bin/env bash\ncat >> \"$STUB_BODY\"\n",
 		"jq": "#!/usr/bin/env bash\ncase \"$1\" in -rs) cat > /dev/null; echo 7 ;; -n) printf '%s' \"$4\" ;; esac\n",
-	}, "STUB_BODY="+body, "SIM_SEEDS=TestClusterSim_KnownSeeds/seed=1459", "FAULT_SEEDS=", "CLUSTERPROOF_SEEDS=",
+	}, "STUB_BODY="+body, "SIM_SEEDS=TestClusterSim_KnownSeeds/seed=1459", "FAULT_SEEDS=", "CLUSTERPROOF_SEEDS=1203",
 		"CLUSTERPROOF_TIMEOUT=1500s", "REPO=o/r", "WORKFLOW=w", "REF_NAME=main", "RUN_URL=u")
 	b, _ := os.ReadFile(body)
-	want := `-run '^TestClusterSim_KnownSeeds$/^seed=1459$'`
-	if !r.passed || !strings.Contains(string(b), want) {
-		t.Errorf("passed=%v, the comment lacks %q; comment:\n%s\noutput:\n%s", r.passed, want, b, r.out)
+	for _, want := range []string{
+		`-run '^TestClusterSim_KnownSeeds$/^seed=1459$'`,
+		`make test-clusterproof CLUSTERPROOF_TIMEOUT=1500s CLUSTERPROOF_ARGS='-clusterproof.cycles=50 -clusterproof.seed=1203'`,
+	} {
+		if !r.passed || !strings.Contains(string(b), want) {
+			t.Errorf("passed=%v, the comment lacks %q; comment:\n%s\noutput:\n%s", r.passed, want, b, r.out)
+		}
+	}
+}
+
+// TestConsensusNightly_ClusterproofSeedReachesTheIssue runs the clusterproof
+// step with a stub make: a failed run fails the step with make's status and
+// exports the night's seed, digits only, for the failure issue; a passing
+// run exports none. A failed run's harness log is uploaded.
+func TestConsensusNightly_ClusterproofSeedReachesTheIssue(t *testing.T) {
+	stubs := map[string]string{"make": nightlyStubTool}
+	for _, c := range []struct {
+		name, rc string
+		passes   bool
+		seeds    string
+	}{
+		{"a passing run", "0", true, ""},
+		{"a failing run", "2", false, "1203"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := runNightlyStep(t, nightlyClusterproofJob, "run", stubs, "STUB_OUT=--- FAIL: TestClusterproof\n", "STUB_RC="+c.rc,
+				"RUN_ID=12", "RUN_ATTEMPT=3", "CLUSTERPROOF_TIMEOUT=1500s")
+			if r.passed != c.passes || r.seeds != c.seeds {
+				t.Fatalf("passed=%v seeds=%q, want %v %q; output:\n%s", r.passed, r.seeds, c.passes, c.seeds, r.out)
+			}
+			if r.seeds != "" && !regexp.MustCompile(`^[0-9]+$`).MatchString(r.seeds) {
+				t.Errorf("seeds %q is not one seed of digits", r.seeds)
+			}
+		})
+	}
+	j := readConsensusNightly(t).Jobs[nightlyClusterproofJob]
+	if got := j.Outputs["seeds"]; !strings.Contains(got, "steps.run.outputs.seeds") {
+		t.Errorf("%s's seeds output %q does not take steps.run.outputs.seeds", nightlyClusterproofJob, got)
+	}
+	uploaded := false
+	for _, st := range j.Steps {
+		if strings.HasPrefix(st.Uses, "actions/upload-artifact@") && strings.Contains(st.With["path"], "clusterproof.log") && strings.Contains(st.If, "failure") {
+			uploaded = true
+		}
+	}
+	if !uploaded {
+		t.Errorf("job %s uploads no clusterproof.log when it fails", nightlyClusterproofJob)
 	}
 }
 
