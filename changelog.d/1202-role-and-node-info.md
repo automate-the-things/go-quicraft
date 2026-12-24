@@ -4,8 +4,8 @@
   match its configuration with `ErrInvalidOperation`, as the linearizable
   reads already do (#1202).
 - The WAL store's `RemoveEntriesTo` with an index of 0 on a node it holds
-  nothing for writes nothing, so that node no longer shows up in
-  `ListNodeInfo` (#1202).
+  nothing for no longer makes that node show up in `ListNodeInfo` (#1202);
+  it writes nothing: no log record and no segment pin.
 
 ### Changed
 

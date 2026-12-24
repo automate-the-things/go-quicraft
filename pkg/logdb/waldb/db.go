@@ -4937,8 +4937,9 @@ func (db *DB) RemoveEntriesTo(shardID, replicaID, index uint64) error {
 	// every mutator of it holds shard.mu as well.
 	//
 	// A node without a floor reads as floor 0, so index 0 writes nothing: a
-	// floor of 0 is no floor, and recording it would create a node that
-	// ListNodeInfo then lists, as memdb does not.
+	// floor of 0 is no floor, and recording it would write a record and pin
+	// its segment for nothing; it would also create a node that ListNodeInfo
+	// then lists, as memdb does not.
 	if index <= shard.compactedTo[key] {
 		return nil
 	}

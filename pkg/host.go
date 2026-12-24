@@ -8331,9 +8331,11 @@ func (h *Host) LeaderIDAndTerm(shardID uint64) (uint64, uint64, bool, error) {
 //
 // The refusals ReadIndex makes before reaching Raft are returned as the same
 // errors: ErrClosed, ErrDraining, an unknown shard, ErrInvalidOperation for a
-// witness (it cannot serve reads) or a replica whose membership role does not
-// match its configuration, ErrShardNotReady before the replica is
-// running, and ErrShardFailed once its failure latch has tripped.
+// witness (it cannot serve reads), ErrShardNotReady before the replica is
+// running, and ErrShardFailed once its failure latch has tripped. A replica
+// whose membership role does not match its configuration is refused with
+// ErrInvalidOperation too; ReadIndex may deliver that refusal on its
+// RequestState.
 //
 // It does not look at a paused shard or a sealed barrier, so a ReadIndex can
 // still be refused with ErrShardPaused (see PauseShard) or ErrBarrierSealed
