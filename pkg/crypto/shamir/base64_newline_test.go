@@ -53,7 +53,6 @@ func TestShareValue_TrailingLineBreak(t *testing.T) {
 	}
 }
 
-
 // A share value with line breaks inside it, padded so its length stays a
 // multiple of four, combines through CombineBytes and is refused by
 // NewProtectedShare. The length alone cannot decide this case: only the
