@@ -2028,11 +2028,55 @@ func (nh *NodeHost) GetLogReader(shardID uint64) (ReadonlyLogReader, error) {
 // durable removal marker is persisted so the replica stays rejected after
 // a restart; a marker persistence failure is returned as a
 // RemovalMarkerError (the data has already been removed at that point).
+//
+// As in dragonboat, ctx must carry a deadline (ErrDeadlineNotSet
+// otherwise), a running replica is refused at once with
+// ErrShardNotStopped, and a replica that is still stopping (its state
+// machine has not closed yet) is waited for: the removal is retried until
+// it succeeds or ctx ends.
 func (nh *NodeHost) SyncRemoveData(ctx context.Context, shardID, replicaID uint64) error {
-	if err := translateError(nh.host.SyncRemoveData(ctx, shardID, replicaID)); err != nil {
+	if err := checkContextDeadline(ctx); err != nil {
 		return err
 	}
-	return nh.markRemoved(shardID, replicaID)
+	for {
+		if nh.replicaRunning(shardID, replicaID) {
+			return ErrShardNotStopped
+		}
+		err := nh.host.SyncRemoveData(ctx, shardID, replicaID)
+		if err == nil {
+			return nh.markRemoved(shardID, replicaID)
+		}
+		if !removalTransient(err) {
+			return translateError(err)
+		}
+		timer := time.NewTimer(removeDataRetryInterval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return translateError(nh.host.SyncRemoveData(ctx, shardID, replicaID))
+		case <-timer.C:
+		}
+	}
+}
+
+// removeDataRetryInterval is how long SyncRemoveData waits before it
+// retries a removal refused while the replica is still stopping.
+const removeDataRetryInterval = 10 * time.Millisecond
+
+// replicaRunning reports whether the replica is loaded and not stopping:
+// ShardInfo fails once StopShard has claimed the shard.
+func (nh *NodeHost) replicaRunning(shardID, replicaID uint64) bool {
+	info, err := nh.host.ShardInfo(shardID)
+	return err == nil && info.ReplicaID == replicaID
+}
+
+// removalTransient reports whether RemoveData refused the removal only
+// because the replica is still stopping or a start or import holds the
+// shard, so a retry can succeed.
+func removalTransient(err error) bool {
+	return errors.Is(err, quicraft.ErrShardNotStopped) ||
+		errors.Is(err, quicraft.ErrShardNotReady) ||
+		errors.Is(err, quicraft.ErrImportInProgress)
 }
 
 // RemoveData removes all LogDB data for the given shard/replica pair.

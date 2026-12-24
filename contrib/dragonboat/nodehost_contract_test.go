@@ -611,3 +611,35 @@ func TestContract_SyncGetSessionRefusedIsRejected(t *testing.T) {
 		t.Fatalf("aborted registration = %v, want ErrShardClosed", err)
 	}
 }
+
+// slowCloseSM is a state machine whose Close takes a second, so its
+// replica stays stopping for that long after StopShard returns.
+type slowCloseSM struct{ recordingSM }
+
+func (m *slowCloseSM) Close() error {
+	time.Sleep(time.Second)
+	return nil
+}
+
+// TestContract_SyncRemoveDataWaitsForStop checks SyncRemoveData against
+// dragonboat: a deadline is required, a running replica is refused with
+// ErrShardNotStopped, and a replica still stopping is waited for until
+// the removal succeeds.
+func TestContract_SyncRemoveDataWaitsForStop(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	nh := newSingleContractHost(ctx, t, func(uint64, uint64) sm.IStateMachine { return &slowCloseSM{} })
+
+	if err := nh.SyncRemoveData(context.Background(), contractShardID, 1); !errors.Is(err, ErrDeadlineNotSet) {
+		t.Fatalf("SyncRemoveData without a deadline = %v, want ErrDeadlineNotSet", err)
+	}
+	if err := nh.SyncRemoveData(ctx, contractShardID, 1); !errors.Is(err, ErrShardNotStopped) {
+		t.Fatalf("SyncRemoveData on a running replica = %v, want ErrShardNotStopped", err)
+	}
+	if err := nh.StopShard(contractShardID); err != nil {
+		t.Fatalf("StopShard: %v", err)
+	}
+	if err := nh.SyncRemoveData(ctx, contractShardID, 1); err != nil {
+		t.Fatalf("SyncRemoveData while the replica stops = %v, want nil", err)
+	}
+}
