@@ -1,7 +1,7 @@
 # QUIC Transport — Usage
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg/internal/transport` and its
-> configuration surface · Last verified: 2026-10-13
+> configuration surface · Last verified: 2026-12-23
 > Conflicts with this document are defects. Fix them here first.
 
 You deal with the transport in four ways: giving it certificates, giving every
@@ -60,8 +60,9 @@ The leaf must be issued for the node's existing key, because the key is the
 node's identity (next task). A refused reload returns `*MTLSReloadError` and
 leaves the old material in force. New handshakes use the new material right
 away. Connections that are already up keep theirs until they reconnect. To
-replace the CA itself, follow the three-step
-[CA rollover runbook](ca-rollover.md). A node reloaded out of order refuses
+replace the CA itself, follow the
+[CA rollover runbook](ca-rollover.md): three steps, and a fourth when a mode
+that consults CRLs is on. A node reloaded out of order refuses
 its peers.
 
 ## Task: give every member its identity
@@ -188,7 +189,10 @@ Two things people get wrong:
   `MaxIncomingConnections`.
 - **Raising `UDPRecvBufSize` above the kernel maximum silently clamps.** On
   Linux, check `net.core.rmem_max` and `net.core.wmem_max`; a refused
-  `setsockopt` is logged at WARN and the OS default is used.
+  `setsockopt` is logged at WARN and the OS default is used. The default
+  buffers are 7 MiB (7340032 bytes) each. Set both ceilings at least that high:
+  `sudo sysctl -w net.core.rmem_max=7340032 net.core.wmem_max=7340032`. To keep
+  them after a reboot, put the two settings in a file in `/etc/sysctl.d/`.
 
 Leave `Enable0RTT` off. 0-RTT data is replayable, the transport never sends
 early data, and it refuses message frames and snapshots that arrive over it,
@@ -213,11 +217,12 @@ The transport's internals are not exported. You see it through the
   For an established connection it fires only when the periodic connection
   sweep (every 30 s) finds it closed: a loss that a send notices first is
   followed by a re-dial without this event.
-- **`OnPeerVerificationFailed`** fires for every peer the peer-verification
-  exchange refused, in either direction: a proof that is missing, malformed,
-  too large or of an unknown version, a hook that refuses or fails, an
-  exchange that runs out of time with the connection still open, a 0-RTT
-  connection, and a peer that refused this host (`PeerVerificationRefusedByPeer`).
+- **`OnPeerVerificationFailed`** (not in 1.0.0-rc.2) fires for every peer the
+  peer-verification exchange refused, in either direction: a proof that is
+  missing, malformed, too large or of an unknown version, a hook that refuses
+  or fails, an exchange that runs out of time with the connection still open,
+  a 0-RTT connection, and a peer that refused this host
+  (`PeerVerificationRefusedByPeer`).
   It does not fire when the connection itself ends during the exchange: the
   peer closed it, the network was lost, or this host is stopping. Such a
   connection is still not admitted, but it is not logged or counted as a
@@ -225,6 +230,9 @@ The transport's internals are not exported. You see it through the
   `OnConnectionFailed` only. See the next task.
 
 ## Task: verify every peer with a hook
+
+**Not in 1.0.0-rc.2.** Builds of `main` after it have this hook; 1.0.0-rc.2
+has no `WithPeerVerifier`, so the code below does not compile against it.
 
 A host can require, on top of mTLS, that every peer proves something about
 the connection it is on: for example a post-quantum signature from the host's
@@ -316,9 +324,12 @@ go-quicraft is a library, so the build tag and the environment belong to your
 binary:
 
 ```bash
-go build -tags fips -o your-service ./cmd/your-service
-GOFIPS140=latest GODEBUG=fips140=only ./your-service
+GOFIPS140=latest go build -tags fips -o your-service ./cmd/your-service
+GODEBUG=fips140=only ./your-service
 ```
+
+`GOFIPS140` is read by `go build`, not by the running program.
+`go version -m your-service` shows the value the binary was built with.
 
 ```go
 cfg.TransportConfig.RevocationConfig = &config.RevocationConfig{
@@ -349,8 +360,8 @@ depth, and you want it anyway:
    environment or stored metadata can reach them. Untagged, they are present
    and refused at runtime (`ErrKDFNotFIPSApproved`). Absence beats refusal,
    and this is the only combination the project's gate tests.
-3. **`GODEBUG=fips140=only`** with `GOFIPS140=latest`. `on` loads the module
-   but still permits non-approved algorithms, so it proves less than it looks.
+3. **`GODEBUG=fips140=only`** in a binary built with `GOFIPS140`. `on` loads the
+   module but still permits non-approved algorithms, so it proves less than it looks.
 4. **Revocation `Mode: "crl"`.** This is the one that is easy to miss, because
    the default (`any`) reaches OCSP whenever a responder URL is configured.
 
