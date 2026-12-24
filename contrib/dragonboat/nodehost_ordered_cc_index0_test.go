@@ -88,6 +88,24 @@ func TestOrderedConfigChange_Index0RefusedAfterChange(t *testing.T) {
 	}
 }
 
+
+// TestOrderedConfigChange_DeleteIndex0NotOrdered pins the one difference
+// README.md lists for RequestDeleteReplica: the native remove call takes no
+// config change option, so a delete with configChangeIndex 0 is not ordered
+// even under OrderedConfigChange, and it commits after another change.
+func TestOrderedConfigChange_DeleteIndex0NotOrdered(t *testing.T) {
+	nh, shardID := startOrderedCCShard(t, true)
+
+	ctx, cancel := context.WithTimeout(context.Background(), asyncMembershipTimeout)
+	defer cancel()
+	if err := nh.SyncRequestDeleteReplica(ctx, shardID, 2, 0); err != nil {
+		t.Fatalf("SyncRequestDeleteReplica(index 0): %v, want the delete to commit", err)
+	}
+	if _, ok := asyncMembership(t, nh, shardID).NonVotings[2]; ok {
+		t.Fatal("non-voting 2 is still a member after the index-0 delete")
+	}
+}
+
 // TestOrderedConfigChange_Index0UnorderedUnchanged pins that an unordered
 // shard keeps accepting an add with index 0 after a membership change.
 func TestOrderedConfigChange_Index0UnorderedUnchanged(t *testing.T) {
