@@ -207,6 +207,11 @@ func assertActiveCadence(t *testing.T, c *testCluster, ms []*quiesceMetrics, lea
 // longer than the window, so at most one per follower falls inside it.
 const quiesceCadenceWindow = 3 * quiesceElectionTimeout
 
+// quiesceEntrySettle is how long assertQuiesced waits, once Quiesce has
+// arrived, for the heartbeats of the entry tick to be counted. With
+// quiesceCadenceWindow it stays inside the first quiesceLivenessInterval.
+const quiesceEntrySettle = quiesceElectionTimeout
+
 // assertQuiesced waits until the shard has entered quiesce since snap and
 // then checks the heartbeat cadence is suppressed. Entry is observed as the
 // leader sending a Quiesce message to every live follower and every live
@@ -241,6 +246,10 @@ func assertQuiesced(t *testing.T, c *testCluster, ms []*quiesceMetrics, snap qui
 				quiesceMetricsSnapshot(ms), snap, shardStateDump(c, quiesceShard))
 		},
 	)
+	// On its entry tick the leader sends its normal heartbeat round, Quiesce,
+	// and one more heartbeat round. Heartbeats travel on their own stream, so
+	// Quiesce can be counted before both. Let them land before counting.
+	time.Sleep(quiesceEntrySettle)
 	before := quiesceMetricsSnapshot(ms)
 	time.Sleep(quiesceCadenceWindow)
 	after := quiesceMetricsSnapshot(ms)
