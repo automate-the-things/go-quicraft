@@ -160,9 +160,9 @@ var (
 
 	// ErrTruncatedStateRecord is returned when WAL replay finds a hard-state
 	// record whose length does not match the fixed on-disk layout. It is
-	// fatal: skipping the record lets an OLDER state record win
-	// last-writer-wins replay, regressing Term/Vote so the node can vote
-	// twice in one term (Election Safety violation).
+	// fatal: skipping the record leaves the replayed state without its term
+	// and vote, so the node could vote twice in one term (Election Safety
+	// violation).
 	ErrTruncatedStateRecord = errors.New("waldb: state record malformed")
 
 	// ErrTruncatedSnapshotRecord is returned when WAL replay cannot parse a

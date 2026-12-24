@@ -55,8 +55,8 @@ ci-full` compiles and runs every tag. It leaves out `make test-upgrade`,
 | I/O fault injection | `toolchain-suites` | `release.yml` |
 | Network partition | `netfault` | `consensus-nightly.yml`, `release.yml` |
 | Linearizability under faults | none | `consensus-nightly.yml` |
-| Simulated cluster | `unit` | `consensus-nightly.yml`, with fresh seeds |
-| Fuzz seeds and corpus | `fuzz-seeds`, on the weekly schedule and by hand only | none |
+| Simulated cluster | `unit` | `consensus-nightly.yml`, with fresh seeds; `release.yml` |
+| Fuzz seeds and corpus | `fuzz-seeds`, on the weekly schedule and by hand only | `release.yml` |
 | Fuzz mutation | none | `consensus-nightly.yml`, `release.yml`, `fuzz.yml`, `batch.yml` |
 | FIPS | `fips` | `release.yml` |
 | Soak | `soak`, on the weekly schedule and by hand only | `batch.yml` |
@@ -305,7 +305,6 @@ Durations are for the default tick; they lengthen with the WAL fsync on.
 | Test (`TestLinearizability_…`) | Nodes | Clients | Duration | Fault |
 |---|---|---|---|---|
 | `3Node_Normal` | 3 | 8 | 5s | none |
-| `5Node_Normal` | 5 | 8 | 5s | none |
 | `3Node_SingleKeyContention` | 3 | 8 | 5s | none, one key |
 | `3Node_LeaseRead` | 3 | 8 | 5s | none, LeaseRead path |
 | `3Node_SessionProposal` | 3 | 4 | 5s | none, at-most-once sessions; fails unless a duplicate under a reused series returned |

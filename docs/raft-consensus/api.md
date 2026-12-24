@@ -158,7 +158,8 @@ voter: 0, a removed replica, an observer or a witness is refused with
 Naming the leader itself succeeds and does nothing. A nil error means the
 transfer was requested, not that it finished: watch `OnLeaderUpdated` or poll
 `LeaderID`. Other refusals are `ErrShardPaused`, `ErrShardNotReady`,
-`ErrSystemBusy` and `ErrClosed`.
+`ErrSystemBusy`, `ErrShardNotFound`, `ErrClosed`, and `ErrCanceled` or
+`ErrTimeout` when `ctx` has ended.
 
 While a transfer is active the leader refuses proposals and its own reads with
 `ErrTransferInProgress`, and reads forwarded to it with `ErrReadIndexNotReady`.
@@ -213,8 +214,10 @@ with `errors.Is` / `errors.As`.
 commit and apply failures, and the snapshot and compaction notifications
 (`OnSnapshotCreated`, `OnSnapshotCompacted`, `OnSnapshotRecovered`,
 `OnLogCompacted`, `OnLogDBCompacted`, `OnSnapshotRejected`) are delivered
-on a dedicated dispatcher goroutine that holds no engine lock, so a listener may call any `Host` API, including the synchronous
-`StopShard`. Delivery is FIFO, so it is ordered per shard. The other callbacks
+on a dedicated dispatcher goroutine that holds no engine lock, so a listener may call any `Host` API except `Close`, including the synchronous
+`StopShard`. A listener that waits for a later notification blocks its delivery:
+`ExecuteOnLeader` waits for one while no leader is known, so call it from
+another goroutine. Delivery is FIFO, so it is ordered per shard. The other callbacks
 run on the goroutine that produced them and must not block. There is no
 ordering guarantee between the two groups.
 

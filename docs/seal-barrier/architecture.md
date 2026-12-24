@@ -74,7 +74,7 @@ the custodian.
 1. One root key, generated at `Initialize`, never changing.
 2. An epoch counter starting at 1, incremented by `Rotate`.
 3. `DEK(epoch) = HKDF-SHA256(rootKey, salt, "quicraft/barrier/v1/" ‖
-   deploymentID ‖ epoch [‖ algID ‖ keyLen])`.
+   deploymentID ‖ epoch ‖ algID ‖ keyLen)`.
 4. Writes always use the current epoch's DEK.
 5. Reads take the epoch from the ciphertext header and look up that epoch's DEK.
 6. Old data is **never re-encrypted**. It ages out when compaction deletes it.
@@ -432,8 +432,10 @@ makes single-writer a guarantee.
   length, so the error type cannot be used as an oracle. Only a sealed barrier
   (`ErrBarrierSealed`) is told apart. This holds when the barrier encrypts
   itself. A strategy that supplies its own encryptor returns that encryptor's
-  errors: with `StrategyNone`, a short frame is `ErrCiphertextTooShort` and a
-  frame an encrypting strategy wrote is `ErrNoneStrategyEncryptedData`.
+  errors: with `StrategyNone` and no context, a short frame is
+  `ErrCiphertextTooShort` and a frame an encrypting strategy wrote is
+  `ErrNoneStrategyEncryptedData`. A non-empty context on an encryptor without
+  AAD capability, `StrategyNone` included, is `ErrHardwareMode`.
 - **Metadata leaks.** The outer WAL framing (`CRC32`, `Length`, `Type`,
   `DurSeq`, `GenStart`) and the frame's `Epoch` and `AlgID` are unencrypted, so a reader of the file sees record size
   distribution, record type, and rotation epoch. Accepted: an attacker with

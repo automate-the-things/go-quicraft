@@ -157,15 +157,18 @@ shard.
 cfg.EventListener = &config.EventListener{
     OnShardFailed: func(info config.ShardFailedInfo) {
         // Runs on the listener dispatcher, which holds no engine lock,
-        // so calling any Host API but Close is safe here, StopShard
-        // included. Close waits for the dispatcher, so for this handler.
+        // so calling StopShard is safe here. Close is not: it waits for
+        // the dispatcher, so for this handler.
         _ = host.StopShard(info.ShardID)
     },
 }
 ```
 
 Leader, campaign, shard-failure, snapshot save/recover and compaction
-notifications run on that dispatcher, one at a time and in order. Every other
+notifications run on that dispatcher, one at a time and in order. A handler may
+call any `Host` API except `Close`, but must not wait for a later notification:
+`ExecuteOnLeader` does while no leader is known, and the next `OnLeaderUpdated`
+cannot run until the handler returns. Move such work to another goroutine. Every other
 callback (connections, snapshot transfers, disk usage, membership changes, node
 lifecycle, dropped proposals and reads) runs inline on the goroutine that
 produced it: return quickly and don't stop or unload shards from it.

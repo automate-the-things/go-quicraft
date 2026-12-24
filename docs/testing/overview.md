@@ -177,7 +177,7 @@ trackers := cluster.startShard(1)
 ```
 
 Tests poll instead of sleeping: `waitForClusterLeader`, `waitForSingleLeader`,
-`waitForLeader`, `waitForApplied`, `waitForReplication`,
+`waitForReplication`,
 `waitForMembershipSize`, `waitForMembershipConverged`, `waitForNodeData`,
 `waitForSnapshotArtifact`, and the generic `waitForCondition` /
 `waitForConditionDiag`.
@@ -325,7 +325,7 @@ meet the per-package coverage floor. `GO_TEST_PKGS=./pkg/seal` narrows `test`,
 | `ci-nextwire` | `quicraft_nextwire` | the `TestNextWire_` cases of `./pkg/`: replicas on two wire versions in one cluster |
 | `ci-netfault` | `integration quicraft_netfault` | `./test/integration/e2e/...`, `./test/integration/host/...` and `./pkg/internal/transport/...`; then the `TestFaults_` evidence checks that start no cluster |
 | `ci-fault-linearizability` | `integration quicraft_netfault` | every `TestFaults_` case: loss, delay, duplication, reordering and partitions under a linearizability check. `QUICRAFT_FAULT_SEED=<logged seed>` replays one |
-| `fuzz-proto`, `fuzz-transport`, `fuzz-waldb`, `fuzz-seal`, `fuzz-session`, `fuzz-raft`, `fuzz-batch`, `fuzz-shamir`, `fuzz-engine`, `fuzz-revocation`, `fuzz-kv` | `quicraft_fuzz` | every target in the package, one at a time, for `FUZZ_TIME` (60s) each |
+| `fuzz-proto`, `fuzz-transport`, `fuzz-waldb`, `fuzz-seal`, `fuzz-session`, `fuzz-raft`, `fuzz-batch`, `fuzz-shamir`, `fuzz-engine`, `fuzz-revocation`, `fuzz-kv`, `fuzz-rsm` | `quicraft_fuzz` | every target in the package, one at a time, for `FUZZ_TIME` (60s) each |
 | `fuzz-all` | `quicraft_fuzz` | all of the above |
 | `ci-fuzz-seeds` | `quicraft_fuzz` | `-run=Fuzz` over `./...`: seeds and committed corpus only |
 | `ci-fuzz-mutation` | `quicraft_fuzz` | a fixed execution count per target, over the packages in `FUZZ_MUT_PKGS` |
@@ -349,13 +349,13 @@ meet the per-package coverage floor. `GO_TEST_PKGS=./pkg/seal` narrows `test`,
 | `vet` | `go vet ./...` |
 | `lint` | `check-lint-toolchain`, `fmt`, `go vet`, then `golangci-lint run --build-tags benchmark` in the same modules as `ci-modules` with the root's config |
 | `lint-gates` | `actionlint`, then `api-check` |
-| `actionlint` | the pinned actionlint, with `shellcheck`, over `.github/workflows/` |
+| `actionlint` | the pinned actionlint, with `shellcheck`, over `.github/workflows/`; `code-review.yml` is checked without `shellcheck` |
 | `api-check` | the exported API of every public package (root module and `contrib/dragonboat`) against the last `v*` tag with the pinned `apidiff`; from v1.0.0 an incompatible change fails unless `VERSION` is a new major ([compatibility/engineering.md](../compatibility/engineering.md#exported-api-gate)) |
 | `no-mutants` | fails if `if false {`, `MUTANT` or `MUTATION` appears in non-test Go under `pkg/`, `test/`, `contrib/` |
 | `security` | `gosec`, `vuln` (govulncheck), `modverify` (`go mod verify`), `trivy` (filesystem scan) |
 | `trivy-image`, `nancy`, `security-sarif` | opt-in scans outside `ci` |
 | `integration-test-sbom` | the release SBOM tests, then the release SBOM generator on the checkout |
-| `deps-check` | every module's direct dependencies against their latest release |
+| `deps-check` | every module's direct dependencies: fails when a newer release is at least 7 days old, or when a version in use has a known vulnerability |
 
 ### Docker
 

@@ -52,9 +52,10 @@ type nodeKey struct {
 }
 
 // metaSegments records the segment ID holding the latest durable State,
-// Snapshot, Bootstrap and Compaction-marker record for a single node. These record types are not tracked by any entry index, so the
-// shard pins their segments here to prevent segment garbage collection from
-// deleting the sole durable copy.
+// Snapshot, Bootstrap, Compaction-marker and log-hold record for a single node.
+// These record types are not tracked by any entry index, so the shard pins
+// their segments here to prevent segment garbage collection from deleting the
+// sole durable copy.
 //
 // Each record type carries an explicit presence flag rather than treating a
 // zero ID as "none": segment IDs are 0-based, so segment 0 is a valid pin and
@@ -613,15 +614,15 @@ type walShard struct {
 	pinnedEpochs map[uint64]struct{}
 
 	// metaSegments tracks, per node, the segment ID that holds the latest
-	// durable State, Snapshot, Bootstrap and Compaction-marker record. Unlike
-	// entries, these record types are never tracked by any entry index, so
-	// without this pin a segment whose entries have all been compacted away
-	// could be garbage-collected even though it still holds the sole durable
-	// copy of a node's State/Snapshot/Bootstrap/Compact marker. Compact and
-	// the node-removal reclaim (reclaimSegmentsLocked) fold these
-	// IDs into their live-segment set before running GC. A zero ID means no
-	// such record has landed for that node. Last write wins. Protected by
-	// dataMu.
+	// durable State, Snapshot, Bootstrap, Compaction-marker and log-hold
+	// record. Unlike entries, these record types are never tracked by any
+	// entry index, so without this pin a segment whose entries have all been
+	// compacted away could be garbage-collected even though it still holds the
+	// sole durable copy of a node's State/Snapshot/Bootstrap/Compact/Hold
+	// record. Compact and the node-removal reclaim (reclaimSegmentsLocked)
+	// fold these IDs into their live-segment set before running GC. The
+	// presence flags, not a zero ID, say whether a record has landed for that
+	// node. Last write wins. Protected by dataMu.
 	metaSegments map[nodeKey]metaSegments
 
 	// committedSegmentHWM is the highest segment ID whose records are all
@@ -765,8 +766,8 @@ func resolveBarrierContextBinding(dir string, barrier WALBarrier) error {
 // the sync walk covers exactly the created chain. Idempotent for an existing
 // WAL.
 //
-// Under noSync the directory is left to be created lazily on first write, which
-// is why a fresh noSync database may have no root to stamp geometry into yet.
+// Under noSync it does nothing: Open creates a missing root itself, without
+// syncing.
 func createWALRoot(o dbOptions, dir string) error {
 	if o.noSync {
 		return nil
@@ -805,9 +806,8 @@ func createWALRoot(o dbOptions, dir string) error {
 // never prove the format of, bricking the directory on the next Open with no record of
 // why. Failing here leaves the directory empty and names the cause.
 //
-// Under noSync (tests only) createWALRoot leaves the root to be created lazily by
-// the first write, so the directory may not exist yet. The root is created here
-// rather than skipping the stamp: skipping it means a noSync directory carries no
+// Open has already created the root. One that is still missing is created here
+// rather than skipping the stamp: skipping it means the directory carries no
 // format for its whole first life. Only the root is created; the shard
 // directories stay lazy.
 func establishWALFormat(o dbOptions, dir string) error {
@@ -1442,8 +1442,9 @@ func (s *walShard) recover() error {
 		// new records would reuse the orphans' ID range, and any orphan that
 		// lingers on disk (a failed delete, or a deletion resurrected by a
 		// crash before the directory fsync) would be ordered AFTER freshly
-		// written segments on the next recovery — its stale HardState would
-		// win last-writer-wins replay and regress term/vote.
+		// written segments on the next recovery — its stale state record would
+		// be merged as the last one and could replace the vote of the same
+		// term and the commit index.
 		if segID >= s.nextSegmentID {
 			s.nextSegmentID = segID + 1
 		}
@@ -2204,10 +2205,10 @@ var ErrUnsupportedSnapshotCompression = errors.New(
 	"waldb: snapshot record declares an unsupported compression algorithm")
 
 // ErrUnsupportedMembershipVersion is returned when a current-format
-// snapshot record carries a membership section whose version byte is not
-// membershipSectionVersion. Fatal: the section's fields cannot be located
-// without knowing its layout, and accepting an empty membership instead
-// would strip the node's configuration.
+// snapshot record carries a membership section whose version byte is outside
+// the read set (acceptsMembershipSectionVersion). Fatal: the section's fields
+// cannot be located without knowing its layout, and accepting an empty
+// membership instead would strip the node's configuration.
 var ErrUnsupportedMembershipVersion = errors.New(
 	"waldb: snapshot record membership section has unsupported version")
 
@@ -2487,29 +2488,26 @@ func (s *walShard) replayState(data []byte, segID uint64) error {
 // [NumRemovedIdentities:4]{ [ReplicaID:8][IdentityLen:4][Identity:N] }...
 const snapshotRecordBaseSize = 8 + 8 + 8 + 8 + 8 + 8 + 8 + 2 + 4 // 62 bytes
 
-// membershipSectionV1 is the one layout revision this binary reads or writes
-// for the membership section of a snapshot record.
+// membershipSectionV1 is layout revision 1 of the membership section of a
+// snapshot record.
 //
-// It is 1 because the project is PRE-RELEASE and every format in the repository
-// is pinned at 1 until the first production release: a layout change is made in
-// place, the consuming repos are rebuilt to match, and development clusters are
-// wiped and re-synced rather than migrated. See the compatibility contract in the proto package comment.
+// A layout change takes a new number and never reuses this one, and the build
+// that makes it still reads the previous layout. See "Format versioning" in
+// docs/compatibility/architecture.md.
 const membershipSectionV1 byte = 1
 
 // membershipSectionVersion is the layout revision this binary WRITES for the
 // membership section of a snapshot record, stored as the section's first byte.
-// Replay READS it and previousMembershipSectionVersion, a closed set (see
-// acceptsMembershipSectionVersion). It mirrors the
-// proto.Membership version byte and moves in lockstep with payloadTypeSnapshot:
+// Replay reads this revision and previousMembershipSectionVersion. It mirrors
+// the proto.Membership version byte and moves in lockstep with payloadTypeSnapshot:
 // the payload type discriminates records, this byte discriminates the section
 // within a record.
 //
-// The byte is retained through the pinned period rather than dropped, for the
-// reason the proto package comment gives: a format with no in-band
-// discriminator cannot be superseded at 1.0, and a section that skipped it
-// would begin at ConfigChangeID, whose low byte is indistinguishable from a
-// version. Refusing anything outside that set turns a commit skew into a
-// clean recovery failure instead of fields read at the wrong offsets.
+// A format with no in-band discriminator cannot be superseded, and a section
+// without the byte would begin at ConfigChangeID, whose low byte is
+// indistinguishable from a version. Refusing any value outside the read set
+// turns a version skew into a clean recovery failure instead of fields read at
+// the wrong offsets.
 const membershipSectionVersion byte = membershipSectionV1
 
 // previousMembershipSectionVersion is the second member of the closed read
@@ -2769,10 +2767,10 @@ func (s *walShard) replaySnapshot(data []byte, segID uint64) error {
 			"segment_id", segID, "remaining", len(data)-pos, "minimum", minMembershipSize)
 		return ErrTruncatedSnapshotRecord
 	}
-	// Defense in depth behind the payload-type gate, on EXACT equality: a
-	// section version other than the one this binary writes means the record is
-	// corrupt or was produced by a binary built from a different pre-release
-	// commit, and its fields must not be interpreted at this layout's offsets.
+	// Defense in depth behind the payload-type gate: a section version outside
+	// the read set means the record is corrupt or was written by a build whose
+	// layout this one does not know, and its fields must not be interpreted at
+	// this layout's offsets.
 	sectionVersion := data[pos]
 	if !acceptsMembershipSectionVersion(sectionVersion) {
 		slog.Error("waldb: snapshot record membership section has unsupported version",
@@ -5955,7 +5953,7 @@ func (s *walShard) setHoldSegment(key nodeKey, segID uint64) {
 	s.metaSegments[key] = m
 }
 
-// clearMetaSegmentPins removes any State/Snapshot/Bootstrap/Compact pin that
+// clearMetaSegmentPins removes any State/Snapshot/Bootstrap/Compact/Hold pin that
 // points at segID, resetting both the field and its presence flag.
 // Used when a segment is discarded (truncation-recovery cleanup) so no
 // phantom pin to a non-existent segment lingers in metaSegments. An entry
@@ -6011,12 +6009,13 @@ func (s *walShard) advanceCommittedHWM(segID uint64) {
 	}
 }
 
-// addMetaSegmentsToLive folds every tracked State/Snapshot/Bootstrap/Compact
+// addMetaSegmentsToLive folds every tracked State/Snapshot/Bootstrap/Compact/Hold
 // segment ID for all live nodes into liveSegments. These record types are
 // never tracked by an entry index, so they must be pinned explicitly before
 // garbage collection or the sole durable copy of a node's
-// State/Snapshot/Bootstrap/Compact record could be deleted. This only READS metaSegments, and every mutator of it holds s.mu,
-// so holding s.mu alone is sufficient exclusion (see walShard).
+// State/Snapshot/Bootstrap/Compact/Hold record could be deleted. This only READS
+// metaSegments, and every mutator of it holds s.mu, so holding s.mu alone is
+// sufficient exclusion (see walShard).
 func (s *walShard) addMetaSegmentsToLive(liveSegments map[uint64]bool) {
 	for _, m := range s.metaSegments {
 		if m.hasState {

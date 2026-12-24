@@ -63,17 +63,22 @@ func (h *Host) SyncProposeWithSession(ctx context.Context, session *Session, cmd
 - After a successful `ProposeWithSession` result, call
   `session.ProposalCompleted()` to advance the series. `SyncProposeWithSession`
   does this for you.
-- On error the session is unchanged, and retrying with the same session is safe:
-  if the first attempt was applied, the retry returns the cached result and the
-  state machine is not called again.
-- Every failure delivered after the proposal was handed to Raft is wrapped in
-  `*MaybeAppliedError`, so `MaybeApplied(err)` is true: a timeout or
-  cancellation of the caller's wait, a leadership change, a stopped or halted
-  shard (`ErrAborted`, `ErrClosed`, `ErrShardFailed`), and a persist, commit or
-  apply failure. `errors.Is`, `errors.As`, `Temporary` and `NotLeader` still
-  match the underlying error. A refusal before the hand-off (the submit errors
-  above, a full proposal queue) is definite. The same classification applies to
-  `NewSession`, `RegisterSession` and `CloseSession`, which are proposals.
+- On error the session is unchanged, and retrying the same command with the same
+  session is safe: if the first attempt was applied, the retry returns the
+  cached result and the state machine is not called again. Do not propose a
+  different command until the failed one has succeeded: it would reuse the
+  series and could get the first command's result without being applied.
+- Every failure delivered after the proposal was handed to Raft, except the two
+  answers of the state machine itself, is wrapped in `*MaybeAppliedError`, so
+  `MaybeApplied(err)` is true: a timeout or cancellation of the caller's wait, a
+  leadership change, a stopped or halted shard (`ErrAborted`, `ErrClosed`,
+  `ErrShardFailed`), and a persist, commit or apply failure. `errors.Is`,
+  `errors.As`, `Temporary` and `NotLeader` still match the underlying error. A
+  refusal before the hand-off (the submit errors above, a full proposal queue)
+  is definite. The same classification applies to `NewSession`,
+  `RegisterSession` and `CloseSession`, which are proposals. The two exceptions
+  are `*SessionExpiredError` and the `*SessionError` of a refused registration:
+  they are definite for that entry and say nothing about an earlier attempt.
 - A no-op session is refused here with `ErrInvalidSession`. Propose without a
   session using `Propose` or `SyncPropose`.
 
@@ -88,7 +93,8 @@ it is applied, releasing the session's cache and owner slot. Errors:
 `ErrSessionsUnsupportedOnDisk`, `ErrInvalidOperation` for a nil session and
 on a witness (nothing is proposed),
 `ErrInvalidSession` for a no-op or wrong-shard session, and the proposal errors
-above.
+above. Registering and closing a session never return `ErrSessionBusy`,
+`*EntryTooLargeError` or `ErrDiskFull`.
 Unregistering a session the shard no longer has completes with
 `*SessionExpiredError`.
 
@@ -168,7 +174,7 @@ const SessionSeriesIDForUnregister uint64 = math.MaxUint64
 | `ErrInvalidSession` | the session cannot be used for this call |
 | `ErrSessionPolicyMismatch` | the replica's `Config` disagrees with the shard's replicated session policy; returned by `StartShard`, or fails the shard of a joiner |
 | `*SessionError{ClientID, Op, Err}` | registration failed; `Err` says why |
-| `*SessionExpiredError{ShardID, ClientID}` | the shard had no session for this proposal (expired, closed, never registered, or a stale incarnation), or the response was already acknowledged and evicted; matches `ErrSessionExpired` |
+| `*SessionExpiredError{ShardID, ClientID}` | the shard had no session for this proposal (expired, closed or never registered), or the response was already acknowledged and evicted, or the session's response cache is full; matches `ErrSessionExpired` |
 
 ## Configuration
 
