@@ -199,30 +199,11 @@ persistence change independently. Every field must be persisted; see
 is dropped.
 
 `LogReader` (`NewLogReader(shardID, replicaID, logdb)`) is the read-side
-adapter the Raft peer uses.
-
-```go
-func (lr *LogReader) IndexRange() (first, last uint64) // (0, 0) when it has no entries
-func (lr *LogReader) GetRange(low, high, maxSize uint64) ([]proto.Entry, error)
-func (lr *LogReader) GetRangeCopy(low, high, maxSize uint64) ([]proto.Entry, error)
-func (lr *LogReader) Term(index uint64) (uint64, error)
-func (lr *LogReader) SetRange(firstIndex, length uint64) error
-func (lr *LogReader) SetState(state proto.State)
-func (lr *LogReader) Append(entries []proto.Entry) error
-func (lr *LogReader) PersistBootstrap(entries []proto.Entry, state proto.State) error
-func (lr *LogReader) NodeState() (proto.State, proto.Membership)
-func (lr *LogReader) SetMembership(m proto.Membership)
-func (lr *LogReader) CreateSnapshot(ss proto.Snapshot) error
-func (lr *LogReader) ApplySnapshot(ss proto.Snapshot) error
-func (lr *LogReader) Snapshot() proto.Snapshot
-func (lr *LogReader) RefreshSnapshotFileSize(index, fileSize uint64) error
-func (lr *LogReader) Compact(index uint64) error
-func (lr *LogReader) CompactTo(index uint64) (bool, error)
-```
-
-`GetRange` returns a reused buffer and is for the step worker only; any other
-goroutine uses `GetRangeCopy`, which returns entries the caller owns. `CompactTo`
-is `Compact` that also reports whether the start of the log moved.
+adapter the Raft peer uses. Its `IndexRange` returns the first and last
+available entry indices. The reader holds no entries when the first is above
+the last, as after a snapshot at N with nothing past it, where it returns
+(N+1, N), or when both are 0, for a reader with neither entries nor a
+snapshot.
 
 ```go
 const EntryOverheadBytes = 84
@@ -260,10 +241,7 @@ available; a stub reporting zero on non-Linux).
 `WithCheckEvery(0)` logs a WARN and uses the default. `DiskUsageFunc` is
 `func(dir string) (usedBytes uint64, err error)`.
 At or past the full threshold `SaveState` returns `ErrDiskFull`. A
-`DiskMonitor` can also be built on its own with `NewDiskMonitor`. Its
-`MaybeCheck() error` counts a write and samples when one is due,
-`ForceCheck() error` samples at once, and `WriteCount() uint64` returns the
-count. `DiskSample.Seq` orders the samples of monitors that share a clock.
+`DiskMonitor` can also be built on its own with `NewDiskMonitor`.
 
 A directory has one writer. `Open` takes a non-blocking exclusive lock on
 `dir/LOCK` (flock on unix, `LockFileEx` on Windows) before it replays a
@@ -318,7 +296,7 @@ an offset that is not the clean-prefix end (`ErrRepairOffsetMismatch`,
 (`ErrRepairShardOutOfRange`). A repair discards data, which is why recovery
 never runs one on its own. A repair that fails after it has started deleting
 segments still returns, beside the error, a `RepairResult` whose
-`SegmentsDeleted` lists the segments already removed.
+`SegmentsDeleted` lists the segments already removed or emptied.
 
 ### Re-encrypt a WAL
 
@@ -330,7 +308,8 @@ type SnapshotReencryptFunc func(shardID, replicaID uint64, snap logdb.Snapshot) 
 ```
 
 Copies every node into an empty `dstDir` and returns how many nodes it copied.
-`dstDir` must be absent or empty; this is checked before anything is created
+`dstDir` must be absent or empty (a lock file left by an earlier open does
+not count); this is checked before anything is created
 or changed there, and any other destination is refused with a
 `*ReencryptError` whose `Op` is `"dest-not-empty"`, wrapping `fs.ErrExist`. A
 destination another opener holds is refused as before (`Op` `"open-dest"`,
@@ -428,13 +407,6 @@ Typed errors: `*SegmentCorruptionError`, `*RecoveryError`, `*DBOpenError`,
 `*CompactionReadDirError`, `*ReencryptError`, `*WALFormatVersionError`,
 `*WALGeometryMismatchError`, `*RepairOffsetMismatchError`,
 `*WriteBootstrapBatchModeError`, `*RelocateError`.
-
-Fields that help to find the cause: `SegmentReadError.Offset` is the file offset
-of the failed read; `WALWriteError.WriteErr`, `TruncateErr` and `SwitchErr` are
-the failed write and the two steps of its recovery; `BatchWriteError.WriteErr`
-is the failed write and `DiscardErrors` holds the rollback failures, one per
-shard; `WALFormatVersionError.Supported` is the version this build reads; `RepairOffsetMismatchError.Requested` is the
-offset the caller gave.
 
 `IsCleanRefusal(err, cause error) bool` reports whether `err` is a write refused
 because of `cause` with nothing left behind: the error wraps `cause` and carries

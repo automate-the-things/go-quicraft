@@ -5,7 +5,6 @@ package quicraft
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"maps"
 	"testing"
@@ -17,22 +16,20 @@ import (
 )
 
 // rejoinReplica is the rejoin example of docs/multi-group-host/engineering.md
-// (quorum-loss recovery, step 6): its body makes the example's calls in the
-// example's order, and TestRejoinExample_AddsTheJoinerUnderItsNewReplicaID runs it.
+// (quorum-loss recovery, step 6): its body is the example's code, line for
+// line, and TestRejoinExample_AddsTheJoinerUnderItsNewReplicaID runs it.
 func rejoinReplica(ctx context.Context, leader, joiner *Host, shardID uint64, joinerAddr string,
 	members map[uint64]string, create sm.CreateFunc, cfg config.Config) error {
 	members[9] = joiner.NodeIdentity() // members: replica ID -> identity of every member
-	addErr := leader.SyncRequestAddNodeWithIdentity(ctx, shardID, 9, joinerAddr, members[9], 0)
-	if addErr != nil && !MaybeApplied(addErr) {
-		return addErr // refused: this call changed nothing
+	if err := leader.SyncRequestAddNodeWithIdentity(ctx, shardID, 9, joinerAddr, members[9], 0); err != nil {
+		return err
 	}
-	// The add committed, or it may have: start the joiner in both cases.
 	cfg.ReplicaID = 9
 	cfg.MemberIdentities = maps.Clone(members)
 	if err := joiner.StartShard(nil, true, create, cfg); err != nil {
-		return errors.Join(err, addErr)
+		return err
 	}
-	return addErr // not nil: reconcile the membership before any other add
+	return nil
 }
 
 // TestRejoinExample_AddsTheJoinerUnderItsNewReplicaID runs the documented

@@ -27,12 +27,10 @@ package proto
 // payload to stream. The state machine kind is a property of the local process,
 // not of the snapshot.
 //
-// This format carries no checksum. TLS protects it in transit. At rest, the
-// snapshot.meta beside the data file records its length and xxhash64, and both
-// are checked before the data is recovered, sent, exported or imported, so bit
-// rot or truncation is refused under any barrier. The hash is not
-// cryptographic: only the barrier's AEAD detects a hostile change, so a
-// plaintext barrier (seal.None) does not.
+// The format carries no checksum. Snapshot integrity rests on TLS in transit
+// and barrier AEAD at rest, so a shard configured with a plaintext barrier
+// (seal.None) has no at-rest integrity check on its snapshot artifacts: silent
+// bit rot or a truncated artifact is recovered into the state machine.
 type Snapshot struct {
 	// ShardID identifies the Raft shard this snapshot belongs to.
 	ShardID uint64

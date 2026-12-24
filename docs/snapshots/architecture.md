@@ -51,18 +51,11 @@ instead.
   consensus.
 
 Snapshots are taken automatically every `SnapshotEntries` applied entries
-(default 100000), when the shard's stored log reaches `SnapshotLogBytes` (half of
-`MaxInMemLogSize` when that limit is set, otherwise off), or on request with
-`RequestSnapshot`. When the host's shards together hold half of
-`HostConfig.MaxTotalInMemLogSize`, the shard that holds the most is asked for
-one. That skips a shard that is not running, has `SnapshotLogBytes` set to
-`config.NoLimit`, already has a snapshot in flight or is waiting to retry a
-failed one.
+(default 100000), or on request with `RequestSnapshot`.
 
 **`SnapshotEntries` zero does not disable it.** Zero means "unset" and selects
-the default; `config.SnapshotsDisabled` turns off the entry-count trigger, and
-`SnapshotLogBytes = config.NoLimit` turns off the byte trigger. Never
-snapshotting also means never compacting the log, never reclaiming snapshot directories, never
+the default; `config.SnapshotsDisabled` turns it off. Never snapshotting also
+means never compacting the log, never reclaiming snapshot directories, never
 purging an old epoch's DEK, and never invoking the at-rest barrier.
 
 ## Rejected designs
@@ -153,8 +146,8 @@ positions produce the same bytes. A wrong `ChunkSeq` (reordering), `SnapshotInde
 substitution) fails authentication.
 
 `NewSnapshotAAD` asks the barrier `SupportsContextAAD()` first. A barrier that
-cannot bind is handed no context: its frames are written without the positional
-binding, and one WARN per process says so.
+cannot bind is not handed a context; the write fails closed instead of dropping
+the binding.
 
 ### Truncation is caught where it can happen, by different means
 
@@ -170,9 +163,8 @@ binding, and one WARN per process says so.
   artifact fails on the frame it now ends with, frames appended after a terminal
   frame fail on that terminal frame, and an artifact truncated to nothing is
   `ErrSnapshotCorrupt`, since a sealed artifact always has at least one frame. A
-  barrier that cannot bind context gets no positional binding, so its frames
-  carry only the zero-frame rule, and truncation is otherwise caught by
-  `DataLen`/`DataHash`.
+  barrier that cannot bind context gets no positional binding and so only the
+  zero-frame rule.
 
 ### Epoch pinning
 
@@ -220,8 +212,7 @@ and is refused as `*SnapshotArtifactError`.
 
 ```
  SAVE
-   apply worker: appliedIndex crosses SnapshotEntries, or the stored log
-                 reaches SnapshotLogBytes (also checked on ticks)
+   apply worker: appliedIndex crosses SnapshotEntries
         ▼ snapshot pool worker
    PrepareSnapshot (tiers 1, 2) ─▶ SM.SaveSnapshot(w)          [into a .save-* stage]
         w = [snappy ─▶] snapshot frame writer ─▶ snapshot.dat
@@ -230,8 +221,7 @@ and is refused as `*SnapshotArtifactError`.
    hash the file ─▶ snapshot.meta (DataLen, DataHash, Epoch = lowest frame epoch)
         ─▶ [ExportPath copy]
         ▼ under the node's write lease: rename stage ─▶ snapshot-<index>
-   LogDB.SaveSnapshot ─▶ old directories removed ─▶ log compaction below index
-        ─▶ old epochs purged ─▶ epoch pins released
+   LogDB.SaveSnapshot ─▶ epoch pins released ─▶ log compaction below index
 
  TRANSFER
    leader: open snapshot.dat, checking DataLen/DataHash as it reads
@@ -241,9 +231,9 @@ and is refused as `*SnapshotArtifactError`.
    follower: reassemble ─▶ re-encrypt under the RECEIVER'S barrier
         ─▶ staged snapshot.dat + snapshot.meta, fsync ─▶ publish the directory
         ─▶ InstallSnapshot to raft ─▶ await raft's verdict
-             adopted:  raft acknowledges the leader (ReplicateResp);
-                       LogDB.SaveSnapshot ─▶ log floor ─▶ state-machine recovery
+             adopted:  LogDB.SaveSnapshot ─▶ log floor ─▶ state-machine recovery
              refused / declined / superseded: discard the unrecorded directory
+        ─▶ SnapshotReceived back to the leader
 
  RECOVER
    snapshot.meta must exist and carry DataLen + DataHash; verify them
@@ -302,10 +292,9 @@ nothing can vouch for its artifact, and there is no unverified path.
 - **A snapshot carries membership**, so importing one changes who this replica
   believes the cluster is. `ImportSnapshot` is therefore a deliberate,
   offline-only operation.
-- **No authenticated tail-truncation detection without positional binding.** The
-  `Final` flag needs a barrier that binds context. Without one,
-  `DataLen`/`DataHash` still catch accidental truncation, but not a writer who
-  also rewrites `snapshot.meta`.
+- **No at-rest tail-truncation detection without positional binding.** The
+  `Final` flag needs a barrier that binds context; a plaintext `snapshot.dat` is
+  protected by `DataLen`/`DataHash` only.
 
 ## Component boundaries
 
@@ -328,8 +317,8 @@ nothing can vouch for its artifact, and there is no unverified path.
 - **No snapshot contents.** The state machine writes them; this library never
   parses them.
 - **No incremental or differential snapshots.** Each one is a full image.
-- **No scheduling beyond an applied-entry count and stored log bytes.** No
-  time-based cadence: a wall clock would make replicas snapshot at different log positions.
+- **No scheduling beyond an applied-entry count.** No time-based cadence: a wall
+  clock would make replicas snapshot at different log positions.
 - **No encryption in transit at this layer.** TLS covers it.
 - **No cross-node key sharing.** The receiver re-encrypts under its own barrier.
 - **No automatic import.** `ImportSnapshot` is an explicit, offline operation

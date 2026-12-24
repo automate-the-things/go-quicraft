@@ -44,11 +44,8 @@ anything. The disk and wire guarantees below hold already.
 | Wire format between nodes | `WireVersion` bumps with every layout change, and each gate reads the closed window `{current, previous}`. Where the data directories carry over, a release is rolled out one node at a time from the release before it and a shard switches through its Raft log ([engineering.md](engineering.md#rolling-upgrade-what-v100-carries)). The upgrade from v1.0.0-rc.1 to v1.0.0-rc.2 wipes every data directory, so it is a whole-cluster cold upgrade ([user.md](user.md#upgrade-path)). Binaries built from different commits before v1.0.0-rc.1 may not interoperate. |
 | Alphas (`-alpha` tags) | None: no data carried over, no rolling upgrade. |
 
-There is no long-term-support line. Before 1.0 the exported Go API has no
-deprecation window and no compatibility shim. Disk formats are different: from
-v1.0.0-rc.2 on, a release also reads the layouts of the release before it
-([Format versioning](#format-versioning)). Pin an exact version and upgrade
-deliberately.
+There is no long-term-support line and, before 1.0, no deprecation window and
+no compatibility shim. Pin an exact version and upgrade deliberately.
 
 ### Released versions
 
@@ -154,7 +151,8 @@ number it does not read.
   [wire switch](#open-questions-for-the-owner) (question 3), and a switch exists
   only between two distinct versions: without the bump, nothing tells a member
   that cannot decode the type from one that can. `scripts/check-wire-version.sh`
-  compares layouts only, so it does not catch a missing bump here. `LeaderExec`
+  refuses a release whose set of accepted message, entry or config-change types
+  changed since the last release without the bump. `LeaderExec`
   (28) and `LeaderExecResp` (29) were added without one, before v1.0.0-rc.1.
 - A bump of a persisted version number means a decoder that reads the old
   layout and a supported window that widens rather than moves.

@@ -122,10 +122,9 @@ The copy carries `.git`, because the releasability gate in `make test` reads
 the git index. Run it from a regular clone: in a `git
 worktree`, `.git` is only a pointer to a path on your machine.
 
-`make docker-make` bind-mounts nothing, so it works against a remote daemon
-through `DOCKER_HOST`; `make docker-shell` bind-mounts the checkout. Images are
-tagged by a hash of what they are built from, so checkouts that differ do not
-overwrite each other's images, and identical ones share them.
+Nothing is bind-mounted, so the same command works against a remote daemon
+through `DOCKER_HOST`. Images are tagged per checkout, so checkouts sharing a
+daemon do not overwrite each other.
 
 ## Code style
 

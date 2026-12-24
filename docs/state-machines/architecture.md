@@ -81,7 +81,7 @@ type NALookupInto interface{ NALookup; BytesLookupInto(key, dst []byte) ([]byte,
 
 These are detected by type assertion. A method with the wrong signature does not
 satisfy the interface, produces no compile error, and is never called. Hash
-verification or the pooled-buffer read path is then off with nothing to say
+verification or the zero-allocation read path is then off with nothing to say
 so. Assert the interface at compile time:
 
 ```go
@@ -136,7 +136,7 @@ applied entry on the hottest path. Its cost is this rule: a retained alias reads
 whatever the buffer holds later.
 
 `NALookupInto` is the read-side counterpart: a lookup into a caller-supplied
-buffer, so a read does not allocate a new buffer for each value.
+buffer, so a read serves bytes without allocating.
 
 ## Trust boundary
 
