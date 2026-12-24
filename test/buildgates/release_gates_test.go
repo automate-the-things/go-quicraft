@@ -311,65 +311,25 @@ func TestReleaseGates_FuzzEveryPackage(t *testing.T) {
 	}
 }
 
-// isClusterproofStep reports whether a step runs make test-clusterproof in the
-// toolchain image.
-// stepCommands returns the commands a run script executes unconditionally,
-// one per line: continuation lines are joined, comments and blank lines
-// dropped (as runLines does), the body of a heredoc is skipped, and a line
-// inside an if, case, loop, function or subshell is left out, as is the
-// line that opens or closes one. A suite step is found only by a line of
-// this list that is the suite's command itself, so a commented-out,
-// printed (echo), heredoc-quoted, short-circuited (false &&) or
-// conditional command does not count: none of them is a line that starts
-// with the command at the top level of the script.
-func stepCommands(run string) []string {
-	var joined []string
-	cur := ""
-	for _, l := range strings.Split(run, "\n") {
-		if strings.HasSuffix(l, "\\") {
-			cur += strings.TrimSuffix(l, "\\") + " "
-			continue
-		}
-		joined = append(joined, cur+l)
-		cur = ""
-	}
-	if cur != "" {
-		joined = append(joined, cur)
-	}
-	var cmds []string
-	depth, heredoc := 0, ""
-	for _, l := range runLines(strings.Join(joined, "\n")) {
-		if heredoc != "" {
-			if l == heredoc {
-				heredoc = ""
-			}
-			continue
-		}
-		if i := strings.Index(l, "<<"); i >= 0 {
-			if f := strings.Fields(strings.TrimLeft(l[i+2:], "-~")); len(f) > 0 {
-				heredoc = strings.Trim(f[0], `'"`)
-			}
-			continue
-		}
-		f := strings.Fields(l)
-		first, last := f[0], strings.TrimRight(f[len(f)-1], ";")
-		closers := []string{"fi", "esac", "done", "}", ")"}
-		switch {
-		case slices.Contains([]string{"if", "case", "for", "while", "until", "select", "function", "{", "(", "((", "[["}, first),
-			strings.HasSuffix(l, "{"), strings.HasSuffix(l, "("):
-			if len(f) == 1 || !slices.Contains(closers, last) {
-				depth++ // a block that closes on the same line leaves depth as it was
-			}
-			continue
-		case slices.Contains(closers, strings.TrimRight(first, ";")):
-			depth--
-			continue
-		}
-		if depth == 0 {
-			cmds = append(cmds, l)
+// suiteCommand returns the one command of a crash-suite step's run script,
+// or ok false. Continued lines are joined first; the script must then be
+// exactly one non-blank line, with no "&&", ";", "|" or "#" in it. A suite
+// step is found only when that one command is the suite's command, so a
+// commented-out, printed (echo, over one line or several), heredoc-quoted,
+// short-circuited, chained or conditional command does not count, and nor
+// does one that a line before it (an exit, a "false &&") can skip: the
+// script holds nothing but the command.
+func suiteCommand(run string) (cmd string, ok bool) {
+	var lines []string
+	for _, l := range strings.Split(strings.ReplaceAll(run, "\\\n", " "), "\n") {
+		if strings.TrimSpace(l) != "" {
+			lines = append(lines, strings.TrimSpace(l))
 		}
 	}
-	return cmds
+	if len(lines) != 1 || strings.ContainsAny(lines[0], ";|#") || strings.Contains(lines[0], "&&") {
+		return "", false
+	}
+	return lines[0], true
 }
 
 // effectiveShell is the shell a step runs under: its own shell, else its
@@ -384,27 +344,23 @@ func effectiveShell(st releaseStep, job gatesJob, wf gatesWorkflow) string {
 	return wf.Defaults.Run.Shell
 }
 
+// isClusterproofStep reports whether a step runs make test-clusterproof in the
+// toolchain image.
 func isClusterproofStep(st releaseStep) bool {
-	for _, c := range stepCommands(st.Run) {
-		f := strings.Fields(c)
-		if len(f) == 4 && f[0] == "scripts/in-toolchain-image.sh" && f[2] == "make" && f[3] == "test-clusterproof" {
-			return true
-		}
-	}
-	return false
+	c, ok := suiteCommand(st.Run)
+	f := strings.Fields(c)
+	return ok && len(f) == 4 && f[0] == "scripts/in-toolchain-image.sh" && f[2] == "make" && f[3] == "test-clusterproof"
 }
 
 // isDurableStep reports whether a step runs test/durable through make
-// integration-test.
+// integration-test: its one command must be, word for word, durableRun, the
+// command release.yml has. The Makefile chooses the packages by the effective
+// IT_PKGS value, so a second IT_PKGS assignment, another assignment form
+// (:=, ?=, +=) or a make option such as -n, -q or -t, which runs nothing, is
+// not the durable suite although one of its words is the wanted assignment.
 func isDurableStep(st releaseStep) bool {
-	for _, c := range stepCommands(st.Run) {
-		f := strings.Fields(c)
-		if len(f) >= 3 && f[0] == "make" && f[1] == "integration-test" &&
-			(slices.Contains(f[2:], "IT_PKGS='./test/durable/...'") || slices.Contains(f[2:], "IT_PKGS=./test/durable/...")) {
-			return true
-		}
-	}
-	return false
+	c, ok := suiteCommand(st.Run)
+	return ok && slices.Equal(strings.Fields(c), strings.Fields(durableRun))
 }
 
 // mayContinue reports whether a continue-on-error value can let a failure
@@ -594,10 +550,13 @@ const (
 	durableRun      = `make integration-test MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env" IT_PKGS='./test/durable/...' IT_WALSYNC=0`
 )
 
-// TestReleaseGates_CrashSuiteCommands pins that a suite step is found only by
-// the suite's command run at the top level of the step's script: a command
-// that is commented out, printed, quoted in a heredoc, short-circuited or
-// run under an if does not make the step a suite step.
+// TestReleaseGates_CrashSuiteCommands pins that a suite step is found only
+// when its script is the suite's command and nothing else (suiteCommand): a
+// command that is commented out, printed, quoted in a heredoc,
+// short-circuited, chained, run under an if or preceded by a line that can
+// skip it does not make the step a suite step, and the workflow check then
+// reports the job. The durable command must also match release.yml's word
+// for word (isDurableStep).
 func TestReleaseGates_CrashSuiteCommands(t *testing.T) {
 	wf, err := parseGatesWorkflow(string(readWorkflow(t, "release.yml")))
 	if err != nil {
@@ -608,34 +567,85 @@ func TestReleaseGates_CrashSuiteCommands(t *testing.T) {
 			t.Errorf("release.yml's %s job has no step whose run is %q; update this test's copy", processCrashJob, want)
 		}
 	}
-	for _, suite := range []struct {
+	type runCase struct {
 		name string
-		cmd  string
-		is   func(releaseStep) bool
+		run  string
+		want bool
+	}
+	// replace returns cmd with old replaced by new once, and fails the test
+	// when old is not in it, so a case never tests the unchanged command.
+	replace := func(name, cmd, old, repl string) string {
+		got := strings.Replace(cmd, old, repl, 1)
+		if got == cmd {
+			t.Errorf("case %s: %q is not in %q, so the case changes nothing", name, old, cmd)
+		}
+		return got
+	}
+	for _, suite := range []struct {
+		name  string
+		cmd   string
+		split string // where the "continued over two lines" case breaks the command
+		is    func(releaseStep) bool
+		extra func(cmd string) []runCase
 	}{
-		{"clusterproof", clusterproofRun, isClusterproofStep},
-		{"test/durable", durableRun, isDurableStep},
+		{"clusterproof", clusterproofRun, " make ", isClusterproofStep, nil},
+		{"test/durable", durableRun, " IT_PKGS=", isDurableStep, func(cmd string) []runCase {
+			return []runCase{
+				{"second IT_PKGS", cmd + " IT_PKGS=./pkg/...", false},
+				{"IT_PKGS :=", replace("IT_PKGS :=", cmd, "IT_PKGS=", "IT_PKGS:="), false},
+				{"IT_PKGS ?=", replace("IT_PKGS ?=", cmd, "IT_PKGS=", "IT_PKGS?="), false},
+				{"IT_PKGS +=", replace("IT_PKGS +=", cmd, "IT_PKGS=", "IT_PKGS+="), false},
+				{"make -n", replace("make -n", cmd, "make ", "make -n "), false},
+				{"make -q", replace("make -q", cmd, "make ", "make -q "), false},
+				{"make -t", replace("make -t", cmd, "make ", "make -t "), false},
+			}
+		}},
 	} {
-		for _, tc := range []struct {
-			name string
-			run  string
-			want bool
-		}{
+		cases := []runCase{
 			{"as release.yml has it", suite.cmd, true},
-			{"after set -euo pipefail", "set -euo pipefail\n" + suite.cmd + "\n", true},
-			{"continued over two lines", strings.Replace(suite.cmd, " make ", " \\\n  make ", 1), true},
-			{"after a one-line if", "if [ -n \"$CI\" ]; then echo ci; fi\n" + suite.cmd, true},
+			{"indented between blank lines", "\n  " + suite.cmd + "\n\n", true},
+			{"continued over two lines", replace(suite.name+" continued over two lines", suite.cmd, suite.split, " \\\n  "+strings.TrimPrefix(suite.split, " ")), true},
+			{"after set -euo pipefail", "set -euo pipefail\n" + suite.cmd + "\n", false},
+			{"after a one-line if", "if [ -n \"$CI\" ]; then echo ci; fi\n" + suite.cmd, false},
 			{"comment", "# " + suite.cmd, false},
+			{"trailing comment", suite.cmd + " # suite", false},
 			{"echo", "echo " + suite.cmd, false},
+			{"multi-line echo", "echo \"\n" + suite.cmd + "\n\"", false},
 			{"heredoc", "cat <<'EOF'\n" + suite.cmd + "\nEOF", false},
 			{"heredoc with tabs", "cat <<-EOF > plan.txt\n\t" + suite.cmd + "\n\tEOF", false},
 			{"false &&", "false && " + suite.cmd, false},
+			{"false && at a line end", "false &&\n" + suite.cmd, false},
+			{"bare exit before it", "exit\n" + suite.cmd, false},
+			{"&& echo ok after it", suite.cmd + " && echo ok", false},
+			{"; after it", suite.cmd + "; echo ok", false},
 			{"if block", "if [ \"$RUN\" = yes ]; then\n  " + suite.cmd + "\nfi", false},
 			{"one-line if", "if [ \"$RUN\" = yes ]; then " + suite.cmd + "; fi", false},
 			{"function", "suite() {\n  " + suite.cmd + "\n}", false},
-		} {
+		}
+		if suite.extra != nil {
+			cases = append(cases, suite.extra(suite.cmd)...)
+		}
+		for _, tc := range cases {
 			if got := suite.is(releaseStep{Run: tc.run}); got != tc.want {
 				t.Errorf("%s step, %s: found = %v, want %v (run %q)", suite.name, tc.name, got, tc.want, tc.run)
+			}
+			if tc.want {
+				continue
+			}
+			// A step that is not found is reported by the workflow check.
+			wf, err := parseGatesWorkflow(string(readWorkflow(t, "release.yml")))
+			if err != nil {
+				t.Fatalf("parse release.yml: %v", err)
+			}
+			job := wf.Jobs[processCrashJob]
+			i := slices.IndexFunc(job.Steps, suite.is)
+			if i < 0 {
+				t.Fatalf("release.yml has no %s step", suite.name)
+			}
+			job.Steps[i].Run = tc.run
+			wf.Jobs[processCrashJob] = job
+			if len(processCrashWorkflowProblems(wf)) == 0 {
+				t.Errorf("%s step, %s: the workflow check reported nothing (run %q)", suite.name, tc.name, tc.run)
 			}
 		}
 	}
