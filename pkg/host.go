@@ -3172,7 +3172,8 @@ func (c *hostEngineCallback) OnSnapshotRequestCompleted(shardID, requestKey, ind
 //
 // A save that wrote no snapshot — nothing applied yet, or no progress since
 // the last one — completes without error at index 0 and fires nothing either:
-// no snapshot was created, and it was never a recovery.
+// no snapshot was created, and it was never a recovery. An export that wrote
+// nothing fails instead and so fires nothing as well.
 func fireSnapshotListeners(el *config.EventListener, shardID, replicaID, index uint64, op engine.SnapshotOperation, err error) {
 	if err != nil {
 		return
@@ -4805,7 +4806,18 @@ func NewHost(cfg config.HostConfig, opts ...HostOption) (*Host, error) {
 	// reads, and snapshots with ErrTimeout. This prevents orphaned
 	// entries from accumulating when entries are lost due to leader
 	// crashes or network partitions.
-	go h.pendingSweepLoop()
+	//
+	// Supervised as the key rotation loop is: a runtime.Goexit in code the
+	// sweep calls (a Host logger's handler, say) ends the goroutine, which
+	// the loop's panic recovery cannot see, and it is restarted on a fresh
+	// one. sweepDone closes only on the final exit.
+	closeSweepDone := sync.OnceFunc(func() { close(h.sweepDone) })
+	supervise.Supervise(nil, h.sweepStopC,
+		func() {
+			h.pendingSweepLoop()
+			closeSweepDone()
+		},
+		closeSweepDone)
 
 	transportMode := "disabled"
 	if tr != nil {
@@ -8668,6 +8680,12 @@ func (h *Host) RequestLeaderTransfer(ctx context.Context, shardID, targetReplica
 		return ErrShardPaused
 	}
 
+	// A failed shard steps nothing, so a transfer is refused as every other
+	// request on it is, not reported as ErrSystemBusy by its closed inbox.
+	if engNode := h.engine.GetNode(shardID); engNode != nil && engNode.IsFailed() {
+		return ErrShardFailed
+	}
+
 	if !ns.isLeader.Load() {
 		return h.buildNotLeaderError(ns)
 	}
@@ -9023,6 +9041,7 @@ func (h *Host) ResumeShard(ctx context.Context, shardID uint64) error {
 // A request made when nothing has been applied since the last recorded
 // snapshot is a no-op: it is accepted, writes nothing, and resolves with
 // Value 0 and no error. An export request in that state fails instead,
+// with a *SnapshotFailedError whose cause is ErrSnapshotIndexNotAdvanced,
 // because the export it asked for cannot be produced. Each shard runs one
 // snapshot at a time: a request made while another is still in flight
 // returns ErrSnapshotInProgress without being queued, so of two concurrent
@@ -9785,6 +9804,9 @@ type importOptions struct {
 	membership    map[uint64]string
 	membershipSet bool
 	identities    map[uint64]string
+	// logger is the host's logger, set by the import itself (never by an
+	// ImportOption). Nil falls back to slog.Default.
+	logger *slog.Logger
 }
 
 // WithImportMembership REPLACES the membership carried by the artifact with a
@@ -9898,6 +9920,7 @@ func (h *Host) importRecoveredMembership(
 	artifact proto.Membership,
 	iopts importOptions,
 ) (proto.Membership, error) {
+	iopts.logger = h.logger
 	ms, err := importMembershipFor(shardID, replicaID, artifact, iopts, h.transport != nil)
 	if err != nil {
 		return proto.Membership{}, err
@@ -10151,7 +10174,11 @@ func resolveImportMembership(
 	}
 	out.SetSessionPolicy(artifact.SessionPolicy())
 
-	slog.Warn("quicraft: importing a snapshot with REWRITTEN membership; "+
+	logger := iopts.logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	logger.Warn("quicraft: importing a snapshot with REWRITTEN membership; "+
 		"committed entries held only by the excluded replicas are discarded",
 		"shard", shardID,
 		"replica", replicaID,
@@ -11167,12 +11194,12 @@ func (h *Host) finishImportLogFloor(shardID, replicaID, index uint64, snapDir st
 	// a retry re-run the floor advance, which is idempotent.
 	fsys := h.snapshotFsys()
 	if err := fsys.Remove(filepath.Join(snapDir, importFloorPendingFile)); err != nil && !os.IsNotExist(err) {
-		slog.Warn("quicraft: snapshot import complete but its floor-pending marker was not removed",
+		h.logger.Warn("quicraft: snapshot import complete but its floor-pending marker was not removed",
 			"shard", shardID, "replica", replicaID, "dir", snapDir, "error", err)
 		return nil
 	}
 	if err := syncDir(fsys, snapDir); err != nil {
-		slog.Warn("quicraft: snapshot import complete but its directory fsync after the "+
+		h.logger.Warn("quicraft: snapshot import complete but its directory fsync after the "+
 			"marker removal failed",
 			"shard", shardID, "replica", replicaID, "dir", snapDir, "error", err)
 	}
@@ -11526,7 +11553,12 @@ func (h *Host) NodeHostInfo(opt NodeHostInfoOption) *NodeHostInfo {
 
 	if !opt.SkipLogInfo && h.logdb != nil {
 		logInfo, err := h.logdb.ListNodeInfo()
-		if err == nil {
+		if err != nil {
+			// LogInfo stays nil, as it is for SkipLogInfo; the log line is
+			// what tells the two apart.
+			h.logger.Warn("NodeHostInfo: listing the log store's replicas failed",
+				"error", err)
+		} else {
 			info.LogInfo = logInfo
 		}
 	}
@@ -11623,6 +11655,15 @@ func (h *Host) DiagRemotes(shardID uint64) (RemotesDiag, error) {
 	engNode := h.engine.GetNode(shardID)
 	if engNode == nil {
 		return RemotesDiag{}, ErrShardNotReady
+	}
+	// A paused replica, or one held on a sealed log write, leads nothing (see
+	// buildShardInfo): its last published progress is stale, so it answers
+	// as a follower does.
+	if engNode.IsSealHeld() {
+		return RemotesDiag{Text: "not leader"}, nil
+	}
+	if ns, err := h.loadNode(shardID); err == nil && ns.paused.Load() {
+		return RemotesDiag{Text: "not leader"}, nil
 	}
 	return RemotesDiag{Text: engNode.DiagRemotes()}, nil
 }
@@ -12490,10 +12531,10 @@ func (h *Host) purgeRetainedEpochs(ctx context.Context, epoch uint64) int {
 // using context.Background() with async Propose would otherwise block
 // forever on an entry that will never be applied.
 //
-// The sweeper runs every pendingSweepInterval and exits when sweepStopC
-// is closed. It is started by NewHost and stopped by Close.
+// The sweeper runs every pendingSweepInterval and returns when sweepStopC
+// is closed. NewHost starts it under supervise.Supervise, which closes
+// sweepDone on the final exit; Close stops it.
 func (h *Host) pendingSweepLoop() {
-	defer close(h.sweepDone)
 	for {
 		panicked := h.pendingSweepLoopOnce(pendingSweepInterval)
 		if !panicked {
@@ -12747,7 +12788,11 @@ func (h *Host) ShardCount() int {
 //   - "degraded"  if any shard has ShardError health (HTTP 503)
 //   - "not-ready" if no shard has ShardError health but a started,
 //     unpaused shard has had no leader for longer than its election
-//     window; NotReadyShards lists them (HTTP 503)
+//     window; NotReadyShards lists them (HTTP 503). A shard held on a
+//     log write its own sealed barrier refused is reported without a
+//     leader, but that does not by itself make the host not-ready: the
+//     window follows the replica's own leader view, which the hold freezes
+//     while it lasts; a retry of the refused write can change that view
 //   - "ok"        if all shards are healthy (HTTP 200)
 func (h *Host) HealthCheck() *HealthStatus {
 	sealed := h.barrier != nil && h.barrier.IsSealed()
@@ -14152,8 +14197,19 @@ func (h *Host) buildShardInfo(ns *nodeState) *ShardInfo {
 	// other voters may already have elected one. Report that, not the frozen
 	// claim, which would show two replicas leading the shard.
 	paused := ns.paused.Load()
-	if paused {
+	// A replica held on a log write the sealed barrier refused is frozen the
+	// same way until the write is retried after the unseal: it steps, ticks
+	// and campaigns nothing, so its published leadership is as stale as a
+	// paused one's and is reported the same way.
+	frozen := paused || h.shardSealHeld(ns.shardID)
+	if frozen {
 		leaderID, isLeader = 0, false
+	}
+	// A frozen replica's last published follower progress describes a
+	// leadership it no longer exercises, so it reports none.
+	var replicas []ReplicaProgress
+	if !frozen {
+		replicas = h.replicaProgress(ns.shardID)
 	}
 	lastApplied := ns.lastApplied.Load()
 	var logMemory uint64
@@ -14178,7 +14234,7 @@ func (h *Host) buildShardInfo(ns *nodeState) *ShardInfo {
 		LastApplied:          lastApplied,
 		ConfigChangeIndex:    ns.configChangeIndex.Load(),
 		Paused:               paused,
-		Replicas:             h.replicaProgress(ns.shardID),
+		Replicas:             replicas,
 	}
 }
 
@@ -14229,6 +14285,13 @@ func (h *Host) replicaProgress(shardID uint64) []ReplicaProgress {
 		}
 	}
 	return out
+}
+
+// shardSealHeld reports whether shardID's engine node is held on a log write
+// the sealed barrier refused (see engine.Node.IsSealHeld).
+func (h *Host) shardSealHeld(shardID uint64) bool {
+	engNode := h.engine.GetNode(shardID)
+	return engNode != nil && engNode.IsSealHeld()
 }
 
 // shardLaggingThreshold is the number of committed-but-unapplied entries at

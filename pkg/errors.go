@@ -1129,6 +1129,12 @@ func (e *SnapshotSizeMismatchError) Error() string {
 	return fmt.Sprintf("quicraft: snapshot reassembled size %d does not match declared FileSize %d", e.Actual, e.Declared)
 }
 
+// Is reports whether target is ErrSnapshotSizeMismatch, so a caller matching
+// the sentinel finds a size mismatch however it was detected.
+func (e *SnapshotSizeMismatchError) Is(target error) bool {
+	return target == ErrSnapshotSizeMismatch
+}
+
 // SnapshotFailedError reports a snapshot operation the engine's snapshot pool
 // could not complete. It is the public face of the engine-internal snapshot
 // error: RequestSnapshot's RequestState carries it rather than the internal
