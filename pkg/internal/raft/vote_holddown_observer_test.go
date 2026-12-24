@@ -196,3 +196,142 @@ func TestVoteHoldDown_UnpromotedReplicaLetsTheShardElect(t *testing.T) {
 		t.Fatal("fixture: replica 4 learned its promotion; the test would prove nothing")
 	}
 }
+
+
+// TestVoteHoldDown_ObserverWithUnknownTickKeepsHolding: a LeaseRead observer
+// whose tick interval is not yet known has no election span to size its
+// hold-down by, and owes no recorded window, so it keeps refusing votes
+// however long it runs.
+func TestVoteHoldDown_ObserverWithUnknownTickKeepsHolding(t *testing.T) {
+	quietLogs(t)
+	t0 := time.Unix(1_700_000_000, 0)
+	r := newHoldDownObserver(t, proto.State{Term: holdDownTestTerm}, t0)
+	if r.electionSpan != 0 || r.voteHoldDuration != 0 {
+		t.Fatalf("fixture: span %v, hold-down %v, want both unknown", r.electionSpan, r.voteHoldDuration)
+	}
+	advanceLeaseClock(r, time.Hour)
+	checkObserverVotes(t, r, true, "an hour in, tick interval unknown")
+}
+
+// TestVoteHoldDown_TransferHintDoesNotPassObserverHoldDown: a vote request
+// carrying the leadership-transfer hint (Hint == From) is refused by an
+// observer inside its hold-down like any other, and granted after it.
+func TestVoteHoldDown_TransferHintDoesNotPassObserverHoldDown(t *testing.T) {
+	quietLogs(t)
+	t0 := time.Unix(1_700_000_000, 0)
+	r := newHoldDownObserver(t, proto.State{Term: holdDownTestTerm}, t0)
+	r.setTickInterval(testLeaseTick)
+	reply := func(when string) proto.Message {
+		t.Helper()
+		if err := r.step(proto.Message{
+			Type:     proto.RequestVote,
+			From:     2,
+			Hint:     2,
+			Term:     r.term + 1,
+			LogTerm:  r.term + 1,
+			LogIndex: r.log.lastIndex() + 10,
+		}); err != nil {
+			t.Fatalf("%s: step(RequestVote): %v", when, err)
+		}
+		var replies []proto.Message
+		for _, m := range r.drainMessages() {
+			if m.Type == proto.RequestVoteResp && m.To == 2 {
+				replies = append(replies, m)
+			}
+		}
+		if len(replies) != 1 {
+			t.Fatalf("%s: expected one RequestVoteResp to 2, got %d", when, len(replies))
+		}
+		return replies[0]
+	}
+
+	advanceLeaseClock(r, r.electionSpan-time.Millisecond)
+	if resp := reply("inside the hold-down"); !resp.Reject {
+		t.Fatal("a transfer-hinted vote passed the observer's hold-down")
+	}
+	advanceLeaseClock(r, time.Millisecond)
+	if resp := reply("after the hold-down"); resp.Reject {
+		t.Fatal("a transfer-hinted vote was refused after the observer's hold-down")
+	}
+}
+
+// TestVoteHoldDown_ObserverPromotedAfterHoldDownRecordsWindow: an observer
+// promoted once its hold-down has ended records the vote window it now
+// promises in the hard state before it sends its first ack, so the promise is
+// durable before any leader can count it.
+func TestVoteHoldDown_ObserverPromotedAfterHoldDownRecordsWindow(t *testing.T) {
+	quietLogs(t)
+	t0 := time.Unix(1_700_000_000, 0)
+	r := newHoldDownObserver(t, proto.State{Term: holdDownTestTerm}, t0)
+	r.setTickInterval(testLeaseTick)
+	advanceLeaseClock(r, r.electionSpan)
+	if r.voteHeldDown() || !r.voteHoldOver {
+		t.Fatal("fixture: the observer's hold-down has not ended")
+	}
+	if got := r.hardState().VoteWindow; got != 0 {
+		t.Fatalf("an observer recorded a vote window of %d", got)
+	}
+
+	r.setObserver(false)
+	want := r.voteWindow()
+	if want == 0 {
+		t.Fatal("fixture: the promoted voter promises no window")
+	}
+	if got := r.hardState().VoteWindow; got != want {
+		t.Fatalf("hard state VoteWindow = %d after the promotion, before any ack, want %d", got, want)
+	}
+	// Later ticks do not lower it while it is the current promise.
+	advanceLeaseClock(r, 10*r.electionSpan)
+	r.voteHeldDown()
+	if got := r.hardState().VoteWindow; got != want {
+		t.Fatalf("hard state VoteWindow = %d after the hold-down, want %d", got, want)
+	}
+}
+
+// TestVoteHoldDown_DemotionKeepsRunningPromiseRecorded: a voter that acks
+// late in its own post-restart hold-down and is then demoted to observer
+// still owes the window that ack promised when the hold-down ends; the hard
+// state must keep carrying it until the promise has run out, or a second
+// restart inside it would grant votes the leader's lease still counts on.
+func TestVoteHoldDown_DemotionKeepsRunningPromiseRecorded(t *testing.T) {
+	quietLogs(t)
+	r := newRestartedReplica(t, 3, true, true)
+	span := r.electionSpan
+	window := r.voteWindow()
+	if span <= 0 || window == 0 || r.voteHoldDuration != span {
+		t.Fatalf("fixture: span %v, window %d, hold-down %v", span, window, r.voteHoldDuration)
+	}
+
+	advanceLeaseClock(r, span-time.Millisecond)
+	if err := r.step(proto.Message{Type: proto.Heartbeat, From: 1, Term: r.term}); err != nil {
+		t.Fatalf("heartbeat: %v", err)
+	}
+	acks := collectMessages(r, proto.HeartbeatResp)
+	if len(acks) != 1 || acks[0].LogTerm != window {
+		t.Fatalf("acks = %+v, want one promising %d", acks, window)
+	}
+	r.setObserver(true)
+	if r.voteWindow() != 0 {
+		t.Fatal("fixture: the demoted replica still promises a window")
+	}
+
+	advanceLeaseClock(r, 2*time.Millisecond)
+	if r.voteHeldDown() {
+		t.Fatal("hold-down still running past its end")
+	}
+	if !r.votePromised() {
+		t.Fatal("fixture: the late ack's promise has already run out")
+	}
+	if got := r.hardState().VoteWindow; got != window {
+		t.Fatalf("hard state VoteWindow = %d while the promise runs, want %d", got, window)
+	}
+
+	advanceLeaseClock(r, span)
+	r.voteHeldDown()
+	if r.votePromised() {
+		t.Fatal("fixture: the promise still runs")
+	}
+	if got := r.hardState().VoteWindow; got != 0 {
+		t.Fatalf("hard state VoteWindow = %d once the promise has run out, want 0", got)
+	}
+}
