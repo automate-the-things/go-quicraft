@@ -251,13 +251,34 @@ func (h *applyGateHarness) feed(idx uint64) {
 }
 
 // applyDirect applies entry idx through the adapter, bypassing the engine
-// gate, and returns at once; the error arrives on the returned channel.
-func (h *applyGateHarness) applyDirect(idx uint64) <-chan error {
+// gate, and returns once the applying goroutine runs: it returns that
+// goroutine's id, and the error arrives on the returned channel.
+func (h *applyGateHarness) applyDirect(idx uint64) (string, <-chan error) {
+	idC := make(chan string, 1)
 	errC := make(chan error, 1)
 	go func() {
+		idC <- goroutineID()
 		errC <- h.adapter.Apply([]proto.Entry{{Term: 1, Index: idx, Cmd: []byte("c")}}, make([]sm.Result, 1))
 	}()
-	return errC
+	return <-idC, errC
+}
+
+// applyWaitsOnGuard reports whether goroutine id is parked on a sync lock
+// taken inside the adapter's lockApply: applyMu (sync.Mutex) on the
+// concurrent and on-disk tiers, readGuard (sync.RWMutex) on the regular
+// tier. Both the parked state and the lockApply frame are required, so a
+// goroutine that has not reached Apply yet does not count.
+func applyWaitsOnGuard(id string) bool {
+	stack := goroutineStack(id)
+	if len(stack) == 0 || !strings.HasPrefix(stack[0], "goroutine "+id+" [sync.") {
+		return false
+	}
+	for _, line := range stack[1:] {
+		if strings.Contains(line, "(*StateMachine).lockApply") {
+			return true
+		}
+	}
+	return false
 }
 
 func (h *applyGateHarness) awaitApplied(idx uint64, what string) {
@@ -402,7 +423,8 @@ func TestApplyGate_CaptureHoldsDirectApplies(t *testing.T) {
 			h.applyFirst()
 
 			saveC := h.startSave()
-			applyC := h.applyDirect(2)
+			id, applyC := h.applyDirect(2)
+			waitFor(t, applyGateDeadline, time.Millisecond, "the direct Apply did not wait on the adapter's apply guards while the capture was held", func() bool { return applyWaitsOnGuard(id) })
 			h.expectNotApplied("direct Apply")
 
 			user.unblock()
