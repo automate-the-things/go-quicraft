@@ -6349,6 +6349,35 @@ func (h *Host) registerStartedShard(ns *nodeState, shardID uint64, members map[u
 	return true
 }
 
+// restoreRestartedAddress puts back the address of replicaID in shardID's
+// running incarnation after the rollback of a config change on the stopped
+// incarnation old removed it. It registers nothing when the shard is not
+// running, when the running node state is old itself, when that state is
+// stopped, or when its membership does not name replicaID. The address is
+// written with RegisterIfAbsent, so a mapping a later change wrote wins.
+func (h *Host) restoreRestartedAddress(old *nodeState, shardID, replicaID uint64) {
+	v, ok := h.nodes.Load(shardID)
+	if !ok {
+		return
+	}
+	cur, ok := v.(*nodeState)
+	if !ok || cur == old {
+		return
+	}
+	cur.lifecycleMu.Lock()
+	defer cur.lifecycleMu.Unlock()
+	if cur.stopped.Load() {
+		return
+	}
+	cur.nodesMu.RLock()
+	addr, named := cur.nodes[replicaID]
+	cur.nodesMu.RUnlock()
+	if !named || addr == "" {
+		return
+	}
+	h.registry.RegisterIfAbsent(shardID, replicaID, addr)
+}
+
 // testHookStartShardBeforeRegister, when non-nil, is called by StartShard
 // after its Close/StopShard TOCTOU check and immediately before it registers
 // the shard's metrics and member addresses. Tests only.
@@ -13551,6 +13580,18 @@ func (h *Host) requestConfigChange(ctx context.Context, shardID uint64, cc proto
 	// rollback removes it whatever ns.nodes still holds. The teardown sets
 	// ns.stopped before its removal loop, so a rollback that sees it clear
 	// runs before that loop, which then removes the address itself.
+	//
+	// The registry key is only (shardID, replicaID), not the incarnation: a
+	// StartShard that ran to its end after that StopShard registered the
+	// restarted shard's committed members, and the removal may have deleted
+	// one of them. So after the removal the rollback loads the shard's
+	// current node state and, if it is a later incarnation that is not
+	// stopped and whose membership names the replica, puts that address back
+	// with RegisterIfAbsent. It does so under that state's lifecycleMu and
+	// re-checks stopped there, as registerStartedShard does, so a teardown of
+	// the restarted shard either runs its removal loop after this, or is seen
+	// and nothing is registered. No caller of the failure hook holds a lock of
+	// any node state.
 	rollbackPreRegister := func() {
 		if !preRegistered {
 			return
@@ -13560,6 +13601,7 @@ func (h *Host) requestConfigChange(ctx context.Context, shardID uint64, cc proto
 		}
 		if ns.stopped.Load() {
 			h.registry.CompareAndRemove(shardID, cc.ReplicaID, cc.Address)
+			h.restoreRestartedAddress(ns, shardID, cc.ReplicaID)
 			return
 		}
 		ns.nodesMu.RLock()

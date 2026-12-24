@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jeremyhahn/go-quicraft/pkg/config"
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 )
 
@@ -171,5 +172,98 @@ func TestRequestConfigChange_PreRegister_StopShardLeavesNoAddress(t *testing.T) 
 	}
 	if got, err := h.registry.Resolve(1, replica); err == nil {
 		t.Fatalf("Resolve(1, %d) = %q after the stopped shard's rollback, want no address", replica, got)
+	}
+}
+
+// TestRequestConfigChange_PreRegister_RestartKeepsCommittedAddress holds a
+// promotion before its pre-registration while the shard is stopped and
+// started again on its kept log, then lets it run: the late rollback of the
+// stopped incarnation must leave the restarted shard's committed address of
+// the replica in place, whether the promotion carried that address or
+// another.
+func TestRequestConfigChange_PreRegister_RestartKeepsCommittedAddress(t *testing.T) {
+	const (
+		wait    = 10 * time.Second
+		replica = uint64(2)
+		addr    = "127.0.0.1:6204"
+	)
+	for _, tc := range []struct {
+		name     string
+		promoted string
+	}{
+		{name: "same address", promoted: addr},
+		{name: "other address", promoted: "127.0.0.1:6205"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := startSingleVoterShard(t)
+			ns := testLoadNode(h, 1)
+
+			ctx, cancel := context.WithTimeout(context.Background(), wait)
+			defer cancel()
+			before := ns.configChangeIndex.Load()
+			rs, err := h.RequestAddObserver(ctx, 1, replica, addr, 0)
+			if err != nil {
+				t.Fatalf("RequestAddObserver: %v", err)
+			}
+			rs.Release()
+			waitAddApplied(t, ns, before, replica, addr, wait)
+
+			reached, proceed := make(chan struct{}), make(chan struct{})
+			testHookBeforePreRegister = func(cc proto.ConfigChange) {
+				if cc.ReplicaID != replica {
+					return
+				}
+				close(reached)
+				select {
+				case <-proceed:
+				case <-time.After(wait):
+					t.Errorf("the pre-registration was not released within %v", wait)
+				}
+			}
+			t.Cleanup(func() { testHookBeforePreRegister = nil })
+
+			type result struct {
+				rs  *RequestState
+				err error
+			}
+			done := make(chan result, 1)
+			go func() {
+				promoted, promoteErr := h.RequestAddNode(ctx, 1, replica, tc.promoted, 0)
+				done <- result{promoted, promoteErr}
+			}()
+			select {
+			case <-reached:
+			case <-time.After(wait):
+				t.Fatalf("the promotion did not reach the pre-registration within %v", wait)
+			}
+			if err := h.StopShard(1); err != nil {
+				t.Fatalf("StopShard: %v", err)
+			}
+			scfg := testShardConfig(1, 1)
+			scfg.CheckQuorum = config.BoolPtr(false)
+			if err := h.StartShard(map[uint64]string{1: "127.0.0.1:5000"}, false, testCreateFunc, scfg); err != nil {
+				t.Fatalf("StartShard on the kept log: %v", err)
+			}
+			waitAddApplied(t, testLoadNode(h, 1), 0, replica, addr, wait)
+			if got, err := h.registry.Resolve(1, replica); err != nil || got != addr {
+				t.Fatalf("Resolve(1, %d) after the restart = %q, %v, want %q", replica, got, err, addr)
+			}
+			close(proceed)
+
+			var res result
+			select {
+			case res = <-done:
+			case <-time.After(wait):
+				t.Fatalf("the promotion did not return within %v of the restart", wait)
+			}
+			if res.err == nil {
+				res.rs.Release()
+				t.Fatal("the promotion on the stopped incarnation succeeded, want an error")
+			}
+			if got, err := h.registry.Resolve(1, replica); err != nil || got != addr {
+				t.Fatalf("Resolve(1, %d) after the stopped incarnation's rollback = %q, %v, want the committed %q",
+					replica, got, err, addr)
+			}
+		})
 	}
 }
