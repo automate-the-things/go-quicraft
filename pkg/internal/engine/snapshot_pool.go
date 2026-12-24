@@ -638,8 +638,17 @@ func (p *snapshotPool) settleRecovery(req snapshotRequest, err error, stopped bo
 		)
 		failShard(req.node, p.callback, err, nil)
 	default:
-		// The recovery completed: nothing is owed any more.
+		// The recovery completed: nothing is owed for its snapshot, so the
+		// episode's attempts are forgotten. Raft may have adopted a newer
+		// snapshot while this one was restored, and a deferral recorded for
+		// it (DeferSnapshotRecovery) is wiped by the reset with the rest; a
+		// node still holding entries above what was just restored therefore
+		// owes a recovery again, armed here. An arm when nothing is held is
+		// harmless: redriveRecovery clears it on the next step cycle.
 		req.node.redrive.reset()
+		if _, holding := adoptedSnapshotIndex(req.node); holding {
+			req.node.redrive.deferred(time.Now())
+		}
 	}
 	req.node.SetRecovering(false)
 	if p.workSignal != nil {

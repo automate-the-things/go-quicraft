@@ -1043,11 +1043,15 @@ func (w *stepWorker) enqueueForCommit(shardID uint64, node *Node, update proto.U
 
 	// Split messages: free-order sent now, ordered deferred. Reuse
 	// pre-allocated buffers to avoid the msgs[:0:0] allocation pattern.
+	// Peer.FreeOrder, not the message type alone, decides: a Replicate of a
+	// term this update is the first to save waits for that save. The step
+	// worker still has the peer to itself here; the commit worker receives
+	// the item only below.
 	item.orderedMsgs = item.orderedMsgs[:0]
 	if len(update.Messages) > 0 {
 		w.freeOrderBuf = w.freeOrderBuf[:0]
 		for i := range update.Messages {
-			if proto.IsFreeOrder(&update.Messages[i]) {
+			if node.peer.FreeOrder(&update.Messages[i]) {
 				w.freeOrderBuf = append(w.freeOrderBuf, update.Messages[i])
 			} else {
 				item.orderedMsgs = append(item.orderedMsgs, update.Messages[i])
@@ -1424,7 +1428,7 @@ func (w *stepWorker) commitMemoryMode(node *Node, update proto.Update) bool {
 	w.orderedMsgBuf = w.orderedMsgBuf[:0]
 	if len(update.Messages) > 0 {
 		for i := range update.Messages {
-			if proto.IsFreeOrder(&update.Messages[i]) {
+			if node.peer.FreeOrder(&update.Messages[i]) {
 				w.freeOrderBuf = append(w.freeOrderBuf, update.Messages[i])
 			} else {
 				w.orderedMsgBuf = append(w.orderedMsgBuf, update.Messages[i])
@@ -1504,8 +1508,10 @@ func (w *stepWorker) commitMemoryMode(node *Node, update proto.Update) bool {
 //  4. Proposals (pipelining)
 //  5. Other inbox messages
 //
-// InstallSnapshot messages are explicitly filtered out and re-delivered to
-// the inbox. handleSnapshot triggers log.restore() which resets committed,
+// InstallSnapshot messages are explicitly filtered out and deferred to the
+// node's deferredSnapshots (deferSnapshot), not re-delivered to the inbox;
+// redeliverDeferredSnapshots hands them back once the pipeline drains.
+// handleSnapshot triggers log.restore() which resets committed,
 // processed, and entries. If the apply worker has in-flight entries from
 // the current commit cycle, processing InstallSnapshot here would cause
 // lastApplied to regress when the apply worker finishes its stale entries.
@@ -1963,33 +1969,6 @@ func (w *stepWorker) sendMessages(msgs []proto.Message) {
 	}
 }
 
-// clearStepCommitPending unwedges the ONE node that was mid hand-off to the
-// commit pipeline (enqueueForCommit or commitMemoryMode) when a step-worker
-// panic hit: its commitPending is set but its item never reached commitC/applyC,
-// so nothing else will ever clear it. Called by the engine's restart loop; it is
-// the ONLY thing that recovery does to the pipeline, because items already in
-// commitC are owned by the commit worker and are committed normally after the
-// restart.
-//
-// It is deliberately NOT a blanket clear over every owned node. A node whose
-// item is in the commit worker's in-flight batch legitimately holds
-// commitPending across SaveState; clearing it there would let the restarted step
-// worker GetUpdate again while the first update is still in flight (double
-// extraction, double apply, double ReleaseCommittedEntries).
-//
-// Runs on the step-worker goroutine during the panic unwind, the same goroutine
-// that writes enqueuingNode, so no locking is required.
-// recoverAbnormalExit settles what a panic or runtime.Goexit cut short on
-// this worker, before it is restarted. cause is the *WorkerPanicError the
-// recovery built. It runs on the unwinding step-worker goroutine.
-//
-// commitC is deliberately NOT drained. A queued item cannot let the restarted
-// worker reuse the shard's commitItem slot and enqueue the same pointer twice:
-// getCommitSlot has exactly one caller (enqueueForCommit), reachable only when
-// commitPending is false; commitPending is set BEFORE the commitC send and is
-// cleared only by paths that have already RECEIVED the item from the channel.
-// Draining would race the commit worker consuming the same channel and fail
-// every unrelated healthy shard whose item it happened to win.
 // stepInFlight is what a step worker holds between taking it out of a node
 // and handing it on. See stepWorker.inFlight.
 type stepInFlight struct {
@@ -2061,15 +2040,6 @@ func (w *stepWorker) rejectRefusedProposals(shardID uint64, batch []proto.Entry,
 	}
 }
 
-// settleInFlight resolves what an abnormal exit left in w.inFlight, so none
-// of it is lost silently. A proposal batch Peer.Handle never received is
-// refused definitely (OnProposalRejected): it is not marked handed off, so
-// the host's drains agree. One Peer.Handle had begun may have been appended,
-// so it is failed maybe-applied with cause (OnProposalFailed), except the
-// entries raft refused definitely (recordProposeRefusal), which are refused
-// with their own errors, and a batch raft refused whole, which is refused
-// with raft's error. ReadIndex keys and read
-// states are failed: a read has no side effect, and its caller may retry.
 // handOffRefusal is the definite refusal for a drained proposal batch whose
 // hand-off a closed queue refused: the shard halted (ErrShardFailed, the same
 // answer the host's halt drain gives) or the node stopped (ErrStopped).
@@ -2081,6 +2051,15 @@ func handOffRefusal(node *Node) error {
 	return ErrStopped
 }
 
+// settleInFlight resolves what an abnormal exit left in w.inFlight, so none
+// of it is lost silently. A proposal batch Peer.Handle never received is
+// refused definitely (OnProposalRejected): it is not marked handed off, so
+// the host's drains agree. One Peer.Handle had begun may have been appended,
+// so it is failed maybe-applied with cause (OnProposalFailed), except the
+// entries raft refused definitely (recordProposeRefusal), which are refused
+// with their own errors, and a batch raft refused whole, which is refused
+// with raft's error. ReadIndex keys and read
+// states are failed: a read has no side effect, and its caller may retry.
 func (w *stepWorker) settleInFlight(cause error) {
 	f := w.inFlight
 	w.inFlight = stepInFlight{}
@@ -2131,6 +2110,17 @@ func (w *stepWorker) settleMemCommitted(cause error) {
 	u.ReleaseCommittedEntries()
 }
 
+// recoverAbnormalExit settles what a panic or runtime.Goexit cut short on
+// this worker, before it is restarted. cause is the *WorkerPanicError the
+// recovery built. It runs on the unwinding step-worker goroutine.
+//
+// commitC is deliberately NOT drained. A queued item cannot let the restarted
+// worker reuse the shard's commitItem slot and enqueue the same pointer twice:
+// getCommitSlot has exactly one caller (enqueueForCommit), reachable only when
+// commitPending is false; commitPending is set BEFORE the commitC send and is
+// cleared only by paths that have already RECEIVED the item from the channel.
+// Draining would race the commit worker consuming the same channel and fail
+// every unrelated healthy shard whose item it happened to win.
 func (w *stepWorker) recoverAbnormalExit(cause error) {
 	// Whatever was taken out of a node and not yet handed on is resolved
 	// first, so nothing the exit interrupted is lost silently.
@@ -2149,6 +2139,22 @@ func (w *stepWorker) recoverAbnormalExit(cause error) {
 	w.answerDroppedInstalls(cause)
 }
 
+// clearStepCommitPending unwedges the ONE node that was mid hand-off to the
+// commit pipeline (enqueueForCommit or commitMemoryMode) when a step-worker
+// panic hit: its commitPending is set but its item never reached commitC/applyC,
+// so nothing else will ever clear it. Called by the engine's restart loop; it is
+// the ONLY thing that recovery does to the pipeline, because items already in
+// commitC are owned by the commit worker and are committed normally after the
+// restart.
+//
+// It is deliberately NOT a blanket clear over every owned node. A node whose
+// item is in the commit worker's in-flight batch legitimately holds
+// commitPending across SaveState; clearing it there would let the restarted step
+// worker GetUpdate again while the first update is still in flight (double
+// extraction, double apply, double ReleaseCommittedEntries).
+//
+// Runs on the step-worker goroutine during the panic unwind, the same goroutine
+// that writes enqueuingNode, so no locking is required.
 func (w *stepWorker) clearStepCommitPending() {
 	node := w.enqueuingNode
 	if node == nil {

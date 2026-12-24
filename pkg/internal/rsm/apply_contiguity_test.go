@@ -15,6 +15,8 @@
 package rsm
 
 import (
+	"context"
+	"slices"
 	"testing"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
@@ -77,8 +79,9 @@ func applyContiguous(t *testing.T, s *StateMachine, entries []proto.Entry, resul
 // must NOT reject, so it cannot be tightened into an equality check that breaks
 // the documented on-disk replay contract.
 func TestApply_AcceptsContiguousAndReplayedBatches(t *testing.T) {
+	kv := &updateCountingKV{testKV: newTestKV()}
 	createFn := sm.NewCreateFunc(func(shardID, replicaID uint64) sm.StateMachine {
-		return newTestKV()
+		return kv
 	})
 	s, err := NewStateMachine(1, 1, createFn, t.TempDir(), testPolicy(100, 100, 10), nil, false)
 	if err != nil {
@@ -97,10 +100,16 @@ func TestApply_AcceptsContiguousAndReplayedBatches(t *testing.T) {
 	if got := s.LastApplied(); got != 3 {
 		t.Fatalf("lastApplied = %d, want 3", got)
 	}
+	if kv.calls != 1 || !slices.Equal(kv.indexes, []uint64{1, 2, 3}) {
+		t.Fatalf("contiguous batch: %d Update calls with indexes %v, want 1 call with [1 2 3]",
+			kv.calls, kv.indexes)
+	}
 
 	// An on-disk state machine may be re-offered entries it already applied.
-	// That is a replay, not a hole, and is not refused. The replayed entry
-	// is passed to Update again; only lastApplied does not go back.
+	// That is a replay, not a hole: Apply accepts it and lastApplied does not
+	// move. The adapter does NOT filter it out: an entry at or below
+	// lastApplied is passed to Update again, which is why the documents
+	// require replay to be idempotent in the user's store.
 	replay := []proto.Entry{{Index: 2, Cmd: makeCmd("b", "2")}}
 	if err := s.Apply(replay, make([]sm.Result, 1)); err != nil {
 		t.Fatalf("replay of an already-applied index = %v, want nil: the guard "+
@@ -109,4 +118,24 @@ func TestApply_AcceptsContiguousAndReplayedBatches(t *testing.T) {
 	if got := s.LastApplied(); got != 3 {
 		t.Fatalf("lastApplied = %d after replay, want 3 (must not decrease)", got)
 	}
+	if kv.calls != 2 || !slices.Equal(kv.indexes, []uint64{1, 2, 3, 2}) {
+		t.Fatalf("after replay: %d Update calls with indexes %v, want 2 calls with [1 2 3 2] "+
+			"(the replayed entry reaches Update again)", kv.calls, kv.indexes)
+	}
+}
+
+// updateCountingKV counts Update calls and records the indexes each is given.
+// Apply is called from one goroutine here, so no lock is needed.
+type updateCountingKV struct {
+	*testKV
+	calls   int
+	indexes []uint64
+}
+
+func (k *updateCountingKV) Update(ctx context.Context, entries []sm.Entry, results []sm.Result) error {
+	k.calls++
+	for _, e := range entries {
+		k.indexes = append(k.indexes, e.Index)
+	}
+	return k.testKV.Update(ctx, entries, results)
 }

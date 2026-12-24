@@ -150,11 +150,13 @@ func extractIP(addr net.Addr) string {
 // released exactly once, and only once no admission can follow.
 func (t *QUICTransport) acceptLoop(sem chan struct{}, ipTracker *ipConnTracker) {
 	for !t.stopped.Load() {
-		// On a recovered panic, back off before re-entering to avoid a tight
-		// CPU loop and log flood, mirroring sendQueueWorker and
-		// connectionCleanup. A normal iteration (no panic) re-enters
+		// On a recovered panic or an Accept error, back off before
+		// re-entering to avoid a tight CPU loop and log flood, mirroring
+		// sendQueueWorker and connectionCleanup: a listener that failed for
+		// good (closed under a running transport) returns its error at once
+		// on every call. A successful accept and a refused admission re-enter
 		// immediately so accept latency is unaffected.
-		if panicked := t.acceptLoopIteration(sem, ipTracker); panicked && !supervise.AwaitRestart(t.stopC) {
+		if backoff := t.acceptLoopIteration(sem, ipTracker); backoff && !supervise.AwaitRestart(t.stopC) {
 			break
 		}
 	}
@@ -193,11 +195,12 @@ func logRecovered(msg string, recovered any, stack []byte, attrs ...any) {
 // returns control to the outer for-loop, which checks the stopped flag
 // and re-enters the next iteration. This ensures the accept loop is
 // never permanently killed by a panic. It returns true if a panic was
-// recovered so the caller can apply a restart backoff.
-func (t *QUICTransport) acceptLoopIteration(sem chan struct{}, ipTracker *ipConnTracker) (panicked bool) {
+// recovered, or Accept failed while the transport was not stopped, so the
+// caller can apply a restart backoff.
+func (t *QUICTransport) acceptLoopIteration(sem chan struct{}, ipTracker *ipConnTracker) (backoff bool) {
 	defer func() {
 		if r := recover(); r != nil {
-			panicked = true
+			backoff = true
 			logRecovered("panic recovered in acceptLoop, restarting", r, debug.Stack())
 		}
 	}()
@@ -207,9 +210,13 @@ func (t *QUICTransport) acceptLoopIteration(sem chan struct{}, ipTracker *ipConn
 		if t.stopped.Load() {
 			return
 		}
-		// Transient error, log and continue.
+		// The transport is running, but Accept failed. quic-go returns an
+		// error only once the listener is closed (or its context is done),
+		// and then on every call, so this is not known to be transient: log
+		// it and have acceptLoop wait before trying again, so a listener that
+		// failed for good costs one attempt per restart delay, not a spin.
 		supervise.LogContained(func() { slog.Warn("transport accept error", "error", err) })
-		return
+		return true
 	}
 
 	// From here until a handler goroutine takes them over, this goroutine
@@ -1326,14 +1333,14 @@ func (t *QUICTransport) processSnapshotHeader(inboundConn *quic.Conn, r io.Reade
 
 	var hdrBuf [SnapshotHeaderSize]byte
 	if _, err := io.ReadFull(r, hdrBuf[:]); err != nil {
-		t.snapshotRecv.rejectSnapshotStream(snapshotRejectIO, "header read failed", nil, err)
+		t.snapshotRecv.rejectSnapshotStream(readFailureReason(t.stopC), "header read failed", nil, err)
 		return
 	}
 	// Discard any remaining (forward-compat) header bytes without allocating
 	// the declared size: io.Discard copies through a small internal buffer.
 	if headerLen > SnapshotHeaderSize {
 		if _, err := io.CopyN(io.Discard, r, int64(headerLen-SnapshotHeaderSize)); err != nil {
-			t.snapshotRecv.rejectSnapshotStream(snapshotRejectIO, "forward-compat header discard failed", nil, err)
+			t.snapshotRecv.rejectSnapshotStream(readFailureReason(t.stopC), "forward-compat header discard failed", nil, err)
 			return
 		}
 	}
