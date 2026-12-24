@@ -17,6 +17,7 @@ package quicraft
 import (
 	"context"
 	"crypto/rand"
+	"crypto/x509"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -33,6 +34,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -12572,6 +12574,78 @@ func (h *Host) NodeIdentity() string {
 		return ""
 	}
 	return h.transport.LocalNodeIdentity()
+}
+
+// NodeIdentityFromCertificate returns the node identity of a leaf
+// certificate, in the form Host.NodeIdentity and the membership calls use:
+// "spki:" and the lower-case hex SHA-256 of its SubjectPublicKeyInfo. A
+// PeerVerifier that holds only the chain passed to Verify uses it on the leaf,
+// chain[0], to name the member. It returns "" for a nil certificate.
+func NodeIdentityFromCertificate(leaf *x509.Certificate) string {
+	return transport.NodeIdentityFromCertificate(leaf)
+}
+
+// nodeIdentityPrefix and nodeIdentityHexLen give the form of a node identity:
+// the prefix and the hex SHA-256 that follows it.
+const (
+	nodeIdentityPrefix = "spki:"
+	nodeIdentityHexLen = 64
+)
+
+// CloseMemberConnections closes every live connection between this host and
+// the member that presents identity, in both directions, and returns how many
+// it closed. The member stays a member: its send queue, its registry entry
+// and its shards on this host are untouched. Its next connection, in either
+// direction, runs a new handshake and, with a PeerVerifier, the peer proof
+// again, and is refused if the PeerVerifier now refuses it.
+//
+// Order: change what the PeerVerifier answers for the member first, then
+// call. A connection not yet registered when the call sweeps the connections
+// is not closed; with a PeerVerifier configured, its Verify starts after the
+// sweep and sees the new answer. A caller that calls first and changes the
+// answer afterwards can let the member straight back in. A caller that only
+// wants a new proof calls without changing anything.
+//
+// The call is local to this host: it closes this host's connections only.
+// Each host that must drop the member makes the call itself.
+//
+// identity is a node identity as Host.NodeIdentity and
+// NodeIdentityFromCertificate return it: "spki:" and 64 hex digits. Upper-case
+// hex is accepted; it is lowered before the lookup, since connections present
+// lower case. Membership is not consulted: the call closes what presents the
+// identity, member or not. A snapshot in flight to or from the member is
+// aborted, and is sent again once it has a connection; transfers to other
+// members are not touched.
+//
+// It returns ErrClosed when the host is closed, ErrInvalidNodeIdentity when
+// identity has another form, and (0, nil) when the host runs without a
+// transport or holds no connection with the identity.
+func (h *Host) CloseMemberConnections(identity string) (int, error) {
+	if h.closed.Load() {
+		return 0, ErrClosed
+	}
+	normalized, ok := normalizeNodeIdentity(identity)
+	if !ok {
+		return 0, ErrInvalidNodeIdentity
+	}
+	if h.transport == nil {
+		return 0, nil
+	}
+	return h.transport.CloseMember(normalized), nil
+}
+
+// normalizeNodeIdentity reports whether identity is "spki:" and 64 hex
+// digits, and returns it with the digits in lower case.
+func normalizeNodeIdentity(identity string) (string, bool) {
+	digits, ok := strings.CutPrefix(identity, nodeIdentityPrefix)
+	if !ok || len(digits) != nodeIdentityHexLen {
+		return "", false
+	}
+	digits = strings.ToLower(digits)
+	if _, err := hex.DecodeString(digits); err != nil {
+		return "", false
+	}
+	return nodeIdentityPrefix + digits, true
 }
 
 // ReloadMTLS replaces this host's TLS certificate, key and CA pool without a

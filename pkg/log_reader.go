@@ -21,9 +21,10 @@ import "github.com/jeremyhahn/go-quicraft/pkg/logdb"
 // without permitting mutations.
 type ReadonlyLogReader interface {
 	// GetRange returns the first and last index of the Raft log for this shard.
-	// The log holds no entries when firstIndex is above lastIndex, as after a
-	// snapshot at N with nothing past it, where it returns (N+1, N), or when
-	// both are 0, for a log with neither entries nor a snapshot.
+	// The range is empty when firstIndex is greater than lastIndex. It is
+	// (0, 0) only while the log has no entry, applied snapshot or compaction
+	// marker; after a snapshot at N is applied, or a compaction through the
+	// last entry N, it is (N+1, N).
 	GetRange() (firstIndex uint64, lastIndex uint64)
 	// NodeState returns the last log index and current term.
 	NodeState() (lastIndex uint64, term uint64)

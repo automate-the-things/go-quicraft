@@ -306,10 +306,9 @@ func (lr *LogReader) lastIndex() uint64 {
 // used by the raft layer to initialize the in-memory log boundary and
 // to determine the first available entry for re-apply after restart.
 //
-// The reader holds no entries when first is above last: after a snapshot at
-// N with no entry past it (ApplySnapshot, or a compaction to N) it returns
-// (N+1, N). It returns (0, 0) only for a reader that has neither entries nor
-// a snapshot.
+// The range is empty when first is greater than last. It is (0, 0) only for a
+// reader with no entry and a marker of 0; after ApplySnapshot at N, or a
+// compaction through the last entry N, it is (N+1, N).
 func (lr *LogReader) IndexRange() (uint64, uint64) {
 	lr.mu.RLock()
 	defer lr.mu.RUnlock()
