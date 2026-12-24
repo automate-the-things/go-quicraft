@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"reflect"
 	"sync"
 	"testing"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
+	"github.com/jeremyhahn/go-quicraft/pkg/logdb/memdb"
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb/waldb"
 	"github.com/jeremyhahn/go-quicraft/pkg/sm/kv"
 )
@@ -159,6 +161,70 @@ func TestStartTermFloor_FailedWriteFailsTheStart(t *testing.T) {
 	db.arm(1)
 	if _, err := h.recoverLogReader(logdb.NewLogReader(startTermFloorShard, 1, h.logdb), startTermFloorShard, 1); !errors.Is(err, errImportTermCrash) {
 		t.Fatalf("recoverLogReader with a failing state write = %v, want the write's error", err)
+	}
+}
+
+// termFloorPanicHandler reports the term-floor warning on seen and then
+// panics; every other record is dropped.
+type termFloorPanicHandler struct {
+	seen chan struct{}
+}
+
+func (h *termFloorPanicHandler) Enabled(context.Context, slog.Level) bool { return true }
+
+func (h *termFloorPanicHandler) Handle(_ context.Context, r slog.Record) error {
+	if r.Message != "stored term below the recorded snapshot's term; raising it" {
+		return nil
+	}
+	select {
+	case h.seen <- struct{}{}:
+	default:
+	}
+	panic("term floor test: logger panics")
+}
+
+func (h *termFloorPanicHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+
+func (h *termFloorPanicHandler) WithGroup(string) slog.Handler { return h }
+
+// TestStartTermFloor_PanickingLoggerDoesNotFailTheStart: the term-floor
+// warning goes to the embedder's logger, which is user code. A handler that
+// panics must neither unwind the start nor stop the reader getting the raised
+// term, and the warning is still emitted.
+func TestStartTermFloor_PanickingLoggerDoesNotFailTheStart(t *testing.T) {
+	handler := &termFloorPanicHandler{seen: make(chan struct{}, 1)}
+	db := memdb.New()
+	h, err := NewHost(testHostConfig(t), WithLogDB(db), WithoutTransport(), WithoutEncryption(),
+		WithLogger(slog.New(handler)))
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	defer h.Close()
+	if err := db.SaveSnapshot(startTermFloorShard, 1, logdb.Snapshot{
+		Index: startTermFloorSnapIndex, Term: startTermFloorSnapTerm,
+	}); err != nil {
+		t.Fatalf("SaveSnapshot: %v", err)
+	}
+
+	lr := logdb.NewLogReader(startTermFloorShard, 1, db)
+	var recovered any
+	func() {
+		defer func() { recovered = recover() }()
+		_, err = h.recoverLogReader(lr, startTermFloorShard, 1)
+	}()
+	if recovered != nil {
+		t.Fatalf("recoverLogReader let the logger's panic reach the caller: %v", recovered)
+	}
+	if err != nil {
+		t.Fatalf("recoverLogReader: %v", err)
+	}
+	if st, _ := lr.NodeState(); st.Term != startTermFloorSnapTerm || st.Vote != 0 {
+		t.Fatalf("reader state = term %d vote %d, want term %d vote 0", st.Term, st.Vote, startTermFloorSnapTerm)
+	}
+	select {
+	case <-handler.seen:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the term-floor warning was not emitted within 10s")
 	}
 }
 

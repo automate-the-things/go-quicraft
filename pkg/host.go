@@ -14142,9 +14142,12 @@ func (h *Host) recoverEntryRange(shardID, replicaID, snapIndex uint64) (uint64, 
 		if !errors.Is(err, logdb.ErrLogGapDetected) || snapIndex == 0 {
 			return 0, 0, err
 		}
-		h.logger.Warn("log entry index holed below a recorded snapshot; removing the "+
-			"subsumed prefix to repair recovery",
-			"shard_id", shardID, "replica_id", replicaID, "snapshot_index", snapIndex)
+		logger := h.logger
+		supervise.LogContained(func() {
+			logger.Warn("log entry index holed below a recorded snapshot; removing the "+
+				"subsumed prefix to repair recovery",
+				"shard_id", shardID, "replica_id", replicaID, "snapshot_index", snapIndex)
+		})
 		if rmErr := h.logdb.RemoveEntriesTo(shardID, replicaID, snapIndex); rmErr != nil {
 			// Report why the REPAIR failed, not the gap that prompted it.
 			// Returning the stale ErrLogGapDetected here would present a storage
@@ -14157,9 +14160,12 @@ func (h *Host) recoverEntryRange(shardID, replicaID, snapIndex uint64) (uint64, 
 		if err != nil {
 			return 0, 0, err
 		}
-		h.logger.Info("log entry index repaired",
-			"shard_id", shardID, "replica_id", replicaID,
-			"first_index", firstIndex, "entry_count", entryCount)
+		repairedFirst, repairedCount := firstIndex, entryCount
+		supervise.LogContained(func() {
+			logger.Info("log entry index repaired",
+				"shard_id", shardID, "replica_id", replicaID,
+				"first_index", repairedFirst, "entry_count", repairedCount)
+		})
 	}
 
 	// Refuse a compaction floor above the recorded snapshot.
@@ -14244,8 +14250,9 @@ func (h *Host) recoverLogReader(lr *logdb.LogReader, shardID, replicaID uint64) 
 	}
 	if err != nil {
 		// "No snapshot" is the answer, whatever metadata came with it: a
-		// stale index would make the entry-range recovery below delete
-		// entries no snapshot covers.
+		// stale index or term would make the steps below delete entries no
+		// snapshot covers, or raise the stored term to that of a snapshot
+		// that does not exist.
 		ss = logdb.Snapshot{}
 	}
 	var snapIndex uint64
@@ -14395,7 +14402,8 @@ func (h *Host) recoverHardState(lr *logdb.LogReader, shardID, replicaID uint64, 
 // 1.0.0-rc.2) would otherwise elect, and write entries, at terms below its
 // snapshot's. The write goes through importStoreSnapshotTerm: it raises the
 // term and clears the vote, keeping commit and vote window. A failed write
-// fails the start.
+// fails the start. The warning is contained: the logger is user code and must
+// not be able to fail or stall the start.
 func (h *Host) recoverStartTermFloor(lr *logdb.LogReader, shardID, replicaID, storedTerm, snapTerm uint64) error {
 	if err := h.importStoreSnapshotTerm(shardID, replicaID, snapTerm); err != nil {
 		return err
@@ -14404,14 +14412,18 @@ func (h *Host) recoverStartTermFloor(lr *logdb.LogReader, shardID, replicaID, st
 	if err != nil {
 		return err
 	}
-	h.logger.Warn("stored term below the recorded snapshot's term; raising it",
-		"shard_id", shardID, "replica_id", replicaID,
-		"old_term", storedTerm, "new_term", raised.Term)
 	lr.SetState(proto.State{
 		Term:       raised.Term,
 		Vote:       raised.Vote,
 		Commit:     raised.Commit,
 		VoteWindow: raised.VoteWindow,
+	})
+	logger := h.logger
+	newTerm := raised.Term
+	supervise.LogContained(func() {
+		logger.Warn("stored term below the recorded snapshot's term; raising it",
+			"shard_id", shardID, "replica_id", replicaID,
+			"old_term", storedTerm, "new_term", newTerm)
 	})
 	return nil
 }

@@ -3266,3 +3266,26 @@ func TestLogReaderRefreshSnapshotFileSize(t *testing.T) {
 		t.Fatalf("a refused refresh changed FileSize to %d", got)
 	}
 }
+
+// TestLogReader_SnapshotIndexZero pins the index-0 cases ErrSnapshotOutOfDate
+// documents: an index-0 snapshot is accepted while none is recorded and
+// refused once one is, and RefreshSnapshotFileSize refuses index 0 even when
+// the recorded index is 0.
+func TestLogReader_SnapshotIndexZero(t *testing.T) {
+	lr := NewLogReader(1, 1, newMemLogDB())
+	if err := lr.CreateSnapshot(proto.Snapshot{}); err != nil {
+		t.Fatalf("CreateSnapshot(index 0) on a fresh reader = %v, want nil", err)
+	}
+	if err := lr.ApplySnapshot(proto.Snapshot{}); err != nil {
+		t.Fatalf("ApplySnapshot(index 0) on a fresh reader = %v, want nil", err)
+	}
+	if err := lr.RefreshSnapshotFileSize(0, 1); !errors.Is(err, ErrSnapshotOutOfDate) {
+		t.Fatalf("RefreshSnapshotFileSize(0) with none recorded = %v, want ErrSnapshotOutOfDate", err)
+	}
+	if err := lr.ApplySnapshot(proto.Snapshot{Index: 5, Term: 1}); err != nil {
+		t.Fatalf("ApplySnapshot(index 5): %v", err)
+	}
+	if err := lr.CreateSnapshot(proto.Snapshot{}); !errors.Is(err, ErrSnapshotOutOfDate) {
+		t.Fatalf("CreateSnapshot(index 0) with index 5 recorded = %v, want ErrSnapshotOutOfDate", err)
+	}
+}
