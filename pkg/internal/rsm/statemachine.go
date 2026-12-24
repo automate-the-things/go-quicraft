@@ -655,8 +655,11 @@ func (s *StateMachine) applyLocked(entries []proto.Entry, results []sm.Result) e
 	// down against its own counter (internal/engine, ErrApplyGap), stated as
 	// an upper bound rather than an equality because the two layers see
 	// different streams: the worker filters entries at or below its marker
-	// before checking, whereas an already-applied entry that reaches here is
-	// the documented on-disk replay case and stays a no-op.
+	// before checking, whereas an already-applied entry can reach here: the
+	// documented on-disk replay case. It is a no-op only for the applied
+	// index, which never moves back (advanceLastApplied); the entry is not
+	// filtered, so the user state machine's Update is called again for an
+	// entry at or below lastApplied and must tolerate it.
 	if prev := s.lastApplied.Load(); entries[0].Index > prev+1 {
 		s.log().Error("rsm: committed entry gap before apply",
 			"shardID", s.shardID,

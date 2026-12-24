@@ -5067,7 +5067,12 @@ func (db *DB) RemoveEntriesTo(shardID, replicaID, index uint64) error {
 	// then survive restart. Callers can lower the floor legitimately only by
 	// removing the node. Reading compactedTo under shard.mu alone is sufficient:
 	// every mutator of it holds shard.mu as well.
-	if cur, ok := shard.compactedTo[key]; ok && index <= cur {
+	//
+	// A node without a floor reads as floor 0, so index 0 writes nothing: a
+	// floor of 0 is no floor, and recording it would write a record and pin
+	// its segment for nothing; it would also create a node that ListNodeInfo
+	// then lists, as memdb does not.
+	if index <= shard.compactedTo[key] {
 		return nil
 	}
 

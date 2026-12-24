@@ -8701,11 +8701,13 @@ func (h *Host) LeaderIDAndTerm(shardID uint64) (uint64, uint64, bool, error) {
 // leader can have lost the term already, which the next OnLeaderUpdated
 // reports and which a ReadIndex then answers with its own error.
 //
-// The refusals ReadIndex makes are returned as the same errors: ErrClosed,
-// ErrDraining, an unknown shard, ErrInvalidOperation for a witness and for a
-// replica whose configured witness role disagrees with the membership (neither
-// can serve reads), ErrShardNotReady before the replica is running, and
-// ErrShardFailed once its failure latch has tripped.
+// It refuses, in this order, with ErrClosed, ErrDraining, the error of an
+// unknown shard, ErrInvalidOperation for a witness and for a replica whose
+// configured witness role disagrees with the membership (neither can serve
+// reads), ErrShardNotReady before the replica is running, and ErrShardFailed
+// once its failure latch has tripped. ReadIndex refuses the same cases, but not
+// always in this order, and it may deliver the role refusal on its
+// RequestState.
 //
 // It does not look at a paused shard or a sealed barrier, so a ReadIndex can
 // still be refused with ErrShardPaused (see PauseShard) or ErrBarrierSealed
@@ -8721,8 +8723,8 @@ func (h *Host) ShardReadReady(shardID uint64) (leaderID, term uint64, ready bool
 	if err != nil {
 		return 0, 0, false, err
 	}
-	if ns.cfg.IsWitness || h.roleMismatch(ns) {
-		return 0, 0, false, ErrInvalidOperation
+	if err := h.refuseSessionOp(ns); err != nil {
+		return 0, 0, false, err
 	}
 	engNode := h.engine.GetNode(shardID)
 	if engNode == nil || engNode.Peer() == nil {
@@ -13782,9 +13784,12 @@ func (h *Host) RequestCompaction(shardID, replicaID uint64) error {
 // shard/replica pair in the LogDB. Returns false if the host is closed
 // or the node has never been bootstrapped on this host.
 //
-// It asks for the bootstrap record itself. A store lists a node it holds
-// anything for, so a replica with only a compaction floor, a snapshot or a
-// stored state is listed without ever having been bootstrapped here.
+// It asks for the bootstrap record itself, not whether the store lists the
+// node: a store may list a node it holds only a compaction floor for, and
+// lists one it holds only a snapshot or a stored state for, without the node
+// ever having been bootstrapped here. A replica that joined and whose data
+// is older than its bootstrap record reads false until its first StartShard
+// on this host writes the record.
 func (h *Host) HasNodeInfo(shardID, replicaID uint64) bool {
 	if h.closed.Load() || h.logdb == nil {
 		return false
