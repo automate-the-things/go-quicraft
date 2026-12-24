@@ -376,7 +376,8 @@ var (
 
 	// ErrLeaderHandlerNotRegistered is returned by ExecuteOnLeader when the
 	// shard's leader has no LeaderHandler registered for the shard (see
-	// Host.RegisterLeaderHandler). The request was not executed.
+	// Host.RegisterLeaderHandler). This leader did not execute the request;
+	// an attempt under an earlier term may have.
 	ErrLeaderHandlerNotRegistered = errors.New("quicraft: no leader handler registered for shard")
 
 	// ErrDraining is returned when a new proposal or read-index request

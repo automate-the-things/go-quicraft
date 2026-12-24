@@ -7,7 +7,8 @@
 // replica, read back through linearizable reads.
 //
 // Run it with `make test-clusterproof`; CLUSTERPROOF_ARGS passes the flags
-// below, e.g. CLUSTERPROOF_ARGS='-clusterproof.cycles=50 -clusterproof.seed=7'.
+// below, e.g. CLUSTERPROOF_TIMEOUT=1500s
+// CLUSTERPROOF_ARGS='-clusterproof.cycles=50 -clusterproof.seed=7'.
 // A failure prints the seed that reproduces the kill schedule.
 package clusterproof
 
@@ -184,8 +185,44 @@ func (h *harness) fatalf(format string, args ...any) {
 			h.t.Logf("replica %d log tail (%s):\n%s", r.id+1, r.logPath, logTail(r.logPath, 30))
 		}
 	}
-	h.t.Fatalf("clusterproof seed=%d: %s\nreproduce: make test-clusterproof CLUSTERPROOF_ARGS='%s'",
-		h.seed, fmt.Sprintf(format, args...), reproduceArgs(h.seed))
+	h.t.Fatalf("clusterproof seed=%d: %s\nreproduce: %s",
+		h.seed, fmt.Sprintf(format, args...), reproduceCommand(h.seed, testTimeout()))
+}
+
+// reproduceCommand is the command that reruns this schedule with the run's
+// time limit: without it the Makefile's default CLUSTERPROOF_TIMEOUT, made
+// for the default cycles, can stop a longer run before the failure it
+// repeats.
+func reproduceCommand(seed uint64, timeout string) string {
+	return fmt.Sprintf("make test-clusterproof CLUSTERPROOF_TIMEOUT=%s CLUSTERPROOF_ARGS='%s'", timeout, reproduceArgs(seed))
+}
+
+// testTimeout is the running test binary's -test.timeout, as go test's
+// -timeout accepts it.
+func testTimeout() string {
+	if f := flag.Lookup("test.timeout"); f != nil {
+		return f.Value.String()
+	}
+	return "0"
+}
+
+func TestClusterproof_ReproduceCommand(t *testing.T) {
+	got := reproduceCommand(7, "25m0s")
+	want := "make test-clusterproof CLUSTERPROOF_TIMEOUT=25m0s CLUSTERPROOF_ARGS='" + reproduceArgs(7) + "'"
+	if got != want {
+		t.Errorf("reproduceCommand(7, 25m0s) = %q, want %q", got, want)
+	}
+	if !strings.Contains(got, "-clusterproof.seed=7 ") {
+		t.Errorf("%q does not rerun seed 7", got)
+	}
+	// The running binary's limit, as go test -timeout takes it.
+	d, err := time.ParseDuration(testTimeout())
+	if err != nil {
+		t.Fatalf("testTimeout() = %q: %v", testTimeout(), err)
+	}
+	if want := flag.Lookup("test.timeout").Value.(flag.Getter).Get().(time.Duration); d != want {
+		t.Errorf("testTimeout() = %s, want the running -test.timeout %s", d, want)
+	}
 }
 
 // reproduceArgs is the CLUSTERPROOF_ARGS that rerun this schedule: the seed

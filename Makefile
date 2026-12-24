@@ -830,7 +830,9 @@ ci-errfs:
 # so the tagged build lists its selection first and every required test must
 # be in it; then the run counts the passes (docs/testing/infrastructure.md).
 NEXTWIRE_TESTS := TestNextWire_RollingUpgradeSwitchesOnlyOnceEveryReplicaRunsIt \
-	TestNextWire_RollingUpgradeWithFsyncAndWritesDuringRestarts
+	TestNextWire_RollingUpgradeWithFsyncAndWritesDuringRestarts \
+	TestNextWire_DowngradeBeforeTheSwitch \
+	TestNextWire_RollingUpgradeEncrypted
 .PHONY: ci-nextwire
 ci-nextwire:
 	@listing=$$($(GO) test -race -tags=quicraft_nextwire -list='^TestNextWire_' ./pkg/) || { printf '%s\n' "$$listing"; exit 1; }; \
