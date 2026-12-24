@@ -167,7 +167,10 @@ happens when:
   entries, or a node catching up, samples only through the WAL.
 
 Size `MaxWALDiskSize` so that 5% of it covers the volume's growth between
-samples, and alert on `OnLogDBDiskWarning` (85%).
+samples, and alert on both events: `OnLogDBDiskWarning` (85%) and
+`OnLogDBDiskFull`. Usage that jumps past 95% between two samples raises only
+the full event, never the warning before it, so a handler of the warning alone
+misses it.
 
 ## Limit the memory the log uses
 

@@ -128,7 +128,7 @@ you want every line in one place.
 |---|---|
 | `quicraft_security_unauthorized_messages_dropped_total{reason="identity_mismatch"}` | The connection presented a different node identity from the one committed for that replica, so the sender does not hold its private key: a forged sender or a stale identity after key rotation. Never routine. |
 | `quicraft_security_unauthorized_messages_dropped_total{reason="removed_identity"}` | A removed node's identity claiming some other replica's ID. No accident produces this. |
-| `quicraft_raft_elections_total` rising steadily | Heartbeats delayed past the election timeout. Check [`../quic-transport/user.md`](../quic-transport/user.md) and [`../log-storage/user.md`](../log-storage/user.md) before concluding a node failed. |
+| `quicraft_raft_elections_total` rising steadily | Heartbeats delayed past the election timeout. The counter counts rounds of vote requests a replica sent: a pre-vote round and a vote round each count one, and a single-voter shard sends none. Check [`../quic-transport/user.md`](../quic-transport/user.md) and [`../log-storage/user.md`](../log-storage/user.md) before concluding a node failed. |
 | `quicraft_logdb_fsync_latency_seconds` p99 | Separates a slow disk from a slow pipeline. |
 | `quicraft_transport_messages_dropped_total{reason="queue_full"}` | A peer that cannot keep up. |
 | `quicraft_raft_proposals_dropped_total` | Back-pressure reaching clients. |
