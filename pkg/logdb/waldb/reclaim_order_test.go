@@ -510,9 +510,6 @@ func TestReclaim_PartialCollectionIsFlushed(t *testing.T) {
 	}
 }
 
-// TestReclaim_AbnormalUnlinkIsFlushedByNextPass ends the collection abnormally
-// right after its only unlink. The next compaction unlinks nothing and still
-// flushes the directory, before it raises the epoch floor.
 // TestReclaim_FailedFirstRemoval stops the collection before it counts a
 // deleted file. A removal that reported an error may have unlinked the file
 // all the same, so the directory is flushed before the epoch floor rises and
@@ -595,6 +592,9 @@ func TestReclaim_FailedFirstRemoval(t *testing.T) {
 	}
 }
 
+// TestReclaim_AbnormalUnlinkIsFlushedByNextPass ends the collection abnormally
+// right after its only unlink. The next compaction unlinks nothing and still
+// flushes the directory, before it raises the epoch floor.
 func TestReclaim_AbnormalUnlinkIsFlushedByNextPass(t *testing.T) {
 	for _, p := range reclaimPaths {
 		t.Run(p.name, func(t *testing.T) {

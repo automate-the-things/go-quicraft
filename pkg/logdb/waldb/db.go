@@ -676,12 +676,12 @@ type walShard struct {
 	replaced        map[nodeKey][]suffixReplacement
 	replacedScratch []uint64
 
-	// unlinkUnsynced records that a garbage-collection pass unlinked a
-	// segment, or tried to and got an error, and the directory sync that makes the unlink durable has not
-	// yet succeeded. The next pass syncs the directory while it is set, and no
-	// note in replaced is settled on an unlink that is not durable. It is set
-	// for the whole of a pass that may unlink (collectSegmentsLocked).
-	// Protected by mu.
+	// unlinkUnsynced records that a garbage-collection pass unlinked a segment,
+	// or tried to and got an error, and the directory sync that makes the
+	// unlink durable has not yet succeeded. The next pass syncs the directory
+	// while it is set, and no note in replaced is settled on an unlink that is
+	// not durable. It is set for the whole of a pass that may unlink
+	// (collectSegmentsLocked). Protected by mu.
 	unlinkUnsynced bool
 
 	// floorRecomputeOwed records that segments may have gone since the epoch
