@@ -45,8 +45,9 @@ anything. The disk and wire guarantees below hold already.
 | Alphas (`-alpha` tags) | None: no data carried over, no rolling upgrade. |
 
 There is no long-term-support line. Before 1.0 the exported Go API has no
-deprecation window and no compatibility shim. Disk formats are different: from
-v1.0.0-rc.2 on, a release also reads the layouts of the release before it
+deprecation window and no compatibility shim. Disk formats are different: v1.0.0-rc.2
+is the first release whose data directories carry over, and each release after
+it also reads the layouts of the release before it
 ([Format versioning](#format-versioning)). Pin an exact version and upgrade
 deliberately.
 

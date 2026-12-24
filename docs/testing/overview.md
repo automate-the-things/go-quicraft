@@ -279,7 +279,8 @@ make remote-tools REMOTE_HOST=build-host.example   # one-time scanner install
 ```
 
 `.git` and `build/` are not copied. A target that reads git fails there
-(`remote-ci`, `remote-ci-full`, `remote-lint-gates`, `remote-test-upgrade`), and
+(among them `remote-ci`, `remote-ci-full`, `remote-lint-gates`,
+`remote-test-upgrade`, `remote-bench-compare` and `remote-bench-baseline`), and
 so does one that needs the devcontainer files under `build/docker/` (every image
 target such as `remote-integration-test`, and `remote-test`, whose
 `test/buildgates` tests read them). Use `remote-ci-integration` for the

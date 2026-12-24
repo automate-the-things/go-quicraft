@@ -244,7 +244,10 @@ A committed membership removal reaches both halves: `CloseTarget` tears down the
 outbound and `closeInboundFromPeer` closes every inbound whose verified leaf
 covers the removed address. Matching there is by **certificate**, not by remote
 address: a connection's remote address carries the peer's ephemeral source port,
-which never equals the Raft address a membership change names.
+which never equals the Raft address a membership change names. A removed peer on
+this node's own host, or at a loopback address, is skipped on the inbound side,
+because a certificate cannot tell the two apart. While any snapshot transfer is
+in flight, to or from any peer, `CloseTarget` closes nothing and returns false.
 
 `CloseMember(identity)` closes the connections of a member that **stays** a
 member, matched by the node identity each connection presented (`connPeer` for

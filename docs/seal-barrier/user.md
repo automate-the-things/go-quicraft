@@ -550,7 +550,9 @@ and neither does a barrier with an injected `InvocationCounter` or with counting
 disabled, so a long-running process must purge on its own schedule.
 
 The host also purges, at two moments, and never an epoch that retained log
-records or snapshots still need:
+records or the latest recorded snapshot of a replica still need. The older
+snapshots of a replica that is not running are not counted, so a purge can leave
+them undecryptable:
 
 - **After a snapshot is saved**, whatever `HostConfig.MaxRetainedEpochs` says:
   every epoch older than the oldest one retained data still needs. This covers

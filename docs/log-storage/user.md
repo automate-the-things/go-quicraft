@@ -191,19 +191,21 @@ already at 95% sends no warning at all.
 ## Limit the memory the log uses
 
 Every live log entry is also held in memory, so the log's memory grows until a
-snapshot lets it be compacted. No setting caps that memory in bytes yet.
+snapshot lets it be compacted.
 
-The two byte limits below count only entries that are not applied yet. An
-applied entry leaves the count, but the log store keeps it in memory until
-compaction. Messages waiting to be sent to peers are not counted either. So the
-limits slow down writers when applying falls behind; they do not cap the memory
-of the host. Leave room for the retained log and for those messages.
+With a store that implements `logdb.LogMemoryReporter`, as the built-in stores
+do, the two byte limits below count the entries that are not applied yet and
+the log the store holds, applied entries included. With any other store, and in
+v1.0.0-rc.2, they count only the entries that are not applied yet: an applied
+entry leaves the count, but the store keeps it in memory until compaction. The
+limits refuse new proposals; they are not a hard cap on the memory of the host.
+Messages waiting to be sent to peers are not counted, so leave room for them.
 `HostConfig.MaxSendQueueSize` (off by default, not in v1.0.0-rc.2) limits the
 messages queued for each peer.
 
 | Setting | Default | Effect |
 |---|---|---|
-| `Config.MaxInMemLogSize` | 0, off | bytes of unapplied entries one shard may hold; above it proposals fail with `quicraft.ErrBusy` |
+| `Config.MaxInMemLogSize` | 0, off | bytes of log one shard may hold, counted as described above; above it proposals fail with `quicraft.ErrBusy` |
 | `HostConfig.MaxTotalInMemLogSize` | 0, off | the same limit over all shards of the host; above it proposals fail with `quicraft.ErrSystemBusy`. When the stored log of all shards reaches half of it, the shard holding the most is asked for a snapshot (not in v1.0.0-rc.2) |
 | `Config.SnapshotLogBytes` (not in v1.0.0-rc.2) | half of a set `MaxInMemLogSize`, otherwise off | bytes the log store holds for one shard, applied entries included, at which the shard asks for a snapshot. Must be below a set `MaxInMemLogSize`, or `config.NoLimit` to turn this trigger off |
 | `Config.SnapshotEntries` | 100,000 | applied entries between automatic snapshots |

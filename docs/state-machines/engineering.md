@@ -834,7 +834,7 @@ change how a state machine is driven:
 | `MaxEntrySize` | 8 MiB | cap on one proposal payload, checked when it is proposed. Apply bounds decompression by `proto.MaxEntrySize` on every replica, not by this field; `Validate` rejects values above `proto.MaxEntrySize` (8 MiB) |
 | `MaxProposalPayloadSize` | `proto.MaxEntrySize` | user-facing propose limit; the effective limit is `min(MaxProposalPayloadSize, MaxEntrySize)` |
 | `MaxApplyEntrySize` | `config.MaxReplicationPayloadBytes` (16,711,672) | bounds one outbound replication message. Despite the name it does not bound an `Update` call; `Validate` refuses larger values. |
-| `SnapshotEntries` | 100000 | applied entries between automatic snapshots. Zero selects the default; `config.SnapshotsDisabled` turns this trigger off. When the byte triggers (`SnapshotLogBytes`, `HostConfig.MaxTotalInMemLogSize`) are off as well, no automatic snapshot runs, which also stops snapshot-directory GC, epoch purging and at-rest re-encryption. |
+| `SnapshotEntries` | 100000 | applied entries between automatic snapshots. Zero selects the default; `config.SnapshotsDisabled` turns this trigger off. When the byte triggers (`SnapshotLogBytes`, `HostConfig.MaxTotalInMemLogSize`) are off as well, the replica saves no snapshot on its own, and the clean-up that follows such a save does not run either: snapshot-directory GC, epoch purging and at-rest re-encryption. A requested snapshot, one received from the leader and a rotation the host performs still clean up. |
 | `CompactionOverhead` | 5000 | entries kept after compaction; `SnapshotEntries` must exceed it. With `MaxInMemLogSize` set, fewer are kept when they would hold more than a quarter of it. |
 | `MaxSnapshotSize` | 4 GiB | maximum snapshot file size |
 

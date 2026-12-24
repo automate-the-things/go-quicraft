@@ -1602,7 +1602,7 @@ peers must still find that it has lost its quorum and step down, or it would
 stay leader, and keep the clients that reach it waiting, for the whole
 partition. The read lease does not depend on it: `hasValidLease` ages each ack
 by the time elapsed since its round was sent and does not read `electionTick`,
-so the lease lapses between probes on its own. Losing quorum
+so the lease lapses between probes on its own (Section 15). Losing quorum
 steps the leader down exactly as in the normal path, and out of quiesce (see
 role changes below), so it campaigns after the normal election timeout.
 
@@ -1631,11 +1631,10 @@ NOT self-quiesce: entering quiesce on its own election timeout would suppress
 exactly the election a leaderless follower must run.
 
 **Activity detection**: `raft.recordActivity()` resets the inactivity counter
-and exits quiesce if active. Exiting also invalidates the read lease and zeroes
-`electionTick`, because the acks that earned the lease were recorded against a
-clock paced by the liveness interval, which says nothing about the followers'
-election timers once normal ticking resumes. Activity is recorded in five
-places:
+and exits quiesce if active. Exiting also discards the acks that earned the
+read lease, so the lease must be earned again, and zeroes `electionTick`, so the
+quorum check starts a full window at the normal cadence. Activity is recorded in
+five places:
 
 1. **Follower proposals** (`stepFollower`): a `Propose` at a follower exits
    quiesce before it is forwarded, so its election timer runs at normal speed
@@ -1654,8 +1653,13 @@ places:
    read is forwarded or refused for want of a leader.
 
 A leader that wakes does not tell its followers: there is no wake message.
-A follower stays quiesced until its own activity, an inbound `Replicate`, or
-its quiesced election timeout wakes it. The reverse also holds: a follower
+A follower stays quiesced until its own activity, an inbound `Replicate`, a
+`TimeoutNow` it accepts from its leader (a leadership transfer), its quiesced
+election timeout, or a message with a higher term that names no leader or a new
+one (a `RequestVote` it does not drop, for example) wakes it. A `RequestPreVote`
+does not, because it advances no term.
+
+The reverse also holds: a follower
 woken by a read whose message to the leader is lost runs its normal election
 timer while the leader stays quiesced and sends only liveness probes, so it
 can campaign; an observer woken this way does not campaign, but it refuses
@@ -2522,7 +2526,7 @@ Drains proposals from the MPSC `EntryQueue` and ReadIndex requests from the dedi
 
 **Campaign detection**: Scans outbound `RequestVote`/`RequestPreVote` messages and dispatches `OnCampaignLaunched(shardID, replicaID, term)` once for the first one in an update: a cold path (elections are seconds apart).
 
-**Message pipelining**: Separates `InstallSnapshot` messages (routed to `sender.SendSnapshot()` for chunked streaming) from regular protocol messages (batched through `sender.Send()`). Only free-order messages leave here, before the entries are persisted; that is what overlaps network and disk I/O. `Peer.FreeOrder` makes the split, so a `Replicate` of a term this update is the first to save waits for that save (Section 18). Ordered messages are carried on the `commitItem` and released by the commit worker after `SaveState`.
+**Message pipelining**: Separates `InstallSnapshot` messages (routed to `sender.SendSnapshot()` for chunked streaming) from regular protocol messages (batched through `sender.Send()`). Only free-order messages leave here, before the entries are persisted; that is what overlaps network and disk I/O. `Peer.FreeOrder` makes the split, so a `Replicate` of a term this update is the first to save waits for that save (Section 18). Ordered messages are carried on the `commitItem` and released by the commit worker after `SaveState`. `InstallSnapshot` is ordered, so the step worker sends it only where nothing is persisted: a read-only update, or memory mode, where it leaves after `Peer.Commit`.
 
 **In-flight guard**: `processReady` checks `node.commitPending.Load()`. When it is set the step worker does not call `GetUpdate`; it runs `processCommitPendingInbox` instead. That steps the queued messages, reads and proposals into the Peer under `raftMu`, confirms reads first (a `HeartbeatResp` can complete one), sends the free-order messages that result, and leaves the ordered ones for the next `GetUpdate`. It does not run while the shard's batch is held by a sealed barrier.
 

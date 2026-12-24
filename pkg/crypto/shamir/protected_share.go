@@ -253,7 +253,8 @@ func lockedBytes(n int) int {
 // host's page size. Both paths that can allocate a whole set enforce it before
 // they allocate any of it: SplitProtected against the page-rounded footprint its
 // parameters imply, and UnmarshalShareSet against the page-rounded sum of the
-// share values, measured before any of them is copied out of its element.
+// share values, measured before any of them is copied into locked memory. The
+// measuring makes a temporary heap copy of each value and wipes it.
 //
 // It is a POLICY bound, unlike maxProtectedValueBytes and maxShares which are
 // properties of the scheme, and it exists because the per-value bounds are

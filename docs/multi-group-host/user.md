@@ -797,9 +797,10 @@ writes, so read it in full first. An import with a new member list naming more
 than the importing replica, or on a replica whose log goes past the snapshot,
 is refused with `ErrImportMembershipUnsafe`; 1.0.0-rc.2 does not refuse it.
 Exactly one host restores: before trying again on another host, stop
-the first and remove its data for the shard (`SyncRemoveData`), including an
-on-disk state machine's own files
-([Remove a replica for good](#remove-a-replica-for-good)).
+the fresh replica this restore created on the first and remove that replica's
+data (`SyncRemoveData`), including an on-disk state machine's own files
+([Remove a replica for good](#remove-a-replica-for-good)). Never remove a
+survivor's data.
 
 ## Upgrade
 

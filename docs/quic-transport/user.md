@@ -224,7 +224,12 @@ The transport's internals are not exported. You see it through the
   membership; it is never routine.
 - **`IncMessagesDropped` with `identity_mismatch`** is the outbound side: the
   peer at a replica's address does not present that replica's identity.
-- **`OnConnectionFailed`** fires for every failed dial, TLS refusals included.
+- **`OnConnectionFailed`** fires when a dial fails after its address resolved,
+  TLS refusals included, and, with a nil `Err`, when the 30-second sweep finds
+  an established outbound connection dead. A peer name that does not resolve
+  delivers no event: a dropped message batch shows as `IncMessagesDropped` with
+  `stream_unavailable` and a DEBUG log line, and a snapshot that cannot be sent
+  shows as the WARN log line `snapshot send failed`.
 - **`OnPeerVerificationFailed`** (not in 1.0.0-rc.2) fires for every peer the
   peer-verification hook refused, in either direction; see the next task.
 
