@@ -286,10 +286,14 @@ func TestStateMachinePanic_SnapshotCaptureDoesNotFailShard(t *testing.T) {
 				t.Fatalf("SyncRequestSnapshot = %v matches ErrShardFailed; a capture panic only read the state", snapErr)
 			}
 
-			putOpenIndex(t, h, "k2", "v2")
+			k2Index := putOpenIndex(t, h, "k2", "v2")
 			readOpenIndex(t, h, "k2", "v2")
-			if _, err := requestPanicSnapshot(t, h); err != nil {
+			index, err := requestPanicSnapshot(t, h)
+			if err != nil {
 				t.Fatalf("SyncRequestSnapshot after the panicked one: %v", err)
+			}
+			if index < k2Index {
+				t.Fatalf("SyncRequestSnapshot after the panicked one = index %d, want at least %d (the entry of k2): no snapshot was made", index, k2Index)
 			}
 			putOpenIndex(t, h, "k3", "v3")
 			closed = true
