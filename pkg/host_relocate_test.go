@@ -761,6 +761,68 @@ func TestRelocate_RelativeNodeHostDirNestedRefused(t *testing.T) {
 	}
 }
 
+// TestRelocate_RelativeNodeHostDirSameDirectory: a host opened with a relative
+// NodeHostDir accepts the absolute name of the snapshots/ directory the
+// replica already lies in, with and without a bootstrap record stating that
+// name: one directory does not lie inside itself. A directory inside it is
+// still refused.
+func TestRelocate_RelativeNodeHostDirSameDirectory(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		legacy bool
+	}{
+		{"WithoutBootstrap", true},
+		{"BootstrapNamesAbsolutePath", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			t.Chdir(root)
+			d := relocateDirs{wal: filepath.Join(root, "wal"), node: "node"}
+			seedRelocateReplica(t, d, "", true)
+			same := filepath.Join(root, "node", "snapshots")
+			inner := filepath.Join(same, "inner")
+			if err := os.Mkdir(inner, 0o750); err != nil {
+				t.Fatal(err)
+			}
+
+			wal, err := waldb.Open(d.wal)
+			if err != nil {
+				t.Fatalf("waldb.Open: %v", err)
+			}
+			w := &legacyBootstrapLogDB{LogDB: wal}
+			h := newRelocateHost(t, d, WithLogDB(w))
+			defer mustCloseHost(t, h)
+			before, err := w.GetSnapshot(relocateShard, relocateReplica)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.legacy {
+				w.hide()
+			} else if err := w.RelocateNode(relocateShard, relocateReplica, same, before.Filepath); err != nil {
+				t.Fatalf("RelocateNode: %v", err)
+			}
+
+			var re *RelocateReplicaError
+			if res, err := h.RelocateReplica(relocateShard, relocateReplica, inner); !errors.As(err, &re) || !errors.Is(err, ErrInvalidOperation) {
+				t.Fatalf("RelocateReplica into %s inside the old tree = %+v, %v; want *RelocateReplicaError matching ErrInvalidOperation", inner, res, err)
+			}
+			if _, err := h.RelocateReplica(relocateShard, relocateReplica, same); err != nil {
+				t.Fatalf("RelocateReplica to %s, the replica's own directory: %v", same, err)
+			}
+			after, err := w.GetSnapshot(relocateShard, relocateReplica)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if one, err := h.sameDirectory(before.Filepath, after.Filepath); err != nil || !one {
+				t.Fatalf("snapshot record moved from %q to %q (same directory %v, %v)", before.Filepath, after.Filepath, one, err)
+			}
+			if err := h.refuseDataDirChange(relocateShard, relocateReplica, same); err != nil {
+				t.Fatalf("start check on %s after the call: %v", same, err)
+			}
+		})
+	}
+}
+
 // TestRelocate_LegacyNestedNodeHostDirsRefused (plan 1706, R6): a replica
 // recorded without a bootstrap and with DataDir "" has its snapshot under the
 // original NodeHostDir's snapshots/ tree. The old root is that NodeHostDir,
@@ -1949,6 +2011,36 @@ func TestStartShard_UnknownLayoutInsideStarts(t *testing.T) {
 		t.Fatalf("StartShard with a contained unknown layout: %v", err)
 	}
 	assertValues(t, got, want)
+}
+
+// TestStartShard_UnknownLayoutInsideRelativeNodeHostDirStarts: a snapshot
+// record in no known layout, written under a relative NodeHostDir inside the
+// shard's snapshot tree, is contained whether the host is opened with the
+// relative or the absolute name of that NodeHostDir.
+func TestStartShard_UnknownLayoutInsideRelativeNodeHostDirStarts(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		absolute bool
+	}{{"Relative", false}, {"Absolute", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			t.Chdir(root)
+			d := relocateDirs{wal: filepath.Join(root, "wal"), node: "node"}
+			want := seedRelocateReplica(t, d, "", true)
+			recordUnknownLayout(t, d, "",
+				filepath.Join(shardSnapshotBaseDir(d.node, "", relocateShard), "elsewhere"))
+			if tc.absolute {
+				d.node = filepath.Join(root, "node")
+			}
+			h := newRelocateHost(t, d)
+			defer mustCloseHost(t, h)
+			got, err := startRelocated(t, h, "")
+			if err != nil {
+				t.Fatalf("StartShard with NodeHostDir %q and a contained unknown layout: %v", d.node, err)
+			}
+			assertValues(t, got, want)
+		})
+	}
 }
 
 // TestStartShard_LegacyUnknownLayoutOutsideRefused: a replica that joined

@@ -155,14 +155,19 @@ func (h *Host) refuseSnapshotOutsideDataDir(shardID, replicaID uint64, dataDir s
 // accepts.
 func (h *Host) refuseUnknownLayoutOutside(shardID, replicaID uint64, dataDir, recordedPath string) error {
 	baseDir := shardSnapshotBaseDir(h.cfg.NodeHostDir, dataDir, shardID)
-	recorded := filepath.Clean(recordedPath)
-	if recordedPath == "" || pathWithin(recorded, filepath.Clean(baseDir)) {
+	if recordedPath == "" {
+		return nil
+	}
+	// Absolute paths are compared: the record may have been written under a
+	// relative NodeHostDir and read under its absolute name, or the reverse.
+	recordedAbs, baseAbs, err := absolutePair(recordedPath, baseDir)
+	if err == nil && pathWithin(recordedAbs, baseAbs) {
 		return nil
 	}
 	return &SnapshotOutsideDataDirError{
 		ShardID:       shardID,
 		ReplicaID:     replicaID,
-		RecordedDir:   recorded,
+		RecordedDir:   filepath.Clean(recordedPath),
 		ConfiguredDir: baseDir,
 	}
 }
@@ -405,6 +410,12 @@ func (h *Host) checkRelocateTrees(p *relocatePlan, newRoot string) error {
 		filepath.Dir(filepath.Dir(filepath.Dir(p.newReplicaDir))))
 	if err != nil {
 		return p.refuse("absolute replica trees", p.newReplicaDir, ErrInvalidOperation)
+	}
+	if oldTree == newTree {
+		// One directory under two names cannot lie inside itself. Its roots
+		// may still differ: a tree named snapshots/ gives its parent as the
+		// old root, while the new root is the tree itself.
+		return nil
 	}
 	if pathWithin(oldTree, newTree) || pathWithin(newTree, oldTree) {
 		return p.refuse("old and new trees nest", newTree, ErrInvalidOperation)
