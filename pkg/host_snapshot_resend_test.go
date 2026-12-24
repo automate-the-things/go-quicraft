@@ -202,7 +202,6 @@ func TestSendSnapshotResend_RefusalWithFullInbox(t *testing.T) {
 	}
 }
 
-
 // TestSendSnapshotResend_PausedRefusalWithFullInbox: the refusal of a send
 // to a paused shard does not wait on the shard's inbox either. SendSnapshot
 // returns with the inbox full, and the rejection arrives once the inbox is
