@@ -28,27 +28,84 @@ import (
 // further proposal or acknowledgement. Here the leader is the only voter
 // left and the removed follower's acknowledgement of the later entry never
 // arrives, so nothing but the re-count after the removal can commit it.
+//
+// A round needs one leader in one term from the settle check to the end. A
+// round that sees the leader or the term change starts over on a fresh
+// cluster, inside the same bound.
 func TestCommitAfterRemoval_EngineAppliesRecountedEntries(t *testing.T) {
+	const bound = 30 * time.Second
+	deadline := time.Now().Add(bound)
+	for attempt := 1; ; attempt++ {
+		if commitAfterRemovalRound(t, deadline) {
+			return
+		}
+		t.Logf("round %d: the leader or its term changed; starting a new round", attempt)
+	}
+}
+
+// commitAfterRemovalRound runs one round of
+// TestCommitAfterRemoval_EngineAppliesRecountedEntries on a fresh cluster. It
+// returns false when the leader or its term changed during the round, and
+// fails the test at the deadline or on a fault.
+func commitAfterRemovalRound(t *testing.T, deadline time.Time) bool {
+	t.Helper()
 	const (
-		shardID  = 1
-		deadline = 10 * time.Second
-		poll     = 5 * time.Millisecond
+		shardID = 1
+		poll    = 5 * time.Millisecond
 	)
-	c := newTestCluster(t, shardID, 2)
-	leaderID := c.waitForLeader(t, deadline)
-	if leaderID == 0 {
-		t.Fatal("no leader elected")
+	appliers := make(map[uint64]*termApplier, 2)
+	for id := uint64(1); id <= 2; id++ {
+		appliers[id] = &termApplier{inner: newTestApplier(newTestSM())}
+	}
+	c := newTestCluster(t, shardID, 2, withApplier(func(id uint64) Applier { return appliers[id] }))
+
+	// Settle: a replica leads its term, has applied everything it
+	// committed, and has applied an entry of that term, so the next entry
+	// goes at committed+1.
+	var leaderID, term uint64
+	for leaderID == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("no leader applied its committed entries and an entry of its own term")
+		}
+		for id := uint64(1); id <= 2; id++ {
+			st := c.replicaState(id)
+			if st.leaderID == id && st.committed > 0 && st.applied == st.committed &&
+				appliers[id].appliedTerm.Load() == st.term {
+				leaderID, term = id, st.term
+				break
+			}
+		}
+		if leaderID == 0 {
+			time.Sleep(poll) // poll interval: the deadline is checked above
+		}
 	}
 	followerID := uint64(3) - leaderID
 	leader := c.replicas[leaderID]
-
-	// Settle: the leader has applied everything it committed, and has
-	// committed its own term's entry, so the next entry goes at committed+1.
-	waitFor(t, deadline, poll, "the leader to apply its committed entries", func() bool {
-		committed := leader.node.CommittedIndex()
-		return committed > 0 && leader.node.LastApplied() == committed
-	})
+	current := func() bool {
+		l, tm := leader.node.LeaderAndTerm()
+		return l == leaderID && tm == term
+	}
+	// await polls cond until it holds, and returns false as soon as the
+	// leader or its term changed.
+	await := func(msg string, cond func() bool) bool {
+		t.Helper()
+		for {
+			if !current() {
+				return false
+			}
+			if cond() {
+				return true
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for %s", msg)
+			}
+			time.Sleep(poll) // poll interval: the deadline is checked above
+		}
+	}
 	removal := leader.node.CommittedIndex() + 1
+	if leader.node.LastApplied() != removal-1 || !current() {
+		return false
+	}
 
 	// Hold the follower's acknowledgement of the removal, and drop every
 	// later one: the later entry is then held by the leader alone.
@@ -84,9 +141,11 @@ func TestCommitAfterRemoval_EngineAppliesRecountedEntries(t *testing.T) {
 		t.Fatal("the proposal queue refused the removal")
 	}
 	leader.engine.NotifyWork(shardID)
-	waitFor(t, deadline, poll, "the follower's acknowledgement of the removal", func() bool {
+	if !await("the follower's acknowledgement of the removal", func() bool {
 		return heldAck() != nil
-	})
+	}) {
+		return false
+	}
 
 	later := removal + 1
 	if !leader.node.DeliverProposal([]proto.Entry{{Cmd: []byte("after-removal")}}) {
@@ -97,18 +156,23 @@ func TestCommitAfterRemoval_EngineAppliesRecountedEntries(t *testing.T) {
 	// the commit worker to finish the update that saved it, so the removal
 	// commits after that save and the re-count that follows it is the one
 	// after the configuration change.
-	waitFor(t, deadline, poll, "the leader to save the later entry", func() bool {
+	if !await("the leader to save the later entry", func() bool {
 		_, last := leader.node.logReader.IndexRange()
 		return last >= later && !leader.node.commitPending.Load()
-	})
-	if leader.node.CommittedIndex() >= removal {
-		t.Fatalf("precondition: the removal committed at %d before the follower acknowledged it", leader.node.CommittedIndex())
+	}) {
+		return false
+	}
+	if committed := leader.node.CommittedIndex(); committed >= removal {
+		if !current() {
+			return false
+		}
+		t.Fatalf("precondition: the removal committed at %d before the follower acknowledged it", committed)
 	}
 
 	if !leader.engine.DeliverMessage(shardID, *heldAck()) {
 		t.Fatal("the leader refused the follower's acknowledgement of the removal")
 	}
-	waitFor(t, deadline, poll, "the leader to apply the entry after the removal with no further proposal or acknowledgement", func() bool {
+	return await("the leader to apply the entry after the removal with no further proposal or acknowledgement", func() bool {
 		return leader.node.LastApplied() >= later
 	})
 }
