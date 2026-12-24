@@ -1474,7 +1474,9 @@ func decryptSnapshotFrames(barrier Barrier, shardID, replicaID, index uint64,
 // snapshot index — instead of arming the ack countdown (or forcing a
 // backoff) for a newer in-flight one. Delivery is retried briefly:
 // this is a one-shot message with no protocol-level retransmission,
-// and losing it leaves the remote paused with no countdown armed.
+// and losing it leaves the remote paused in snapshot state until the
+// follower acknowledges or the snapshotTransferTicks countdown that
+// becomeSnapshot armed runs out.
 func (s *transportSender) notifySnapshotStatus(shardID, localReplicaID, targetReplicaID, transferSeq uint64, rejected bool) {
 	statusMsg := proto.Message{
 		Type:    proto.SnapshotStatus,
