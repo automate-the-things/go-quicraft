@@ -746,18 +746,22 @@ func isSealedLogWrite(err error) bool {
 // write was not rolled back cleanly. The import's directory must then stay,
 // since the record may replay at the next open and name it.
 //
-// One poisoned answer is not such a failure: the store's write gate refusing
-// the call because an earlier write had already poisoned it. waldb's gate runs
-// before SaveSnapshot writes anything and returns the bare ErrDBPoisoned
-// sentinel, while every failure after a byte of the record was written (a
-// failed fdatasync, a rollback that could not be proven durable) joins the
-// sentinel with its cause (see DB.gate). Only that bare sentinel, reached
-// through single-error wrapping alone, counts as a refusal that recorded
-// nothing; any joined or multi-cause chain keeps the directory. A
-// caller-supplied LogDB owes its errors in the same shape: the contract of
-// logdb.LogDB's SaveSnapshot states it.
-func importRecordMayBeDurable(err error) bool {
-	if isBareStoreRefusal(err, waldb.ErrDBPoisoned) {
+// One poisoned answer of the built-in store is not such a failure: its write
+// gate refusing the call because an earlier write had already poisoned it.
+// waldb's gate runs before SaveSnapshot writes anything and returns the bare
+// ErrDBPoisoned sentinel, while every failure after a byte of the record was
+// written (a failed fdatasync, a rollback that could not be proven durable)
+// joins the sentinel with its cause (see DB.gate). Only that bare sentinel,
+// reached through single-error wrapping alone, counts as a refusal that
+// recorded nothing; any joined or multi-cause chain keeps the directory.
+//
+// The host relies on that shape only when store is itself a *waldb.DB. From
+// any other store, one that wraps waldb included, ErrDBPoisoned in any shape
+// keeps the directory: a store that recorded the snapshot and then returned
+// the bare sentinel would otherwise lose the files its record names, while a
+// directory kept without a record only waits for an operator to remove it.
+func importRecordMayBeDurable(store logdb.LogDB, err error) bool {
+	if _, builtin := store.(*waldb.DB); builtin && isBareStoreRefusal(err, waldb.ErrDBPoisoned) {
 		return false
 	}
 	if errors.Is(err, waldb.ErrDBPoisoned) {
@@ -10563,7 +10567,7 @@ func (h *Host) ImportSnapshot(ctx context.Context, shardID uint64, r io.Reader, 
 		Compression: header.Compression,
 	}
 	if saveErr := h.logdb.SaveSnapshot(shardID, replicaID, logdbSnap); saveErr != nil {
-		if importRecordMayBeDurable(saveErr) {
+		if importRecordMayBeDurable(h.logdb, saveErr) {
 			// The log store cannot say the record is absent: it may replay at
 			// the next open and name this directory, so the directory stays.
 			// A retry in this process is refused with
