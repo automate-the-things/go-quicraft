@@ -21,7 +21,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/jeremyhahn/go-quicraft/pkg/internal/supervise"
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 	"github.com/jeremyhahn/go-quicraft/pkg/sm"
 )
@@ -57,6 +59,22 @@ func (c *policyLogs) matching(msg string) []slog.Record {
 		}
 	}
 	return out
+}
+
+// settled waits until every contained diagnostic submitted so far has been
+// handed to its logger, and returns the records with message msg. The worker
+// runs records in submission order (supervise.LogContained), so once a record
+// submitted now has run, all earlier ones have.
+func (c *policyLogs) settled(t *testing.T, msg string) []slog.Record {
+	t.Helper()
+	reached := make(chan struct{})
+	supervise.LogContained(func() { close(reached) })
+	select {
+	case <-reached:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the contained diagnostics did not run within 10s")
+	}
+	return c.matching(msg)
 }
 
 const policyDisagreementMsg = "rsm: refusing the shard: this node's session settings disagree " +
@@ -103,7 +121,7 @@ func TestLogPolicyDisagreement_ReachesWithLogger(t *testing.T) {
 		WithLogger(slog.New(logs))); !errors.Is(err, ErrSessionPolicyMismatch) {
 		t.Fatalf("NewStateMachine = %v, want ErrSessionPolicyMismatch", err)
 	}
-	got := logs.matching(policyDisagreementMsg)
+	got := logs.settled(t, policyDisagreementMsg)
 	if len(got) != 1 {
 		t.Fatalf("%d refusal records at construction, want 1", len(got))
 	}
@@ -123,7 +141,7 @@ func TestLogPolicyDisagreement_ReachesWithLogger(t *testing.T) {
 	if err := s.Apply([]proto.Entry{{Index: 1, Cmd: makeCmd("k", "v")}}, results); !errors.Is(err, ErrSessionPolicyMismatch) {
 		t.Fatalf("Apply = %v, want ErrSessionPolicyMismatch", err)
 	}
-	got = logs.matching(policyDisagreementMsg)
+	got = logs.settled(t, policyDisagreementMsg)
 	if len(got) != 1 {
 		t.Fatalf("%d refusal records after the shard published a disagreeing policy, want 1", len(got))
 	}
@@ -144,7 +162,7 @@ func TestLogPolicyDisagreement_AgreementIsSilent(t *testing.T) {
 		t.Fatalf("NewStateMachine = %v", err)
 	}
 	defer s.Close()
-	if got := logs.matching(policyDisagreementMsg); len(got) != 0 {
+	if got := logs.settled(t, policyDisagreementMsg); len(got) != 0 {
 		t.Fatalf("%d disagreement records for an agreeing policy, want 0", len(got))
 	}
 }
