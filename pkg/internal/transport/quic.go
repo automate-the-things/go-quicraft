@@ -1232,9 +1232,10 @@ func copyMessageRefs(msg *proto.Message) {
 // send-queue lock, and send-queue channels are never closed. It returns false
 // only when the transport stopped before an immediate enqueue. The injector
 // registered every copy as held when it decided it; each copy is released
-// once it is written or discarded (netFaultEnqueue), so a test can wait until
-// no copy decided under a fault plan is still on a timer, in a send queue or
-// in flight.
+// once it is written to its stream or discarded (netFaultEnqueue), so a test
+// can wait until no copy decided under a fault plan is still on a timer, in a
+// send queue or being written. A written copy may still arrive at the peer
+// shortly afterwards, so no check may rest on its absence.
 func (t *QUICTransport) netFaultDeliver(addr string, msg proto.Message, fault netFaultAction, debugOn bool) bool {
 	c := netFaultCopy{id: fault.ID, gen: fault.Gen}
 	running := true

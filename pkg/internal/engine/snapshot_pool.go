@@ -148,7 +148,10 @@ type snapshotRequest struct {
 	// overrideCompaction controls whether compactionOverhead is used.
 	overrideCompaction bool
 
-	// exported marks this snapshot as an export operation on the metadata.
+	// exported is set by Engine.RequestSnapshot from
+	// SnapshotRequestOption.Exported. Nothing reads it: exportPath is what
+	// makes a save write an export, and the snapshot metadata does not record
+	// that there was one.
 	exported bool
 
 	// requestKey identifies the requester waiting on this save, and is
@@ -2259,13 +2262,15 @@ func (p *snapshotPool) compactCoveredLog(req snapshotRequest, node *Node, snapsh
 // snapshot-<index> directory. The caller holds the node's write lease and its
 // snapshot-directory lock.
 //
-// An occupant of the canonical name is replaced only when it is an orphan —
-// no receive claims it (Node.ClaimSnapshotDir) and no LogDB record names it —
-// or when it is the recorded artifact this save is rebuilding. A claimed
-// directory is a receive's published artifact still awaiting raft's verdict:
-// unrecorded now and possibly recorded a moment later, so the record alone
-// cannot tell it from an orphan. A recorded one is raft's. Both are refused
-// with ErrSnapshotIndexNotAdvanced. A true orphan — a crash between a save's
+// An occupant of the canonical name is replaced only when no receive claims
+// it (Node.ClaimSnapshotDir), no recovery is reading it
+// (Node.IsSnapshotDirPinned) and no LogDB record names it. Each of the three
+// is refused with ErrSnapshotIndexNotAdvanced. The one exception is the
+// recorded artifact this save is rebuilding: its record does not refuse it,
+// a claim or a pin still does. A claimed directory is a receive's published
+// artifact still awaiting raft's verdict: unrecorded now and possibly
+// recorded a moment later, so the record alone cannot tell it from an orphan.
+// A recorded one is raft's. A true orphan — a crash between a save's
 // rename and its record, or a failed receive's leftovers — is replaced; a
 // quiescent shard keeps re-saving at the same index, so refusing it would
 // block that shard's snapshots for good, and GC never reclaims the newest

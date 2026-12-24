@@ -361,9 +361,8 @@ func (h *Host) UnregisterLeaderHandler(shardID uint64) {
 // leader whose shard is paused or sealed as ErrShardPaused or
 // ErrBarrierSealed, as this replica's own are: the leader giving one of these
 // did not run the request, though an attempt under an earlier term may have.
-// The
-// request is held to the shard's proposal payload limit (EntryTooLargeError),
-// and so is the reply. ErrStopped means the shard or the host stopped while
+// The request is held to the shard's proposal payload limit
+// (EntryTooLargeError), and so is the reply. ErrStopped means the shard or the host stopped while
 // the request waited, and ErrShardFailed that this replica's failure latch
 // tripped. A leader whose shard stops or fails refuses or withholds as a
 // deposed one does, so a caller elsewhere retries on the next leader.

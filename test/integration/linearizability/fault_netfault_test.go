@@ -1124,8 +1124,10 @@ func (w *faultWorkload) stop(minRun time.Duration, links linkFaultKind, replicas
 	if got := netfault.BlockedCount(); got != 0 {
 		w.t.Fatalf("netfault.BlockedCount() = %d after Heal: a fault plan survived", got)
 	}
-	// The window opens only once no copy decided under a fault plan is still
-	// on a timer, in a send queue or in flight: each is written or discarded.
+	// The window opens only once every copy decided under a fault plan is
+	// released: written to its stream or discarded. A written copy may still
+	// arrive at the peer shortly afterwards, so no check of the window may
+	// rest on its absence.
 	waitForCondition(w.t, 30*time.Second, "every held copy is written or discarded", func() bool {
 		return netfault.Pending() == 0
 	})
