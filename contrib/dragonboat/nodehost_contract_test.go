@@ -401,6 +401,46 @@ func TestContract_RepeatSnapshotRejected(t *testing.T) {
 	}
 }
 
+
+// TestContract_RequestSnapshotAsync drives the asynchronous RequestSnapshot
+// on its own, without a SyncRequestSnapshot before it: a snapshot reports
+// Completed with its index, a repeat with nothing new reports Rejected, an
+// Exported request without a path fails at once, and a snapshot after a new
+// entry completes at a higher index.
+func TestContract_RequestSnapshotAsync(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), contractTimeout)
+	defer cancel()
+	nh := newSingleContractHost(ctx, t, recordingFactory)
+	request := func(what string) RequestResult {
+		t.Helper()
+		rs, err := nh.RequestSnapshot(contractShardID, SnapshotOption{}, contractTimeout)
+		if err != nil {
+			t.Fatalf("%s: RequestSnapshot: %v", what, err)
+		}
+		return awaitResult(t, what, rs)
+	}
+	if _, err := nh.SyncPropose(ctx, nh.GetNoOPSession(contractShardID), []byte("x")); err != nil {
+		t.Fatalf("SyncPropose: %v", err)
+	}
+	first := request("first snapshot")
+	if !first.Completed() || first.SnapshotIndex() == 0 {
+		t.Fatalf("first snapshot: result %v at index %d, want Completed at an index above 0", first, first.SnapshotIndex())
+	}
+	if r := request("repeat snapshot"); !r.Rejected() {
+		t.Fatalf("repeat snapshot: result %v, want Rejected", r)
+	}
+	if rs, err := nh.RequestSnapshot(contractShardID, SnapshotOption{Exported: true}, contractTimeout); !errors.Is(err, ErrDirNotExist) || rs != nil {
+		t.Fatalf("exported snapshot without a path: %v, %v, want a nil RequestState and ErrDirNotExist", rs, err)
+	}
+	if _, err := nh.SyncPropose(ctx, nh.GetNoOPSession(contractShardID), []byte("y")); err != nil {
+		t.Fatalf("second SyncPropose: %v", err)
+	}
+	second := request("snapshot after a new entry")
+	if !second.Completed() || second.SnapshotIndex() <= first.SnapshotIndex() {
+		t.Fatalf("snapshot after a new entry: result %v at index %d, want Completed above %d", second, second.SnapshotIndex(), first.SnapshotIndex())
+	}
+}
+
 // stopUnderRequests starts a shard whose apply worker is held inside
 // Update, runs issue to put requests in flight behind it, then stops the
 // shard with StopShard while they are pending. It returns once StopShard

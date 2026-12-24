@@ -266,19 +266,38 @@ func translateResultCode(err error) RequestResultCode {
 		return RequestCompleted
 	}
 
+	// Default: treat unknown errors as aborted.
+	code := RequestAborted
 	for _, m := range &resultCodeMappings {
 		if errors.Is(err, m.target) {
-			if m.code == RequestDropped && quicraft.MaybeApplied(err) {
-				// The entry may have been submitted: a retry without a
-				// session could apply it twice, so never report Dropped.
-				return RequestTimeout
-			}
-			return m.code
+			code = m.code
+			break
 		}
 	}
+	if quicraft.MaybeApplied(err) && hidesUnknownOutcome(code, err) {
+		// The entry may have been submitted: a retry without a session
+		// could apply it twice, so the outcome is reported as unknown.
+		return RequestTimeout
+	}
+	return code
+}
 
-	// Default: treat unknown errors as aborted.
-	return RequestAborted
+// hidesUnknownOutcome reports whether code, for an error whose outcome is
+// unknown, would tell the caller that nothing happened. Dropped promises that
+// nothing was submitted, and Aborted reads as "retry"; both become Timeout.
+// An ErrAborted keeps Aborted, which a NodeHost request turns into Terminated
+// (RequestState.abortTerminates): StopShard ended it, and Dragonboat reports
+// that as Terminated whether or not the entry was applied. Terminated and
+// Rejected are kept as they are.
+func hidesUnknownOutcome(code RequestResultCode, err error) bool {
+	switch code {
+	case RequestDropped:
+		return true
+	case RequestAborted:
+		return !errors.Is(err, quicraft.ErrAborted)
+	default:
+		return false
+	}
 }
 
 // translateResult converts a quicraft RequestResult into a dragonboat

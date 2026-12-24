@@ -127,6 +127,14 @@ func TestTranslateResultCode(t *testing.T) {
 		{name: "maybe_applied_disk_full", err: &quicraft.MaybeAppliedError{Err: quicraft.ErrDiskFull}, want: RequestTimeout},
 		{name: "wrapped_maybe_applied_not_leader", err: fmt.Errorf("propose: %w", &quicraft.MaybeAppliedError{Err: quicraft.ErrNotLeader}), want: RequestTimeout},
 		{name: "maybe_applied_timeout", err: &quicraft.MaybeAppliedError{Err: quicraft.ErrTimeout}, want: RequestTimeout},
+		// Aborted reads as "retry", so an unknown outcome is Timeout too,
+		// except ErrAborted, which StopShard causes (Terminated).
+		{name: "maybe_applied_unknown", err: &quicraft.MaybeAppliedError{Err: errors.New("no mapping")}, want: RequestTimeout},
+		{name: "maybe_applied_canceled", err: &quicraft.MaybeAppliedError{Err: quicraft.ErrCanceled}, want: RequestTimeout},
+		{name: "maybe_applied_apply_error", err: &quicraft.MaybeAppliedError{Err: &quicraft.ApplyError{ShardID: 1, Err: errors.New("discarded")}}, want: RequestTimeout},
+		{name: "maybe_applied_aborted", err: &quicraft.MaybeAppliedError{Err: quicraft.ErrAborted}, want: RequestAborted},
+		{name: "maybe_applied_stopped", err: &quicraft.MaybeAppliedError{Err: quicraft.ErrStopped}, want: RequestTerminated},
+		{name: "maybe_applied_session_expired", err: &quicraft.MaybeAppliedError{Err: quicraft.ErrSessionExpired}, want: RequestRejected},
 		{name: "transfer_in_progress", err: quicraft.ErrTransferInProgress, want: RequestDropped},
 		// Membership refusals never entered the log: Rejected.
 		{name: "stale_config_change", err: quicraft.ErrStaleConfigChange, want: RequestRejected},
