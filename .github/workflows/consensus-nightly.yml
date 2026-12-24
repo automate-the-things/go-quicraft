@@ -110,11 +110,12 @@ jobs:
         run: |
           set -uo pipefail
           log="$RUNNER_TEMP/cluster-sim-fixed.log"
+          # The runner starts the script with bash -e: the status of go test,
+          # not of the display, is kept in rc instead of ending the script.
+          rc=0
           go test -v -count=1 -timeout=900s -run '^TestClusterSim_' ./pkg/internal/raft/ 2>&1 | tee "$log" | while IFS= read -r line; do
             [[ $line =~ ^[[:space:]]*(===\ (RUN|PAUSE|CONT)|---\ (PASS|SKIP):) ]] || printf '%s\n' "$line"
-          done
-          # The status of go test, not of the display.
-          rc=${PIPESTATUS[0]}
+          done || rc=${PIPESTATUS[0]}
           failed=""
           declare -A named=()
           report() {
