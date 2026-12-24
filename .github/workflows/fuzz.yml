@@ -45,6 +45,7 @@ jobs:
           - ./pkg/internal/transport/revocation
           - ./pkg/sm/kv
           - ./pkg/internal/rsm
+          - ./pkg
     steps:
       # LOCAL (go-quicraft): actions/checkout v7.0.1 ahead of template ci-template v1.86.0, from Dependabot #1415; drop when an adoption reaches it.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -89,6 +90,9 @@ jobs:
             # batch shape. The release gate's sixth (1000 execs, about 45s) must
             # outlast the baseline run over the corpus: 5 seeds cold, 238 warm.
             ./pkg/internal/rsm)       EXECS=6000 ;;
+            # 3 targets, about 160k execs/min with two workers: the package's
+            # coverage map, not the decoders, sets the rate.
+            ./pkg)                    EXECS=160000 ;;
             *)
               echo "FAIL: no execution budget is calibrated for ${PACKAGE} — add one before adding the package to the matrix"
               exit 1
