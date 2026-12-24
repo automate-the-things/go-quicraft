@@ -490,8 +490,13 @@ func TestSnapshotReceiver_EpochTracker_ConcurrencyLimitSkipsTracking(t *testing.
 		t.Fatalf("expected 0 registrations when at concurrency limit, got %d", tracker.totalReg.Load())
 	}
 
-	// Drain the semaphore.
-	<-sr.sem
+	// Drain the semaphore: the rejected receive must have left the slot
+	// this test holds in place.
+	select {
+	case <-sr.sem:
+	default:
+		t.Fatal("the semaphore slot this test filled is gone after a rejected receive")
+	}
 }
 
 // TestSnapshotReceiver_ShardEpochTrackers_RoutesByShard verifies that with a
@@ -1402,6 +1407,10 @@ func TestReceiveChunks_HandleSnapshotError(t *testing.T) {
 	if got := rejected.Load(); got != 0 {
 		t.Fatalf("OnSnapshotRejected fired %d times, want 0: the transfer itself was complete", got)
 	}
+	// ...and the failure to store it is counted once, as an I/O failure.
+	if got := rec.rejects(); len(got) != 1 || got[0].shardID != 1 || got[0].reason != string(snapshotRejectIO) {
+		t.Fatalf("IncSnapshotsRejected calls = %+v, want one {shard 1, %q}", got, snapshotRejectIO)
+	}
 	if after := sr.AvailableMemory(); after != before {
 		t.Fatalf("memory budget = %d after a failed handler, want %d", after, before)
 	}
@@ -1410,7 +1419,7 @@ func TestReceiveChunks_HandleSnapshotError(t *testing.T) {
 // snapshotMetricsRecorder counts the successful-receive metric so a test can
 // assert it is NOT emitted on a handler failure.
 type snapshotMetricsRecorder struct {
-	noopTransportMetrics
+	dropRecorder
 	received atomic.Int64
 }
 
@@ -1490,6 +1499,118 @@ func TestReceiveChunks_TruncatedTransferNotCommitted(t *testing.T) {
 	// Memory budget must be fully restored.
 	if got := sr.AvailableMemory(); got != sr.maxMemory {
 		t.Fatalf("expected memory budget %d restored, got %d", sr.maxMemory, got)
+	}
+}
+
+// incompleteTransferChunks builds n chunks of a transfer that declares
+// count chunks.
+func incompleteTransferChunks(n int, count uint64) []proto.SnapshotChunk {
+	chunks := make([]proto.SnapshotChunk, n)
+	for i := range chunks {
+		chunks[i] = proto.SnapshotChunk{
+			BinVer:       proto.WireVersion,
+			ShardID:      1,
+			ReplicaID:    2,
+			From:         1,
+			Index:        50,
+			Term:         3,
+			ChunkID:      uint64(i),
+			ChunkCount:   count,
+			ChunkSize:    5,
+			Data:         []byte("hello"),
+			DeploymentID: 42,
+		}
+	}
+	return chunks
+}
+
+// assertIncompleteTransferCounted runs receiveChunks on reader and checks
+// that the discarded transfer fired exactly one OnSnapshotRejected, was
+// counted exactly once with want, was not handed to the handler, and
+// released its memory.
+func assertIncompleteTransferCounted(t *testing.T, reader chunkReader, chunkCount uint64, stopC chan struct{}, want snapshotRejectReason) {
+	t.Helper()
+	handler := newTestHandler()
+	sr := newSnapshotReceiver(4, 1<<30, 0, 42, handler)
+	rec := &snapshotMetricsRecorder{}
+	sr.metrics = rec
+	var rejected atomic.Int64
+	sr.listener = &config.EventListener{
+		OnSnapshotRejected: func(config.SnapshotInfo) { rejected.Add(1) },
+	}
+	hdr := &SnapshotHeader{ShardID: 1, ReplicaID: 2, Index: 50, Term: 3, ChunkCount: chunkCount, From: 1}
+	sr.receiveChunks(reader, hdr, "", PeerAuth{}, stopC)
+
+	if got := handler.snapshotCount.Load(); got != 0 {
+		t.Fatalf("HandleSnapshot called %d times for an incomplete transfer, want 0", got)
+	}
+	if got := rejected.Load(); got != 1 {
+		t.Fatalf("OnSnapshotRejected fired %d times, want 1", got)
+	}
+	got := rec.rejects()
+	if len(got) != 1 || got[0].shardID != 1 || got[0].reason != string(want) {
+		t.Fatalf("IncSnapshotsRejected calls = %+v, want one {shard 1, %q}", got, want)
+	}
+	if got := rec.receivedCalls(); got != 0 {
+		t.Fatalf("IncSnapshotsReceived called %d times, want 0", got)
+	}
+	if got := sr.AvailableMemory(); got != sr.maxMemory {
+		t.Fatalf("memory budget = %d, want %d restored", got, sr.maxMemory)
+	}
+}
+
+// TestReceiveChunks_TruncatedTransferCountedAsIOError verifies that a
+// transfer whose stream ends before every declared chunk arrived is counted
+// once as io_error, alongside its one rejection event.
+func TestReceiveChunks_TruncatedTransferCountedAsIOError(t *testing.T) {
+	data := buildChunkFrames(t, incompleteTransferChunks(2, 4))
+	assertIncompleteTransferCounted(t, &testChunkReader{data: data}, 4, make(chan struct{}), snapshotRejectIO)
+}
+
+// TestReceiveChunks_StopMidStreamCountedAsShutdown verifies that a transfer
+// cut short by the stop channel closing after its first chunk is counted
+// once as shutdown.
+func TestReceiveChunks_StopMidStreamCountedAsShutdown(t *testing.T) {
+	chunks := incompleteTransferChunks(3, 3)
+	data := buildChunkFrames(t, chunks)
+	first := len(buildChunkFrames(t, chunks[:1]))
+	stopC := make(chan struct{})
+	// The reader closes stopC once the first chunk frame has been read, so
+	// the next iteration of the receive loop sees the stop.
+	reader := &testChunkReader{data: data, mark: first, reached: stopC}
+	assertIncompleteTransferCounted(t, reader, 3, stopC, snapshotRejectShutdown)
+}
+
+// TestReceiveChunks_EmptyTransferCountedAsMalformed verifies that a transfer
+// whose header declares no chunks is counted once as malformed.
+func TestReceiveChunks_EmptyTransferCountedAsMalformed(t *testing.T) {
+	assertIncompleteTransferCounted(t, &testChunkReader{}, 0, make(chan struct{}), snapshotRejectMalformed)
+}
+
+// TestReceiveChunks_HandlerNilReturnNotCounted verifies that a complete
+// transfer the handler accepts (or declines with a nil return, as for a
+// duplicate) is not counted as rejected.
+func TestReceiveChunks_HandlerNilReturnNotCounted(t *testing.T) {
+	handler := newTestHandler()
+	sr := newSnapshotReceiver(4, 1<<30, 0, 42, handler)
+	rec := &snapshotMetricsRecorder{}
+	sr.metrics = rec
+	var rejected atomic.Int64
+	sr.listener = &config.EventListener{
+		OnSnapshotRejected: func(config.SnapshotInfo) { rejected.Add(1) },
+	}
+	data := buildChunkFrames(t, incompleteTransferChunks(2, 2))
+	hdr := &SnapshotHeader{ShardID: 1, ReplicaID: 2, Index: 50, Term: 3, ChunkCount: 2, From: 1}
+	sr.receiveChunks(&testChunkReader{data: data}, hdr, "", PeerAuth{}, make(chan struct{}))
+
+	if got := handler.snapshotCount.Load(); got != 1 {
+		t.Fatalf("HandleSnapshot called %d times, want 1", got)
+	}
+	if got := rec.rejects(); len(got) != 0 {
+		t.Fatalf("IncSnapshotsRejected calls = %+v, want none", got)
+	}
+	if got := rejected.Load(); got != 0 {
+		t.Fatalf("OnSnapshotRejected fired %d times, want 0", got)
 	}
 }
 

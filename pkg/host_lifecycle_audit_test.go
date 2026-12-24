@@ -19,6 +19,8 @@ import (
 	"context"
 	"errors"
 	"os"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -117,12 +119,31 @@ func TestAudit_LocalReadParkedBehindUpdateAcrossStopShard(t *testing.T) {
 		_, err := h.QueryLocalNode(ctx, 1, []byte("k"))
 		readErr <- err
 	}()
-	// Let the read pass its stopped check and park behind the Update.
-	time.Sleep(50 * time.Millisecond)
+	// The read has passed its stopped check and is parked behind the
+	// Update, waiting for the state machine's read guard.
+	if err := waitForGoroutineIn(contextCancelBound,
+		"(*StateMachine).rlockContext", "QueryLocalNode"); err != nil {
+		release()
+		t.Fatalf("the read never parked behind the held Update: %v", err)
+	}
 
+	// Loaded before StopShard starts: once it has run, the shard is gone
+	// from the host's map.
+	ns, err := h.loadNode(1)
+	if err != nil {
+		release()
+		t.Fatalf("loadNode: %v", err)
+	}
 	stopErr := make(chan error, 1)
 	go func() { stopErr <- h.StopShard(1) }()
-	time.Sleep(50 * time.Millisecond)
+	deadline := time.Now().Add(contextCancelBound)
+	for !ns.stopped.Load() {
+		if time.Now().After(deadline) {
+			release()
+			t.Fatalf("StopShard did not mark the shard stopped within %v", contextCancelBound)
+		}
+		time.Sleep(time.Millisecond)
+	}
 	release()
 
 	select {
@@ -140,6 +161,33 @@ func TestAudit_LocalReadParkedBehindUpdateAcrossStopShard(t *testing.T) {
 		}
 	case <-time.After(contextCancelBound):
 		t.Fatal("QueryLocalNode parked behind the Update never returned after StopShard")
+	}
+}
+
+// waitForGoroutineIn waits until some goroutine's stack holds every one of
+// frames.
+func waitForGoroutineIn(timeout time.Duration, frames ...string) error {
+	buf := make([]byte, 1<<20)
+	deadline := time.Now().Add(timeout)
+	for {
+		n := runtime.Stack(buf, true)
+		for _, g := range strings.Split(string(buf[:n]), "\n\n") {
+			found := true
+			for _, f := range frames {
+				if !strings.Contains(g, f) {
+					found = false
+					break
+				}
+			}
+			if found {
+				return nil
+			}
+		}
+		if time.Now().After(deadline) {
+			return errors.New("no goroutine in " + strings.Join(frames, ", ") +
+				" after " + timeout.String())
+		}
+		time.Sleep(time.Millisecond)
 	}
 }
 

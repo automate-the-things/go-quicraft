@@ -30,8 +30,9 @@ var (
 	// has been persisted for the requested node.
 	ErrNoSnapshot = errors.New("logdb: no saved snapshot")
 
-	// ErrNoBootstrap is returned by GetBootstrap when no bootstrap
-	// information has been saved for the requested node.
+	// ErrNoBootstrap reports that no bootstrap information has been saved
+	// for a node. GetBootstrap does not return it: it reports a missing
+	// record as (Bootstrap{}, false, nil).
 	ErrNoBootstrap = errors.New("logdb: no bootstrap info")
 
 	// ErrRelocateSnapshotPath is returned by RelocateNode when the snapshot
@@ -51,16 +52,17 @@ var (
 	// LogDB.RemoveNodeData), so no record is ever written for it again.
 	ErrReplicaRetired = errors.New("logdb: replica ID retired by RemoveNodeData")
 
-	// ErrCompacted is returned when a requested log entry has already
-	// been removed by compaction.
+	// ErrCompacted is returned by IterateEntries when a requested log entry
+	// is at or below the node's compaction floor (see RemoveEntriesTo),
+	// whether or not the store ever held it.
 	ErrCompacted = errors.New("logdb: entry compacted")
 
 	// ErrUnavailable is returned when requested log entries are beyond
 	// the available range (index exceeds last known entry).
 	ErrUnavailable = errors.New("logdb: entry unavailable")
 
-	// ErrSnapshotOutOfDate is returned when a snapshot is older than
-	// or equal to the currently recorded snapshot.
+	// ErrSnapshotOutOfDate is returned by SaveSnapshot when a snapshot is
+	// older than or equal to the currently recorded snapshot, or at index 0.
 	ErrSnapshotOutOfDate = errors.New("logdb: snapshot out of date")
 
 	// ErrLogGapDetected is returned when a hole in the stored log is
