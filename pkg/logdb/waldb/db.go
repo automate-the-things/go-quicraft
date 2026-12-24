@@ -677,7 +677,7 @@ type walShard struct {
 	replacedScratch []uint64
 
 	// unlinkUnsynced records that a garbage-collection pass unlinked a
-	// segment and the directory sync that makes the unlink durable has not
+	// segment, or tried to and got an error, and the directory sync that makes the unlink durable has not
 	// yet succeeded. The next pass syncs the directory while it is set, and no
 	// note in replaced is settled on an unlink that is not durable. It is set
 	// for the whole of a pass that may unlink (collectSegmentsLocked).
@@ -1161,9 +1161,9 @@ func (db *DB) openShards(dir string, o dbOptions) error {
 // garbage collection can take it, and every open drops them again until then.
 //
 // Every retired node is dropped first and each affected shard reclaimed once
-// afterwards: a reclaim scans the shard directory and fsyncs it, and doing it
-// per node would make an open after many interrupted removals cost one scan
-// and one fsync per retired replica.
+// afterwards: a reclaim scans the shard directory and, after an unlink, may
+// fsync it, and doing it per node would make an open after many interrupted
+// removals cost one scan, and up to one fsync, per retired replica.
 func (db *DB) purgeRetired() {
 	var affected [DefaultShardCount]bool
 	for _, key := range db.retired.keys() {
@@ -5720,15 +5720,19 @@ func (s *walShard) collectSegmentsLocked(comp *compactor, liveSegments map[uint6
 	// until the recompute has read the directory the floor may be too low.
 	// Both flags are set first so that they also hold when a call below ends
 	// abnormally: the next pass then syncs before it recomputes, and the
-	// clean-up of a failed open keeps the segment number. A pass that unlinked
-	// nothing leaves them as it found them. The count holds when the
-	// collection returns an error: it stops at the first file it cannot
-	// remove and reports the ones before it.
+	// clean-up of a failed open keeps the segment number.
+	//
+	// Only a pass that issued no removal puts them back: it deleted no file
+	// and did not stop at one. The collection stops at the first removal that
+	// reports an error and counts only the files before it, and that error
+	// does not prove that the file is still there, so the directory is synced
+	// after it too. A pass that could not list the directory removed nothing.
 	unsynced, owed := s.unlinkUnsynced, s.floorRecomputeOwed
 	s.unlinkUnsynced, s.floorRecomputeOwed = true, true
 	var deleted int
 	deleted, res.gcErr = comp.GarbageCollect(liveSegments, s.activeSegmentID, s.committedSegmentHWM)
-	if deleted == 0 {
+	var removal *CompactionDeleteError
+	if deleted == 0 && !errors.As(res.gcErr, &removal) {
 		s.unlinkUnsynced, s.floorRecomputeOwed = unsynced, owed
 	}
 
@@ -5739,9 +5743,10 @@ func (s *walShard) collectSegmentsLocked(comp *compactor, liveSegments map[uint6
 	// DEK once MinLiveEpoch reports the higher floor. A segment that a crash
 	// brings back after that stops replay with a fatal WALDecryptError.
 	//
-	// The sync runs only for an unlink of this pass or of an earlier one whose
-	// directory could not be opened. With neither there is nothing to make
-	// durable, and a failure would stop the store for nothing.
+	// The sync runs only for a removal of this pass, also one that reported an
+	// error, or for an unlink of an earlier pass that is not yet durable. With
+	// neither there is nothing to make durable, and a failure would stop the
+	// store for nothing.
 	//
 	// A flush that failed is fail-stop (syncDirAfterUnlink): a later flush that
 	// succeeds would be taken as proof that these unlinks are durable, and it

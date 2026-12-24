@@ -19,8 +19,9 @@
   segment, stops the store before anything is logged, so a log handler that
   blocks, panics or ends its goroutine cannot keep the store writable (#1202).
 - logdb/waldb: `RemoveNodeData`, and the purge of retired replicas at open,
-  flush the directory only when a segment was deleted; before, a failed flush
-  stopped the store although it had deleted nothing (#1202).
+  flush the directory only after a segment removal, also one that reported an
+  error; before, a failed flush stopped the store although nothing had been
+  removed (#1202).
 - logdb/waldb: when the epoch floor could not be recomputed after a deletion,
   the next compaction does it even if it deletes nothing; before, the floor of
   an idle shard stayed low and old encryption keys were kept (#1202).
