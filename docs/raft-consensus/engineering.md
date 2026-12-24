@@ -777,7 +777,8 @@ flight. `rm.next` advances optimistically on send.
 raft-level acknowledgment. `isPaused()` is unconditionally true for the whole
 phase. `becomeSnapshot` arms a backstop countdown of `snapshotTransferTicks`
 (60) so a peer cannot sit paused forever if the transfer's status report never
-arrives at all; a real status report overwrites that value rather than adding
+arrives. It also fires when a transfer is only slower than the bound; the
+running stream is not cancelled. A real status report overwrites that value rather than adding
 to it. The transfer outcome report (`SnapshotStatus`) does NOT un-pause the
 peer either; it re-arms the countdown. The peer exits to probe via the
 follower's `ReplicateResp` ack (`respondedTo` with `match >= snapshotIndex`) or
@@ -860,8 +861,11 @@ from their own term).
 Because the leader's own contribution is its DURABLE index, a commit can be
 blocked purely on local durability. That case is re-evaluated at the
 persistence edge: `Peer.Commit` calls `tryCommit()` again once `savedTo` has
-advanced and broadcasts if the commit index moved. This mirrors etcd's
-async-storage-writes design.
+advanced and broadcasts if the commit index moved. It does the same after a
+batch that contains a committed configuration change, even when nothing was
+saved: a removal can shrink the quorum, so entries that a majority of the new
+configuration already holds become committable at that moment. This mirrors
+etcd's async-storage-writes design.
 
 A follower advances its commit index through the same term check.
 `handleHeartbeat` calls `log.tryCommit(min(msg.Commit, lastIndex), r.term)`
@@ -1163,7 +1167,11 @@ quiesce:
 Countdown expiry falls back to probe, resuming the normal retry path including
 a fresh snapshot send. The first probe after leaving the Snapshot state arms
 its own wait of three election timeouts; if the follower does not answer it,
-`tickSnapshotWaits` sends the latest snapshot again. On the receiver, a re-sent snapshot that is already
+`tickSnapshotWaits` sends the latest snapshot again. The host runs at most one
+transfer per shard and replica. A request made while one runs opens no second
+stream: it is reported rejected, the peer waits one election timeout, and the
+first request after the running transfer ends starts a new one. The running
+transfer's own report carries an older sequence and is ignored. On the receiver, a re-sent snapshot that is already
 persisted is deduplicated: persistence is skipped, but the `InstallSnapshot`
 raft message is re-delivered from LogDB (`HandleSnapshot` dedup branch), so a
 follower whose original install delivery was dropped still advances and acks.
@@ -1842,8 +1850,10 @@ election until the next timeout.
    a batch with several config changes committed across separate leader rounds.
 5. `log.commitUpdate()` to advance `savedTo` and release the entries applied up
    to `update.LastApplied` from the inmem buffer.
-6. On a leader whose entries just became durable, re-run `tryCommit()` and
-   `broadcastAppend()` if the commit index moved (see Section 6).
+6. On a replica that is still leader, when entries just became durable or the
+   batch held a committed configuration change, re-run `tryCommit()` and
+   `broadcastAppend()` if the commit index moved (see Section 6). A leader
+   removed by that change has already stepped down in step 4.
 
 ### Atomic LeaderID
 
@@ -1937,11 +1947,17 @@ A rebuilt buffer has capacity for at least 512 entries (`entrySliceSize`).
   restore. An overlapping merge resets `savedTo` to `firstNewIndex - 1` so
   `entriesToSave()` re-emits the replaced tail.
 
-Resize management: `shrunk` and `wastedPrefix` track front-truncation.
-`resizeIfNeeded()` drops an empty buffer, and otherwise copies the live entries
-into a new array once the truncated prefix is at least 512 entries and at least
-twice the live count, so the copy cost stays amortized. The new array keeps
-`minEntrySliceFreeSize` (64) free slots.
+Resize management: `shrunk`, `wastedPrefix` and `wastedCmdBytes` track
+front-truncation. `resizeIfNeeded()` drops an empty buffer. Otherwise it copies
+the live entries into a new array when the commands of the truncated entries
+add up to at least 64 KiB and to at least the size of the live slots it copies,
+so after each apply the array holds fewer bytes of applied commands than the
+larger of the two, and applying N entries copies O(N) slots in all. The old
+slots are not cleared, because slices already handed out may still read them;
+the old array is freed with the last such slice. Apart from commands, the copy
+waits until the truncated prefix is at least 512 entries and at least twice the
+live count. The new array has at least 128 slots and keeps
+`minEntrySliceFreeSize` (64) free.
 
 ### Term resolution
 
@@ -2620,7 +2636,7 @@ When the LogDB record says `Epoch > 0`:
 
 **Epoch purge**: After garbage collection the pool takes the oldest epoch still referenced by any retained snapshot directory, by the recorded snapshot of any unloaded shard, or by the WAL, and calls `barrier.PurgeEpochsBefore(ctx, floor)` (under the snapshot pool's lifetime context, cancelled when the pool stops) to zero and remove the DEKs below it. It purges nothing while any of those epochs is unknown. This limits key material exposure in memory.
 
-**Leader snapshot streaming**: The worker that sends an `InstallSnapshot` routes it to `MessageSender.SendSnapshot()`, a chunked streaming transfer to follower. Receiver handles chunked reassembly on disk, saves to LogDB, triggers recovery. Prevents unbounded memory usage during snapshot transfer.
+**Leader snapshot streaming**: The worker that sends an `InstallSnapshot` routes it to `MessageSender.SendSnapshot()`, a chunked streaming transfer to follower. At most one runs per shard and replica (Section 7). Receiver handles chunked reassembly on disk, saves to LogDB, triggers recovery. Prevents unbounded memory usage during snapshot transfer.
 
 
 ### Concurrency and safety
@@ -2851,7 +2867,7 @@ Targets: `make test-raft`, `make test-engine`, `make test-queue`,
 
 | Layer | Covers |
 |---|---|
-| **Unit** (`pkg/internal/raft`) | role transitions, elections, replication, commit calculation, ReadIndex, quiescence, leader transfer, the remote state machine |
+| **Unit** (`pkg/internal/raft`) | role transitions, elections, replication, commit calculation, ReadIndex, quiescence, leader transfer, the remote state machine; the cluster simulator, which also checks that each replica applies entries without an index gap and that random schedules make progress |
 | **Unit** (`pkg/internal/engine`) | the three worker tiers, the ready map, panic recovery, ordered shutdown, the listener dispatcher |
 | **Unit** (`pkg/*_test.go`) | the host-level regression suites, among them `host_hardening_regression_test.go`, `host_pending_lifecycle_test.go`, `host_state_regression_test.go`, `host_api_regression_test.go` and the `messagehandler_*_test.go` files |
 | **Fuzz** (`make fuzz-raft`) | message handling against arbitrary inputs |
