@@ -598,7 +598,7 @@ While paused:
 | Area | Behaviour |
 |---|---|
 | Client calls | Proposals, sessions, membership changes, `ExecuteOnLeader`, `RequestLeaderTransfer`, `RequestSnapshot`, `RequestCompaction`, `ImportSnapshot` and every read (`ReadIndex`, `SyncRead`, `SyncReadBuf`, LeaseRead, `StaleRead`, `StaleReadBuf`, `FollowerRead`) return `ErrShardPaused`, which is `Temporary` |
-| Forwarded work | Proposals and reads forwarded by peers, like every inbound Raft message, are discarded. An `ExecuteOnLeader` request forwarded to a paused leader is refused before its handler runs, and the caller gets `ErrShardPaused` (`ErrBarrierSealed` from a leader whose barrier is sealed). A handler already running when the pause begins has its answer withheld, as a deposed leader's is: a caller on another replica retries on the next leader and gets its answer, and a caller on the paused replica itself, which has no other leader to turn to, waits until `ResumeShard` or the end of its `ctx` |
+| Forwarded work | Proposals and reads forwarded by peers, like every inbound Raft message, are discarded. An `ExecuteOnLeader` request forwarded to a paused leader is refused before its handler runs, and the caller gets `ErrShardPaused` (`ErrBarrierSealed` from a leader whose barrier is sealed). A handler already running when the pause begins has its answer withheld, as a deposed leader's is: a caller on another replica retries on the next leader and gets its answer. A caller on the paused replica itself gets the next leader's answer when this replica learned of that leader before the pause took hold; otherwise it waits until `ResumeShard` or the end of its `ctx` |
 | Raft | The replica neither campaigns, votes, replicates nor acknowledges |
 | Applies | Nothing applies, including committed entries already handed to the apply worker. They apply in log order after `ResumeShard` |
 | Snapshots | None is taken, sent, received, imported or recovered. A due snapshot or recovery runs after `ResumeShard`, and a refused recovery never counts toward the shard-failure limit |
@@ -1040,14 +1040,19 @@ Guarantees:
   asynchronously and which can still name a leader whose Raft has already
   stepped down. A new leader that is not yet ready holds the request until it
   is, within the request's deadline, and so does a leader whose Raft leads the
-  request's term while its own view is still at an earlier one.
+  request's term while its own view still trails it: at an earlier term, or at
+  that term naming no leader yet, as a transfer target that campaigns at once
+  publishes before it names itself. A view naming another leader in the term
+  is refused.
 - **A deposed leader's reply is rejected.** The executor checks the term again
   when the handler returns and withholds the answer, reply or handler failure,
   if it no longer leads, or if its shard was stopped, paused or its failure
   latch tripped meanwhile. A paused leader's frozen Raft still reports that it
   leads, so the pause alone marks it deposed: the pause hands leadership over,
   and a caller on another replica gets the next leader's answer. A caller on
-  the paused replica itself waits until `ResumeShard` or the end of its `ctx`.
+  the paused replica itself gets the next leader's answer when this replica
+  learned of that leader before the pause took hold; otherwise it waits until
+  `ResumeShard` or the end of its `ctx`.
   A replica whose
   shard is stopped or failed never starts a handler: neither clears the cached
   leadership view, so it refuses as one that does not lead, and a caller on
@@ -1086,11 +1091,13 @@ once.
 
 | Error | Meaning |
 |---|---|
-| `*LeaderUnavailableError` | `ctx`, or the five-minute bound of a `ctx` without a deadline, ended while waiting for a leader. `errors.Is` matches `ErrNoLeader` (none known) or `ErrLeadershipChanged` (leadership moving), and `ErrTimeout` or `ErrCanceled`. Temporary. |
+| `*LeaderUnavailableError` | `ctx`, or the five-minute bound of a `ctx` without a deadline, ended while waiting for a leader. `errors.Is` matches `ErrNoLeader` (none known) or `ErrLeadershipChanged` (leadership moving), and `ErrTimeout` or `ErrCanceled`. Temporary. The handler may have run under an earlier term. |
 | `ErrTimeout` / `ErrCanceled` | `ctx` had already ended when the call was made, or ended with an attempt still in flight to a leader the view still names. `ErrTimeout` also ends a call whose `ctx` has no deadline after five minutes. The handler may have run. |
 | `*LeaderHandlerError` | The handler ran and failed, panicked, ended its goroutine with `runtime.Goexit`, or returned a reply over the payload limit. Carries the leader, the term and the error text. |
-| `ErrLeaderHandlerNotRegistered` | The leader has no handler for the shard. |
+| `ErrLeaderHandlerNotRegistered` | The leader has no handler for the shard. This leader did not run the request; an attempt under an earlier term may have. |
 | `ErrBusy` | The leader is already executing 1024 remote requests. This leader ran nothing; an attempt under an earlier term may have run. |
+| `ErrShardPaused` | This replica's shard, or the leader's, is paused by `PauseShard`. That leader did not run the request; an attempt under an earlier term may have. `Temporary` |
+| `ErrBarrierSealed` | This replica's barrier, or the leader's, is sealed. That leader did not run the request; an attempt under an earlier term may have. |
 | `*EntryTooLargeError` | The request exceeds the shard's proposal payload limit. |
 | `ErrStopped` | The shard or the host stopped while the request waited. |
 | `ErrShardFailed` | This replica's failure latch tripped (an apply or persistence failure). Permanent until the shard is reloaded. |
@@ -1950,7 +1957,7 @@ Leader-executed requests (see [Leader-executed requests](#leader-executed-reques
 |---|---|
 | `ErrNoLeader` | cause inside a `*LeaderUnavailableError`: `ctx` ended while the shard had no known leader |
 | `ErrLeadershipChanged` | cause inside a `*LeaderUnavailableError`: `ctx` ended while leadership was moving and no leader of a later term answered |
-| `ErrLeaderHandlerNotRegistered` | the shard's leader has no `LeaderHandler` for the shard. Nothing ran |
+| `ErrLeaderHandlerNotRegistered` | the shard's leader has no `LeaderHandler` for the shard. That leader did not run the request; an attempt under an earlier term may have |
 
 Validation:
 

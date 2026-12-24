@@ -359,7 +359,9 @@ func (h *Host) UnregisterLeaderHandler(shardID uint64) {
 // leader without a handler as ErrLeaderHandlerNotRegistered, and a leader
 // already executing leaderExecMaxInflight remote requests as ErrBusy, and a
 // leader whose shard is paused or sealed as ErrShardPaused or
-// ErrBarrierSealed, refused before it ran, as this replica's own are. The
+// ErrBarrierSealed, as this replica's own are: the leader giving one of these
+// did not run the request, though an attempt under an earlier term may have.
+// The
 // request is held to the shard's proposal payload limit (EntryTooLargeError),
 // and so is the reply. ErrStopped means the shard or the host stopped while
 // the request waited, and ErrShardFailed that this replica's failure latch
@@ -700,12 +702,17 @@ func (h *Host) executeLeaderRequest(ctx context.Context, ns *nodeState, term uin
 	for {
 		changed := ns.leaderChanged()
 		paused := ns.paused.Load()
-		_, current, isLeader, ready := ns.leaderTermReady()
+		leaderID, current, isLeader, ready := ns.leaderTermReady()
 		// Raft may lead the request's term while the view, delivered
-		// asynchronously, is still at an earlier term: the view is waited
-		// for rather than refused, since the caller's view already names
-		// this replica in that term and no other replica can answer it.
-		lagging := current < term
+		// asynchronously, still trails it: at an earlier term, or at the
+		// request's term naming no leader yet, as a transfer target that
+		// campaigns at once publishes "no leader, new term" before "this
+		// replica, new term". Such a view is waited for rather than
+		// refused, since the caller's view already names this replica in
+		// that term and no other replica can answer it. A view naming
+		// another leader in the term is refused, and so is a replica whose
+		// Raft does not lead the term.
+		lagging := current < term || (current == term && leaderID == 0)
 		if h.leaderExecShardDown(ns) != nil || (!lagging && (!isLeader || current != term)) ||
 			!h.leaderExecRaftLeads(ns, term) {
 			deliver(leaderExecOutcome{status: leaderExecNotLeader})
