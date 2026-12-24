@@ -64,7 +64,7 @@ Zero-valued fields take the defaults below (`SetDefaults`).
 | `MaxDecompressedSize` | `uint32` | 16 MB | Snappy decompression ceiling; must equal the transport's frame size, any other value is rejected |
 | `SendBatchMaxSize` | `int` | 64 KB | initial capacity of pooled send buffers; it does not cap a batch |
 | `UDPRecvBufSize` / `UDPSendBufSize` | `int` | 7 MB each | socket buffers. Zero takes the default; a negative value skips the `setsockopt` and leaves the OS default. |
-| `Enable0RTT` | `bool` | false | QUIC 0-RTT. 0-RTT data is replayable, and the receive path refuses message frames and snapshots that arrive over it. |
+| `Enable0RTT` | `bool` | false | No effect: early data needs a resumed TLS session and members resume none. Still accepted, and still requires `MTLSConfig`; the receive path still refuses message frames and snapshots that arrive over 0-RTT. |
 | `DisableCompression` | `bool` | false | turn off Snappy for message frames (benchmarking) |
 | `TransportDisabled` | `bool` | false | set by `WithoutTransport()`; skips mTLS validation and does not build the transport |
 

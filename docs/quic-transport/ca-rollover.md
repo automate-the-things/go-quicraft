@@ -20,7 +20,8 @@ is step 2 on its own, using the current CA.
   reconnects. A reload never tears down a live connection. No TLS session
   is resumed between members (no session tickets, no client session cache), so
   every reconnect after a reload is a full handshake verified against the new
-  pool, and its leaf is checked for revocation.
+  pool; when `RevocationConfig` is set, its leaf is also checked for
+  revocation.
 - **All or nothing.** The new material is validated before anything changes.
   A refused reload returns `*MTLSReloadError` and leaves the old material in
   force.

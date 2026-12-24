@@ -254,29 +254,15 @@ type TransportConfig struct {
 	// SO_SNDBUF unset, so the socket keeps the OS default.
 	UDPSendBufSize int
 
-	// Enable0RTT enables QUIC 0-RTT reconnection for reduced latency on
-	// resumed connections.
+	// Enable0RTT has no effect. Early data needs a resumed TLS session, and
+	// no session is resumed between members (members keep no session cache
+	// and issue no session tickets), so no connection carries early data
+	// whatever the value. Every reconnect is a full handshake.
 	//
-	// It has no effect: early data needs a resumed TLS session, and no
-	// session is resumed between members (members keep no session cache and
-	// issue no session tickets), so no connection carries early data
-	// whatever the value.
-	//
-	// Disabled by default because 0-RTT data is
-	// inherently replayable per RFC 9001 Section 8: an attacker who
-	// captures a 0-RTT flight can replay it to the server.
-	//
-	// Security considerations:
-	//   - Requires MTLSConfig to be set (validated at startup). Without
-	//     mutual TLS, replayed packets could execute unauthenticated
-	//     operations.
-	//   - Raft's internal idempotency provides defense-in-depth against
-	//     replay of internal messages: duplicate message detection, term
-	//     checks, and log index checks cause replayed Raft RPCs to be
-	//     harmlessly discarded. Session deduplication further protects
-	//     client proposals.
-	//   - Enable only in trusted networks where the mTLS + Raft
-	//     idempotency combination provides acceptable replay resistance.
+	// The option is still accepted, and setting it still requires MTLSConfig
+	// (the transport refuses to start without it). The receive path still
+	// refuses any message frame or snapshot that arrives as early data.
+	// Default: false.
 	Enable0RTT bool
 
 	// DisableCompression disables Snappy compression on the transport
