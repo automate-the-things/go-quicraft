@@ -67,8 +67,11 @@ type sessionRetryCluster struct {
 	// rather than by role makes the retry path run whoever leads.
 	refuseAttempts int
 	// retries counts the attempts proposeOnLeader moved to the current
-	// leader after one was refused.
+	// leader after one was refused, injected or genuine.
 	retries int
+	// refused counts the attempts proposeOnLeader refused itself
+	// (refuseAttempts), apart from the genuine refusals in retries.
+	refused int
 }
 
 func newSessionRetryCluster(t *testing.T) *sessionRetryCluster {
@@ -250,6 +253,7 @@ func (c *sessionRetryCluster) proposeOnLeader(idx int, session *Session, cmd []b
 		var err error
 		if c.refuseAttempts > 0 {
 			c.refuseAttempts--
+			c.refused++
 			err = ErrNotLeader
 		} else {
 			r, err = tryProposeOnce(c.nodes[idx].host, session, cmd)
@@ -417,8 +421,15 @@ func TestSessionRetry_SetupFollowsLeaderMovedBeforeFirstProposal(t *testing.T) {
 	if c.refuseAttempts != 0 {
 		t.Fatalf("the refused attempt was never made: %d refusals left", c.refuseAttempts)
 	}
-	if c.retries == 0 {
-		t.Fatalf("series one on old leader %d was not retried: the retry never ran", old+1)
+	// A genuine refusal (the old leader answering ErrNotLeader) is also a
+	// retry, so retries alone cannot show the injected refusal ran: it is
+	// counted apart, and exactly one is required.
+	if c.refused != 1 {
+		t.Fatalf("injected refusals = %d, want exactly 1 (retries %d)", c.refused, c.retries)
+	}
+	if c.retries < c.refused {
+		t.Fatalf("series one on old leader %d was not retried: %d retries for %d refusals",
+			old+1, c.retries, c.refused)
 	}
 	more, at := c.proposeSeries(at, session, "two")
 	results = append(results, more...)
