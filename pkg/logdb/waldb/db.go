@@ -1202,9 +1202,14 @@ func (db *DB) validateBatchLocked(updates []logdb.Update) error {
 		u := &updates[i]
 		// A snapshot travels through SaveState as well as SaveSnapshot, and
 		// the protocol bound has to hold on both doors (see SaveSnapshot).
+		// Each refusal that concerns one shard names it (RefuseShard), so the
+		// engine fails that shard alone and saves the rest of the batch.
 		if u.Snapshot.Index > 0 {
 			if err := u.Snapshot.CheckBounds(); err != nil {
-				return err
+				return hardstate.RefuseShard(u.ShardID, err)
+			}
+			if !u.Snapshot.Compression.IsValid() {
+				return hardstate.RefuseShard(u.ShardID, ErrUnsupportedSnapshotCompression)
 			}
 		}
 		if err := db.checkHardStateLocked(updates, i); err != nil {
@@ -1220,12 +1225,12 @@ func (db *DB) validateBatchLocked(updates []logdb.Update) error {
 			continue
 		}
 		if first := u.Entries[0].Index; first <= floor {
-			return &logdb.EntriesBelowCompactionFloorError{
+			return hardstate.RefuseShard(u.ShardID, &logdb.EntriesBelowCompactionFloorError{
 				ShardID:     u.ShardID,
 				ReplicaID:   u.ReplicaID,
 				FirstIndex:  first,
 				CompactedTo: floor,
-			}
+			})
 		}
 	}
 	return nil
@@ -1275,13 +1280,14 @@ func priorBatchState(updates []logdb.Update, i int) (logdb.State, bool) {
 
 // refuseRetiredBatch applies refuseRetired to every Update of a batch, so a
 // batch naming a retired replica is refused whole, before anything is written.
+// The refusal names the retired replica's shard (hardstate.RefuseShard).
 func (db *DB) refuseRetiredBatch(updates []logdb.Update) error {
 	if db.retired.size.Load() == 0 {
 		return nil
 	}
 	for i := range updates {
 		if err := db.refuseRetired(nodeKey{ShardID: updates[i].ShardID, ReplicaID: updates[i].ReplicaID}); err != nil {
-			return err
+			return hardstate.RefuseShard(updates[i].ShardID, err)
 		}
 	}
 	return nil
@@ -2196,12 +2202,13 @@ const (
 	payloadTypeLogHold byte = 0x0f
 )
 
-// ErrUnsupportedSnapshotCompression is returned when a snapshot record
-// declares a compression algorithm this binary cannot decompress. Recovering
-// the artifact would hand the state machine bytes in an unknown encoding, so
-// replay fails instead.
-var ErrUnsupportedSnapshotCompression = errors.New(
-	"waldb: snapshot record declares an unsupported compression algorithm")
+// ErrUnsupportedSnapshotCompression is returned when a snapshot declares a
+// compression algorithm this binary cannot decompress. Recovering the
+// artifact would hand the state machine bytes in an unknown encoding, so
+// replay fails on such a record, and SaveSnapshot and SaveState refuse such a
+// snapshot before anything is written: a record replay refuses must never
+// become durable.
+var ErrUnsupportedSnapshotCompression = hardstate.ErrUnsupportedSnapshotCompression
 
 // ErrUnsupportedMembershipVersion is returned when a current-format
 // snapshot record carries a membership section whose version byte is not
@@ -2785,6 +2792,13 @@ func (s *walShard) replaySnapshot(data []byte, segID uint64) error {
 	pos += 8
 	membership.MaxWitnesses = binary.LittleEndian.Uint64(data[pos:])
 	pos += 8
+	// The writer emits the policy flag as 0 or 1 only; any other byte is a
+	// corrupt record, never read as either value.
+	if data[pos] > 1 {
+		slog.Error("waldb: snapshot record membership policy flag is not 0 or 1",
+			"segment_id", segID, "flag", data[pos])
+		return ErrTruncatedSnapshotRecord
+	}
 	membership.RequireFullReplicaMajority = data[pos] == 1
 	pos++
 
@@ -4611,6 +4625,11 @@ func (s *walShard) writeSnapshot(key nodeKey, shardID, replicaID uint64, ss logd
 	if err := checkMembershipSize(ss.Membership); err != nil {
 		return err
 	}
+	// Likewise the compression: replay refuses a record whose value is not
+	// valid (replaySnapshot).
+	if !ss.Compression.IsValid() {
+		return ErrUnsupportedSnapshotCompression
+	}
 	if err := s.ensureActiveSegment(); err != nil {
 		return err
 	}
@@ -5216,6 +5235,11 @@ func (db *DB) SaveSnapshot(shardID, replicaID uint64, snapshot logdb.Snapshot) e
 	// cannot rely on the callers having applied it.
 	if err := snapshot.CheckBounds(); err != nil {
 		return err
+	}
+	// A compression replay refuses is refused here, before the checkpoint
+	// below can create a segment (writeSnapshot checks it as well).
+	if !snapshot.Compression.IsValid() {
+		return ErrUnsupportedSnapshotCompression
 	}
 
 	shard.mu.Lock()

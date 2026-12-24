@@ -12,10 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package hardstate holds the rule the LogDB backends apply before they
-// replace a replica's hard state: a stored hard state never goes back. It is
-// internal to pkg/logdb so the rule and its error are not part of the public
-// API.
+// Package hardstate holds the rules the LogDB backends share for the updates
+// they refuse: a stored hard state never goes back, a refusal that concerns
+// one shard of a batch names that shard (RefuseShard), and a snapshot whose
+// compression no reader exists for is never stored. It is internal to
+// pkg/logdb so the rules and their errors are not part of the public API.
 package hardstate
 
 import (
@@ -75,6 +76,40 @@ func (e *RegressionError) Unwrap() error {
 func (e *RegressionError) RefusedShard() uint64 {
 	return e.ShardID
 }
+
+// ErrUnsupportedSnapshotCompression is the refusal of a snapshot whose
+// Compression is not a valid config.CompressionType. Both backends refuse
+// it on SaveSnapshot and SaveState, before anything is written, and waldb's
+// replay refuses such a record: a value no reader exists for must not become
+// durable. waldb exports it as its ErrUnsupportedSnapshotCompression.
+var ErrUnsupportedSnapshotCompression = errors.New(
+	"logdb: snapshot declares an unsupported compression algorithm")
+
+// RefuseShard returns err as the refusal of shardID's update: an error whose
+// RefusedShard method names shardID and whose Unwrap returns err, so errors.Is
+// and errors.As find what they find in err. The backends wrap in it every
+// batch refusal that concerns one shard and that no retry changes (entries at
+// or below the compaction floor, a retired replica, a snapshot out of bounds
+// or with an unsupported compression); the engine then fails that shard alone
+// and saves the rest of the batch. Its message is err's.
+func RefuseShard(shardID uint64, err error) error {
+	return &shardRefusal{shard: shardID, err: err}
+}
+
+// shardRefusal is the error RefuseShard returns.
+type shardRefusal struct {
+	shard uint64
+	err   error
+}
+
+// Error returns the wrapped error's message.
+func (e *shardRefusal) Error() string { return e.err.Error() }
+
+// Unwrap returns the wrapped error.
+func (e *shardRefusal) Unwrap() error { return e.err }
+
+// RefusedShard returns the shard whose update was refused.
+func (e *shardRefusal) RefusedShard() uint64 { return e.shard }
 
 // CheckSuccessor reports whether next may replace prev as a replica's hard
 // state. It refuses a lower term, and in the same term any change of a vote
