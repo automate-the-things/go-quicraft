@@ -9108,9 +9108,21 @@ func (h *Host) ExportSnapshot(ctx context.Context, shardID uint64, w io.Writer) 
 	// meta hash lives beside the artifact, so a snapshot.dat replaced
 	// together with its snapshot.meta passes the hash, and only the size in
 	// LogDB tells it from the file that was recorded. A record without a
-	// size (zero) claims nothing and is not checked.
-	if err := engine.VerifySnapshotFileSize(dataPath, logdbSnap.FileSize); err != nil {
-		return err
+	// size (zero) claims nothing and is not checked. The size is read from
+	// the handle already open, not the path, so the file measured is the
+	// file the export streams even if the path is replaced in between.
+	if logdbSnap.FileSize != 0 {
+		info, statErr := f.Stat()
+		if statErr != nil {
+			return fmt.Errorf("quicraft: stat snapshot %s: %w", dataPath, statErr)
+		}
+		if uint64(info.Size()) != logdbSnap.FileSize {
+			return &engine.SnapshotSizeMismatchError{
+				Path:     dataPath,
+				Recorded: logdbSnap.FileSize,
+				OnDisk:   uint64(info.Size()),
+			}
+		}
 	}
 
 	// Resolve the at-rest barrier for THIS shard. With WithShardBarriers the
