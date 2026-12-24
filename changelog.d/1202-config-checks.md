@@ -2,8 +2,10 @@
 
 - `TransportConfig.Validate` refuses a `MaxSnapshotReceiveMemory` above 0 but
   below the memory one largest snapshot chunk needs
-  (`proto.MaxSnapshotChunkDataLen` plus 64 KiB) (#1202). Such a budget refused
-  every large chunk. 0 still selects the default.
+  (`proto.MaxSnapshotChunkDataLen`, 8 MiB, plus 64 KiB) (#1202). Such a budget
+  cannot hold one chunk of the largest legal size; a host with a smaller value
+  must raise it even if its snapshots were small enough so far. 0 still selects
+  the default.
 - `HostConfig.Validate` refuses a `NumWorkers` above 4096 (#1202).
 
 ### Fixed
@@ -27,7 +29,8 @@
   and `MaxTotalInMemLogSize` still trigger snapshots. Manual-only snapshots need
   `SnapshotsDisabled` plus `SnapshotLogBytes = NoLimit` (#1202).
 - `OnConnectionFailed` fires for every dial that fails after the address was
-  resolved (#1202).
+  resolved, except for a target without a host such as `":5000"`, which is
+  refused after it resolves without the event (#1202).
 - CRL files are read and verified again at every `CheckInterval`; the content
   hash only decides whether `CRL reloaded` is logged (#1202).
 - `WithMemoryLogDB()` keeps only the Raft log and vote in memory; snapshots, the

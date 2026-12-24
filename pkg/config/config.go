@@ -483,7 +483,7 @@ type Config struct {
 	// MaxConcurrentSnapshotReceives, 512 MiB at the defaults. A shard can save
 	// a snapshot larger than that share, and the receiver then refuses it on
 	// every attempt, so a follower that needs it never catches up. Keep this
-	// limit at or below that share, or raise MaxSnapshotReceiveMemory on every
+	// limit below that share, or raise MaxSnapshotReceiveMemory on every
 	// host to at least this limit times n/ceil(n/2).
 	//
 	// Default: 4 GB.
