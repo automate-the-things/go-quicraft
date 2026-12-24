@@ -1237,8 +1237,9 @@ served (Raft thesis §6.4). It is the readiness most recently delivered to the
 listener, never ahead of it, and it never blocks. A `ReadIndex` issued on the
 replica while it reports ready is not refused with `ErrReadIndexNotReady` for
 that term; a later leader change can still make it fail in the ordinary ways.
-It returns `ErrClosed`, `ErrDraining`, `ErrShardNotFound`,
-`ErrInvalidOperation` on a witness, `ErrShardNotReady` before the shard is in the
+It refuses with `ErrClosed`, `ErrDraining`, `ErrShardNotFound`,
+`ErrInvalidOperation` on a witness and on a replica whose configured witness role
+disagrees with the membership, `ErrShardNotReady` before the shard is in the
 engine, and `ErrShardFailed` once the failure latch has tripped. It does not
 check for a paused shard or a sealed barrier, which `ReadIndex` refuses with
 `ErrShardPaused` and `ErrBarrierSealed`.

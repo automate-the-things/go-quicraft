@@ -275,7 +275,10 @@ verifier configured, such a connection's `Verify` starts after the sweep, so a
 caller that means to refuse the member changes what its hook answers first, then
 calls. `CloseMember` returns the number of connections it closed that were still
 open when it collected them, so a second call right after the first returns 0
-even while a closed connection is still being torn down.
+even while a closed connection is still being torn down. Calls that overlap count
+each connection once between them: a map entry taken under `connMu` belongs to one
+call, and an inbound entry, which stays until its owner removes it, is claimed in
+its `inboundConnState` by the call that counts it.
 
 ### Connection close codes
 
@@ -297,7 +300,7 @@ the code stays distinct per verdict because that is the protocol contract.
 | `0x8` | `QUICErrPeerRemoved` | A committed membership change removed this peer; sent on its inbound connections only |
 | `0x9` | `QUICErrDialIdentity` | The peer did not present the identity bound to the destination: a fresh dial that failed the pin, or a pooled connection whose peer is no longer bound at the address (`replaceUnboundPeer`) |
 | `0xA` | `QUICErrPeerProof` | The peer-verification exchange refused the peer: no proof, a proof the hook refused, a late frame, or a connection that used 0-RTT (see [Peer verification](#peer-verification)) |
-| `0xB` | `QUICErrMemberClosed` | `CloseMember` closed this member's connections; it stays a member and its next connection runs the handshake and peer proof again. The end that closes does not count a proof exchange it cut as a refusal; the remote end of a swept exchange can report a refusal of its own (a dial whose exchange ends that way) and then waits its 1 s `dialRefusalCooldown` before dialing again |
+| `0xB` | `QUICErrMemberClosed` | `CloseMember` closed this member's connections; it stays a member and its next connection runs the handshake and peer proof again. The end that closes does not count a proof exchange it cut as a refusal; nor does a remote dialer whose exchange it ends: that is a lost connection (`errPeerProofConnLost`), a failed dial that is not remembered, so its next send dials at once. The dialer still records a refusal, and waits its 1 s `dialRefusalCooldown`, if its own hook refused or failed, or if its stream reported the close and the connection's context did not follow within `peerProofLostGrace` (100 ms). Only `0xA` is a refusal by the peer |
 
 Stream-level codes: `QUICStreamErrReceiverGone` (`0x1`) means this receiver has
 abandoned the stream, `QUICStreamErrShutdown` (`0x2`) cancels a snapshot write
