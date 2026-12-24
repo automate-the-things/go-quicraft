@@ -593,11 +593,11 @@ worker where it can only be logged.
 | a removed replica | `*InvalidMemberError` |
 | unknown to this shard | `*ReplicaNotFoundError` |
 
-On a replica that is not the leader every target returns `*NotLeaderError`.
+On a replica that is not the leader every target returns `*NotLeaderError`; on a
+replica whose shard has failed, leader or not, `ErrShardFailed`.
 
 **Errors:** the table above, plus `ErrClosed`, `ErrShardNotFound`,
-`*NotLeaderError`, `ErrShardNotReady`, `ErrShardFailed` (on a leader whose shard has
-failed, whatever the target), `ErrSystemBusy`, `ErrShardPaused`, and `ErrCanceled` / `ErrTimeout` from `ctx`.
+`*NotLeaderError`, `ErrShardNotReady`, `ErrShardFailed`, `ErrSystemBusy`, `ErrShardPaused`, and `ErrCanceled` / `ErrTimeout` from `ctx`.
 
 ### Pause and resume
 
@@ -2316,7 +2316,7 @@ Each type below implements `error`; those with an `Err` field implement
 | `SnapshotSendError` | `ShardID`, `ReplicaID`, `Op`, `Err` | A snapshot send failed; `Op` names the step |
 | `SnapshotReceiveError` | `ShardID`, `ReplicaID`, `Op`, `Err` | A snapshot receive failed; `Op` names the step |
 | `SnapshotChunkError` | `ChunkID`, `ChunkCount`, `Reason` | Cause inside a `SnapshotReceiveError` with `Op` "validate": the delivered chunks are not one snapshot |
-| `SnapshotSizeMismatchError` | `Declared`, `Actual` | Cause inside a `SnapshotReceiveError` with `Op` "validate": the reassembled bytes do not add up to the declared `FileSize` |
+| `SnapshotSizeMismatchError` | `Declared`, `Actual` | Cause inside a `SnapshotReceiveError` with `Op` "validate": the reassembled bytes do not add up to the declared `FileSize`. Matches `ErrSnapshotSizeMismatch` |
 | `SnapshotFailedError` | `ShardID`, `ReplicaID`, `Recovery`, `Err` | A snapshot save or recovery failed. Matches `ErrSnapshotRecoveryFailed` when `Recovery` is true |
 | `SnapshotTooLargeError` | `ShardID`, `MaxSize` | Matches `ErrSnapshotTooLarge` |
 | `SnapshotArtifactError` | `Reason`, `Err` | An export artifact's header is malformed or its data fails the trailer check |
@@ -3207,7 +3207,7 @@ leaving the receiver unchanged: decoding a typo or an unknown state to
 | Constant | Name | Meaning |
 |---|---|---|
 | `ShardHealthy` | `healthy` | known leader, apply pipeline running. The zero value |
-| `ShardNoLeader` | `no-leader` | no leader known: an election is running, a partition, or a paused shard |
+| `ShardNoLeader` | `no-leader` | no leader known: an election is running, a partition, or a paused shard, or one held on a log write the sealed barrier refused |
 | `ShardLagging` | `lagging` | apply index well behind commit index |
 | `ShardUnloaded` | `unloaded` | the shard is being unloaded; seen only while `StopShard` or `Close` tears it down |
 | `ShardError` | `error` | fatal state machine or LogDB failure |

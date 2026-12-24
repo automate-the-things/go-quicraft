@@ -76,9 +76,11 @@ varies between runs).
    reads answered while the replica was down. Every fourth cycle instead
    waits until all three replicas have saved a snapshot and compacted their
    logs, SIGKILLs all three at once, keeps them down for the cycle's time,
-   restarts them, requires each to recover from a snapshot and the cluster
-   to acknowledge a new write within 60 s. The checker
-   then reads the ack log back from disk and, after that, reads each
+   restarts them and allows 60 s, counted from the first restart, for the
+   whole recovery: every replica must serve a linearizable read and report a
+   recovery from a snapshot, and the cluster must acknowledge a write called
+   after the restart. If any of these is missing, the run fails and the error
+   names it. The checker then reads the ack log back from disk and, after that, reads each
    replica's state through `GET /all`. That read is linearizable, so an
    answer that lacks an acknowledged write or holds another value for it
    is a stale read and fails at once; only an unavailable read (transport

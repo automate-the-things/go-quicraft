@@ -29,7 +29,8 @@ const (
 	ShardHealthy ShardHealth = iota
 
 	// ShardNoLeader indicates no leader is known for this shard,
-	// typically during election or network partition.
+	// typically during election or network partition. A paused replica, and
+	// one held on a log write the sealed barrier refused, report it too.
 	ShardNoLeader
 
 	// ShardLagging indicates the shard's apply index is significantly
