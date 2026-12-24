@@ -1220,7 +1220,8 @@ and rotation is between the other two from then on.
   behind a large Replicate. Lookup is double-checked: a read lock for an existing
   stream, a write lock with a re-check to open one. A peer that rejects a frame
   costs only that stream (`evictStream`); a write failure or dead connection
-  evicts every stream for the target (`evictStreamsForTarget`).
+  evicts the streams of that connection only (`evictStreamsOwnedBy`), so a
+  healthy replacement for the same address keeps its own.
 - **Send path.** `Send()` walks the messages once, deep-copies entries and
   snapshot references (breaking the alias with the step worker's reused
   buffers), resolves the target, and enqueues on that target's queues (data
