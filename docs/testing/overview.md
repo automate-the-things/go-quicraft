@@ -271,7 +271,7 @@ default; `REMOTE_USER` and `REMOTE_WORKDIR` are optional) and runs
 ```
 make remote-ci-integration REMOTE_HOST=build-host.example
 make remote-integration-test REMOTE_HOST=build-host.example
-make remote-test REMOTE_HOST=build-host.example REMOTE_WORKDIR='~/ci/qr-myfeature'
+make remote-test-raft REMOTE_HOST=build-host.example REMOTE_WORKDIR='~/ci/qr-myfeature'
 make remote-tools REMOTE_HOST=build-host.example   # one-time scanner install
 ```
 
