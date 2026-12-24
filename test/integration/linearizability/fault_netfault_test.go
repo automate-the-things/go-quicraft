@@ -1316,11 +1316,12 @@ func requireApplied(t *testing.T, c *testCluster, idx int, shardID uint64) uint6
 // holdCut keeps the installed cut between cut and rest in place at least hold
 // and until rest, which holds a quorum, has applied cutMargin entries past
 // everything applied anywhere when it was called; it then waits cutCatchUp and
-// fails if a node of cut has applied the entry rest had reached or a write
-// the quorum side acknowledged after the cut (ackPostCutWrite), cannot be
-// read (requireApplied, requireLocalValue), or the injector dropped nothing
+// fails if a node of cut has applied a write the quorum side acknowledged
+// after the cut (ackPostCutWrite) or the entry rest had reached, cannot be
+// read (requireLocalValue, requireApplied), or the injector dropped nothing
 // meanwhile. That attributes the drops to the cut: loss on the links alone
-// does not keep a replica cutMargin entries behind.
+// does not keep a replica cutMargin entries behind. Every node of cut must
+// run the data state machine: a witness has none to read the write from.
 func holdCut(t *testing.T, c *testCluster, shardID uint64, cut, rest []int, hold time.Duration) {
 	t.Helper()
 	requireCut(t, shardID, cut, rest)
@@ -1346,13 +1347,13 @@ func holdCut(t *testing.T, c *testCluster, shardID uint64, cut, rest []int, hold
 	})
 	sleepFor(max(cutCatchUp, hold-time.Since(start)))
 	for _, i := range cut {
+		if got := requireLocalValue(t, c, i, shardID, key); got == value {
+			t.Fatalf("node[%d] applied %s=%q, written and acknowledged after the cut went in: the cut held nothing back", i, key, value)
+		}
 		a := requireApplied(t, c, i, shardID)
 		if a >= reached {
 			t.Fatalf("node[%d] applied %d, at or past %d which was committed behind the cut (applied %d when it went in): the cut dropped nothing",
 				i, a, reached, base)
-		}
-		if got := requireLocalValue(t, c, i, shardID, key); got == value {
-			t.Fatalf("node[%d] applied %s=%q, written and acknowledged after the cut went in: the cut held nothing back", i, key, value)
 		}
 	}
 	if got := cutDrops(cut, rest); got == dropped {
