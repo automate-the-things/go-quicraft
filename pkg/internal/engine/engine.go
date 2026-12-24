@@ -376,10 +376,7 @@ func (e *Engine) Start() {
 		supervise.Supervise(&e.commitWg, cw.stopC,
 			func() { e.runCommitWorkerLoop(cw) },
 			func() {
-				supervise.RunResilient(func() {
-					for e.runCommitWorkerOnce(cw) {
-					}
-				})
+				supervise.RunResilient(func() { e.finishStoppedCommitWorker(cw) })
 			})
 	}
 
@@ -794,12 +791,26 @@ func settleWorkerExit(workerType string, workerID int, r any, settle func(cause 
 // panic. If the worker panics, the loop logs the panic with a full stack
 // trace, unblocks the nodes whose updates died with the panicking batch,
 // and restarts the worker after a brief delay. The loop exits cleanly when
-// the commit stop channel is closed.
+// the commit stop channel is closed; a stop that arrives while a panicked
+// worker is down still runs the shutdown drain (finishStoppedCommitWorker).
 func (e *Engine) runCommitWorkerLoop(cw *commitWorker) {
 	for e.runCommitWorkerOnce(cw) {
 		if !supervise.AwaitRestart(cw.stopC) {
+			e.finishStoppedCommitWorker(cw)
 			return
 		}
+	}
+}
+
+// finishStoppedCommitWorker runs a panicked commit worker's stop path until a
+// run ends normally: run sees stopC closed and drains commitC, persisting and
+// forwarding every queued update, then returns. A run that panics again drops
+// only the batch it held (its recovery unblocks those nodes), so the next run
+// drains what is left. Returning straight from runCommitWorkerLoop instead
+// left every update still queued in commitC unpersisted at shutdown, the drain
+// the engine's stop promises.
+func (e *Engine) finishStoppedCommitWorker(cw *commitWorker) {
+	for e.runCommitWorkerOnce(cw) {
 	}
 }
 
