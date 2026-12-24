@@ -278,12 +278,58 @@ func importTermRequireAnsweredTerm(t *testing.T, c *removeDataCluster, live []in
 	}
 }
 
+// importTermRaftState returns host i's Raft state once its replica reports one:
+// the first read of a started replica only asks for the state, which the
+// replica publishes at its next tick.
+func importTermRaftState(ctx context.Context, t *testing.T, c *removeDataCluster, i int) RaftStateDiag {
+	t.Helper()
+	for {
+		rs, err := c.hosts[i].DiagRaftState(removeDataShard)
+		if err == nil && rs.Term != 0 {
+			return rs
+		}
+		c.pollTick(ctx, fmt.Sprintf("the Raft state of host %d", i), err)
+	}
+}
+
+// importTermWaitCaughtUp waits until host i's replica has applied through the
+// highest commit index the hosts in others report when it is called.
+func importTermWaitCaughtUp(ctx context.Context, t *testing.T, c *removeDataCluster, i int, others []int) {
+	t.Helper()
+	var commit uint64
+	for _, j := range others {
+		info, err := c.hosts[j].ShardInfo(removeDataShard)
+		if err != nil {
+			t.Fatalf("ShardInfo[%d]: %v", j, err)
+		}
+		// The published commit index can be one tick old, so what the replica
+		// has already applied counts too.
+		commit = max(commit, importTermRaftState(ctx, t, c, j).Committed, info.LastApplied)
+	}
+	if commit == 0 {
+		t.Fatalf("hosts %v report no commit index: the catch-up check proves nothing", others)
+	}
+	for {
+		info, err := c.hosts[i].ShardInfo(removeDataShard)
+		if err == nil {
+			if info.LastApplied >= commit {
+				return
+			}
+			err = fmt.Errorf("applied index %d", info.LastApplied)
+		}
+		c.pollTick(ctx, fmt.Sprintf("host %d to apply through index %d", i, commit), err)
+	}
+}
+
 // TestImportSnapshot_ImportedReplicasKeepAnsweredWrites restores one exported
 // snapshot as the runbook does: on one host, as the only member. It answers
 // writes alone, the other two hosts are added back one at a time, and the
 // restored replica then stops. Every answered write must survive on the
 // replicas that were added: an import stores the term of its snapshot, so the
 // entries written after the restore carry a higher term than the snapshot.
+// The restored replica then starts again from its own store and catches up,
+// and the leader of the other two stops, so the restarted replica is needed
+// for the quorum. Every answered write must still be there.
 func TestImportSnapshot_ImportedReplicasKeepAnsweredWrites(t *testing.T) {
 	artifact, snapTerm := exportHighTermSnapshot(t, removeDataShard)
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
@@ -300,6 +346,20 @@ func TestImportSnapshot_ImportedReplicasKeepAnsweredWrites(t *testing.T) {
 
 	importTermRequireAnswered(ctx, t, c, []int{1, 2}, keys, snapTerm)
 	importTermRequireAnsweredTerm(t, c, []int{1, 2}, snapTerm)
+
+	if err := c.hosts[0].StartShard(map[uint64]string{1: c.addrs[0]}, false, kv.NewMemoryCreateFunc(),
+		importTermShardConfig(c, 1, 0)); err != nil {
+		t.Fatalf("StartShard(restart, 1): %v", err)
+	}
+	importTermWaitCaughtUp(ctx, t, c, 0, []int{1, 2})
+	stopped := 1
+	if c.leaderCtx(ctx, []int{0, 1, 2}) == 2 {
+		stopped = 2
+	}
+	importTermStop(t, c, stopped)
+	live := []int{0, 3 - stopped}
+	importTermRequireAnswered(ctx, t, c, live, keys, snapTerm)
+	importTermRequireAnsweredTerm(t, c, live, snapTerm)
 }
 
 // TestImportSnapshot_InstallSnapshotFollowerKeepsAnsweredWrites restores one
