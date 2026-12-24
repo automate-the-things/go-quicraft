@@ -128,6 +128,18 @@ explicitly when a gap is intended:
 make perf-generate PERF_PROFILE=<profile> PERF_SYSTEMS="quicraft dragonboat openraft"
 ```
 
+Reading a results file, and generating from one, also refuses a suite with a
+scenario that recorded zero operations or that is missing from the set its
+system runs, and names each such scenario. The documented exceptions below
+(OpenRaft has no single-node election rows) are not counted as missing.
+
+Latency percentiles cover successful operations only. A failed operation is
+counted, not sampled: its time stays in Ops/sec, and a non-zero count appears
+in the cell as `, N failed`. A results file without the count was written
+before failures were recorded and renders as before. Every Go harness fails a
+benchmark whose failures pass the shared floor (`benchutil.RequireFloor`: more
+than 20% of a sample of at least 100, or no successful operation at all).
+
 ## Where the analysis lives
 
 - [`profiles/r640/analysis.md`](profiles/r640/analysis.md): the R640 baseline.
@@ -246,7 +258,11 @@ hidden:
 | OpenRaft | The benchmark WAL is write-only: it syncs every write with `fdatasync` but is never read back. | Same sync cost; not a recoverable log. |
 | Dragonboat | Requires no TLS minimum; it negotiates TLS 1.3, which `TestTransportNegotiatesTLS13` checks. | None in practice. |
 | Dragonboat | An election reuses one of 16 shard IDs (Tan keeps a 64 MiB file per shard, and unload is asynchronous); each ID is primed once outside the timer. | Every timed election restarts an existing group, as QuicRaft's does. |
+| etcd-io/raft | A timed election bootstraps a new group. | QuicRaft and Dragonboat restart an existing group instead; the etcd election rows do not time the same path. |
 | etcd-io/raft | The library leaves transport, storage and the event loop to the user. The harness follows etcd's own pattern: one `fsync` per Ready, and the leader sends while it persists. | Measures etcd/raft used the way etcd uses it. |
+
+`bench-02` was measured before the current fairness rules; its numbers do not
+follow every row of the tables above.
 
 Sync calls differ by design: QuicRaft and OpenRaft use `fdatasync`, Dragonboat
 (Tan) and the etcd harness use `fsync`.

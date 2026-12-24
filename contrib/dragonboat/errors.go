@@ -259,6 +259,10 @@ var errorMappings = []errorMapping{
 	// most common cause") and, unlike ErrNotLeader, satisfies IsTempError
 	// in a migrated retry loop.
 	{quicraft.ErrNotLeader, ErrShardNotReady},
+	// A leadership transfer in flight refuses the request before it enters
+	// the log. The transfer ends on its own and the identical request then
+	// succeeds, so it maps to the retryable ErrShardNotReady (IsTempError).
+	{quicraft.ErrTransferInProgress, ErrShardNotReady},
 	{quicraft.ErrStaleConfigChange, ErrStaleConfigChange},
 	{quicraft.ErrSnapshotNotFound, ErrSnapshotNotFound},
 	{quicraft.ErrSnapshotInProgress, ErrSnapshotInProgress},
