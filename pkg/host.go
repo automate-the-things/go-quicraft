@@ -8507,7 +8507,8 @@ func (h *Host) ShardReadReady(shardID uint64) (leaderID, term uint64, ready bool
 // follower, it returns *InvalidMemberError. A removed replica, an observer
 // and a witness are each rejected with *InvalidMemberError, and a replica
 // this shard has never seen with *ReplicaNotFoundError. Naming the current
-// leader is an idempotent no-op success.
+// leader is an idempotent no-op success. On a leader whose shard has failed
+// it returns ErrShardFailed, whatever the target.
 //
 // This is otherwise fire-and-forget: once the target validates, the method
 // returns immediately and the transfer completes asynchronously via the raft
@@ -8537,6 +8538,11 @@ func (h *Host) RequestLeaderTransfer(ctx context.Context, shardID, targetReplica
 	engNode := h.engine.GetNode(shardID)
 	if engNode == nil || engNode.Peer() == nil {
 		return ErrShardNotReady
+	}
+	// A failed shard steps nothing again: its inbox is closed, so the
+	// delivery below would be refused and read as a retryable ErrSystemBusy.
+	if engNode.IsFailed() {
+		return ErrShardFailed
 	}
 
 	// Pre-validate the transfer target. The raft layer validates too, but
@@ -8594,6 +8600,10 @@ func (h *Host) RequestLeaderTransfer(ctx context.Context, shardID, targetReplica
 		Hint: targetReplicaID,
 	}
 	if !engNode.DeliverLocal(msg) {
+		// The shard may have failed since the check above.
+		if engNode.IsFailed() {
+			return ErrShardFailed
+		}
 		return ErrSystemBusy
 	}
 	h.engine.NotifyWork(shardID)
