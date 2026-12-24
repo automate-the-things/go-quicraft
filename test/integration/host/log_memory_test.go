@@ -17,11 +17,13 @@
 package host_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -363,6 +365,59 @@ func (s *snapshotControlSM) counts() (calls, saved int) {
 // singleSM is a CreateFunc that always returns machine.
 func singleSM(machine *snapshotControlSM) sm.CreateFunc {
 	return func(_, _ uint64) interface{} { return machine }
+}
+
+// lmRecorderSM wraps kvStateMachine and records the value number of every
+// write to lmKey it is handed, in order. numbers is read and changed under mu.
+type lmRecorderSM struct {
+	*kvStateMachine
+
+	mu      sync.Mutex
+	numbers []int
+}
+
+// Update records the entries and applies them as kvStateMachine does. It
+// records first, so a write counted in LastApplied is already recorded.
+func (s *lmRecorderSM) Update(ctx context.Context, entries []sm.Entry, results []sm.Result) error {
+	prefix := encodeKVPut(lmKey, "v")
+	s.mu.Lock()
+	for _, e := range entries {
+		rest, ok := bytes.CutPrefix(e.Cmd, prefix)
+		if !ok {
+			continue
+		}
+		digits, _, _ := bytes.Cut(rest, []byte(":"))
+		n, err := strconv.Atoi(string(digits))
+		if err != nil {
+			n = -1
+		}
+		s.numbers = append(s.numbers, n)
+	}
+	s.mu.Unlock()
+	return s.kvStateMachine.Update(ctx, entries, results)
+}
+
+// checkWrites returns an error unless every number from 0 to want-1 was
+// recorded, in order of first occurrence, and no other. A repeat is allowed:
+// a write whose answer was lost is sent again.
+func (s *lmRecorderSM) checkWrites(want int) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	next := 0
+	for pos, n := range s.numbers {
+		switch {
+		case n < 0 || n >= want:
+			return fmt.Errorf("applied write %d holds value number %d, outside 0 to %d", pos, n, want-1)
+		case n > next:
+			return fmt.Errorf("value %d is missing: value %d was applied before it", next, n)
+		case n == next:
+			next++
+		}
+	}
+	if next != want {
+		return fmt.Errorf("value %d is missing: %d writes applied, want values 0 to %d", next, len(s.numbers), want-1)
+	}
+	return nil
 }
 
 // lmWriteAvoiding writes cmd through the shard's leader under lmGuard. A
@@ -893,8 +948,8 @@ func TestLogMemory_RestartAboveLimitRefusesUntilSnapshot(t *testing.T) {
 }
 
 // TestLogMemory_FullFollowerStillReplicates fills a follower that cannot free
-// its log and checks that it still takes every replicated entry and can lead,
-// while refusing proposals of its own.
+// its log and checks that it still applies every replicated write, in order
+// and without a snapshot, and can lead, while refusing proposals of its own.
 func TestLogMemory_FullFollowerStillReplicates(t *testing.T) {
 	const (
 		shardID = 1
@@ -906,15 +961,20 @@ func TestLogMemory_FullFollowerStillReplicates(t *testing.T) {
 	specs[full].hostLimit = limit
 	c, nodes := newLogMemoryCluster(t, specs)
 	trackers := make([]*smTracker, len(nodes))
+	recorder := &lmRecorderSM{kvStateMachine: newKVStateMachine()}
 	for i := range nodes {
 		create, tr := kvCreateFunc()
-		trackers[i] = tr
 		cfg := testShardConfig(shardID, uint64(i+1))
 		if i == full {
+			create = func(_, _ uint64) interface{} { return recorder }
+			tr = &smTracker{machines: map[smKey]*kvStateMachine{
+				{shardID, uint64(i + 1)}: recorder.kvStateMachine,
+			}}
 			// Neither snapshot trigger runs for this replica, so nothing
 			// frees its log.
 			cfg.SnapshotLogBytes = config.NoLimit
 		}
+		trackers[i] = tr
 		lmStartShard(t, c, i, create, cfg)
 	}
 	c.trackers = trackers
@@ -954,6 +1014,12 @@ func TestLogMemory_FullFollowerStillReplicates(t *testing.T) {
 			return fmt.Sprintf("replicated entries never arrived: follower applied through %d of %d (LogMemory %d)\n%s",
 				machine.LastApplied(), leaderApplied, lmLogMemory(c, full, shardID), shardStateDump(c, shardID))
 		})
+	if err := recorder.checkWrites(2 * writes); err != nil {
+		t.Fatalf("full follower node[%d] did not apply every write in order: %v", full, err)
+	}
+	if n := machine.Recoveries(); n != 0 {
+		t.Fatalf("full follower node[%d] recovered from a snapshot %d times, want 0: a snapshot skips entries", full, n)
+	}
 	t.Logf("full follower holds %d log bytes against a %d byte limit and applied through %d",
 		lmLogMemory(c, full, shardID), uint64(limit), machine.LastApplied())
 
