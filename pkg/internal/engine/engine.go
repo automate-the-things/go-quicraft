@@ -340,9 +340,9 @@ func (e *Engine) Start() {
 
 	// Start commit workers with restart-on-panic. If a commit worker
 	// panics, all shards assigned to it would stall permanently without
-	// restart logic. The restart loop clears commitPending on all nodes
-	// owned by this worker to unblock them, then restarts after a brief
-	// delay to avoid tight panic loops.
+	// restart logic. The restart loop clears commitPending on the nodes of the
+	// batch the panic cut short, then restarts after a brief delay to avoid
+	// tight panic loops.
 	for _, cw := range e.commitWorkers {
 		// A worker that exited abnormally once the engine is stopping still
 		// owes its shutdown drain: persisting and forwarding what is queued
@@ -517,8 +517,8 @@ func releaseGlobalRateLimitLocked(node *Node) {
 
 // DeliverMessage routes a WIRE-RECEIVED Raft message to the target shard's
 // node inbox for processing by the step worker. Returns true if the
-// message was delivered, false if the shard is not loaded or the
-// inbox is full.
+// message was delivered, false if the shard is not loaded, its node has
+// failed, or the inbox is full.
 //
 // This is the transport's entry point and the message is stamped
 // OriginRemote (see Node.Deliver). Locally injected control messages must

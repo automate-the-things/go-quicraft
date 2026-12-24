@@ -60,8 +60,8 @@ durably ends the hold and does nothing for a replica that has none.
 
 The doc comments on the declaration (`pkg/logdb/logdb.go`) carry the
 per-method contract; [engineering.md](engineering.md) restates what an
-implementer must get right. Four contracts are repeated here because getting
-them wrong corrupts data silently instead of failing a test.
+implementer must get right. The contracts below are repeated here because
+getting most of them wrong corrupts data silently instead of failing a test.
 
 **No aliasing, in either direction.**
 
@@ -107,8 +107,9 @@ differs between waldb and memdb.
 with `errors.Is`.
 
 **Retirement.** `RemoveNodeData` removes a node's data and retires its
-`(shardID, replicaID)` for good. `NodeRemoved` reports that from then on, across
-restarts, and every writer refuses the node with `ErrReplicaRetired`. A removed
+`(shardID, replicaID)` for good. `NodeRemoved` reports that from then on (across
+restarts in `waldb`), and every call that would store something for the node
+fails with `ErrReplicaRetired`. A removed
 replica must rejoin under a new replica ID: its term and vote went with its
 data, so reusing the ID could let it vote twice in one term.
 
@@ -132,6 +133,7 @@ snapshot silently.
 | `ErrLogGapDetected` | the stored range does not begin exactly at `low`, an interior index is missing, or the stored count disagrees with the first..last span. A log hole is never served as a short result. |
 | `ErrEntriesBelowCompactionFloor` (`*EntriesBelowCompactionFloorError`) | an `Update` whose first entry is at or below the floor. The whole batch is refused and nothing is stored: those indexes are already deleted, so writing them would replace the live suffix above the floor with entries nothing can serve. |
 | `ErrReplicaRetired` | a write names a node `RemoveNodeData` removed |
+| `ErrInvalidLogHold` | `SaveLogHold` with a zero `Index` or an unknown `Cause`; `waldb` also fails `Open` with it when a stored hold is not valid |
 | no exported sentinel; the text starts `logdb: hard state goes back` | an `Update` whose hard state has a lower term than the stored one, or another vote in the same term. The whole batch is refused and nothing is stored: a replica that forgets its term or vote can vote twice. |
 
 `ErrCompacted` and `ErrUnavailable` are also the Raft log's own errors for a
@@ -196,6 +198,29 @@ is dropped.
 adapter the Raft peer uses.
 
 ```go
+func (lr *LogReader) IndexRange() (first, last uint64) // no entries when first > last, or (0, 0)
+func (lr *LogReader) GetRange(low, high, maxSize uint64) ([]proto.Entry, error)
+func (lr *LogReader) GetRangeCopy(low, high, maxSize uint64) ([]proto.Entry, error)
+func (lr *LogReader) Term(index uint64) (uint64, error)
+func (lr *LogReader) SetRange(firstIndex, length uint64) error
+func (lr *LogReader) SetState(state proto.State)
+func (lr *LogReader) Append(entries []proto.Entry) error
+func (lr *LogReader) PersistBootstrap(entries []proto.Entry, state proto.State) error
+func (lr *LogReader) NodeState() (proto.State, proto.Membership)
+func (lr *LogReader) SetMembership(m proto.Membership)
+func (lr *LogReader) CreateSnapshot(ss proto.Snapshot) error
+func (lr *LogReader) ApplySnapshot(ss proto.Snapshot) error
+func (lr *LogReader) Snapshot() proto.Snapshot
+func (lr *LogReader) RefreshSnapshotFileSize(index, fileSize uint64) error
+func (lr *LogReader) Compact(index uint64) error
+func (lr *LogReader) CompactTo(index uint64) (bool, error)
+```
+
+`GetRange` returns a reused buffer and is for the step worker only; any other
+goroutine uses `GetRangeCopy`, which returns entries the caller owns. `CompactTo`
+is `Compact` that also reports whether the start of the log moved.
+
+```go
 const EntryOverheadBytes = 84
 ```
 
@@ -212,10 +237,10 @@ func Open(dir string, opts ...Option) (*DB, error)
 | Option | Effect | Default |
 |---|---|---|
 | `WithBlockSize(n)` | block size: a power of two, at least 16 bytes | 32 KiB. Immutable for the life of the directory; `Open` refuses a changed value (`ErrWALGeometryMismatch`). |
-| `WithMaxFileSize(n)` | segment rotation threshold, at most 4 GiB − 1 (`ErrInvalidMaxFileSize` above) and at least two blocks (`ErrSegmentTooSmallForEntry` below) | 64 MiB. Safe to change on a populated directory: recovery never reads it, so it only moves future rotations. |
+| `WithMaxFileSize(n)` | segment rotation threshold, at most 4 GiB − 1 (`ErrInvalidMaxFileSize` above, or at 0 or less) and at least two blocks (`ErrSegmentTooSmallForEntry` below) | 64 MiB. Safe to change on a populated directory: recovery never reads it, so it only moves future rotations. |
 | `WithNoSync(true)` | skip every fsync and every directory sync | off. Tests and container benchmarks only. Nothing in such a segment is ever acknowledged, so recovery is always free to truncate it. |
 | `WithBarrier(b WALBarrier)` | at-rest encryption | none. The barrier must be initialized and unsealed before `Open`; a sealed one fails with `ErrBarrierContextUnresolved`. |
-| `WithMetrics(m LogDBMetrics)` | write, fsync and compaction latency, bytes written | nil, which skips collection |
+| `WithMetrics(m LogDBMetrics)` | `SaveState` write latency, fsync latency (not the sync at a segment rotation), compaction latency, and record bytes written (after encryption, without block framing) | nil, which skips collection |
 | `WithFS(fs FS)` | filesystem abstraction | `DefaultFS()`. The fault-injection seam. An `FS` that also implements `DirLocker` (as `DefaultFS()` does) is used to lock the directory; one that does not opens unlocked, so a wrapper around the real filesystem should forward `LockDir`. |
 | `WithDiskMonitorOpts(maxBytes, ...DiskMonitorOption)` | disk-usage ceiling | none |
 
@@ -230,8 +255,17 @@ compared with the used bytes of the whole filesystem (`statfs` total minus
 available; a stub reporting zero on non-Linux).
 `WithCheckEvery(0)` logs a WARN and uses the default. `DiskUsageFunc` is
 `func(dir string) (usedBytes uint64, err error)`.
-At or past the full threshold `SaveState` returns `ErrDiskFull`. A
-`DiskMonitor` can also be built on its own with `NewDiskMonitor`.
+`WithOnWarning` is not called when a sample goes from below the warning
+threshold straight to the full one.
+At or past the full threshold `SaveState` returns `ErrDiskFull`. When usage
+cannot be read, the write is allowed. `SaveSnapshot`, bootstrap and compaction
+writes are not checked. A
+`DiskMonitor` can also be built on its own with `NewDiskMonitor`. Its
+`MaybeCheck() error` counts a write and samples when one is due (every call
+while the monitor is full), `ForceCheck() error` samples at once, and
+`WriteCount() uint64` returns the count. `Full() bool` reports whether the
+latest sample was at or above the full threshold. `DiskSample.Seq` orders the
+samples of monitors that share a clock.
 
 A directory has one writer. `Open` takes a non-blocking exclusive lock on
 `dir/LOCK` (flock on unix, `LockFileEx` on Windows) before it replays a
@@ -244,8 +278,9 @@ kernel releases it when the process dies. The lock file is never removed.
 `Options` is a declarative mirror of these (`WALDir`, `BlockSize`,
 `MaxFileSize`, `NoSync`) with `DefaultOptions`, `SetDefaults` and `Validate`;
 `Open` does not take it. A record is bounded by segment geometry, an entry's
-`Cmd` by 8 MiB, and the batch Raft hands to `SaveState` by
-`config.Config.MaxApplyEntrySize`.
+`Cmd` by 8 MiB (`ErrCmdTooLarge`), each membership map by 10,000 entries and
+`Bootstrap.DataDir` by 4096 bytes (`ErrMembershipTooLarge`), and the batch Raft
+hands to `SaveState` by `config.Config.MaxApplyEntrySize`.
 
 Besides the `LogDB` methods, `*DB` has `CompactedTo`, `MinLiveEpoch`,
 `MinLiveEpochForBarrier`, `AtRestProtection`, `LogMemory`, `TotalLogMemory`,
@@ -284,7 +319,9 @@ was written with. Every field of `RepairTarget` comes from the
 an offset that is not the clean-prefix end (`ErrRepairOffsetMismatch`,
 `*RepairOffsetMismatchError`), and a shard index out of range
 (`ErrRepairShardOutOfRange`). A repair discards data, which is why recovery
-never runs one on its own. A repair that fails after it has started deleting
+never runs one on its own. Recovery itself truncates only an interrupted write,
+which was never acknowledged; it never discards acknowledged data.
+A repair that fails after it has started deleting
 segments still returns, beside the error, a `RepairResult` whose
 `SegmentsDeleted` lists the segments already removed.
 
@@ -307,6 +344,12 @@ Either barrier may be nil for a plaintext side. `opts` apply to both sides, so
 pass the options the node normally opens its WAL with. This is the supported
 path for a sealing-strategy change; changing it in place across a restart is
 not.
+
+Snapshot data files are not in the WAL. `snapFn` must re-encrypt each node's
+file and return its new epoch; when either barrier is set and a node has a
+snapshot, a nil `snapFn` fails with `ErrSnapshotReencryptRequired`. Run it with
+the node stopped. The source is opened normally, so recovery may truncate an
+interrupted write in it. After a failed run, start again with a new directory.
 
 `Reencrypt` carries over the snapshot file length recorded in the source. When
 re-encryption can change that length, plaintext to sealed or back included, use
@@ -395,6 +438,13 @@ Typed errors: `*SegmentCorruptionError`, `*RecoveryError`, `*DBOpenError`,
 `*CompactionReadDirError`, `*ReencryptError`, `*WALFormatVersionError`,
 `*WALGeometryMismatchError`, `*RepairOffsetMismatchError`,
 `*WriteBootstrapBatchModeError`.
+
+Fields that help to find the cause: `SegmentReadError.Offset` is the file offset
+of the failed read; `WALWriteError.WriteErr`, `TruncateErr` and `SwitchErr` are
+the failed write and the two steps of its recovery; `BatchWriteError.WriteErr`
+is the failed write and `DiscardErrors` holds the rollback failures, one per
+shard; `WALFormatVersionError.Supported` is the version this build reads; `RepairOffsetMismatchError.Requested` is the
+offset the caller gave.
 
 `IsCleanRefusal(err, cause error) bool` reports whether `err` is a write refused
 because of `cause` with nothing left behind: the error wraps `cause` and carries

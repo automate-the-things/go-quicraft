@@ -18,10 +18,7 @@ make test-clusterproof CLUSTERPROOF_ARGS='-clusterproof.cycles=50 -clusterproof.
 You need Go and a C compiler (the race detector uses cgo); no container and no
 network beyond loopback. The target runs
 `go test -race -count=1 -v -tags=integration -timeout=600s ./test/clusterproof/...`.
-`CLUSTERPROOF_TIMEOUT` sets the timeout, and a long `-clusterproof.cycles` run
-needs a longer one. The default run (10 cycles) takes about a minute. The
-consensus nightly (`.github/workflows/consensus-nightly.yml`) runs 50 cycles
-with a timeout of 1500s, on a seed derived from the run.
+A long `-clusterproof.cycles` run must fit in those 600 s.
 
 | Flag | Default | Meaning |
 |---|---|---|
@@ -98,8 +95,10 @@ skip only on a docs-only pull request, or when no changed file selects the
 job. A failed run uploads the harness log, with its seed and reproduce line, as
 the `clusterproof-log` artifact.
 
-`release.yml` does not run the harness. `make integration-test-clusterproof-ci`
-runs the `test/buildgates` tests that pin this wiring, then the harness.
+`release.yml` runs the harness too: its process-crash gate runs
+`make test-clusterproof` on the release tag.
+`make integration-test-clusterproof-ci` runs the `test/buildgates` tests that
+pin this wiring, then the harness.
 
 ## Negative check
 

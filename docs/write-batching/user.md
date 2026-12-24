@@ -68,9 +68,12 @@ func (s *MySM) Update(ctx context.Context, entries []sm.Entry, results []sm.Resu
 `ExampleDecodeBatch` in [`pkg/batch/example_test.go`](../../pkg/batch/example_test.go)
 runs this decode and checks its output.
 
-- `DecodeBatch` returns `nil, nil` for an empty entry, so if a shard carries
-  both batched and unbatched entries you need your own discriminator, such as a
-  leading type byte or a shard reserved for batched writes.
+- An unbatched entry is not a batch, and `DecodeBatch` may fail on it or misread
+  it. If a shard carries both kinds, `Update` must tell them apart. The
+  aggregator adds no marker of its own: wrap the `Proposer` to prepend a type
+  byte to each batch (and set `MaxBatchBytes` one byte below the entry limit),
+  or reserve a shard for batched writes. `DecodeBatch` returns `nil, nil` for
+  empty input.
 - Decoded commands point into `e.Cmd`. Copy any you keep past `Update` when
   `ZeroCopyEntryCmd` is on.
 - Keep `Update` all-or-nothing across the whole batch, as for any entry.
@@ -93,8 +96,8 @@ set `MaxBatchBytes` no higher than the smaller of the two; otherwise the host
 rejects a full batch whole with `*quicraft.EntryTooLargeError`.
 
 If most flushes are timer flushes (the `quicraft_batch_flush_reason_total`
-metric with `reason="time"`), batches are not filling: every write is paying
-the full interval. Lower `MaxBatchSize` or `FlushInterval`.
+metric with `reason="time"`), batches are not filling: each write waits for the
+next timer tick, up to the full interval. Lower `MaxBatchSize` or `FlushInterval`.
 
 `QueueSize` (default 10000) is the back-pressure point. `Submit` returns
 `*QueueFullError` immediately when one shard has `QueueSize` commands without a

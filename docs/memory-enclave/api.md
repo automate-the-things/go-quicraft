@@ -22,7 +22,7 @@ feature exists to prevent.
 
 ## Go API
 
-Import: `github.com/jeremyhahn/go-enclave` (go-quicraft requires v0.13.6-alpha).
+Import: `github.com/jeremyhahn/go-enclave` (go-quicraft requires v0.13.17-alpha).
 
 All of the surface belongs to go-enclave. go-quicraft declares no
 protected-memory type, alias or wrapper, and re-exports nothing: consumers
@@ -104,9 +104,9 @@ go-quicraft uses this shape for the result of
 reconstructed secret. `Sealed.Open` freezes its own result, so
 `Barrier.RootKeyProtected` needs no `Freeze` of its own. Do not freeze an
 enclave whose bytes go to `NewSealed` or `NewMemory` next: both take ownership
-of the slice and wipe it. `NewSealed` refuses a read-only slice with
-`ErrSealSourceReadOnly`; `NewMemory` writes to the frozen pages, which faults
-the process.
+of the slice and wipe it. Both refuse a read-only slice and leave it as it was,
+so you still own it: `NewSealed` with `ErrSealSourceReadOnly`, `NewMemory` with
+`ErrSourceReadOnly`.
 
 ### Hold a key encrypted at rest in process memory
 
