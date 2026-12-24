@@ -111,7 +111,6 @@ func TestByteSnapshot_UnverifiableRecordedArtifactRemovesNothing(t *testing.T) {
 	}
 }
 
-
 // TestByteSnapshot_EmptyPathRecordNeedsResolvedArtifact: a byte-triggered
 // retry that compacts against a record with no Filepath verifies the artifact
 // recovery would resolve for it, the snapshot-<index> directory, unless the
@@ -187,7 +186,6 @@ func removeArtifactDir(t *testing.T, dir string) {
 		t.Fatalf("remove artifact: %v", err)
 	}
 }
-
 
 // unboundedReadLogDB records every read of more than one entry that passes
 // a byte limit of 0, which the stores take as no limit.

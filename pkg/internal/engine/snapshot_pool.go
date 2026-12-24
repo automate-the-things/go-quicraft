@@ -2717,7 +2717,6 @@ func (p *snapshotPool) chooseRecoverySnapshot(req snapshotRequest) (logdb.Snapsh
 	return logdbSnap, dir, logdbSnap.Index, nil
 }
 
-
 // recordedSnapshotDir resolves the directory of a recorded snapshot's
 // artifact, the one rule recovery (chooseRecoverySnapshot) and a compaction
 // against the record (recordedArtifactDir) share: the recorded Filepath, or,
