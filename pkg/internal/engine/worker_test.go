@@ -2018,12 +2018,24 @@ func TestApplyWorker_Metrics_ApplyLatency(t *testing.T) {
 	}
 }
 
+// slowSaveLogDB is the test LogDB with a SaveState that takes at least delay
+// before it saves: a slow disk, whose save time the commit latency must hold.
+type slowSaveLogDB struct {
+	*testLogDB
+	delay time.Duration
+}
+
+func (d *slowSaveLogDB) SaveState(updates []logdb.Update) error {
+	time.Sleep(d.delay) // the save's duration is the measured quantity, not a wait for a result
+	return d.testLogDB.SaveState(updates)
+}
+
 // TestCommitAndApplyLatency_ReportDurations checks the values the commit and
 // apply latency metrics carry, not only that they are observed. The commit
 // latency spans from the step worker producing the update (commitTimes) to
-// SaveState completing; the test dates the update commitDelay in the past by
-// waiting that long before processBatch, so the value must be at least
-// commitDelay and less than the test's whole run time. The apply latency is
+// SaveState completing; the test's SaveState takes at least commitDelay
+// (slowSaveLogDB), so the value must be at least commitDelay, which a latency
+// taken before the save is not, and less than the test's whole run time. The apply latency is
 // the time the state machine's Apply took; a state machine that sleeps
 // applyDelay must report at least applyDelay. A zero or a wrong unit fails.
 func TestCommitAndApplyLatency_ReportDurations(t *testing.T) {
@@ -2035,7 +2047,7 @@ func TestCommitAndApplyLatency_ReportDurations(t *testing.T) {
 	metrics := newTestRaftMetrics()
 
 	t.Run("commit", func(t *testing.T) {
-		ldb := newTestLogDB()
+		ldb := &slowSaveLogDB{testLogDB: newTestLogDB(), delay: commitDelay}
 		commitC := make(chan *commitItem, 16)
 		applyC := make(chan *applyItem, 16)
 		applyPool := &sync.Pool{New: func() interface{} { return &applyItem{} }}
@@ -2065,13 +2077,13 @@ func TestCommitAndApplyLatency_ReportDurations(t *testing.T) {
 			t.Fatalf("GetUpdate failed: %v", err)
 		}
 
-		// The update was produced at createdAt; processBatch runs at least
-		// commitDelay later, so persist-to-commit time is at least that.
+		// The update was produced at createdAt, and its SaveState takes at
+		// least commitDelay: the latency runs to the end of the save, so it
+		// is at least that. A latency taken before the save is shorter.
 		createdAt := time.Now()
 		cw.batch = append(cw.batch[:0], update)
 		cw.batchNodes = []*Node{node}
 		cw.commitTimes[1] = createdAt
-		time.Sleep(commitDelay) // the delay is the measured quantity, not a wait for a result
 		cw.processBatch()
 		runTime := time.Since(testStart)
 
