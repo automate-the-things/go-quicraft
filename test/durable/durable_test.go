@@ -74,6 +74,7 @@ type holdFS struct {
 	index   atomic.Uint64 // log index of the held entry, once seen
 	fsynced atomic.Int64  // gated Syncs that were released and returned nil
 	saved   atomic.Bool   // a SaveState carrying the held entry returned nil after a gated fsync
+	stored  atomic.Bool   // a SaveState carrying the held entry returned nil, fsynced or not
 }
 
 func newHoldFS() *holdFS { return &holdFS{FS: waldb.DefaultFS()} }
@@ -159,6 +160,11 @@ func (d *holdDB) SaveState(updates []logdb.Update) error {
 	// stored before SaveState returns, so before the replica can ack.
 	if err == nil && d.fs.fsynced.Load() > before {
 		d.fs.saved.Store(true)
+	}
+	// stored records that this SaveState returned nil at all, whether or not
+	// a gated fsync ran: a replica that skipped the Sync could ack from it.
+	if err == nil {
+		d.fs.stored.Store(true)
 	}
 	return err
 }
@@ -510,7 +516,7 @@ func TestWALDurableWriteAcknowledgedAfterLeaderFsync(t *testing.T) {
 		t.Fatalf("write acknowledged before the leader's fsync of entry %d completed", index)
 	}
 	for i, f := range followers {
-		if f.fs.saved.Load() {
+		if f.fs.stored.Load() {
 			t.Fatalf("follower %d saved entry %d while held: the acknowledgement may have waited for it", i, index)
 		}
 	}

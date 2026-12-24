@@ -14,13 +14,6 @@ import (
 	"time"
 )
 
-// TestReleaseUsesOneCheckedCommit pins that make release and make
-// release-candidate publish on top of the one main commit release-preflight
-// recorded (#1465). The fixture's gate scripts succeed, and while one of them
-// runs, main moves (locally and on the release remote, so the remote check
-// alone cannot see it) or the record disappears. Each case must stop the
-// release before VERSION is written, before any commit or tag. The control
-// case changes nothing and must publish, so a refusal means something.
 // commitGateScripts commits gate scripts that succeed, after running disk
 // (in the disk format gate) and selector (in the upgrade gate's selector) as
 // extra script text with $checkout set to the fixture, adds heading to
@@ -42,6 +35,13 @@ func (f *releaseFixture) commitGateScripts(heading, disk, selector string) {
 	f.pushMain()
 }
 
+// TestReleaseUsesOneCheckedCommit pins that make release and make
+// release-candidate publish on top of the one main commit release-preflight
+// recorded (#1465). The fixture's gate scripts succeed, and while one of them
+// runs, main moves (locally and on the release remote, so the remote check
+// alone cannot see it) or the record disappears. Each case must stop the
+// release before VERSION is written, before any commit or tag. The control
+// case changes nothing and must publish, so a refusal means something.
 func TestReleaseUsesOneCheckedCommit(t *testing.T) {
 	const maintainer = "release@example.invalid"
 	key, pub := newSigningKey(t)
