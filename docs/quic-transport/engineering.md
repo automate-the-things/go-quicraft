@@ -1136,12 +1136,15 @@ close that:
 | `minSnapshotReceiveBytesPerSec` | 1024 | Average throughput required past the grace period; far below any real link, it only evicts a peer trickling bytes to hold a slot |
 | `maxConsecutiveZeroLengthFrames` | 8 | A legitimate sender emits none, so a run of them is a peer burning the declared `ChunkCount` |
 
-Only a stream over the per-connection snapshot limit (`recv.go`) is dropped
-before its header is read without being reported or counted. Every other
-transfer the receiver refuses or discards, including one whose header could
-not be read (counted under shard 0), increments `IncSnapshotsRejected` exactly
-once and submits `OnSnapshotRejected` exactly once (delivered on the host's
-listener dispatcher, installed with `SetListenerDispatcher`). When the
+Two drops come before the snapshot header is read and neither increments
+`IncSnapshotsRejected` nor fires `OnSnapshotRejected`: a stream over the
+per-connection snapshot limit (`recv.go`), which is logged at a sampled rate,
+and a stream that arrives while its connection has ended or the transport is
+stopping. Every other transfer that does not complete, including one whose
+header could not be read (counted under shard 0), increments
+`IncSnapshotsRejected` exactly once and submits `OnSnapshotRejected` exactly
+once (delivered on the host's listener dispatcher, installed with
+`SetListenerDispatcher`). When the
 listener queue is full that notification is dropped, logged and counted in
 `ListenerNotificationsDropped`; the rejection counter still counts the
 transfer. A refusal routes through `rejectStream` or `rejectSnapshot`, which
