@@ -22,8 +22,10 @@ import (
 	"crypto/rand"
 	"fmt"
 	"maps"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	quicraft "github.com/jeremyhahn/go-quicraft/pkg"
 )
@@ -61,11 +63,47 @@ func newMemberCloseCluster(t *testing.T) (*testCluster, []*smTracker, []*sharedK
 	})
 	proposeAndWait(t, cluster, trackers, 1, "mc-setup", "ready")
 	waitForReplication(t, cluster, trackers, 1, "mc-setup", "ready", defaultTimeout)
-	ids := cluster.ids
-	waitForCondition(t, defaultTimeout, "hosts 0 and 1 to verify each other on both connections", func() bool {
-		return verifiers[0].verifiesOf(ids[1]) >= 2 && verifiers[1].verifiesOf(ids[0]) >= 2
-	})
+	settleVerifyCounts(t, cluster, trackers, verifiers)
 	return cluster, trackers, verifiers, refusals
+}
+
+// verifyCounts returns, for every ordered pair of hosts, how many times the
+// first host's hook verified the second.
+func verifyCounts(cluster *testCluster, verifiers []*sharedKeyVerifier) [3][3]int {
+	var counts [3][3]int
+	for i := range 3 {
+		for j := range 3 {
+			if i != j {
+				counts[i][j] = verifiers[i].verifiesOf(cluster.ids[j])
+			}
+		}
+	}
+	return counts
+}
+
+// settleVerifyCounts waits until the Verify counts of all three pairs stay
+// the same across several commits that every host, hosts 1 and 2 included,
+// has applied. First contact between two hosts can cost more than one Verify
+// per direction (a dial race), so a fixed count is not a settled one.
+func settleVerifyCounts(t *testing.T, cluster *testCluster, trackers []*smTracker, verifiers []*sharedKeyVerifier) {
+	t.Helper()
+	const stableRounds = 3
+	deadline := time.Now().Add(defaultTimeout)
+	last, stable := verifyCounts(cluster, verifiers), 0
+	for round := 0; stable < stableRounds; round++ {
+		if time.Now().After(deadline) {
+			t.Fatalf("Verify counts did not settle within %v: %v", defaultTimeout, last)
+		}
+		key, value := fmt.Sprintf("mc-settle-%d", round), "settled"
+		proposeAndWait(t, cluster, trackers, 1, key, value)
+		waitForReplication(t, cluster, trackers, 1, key, value, defaultTimeout)
+		now := verifyCounts(cluster, verifiers)
+		if now == last {
+			stable++
+		} else {
+			last, stable = now, 0
+		}
+	}
 }
 
 // closeCutOff makes hosts 0 and 1 close their connections with the host
@@ -75,7 +113,13 @@ func newMemberCloseCluster(t *testing.T) (*testCluster, []*smTracker, []*sharedK
 func closeCutOff(t *testing.T, cluster *testCluster) {
 	t.Helper()
 	for _, i := range []int{0, 1} {
-		n, err := cluster.hosts[i].CloseMemberConnections(cluster.ids[cutOff])
+		identity := cluster.ids[cutOff]
+		if i == 0 {
+			// Host 0 passes the hex digits in upper case: the call must
+			// lower them before the lookup.
+			identity = "spki:" + strings.ToUpper(strings.TrimPrefix(identity, "spki:"))
+		}
+		n, err := cluster.hosts[i].CloseMemberConnections(identity)
 		if err != nil {
 			t.Fatalf("host %d CloseMemberConnections: %v", i, err)
 		}
@@ -113,7 +157,9 @@ func TestCloseMemberConnections_OthersStayConnected(t *testing.T) {
 	if got := verifiers[1].verifiesOf(ids[0]); got != between10 {
 		t.Fatalf("host 1 verified host 0 %d times, %d before the call: a connection between them was closed", got, between10)
 	}
-	for i, r := range refusals {
+	// The cut-off host may report a refusal of its own: an exchange the call
+	// ended on its side can end as one.
+	for i, r := range refusals[:cutOff] {
 		if n := r.Load(); n != 0 {
 			t.Fatalf("host %d refused %d peers, want 0", i, n)
 		}
