@@ -54,7 +54,8 @@ var (
 
 	// ErrCompacted is returned by IterateEntries when a requested log entry
 	// is at or below the node's compaction floor (see RemoveEntriesTo),
-	// whether or not the store ever held it.
+	// whether or not the store ever held it. LogReader returns it too, from
+	// GetRange, Term and Compact, for an index it has compacted away.
 	ErrCompacted = errors.New("logdb: entry compacted")
 
 	// ErrUnavailable is returned when requested log entries are beyond
@@ -63,6 +64,9 @@ var (
 
 	// ErrSnapshotOutOfDate is returned by SaveSnapshot when a snapshot is
 	// older than or equal to the currently recorded snapshot, or at index 0.
+	// LogReader returns it too, from CreateSnapshot and ApplySnapshot for a
+	// snapshot at or below its marker or recorded snapshot, and from
+	// RefreshSnapshotFileSize for an index that is not the recorded one.
 	ErrSnapshotOutOfDate = errors.New("logdb: snapshot out of date")
 
 	// ErrLogGapDetected is returned when a hole in the stored log is

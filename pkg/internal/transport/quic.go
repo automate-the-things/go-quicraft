@@ -227,6 +227,17 @@ type QUICTransport struct {
 	// rather than leave them to the grace timer. Guarded by connMu.
 	draining map[*quic.Conn]string
 
+	// pending holds the outbound connections dialAndPool has dialed and
+	// pinned but not yet pooled: each is added once its handshake and the
+	// identity pin pass, before the peer proof exchange starts, so
+	// CloseMember sees a dial that is still being verified. The value is the
+	// node identity the connection presented. dialAndPool pools a connection
+	// only if its entry is still here, in the same critical section that
+	// removes it; an entry CloseMember took out is a connection it has
+	// closed, and the dial fails. Every other exit of dialAndPool removes the
+	// entry. Guarded by connMu.
+	pending map[*quic.Conn]string
+
 	dialGroup singleflight.Group
 
 	// dialReports orders the connection events of consecutive dials to one
@@ -386,9 +397,10 @@ type QUICTransport struct {
 	// prune must not be able to enter.
 	enqueueOfferHook func(addr string)
 
-	// frameWriteHook, when set (tests only), runs in sendFrame on the worker
-	// that writes a frame, after its stream is resolved and right before the
-	// frame is written: a test blocks it to hold a write in progress.
+	// frameWriteHook, when set (tests only), runs in sendFrame and
+	// sendHeartbeatBatch on the worker that writes a frame, after its stream
+	// is resolved and right before the frame is written: a test blocks it to
+	// hold a write in progress, or changes the pool under it.
 	frameWriteHook func()
 
 	// revocationChecker performs CRL/OCSP certificate revocation checking.
@@ -676,6 +688,7 @@ func NewQUICTransport(
 		connPeer:        make(map[*quic.Conn]string),
 		connEpoch:       make(map[string]uint64),
 		draining:        make(map[*quic.Conn]string),
+		pending:         make(map[*quic.Conn]string),
 		bootEpoch:       newBootEpoch(),
 		peerEpoch:       make(map[string]*peerIncarnation),
 		sendQueues:      make(map[string]*sendQueue),
@@ -2531,8 +2544,7 @@ func (t *QUICTransport) sendFrame(target, want string, msgs []proto.Message, pay
 	err = stream.SetWriteDeadline(time.Now().Add(sendWriteDeadline))
 	if err != nil {
 		t.putBuf(bufPtr)
-		t.removeAndCloseConnection(target, "write deadline failure")
-		t.evictStreamsForTarget(target)
+		t.dropFailedStreamConn(target, streamKey{target: target, idx: t.streamIndexFor(shardID, isHeartbeat)}, stream, "write deadline failure")
 		t.incBatchDropped(msgs, dropReasonWriteFailed)
 		return
 	}
@@ -2557,12 +2569,13 @@ func (t *QUICTransport) sendFrame(target, want string, msgs []proto.Message, pay
 			return
 		}
 		// Stream write failed — likely a dead connection. Close and evict
-		// the connection and all its streams so the next send attempt dials
-		// fresh. Without this, other cached streams on the same dead
-		// connection would each hang for the full write deadline before
-		// failing, compounding latency on every message type.
-		t.removeAndCloseConnection(target, "stream write failure")
-		t.evictStreamsForTarget(target)
+		// the connection the stream was on, and all its streams, so the next
+		// send attempt dials fresh. Without this, other cached streams on the
+		// same dead connection would each hang for the full write deadline
+		// before failing, compounding latency on every message type. Only
+		// that connection goes: one that already replaced it for this
+		// address is healthy and stays pooled (see dropFailedStreamConn).
+		t.dropFailedStreamConn(target, streamKey{target: target, idx: t.streamIndexFor(shardID, isHeartbeat)}, stream, "stream write failure")
 		// Debug level: a dead peer fails every in-flight batch until eviction
 		// completes; Raft retransmits the dropped messages.
 		if debugOn {

@@ -86,8 +86,11 @@ it alone exceeds `maxSize`. A non-empty slice passed in whose `size` has already
 used the budget gets nothing appended, and no error.
 
 **Writes.** A store that writes to disk returns from `SaveState` and
-`SaveSnapshot` only once the write is durable, and a crash may lose an
-`Update`'s state while keeping its entries, never the reverse. `Update.Entries`
+`SaveSnapshot` only once the write is durable. Of an `Update`'s entries and
+state, a crash may lose the state while keeping the entries, never the reverse.
+A crash may also keep an `Update`'s state and lose its snapshot; recovery then
+lowers the commit index to what the log and any surviving snapshot hold.
+`Update.Entries`
 is ascending and without gaps, and a node's log starts at index 1. An `Update`
 whose first entry is already stored overwrites: every stored entry from that
 index on goes, higher ones included. A store may refuse an entry or a

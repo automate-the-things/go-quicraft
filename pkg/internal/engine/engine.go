@@ -540,8 +540,8 @@ func releaseGlobalRateLimitLocked(node *Node) {
 
 // DeliverMessage routes a WIRE-RECEIVED Raft message to the target shard's
 // node inbox for processing by the step worker. Returns true if the
-// message was delivered, false if the shard is not loaded or the
-// inbox is full.
+// message was delivered, false if the shard is not loaded, its node has
+// failed, or the inbox is full.
 //
 // This is the transport's entry point and the message is stamped
 // OriginRemote (see Node.Deliver). Locally injected control messages must
@@ -982,6 +982,29 @@ func (e *Engine) RequestSnapshot(shardID, replicaID uint64, node *Node, opt Snap
 // it to the state machine via Snapshotter.RecoverFromSnapshot.
 func (e *Engine) RequestSnapshotRecovery(shardID, replicaID uint64, node *Node) error {
 	return e.snapshots.requestRecovery(shardID, replicaID, node)
+}
+
+// DeferSnapshotRecovery leaves the recovery of the snapshot node's Raft log
+// adopted to the step worker, for a receive that could not queue it because a
+// running save holds the node's snapshotting slot. Raft has acknowledged the
+// install, so the leader does not send the snapshot again: without this the
+// replica would hold every entry above it, and apply nothing, until a restart.
+//
+// It arms node's recovery re-drive through recoveryRedrive.deferred, which
+// counts no attempt, and wakes the step worker; the worker queues the
+// recovery once the slot is free. It reports false, and arms nothing, when
+// node has stopped or holds no adopted snapshot ahead of its state machine.
+// Safe from any goroutine.
+func (e *Engine) DeferSnapshotRecovery(node *Node) bool {
+	if node == nil || node.IsStopped() {
+		return false
+	}
+	if _, holding := adoptedSnapshotIndex(node); !holding {
+		return false
+	}
+	node.redrive.deferred(time.Now())
+	e.workSignal.Notify(node.shardID)
+	return true
 }
 
 // FailShard trips node's shard-failure latch for a fault detected outside the

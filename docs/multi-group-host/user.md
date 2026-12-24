@@ -749,10 +749,9 @@ snapshot, a destination directory that already exists, and an artifact with a
 damaged or missing trailer. It refuses a host that holds the shard's data for
 more than one replica (`ErrInvalidOperation`): remove the stale replica's data
 with `RemoveData` first. Artifacts exported by older builds have no trailer;
-export them again. A replica that holds an import made with an earlier build
-and not yet started is not started again: remove it from the membership and add
-it as a new replica with a new replica ID
-([Replace a replica whose storage is lost](#replace-a-replica-whose-storage-is-lost)).
+export them again. A replica that holds an import made with an earlier build, started or not,
+is started at the snapshot's term with its vote cleared, and the start logs
+one warning naming the old and new term.
 When the shard has lost its majority, follow the [quorum-loss
 runbook](engineering.md#runbook-recovering-a-shard-that-has-lost-quorum). An
 import also refuses a snapshot whose term is at or above `proto.MaxTerm - 2^20`,

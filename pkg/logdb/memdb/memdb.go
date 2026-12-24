@@ -772,6 +772,14 @@ func (m *MemDB) RemoveEntriesTo(shardID uint64, replicaID uint64, index uint64) 
 		return err
 	}
 	defer m.removalMu.RUnlock()
+	// A floor of 0 is no floor: it changes nothing, so it creates no node,
+	// which ListNodeInfo would then list. A retired node is still refused.
+	if index == 0 {
+		if m.retired(shardID, replicaID) {
+			return logdb.ErrReplicaRetired
+		}
+		return nil
+	}
 	// A node this store has not seen is created, and the floor recorded for
 	// it, exactly as waldb records its compaction marker for any node it has
 	// not retired: a later write at or below the floor is refused by both.
