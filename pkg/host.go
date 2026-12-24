@@ -1943,12 +1943,17 @@ type nodeState struct {
 	nodesMu sync.RWMutex
 	// lifecycleMu orders StartShard's metrics/registry registration with
 	// teardownShard's removal of the same. It is held across embedder code
-	// (MetricsCollector.RegisterShard), so it must never be nodesMu: a
-	// collector that calls back into ShardInfo takes nodesMu.RLock.
+	// (MetricsCollector.RegisterShard and UnregisterShard), so it must never
+	// be nodesMu: a collector that calls back into ShardInfo takes
+	// nodesMu.RLock.
 	lifecycleMu sync.Mutex
-	requestPool *sync.Pool
-	stopped     atomic.Bool
-	rsm         *rsm.StateMachine // for local reads (Lookup)
+	// metricsRegistered records that the collector's RegisterShard was called
+	// for this incarnation and UnregisterShard was not yet. Guarded by
+	// lifecycleMu.
+	metricsRegistered bool
+	requestPool       *sync.Pool
+	stopped           atomic.Bool
+	rsm               *rsm.StateMachine // for local reads (Lookup)
 
 	// peer is the shard's raft peer, set before the nodeState is published
 	// and never changed. The role checks read it (see Host.roleMismatch):
@@ -5939,13 +5944,14 @@ func (h *Host) StartShard(members map[uint64]string, join bool, create sm.Create
 	// the node is successfully published into the engine, including a failed
 	// Open. The factory and Open acquire persistent resources (e.g. a Pebble
 	// file lock for an on-disk SM), and leaking them bricks subsequent retries
-	// on the same DataDir with "lock held by current process". Once published
-	// (smPublished=true, set after LoadNode), the node's lifecycle — including
-	// rsm.Close — is owned by StopShard/Close. The error path between
-	// nodeState publication and LoadNode (a failed SaveBootstrap) claims
-	// ns.stopped first: it rolls back and keeps this close only when it wins
-	// the claim, and sets smPublished when a concurrent StopShard/Close won
-	// it, so this never double-closes.
+	// on the same DataDir with "lock held by current process". Once handed
+	// over (smPublished=true, set after the bootstrap save and before the
+	// collector's RegisterShard), the node's lifecycle — including rsm.Close —
+	// is owned by whoever claims ns.stopped. The error path between nodeState
+	// publication and that point (a failed SaveBootstrap) claims ns.stopped
+	// first: it rolls back and keeps this close only when it wins the claim,
+	// and sets smPublished when a concurrent StopShard/Close won it, so this
+	// never double-closes.
 	smPublished := false
 	defer func() {
 		if !smPublished {
@@ -6400,10 +6406,24 @@ func (h *Host) StartShard(members map[uint64]string, join bool, create sm.Create
 	// all name the same entry and the contiguity guard in rsm.Apply holds from
 	// the first batch.
 	stateMachine.SetLastApplied(recoveredIndex)
-	h.engine.LoadNode(engNode)
-	// The node is now live in the engine; StopShard/Close own its rsm.Close from
-	// here, so the StartShard rollback close must not also run.
+
+	// From here the state machine is closed by whoever claims ns.stopped, so
+	// the StartShard rollback close must not also run. This comes before the
+	// registration below: RegisterShard is embedder code and may end this
+	// goroutine with runtime.Goexit, which runs the deferred rollback while
+	// the nodeState stays in h.nodes for a later StopShard or Close.
 	smPublished = true
+
+	// Register the shard's metrics before the engine holds the node: a step
+	// worker processes a loaded node on its next tick, without NotifyWork, so
+	// a registration after LoadNode could follow the shard's first sample. A
+	// StopShard or Close that already claimed teardown owns the shard, and
+	// the engine must not run it: no UnregisterShard would follow its samples.
+	if !h.registerShardMetrics(ns, cfg.ShardID) {
+		h.logStartAborted(cfg.ShardID, cfg.ReplicaID)
+		return ErrClosed
+	}
+	h.engine.LoadNode(engNode)
 
 	// Close-vs-Start TOCTOU guard. The entry check above can be passed
 	// microseconds before Host.Close sets closed and runs its h.nodes sweep,
@@ -6417,7 +6437,7 @@ func (h *Host) StartShard(members map[uint64]string, join bool, create sm.Create
 	// ReadIndex, RequestSnapshot and requestConfigChange rely on).
 	//
 	// ns.stopped covers the same window for a per-shard StopShard, which sets
-	// no host-wide flag. A StopShard that lands between the h.nodes publication
+	// no host-wide flag. A StopShard that lands between the metrics registration
 	// above and LoadNode finds the engine holding NOTHING for the shard, so its
 	// UnloadNode is a no-op: it closes the rsm and deletes the nodeState, and
 	// this call then hands the live engine a node backed by an ALREADY-CLOSED
@@ -6430,8 +6450,8 @@ func (h *Host) StartShard(members map[uint64]string, join bool, create sm.Create
 	// claimant's UnloadNode ran before LoadNode and could not have removed it.
 	//
 	// A StopShard that claims teardown after this check is handled by the
-	// metrics and registry registration below, which runs under ns.nodesMu
-	// and re-checks ns.stopped there.
+	// member address registration below, which runs under ns.lifecycleMu and
+	// re-checks ns.stopped there.
 	if h.closed.Load() || h.draining.Load() || ns.stopped.Load() {
 		if ns.stopped.CompareAndSwap(false, true) {
 			// ErrClosed is the caller's answer here — the shard never became
@@ -6447,12 +6467,9 @@ func (h *Host) StartShard(members map[uint64]string, join bool, create sm.Create
 			h.closingShards.CompareAndDelete(cfg.ShardID, ns)
 		} else {
 			h.engine.UnloadNode(cfg.ShardID)
+			h.unregisterMetricsAfterClose(ns, cfg.ShardID)
 		}
-		logger, shardID, replicaID := h.logger, cfg.ShardID, cfg.ReplicaID
-		supervise.LogContained(func() {
-			logger.Warn("shard start aborted: host is closing or the shard was stopped",
-				"shard_id", shardID, "replica_id", replicaID)
-		})
+		h.logStartAborted(cfg.ShardID, cfg.ReplicaID)
 		return ErrClosed
 	}
 
@@ -6460,24 +6477,21 @@ func (h *Host) StartShard(members map[uint64]string, join bool, create sm.Create
 		hook(cfg.ShardID)
 	}
 
-	// Register metrics and member addresses under ns.lifecycleMu, and only
-	// while the shard is not stopped. A StopShard that claims teardown AFTER
-	// the check above would otherwise run its registry Remove loop and
-	// UnregisterShard before this registration, leaving metric series and
-	// member addresses behind for a shard that no longer exists. Teardown
-	// takes ns.lifecycleMu only after its ns.stopped CAS, so either the CAS
-	// came first and the re-check below sees it, or teardown's removal runs
-	// after this unlock and removes what was registered here. The lock is
-	// not ns.nodesMu: RegisterShard is embedder code and may call ShardInfo,
-	// which takes ns.nodesMu. On the stopped path the claimant owns the
-	// shard: the check above saw stopped false, so its UnloadNode runs after
-	// LoadNode and there is nothing to undo.
+	// Register the member addresses under ns.lifecycleMu, and only while the
+	// shard is not stopped. A StopShard that claims teardown AFTER the check
+	// above would otherwise run its registry Remove loop before this
+	// registration, leaving member addresses behind for a shard that no
+	// longer exists. Teardown takes ns.lifecycleMu only after its ns.stopped
+	// CAS, so either the CAS came first and the re-check below sees it, or
+	// teardown's removal runs after this unlock and removes what was
+	// registered here. On the stopped path the claimant owns the shard: the
+	// check above saw stopped false, so its UnloadNode runs after LoadNode
+	// and the engine load needs no undo. The metrics registered above are
+	// unregistered by StopShard's teardown, but not by Close, so this start
+	// does it when the host closed.
 	if !h.registerStartedShard(ns, cfg.ShardID, effectiveNodes) {
-		logger, shardID, replicaID := h.logger, cfg.ShardID, cfg.ReplicaID
-		supervise.LogContained(func() {
-			logger.Warn("shard start aborted: host is closing or the shard was stopped",
-				"shard_id", shardID, "replica_id", replicaID)
-		})
+		h.unregisterMetricsAfterClose(ns, cfg.ShardID)
+		h.logStartAborted(cfg.ShardID, cfg.ReplicaID)
 		return ErrClosed
 	}
 
@@ -6510,22 +6524,73 @@ func (h *Host) StartShard(members map[uint64]string, join bool, create sm.Create
 	return nil
 }
 
-// registerStartedShard registers the shard's metrics and member addresses
-// under ns.lifecycleMu, and only while ns is not stopped. It reports false,
-// registering nothing, when ns is stopped. The lock is released with defer:
-// RegisterShard is embedder code, and a runtime.Goexit there passes
-// safeMetricsCollector's recover, so an ordinary unlock would leave
-// lifecycleMu held and block teardownShard's barrier forever.
-func (h *Host) registerStartedShard(ns *nodeState, shardID uint64, members map[uint64]string) bool {
+// logStartAborted reports, on the Host's logger, a StartShard that lost to a
+// concurrent StopShard or Close.
+func (h *Host) logStartAborted(shardID, replicaID uint64) {
+	logger := h.logger
+	supervise.LogContained(func() {
+		logger.Warn("shard start aborted: host is closing or the shard was stopped",
+			"shard_id", shardID, "replica_id", replicaID)
+	})
+}
+
+// registerShardMetrics calls the collector's RegisterShard under
+// ns.lifecycleMu, and only while ns is not stopped. It reports false,
+// registering nothing, when ns is stopped. StartShard calls it before the
+// engine holds the node. The lock is released with defer: RegisterShard is
+// embedder code, and a runtime.Goexit there passes safeMetricsCollector's
+// recover, so an ordinary unlock would leave lifecycleMu held and block
+// teardownShard's barrier forever. The lock is not ns.nodesMu, because
+// RegisterShard may call ShardInfo, which takes that one.
+func (h *Host) registerShardMetrics(ns *nodeState, shardID uint64) bool {
 	ns.lifecycleMu.Lock()
 	defer ns.lifecycleMu.Unlock()
 	if ns.stopped.Load() {
 		return false
 	}
-	// Pre-bind metrics for this shard to avoid expensive label lookups
-	// in hot paths. This must be called before any metrics are recorded.
 	if h.metrics != nil {
+		// Set before the call: a collector that panics or exits part way may
+		// have created series, and teardown must still drop them.
+		ns.metricsRegistered = true
 		h.metrics.RegisterShard(shardID)
+	}
+	return true
+}
+
+// unregisterShardMetrics calls the collector's UnregisterShard once if
+// registerShardMetrics called RegisterShard for ns, and does nothing
+// otherwise. ns.lifecycleMu is held across the call, so a teardown that finds
+// the metrics unregistered also finds the call complete: it cannot let a
+// restart of the shard register before it.
+func (h *Host) unregisterShardMetrics(ns *nodeState, shardID uint64) {
+	ns.lifecycleMu.Lock()
+	defer ns.lifecycleMu.Unlock()
+	if !ns.metricsRegistered {
+		return
+	}
+	ns.metricsRegistered = false
+	h.metrics.UnregisterShard(shardID)
+}
+
+// unregisterMetricsAfterClose unregisters the metrics of a start that found
+// its shard claimed by Host.Close, whose sweep does not unregister. A shard
+// claimed by StopShard is left to teardownShard, which unregisters after it
+// has unloaded the node.
+func (h *Host) unregisterMetricsAfterClose(ns *nodeState, shardID uint64) {
+	if h.closed.Load() {
+		h.unregisterShardMetrics(ns, shardID)
+	}
+}
+
+// registerStartedShard registers the shard's member addresses under
+// ns.lifecycleMu, and only while ns is not stopped. It reports false,
+// registering nothing, when ns is stopped. The shard's metrics are registered
+// earlier, before the engine holds the node (registerShardMetrics).
+func (h *Host) registerStartedShard(ns *nodeState, shardID uint64, members map[uint64]string) bool {
+	ns.lifecycleMu.Lock()
+	defer ns.lifecycleMu.Unlock()
+	if ns.stopped.Load() {
+		return false
 	}
 	// Register all members in the registry for address resolution.
 	for replicaID, addr := range members {
@@ -6565,7 +6630,7 @@ func (h *Host) restoreRestartedAddress(old *nodeState, shardID, replicaID uint64
 
 // testHookStartShardBeforeRegister, when non-nil, is called by StartShard
 // after its Close/StopShard TOCTOU check and immediately before it registers
-// the shard's metrics and member addresses. Tests only.
+// the shard's member addresses. Its metrics are registered by then. Tests only.
 var testHookStartShardBeforeRegister func(shardID uint64)
 
 // logRecoveryClamp reports, on the Host's logger, a recovered commit index the
@@ -6820,10 +6885,9 @@ func (h *Host) teardownShard(ns *nodeState, shardID uint64, pendingErr error) er
 		// field here would be a data race (mirrors Host.Close).
 	}
 
-	// Unregister pre-bound metrics for this shard.
-	if h.metrics != nil {
-		h.metrics.UnregisterShard(shardID)
-	}
+	// Unregister pre-bound metrics for this shard, if its start got as far as
+	// registering them.
+	h.unregisterShardMetrics(ns, shardID)
 	return smCloseErr
 }
 
