@@ -1162,10 +1162,9 @@ func (db *DB) validateBatchLocked(updates []logdb.Update) error {
 		}
 		shard := db.getShard(u.ShardID)
 		key := nodeKey{ShardID: u.ShardID, ReplicaID: u.ReplicaID}
-		floor, ok := shard.compactedTo[key]
-		if !ok {
-			continue
-		}
+		// A node with no recorded floor has floor 0: every log starts at
+		// index 1, so an entry at index 0 is refused as memdb refuses it.
+		floor := shard.compactedTo[key]
 		if first := u.Entries[0].Index; first <= floor {
 			return &logdb.EntriesBelowCompactionFloorError{
 				ShardID:     u.ShardID,
