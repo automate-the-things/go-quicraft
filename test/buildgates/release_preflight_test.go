@@ -1,0 +1,229 @@
+// Copyright 2026 Jeremy Hahn
+// SPDX-License-Identifier: Apache-2.0
+
+package buildgates
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+)
+
+// TestReleaseUsesOneCheckedCommit pins that make release and make
+// release-candidate publish on top of the one main commit release-preflight
+// recorded (#1465). The fixture's gate scripts succeed, and while one of them
+// runs, main moves (locally and on the release remote, so the remote check
+// alone cannot see it) or the record disappears. Each case must stop the
+// release before VERSION is written, before any commit or tag. The control
+// case changes nothing and must publish, so a refusal means something.
+func TestReleaseUsesOneCheckedCommit(t *testing.T) {
+	const maintainer = "release@example.invalid"
+	key, pub := newSigningKey(t)
+
+	// advance commits on the checkout's main and lands it on the remote, as
+	// a merge landing while the gates run would.
+	const advance = "git -C \"$checkout\" -c commit.gpgsign=false -c user.name=t -c user.email=t@t commit -q --allow-empty -m 'landed while the gates ran' || exit 1\n" +
+		"git -C \"$checkout\" push -q " + fixtureRemote + " refs/heads/main:refs/heads/main || exit 1\n"
+	const dropRecord = "rm -f \"$checkout/.git/quicraft-release-validated\" || exit 1\n"
+
+	for _, tc := range []struct{ target, version, heading string }{
+		{"release", "v0.9.5", "\n## [0.9.5] - 2026-01-02\n\n- fixture stable\n"},
+		{"release-candidate", "v0.9.5-rc.2", "\n## [0.9.5-rc.2] - 2026-01-02\n\n- fixture rc\n"},
+	} {
+		for _, sc := range []struct {
+			name     string
+			want     string // "" when the release must publish
+			disk     string // extra script text run by the disk format gate
+			selector string // extra script text run by the upgrade gate's selector
+			rcOnly   bool
+		}{
+			{name: "nothing changes"},
+			{name: "main advances during the disk gate", want: "release-preflight checked", disk: advance},
+			{name: "the record disappears during the disk gate", want: "none recorded", disk: dropRecord},
+			{name: "main advances during the upgrade gate", want: "main changed while the upgrade gate", selector: advance, rcOnly: true},
+			{name: "the record disappears during the upgrade gate", want: "release-preflight checked and the release gates ran on (none recorded)", selector: dropRecord, rcOnly: true},
+		} {
+			if sc.rcOnly && tc.target != "release-candidate" {
+				continue
+			}
+			t.Run(tc.target+"/"+sc.name, func(t *testing.T) {
+				f := newReleaseFixture(t, true)
+				f.signWith(maintainer, key, true, true)
+				signers := writeSigners(t, maintainer+" "+pub)
+				script := func(extra string) string {
+					return "#!/usr/bin/env bash\ncheckout=" + strconv.Quote(f.dir) + "\n" + extra + "exit 0\n"
+				}
+				writeFile(t, filepath.Join(f.dir, "scripts/check-wire-version.sh"), script(""), 0o755)
+				writeFile(t, filepath.Join(f.dir, "scripts/check-disk-format.sh"), script(sc.disk), 0o755)
+				// The selector prints no base line, so the upgrade gate records
+				// the commit without building anything.
+				writeFile(t, filepath.Join(f.dir, "test/upgrade/previous-candidate.sh"), script(sc.selector), 0o755)
+				appendFile(t, filepath.Join(f.dir, "CHANGELOG.md"), tc.heading)
+				f.git("add", ".")
+				f.git("commit", "-qm", "gate scripts that succeed")
+				f.pushWireBaseline("v0.9.4")
+				f.pushMain()
+				before := f.version()
+
+				out, err := f.make(tc.target, "VERSION="+tc.version, "RELEASE_REMOTE="+fixtureRemote, "RELEASE_ALLOWED_SIGNERS="+signers)
+				if sc.want == "" {
+					if err != nil {
+						t.Fatalf("%s failed with nothing changed while the gates ran:\n%s", tc.target, out)
+					}
+					if !strings.Contains(f.remoteRefs(), "refs/tags/"+tc.version) {
+						t.Fatalf("%s succeeded but the remote has no tag %s:\n%s", tc.target, tc.version, out)
+					}
+					return
+				}
+				if err == nil {
+					t.Fatalf("%s SUCCEEDED although %s:\n%s", tc.target, sc.name, out)
+				}
+				if !strings.Contains(out, sc.want) || !strings.Contains(out, "Nothing has been written") {
+					t.Errorf("%s was not refused for the one-commit rule (want %q):\n%s", tc.target, sc.want, out)
+				}
+				if got := f.version(); got != before {
+					t.Errorf("VERSION = %q after a refused release, want %q", got, before)
+				}
+				if tags := strings.TrimSpace(f.git("tag", "-l", tc.version)); tags != "" {
+					t.Errorf("a refused release made the local tag %s", tags)
+				}
+				if refs := f.remoteRefs(); strings.Contains(refs, "refs/tags/"+tc.version) {
+					t.Errorf("a refused release published %s:\n%s", tc.version, refs)
+				}
+				if subject := strings.TrimSpace(f.git("log", "-1", "--format=%s", "refs/heads/main")); strings.HasPrefix(subject, "chore(release)") {
+					t.Errorf("a refused release committed on main: %q", subject)
+				}
+			})
+		}
+	}
+}
+
+// TestReleaseAlphaIgnoresAStaleRecord pins that release-alpha, which runs no
+// preflight, neither needs nor reads the record of the checked commit: a
+// record an earlier release or release-candidate left behind, naming another
+// commit, does not stop it.
+func TestReleaseAlphaIgnoresAStaleRecord(t *testing.T) {
+	const maintainer = "release@example.invalid"
+	key, pub := newSigningKey(t)
+	f := newReleaseFixture(t, true)
+	f.signWith(maintainer, key, true, true)
+	signers := writeSigners(t, maintainer+" "+pub)
+	writeFile(t, filepath.Join(f.dir, ".git/quicraft-release-validated"), strings.Repeat("0", 40)+"\n", 0o644)
+
+	out, err := f.releaseAlpha("RELEASE_ALLOWED_SIGNERS=" + signers)
+	if err != nil {
+		t.Fatalf("release-alpha failed with a stale record of another commit:\n%s", out)
+	}
+}
+
+// makeWithPath runs make in the fixture with dir first on PATH.
+func (f *releaseFixture) makeWithPath(dir, target string, vars ...string) (string, error) {
+	f.t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "make", append([]string{"-C", f.dir, target}, vars...)...)
+	env := isolatedEnv()
+	for i, kv := range env {
+		if strings.HasPrefix(kv, "PATH=") {
+			env[i] = "PATH=" + dir + string(os.PathListSeparator) + strings.TrimPrefix(kv, "PATH=")
+		}
+	}
+	cmd.Env = env
+	out, err := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		f.t.Fatalf("make timed out: %v\n%s", ctx.Err(), out)
+	}
+	return string(out), err
+}
+
+// TestReleaseRefusesAnUnreadableTreeState pins that a git status that fails
+// with no output is not a clean tree (#1465): release-preflight (release and
+// release-candidate) and release-body (release-alpha, which has no preflight)
+// refuse, saying the state could not be read, before anything is written.
+func TestReleaseRefusesAnUnreadableTreeState(t *testing.T) {
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Skipf("git not available: %v", err)
+	}
+	wrap := t.TempDir()
+	writeFile(t, filepath.Join(wrap, "git"),
+		"#!/bin/sh\n# git status fails with no output; every other command is git's own.\n"+
+			"if [ \"$1\" = status ]; then exit 128; fi\nexec "+strconv.Quote(realGit)+" \"$@\"\n", 0o755)
+
+	for _, tc := range []struct{ target, version, heading string }{
+		{"release-alpha", "", ""},
+		{"release", "v0.9.5", "\n## [0.9.5] - 2026-01-02\n\n- fixture stable\n"},
+		{"release-candidate", "v0.9.5-rc.2", "\n## [0.9.5-rc.2] - 2026-01-02\n\n- fixture rc\n"},
+	} {
+		t.Run(tc.target, func(t *testing.T) {
+			f := newReleaseFixture(t, true)
+			version := tc.version
+			if version == "" {
+				version = f.release
+			} else {
+				appendFile(t, filepath.Join(f.dir, "CHANGELOG.md"), tc.heading)
+				f.git("add", ".")
+				f.git("-c", "commit.gpgsign=false", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "changelog")
+			}
+			f.pushMain()
+			before := f.version()
+			main := f.git("rev-parse", "refs/heads/main")
+
+			out, err := f.makeWithPath(wrap, tc.target, "VERSION="+version, "RELEASE_REMOTE="+fixtureRemote, "RELEASE_ALLOWED_SIGNERS="+writeSigners(t))
+			if err == nil {
+				t.Fatalf("%s SUCCEEDED with a git status that fails:\n%s", tc.target, out)
+			}
+			if !strings.Contains(out, "could not read the working tree state") || !strings.Contains(out, "Nothing has been written") {
+				t.Errorf("%s did not refuse for the unreadable tree state:\n%s", tc.target, out)
+			}
+			if got := f.version(); got != before {
+				t.Errorf("VERSION = %q after a refused release, want %q", got, before)
+			}
+			if got := f.git("rev-parse", "refs/heads/main"); got != main {
+				t.Errorf("a refused release moved main from %s to %s", main, got)
+			}
+			f.requireNothingPublished()
+		})
+	}
+}
+
+// TestReleaseVersionIsOneWholeLine pins that every release target judges the
+// whole VERSION value (#1465): a value with a line break, or with text around
+// a valid version, is refused, though one of its lines is of the target's
+// form.
+func TestReleaseVersionIsOneWholeLine(t *testing.T) {
+	for _, tc := range []struct{ target, version string }{
+		{"release-alpha", "v0.9.5-alpha"},
+		{"release", "v0.9.5"},
+		{"release-candidate", "v0.9.5-rc.2"},
+	} {
+		for _, bad := range []string{
+			"junk\n" + tc.version,
+			tc.version + "\njunk",
+			tc.version + "\n",
+			tc.version + " junk",
+		} {
+			t.Run(tc.target+"/"+strconv.Quote(bad), func(t *testing.T) {
+				f := newReleaseFixture(t, true)
+				f.pushMain()
+				before := f.version()
+				out, err := f.make(tc.target, "VERSION="+bad, "RELEASE_REMOTE="+fixtureRemote, "RELEASE_ALLOWED_SIGNERS="+writeSigners(t))
+				if err == nil {
+					t.Fatalf("%s SUCCEEDED with VERSION=%q:\n%s", tc.target, bad, out)
+				}
+				if !strings.Contains(out, "VERSION is not of the form") {
+					t.Errorf("%s did not refuse VERSION=%q by its form:\n%s", tc.target, bad, out)
+				}
+				if got := f.version(); got != before {
+					t.Errorf("VERSION = %q after a refused release, want %q", got, before)
+				}
+				f.requireNothingPublished()
+			})
+		}
+	}
+}
