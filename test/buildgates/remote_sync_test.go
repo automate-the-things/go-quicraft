@@ -23,13 +23,19 @@ unset MAKEFLAGS MFLAGS MAKELEVEL MAKEOVERRIDES
 HOME=$FAKE_REMOTE_HOME PATH=$FAKE_REMOTE_PATH exec sh -c "$*"
 `
 
-// remoteFakeGo fails the call that names FAKE_FAIL.
+// remoteFakeGo fails the call that names FAKE_FAIL. An install that succeeds
+// leaves an executable in $HOME/go/bin, as the real one does.
 const remoteFakeGo = `#!/bin/sh
 case "$*" in *"$FAKE_FAIL"*) exit 1 ;; esac
+[ "$1" = install ] || exit 0
+name=${2##*/}
+bin=$HOME/go/bin/${name%%@*}
+mkdir -p "$HOME/go/bin" && : >"$bin" && chmod +x "$bin"
 `
 
-// remoteFakeCurl writes an install script to the -o file or stdout. FAKE_FAIL
-// names the step that fails: the download or the script it delivers.
+// remoteFakeCurl writes an install script to the -o file or stdout. The script
+// puts trivy into the directory after -b. FAKE_FAIL names the step that fails:
+// the download or the script it delivers.
 const remoteFakeCurl = `#!/bin/sh
 [ "$FAKE_FAIL" != download ] || exit 22
 out=/dev/stdout
@@ -37,7 +43,11 @@ while [ $# -gt 0 ]; do
 	[ "$1" != -o ] || out=$2
 	shift
 done
-if [ "$FAKE_FAIL" = installer ]; then echo 'exit 1'; else echo 'exit 0'; fi >"$out"
+if [ "$FAKE_FAIL" = installer ]; then
+	echo 'exit 1'
+else
+	echo 'mkdir -p "$2" && : >"$2/trivy" && chmod +x "$2/trivy"'
+fi >"$out"
 `
 
 // remoteFakeRsync records its arguments, one per line, and sends nothing.
