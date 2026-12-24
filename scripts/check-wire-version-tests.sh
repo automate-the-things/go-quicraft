@@ -9,6 +9,10 @@
 # against the tag, and checks the exit status. Run from the repository root:
 #   bash scripts/check-wire-version-tests.sh
 set -euo pipefail
+# The fixture repositories must not see the caller's Git configuration (a
+# global hooksPath or signing rule would refuse their commits).
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+unset GIT_CONFIG_PARAMETERS
 
 # The root is taken from this script's path, not from git: with the caller's
 # global configuration withheld, git may refuse a checkout another user owns.
