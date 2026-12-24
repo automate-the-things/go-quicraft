@@ -401,7 +401,6 @@ func TestContract_RepeatSnapshotRejected(t *testing.T) {
 	}
 }
 
-
 // TestContract_RequestSnapshotAsync drives the asynchronous RequestSnapshot
 // on its own, without a SyncRequestSnapshot before it: a snapshot reports
 // Completed with its index, a repeat with nothing new reports Rejected, an
