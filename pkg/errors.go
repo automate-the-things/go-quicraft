@@ -412,7 +412,8 @@ var (
 	// FileSize the snapshot's LogDB record claims. The second is the cause
 	// inside a *HostInitError with Field "snapshot_integrity" from StartShard;
 	// a runtime recovery that meets it is rejected rather than failing the shard
-	// (see SnapshotError). It is the engine's own sentinel, so both match.
+	// (see SnapshotError). ExportSnapshot refuses such a file too, before it
+	// writes anything. It is the engine's own sentinel, so both match.
 	ErrSnapshotSizeMismatch = engine.ErrSnapshotSizeMismatch
 
 	// ErrSnapshotCorrupt is returned when an encrypted snapshot frame has a
