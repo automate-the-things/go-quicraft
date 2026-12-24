@@ -694,7 +694,8 @@ and return a `recordLanding` naming the segment and the epoch.
   fit, `writeRecord` returns `ErrLandingSegmentOverflow` instead of writing a
   ciphertext where its AAD does not point. An unbound record may rotate and
   retry.
-- **Inside a batch, no fsync.** Standalone writers (`RemoveEntriesTo`,
+- **Inside a batch, no fsync, except when the segment rotates.** `rotateSegment`
+  syncs the segment it closes, inside a batch too. Standalone writers (`RemoveEntriesTo`,
   `SaveSnapshot`, `SaveBootstrap`, `RelocateNode`, `SaveLogHold`,
   `ClearLogHold`) run with
   `batchMode` off and `writeRecord` syncs inline; a failure poisons the DB.
@@ -736,8 +737,10 @@ Directory fsyncs:
   the next level, and fsyncs the WAL root last; it reaches the filesystem root
   when nothing above the WAL root existed. A level is created only after the
   entry above it is durable, so an `Open` repeated after one that failed or was
-  killed part way makes every level durable, unless the parent of the deepest
-  existing level cannot be opened for lack of permission, which is tolerated.
+  killed part way makes every level durable, with two tolerated exceptions: the
+  parent of the deepest existing level cannot be opened for lack of permission,
+  or its filesystem does not support a directory flush (`EINVAL`, `ENOTSUP`).
+  The entry of the deepest existing level is then not known to be durable.
 - When a lazy shard creates its directory, the WAL root is fsynced.
 - After each new segment is created, the shard directory is fsynced. If that
   fails, the segment is closed and the write fails.

@@ -292,11 +292,11 @@ fails with `*InvalidMemberError`. See
 | a `pkg/config` validation error | `cfg.Validate()` or `cfg.ValidateElectionTimeout` failed, or `MemberIdentities` names replica 0, holds an empty identity, or gives this replica an identity other than this host's `NodeIdentity`; see [Validation errors](#validation-errors) |
 | `ErrShardAlreadyExists` | Shard already running on this host |
 | `ErrShardNotReady` | A concurrent `StartShard` of the same shard is still in progress, or a stop of the shard is still closing its state machine (transient) |
-| `ErrImportInProgress` | An `ImportSnapshot` or a `RemoveData` of this shard is running (transient) |
+| `ErrImportInProgress` | An `ImportSnapshot`, a `RemoveData` or a `RelocateReplica` of this shard is running (transient) |
 | `*ReplicaRetiredError` | `RemoveData` retired this replica ID on this host. Rejoin under a new ID |
 | `ErrInvalidOperation` (match with `errors.Is`; the message names the recorded and the requested `DataDir`) | `cfg.DataDir` differs from the `DataDir` this replica was first started with (its bootstrap record, or for a replica with none, a pending `RemoveData` removal intent or else its snapshot record). Its snapshots stay under the recorded tree: restart with the recorded `DataDir`, or [relocate the replica](#relocating-a-replica) first |
 | `*SnapshotOutsideDataDirError` | The recorded snapshot lies outside the tree `cfg.DataDir` (or `NodeHostDir`) selects. Matches `ErrInvalidOperation`; see [Relocating a replica](#relocating-a-replica) |
-| `*EmptyMembersError` | Bootstrap with an empty `members` map |
+| `*EmptyMembersError` | `join=false` with an empty `members` map (a restart too) |
 | `*SelfNotInMembersError` | `cfg.ReplicaID` absent from `members` with `join=false` (a restart too) |
 | `*InvalidMemberError` | A member has a zero replica ID, an empty or malformed address, or a duplicate address; a required identity is missing or bound twice; a joiner names no anchor; `MemberIdentities` contradicts the recovered membership; there are more than 64 voting members; or the map, an address or an identity exceeds its `pkg/proto` size limit (`MaxMembershipEntries`, `MaxAddressLength`). Matches `ErrInvalidMember` |
 | `*NonVotingRoleInMembersError` | First start with `cfg.IsWitness` or `cfg.IsObserver` while this replica appears in `members` |
@@ -932,7 +932,8 @@ length or hash mismatch also matches `ErrSnapshotCorrupt`). An artifact without
 a trailer cannot be migrated; export it again.
 
 While an import runs, `StartShard` of the same shard returns
-`ErrImportInProgress`. Concurrent imports of one shard are serialized.
+`ErrImportInProgress`, as it does while a `RemoveData` or a `RelocateReplica` of the
+shard runs. Concurrent imports of one shard are serialized.
 
 The destination directory is named by the artifact's snapshot index, as every
 snapshot writer names one, so the import takes its place in the shard's ordered
@@ -1448,7 +1449,8 @@ machine's files after `RemoveData` returns and before you start the new replica.
 
 **Errors:** `ErrClosed`, `*ShardNotStoppedError`, `ErrShardNotReady` (a
 `StartShard` or `StopShard` for the shard is in progress), `ErrImportInProgress` (an
-`ImportSnapshot` or another `RemoveData` for the shard is in progress), an error
+`ImportSnapshot`, a `RelocateReplica` or another `RemoveData` for the shard is in
+progress), an error
 matching `ErrInvalidOperation` when the replica's snapshot record lies outside every
 replica layout or disagrees with its bootstrap record (below), a storage-step
 error (the removal intent, the snapshot directory or a directory sync failed;
@@ -1543,7 +1545,8 @@ that `DataDir` (or `NodeHostDir`); elsewhere it is refused the same way.
 **Errors:** `ErrClosed`; `ErrInvalidOperation` for a host without a LogDB;
 `*ShardNotStoppedError` while the replica is loaded or still stopping;
 `ErrShardNotReady` while a `StartShard` for the shard is in progress;
-`ErrImportInProgress` while an `ImportSnapshot` runs; `*ReplicaRetiredError`
+`ErrImportInProgress` while an `ImportSnapshot`, a `RemoveData` or another
+`RelocateReplica` for the shard runs; `*ReplicaRetiredError`
 for a replica `RemoveData` retired; LogDB errors; and `*RelocateReplicaError`,
 which names the step and path and wraps the cause. It matches
 `ErrInvalidOperation` for a pending `RemoveData`, a relative `dataDir`, a
@@ -2151,8 +2154,8 @@ Shard state:
 | `ErrShardNotReady` | the shard is initializing or starting |
 | `ErrShardAlreadyExists` | `StartShard` for a running shard |
 | `ErrShardNotStopped` | `RemoveData` on a loaded shard |
-| `ErrReplicaRetired` | `StartShard` or `ImportSnapshot` of a replica ID `RemoveData` retired |
-| `ErrImportInProgress` | `StartShard` or `RemoveData` while an import of the shard runs |
+| `ErrReplicaRetired` | `StartShard` or `RelocateReplica` of a replica ID `RemoveData` retired; `ImportSnapshot` only when the removal ran while the import was starting |
+| `ErrImportInProgress` | `StartShard`, `RemoveData` or `RelocateReplica` while an `ImportSnapshot`, a `RemoveData` or a `RelocateReplica` of the shard runs |
 | `ErrRelocateStale` | `RelocateReplica` to a directory that does not hold the recorded snapshot |
 | `ErrShardFailed` | the shard's failure latch tripped. A `*SMPanicError` matches it |
 | `ErrReplicaNotFound` | the replica ID does not match the replica on this host |
@@ -2308,7 +2311,7 @@ Each type below implements `error`; those with an `Err` field implement
 | `SessionExpiredError` | `ShardID`, `ClientID` | A session-managed proposal named a client ID whose session is no longer registered. Matches `ErrSessionExpired` |
 | `ShardNotStoppedError` | `ShardID`, `ReplicaID` | `RemoveData` on a running shard. Matches `ErrShardNotStopped` |
 | `ReplicaNotFoundError` | `ShardID`, `ReplicaID` | The replica ID does not match the local replica (`StopReplica`, `RequestCompaction`) or names no member (`RequestLeaderTransfer`). Matches `ErrReplicaNotFound` |
-| `ReplicaRetiredError` | `ShardID`, `ReplicaID` | `StartShard` or `ImportSnapshot` of a retired replica ID. Matches `ErrReplicaRetired` |
+| `ReplicaRetiredError` | `ShardID`, `ReplicaID` | `StartShard` or `RelocateReplica` of a retired replica ID; `ImportSnapshot` only when the removal ran while the import was starting. Matches `ErrReplicaRetired` |
 | `RelocateReplicaError` | `ShardID`, `ReplicaID`, `Op`, `Path`, `Err` | `RelocateReplica` could not check the new directory, or it does not qualify; see [Relocating a replica](#relocating-a-replica) |
 | `SnapshotOutsideDataDirError` | `ShardID`, `ReplicaID`, `RecordedDir`, `ConfiguredDir` | `StartShard` of a replica whose recorded snapshot lies in another tree than the Config selects. Matches `ErrInvalidOperation` |
 | `StaleConfigChangeError` | `ShardID`, `Expected`, `Got` | The `configChangeIndex` guard failed. Matches `ErrStaleConfigChange`. Re-read membership; the identical request fails forever |
@@ -2326,7 +2329,7 @@ Each type below implements `error`; those with an `Err` field implement
 | `UnauthorizedMessageError` | `ShardID`, `From`, `MsgType` | An inbound Raft message failed shard-membership authorization |
 | `TypeAssertionError` | `Context`, `ExpectedType`, `ActualValue` | An internal type assertion failed |
 | `LoopPanicError` | `LoopName`, `Value`, `Stack` | A recovered panic from a goroutine loop, with its stack |
-| `EmptyMembersError` | `ShardID` | Bootstrap with no members |
+| `EmptyMembersError` | `ShardID` | `join=false` with an empty `members` map, a restart too |
 | `SelfNotInMembersError` | `ShardID`, `ReplicaID` | The local replica is not in the initial members |
 | `InvalidMemberError` | `ShardID`, `ReplicaID`, `Address`, `Reason` | A member or identity failed validation; see `StartShard`. Matches `ErrInvalidMember` |
 | `NonVotingRoleInMembersError` | `ShardID`, `ReplicaID`, `Role` ("witness" or "observer") | A witness or observer named in the bootstrap members. Matches `ErrNonVotingRoleInMembers` |
@@ -3118,8 +3121,8 @@ System events:
 | `OnMembershipChanged` | `EventShardInfo` | a membership entry from the log was applied. A change that reaches this replica inside a snapshot does not fire it; read the membership again on `OnSnapshotRecovered` |
 | `OnNodeDeleted` | `EventShardInfo` | a replica's data was removed |
 | `OnNodeHostShuttingDown` | none | host shutdown started |
-| `OnConnectionEstablished` | `ConnectionInfo` | a QUIC connection to a peer was established |
-| `OnConnectionFailed` | `ConnectionInfo` | a QUIC connection to a peer failed to establish or was lost |
+| `OnConnectionEstablished` | `ConnectionInfo` | this host dialed a peer and the QUIC connection was established; an accepted inbound connection fires nothing |
+| `OnConnectionFailed` | `ConnectionInfo` | a dial to a peer failed (`Err` is the cause), or the periodic sweep found a pooled outbound connection dead (`Err` is nil). A dead connection that a send or a receive replaces before the sweep is not reported, so do not count open connections from these events |
 | `OnPeerVerificationFailed` | `ConnectionInfo` | the peer-verification hook (`WithPeerVerifier`) refused a peer, inbound or outbound; `Err` is a `*PeerVerificationError` |
 | `OnSnapshotSendStarted` | `SnapshotInfo` | a snapshot transfer started |
 | `OnSnapshotSent` | `SnapshotInfo` | a snapshot transfer was sent |

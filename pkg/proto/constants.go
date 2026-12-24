@@ -44,9 +44,9 @@
 // commits before v1.0.0-rc.1 may be mutually unreadable while BOTH stamp
 // version 1. Mixing them — over the wire, or over a data directory one of
 // them wrote — is unsupported, and the failure it produces is a decode
-// error, not a version mismatch that names itself. Data directories written
-// by v1.0.0-rc.1 or any earlier build are wiped, not upgraded: v1.0.0-rc.2
-// does not open them.
+// error, not a version mismatch that names itself. Wipe data directories
+// written by v1.0.0-rc.1 or any earlier build before you start a later one:
+// no later build promises to read them, and none refuses them for their age.
 //
 // # Disk formats from v1.0.0-rc.2: the retained-directory rule
 //
@@ -235,7 +235,8 @@ const MaxBatchSize uint64 = 64 * 1024 * 1024 // 64MB
 // It exists because a wire-byte budget is not a memory budget. The decoded form
 // of a frame is materially larger than the frame: a 100-byte heartbeat becomes a
 // 312-byte Message in a slice (64-bit), and a membership map entry costs 12 bytes on the
-// wire and about 57 in a Go map (see mapAllocBytesPerEntry). A budget charged
+// wire and up to about 62 in a Go map, the map's own header and table
+// bookkeeping included (see mapAllocBytesPerEntry). A budget charged
 // in wire bytes describes bytes read rather than bytes held: 256 MB of admitted
 // frames can occupy up to 2 GB of heap. The QUIC transport therefore reserves
 // each frame's length MULTIPLIED by this factor against its aggregate
