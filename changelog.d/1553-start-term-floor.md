@@ -9,3 +9,7 @@
   snapshot's, whether or not it was started on 1.0.0-rc.2, as long as that
   snapshot is still the one its log store records. A replica that has since
   recorded a newer snapshot at a lower term is not raised.
+- host: a logger that panics or stalls on the term-floor warning, or on the
+  warnings of the log gap repair, no longer fails or stalls `StartShard`: the
+  start logs them through the contained path, as it does its other recovery
+  warnings.

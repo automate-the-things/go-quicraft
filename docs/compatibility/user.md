@@ -23,13 +23,10 @@ are what they are is in [architecture.md](architecture.md).
    the [cold upgrade](#upgrade-path). If it does not and you want a restore
    point, take a snapshot of each shard with `Host.SyncRequestSnapshot` and
    export it with `Host.ExportSnapshot(ctx, shardID, w)` on the old version.
-5. Start every shard you imported with `Host.ImportSnapshot` once on the old
-   version. A replica whose import is recorded but not yet started is refused by
-   the builds after v1.0.0-rc.2.
-6. If you enforce certificate revocation in a mode that reads CRLs, load a
+5. If you enforce certificate revocation in a mode that reads CRLs, load a
    complete CRL for every trusted issuer first. The builds after v1.0.0-rc.2
    refuse every peer whose issuer has none (`ErrNoCRLForIssuer`).
-7. Rehearse on scratch storage: run the route once with the target version
+6. Rehearse on scratch storage: run the route once with the target version
    on copies of the directories, or on empty ones for a wipe.
 
 ## Upgrade path
