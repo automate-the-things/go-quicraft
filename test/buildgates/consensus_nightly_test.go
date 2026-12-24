@@ -760,8 +760,9 @@ func resolveValue(v string, assigned bool, name string, env map[string]string) (
 }
 
 // shellWord is one word of a bash command line, its quotes removed.
-// literalDollar is set when a $ in it was single-quoted: bash leaves it, and
-// make expands it as one of its own variables.
+// literalDollar is set when a $ in it was single-quoted or backslash-escaped
+// (bare or inside double quotes): bash leaves it, and make expands it as one of
+// its own variables.
 type shellWord struct {
 	text          string
 	literalDollar bool
@@ -790,6 +791,7 @@ func shellWords(line string) (words []shellWord, code string) {
 			return words, line[:i]
 		case c == '\\' && i+1 < len(line):
 			i++
+			lit = lit || line[i] == '$'
 			cur.WriteByte(line[i])
 			in = true
 		case c == '\'':
@@ -806,6 +808,7 @@ func shellWords(line string) (words []shellWord, code string) {
 			for i++; i < len(line) && line[i] != '"'; i++ {
 				if line[i] == '\\' && i+1 < len(line) && strings.IndexByte("$`\"\\", line[i+1]) >= 0 {
 					i++
+					lit = lit || line[i] == '$'
 				}
 				cur.WriteByte(line[i])
 			}
@@ -829,7 +832,8 @@ var makeAssign = regexp.MustCompile(`^\s*(\w+)\s*(:::=|::=|:=|\?=|\+=|!=|=)\s*`)
 // comment is no argument. Any other assignment form of name (:=, ::=, :::=,
 // ?=, +=, !=) is an error: its value is not the text after the operator (it
 // is expanded, appended to, or the output of a command), so the gate cannot
-// tell the value make gets. So is a single-quoted $, which make expands.
+// tell the value make gets. So is a single-quoted or escaped $, which make
+// expands.
 func commandAssignment(line, name string) (string, bool, error) {
 	words, _ := shellWords(line)
 	v, assigned, lit := "", false, false
@@ -844,7 +848,7 @@ func commandAssignment(line, name string) (string, bool, error) {
 		v, assigned, lit = w.text[len(m[0]):], true, w.literalDollar
 	}
 	if lit {
-		return "", false, fmt.Errorf("the line %q assigns %s a single-quoted $, which make expands and the gate cannot resolve", strings.TrimSpace(line), name)
+		return "", false, fmt.Errorf("the line %q assigns %s a single-quoted or escaped $, which make expands and the gate cannot resolve", strings.TrimSpace(line), name)
 	}
 	return v, assigned, nil
 }
@@ -895,6 +899,27 @@ func seedFromRun(run, line, val string, env map[string]string) bool {
 // clusterproof job runs nightlyClusterproofCycles cycles on a seed of the
 // run, FUZZ_TIME times fuzzTargets is nightlyFuzzBudget, and each job's
 // timeout-minutes exceeds its budget by its headroom.
+// scriptLines splits a step script into its command lines as bash reads them:
+// a line that ends in an unescaped backslash goes on with the next, the
+// backslash and newline removed.
+func scriptLines(run string) []string {
+	var lines []string
+	cur := ""
+	for _, l := range strings.Split(run, "\n") {
+		trail := len(l) - len(strings.TrimRight(l, `\`))
+		if trail%2 == 1 {
+			cur += l[:len(l)-1]
+			continue
+		}
+		lines = append(lines, cur+l)
+		cur = ""
+	}
+	if cur != "" {
+		lines = append(lines, cur)
+	}
+	return lines
+}
+
 func nightlyLengthProblems(wf *nightlyWorkflow, fuzzTargets int) []string {
 	var problems []string
 
@@ -909,7 +934,8 @@ func nightlyLengthProblems(wf *nightlyWorkflow, fuzzTargets int) []string {
 				continue
 			}
 			env := envOf(wf, cp, st)
-			for _, l := range strings.Split(st.Run, "\n") {
+			lines := scriptLines(st.Run)
+			for _, l := range lines {
 				// A trailing comment is no argument.
 				_, code := shellWords(l)
 				if isMessageLine(l) || !strings.Contains(code, clusterproofSuite.markers[0]) {
@@ -923,7 +949,7 @@ func nightlyLengthProblems(wf *nightlyWorkflow, fuzzTargets int) []string {
 					}
 					problems = append(problems, fmt.Sprintf("%s runs %s clusterproof cycles, want %d", nightlyClusterproofJob, got, nightlyClusterproofCycles))
 				}
-				if m := seedArg.FindStringSubmatch(code); m == nil || !seedFromRun(st.Run, l, m[1], env) {
+				if m := seedArg.FindStringSubmatch(code); m == nil || !seedFromRun(strings.Join(lines, "\n"), l, m[1], env) {
 					problems = append(problems, nightlyClusterproofJob+" passes no -clusterproof.seed taken from the run")
 				}
 				// The timeout make test-clusterproof gets: the command's
@@ -961,7 +987,7 @@ func nightlyLengthProblems(wf *nightlyWorkflow, fuzzTargets int) []string {
 			fuzzed = true
 			env := envOf(wf, j, st)
 			calls := 0
-			for _, l := range strings.Split(st.Run, "\n") {
+			for _, l := range scriptLines(st.Run) {
 				_, code := shellWords(l)
 				if isMessageLine(l) || !strings.Contains(code, "make ") || !strings.Contains(code, "fuzz-one") {
 					continue
@@ -1013,7 +1039,7 @@ func clusterproofReplayProblems(wf *nightlyWorkflow, runTimeout string) []string
 		replays := 0
 		for _, st := range j.Steps {
 			env := envOf(wf, j, st)
-			for _, l := range strings.Split(st.Run, "\n") {
+			for _, l := range scriptLines(st.Run) {
 				if !strings.Contains(l, clusterproofSuite.markers[0]) || (!isMessageLine(l) && !strings.Contains(l, "lines+=")) {
 					continue
 				}
@@ -1123,6 +1149,19 @@ func TestConsensusNightly_Lengths_FailOnChangedCopies(t *testing.T) {
 		{"runs none clusterproof cycles", func(wf *nightlyWorkflow) {
 			replaceInRuns(wf, `CLUSTERPROOF_ARGS="-clusterproof.cycles=50 -clusterproof.seed=$seed" 2>&1 | tee "$log" || rc=$?`,
 				`CLUSTERPROOF_ARGS="-clusterproof.seed=$seed" 2>&1 | tee "$log" || rc=$? # -clusterproof.cycles=50`)
+		}},
+		// A backslash-escaped $, bare or inside double quotes, reaches make,
+		// which expands it as its own variable: the gate cannot tell it.
+		{"assigns CLUSTERPROOF_TIMEOUT a single-quoted or escaped $", func(wf *nightlyWorkflow) {
+			replaceInRuns(wf, `CLUSTERPROOF_TIMEOUT="$CLUSTERPROOF_TIMEOUT" `, `CLUSTERPROOF_TIMEOUT=\$CLUSTERPROOF_TIMEOUT `)
+		}},
+		{"assigns FUZZ_TIME a single-quoted or escaped $", func(wf *nightlyWorkflow) {
+			replaceInRuns(wf, `FUZZ_TIME="$FUZZ_TIME"`, `FUZZ_TIME="\$FUZZ_TIME"`)
+		}},
+		// A line that ends in a backslash goes on with the next: an
+		// assignment on the continued line is the command's.
+		{"CLUSTERPROOF_TIMEOUT 10m0s is under", func(wf *nightlyWorkflow) {
+			replaceInRuns(wf, `CLUSTERPROOF_TIMEOUT="$CLUSTERPROOF_TIMEOUT" `, "CLUSTERPROOF_TIMEOUT=\"$CLUSTERPROOF_TIMEOUT\" \\\n            CLUSTERPROOF_TIMEOUT=600s ")
 		}},
 		{"timeout-minutes 60 does not exceed 1h0m0s of fuzzing", func(wf *nightlyWorkflow) {
 			setJob(wf, "fuzz", func(j *nightlyJob) { j.TimeoutMinutes = 60 })
@@ -1269,8 +1308,12 @@ func TestConsensusNightly_FuzzStepFailsOnIncompleteFuzzing(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(bin, "make"), []byte(fuzzStepStubMake), 0o755); err != nil { // #nosec G306 -- a test stub that must run
 				t.Fatal(err)
 			}
+			// The step lists new failing inputs with git, in the checkout.
+			if out, err := exec.CommandContext(t.Context(), "git", "init", "-q", dir).CombinedOutput(); err != nil {
+				t.Fatalf("git init: %v\n%s", err, out)
+			}
 			ran := filepath.Join(dir, "ran")
-			cmd := exec.CommandContext(t.Context(), bash, "-c", script) // #nosec G204 -- the workflow's own step
+			cmd := exec.CommandContext(t.Context(), bash, "-e", "-c", script) // #nosec G204 -- the workflow's own step
 			cmd.Dir = dir
 			cmd.Env = append(os.Environ(),
 				"PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"),
@@ -1313,8 +1356,8 @@ type nightlyStepRun struct {
 	seeds  string // the seeds= the step wrote to GITHUB_OUTPUT
 }
 
-// runNightlyStep runs the real script of step id in job under bash, with the
-// named stub tools first on PATH and env added to the environment.
+// runNightlyStep runs the real script of step id in job with bash -e -c, as
+// the runner starts a step that sets no shell, with the named stub tools first on PATH and env added to the environment.
 func runNightlyStep(t *testing.T, job, id string, stubs map[string]string, env ...string) nightlyStepRun {
 	t.Helper()
 	bash, err := exec.LookPath("bash")
@@ -1341,7 +1384,7 @@ func runNightlyStep(t *testing.T, job, id string, stubs map[string]string, env .
 		}
 	}
 	output := filepath.Join(dir, "output")
-	cmd := exec.CommandContext(t.Context(), bash, "-c", script) // #nosec G204 -- the workflow's own step
+	cmd := exec.CommandContext(t.Context(), bash, "-e", "-c", script) // #nosec G204 -- the workflow's own step
 	cmd.Dir = dir
 	cmd.Env = append(append(os.Environ(),
 		"PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"),
