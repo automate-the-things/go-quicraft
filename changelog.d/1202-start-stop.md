@@ -1,8 +1,8 @@
 ### Fixed
 
-- host: a `StartShard` whose `DiskStateMachine.Open` fails, or whose recorded
-  snapshot session policy disagrees with the configured one, now closes the
-  user state machine once (#1202). Before, the state machine was left open; a
+- host: a `StartShard` whose `DiskStateMachine.Open` fails, or whose configured
+  session settings disagree with the shard's committed session policy, now
+  closes the user state machine once (#1202). Before, the state machine was left open; a
   failure after `Open` had returned already closed it. A corrected retry starts
   normally.
 - host: `Host.Close` now closes the stopper passed to a `DiskStateMachine.Open`
