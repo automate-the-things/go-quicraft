@@ -245,11 +245,27 @@ func (c *pausingCollector) RegisterShard(shardID uint64) {
 	c.lifecycleCollector.RegisterShard(shardID)
 }
 
+// countEngineLoads counts the times StartShard is about to load a shard into
+// the engine, and calls then, if not nil, at that point.
+func countEngineLoads(t *testing.T, then func()) *atomic.Int32 {
+	t.Helper()
+	var loads atomic.Int32
+	testHookStartShardBeforeLoad = func(uint64) {
+		loads.Add(1)
+		if then != nil {
+			then()
+		}
+	}
+	t.Cleanup(func() { testHookStartShardBeforeLoad = nil })
+	return &loads
+}
+
 // TestStartShard_StopShardWaitsForInFlightRegister checks that a StopShard
 // which claims teardown while StartShard is inside the collector's
 // RegisterShard waits on teardownShard's lifecycleMu barrier until that
 // registration completes, that it then unregisters the shard once, and that the
-// start reports ErrClosed and leaves no engine node and no member address.
+// start reports ErrClosed, never loads the shard into the engine and leaves no
+// member address.
 func TestStartShard_StopShardWaitsForInFlightRegister(t *testing.T) {
 	const shardID = 79
 	pc := &pausingCollector{
@@ -258,6 +274,7 @@ func TestStartShard_StopShardWaitsForInFlightRegister(t *testing.T) {
 		release: make(chan struct{}),
 	}
 	h := newMetricsLifecycleHost(t, pc)
+	loads := countEngineLoads(t, nil)
 	members := map[uint64]string{1: "127.0.0.1:5000"}
 	var releaseOnce sync.Once
 	releaseRegister := func() { releaseOnce.Do(func() { close(pc.release) }) }
@@ -324,6 +341,9 @@ func TestStartShard_StopShardWaitsForInFlightRegister(t *testing.T) {
 	}
 	if len(unregs) != 1 || regs[0] > unregs[0] {
 		t.Fatalf("want one UnregisterShard(%d), after RegisterShard: %v", shardID, calls)
+	}
+	if n := loads.Load(); n != 0 {
+		t.Fatalf("StartShard loaded shard %d into the engine %d times, want 0: StopShard claimed it during RegisterShard", shardID, n)
 	}
 	if h.engine.GetNode(shardID) != nil {
 		t.Fatalf("engine still holds shard %d after StopShard", shardID)
@@ -499,27 +519,36 @@ func (c *closingCollector) RegisterShard(shardID uint64) {
 }
 
 // TestStartShard_CloseAfterMetricsRegistration_Unregisters checks that a start
-// whose shard Host.Close claims after the metrics registration, before or
-// after the engine load, reports ErrClosed, unregisters the shard exactly
-// once and leaves no engine node.
+// whose shard Host.Close claims during or after the metrics registration
+// reports ErrClosed and unregisters the shard exactly once, that a claim during
+// RegisterShard keeps the shard out of the engine, and that a claim directly
+// before the engine load has the load undone.
 func TestStartShard_CloseAfterMetricsRegistration_Unregisters(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		beforeLoad bool
+		name      string
+		wantLoads int32
+		wantNode  bool
 	}{
-		{name: "before engine load", beforeLoad: true},
-		{name: "after engine load"},
+		{name: "during RegisterShard", wantLoads: 0},
+		{name: "before engine load", wantLoads: 1},
+		{name: "after engine load", wantLoads: 1, wantNode: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const shardID = 86
 			cc := &closingCollector{}
 			h := newMetricsLifecycleHost(t, cc)
-			if tc.beforeLoad {
+			closeHost := func() { _ = h.Close() }
+			var beforeLoad func()
+			switch tc.name {
+			case "during RegisterShard":
 				cc.host.Store(h)
-			} else {
-				testHookStartShardBeforeRegister = func(uint64) { _ = h.Close() }
+			case "before engine load":
+				beforeLoad = closeHost
+			default:
+				testHookStartShardBeforeRegister = func(uint64) { closeHost() }
 				t.Cleanup(func() { testHookStartShardBeforeRegister = nil })
 			}
+			loads := countEngineLoads(t, beforeLoad)
 
 			startDone := make(chan error, 1)
 			go func() {
@@ -540,7 +569,10 @@ func TestStartShard_CloseAfterMetricsRegistration_Unregisters(t *testing.T) {
 			if len(regs) != 1 || len(unregs) != 1 || regs[0] > unregs[0] {
 				t.Fatalf("want RegisterShard(%d) once and then UnregisterShard once: %v", shardID, calls)
 			}
-			if tc.beforeLoad && h.engine.GetNode(shardID) != nil {
+			if n := loads.Load(); n != tc.wantLoads {
+				t.Fatalf("StartShard loaded shard %d into the engine %d times, want %d", shardID, n, tc.wantLoads)
+			}
+			if !tc.wantNode && h.engine.GetNode(shardID) != nil {
 				t.Fatalf("engine still holds shard %d after the aborted start", shardID)
 			}
 		})

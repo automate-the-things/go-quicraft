@@ -6419,9 +6419,15 @@ func (h *Host) StartShard(members map[uint64]string, join bool, create sm.Create
 	// a registration after LoadNode could follow the shard's first sample. A
 	// StopShard or Close that already claimed teardown owns the shard, and
 	// the engine must not run it: no UnregisterShard would follow its samples.
+	// If the claim came while RegisterShard ran, StopShard's teardown
+	// unregisters the shard; Close does not, so this start does it.
 	if !h.registerShardMetrics(ns, cfg.ShardID) {
+		h.unregisterMetricsAfterClose(ns, cfg.ShardID)
 		h.logStartAborted(cfg.ShardID, cfg.ReplicaID)
 		return ErrClosed
+	}
+	if hook := testHookStartShardBeforeLoad; hook != nil {
+		hook(cfg.ShardID)
 	}
 	h.engine.LoadNode(engNode)
 
@@ -6535,9 +6541,11 @@ func (h *Host) logStartAborted(shardID, replicaID uint64) {
 }
 
 // registerShardMetrics calls the collector's RegisterShard under
-// ns.lifecycleMu, and only while ns is not stopped. It reports false,
-// registering nothing, when ns is stopped. StartShard calls it before the
-// engine holds the node. The lock is released with defer: RegisterShard is
+// ns.lifecycleMu, and only while ns is not stopped. It reports false when ns is
+// stopped: before the call, and then nothing is registered, or while the
+// collector ran, and then ns.metricsRegistered tells the unregistering side
+// that there is a registration to undo. StartShard calls it before the engine
+// holds the node. The lock is released with defer: RegisterShard is
 // embedder code, and a runtime.Goexit there passes safeMetricsCollector's
 // recover, so an ordinary unlock would leave lifecycleMu held and block
 // teardownShard's barrier forever. The lock is not ns.nodesMu, because
@@ -6554,7 +6562,9 @@ func (h *Host) registerShardMetrics(ns *nodeState, shardID uint64) bool {
 		ns.metricsRegistered = true
 		h.metrics.RegisterShard(shardID)
 	}
-	return true
+	// Read again: a StopShard or Close can claim the shard while the
+	// collector runs, and the engine must not load a shard it claimed.
+	return !ns.stopped.Load()
 }
 
 // unregisterShardMetrics calls the collector's UnregisterShard once if
@@ -6632,6 +6642,11 @@ func (h *Host) restoreRestartedAddress(old *nodeState, shardID, replicaID uint64
 // after its Close/StopShard TOCTOU check and immediately before it registers
 // the shard's member addresses. Its metrics are registered by then. Tests only.
 var testHookStartShardBeforeRegister func(shardID uint64)
+
+// testHookStartShardBeforeLoad, when non-nil, is called by StartShard after
+// the metrics registration, directly before it loads the shard into the
+// engine. Tests only; nil in production.
+var testHookStartShardBeforeLoad func(shardID uint64)
 
 // logRecoveryClamp reports, on the Host's logger, a recovered commit index the
 // raft log clamped down to what the recovered log actually holds (see
