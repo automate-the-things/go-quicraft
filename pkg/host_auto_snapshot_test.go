@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -453,4 +455,39 @@ func TestAutoSnapshot_DisabledAndLogBytesNoLimitNeverSnapshots(t *testing.T) {
 		t.Fatalf("SnapshotsDisabled with SnapshotLogBytes = NoLimit took %d snapshots %v "+
 			"on its own, want none", len(saves), saves)
 	}
+}
+
+// TestAutoSnapshot_MemoryLogDBStillWritesSnapshotFiles pins what
+// WithMemoryLogDB keeps in memory: only the Raft log and vote. A snapshot
+// taken on such a host is still written to disk as snapshot.dat.
+func TestAutoSnapshot_MemoryLogDBStillWritesSnapshotFiles(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	nodeDir := t.TempDir()
+	hc := testHostConfig(t)
+	hc.WALDir, hc.NodeHostDir, hc.DeploymentID = t.TempDir(), nodeDir, 1
+	h, err := NewHost(hc, WithoutTransport(), WithoutEncryption(), WithMemoryLogDB())
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	defer mustCloseHost(t, h)
+	s := &autoSnapSM{}
+	create := func(_, _ uint64) interface{} { return s }
+	if err := h.StartShard(map[uint64]string{autoSnapReplicaID: "127.0.0.1:5000"}, false,
+		create, autoSnapShardConfig(20)); err != nil {
+		t.Fatalf("StartShard: %v", err)
+	}
+	waitForLeader(t, h, autoSnapShardID)
+
+	proposeAutoSnap(ctx, t, h, 0, 40)
+	waitAutoSnap(ctx, t, "a snapshot.dat under NodeHostDir", func() bool {
+		found := false
+		_ = filepath.WalkDir(nodeDir, func(_ string, d fs.DirEntry, walkErr error) error {
+			if walkErr == nil && !d.IsDir() && d.Name() == "snapshot.dat" {
+				found = true
+			}
+			return nil
+		})
+		return found
+	})
 }
