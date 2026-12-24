@@ -337,6 +337,32 @@ func TestReleaseReportsAStaleLock(t *testing.T) {
 	}
 }
 
+// TestReleaseReportsALockItCannotCreate pins that a release that cannot make
+// its lock directory says so with the cause, and does not call it a stale lock.
+func TestReleaseReportsALockItCannotCreate(t *testing.T) {
+	const maintainer = "release@example.invalid"
+	key, pub := newSigningKey(t)
+	f := newReleaseFixture(t, true)
+	f.signWith(maintainer, key, true, true)
+	signers := writeSigners(t, maintainer+" "+pub)
+
+	// A regular file at the lock's path makes mkdir fail without a lock.
+	lock := filepath.Join(f.dir, ".git", releaseLock)
+	writeFile(t, lock, "not a directory\n", 0o644)
+	before := f.version()
+
+	out, err := f.releaseAlpha("RELEASE_ALLOWED_SIGNERS=" + signers)
+	if err == nil {
+		t.Fatalf("release-alpha ran without its release lock:\n%s", out)
+	}
+	if !strings.Contains(out, "could not create the release lock "+lock) || strings.Contains(out, "stale") {
+		t.Errorf("the refusal does not say that the lock could not be created:\n%s", out)
+	}
+	if got := f.version(); got != before {
+		t.Errorf("VERSION = %q after a refused release, want %q", got, before)
+	}
+}
+
 // TestReleaseUpgradeGateRunsTheCommittedSelector pins that the upgrade gate
 // runs test/upgrade/previous-candidate.sh as the checked main commit holds it,
 // not as the checkout holds it (#1720). After release-preflight records the

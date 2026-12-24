@@ -1,7 +1,8 @@
 ### Fixed
 
-- Release (#1720): a tagged commit whose own `main` push CI run failed is
-  refused, even when its parent passed. The parent stands in only for a
+- Release (#1720): a tagged commit whose latest completed `main` push CI run
+  failed is refused, even when its parent passed; while a run is in progress,
+  or when the lookup fails, the parent decides. The parent stands in only for a
   release commit that sets `VERSION` to the tag's version and changes only the
   go-quicraft require line of `contrib/dragonboat/go.mod`, to that version,
   and only when the parent is on `main`. A retry of a release whose draft

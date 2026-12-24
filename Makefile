@@ -2379,7 +2379,8 @@ release-lock-token = $(eval release-lock-token := $(shell od -An -N16 -tx1 /dev/
 release-lock-path = git rev-parse --path-format=absolute --git-path quicraft-release.lock
 release-lock = @lock="$$($(release-lock-path))" || { echo "ERROR: could not locate the release lock in the git directory. Nothing has been written."; exit 1; }; \
 	printf '%s\n' "$(release-lock-token)" | grep -Eq '^[0-9a-f]{32}$$' || { echo "ERROR: could not make the random value of the release lock. Nothing has been written."; exit 1; }; \
-	if ! mkdir "$$lock" 2>/dev/null; then \
+	if ! err="$$(mkdir "$$lock" 2>&1)"; then \
+	  if [ ! -d "$$lock" ]; then echo "ERROR: could not create the release lock $$lock: $$err. Nothing has been written."; exit 1; fi; \
 	  owner="$$(cat "$$lock/owner" 2>/dev/null)"; pid="$${owner\#\#* }"; \
 	  if [ -n "$$owner" ] && kill -0 "$$pid" 2>/dev/null; then echo "ERROR: another release is running in this clone and holds the release lock $$lock (owner $$owner). One release runs at a time: wait for it to end. If it is not a release of this clone, the lock is stale: remove it with rm -rf '$$lock'. Nothing has been written."; \
 	  else echo "ERROR: the release lock $$lock is stale: the make that took it ($${owner:-no owner recorded}) is not running. One release runs at a time; if no release is running in this clone, remove the stale lock with rm -rf '$$lock' and run the release again. Nothing has been written."; fi; \
