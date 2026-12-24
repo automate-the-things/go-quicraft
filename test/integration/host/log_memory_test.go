@@ -35,8 +35,9 @@ import (
 )
 
 // These tests prove on running hosts that a host with a log memory limit
-// stays under it and accepts writes again once the cause ends (#1464). Each
-// sets its limits explicitly; the default limits are not what they test.
+// passes it only by proposals already admitted, and accepts writes again
+// once the cause ends (#1464). Each sets its limits explicitly; the default
+// limits are not what they test.
 //
 // The bound is checked against the HOST limit (HostConfig.MaxTotalInMemLogSize)
 // only. proposeEntry reads the host total live on every proposal, so with one
@@ -151,6 +152,13 @@ func newLogMemoryCluster(t *testing.T, specs []lmSpec) (*testCluster, []*lmNode)
 	hosts := make([]*quicraft.Host, len(specs))
 	addrs := make([]string, len(specs))
 	dirs := make([]string, len(specs))
+	// Every directory is made before the cleanup below is registered.
+	// Cleanups run last in, first out, so the hosts close before their
+	// directories go.
+	walDirs := make([]string, len(specs))
+	for i := range specs {
+		walDirs[i], dirs[i] = t.TempDir(), t.TempDir()
+	}
 	// Until the cluster owns the hosts, a host that fails to open must not
 	// leave the ones before it running.
 	built := false
@@ -166,8 +174,8 @@ func newLogMemoryCluster(t *testing.T, specs []lmSpec) (*testCluster, []*lmNode)
 	})
 	for i, sp := range specs {
 		nodes[i] = &lmNode{
-			walDir:      t.TempDir(),
-			nodeHostDir: t.TempDir(),
+			walDir:      walDirs[i],
+			nodeHostDir: dirs[i],
 			addr:        kernelAddr,
 			leaf:        leaves[i],
 			hostLimit:   sp.hostLimit,
@@ -176,7 +184,6 @@ func newLogMemoryCluster(t *testing.T, specs []lmSpec) (*testCluster, []*lmNode)
 		}
 		hosts[i] = nodes[i].open(t)
 		addrs[i] = nodes[i].addr
-		dirs[i] = nodes[i].nodeHostDir
 	}
 	c := &testCluster{
 		hosts:        hosts,
@@ -385,9 +392,11 @@ func lmProposeOnce(t *testing.T, c *testCluster, idx int, shardID uint64, cmd []
 	}
 }
 
-// lmPropose makes one proposal directly on h with a short deadline. It is
-// used where the proposal must be refused, so the deadline only bounds how
-// long a wrongly admitted one is waited on.
+// lmPropose makes one proposal directly on h with a short deadline. Where
+// the proposal must be refused, the deadline only bounds how long a wrongly
+// admitted one is waited on. TestLogMemory_LargeProposalsFollowerDown also
+// uses it for writes that must succeed in the end: it retries them and
+// counts an attempt that ran into the deadline as unresolved.
 func lmPropose(h *quicraft.Host, shardID uint64, cmd []byte) error {
 	return lmProposeWithin(h, shardID, cmd, lmProposeTimeout)
 }
@@ -416,9 +425,10 @@ func lmWaitTick(t *testing.T, guard <-chan time.Time, what string) {
 
 // TestLogMemory_LargeProposalsFollowerDown writes sixteen times the host
 // limit through a leader whose one follower is down, and checks that the
-// leader stays under the limit, that writes keep resuming, that the heap
-// stays bounded, and that the follower catches up by snapshot when it comes
-// back.
+// leader passes the limit only by proposals already admitted, that writes
+// keep resuming, that the heap stays bounded, and that the follower catches
+// up by snapshot when it comes back. After a change of leader, samples do
+// not count until the first one at or below the limit.
 func TestLogMemory_LargeProposalsFollowerDown(t *testing.T) {
 	const (
 		shardID   = 1
