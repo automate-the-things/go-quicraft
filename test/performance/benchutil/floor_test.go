@@ -199,6 +199,37 @@ func unfloored(n int) {
 	}
 }
 
+func halfRecorded(n int, rec *recorder) {
+	var errored int
+	for i := 0; i < n; i++ {
+		switch i % 2 {
+		case 0:
+			errored++
+			rec.RecordError()
+		default:
+			errored++
+		}
+	}
+	benchutil.RequireFloor(nil, "proposals", n-errored, errored)
+}
+
+func recorded(n int, rec *recorder, done chan error) {
+	var errCount counter
+	for i := 0; i < n; i++ {
+		select {
+		case <-done:
+			errCount.Add(1)
+			rec.RecordError()
+		default:
+			if i%2 == 0 {
+				rec.RecordError()
+				errCount.Add(1)
+			}
+		}
+	}
+	benchutil.RequireFloor(nil, "proposals", n, int(errCount.Load()))
+}
+
 func clean() {}
 `
 	path := filepath.Join(t.TempDir(), "x.go")
@@ -213,13 +244,23 @@ func clean() {}
 	for _, l := range loops {
 		got[l.Func] = l
 	}
-	if len(got) != 2 {
-		t.Fatalf("found %d loops (%v); want floored and unfloored", len(got), loops)
+	if len(got) != 4 {
+		t.Fatalf("found %d loops (%v); want floored, unfloored, halfRecorded and recorded",
+			len(got), loops)
 	}
 	if !got["floored"].Floored || !got["floored"].Calls["tolerable"] {
 		t.Errorf("floored = %+v; want Floored and a tolerable call", got["floored"])
 	}
 	if got["unfloored"].Floored {
 		t.Errorf("unfloored marked floored")
+	}
+	if got["unfloored"].Recorded {
+		t.Errorf("unfloored counts without RecordError but is marked recorded")
+	}
+	if got["halfRecorded"].Recorded {
+		t.Errorf("halfRecorded counts at two sites and records at one but is marked recorded")
+	}
+	if !got["recorded"].Recorded {
+		t.Errorf("recorded records at both counting sites but is not marked recorded")
 	}
 }

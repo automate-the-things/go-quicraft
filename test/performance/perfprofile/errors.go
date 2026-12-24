@@ -101,9 +101,11 @@ func (e *UnknownSystemError) Error() string {
 }
 
 // IncompleteResultsError reports a stored result file that cannot be scored:
-// Err (a *perfresult.IncompleteSuiteError) names each empty or missing
-// scenario. Generating from it would publish a comparison over different rows
-// for different engines, or a row measured over no operations.
+// Err is a *perfresult.IncompleteSuiteError naming each empty or missing
+// scenario, or a *perfresult.SystemMismatchError when the suite names another
+// system than its file. Generating from it would publish a comparison over
+// different rows for different engines, a row measured over no operations, or
+// one system's results under another's name.
 type IncompleteResultsError struct {
 	Path string
 	Err  error
@@ -112,7 +114,7 @@ type IncompleteResultsError struct {
 // Error implements the error interface.
 func (e *IncompleteResultsError) Error() string {
 	return e.Path + ": " + e.Err.Error() +
-		"; re-run that system rather than generating from a partial run"
+		"; re-run that system rather than generating from a partial or misnamed run"
 }
 
 // Unwrap returns the underlying incompleteness.

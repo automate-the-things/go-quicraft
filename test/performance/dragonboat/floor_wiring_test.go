@@ -40,6 +40,10 @@ func TestEveryTolerantLoopIsFloored(t *testing.T) {
 		t.Fatalf("parse: %v", err)
 	}
 	for _, loop := range loops {
+		if !loop.Recorded {
+			t.Errorf("%s counts a failed operation without calling RecordError beside it: "+
+				"the result's error count would miss that failure", loop.Func)
+		}
 		if !loop.Floored {
 			t.Errorf("%s counts tolerated errors but never calls benchutil.RequireFloor: "+
 				"a run in which every operation failed would report no samples and pass "+
