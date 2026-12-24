@@ -1862,6 +1862,24 @@ func (nh *NodeHost) HasNodeInfo(shardID, replicaID uint64) bool {
 // from ResultC() immediately; it will never block.
 func (nh *NodeHost) QueryRaftLog(shardID, firstIndex, lastIndex, maxSize uint64) (*RequestState, error) {
 	ctx := context.Background()
+	// Dragonboat returns committed entries only: the upper bound is limited
+	// to the commit index, and the range is out of range only when it starts
+	// above it. The host's log also holds entries not yet committed, and the
+	// host exposes no commit index, so the bound is the last applied index,
+	// which never passes the commit index.
+	committed := uint64(0)
+	if firstIndex < lastIndex && maxSize > 0 {
+		if info, infoErr := nh.host.ShardInfo(shardID); infoErr == nil {
+			committed = info.LastApplied
+			if firstIndex > committed {
+				return newResolvedRequestState(RequestResult{
+					code:     RequestOutOfRange,
+					logRange: nh.committedLogRange(shardID, committed),
+				}), nil
+			}
+			lastIndex = min(lastIndex, committed+1)
+		}
+	}
 	protoEntries, err := nh.host.QueryRaftLog(ctx, shardID, firstIndex, lastIndex, maxSize)
 	if err != nil {
 		// A range outside the entries currently retained is not a caller
@@ -1872,7 +1890,7 @@ func (nh *NodeHost) QueryRaftLog(shardID, firstIndex, lastIndex, maxSize uint64)
 		if errors.Is(err, qcLogDB.ErrCompacted) || errors.Is(err, qcLogDB.ErrUnavailable) {
 			return newResolvedRequestState(RequestResult{
 				code:     RequestOutOfRange,
-				logRange: nh.availableLogRange(shardID),
+				logRange: nh.committedLogRange(shardID, committed),
 			}), nil
 		}
 		return nil, translateError(err)
@@ -1929,6 +1947,16 @@ func (nh *NodeHost) availableLogRange(shardID uint64) LogRange {
 		return LogRange{}
 	}
 	return LogRange{FirstIndex: r.FirstIndex, LastIndex: r.LastIndex + 1}
+}
+
+// committedLogRange is availableLogRange limited to the entries up to
+// committed, as Dragonboat reports the range of a query out of range.
+func (nh *NodeHost) committedLogRange(shardID, committed uint64) LogRange {
+	lr := nh.availableLogRange(shardID)
+	if committed != 0 && lr.LastIndex > committed+1 {
+		lr.LastIndex = max(committed+1, lr.FirstIndex)
+	}
+	return lr
 }
 
 // GetLogReader returns a read-only view of the Raft log for the shard.
