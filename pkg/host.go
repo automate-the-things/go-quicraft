@@ -1860,6 +1860,13 @@ type nodeState struct {
 	// leadership loss / shard stop.
 	pendingReads map[uint64]*pendingRead
 
+	// sweptReadKeys holds the keys of unconfirmed reads the latest
+	// sweepPendingReads removed at their deadline, so OnReadIndexBatched can
+	// tell a batch key that expired before its aliases were attached (its
+	// confirmation is still coming) from one already answered or failed.
+	// Protected by pendingReadsMu; reset by every sweep.
+	sweptReadKeys map[uint64]struct{}
+
 	// pendingSnapshotsMu protects pendingSnapshots only.
 	pendingSnapshotsMu sync.Mutex
 
@@ -2690,15 +2697,32 @@ func (c *hostEngineCallback) OnReadIndexBatched(shardID uint64, batchKey uint64,
 	}
 	ns.pendingReadsMu.Lock()
 	batchPR, ok := ns.pendingReads[batchKey]
+	if _, swept := ns.sweptReadKeys[batchKey]; !ok && !swept {
+		// The batch key was already answered or failed, so no confirmation
+		// keyed by it is coming: fail the aliases now instead of leaving
+		// them to wait for one.
+		for _, aliasKey := range aliasKeys {
+			aliasPR, aliasOK := ns.pendingReads[aliasKey]
+			if !aliasOK {
+				continue
+			}
+			aliasPR.rs.complete(RequestResult{Err: ErrTimeout})
+			delete(ns.pendingReads, aliasKey)
+			aliasPR.rs.releaseRef()
+			c.h.completePendingOp()
+		}
+		ns.pendingReadsMu.Unlock()
+		return
+	}
 	if !ok {
-		// The batch key was already removed (its read expired by the sweep
-		// before any alias was attached, or failed by a close/leadership
-		// sweep). The raft confirmation arrives keyed by batchKey, so the
-		// alias reads are reachable only through an entry under that key.
-		// The first alias still pending takes the batch key's place and the
-		// others attach to it: the batch's confirmation, or a failure of the
-		// batch, then reaches every one of them, and each still expires at
-		// its own deadline (see sweepPendingReads).
+		// The batch key's read expired in the sweep before any alias was
+		// attached; the raft confirmation still arrives keyed by batchKey,
+		// so the alias reads are reachable only through an entry under that
+		// key. The first alias still pending takes the batch key's place and
+		// the others attach to it: the batch's confirmation, or a failure of
+		// the batch, then reaches every one of them, and each still expires
+		// at its own deadline (see sweepPendingReads).
+		delete(ns.sweptReadKeys, batchKey)
 		var rest []uint64
 		for n, aliasKey := range aliasKeys {
 			aliasPR, aliasOK := ns.pendingReads[aliasKey]
@@ -12227,6 +12251,7 @@ func (h *Host) sweepPendingProposals(ns *nodeState, now time.Time) {
 // independently completable by the OnApplied read scan.
 func (h *Host) sweepPendingReads(ns *nodeState, now time.Time) {
 	ns.pendingReadsMu.Lock()
+	clear(ns.sweptReadKeys)
 	for key, pr := range ns.pendingReads {
 		if pr.expired {
 			// Kept as a batch key only while a read still waits on it.
@@ -12252,6 +12277,12 @@ func (h *Host) sweepPendingReads(ns *nodeState, now time.Time) {
 		delete(ns.pendingReads, key)
 		pr.rs.releaseRef()
 		h.completePendingOp()
+		if !pr.confirmed && len(pr.aliases) == 0 {
+			if ns.sweptReadKeys == nil {
+				ns.sweptReadKeys = make(map[uint64]struct{})
+			}
+			ns.sweptReadKeys[key] = struct{}{}
+		}
 		for _, aliasKey := range pr.aliases {
 			aliasPR, ok := ns.pendingReads[aliasKey]
 			if !ok || aliasPR.confirmed {
