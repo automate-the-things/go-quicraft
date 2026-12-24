@@ -216,7 +216,6 @@ func TestPeerProof_FailingProofRefused_Inbound(t *testing.T) {
 	}
 }
 
-
 // TestPeerProof_PeerRefusalDuringDialerVerify: the acceptor closes with the
 // proof-refused code while the dialer's Verify hook still runs. A hook that
 // sees the close and returns its own refusal keeps the hook's reason; a hook
