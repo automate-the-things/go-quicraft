@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
+	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 )
 
 // lifecycleCall is one collector call recorded by lifecycleCollector.
@@ -483,6 +484,97 @@ func TestHostClose_UnregistersEachShardOnce(t *testing.T) {
 		if n := len(lifecycleIndices(calls, "UnregisterShard", id)); n != 1 {
 			t.Errorf("UnregisterShard(%d) calls after Close = %d, want 1", id, n)
 		}
+	}
+}
+
+// panicUnregisterCollector records every lifecycle call and panics in
+// UnregisterShard for one shard.
+type panicUnregisterCollector struct {
+	lifecycleCollector
+	shardID uint64
+}
+
+func (c *panicUnregisterCollector) UnregisterShard(shardID uint64) {
+	c.lifecycleCollector.UnregisterShard(shardID)
+	if shardID == c.shardID {
+		panic("collector UnregisterShard panics")
+	}
+}
+
+// TestHostClose_PanickingUnregisterStillUnregistersOthers: a collector whose
+// UnregisterShard panics for one shard during Close ends only that call; the
+// other shards are still unregistered and Close returns.
+func TestHostClose_PanickingUnregisterStillUnregistersOthers(t *testing.T) {
+	pc := &panicUnregisterCollector{shardID: 2}
+	h, err := NewHost(testHostConfig(t), WithMemoryLogDB(), WithoutTransport(), WithoutEncryption(), WithMetrics(pc))
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	for _, id := range []uint64{1, 2, 3} {
+		startLifecycleShard(t, h, id)
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- h.Close() }()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("Close did not return after a collector panicked in UnregisterShard")
+	}
+	calls := pc.snapshot()
+	for _, id := range []uint64{1, 2, 3} {
+		if n := len(lifecycleIndices(calls, "UnregisterShard", id)); n != 1 {
+			t.Errorf("UnregisterShard(%d) calls after Close = %d, want 1", id, n)
+		}
+	}
+}
+
+// droppedCountCollector counts IncProposalDropped per shard.
+type droppedCountCollector struct {
+	NoOpMetricsCollector
+	dropped atomic.Int64
+}
+
+func (c *droppedCountCollector) IncProposalDropped(uint64) { c.dropped.Add(1) }
+
+// TestConfigChange_FullQueueCountsDroppedProposal: a config change a full
+// proposal queue refuses returns ErrSystemBusy and is counted once as a
+// dropped proposal.
+func TestConfigChange_FullQueueCountsDroppedProposal(t *testing.T) {
+	dc := &droppedCountCollector{}
+	h := newMetricsLifecycleHost(t, dc)
+	startLifecycleShard(t, h, 1)
+	engNode := h.engine.GetNode(1)
+	if engNode == nil {
+		t.Fatal("engine node should not be nil")
+	}
+	// Park the step worker off this shard so the queue stays full.
+	engNode.SetRecovering(true)
+	defer engNode.SetRecovering(false)
+	filled := 0
+	for i := 0; i < 1<<20; i++ {
+		if !engNode.DeliverProposal([]proto.Entry{{Cmd: []byte("fill")}}) {
+			break
+		}
+		filled++
+	}
+	if filled == 0 {
+		t.Fatal("proposal queue accepted nothing; cannot exercise the full-queue path")
+	}
+	before := dc.dropped.Load()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	rs, err := h.RequestAddObserver(ctx, 1, 2, "127.0.0.1:5001", 0)
+	if !errors.Is(err, ErrSystemBusy) {
+		if rs != nil {
+			rs.Release()
+		}
+		t.Fatalf("RequestAddObserver on a full queue: err = %v, want ErrSystemBusy", err)
+	}
+	if got := dc.dropped.Load() - before; got != 1 {
+		t.Errorf("IncProposalDropped calls for the refused config change = %d, want 1", got)
 	}
 }
 
