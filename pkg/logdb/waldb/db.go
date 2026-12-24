@@ -1000,17 +1000,40 @@ func Open(dir string, opts ...Option) (*DB, error) {
 	}
 	db.retired = retired
 
+	// An open that does not return, because a collector called below
+	// panicked or ended its goroutine, closes the shards it opened and
+	// releases the lock, so the directory can be opened again. Every
+	// return below sets finished, and each failure path cleans up itself.
+	finished := false
+	defer func() {
+		if finished {
+			return
+		}
+		db.closed.Store(true)
+		for _, shard := range db.shards {
+			if shard != nil {
+				shard.closeAfterFailedOpen()
+			}
+		}
+		releaseLock()
+	}()
+
 	if err := db.openShards(dir, o); err != nil {
+		finished = true
 		releaseLock()
 		return nil, err
 	}
 	db.purgeRetired()
 	// The purge's reclaim stops the store when a directory flush after an
 	// unlink fails (reclaimSegmentsLocked). A store that stopped before it
-	// was returned is no store to return: close every shard, unlinking the
-	// empty segment this open created in it, release the lock and fail the
-	// open, as the other failure paths of the open do.
+	// was returned is no store to return: close every shard, release the
+	// lock and fail the open, as the other failure paths of the open do.
+	// The empty segment this open created is unlinked, except in a shard
+	// whose unlinks are not proven durable: there it keeps the next open's
+	// segment numbers above those of every unlinked segment
+	// (closeAfterFailedOpen).
 	if db.poisoned.Load() {
+		finished = true
 		db.closed.Store(true)
 		for i := range db.shards {
 			db.shards[i].closeAfterFailedOpen()
@@ -1019,6 +1042,12 @@ func Open(dir string, opts ...Option) (*DB, error) {
 		return nil, &DBOpenError{Dir: dir, Err: ErrDBPoisoned}
 	}
 
+	// The samples the open queued (persistMergedStates) reach the
+	// collector only now that nothing is left to settle.
+	for _, shard := range db.shards {
+		shard.observeOpenMetrics()
+	}
+	finished = true
 	return db, nil
 }
 
@@ -1665,8 +1694,9 @@ func (s *walShard) persistMergedStates(retired func(nodeKey) bool) error {
 	})
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	// Metrics are reported once the write is committed or rolled back.
-	defer s.observePendingMetrics()
+	// The samples stay queued until the open has finished (Open drains
+	// them), so a collector that ends abnormally cannot stop the open
+	// half way.
 	var pending pendingMemUpdates
 	var cp shardCheckpoint
 	for _, key := range keys {
@@ -3548,7 +3578,7 @@ func (s *walShard) writeRecord(data []byte) (recordLanding, error) {
 			// without reaching its commit point, so apply the epoch here —
 			// the record may be on disk and its DEK must stay retained.
 			// Both happen before the collector is called (the deferred
-			// observePendingFsync), so an abnormal exit of the collector
+			// observePendingMetrics), so an abnormal exit of the collector
 			// cannot skip them.
 			s.commitEpoch(landing)
 			landing.pinnedEpoch = 0 // consumed by commitEpoch
@@ -3565,7 +3595,9 @@ func (s *walShard) writeRecord(data []byte) (recordLanding, error) {
 
 // syncSegment flushes the active segment to stable storage. This is the
 // "sync phase" of a batched write, called after all records have been
-// buffered with batchMode enabled. The caller must hold s.mu.
+// buffered with batchMode enabled. The caller must hold s.mu. The
+// latency sample is only queued: the caller observes it once its write is
+// settled (observePendingMetrics).
 //
 // A sync failure here poisons the owning DB (fail-stop): the batch's
 // records were already written to the segment, and after a failed
@@ -3575,7 +3607,7 @@ func (s *walShard) writeRecord(data []byte) (recordLanding, error) {
 func (s *walShard) syncSegment() error {
 	d, synced, err := s.syncActiveSegment()
 	if synced {
-		s.observeFsync(d)
+		s.pendingFsync = append(s.pendingFsync, d)
 	}
 	return err
 }
@@ -3627,6 +3659,15 @@ func (s *walShard) observePendingMetrics() {
 	}
 }
 
+// observeOpenMetrics reports the samples an open queued. It takes s.mu
+// itself and releases it even when the collector ends abnormally, so the
+// failed open's cleanup (closeAfterFailedOpen) can take it again.
+func (s *walShard) observeOpenMetrics() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.observePendingMetrics()
+}
+
 // takePendingFsync empties pendingFsync under s.mu and returns its samples,
 // for a caller that observes them after releasing the lock (DB.Close).
 func (s *walShard) takePendingFsync() []time.Duration {
@@ -3662,7 +3703,7 @@ func (s *walShard) close() error {
 // truncate). The segment is dropped before the close, and the sample is only
 // queued, so the collector is never called while the shard still holds a
 // closed segment; the caller observes it once its write is settled
-// (observePendingFsync). When poisonSync is set and the closing fdatasync
+// (observePendingMetrics). When poisonSync is set and the closing fdatasync
 // failed, the DB is poisoned. The caller must hold s.mu.
 func (s *walShard) closeActiveSegment(poisonSync bool) error {
 	seg := s.activeSegment
@@ -3713,7 +3754,14 @@ func (s *walShard) closeAfterFailedOpen() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	remove := s.openCreatedSegmentValid &&
+	// A shard whose collection unlinked segments without a directory flush
+	// proving the unlinks keeps the segment: its number is the only record
+	// that numbers up to it were used, and a crash can bring an unlinked
+	// segment back, which must sort below whatever the next open writes
+	// (recover). Removing it would let the next open start again at a
+	// number an unlinked segment still holds.
+	remove := !s.unlinkUnsynced &&
+		s.openCreatedSegmentValid &&
 		s.activeSegment != nil &&
 		s.activeSegment.ID() == s.openCreatedSegment &&
 		s.activeSegment.RecordCount() == 0
