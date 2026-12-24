@@ -210,7 +210,8 @@ pre-opened streams diverging from the pool's bookkeeping.
 `connectionCleanupInterval` (30 s) and performs four sweeps:
 
 - `cleanStaleConnections` drops pooled outbounds whose `Context()` is done,
-  evicts their streams, and fires `OnConnectionFailed`, all outside `connMu`,
+  evicts the streams of each dead connection (`evictStreamsOwnedBy`, so a
+  stream already pooled on a replacement for the same address stays), and fires `OnConnectionFailed`, all outside `connMu`,
   because that lock is on every shard's send path and the listener callback is
   user code of unbounded duration. Every dead target's streams are evicted
   before any user code runs; then the diagnostics (contained) and the
@@ -407,9 +408,19 @@ failure path would then tear down the healthy connection.
 | Owner is the cached conn and dead | Evict the connection and all its streams; redial |
 | Owner is some other conn, or none is cached | Evict just that stream; the slow path opens a fresh one on the current connection |
 
-**Failed write handling.** A `SetWriteDeadline` or `Write` failure evicts the
-whole connection and all its streams (`removeAndCloseConnection` +
-`evictStreamsForTarget`), so the next send dials fresh. The one exception is a
+**Failed write handling.** A `SetWriteDeadline` or `Write` failure tears down
+the connection the failed stream was on, and only that one
+(`dropFailedStreamConn`). The stream's owner is read from its shard; the shard
+lock is released before `connMu` is taken, and every close runs with neither
+held:
+
+| Failed stream | Action |
+| --- | --- |
+| Still pooled, owner known | Unpool the owner by compare-and-delete, close it, evict only its streams (`evictStreamsOwnedBy`); the next send dials fresh |
+| No longer pooled | Nothing: the path that dropped it already dealt with its connection, and a connection that replaced it for the same address is healthy and stays pooled with its streams |
+| Pooled, owner unknown (test-injected streams only) | Close the address's pooled connection and evict all its streams |
+
+The teardown runs before the drop metric and the diagnostic. The one exception is a
 stream reset carrying `QUICStreamErrFrameRejected`: the peer's decoder refused
 the frame, which proves the connection is alive, so only the batch is dropped
 and only that stream is replaced (`evictStream`). Treating it as a dead
@@ -820,8 +831,11 @@ in-process multi-node deployments.
 recovery boundary (`acceptLoopIteration`). A recovered panic is logged with a
 full stack trace and, before re-entering, the loop applies a
 `supervise.RestartDelay` (100 ms) backoff so a persistent panic trigger cannot
-spin the CPU or flood logs. A normal (non-panicking) iteration re-enters
-immediately, so accept latency is unaffected. This mirrors the backoff applied
+spin the CPU or flood logs. An `Accept` error while the transport is not
+stopped takes the same backoff: quic-go returns one only once the listener is
+closed, and then on every call, so a listener that failed for good costs one
+logged attempt per restart delay rather than a spin. A successful accept and a
+refused admission re-enter immediately, so accept latency is unaffected. This mirrors the backoff applied
 to `sendQueueWorker` and `connectionCleanup`.
 
 **Goexit and hostile log handlers:** the accept loop, the connection cleanup
