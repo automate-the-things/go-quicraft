@@ -6,6 +6,7 @@ package proto
 import (
 	"errors"
 	"fmt"
+	"math/bits"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,18 +15,30 @@ import (
 
 // wireTypesGolden records the message, entry and config-change types this
 // build accepts on the wire. scripts/check-wire-version.sh compares it with
-// the last release: a changed set needs a WireVersion bump, because an old
-// node refuses every batch that carries a type it does not know.
+// the last release: a changed set, or a changed name for a value, needs a
+// WireVersion bump. An old node refuses every batch that carries a message or
+// entry type it does not know; a config change of a type it does not know is
+// stored, inside an entry it accepts, and fails the shard when it is applied.
 const wireTypesGolden = "testdata/wire_types.golden"
 
-// wireTypesProbeLimit is the exclusive upper bound of the type values probed.
+// wireTypesProbeLimit is the exclusive upper bound of the low type values
+// probed. It must be a power of two: each low value is probed again with one
+// higher bit set, from wireTypesProbeFirstBit to 63, so an accepted flag far
+// above the limit is seen. A value accepted only with two or more bits at or
+// above wireTypesProbeFirstBit set is not seen.
 const wireTypesProbeLimit = 1024
 
+// wireTypesProbeFirstBit is the lowest bit above every low probed value.
+var wireTypesProbeFirstBit = bits.TrailingZeros64(wireTypesProbeLimit)
+
 const wireTypesHeader = `# Wire types: the Message.Type, Entry.Type and ConfigChange.Type values
-# MarshalTo and UnmarshalFrom accept, probed from 0 to 1023. Regenerate with
+# MarshalTo and UnmarshalFrom accept, probed from 0 to 1023, and each of
+# those with one higher bit set (a value valid only with two or more bits
+# above bit 9 set is not seen), and on a <kind>-name line each accepted
+# value with the name of its constant in pkg/proto. Regenerate with
 #   go test ./pkg/proto/ -run TestWireTypesGolden -update
-# A changed set needs a WireVersion bump; scripts/check-wire-version.sh fails
-# the release otherwise.
+# A changed set or name needs a WireVersion bump; scripts/check-wire-version.sh
+# fails the release otherwise.
 `
 
 // wireTypeProbe asks the production encoder and decoder whether one type
@@ -39,6 +52,37 @@ type wireTypeProbe struct {
 	valid     func(t *testing.T) []byte
 	offset    int
 	unmarshal func(buf []byte) error
+	// name is the name of the constant in pkg/proto an accepted value is, or
+	// false when none is known.
+	name func(v uint64) (string, bool)
+}
+
+// entryTypeNames names the entry type constants; an accepted entry type is
+// one of them, with EntryCompressFlag or without it.
+var entryTypeNames = map[uint64]string{
+	EntryNormal:            "EntryNormal",
+	EntryConfigChange:      "EntryConfigChange",
+	EntryEncodedEntry:      "EntryEncodedEntry",
+	EntryMetadata:          "EntryMetadata",
+	EntryInitialMembership: "EntryInitialMembership",
+}
+
+func entryTypeName(v uint64) (string, bool) {
+	if v&^(EntryTypeMask|EntryCompressFlag) != 0 {
+		return "", false
+	}
+	name, ok := entryTypeNames[v&EntryTypeMask]
+	if ok && v&EntryCompressFlag != 0 {
+		name += "|EntryCompressFlag"
+	}
+	return name, ok
+}
+
+func mapName(names map[uint64]string) func(uint64) (string, bool) {
+	return func(v uint64) (string, bool) {
+		name, ok := names[v]
+		return name, ok
+	}
 }
 
 func wireTypeProbes() []wireTypeProbe {
@@ -67,6 +111,7 @@ func wireTypeProbes() []wireTypeProbe {
 				_, err := m.UnmarshalFrom(buf)
 				return err
 			},
+			name: mapName(messageTypeNames),
 		},
 		{
 			kind:    "entry",
@@ -91,6 +136,7 @@ func wireTypeProbes() []wireTypeProbe {
 				_, err := e.UnmarshalFrom(buf)
 				return err
 			},
+			name: entryTypeName,
 		},
 		{
 			kind:    "config-change",
@@ -115,12 +161,14 @@ func wireTypeProbes() []wireTypeProbe {
 				_, err := cc.UnmarshalFrom(buf)
 				return err
 			},
+			name: mapName(configChangeTypeNames),
 		},
 	}
 }
 
-// accepted probes every value below wireTypesProbeLimit and returns those
-// both directions accept.
+// accepted probes every value below wireTypesProbeLimit, and each of those
+// with one bit at or above wireTypesProbeFirstBit set, and returns, in
+// ascending order, those both directions accept.
 func (p wireTypeProbe) accepted(t *testing.T) []uint64 {
 	t.Helper()
 	valid := p.valid(t)
@@ -128,7 +176,7 @@ func (p wireTypeProbe) accepted(t *testing.T) []uint64 {
 		t.Fatalf("%s: UnmarshalFrom of a valid encoding: %v", p.kind, err)
 	}
 	var out []uint64
-	for v := uint64(0); v < wireTypesProbeLimit; v++ {
+	probe := func(v uint64) {
 		mErr := p.marshal(v)
 		buf := append([]byte(nil), valid...)
 		putUint64(buf[p.offset:], v)
@@ -144,6 +192,14 @@ func (p wireTypeProbe) accepted(t *testing.T) []uint64 {
 		}
 		if mErr == nil {
 			out = append(out, v)
+		}
+	}
+	for v := uint64(0); v < wireTypesProbeLimit; v++ {
+		probe(v)
+	}
+	for bit := wireTypesProbeFirstBit; bit < 64; bit++ {
+		for low := uint64(0); low < wireTypesProbeLimit; low++ {
+			probe(low | 1<<bit)
 		}
 	}
 	return out
@@ -175,7 +231,16 @@ func wireTypesGoldenContent(t *testing.T) string {
 	var b strings.Builder
 	b.WriteString(wireTypesHeader)
 	for _, p := range wireTypeProbes() {
-		fmt.Fprintf(&b, "%s %s\n", p.kind, wireTypeRanges(p.accepted(t)))
+		vs := p.accepted(t)
+		fmt.Fprintf(&b, "%s %s\n", p.kind, wireTypeRanges(vs))
+		for _, v := range vs {
+			name, ok := p.name(v)
+			if !ok {
+				t.Fatalf("%s type %d is accepted but names no constant in pkg/proto; add it to the %s names",
+					p.kind, v, p.kind)
+			}
+			fmt.Fprintf(&b, "%s-name %d %s\n", p.kind, v, name)
+		}
 	}
 	return b.String()
 }
@@ -220,6 +285,40 @@ func TestWireTypeRanges(t *testing.T) {
 	} {
 		if got := wireTypeRanges(tc.in); got != tc.want {
 			t.Errorf("wireTypeRanges(%v) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+// TestWireTypeProbeSeesHighBits checks the probe sees an entry type accepted
+// only with one bit far above wireTypesProbeLimit set: a stub encoder and
+// decoder accept EntryNormal and EntryNormal|1<<bit, and the probe must
+// return exactly those two values.
+func TestWireTypeProbeSeesHighBits(t *testing.T) {
+	var entry wireTypeProbe
+	for _, p := range wireTypeProbes() {
+		if p.kind == "entry" {
+			entry = p
+		}
+	}
+	if entry.kind == "" {
+		t.Fatal("wireTypeProbes has no entry probe")
+	}
+	for _, bit := range []uint{10, 32, 63} {
+		high := EntryNormal | 1<<bit
+		accept := func(v uint64) error {
+			if v == EntryNormal || v == high {
+				return nil
+			}
+			return ErrInvalidEntryType
+		}
+		p := entry
+		p.marshal = accept
+		p.unmarshal = func(buf []byte) error {
+			return accept(getUint64(buf[p.offset:]))
+		}
+		got := p.accepted(t)
+		if len(got) != 2 || got[0] != EntryNormal || got[1] != high {
+			t.Errorf("bit %d: accepted = %v, want [%d %d]", bit, got, EntryNormal, high)
 		}
 	}
 }
