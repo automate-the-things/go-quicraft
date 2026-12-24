@@ -26,9 +26,9 @@ import (
 	"github.com/jeremyhahn/go-quicraft/pkg/sm"
 )
 
-// The tests below pin how a panic in user code OUTSIDE Update is contained
-// (docs/state-machines/engineering.md, "Propagation"): such code only reads
-// the state machine, so the panic must not fail the shard.
+// The tests below pin how a panic in Lookup, Sync or PrepareSnapshot is
+// contained (docs/state-machines/engineering.md, "Propagation"): these only
+// read the state machine, so the panic must not fail the shard.
 
 // panicKind names the user callback a panicSwitch makes panic.
 type panicKind int32
@@ -102,9 +102,46 @@ func (m panicConcurrentSM) Close(ctx context.Context) error { return m.d.Close(c
 
 var _ sm.ConcurrentStateMachine = panicConcurrentSM{}
 
-// startPanicHost starts a one-replica shard whose state machine is m (on the
-// on-disk tier) or m wrapped as a concurrent one, and counts OnShardFailed.
-func startPanicHost(t *testing.T, m *panicDiskSM, concurrent bool) (*Host, *atomic.Int32) {
+// panicRegularSM is the same store as a regular (in-memory tier) state
+// machine, whose Apply takes the read guard exclusively.
+type panicRegularSM struct{ d *panicDiskSM }
+
+func (m panicRegularSM) Update(ctx context.Context, entries []sm.Entry, results []sm.Result) error {
+	return m.d.Update(ctx, entries, results)
+}
+
+func (m panicRegularSM) Lookup(ctx context.Context, query interface{}) (interface{}, error) {
+	return m.d.Lookup(ctx, query)
+}
+
+func (m panicRegularSM) SaveSnapshot(ctx context.Context, w io.Writer, stopper <-chan struct{}) error {
+	snapCtx, err := m.d.PrepareSnapshot()
+	if err != nil {
+		return err
+	}
+	return m.d.SaveSnapshot(ctx, snapCtx, w, stopper)
+}
+
+func (m panicRegularSM) RecoverFromSnapshot(ctx context.Context, r io.Reader, stopper <-chan struct{}) error {
+	return m.d.RecoverFromSnapshot(ctx, r, stopper)
+}
+
+func (m panicRegularSM) Close(ctx context.Context) error { return m.d.Close(ctx) }
+
+var _ sm.StateMachine = panicRegularSM{}
+
+// panicTier names the tier startPanicHost runs the store on.
+type panicTier int
+
+const (
+	tierOnDisk panicTier = iota
+	tierConcurrent
+	tierInMemory
+)
+
+// startPanicHost starts a one-replica shard whose state machine is m on the
+// given tier, and counts OnShardFailed.
+func startPanicHost(t *testing.T, m *panicDiskSM, tier panicTier) (*Host, *atomic.Int32) {
 	t.Helper()
 	failed := new(atomic.Int32)
 	cfg := testHostConfig(t)
@@ -116,8 +153,11 @@ func startPanicHost(t *testing.T, m *panicDiskSM, concurrent bool) (*Host, *atom
 		t.Fatalf("NewHost: %v", err)
 	}
 	create := func(uint64, uint64) interface{} {
-		if concurrent {
+		switch tier {
+		case tierConcurrent:
 			return panicConcurrentSM{d: m}
+		case tierInMemory:
+			return panicRegularSM{d: m}
 		}
 		return m
 	}
@@ -157,33 +197,48 @@ func closeAndCountFailed(t *testing.T, h *Host, failed *atomic.Int32, what strin
 // panic unwinds, so the shard is not failed: a proposal and a normal read on
 // it succeed afterwards.
 func TestStateMachinePanic_LookupDoesNotFailShard(t *testing.T) {
-	m := &panicDiskSM{openIndexDiskSM: newOpenIndexDiskSM(0, nil)}
-	h, failed := startPanicHost(t, m, false)
-	closed := false
-	defer func() {
-		if !closed {
-			h.Close()
-		}
-	}()
-	putOpenIndex(t, h, "k1", "v1")
+	for _, tc := range []struct {
+		name string
+		tier panicTier
+	}{
+		// On the on-disk tier Apply takes the read guard shared, so a guard
+		// left held would block no later proposal or read; on the in-memory
+		// tier Apply takes it exclusively, so the next proposal shows it.
+		{name: "on-disk", tier: tierOnDisk},
+		{name: "in-memory", tier: tierInMemory},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := &panicDiskSM{openIndexDiskSM: newOpenIndexDiskSM(0, nil)}
+			h, failed := startPanicHost(t, m, tc.tier)
+			closed := false
+			defer func() {
+				// A failed case may have left the read guard held, and Close
+				// then waits on it forever: leave the host to the process.
+				if !closed && !t.Failed() {
+					h.Close()
+				}
+			}()
+			putOpenIndex(t, h, "k1", "v1")
 
-	m.arm(panicLookup)
-	recovered, readErr := func() (r any, err error) {
-		defer func() { r = recover() }()
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_, err = h.SyncRead(ctx, 1, "k1")
-		return nil, err
-	}()
-	if recovered == nil {
-		t.Fatalf("SyncRead with a panicking Lookup returned (err %v) instead of panicking in the caller", readErr)
+			m.arm(panicLookup)
+			recovered, readErr := func() (r any, err error) {
+				defer func() { r = recover() }()
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				_, err = h.SyncRead(ctx, 1, "k1")
+				return nil, err
+			}()
+			if recovered == nil {
+				t.Fatalf("SyncRead with a panicking Lookup returned (err %v) instead of panicking in the caller", readErr)
+			}
+
+			putOpenIndex(t, h, "k2", "v2")
+			readOpenIndex(t, h, "k1", "v1")
+			readOpenIndex(t, h, "k2", "v2")
+			closed = true
+			closeAndCountFailed(t, h, failed, tc.name+" Lookup")
+		})
 	}
-
-	putOpenIndex(t, h, "k2", "v2")
-	readOpenIndex(t, h, "k1", "v1")
-	readOpenIndex(t, h, "k2", "v2")
-	closed = true
-	closeAndCountFailed(t, h, failed, "Lookup")
 }
 
 // TestStateMachinePanic_SnapshotCaptureDoesNotFailShard pins a panic in the
@@ -197,17 +252,17 @@ func TestStateMachinePanic_LookupDoesNotFailShard(t *testing.T) {
 // errors.As finds that and, inside it, the *SnapshotSavePanicError.
 func TestStateMachinePanic_SnapshotCaptureDoesNotFailShard(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		concurrent bool
-		kind       panicKind
+		name string
+		tier panicTier
+		kind panicKind
 	}{
-		{name: "concurrent PrepareSnapshot", concurrent: true, kind: panicPrepare},
-		{name: "on-disk PrepareSnapshot", concurrent: false, kind: panicPrepare},
-		{name: "on-disk Sync", concurrent: false, kind: panicSync},
+		{name: "concurrent PrepareSnapshot", tier: tierConcurrent, kind: panicPrepare},
+		{name: "on-disk PrepareSnapshot", tier: tierOnDisk, kind: panicPrepare},
+		{name: "on-disk Sync", tier: tierOnDisk, kind: panicSync},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := &panicDiskSM{openIndexDiskSM: newOpenIndexDiskSM(0, nil)}
-			h, failed := startPanicHost(t, m, tc.concurrent)
+			h, failed := startPanicHost(t, m, tc.tier)
 			closed := false
 			defer func() {
 				if !closed {
