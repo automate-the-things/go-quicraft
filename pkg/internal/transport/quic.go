@@ -2128,7 +2128,8 @@ func (t *QUICTransport) drainSendQueue(target string, sq *sendQueue) {
 			return
 		case msg := <-sq.ch:
 			t.tookQueued(sq, msg)
-			batch := append(sq.batch[:0], msg)
+			batch := sq.batch[:0]
+			batch = append(batch, msg)
 
 			// Drain additional buffered messages for batching.
 		drainLoop:
@@ -2162,7 +2163,8 @@ const maxHeartbeatsPerWrite = 16
 // heartbeats waiting in sq.hbCh as one batch, then clears the batch. Only
 // sq's worker calls it.
 func (t *QUICTransport) sendHeartbeatsFrom(target string, sq *sendQueue, first proto.Message) {
-	hb := append(sq.hbBatch[:0], first)
+	hb := sq.hbBatch[:0]
+	hb = append(hb, first)
 drain:
 	for len(hb) < maxHeartbeatsPerWrite {
 		select {
