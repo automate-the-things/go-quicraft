@@ -654,12 +654,28 @@ func (t *QUICTransport) serves(peer, want string) bool {
 	return peer == want
 }
 
-// connServes reports whether conn may carry a send that must reach want (see
-// serves).
-func (t *QUICTransport) connServes(conn *quic.Conn, want string) bool {
+// connServesHook is a test seam, nil outside tests: when set, connServes calls
+// it after its look at the pool, so a test can unpool a connection between the
+// look and the decision taken on it. A caller's shard lock is held.
+var connServesHook func()
+
+// connServes reports whether conn is the live pooled connection for target,
+// and whether it may carry a send that must reach want (see serves). Both come
+// from one look at the pool: leaving the pool also deletes the connection's
+// peer entry, so an identity read after a separate liveness check would take a
+// connection that has just left for one to another peer. served means nothing
+// for a conn that is not live. A caller may hold a stream shard lock (see
+// isLivePooled).
+func (t *QUICTransport) connServes(target string, conn *quic.Conn, want string) (live, served bool) {
 	t.connMu.RLock()
-	defer t.connMu.RUnlock()
-	return t.serves(t.connPeer[conn], want)
+	cur, ok := t.conns[target]
+	live = ownerIsLivePooled(conn, cur, ok)
+	served = t.serves(t.connPeer[conn], want)
+	t.connMu.RUnlock()
+	if connServesHook != nil {
+		connServesHook()
+	}
+	return live, served
 }
 
 // dropIdentityMismatch counts, and logs at a sampled rate, a message the send
@@ -1408,12 +1424,16 @@ func (t *QUICTransport) getStream(target string, shardID uint64, isHeartbeat boo
 		// while a fresh conn is cached, and returning a stream on a dead conn
 		// would block for the full write deadline before failing.
 		existingOwner := shard.owners[key]
-		t.connMu.RLock()
-		cachedConn, connOK := t.conns[target]
-		t.connMu.RUnlock()
-
-		existingLive := ownerIsLivePooled(existingOwner, cachedConn, connOK)
-		if existingLive && !t.connServes(existingOwner, want) {
+		judged := existingOwner
+		if judged == nil {
+			// Owner unknown (only test-injected raw streams reach this): fall
+			// back to the cached conn's liveness, preserving prior behavior.
+			t.connMu.RLock()
+			judged = t.conns[target]
+			t.connMu.RUnlock()
+		}
+		existingLive, existingServes := t.connServes(target, judged, want)
+		if existingOwner != nil && existingLive && !existingServes {
 			// The entry is on the live pooled connection, but its peer is not
 			// this send's destination: the connection we opened on was
 			// replaced meanwhile by one to another peer. Refuse rather than
@@ -1423,15 +1443,7 @@ func (t *QUICTransport) getStream(target string, shardID uint64, isHeartbeat boo
 			closeStreamQuietly(s, "transport: stream close failed during getStream refusal", target, shardID)
 			return nil, &DialError{Target: target, Err: &DialIdentityError{}}
 		}
-		existingUsable := false
-		if existingOwner != nil {
-			existingUsable = existingLive
-		} else if connOK {
-			// Owner unknown (only test-injected raw streams reach this): fall
-			// back to the cached conn's liveness, preserving prior behavior.
-			existingUsable = cachedConn.Context().Err() == nil && t.connServes(cachedConn, want)
-		}
-		if existingUsable {
+		if existingLive && existingServes {
 			// Prefer the already-cached stream; close the duplicate we opened.
 			shard.mu.Unlock()
 			closeStreamQuietly(s, "transport: stream close failed during getStream dedup", target, shardID)
@@ -1441,7 +1453,7 @@ func (t *QUICTransport) getStream(target string, shardID uint64, isHeartbeat boo
 		// The existing entry is stale. If the connection WE just opened on is
 		// the current, live cached conn, our fresh stream is good: replace the
 		// stale entry in place WITHOUT tearing down the healthy connection.
-		if connOK && cachedConn == conn && conn.Context().Err() == nil {
+		if t.isLivePooled(target, conn) {
 			shard.put(key, s, conn)
 			shard.mu.Unlock()
 			closeStreamQuietly(existing, "transport: stale stream close failed during getStream replace", target, shardID)
@@ -1514,18 +1526,18 @@ func (t *QUICTransport) retryStreamOnFreshConn(shard *streamShard, key streamKey
 	shard.mu.Lock()
 	if existingRetry, ok := shard.streams[key]; ok {
 		retryOwner := shard.owners[key]
-		if retryOwner == nil || t.isLivePooled(target, retryOwner) {
+		ownerLive, ownerServes := t.connServes(target, retryOwner, want)
+		if retryOwner == nil || ownerLive {
 			shard.mu.Unlock()
 			closeStreamQuietly(retryStream, "transport: duplicate retry stream close failed", target, shardID)
-			if !t.connServes(retryOwner, want) {
+			if !ownerServes {
 				// Cached meanwhile on a connection to another peer.
 				return nil, &DialError{Target: target, Err: &DialIdentityError{}}
 			}
 			return existingRetry, nil
 		}
 		// The entry's connection has left the pool and its streams are
-		// about to be evicted: judging it by identity would read the
-		// already removed peer entry. Replace it instead.
+		// about to be evicted: replace the entry.
 		shard.drop(key)
 		stale = existingRetry
 	}
