@@ -334,3 +334,93 @@ func TestVoteHoldDown_DemotionKeepsRunningPromiseRecorded(t *testing.T) {
 		t.Fatalf("hard state VoteWindow = %d once the promise has run out, want 0", got)
 	}
 }
+
+// ackLeaderHeartbeat steps a heartbeat from leader 1 of r's term into r and
+// fails the test unless r acks it with one HeartbeatResp promising want.
+func ackLeaderHeartbeat(t *testing.T, r *raft, want uint64) {
+	t.Helper()
+	if err := r.step(proto.Message{Type: proto.Heartbeat, From: 1, Term: r.term}); err != nil {
+		t.Fatalf("heartbeat: %v", err)
+	}
+	acks := collectMessages(r, proto.HeartbeatResp)
+	r.msgs = nil
+	if len(acks) != 1 || acks[0].LogTerm != want {
+		t.Fatalf("acks = %+v, want one promising %d", acks, want)
+	}
+}
+
+// TestVoteHoldDown_RenewedPromiseLowersLongerRecord pins that a follower
+// restarted into a shorter election timeout lowers the longer window an
+// earlier incarnation recorded even though its live leader renews its
+// promise on every heartbeat, so a later restart waits for the window it
+// promises now and not for the old one.
+func TestVoteHoldDown_RenewedPromiseLowersLongerRecord(t *testing.T) {
+	quietLogs(t)
+	owed := 10 * testLeaseTick
+	cfg := raftTestCfgPreVote(1, 2, false)
+	cfg.LeaseRead = true
+	cfg.ElectionRTT = 5
+	r := newReplicaOwing(t, cfg, owed)
+	window := r.voteWindow()
+	if window != uint64(5*testLeaseTick) || r.voteHoldDuration != owed {
+		t.Fatalf("fixture: window %d, hold-down %v", window, r.voteHoldDuration)
+	}
+
+	advanceLeaseClock(r, owed-time.Millisecond)
+	ackLeaderHeartbeat(t, r, window)
+	for i := 0; i < 4; i++ {
+		advanceLeaseClock(r, testLeaseTick)
+		ackLeaderHeartbeat(t, r, window)
+		if r.voteHeldDown() {
+			t.Fatal("hold-down still running past the owed window")
+		}
+	}
+	if !r.votePromised() {
+		t.Fatal("fixture: the renewed promise has run out")
+	}
+	if got := r.hardState().VoteWindow; got != window {
+		t.Fatalf("hard state VoteWindow = %d while promises go on, want %d", got, window)
+	}
+}
+
+// TestVoteHoldDown_DemotionAfterHoldDownLowersRecord pins that a voter
+// demoted to observer after its hold-down has ended keeps the window its
+// last ack promised recorded while that promise runs, and lowers the record
+// to nothing once it has run out.
+func TestVoteHoldDown_DemotionAfterHoldDownLowersRecord(t *testing.T) {
+	quietLogs(t)
+	r := newRestartedReplica(t, 3, true, true)
+	span := r.electionSpan
+	window := r.voteWindow()
+	if span <= 0 || window == 0 {
+		t.Fatalf("fixture: span %v, window %d", span, window)
+	}
+
+	advanceLeaseClock(r, r.voteHoldDuration)
+	if r.voteHeldDown() {
+		t.Fatal("hold-down still running past its end")
+	}
+	ackLeaderHeartbeat(t, r, window)
+	r.setObserver(true)
+	if r.voteWindow() != 0 {
+		t.Fatal("fixture: the demoted replica still promises a window")
+	}
+
+	advanceLeaseClock(r, span-time.Millisecond)
+	r.voteHeldDown()
+	if !r.votePromised() {
+		t.Fatal("fixture: the last ack's promise has already run out")
+	}
+	if got := r.hardState().VoteWindow; got != window {
+		t.Fatalf("hard state VoteWindow = %d while the promise runs, want %d", got, window)
+	}
+
+	advanceLeaseClock(r, time.Millisecond)
+	r.voteHeldDown()
+	if r.votePromised() {
+		t.Fatal("fixture: the promise still runs")
+	}
+	if got := r.hardState().VoteWindow; got != 0 {
+		t.Fatalf("hard state VoteWindow = %d once the promise has run out, want 0", got)
+	}
+}

@@ -2121,11 +2121,14 @@ the new incarnation are covered by the ordinary election-timer denial.
   made. Once the hold-down has run, every earlier promise has been outlived and
   the record is lowered to the current promise (on the next vote request or
   tick, `Peer.Tick`, and persisted with the next update), so a replica moved
-  off `LeaseRead` stops paying for it after one restart. It is not lowered
-  while a promise this incarnation made still runs (`votePromised`): a voter
-  demoted to observer late in its hold-down promises nothing any more, but the
-  leader it acked still counts that ack, so the record is lowered only once
-  the promise has run out.
+  off `LeaseRead` stops paying for it after one restart. While a promise this
+  incarnation made still runs (`votePromised`) the record is lowered no
+  further than one election span, which is how long each such promise lasts:
+  a follower whose live leader renews its promise on every heartbeat still
+  lowers a longer record left by an earlier incarnation, and a voter demoted
+  to observer late in its hold-down, which promises nothing any more while
+  the leader it acked still counts that ack, keeps its record until the
+  promise has run out.
 - **Window length.** Every pre-restart ack promised at most the recorded window,
   was sent before construction, and answered a round sent no later, so the
   hold-down ends at least that window, on the replica's clock, after any such

@@ -82,8 +82,9 @@ func (q *quiesceState) exit() {
 
 // recordActivity resets the inactivity counter and leaves quiesce. Through
 // raft.recordActivity it runs for a proposal (a config change is one) that
-// reaches the leader, whether it is appended or refused, a read at the leader, a proposal or a read at a follower
-// (before it is refused for want of a leader), and a Replicate a follower
+// reaches the leader, whether it is appended or refused, a read at the
+// leader, a proposal or a read at a follower (before it is refused for want
+// of a leader), and a Replicate a follower
 // receives. Heartbeats, responses and the other protocol messages do not
 // count. A role change, or a leader that becomes unknown or another one,
 // ends quiesce through exit instead (raft.becomeFollower and the other role
