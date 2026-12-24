@@ -61,9 +61,10 @@ type Membership struct {
 	//
 	// They are exposed here so an operator can read what a shard actually
 	// committed rather than what any one node is configured with — the two
-	// differ exactly when someone edited a node's Config after bootstrap, in
-	// which case the shard's value is the one that governs and the node logs
-	// the disagreement at startup.
+	// differ exactly when someone edited a node's Config after bootstrap. A
+	// replica whose Config disagrees with the committed policy does not run:
+	// a restart gets ErrSessionPolicyMismatch from StartShard, and a joining
+	// replica fails its shard with it.
 	//
 	// A shard bootstrapped before the policy was replicated reports all four
 	// as zero: it has no committed policy and every replica is still running
