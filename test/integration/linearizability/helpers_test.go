@@ -1235,6 +1235,12 @@ type leaderTermGuard struct {
 	// and stop once that has exited, touch it.
 	leaders map[uint64]uint64
 
+	// reported holds, per term, the replicas a violation already named, so a
+	// second leader that stays in place is reported once, not at every poll;
+	// a third replica leading the same term is reported again. Only the
+	// guard goroutine touches it.
+	reported map[uint64]map[uint64]bool
+
 	// mu guards the no-leader-known intervals, which checkLinearizability
 	// reads from the test goroutine.
 	mu sync.Mutex
@@ -1421,7 +1427,8 @@ func (g *leaderTermGuard) check() {
 
 // judge folds one poll into the term-to-leader map and returns a message for
 // each term that two replicas led: two in this poll, or one in this poll and
-// another in any earlier one.
+// another in any earlier one. A term is reported again only when a replica
+// not named by an earlier report of it leads it.
 func (g *leaderTermGuard) judge(obs []leaderObservation) []string {
 	if g.leaders == nil {
 		g.leaders = make(map[uint64]uint64)
@@ -1454,6 +1461,24 @@ func (g *leaderTermGuard) judge(obs []leaderObservation) []string {
 			fmt.Fprintf(&sb, " replica=%d (an earlier poll)", first)
 		}
 		if len(seen) < 2 {
+			continue
+		}
+		if g.reported == nil {
+			g.reported = make(map[uint64]map[uint64]bool)
+		}
+		done := g.reported[term]
+		if done == nil {
+			done = make(map[uint64]bool, len(seen))
+			g.reported[term] = done
+		}
+		fresh := false
+		for r := range seen {
+			if !done[r] {
+				done[r] = true
+				fresh = true
+			}
+		}
+		if !fresh {
 			continue
 		}
 		violations = append(violations, fmt.Sprintf("election safety violated on shard %d: %d leaders in term %d:%s",
@@ -1740,7 +1765,8 @@ func requireConvergedReplicas(t *testing.T, c *testCluster, shardID uint64, time
 
 // TestLeaderTermGuard_RemembersEachTermsLeader feeds the guard two polls in
 // which replica 1 and then replica 2 lead term 3. Neither poll shows two
-// leaders, so only the guard's memory of term 3 can fail it.
+// leaders, so only the guard's memory of term 3 can fail it. Once reported,
+// the same leaders are not reported again; a third leader of term 3 is.
 func TestLeaderTermGuard_RemembersEachTermsLeader(t *testing.T) {
 	leads := func(idx int, replica, term uint64) []leaderObservation {
 		return []leaderObservation{{index: idx, up: true, replicaID: replica, leaderID: replica, term: term, isLeader: true}}
@@ -1754,6 +1780,15 @@ func TestLeaderTermGuard_RemembersEachTermsLeader(t *testing.T) {
 	}
 	if v := g.judge(leads(1, 2, 3)); len(v) != 1 {
 		t.Fatalf("replica 1 and then replica 2 leading term 3 gave %d violations, want 1: %v", len(v), v)
+	}
+	if v := g.judge(leads(1, 2, 3)); len(v) != 0 {
+		t.Fatalf("replica 2 still leading term 3 was reported again: %v", v)
+	}
+	if v := g.judge(append(leads(0, 1, 3), leads(1, 2, 3)...)); len(v) != 0 {
+		t.Fatalf("replicas 1 and 2, already reported for term 3, were reported again: %v", v)
+	}
+	if v := g.judge(leads(2, 5, 3)); len(v) != 1 {
+		t.Fatalf("a third replica leading term 3 gave %d violations, want 1: %v", len(v), v)
 	}
 	if v := g.judge(leads(1, 2, 4)); len(v) != 0 {
 		t.Fatalf("replica 2 leading term 4 after replica 1 led term 3 was judged a violation: %v", v)

@@ -523,7 +523,12 @@ type Config struct {
 	EntryCompressionType CompressionType
 
 	// Quiesce enables quiescence for idle shards, reducing CPU usage when
-	// there are no pending proposals.
+	// there are no pending proposals. A shard is idle when its leader has
+	// seen no proposal, read or replication for ten election timeouts; it
+	// then sends one liveness heartbeat every ten election timeouts instead
+	// of one every heartbeat interval. The cost is that a dead leader is
+	// noticed later: a quiesced follower campaigns only after thirty
+	// election timeouts without a probe, instead of one to two.
 	Quiesce bool
 
 	// OrderedConfigChange has no effect. Membership changes are always

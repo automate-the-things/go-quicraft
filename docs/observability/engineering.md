@@ -344,7 +344,7 @@ carry the recovered value as `panic`, formatted with `fmt.Sprint`, except
 | `quicraft: panic recovered in MetricsCollector; metric discarded, consensus unaffected` | `safeMetricsCollector`, at the 1st, 2nd, 4th, 8th, ... panic | `op`, `recovered_panics`, `stack` |
 | `key rotation loop panic recovered, restarting`, `pending sweep loop panic recovered, restarting` | host | |
 | `shard halted: failure latch tripped, refusing reads and proposals until the shard is reloaded` | host | `shard_id`, `replica_id`, `error` |
-| `panic recovered in a resilient run; resuming it` | shutdown/cleanup paths | |
+| `user code ended a resilient run; resuming it` | shutdown/cleanup paths, on a panic or a `runtime.Goexit` | `panic` (the panic value, or `ErrGoexit`) |
 
 A shard failure additionally reaches `EventListener.OnShardFailed` with the
 typed cause in `ShardFailedInfo.Err` (`WorkerPanicError`, `SMPanicError` and

@@ -472,6 +472,11 @@ var (
 	// empty address.
 	ErrInvalidMember = errors.New("quicraft: invalid member")
 
+	// ErrInvalidNodeIdentity is returned by Host.CloseMemberConnections when
+	// the identity is not "spki:" followed by 64 hex digits, the form
+	// Host.NodeIdentity and NodeIdentityFromCertificate return.
+	ErrInvalidNodeIdentity = errors.New("quicraft: invalid node identity")
+
 	// ErrSnapshotTooLarge is the sentinel form of SnapshotTooLargeError,
 	// returned when an imported snapshot artifact exceeds the configured
 	// MaxSnapshotSize.
