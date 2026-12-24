@@ -12189,7 +12189,6 @@ func TestLeaseRead_ElectionQuorumWithWitnesses_InvalidInput(t *testing.T) {
 	}
 }
 
-
 // TestLeaseRead_ObserverAckDoesNotCountTowardLease pins the member filter in
 // recordLeaseAck: an observer's ack that names a real round and carries a
 // window that would back the lease is still not recorded, while the same ack
