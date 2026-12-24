@@ -398,19 +398,46 @@ func (h *Host) checkRelocateTrees(p *relocatePlan, newRoot string) error {
 	}
 	// The trees are the DataDirs the two replica directories lie in. Only
 	// text is compared: a second name for one directory is allowed, and the
-	// old tree may be gone.
-	oldTree := filepath.Dir(filepath.Dir(filepath.Dir(p.oldReplicaDir)))
-	newTree := filepath.Dir(filepath.Dir(filepath.Dir(p.newReplicaDir)))
+	// old tree may be gone. Both sides are made absolute first: a relative
+	// NodeHostDir against an absolute DataDir is otherwise never nested.
+	oldTree, newTree, err := absolutePair(
+		filepath.Dir(filepath.Dir(filepath.Dir(p.oldReplicaDir))),
+		filepath.Dir(filepath.Dir(filepath.Dir(p.newReplicaDir))))
+	if err != nil {
+		return p.refuse("absolute replica trees", p.newReplicaDir, ErrInvalidOperation)
+	}
 	if pathWithin(oldTree, newTree) || pathWithin(newTree, oldTree) {
 		return p.refuse("old and new trees nest", newTree, ErrInvalidOperation)
 	}
 	// The original is removed whole once the replica has caught up, so the
 	// roots the caller copies between, a DataDir or else the NodeHostDir
 	// holding snapshots/, must not nest either.
-	if oldRoot, known := p.oldRoot(); known && (pathWithin(oldRoot, newRoot) || pathWithin(newRoot, oldRoot)) {
+	oldRoot, known := p.oldRoot()
+	if !known {
+		return nil
+	}
+	oldAbs, newAbs, err := absolutePair(oldRoot, newRoot)
+	if err != nil {
+		return p.refuse("absolute directories", newRoot, ErrInvalidOperation)
+	}
+	if pathWithin(oldAbs, newAbs) || pathWithin(newAbs, oldAbs) {
 		return p.refuse("old and new directories nest", newRoot, ErrInvalidOperation)
 	}
 	return nil
+}
+
+// absolutePair returns a and b as absolute paths, so that pathWithin
+// compares them on one footing.
+func absolutePair(a, b string) (string, string, error) {
+	absA, err := filepath.Abs(a)
+	if err != nil {
+		return "", "", err
+	}
+	absB, err := filepath.Abs(b)
+	if err != nil {
+		return "", "", err
+	}
+	return absA, absB, nil
 }
 
 // oldRoot returns the directory the replica's data lay in before the call
