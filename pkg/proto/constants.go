@@ -537,10 +537,11 @@ func ConfigChangeTypeName(t uint64) string {
 // storage. The reason is Log Matching: a leader that forgets its term in a
 // crash can win the same term again and send a different entry at the same
 // index and term. Raft Figure 2 asks only that currentTerm and votedFor be
-// saved before a server responds to RPCs. Every leader but a sole voter saved them before
-// its RequestVote left; a sole voter wins inside the step that raised its
-// term. The raft package holds a Replicate as ordered while its term is not
-// durable (see IsFreeOrder); this predicate, which sees only the type, cannot.
+// saved before a server responds to RPCs. Every leader but a sole voter saved
+// them before its RequestVote left; a sole voter wins inside the step that
+// raised its term. The raft package holds a Replicate as ordered while its
+// term is not durable (see IsFreeOrder); this predicate, which sees only the
+// type, cannot.
 func IsFreeOrderMessage(msgType uint64) bool {
 	return msgType == Replicate || msgType == Ping ||
 		msgType == Heartbeat || msgType == Quiesce ||
