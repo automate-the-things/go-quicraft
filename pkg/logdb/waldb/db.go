@@ -726,7 +726,9 @@ func resolveBarrierContextBinding(dir string, barrier WALBarrier) error {
 // an acked SaveState can take the whole tree with it (the node then boots with
 // no term and no vote). The deepest PRE-EXISTING ancestor is recorded first so
 // the sync walk covers exactly the created chain. Idempotent for an existing
-// WAL.
+// WAL. A repeat after a failed creation of several levels finds the root
+// existing and syncs only that last directory and its parent, not the levels
+// above them.
 //
 // Under noSync the directory is left to be created lazily on first write, which
 // is why a fresh noSync database may have no root to stamp geometry into yet.
