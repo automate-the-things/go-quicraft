@@ -738,6 +738,57 @@ func TestCloseMember_SweptDialIsNotARefusal(t *testing.T) {
 	}
 }
 
+
+// TestCloseMember_SweptDialReturnsWithoutTheHook verifies that a dial swept by
+// CloseMember while this side's own Verify hook is still running returns at
+// once with errMemberClosed, not when the hook or DialTimeout ends, and that
+// it is not taken for a refusal. The hook is released only afterwards.
+func TestCloseMember_SweptDialReturnsWithoutTheHook(t *testing.T) {
+	ms := newMembers(t, 2)
+	a, b := ms[0], ms[1]
+	// Far past the wait below, so only the sweep can end the dial in time.
+	a.tr.cfg.DialTimeout = 4 * peerProofTestDeadline
+	entered, release := a.hook.holdVerify(t)
+	errc := make(chan error, 1)
+	go func() {
+		_, err := a.tr.getConnection(b.addr(), "")
+		errc <- err
+	}()
+	select {
+	case id := <-entered:
+		if id != b.id {
+			t.Fatalf("held Verify judges %q, want B %q", id, b.id)
+		}
+	case <-time.After(peerProofTestDeadline):
+		t.Fatal("A never started judging its dial to B")
+	}
+	refusalsBefore := a.tr.PeerRefusals()
+
+	if got := a.tr.CloseMember(b.id); got != 1 {
+		t.Fatalf("CloseMember closed %d connections, want 1", got)
+	}
+	var err error
+	select {
+	case err = <-errc:
+	case <-time.After(peerProofTestDeadline):
+		t.Fatal("the swept dial waited on the held Verify hook")
+	}
+	if !errors.Is(err, errMemberClosed) {
+		t.Fatalf("swept dial returned %v, want errMemberClosed", err)
+	}
+	if isRememberedDialRefusal(err) {
+		t.Fatalf("swept dial returned a refusal: %v", err)
+	}
+	if _, remembered := a.tr.dialRefusals.Load(dialRefusalKey{target: b.addr()}); remembered {
+		t.Fatal("the swept dial was remembered as a refusal")
+	}
+	if got := a.tr.PeerRefusals(); got != refusalsBefore {
+		t.Fatalf("PeerRefusals moved from %d to %d over a swept dial", refusalsBefore, got)
+	}
+	release()
+	a.dial(t, b)
+}
+
 // TestCloseMember_DuringAndAfterStop: the call returns, and does not panic,
 // while the transport stops and once it has stopped.
 func TestCloseMember_DuringAndAfterStop(t *testing.T) {
