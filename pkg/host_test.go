@@ -17853,7 +17853,7 @@ func TestStartShard_LosesRaceWithClose(t *testing.T) {
 		// on the closed LogDB, so this start exits through the failed
 		// SaveBootstrap branch and must still report ErrClosed and roll
 		// back. TestStartShard_LosesRaceWithClose_AfterBootstrapSave covers
-		// the post-publication guard after LoadNode.
+		// a start whose save succeeded, which stops before LoadNode.
 		startErr <- h.StartShard(map[uint64]string{1: "127.0.0.1:5000"}, true,
 			create, testShardConfig(1, 1))
 	}()
@@ -17927,8 +17927,10 @@ func (db *bootstrapGateLogDB) SaveBootstrap(shardID, replicaID uint64, b logdb.B
 }
 
 // TestStartShard_LosesRaceWithClose_AfterBootstrapSave: a StartShard whose
-// bootstrap save succeeded before Close ran passes LoadNode, and the
-// post-publication shutdown guard must still roll it back.
+// bootstrap save succeeded before Close ran finds its shard stopped at the
+// metrics registration and must return ErrClosed there, before LoadNode, with
+// the shard rolled back. The check after LoadNode is covered by
+// TestStartShard_CloseAfterMetricsRegistration_Unregisters.
 func TestStartShard_LosesRaceWithClose_AfterBootstrapSave(t *testing.T) {
 	cfg := testHostConfig(t)
 	db := &bootstrapGateLogDB{
@@ -17971,7 +17973,7 @@ func TestStartShard_LosesRaceWithClose_AfterBootstrapSave(t *testing.T) {
 		t.Fatal("Close blocked on the in-flight SaveBootstrap")
 	}
 
-	// Let StartShard continue past the successful save into LoadNode.
+	// Let StartShard continue past the successful save.
 	close(db.release)
 
 	select {
