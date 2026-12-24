@@ -341,3 +341,57 @@ func TestDurableTerm_RefusedSaveKeepsReplicateHeld(t *testing.T) {
 		}
 	}
 }
+
+// TestDurableTerm_HigherTermBeforeCommitKeepsOldReplicateHeld: a sole voter's
+// election update is in flight when a step makes a Replicate of that term and
+// a message of a higher term then arrives. The Replicate stays held through
+// every drain until the higher term is saved: saving the election update
+// alone is not enough, because the current term is the higher one.
+func TestDurableTerm_HigherTermBeforeCommitKeepsOldReplicateHeld(t *testing.T) {
+	p := durableTermPeer(t, 1, false, soleVoterWithObserver(), proto.State{Term: 1})
+	electSingleNodeLeader(t, p)
+	term := p.r.term
+	u, err := p.GetUpdate(true, 0)
+	if err != nil {
+		t.Fatalf("GetUpdate: %v", err)
+	}
+	if u.State.Term != term {
+		t.Fatalf("election update saves term %d, want %d", u.State.Term, term)
+	}
+	// The observer's HeartbeatResp resumes the unanswered probe: a Replicate
+	// of the unsaved term waits in raft.
+	mustHandle(t, p, proto.Message{Type: proto.HeartbeatResp, From: 2, To: 1, Term: term, Origin: proto.OriginRemote})
+	if len(replicatesIn(p.r.msgs)) == 0 {
+		t.Fatal("the HeartbeatResp made no Replicate")
+	}
+	mustHandle(t, p, proto.Message{Type: proto.Heartbeat, From: 2, To: 1, Term: term + 1, Origin: proto.OriginRemote})
+	if p.r.term != term+1 {
+		t.Fatalf("term after the higher-term message = %d, want %d", p.r.term, term+1)
+	}
+	if got := replicatesIn(p.DrainFreeOrderMessages()); len(got) != 0 {
+		t.Fatalf("drain released %d Replicate before any save", len(got))
+	}
+	mustCommit(t, p, u)
+	if got := replicatesIn(p.DrainFreeOrderMessages()); len(got) != 0 {
+		t.Fatalf("drain released %d Replicate with term %d saved but term %d not", len(got), term, term+1)
+	}
+	u2, err := p.GetUpdate(true, 0)
+	if err != nil {
+		t.Fatalf("GetUpdate: %v", err)
+	}
+	if u2.State.Term != term+1 {
+		t.Fatalf("second update saves term %d, want %d", u2.State.Term, term+1)
+	}
+	for i := range u2.Messages {
+		if u2.Messages[i].Type == proto.Replicate && p.FreeOrder(&u2.Messages[i]) {
+			t.Fatalf("Replicate %+v is free-order before term %d is saved", u2.Messages[i], term+1)
+		}
+	}
+	if got := replicatesIn(p.DrainFreeOrderMessages()); len(got) != 0 {
+		t.Fatalf("drain released %d Replicate while term %d is being saved", len(got), term+1)
+	}
+	mustCommit(t, p, u2)
+	if !p.termDurable() {
+		t.Fatalf("term %d not durable after its save", term+1)
+	}
+}
