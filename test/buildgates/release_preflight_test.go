@@ -137,7 +137,6 @@ func TestReleaseAlphaIgnoresAStaleRecord(t *testing.T) {
 	}
 }
 
-
 // TestReleaseIgnoresAnInheritedUpgradeGate pins that release and
 // release-alpha, which run no upgrade gate, clear a REL_UPGRADE_GATE they
 // inherit from the environment: with REL_UPGRADE_GATE=1 set, both still
