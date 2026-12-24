@@ -468,7 +468,7 @@ reaches the same call, so it skips when `crypto/fips140.Enforced()` reports
 
 Four things, all checkable:
 
-1. `quic-go` at v0.60.0 or later. go-quicraft requires v0.66.0.
+1. `quic-go` at v0.60.0 or later. go-quicraft requires v0.67.0.
 2. Build with `-tags fips`. This is not for the curve list: Go filters X25519
    out of the offer under `fips140` mode by itself, and
    `TestHandshakeCurves_InteroperateAcrossBuilds` passes untagged under `only`.
