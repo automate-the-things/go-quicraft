@@ -331,7 +331,7 @@ func TestClusterproof_CheckerPutResult(t *testing.T) {
 		hf := putHandler(func(string, string) (uint64, error) { return got, err },
 			func(format string, args ...any) { died = fmt.Sprintf(format, args...) })
 		rec := httptest.NewRecorder()
-		hf(rec, httptest.NewRequest(http.MethodPost, "/put?k=a&v=1", nil))
+		hf(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/put?k=a&v=1", nil))
 		return rec, died
 	}
 	rec, died := serve(putHash("b", "2"), nil)

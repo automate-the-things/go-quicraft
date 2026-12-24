@@ -341,9 +341,10 @@ test-batch:
 test-crypto:
 	$(call run-tests,$(PKG_CRYPTO))
 
-# test-clusterproof: three replica processes, a random one SIGKILLed and
-# restarted per cycle under concurrent writes; every acknowledged write must
-# be on every replica (#1301). Flags via CLUSTERPROOF_ARGS, e.g.
+# test-clusterproof: three replica processes, one random replica SIGKILLed
+# and restarted per cycle and all three at once in every fourth cycle, under
+# concurrent writes and reads; every acknowledged write must be on every
+# replica (#1301). Flags via CLUSTERPROOF_ARGS, e.g.
 # CLUSTERPROOF_ARGS='-clusterproof.cycles=50 -clusterproof.seed=7'.
 # CLUSTERPROOF_TIMEOUT is go test's -timeout: 600s fits the default 10
 # cycles; the consensus nightly passes a longer one for its 50.
