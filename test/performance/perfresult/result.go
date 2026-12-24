@@ -222,7 +222,9 @@ type ScenarioResult struct {
 	// Errors is the number of operations that failed. They have no latency
 	// sample, so the percentiles cover successful operations only, but the
 	// time they took is in DurationNs. Nil means the count was not recorded:
-	// results written before the field existed read that way.
+	// results written before the field existed read that way, and so do
+	// OpenRaft's, whose harness never writes the count: any failed write ends
+	// its run, so a finished OpenRaft run had none.
 	Errors *int64 `json:"errors,omitempty"`
 }
 
@@ -418,4 +420,15 @@ func CheckComplete(s *BenchmarkSuite) error {
 	sort.Strings(empty)
 	sort.Strings(missing)
 	return &IncompleteSuiteError{System: s.System, Empty: empty, Missing: missing}
+}
+
+// CheckCompleteFor is CheckComplete for a suite that must belong to system:
+// it first refuses, with *SystemMismatchError, a suite that names any other
+// system, since CheckComplete would check it against that system's scenarios
+// (none for an empty or unknown name).
+func CheckCompleteFor(system string, s *BenchmarkSuite) error {
+	if s.System != system {
+		return &SystemMismatchError{Want: system, Got: s.System}
+	}
+	return CheckComplete(s)
 }

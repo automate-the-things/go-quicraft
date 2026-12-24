@@ -130,7 +130,9 @@ make perf-generate PERF_PROFILE=<profile> PERF_SYSTEMS="quicraft dragonboat open
 
 Reading a results file, and generating from one, also refuses a suite with a
 scenario that recorded zero operations or that is missing from the set its
-system runs, and names each such scenario. The documented exceptions below
+system runs, and names each such scenario. It also refuses a file whose suite
+names another system than the file does, and perfcompare refuses such a run
+before saving it. The documented exceptions below
 (OpenRaft has no single-node election rows) are not counted as missing.
 
 Latency percentiles cover successful operations only. A failed operation is

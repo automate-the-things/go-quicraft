@@ -496,9 +496,9 @@ type HostConfig struct {
 	// epochs to retain after rotation. Epochs older than
 	// currentEpoch - MaxRetainedEpochs are purged from memory.
 	// An epoch that retained data still needs is never purged.
-	// Zero means a rotation purges nothing. Whatever the value, saving a
-	// snapshot purges the epochs that no retained log record or snapshot
-	// needs.
+	// Zero means a rotation purges nothing: only a snapshot save of a shard
+	// that uses the WithBarrier barrier purges epochs, those it no longer
+	// needs. When every shard has a barrier of its own, none is purged.
 	// Default: 0.
 	MaxRetainedEpochs uint64
 
@@ -588,7 +588,7 @@ func (hc *HostConfig) Validate() error {
 		}
 	}
 	if hc.KeyRotationInterval > 0 && hc.MaxRetainedEpochs == 0 {
-		slog.Warn("KeyRotationInterval is set but MaxRetainedEpochs is 0: rotation purges nothing; only a snapshot save purges unneeded epochs",
+		slog.Warn("KeyRotationInterval is set but MaxRetainedEpochs is 0: rotation purges nothing; only a snapshot save of a shard that uses this barrier purges unneeded epochs, which otherwise accumulate",
 			"key_rotation_interval", hc.KeyRotationInterval,
 		)
 	}
