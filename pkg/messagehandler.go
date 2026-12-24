@@ -134,13 +134,13 @@ const (
 )
 
 // deliverSnapshotControl delivers a one-shot snapshot control message
-// (SnapshotStatus, or a re-delivered InstallSnapshot) to the shard inbox,
+// (a SnapshotStatus) to the shard inbox by shard ID,
 // retrying briefly when the inbox is transiently full. Unlike regular raft
-// traffic, these messages have no protocol-level retransmission: dropping a
-// status leaves the leader's remote paused in snapshot state until the
-// follower acknowledges or the snapshotTransferTicks backstop runs out, and
-// dropping an install leaves the follower's raft log
-// behind a snapshot it already persisted. Callers run on snapshot/transport
+// traffic, a status has no protocol-level retransmission: dropping it leaves
+// the leader's remote paused in snapshot state until the follower
+// acknowledges or the snapshotTransferTicks backstop runs out. An install a
+// receive injects goes through deliverWithRetry and DeliverLocalTo instead,
+// bound to the node the receive was admitted on. Callers run on snapshot/transport
 // goroutines, never on a step worker, so the bounded sleep is safe. Returns
 // false when delivery still failed after all attempts (shard unloaded, or a
 // persistently saturated inbox).
@@ -166,6 +166,27 @@ func deliverWithRetry(deliver func() bool, notify func()) bool {
 		}
 		time.Sleep(snapshotCtrlDeliverBackoff)
 	}
+}
+
+// createRecvStage creates a snapshot receive's staging directory under
+// stageParent, holding node's write lease, taken without waiting, across the
+// creation of every directory. It returns the operation a failure is reported
+// under: "stage" with ErrShardNotReady when the node has stopped (or an unload
+// is waiting for its leases), so nothing is created, "mkdir" or "stage" with
+// the file-system error otherwise.
+func createRecvStage(node *engine.Node, fsys snapshotFS, stageParent string) (string, string, error) {
+	if !node.TryAcquireWriteLease() {
+		return "", "stage", ErrShardNotReady
+	}
+	defer node.ReleaseWriteLease()
+	if err := fsys.MkdirAll(stageParent, 0o750); err != nil {
+		return "", "mkdir", err
+	}
+	stageDir, err := fsys.MkdirTemp(stageParent, engine.RecvStageDirPattern)
+	if err != nil {
+		return "", "stage", err
+	}
+	return stageDir, "", nil
 }
 
 // HandleMessage delivers each message in the batch to the engine's
@@ -1046,7 +1067,7 @@ func (h *hostMessageHandler) admitSnapshotSender(shardID, replicaID, fromReplica
 	//
 	// Gate 3 is the whole reason this is not a routing-registry lookup. A
 	// snapshot REPLACES this replica's membership (raft.Peer.Handle adopts
-	// Snapshot.Membership, and deliverSnapshotControl injects it OriginLocal so
+	// Snapshot.Membership, and the receive injects its install OriginLocal so
 	// the wire-origin refusal does not apply), which makes the snapshot channel
 	// the one inbound path that can rewrite the authorization source itself.
 	// Resolving the sender from the mutable registry made that a two-step
@@ -1362,7 +1383,15 @@ func (h *hostMessageHandler) HandleSnapshot(chunks []proto.SnapshotChunk, peer t
 					Compression: uint64(existing.Compression),
 				},
 			}
-			if !deliverSnapshotControl(h.engine, shardID, installMsg) {
+			// Delivered to exactly the node this receive was admitted on, as
+			// the main path below delivers its install: by shard ID a
+			// StopShard/StartShard during this receive would hand it to the
+			// NEW incarnation — another replica, possibly — which never
+			// recorded this snapshot.
+			if !deliverWithRetry(
+				func() bool { return h.engine.DeliverLocalTo(node, installMsg) },
+				func() { h.engine.NotifyWork(shardID) },
+			) {
 				slog.Warn("failed to re-deliver InstallSnapshot for persisted snapshot",
 					"shard", shardID,
 					"replica", replicaID,
@@ -1458,21 +1487,25 @@ func (h *hostMessageHandler) HandleSnapshot(chunks []proto.SnapshotChunk, peer t
 	// This is the discipline Host.ImportSnapshot already uses; see
 	// engine.RecvStageDirPrefix for why the receive gets its own staged name
 	// rather than the import one.
+	//
+	// The directories are created under this incarnation's write lease, taken
+	// without waiting. MkdirAll creates every missing parent, so on a node that
+	// StopShard has stopped and RemoveData has already cleared it would
+	// re-create the replica's tree under a shard that no longer exists here.
+	// The lease is refused once the node stops, and an UnloadNode already
+	// waiting for leases refuses it too, so the stage either exists before the
+	// unload settles or is never made. The lease covers only the creation: the
+	// data is written into a directory this receive owns, which an unload's
+	// removal takes with it, and holding the lease across a write and fsync of
+	// the whole snapshot would make StopShard wait on the disk (a network file
+	// system's, possibly) for as long as the write runs.
 	stageParent := filepath.Dir(snapshotDir)
-	if err := fsys.MkdirAll(stageParent, 0o750); err != nil {
-		return &SnapshotReceiveError{
-			ShardID:   shardID,
-			ReplicaID: replicaID,
-			Op:        "mkdir",
-			Err:       err,
-		}
-	}
-	stageDir, err := fsys.MkdirTemp(stageParent, engine.RecvStageDirPattern)
+	stageDir, stageOp, err := createRecvStage(node, fsys, stageParent)
 	if err != nil {
 		return &SnapshotReceiveError{
 			ShardID:   shardID,
 			ReplicaID: replicaID,
-			Op:        "stage",
+			Op:        stageOp,
 			Err:       err,
 		}
 	}
@@ -1524,6 +1557,20 @@ func (h *hostMessageHandler) HandleSnapshot(chunks []proto.SnapshotChunk, peer t
 					"dir", ownedDir)
 				return
 			}
+		} else {
+			// The stage is removed under a lease of its own, taken without
+			// waiting, as it was created. A node stopped since then keeps it:
+			// the unload's RemoveData takes it with the replica's tree, and
+			// otherwise StartShard sweeps it as an orphaned stage.
+			if !node.TryAcquireWriteLease() {
+				slog.Info("snapshot staging directory kept: the shard stopped before the "+
+					"failed receive could remove it",
+					"shard", shardID,
+					"replica", replicaID,
+					"dir", ownedDir)
+				return
+			}
+			defer node.ReleaseWriteLease()
 		}
 		if err := fsys.RemoveAll(ownedDir); err != nil {
 			slog.Debug("snapshot directory cleanup failed",

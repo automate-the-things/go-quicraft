@@ -1077,10 +1077,13 @@ type SnapshotHeader struct {
 }
 ```
 
-All seven fields are big-endian. `Epoch` is the barrier encryption epoch the
-snapshot was saved under (0 means plaintext); the receiver persists it to LogDB
-so recovery can decrypt, and registers it with the barrier's `EpochTracker`
-while the transfer is in flight so the key is not purged underneath it.
+All seven fields are big-endian. `Epoch` is the barrier encryption epoch of the
+streamed bytes, and it is 0 from every current sender: the sender decrypts
+before streaming and sends the snapshot as plaintext inside TLS. The receiver
+does not persist it: it encrypts the artifact under its own barrier as it
+writes it and records its own epoch in `snapshot.meta` and LogDB. A non-zero
+`Epoch` would be registered with the barrier's `EpochTracker` while the
+transfer is in flight, so its key is not purged underneath it.
 
 `From` is the sending replica. The receiver authorizes the transfer from the
 header alone, through `MessageHandler.AuthorizeSnapshot(shard, replica, from,
