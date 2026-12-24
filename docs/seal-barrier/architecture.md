@@ -237,8 +237,9 @@ deployments you are in:
 | a non-nil `SymmetricEncrypter` | the **entire data path**; the root key need never enter process memory | entirely bypassed |
 
 `(nil, nil)` is correct and intended, not an unimplemented stub. Every
-non-hardware strategy returns it, including this repository's `SoftwareStrategy`
-and `NoneStrategy`.
+strategy that seals a root key returns it, including this repository's
+`SoftwareStrategy`. `NoneStrategy` returns a non-nil pass-through encryptor
+instead: it adds an 8-byte zero epoch prefix and encrypts nothing.
 
 Delegation is total. A non-nil encryptor bypasses epoch DEK derivation, the
 `[epoch][algID]` header, the nonce-reuse tracker, the SP 800-38D invocation
