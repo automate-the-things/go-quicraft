@@ -203,8 +203,8 @@ the checker, and a refused or timed-out read still counts. The case logs how
 many reads met the old leader while it still reported that it led: those are
 the reads a lease the old leader wrongly trusted would serve, and a lease check
 forced to pass fails the LeaseRead run on them. A read sent after the
-step-down proves only that the old leader stepped down. With LeaseRead on, the
-isolated-leader phase repeats, up to four times in all, until one probe read
+step-down proves only that the old leader stepped down. With LeaseRead on, an
+isolated-leader phase repeats, up to four runs of each, until one probe read
 has met the old leader while it still reported that it led; a run in which
 none did is reported as skipped, since it did not test the lease, and every
 run logs how often the phase was repeated.

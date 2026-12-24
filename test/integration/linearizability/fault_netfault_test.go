@@ -1417,7 +1417,9 @@ func (w *faultWorkload) staleReadProbe(phase, oldLeader int, oldTerm uint64, maj
 		c.hostsMu.RLock()
 		host := c.hosts[node]
 		c.hostsMu.RUnlock()
-		value = fmt.Sprintf("probe-%d-%d", phase, attempt)
+		// clientID is new for every probe, so a repeat of the phase writes a
+		// value no earlier probe wrote.
+		value = fmt.Sprintf("probe-%d-%d-%d", phase, clientID, attempt)
 		attempt++
 		return w.put(clientID, node, host, staleReadKey, value) == nil
 	})
@@ -1567,7 +1569,7 @@ func runPartitions(t *testing.T, leaseRead bool) {
 
 	// With LeaseRead on, a run tests the lease only if a probe read met the
 	// old leader while it still reported that it led; until one has, an
-	// isolated-leader phase is repeated, at most leaseAttempts times.
+	// isolated-leader phase is repeated, up to leaseAttempts runs of each.
 	const leaseAttempts = 4
 	probes, probeReadsWhileLeader, leaseRepeats := 0, 0, 0
 	for p, ph := range plan {
