@@ -176,7 +176,9 @@ index produces the same result whichever term proposed it.
 - **`Update` may be called more than once per committed batch.** The adapter
   splits the batch at the session expiry checkpoints, and before a session
   entry whose outcome depends on an earlier entry of the same batch (see
-  [Apply pipeline](#apply-pipeline)). Each call is all-or-nothing on its own.
+  [Apply pipeline](#apply-pipeline)). The engine also splits a batch whose
+  commands decompress to more than 64 MiB. Each call is all-or-nothing on its
+  own.
 
 ### Buffer ownership of `Cmd`
 
@@ -271,10 +273,12 @@ Surfaced by `Host.StateMachineHash(shardID) (hash, appliedIndex uint64, ok bool,
   half-applied batch reports a divergence that does not exist.
   `kv.ConcurrentStore` holds every bucket lock across `GetHash`, and its
   `Update` holds every affected bucket's lock across the batch.
-- `StateMachineHash` reads the applied index before the hash, so a concurrent
-  apply makes the pair conservative (older index, newer state) and a comparison
-  rejects it as "not the same index" rather than reporting false divergence.
-  Compare only replicas at the same `appliedIndex`.
+- `StateMachineHash` reads the applied index first and the hash second, and
+  nothing stops an apply in between. The hash can then cover a newer state than
+  `appliedIndex` says, so two healthy replicas can report the same
+  `appliedIndex` with different hashes. Compare replicas at the same
+  `appliedIndex`, while no proposals are in flight on the shard, and repeat a
+  mismatch on a quiet shard before you treat it as a divergence.
 
 ### `NALookup`
 
@@ -476,9 +480,10 @@ func NewStateMachine(
 
 The factory runs once and the type switch runs once; every later call is a
 direct method call on the concrete wrapper. The one `Option` is `WithLogger`,
-which sets the logger for a session policy mismatch; without it, or with `nil`,
-the process `slog` default is used. The adapter's other messages always go to
-the process `slog` default.
+which sets the logger for every message the adapter logs; without it, or with
+`nil`, the process `slog` default is used. `StartShard` always passes the host's
+logger: the one given to `quicraft.WithLogger`, or the one `NewHost` builds from
+`HostConfig.LogConfig`.
 
 `local` is this node's configuration, used only while the shard has no
 replicated policy (a `join=true` replica that has not yet received the shard's
@@ -560,7 +565,8 @@ engine's apply worker with a pre-sized results slice.
    A hole means committed entries were dropped or `lastApplied` was never
    seeded. The engine's apply worker makes the same check against its own
    counter as an equality; the adapter's is an upper bound because an
-   already-applied entry reaching it is the on-disk replay case and is a no-op.
+   already-applied entry reaching it is the on-disk replay case: it is passed
+   to `Update` again, which must be idempotent, and `lastApplied` does not move.
 3. **Policy.** Adopt the shard's replicated session policy, or return
    `ErrSessionPolicyMismatch` when it differs from this node's configuration;
    the shard fails.
@@ -825,15 +831,17 @@ change how a state machine is driven:
 | Field | Default | Effect |
 |---|---|---|
 | `ZeroCopyEntryCmd` | `false` | when true, `Entry.Cmd` aliases engine memory; copy what you retain |
-| `MaxEntrySize` | 8 MiB | cap on one proposal payload and the decompression ceiling on apply; `Validate` rejects values above `proto.MaxEntrySize` (8 MiB) |
+| `MaxEntrySize` | 8 MiB | cap on one proposal payload, checked when it is proposed. Apply bounds decompression by `proto.MaxEntrySize` on every replica, not by this field; `Validate` rejects values above `proto.MaxEntrySize` (8 MiB) |
 | `MaxProposalPayloadSize` | `proto.MaxEntrySize` | user-facing propose limit; the effective limit is `min(MaxProposalPayloadSize, MaxEntrySize)` |
 | `MaxApplyEntrySize` | `config.MaxReplicationPayloadBytes` (16,711,672) | bounds one outbound replication message. Despite the name it does not bound an `Update` call; `Validate` refuses larger values. |
-| `SnapshotEntries` | 100000 | applied entries between automatic snapshots. Zero selects the default; `config.SnapshotsDisabled` turns automatic snapshots off, which also stops snapshot-directory GC, epoch purging and at-rest re-encryption. |
-| `CompactionOverhead` | 5000 | entries kept after compaction; `SnapshotEntries` must exceed it |
+| `SnapshotEntries` | 100000 | applied entries between automatic snapshots. Zero selects the default; `config.SnapshotsDisabled` turns this trigger off. When the byte triggers (`SnapshotLogBytes`, `HostConfig.MaxTotalInMemLogSize`) are off as well, no automatic snapshot runs, which also stops snapshot-directory GC, epoch purging and at-rest re-encryption. |
+| `CompactionOverhead` | 5000 | entries kept after compaction; `SnapshotEntries` must exceed it. With `MaxInMemLogSize` set, fewer are kept when they would hold more than a quarter of it. |
 | `MaxSnapshotSize` | 4 GiB | maximum snapshot file size |
 
-One `Update` call is bounded by `maxEntriesToApplySize`, a fixed 64 MiB constant
-in `pkg/internal/raft/log.go`, with each `Cmd` at most `MaxEntrySize`.
+One `Update` call is bounded twice, each time by a fixed 64 MiB constant:
+`maxEntriesToApplySize` in `pkg/internal/raft/log.go` bounds the batch as stored
+(compressed), and `maxDecodedApplyBatchSize` in `pkg/internal/engine/apply.go`
+bounds its decompressed commands. Each `Cmd` is at most `proto.MaxEntrySize`.
 
 The session limits (`SessionExpiryEntries`, `MaxTotalSessions`,
 `MaxResponsesPerSession`, `MaxSessionsPerOwner`) are bootstrap seeds for a
@@ -860,19 +868,29 @@ These live in the internal package to avoid an import cycle with `pkg`.
 ### Propagation
 
 - An error from your `Update` propagates out of `Apply` and fails the shard;
-  every proposal in the failed batch fails with an `*ApplyError` (`ShardID`,
-  `ReplicaID`, `Err`) that unwraps to yours, so `errors.Is` finds your sentinel.
-- A panic in your code is recovered by the apply worker, logged with its stack,
+  every proposal in the batch that was not yet applied fails with an
+  `*ApplyError` (`ShardID`, `ReplicaID`, `Err`) that unwraps to yours, so
+  `errors.Is` finds your sentinel. Proposals that an earlier `Update` call of
+  the same batch applied get their results.
+- A panic in `Update` is recovered by the apply worker, logged with its stack,
   and fails the shard; every proposal in the batch fails with the `*SMPanicError`
-  itself (`Value`, `Stack`), which matches `ErrShardFailed`. Every other
+  itself (`Value`, `Stack`), which matches `ErrShardFailed`. In a batch split at
+  64 MiB, proposals in parts already applied keep their results. Every other
   proposal pending on the shard fails with `ErrShardFailed`.
 - Those entries are committed and a reload replays them, so each of those
   failures is wrapped in `*MaybeAppliedError` and `MaybeApplied(err)` is true.
   Pending reads get the bare error. Requests arriving after the shard has
   failed are refused with the bare `ErrShardFailed`.
-- A panic in `SaveSnapshot` is the exception: it only reads your state, so the
-  shard keeps running, and the requester gets a `*SnapshotSavePanicError` inside
-  its save error, which does not match `ErrShardFailed`.
+- A panic in `RecoverFromSnapshot` on a running shard is recovered by the
+  snapshot worker and fails the shard with an `*SMPanicError`.
+- A panic in `Sync`, `PrepareSnapshot` or `SaveSnapshot` during a save fails
+  only the save: the shard keeps running, and the requester gets a
+  `*SnapshotSavePanicError` inside its save error, which does not match
+  `ErrShardFailed`.
+- A panic in `Lookup`, `NALookup`, `GetHash`, `Open`, `Close` or the
+  `RecoverFromSnapshot` of a shard start is not recovered. These run on the
+  goroutine that called the `Host` method, so the panic reaches your caller, and
+  ends the process if nothing there recovers it. Return an error instead.
 - `ErrApplyGap` fails the shard, deliberately.
 - Session register and unregister failures are per-entry results, never fatal:
   they are expected on replay (a duplicate register after recovery, a double
@@ -928,8 +946,8 @@ fail-fast path.
 ## Observability
 
 `pkg/sm` and `pkg/sm/kv` emit no logs and no metrics; they run once per applied
-entry. The adapter logs at WARN when it answers `ResultSessionExpired` and when
-a session disappears mid-batch; it logs at ERROR on `ErrApplyGap` and
+entry. The adapter logs at WARN when it answers a session-managed proposal
+`ResultSessionExpired` and when a session disappears mid-batch; it logs at ERROR on `ErrApplyGap` and
 `ErrSessionPolicyMismatch`.
 
 | Signal | Source |
@@ -939,7 +957,7 @@ a session disappears mid-batch; it logs at ERROR on `ErrApplyGap` and
 | cross-replica divergence | `Host.StateMachineHash(shardID)`, which needs `sm.Hasher` |
 | last applied index | `Host.ShardInfo` (`ShardInfo.LastApplied`) |
 
-`StateMachineHash` is the one worth a periodic check: divergence from a
+`StateMachineHash` is the one worth a periodic check, on a quiet shard: divergence from a
 non-deterministic `Update` has no other symptom until a restart replays the log
 differently.
 

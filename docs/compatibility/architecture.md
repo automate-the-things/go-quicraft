@@ -44,8 +44,11 @@ anything. The disk and wire guarantees below hold already.
 | Wire format between nodes | `WireVersion` bumps with every layout change, and each gate reads the closed window `{current, previous}`. Where the data directories carry over, a release is rolled out one node at a time from the release before it and a shard switches through its Raft log ([engineering.md](engineering.md#rolling-upgrade-what-v100-carries)). The upgrade from v1.0.0-rc.1 to v1.0.0-rc.2 wipes every data directory, so it is a whole-cluster cold upgrade ([user.md](user.md#upgrade-path)). Binaries built from different commits before v1.0.0-rc.1 may not interoperate. |
 | Alphas (`-alpha` tags) | None: no data carried over, no rolling upgrade. |
 
-There is no long-term-support line and, before 1.0, no deprecation window and
-no compatibility shim. Pin an exact version and upgrade deliberately.
+There is no long-term-support line. Before 1.0 the exported Go API has no
+deprecation window and no compatibility shim. Disk formats are different: from
+v1.0.0-rc.2 on, a release also reads the layouts of the release before it
+([Format versioning](#format-versioning)). Pin an exact version and upgrade
+deliberately.
 
 ### Released versions
 
@@ -128,8 +131,8 @@ format. Every other text links here instead of restating it.
   reports an in-place change and passes, since those directories are wiped.
 
 The persisted version numbers today are 1 for every format except the exported
-artifact header and the sealed-state MAC, which are 2. Every decoder refuses a
-number it does not read.
+artifact header, the sealed-state MAC and the sealed root key's `HKDFVersion`,
+which are 2. Every decoder refuses a number it does not read.
 
 - Up to and including v1.0.0-rc.1 a disk layout change was made in place: the
   number did not move and the old layout was not read. From v1.0.0-rc.2 a
@@ -151,7 +154,8 @@ number it does not read.
   [wire switch](#open-questions-for-the-owner) (question 3), and a switch exists
   only between two distinct versions: without the bump, nothing tells a member
   that cannot decode the type from one that can. `scripts/check-wire-version.sh`
-  compares layouts only, so it does not catch a missing bump here. `LeaderExec`
+  refuses a release whose set of accepted message, entry or config-change types
+  changed since the last release without the bump. `LeaderExec`
   (28) and `LeaderExecResp` (29) were added without one, before v1.0.0-rc.1.
 - A bump of a persisted version number means a decoder that reads the old
   layout and a supported window that widens rather than moves.
@@ -354,12 +358,13 @@ keypair.
 
 On every host with a transport, identities are required at admission:
 
-- `StartShard(join=false)` requires `Config.MemberIdentities` to name every
-  member (`*InvalidMemberError` naming the replica), with this host's own entry
-  equal to its `NodeIdentity()`, no identity bound to two replicas, and no entry
-  for replica 0.
-- `StartShard(join=true)` on a first start requires at least one entry: the
-  **anchor**, the replicas the joiner accepts its bootstrap snapshot from, each
+- `StartShard(join=false)` on a first start requires `Config.MemberIdentities` to
+  name every member (`*InvalidMemberError` naming the replica), with this host's
+  own entry equal to its `NodeIdentity()`, no identity bound to two replicas,
+  and no entry for replica 0.
+- `StartShard(join=true)` on a first start requires at least one replica other
+  than itself: normally an entry in `Config.MemberIdentities`, the **anchor**,
+  which names the replicas the joiner accepts its bootstrap snapshot from, each
   bound to the identity its connection must present. The snapshot's own
   membership is not trusted for this. On any start, entries beyond the members
   map form the operator anchor the receive gate consults for a sender no held

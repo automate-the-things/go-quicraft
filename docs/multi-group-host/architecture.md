@@ -142,7 +142,7 @@ Host.proposeEntry()
   v
 Engine step worker (shardID % NumWorkers)
   | Drain proposalQ, inboxQ and readIndexQ into reusable buffers
-  | peer.Handle(...) under node.raftMu
+  | peer.Handle(...)   // under node.raftMu while commitPending is set
   | peer.GetUpdate() -> proto.Update
   | Send free-order messages now, before persist (Replicate, Heartbeat, ...)
   |   Ordered messages (VoteResp, HeartbeatResp) wait for the commit worker
@@ -155,7 +155,7 @@ Engine commit worker
   | peer.Commit() -- logReader.Append, advance markers, truncate inmem
   | applyC <- {update, node}
   v
-Engine apply worker -> per-shard goroutine (bounded by a semaphore)
+Engine apply worker -> per-shard goroutine (Apply calls bounded by a semaphore)
   | rsm.Apply(entries) -> session routing, then the user SM
   | callback.OnApplied(shardID, entries, results)
   | commitPending.Store(false); workSignal.Notify()
@@ -313,8 +313,9 @@ What QUIC (RFC 9000) provides here:
 - stream 0 reserved for heartbeats, pre-opened per connection. Heartbeats also
   use a priority channel drained ahead of data, so a large replication batch
   cannot delay one past the election timeout
-- `StreamPoolSize` (default 16) data streams per connection, growable to
-  `MaxStreamPoolSize` (256)
+- `StreamPoolSize` (default 16) data streams per connection, fixed for the
+  connection's lifetime; `MaxStreamPoolSize` (256) is only the largest value
+  validation accepts
 - pooled buffers on the send and receive paths, and `singleflight` to coalesce
   concurrent dials to the same peer
 
@@ -347,8 +348,9 @@ Commit workers (N)  persist entries to LogDB, Peer.Commit()
        |
    apply channels   (max(CommitCBufferSize*4, 256), per worker)
        |
-Apply workers (N)   fan out to per-shard goroutines (channel cap 64),
-                    gated by the MaxApplyWorkers semaphore
+Apply workers (N)   fan out to per-shard goroutines (channel cap 64); each
+                    worker has its own MaxApplyWorkers semaphore, held for
+                    one Apply call (host-wide: NumWorkers x MaxApplyWorkers)
        |
 Snapshot pool       max(NumWorkers/2, 2) workers, async save and recover
 ```
@@ -360,8 +362,9 @@ straight to `applyC`; no `Host` configuration reaches that mode.
 
 Every tier runs under `supervise.Supervise` and restarts on a panic or a
 `runtime.Goexit` (reported as `supervise.ErrGoexit`). A dead worker would
-otherwise stall every shard mapped to it for good, so recovery clears
-`commitPending` for the affected nodes and re-enters the loop on a fresh
+otherwise stall every shard mapped to it for good, so recovery fails
+each shard whose in-flight committed batch cannot be offered again, clears
+`commitPending` for the other affected nodes, and re-enters the loop on a fresh
 goroutine after `supervise.RestartDelay` (100 ms).
 
 Shutdown runs in six ordered steps: stop all nodes (unblocking in-flight
@@ -385,7 +388,9 @@ shard is the obvious handler to write.
 The dispatcher holds no engine lock, so a listener may call any Host method
 except `Close` from a dispatched notification, including the synchronous
 `StopShard`. `Close` waits for the dispatcher to finish, so a listener that
-calls it waits for itself; close the host from another goroutine.
+calls it waits for itself; close the host from another goroutine. A listener
+that waits for a later notification also waits for itself: `ExecuteOnLeader`
+does while no leader is known. Move such work to another goroutine.
 
 `OnSnapshotReceived` and the snapshot-send events are not dispatched. The
 transport runs them synchronously with the transfer and waits for them to
@@ -409,7 +414,7 @@ Lock-free:
 
 - request keys: draws from `math/rand/v2`'s process-wide generator
   (`nextRequestKey`), with no per-Host counter to contend on
-- `Node.commitPending` and `Node.lastApplied`, each padded to 128 bytes (the
+- `Node.commitPending` and `Node.lastApplied`, each padded to at least 128 bytes (the
   adjacent-line prefetch pair on x86 and ARM) to prevent false sharing between
   the step worker, which reads them, and the apply worker, which writes them
 - `nodeState` leader ID, term, last applied and leader flag, all atomics
@@ -440,9 +445,12 @@ The full field tables, with defaults, are in
   `SM.Update` error marks the shard failed. See
   [engineering.md](engineering.md#error-handling-and-shard-failure).
 - `SnapshotEntries`, `SessionExpiryEntries` and `MaxSessionsPerOwner` treat zero
-  as "use the default". Each has a named sentinel for "off". Never snapshotting
-  also means never reclaiming snapshot directories, never purging an old
-  epoch's DEK and never invoking the at-rest barrier.
+  as "use the default". Each has a named sentinel for "off". A zero
+  `SnapshotLogBytes` means half of `MaxInMemLogSize`, or off when that is not a
+  limit; `config.NoLimit` turns it off. Never snapshotting
+  also means never reclaiming snapshot directories, never compacting the log
+  and, with `MaxRetainedEpochs` at 0, never purging an old epoch's DEK. With a
+  barrier configured, the WAL is still encrypted.
 - `CheckQuorum`, `PreVote` and `OrderedConfigChange` are `*bool`; nil means
   enabled.
 - `Config.Witness` and the four session limits are bootstrap seeds. The live
@@ -711,14 +719,18 @@ initial-membership entry itself.
 `join = true` grows an existing shard. The joiner holds no configuration and
 learns one by replicating the log. Its `MemberIdentities` is the operator
 anchor: it must name at least one other replica it may accept the bootstrap
-snapshot from. On an existing member, an operator first adds the joiner with
+snapshot from. On an existing member, an operator adds the joiner with
 `RequestAddNodeWithIdentity` (or `SyncRequestAddNodeWithIdentity`), and the
-config change commits before the joiner catches up.
+config change commits before the joiner catches up. The joiner can be started
+before that, as [Usage](user.md) does, so the larger quorum never waits for a
+replica that is not running.
 
 A replica configured as a witness (`cfg.IsWitness`) or observer
 (`cfg.IsObserver`) must not appear in `members` on a first start: that map seeds
-the voting membership, and naming one is refused with
-`*NonVotingRoleInMembersError`. Bootstrap the voters, then start the witness or
+the voting membership, and the witness or observer that finds itself in it is
+refused with `*NonVotingRoleInMembersError`. A founder that names another
+replica cannot see its role and commits it as a voter.
+Bootstrap the voters, then start the witness or
 observer with `join = true` and add it with `RequestAddWitnessWithIdentity` or
 `RequestAddObserverWithIdentity`.
 

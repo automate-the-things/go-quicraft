@@ -49,14 +49,14 @@ ci-full` compiles and runs every tag. It leaves out `make test-upgrade`,
 |---|---|---|
 | Unit | `unit` (4 shards), then `coverage` | `release.yml` |
 | Integration | `integration` (package shards, plus WAL-sync legs) | `release.yml` (`test/integration/` only) |
-| Process crashes | `toolchain-suites` | `consensus-nightly.yml`, 50 cycles |
+| Process crashes | `toolchain-suites` | `consensus-nightly.yml`, 50 cycles; `release.yml` (`process-crash`, with `test/durable/`) |
 | Rolling upgrade | `toolchain-suites` | `release.yml`, for a tag after `v1.0.0-rc.2` that is not an alpha |
 | Mixed wire versions | `toolchain-suites` | `release.yml` |
 | I/O fault injection | `toolchain-suites` | `release.yml` |
 | Network partition | `netfault` | `consensus-nightly.yml`, `release.yml` |
 | Linearizability under faults | none | `consensus-nightly.yml` |
-| Simulated cluster | `unit` | `consensus-nightly.yml`, with fresh seeds |
-| Fuzz seeds and corpus | `fuzz-seeds`, on the weekly schedule and by hand only | none |
+| Simulated cluster | `unit` | `consensus-nightly.yml`, with fresh seeds; `release.yml` |
+| Fuzz seeds and corpus | `fuzz-seeds`, on the weekly schedule and by hand only | `release.yml` |
 | Fuzz mutation | none | `consensus-nightly.yml`, `release.yml`, `fuzz.yml`, `batch.yml` |
 | FIPS | `fips` | `release.yml` |
 | Soak | `soak`, on the weekly schedule and by hand only | `batch.yml` |
@@ -70,10 +70,9 @@ wire-version paths. Without the label the merge queue is the first run of these
 suites.
 
 `consensus-nightly.yml` runs daily at 02:35 UTC: fresh simulated-cluster seeds
-for 30 minutes, `make ci-netfault`, `make ci-fault-linearizability`, each raft,
-session and engine fuzz target alone for `FUZZ_TIME=360s`, and 50 cycles of
-`make test-clusterproof` on a fresh seed. A failure opens or updates one issue,
-with the commands that replay the failing seeds.
+for 30 minutes, `make ci-netfault`, `make ci-fault-linearizability`, and the
+raft, session and engine fuzz targets for `FUZZ_TIME=180s` each. A failure opens
+or updates one issue, with the commands that replay the failing seeds.
 `nightly.yml` holds the dependency and vulnerability scans; it runs no test
 suite.
 
@@ -143,7 +142,7 @@ majority; the partition primitive catches that mutant.
 | `SetLinkFaults(from, to, LinkFaults{Loss, Duplicate, Delay, Jitter})` | seeded loss, duplication and delay on one directed edge; a non-zero `Jitter` reorders messages on that edge; the zero `LinkFaults` removes the plan |
 | `Decide(shardID, from, to)` | the `Action` (drop, delay, duplicates) for the next message on an edge: a partition drop, else the edge's seeded plan; the transport calls it on every `Send` |
 | `Injected()` | `Counters` of messages dropped, delayed and duplicated since the last `Heal` |
-| `Heal()` | removes every fault, link plans, per-link sequences and counters; register it with `t.Cleanup`, because the state is process-global |
+| `Heal()` | removes every fault, link plans, per-link sequences and the `Injected` counters; register it with `t.Cleanup`, because the state is process-global. `CutDropped`, `Holds` and the snapshot counts are kept for the life of the process, and a copy already held is still in flight until `Pending()` is 0 |
 | `BlockedCount()` | number of installed faults, link plans included |
 
 Drops apply on the sending side, which can express any directed cut, and they
@@ -241,7 +240,7 @@ Every package has a `make fuzz-<pkg>` target and the `quicraft_fuzz` tag:
 | Package | Target | Surface |
 |---|---|---|
 | `pkg/proto` | `fuzz-proto` | Entry, Message, MessageBatch, State, Membership, ConfigChange, Snapshot, SnapshotChunk: round-trip and crash |
-| `pkg/logdb/waldb` | `fuzz-waldb` | WAL record codec and recovery; the replayed record payloads, the COMPACTED and RETIRED files, the WAL format marker and the snapshot record's membership maps, each through its production decoder |
+| `pkg/logdb/waldb` | `fuzz-waldb` | WAL record codec and recovery |
 | `pkg/internal/transport` | `fuzz-transport` | frame headers, heartbeat detection, frames with payload, the message-frame receive path |
 | `pkg/internal/transport/revocation` | `fuzz-revocation` | certificate revocation list parsing |
 | `pkg/internal/session` | `fuzz-session` | session encoding boundaries |
@@ -284,7 +283,7 @@ being trusted.
 
 | Workflow | Starts | Targets | Budget per target |
 |---|---|---|---|
-| `consensus-nightly.yml` | daily | every raft, session and engine target, one at a time (`fuzz-one`) | 360s |
+| `consensus-nightly.yml` | daily | `fuzz-raft`, `fuzz-session`, `fuzz-engine` | 180s |
 | `fuzz.yml` | by hand | the twelve packages in the table above | a calibrated execution count, or the `execs` input |
 | `batch.yml`, `fuzz` job | by hand, `jobs` set to `all` or `fuzz` | every target, over 8 shards | the `fuzztime` input, default 20m |
 
@@ -305,7 +304,6 @@ Durations are for the default tick; they lengthen with the WAL fsync on.
 | Test (`TestLinearizability_…`) | Nodes | Clients | Duration | Fault |
 |---|---|---|---|---|
 | `3Node_Normal` | 3 | 8 | 5s | none |
-| `5Node_Normal` | 5 | 8 | 5s | none |
 | `3Node_SingleKeyContention` | 3 | 8 | 5s | none, one key |
 | `3Node_LeaseRead` | 3 | 8 | 5s | none, LeaseRead path |
 | `3Node_SessionProposal` | 3 | 4 | 5s | none, at-most-once sessions; fails unless a duplicate under a reused series returned |
@@ -317,7 +315,7 @@ Durations are for the default tick; they lengthen with the WAL fsync on.
 | `3Node_LeaderRestart` | 3 | 4 | 12s | leader restarted, rejoins as follower |
 | `5Node_MultipleLeaderFailovers` | 5 | 4 | 15s | two leaders stopped in sequence |
 | `5Node_MembershipAddRemove` | 5 | 4 | 15s | add then remove a node |
-| `5Node_RollingRestart` | 5 | 4 | 20s | each node restarted, never two down |
+| `5Node_RollingRestart` | 5 | 4 | 20s | three followers restarted in turn, never two down; the leader is not restarted |
 | `5Node_HighThroughput` | 5 | 16 | 30s | none |
 
 The rest of the package: `TestRestartedReplicaResumesReplication`
@@ -501,7 +499,9 @@ OS fails before merge.
 `make remote-<target>` rsyncs the working tree to `REMOTE_HOST` (required, no
 default; optional `REMOTE_USER` and `REMOTE_WORKDIR`, default
 `~/ci/go-quicraft`) and runs `make <target>` there, streaming output back. It is
-a pattern rule, so no target needs enrolling.
+a pattern rule, so no target needs enrolling, but one that reads git or
+`build/docker/` fails there; see
+[the overview](overview.md#running-heavyweight-suites-off-box).
 
 Every target runs under `-race`, and the integration suites stand up multi-node
 QUIC clusters. On a busy workstation that contention expires the 30-second
@@ -509,7 +509,7 @@ catch-up waits, and the failures read as Raft defects. Point `REMOTE_HOST` at
 the machine CI runs on, so a local failure and a CI failure mean the same thing.
 
 The sync uses `--delete`, so a file removed locally cannot linger remotely and
-turn a broken build green. `.git` is excluded: the target ships the working
+turn a broken build green. `.git` and `build/` are excluded: the target ships the working
 tree including uncommitted edits, and nothing on the remote can run a git
 operation against this repository's history.
 

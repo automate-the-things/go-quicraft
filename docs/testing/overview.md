@@ -58,7 +58,8 @@ passes `-short`, so no `testing.Short()` guard skips a test there.
 Unit tests keep filesystem state in `t.TempDir()` and never modify the host. Most use the in-memory LogDB or a mock.
 `make test` runs `go test ./...` with no build tags, which also picks up the
 untagged tests under `test/` (the injector self-tests, the `test/netport`,
-`test/proposer` and `test/membership` helpers' own tests, `test/buildgates`
+`test/proposer`, `test/membership`, `test/electionbudget` and (on Linux)
+`test/lockedmem` helpers' own tests, `test/buildgates`
 and the `test/releasability` gate).
 
 ### Integration and E2E tests
@@ -177,7 +178,7 @@ trackers := cluster.startShard(1)
 ```
 
 Tests poll instead of sleeping: `waitForClusterLeader`, `waitForSingleLeader`,
-`waitForLeader`, `waitForApplied`, `waitForReplication`,
+`waitForReplication`,
 `waitForMembershipSize`, `waitForMembershipConverged`, `waitForNodeData`,
 `waitForSnapshotArtifact`, and the generic `waitForCondition` /
 `waitForConditionDiag`.
@@ -185,13 +186,15 @@ Tests poll instead of sleeping: `waitForClusterLeader`, `waitForSingleLeader`,
 | Budget | Value | Source |
 |---|---|---|
 | `defaultTimeout` | 15s | one ordinary operation |
-| `leaderElectionTimeout` | 30 election rounds, 30s at the suite's settings | `electionbudget.LeaderElection` |
-| `failoverTimeout` | 20 election rounds, 20s | `electionbudget.Failover` |
+| `leaderElectionTimeout` | 30 election rounds, 30s at the default tick | `electionbudget.LeaderElection` |
+| `failoverTimeout` | 20 election rounds, 20s at the default tick | `electionbudget.Failover` |
 
 An election round is twice `ElectionRTT` ticks, because Raft randomises the
 election timer over `[ElectionRTT, 2*ElectionRTT)`. The suite runs at
-`RTTMillisecond=50` and the default `ElectionRTT=10`, so one round is 1s. A cold
-start gets the larger budget because it pays for connection handshakes first.
+`RTTMillisecond=50` and the default `ElectionRTT=10`, so one round is 1s. In the
+WAL-sync pass (`QUICRAFT_IT_WAL_SYNC=1`) the tick is 500ms, so that an election
+timeout outlasts a slow fsync: one round is 10s and the two budgets are 300s and
+200s. A cold start gets the larger budget because it pays for connection handshakes first.
 
 ### E2E test files
 
@@ -270,13 +273,17 @@ default; `REMOTE_USER` and `REMOTE_WORKDIR` are optional) and runs
 
 ```
 make remote-ci-integration REMOTE_HOST=build-host.example
-make remote-integration-test REMOTE_HOST=build-host.example
-make remote-test REMOTE_HOST=build-host.example REMOTE_WORKDIR='~/ci/qr-myfeature'
+make remote-test-raft REMOTE_HOST=build-host.example
+make remote-test-transport REMOTE_HOST=build-host.example REMOTE_WORKDIR='~/ci/qr-myfeature'
 make remote-tools REMOTE_HOST=build-host.example   # one-time scanner install
 ```
 
-`.git` is not copied, so `remote-ci` and `remote-ci-full` fail:
-`check-tool-versions` reads git.
+`.git` and `build/` are not copied. A target that reads git fails there
+(`remote-ci`, `remote-ci-full`, `remote-lint-gates`, `remote-test-upgrade`), and
+so does one that needs the devcontainer files under `build/docker/` (every image
+target such as `remote-integration-test`, and `remote-test`, whose
+`test/buildgates` tests read them). Use `remote-ci-integration` for the
+integration suites.
 
 Develop with targeted local runs; do final verification through the Makefile
 targets on the remote host. Why is in
@@ -325,7 +332,7 @@ meet the per-package coverage floor. `GO_TEST_PKGS=./pkg/seal` narrows `test`,
 | `ci-nextwire` | `quicraft_nextwire` | the `TestNextWire_` cases of `./pkg/`: replicas on two wire versions in one cluster |
 | `ci-netfault` | `integration quicraft_netfault` | `./test/integration/e2e/...`, `./test/integration/host/...` and `./pkg/internal/transport/...`; then the `TestFaults_` evidence checks that start no cluster |
 | `ci-fault-linearizability` | `integration quicraft_netfault` | every `TestFaults_` case: loss, delay, duplication, reordering and partitions under a linearizability check. `QUICRAFT_FAULT_SEED=<logged seed>` replays one |
-| `fuzz-proto`, `fuzz-transport`, `fuzz-waldb`, `fuzz-seal`, `fuzz-session`, `fuzz-raft`, `fuzz-batch`, `fuzz-shamir`, `fuzz-engine`, `fuzz-revocation`, `fuzz-kv` | `quicraft_fuzz` | every target in the package, one at a time, for `FUZZ_TIME` (60s) each |
+| `fuzz-proto`, `fuzz-transport`, `fuzz-waldb`, `fuzz-seal`, `fuzz-session`, `fuzz-raft`, `fuzz-batch`, `fuzz-shamir`, `fuzz-engine`, `fuzz-revocation`, `fuzz-kv`, `fuzz-rsm` | `quicraft_fuzz` | every target in the package, one at a time, for `FUZZ_TIME` (60s) each |
 | `fuzz-all` | `quicraft_fuzz` | all of the above |
 | `ci-fuzz-seeds` | `quicraft_fuzz` | `-run=Fuzz` over `./...`: seeds and committed corpus only |
 | `ci-fuzz-mutation` | `quicraft_fuzz` | a fixed execution count per target, over the packages in `FUZZ_MUT_PKGS` |
@@ -349,13 +356,13 @@ meet the per-package coverage floor. `GO_TEST_PKGS=./pkg/seal` narrows `test`,
 | `vet` | `go vet ./...` |
 | `lint` | `check-lint-toolchain`, `fmt`, `go vet`, then `golangci-lint run --build-tags benchmark` in the same modules as `ci-modules` with the root's config |
 | `lint-gates` | `actionlint`, then `api-check` |
-| `actionlint` | the pinned actionlint, with `shellcheck`, over `.github/workflows/` |
+| `actionlint` | the pinned actionlint, with `shellcheck`, over `.github/workflows/`; `code-review.yml` is checked without `shellcheck` |
 | `api-check` | the exported API of every public package (root module and `contrib/dragonboat`) against the last `v*` tag with the pinned `apidiff`; from v1.0.0 an incompatible change fails unless `VERSION` is a new major ([compatibility/engineering.md](../compatibility/engineering.md#exported-api-gate)) |
 | `no-mutants` | fails if `if false {`, `MUTANT` or `MUTATION` appears in non-test Go under `pkg/`, `test/`, `contrib/` |
 | `security` | `gosec`, `vuln` (govulncheck), `modverify` (`go mod verify`), `trivy` (filesystem scan) |
 | `trivy-image`, `nancy`, `security-sarif` | opt-in scans outside `ci` |
 | `integration-test-sbom` | the release SBOM tests, then the release SBOM generator on the checkout |
-| `deps-check` | every module's direct dependencies against their latest release |
+| `deps-check` | every module's direct dependencies: fails when a newer release is at least 7 days old, or when a version in use has a known vulnerability |
 
 ### Docker
 

@@ -58,12 +58,12 @@ Zero-valued fields take the defaults below (`SetDefaults`).
 | `StreamReadIdleTimeout` | `time.Duration` | 30s | how long a read waits at a clean frame boundary before re-checking the connection; not a stream lifetime |
 | `MaxMessageReceiveMemory` | `int64` | 512 MB (derived) | aggregate heap budget for inbound message frames. Each frame reserves its declared length, plus any decompression delta, times `proto.MaxDecodeMemoryFactor` (8) before its body is read (`proto.FrameDecodeCharge`), so a peer cannot declare a huge frame and withhold it. Zero derives the default as `MessageReceiveBudgetFrames` maximum-size frame charges (128 MB each). An explicit value wins; one below a single maximum-size frame charge is rejected with `*config.MaxMessageReceiveMemoryTooSmallError`. One peer may hold at most a quarter of it, never less than one maximum-size frame. |
 | `MessageReceiveBudgetFrames` | `int` | 4 | maximum-size frames the derived `MaxMessageReceiveMemory` default admits at once; ignored when `MaxMessageReceiveMemory` is set |
-| `MaxSnapshotReceiveRate` | `int64` | 256 MB/s | inbound snapshot bandwidth; a non-zero value below 64 KB/s is rejected |
+| `MaxSnapshotReceiveRate` | `int64` | 256 MB/s | inbound bandwidth of each snapshot transfer, not of the host; the host-wide ceiling is this times `MaxConcurrentSnapshotReceives`. A non-zero value below 64 KB/s is rejected. The wait per chunk is at most 5 s, so with 2 MB chunks a rate below about 410 KB/s is exceeded. |
 | `MaxConcurrentSnapshotReceives` | `int` | 4 | concurrent inbound snapshot transfers |
 | `MaxSnapshotReceiveMemory` | `int64` | 1 GB | in-flight snapshot chunk memory |
 | `MaxDecompressedSize` | `uint32` | 16 MB | Snappy decompression ceiling; must equal the transport's frame size, any other value is rejected |
 | `SendBatchMaxSize` | `int` | 64 KB | initial capacity of pooled send buffers; it does not cap a batch |
-| `UDPRecvBufSize` / `UDPSendBufSize` | `int` | 7 MB each | socket buffers. Zero takes the default; a negative value skips the `setsockopt` and leaves the OS default. |
+| `UDPRecvBufSize` / `UDPSendBufSize` | `int` | 7 MB each | socket buffers. Zero takes the default. A negative value skips go-quicraft's own `setsockopt`, but `quic-go` still tries to raise a smaller buffer to 7 MiB, so these settings are useful only to ask for more. |
 | `Enable0RTT` | `bool` | false | QUIC 0-RTT. 0-RTT data is replayable, and the receive path refuses message frames and snapshots that arrive over it. |
 | `DisableCompression` | `bool` | false | turn off Snappy for message frames (benchmarking) |
 | `TransportDisabled` | `bool` | false | set by `WithoutTransport()`; skips mTLS validation and does not build the transport |
@@ -105,7 +105,8 @@ returns `*MTLSReloadError` and changes nothing; see
 [the Host API](../multi-group-host/api.md#live-mtls-reload). The fixed settings
 above are unchanged by a reload. With revocation enabled, the checker's
 issuer set is replaced in the same step; an issuer it drops is kept only to
-check the established connections it admitted, until the last one closes.
+check the established connections it admitted, until the last one closes and
+no loaded CRL is signed by it.
 
 The transport keeps the material in one atomically swapped value. The
 listener's `GetConfigForClient` and each dial read it at the start of a
@@ -179,6 +180,13 @@ in the bundle at all is refused with `ErrNoIssuerCertificate` instead.
 The check is installed as `VerifyConnection`, so resumed sessions are checked
 too, and live connections are re-checked every 30 seconds.
 
+The error names in this section are internal to go-quicraft and cannot be
+matched from an application. Look for their text in the log. A refused load is
+the WARN `CRL reload failed`, or `initial CRL reload failed` at startup, and
+does not stop the host. `ErrNoCRLForIssuer` reads `revocation: no loaded CRL is
+signed by the certificate's issuer; revocation status unknown`; `ErrCRLStale`
+reads `revocation: no fresh CRL loaded; revocation status unknown`.
+
 ### Peer verification
 
 `quicraft.WithPeerVerifier(v quicraft.PeerVerifier) quicraft.HostOption` sets
@@ -201,7 +209,8 @@ the proof it received, with the peer's verified certificate chain (leaf first)
 and the value the peer proved over, to its `Verify`. A nil error accepts the
 peer. A proof is 1 to `quicraft.MaxPeerProofSize` (65,535) bytes the transport
 never reads: go-quicraft names no algorithm. Both calls run under the
-exchange's context, bounded by the transport's 5-second dial timeout, and may run
+exchange's context, bounded by the transport's 5-second dial timeout, which
+both ends' calls and the handshake share, and may run
 concurrently for different connections; a call that outlives it refuses the
 peer. The exporter labels, `EXPERIMENTAL quicraft peer proof v1 dialer` and
 `EXPERIMENTAL quicraft peer proof v1 acceptor`, and the proof frame are fixed
@@ -247,7 +256,7 @@ snapshot being sent to it is aborted and sent again. See
 | Error or signal | Raised when |
 |---|---|
 | `config.ErrMTLSConfigRequired` (`*MTLSConfigRequiredError`) | the transport is enabled with no `MTLSConfig` |
-| `*config.ValidationError` | a limit, the mTLS material or the revocation configuration is invalid; `Field` names it |
+| `*config.ValidationError` | a limit, the mTLS material or the revocation configuration is invalid; `Field` names it. A `MaxMessageReceiveMemory` below one maximum-size frame charge returns `*config.MaxMessageReceiveMemoryTooSmallError` instead |
 | `quicraft.ErrMemberIdentityRequired` | a member admission on a host with a transport names no node identity |
 | `quicraft.ErrSharedPeerCertificate` (`*quicraft.SharedPeerCertificateError`) | `StartShard` or a membership add where the local leaf also covers another member's host; `CoveredPeers` names them |
 | `*quicraft.SnapshotSendError` / `*quicraft.SnapshotReceiveError` | a snapshot transfer failed |

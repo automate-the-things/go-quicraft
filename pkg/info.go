@@ -340,7 +340,7 @@ type RemotesDiag struct {
 }
 
 // HealthStatus describes the overall health of a Host instance. The Status
-// field is one of "ok", "degraded", "sealed", or "unhealthy".
+// field is one of "ok", "degraded", "sealed", "not-ready", or "unhealthy".
 type HealthStatus struct {
 	// Status is the aggregate health verdict: "ok", "degraded",
 	// "not-ready", "sealed", or "unhealthy". "not-ready" means at least one
