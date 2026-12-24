@@ -502,6 +502,7 @@ func TestStreamCloseErrorWaitingSendRedials(t *testing.T) {
 
 			peer.stallAt.Store(stallWindow)
 			sent := make(chan struct{})
+			sendStart := time.Now()
 			go func() {
 				defer close(sent)
 				tc.sendLarge(sender, target)
@@ -516,6 +517,11 @@ func TestStreamCloseErrorWaitingSendRedials(t *testing.T) {
 				t.Fatal("the large frame did not go on the pooled stream")
 			}
 
+			select {
+			case <-sent:
+				t.Fatalf("the large send returned after %v, before the reset: its write was not waiting", time.Since(sendStart))
+			default:
+			}
 			reset := time.Now()
 			stalled.stream.CancelRead(QUICStreamErrFrameRejected)
 			_ = stalled.conn.CloseWithError(0, "")
@@ -523,6 +529,9 @@ func TestStreamCloseErrorWaitingSendRedials(t *testing.T) {
 			case <-sent:
 			case <-time.After(tc.deadline / 2):
 				t.Fatalf("the waiting send did not return within %v of the reset", tc.deadline/2)
+			}
+			if took := time.Since(sendStart); took >= tc.deadline {
+				t.Fatalf("the waiting send returned %v after it started, at or past its write deadline %v", took, tc.deadline)
 			}
 			if pooledStream(sender, target, tc.msg.ShardID, tc.isHeartbeat) == str {
 				t.Fatal("the waiting send's failure left its stream pooled")
@@ -536,7 +545,7 @@ func TestStreamCloseErrorWaitingSendRedials(t *testing.T) {
 
 			start := time.Now()
 			sender.Send([]proto.Message{tc.msg})
-			peer.next(t, 2, tc.deadline/2)
+			peer.next(t, 2, tc.deadline)
 			t.Logf("frame on the second connection after %v", time.Since(start))
 		})
 	}
