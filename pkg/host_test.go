@@ -841,12 +841,18 @@ func TestHostClose_HandoffIsBoundedByShutdownTimeout(t *testing.T) {
 // that Drain wins drainOnce with its own ShutdownTimeout. Close and Drain
 // share Close's deadline: Close must still return within ShutdownTimeout
 // plus slack, not wait out the later Drain's full timer.
+//
+// The slack covers the teardown after the drain, which on a loaded host can
+// take a few hundred milliseconds by itself. The fault this guards against
+// returns at drainAfter plus a full ShutdownTimeout (2.9 s here), well past
+// ShutdownTimeout plus slack (2.5 s), so a slow teardown passes and the fault
+// still fails.
 func TestHostClose_ConcurrentDrainKeepsCloseDeadline(t *testing.T) {
 	const (
 		electionRTT     = 400 // 4s at transferRTTMillis
-		shutdownTimeout = 300 * time.Millisecond
-		drainAfter      = 250 * time.Millisecond
-		slack           = 150 * time.Millisecond
+		shutdownTimeout = 1500 * time.Millisecond
+		drainAfter      = 1400 * time.Millisecond
+		slack           = 1000 * time.Millisecond
 	)
 	c := newCloseCluster(t, electionRTT, shutdownTimeout)
 	leaderID, _ := c.agreedLeader(30 * time.Second)
@@ -17831,7 +17837,7 @@ func TestStartShard_LosesRaceWithClose(t *testing.T) {
 		// on the closed LogDB, so this start exits through the failed
 		// SaveBootstrap branch and must still report ErrClosed and roll
 		// back. TestStartShard_LosesRaceWithClose_AfterBootstrapSave covers
-		// the post-publication guard after LoadNode.
+		// a start whose save succeeded, which stops before LoadNode.
 		startErr <- h.StartShard(map[uint64]string{1: "127.0.0.1:5000"}, true,
 			create, testShardConfig(1, 1))
 	}()
@@ -17905,8 +17911,10 @@ func (db *bootstrapGateLogDB) SaveBootstrap(shardID, replicaID uint64, b logdb.B
 }
 
 // TestStartShard_LosesRaceWithClose_AfterBootstrapSave: a StartShard whose
-// bootstrap save succeeded before Close ran passes LoadNode, and the
-// post-publication shutdown guard must still roll it back.
+// bootstrap save succeeded before Close ran finds its shard stopped at the
+// metrics registration and must return ErrClosed there, before LoadNode, with
+// the shard rolled back. The check after LoadNode is covered by
+// TestStartShard_CloseAfterMetricsRegistration_Unregisters.
 func TestStartShard_LosesRaceWithClose_AfterBootstrapSave(t *testing.T) {
 	cfg := testHostConfig(t)
 	db := &bootstrapGateLogDB{
@@ -17949,7 +17957,7 @@ func TestStartShard_LosesRaceWithClose_AfterBootstrapSave(t *testing.T) {
 		t.Fatal("Close blocked on the in-flight SaveBootstrap")
 	}
 
-	// Let StartShard continue past the successful save into LoadNode.
+	// Let StartShard continue past the successful save.
 	close(db.release)
 
 	select {

@@ -144,7 +144,15 @@ type DiskStateMachine interface {
 	// Open initializes the state machine and returns the last applied index.
 	// If this is a fresh start, returns 0. The initialDir is the working
 	// directory assigned by QuicRaft for persistent storage. The stopper
-	// channel signals cancellation.
+	// channel signals cancellation: Host.Close closes it while Open runs, and
+	// an Open that sees it closed should return an error. StopShard cannot
+	// reach an Open still running, as the shard is loaded only after Open
+	// returns.
+	//
+	// When Open returns an error, or the shard fails to start after it,
+	// Close is still called, once, so release whatever Open acquired before
+	// it failed. Close is also called, without Open, when the host refuses
+	// the shard before opening it.
 	Open(ctx context.Context, initialDir string, stopper <-chan struct{}) (uint64, error)
 
 	// Update applies committed entries (all-or-nothing semantics).
@@ -186,7 +194,8 @@ type DiskStateMachine interface {
 // so GetHash must synchronize with Update and hash the state either before or
 // after a batch, never part-way through one. A hash of a half-applied batch
 // reports a divergence between replicas that does not exist. kv.ConcurrentStore
-// does this by holding every bucket lock across both Update and GetHash.
+// does this by holding the lock of every affected bucket across Update, and
+// every bucket lock across GetHash.
 type Hasher interface {
 	// GetHash returns a hash of the state machine's current state.
 	GetHash() (uint64, error)

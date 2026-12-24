@@ -5,10 +5,13 @@ package clusterproof
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -240,24 +243,17 @@ func TestClusterproof_Node(t *testing.T) {
 //	GET  /snap         this process's snapshot record (snapStatus), as JSON
 //
 // Any error is a 503 with the error text; the harness never counts one as an
-// acknowledgement.
+// acknowledgement. A put whose result is another entry's ends the process
+// (putHandler).
 func nodeHandler(h *quicraft.Host) http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /put", func(w http.ResponseWriter, r *http.Request) {
-		k, v := r.URL.Query().Get("k"), r.URL.Query().Get("v")
+	mux.HandleFunc("POST /put", putHandler(func(k, v string) (uint64, error) {
 		// Pinned: the harness addresses this replica on purpose (it may be
 		// a follower, which forwards to the leader), and Temporary retries
 		// only what clears on its own, an election in flight included.
 		res, err := proposer.TryWith(proposer.Pinned(h), shardID, encodePut(k, v), nodeOpTimeout, quicraft.Temporary)
-		if err == nil && res.Value != uint64(len(v)) {
-			err = fmt.Errorf("put(%s) acknowledged with Value=%d, want %d", k, res.Value, len(v))
-		}
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusServiceUnavailable)
-			return
-		}
-		w.WriteHeader(http.StatusOK)
-	})
+		return res.Value, err
+	}, nodeDie))
 	mux.HandleFunc("GET /get", func(w http.ResponseWriter, r *http.Request) {
 		out, err := proposer.TryReadWith(proposer.Pinned(h), shardID, r.URL.Query().Get("k"), nodeOpTimeout, quicraft.Temporary)
 		if err != nil {
@@ -302,4 +298,53 @@ func nodeHandler(h *quicraft.Host) http.Handler {
 		_, _ = w.Write(b)
 	})
 	return mux
+}
+
+// putHandler serves POST /put with propose, which commits put(k, v) and
+// returns its result. A proposal that fails is a 503: the harness does not
+// count the put as acknowledged and goes on to its next write. A result that is not the hash of this put's own key and value (another
+// entry's result) is a fault, not unavailability: die ends the process
+// (nodeDie in a replica), so the harness fails the run on an exit it did
+// not cause.
+func putHandler(propose func(k, v string) (uint64, error), die func(format string, args ...any)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		k, v := r.URL.Query().Get("k"), r.URL.Query().Get("v")
+		got, err := propose(k, v)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+			return
+		}
+		if err := checkPutResult(k, v, got); err != nil {
+			die("%v", err)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}
+}
+
+// TestClusterproof_CheckerPutResult: a wrong put result ends the replica
+// process (die is called and nothing is answered), while a failed proposal
+// stays a 503 and a correct result a 200.
+func TestClusterproof_CheckerPutResult(t *testing.T) {
+	serve := func(got uint64, err error) (*httptest.ResponseRecorder, string) {
+		var died string
+		hf := putHandler(func(string, string) (uint64, error) { return got, err },
+			func(format string, args ...any) { died = fmt.Sprintf(format, args...) })
+		rec := httptest.NewRecorder()
+		hf(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/put?k=a&v=1", nil))
+		return rec, died
+	}
+	rec, died := serve(putHash("b", "2"), nil)
+	if !strings.Contains(died, "the hash of its own key and value") {
+		t.Fatalf("a wrong put result did not end the process: die message %q", died)
+	}
+	if rec.Code == http.StatusServiceUnavailable || rec.Body.Len() != 0 {
+		t.Fatalf("a wrong put result was answered (%d %q), want no answer", rec.Code, rec.Body.String())
+	}
+	if rec, died := serve(0, errors.New("no leader")); died != "" || rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("a failed proposal = (%d, die %q), want a 503 and no exit", rec.Code, died)
+	}
+	if rec, died := serve(putHash("a", "1"), nil); died != "" || rec.Code != http.StatusOK {
+		t.Fatalf("a correct put result = (%d, die %q), want a 200", rec.Code, died)
+	}
 }

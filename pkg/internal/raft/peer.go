@@ -164,6 +164,10 @@ type Peer struct {
 	// apply path does not always reach syncLeaderID); read by RoleMismatch.
 	roleMismatch atomic.Bool
 
+	// beforePublish is a test seam: runs between the role latch and the
+	// membership store; nil in production.
+	beforePublish func()
+
 	// readyTerm is the term computeReadReady last found ready, and
 	// readyProbeTerm/readyProbeCommit the (term, committed) it last found NOT
 	// ready. Readiness is monotonic within a term — the commit index never
@@ -538,6 +542,9 @@ func (p *Peer) publishMembership() {
 	if p.membership.isMember(p.replicaID) &&
 		p.membership.isWitness(p.replicaID) != p.r.isWitness {
 		p.roleMismatch.Store(true)
+	}
+	if p.beforePublish != nil {
+		p.beforePublish()
 	}
 	p.membershipSnap.Store(snap)
 }
