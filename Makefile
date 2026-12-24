@@ -345,9 +345,12 @@ test-crypto:
 # restarted per cycle under concurrent writes; every acknowledged write must
 # be on every replica (#1301). Flags via CLUSTERPROOF_ARGS, e.g.
 # CLUSTERPROOF_ARGS='-clusterproof.cycles=50 -clusterproof.seed=7'.
+# CLUSTERPROOF_TIMEOUT is go test's -timeout: 600s fits the default 10
+# cycles; the consensus nightly passes a longer one for its 50.
+CLUSTERPROOF_TIMEOUT ?= 600s
 .PHONY: test-clusterproof
 test-clusterproof:
-	$(GOTEST) -tags=integration -timeout=600s $(CLUSTERPROOF_DIR)/... $(if $(CLUSTERPROOF_ARGS),-args $(CLUSTERPROOF_ARGS))
+	$(GOTEST) -tags=integration -timeout=$(CLUSTERPROOF_TIMEOUT) $(CLUSTERPROOF_DIR)/... $(if $(CLUSTERPROOF_ARGS),-args $(CLUSTERPROOF_ARGS))
 
 # integration-test-clusterproof-harness: the SPEC row's feature target; the
 # harness runs its replicas as host processes, so it needs no container.
@@ -658,6 +661,24 @@ define fuzz-pkg
 	done
 endef
 
+# fuzz-list and fuzz-one: one package's fuzz targets, and one target alone,
+# for a caller that runs each target by itself, so that a target which stops
+# keeps the rest of its package from running no less (the consensus nightly).
+#   make -s fuzz-list FUZZ_PKG=./pkg/internal/raft
+#   make fuzz-one FUZZ_PKG=./pkg/internal/raft FUZZ_TARGET=FuzzX FUZZ_TIME=360s
+.PHONY: fuzz-list
+fuzz-list:
+	@set -u; $(FUZZ_SH); \
+	if [ -z "$(FUZZ_PKG)" ]; then echo "fuzz-list: FUZZ_PKG is required" >&2; exit 2; fi; \
+	fuzz_targets "$(FUZZ_PKG)"
+
+.PHONY: fuzz-one
+fuzz-one:
+	@set -u; $(FUZZ_SH); \
+	if [ -z "$(FUZZ_PKG)" ] || [ -z "$(FUZZ_TARGET)" ]; then echo "fuzz-one: FUZZ_PKG and FUZZ_TARGET are required" >&2; exit 2; fi; \
+	echo "==> $(FUZZ_PKG) $(FUZZ_TARGET)"; \
+	fuzz_run "$(FUZZ_PKG)" "$(FUZZ_TARGET)" -fuzztime=$(FUZZ_TIME)
+
 .PHONY: fuzz-proto
 fuzz-proto:
 	$(call fuzz-pkg,./pkg/proto)
@@ -720,8 +741,8 @@ ci-fuzz-seeds:
 # ============================================================================
 # Bounded mutation fuzzing — the release gate
 #
-# A short regression pass per target, not a search; the nightly fuzz.yml does
-# the searching. The budget is an execution count (-fuzztime=<N>x) because a
+# A short regression pass per target, not a search; fuzz.yml, dispatched by
+# hand, does the searching. The budget is an execution count (-fuzztime=<N>x) because a
 # duration budget can end in a spurious "context deadline exceeded" at shutdown.
 # -parallel=2 keeps concurrent gates on one runner from starving each other.
 # ============================================================================
@@ -731,7 +752,7 @@ FUZZ_MUT_PKGS ?= ./pkg/proto ./pkg/internal/transport ./pkg/internal/session \
                  ./pkg/crypto/shamir ./pkg/internal/engine \
                  ./pkg/internal/transport/revocation ./pkg/sm/kv \
                  ./pkg/internal/rsm
-# Each budget is the nightly's depth divided by FUZZ_MUT_DIVISOR.
+# Each budget is fuzz.yml's depth divided by FUZZ_MUT_DIVISOR.
 FUZZ_MUT_DIVISOR ?= 6
 
 .PHONY: ci-fuzz-mutation
@@ -758,7 +779,7 @@ ci-fuzz-mutation:
 		  FuzzFrameHeaderUnmarshalCrash) base=4500 ;; \
 		  FuzzSplitCombine) base=25000 ;; \
 		  FuzzRecordRoundTrip|FuzzRecordDecodeCrash|FuzzSegmentReplayCrash|\
-		  FuzzUnmarshalAddrMapCrash|FuzzUnmarshalRemovedMapCrash) base=20000 ;; \
+		  FuzzUnmarshalAddrMapCrash|FuzzUnmarshalRemovedMapCrash|FuzzReadWALFormat) base=20000 ;; \
 		esac; \
 		n=$$((base / $(FUZZ_MUT_DIVISOR))); \
 		if [ "$$n" -lt 1 ]; then n=1; fi; \

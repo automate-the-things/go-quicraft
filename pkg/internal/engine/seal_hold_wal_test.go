@@ -44,7 +44,7 @@ type realBarrier struct {
 
 func newRealBarrier(t *testing.T) realBarrier {
 	t.Helper()
-	_ = seal.AllowWeakKDFParams()
+	t.Cleanup(seal.AllowWeakKDFParams())
 	strategy, err := seal.NewSoftwareStrategyFIPS(context.Background(), []byte("seal-hold"), 1000)
 	if err != nil {
 		t.Fatalf("NewSoftwareStrategyFIPS: %v", err)

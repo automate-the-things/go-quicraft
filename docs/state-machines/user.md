@@ -86,7 +86,11 @@ Use the typed wrapper for your tier (`NewCreateFunc`, `NewConcurrentCreateFunc`,
 calls, so write every `results[i]`. What you write comes back to the proposer
 through `RequestState.Result()`.
 
-- `Data` is optional.
+- `Data` is optional. For an entry proposed under a client session, keep it at
+  or below 64 MiB: the session table caches the result until the client
+  acknowledges it, and the snapshot reader refuses a longer one, so while such
+  a result is cached every snapshot of the shard fails, until the client
+  acknowledges it or its session ends.
 - A payload you cannot decode gets `sm.ResultInvalidCommand`, with your state
   left unchanged. Do not return an error for it: the entry is committed, so an
   error would fail the shard on every replica.

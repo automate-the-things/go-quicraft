@@ -113,11 +113,21 @@ jobs:
           done
 
           # A rerun of a green CI run finds its release already published:
-          # nothing is dispatched twice. Only a missing release is retried;
-          # a failed lookup dispatches nothing.
-          if lookup="$(gh release view "$tag" --json tagName 2>&1)"; then
-            echo "Release $tag is already published; nothing to dispatch"
-            exit 0
+          # nothing is dispatched twice. A draft release is not a publication
+          # and is retried, as is a missing release; a failed lookup or an
+          # unreadable draft state dispatches nothing.
+          if lookup="$(gh release view "$tag" --json isDraft --jq .isDraft 2>&1)"; then
+            case "$lookup" in
+              false)
+                echo "Release $tag is already published; nothing to dispatch"
+                exit 0
+                ;;
+              true) echo "Release $tag is a draft; dispatching its publication" ;;
+              *)
+                echo "FAIL: cannot read the draft state of release $tag: $lookup"
+                exit 1
+                ;;
+            esac
           elif [ "$lookup" != "release not found" ]; then
             echo "FAIL: cannot tell whether release $tag exists: $lookup"
             exit 1

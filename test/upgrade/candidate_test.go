@@ -239,6 +239,12 @@ func TestPreviousCandidateGitRunsNoBackgroundMaintenance(t *testing.T) {
 		t.Skip("git is not on PATH")
 	}
 	requireGitFixtureSettings(t, "candidateGitEnv", candidateGitEnv())
+	// `git -c maintenance.auto=true` exports GIT_CONFIG_PARAMETERS to the
+	// test it runs; git reads it after the GIT_CONFIG_COUNT pairs.
+	t.Run("an inherited GIT_CONFIG_PARAMETERS is dropped", func(t *testing.T) {
+		t.Setenv("GIT_CONFIG_PARAMETERS", "'maintenance.auto'='true'")
+		requireGitFixtureSettings(t, "candidateGitEnv", candidateGitEnv())
+	})
 }
 
 // gitFixtureSettings switch off every background gc and maintenance path of
@@ -255,7 +261,9 @@ var gitFixtureSettings = [...][2]string{
 
 // gitFixtureEnv returns env with gitFixtureSettings added as command-scope
 // configuration (GIT_CONFIG_COUNT, GIT_CONFIG_KEY_n, GIT_CONFIG_VALUE_n),
-// after any pairs env already carries. Being environment, the settings also
+// after any pairs env already carries. An inherited GIT_CONFIG_PARAMETERS,
+// which a caller's `git -c` exports and which git reads after those pairs, is
+// dropped, so it cannot override them. Being environment, the settings also
 // reach every git a script under test runs. Every git command of a test
 // repository in this package runs with an environment built by it.
 func gitFixtureEnv(env []string) []string {
@@ -266,6 +274,9 @@ func gitFixtureEnv(env []string) []string {
 			if c, err := strconv.Atoi(v); err == nil {
 				n = c
 			}
+			continue
+		}
+		if strings.HasPrefix(kv, "GIT_CONFIG_PARAMETERS=") {
 			continue
 		}
 		out = append(out, kv)
