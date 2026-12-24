@@ -292,6 +292,13 @@ func TestStepWorker_FullCommitChannelHoldsReplicateOfUnsavedTerm(t *testing.T) {
 	if v.node.commitPending.Load() {
 		t.Fatal("processReady extracted an update into a full commit channel")
 	}
+	// The Replicate was waiting in raft all along: once the channel has
+	// room, the extracted update carries it among its ordered messages.
+	<-v.commitC
+	v.extractElection(t)
+	if item := v.takeCommit(t); len(replicatesOfTerm(item.orderedMsgs, v.term)) == 0 {
+		t.Fatalf("no Replicate of term %d waited in raft behind the full commit channel", v.term)
+	}
 }
 
 // TestStepWorker_CommitPendingPhase2HoldsReplicateOfUnsavedTerm: a proposal
