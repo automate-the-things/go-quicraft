@@ -8069,34 +8069,77 @@ func TestLeaseRead_LeaseExpiresOnlyForStaleAcks(t *testing.T) {
 	}
 }
 
-func TestLeaseRead_ElectionTickWrapResetsLeaseAcks(t *testing.T) {
-	// Verify that when electionTick wraps to 0 during checkQuorum, the
-	// remoteLastAck map is cleared so the lease must be re-earned through
-	// fresh heartbeat acks each CheckQuorum window.
-	r := newTestRaftLeaseRead(1)
+func TestLeaseRead_QuiescedLeaderProbesAndResetsLeaseAcks(t *testing.T) {
+	// A quiesced leader's own work, driven through tickFunc: the quiesced
+	// CheckQuorum window restarts at quiesce entry, no heartbeat goes out
+	// until the liveness interval, then one goes to every peer; a leader
+	// whose peers are active stays leader at the window's close, and its
+	// lease acks are cleared so the lease must be re-earned. The clock is
+	// frozen, so only that reset can end the lease.
+	cfg := raftTestCfgQuiesce(1, 1)
+	cfg.LeaseRead = true
+	cfg.HeartbeatRTT = 1
+	cfg.CheckQuorum = config.BoolPtr(true)
+	cfg.PreVote = config.BoolPtr(false)
+	r, err := newRaft(cfg, newTestLogReaderWithMembership(map[uint64]string{1: "addr1", 2: "addr2", 3: "addr3"}))
+	if err != nil {
+		t.Fatalf("newRaft: %v", err)
+	}
+	setTestLeaseClock(r)
 	electLeader(r)
 	commitNoOp(r)
 
+	// Put the CheckQuorum count out of step with the idle count, so a window
+	// that did not restart at quiesce entry would close early.
+	const offset = 3
+	for range offset {
+		grantLease(r)
+		r.tickFunc(r)
+	}
+	r.recordActivity()
+	for i := 0; !r.quiesce.active; i++ {
+		if i > r.quiesce.threshold {
+			t.Fatalf("leader not quiesced after %d ticks", i)
+		}
+		grantLease(r)
+		r.tickFunc(r)
+	}
+	if r.state != leader {
+		t.Fatalf("state %s at quiesce entry, want leader", r.state)
+	}
+	r.drainMessages()
+
+	// The peers answer once in the window: they are active, and the lease
+	// is valid until the window closes.
 	grantLease(r)
 	if !r.hasValidLease() {
-		t.Fatal("expected valid lease after acks")
+		t.Fatal("fixture: no lease after a quorum of acks while quiesced")
 	}
-
-	// Simulate the checkQuorum cycle wrap: tickLeader resets electionTick
-	// to 0 and calls resetLeaseAcks.
-	r.resetLeaseAcks()
-	r.electionTick = 0
-
-	// Lease must NOT be valid after the wrap because acks were cleared.
+	for i := 1; i < r.quiesce.livenessInterval; i++ {
+		r.tickFunc(r)
+		if hb := collectMessages(r, proto.Heartbeat); len(hb) != 0 {
+			t.Fatalf("quiesced tick %d sent %d heartbeats before the liveness interval", i, len(hb))
+		}
+		if !r.hasValidLease() {
+			t.Fatalf("lease ended at quiesced tick %d, before the window closed", i)
+		}
+	}
+	r.tickFunc(r)
+	if r.state != leader {
+		t.Fatalf("state %s at the close of a quiesced window with active peers, want leader", r.state)
+	}
+	to := map[uint64]bool{}
+	for _, m := range collectMessages(r, proto.Heartbeat) {
+		to[m.To] = true
+	}
+	if len(to) != 2 || !to[2] || !to[3] {
+		t.Fatalf("liveness probe went to %v, want one to each of 2 and 3", to)
+	}
 	if r.hasValidLease() {
-		t.Fatal("expected invalid lease after electionTick wrap; " +
-			"stale ack values should have been cleared")
+		t.Fatal("lease acks survived the close of the quiesced window")
 	}
-
-	// Re-earn the lease through fresh acks.
-	grantLease(r)
-	if !r.hasValidLease() {
-		t.Fatal("expected valid lease after re-earned acks")
+	if !r.quiesce.active {
+		t.Fatal("leader left quiesce at the close of its window")
 	}
 }
 

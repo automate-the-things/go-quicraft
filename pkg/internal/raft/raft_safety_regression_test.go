@@ -538,8 +538,15 @@ func TestQuiescedLeader_StepsDownWithoutQuorum(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newRaft: %v", err)
 	}
+	setTestLeaseClock(r)
 	electLeader(r)
 	tickIntoQuiesce(t, r)
+	// A lease taken before the partition, on a frozen clock: only the
+	// step-down can end it.
+	grantLease(r)
+	if !r.hasValidLease() {
+		t.Fatal("fixture: no lease after a quorum of acks while quiesced")
+	}
 
 	// The partition means no remote ever acks again. The leader must give
 	// up leadership within a bounded number of quiesce liveness intervals.
@@ -580,11 +587,17 @@ func TestQuiesceExit_ResetsLeaseAcks(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newRaft: %v", err)
 	}
+	// A lease needs a known tick interval; the clock stays frozen, so only
+	// the reset on the way out of quiesce can end the lease below.
+	setTestLeaseClock(r)
 	electLeader(r)
 	tickIntoQuiesce(t, r)
 
 	// Acks taken while quiesced must not survive the wake-up.
 	grantLease(r)
+	if !r.hasValidLease() {
+		t.Fatal("fixture: no lease after a quorum of acks while quiesced")
+	}
 
 	// A client proposal wakes the leader up.
 	if err := r.step(proto.Message{
