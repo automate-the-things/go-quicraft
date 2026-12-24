@@ -6,10 +6,10 @@ require (
 	github.com/anishathalye/porcupine v1.3.1
 	github.com/cespare/xxhash/v2 v2.3.0
 	github.com/golang/snappy v1.0.0
-	github.com/jeremyhahn/go-enclave v0.13.6-alpha
+	github.com/jeremyhahn/go-enclave v0.13.17-alpha
 	github.com/prometheus/client_golang v1.25.0
 	github.com/prometheus/client_model v0.6.3
-	github.com/quic-go/quic-go v0.66.0
+	github.com/quic-go/quic-go v0.67.0
 	github.com/stretchr/testify v1.12.1
 	golang.org/x/crypto v0.62.0
 	golang.org/x/sync v0.25.0

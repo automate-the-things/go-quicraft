@@ -21,6 +21,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/jeremyhahn/go-quicraft/pkg/internal/raft"
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 )
@@ -1265,7 +1266,7 @@ func (w *commitWorker) executePiggyback(node *Node, piggyback proto.Update) bool
 	w.orderedMsgSplitBuf = w.orderedMsgSplitBuf[:0]
 	if len(piggyback.Messages) > 0 {
 		for j := range piggyback.Messages {
-			if proto.IsFreeOrder(&piggyback.Messages[j]) {
+			if raft.IsFreeOrder(&piggyback.Messages[j]) {
 				w.freeOrderBuf = append(w.freeOrderBuf, piggyback.Messages[j])
 			} else {
 				w.orderedMsgSplitBuf = append(w.orderedMsgSplitBuf, piggyback.Messages[j])

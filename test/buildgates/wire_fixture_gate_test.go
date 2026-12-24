@@ -61,11 +61,89 @@ func TestWireFixtureGate_ListMatchesPinnedLayouts(t *testing.T) {
 // the cases of the wire gate: the fingerprint golden and the transport
 // frames, each changed, unchanged, bumped, new and removed.
 func TestWireFixtureGate_ScriptTests(t *testing.T) {
-	cmd := exec.CommandContext(t.Context(), "bash", "scripts/check-wire-version-tests.sh")
-	cmd.Dir = repoRoot
-	out, err := cmd.CombinedOutput()
+	// A caller's global configuration must not reach the script's fixture
+	// repositories: this one refuses every commit, so the cases fail if the
+	// script inherits it.
+	t.Setenv("GIT_CONFIG_GLOBAL", refusingGitConfig(t))
+	out, err := runWireGateScriptTests(t, repoRoot)
 	if err != nil {
 		t.Fatalf("scripts/check-wire-version-tests.sh: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "check-wire-version-tests: all cases passed") {
+		t.Fatalf("scripts/check-wire-version-tests.sh did not report all cases passed:\n%s", out)
+	}
+}
+
+// runWireGateScriptTests runs scripts/check-wire-version-tests.sh under dir
+// with the caller's git configuration withheld.
+func runWireGateScriptTests(t *testing.T, dir string) ([]byte, error) {
+	t.Helper()
+	cmd := exec.CommandContext(t.Context(), "bash", "scripts/check-wire-version-tests.sh")
+	cmd.Dir = dir
+	cmd.Env = gitIsolatedEnv()
+	return cmd.CombinedOutput()
+}
+
+// refusingGitConfig writes a git configuration whose pre-commit hook refuses
+// every commit and returns its path.
+func refusingGitConfig(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	hooks := filepath.Join(dir, "hooks")
+	if err := os.MkdirAll(hooks, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(hooks, "pre-commit"), []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := filepath.Join(dir, "gitconfig")
+	if err := os.WriteFile(cfg, []byte("[core]\n\thooksPath = "+hooks+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return cfg
+}
+
+// TestWireFixtureGate_ScriptTestsAfterVersionBump runs the gate's cases in a
+// repository whose live goldens moved on, wire_layout.golden to version 2
+// with another fingerprint and wire_types.golden to one more message type, as
+// after a later WireVersion bump. The cases hold their own goldens, so they
+// still pass there.
+func TestWireFixtureGate_ScriptTestsAfterVersionBump(t *testing.T) {
+	t.Setenv("GIT_CONFIG_GLOBAL", refusingGitConfig(t))
+	dir := t.TempDir()
+	files := map[string]string{
+		"pkg/proto/testdata/wire_layout.golden": "# bumped\nversion 2\nderivation encoded-fixtures\n" +
+			"sha256 00000000000000000000000000000000000000000000000000000000000000aa\n",
+		"pkg/proto/testdata/wire_types.golden": "# bumped\nmessage 0-30\nentry 0-4,16-20\nconfig-change 0-5\n",
+	}
+	for _, s := range []string{"scripts/check-wire-version.sh", "scripts/check-wire-version-tests.sh"} {
+		files[s] = readFile(t, filepath.Join(repoRoot, s))
+	}
+	for name, body := range files {
+		p := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, args := range [][]string{
+		{"init", "-q"},
+		{"add", "-A"},
+		{"-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false",
+			"commit", "-q", "-m", "bumped"},
+	} {
+		cmd := exec.CommandContext(t.Context(), "git", args...)
+		cmd.Dir = dir
+		cmd.Env = gitIsolatedEnv()
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	out, err := runWireGateScriptTests(t, dir)
+	if err != nil {
+		t.Fatalf("scripts/check-wire-version-tests.sh after a version bump: %v\n%s", err, out)
 	}
 	if !strings.Contains(string(out), "check-wire-version-tests: all cases passed") {
 		t.Fatalf("scripts/check-wire-version-tests.sh did not report all cases passed:\n%s", out)

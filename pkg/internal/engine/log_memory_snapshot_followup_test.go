@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"testing"
 	"time"
 
@@ -110,8 +111,13 @@ func TestByteSnapshot_UnverifiableRecordedArtifactRemovesNothing(t *testing.T) {
 }
 
 // hostileLogHandler is a slog handler that panics or ends its goroutine on
-// the byte-trigger backoff record.
-type hostileLogHandler struct{ goexit bool }
+// the byte-trigger backoff record. It closes ran first, so a test can wait
+// for it to have run before it restores the default logger.
+type hostileLogHandler struct {
+	goexit bool
+	ran    chan struct{}
+	once   *sync.Once
+}
 
 func (hostileLogHandler) Enabled(context.Context, slog.Level) bool { return true }
 
@@ -119,6 +125,7 @@ func (h hostileLogHandler) Handle(_ context.Context, r slog.Record) error {
 	if r.Message != "byte-triggered snapshot backing off" {
 		return nil
 	}
+	h.once.Do(func() { close(h.ran) })
 	if h.goexit {
 		runtime.Goexit()
 	}
@@ -138,7 +145,8 @@ func TestByteSnapshot_HostileLogHandlerReleasesSlots(t *testing.T) {
 	}{{"panic", false}, {"goexit", true}} {
 		t.Run(tc.name, func(t *testing.T) {
 			prev := slog.Default()
-			slog.SetDefault(slog.New(hostileLogHandler{goexit: tc.goexit}))
+			h := hostileLogHandler{goexit: tc.goexit, ran: make(chan struct{}), once: new(sync.Once)}
+			slog.SetDefault(slog.New(h))
 			t.Cleanup(func() { slog.SetDefault(prev) })
 
 			ldb := newByteLogDB()
@@ -165,6 +173,14 @@ func TestByteSnapshot_HostileLogHandlerReleasesSlots(t *testing.T) {
 			}
 			if !p.byteRetryPending(node) {
 				t.Fatal("no backoff recorded")
+			}
+			// The backoff is logged off the worker: wait for the handler
+			// to have run, so the cleanup restores the default logger only
+			// after the record reached it.
+			select {
+			case <-h.ran:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the backoff record never reached the log handler")
 			}
 		})
 	}
