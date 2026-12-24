@@ -611,6 +611,74 @@ func TestCompact_ReplacedSuffixDirSyncFailsAfterUnlink(t *testing.T) {
 	}
 }
 
+
+// removeFailFS fails every Remove while armed, so a garbage collection keeps
+// the segments it should have reclaimed.
+type removeFailFS struct {
+	FS
+	mu   sync.Mutex
+	fail bool
+}
+
+func (f *removeFailFS) set(fail bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.fail = fail
+}
+
+func (f *removeFailFS) Remove(name string) error {
+	f.mu.Lock()
+	fail := f.fail
+	f.mu.Unlock()
+	if fail {
+		return errors.New("simulated remove failure")
+	}
+	return f.FS.Remove(name)
+}
+
+// TestOpen_PurgeRetiredFlushFailureFailsOpen leaves the segment of a removed
+// replica on disk (its collection failed), then reopens with the directory
+// flush after an unlink failing: the purge at open reclaims the segment, the
+// flush fails and stops the store, so Open closes it and fails. A later open
+// with a working directory succeeds without the removed replica's entries.
+func TestOpen_PurgeRetiredFlushFailureFailsOpen(t *testing.T) {
+	dir := t.TempDir()
+	shardDir := filepath.Join(dir, shardDirName(int(replacedShardID%DefaultShardCount)))
+	rfs := &removeFailFS{FS: defaultFS()}
+	db := openReplacedDB(t, dir, WithFS(rfs))
+	mustSave(t, db, replicaA, taggedEntries(1, 3, 1, "a", 64))
+	rotateTo(t, db, replacedShardID)
+	rfs.set(true)
+	if err := db.RemoveNodeData(replacedShardID, replicaA); err != nil {
+		t.Fatalf("RemoveNodeData: %v", err)
+	}
+	rfs.set(false)
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	ffs := &unlinkDirFailFS{FS: defaultFS(), flush: true}
+	ffs.arm(shardDir)
+	got, err := Open(dir, WithBlockSize(1024), WithMaxFileSize(64*1024), WithFS(ffs))
+	if err == nil {
+		_ = got.Close()
+		t.Fatal("Open whose purge failed its directory flush returned a store")
+	}
+	if !errors.Is(err, ErrDBPoisoned) {
+		t.Fatalf("Open = %v, want ErrDBPoisoned", err)
+	}
+	ffs.mu.Lock()
+	unlinked := ffs.unlinked
+	ffs.mu.Unlock()
+	if !unlinked {
+		t.Fatal("the purge at open unlinked nothing; the test did not reach the flush")
+	}
+
+	db = openReplacedDB(t, dir)
+	defer db.Close()
+	assertLog(t, db, replicaA, nil)
+}
+
 // TestCompact_ReplacementAtOrBelowEarlier writes a second replacement, in a
 // later segment, that starts at or below the first one: it absorbs the first
 // note, and the replaced entries of both stay replaced across compaction and

@@ -1003,6 +1003,13 @@ func Open(dir string, opts ...Option) (*DB, error) {
 		return nil, err
 	}
 	db.purgeRetired()
+	// The purge's reclaim stops the store when a directory flush after an
+	// unlink fails (reclaimSegmentsLocked). A store that stopped before it
+	// was returned is no store to return: close it and fail the open.
+	if db.poisoned.Load() {
+		_ = db.Close()
+		return nil, &DBOpenError{Dir: dir, Err: ErrDBPoisoned}
+	}
 
 	return db, nil
 }
