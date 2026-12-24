@@ -348,43 +348,57 @@ func (v *soleVoterWorker) takeCommit(t *testing.T) *commitItem {
 
 // TestCommitWorker_SealedSaveHoldsReplicateOfUnsavedTerm: the barrier refuses
 // the election update's save, so the commit worker holds the shard
-// (holdSealed) and releases it on unseal (releaseHeld). Neither the hold nor
-// the release saves the term: no Replicate of it may leave until the update
-// the step worker derives again is saved.
+// (holdSealed) and releases it on unseal (releaseHeld). Both workers share one
+// sender and the items cross as in production, ordered messages included.
+// Neither the hold nor the release saves the term: holdSealed must hand the
+// probe Replicate back to raft unsent, the update derived after the release
+// must carry it again, and it leaves only once that update is saved.
 func TestCommitWorker_SealedSaveHoldsReplicateOfUnsavedTerm(t *testing.T) {
 	v := newSoleVoterWorker(t, 4)
 	f := newSealHoldFixture(t, 1)
+	f.cw.sender = v.sender
 	v.winElection(t)
 	v.extractElection(t)
-	item := v.takeCommit(t)
-	f.submit([]*Node{v.node}, []proto.Update{item.update})
+	v.heldOrFail(t, "the extraction of the election update")
+	v.admitTaken(t, f, "the election update")
 	f.cw.processBatch()
 	if v.node.IsFailed() || !v.node.sealHeld.Load() {
 		t.Fatal("the sealed save of the election update did not hold the shard")
 	}
-	v.resumeProbe(t)
+	v.heldOrFail(t, "the refused save")
 	v.sw.tick()
-	v.heldOrFail(t, "the shard held after the refused save")
+	v.heldOrFail(t, "a tick of the held shard")
 
 	close(f.unsealC)
 	f.awaitWake(t)
 	if v.node.sealHeld.Load() || v.node.commitPending.Load() {
 		t.Fatal("the unseal did not release the shard")
 	}
-	v.resumeProbe(t)
 	v.sw.processReady()
 	v.heldOrFail(t, "the release, before the save")
 
 	// The update derived again is saved now; then the Replicate may go.
-	item = v.takeCommit(t)
 	f.ldb.sealed.Store(false)
-	f.submit([]*Node{v.node}, []proto.Update{item.update})
+	v.admitTaken(t, f, "the update derived after the release")
 	f.cw.processBatch()
 	if v.node.IsFailed() || v.node.sealHeld.Load() {
 		t.Fatal("the save after the unseal did not go through")
 	}
-	v.resumeProbe(t)
 	if got := replicatesOfTerm(v.sender.sentMessages(), v.term); len(got) == 0 {
 		t.Fatalf("no Replicate of term %d after its SaveState", v.term)
 	}
+}
+
+// admitTaken takes the update the step worker handed over, checks that a
+// Replicate of the unsaved term waits among its ordered messages, and admits
+// it to the commit worker as the run loop does.
+func (v *soleVoterWorker) admitTaken(t *testing.T, f *sealHoldFixture, what string) {
+	t.Helper()
+	item := v.takeCommit(t)
+	if len(replicatesOfTerm(item.orderedMsgs, v.term)) == 0 {
+		t.Fatalf("%s carries no Replicate of term %d among its ordered messages", what, v.term)
+	}
+	f.cw.batch, f.cw.batchNodes = f.cw.batch[:0], f.cw.batchNodes[:0]
+	f.cw.batchUnpersisted = true
+	f.cw.admit(item)
 }
