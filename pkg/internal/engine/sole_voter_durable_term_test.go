@@ -334,7 +334,6 @@ func TestStepWorker_TickHoldsReplicateOfUnsavedTerm(t *testing.T) {
 	v.heldOrFail(t, "ticks under commitPending")
 }
 
-
 // takeCommit takes the update the step worker handed to the commit worker.
 func (v *soleVoterWorker) takeCommit(t *testing.T) *commitItem {
 	t.Helper()
