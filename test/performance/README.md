@@ -136,7 +136,8 @@ system runs, and names each such scenario. The documented exceptions below
 Latency percentiles cover successful operations only. A failed operation is
 counted, not sampled: its time stays in Ops/sec, and a non-zero count appears
 in the cell as `, N failed`. A results file without the count was written
-before failures were recorded and renders as before. Every Go harness fails a
+before failures were recorded and renders as before, except OpenRaft's, which
+never writes it: its harness stops at the first failure. Every Go harness fails a
 benchmark whose failures pass the shared floor (`benchutil.RequireFloor`: more
 than 20% of a sample of at least 100, or no successful operation at all).
 
@@ -260,9 +261,12 @@ hidden:
 | Dragonboat | An election reuses one of 16 shard IDs (Tan keeps a 64 MiB file per shard, and unload is asynchronous); each ID is primed once outside the timer. | Every timed election restarts an existing group, as QuicRaft's does. |
 | etcd-io/raft | A timed election bootstraps a new group. | QuicRaft and Dragonboat restart an existing group instead; the etcd election rows do not time the same path. |
 | etcd-io/raft | The library leaves transport, storage and the event loop to the user. The harness follows etcd's own pattern: one `fsync` per Ready, and the leader sends while it persists. | Measures etcd/raft used the way etcd uses it. |
+| etcd-io/raft, OpenRaft | The etcd sequential loops (single proposal, commit latency) and every OpenRaft loop stop at the first failed operation. | A failure there ends the benchmark instead of appearing as `, N failed`. |
+| QuicRaft, etcd-io/raft, Dragonboat | The QuicRaft loops and the etcd concurrent loops count every kind of error up to the shared floor; the Dragonboat loops count only errors `tolerable` classifies as transient and stop at a permanent one. | A permanent error fails a Dragonboat run at once, where QuicRaft and etcd count it toward the floor. |
 
 `bench-02` was measured before the current fairness rules; its numbers do not
-follow every row of the tables above.
+follow every row of the tables above. `bench-01` was measured before the etcd
+warm-up and OpenRaft heartbeat corrections.
 
 Sync calls differ by design: QuicRaft and OpenRaft use `fdatasync`, Dragonboat
 (Tan) and the etcd harness use `fsync`.
