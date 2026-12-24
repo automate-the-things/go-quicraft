@@ -27,6 +27,7 @@ import (
 	"runtime"
 	"slices"
 	"testing"
+	"unsafe"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/internal/golden"
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
@@ -48,6 +49,47 @@ const (
 	replayAllocFactor = 32
 	replayAllocSlack  = 64 << 10
 )
+
+// replayKeyAlloc is what the first entry of a node key costs on top of the
+// per-byte factor: an index with room for 64 entries, the key's entry map
+// with its first group of slots, and its byte counter in the shard's
+// counter map. An entry batch the WAL writes carries one key, but replay
+// does not check that, so a batch of distinct keys pays this once per entry.
+const replayKeyAlloc = int(unsafe.Sizeof(index{})) + 64*int(unsafe.Sizeof(indexEntry{})) +
+	8*(8+int(unsafe.Sizeof(logdb.Entry{}))) + 1<<10
+
+// entryBatchKeys counts the distinct node keys in the entry headers of rec,
+// an entry batch record, up to the first header it cannot read.
+func entryBatchKeys(rec []byte) int {
+	if len(rec) < 1 || rec[0] != payloadTypeEntries {
+		return 0
+	}
+	keys := map[nodeKey]bool{}
+	for data := rec[1:]; len(data) >= entryRecordHeaderSize; {
+		keys[nodeKey{ShardID: binary.LittleEndian.Uint64(data[0:]), ReplicaID: binary.LittleEndian.Uint64(data[8:])}] = true
+		size := uint64(entryRecordHeaderSize) + uint64(binary.LittleEndian.Uint32(data[80:]))
+		if size > uint64(len(data)) {
+			break
+		}
+		data = data[size:]
+	}
+	return len(keys)
+}
+
+// distinctKeyBatch is an entry batch of n entries with no command, each for
+// another node key.
+func distinctKeyBatch(n int) []byte {
+	rec := make([]byte, 1+n*entryRecordHeaderSize)
+	rec[0] = payloadTypeEntries
+	for i := range n {
+		h := rec[1+i*entryRecordHeaderSize:]
+		binary.LittleEndian.PutUint64(h[0:], uint64(i+1)) // ShardID
+		binary.LittleEndian.PutUint64(h[8:], 1)           // ReplicaID
+		binary.LittleEndian.PutUint64(h[16:], 1)          // Index
+		binary.LittleEndian.PutUint64(h[24:], 1)          // Term
+	}
+	return rec
+}
 
 // silenceDefaultLogger points the default logger at a discarding handler for
 // the rest of the fuzz run and restores the previous one when it ends. The
@@ -100,21 +142,23 @@ func FuzzReplayRecord(f *testing.F) {
 	silenceDefaultLogger(f)
 	for _, name := range []string{
 		"record-entries.bin", "record-state.bin", "record-snapshot.bin",
-		"record-bootstrap.bin", "record-compact.bin", "log_hold.golden",
+		"record-bootstrap.bin", "record-compact.bin", "record-log-hold.bin",
 	} {
 		addSeedVariants(f, golden.Load(f, name))
 	}
 	f.Add([]byte{})
 	f.Add([]byte{0xFF})
+	f.Add(distinctKeyBatch(256))
 
 	f.Fuzz(func(t *testing.T, rec []byte) {
 		s := newReplayShard()
+		bound := uint64(replayAllocFactor*len(rec) + replayAllocSlack + replayKeyAlloc*entryBatchKeys(rec))
 		var (
 			skipped int
 			err     error
 		)
 		delta := allocatedBy(func() { skipped, _, err = s.replayRecord(rec, 1) })
-		if bound := uint64(replayAllocFactor*len(rec) + replayAllocSlack); delta > bound {
+		if delta > bound {
 			t.Fatalf("replayRecord allocated %d bytes from a %d byte record, bound %d", delta, len(rec), bound)
 		}
 		if err != nil {
@@ -293,33 +337,67 @@ func FuzzReadWALFormat(f *testing.F) {
 	tooSmall := append([]byte(nil), fixture...)
 	binary.LittleEndian.PutUint32(tooSmall[12:16], recordHeaderSize)
 	f.Add(tooSmall)
+	otherVersion := append([]byte(nil), fixture...)
+	binary.LittleEndian.PutUint32(otherVersion[8:12], walFormatVersion+1)
+	f.Add(otherVersion)
 	f.Add(make([]byte, walFormatSize))
 	dir := f.TempDir()
 	path := filepath.Join(dir, walFormatFilename)
 
 	f.Fuzz(func(t *testing.T, raw []byte) {
+		// The outcome the marker's bytes call for: only the first
+		// walFormatSize bytes are read, all zeroes is no marker, a short
+		// read or another magic is damage, a version this build does not
+		// read is a version refusal, and the recorded block size must be a
+		// power of two above the record header.
+		head := raw[:min(len(raw), walFormatSize)]
+		var (
+			wantAbsent    = isAllZero(head)
+			wantMalformed bool
+			wantVersion   bool
+			wantRecorded  uint32
+			wantSize      int
+		)
+		switch {
+		case wantAbsent:
+		case len(head) != walFormatSize || string(head[:8]) != walFormatMagic:
+			wantMalformed = true
+		default:
+			wantRecorded = binary.LittleEndian.Uint32(head[8:12])
+			if wantRecorded != walFormatVersion && wantRecorded != previousWALFormatVersion {
+				wantVersion = true
+				break
+			}
+			wantSize = int(binary.LittleEndian.Uint32(head[12:16]))
+			if wantSize <= recordHeaderSize || wantSize&(wantSize-1) != 0 {
+				wantMalformed, wantSize = true, 0
+			}
+		}
+
 		if err := os.WriteFile(path, raw, 0o600); err != nil {
 			t.Fatalf("write marker: %v", err)
 		}
 		blockSize, present, err := readWALFormat(defaultFS(), dir)
-		if err != nil {
-			var verr *WALFormatVersionError
-			if !errors.Is(err, ErrWALFormatMalformed) && !errors.As(err, &verr) {
-				t.Fatalf("readWALFormat refused with %v, want ErrWALFormatMalformed or *WALFormatVersionError", err)
-			}
-			if blockSize != 0 {
-				t.Fatalf("refusal returned block size %d", blockSize)
-			}
-			return
+		if blockSize != wantSize {
+			t.Fatalf("marker %x: block size %d, want %d (err %v)", raw, blockSize, wantSize, err)
 		}
-		if !present {
-			if blockSize != 0 || !isAllZero(raw[:min(len(raw), walFormatSize)]) {
-				t.Fatalf("marker %x read as absent with block size %d", raw, blockSize)
-			}
-			return
+		if present == wantAbsent {
+			t.Fatalf("marker %x: present = %v, want %v (err %v)", raw, present, !wantAbsent, err)
 		}
-		if blockSize <= recordHeaderSize || !isPowerOfTwo(blockSize) {
-			t.Fatalf("accepted block size %d: not a power of two above %d", blockSize, recordHeaderSize)
+		var verr *WALFormatVersionError
+		switch {
+		case wantMalformed:
+			if !errors.Is(err, ErrWALFormatMalformed) || errors.As(err, &verr) {
+				t.Fatalf("marker %x: err = %v, want ErrWALFormatMalformed", raw, err)
+			}
+		case wantVersion:
+			if !errors.As(err, &verr) || errors.Is(err, ErrWALFormatMalformed) || verr.Recorded != wantRecorded {
+				t.Fatalf("marker %x: err = %v, want *WALFormatVersionError recording %d", raw, err, wantRecorded)
+			}
+		default:
+			if err != nil {
+				t.Fatalf("marker %x: refused with %v, want accepted", raw, err)
+			}
 		}
 	})
 }

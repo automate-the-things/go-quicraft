@@ -727,8 +727,12 @@ fuzz-kv:
 fuzz-rsm:
 	$(call fuzz-pkg,./pkg/internal/rsm)
 
+.PHONY: fuzz-host
+fuzz-host:
+	$(call fuzz-pkg,./pkg)
+
 .PHONY: fuzz-all
-fuzz-all: fuzz-proto fuzz-transport fuzz-waldb fuzz-seal fuzz-session fuzz-raft \
+fuzz-all: fuzz-host fuzz-proto fuzz-transport fuzz-waldb fuzz-seal fuzz-session fuzz-raft \
           fuzz-batch fuzz-shamir fuzz-engine fuzz-revocation fuzz-kv fuzz-rsm
 
 # CI parity: identical to the `fuzz-seeds` job in .github/workflows/ci.yml.
@@ -747,7 +751,7 @@ ci-fuzz-seeds:
 # -parallel=2 keeps concurrent gates on one runner from starving each other.
 # ============================================================================
 
-FUZZ_MUT_PKGS ?= ./pkg/proto ./pkg/internal/transport ./pkg/internal/session \
+FUZZ_MUT_PKGS ?= ./pkg ./pkg/proto ./pkg/internal/transport ./pkg/internal/session \
                  ./pkg/internal/raft ./pkg/logdb/waldb ./pkg/seal ./pkg/batch \
                  ./pkg/crypto/shamir ./pkg/internal/engine \
                  ./pkg/internal/transport/revocation ./pkg/sm/kv \
@@ -772,6 +776,7 @@ ci-fuzz-mutation:
 		  ./pkg/internal/transport/revocation) base=380000 ;; \
 		  ./pkg/sm/kv)              base=1500000 ;; \
 		  ./pkg/internal/rsm)       base=6000 ;; \
+		  ./pkg)                    base=160000 ;; \
 		  *) echo "FAIL: no execution budget is calibrated for $$1 -- add one before adding the package to FUZZ_MUT_PKGS" >&2; return 1 ;; \
 		esac; \
 		case "$$2" in \
@@ -780,6 +785,7 @@ ci-fuzz-mutation:
 		  FuzzSplitCombine) base=25000 ;; \
 		  FuzzRecordRoundTrip|FuzzRecordDecodeCrash|FuzzSegmentReplayCrash|\
 		  FuzzUnmarshalAddrMapCrash|FuzzUnmarshalRemovedMapCrash|FuzzReadWALFormat) base=20000 ;; \
+		  FuzzReplayRecord|FuzzReplayMapBounds) base=400000 ;; \
 		esac; \
 		n=$$((base / $(FUZZ_MUT_DIVISOR))); \
 		if [ "$$n" -lt 1 ]; then n=1; fi; \
@@ -829,7 +835,9 @@ ci-errfs:
 # so the tagged build lists its selection first and every required test must
 # be in it; then the run counts the passes (docs/testing/infrastructure.md).
 NEXTWIRE_TESTS := TestNextWire_RollingUpgradeSwitchesOnlyOnceEveryReplicaRunsIt \
-	TestNextWire_RollingUpgradeWithFsyncAndWritesDuringRestarts
+	TestNextWire_RollingUpgradeWithFsyncAndWritesDuringRestarts \
+	TestNextWire_DowngradeBeforeTheSwitch \
+	TestNextWire_RollingUpgradeEncrypted
 .PHONY: ci-nextwire
 ci-nextwire:
 	@listing=$$($(GO) test -race -tags=quicraft_nextwire -list='^TestNextWire_' ./pkg/) || { printf '%s\n' "$$listing"; exit 1; }; \
@@ -1561,7 +1569,7 @@ lint: check-lint-toolchain
 	exit $$rc
 
 # The repository's own gates: actionlint over the workflows and the API check
-# against the last release tag. CI runs this in the Lint Gates job beside the
+# against the last release or candidate tag. CI runs this in the Lint Gates job beside the
 # image job's make lint (ci-template v1.27), so each gate runs once. Both are
 # attempted even after a failure, as in lint.
 .PHONY: lint-gates
@@ -1572,7 +1580,7 @@ lint-gates:
 	exit $$rc
 
 # Compares the exported API of every public package (root module and
-# contrib/dragonboat) with the last release tag, using apidiff pinned by the
+# contrib/dragonboat) with the last release or candidate tag, using apidiff pinned by the
 # root go.mod's tool directive. Before v1.0.0 incompatible changes are
 # printed and pass; from v1.0.0 one fails unless VERSION is a new major. See
 # scripts/api-check.sh and docs/compatibility/engineering.md.
@@ -2145,6 +2153,7 @@ help:
 	@echo ""
 	@echo "Fuzz Testing:"
 	@echo "  fuzz-all               Run all fuzz targets (FUZZ_TIME=60s)"
+	@echo "  fuzz-host              Fuzz the host identity file and snapshot artifact header and trailer"
 	@echo "  fuzz-proto             Fuzz proto codec round-trips"
 	@echo "  fuzz-transport         Fuzz transport frame decoding and the message-frame receive path"
 	@echo "  fuzz-waldb             Fuzz WAL record decoding"
