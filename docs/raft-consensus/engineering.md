@@ -3009,7 +3009,8 @@ need them: `DiagRaftState`, `DiagPipelineState`, `DiagShardGates` and
 recovering/saving gates and per-remote replication state. The per-remote state
 covers every member the leader tracks, voters, observers and witnesses, in
 replica-ID order, each with its role (`role=` in `RemotesDiag.Text`,
-`ReplicaProgress.Role` in `ShardInfo.Replicas`); it is nil on a non-leader. The
+`ReplicaProgress.Role` in `ShardInfo.Replicas`); it is nil on a non-leader
+and on a replica that is paused or held on a sealed log write. The
 step worker samples it once per tick into the diagnostic snapshot, once the
 first diagnostic call has enabled publication (so that first call reads
 nothing), and neither accessor takes the raft lock.

@@ -131,7 +131,8 @@ implement `sm.Hasher`.
 (`[]ReplicaProgress`) is the leader's progress view of every remote member it
 tracks: voters, observers (learners) and witnesses, each with a `Role`
 (`ReplicaRoleVoter`, `ReplicaRoleObserver` or `ReplicaRoleWitness`), `Match`,
-`Next` and `State`. It is empty on a follower, and on the leader's first call for
+`Next` and `State`. It is empty on a follower, on a replica that is paused or held on a log write the
+sealed barrier refused, and on the leader's first call for
 a shard: that call asks for the view and the step worker publishes it on its
 next tick, so ask again. Only voters and witnesses count toward quorum, so a
 caller computing quorum or health figures filters on `Role`. The type is in
@@ -166,7 +167,7 @@ voter: 0, a removed replica, an observer or a witness is refused with
 `*InvalidMemberError`, and an unknown replica with `*ReplicaNotFoundError`.
 Naming the leader itself succeeds and does nothing. A nil error means the
 transfer was requested, not that it finished: watch `OnLeaderUpdated` or poll
-`LeaderID`. Other refusals are `ErrShardPaused`, `ErrShardNotReady`,
+`LeaderID`. Other refusals are `ErrShardFailed`, `ErrShardPaused`, `ErrShardNotReady`,
 `ErrSystemBusy`, `ErrShardNotFound`, `ErrClosed`, and `ErrCanceled` or
 `ErrTimeout` when `ctx` has ended.
 

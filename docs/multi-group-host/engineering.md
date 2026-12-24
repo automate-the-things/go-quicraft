@@ -486,8 +486,10 @@ Procedure:
       **A shard held on a sealed write gives no boundary.** A held shard is
       frozen: it is not ticked and publishes nothing, so its `Committed`,
       `Processed` and `LastApplied` can agree and stand still while entries
-      wait behind the refused write. No exported call reports one shard as
-      held, so the check rests on the barrier alone. A read taken while
+      wait behind the refused write. `ShardInfo` shows a held shard only as
+      one without a leader (`LeaderID` 0), which an election shows too, and
+      during a retry of the write it shows the replica's own view. So the
+      check rests on the barrier alone. A read taken while
       the barrier reads sealed is not used, and it starts the window again.
       Once the barrier is unsealed, a held shard stays frozen until its
       commit worker retries the refused write. It retries at once when the
@@ -792,8 +794,8 @@ resolver returns for shard 7, as 2.3 says.
 
 To verify, `ShardInfo.Replicas` on the leader reports each remote member's `Role`
 (`voter`, `observer`, `witness`), `Match`, `Next`, `State` (`probe`, `replicate`, `snapshot`), `Paused`, `Active` and
-`Inflights`. The slice is empty on a follower and on the first call for a shard,
-so an empty `Replicas` means "ask the leader, and ask again". Compare
+`Inflights`. The slice is empty on a follower, on a replica that is paused or held on a
+sealed log write, and on the first call for a shard, so an empty `Replicas` means "ask the leader, and ask again". Compare
 `Host.StateMachineHash` across replicas only at the same `appliedIndex`.
 
 ## Graceful shutdown

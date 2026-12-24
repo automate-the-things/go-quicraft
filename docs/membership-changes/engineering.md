@@ -632,7 +632,8 @@ inflights=...]`, and voters, observers and witnesses all appear. The structured
 form is `ShardInfo.Replicas` (`[]ReplicaProgress`, `Role` of type `ReplicaRole`:
 `ReplicaRoleVoter`, `ReplicaRoleObserver`, `ReplicaRoleWitness`), published by
 the step worker with the rest of the leader's diagnostic snapshot, so it is
-empty on a follower and on the first call for a shard. It lets an embedder
+empty on a follower, on a replica that is paused or held on a sealed log write,
+and on the first call for a shard. It lets an embedder
 watch an observer's `Match` reach the leader's index before promoting it; a
 caller computing a quorum or health figure must filter on `Role`.
 
