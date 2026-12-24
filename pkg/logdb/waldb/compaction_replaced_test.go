@@ -16,6 +16,7 @@ package waldb
 
 import (
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -689,6 +690,12 @@ type abnormalRemoveFS struct {
 	mu      sync.Mutex
 	failDir string
 	fired   bool
+}
+
+// LockDir takes the directory lock of the wrapped file system, so the store
+// holds the real lock when Remove ends abnormally.
+func (f *abnormalRemoveFS) LockDir(dir, name string) (io.Closer, error) {
+	return f.FS.(DirLocker).LockDir(dir, name)
 }
 
 func (f *abnormalRemoveFS) Remove(name string) error {
