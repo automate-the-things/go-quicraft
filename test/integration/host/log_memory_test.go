@@ -1,0 +1,739 @@
+// Copyright 2026 Jeremy Hahn
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//go:build integration
+
+package host_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	quicraft "github.com/jeremyhahn/go-quicraft/pkg"
+	"github.com/jeremyhahn/go-quicraft/pkg/config"
+	"github.com/jeremyhahn/go-quicraft/pkg/sm"
+	"github.com/jeremyhahn/go-quicraft/test/testpki"
+)
+
+// These tests prove on running hosts that a host with a log memory limit
+// stays under it and accepts writes again once the cause ends (#1464). Each
+// sets its limits explicitly; the default limits are not what they test.
+//
+// The bound is checked against the HOST limit (HostConfig.MaxTotalInMemLogSize)
+// only. proposeEntry reads the host total live on every proposal, so with one
+// proposer the total can pass the limit only by proposals already admitted.
+// The shard limit changes state at most once per ChangeTickThreshold ticks,
+// so it has no such strict bound and none is asserted.
+
+const (
+	// lmValueSize is the size of every value written. All go to one key, so
+	// the state machine stays one value large and the log is what grows.
+	lmValueSize = 64 << 10
+	// lmEntryOverhead is what the log counts for an entry beyond its command.
+	lmEntryOverhead = 68
+	// lmRaftSlack covers the entries Raft adds itself (leader no-ops,
+	// membership), which no proposal accounts for.
+	lmRaftSlack = 4 << 10
+	// lmGuard ends a test that is stuck. It is never the thing a test
+	// measures: every wait here is on state or on a counted event.
+	lmGuard = 90 * time.Second
+	// lmProposeTimeout bounds one proposal attempt.
+	lmProposeTimeout = 5 * time.Second
+	// lmKey is the one key every value is written to.
+	lmKey = "lm"
+)
+
+// lmValue returns the i-th value: lmValueSize bytes, distinct per i.
+func lmValue(i int) string {
+	prefix := fmt.Sprintf("v%06d:", i)
+	return prefix + strings.Repeat("x", lmValueSize-len(prefix))
+}
+
+// lmCmd is the command that writes lmValue(i).
+func lmCmd(i int) []byte {
+	return encodeKVPut(lmKey, lmValue(i))
+}
+
+// lmEntryBytes is what the log counts for one entry holding cmd.
+func lmEntryBytes(cmd []byte) uint64 {
+	return uint64(lmEntryOverhead + len(cmd))
+}
+
+// lmBound is the most a leader may hold: the limit, one entry for each
+// proposal whose result is not known, and the entries Raft adds itself.
+func lmBound(limit uint64, unresolved int, entry uint64) uint64 {
+	return limit + uint64(unresolved)*entry + lmRaftSlack
+}
+
+// lmLiveHeap is the live heap after two collections.
+func lmLiveHeap() uint64 {
+	runtime.GC()
+	runtime.GC()
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	return ms.HeapAlloc
+}
+
+// lmNode is what one host is opened and reopened from: the same directories,
+// address and leaf every time, plus the limits under test.
+type lmNode struct {
+	walDir      string
+	nodeHostDir string
+	addr        string
+	leaf        *config.MTLSConfig
+	// hostLimit is HostConfig.MaxTotalInMemLogSize; 0 leaves it unset.
+	hostLimit uint64
+	// sendQueue is HostConfig.MaxSendQueueSize; 0 leaves it unset.
+	sendQueue uint64
+	// noSync skips the WAL fdatasync. The hosts are reopened only after a
+	// clean Close, so what was written is in the page cache; the restart
+	// test keeps the real sync.
+	noSync bool
+}
+
+func (n *lmNode) hostConfig() config.HostConfig {
+	cfg := hostConfigAt(n.walDir, n.nodeHostDir, n.addr, n.leaf)
+	cfg.MaxTotalInMemLogSize = n.hostLimit
+	cfg.MaxSendQueueSize = n.sendQueue
+	cfg.NoSyncWAL = n.noSync
+	return cfg
+}
+
+// open builds the host. The first open binds a kernel port and records it,
+// so every reopen listens where the shard's members expect.
+func (n *lmNode) open(t *testing.T) *quicraft.Host {
+	t.Helper()
+	h, err := quicraft.NewHost(n.hostConfig(), quicraft.WithoutEncryption())
+	if err != nil {
+		t.Fatalf("NewHost(%s) failed: %v", n.nodeHostDir, err)
+	}
+	if n.addr == kernelAddr {
+		n.addr = h.RaftAddress()
+	}
+	return h
+}
+
+// lmSpec sets one host's limits.
+type lmSpec struct {
+	hostLimit uint64
+	sendQueue uint64
+	noSync    bool
+}
+
+// newLogMemoryCluster opens one host per spec, each with its own
+// directories and leaf, and returns them as a testCluster so the suite's
+// leader helpers work on it. The cluster closes at cleanup.
+func newLogMemoryCluster(t *testing.T, specs []lmSpec) (*testCluster, []*lmNode) {
+	t.Helper()
+	assertApplyOrder(t)
+	ca := testpki.NewCA(t)
+	leaves := ca.Leaves(t, len(specs))
+	nodes := make([]*lmNode, len(specs))
+	hosts := make([]*quicraft.Host, len(specs))
+	addrs := make([]string, len(specs))
+	dirs := make([]string, len(specs))
+	for i, sp := range specs {
+		nodes[i] = &lmNode{
+			walDir:      t.TempDir(),
+			nodeHostDir: t.TempDir(),
+			addr:        kernelAddr,
+			leaf:        leaves[i],
+			hostLimit:   sp.hostLimit,
+			sendQueue:   sp.sendQueue,
+			noSync:      sp.noSync,
+		}
+		hosts[i] = nodes[i].open(t)
+		addrs[i] = nodes[i].addr
+		dirs[i] = nodes[i].nodeHostDir
+	}
+	c := &testCluster{
+		hosts:        hosts,
+		addrs:        addrs,
+		stopped:      make([]atomic.Bool, len(specs)),
+		nodeHostDirs: dirs,
+		ca:           ca,
+		leaves:       leaves,
+		ids:          nodeIdentities(hosts),
+		t:            t,
+	}
+	t.Cleanup(c.close)
+	return c, nodes
+}
+
+// lmMembers maps every replica ID to its host's address.
+func lmMembers(c *testCluster) map[uint64]string {
+	members := make(map[uint64]string, len(c.addrs))
+	for i, addr := range c.addrs {
+		members[uint64(i+1)] = addr
+	}
+	return members
+}
+
+// lmStartShard starts shardID on node i with create and cfg.
+func lmStartShard(t *testing.T, c *testCluster, i int, create sm.CreateFunc, cfg config.Config) {
+	t.Helper()
+	cfg.MemberIdentities = c.identities()
+	c.hostsMu.RLock()
+	h := c.hosts[i]
+	c.hostsMu.RUnlock()
+	if err := h.StartShard(lmMembers(c), false, create, cfg); err != nil {
+		t.Fatalf("StartShard node[%d] shard=%d failed: %v", i, cfg.ShardID, err)
+	}
+}
+
+// lmReopen reopens node i on its directories, address and leaf, with the
+// node's current limits, and starts the shard on it.
+func lmReopen(t *testing.T, c *testCluster, nodes []*lmNode, i int, create sm.CreateFunc, cfg config.Config) *quicraft.Host {
+	t.Helper()
+	lk := c.nodeLock(i)
+	lk.Lock()
+	if old := c.takeHost(i); old != nil {
+		old.Close()
+	}
+	h := nodes[i].open(t)
+	c.hostsMu.Lock()
+	c.hosts[i] = h
+	c.stopped[i].Store(false)
+	c.hostsMu.Unlock()
+	lk.Unlock()
+	lmStartShard(t, c, i, create, cfg)
+	return h
+}
+
+// lmHost returns node i's current host.
+func lmHost(c *testCluster, i int) *quicraft.Host {
+	c.hostsMu.RLock()
+	defer c.hostsMu.RUnlock()
+	return c.hosts[i]
+}
+
+// lmInfo reads node i's ShardInfo, failing the test on an error.
+func lmInfo(t *testing.T, c *testCluster, i int, shardID uint64) *quicraft.ShardInfo {
+	t.Helper()
+	info, err := lmHost(c, i).ShardInfo(shardID)
+	if err != nil {
+		t.Fatalf("ShardInfo node[%d] shard=%d: %v", i, shardID, err)
+	}
+	return info
+}
+
+// lmLogMemory is node i's stored log bytes, or 0 when it cannot be read.
+func lmLogMemory(c *testCluster, i int, shardID uint64) uint64 {
+	info, err := lmHost(c, i).ShardInfo(shardID)
+	if err != nil {
+		return 0
+	}
+	return info.LogMemory
+}
+
+// errInjectedSave is what a failing SaveSnapshot returns.
+var errInjectedSave = errors.New("logmemory test: snapshot save failed on purpose")
+
+// lmSave is one SaveSnapshot call: its number and whether it failed.
+type lmSave struct {
+	n      int
+	failed bool
+}
+
+// snapshotControlSM wraps kvStateMachine so a test can fail or hold its
+// SaveSnapshot and count the calls. fail and calls are read and changed
+// under mu. Each call is sent on saves, which is buffered; a send that does
+// not fit is dropped rather than stall the snapshot worker, and the count
+// under mu stays exact.
+type snapshotControlSM struct {
+	*kvStateMachine
+
+	mu    sync.Mutex
+	fail  bool
+	calls int
+	// gate, when not nil, holds a save that does not fail until it is
+	// closed or the snapshot is stopped.
+	gate  <-chan struct{}
+	saves chan lmSave
+}
+
+func newSnapshotControlSM(fail bool, gate <-chan struct{}) *snapshotControlSM {
+	return &snapshotControlSM{
+		kvStateMachine: newKVStateMachine(),
+		fail:           fail,
+		gate:           gate,
+		saves:          make(chan lmSave, 1024),
+	}
+}
+
+// SaveSnapshot fails while fail is set, waits on the gate when there is one,
+// and otherwise saves as kvStateMachine does.
+func (s *snapshotControlSM) SaveSnapshot(ctx context.Context, w io.Writer, stopper <-chan struct{}) error {
+	s.mu.Lock()
+	s.calls++
+	call := lmSave{n: s.calls, failed: s.fail}
+	s.mu.Unlock()
+	select {
+	case s.saves <- call:
+	default:
+	}
+	if call.failed {
+		return errInjectedSave
+	}
+	if s.gate != nil {
+		select {
+		case <-s.gate:
+		case <-stopper:
+			return errors.New("logmemory test: held snapshot stopped")
+		}
+	}
+	return s.kvStateMachine.SaveSnapshot(ctx, w, stopper)
+}
+
+// setFail sets the flag and returns the number of calls made so far.
+func (s *snapshotControlSM) setFail(fail bool) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.fail = fail
+	return s.calls
+}
+
+// callCount returns the number of calls made so far.
+func (s *snapshotControlSM) callCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.calls
+}
+
+// singleSM is a CreateFunc that always returns machine.
+func singleSM(machine *snapshotControlSM) sm.CreateFunc {
+	return func(_, _ uint64) interface{} { return machine }
+}
+
+// lmPropose makes one proposal directly on h.
+func lmPropose(h *quicraft.Host, shardID uint64, cmd []byte) error {
+	ctx, cancel := context.WithTimeout(context.Background(), lmProposeTimeout)
+	defer cancel()
+	_, err := h.SyncPropose(ctx, shardID, cmd) //quicraft:direct-propose the host under its own limit is the subject; ErrSystemBusy is decided on it, never forwarded
+	return err
+}
+
+// lmWaitTick waits one short poll interval, or fails at the guard.
+func lmWaitTick(t *testing.T, guard <-chan time.Time, what string) {
+	t.Helper()
+	tick := time.NewTimer(10 * time.Millisecond)
+	defer tick.Stop()
+	select {
+	case <-guard:
+		t.Fatalf("stuck after %v: %s", lmGuard, what)
+	case <-tick.C:
+	}
+}
+
+// TestLogMemory_LargeProposalsFollowerDown writes sixteen times the host
+// limit through a leader whose one follower is down, and checks that the
+// leader stays under the limit, that writes keep resuming, that the heap
+// stays bounded, and that the follower catches up by snapshot when it comes
+// back.
+func TestLogMemory_LargeProposalsFollowerDown(t *testing.T) {
+	const (
+		shardID   = 1
+		limit     = 4 << 20
+		sendQueue = 2 << 20
+		total     = 64 << 20
+		heapBound = 32 << 20
+	)
+	spec := lmSpec{hostLimit: limit, sendQueue: sendQueue, noSync: true}
+	c, nodes := newLogMemoryCluster(t, []lmSpec{spec, spec, spec})
+	trackers := make([]*smTracker, len(nodes))
+	for i := range nodes {
+		create, tr := kvCreateFunc()
+		trackers[i] = tr
+		lmStartShard(t, c, i, create, testShardConfig(shardID, uint64(i+1)))
+	}
+	c.trackers = trackers
+	c.waitForClusterLeader(shardID, lmGuard)
+
+	proposeAndWait(t, c, trackers, shardID, "seed", "seed")
+	waitForReplication(t, c, trackers, shardID, "seed", "seed", lmGuard)
+
+	leader := c.waitForClusterLeader(shardID, lmGuard)
+	follower := (leader + 1) % len(nodes)
+	c.stopNode(follower)
+
+	baseline := lmLiveHeap()
+
+	var (
+		acked      uint64
+		peak       uint64
+		peakBound  uint64
+		samples    int
+		trackIdx   = -1
+		trackTerm  uint64
+		unresolved int
+		lastErr    error
+	)
+	writes := total / lmValueSize
+	for i := 0; i < writes; i++ {
+		cmd := lmCmd(i)
+		entry := lmEntryBytes(cmd)
+		// The guard restarts on every acknowledgement: it is how long writes
+		// may stay refused, not how long the test may take.
+		guard := time.NewTimer(lmGuard)
+		for {
+			idx := c.findLeader(shardID)
+			if idx < 0 {
+				select {
+				case <-guard.C:
+					t.Fatalf("writes stopped resuming: no leader for %v after %d of %d bytes acknowledged (last error %v)",
+						lmGuard, acked, uint64(total), lastErr)
+				case <-time.After(10 * time.Millisecond):
+				}
+				continue
+			}
+			h := lmHost(c, idx)
+			err := lmPropose(h, shardID, cmd)
+
+			// Sample the leader after every proposal. The proposal just
+			// sent counts as unresolved until this sample is taken.
+			if info, ierr := h.ShardInfo(shardID); ierr == nil {
+				if idx != trackIdx || info.Term != trackTerm {
+					trackIdx, trackTerm, unresolved = idx, info.Term, 0
+				} else if info.IsLeader {
+					bound := lmBound(limit, unresolved+1, entry)
+					samples++
+					if info.LogMemory > peak {
+						peak, peakBound = info.LogMemory, bound
+					}
+					if info.LogMemory > bound {
+						t.Fatalf("leader node[%d] holds %d log bytes after a proposal, over the bound %d "+
+							"(limit %d + %d unresolved entries of %d bytes + %d)",
+							idx, info.LogMemory, bound, uint64(limit), unresolved+1, entry, lmRaftSlack)
+					}
+				}
+			}
+
+			if err == nil {
+				acked += lmValueSize
+				break
+			}
+			lastErr = err
+			if !errors.Is(err, quicraft.ErrSystemBusy) {
+				// The result is not known: it may still be in the log.
+				unresolved++
+			}
+			select {
+			case <-guard.C:
+				t.Fatalf("writes stopped resuming: no proposal acknowledged for %v after %d of %d bytes (last error %v)",
+					lmGuard, acked, uint64(total), lastErr)
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+		guard.Stop()
+	}
+	if acked != total {
+		t.Fatalf("acknowledged %d bytes, want %d", acked, uint64(total))
+	}
+	t.Logf("leader peak LogMemory %d bytes against bound %d (limit %d) over %d samples",
+		peak, peakBound, uint64(limit), samples)
+
+	heap := lmLiveHeap()
+	growth := int64(heap) - int64(baseline)
+	t.Logf("live heap grew by %d bytes (baseline %d, after %d); bound %d", growth, baseline, heap, heapBound)
+	if growth > heapBound {
+		t.Errorf("live heap grew by %d bytes writing %d bytes under a %d byte host limit, over the %d bound",
+			growth, uint64(total), uint64(limit), heapBound)
+	}
+
+	leader = c.waitForClusterLeader(shardID, lmGuard)
+	leaderApplied := lmInfo(t, c, leader, shardID).LastApplied
+	last := lmValue(writes - 1)
+
+	create, tr := kvCreateFunc()
+	c.hostsMu.Lock()
+	c.trackers[follower] = tr
+	c.hostsMu.Unlock()
+	lmReopen(t, c, nodes, follower, create, testShardConfig(shardID, uint64(follower+1)))
+	machine := waitForStateMachine(t, c, c.trackers, shardID, follower, lmGuard)
+	waitForConditionDiag(t, lmGuard,
+		fmt.Sprintf("reopened follower node[%d] recovers from a snapshot and reaches applied %d", follower, leaderApplied),
+		func() bool {
+			v, ok := machine.Get(lmKey)
+			return machine.Recoveries() >= 1 && machine.LastApplied() >= leaderApplied && ok && v == last
+		},
+		func() string {
+			return fmt.Sprintf("recoveries=%d applied=%d\n%s", machine.Recoveries(), machine.LastApplied(),
+				shardStateDump(c, shardID))
+		})
+	waitForConditionDiag(t, lmGuard,
+		fmt.Sprintf("reopened follower node[%d] holds less than the %d byte limit", follower, uint64(limit)),
+		func() bool { return lmLogMemory(c, follower, shardID) < limit },
+		func() string { return fmt.Sprintf("LogMemory=%d", lmLogMemory(c, follower, shardID)) })
+}
+
+// TestLogMemory_SnapshotsFailingThenRecovering fills a single replica while
+// every snapshot save fails, checks that it refuses proposals and stays under
+// its limit through three failed saves, and that a proposal is accepted
+// within two saves of the failure ending.
+func TestLogMemory_SnapshotsFailingThenRecovering(t *testing.T) {
+	const (
+		shardID = 1
+		limit   = 4 << 20
+	)
+	c, _ := newLogMemoryCluster(t, []lmSpec{{hostLimit: limit, noSync: true}})
+	machine := newSnapshotControlSM(true, nil)
+	lmStartShard(t, c, 0, singleSM(machine), testShardConfig(shardID, 1))
+	c.waitForClusterLeader(shardID, lmGuard)
+	h := lmHost(c, 0)
+
+	var written uint64
+	i := 0
+	for ; ; i++ {
+		cmd := lmCmd(i)
+		err := lmPropose(h, shardID, cmd)
+		if errors.Is(err, quicraft.ErrSystemBusy) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("proposal %d failed with %v before the host refused any", i, err)
+		}
+		written += lmValueSize
+		if written > 4*limit {
+			t.Fatalf("no ErrSystemBusy after %d bytes written, four times the %d byte host limit (LogMemory %d)",
+				written, uint64(limit), lmLogMemory(c, 0, shardID))
+		}
+	}
+	t.Logf("first ErrSystemBusy after %d bytes written", written)
+
+	// Saves that failed before the host was full say nothing about it now.
+	for drained := false; !drained; {
+		select {
+		case <-machine.saves:
+		default:
+			drained = true
+		}
+	}
+
+	cmd := lmCmd(i)
+	entry := lmEntryBytes(cmd)
+	bound := lmBound(limit, 1, entry)
+	var peak uint64
+	for failed := 0; failed < 3; {
+		guard := time.NewTimer(lmGuard)
+		select {
+		case s := <-machine.saves:
+			guard.Stop()
+			if !s.failed {
+				continue
+			}
+			failed++
+		case <-guard.C:
+			t.Fatalf("failed save %d of 3 never came within %v while the host is full (%d calls so far)",
+				failed+1, lmGuard, machine.callCount())
+		}
+		err := lmPropose(h, shardID, cmd)
+		if !errors.Is(err, quicraft.ErrSystemBusy) {
+			t.Fatalf("after failed save %d a proposal returned %v, want ErrSystemBusy", failed, err)
+		}
+		mem := lmLogMemory(c, 0, shardID)
+		peak = max(peak, mem)
+		if mem > bound {
+			t.Fatalf("after failed save %d the host holds %d log bytes, over the bound %d", failed, mem, bound)
+		}
+	}
+	t.Logf("peak LogMemory %d bytes while saves fail, against bound %d (limit %d)", peak, bound, uint64(limit))
+
+	before := machine.setFail(false)
+	guard := time.NewTimer(lmGuard)
+	defer guard.Stop()
+	for {
+		err := lmPropose(h, shardID, cmd)
+		calls := machine.callCount() - before
+		if err == nil {
+			if calls > 2 {
+				t.Fatalf("a proposal was accepted only after %d SaveSnapshot calls once saves stopped failing, want at most 2", calls)
+			}
+			t.Logf("accepted after %d further SaveSnapshot calls", calls)
+			return
+		}
+		if !errors.Is(err, quicraft.ErrSystemBusy) {
+			t.Fatalf("proposal after saves recovered returned %v", err)
+		}
+		if calls >= 3 {
+			t.Fatalf("%d SaveSnapshot calls began after saves stopped failing and proposals are still refused (LogMemory %d)",
+				calls, lmLogMemory(c, 0, shardID))
+		}
+		select {
+		case <-machine.saves:
+		case <-time.After(10 * time.Millisecond):
+		case <-guard.C:
+			t.Fatalf("no proposal accepted within %v after saves stopped failing (%d calls, LogMemory %d)",
+				lmGuard, calls, lmLogMemory(c, 0, shardID))
+		}
+	}
+}
+
+// TestLogMemory_RestartAboveLimitRefusesUntilSnapshot restarts a replica
+// whose log holds four times its new host limit, and checks that it starts,
+// refuses proposals while the snapshot that would free the log is held, and
+// accepts them once that snapshot completes.
+func TestLogMemory_RestartAboveLimitRefusesUntilSnapshot(t *testing.T) {
+	const (
+		shardID = 1
+		limit   = 1 << 20
+		total   = 4 << 20
+	)
+	c, nodes := newLogMemoryCluster(t, []lmSpec{{}})
+	create, tr := kvCreateFunc()
+	c.trackers = []*smTracker{tr}
+	lmStartShard(t, c, 0, create, testShardConfig(shardID, 1))
+	c.waitForClusterLeader(shardID, lmGuard)
+	writes := total / lmValueSize
+	for i := 0; i < writes; i++ {
+		if err := lmPropose(lmHost(c, 0), shardID, lmCmd(i)); err != nil {
+			t.Fatalf("proposal %d without a limit failed: %v", i, err)
+		}
+	}
+	last := lmValue(writes - 1)
+	c.stopNode(0)
+
+	gate := make(chan struct{})
+	var gateOnce sync.Once
+	openGate := func() { gateOnce.Do(func() { close(gate) }) }
+	// Cleanups run last-in first-out: the gate opens before the host closes.
+	t.Cleanup(openGate)
+
+	nodes[0].hostLimit = limit
+	machine := newSnapshotControlSM(false, gate)
+	h := lmReopen(t, c, nodes, 0, singleSM(machine), testShardConfig(shardID, 1))
+
+	enter := time.NewTimer(lmGuard)
+	select {
+	case <-machine.saves:
+		enter.Stop()
+	case <-enter.C:
+		t.Fatalf("SaveSnapshot was never entered within %v of a restart holding %d log bytes over a %d byte limit",
+			lmGuard, lmLogMemory(c, 0, shardID), uint64(limit))
+	}
+
+	guard := time.NewTimer(lmGuard)
+	defer guard.Stop()
+	for {
+		err := lmPropose(h, shardID, lmCmd(writes))
+		if errors.Is(err, quicraft.ErrSystemBusy) {
+			break
+		}
+		if err == nil {
+			t.Fatalf("a proposal was accepted while the restarted host holds %d log bytes over its %d byte limit",
+				lmLogMemory(c, 0, shardID), uint64(limit))
+		}
+		lmWaitTick(t, guard.C, fmt.Sprintf("restarted host neither refuses nor accepts (last error %v)", err))
+	}
+
+	waitForCondition(t, lmGuard, "the restarted replica replays the last value written before the restart", func() bool {
+		v, ok := machine.Get(lmKey)
+		return ok && v == last
+	})
+
+	openGate()
+	for {
+		err := lmPropose(h, shardID, lmCmd(writes))
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, quicraft.ErrSystemBusy) {
+			t.Fatalf("proposal after the snapshot was released returned %v", err)
+		}
+		lmWaitTick(t, guard.C, fmt.Sprintf("no proposal accepted after the snapshot was released (%d saves, LogMemory %d)",
+			machine.callCount(), lmLogMemory(c, 0, shardID)))
+	}
+	waitForConditionDiag(t, lmGuard, "the restarted host holds less than its limit",
+		func() bool { return lmLogMemory(c, 0, shardID) < limit },
+		func() string { return fmt.Sprintf("LogMemory=%d", lmLogMemory(c, 0, shardID)) })
+	t.Logf("accepted after %d SaveSnapshot calls; LogMemory %d against limit %d",
+		machine.callCount(), lmLogMemory(c, 0, shardID), uint64(limit))
+}
+
+// TestLogMemory_FullFollowerStillReplicates fills a follower that cannot free
+// its log and checks that it still takes every replicated entry and can lead,
+// while refusing proposals of its own.
+func TestLogMemory_FullFollowerStillReplicates(t *testing.T) {
+	const (
+		shardID = 1
+		limit   = 1 << 20
+		phase   = 2 << 20
+		full    = 2
+	)
+	specs := []lmSpec{{noSync: true}, {noSync: true}, {noSync: true}}
+	specs[full].hostLimit = limit
+	c, nodes := newLogMemoryCluster(t, specs)
+	trackers := make([]*smTracker, len(nodes))
+	for i := range nodes {
+		create, tr := kvCreateFunc()
+		trackers[i] = tr
+		cfg := testShardConfig(shardID, uint64(i+1))
+		if i == full {
+			// Neither snapshot trigger runs for this replica, so nothing
+			// frees its log.
+			cfg.SnapshotLogBytes = config.NoLimit
+		}
+		lmStartShard(t, c, i, create, cfg)
+	}
+	c.trackers = trackers
+	if c.waitForClusterLeader(shardID, lmGuard) == full {
+		transferLeadershipTo(t, c, shardID, (full+1)%len(nodes), lmGuard)
+	}
+
+	writes := phase / lmValueSize
+	for i := 0; i < writes; i++ {
+		proposeToLeader(t, c, shardID, lmCmd(i), lmGuard)
+	}
+	waitForConditionDiag(t, lmGuard, fmt.Sprintf("follower node[%d] holds more than its %d byte limit", full, uint64(limit)),
+		func() bool { return lmLogMemory(c, full, shardID) > limit },
+		func() string {
+			return fmt.Sprintf("LogMemory=%d\n%s", lmLogMemory(c, full, shardID), shardStateDump(c, shardID))
+		})
+
+	if err := lmPropose(lmHost(c, full), shardID, lmCmd(writes)); !errors.Is(err, quicraft.ErrSystemBusy) {
+		t.Fatalf("a proposal through the full follower returned %v, want ErrSystemBusy", err)
+	}
+
+	for i := writes; i < 2*writes; i++ {
+		proposeToLeader(t, c, shardID, lmCmd(i), lmGuard)
+	}
+	leader := c.waitForClusterLeader(shardID, lmGuard)
+	leaderApplied := lmInfo(t, c, leader, shardID).LastApplied
+	last := lmValue(2*writes - 1)
+	machine := waitForStateMachine(t, c, trackers, shardID, full, lmGuard)
+	waitForConditionDiag(t, lmGuard,
+		fmt.Sprintf("full follower node[%d] applies every replicated entry through %d", full, leaderApplied),
+		func() bool {
+			v, ok := machine.Get(lmKey)
+			return machine.LastApplied() >= leaderApplied && ok && v == last
+		},
+		func() string {
+			return fmt.Sprintf("replicated entries never arrived: follower applied through %d of %d (LogMemory %d)\n%s",
+				machine.LastApplied(), leaderApplied, lmLogMemory(c, full, shardID), shardStateDump(c, shardID))
+		})
+	t.Logf("full follower holds %d log bytes against a %d byte limit and applied through %d",
+		lmLogMemory(c, full, shardID), uint64(limit), machine.LastApplied())
+
+	transferLeadershipTo(t, c, shardID, full, lmGuard)
+	if err := lmPropose(lmHost(c, full), shardID, lmCmd(2*writes)); !errors.Is(err, quicraft.ErrSystemBusy) {
+		t.Fatalf("a proposal through the full replica after it took the lead returned %v, want ErrSystemBusy", err)
+	}
+}
