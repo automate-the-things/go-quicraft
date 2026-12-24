@@ -13192,9 +13192,12 @@ func (h *Host) RequestCompaction(shardID, replicaID uint64) error {
 // shard/replica pair in the LogDB. Returns false if the host is closed
 // or the node has never been bootstrapped on this host.
 //
-// It asks for the bootstrap record itself. A store lists a node it holds
-// anything for, so a replica with only a compaction floor, a snapshot or a
-// stored state is listed without ever having been bootstrapped here.
+// It asks for the bootstrap record itself, not whether the store lists the
+// node: a store may list a node it holds only a compaction floor for, and
+// lists one it holds only a snapshot or a stored state for, without the node
+// ever having been bootstrapped here. A replica that joined and whose data
+// is older than its bootstrap record reads false until its first StartShard
+// on this host writes the record.
 func (h *Host) HasNodeInfo(shardID, replicaID uint64) bool {
 	if h.closed.Load() || h.logdb == nil {
 		return false
