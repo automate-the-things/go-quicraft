@@ -116,3 +116,32 @@ func TestRemoteSync_SendsTheDevcontainer(t *testing.T) {
 		t.Errorf("the remote make does not print the local tag %s:\n%s", local, stdout)
 	}
 }
+
+// TestRemoteTools_FailedInstallFails: a scanner that did not install leaves
+// the host's old one, or none, in use.
+func TestRemoteTools_FailedInstallFails(t *testing.T) {
+	const ready = "remote tools ready"
+	for _, tc := range []struct{ name, fail string }{
+		{"every install succeeds", "nothing"},
+		{"govulncheck", "install golang.org/x/vuln/"},
+		{"gosec", "install github.com/securego/gosec/"},
+		{"golangci-lint", "install github.com/golangci/"},
+		{"trivy download", "download"},
+		{"trivy installer", "installer"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newRemoteHost(t, "mktemp", "rm", "mkdir", "chmod", "sort")
+			dir := newImageTagTree(t)
+			stdout, stderr, err := imageTagExec(t, dir, append(h.env, "FAKE_FAIL="+tc.fail),
+				"make", "--no-print-directory", "remote-tools",
+				"REMOTE_HOST=host.example", "REMOTE_USER=", "FORGE_SSH_HOST=")
+			wantOK := tc.fail == "nothing"
+			if ok := err == nil; ok != wantOK {
+				t.Errorf("make remote-tools: %v, want success %t\n%s%s", err, wantOK, stdout, stderr)
+			}
+			if got := strings.Contains(stdout, ready); got != wantOK {
+				t.Errorf("%q printed: %t, want %t\n%s", ready, got, wantOK, stdout)
+			}
+		})
+	}
+}

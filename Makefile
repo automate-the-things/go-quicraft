@@ -1450,7 +1450,9 @@ remote-%: remote-sync
 
 # Install the scanners on the remote host (once, or after a toolchain bump).
 # Tools are installed unconditionally so a stale binary already on PATH is
-# replaced; golangci-lint is pinned to GOLANGCI_VERSION.
+# replaced; golangci-lint is pinned to GOLANGCI_VERSION. The first install that
+# fails fails the target. trivy's install script is downloaded to a file before
+# it runs, because a pipe would hide a failed download.
 #
 # FORGE_SSH_HOST optionally names a private forge that the remote host's git
 # insteadOf rewrites module fetches to; its host key is seeded with github.com's.
@@ -1460,13 +1462,14 @@ FORGE_SSH_PORT ?= 22
 .PHONY: remote-tools
 remote-tools:
 	$(REQUIRE_REMOTE_HOST)
-	@$(REMOTE_SSH) '$(REMOTE_ENV_PATH); \
-		go install golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION); \
-		$(call GOSEC_INSTALL,go); \
-		go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_VERSION); \
-		command -v trivy >/dev/null || curl -sfL \
-			https://raw.githubusercontent.com/aquasecurity/trivy/$(TRIVY_VERSION)/contrib/install.sh \
-			| sh -s -- -b $$HOME/go/bin $(TRIVY_VERSION) >/dev/null; \
+	@$(REMOTE_SSH) '$(REMOTE_ENV_PATH) && \
+		go install golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION) && \
+		$(call GOSEC_INSTALL,go) && \
+		go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_VERSION) && \
+		{ command -v trivy >/dev/null || ( f="$$(mktemp)" && curl -sfL -o "$$f" \
+			https://raw.githubusercontent.com/aquasecurity/trivy/$(TRIVY_VERSION)/contrib/install.sh && \
+			sh "$$f" -b $$HOME/go/bin $(TRIVY_VERSION) >/dev/null; \
+			rc=$$?; rm -f "$$f"; exit $$rc ); } && \
 		echo "remote tools ready ($(GOLANGCI_VERSION))"'
 	@# Seed known_hosts so module fetches rewritten to ssh do not fail with
 	@# "Host key verification failed".
