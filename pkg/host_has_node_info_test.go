@@ -183,7 +183,6 @@ func TestHost_HasNodeInfo_NeedsABootstrapRecord(t *testing.T) {
 	}
 }
 
-
 // TestHost_HasNodeInfo_JoinedReplicaWithoutRecordUntilStart asserts that a
 // replica whose data is older than its bootstrap record (entries and a stored
 // state, but no record) reads false, and that its first StartShard, here a
