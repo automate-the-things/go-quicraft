@@ -146,10 +146,7 @@ func taggedReleaseProblems(t *testing.T, doc string) []string {
 			env = maps.Clone(tokenLookup)
 			env["APPROVED"], env["TAG"] = commit, "${{ github.ref_name }}"
 		case "Create GitHub Release":
-			var files []string
-			for _, file := range strings.Fields(strings.ReplaceAll(step.With["files"], assets+"/", "")) {
-				files = append(files, file)
-			}
+			files := strings.Fields(strings.ReplaceAll(step.With["files"], assets+"/", ""))
 			// Each file is named once: the action uploads a file twice that two
 			// patterns match.
 			if want := []string{"*.a", "SHA256SUMS", "*.cdx.json", "*.cdx.json.sig", "sbom-allowed-signers"}; !slices.Equal(files, want) {
