@@ -79,7 +79,9 @@ serves for a tag. `.dockerignore` is a separate list: it keeps the same three
 files, `automerge.yml` and the editor and tool settings out of every image
 build context. The release workflow checks both container images for fixed high
 or critical vulnerabilities and scans their history and configuration before
-any push. It attaches signed CycloneDX image inventories to the GitHub release.
+any push. The vulnerability scan leaves out `/opt/go/mod` and vulnerabilities
+that have no fix yet. The workflow attaches signed CycloneDX image inventories
+to the GitHub release.
 `test/releasability` enforces both:
 
 - `TestThePublishedTreeIsTheTrackedTreeLessThePrivateWorkflow`: the published
@@ -100,14 +102,15 @@ release-alpha` end to end with plain git, throwaway ed25519 keys and a
 fabricated allowed-signers file, so those gates run in an export too. The
 remote is a local bare repository, which the recipe reads back with plain git
 after the push, so the gates that substitute a misbehaving `RELEASE_GIT` at the
-push need no network either. One gate reads a private-forge file:
-`TestReleaseAllowedSignersIsWellFormed` checks that every entry in
-`.release-allowed-signers` names a principal and a key `ssh-keygen` parses. It
-goes through `requirePrivateWorkflowFile`, which skips when the file is absent
-*and* `.gitattributes` export-ignores it exactly (a published export, where
+push need no network either. Two gates read a private-forge file,
+`.release-allowed-signers`: `TestReleaseAllowedSignersIsWellFormed` checks that
+every entry names a principal and a key `ssh-keygen` parses, and
+`TestReleaseAllowedSignersVerifiesRC2` checks that it verifies the signature of
+the v1.0.0-rc.2 tag. Both go through `requirePrivateWorkflowFile`, which skips
+when the file is absent *and* `.gitattributes` export-ignores it exactly (a published export, where
 there is no private machinery to check), and fails when it is absent for any
 other reason. `TestPrivateWorkflowFilesAreExportIgnored` pins that the file is
-export-ignored, so an export skips the gate instead of failing it.
+export-ignored, so an export skips the gates instead of failing them.
 
 **Not covered: the module zip and a history push.** The Go module zip
 (`proxy.golang.org`, `go mod download`) is built from the repository at the tag
@@ -126,7 +129,7 @@ a value in one of the six classes. It runs as
 includes the package, so there is no target to remember. Every file in the
 package is a `_test.go` file: the gate adds nothing to the module's importable
 API. Resolution is textual, so it covers Markdown, YAML, shell, Makefiles and
-Go alike; binary files are skipped.
+Go alike; binary files and files over 16 MiB are skipped.
 
 ```
 go test ./test/releasability/       # the gate, well under a second
