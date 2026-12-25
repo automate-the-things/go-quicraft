@@ -85,8 +85,11 @@ func newEtcdClusterInfra(b *testing.B, numNodes int) *etcdClusterInfra {
 		transports: make([]*raftTransport, 0, numNodes),
 		current:    make([]atomic.Pointer[etcdClusterNode], numNodes),
 	}
+	// A transport binds by address, not by inherited listener, so its port is
+	// chosen before it exists; benchutil/port.go says why it is reserved from
+	// outside the kernel's ephemeral range.
 	for slot := range numNodes {
-		infra.addrs[slot] = freeTCPPort(b)
+		infra.addrs[slot] = benchutil.MustReserveTCPPort(b.Fatalf)
 	}
 	for slot := range numNodes {
 		t, err := newRaftTransport(infra.addrs[slot], tlsCfg, func(msg *raftpb.Message) {
@@ -188,16 +191,6 @@ func (c *EtcdCluster) proposeAndWait(leader *etcdClusterNode, id uint64, cmd []b
 		return leader, err
 	}
 	return newLeader, proposeAndWait(newLeader.node, newLeader.proposals, id, cmd)
-}
-
-// freeTCPPort reserves a loopback address for a cluster node's transport
-// listener. The node binds by address, not by inherited listener, so the port
-// must be chosen before the node exists; benchutil.ReserveTCPPort picks one
-// from outside the kernel's ephemeral range so no outbound connection can be
-// assigned it in the gap. See benchutil/port.go for the failure this replaced.
-func freeTCPPort(b *testing.B) string {
-	b.Helper()
-	return benchutil.MustReserveTCPPort(b.Fatalf)
 }
 
 // newEtcdCluster prepares, without starting, one raft node per infra slot,

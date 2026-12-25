@@ -1064,11 +1064,14 @@ type SampledMetricsCollector struct {
 	applyCounter  atomic.Uint64
 }
 
+// defaultMetricsSampleRate is the rate a SampleRate of 0 stands for.
+const defaultMetricsSampleRate = 100
+
 // NewSampledMetricsCollector wraps an existing collector with sampling.
 // sampleRate of 100 means record 1 in 100 observations.
 func NewSampledMetricsCollector(inner MetricsCollector, sampleRate uint64) *SampledMetricsCollector {
 	if sampleRate == 0 {
-		sampleRate = 100
+		sampleRate = defaultMetricsSampleRate
 	}
 	return &SampledMetricsCollector{
 		MetricsCollector: inner,
@@ -1086,9 +1089,14 @@ func (s *SampledMetricsCollector) SetLogMemorySource(total func() uint64) {
 }
 
 // shouldSample advances the given metric's own counter and reports whether
-// this observation is the one in SampleRate that gets recorded.
+// this observation is the one in SampleRate that gets recorded. A SampleRate
+// of 0, as in a collector built as a literal, is the default.
 func (s *SampledMetricsCollector) shouldSample(counter *atomic.Uint64) bool {
-	return counter.Add(1)%s.SampleRate == 0
+	rate := s.SampleRate
+	if rate == 0 {
+		rate = defaultMetricsSampleRate
+	}
+	return counter.Add(1)%rate == 0
 }
 
 // ObserveCommitLatency samples commit latency observations.

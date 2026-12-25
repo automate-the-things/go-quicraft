@@ -70,7 +70,7 @@ type Entry struct {
 	Index uint64
 
 	// Cmd is the proposal payload. Ownership depends on
-	// Config.ZeroCopyEntryCmd (see package documentation).
+	// Config.ZeroCopyEntryCmd (see the Entry doc comment).
 	Cmd []byte
 }
 
@@ -81,7 +81,5 @@ func (e *Entry) CopyCmd() []byte {
 	if len(e.Cmd) == 0 {
 		return nil
 	}
-	cp := make([]byte, len(e.Cmd))
-	copy(cp, e.Cmd)
-	return cp
+	return copyValue(e.Cmd)
 }
