@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jeremyhahn/go-quicraft/pkg/internal/raft"
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb/memdb"
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
@@ -250,6 +251,55 @@ func TestPendingReadRole_LateAliasRefuses(t *testing.T) {
 		alias := f.addRead(t, ns, aliasKey, time.Time{})
 		f.cb.OnReadIndexBatched(2, batchKey, []uint64{aliasKey})
 		f.requireRefused(t, ns, alias)
+	}
+}
+
+// TestPendingReadRole_LeaderChangeFirstRefuses checks that a leadership change
+// handled before any apply, confirmation or sweep has seen the role change
+// ends the reads with the refusal, not with the leadership error.
+func TestPendingReadRole_LeaderChangeFirstRefuses(t *testing.T) {
+	f := newPendingReadRoleHost(t)
+	ns := f.matchingNode()
+	leaderErr := &NotLeaderError{ShardID: 1, LeaderID: 2}
+
+	// Control: with matching roles the read gets the leadership error.
+	control := f.addRead(t, ns, 500, time.Time{})
+	f.h.failLeaderChangeRequests(ns, leaderErr)
+	select {
+	case res := <-control.ResultC():
+		if !errors.Is(res.Err, leaderErr) {
+			t.Fatalf("read with matching roles = %+v, want %v", res, leaderErr)
+		}
+	default:
+		t.Fatal("read with matching roles is still pending after the leadership change")
+	}
+	control.Release()
+
+	confirmed := f.addRead(t, ns, 501, time.Time{})
+	unconfirmed := f.addRead(t, ns, 502, time.Time{})
+	f.cb.confirmReadyReads(ns, []proto.ReadyToRead{{Key: 501, Index: 20}}, nil)
+	f.requirePending(t, ns, confirmed, unconfirmed)
+
+	f.changeRole(ns)
+	f.h.failLeaderChangeRequests(ns, leaderErr)
+	f.requireRefused(t, ns, confirmed, unconfirmed)
+}
+
+// TestPendingReadRole_ReadIndexFailedFirstRefuses checks that a refused
+// forwarded read handled before any other event has seen the role change ends
+// the batch key and its alias with the refusal, not with the leader's error.
+//
+// The rounds are there for the reason TestPendingReadRole_LateAliasRefuses
+// gives: the host's own sweep may end the reads of a round first.
+func TestPendingReadRole_ReadIndexFailedFirstRefuses(t *testing.T) {
+	f := newPendingReadRoleHost(t)
+	ns := testLoadNode(f.h, 2)
+	for i := uint64(0); i < 50; i++ {
+		batchKey, aliasKey := 2000+2*i, 2001+2*i
+		batch := f.addRead(t, ns, batchKey, time.Time{}, aliasKey)
+		alias := f.addRead(t, ns, aliasKey, time.Time{})
+		f.cb.OnReadIndexFailed(2, []uint64{batchKey}, &raft.NotLeaderError{})
+		f.requireRefused(t, ns, batch, alias)
 	}
 }
 
