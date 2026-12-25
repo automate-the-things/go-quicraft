@@ -105,16 +105,11 @@ func latestVersion(dep dependency, mod listedModule, firstParty bool) string {
 	return dep.Version
 }
 
-// isBehind compares positions in the go command's semantic-version ordering
-// of the published versions. A current version that is not a published tag
-// (a pseudo-version) is behind any tag the latest names; a latest that is
-// not in the list came from Update, which the go command reports only when
-// it is newer.
+// isBehind reports whether current has lower semantic-version precedence than
+// latest. It never uses positions in go list's Versions: a pseudo-version is
+// normally absent from that list, and one cut after the latest tag must not
+// read as behind it (a bump would move it back to the older tag).
 func isBehind(current, latest string) bool {
-	// SemVer precedence, not the position in go list's Versions: a
-	// pseudo-version is normally absent from that list, and one cut after
-	// the latest tag must not read as behind it (a bump would move it back
-	// to the older tag).
 	return latest != current && semverLess(current, latest)
 }
 
