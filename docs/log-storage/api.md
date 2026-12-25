@@ -312,9 +312,11 @@ Either barrier may be nil for a plaintext side. `opts` apply to both sides, so
 pass the options the node normally opens its WAL with. This is the supported
 path for a sealing-strategy change; changing it in place across a restart is
 not. After a run that failed part way, delete the partial destination before
-you try again: the next run refuses it as not empty. A run refused with `Op`
-`"dest-not-empty"` or with `fsutil.ErrDirLocked` wrote nothing there; check
-what that directory holds and do not delete it.
+you try again: the next run refuses it as not empty. Delete it only if you
+know that it was absent or empty before the run that failed. A run refused
+with `Op` `"dest-not-empty"` or with `fsutil.ErrDirLocked` wrote nothing
+there. After either, and after any other `"open-dest"` error, check what that
+directory holds before you delete anything.
 
 `Reencrypt` carries over the snapshot file length recorded in the source. When
 re-encryption can change that length, plaintext to sealed or back included, use
