@@ -1733,6 +1733,8 @@ func stepLeader(r *raft, msg proto.Message) error {
 // election timer expires.
 func tickFollower(r *raft) {
 	r.tickLimiter()
+	// The start window counts every tick, the quiesced ones included.
+	r.tickLogHold()
 	if r.quiesce.active {
 		r.tickQuiescedRateLimit()
 		// In quiesce mode, use longer election timeout.
@@ -1746,7 +1748,6 @@ func tickFollower(r *raft) {
 	}
 
 	r.tickRateLimit()
-	r.tickLogHold()
 
 	r.electionTick++
 	if r.electionTick >= r.randomizedElectionTimeout {
