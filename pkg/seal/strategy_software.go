@@ -58,9 +58,8 @@ const (
 // Sealed data without that metadata, or naming an unknown KDF, is refused.
 //
 // When deferPassphrase is true, the passphrase is not bound at construction
-// time. Instead, SealRootKey and UnsealRootKey extract the passphrase from
-// the Credentials.Secret field at call time, creating a temporary inner
-// strategy for each operation. This mode is useful when the passphrase is
+// time. Instead, every seal and unseal method opens the caller's
+// Credentials.Secret at call time. This mode is useful when the passphrase is
 // not known until seal/unseal time (e.g., derived from user credentials).
 type SoftwareStrategy struct {
 	// passphrase is an atomic.Pointer so that Close (which drops the
@@ -244,7 +243,6 @@ func NewDeferredSoftwareStrategyWithParams(version KDFVersion, params KDFParams)
 	}, nil
 }
 
-// newSoftwareStrategy is the shared constructor for all SoftwareStrategy variants.
 // minRecommendedPassphraseLen is the length below which a passphrase is
 // reported as weak. 12 bytes is the NIST SP 800-63B minimum for a memorized
 // secret with no composition rules.
@@ -268,6 +266,8 @@ func warnIfPassphraseWeak(length int) {
 	)
 }
 
+// newSoftwareStrategy is the shared constructor of every strategy that binds its
+// passphrase at construction.
 func newSoftwareStrategy(ctx context.Context, passphrase []byte, version KDFVersion, params KDFParams) (*SoftwareStrategy, error) {
 	if len(passphrase) == 0 {
 		return nil, ErrInvalidPassphrase
@@ -435,7 +435,7 @@ func (s *SoftwareStrategy) sealRootKeyWith(ctx context.Context, passphrase encla
 }
 
 // sealedFromCipher wraps rootKey under the prepared AEAD and assembles the
-// persisted blob. It is the half of sealRootKeyBound that touches key material,
+// persisted blob. It is the half of sealRootKeyWith that touches key material,
 // split out so that the protected path can run exactly this and nothing else
 // inside its enclave borrow — the KDF above it opens a second enclave, which a
 // borrow may not do (see wrappingCipher).
