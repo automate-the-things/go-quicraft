@@ -1,4 +1,43 @@
-name: Release on green main push
+# release-on-push: v1.0. One -alpha release per green push to main, tagged
+# only after its release gates passed. scripts/release-publish.sh does the
+# planning and the publishing; failure-issue.yml reports a failed release.
+#
+#   plan     publishes the checked draft of an earlier run that died after its
+#            tag, if there is one; then the commit and the version it will get
+#   gates    release-gates.yml, the project's own release gates, on that commit
+#   build    the assets, and the images as :sha-<commit>
+#   publish  draft release with every asset -> tags -> image tags -> published
+#
+# Why the tag is last: a workflow that tags first and runs the gates in
+# release.yml afterwards leaves a tag with no release whenever a gate fails,
+# and a later number is published before it. Here a failed gate uses no
+# number: the next green commit gets the same one.
+#
+# All four jobs run in ONE serialized group. GitHub keeps one running and one
+# waiting run per group, and a newer waiting run replaces the older. While a
+# long release runs, commits between it and the newest green one therefore
+# get no version of their own; the next release contains them. The same holds
+# for the one commit whose run has to make a release again because a person
+# deleted its draft (release-publish.sh).
+#
+# release-gates.yml is the project's file, not a template:
+#
+#   on:
+#     workflow_call:
+#       inputs:
+#         sha:     {type: string, required: true}
+#         version: {type: string, required: true}
+#
+# It holds every gate job release.yml ran before publishing, moved unchanged:
+# no gate is dropped. Each checks out `ref: ${{ inputs.sha }}` and reads
+# inputs.version where it read GITHUB_REF_NAME. A job skipped by its own `if`
+# counts as passed there, so no gate carries an `if`.
+#
+# A tag pushed with the workflow token starts no workflow, so release.yml's
+# `push: tags` trigger does not run for these tags. release.yml stays for the
+# -rc.N and vX.Y.Z tags, which a maintainer makes. A repository with this workflow
+# cuts no -alpha by hand and dispatches release.yml from nowhere.
+name: Release on push
 
 on:
   workflow_run:
@@ -6,133 +45,149 @@ on:
     types: [completed]
     branches: [main]
 
+# A run that releases nothing (a red CI run) takes a group of its own, or it
+# would replace a green commit that waits.
+concurrency:
+  group: ${{ github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && 'release-on-push' || format('release-on-push-none-{0}', github.run_id) }}
+  cancel-in-progress: false
+
 permissions:
   contents: read
 
-concurrency:
-  group: release-on-push
-  cancel-in-progress: false
+env:
+  RELEASE_MODULES: "contrib/dragonboat test/performance"
+  RELEASE_IMAGES: "ghcr.io/automate-the-things/go-quicraft/toolchain ghcr.io/automate-the-things/go-quicraft/integration"
 
 jobs:
-  alpha:
-    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.head_repository.full_name == github.repository
+  plan:
+    name: Plan the release
+    if: ${{ github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.head_repository.full_name == github.repository }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
-      contents: write
-      actions: write
+      contents: write         # a draft release is readable only with write
+      packages: write         # the image tags of an interrupted release
+    outputs:
+      finished: ${{ steps.finish.outputs.finished }}
+      tag: ${{ steps.plan.outputs.tag }}
+      version: ${{ steps.plan.outputs.version }}
+      sha: ${{ steps.plan.outputs.sha }}
     steps:
-      - name: Checkout the CI-approved commit
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: ${{ github.event.workflow_run.head_sha }}
           fetch-depth: 0
-
-      - name: Tag and dispatch the release
+      - name: Log in to the image registry
+        if: ${{ env.RELEASE_IMAGES != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Finish an interrupted release
+        id: finish
         env:
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
-          CI_RUN_ID: ${{ github.event.workflow_run.id }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/release-publish.sh finish
+      - name: Choose the commit and its version
+        id: plan
+        env:
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/release-publish.sh plan
+
+  gates:
+    name: Release gates
+    needs: plan
+    if: ${{ needs.plan.outputs.tag != '' }}
+    permissions:              # CUSTOMIZE: what the project's gates read
+      contents: read
+      packages: read
+    uses: ./.github/workflows/release-gates.yml
+    with:
+      sha: ${{ needs.plan.outputs.sha }}
+      version: ${{ needs.plan.outputs.version }}
+
+  build:
+    name: Build the release
+    needs: [plan, gates]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60       # CUSTOMIZE: ceil(1.5 x a release build's p95)
+    permissions:
+      contents: read
+      packages: write         # the images, as :sha-<commit> only
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      SHA: ${{ needs.plan.outputs.sha }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      # CUSTOMIZE: release.yml's build steps, moved unchanged. They write every
+      # asset as a plain file into build/release/ (with SHA256SUMS), and push
+      # each of RELEASE_IMAGES as <image>:sha-$SHA, never under the version.
+      - name: Build the assets
+        run: make release-assets VERSION="$VERSION"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: release-assets
+          path: build/release/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish the release
+    needs: [plan, gates, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write         # the tags and the release
+      packages: write         # the version tag on the images
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          fetch-depth: 0
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: release-assets
+          path: ${{ runner.temp }}/release-assets
+      - name: Log in to the image registry
+        if: ${{ env.RELEASE_IMAGES != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Draft, tag, publish
+        env:
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+          RELEASE_SHA: ${{ needs.plan.outputs.sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/release-publish.sh publish "$RUNNER_TEMP/release-assets"
+
+  # failure-issue.yml writes nothing for a cancelled job. A release job that
+  # was cancelled or cut off at its time limit left a release undone, so it
+  # becomes a failure here.
+  cut-off:
+    name: No release job was cut off
+    needs: [plan, gates, build, publish]
+    if: ${{ always() && contains(needs.*.result, 'cancelled') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Report it as a failure
         run: |
-          set -euo pipefail
-          if [ -z "$HEAD_SHA" ] || [ "$(git rev-parse HEAD)" != "$HEAD_SHA" ] || ! [[ "$CI_RUN_ID" =~ ^[0-9]+$ ]]; then
-            echo "FAIL: checkout or CI run identity is missing or inconsistent"
-            exit 1
-          fi
-          # Refresh both the main tip and the tags under the workflow's
-          # concurrency group. A fetch error must never allocate a version.
-          git fetch --tags origin refs/heads/main
-          if ! git merge-base --is-ancestor "$HEAD_SHA" FETCH_HEAD; then
-            echo "FAIL: CI commit $HEAD_SHA is no longer on main"
-            exit 1
-          fi
+          echo "::error::a release job was cancelled or reached its time limit"
+          exit 1
 
-          marker="Automatic alpha from main CI run $CI_RUN_ID"
-          existing="$(git tag --list 'v*' --points-at "$HEAD_SHA")"
-          if [ -n "$existing" ]; then
-            # Only the tag this CI run created can be redispatched. A hand
-            # tag (including an annotated alpha) stops the automatic release.
-            if [[ "$existing" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-alpha$ ]] &&
-               [ "$(git cat-file -t "refs/tags/$existing")" = tag ] &&
-               [ "$(git for-each-ref --format='%(contents:subject)' "refs/tags/$existing")" = "$marker" ]; then
-              tag="$existing"
-              echo "Retrying release dispatch for $tag on $HEAD_SHA"
-            else
-              echo "$HEAD_SHA already has a release tag: $existing"
-              exit 0
-            fi
-          else
-            # A newer CI run can finish first. A version must never move
-            # backwards in main's history, even if that earlier run was green.
-            versions="$(git -c versionsort.suffix=- tag --list 'v*' --sort=-v:refname)"
-            latest="${versions%%$'\n'*}"
-            if [ -n "$latest" ]; then
-              latest_sha="$(git rev-parse --verify "refs/tags/$latest^{commit}")"
-              if git merge-base --is-ancestor "$latest_sha" "$HEAD_SHA"; then
-                :
-              elif git merge-base --is-ancestor "$HEAD_SHA" "$latest_sha"; then
-                echo "$HEAD_SHA predates release $latest; no version is allocated"
-                exit 0
-              else
-                echo "FAIL: release $latest and CI commit $HEAD_SHA have divergent histories"
-                exit 1
-              fi
-            fi
-
-            make check-next-alpha-version
-            tag="$(make -s next-alpha-version)"
-            if ! [[ "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-alpha$ ]]; then
-              echo "FAIL: invalid next alpha version: $tag"
-              exit 1
-            fi
-            # Match the manual release's independently importable module
-            # tags. The CI-tested tree is identical under all three names.
-            tag_refs=()
-            for name in "$tag" "contrib/dragonboat/$tag" "test/performance/$tag"; do
-              git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
-                tag -a "$name" "$HEAD_SHA" -m "$marker"
-              tag_refs+=("refs/tags/$name")
-            done
-            # An existing remote tag refuses the whole push; no tag is moved
-            # and no partial set of module versions can be published.
-            git push --atomic origin "${tag_refs[@]}"
-          fi
-
-          # Confirm all three tags on the remote before dispatch, including
-          # on a retry whose prior tag set might have been changed or deleted.
-          for name in "$tag" "contrib/dragonboat/$tag" "test/performance/$tag"; do
-            refs="$(git ls-remote --tags origin "refs/tags/$name" "refs/tags/$name^{}")"
-            remote="$(printf '%s\n' "$refs" | awk -v t="refs/tags/$name^{}" '$2==t{print $1}')"
-            if [ -z "$remote" ]; then
-              remote="$(printf '%s\n' "$refs" | awk -v t="refs/tags/$name" '$2==t{print $1}')"
-            fi
-            if [ "$remote" != "$HEAD_SHA" ]; then
-              echo "FAIL: remote tag $name does not name the CI commit"
-              exit 1
-            fi
-          done
-
-          # A rerun of a green CI run finds its release already published:
-          # nothing is dispatched twice. A draft release is not a publication
-          # and is retried, as is a missing release; a failed lookup or an
-          # unreadable draft state dispatches nothing.
-          if lookup="$(gh release view "$tag" --json isDraft --jq .isDraft 2>&1)"; then
-            case "$lookup" in
-              false)
-                echo "Release $tag is already published; nothing to dispatch"
-                exit 0
-                ;;
-              true) echo "Release $tag is a draft; dispatching its publication" ;;
-              *)
-                echo "FAIL: cannot read the draft state of release $tag: $lookup"
-                exit 1
-                ;;
-            esac
-          elif [ "$lookup" != "release not found" ]; then
-            echo "FAIL: cannot tell whether release $tag exists: $lookup"
-            exit 1
-          fi
-
-          # A tag pushed with GITHUB_TOKEN does not trigger release.yml. The
-          # annotated tag above makes a failed dispatch retryable.
-          gh workflow run release.yml --ref "$tag" -f automatic_alpha=true
+  # A failed release is never silent: ONE issue, closed by the next published
+  # release. A run that had nothing to release neither opens nor closes it.
+  failure-issue:
+    needs: [plan, gates, build, publish, cut-off]
+    if: ${{ always() && github.server_url == 'https://github.com' && (contains(needs.*.result, 'failure') || needs.publish.result == 'success' || needs.plan.outputs.finished != '') }}
+    permissions:
+      issues: write
+    uses: ./.github/workflows/failure-issue.yml
+    with:
+      needs: ${{ toJSON(needs) }}
