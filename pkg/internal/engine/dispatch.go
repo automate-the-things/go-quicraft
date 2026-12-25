@@ -25,11 +25,12 @@ import (
 )
 
 // listenerQueueSize bounds the notification queue. Only COLD-PATH
-// notifications travel on it — leadership transitions, campaign launches and
-// terminal shard failures — so a thousand slots is several orders of magnitude
-// more than a healthy host produces between dispatcher wake-ups. The queue
-// fills only when a listener violates the documented non-blocking contract, and
-// what happens then is spelled out on dispatch.
+// notifications travel on it — leadership transitions, campaign launches,
+// snapshot and compaction events, and terminal shard failures — so a thousand
+// slots is several orders of magnitude more than a healthy host produces
+// between dispatcher wake-ups. The queue fills only when a listener violates
+// the documented non-blocking contract, and what happens then is spelled out
+// on dispatch.
 const listenerQueueSize = 1024
 
 // listenerDispatcher runs user-visible notifications on ONE dedicated goroutine
@@ -53,7 +54,9 @@ const listenerQueueSize = 1024
 // the instance: the dispatcher goroutine holds no engine lock, so a listener may
 // call any Host API, including the synchronous StopShard. The exception is
 // Host.Close: it waits for this goroutine, so a listener that calls it waits
-// for itself.
+// for itself. So does a listener that waits for a later notification, as
+// Host.ExecuteOnLeader does while no leader is known; that work belongs on
+// another goroutine.
 //
 // # Ordering guarantee
 //

@@ -30,7 +30,7 @@ Or asynchronously:
 
 ```go
 rs, err := host.Propose(ctx, shardID, cmd)
-// ... await rs.ResultC(), then rs.Release()
+res, err := rs.Wait(ctx)   // then rs.Release() once
 ```
 
 Proposals are rejected at once rather than left to time out: a done context, a
@@ -40,13 +40,17 @@ shard, a full proposal queue, and no known leader (`*NotLeaderError`). You may
 propose on a follower: it forwards the command to the leader.
 
 ```go
-if leaderID, ok := quicraft.NotLeader(err); ok {
+if quicraft.MaybeApplied(err) {
+    // The command may already be committed: see the next section first.
+} else if leaderID, ok := quicraft.NotLeader(err); ok && leaderID != 0 {
     // redirect to leaderID
 }
 ```
 
-`NotLeader` also matches the bare `ErrNotLeader` sentinel, with leader 0; the
-leader's address is in `*NotLeaderError.LeaderAddress` through `errors.As`.
+`NotLeader` returns leader 0 when no leader is known, both for a
+`*NotLeaderError` and for the bare `ErrNotLeader` sentinel. Then wait for a
+leader; do not redirect. The leader's address is in
+`*NotLeaderError.LeaderAddress` through `errors.As`.
 Checked by `ExampleNotLeader` in `pkg/example_raft_test.go`.
 
 ## Handle `MaybeApplied` correctly
@@ -71,14 +75,16 @@ idempotent, use a session
 ([`../client-sessions/user.md`](../client-sessions/user.md)): the shard
 recognizes the retry and does not apply it twice.
 
-`quicraft.Temporary(err)` tells you whether a retry is reasonable at all.
+`quicraft.Temporary(err)` tells you whether a retry can succeed, not whether it
+is safe. A proposal's timeout is both `Temporary` and `MaybeApplied`, so check
+`MaybeApplied` first.
 
 ## Choose a read
 
 | You want | Use | Costs |
 |---|---|---|
 | linearizable | `SyncRead` | a heartbeat quorum round, or none under `LeaseRead` |
-| everything committed when the read started, from any replica | `FollowerRead` | waits for local apply; no leadership check, so it can lag during a partition |
+| everything this replica knew to be committed when the read started | `FollowerRead` | waits for local apply; no leadership check, so it can lag the leader at any time, and without bound during a partition |
 | fast, may be stale | `StaleRead` | nothing |
 | linearizable, pooled buffer | `SyncReadBuf` | as `SyncRead`, plus a `release` call you must make |
 
@@ -93,7 +99,10 @@ defer release()   // do not skip this
 single-node shard.
 
 The `*Buf` forms skip the allocation when your state machine implements
-`sm.NALookupInto`, and fall back to an ordinary lookup when it does not.
+`sm.NALookupInto`, and fall back to an ordinary lookup when it does not. That
+lookup must return a `[]byte`: for any other value the `*Buf` forms return
+`ErrInvalidOperation`, so use `SyncRead` or `StaleRead` then. An error that your
+state machine's `Lookup` returns is passed through to the caller.
 
 Concurrent linearizable readers on one shard already share a heartbeat round,
 so you do not need to batch them yourself.
@@ -135,15 +144,18 @@ and at least twice `HeartbeatRTT`:
 
 ```go
 hostCfg.RTTMillisecond = 200
-cfg.ElectionRTT  = 10   // 2 s election timeout
+cfg.ElectionRTT  = 10   // a follower campaigns after 2 to 4 s without a leader (randomized)
 cfg.HeartbeatRTT = 1    // 200 ms heartbeats
 ```
 
-If you see spurious elections, raise `ElectionRTT` first. Lower `HeartbeatRTT`
-only if you accept paying bandwidth on every shard for faster detection.
+If you see spurious elections, raise `ElectionRTT` first. `HeartbeatRTT` is 1 by
+default, which is also its minimum. To detect a failed leader sooner, lower
+`ElectionRTT` or `RTTMillisecond`; a lower `RTTMillisecond` sends more
+heartbeats on every shard.
 
 **Leave `CheckQuorum` and `PreVote` alone.** Both default to enabled.
-`CheckQuorum` stops a partitioned leader serving reads it cannot confirm;
+`CheckQuorum` makes a leader that lost its quorum step down, so callers get
+`*NotLeaderError` instead of waiting out their deadlines;
 `PreVote` stops a rejoining node forcing an election in a healthy term. They
 are `*bool`, so nil means enabled. Use `config.BoolPtr(false)` only if you mean
 to disable one.
@@ -202,8 +214,11 @@ hostCfg.EventListener = &config.EventListener{
 `OnShardFailed` and the snapshot and compaction notifications
 (`OnSnapshotCreated`, `OnSnapshotCompacted`, `OnSnapshotRecovered`,
 `OnLogCompacted`, `OnLogDBCompacted`, `OnSnapshotRejected`) run on a dedicated
-goroutine that holds no engine lock, so your handler may call any `Host` API,
-including the synchronous `StopShard`. The other `EventListener` callbacks run on
+goroutine that holds no engine lock, so your handler may call any `Host` API
+except `Close`, including the synchronous `StopShard`. Move a call that waits
+for a later notification to another goroutine: `ExecuteOnLeader` waits for the
+next `OnLeaderUpdated` while no leader is known, and that cannot run until your
+handler returns. The other `EventListener` callbacks run on
 the goroutine that produced the event and must return quickly without calling
 back into the `Host`. Do not assume any ordering
 between the two groups.
@@ -255,6 +270,8 @@ reads are waiting.
 
 **`ErrInvalidOperation` on a propose or a read**: the replica is a witness.
 Witnesses vote but store no log data, so they cannot propose or serve a read.
+From `SyncReadBuf` or `StaleReadBuf` on another replica, it means that the state
+machine's `Lookup` returned something other than a `[]byte`.
 See [`../membership-changes/user.md`](../membership-changes/user.md).
 
 **`ErrTransferInProgress`**: a leadership transfer is running. It is temporary;
@@ -291,8 +308,8 @@ defect; report it.
 
 **Everything stalls after a listener callback, or `Host.Close` never returns**:
 a callback that does not run on the dispatcher is blocking or calling back into the
-`Host`. Only the dispatched callbacks listed above may do that. `Host.Close`
-also waits for every `Update` in progress, so a state machine that blocks in
+`Host`. Only the dispatched callbacks listed above may do that, and even they must
+not call `Host.Close`: it waits for the callback to return. `Host.Close` also waits for every `Update` in progress, so a state machine that blocks in
 `Update` blocks `Close`.
 
 **Two replicas disagree about applied state**: not a consensus bug. Consensus

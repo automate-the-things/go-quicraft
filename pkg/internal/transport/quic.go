@@ -134,6 +134,13 @@ type sendQueue struct {
 	// the transport has a send queue byte limit (sendQueueByteLimit).
 	// Heartbeats (hbCh) are not counted.
 	bytes atomic.Uint64
+	// batch and hbBatch are the worker's scratch slices for the data and
+	// heartbeat batches it writes. Only the goroutine draining this queue
+	// touches them, and it clears each after the write returns, so a sent
+	// message's entries and snapshot metadata are not kept reachable until
+	// the slot is reused.
+	batch   []proto.Message
+	hbBatch []proto.Message
 }
 
 // reserve counts size bytes against limit for a message about to enter ch.
@@ -368,7 +375,8 @@ type QUICTransport struct {
 	localAddrStr string
 
 	// hbPrefix is the pre-serialized MessageBatch header for heartbeat
-	// frames: [BinVer:8][DeploymentID:8][SourceAddrLen:4][SourceAddr:N].
+	// frames: [BinVer:8][DeploymentID:8][SourceEpoch:8][MaxBinVer:8]
+	// [SourceAddrLen:4][SourceAddr:N]; each send overwrites BinVer.
 	// Computed once in Start() after the local address is known. Used by
 	// sendHeartbeatBatch to avoid repeated serialization of invariant
 	// fields on the ReadIndex critical path.
@@ -402,6 +410,10 @@ type QUICTransport struct {
 	// is resolved and right before the frame is written: a test blocks it to
 	// hold a write in progress, or changes the pool under it.
 	frameWriteHook func()
+
+	// snapshotStreamClosedHook, when set (tests only), runs at the end of
+	// closeSnapshotStream with the stream a snapshot send has just ended.
+	snapshotStreamClosedHook func(*quic.Stream)
 
 	// revocationChecker performs CRL/OCSP certificate revocation checking.
 	// Nil when revocation checking is disabled. Created in NewQUICTransport
@@ -854,7 +866,9 @@ func (t *QUICTransport) SetShardEpochTrackers(fn func(shardID uint64) EpochTrack
 // SetListenerDispatcher installs the host's listener dispatcher, which
 // delivers OnSnapshotRejected for a transfer the snapshot receiver rejected off
 // the receive goroutine, the same way the engine delivers that event, so a
-// listener may call any Host API from it, including StopShard. dispatch
+// listener may call any Host API from it, including StopShard, except
+// Host.Close, which waits for the dispatcher, and a call that waits for a
+// later notification, which the dispatcher must deliver. dispatch
 // reports whether it accepted fn; a refused notification is dropped and logged.
 // Every other EventListener callback the transport fires stays inline.
 //
@@ -1121,7 +1135,7 @@ func (t *QUICTransport) resolveAdvertisedPort() {
 // starvation and cascading multi-node stalls.
 //
 // Each message is deep-copied (entries and their Cmd payloads, and the
-// snapshot metadata's membership maps and checksum) before enqueueing into
+// snapshot metadata's membership maps) before enqueueing into
 // the per-target channel. The caller may reuse or modify the msgs slice and
 // its contents after Send returns.
 func (t *QUICTransport) Send(msgs []proto.Message) {
@@ -1211,7 +1225,7 @@ func copyMessageRefs(msg *proto.Message) {
 		msg.Entries = entries
 	}
 	// Snapshot is copied by VALUE with the message, but proto.Snapshot
-	// embeds Membership's six maps and a Checksum slice, all still
+	// embeds Membership's six maps, all still
 	// aliasing the caller's structures. Membership.MarshalTo ranges over
 	// those maps on the async send path, so an in-place mutation by the
 	// caller would be an unrecoverable "concurrent map iteration and map
@@ -2042,7 +2056,12 @@ func (t *QUICTransport) sendQueueWorkerOnce(target string, sq *sendQueue) (panic
 func (t *QUICTransport) drainSendQueue(target string, sq *sendQueue) {
 	// Pre-size to the drain cap (1 initial + up to 255 more = 256) so a full
 	// burst does not force a slice re-grow on the send path.
-	batch := make([]proto.Message, 0, 256)
+	if sq.batch == nil {
+		sq.batch = make([]proto.Message, 0, 256)
+	}
+	if sq.hbBatch == nil {
+		sq.hbBatch = make([]proto.Message, 0, maxHeartbeatsPerWrite)
+	}
 	idleTimer := time.NewTimer(sendQueueIdleTimeout)
 	defer idleTimer.Stop()
 
@@ -2062,17 +2081,7 @@ func (t *QUICTransport) drainSendQueue(target string, sq *sendQueue) {
 		// by a backlog of data messages in the main channel.
 		select {
 		case msg := <-sq.hbCh:
-			batch = append(batch[:0], msg)
-		drainHB:
-			for range 15 {
-				select {
-				case m := <-sq.hbCh:
-					batch = append(batch, m)
-				default:
-					break drainHB
-				}
-			}
-			t.sendQueued(target, sq, batch)
+			t.sendHeartbeatsFrom(target, sq, msg, maxHeartbeatsPerWrite)
 			resetIdleTimer()
 			continue
 		default:
@@ -2084,17 +2093,7 @@ func (t *QUICTransport) drainSendQueue(target string, sq *sendQueue) {
 			t.closeSendQueue(sq)
 			return
 		case msg := <-sq.hbCh:
-			batch = append(batch[:0], msg)
-		drainHB2:
-			for range 15 {
-				select {
-				case m := <-sq.hbCh:
-					batch = append(batch, m)
-				default:
-					break drainHB2
-				}
-			}
-			t.sendQueued(target, sq, batch)
+			t.sendHeartbeatsFrom(target, sq, msg, maxHeartbeatsPerWrite)
 		case <-idleTimer.C:
 			// No messages sent for sendQueueIdleTimeout. Remove
 			// ourselves from the map and exit. The next Send to
@@ -2133,7 +2132,8 @@ func (t *QUICTransport) drainSendQueue(target string, sq *sendQueue) {
 			return
 		case msg := <-sq.ch:
 			t.tookQueued(sq, msg)
-			batch = append(batch[:0], msg)
+			batch := sq.batch[:0]
+			batch = append(batch, msg)
 
 			// Drain additional buffered messages for batching.
 		drainLoop:
@@ -2147,11 +2147,67 @@ func (t *QUICTransport) drainSendQueue(target string, sq *sendQueue) {
 				}
 			}
 
+			sq.batch = batch[:0]
 			t.sendQueued(target, sq, batch)
+			// Let go of the sent messages: the slots keep their entries and
+			// snapshot metadata reachable until a later batch overwrites them.
+			clear(batch)
 		}
 
 		// Reset the idle timer after a successful send.
 		resetIdleTimer()
+	}
+}
+
+// maxHeartbeatsPerWrite is the most heartbeats a send queue's worker takes
+// from hbCh for one write.
+const maxHeartbeatsPerWrite = 16
+
+// sendHeartbeatsFrom writes first and up to min(limit, maxHeartbeatsPerWrite)-1
+// more heartbeats waiting in sq.hbCh as one batch, then clears the batch. It
+// returns the number of heartbeats it took, first included, whether or not the
+// write succeeded. Only sq's worker calls it.
+func (t *QUICTransport) sendHeartbeatsFrom(target string, sq *sendQueue, first proto.Message, limit int) int {
+	limit = min(limit, maxHeartbeatsPerWrite)
+	hb := sq.hbBatch[:0]
+	hb = append(hb, first)
+drain:
+	for len(hb) < limit {
+		select {
+		case m := <-sq.hbCh:
+			hb = append(hb, m)
+		default:
+			break drain
+		}
+	}
+	n := len(hb)
+	sq.hbBatch = hb[:0]
+	t.sendQueuedFrom(target, sq, hb, nil)
+	clear(hb)
+	return n
+}
+
+// sendHeartbeatsBetweenFrames writes every heartbeat waiting in sq.hbCh when
+// it is called, in groups of at most maxHeartbeatsPerWrite, between two data
+// frames of the batch sq's worker is writing: a heartbeat then waits for at
+// most the data frame being written, not for the whole batch. A nil sq (a
+// batch no worker took, or a heartbeat batch) does nothing. The data frames
+// keep their order, and each keeps its own netfault identities: the heartbeats
+// take theirs from sq in a flight of their own.
+func (t *QUICTransport) sendHeartbeatsBetweenFrames(target string, sq *sendQueue) {
+	if sq == nil {
+		return
+	}
+	// The count is read once: heartbeats queued while these are written wait
+	// for the next frame, so a fast producer cannot hold back the data frames
+	// left in this batch.
+	for n := len(sq.hbCh); n > 0; {
+		select {
+		case m := <-sq.hbCh:
+			n -= t.sendHeartbeatsFrom(target, sq, m, n)
+		default:
+			return
+		}
 	}
 }
 
@@ -2160,12 +2216,19 @@ func (t *QUICTransport) drainSendQueue(target string, sq *sendQueue) {
 // the frames that write it and releases each held copy once the write
 // returned.
 func (t *QUICTransport) sendQueued(target string, sq *sendQueue, batch []proto.Message) {
+	t.sendQueuedFrom(target, sq, batch, sq)
+}
+
+// sendQueuedFrom is sendQueued writing, between two data frames of batch,
+// the heartbeats waiting in hb (see sendHeartbeatsBetweenFrames); hb is nil
+// when batch is itself a heartbeat batch, so a heartbeat write never nests.
+func (t *QUICTransport) sendQueuedFrom(target string, sq *sendQueue, batch []proto.Message, hb *sendQueue) {
 	var f *netFaultFlight
 	if netFaultEnabled && t.netFault != nil {
 		f = t.netFault.take(sq, batch)
 		defer f.done()
 	}
-	t.sendToTarget(target, batch, f.netFaultIDs())
+	t.sendToTarget(target, batch, f.netFaultIDs(), hb)
 }
 
 // sendToTarget dispatches a batch of messages to a single target, routing
@@ -2181,15 +2244,15 @@ func (t *QUICTransport) sendQueued(target string, sq *sendQueue, batch []proto.M
 // replica a node hosts presents that node's identity — and each group carries
 // its identity down to the connection it takes (getStream, getConnection),
 // through any re-dial or retry on the way.
-func (t *QUICTransport) sendToTarget(target string, batch []proto.Message, ids []netFaultCopy) {
+func (t *QUICTransport) sendToTarget(target string, batch []proto.Message, ids []netFaultCopy, hb *sendQueue) {
 	if t.cfg.ReplicaIdentity == nil || len(batch) == 0 {
-		t.sendGroup(target, "", batch, ids)
+		t.sendGroup(target, "", batch, ids, hb)
 		return
 	}
 	want := t.cfg.ReplicaIdentity(batch[0].ShardID, batch[0].To)
 	for i := 1; i < len(batch); i++ {
 		if t.cfg.ReplicaIdentity(batch[i].ShardID, batch[i].To) != want {
-			t.sendMixedGroups(target, batch, ids)
+			t.sendMixedGroupsFrom(target, batch, ids, hb)
 			return
 		}
 	}
@@ -2197,7 +2260,7 @@ func (t *QUICTransport) sendToTarget(target string, batch []proto.Message, ids [
 		t.dropUnbound(target, batch)
 		return
 	}
-	t.sendGroup(target, want, batch, ids)
+	t.sendGroup(target, want, batch, ids, hb)
 }
 
 // sendGroupOf is the messages of one destination identity, with the netfault
@@ -2213,6 +2276,12 @@ type sendGroupOf struct {
 // identity travels in its group with it, so a group dropped or sent out of
 // batch order never shifts an identity onto another message.
 func (t *QUICTransport) sendMixedGroups(target string, batch []proto.Message, ids []netFaultCopy) {
+	t.sendMixedGroupsFrom(target, batch, ids, nil)
+}
+
+// sendMixedGroupsFrom is sendMixedGroups writing the heartbeats waiting in hb
+// between data frames (see sendHeartbeatsBetweenFrames).
+func (t *QUICTransport) sendMixedGroupsFrom(target string, batch []proto.Message, ids []netFaultCopy, hb *sendQueue) {
 	var order []string
 	groups := make(map[string]*sendGroupOf)
 	for i := range batch {
@@ -2234,7 +2303,7 @@ func (t *QUICTransport) sendMixedGroups(target string, batch []proto.Message, id
 			t.dropUnbound(target, g.msgs)
 			continue
 		}
-		t.sendGroup(target, want, g.msgs, g.ids)
+		t.sendGroup(target, want, g.msgs, g.ids, hb)
 	}
 }
 
@@ -2249,11 +2318,11 @@ func (t *QUICTransport) dropUnbound(target string, msgs []proto.Message) {
 // sendGroup sends messages that must all reach the peer presenting want; ids
 // holds their netfault identities in order (nil outside an integration
 // build).
-func (t *QUICTransport) sendGroup(target, want string, batch []proto.Message, ids []netFaultCopy) {
+func (t *QUICTransport) sendGroup(target, want string, batch []proto.Message, ids []netFaultCopy, hb *sendQueue) {
 	if t.hbPrefix != nil && isHeartbeatBatch(batch) {
 		t.sendHeartbeatBatch(target, want, batch)
 	} else {
-		t.sendBatchCarrying(target, want, batch, ids)
+		t.sendBatchCarrying(target, want, batch, ids, hb)
 	}
 }
 
@@ -2296,14 +2365,15 @@ func (t *QUICTransport) incBatchDropped(msgs []proto.Message, reason string) {
 // It sends to a destination with no bound identity and carries no netfault
 // identities; the send workers call sendBatchCarrying directly.
 func (t *QUICTransport) sendBatch(target string, msgs []proto.Message) {
-	t.sendBatchCarrying(target, "", msgs, nil)
+	t.sendBatchCarrying(target, "", msgs, nil, nil)
 }
 
 // sendBatchCarrying is sendBatch whose frames carry the netfault identities
 // ids holds for msgs, ids[i] beside msgs[i]: a frame carries the identities
 // of exactly the messages it writes, and a message dropped as unsendable
-// takes its identity with it.
-func (t *QUICTransport) sendBatchCarrying(target, want string, msgs []proto.Message, ids []netFaultCopy) {
+// takes its identity with it. After each data frame it writes the heartbeats
+// waiting in hb (nil: none), so a heartbeat waits for at most one data frame.
+func (t *QUICTransport) sendBatchCarrying(target, want string, msgs []proto.Message, ids []netFaultCopy, hb *sendQueue) {
 	headerSize := batchHeaderSize(t.localAddr())
 	if netFaultEnabled && t.netFault != nil {
 		// Room for the identity carrier sendFrame appends.
@@ -2320,6 +2390,7 @@ func (t *QUICTransport) sendBatchCarrying(target, want string, msgs []proto.Mess
 		t.sendFrame(target, want, msgs[:n], payload, netFaultSpan(ids, 0, n))
 		msgs = msgs[n:]
 		ids = netFaultSpan(ids, n, len(ids))
+		t.sendHeartbeatsBetweenFrames(target, hb)
 	}
 }
 
@@ -2838,12 +2909,24 @@ func (t *QUICTransport) marshalSnapshotChunk(chunk proto.SnapshotChunk, binVer u
 // of a send whose result is already settled, and a log handler must not
 // replace that result with a panic or end the goroutine before the send's
 // remaining defers (the snapshot tracker) run.
+//
+// After Close it also ends the stream's read side (CancelRead with code 0).
+// The sender never reads a snapshot stream, and quic-go releases a stream
+// only once both directions are done: a receive side that is neither read to
+// its FIN nor cancelled keeps the stream in the connection's stream map for
+// the connection's life. CancelRead acts on the receive side only: the
+// STOP_SENDING it sends stops the peer's writes, never the delivery of the
+// data this side already wrote and closed.
 func (t *QUICTransport) closeSnapshotStream(stream *quic.Stream, shardID, replicaID uint64) {
 	if closeErr := stream.Close(); closeErr != nil {
 		supervise.LogContained(func() {
 			slog.Debug("snapshot stream close failed",
 				"shard", shardID, "replica", replicaID, "error", closeErr)
 		})
+	}
+	stream.CancelRead(0)
+	if t.snapshotStreamClosedHook != nil {
+		t.snapshotStreamClosedHook(stream)
 	}
 }
 

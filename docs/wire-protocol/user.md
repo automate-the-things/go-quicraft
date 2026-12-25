@@ -5,7 +5,7 @@
 
 Most people embedding go-quicraft never import `pkg/proto`. You reach it in
 three situations: your state machine keeps the commands it is given, you are
-reading a log or a snapshot by hand to diagnose something, or you are changing
+reading a captured payload by hand to diagnose something, or you are changing
 a layout. The third is where the damage happens.
 
 ## Before you start
@@ -78,21 +78,24 @@ should not need to, but the types are exported), respect these bounds:
 | messages per batch | 10,000 |
 | entries per message | 10,000 |
 | membership entries per map | 10,000 |
-| batch bytes | 64 MB |
+| batch bytes | 64 MB in the codec; one transport frame carries at most 16 MB |
 | `Entry.Cmd` | 8 MB |
 | address / node identity | 256 bytes |
 | filepath | 4096 bytes |
 
 Exceeding one does not produce a friendly error at the peer. The peer rejects
 the frame, and at the sender a rejected frame looks like a broken connection.
-`MarshalTo` enforces the same bounds, so you find out at the sender first.
+`MarshalTo` enforces these bounds too, except batch bytes, so check that one
+yourself. It does not check the version either: set
+`BinVer = proto.WireVersion` on every `MessageBatch` and `SnapshotChunk` you
+build.
 
 ## Task: size the receive budget
 
 A decoded frame is larger than its bytes: a 100-byte heartbeat becomes a
 312-byte `Message` allocation, and a membership map entry costs 12 bytes on
-the wire and roughly 57 in a Go map. `MaxDecodeMemoryFactor` (8) is the
-measured ceiling on that ratio; the measured worst case is 5.2x.
+the wire and roughly 62 in a Go map. `MaxDecodeMemoryFactor` (8) is the bound
+charged for that ratio, with headroom; the measured worst case is 5.2x.
 
 The transport charges every inbound frame at eight times its wire length
 against `TransportConfig.MaxMessageReceiveMemory`, so that setting is a heap
@@ -101,10 +104,12 @@ admits at most 64 MB of frames in flight; raise
 `TransportConfig.MessageReceiveBudgetFrames`, or set the budget outright, if
 many peers send large batches at once.
 
-## Task: inspect a log or a snapshot by hand
+## Task: inspect a captured payload by hand
 
 There is no dump tool, deliberately; see [`cli.md`](cli.md). Use the offset
-tables in [`engineering.md`](engineering.md) with `xxd`. Two orientation
+tables in [`engineering.md`](engineering.md) with `xxd`. They describe transport
+payloads, not WAL records; those are in
+[log storage](../log-storage/engineering.md#record-layouts). Two orientation
 points:
 
 - **A `Membership` section starts with a version byte**, currently `1`. That
@@ -112,7 +117,10 @@ points:
 - **A `MessageBatch` starts with `BinVer`**, deliberately first, so a receiver
   can reject a foreign wire version before parsing anything else. It is `1`
   today. If the first eight bytes are not `01 00 00 00 00 00 00 00`, stop: you are at the wrong
-  offset or looking at a frame from a different build.
+  offset or looking at a frame from a different build. Apply this to the
+  decompressed payload: a captured frame starts with its own 8-byte header
+  (`51 43`, version, flags, big-endian length), and the flags say whether the
+  payload is compressed.
 
 All `pkg/proto` integers are little-endian.
 
@@ -132,8 +140,9 @@ Read [`architecture.md`](architecture.md) first, then:
    both the old and the new layout: a release opens the data directories the
    release before it wrote. Keep the old fixture beside the new one; see
    [regenerating a fixture](../compatibility/engineering.md#regenerating-a-fixture).
-3. **Check both codecs.** Every bound is enforced on the write side too,
-   because an entry is committed to the Raft log before any peer parses it.
+3. **Check both codecs.** Every bound except `MaxBatchSize` and the `BinVer`
+   window is enforced on the write side too, because an entry is committed to
+   the Raft log before any peer parses it.
 4. **Re-run the round-trip fuzz targets.** They assert byte-stability, which is
    what catches a field being silently masked instead of rejected.
 5. **Check `TestDecodeMemoryAmplification`** if you added a variable-length
@@ -149,6 +158,8 @@ bytes as the command length. That is the failure you are risking.
 **`ErrUnsupportedVersion`.** The bytes carry a version this build does not
 read: the peer runs a release outside this build's window of current and
 previous, or the data was written by a build this one does not follow directly.
+Damaged bytes, a decode started at the wrong offset, and a batch or chunk built
+without setting `BinVer` (it reads 0) give the same error.
 Upgrade one release at a time
 ([upgrade path](../compatibility/user.md#upgrade-path)). Do not relax the check.
 

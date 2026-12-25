@@ -534,10 +534,10 @@ func cancelSnapshotReadOnStop(stream *quic.Stream, stopC <-chan struct{}) func()
 
 // receiveSnapshot processes a snapshot stream. It enforces the concurrency
 // semaphore, registers the epoch for in-flight protection, and delegates
-// to receiveChunks for the actual I/O. The epoch is derived from the
-// snapshot header's Term field, which carries the barrier epoch when
-// encryption is enabled. When the epoch is 0 (no encryption), in-flight
-// tracking is skipped.
+// to receiveChunks for the actual I/O. The epoch is the snapshot header's
+// Epoch field, the barrier epoch the snapshot was saved under. When the
+// epoch is 0 (no encryption) or no tracker is set, in-flight tracking is
+// skipped.
 func (sr *snapshotReceiver) receiveSnapshot(stream *quic.Stream, hdr *SnapshotHeader, peerKey string, peer PeerAuth, stopC <-chan struct{}) {
 	// Atomically register this receive operation. TryAdd returns false
 	// if Stop() has already initiated shutdown, preventing the race
@@ -1040,8 +1040,9 @@ func (sr *snapshotReceiver) rejectStream(reason snapshotRejectReason, detail str
 
 // notifyRejected delivers OnSnapshotRejected on the host's listener
 // dispatcher, the same delivery every other source of that event uses, so a
-// listener may call any Host API from it, including StopShard, and a slow one
-// does not hold this receive goroutine.
+// listener may call any Host API from it, including StopShard, except
+// Host.Close, which waits for the dispatcher, and a call that waits for a
+// later notification. A slow listener does not hold this receive goroutine.
 //
 // The host always installs the dispatcher before the transport starts. Only a
 // receiver built standalone by this package's tests has none, and there the
