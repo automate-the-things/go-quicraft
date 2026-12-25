@@ -1163,6 +1163,21 @@ func TestConsensusNightly_Lengths_FailOnChangedCopies(t *testing.T) {
 		{"CLUSTERPROOF_TIMEOUT 10m0s is under", func(wf *nightlyWorkflow) {
 			replaceInRuns(wf, `CLUSTERPROOF_TIMEOUT="$CLUSTERPROOF_TIMEOUT" `, "CLUSTERPROOF_TIMEOUT=\"$CLUSTERPROOF_TIMEOUT\" \\\n            CLUSTERPROOF_TIMEOUT=600s ")
 		}},
+		// make takes the last CLUSTERPROOF_ARGS, and the harness's flag
+		// parser the last value of a repeated flag.
+		{"runs 1 clusterproof cycles", func(wf *nightlyWorkflow) {
+			replaceInRuns(wf, `CLUSTERPROOF_ARGS="-clusterproof.cycles=50 -clusterproof.seed=$seed"`,
+				`CLUSTERPROOF_ARGS="-clusterproof.cycles=50 -clusterproof.seed=$seed" CLUSTERPROOF_ARGS="-clusterproof.cycles=1 -clusterproof.seed=$seed"`)
+		}},
+		{"runs 1 clusterproof cycles", func(wf *nightlyWorkflow) {
+			replaceInRuns(wf, `CLUSTERPROOF_ARGS="-clusterproof.cycles=50 `, `CLUSTERPROOF_ARGS="-clusterproof.cycles=50 -clusterproof.cycles=1 `)
+		}},
+		{"passes no -clusterproof.seed taken from the run", func(wf *nightlyWorkflow) {
+			replaceInRuns(wf, `-clusterproof.seed=$seed" `, `-clusterproof.seed=$seed -clusterproof.seed=7" `)
+		}},
+		{"assigns CLUSTERPROOF_ARGS with +=, which the gate cannot resolve", func(wf *nightlyWorkflow) {
+			replaceInRuns(wf, `CLUSTERPROOF_ARGS="-clusterproof.cycles=50 `, `CLUSTERPROOF_ARGS+="-clusterproof.cycles=50 `)
+		}},
 		{"timeout-minutes 60 does not exceed 1h0m0s of fuzzing", func(wf *nightlyWorkflow) {
 			setJob(wf, "fuzz", func(j *nightlyJob) { j.TimeoutMinutes = 60 })
 		}},
