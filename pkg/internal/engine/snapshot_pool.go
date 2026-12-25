@@ -2084,7 +2084,9 @@ func (p *snapshotPool) saveSnapshotCompacting(req snapshotRequest) (uint64, LogC
 // the recorded durable snapshot covers, under the node's write lease. A node
 // that has stopped refuses the lease, and nothing is compacted. An artifact
 // that does not verify removes nothing and is returned as the save's error,
-// so the byte trigger backs off; the record is kept.
+// so the byte trigger backs off; the record is kept. Whenever the record
+// names an artifact it is verified, for every replica role; only a witness
+// whose record names none compacts without the check (recordedArtifactDir).
 func (p *snapshotPool) compactAgainstRecorded(req snapshotRequest, node *Node, rec logdb.Snapshot, snapshotIndex uint64) (LogCompaction, error) {
 	// Whether any entry can go is told first, from the store's range and
 	// the kept suffix, before the artifact is read: the retries of a shard
@@ -2146,17 +2148,19 @@ func (p *snapshotPool) recordedCompactionRemoves(req snapshotRequest, node *Node
 // recorded Filepath, or, for a record without one, the directory on disk
 // named for the recorded index (recordedSnapshotDir, under the
 // snapshot-directory lock that rule needs). Recovery replaces removed entries
-// from that directory, so it is checked before any entry goes. An empty
-// Filepath does not mean a witness: only a replica configured as a witness
-// has no artifact to verify, and it returns "". A record with
-// no Filepath and no directory for its index is ErrSnapshotNotFound, as it
-// is for recovery: nothing could replace what compaction removed.
+// from that directory, so it is checked before any entry goes. A recorded
+// Filepath is returned whatever the replica's role: an artifact the record
+// names is always checked. Only for a record without one does the role
+// decide: a replica configured as a witness then has no artifact to verify
+// and returns "", and any other replica with no directory for the recorded
+// index gets ErrSnapshotNotFound, as recovery does: nothing could replace
+// what compaction removed.
 func (p *snapshotPool) recordedArtifactDir(req snapshotRequest, node *Node, rec logdb.Snapshot) (string, error) {
-	if node.Config().IsWitness {
-		return "", nil
-	}
 	if rec.Filepath != "" {
 		return rec.Filepath, nil
+	}
+	if node.Config().IsWitness {
+		return "", nil
 	}
 	node.LockSnapshotDir()
 	defer node.UnlockSnapshotDir()
