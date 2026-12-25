@@ -1149,13 +1149,13 @@ once.
 | Error | Meaning |
 |---|---|
 | `*LeaderUnavailableError` | `ctx`, or the five-minute bound of a `ctx` without a deadline, ended while waiting for a leader. `errors.Is` matches `ErrNoLeader` (none known) or `ErrLeadershipChanged` (leadership moving), and `ErrTimeout` or `ErrCanceled`. Temporary. The handler may have run. |
-| `ErrTimeout` / `ErrCanceled` | `ctx` had already ended when the call was made, or ended with an attempt still in flight to a leader the view still names. `ErrTimeout` also ends a call whose `ctx` has no deadline after five minutes. The handler may have run. |
+| `ErrTimeout` / `ErrCanceled` | `ctx` had already ended when the call was made, or ended with an attempt still in flight to a leader the view still names. `ErrTimeout` also ends a call whose `ctx` has no deadline after five minutes. If `ctx` had already ended when the call was made, nothing was sent; otherwise the handler may have run. |
 | `*LeaderHandlerError` | The handler ran and failed, panicked, ended its goroutine with `runtime.Goexit`, or returned a reply over the payload limit. Carries the leader, the term and the error text. |
 | `ErrLeaderHandlerNotRegistered` | The leader has no handler for the shard. This leader did not run the request; an attempt under an earlier term may have. |
 | `ErrBusy` | The leader is already executing 1024 remote requests. This leader ran nothing; an attempt under an earlier term may have run. |
-| `ErrShardPaused` | This replica's shard, or the leader's, is paused by `PauseShard`. That leader did not run the request; an attempt under an earlier term may have. `Temporary` |
-| `ErrBarrierSealed` | This replica's barrier, or the leader's, is sealed. That leader did not run the request; an attempt under an earlier term may have. |
-| `*EntryTooLargeError` | The request exceeds the proposal payload limit of this replica or of the leader. Over this replica's limit, it is refused before anything is sent. Over the leader's, that leader did not run the request; an attempt under an earlier term may have. 1.0.0-rc.2 checks only this replica's limit. |
+| `ErrShardPaused` | This replica's shard, or the leader's, is paused by `PauseShard`. This replica's pause is checked before the first attempt, so nothing was sent. A leader that refuses did not run the request; an attempt under an earlier term may have. `Temporary` |
+| `ErrBarrierSealed` | This replica's barrier, or the leader's, is sealed. This replica's barrier is checked before the first attempt, so nothing was sent. A leader that refuses did not run the request; an attempt under an earlier term may have. |
+| `*EntryTooLargeError` | The request exceeds the shard's proposal payload limit on this replica or on the leader. This replica's limit is checked before the first attempt, so nothing was sent. A leader that refuses did not run the request; an attempt under an earlier term may have. 1.0.0-rc.2 checks only this replica's limit. |
 | `ErrStopped` | The shard or the host stopped while the request waited. The handler may have run. |
 | `ErrShardFailed` | This replica's failure latch tripped (an apply or persistence failure). Permanent until the shard is reloaded. The handler may have run. |
 | `ErrClosed`, `ErrDraining`, `ErrShardNotFound` | Refused before anything was sent. |
@@ -2688,7 +2688,7 @@ Source: `pkg/config/config.go`.
 | `OrderedConfigChange` | `*bool` | nil = on | no effect: membership changes are always serialised (one at a time). `false` is accepted and logged |
 | `ElectionRTT` | `uint64` | `10` | election timeout in `RTTMillisecond` multiples; at least 5 and at least `2 * HeartbeatRTT` |
 | `HeartbeatRTT` | `uint64` | `1` | heartbeat interval in `RTTMillisecond` multiples |
-| `SnapshotEntries` | `uint64` | `100000` | applied entries between automatic snapshots; must be greater than `CompactionOverhead`. `config.SnapshotsDisabled` turns off this trigger only; for manual snapshots only, also set `SnapshotLogBytes` to `config.NoLimit` and leave `HostConfig.MaxTotalInMemLogSize` off |
+| `SnapshotEntries` | `uint64` | `100000` | applied entries between automatic snapshots; must be greater than `CompactionOverhead`. `config.SnapshotsDisabled` turns off this trigger only; for manual snapshots only, also set `SnapshotLogBytes` to `config.NoLimit`. `HostConfig.MaxTotalInMemLogSize` can stay on: its trigger skips such a shard |
 | `CompactionOverhead` | `uint64` | `5000` | entries kept after compaction |
 | `MaxInMemLogSize` | `uint64` | `0` (disabled) | per-shard rate limit in bytes; `config.NoLimit` sets no limit |
 | `SnapshotLogBytes` | `uint64` | half of `MaxInMemLogSize` when that is a limit, otherwise `0` (off) | bytes the log store holds for the shard at which it asks for a snapshot; checked on apply and on every tick. `config.NoLimit` is off; any other value must be below a set `MaxInMemLogSize`. It triggers nothing when the log store does not implement `logdb.LogMemoryReporter`; keep `SnapshotEntries` on with such a store |
