@@ -23,8 +23,9 @@ QUIC 1.0 (RFC 9000) gives:
 
 - **Multiplexed streams**, so one stalled shard does not head-of-line-block
   the others. This is the reason for the choice; the rest is a bonus.
-- **Built-in TLS 1.3.** 0-RTT is available and off by default, because 0-RTT
-  data is replayable.
+- **Built-in TLS 1.3.** Members resume no TLS session, so there is no 0-RTT:
+  `Enable0RTT` is still accepted, and still requires `MTLSConfig`, but has no
+  effect.
 - **Stream 0 reserved for heartbeats**, pre-opened per connection and reused
   across ticks. Heartbeats also ride a separate priority channel that the
   peer's one send worker drains ahead of data and again after every data frame
@@ -245,8 +246,10 @@ Without that, a revoked node, which still holds its own CA-issued certificate,
 could answer its own OCSP query "good" from a position on the path to the
 responder.
 
-The check is installed as `VerifyConnection`, not `VerifyPeerCertificate`, so
-resumed sessions are checked too. Live connections are re-checked on the 30 s
+The check is installed as `VerifyConnection` and no TLS session is resumed
+between members (no tickets, no client session cache), so every handshake is
+checked, a reconnect included; a reconnect costs one certificate flight and one
+handshake signature per side. Live connections are re-checked on the 30 s
 cleanup tick, so a certificate revoked after admission loses its session
 within one tick.
 
