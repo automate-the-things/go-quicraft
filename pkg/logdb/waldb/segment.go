@@ -185,6 +185,13 @@ func createSegment(fs FS, dir string, id uint64, blockSize int, maxFileSize int6
 	if err != nil {
 		return nil, false, err
 	}
+	// The caller gets no segment to close when the pre-allocation or the log
+	// call below panics or ends the goroutine.
+	defer func() {
+		if seg == nil {
+			_ = f.Close()
+		}
+	}()
 
 	// Pre-allocate disk space. Errors are non-fatal; writes will fail with
 	// a clear error if disk is truly full.
