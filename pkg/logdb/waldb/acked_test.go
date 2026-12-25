@@ -544,6 +544,43 @@ func TestAcked_RC2DirectoryOpens(t *testing.T) {
 	wantShardHeld(t, db, logdb.LogHoldCauseLostAcknowledged, true)
 }
 
+// TestAcked_RC2EmptyLastSegmentKeepsTheMark upgrades a directory whose last
+// segment holds no record, which an earlier open without writes leaves behind.
+// The mark must name the end of the records before it: losing them afterwards
+// holds the shard.
+func TestAcked_RC2EmptyLastSegmentKeepsTheMark(t *testing.T) {
+	dir := t.TempDir()
+	db := openAckedDB(t, dir)
+	shard := db.getShard(1)
+	first := shard.activeSegmentID
+	for next := uint64(1); shard.activeSegmentID < first+2; next++ {
+		saveAckedBatch(t, db, []uint64{1, 17}, next, 1)
+	}
+	last := shard.activeSegmentID
+	closeLogHoldDB(t, db)
+	want := readAcked(t, DefaultFS(), ackedShardDir(dir)).mark
+	if want.seg != last || want.off == 0 {
+		t.Fatalf("mark %+v before the downgrade, want the end of segment %d", want, last)
+	}
+	empty := filepath.Join(ackedShardDir(dir), segmentFilename(last+1))
+	if err := os.WriteFile(empty, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ackedRemoveMarks(t, DefaultFS(), dir)
+
+	closeLogHoldDB(t, openAckedDB(t, dir))
+	got := readAcked(t, DefaultFS(), ackedShardDir(dir))
+	if !got.valid || got.mark.seg != last || got.mark.off == 0 {
+		t.Fatalf("mark after the upgrade = %+v, want the end of the records in segment %d", got, last)
+	}
+	if err := os.Remove(filepath.Join(ackedShardDir(dir), segmentFilename(last))); err != nil {
+		t.Fatal(err)
+	}
+	db = openAckedDB(t, dir)
+	defer closeLogHoldDB(t, db)
+	wantShardHeld(t, db, logdb.LogHoldCauseLostAcknowledged, true)
+}
+
 // TestAcked_InterruptedUpgradeNeverHolds cuts the power before every
 // filesystem operation of the Open that upgrades an rc.2 directory. The next
 // Open must finish the upgrade and hold nothing.
