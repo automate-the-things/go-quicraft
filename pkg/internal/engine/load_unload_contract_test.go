@@ -106,10 +106,11 @@ func TestApplyWorker_UnloadThenReloadWhileBackpressured(t *testing.T) {
 	}
 }
 
-// TestEngine_LoadNodeClearsUnloadedBeforePublish: loading a shard ID that was
-// unloaded clears the apply worker's unloaded mark, so the new node's first
-// batch is applied, not discarded.
-func TestEngine_LoadNodeClearsUnloadedBeforePublish(t *testing.T) {
+// TestEngine_LoadNodeClearsUnloaded: once LoadNode has returned for a shard ID
+// that was unloaded, the apply worker's unloaded mark is gone and the new
+// node's batch is applied, not discarded. It does not cover the order of the
+// clear and the node's publication inside LoadNode.
+func TestEngine_LoadNodeClearsUnloaded(t *testing.T) {
 	cb := newTestCallback()
 	e := NewEngine(newTestHostConfig(), nil, newTestSender(), nil, cb, nil)
 	e.Start()
