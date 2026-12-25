@@ -24,8 +24,8 @@
   the defaults); a larger snapshot is refused on every attempt (#1202).
 - `SnapshotsDisabled` turns off only the entry-count trigger: `SnapshotLogBytes`
   and `MaxTotalInMemLogSize` still trigger snapshots. Manual-only snapshots need
-  `SnapshotsDisabled` plus `SnapshotLogBytes = NoLimit`, with
-  `MaxTotalInMemLogSize` left off (#1202).
+  `SnapshotsDisabled` plus `SnapshotLogBytes = NoLimit`, which
+  `MaxTotalInMemLogSize` respects too (#1202).
 - `OnConnectionFailed` fires for every dial that fails after the address was
   resolved, except for a target without a host such as `":5000"`, which is
   refused after it resolves without the event (#1202).

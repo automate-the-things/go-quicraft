@@ -432,11 +432,11 @@ func (v *verifyUntilClosedVerifier) Verify(ctx context.Context, _ []*x509.Certif
 }
 
 // TestPeerProof_DialerRefusalDuringAcceptorHookIsRefusedByPeer: the dialer,
-// a raw connection whose exchange the test drives, gives up and closes with the proof-refused code while the
-// acceptor is still inside its Verify hook. The acceptor's hook then returns
-// the ended ctx, not the close, and the refusal must still be reported as
-// refused by the peer, read from the cause of the connection's context, and
-// not as timed out.
+// a raw connection whose exchange the test drives, gives up and closes with
+// the proof-refused code while the acceptor is still inside its Verify hook.
+// The acceptor's hook then returns the ended ctx, not the close, and the
+// refusal must still be reported as refused by the peer, read from the cause
+// of the connection's context, and not as timed out.
 func TestPeerProof_DialerRefusalDuringAcceptorHookIsRefusedByPeer(t *testing.T) {
 	mtls := testMTLSConfig(t)
 	key := newSharedKeyVerifier(t, nil).key

@@ -1031,14 +1031,19 @@ func TestRetryStreamOnFreshConn_OwnerReplacedIsNotJudgedByIdentity(t *testing.T)
 	if err != nil {
 		t.Fatalf("open stream on C0: %v", err)
 	}
-	s0, err := c0.OpenStreamSync(ctx)
-	if err != nil {
-		t.Fatalf("open the send's stream on C0: %v", err)
-	}
 	a.tr.removeConnection(target, c0)
+	// The send failed on a connection of its own, not on the entry's owner:
+	// the retry evicts the failed connection's streams first, so an entry
+	// owned by it would be gone before the retry could judge it.
+	failed := a.dial(t, b)
+	s0, err := failed.OpenStreamSync(ctx)
+	if err != nil {
+		t.Fatalf("open the send's stream on the failed connection: %v", err)
+	}
+	a.tr.removeConnection(target, failed)
 	c1 := a.dial(t, b)
-	if c1 == c0 {
-		t.Fatal("second dial returned the unpooled connection")
+	if failed == c0 || c1 == c0 || c1 == failed {
+		t.Fatal("a dial returned an unpooled connection")
 	}
 
 	idx := a.tr.streamIndexFor(1, false)
@@ -1048,7 +1053,7 @@ func TestRetryStreamOnFreshConn_OwnerReplacedIsNotJudgedByIdentity(t *testing.T)
 	shard.put(key, staleStream, c0)
 	shard.mu.Unlock()
 
-	stream, err := a.tr.retryStreamOnFreshConn(shard, key, 1, b.id, c0, s0)
+	stream, err := a.tr.retryStreamOnFreshConn(shard, key, 1, b.id, failed, s0)
 	if err != nil {
 		t.Fatalf("retryStreamOnFreshConn: %v, want the replaced owner's entry replaced", err)
 	}
