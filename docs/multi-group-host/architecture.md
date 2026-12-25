@@ -214,6 +214,8 @@ callback.OnReadyToRead(shardID, []ReadyToRead)
   | lastApplied >= readIndex -> rs.complete now
   | Failure latch trips while pending -> OnShardFailed drains it with
   |   ErrShardFailed (a halted shard never applies again)
+  | Witness role disagrees with the membership -> ErrInvalidOperation,
+  |   whichever event ends the read
   | Otherwise wait for OnApplied
   v
 Host.SyncRead() continues
