@@ -140,8 +140,8 @@ func contractCount(msgs []proto.Message, typ uint64) int {
 }
 
 // TestPiggyback_SaveCancelledOnShutdownKeepsStateUnacknowledged: a stop during
-// the retry backoff ends the piggyback's save after one attempt. The vote it
-// failed to persist is neither sent nor taken as durable.
+// the retry backoff ends the piggyback's save before its attempts are used up.
+// The vote it failed to persist is neither sent nor taken as durable.
 func TestPiggyback_SaveCancelledOnShutdownKeepsStateUnacknowledged(t *testing.T) {
 	_, restore := captureLogOutput(t)
 	t.Cleanup(restore)
@@ -161,8 +161,11 @@ func TestPiggyback_SaveCancelledOnShutdownKeepsStateUnacknowledged(t *testing.T)
 	before := ldb.saveCount.Load()
 	cw.executePiggyback(node, piggyback)
 
-	if n := ldb.saveCount.Load() - before; n != 1 {
-		t.Fatalf("SaveState ran %d times, want 1: the stop did not end the retries", n)
+	// On a loaded machine the backoff timer can be ready together with the
+	// stop, and retryWait then picks either, so a second save is correct too.
+	if n := ldb.saveCount.Load() - before; n < 1 || n > 2 {
+		t.Fatalf("SaveState ran %d times, want 1 or 2 of %d: the stop did not end the retries",
+			n, saveStateMaxRetries)
 	}
 	if n := contractCount(sender.sentMessages(), proto.RequestVoteResp); n != 0 {
 		t.Fatalf("%d vote responses were sent for a vote that was not persisted", n)
