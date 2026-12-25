@@ -141,7 +141,9 @@ func clusterRestoreStoredTerm(t *testing.T, c *removeDataCluster, i int) uint64 
 // write the artifact covers. It then answers more writes, one replica stops,
 // misses further writes and starts again, and the leader of the other two
 // stops, so the restarted replica is needed for the quorum. Every answered
-// write must still be there.
+// write must still be there. The own state of each restored replica, of the
+// restarted replica before that stop and of both remaining replicas after it is
+// read as well, not only the leader's.
 func TestImportSnapshot_WholeClusterRestore(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 55*time.Second)
 	defer cancel()
@@ -172,6 +174,7 @@ func TestImportSnapshot_WholeClusterRestore(t *testing.T) {
 		clusterRestoreStart(t, c, i)
 	}
 	importTermRequireAnswered(ctx, t, c, all, keys, hdr.Term)
+	importTermRequireReplicasHold(ctx, t, c, all, all, keys, hdr.Term)
 
 	keys = append(keys, clusterRestoreWrite(ctx, t, c, all, 2, 8)...)
 
@@ -179,7 +182,7 @@ func TestImportSnapshot_WholeClusterRestore(t *testing.T) {
 	importTermStop(t, c, restarted)
 	keys = append(keys, clusterRestoreWrite(ctx, t, c, []int{0, 1}, 3, 8)...)
 	clusterRestoreStart(t, c, restarted)
-	importTermWaitCaughtUp(ctx, t, c, restarted, []int{0, 1})
+	importTermRequireReplicasHold(ctx, t, c, []int{restarted}, []int{0, 1}, keys, hdr.Term)
 
 	stopped := 0
 	if c.leaderCtx(ctx, all) == 1 {
@@ -188,5 +191,6 @@ func TestImportSnapshot_WholeClusterRestore(t *testing.T) {
 	importTermStop(t, c, stopped)
 	live := []int{1 - stopped, restarted}
 	importTermRequireAnswered(ctx, t, c, live, keys, hdr.Term)
+	importTermRequireReplicasHold(ctx, t, c, live, live, keys, hdr.Term)
 	importTermRequireAnsweredTerm(t, c, live, hdr.Term)
 }
