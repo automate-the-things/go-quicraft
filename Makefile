@@ -1991,9 +1991,11 @@ TOOLCHAIN_IMAGE = go-quicraft-toolchain:$(TOOLCHAIN_TAG)
 # Under pkg and test every tracked file counts, and every untracked one that
 # .dockerignore does not exclude, whether git ignores it or not: Docker copies
 # it. A tracked file deleted from the working tree is left out, which changes
-# the tag. A missing file or directory of IT_INPUTS, a listing git cannot give
-# (no .git, as in the tree remote-% ships, or no git) and a file that cannot be
-# hashed each fail the target.
+# the tag. A symlink counts as a link, by its path and its link text and never
+# by what it points to: Docker copies the link, so one to a directory or to
+# nothing has a tag too. A missing file or directory of IT_INPUTS, a listing
+# git cannot give (no .git, as in the tree remote-% ships, or no git) and a
+# regular file that cannot be hashed each fail the target.
 IT_INPUTS = $(DEVCONTAINER_DIR)/Dockerfile $(TOOL_PINS) go.mod go.sum $(GOTESTSUM_MODULE) pkg test
 IT_DIRS   = pkg test
 # Docker anchors a .dockerignore pattern at the context root, and git one
@@ -2022,9 +2024,18 @@ IT_TAG_HASH = \
 	files="$$(printf '%s\n' "$$files" | while IFS= read -r f; do \
 		if [ -e "$$f" ] || [ -L "$$f" ] || [ "$${f\#\"}" != "$$f" ]; then printf '%s\n' "$$f"; fi; \
 	done)" || exit 1; \
+	links="$$(printf '%s\n' "$$files" | while IFS= read -r f; do \
+		[ -L "$$f" ] || continue; \
+		text="$$(readlink -- "$$f")" || exit 1; \
+		printf 'symlink\t%s\t%s\n' "$$f" "$$text"; \
+	done)" || { echo "IT_TAG: a listed symlink cannot be read" >&2; exit 1; }; \
+	files="$$(printf '%s\n' "$$files" | while IFS= read -r f; do \
+		[ -L "$$f" ] || printf '%s\n' "$$f"; \
+	done)" || exit 1; \
 	sums="$$(printf '%s\n' "$$files" | xargs -r -d '\n' sha256sum)" || \
 		{ echo "IT_TAG: a listed file cannot be hashed" >&2; exit 1; }; \
-	{ echo 'GO_IMAGE=$(GO_IMAGE)'; echo 'APK_INDEX_SUM=$(APK_INDEX_SUM)'; printf '%s\n' "$$sums"; } | sha256sum | cut -c1-16
+	{ echo 'GO_IMAGE=$(GO_IMAGE)'; echo 'APK_INDEX_SUM=$(APK_INDEX_SUM)'; printf '%s\n' "$$sums"; \
+		[ -z "$$links" ] || printf '%s\n' "$$links"; } | sha256sum | cut -c1-16
 # IT_HASH is empty when IT_TAG_HASH fails; IT_TAG then stops make, and only a
 # target that uses it.
 IT_HASH   = $(shell $(IT_TAG_HASH))

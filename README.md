@@ -336,8 +336,9 @@ initialize, unseal, rotate and purge examples. FIPS 140-3 builds are covered in
 ## Documentation
 
 [docs/README.md](docs/README.md) is the index, and
-[docs/SPEC.md](docs/SPEC.md) lists every feature and its status. Each feature has
-its own folder. Its documents are drawn from `architecture.md`,
+[docs/SPEC.md](docs/SPEC.md) lists every feature and its status.
+[ROADMAP.md](ROADMAP.md) gives the order in which they are built. Each feature
+has its own folder. Its documents are drawn from `architecture.md`,
 `engineering.md`, `cli.md`, `api.md` and `user.md`; one with nothing to say is
 not written. Good places to start:
 
@@ -357,15 +358,10 @@ etcd-io/raft, Dragonboat and OpenRaft on single-node, 3-node and 5-node
 configurations. Each result set is tied to the machine that measured it. The
 most recent full run is the
 [`bench-01` profile](test/performance/profiles/bench-01/), a dual-socket
-Xeon Gold 6258R server, which measured QuicRaft 0.17.0 with every engine on one common
-configuration (same timing, keys, warmup, durability and TLS; Dragonboat on its
-Tan LogDB). QuicRaft led Dragonboat in 12 of 18 head-to-head scenarios,
-etcd-io/raft in 10 of 16 and OpenRaft in 10 of 14. Dragonboat was ahead on
-concurrent writes, multi-node linearizable reads and the single-node election; etcd-io/raft
-on elections (all four within 5%, effectively even) and single-node in-memory
-writes; and OpenRaft on single-node in-memory writes and 5-node sequential
-proposals.
-Treat these as one machine's numbers, and read the
+Xeon Gold 6258R server, which measured QuicRaft 0.17.0 with every engine on one
+common configuration (same timing, keys, warmup, durability and TLS; Dragonboat
+on its Tan LogDB). The current version, 1.0.0-rc.2, has not
+been measured. Treat the results as one machine's numbers, and read the
 [fairness rules](test/performance/README.md#fairness),
 which list where an engine could not match the common configuration, before
 drawing a conclusion from any row.

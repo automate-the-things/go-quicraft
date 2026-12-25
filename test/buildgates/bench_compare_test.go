@@ -55,6 +55,56 @@ func envWithoutGit() []string {
 // TestBenchCompare_UntrackedFileIsDirty: `go test -c` compiles untracked source
 // and embeds or reads other files, so a baseline recorded with one present is
 // not the commit it names.
+// benchCompareExec runs one command in dir with env.
+func benchCompareExec(t *testing.T, dir string, env []string, name string, args ...string) (stdout, stderr string, err error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Dir, cmd.Env, cmd.WaitDelay = dir, env, 5*time.Second
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &outBuf, &errBuf
+	err = cmd.Run()
+	if ctx.Err() != nil {
+		t.Fatalf("%s %s did not finish within a minute\n%s", name, strings.Join(args, " "), errBuf.String())
+	}
+	return outBuf.String(), errBuf.String(), err
+}
+
+// newBenchCompareTree commits the script and one package to a new repository
+// and returns it with a directory of stubs that env puts first on PATH: go is
+// fakeGo, and benchstat prints nothing.
+func newBenchCompareTree(t *testing.T, fakeGo string) (dir, bin string, env []string) {
+	t.Helper()
+	dir, bin = t.TempDir(), t.TempDir()
+	env = append(slices.DeleteFunc(envWithoutGit(), func(kv string) bool {
+		return strings.HasPrefix(kv, "BENCH_") || strings.HasPrefix(kv, "BASELINE") ||
+			strings.HasPrefix(kv, "PERF_HOST=")
+	}),
+		"PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"),
+		"BENCH_PKGS=./pkg/", "BENCH_ROUNDS=1", "BASELINE_LABEL=fixture")
+	for _, d := range []string{"scripts", "pkg"} {
+		if err := os.Mkdir(filepath.Join(dir, d), 0o755); err != nil {
+			t.Fatalf("create %s: %v", d, err)
+		}
+	}
+	writeFile(t, filepath.Join(dir, benchCompareScript), readFile(t, filepath.Join(repoRoot, benchCompareScript)), 0o755)
+	writeFile(t, filepath.Join(dir, "pkg", "a.go"), "package pkg\n", 0o644)
+	writeFile(t, filepath.Join(dir, ".gitignore"), "build/\nskipped.go\n", 0o644)
+	for _, args := range [][]string{
+		{"init", "-q"},
+		{"add", "-A"},
+		{"-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "tree"},
+	} {
+		if out, errOut, err := benchCompareExec(t, dir, env, "git", args...); err != nil {
+			t.Fatalf("git %s: %v\n%s%s", strings.Join(args, " "), err, out, errOut)
+		}
+	}
+	writeFile(t, filepath.Join(bin, "go"), fakeGo, 0o755)
+	writeFile(t, filepath.Join(bin, "benchstat"), "#!/bin/sh\n", 0o755)
+	return dir, bin, env
+}
+
 func TestBenchCompare_UntrackedFileIsDirty(t *testing.T) {
 	requireTools(t, "bash", "git")
 	realGit, err := exec.LookPath("git")
@@ -74,42 +124,7 @@ func TestBenchCompare_UntrackedFileIsDirty(t *testing.T) {
 		{name: "failed listing", failListing: true, want: benchDirty},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			dir, bin := t.TempDir(), t.TempDir()
-			env := append(slices.DeleteFunc(envWithoutGit(), func(kv string) bool {
-				return strings.HasPrefix(kv, "BENCH_") || strings.HasPrefix(kv, "BASELINE") ||
-					strings.HasPrefix(kv, "PERF_HOST=")
-			}),
-				"PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"),
-				"BENCH_PKGS=./pkg/", "BENCH_ROUNDS=1", "BASELINE_LABEL=fixture")
-			run := func(name string, args ...string) string {
-				t.Helper()
-				ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
-				defer cancel()
-				cmd := exec.CommandContext(ctx, name, args...)
-				cmd.Dir, cmd.Env, cmd.WaitDelay = dir, env, 5*time.Second
-				var stdout, stderr bytes.Buffer
-				cmd.Stdout, cmd.Stderr = &stdout, &stderr
-				if err := cmd.Run(); err != nil {
-					t.Fatalf("%s %s: %v\n%s%s", name, strings.Join(args, " "), err, stdout.String(), stderr.String())
-				}
-				return stdout.String()
-			}
-
-			for _, d := range []string{"scripts", "pkg"} {
-				if err := os.Mkdir(filepath.Join(dir, d), 0o755); err != nil {
-					t.Fatalf("create %s: %v", d, err)
-				}
-			}
-			writeFile(t, filepath.Join(dir, benchCompareScript), readFile(t, filepath.Join(repoRoot, benchCompareScript)), 0o755)
-			writeFile(t, filepath.Join(dir, "pkg", "a.go"), "package pkg\n", 0o644)
-			writeFile(t, filepath.Join(dir, ".gitignore"), "build/\nskipped.go\n", 0o644)
-			run("git", "init", "-q")
-			run("git", "add", "-A")
-			run("git", "-c", "user.name=t", "-c", "user.email=t@example.com",
-				"-c", "commit.gpgsign=false", "commit", "-q", "-m", "tree")
-
-			writeFile(t, filepath.Join(bin, "go"), benchFakeGo, 0o755)
-			writeFile(t, filepath.Join(bin, "benchstat"), "#!/bin/sh\n", 0o755)
+			dir, bin, env := newBenchCompareTree(t, benchFakeGo)
 			if tc.failListing {
 				writeFile(t, filepath.Join(bin, "git"), strings.ReplaceAll(benchFailingListGit, "%REAL%", realGit), 0o755)
 			}
@@ -117,13 +132,51 @@ func TestBenchCompare_UntrackedFileIsDirty(t *testing.T) {
 				writeFile(t, filepath.Join(dir, filepath.FromSlash(tc.file)), "package pkg\n", 0o644)
 			}
 
-			out := run("bash", benchCompareScript, "baseline")
+			out, errOut, err := benchCompareExec(t, dir, env, "bash", benchCompareScript, "baseline")
+			if err != nil {
+				t.Fatalf("%s baseline: %v\n%s%s", benchCompareScript, err, out, errOut)
+			}
 			m := benchCurrentRef.FindStringSubmatch(out)
 			if m == nil {
 				t.Fatalf("no current-ref line in the output:\n%s", out)
 			}
 			if m[1] != tc.want {
 				t.Errorf("tree state %q, want %q", m[1], tc.want)
+			}
+		})
+	}
+}
+
+// TestBenchCompare_RefusesWhatItCannotCompare: with a duration the two sides
+// run different iteration counts, and a filter that matches nothing leaves an
+// empty comparison that reads as no change.
+func TestBenchCompare_RefusesWhatItCannotCompare(t *testing.T) {
+	requireTools(t, "bash", "git")
+	const sample = "BenchmarkFake-1 100 10 ns/op"
+	noMatch := strings.Replace(benchFakeGo, sample, "PASS", 1)
+	if noMatch == benchFakeGo {
+		t.Fatalf("the go stub does not print %q", sample)
+	}
+	for _, tc := range []struct {
+		name, fakeGo, setting, want string
+		started                     bool // whether a benchmark round starts
+	}{
+		{"duration as iteration count", benchFakeGo, "BENCH_ITERS=1s",
+			"BENCH_ITERS must be a fixed iteration count ending in 'x' (got '1s')", false},
+		{"filter that matches nothing", noMatch, "BENCH_FILTER=NoSuch",
+			"BENCH_FILTER='NoSuch' matched no benchmarks in ./pkg/", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, _, env := newBenchCompareTree(t, tc.fakeGo)
+			out, errOut, err := benchCompareExec(t, dir, append(env, tc.setting), "bash", benchCompareScript, "baseline")
+			if err == nil {
+				t.Errorf("%s baseline succeeded with %s", benchCompareScript, tc.setting)
+			}
+			if !strings.Contains(errOut, tc.want) {
+				t.Errorf("the message does not hold %q:\n%s%s", tc.want, out, errOut)
+			}
+			if started := strings.Contains(errOut, "==> round "); started != tc.started {
+				t.Errorf("a benchmark round started = %v, want %v:\n%s", started, tc.started, errOut)
 			}
 		})
 	}
