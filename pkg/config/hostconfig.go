@@ -130,7 +130,9 @@ type MetricsConfig struct {
 	// that lands on every other tenant of that Prometheus and not only on the operator who enabled it.
 	//
 	// Disabling it never costs an alert. The signals worth paging on keep
-	// their shard_id in BOTH modes: elections (leader change), dropped
+	// their shard_id in BOTH modes: elections (rounds of vote requests
+	// sent; a pre-vote and a vote round each count one, and a single-voter
+	// shard sends none), dropped
 	// proposals, transport message and snapshot drops, and every security
 	// counter. What aggregates is the volume-and-latency telemetry, whose
 	// per-shard breakdown is a debugging luxury rather than an alerting
@@ -149,7 +151,11 @@ type MetricsConfig struct {
 // dedicated dispatcher goroutine that holds no engine lock, so a listener may
 // call any Host API from them except Close, including the synchronous
 // StopShard. Close waits for the dispatcher, so a listener that calls it waits
-// for itself. They are
+// for itself. So does a listener that waits for a later notification, which
+// the same goroutine must deliver: Host.ExecuteOnLeader called from
+// OnLeaderUpdated with LeaderID 0 waits for the next OnLeaderUpdated, and
+// returns only when its context ends or the shard or host stops. Move work
+// that waits for a later notification to another goroutine. They are
 // delivered FIFO by that one goroutine and are therefore ordered per shard.
 // The queue is bounded and never blocks the producer: a refused leader change
 // or readiness is re-published on the next tick, and any other refused
@@ -166,6 +172,11 @@ type MetricsConfig struct {
 // OnNodeDeleted, OnProposalDropped, OnReadIndexDropped and
 // OnNodeHostShuttingDown on the goroutine calling the Host method that caused
 // them. There is no ordering guarantee between the two classes.
+//
+// OnNodeUnloaded runs inside the StopShard or StopReplica that Close waits
+// for, so it must not call Close: the stop and Close would wait for each
+// other. The same holds for OnNodeDeleted, which runs inside the RemoveData
+// that Close waits for, for a state machine's Close and for an import's reader.
 type EventListener struct {
 	// Raft events
 
@@ -178,10 +189,11 @@ type EventListener struct {
 	// OnLeaderReady fires when the shard's leader for info.Term, as this
 	// replica knows it, has committed an entry of that term — the condition
 	// Raft requires before a leader may serve ReadIndex (§6.4 of the Raft
-	// thesis). From then until the next OnLeaderUpdated for the shard, a
-	// ReadIndex issued on this replica is not refused with
-	// ErrReadIndexNotReady: on the leader it is served, and on a follower or
-	// observer it is forwarded to a leader that will serve it.
+	// thesis). From then until the next OnLeaderUpdated for the shard, that
+	// condition no longer refuses a ReadIndex issued on this replica. The
+	// leader can still refuse one for another reason, such as a leadership
+	// transfer or too many pending reads; a follower or observer reports every
+	// such refusal as ErrReadIndexNotReady, and the read can be retried.
 	//
 	// It is delivered after the OnLeaderUpdated carrying the same LeaderID and
 	// Term, with no other OnLeaderUpdated for the shard in between, and at most
@@ -404,7 +416,8 @@ type HostConfig struct {
 	// ShutdownTimeout is the maximum time to wait for graceful shutdown.
 	// Default: 30s.
 	//
-	// It bounds Drain ONLY. Host.Close additionally waits, with NO timeout,
+	// It bounds Drain and, in Host.Close, the leadership hand-off and the
+	// drain together. Host.Close additionally waits, with NO timeout,
 	// for every in-flight SM.Apply to return: the apply worker's shutdown
 	// joins its per-shard goroutines, and one parked inside a user state
 	// machine's Apply never returns. A state machine that blocks in Apply
@@ -414,6 +427,14 @@ type HostConfig struct {
 	// while an apply goroutine still touches state the caller is about to free
 	// — so this is a documented limit rather than a bug to configure around.
 	// The shards still applying at shutdown are logged before the wait begins.
+	//
+	// Close also waits, with no timeout, for every snapshot send still
+	// running when the engine has stopped (each ends when it completes or a
+	// chunk deadline passes; Close logs a WARN when the wait passes 2s), for
+	// a StopShard or StopReplica still closing its state machine, and for an
+	// ImportSnapshot it cancelled whose reader is still blocked in Read.
+	// Each send's deadline is per chunk, so a large send that keeps making
+	// progress holds Close for the whole transfer.
 	ShutdownTimeout time.Duration
 
 	// MaxWALDiskSize is a disk ceiling in bytes for the filesystem holding
@@ -465,9 +486,10 @@ type HostConfig struct {
 	NotifyCommit bool
 
 	// HostID is the unique host identifier. When empty, it is loaded from
-	// NodeHostDir/host.id, or, when that file cannot be read (absent,
-	// unreadable or malformed), generated as 16 random bytes hex-encoded (32
-	// characters) and written there, replacing any existing file.
+	// NodeHostDir/host.id, or, when that file does not exist, generated as 16
+	// random bytes hex-encoded (32 characters) and written there. A file that
+	// is unreadable or malformed is refused with *HostInitError and never
+	// overwritten.
 	HostID string
 
 	// EventListener holds per-type event callbacks. Nil means no events
@@ -489,9 +511,14 @@ type HostConfig struct {
 	// MaxRetainedEpochs is the maximum number of old encryption key
 	// epochs to retain after rotation. Epochs older than
 	// currentEpoch - MaxRetainedEpochs are purged from memory.
-	// Zero means a rotation purges nothing: only a snapshot save of a shard
-	// that uses the WithBarrier barrier purges epochs, those it no longer
-	// needs. When every shard has a barrier of its own, none is purged.
+	// An epoch that retained log records or a replica's latest recorded
+	// snapshot still need is never purged; the older snapshots of a replica
+	// that is not running are not counted.
+	// Zero means a rotation purges nothing. A snapshot save still purges,
+	// whatever this setting, the epochs that no retained data needs from the
+	// barrier of the shard that saved: the WithBarrier barrier, or the
+	// shard's own barrier when it has one. So with zero, and a barrier of
+	// its own for every shard, the WithBarrier barrier keeps all its epochs.
 	// Default: 0.
 	MaxRetainedEpochs uint64
 

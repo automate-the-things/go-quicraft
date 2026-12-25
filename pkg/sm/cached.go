@@ -116,7 +116,7 @@ func NewCachedDiskStateMachine(inner DiskStateMachine, cfg CacheConfig) (*Cached
 
 // Open delegates to the inner SM and clears the cache. The cache starts
 // empty after Open because the inner SM's prior state is unknown until
-// entries are applied or lookups populate it.
+// entries are applied.
 func (c *CachedDiskStateMachine) Open(ctx context.Context, initialDir string, stopper <-chan struct{}) (uint64, error) {
 	lastApplied, err := c.inner.Open(ctx, initialDir, stopper)
 	if err != nil {

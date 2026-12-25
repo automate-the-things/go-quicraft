@@ -76,7 +76,7 @@ does.
 Do not enable per-message metrics in production:
 
 ```go
-c.EnablePerMessageMetrics = true // per shard, peer and message type. Debugging only.
+c.EnablePerMessageMetrics = true // set before NewHost; per shard, peer and message type. Debugging only.
 ```
 
 ## Write your own collector
@@ -128,13 +128,13 @@ you want every line in one place.
 |---|---|
 | `quicraft_security_unauthorized_messages_dropped_total{reason="identity_mismatch"}` | The connection presented a different node identity from the one committed for that replica, so the sender does not hold its private key: a forged sender or a stale identity after key rotation. Never routine. |
 | `quicraft_security_unauthorized_messages_dropped_total{reason="removed_identity"}` | A removed node's identity claiming some other replica's ID. No accident produces this. |
-| `quicraft_raft_elections_total` rising steadily | Heartbeats delayed past the election timeout. Check [`../quic-transport/user.md`](../quic-transport/user.md) and [`../log-storage/user.md`](../log-storage/user.md) before concluding a node failed. |
+| `quicraft_raft_elections_total` rising steadily | Heartbeats delayed past the election timeout. The counter counts rounds of vote requests a replica sent: a pre-vote round and a vote round each count one, and a single-voter shard sends none. Check [`../quic-transport/user.md`](../quic-transport/user.md) and [`../log-storage/user.md`](../log-storage/user.md) before concluding a node failed. |
 | `quicraft_logdb_fsync_latency_seconds` p99 | Separates a slow disk from a slow pipeline. |
 | `quicraft_transport_messages_dropped_total{reason="queue_full"}` | A peer that cannot keep up. |
 | `quicraft_raft_proposals_dropped_total` | Back-pressure reaching clients: a proposal or a config change refused because the shard's proposal queue was full. A refusal by a memory limit (`MaxInMemLogSize`, `MaxTotalInMemLogSize`) is not counted; it only reaches the caller, as `ErrBusy` or `ErrSystemBusy`. |
 | ERROR log "sealed root key was claimed by another loader" | Two processes on one data directory; this barrier may no longer encrypt. |
 | `HealthStatus.DiagnosticsDropped` rising | Your `slog` handler is blocking or far slower than the process logs, so library log lines are being discarded. Fix the handler; the engine itself is not stalled by it. |
-| ERROR log "worker panic recovered, restarting" | An engine worker ended by panic or `Goexit` and was restarted after 100 ms. The shard's `OnShardFailed` carries the typed cause. |
+| ERROR log "worker panic recovered, restarting" | An engine worker ended by panic or `Goexit` and was restarted after 100 ms. If committed work was lost with it, the shard halts and `OnShardFailed` reports it. Otherwise the shards keep running and only this line, with its stack, records the panic: alert on the line itself. |
 | ERROR log containing "notification dropped" | Your `EventListener` is not keeping up and a notification was lost. |
 
 Don't page on these:
@@ -157,15 +157,18 @@ shard.
 cfg.EventListener = &config.EventListener{
     OnShardFailed: func(info config.ShardFailedInfo) {
         // Runs on the listener dispatcher, which holds no engine lock,
-        // so calling any Host API but Close is safe here, StopShard
-        // included. Close waits for the dispatcher, so for this handler.
+        // so calling StopShard is safe here. Close is not: it waits for
+        // the dispatcher, so for this handler.
         _ = host.StopShard(info.ShardID)
     },
 }
 ```
 
-Leader, campaign, shard-failure, snapshot save/recover and compaction
-notifications run on that dispatcher, one at a time and in order. Every other
+Leader, campaign, shard-failure, snapshot save/recover/reject and
+compaction notifications run on that dispatcher, one at a time and in order. A
+handler may call any `Host` API except `Close`, but must not wait for a later notification:
+`ExecuteOnLeader` does while no leader is known, and the next `OnLeaderUpdated`
+cannot run until the handler returns. Move such work to another goroutine. Every other
 callback (connections, snapshot transfers, disk usage, membership changes, node
 lifecycle, dropped proposals and reads) runs inline on the goroutine that
 produced it: return quickly and don't stop or unload shards from it.

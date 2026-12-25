@@ -257,7 +257,16 @@ can never reconcile.
 
 **4. Wait for a leader.** Two of the three nodes must be running.
 `OnLeaderReady` fires then, and `host.ShardReadReady(1)` reports `ready`.
-Keep each process running: end `main` with `select {}` instead of returning.
+Keep each process running until it is told to stop: import `os/signal` and
+`syscall`, and end `main` with a signal wait.
+
+```go
+sig, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+defer stop()
+<-sig.Done()
+```
+
+`main` then returns and the deferred `host.Close()` runs.
 
 A host with a transport refuses to start a shard that lacks an identity for any
 member. Members added later go through `RequestAddNodeWithIdentity`. For the
