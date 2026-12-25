@@ -24,7 +24,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// releaseModuleStep is the release.yml step that builds and vets every
+// releaseModuleStep is the release-gates.yml step that builds and vets every
 // module it discovers. A module with no Go packages (the gotestsum tools
 // module) makes `go build ./...` exit 1 there, so its discovery must skip
 // the same directories as the Makefile's MODULE_DIRS.
@@ -42,8 +42,8 @@ func releaseModuleDiscovery(t *testing.T) string {
 			} `yaml:"steps"`
 		} `yaml:"jobs"`
 	}
-	if err := yaml.Unmarshal(readWorkflow(t, "release.yml"), &wf); err != nil {
-		t.Fatalf("parse release.yml: %v", err)
+	if err := yaml.Unmarshal(readWorkflow(t, "release-gates.yml"), &wf); err != nil {
+		t.Fatalf("parse release-gates.yml: %v", err)
 	}
 	for _, job := range wf.Jobs {
 		for _, step := range job.Steps {
@@ -58,10 +58,10 @@ func releaseModuleDiscovery(t *testing.T) string {
 					}
 				}
 			}
-			t.Fatalf("release.yml step %q has no MODULES=\"$(...)\" line", releaseModuleStep)
+			t.Fatalf("release-gates.yml step %q has no MODULES=\"$(...)\" line", releaseModuleStep)
 		}
 	}
-	t.Fatalf("release.yml has no step named %q", releaseModuleStep)
+	t.Fatalf("release-gates.yml has no step named %q", releaseModuleStep)
 	return ""
 }
 
@@ -79,7 +79,7 @@ func makeModuleDirs(t *testing.T) []string {
 	return strings.Fields(string(out))
 }
 
-// TestReleaseModuleDiscoveryMatchesModuleDirs runs release.yml's module
+// TestReleaseModuleDiscoveryMatchesModuleDirs runs release-gates.yml's module
 // discovery on this tree and requires it to skip the gotestsum tools module
 // and to list exactly the Makefile's MODULE_DIRS.
 func TestReleaseModuleDiscoveryMatchesModuleDirs(t *testing.T) {
@@ -87,16 +87,16 @@ func TestReleaseModuleDiscoveryMatchesModuleDirs(t *testing.T) {
 	cmd.Dir = repoRoot
 	out, err := cmd.Output()
 	if err != nil {
-		t.Fatalf("release.yml module discovery: %v", err)
+		t.Fatalf("release-gates.yml module discovery: %v", err)
 	}
 	got := strings.Fields(string(out))
 	toolsDir := "./" + filepath.ToSlash(filepath.Dir(gotestsumModfile))
 	if slices.Contains(got, toolsDir) {
-		t.Errorf("release.yml module discovery lists %s, a tools-only module with no Go "+
+		t.Errorf("release-gates.yml module discovery lists %s, a tools-only module with no Go "+
 			"packages: `go build ./...` fails there and the release gate goes red: %v", toolsDir, got)
 	}
 	want := makeModuleDirs(t)
 	if !slices.Equal(got, want) {
-		t.Errorf("release.yml module discovery differs from Makefile MODULE_DIRS:\nrelease.yml: %v\nMakefile:    %v", got, want)
+		t.Errorf("release-gates.yml module discovery differs from Makefile MODULE_DIRS:\nrelease-gates.yml: %v\nMakefile:    %v", got, want)
 	}
 }

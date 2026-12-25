@@ -59,8 +59,8 @@ Unit tests keep filesystem state in `t.TempDir()` and never modify the host. Mos
 `make test` runs `go test ./...` with no build tags, which also picks up the
 untagged tests under `test/` (the injector self-tests, the `test/netport`,
 `test/proposer`, `test/membership`, `test/electionbudget` and (on Linux)
-`test/lockedmem` helpers' own tests, `test/buildgates`
-and the `test/releasability` gate).
+`test/lockedmem` helpers' own tests, `test/upgrade`, `test/upgrade/node`,
+`test/buildgates` and the `test/releasability` gate).
 
 ### Integration and E2E tests
 

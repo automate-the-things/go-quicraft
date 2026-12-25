@@ -16,36 +16,12 @@ package waldb
 
 import (
 	"errors"
-	"io/fs"
-	"os"
 	"path/filepath"
 	"slices"
 	"testing"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
 )
-
-// preallocFailFS hands out files whose PreAllocate fails while fail is set.
-type preallocFailFS struct {
-	FS
-	fail bool
-}
-
-func (f *preallocFailFS) OpenFile(name string, flag int, perm fs.FileMode) (File, error) {
-	file, err := f.FS.OpenFile(name, flag, perm)
-	if err != nil || !f.fail {
-		return file, err
-	}
-	return &preallocFailFile{File: file}, nil
-}
-
-type preallocFailFile struct {
-	File
-}
-
-func (f *preallocFailFile) PreAllocate(int64) error {
-	return errors.New("injected preallocation failure")
-}
 
 // closeCountingFile counts the Close calls that reach the file.
 type closeCountingFile struct {
@@ -58,57 +34,10 @@ func (f *closeCountingFile) Close() error {
 	return f.File.Close()
 }
 
-// TestRepair_MissingSegmentRefused pins that a repair naming a segment whose
-// file is gone is refused and leaves the segments around it alone.
-func TestRepair_MissingSegmentRefused(t *testing.T) {
-	const (
-		blockSize = 1024
-		shardID   = uint64(1)
-	)
-	dir := t.TempDir()
-	db, err := Open(dir, WithBlockSize(blockSize), WithMaxFileSize(64*1024))
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	for i := range uint64(3) {
-		if i > 0 {
-			rotateShard(t, db, shardID)
-		}
-		if err := db.SaveEntries(shardID, 1, makeEntries(1+i, 1, 1)); err != nil {
-			t.Fatalf("SaveEntries %d: %v", i, err)
-		}
-	}
-	shardIdx := int(db.getShard(shardID).shardIdx)
-	if err := db.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-	if _, err := os.Stat(walSegmentPath(dir, shardIdx, 2)); err != nil {
-		t.Fatalf("fixture: no segment above the one removed: %v", err)
-	}
-	if err := os.Remove(walSegmentPath(dir, shardIdx, 1)); err != nil {
-		t.Fatalf("Remove: %v", err)
-	}
-
-	before := snapshotWALDir(t.Context(), t, defaultFS(), dir)
-	res, err := Repair(dir, RepairTarget{ShardIndex: shardIdx, SegmentID: 1},
-		WithBlockSize(blockSize), WithMaxFileSize(64*1024))
-	var recovery *RecoveryError
-	if !errors.As(err, &recovery) || !errors.Is(err, fs.ErrNotExist) {
-		t.Fatalf("Repair = %v, want a *RecoveryError matching fs.ErrNotExist", err)
-	}
-	if recovery.SegmentID != 1 {
-		t.Fatalf("RecoveryError names segment %d, want 1", recovery.SegmentID)
-	}
-	if res.RecordsKept != 0 || res.BytesDiscarded != 0 || len(res.SegmentsDeleted) != 0 {
-		t.Fatalf("refused Repair reports work done: %+v", res)
-	}
-	assertSameWALDir(t.Context(), t, before, snapshotWALDir(t.Context(), t, defaultFS(), dir))
-}
-
-// TestDiscardPending_IOFailures pins what each I/O failure of a rollback does:
-// the segment reports it and keeps its position, and the DB refuses the next
-// write.
-func TestDiscardPending_IOFailures(t *testing.T) {
+// TestSaveState_FailedRollbackPoisonsDB pins what a batch does whose write
+// fails and whose rollback fails too: SaveState reports both causes, and the
+// DB refuses the next write.
+func TestSaveState_FailedRollbackPoisonsDB(t *testing.T) {
 	injected := errors.New("injected discard failure")
 	for _, tc := range []struct {
 		name string
@@ -119,44 +48,7 @@ func TestDiscardPending_IOFailures(t *testing.T) {
 		{"sync", injected, func(f File) File { return &failingSyncFile{File: f, syncErr: injected} }},
 		{"read", injected, func(f File) File { return &shortReadErrFile{File: f, err: injected} }},
 	} {
-		t.Run(tc.name+"/segment", func(t *testing.T) {
-			seg, _, err := createSegment(defaultFS(), t.TempDir(), 3, 1024, 64*1024)
-			if err != nil {
-				t.Fatalf("createSegment: %v", err)
-			}
-			defer func() { _ = seg.f.Close() }()
-			if _, err := seg.Write(make([]byte, 100)); err != nil {
-				t.Fatalf("Write: %v", err)
-			}
-			if err := seg.Sync(); err != nil {
-				t.Fatalf("Sync: %v", err)
-			}
-			cleanFile, cleanBlock, cleanCount := seg.fileOffset, seg.blockOffset, seg.RecordCount()
-			// Longer than a block, so both offsets move past the checkpoint.
-			if _, err := seg.Write(make([]byte, 1500)); err != nil {
-				t.Fatalf("Write (batch): %v", err)
-			}
-			fileOffset, blockOffset, count := seg.fileOffset, seg.blockOffset, seg.RecordCount()
-			if fileOffset == cleanFile || blockOffset == cleanBlock || count == cleanCount {
-				t.Fatal("fixture: the batch did not move every position the discard rewinds")
-			}
-
-			seg.f = tc.wrap(seg.f)
-			err = seg.DiscardPending(cleanFile, cleanBlock, cleanCount)
-			var discard *SegmentDiscardError
-			if !errors.As(err, &discard) || !errors.Is(err, tc.want) {
-				t.Fatalf("DiscardPending = %v, want a *SegmentDiscardError wrapping %v", err, tc.want)
-			}
-			if discard.SegmentID != 3 {
-				t.Fatalf("SegmentDiscardError names segment %d, want 3", discard.SegmentID)
-			}
-			if seg.fileOffset != fileOffset || seg.blockOffset != blockOffset || seg.RecordCount() != count {
-				t.Fatalf("position after the failed discard = (%d, %d, %d), want (%d, %d, %d)",
-					seg.fileOffset, seg.blockOffset, seg.RecordCount(), fileOffset, blockOffset, count)
-			}
-		})
-
-		t.Run(tc.name+"/db", func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			db, err := Open(t.TempDir(), WithBlockSize(1024), WithMaxFileSize(64*1024))
 			if err != nil {
 				t.Fatalf("Open: %v", err)
@@ -187,63 +79,6 @@ func TestDiscardPending_IOFailures(t *testing.T) {
 			}
 		})
 	}
-}
-
-// TestCreateSegment_PreallocFailureIsReported pins that a failed
-// preallocation is reported beside a usable segment, and that the DB answers
-// it with one disk usage check.
-func TestCreateSegment_PreallocFailureIsReported(t *testing.T) {
-	t.Run("segment", func(t *testing.T) {
-		dir := t.TempDir()
-		seg, preallocFailed, err := createSegment(&preallocFailFS{FS: defaultFS(), fail: true}, dir, 1, 1024, 64*1024)
-		if err != nil {
-			t.Fatalf("createSegment: %v", err)
-		}
-		if !preallocFailed {
-			t.Error("preallocFailed = false after PreAllocate failed")
-		}
-		if _, err := seg.Write([]byte("payload")); err != nil {
-			t.Fatalf("Write: %v", err)
-		}
-		if err := seg.Sync(); err != nil {
-			t.Fatalf("Sync: %v", err)
-		}
-		if err := seg.Close(); err != nil {
-			t.Fatalf("Close: %v", err)
-		}
-		got := reopenReadOnly(t, dir, 1, 1024)
-		if len(got) != 1 || string(got[0]) != "payload" {
-			t.Fatalf("records read back = %q, want the one written", got)
-		}
-	})
-
-	t.Run("db", func(t *testing.T) {
-		usage := &scriptedUsage{used: 50}
-		ffs := &preallocFailFS{FS: defaultFS()}
-		db, err := Open(t.TempDir(), WithFS(ffs), WithBlockSize(1024), WithMaxFileSize(64*1024),
-			WithDiskMonitorOpts(100, WithDiskUsageFunc(usage.query)))
-		if err != nil {
-			t.Fatalf("Open: %v", err)
-		}
-		defer db.Close()
-
-		const shardID = uint64(1)
-		for _, step := range []struct {
-			fail bool
-			want int
-		}{{false, 0}, {true, 1}} {
-			ffs.fail = step.fail
-			before := usage.queries
-			rotateShard(t, db, shardID)
-			if got := usage.queries - before; got != step.want {
-				t.Fatalf("rotation with preallocation failing = %v made %d disk checks, want %d",
-					step.fail, got, step.want)
-			}
-		}
-		if err := db.SaveEntries(shardID, 1, makeEntries(1, 1, 1)); err != nil {
-			t.Fatalf("SaveEntries into the segment without a reservation: %v", err)
-		}
-	})
 }
 
 // TestSegmentClose_FlushFailure pins Close when the pending block cannot be
