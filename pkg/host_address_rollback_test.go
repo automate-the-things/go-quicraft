@@ -104,6 +104,79 @@ func waitAddApplied(t *testing.T, ns *nodeState, before, replica uint64, addr st
 	}
 }
 
+// TestRequestConfigChange_AddressRollback_EndsAtCommittedAddress checks that a
+// rollback never puts the address of an uncommitted proposal in the place of
+// the replica's committed one. Replica 2 is an observer at the committed
+// address; one proposal names another address and a later one the committed
+// address again, as a change of role does.
+func TestRequestConfigChange_AddressRollback_EndsAtCommittedAddress(t *testing.T) {
+	const (
+		wait      = 10 * time.Second
+		replica   = uint64(2)
+		committed = "127.0.0.1:6206"
+		other     = "127.0.0.1:6207"
+		third     = "127.0.0.1:6208"
+	)
+	for _, tc := range []struct {
+		name string
+		// addrs are the addresses the proposals register, in order.
+		addrs []string
+		// rollbacks are the proposals that fail, in order, and want the
+		// address after each of them.
+		rollbacks []int
+		want      []string
+	}{
+		{
+			name:      "the entry holds the committed address",
+			addrs:     []string{other, committed},
+			rollbacks: []int{1, 0},
+			want:      []string{committed, committed},
+		},
+		{
+			name:      "the displaced address is committed",
+			addrs:     []string{other, committed, third},
+			rollbacks: []int{1, 2, 0},
+			want:      []string{third, committed, committed},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := startSingleVoterShard(t)
+			ns := testLoadNode(h, 1)
+			ctx, cancel := context.WithTimeout(context.Background(), wait)
+			defer cancel()
+			before := ns.configChangeIndex.Load()
+			rs, err := h.RequestAddObserver(ctx, 1, replica, committed, 0)
+			if err != nil {
+				t.Fatalf("RequestAddObserver: %v", err)
+			}
+			defer rs.Release()
+			waitAddApplied(t, ns, before, replica, committed, wait)
+
+			recs := make([]*speculativeAddress, len(tc.addrs))
+			for i, addr := range tc.addrs {
+				recs[i], err = h.preRegisterAddress(ns, ns.peer,
+					proto.ConfigChange{Type: proto.AddNode, ReplicaID: replica, Address: addr})
+				if err != nil {
+					t.Fatalf("preRegisterAddress(%q): %v", addr, err)
+				}
+			}
+			for step, i := range tc.rollbacks {
+				h.rollbackPreRegisteredAddress(ns, ns.peer, replica, recs[i])
+				if got, err := h.registry.Resolve(1, replica); err != nil || got != tc.want[step] {
+					t.Fatalf("Resolve(1, %d) after the rollback of proposal %d = %q, %v, want %q",
+						replica, i, got, err, tc.want[step])
+				}
+			}
+			ns.lifecycleMu.Lock()
+			left := len(ns.speculativeAddrs)
+			ns.lifecycleMu.Unlock()
+			if left != 0 {
+				t.Fatalf("%d replicas keep a speculative address after every proposal failed, want 0", left)
+			}
+		})
+	}
+}
+
 // TestRequestConfigChange_PreRegister_StopShardLeavesNoAddress verifies that a
 // config change held between its node lookup and its address pre-registration
 // while StopShard runs to its end leaves no address of the stopped shard in
