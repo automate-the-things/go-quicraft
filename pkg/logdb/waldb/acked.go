@@ -416,11 +416,13 @@ func (a *ackedState) ackedLost(m ackedMark) bool {
 	return !ok || end < int64(m.off)
 }
 
-// recoveredEnd is the readable end of the highest segment replay read.
+// recoveredEnd is the readable end of the highest segment replay read a record
+// from. An empty segment above it, which an open without writes leaves behind,
+// says nothing about the records below: a mark in it would detect no loss.
 func (a *ackedState) recoveredEnd() ackedMark {
 	var m ackedMark
 	for seg, end := range a.ends {
-		if seg >= m.seg {
+		if end > 0 && seg >= m.seg {
 			m = ackedMark{seg: seg, off: uint32(min(end, math.MaxUint32))}
 		}
 	}
