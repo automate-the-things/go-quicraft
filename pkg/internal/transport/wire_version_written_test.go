@@ -155,7 +155,7 @@ func wireWrittenChunks(n int) []proto.SnapshotChunk {
 		chunks[i] = proto.SnapshotChunk{
 			ShardID:    1,
 			ReplicaID:  2,
-			From:       1,
+			From:       3, // not the shard ID, which the version lookup must get
 			Index:      100,
 			Term:       1,
 			ChunkID:    uint64(i),
@@ -193,7 +193,14 @@ func TestWireVersionWritten_FollowsTheCommittedVersion(t *testing.T) {
 	previous, current := nextBuildWindow().Proto.Previous, nextBuildWindow().Proto.Current
 
 	t.Run("not_switched", func(t *testing.T) {
-		p := newWireWrittenPair(t, WireWindow{}, func(uint64) uint64 { return previous })
+		// Every ID but shard 1 has switched, so a send that looks up another
+		// ID, such as the replica's, is refused.
+		p := newWireWrittenPair(t, WireWindow{}, func(shardID uint64) uint64 {
+			if shardID == 1 {
+				return previous
+			}
+			return current
+		})
 		p.wantReplicateAndHeartbeat(t, previous)
 		chunks := wireWrittenChunks(1)
 		if err := p.sender.SendSnapshot(chunks); err != nil {
@@ -244,7 +251,14 @@ func TestWireVersionWritten_FollowsTheCommittedVersion(t *testing.T) {
 	})
 
 	t.Run("switched", func(t *testing.T) {
-		switched := func(uint64) uint64 { return current }
+		// Only shard 1 has switched, so a send that looks up another ID, such
+		// as the replica's, is refused.
+		switched := func(shardID uint64) uint64 {
+			if shardID == 1 {
+				return current
+			}
+			return previous
+		}
 		t.Run("messages", func(t *testing.T) {
 			p := newWireWrittenPair(t, currentOnlyWindow(), switched)
 			p.wantReplicateAndHeartbeat(t, current)
@@ -260,7 +274,7 @@ func TestWireVersionWritten_FollowsTheCommittedVersion(t *testing.T) {
 		t.Run("SendSnapshotStreaming", func(t *testing.T) {
 			p := newWireWrittenPair(t, currentOnlyWindow(), switched)
 			chunks := wireWrittenChunks(2)
-			meta := SnapshotHeader{ShardID: 1, ReplicaID: 2, From: 1, Index: 100, Term: 1, ChunkCount: 2}
+			meta := SnapshotHeader{ShardID: 1, ReplicaID: 2, From: 3, Index: 100, Term: 1, ChunkCount: 2}
 			err := p.sender.SendSnapshotStreaming(meta, func(emit func(proto.SnapshotChunk) error) error {
 				for i := range chunks {
 					if err := emit(chunks[i]); err != nil {
@@ -288,7 +302,7 @@ func TestWireVersionWritten_SnapshotKeepsOneVersion(t *testing.T) {
 		committed.Store(previous)
 		p := newWireWrittenPair(t, WireWindow{}, func(uint64) uint64 { return committed.Load() })
 		chunks := wireWrittenChunks(3)
-		meta := SnapshotHeader{ShardID: 1, ReplicaID: 2, From: 1, Index: 100, Term: 1, ChunkCount: 3}
+		meta := SnapshotHeader{ShardID: 1, ReplicaID: 2, From: 3, Index: 100, Term: 1, ChunkCount: 3}
 		err := p.sender.SendSnapshotStreaming(meta, func(emit func(proto.SnapshotChunk) error) error {
 			for i := range chunks {
 				if err := emit(chunks[i]); err != nil {

@@ -140,8 +140,8 @@ GOVULNCHECK   := govulncheck
 #         crypto/rand, and is not a security primitive
 GOSEC_EXCLUDE := G103,G104,G115,G301,G304,G306,G404
 
-# `make install-trivy` and `make remote-tools` install TRIVY_VERSION into
-# TOOLS_BIN; the toolchain image carries the same release.
+# `make install-trivy` installs TRIVY_VERSION into TOOLS_BIN; the toolchain
+# image carries the same release.
 # The scanner every trivy target runs: the repo-local install first, then PATH.
 # Recursive for the same reason as GOLANGCI_BIN; empty when there is none, which
 # check-trivy turns into a failure.
@@ -155,9 +155,10 @@ COVERAGE_THRESHOLD ?= 91
 COVER_MIN     := $(COVERAGE_THRESHOLD)
 
 # Docker
-# The docker-* images are tagged per checkout (host and directory), so two
-# checkouts sharing a daemon -- including a remote one reached through
-# DOCKER_HOST -- never build over each other's images. Derived, hence override.
+# DOCKER_TAG names the checkout (host and directory) in docker compose project
+# names only, so two checkouts sharing a daemon -- including a remote one
+# reached through DOCKER_HOST -- never share a compose project. Images are
+# tagged by their inputs (TOOLCHAIN_TAG, IT_TAG). Derived, hence override.
 override DOCKER_TAG := checkout-$(shell printf '%s:%s' "$$(uname -n)" "$$(pwd)" | cksum | cut -d' ' -f1)
 # The one file that holds module credentials for the project forge (format:
 # .devcontainer/.env.example). Gitignored and excluded from every build context.
@@ -1405,13 +1406,11 @@ ci-full: ci ci-modules ci-cross ci-errfs ci-nextwire ci-fuzz-seeds ci-fuzz-mutat
 # reads git does not work there. Among the common testing targets these fail:
 # check-tool-versions (so ci and ci-full); test, coverage and coverage-shard,
 # which run test/releasability; bench-compare and bench-baseline; test-upgrade;
-# integration-test-sbom; and every target that names the
-# integration image (the container integration-test targets, docker-build,
-# docker-build-it, docker-clean, docker-integration-down, it-image,
-# trivy-image), whose tag hashes the files `git ls-files` lists. api-check
-# passes there without comparing anything: it finds no release tag.
-# The build output under $(BUILD_DIR) stays behind, but $(BUILD_DIR)/docker
-# (the devcontainer the image targets build from) ships.
+# and integration-test-sbom. api-check passes there without comparing anything:
+# it finds no release tag. The integration image tag is hashed from git's file
+# listing, so remote-<target> passes the one given or computed here, with the
+# GO_IMAGE and the APK_INDEX_SUM it covers. Of $(BUILD_DIR) only docker/ (the
+# devcontainer the image targets build from) is sent.
 # ============================================================================
 
 REMOTE_HOST    ?=
@@ -1428,9 +1427,16 @@ REMOTE_ENV_PATH := test -x $(REMOTE_GO_SDK)/bin/go || { \
 	export PATH=$(REMOTE_GO_SDK)/bin:$$HOME/go/bin:$$PATH
 REMOTE_SSH      = ssh -o BatchMode=yes -o ConnectTimeout=10 $(REMOTE_DEST)
 RSYNC_EXCLUDE  := --exclude .git --exclude .build-cache --exclude $(COVER_DIR) \
-                  --include '/$(BUILD_DIR)/docker/***' --exclude '/$(BUILD_DIR)/*' \
-                  --exclude '*.test' --exclude '*.prof' \
+                  --include /$(BUILD_DIR)/ --include /$(BUILD_DIR)/docker/ \
+                  --exclude '/$(BUILD_DIR)/*' --exclude $(BUILD_DIR) --exclude '*.test' --exclude '*.prof' \
                   --exclude '*.out' --exclude test/performance/openraft/target
+
+# Internal: the make variables a remote target gets: the IT_TAG given to this
+# make, else IT_HASH. Empty where the tag cannot be computed, so a target that
+# does not use it still runs; the default of IT_TAG would stop make there.
+# A GO_IMAGE given to this make goes along: the tag covers it, so a remote build
+# without it would store the pinned image under the tag of the given one.
+REMOTE_MAKE_VARS = $(strip $(addprefix IT_TAG=,$(or $(if $(filter-out file,$(origin IT_TAG)),$(IT_TAG)),$(IT_HASH))) $(addprefix APK_INDEX_SUM=,$(APK_INDEX_SUM)) $(if $(filter-out file undefined,$(origin GO_IMAGE)),$(addprefix GO_IMAGE=,$(GO_IMAGE))))
 
 # Internal: refuse to run a remote target with no host named.
 REQUIRE_REMOTE_HOST = @if [ -z "$(REMOTE_HOST)" ]; then \
@@ -1450,14 +1456,15 @@ remote-sync:
 .PHONY: remote-%
 remote-%: remote-sync
 	@echo "==> running 'make $*' on $(REMOTE_HOST)"
-	@$(REMOTE_SSH) '$(REMOTE_ENV_PATH); cd $(REMOTE_WORKDIR) && make $*'
+	@$(REMOTE_SSH) '$(REMOTE_ENV_PATH); cd $(REMOTE_WORKDIR) && make $* $(REMOTE_MAKE_VARS)'
 
 # Install the scanners on the remote host (once, or after a toolchain bump).
 # govulncheck, gosec and golangci-lint are installed unconditionally, at their
 # pins, so a stale binary already on PATH is replaced; trivy is installed only
-# when the host has none, so its version there is not checked. The install
-# shell runs under `set -e`, so a failed install stops the target, and the
-# closing listing fails it when any tool is still missing from PATH.
+# when the host has none, so its version there is not checked. The first install
+# that fails fails the target, and the closing listing fails it when any tool is
+# still missing from PATH. trivy's install script is downloaded to a file before
+# it runs, because a pipe would hide a failed download.
 #
 # FORGE_SSH_HOST optionally names a private forge that the remote host's git
 # insteadOf rewrites module fetches to; its host key is seeded with github.com's.
@@ -1467,13 +1474,14 @@ FORGE_SSH_PORT ?= 22
 .PHONY: remote-tools
 remote-tools:
 	$(REQUIRE_REMOTE_HOST)
-	@$(REMOTE_SSH) 'set -e; $(REMOTE_ENV_PATH); \
-		go install golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION); \
-		$(call GOSEC_INSTALL,go); \
-		go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_VERSION); \
-		command -v trivy >/dev/null || curl -sfL \
-			https://raw.githubusercontent.com/aquasecurity/trivy/$(TRIVY_VERSION)/contrib/install.sh \
-			| sh -s -- -b $$HOME/go/bin $(TRIVY_VERSION) >/dev/null; \
+	@$(REMOTE_SSH) '$(REMOTE_ENV_PATH) && \
+		go install golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION) && \
+		$(call GOSEC_INSTALL,go) && \
+		go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_VERSION) && \
+		{ command -v trivy >/dev/null || ( f="$$(mktemp)" && curl -sfL -o "$$f" \
+			https://raw.githubusercontent.com/aquasecurity/trivy/$(TRIVY_VERSION)/contrib/install.sh && \
+			sh "$$f" -b $$HOME/go/bin $(TRIVY_VERSION) >/dev/null; \
+			rc=$$?; rm -f "$$f"; exit $$rc ); } && \
 		echo "remote tools ready ($(GOLANGCI_VERSION))"'
 	@# Seed known_hosts so module fetches rewritten to ssh do not fail with
 	@# "Host key verification failed".
@@ -1493,9 +1501,10 @@ remote-tools:
 #
 # contrib/dragonboat and the harnesses under test/performance/ are separate
 # modules that require or replace the root, so a root change can break them.
-# Every go.mod is discovered from the tree (MODULE_DIRS). ci-modules mirrors the
-# `modules` job in .github/workflows/ci.yml; ci-cross mirrors the `cross-arch`
-# job, building and vetting every module for each of CROSS_PLATFORMS.
+# Every go.mod is discovered from the tree (MODULE_DIRS). The `toolchain-suites`
+# job in .github/workflows/ci.yml runs `make ci-modules`; ci-cross mirrors the
+# `cross-arch` job, building and vetting every module for each of
+# CROSS_PLATFORMS.
 # ci-cross sets CGO_ENABLED=0 because the toolchain image enables cgo for
 # -race, and a cgo cross build needs a C cross compiler the image lacks.
 #
@@ -1936,14 +1945,17 @@ REQUIRE_BUILDX = @docker buildx version >/dev/null 2>&1 || { \
 # that, under the hardened compose service beside it.
 DEVCONTAINER_DIR     := build/docker/devcontainer
 DEVCONTAINER_COMPOSE := $(DEVCONTAINER_DIR)/compose.yaml
+# The gotestsum module files, which the Dockerfile copies beside go.mod.
+GOTESTSUM_MODULE     := tools/gotestsum/go.mod tools/gotestsum/go.sum
 # The toolchain image tag, hashed from everything the image is built from, so a
 # changed pin, Dockerfile or module list is a new tag (`make toolchain-image`).
 # Recursive: only the targets that use it pay for the hash. TOOLCHAIN_INPUTS
 # names every file the toolchain stage and the stages it builds from copy from
 # the context (test/buildgates/image_inputs_test.go); a missing one fails the
-# target instead of hashing what is left.
-TOOLCHAIN_INPUTS = $(DEVCONTAINER_DIR)/Dockerfile $(TOOL_PINS) go.mod go.sum tools/gotestsum/go.mod tools/gotestsum/go.sum
-TOOLCHAIN_TAG   = $(or $(shell cat $(TOOLCHAIN_INPUTS) >/dev/null 2>&1 && cat $(TOOLCHAIN_INPUTS) | sha256sum | cut -c1-16),$(error TOOLCHAIN_TAG: a file of $(TOOLCHAIN_INPUTS) is missing; the toolchain image tag hashes them all))
+# target instead of hashing what is left. GO_IMAGE, the base image, is a build
+# argument of these stages, so it joins the hash.
+TOOLCHAIN_INPUTS = $(DEVCONTAINER_DIR)/Dockerfile $(TOOL_PINS) go.mod go.sum $(GOTESTSUM_MODULE)
+TOOLCHAIN_TAG   = $(or $(shell cat $(TOOLCHAIN_INPUTS) >/dev/null 2>&1 && { echo 'GO_IMAGE=$(GO_IMAGE)'; cat $(TOOLCHAIN_INPUTS); } | sha256sum | cut -c1-16),$(error TOOLCHAIN_TAG: a file of $(TOOLCHAIN_INPUTS) is missing; the toolchain image tag hashes them all))
 TOOLCHAIN_IMAGE = go-quicraft-toolchain:$(TOOLCHAIN_TAG)
 # The integration image tag, hashed from everything the integration stage is
 # built from (handbook ci-standard.md §9): the GO_IMAGE build argument, the
@@ -1960,7 +1972,7 @@ TOOLCHAIN_IMAGE = go-quicraft-toolchain:$(TOOLCHAIN_TAG)
 # the tag. A missing file or directory of IT_INPUTS, a listing git cannot give
 # (no .git, as in the tree remote-% ships, or no git) and a file that cannot be
 # hashed each fail the target.
-IT_INPUTS = $(DEVCONTAINER_DIR)/Dockerfile $(TOOL_PINS) go.mod go.sum pkg test tools/gotestsum/go.mod tools/gotestsum/go.sum
+IT_INPUTS = $(DEVCONTAINER_DIR)/Dockerfile $(TOOL_PINS) go.mod go.sum $(GOTESTSUM_MODULE) pkg test
 IT_DIRS   = pkg test
 # Docker anchors a .dockerignore pattern at the context root, and git one
 # without a slash at any depth, so each is handed to git with a leading slash;
@@ -1991,7 +2003,16 @@ IT_TAG_HASH = \
 	sums="$$(printf '%s\n' "$$files" | xargs -r -d '\n' sha256sum)" || \
 		{ echo "IT_TAG: a listed file cannot be hashed" >&2; exit 1; }; \
 	{ echo 'GO_IMAGE=$(GO_IMAGE)'; echo 'APK_INDEX_SUM=$(APK_INDEX_SUM)'; printf '%s\n' "$$sums"; } | sha256sum | cut -c1-16
-IT_TAG    = $(or $(shell $(IT_TAG_HASH)),$(error IT_TAG: no integration image tag: an input is missing or cannot be listed or hashed (see above); the tag needs a git checkout))
+# IT_HASH is empty when IT_TAG_HASH fails; IT_TAG then stops make, and only a
+# target that uses it.
+IT_HASH   = $(shell $(IT_TAG_HASH))
+# An IT_TAG from the command line or the environment is used as given. An empty
+# one in the environment is not exported: make would expand the default for
+# every shell it starts, the one that computes it included.
+ifeq ($(IT_TAG),)
+unexport IT_TAG
+IT_TAG    = $(or $(IT_HASH),$(error IT_TAG: the integration image tag needs git to list its inputs, and each input present and readable (see above); in a tree without .git pass IT_TAG=<hash>))
+endif
 # The integration image and the compose project it runs under. CI names the
 # project per run so that concurrent runs on one daemon never meet, and
 # scripts/reap-stale-ci-stacks.sh removes what a killed run left, the image
