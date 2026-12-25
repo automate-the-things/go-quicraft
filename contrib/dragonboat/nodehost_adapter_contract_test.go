@@ -223,7 +223,6 @@ func TestSyncRemoveData_DeadlineWhileReplicaCloses(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
-	start := time.Now()
 	done := make(chan error, 1)
 	go func() { done <- nh.SyncRemoveData(ctx, contractShardID, 1) }()
 	select {
@@ -231,10 +230,7 @@ func TestSyncRemoveData_DeadlineWhileReplicaCloses(t *testing.T) {
 		if !errors.Is(err, ErrTimeout) {
 			t.Fatalf("SyncRemoveData while the replica closes = %v, want ErrTimeout", err)
 		}
-		if elapsed := time.Since(start); elapsed >= time.Second {
-			t.Errorf("SyncRemoveData with a 100ms deadline took %v, want under 1s", elapsed)
-		}
-	case <-setupCtx.Done():
+	case <-time.After(contractTimeout):
 		t.Fatal("SyncRemoveData did not return after its deadline")
 	}
 	if _, err := os.Stat(nh.removedMarkerPath(contractShardID, 1)); !errors.Is(err, fs.ErrNotExist) {

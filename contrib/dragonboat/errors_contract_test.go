@@ -46,9 +46,30 @@ func TestTranslateError_FirstMatchWins(t *testing.T) {
 }
 
 // TestTranslateError_AllAdapterSentinelsPassThrough pins that translating an
-// already translated error returns the same value.
+// already translated error returns the same value. The sentinels are listed
+// here again, so that one dropped from adapterSentinels is noticed.
 func TestTranslateError_AllAdapterSentinelsPassThrough(t *testing.T) {
-	for _, sentinel := range adapterSentinels {
+	sentinels := []error{
+		ErrReplicaRemoved,
+		ErrShardClosed,
+		ErrShardNotInitialized,
+		ErrShardNotBootstrapped,
+		ErrInvalidShardSettings,
+		ErrInvalidAddress,
+		ErrDirNotExist,
+		ErrInvalidOption,
+		ErrInvalidTarget,
+		ErrDeadlineNotSet,
+		ErrInvalidDeadline,
+		ErrTimeoutTooSmall,
+		ErrClientIDMismatch,
+		ErrLogDBNotCreatedOrClosed,
+		ErrNoSnapshot,
+	}
+	if got, want := len(adapterSentinels), len(sentinels); got != want {
+		t.Errorf("adapterSentinels has %d entries, this test lists %d", got, want)
+	}
+	for _, sentinel := range sentinels {
 		t.Run(sentinel.Error(), func(t *testing.T) {
 			//nolint:errorlint // the contract is the same value, not a wrapper of it
 			if got := translateError(sentinel); got != sentinel {
