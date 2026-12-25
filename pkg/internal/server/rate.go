@@ -308,10 +308,10 @@ func (r *InMemRateLimiter) RateLimited() bool {
 		// release leaves no debounce behind it either: the one entry it
 		// admits may fill the shard, and the next check must be able to
 		// limit it at once.
-		if r.limited {
-			r.limited = false
-			r.tickLimited = 0
-		}
+		// That holds also when the limiter released earlier, below 70
+		// percent, and left that release's tick as the debounce.
+		r.limited = false
+		r.tickLimited = 0
 		r.cachedLimited.Store(false)
 		return false
 	}

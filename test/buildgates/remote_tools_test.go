@@ -45,7 +45,8 @@ func writeStub(t *testing.T, dir, name, code string) {
 // runRemoteTools runs `make remote-tools` with ssh replaced by a local `sh
 // -c`, HOME in a temporary directory holding a stub go that exits goExit,
 // and a PATH of stub curl and ssh-keyscan (so nothing reaches the network),
-// the stub tools named in present, and /usr/bin:/bin.
+// the stub tools named in present, and /usr/bin:/bin. The stub curl succeeds
+// and delivers nothing, so an install through it leaves its tool missing.
 func runRemoteTools(t *testing.T, goExit string, present ...string) (string, error) {
 	t.Helper()
 	requireTools(t, "make", "sh")
@@ -67,7 +68,7 @@ func runRemoteTools(t *testing.T, goExit string, present ...string) (string, err
 	home := t.TempDir()
 	writeStub(t, filepath.Join(home, "sdk", "go"+goDirective[0], "bin"), "go", goExit)
 	stubs := t.TempDir()
-	writeStub(t, stubs, "curl", "1")
+	writeStub(t, stubs, "curl", "0")
 	writeStub(t, stubs, "ssh-keyscan", "1")
 	for _, tool := range present {
 		writeStub(t, stubs, tool, "0")

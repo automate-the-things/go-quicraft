@@ -164,11 +164,11 @@ const (
 )
 
 // MaxReplicationPayloadBytes bounds MaxApplyEntrySize, which raft uses as the
-// size limit when chunking a replication batch. A batch larger than the
-// transport can frame is rejected at marshal time and DROPPED — and because
+// size limit when chunking a replication batch. A replication message too
+// large for one transport frame is DROPPED before it is written, and because
 // the follower's next index never advances, raft rebuilds the identical
-// oversized batch forever, so a lagging follower can never catch up and there
-// is no snapshot fallback (the entries still exist).
+// oversized message forever, so a lagging follower can never catch up and
+// there is no snapshot fallback (the entries still exist).
 //
 // The value is transport.MaxFrameSize minus frame and batch framing overhead.
 // It is duplicated here rather than imported because pkg/internal/transport
@@ -683,13 +683,13 @@ type Config struct {
 // SetDefaults fills zero-valued fields with their documented defaults.
 //
 // CheckQuorum, PreVote, and OrderedConfigChange default to true when nil.
-// These are Raft safety invariants: disabling CheckQuorum permits a stale
-// leader to serve reads after a partition heals, and disabling PreVote
-// allows disruptive elections from partitioned nodes. Explicitly setting
-// these to BoolPtr(false) is respected but will emit a warning during
-// Validate(). OrderedConfigChange is the exception: membership changes are
-// always serialised, so BoolPtr(false) is accepted and warned about but has
-// no effect (see the field).
+// The first two keep a shard available: without CheckQuorum a leader that
+// loses its quorum does not step down (and Validate refuses LeaseRead), and
+// without PreVote partitioned nodes can cause disruptive elections.
+// Explicitly setting these to BoolPtr(false) is respected but will emit a
+// warning during Validate(). OrderedConfigChange is the exception:
+// membership changes are always serialised, so BoolPtr(false) is accepted
+// and warned about but has no effect (see the field).
 func (c *Config) SetDefaults() {
 	// Safety-critical defaults: only apply when user has not explicitly set.
 	if c.CheckQuorum == nil {

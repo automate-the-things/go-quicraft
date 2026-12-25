@@ -496,10 +496,20 @@ the original key, or remove and re-add the replica with the new identity. (If
 the binding was committed after the snapshot the restart recovered from, the
 host starts and logs the same message at ERROR instead.)
 
-**Heartbeats look delayed under load.** They should not be: stream 0 is
-reserved for heartbeats and they ride a priority channel drained ahead of data.
-If you see it anyway, look at `queue_full` drops and at whether the process is
-CPU-starved.
+**Heartbeats look delayed under load.** Stream 0 is reserved for heartbeats,
+and they ride a priority channel. The one send worker per peer drains it ahead
+of data and after each data frame, so a heartbeat waits for at most the data
+frame being written. If you see longer delays, look at `queue_full` drops and
+at whether the process is CPU-starved.
+
+**Replication to a peer on a slow link never catches up, and the connection is
+re-dialed over and over.** Each frame must be written within the 2 s send
+deadline. A frame can hold up to 16 MiB, and with the default
+`MaxApplyEntrySize` (about 16 MB) a single Replicate message can fill it. That
+needs about 8 MB/s (64 Mbit/s) to the peer for incompressible entries. On a
+slower link lower `MaxApplyEntrySize` to about the link's rate × 2 s, with
+margin. This bounds each message, not each frame: several messages queued for
+one peer at once can still be packed into one frame of up to 16 MiB.
 
 **A recovering follower saturates the link.** That is what
 `MaxSnapshotReceiveRate`, `MaxConcurrentSnapshotReceives` and
