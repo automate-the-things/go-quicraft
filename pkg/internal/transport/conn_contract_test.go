@@ -45,8 +45,6 @@ func TestDialAndPool_StopDuringDialClosesConn(t *testing.T) {
 	}
 	remote := b.awaitInbound(t, a)
 
-	// Cleared before the member's own cleanup, whose Stop must still run.
-	t.Cleanup(func() { a.tr.stopped.Store(false) })
 	a.tr.stopped.Store(true)
 	release()
 
