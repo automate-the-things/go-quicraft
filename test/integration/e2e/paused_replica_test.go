@@ -523,7 +523,10 @@ func TestE2E_PausedReplica_StoresUnchanged(t *testing.T) {
 		t.Errorf("paused replica's snapshot store = %v, was %v at the pause", atEnd.snapshots, atPause.snapshots)
 	}
 
-	if err := host.ResumeShard(ctx, 1); err != nil {
+	// The waits since the pause may have used up the first context.
+	resumeCtx, resumeCancel := context.WithTimeout(context.Background(), membershipTimeout)
+	defer resumeCancel()
+	if err := host.ResumeShard(resumeCtx, 1); err != nil {
 		t.Fatalf("ResumeShard: %v", err)
 	}
 	waitForCondition(t, membershipTimeout, "the resumed replica's log, membership and snapshot store all move",
