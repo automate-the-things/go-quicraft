@@ -1041,8 +1041,9 @@ func (sr *snapshotReceiver) rejectStream(reason snapshotRejectReason, detail str
 
 // notifyRejected delivers OnSnapshotRejected on the host's listener
 // dispatcher, the same delivery every other source of that event uses, so a
-// listener may call any Host API from it, including StopShard, and a slow one
-// does not hold this receive goroutine.
+// listener may call any Host API from it, including StopShard, except
+// Host.Close, which waits for the dispatcher, and a call that waits for a
+// later notification. A slow listener does not hold this receive goroutine.
 //
 // The host always installs the dispatcher before the transport starts. Only a
 // receiver built standalone by this package's tests has none, and there the

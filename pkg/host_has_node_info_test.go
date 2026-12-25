@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jeremyhahn/go-quicraft/pkg/config"
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb/memdb"
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb/waldb"
@@ -127,12 +128,9 @@ func TestHost_HasNodeInfo_BootstrapRestartAndRemoveData(t *testing.T) {
 	)
 }
 
-// TestHost_HasNodeInfo_NeedsABootstrapRecord asserts that HasNodeInfo answers
-// from the bootstrap record alone, on both stores: a replica the store holds
-// only a compaction floor, only a snapshot or only a hard state for was never
-// bootstrapped on this host, although the store lists it.
-func TestHost_HasNodeInfo_NeedsABootstrapRecord(t *testing.T) {
-	stores := map[string]func(t *testing.T) logdb.LogDB{
+// hasNodeInfoStores opens each log store the HasNodeInfo tests run on.
+func hasNodeInfoStores() map[string]func(t *testing.T) logdb.LogDB {
+	return map[string]func(t *testing.T) logdb.LogDB{
 		"memdb": func(*testing.T) logdb.LogDB { return memdb.New() },
 		"waldb": func(t *testing.T) logdb.LogDB {
 			db, err := waldb.Open(t.TempDir(), waldb.WithNoSync(true))
@@ -142,7 +140,15 @@ func TestHost_HasNodeInfo_NeedsABootstrapRecord(t *testing.T) {
 			return db
 		},
 	}
-	for name, open := range stores {
+}
+
+// TestHost_HasNodeInfo_NeedsABootstrapRecord asserts that HasNodeInfo answers
+// from the bootstrap record alone, on both stores: a replica the store holds
+// only a compaction floor, only a snapshot or only a hard state for was never
+// bootstrapped on this host. A store may list a node it holds only a
+// compaction floor for, and lists one with only a snapshot or a stored state.
+func TestHost_HasNodeInfo_NeedsABootstrapRecord(t *testing.T) {
+	for name, open := range hasNodeInfoStores() {
 		t.Run(name, func(t *testing.T) {
 			db := open(t)
 			const floorOnly, snapshotOnly, stateOnly, bootstrapped = 1, 2, 3, 4
@@ -173,6 +179,41 @@ func TestHost_HasNodeInfo_NeedsABootstrapRecord(t *testing.T) {
 				hasNodeInfoPair{stateOnly, 1, false},
 				hasNodeInfoPair{bootstrapped, 1, true},
 			)
+		})
+	}
+}
+
+// TestHost_HasNodeInfo_JoinedReplicaWithoutRecordUntilStart asserts that a
+// replica whose data is older than its bootstrap record (entries and a stored
+// state, but no record) reads false, and that its first StartShard, here a
+// join, writes the record, after which it reads true.
+func TestHost_HasNodeInfo_JoinedReplicaWithoutRecordUntilStart(t *testing.T) {
+	for name, open := range hasNodeInfoStores() {
+		t.Run(name, func(t *testing.T) {
+			db := open(t)
+			if err := db.SaveState([]logdb.Update{{
+				ShardID:   1,
+				ReplicaID: 1,
+				State:     logdb.State{Term: 1},
+				Entries:   []logdb.Entry{{Index: 1, Term: 1}, {Index: 2, Term: 1}},
+			}}); err != nil {
+				t.Fatalf("SaveState: %v", err)
+			}
+			h, err := NewHost(testHostConfig(t), WithLogDB(db), WithoutTransport(), WithoutEncryption())
+			if err != nil {
+				t.Fatalf("NewHost: %v", err)
+			}
+			t.Cleanup(func() { h.Close() })
+			assertHasNodeInfo(t, h, "entries and state, no bootstrap record",
+				hasNodeInfoPair{1, 1, false})
+
+			scfg := testShardConfig(1, 1)
+			scfg.CheckQuorum = config.BoolPtr(false)
+			if err := h.StartShard(nil, true, testCreateFunc, scfg); err != nil {
+				t.Fatalf("StartShard(join=true): %v", err)
+			}
+			assertHasNodeInfo(t, h, "after StartShard(join=true)",
+				hasNodeInfoPair{1, 1, true})
 		})
 	}
 }
