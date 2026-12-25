@@ -48,8 +48,8 @@ ci-full` compiles and runs every tag. It leaves out `make test-upgrade`,
 | Suite | `ci.yml` job | Other workflows |
 |---|---|---|
 | Unit | `unit` (4 shards), then `coverage` | `release.yml` |
-| Integration | `integration` (package shards, plus WAL-sync legs) | `release.yml` (`test/integration/` and `test/durable/`) |
-| Process crashes | `toolchain-suites` | `release.yml`; `consensus-nightly.yml`, 50 cycles |
+| Integration | `integration` (package shards, plus WAL-sync legs) | `release.yml` (`test/integration/` only) |
+| Process crashes | `toolchain-suites` | `consensus-nightly.yml`, 50 cycles; `release.yml` (`process-crash`, with `test/durable/`) |
 | Rolling upgrade | `toolchain-suites` | `release.yml`, for a tag after `v1.0.0-rc.2` that is not an alpha |
 | Mixed wire versions | `toolchain-suites` | `release.yml` |
 | I/O fault injection | `toolchain-suites` | `release.yml` |
@@ -143,7 +143,7 @@ majority; the partition primitive catches that mutant.
 | `SetLinkFaults(from, to, LinkFaults{Loss, Duplicate, Delay, Jitter})` | seeded loss, duplication and delay on one directed edge; a non-zero `Jitter` reorders messages on that edge; the zero `LinkFaults` removes the plan |
 | `Decide(shardID, from, to)` | the `Action` (drop, delay, duplicates) for the next message on an edge: a partition drop, else the edge's seeded plan; the transport calls it on every `Send` |
 | `Injected()` | `Counters` of messages dropped, delayed and duplicated since the last `Heal` |
-| `Heal()` | removes every fault, link plans, per-link sequences and counters; register it with `t.Cleanup`, because the state is process-global |
+| `Heal()` | removes every fault, link plans, per-link sequences and the `Injected` counters; register it with `t.Cleanup`, because the state is process-global. `CutDropped`, `Holds` and the snapshot counts are kept for the life of the process, and a copy already held is still in flight until `Pending()` is 0 |
 | `BlockedCount()` | number of installed faults, link plans included |
 
 Drops apply on the sending side, which can express any directed cut, and they
@@ -188,16 +188,28 @@ target runs it.
 
 `make ci-fault-linearizability` runs every `TestFaults_` case: partitions,
 loss with delay and reordering, membership churn, snapshot recovery, leadership
-transfer, and all of them at once, each under the Porcupine checker. Replay a
-failure with `QUICRAFT_FAULT_SEED=<logged seed>`.
+transfer, and all of them at once, each under the Porcupine checker, plus the
+harness checks that start no cluster. Replay a failure with
+`QUICRAFT_FAULT_SEED=<logged seed>`.
 
 `TestFaults_Partitions` runs once with ReadIndex reads and once with LeaseRead
 on. Its plan runs each kind of cut (isolated leader, minority split, one
 blocked link) once in a seeded order and draws only the fourth phase; every
-cut outlasts the election timeout, so it outlasts any lease. While the leader
-is cut off, the case writes a key through the majority and then reads it from
-the old leader: the read is called after that write returned, so a stale
-answer fails the checker, and a refused or timed-out read still counts.
+cut outlasts the election timeout, so it outlasts any lease. From the moment
+the leader is cut off, the case waits for a majority node to lead a later term,
+writes a key through the majority and then reads it from the old leader for as
+long as that one still reports that it leads, and once more after it steps
+down. Every read is called after the write returned, so a stale answer fails
+the checker, and a refused or timed-out read still counts. For each
+read the case looks up what the old leader's lease check recorded for that
+read's request key. A lease it still held fails the case, whatever value the read
+returned, so a lease check forced to pass fails the LeaseRead run. A refused
+lease is the evidence that the lease was tested. That the old leader still
+reported that it led when the read was sent is not, because the read may never
+have reached the check. With LeaseRead on, an isolated-leader phase repeats, up
+to four runs of each, until the lease check has refused a probe read; a run in
+which it never did is reported as skipped, and every run logs how often the
+phase was repeated.
 
 The tests in `partition_test.go`, `asymmetric_partition_test.go` and
 `quorum_loss_test.go` use `stopNode`, so they do not cover the
@@ -252,6 +264,7 @@ Every package has a `make fuzz-<pkg>` target and the `quicraft_fuzz` tag:
 | `pkg/crypto/shamir` | `fuzz-shamir` | secret sharing |
 | `pkg/sm/kv` | `fuzz-kv` | KV command decoding, agreement between the two stores |
 | `pkg/internal/rsm` | `fuzz-rsm` | client-session entries give the same results in any batch shape |
+| `pkg` | `fuzz-host` | the host identity file and the snapshot artifact's header and trailer, each through its production decoder |
 
 Every target has `f.Add` seeds. The committed corpus is under
 `<pkg>/testdata/fuzz/<Target>/`. The nightly run and `fuzz.yml` upload the
@@ -276,7 +289,7 @@ Three different things are called fuzzing here:
   without a calibrated budget fails the gate instead of running unbounded.
 
   The target covers the packages in `FUZZ_MUT_PKGS`; `release.yml` runs it for
-  every package in the table above, `pkg/internal/rsm` included.
+  every package in the table above, `pkg/internal/rsm` and `pkg` included.
 
 The search stays off the pull-request path: a crash it finds depends on the RNG
 schedule, and failing unrelated pull requests at random is how a gate stops
@@ -285,7 +298,7 @@ being trusted.
 | Workflow | Starts | Targets | Budget per target |
 |---|---|---|---|
 | `consensus-nightly.yml` | daily | every raft, session and engine target, one at a time (`fuzz-one`) | 360s |
-| `fuzz.yml` | by hand | the twelve packages in the table above | a calibrated execution count, or the `execs` input |
+| `fuzz.yml` | by hand | the thirteen packages in the table above | a calibrated execution count, or the `execs` input |
 | `batch.yml`, `fuzz` job | by hand, `jobs` set to `all` or `fuzz` | every target, over 8 shards | the `fuzztime` input, default 20m |
 
 `fuzz.yml` and the release gate budget by execution count. With a duration
@@ -316,7 +329,7 @@ Durations are for the default tick; they lengthen with the WAL fsync on.
 | `3Node_LeaderRestart` | 3 | 4 | 12s | leader restarted, rejoins as follower |
 | `5Node_MultipleLeaderFailovers` | 5 | 4 | 15s | two leaders stopped in sequence |
 | `5Node_MembershipAddRemove` | 5 | 4 | 15s | add then remove a node |
-| `5Node_RollingRestart` | 5 | 4 | 20s | each node restarted, never two down |
+| `5Node_RollingRestart` | 5 | 4 | 20s | three followers restarted in turn, never two down; the leader is not restarted |
 | `5Node_HighThroughput` | 5 | 16 | 30s | none |
 
 The rest of the package: `TestRestartedReplicaResumesReplication`
@@ -500,7 +513,8 @@ OS fails before merge.
 `make remote-<target>` rsyncs the working tree to `REMOTE_HOST` (required, no
 default; optional `REMOTE_USER` and `REMOTE_WORKDIR`, default
 `~/ci/go-quicraft`) and runs `make <target>` there, streaming output back. It is
-a pattern rule, so no target needs enrolling.
+a pattern rule, so no target needs enrolling, but one that reads git
+fails there; see [the overview](overview.md#running-heavyweight-suites-off-box).
 
 Every target runs under `-race`, and the integration suites stand up multi-node
 QUIC clusters. On a busy workstation that contention expires the 30-second
@@ -509,8 +523,17 @@ the machine CI runs on, so a local failure and a CI failure mean the same thing.
 
 The sync uses `--delete`, so a file removed locally cannot linger remotely and
 turn a broken build green. `.git` is excluded: the target ships the working
-tree including uncommitted edits, and nothing on the remote can run a git
-operation against this repository's history.
+tree including uncommitted edits, so a target that reads git does not work on
+the remote. Among the common testing targets, these fail:
+`check-tool-versions` (and so `ci` and `ci-full`); `test`, `coverage` and
+`coverage-shard`, which run `test/releasability`; `bench-compare` and
+`bench-baseline`, which resolve revisions; `test-upgrade`; `integration-test-sbom`; and every target that names the
+integration image (the container `integration-test` targets, `docker-build`,
+`docker-build-it`, `docker-clean`, `docker-integration-down`, `it-image`,
+`trivy-image`), whose tag hashes the files `git ls-files` lists. `api-check`
+passes there without comparing anything, because it finds no release tag.
+The build output under `build/` stays behind, but `build/docker`, which the
+image targets build from, ships.
 
 `make remote-tools` installs govulncheck, gosec, golangci-lint (pinned to
 `GOLANGCI_VERSION`) and trivy on the remote host, and seeds `known_hosts` for
@@ -518,7 +541,8 @@ github.com and, when `FORGE_SSH_HOST` (with `FORGE_SSH_PORT`) names one, a
 private module forge. The three analysers are always reinstalled at their pinned
 versions: one of the wrong version gates on a different rule set from CI while
 looking like it passed. trivy is installed only when the host has none, so check
-its version there yourself.
+its version there yourself. The target fails when an install fails or when any
+of the tools is still missing from the remote `PATH` at the end.
 
 ## Benchmarking
 

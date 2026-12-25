@@ -85,9 +85,11 @@ constructors return it.
 `NewPrometheusMetricsCollector()` uses the zero `config.MetricsConfig`, so
 per-shard metrics are off. The label mode cannot change after construction.
 
-Setting `EnablePerMessageMetrics` after construction populates the
-`_detailed_` transport counters with a per-shard, per-peer, per-message-type
-breakdown. It is expensive and meant for debugging.
+Set `EnablePerMessageMetrics` after construction and before you pass the
+collector to `NewHost`: it is read without synchronisation, so changing it on a
+running host is a data race. It populates the `_detailed_` transport counters
+with a per-shard, per-peer, per-message-type breakdown. It is expensive and
+meant for debugging.
 
 Metric names and labels are listed in
 [`engineering.md`](engineering.md#8-metric-reference).
@@ -111,9 +113,11 @@ type LogMemoryMetrics interface {
 
 Optional interface, not part of `MetricsCollector`. When your collector
 implements it and the LogDB implements `logdb.LogMemoryReporter` (the default
-WAL does), `NewHost` calls `SetLogMemorySource` once. `total` returns the bytes
-of log entries held in memory; it is safe for concurrent use. The reference
-collector exports it as `quicraft_logdb_memory_bytes`, and
+WAL does), `NewHost` calls `SetLogMemorySource` with the source, unless another
+open host already owns this collector's gauge. Closing the owning host calls it
+again with nil, which an implementation must accept and report as 0. `total`
+returns the bytes of log entries held in memory; it is safe for concurrent use.
+The reference collector exports it as `quicraft_logdb_memory_bytes`, and
 `SampledMetricsCollector` forwards it. The contract is in
 [the host API](../multi-group-host/api.md#logmemorymetrics).
 
@@ -169,7 +173,7 @@ No event reports a refused election. Detect a leaderless shard with
 committed an entry of that term, which is when ReadIndex stops returning
 `ErrReadIndexNotReady`. It follows the `OnLeaderUpdated` for the same pair and
 lasts until the next one, which also covers the same leader re-elected at a
-higher term, a case `OnLeaderLost` does not report.
+higher term, a case `OnLeaderLost` does not report. It never fires on a witness.
 `Host.ShardReadReady` is its synchronous form. The contract is in
 [the host API](../multi-group-host/api.md#event-listener).
 

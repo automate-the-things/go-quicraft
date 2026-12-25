@@ -31,8 +31,9 @@ the same with owner 0):
 1. Refuse a `DiskStateMachine` shard with `ErrSessionsUnsupportedOnDisk`.
 2. Draw a client ID from `crypto/rand`, redrawing on zero (zero is
    `NotSessionManagedClientID`; a session minted with it would silently carry no
-   deduplication). Eight zero draws in a row return
-   `*HostInitError` wrapping `ErrEntropyDegenerate`.
+   deduplication) and on `sm.ResultSessionExpired` (a registration answers with
+   the client ID, so that ID would read as an expired session). Eight such draws
+   in a row return `*HostInitError` wrapping `ErrEntropyDegenerate`.
 3. `PrepareForRegister()`: series becomes `SeriesIDForRegister`, `respondedTo`
    is cleared.
 4. Propose `Entry{ClientID, SeriesID, RespondedTo, OwnerID}` with an empty
@@ -44,12 +45,13 @@ the same with owner 0):
 6. `PrepareForPropose()`: series becomes `SeriesIDFirstProposal` (1).
 
 `RegisterSession(ctx, session)` does steps 1 and 3-6 for a caller-built session,
-keeping its client ID. A zero client ID returns `*SessionError` wrapping
-`ErrInvalidSession`.
+keeping its client ID. A zero client ID, or `sm.ResultSessionExpired`, returns
+`*SessionError` wrapping `ErrInvalidSession`. On a witness every registration
+returns `ErrInvalidOperation` and nothing is proposed.
 
 A proposal that is already cancelled when submitted is refused before an entry
-is built, so a session the caller abandoned is never registered or closed
-behind its back.
+is built. One cancelled while it waits can still be applied: the error reports
+`MaybeApplied`, and the session may exist until it is closed or expires.
 
 ### Proposals
 
@@ -79,15 +81,17 @@ reservation (the series number, 0 when idle):
   A failed claim returns `ErrSessionBusy` (`Temporary`).
 - The reservation is released by `ProposalCompleted` on success, by the
   `RequestState` when it completes with an error (before the caller sees the
-  error, so a retry on the same session is admitted), or by
-  `RequestState.Release`. Releasing a series other than the reserved one is a
+  error, so a retry on the same session is admitted), by
+  `RequestState.Release`, or by `proposeEntry` itself when it refuses before a
+  `RequestState` is bound. Releasing a series other than the reserved one is a
   no-op, so a late `Release` cannot clear the next proposal's reservation.
 - Series 0 is the idle value, so `ValidForProposal` refuses a session at series
   0 (constructed and never registered). It also refuses the register and
   unregister sentinels, so a session whose registration did not complete, or
   that was closed, cannot propose.
-- `Release` pins the `RequestState` before electing the releaser, so the
-  binding is not recycled mid-release. Call `Release` exactly once: the object
+- `Release` first elects one releaser, then releases the reservation while it
+  still holds the caller's reference, so the binding is not recycled
+  mid-release. Call `Release` exactly once: the object
   is pooled, and a second call is a use-after-free.
 
 ### Closure
@@ -383,9 +387,10 @@ only if that succeeds. Session metadata and user state therefore always
 describe the same index. See
 [`../state-machines/engineering.md`](../state-machines/engineering.md#snapshots).
 
-A session absent from the snapshot does not exist on the recovered replica, and
-its next proposal is answered `*SessionExpiredError`. That matches every other
-replica, because the snapshot reflects the log.
+A session absent from the snapshot, and not registered by a later log entry,
+does not exist on the recovered replica, and its next proposal is
+answered `*SessionExpiredError`. That matches every other replica, because the
+snapshot reflects the log.
 
 ## Configuration
 

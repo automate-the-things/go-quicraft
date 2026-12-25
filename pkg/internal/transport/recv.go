@@ -665,9 +665,10 @@ func LogSampled(stamp *atomic.Int64, interval time.Duration) bool {
 // silent stream teardown and re-dial churn. Ordinary end-of-stream and I/O
 // errors are not violations and are skipped.
 //
-// The frame is discarded before its batch is parsed, so neither the shard nor
-// the target replica is known; the counter is attributed to shard 0, target 0.
-// The counter is incremented before the log rate limit so it reflects every
+// The violation belongs to a whole frame, not to one message: most are found
+// before the batch is decoded, and a decoded batch can name several shards
+// and targets. The counter is therefore attributed to shard 0, target 0. The
+// counter is incremented before the log rate limit so it reflects every
 // violation rather than the sampled subset the warning shows.
 func (t *QUICTransport) recordProtocolViolation(msg string, conn *quic.Conn, err error) {
 	if err == nil || !isProtocolViolation(err) {
@@ -745,14 +746,37 @@ func (t *QUICTransport) verifyInboundPeer(conn *quic.Conn) bool {
 			_ = conn.CloseWithError(QUICErrShutdown, "connection ended during peer verification")
 			return false
 		}
-		_ = conn.CloseWithError(QUICErrPeerProof, closeReasonRedacted)
-		t.reportPeerRefused(remoteAddrOf(conn), err)
-		// A refused dial reaches OnPeerVerificationFailed with its
-		// connection report (connectionEvent); an inbound one here.
-		deliverEvent(t.peerVerificationEvent(remoteAddrOf(conn), err))
+		t.refuseInboundPeer(conn, err)
 		return false
 	}
 	return true
+}
+
+// refuseInboundPeer closes an inbound connection whose proof exchange failed
+// with QUICErrPeerProof and reports the refusal. A CloseMember that closed the
+// connection first, after the exchange judged it and before this close, wins:
+// the call and not the proof ended the connection, so nothing is counted or
+// reported.
+func (t *QUICTransport) refuseInboundPeer(conn *quic.Conn, err error) {
+	_ = conn.CloseWithError(QUICErrPeerProof, closeReasonRedacted)
+	if closedByMemberClose(conn) {
+		return
+	}
+	t.reportPeerRefused(remoteAddrOf(conn), err)
+	// A refused dial reaches OnPeerVerificationFailed with its
+	// connection report (connectionEvent); an inbound one here.
+	deliverEvent(t.peerVerificationEvent(remoteAddrOf(conn), err))
+}
+
+// closedByMemberClose reports whether this end closed conn with
+// QUICErrMemberClosed. A close made first wins, so a later CloseWithError
+// does not change the cause.
+func closedByMemberClose(conn *quic.Conn) bool {
+	var appErr *quic.ApplicationError
+	if !errors.As(context.Cause(conn.Context()), &appErr) {
+		return false
+	}
+	return !appErr.Remote && appErr.ErrorCode == QUICErrMemberClosed
 }
 
 // peerProofLost returns the error of a peer-verification exchange that
@@ -1142,7 +1166,7 @@ func (t *QUICTransport) handleMessageFrame(inboundConn *quic.Conn, stream io.Rea
 		}
 	}
 
-	// Validate deployment ID FIRST, before any connection-state mutation, so
+	// Validate the deployment ID before any connection-state mutation, so
 	// a foreign-deployment (or replayed) batch cannot perturb our epoch
 	// tracking / evict a live outbound. mTLS already authenticated the peer;
 	// this adds deployment isolation as a precondition for trusting the batch.

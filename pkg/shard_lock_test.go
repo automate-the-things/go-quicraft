@@ -17,28 +17,71 @@ package quicraft
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 )
 
-// shardLockRefs reports how many callers hold or wait on shardID's lock.
-func shardLockRefs(l *shardLocks, shardID uint64) int {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if rec, ok := l.locks[shardID]; ok {
-		return rec.refs
+// tryShardLockRefs reports how many callers hold or wait on shardID's lock. It
+// never waits for the mutex, which a failing test may find locked for good: ok
+// is false when the mutex is busy.
+func tryShardLockRefs(l *shardLocks, shardID uint64) (refs int, ok bool) {
+	if !l.mu.TryLock() {
+		return 0, false
 	}
-	return 0
+	defer l.mu.Unlock()
+	if rec, found := l.locks[shardID]; found {
+		return rec.refs, true
+	}
+	return 0, true
+}
+
+// describeShardLockRefs renders shardID's reference count for a failure
+// message without waiting for the mutex.
+func describeShardLockRefs(l *shardLocks, shardID uint64) string {
+	refs, ok := tryShardLockRefs(l, shardID)
+	if !ok {
+		return "reference count unavailable: the mutex is busy"
+	}
+	return fmt.Sprintf("reference count %d", refs)
+}
+
+// requireShardLockRefs fails at once unless shardID's lock has want holders
+// and waiters. Call it only when no operation on l is running: a busy mutex is
+// then one that an ended operation left locked.
+func requireShardLockRefs(t *testing.T, l *shardLocks, shardID uint64, want int, when string) {
+	t.Helper()
+	if refs, ok := tryShardLockRefs(l, shardID); !ok || refs != want {
+		t.Fatalf("shard %d lock %s: %s, want %d", shardID, when, describeShardLockRefs(l, shardID), want)
+	}
+}
+
+// requireShardLockRecords fails at once unless l has want lock records. Like
+// requireShardLockRefs it needs l to be idle; it stands in for count, which
+// waits for the mutex.
+func requireShardLockRecords(t *testing.T, l *shardLocks, want int, when string) {
+	t.Helper()
+	if !l.mu.TryLock() {
+		t.Fatalf("lock records %s: the mutex is still locked", when)
+	}
+	n := len(l.locks)
+	l.mu.Unlock()
+	if n != want {
+		t.Fatalf("%d lock records %s, want %d", n, when, want)
+	}
 }
 
 // waitForShardLockRefs waits until shardID's lock has want holders and
 // waiters, so a test knows a goroutine is parked in acquire.
 func waitForShardLockRefs(t *testing.T, l *shardLocks, shardID uint64, want int) {
 	t.Helper()
-	if !waitUntil(5*time.Second, func() bool { return shardLockRefs(l, shardID) == want }) {
-		t.Fatalf("shard %d lock refs = %d, want %d", shardID, shardLockRefs(l, shardID), want)
+	if !waitUntil(5*time.Second, func() bool {
+		refs, ok := tryShardLockRefs(l, shardID)
+		return ok && refs == want
+	}) {
+		t.Fatalf("shard %d lock did not reach %d references within 5s: %s", shardID, want, describeShardLockRefs(l, shardID))
 	}
 }
 
@@ -48,12 +91,17 @@ func TestShardLocks_Excludes(t *testing.T) {
 	var l shardLocks
 	var inside, maxInside atomic.Int32
 	var wg sync.WaitGroup
+	// A lock that never frees fails acquire within this bound instead of
+	// hanging the package. release also receives from the lock channel, so
+	// the wait for the group below has its own, longer bound.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
 	for range 32 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for range 50 {
-				release, err := l.acquire(context.Background(), 7)
+				release, err := l.acquire(ctx, 7)
 				if err != nil {
 					t.Errorf("acquire: %v", err)
 					return
@@ -70,13 +118,20 @@ func TestShardLocks_Excludes(t *testing.T) {
 			}
 		}()
 	}
-	wg.Wait()
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(40 * time.Second):
+		t.Fatalf("callers did not finish within 40s: %s", describeShardLockRefs(&l, 7))
+	}
 	if m := maxInside.Load(); m != 1 {
 		t.Fatalf("%d callers held the lock at once, want 1", m)
 	}
-	if n := l.count(); n != 0 {
-		t.Fatalf("%d lock records remain, want 0", n)
-	}
+	requireShardLockRecords(t, &l, 0, "after the last release")
 }
 
 // TestShardLocks_TryAcquire: tryAcquire is refused while the lock is held,
@@ -90,18 +145,15 @@ func TestShardLocks_TryAcquire(t *testing.T) {
 	if again, ok := l.tryAcquire(3); ok || again != nil {
 		t.Fatal("tryAcquire of a held lock succeeded")
 	}
-	if refs := shardLockRefs(&l, 3); refs != 1 {
-		t.Fatalf("refs after a refused tryAcquire = %d, want 1 (the holder)", refs)
-	}
+	requireShardLockRefs(t, &l, 3, 1, "after a refused tryAcquire")
 	other, ok := l.tryAcquire(4)
 	if !ok {
 		t.Fatal("another shard's lock was refused")
 	}
 	other()
+	requireShardLockRecords(t, &l, 1, "after the other shard's release")
 	release()
-	if n := l.count(); n != 0 {
-		t.Fatalf("%d lock records remain, want 0", n)
-	}
+	requireShardLockRecords(t, &l, 0, "after the last release")
 	release, ok = l.tryAcquire(3)
 	if !ok {
 		t.Fatal("tryAcquire after the release was refused")
@@ -135,20 +187,17 @@ func TestShardLocks_CancelledWaiterReleasesItsReference(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("a cancelled acquire did not return")
 	}
-	if refs := shardLockRefs(&l, 9); refs != 1 {
-		t.Fatalf("refs after the waiter gave up = %d, want 1 (the holder)", refs)
-	}
+	requireShardLockRefs(t, &l, 9, 1, "after the waiter gave up")
 
 	expired, cancelExpired := context.WithTimeout(context.Background(), time.Millisecond)
 	defer cancelExpired()
 	if _, err := l.acquire(expired, 9); !errors.Is(err, ErrTimeout) {
 		t.Fatalf("acquire past its deadline = %v, want ErrTimeout", err)
 	}
+	requireShardLockRefs(t, &l, 9, 1, "after the expired acquire")
 
 	release()
-	if n := l.count(); n != 0 {
-		t.Fatalf("%d lock records remain, want 0", n)
-	}
+	requireShardLockRecords(t, &l, 0, "after the last release")
 }
 
 // TestShardLocks_NoLostWakeup: a waiter that gives up does not take another
@@ -190,6 +239,7 @@ func TestShardLocks_NoLostWakeup(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("the cancelled quitter's acquire did not return")
 	}
+	requireShardLockRefs(t, &l, 11, 2, "after the quitter gave up")
 	select {
 	case <-acquiredC:
 		t.Fatal("waiter acquired while the holder still held the lock")
@@ -202,15 +252,15 @@ func TestShardLocks_NoLostWakeup(t *testing.T) {
 		if !ok {
 			t.FailNow()
 		}
+		requireShardLockRefs(t, &l, 11, 1, "after the holder's release")
 		// A newcomer must contend with the waiter's lock, not a fresh one.
 		if _, ok := l.tryAcquire(11); ok {
 			t.Fatal("a newcomer acquired the lock the woken waiter holds")
 		}
+		requireShardLockRefs(t, &l, 11, 1, "after the refused newcomer")
 		r()
 	case <-time.After(5 * time.Second):
 		t.Fatal("waiter never acquired the released lock")
 	}
-	if n := l.count(); n != 0 {
-		t.Fatalf("%d lock records remain, want 0", n)
-	}
+	requireShardLockRecords(t, &l, 0, "after the last release")
 }

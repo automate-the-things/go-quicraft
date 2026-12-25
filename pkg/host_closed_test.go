@@ -68,6 +68,7 @@ var hostClosedContract = map[string]closedKind{
 	"Drain": closedErr,
 
 	// Everything else returns ErrClosed.
+	"CloseMemberConnections":             closedErr,
 	"CloseSession":                       closedErr,
 	"DiagPipelineState":                  closedErr,
 	"EmergencySeal":                      closedErr,
@@ -94,6 +95,7 @@ var hostClosedContract = map[string]closedKind{
 	"RegisterSession":                    closedErr,
 	"ReloadMTLS":                         closedErr,
 	"RemoveData":                         closedErr,
+	"RelocateReplica":                    closedErr,
 	"RequestAddNode":                     closedErr,
 	"RequestAddNodeWithIdentity":         closedErr,
 	"RequestAddObserver":                 closedErr,

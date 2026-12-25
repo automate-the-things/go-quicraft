@@ -227,9 +227,14 @@ func (m *MemDB) saveStateOnce(updates []logdb.Update) (retry bool, err error) {
 		nd := held[nodeKey{shardID: u.ShardID, replicaID: u.ReplicaID}]
 		// A snapshot travels through SaveState as well as SaveSnapshot, and
 		// the protocol bound has to hold on both doors (see SaveSnapshot).
+		// Each refusal that concerns one shard names it (RefuseShard), so the
+		// engine fails that shard alone and saves the rest of the batch.
 		if u.Snapshot.Index > 0 {
 			if err := u.Snapshot.CheckBounds(); err != nil {
-				return false, err
+				return false, hardstate.RefuseShard(u.ShardID, err)
+			}
+			if !u.Snapshot.Compression.IsValid() {
+				return false, hardstate.RefuseShard(u.ShardID, hardstate.ErrUnsupportedSnapshotCompression)
 			}
 		}
 		if err := checkHardState(updates, i, nd); err != nil {
@@ -239,12 +244,12 @@ func (m *MemDB) saveStateOnce(updates []logdb.Update) (retry bool, err error) {
 			continue
 		}
 		if first := u.Entries[0].Index; first <= nd.compactedTo {
-			return false, &logdb.EntriesBelowCompactionFloorError{
+			return false, hardstate.RefuseShard(u.ShardID, &logdb.EntriesBelowCompactionFloorError{
 				ShardID:     u.ShardID,
 				ReplicaID:   u.ReplicaID,
 				FirstIndex:  first,
 				CompactedTo: nd.compactedTo,
-			}
+			})
 		}
 	}
 	if m.batchValidatedHook != nil {
@@ -378,7 +383,7 @@ func (m *MemDB) lockBatchNodes(updates []logdb.Update) (map[nodeKey]*nodeData, [
 	for _, k := range keys {
 		for {
 			if m.retired(k.shardID, k.replicaID) {
-				return held, created, logdb.ErrReplicaRetired
+				return held, created, hardstate.RefuseShard(k.shardID, logdb.ErrReplicaRetired)
 			}
 			nd := m.getNode(k.shardID, k.replicaID)
 			if m.batchLockHook != nil {
@@ -402,7 +407,7 @@ func (m *MemDB) lockBatchNodes(updates []logdb.Update) (map[nodeKey]*nodeData, [
 			m.mu.RUnlock()
 			if retired {
 				nd.mu.Unlock()
-				return held, created, logdb.ErrReplicaRetired
+				return held, created, hardstate.RefuseShard(k.shardID, logdb.ErrReplicaRetired)
 			}
 			if !live {
 				nd.mu.Unlock()
@@ -870,6 +875,11 @@ func (m *MemDB) SaveSnapshot(shardID uint64, replicaID uint64, snapshot logdb.Sn
 	if err := snapshot.CheckBounds(); err != nil {
 		return err
 	}
+	// A compression no reader exists for is refused as waldb refuses it, so
+	// the two backends of the LogDB interface agree.
+	if !snapshot.Compression.IsValid() {
+		return hardstate.ErrUnsupportedSnapshotCompression
+	}
 
 	return m.withNode(shardID, replicaID, func(nd *nodeData) error {
 		if nd.hasSnap && snapshot.Index <= nd.snapshot.Index {
@@ -1040,6 +1050,50 @@ func (m *MemDB) GetBootstrap(shardID uint64, replicaID uint64) (logdb.Bootstrap,
 	boot := nd.bootstrap
 	boot.Addresses = copyAddrMap(nd.bootstrap.Addresses)
 	return boot, true, nil
+}
+
+// RelocateNode replaces the DataDir of the node's bootstrap record and the
+// Filepath of its snapshot record together, under the node's lock, with the
+// refusals waldb makes (see logdb.LogDB.RelocateNode).
+func (m *MemDB) RelocateNode(shardID uint64, replicaID uint64, dataDir string, snapshotPath string) error {
+	if m.closed.Load() {
+		return logdb.ErrClosed
+	}
+	if err := m.beginWrite(); err != nil {
+		return err
+	}
+	defer m.removalMu.RUnlock()
+
+	// A node with no record at all has no bootstrap: refuse it before
+	// withNode would create an empty one.
+	if m.retired(shardID, replicaID) {
+		return logdb.ErrReplicaRetired
+	}
+	nd, err := m.readNode(shardID, replicaID)
+	if err != nil {
+		return err
+	}
+	if nd == nil {
+		return logdb.ErrNoBootstrap
+	}
+	return m.withNode(shardID, replicaID, func(nd *nodeData) error {
+		recordedPath := nd.hasSnap && nd.snapshot.Filepath != ""
+		// A node with a snapshot path and no bootstrap record joined
+		// before joins were recorded: its snapshot path relocates alone.
+		if !nd.hasBoot && !recordedPath {
+			return logdb.ErrNoBootstrap
+		}
+		if recordedPath != (snapshotPath != "") {
+			return logdb.ErrRelocateSnapshotPath
+		}
+		if nd.hasBoot {
+			nd.bootstrap.DataDir = dataDir
+		}
+		if nd.hasSnap {
+			nd.snapshot.Filepath = snapshotPath
+		}
+		return nil
+	})
 }
 
 // SaveLogHold records a log hold for the node, replacing any earlier one. A

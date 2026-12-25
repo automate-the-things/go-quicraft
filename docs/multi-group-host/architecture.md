@@ -313,8 +313,9 @@ What QUIC (RFC 9000) provides here:
 - stream 0 reserved for heartbeats, pre-opened per connection. Heartbeats also
   use a priority channel drained ahead of data, so a large replication batch
   cannot delay one past the election timeout
-- `StreamPoolSize` (default 16) data streams per connection, growable to
-  `MaxStreamPoolSize` (256)
+- `StreamPoolSize` (default 16) data streams per connection, fixed for the
+  connection's lifetime; `MaxStreamPoolSize` (256) is only the largest value
+  validation accepts
 - pooled buffers on the send and receive paths, and `singleflight` to coalesce
   concurrent dials to the same peer
 
@@ -447,8 +448,9 @@ The full field tables, with defaults, are in
   as "use the default". Each has a named sentinel for "off". A zero
   `SnapshotLogBytes` means half of `MaxInMemLogSize`, or off when that is not a
   limit; `config.NoLimit` turns it off. Never snapshotting
-  also means never reclaiming snapshot directories, never purging an old
-  epoch's DEK and never invoking the at-rest barrier.
+  also means never reclaiming snapshot directories, never compacting the log
+  and, with `MaxRetainedEpochs` at 0, never purging an old epoch's DEK. With a
+  barrier configured, the WAL is still encrypted.
 - `CheckQuorum`, `PreVote` and `OrderedConfigChange` are `*bool`; nil means
   enabled.
 - `Config.Witness` and the four session limits are bootstrap seeds. The live
@@ -497,7 +499,8 @@ Three replica roles:
 
 On the leader, `ShardInfo.Replicas` reports each remote member's replication
 progress tagged with its `ReplicaRole` (`ReplicaRoleVoter`,
-`ReplicaRoleObserver`, `ReplicaRoleWitness`); it is empty on a follower.
+`ReplicaRoleObserver`, `ReplicaRoleWitness`); it is empty on a follower and on a
+replica that is paused or held on a sealed log write.
 
 Witnesses use a unified quorum: the same voting set (remotes, witnesses and
 self) decides elections, commit, ReadIndex confirmation and lease reads. The
@@ -717,14 +720,18 @@ initial-membership entry itself.
 `join = true` grows an existing shard. The joiner holds no configuration and
 learns one by replicating the log. Its `MemberIdentities` is the operator
 anchor: it must name at least one other replica it may accept the bootstrap
-snapshot from. On an existing member, an operator first adds the joiner with
+snapshot from. On an existing member, an operator adds the joiner with
 `RequestAddNodeWithIdentity` (or `SyncRequestAddNodeWithIdentity`), and the
-config change commits before the joiner catches up.
+config change commits before the joiner catches up. The joiner can be started
+before that, as [Usage](user.md) does, so the larger quorum never waits for a
+replica that is not running.
 
 A replica configured as a witness (`cfg.IsWitness`) or observer
 (`cfg.IsObserver`) must not appear in `members` on a first start: that map seeds
-the voting membership, and naming one is refused with
-`*NonVotingRoleInMembersError`. Bootstrap the voters, then start the witness or
+the voting membership, and the witness or observer that finds itself in it is
+refused with `*NonVotingRoleInMembersError`. A founder that names another
+replica cannot see its role and commits it as a voter.
+Bootstrap the voters, then start the witness or
 observer with `join = true` and add it with `RequestAddWitnessWithIdentity` or
 `RequestAddObserverWithIdentity`.
 

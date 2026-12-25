@@ -344,35 +344,74 @@ func FuzzSegmentReplayCrash(f *testing.F) {
 			t.Skip("empty data")
 		}
 
-		dir := t.TempDir()
-		segPath := filepath.Join(dir, segmentFilename(1))
-
-		if err := os.WriteFile(segPath, data, 0600); err != nil {
-			t.Fatalf("WriteFile: %v", err)
-		}
-
-		segFile, err := os.OpenFile(segPath, os.O_RDWR, 0600)
+		// Must never panic. Records may or may not be returned, but what is
+		// returned must describe the file.
+		records, cleanEnd, stopped, err := fuzzReadSegment(t, data, blockSize)
 		if err != nil {
-			t.Fatalf("OpenFile: %v", err)
+			t.Fatalf("ReadAll of a readable file: %v", err)
 		}
-		defer segFile.Close()
-
-		seg := &segment{
-			f:           segFile,
-			id:          1,
-			dir:         dir,
-			blockSize:   blockSize,
-			blockBuf:    make([]byte, blockSize),
-			blockOffset: 0,
-			fileOffset:  0,
-			maxFileSize: int64(len(data)) * 2,
+		if cleanEnd < 0 || cleanEnd > int64(len(data)) {
+			t.Fatalf("clean end %d outside the file of %d bytes", cleanEnd, len(data))
+		}
+		if cleanEnd < int64(len(data)) && !stopped {
+			t.Fatalf("clean end %d below the file size %d without stoppedAtCorruption", cleanEnd, len(data))
+		}
+		var held int
+		for _, r := range records {
+			held += len(r)
+		}
+		if held > len(data) {
+			t.Fatalf("the records hold %d bytes, more than the file's %d", held, len(data))
 		}
 
-		// Must never panic. Records may or may not be returned.
-		records, _, err := seg.ReadAll()
-		_ = records
-		_ = err
+		// The clean end is where recovery cuts the file: the cut file must
+		// read back the same records.
+		cut, cutEnd, _, err := fuzzReadSegment(t, data[:cleanEnd], blockSize)
+		if err != nil {
+			t.Fatalf("ReadAll of the file cut at its clean end %d: %v", cleanEnd, err)
+		}
+		if cutEnd != cleanEnd {
+			t.Fatalf("the file cut at its clean end %d reads to %d", cleanEnd, cutEnd)
+		}
+		if len(cut) != len(records) {
+			t.Fatalf("the file cut at its clean end %d reads %d records, the whole file %d", cleanEnd, len(cut), len(records))
+		}
+		for i := range records {
+			if !bytes.Equal(cut[i], records[i]) {
+				t.Fatalf("record %d differs once the file is cut at its clean end %d", i, cleanEnd)
+			}
+		}
 	})
+}
+
+// fuzzReadSegment writes data as segment 1 of a new directory and returns
+// what ReadAll reads from it: the records, the clean end, whether it stopped
+// at corruption, and the error.
+func fuzzReadSegment(t *testing.T, data []byte, blockSize int) ([][]byte, int64, bool, error) {
+	t.Helper()
+	dir := t.TempDir()
+	segPath := filepath.Join(dir, segmentFilename(1))
+	if err := os.WriteFile(segPath, data, 0600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	segFile, err := os.OpenFile(segPath, os.O_RDWR, 0600)
+	if err != nil {
+		t.Fatalf("OpenFile: %v", err)
+	}
+	defer segFile.Close()
+
+	seg := &segment{
+		f:           segFile,
+		id:          1,
+		dir:         dir,
+		blockSize:   blockSize,
+		blockBuf:    make([]byte, blockSize),
+		blockOffset: 0,
+		fileOffset:  0,
+		maxFileSize: int64(len(data))*2 + 1,
+	}
+	records, cleanEnd, err := seg.ReadAll()
+	return records, cleanEnd, seg.stoppedAtCorruption, err
 }
 
 // FuzzStateRecordRoundTrip creates a WAL state payload with fuzz-generated

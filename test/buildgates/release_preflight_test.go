@@ -14,6 +14,27 @@ import (
 	"time"
 )
 
+// commitGateScripts commits gate scripts that succeed, after running disk
+// (in the disk format gate) and selector (in the upgrade gate's selector) as
+// extra script text with $checkout set to the fixture, adds heading to
+// CHANGELOG.md, and publishes the wire baseline v0.9.4 and main. The selector
+// prints no base line, so the upgrade gate records the commit without
+// building anything. The fixture must sign its commits.
+func (f *releaseFixture) commitGateScripts(heading, disk, selector string) {
+	f.t.Helper()
+	script := func(extra string) string {
+		return "#!/usr/bin/env bash\ncheckout=" + strconv.Quote(f.dir) + "\n" + extra + "exit 0\n"
+	}
+	writeFile(f.t, filepath.Join(f.dir, "scripts/check-wire-version.sh"), script(""), 0o755)
+	writeFile(f.t, filepath.Join(f.dir, "scripts/check-disk-format.sh"), script(disk), 0o755)
+	writeFile(f.t, filepath.Join(f.dir, "test/upgrade/previous-candidate.sh"), script(selector), 0o755)
+	appendFile(f.t, filepath.Join(f.dir, "CHANGELOG.md"), heading)
+	f.git("add", ".")
+	f.git("commit", "-qm", "gate scripts that succeed")
+	f.pushWireBaseline("v0.9.4")
+	f.pushMain()
+}
+
 // TestReleaseUsesOneCheckedCommit pins that make release and make
 // release-candidate publish on top of the one main commit release-preflight
 // recorded (#1465). The fixture's gate scripts succeed, and while one of them
@@ -55,19 +76,7 @@ func TestReleaseUsesOneCheckedCommit(t *testing.T) {
 				f := newReleaseFixture(t, true)
 				f.signWith(maintainer, key, true, true)
 				signers := writeSigners(t, maintainer+" "+pub)
-				script := func(extra string) string {
-					return "#!/usr/bin/env bash\ncheckout=" + strconv.Quote(f.dir) + "\n" + extra + "exit 0\n"
-				}
-				writeFile(t, filepath.Join(f.dir, "scripts/check-wire-version.sh"), script(""), 0o755)
-				writeFile(t, filepath.Join(f.dir, "scripts/check-disk-format.sh"), script(sc.disk), 0o755)
-				// The selector prints no base line, so the upgrade gate records
-				// the commit without building anything.
-				writeFile(t, filepath.Join(f.dir, "test/upgrade/previous-candidate.sh"), script(sc.selector), 0o755)
-				appendFile(t, filepath.Join(f.dir, "CHANGELOG.md"), tc.heading)
-				f.git("add", ".")
-				f.git("commit", "-qm", "gate scripts that succeed")
-				f.pushWireBaseline("v0.9.4")
-				f.pushMain()
+				f.commitGateScripts(tc.heading, sc.disk, sc.selector)
 				before := f.version()
 
 				out, err := f.make(tc.target, "VERSION="+tc.version, "RELEASE_REMOTE="+fixtureRemote, "RELEASE_ALLOWED_SIGNERS="+signers)
@@ -119,10 +128,120 @@ func TestReleaseAlphaIgnoresAStaleRecord(t *testing.T) {
 	signers := writeSigners(t, maintainer+" "+pub)
 	writeFile(t, filepath.Join(f.dir, ".git/quicraft-release-validated"), strings.Repeat("0", 40)+"\n", 0o644)
 
-	out, err := f.releaseAlpha("RELEASE_ALLOWED_SIGNERS=" + signers)
+	// REL_ONE_COMMIT=1 inherited from the environment must not make
+	// release-alpha read the record either.
+	f.pushMain()
+	out, err := f.makeEnv([]string{"REL_ONE_COMMIT=1"}, "release-alpha",
+		"VERSION="+f.release, "RELEASE_REMOTE="+fixtureRemote, "RELEASE_ALLOWED_SIGNERS="+signers)
 	if err != nil {
 		t.Fatalf("release-alpha failed with a stale record of another commit:\n%s", out)
 	}
+	if !strings.Contains(f.remoteRefs(), "refs/tags/"+f.release) {
+		t.Fatalf("release-alpha succeeded but the remote has no tag %s:\n%s", f.release, out)
+	}
+}
+
+// TestReleaseIgnoresAnInheritedUpgradeGate pins that release and
+// release-alpha, which run no upgrade gate, clear a REL_UPGRADE_GATE they
+// inherit from the environment: with REL_UPGRADE_GATE=1 set, both still
+// publish to the fixture remote, and neither asks for the upgrade gate's
+// record of a tested commit.
+func TestReleaseIgnoresAnInheritedUpgradeGate(t *testing.T) {
+	const maintainer = "release@example.invalid"
+	key, pub := newSigningKey(t)
+	for _, target := range []string{"release", "release-alpha"} {
+		t.Run(target, func(t *testing.T) {
+			f := newReleaseFixture(t, true)
+			f.signWith(maintainer, key, true, true)
+			signers := writeSigners(t, maintainer+" "+pub)
+			version := f.release
+			if target == "release" {
+				version = "v0.9.5"
+				f.commitGateScripts("\n## [0.9.5] - 2026-01-02\n\n- fixture stable\n", "", "")
+			} else {
+				f.pushMain()
+			}
+			out, err := f.makeEnv([]string{"REL_UPGRADE_GATE=1"}, target,
+				"VERSION="+version, "RELEASE_REMOTE="+fixtureRemote, "RELEASE_ALLOWED_SIGNERS="+signers)
+			if err != nil {
+				t.Fatalf("%s failed with REL_UPGRADE_GATE=1 in the environment:\n%s", target, out)
+			}
+			if !strings.Contains(f.remoteRefs(), "refs/tags/"+version) {
+				t.Fatalf("%s succeeded but the remote has no tag %s:\n%s", target, version, out)
+			}
+		})
+	}
+}
+
+// TestReleasePreflightRemovesTheOldRecordFirst pins that release-preflight
+// removes the record of an earlier run before any check, in release and
+// release-candidate: a release refused by release-entry-checks (a VERSION of
+// the wrong form, a missing allowed-signers file) or for a dirty tree leaves
+// no record behind, so no later run reads it.
+func TestReleasePreflightRemovesTheOldRecordFirst(t *testing.T) {
+	for _, target := range []struct{ name, version, wrongForm, heading string }{
+		{"release", "v0.9.5", "v0.9.5-rc.2", "\n## [0.9.5] - 2026-01-02\n\n- fixture stable\n"},
+		{"release-candidate", "v0.9.5-rc.2", "v0.9.5", "\n## [0.9.5-rc.2] - 2026-01-02\n\n- fixture rc\n"},
+	} {
+		for _, tc := range []struct {
+			name           string
+			version        string
+			missingSigners bool
+			dirty          bool
+			want           string
+		}{
+			{name: "VERSION of the wrong form", version: target.wrongForm, want: "VERSION is not of the form"},
+			{name: "missing allowed-signers file", version: target.version, missingSigners: true, want: "is missing or unreadable"},
+			{name: "dirty tree", version: target.version, dirty: true, want: "working tree not clean"},
+		} {
+			t.Run(target.name+"/"+tc.name, func(t *testing.T) {
+				f := newReleaseFixture(t, true)
+				appendFile(t, filepath.Join(f.dir, "CHANGELOG.md"), target.heading)
+				f.git("add", ".")
+				f.git("-c", "commit.gpgsign=false", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "changelog")
+				f.pushMain()
+				record := filepath.Join(f.dir, ".git/quicraft-release-validated")
+				writeFile(t, record, f.git("rev-parse", "refs/heads/main"), 0o644)
+				signers := writeSigners(t)
+				if tc.missingSigners {
+					signers = filepath.Join(t.TempDir(), "absent")
+				}
+				if tc.dirty {
+					writeFile(t, filepath.Join(f.dir, "untracked.txt"), "dirty\n", 0o644)
+				}
+				before := f.version()
+
+				out, err := f.make(target.name, "VERSION="+tc.version, "RELEASE_REMOTE="+fixtureRemote, "RELEASE_ALLOWED_SIGNERS="+signers)
+				if err == nil {
+					t.Fatalf("%s SUCCEEDED (case %s):\n%s", target.name, tc.name, out)
+				}
+				if !strings.Contains(out, tc.want) {
+					t.Errorf("%s was not refused with %q:\n%s", target.name, tc.want, out)
+				}
+				if _, err := os.Stat(record); !os.IsNotExist(err) {
+					t.Errorf("the record of an earlier run outlived a refused %s (stat: %v):\n%s", target.name, err, out)
+				}
+				if got := f.version(); got != before {
+					t.Errorf("VERSION = %q after a refused release, want %q", got, before)
+				}
+				f.requireNothingPublished()
+			})
+		}
+	}
+}
+
+// makeEnv runs make in the fixture with extra added to its environment.
+func (f *releaseFixture) makeEnv(extra []string, target string, vars ...string) (string, error) {
+	f.t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "make", append([]string{"-C", f.dir, target}, vars...)...)
+	cmd.Env = append(isolatedEnv(), extra...)
+	out, err := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		f.t.Fatalf("make timed out: %v\n%s", ctx.Err(), out)
+	}
+	return string(out), err
 }
 
 // makeWithPath runs make in the fixture with dir first on PATH.

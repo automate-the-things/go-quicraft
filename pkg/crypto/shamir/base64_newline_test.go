@@ -52,3 +52,43 @@ func TestShareValue_TrailingLineBreak(t *testing.T) {
 		}
 	}
 }
+
+// A share value with line breaks inside it, padded so its length stays a
+// multiple of four, combines through CombineBytes and is refused by
+// NewProtectedShare. The length alone cannot decide this case: only the
+// character check of isStandardBase64 refuses it.
+func TestShareValue_EmbeddedLineBreaks(t *testing.T) {
+	secret := []byte("embedded line break test secret")
+	values := splitValues(t, secret, 2, 3)
+
+	for _, breaks := range []string{"\n\n\n\n", "\r\n\r\n", "\r\r\r\r"} {
+		v := values[0]
+		withBreaks := make([]byte, 0, len(v)+len(breaks))
+		withBreaks = append(withBreaks, v[:4]...)
+		withBreaks = append(withBreaks, breaks...)
+		withBreaks = append(withBreaks, v[4:]...)
+		if len(withBreaks)%4 != 0 {
+			t.Fatalf("value with %q has length %d, want a multiple of four", breaks, len(withBreaks))
+		}
+
+		got, err := CombineBytes([][]byte{bytes.Clone(withBreaks), bytes.Clone(values[1])}, 2)
+		if err != nil {
+			t.Fatalf("CombineBytes with %q inside a value: %v, want nil", breaks, err)
+		}
+		if !bytes.Equal(got, secret) {
+			t.Fatalf("CombineBytes with %q inside a value returned the wrong secret", breaks)
+		}
+
+		share, err := NewProtectedShare(1, 2, 3, bytes.Clone(withBreaks))
+		if share != nil {
+			share.Destroy()
+		}
+		var ve *ValidationError
+		if !errors.As(err, &ve) {
+			t.Fatalf("NewProtectedShare with %q inside a value = %v, want a *ValidationError", breaks, err)
+		}
+		if ve.Field != "value" {
+			t.Fatalf("NewProtectedShare with %q inside a value: Field = %q, want \"value\"", breaks, ve.Field)
+		}
+	}
+}

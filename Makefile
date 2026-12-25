@@ -140,8 +140,8 @@ GOVULNCHECK   := govulncheck
 #         crypto/rand, and is not a security primitive
 GOSEC_EXCLUDE := G103,G104,G115,G301,G304,G306,G404
 
-# `make install-trivy` and `make remote-tools` install TRIVY_VERSION into
-# TOOLS_BIN; the toolchain image carries the same release.
+# `make install-trivy` installs TRIVY_VERSION into TOOLS_BIN; the toolchain
+# image carries the same release.
 # The scanner every trivy target runs: the repo-local install first, then PATH.
 # Recursive for the same reason as GOLANGCI_BIN; empty when there is none, which
 # check-trivy turns into a failure.
@@ -155,9 +155,10 @@ COVERAGE_THRESHOLD ?= 91
 COVER_MIN     := $(COVERAGE_THRESHOLD)
 
 # Docker
-# The docker-* images are tagged per checkout (host and directory), so two
-# checkouts sharing a daemon -- including a remote one reached through
-# DOCKER_HOST -- never build over each other's images. Derived, hence override.
+# DOCKER_TAG names the checkout (host and directory) in docker compose project
+# names only, so two checkouts sharing a daemon -- including a remote one
+# reached through DOCKER_HOST -- never share a compose project. Images are
+# tagged by their inputs (TOOLCHAIN_TAG, IT_TAG). Derived, hence override.
 override DOCKER_TAG := checkout-$(shell printf '%s:%s' "$$(uname -n)" "$$(pwd)" | cksum | cut -d' ' -f1)
 # The one file that holds module credentials for the project forge (format:
 # .devcontainer/.env.example). Gitignored and excluded from every build context.
@@ -341,9 +342,10 @@ test-batch:
 test-crypto:
 	$(call run-tests,$(PKG_CRYPTO))
 
-# test-clusterproof: three replica processes, a random one SIGKILLed and
-# restarted per cycle under concurrent writes; every acknowledged write must
-# be on every replica (#1301). Flags via CLUSTERPROOF_ARGS, e.g.
+# test-clusterproof: three replica processes, one random replica SIGKILLed
+# and restarted per cycle and all three at once in every fourth cycle, under
+# concurrent writes and reads; every acknowledged write must be on every
+# replica (#1301). Flags via CLUSTERPROOF_ARGS, e.g.
 # CLUSTERPROOF_ARGS='-clusterproof.cycles=50 -clusterproof.seed=7'.
 # CLUSTERPROOF_TIMEOUT is go test's -timeout: 600s fits the default 10
 # cycles; the consensus nightly passes a longer one for its 50.
@@ -614,7 +616,7 @@ bench-baseline:
 .PHONY: install-benchstat
 install-benchstat:
 	@echo "==> Installing benchstat..."
-	$(GO) install golang.org/x/perf/cmd/benchstat@latest
+	$(GO) install golang.org/x/perf/cmd/benchstat@$(BENCHSTAT_VERSION)
 
 # ============================================================================
 # Fuzz Testing
@@ -727,8 +729,12 @@ fuzz-kv:
 fuzz-rsm:
 	$(call fuzz-pkg,./pkg/internal/rsm)
 
+.PHONY: fuzz-host
+fuzz-host:
+	$(call fuzz-pkg,./pkg)
+
 .PHONY: fuzz-all
-fuzz-all: fuzz-proto fuzz-transport fuzz-waldb fuzz-seal fuzz-session fuzz-raft \
+fuzz-all: fuzz-host fuzz-proto fuzz-transport fuzz-waldb fuzz-seal fuzz-session fuzz-raft \
           fuzz-batch fuzz-shamir fuzz-engine fuzz-revocation fuzz-kv fuzz-rsm
 
 # CI parity: identical to the `fuzz-seeds` job in .github/workflows/ci.yml.
@@ -747,7 +753,7 @@ ci-fuzz-seeds:
 # -parallel=2 keeps concurrent gates on one runner from starving each other.
 # ============================================================================
 
-FUZZ_MUT_PKGS ?= ./pkg/proto ./pkg/internal/transport ./pkg/internal/session \
+FUZZ_MUT_PKGS ?= ./pkg ./pkg/proto ./pkg/internal/transport ./pkg/internal/session \
                  ./pkg/internal/raft ./pkg/logdb/waldb ./pkg/seal ./pkg/batch \
                  ./pkg/crypto/shamir ./pkg/internal/engine \
                  ./pkg/internal/transport/revocation ./pkg/sm/kv \
@@ -772,6 +778,7 @@ ci-fuzz-mutation:
 		  ./pkg/internal/transport/revocation) base=380000 ;; \
 		  ./pkg/sm/kv)              base=1500000 ;; \
 		  ./pkg/internal/rsm)       base=6000 ;; \
+		  ./pkg)                    base=160000 ;; \
 		  *) echo "FAIL: no execution budget is calibrated for $$1 -- add one before adding the package to FUZZ_MUT_PKGS" >&2; return 1 ;; \
 		esac; \
 		case "$$2" in \
@@ -780,6 +787,7 @@ ci-fuzz-mutation:
 		  FuzzSplitCombine) base=25000 ;; \
 		  FuzzRecordRoundTrip|FuzzRecordDecodeCrash|FuzzSegmentReplayCrash|\
 		  FuzzUnmarshalAddrMapCrash|FuzzUnmarshalRemovedMapCrash|FuzzReadWALFormat) base=20000 ;; \
+		  FuzzReplayRecord|FuzzReplayMapBounds) base=400000 ;; \
 		esac; \
 		n=$$((base / $(FUZZ_MUT_DIVISOR))); \
 		if [ "$$n" -lt 1 ]; then n=1; fi; \
@@ -829,7 +837,9 @@ ci-errfs:
 # so the tagged build lists its selection first and every required test must
 # be in it; then the run counts the passes (docs/testing/infrastructure.md).
 NEXTWIRE_TESTS := TestNextWire_RollingUpgradeSwitchesOnlyOnceEveryReplicaRunsIt \
-	TestNextWire_RollingUpgradeWithFsyncAndWritesDuringRestarts
+	TestNextWire_RollingUpgradeWithFsyncAndWritesDuringRestarts \
+	TestNextWire_DowngradeBeforeTheSwitch \
+	TestNextWire_RollingUpgradeEncrypted
 .PHONY: ci-nextwire
 ci-nextwire:
 	@listing=$$($(GO) test -race -tags=quicraft_nextwire -list='^TestNextWire_' ./pkg/) || { printf '%s\n' "$$listing"; exit 1; }; \
@@ -1383,16 +1393,23 @@ ci-full: ci ci-modules ci-cross ci-errfs ci-nextwire ci-fuzz-seeds ci-fuzz-mutat
 # targets run any target on REMOTE_HOST instead. There is no default host.
 #
 #   make remote-ci-integration REMOTE_HOST=build-host.example # one CI suite, off-box
-#   make remote-test REMOTE_HOST=build-host.example           # remote-<target> runs <target> there
-#   make remote-integration-test REMOTE_HOST=build-host.example REMOTE_USER=ci
+#   make remote-test-raft REMOTE_HOST=build-host.example      # remote-<target> runs <target> there
+#   make remote-build REMOTE_HOST=build-host.example REMOTE_USER=ci
 #
 # REMOTE_USER is optional. REMOTE_WORKDIR is where the tree lands; it is not
 # named REMOTE_DIR because test/performance/run-remote.sh already uses that.
 # `remote-sync` is an explicit rule, so it wins over the remote-% pattern.
 #
 # rsync --delete keeps the remote tree an exact mirror. .git is excluded: the
-# working tree, including uncommitted edits, is what ships. A target that reads
-# git (check-tool-versions, so ci and ci-full) fails there.
+# working tree, including uncommitted edits, is what ships. So a target that
+# reads git does not work there. Among the common testing targets these fail:
+# check-tool-versions (so ci and ci-full); test, coverage and coverage-shard,
+# which run test/releasability; bench-compare and bench-baseline; test-upgrade;
+# and integration-test-sbom. api-check passes there without comparing anything:
+# it finds no release tag. The integration image tag is hashed from git's file
+# listing, so remote-<target> passes the one given or computed here, with the
+# GO_IMAGE and the APK_INDEX_SUM it covers. Of $(BUILD_DIR) only docker/ (the
+# devcontainer the image targets build from) is sent.
 # ============================================================================
 
 REMOTE_HOST    ?=
@@ -1409,8 +1426,16 @@ REMOTE_ENV_PATH := test -x $(REMOTE_GO_SDK)/bin/go || { \
 	export PATH=$(REMOTE_GO_SDK)/bin:$$HOME/go/bin:$$PATH
 REMOTE_SSH      = ssh -o BatchMode=yes -o ConnectTimeout=10 $(REMOTE_DEST)
 RSYNC_EXCLUDE  := --exclude .git --exclude .build-cache --exclude $(COVER_DIR) \
-                  --exclude $(BUILD_DIR) --exclude '*.test' --exclude '*.prof' \
+                  --include /$(BUILD_DIR)/ --include /$(BUILD_DIR)/docker/ \
+                  --exclude '/$(BUILD_DIR)/*' --exclude $(BUILD_DIR) --exclude '*.test' --exclude '*.prof' \
                   --exclude '*.out' --exclude test/performance/openraft/target
+
+# Internal: the make variables a remote target gets: the IT_TAG given to this
+# make, else IT_HASH. Empty where the tag cannot be computed, so a target that
+# does not use it still runs; the default of IT_TAG would stop make there.
+# A GO_IMAGE given to this make goes along: the tag covers it, so a remote build
+# without it would store the pinned image under the tag of the given one.
+REMOTE_MAKE_VARS = $(strip $(addprefix IT_TAG=,$(or $(if $(filter-out file,$(origin IT_TAG)),$(IT_TAG)),$(IT_HASH))) $(addprefix APK_INDEX_SUM=,$(APK_INDEX_SUM)) $(if $(filter-out file undefined,$(origin GO_IMAGE)),$(addprefix GO_IMAGE=,$(GO_IMAGE))))
 
 # Internal: refuse to run a remote target with no host named.
 REQUIRE_REMOTE_HOST = @if [ -z "$(REMOTE_HOST)" ]; then \
@@ -1430,11 +1455,15 @@ remote-sync:
 .PHONY: remote-%
 remote-%: remote-sync
 	@echo "==> running 'make $*' on $(REMOTE_HOST)"
-	@$(REMOTE_SSH) '$(REMOTE_ENV_PATH); cd $(REMOTE_WORKDIR) && make $*'
+	@$(REMOTE_SSH) '$(REMOTE_ENV_PATH); cd $(REMOTE_WORKDIR) && make $* $(REMOTE_MAKE_VARS)'
 
 # Install the scanners on the remote host (once, or after a toolchain bump).
-# Tools are installed unconditionally so a stale binary already on PATH is
-# replaced; golangci-lint is pinned to GOLANGCI_VERSION.
+# govulncheck, gosec and golangci-lint are installed unconditionally, at their
+# pins, so a stale binary already on PATH is replaced; trivy is installed only
+# when the host has none, so its version there is not checked. The first install
+# that fails fails the target, and the closing listing fails it when any tool is
+# still missing from PATH. trivy's install script is downloaded to a file before
+# it runs, because a pipe would hide a failed download.
 #
 # FORGE_SSH_HOST optionally names a private forge that the remote host's git
 # insteadOf rewrites module fetches to; its host key is seeded with github.com's.
@@ -1444,13 +1473,14 @@ FORGE_SSH_PORT ?= 22
 .PHONY: remote-tools
 remote-tools:
 	$(REQUIRE_REMOTE_HOST)
-	@$(REMOTE_SSH) '$(REMOTE_ENV_PATH); \
-		go install golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION); \
-		$(call GOSEC_INSTALL,go); \
-		go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_VERSION); \
-		command -v trivy >/dev/null || curl -sfL \
-			https://raw.githubusercontent.com/aquasecurity/trivy/$(TRIVY_VERSION)/contrib/install.sh \
-			| sh -s -- -b $$HOME/go/bin $(TRIVY_VERSION) >/dev/null; \
+	@$(REMOTE_SSH) '$(REMOTE_ENV_PATH) && \
+		go install golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION) && \
+		$(call GOSEC_INSTALL,go) && \
+		go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_VERSION) && \
+		{ command -v trivy >/dev/null || ( f="$$(mktemp)" && curl -sfL -o "$$f" \
+			https://raw.githubusercontent.com/aquasecurity/trivy/$(TRIVY_VERSION)/contrib/install.sh && \
+			sh "$$f" -b $$HOME/go/bin $(TRIVY_VERSION) >/dev/null; \
+			rc=$$?; rm -f "$$f"; exit $$rc ); } && \
 		echo "remote tools ready ($(GOLANGCI_VERSION))"'
 	@# Seed known_hosts so module fetches rewritten to ssh do not fail with
 	@# "Host key verification failed".
@@ -1460,17 +1490,20 @@ remote-tools:
 		done; \
 		sort -u $$HOME/.ssh/known_hosts -o $$HOME/.ssh/known_hosts; \
 		chmod 600 $$HOME/.ssh/known_hosts; echo "  known_hosts seeded"'
-	@$(REMOTE_SSH) '$(REMOTE_ENV_PATH); for t in go golangci-lint gosec govulncheck trivy; do \
-		printf "  %-14s %s\n" "$$t" "$$(command -v $$t || echo MISSING)"; done'
+	@$(REMOTE_SSH) '$(REMOTE_ENV_PATH); missing=; for t in go golangci-lint gosec govulncheck trivy; do \
+		p=$$(command -v $$t) || { p=MISSING; missing="$$missing $$t"; }; \
+		printf "  %-14s %s\n" "$$t" "$$p"; done; \
+		if [ -n "$$missing" ]; then echo "remote-tools: not on the remote PATH:$$missing" >&2; exit 1; fi'
 
 # ============================================================================
 # Multi-module build
 #
 # contrib/dragonboat and the harnesses under test/performance/ are separate
 # modules that require or replace the root, so a root change can break them.
-# Every go.mod is discovered from the tree (MODULE_DIRS). ci-modules mirrors the
-# `modules` job in .github/workflows/ci.yml; ci-cross mirrors the `cross-arch`
-# job, building and vetting every module for each of CROSS_PLATFORMS.
+# Every go.mod is discovered from the tree (MODULE_DIRS). The `toolchain-suites`
+# job in .github/workflows/ci.yml runs `make ci-modules`; ci-cross mirrors the
+# `cross-arch` job, building and vetting every module for each of
+# CROSS_PLATFORMS.
 # ci-cross sets CGO_ENABLED=0 because the toolchain image enables cgo for
 # -race, and a cgo cross build needs a C cross compiler the image lacks.
 #
@@ -1561,7 +1594,7 @@ lint: check-lint-toolchain
 	exit $$rc
 
 # The repository's own gates: actionlint over the workflows and the API check
-# against the last release tag. CI runs this in the Lint Gates job beside the
+# against the last release or candidate tag. CI runs this in the Lint Gates job beside the
 # image job's make lint (ci-template v1.27), so each gate runs once. Both are
 # attempted even after a failure, as in lint.
 .PHONY: lint-gates
@@ -1572,7 +1605,7 @@ lint-gates:
 	exit $$rc
 
 # Compares the exported API of every public package (root module and
-# contrib/dragonboat) with the last release tag, using apidiff pinned by the
+# contrib/dragonboat) with the last release or candidate tag, using apidiff pinned by the
 # root go.mod's tool directive. Before v1.0.0 incompatible changes are
 # printed and pass; from v1.0.0 one fails unless VERSION is a new major. See
 # scripts/api-check.sh and docs/compatibility/engineering.md.
@@ -1698,17 +1731,19 @@ modverify:
 	$(GO) mod verify
 
 .PHONY: deps-check
-# Fail when a direct dependency of any module here is behind its newest
-# release, once that release is 7 days old (a younger one is reported as NEW
-# and does not fail). deps-latest, by contrast, only updates github.com/jeremyhahn/*.
-# Runs nightly rather than in the push gate, since an upstream release does not
-# make a commit wrong. Needs only a go toolchain and network.
+# Fail when a direct dependency of any module in DEPS_CHECK_MODULES is behind
+# its newest release, once that release is 7 days old (a younger one is
+# reported as NEW and does not fail). deps-latest, by contrast, only updates
+# github.com/jeremyhahn/*. Not in the push or pull-request gate, since an
+# upstream release does not make a commit wrong: nightly.yml and scans.yml's
+# bump job run it. Needs a go toolchain, network and govulncheck (GOVULNCHECK).
 # deps-check and deps-bump: the shared depscheck v1.0.0 (handbook
-# templates/deps/depscheck, ruling 640). With DEPS_CHECK_BASE (ci.yml passes
-# the PR base or the push's before) a lag fails only on a go.mod line the
-# change adds or bumps; -vuln fails a vulnerable version of a go.mod
-# requirement. deps-bump moves every failing requirement to latest; the
-# daily bump PR from scans.yml carries it.
+# templates/deps/depscheck, ruling 640) in scripts/depscheck. With
+# DEPS_CHECK_BASE a lag fails only on a go.mod line the change adds or bumps;
+# unset, every lag counts. -vuln fails a vulnerable version of a go.mod
+# requirement. deps-bump moves every failing requirement to latest; the daily
+# bump PR from scans.yml carries it. DEPS_CHECK_MODULES must name every
+# directory holding a go.mod (TestDepsCheckCoversEveryModule).
 DEPS_CHECK_MODULES ?= . contrib/dragonboat test/performance test/performance/dragonboat test/performance/etcd test/performance/quicraft tools/gotestsum
 
 deps-check:
@@ -1760,12 +1795,14 @@ check-trivy:
 
 # Nancy scans dependencies against Sonatype OSS Index, which needs credentials
 # (~/.oss-index-config or OSSI_USERNAME / OSSI_TOKEN). An installed nancy fails
-# closed on findings or errors; a missing one is skipped because govulncheck and
-# trivy cover the same ground.
+# closed on findings or errors, and on a failed `go list`, whose empty output
+# would otherwise reach nancy as a module list with nothing to flag; a missing
+# nancy is skipped because govulncheck and trivy cover the same ground.
 .PHONY: nancy
 nancy:
 	@if command -v nancy >/dev/null 2>&1; then \
-		$(GO) list -json -m all | nancy sleuth --quiet; \
+		mods="$$($(GO) list -json -m all)" || { echo "nancy: go list -m all failed" >&2; exit 1; }; \
+		printf '%s\n' "$$mods" | nancy sleuth --quiet; \
 	else \
 		echo "nancy not installed, skipping (govulncheck and trivy cover this)"; \
 	fi
@@ -1827,7 +1864,7 @@ install-trivy:
 
 .PHONY: install-nancy
 install-nancy:
-	$(GO) install github.com/sonatype-nexus-community/nancy@latest
+	$(GO) install github.com/sonatype-nexus-community/nancy@$(NANCY_VERSION)
 
 # golangci-lint comes from install-lint, which builds it with the local Go
 # rather than downloading a release binary built by an older toolchain.
@@ -1907,23 +1944,74 @@ REQUIRE_BUILDX = @docker buildx version >/dev/null 2>&1 || { \
 # that, under the hardened compose service beside it.
 DEVCONTAINER_DIR     := build/docker/devcontainer
 DEVCONTAINER_COMPOSE := $(DEVCONTAINER_DIR)/compose.yaml
+# The gotestsum module files, which the Dockerfile copies beside go.mod.
+GOTESTSUM_MODULE     := tools/gotestsum/go.mod tools/gotestsum/go.sum
 # The toolchain image tag, hashed from everything the image is built from, so a
 # changed pin, Dockerfile or module list is a new tag (`make toolchain-image`).
-# Recursive: only the targets that use it pay for the hash.
-TOOLCHAIN_TAG   = $(shell cat $(DEVCONTAINER_DIR)/Dockerfile $(TOOL_PINS) go.mod go.sum | sha256sum | cut -c1-16)
+# Recursive: only the targets that use it pay for the hash. TOOLCHAIN_INPUTS
+# names every file the toolchain stage and the stages it builds from copy from
+# the context (test/buildgates/image_inputs_test.go); a missing one fails the
+# target instead of hashing what is left. GO_IMAGE, the base image, is a build
+# argument of these stages, so it joins the hash.
+TOOLCHAIN_INPUTS = $(DEVCONTAINER_DIR)/Dockerfile $(TOOL_PINS) go.mod go.sum $(GOTESTSUM_MODULE)
+TOOLCHAIN_TAG   = $(or $(shell cat $(TOOLCHAIN_INPUTS) >/dev/null 2>&1 && { echo 'GO_IMAGE=$(GO_IMAGE)'; cat $(TOOLCHAIN_INPUTS); } | sha256sum | cut -c1-16),$(error TOOLCHAIN_TAG: a file of $(TOOLCHAIN_INPUTS) is missing; the toolchain image tag hashes them all))
 TOOLCHAIN_IMAGE = go-quicraft-toolchain:$(TOOLCHAIN_TAG)
 # The integration image tag, hashed from everything the integration stage is
 # built from (handbook ci-standard.md §9): the GO_IMAGE build argument, the
-# Dockerfile and every path its stages COPY from the context, tracked or
-# untracked but not ignored, so a changed file is a new tag and runs of one
-# tree on one daemon share one image (`make it-image`). A deleted tracked file
-# drops out of the hash. Recursive: only the targets that use it pay for it.
+# Dockerfile and every path its stages COPY from the context, so a changed file
+# is a new tag and runs of one tree on one daemon share one image
+# (`make it-image`). Recursive: only the targets that use it pay for it.
 # ci-template v1.29 (ruling 220(5), devcontainer.md §6): APK_INDEX_SUM, the
 # Alpine package index checksum CI reads with scripts/apk-index-sum.sh, joins
 # the hash, so a new Alpine package release is a new tag and a rebuild. Unset,
 # as on a workstation that has not read it, it hashes as empty.
-IT_INPUTS = $(DEVCONTAINER_DIR)/Dockerfile $(TOOL_PINS) go.mod go.sum pkg test
-IT_TAG    = $(shell { echo 'GO_IMAGE=$(GO_IMAGE)'; echo 'APK_INDEX_SUM=$(APK_INDEX_SUM)'; git ls-files -co --exclude-standard -- $(IT_INPUTS) | LC_ALL=C sort -u | xargs -r -d '\n' sha256sum 2>/dev/null; } | sha256sum | cut -c1-16)
+# Under pkg and test every tracked file counts, and every untracked one that
+# .dockerignore does not exclude, whether git ignores it or not: Docker copies
+# it. A tracked file deleted from the working tree is left out, which changes
+# the tag. A missing file or directory of IT_INPUTS, a listing git cannot give
+# (no .git, as in the tree remote-% ships, or no git) and a file that cannot be
+# hashed each fail the target.
+IT_INPUTS = $(DEVCONTAINER_DIR)/Dockerfile $(TOOL_PINS) go.mod go.sum $(GOTESTSUM_MODULE) pkg test
+IT_DIRS   = pkg test
+# Docker anchors a .dockerignore pattern at the context root, and git one
+# without a slash at any depth, so each is handed to git with a leading slash;
+# without its trailing slash it excludes a file too, as in Docker. Git cannot
+# re-include below an excluded directory, so a `!` pattern is refused. A name
+# git prints quoted stays in the list, where the hash fails on it.
+IT_TAG_HASH = \
+	for f in $(filter-out $(IT_DIRS),$(IT_INPUTS)); do \
+		[ -f "$$f" ] || { echo "IT_TAG: $$f is missing" >&2; exit 1; }; \
+	done; \
+	for d in $(IT_DIRS); do \
+		[ -d "$$d" ] || { echo "IT_TAG: directory $$d is missing" >&2; exit 1; }; \
+	done; \
+	set --; \
+	while read -r p || [ -n "$$p" ]; do \
+		case "$$p" in \
+			(''|'\#'*) ;; \
+			('!'*) echo "IT_TAG: .dockerignore pattern $$p is not supported" >&2; exit 1 ;; \
+			(*) p="$${p\#/}"; set -- "$$@" "--exclude=/$${p%/}" ;; \
+		esac; \
+	done < .dockerignore || exit 1; \
+	files="$$(git -c core.quotePath=false ls-files -co "$$@" -- $(IT_INPUTS))" && [ -n "$$files" ] || \
+		{ echo "IT_TAG: git cannot list the files of $(IT_DIRS)" >&2; exit 1; }; \
+	files="$$(printf '%s\n' "$$files" | LC_ALL=C sort -u)" || exit 1; \
+	files="$$(printf '%s\n' "$$files" | while IFS= read -r f; do \
+		if [ -e "$$f" ] || [ -L "$$f" ] || [ "$${f\#\"}" != "$$f" ]; then printf '%s\n' "$$f"; fi; \
+	done)" || exit 1; \
+	sums="$$(printf '%s\n' "$$files" | xargs -r -d '\n' sha256sum)" || \
+		{ echo "IT_TAG: a listed file cannot be hashed" >&2; exit 1; }; \
+	{ echo 'GO_IMAGE=$(GO_IMAGE)'; echo 'APK_INDEX_SUM=$(APK_INDEX_SUM)'; printf '%s\n' "$$sums"; } | sha256sum | cut -c1-16
+# IT_HASH is empty when IT_TAG_HASH fails; IT_TAG then stops make, and only a
+# target that uses it.
+IT_HASH   = $(shell $(IT_TAG_HASH))
+# An IT_TAG from the command line or the environment is used as given. An empty
+# one in the environment is not exported: make would expand the default for
+# every shell it starts, the one that computes it included.
+ifeq ($(IT_TAG),)
+unexport IT_TAG
+IT_TAG    = $(or $(IT_HASH),$(error IT_TAG: the integration image tag needs git to list its inputs, and each input present and readable (see above); in a tree without .git pass IT_TAG=<hash>))
+endif
 # The integration image and the compose project it runs under. CI names the
 # project per run so that concurrent runs on one daemon never meet, and
 # scripts/reap-stale-ci-stacks.sh removes what a killed run left, the image
@@ -2145,6 +2233,7 @@ help:
 	@echo ""
 	@echo "Fuzz Testing:"
 	@echo "  fuzz-all               Run all fuzz targets (FUZZ_TIME=60s)"
+	@echo "  fuzz-host              Fuzz the host identity file and snapshot artifact header and trailer"
 	@echo "  fuzz-proto             Fuzz proto codec round-trips"
 	@echo "  fuzz-transport         Fuzz transport frame decoding and the message-frame receive path"
 	@echo "  fuzz-waldb             Fuzz WAL record decoding"
@@ -2420,19 +2509,20 @@ test "$$local_main" = "$$remote_main" || { echo "ERROR: the local main $$local_m
 # tree and release-main-check. It records the checked main commit in the git
 # directory (quicraft-release-validated), and release-wire-gate runs its
 # scripts only from a worktree of that recorded commit. A failed check leaves
-# no record, and the record of an earlier run is cleared before any check, so
-# it never outlives the run that wrote it. A git status that fails refuses: a
-# state that cannot be read is not a clean tree. release-body still makes
+# no record, and the record of an earlier run is removed as the first step,
+# before release-entry-checks, so no later run reads it. A git status that
+# fails refuses: a state that cannot be read is not a clean tree. release-body still makes
 # every check itself afterwards, because time passes while the gates run, and
 # in release and release-candidate (REL_ONE_COMMIT) it writes nothing unless
 # main is still the recorded commit: every gate and the release parent use
 # one checked commit. release-alpha runs no gate and no preflight, and reads
 # no record.
 define release-preflight
+@$(release-lock-hold) validated_file="$$(git rev-parse --git-path quicraft-release-validated)" && rm -f "$$validated_file" || { echo "ERROR: could not clear the record of the checked main commit. Nothing has been written."; exit 1; }
 $(release-entry-checks)
 @$(release-lock-hold) st="$$(git status --porcelain)" || { echo 'ERROR: could not read the working tree state: git status failed. A state that cannot be read is not a clean tree, so the release gates do not run. Nothing has been written.'; exit 1; }; \
 test -z "$$st" || { echo 'ERROR: working tree not clean. The release gates run scripts of the commit being released, so they run only on a clean main that the release remote holds. Nothing has been written.'; exit 1; }
-@$(release-lock-hold) validated_file="$$(git rev-parse --git-path quicraft-release-validated)" && rm -f "$$validated_file" || { echo "ERROR: could not clear the record of the checked main commit. Nothing has been written."; exit 1; }; \
+@$(release-lock-hold) validated_file="$$(git rev-parse --git-path quicraft-release-validated)" || { echo "ERROR: could not locate the record of the checked main commit. Nothing has been written."; exit 1; }; \
 $(release-main-check); \
 printf '%s\n' "$$local_main" > "$$validated_file" || { echo "ERROR: could not record the checked main commit. Nothing has been written."; exit 1; }
 endef
@@ -2629,6 +2719,7 @@ release-alpha: export override REL_TARGET  := release-alpha
 release-alpha: export override REL_FORM    := vX.Y.Z-alpha
 release-alpha: export override REL_PATTERN := ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-alpha$$
 release-alpha: export override REL_ONE_COMMIT :=
+release-alpha: export override REL_UPGRADE_GATE :=
 release-alpha:
 	$(release-lock)
 	$(release-body)
@@ -2685,6 +2776,7 @@ release: export override REL_TARGET  := release
 release: export override REL_FORM    := vX.Y.Z
 release: export override REL_PATTERN := ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$$
 release: export override REL_ONE_COMMIT := 1
+release: export override REL_UPGRADE_GATE :=
 release:
 	$(release-lock)
 	$(release-preflight)
