@@ -16,6 +16,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -644,6 +645,52 @@ func TestBuildImageKeepsTheTokenOffTheCommandLine(t *testing.T) {
 	}
 	if got, _ := os.ReadFile(payload); len(got) != 0 {
 		t.Fatalf("a build without credentials carried a payload: %q", got)
+	}
+}
+
+// TestRunSystemRefusesAnotherSystemsSuite runs dragonboat through a stand-in
+// docker that prints a complete etcd suite. The run must be refused before it
+// is saved, or the etcd numbers would be filed as dragonboat's. The same
+// stand-in run as etcd must pass, which shows the refusal comes from the name.
+func TestRunSystemRefusesAnotherSystemsSuite(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skipf("no shell to stand in for docker: %v", err)
+	}
+	bin := t.TempDir()
+	suite := perfresult.NewBenchmarkSuite("etcd", "test")
+	rec := perfresult.NewLatencyRecorder(1)
+	rec.Record(time.Millisecond)
+	for _, scenario := range perfresult.RequiredScenarios("etcd") {
+		suite.AddResult(scenario, 1, time.Millisecond, rec)
+	}
+	out := filepath.Join(bin, "suite.out")
+	f, err := os.Create(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := perfresult.WriteSuiteTo(f, suite); err != nil {
+		t.Fatalf("write suite: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	fake := "#!/bin/sh\ncat '" + out + "'\n"
+	if err := os.WriteFile(filepath.Join(bin, "docker"), []byte(fake), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	cfg := runConfig{benchtime: "1x", timeout: "1s", noBuild: true, logDir: t.TempDir()}
+	_, err = runSystem(t.Context(), "dragonboat", cfg)
+	var mismatch *perfresult.SystemMismatchError
+	if !errors.As(err, &mismatch) {
+		t.Fatalf("runSystem(dragonboat) with an etcd suite = %v; want *perfresult.SystemMismatchError", err)
+	}
+	if mismatch.Want != "dragonboat" || mismatch.Got != "etcd" {
+		t.Fatalf("mismatch = %+v; want Want dragonboat, Got etcd", mismatch)
+	}
+	if _, err := runSystem(t.Context(), "etcd", cfg); err != nil {
+		t.Fatalf("runSystem(etcd) with an etcd suite: %v", err)
 	}
 }
 

@@ -64,6 +64,9 @@
 # side fails a changed fixture. The transport's WireVersion is the frame
 # header's version, not proto.WireVersion, which the golden above records.
 #
+# Every check runs before the gate fails, so one run names every difference: a
+# frame, type or version-pair failure does not hide a changed wire layout.
+#
 # check-wire-version.sh --list prints the transport fixtures, one per line.
 set -euo pipefail
 
@@ -341,6 +344,53 @@ check_previous() {
 	echo "check-wire-version: WireVersion $old -> $new with $proto_previous_id $prev"
 }
 
+# check_layout compares wire_layout.golden at HEAD with the tag's. It prints why
+# and fails when the layout changed without a WireVersion bump, or when the
+# golden is missing at HEAD; a tag without the golden has nothing to compare.
+check_layout() {
+	local old new old_v new_v
+	if [ ! -f "$golden" ]; then
+		echo "check-wire-version: $golden is missing at HEAD" >&2
+		return 1
+	fi
+	if ! old=$(git show "$tag:$golden" 2>/dev/null); then
+		echo "check-wire-version: $tag has no $golden; nothing to compare, skipping"
+		return 0
+	fi
+	new=$(cat "$golden")
+
+	if [ "$old" = "$new" ]; then
+		echo "check-wire-version: wire layout unchanged since $tag ($(line "$new" version))"
+		return 0
+	fi
+	if [ "$(line "$old" derivation)" = "" ] &&
+		[ "$(line "$old" sha256)" = "sha256 $migration_from" ] &&
+		[ "$(line "$new" derivation)" = "derivation encoded-fixtures" ] &&
+		[ "$(line "$new" sha256)" = "sha256 $migration_to" ] &&
+		[ "$(line "$old" version)" = "$(line "$new" version)" ] &&
+		git diff --quiet "$tag" HEAD -- pkg/proto/testdata/golden/; then
+		echo "check-wire-version: fingerprint derivation changed since $tag" \
+			"('$(line "$old" derivation)' -> '$(line "$new" derivation)'), pkg/proto/testdata/golden/" \
+			"unchanged ($(line "$new" version))"
+		return 0
+	fi
+	# The version lines are compared as integers: a lower version at HEAD is no
+	# bump, and neither is one that cannot be read.
+	old_v=$(line "$old" version)
+	new_v=$(line "$new" version)
+	old_v=${old_v#version }
+	new_v=${new_v#version }
+	if ! [[ $old_v =~ ^[0-9]+$ ]] || ! [[ $new_v =~ ^[0-9]+$ ]] || [ "$((10#$new_v))" -le "$((10#$old_v))" ]; then
+		echo "check-wire-version: the Raft wire layout changed since $tag but WireVersion did not go up." >&2
+		echo "  $tag: $(line "$old" version), $(line "$old" sha256)" >&2
+		echo "  HEAD: $(line "$new" version), $(line "$new" sha256)" >&2
+		echo "Bump WireVersion in pkg/proto/constants.go, set PreviousWireVersion to the old value," >&2
+		echo "and regenerate: go test ./pkg/proto/ -run TestWireLayoutGolden -update" >&2
+		return 1
+	fi
+	echo "check-wire-version: wire layout changed since $tag with a WireVersion bump ($(line "$old" version) -> $(line "$new" version))"
+}
+
 fixture_rc=0
 for f in "${transport_fixtures[@]}"; do
 	old_blob=$(blob "$tag" "$f")
@@ -399,46 +449,8 @@ fi
 if [ $previous_rc -ne 0 ]; then
 	echo "check-wire-version: the version pair is wrong or cannot be read: when proto.WireVersion is higher than at $tag, $proto_previous_id must be the value it replaced (scripts/check-wire-version.sh header)." >&2
 fi
-if [ $fixture_rc -ne 0 ] || [ $types_rc -ne 0 ] || [ $previous_rc -ne 0 ]; then
+layout_rc=0
+check_layout || layout_rc=1
+if [ $fixture_rc -ne 0 ] || [ $types_rc -ne 0 ] || [ $previous_rc -ne 0 ] || [ $layout_rc -ne 0 ]; then
 	exit 1
 fi
-if [ ! -f "$golden" ]; then
-	echo "check-wire-version: $golden is missing at HEAD" >&2
-	exit 1
-fi
-if ! old=$(git show "$tag:$golden" 2>/dev/null); then
-	echo "check-wire-version: $tag has no $golden; nothing to compare, skipping"
-	exit 0
-fi
-new=$(cat "$golden")
-
-if [ "$old" = "$new" ]; then
-	echo "check-wire-version: wire layout unchanged since $tag ($(line "$new" version))"
-	exit 0
-fi
-if [ "$(line "$old" derivation)" = "" ] &&
-	[ "$(line "$old" sha256)" = "sha256 $migration_from" ] &&
-	[ "$(line "$new" derivation)" = "derivation encoded-fixtures" ] &&
-	[ "$(line "$new" sha256)" = "sha256 $migration_to" ] &&
-	[ "$(line "$old" version)" = "$(line "$new" version)" ] &&
-	git diff --quiet "$tag" HEAD -- pkg/proto/testdata/golden/; then
-	echo "check-wire-version: fingerprint derivation changed since $tag" \
-		"('$(line "$old" derivation)' -> '$(line "$new" derivation)'), pkg/proto/testdata/golden/" \
-		"unchanged ($(line "$new" version))"
-	exit 0
-fi
-# The version lines are compared as integers: a lower version at HEAD is no
-# bump, and neither is one that cannot be read.
-old_v=$(line "$old" version)
-new_v=$(line "$new" version)
-old_v=${old_v#version }
-new_v=${new_v#version }
-if ! [[ $old_v =~ ^[0-9]+$ ]] || ! [[ $new_v =~ ^[0-9]+$ ]] || [ "$((10#$new_v))" -le "$((10#$old_v))" ]; then
-	echo "check-wire-version: the Raft wire layout changed since $tag but WireVersion did not go up." >&2
-	echo "  $tag: $(line "$old" version), $(line "$old" sha256)" >&2
-	echo "  HEAD: $(line "$new" version), $(line "$new" sha256)" >&2
-	echo "Bump WireVersion in pkg/proto/constants.go, set PreviousWireVersion to the old value," >&2
-	echo "and regenerate: go test ./pkg/proto/ -run TestWireLayoutGolden -update" >&2
-	exit 1
-fi
-echo "check-wire-version: wire layout changed since $tag with a WireVersion bump ($(line "$old" version) -> $(line "$new" version))"

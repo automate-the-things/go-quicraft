@@ -726,7 +726,8 @@ Directory fsyncs:
   the next level, and fsyncs the WAL root last; it reaches the filesystem root
   when nothing above the WAL root existed. A level is created only after the
   entry above it is durable, so an `Open` repeated after one that failed or was
-  killed part way makes every level durable.
+  killed part way makes every level durable, unless the parent of the deepest
+  existing level cannot be opened for lack of permission, which is tolerated.
 - When a lazy shard creates its directory, the WAL root is fsynced.
 - After each new segment is created, the shard directory is fsynced. If that
   fails, the segment is closed and the write fails.
@@ -893,7 +894,9 @@ carries generation 0, and recovery may truncate anywhere. Tests only.
    disk.**
 5. **An fsync failure is terminal for the DB**, and so is a rollback that cannot
    finish, and so is a failed fsync of the WAL root or of the shard directory
-   when a segment is created. After `poison`, every write
+   when a segment is created, and a failed flush of the shard directory after
+   a segment collection (`Compact`, the reclaim after `RemoveNodeData`, the
+   purge of retired replicas at open). After `poison`, every write
    returns `ErrDBPoisoned` until the process restarts into recovery.
 6. **Only `ErrNotExist` reads as absence.** Any other error from the `Stat` of a
    shard directory fails the open. Treating `EACCES`, `EIO` or `ENOTDIR` as
@@ -997,9 +1000,23 @@ undoes a batch before its commit point, so it never sees a note, and the open
 rebuilds every note whose segments survive.
 
 **Deletion durability.** After deleting, the shard directory is fsynced, or a
-metadata-lazy filesystem could resurrect a deleted segment after a crash. A
-failed directory fsync is logged at `WARN` and retried by the next compaction,
-which syncs the directory even when it deletes nothing.
+metadata-lazy filesystem could resurrect a deleted segment after a crash.
+`Compact` returns a directory-sync error (a `*DirSyncError`) and logs it at
+`WARN`; the two failures are handled differently:
+
+- A directory that cannot be opened was never flushed: the segments are
+  already unlinked, but the unlinks are not yet durable, and a crash can bring
+  them back. The error is reported, the epoch floor is not raised on them, and
+  the sync is tried again by the next compaction, which syncs the directory
+  even when it deletes nothing.
+- A flush that fails stops the store (`ErrDBPoisoned`, joined to the returned
+  error) until the process restarts into recovery. The kernel may have dropped
+  the dirty directory state with the failed flush, so a later flush that
+  succeeds would wrongly be taken as proof that the unlinks are durable. The
+  same holds for the reclaim after `RemoveNodeData`, which itself returns nil
+  (the node is already retired) so that the next write reports
+  `ErrDBPoisoned`, and for the purge of retired replicas at open, whose failed
+  flush fails the open.
 
 **The epoch floor is raised only on proven deletions.** After a successful
 collection and directory fsync, the shard recomputes its minimum live epoch from
@@ -1105,7 +1122,14 @@ Open(dir)
 `recover()` takes no locks: the shard is not reachable by any caller yet. After
 recovery, a shard that had segments gets a fresh active segment. If `Open` fails,
 each shard already opened unlinks the empty segment it created, so repeated
-failed opens during diagnosis do not pile up files.
+failed opens during diagnosis do not pile up files. The exception is a shard
+whose segment collection unlinked segments without a directory flush proving
+the unlinks: it keeps its new segment, whose number is the only record that
+the numbers below it were used. A crash can bring an unlinked segment back,
+and the next open must still write above it. An open that does not return,
+because the metrics collector or a file system call panicked or ended its
+goroutine, closes its shards and releases the directory lock the same way; the
+samples the open queued reach the collector only after it has finished.
 
 ### Scanning a segment
 
@@ -1236,7 +1260,7 @@ These surface from `Open`. Three fail a running DB instead:
 
 | Error | Raised when | Recovery |
 |---|---|---|
-| `ErrDBPoisoned` | an `fdatasync` (a batch, a standalone write or the closing sync of a rotated segment), the directory fsync of the WAL root or of the shard directory when a segment is created, the directory fsync after publishing a retirement, or the rollback of a failed write failed | restart the process into recovery; there is no in-process reset |
+| `ErrDBPoisoned` | an `fdatasync` (a batch, a standalone write or the closing sync of a rotated segment), the directory fsync of the WAL root or of the shard directory when a segment is created, the directory fsync after publishing a retirement, the flush of the shard directory after a segment collection (`Compact`, the reclaim after `RemoveNodeData`, the purge of retired replicas at open, which fails the open), or the rollback of a failed write failed | restart the process into recovery; there is no in-process reset |
 | `ErrBarrierContextBindingChanged` | a shard latched "cannot bind" and the barrier now reports it can | the barrier was resealed under another strategy; restart the node |
 | `ErrLandingSegmentOverflow` | a sealed record no longer fits the segment its AAD names | unreachable with the software barrier; give a delegated encryptor more segment headroom |
 
@@ -1385,7 +1409,7 @@ Logging uses `log/slog` with the caller's handler:
 | ERROR | a gap on the read path | a hole in the stored log; the read fails |
 | WARN | `replay merged a hard state that went back; writing the merged state` | the log held a hard state older than one before it |
 | WARN | compaction floor re-derived at recovery | a compaction marker was lost |
-| WARN | directory sync failed after garbage collection | deletions not yet durable; the epoch floor was not raised |
+| WARN | directory sync failed after garbage collection | deletions not yet durable; the epoch floor was not raised; with `flush_failed=true` the store has stopped |
 | WARN | a barrier that cannot bind context | records are encrypted without positional binding |
 | ERROR | `OPERATOR-AUTHORIZED WAL REPAIR` | `Repair` is about to discard records above the clean prefix |
 | WARN | `WAL repair complete` | the node has lost its most recent records and must catch up from peers |
