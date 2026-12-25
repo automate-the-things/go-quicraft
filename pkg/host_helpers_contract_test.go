@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"testing/iotest"
 	"time"
@@ -156,12 +157,15 @@ func TestPendingDeadlineWithin(t *testing.T) {
 }
 
 // TestCheckHostIdentity_UnreadableFileRefused: an identity that exists and
-// cannot be read is refused, and is not replaced by a new one.
+// cannot be read is refused with the read error, and is not replaced by a new
+// one. The identity path is a symlink to itself: every user, root included,
+// fails to read it, while a rename over it would succeed, so a wrong overwrite
+// is not hidden behind an error of its own.
 func TestCheckHostIdentity_UnreadableFileRefused(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, hostIdentityFileName)
-	if err := os.Mkdir(path, 0o750); err != nil {
-		t.Fatalf("make a directory at the identity path: %v", err)
+	if err := os.Symlink(hostIdentityFileName, path); err != nil {
+		t.Fatalf("make the identity path a symlink to itself: %v", err)
 	}
 
 	err := checkHostIdentity(slog.New(slog.DiscardHandler), dir,
@@ -173,12 +177,15 @@ func TestCheckHostIdentity_UnreadableFileRefused(t *testing.T) {
 	if initErr.Field != "host_identity" {
 		t.Errorf("Field = %q, want %q", initErr.Field, "host_identity")
 	}
+	if !errors.Is(err, syscall.ELOOP) {
+		t.Errorf("error = %v, want the read error %v", err, syscall.ELOOP)
+	}
 	info, err := os.Lstat(path)
 	if err != nil {
 		t.Fatalf("identity path after the refusal: %v", err)
 	}
-	if !info.IsDir() {
-		t.Errorf("identity path has mode %v after the refusal, want the directory that was there", info.Mode())
+	if info.Mode()&os.ModeSymlink == 0 {
+		t.Errorf("identity path has mode %v after the refusal, want the symlink that was there", info.Mode())
 	}
 }
 

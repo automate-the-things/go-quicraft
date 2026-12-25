@@ -92,6 +92,12 @@ func TestMaybeProposeWireSwitch_RateLimited(t *testing.T) {
 // TestWireSwitch_MembershipChangeBetweenCheckAndApplyIsRefused: a member that
 // joins after the leader checked what the members advertise is never switched
 // to a version it has not advertised.
+//
+// Here the host refuses the switch in requestConfigChange, before it is handed
+// to the shard. The membership that was checked is the initial one, whose
+// ConfigChangeID is 0, which the comparison with the host's own config-change
+// index lets pass; the validation against the current membership that follows
+// refuses it. The test holds the whole property, not each later check.
 func TestWireSwitch_MembershipChangeBetweenCheckAndApplyIsRefused(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -126,8 +132,8 @@ func TestWireSwitch_MembershipChangeBetweenCheckAndApplyIsRefused(t *testing.T) 
 	}
 
 	// The retry ends once the shard has a second member, which is after the
-	// switch was handed to the shard. A later change that has applied then
-	// proves the shard has decided the switch.
+	// attempt at the switch has returned. Had the switch reached the shard, a
+	// later change that has applied would prove the shard has decided it.
 	waitWireSwitchRetryEnd(t, h)
 	if err := h.SyncRequestAddObserver(ctx, 1, 11, "127.0.0.1:6011", 0); err != nil {
 		t.Errorf("a config change after the switch was proposed: %v", err)

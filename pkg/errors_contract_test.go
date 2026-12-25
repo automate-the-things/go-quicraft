@@ -51,18 +51,10 @@ var sentinelOwners = map[string]bool{
 // package declares, not a hand-kept subset, to the message and distinctness
 // rules: a message that starts with the name of the package it comes from, and
 // no match between two sentinels other than the pairs knownHierarchy lists.
+// That sentinelTable has a row for every declared sentinel is held by
+// TestTemporary_ClassifiesEverySentinel.
 func TestSentinelErrors_CoversEveryDeclaredSentinel(t *testing.T) {
 	table := sentinelTable()
-	listed := make(map[string]bool, len(table))
-	for _, s := range table {
-		listed[s.name] = true
-	}
-	for name, file := range declaredSentinels(t) {
-		if !listed[name] {
-			t.Errorf("%s, declared in %s, is not in sentinelTable", name, file)
-		}
-	}
-
 	for _, a := range table {
 		if owner, _, ok := strings.Cut(a.err.Error(), ": "); !ok || !sentinelOwners[owner] {
 			t.Errorf("%s message %q does not start with the name of its package", a.name, a.err.Error())
