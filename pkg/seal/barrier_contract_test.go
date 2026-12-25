@@ -74,60 +74,83 @@ func (p *contractNthAEADProvider) NewAEAD(alg SymmetricAlgorithm, key []byte) (c
 
 // TestUnsealFailureAfterClaimLeavesSealedAndRetryable pins the failure between
 // the durable load-generation claim and the commit: the barrier stays sealed,
-// and its own claim does not count as another loader on the retry.
+// can be retried, and has adopted the claim it persisted.
+//
+// "reload before the retry" proves that the barrier holds the claimed
+// generation: reading its own blob back does not count as another loader.
+// "retry without a reload" proves that the barrier holds the claimed blob: the
+// retry claims the generation after it, and does not hand the same one out twice.
 func TestUnsealFailureAfterClaimLeavesSealedAndRetryable(t *testing.T) {
 	ctx := context.Background()
-	provider := &contractNthAEADProvider{}
-	var persistedGeneration atomic.Uint64
-	cfg := DefaultBarrierConfig(1)
-	cfg.AEADProvider = provider
-	cfg.StatePersister = func(k *SealedRootKey) error {
-		persistedGeneration.Store(k.LoadGeneration)
-		return nil
-	}
-	b := MustNewBarrier(cfg)
-	s := testStrategy(t)
-	defer func() { _ = s.Close() }()
-	if err := b.Initialize(ctx, s, Credentials{}); err != nil {
-		t.Fatalf("Initialize: %v", err)
-	}
-	plaintext := []byte("sealed under the first epoch")
-	first, err := b.Encrypt(nil, plaintext)
-	if err != nil {
-		t.Fatalf("Encrypt: %v", err)
-	}
-	if _, err := b.Rotate(ctx); err != nil {
-		t.Fatalf("Rotate: %v", err)
-	}
-	if err := b.Seal(); err != nil {
-		t.Fatalf("Seal: %v", err)
-	}
+	for _, tc := range []struct {
+		name   string
+		reload bool
+	}{
+		{"reload before the retry", true},
+		{"retry without a reload", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			provider := &contractNthAEADProvider{}
+			var persisted atomic.Pointer[SealedRootKey]
+			cfg := DefaultBarrierConfig(1)
+			cfg.AEADProvider = provider
+			cfg.StatePersister = func(k *SealedRootKey) error {
+				persisted.Store(k)
+				return nil
+			}
+			b := MustNewBarrier(cfg)
+			s := testStrategy(t)
+			defer func() { _ = s.Close() }()
+			if err := b.Initialize(ctx, s, Credentials{}); err != nil {
+				t.Fatalf("Initialize: %v", err)
+			}
+			plaintext := []byte("sealed under the first epoch")
+			first, err := b.Encrypt(nil, plaintext)
+			if err != nil {
+				t.Fatalf("Encrypt: %v", err)
+			}
+			if _, err := b.Rotate(ctx); err != nil {
+				t.Fatalf("Rotate: %v", err)
+			}
+			if err := b.Seal(); err != nil {
+				t.Fatalf("Seal: %v", err)
+			}
 
-	before := persistedGeneration.Load()
-	provider.countdown.Store(2)
-	if err := b.Unseal(ctx, s, Credentials{}); !errors.Is(err, errContractAEADRefused) {
-		t.Fatalf("Unseal with a failing second epoch = %v, want %v", err, errContractAEADRefused)
-	}
-	if got := persistedGeneration.Load(); got != before+1 {
-		t.Fatalf("persisted load generation = %d, want %d: the failure must come after the claim", got, before+1)
-	}
-	if !b.IsSealed() {
-		t.Fatal("a failed Unseal left the barrier unsealed")
-	}
-	if _, err := b.Encrypt(nil, plaintext); !errors.Is(err, ErrBarrierSealed) {
-		t.Fatalf("Encrypt after a failed Unseal = %v, want ErrBarrierSealed", err)
-	}
+			before := persisted.Load().LoadGeneration
+			provider.countdown.Store(2)
+			if err := b.Unseal(ctx, s, Credentials{}); !errors.Is(err, errContractAEADRefused) {
+				t.Fatalf("Unseal with a failing second epoch = %v, want %v", err, errContractAEADRefused)
+			}
+			if got := persisted.Load().LoadGeneration; got != before+1 {
+				t.Fatalf("persisted load generation = %d, want %d: the failure must come after the claim", got, before+1)
+			}
+			if !b.IsSealed() {
+				t.Fatal("a failed Unseal left the barrier unsealed")
+			}
+			if _, err := b.Encrypt(nil, plaintext); !errors.Is(err, ErrBarrierSealed) {
+				t.Fatalf("Encrypt after a failed Unseal = %v, want ErrBarrierSealed", err)
+			}
 
-	if err := b.Unseal(ctx, s, Credentials{}); err != nil {
-		t.Fatalf("Unseal retry: %v", err)
+			if tc.reload {
+				if err := b.SetSealedRootKey(persisted.Load()); err != nil {
+					t.Fatalf("SetSealedRootKey with the barrier's own claim = %v, want nil", err)
+				}
+				if b.IsSuperseded() {
+					t.Fatal("the barrier is superseded by its own earlier claim")
+				}
+			}
+			if err := b.Unseal(ctx, s, Credentials{}); err != nil {
+				t.Fatalf("Unseal retry: %v", err)
+			}
+			if got := persisted.Load().LoadGeneration; got != before+2 {
+				t.Fatalf("persisted load generation after the retry = %d, want %d", got, before+2)
+			}
+			if _, err := b.Encrypt(nil, plaintext); err != nil {
+				t.Fatalf("Encrypt after the retry: %v", err)
+			}
+			mustDecrypt(t, b, first, plaintext)
+		})
 	}
-	if b.IsSuperseded() {
-		t.Fatal("the barrier is superseded by its own earlier claim")
-	}
-	if _, err := b.Encrypt(nil, plaintext); err != nil {
-		t.Fatalf("Encrypt after the retry: %v", err)
-	}
-	mustDecrypt(t, b, first, plaintext)
 }
 
 // TestDecryptForEpochContextWrongEpochDelegated pins that a delegated frame is
