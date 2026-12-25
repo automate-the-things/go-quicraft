@@ -1,7 +1,7 @@
 # QUIC Transport — Usage
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg/internal/transport` and its
-> configuration surface · Last verified: 2026-12-23
+> configuration surface · Last verified: 2026-12-25
 > Conflicts with this document are defects. Fix them here first.
 
 You deal with the transport in four ways: giving it certificates, giving every
@@ -534,7 +534,9 @@ deadline. A frame can hold up to 16 MiB, and with the default
 `MaxApplyEntrySize` (about 16 MB) a single Replicate message can fill it. That
 needs about 8 MB/s (64 Mbit/s) to the peer for incompressible entries. On a
 slower link lower `MaxApplyEntrySize` to about the link's rate × 2 s, with
-margin. This bounds each message, not each frame: several messages queued for
+margin. The first entry of a message is always sent whole, even when it is larger
+than `MaxApplyEntrySize`, so keep single proposals under that size too. The
+setting bounds each message, not each frame: several messages queued for
 one peer at once can still be packed into one frame of up to 16 MiB.
 
 **A recovering follower saturates the link.** That is what
