@@ -88,8 +88,21 @@ func (p *wireWrittenPair) awaitMessages(t *testing.T, n int) []proto.MessageBatc
 	}
 }
 
-// awaitSnapshot checks that exactly the chunks' data arrives as one snapshot.
-func (p *wireWrittenPair) awaitSnapshot(t *testing.T, want []proto.SnapshotChunk) {
+// refusal describes a version refusal the receiver has reported and no wait
+// has taken yet.
+func (p *wireWrittenPair) refusal() string {
+	select {
+	case err := <-p.refused:
+		return fmt.Sprintf("the receiver refused a version: %v", err)
+	default:
+		return "the receiver reported no refused version"
+	}
+}
+
+// awaitSnapshot checks that exactly the chunks' data arrives as one snapshot,
+// each chunk of version binVer. A chunk refused for its version is not
+// reported by the receiver: the wait ends at its deadline.
+func (p *wireWrittenPair) awaitSnapshot(t *testing.T, want []proto.SnapshotChunk, binVer uint64) {
 	t.Helper()
 	timer := time.NewTimer(wireWrittenDeadline)
 	defer timer.Stop()
@@ -98,15 +111,21 @@ func (p *wireWrittenPair) awaitSnapshot(t *testing.T, want []proto.SnapshotChunk
 	case err := <-p.refused:
 		t.Fatalf("the receiver refused the snapshot's version: %v", err)
 	case <-timer.C:
-		t.Fatalf("the snapshot did not arrive within %v", wireWrittenDeadline)
+		t.Fatalf("the snapshot did not arrive within %v; %s", wireWrittenDeadline, p.refusal())
 	}
 	snaps := p.h.getSnapshots()
-	if len(snaps) != 1 || len(snaps[0]) != len(want) {
-		t.Fatalf("received %d snapshots, the first of %d chunks; want 1 of %d", len(snaps), len(snaps[0]), len(want))
+	if len(snaps) != 1 {
+		t.Fatalf("received %d snapshots, want 1; %s", len(snaps), p.refusal())
+	}
+	if len(snaps[0]) != len(want) {
+		t.Fatalf("the snapshot arrived with %d chunks, want %d", len(snaps[0]), len(want))
 	}
 	for i := range want {
 		if !bytes.Equal(snaps[0][i].Data, want[i].Data) {
 			t.Fatalf("chunk %d arrived as %q, want %q", i, snaps[0][i].Data, want[i].Data)
+		}
+		if got := snaps[0][i].BinVer; got != binVer {
+			t.Errorf("chunk %d arrived with BinVer %d, want %d", i, got, binVer)
 		}
 	}
 }
@@ -120,6 +139,15 @@ func wireWrittenMsg(msgType, shardID uint64) proto.Message {
 	return m
 }
 
+// currentOnlyWindow accepts the current versions of the next build and no
+// others, so nothing written at the previous version arrives.
+func currentOnlyWindow() WireWindow {
+	w := nextBuildWindow()
+	w.Proto.Previous = w.Proto.Current
+	w.FramePrevious = w.FrameCurrent
+	return w
+}
+
 // wireWrittenChunks is a snapshot of shard 1 for replica 2 in n chunks.
 func wireWrittenChunks(n int) []proto.SnapshotChunk {
 	chunks := make([]proto.SnapshotChunk, n)
@@ -127,7 +155,7 @@ func wireWrittenChunks(n int) []proto.SnapshotChunk {
 		chunks[i] = proto.SnapshotChunk{
 			ShardID:    1,
 			ReplicaID:  2,
-			From:       1,
+			From:       3, // not the shard ID, which the version lookup must get
 			Index:      100,
 			Term:       1,
 			ChunkID:    uint64(i),
@@ -165,49 +193,101 @@ func TestWireVersionWritten_FollowsTheCommittedVersion(t *testing.T) {
 	previous, current := nextBuildWindow().Proto.Previous, nextBuildWindow().Proto.Current
 
 	t.Run("not_switched", func(t *testing.T) {
-		p := newWireWrittenPair(t, WireWindow{}, func(uint64) uint64 { return previous })
+		// Every ID but shard 1 has switched, so a send that looks up another
+		// ID, such as the replica's, is refused.
+		p := newWireWrittenPair(t, WireWindow{}, func(shardID uint64) uint64 {
+			if shardID == 1 {
+				return previous
+			}
+			return current
+		})
 		p.wantReplicateAndHeartbeat(t, previous)
 		chunks := wireWrittenChunks(1)
 		if err := p.sender.SendSnapshot(chunks); err != nil {
 			t.Fatalf("SendSnapshot: %v", err)
 		}
-		p.awaitSnapshot(t, chunks)
+		p.awaitSnapshot(t, chunks, previous)
 	})
 
 	t.Run("mixed_batch", func(t *testing.T) {
+		orders := []struct {
+			name   string
+			shards [2]uint64 // in queue order; shard 1 has switched
+		}{
+			{"switched_first", [2]uint64{1, 2}},
+			{"unswitched_first", [2]uint64{2, 1}},
+		}
 		for _, msgType := range []uint64{proto.Heartbeat, proto.Replicate} {
-			t.Run(proto.MessageTypeName(msgType), func(t *testing.T) {
-				p := newWireWrittenPair(t, WireWindow{}, func(shardID uint64) uint64 {
-					if shardID == 1 {
-						return current
+			for _, order := range orders {
+				t.Run(proto.MessageTypeName(msgType)+"/"+order.name, func(t *testing.T) {
+					p := newWireWrittenPair(t, WireWindow{}, func(shardID uint64) uint64 {
+						if shardID == 1 {
+							return current
+						}
+						return previous
+					})
+					// Both messages wait before the worker starts, so it
+					// takes them as one batch.
+					sq := installIdleQueue(t, p.sender, p.target)
+					for _, shardID := range order.shards {
+						if _, queued := p.sender.enqueue(p.target, wireWrittenMsg(msgType, shardID), false); !queued {
+							t.Fatalf("the message of shard %d was not queued", shardID)
+						}
 					}
-					return previous
-				})
-				// Both messages wait before the worker starts, so it takes
-				// them as one batch.
-				sq := installIdleQueue(t, p.sender, p.target)
-				for shardID := uint64(1); shardID <= 2; shardID++ {
-					if _, queued := p.sender.enqueue(p.target, wireWrittenMsg(msgType, shardID), false); !queued {
-						t.Fatalf("the message of shard %d was not queued", shardID)
-					}
-				}
-				go p.sender.drainSendQueue(p.target, sq)
+					go p.sender.drainSendQueue(p.target, sq)
 
-				batches := p.awaitMessages(t, 2)
-				if len(batches) != 1 || len(batches[0].Requests) != 2 ||
-					batches[0].Requests[0].ShardID != 1 || batches[0].Requests[1].ShardID != 2 {
-					t.Fatalf("arrived as %+v, want one batch with shard 1 and then shard 2", batches)
-				}
-				if got := batches[0].BinVer; got != previous {
-					t.Fatalf("the mixed batch arrived with BinVer %d, want %d", got, previous)
-				}
-			})
+					batches := p.awaitMessages(t, 2)
+					if len(batches) != 1 || len(batches[0].Requests) != 2 ||
+						batches[0].Requests[0].ShardID != order.shards[0] || batches[0].Requests[1].ShardID != order.shards[1] {
+						t.Fatalf("arrived as %+v, want one batch with shard %d and then shard %d",
+							batches, order.shards[0], order.shards[1])
+					}
+					if got := batches[0].BinVer; got != previous {
+						t.Fatalf("the mixed batch arrived with BinVer %d, want %d", got, previous)
+					}
+				})
+			}
 		}
 	})
 
 	t.Run("switched", func(t *testing.T) {
-		p := newWireWrittenPair(t, nextBuildWindow(), func(uint64) uint64 { return current })
-		p.wantReplicateAndHeartbeat(t, current)
+		// Only shard 1 has switched, so a send that looks up another ID, such
+		// as the replica's, is refused.
+		switched := func(shardID uint64) uint64 {
+			if shardID == 1 {
+				return current
+			}
+			return previous
+		}
+		t.Run("messages", func(t *testing.T) {
+			p := newWireWrittenPair(t, currentOnlyWindow(), switched)
+			p.wantReplicateAndHeartbeat(t, current)
+		})
+		t.Run("SendSnapshot", func(t *testing.T) {
+			p := newWireWrittenPair(t, currentOnlyWindow(), switched)
+			chunks := wireWrittenChunks(2)
+			if err := p.sender.SendSnapshot(chunks); err != nil {
+				t.Fatalf("SendSnapshot: %v; %s", err, p.refusal())
+			}
+			p.awaitSnapshot(t, chunks, current)
+		})
+		t.Run("SendSnapshotStreaming", func(t *testing.T) {
+			p := newWireWrittenPair(t, currentOnlyWindow(), switched)
+			chunks := wireWrittenChunks(2)
+			meta := SnapshotHeader{ShardID: 1, ReplicaID: 2, From: 3, Index: 100, Term: 1, ChunkCount: 2}
+			err := p.sender.SendSnapshotStreaming(meta, func(emit func(proto.SnapshotChunk) error) error {
+				for i := range chunks {
+					if err := emit(chunks[i]); err != nil {
+						return err
+					}
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("SendSnapshotStreaming: %v; %s", err, p.refusal())
+			}
+			p.awaitSnapshot(t, chunks, current)
+		})
 	})
 }
 
@@ -222,7 +302,7 @@ func TestWireVersionWritten_SnapshotKeepsOneVersion(t *testing.T) {
 		committed.Store(previous)
 		p := newWireWrittenPair(t, WireWindow{}, func(uint64) uint64 { return committed.Load() })
 		chunks := wireWrittenChunks(3)
-		meta := SnapshotHeader{ShardID: 1, ReplicaID: 2, From: 1, Index: 100, Term: 1, ChunkCount: 3}
+		meta := SnapshotHeader{ShardID: 1, ReplicaID: 2, From: 3, Index: 100, Term: 1, ChunkCount: 3}
 		err := p.sender.SendSnapshotStreaming(meta, func(emit func(proto.SnapshotChunk) error) error {
 			for i := range chunks {
 				if err := emit(chunks[i]); err != nil {
@@ -237,7 +317,7 @@ func TestWireVersionWritten_SnapshotKeepsOneVersion(t *testing.T) {
 		if err != nil {
 			t.Fatalf("SendSnapshotStreaming: %v", err)
 		}
-		p.awaitSnapshot(t, chunks)
+		p.awaitSnapshot(t, chunks, previous)
 		if got := committed.Load(); got != current {
 			t.Fatalf("the committed version is %d after the send, want %d: no switch happened in the stream", got, current)
 		}
@@ -256,7 +336,7 @@ func TestWireVersionWritten_SnapshotKeepsOneVersion(t *testing.T) {
 		if err := p.sender.SendSnapshot(chunks); err != nil {
 			t.Fatalf("SendSnapshot: %v", err)
 		}
-		p.awaitSnapshot(t, chunks)
+		p.awaitSnapshot(t, chunks, previous)
 		if got := committed.Load(); got != current {
 			t.Fatalf("the committed version is %d after the send, want %d: no switch happened in the stream", got, current)
 		}

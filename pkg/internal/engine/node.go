@@ -112,8 +112,8 @@ const defaultReadIndexQueueSize = 4096
 // pipeline and the commitPending atomic flag. At any point in time,
 // exactly one worker tier owns the node's mutable state.
 //
-// The inboxC channel is the exception: it is written by the transport
-// (any goroutine) and read by the step worker. The buffered channel
+// The inboxQ queue is the exception: it is written by the transport
+// (any goroutine) and drained by the step worker. The queue's own locking
 // provides the synchronization boundary.
 //
 // The commitPending and lastApplied fields are cache-line padded to
@@ -724,6 +724,14 @@ func (n *Node) IsFailed() bool {
 	return n.failed.Load()
 }
 
+// IsSealHeld reports whether the commit worker holds this shard on a log
+// write the sealed barrier refused. A held shard is frozen until the write is
+// retried after the unseal: it steps, ticks and campaigns nothing, so it leads
+// nothing and follows no leader while held.
+func (n *Node) IsSealHeld() bool {
+	return n.sealHeld.Load()
+}
+
 // failShard is the one latch-and-report path for a shard failure, in this
 // order:
 //
@@ -775,7 +783,7 @@ func failShard(node *Node, cb Callback, err error, failBatch func()) bool {
 					slog.Error("shard failure report panicked while a failed batch was panicking",
 						"shard", shardID,
 						"replica", replicaID,
-						"panic", p,
+						"panic", fmt.Sprint(p),
 					)
 				})
 				return

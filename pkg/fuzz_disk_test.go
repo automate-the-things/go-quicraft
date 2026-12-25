@@ -32,8 +32,16 @@ import (
 // The targets in this file feed arbitrary bytes to the production decoders of
 // the files the host reads at start and at import: the host identity file and
 // the exported snapshot artifact's header and trailer. Each is seeded from the
-// committed golden fixture of the current format, the same bytes cut one
-// short, and one oversize or bad-checksum variant.
+// committed golden fixture of the current format, an empty input, and these
+// malformed variants of the fixture:
+//   - FuzzParseHostIdentity: one byte short, one byte too long, and a wrong
+//     checksum.
+//   - FuzzReadSnapshotArtifactHeader: one byte short of the fixed header, index
+//     zero, an unknown compression, a wrong magic, the version after the
+//     current one, and a fixed header alone that declares a membership one byte
+//     over the limit or exactly at it.
+//   - FuzzParseSnapshotArtifactTrailer: one byte short, one byte too long, and
+//     a wrong magic.
 
 // diskAllocSlack covers the error values and the header struct a decode
 // allocates whatever its input.
@@ -81,8 +89,11 @@ func FuzzParseHostIdentity(f *testing.F) {
 
 // FuzzReadSnapshotArtifactHeader feeds arbitrary bytes to
 // readSnapshotArtifactHeader. A refusal is a *SnapshotArtifactError with a
-// zero header and no raw bytes. An accepted header has a non-zero index and a
-// compression this binary reads, and its raw bytes are the input's prefix.
+// zero header and no raw bytes. An accepted input starts with the artifact
+// magic and a version this binary reads. Its header holds the index, term,
+// on-disk index and compression at their offsets in the input, with a non-zero
+// index and a compression this binary reads, and its raw bytes are the input's
+// prefix, as long as the fixed header plus the membership length it declares.
 // The decode allocates at most proto.MaxDecodeMemoryFactor bytes per input
 // byte, plus the membership buffer the header declares when that is within
 // maxSnapshotArtifactMembLen (the buffer is sized before it is read), plus a

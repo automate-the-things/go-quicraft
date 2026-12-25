@@ -25,6 +25,7 @@ import (
 
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
+	"github.com/jeremyhahn/go-quicraft/pkg/logdb/memdb"
 )
 
 // TestStartShard_SeedsSessionPolicyIntoMembership pins that the shard's session
@@ -159,6 +160,37 @@ func TestStartShard_RefusesConfigThatDisagreesWithSessionPolicy(t *testing.T) {
 	if !errors.As(err, &sessErr) || sessErr.Op != "register" {
 		t.Fatalf("NewSession #4 error = %v, want a *SessionError from register; "+
 			"the shard committed MaxTotalSessions=3", err)
+	}
+}
+
+// TestStartShard_SessionPolicyRefusalDoesNotWaitForTheLogger: the refusal is
+// also logged, and the logger is user code. StartShard returns the refusal
+// whether the handler panics on that line or does not return from it.
+func TestStartShard_SessionPolicyRefusalDoesNotWaitForTheLogger(t *testing.T) {
+	members := map[uint64]string{1: "127.0.0.1:5000"}
+	for _, fault := range startLogFaults {
+		t.Run(fault.name, func(t *testing.T) {
+			handler := newStartLogHandler(t, "rsm: refusing the shard: this node's session settings "+
+				"disagree with the shard's committed session policy", fault.blocks)
+			h := startLogHost(t, memdb.New(), handler)
+
+			scfg := testShardConfig(1, 1)
+			if err := h.StartShard(members, false, testCreateFunc, scfg); err != nil {
+				t.Fatalf("StartShard: %v", err)
+			}
+			waitForLeader(t, h, 1)
+			if err := h.StopShard(1); err != nil {
+				t.Fatalf("StopShard: %v", err)
+			}
+
+			scfg.MaxTotalSessions++
+			if err := handler.call(t, func() error {
+				return h.StartShard(members, false, testCreateFunc, scfg)
+			}); !errors.Is(err, ErrSessionPolicyMismatch) {
+				t.Fatalf("StartShard with a disagreeing MaxTotalSessions = %v, want ErrSessionPolicyMismatch", err)
+			}
+			handler.awaitSeen(t)
+		})
 	}
 }
 

@@ -155,8 +155,10 @@ type TransportConfig struct {
 	// above it.
 	MaxStreamPoolSize int
 
-	// MaxSnapshotReceiveRate is the maximum inbound snapshot bandwidth in
+	// MaxSnapshotReceiveRate is the target inbound snapshot bandwidth in
 	// bytes per second for each snapshot transfer, not for each connection.
+	// The receiver waits after each chunk to hold it, at most 5 seconds per
+	// chunk, so a transfer of large chunks can run faster than a low rate.
 	// Transfers are limited one by one, so the total inbound rate can reach
 	// this value times MaxConcurrentSnapshotReceives. Default: 256 MB/s.
 	MaxSnapshotReceiveRate int64

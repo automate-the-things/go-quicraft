@@ -477,7 +477,8 @@ func TestNextWire_DowngradeBeforeTheSwitch(t *testing.T) {
 	// 1's records of the others are checked, so a window counts only when
 	// replica 1 led for all of it; any other window is repeated.
 	step := "replica 2 went back and replicas 1 and 3 run the next build"
-	c.upgradedWindows(step, 0, func(l int) bool { return l == 0 }, func(w int) {
+	running := []uint64{next, proto.WireVersion, next}
+	c.upgradedWindows(step, 0, running, func(l int) bool { return l == 0 }, func(w int) {
 		for replica, want := range map[uint64]uint64{2: proto.WireVersion, 3: next} {
 			if v, ok := c.peerWire(0, replica); !ok || v != want {
 				t.Fatalf("%s, window %d: replica 1 records replica %d at %d (recorded %v), want %d",
@@ -589,8 +590,8 @@ func (c *nextWireCluster) rollingUpgrade() {
 }
 
 // nextWireMaxWindows bounds how many observation windows one mixed step of
-// rollingUpgrade runs before it gives up on an upgraded replica leading for
-// a whole one.
+// rollingUpgrade runs before it gives up on an upgraded replica leading and
+// checking the switch in one.
 const nextWireMaxWindows = 5
 
 // leaderReport is what one replica's Raft peer says: the replica ID of the
@@ -662,15 +663,24 @@ func (c *nextWireCluster) leaderTerm() (int, uint64) {
 // replicas 0..i run the next build. A window counts only when one upgraded
 // replica led for all of it, the same leader in the same term at its start
 // and its end: only an upgraded leader can propose the switch, so only then
-// does the window exercise the guard that refuses it early. An election on
-// a slow machine can move leadership to an old replica; the window is then
-// repeated, with leadership moved back, up to nextWireMaxWindows times.
+// does the window exercise the guard that refuses it early. That leader must
+// also have evaluated the switch during the window (upgradedWindows). An
+// election on a slow machine can move leadership to an old replica; the
+// window is then repeated, with leadership moved back, up to
+// nextWireMaxWindows times.
 // After every window, one that held or not, no replica may have committed a
 // WireVersion other than previous.
 func (c *nextWireCluster) mixedWindows(i int, previous uint64) {
 	c.t.Helper()
 	step := fmt.Sprintf("after upgrading %d of 3", i+1)
-	c.upgradedWindows(step, i, func(l int) bool { return l <= i }, func(w int) {
+	running := make([]uint64, len(c.nodes))
+	for j := range running {
+		running[j] = previous
+		if j <= i {
+			running[j] = nextBuildWire().Proto.Current
+		}
+	}
+	c.upgradedWindows(step, i, running, func(l int) bool { return l <= i }, func(w int) {
 		for j, n := range c.nodes {
 			if v := n.host.engine.GetNode(nextWireShard).Peer().WireVersion(); v != previous {
 				c.t.Fatalf("%s, replica %d committed WireVersion %d, want %d (window %d)",
@@ -680,13 +690,53 @@ func (c *nextWireCluster) mixedWindows(i int, previous uint64) {
 	})
 }
 
-// upgradedWindows runs observation windows until one counts: one in which a
-// replica that upgraded accepts led for all of it, the same leader in the
-// same term at its start and its end, read by leaderTerm. A window that did
-// not hold is logged and repeated, with leadership moved back to replica
-// lead, up to nextWireMaxWindows times. check runs after every window, one
-// that held or not.
-func (c *nextWireCluster) upgradedWindows(step string, lead int, upgraded func(int) bool, check func(w int)) {
+// switchCheckedAt is when replica i last evaluated the wire switch, its
+// nodeState's wireSwitchAt, or 0 when it has no node. A replica stores it
+// only after it found that it leads and that the shard has not switched,
+// right before it compares the members' recorded versions.
+func (c *nextWireCluster) switchCheckedAt(i int) int64 {
+	ns, err := c.nodes[i].host.getNode(nextWireShard)
+	if err != nil {
+		return 0
+	}
+	return ns.wireSwitchAt.Load()
+}
+
+// wrongPeerWire names every other replica that replica i's host has not
+// recorded at the version running holds for it, replica j+1 at index j.
+func (c *nextWireCluster) wrongPeerWire(i int, running []uint64) []string {
+	var wrong []string
+	for j, want := range running {
+		if j == i {
+			continue
+		}
+		if v, ok := c.peerWire(i, uint64(j+1)); !ok {
+			wrong = append(wrong, fmt.Sprintf("no version of replica %d recorded, want %d", j+1, want))
+		} else if v != want {
+			wrong = append(wrong, fmt.Sprintf("replica %d recorded at version %d, want %d", j+1, v, want))
+		}
+	}
+	return wrong
+}
+
+// upgradedWindows runs observation windows until one counts. In a window
+// that counts:
+//   - a replica that upgraded accepts led for all of it, the same leader in
+//     the same term at its start and its end, read by leaderTerm;
+//   - that leader evaluated the switch during it (switchCheckedAt moved).
+//     Leading alone does not show that: in a shard with several members only
+//     an incoming batch prompts the check;
+//   - that leader held, at its start and its end, the version each other
+//     replica's build advertises, given in running, replica j+1 at index j.
+//
+// A shard that has switched never evaluates the switch again, so call it
+// only on one that has not, as every caller does. A window that did not
+// count is logged with what it lacked and repeated, with leadership moved
+// back to replica lead, up to nextWireMaxWindows times. check runs after
+// every window, one that counted or not.
+func (c *nextWireCluster) upgradedWindows(step string, lead int, running []uint64,
+	upgraded func(int) bool, check func(w int),
+) {
 	t := c.t
 	t.Helper()
 	var seen []string
@@ -695,22 +745,42 @@ func (c *nextWireCluster) upgradedWindows(step string, lead int, upgraded func(i
 			c.leadOn(lead)
 		}
 		startLeader, startTerm := c.leaderTerm()
+		var lacks []string
+		var startChecked, endChecked int64
+		if startLeader >= 0 {
+			for _, wrong := range c.wrongPeerWire(startLeader, running) {
+				lacks = append(lacks, "at start "+wrong)
+			}
+			startChecked = c.switchCheckedAt(startLeader)
+		}
 		// Kept: the absence of a switch in this window is the behaviour under test.
 		// Give an upgraded leader time to see every advertisement and, if it
 		// wrongly would, propose: a switch while a replica runs the old build
 		// would cut it off.
 		time.Sleep(3 * wireSwitchRetryInterval)
+		if startLeader >= 0 {
+			endChecked = c.switchCheckedAt(startLeader)
+			for _, wrong := range c.wrongPeerWire(startLeader, running) {
+				lacks = append(lacks, "at end "+wrong)
+			}
+		}
 		endLeader, endTerm := c.leaderTerm()
 		check(w)
-		if startLeader >= 0 && upgraded(startLeader) && endLeader == startLeader && endTerm == startTerm {
+		if startLeader < 0 || !upgraded(startLeader) || endLeader != startLeader || endTerm != startTerm {
+			lacks = append(lacks, "no upgraded replica led for all of it")
+		}
+		if startLeader >= 0 && endChecked == startChecked {
+			lacks = append(lacks, "the leader never evaluated the switch")
+		}
+		if len(lacks) == 0 {
 			return
 		}
-		held := fmt.Sprintf("window %d: leader %d term %d at start, leader %d term %d at end",
-			w+1, startLeader+1, startTerm, endLeader+1, endTerm)
+		held := fmt.Sprintf("window %d: leader %d term %d at start, leader %d term %d at end: %s",
+			w+1, startLeader+1, startTerm, endLeader+1, endTerm, strings.Join(lacks, ", "))
 		t.Logf("%s, %s (leader 0 = none): repeated", step, held)
 		seen = append(seen, held)
 	}
-	t.Fatalf("%s, no upgraded replica led for a whole window in %d windows (leader 0 = none): %s",
+	t.Fatalf("%s, no window counted in %d windows (leader 0 = none): %s",
 		step, nextWireMaxWindows, strings.Join(seen, "; "))
 }
 
