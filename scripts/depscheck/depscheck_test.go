@@ -34,9 +34,7 @@ var testNow = time.Date(2026, time.October, 20, 0, 0, 0, 0, time.UTC)
 
 func runFixture(t *testing.T, src moduleSource, dirs ...string) (int, string, string) {
 	t.Helper()
-	var stdout, stderr bytes.Buffer
-	code := run(dirs, src, testNow, &stdout, &stderr)
-	return code, stdout.String(), stderr.String()
+	return runTools(t, toolset{src: src}, dirs...)
 }
 
 func TestParseGoMod(t *testing.T) {
@@ -358,22 +356,22 @@ func TestRunFailsWhenTheReportCannotBeWritten(t *testing.T) {
 	src := fixtureSource{goproxy: "direct"}
 	t.Run("stdout of a passing report", func(t *testing.T) {
 		var stderr bytes.Buffer
-		code := run([]string{"testdata/pass"}, src, testNow, failingWriter{}, &stderr)
+		code := runWith([]string{"testdata/pass"}, toolset{src: src}, testNow, failingWriter{}, &stderr)
 		assert.Equal(t, exitOutput, code)
 	})
 	t.Run("stderr of a failing report", func(t *testing.T) {
 		var stdout bytes.Buffer
-		code := run([]string{"testdata/fail"}, fixtureSource{goproxy: "https://proxy.golang.org,direct"}, testNow, &stdout, failingWriter{})
+		code := runWith([]string{"testdata/fail"}, toolset{src: proxied}, testNow, &stdout, failingWriter{})
 		assert.Equal(t, exitOutput, code)
 	})
 	t.Run("stderr of the usage error", func(t *testing.T) {
 		var stdout bytes.Buffer
-		code := run(nil, src, testNow, &stdout, failingWriter{})
+		code := runWith(nil, toolset{src: src}, testNow, &stdout, failingWriter{})
 		assert.Equal(t, exitOutput, code)
 	})
 	t.Run("stderr of a module error", func(t *testing.T) {
 		var stdout bytes.Buffer
-		code := run([]string{t.TempDir()}, src, testNow, &stdout, failingWriter{})
+		code := runWith([]string{t.TempDir()}, toolset{src: src}, testNow, &stdout, failingWriter{})
 		assert.Equal(t, exitOutput, code)
 	})
 }

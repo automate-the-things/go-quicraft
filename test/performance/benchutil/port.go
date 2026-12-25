@@ -38,7 +38,7 @@ import "github.com/jeremyhahn/go-quicraft/test/netport"
 // 127.0.0.1:39458 and 127.0.0.1:38009 -- neighbours of 41461 in the very same
 // range.
 //
-// # Why this file is four lines
+// # Why this file only delegates
 //
 // The fix -- allocate from a window OUTSIDE the kernel's ephemeral range, and
 // remember what has been handed out -- is identical to the one the integration

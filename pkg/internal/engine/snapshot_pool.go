@@ -148,7 +148,10 @@ type snapshotRequest struct {
 	// overrideCompaction controls whether compactionOverhead is used.
 	overrideCompaction bool
 
-	// exported marks this snapshot as an export operation on the metadata.
+	// exported is set by Engine.RequestSnapshot from
+	// SnapshotRequestOption.Exported. Nothing reads it: exportPath is what
+	// makes a save write an export, and the snapshot metadata does not record
+	// that there was one.
 	exported bool
 
 	// requestKey identifies the requester waiting on this save, and is
@@ -1061,7 +1064,8 @@ func exportNothingAppliedErr(req snapshotRequest) error {
 
 func recordedArtifactExists(rec logdb.Snapshot) bool {
 	if rec.Filepath == "" {
-		// A metadata-only record (a witness snapshot) has no artifact to lose.
+		// The record names no directory, so there is none to look for here.
+		// A log compaction resolves the directory first (recordedSnapshotDir).
 		return true
 	}
 	if _, err := os.Stat(filepath.Join(rec.Filepath, snapshotDataFile)); err != nil {
@@ -1498,10 +1502,11 @@ func (p *snapshotPool) saveSnapshotCompacting(req snapshotRequest) (uint64, LogC
 	// deferred guard enforces it rather than a removal per branch — which is
 	// how four early returns once came to leak a directory apiece. The stage
 	// is this save's own and no record can name it, so removing it needs no
-	// lease and cannot destroy anything else. Before the frame writer runs,
-	// its bytes are a partial PLAINTEXT copy of the state machine; the name
-	// keeps it out of GC and the purge-floor scan, so nothing else would ever
-	// reclaim it short of a restart's sweep.
+	// lease and cannot destroy anything else. Before the rename the directory
+	// is still the stage, whose name keeps it out of GC and the purge-floor
+	// scan, so nothing else would ever reclaim it short of a restart's sweep.
+	// With a barrier its bytes are sealed frames; without one they are a
+	// partial plaintext copy of the state machine.
 	published := false
 	defer func() {
 		if published {
@@ -2078,39 +2083,13 @@ func (p *snapshotPool) saveSnapshotCompacting(req snapshotRequest) (uint64, LogC
 	return snapshotIndex, compaction, nil
 }
 
-// publishStagedSave renames a save's staged artifact onto its canonical
-// snapshot-<index> directory. The caller holds the node's write lease and its
-// snapshot-directory lock.
-//
-// An occupant of the canonical name is replaced only when it is an orphan —
-// no receive claims it (Node.ClaimSnapshotDir) and no LogDB record names it —
-// or when it is the recorded artifact this save is rebuilding. A claimed
-// directory is a receive's published artifact still awaiting raft's verdict:
-// unrecorded now and possibly recorded a moment later, so the record alone
-// cannot tell it from an orphan. A recorded one is raft's. Both are refused
-// with ErrSnapshotIndexNotAdvanced. A true orphan — a crash between a save's
-// rename and its record, or a failed receive's leftovers — is replaced; a
-// quiescent shard keeps re-saving at the same index, so refusing it would
-// block that shard's snapshots for good, and GC never reclaims the newest
-// directory. A record that cannot be read fails the publish closed.
-// compactCoveredLog removes the log entries the durable snapshot at
-// snapshotIndex covers, keeping CompactionOverhead entries for follower
-// catch-up, or fewer when they would hold more bytes than the byte bound
-// allows (compactionOverheadByBytes). When the request carries an override,
-// it is used instead of the shard-level config value. snapshotIndex must be
-// covered by a durable snapshot: it never compacts past it. The caller holds
-// the node's write lease. It reports what was compacted, and false when the
-// log reader's marker could not be advanced, so nothing was removed.
-//
-// It runs after a save publishes its snapshot, and again for a byte-triggered
-// save that cannot advance past the recorded snapshot, so a removal that
-// failed after the snapshot was made is retried against that snapshot with
-// no new entry applied.
 // compactAgainstRecorded runs compactCoveredLog up to snapshotIndex, which
 // the recorded durable snapshot covers, under the node's write lease. A node
 // that has stopped refuses the lease, and nothing is compacted. An artifact
 // that does not verify removes nothing and is returned as the save's error,
-// so the byte trigger backs off; the record is kept.
+// so the byte trigger backs off; the record is kept. Whenever the record
+// names an artifact it is verified, for every replica role; only a witness
+// whose record names none compacts without the check (recordedArtifactDir).
 func (p *snapshotPool) compactAgainstRecorded(req snapshotRequest, node *Node, rec logdb.Snapshot, snapshotIndex uint64) (LogCompaction, error) {
 	// Whether any entry can go is told first, from the store's range and
 	// the kept suffix, before the artifact is read: the retries of a shard
@@ -2170,32 +2149,40 @@ func (p *snapshotPool) recordedCompactionRemoves(req snapshotRequest, node *Node
 // recordedArtifactDir returns the directory of the recorded snapshot's
 // artifact, resolved as recovery resolves it (chooseRecoverySnapshot): the
 // recorded Filepath, or, for a record without one, the directory on disk
-// named for the recorded index. Recovery replaces removed entries from that
-// directory, so it is checked before any entry goes. Only a replica with
-// no snapshotter (a witness) has no artifact; it returns "". A record with
-// no Filepath and no directory for its index is ErrSnapshotNotFound, as it
-// is for recovery: nothing could replace what compaction removed.
+// named for the recorded index (recordedSnapshotDir, under the
+// snapshot-directory lock that rule needs). Recovery replaces removed entries
+// from that directory, so it is checked before any entry goes. A recorded
+// Filepath is returned whatever the replica's role: an artifact the record
+// names is always checked. Only for a record without one does the role
+// decide: a replica configured as a witness then has no artifact to verify
+// and returns "", and any other replica with no directory for the recorded
+// index gets ErrSnapshotNotFound, as recovery does: nothing could replace
+// what compaction removed.
 func (p *snapshotPool) recordedArtifactDir(req snapshotRequest, node *Node, rec logdb.Snapshot) (string, error) {
 	if rec.Filepath != "" {
 		return rec.Filepath, nil
 	}
-	if node.Snapshotter() == nil {
+	if node.Config().IsWitness {
 		return "", nil
 	}
 	node.LockSnapshotDir()
-	dirs, err := listSnapshotDirs(node.SnapshotDir(), req.shardID, req.replicaID)
-	node.UnlockSnapshotDir()
-	if err != nil {
-		return "", err
-	}
-	for _, d := range dirs {
-		if d.index == rec.Index {
-			return d.path, nil
-		}
-	}
-	return "", ErrSnapshotNotFound
+	defer node.UnlockSnapshotDir()
+	return recordedSnapshotDir(node.SnapshotDir(), req.shardID, req.replicaID, rec)
 }
 
+// compactCoveredLog removes the log entries the durable snapshot at
+// snapshotIndex covers, keeping CompactionOverhead entries for follower
+// catch-up, or fewer when they would hold more bytes than the byte bound
+// allows (compactionOverheadByBytes). When the request carries an override,
+// it is used instead of the shard-level config value. snapshotIndex must be
+// covered by a durable snapshot: it never compacts past it. The caller holds
+// the node's write lease. It reports what was compacted, and false when the
+// log reader's marker could not be advanced, so nothing was removed.
+//
+// It runs after a save publishes its snapshot, and again for a byte-triggered
+// save that cannot advance past the recorded snapshot, so a removal that
+// failed after the snapshot was made is retried against that snapshot with
+// no new entry applied.
 func (p *snapshotPool) compactCoveredLog(req snapshotRequest, node *Node, snapshotIndex uint64) (LogCompaction, bool) {
 	var compaction LogCompaction
 	if p.logdb == nil {
@@ -2269,6 +2256,23 @@ func (p *snapshotPool) compactCoveredLog(req snapshotRequest, node *Node, snapsh
 	return compaction, true
 }
 
+// publishStagedSave renames a save's staged artifact onto its canonical
+// snapshot-<index> directory. The caller holds the node's write lease and its
+// snapshot-directory lock.
+//
+// An occupant of the canonical name is replaced only when no receive claims
+// it (Node.ClaimSnapshotDir), no recovery is reading it
+// (Node.IsSnapshotDirPinned) and no LogDB record names it. Each of the three
+// is refused with ErrSnapshotIndexNotAdvanced. The one exception is the
+// recorded artifact this save is rebuilding: its record does not refuse it,
+// a claim or a pin still does. A claimed directory is a receive's published
+// artifact still awaiting raft's verdict: unrecorded now and possibly
+// recorded a moment later, so the record alone cannot tell it from an orphan.
+// A recorded one is raft's. A true orphan — a crash between a save's
+// rename and its record, or a failed receive's leftovers — is replaced; a
+// quiescent shard keeps re-saving at the same index, so refusing it would
+// block that shard's snapshots for good, and GC never reclaims the newest
+// directory. A record that cannot be read fails the publish closed.
 func (p *snapshotPool) publishStagedSave(stageDir, canonicalDir string, index uint64, req snapshotRequest, rebuilding bool) error {
 	if _, statErr := os.Stat(canonicalDir); statErr == nil {
 		if req.node.IsSnapshotDirClaimed(index) || req.node.IsSnapshotDirPinned(canonicalDir) {
@@ -2749,11 +2753,8 @@ func (p *snapshotPool) chooseRecoverySnapshot(req snapshotRequest) (logdb.Snapsh
 		return logdb.Snapshot{}, "", 0, nil
 	}
 	// Prefer the filepath stored in LogDB metadata; fall back to the directory
-	// on disk named for the recorded index.
-	if logdbSnap.Filepath != "" {
-		return logdbSnap, logdbSnap.Filepath, logdbSnap.Index, nil
-	}
-	dirs, dirErr := listSnapshotDirs(req.node.SnapshotDir(), req.shardID, req.replicaID)
+	// on disk named for the recorded index (recordedSnapshotDir).
+	dir, dirErr := recordedSnapshotDir(req.node.SnapshotDir(), req.shardID, req.replicaID, logdbSnap)
 	if dirErr != nil {
 		return logdb.Snapshot{}, "", 0, &SnapshotError{
 			ShardID:   req.shardID,
@@ -2762,20 +2763,32 @@ func (p *snapshotPool) chooseRecoverySnapshot(req snapshotRequest) (logdb.Snapsh
 			Err:       dirErr,
 		}
 	}
+	return logdbSnap, dir, logdbSnap.Index, nil
+}
+
+// recordedSnapshotDir resolves the directory of a recorded snapshot's
+// artifact, the one rule recovery (chooseRecoverySnapshot) and a compaction
+// against the record (recordedArtifactDir) share: the recorded Filepath, or,
+// for a record without one, the directory under snapDir named for the
+// recorded index. Any other directory holds state at a different index than
+// the one the apply frontier is stamped with: a newer one would replay
+// entries twice, an older one would skip them, so no such directory is
+// taken; the result is ErrSnapshotNotFound. The caller holds the node's
+// snapshot-directory lock (Node.LockSnapshotDir) when the path is empty.
+func recordedSnapshotDir(snapDir string, shardID, replicaID uint64, rec logdb.Snapshot) (string, error) {
+	if rec.Filepath != "" {
+		return rec.Filepath, nil
+	}
+	dirs, err := listSnapshotDirs(snapDir, shardID, replicaID)
+	if err != nil {
+		return "", err
+	}
 	for _, d := range dirs {
-		if d.index == logdbSnap.Index {
-			return logdbSnap, d.path, logdbSnap.Index, nil
+		if d.index == rec.Index {
+			return d.path, nil
 		}
 	}
-	// Any other directory holds state at a different index than the one the
-	// apply frontier is stamped with: a newer one would replay entries twice,
-	// an older one would skip them. Refuse rather than guess.
-	return logdb.Snapshot{}, "", 0, &SnapshotError{
-		ShardID:   req.shardID,
-		ReplicaID: req.replicaID,
-		Save:      false,
-		Err:       ErrSnapshotNotFound,
-	}
+	return "", ErrSnapshotNotFound
 }
 
 // decryptSnapshotToAnonymousScratch decrypts the encrypted snapshot data file
@@ -3683,10 +3696,13 @@ const (
 	// CIPHERTEXT.
 	ReencryptTempPrefix = ".reencrypt-snapshot-"
 
-	// SaveEncryptTempPrefix is the prefix for the scratch file saveSnapshot
-	// encrypts a freshly captured snapshot into before renaming it over
-	// snapshot.dat. It holds CIPHERTEXT, so an orphan is a disk leak rather than
-	// a confidentiality one — but it is the same unswept-name class, and the
+	// SaveEncryptTempPrefix marks the scratch file an earlier build's
+	// saveSnapshot encrypted a freshly captured snapshot into before renaming
+	// it over snapshot.dat. A save now seals as it writes and renames no
+	// encrypted scratch file; the prefix is kept so the sweeper still reclaims
+	// files an earlier build left. Such a file holds CIPHERTEXT, so an orphan
+	// is a disk leak rather than a confidentiality one — but it is the same
+	// unswept-name class, and the
 	// invariant that makes the sweeper trustworthy is that a name which can be
 	// CREATED is by construction a name that can be RECLAIMED.
 	SaveEncryptTempPrefix = ".encrypt-"
@@ -3787,8 +3803,8 @@ func IsSnapshotImportStage(name string) bool {
 // two have different liveness proofs. An import staging directory is protected
 // by the shard's import lock, which StartShard holds while it sweeps; a
 // receive holds no such lock, so a sweeper matching this prefix must run only
-// where no receive is possible — Host.StartShard, before the shard's node
-// exists to route an InstallSnapshot to.
+// where no receive of the current incarnation is possible — Host.StartShard,
+// before the shard's node exists to route an InstallSnapshot to.
 //
 // Like an import staging directory, this one holds CIPHERTEXT whenever the
 // shard has an encrypting barrier: the receive encrypts inline as it writes.
@@ -3822,9 +3838,12 @@ func IsSnapshotRecvStage(name string) bool {
 // name is invisible to listSnapshotDirs by construction, so snapshot garbage
 // collection, the recovery fallback and the DEK purge-floor scan all skip it.
 //
-// The caller must ensure no receive is in flight for the shard. Host.StartShard
-// is the only such place: a receive needs the shard's engine node to route to,
-// and StartShard runs before that node exists.
+// The caller must ensure no receive of the current incarnation is in flight
+// for the shard. Host.StartShard is the only such place: a receive needs the
+// shard's engine node to route to, and StartShard runs before that node
+// exists. A receive admitted by a PREVIOUS incarnation still writing when the
+// sweep runs loses its stage and fails — it could not have published anyway,
+// since its stopped node refuses the lease.
 //
 // Errors are logged and counted through the same reporting path a failed
 // scratch sweep uses; a failed cleanup must not abort startup.

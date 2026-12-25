@@ -91,6 +91,15 @@ func hostConfig(addr, walDir, nhDir string, rtt uint64, mtls *config.MTLSConfig)
 	}
 }
 
+// TestClusterproof_HostConfigSyncsWAL: a replica that does not sync its WAL
+// may lose an acknowledged write on a kill, and the harness would then judge
+// a setting no durable deployment runs.
+func TestClusterproof_HostConfigSyncsWAL(t *testing.T) {
+	if hostConfig("127.0.0.1:0", t.TempDir(), t.TempDir(), 1, nil).NoSyncWAL {
+		t.Fatal("the harness runs its replicas with NoSyncWAL, want every WAL write synced")
+	}
+}
+
 // shardConfig is the shard's configuration on every replica.
 func shardConfig(replicaID uint64, ids map[uint64]string) config.Config {
 	c := config.Config{

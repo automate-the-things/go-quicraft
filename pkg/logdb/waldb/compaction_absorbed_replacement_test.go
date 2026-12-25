@@ -117,10 +117,11 @@ func TestCompact_ReplacedSuffixStaysReplacedAfterASecondReplacement(t *testing.T
 }
 
 // TestCompact_FailedDirectorySyncDoesNotProveAnUnlink fails the directory
-// sync that follows an unlink. Until a later sync succeeds a power cut can
-// bring the unlinked segment back, so the segment that replaced its entries
-// has to stay, and a later pass has to repeat the sync even when it unlinks
-// nothing itself.
+// open of the sync that follows an unlink; a failed flush would stop the
+// store instead. Until a later sync succeeds a power cut can bring the
+// unlinked segment back, so the segment that replaced its entries has to
+// stay, and a later pass has to repeat the sync even when it unlinks nothing
+// itself.
 func TestCompact_FailedDirectorySyncDoesNotProveAnUnlink(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -136,7 +137,7 @@ func TestCompact_FailedDirectorySyncDoesNotProveAnUnlink(t *testing.T) {
 			const root = "/mnt/failed-directory-sync"
 			dir := filepath.Join(root, "wal")
 			cfs := newCrashFS(root)
-			ffs := &dirSyncFailFS{FS: cfs, syncErr: errors.New("simulated directory sync failure")}
+			ffs := &unlinkDirFailFS{FS: cfs}
 			db, older, replacing, _ := buildReplacedSuffix(t, openReplacedDB(t, dir, WithFS(ffs)), nil)
 			mustRemoveTo(t, db, replicaB, 10)
 			mustRemoveTo(t, db, replicaC, 10)
@@ -151,19 +152,16 @@ func TestCompact_FailedDirectorySyncDoesNotProveAnUnlink(t *testing.T) {
 			if err != nil {
 				t.Fatalf("publishCompactionFloorsLocked: %v", err)
 			}
-			setFailDir := func(path string) {
-				ffs.mu.Lock()
-				defer ffs.mu.Unlock()
-				ffs.failDir = path
-			}
 			onMedium := func(segID uint64) bool {
 				_, err := cfs.Stat(segmentPath(db, replacedShardID, segID))
 				return err == nil
 			}
 
-			setFailDir(shard.dir)
+			ffs.arm(shard.dir)
 			for pass := 1; pass <= tc.failedPasses; pass++ {
-				mustCompact(t, db)
+				if err := db.Compact(replacedShardID, replicaA); err == nil || errors.Is(err, ErrDBPoisoned) {
+					t.Fatalf("pass %d: Compact = %v, want the directory failure and a store that still works", pass, err)
+				}
 				if onMedium(older) {
 					t.Fatalf("pass %d: older segment %d is still listed", pass, older)
 				}
@@ -173,7 +171,7 @@ func TestCompact_FailedDirectorySyncDoesNotProveAnUnlink(t *testing.T) {
 				}
 			}
 
-			setFailDir("")
+			ffs.arm("")
 			mustCompact(t, db)
 			// The DB's handles are dead after the power cut; it is abandoned.
 			cfs.Crash()

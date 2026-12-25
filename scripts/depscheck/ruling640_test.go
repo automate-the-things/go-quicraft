@@ -653,10 +653,10 @@ func TestRequiredModules(t *testing.T) {
 	assert.Error(t, err)
 }
 
-// TestScanDir: a module scan runs in a package directory of the module,
+// TestPackageDir: a module scan runs in a package directory of the module,
 // because govulncheck -scan module takes no pattern and fails with "no Go
 // files" in a root that has none.
-func TestScanDir(t *testing.T) {
+func TestPackageDir(t *testing.T) {
 	if _, err := exec.LookPath("go"); err != nil {
 		t.Skip("no go command")
 	}
@@ -692,7 +692,7 @@ func TestScanDir(t *testing.T) {
 			write(t, root, tc.files)
 			t.Setenv("GOFLAGS", "-mod=mod")
 			t.Setenv("GOWORK", "off")
-			got, err := scanDir("go", tc.tags, root)
+			got, _, err := packageDir("go", tc.tags, root)
 			require.NoError(t, err)
 			want, err := filepath.EvalSymlinks(filepath.Join(root, tc.want))
 			require.NoError(t, err)
@@ -702,6 +702,6 @@ func TestScanDir(t *testing.T) {
 		})
 	}
 
-	_, err := scanDir("go", "", filepath.Join(t.TempDir(), "missing"))
+	_, _, err := packageDir("go", "", filepath.Join(t.TempDir(), "missing"))
 	assert.Error(t, err)
 }

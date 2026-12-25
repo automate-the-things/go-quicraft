@@ -116,7 +116,7 @@ func NewCachedDiskStateMachine(inner DiskStateMachine, cfg CacheConfig) (*Cached
 
 // Open delegates to the inner SM and clears the cache. The cache starts
 // empty after Open because the inner SM's prior state is unknown until
-// entries are applied or lookups populate it.
+// entries are applied.
 func (c *CachedDiskStateMachine) Open(ctx context.Context, initialDir string, stopper <-chan struct{}) (uint64, error) {
 	lastApplied, err := c.inner.Open(ctx, initialDir, stopper)
 	if err != nil {
@@ -169,13 +169,8 @@ func (c *CachedDiskStateMachine) Update(ctx context.Context, entries []Entry, re
 		if !c.applied(entries[p.idx].Cmd, results[p.idx]) {
 			continue
 		}
-		value := p.value
 		// Copy the value before caching: it may alias e.Cmd, which the engine recycles under ZeroCopyEntryCmd.
-		if value != nil {
-			cached := make([]byte, len(value))
-			copy(cached, value)
-			value = cached
-		}
+		value := copyValue(p.value)
 		c.cache.Put(p.key, value)
 	}
 	return nil
@@ -285,7 +280,7 @@ func (c *CachedDiskStateMachine) CacheStats() (hits, misses uint64) {
 // Helpers
 // ---------------------------------------------------------------------------
 
-// copyValue returns an owned copy of a cached value, preserving nil.
+// copyValue returns an owned copy of val, preserving nil and an empty value.
 func copyValue(val []byte) []byte {
 	if val == nil {
 		return nil
