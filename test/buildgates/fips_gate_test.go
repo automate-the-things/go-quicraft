@@ -15,12 +15,16 @@
 package buildgates
 
 import (
+	"context"
+	"go/version"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // ---------------------------------------------------------------------------
@@ -46,10 +50,11 @@ import (
 //   * running verify-fips on an empty package list, which tests the current
 //     directory only.
 //
-// These tests are cheap: they read the Makefile and the workflow as text, and
-// one runs verify-fips with a stub in place of the go command. They do not run
-// the toolchain, and they say nothing about whether the gate passes -- only that
-// what CI runs is still the gate.
+// These tests are cheap: they read the Makefile, the workflows, the toolchain
+// pins and the pages as text, one runs verify-fips with a stub in place of the
+// go command, and one lists a package under the certified module. They compile
+// nothing, and they say nothing about whether the gate passes -- only that what
+// CI runs is still the gate.
 // ---------------------------------------------------------------------------
 
 var (
@@ -64,6 +69,10 @@ var (
 	// word boundary is load-bearing: "on" is a prefix of "only", so a substring
 	// test cannot tell the weakened mode from the enforcing one.
 	fipsModePattern = regexp.MustCompile(`GODEBUG=fips140=([a-z]+)\b`)
+
+	// fipsTargetRow matches a page's table row for a target that runs under both
+	// modules.
+	fipsTargetRow = regexp.MustCompile("^\\| `make (build-fips|verify-fips|verify-fips-exempt)` \\|")
 
 	// fipsModulePattern captures the module a run selects with GOFIPS140.
 	fipsModulePattern = regexp.MustCompile(`\bGOFIPS140=(\S+)`)
@@ -283,28 +292,162 @@ esac
 	}
 }
 
+// fipsModuleVersion returns the certified module version FIPS_MODULE holds.
+func fipsModuleVersion(t *testing.T) string {
+	t.Helper()
+	m := regexp.MustCompile(`(?m)^FIPS_MODULE\s*:?=\s*(v[0-9]+\.[0-9]+\.[0-9]+)\s*$`).
+		FindStringSubmatch(readRepoFile(t, makefilePath))
+	if m == nil {
+		t.Fatal("Makefile defines no FIPS_MODULE holding a vX.Y.Z version; the " +
+			"certified module is no longer stated in one place.")
+	}
+	return m[1]
+}
+
+// workflowFiles returns the path of every workflow.
+func workflowFiles(t *testing.T) []string {
+	t.Helper()
+	paths, err := filepath.Glob(filepath.Join(filepath.Dir(fipsWorkflow), "*.y*ml"))
+	if err != nil || len(paths) == 0 {
+		t.Fatalf("no workflow found beside %s (err %v)", fipsWorkflow, err)
+	}
+	return paths
+}
+
+// shipsFIPSModule reports whether the Go release goVersion ships the frozen
+// module v1.26.0: Go 1.26.12, Go 1.27.5 and Go 1.28 do, and so does each later
+// release of those lines (https://go.dev/doc/security/fips140).
+func shipsFIPSModule(goVersion string) bool {
+	v := "go" + goVersion
+	switch version.Lang(v) {
+	case "go1.26":
+		return version.Compare(v, "go1.26.12") >= 0
+	case "go1.27":
+		return version.Compare(v, "go1.27.5") >= 0
+	}
+	return version.Compare(v, "go1.28.0") >= 0
+}
+
+// TestGoPinsShipFIPSModule pins that every Go version the repository builds
+// with (go.mod, the image pin, the devcontainer and each workflow) ships the
+// certified module. An older one refuses GOFIPS140=$(FIPS_MODULE).
+func TestGoPinsShipFIPSModule(t *testing.T) {
+	if got := fipsModuleVersion(t); got != "v1.26.0" {
+		t.Fatalf("FIPS_MODULE is %s, but shipsFIPSModule describes v1.26.0; update it.", got)
+	}
+	for goVersion, want := range map[string]bool{
+		"1.25.20": false, "1.26.11": false, "1.26.12": true, "1.27": false,
+		"1.27.4": false, "1.27.5": true, "1.28rc1": false, "1.28.0": true,
+		"": false, "stable": false,
+	} {
+		if got := shipsFIPSModule(goVersion); got != want {
+			t.Errorf("shipsFIPSModule(%q) = %v, want %v", goVersion, got, want)
+		}
+	}
+
+	check := func(path string, pattern *regexp.Regexp) int {
+		pins := pattern.FindAllStringSubmatch(readRepoFile(t, path), -1)
+		for _, pin := range pins {
+			if !shipsFIPSModule(pin[1]) {
+				t.Errorf("%s pins Go %q, which does not ship the certified FIPS module: %s",
+					path, pin[1], strings.TrimSpace(pin[0]))
+			}
+		}
+		return len(pins)
+	}
+
+	image := regexp.MustCompile(`\bgolang:([0-9][0-9a-z.]*)`)
+	for path, pattern := range map[string]*regexp.Regexp{
+		filepath.Join(repoRoot, "go.mod"):                             regexp.MustCompile(`(?m)^go (\S+)$`),
+		filepath.Join(repoRoot, "scripts", "tool-pins.sh"):            image,
+		filepath.Join(repoRoot, ".devcontainer", "devcontainer.json"): image,
+	} {
+		if check(path, pattern) == 0 {
+			t.Errorf("%s pins no Go version; re-point this test.", path)
+		}
+	}
+
+	// A setup-go step takes its version from GO_VERSION or from go.mod, both
+	// checked here, or names one, which is then checked itself.
+	envPin := regexp.MustCompile(`(?m)^\s*GO_VERSION:\s*["']?([^"'\s#]*)`)
+	stepPin := regexp.MustCompile(`(?m)^\s*(?:-\s+)?(go-version(?:-file)?):[ \t]*["']?(\$\{\{[^}]*\}\}|[^"'\s#]*)`)
+	steps := 0
+	for _, path := range workflowFiles(t) {
+		envPins := check(path, envPin)
+		check(path, image)
+		for _, pin := range stepPin.FindAllStringSubmatch(readRepoFile(t, path), -1) {
+			steps++
+			switch key, value := pin[1], pin[2]; {
+			case key == "go-version-file" && value == "go.mod":
+			case key == "go-version" && value == "${{ env.GO_VERSION }}" && envPins > 0:
+			case key == "go-version" && shipsFIPSModule(value):
+			default:
+				t.Errorf("%s sets %s to %q, which is not a Go version known to ship "+
+					"the certified FIPS module.", path, key, value)
+			}
+		}
+	}
+	if steps == 0 {
+		t.Error("no workflow sets up Go; re-point this test.")
+	}
+}
+
+// TestFIPSModuleResolvesOffline checks that the toolchain itself holds the
+// certified module: with an empty module cache and no proxy, as in the
+// toolchain image, the go command still unpacks it.
+func TestFIPSModuleResolvesOffline(t *testing.T) {
+	requireTools(t, "go")
+
+	certified, cache := fipsModuleVersion(t), t.TempDir()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "go", "list", "-f", "{{.Dir}}", "crypto/internal/fips140/sha256")
+	cmd.Dir = t.TempDir()
+	cmd.Env = append(envWithoutGit(), "GOFIPS140="+certified, "GOPROXY=off",
+		"GOMODCACHE="+cache, "GOFLAGS=-modcacherw", "GOWORK=off", "GOTOOLCHAIN=local")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("go list under GOFIPS140=%s with GOPROXY=off: %v\n%s", certified, err, out)
+	}
+	if want := filepath.Join(cache, "golang.org", "fips140@"+certified+"-"); !strings.HasPrefix(string(out), want) {
+		t.Errorf("the FIPS package resolves to %q, want it under %s*", out, want)
+	}
+}
+
+// TestFIPSPagesNameBothModules pins that a page which gives the GOFIPS140 value
+// of a two-run FIPS target names the certified version and latest.
+func TestFIPSPagesNameBothModules(t *testing.T) {
+	certified := fipsModuleVersion(t)
+	for _, page := range []string{
+		"multi-group-host/cli.md", "quic-transport/cli.md",
+		"seal-barrier/cli.md", "seal-barrier/engineering.md",
+	} {
+		rows := 0
+		for _, line := range strings.Split(readRepoFile(t, filepath.Join(repoRoot, "docs", page)), "\n") {
+			if !fipsTargetRow.MatchString(line) || !strings.Contains(line, "GOFIPS140=") {
+				continue
+			}
+			rows++
+			if !strings.Contains(line, "GOFIPS140="+certified) || !strings.Contains(line, "`latest`") {
+				t.Errorf("docs/%s does not name both module runs (%s and latest):\n%s", page, certified, line)
+			}
+		}
+		if rows == 0 {
+			t.Errorf("docs/%s describes no FIPS target; re-point this test.", page)
+		}
+	}
+}
+
 // TestOneCertifiedFIPSModule pins that the Makefile and the workflows name no
 // frozen module version but the one FIPS_MODULE holds.
 func TestOneCertifiedFIPSModule(t *testing.T) {
-	version := ""
-	makefile := readRepoFile(t, makefilePath)
-	if m := regexp.MustCompile(`(?m)^FIPS_MODULE\s*:?=\s*(v[0-9]+\.[0-9]+\.[0-9]+)\s*$`).FindStringSubmatch(makefile); m != nil {
-		version = m[1]
-	} else {
-		t.Error("Makefile defines no FIPS_MODULE holding a vX.Y.Z version; the " +
-			"certified module is no longer stated in one place.")
-	}
-
-	workflows, err := filepath.Glob(filepath.Join(filepath.Dir(fipsWorkflow), "*.y*ml"))
-	if err != nil || len(workflows) == 0 {
-		t.Fatalf("no workflow found beside %s (err %v)", fipsWorkflow, err)
-	}
-	for _, path := range append([]string{makefilePath}, workflows...) {
+	certified := fipsModuleVersion(t)
+	for _, path := range append([]string{makefilePath}, workflowFiles(t)...) {
 		for i, line := range strings.Split(readRepoFile(t, path), "\n") {
 			for _, m := range frozenModulePattern.FindAllStringSubmatch(line, -1) {
-				if m[1] != version {
+				if m[1] != certified {
 					t.Errorf("%s:%d names GOFIPS140 module %s, want only the Makefile's FIPS_MODULE (%q):\n%s",
-						path, i+1, m[1], version, strings.TrimSpace(line))
+						path, i+1, m[1], certified, strings.TrimSpace(line))
 				}
 			}
 		}

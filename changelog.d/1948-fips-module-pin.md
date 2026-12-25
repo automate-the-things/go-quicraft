@@ -9,4 +9,5 @@
   mode it runs. `make build-fips`, `make verify-fips` and
   `make verify-fips-exempt` run once under that version and once under
   `latest`; the tests ran only under `latest` before. `make verify-fips` fails when
-  its package list is empty or cannot be read.
+  its package list is empty or cannot be read. A Go toolchain that ships the module
+  is required for these targets: Go 1.26.12, 1.27.5, 1.28 or later.

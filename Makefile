@@ -77,11 +77,13 @@ TEST_PKGS      = $(if $(strip $(GO_TEST_PKGS)),$(strip $(GO_TEST_PKGS)),./...)
 # The Makefile names a certified version only here. Every FIPS target builds or
 # tests under it and, except `build`, also under `latest` (the toolchain's own
 # module source). The FIPS build in release.yml repeats this version, and like
-# `build` it runs under the certified version only.
+# `build` it runs under the certified version only. Go 1.26.12, 1.27.5 and 1.28
+# ship it; test/buildgates/fips_gate_test.go holds every Go pin to one that does.
 FIPS_MODULE   := v1.26.0
 
-# GOFIPS140=$(FIPS_MODULE) unpacks the frozen module into the module cache, which
-# the toolchain image bakes read-only with GOPROXY=off (devcontainer.md §4).
+# GOFIPS140=$(FIPS_MODULE) unpacks the frozen module from GOROOT/lib/fips140
+# (no download) into the module cache, which the toolchain image bakes read-only
+# with GOPROXY=off (devcontainer.md §4).
 # Where the cache exists and is not writable, FIPS_GOENV serves it as a file
 # proxy into a writable one outside the module (./... would walk it), so the
 # snapshot builds offline; elsewhere it is empty and the go tool uses the cache

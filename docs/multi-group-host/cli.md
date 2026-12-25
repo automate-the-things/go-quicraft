@@ -52,7 +52,9 @@ Built on the Go Cryptographic Module v1.26.0, NIST certificate 5581, run in its 
 That sentence describes the FIPS configuration these targets build and test. This library
 ships no FIPS artifact: the build settings of the application (`GOFIPS140`, `GODEBUG`)
 decide which module is linked and in which mode it runs.
-Source: [NIST certificate 5581](https://csrc.nist.gov/projects/cryptographic-module-validation-program/certificate/5581).
+Sources: [NIST certificate 5581](https://csrc.nist.gov/projects/cryptographic-module-validation-program/certificate/5581)
+and the [Go FIPS 140-3 page](https://go.dev/doc/security/fips140), which names it as the
+certificate of module v1.26.0.
 
 Do not read `build-fips` as a compliance gate. It only compiles, and
 `GOFIPS140` alone never executes a cryptographic operation. `verify-fips` is the
