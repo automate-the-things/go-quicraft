@@ -71,9 +71,9 @@ func (s *sameKeySM) BytesLookup(key []byte) ([]byte, error) {
 }
 
 // TestCachedSameKeyTwiceInOneBatch asserts that only the last applied entry of
-// a key reaches the cache. EntryApplied runs after the inner update, so a read
-// from inside it is a read between two entries of the batch: it must never
-// return a value the inner state machine no longer holds.
+// a key reaches the cache. EntryApplied runs after the inner update and before
+// the cache is filled again, so a read from inside it must return what the
+// inner state machine holds, never an earlier value of the batch.
 func TestCachedSameKeyTwiceInOneBatch(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -132,6 +132,15 @@ func TestCachedSameKeyTwiceInOneBatch(t *testing.T) {
 			cmds:       []string{"c=1", "b=2", "a=3", "c=4"},
 			asked:      []string{"c=1", "b=2", "a=3", "c=4"},
 			want:       map[string]string{"a": "3", "c": "4"},
+		},
+		{
+			// The replaced value of k must not enter the cache even for a
+			// moment: in a cache of one entry it would push z out.
+			name:       "replaced value evicts no other key",
+			maxEntries: 1,
+			cmds:       []string{"z=1", "k=v1", "k=" + sameKeyDelete},
+			asked:      []string{"z=1", "k=v1", "k=" + sameKeyDelete},
+			want:       map[string]string{"z": "1"},
 		},
 	}
 	for _, tt := range tests {
