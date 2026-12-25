@@ -2,6 +2,7 @@ package buildgates
 
 import (
 	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 	"strings"
@@ -29,9 +30,19 @@ var releaseOnPushTerms = []string{
 	"github.event.workflow_run.head_repository.full_name == github.repository",
 }
 
+// releaseReportConditions are the whole conditions of the jobs that report a
+// failed release. They are the only ones that run after a failed or skipped job.
+var releaseReportConditions = map[string]string{
+	"cut-off":       "${{ always() && contains(needs.*.result, 'cancelled') }}",
+	"failure-issue": "${{ always() && github.server_url == 'https://github.com' && (contains(needs.*.result, 'failure') || needs.publish.result == 'success' || needs.plan.outputs.finished != '') }}",
+}
+
 // releaseTriggerProblems checks when the workflow in raw starts and when its
-// jobs run. Only a job without `needs` starts by itself, so each of those must
-// hold the whole condition; a job with `needs` waits for them.
+// jobs run. A job without `needs` starts by itself, so each of those must hold
+// the whole condition. A job with `needs` is skipped when a job before it did
+// not succeed, unless its own `if` calls always(), failure() or cancelled(); so
+// none may, but for the reporting jobs, and every path of `needs` must end at a
+// job without them.
 func releaseTriggerProblems(t *testing.T, raw []byte) []string {
 	t.Helper()
 	var wf struct {
@@ -49,9 +60,21 @@ func releaseTriggerProblems(t *testing.T, raw []byte) []string {
 		problems = append(problems, fmt.Sprintf("triggers are %v, want exactly %v", wf.On, releaseOnPushTriggers))
 	}
 	want := slices.Sorted(slices.Values(releaseOnPushTerms))
-	first := 0
+	needs := map[string][]string{}
 	for name, job := range wf.Jobs {
-		if len(jobNeeds(t, job.Needs)) > 0 {
+		needs[name] = jobNeeds(t, job.Needs)
+	}
+	first := 0
+	for _, name := range slices.Sorted(maps.Keys(wf.Jobs)) {
+		job := wf.Jobs[name]
+		if report, ok := releaseReportConditions[name]; ok {
+			if job.If != report {
+				problems = append(problems, fmt.Sprintf("job %s runs if %q, want %q", name, job.If, report))
+			}
+		} else if len(needs[name]) > 0 && runsAfterFailedNeed(job.If) {
+			problems = append(problems, fmt.Sprintf("job %s runs if %q, so it can run after a job that failed or was skipped", name, job.If))
+		}
+		if len(needs[name]) > 0 {
 			continue
 		}
 		first++
@@ -67,6 +90,22 @@ func releaseTriggerProblems(t *testing.T, raw []byte) []string {
 	}
 	if first == 0 {
 		problems = append(problems, "no job without needs")
+	}
+	// A job is settled once every job it needs is: a name that is no job, or a
+	// circle, never is.
+	settled := map[string]bool{}
+	for changed := true; changed; {
+		changed = false
+		for name, before := range needs {
+			if !settled[name] && !slices.ContainsFunc(before, func(n string) bool { return !settled[n] }) {
+				settled[name], changed = true, true
+			}
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(needs)) {
+		if !settled[name] {
+			problems = append(problems, fmt.Sprintf("job %s needs %v, and not every path of them ends at a job without needs", name, needs[name]))
+		}
 	}
 	return problems
 }
@@ -100,6 +139,29 @@ func TestReleaseOnPushStartsOnlyOnAGreenMainPush(t *testing.T) {
 			if len(releaseTriggerProblems(t, []byte(changed))) == 0 {
 				t.Errorf("no problem reported with %q in place of %q", e.new, e.old)
 			}
+		})
+	}
+
+	const (
+		publish = "    name: Publish the release\n"
+		report  = "    needs: [plan, gates, build, sign, publish, cut-off]\n"
+		after   = "can run after a job that failed or was skipped"
+	)
+	for name, tc := range map[string]struct{ from, to, want string }{
+		"publish always":               {publish, publish + "    if: ${{ always() }}\n", "job publish runs if \"${{ always() }}\", so it " + after},
+		"publish after a failure":      {publish, publish + "    if: ${{ failure() }}\n", after},
+		"publish unless cancelled":     {publish, publish + "    if: ${{ !cancelled() }}\n", after},
+		"publish in capitals":          {publish, publish + "    if: ${{ needs.sign.result == 'success' || ALWAYS () }}\n", after},
+		"a new job that always runs":   {"  gates:\n", "  extra:\n    needs: plan\n    if: always()\n    runs-on: ubuntu-latest\n    steps: []\n\n  gates:\n", "job extra runs if"},
+		"another report condition":     {"needs.publish.result == 'success' || ", "", "job failure-issue runs if"},
+		"another cut-off condition":    {"always() && contains(needs.*.result, 'cancelled')", "always()", "job cut-off runs if"},
+		"a need that is no job":        {"    needs: [plan, gates, build, sign]\n", "    needs: [plan, gates, build, sign, tests]\n", "job publish needs [plan gates build sign tests]"},
+		"needs in a circle":            {"    needs: plan\n", "    needs: [plan, publish]\n", "job gates needs [plan publish]"},
+		"a report that needs nothing":  {report, "", "want exactly these terms"},
+		"a second job without a needs": {"    needs: [plan, gates]\n", "", "job build runs if"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			requireProblem(t, releaseTriggerProblems(t, []byte(mustEdit(t, raw, tc.from, tc.to))), tc.want)
 		})
 	}
 }
