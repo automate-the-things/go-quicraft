@@ -3926,6 +3926,17 @@ type Host struct {
 	// LogDB and releases NodeHostDir, so no removal writes under a directory
 	// the host has given up; a RemoveData after Close began is refused.
 	removeDataWG sync.WaitGroup
+	// stopWG counts the StopShard and StopReplica calls admitted the same
+	// way, and importWG the ImportSnapshot calls. Close joins both with
+	// removeDataWG: a teardown it did not claim still closes its state
+	// machine, and an import still writes under NodeHostDir and records in
+	// the LogDB. stopCloseErr collects, under stopCloseErrMu, the state
+	// machine Close errors of the stops that ended after Close began, which
+	// Close joins into its own result.
+	stopWG         sync.WaitGroup
+	importWG       sync.WaitGroup
+	stopCloseErrMu sync.Mutex
+	stopCloseErr   error
 	// wireSwitchFault is hostOptions.wireSwitchFault.
 	wireSwitchFault func() error
 
@@ -6764,9 +6775,10 @@ func (h *Host) logUnfoldedConfig(shardID, replicaID uint64, c raft.UnfoldedConfi
 
 // StopShard stops all replicas of the given shard on this host.
 func (h *Host) StopShard(shardID uint64) error {
-	if h.closed.Load() {
+	if !h.admitCloseWaiter(&h.stopWG) {
 		return ErrClosed
 	}
+	defer h.stopWG.Done()
 
 	v, exists := h.nodes.Load(shardID)
 	if !exists {
@@ -6814,6 +6826,7 @@ func (h *Host) stopNode(ns *nodeState, shardID uint64) error {
 	// RemoveData can never report OnNodeDeleted ahead of the unload.
 	defer h.closingShards.CompareAndDelete(shardID, ns)
 	closeErr := h.teardownShard(ns, shardID, ErrAborted)
+	h.recordStopCloseErr(closeErr)
 
 	// Fire OnNodeUnloaded event listener.
 	if el := h.cfg.EventListener; el != nil && el.OnNodeUnloaded != nil {
@@ -6825,6 +6838,73 @@ func (h *Host) stopNode(ns *nodeState, shardID uint64) error {
 
 	h.logger.Info("shard stopped", "shard_id", shardID)
 	return closeErr
+}
+
+// admitCloseWaiter admits a call Close must wait for into wg, as RemoveData
+// is admitted into removeDataWG: Close sets h.closed and then takes
+// admitMu.Lock, so every call counted here before that barrier is joined by
+// Close, and every later one sees h.closed and is refused. It reports false
+// for a refused call.
+func (h *Host) admitCloseWaiter(wg *sync.WaitGroup) bool {
+	h.admitMu.RLock()
+	defer h.admitMu.RUnlock()
+	if h.closed.Load() {
+		return false
+	}
+	wg.Add(1)
+	return true
+}
+
+// recordStopCloseErr keeps the state machine Close error of a stop that ended
+// after Close began, for Close to join into its result. A stop that ended
+// before is reported to its caller only; Close reads the record after it has
+// joined stopWG, so a stop that sees h.closed here is always read.
+func (h *Host) recordStopCloseErr(err error) {
+	if err == nil || !h.closed.Load() {
+		return
+	}
+	h.stopCloseErrMu.Lock()
+	h.stopCloseErr = errors.Join(h.stopCloseErr, err)
+	h.stopCloseErrMu.Unlock()
+}
+
+// awaitCloseWaiters joins the RemoveData, StopShard, StopReplica and
+// ImportSnapshot calls admitted before Close began and returns the state
+// machine Close errors of the stops among them. Close calls it after the
+// engine has stopped: the listener dispatcher has then run out, so a stop
+// called from a dispatched listener has already returned and no call waits
+// for itself.
+func (h *Host) awaitCloseWaiters() error {
+	h.removeDataWG.Wait()
+	h.stopWG.Wait()
+	h.importWG.Wait()
+	h.stopCloseErrMu.Lock()
+	defer h.stopCloseErrMu.Unlock()
+	return h.stopCloseErr
+}
+
+// closeWaitWarnAfter is how long a wait in Close that ShutdownTimeout does not
+// bound may run before Close reports it, as the apply worker does for a state
+// machine's Apply.
+const closeWaitWarnAfter = 2 * time.Second
+
+// waitWarnSlow runs wait and logs msg once at WARN if it has not returned
+// after closeWaitWarnAfter. It still waits for wait to return.
+func (h *Host) waitWarnSlow(wait func(), msg string) {
+	done := make(chan struct{})
+	go func() {
+		wait()
+		close(done)
+	}()
+	timer := time.NewTimer(closeWaitWarnAfter)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return
+	case <-timer.C:
+	}
+	h.logger.Warn(msg, "waited", closeWaitWarnAfter)
+	<-done
 }
 
 // teardownShard releases every resource a loaded shard holds. The caller
@@ -10420,6 +10500,44 @@ func (h *Host) resolveImportDataDir(shardID, replicaID uint64, iopts importOptio
 // Concurrent imports of one shard are serialised, so the checks above cannot be
 // interleaved with another import's writes.
 func (h *Host) ImportSnapshot(ctx context.Context, shardID uint64, r io.Reader, opts ...ImportOption) error {
+	// Admitted as RemoveData is, so Close waits for the import before it
+	// closes the LogDB and releases NodeHostDir. Close cancels the import's
+	// context when it begins; the import then rolls back and returns
+	// ErrClosed. Any other error is joined with ErrClosed, not replaced: once
+	// the snapshot is recorded the import does not roll back, and its error
+	// (a failed log floor advance, say) is what tells the caller to repeat it.
+	if !h.admitCloseWaiter(&h.importWG) {
+		return ErrClosed
+	}
+	defer h.importWG.Done()
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	go func() {
+		select {
+		case <-h.closeStartC:
+			cancel(ErrClosed)
+		case <-ctx.Done():
+		}
+	}()
+	err := h.importSnapshot(ctx, shardID, r, opts...)
+	if err == nil {
+		return nil
+	}
+	// Close has begun when closeStartC is closed, whether or not the watcher
+	// above has cancelled ctx yet.
+	select {
+	case <-h.closeStartC:
+	default:
+		return err
+	}
+	if errors.Is(err, ErrCanceled) || errors.Is(err, context.Canceled) || errors.Is(err, ErrClosed) {
+		return ErrClosed
+	}
+	return errors.Join(ErrClosed, err)
+}
+
+// importSnapshot is ImportSnapshot once the call is admitted.
+func (h *Host) importSnapshot(ctx context.Context, shardID uint64, r io.Reader, opts ...ImportOption) error {
 	replicaID, err := h.importPreflight(ctx, shardID)
 	if err != nil {
 		return err
@@ -11864,8 +11982,12 @@ func (h *Host) Close() error {
 		// launched before exiting. The transport is still up, so these sends
 		// complete normally. Because no new sends can be started after
 		// engine.Stop(), this Wait() races with no concurrent Add.
+		// The wait has no timeout: each send ends when it completes or a
+		// chunk deadline passes.
 		if ts, ok := h.sender.(*transportSender); ok {
-			ts.Wait()
+			h.waitWarnSlow(ts.Wait, "host close still waiting for snapshot sends; "+
+				"each ends when it completes or a chunk deadline passes, and "+
+				"ShutdownTimeout does not bound this wait")
 		}
 
 		// Stop the transport last, after all snapshot sends have drained,
@@ -11972,13 +12094,18 @@ func (h *Host) Close() error {
 			h.closingShards.CompareAndDelete(ns.shardID, ns)
 		}
 
-		// Join every admitted RemoveData before the LogDB it retires replicas
-		// in is closed and NodeHostDir, where it deletes snapshots and clears
-		// its intent, is released. The admitMu barrier waits out a call
-		// between its h.closed check and its count; later calls see h.closed.
+		// Join every admitted RemoveData, StopShard, StopReplica and
+		// ImportSnapshot before the LogDB they write is closed and
+		// NodeHostDir, where they delete or write snapshots, is released.
+		// A stop Close did not claim still closes its state machine, and its
+		// Close error is joined into this result as well as returned to the
+		// stop's caller. An import was cancelled when Close began, but one
+		// whose reader is blocked in Read holds Close until Read returns.
+		// The admitMu barrier waits out a call between its h.closed check
+		// and its count; later calls see h.closed.
 		h.admitMu.Lock()
 		h.admitMu.Unlock() //nolint:staticcheck // empty critical section is the admission barrier
-		h.removeDataWG.Wait()
+		closeErr = errors.Join(closeErr, h.awaitCloseWaiters())
 
 		// The host's own key rotation loop has stopped, so the pins of imports
 		// that kept their directory are released here.
@@ -13545,11 +13672,13 @@ func (h *Host) SyncRequestSnapshot(ctx context.Context, shardID uint64, opt Snap
 // ErrShardNotReady until StopShard's teardown has unloaded the node; the
 // caller retries.
 //
-// RemoveData does not wait for another operation that holds the shard. It
-// returns ErrImportInProgress while an ImportSnapshot, a RelocateReplica or
-// another RemoveData of the shard runs, and ErrShardNotReady while a
-// StartShard of it runs, whichever replica of the shard that operation is
-// for. Nothing is changed by the refused call; the caller retries.
+// RemoveData does not wait for another operation that holds the shard: it
+// tries the shard's import lock once. When an ImportSnapshot, a
+// RelocateReplica, another RemoveData or a StartShard of the shard holds the
+// lock at that moment, whichever replica of the shard it is for, the call is
+// refused with nothing changed: with ErrShardNotReady if a StartShard of the
+// shard has begun when the refusal is decided, with ErrImportInProgress
+// otherwise. The caller retries either.
 func (h *Host) RemoveData(shardID, replicaID uint64) error {
 	// Admit the call into removeDataWG under admitMu: Close sets h.closed and
 	// then takes admitMu.Lock, so every call admitted before that barrier is
@@ -13719,9 +13848,10 @@ func (h *Host) SyncRemoveData(ctx context.Context, shardID, replicaID uint64) er
 // at most one replica per shard, this validates the replicaID matches
 // and stops that replica through the shard stop logic.
 func (h *Host) StopReplica(shardID, replicaID uint64) error {
-	if h.closed.Load() {
+	if !h.admitCloseWaiter(&h.stopWG) {
 		return ErrClosed
 	}
+	defer h.stopWG.Done()
 
 	v, exists := h.nodes.Load(shardID)
 	if !exists {
@@ -15777,7 +15907,10 @@ func (h *Host) snapshotRecordMayName(shardID, replicaID uint64, dir string) bool
 // differ, so a comparison that ignores it is meaningless. The index is read
 // just before the hash and nothing stops an apply in between, so the hash can
 // cover a newer state than the index says, and healthy replicas can report
-// one index with different hashes. Compare with no proposals in flight.
+// one index with different hashes. That no proposal is in flight does not
+// rule this out: a follower can apply a write after the write was
+// acknowledged. Pause writes, wait until every compared replica has applied
+// through the same final committed index, and only then read the hashes.
 //
 // This is a diagnostic, not a hot path: it hashes the whole state machine.
 func (h *Host) StateMachineHash(shardID uint64) (hash uint64, appliedIndex uint64, ok bool, err error) {
@@ -15791,10 +15924,9 @@ func (h *Host) StateMachineHash(shardID uint64) (hash uint64, appliedIndex uint6
 	if ns.rsm == nil {
 		return 0, 0, false, ErrShardNotFound
 	}
-	// The index is read just before the hash, and nothing stops an apply in
-	// between: the hash can then cover a newer state than the index says, so
-	// healthy replicas can report one index with different hashes. Callers
-	// compare with no proposals in flight.
+	// The index is read first, so it is never newer than the state the hash
+	// covers. An apply between the two reads pairs an older index with a newer
+	// state, which a comparison at that index sees as a false divergence.
 	appliedIndex = ns.rsm.LastApplied()
 	hash, ok, err = ns.rsm.GetHash()
 	if err != nil {

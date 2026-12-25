@@ -978,7 +978,7 @@ does not hold, or for an identity the artifact's tombstones hold, is refused.
 
 | Error | Condition |
 |---|---|
-| `ErrClosed` | Host closed |
+| `ErrClosed` | Host closed, including a `Close` that began while the import ran: `Close` cancels the import, which rolls back, and waits for it. A reader blocked in `Read` holds `Close` until `Read` returns. An error the import met other than the cancellation is returned joined with `ErrClosed` (`errors.Is` reaches both); an import whose snapshot was already recorded is not rolled back, and is repeated with the same artifact |
 | `ErrCanceled` / `ErrTimeout` | `ctx` had already ended, or ended while the call waited for the shard or read the artifact. Nothing is recorded by this call |
 | `ErrDiskFull` | The WAL volume is reported full |
 | `ErrShardPaused` | The shard is loaded and paused |
@@ -1722,6 +1722,21 @@ that writes were lost.
 
 A concurrent or repeated `Close` blocks until the running shutdown finishes, then
 returns the same error.
+
+`Close` waits for a `StopShard` or `StopReplica` already running when it began.
+The stopped state machine's `Close` error is returned to the stop's caller and
+joined into `Close`'s result. It also cancels an `ImportSnapshot` already
+running, which returns `ErrClosed`, and waits for it before it releases
+`NodeHostDir`. A reader blocked in `Read` holds `Close` until `Read` returns. A
+snapshot send still running when the engine stops is waited for with no
+timeout; it ends when it completes or a chunk deadline passes, so a large send
+that keeps making progress holds `Close` for the whole transfer, and `Close`
+logs a WARN once the wait passes 2 seconds.
+
+Because `Close` waits for these, it must not be called from an
+`OnNodeUnloaded` or `OnNodeDeleted` listener, from a state machine's `Close`, or
+from an import's reader: each runs inside the stop, `RemoveData` or import that
+`Close` waits for, so both wait for each other and neither returns.
 
 Order: mark the host closed and fire `OnNodeHostShuttingDown` (first caller
 only), hand off leadership of the shards this host leads that have another
@@ -3092,7 +3107,10 @@ change or readiness notification is re-published on the next tick, and any
 other dispatched notification is dropped and logged at ERROR
 (`listener notification dropped`, naming the event). Other callbacks run synchronously with the operation that produced
 them; connection and snapshot-transfer callbacks run on a helper goroutine that the
-transport waits for. Every callback must return promptly.
+transport waits for. Every callback must return promptly. `OnNodeUnloaded` runs inside the
+`StopShard` or `StopReplica` that `Close` waits for, and `OnNodeDeleted` inside
+the `RemoveData` it waits for, so neither may call `Close`: the two calls would
+wait for each other.
 
 Raft events:
 
