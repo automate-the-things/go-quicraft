@@ -1623,29 +1623,63 @@ func TestReceiveChunks_StopDuringBlockedReadCountedAsShutdown(t *testing.T) {
 	}
 }
 
+// TestReceiveChunks_InvalidFrameHeaderCountedAsMalformed verifies that a
+// chunk frame header that was read in full but fails validation (here a bad
+// magic byte) is counted once as malformed, whether or not the transport is
+// stopping: the read succeeded, so the stop did not cause the failure.
+func TestReceiveChunks_InvalidFrameHeaderCountedAsMalformed(t *testing.T) {
+	chunks := incompleteTransferChunks(2, 3)
+	data := buildChunkFrames(t, chunks)
+	first := len(buildChunkFrames(t, chunks[:1]))
+	data[first] ^= 0xFF
+	t.Run("stopping", func(t *testing.T) {
+		stopC := make(chan struct{})
+		reader := &testChunkReader{data: data, mark: first + FrameHeaderSize, reached: stopC}
+		assertIncompleteTransferCounted(t, reader, 3, stopC, snapshotRejectMalformed)
+	})
+	t.Run("running", func(t *testing.T) {
+		assertIncompleteTransferCounted(t, &testChunkReader{data: data}, 3, make(chan struct{}), snapshotRejectMalformed)
+	})
+}
+
 // TestProcessSnapshotHeader_StopCountedAsShutdown verifies that a snapshot
-// header read that fails while the transport is stopping is counted once as
-// shutdown, unattributed (shard 0).
+// header read, or the discard of its extended header, that fails while the
+// transport is stopping is counted once as shutdown, unattributed (shard 0).
 func TestProcessSnapshotHeader_StopCountedAsShutdown(t *testing.T) {
-	rec := &dropRecorder{}
-	tr, err := NewQUICTransport(Config{
-		ListenAddress: ":0",
-		DeploymentID:  42,
-		MTLSConfig:    testMTLSConfig(t),
-		Metrics:       rec,
-	}, newTestHandler(), registry.NewRegistry())
-	if err != nil {
-		t.Fatalf("NewQUICTransport: %v", err)
+	cases := []struct {
+		name      string
+		data      []byte
+		headerLen uint32
+	}{
+		// The snapshot header itself cannot be read.
+		{"header", make([]byte, 5), SnapshotHeaderSize},
+		// The header is read, then the discard of the extended header
+		// fails.
+		{"extended header discard", make([]byte, SnapshotHeaderSize+4), SnapshotHeaderSize + 16},
 	}
-	tr.snapshotRecv.metrics = rec
-	close(tr.stopC)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := &dropRecorder{}
+			tr, err := NewQUICTransport(Config{
+				ListenAddress: ":0",
+				DeploymentID:  42,
+				MTLSConfig:    testMTLSConfig(t),
+				Metrics:       rec,
+			}, newTestHandler(), registry.NewRegistry())
+			if err != nil {
+				t.Fatalf("NewQUICTransport: %v", err)
+			}
+			tr.snapshotRecv.metrics = rec
+			close(tr.stopC)
 
-	reader := &errReader{data: make([]byte, 5), err: &quic.StreamError{ErrorCode: QUICStreamErrShutdown}}
-	tr.processSnapshotHeader(nil, reader, SnapshotHeaderSize)
+			reader := &errReader{data: tc.data, err: &quic.StreamError{ErrorCode: QUICStreamErrShutdown}}
+			tr.processSnapshotHeader(nil, reader, tc.headerLen)
 
-	got := rec.rejects()
-	if len(got) != 1 || got[0].shardID != 0 || got[0].reason != string(snapshotRejectShutdown) {
-		t.Fatalf("IncSnapshotsRejected calls = %+v, want one {shard 0, %q}", got, snapshotRejectShutdown)
+			got := rec.rejects()
+			if len(got) != 1 || got[0].shardID != 0 || got[0].reason != string(snapshotRejectShutdown) {
+				t.Fatalf("IncSnapshotsRejected calls = %+v, want one {shard 0, %q}", got, snapshotRejectShutdown)
+			}
+		})
 	}
 }
 

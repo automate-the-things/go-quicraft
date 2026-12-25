@@ -7,10 +7,12 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
+	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
 )
 
 // TestCompactionOverhead_ReadsSuffixWithinBudget checks that the kept
@@ -109,9 +111,130 @@ func TestByteSnapshot_UnverifiableRecordedArtifactRemovesNothing(t *testing.T) {
 	}
 }
 
+// TestByteSnapshot_EmptyPathRecordNeedsResolvedArtifact: a byte-triggered
+// retry that compacts against a record with no Filepath verifies the artifact
+// recovery would resolve for it, the snapshot-<index> directory, unless the
+// replica is a witness. An empty path alone is no witness: with no directory
+// or a damaged artifact the retry removes nothing and backs off; with a good
+// artifact it compacts; a witness compacts with no artifact at all.
+func TestByteSnapshot_EmptyPathRecordNeedsResolvedArtifact(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		witness bool
+		break_  func(t *testing.T, dir string)
+		wantOK  bool
+	}{
+		{"no directory", false, removeArtifactDir, false},
+		{"damaged", false, damageArtifact, false},
+		{"good", false, func(*testing.T, string) {}, true},
+		{"witness", true, removeArtifactDir, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ldb := newByteLogDB()
+			ldb.setEntries(7, 1, uniformLens(60, 1000))
+			ldb.failRemoves = 1
+			p, advance := newByteRetryPool(t, ldb)
+			cfg := config.Config{ShardID: 7, ReplicaID: 1, SnapshotLogBytes: 20_000, CompactionOverhead: 5, IsWitness: tc.witness}
+			node := NewNode(nil, nil, nil, cfg, newSnapshotTestSnapshotter(60), t.TempDir(), nil)
+			node.lastApplied.Store(60)
+			if !p.maybeSnapshotByBytes(node) {
+				t.Fatal("no snapshot requested at the trigger")
+			}
+			if res := awaitSnapshotResult(t, p, "first save"); res.err != nil || res.index != 60 {
+				t.Fatalf("first save = (%d, %v), want (60, nil)", res.index, res.err)
+			}
+			rec, err := ldb.GetSnapshot(7, 1)
+			if err != nil || rec.Index != 60 || rec.Filepath == "" {
+				t.Fatalf("recorded snapshot = (%+v, %v), want one at 60 with an artifact", rec, err)
+			}
+			bare := rec
+			bare.Filepath = ""
+			ldb.snapshotTestLogDB.mu.Lock()
+			ldb.snapshots[7] = bare
+			ldb.snapshotTestLogDB.mu.Unlock()
+			tc.break_(t, rec.Filepath)
+
+			advance(time.Second)
+			if !p.maybeSnapshotByBytes(node) {
+				t.Fatal("no retry after the backoff")
+			}
+			res := awaitSnapshotResult(t, p, "retry")
+			removed := ldb.removedTo()
+			if tc.wantOK {
+				if res.err != nil || removed == 0 {
+					t.Fatalf("retry: err %v, compacted to %d; want a compaction", res.err, removed)
+				}
+				return
+			}
+			if res.err == nil {
+				t.Fatal("a record with no Filepath and an unusable artifact compacted without an error")
+			}
+			if removed != 0 {
+				t.Fatalf("compacted to %d, want nothing removed", removed)
+			}
+			if !p.byteRetryPending(node) {
+				t.Fatal("no backoff after the failed retry")
+			}
+		})
+	}
+}
+
+// removeArtifactDir removes a recorded snapshot's directory.
+func removeArtifactDir(t *testing.T, dir string) {
+	t.Helper()
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatalf("remove artifact: %v", err)
+	}
+}
+
+// unboundedReadLogDB records every read of more than one entry that passes
+// a byte limit of 0, which the stores take as no limit.
+type unboundedReadLogDB struct {
+	*byteLogDB
+	mu        sync.Mutex
+	unbounded [][2]uint64
+}
+
+func (db *unboundedReadLogDB) IterateEntries(entries []logdb.Entry, size uint64, shardID, replicaID, low, high, maxSize uint64) ([]logdb.Entry, uint64, error) {
+	if maxSize == 0 && high-low > 1 {
+		db.mu.Lock()
+		db.unbounded = append(db.unbounded, [2]uint64{low, high})
+		db.mu.Unlock()
+	}
+	return db.byteLogDB.IterateEntries(entries, size, shardID, replicaID, low, high, maxSize)
+}
+
+// TestKeptSuffix_ExactFitBatchPassesNoZeroLimit: when the newest batch uses
+// the budget up exactly, the kept suffix is that batch, and no further read
+// asks for the large older entries with a byte limit of 0.
+func TestKeptSuffix_ExactFitBatchPassesNoZeroLimit(t *testing.T) {
+	const small, large = 100, 100_000
+	inner := newByteLogDB()
+	lens := append(uniformLens(2*keptSuffixBatch, large), uniformLens(keptSuffixBatch, small)...)
+	inner.setEntries(7, 1, lens)
+	ldb := &unboundedReadLogDB{byteLogDB: inner}
+	p := newSnapshotPool(1, ldb, nil, nil, nil, make(chan struct{}), nil)
+	req := snapshotRequest{shardID: 7, replicaID: 1}
+	budget := keptSuffixBatch * testEntryBytes(small)
+	n, ok := p.keptSuffixByBytes(req, 1, uint64(len(lens))+1, budget)
+	if !ok || n != keptSuffixBatch {
+		t.Fatalf("kept (%d, %v), want (%d, true)", n, ok, keptSuffixBatch)
+	}
+	ldb.mu.Lock()
+	defer ldb.mu.Unlock()
+	if len(ldb.unbounded) != 0 {
+		t.Fatalf("multi-entry reads with a byte limit of 0: %v", ldb.unbounded)
+	}
+}
+
 // hostileLogHandler is a slog handler that panics or ends its goroutine on
-// the byte-trigger backoff record.
-type hostileLogHandler struct{ goexit bool }
+// the byte-trigger backoff record. It closes ran first, so a test can wait
+// for it to have run before it restores the default logger.
+type hostileLogHandler struct {
+	goexit bool
+	ran    chan struct{}
+	once   *sync.Once
+}
 
 func (hostileLogHandler) Enabled(context.Context, slog.Level) bool { return true }
 
@@ -119,6 +242,7 @@ func (h hostileLogHandler) Handle(_ context.Context, r slog.Record) error {
 	if r.Message != "byte-triggered snapshot backing off" {
 		return nil
 	}
+	h.once.Do(func() { close(h.ran) })
 	if h.goexit {
 		runtime.Goexit()
 	}
@@ -138,7 +262,8 @@ func TestByteSnapshot_HostileLogHandlerReleasesSlots(t *testing.T) {
 	}{{"panic", false}, {"goexit", true}} {
 		t.Run(tc.name, func(t *testing.T) {
 			prev := slog.Default()
-			slog.SetDefault(slog.New(hostileLogHandler{goexit: tc.goexit}))
+			h := hostileLogHandler{goexit: tc.goexit, ran: make(chan struct{}), once: new(sync.Once)}
+			slog.SetDefault(slog.New(h))
 			t.Cleanup(func() { slog.SetDefault(prev) })
 
 			ldb := newByteLogDB()
@@ -165,6 +290,14 @@ func TestByteSnapshot_HostileLogHandlerReleasesSlots(t *testing.T) {
 			}
 			if !p.byteRetryPending(node) {
 				t.Fatal("no backoff recorded")
+			}
+			// The backoff is logged off the worker: wait for the handler
+			// to have run, so the cleanup restores the default logger only
+			// after the record reached it.
+			select {
+			case <-h.ran:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the backoff record never reached the log handler")
 			}
 		})
 	}

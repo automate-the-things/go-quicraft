@@ -40,8 +40,10 @@ that never outlives the host that wrote it.
 
 `Decrypt` selects the cipher by epoch, not from the ciphertext header, and
 under HKDFV2 the algorithm is baked into key derivation. So a data directory
-restored onto a machine without AES-NI, or a node added to a cluster whose CPUs
-differ, reads back as `ErrDecryptionFailed` with nothing to point at.
+restored onto a machine that picks another algorithm cannot be read there:
+`SetSealedRootKey` refuses the blob with `*AlgorithmMismatchError`, and a blob
+that records no algorithm loads and then fails every read with
+`ErrDecryptionFailed`.
 
 ```go
 cfg := seal.DefaultBarrierConfig(deploymentID)
@@ -239,7 +241,9 @@ if err := barrier.Seal(); err != nil {
 if err := barrier.Reset(); err != nil {
 	return err // ErrResetNotFirstBoot if this was not a fresh Initialize
 }
-// Delete any blob you already persisted, then Initialize again.
+// Delete any blob you already persisted, and set your epoch record back to
+// zero if this boot raised it (nothing was written under the discarded key),
+// then Initialize again.
 ```
 
 `barrier.Reset` only works on a first boot: a key this process created with
@@ -383,7 +387,9 @@ need, the value for `PurgeEpochsBefore`. It lags the current epoch for as long
 as older segments stay live, and a floor that lags accepts every retired sealed
 state at or above it.
 
-Raise the protected record durably and only ever upward; never lower it.
+Raise the protected record durably and only ever upward; never lower it for the
+same barrier. A new barrier needs a new record
+([Respond to a key compromise](#respond-to-a-key-compromise)).
 `CurrentEpoch` after `Initialize` of a fresh barrier is its first value, and
 after every rotation the value `Rotate` returns is the epoch to raise it to,
 but only from a `Rotate` whose starting epoch was established independently of
@@ -532,16 +538,21 @@ n, err := barrier.PurgeEpochsBefore(ctx, minEpoch)
 The three inputs are yours: the oldest epoch any retained WAL segment, any
 retained snapshot and any transfer in progress still needs.
 
-**Do this.** It is not housekeeping. Every restart without an injected
-invocation counter costs you one epoch, and `KnownEpochs` grows by one each
-time. At 4096 epochs `Rotate` is refused with `ErrKnownEpochsExhausted`; the
+**Do this.** It is not housekeeping. Every restart with a `StatePersister` and
+the default invocation counter costs you one epoch, and `KnownEpochs` grows by
+one each time. At 4096 epochs `Rotate` is refused with `ErrKnownEpochsExhausted`; the
 next restart then cannot rotate either, so the node still loads and decrypts but
 every encrypting write fails with `ErrInvocationLimitExceeded` until you purge
 and rotate. A node in a crash loop gets there quickly. The barrier logs at ERROR
-once the set passes half the bound.
+when the set is past half the bound, but only after the rotation that `Unseal`
+forces to restore the invocation budget. An ordinary `Rotate` does not log it,
+and neither does a barrier with an injected `InvocationCounter` or with counting
+disabled, so a long-running process must purge on its own schedule.
 
 The host also purges, at two moments, and never an epoch that retained log
-records or snapshots still need:
+records or the latest recorded snapshot of a replica still need. The older
+snapshots of a replica that is not running are not counted, so a purge can leave
+them undecryptable:
 
 - **After a snapshot is saved**, whatever `HostConfig.MaxRetainedEpochs` says:
   every epoch older than the oldest one retained data still needs. This covers
@@ -590,8 +601,14 @@ replicas are not exposed by this one's key):
    carries the re-encrypted file's size ([log storage](../log-storage/user.md),
    [snapshots](../snapshots/user.md)). If the copy fails or is interrupted,
    delete the destination and start again: a partial copy opens without an error.
-3. Verify the destination, swap it into place, persist the new barrier's
-   sealed blob (`SealedRootKeyData`), then destroy the old blob and every backup of it. Snapshot
+3. Verify the destination, swap it into place, and persist the new barrier's
+   sealed blob (`SealedRootKeyData`). If you keep a `MinEpoch` record, start a
+   new one for the new barrier, set to the new barrier's `CurrentEpoch()`.
+   Epochs of two barriers are not comparable: the new one starts at 1, so with
+   the old barrier's record as `MinEpoch` the next restart refuses the new blob
+   with `ErrSealedEpochRollback`. This is the one case in which the value goes
+   down, and it goes with a new root key.
+   Then destroy the old blob and every backup of it. Snapshot
    artifacts exported by `ExportSnapshot` are plaintext and are not covered
    by either key; treat them by your own backup policy.
 4. Start the host with the new barrier.
@@ -599,7 +616,8 @@ replicas are not exposed by this one's key):
 Rather than re-encrypting, you can replace the node's replicas under new
 replica IDs on empty storage with a freshly initialised barrier
 ([Replace a replica whose storage is lost](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost));
-the old key then protects nothing the node still holds.
+the old key then protects nothing the node still holds. Start a new `MinEpoch`
+record for that barrier too.
 
 Re-wrapping the sealed root key (a passphrase change, a rekey, a new share
 split) protects the blob against future theft but does not change the root key,
@@ -635,10 +653,22 @@ The excluded tree still runs under `make verify-fips-exempt` at
 `GODEBUG=fips140=on`, so it is gated at a weaker mode rather than left
 unmeasured.
 
-To migrate an existing deployment into FIPS: unseal once with a non-FIPS build
-and re-seal with `NewSoftwareStrategyFIPS`, which stamps PBKDF2-SHA256 into the
-metadata and unseals identically in either build. A FIPS build cannot unseal a
-root key wrapped under Argon2id.
+To migrate an existing deployment into FIPS, rewrap the root key with a non-FIPS
+build. `Barrier.Seal()` does not rewrap anything.
+
+1. With the host stopped and the barrier unsealed, take the root key with
+   `RootKeyProtected`. Wrap it with `SealRootKeyProtected` of a strategy from
+   `NewSoftwareStrategyFIPS`, then destroy it.
+2. Copy the barrier's state from `SealedRootKeyData()` into the new blob:
+   `Version`, `Epoch`, `KnownEpochs`, `Salt`, `HKDFVersion`, `Algorithm` and
+   `LoadGeneration`.
+3. Call `StampSealedStateMAC` on the new blob last, and persist it.
+4. Confirm that it unseals before you deploy the FIPS build.
+
+Use the same iteration count at every later unseal: the blob does not record
+it. A FIPS build cannot unseal a root key wrapped under Argon2id, and it cannot
+read data written under ChaCha20-Poly1305 or XChaCha20-Poly1305: that data must
+be re-encrypted under a new AES-GCM barrier.
 
 ## Run without encryption
 
@@ -689,8 +719,12 @@ blob.
 
 **`ErrBarrierSuperseded`**: another process loaded the same sealed blob. This
 barrier has stopped encrypting, permanently, and sealing and unsealing again
-will not clear it. Find the second process. Exactly one process must own a
-sealed blob at a time; the fence detects the violation but is not a lock. A
+will not clear it. Find the second process and stop it. Then restart this
+process, or build a new `Barrier`, and load the newest blob: a superseded
+barrier never recovers, although it still decrypts until it is sealed. The
+barrier learns of the other owner only when it is handed the newer blob, so the
+absence of this error does not prove that there is one owner. Exactly one
+process must own a sealed blob at a time; the fence detects the violation but is not a lock. A
 `Host` already holds an exclusive lock on its `NodeHostDir` and `WALDir`
 (`ErrDirLocked`), which covers a blob persisted inside them; a blob persisted
 anywhere else needs its own exclusive lock or a compare-and-swap persister.
@@ -705,7 +739,10 @@ loaded it again and got `ErrBarrierSuperseded`, restart the process.
 
 **`ErrSealedEpochRollback`**: the blob you loaded is older than `MinEpoch`, or
 older than the state the barrier already holds. Either you restored a backup, or
-someone rolled the file back. Do not lower `MinEpoch` to make it load.
+someone rolled the file back. Do not lower `MinEpoch` to make it load. The one
+exception is a barrier you have just replaced with a newly initialized one: its
+record starts again
+(see [Respond to a key compromise](#respond-to-a-key-compromise)).
 
 **`ErrSealedStateUnauthenticated`**: the blob has no `StateMAC`, or its MAC does
 not verify. Do not delete anything: the data is often recoverable. Check in this
@@ -726,23 +763,27 @@ order:
 rotated past epoch 1. `Reset` is only a first-boot rollback; there is no way to
 discard a key that has been used beyond that.
 
-**`ErrDecryptionFailed` on data that used to read**: most often an algorithm
-mismatch (see "Pin the algorithm"), or a positional context that does not
-reproduce the one used at encrypt time. The error is deliberately generic and
-will not tell you which; that is the anti-oracle design. Check
-`SealedRootKey.Algorithm` against `BarrierConfig.Algorithm` first, then the
-context bytes. **Never** retry the decrypt without the context.
+**`ErrDecryptionFailed` on data that used to read**: a positional context that
+does not reproduce the one used at encrypt time, an epoch the barrier no longer
+holds (purged), a corrupted frame, or data of another barrier. The error is
+deliberately generic and will not tell you which; that is the anti-oracle
+design. Check the context bytes first. An algorithm mismatch gives this error
+only when `SealedRootKey.Algorithm` is zero; otherwise `SetSealedRootKey` has
+already refused it. **Never** retry the decrypt without the context.
 
 **`ErrTooManyKnownEpochs` and the node will not start**: the blob names more
 than 4096 epochs. `Rotate` never writes such a blob, so it was edited, corrupted
 or written by something else. Restore the genuine sealed state.
 
 **`ErrContextAADUnsupported` at startup**: `RequireContextAAD` is set and the
-barrier cannot bind. Ask `ContextBinding()` for which of the three reasons:
-`ContextBindingUnsupported` (a delegated encryptor with no AAD capability),
-`ContextBindingPlaintext` (`StrategyNone`), or `ContextBindingUnresolved` (the
-barrier is not unsealed yet). `IsHardwareMode()` cannot distinguish the first
-two; `IsPlaintextMode()` can.
+barrier cannot bind. The setup was refused, so the barrier is not unsealed and
+`ContextBinding()` reports only `ContextBindingUnresolved`. Read the ERROR line
+`barrier setup refused; RequireContextAAD is set but the barrier cannot
+authenticate caller context`. Its `binding` field is `unsupported` (a delegated
+encryptor with no AAD capability, or one that declares it and failed the probe)
+or `plaintext` (`StrategyNone`). Use an encryptor that authenticates the AAD or
+a strategy that leaves encryption to the barrier; clear `RequireContextAAD` only
+if you accept frames without positional binding.
 
 **A log line saying a delegated encryptor declares `AADSymmetricEncrypter` but
 does not authenticate the AAD**: the behavioural probe caught a false claim.

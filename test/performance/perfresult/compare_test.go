@@ -131,6 +131,37 @@ func TestCompareMultipleSystems(t *testing.T) {
 	}
 }
 
+// TestCompareTieHasNoWinner: results are held in a map, so a tie decided by
+// the first system seen would name a different winner from run to run.
+func TestCompareTieHasNoWinner(t *testing.T) {
+	const runs = 100
+	add := func(ct *ComparisonTable, system string, ops int, p99 time.Duration) {
+		rec := NewLatencyRecorder(1)
+		rec.Record(p99)
+		suite := NewBenchmarkSuite(system, "1.0.0")
+		suite.AddResult(ScenarioProposeSEQWAL, ops, time.Second, rec)
+		ct.Add(suite)
+	}
+	check := func(ct *ComparisonTable, want string) {
+		t.Helper()
+		for i := range runs {
+			sc := ct.Compare().Scenarios[0]
+			if sc.ThroughputWinner != want || sc.LatencyWinner != want {
+				t.Fatalf("run %d: throughput winner %q, latency winner %q, want %q for both",
+					i, sc.ThroughputWinner, sc.LatencyWinner, want)
+			}
+		}
+	}
+
+	ct := NewComparisonTable()
+	add(ct, "quicraft", 1000, time.Millisecond)
+	add(ct, "etcd", 1000, time.Millisecond)
+	check(ct, "")
+
+	add(ct, "dragonboat", 2000, time.Microsecond)
+	check(ct, "dragonboat")
+}
+
 func TestCompareThroughputHigherWins(t *testing.T) {
 	ct := NewComparisonTable()
 
@@ -252,10 +283,10 @@ func TestFindWinnerAllZeroValues(t *testing.T) {
 		"b": {OpsPerSec: 0},
 	}
 	mc := metricComparators["throughput"]
-	winner := findWinner(results, mc)
-	// All values are 0, so no winner should be found.
-	if winner != "" {
-		t.Fatalf("expected empty winner for all-zero values, got %q", winner)
+	winner, tied := findWinner(results, mc)
+	// All values are 0, so there is no data to win or tie on.
+	if winner != "" || tied {
+		t.Fatalf("expected no winner and no tie for all-zero values, got %q, tied %t", winner, tied)
 	}
 }
 

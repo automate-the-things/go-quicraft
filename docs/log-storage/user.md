@@ -67,8 +67,9 @@ func main() {
 ```
 
 `NewHost` creates both directories. After the run, `data/wal` holds `LOCK`,
-`WALFORMAT` and one directory per log shard; Raft shard 1 is in
-`shard-1/000000.log`. Run the program again and it replays that log.
+`WALFORMAT` and one directory for each log shard in use, here only `shard-1`.
+The log of Raft shard 1 is in `shard-1/000000.log`. Run the program again and it
+replays that log.
 
 For a real node, encrypt the log ([Encrypt it](#encrypt-it)), configure the
 transport ([Form a multi-node shard](../multi-group-host/user.md#form-a-multi-node-shard))
@@ -97,6 +98,12 @@ that says neither (`ErrAtRestEncryptionUnspecified`) or both `WithoutEncryption`
 and `WithBarrier` (`ErrAtRestEncryptionConflict`), so you never get plaintext by
 leaving an option out. `WithShardBarriers` is a per-shard axis and combines with
 either host-wide choice.
+
+The default WAL takes one barrier. With `WithShardBarriers` and no
+`WithBarrier`, `NewHost` fails with `ErrShardBarriersPlaintextWAL` unless you
+pass a `LogDB` that encrypts per shard (`WithLogDB`). With both, the default WAL
+encrypts the log under the host-wide barrier, and the per-shard barriers cover
+snapshots only.
 
 The host's barrier is wired only into the default WAL. If you pass your own
 store together with `WithBarrier`, that store must itself report that it is
@@ -142,9 +149,18 @@ cfg.EventListener = &config.EventListener{
 }
 ```
 
+`MaxWALDiskSize` and the two callbacks apply only to the WAL that `NewHost`
+opens itself. With `WithLogDB` the host does not watch the disk, refuses no
+proposals for it and does not call them. Give a WAL you open yourself its own
+ceiling with `waldb.WithDiskMonitorOpts(maxBytes, ...)`, and its alerts with
+`waldb.WithOnWarning` and `waldb.WithOnFull` in the same call. That ceiling
+refuses writes at 95%, which fails the shard; proposals are not refused at 90%
+first.
+
 The ceiling is compared with the used space of the whole filesystem holding the
 WAL (Linux `statfs`), not with the WAL's own size, so other files on the volume
-count against it. Two thresholds apply:
+count against it. On other systems usage always reads as zero, so the ceiling
+has no effect there. Two thresholds apply:
 
 - **90%: proposals are refused.** The host samples usage every 10 proposals;
   at 90% of the ceiling or more, `Propose`, `ProposeWithSession` and snapshot
@@ -152,8 +168,9 @@ count against it. Two thresholds apply:
   `HealthCheck` reports `DiskOK` false. The shard keeps serving reads.
   Proposals resume once a sample sees usage below 90%.
 - **95%: the WAL refuses writes.** The WAL samples usage every 100 writes;
-  at 95% or more it refuses the write with `waldb: disk full`. An entry that cannot
-  be persisted must not be acknowledged, so the shard that issued the write
+  at 95% or more it refuses the write with `waldb: disk full`. Once it has
+  refused, it samples on every write until usage is below 95%. An entry that
+  cannot be persisted must not be acknowledged, so the shard that issued the write
   fails (`OnShardFailed`) and must be restarted once space is freed.
 
 Because the proposal threshold sits below the WAL's and the host samples ten
@@ -167,26 +184,33 @@ happens when:
   entries, or a node catching up, samples only through the WAL.
 
 Size `MaxWALDiskSize` so that 5% of it covers the volume's growth between
-samples, and alert on `OnLogDBDiskWarning` (85%).
+samples, and alert on both events: `OnLogDBDiskWarning` (85%) and
+`OnLogDBDiskFull`. Two cases raise only the full event, never the warning
+before it, so a handler of the warning alone misses them: the proposal gate at
+90%, which samples ten times as often as the WAL and can see usage pass 90%
+before a WAL sample has seen it pass 85%, and usage that jumps past 95% between
+two samples.
 
 ## Limit the memory the log uses
 
 Every live log entry is also held in memory, so the log's memory grows until a
-snapshot lets it be compacted. No setting caps that memory in bytes yet.
+snapshot lets it be compacted.
 
-The two byte limits below count only entries that are not applied yet. An
-applied entry leaves the count, but the log store keeps it in memory until
-compaction. Messages waiting to be sent to peers are not counted either. So the
-limits slow down writers when applying falls behind; they do not cap the memory
-of the host. Leave room for the retained log and for those messages.
+With a store that implements `logdb.LogMemoryReporter`, as the built-in stores
+do, the two byte limits below count the entries that are not applied yet and
+the log the store holds, applied entries included. With any other store, and in
+v1.0.0-rc.2, they count only the entries that are not applied yet: an applied
+entry leaves the count, but the store keeps it in memory until compaction. The
+limits refuse new proposals; they are not a hard cap on the memory of the host.
+Messages waiting to be sent to peers are not counted, so leave room for them.
 `HostConfig.MaxSendQueueSize` (off by default, not in v1.0.0-rc.2) limits the
 messages queued for each peer.
 
 | Setting | Default | Effect |
 |---|---|---|
-| `Config.MaxInMemLogSize` | 0, off | bytes of unapplied entries one shard may hold; above it proposals fail with `quicraft.ErrBusy` |
+| `Config.MaxInMemLogSize` | 0, off | bytes of log one shard may hold, counted as described above; above it proposals fail with `quicraft.ErrBusy` |
 | `HostConfig.MaxTotalInMemLogSize` | 0, off | the same limit over all shards of the host; above it proposals fail with `quicraft.ErrSystemBusy`. When the stored log of all shards reaches half of it, the shard holding the most is asked for a snapshot (not in v1.0.0-rc.2) |
-| `Config.SnapshotLogBytes` (not in v1.0.0-rc.2) | half of a set `MaxInMemLogSize`, otherwise off | bytes the log store holds for one shard, applied entries included, at which the shard asks for a snapshot. Must be below a set `MaxInMemLogSize`, or `config.NoLimit` to turn this trigger off |
+| `Config.SnapshotLogBytes` (not in v1.0.0-rc.2) | half of a set `MaxInMemLogSize` and at least 1, otherwise off | bytes the log store holds for one shard, applied entries included, at which the shard asks for a snapshot. Must be below a set `MaxInMemLogSize`, or `config.NoLimit` to turn this trigger off; a one-byte `MaxInMemLogSize` allows a trigger of 1 |
 | `Config.SnapshotEntries` | 100,000 | applied entries between automatic snapshots |
 
 `config.NoLimit` states explicitly that a limit is off. A set limit has no
@@ -197,10 +221,12 @@ Both byte triggers, `SnapshotLogBytes` and the one at half of
 `logdb.LogMemoryReporter`. The built-in stores do. With a custom store that does
 not, they never ask for a snapshot, so keep `SnapshotEntries` on.
 
-With such a store and `MaxInMemLogSize` set, compaction keeps
-`CompactionOverhead` entries or about a quarter of that limit in bytes, whichever
-is fewer (not in v1.0.0-rc.2). A follower that is far behind may then need a
-snapshot sooner.
+With a store that implements `LogMemoryReporter`, a byte limit also shortens the
+log kept after compaction (not in v1.0.0-rc.2). Compaction keeps
+`CompactionOverhead` entries, or fewer when those hold more than a quarter of
+`MaxInMemLogSize` or half of `SnapshotLogBytes`, whichever is less. A snapshot
+asked for by `MaxTotalInMemLogSize` can keep less still. A follower that is far
+behind may then need a snapshot sooner.
 
 `Config.SnapshotLogBytes`, `HostConfig.MaxSendQueueSize` and `config.NoLimit`
 are all in `v1.0.15-alpha` and later `v1.0.N-alpha` tags. The release
@@ -225,14 +251,17 @@ matters on this side:
   encrypted because you passed a barrier.
 - Changing the sealing strategy across a restart while the WAL holds records is
   not supported. Re-encrypt into a new directory with `waldb.Reencrypt` and swap
-  it in. Use `waldb.ReencryptSized` when the re-encrypted snapshot files can
-  change length, which moving between plaintext and encrypted does.
+  it in. The node must be stopped, and you must supply the callback that
+  re-encrypts the snapshot files, which are not in the WAL. Use
+  `waldb.ReencryptSized` when the re-encrypted snapshot files can change length,
+  which moving between plaintext and encrypted does.
 
 ## Instrument it
 
-`quicraft.WithMetrics(collector)` wires the WAL's write, fsync and compaction
-latency into your collector. Write and fsync latency are the pair worth
-graphing: together they tell "the disk is slow" apart from "the pipeline is
+`quicraft.WithMetrics(collector)` wires the write, fsync and compaction latency
+of the default WAL into your collector. For a WAL you open yourself, also pass
+`waldb.WithMetrics(collector)` to `waldb.Open`. Write and fsync latency are the
+pair worth graphing: together they tell "the disk is slow" apart from "the pipeline is
 slow".
 
 ## Remove a replica's data
@@ -245,15 +274,16 @@ vote history was removed with its data.
 
 ## Recover a damaged segment
 
-The store never repairs itself, because a repair discards data. When it finds
-damage it cannot explain as an interrupted write, it refuses to open and says
-why:
+On open, the store cuts off an interrupted write at the end of the last
+segment. Nothing in such a write was ever acknowledged. It never discards
+acknowledged data on its own: when it finds damage it cannot explain as an
+interrupted write, it refuses to open and says why:
 
 - `ErrMidSegmentCorruption` or `ErrNonFinalSegmentCorruption`: damage below
   records that were already acknowledged.
-- `ErrAcknowledgedDataLost`: damage in the last write, but starting below what
-  had already been acknowledged. A power cut cannot do that; failing media or
-  tampering can.
+- `ErrAcknowledgedDataLost`: only records of the last, unsynced write survive
+  above the damage, but the damage starts below what had already been
+  acknowledged. A power cut cannot do that; failing media or tampering can.
 - `ErrRecordSequenceRegression`: bytes this log cannot have written.
 
 **First choice: replace the replica.** Make sure the rest of the cluster holds
@@ -286,8 +316,9 @@ that is not damaged (`ErrRepairNoCorruption`), an offset other than the one the
 error named (`ErrRepairOffsetMismatch`), and a shard index that does not exist
 (`ErrRepairShardOutOfRange`). It fails with `quicraft.ErrDirLocked` while the
 node still has the directory open. Those refusals stop you truncating the wrong
-thing. Everything above the offset is lost, including the newest vote record in
-that shard.
+thing. Everything above the offset is lost, in that segment and in every later
+segment of the log shard, which `Repair` deletes. That can include the newest
+vote records in that shard.
 
 Two consequences to plan for:
 
@@ -297,8 +328,12 @@ Two consequences to plan for:
   of the snapshot its log was compacted to, repairing again does not help.
   `StartShard` then fails with a `*quicraft.HostInitError` that wraps
   `logdb.ErrLogGapDetected`, and applies nothing. Restore that replica from a
-  backup or an exported snapshot ([snapshots](../snapshots/user.md)), or replace
-  it with a new replica.
+  backup, or from an exported snapshot ([snapshots](../snapshots/user.md)) whose
+  index is at or above the index the log is compacted to; otherwise replace it
+  with a new replica. An exported snapshot below that index is imported without
+  an error, but the next start is refused again. The import refuses to overwrite
+  a snapshot directory it did not create, so remove the directory a lost
+  snapshot record named before importing a snapshot at the same index.
 
 ## Test against I/O failures
 
@@ -323,8 +358,12 @@ the syncs run.
 open. Stop it. Do not delete `LOCK`: the lock is held by the process, not by the
 file, and is released when the process ends.
 
-**`ErrDBPoisoned`**: an `fdatasync` failed, or a failed write could not be
-rolled back, so no later write can be proven durable. Every write is refused
+**`ErrDBPoisoned`**: an `fdatasync` failed, a failed write could not be
+rolled back, or the flush of a shard directory after segments were deleted
+failed (a compaction, the reclaim after `RemoveNodeData`, or the purge of
+removed replicas at open, which then fails the open), so no later write can
+be proven durable. `RemoveNodeData` itself still returns nil in that case: the
+node is removed, and the next write reports the error. Every write is refused
 and the process must restart; there is no in-process reset. Do not treat it as
 transient: after a failed `fdatasync` the kernel may have dropped the data
 while marking it clean. Check the disk.
@@ -335,8 +374,16 @@ purpose. Free space or raise `MaxWALDiskSize`.
 **`ErrWALGeometryMismatch` on open**: the block size differs from the one the
 directory was written with. Change it back; the error names both values.
 
-**`ErrWALFormatMissing`, `ErrWALFormatMalformed`,
-`ErrWALFormatUnsupportedVersion`, or `ErrUnknownPayloadType` on open**: the
+**`ErrWALFormatMalformed` or `ErrWALFormatMissing` on open**: malformed means
+the `WALFORMAT` file is damaged. Missing means segments exist without it, or it
+holds only zeros: an incomplete copy does that, and so does a build older than
+the file (next entry). If a copy of the directory left the file out or damaged
+it, make the copy again in full. Otherwise replace each of the node's replicas
+under a new replica ID
+([Replace a replica whose storage is lost](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost)).
+
+**`ErrWALFormatUnsupportedVersion` or `ErrUnknownPayloadType` on open, or
+`ErrWALFormatMissing` after an upgrade**: the
 directory was written by a build with a different on-disk layout. An older build
 does not read what a newer one wrote: after a downgrade, start the newer build
 again. After an upgrade across a boundary the [notes by release](../compatibility/user.md#upgrade-notes-by-release)
@@ -353,9 +400,17 @@ damaged. Do not delete it to get the node up; that would let removed replica IDs
 back in. Restore it, or replace each of the node's replicas under a new replica
 ID ([Replace a replica whose storage is lost](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost)).
 
+**`ErrCompactionFloorsMalformed` on open**: a log shard's `COMPACTED` file is
+damaged. Do not delete it: it records how far the log was compacted. Replace
+each of the node's replicas under a new replica ID
+([Replace a replica whose storage is lost](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost)).
+
 **`ErrLogGapDetected`**: the stored log has a hole where you asked to read. It
 is reported instead of returning a shorter result, because a silently short read
-is a hole nobody downstream can see.
+is a hole nobody downstream can see. `StartShard` also returns it, inside a
+`*quicraft.HostInitError`, when the log is compacted past the recorded snapshot
+or no snapshot is recorded for it, as a repair can leave it. Restore the replica
+from a backup or an exported snapshot, or replace it with a new replica.
 
 **`ErrEntriesBelowCompactionFloor`**: a write tried to store entries the log has
 already compacted. The whole batch is refused, not trimmed.

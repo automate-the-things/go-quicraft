@@ -58,7 +58,8 @@ passes `-short`, so no `testing.Short()` guard skips a test there.
 Unit tests keep filesystem state in `t.TempDir()` and never modify the host. Most use the in-memory LogDB or a mock.
 `make test` runs `go test ./...` with no build tags, which also picks up the
 untagged tests under `test/` (the injector self-tests, the `test/netport`,
-`test/proposer` and `test/membership` helpers' own tests, `test/buildgates`
+`test/proposer`, `test/membership`, `test/electionbudget` and (on Linux)
+`test/lockedmem` helpers' own tests, `test/buildgates`
 and the `test/releasability` gate).
 
 ### Integration and E2E tests
@@ -185,13 +186,15 @@ Tests poll instead of sleeping: `waitForClusterLeader`, `waitForSingleLeader`,
 | Budget | Value | Source |
 |---|---|---|
 | `defaultTimeout` | 15s | one ordinary operation |
-| `leaderElectionTimeout` | 30 election rounds, 30s at the suite's settings | `electionbudget.LeaderElection` |
-| `failoverTimeout` | 20 election rounds, 20s | `electionbudget.Failover` |
+| `leaderElectionTimeout` | 30 election rounds, 30s at the default tick | `electionbudget.LeaderElection` |
+| `failoverTimeout` | 20 election rounds, 20s at the default tick | `electionbudget.Failover` |
 
 An election round is twice `ElectionRTT` ticks, because Raft randomises the
 election timer over `[ElectionRTT, 2*ElectionRTT)`. The suite runs at
-`RTTMillisecond=50` and the default `ElectionRTT=10`, so one round is 1s. A cold
-start gets the larger budget because it pays for connection handshakes first.
+`RTTMillisecond=50` and the default `ElectionRTT=10`, so one round is 1s. In the
+WAL-sync pass (`QUICRAFT_IT_WAL_SYNC=1`) the tick is 500ms, so that an election
+timeout outlasts a slow fsync: one round is 10s and the two budgets are 300s and
+200s. A cold start gets the larger budget because it pays for connection handshakes first.
 
 ### E2E test files
 
@@ -270,13 +273,15 @@ default; `REMOTE_USER` and `REMOTE_WORKDIR` are optional) and runs
 
 ```
 make remote-ci-integration REMOTE_HOST=build-host.example
-make remote-integration-test REMOTE_HOST=build-host.example
-make remote-test REMOTE_HOST=build-host.example REMOTE_WORKDIR='~/ci/qr-myfeature'
+make remote-build REMOTE_HOST=build-host.example REMOTE_USER=ci
+make remote-test-raft REMOTE_HOST=build-host.example REMOTE_WORKDIR='~/ci/qr-myfeature'
 make remote-tools REMOTE_HOST=build-host.example   # one-time scanner install
 ```
 
-`.git` is not copied, so `remote-ci` and `remote-ci-full` fail:
-`check-tool-versions` reads git.
+`.git` is not copied, so a target that reads git does not work there: `ci`,
+`ci-full`, `test`, `coverage` and the container `integration-test` targets are
+among those that fail. The list of common testing targets that fail is in
+[infrastructure.md](infrastructure.md#running-heavyweight-suites-off-box).
 
 Develop with targeted local runs; do final verification through the Makefile
 targets on the remote host. Why is in
@@ -325,7 +330,7 @@ meet the per-package coverage floor. `GO_TEST_PKGS=./pkg/seal` narrows `test`,
 | `ci-nextwire` | `quicraft_nextwire` | the `TestNextWire_` cases of `./pkg/`: replicas on two wire versions in one cluster |
 | `ci-netfault` | `integration quicraft_netfault` | `./test/integration/e2e/...`, `./test/integration/host/...` and `./pkg/internal/transport/...`; then the `TestFaults_` evidence checks that start no cluster |
 | `ci-fault-linearizability` | `integration quicraft_netfault` | every `TestFaults_` case: loss, delay, duplication, reordering and partitions under a linearizability check. `QUICRAFT_FAULT_SEED=<logged seed>` replays one |
-| `fuzz-proto`, `fuzz-transport`, `fuzz-waldb`, `fuzz-seal`, `fuzz-session`, `fuzz-raft`, `fuzz-batch`, `fuzz-shamir`, `fuzz-engine`, `fuzz-revocation`, `fuzz-kv`, `fuzz-rsm` | `quicraft_fuzz` | every target in the package, one at a time, for `FUZZ_TIME` (60s) each |
+| `fuzz-host`, `fuzz-proto`, `fuzz-transport`, `fuzz-waldb`, `fuzz-seal`, `fuzz-session`, `fuzz-raft`, `fuzz-batch`, `fuzz-shamir`, `fuzz-engine`, `fuzz-revocation`, `fuzz-kv`, `fuzz-rsm` | `quicraft_fuzz` | every target in the package, one at a time, for `FUZZ_TIME` (60s) each |
 | `fuzz-all` | `quicraft_fuzz` | all of the above |
 | `ci-fuzz-seeds` | `quicraft_fuzz` | `-run=Fuzz` over `./...`: seeds and committed corpus only |
 | `ci-fuzz-mutation` | `quicraft_fuzz` | a fixed execution count per target, over the packages in `FUZZ_MUT_PKGS` |
@@ -363,7 +368,7 @@ meet the per-package coverage floor. `GO_TEST_PKGS=./pkg/seal` narrows `test`,
 |---|---|
 | `docker-build` | builds the `toolchain` and `integration` stages of `build/docker/devcontainer/Dockerfile`, with every pin from `scripts/tool-pins.sh` |
 | `docker-run CMD=…` | `CMD` (default `make build`) in the toolchain image as the invoking user, checkout bind-mounted (compose service `toolchain`) |
-| `toolchain-image` | prints the toolchain image tag, hashed from the Dockerfile, the pin file, `go.mod` and `go.sum` |
+| `toolchain-image` | prints the toolchain image tag, hashed from the Dockerfile, the pin file, `go.mod`, `go.sum`, `tools/gotestsum/go.mod` and `tools/gotestsum/go.sum` |
 | `it-image` | prints the integration image tag |
 | `integration-test` | the integration suites in the integration image (compose service `integration`: read-only, no network, no capabilities) |
 | `docker-make` | `make $(DOCKER_MAKE_TARGET)` (default `ci`) in the toolchain image against a copy of the checkout; nothing is bind-mounted, so it honours `DOCKER_HOST`. `DOCKER_MAKE_NETWORK=none` runs it offline |

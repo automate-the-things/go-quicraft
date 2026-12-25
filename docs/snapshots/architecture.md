@@ -63,7 +63,8 @@ failed one.
 the default; `config.SnapshotsDisabled` turns off the entry-count trigger, and
 `SnapshotLogBytes = config.NoLimit` turns off the byte trigger. Never
 snapshotting also means never compacting the log, never reclaiming snapshot directories, never
-purging an old epoch's DEK, and never invoking the at-rest barrier.
+purging an old epoch's DEK, and, with the default log store, never invoking a
+per-shard at-rest barrier. A host-wide barrier still encrypts the log.
 
 ## Rejected designs
 

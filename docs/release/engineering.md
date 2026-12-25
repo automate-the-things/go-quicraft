@@ -65,8 +65,10 @@ already hold a section for the version. The recipe:
 
 0. Checks the version's form, the branch, a clean tree and the local `main`
    against the remote's `main` before any gate runs, and records that commit.
-   A failed check writes nothing, and so does a `git status` that fails or a
-   version that is more than one line of the target's form.
+   The record of an earlier run is removed first, before any check, so no
+   later run reads it. A failed check writes nothing, and so does a
+   `git status` that fails or a version that is more than one line of the
+   target's form.
 1. Checks the wire version and the on-disk formats against the newest published
    tag that is not an alpha. Both scripts run in a temporary worktree of the
    recorded commit, never the checkout, so an uncommitted or unlanded edit to
@@ -86,8 +88,12 @@ again, because time passes while the gates run. One commit is checked, gated
 and released: the upgrade test runs only on the recorded commit, and step 3
 writes nothing unless `main` is still that commit, so a `main` that moves while
 the gates run, locally or on the remote, stops the release before `VERSION` is
-written. A missing record stops it too. `make release-alpha` runs none
-of steps 0, 1 and 2 and reads no record. Separately, `release-on-push.yml` publishes an alpha from
+written. A missing record stops it too. The record is one file in the
+checkout's git directory, so only one release may run in a checkout at a
+time: a second run removes and rewrites the first one's record. `make
+release-alpha` runs none of steps 0, 1 and 2 and reads no record, and neither
+it nor `make release` runs the upgrade test's check of step 3, even with
+`REL_UPGRADE_GATE` set in the environment. Separately, `release-on-push.yml` publishes an alpha from
 each push to `main` whose CI run passed. Its tags are made by the workflow and
 are not signed. Rerunning a CI run whose release is already published
 dispatches nothing and ends successfully.

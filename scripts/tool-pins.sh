@@ -28,6 +28,11 @@ XTOOLS_VERSION=v0.53.0
 # (7 HIGH findings, fixed in v0.64.0); their build modules raise it to this.
 XNET_VERSION=v0.65.0
 GOVULNCHECK_VERSION=v1.10.0
+# Sonatype's dependency scanner (`make install-nancy`, `make nancy`).
+NANCY_VERSION=v1.2.0
+# benchstat (`make install-benchstat`): golang.org/x/perf publishes no tags, so
+# the pin is a pseudo-version.
+BENCHSTAT_VERSION=v0.0.0-20261209194708-331cfee220ce
 # The editor's language server: only the devcontainer's dev stage installs it.
 GOPLS_VERSION=v0.24.0
 

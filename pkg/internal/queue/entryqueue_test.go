@@ -262,6 +262,39 @@ func TestEntryQueue_CloseIsFinal(t *testing.T) {
 	}
 }
 
+// TestEntryQueue_CloseAndDropReleasesQueuedItems: CloseAndDrop closes the
+// queue and releases what it held in one step, so nothing queued before or
+// concurrently with it is still held afterwards, and later adds are refused.
+func TestEntryQueue_CloseAndDropReleasesQueuedItems(t *testing.T) {
+	q := NewEntryQueue[*int](4, 1<<20)
+	q.Add([]*int{new(int), new(int)})
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			for i := 0; i < 1000; i++ {
+				q.AddOne(new(int))
+			}
+		}()
+	}
+	close(start)
+	q.CloseAndDrop()
+	wg.Wait()
+	if n := q.Len(); n != 0 {
+		t.Fatalf("queue holds %d items after CloseAndDrop, want none", n)
+	}
+	if q.AddOne(new(int)) || q.Add([]*int{new(int)}) {
+		t.Fatal("an add after CloseAndDrop was accepted")
+	}
+	if !q.Empty() {
+		t.Fatal("Empty reports false after CloseAndDrop")
+	}
+	q.CloseAndDrop()
+}
+
 // TestEntryQueue_HandOffAfterCloseIsRefused checks a batch taken before Close cannot be handed off after it.
 func TestEntryQueue_HandOffAfterCloseIsRefused(t *testing.T) {
 	q := NewEntryQueue[int](4, 16)

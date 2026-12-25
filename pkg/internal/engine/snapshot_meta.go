@@ -76,8 +76,9 @@ const maxSnapshotMetaFileLen = snapshotMetaHeaderSize + maxSnapshotMetaBodyLen
 // new build reads both the old and the new number (see the package comment of
 // pkg/proto, constants.go).
 //
-// The reader is driven by the recorded body length, not by the version: a
-// field whose offset lies past the end of the body is reported ABSENT (its
+// A version outside the read set is refused before any field is read. Within
+// the read set the reader is driven by the recorded body length: a field
+// whose offset lies past the end of the body is reported ABSENT (its
 // *Recorded flag false), and fields past the last one this binary knows are
 // ignored. Because the body length is recorded, a reader can always tell a
 // field that is absent from a record that is CORRUPT (a truncated or foreign
@@ -87,8 +88,8 @@ const maxSnapshotMetaFileLen = snapshotMetaHeaderSize + maxSnapshotMetaBodyLen
 //
 // A record that does not begin with the magic is refused with
 // ErrSnapshotMetaCorrupt, whatever its size: there is no positional decode of
-// headerless layouts. The remedy for such a directory is to wipe it and
-// re-sync from peers.
+// headerless layouts. The remedy for such a record is to replace the replica
+// under a new replica ID.
 const (
 	// snapshotMetaMagic identifies a self-describing snapshot.meta record.
 	snapshotMetaMagic = "QRSNAPMD"
@@ -386,11 +387,11 @@ func (s snapshotEpochStatus) String() string {
 //
 // The GC race the missing-file case exists for is real — a directory can be
 // removed between enumeration and this read — but observing that the METADATA
-// is absent is strictly weaker than observing that the ARTIFACT is. Half-built
-// snapshot directories with snapshot.dat present and snapshot.meta not yet
-// written are producible by any crash between the two writes, on the receive
-// path and on the local save path alike, and such a directory holds ciphertext
-// at an epoch nobody can name. Answering "imposes no floor" for it is the exact
+// is absent is strictly weaker than observing that the ARTIFACT is. A crash
+// between the two writes leaves only a staging directory, which the scan
+// skips, but a snapshot directory with snapshot.dat present and snapshot.meta
+// missing can still arise (a partial removal, a damaged copy), and such a
+// directory holds ciphertext at an epoch nobody can name. Answering "imposes no floor" for it is the exact
 // inversion purgeOldEpochs warns about: "cannot be evaluated" can only mean "do
 // not purge"; it can never mean "this directory imposes no floor".
 //
@@ -462,8 +463,9 @@ func missingMetaEpochStatus(dir string) (uint64, snapshotEpochStatus) {
 		}
 		return 0, snapshotEpochUnknown
 	}
-	// The artifact outlived its record — a crash between the two writes, or a
-	// partial removal. It may be ciphertext at any epoch and the file that
+	// The artifact outlived its record — a partial removal or a damaged copy
+	// (a crash between the two writes leaves only a staging directory, which
+	// the scan skips). It may be ciphertext at any epoch and the file that
 	// would have said which is the one that is missing.
 	slog.Warn("snapshot: artifact present with no metadata record; "+
 		"treating its epoch as unknown so no DEK is purged",

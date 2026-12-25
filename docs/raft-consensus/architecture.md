@@ -188,9 +188,11 @@ shard `Handle` resolves the ReadIndex synchronously, so registering afterwards
 would let `OnReadyToRead` complete and delete the batch key before the aliases
 were attached, stranding every aliased caller until its context deadline.
 
-The leader's heartbeat carries its own monotonic `readIndexCtx`, and **ctx 0 is
-reserved for plain heartbeats**, so an ordinary heartbeat response can never
-satisfy a ReadIndex quorum.
+The leader's heartbeat carries its own monotonic `readIndexCtx`. **Context 0
+means that no ReadIndex is pending**: a regular heartbeat carries it only then,
+so its response never counts for a read. While reads are pending, each regular
+heartbeat carries the latest `readIndexCtx` and so repeats their confirmation
+round.
 
 `LeaseRead` (PhD §6.4) resolves inline while the lease holds, with no heartbeat
 at all. It requires `CheckQuorum` (`ErrLeaseReadRequiresCheckQuorum` otherwise:
@@ -205,7 +207,10 @@ unsound one. The promise is recorded in the replica's Raft hard state before
 any acknowledgement makes it, and a restarted replica withholds its vote, and
 does not campaign, for the longer of the recorded window and the one it now
 promises, whatever configuration it restarted into, so a full-shard restart
-elects about one election timeout later.
+elects about one election timeout later. On a `LeaseRead` shard a replica that
+promises no window, an observer, still holds one election span, and a
+recorded window is lowered no further than one election span while a promise
+made since the restart still runs.
 
 ## Request keys are random draws, and applied entries are placed by index too
 

@@ -27,6 +27,8 @@ import (
 	"time"
 
 	"github.com/quic-go/quic-go"
+
+	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 )
 
 // ---------------------------------------------------------------------------
@@ -507,6 +509,7 @@ func TestCloseMember_InboundInProofExchangeIsClosed(t *testing.T) {
 	if len(held) != 1 {
 		t.Fatalf("A holds %d inbound connections from B in their exchange, want 1", len(held))
 	}
+	refusalsBefore := a.tr.PeerRefusals()
 
 	if got := a.tr.CloseMember(b.id); got != 1 {
 		t.Fatalf("CloseMember closed %d connections, want 1", got)
@@ -520,6 +523,25 @@ func TestCloseMember_InboundInProofExchangeIsClosed(t *testing.T) {
 		t.Fatalf("A served %d messages from B", n)
 	}
 	awaitMember(t, "the closed inbound to be unpublished", func() bool { return len(a.inboundFrom(b)) == 0 })
+	// The handler has returned, so its exchange has settled: the call, not
+	// the proof, ended the connection, and A reports no refusal of B.
+	if got := a.tr.PeerRefusals(); got != refusalsBefore {
+		t.Fatalf("PeerRefusals moved from %d to %d over a connection the call closed", refusalsBefore, got)
+	}
+	if errs := a.refusals(); len(errs) != 0 {
+		t.Fatalf("OnPeerRefused called for a connection the call closed: %v", errs)
+	}
+	// The narrow order no hook can force: the exchange judged the
+	// connection refused, and the call closed it before the refusal's own
+	// close. The call's close stands, and the refusal is not reported.
+	a.tr.refuseInboundPeer(held[0], errors.New("test: refused after the call closed the connection"))
+	if got := a.tr.PeerRefusals(); got != refusalsBefore {
+		t.Fatalf("PeerRefusals moved from %d to %d after the call closed the connection", refusalsBefore, got)
+	}
+	if errs := a.refusals(); len(errs) != 0 {
+		t.Fatalf("OnPeerRefused called after the call closed the connection: %v", errs)
+	}
+	wantClosedWith(t, "A's inbound after the late refusal", held[0], false)
 }
 
 // TestCloseMember_DrainingConnectionIsClosed: an outbound of A's draining
@@ -528,13 +550,19 @@ func TestCloseMember_DrainingConnectionIsClosed(t *testing.T) {
 	ms := newMembers(t, 2)
 	a, b := ms[0], ms[1]
 	ab := a.dial(t, b)
-	a.tr.drainOutbound(b.addr(), ab)
-	a.tr.connMu.RLock()
-	_, draining := a.tr.draining[ab]
-	a.tr.connMu.RUnlock()
-	if !draining {
-		t.Fatal("the outbound is not draining")
+	// Drained by hand, as drainOutbound does but without its grace timer,
+	// so the drain stays open for the whole test however slow it runs and
+	// only the call can close the connection.
+	a.tr.connMu.Lock()
+	if a.tr.conns[b.addr()] != ab {
+		a.tr.connMu.Unlock()
+		t.Fatal("the outbound is not pooled")
 	}
+	delete(a.tr.connPeer, ab)
+	delete(a.tr.conns, b.addr())
+	delete(a.tr.connEpoch, b.addr())
+	a.tr.draining[ab] = b.addr()
+	a.tr.connMu.Unlock()
 
 	if got := a.tr.CloseMember(b.id); got != 1 {
 		t.Fatalf("CloseMember closed %d connections, want 1", got)
@@ -617,4 +645,483 @@ func TestCloseMember_UnknownIdentityIsNoOp(t *testing.T) {
 	wantOpen(t, "A's inbound from B", aFromB)
 	wantOpen(t, "B's outbound to A", ba)
 	a.delivers(t, b, 1, 2)
+}
+
+// TestCloseMember_ClosedConnectionIsNotCountedAgain: an inbound connection
+// the call closed stays published until its stream handlers return. A second
+// call made while one is held finds it closed and counts nothing.
+func TestCloseMember_ClosedConnectionIsNotCountedAgain(t *testing.T) {
+	h2 := newGatedHandler()
+	t1, t2, cleanup := transportPairWith(t, 42, newTestHandler(), h2)
+	defer cleanup()
+	// Deferred after cleanup, so it runs first: the parked handler is
+	// released and the transport stop does not block on it.
+	var releaseOnce sync.Once
+	defer releaseOnce.Do(func() { close(h2.release) })
+
+	target := t2.Addr().String()
+	if _, err := t1.getConnection(target, ""); err != nil {
+		t.Fatalf("getConnection: %v", err)
+	}
+	t1.sendBatch(target, []proto.Message{{Type: proto.RequestVote, ShardID: 1, From: 1, To: 2, Term: 1}})
+	select {
+	case <-h2.entered:
+	case <-time.After(peerProofTestDeadline):
+		t.Fatal("the vote never reached the receiver's handler")
+	}
+	var inbound *quic.Conn
+	t2.inboundConns.Range(func(k, _ any) bool {
+		inbound = k.(*quic.Conn)
+		return false
+	})
+	if inbound == nil {
+		t.Fatal("the receiver holds no inbound connection")
+	}
+	id := peerNodeIdentity(inbound)
+
+	if got := t2.CloseMember(id); got != 1 {
+		t.Fatalf("CloseMember closed %d connections, want 1", got)
+	}
+	wantClosedWith(t, "the inbound with a held stream handler", inbound, false)
+	if _, published := t2.inboundConns.Load(inbound); !published {
+		t.Fatal("the closed inbound was unpublished while its stream handler is held")
+	}
+	if got := t2.CloseMember(id); got != 0 {
+		t.Fatalf("a second CloseMember counted %d connections, want 0", got)
+	}
+}
+
+// TestCloseMember_OverlappingCallsCountOnce: two calls that overlap on one
+// inbound connection count it once between them. The overlap cannot be forced
+// from outside, so both calls start from one barrier, over a bounded number of
+// fresh connections.
+func TestCloseMember_OverlappingCallsCountOnce(t *testing.T) {
+	const rounds = 25
+	ms := newMembers(t, 2)
+	a, b := ms[0], ms[1]
+	for round := range rounds {
+		// Only B dials, so the inbound is A's one connection with B.
+		ba := b.dial(t, a)
+		inbound := a.awaitInbound(t, b)
+
+		start := make(chan struct{})
+		counts := make(chan int, 2)
+		for range 2 {
+			go func() {
+				<-start
+				counts <- a.tr.CloseMember(b.id)
+			}()
+		}
+		close(start)
+		total := 0
+		for range 2 {
+			select {
+			case n := <-counts:
+				total += n
+			case <-time.After(peerProofTestDeadline):
+				t.Fatalf("round %d: an overlapping CloseMember did not return", round)
+			}
+		}
+		if total != 1 {
+			t.Fatalf("round %d: two overlapping CloseMember calls counted %d connections, want 1", round, total)
+		}
+		wantClosedWith(t, "A's inbound from B", inbound, false)
+		wantClosedWith(t, "B's outbound to A", ba, true)
+	}
+}
+
+// TestCloseMember_SweptDialIsNotARefusal: a dial whose dialer waits for the
+// remote proof frame when the call runs on the dialer fails with
+// errMemberClosed, is not remembered as a refusal, and is not counted as one.
+func TestCloseMember_SweptDialIsNotARefusal(t *testing.T) {
+	ms := newMembers(t, 2)
+	a, b := ms[0], ms[1]
+	// B judges A's inbound and holds there, so A waits for B's proof frame.
+	entered, release := b.hook.holdVerify(t)
+	errc := make(chan error, 1)
+	go func() {
+		_, err := a.tr.getConnection(b.addr(), "")
+		errc <- err
+	}()
+	select {
+	case id := <-entered:
+		if id != a.id {
+			t.Fatalf("held Verify judges %q, want A %q", id, a.id)
+		}
+	case <-time.After(peerProofTestDeadline):
+		t.Fatal("B never started judging A's dial")
+	}
+	refusalsBefore := a.tr.PeerRefusals()
+
+	if got := a.tr.CloseMember(b.id); got != 1 {
+		t.Fatalf("CloseMember closed %d connections, want 1", got)
+	}
+	var err error
+	select {
+	case err = <-errc:
+	case <-time.After(peerProofTestDeadline):
+		t.Fatal("the swept dial did not return")
+	}
+	release()
+	if !errors.Is(err, errMemberClosed) {
+		t.Fatalf("swept dial returned %v, want errMemberClosed", err)
+	}
+	if isRememberedDialRefusal(err) {
+		t.Fatalf("swept dial returned a refusal: %v", err)
+	}
+	if _, remembered := a.tr.dialRefusals.Load(dialRefusalKey{target: b.addr()}); remembered {
+		t.Fatal("the swept dial was remembered as a refusal")
+	}
+	if got := a.tr.PeerRefusals(); got != refusalsBefore {
+		t.Fatalf("PeerRefusals moved from %d to %d over a swept dial", refusalsBefore, got)
+	}
+}
+
+// TestCloseMember_SweptDialReturnsWithoutTheHook verifies that a dial swept by
+// CloseMember while this side's own Verify hook is still running returns at
+// once with errMemberClosed, not when the hook or DialTimeout ends, and that
+// it is not taken for a refusal. The hook is released only afterwards.
+func TestCloseMember_SweptDialReturnsWithoutTheHook(t *testing.T) {
+	ms := newMembers(t, 2)
+	a, b := ms[0], ms[1]
+	// Far past the wait below, so only the sweep can end the dial in time.
+	a.tr.cfg.DialTimeout = 4 * peerProofTestDeadline
+	entered, release := a.hook.holdVerify(t)
+	errc := make(chan error, 1)
+	go func() {
+		_, err := a.tr.getConnection(b.addr(), "")
+		errc <- err
+	}()
+	select {
+	case id := <-entered:
+		if id != b.id {
+			t.Fatalf("held Verify judges %q, want B %q", id, b.id)
+		}
+	case <-time.After(peerProofTestDeadline):
+		t.Fatal("A never started judging its dial to B")
+	}
+	refusalsBefore := a.tr.PeerRefusals()
+
+	if got := a.tr.CloseMember(b.id); got != 1 {
+		t.Fatalf("CloseMember closed %d connections, want 1", got)
+	}
+	var err error
+	select {
+	case err = <-errc:
+	case <-time.After(peerProofTestDeadline):
+		t.Fatal("the swept dial waited on the held Verify hook")
+	}
+	if !errors.Is(err, errMemberClosed) {
+		t.Fatalf("swept dial returned %v, want errMemberClosed", err)
+	}
+	if isRememberedDialRefusal(err) {
+		t.Fatalf("swept dial returned a refusal: %v", err)
+	}
+	if _, remembered := a.tr.dialRefusals.Load(dialRefusalKey{target: b.addr()}); remembered {
+		t.Fatal("the swept dial was remembered as a refusal")
+	}
+	if got := a.tr.PeerRefusals(); got != refusalsBefore {
+		t.Fatalf("PeerRefusals moved from %d to %d over a swept dial", refusalsBefore, got)
+	}
+	release()
+	a.dial(t, b)
+}
+
+// TestGetStream_ConnectionClosedByCloseMemberBeforeInsert verifies that a
+// stream getStream opened on a connection CloseMember unpooled before the
+// insert is not pooled on that connection: the send retries once on a fresh
+// pooled connection and succeeds.
+func TestGetStream_ConnectionClosedByCloseMemberBeforeInsert(t *testing.T) {
+	ms := newMembers(t, 2)
+	a, b := ms[0], ms[1]
+	a.dial(t, b)
+	var openedOn *quic.Conn
+	var once sync.Once
+	a.tr.beforeStreamInsert = func() {
+		once.Do(func() {
+			openedOn = a.pooledTo(b)
+			if got := a.tr.CloseMember(b.id); got != 1 {
+				t.Errorf("CloseMember closed %d connections, want 1", got)
+			}
+		})
+	}
+	defer func() { a.tr.beforeStreamInsert = nil }()
+
+	stream, err := a.tr.getStream(b.addr(), 1, false, "")
+	if err != nil {
+		t.Fatalf("getStream: %v", err)
+	}
+	if openedOn == nil {
+		t.Fatal("the stream insert seam never ran")
+	}
+	if n := ownedStreams(a.tr, openedOn); n != 0 {
+		t.Fatalf("%d streams pooled on the connection CloseMember closed", n)
+	}
+	current := a.pooledTo(b)
+	if current == nil || current == openedOn {
+		t.Fatalf("pooled connection after the retry: %v, want a fresh one", current)
+	}
+	idx := a.tr.streamIndexFor(1, false)
+	shard := &a.tr.streamShards[idx&(streamShardCount-1)]
+	shard.mu.Lock()
+	pooled, owner := shard.streams[streamKey{target: b.addr(), idx: idx}], shard.owners[streamKey{target: b.addr(), idx: idx}]
+	shard.mu.Unlock()
+	if pooled != stream || owner != current {
+		t.Fatalf("pooled stream is the returned one: %v, owned by the pooled connection: %v; want both", pooled == stream, owner == current)
+	}
+}
+
+// TestRetryStreamOnFreshConn_UnpooledEntryIsReplaced: a stream already at the
+// key on a connection that has left the pool (its peer entry deleted, its
+// streams not yet evicted) is replaced by the retry, not judged by identity:
+// the send succeeds on the pooled connection.
+func TestRetryStreamOnFreshConn_UnpooledEntryIsReplaced(t *testing.T) {
+	ms := newMembers(t, 2)
+	a, b := ms[0], ms[1]
+	target := b.addr()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	c0 := a.dial(t, b)
+	staleStream, err := c0.OpenStreamSync(ctx)
+	if err != nil {
+		t.Fatalf("open stream on C0: %v", err)
+	}
+	a.tr.removeConnection(target, c0)
+	c1 := a.dial(t, b)
+	if c1 == c0 {
+		t.Fatal("second dial returned the unpooled connection")
+	}
+	s1, err := c1.OpenStreamSync(ctx)
+	if err != nil {
+		t.Fatalf("open stream on C1: %v", err)
+	}
+	a.tr.removeConnection(target, c1)
+
+	idx := a.tr.streamIndexFor(1, false)
+	shard := &a.tr.streamShards[idx&(streamShardCount-1)]
+	key := streamKey{target: target, idx: idx}
+	shard.mu.Lock()
+	shard.put(key, staleStream, c0)
+	shard.mu.Unlock()
+
+	stream, err := a.tr.retryStreamOnFreshConn(shard, key, 1, b.id, c1, s1)
+	if err != nil {
+		t.Fatalf("retryStreamOnFreshConn: %v, want the stale entry replaced", err)
+	}
+	current := a.pooledTo(b)
+	if current == nil || current == c0 || current == c1 {
+		t.Fatalf("pooled connection after the retry: %v, want a fresh one", current)
+	}
+	shard.mu.Lock()
+	pooled, owner := shard.streams[key], shard.owners[key]
+	shard.mu.Unlock()
+	if pooled != stream || owner != current {
+		t.Fatalf("pooled stream is the returned one: %v, owned by the pooled connection: %v; want both", pooled == stream, owner == current)
+	}
+}
+
+// closeMemberInLook arms connServesHook once: at the next look at the pool,
+// which runs under the shard lock, CloseMember(p) starts on m, and the look
+// returns once the connection to p has left the pool. The sweep of its streams
+// waits for that shard lock. The returned func waits for CloseMember to end.
+func (m *member) closeMemberInLook(t *testing.T, p *member) (wait func()) {
+	t.Helper()
+	done := make(chan int, 1)
+	var once sync.Once
+	connServesHook = func() {
+		once.Do(func() {
+			go func() { done <- m.tr.CloseMember(p.id) }()
+			deadline := time.Now().Add(peerProofTestDeadline)
+			for m.pooledTo(p) != nil {
+				if time.Now().After(deadline) {
+					t.Error("CloseMember never took the connection out of the pool")
+					return
+				}
+				time.Sleep(time.Millisecond)
+			}
+		})
+	}
+	t.Cleanup(func() { connServesHook = nil })
+	return func() {
+		t.Helper()
+		select {
+		case got := <-done:
+			if got != 1 {
+				t.Fatalf("CloseMember closed %d connections, want 1", got)
+			}
+		case <-time.After(peerProofTestDeadline):
+			t.Fatal("CloseMember did not run at the look, or did not return")
+		}
+	}
+}
+
+// openOn opens a stream on conn, which nothing has pooled.
+func openOn(t *testing.T, conn *quic.Conn) *quic.Stream {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), peerProofTestDeadline)
+	defer cancel()
+	s, err := conn.OpenStreamSync(ctx)
+	if err != nil {
+		t.Fatalf("open stream: %v", err)
+	}
+	return s
+}
+
+// streamSlot returns the shard and key of shard 1's data stream to p.
+func (m *member) streamSlot(p *member) (*streamShard, streamKey) {
+	idx := m.tr.streamIndexFor(1, false)
+	return &m.tr.streamShards[idx&(streamShardCount-1)], streamKey{target: p.addr(), idx: idx}
+}
+
+// TestRetryStreamOnFreshConn_OwnConnectionLeavesPool: the retry's own
+// connection leaves the pool after its stream opened and before the insert.
+// The send fails with ErrStreamClosed, nothing is pooled for the key or on
+// that connection, and there is no second retry.
+func TestRetryStreamOnFreshConn_OwnConnectionLeavesPool(t *testing.T) {
+	ms := newMembers(t, 2)
+	a, b := ms[0], ms[1]
+	// An entry of an unpooled connection makes the retry look at the pool
+	// once its stream is open.
+	c0 := a.dial(t, b)
+	stale := openOn(t, c0)
+	a.tr.removeConnection(b.addr(), c0)
+	c1 := a.dial(t, b)
+	s1 := openOn(t, c1)
+	a.tr.removeConnection(b.addr(), c1)
+	shard, key := a.streamSlot(b)
+	shard.mu.Lock()
+	shard.put(key, stale, c0)
+	shard.mu.Unlock()
+
+	dials := a.hook.verifies.Load()
+	var retryConn *quic.Conn
+	wait := a.closeMemberInLook(t, b)
+	unpool := connServesHook
+	connServesHook = func() {
+		if retryConn == nil {
+			retryConn = a.pooledTo(b)
+		}
+		unpool()
+	}
+	stream, err := a.tr.retryStreamOnFreshConn(shard, key, 1, b.id, c1, s1)
+	if !errors.Is(err, ErrStreamClosed) || stream != nil {
+		t.Fatalf("retryStreamOnFreshConn: stream %v, error %v; want none and ErrStreamClosed", stream, err)
+	}
+	wait()
+	if retryConn == nil || retryConn == c0 || retryConn == c1 {
+		t.Fatalf("the retry's connection: %v, want a fresh one", retryConn)
+	}
+	shard.mu.Lock()
+	_, pooled := shard.streams[key]
+	shard.mu.Unlock()
+	if pooled {
+		t.Fatal("a stream is pooled for the key after the failed retry")
+	}
+	if n := ownedStreams(a.tr, retryConn); n != 0 {
+		t.Fatalf("%d streams pooled on the connection that left the pool", n)
+	}
+	if got := a.hook.verifies.Load() - dials; got != 1 {
+		t.Fatalf("the retry dialed %d times, want 1", got)
+	}
+}
+
+// TestGetStream_EntryOwnerLeavesPoolAfterLook: the connection of a stream
+// already pooled at the key leaves the pool, and so loses its peer entry,
+// right after getStream or its retry looked at it. The look saw the wanted
+// peer, so the send is not refused as an identity mismatch.
+func TestGetStream_EntryOwnerLeavesPoolAfterLook(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		get  func(a, b *member, lost *quic.Conn, lostStream *quic.Stream, pool func()) (*quic.Stream, error)
+	}{
+		{"getStream", func(a, b *member, _ *quic.Conn, _ *quic.Stream, pool func()) (*quic.Stream, error) {
+			a.tr.beforeStreamInsert = pool
+			defer func() { a.tr.beforeStreamInsert = nil }()
+			return a.tr.getStream(b.addr(), 1, false, b.id)
+		}},
+		{"retry", func(a, b *member, lost *quic.Conn, lostStream *quic.Stream, pool func()) (*quic.Stream, error) {
+			pool()
+			shard, key := a.streamSlot(b)
+			return a.tr.retryStreamOnFreshConn(shard, key, 1, b.id, lost, lostStream)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ms := newMembers(t, 2)
+			a, b := ms[0], ms[1]
+			// The connection the retried send lost: open, but not pooled.
+			lost := a.dial(t, b)
+			lostStream := openOn(t, lost)
+			a.tr.removeConnection(b.addr(), lost)
+			owner := a.dial(t, b)
+			entry := openOn(t, owner)
+			shard, key := a.streamSlot(b)
+			wait := a.closeMemberInLook(t, b)
+			stream, err := tc.get(a, b, lost, lostStream, func() {
+				shard.mu.Lock()
+				shard.put(key, entry, owner)
+				shard.mu.Unlock()
+			})
+			if err != nil {
+				t.Fatalf("the send was refused: %v", err)
+			}
+			if stream != entry {
+				t.Fatal("the send did not get the entry the look found usable")
+			}
+			wait()
+			if n := ownedStreams(a.tr, owner); n != 0 {
+				t.Fatalf("%d streams pooled on the connection that left the pool", n)
+			}
+		})
+	}
+}
+
+// TestPreOpenHeartbeatStream_UnpooledConnectionIsNotInserted verifies that a
+// heartbeat pre-open whose connection left the pool, while still open, does
+// not pool its stream on that connection.
+func TestPreOpenHeartbeatStream_UnpooledConnectionIsNotInserted(t *testing.T) {
+	ms := newMembers(t, 2)
+	a, b := ms[0], ms[1]
+	conn := a.dial(t, b)
+	// The dial's own pre-open ends with the heartbeat stream pooled.
+	pollUntil(t, peerProofTestDeadline, time.Millisecond, "the dial's heartbeat pre-open never pooled its stream",
+		func() bool { return ownedStreams(a.tr, conn) == 1 })
+
+	a.tr.removeConnection(b.addr(), conn)
+	a.tr.evictStreamsOwnedBy(b.addr(), conn)
+	wantOpen(t, "the unpooled connection", conn)
+	a.tr.wg.Add(1)
+	a.tr.preOpenHeartbeatStream(b.addr(), conn)
+	if n := ownedStreams(a.tr, conn); n != 0 {
+		t.Fatalf("%d streams pooled on the unpooled connection", n)
+	}
+}
+
+// TestCloseMember_DuringAndAfterStop: the call returns, and does not panic,
+// while the transport stops and once it has stopped.
+func TestCloseMember_DuringAndAfterStop(t *testing.T) {
+	ms := newMembers(t, 2)
+	a, b := ms[0], ms[1]
+	a.dial(t, b)
+	b.dial(t, a)
+	a.awaitInbound(t, b)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 1000; i++ {
+			a.tr.CloseMember(b.id)
+		}
+	}()
+	if err := a.tr.Stop(); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	select {
+	case <-done:
+	case <-time.After(peerProofTestDeadline):
+		t.Fatal("CloseMember calls during Stop did not return")
+	}
+	if got := a.tr.CloseMember(b.id); got != 0 {
+		t.Fatalf("CloseMember after Stop closed %d connections, want 0", got)
+	}
 }

@@ -9,5 +9,7 @@
 ### Fixed
 
 - `ImportSnapshot` refuses an artifact with a membership map above
-  `proto.MaxMembershipEntries` with `*ImportMembershipInvalidError` before it
-  writes the snapshot's term (#1465).
+  `proto.MaxMembershipEntries` before it writes the snapshot's term: with
+  `*SnapshotArtifactError`, which matches `proto.ErrTooManyMembershipEntries`,
+  when the artifact's own map is too large, and with
+  `*ImportMembershipInvalidError` when the resulting membership is (#1465).
