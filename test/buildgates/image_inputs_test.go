@@ -35,9 +35,10 @@ import (
 // childMakeEnv returns env without MAKEFLAGS and MFLAGS, which a `make test`
 // run passes down: with them the child make would take the caller's flags
 // (-n, -k, -e, command-line variables) and its output would not be what the
-// test reads. Each name in drop is removed too.
+// test reads. IT_TAG goes as well, since one from the environment is used as
+// given. Each name in drop is removed too.
 func childMakeEnv(env []string, drop ...string) []string {
-	drop = append(drop, "MAKEFLAGS", "MFLAGS")
+	drop = append(drop, "MAKEFLAGS", "MFLAGS", "IT_TAG")
 	return slices.DeleteFunc(slices.Clone(env), func(kv string) bool {
 		name, _, _ := strings.Cut(kv, "=")
 		return slices.Contains(drop, name)
