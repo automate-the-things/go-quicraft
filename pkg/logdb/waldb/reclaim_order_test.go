@@ -23,6 +23,7 @@ import (
 	"runtime"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -277,25 +278,66 @@ func (f *closeFaultFile) Close() error {
 }
 
 // newSegmentCloseFS fails the flush of one directory and the close of every
-// segment file opened while armed.
+// segment file opened while armed. It keeps those files.
 type newSegmentCloseFS struct {
 	*dirSyncFailFS
+	files []*newSegmentCloseFile
 }
 
-func (f newSegmentCloseFS) OpenFile(name string, flag int, perm fs.FileMode) (File, error) {
+// newSegmentCloseFile closes its file, counts the call and reports a failure.
+type newSegmentCloseFile struct {
+	File
+	closes atomic.Int64
+}
+
+func (f *newSegmentCloseFile) Close() error {
+	f.closes.Add(1)
+	return errors.Join(f.File.Close(), errReclaimFault)
+}
+
+// openFlushFailDB opens a store with one entry whose next segment fails the
+// flush of the shard directory.
+func openFlushFailDB(t *testing.T) (*DB, *newSegmentCloseFS) {
+	t.Helper()
+	fsys := &newSegmentCloseFS{dirSyncFailFS: &dirSyncFailFS{FS: defaultFS()}}
+	db := openReplacedDB(t, t.TempDir(), WithFS(fsys))
+	t.Cleanup(func() { _ = db.Close() })
+	mustSave(t, db, replicaA, makeEntries(1, 1, 1))
+	fsys.mu.Lock()
+	defer fsys.mu.Unlock()
+	fsys.failDir, fsys.syncErr = db.getShard(replacedShardID).dir, errReclaimFault
+	return db, fsys
+}
+
+// assertNewSegmentClosedOnce checks the one segment file opened while armed.
+func (f *newSegmentCloseFS) assertNewSegmentClosedOnce(t *testing.T) {
+	t.Helper()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.files) != 1 {
+		t.Fatalf("%d segment files were created, want 1", len(f.files))
+	}
+	if n := f.files[0].closes.Load(); n != 1 {
+		t.Fatalf("the file of the failed segment was closed %d times, want 1", n)
+	}
+}
+
+func (f *newSegmentCloseFS) OpenFile(name string, flag int, perm fs.FileMode) (File, error) {
 	file, err := f.FS.OpenFile(name, flag, perm)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if err != nil || f.failDir == "" {
 		return file, err
 	}
-	return &failingCloseFile{File: file, closeErr: errReclaimFault}, nil
+	created := &newSegmentCloseFile{File: file}
+	f.files = append(f.files, created)
+	return created, nil
 }
 
-// TestSegmentFailure_StoreStoppedBeforeLogCall covers the failed flushes
+// TestActiveSegmentFailure_StoreStoppedBeforeLogCall covers the failed flushes
 // around a segment's creation and close whose file then fails to close: the
 // store is stopped before that second failure can reach a log handler.
-func TestSegmentFailure_StoreStoppedBeforeLogCall(t *testing.T) {
+func TestActiveSegmentFailure_StoreStoppedBeforeLogCall(t *testing.T) {
 	check := func(t *testing.T, db *DB, fail func(shard *walShard) error) {
 		t.Helper()
 		var early []string
@@ -320,14 +362,9 @@ func TestSegmentFailure_StoreStoppedBeforeLogCall(t *testing.T) {
 	}
 
 	t.Run("directory flush of a new segment", func(t *testing.T) {
-		fsys := newSegmentCloseFS{&dirSyncFailFS{FS: defaultFS()}}
-		db := openReplacedDB(t, t.TempDir(), WithFS(fsys))
-		defer func() { _ = db.Close() }()
-		mustSave(t, db, replicaA, makeEntries(1, 1, 1))
-		fsys.mu.Lock()
-		fsys.failDir, fsys.syncErr = db.getShard(replacedShardID).dir, errReclaimFault
-		fsys.mu.Unlock()
+		db, fsys := openFlushFailDB(t)
 		check(t, db, (*walShard).rotateSegment)
+		fsys.assertNewSegmentClosedOnce(t)
 	})
 	t.Run("closing sync of a segment", func(t *testing.T) {
 		db := openReplacedDB(t, t.TempDir())
@@ -339,6 +376,44 @@ func TestSegmentFailure_StoreStoppedBeforeLogCall(t *testing.T) {
 			return shard.closeActiveSegment(true)
 		})
 	})
+}
+
+// TestEnsureActiveSegment_AbnormalLogHandlerClosesSegment ends the first log
+// call after the failed flush of a new segment abnormally. The store is
+// stopped by then, and the segment's file is closed all the same.
+func TestEnsureActiveSegment_AbnormalLogHandlerClosesSegment(t *testing.T) {
+	for _, exit := range []abnormalExit{exitPanic, exitGoexit} {
+		t.Run(exit.String(), func(t *testing.T) {
+			db, fsys := openFlushFailDB(t)
+			fired, stopped := false, false
+			setLogHook(t, func(string) {
+				if fired {
+					return
+				}
+				fired, stopped = true, errors.Is(db.writeGate(), ErrDBPoisoned)
+				if exit == exitGoexit {
+					runtime.Goexit()
+				}
+				panic("abnormal log handler")
+			})
+			returned := false
+			runAbnormal(t, "rotateSegment", func() {
+				shard := db.getShard(replacedShardID)
+				shard.mu.Lock()
+				defer shard.mu.Unlock()
+				_ = shard.rotateSegment()
+				returned = true
+			})
+			if !fired || returned {
+				t.Fatalf("log handler called = %v, rotateSegment returned = %v; want true, false", fired, returned)
+			}
+			if !stopped {
+				t.Fatal("logged while the store still took writes")
+			}
+			fsys.assertNewSegmentClosedOnce(t)
+			assertStopped(t, db, true)
+		})
+	}
 }
 
 // TestReclaim_MissedRecomputeIsMadeUpFor fails the directory read of the
