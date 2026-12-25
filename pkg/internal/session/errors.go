@@ -25,8 +25,8 @@ import (
 // defines equivalent errors for the public API; these are the
 // session-internal variants.
 var (
-	// ErrSessionLimitExceeded is returned when the total session limit
-	// for a shard has been reached.
+	// ErrSessionLimitExceeded is returned when either the shard-wide
+	// session total or the owner's concurrent-session cap is reached.
 	ErrSessionLimitExceeded = errors.New("session: session limit exceeded")
 
 	// ErrSessionNotFound is returned when an operation references a
