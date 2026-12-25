@@ -60,6 +60,7 @@ type callJob struct {
 	With            map[string]string `yaml:"with"`
 	Permissions     map[string]string `yaml:"permissions"`
 	Environment     string            `yaml:"environment"`
+	Outputs         map[string]string `yaml:"outputs"`
 	ContinueOnError any               `yaml:"continue-on-error"`
 	Steps           []callStep        `yaml:"steps"`
 }

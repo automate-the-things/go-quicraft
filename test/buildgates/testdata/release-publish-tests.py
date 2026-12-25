@@ -380,15 +380,18 @@ for fn in (green, failed_gate_uses_no_number, push_dies_then_resumes, finish_loo
 # ---- the workflow --------------------------------------------------------------
 text = open(WORKFLOW).read()
 jobs = dict(re.findall(r"^  ([a-z-]+):\n((?:    .*\n|\n)+)", text.split("\njobs:\n")[1], re.M))
-check(list(jobs) == ["plan", "gates", "build", "publish", "cut-off", "failure-issue"], f"jobs {list(jobs)}")
-check("needs: [plan, gates]" in jobs["build"] and "needs: [plan, gates, build]" in jobs["publish"], "publish waits for every gate")
+check(list(jobs) == ["plan", "gates", "build", "sign", "publish", "cut-off", "failure-issue"], f"jobs {list(jobs)}")
+check("needs: [plan, gates]" in jobs["build"] and "needs: [plan, gates, build, sign]" in jobs["publish"], "publish waits for every gate")
+check("needs: [plan, gates, build]\n" in jobs["sign"] and "if:" not in jobs["sign"], "the SBOMs are signed after the build, always")
+check([j for j in jobs if "environment:" in jobs[j]] == ["sign"] == [j for j in jobs if "secrets.RELEASE_SIGNING_KEY" in jobs[j]], "one job reaches the signing key")
+check("checkout@" not in jobs["sign"] and "scripts/" not in jobs["sign"] and "permissions: {}" in jobs["sign"], "the signing job runs nothing of the repository")
 check("if:" not in jobs["publish"].split("steps:")[0], "publish carries no `if` that could run it past a failed gate")
 check([j for j in jobs if "release-publish.sh publish" in jobs[j]] == ["publish"], "one job publishes")
 check(jobs["plan"].index("release-publish.sh finish") < jobs["plan"].index("release-publish.sh plan"), "an interrupted release is finished before a number is given")
-check("contains(needs.*.result, 'cancelled')" in jobs["cut-off"] and "exit 1" in jobs["cut-off"] and "publish, cut-off]" in jobs["failure-issue"], "a cancelled job opens the issue")
+check("contains(needs.*.result, 'cancelled')" in jobs["cut-off"] and "exit 1" in jobs["cut-off"] and "sign, publish]" in jobs["cut-off"] and "sign, publish, cut-off]" in jobs["failure-issue"], "a cancelled job opens the issue")
 check("git push" not in text and "gh workflow run" not in text, "the workflow itself pushes no tag and dispatches nothing")
 check("cancel-in-progress: false" in text and "'release-on-push' || format(" in text, "one serialized group, red CI runs outside it")
-check("contents: write" not in jobs["gates"] + jobs["build"], "gates and build cannot write a tag")
+check("contents: write" not in jobs["gates"] + jobs["build"] + jobs["sign"], "gates, build and sign cannot write a tag")
 
 if failures:
     print("\n".join("FAIL " + f for f in failures))

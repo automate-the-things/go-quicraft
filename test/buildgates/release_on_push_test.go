@@ -13,6 +13,7 @@
 package buildgates
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"maps"
 	"os"
@@ -52,9 +53,90 @@ func recipeTagModules(t *testing.T) []string {
 	return modules
 }
 
+// The steps of release-on-push.yml that carry the SBOM signatures from the
+// build to the release.
+const (
+	checkAssetsStep    = "Check the assets against the build's digest"
+	signSBOMsStep      = "Sign the SBOMs"
+	joinSignaturesStep = "Verify and add the SBOM signatures"
+	publishStep        = "Draft, tag, publish"
+)
+
+// signJobSteps are all the steps of the signing job, an action by its name
+// without the pin.
+var signJobSteps = []string{"actions/download-artifact", checkAssetsStep, signSBOMsStep, "actions/upload-artifact"}
+
+// repositoryCode matches a command that could run code of the repository or
+// of the network in the signing job.
+var repositoryCode = regexp.MustCompile(`scripts/|\.sh\b|\b(python3?|make|git|bash|sudo|apt-get|curl|wget|docker|npm)\b|\bgo (run|build|install|tool)\b`)
+
+// stepLabels names each step: an action by its name without the pin, a script
+// by the step's name.
+func stepLabels(steps []callStep) []string {
+	labels := make([]string, 0, len(steps))
+	for _, step := range steps {
+		label := step.Name
+		if step.Uses != "" {
+			label, _, _ = strings.Cut(step.Uses, "@")
+		}
+		labels = append(labels, label)
+	}
+	return labels
+}
+
+// signingProblems lists every way the workflow lets the release signing key
+// out of the one job that signs, or publishes an SBOM whose signature nobody
+// checked.
+func signingProblems(t *testing.T, doc string, wf callWorkflow) []string {
+	t.Helper()
+	var problems []string
+	add := func(format string, args ...any) { problems = append(problems, fmt.Sprintf(format, args...)) }
+
+	for _, name := range slices.Sorted(maps.Keys(wf.Jobs)) {
+		want := ""
+		if name == "sign" {
+			want = "release"
+		}
+		if got := wf.Jobs[name].Environment; got != want {
+			add("%s runs in environment %q, want %q: only the signing job may reach the signing key", name, got, want)
+		}
+	}
+	if uses := signingSecretUses(t, doc); !slices.Equal(uses, []string{alphaSigningSecretPath}) {
+		add("the release signing secret is read at %v, want only %s", uses, alphaSigningSecretPath)
+	}
+	if got := stepLabels(wf.Jobs["sign"].Steps); !slices.Equal(got, signJobSteps) {
+		add("sign has the steps %q, want exactly %q", got, signJobSteps)
+	}
+	for _, step := range wf.Jobs["sign"].Steps {
+		if hit := repositoryCode.FindString(step.Run); hit != "" {
+			add("sign: step %q runs %q; the signing job runs no code but ssh-keygen", step.Name, hit)
+		}
+	}
+	if got := wf.Jobs["build"].Outputs["sums"]; got != "${{ steps.collect.outputs.sums }}" {
+		add("build gives %q as the digest of its assets", got)
+	}
+	for _, name := range []string{"sign", "publish"} {
+		steps := wf.Jobs[name].Steps
+		for _, step := range steps {
+			if step.If != "" && step.Name != "Log in to the image registry" {
+				add("%s: step %q has if: %q; a skipped step checks nothing", name, step.Name, step.If)
+			}
+			if step.Name == checkAssetsStep && step.Env["SUMS_DIGEST"] != "${{ needs.build.outputs.sums }}" {
+				add("%s compares the assets with %q, not with the build's digest", name, step.Env["SUMS_DIGEST"])
+			}
+		}
+	}
+	labels := stepLabels(wf.Jobs["publish"].Steps)
+	check, join, publish := slices.Index(labels, checkAssetsStep), slices.Index(labels, joinSignaturesStep), slices.Index(labels, publishStep)
+	if check < 0 || join <= check || publish <= join {
+		add("publish has the steps %q, want the digest check, then the signature check, then the release", labels)
+	}
+	return problems
+}
+
 // releaseOnPushProblems lists every way doc breaks the order plan, gates,
-// build, tags, release: a tag may exist only for a commit that passed every
-// gate and whose assets are built.
+// build, sign, tags, release: a tag may exist only for a commit that passed
+// every gate and whose assets are built and signed.
 func releaseOnPushProblems(t *testing.T, doc string) []string {
 	t.Helper()
 	wf := parseCallWorkflow(t, doc)
@@ -68,19 +150,22 @@ func releaseOnPushProblems(t *testing.T, doc string) []string {
 	if slices.Sort(modules); !slices.Equal(modules, recipeTagModules(t)) {
 		add("RELEASE_MODULES names %v, want the nested modules the Makefile's release recipe tags: %v", modules, recipeTagModules(t))
 	}
-	want := []string{"build", "cut-off", "failure-issue", "gates", "plan", "publish"}
+	want := []string{"build", "cut-off", "failure-issue", "gates", "plan", "publish", "sign"}
 	if got := slices.Sorted(maps.Keys(wf.Jobs)); !slices.Equal(got, want) {
 		add("jobs %v, want %v", got, want)
 	}
 	for name, needs := range map[string][]string{
-		"gates": {"plan"}, "build": {"plan", "gates"}, "publish": {"plan", "gates", "build"},
+		"gates": {"plan"}, "build": {"plan", "gates"}, "sign": {"plan", "gates", "build"},
+		"publish":       {"plan", "gates", "build", "sign"},
+		"cut-off":       {"plan", "gates", "build", "sign", "publish"},
+		"failure-issue": {"plan", "gates", "build", "sign", "publish", "cut-off"},
 	} {
 		if got := jobNeeds(t, wf.Jobs[name].Needs); !slices.Equal(got, needs) {
 			add("%s needs %v, want %v", name, got, needs)
 		}
 	}
 	for name, condition := range map[string]string{
-		"gates": "${{ needs.plan.outputs.tag != '' }}", "build": "", "publish": "",
+		"gates": "${{ needs.plan.outputs.tag != '' }}", "build": "", "sign": "", "publish": "",
 	} {
 		if got := wf.Jobs[name].If; got != condition {
 			add("%s has if: %q, want %q: a condition can run a job past a failed gate", name, got, condition)
@@ -91,6 +176,7 @@ func releaseOnPushProblems(t *testing.T, doc string) []string {
 	for name, permissions := range map[string]map[string]string{
 		"plan":    {"contents": "write", "packages": "write"},
 		"build":   {"contents": "read", "packages": "write"},
+		"sign":    {},
 		"publish": {"contents": "write", "packages": "write"},
 		"cut-off": {}, "failure-issue": {"issues": "write"},
 	} {
@@ -104,6 +190,9 @@ func releaseOnPushProblems(t *testing.T, doc string) []string {
 		for _, step := range job.Steps {
 			if job.ContinueOnError != nil || step.ContinueOnError != nil {
 				add("%s: step %q can fail without failing the release", name, step.Name)
+			}
+			if strings.Contains(step.Run, "${{") {
+				add("%s: step %q puts an expression into its script; a value reaches a script through env", name, step.Name)
 			}
 			if hit := publishesByHand.FindString(step.Run + step.Uses); hit != "" {
 				add("%s: step %q runs %q; only release-publish.sh tags and publishes", name, step.Name, hit)
@@ -124,36 +213,59 @@ func releaseOnPushProblems(t *testing.T, doc string) []string {
 			}
 		}
 	}
-	if env := wf.Jobs["build"].Environment; env != "release" {
-		add("build runs in environment %q, want release: it holds the signing key", env)
-	}
-	if uses := signingSecretUses(t, doc); !slices.Equal(uses, []string{buildSigningSecretPath}) {
-		add("the release signing secret is read at %v, want only %s", uses, buildSigningSecretPath)
-	}
 	for _, step := range wf.Jobs["build"].Steps {
 		if strings.HasPrefix(step.Uses, "actions/checkout@") && step.With["persist-credentials"] != "false" {
 			add("the build checkout keeps the job's token")
 		}
 	}
-	return problems
+	return append(problems, signingProblems(t, doc, wf)...)
 }
 
-// buildSigningSecretPath is the only place release-on-push.yml may read the
+// alphaSigningSecretPath is the only place release-on-push.yml may read the
 // release signing secret.
-const buildSigningSecretPath = ".jobs.build.steps[Sign and verify release SBOMs].env.RELEASE_SIGNING_KEY"
+const alphaSigningSecretPath = ".jobs.sign.steps[" + signSBOMsStep + "].env.RELEASE_SIGNING_KEY"
 
-// TestReleaseOnPushOrder: an alpha is planned, gated, built, and only then
-// tagged and published. Every change that would tag or publish a commit before
-// its gates and its build passed is a problem (#1961).
+// TestReleaseOnPushOrder: an alpha is planned, gated, built, signed, and only
+// then tagged and published. Every change that would tag or publish a commit
+// before that, or let another job reach the signing key, is a problem (#1961).
 func TestReleaseOnPushOrder(t *testing.T) {
 	doc := string(readWorkflow(t, "release-on-push.yml"))
 	for _, p := range releaseOnPushProblems(t, doc) {
 		t.Error(p)
 	}
-	const checksums = "      - name: Collect the assets and their checksums\n"
+	const (
+		checksums   = "      - name: Collect the assets and their checksums\n"
+		signHeader  = "    needs: [plan, gates, build]\n    runs-on: ubuntu-latest\n    environment: release\n    timeout-minutes: 10\n    permissions: {}\n    steps:\n"
+		publishName = "    name: Publish the release\n"
+		signKey     = "      - name: Sign the SBOMs\n        env:\n"
+		joinHeader  = "      - name: Verify and add the SBOM signatures\n        env:\n"
+		secret      = "          K: ${{ secrets.RELEASE_SIGNING_KEY }}\n"
+	)
 	for name, tc := range map[string]struct{ from, to, want string }{
-		"publish without the gates": {"needs: [plan, gates, build]\n    runs-on", "needs: [plan, build]\n    runs-on", "publish needs"},
-		"publish without the build": {"needs: [plan, gates, build]\n    runs-on", "needs: [plan, gates]\n    runs-on", "publish needs"},
+		"publish without the gates": {"needs: [plan, gates, build, sign]\n", "needs: [plan, build, sign]\n", "publish needs"},
+		"publish without the build": {"needs: [plan, gates, build, sign]\n", "needs: [plan, gates, sign]\n", "publish needs"},
+		"publish without sign":      {"needs: [plan, gates, build, sign]\n", "needs: [plan, gates, build]\n", "publish needs"},
+		"sign without the build":    {signHeader, strings.Replace(signHeader, ", build]", "]", 1), "sign needs"},
+		"sign without the gates":    {signHeader, strings.Replace(signHeader, "gates, ", "", 1), "sign needs"},
+		"sign after a failure":      {signHeader, "    if: ${{ always() }}\n" + signHeader, "sign has if:"},
+		"sign with a token":         {signHeader, strings.Replace(signHeader, "permissions: {}", "permissions:\n      contents: write", 1), "sign has permissions"},
+		"sign without environment":  {signHeader, strings.Replace(signHeader, "    environment: release\n", "", 1), "sign runs in environment"},
+		"build in the environment":  {"    name: Build the release\n", "    name: Build the release\n    environment: release\n", "build runs in environment"},
+		"publish in environment":    {publishName, publishName + "    environment: release\n", "publish runs in environment"},
+		"key in the build":          {"      - name: Free runner disk\n", "      - name: Free runner disk\n        env:\n" + secret, "the release signing secret is read at"},
+		"key in publish":            {joinHeader, joinHeader + secret, "the release signing secret is read at"},
+		"checkout in sign":          {signHeader, signHeader + "      - uses: actions/checkout@x\n        with:\n          ref: ${{ needs.plan.outputs.sha }}\n", "sign has the steps"},
+		"setup action in sign":      {signHeader, signHeader + "      - uses: actions/setup-go@x\n", "sign has the steps"},
+		"another script in sign":    {signKey, "      - name: More\n        run: echo more\n" + signKey, "sign has the steps"},
+		"repository script in sign": {"          for sbom in", "          python3 scripts/release-sbom.py sign x\n          for sbom in", "the signing job runs no code but ssh-keygen"},
+		"sign checks no digest":     {"      - name: " + checkAssetsStep + "\n", "      - name: Look at the assets\n", "sign has the steps"},
+		"sign skips the digest":     {"      - name: " + checkAssetsStep + "\n", "      - name: " + checkAssetsStep + "\n        if: ${{ false }}\n", "sign: step"},
+		"digest of another job":     {"SUMS_DIGEST: ${{ needs.build.outputs.sums }}", "SUMS_DIGEST: ${{ needs.plan.outputs.sums }}", "sign compares the assets with"},
+		"build without its digest":  {"      sums: ${{ steps.collect.outputs.sums }}\n", "      sums: none\n", "as the digest of its assets"},
+		"publish checks no signer":  {"      - name: " + joinSignaturesStep + "\n", "      - name: Other\n", "publish has the steps"},
+		"expression in a script":    {"          for sbom in", "          echo ${{ needs.plan.outputs.tag }}\n          for sbom in", "puts an expression into its script"},
+		"sign cut off unseen":       {"needs: [plan, gates, build, sign, publish]\n", "needs: [plan, gates, build, publish]\n", "cut-off needs"},
+		"failed sign unreported":    {"needs: [plan, gates, build, sign, publish, cut-off]\n", "needs: [plan, gates, build, publish, cut-off]\n", "failure-issue needs"},
 		"build without the gates":   {"needs: [plan, gates]\n", "needs: [plan]\n", "build needs"},
 		"publish after a failure":   {"    name: Publish the release\n", "    name: Publish the release\n    if: ${{ !cancelled() }}\n", "publish has if:"},
 		"build after a failure":     {"    name: Build the release\n", "    name: Build the release\n    if: ${{ always() }}\n", "build has if:"},
@@ -164,7 +276,7 @@ func TestReleaseOnPushOrder(t *testing.T) {
 		"version tag on an image":   {`ref="$image:sha-$SHA"`, `ref="$image:$VERSION"`, "pushes an image before the tag"},
 		"build of another commit":   {"          ref: ${{ needs.plan.outputs.sha }}\n", "          ref: ${{ github.sha }}\n", "build checks out ref"},
 		"module without its tag":    {`"contrib/dragonboat test/performance"`, `"contrib/dragonboat"`, "RELEASE_MODULES names"},
-		"key in another step":       {checksums, checksums + "        env:\n          K: ${{ secrets.RELEASE_SIGNING_KEY }}\n", "the release signing secret is read at"},
+		"key in another step":       {checksums, checksums + "        env:\n" + secret, "the release signing secret is read at"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			requireProblem(t, releaseOnPushProblems(t, mustEdit(t, doc, tc.from, tc.to)), tc.want)
@@ -172,13 +284,14 @@ func TestReleaseOnPushOrder(t *testing.T) {
 	}
 }
 
-// TestReleaseBuildsShareTheirSteps: release-on-push.yml's build scans, signs
-// and builds with the steps of release.yml, so the tests that run those steps
-// hold for both.
+// TestReleaseBuildsShareTheirSteps: release-on-push.yml's build scans and
+// builds with the steps of release.yml, so the tests that run those steps hold
+// for both. The two workflows sign in different jobs, and each signing step has
+// tests of its own.
 func TestReleaseBuildsShareTheirSteps(t *testing.T) {
 	for _, step := range []string{
 		"Build release artifacts and checksums", "Free runner disk", "Build release images",
-		"Scan and inventory release images", "Sign and verify release SBOMs",
+		"Scan and inventory release images",
 	} {
 		if workflowStep(t, "release-on-push.yml", "build", step) != workflowStep(t, "release.yml", "release", step) {
 			t.Errorf("the step %q differs between release-on-push.yml and release.yml", step)
@@ -211,15 +324,12 @@ func TestReleaseOnPushAssets(t *testing.T) {
 		{name: "no archive", fails: true, prepare: func(t *testing.T, release, _ string) {
 			removeFile(t, filepath.Join(release, "lib.a"))
 		}},
-		{name: "no signature", fails: true, prepare: func(t *testing.T, _, temp string) {
-			removeFile(t, filepath.Join(temp, "release-image-sboms", "toolchain.cdx.json.sig"))
-		}},
-		{name: "no verifier", fails: true, prepare: func(t *testing.T, _, temp string) {
-			removeFile(t, filepath.Join(temp, "release-sboms", "sbom-allowed-signers"))
+		{name: "no SBOM", fails: true, prepare: func(t *testing.T, _, temp string) {
+			removeFile(t, filepath.Join(temp, "release-sboms", "root.cdx.json"))
+			removeFile(t, filepath.Join(temp, "release-image-sboms", "toolchain.cdx.json"))
 		}},
 		{name: "two assets of one name", fails: true, prepare: func(t *testing.T, _, temp string) {
 			writeFile(t, filepath.Join(temp, "release-image-sboms", "root.cdx.json"), "x", 0o644)
-			writeFile(t, filepath.Join(temp, "release-image-sboms", "root.cdx.json.sig"), "x", 0o644)
 		}},
 		{name: "a directory", fails: true, prepare: func(t *testing.T, release, _ string) {
 			if err := os.Mkdir(filepath.Join(release, "more"), 0o755); err != nil {
@@ -231,13 +341,10 @@ func TestReleaseOnPushAssets(t *testing.T) {
 			root := t.TempDir()
 			release, temp := filepath.Join(root, "build", "release"), filepath.Join(root, "temp")
 			for path, content := range map[string]string{
-				filepath.Join(release, "lib.a"):                                      "archive",
-				filepath.Join(release, "SHA256SUMS"):                                 "stale",
-				filepath.Join(temp, "release-sboms", "root.cdx.json"):                "bom",
-				filepath.Join(temp, "release-sboms", "root.cdx.json.sig"):            "sig",
-				filepath.Join(temp, "release-sboms", "sbom-allowed-signers"):         "signers",
-				filepath.Join(temp, "release-image-sboms", "toolchain.cdx.json"):     "bom",
-				filepath.Join(temp, "release-image-sboms", "toolchain.cdx.json.sig"): "sig",
+				filepath.Join(release, "lib.a"):                                  "archive",
+				filepath.Join(release, "SHA256SUMS"):                             "stale",
+				filepath.Join(temp, "release-sboms", "root.cdx.json"):            "bom",
+				filepath.Join(temp, "release-image-sboms", "toolchain.cdx.json"): "bom",
 			} {
 				if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 					t.Fatal(err)
@@ -247,7 +354,8 @@ func TestReleaseOnPushAssets(t *testing.T) {
 			tc.prepare(t, release, temp)
 			cmd := exec.CommandContext(t.Context(), "bash", "-c", step)
 			cmd.Dir = root
-			cmd.Env = append(isolatedEnv(), "PATH="+os.Getenv("PATH"), "RUNNER_TEMP="+temp)
+			output := filepath.Join(root, "output")
+			cmd.Env = append(isolatedEnv(), "PATH="+os.Getenv("PATH"), "RUNNER_TEMP="+temp, "GITHUB_OUTPUT="+output)
 			out, err := cmd.CombinedOutput()
 			if (err != nil) != tc.fails {
 				t.Fatalf("collect the assets: %v\n%s", err, out)
@@ -265,9 +373,13 @@ func TestReleaseOnPushAssets(t *testing.T) {
 			for line := range strings.Lines(string(verified)) {
 				got = append(got, strings.TrimSuffix(strings.TrimSpace(line), ": OK"))
 			}
-			want := []string{"lib.a", "root.cdx.json", "root.cdx.json.sig", "sbom-allowed-signers", "toolchain.cdx.json", "toolchain.cdx.json.sig"}
+			want := []string{"lib.a", "root.cdx.json", "toolchain.cdx.json"}
 			if slices.Sort(got); !slices.Equal(got, want) {
 				t.Fatalf("SHA256SUMS covers %q, want %q", got, want)
+			}
+			digest := fmt.Sprintf("sums=%x\n", sha256.Sum256([]byte(readFile(t, filepath.Join(release, "SHA256SUMS")))))
+			if got := readFile(t, output); got != digest {
+				t.Fatalf("the job's output is %q, want %q", got, digest)
 			}
 		})
 	}
@@ -277,6 +389,409 @@ func removeFile(t *testing.T, path string) {
 	t.Helper()
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// signingRelease is one alpha between its build and its publication: a
+// checkout with the seven modules and a trust anchor, and the artifacts the
+// jobs hand over, made by the real steps of release-on-push.yml.
+type signingRelease struct {
+	checkout, temp, scratch string
+	digest                  string
+	key, pub                string
+	env                     []string
+}
+
+// alphaSBOMs are the SBOMs of the fixture commit: its modules and its images.
+var alphaSBOMs = []string{
+	"contrib-dragonboat.cdx.json", "integration.cdx.json", "root.cdx.json", "test-performance-dragonboat.cdx.json",
+	"test-performance-etcd.cdx.json", "test-performance-quicraft.cdx.json", "test-performance.cdx.json",
+	"toolchain.cdx.json", "tools-gotestsum.cdx.json",
+}
+
+func newSigningRelease(t *testing.T) *signingRelease {
+	t.Helper()
+	root := t.TempDir()
+	r := &signingRelease{
+		checkout: filepath.Join(root, "checkout"), temp: filepath.Join(root, "temp"), scratch: filepath.Join(root, "scratch"),
+	}
+	r.key, r.pub = newSigningKey(t)
+	files := map[string]string{
+		"build/release/lib.a":      "archive",
+		".release-allowed-signers": "fixture@example.test " + r.pub + "\n",
+		"scripts/release-sbom.py":  readFile(t, filepath.Join(repoRoot, "scripts", "release-sbom.py")),
+		"go.mod":                   "module example.test/quicraft\n",
+	}
+	for _, module := range []string{
+		"contrib/dragonboat", "test/performance", "test/performance/dragonboat", "test/performance/etcd",
+		"test/performance/quicraft", "tools/gotestsum",
+	} {
+		files[module+"/go.mod"] = "module example.test/quicraft/" + module + "\n"
+	}
+	for path, content := range files {
+		r.write(t, filepath.Join(r.checkout, path), content)
+	}
+	if err := os.MkdirAll(r.scratch, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range alphaSBOMs {
+		if family := strings.TrimSuffix(name, ".cdx.json"); family == "toolchain" || family == "integration" {
+			r.write(t, filepath.Join(r.temp, "release-image-sboms", name), `{"bomFormat":"CycloneDX","metadata":{"component":{"type":"container"}},"name":"`+family+`"}`)
+		} else {
+			r.write(t, filepath.Join(r.temp, "release-sboms", name), `{"bomFormat":"CycloneDX","name":"`+family+`"}`)
+		}
+	}
+	r.git(t, "init", "-q")
+	r.commit(t)
+	return r
+}
+
+func (r *signingRelease) write(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, path, content, 0o644)
+}
+
+func (r *signingRelease) git(t *testing.T, args ...string) {
+	t.Helper()
+	cmd := exec.CommandContext(t.Context(), "git", args...)
+	cmd.Dir = r.checkout
+	cmd.Env = gitFixtureEnv(os.Environ())
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+}
+
+func (r *signingRelease) commit(t *testing.T) {
+	t.Helper()
+	r.git(t, "add", "--all", "--", ".", ":!build")
+	r.git(t, "-c", "user.name=fixture", "-c", "user.email=fixture@example.test", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
+}
+
+// step runs one step of release-on-push.yml in the checkout.
+func (r *signingRelease) step(t *testing.T, job, name string, env ...string) (string, error) {
+	t.Helper()
+	cmd := exec.CommandContext(t.Context(), "bash", "-c", workflowStep(t, "release-on-push.yml", job, name))
+	cmd.Dir = r.checkout
+	cmd.Env = append(isolatedEnv(), "PATH="+os.Getenv("PATH"), "RUNNER_TEMP="+r.temp, "TMPDIR="+r.scratch,
+		"GITHUB_OUTPUT="+filepath.Join(r.scratch, "output"), "SUMS_DIGEST="+r.digest,
+		"RELEASE_IMAGES=ghcr.io/example/quicraft/toolchain ghcr.io/example/quicraft/integration", "RELEASE_ALLOWED_SIGNERS=")
+	cmd.Env = append(append(cmd.Env, r.env...), env...)
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
+
+func (r *signingRelease) mustStep(t *testing.T, job, name string, env ...string) {
+	t.Helper()
+	if out, err := r.step(t, job, name, env...); err != nil {
+		t.Fatalf("%s: %s: %v\n%s", job, name, err, out)
+	}
+}
+
+func (r *signingRelease) asset(name string) string {
+	return filepath.Join(r.temp, "release-assets", name)
+}
+
+func (r *signingRelease) signature(name string) string {
+	return filepath.Join(r.temp, "release-signatures", name)
+}
+
+// build runs the build's last file step and hands its files over.
+func (r *signingRelease) build(t *testing.T) {
+	t.Helper()
+	r.mustStep(t, "build", "Collect the assets and their checksums")
+	r.digest = strings.TrimSpace(strings.TrimPrefix(readFile(t, filepath.Join(r.scratch, "output")), "sums="))
+	removeFile(t, filepath.Join(r.scratch, "output"))
+	if err := os.CopyFS(filepath.Join(r.temp, "release-assets"), os.DirFS(filepath.Join(r.checkout, "build", "release"))); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// sign runs the signing job with the key file and the public signer line.
+func (r *signingRelease) sign(t *testing.T, key, signers string) {
+	t.Helper()
+	r.mustStep(t, "sign", checkAssetsStep)
+	r.mustStep(t, "sign", signSBOMsStep, "RELEASE_SIGNING_KEY="+readFile(t, key), "RELEASE_SBOM_ALLOWED_SIGNERS="+signers)
+}
+
+// TestReleaseOnPushSignatures runs the real steps from the build's files to
+// the set that release-publish.sh publishes. The set holds every SBOM with a
+// signature that the documented command verifies, and SHA256SUMS covers it.
+func TestReleaseOnPushSignatures(t *testing.T) {
+	r := newSigningRelease(t)
+	r.build(t)
+	r.sign(t, r.key, "go-quicraft-release "+r.pub)
+	r.mustStep(t, "publish", checkAssetsStep)
+	r.mustStep(t, "publish", joinSignaturesStep)
+	r.requirePublished(t)
+	left, err := os.ReadDir(r.scratch)
+	if err != nil || len(left) != 0 {
+		t.Fatalf("temporary signing files left behind: %v, %v", left, err)
+	}
+}
+
+// requirePublished checks the joined assets as a user of the release does.
+func (r *signingRelease) requirePublished(t *testing.T) {
+	t.Helper()
+	want := []string{"SHA256SUMS", "lib.a", "sbom-allowed-signers"}
+	for _, name := range alphaSBOMs {
+		want = append(want, name, name+".sig")
+		verify := exec.CommandContext(t.Context(), "ssh-keygen", "-Y", "verify", "-f", r.asset("sbom-allowed-signers"),
+			"-I", "go-quicraft-release", "-n", "go-quicraft-sbom", "-s", r.asset(name+".sig"))
+		verify.Stdin = strings.NewReader(readFile(t, r.asset(name)))
+		if out, err := verify.CombinedOutput(); err != nil {
+			t.Errorf("%s: %v\n%s", name, err, out)
+		}
+	}
+	entries, err := os.ReadDir(filepath.Join(r.temp, "release-assets"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, entry := range entries {
+		got = append(got, entry.Name())
+	}
+	slices.Sort(want)
+	if slices.Sort(got); !slices.Equal(got, want) {
+		t.Fatalf("the release holds %q, want %q", got, want)
+	}
+	check := exec.CommandContext(t.Context(), "sha256sum", "--check", "--strict", "--quiet", "SHA256SUMS")
+	check.Dir = filepath.Join(r.temp, "release-assets")
+	if out, err := check.CombinedOutput(); err != nil {
+		t.Fatalf("SHA256SUMS: %v\n%s", err, out)
+	}
+	if lines := strings.Count(readFile(t, r.asset("SHA256SUMS")), "\n"); lines != len(want)-1 {
+		t.Fatalf("SHA256SUMS lists %d files, want %d", lines, len(want)-1)
+	}
+}
+
+// TestReleaseOnPushDigestCheck: the signing job and the publish job take only
+// the files the build job listed, unchanged, none missing and none added.
+func TestReleaseOnPushDigestCheck(t *testing.T) {
+	for name, change := range map[string]func(t *testing.T, r *signingRelease){
+		"changed SBOM":    func(t *testing.T, r *signingRelease) { appendFile(t, r.asset("root.cdx.json"), " ") },
+		"changed archive": func(t *testing.T, r *signingRelease) { appendFile(t, r.asset("lib.a"), " ") },
+		"missing SBOM":    func(t *testing.T, r *signingRelease) { removeFile(t, r.asset("toolchain.cdx.json")) },
+		"extra SBOM": func(t *testing.T, r *signingRelease) {
+			writeFile(t, r.asset("extra.cdx.json"), `{"bomFormat":"CycloneDX"}`, 0o644)
+		},
+		"extra SBOM that is listed": func(t *testing.T, r *signingRelease) {
+			writeFile(t, r.asset("extra.cdx.json"), "x", 0o644)
+			appendFile(t, r.asset("SHA256SUMS"), fmt.Sprintf("%x  extra.cdx.json\n", sha256.Sum256([]byte("x"))))
+		},
+		"wrong digest": func(_ *testing.T, r *signingRelease) { r.digest = strings.Repeat("0", 64) },
+		"no digest":    func(_ *testing.T, r *signingRelease) { r.digest = "" },
+		"no sums":      func(t *testing.T, r *signingRelease) { removeFile(t, r.asset("SHA256SUMS")) },
+		"a link": func(t *testing.T, r *signingRelease) {
+			removeFile(t, r.asset("root.cdx.json"))
+			if err := os.Symlink(filepath.Join(r.temp, "release-sboms", "root.cdx.json"), r.asset("root.cdx.json")); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"a directory": func(t *testing.T, r *signingRelease) {
+			if err := os.Mkdir(r.asset("more.cdx.json"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newSigningRelease(t)
+			r.build(t)
+			change(t, r)
+			for _, job := range []string{"sign", "publish"} {
+				if out, err := r.step(t, job, checkAssetsStep); err == nil {
+					t.Errorf("%s accepted the assets:\n%s", job, out)
+				}
+			}
+		})
+	}
+}
+
+// TestReleaseOnPushSigningStep: the step fails without its inputs, and the key
+// is neither in the environment of ssh-keygen nor left on the disk.
+func TestReleaseOnPushSigningStep(t *testing.T) {
+	r := newSigningRelease(t)
+	r.build(t)
+	key, signers := "RELEASE_SIGNING_KEY="+readFile(t, r.key), "RELEASE_SBOM_ALLOWED_SIGNERS=go-quicraft-release "+r.pub
+	real, err := exec.LookPath("ssh-keygen")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stubs := t.TempDir()
+	writeFile(t, filepath.Join(stubs, "ssh-keygen"), `#!/bin/bash
+set -eu
+[ -z "${RELEASE_SIGNING_KEY:-}" ] || { echo "the key is in the environment" >&2; exit 1; }
+[ "$1 $2 $3 $5 $6" = "-Y sign -f -n go-quicraft-sbom" ] && [ "$#" = 6 ] || { echo "unexpected call: $*" >&2; exit 1; }
+[ "$(stat -c %a "$4")" = 600 ] || { echo "the key file is readable by others" >&2; exit 1; }
+exec "$REAL" "$@"
+`, 0o755)
+	for _, tc := range []struct {
+		name  string
+		env   []string
+		fails bool
+	}{
+		{"no key", []string{signers, "RELEASE_SIGNING_KEY="}, true},
+		{"blank key", []string{signers, "RELEASE_SIGNING_KEY= \n"}, true},
+		{"no key at all", []string{signers, "RELEASE_SIGNING_KEY=not a key"}, true},
+		{"no signer line", []string{key, "RELEASE_SBOM_ALLOWED_SIGNERS="}, true},
+		{"signed", []string{key, signers}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.RemoveAll(filepath.Join(r.temp, "release-signatures")); err != nil {
+				t.Fatal(err)
+			}
+			out, err := r.step(t, "sign", signSBOMsStep, append(tc.env, "REAL="+real, "PATH="+stubs+":"+os.Getenv("PATH"))...)
+			if (err != nil) != tc.fails {
+				t.Fatalf("sign: %v\n%s", err, out)
+			}
+			if left, err := os.ReadDir(r.scratch); err != nil || len(left) != 0 {
+				t.Fatalf("temporary signing key left behind: %v, %v", left, err)
+			}
+		})
+	}
+	for _, sbom := range alphaSBOMs {
+		removeFile(t, r.asset(sbom))
+	}
+	if err := os.RemoveAll(filepath.Join(r.temp, "release-signatures")); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := r.step(t, "sign", signSBOMsStep, key, signers); err == nil {
+		t.Fatalf("a set without an SBOM was signed:\n%s", out)
+	}
+}
+
+// TestReleaseOnPushSignatureCheck: the publish job refuses a release whose
+// SBOMs are not this commit's complete set, each signed by a key of the trust
+// anchor that is also the published signer.
+func TestReleaseOnPushSignatureCheck(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// before changes the release ahead of its build, after once it is
+		// signed. signed gives the key file and the signer line, when they
+		// are not the release's own.
+		before, after func(t *testing.T, r *signingRelease)
+		signed        func(t *testing.T, r *signingRelease) (key, signers string)
+		want          string // "" when the release is good
+	}{
+		{name: "changed SBOM", want: "does not hold under", after: func(t *testing.T, r *signingRelease) {
+			appendFile(t, r.asset("root.cdx.json"), " ")
+		}},
+		{name: "changed image SBOM", want: "does not hold under", after: func(t *testing.T, r *signingRelease) {
+			appendFile(t, r.asset("integration.cdx.json"), " ")
+		}},
+		{name: "module without its SBOM", want: "not the complete set", before: func(t *testing.T, r *signingRelease) {
+			removeFile(t, filepath.Join(r.temp, "release-sboms", "tools-gotestsum.cdx.json"))
+		}},
+		{name: "image without its SBOM", want: "not the complete set", before: func(t *testing.T, r *signingRelease) {
+			removeFile(t, filepath.Join(r.temp, "release-image-sboms", "toolchain.cdx.json"))
+		}},
+		{name: "extra SBOM", want: "not the complete set", before: func(t *testing.T, r *signingRelease) {
+			writeFile(t, filepath.Join(r.temp, "release-sboms", "extra.cdx.json"), `{"bomFormat":"CycloneDX"}`, 0o644)
+		}},
+		{name: "missing signature", want: "exactly one signature", after: func(t *testing.T, r *signingRelease) {
+			removeFile(t, r.signature("root.cdx.json.sig"))
+		}},
+		{name: "extra signature", want: "exactly one signature", after: func(t *testing.T, r *signingRelease) {
+			writeFile(t, r.signature("extra.cdx.json.sig"), "x", 0o644)
+		}},
+		{name: "no signer line", want: "exactly one signature", after: func(t *testing.T, r *signingRelease) {
+			removeFile(t, r.signature("sbom-allowed-signers"))
+		}},
+		{name: "signature of another SBOM", want: "does not hold under", after: func(t *testing.T, r *signingRelease) {
+			writeFile(t, r.signature("root.cdx.json.sig"), readFile(t, r.signature("toolchain.cdx.json.sig")), 0o644)
+		}},
+		{name: "signature that is none", want: "outside the release trust anchor", after: func(t *testing.T, r *signingRelease) {
+			writeFile(t, r.signature("root.cdx.json.sig"), "x", 0o644)
+		}},
+		{name: "signature by another key", want: "outside the release trust anchor", signed: func(t *testing.T, r *signingRelease) (string, string) {
+			key, _ := newSigningKey(t)
+			return key, "go-quicraft-release " + r.pub
+		}},
+		{name: "another key with its own signer line", want: "outside the release trust anchor", signed: func(t *testing.T, _ *signingRelease) (string, string) {
+			key, pub := newSigningKey(t)
+			return key, "go-quicraft-release " + pub
+		}},
+		{name: "signer line not in the anchor", want: "does not hold under the published signer", signed: func(t *testing.T, r *signingRelease) (string, string) {
+			_, pub := newSigningKey(t)
+			return r.key, "go-quicraft-release " + pub
+		}},
+		{name: "two signers", want: "exactly one release public key", signed: func(t *testing.T, r *signingRelease) (string, string) {
+			_, pub := newSigningKey(t)
+			return r.key, "go-quicraft-release " + r.pub + "\ngo-quicraft-release " + pub
+		}},
+		{name: "signer with a comment", want: "exactly one release public key", signed: func(_ *testing.T, r *signingRelease) (string, string) {
+			return r.key, "go-quicraft-release " + r.pub + " comment"
+		}},
+		{name: "another principal", want: "exactly one release public key", signed: func(_ *testing.T, r *signingRelease) (string, string) {
+			return r.key, "someone " + r.pub
+		}},
+		{name: "signature for another use", want: "does not hold under", after: func(t *testing.T, r *signingRelease) {
+			cmd := exec.CommandContext(t.Context(), "ssh-keygen", "-Y", "sign", "-f", r.key, "-n", "git")
+			cmd.Stdin = strings.NewReader(readFile(t, r.asset("root.cdx.json")))
+			sig, err := cmd.Output()
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, r.signature("root.cdx.json.sig"), string(sig), 0o644)
+		}},
+		{name: "module SBOM that is none", want: "not a CycloneDX SBOM", before: func(t *testing.T, r *signingRelease) {
+			writeFile(t, filepath.Join(r.temp, "release-sboms", "root.cdx.json"), "{}", 0o644)
+		}},
+		{name: "image SBOM of no image", want: "not a CycloneDX SBOM", before: func(t *testing.T, r *signingRelease) {
+			writeFile(t, filepath.Join(r.temp, "release-image-sboms", "toolchain.cdx.json"), `{"bomFormat":"CycloneDX"}`, 0o644)
+		}},
+		{name: "build that brings a signature", want: "already holds", before: func(t *testing.T, r *signingRelease) {
+			writeFile(t, filepath.Join(r.checkout, "build", "release", "root.cdx.json.sig"), "x", 0o644)
+		}},
+		{name: "build that brings the signer", want: "already holds", before: func(t *testing.T, r *signingRelease) {
+			writeFile(t, filepath.Join(r.checkout, "build", "release", "sbom-allowed-signers"), "x", 0o644)
+		}},
+		{name: "variable against a tracked anchor", want: "outside the release trust anchor", signed: func(t *testing.T, r *signingRelease) (string, string) {
+			key, pub := newSigningKey(t)
+			r.env = []string{"RELEASE_ALLOWED_SIGNERS=fixture@example.test " + pub}
+			return key, "go-quicraft-release " + pub
+		}},
+		{name: "no anchor", want: "allowed-signers is missing", before: func(t *testing.T, r *signingRelease) {
+			removeFile(t, filepath.Join(r.checkout, ".release-allowed-signers"))
+			r.commit(t)
+		}},
+		{name: "export with the variable", before: func(t *testing.T, r *signingRelease) {
+			removeFile(t, filepath.Join(r.checkout, ".release-allowed-signers"))
+			r.commit(t)
+			r.env = []string{"RELEASE_ALLOWED_SIGNERS=fixture@example.test " + r.pub}
+		}},
+		{name: "blank lines around the signer", signed: func(_ *testing.T, r *signingRelease) (string, string) {
+			return r.key, "go-quicraft-release " + r.pub + "\n\n"
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newSigningRelease(t)
+			if tc.before != nil {
+				tc.before(t, r)
+			}
+			r.build(t)
+			key, signers := r.key, "go-quicraft-release "+r.pub
+			if tc.signed != nil {
+				key, signers = tc.signed(t, r)
+			}
+			r.sign(t, key, signers)
+			if tc.after != nil {
+				tc.after(t, r)
+			}
+			out, err := r.step(t, "publish", joinSignaturesStep)
+			if tc.want == "" {
+				if err != nil {
+					t.Fatalf("a good release was refused: %v\n%s", err, out)
+				}
+				r.requirePublished(t)
+				return
+			}
+			if err == nil || !strings.Contains(out, tc.want) {
+				t.Fatalf("got %v, want a refusal with %q\n%s", err, tc.want, out)
+			}
+		})
 	}
 }
 
