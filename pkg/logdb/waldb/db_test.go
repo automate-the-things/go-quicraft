@@ -2498,8 +2498,8 @@ func TestWriteEntriesFailurePreservesInMemoryState(t *testing.T) {
 	if idx == nil {
 		t.Fatal("index should exist after initial write")
 	}
-	if idx.Len() != 3 {
-		t.Fatalf("index length: got %d, want 3", idx.Len())
+	if indexLen(idx) != 3 {
+		t.Fatalf("index length: got %d, want 3", indexLen(idx))
 	}
 
 	nodeEntries := shard.entries[key]
@@ -2708,8 +2708,8 @@ func TestWriteEntriesFailureOnEmptyDBPreservesCleanState(t *testing.T) {
 	defer shard.mu.Unlock()
 
 	idx := shard.indexes[key]
-	if idx != nil && idx.Len() != 0 {
-		t.Fatalf("index for new shard: expected nil or empty, got length %d", idx.Len())
+	if idx != nil && indexLen(idx) != 0 {
+		t.Fatalf("index for new shard: expected nil or empty, got length %d", indexLen(idx))
 	}
 
 	nodeEntries := shard.entries[key]
@@ -2790,10 +2790,10 @@ func TestSaveUpdatePartialFailurePreservesEntries(t *testing.T) {
 	defer shard.mu.Unlock()
 
 	idx := shard.indexes[key]
-	if idx == nil || idx.Len() != 2 {
+	if idx == nil || indexLen(idx) != 2 {
 		var n int
 		if idx != nil {
-			n = idx.Len()
+			n = indexLen(idx)
 		}
 		t.Fatalf("index after failed combined update: got %d entries, want 2", n)
 	}
