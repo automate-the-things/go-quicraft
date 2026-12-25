@@ -168,7 +168,7 @@ func (idx *index) Compact(upTo uint64) {
 		return
 	}
 
-	// Shift remaining entries to the front and release old memory.
+	// Shift the remaining entries to the front of the same backing array.
 	remaining := len(idx.entries) - pos
 	copy(idx.entries, idx.entries[pos:])
 	idx.entries = idx.entries[:remaining]

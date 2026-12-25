@@ -15,13 +15,14 @@
 package waldb
 
 // Options is the declarative mirror of the functional Option values Open
-// accepts. Open does NOT take an Options: a caller translates each field into
-// the corresponding With* Option (WithBlockSize, WithMaxFileSize, WithNoSync)
-// after SetDefaults and Validate have vetted it. DefaultOptions is also the
-// single source of the defaults defaultDBOptions installs, so the two surfaces
-// cannot drift on values that both carry.
+// accepts. Open does NOT take an Options: a caller passes WALDir as Open's dir
+// argument and translates every other field into the corresponding With* Option
+// (WithBlockSize, WithMaxFileSize, WithNoSync) after SetDefaults and Validate
+// have vetted it. DefaultOptions is also the single source of the defaults
+// defaultDBOptions installs, so the two surfaces cannot drift on values that
+// both carry.
 //
-// Every field below therefore has a With* counterpart.
+// Every field below except WALDir therefore has a With* counterpart.
 type Options struct {
 	// WALDir is the directory where WAL segment files are stored.
 	WALDir string
@@ -43,7 +44,7 @@ type Options struct {
 	NoSync bool
 }
 
-// DefaultOptions returns Options populated with production defaults.
+// DefaultOptions holds the production defaults.
 var DefaultOptions = Options{
 	BlockSize:   32 * 1024,
 	MaxFileSize: 64 * 1024 * 1024,
