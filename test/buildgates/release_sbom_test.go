@@ -15,6 +15,8 @@ package buildgates
 import (
 	"archive/zip"
 	"encoding/json"
+	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -28,130 +30,221 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-func TestReleaseSBOMAssets(t *testing.T) {
-	var workflow struct {
-		Env  map[string]string `yaml:"env"`
-		Jobs map[string]struct {
-			Environment string            `yaml:"environment"`
-			Permissions map[string]string `yaml:"permissions"`
-			Env         map[string]string `yaml:"env"`
-			Needs       yaml.Node         `yaml:"needs"`
-			Steps       []struct {
-				Name string            `yaml:"name"`
-				Env  map[string]string `yaml:"env"`
-				Run  string            `yaml:"run"`
-				With map[string]string `yaml:"with"`
-			} `yaml:"steps"`
-		} `yaml:"jobs"`
-	}
-	if err := yaml.Unmarshal([]byte(readFile(t, filepath.Join(repoRoot, ".github/workflows/release.yml"))), &workflow); err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := workflow.Env["RELEASE_SIGNING_KEY"]; ok {
-		t.Fatal("release signing secret exposed at workflow scope")
-	}
-	build := workflow.Jobs["release-build"]
-	publisher := workflow.Jobs["release"]
-	if publisher.Environment != "release" || build.Environment != "" {
-		t.Fatal("signing and publication require an isolated release environment")
-	}
-	if !reflect.DeepEqual(build.Permissions, map[string]string{"contents": "read"}) ||
-		!reflect.DeepEqual(publisher.Permissions, map[string]string{"contents": "write", "packages": "write"}) {
-		t.Fatal("unsigned build and protected publisher must have only their required permissions")
-	}
-	var publishNeeds []string
-	if err := publisher.Needs.Decode(&publishNeeds); err != nil || !slices.Contains(publishNeeds, "release-build") {
-		t.Fatal("publication must depend on the completed unsigned SBOM build")
-	}
-	generated := false
-	for _, step := range build.Steps {
-		if strings.Contains(step.Run, "release-sbom.py generate") {
-			generated = true
+// tokenLookup is the environment that lets a step read the remote tag with the
+// job's token and no other credential.
+var tokenLookup = map[string]string{
+	"GH_TOKEN":         "${{ secrets.GITHUB_TOKEN }}",
+	"GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "credential.helper", "GIT_CONFIG_VALUE_0": "",
+	"GIT_CONFIG_KEY_1": "credential.helper", "GIT_CONFIG_VALUE_1": "!gh auth git-credential",
+	"GIT_TERMINAL_PROMPT": "0",
+}
+
+// taggedReleaseProblems lists every way doc, release.yml, breaks the order
+// gates, build, sign, verify, image tags, release, or gives a job more than its
+// part of it needs.
+func taggedReleaseProblems(t *testing.T, doc string) []string {
+	t.Helper()
+	wf := parseCallWorkflow(t, doc)
+	problems := signingProblems(t, doc, wf, taggedRelease)
+	add := func(format string, args ...any) { problems = append(problems, fmt.Sprintf(format, args...)) }
+
+	const commit = "${{ needs.validate.outputs.approved_sha }}"
+	type artifact struct{ action, name, path string }
+	assets, signatures := "${{ runner.temp }}/release-assets", "${{ runner.temp }}/release-signatures"
+	for name, want := range map[string]struct {
+		needs       []string
+		permissions map[string]string
+		steps       []string
+		artifacts   []artifact
+	}{
+		"release-build": {
+			needs: []string{"validate", "gates"}, permissions: map[string]string{"contents": "read", "packages": "write"},
+			steps: []string{
+				"actions/checkout", "Free runner disk", "actions/setup-go", "Build modules and generate CycloneDX SBOMs",
+				"Build release artifacts and checksums", "Build release images", "Scan and inventory release images",
+				"Collect the assets and their checksums", "Name the release images", "Push release images",
+				"Record the pushed images", "actions/upload-artifact",
+			},
+			artifacts: []artifact{{"actions/upload-artifact", "release-assets", "build/release/"}},
+		},
+		"sign": {
+			needs: []string{"validate", "gates", "release-build"}, permissions: map[string]string{}, steps: signJobSteps,
+			artifacts: []artifact{
+				{"actions/download-artifact", "release-assets", assets},
+				{"actions/upload-artifact", "release-signatures", signatures + "/"},
+			},
+		},
+		"release": {
+			needs:       []string{"validate", "gates", "release-build", "sign"},
+			permissions: map[string]string{"contents": "write", "packages": "write"},
+			steps: []string{
+				"actions/checkout", "actions/download-artifact", "actions/download-artifact", checkAssetsStep, joinSignaturesStep,
+				"Extract changelog section", tagImagesStep, "Refuse a tag that moved after validation", "softprops/action-gh-release",
+			},
+			artifacts: []artifact{
+				{"actions/download-artifact", "release-assets", assets},
+				{"actions/download-artifact", "release-signatures", signatures},
+			},
+		},
+	} {
+		job := wf.Jobs[name]
+		if got := jobNeeds(t, job.Needs); !slices.Equal(got, want.needs) {
+			add("%s needs %v, want %v", name, got, want.needs)
 		}
-	}
-	if !generated {
-		t.Fatal("unsigned build does not invoke the SBOM builder")
-	}
-	for jobName, job := range workflow.Jobs {
-		if _, ok := job.Env["RELEASE_SIGNING_KEY"]; ok {
-			t.Fatalf("release signing secret exposed at job scope in %s", jobName)
+		if job.If != "" || job.ContinueOnError != nil {
+			add("%s has if: %q, continue-on-error: %v, want neither", name, job.If, job.ContinueOnError)
 		}
+		if job.Permissions == nil || !maps.Equal(job.Permissions, want.permissions) {
+			add("%s has permissions %v, want %v", name, job.Permissions, want.permissions)
+		}
+		if got := stepLabels(job.Steps); !slices.Equal(got, want.steps) {
+			add("%s has the steps %q, want %q", name, got, want.steps)
+		}
+		var artifacts []artifact
 		for _, step := range job.Steps {
-			if _, ok := step.Env["RELEASE_SIGNING_KEY"]; ok && (jobName != "release" || step.Name != "Sign and verify release SBOMs") {
-				t.Fatalf("release signing secret exposed in %s/%s", jobName, step.Name)
+			if step.If != "" || step.ContinueOnError != nil {
+				add("%s: step %q has if: %q, continue-on-error: %v, want neither", name, step.Name, step.If, step.ContinueOnError)
+			}
+			if strings.Contains(step.Run, "${{") {
+				add("%s: step %q puts an expression into its script; a value reaches a script through env", name, step.Name)
+			}
+			action, _, _ := strings.Cut(step.Uses, "@")
+			switch {
+			case strings.HasSuffix(action, "load-artifact"):
+				artifacts = append(artifacts, artifact{action, step.With["name"], step.With["path"]})
+			case action == "actions/checkout" && (step.With["ref"] != commit || step.With["persist-credentials"] != "false"):
+				add("%s checks out %v, want ref %s without the job's token", name, step.With, commit)
 			}
 		}
+		if !slices.Equal(artifacts, want.artifacts) {
+			add("%s hands over %v, want %v", name, artifacts, want.artifacts)
+		}
 	}
-	// The secret under another variable name, or in a script or an input,
-	// is as exposed as under its own: every value of the workflow is searched.
-	if uses := signingSecretUses(t, readFile(t, filepath.Join(repoRoot, ".github/workflows/release.yml"))); !reflect.DeepEqual(uses, []string{signingSecretPath}) {
-		t.Fatalf("release signing secret used outside the signing step: %v", uses)
+
+	build := wf.Jobs["release-build"]
+	for _, family := range []string{"toolchain", "integration"} {
+		if got := build.Outputs[family]; got != "${{ steps.images.outputs."+family+" }}" {
+			add("release-build gives %q as the pushed %s image", got, family)
+		}
 	}
-	scan, sign, push, guard, publish := -1, -1, -1, -1, -1
-	for i, step := range publisher.Steps {
+	for _, step := range build.Steps {
+		if strings.Contains(step.Run, "docker push") && (!strings.Contains(step.Run, `ref="$image:sha-$SHA"`) || step.Env["SHA"] != commit) {
+			add("release-build: step %q pushes an image not only as :sha-<commit>", step.Name)
+		}
+	}
+	for _, step := range wf.Jobs["release"].Steps {
+		env := map[string]string{}
 		switch step.Name {
-		case "Scan and inventory release images":
-			scan = i
-		case "Sign and verify release SBOMs":
-			sign = i
-			if !strings.Contains(step.Run, "release-sbom.py sign") {
-				t.Fatal("signing does not invoke the SBOM signer")
-			}
-			for key, want := range map[string]string{
-				"RELEASE_SIGNING_KEY":          "$" + "{{ secrets.RELEASE_SIGNING_KEY }}",
-				"RELEASE_SBOM_ALLOWED_SIGNERS": "$" + "{{ vars.RELEASE_SBOM_ALLOWED_SIGNERS }}",
-				"RELEASE_ALLOWED_SIGNERS":      "$" + "{{ vars.RELEASE_ALLOWED_SIGNERS }}",
-			} {
-				if step.Env[key] != want {
-					t.Fatalf("signing step lacks release environment setting %s", key)
-				}
-			}
-		case "Push release images", "Refuse a tag that moved after validation":
-			if step.Name == "Push release images" {
-				push = i
-			} else {
-				guard = i
-			}
-			for key, want := range map[string]string{
-				"GH_TOKEN":         "$" + "{{ secrets.GITHUB_TOKEN }}",
-				"GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "credential.helper",
-				"GIT_CONFIG_KEY_1": "credential.helper", "GIT_CONFIG_VALUE_1": "!gh auth git-credential",
-				"GIT_TERMINAL_PROMPT": "0",
-			} {
-				if step.Env[key] != want {
-					t.Fatalf("%s: missing authenticated remote tag lookup setting %s", step.Name, key)
-				}
-			}
-			if value, ok := step.Env["GIT_CONFIG_VALUE_0"]; !ok || value != "" {
-				t.Fatal("remote tag lookup must reset inherited credential helpers")
-			}
+		case joinSignaturesStep:
+			env = map[string]string{"RELEASE_IMAGES": "toolchain integration", "RELEASE_ALLOWED_SIGNERS": "${{ vars.RELEASE_ALLOWED_SIGNERS }}"}
+		case tagImagesStep:
+			env = maps.Clone(tokenLookup)
+			env["APPROVED"], env["TAG"] = commit, "${{ github.ref_name }}"
+			env["TOOLCHAIN"] = "${{ needs.release-build.outputs.toolchain }}"
+			env["INTEGRATION"] = "${{ needs.release-build.outputs.integration }}"
+		case "Refuse a tag that moved after validation":
+			env = maps.Clone(tokenLookup)
+			env["APPROVED"], env["TAG"] = commit, "${{ github.ref_name }}"
 		case "Create GitHub Release":
-			publish = i
-			files := step.With["files"]
-			if !strings.Contains(files, "*.cdx.json") || !strings.Contains(files, "*.cdx.json.sig") || !strings.Contains(files, "sbom-allowed-signers") || step.With["fail_on_unmatched_files"] != "true" {
-				t.Fatalf("release must require both SBOM and signature assets: %v", step.With)
+			var files []string
+			for _, file := range strings.Fields(strings.ReplaceAll(step.With["files"], assets+"/", "")) {
+				files = append(files, file)
+			}
+			// Each file is named once: the action uploads a file twice that two
+			// patterns match.
+			if want := []string{"*.a", "SHA256SUMS", "*.cdx.json", "*.cdx.json.sig", "sbom-allowed-signers"}; !slices.Equal(files, want) {
+				add("the release holds %q, want %q of the verified assets", files, want)
+			}
+			if step.With["fail_on_unmatched_files"] != "true" {
+				add("the release can be made without one of its assets")
 			}
 			// Updating an existing release, the action keeps its draft state
-			// unless the input is set: a retry of a release whose draft
-			// exists would end with the draft still unpublished.
+			// unless the input is set: a retry of a release whose draft exists
+			// would end with the draft still unpublished.
 			if step.With["draft"] != "false" {
-				t.Fatalf("the publish step must set draft: false, so a retry publishes an existing draft: %v", step.With)
+				add("the publish step must set draft: false, so a retry publishes an existing draft")
 			}
-			for _, family := range []string{"toolchain", "integration"} {
-				asset := "/release-image-sboms/" + family + ".cdx.json"
-				if !strings.Contains(files, asset+"\n") || !strings.Contains(files, asset+".sig") {
-					t.Fatalf("release lacks the SBOM or signature for %s: %s", family, files)
-				}
+		}
+		for key, value := range env {
+			if got, ok := step.Env[key]; !ok || got != value {
+				add("release: step %q has %s=%q, want %q", step.Name, key, got, value)
 			}
 		}
 	}
-	if scan < 0 || sign <= scan || push <= sign || guard <= push || publish != guard+1 {
-		t.Fatal("release must sign module and image SBOMs before uploads and final publication")
+	return problems
+}
+
+// TestReleaseSBOMAssets: a pushed tag is gated, built, signed, verified and only
+// then published, and only the signing job can read the signing key (#1961).
+func TestReleaseSBOMAssets(t *testing.T) {
+	doc := string(readWorkflow(t, "release.yml"))
+	for _, p := range taggedReleaseProblems(t, doc) {
+		t.Error(p)
+	}
+	const (
+		buildName  = "    name: Build the release\n"
+		signName   = "    name: Sign the SBOMs\n"
+		signHeader = "    environment: release\n    timeout-minutes: 10\n    permissions: {}\n    steps:\n"
+		publish    = "    name: Publish\n"
+		needsAll   = "    needs: [validate, gates, release-build, sign]\n"
+		check      = "      - name: " + checkAssetsStep + "\n"
+		sign       = "      - name: " + signSBOMsStep + "\n        env:\n"
+		join       = "      - name: " + joinSignaturesStep + "\n"
+		tag        = "      - name: " + tagImagesStep + "\n"
+		secret     = "          K: ${{ secrets.RELEASE_SIGNING_KEY }}\n"
+	)
+	// The release job's copy of the digest check, after the second download.
+	_, publisher, _ := strings.Cut(doc, "\n  release:\n")
+	for name, tc := range map[string]struct{ from, to, want string }{
+		"build in the environment":    {buildName, buildName + "    environment: release\n", "release-build runs in environment"},
+		"release in the environment":  {publish, publish + "    environment: release\n", "release runs in environment"},
+		"gates in the environment":    {"    name: Validate tag\n", "    name: Validate tag\n    environment: release\n", "validate runs in environment"},
+		"sign without environment":    {"    environment: release\n", "", "sign runs in environment"},
+		"key in the build":            {"      - name: Free runner disk\n", "      - name: Free runner disk\n        env:\n" + secret, "the release signing secret is read at"},
+		"key in the release job":      {tag + "        env:\n", tag + "        env:\n" + secret, "the release signing secret is read at"},
+		"key for the whole job":       {publish, publish + "    env:\n      K: ${{ secrets.RELEASE_SIGNING_KEY }}\n", "the release signing secret is read at"},
+		"key for the whole workflow":  {"  GOWORK: \"off\"\n", "  GOWORK: \"off\"\n  K: ${{ secrets.RELEASE_SIGNING_KEY }}\n", "the release signing secret is read at"},
+		"checkout in sign":            {signHeader, signHeader + "      - uses: actions/checkout@x\n", "sign has the steps"},
+		"setup action in sign":        {signHeader, signHeader + "      - uses: actions/setup-go@x\n", "sign has the steps"},
+		"repository script in sign":   {"          for sbom in", "          python3 scripts/release-sbom.py sign x\n          for sbom in", "the signing job runs no code but ssh-keygen"},
+		"another variable in sign":    {sign, sign + "          GH_TOKEN: ${{ github.token }}\n", "has the environment"},
+		"sign with a token":           {signHeader, strings.Replace(signHeader, "permissions: {}", "permissions:\n      contents: write", 1), "sign has permissions"},
+		"sign after a failure":        {signName, signName + "    if: ${{ always() }}\n", "sign has if:"},
+		"sign without the build":      {"    needs: [validate, gates, release-build]\n", "    needs: [validate, gates]\n", "sign needs"},
+		"release without sign":        {needsAll, "    needs: [validate, gates, release-build]\n", "release needs"},
+		"release without the build":   {needsAll, "    needs: [validate, gates, sign]\n", "release needs"},
+		"release after a failure":     {publish, publish + "    if: ${{ !cancelled() }}\n", "release has if:"},
+		"build without the gates":     {"    needs: [validate, gates]\n", "    needs: [validate]\n", "release-build needs"},
+		"sign checks no digest":       {check, "      - name: Look at the assets\n", "sign has the steps"},
+		"sign skips the digest":       {check, check + "        if: ${{ false }}\n", "sign: step"},
+		"digest of another job":       {"SUMS_DIGEST: ${{ needs.release-build.outputs.sums }}", "SUMS_DIGEST: ${{ needs.validate.outputs.version }}", "sign compares the assets with"},
+		"build without its digest":    {"      sums: ${{ steps.collect.outputs.sums }}\n", "", "as the digest of its assets"},
+		"release checks no digest":    {publisher, strings.Replace(publisher, check, "      - name: Other\n", 1), "release has the steps"},
+		"release checks no signature": {join, "      - name: Other\n", "release has the steps"},
+		"signature check can fail":    {join, join + "        continue-on-error: true\n", "continue-on-error"},
+		"tag before the signatures":   {join, "      - name: Early\n        run: docker push x\n" + join, "release has the steps"},
+		"step after the tag guard":    {"      - name: Create GitHub Release\n", "      - name: Late\n        run: sleep 1\n      - name: Create GitHub Release\n", "release has the steps"},
+		"version tag in the build":    {`ref="$image:sha-$SHA"`, `ref="$image:$VERSION"`, "not only as :sha-<commit>"},
+		"build of another commit":     {"          SHA: ${{ needs.validate.outputs.approved_sha }}\n", "          SHA: ${{ github.sha }}\n", "not only as :sha-<commit>"},
+		"checkout of another commit":  {"          ref: ${{ needs.validate.outputs.approved_sha }}\n", "", "release-build checks out"},
+		"checkout keeps the token":    {"          persist-credentials: false\n", "", "release-build checks out"},
+		"image of another output":     {"          TOOLCHAIN: ${{ needs.release-build.outputs.toolchain }}\n", "          TOOLCHAIN: ${{ needs.release-build.outputs.integration }}\n", "has TOOLCHAIN="},
+		"image not from the build":    {"      integration: ${{ steps.images.outputs.integration }}\n", "", "as the pushed integration image"},
+		"unverified files":            {"            ${{ runner.temp }}/release-assets/*.a\n", "            build/release/*.a\n", "the release holds"},
+		"missing files pass":          {"          fail_on_unmatched_files: true\n", "", "without one of its assets"},
+		"draft left as it is":         {"          draft: false\n", "", "must set draft: false"},
+		"signatures of another run":   {"          name: release-signatures\n", "          name: other\n", "sign hands over"},
+		"expression in a script":      {"          for sbom in", "          echo ${{ github.ref_name }}\n          for sbom in", "puts an expression into its script"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			requireProblem(t, taggedReleaseProblems(t, mustEdit(t, doc, tc.from, tc.to)), tc.want)
+		})
 	}
 }
 
-// signingSecretPath is the only place the release signing secret may appear.
-const signingSecretPath = ".jobs.release.steps[Sign and verify release SBOMs].env.RELEASE_SIGNING_KEY"
+// signingSecretPath is the only place the release signing secret may appear, in
+// release.yml and in release-on-push.yml.
+const signingSecretPath = ".jobs.sign.steps[" + signSBOMsStep + "].env.RELEASE_SIGNING_KEY"
 
 // signingSecretRef matches an expression that reads the release signing
 // secret, or every secret at once.
@@ -204,9 +297,9 @@ func signingSecretUses(t *testing.T, doc string) []string {
 
 func TestReleaseSigningSecretScope(t *testing.T) {
 	const signing = `jobs:
-  release:
+  sign:
     steps:
-      - name: Sign and verify release SBOMs
+      - name: Sign the SBOMs
         env:
           RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
 `
@@ -217,26 +310,26 @@ func TestReleaseSigningSecretScope(t *testing.T) {
 		"renamed-variable": {`      - name: Push release images
         env:
           SIGNER: ${{ secrets.RELEASE_SIGNING_KEY }}
-`, ".jobs.release.steps[Push release images].env.SIGNER"},
+`, ".jobs.sign.steps[Push release images].env.SIGNER"},
 		"script": {`      - name: Push release images
         run: echo "${{ secrets.RELEASE_SIGNING_KEY }}" > key
-`, ".jobs.release.steps[Push release images].run"},
+`, ".jobs.sign.steps[Push release images].run"},
 		"action-input": {`      - name: Create GitHub Release
         with:
           token: ${{ secrets[ 'RELEASE_SIGNING_KEY' ] }}
-`, ".jobs.release.steps[Create GitHub Release].with.token"},
+`, ".jobs.sign.steps[Create GitHub Release].with.token"},
 		"other-casing": {`      - name: Push release images
         env:
           SIGNER: ${{ Secrets.release_signing_key }}
-`, ".jobs.release.steps[Push release images].env.SIGNER"},
+`, ".jobs.sign.steps[Push release images].env.SIGNER"},
 		"all-secrets-other-casing": {`      - name: Push release images
         env:
           ALL: ${{ tojson(SECRETS) }}
-`, ".jobs.release.steps[Push release images].env.ALL"},
+`, ".jobs.sign.steps[Push release images].env.ALL"},
 		"all-secrets": {`      - name: Push release images
         env:
           ALL: ${{ toJSON(secrets) }}
-`, ".jobs.release.steps[Push release images].env.ALL"},
+`, ".jobs.sign.steps[Push release images].env.ALL"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			uses := signingSecretUses(t, signing+tc.extra)
@@ -688,7 +781,7 @@ func TestReleaseValidateTag(t *testing.T) {
 }
 
 func TestReleaseSBOMImagePublication(t *testing.T) {
-	step := releaseWorkflowStep(t, "release", "Scan and inventory release images")
+	step := releaseWorkflowStep(t, "release-build", "Scan and inventory release images")
 	for _, failure := range []string{"", "missing-approved", "inspect", "invalid-id", "history", "save", "scan", "inventory", "bad-inventory"} {
 		t.Run(failure, func(t *testing.T) {
 			root := t.TempDir()
@@ -766,8 +859,75 @@ esac
 	}
 }
 
+// TestReleaseNamesItsImages: the images go to the repository that runs the
+// workflow, in lower case.
+func TestReleaseNamesItsImages(t *testing.T) {
+	root := t.TempDir()
+	cmd := exec.CommandContext(t.Context(), "bash", "-c", releaseWorkflowStep(t, "release-build", "Name the release images"))
+	cmd.Env = append(isolatedEnv(), "PATH="+os.Getenv("PATH"), "GITHUB_ENV="+filepath.Join(root, "env"), "IMAGE_NAMESPACE=ghcr.io/Example/Quicraft")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("name the images: %v\n%s", err, out)
+	}
+	want := "RELEASE_IMAGES=ghcr.io/example/quicraft/toolchain ghcr.io/example/quicraft/integration\n"
+	if got := readFile(t, filepath.Join(root, "env")); got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
+// TestReleaseRecordsPushedImages: the build hands on, for each scanned image,
+// its ID and the one digest it was pushed under in the release's repository.
+func TestReleaseRecordsPushedImages(t *testing.T) {
+	step := releaseWorkflowStep(t, "release-build", "Record the pushed images")
+	id := func(c string) string { return "sha256:" + strings.Repeat(c, 64) }
+	const namespace = "ghcr.io/example/quicraft/"
+	for _, tc := range []struct{ name, digests, images, want string }{
+		{name: "pushed", digests: namespace + "%s@" + id("a"), want: "toolchain=" + id("1") + " " + id("a") + "\nintegration=" + id("2") + " " + id("a") + "\n"},
+		{
+			name: "also in another repository", digests: "ghcr.io/other/%s@" + id("b") + "\n" + namespace + "%[1]s@" + id("a"),
+			want: "toolchain=" + id("1") + " " + id("a") + "\nintegration=" + id("2") + " " + id("a") + "\n",
+		},
+		{name: "only in another repository", digests: "ghcr.io/other/%s@" + id("b")},
+		{name: "not pushed"},
+		{name: "two digests", digests: namespace + "%s@" + id("a") + "\n" + namespace + "%[1]s@" + id("b")},
+		{name: "no digest", digests: namespace + "%s@latest"},
+		{name: "unknown image", digests: namespace + "%s@" + id("a"), images: namespace + "other"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			for family, image := range map[string]string{"toolchain": id("1"), "integration": id("2")} {
+				digests := tc.digests
+				if digests != "" {
+					digests = fmt.Sprintf(digests, family)
+				}
+				writeFile(t, filepath.Join(root, image), digests+"\n", 0o644)
+			}
+			writeFile(t, filepath.Join(root, "docker"), "#!/bin/bash\nset -eu\n[ \"$1 $2 $3\" = 'image inspect --format' ] || exit 2\ncat \"${0%/*}/$5\"\n", 0o755)
+			images := tc.images
+			if images == "" {
+				images = namespace + "toolchain " + namespace + "integration"
+			}
+			output := filepath.Join(root, "output")
+			cmd := exec.CommandContext(t.Context(), "bash", "-c", step)
+			cmd.Env = append(isolatedEnv(), "PATH="+root+":"+os.Getenv("PATH"), "GITHUB_OUTPUT="+output, "RELEASE_IMAGES="+images,
+				"TOOLCHAIN_IMAGE_ID="+id("1"), "IT_IMAGE_ID="+id("2"))
+			out, err := cmd.CombinedOutput()
+			if (err == nil) != (tc.want != "") {
+				t.Fatalf("record the images: %v\n%s", err, out)
+			}
+			if tc.want != "" {
+				if got := readFile(t, output); got != tc.want {
+					t.Fatalf("got %q, want %q", got, tc.want)
+				}
+			}
+		})
+	}
+}
+
+// TestReleaseSBOMImagePushGuard runs the release job's image step: each version
+// tag names the scanned image by its digest, and only while the release tag
+// names the approved commit.
 func TestReleaseSBOMImagePushGuard(t *testing.T) {
-	step := releaseWorkflowStep(t, "release", "Push release images")
+	step := releaseWorkflowStep(t, "release", tagImagesStep)
 	for _, tc := range []struct {
 		name   string
 		pushes int
@@ -783,9 +943,13 @@ func TestReleaseSBOMImagePushGuard(t *testing.T) {
 		{"missing-approved", 0},
 		{"missing-token", 0},
 		{"login-error", 0},
-		{"tag-error", 0},
+		{"inspect-error", 0},
+		{"other-image", 0},
+		{"no-config", 0},
+		{"digest-is-id", 2},
 		{"push-error", 4},
 		{"missing-image", 0},
+		{"missing-digest", 0},
 		{"denied-once", 3},
 		{"move-between-attempts", 1},
 	} {
@@ -815,9 +979,23 @@ set -eu
 case "$1" in
 login) cat >/dev/null; [ "$MODE" != login-error ] ;;
 logout) touch "$TRACE.logout" ;;
-tag) [ "$MODE" != tag-error ] ;;
-push)
-    printf '%s\n' "$2" >> "$TRACE"
+buildx)
+    if [ "$2 $3 $4" = "imagetools inspect --raw" ]; then
+      case "$MODE" in
+        inspect-error|digest-is-id) exit 1 ;;
+        other-image) printf '{"config":{"digest":"%s"}}\n' "$DIGEST" ;;
+        no-config) printf '{"manifests":[]}\n' ;;
+        *) case "$5" in
+             ghcr.io/example/quicraft/toolchain@"$DIGEST") printf '{"config":{"digest":"%s"}}\n' "${TOOLCHAIN% *}" ;;
+             ghcr.io/example/quicraft/integration@"$DIGEST") printf '{"config":{"digest":"%s"}}\n' "${INTEGRATION% *}" ;;
+             *) exit 2 ;;
+           esac ;;
+      esac
+      exit 0
+    fi
+    [ "$2 $3 $4 $5" = "imagetools create --prefer-index=false --tag" ] && [ "$#" = 7 ] || exit 2
+    [ "$7" = "${6%:*}@$DIGEST" ] || exit 2
+    printf '%s\n' "$6" >> "$TRACE"
     case "$MODE" in
       push-error|move-between-attempts) exit 1 ;;
       denied-once) [ "$(wc -l < "$TRACE")" != 1 ] ;;
@@ -827,16 +1005,23 @@ push)
 esac
 `, 0o755)
 			trace := filepath.Join(root, "pushed")
-			image := "sha256:" + strings.Repeat("1", 64)
-			if tc.name == "missing-image" {
-				image = ""
+			digest := "sha256:" + strings.Repeat("d", 64)
+			toolchain, integration := "sha256:"+strings.Repeat("1", 64)+" "+digest, "sha256:"+strings.Repeat("2", 64)+" "+digest
+			switch tc.name {
+			case "missing-image":
+				toolchain = ""
+			case "missing-digest":
+				integration = strings.Fields(integration)[0]
+			case "digest-is-id":
+				toolchain, integration = digest+" "+digest, digest+" "+digest
 			}
+			writeFile(t, filepath.Join(root, "release-notes.md"), "Notes.\n", 0o644)
 			cmd := exec.CommandContext(t.Context(), "bash", "-c", step)
 			cmd.Dir = root
 			cmd.Env = append(os.Environ(), "PATH="+root+":"+os.Getenv("PATH"),
 				"TAG=v1.2.3-rc.1", "APPROVED="+strings.Repeat("a", 40), "OTHER="+strings.Repeat("b", 40),
 				"GHCR_TOKEN=fixture", "GH_TOKEN=fixture", "GITHUB_ACTOR=fixture", "IMAGE_NAMESPACE=ghcr.io/Example/Quicraft",
-				"TOOLCHAIN_IMAGE_ID="+image, "IT_IMAGE_ID=sha256:"+strings.Repeat("2", 64),
+				"TOOLCHAIN="+toolchain, "INTEGRATION="+integration, "DIGEST="+digest,
 				"MODE="+tc.name, "TRACE="+trace, "RELEASE_PUSH_WAIT=0")
 			switch tc.name {
 			case "missing-tag":
@@ -847,7 +1032,7 @@ esac
 				cmd.Env = append(cmd.Env, "GH_TOKEN=")
 			}
 			out, err := cmd.CombinedOutput()
-			if (err == nil) != (tc.name == "success" || tc.name == "denied-once") {
+			if (err == nil) != slices.Contains([]string{"success", "denied-once", "digest-is-id"}, tc.name) {
 				t.Fatalf("publish result = %v, output: %s", err, out)
 			}
 			pushed, err := os.ReadFile(trace)
@@ -855,9 +1040,9 @@ esac
 				t.Fatal(err)
 			}
 			if n := strings.Count(string(pushed), "\n"); n != tc.pushes {
-				t.Fatalf("pushed %d images, want %d: %s", n, tc.pushes, pushed)
+				t.Fatalf("tagged %d images, want %d: %s", n, tc.pushes, pushed)
 			}
-			if tc.pushes > 0 || tc.name == "tag-error" {
+			if tc.pushes > 0 || tc.name == "other-image" {
 				if _, err := os.Stat(trace + ".logout"); err != nil {
 					t.Fatalf("registry login not cleaned up: %v", err)
 				}
@@ -865,13 +1050,19 @@ esac
 			if tc.name == "success" {
 				want := "ghcr.io/example/quicraft/toolchain:v1.2.3-rc.1\nghcr.io/example/quicraft/integration:v1.2.3-rc.1\n"
 				if string(pushed) != want {
-					t.Fatalf("pushed %q, want %q", pushed, want)
+					t.Fatalf("tagged %q, want %q", pushed, want)
+				}
+				notes := "Notes.\n\nContainer images:\n" +
+					"- ghcr.io/example/quicraft/toolchain:v1.2.3-rc.1 (image ID sha256:" + strings.Repeat("1", 64) + ")\n" +
+					"- ghcr.io/example/quicraft/integration:v1.2.3-rc.1 (image ID sha256:" + strings.Repeat("2", 64) + ")\n"
+				if got := readFile(t, filepath.Join(root, "release-notes.md")); got != notes {
+					t.Fatalf("the release notes are %q, want %q", got, notes)
 				}
 			}
 			if tc.name == "denied-once" {
 				want := "ghcr.io/example/quicraft/toolchain:v1.2.3-rc.1\nghcr.io/example/quicraft/toolchain:v1.2.3-rc.1\nghcr.io/example/quicraft/integration:v1.2.3-rc.1\n"
 				if string(pushed) != want {
-					t.Fatalf("pushed %q, want the denied image retried once: %q", pushed, want)
+					t.Fatalf("tagged %q, want the denied image retried once: %q", pushed, want)
 				}
 			}
 		})
@@ -915,59 +1106,61 @@ esac
 	}
 }
 
+// TestReleaseSBOMImageSignatures runs release.yml from the built files to the
+// published set, with a real key and the image names its own step has.
 func TestReleaseSBOMImageSignatures(t *testing.T) {
-	step := releaseWorkflowStep(t, "release", "Sign and verify release SBOMs")
-	for _, mode := range []string{"success", "missing", "malformed", "untrusted", "no-verifier"} {
+	var images string
+	for _, step := range parseCallWorkflow(t, string(readWorkflow(t, taggedRelease.file))).Jobs[taggedRelease.publish].Steps {
+		if step.Name == joinSignaturesStep {
+			images = step.Env["RELEASE_IMAGES"]
+		}
+	}
+	for _, mode := range []string{"success", "missing", "malformed", "changed", "unsigned", "untrusted", "other-verifier", "no-verifier"} {
 		t.Run(mode, func(t *testing.T) {
-			root := t.TempDir()
-			// The module signer has its own build-and-sign test. Exercise the
-			// image part of the same workflow step with a real signing key.
-			writeFile(t, filepath.Join(root, "python3"), "#!/bin/sh\nexit 0\n", 0o755)
-			key, pub := newSigningKey(t)
-			// The publish job receives its verifier from the release
-			// environment, the same one the module signer publishes.
-			signers := "go-quicraft-release " + pub
-			writeFile(t, filepath.Join(root, "allowed-signers"), signers+"\n", 0o644)
-			if mode == "no-verifier" {
+			r := newSigningRelease(t, taggedRelease)
+			r.env = []string{"RELEASE_IMAGES=" + images}
+			key, signers := r.key, "go-quicraft-release "+r.pub
+			image := filepath.Join(r.temp, "release-image-sboms", "integration.cdx.json")
+			switch mode {
+			case "missing":
+				removeFile(t, image)
+			case "malformed":
+				writeFile(t, image, "{}", 0o644)
+			case "untrusted":
+				key, _ = newSigningKey(t)
+			case "other-verifier":
+				_, pub := newSigningKey(t)
+				signers = "go-quicraft-release " + pub
+			case "no-verifier":
 				signers = ""
 			}
-			if mode == "untrusted" {
-				key, _ = newSigningKey(t)
+			r.collect(t)
+			r.mustStep(t, "sign", checkAssetsStep)
+			out, err := r.step(t, "sign", signSBOMsStep, "RELEASE_SIGNING_KEY="+readFile(t, key), "RELEASE_SBOM_ALLOWED_SIGNERS="+signers)
+			if (err == nil) != (mode != "no-verifier") {
+				t.Fatalf("sign the SBOMs: %v\n%s", err, out)
 			}
-			assets := filepath.Join(root, "release-image-sboms")
-			if err := os.Mkdir(assets, 0o755); err != nil {
-				t.Fatal(err)
+			if left, err := os.ReadDir(r.scratch); err != nil || len(left) != 0 {
+				t.Fatalf("temporary signing key left behind: %v, %v", left, err)
 			}
-			bom := `{"bomFormat":"CycloneDX","metadata":{"component":{"type":"container"}}}`
-			writeFile(t, filepath.Join(assets, "toolchain.cdx.json"), bom, 0o644)
-			if mode != "missing" {
-				if mode == "malformed" {
-					bom = "{}"
-				}
-				writeFile(t, filepath.Join(assets, "integration.cdx.json"), bom, 0o644)
-			}
-			cmd := exec.CommandContext(t.Context(), "bash", "-c", step)
-			cmd.Dir = root
-			cmd.Env = append(os.Environ(), "PATH="+root+":"+os.Getenv("PATH"),
-				"RUNNER_TEMP="+root, "TMPDIR="+root, "RELEASE_SIGNING_KEY="+readFile(t, key), "RELEASE_SBOM_ALLOWED_SIGNERS="+signers)
-			out, err := cmd.CombinedOutput()
-			if paths, globErr := filepath.Glob(filepath.Join(root, "tmp.*")); globErr != nil || len(paths) != 0 {
-				t.Fatalf("temporary signing key left behind: %v, %v", paths, globErr)
-			}
-			if (err == nil) != (mode == "success") {
-				t.Fatalf("sign image SBOMs: %v\n%s", err, out)
-			}
-			if mode != "success" {
+			if mode == "no-verifier" {
 				return
 			}
-			for _, family := range []string{"toolchain", "integration"} {
-				asset := filepath.Join(assets, family+".cdx.json")
-				verify := exec.CommandContext(t.Context(), "ssh-keygen", "-Y", "verify", "-f", filepath.Join(root, "allowed-signers"),
-					"-I", "go-quicraft-release", "-n", "go-quicraft-sbom", "-s", asset+".sig")
-				verify.Stdin = strings.NewReader(readFile(t, asset))
-				if out, err := verify.CombinedOutput(); err != nil {
-					t.Fatalf("%s: signature verification failed: %v\n%s", family, err, out)
+			switch mode {
+			case "changed":
+				appendFile(t, r.asset("integration.cdx.json"), " ")
+				if out, err := r.step(t, "release", checkAssetsStep); err == nil {
+					t.Fatalf("a changed SBOM passed the digest check:\n%s", out)
 				}
+			case "unsigned":
+				removeFile(t, r.signature("integration.cdx.json.sig"))
+			}
+			out, err = r.step(t, "release", joinSignaturesStep)
+			if (err == nil) != (mode == "success") {
+				t.Fatalf("verify the signatures: %v\n%s", err, out)
+			}
+			if mode == "success" {
+				r.requirePublished(t)
 			}
 		})
 	}
