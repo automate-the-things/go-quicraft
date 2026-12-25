@@ -2365,16 +2365,7 @@ func (r *raft) handleVoteRequest(msg proto.Message) error {
 	// The log hold refuses every vote and pre-vote, transfer votes included,
 	// and an empty log grants none to a longer one (log_hold.go). Asked even
 	// when the vote is already refused: a longer log is evidence either way.
-	if r.logHoldRefusesVote(msg) && canVote {
-		canVote = false
-		slog.Warn("vote refused: this replica is held",
-			"shard", r.shardID,
-			"replica", r.replicaID,
-			"candidate", msg.From,
-			"term", r.term,
-			"msg_term", msg.Term,
-			"pre_vote", isPreVote)
-	}
+	canVote = r.logHoldAllowsVote(msg, canVote)
 
 	// PreVote response term depends on the outcome:
 	//   - GRANT: echo the requested (prospective) term msg.Term so the
