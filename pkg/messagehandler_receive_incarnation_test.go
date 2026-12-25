@@ -15,7 +15,9 @@
 package quicraft
 
 import (
+	"errors"
 	"io/fs"
+	"log/slog"
 	"maps"
 	"os"
 	"path/filepath"
@@ -362,4 +364,197 @@ func TestReceiveIncarnation_InFlightGuardNamesTheNode(t *testing.T) {
 		t.Errorf("in-flight entry %+v remains after both receives returned", key)
 		return true
 	})
+}
+
+// stopOnInstall stops the node at the first install offered to it and hands
+// every offer on to the engine, which refuses them. It counts the offers.
+type stopOnInstall struct {
+	engineDeliverer
+	offers atomic.Int64
+}
+
+func (d *stopOnInstall) DeliverLocalTo(node *engine.Node, msg proto.Message) bool {
+	if msg.Type == proto.InstallSnapshot {
+		d.offers.Add(1)
+		node.Stop()
+	}
+	return d.engineDeliverer.DeliverLocalTo(node, msg)
+}
+
+// TestReceiveIncarnation_StopEndsTheInstallDelivery: a stopped node accepts no
+// install, yet a receive whose node stopped offered it the install four more
+// times, and reported a busy system, at ERROR on a first delivery. It now
+// ends after the first offer, as not ready.
+func TestReceiveIncarnation_StopEndsTheInstallDelivery(t *testing.T) {
+	const shardID, localReplicaID, fromReplicaID = uint64(43), uint64(1), uint64(2)
+	const snapIndex = uint64(900)
+	for _, tc := range []struct {
+		name     string
+		recorded bool // the snapshot is already recorded: the install is a repeated one
+	}{
+		{"first install", false},
+		{"repeated install", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			eng, h, _ := newRoutingHandlerFixture(t)
+			authorizeSnapshotPath(t, eng, h, shardID, localReplicaID, fromReplicaID)
+			node := eng.GetNode(shardID)
+			chunks := verdictTestChunks(shardID, localReplicaID, fromReplicaID, snapIndex)
+			if tc.recorded {
+				if err := (&hostMessageHandler{engine: eng, host: h}).HandleSnapshot(chunks, authorizeAllSenders); err != nil {
+					t.Fatalf("first HandleSnapshot: %v", err)
+				}
+			}
+
+			records := make(chan slog.Record, 1024)
+			installDefaultLogger(t, recordingLogHandler{records: records})
+			d := &stopOnInstall{engineDeliverer: eng}
+			handler := &hostMessageHandler{engine: d, host: h}
+			err := handler.HandleSnapshot(chunks, authorizeAllSenders)
+
+			var recvErr *SnapshotReceiveError
+			if !errors.As(err, &recvErr) || recvErr.Op != "deliver_install" || !errors.Is(err, ErrShardNotReady) {
+				t.Errorf("HandleSnapshot on a node stopped at its install = %v, want deliver_install with ErrShardNotReady", err)
+			}
+			if got := d.offers.Load(); got != 1 {
+				t.Errorf("the install was offered %d times to a stopped node, want 1", got)
+			}
+			for range len(records) {
+				if r := <-records; r.Level >= slog.LevelError {
+					t.Errorf("a stop during the receive logged at %v: %q", r.Level, r.Message)
+				}
+			}
+
+			// Everything the receive held is released.
+			assertNoRecvStage(t, filepath.Dir(node.SnapshotSaveDir(snapIndex)))
+			node.LockSnapshotDir()
+			claimed := node.IsSnapshotDirClaimed(snapIndex)
+			node.UnlockSnapshotDir()
+			if claimed {
+				t.Error("the receive left its claim on the snapshot index behind")
+			}
+			handler.inflightSnapshotRecv.Range(func(key, _ any) bool {
+				t.Errorf("in-flight entry %+v remains after the receive returned", key)
+				return true
+			})
+		})
+	}
+}
+
+// errRecoveryPoolFull stands in for the snapshot pool's refusal of a request.
+var errRecoveryPoolFull = errors.New("snapshot pool full")
+
+// stopOnRecovery stops the node at the first recovery request and refuses
+// every request, as a full snapshot pool does. It counts the requests.
+type stopOnRecovery struct {
+	engineDeliverer
+	requests atomic.Int64
+}
+
+func (d *stopOnRecovery) RequestSnapshotRecovery(_, _ uint64, node *engine.Node) error {
+	d.requests.Add(1)
+	node.Stop()
+	return errRecoveryPoolFull
+}
+
+// TestReceiveIncarnation_StopEndsTheRecoveryRequest: a receive waiting to
+// queue its recovery used its whole retry budget on a node that had stopped,
+// for which no recovery runs. It now ends when the node stops, as not ready,
+// and leaves the snapshot slot as it found it.
+func TestReceiveIncarnation_StopEndsTheRecoveryRequest(t *testing.T) {
+	const shardID, localReplicaID, fromReplicaID = uint64(43), uint64(1), uint64(2)
+
+	t.Run("the pool refuses", func(t *testing.T) {
+		eng, h, _ := newRoutingHandlerFixture(t)
+		authorizeSnapshotPath(t, eng, h, shardID, localReplicaID, fromReplicaID)
+		node := eng.GetNode(shardID)
+		d := &stopOnRecovery{engineDeliverer: eng}
+		handler := &hostMessageHandler{engine: d, host: h, recoveryRetryAttempts: 5, recoveryRetryBackoff: 10 * time.Millisecond}
+
+		if err := handler.requestRecoveryWithRetry(shardID, localReplicaID, node); !errors.Is(err, ErrShardNotReady) {
+			t.Errorf("requestRecoveryWithRetry = %v, want ErrShardNotReady", err)
+		}
+		if got := d.requests.Load(); got != 1 {
+			t.Errorf("the recovery was requested %d times on a stopped node, want 1", got)
+		}
+		if !node.TryStartSnapshot() {
+			t.Error("the snapshot slot is still held after the refused request")
+		}
+	})
+
+	t.Run("a save holds the slot", func(t *testing.T) {
+		eng, h, _ := newRoutingHandlerFixture(t)
+		authorizeSnapshotPath(t, eng, h, shardID, localReplicaID, fromReplicaID)
+		node := eng.GetNode(shardID)
+		if !node.TryStartSnapshot() {
+			t.Fatal("could not take the snapshot slot")
+		}
+		// One pause of this budget outlasts the test: only the stop ends it.
+		handler := &hostMessageHandler{engine: eng, host: h, recoveryRetryAttempts: 2, recoveryRetryBackoff: time.Hour}
+		done := make(chan error, 1)
+		go func() { done <- handler.requestRecoveryWithRetry(shardID, localReplicaID, node) }()
+		select {
+		case err := <-done:
+			t.Fatalf("requestRecoveryWithRetry returned (%v) while the slot was held on a running node", err)
+		case <-time.After(50 * time.Millisecond):
+		}
+		node.Stop()
+		select {
+		case err := <-done:
+			if !errors.Is(err, ErrShardNotReady) {
+				t.Errorf("requestRecoveryWithRetry = %v, want ErrShardNotReady", err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("the recovery request was still waiting for the slot 10s after the node stopped")
+		}
+		if node.TryStartSnapshot() {
+			t.Error("the ended request released the slot the save holds")
+		}
+	})
+}
+
+// TestReceiveIncarnation_RemovalDuringSlowWriteLeavesNothing: a StopShard and
+// the removal of the replica's data that both finish while a receive writes
+// its snapshot take the stage with them, and the receive, once its write
+// returns, creates nothing again.
+func TestReceiveIncarnation_RemovalDuringSlowWriteLeavesNothing(t *testing.T) {
+	eng, h, _ := newRoutingHandlerFixture(t)
+	const shardID, localReplicaID, fromReplicaID = uint64(43), uint64(1), uint64(2)
+	authorizeSnapshotPath(t, eng, h, shardID, localReplicaID, fromReplicaID)
+	replicaDir := eng.GetNode(shardID).SnapshotDir()
+	bfs := &blockingWriteFS{entered: make(chan struct{}), release: make(chan struct{})}
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(bfs.release) }) }
+	t.Cleanup(release)
+	h.fsys = bfs
+
+	done := make(chan error, 1)
+	go func() {
+		done <- (&hostMessageHandler{engine: eng, host: h}).HandleSnapshot(
+			verdictTestChunks(shardID, localReplicaID, fromReplicaID, 900), authorizeAllSenders)
+	}()
+	select {
+	case <-bfs.entered:
+	case err := <-done:
+		t.Fatalf("HandleSnapshot returned (%v) before writing the snapshot", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the receive did not reach its data write within 10s")
+	}
+
+	eng.UnloadNode(shardID)
+	if err := os.RemoveAll(replicaDir); err != nil {
+		t.Fatalf("RemoveAll(%s): %v", replicaDir, err)
+	}
+	release()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("HandleSnapshot succeeded on a replica removed during its write")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("HandleSnapshot did not return within 10s of its write being released")
+	}
+	if _, err := os.Stat(replicaDir); !os.IsNotExist(err) {
+		t.Fatalf("the replica's snapshot directory %s exists after its removal (stat: %v)", replicaDir, err)
+	}
 }
