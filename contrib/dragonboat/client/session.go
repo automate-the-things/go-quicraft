@@ -72,9 +72,10 @@ func newSessionFromInner(inner *quicraft.Session, shardID uint64) *Session {
 // secure random source is used. The generated client ID is guaranteed to be
 // non-zero.
 //
-// The session is NOT yet registered. The caller must register it through
-// NodeHost.SyncGetSession or by proposing a session registration before
-// using it for normal proposals.
+// The session is NOT yet registered. Before using it for normal proposals,
+// the caller must register it: call PrepareForRegister, then
+// NodeHost.ProposeSession. NodeHost.SyncGetSession does not take a session;
+// it creates, registers and returns its own.
 func NewSession(shardID uint64, rng Source) *Session {
 	clientID := generateClientID(rng)
 	return newSessionFromInner(quicraft.NewSession(shardID, clientID), shardID)

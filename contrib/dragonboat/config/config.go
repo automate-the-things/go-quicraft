@@ -58,7 +58,7 @@ type Config struct {
 	PreVote bool
 
 	// ElectionRTT is the election timeout measured in multiples of
-	// RTTMillisecond. Must be greater than HeartbeatRTT.
+	// RTTMillisecond. Must be greater than 2 * HeartbeatRTT.
 	ElectionRTT uint64
 
 	// HeartbeatRTT is the heartbeat interval measured in multiples of
