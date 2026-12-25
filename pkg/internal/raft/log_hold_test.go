@@ -334,6 +334,34 @@ func TestLogHold_EmptyVoterRefusesLongerCandidate(t *testing.T) {
 		}
 	})
 
+	t.Run("start window of a quiesced follower", func(t *testing.T) {
+		for _, quiesced := range []bool{false, true} {
+			r := newEmpty(t)
+			// Neither may campaign within the window: both stay followers.
+			r.randomizedElectionTimeout = 10 * r.emptyLogLeaderWindow()
+			r.quiesce.active = quiesced
+			heartbeat := proto.Message{Type: proto.Heartbeat, From: 2, To: 1, Term: r.term + 1}
+
+			tickN(r, r.emptyLogLeaderWindow()-1)
+			_ = r.step(heartbeat)
+			if r.logHeld() || r.leaderID == 2 {
+				t.Fatalf("quiesced %v: one tick below the window the leader message was taken: held %v leader %d",
+					quiesced, r.logHeld(), r.leaderID)
+			}
+			if r.state != follower || r.quiesce.active != quiesced {
+				t.Fatalf("fixture: quiesced %v: state %v, quiesce active %v", quiesced, r.state, r.quiesce.active)
+			}
+
+			tickN(r, 1)
+			_ = r.step(heartbeat)
+			if !r.logHeld() {
+				t.Fatalf("quiesced %v: not held by a leader message after the window of %d ticks (counted %d)",
+					quiesced, r.emptyLogLeaderWindow(), r.logHold.startTicks)
+			}
+			wantHold(t, r, logdb.LogHoldCauseEmptyDirectory)
+		}
+	})
+
 	t.Run("observer is never held", func(t *testing.T) {
 		lr := newTestLogReader(logHoldEntries(1, 1), proto.State{Term: 1, Commit: 1})
 		lr.membership = logHoldMembers(2, 3)
