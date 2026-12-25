@@ -1581,6 +1581,7 @@ func (s *walShard) recover() error {
 		}
 	}
 	sort.Slice(segIDs, func(i, j int) bool { return segIDs[i] < segIDs[j] })
+	s.reserveAckedSegment()
 
 	// Replay each segment to rebuild all in-memory state. highest is the
 	// highest-numbered segment that survives recovery on disk: the last one
