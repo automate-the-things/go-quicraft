@@ -24,9 +24,12 @@ import (
 // again. In each round record A starts the goroutine that submits record B, so
 // that B arrives at about the time the worker finds its queue empty. Each round
 // waits at most boundedWait for B; a B that has run by the time the timer is
-// seen to fire passes the round.
+// seen to fire passes the round. A short run makes fewer rounds.
 func TestDiagnosticWorker_NoStrandedRecord(t *testing.T) {
-	const rounds = 10_000
+	rounds := 10_000
+	if testing.Short() {
+		rounds = 1_000
+	}
 	w := newDiagnosticWorker(2)
 	timer := time.NewTimer(boundedWait)
 	defer timer.Stop()
