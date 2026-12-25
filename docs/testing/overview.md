@@ -273,18 +273,15 @@ default; `REMOTE_USER` and `REMOTE_WORKDIR` are optional) and runs
 
 ```
 make remote-ci-integration REMOTE_HOST=build-host.example
-make remote-test-raft REMOTE_HOST=build-host.example
-make remote-test-transport REMOTE_HOST=build-host.example REMOTE_WORKDIR='~/ci/qr-myfeature'
+make remote-build REMOTE_HOST=build-host.example REMOTE_USER=ci
+make remote-test-raft REMOTE_HOST=build-host.example REMOTE_WORKDIR='~/ci/qr-myfeature'
 make remote-tools REMOTE_HOST=build-host.example   # one-time scanner install
 ```
 
-`.git` and `build/` are not copied. A target that reads git fails there
-(among them `remote-ci`, `remote-ci-full`, `remote-lint-gates`,
-`remote-test-upgrade`, `remote-bench-compare` and `remote-bench-baseline`), and
-so does one that needs the devcontainer files under `build/docker/` (every image
-target such as `remote-integration-test`, and `remote-test`, whose
-`test/buildgates` tests read them). Use `remote-ci-integration` for the
-integration suites.
+`.git` is not copied, so a target that reads git does not work there: `ci`,
+`ci-full`, `test`, `coverage` and the container `integration-test` targets are
+among those that fail. The list of common testing targets that fail is in
+[infrastructure.md](infrastructure.md#running-heavyweight-suites-off-box).
 
 Develop with targeted local runs; do final verification through the Makefile
 targets on the remote host. Why is in
@@ -371,7 +368,7 @@ meet the per-package coverage floor. `GO_TEST_PKGS=./pkg/seal` narrows `test`,
 |---|---|
 | `docker-build` | builds the `toolchain` and `integration` stages of `build/docker/devcontainer/Dockerfile`, with every pin from `scripts/tool-pins.sh` |
 | `docker-run CMD=…` | `CMD` (default `make build`) in the toolchain image as the invoking user, checkout bind-mounted (compose service `toolchain`) |
-| `toolchain-image` | prints the toolchain image tag, hashed from the Dockerfile, the pin file, `go.mod` and `go.sum` |
+| `toolchain-image` | prints the toolchain image tag, hashed from the Dockerfile, the pin file, `go.mod`, `go.sum`, `tools/gotestsum/go.mod` and `tools/gotestsum/go.sum` |
 | `it-image` | prints the integration image tag |
 | `integration-test` | the integration suites in the integration image (compose service `integration`: read-only, no network, no capabilities) |
 | `docker-make` | `make $(DOCKER_MAKE_TARGET)` (default `ci`) in the toolchain image against a copy of the checkout; nothing is bind-mounted, so it honours `DOCKER_HOST`. `DOCKER_MAKE_NETWORK=none` runs it offline |

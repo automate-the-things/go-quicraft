@@ -226,12 +226,21 @@ The transport's internals are not exported. You see it through the
   peer at a replica's address does not present that replica's identity.
 - **`OnConnectionFailed`** fires when a dial fails after its address resolved,
   TLS refusals included, and, with a nil `Err`, when the 30-second sweep finds
-  an established outbound connection dead. A peer name that does not resolve
+  an established outbound connection dead; a loss that a send notices first is
+  followed by a re-dial without this event. A peer name that does not resolve
   delivers no event: a dropped message batch shows as `IncMessagesDropped` with
   `stream_unavailable` and a DEBUG log line, and a snapshot that cannot be sent
   shows as the WARN log line `snapshot send failed`.
 - **`OnPeerVerificationFailed`** (not in 1.0.0-rc.2) fires for every peer the
-  peer-verification hook refused, in either direction; see the next task.
+  peer-verification exchange refused, in either direction: a proof that is
+  missing, malformed, too large or of an unknown version, a hook that refuses
+  or fails, an exchange that runs out of time with the connection still open, a
+  0-RTT connection, and a peer that refused this host
+  (`PeerVerificationRefusedByPeer`). It does not fire when the connection itself
+  ends during the exchange: the peer closed it, the network was lost, or this
+  host is stopping. Such a connection is still not admitted, but it is not
+  logged or counted as a protocol violation; a dial that ends this way is
+  reported to `OnConnectionFailed` only. See the next task.
 
 ## Task: verify every peer with a hook
 
@@ -513,10 +522,20 @@ the original key, or remove and re-add the replica with the new identity. (If
 the binding was committed after the snapshot the restart recovered from, the
 host starts and logs the same message at ERROR instead.)
 
-**Heartbeats look delayed under load.** They should not be: stream 0 is
-reserved for heartbeats and they ride a priority channel drained ahead of data.
-If you see it anyway, look at `queue_full` drops and at whether the process is
-CPU-starved.
+**Heartbeats look delayed under load.** Stream 0 is reserved for heartbeats,
+and they ride a priority channel. The one send worker per peer drains it ahead
+of data and after each data frame, so a heartbeat waits for at most the data
+frame being written. If you see longer delays, look at `queue_full` drops and
+at whether the process is CPU-starved.
+
+**Replication to a peer on a slow link never catches up, and the connection is
+re-dialed over and over.** Each frame must be written within the 2 s send
+deadline. A frame can hold up to 16 MiB, and with the default
+`MaxApplyEntrySize` (about 16 MB) a single Replicate message can fill it. That
+needs about 8 MB/s (64 Mbit/s) to the peer for incompressible entries. On a
+slower link lower `MaxApplyEntrySize` to about the link's rate × 2 s, with
+margin. This bounds each message, not each frame: several messages queued for
+one peer at once can still be packed into one frame of up to 16 MiB.
 
 **A recovering follower saturates the link.** That is what
 `MaxSnapshotReceiveRate`, `MaxConcurrentSnapshotReceives` and

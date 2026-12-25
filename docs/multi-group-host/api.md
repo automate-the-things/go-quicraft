@@ -470,6 +470,13 @@ A linearizable read in one call:
 
 The result reflects every write committed before the call.
 
+`ErrInvalidOperation` comes back from a witness and from a replica whose
+configured role disagrees with the replicated membership (see
+[StaleRead and QueryLocalNode](#staleread-and-querylocalnode)). The role is
+checked again after the read index is applied and after the lookup, so an
+answer read across a membership change that names the replica a witness is
+dropped with the same error.
+
 On a basic `sm.StateMachine`, step 3 waits for any in-flight `Apply`, which
 holds the RSM adapter's read guard for writing. That wait observes `ctx`: the
 adapter acquires the guard with a context-aware retry, so a deadline or
@@ -497,8 +504,9 @@ consumed immediately, such as being written into a response.
 The pooled-buffer path needs the state machine to implement
 `sm.NALookupInto`. Without it the call falls back to `Lookup` and allocates.
 `ErrInvalidOperation` comes back when that fallback returns something other
-than `[]byte` (such a query belongs on `SyncRead`), and on a witness, as from
-`ReadIndex`.
+than `[]byte` (such a query belongs on `SyncRead`), and, as from `SyncRead`,
+from a witness and from a replica whose configured role disagrees with the
+membership.
 
 ```go
 result, release, err := host.SyncReadBuf(ctx, shardID, key)
@@ -535,7 +543,9 @@ machine does not hold what the membership says it holds, so it serves no
 local read until the two agree; the disagreement is read back from the
 persisted membership, so it survives a restart. A role change the
 membership agrees with, such as an observer promoted to voter, does not
-stop the replica serving.
+stop the replica serving. A lookup that started before the membership named
+the replica a witness, and that the change overtook, has its answer dropped
+with the same error.
 
 #### StaleReadBuf
 
@@ -1242,9 +1252,10 @@ that term; a later leader change can still make it fail in the ordinary ways.
 It refuses with `ErrClosed`, `ErrDraining`, `ErrShardNotFound`,
 `ErrInvalidOperation` on a witness and on a replica whose configured witness role
 disagrees with the membership, `ErrShardNotReady` before the shard is in the
-engine, and `ErrShardFailed` once the failure latch has tripped. It does not
-check for a paused shard or a sealed barrier, which `ReadIndex` refuses with
-`ErrShardPaused` and `ErrBarrierSealed`.
+engine, and `ErrShardFailed` once the failure latch has tripped. `ReadIndex`
+refuses the same cases, but may deliver the role refusal on its `RequestState`.
+`ShardReadReady` does not check for a paused shard or a sealed barrier, which
+`ReadIndex` refuses with `ErrShardPaused` and `ErrBarrierSealed`.
 `NodeHostInfo` returns a snapshot of all loaded shards; pass
 `NodeHostInfoOption{SkipLogInfo: true}` to skip the per-shard log info, which is
 the expensive part. `LogInfo` lists the replicas the log store holds data for,
@@ -1584,8 +1595,12 @@ the `StopShard`, `RemoveData`, `RequestCompaction` sequence succeeds. It never
 compacts a stopped replica's live log.
 
 `HasNodeInfo` reports whether LogDB holds bootstrap information for the pair. It
-returns false when the host is closed, the replica was never bootstrapped here or
-was removed, or the LogDB listing fails.
+returns false when the host is closed, the lookup fails, or the replica was
+never bootstrapped here or was removed. It asks for the bootstrap record, not
+whether the store lists the pair: a store may list a pair it holds only a
+compaction floor for, and lists one it holds only a snapshot or a stored state
+for. A replica that joined and whose data is older than its bootstrap record
+reads false until its first `StartShard` on this host writes the record.
 
 ### Log access
 

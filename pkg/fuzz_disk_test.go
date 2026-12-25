@@ -32,13 +32,16 @@ import (
 // The targets in this file feed arbitrary bytes to the production decoders of
 // the files the host reads at start and at import: the host identity file and
 // the exported snapshot artifact's header and trailer. Each is seeded from the
-// committed golden fixture of the current format and from the empty input. The
-// identity file adds the fixture cut one byte short, with one extra byte, and
-// with a bad checksum. The header adds the fixture cut one byte short of the
-// fixed header, a zero index, an unknown compression, a membership length one
-// over the cap and one at the cap with no body, a bad magic, and the next
-// version. The trailer adds its bytes cut one short, with one extra byte, and
-// with a bad magic.
+// committed golden fixture of the current format, an empty input, and these
+// malformed variants of the fixture:
+//   - FuzzParseHostIdentity: one byte short, one byte too long, and a wrong
+//     checksum.
+//   - FuzzReadSnapshotArtifactHeader: one byte short of the fixed header, index
+//     zero, an unknown compression, a wrong magic, the version after the
+//     current one, and a fixed header alone that declares a membership one byte
+//     over the limit or exactly at it.
+//   - FuzzParseSnapshotArtifactTrailer: one byte short, one byte too long, and
+//     a wrong magic.
 
 // diskAllocSlack covers the error values and the header struct a decode
 // allocates whatever its input.

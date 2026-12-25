@@ -27,14 +27,24 @@ func platformDiskUsage(dir string) (uint64, error) {
 	if err := syscall.Statfs(dir, &stat); err != nil {
 		return 0, &DiskUsageError{Dir: dir, Err: err}
 	}
-	// Total bytes = blocks * block size.
-	// Available bytes = available blocks * block size.
-	// Used = total - available.
-	total := stat.Blocks * uint64(stat.Bsize)
-	available := stat.Bavail * uint64(stat.Bsize)
+	return statfsUsedBytes(&stat), nil
+}
+
+// statfsUsedBytes returns the bytes in use that stat reports: total minus
+// available. Block counts (f_blocks, f_bavail) are in units of the fragment
+// size f_frsize, per statfs(2); f_bsize is the optimal transfer size and
+// differs from it on some filesystems, so it is used only when a kernel or
+// filesystem reports f_frsize as 0.
+func statfsUsedBytes(stat *syscall.Statfs_t) uint64 {
+	unit := uint64(stat.Frsize)
+	if unit == 0 {
+		unit = uint64(stat.Bsize)
+	}
+	total := stat.Blocks * unit
+	available := stat.Bavail * unit
 	if available > total {
 		// Defensive: some filesystems report weird values.
-		return 0, nil
+		return 0
 	}
-	return total - available, nil
+	return total - available
 }

@@ -31,7 +31,7 @@ import (
 )
 
 // The tests in this file pin the apply rule of docs/state-machines
-// (engineering.md, "Snapshots and applies"): through the snapshot pool's real
+// (engineering.md, "The RSM adapter" > "Snapshots", the Save paragraph): through the snapshot pool's real
 // saveSnapshot path, no entry reaches Update while the consistent point is
 // captured (a regular state machine's whole SaveSnapshot, a concurrent or
 // on-disk state machine's PrepareSnapshot), and on the concurrent and on-disk
