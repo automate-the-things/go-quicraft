@@ -17,10 +17,12 @@
 package host_test
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"sync"
 	"testing"
+	"time"
 )
 
 // execShard is the one shard every test in this file starts.
@@ -191,4 +193,156 @@ func TestIntegration_LeaderExec_LeaderChangeMidRequestIsRetried(t *testing.T) {
 		t.Fatalf("executions by term = %v: want the old leader once and a new leader once, "+
 			"under a later term", runs)
 	}
+}
+
+// leaderExecLog is one replica's place in the shard's log.
+type leaderExecLog struct {
+	last, applied, term uint64
+}
+
+// leaderExecLogs samples every replica's place in the log.
+func leaderExecLogs(t *testing.T, cluster *testCluster) []leaderExecLog {
+	t.Helper()
+	logs := make([]leaderExecLog, len(cluster.hosts))
+	for i, h := range cluster.hosts {
+		reader, err := h.LogReader(execShard)
+		if err != nil {
+			t.Fatalf("node[%d] LogReader: %v", i, err)
+		}
+		info, err := h.ShardInfo(execShard)
+		if err != nil {
+			t.Fatalf("node[%d] ShardInfo: %v", i, err)
+		}
+		logs[i].last, logs[i].term = reader.NodeState()
+		logs[i].applied = info.LastApplied
+	}
+	return logs
+}
+
+// waitForLeaderExecLogs waits until every replica is at one place in the log,
+// with everything in it applied, and returns that place.
+func waitForLeaderExecLogs(t *testing.T, cluster *testCluster) leaderExecLog {
+	t.Helper()
+	var at leaderExecLog
+	waitForConditionDiag(t, failoverTimeout,
+		"all replicas agree on last index, applied index and term",
+		func() bool {
+			logs := leaderExecLogs(t, cluster)
+			at = logs[0]
+			for _, l := range logs {
+				if l != at {
+					return false
+				}
+			}
+			return at.last > 0 && at.applied == at.last
+		},
+		func() string { return shardStateDump(cluster, execShard) })
+	return at
+}
+
+// TestIntegration_LeaderExec_AppendsNoLogEntry: a request executed by the
+// leader for a follower leaves every replica's log where it was, and the next
+// proposal takes the very next index. A leader change appends an entry of its
+// own, so a measurement the term moved under is made again.
+func TestIntegration_LeaderExec_AppendsNoLogEntry(t *testing.T) {
+	cluster := newTestCluster(t, 3)
+	defer cluster.close()
+	serveLeaderExec(t, cluster, nil)
+	trackers := cluster.startShard(execShard)
+	cluster.waitForClusterLeader(execShard, failoverTimeout)
+	proposeAndWait(t, cluster, trackers, execShard, "warmup", "ok")
+
+	const attempts = 5
+	for attempt := range attempts {
+		if leaderExecMovesNoLog(t, cluster, attempt) {
+			return
+		}
+	}
+	t.Fatalf("the term changed during each of %d measurements", attempts)
+}
+
+// leaderExecMovesNoLog makes one measurement. It reports false if the term
+// changed under it, and fails the test if the log moved in an unchanged term.
+func leaderExecMovesNoLog(t *testing.T, cluster *testCluster, attempt int) bool {
+	t.Helper()
+	before := waitForLeaderExecLogs(t, cluster)
+	termMoved := func() bool {
+		for _, l := range leaderExecLogs(t, cluster) {
+			if l.term != before.term {
+				t.Logf("attempt %d: the term moved from %d to %d", attempt, before.term, l.term)
+				return true
+			}
+		}
+		return false
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+	defer cancel()
+	leaderIdx := cluster.waitForClusterLeader(execShard, failoverTimeout)
+	followerIdx := cluster.waitForFollower(execShard, failoverTimeout)
+	reply, err := cluster.hosts[followerIdx].ExecuteOnLeader(ctx, execShard, []byte("renew"))
+	after := leaderExecLogs(t, cluster)
+	if termMoved() {
+		return false
+	}
+	if err != nil {
+		t.Fatalf("ExecuteOnLeader on follower node[%d]: %v", followerIdx, err)
+	}
+	if want := fmt.Sprintf("%d@%d:renew", leaderIdx+1, before.term); string(reply) != want {
+		t.Fatalf("reply %q, want the leader's %q", reply, want)
+	}
+	for i, l := range after {
+		if l != before {
+			t.Fatalf("node[%d] log after the request = %+v, want it unmoved at %+v", i, l, before)
+		}
+	}
+
+	// The control: the same reading moves for a proposal, by exactly one. An
+	// entry the request appended late would take the proposal's index.
+	cmd := encodeKVPut(fmt.Sprintf("control-%d", attempt), "v")
+	//quicraft:direct-propose one proposal, never retried: a retry could append a second entry
+	rs, err := cluster.hosts[leaderIdx].Propose(ctx, execShard, cmd)
+	if err == nil {
+		_, err = rs.Result()
+		rs.Release()
+	}
+	if err != nil {
+		if termMoved() {
+			return false
+		}
+		t.Fatalf("the control proposal on the leader node[%d]: %v", leaderIdx, err)
+	}
+	next := before.last + 1
+	// Poll by hand: a term that moves ends the wait, and the measurement.
+	deadline := time.Now().Add(defaultTimeout)
+	for i, h := range cluster.hosts {
+		for {
+			l := leaderExecLogs(t, cluster)[i]
+			if l.last >= next && l.applied >= next {
+				break
+			}
+			if termMoved() {
+				return false
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("node[%d] did not apply index %d within %v: %+v", i, next, defaultTimeout, l)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		l := leaderExecLogs(t, cluster)[i]
+		entries, err := h.QueryRaftLog(ctx, execShard, next, next+1, 1<<20)
+		if termMoved() {
+			return false
+		}
+		if err != nil {
+			t.Fatalf("node[%d] QueryRaftLog(%d): %v", i, next, err)
+		}
+		if want := (leaderExecLog{last: next, applied: next, term: before.term}); l != want {
+			t.Fatalf("node[%d] log after the next proposal = %+v, want %+v", i, l, want)
+		}
+		if len(entries) != 1 || !bytes.Equal(entries[0].Cmd, cmd) {
+			t.Fatalf("node[%d] index %d does not hold the next proposal: %+v", i, next, entries)
+		}
+	}
+	return true
 }
