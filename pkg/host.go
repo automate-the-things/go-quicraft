@@ -6637,6 +6637,16 @@ func (h *Host) registerStartedShard(ns *nodeState, shardID uint64, members map[u
 // running, when the running node state is old itself, when that state is
 // stopped, or when its membership does not name replicaID. The address is
 // written with RegisterIfAbsent, so a mapping a later change wrote wins.
+//
+// The running state's nodesMu is held for reading from the lookup of the
+// member until RegisterIfAbsent has returned. A membership change updates
+// nodes under that lock before, or while, it updates the registry, so a
+// removal either is seen here or removes the address written here.
+//
+// Lock order: lifecycleMu, then nodesMu, as when a collector calls ShardInfo
+// from RegisterShard. RegisterIfAbsent takes only the internal locks of the
+// registry's sync.Map, which call no code of this package, so no path can
+// hold one of them and wait for nodesMu.
 func (h *Host) restoreRestartedAddress(old *nodeState, shardID, replicaID uint64) {
 	v, ok := h.nodes.Load(shardID)
 	if !ok {
@@ -6652,13 +6662,21 @@ func (h *Host) restoreRestartedAddress(old *nodeState, shardID, replicaID uint64
 		return
 	}
 	cur.nodesMu.RLock()
+	defer cur.nodesMu.RUnlock()
 	addr, named := cur.nodes[replicaID]
-	cur.nodesMu.RUnlock()
 	if !named || addr == "" {
 		return
 	}
+	if hook := testHookBeforeRestoreRegister; hook != nil {
+		hook(cur)
+	}
 	h.registry.RegisterIfAbsent(shardID, replicaID, addr)
 }
+
+// testHookBeforeRestoreRegister, when non-nil, is called by
+// restoreRestartedAddress with the running node state, after the member's
+// address was read and before it is registered. Tests only.
+var testHookBeforeRestoreRegister func(cur *nodeState)
 
 // testHookStartShardBeforeRegister, when non-nil, is called by StartShard
 // after its Close/StopShard TOCTOU check and immediately before it registers
