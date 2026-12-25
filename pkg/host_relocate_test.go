@@ -823,6 +823,69 @@ func TestRelocate_RelativeNodeHostDirSameDirectory(t *testing.T) {
 	}
 }
 
+// TestRelocate_NodeHostDirAndItsSnapshotsDirRefused changes the recorded
+// DataDir between the NodeHostDir ("") and the snapshots directory in it. The
+// snapshot tree is the same directory either way, so removing the old
+// directory after the call would remove the live data: both are refused.
+func TestRelocate_NodeHostDirAndItsSnapshotsDirRefused(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		snapshot     bool
+		relativeNode bool // the snapshot is recorded under the relative NodeHostDir
+		toSnapshots  bool // from "" to the snapshots directory, else the reverse
+	}{
+		{name: "SnapshotsDirToNodeHostDir", snapshot: true},
+		{name: "SnapshotsDirToNodeHostDirWithoutSnapshot"},
+		{name: "SnapshotsDirToRelativeNodeHostDir", snapshot: true, relativeNode: true},
+		{name: "NodeHostDirToSnapshotsDir", snapshot: true, toSnapshots: true},
+		{name: "NodeHostDirToSnapshotsDirWithoutSnapshot", toSnapshots: true},
+		{name: "RelativeNodeHostDirToSnapshotsDir", snapshot: true, relativeNode: true, toSnapshots: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			t.Chdir(root)
+			d := relocateDirs{wal: filepath.Join(root, "wal"), node: filepath.Join(root, "node")}
+			if tc.relativeNode {
+				d.node = "node"
+			}
+			seedRelocateReplica(t, d, "", tc.snapshot)
+			snapshots := filepath.Join(root, "node", "snapshots")
+			if err := os.MkdirAll(snapshots, 0o750); err != nil {
+				t.Fatal(err)
+			}
+			h := newRelocateHost(t, d)
+			defer mustCloseHost(t, h)
+			recordedSnapshot := func() string {
+				ss, err := h.logdb.GetSnapshot(relocateShard, relocateReplica)
+				if err != nil && (tc.snapshot || !errors.Is(err, logdb.ErrNoSnapshot)) {
+					t.Fatalf("GetSnapshot: %v", err)
+				}
+				return ss.Filepath
+			}
+			before := recordedSnapshot()
+			from, to := snapshots, ""
+			if tc.toSnapshots {
+				from, to = "", snapshots
+			} else if err := h.logdb.RelocateNode(relocateShard, relocateReplica, snapshots, before); err != nil {
+				t.Fatalf("RelocateNode: %v", err)
+			}
+
+			res, err := h.RelocateReplica(relocateShard, relocateReplica, to)
+			var re *RelocateReplicaError
+			if !errors.As(err, &re) || !errors.Is(err, ErrInvalidOperation) {
+				t.Fatalf("RelocateReplica from %q to %q = %+v, %v; want *RelocateReplicaError matching ErrInvalidOperation", from, to, res, err)
+			}
+			if after := recordedSnapshot(); after != before {
+				t.Fatalf("snapshot record after the refusal = %q, want %q", after, before)
+			}
+			bs, ok, err := h.logdb.GetBootstrap(relocateShard, relocateReplica)
+			if err != nil || !ok || bs.DataDir != from {
+				t.Fatalf("bootstrap DataDir after the refusal = %q, %v, %v; want %q", bs.DataDir, ok, err, from)
+			}
+		})
+	}
+}
+
 // TestRelocate_LegacyNestedNodeHostDirsRefused (plan 1706, R6): a replica
 // recorded without a bootstrap and with DataDir "" has its snapshot under the
 // original NodeHostDir's snapshots/ tree. The old root is that NodeHostDir,
@@ -2020,15 +2083,24 @@ func TestStartShard_UnknownLayoutInsideStarts(t *testing.T) {
 func TestStartShard_UnknownLayoutInsideRelativeNodeHostDirStarts(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
-		absolute bool
-	}{{"Relative", false}, {"Absolute", true}} {
+		recorded bool // the record is written under the absolute NodeHostDir
+		absolute bool // the host is reopened with the absolute NodeHostDir
+	}{
+		{name: "Relative"},
+		{name: "Absolute", absolute: true},
+		{name: "RecordedAbsoluteReopenedRelative", recorded: true},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
 			t.Chdir(root)
 			d := relocateDirs{wal: filepath.Join(root, "wal"), node: "node"}
+			if tc.recorded {
+				d.node = filepath.Join(root, "node")
+			}
 			want := seedRelocateReplica(t, d, "", true)
 			recordUnknownLayout(t, d, "",
 				filepath.Join(shardSnapshotBaseDir(d.node, "", relocateShard), "elsewhere"))
+			d.node = "node"
 			if tc.absolute {
 				d.node = filepath.Join(root, "node")
 			}
