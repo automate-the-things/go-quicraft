@@ -25,7 +25,6 @@ GOSEC_EXCLUDE := G103,G104,G115,G301,G304,G306,G404
 
 # Coverage
 COVER_MIN     := 90
-COVER_FLAGS   := -coverprofile
 
 # Package paths
 PKG_CLIENT       := ./client/...
@@ -93,8 +92,9 @@ integration-test:
 # ============================================================================
 # CI entry points
 #
-# These are what .github/workflows/ci.yml invokes, and they run on the HOST
-# rather than in the devcontainer because that is what a CI runner does. The
+# .github/workflows/ci.yml runs both targets in the toolchain image;
+# .github/workflows/release.yml runs the same commands, without make, on the
+# runner. The targets themselves run wherever make is called. The
 # `test` and `integration-test` targets above stay as they are: the former is
 # the verbose dev loop, the latter the same suite in the
 # devcontainer toolchain image.
@@ -109,7 +109,7 @@ integration-test:
 #   -timeout=1800s a shared CI runner is slower than a dev box, and -p 1 makes
 #                  every package share the one deadline.
 #
-# Keep each command byte-identical to the matching step in ci.yml.
+# Keep each command byte-identical to the matching step in release.yml.
 # ============================================================================
 
 # mod-download fetches the module graph up front, up to three times, so one
@@ -291,7 +291,7 @@ help:
 	@echo "Integration Tests (run in devcontainer):"
 	@echo "  integration-test       Run all integration tests in devcontainer"
 	@echo ""
-	@echo "CI entry points (run on the host, as CI does):"
+	@echo "CI entry points (run where make is called; CI calls them in the toolchain image):"
 	@echo "  ci-test                Run unit tests the way ci.yml does"
 	@echo "  ci-integration         Run integration tests the way ci.yml does"
 	@echo ""

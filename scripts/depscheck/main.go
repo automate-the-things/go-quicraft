@@ -73,13 +73,8 @@ func main() {
 	os.Exit(runWith(os.Args[1:], toolset{src: goCommand{}, base: gitBase{}, vuln: govulncheck{}, edit: goCommand{}}, time.Now(), os.Stdout, os.Stderr))
 }
 
-// run checks every module directory given with the real git and govulncheck.
-func run(args []string, src moduleSource, now time.Time, stdout, stderr io.Writer) int {
-	return runWith(args, toolset{src: src, base: gitBase{}, vuln: govulncheck{}, edit: goCommand{}}, now, stdout, stderr)
-}
-
-// runWith is run with every tool supplied. A goCommand, govulncheck or
-// gitBase with no path takes its path from the flags.
+// runWith checks every module directory given with the tools supplied. A
+// goCommand or govulncheck with no path takes its path from the flags.
 func runWith(args []string, tools toolset, now time.Time, stdout, stderr io.Writer) int {
 	flags := flag.NewFlagSet("depscheck", flag.ContinueOnError)
 	flags.SetOutput(stderr)
