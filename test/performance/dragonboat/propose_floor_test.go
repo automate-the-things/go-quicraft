@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/jeremyhahn/dragonboat/v4"
+	"github.com/jeremyhahn/go-quicraft/test/performance/benchutil"
 )
 
 // The floor's verdict and its thresholds are shared by every harness and
@@ -69,7 +70,7 @@ func TestWaitForDragonboatLeaderHonoursItsTimeout(t *testing.T) {
 		t.Fatal(err)
 	}
 	certs := generateTLSCerts(t, tlsDir, 1)
-	nh, err := dragonboat.NewNodeHost(nodeHostConfig(dir, freeTCPPort(t), certs[0]))
+	nh, err := dragonboat.NewNodeHost(nodeHostConfig(dir, benchutil.MustReserveTCPPort(t.Fatalf), certs[0]))
 	if err != nil {
 		t.Fatalf("NewNodeHost: %v", err)
 	}

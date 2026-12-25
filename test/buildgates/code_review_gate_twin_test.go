@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 )
 
 // The gate job of code-review.yml must stay closed while a twin run (same
@@ -266,6 +267,8 @@ func runGateTwin(t *testing.T, s gateTwinScript, c gateTwinCase) (int, string) {
 		t.Fatal(err)
 	}
 	cmd := exec.CommandContext(t.Context(), bash, path)
+	// The gate writes cr-held.json to its working directory.
+	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), s.env...)
 	var out bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &out
@@ -280,7 +283,33 @@ func runGateTwin(t *testing.T, s gateTwinScript, c gateTwinCase) (int, string) {
 	return code, out.String()
 }
 
+// packageDirState describes every entry of the package directory by name, size
+// and modification time, so a file written again with the bytes it already
+// held shows too.
+func packageDirState(t *testing.T) string {
+	t.Helper()
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var b strings.Builder
+	for _, e := range entries {
+		info, err := e.Info()
+		if err != nil {
+			t.Fatal(err)
+		}
+		fmt.Fprintf(&b, "%s %d %s\n", e.Name(), info.Size(), info.ModTime().Format(time.RFC3339Nano))
+	}
+	return b.String()
+}
+
 func TestCodeReviewGateTwin(t *testing.T) {
+	before := packageDirState(t)
+	defer func() {
+		if after := packageDirState(t); after != before {
+			t.Errorf("the gate script changed the package directory; before:\n%s\nafter:\n%s", before, after)
+		}
+	}()
 	s := extractGateTwin(t)
 	for _, c := range []gateTwinCase{
 		{name: "approved head, queued twin re-review", twinState: "queued", verdict: "APPROVED"},

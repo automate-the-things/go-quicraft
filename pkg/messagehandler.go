@@ -77,15 +77,15 @@ type hostMessageHandler struct {
 	recvMu       sync.Mutex
 	recvRefusals map[string]*WireVersionMismatchError
 
-	// inflightSnapshotRecv serializes concurrent HandleSnapshot calls for the
-	// same (shard, replica, index). The snapshot directory is deterministic
-	// per index and the dedup guard only consults LogDB — which is written
-	// LAST — so without this claim two concurrent receives of the same index
-	// would both O_TRUNC and interleave writes into the same snapshot.dat,
-	// and the loser's cleanup would RemoveAll a directory the winner may
-	// already have recorded in LogDB. Keys are claimed with LoadOrStore at
-	// entry and released at exit; the duplicate takes the same early-return
-	// path as the LogDB dedup.
+	// inflightSnapshotRecv lets one HandleSnapshot call run at a time for one
+	// node and snapshot index (snapshotRecvKey). LogDB is written last, so its
+	// record cannot stop a second receive of the same index that arrives
+	// during the first. Each receive writes in its own staging directory, so
+	// the two would not share a file, but the second would write the whole
+	// snapshot again and then compete to publish it. Keys are claimed with
+	// LoadOrStore at entry and deleted on every exit; the duplicate returns
+	// without writing. Receives admitted on two incarnations of a replica do
+	// not exclude each other.
 	inflightSnapshotRecv sync.Map
 
 	// recoveryRetryAttempts and recoveryRetryBackoff bound how long
@@ -107,12 +107,17 @@ const (
 	defaultRecoveryRetryBackoff  = 50 * time.Millisecond
 )
 
-// snapshotRecvKey identifies one in-flight snapshot receive by target
-// replica and snapshot index.
+// snapshotRecvKey identifies one in-flight snapshot receive by the node it
+// was admitted on and the snapshot index. The node names the incarnation: a
+// receive still writing for a node StopShard has stopped must not make the
+// guard drop the same snapshot sent to the node StartShard loaded after it.
+// The entry is deleted on every exit of the receive, so no stopped node
+// stays referenced from the map.
 type snapshotRecvKey struct {
 	shardID   uint64
 	replicaID uint64
 	index     uint64
+	node      *engine.Node
 }
 
 // snapshotCtrlDeliverer is the minimal engine surface needed to deliver
@@ -134,20 +139,18 @@ const (
 )
 
 // deliverSnapshotControl delivers a one-shot snapshot control message
-// (SnapshotStatus, or a re-delivered InstallSnapshot) to the shard inbox,
+// (a SnapshotStatus) to the shard inbox by shard ID,
 // retrying briefly when the inbox is transiently full. Unlike regular raft
-// traffic, these messages have no protocol-level retransmission: dropping a
-// status leaves the leader's remote paused in snapshot state until the
-// follower acknowledges or the snapshotTransferTicks backstop runs out, and
-// dropping an install leaves the follower's raft log behind a snapshot it
-// already persisted.
-//
-// Callers run on goroutines of their own, never on an engine worker, so the
-// bounded sleep is safe. They are the goroutines SendSnapshot starts, which
-// report a transfer's outcome or a refused request through
-// notifySnapshotStatus, and the snapshot receive path, which re-delivers an
-// InstallSnapshot. Returns false when delivery still failed after all
-// attempts (shard unloaded, or a persistently saturated inbox).
+// traffic, a status has no protocol-level retransmission: dropping it leaves
+// the leader's remote paused in snapshot state until the follower
+// acknowledges or the snapshotTransferTicks backstop runs out. An install a
+// receive injects goes through deliverWithRetry and DeliverLocalTo instead,
+// bound to the node the receive was admitted on. Callers run on
+// goroutines of their own, never on an engine worker, so the bounded sleep is
+// safe: SendSnapshot starts them, and they report a transfer's outcome or a
+// refused request through notifySnapshotStatus. Returns
+// false when delivery still failed after all attempts (shard unloaded, or a
+// persistently saturated inbox).
 func deliverSnapshotControl(eng snapshotCtrlDeliverer, shardID uint64, msg proto.Message) bool {
 	return deliverWithRetry(
 		func() bool { return eng.DeliverLocal(shardID, msg) },
@@ -170,6 +173,27 @@ func deliverWithRetry(deliver func() bool, notify func()) bool {
 		}
 		time.Sleep(snapshotCtrlDeliverBackoff)
 	}
+}
+
+// createRecvStage creates a snapshot receive's staging directory under
+// stageParent, holding node's write lease, taken without waiting, across the
+// creation of every directory. It returns the operation a failure is reported
+// under: "stage" with ErrShardNotReady when the node has stopped (or an unload
+// is waiting for its leases), so nothing is created, "mkdir" or "stage" with
+// the file-system error otherwise.
+func createRecvStage(node *engine.Node, fsys snapshotFS, stageParent string) (string, string, error) {
+	if !node.TryAcquireWriteLease() {
+		return "", "stage", ErrShardNotReady
+	}
+	defer node.ReleaseWriteLease()
+	if err := fsys.MkdirAll(stageParent, 0o750); err != nil {
+		return "", "mkdir", err
+	}
+	stageDir, err := fsys.MkdirTemp(stageParent, engine.RecvStageDirPattern)
+	if err != nil {
+		return "", "stage", err
+	}
+	return stageDir, "", nil
 }
 
 // HandleMessage delivers each message in the batch to the engine's
@@ -1050,7 +1074,7 @@ func (h *hostMessageHandler) admitSnapshotSender(shardID, replicaID, fromReplica
 	//
 	// Gate 3 is the whole reason this is not a routing-registry lookup. A
 	// snapshot REPLACES this replica's membership (raft.Peer.Handle adopts
-	// Snapshot.Membership, and deliverSnapshotControl injects it OriginLocal so
+	// Snapshot.Membership, and the receive injects its install OriginLocal so
 	// the wire-origin refusal does not apply), which makes the snapshot channel
 	// the one inbound path that can rewrite the authorization source itself.
 	// Resolving the sender from the mutable registry made that a two-step
@@ -1265,16 +1289,16 @@ func (h *hostMessageHandler) HandleSnapshot(chunks []proto.SnapshotChunk, peer t
 		}
 	}
 
-	// Serialize concurrent receives of the same snapshot. snapshotDir is
-	// deterministic per index and the LogDB dedup below only sees COMPLETED
-	// receives (LogDB is written last), so two concurrent deliveries of the
-	// same index would otherwise both O_TRUNC and interleave writes into the
-	// same snapshot.dat, and the loser's !committed cleanup would RemoveAll a
-	// directory the winner may already have recorded in LogDB. The duplicate
-	// takes the same early-return path as the dedup: drop it. The winner's
+	// Serialize concurrent receives of the same snapshot. The LogDB dedup
+	// below only sees COMPLETED receives (LogDB is written last), so a second
+	// delivery of the same index during the first would otherwise write the
+	// whole snapshot again into a stage of its own and then compete to publish
+	// it. The duplicate is dropped without writing anything. The winner's
 	// receive answers the leader; a leader that sends this snapshot again
 	// before it is acknowledged is answered from LogDB by the dedup branch.
-	recvKey := snapshotRecvKey{shardID: shardID, replicaID: replicaID, index: snapshotIndex}
+	// The key names the admitted node: receives on two incarnations stage
+	// into directories of their own, and only the live one may publish.
+	recvKey := snapshotRecvKey{shardID: shardID, replicaID: replicaID, index: snapshotIndex, node: node}
 	if _, inflight := h.inflightSnapshotRecv.LoadOrStore(recvKey, struct{}{}); inflight {
 		slog.Debug("concurrent receive of same snapshot in flight, dropping duplicate",
 			"shard", shardID,
@@ -1366,7 +1390,15 @@ func (h *hostMessageHandler) HandleSnapshot(chunks []proto.SnapshotChunk, peer t
 					Compression: uint64(existing.Compression),
 				},
 			}
-			if !deliverSnapshotControl(h.engine, shardID, installMsg) {
+			// Delivered to exactly the node this receive was admitted on, as
+			// the main path below delivers its install: by shard ID a
+			// StopShard/StartShard during this receive would hand it to the
+			// NEW incarnation — another replica, possibly — which never
+			// recorded this snapshot.
+			if !deliverWithRetry(
+				func() bool { return h.engine.DeliverLocalTo(node, installMsg) },
+				func() { h.engine.NotifyWork(shardID) },
+			) {
 				slog.Warn("failed to re-deliver InstallSnapshot for persisted snapshot",
 					"shard", shardID,
 					"replica", replicaID,
@@ -1462,21 +1494,25 @@ func (h *hostMessageHandler) HandleSnapshot(chunks []proto.SnapshotChunk, peer t
 	// This is the discipline Host.ImportSnapshot already uses; see
 	// engine.RecvStageDirPrefix for why the receive gets its own staged name
 	// rather than the import one.
+	//
+	// The directories are created under this incarnation's write lease, taken
+	// without waiting. MkdirAll creates every missing parent, so on a node that
+	// StopShard has stopped and RemoveData has already cleared it would
+	// re-create the replica's tree under a shard that no longer exists here.
+	// The lease is refused once the node stops, and an UnloadNode already
+	// waiting for leases refuses it too, so the stage either exists before the
+	// unload settles or is never made. The lease covers only the creation: the
+	// data is written into a directory this receive owns, which an unload's
+	// removal takes with it, and holding the lease across a write and fsync of
+	// the whole snapshot would make StopShard wait on the disk (a network file
+	// system's, possibly) for as long as the write runs.
 	stageParent := filepath.Dir(snapshotDir)
-	if err := fsys.MkdirAll(stageParent, 0o750); err != nil {
-		return &SnapshotReceiveError{
-			ShardID:   shardID,
-			ReplicaID: replicaID,
-			Op:        "mkdir",
-			Err:       err,
-		}
-	}
-	stageDir, err := fsys.MkdirTemp(stageParent, engine.RecvStageDirPattern)
+	stageDir, stageOp, err := createRecvStage(node, fsys, stageParent)
 	if err != nil {
 		return &SnapshotReceiveError{
 			ShardID:   shardID,
 			ReplicaID: replicaID,
-			Op:        "stage",
+			Op:        stageOp,
 			Err:       err,
 		}
 	}
@@ -1529,6 +1565,13 @@ func (h *hostMessageHandler) HandleSnapshot(chunks []proto.SnapshotChunk, peer t
 				return
 			}
 		}
+		// An unpublished stage is removed whether or not the node still
+		// runs, and without its write lease. Nothing else can be named by
+		// it: MkdirTemp created it with O_EXCL under a name of its own, so
+		// no later incarnation's stage or save shares the path, and nothing
+		// records a stage. RemoveAll only removes: on a shard whose unload
+		// already removed the replica's tree it finds nothing and creates
+		// no parent again.
 		if err := fsys.RemoveAll(ownedDir); err != nil {
 			slog.Debug("snapshot directory cleanup failed",
 				"shard", shardID,
