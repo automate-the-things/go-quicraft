@@ -21,7 +21,7 @@ snapshotting and recovery.
 | If your state… | Implement | You get |
 |---|---|---|
 | fits in memory and reads are not hot | `StateMachine` | the simplest correct option; `Update` and `Lookup` never overlap |
-| fits in memory and reads must run during writes | `ConcurrentStateMachine` | concurrent `Lookup`, and snapshots that do not pause `Update`; you do the locking |
+| fits in memory and reads must run during writes | `ConcurrentStateMachine` | concurrent `Lookup`, and snapshots that pause `Update` only until `PrepareSnapshot` returns; you do the locking |
 | lives in a disk store with its own durability | `DiskStateMachine` | no duplicated fsync, and replay handed back to you; no client sessions |
 
 Start with `StateMachine`. Moving up a tier later is a contained change.
@@ -82,11 +82,15 @@ Use the typed wrapper for your tier (`NewCreateFunc`, `NewConcurrentCreateFunc`,
 
 ## Fill in `results`
 
-`results` has the same length as `entries`, and the slice is reused between
-calls, so write every `results[i]`. What you write comes back to the proposer
-through `RequestState.Result()`.
+`results` has the same length as `entries`. Write every `results[i]`: one you
+skip reaches the proposer as a zero `Result`. What you write comes back to the
+proposer through `RequestState.Result()`. Do not keep either slice after
+`Update` returns, in any mode; both are reused.
 
-- `Data` is optional. For an entry proposed under a client session, keep it at
+- `Data` is optional. It reaches the proposer without a copy, so return a slice
+  you never modify again. Under `ZeroCopyEntryCmd` it must not point into
+  `e.Cmd`: copy it.
+- For an entry proposed under a client session, keep `Data` at
   or below 64 MiB: the session table caches the result until the client
   acknowledges it, and the snapshot reader refuses a longer one, so while such
   a result is cached every snapshot of the shard fails, until the client
@@ -104,8 +108,10 @@ there is to decode and validate the whole batch first, then apply in a pass that
 cannot fail.
 
 `Update` can be called several times for one committed batch, and the indexes it
-sees can have gaps (configuration changes and session bookkeeping entries never
-reach you). Do not use `Index` to count entries.
+sees can have gaps: configuration changes, leader no-ops, session bookkeeping
+and duplicate session entries never reach you. Nor does a proposal with an empty
+command: it succeeds with a zero `Result` and `Update` is not called. Do not use
+`Index` to count entries.
 
 ## Handle `Cmd` correctly
 
@@ -158,7 +164,8 @@ func (c *Counter) GetHash() (uint64, error) { return c.n, nil }
 var _ sm.Hasher = (*Counter)(nil) // compile-time check
 ```
 
-Then compare replicas at the same applied index:
+Then compare replicas at the same applied index, while no proposals are in
+flight:
 
 ```go
 hash, appliedIndex, ok, err := host.StateMachineHash(shardID)
@@ -172,7 +179,7 @@ Keep the compile-time assertion. A wrong signature compiles, and the capability
 is silently never called; you just get `ok == false`. The same applies to
 `BytesLookup` and `BytesLookupInto`.
 
-## Make reads allocation-free
+## Read into a pooled buffer
 
 ```go
 func (s *Store) BytesLookup(key []byte) ([]byte, error)          // sm.NALookup
@@ -198,6 +205,11 @@ If any operation is conditional (compare-and-set, put-if-absent,
 delete-if-match), you must set `EntryApplied`. The cache is filled from the
 value in the command, and a conditional write may not have taken effect. Without
 it the cache serves values that were never written.
+
+The cache tracks one key per command: the one `ExtractKV` returns. A command
+that changes any other key (a range delete, a transaction) leaves that key's
+cached value stale. Do not put this cache over a state machine that has such
+commands.
 
 ## Start from a worked example
 
@@ -225,11 +237,14 @@ payloads with `sm.ResultInvalidCommand` instead of an error.
 
 **Snapshots never happen.** `Config.SnapshotEntries` defaults to 100000, and
 zero selects that default rather than disabling. To disable automatic snapshots,
-assign `config.SnapshotsDisabled`. Without snapshots, old snapshot directories
+assign `config.SnapshotsDisabled`. If you set `Config.MaxInMemLogSize`,
+`Config.SnapshotLogBytes` or `HostConfig.MaxTotalInMemLogSize`, also set
+`Config.SnapshotLogBytes = config.NoLimit`, because those limits trigger
+snapshots by log size. Without snapshots, old snapshot directories
 are never reclaimed and the log is never compacted.
 
-**`Update` gets a huge batch.** One apply batch is capped at 64 MiB of entries,
-and each `Cmd` at `Config.MaxEntrySize` (8 MiB). Keep per-entry work cheap or
+**`Update` gets a huge batch.** One `Update` call is capped at 64 MiB of entries,
+and each `Cmd` at `proto.MaxEntrySize` (8 MiB). Keep per-entry work cheap or
 expect latency proportional to batch size.
 
 **`RecoverFromSnapshot` gets encrypted bytes.** It does not. Your state machine
@@ -239,7 +254,10 @@ always reads plaintext, with or without at-rest encryption.
 the shard is marked failed. Every proposal in the batch that was applying fails
 with the `*SMPanicError` (`errors.As` reaches the panic value and stack), and every other
 proposal pending on the shard with `ErrShardFailed`; both report
-`MaybeApplied`, because the entries are committed and a reload replays them.
+`MaybeApplied`: the entries of the failed batch are committed and a reload
+replays them; the others may or may not be committed.
+In a batch split at 64 MiB, proposals in parts already applied keep their
+results.
 Other shards keep running. `OnShardFailed` fires once. Return errors instead of
 panicking. A panic in `SaveSnapshot` is different: the shard keeps running and
 the snapshot request fails.
@@ -250,4 +268,5 @@ implement `ConcurrentStateMachine`.
 
 **Hash mismatches between replicas at the same index on a concurrent state
 machine.** `GetHash` is reading part-way through a batch. Hold the same lock
-`Update` holds for the whole hash.
+`Update` holds for the whole hash. On any tier, a proposal applied during the
+comparison gives the same symptom: compare on an idle shard.

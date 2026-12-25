@@ -65,27 +65,24 @@ const (
 	walFormatMagic = "QRWALFMT"
 
 	// walFormatVersion is the version of the WAL on-disk format as a whole
-	// (block framing plus record framing). It is compared for EXACT equality
-	// before a single segment byte is read: a directory written under any other
-	// framing misparses from its very first chunk, every chunk fails CRC, the
-	// clean prefix is empty, and — with nothing decodable above the damage —
-	// the torn-tail path would truncate the whole file to zero and delete every
-	// segment above it. A silent misparse presented as a repair is the one
-	// outcome this gate exists to make impossible.
+	// (block framing plus record framing). It is checked against the closed
+	// set in acceptsWALFormatVersion before a single segment byte is read: a
+	// directory written under any other framing misparses from its very first
+	// chunk, every chunk fails CRC, the clean prefix is empty, and — with
+	// nothing decodable above the damage — the torn-tail path would truncate
+	// the whole file to zero and delete every segment above it. A silent
+	// misparse presented as a repair is the one outcome this gate exists to
+	// make impossible.
 	//
-	// The number stays 1 for the whole pre-release period and moves for the
-	// first production public release. Layout changes are made IN PLACE at the
-	// pinned version and development data directories are wiped and re-synced
-	// rather than migrated.
+	// The number moves only when the chunk or segment framing changes. No
+	// layout is changed in place; see docs/compatibility/architecture.md.
 	//
-	// That policy needs the individual layout changes to stay detectable, and
-	// detection lives at the RECORD level rather than here. A record whose
-	// layout changes is given the next free payload-type byte and its old byte
-	// is retired and left unallocated, so a stale record is refused with
-	// ErrUnknownPayloadType rather than misparsed in silence or reported as
-	// corruption. A directory with stale records therefore passes this gate —
-	// every build records 1 — and is refused when its first stale record is
-	// replayed.
+	// A changed RECORD layout does not move it. That record is given the next
+	// free payload-type byte, and its old byte is decoded for as long as the
+	// read window covers it, then retired and left unallocated. A record with a
+	// retired byte is refused with ErrUnknownPayloadType rather than misparsed
+	// in silence or reported as corruption. A directory with such records
+	// passes this gate and is refused when the first of them is replayed.
 	//
 	// The block framing is the 15-byte chunk header
 	// [CRC32:4][Len:2][Type:1][DurSeq:4][GenStart:4].
@@ -123,10 +120,10 @@ var ErrWALFormatMalformed = errors.New("waldb: WAL format marker is malformed")
 // another version of this library, and the remedy is an upgrade procedure rather
 // than a corruption investigation.
 //
-// There is no migration and no compatibility window. go-quicraft is pre-1.0 and
-// makes no on-disk guarantee across minor versions; see docs/compatibility/architecture.md.
-// Wipe the data directory and let the node
-// re-sync from its peers, or restore from an exported snapshot.
+// A build reads the current and the previous version; see
+// docs/compatibility/architecture.md. For any other version, wipe the data
+// directory and let the node re-sync from its peers, or restore from an
+// exported snapshot.
 var ErrWALFormatUnsupportedVersion = errors.New("waldb: WAL directory was written in an on-disk format this build cannot read; wipe the data directory and re-sync this node")
 
 // ErrWALFormatMissing is returned when a WAL directory holds segments but its
@@ -199,18 +196,19 @@ func (e *WALGeometryMismatchError) Unwrap() error {
 }
 
 // readWALFormat reads the geometry marker from a WAL directory. It reports
-// present=false when no marker exists — an absent marker is not an error,
-// because directories written before the marker existed are still valid WALs.
+// present=false when no marker exists. An absent marker is not an error here:
+// establishWALFormat stamps a directory that holds no segments and refuses one
+// that does.
 //
 // A marker that is entirely zero bytes (including a zero-LENGTH one) is
 // reported as ABSENT, not malformed. That state is not a geometry we failed to
 // parse; it is the residue of a stamp that never delivered its content — an
 // O_CREAT that outlived the process, or a filesystem that made the new file's
 // size durable ahead of its data. The correct magic is non-zero, so no valid
-// marker can ever look like this, and treating it as fatal would make a WAL
-// that replays perfectly unopenable with no documented way back. Reported
-// absent, the next Open re-stamps it under the same evidence rule that governs
-// any other unmarked directory.
+// marker can ever look like this, and a new directory whose first stamp was
+// interrupted stays usable. Reported absent, it falls under the same rule as
+// any other unmarked directory: the next Open stamps it if it holds no
+// segments and refuses it if it does.
 //
 // A marker with the right length but the wrong magic, version or geometry, or
 // with a NON-ZERO prefix that is not our format, stays fatal: those bytes are
