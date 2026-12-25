@@ -43,10 +43,13 @@ import (
 //     at all.
 //   * dropping the run under the certified module version, or the one under
 //     `latest`, or naming a second certified version somewhere.
+//   * running verify-fips on an empty package list, which tests the current
+//     directory only.
 //
-// These tests are cheap and static: they read the Makefile and the workflow as
-// text. They do not run the toolchain, and they say nothing about whether the
-// gate passes -- only that what CI runs is still the gate.
+// These tests are cheap: they read the Makefile and the workflow as text, and
+// one runs verify-fips with a stub in place of the go command. They do not run
+// the toolchain, and they say nothing about whether the gate passes -- only that
+// what CI runs is still the gate.
 // ---------------------------------------------------------------------------
 
 var (
@@ -75,13 +78,16 @@ var (
 const certifiedModule = "$(FIPS_MODULE)"
 
 // init gives the go commands this package's tests start GOFIPS140=latest when
-// the package runs under a frozen module version. GOFIPS140 is a build setting:
-// this binary is already linked with the frozen module, and GODEBUG is left as
-// it is. Those commands build throwaway trees, some with a module cache in
+// the package runs under a frozen module version, so in the run under the
+// certified module those commands use latest, not the certified module. The
+// aliases certified and inprocess select a frozen version too. GOFIPS140 is a
+// build setting: this binary is already linked with the frozen module, and
+// GODEBUG is left as it is. Those commands build throwaway trees, some with a module cache in
 // t.TempDir; the go command unpacks a frozen module there read-only, and the
 // test then fails when it removes the directory.
 func init() {
-	if !strings.HasPrefix(os.Getenv("GOFIPS140"), "v") {
+	switch os.Getenv("GOFIPS140") {
+	case "", "off", "latest":
 		return
 	}
 	if err := os.Setenv("GOFIPS140", "latest"); err != nil {
@@ -139,22 +145,29 @@ func makeRecipe(t *testing.T, makefile, name string) []string {
 	return recipe
 }
 
-// fipsTestRuns returns each `go test` command of a Makefile target as one line,
-// continuations joined. Every run is judged on its own: a check over the whole
-// recipe would accept a weakened run beside a correct one.
+// fipsTestRuns returns each `go test` command of a Makefile target.
 func fipsTestRuns(t *testing.T, makefile, name string) []string {
+	t.Helper()
+	return fipsRuns(t, makefile, name, "test")
+}
+
+// fipsRuns returns each command of a Makefile target that runs the go
+// subcommand verb, as one line, continuations joined. Every run is judged on its
+// own: a check over the whole recipe would accept a weakened run beside a
+// correct one.
+func fipsRuns(t *testing.T, makefile, name, verb string) []string {
 	t.Helper()
 
 	recipe := strings.Join(makeRecipe(t, makefile, name), "\n")
 	recipe = strings.ReplaceAll(recipe, "\\\n", "")
 	var runs []string
 	for _, command := range strings.Split(recipe, "\n") {
-		if strings.Contains(command, "$(GO) test") {
+		if strings.Contains(command, "$(GO) "+verb+" ") {
 			runs = append(runs, command)
 		}
 	}
 	if len(runs) == 0 {
-		t.Fatalf("Makefile target %q runs no `$(GO) test`:\n%s", name, recipe)
+		t.Fatalf("Makefile target %q runs no `$(GO) %s`:\n%s", name, verb, recipe)
 	}
 	return runs
 }
@@ -181,6 +194,92 @@ func TestFIPSTestTargetsRunBothModules(t *testing.T) {
 			t.Errorf("%s runs under GOFIPS140 modules %v, want one run under each of %v:\n%s",
 				target, modules, want, strings.Join(runs, "\n"))
 		}
+	}
+}
+
+// TestFIPSBuildTargetCompilesBothModules pins the four builds of build-fips:
+// untagged and with -tags fips, each under the certified module version and
+// under latest, over the whole module.
+func TestFIPSBuildTargetCompilesBothModules(t *testing.T) {
+	tagsPattern := regexp.MustCompile(`\s-tags[ =](\S+)`)
+	runs := fipsRuns(t, readRepoFile(t, makefilePath), "build-fips", "build")
+
+	var got []string
+	for _, run := range runs {
+		module, tags := "(none)", "untagged"
+		if m := fipsModulePattern.FindStringSubmatch(run); m != nil {
+			module = m[1]
+		}
+		if m := tagsPattern.FindStringSubmatch(run); m != nil {
+			tags = m[1]
+		}
+		got = append(got, module+" "+tags)
+		if !strings.HasSuffix(run, " ./...") {
+			t.Errorf("build-fips does not build ./... as the last argument:\n%s", run)
+		}
+	}
+	slices.Sort(got)
+	want := []string{
+		certifiedModule + " fips", certifiedModule + " untagged",
+		"latest fips", "latest untagged",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("build-fips builds %q, want one build for each of %q:\n%s",
+			got, want, strings.Join(runs, "\n"))
+	}
+}
+
+// TestVerifyFIPSFailsWithoutPackages runs verify-fips with a stub go command and
+// checks that each run fails, and tests nothing, when the package list cannot be
+// read or is empty. make runs with -i, so the first failure does not hide the
+// second run.
+func TestVerifyFIPSFailsWithoutPackages(t *testing.T) {
+	requireTools(t, "make", "sh", "grep")
+
+	excluded := fipsExcluded(t, readRepoFile(t, makefilePath))
+	const pkg = "example.com/m/pkg"
+	for _, tc := range []struct {
+		name, list, exit string
+		wantTests        int
+	}{
+		{"packages", pkg + "\n" + excluded, "0", 2},
+		{"list fails", "", "1", 0},
+		{"list fails after a package", pkg, "1", 0},
+		{"list is empty", "", "0", 0},
+		{"only the excluded tree", excluded, "0", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			stub, log := filepath.Join(dir, "go"), filepath.Join(dir, "tests.log")
+			writeFile(t, log, "", 0o600)
+			writeFile(t, stub, `#!/bin/sh
+case "$1" in
+list) [ -z "$STUB_LIST" ] || printf '%s\n' "$STUB_LIST"; exit "$STUB_LIST_EXIT" ;;
+test) echo "$*" >>"$STUB_LOG" ;;
+esac
+`, 0o755)
+
+			_, stderr, err := imageTagExec(t, repoRoot,
+				[]string{"LC_ALL=C", "STUB_LIST=" + tc.list, "STUB_LIST_EXIT=" + tc.exit, "STUB_LOG=" + log},
+				"make", "-i", "--no-print-directory", "verify-fips", "GO="+stub)
+			if err != nil {
+				t.Fatalf("make -i verify-fips: %v\n%s", err, stderr)
+			}
+			tests := strings.Split(strings.TrimSuffix(readRepoFile(t, log), "\n"), "\n")
+			tests = slices.DeleteFunc(tests, func(line string) bool { return line == "" })
+			if len(tests) != tc.wantTests {
+				t.Errorf("verify-fips started %d go test runs, want %d:\n%s",
+					len(tests), tc.wantTests, strings.Join(tests, "\n"))
+			}
+			for _, line := range tests {
+				if !strings.HasSuffix(line, " "+pkg) || strings.Contains(line, excluded) {
+					t.Errorf("verify-fips ran go %s, want only the package %s", line, pkg)
+				}
+			}
+			if failed, want := strings.Count(stderr, "(ignored)"), 2-tc.wantTests; failed != want {
+				t.Errorf("%d runs of verify-fips failed, want %d:\n%s", failed, want, stderr)
+			}
+		})
 	}
 }
 

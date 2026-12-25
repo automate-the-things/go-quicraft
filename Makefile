@@ -72,9 +72,12 @@ GO_TAGS_FLAG   = $(if $(strip $(GO_BUILD_TAGS)),-tags=$(GO_TAGS_CSV))
 GO_TEST_PKGS  ?=
 TEST_PKGS      = $(if $(strip $(GO_TEST_PKGS)),$(strip $(GO_TEST_PKGS)),./...)
 
-# The certified Go Cryptographic Module version: NIST CMVP certificate 5581. The
-# one place a certified version is named; every FIPS target builds or tests under
-# it and, except `build`, also under `latest` (the toolchain's own module source).
+# The certified Go Cryptographic Module version: NIST CMVP certificate 5581,
+# https://csrc.nist.gov/projects/cryptographic-module-validation-program/certificate/5581
+# The Makefile names a certified version only here. Every FIPS target builds or
+# tests under it and, except `build`, also under `latest` (the toolchain's own
+# module source). The FIPS build in release.yml repeats this version, and like
+# `build` it runs under the certified version only.
 FIPS_MODULE   := v1.26.0
 
 # GOFIPS140=$(FIPS_MODULE) unpacks the frozen module into the module cache, which
@@ -1258,7 +1261,9 @@ $(COVER_DIR):
 #
 # verify-fips excludes exactly the tree verify-fips-exempt runs, so a new
 # package is inside the approved-only gate by default
-# (test/buildgates/fips_gate_test.go enforces this).
+# (test/buildgates/fips_gate_test.go enforces this). Each run stops when the
+# package list fails or is empty: `go test` without a package would test only the
+# current directory.
 # ============================================================================
 
 # The one package tree outside the approved-only gate.
@@ -1274,10 +1279,14 @@ build-fips:
 .PHONY: verify-fips
 verify-fips:
 	@echo "==> GOFIPS140=$(FIPS_MODULE), then latest: GODEBUG=fips140=only, -tags fips, excluding $(FIPS_EXCLUDED)/..."
-	$(FIPS_GOENV) GOFIPS140=$(FIPS_MODULE) GODEBUG=fips140=only $(GO) test -tags fips -timeout=900s \
-		$$($(FIPS_GOENV) $(GO) list -tags fips ./... | grep -v '^$(FIPS_EXCLUDED)')
-	GOFIPS140=latest GODEBUG=fips140=only $(GO) test -tags fips -timeout=900s \
-		$$($(GO) list -tags fips ./... | grep -v '^$(FIPS_EXCLUDED)')
+	pkgs=$$($(FIPS_GOENV) $(GO) list -tags fips ./...) && \
+		pkgs=$$(printf '%s\n' "$$pkgs" | grep -v '^$(FIPS_EXCLUDED)') && test -n "$$pkgs" || \
+		{ echo "verify-fips: go list failed or left no package to test" >&2; exit 1; }; \
+	$(FIPS_GOENV) GOFIPS140=$(FIPS_MODULE) GODEBUG=fips140=only $(GO) test -tags fips -timeout=900s $$pkgs
+	pkgs=$$($(GO) list -tags fips ./...) && \
+		pkgs=$$(printf '%s\n' "$$pkgs" | grep -v '^$(FIPS_EXCLUDED)') && test -n "$$pkgs" || \
+		{ echo "verify-fips: go list failed or left no package to test" >&2; exit 1; }; \
+	GOFIPS140=latest GODEBUG=fips140=only $(GO) test -tags fips -timeout=900s $$pkgs
 
 .PHONY: verify-fips-exempt
 verify-fips-exempt:

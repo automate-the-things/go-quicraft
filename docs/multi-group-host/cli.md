@@ -49,6 +49,10 @@ Per-package `test-*`, `bench-*` and `fuzz-*` targets are listed in the feature
 folders' `cli.md` files and by `make help`.
 
 Built on the Go Cryptographic Module v1.26.0, NIST certificate 5581, run in its approved mode.
+That sentence describes the FIPS configuration these targets build and test. This library
+ships no FIPS artifact: the build settings of the application (`GOFIPS140`, `GODEBUG`)
+decide which module is linked and in which mode it runs.
+Source: [NIST certificate 5581](https://csrc.nist.gov/projects/cryptographic-module-validation-program/certificate/5581).
 
 Do not read `build-fips` as a compliance gate. It only compiles, and
 `GOFIPS140` alone never executes a cryptographic operation. `verify-fips` is the
