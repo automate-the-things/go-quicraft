@@ -712,6 +712,114 @@ func TestAcked_GarbageCollectionMovesTheMark(t *testing.T) {
 	wantLogHold(t, db, 1, ackedReplica, logdb.LogHold{}, false)
 }
 
+// TestAcked_CollectionAfterUnflushedMarkNeverHolds collects the segment the
+// flushed mark names while the newer mark is not flushed yet, on both paths
+// that collect, and cuts the power. A killed process leaves the newer mark in
+// the page cache for the next one, which must not take it for flushed. The log
+// is healthy: nothing may be held.
+func TestAcked_CollectionAfterUnflushedMarkNeverHolds(t *testing.T) {
+	for name, collect := range map[string]func(db *DB, last uint64) error{
+		"compaction": func(db *DB, last uint64) error {
+			if err := db.RemoveEntriesTo(1, ackedReplica, last); err != nil {
+				return err
+			}
+			return db.Compact(1, ackedReplica)
+		},
+		"node removal": func(db *DB, _ uint64) error {
+			return db.RemoveNodeData(1, ackedReplica)
+		},
+	} {
+		for _, killed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/process killed=%v", name, killed), func(t *testing.T) {
+				ackedCollectAndCrash(t, killed, collect)
+			})
+		}
+	}
+}
+
+func ackedCollectAndCrash(t *testing.T, killed bool, collect func(db *DB, last uint64) error) {
+	const root = "/mnt/acked-gc"
+	dir := filepath.Join(root, "wal")
+	cfs := newCrashFS(root)
+	db, err := ackedCrashOpen(cfs, dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	saveAckedBatch(t, db, []uint64{1, 2, 17}, 1, 1)
+	shard := db.getShard(1)
+	first := shard.activeSegmentID
+	// The batch that rotates flushes the mark in the segment it closes
+	// and leaves the one in the new segment unflushed.
+	next := uint64(2)
+	for shard.activeSegmentID < first+2 {
+		saveAckedBatch(t, db, []uint64{1}, next, 1)
+		next++
+	}
+	named := shard.activeSegmentID - 1
+	shard.mu.Lock()
+	dirty := shard.acked.dirty
+	shard.mu.Unlock()
+	if !dirty {
+		t.Fatal("the mark in the new segment is already flushed; the test proves nothing")
+	}
+	if killed {
+		// The first session is abandoned as it stands, never closed.
+		if db, err = ackedCrashOpen(cfs, dir); err != nil {
+			t.Fatalf("open after the kill: %v", err)
+		}
+		shard = db.getShard(1)
+	}
+	if err := collect(db, next-2); err != nil {
+		t.Fatalf("collect: %v", err)
+	}
+	if segmentOnDisk(shard, named) {
+		t.Fatalf("segment %d was not collected", named)
+	}
+	cfs.Crash()
+
+	if db, err = ackedCrashOpen(cfs, dir); err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer closeLogHoldDB(t, db)
+	if err := wantNoHolds(t, db); err != nil {
+		t.Fatalf("false hold: %v", err)
+	}
+}
+
+// TestAcked_UnflushedMarksKeepTheFlushedSlot: until a mark is flushed, later
+// ones overwrite its slot and never the flushed one, so a power loss that
+// tears every unflushed write still leaves the flushed mark.
+func TestAcked_UnflushedMarksKeepTheFlushedSlot(t *testing.T) {
+	dir := t.TempDir()
+	db := openAckedDB(t, dir)
+	defer closeLogHoldDB(t, db)
+	saveAckedBatch(t, db, []uint64{1}, 1, 2)
+	shard := db.getShard(1)
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+	if err := shard.syncAcked(); err != nil {
+		t.Fatalf("syncAcked: %v", err)
+	}
+	flushed := shard.acked.file
+	path := filepath.Join(shard.dir, ackedFilename)
+	for i := uint32(1); i <= 3; i++ {
+		if err := shard.storeAckedMark(ackedMark{seg: flushed.mark.seg, off: flushed.mark.off + i}, false); err != nil {
+			t.Fatalf("storeAckedMark: %v", err)
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := parseAckedFile(raw); got != shard.acked.file || got.slot == flushed.slot {
+			t.Fatalf("write %d: file reads %+v, want %+v in the other slot than %+v", i, got, shard.acked.file, flushed)
+		}
+		counter, m, ok := decodeAckedSlot(raw[flushed.slot*ackedSlotSize:])
+		if !ok || m != flushed.mark || counter != flushed.counter {
+			t.Fatalf("write %d overwrote the flushed mark %+v: %+v counter %d valid %v", i, flushed, m, counter, ok)
+		}
+	}
+}
+
 // syncFailFS fails every fsync of a segment while armed.
 type syncFailFS struct {
 	FS
