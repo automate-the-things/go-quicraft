@@ -20,6 +20,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
+	"path/filepath"
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -28,6 +31,7 @@ import (
 	quicraft "github.com/jeremyhahn/go-quicraft/pkg"
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
 	"github.com/jeremyhahn/go-quicraft/pkg/seal"
+	"github.com/jeremyhahn/go-quicraft/test/membership"
 	"github.com/jeremyhahn/go-quicraft/test/proposer"
 )
 
@@ -455,4 +459,180 @@ func TestE2E_PausedShard_SharedWorkerUnaffected(t *testing.T) {
 	proposeAndWait(t, cluster.testCluster, trackers1, 1, "after-resume", "ok")
 	waitForReplication(t, cluster.testCluster, trackers1, 1, "after-resume", "ok", defaultTimeout)
 	assertNoEngineFailure(t, "shared worker")
+}
+
+// pausedStores is what a replica keeps on its log and snapshot stores, and
+// the membership it holds.
+type pausedStores struct {
+	log        quicraft.LogRange
+	membership *quicraft.Membership
+	snapshots  map[string]string // path under the snapshot directory -> size and write time
+}
+
+// readPausedStores reads the three. snapshotRoot is the replica's own snapshot
+// directory; an entry removed while it is listed is left out.
+func readPausedStores(t *testing.T, host *quicraft.Host, shardID uint64, snapshotRoot string) pausedStores {
+	t.Helper()
+	var got pausedStores
+	var err error
+	if got.log, err = host.LogRange(shardID); err != nil {
+		t.Fatalf("LogRange(%d): %v", shardID, err)
+	}
+	if got.membership, err = host.ShardMembership(shardID); err != nil {
+		t.Fatalf("ShardMembership(%d): %v", shardID, err)
+	}
+	got.snapshots = make(map[string]string)
+	err = filepath.WalkDir(snapshotRoot, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr == nil {
+			var info fs.FileInfo
+			if info, walkErr = d.Info(); walkErr == nil {
+				got.snapshots[path] = fmt.Sprintf("%s %d %s", info.Mode(), info.Size(),
+					info.ModTime().Format(time.RFC3339Nano))
+			}
+		}
+		if errors.Is(walkErr, fs.ErrNotExist) && path != snapshotRoot {
+			return nil
+		}
+		return walkErr
+	})
+	if err != nil {
+		t.Fatalf("listing %s: %v", snapshotRoot, err)
+	}
+	return got
+}
+
+// A follower that holds a snapshot is paused while the rest of the shard
+// commits, changes the membership, takes snapshots and compacts past it, so
+// the leader owes it entries, a config change and a snapshot. None of them
+// reaches its log, its membership or its snapshot directory until the resume.
+func TestE2E_PausedReplica_StoresUnchanged(t *testing.T) {
+	cluster := newTestCluster(t, 3)
+	defer cluster.close()
+
+	trackers := cluster.startShardWithConfig(1, func(shardID, replicaID uint64) config.Config {
+		return testShardConfigWithSnapshot(shardID, replicaID, 20, 5)
+	})
+	cluster.waitForClusterLeader(1, leaderElectionTimeout)
+	proposeAndWait(t, cluster, trackers, 1, "warmup", "ok")
+	waitForReplication(t, cluster, trackers, 1, "warmup", "ok", defaultTimeout)
+
+	target := cluster.findFollower(1)
+	if target < 0 {
+		t.Fatal("no follower to pause")
+	}
+	host := cluster.hosts[target]
+	// Every replica takes one, so each has a snapshot directory to list. It
+	// is the parent of the snapshot's own: <root>/snapshot-<index>/snapshot.dat.
+	roots := make([]string, len(cluster.hosts))
+	for i, h := range cluster.hosts {
+		runbookSyncRequestSnapshot(t, h, 1)
+		artifacts := waitForSnapshotArtifact(t, fmt.Sprintf("node[%d]", i), cluster.nodeHostDir(i), membershipTimeout)
+		roots[i] = filepath.Dir(filepath.Dir(artifacts[0]))
+	}
+
+	pctx, pcancel := context.WithTimeout(context.Background(), defaultTimeout)
+	defer pcancel()
+	if err := host.PauseShard(pctx, 1); err != nil {
+		t.Fatalf("PauseShard node[%d]: %v", target, err)
+	}
+	atPause := make([]pausedStores, len(cluster.hosts))
+	for i, h := range cluster.hosts {
+		atPause[i] = readPausedStores(t, h, 1, roots[i])
+	}
+
+	// A membership change the paused replica must not learn of.
+	const witnessCap = 1
+	err := membership.Drive("raise the witness cap", membershipTimeout,
+		func(ctx context.Context) error {
+			h := cluster.leaderHost(1)
+			if h == nil {
+				return quicraft.ErrNotLeader
+			}
+			return h.SyncRequestUpdateWitnessPolicy(ctx, 1, config.WitnessConfig{MaxWitnesses: witnessCap}, 0) //quicraft:direct-config-change the single attempt Drive repeats
+		},
+		func(ctx context.Context) (*quicraft.Membership, error) {
+			h := cluster.leaderHost(1)
+			if h == nil {
+				return nil, quicraft.ErrNotLeader
+			}
+			return h.SyncGetShardMembership(ctx, 1)
+		},
+		func(m *quicraft.Membership) (bool, error) { return m.MaxWitnesses == witnessCap, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The control: the same three readings move on each healthy replica, and
+	// its log starts past the paused one's next index. The shard commits for
+	// the whole hold, and for as long after it as that takes.
+	behind := func() string {
+		for i, h := range cluster.hosts {
+			if i == target {
+				continue
+			}
+			now := readPausedStores(t, h, 1, roots[i])
+			switch {
+			case now.log.FirstIndex <= atPause[target].log.LastIndex+1:
+				return fmt.Sprintf("node[%d] log %+v does not start past the paused replica's %+v",
+					i, now.log, atPause[target].log)
+			case reflect.DeepEqual(now.membership, atPause[i].membership):
+				return fmt.Sprintf("node[%d] membership did not change", i)
+			case reflect.DeepEqual(now.snapshots, atPause[i].snapshots):
+				return fmt.Sprintf("node[%d] snapshot directory did not change", i)
+			}
+		}
+		return ""
+	}
+	held := time.Now()
+	var lastKey string
+	for i := 0; ; i++ {
+		if time.Since(held) >= pauseHold {
+			why := behind()
+			if why == "" {
+				break
+			}
+			if time.Since(held) >= pauseHold+membershipTimeout {
+				t.Fatalf("the healthy replicas did not move on while node[%d] was paused: %s", target, why)
+			}
+		}
+		lastKey = fmt.Sprintf("held-%05d", i)
+		if _, err := proposer.Try(cluster.leaderHost, 1, encodeKVPut(lastKey, "v"), defaultTimeout); err != nil {
+			t.Fatalf("propose %s while node[%d] is paused: %v", lastKey, target, err)
+		}
+	}
+
+	if info, err := host.ShardInfo(1); err != nil || !info.Paused {
+		t.Fatalf("ShardInfo at the end of the hold = %+v, %v; want Paused", info, err)
+	}
+	atEnd := readPausedStores(t, host, 1, roots[target])
+	if atEnd.log != atPause[target].log {
+		t.Errorf("the paused replica's log moved from %+v to %+v", atPause[target].log, atEnd.log)
+	}
+	if !reflect.DeepEqual(atEnd.membership, atPause[target].membership) {
+		t.Errorf("the paused replica's membership changed:\n got %+v\nwant %+v",
+			atEnd.membership, atPause[target].membership)
+	}
+	if !reflect.DeepEqual(atEnd.snapshots, atPause[target].snapshots) {
+		t.Errorf("the paused replica's snapshot directory changed:\n got %v\nwant %v",
+			atEnd.snapshots, atPause[target].snapshots)
+	}
+	if t.Failed() {
+		return
+	}
+
+	rctx, rcancel := context.WithTimeout(context.Background(), defaultTimeout)
+	defer rcancel()
+	if err := host.ResumeShard(rctx, 1); err != nil {
+		t.Fatalf("ResumeShard node[%d]: %v", target, err)
+	}
+	waitForReplication(t, cluster, trackers, 1, lastKey, "v", defaultTimeout)
+	// The same readings on the target itself move once it is resumed.
+	waitForCondition(t, defaultTimeout, "the resumed replica's log, membership and snapshot directory move on",
+		func() bool {
+			now := readPausedStores(t, host, 1, roots[target])
+			return now.log.LastIndex > atPause[target].log.LastIndex &&
+				now.membership.MaxWitnesses == witnessCap &&
+				!reflect.DeepEqual(now.snapshots, atPause[target].snapshots)
+		})
+	assertNoEngineFailure(t, "after the resume")
 }
