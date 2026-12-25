@@ -26,7 +26,7 @@ key custody and access control through its own SDK and CLI.
 
 | Target | Runs |
 |---|---|
-| `make build` | `go build ./...`, then the same again as a FIPS build (`GOFIPS140=v1.0.0`). Leaves no artifact |
+| `make build` | `go build ./...`, then the same again as a FIPS build (`GOFIPS140=v1.26.0`). Leaves no artifact |
 | `make test` | the unit suite (`go test -race -count=1 -v ./...`, no build tags) |
 | `make lint` | the gofmt check, `go vet`, then golangci-lint over every module |
 | `make ci` | `fmt no-mutants check-tool-versions vet lint lint-gates security build test` |
@@ -38,15 +38,23 @@ key custody and access control through its own SDK and CLI.
 | `make ci-errfs` | I/O fault injection |
 | `make ci-netfault` | partitions, delays, drops |
 | `make fuzz-all` | every fuzz target |
-| `make build-fips` | a compile check only. No artifact, and no cryptographic operation runs |
-| `make verify-fips` | approved-only enforcement (`GODEBUG=fips140=only`) over everything except `pkg/internal/transport/revocation/...`. The QUIC transport is inside this gate |
-| `make verify-fips-exempt` | that one excluded tree at `GODEBUG=fips140=on`; see the [exemption record](../quic-transport/architecture.md#fips-140-3-exemption-record) |
+| `make build-fips` | a compile check only, under `GOFIPS140=v1.26.0` and `latest`. No artifact, and no cryptographic operation runs |
+| `make verify-fips` | approved-only enforcement (`GODEBUG=fips140=only`) over everything except `pkg/internal/transport/revocation/...`. The QUIC transport is inside this gate. Runs once under `GOFIPS140=v1.26.0` and once under `latest` |
+| `make verify-fips-exempt` | that one excluded tree at `GODEBUG=fips140=on`, in the same two runs; see the [exemption record](../quic-transport/architecture.md#fips-140-3-exemption-record) |
 | `make bench-compare` | benchmark regression of the working tree against the git ref `BASELINE` (default `origin/main`) |
 | `make security` | `gosec vuln modverify trivy` |
 | `make deps-check` | every module's dependencies against their current releases and known vulnerabilities |
 
 Per-package `test-*`, `bench-*` and `fuzz-*` targets are listed in the feature
 folders' `cli.md` files and by `make help`.
+
+Built on the Go Cryptographic Module v1.26.0, NIST certificate 5581, run in its approved mode.
+That sentence describes the FIPS configuration these targets build and test. This library
+ships no FIPS artifact: the build settings of the application (`GOFIPS140`, `GODEBUG`)
+decide which module is linked and in which mode it runs.
+Sources: [NIST certificate 5581](https://csrc.nist.gov/projects/cryptographic-module-validation-program/certificate/5581)
+and the [Go FIPS 140-3 page](https://go.dev/doc/security/fips140), which names it as the
+certificate of module v1.26.0.
 
 Do not read `build-fips` as a compliance gate. It only compiles, and
 `GOFIPS140` alone never executes a cryptographic operation. `verify-fips` is the

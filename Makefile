@@ -72,8 +72,18 @@ GO_TAGS_FLAG   = $(if $(strip $(GO_BUILD_TAGS)),-tags=$(GO_TAGS_CSV))
 GO_TEST_PKGS  ?=
 TEST_PKGS      = $(if $(strip $(GO_TEST_PKGS)),$(strip $(GO_TEST_PKGS)),./...)
 
-# GOFIPS140=v1.0.0 unpacks the frozen FIPS module into the module cache, which
-# the toolchain image bakes read-only with GOPROXY=off (devcontainer.md §4).
+# The certified Go Cryptographic Module version: NIST CMVP certificate 5581,
+# https://csrc.nist.gov/projects/cryptographic-module-validation-program/certificate/5581
+# The Makefile names a certified version only here. Every FIPS target builds or
+# tests under it and, except `build`, also under `latest` (the toolchain's own
+# module source). The FIPS build in release.yml repeats this version, and like
+# `build` it runs under the certified version only. Go 1.26.12, 1.27.5 and 1.28
+# ship it; test/buildgates/fips_gate_test.go holds every Go pin to one that does.
+FIPS_MODULE   := v1.26.0
+
+# GOFIPS140=$(FIPS_MODULE) unpacks the frozen module from GOROOT/lib/fips140
+# (no download) into the module cache, which the toolchain image bakes read-only
+# with GOPROXY=off (devcontainer.md §4).
 # Where the cache exists and is not writable, FIPS_GOENV serves it as a file
 # proxy into a writable one outside the module (./... would walk it), so the
 # snapshot builds offline; elsewhere it is empty and the go tool uses the cache
@@ -223,7 +233,7 @@ all: build test lint
 build:
 	$(GO) build $(GO_TAGS_FLAG) ./...
 	@# The FIPS variant, so CI's build stage compiles both (ci-template v1.21).
-	$(FIPS_GOENV) GOFIPS140=v1.0.0 CGO_ENABLED=0 $(GO) build $(GO_TAGS_FLAG) ./...
+	$(FIPS_GOENV) GOFIPS140=$(FIPS_MODULE) CGO_ENABLED=0 $(GO) build $(GO_TAGS_FLAG) ./...
 
 .PHONY: clean
 clean:
@@ -1235,6 +1245,9 @@ $(COVER_DIR):
 # FIPS
 #
 #
+# Every target below runs twice, under the certified module version
+# (FIPS_MODULE) and under `latest`; a failure of either run fails the target.
+#
 # build-fips compiles the tree under the Go Cryptographic Module with and
 # without the `fips` tag. It runs no crypto and makes no compliance claim.
 #
@@ -1251,7 +1264,9 @@ $(COVER_DIR):
 #
 # verify-fips excludes exactly the tree verify-fips-exempt runs, so a new
 # package is inside the approved-only gate by default
-# (test/buildgates/fips_gate_test.go enforces this).
+# (test/buildgates/fips_gate_test.go enforces this). Each run stops when the
+# package list fails or is empty: `go test` without a package would test only the
+# current directory.
 # ============================================================================
 
 # The one package tree outside the approved-only gate.
@@ -1259,18 +1274,28 @@ FIPS_EXCLUDED := github.com/jeremyhahn/go-quicraft/pkg/internal/transport/revoca
 
 .PHONY: build-fips
 build-fips:
-	$(FIPS_GOENV) GOFIPS140=v1.0.0 CGO_ENABLED=0 $(GO) build -ldflags="$(LDFLAGS)" ./...
-	$(FIPS_GOENV) GOFIPS140=v1.0.0 CGO_ENABLED=0 $(GO) build -tags fips -ldflags="$(LDFLAGS)" ./...
+	$(FIPS_GOENV) GOFIPS140=$(FIPS_MODULE) CGO_ENABLED=0 $(GO) build -ldflags="$(LDFLAGS)" ./...
+	$(FIPS_GOENV) GOFIPS140=$(FIPS_MODULE) CGO_ENABLED=0 $(GO) build -tags fips -ldflags="$(LDFLAGS)" ./...
+	GOFIPS140=latest CGO_ENABLED=0 $(GO) build -ldflags="$(LDFLAGS)" ./...
+	GOFIPS140=latest CGO_ENABLED=0 $(GO) build -tags fips -ldflags="$(LDFLAGS)" ./...
 
 .PHONY: verify-fips
 verify-fips:
-	@echo "==> GODEBUG=fips140=only, -tags fips, excluding $(FIPS_EXCLUDED)/..."
-	GOFIPS140=latest GODEBUG=fips140=only $(GO) test -tags fips -timeout=900s \
-		$$($(GO) list -tags fips ./... | grep -v '^$(FIPS_EXCLUDED)')
+	@echo "==> GOFIPS140=$(FIPS_MODULE), then latest: GODEBUG=fips140=only, -tags fips, excluding $(FIPS_EXCLUDED)/..."
+	pkgs=$$($(FIPS_GOENV) $(GO) list -tags fips ./...) && \
+		pkgs=$$(printf '%s\n' "$$pkgs" | grep -v '^$(FIPS_EXCLUDED)') && test -n "$$pkgs" || \
+		{ echo "verify-fips: go list failed or left no package to test" >&2; exit 1; }; \
+	$(FIPS_GOENV) GOFIPS140=$(FIPS_MODULE) GODEBUG=fips140=only $(GO) test -tags fips -timeout=900s $$pkgs
+	pkgs=$$($(GO) list -tags fips ./...) && \
+		pkgs=$$(printf '%s\n' "$$pkgs" | grep -v '^$(FIPS_EXCLUDED)') && test -n "$$pkgs" || \
+		{ echo "verify-fips: go list failed or left no package to test" >&2; exit 1; }; \
+	GOFIPS140=latest GODEBUG=fips140=only $(GO) test -tags fips -timeout=900s $$pkgs
 
 .PHONY: verify-fips-exempt
 verify-fips-exempt:
-	@echo "==> GODEBUG=fips140=on, -tags fips, $(FIPS_EXCLUDED) (exempt from only; see above)"
+	@echo "==> GOFIPS140=$(FIPS_MODULE), then latest: GODEBUG=fips140=on, -tags fips, $(FIPS_EXCLUDED) (exempt from only; see above)"
+	$(FIPS_GOENV) GOFIPS140=$(FIPS_MODULE) GODEBUG=fips140=on $(GO) test -tags fips -timeout=900s \
+		$(FIPS_EXCLUDED)/...
 	GOFIPS140=latest GODEBUG=fips140=on $(GO) test -tags fips -timeout=900s \
 		$(FIPS_EXCLUDED)/...
 
@@ -2316,11 +2341,12 @@ help:
 	@echo "  ci-cross               Build and vet every module for each of CROSS_PLATFORMS"
 	@echo ""
 	@echo "FIPS:"
-	@echo "  build-fips             Compile check: GOFIPS140=v1.0.0, untagged and -tags fips"
-	@echo "  verify-fips            Compliance check: run -tags fips under GODEBUG=fips140=only"
+	@echo "  build-fips             Compile check: GOFIPS140=$(FIPS_MODULE) and latest, untagged and -tags fips"
+	@echo "  verify-fips            Approved-only check: -tags fips under GODEBUG=fips140=only,"
+	@echo "                         once per module version (GOFIPS140=$(FIPS_MODULE) and latest)"
 	@echo "                         (covers the QUIC transport; excludes only"
 	@echo "                         pkg/internal/transport/revocation -- see the Makefile)"
-	@echo "  verify-fips-exempt     That excluded tree, -tags fips under GODEBUG=fips140=on"
+	@echo "  verify-fips-exempt     That excluded tree, same two runs under GODEBUG=fips140=on"
 	@echo "                         (OCSP CertID SHA-1; the exemption is documented)"
 	@echo ""
 	@echo "Linting:"
