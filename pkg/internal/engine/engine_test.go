@@ -1285,13 +1285,16 @@ func TestEngine_CommitWorkerPanic_ClearsOnlyBatchCommitPending(t *testing.T) {
 // TestEngine_RunCommitWorkerOnce_PanicDrainsAndClearsBatch verifies the
 // commit-worker panic recovery contract:
 //
-//   - commitC is drained BEFORE commitPending is cleared. The step worker is
-//     still running; once commitPending is false it reuses the very
-//     *commitItem still queued in commitC, so clearing first could enqueue
-//     the same pointer twice (double Peer.Commit, double apply, double
+//   - after the recovery commitC is empty and commitPending is false on every
+//     node of the worker. The test looks only at that end state, so it does
+//     not prove the order of the two steps. The recovery drains first because
+//     the step worker is still running: once commitPending is false it reuses
+//     the very *commitItem still queued in commitC, so clearing first could
+//     enqueue the same pointer twice (double Peer.Commit, double apply, double
 //     release of the same pooled entry slice).
 //   - the batch buffers are cleared, so the restarted worker cannot send this
 //     batch's ordered messages after an unrelated later batch's fsync.
+//   - no node of the worker is failed, and the panic is logged.
 func TestEngine_RunCommitWorkerOnce_PanicDrainsAndClearsBatch(t *testing.T) {
 	logBuf, restore := captureLogOutput(t)
 	defer restore()

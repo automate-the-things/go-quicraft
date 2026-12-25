@@ -254,7 +254,8 @@ func lockedBytes(n int) int {
 // they allocate any of it: SplitProtected against the page-rounded footprint its
 // parameters imply, and UnmarshalShareSet against the page-rounded sum of the
 // share values, measured before any of them is copied into locked memory. The
-// measuring makes a temporary heap copy of each value and wipes it.
+// measuring works on ordinary heap: UnmarshalShareSet states which copies of the
+// share material it makes there and which of them it wipes.
 //
 // It is a POLICY bound, unlike maxProtectedValueBytes and maxShares which are
 // properties of the scheme, and it exists because the per-value bounds are
@@ -1354,9 +1355,23 @@ func elementLockedBytes(elem json.RawMessage) int {
 //     page and puts this bound out of step with SplitProtected's, so a set the
 //     library produced could not be read back.
 //
-// Neither reads a value, and the second is measured on the raw elements the
-// standard decoder has already copied, so bounding costs no additional copy of
-// share material.
+// Neither check interprets a value, but the decode and the second check do copy
+// it. Beside the locked memory, the share material passes through these copies on
+// the ordinary heap:
+//
+//   - one copy of every element, made by the first decode. All of them are
+//     wiped when the call returns, on success and on error.
+//   - one copy of an element's value, made while the element is priced and wiped
+//     before the next one is priced. Pricing stops at the element that passes
+//     the budget.
+//   - one copy of an element's value, made while the share is built. It is wiped
+//     as it moves into locked memory, or when the share is refused.
+//
+// Two copies are left to the garbage collector without a wipe. When an element
+// is refused because another of its fields has the wrong JSON type, the value
+// copy made while building that share is not wiped. When an element repeats its
+// "value" key, only the buffer that holds the last value is wiped: an earlier
+// value that was copied to a smaller buffer stays.
 //
 // Every returned share must be Destroyed. On any error nothing is returned and
 // every share already built is destroyed, so a rejected set leaks no locked
