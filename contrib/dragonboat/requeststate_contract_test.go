@@ -57,7 +57,9 @@ func TestWrapRequestState_FailureBeforeCommit(t *testing.T) {
 		if r.Committed() || !r.Timeout() {
 			t.Errorf("first result: Committed() = %v, Timeout() = %v, want only the timeout", r.Committed(), r.Timeout())
 		}
-	case <-ctx.Done():
+	// The host fails expired requests in a sweep every 10 seconds, so the
+	// result can come that long after the proposal's deadline.
+	case <-time.After(3 * concurrentTestTimeout):
 		t.Fatal("ResultC delivered nothing for a proposal whose context ended")
 	}
 
