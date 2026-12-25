@@ -331,23 +331,60 @@ func TestFollower_RefusalRightAfterReleaseLimitsAtOnce(t *testing.T) {
 	}
 }
 
-// TestQuiesce_FullFollowerKeepsLeaderRefusing pins that a quiesced shard
-// with one full follower keeps refusing: the follower keeps reporting while
-// quiesced and above its limit, the leader records the reports without
-// leaving quiesce, and the leader admits again once the follower compacted.
-func TestQuiesce_FullFollowerKeepsLeaderRefusing(t *testing.T) {
+// newFullFollowerPair returns a leader (replica 1) and a follower of it
+// (replica 2) that share a shard limit, the follower's stored log full.
+// stored sets the bytes the follower's store holds.
+func newFullFollowerPair(t *testing.T) (leaderR, f *raft, stored *atomic.Uint64) {
+	t.Helper()
 	const limit = 1000
-	leaderR := newTestRaftRateLimited(1, limit)
+	leaderR = newTestRaftRateLimited(1, limit)
 	electLeader(leaderR)
 	leaderR.drainMessages()
 	// Nothing answers the liveness probes here; the quorum check is not
-	// what this test is about.
+	// what these tests are about.
 	leaderR.checkQuorum = false
-	f := newTestRaftRateLimited(2, limit)
+	f = newTestRaftRateLimited(2, limit)
 	f.becomeFollower(leaderR.term, 1)
-	var stored atomic.Uint64
+	stored = new(atomic.Uint64)
 	stored.Store(1 << 20)
 	f.rl.SetStoredSource(stored.Load)
+	return leaderR, f, stored
+}
+
+// carryReports ticks the leader and then the follower, ticks times, the
+// follower with tickFollower, and steps the follower's rate limit reports
+// into the leader. It returns how many reports it carried.
+func carryReports(t *testing.T, leaderR, f *raft, ticks int, tickFollower func(*raft)) int {
+	t.Helper()
+	carried := 0
+	for range ticks {
+		leaderR.tickFunc(leaderR)
+		tickFollower(f)
+		for _, m := range f.drainMessages() {
+			if m.Type != proto.RateLimit {
+				continue
+			}
+			m.From, m.Term = 2, leaderR.term
+			if err := leaderR.step(m); err != nil {
+				t.Fatalf("step report = %v", err)
+			}
+			carried++
+		}
+		leaderR.drainMessages()
+		if leaderR.state != leader {
+			t.Fatal("the leader stepped down")
+		}
+	}
+	return carried
+}
+
+// TestQuiesce_FullFollowerKeepsLeaderRefusing pins that a quiesced shard
+// with one full follower keeps refusing: the follower keeps reporting while
+// quiesced and above its limit, the leader records the reports without
+// leaving quiesce, and the follower's one report after it compacted makes
+// the leader admit again before the last full report expires.
+func TestQuiesce_FullFollowerKeepsLeaderRefusing(t *testing.T) {
+	leaderR, f, stored := newFullFollowerPair(t)
 
 	// The follower's first report, before the shard quiesced.
 	if err := leaderR.step(proto.Message{Type: proto.RateLimit, From: 2, To: 1, Term: leaderR.term, Hint: f.rl.HeldBytes()}); err != nil {
@@ -355,31 +392,7 @@ func TestQuiesce_FullFollowerKeepsLeaderRefusing(t *testing.T) {
 	}
 	leaderR.quiesce.active = true
 	f.quiesce.active = true
-	// run ticks both replicas and carries the follower's reports to the
-	// leader; it returns how many reports it carried.
-	run := func(ticks int) int {
-		carried := 0
-		for i := 0; i < ticks; i++ {
-			leaderR.tickFunc(leaderR)
-			f.tickFunc(f)
-			for _, m := range f.drainMessages() {
-				if m.Type != proto.RateLimit {
-					continue
-				}
-				m.From, m.Term = 2, leaderR.term
-				if err := leaderR.step(m); err != nil {
-					t.Fatalf("step report = %v", err)
-				}
-				carried++
-			}
-			leaderR.drainMessages()
-			if leaderR.state != leader {
-				t.Fatal("the leader stepped down")
-			}
-		}
-		return carried
-	}
-	if n := run(6 * leaderR.electionTimeout); n < 5 {
+	if n := carryReports(t, leaderR, f, 6*leaderR.electionTimeout, f.tickFunc); n < 5 {
 		t.Fatalf("a quiesced full follower sent %d reports in six intervals, want one per interval", n)
 	}
 	if !leaderR.quiesce.active {
@@ -390,11 +403,48 @@ func TestQuiesce_FullFollowerKeepsLeaderRefusing(t *testing.T) {
 	}
 
 	stored.Store(10) // the follower compacted
-	run(3 * leaderR.electionTimeout)
-	if leaderR.rl.IsLimited() {
-		t.Fatal("the leader still refuses after the follower compacted")
+	// One interval, and the leader's next tick. A full report lives two
+	// intervals, so only the report below the limit can end the refusals.
+	if n := carryReports(t, leaderR, f, leaderR.electionTimeout+1, f.tickFunc); n != 1 {
+		t.Fatalf("a quiesced follower that compacted sent %d reports, want one", n)
 	}
-	if n := run(3 * leaderR.electionTimeout); n != 0 {
+	if leaderR.rl.IsLimited() {
+		t.Fatal("the leader still refuses after the follower reported its room")
+	}
+	if n := carryReports(t, leaderR, f, 3*leaderR.electionTimeout, f.tickFunc); n != 0 {
 		t.Fatalf("a quiesced follower below its limit sent %d reports, want none", n)
+	}
+}
+
+// TestQuiesce_CompactionBeforeFirstQuiescedReport pins that a follower whose
+// last report before the shard quiesced named a full log still reports its
+// room when it compacts before its first quiesced report is due.
+func TestQuiesce_CompactionBeforeFirstQuiescedReport(t *testing.T) {
+	leaderR, f, stored := newFullFollowerPair(t)
+
+	// Three intervals, so the last report is fresh when the shard quiesces.
+	// The first one limits the leader on its next tick; the ticks after that
+	// outlast the debounce, which would hide a missing report.
+	reports := carryReports(t, leaderR, f, f.electionTimeout+1, (*raft).tickRateLimit)
+	if !leaderR.rl.IsLimited() {
+		t.Fatal("the leader admits proposals after a follower reported a full log")
+	}
+	rest := 2*f.electionTimeout - 1
+	if rest <= int(server.ChangeTickThreshold) {
+		t.Fatalf("fixture: the leader is limited for %d ticks, want more than the debounce of %d", rest, server.ChangeTickThreshold)
+	}
+	reports += carryReports(t, leaderR, f, rest, (*raft).tickRateLimit)
+	if reports != 3 {
+		t.Fatalf("a full follower sent %d reports in three intervals, want 3", reports)
+	}
+
+	leaderR.quiesce.active = true
+	f.quiesce.active = true
+	stored.Store(10) // the follower compacted
+	if n := carryReports(t, leaderR, f, f.electionTimeout+1, f.tickFunc); n != 1 {
+		t.Errorf("the follower sent %d reports after it compacted, want one", n)
+	}
+	if leaderR.rl.IsLimited() {
+		t.Error("the leader still refuses after the follower compacted")
 	}
 }
