@@ -15,10 +15,8 @@
 package waldb
 
 import (
-	"cmp"
 	"encoding/binary"
 	"errors"
-	"hash/crc32"
 	"io"
 	"io/fs"
 	"log/slog"
@@ -60,9 +58,9 @@ const (
 	retiredFilename     = "RETIRED"
 	retiredTempFilename = "RETIRED.tmp"
 	retiredMagic        = "QRRETIRE"
-	retiredHeaderSize   = 8 + 8
+	retiredHeaderSize   = nodeFileHeaderSize
 	retiredEntrySize    = 8 + 8
-	retiredTrailerSize  = 4
+	retiredTrailerSize  = nodeFileTrailerSize
 )
 
 // ErrRetiredRegistryMalformed is returned by Open when the retired-replica
@@ -117,23 +115,15 @@ func loadRetiredRegistry(filesystem FS, dir string) (*retiredRegistry, error) {
 
 // parseRetiredRegistry decodes a registry file's bytes.
 func parseRetiredRegistry(buf []byte) ([]nodeKey, error) {
-	if len(buf) < retiredHeaderSize+retiredTrailerSize || string(buf[:8]) != retiredMagic {
+	entries, ok := nodeFileEntries(buf, retiredMagic, retiredEntrySize)
+	if !ok {
 		return nil, ErrRetiredRegistryMalformed
 	}
-	count := binary.LittleEndian.Uint64(buf[8:16])
-	body := uint64(len(buf) - retiredHeaderSize - retiredTrailerSize)
-	if body%retiredEntrySize != 0 || body/retiredEntrySize != count {
-		return nil, ErrRetiredRegistryMalformed
-	}
-	end := len(buf) - retiredTrailerSize
-	if crc32.Checksum(buf[:end], crc32Table) != binary.LittleEndian.Uint32(buf[end:]) {
-		return nil, ErrRetiredRegistryMalformed
-	}
-	keys := make([]nodeKey, 0, count)
-	for off := retiredHeaderSize; off < end; off += retiredEntrySize {
+	keys := make([]nodeKey, 0, len(entries)/retiredEntrySize)
+	for ; len(entries) > 0; entries = entries[retiredEntrySize:] {
 		keys = append(keys, nodeKey{
-			ShardID:   binary.LittleEndian.Uint64(buf[off:]),
-			ReplicaID: binary.LittleEndian.Uint64(buf[off+8:]),
+			ShardID:   binary.LittleEndian.Uint64(entries),
+			ReplicaID: binary.LittleEndian.Uint64(entries[8:]),
 		})
 	}
 	return keys, nil
@@ -141,23 +131,13 @@ func parseRetiredRegistry(buf []byte) ([]nodeKey, error) {
 
 // marshalRetiredRegistry encodes keys, sorted, as a registry file.
 func marshalRetiredRegistry(keys []nodeKey) []byte {
-	slices.SortFunc(keys, func(a, b nodeKey) int {
-		if c := cmp.Compare(a.ShardID, b.ShardID); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.ReplicaID, b.ReplicaID)
-	})
-	buf := make([]byte, retiredHeaderSize+len(keys)*retiredEntrySize+retiredTrailerSize)
-	copy(buf[:8], retiredMagic)
-	binary.LittleEndian.PutUint64(buf[8:16], uint64(len(keys)))
-	off := retiredHeaderSize
+	slices.SortFunc(keys, compareNodeKey)
+	buf := newNodeFile(retiredMagic, len(keys), retiredEntrySize)
 	for _, k := range keys {
-		binary.LittleEndian.PutUint64(buf[off:], k.ShardID)
-		binary.LittleEndian.PutUint64(buf[off+8:], k.ReplicaID)
-		off += retiredEntrySize
+		buf = binary.LittleEndian.AppendUint64(buf, k.ShardID)
+		buf = binary.LittleEndian.AppendUint64(buf, k.ReplicaID)
 	}
-	binary.LittleEndian.PutUint32(buf[off:], crc32.Checksum(buf[:off], crc32Table))
-	return buf
+	return sealNodeFile(buf)
 }
 
 // contains reports whether key has been retired.
@@ -220,23 +200,12 @@ func (r *retiredRegistry) retireGated(gate func() error, failPublished func(erro
 		return false, nil
 	}
 	next := append(r.keys(), fresh...)
-	tmp := filepath.Join(dir, retiredTempFilename)
-	if err := writeMarkerTemp(filesystem, tmp, marshalRetiredRegistry(next), noSync); err != nil {
-		removeMarkerTemp(filesystem, tmp)
-		return false, err
-	}
-	if err := filesystem.Rename(tmp, filepath.Join(dir, retiredFilename)); err != nil {
-		removeMarkerTemp(filesystem, tmp)
-		return false, err
-	}
-	if !noSync {
-		// The rename is durable only once the directory it published into is.
-		if err := syncDirFS(filesystem, dir); err != nil {
-			if failPublished != nil {
-				failPublished(err)
-			}
-			return true, err
+	published, err = publishFile(filesystem, dir, retiredFilename, retiredTempFilename, marshalRetiredRegistry(next), noSync)
+	if err != nil {
+		if published && failPublished != nil {
+			failPublished(err)
 		}
+		return published, err
 	}
 	if apply != nil {
 		apply()
