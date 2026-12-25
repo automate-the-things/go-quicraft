@@ -3288,6 +3288,23 @@ func (s *walShard) ensureActiveSegment() error {
 	}
 	seg.noSync = s.opts.noSync
 
+	// Until the shard holds the segment, only this function can close it. The
+	// close is deferred because the calls below reach code of the application
+	// (a log handler, a disk monitor callback), which may panic or end the
+	// goroutine. On a failed flush it runs after the store was stopped.
+	defer func() {
+		if s.activeSegment == seg {
+			return
+		}
+		if closeErr := seg.Close(); closeErr != nil {
+			slog.Debug("waldb: close of a segment that was not installed failed",
+				"segment_id", segID,
+				"dir", s.dir,
+				"error", closeErr,
+			)
+		}
+	}()
+
 	// A failed pre-allocation means the ENOSPC backstop is gone; force an
 	// immediate disk-usage check so the DiskMonitor can trip ErrDiskFull
 	// before writes start landing on a near-full filesystem.
@@ -3303,19 +3320,10 @@ func (s *walShard) ensureActiveSegment() error {
 	// directory entry, causing data written to it to disappear on recovery.
 	if !s.opts.noSync {
 		if err := syncDirFS(s.fs, s.dir); err != nil {
-			// Fail-stop, as for the WAL root above, and before the log
-			// below: its handler may block, panic or end the goroutine.
+			// Fail-stop, as for the WAL root above, and before the deferred
+			// close, whose failure is logged: the log handler may block.
 			if s.poison != nil {
 				s.poison(err)
-			}
-			// Close the segment we just created; the caller cannot use it
-			// if we failed to make its directory entry durable.
-			if closeErr := seg.Close(); closeErr != nil {
-				slog.Debug("waldb: segment close failed after dir sync error",
-					"segment_id", segID,
-					"dir", s.dir,
-					"error", closeErr,
-				)
 			}
 			return errors.Join(ErrDBPoisoned, err)
 		}

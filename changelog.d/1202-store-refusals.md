@@ -18,6 +18,8 @@
 - logdb/waldb: a failed directory flush after segment deletions, or for a new
   segment, stops the store before anything is logged, so a log handler that
   blocks, panics or ends its goroutine cannot keep the store writable (#1202).
+- logdb/waldb: a log handler that panics or ends its goroutine while a segment
+  is created no longer leaves the segment's file open (#1202).
 - logdb/waldb: `RemoveNodeData`, and the purge of retired replicas at open,
   flush the directory only after a segment removal, also one that reported an
   error; before, a failed flush stopped the store although nothing had been
