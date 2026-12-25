@@ -4695,9 +4695,10 @@ func (r *raft) tickRateLimit() {
 // above it keeps reporting at the same interval: the leader ticks its
 // limiter while quiesced too and drops a report after two intervals, so
 // without this a quiesced leader would admit proposals while this follower
-// is still full. Once below, the follower sends one more report, so the
-// leader need not wait for the full one to expire. A report is not activity:
-// the leader records it without leaving quiesce (handleLeaderRateLimit).
+// is still full. Once below, the follower sends one more report, so a
+// leader need not wait for the full one to expire when the follower is below
+// the release level (70 percent of the limit). A report is not activity: the
+// leader records it without leaving quiesce (handleLeaderRateLimit).
 func (r *raft) tickQuiescedRateLimit() {
 	if r.rl == nil || !r.rl.Enabled() {
 		return
