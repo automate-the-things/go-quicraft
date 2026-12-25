@@ -1579,7 +1579,13 @@ func (s *walShard) recover() error {
 				// before the cut, so removals an earlier run left undurable
 				// cannot come back above the cut segment after a crash.
 				if _, dErr := s.discardSegmentsAbove(segIDs[i+1:]); dErr != nil {
-					return dErr
+					// A failure on one orphan already names its segment; a
+					// failed directory fsync names the segment to be cut.
+					var recErr *RecoveryError
+					if errors.As(dErr, &recErr) {
+						return dErr
+					}
+					return &RecoveryError{SegmentID: segID, Err: dErr}
 				}
 				if _, tErr := s.truncateCorruptSegment(segID, cleanEnd); tErr != nil {
 					return &RecoveryError{SegmentID: segID, Err: tErr}
