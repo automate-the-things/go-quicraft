@@ -1134,10 +1134,13 @@ whose handler returned its `ctx`'s error because its leader's host closed is
 answered as by a deposed leader and retries on the next one. `Close` refuses
 host calls with `ErrClosed` before it ends handler contexts, and hands
 leadership over first: a handler result given after the replica stopped
-leading the request's term is answered as by a deposed leader too. So only a
-remote caller, and only while that replica still leads the term, gets a
-`*LeaderHandlerError` from a handler that returns another error, such as an
-`ErrClosed` from a host call, even after the handler's `ctx` ended.
+leading the request's term is answered as by a deposed leader too. While that
+replica still leads the term, a handler that returns another error, such as an
+`ErrClosed` from a host call, gives a `*LeaderHandlerError` even after the
+handler's `ctx` ended: to a remote caller, and to a local caller if the handler
+has ended by the time the caller sees the close. A local caller that still
+waits when the host closes gets `ErrStopped`, as does one whose handler
+returned its `ctx`'s error because of the close.
 Handlers run concurrently; one host executes at most 1024 remote requests at
 once.
 
@@ -1734,9 +1737,10 @@ Order: mark the host closed and fire `OnNodeHostShuttingDown` (first caller
 only), hand off leadership of the shards this host leads that have another
 voter and are not paused, drain (`ShutdownTimeout` bounds the hand-off and the
 drain together), stop key rotation, stop the pending-request sweeper, end every
-leader-executed request (local callers get `ErrStopped`, and the handlers
-running for remote callers see their `ctx` end and are waited for), stop the
-engine, drain in-flight snapshot sends, stop the transport, fail pending
+leader-executed request (a local caller that still waits gets `ErrStopped`,
+one whose handler has already ended can still get its reply or a
+`*LeaderHandlerError`, and every running handler, for local and remote callers,
+sees its `ctx` end and is waited for), stop the engine, drain in-flight snapshot sends, stop the transport, fail pending
 requests with `ErrClosed`, close state machines, wait for running `RemoveData`
 calls, close LogDB, seal the host-wide barrier and every per-shard barrier the
 resolver returned (each once), release the `NodeHostDir` lock.
