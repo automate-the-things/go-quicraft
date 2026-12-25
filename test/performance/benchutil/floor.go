@@ -129,11 +129,11 @@ type TolerantLoop struct {
 	Calls map[string]bool
 	// Recorded reports whether every statement list (a block, or the body of
 	// a case or select clause) that directly holds a counter statement
-	// ("errored++" or "errCount.Add(...)") also directly holds a call of a
-	// method named RecordError, so each counted failure reaches the result's
-	// recorder. A counter anywhere else, such as in a condition or an assignment,
-	// makes Recorded false. The scan does not check order, early exits between
-	// the two, or how many counters share one RecordError.
+	// ("errored++" or "errCount.Add(...)") also directly holds at least as many
+	// calls of a method named RecordError as counter statements, so each counted
+	// failure reaches the result's recorder. A counter anywhere else, such as in
+	// a condition or an assignment, makes Recorded false. The scan does not check
+	// order or early exits between the two.
 	Recorded bool
 }
 
@@ -174,20 +174,19 @@ func isRecordStmt(st ast.Stmt) bool {
 }
 
 // recordedCounts returns the number of counter statements that are direct
-// members of list, or 0 when list holds no RecordError call.
+// members of list and have a RecordError statement of their own in it: no more
+// than there are RecordError statements in list.
 func recordedCounts(list []ast.Stmt) int {
-	var counts int
-	var records bool
+	var counts, records int
 	for _, st := range list {
 		if isCounterStmt(st) {
 			counts++
 		}
-		records = records || isRecordStmt(st)
+		if isRecordStmt(st) {
+			records++
+		}
 	}
-	if !records {
-		return 0
-	}
-	return counts
+	return min(counts, records)
 }
 
 // TolerantLoops parses a harness source file and returns every function that

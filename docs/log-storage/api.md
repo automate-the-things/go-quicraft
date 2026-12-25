@@ -250,7 +250,7 @@ func Open(dir string, opts ...Option) (*DB, error)
 | `WithMaxFileSize(n)` | segment rotation threshold, at most 4 GiB − 1 (`ErrInvalidMaxFileSize` above, or at 0 or less) and at least two blocks (`ErrSegmentTooSmallForEntry` below) | 64 MiB. Safe to change on a populated directory: recovery never reads it, so it only moves future rotations. |
 | `WithNoSync(true)` | skip every fsync and every directory sync | off. Tests and container benchmarks only. Nothing in such a segment is ever acknowledged, so recovery is always free to truncate it. |
 | `WithBarrier(b WALBarrier)` | at-rest encryption | none. The barrier must be initialized and unsealed before `Open`; a sealed one fails with `ErrBarrierContextUnresolved`. |
-| `WithMetrics(m LogDBMetrics)` | `SaveState` write latency, fsync latency (not the sync at a segment rotation), compaction latency, and record bytes written (after encryption, without block framing) | nil, which skips collection |
+| `WithMetrics(m LogDBMetrics)` | `SaveState` write latency, fsync latency (also of the sync and the close at a segment rotation), compaction latency, and record bytes written (after encryption, without block framing) | nil, which skips collection |
 | `WithFS(fs FS)` | filesystem abstraction | `DefaultFS()`. The fault-injection seam. An `FS` that also implements `DirLocker` (as `DefaultFS()` does) is used to lock the directory; one that does not opens unlocked, so a wrapper around the real filesystem should forward `LockDir`. |
 | `WithDiskMonitorOpts(maxBytes, ...DiskMonitorOption)` | disk-usage ceiling | none |
 

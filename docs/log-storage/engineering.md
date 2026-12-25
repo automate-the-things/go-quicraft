@@ -184,7 +184,7 @@ in [api.md](api.md#optional-interfaces). `waldb.DB` implements
 ```go
 type LogDBMetrics interface {
     ObserveWriteLatency(d time.Duration)      // per SaveState batch
-    ObserveFsyncLatency(d time.Duration)      // per commit sync; a rotation's syncs are not observed
+    ObserveFsyncLatency(d time.Duration)      // per sync of a commit, and per sync and close at a rotation
     ObserveCompactionLatency(d time.Duration) // per Compact
     IncWriteBytes(n int64)                    // record bytes after sealing, without framing or padding
 }
