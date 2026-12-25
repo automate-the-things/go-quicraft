@@ -26,7 +26,8 @@ var gitFixtureSettings = [...][2]string{
 	{"receive.autogc", "false"},
 }
 
-// gitFixtureEnv returns env with gitFixtureSettings added as command-scope
+// gitFixtureEnv returns env with gitFixtureSettings, and no user ignore file
+// (git reads $XDG_CONFIG_HOME/git/ignore by default), added as command-scope
 // configuration (GIT_CONFIG_COUNT, GIT_CONFIG_KEY_n, GIT_CONFIG_VALUE_n),
 // after any pairs env already carries. An inherited GIT_CONFIG_PARAMETERS,
 // which a caller's `git -c` exports and which git reads after those pairs, is
@@ -34,8 +35,9 @@ var gitFixtureSettings = [...][2]string{
 // reach every git a script under test runs. Every git command of a test
 // repository in this package runs with an environment built by it.
 func gitFixtureEnv(env []string) []string {
+	settings := append(gitFixtureSettings[:], [2]string{"core.excludesFile", os.DevNull})
 	n := 0
-	out := make([]string, 0, len(env)+1+2*len(gitFixtureSettings))
+	out := make([]string, 0, len(env)+1+2*len(settings))
 	for _, kv := range env {
 		if v, ok := strings.CutPrefix(kv, "GIT_CONFIG_COUNT="); ok {
 			if c, err := strconv.Atoi(v); err == nil {
@@ -48,12 +50,12 @@ func gitFixtureEnv(env []string) []string {
 		}
 		out = append(out, kv)
 	}
-	for i, kv := range gitFixtureSettings {
+	for i, kv := range settings {
 		out = append(out,
 			fmt.Sprintf("GIT_CONFIG_KEY_%d=%s", n+i, kv[0]),
 			fmt.Sprintf("GIT_CONFIG_VALUE_%d=%s", n+i, kv[1]))
 	}
-	return append(out, fmt.Sprintf("GIT_CONFIG_COUNT=%d", n+len(gitFixtureSettings)))
+	return append(out, fmt.Sprintf("GIT_CONFIG_COUNT=%d", n+len(settings)))
 }
 
 // gitIsolatedEnv is the process environment with no global or system git
@@ -95,6 +97,47 @@ func TestGitFixtureIgnoresCallerRepository(t *testing.T) {
 	}
 	if entries, err := os.ReadDir(callerDir); err != nil || len(entries) != 0 {
 		t.Errorf("git init wrote into the caller's GIT_DIR %s (%d entries, err %v)", callerDir, len(entries), err)
+	}
+}
+
+// TestGitFixtureIgnoresCallerIgnoreFile: git reads $XDG_CONFIG_HOME/git/ignore
+// even with no global configuration, and a caller's `build/` there would hide
+// a fixture's build/docker. It uses t.Setenv, so it does not run in parallel.
+func TestGitFixtureIgnoresCallerIgnoreFile(t *testing.T) {
+	requireTools(t, "git")
+	config := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(config, "git"), 0o755); err != nil {
+		t.Fatalf("create the caller's git configuration directory: %v", err)
+	}
+	writeFile(t, filepath.Join(config, "git", "ignore"), "build/\n", 0o644)
+	t.Setenv("XDG_CONFIG_HOME", config)
+	for _, tc := range []struct {
+		name string
+		env  []string
+	}{
+		{"gitIsolatedEnv", gitIsolatedEnv()},
+		{"envWithoutGit", envWithoutGit()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.Mkdir(filepath.Join(dir, "build"), 0o755); err != nil {
+				t.Fatalf("create build: %v", err)
+			}
+			writeFile(t, filepath.Join(dir, "build", "file"), "", 0o644)
+			git := func(args ...string) string {
+				cmd := exec.CommandContext(t.Context(), "git", args...)
+				cmd.Dir, cmd.Env = dir, tc.env
+				out, err := cmd.CombinedOutput()
+				if err != nil {
+					t.Fatalf("git %s: %v\n%s", strings.Join(args, " "), err, out)
+				}
+				return strings.TrimSpace(string(out))
+			}
+			git("init", "-q")
+			if got := git("ls-files", "-o", "--exclude-standard"); got != "build/file" {
+				t.Errorf("git lists %q, want build/file: the caller's ignore file is read", got)
+			}
+		})
 	}
 }
 

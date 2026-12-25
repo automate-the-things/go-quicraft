@@ -28,6 +28,7 @@ import (
 	"sync/atomic"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/internal/session"
+	"github.com/jeremyhahn/go-quicraft/pkg/internal/supervise"
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 	"github.com/jeremyhahn/go-quicraft/pkg/sm"
 )
@@ -366,8 +367,11 @@ func NewStateMachine(
 		// constructor); the caller never gets this StateMachine to close, so
 		// close what the factory made here. Open was never called on it.
 		if cerr := wrapper.Close(context.Background()); cerr != nil {
-			s.log().Warn("state machine close failed after a session policy mismatch",
-				"shard_id", shardID, "replica_id", replicaID, "error", cerr)
+			logger := s.log()
+			supervise.LogContained(func() {
+				logger.Warn("state machine close failed after a session policy mismatch",
+					"shard_id", shardID, "replica_id", replicaID, "error", cerr)
+			})
 		}
 		return nil, err
 	}
@@ -455,17 +459,24 @@ func (s *StateMachine) refreshSessionPolicy() error {
 // MaxTotalSessions and MaxResponsesPerSession bound this process's memory, and a
 // committed value above the local one is a resource decision taken elsewhere.
 // The error names the first disagreeing config.Config setting and both values.
+//
+// The refusal is also logged, through supervise.LogContained: the logger is
+// user code, and it must not hold the shard start or the apply path that is
+// being refused.
 func (s *StateMachine) checkSessionPolicy(committed proto.SessionPolicy) error {
 	err := sessionPolicyMismatch(s.localPolicy, committed)
 	if err == nil {
 		return nil
 	}
-	s.log().Error("rsm: refusing the shard: this node's session settings disagree "+
-		"with the shard's committed session policy",
-		"shardID", s.shardID,
-		"replicaID", s.replicaID,
-		"error", err,
-	)
+	logger, shardID, replicaID := s.log(), s.shardID, s.replicaID
+	supervise.LogContained(func() {
+		logger.Error("rsm: refusing the shard: this node's session settings disagree "+
+			"with the shard's committed session policy",
+			"shardID", shardID,
+			"replicaID", replicaID,
+			"error", err,
+		)
+	})
 	return err
 }
 
@@ -655,8 +666,11 @@ func (s *StateMachine) applyLocked(entries []proto.Entry, results []sm.Result) e
 	// down against its own counter (internal/engine, ErrApplyGap), stated as
 	// an upper bound rather than an equality because the two layers see
 	// different streams: the worker filters entries at or below its marker
-	// before checking, whereas an already-applied entry that reaches here is
-	// the documented on-disk replay case and stays a no-op.
+	// before checking, whereas an already-applied entry can reach here: the
+	// documented on-disk replay case. It is a no-op only for the applied
+	// index, which never moves back (advanceLastApplied); the entry is not
+	// filtered, so the user state machine's Update is called again for an
+	// entry at or below lastApplied and must tolerate it.
 	if prev := s.lastApplied.Load(); entries[0].Index > prev+1 {
 		s.log().Error("rsm: committed entry gap before apply",
 			"shardID", s.shardID,

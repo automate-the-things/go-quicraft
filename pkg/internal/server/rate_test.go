@@ -417,6 +417,36 @@ func TestInMemRateLimiter_HysteresisExitAtExact70Percent(t *testing.T) {
 	}
 }
 
+// TestInMemRateLimiter_ZeroAfterReleaseLeavesNoDebounce: a release below 70
+// percent stamps the debounce; when the count then reaches zero that stamp
+// goes too, so an oversized entry inside the window is limited at once.
+func TestInMemRateLimiter_ZeroAfterReleaseLeavesNoDebounce(t *testing.T) {
+	rl := NewInMemRateLimiter(100)
+	for i := 0; i < int(ChangeTickThreshold)+2; i++ {
+		rl.Tick()
+	}
+	rl.Set(101)
+	if !rl.RateLimited() {
+		t.Fatal("expected rate limited at 101%")
+	}
+	for i := 0; i < int(ChangeTickThreshold)+2; i++ {
+		rl.Tick()
+	}
+	rl.Set(50)
+	if rl.RateLimited() {
+		t.Fatal("expected the limiter released at 50%")
+	}
+	rl.Set(0)
+	if rl.RateLimited() {
+		t.Fatal("expected not limited with nothing held")
+	}
+	rl.Tick()
+	rl.Set(150)
+	if !rl.RateLimited() {
+		t.Fatal("an oversized entry inside the release's debounce window was admitted")
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Benchmarks
 // ---------------------------------------------------------------------------

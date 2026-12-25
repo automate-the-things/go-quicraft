@@ -127,12 +127,14 @@ write_side() {
 	done
 }
 
-# run_fixture_case <name> <want-exit> <golden: same|absent-at-tag> <want-text>
-#   <tag-side> <head-side>
-# want-text, when not empty, is an extended regular expression the gate's
-# output must match.
+# run_fixture_case <name> <want-exit> <golden: same|absent-at-tag|changed>
+#   <want-text> <tag-side> <head-side>
+# changed gives HEAD another layout fingerprint at the same golden version.
+# Each line of want-text is an extended regular expression the gate's output
+# must match.
 run_fixture_case() {
-	local name=$1 want=$2 mode=$3 text=$4 tagside=$5 headside=$6
+	local name=$1 want=$2 mode=$3 text=$4 tagside=$5 headside=$6 re missing='' head_golden=$current
+	if [ "$mode" = changed ]; then head_golden=$(golden_with 1 encoded-fixtures "$later_sha"); fi
 	local repo="$work/fx-$(printf '%s' "$name" | tr -c 'a-zA-Z0-9' '-')"
 	mkdir -p "$repo/pkg/proto/testdata/golden"
 	git -C "$repo" init -q
@@ -141,23 +143,26 @@ run_fixture_case() {
 	git -C "$repo" config commit.gpgsign false
 	git -C "$repo" config tag.gpgsign false
 	printf 'fixture\n' >"$repo/pkg/proto/testdata/golden/f.bin"
-	if [ "$mode" = same ]; then printf '%s\n' "$current" >"$repo/$golden"; fi
+	if [ "$mode" != absent-at-tag ]; then printf '%s\n' "$current" >"$repo/$golden"; fi
 	write_side "$repo" "$tagside"
 	git -C "$repo" add -A
 	git -C "$repo" commit -q -m tag
 	git -C "$repo" tag v0.0.0-test
-	printf '%s\n' "$current" >"$repo/$golden"
+	printf '%s\n' "$head_golden" >"$repo/$golden"
 	write_side "$repo" "$headside"
 	git -C "$repo" add -A
 	git -C "$repo" commit -q --allow-empty -m head
 	local got=0
 	(cd "$repo" && bash "$gate" v0.0.0-test) >"$repo.log" 2>&1 || got=$?
+	while IFS= read -r re; do
+		if [ -n "$re" ] && ! grep -q -E -e "$re" "$repo.log"; then missing=$re; fi
+	done <<<"$text"
 	if [ "$got" -ne "$want" ]; then
 		echo "FAIL: $name: exit $got, want $want" >&2
 		tail -n 5 "$repo.log" >&2
 		fails=$((fails + 1))
-	elif [ -n "$text" ] && ! grep -q -E -e "$text" "$repo.log"; then
-		echo "FAIL: $name: output does not match /$text/" >&2
+	elif [ -n "$missing" ]; then
+		echo "FAIL: $name: output does not match /$missing/" >&2
 		tail -n 5 "$repo.log" >&2
 		fails=$((fails + 1))
 	else
@@ -175,6 +180,7 @@ pp_body=51,43,01,04,00,00,00,02,01,bc
 pp_both=51,43,02,04,00,00,00,02,01,bc
 v1="wire=0x01 proof=0x01"
 base="$v1 frame=$fr snap=$sh pp=$pp"
+layout_failure='the Raft wire layout changed since v0\.0\.0-test but WireVersion did not go up'
 
 run_fixture_case "transport fixtures unchanged pass" 0 same 'frame.bin unchanged' \
 	"$base" "$base"
@@ -210,6 +216,9 @@ run_fixture_case "a version not readable leaves an unchanged fixture passing" 0 
 	"$base" "wire=1_+_1 proof=0x01 frame=$fr snap=$sh pp=$pp"
 run_fixture_case "a fixture absent on both sides is no failure" 0 same '' \
 	"$v1" "$v1"
+run_fixture_case "a frame failure and a layout failure are both named" 1 changed \
+	'frame\.bin: changed, but WireVersion in pkg/internal/transport/frame\.go is not higher \(v0\.0\.0-test: 1, HEAD: 1\)'$'\n'"$layout_failure" \
+	"$base" "$v1 frame=$fr2 snap=$sh pp=$pp"
 
 # The accepted wire types. A side is a types spec and a version: the spec is
 # the lines of wire_types.golden with | for a newline and ! for a | inside a
@@ -368,7 +377,6 @@ run_types_case "a version not readable on both sides with an unchanged set passe
 	"$set1" 1+1 "$set1" 1+1
 run_types_case "a changed set fails while the layout golden is absent at the tag" 1 absent-at-tag \
 	'accepted message types changed' "$set1" 1 "$more_msg" 1
-layout_failure='the Raft wire layout changed since v0\.0\.0-test but WireVersion did not go up'
 run_types_case "a type failure and a layout failure are both named" 1 changed \
 	'accepted message types changed: v0\.0\.0-test: 0-29, HEAD: 0-30'$'\n'"$layout_failure" \
 	"$set1" 1 "$more_msg" 1

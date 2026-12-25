@@ -5,6 +5,7 @@ package clusterproof
 import (
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -161,6 +162,62 @@ func TestClusterproof_CheckerRecoveryDeadline(t *testing.T) {
 		writeDuring(h, time.Second)
 		_, _, err := h.recoverAll(limit, noRestart, probe, noCheck)
 		wantMissing(t, err, false, "replica 3")
+	})
+
+	// One replica's probe takes 40s; the others need two of 15s each. One
+	// after another they would take 70s.
+	run("slow_probe_in_time", func(t *testing.T, h *harness) {
+		var probes [replicas]atomic.Int32
+		probe := func(i int) (snapStatus, error) {
+			n := probes[i].Add(1)
+			if i == 0 {
+				time.Sleep(40 * time.Second)
+				return recovered, nil
+			}
+			time.Sleep(15 * time.Second)
+			if n < 2 {
+				return snapStatus{}, errors.New("not serving")
+			}
+			return recovered, nil
+		}
+		writeDuring(h, time.Second)
+		recs, took, err := h.recoverAll(limit, noRestart, probe, noCheck)
+		if err != nil {
+			t.Fatalf("recoverAll = %v, want nil", err)
+		}
+		if want := [replicas]snapStatus{recovered, recovered, recovered}; recs != want {
+			t.Errorf("recoverAll records = %+v, want %+v", recs, want)
+		}
+		if took != 40*time.Second {
+			t.Errorf("recoverAll took %v, want 40s, the time of the slow probe", took)
+		}
+		for i, want := range [replicas]int32{1, 2, 2} {
+			if n := probes[i].Load(); n != want {
+				t.Errorf("replica %d was probed %d times, want %d", i+1, n, want)
+			}
+		}
+	})
+
+	run("slow_probe_late", func(t *testing.T, h *harness) {
+		var answered atomic.Bool
+		probe := func(i int) (snapStatus, error) {
+			if i == 0 {
+				time.Sleep(65 * time.Second)
+				answered.Store(true)
+				return recovered, nil
+			}
+			time.Sleep(5 * time.Second)
+			return recovered, nil
+		}
+		writeDuring(h, time.Second)
+		_, took, err := h.recoverAll(limit, noRestart, probe, noCheck)
+		wantMissing(t, err, false, "replica 1")
+		if !answered.Load() {
+			t.Error("recoverAll returned with a probe outstanding")
+		}
+		if took != 65*time.Second {
+			t.Errorf("recoverAll gave up after %v, want 65s, the end of the slow probe", took)
+		}
 	})
 
 	run("no_snapshot_recovery", func(t *testing.T, h *harness) {

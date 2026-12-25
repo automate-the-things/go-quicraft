@@ -503,6 +503,8 @@ func lmWaitTick(t *testing.T, guard <-chan time.Time, what string) {
 // the first one at or below the limit. The test fails when it checked too few
 // samples, or none while the log was past half the limit. It does not require
 // a refusal: snapshots may keep the log below the limit here.
+// TestLogMemory_HeldSnapshotRefusesThenResumes requires one, and that writes
+// resume after it.
 func TestLogMemory_LargeProposalsFollowerDown(t *testing.T) {
 	const (
 		shardID   = 1
@@ -681,6 +683,126 @@ func TestLogMemory_LargeProposalsFollowerDown(t *testing.T) {
 		fmt.Sprintf("reopened follower node[%d] holds less than the %d byte limit", follower, uint64(limit)),
 		func() bool { return lmLogMemory(c, follower, shardID) < limit },
 		func() string { return fmt.Sprintf("LogMemory=%d", lmLogMemory(c, follower, shardID)) })
+}
+
+// lmHeldSaveSM is kvStateMachine as a concurrent state machine whose saves
+// wait on a gate. Applies go on while a save is held, so the log keeps
+// growing behind it; a regular state machine's applies wait for the save, and
+// the replica then appends nothing more.
+type lmHeldSaveSM struct {
+	*kvStateMachine
+
+	gate <-chan struct{}
+	// begun and saved count the saves entered and those that returned
+	// without error.
+	begun atomic.Int64
+	saved atomic.Int64
+}
+
+// PrepareSnapshot captures the state as the bytes SaveSnapshot writes.
+func (s *lmHeldSaveSM) PrepareSnapshot() (interface{}, error) {
+	return s.SnapshotBytes()
+}
+
+// SaveSnapshot waits on the gate and writes what PrepareSnapshot captured.
+func (s *lmHeldSaveSM) SaveSnapshot(_ context.Context, snapshotCtx interface{}, w io.Writer, stopper <-chan struct{}) error {
+	s.begun.Add(1)
+	select {
+	case <-s.gate:
+	case <-stopper:
+		return errors.New("logmemory test: held snapshot stopped")
+	}
+	state, ok := snapshotCtx.([]byte)
+	if !ok {
+		return fmt.Errorf("logmemory test: snapshot context is %T, want []byte", snapshotCtx)
+	}
+	if _, err := w.Write(state); err != nil {
+		return err
+	}
+	s.saved.Add(1)
+	return nil
+}
+
+var _ sm.ConcurrentStateMachine = (*lmHeldSaveSM)(nil)
+
+// TestLogMemory_HeldSnapshotRefusesThenResumes checks on a cluster of three
+// with snapshots on that a leader refuses writes at its host limit while the
+// snapshot that would free its log is held, and that writes resume once the
+// snapshot is released. Every replica's saves wait on one gate, so a change
+// of leader does not let a save through. After the release it writes the
+// limit's worth of bytes again, which fits only when snapshots free the log.
+func TestLogMemory_HeldSnapshotRefusesThenResumes(t *testing.T) {
+	const (
+		shardID = 1
+		limit   = 2 << 20
+	)
+	spec := lmSpec{hostLimit: limit, noSync: true}
+	c, nodes := newLogMemoryCluster(t, []lmSpec{spec, spec, spec})
+	gate := make(chan struct{})
+	var gateOnce sync.Once
+	openGate := func() { gateOnce.Do(func() { close(gate) }) }
+	// Cleanups run last-in first-out: the gate opens before the hosts close.
+	t.Cleanup(openGate)
+	machines := make([]*lmHeldSaveSM, len(nodes))
+	for i := range nodes {
+		machine := &lmHeldSaveSM{kvStateMachine: newKVStateMachine(), gate: gate}
+		machines[i] = machine
+		create := func(_, _ uint64) interface{} { return machine }
+		lmStartShard(t, c, i, create, testShardConfig(shardID, uint64(i+1)))
+	}
+	c.waitForClusterLeader(shardID, lmGuard)
+
+	guard := time.NewTimer(lmGuard)
+	defer guard.Stop()
+	var lastErr error
+	next, refused := 0, -1
+	for refused < 0 {
+		idx := c.findLeader(shardID)
+		if idx >= 0 {
+			// Read before the proposal, so a refusal counts only when the
+			// save had begun, and only when the stored bytes alone pass the
+			// limit: with every save held, nothing but the release ends it.
+			held := machines[idx].begun.Load() > 0 && lmLogMemory(c, idx, shardID) > limit
+			lastErr = lmProposeWithin(lmHost(c, idx), shardID, lmCmd(next), lmGuard)
+			if lastErr == nil {
+				next++
+				if next*lmValueSize > 4*limit {
+					t.Fatalf("no ErrSystemBusy after %d writes of %d bytes, four times the %d byte host limit (LogMemory %d)",
+						next, lmValueSize, uint64(limit), lmLogMemory(c, idx, shardID))
+				}
+				continue
+			}
+			if held && errors.Is(lastErr, quicraft.ErrSystemBusy) {
+				refused = idx
+				continue
+			}
+		}
+		lmWaitTick(t, guard.C, fmt.Sprintf("no lasting refusal with a save held after %d writes (last error %v)\n%s",
+			next, lastErr, shardStateDump(c, shardID)))
+	}
+	for i, m := range machines {
+		if saved := m.saved.Load(); saved != 0 {
+			t.Fatalf("node[%d]: %d saves returned while the gate was closed, want 0", i, saved)
+		}
+	}
+	t.Logf("leader node[%d] refused after %d writes, holding %d log bytes against a %d byte limit with its save held",
+		refused, next, lmLogMemory(c, refused, shardID), uint64(limit))
+
+	openGate()
+	resume := time.NewTimer(lmGuard)
+	defer resume.Stop()
+	for last := next + limit/lmValueSize; next < last; {
+		idx := c.findLeader(shardID)
+		if idx >= 0 {
+			lastErr = lmProposeWithin(lmHost(c, idx), shardID, lmCmd(next), lmGuard)
+			if lastErr == nil {
+				next++
+				continue
+			}
+		}
+		lmWaitTick(t, resume.C, fmt.Sprintf("write %d is not admitted after the snapshot was released (last error %v)\n%s",
+			next, lastErr, shardStateDump(c, shardID)))
+	}
 }
 
 // TestLogMemory_SnapshotsFailingThenRecovering fills a single replica while

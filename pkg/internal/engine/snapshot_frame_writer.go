@@ -170,10 +170,12 @@ func (w *snapshotFrameWriter) emit(final bool) error {
 	if err != nil {
 		return w.fail(&SnapshotEncryptError{Op: "encrypt", Err: err})
 	}
-	// The reader refuses a frame longer than this before allocating it, so a
-	// barrier whose overhead exceeds maxSnapshotFrameOverhead would produce an
-	// artifact that is recorded and can never be read. Refused before a byte
-	// of the frame is written.
+	// A sealed frame may be at most snapshotEncryptChunkSize plus
+	// maxSnapshotFrameOverhead bytes long (65,792: a full 64 KiB plaintext
+	// chunk plus 256), whatever the length of the chunk it seals. The reader
+	// refuses a longer frame before allocating it, so such a frame would make
+	// an artifact that is recorded and can never be read. Refused before a
+	// byte of the frame is written.
 	if len(ct) > snapshotEncryptChunkSize+maxSnapshotFrameOverhead {
 		return w.fail(&SnapshotEncryptError{Op: "encrypt", Err: fmt.Errorf(
 			"%w: %d bytes sealed from %d bytes of plaintext, limit %d",

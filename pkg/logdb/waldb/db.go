@@ -52,9 +52,10 @@ type nodeKey struct {
 }
 
 // metaSegments records the segment ID holding the latest durable State,
-// Snapshot, Bootstrap and Compaction-marker record for a single node. These record types are not tracked by any entry index, so the
-// shard pins their segments here to prevent segment garbage collection from
-// deleting the sole durable copy.
+// Snapshot, Bootstrap, Compaction-marker and log-hold record for a single node.
+// These record types are not tracked by any entry index, so the shard pins
+// their segments here to prevent segment garbage collection from deleting the
+// sole durable copy.
 //
 // Each record type carries an explicit presence flag rather than treating a
 // zero ID as "none": segment IDs are 0-based, so segment 0 is a valid pin and
@@ -236,6 +237,13 @@ const maxCiphertextExpansion = 8 + 1 + 24 + 16
 // latency, fsync latency, compaction latency, and byte throughput. When nil,
 // all metric collection is skipped. The concrete implementation lives in
 // the public quicraft package to avoid an import cycle.
+//
+// The store calls these methods while it holds its own locks (a WAL shard's
+// lock, for a write or a compaction), so an implementation must neither
+// block nor call back into the store: either would stall every writer of
+// that shard, and a call into the store can deadlock. The store calls a
+// method only once the operation it measures is settled, so an
+// implementation that panics or exits its goroutine loses only its samples.
 type LogDBMetrics interface {
 	// ObserveWriteLatency records the duration of one write.
 	ObserveWriteLatency(d time.Duration)
@@ -429,7 +437,9 @@ const (
 // gateHook which gate the writer passed.
 //
 // Its poisoned refusal is the BARE ErrDBPoisoned sentinel, and it is the only
-// place in this package that returns the sentinel unjoined. Every write calls
+// place in this package where a write returns the sentinel unjoined (Open,
+// which is no write, fails with it in a *DBOpenError when its purge of retired
+// replicas stopped the store: openAndRecover). Every write calls
 // a gate before it writes a byte, so a bare ErrDBPoisoned from any write means
 // the write was refused and nothing of it reached a segment. A failure after a
 // byte was written (a failed fdatasync in SaveState's sync phase or a
@@ -460,7 +470,8 @@ func (db *DB) gate(stage gateStage) error {
 // Two locks split the shard by what they actually protect:
 //
 //   - mu guards the SEGMENT FILE state — activeSegment, activeSegmentID,
-//     nextSegmentID, knownSegments, marshalBuf, batchMode, closed — and
+//     nextSegmentID, knownSegments, marshalBuf, batchMode, pendingFsync,
+//     closed — and
 //     therefore every record write, rotation, fsync and rollback. It is the
 //     writer lock: it makes a SaveState batch atomic per WAL segment across
 //     its whole lifecycle (checkpoint -> write -> fsync -> commit/rollback).
@@ -629,15 +640,15 @@ type walShard struct {
 	pinnedEpochs map[uint64]struct{}
 
 	// metaSegments tracks, per node, the segment ID that holds the latest
-	// durable State, Snapshot, Bootstrap and Compaction-marker record. Unlike
-	// entries, these record types are never tracked by any entry index, so
-	// without this pin a segment whose entries have all been compacted away
-	// could be garbage-collected even though it still holds the sole durable
-	// copy of a node's State/Snapshot/Bootstrap/Compact marker. Compact and
-	// the node-removal reclaim (reclaimSegmentsLocked) fold these
-	// IDs into their live-segment set before running GC. A zero ID means no
-	// such record has landed for that node. Last write wins. Protected by
-	// dataMu.
+	// durable State, Snapshot, Bootstrap, Compaction-marker and log-hold
+	// record. Unlike entries, these record types are never tracked by any
+	// entry index, so without this pin a segment whose entries have all been
+	// compacted away could be garbage-collected even though it still holds the
+	// sole durable copy of a node's State/Snapshot/Bootstrap/Compact/Hold
+	// record. Compact and the node-removal reclaim (reclaimSegmentsLocked)
+	// fold these IDs into their live-segment set before running GC. The
+	// presence flags, not a zero ID, say whether a record has landed for that
+	// node. Last write wins. Protected by dataMu.
 	metaSegments map[nodeKey]metaSegments
 
 	// committedSegmentHWM is the highest segment ID whose records are all
@@ -679,6 +690,16 @@ type walShard struct {
 	// the caller is responsible for calling syncSegment after the batch of
 	// writes completes. This field is protected by mu.
 	batchMode bool
+
+	// pendingFsync holds fsync latencies (a rotation's sync and close, a
+	// write's or a batch's sync) and pendingWriteBytes the bytes written to
+	// segments, neither yet handed to the metrics collector. They are
+	// observed (observePendingMetrics) only once the write that took them is
+	// settled or rolled back, so a collector that panics or exits its
+	// goroutine cannot leave a segment half rotated, a batch half written or
+	// a write short of its commit point. Protected by mu.
+	pendingFsync      []time.Duration
+	pendingWriteBytes int64
 
 	// closed marks the shard shut down. DB.Close only samples db.closed
 	// at a writer's entry, so a writer already past that gate can still
@@ -783,8 +804,8 @@ func resolveBarrierContextBinding(dir string, barrier WALBarrier) error {
 // the next level. Idempotent for an existing WAL, and a repeat after a failed
 // or killed creation of several levels makes every level durable.
 //
-// Under noSync the directory is left to be created lazily on first write, which
-// is why a fresh noSync database may have no root to stamp geometry into yet.
+// Under noSync it does nothing: Open creates a missing root itself, without
+// syncing.
 func createWALRoot(o dbOptions, dir string) error {
 	if o.noSync {
 		return nil
@@ -823,9 +844,8 @@ func createWALRoot(o dbOptions, dir string) error {
 // never prove the format of, bricking the directory on the next Open with no record of
 // why. Failing here leaves the directory empty and names the cause.
 //
-// Under noSync (tests only) createWALRoot leaves the root to be created lazily by
-// the first write, so the directory may not exist yet. The root is created here
-// rather than skipping the stamp: skipping it means a noSync directory carries no
+// Open has already created the root. One that is still missing is created here
+// rather than skipping the stamp: skipping it means the directory carries no
 // format for its whole first life. Only the root is created; the shard
 // directories stay lazy.
 func establishWALFormat(o dbOptions, dir string) error {
@@ -1015,12 +1035,62 @@ func Open(dir string, opts ...Option) (*DB, error) {
 	}
 	db.retired = retired
 
+	return db.openAndRecover(dir, o, releaseLock)
+}
+
+// openAndRecover is the part of Open that opens and recovers the shards,
+// purges retired replicas and reports the samples the open queued. It owns
+// the directory lock from here: every path out of it either returns the
+// store or releases the lock.
+func (db *DB) openAndRecover(dir string, o dbOptions, releaseLock func()) (*DB, error) {
+	// An open that does not return, because a collector or a file system
+	// call below panicked or ended its goroutine, closes the shards it
+	// opened and releases the lock, so the directory can be opened again. Every
+	// return below sets finished, and each failure path cleans up itself.
+	finished := false
+	defer func() {
+		if finished {
+			return
+		}
+		db.closed.Store(true)
+		for _, shard := range db.shards {
+			if shard != nil {
+				shard.closeAfterFailedOpen()
+			}
+		}
+		releaseLock()
+	}()
+
 	if err := db.openShards(dir, o); err != nil {
+		finished = true
 		releaseLock()
 		return nil, err
 	}
 	db.purgeRetired()
+	// The purge's reclaim stops the store when a directory flush after an
+	// unlink fails (reclaimSegmentsLocked). A store that stopped before it
+	// was returned is no store to return: close every shard, release the
+	// lock and fail the open, as the other failure paths of the open do.
+	// The empty segment this open created is unlinked, except in a shard
+	// whose unlinks are not proven durable: there it keeps the next open's
+	// segment numbers above those of every unlinked segment
+	// (closeAfterFailedOpen).
+	if db.poisoned.Load() {
+		finished = true
+		db.closed.Store(true)
+		for i := range db.shards {
+			db.shards[i].closeAfterFailedOpen()
+		}
+		releaseLock()
+		return nil, &DBOpenError{Dir: dir, Err: ErrDBPoisoned}
+	}
 
+	// The samples the open queued (persistMergedStates) reach the
+	// collector only now that nothing is left to settle.
+	for _, shard := range db.shards {
+		shard.observeOpenMetrics()
+	}
+	finished = true
 	return db, nil
 }
 
@@ -1086,24 +1156,37 @@ func (db *DB) openShards(dir string, o dbOptions) error {
 func (db *DB) purgeRetired() {
 	var affected [DefaultShardCount]bool
 	for _, key := range db.retired.keys() {
-		shard := db.getShard(key.ShardID)
-		shard.mu.Lock()
-		shard.dataMu.Lock()
-		if shard.dropNodeLocked(key) {
+		if db.purgeRetiredNode(key) {
 			affected[key.ShardID%DefaultShardCount] = true
 		}
-		shard.dataMu.Unlock()
-		shard.mu.Unlock()
 	}
 	for i, hit := range affected {
-		if !hit {
-			continue
+		if hit {
+			db.shards[i].reclaimAfterPurge()
 		}
-		shard := db.shards[i]
-		shard.mu.Lock()
-		shard.reclaimSegmentsLocked("purging retired replicas")
-		shard.mu.Unlock()
 	}
+}
+
+// purgeRetiredNode drops the in-memory state of one retired replica and
+// reports whether its shard held any. The locks are released on every exit,
+// so a deferred clean-up after an abnormal exit can take them.
+func (db *DB) purgeRetiredNode(key nodeKey) bool {
+	shard := db.getShard(key.ShardID)
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+	shard.dataMu.Lock()
+	defer shard.dataMu.Unlock()
+	return shard.dropNodeLocked(key)
+}
+
+// reclaimAfterPurge reclaims the segments of a shard from which purgeRetired
+// dropped a replica. shard.mu is released on every exit: the reclaim calls
+// the file system, and a panic or runtime.Goexit there must not leave the
+// lock to the deferred clean-up of Open.
+func (s *walShard) reclaimAfterPurge() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.reclaimSegmentsLocked("purging retired replicas")
 }
 
 // dropNodeLocked removes every in-memory record of key — its entry index and
@@ -1235,9 +1318,14 @@ func (db *DB) validateBatchLocked(updates []logdb.Update) error {
 		u := &updates[i]
 		// A snapshot travels through SaveState as well as SaveSnapshot, and
 		// the protocol bound has to hold on both doors (see SaveSnapshot).
+		// Each refusal that concerns one shard names it (RefuseShard), so the
+		// engine fails that shard alone and saves the rest of the batch.
 		if u.Snapshot.Index > 0 {
 			if err := u.Snapshot.CheckBounds(); err != nil {
-				return err
+				return hardstate.RefuseShard(u.ShardID, err)
+			}
+			if !u.Snapshot.Compression.IsValid() {
+				return hardstate.RefuseShard(u.ShardID, ErrUnsupportedSnapshotCompression)
 			}
 		}
 		if err := db.checkHardStateLocked(updates, i); err != nil {
@@ -1252,12 +1340,12 @@ func (db *DB) validateBatchLocked(updates []logdb.Update) error {
 		// index 1, so an entry at index 0 is refused as memdb refuses it.
 		floor := shard.compactedTo[key]
 		if first := u.Entries[0].Index; first <= floor {
-			return &logdb.EntriesBelowCompactionFloorError{
+			return hardstate.RefuseShard(u.ShardID, &logdb.EntriesBelowCompactionFloorError{
 				ShardID:     u.ShardID,
 				ReplicaID:   u.ReplicaID,
 				FirstIndex:  first,
 				CompactedTo: floor,
-			}
+			})
 		}
 	}
 	return nil
@@ -1307,13 +1395,14 @@ func priorBatchState(updates []logdb.Update, i int) (logdb.State, bool) {
 
 // refuseRetiredBatch applies refuseRetired to every Update of a batch, so a
 // batch naming a retired replica is refused whole, before anything is written.
+// The refusal names the retired replica's shard (hardstate.RefuseShard).
 func (db *DB) refuseRetiredBatch(updates []logdb.Update) error {
 	if db.retired.size.Load() == 0 {
 		return nil
 	}
 	for i := range updates {
 		if err := db.refuseRetired(nodeKey{ShardID: updates[i].ShardID, ReplicaID: updates[i].ReplicaID}); err != nil {
-			return err
+			return hardstate.RefuseShard(updates[i].ShardID, err)
 		}
 	}
 	return nil
@@ -1474,8 +1563,9 @@ func (s *walShard) recover() error {
 		// new records would reuse the orphans' ID range, and any orphan that
 		// lingers on disk (a failed delete, or a deletion resurrected by a
 		// crash before the directory fsync) would be ordered AFTER freshly
-		// written segments on the next recovery — its stale HardState would
-		// win last-writer-wins replay and regress term/vote.
+		// written segments on the next recovery — its stale state record would
+		// be merged as the last one and could replace the vote of the same
+		// term and the commit index.
 		if segID >= s.nextSegmentID {
 			s.nextSegmentID = segID + 1
 		}
@@ -1665,6 +1755,9 @@ func (s *walShard) persistMergedStates(retired func(nodeKey) bool) error {
 	})
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// The samples stay queued until the open has finished (Open drains
+	// them), so a collector that ends abnormally cannot stop the open
+	// half way.
 	var pending pendingMemUpdates
 	var cp shardCheckpoint
 	for _, key := range keys {
@@ -2259,18 +2352,19 @@ const (
 	payloadTypeLogHold byte = 0x0f
 )
 
-// ErrUnsupportedSnapshotCompression is returned when a snapshot record
-// declares a compression algorithm this binary cannot decompress. Recovering
-// the artifact would hand the state machine bytes in an unknown encoding, so
-// replay fails instead.
-var ErrUnsupportedSnapshotCompression = errors.New(
-	"waldb: snapshot record declares an unsupported compression algorithm")
+// ErrUnsupportedSnapshotCompression is returned when a snapshot declares a
+// compression algorithm this binary cannot decompress. Recovering the
+// artifact would hand the state machine bytes in an unknown encoding, so
+// replay fails on such a record, and SaveSnapshot and SaveState refuse such a
+// snapshot before anything is written: a record replay refuses must never
+// become durable.
+var ErrUnsupportedSnapshotCompression = hardstate.ErrUnsupportedSnapshotCompression
 
 // ErrUnsupportedMembershipVersion is returned when a current-format
-// snapshot record carries a membership section whose version byte is not
-// membershipSectionVersion. Fatal: the section's fields cannot be located
-// without knowing its layout, and accepting an empty membership instead
-// would strip the node's configuration.
+// snapshot record carries a membership section whose version byte is outside
+// the read set (acceptsMembershipSectionVersion). Fatal: the section's fields
+// cannot be located without knowing its layout, and accepting an empty
+// membership instead would strip the node's configuration.
 var ErrUnsupportedMembershipVersion = errors.New(
 	"waldb: snapshot record membership section has unsupported version")
 
@@ -2550,29 +2644,26 @@ func (s *walShard) replayState(data []byte, segID uint64) error {
 // [NumRemovedIdentities:4]{ [ReplicaID:8][IdentityLen:4][Identity:N] }...
 const snapshotRecordBaseSize = 8 + 8 + 8 + 8 + 8 + 8 + 8 + 2 + 4 // 62 bytes
 
-// membershipSectionV1 is the one layout revision this binary reads or writes
-// for the membership section of a snapshot record.
+// membershipSectionV1 is layout revision 1 of the membership section of a
+// snapshot record.
 //
-// It is 1 because the project is PRE-RELEASE and every format in the repository
-// is pinned at 1 until the first production release: a layout change is made in
-// place, the consuming repos are rebuilt to match, and development clusters are
-// wiped and re-synced rather than migrated. See the compatibility contract in the proto package comment.
+// A layout change takes a new number and never reuses this one, and the build
+// that makes it still reads the previous layout. See "Format versioning" in
+// docs/compatibility/architecture.md.
 const membershipSectionV1 byte = 1
 
 // membershipSectionVersion is the layout revision this binary WRITES for the
 // membership section of a snapshot record, stored as the section's first byte.
-// Replay READS it and previousMembershipSectionVersion, a closed set (see
-// acceptsMembershipSectionVersion). It mirrors the
-// proto.Membership version byte and moves in lockstep with payloadTypeSnapshot:
+// Replay reads this revision and previousMembershipSectionVersion. It mirrors
+// the proto.Membership version byte and moves in lockstep with payloadTypeSnapshot:
 // the payload type discriminates records, this byte discriminates the section
 // within a record.
 //
-// The byte is retained through the pinned period rather than dropped, for the
-// reason the proto package comment gives: a format with no in-band
-// discriminator cannot be superseded at 1.0, and a section that skipped it
-// would begin at ConfigChangeID, whose low byte is indistinguishable from a
-// version. Refusing anything outside that set turns a commit skew into a
-// clean recovery failure instead of fields read at the wrong offsets.
+// A format with no in-band discriminator cannot be superseded, and a section
+// without the byte would begin at ConfigChangeID, whose low byte is
+// indistinguishable from a version. Refusing any value outside the read set
+// turns a version skew into a clean recovery failure instead of fields read at
+// the wrong offsets.
 const membershipSectionVersion byte = membershipSectionV1
 
 // previousMembershipSectionVersion is the second member of the closed read
@@ -2832,10 +2923,10 @@ func (s *walShard) replaySnapshot(data []byte, segID uint64) error {
 			"segment_id", segID, "remaining", len(data)-pos, "minimum", minMembershipSize)
 		return ErrTruncatedSnapshotRecord
 	}
-	// Defense in depth behind the payload-type gate, on EXACT equality: a
-	// section version other than the one this binary writes means the record is
-	// corrupt or was produced by a binary built from a different pre-release
-	// commit, and its fields must not be interpreted at this layout's offsets.
+	// Defense in depth behind the payload-type gate: a section version outside
+	// the read set means the record is corrupt or was written by a build whose
+	// layout this one does not know, and its fields must not be interpreted at
+	// this layout's offsets.
 	sectionVersion := data[pos]
 	if !acceptsMembershipSectionVersion(sectionVersion) {
 		slog.Error("waldb: snapshot record membership section has unsupported version",
@@ -2848,6 +2939,13 @@ func (s *walShard) replaySnapshot(data []byte, segID uint64) error {
 	pos += 8
 	membership.MaxWitnesses = binary.LittleEndian.Uint64(data[pos:])
 	pos += 8
+	// The writer emits the policy flag as 0 or 1 only; any other byte is a
+	// corrupt record, never read as either value.
+	if data[pos] > 1 {
+		slog.Error("waldb: snapshot record membership policy flag is not 0 or 1",
+			"segment_id", segID, "flag", data[pos])
+		return ErrTruncatedSnapshotRecord
+	}
 	membership.RequireFullReplicaMajority = data[pos] == 1
 	pos++
 
@@ -2945,10 +3043,11 @@ func (s *walShard) replaySnapshot(data []byte, segID uint64) error {
 // For each addr: [ReplicaID:8][AddrLen:4][Addr:N]
 // [DataDirLen:4][DataDir:N]
 //
-// The DataDir field is a TRAILING extension: records written before it existed
-// end at the address map, and replayBootstrap treats that as DataDir "". A
-// record written by this version always carries the length prefix, so a
-// zero-length DataDir is still explicit on the wire.
+// The DataDir field is the record's last field, and every record this
+// version writes carries its length prefix, so a zero-length DataDir is
+// explicit on the wire. A record that ends at the address map, without the
+// field, is refused by replayBootstrap as truncated
+// (ErrTruncatedBootstrapRecord), never read as DataDir "".
 const bootstrapRecordBaseSize = 8 + 8 + 1 + 8 + 4 // 29 bytes
 
 // bootstrapDataDirLenSize is the length prefix of the trailing DataDir field.
@@ -3230,29 +3329,25 @@ func (s *walShard) rotateSegment() error {
 	if s.activeSegment != nil {
 		// Sync to stable storage BEFORE closing. In batchMode, this is the
 		// path that ensures the old segment's data survives a crash.
-		if !s.opts.noSync {
-			if err := s.activeSegment.Sync(); err != nil {
-				if s.poison != nil {
-					s.poison(err)
-				}
-				return err
-			}
+		d, synced, err := s.syncActiveSegment()
+		if synced {
+			s.pendingFsync = append(s.pendingFsync, d)
 		}
-		if err := s.activeSegment.Close(); err != nil {
+		if err != nil {
+			return err
+		}
+		if err := s.closeActiveSegment(true); err != nil {
 			// segment.Close marks the segment closed before it can fail,
 			// so keeping it installed would wedge the shard: every later
-			// write would hit ErrClosed with no recovery path. Drop the
-			// segment so the next write creates a fresh one via
-			// ensureActiveSegment. The data is already durable from the
-			// Sync above; a failed flush rewrites bytes Sync persisted,
-			// and a failed truncate only leaves pre-allocated zero space,
-			// which replays to nothing. A failed closing fdatasync is the
-			// exception: it is a Sync failure by another name, and gets
-			// the same fail-stop.
-			s.activeSegment = nil
-			if errors.Is(err, errSegmentCloseSync) && s.poison != nil {
-				s.poison(err)
-			}
+			// write would hit ErrClosed with no recovery path.
+			// closeActiveSegment has already dropped the segment, so the
+			// next write creates a fresh one via ensureActiveSegment. The
+			// data is already durable from the Sync above; a failed flush
+			// rewrites bytes Sync persisted, and a failed truncate only
+			// leaves pre-allocated zero space, which replays to nothing. A
+			// failed closing fdatasync is the exception: it is a Sync
+			// failure by another name, and gets the same fail-stop
+			// (closeActiveSegment poisons on it).
 			slog.Warn("waldb: segment close failed during rotation; discarding segment handle",
 				"dir", s.dir,
 				"segment_id", s.activeSegmentID,
@@ -3260,7 +3355,6 @@ func (s *walShard) rotateSegment() error {
 			)
 			return err
 		}
-		s.activeSegment = nil
 	}
 	return s.ensureActiveSegment()
 }
@@ -3554,35 +3648,40 @@ func (s *walShard) writeRecord(data []byte) (recordLanding, error) {
 	// above, so this names the segment that actually holds the record.
 	landing := recordLanding{segID: s.activeSegmentID, epoch: writeEpoch, pinnedEpoch: pinnedEpoch}
 
-	if s.metrics != nil {
-		s.metrics.IncWriteBytes(int64(len(writeData)))
-	}
+	// Queued, not reported: the caller reports it with the fsync samples
+	// once it has committed the write or rolled it back.
+	s.pendingWriteBytes += int64(len(writeData))
 
 	if !s.opts.noSync && !s.batchMode {
 		fsyncStart := time.Now()
 		syncErr := s.activeSegment.Sync()
-		if s.metrics != nil {
-			s.metrics.ObserveFsyncLatency(time.Since(fsyncStart))
-		}
+		fsyncLatency := time.Since(fsyncStart)
 		if syncErr != nil {
 			// The record was written but its durability cannot be
 			// established. Fail-stop: see DB.poison. The caller returns
 			// without reaching its commit point, so apply the epoch here —
 			// the record may be on disk and its DEK must stay retained.
+			// Both happen before the collector is called (the deferred
+			// observePendingMetrics), so an abnormal exit of the collector
+			// cannot skip them.
 			s.commitEpoch(landing)
 			landing.pinnedEpoch = 0 // consumed by commitEpoch
 			if s.poison != nil {
 				s.poison(syncErr)
 			}
+			s.pendingFsync = append(s.pendingFsync, fsyncLatency)
 			return landing, syncErr
 		}
+		s.pendingFsync = append(s.pendingFsync, fsyncLatency)
 	}
 	return landing, nil
 }
 
 // syncSegment flushes the active segment to stable storage. This is the
 // "sync phase" of a batched write, called after all records have been
-// buffered with batchMode enabled. The caller must hold s.mu.
+// buffered with batchMode enabled. The caller must hold s.mu. The
+// latency sample is only queued: the caller observes it once its write is
+// settled (observePendingMetrics).
 //
 // A sync failure here poisons the owning DB (fail-stop): the batch's
 // records were already written to the segment, and after a failed
@@ -3590,18 +3689,77 @@ func (s *walShard) writeRecord(data []byte) (recordLanding, error) {
 // truncation can be established (fsyncgate). Rolling back is therefore
 // insufficient; the only safe continuation is crash recovery.
 func (s *walShard) syncSegment() error {
+	d, synced, err := s.syncActiveSegment()
+	if synced {
+		s.pendingFsync = append(s.pendingFsync, d)
+	}
+	return err
+}
+
+// syncActiveSegment is syncSegment without the metrics collector: it fsyncs
+// the active segment, poisons the DB when the sync fails, and returns the
+// sync's latency for the caller to observe (observeFsync) once it holds every
+// result it waits for. synced is false when no sync was issued (noSync, or
+// no active segment). The caller must hold s.mu.
+func (s *walShard) syncActiveSegment() (d time.Duration, synced bool, err error) {
 	if s.opts.noSync || s.activeSegment == nil {
-		return nil
+		return 0, false, nil
 	}
 	fsyncStart := time.Now()
-	syncErr := s.activeSegment.Sync()
+	err = s.activeSegment.Sync()
+	d = time.Since(fsyncStart)
+	if err != nil && s.poison != nil {
+		s.poison(err)
+	}
+	return d, true, err
+}
+
+// observeFsync hands one fsync latency to the metrics collector. It is called
+// only once the state the sync decides is settled (the shard poisoned on a
+// failed sync, every parallel result collected), so a collector that panics
+// or exits its goroutine loses no result and skips no fail-stop.
+func (s *walShard) observeFsync(d time.Duration) {
 	if s.metrics != nil {
-		s.metrics.ObserveFsyncLatency(time.Since(fsyncStart))
+		s.metrics.ObserveFsyncLatency(d)
 	}
-	if syncErr != nil && s.poison != nil {
-		s.poison(syncErr)
+}
+
+// observePendingMetrics hands the queued byte count (pendingWriteBytes) and
+// every queued fsync latency (pendingFsync) to the metrics collector. Both
+// queues are emptied before the first call, so a collector that ends
+// abnormally drops the remaining samples and nothing else. writeRecord only
+// queues them: every caller holding s.mu calls this (deferred, before the
+// unlock) once its write is committed or rolled back.
+func (s *walShard) observePendingMetrics() {
+	pending := s.pendingFsync
+	s.pendingFsync = nil
+	n := s.pendingWriteBytes
+	s.pendingWriteBytes = 0
+	if n != 0 && s.metrics != nil {
+		s.metrics.IncWriteBytes(n)
 	}
-	return syncErr
+	for _, d := range pending {
+		s.observeFsync(d)
+	}
+}
+
+// observeOpenMetrics reports the samples an open queued. It takes s.mu
+// itself and releases it even when the collector ends abnormally, so the
+// failed open's cleanup (closeAfterFailedOpen) can take it again.
+func (s *walShard) observeOpenMetrics() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.observePendingMetrics()
+}
+
+// takePendingFsync empties pendingFsync under s.mu and returns its samples,
+// for a caller that observes them after releasing the lock (DB.Close).
+func (s *walShard) takePendingFsync() []time.Duration {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	pending := s.pendingFsync
+	s.pendingFsync = nil
+	return pending
 }
 
 // close closes the active segment and releases resources. It takes s.mu so
@@ -3617,11 +3775,32 @@ func (s *walShard) close() error {
 	s.closed = true
 	s.releaseHeldPins()
 	if s.activeSegment != nil {
-		err := s.activeSegment.Close()
-		s.activeSegment = nil
-		return err
+		return s.closeActiveSegment(false)
 	}
 	return nil
+}
+
+// closeActiveSegment drops the active segment from the shard and closes it.
+// When the close issues an fdatasync (not noSync) its latency is queued as an
+// fsync's (pendingFsync): segment.Close makes the segment's last sync mark
+// durable with one, and the sample spans that close (flush, fdatasync and
+// truncate). The segment is dropped before the close, and the sample is only
+// queued, so the collector is never called while the shard still holds a
+// closed segment; the caller observes it once its write is settled
+// (observePendingMetrics). When poisonSync is set and the closing fdatasync
+// failed, the DB is poisoned. The caller must hold s.mu.
+func (s *walShard) closeActiveSegment(poisonSync bool) error {
+	seg := s.activeSegment
+	s.activeSegment = nil
+	start := time.Now()
+	err := seg.Close()
+	if poisonSync && errors.Is(err, errSegmentCloseSync) && s.poison != nil {
+		s.poison(err)
+	}
+	if !s.opts.noSync {
+		s.pendingFsync = append(s.pendingFsync, time.Since(start))
+	}
+	return err
 }
 
 // releaseHeldPins releases every seal pin the shard holds (see pinnedEpochs).
@@ -3659,7 +3838,14 @@ func (s *walShard) closeAfterFailedOpen() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	remove := s.openCreatedSegmentValid &&
+	// A shard whose collection unlinked segments without a directory flush
+	// proving the unlinks keeps the segment: its number is the only record
+	// that numbers up to it were used, and a crash can bring an unlinked
+	// segment back, which must sort below whatever the next open writes
+	// (recover). Removing it would let the next open start again at a
+	// number an unlinked segment still holds.
+	remove := !s.unlinkUnsynced &&
+		s.openCreatedSegmentValid &&
 		s.activeSegment != nil &&
 		s.activeSegment.ID() == s.openCreatedSegment &&
 		s.activeSegment.RecordCount() == 0
@@ -3731,6 +3917,35 @@ func syncDirFS(filesystem FS, dir string) error {
 		return &DirSyncError{Dir: dir, Err: err}
 	}
 	return nil
+}
+
+// syncDirAfterUnlink is syncDirFS for the directory sync that makes a
+// garbage-collection pass's unlinks durable, and tells its failures apart.
+// flushFailed reports that the directory was opened and its flush failed:
+// the kernel may then have dropped the dirty directory state, so no later
+// sync that succeeds proves the unlinks durable (fsyncgate), and the caller
+// poisons the DB. An open that fails (or a close after a flush that
+// succeeded) changes nothing on disk and issues no flush, so it is returned
+// with flushFailed false and the sync is tried again at the next compaction.
+func syncDirAfterUnlink(filesystem FS, dir string) (flushFailed bool, err error) {
+	d, err := filesystem.Open(dir)
+	if err != nil {
+		return false, &DirSyncError{Dir: dir, Err: err}
+	}
+	var syncErr error
+	if ms, ok := d.(FileMetadataSyncer); ok {
+		syncErr = ms.SyncMetadata()
+	} else {
+		syncErr = d.Sync()
+	}
+	closeErr := d.Close()
+	if syncErr != nil {
+		return true, &DirSyncError{Dir: dir, Err: syncErr}
+	}
+	if closeErr != nil {
+		return false, &DirSyncError{Dir: dir, Err: closeErr}
+	}
+	return false, nil
 }
 
 // getShard returns the WAL shard for the given Raft shardID.
@@ -3835,6 +4050,18 @@ func (db *DB) SaveState(updates []logdb.Update) error {
 			}
 		}
 	}()
+	// The batch's byte count and fsync latencies (each shard's sync, and the
+	// sync and close of a segment a write rotated out) are observed only
+	// here, after the batch is committed or rolled back and before the locks
+	// are released: a collector that panics or exits its goroutine then
+	// leaves no shard half rotated and no batch half applied.
+	defer func() {
+		for idx := 0; idx < DefaultShardCount; idx++ {
+			if touched[idx] {
+				db.shards[idx].observePendingMetrics()
+			}
+		}
+	}()
 	if err := db.writeGateLocked(); err != nil {
 		return err
 	}
@@ -3875,9 +4102,7 @@ func (db *DB) SaveState(updates []logdb.Update) error {
 			}
 		}
 
-		shard.batchMode = true
-		err := shard.saveUpdate(u, &pending[shardIdx], &checkpoints[shardIdx])
-		shard.batchMode = false
+		err := shard.saveBatchedUpdate(u, &pending[shardIdx], &checkpoints[shardIdx])
 		if err != nil {
 			return db.rollbackBatch(&checkpoints, &pending, err)
 		}
@@ -4301,6 +4526,15 @@ func truncateClosedSegment(ds *walShard, segID uint64, size int64) error {
 	return f.Close()
 }
 
+// shardSyncResult is one shard's result in syncDirtyShardsLocked's parallel
+// sync.
+type shardSyncResult struct {
+	shard   *walShard
+	latency time.Duration
+	synced  bool
+	err     error
+}
+
 // syncDirtyShardsLocked fsyncs every dirty shard's active segment to stable
 // storage. The caller MUST already hold every dirty shard's mu (the SaveState
 // batch holds all touched shard locks for its whole lifecycle), so this never
@@ -4309,36 +4543,67 @@ func truncateClosedSegment(ds *walShard, segID uint64, size int64) error {
 // fdatasyncs run concurrently to bound batch latency; each goroutine touches a
 // distinct shard whose lock the caller holds (excluding all other accessors),
 // and the go statement establishes happens-before from the Phase 1 writes, so
-// the concurrent syncSegment calls are race-free.
+// the concurrent syncActiveSegment calls are race-free. No metrics
+// collector is called here: each shard's latency is queued (pendingFsync)
+// and SaveState observes it once the batch is settled.
 func syncDirtyShardsLocked(dirtyShards *[DefaultShardCount]*walShard, dirtyCount int) error {
 	if dirtyCount == 1 {
 		// Fast path: single shard, avoid goroutine overhead.
 		for i := range dirtyShards {
 			if dirtyShards[i] != nil {
-				return dirtyShards[i].syncSegment()
+				d, synced, err := dirtyShards[i].syncActiveSegment()
+				if synced {
+					dirtyShards[i].pendingFsync = append(dirtyShards[i].pendingFsync, d)
+				}
+				return err
 			}
 		}
 		return nil
 	}
 	if dirtyCount > 1 {
 		// Parallel sync across shards — each fdatasync runs concurrently.
-		errCh := make(chan error, dirtyCount)
+		// The goroutines call no metrics collector: a collector that panicked
+		// in one would end the process, and one that called runtime.Goexit
+		// would leave its result unsent and this loop waiting forever. Each
+		// failed shard is poisoned inside its goroutine (syncActiveSegment),
+		// and the latencies are queued here once every result is in.
+		resCh := make(chan shardSyncResult, dirtyCount)
 		for i := range dirtyShards {
 			if dirtyShards[i] != nil {
 				go func(s *walShard) {
-					errCh <- s.syncSegment()
+					d, synced, err := s.syncActiveSegment()
+					resCh <- shardSyncResult{shard: s, latency: d, synced: synced, err: err}
 				}(dirtyShards[i])
 			}
 		}
+		results := make([]shardSyncResult, 0, dirtyCount)
 		var firstErr error
 		for range dirtyCount {
-			if err := <-errCh; err != nil && firstErr == nil {
-				firstErr = err
+			r := <-resCh
+			results = append(results, r)
+			if r.err != nil && firstErr == nil {
+				firstErr = r.err
+			}
+		}
+		for _, r := range results {
+			if r.synced {
+				r.shard.pendingFsync = append(r.shard.pendingFsync, r.latency)
 			}
 		}
 		return firstErr
 	}
 	return nil
+}
+
+// saveBatchedUpdate is saveUpdate in batchMode: the records are written
+// without their fdatasync, which the batch issues once for every shard
+// (syncDirtyShardsLocked). batchMode is reset in a defer, so a write that
+// ends abnormally cannot leave the shard skipping the fsync of every later
+// single write. The caller must hold s.mu.
+func (s *walShard) saveBatchedUpdate(u *logdb.Update, pending *pendingMemUpdates, cp *shardCheckpoint) error {
+	s.batchMode = true
+	defer func() { s.batchMode = false }()
+	return s.saveUpdate(u, pending, cp)
 }
 
 // saveUpdate writes a single Update to this shard's WAL and stages in-memory
@@ -4678,6 +4943,11 @@ func (s *walShard) writeSnapshot(key nodeKey, shardID, replicaID uint64, ss logd
 	// unreadable — the node could never start again.
 	if err := checkMembershipSize(ss.Membership); err != nil {
 		return err
+	}
+	// Likewise the compression: replay refuses a record whose value is not
+	// valid (replaySnapshot).
+	if !ss.Compression.IsValid() {
+		return ErrUnsupportedSnapshotCompression
 	}
 	if err := s.ensureActiveSegment(); err != nil {
 		return err
@@ -5069,6 +5339,8 @@ func (db *DB) RemoveEntriesTo(shardID, replicaID, index uint64) error {
 
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
+	// Metrics are reported once the write is committed or rolled back.
+	defer shard.observePendingMetrics()
 	if err := db.writeGateLocked(); err != nil {
 		return err
 	}
@@ -5087,7 +5359,12 @@ func (db *DB) RemoveEntriesTo(shardID, replicaID, index uint64) error {
 	// then survive restart. Callers can lower the floor legitimately only by
 	// removing the node. Reading compactedTo under shard.mu alone is sufficient:
 	// every mutator of it holds shard.mu as well.
-	if cur, ok := shard.compactedTo[key]; ok && index <= cur {
+	//
+	// A node without a floor reads as floor 0, so index 0 writes nothing: a
+	// floor of 0 is no floor, and recording it would write a record and pin
+	// its segment for nothing; it would also create a node that ListNodeInfo
+	// then lists, as memdb does not.
+	if index <= shard.compactedTo[key] {
 		return nil
 	}
 
@@ -5216,10 +5493,16 @@ func (db *DB) Compact(shardID, _ uint64) error {
 	// fatal WALDecryptError with the DEK already gone — the node cannot start
 	// at all. Deferring the floor raise is always safe; raising it on an
 	// unproven deletion is not.
-	// An earlier pass whose sync failed left unlinks to make durable too.
+	// An earlier pass whose directory could not be opened left unlinks to
+	// make durable too. A flush that failed is fail-stop (syncDirAfterUnlink):
+	// a later flush that succeeds would be taken as proof that these unlinks
+	// are durable, raising the epoch floor and settling the replacement notes
+	// on it, and it proves nothing. An open that failed issued no flush, so
+	// it is returned and tried again at the next compaction.
 	dirSynced := true
-	if deleted > 0 || shard.unlinkUnsynced {
-		syncErr := syncDirFS(shard.fs, shard.dir)
+	retriedUnlink := shard.unlinkUnsynced
+	if deleted > 0 || retriedUnlink {
+		flushFailed, syncErr := syncDirAfterUnlink(shard.fs, shard.dir)
 		shard.unlinkUnsynced = syncErr != nil
 		if syncErr != nil {
 			dirSynced = false
@@ -5227,8 +5510,14 @@ func (db *DB) Compact(shardID, _ uint64) error {
 				"skipping epoch-floor recompute so an unproven deletion cannot purge a live DEK",
 				"shard_dir", shard.dir,
 				"shard_id", shardID,
+				"flush_failed", flushFailed,
 				"error", syncErr,
 			)
+			if flushFailed {
+				db.poison(syncErr)
+				syncErr = errors.Join(ErrDBPoisoned, syncErr)
+			}
+			err = errors.Join(err, syncErr)
 		}
 	}
 
@@ -5239,9 +5528,10 @@ func (db *DB) Compact(shardID, _ uint64) error {
 	// floor past an epoch that segment still needs. The recompute is skipped
 	// entirely when GC failed (conservative: a too-low floor only defers DEK
 	// purging, never breaks recovery) and only needed when segments were
-	// actually deleted and a barrier is configured (otherwise segmentEpochs is
-	// empty).
-	if err == nil && deleted > 0 && dirSynced && shard.barrier != nil {
+	// actually deleted — by this pass, or by an earlier one whose directory
+	// sync this pass made good — and a barrier is configured (otherwise
+	// segmentEpochs is empty).
+	if err == nil && (deleted > 0 || retriedUnlink) && dirSynced && shard.barrier != nil {
 		shard.recomputeMinWriteEpochFromDisk()
 	}
 	shard.settleReplacementsLocked(durableSurvivors(comp.survivors, err == nil && dirSynced))
@@ -5285,9 +5575,16 @@ func (db *DB) SaveSnapshot(shardID, replicaID uint64, snapshot logdb.Snapshot) e
 	if err := snapshot.CheckBounds(); err != nil {
 		return err
 	}
+	// A compression replay refuses is refused here, before the checkpoint
+	// below can create a segment (writeSnapshot checks it as well).
+	if !snapshot.Compression.IsValid() {
+		return ErrUnsupportedSnapshotCompression
+	}
 
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
+	// Metrics are reported once the write is committed or rolled back.
+	defer shard.observePendingMetrics()
 	if err := db.writeGateLocked(); err != nil {
 		return err
 	}
@@ -5417,6 +5714,10 @@ func (s *walShard) reclaimSegmentsLocked(op string, logAttrs ...any) {
 	}
 	comp := newCompactor(s.fs, s.dir, s.opts.blockSize)
 	comp.survivors = s.replacementSurvivors()
+	// Until the directory sync below succeeds no unlink is proven durable.
+	// The flag is set first so that it also holds when a call below ends
+	// abnormally: the clean-up of a failed open then keeps the segment number.
+	s.unlinkUnsynced = true
 	_, gcErr := comp.GarbageCollect(liveSegments, s.activeSegmentID, s.committedSegmentHWM)
 	if gcErr != nil {
 		slog.Warn("waldb: garbage collection failed after "+op,
@@ -5428,13 +5729,17 @@ func (s *walShard) reclaimSegmentsLocked(op string, logAttrs ...any) {
 	// rationale in Compact: raising the floor on an unlink that a crash can
 	// undo lets the engine purge a DEK the resurrected segment still needs,
 	// and the next restart fails with WALDecryptError.
+	// A flush that failed is fail-stop, an open that failed is tried again at
+	// the next compaction, exactly as in Compact (syncDirAfterUnlink).
 	dirSynced := true
-	if err := syncDirFS(s.fs, s.dir); err != nil {
-		s.unlinkUnsynced = true
+	if flushFailed, err := syncDirAfterUnlink(s.fs, s.dir); err != nil {
 		dirSynced = false
 		slog.Warn("waldb: directory sync failed after "+op+"; "+
 			"skipping epoch-floor recompute so an unproven deletion cannot purge a live DEK",
-			append([]any{"shard_dir", s.dir, "error", err}, logAttrs...)...)
+			append([]any{"shard_dir", s.dir, "flush_failed", flushFailed, "error", err}, logAttrs...)...)
+		if flushFailed && s.poison != nil {
+			s.poison(err)
+		}
 	}
 
 	// Recompute minWriteEpoch from the segments that actually survived ON
@@ -5580,6 +5885,8 @@ func (db *DB) saveBootstrap(shardID, replicaID uint64, bootstrap logdb.Bootstrap
 
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
+	// Metrics are reported once the write is committed or rolled back.
+	defer shard.observePendingMetrics()
 	if err := db.writeGateLocked(); err != nil {
 		return err
 	}
@@ -5652,6 +5959,8 @@ func (db *DB) saveLogHold(shardID, replicaID uint64, hold logdb.LogHold) error {
 
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
+	// Metrics are reported once the write is committed or rolled back.
+	defer shard.observePendingMetrics()
 	if err := db.writeGateLocked(); err != nil {
 		return err
 	}
@@ -5728,6 +6037,14 @@ func (db *DB) Close() error {
 	if db.lock != nil {
 		if err := db.lock.Close(); err != nil && firstErr == nil {
 			firstErr = err
+		}
+	}
+	// The close samples are observed only once every shard is closed and the
+	// lock released, so a collector that ends abnormally leaves no shard
+	// open.
+	for i := 0; i < DefaultShardCount; i++ {
+		for _, d := range db.shards[i].takePendingFsync() {
+			db.shards[i].observeFsync(d)
 		}
 	}
 	return firstErr
@@ -6049,7 +6366,7 @@ func (s *walShard) setHoldSegment(key nodeKey, segID uint64) {
 	s.metaSegments[key] = m
 }
 
-// clearMetaSegmentPins removes any State/Snapshot/Bootstrap/Compact pin that
+// clearMetaSegmentPins removes any State/Snapshot/Bootstrap/Compact/Hold pin that
 // points at segID, resetting both the field and its presence flag.
 // Used when a segment is discarded (truncation-recovery cleanup) so no
 // phantom pin to a non-existent segment lingers in metaSegments. An entry
@@ -6105,12 +6422,13 @@ func (s *walShard) advanceCommittedHWM(segID uint64) {
 	}
 }
 
-// addMetaSegmentsToLive folds every tracked State/Snapshot/Bootstrap/Compact
+// addMetaSegmentsToLive folds every tracked State/Snapshot/Bootstrap/Compact/Hold
 // segment ID for all live nodes into liveSegments. These record types are
 // never tracked by an entry index, so they must be pinned explicitly before
 // garbage collection or the sole durable copy of a node's
-// State/Snapshot/Bootstrap/Compact record could be deleted. This only READS metaSegments, and every mutator of it holds s.mu,
-// so holding s.mu alone is sufficient exclusion (see walShard).
+// State/Snapshot/Bootstrap/Compact/Hold record could be deleted. This only READS
+// metaSegments, and every mutator of it holds s.mu, so holding s.mu alone is
+// sufficient exclusion (see walShard).
 func (s *walShard) addMetaSegmentsToLive(liveSegments map[uint64]bool) {
 	for _, m := range s.metaSegments {
 		if m.hasState {
