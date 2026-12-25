@@ -71,11 +71,10 @@ const maxSnapshotMetaFileLen = snapshotMetaHeaderSize + maxSnapshotMetaBodyLen
 //
 // # Evolution rule
 //
-// snapshotMetaVersion is pinned at its current value until the first stable
-// v1 release, like every format version in this repository. Until then a
-// layout change is made IN PLACE, with every writer and reader updated in
-// lockstep and development data directories wiped rather than migrated; the
-// version is not incremented to record pre-release churn.
+// From v1.0.0-rc.2 the layout never changes in place, like every persisted
+// format in this repository: a layout change bumps snapshotMetaVersion, and the
+// new build reads both the old and the new number (see the package comment of
+// pkg/proto, constants.go).
 //
 // A version outside the read set is refused before any field is read. Within
 // the read set the reader is driven by the recorded body length: a field

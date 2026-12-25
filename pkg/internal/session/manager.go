@@ -498,9 +498,7 @@ func marshalSession(w io.Writer, sess *clientSession) error {
 	// resets on every restore: the restored sessions would all read as
 	// ownerless, their owners' counts would come back at zero, and a replica
 	// that recovered from a snapshot would admit registrations its peers refuse
-	// — the exact divergence the cap is replicated to avoid. The wire format is
-	// pinned at v1 pre-release, so the layout is changed in place and both sides
-	// are updated in lockstep.
+	// — the exact divergence the cap is replicated to avoid.
 	binary.LittleEndian.PutUint64(buf[:8], sess.ownerID)
 	if _, err := w.Write(buf[:8]); err != nil {
 		return &MarshalError{Op: "write ownerID", Err: err}
@@ -508,9 +506,7 @@ func marshalSession(w io.Writer, sess *clientSession) error {
 
 	// registeredIndex. It must survive the snapshot or the incarnation floor
 	// in CheckDuplicate disappears on restore — which is exactly the path
-	// (restart, then a stale entry commits) the floor exists to close. The
-	// wire format is pinned at v1 pre-release, so the layout is changed in
-	// place and both sides are updated in lockstep.
+	// (restart, then a stale entry commits) the floor exists to close.
 	binary.LittleEndian.PutUint64(buf[:8], sess.registeredIndex)
 	if _, err := w.Write(buf[:8]); err != nil {
 		return &MarshalError{Op: "write registeredIndex", Err: err}

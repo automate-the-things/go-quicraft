@@ -66,8 +66,9 @@ already hold a section for the version. The recipe:
 0. Checks the version's form, the branch, a clean tree and the local `main`
    against the remote's `main` before any gate runs, and records that commit.
    The record of an earlier run is removed first, before any check, so no
-   later run reads it. A failed check writes nothing, and so does a `git status` that fails or a
-   version that is more than one line of the target's form.
+   later run reads it. A failed check writes nothing, and so does a
+   `git status` that fails or a version that is more than one line of the
+   target's form.
 1. Checks the wire version and the on-disk formats against the newest published
    tag that is not an alpha. Both scripts run in a temporary worktree of the
    recorded commit, never the checkout, so an uncommitted or unlanded edit to
@@ -180,6 +181,10 @@ and C in full. A fix is never carried on old evidence.
 
 Move go-qrdb to rc.2 before the candidate exists, so that only the last step of
 item 17 needs `<rc>`.
+
+The final candidate should already require a public go-enclave release (item 19).
+Moving to one later changes `go.mod`, and item 20 then asks for a new candidate
+and all of B and C again.
 
 ## D. Later, when go-trusted-platform is ready for v1
 
