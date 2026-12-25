@@ -209,6 +209,13 @@ func Repair(dir string, target RepairTarget, opts ...Option) (RepairResult, erro
 	// a hole where the cut was. That is the double-vote case syncDirFS exists
 	// for, arrived at from the one code path an operator drives by hand.
 	//
+	// The cut destroys acknowledged records, so the shard's acknowledged mark
+	// is left ahead of the log first: the next Open holds every replica of the
+	// shard (see acked.go). A crash before the cut leaves the corruption, and
+	// a re-run of the repair does the same again.
+	if err := markRepairedShard(o, dir, target.ShardIndex, target.SegmentID, cleanEnd); err != nil {
+		return RepairResult{}, err
+	}
 	// A failure from here on is reported with the segments already gone, so
 	// the operator's record of what this node lost is complete even when the
 	// repair stopped part way: a failed discard lists the segments it removed

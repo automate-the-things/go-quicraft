@@ -1301,6 +1301,69 @@ func TestConformanceHardStateNeverGoesBack(t *testing.T) {
 	})
 }
 
+// TestConformanceHardStateCommitMayGoBack: the commit index is outside the
+// hard-state guard. A cut log or a capped piggyback lowers it legitimately, in
+// the same term and in a later one, and the lowered value survives a reopen.
+func TestConformanceHardStateCommitMayGoBack(t *testing.T) {
+	forEachReopenableBackend(t, func(t *testing.T, r *reopener) {
+		const shardID, replicaID = uint64(40), uint64(1)
+		steps := []logdb.State{
+			{Term: 3, Vote: 2, Commit: 9},
+			{Term: 3, Vote: 2, Commit: 4},
+			{Term: 4, Vote: 0, Commit: 1},
+		}
+		for _, st := range steps {
+			if err := r.DB().SaveState([]logdb.Update{{ShardID: shardID, ReplicaID: replicaID, State: st}}); err != nil {
+				t.Fatalf("SaveState(%+v): %v", st, err)
+			}
+		}
+		r.Reopen(t)
+		got, err := readHardState(r.DB(), shardID, replicaID)
+		if err != nil {
+			t.Fatalf("GetState: %v", err)
+		}
+		if want := steps[len(steps)-1]; got != want {
+			t.Fatalf("GetState after reopen = %+v, want %+v", got, want)
+		}
+	})
+}
+
+// TestConformanceZeroStateChangesNothing: an all-zero state means "no state in
+// this update". It is never compared with the stored state, writes none, and
+// leaves the stored state as it was, across a reopen.
+func TestConformanceZeroStateChangesNothing(t *testing.T) {
+	forEachReopenableBackend(t, func(t *testing.T, r *reopener) {
+		const replicaID = uint64(1)
+		const fresh, seeded = uint64(41), uint64(42)
+		seed := logdb.State{Term: 6, Vote: 3, Commit: 2}
+		if err := r.DB().SaveState([]logdb.Update{{ShardID: seeded, ReplicaID: replicaID, State: seed}}); err != nil {
+			t.Fatalf("SaveState(seed): %v", err)
+		}
+		if err := r.DB().SaveState([]logdb.Update{
+			{ShardID: fresh, ReplicaID: replicaID},
+			{ShardID: seeded, ReplicaID: replicaID},
+		}); err != nil {
+			t.Fatalf("SaveState(zero states): %v", err)
+		}
+		check := func(when string) {
+			t.Helper()
+			if _, err := readHardState(r.DB(), fresh, replicaID); !errors.Is(err, logdb.ErrNoState) {
+				t.Fatalf("%s: GetState of a replica that only saw a zero state = %v, want ErrNoState", when, err)
+			}
+			got, err := readHardState(r.DB(), seeded, replicaID)
+			if err != nil {
+				t.Fatalf("%s: GetState: %v", when, err)
+			}
+			if got != seed {
+				t.Fatalf("%s: GetState = %+v after a zero state, want %+v", when, got, seed)
+			}
+		}
+		check("before reopen")
+		r.Reopen(t)
+		check("after reopen")
+	})
+}
+
 // TestConformanceHardStateRegressionRefusesTheWholeBatch pins that a hard
 // state going back refuses the whole batch: the entries of a healthy replica
 // listed before it are not stored either.

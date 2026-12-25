@@ -36,7 +36,9 @@ const (
 // repairCrashFS is the crash file system as one process sees it: once power
 // is cut (cut), every later call fails, because the process that was running
 // the repair is gone with the power. It can also fail one file's Truncate,
-// Sync or Remove, to drive the repair's error paths.
+// Sync or Remove, to drive the repair's error paths. A failSync of a shard
+// directory spares the sync that publishes the acknowledged mark (acked.go),
+// which Repair issues before it removes anything: it fails the ones after it.
 type repairCrashFS struct {
 	*crashFS
 	dead       atomic.Bool
@@ -44,6 +46,9 @@ type repairCrashFS struct {
 	failSync   map[string]error
 	failRemove map[string]error
 	failStat   map[string]error
+	// markDir is the directory an ACKED file was just renamed into and that
+	// was not opened since.
+	markDir string
 }
 
 func newRepairCrashFS(cfs *crashFS) *repairCrashFS {
@@ -84,7 +89,11 @@ func (r *repairCrashFS) Open(name string) (File, error) {
 		return nil, err
 	}
 	path := filepath.Clean(name)
-	return &repairCrashFile{File: f, fs: r, truncErr: r.failTrunc[path], syncErr: r.failSync[path]}, nil
+	syncErr := r.failSync[path]
+	if path == r.markDir {
+		syncErr, r.markDir = nil, ""
+	}
+	return &repairCrashFile{File: f, fs: r, truncErr: r.failTrunc[path], syncErr: syncErr}, nil
 }
 
 func (r *repairCrashFS) MkdirAll(path string, perm fs.FileMode) error {
@@ -125,7 +134,13 @@ func (r *repairCrashFS) Rename(oldpath, newpath string) error {
 	if r.dead.Load() {
 		return errCrashedFS
 	}
-	return r.crashFS.Rename(oldpath, newpath)
+	if err := r.crashFS.Rename(oldpath, newpath); err != nil {
+		return err
+	}
+	if filepath.Base(newpath) == ackedFilename {
+		r.markDir = filepath.Dir(filepath.Clean(newpath))
+	}
+	return nil
 }
 
 type repairCrashFile struct {
@@ -349,6 +364,9 @@ func TestRepair_CrashPoints(t *testing.T) {
 		// after checks the post-crash image before the repair is re-run.
 		after func(t *testing.T, c *repairCrashCase, cfs *crashFS)
 	}
+	// The acknowledged mark's own sync of the shard directory comes before the
+	// removals, so the directory sync point waits for the first removal.
+	var removing bool
 	points := []point{
 		{
 			name: "after the segments above are deleted",
@@ -378,7 +396,8 @@ func TestRepair_CrashPoints(t *testing.T) {
 		{
 			name: "at the shard directory sync after the removals",
 			at: func(c *repairCrashCase, op crashOp, path string) bool {
-				return op == crashOpDirSync && path == c.shardDir
+				removing = removing || (op == crashOpRemove && path == c.orphanPath(c.orphans[len(c.orphans)-1]))
+				return removing && op == crashOpDirSync && path == c.shardDir
 			},
 		},
 	}

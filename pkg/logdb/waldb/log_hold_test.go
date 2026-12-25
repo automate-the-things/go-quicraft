@@ -314,3 +314,106 @@ func TestGoldenRecordLogHold(t *testing.T) {
 		t.Fatalf("replayed hold = %+v (present %v), want %+v", got, ok, in)
 	}
 }
+
+// TestLogHold_DoesNotPinTheEpochFloor: a hold record written under an old seal
+// epoch is rewritten when the log is cut, so it keeps the epoch floor down
+// only until the rewrite lands and its old segment is reclaimed.
+func TestLogHold_DoesNotPinTheEpochFloor(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(dir, WithBlockSize(1024), WithMaxFileSize(64*1024), WithBarrier(newTestBarrier(t)))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer closeLogHoldDB(t, db)
+	hold := logdb.LogHold{Index: 30, Term: 2, Cause: logdb.LogHoldCauseLostAcknowledged}
+	if err := db.SaveLogHold(1, 1, hold); err != nil {
+		t.Fatalf("SaveLogHold: %v", err)
+	}
+	shard := db.getShard(1)
+	firstEpoch, _ := shardEpochState(shard)
+	if firstEpoch == 0 {
+		t.Fatal("the hold record carries no epoch; the test needs an encrypted record")
+	}
+	rotateBarrierTo(t, db, firstEpoch+1)
+	saveRotatingEntries(t, db, 1, 1, 1, 60)
+	if err := db.RemoveEntriesTo(1, 1, 60); err != nil {
+		t.Fatalf("RemoveEntriesTo: %v", err)
+	}
+	if err := db.Compact(1, 1); err != nil {
+		t.Fatalf("Compact: %v", err)
+	}
+	if floor, _ := shardEpochState(shard); floor <= firstEpoch {
+		t.Fatalf("epoch floor = %d after the hold was rewritten and its segment reclaimed, want above %d",
+			floor, firstEpoch)
+	}
+	wantLogHold(t, db, 1, 1, hold, true)
+}
+
+// TestLogHold_TornWriteKeepsPrevious: a hold write cut by a power loss before
+// it is durable leaves the previous hold, never a half record or none.
+func TestLogHold_TornWriteKeepsPrevious(t *testing.T) {
+	const root = "/mnt/torn-hold"
+	dir := filepath.Join(root, "wal")
+	cfs := newCrashFS(root)
+	open := func() *DB {
+		t.Helper()
+		db, err := Open(dir, WithFS(cfs), WithBlockSize(1024), WithMaxFileSize(64*1024))
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		return db
+	}
+	db := open()
+	first := logdb.LogHold{Index: 12, Term: 3, Cause: logdb.LogHoldCauseCommitAboveLog}
+	if err := db.SaveLogHold(1, 1, first); err != nil {
+		t.Fatalf("SaveLogHold(first): %v", err)
+	}
+	// The second record is written but the power goes before its fsync, and
+	// none of its unsynced pages reach the medium.
+	cfs.setWriteback(512, func(string, int) bool { return false })
+	cfs.setHook(func(op crashOp, path string) {
+		if op == crashOpSync && filepath.Ext(path) == ".log" {
+			cfs.setHook(nil)
+			cfs.Crash()
+		}
+	})
+	second := logdb.LogHold{Index: math.MaxUint64, Cause: logdb.LogHoldCauseRepair}
+	if err := db.SaveLogHold(1, 1, second); err == nil {
+		t.Fatal("SaveLogHold acknowledged a write that never reached the medium")
+	}
+	cfs.setWriteback(0, nil)
+
+	db = open()
+	defer closeLogHoldDB(t, db)
+	wantLogHold(t, db, 1, 1, first, true)
+}
+
+// TestReplay_RegressingHistoryOpens: replay does not check hard-state
+// successors, so a log whose saved states go back (an old build, a cut, a
+// repair) always opens. The guard then compares with what was recovered.
+func TestReplay_RegressingHistoryOpens(t *testing.T) {
+	dir := t.TempDir()
+	db := openLogHoldDB(t, dir)
+	high := logdb.State{Term: 9, Vote: 2, Commit: 4}
+	if err := db.SaveState([]logdb.Update{{ShardID: 1, ReplicaID: 1, State: high}}); err != nil {
+		t.Fatalf("SaveState: %v", err)
+	}
+	low := logdb.State{Term: 5, Vote: 1, Commit: 2}
+	writeRawStateRecord(t, db, 1, 1, low)
+	closeLogHoldDB(t, db)
+
+	db = openLogHoldDB(t, dir)
+	defer closeLogHoldDB(t, db)
+	got, _, err := db.ReadState(1, 1)
+	if err != nil {
+		t.Fatalf("ReadState: %v", err)
+	}
+	// Replay merges: the highest term and its vote, the last record's commit.
+	if want := (logdb.State{Term: 9, Vote: 2, Commit: low.Commit}); got != want {
+		t.Fatalf("recovered state = %+v, want the merged %+v", got, want)
+	}
+	next := logdb.State{Term: 10, Vote: 0, Commit: 2}
+	if err := db.SaveState([]logdb.Update{{ShardID: 1, ReplicaID: 1, State: next}}); err != nil {
+		t.Fatalf("SaveState above the recovered state: %v", err)
+	}
+}

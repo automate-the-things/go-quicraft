@@ -223,7 +223,9 @@ Every mutator of a `dataMu` field also holds `mu`.
   LOCK             exclusive lock while the store is open; never removed
   WALFORMAT        16-byte marker: block size + format version
   RETIRED          retired-replica registry (absent until a replica is removed)
+  ACKMARKS         says every shard directory with a segment has an ACKED mark
   shard-0/
+    ACKED          acknowledged mark: how far this WAL shard acknowledged writes
     COMPACTED      durable compaction floors (absent until a segment is reclaimed)
     000000.log
     000001.log
@@ -231,9 +233,9 @@ Every mutator of a `dataMu` field also holds `mu`.
   shard-15/
 ```
 
-Segments are named `%06d.log`, starting at 0. `WALFORMAT.tmp`, `RETIRED.tmp`
-and `COMPACTED.tmp` may appear while a file is being published. None of these
-names parses as a segment, so recovery ignores them.
+Segments are named `%06d.log`, starting at 0. `WALFORMAT.tmp`, `RETIRED.tmp`,
+`ACKMARKS.tmp`, `ACKED.tmp` and `COMPACTED.tmp` may appear while a file is being
+published. None of these names parses as a segment, so recovery ignores them.
 
 ### The format marker
 
@@ -283,6 +285,58 @@ rewritten whole on each retirement and published like the marker (temp, fsync,
 rename, directory fsync). A registry that is present but has the wrong length,
 magic or checksum fails `Open` with `ErrRetiredRegistryMalformed`: opening
 without it would hand retired IDs back.
+
+### The acknowledged mark
+
+```
+slot (32 bytes, twice): magic "QACK"[4] | crc32c:u32 | counter:u64 | segment:u64 | offset:u32 | flags:u32
+```
+
+One `ACKED` file per shard directory, two slots, little-endian, the CRC over
+bytes 8 to 32 of its slot. The valid slot with the higher counter is the mark. A
+write goes to the slot that does not hold the last flushed mark, so a torn write
+never costs that one. The mark names a position in the shard's log: every byte
+below it was flushed and may have been acknowledged. Flag 1 says `Repair` set it (`acked.go`).
+
+- **It never leads the log.** It moves after the flush that acknowledges a
+  write: in `SaveState` once every dirty shard of the batch is flushed, before
+  the batch takes effect, and after each standalone write's flush (the hold
+  writes included). It is not flushed per write: a lagging mark is safe. It is
+  flushed when a segment is closed and at most once a second. A failed mark
+  write poisons the database, as a failed flush does.
+- **It moves before bytes go.** A rollback that would cut below it first lowers
+  and flushes it. Garbage collection flushes it before it deletes a segment that
+  the mark, or the last flushed mark, names: a power loss can bring the flushed
+  one back. If that fails while `Open` finishes a node removal, `Open` fails with
+  `ErrDBPoisoned` and closes the store.
+- **Recovery never reuses the segment number the mark names.** New segments are
+  numbered above it even when that segment is missing. Otherwise the holds could
+  fill a new segment of that number up to the mark, and a start after an
+  interruption would skip the holds not yet written.
+- **`Open` checks it before recovery cuts anything**, against the end of the
+  last readable record of each segment replay read (`segment.dataEnd`, not the
+  file size). If the log ends before the mark, every replica of that WAL shard
+  that is not retired gets a hold with an unknown target
+  (`logdb.LogHoldCauseLostAcknowledged`, or `LogHoldCauseRepair` for a flagged
+  mark), each written and flushed; only then is the mark moved back to the
+  log's end. A crash in between repeats the holds.
+- **A missing mark is noticed through `ACKMARKS`.** Its presence means every
+  shard directory with a segment has a mark, so a shard directory with segments
+  and no readable mark is held with `LogHoldCauseLostAcknowledged`. A directory
+  without it (written by rc.2) gets a mark per shard directory with segments,
+  at the end of the last record recovery read (an empty last segment does not
+  count), and `ACKMARKS` is published last, like `WALFORMAT`. A new shard
+  directory gets its flushed mark before its first segment.
+- **`Repair`** writes any missing marks first, each at the readable end of its
+  shard's log and after a flush of the segment it names, then `ACKMARKS`. Then
+  it leaves the mark of the shard it cuts ahead of the cut, flagged, and
+  flushed. The next `Open` holds every replica of that shard with
+  `LogHoldCauseRepair`.
+- **Without flushes** (`WithNoSync`) the mark is not flushed either. It still
+  never leads what was written, but the holds are no more durable than any other
+  record.
+- **Cost on the append path**: one 32-byte slot write into the page cache per
+  shard and batch; the flush rides on segment close or the once-a-second bound.
 
 ### The durable compaction floors
 
