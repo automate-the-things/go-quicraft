@@ -33,9 +33,15 @@ package proto
 // length-discriminated. See UnmarshalFrom.
 type ConfigChange struct {
 	// ConfigChangeID is the configuration the change is made against: the
-	// current Membership.ConfigChangeID. A nonzero ID that does not match is
-	// refused as stale; 0 skips the check unless MustMatchConfigChangeID is
-	// set. It is not the log index of the change.
+	// current Membership.ConfigChangeID. It is not the log index of the change.
+	// The leader checks it before it proposes the change, not when a committed
+	// change is applied.
+	//
+	// For an add, a remove or a witness-policy update, 0 is not checked unless
+	// MustMatchConfigChangeID is set, and any other value that is not the
+	// current ID is refused with raft.ErrStaleConfigChange. A wire-version
+	// update is always checked, 0 included, and a mismatch is refused with an
+	// error that wraps ErrPendingConfigChange.
 	ConfigChangeID uint64
 	// Type is the change type: AddNode, RemoveNode, AddNonVoting,
 	// AddWitness, UpdateWitnessPolicy, or UpdateWireVersion.
