@@ -51,7 +51,8 @@ import (
 //     mark names. Repair is the one exception, by design: it leaves the mark
 //     ahead of the log so the next Open holds the shard.
 //   - Open writes and flushes the holds before it moves the mark back, so a
-//     crash in between repeats the holds.
+//     crash in between repeats the holds. No new segment takes the ID of the
+//     one the mark names, so the holds cannot make up for a lost segment.
 //
 // The file has two slots of ackedSlotSize bytes, written in turn. Each carries
 // a counter and a checksum; the valid slot with the higher counter is the
@@ -126,6 +127,8 @@ type ackedState struct {
 	lostCause uint64
 	// ends is the readable end of each segment replay read, for Open's check.
 	ends map[uint64]int64
+	// found is the mark recovery read, before it numbered a new segment.
+	found ackedFile
 }
 
 // noteEnd records the readable end of a segment replay read.
@@ -134,6 +137,23 @@ func (a *ackedState) noteEnd(segID uint64, end int64) {
 		a.ends = make(map[uint64]int64)
 	}
 	a.ends[segID] = end
+}
+
+// reserveAckedSegment reads the shard's mark and moves nextSegmentID past the
+// segment it names. That segment may be lost: a new one under its ID could grow
+// past the mark before every replica is held, and the next Open would then see
+// no loss. Runs in recovery, before a segment is created.
+func (s *walShard) reserveAckedSegment() {
+	af, err := readAckedFile(s.fs, s.dir)
+	if err != nil {
+		slog.Warn("waldb: the acknowledged mark cannot be read; treating it as missing",
+			"dir", s.dir, "error", err)
+		af = ackedFile{}
+	}
+	s.acked.found = af
+	if af.valid && af.mark.off > 0 && af.mark.seg >= s.nextSegmentID {
+		s.nextSegmentID = af.mark.seg + 1
+	}
 }
 
 func encodeAckedSlot(b []byte, counter uint64, m ackedMark) {
@@ -434,12 +454,7 @@ func (s *walShard) settleAcked(marksPresent bool, retired func(nodeKey) bool) er
 	a := &s.acked
 	defer func() { a.ends = nil }()
 
-	af, err := readAckedFile(s.fs, s.dir)
-	if err != nil {
-		slog.Warn("waldb: the acknowledged mark cannot be read; treating it as missing",
-			"dir", s.dir, "error", err)
-		af = ackedFile{}
-	}
+	af := a.found
 	if len(a.ends) == 0 {
 		// No log to compare: a new shard directory, or one the first segment
 		// never reached. The mark is written before the first segment.

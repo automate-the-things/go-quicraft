@@ -207,6 +207,100 @@ func TestAcked_LostEndHolds(t *testing.T) {
 }
 
 // ackedWorkloadHold is the hold the workload saves and clears.
+// ackedCrashOpen opens dir on cfs with the block and file size of the crash
+// tests.
+func ackedCrashOpen(cfs *crashFS, dir string) (*DB, error) {
+	return Open(dir, WithFS(cfs), WithBlockSize(ackedBlockSize), WithMaxFileSize(16*1024))
+}
+
+// ackedCrashAt cuts the power before the k-th filesystem operation from here
+// on. The returned function disarms it and reports whether it fired.
+func ackedCrashAt(cfs *crashFS, k int) func() bool {
+	var mu sync.Mutex
+	var ops int
+	var crashed bool
+	cfs.setHook(func(crashOp, string) {
+		mu.Lock()
+		defer mu.Unlock()
+		ops++
+		if ops == k {
+			crashed = true
+			cfs.setHook(nil)
+			cfs.Crash()
+		}
+	})
+	return func() bool {
+		cfs.setHook(nil)
+		mu.Lock()
+		defer mu.Unlock()
+		return crashed
+	}
+}
+
+// TestAcked_InterruptedHoldsKeepTheLostSegment removes the segment the mark
+// names and cuts the power before every filesystem operation of the Open that
+// holds the shard. The lost segment held one short record, so two holds
+// written under its ID would satisfy the mark and leave the third replica
+// free.
+func TestAcked_InterruptedHoldsKeepTheLostSegment(t *testing.T) {
+	const root = "/mnt/acked-lost-segment"
+	dir := filepath.Join(root, "wal")
+	shardDir := ackedShardDir(dir)
+	const third = uint64(33)
+	wantHeld := func(db *DB) {
+		t.Helper()
+		wantShardHeld(t, db, logdb.LogHoldCauseLostAcknowledged, true)
+		wantLogHold(t, db, third, ackedReplica,
+			logdb.LogHold{Index: math.MaxUint64, Cause: logdb.LogHoldCauseLostAcknowledged}, true)
+	}
+	crashes := 0
+	for k := 1; ; k++ {
+		cfs := newCrashFS(root)
+		db, err := ackedCrashOpen(cfs, dir)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		saveAckedBatch(t, db, []uint64{1, 2, 17, third}, 1, 4)
+		closeLogHoldDB(t, db)
+		if db, err = ackedCrashOpen(cfs, dir); err != nil {
+			t.Fatalf("second session: %v", err)
+		}
+		if err := db.SaveState([]logdb.Update{{ShardID: 1, ReplicaID: ackedReplica,
+			State: logdb.State{Term: 2, Vote: 1, Commit: 4}}}); err != nil {
+			t.Fatalf("SaveState: %v", err)
+		}
+		closeLogHoldDB(t, db)
+		mark := readAcked(t, cfs, shardDir).mark
+		if err := cfs.Remove(filepath.Join(shardDir, segmentFilename(mark.seg))); err != nil {
+			t.Fatalf("remove the segment of mark %+v: %v", mark, err)
+		}
+		if err := syncDirFS(cfs, shardDir); err != nil {
+			t.Fatal(err)
+		}
+
+		fired := ackedCrashAt(cfs, k)
+		db, err = ackedCrashOpen(cfs, dir)
+		if !fired() {
+			if err != nil {
+				t.Fatalf("Open without a crash: %v", err)
+			}
+			wantHeld(db)
+			closeLogHoldDB(t, db)
+			break
+		}
+		crashes++
+		if db, err = ackedCrashOpen(cfs, dir); err != nil {
+			t.Fatalf("crash before op %d: reopen: %v", k, err)
+		}
+		t.Logf("crash before op %d", k)
+		wantHeld(db)
+		closeLogHoldDB(t, db)
+	}
+	if crashes < 5 {
+		t.Fatalf("only %d crash points in the Open", crashes)
+	}
+}
+
 var ackedWorkloadHold = logdb.LogHold{Index: 9, Term: 1, Cause: logdb.LogHoldCauseCommitAboveLog}
 
 // ackedWorkload runs every write path that moves the mark: batches on two WAL
