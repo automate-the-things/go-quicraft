@@ -110,10 +110,19 @@ tags a commit only after the release gates passed on it:
    that is higher, with the suffix `-alpha`. A commit that a release already
    contains gets none, so rerunning its CI run releases nothing.
 2. **Gates.** `release-gates.yml` runs every release gate on that commit.
-3. **Build.** The job builds, scans and signs the assets and the images, and
-   pushes each image as `sha-<commit>`, not under the version.
-4. **Publish.** The job makes a draft release and checks that it holds every
-   asset. It pushes the three tags, `<tag>`, `test/performance/<tag>` and
+3. **Build.** The job builds and scans the assets and the images, and pushes
+   each image as `sha-<commit>`, not under the version. It hands on the
+   unsigned assets with their `SHA256SUMS`, and the SHA-256 digest of that file
+   as a job output.
+4. **Sign.** The job checks the assets against that digest and signs each SBOM
+   with `ssh-keygen`. It is the only job in the `release` environment and the
+   only one that can read the signing key. It has no checkout, runs no code of
+   the repository, and its token has no permission.
+5. **Publish.** The job checks the assets against the digest, and the SBOMs and
+   signatures against the commit: the complete set, each signed by a key of the
+   release trust anchor that is also the published signer. It adds the
+   signatures to the assets and to `SHA256SUMS`, makes a draft release and
+   checks that it holds every asset. It pushes the three tags, `<tag>`, `test/performance/<tag>` and
    `contrib/dragonboat/<tag>`, in one atomic push. It then adds the version tag
    to the images and makes the release public, as a prerelease.
 
@@ -167,8 +176,9 @@ floor.
 The build job generates a CycloneDX JSON SBOM for each source module and
 uploads them, unsigned, to the workflow run. A separate publish job in the
 `release` Actions environment signs each SBOM and attaches it with its detached
-SSH signature to the GitHub release. For an alpha, the build job of
-`release-on-push.yml` signs the SBOMs in the same environment. A rule on
+SSH signature to the GitHub release. For an alpha, the `sign` job of
+`release-on-push.yml` signs the SBOMs in the same environment, and its publish
+job verifies the signatures outside that environment. A rule on
 that environment must allow the `main` branch, because `release-on-push.yml`
 runs there, and the release tags. The release
 owner provisions the environment secret `RELEASE_SIGNING_KEY` with the release
@@ -179,7 +189,9 @@ key); a trailing key comment fails publication. The signing key must also be aut
 canonical Git release trust anchor, `.release-allowed-signers` in the
 approved commit. For a public source export, the release owner provisions
 the environment variable `RELEASE_ALLOWED_SIGNERS` with the contents of
-the same allowed-signers file used for the maintainer's Git release.
+the same allowed-signers file used for the maintainer's Git release. The
+publish job of `release-on-push.yml` is in no environment, so an export that
+publishes alphas needs `RELEASE_ALLOWED_SIGNERS` as a repository variable.
 The tracked anchor takes precedence when present. A missing verifier or
 a missing or untrusted key fails publication.
 
