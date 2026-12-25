@@ -581,6 +581,79 @@ func TestAcked_RC2EmptyLastSegmentKeepsTheMark(t *testing.T) {
 	wantShardHeld(t, db, logdb.LogHoldCauseLostAcknowledged, true)
 }
 
+// TestAcked_RepairMarksTheOtherShardsAtTheirEnd repairs one shard of a
+// directory without marks. Repair publishes ACKMARKS, so it must leave every
+// other shard a mark at its readable end: the next open trusts the marks, and
+// one that names no record would never notice a loss. A power loss right after
+// the repair must not hold those healthy shards either, though the process that
+// wrote their last sync mark was killed before it was flushed.
+func TestAcked_RepairMarksTheOtherShardsAtTheirEnd(t *testing.T) {
+	const root = "/mnt/acked-repair"
+	dir := filepath.Join(root, "wal")
+	otherDir := filepath.Join(dir, shardDirName(2))
+	others := []uint64{2, 18}
+	cfs := newCrashFS(root)
+	db, err := ackedCrashOpen(cfs, dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	broken, other := db.getShard(1), db.getShard(2)
+	for next := uint64(1); broken.activeSegmentID < 3 || other.activeSegmentID < 3; next++ {
+		saveAckedBatch(t, db, []uint64{1, 2, 18}, next, 1)
+	}
+	want := other.acked.file.mark
+	// The process is killed here: db is never closed.
+	ackedRemoveMarks(t, cfs, dir)
+	damaged := segmentPaths(t, cfs, ackedShardDir(dir))[1]
+	f, err := cfs.OpenFile(damaged, os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt(bytes.Repeat([]byte{0xff}, 16), 200); err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(f.Sync(), f.Close()); err != nil {
+		t.Fatal(err)
+	}
+	_, err = ackedCrashOpen(cfs, dir)
+	var ce *SegmentCorruptionError
+	if !errors.As(err, &ce) || ce.ShardIndex != ackedWALShard {
+		t.Fatalf("Open of a corrupt segment = %v, want *SegmentCorruptionError for shard %d", err, ackedWALShard)
+	}
+
+	if _, err := Repair(dir, RepairTarget{ShardIndex: ce.ShardIndex, SegmentID: ce.SegmentID, TruncateAt: ce.CleanEnd},
+		WithFS(cfs), WithBlockSize(ackedBlockSize), WithMaxFileSize(16*1024)); err != nil {
+		t.Fatalf("Repair: %v", err)
+	}
+	got := readAcked(t, cfs, otherDir)
+	if !got.valid || got.mark.seg != want.seg || got.mark.off < want.off {
+		t.Fatalf("mark of the shard that was not repaired = %+v, want at least %+v", got, want)
+	}
+	cfs.Crash()
+
+	if db, err = ackedCrashOpen(cfs, dir); err != nil {
+		t.Fatalf("open after the repair: %v", err)
+	}
+	for _, sid := range others {
+		wantLogHold(t, db, sid, ackedReplica, logdb.LogHold{}, false)
+	}
+	held := logdb.LogHold{Index: math.MaxUint64, Cause: logdb.LogHoldCauseRepair}
+	wantLogHold(t, db, 1, ackedReplica, held, true)
+	closeLogHoldDB(t, db)
+
+	if err := cfs.Remove(filepath.Join(otherDir, segmentFilename(want.seg))); err != nil {
+		t.Fatal(err)
+	}
+	if db, err = ackedCrashOpen(cfs, dir); err != nil {
+		t.Fatalf("open after the loss: %v", err)
+	}
+	defer closeLogHoldDB(t, db)
+	held.Cause = logdb.LogHoldCauseLostAcknowledged
+	for _, sid := range others {
+		wantLogHold(t, db, sid, ackedReplica, held, true)
+	}
+}
+
 // TestAcked_InterruptedUpgradeNeverHolds cuts the power before every
 // filesystem operation of the Open that upgrades an rc.2 directory. The next
 // Open must finish the upgrade and hold nothing.
