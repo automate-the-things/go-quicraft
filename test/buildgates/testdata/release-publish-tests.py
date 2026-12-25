@@ -28,6 +28,9 @@ if os.environ.get("GH_FAIL") == a[1]:
     sys.exit("HTTP 502")
 assert a[0] == "release", a
 cmd, tag = a[1], a[2]
+if cmd == "list":
+    assert a[2:] == ["--limit", "1000", "--json", "tagName,isDraft", "--jq", ".[] | select(.isDraft) | .tagName"], a
+    print("\n".join(t for t in r if r[t]["draft"])); sys.exit()
 if cmd == "view":
     if tag not in r: sys.exit("release not found")
     if "isDraft" in a: print(str(r[tag]["draft"]).lower())
@@ -206,6 +209,32 @@ def finish_lookup_fails_once(r, n):
     check(rc == 0 and o == "finished=v0.1.0-alpha", f"{n}: the next run finishes it: {out}")
 
 
+def older_draft_is_named(r, n):
+    a = r.commit("first")
+    r.publish("v0.1.0-alpha", a, DOCKER_FAIL="1")
+    b = r.commit("second")
+    r.git("tag", "v0.2.0-rc.1", b)
+    r.git("push", "-q", "origin", "v0.2.0-rc.1")
+    c = r.commit("third")
+    rc, out, o = r.finish(c)
+    check(rc == 0 and o == "" and r.releases()["v0.1.0-alpha"]["draft"], f"{n}: finish looks at the highest tag only: {out}")
+    rc, out, o = r.plan(c)
+    check(rc == 0 and o.get("tag") == "v0.2.1-alpha", f"{n}: the warning holds no release: {out} {o}")
+    check(out.count("::warning::") == 1 and "::warning::release v0.1.0-alpha is still a draft" in out, f"{n}: the draft is named: {out}")
+    rc, out, o = r.plan(c, GH_FAIL="list")
+    check(rc == 0 and o.get("tag") == "v0.2.1-alpha" and "::warning::cannot list the draft releases" in out, f"{n}: a failed lookup is said: {out} {o}")
+    # The draft of the next number is replaced by the next publish: not an older one.
+    r.publish("v0.2.1-alpha", c, GH_LOSE_ASSET="1")
+    rc, out, o = r.plan(c)
+    check(r.releases()["v0.2.1-alpha"]["draft"] and "release v0.2.1-alpha is still" not in out, f"{n}: a newer draft is not named: {out}")
+    path = os.path.join(r.stub, "releases.json")
+    rel = r.releases()
+    rel["v0.1.0-alpha"]["draft"] = False
+    json.dump(rel, open(path, "w"))
+    rc, out, o = r.plan(c)
+    check(rc == 0 and "::warning::" not in out, f"{n}: no warning once it is published: {out}")
+
+
 def another_commit_checked_out(r, n):
     a = r.commit("first")
     r.commit("second")  # stays checked out
@@ -372,7 +401,7 @@ def divergent_tag(r, n):
 
 
 for fn in (green, failed_gate_uses_no_number, push_dies_then_resumes, finish_lookup_fails_once,
-           another_commit_checked_out, version_without_patch, publish_rerun_keeps_the_draft,
+           older_draft_is_named, another_commit_checked_out, version_without_patch, publish_rerun_keeps_the_draft,
            draft_deleted_by_a_person, draft_deleted_then_upload_dies, draft_incomplete_or_stale, hand_tags,
            nested_tag_taken, nested_tag_moved, nested_tag_taken_meanwhile, divergent_tag, refusals, unreadable_tags):
     case(fn)

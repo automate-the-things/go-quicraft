@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# release-publish: v1.0. The version, the tag and the GitHub release of
+# release-publish: v1.2. The version, the tag and the GitHub release of
 # release-on-push.yml. Copy to scripts/release-publish.sh (chmod +x).
 #
 #   release-publish.sh finish            publish the draft of a run that died
@@ -25,6 +25,8 @@
 # no version of its own and the next release contains it.
 # `finish` looks at the highest tag only: when a person pushes a higher tag
 # while a release is interrupted, a person must also publish that draft.
+# `plan` names every draft below the highest tag in a warning, on each run,
+# until a person publishes or deletes it.
 # A tag without that subject (a hand tag, an older workflow's tag) is never
 # resumed; it only counts as the highest version.
 #
@@ -142,6 +144,21 @@ finish() {
   echo "finished=$highest" >> "$GITHUB_OUTPUT"
 }
 
+# A draft below the highest tag is one no later run finishes. It holds no
+# release, so this only warns; a failed lookup is said, not read as "none".
+warn_older_drafts() { # highest tag
+  local drafts draft
+  if ! drafts=$(gh release list --limit 1000 --json tagName,isDraft --jq '.[] | select(.isDraft) | .tagName' 2>&1); then
+    echo "::warning::cannot list the draft releases, so an older unpublished one may exist: ${drafts%%$'\n'*}"
+    return
+  fi
+  while IFS= read -r draft; do
+    [ -n "$draft" ] && [ "$draft" != "$1" ] || continue
+    [ "$(printf '%s\n%s\n' "$draft" "$1" | sort -V | tail -n 1)" = "$1" ] || continue
+    echo "::warning::release $draft is still a draft and older than $1: no run publishes it, a person must publish or delete it"
+  done <<<"$drafts"
+}
+
 plan() {
   : "${HEAD_SHA:?}" "${GITHUB_OUTPUT:?}"
   local highest at tag sha name state got
@@ -149,6 +166,7 @@ plan() {
   on_main "$HEAD_SHA"
   highest=$(highest_tag)
   if [ -n "$highest" ]; then
+    warn_older_drafts "$highest"
     at=$(git rev-parse --verify "refs/tags/$highest^{commit}")
     if own_tag "$highest"; then
       state=$(release_state "$highest")
