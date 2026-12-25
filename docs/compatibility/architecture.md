@@ -118,8 +118,8 @@ format. Every other text links here instead of restating it.
   verifies against the release signers file, builds that verified commit and
   the tested `main` from a pinned clean snapshot under a cleared environment
   (no release credentials), and refuses to tag unless `main` is still the
-  commit the test passed on. release.yml's upgrade job runs the same test
-  again before it publishes.
+  commit the test passed on. The upgrade job of `release-gates.yml`, which
+  `release.yml` calls, runs the same test again before `release.yml` publishes.
 - **The disk gate enforces exactly this rule.** `scripts/check-disk-format.sh`
   compares the golden fixture of every persisted layout
   ([the pinned layouts](engineering.md#pinned-layouts-and-their-golden-fixtures))

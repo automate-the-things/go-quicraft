@@ -11,6 +11,7 @@
 
 ### Documentation
 
-- `OnConnectionFailed` fires for every failed dial and, for an established
+- `OnConnectionFailed` fires for every dial that is started and fails, not for
+  an address that is invalid or does not resolve, and, for an established
   connection, only when the periodic connection sweep finds it closed: a loss
   that a send notices first is followed by a re-dial without this event.
