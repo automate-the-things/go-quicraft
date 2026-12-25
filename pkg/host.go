@@ -6018,7 +6018,8 @@ func (h *Host) StartShard(members map[uint64]string, join bool, create sm.Create
 
 	// Recover SM state from a persisted snapshot on restart.
 	//
-	// There are three cases, distinguished by SM kind and Open()'s result:
+	// There are four cases, distinguished by SM kind, Open()'s result and
+	// the local snapshot record:
 	//
 	//  1. On-disk SM whose Open() returns lastApplied > 0. Its database is
 	//     authoritative and already reflects every applied entry. The local
@@ -7079,7 +7080,8 @@ lookup:
 // after which result MUST NOT be used.
 //
 // Use SyncReadBuf on hot paths where the result is immediately consumed (e.g.,
-// serialized into a response) to eliminate per-call heap allocation. For
+// serialized into a response) to avoid allocating the result buffer on each
+// call. The call still makes small allocations, such as the release function. For
 // queries that are not []byte or where the underlying SM does not implement
 // sm.NALookupInto, the method falls back to a standard allocation.
 //
@@ -7808,8 +7810,8 @@ func (h *Host) ReadIndex(ctx context.Context, shardID uint64) (*RequestState, er
 
 	// Generate a unique key for correlating this read request through
 	// the raft pipeline. The key is carried in the ReadIndex message's
-	// Hint field and returned in ReadyToRead.Key. Uses a dedicated
-	// counter separate from proposals and snapshots to avoid contention.
+	// Hint field and returned in ReadyToRead.Key. It is a random draw (see
+	// nextRequestKey).
 	readKey := nextRequestKey()
 
 	deadline := pendingDeadline(ctx)
@@ -8746,8 +8748,8 @@ func (h *Host) ShardReadReady(shardID uint64) (leaderID, term uint64, ready bool
 // follower, it returns *InvalidMemberError. A removed replica, an observer
 // and a witness are each rejected with *InvalidMemberError, and a replica
 // this shard has never seen with *ReplicaNotFoundError. Naming the current
-// leader is an idempotent no-op success. On a leader whose shard has failed
-// it returns ErrShardFailed, whatever the target.
+// leader is an idempotent no-op success. On a replica whose shard has failed,
+// leader or not, it returns ErrShardFailed, whatever the target.
 //
 // This is otherwise fire-and-forget: once the target validates, the method
 // returns immediately and the transfer completes asynchronously via the raft
@@ -9131,7 +9133,7 @@ func (h *Host) ResumeShard(ctx context.Context, shardID uint64) error {
 // A request made when nothing has been applied since the last recorded
 // snapshot is a no-op: it is accepted, writes nothing, and resolves with
 // Value 0 and no error. An export request in that state fails instead,
-// with a *SnapshotFailedError whose cause is ErrSnapshotIndexNotAdvanced,
+// with a *SnapshotFailedError whose cause, an engine error, is not exported,
 // because the export it asked for cannot be produced. Each shard runs one
 // snapshot at a time: a request made while another is still in flight
 // returns ErrSnapshotInProgress without being queued, so of two concurrent
@@ -15225,9 +15227,12 @@ func (e *HostInitError) Unwrap() error {
 // map — silently drops the witnesses, observers, Removed tombstones, committed
 // identities and replicated policies the shard agreed on.
 //
-// The remedy is operational: restore this replica's data directory from a
-// backup, or wipe it and re-add the replica with join=true so it receives the
-// configuration by replication.
+// The remedy is operational: replace the replica. Remove it from the shard and
+// add a new one with a new replica ID and a new key, started with join=true so
+// it receives the configuration by replication. Do not restore this replica's
+// data directory from a backup, and do not start it again under its old replica
+// ID, on empty storage either: it may have acknowledged entries or cast votes
+// that it no longer holds.
 type BootstrapEntryMissingError struct {
 	// Index is the log index inspected (raft.BootstrapMembershipIndex).
 	Index uint64

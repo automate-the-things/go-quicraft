@@ -121,8 +121,9 @@ StartShard(members, join, create, cfg)
   |       (*BootstrapEntryMissingError). Later committed config changes
   |       are applied as the committed entries are replayed
   |     - first start: seeded from members, Config.Witness,
-  |       Config.MemberIdentities and the session policy, and written as
-  |       EntryInitialMembership at index 1
+  |       Config.MemberIdentities and the session policy. A founder (join
+  |       false) also writes it as EntryInitialMembership at index 1; a
+  |       joiner writes no entry and, given no members, seeds nothing
   |     First start only: a witness or observer listed in members is
   |     refused (*NonVotingRoleInMembersError). On a restart the anchor
   |     is checked against the recovered identities
@@ -141,8 +142,9 @@ StartShard(members, join, create, cfg)
   | 15. OnNodeReady, on the caller's goroutine
 ```
 
-Address routing uses the effective (recovered) membership, not the caller's
-map, which only supplies an address for a recovered member that has none.
+On a restart, address routing uses exactly the recovered membership (voters,
+observers and witnesses) and does not consult the caller's map. The map supplies
+addresses only when no membership was recovered.
 
 ## Crash recovery
 
@@ -154,10 +156,17 @@ step finds nothing (`ErrNoSnapshot`, `ErrNoState`, an empty range).
 1. `logdb.GetSnapshot`, then `lr.ApplySnapshot`: marker index and term,
    membership.
 2. `logdb.ReadState`, then `lr.SetState(Term, Vote, Commit)`, plus the
-   membership when the state record carries one.
+   membership when the state record carries one. If the stored term is missing
+   or below the snapshot's, the snapshot's term is stored first, with the vote
+   cleared, and one WARN names both terms.
 3. `logdb.EntryRange`, then `lr.SetRange`, with no payload loading. A gap
    between the snapshot and the entries is repaired by removing entries up to
-   the snapshot index.
+   the snapshot index. A log compacted past the recorded snapshot, or compacted
+   with none recorded, fails the start with `logdb.ErrLogGapDetected`.
+4. `GetLogHold`, when the LogDB is a `logdb.LogHoldStore`. A hold with no
+   snapshot, state or entries still counts as a restart, not a first start: the
+   replica lost acknowledged entries, so the bootstrap entry is not written
+   again. A read error fails `StartShard`.
 
 ### WAL recovery
 
@@ -357,8 +366,10 @@ Procedure:
       and committed. `StopShard` returns only once the commit worker will
       store nothing more for the old incarnation, and the new incarnation
       rebuilds its range from LogDB, so the value read after the restart
-      covers every entry the survivor stored. Anything the restarted
-      shard stores later only raises the value. Read after quorum was
+      covers every entry the survivor stored. What the restarted shard
+      stores later never removes a committed entry: it can replace
+      uncommitted entries at the end of the log, so a later reading may be
+      lower and still covers every committed entry. Read after quorum was
       lost, it covers every entry this survivor stored as one of a quorum
       that committed it: that quorum acknowledged the entry before it
       committed, and so before the loss. Then close the host, or stop the
@@ -475,8 +486,10 @@ Procedure:
       **A shard held on a sealed write gives no boundary.** A held shard is
       frozen: it is not ticked and publishes nothing, so its `Committed`,
       `Processed` and `LastApplied` can agree and stand still while entries
-      wait behind the refused write. No exported call reports one shard as
-      held, so the check rests on the barrier alone. A read taken while
+      wait behind the refused write. `ShardInfo` shows a held shard only as
+      one without a leader (`LeaderID` 0), which an election shows too, and
+      during a retry of the write it shows the replica's own view. So the
+      check rests on the barrier alone. A read taken while
       the barrier reads sealed is not used, and it starts the window again.
       Once the barrier is unsealed, a held shard stays frozen until its
       commit worker retries the refused write. It retries at once when the
@@ -652,13 +665,42 @@ Procedure:
    part-way) is refused with an error matching `ErrInvalidOperation`; retry
    `RemoveData` to finish it first. With a bootstrap record the import goes into
    the tree that record names, which a later `RemoveData` also removes.
+   Once `RemoveData` has retired the ID the import returns `ErrShardNotFound`:
+   finish the removal if it had failed, then use a new replica ID.
 
-   Go on only after `ImportSnapshot` has returned nil: a replica started without
-   the import elects itself **empty**. If it returned an error or the host
-   crashed, repeat the import with the same artifact and options before any
-   start. If the repeat returns `*ImportSnapshotDirExistsError`, remove this new
-   replica's data with `SyncRemoveData` and begin step 4 again under another new
-   replica ID.
+   Go on only after `ImportSnapshot` has returned nil, or after the completed
+   import described below: a replica started without the import elects itself
+   **empty**. If it returned an error or the host crashed, repeat the import with
+   the same artifact and options before any start. If the error matches
+   `waldb.ErrDBPoisoned`, a `*waldb.BatchWriteError` or a
+   `*waldb.WALWriteError`, restart the host first and do not start this replica:
+   the import keeps its directory, so a repeat before the restart is refused.
+   If the repeat after that returns `*ImportSnapshotDirExistsError`, remove this
+   new replica's data with `SyncRemoveData` and begin step 4 again under another
+   new replica ID.
+
+   The repeat can also return `*ImportSnapshotOutOfDateError`. Read its fields
+   with `errors.As`:
+
+   - `ReplicaID` is this step's new replica and `Recorded` equals `Index`: the
+     earlier import had finished, and the host crashed before you saw it return.
+     An unfinished import would have been completed by the repeat, which returns
+     nil. This holds only if the artifact and the options are the ones the
+     earlier import used. Go on to step 5. If you are not sure they are the
+     same, remove this new replica's data with `SyncRemoveData` and begin step 4
+     again under another new replica ID.
+   - Anything else is a real refusal: the host already held other data for the
+     shard. Do not start the replica and remove nothing. Begin step 4 again on a
+     host that holds no data for the shard, under a new replica ID.
+
+   In every case `SyncRemoveData` is only for the new replica this step created.
+   Keep the artifact and every survivor's data.
+
+   `SyncRemoveData` does not delete the files an on-disk state machine keeps in
+   the directory passed to its `Open`. Every replica ID of the shard on that host
+   gets the same directory. Delete the state machine's own files after
+   `SyncRemoveData` and before you start another replica ID there; otherwise the
+   new replica can open the old database instead of the imported snapshot.
 
 5. **Check the artifact, start it and check the data.** Before anything is
    removed, read the index recorded in the header of the artifact this host
@@ -681,21 +723,36 @@ Procedure:
    identity of every replica already a member plus the new one, and wait until its membership lists
    the new member before adding the next. Each catches up from the restored
    replica. Replacements for the lost hosts are added the same way. The joiner's
-   `cfg.ReplicaID` is the new replica ID. This code is the body of
-   `rejoinReplica` in `pkg/host_rejoin_example_test.go`, which
-   `TestRejoinExample_AddsTheJoinerUnderItsNewReplicaID` runs:
+   `cfg.ReplicaID` is the new replica ID. `rejoinReplica` in
+   `pkg/host_rejoin_example_test.go`, which
+   `TestRejoinExample_AddsTheJoinerUnderItsNewReplicaID` runs, makes the same add
+   and start:
 
    ```go
    members[9] = joiner.NodeIdentity() // members: replica ID -> identity of every member
-   if err := leader.SyncRequestAddNodeWithIdentity(ctx, shardID, 9, joinerAddr, members[9], 0); err != nil {
-       return err
+   addErr := leader.SyncRequestAddNodeWithIdentity(ctx, shardID, 9, joinerAddr, members[9], 0)
+   if addErr != nil && !quicraft.MaybeApplied(addErr) {
+       return addErr // refused: this call changed nothing
    }
+   // The add committed, or it may have: start the joiner in both cases.
    cfg.ReplicaID = 9
    cfg.MemberIdentities = maps.Clone(members)
    if err := joiner.StartShard(nil, true, create, cfg); err != nil {
-       return err
+       return errors.Join(err, addErr)
    }
+   return addErr // not nil: reconcile the membership before any other add
    ```
+
+   When `MaybeApplied` is true for the add's error, the add may have committed or
+   may still commit. If it did, the restored replica needs the joiner for quorum,
+   and until the joiner runs even `SyncGetShardMembership` can time out. So start
+   the joiner first, with the replica ID, address and identity of the add. Then
+   call `SyncGetShardMembership` on the leader, with a new context, until it
+   answers. If `Nodes` lists the joiner, the add is done. If not, repeat the same
+   add, with the same replica ID, address and identity, and leave the joiner
+   running; `ErrNodeAlreadyExists` then means the first add has committed, so
+   read the membership again. Do not add another replica until `Nodes` lists
+   this one.
 
    Open each closed host again with `NewHost` before `SyncRemoveData`, which a
    closed host refuses with `ErrClosed`. If step 2.1 used a network block, lift
@@ -737,8 +794,8 @@ resolver returns for shard 7, as 2.3 says.
 
 To verify, `ShardInfo.Replicas` on the leader reports each remote member's `Role`
 (`voter`, `observer`, `witness`), `Match`, `Next`, `State` (`probe`, `replicate`, `snapshot`), `Paused`, `Active` and
-`Inflights`. The slice is empty on a follower and on the first call for a shard,
-so an empty `Replicas` means "ask the leader, and ask again". Compare
+`Inflights`. The slice is empty on a follower, on a replica that is paused or held on a
+sealed log write, and on the first call for a shard, so an empty `Replicas` means "ask the leader, and ask again". Compare
 `Host.StateMachineHash` across replicas only at the same `appliedIndex`.
 
 ## Graceful shutdown
@@ -750,12 +807,13 @@ returns the same error.
 
 ```
 Host.Close()
-  |  1. Fire OnNodeHostShuttingDown; set the closed flag
-  |     (new work is refused with ErrClosed)
-  |  2. Hand leadership of every led, unpaused shard with at least two members
-  |     to another member, then drain: wait for accepted work. Both share one
-  |     ShutdownTimeout. An incomplete drain is logged and joined into
-  |     Close's error
+  |  1. Set the closed flag (new work is refused with ErrClosed), then fire
+  |     OnNodeHostShuttingDown
+  |  2. Hand leadership of every led, unpaused shard with at least two voters
+  |     to the active voter with the highest match index, all shards at once,
+  |     each for at most one election timeout; then drain: wait for accepted
+  |     work. Both share one ShutdownTimeout. An incomplete drain is logged
+  |     and joined into Close's error
   |  3. Stop key rotation: close(keyRotStopC), <-keyRotDone
   |  4. Stop the pending-request sweeper: close(sweepStopC), <-sweepDone
   |  5. Close the leader-exec router: local callers get ErrStopped, handlers
@@ -889,12 +947,15 @@ which `UnloadNode` sets before stopping the node, and not whether it stopped.
 but no incarnation follows a shutdown, so its drain keeps persisting, committing
 and applying.
 
-Two shutdown paths drop committed items on purpose: a dispatcher blocked on a full
-per-shard channel takes the stop branch when the apply tier stops (so one stuck
-shard cannot wedge `Engine.Stop`), and in the engine's no-LogDB mode (which no
-`Host` uses) the step tier's stop can race its own apply hand-off. Their
-proposals are failed. With a WAL the first is crash-equivalent: the entries are
-durable and are applied on the next start.
+A dispatcher blocked on a full per-shard channel does not give up when the
+engine stops: the shard's goroutine keeps consuming until the drain closes its
+channel, so the item is applied, and `Engine.Stop` waits as long as the state
+machine's `Apply` takes. Two shutdown paths do drop committed items on purpose:
+the apply goroutine of a shard that is paused, saving or recovering abandons its
+waiting batch once the node is stopped, and in the engine's no-LogDB mode (which
+no `Host` uses) the step tier's stop can race its own apply hand-off. Their
+callers are answered by the host's shutdown sweep. With a WAL the first is
+crash-equivalent: the entries are durable and are applied on the next start.
 
 The commit pipeline is not the only writer. A local snapshot save captures the
 state machine into a `.save-*` staging directory, then publishes it: renames it
@@ -907,13 +968,17 @@ it with `Node.AcquireWriteLease`. `UnloadNode` waits for any lease already held.
 is user code and `UnloadNode` never waits on it, which is why `SaveSnapshot` must
 honor its stopper (the state machine's own `Close` still waits for an in-flight
 stream). Saves and receives serialize on a per-node snapshot-directory lock,
-taken after the lease, so a save never replaces a directory it did not make and a
-failed receive keeps a directory LogDB records. A save on a stopped node publishes
+taken after the lease, so a save never replaces a directory that a receive has
+claimed, a recovery is reading or LogDB records (except to rebuild a recorded
+artifact whose data file is missing); an orphan left by a crash or a failed
+receive is replaced. A failed receive keeps a directory LogDB records.
+A save on a stopped node publishes
 nothing, and `StartShard` sweeps orphaned stages left by a crash. A runtime
 snapshot recovery, unlike a save, holds the lease from before applies are gated
 until `RecoverFromSnapshot` returns, so `UnloadNode` waits for the restore
 (which is handed the node's stopper) instead of leaving
-`rsm.StateMachine.Close` to; a recovery whose node has already stopped is
+that wait to `rsm.StateMachine.Close`; a recovery
+whose node has already stopped is
 refused the lease and never touches the state machine. A recovery that
 fails because its node stopped is abandoned by the snapshot pool rather than
 reported, since the callbacks resolve by shard ID and would land on the next
@@ -950,7 +1015,8 @@ Step worker (tick or work notification)
   | send free-order messages (pipelined with persist); InstallSnapshot goes
   |   to the snapshot send path
   | ReadOnly update -> deliver ReadyToRead inline and skip the pipeline
-  | commitPending.Store(true); commitC <- item (blocking, stopC escape)
+  | commitPending.Store(true); commitC <- item (a full commitC skips the
+  |   shard before GetUpdate; it is retried)
   v
 Commit worker
   | drain-then-batch all available items
@@ -959,12 +1025,13 @@ Commit worker
   | peer.Commit(update) for each; forward to applyC (blocking)
   v
 Apply dispatcher -> per-shard goroutine (ordered per shard)
-  | decompress entries (bounded by MaxEntrySize)
+  | decompress entries (bounded by proto.MaxEntrySize)
   | acquire the MaxApplyWorkers semaphore; sm.Apply(entries); release
   | callback.OnApplied: match entry.Key -> pending proposal -> complete;
   |   complete reads whose index is now applied
-  | lastApplied.Store(last); commitPending.Store(false); notify step worker
-  | automatic snapshot when SnapshotEntries is reached
+  | lastApplied.Store(last); automatic snapshot when SnapshotEntries or
+  |   SnapshotLogBytes is reached (the step tick also checks SnapshotLogBytes)
+  | commitPending.Store(false); notify step worker
 ```
 
 ## Error handling and shard failure
@@ -976,7 +1043,9 @@ immediately.
   batch's pending proposals fail through `OnProposalFailed`, `node.failed` is
   set on the first error with no retry counting, and an `ApplyError` is
   reported. `lastApplied` is not advanced: skipping the batch while advancing the
-  watermark would silently diverge this state machine from its peers.
+  watermark would silently diverge this state machine from its peers. When the
+  state machine applied a prefix of the batch before the error, that prefix
+  completes normally and `lastApplied` moves to its end.
 - A panic in `Apply` is recovered, sets `node.failed` and reports an
   `SMPanicError`, with the same outcome.
 - The step worker checks `IsFailed()` in `tick()` and `processReady()` and skips
@@ -993,6 +1062,13 @@ node stays failed, because its Raft state advanced past stable storage. A
 `Peer.Commit` failure (`failCommit`) is treated the same way and reported as a
 `CommitError`: the processed marker has already moved, so the batch can never be
 offered to the state machine again.
+
+Three `SaveState` failures do not fail the whole batch. A write refused because
+the barrier is sealed parks its shards until the unseal. A refusal the store
+makes for one shard's update (a hard-state regression) is not retried and fails
+that shard only; the other updates are written again one at a time. A failed
+write of only an advanced commit index (the piggyback path) fails no shard: it is
+logged and retried.
 
 **What a failed caller is told.** A proposal that failed after it was handed to
 Raft (a failed `SaveState`, commit or apply, or a committed batch discarded
@@ -1018,10 +1094,14 @@ fail with `ErrDropped`.
 
 ## Key invariants
 
-1. **One caller of the peer, one update in flight.** `Peer` is not thread-safe:
-   every call is made under the node's `raftMu`. `commitPending` limits a shard to
-   one update in flight. While it is true, `tick()` still advances Raft's clock,
-   but `processReady()` does not call `GetUpdate`. It does not re-enqueue
+1. **One caller of the peer, one update in flight.** `Peer` is not thread-safe.
+   While `commitPending` is false only the step worker touches it. While it is
+   true, the step, commit and tick calls that can overlap are made under the
+   node's `raftMu`; taking `raftMu` alone does not make a call from any other
+   goroutine safe. `commitPending` limits a shard to one update in flight. While
+   it is true, `tick()` still advances Raft's clock (except for a shard that is
+   paused or held on a sealed log write), but `processReady()` does not call
+   `GetUpdate`. It does not re-enqueue
    the shard, which would spin and starve the downstream workers.
 2. **Ordered shutdown.** Per-tier stop channels and WaitGroups drain each tier
    before stopping the next. One shared `stopC` would let apply workers exit
@@ -1040,7 +1120,7 @@ fail with `ErrDropped`.
 ## Performance contract
 
 Changes to the hot paths (append, replicate, apply) must be benchmarked before
-merge with `make bench-compare` against the stored baselines; see
+merge with `make bench-compare` against a git ref (`BASELINE`, default `origin/main`); see
 [benchmarking](../testing/benchmarking.md). A single `make bench-<pkg>` run cannot
 answer the question. Comparisons with Dragonboat, etcd/raft and OpenRaft, with
 the machine and date of every dataset, are in
@@ -1101,8 +1181,11 @@ With encryption on, the order is compress, then encrypt.
 **Per shard (`InMemRateLimiter`, `Config.MaxInMemLogSize`).** Tracks the
 in-memory log size and follower reports, with hysteresis: limited when any
 tracked size exceeds 100% of the limit, released when all are below 70%, with more
-than `ChangeTickThreshold` (10) ticks between changes. Follower entries
-not refreshed for more than `gcTick` (3) ticks are dropped. Mutations run on the Raft
+than `ChangeTickThreshold` (10) ticks between changes. It
+also releases at once when every counted size is zero. A follower report not
+refreshed within two report intervals is dropped (a follower reports once per
+election timeout). Both limiters also count the log bytes the log store holds in
+memory, when the store reports them. Mutations run on the Raft
 goroutine; `IsLimited()` reads a published atomic.
 
 **Global (`RateLimiter`, `HostConfig.MaxTotalInMemLogSize`).** Tracks the sum
@@ -1119,7 +1202,7 @@ Propose
   -> per-shard limiter         *BusyError
   -> proposalQ (256 entries)   full: ErrDropped
   -> step worker
-  -> commitC (CommitCBufferSize)  full: step worker blocks
+  -> commitC (CommitCBufferSize)  full: step worker skips the shard and retries
   -> LogDB.SaveState           fsync latency bounds throughput
   -> applyC                    full: commit worker blocks
   -> StateMachine.Update
@@ -1148,9 +1231,11 @@ heartbeat path is used. See
 
 `sendAppend()` bounds the entry bytes in one Replicate message by
 `Config.MaxApplyEntrySize` (default `config.MaxReplicationPayloadBytes`,
-16,711,672 bytes, the most one transport frame can carry). The follower's
-`ReplicateResp` triggers the next chunk, which gives flow control without a
-window.
+16,711,672 bytes, the most one transport frame can carry). To a follower in the
+replicate state the leader pipelines chunks without waiting, up to 256
+unacknowledged messages (`maxInflightMsgs`); each `ReplicateResp` frees slots and
+sends more. To a follower in the probe state it sends one message and waits for
+the answer.
 
 ### ReadyMap
 
@@ -1165,7 +1250,7 @@ and rotation is between the other two from then on.
 ### Other hot-path structures
 
 - **Cache-line padding.** `Node.commitPending` and `Node.lastApplied` are each
-  padded to 128 bytes, the adjacent-line prefetch pair on x86 and ARM, so the
+  padded to at least 128 bytes, the adjacent-line prefetch pair on x86 and ARM, so the
   step worker's reads and the apply worker's writes do not share a line.
 - **`LogReader` term cache.** A fixed ring of `maxTermCacheEntries` (100,000)
   `(index, term)` pairs allocated once: O(1) append, O(log n) lookup and trim.
@@ -1221,7 +1306,7 @@ default is a trap:
 | `HostConfig.MaxWALDiskSize` | 0 (unbounded) | without it the WAL fills the volume and a failed `fdatasync` poisons the store |
 | `HostConfig.NoSyncWAL` | false | tests and container benchmarks only; outside a test binary `Validate` refuses it with `ErrNoSyncWALOutsideTest`, in one it logs a warning |
 | `HostConfig.KeyRotationInterval` | 0 | no scheduled rotation; 24h is a reasonable production value. Budget-driven rotation runs whenever a barrier is configured |
-| `HostConfig.MaxRetainedEpochs` | 0 (retain all) | see [seal-barrier](../seal-barrier/user.md) |
+| `HostConfig.MaxRetainedEpochs` | 0 (no purge after a rotation) | see [seal-barrier](../seal-barrier/user.md) |
 | `Config.SnapshotEntries` | 100000 | zero selects the default; use `config.SnapshotsDisabled` |
 | `Config.SessionExpiryEntries` | 100000 | zero selects the default; use `config.SessionExpiryDisabled` |
 | `Config.CheckQuorum`, `PreVote` | nil = enabled | use `config.BoolPtr(false)` to disable; each logs a warning |
@@ -1241,13 +1326,13 @@ are in each feature folder's `cli.md`.
 | Layer | Command | Covers |
 |---|---|---|
 | unit | `make test` | every package, under the race detector (`go test -race ./...`, no build tags) |
-| fuzz | `make fuzz-all` | every `Fuzz*` target of the proto, transport, waldb, seal, session, raft, batch, shamir, engine, revocation and kv packages |
+| fuzz | `make fuzz-all` | every `Fuzz*` target of the proto, transport, waldb, seal, session, raft, batch, shamir, engine, revocation, kv and rsm packages |
 | integration | `make integration-test` | real clusters in containers |
 | linearizability | `make integration-test-linearizability` | observed histories are linearizable |
 | I/O faults | `make ci-errfs` | the `test/errfs` harness |
 | network faults | `make ci-netfault` | partitions, delays, drops |
 | FIPS | `make verify-fips`, `make verify-fips-exempt` | approved-only enforcement inside the boundary (QUIC transport included), and `fips140=on` over `pkg/internal/transport/revocation` |
-| benchmarks | `make bench-compare` | regression against stored baselines |
+| benchmarks | `make bench-compare` | regression against a git ref (`BASELINE`, default `origin/main`) |
 
 The host-level regression suites each encode a bug that was found once, and must
 not be deleted in a refactor: `host_hardening_regression_test.go`,
@@ -1257,8 +1342,8 @@ not be deleted in a refactor: `host_hardening_regression_test.go`,
 
 **Coverage.** The Makefile floor is `COVER_MIN`, taken from
 `COVERAGE_THRESHOLD ?= 91`: `make coverage` checks the
-module total and `make coverage-packages` holds every package under `pkg/` to the
-same floor. CI gates both the total and every package at its
+module total and holds every package under `pkg/` to the same floor
+(`make coverage-packages` is its old name). CI gates both the total and every package at its
 `COVERAGE_THRESHOLD` (90). Coverage runs without build tags, so the integration
 and fault-injection suites do not count toward it.
 
