@@ -200,14 +200,14 @@ func readAckedFile(fsys FS, shardDir string) (ackedFile, error) {
 }
 
 // createAckedFile publishes a new ACKED holding m in its first slot: a
-// flushed temporary file renamed into place, and the directory flushed. It
-// returns the file opened for slot writes.
-func createAckedFile(fsys FS, shardDir string, m ackedMark) (File, ackedFile, error) {
+// flushed temporary file renamed into place, and the directory flushed. With
+// noSync neither is flushed. It returns the file opened for slot writes.
+func createAckedFile(fsys FS, shardDir string, m ackedMark, noSync bool) (File, ackedFile, error) {
 	tmp := filepath.Join(shardDir, ackedTempFilename)
 	path := filepath.Join(shardDir, ackedFilename)
 	buf := make([]byte, ackedFileSize)
 	encodeAckedSlot(buf[:ackedSlotSize], 1, m)
-	if err := writeMarkerTemp(fsys, tmp, buf, false); err != nil {
+	if err := writeMarkerTemp(fsys, tmp, buf, noSync); err != nil {
 		removeMarkerTemp(fsys, tmp)
 		return nil, ackedFile{}, err
 	}
@@ -215,8 +215,10 @@ func createAckedFile(fsys FS, shardDir string, m ackedMark) (File, ackedFile, er
 		removeMarkerTemp(fsys, tmp)
 		return nil, ackedFile{}, err
 	}
-	if err := syncDirFS(fsys, shardDir); err != nil {
-		return nil, ackedFile{}, err
+	if !noSync {
+		if err := syncDirFS(fsys, shardDir); err != nil {
+			return nil, ackedFile{}, err
+		}
 	}
 	f, err := fsys.OpenFile(path, os.O_RDWR, 0o600)
 	if err != nil {
@@ -231,7 +233,7 @@ func createAckedFile(fsys FS, shardDir string, m ackedMark) (File, ackedFile, er
 func (s *walShard) storeAckedMark(m ackedMark, sync bool) error {
 	a := &s.acked
 	if a.f == nil {
-		f, af, err := createAckedFile(s.fs, s.dir, m)
+		f, af, err := createAckedFile(s.fs, s.dir, m, s.opts.noSync)
 		if err != nil {
 			return &AckedMarkError{Dir: s.dir, Err: err}
 		}
@@ -255,14 +257,17 @@ func (s *walShard) storeAckedMark(m ackedMark, sync bool) error {
 	return nil
 }
 
-// syncAcked flushes a slot written and not yet flushed. Caller holds s.mu.
+// syncAcked flushes a slot written and not yet flushed. A store opened without
+// flushes (noSync) issues none here either. Caller holds s.mu.
 func (s *walShard) syncAcked() error {
 	a := &s.acked
 	if !a.dirty || a.f == nil {
 		return nil
 	}
-	if err := a.f.Sync(); err != nil {
-		return &AckedMarkError{Dir: s.dir, Err: err}
+	if !s.opts.noSync {
+		if err := a.f.Sync(); err != nil {
+			return &AckedMarkError{Dir: s.dir, Err: err}
+		}
 	}
 	a.dirty = false
 	a.lastSync = time.Now()
@@ -400,20 +405,23 @@ func (db *DB) settleAckedMarks(dir string) error {
 	if present {
 		return nil
 	}
-	return publishAckMarks(fsys, dir)
+	return publishAckMarks(fsys, dir, db.opts.noSync)
 }
 
 // publishAckMarks writes ACKMARKS: a flushed temporary file renamed into
-// place, and the directory flushed.
-func publishAckMarks(fsys FS, dir string) error {
+// place, and the directory flushed. With noSync neither is flushed.
+func publishAckMarks(fsys FS, dir string, noSync bool) error {
 	tmp := filepath.Join(dir, ackMarksTempFilename)
-	if err := writeMarkerTemp(fsys, tmp, ackMarksContent, false); err != nil {
+	if err := writeMarkerTemp(fsys, tmp, ackMarksContent, noSync); err != nil {
 		removeMarkerTemp(fsys, tmp)
 		return err
 	}
 	if err := fsys.Rename(tmp, filepath.Join(dir, ackMarksFilename)); err != nil {
 		removeMarkerTemp(fsys, tmp)
 		return err
+	}
+	if noSync {
+		return nil
 	}
 	return syncDirFS(fsys, dir)
 }
@@ -567,7 +575,7 @@ func markRepairedShard(fsys FS, dir string, shardIdx int, segID uint64, cleanEnd
 				return err
 			}
 		}
-		if err := publishAckMarks(fsys, dir); err != nil {
+		if err := publishAckMarks(fsys, dir, false); err != nil {
 			return err
 		}
 	}
@@ -581,7 +589,7 @@ func markRepairedShard(fsys FS, dir string, shardIdx int, segID uint64, cleanEnd
 	if af.valid && m.before(af.mark) {
 		m = ackedMark{seg: af.mark.seg, off: af.mark.off, flags: ackedFlagRepaired}
 	}
-	f, _, err := createAckedFile(fsys, shardDir, m)
+	f, _, err := createAckedFile(fsys, shardDir, m, false)
 	if err != nil {
 		return &AckedMarkError{Dir: shardDir, Err: err}
 	}
@@ -616,7 +624,7 @@ func ensureUpgradeMark(fsys FS, shardDir string) error {
 	if err != nil || af.valid {
 		return err
 	}
-	f, _, err := createAckedFile(fsys, shardDir, ackedMark{})
+	f, _, err := createAckedFile(fsys, shardDir, ackedMark{}, false)
 	if err != nil {
 		return &AckedMarkError{Dir: shardDir, Err: err}
 	}

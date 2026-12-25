@@ -306,6 +306,49 @@ func TestAcked_EveryCrashPointNeverHolds(t *testing.T) {
 	}
 }
 
+// TestAcked_NoSyncIssuesNoFlush: a store opened without flushes issues none
+// for its marks either, from the first segment of a new shard directory over
+// rotation and close to the next open and the upgrade of an rc.2 directory.
+func TestAcked_NoSyncIssuesNoFlush(t *testing.T) {
+	const root = "/mnt/acked-nosync"
+	dir := filepath.Join(root, "wal")
+	cfs := newCrashFS(root)
+	var mu sync.Mutex
+	var flushed []string
+	record := func(op crashOp, path string) {
+		if op == crashOpSync || op == crashOpDirSync {
+			mu.Lock()
+			flushed = append(flushed, path)
+			mu.Unlock()
+		}
+	}
+	session := func(from uint64) {
+		cfs.setHook(record)
+		db := openAckedDB(t, dir, WithFS(cfs), WithNoSync(true), WithMaxFileSize(16*1024))
+		saveAckedBatch(t, db, []uint64{1, 2, 17}, from, 40)
+		// The mark's own interval passes, so the next batch would flush it.
+		shard := db.getShard(1)
+		shard.mu.Lock()
+		shard.acked.lastSync = time.Time{}
+		shard.mu.Unlock()
+		saveAckedBatch(t, db, []uint64{1}, from+40, 1)
+		closeLogHoldDB(t, db)
+		cfs.setHook(nil)
+	}
+	session(1)
+	session(42)
+	ackedRemoveMarks(t, cfs, dir)
+	session(83)
+	if af := readAcked(t, cfs, ackedShardDir(dir)); !af.valid || af.mark.off == 0 {
+		t.Fatalf("the mark was not written: %+v", af)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(flushed) != 0 {
+		t.Fatalf("a store opened without flushes flushed %v", flushed)
+	}
+}
+
 func TestAcked_TornSlotUsesTheOther(t *testing.T) {
 	dir := t.TempDir()
 	db := openAckedDB(t, dir)
