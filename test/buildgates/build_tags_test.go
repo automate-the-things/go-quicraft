@@ -589,15 +589,15 @@ func TestNextWireCIScope(t *testing.T) {
 	}
 	for _, want := range []string{"    needs: validate\n", "run: make ci-nextwire"} {
 		if !strings.Contains(nw, want) {
-			t.Errorf("release.yml's nextwire job lacks %q", want)
+			t.Errorf("release-gates.yml's nextwire job lacks %q", want)
 		}
 	}
-	needs := regexp.MustCompile(`(?m)^  release:\n(?:(?:    |\n).*\n)*?    needs: \[([^\]]*)\]`).FindStringSubmatch(rbody)
+	needs := regexp.MustCompile(`(?m)^  build-test:\n(?:(?:    |\n).*\n)*?    needs: \[([^\]]*)\]`).FindStringSubmatch(rbody)
 	if needs == nil {
-		t.Fatalf("%s's release job has no needs list", releaseWorkflowFile)
+		t.Fatalf("%s's build-test job has no needs list", releaseWorkflowFile)
 	}
 	if !slices.Contains(strings.Split(strings.ReplaceAll(needs[1], " ", ""), ","), "nextwire") {
-		t.Errorf("release.yml's release job does not need nextwire: [%s]", needs[1])
+		t.Errorf("release-gates.yml's build-test job does not need nextwire: [%s]", needs[1])
 	}
 }
 

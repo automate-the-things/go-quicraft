@@ -22,7 +22,7 @@ import (
 	"testing"
 )
 
-// candidateCIFixture is one run of the Validate tag step for a hand-made tag.
+// candidateCIFixture is one run of the validate step for a hand-made tag.
 type candidateCIFixture struct {
 	commit    any    // the commits API document, or a raw string
 	runs      any    // the runs API document for the parent, or a raw string
@@ -32,16 +32,16 @@ type candidateCIFixture struct {
 	overrides []string
 }
 
-// TestReleaseCandidateCIRequiresParentCI runs the Validate tag step against a
-// stub gh: a candidate or final tag is accepted only when ci.yml passed on
+// TestReleaseCandidateCIRequiresParentCI runs release-gates.yml's validate step
+// against a stub gh: a candidate or final tag is accepted only when ci.yml passed on
 // main for the tagged commit or, for a release commit pushed with its tag,
 // for the commit it was cut from.
 func TestReleaseCandidateCIRequiresParentCI(t *testing.T) {
-	step := releaseWorkflowStep(t, "validate", "Validate tag")
-	start := strings.Index(step, `case "$VERSION" in`)
-	end := strings.Index(step, "esac\n")
+	step := workflowStep(t, "release-gates.yml", "validate", "Validate version and commit")
+	start := strings.LastIndex(step, `case "$VERSION" in`)
+	end := strings.LastIndex(step, "esac\n")
 	if start < 0 || end < start {
-		t.Fatal("Validate tag step has no candidate CI block")
+		t.Fatal("the validate step has no candidate CI block")
 	}
 	// The same step without the candidate CI block: every refused case must
 	// pass it, so each refusal is the block's.
@@ -77,6 +77,7 @@ esac
 set -eu
 printf 'git %s\n' "$*" >> "$CALLS"
 case "$*" in
+"rev-parse HEAD") echo "$APPROVED" ;;
 "rev-parse --is-shallow-repository") echo true ;;
 "fetch --no-tags --quiet --unshallow origin +refs/heads/main:refs/remotes/origin/main") ;;
 "merge-base --is-ancestor $PARENT refs/remotes/origin/main") [ "$OFF_MAIN" != true ] || exit 1 ;;
@@ -143,16 +144,13 @@ esac
 	}
 	run := func(script, version string, f candidateCIFixture) (string, error) {
 		t.Helper()
-		writeFile(t, filepath.Join(root, "VERSION"), version+"\n", 0o644)
-		writeFile(t, filepath.Join(root, "CHANGELOG.md"), "## ["+version+"]\n\nFixture release.\n", 0o644)
 		calls := filepath.Join(root, "calls")
 		writeFile(t, calls, "", 0o644)
 		cmd := exec.CommandContext(t.Context(), "bash", "-c", script)
 		cmd.Dir = root
 		cmd.Env = append(os.Environ(), "PATH="+root+":"+os.Getenv("PATH"),
-			"VERSION="+version, "AUTOMATIC_ALPHA=false", "APPROVED="+sha, "PARENT="+parent,
-			"GITHUB_REF=refs/tags/v"+version, "GITHUB_REPOSITORY="+repo,
-			"GITHUB_OUTPUT="+filepath.Join(root, "outputs"), "CALLS="+calls,
+			"VERSION="+version, "APPROVED="+sha, "PARENT="+parent,
+			"GITHUB_REPOSITORY="+repo, "CALLS="+calls,
 			"COMMIT="+strings.ReplaceAll(encode(f.commit), "{{V}}", version),
 			"RUNS="+encode(f.runs), "EXIT_API="+f.exitAPI, "OFF_MAIN="+strconv.FormatBool(f.offMain))
 		tagged := f.tagged
@@ -165,15 +163,26 @@ esac
 		return string(out), err
 	}
 
-	t.Run("hand-made alpha", func(t *testing.T) {
-		out, err := run(step, "1.2.3-alpha", candidateCIFixture{exitAPI: "commit", commit: "", runs: ""})
-		if err != nil {
-			t.Fatalf("hand-made alpha refused: %v\n%s", err, out)
+	// An alpha is the commit CI tested: its own run releases it, and the
+	// release commit below, accepted for a candidate, is refused for it.
+	t.Run("1.2.3-alpha", func(t *testing.T) {
+		if out, err := run(step, "1.2.3-alpha", candidateCIFixture{commit: releaseCommit, runs: none, tagged: taggedGreen}); err != nil {
+			t.Fatalf("alpha of a commit with green main CI refused: %v\n%s", err, out)
 		}
-		if got := readFile(t, filepath.Join(root, "calls")); got != "" {
-			t.Fatalf("hand-made alpha called the API: %q", got)
+		out, err := run(step, "1.2.3-alpha", candidateCIFixture{commit: releaseCommit, runs: green})
+		if err == nil || !strings.Contains(out, "no successful main push CI run for "+sha) {
+			t.Fatalf("an alpha took its parent's CI run: %v\n%s", err, out)
 		}
 	})
+	// Any other pre-release form has no release commit either, and is no
+	// version this project makes.
+	for _, version := range []string{"1.2.3-alpha.1", "1.2.3-beta", "1.2.3-rc", "1.2.3-rc.1.2", "01.2.3-alpha", "1.2"} {
+		t.Run("refused "+version, func(t *testing.T) {
+			if out, err := run(step, version, candidateCIFixture{commit: releaseCommit, runs: green, tagged: taggedGreen}); err == nil {
+				t.Fatalf("version %s accepted\n%s", version, out)
+			}
+		})
+	}
 
 	refused := []struct {
 		name string
@@ -200,7 +209,6 @@ esac
 		{"no parent", candidateCIFixture{commit: commit(nil, "VERSION", "contrib/dragonboat/go.mod"), runs: green}},
 		{"extra changed file", candidateCIFixture{commit: commit([]string{parent}, "VERSION", "contrib/dragonboat/go.mod", "go.mod"), runs: green}},
 		{"only VERSION changed", candidateCIFixture{commit: commit([]string{parent}, "VERSION"), runs: green}},
-		{"no approved commit", candidateCIFixture{commit: releaseCommit, runs: green, overrides: []string{"APPROVED="}}},
 		{"tagged: failed CI, parent green", candidateCIFixture{commit: releaseCommit, runs: green, tagged: runOf("push", "main", "failure", sha, repo)}},
 		{"tagged: cancelled CI, parent green", candidateCIFixture{commit: releaseCommit, runs: green, tagged: runOf("push", "main", "cancelled", sha, repo)}},
 		{"another require changed", candidateCIFixture{commit: withPatch("contrib/dragonboat/go.mod", "@@ -11,8 +11,8 @@\n-require github.com/jeremyhahn/go-quicraft v1.0.0-rc.2\n+require github.com/jeremyhahn/go-quicraft v{{V}}\n-\tgithub.com/lni/dragonboat/v4 v4.0.0\n+\tgithub.com/lni/dragonboat/v4 v4.0.1"), runs: green}},
@@ -230,9 +238,6 @@ esac
 				if out, err := run(step, version, f); err != nil {
 					t.Fatalf("%s refused: %v\n%s", name, err, out)
 				}
-			}
-			if got := readFile(t, filepath.Join(root, "outputs")); !strings.HasSuffix(got, "automatic_alpha=false\n") {
-				t.Fatalf("validated output missing: %q", got)
 			}
 			for _, tc := range refused {
 				t.Run(tc.name, func(t *testing.T) {

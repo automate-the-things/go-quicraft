@@ -301,9 +301,46 @@ def unreadable_tags(r, n):
     check(rc != 0 and r.releases() == {} and r.tags() == set(), f"{n}: publish: {out}")
 
 
+def nested_tag_moved(r, n):
+    # A lockstep tag of an interrupted release that moved or is gone stops it.
+    a = r.commit("first")
+    r.publish("v0.1.0-alpha", a, DOCKER_FAIL="1")
+    b = r.commit("second")
+    for args in (("tag", "-f", "sdk/go/v0.1.0-alpha", b), ("tag", "-d", "sdk/go/v0.1.0-alpha")):
+        r.git("-C", r.bare, *args)
+        r.git("fetch", "-q", "--tags", "--force", "--prune-tags", "origin")  # the next run starts from a fresh checkout
+        rc, out, o = r.finish(b)
+        check(rc != 0 and "a person must look" in out and o == "", f"{n}: finish after {args[1]}: {out}")
+        rc, out = r.publish("v0.1.0-alpha", a)
+        check(rc != 0 and r.releases()["v0.1.0-alpha"]["draft"], f"{n}: publish after {args[1]}: {out}")
+
+
+def nested_tag_taken_meanwhile(r, n):
+    # Another writer takes the lockstep tag after the last check: only the atomic push can refuse the set.
+    a = r.commit("first")
+    real = subprocess.run(["which", "git"], capture_output=True, text=True).stdout.strip()
+    with open(os.path.join(r.stub, "git"), "w") as f:
+        f.write(f'#!/bin/sh\n[ "$1" != push ] || [ -z "$RACE" ] || {real} -C {r.bare} tag sdk/go/v0.1.0-alpha {a} || exit 3\nexec {real} "$@"\n')
+    os.chmod(os.path.join(r.stub, "git"), 0o700)
+    rc, out = r.publish("v0.1.0-alpha", a, RACE="1")
+    check(rc != 0 and r.tags() == {"sdk/go/v0.1.0-alpha"} and r.releases()["v0.1.0-alpha"]["draft"], f"{n}: {out} {r.tags()}")
+
+
+def divergent_tag(r, n):
+    r.commit("first")
+    r.git("checkout", "-q", "-b", "side")
+    r.git("commit", "-q", "--allow-empty", "-m", "side")
+    r.git("tag", "v0.2.0-rc.1")
+    r.git("push", "-q", "origin", "v0.2.0-rc.1")
+    r.git("checkout", "-q", "main")
+    b = r.commit("second")
+    rc, out, o = r.plan(b)
+    check(rc != 0 and "divergent" in out and o == {}, f"{n}: {out}")
+
+
 for fn in (green, failed_gate_uses_no_number, push_dies_then_resumes, publish_rerun_keeps_the_draft,
            draft_deleted_by_a_person, draft_deleted_then_upload_dies, draft_incomplete_or_stale, hand_tags,
-           nested_tag_taken, refusals, unreadable_tags):
+           nested_tag_taken, nested_tag_moved, nested_tag_taken_meanwhile, divergent_tag, refusals, unreadable_tags):
     case(fn)
 
 # ---- the workflow --------------------------------------------------------------

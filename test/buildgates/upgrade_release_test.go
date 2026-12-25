@@ -117,8 +117,12 @@ func upgradeJobProblems(job releaseJob) []string {
 			continue
 		}
 		named = true
-		if s.Env["TAG"] != "${{ github.ref_name }}" {
-			problems = append(problems, "the upgrade step does not set TAG: ${{ github.ref_name }}")
+		// The tag may not exist yet (release-on-push.yml), so the step names
+		// the commit as well.
+		for name, want := range map[string]string{"TAG": "v${{ inputs.version }}", "SHA": "${{ inputs.sha }}"} {
+			if s.Env[name] != want {
+				problems = append(problems, fmt.Sprintf("the upgrade step does not set %s: %s", name, want))
+			}
 		}
 		if s.ContinueOnError != nil {
 			problems = append(problems, fmt.Sprintf("the upgrade step has continue-on-error: %v; a failed upgrade must fail the step", s.ContinueOnError))
@@ -198,7 +202,7 @@ func TestUpgradeJobProblems(t *testing.T) {
         persist-credentials: false
 `
 	const good = `set -euo pipefail
-UPGRADE_FROM="$(test/upgrade/previous-candidate.sh "$TAG")"
+UPGRADE_FROM="$(test/upgrade/previous-candidate.sh "$TAG" "$SHA")"
 if [ -z "$UPGRADE_FROM" ]; then
   exit 0
 fi
@@ -209,7 +213,7 @@ make test-upgrade
 		var b strings.Builder
 		b.WriteString("    - name: upgrade\n")
 		b.WriteString(extra)
-		b.WriteString("      env:\n        TAG: ${{ github.ref_name }}\n      run: |\n")
+		b.WriteString("      env:\n        TAG: v${{ inputs.version }}\n        SHA: ${{ inputs.sha }}\n      run: |\n")
 		for _, l := range strings.Split(strings.TrimRight(run, "\n"), "\n") {
 			b.WriteString("        " + l + "\n")
 		}

@@ -577,7 +577,8 @@ func TestReleaseRemoteDefaultsToDev(t *testing.T) {
 // a release that cannot be verified is not attempted.
 func TestReleaseAllowedSignersDefaultsToTheCheckoutFile(t *testing.T) {
 	f := newReleaseFixture(t, true)
-	versionBefore := f.version()
+	f.commitGateScripts("", "", "")
+	versionBefore, headBefore := f.version(), f.git("rev-parse", "HEAD")
 
 	out, err := f.cutRelease()
 	if err == nil {
@@ -590,8 +591,8 @@ func TestReleaseAllowedSignersDefaultsToTheCheckoutFile(t *testing.T) {
 	if f.version() != versionBefore {
 		t.Errorf("a refused release rewrote VERSION")
 	}
-	if n := strings.TrimSpace(f.git("rev-list", "--count", "HEAD")); n != "1" {
-		t.Errorf("a refused release committed: %s commits on main, want 1", n)
+	if head := f.git("rev-parse", "HEAD"); head != headBefore {
+		t.Errorf("a refused release committed: main is at %s, want %s", head, headBefore)
 	}
 	f.requireNothingPublished()
 }
