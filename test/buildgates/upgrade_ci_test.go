@@ -256,8 +256,8 @@ func jobNeeds(t *testing.T, n yaml.Node) []string {
 }
 
 // TestReleasePublishNeedsUpgrade: release.yml's Publish job (`release`)
-// needs the `upgrade` job, which needs validate and runs the two-build
-// upgrade test from the release previous-candidate.sh picks, so no release
+// needs the `gates` job, which calls release-gates.yml. The `upgrade` job
+// there needs validate and runs the two-build upgrade test from the release previous-candidate.sh picks, so no release
 // publishes without it (#1512).
 func TestReleasePublishNeedsUpgrade(t *testing.T) {
 	var wf releaseNeeds
@@ -268,18 +268,25 @@ func TestReleasePublishNeedsUpgrade(t *testing.T) {
 	if !ok {
 		t.Fatalf("release.yml has no `release` (Publish) job")
 	}
-	if !slices.Contains(jobNeeds(t, release.Needs), "upgrade") {
-		t.Errorf("release.yml's Publish job needs %v, not `upgrade`: a release would publish without the upgrade test", jobNeeds(t, release.Needs))
+	if !slices.Contains(jobNeeds(t, release.Needs), "gates") {
+		t.Errorf("release.yml's Publish job needs %v, not `gates`: a release would publish without the upgrade test", jobNeeds(t, release.Needs))
 	}
 	if runsAfterFailedNeed(release.If) {
 		t.Errorf("release.yml's Publish job runs if %q: it would publish after a failed upgrade (#1653)", release.If)
 	}
-	upgrade, ok := wf.Jobs["upgrade"]
+	if gates := wf.Jobs["gates"]; runsAfterFailedNeed(gates.If) {
+		t.Errorf("release.yml's gates job runs if %q: it would run on a refused tag", gates.If)
+	}
+	var called releaseNeeds
+	if err := yaml.Unmarshal(readWorkflow(t, "release-gates.yml"), &called); err != nil {
+		t.Fatalf("parse release-gates.yml: %v", err)
+	}
+	upgrade, ok := called.Jobs["upgrade"]
 	if !ok {
-		t.Fatalf("release.yml has no `upgrade` job")
+		t.Fatalf("release-gates.yml has no `upgrade` job")
 	}
 	if needs := jobNeeds(t, upgrade.Needs); !slices.Equal(needs, []string{"validate"}) {
-		t.Errorf("release.yml's upgrade job needs %v, want validate", needs)
+		t.Errorf("release-gates.yml's upgrade job needs %v, want validate", needs)
 	}
 	found := false
 	for _, s := range upgrade.Steps {
@@ -291,17 +298,17 @@ func TestReleasePublishNeedsUpgrade(t *testing.T) {
 		}
 	}
 	if !found {
-		t.Errorf("release.yml's upgrade job has no step running test/upgrade/previous-candidate.sh and make test-upgrade")
+		t.Errorf("release-gates.yml's upgrade job has no step running test/upgrade/previous-candidate.sh and make test-upgrade")
 	}
 }
 
-// requireStepUpgradesFromRC runs release.yml's upgrade step script for
+// requireStepUpgradesFromRC runs release-gates.yml's upgrade step script for
 // v1.9.5-rc.2 in a throwaway repository that holds the earlier candidate
 // v1.9.4-rc.1, the final v1.9.4 after it and, ordering above both, the alpha
 // v1.9.5-alpha (#1512). A stub make on PATH records UPGRADE_FROM and its
 // arguments: make test-upgrade must run once, from the base line v1.9.4, the
 // newest earlier tag that is not an alpha.
-// requireStepUpgradesFromRC runs release.yml's upgrade step script for
+// requireStepUpgradesFromRC runs release-gates.yml's upgrade step script for
 // v1.9.5-rc.2 in a throwaway repository that holds the earlier candidate
 // v1.9.4-rc.1, the final v1.9.4 after it and, ordering above both, the alpha
 // v1.9.5-alpha (#1512). A stub make on PATH records UPGRADE_FROM and its
@@ -311,10 +318,10 @@ func requireStepUpgradesFromRC(t *testing.T, script string) {
 	t.Helper()
 	out, record, err := runRCUpgradeStep(t, script, 0)
 	if err != nil {
-		t.Fatalf("release.yml's upgrade step failed for v1.9.5-rc.2: %v\n%s", err, out)
+		t.Fatalf("release-gates.yml's upgrade step failed for v1.9.5-rc.2: %v\n%s", err, out)
 	}
 	if got, want := record, "v1.9.4|test-upgrade\n"; got != want {
-		t.Errorf("release.yml's upgrade step ran make as %q (UPGRADE_FROM|args), want %q: it must upgrade from the base line, the newest earlier tag that is not an alpha", got, want)
+		t.Errorf("release-gates.yml's upgrade step ran make as %q (UPGRADE_FROM|args), want %q: it must upgrade from the base line, the newest earlier tag that is not an alpha", got, want)
 	}
 }
 
@@ -351,10 +358,10 @@ func runRCUpgradeStep(t *testing.T, script string, makeExit int) ([]byte, string
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "bash", "-c", script)
 	cmd.Dir = f.dir
-	cmd.Env = append(isolatedEnv(), "TAG=v1.9.5-rc.2", "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	cmd.Env = append(isolatedEnv(), "TAG=v1.9.5-rc.2", "SHA=HEAD", "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	out, err := cmd.CombinedOutput()
 	if ctx.Err() != nil {
-		t.Fatalf("release.yml's upgrade step timed out for v1.9.5-rc.2: %v\n%s", ctx.Err(), out)
+		t.Fatalf("release-gates.yml's upgrade step timed out for v1.9.5-rc.2: %v\n%s", ctx.Err(), out)
 	}
 	got, rerr := os.ReadFile(record)
 	if rerr != nil && !os.IsNotExist(rerr) {
@@ -383,15 +390,15 @@ func upgradeFailureProblem(t *testing.T, script string) string {
 	return ""
 }
 
-// TestUpgradeStepFailsOnFailedUpgrade runs release.yml's upgrade step under
+// TestUpgradeStepFailsOnFailedUpgrade runs release-gates.yml's upgrade step under
 // bash with a make that fails test-upgrade: the step must exit nonzero, so
 // the upgrade job fails and the release job, which needs it, never publishes
 // (#1653). The same check must refuse the step with its failure swallowed, so
 // it can fail.
 func TestUpgradeStepFailsOnFailedUpgrade(t *testing.T) {
 	var wf releaseNeeds
-	if err := yaml.Unmarshal(readWorkflow(t, "release.yml"), &wf); err != nil {
-		t.Fatalf("parse release.yml: %v", err)
+	if err := yaml.Unmarshal(readWorkflow(t, "release-gates.yml"), &wf); err != nil {
+		t.Fatalf("parse release-gates.yml: %v", err)
 	}
 	var script string
 	for _, s := range wf.Jobs["upgrade"].Steps {
@@ -400,10 +407,10 @@ func TestUpgradeStepFailsOnFailedUpgrade(t *testing.T) {
 		}
 	}
 	if script == "" {
-		t.Fatalf("release.yml's upgrade job has no step running test/upgrade/previous-candidate.sh and make test-upgrade")
+		t.Fatalf("release-gates.yml's upgrade job has no step running test/upgrade/previous-candidate.sh and make test-upgrade")
 	}
 	if p := upgradeFailureProblem(t, script); p != "" {
-		t.Errorf("release.yml's upgrade step: %s", p)
+		t.Errorf("release-gates.yml's upgrade step: %s", p)
 	}
 	swallowed := strings.Replace(script, "make test-upgrade", "make test-upgrade || true", 1)
 	if p := upgradeFailureProblem(t, swallowed); p == "" {
@@ -536,7 +543,7 @@ func TestRunsAfterFailedNeed(t *testing.T) {
 	}
 }
 
-// requireStepPassesAlpha runs release.yml's upgrade step script for alpha
+// requireStepPassesAlpha runs release-gates.yml's upgrade step script for alpha
 // tags (#1512): the alpha line does not support rolling upgrades, so the step
 // must succeed without running make, whether an earlier release candidate
 // exists (v1.9.6-alpha above v1.9.4-rc.1) or none does (v0.9.3-alpha, the
@@ -567,19 +574,19 @@ func requireStepPassesAlpha(t *testing.T, script string) {
 		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 		cmd := exec.CommandContext(ctx, "bash", "-c", script)
 		cmd.Dir = f.dir
-		cmd.Env = append(isolatedEnv(), "TAG="+tag, "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+		cmd.Env = append(isolatedEnv(), "TAG="+tag, "SHA=HEAD", "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 		out, err := cmd.CombinedOutput()
 		cancel()
 		if err != nil {
-			t.Errorf("release.yml's upgrade step failed for the alpha %s, blocking its release: %v\n%s", tag, err, out)
+			t.Errorf("release-gates.yml's upgrade step failed for the alpha %s, blocking its release: %v\n%s", tag, err, out)
 		}
 		if _, err := os.Stat(record); err == nil {
-			t.Errorf("release.yml's upgrade step ran make for the alpha %s (%q); the alpha line does not support rolling upgrades", tag, readFile(t, record))
+			t.Errorf("release-gates.yml's upgrade step ran make for the alpha %s (%q); the alpha line does not support rolling upgrades", tag, readFile(t, record))
 		}
 	}
 }
 
-// requireStepPassesBeforeTheWipe runs release.yml's upgrade step script for
+// requireStepPassesBeforeTheWipe runs release-gates.yml's upgrade step script for
 // v1.0.0-rc.2 and v1.0.0-rc.1 with the earlier candidates v1.0.0-rc.1 and
 // v0.9.4 tagged (#1512): a target at or before v1.0.0-rc.2 has no base line,
 // because data directories written before it are wiped, not upgraded
@@ -615,17 +622,17 @@ func requireStepPassesBeforeTheWipe(t *testing.T, script string) {
 		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 		cmd := exec.CommandContext(ctx, "bash", "-c", script)
 		cmd.Dir = f.dir
-		cmd.Env = append(isolatedEnv(), "TAG="+tag, "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+		cmd.Env = append(isolatedEnv(), "TAG="+tag, "SHA=HEAD", "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 		out, err := cmd.CombinedOutput()
 		cancel()
 		if err != nil {
-			t.Errorf("release.yml's upgrade step failed for %s, which has no base line: %v\n%s", tag, err, out)
+			t.Errorf("release-gates.yml's upgrade step failed for %s, which has no base line: %v\n%s", tag, err, out)
 		}
 		if !strings.Contains(string(out), "no base line") {
-			t.Errorf("release.yml's upgrade step for %s did not say it has no base line:\n%s", tag, out)
+			t.Errorf("release-gates.yml's upgrade step for %s did not say it has no base line:\n%s", tag, out)
 		}
 		if _, err := os.Stat(record); err == nil {
-			t.Errorf("release.yml's upgrade step ran make for %s (%q); a target at or before v1.0.0-rc.2 has no base line", tag, readFile(t, record))
+			t.Errorf("release-gates.yml's upgrade step ran make for %s (%q); a target at or before v1.0.0-rc.2 has no base line", tag, readFile(t, record))
 		}
 	}
 }

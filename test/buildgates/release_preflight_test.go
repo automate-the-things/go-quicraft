@@ -19,7 +19,7 @@ import (
 // extra script text with $checkout set to the fixture, adds heading to
 // CHANGELOG.md, and publishes the wire baseline v0.9.4 and main. The selector
 // prints no base line, so the upgrade gate records the commit without
-// building anything. The fixture must sign its commits.
+// building anything.
 func (f *releaseFixture) commitGateScripts(heading, disk, selector string) {
 	f.t.Helper()
 	script := func(extra string) string {
@@ -30,7 +30,8 @@ func (f *releaseFixture) commitGateScripts(heading, disk, selector string) {
 	writeFile(f.t, filepath.Join(f.dir, "test/upgrade/previous-candidate.sh"), script(selector), 0o755)
 	appendFile(f.t, filepath.Join(f.dir, "CHANGELOG.md"), heading)
 	f.git("add", ".")
-	f.git("commit", "-qm", "gate scripts that succeed")
+	f.git("-c", "commit.gpgsign=false", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "gate scripts that succeed")
+	f.gated = true
 	f.pushWireBaseline("v0.9.4")
 	f.pushMain()
 }
@@ -116,60 +117,58 @@ func TestReleaseUsesOneCheckedCommit(t *testing.T) {
 	}
 }
 
-// TestReleaseAlphaIgnoresAStaleRecord pins that release-alpha, which runs no
-// preflight, neither needs nor reads the record of the checked commit: a
-// record an earlier release or release-candidate left behind, naming another
-// commit, does not stop it.
-func TestReleaseAlphaIgnoresAStaleRecord(t *testing.T) {
+// TestReleaseAlphaRefuses pins that no alpha is cut by hand: release-alpha
+// refuses every version, names the workflow that makes the alpha releases, and
+// writes nothing to the checkout or the remote.
+func TestReleaseAlphaRefuses(t *testing.T) {
 	const maintainer = "release@example.invalid"
 	key, pub := newSigningKey(t)
 	f := newReleaseFixture(t, true)
 	f.signWith(maintainer, key, true, true)
 	signers := writeSigners(t, maintainer+" "+pub)
-	writeFile(t, filepath.Join(f.dir, ".git/quicraft-release-validated"), strings.Repeat("0", 40)+"\n", 0o644)
+	f.commitGateScripts("\n## [0.9.5-alpha] - 2026-01-02\n\n- fixture alpha\n", "", "")
+	refs, head := f.remoteRefs(), f.git("rev-parse", "HEAD")
 
-	// REL_ONE_COMMIT=1 inherited from the environment must not make
-	// release-alpha read the record either.
-	f.pushMain()
-	out, err := f.makeEnv([]string{"REL_ONE_COMMIT=1"}, "release-alpha",
-		"VERSION="+f.release, "RELEASE_REMOTE="+fixtureRemote, "RELEASE_ALLOWED_SIGNERS="+signers)
-	if err != nil {
-		t.Fatalf("release-alpha failed with a stale record of another commit:\n%s", out)
+	for _, version := range []string{"", "VERSION=v0.9.5-alpha", "VERSION=v0.9.5"} {
+		args := []string{"RELEASE_REMOTE=" + fixtureRemote, "RELEASE_ALLOWED_SIGNERS=" + signers}
+		if version != "" {
+			args = append(args, version)
+		}
+		out, err := f.make("release-alpha", args...)
+		if err == nil || !strings.Contains(out, "release-on-push.yml") {
+			t.Errorf("release-alpha %s: got %v, want a refusal that names release-on-push.yml:\n%s", version, err, out)
+		}
 	}
-	if !strings.Contains(f.remoteRefs(), "refs/tags/"+f.release) {
-		t.Fatalf("release-alpha succeeded but the remote has no tag %s:\n%s", f.release, out)
+	if got := f.remoteRefs(); got != refs {
+		t.Errorf("a refused release-alpha changed the remote:\n%s\nbefore:\n%s", got, refs)
+	}
+	if got := f.git("rev-parse", "HEAD"); got != head {
+		t.Errorf("a refused release-alpha moved HEAD from %s to %s", head, got)
+	}
+	if got := f.git("tag", "-l"); strings.Contains(got, "v0.9.5") {
+		t.Errorf("a refused release-alpha made a tag:\n%s", got)
 	}
 }
 
-// TestReleaseIgnoresAnInheritedUpgradeGate pins that release and
-// release-alpha, which run no upgrade gate, clear a REL_UPGRADE_GATE they
-// inherit from the environment: with REL_UPGRADE_GATE=1 set, both still
-// publish to the fixture remote, and neither asks for the upgrade gate's
-// record of a tested commit.
+// TestReleaseIgnoresAnInheritedUpgradeGate pins that release, which runs no
+// upgrade gate, clears a REL_UPGRADE_GATE it inherits from the environment:
+// with REL_UPGRADE_GATE=1 set, it still publishes to the fixture remote and
+// does not ask for the upgrade gate's record of a tested commit.
 func TestReleaseIgnoresAnInheritedUpgradeGate(t *testing.T) {
 	const maintainer = "release@example.invalid"
+	const version = "v0.9.5"
 	key, pub := newSigningKey(t)
-	for _, target := range []string{"release", "release-alpha"} {
-		t.Run(target, func(t *testing.T) {
-			f := newReleaseFixture(t, true)
-			f.signWith(maintainer, key, true, true)
-			signers := writeSigners(t, maintainer+" "+pub)
-			version := f.release
-			if target == "release" {
-				version = "v0.9.5"
-				f.commitGateScripts("\n## [0.9.5] - 2026-01-02\n\n- fixture stable\n", "", "")
-			} else {
-				f.pushMain()
-			}
-			out, err := f.makeEnv([]string{"REL_UPGRADE_GATE=1"}, target,
-				"VERSION="+version, "RELEASE_REMOTE="+fixtureRemote, "RELEASE_ALLOWED_SIGNERS="+signers)
-			if err != nil {
-				t.Fatalf("%s failed with REL_UPGRADE_GATE=1 in the environment:\n%s", target, out)
-			}
-			if !strings.Contains(f.remoteRefs(), "refs/tags/"+version) {
-				t.Fatalf("%s succeeded but the remote has no tag %s:\n%s", target, version, out)
-			}
-		})
+	f := newReleaseFixture(t, true)
+	f.signWith(maintainer, key, true, true)
+	signers := writeSigners(t, maintainer+" "+pub)
+	f.commitGateScripts("\n## [0.9.5] - 2026-01-02\n\n- fixture stable\n", "", "")
+	out, err := f.makeEnv([]string{"REL_UPGRADE_GATE=1"}, "release",
+		"VERSION="+version, "RELEASE_REMOTE="+fixtureRemote, "RELEASE_ALLOWED_SIGNERS="+signers)
+	if err != nil {
+		t.Fatalf("release failed with REL_UPGRADE_GATE=1 in the environment:\n%s", out)
+	}
+	if !strings.Contains(f.remoteRefs(), "refs/tags/"+version) {
+		t.Fatalf("release succeeded but the remote has no tag %s:\n%s", version, out)
 	}
 }
 
@@ -266,8 +265,8 @@ func (f *releaseFixture) makeWithPath(dir, target string, vars ...string) (strin
 
 // TestReleaseRefusesAnUnreadableTreeState pins that a git status that fails
 // with no output is not a clean tree (#1465): release-preflight (release and
-// release-candidate) and release-body (release-alpha, which has no preflight)
-// refuse, saying the state could not be read, before anything is written.
+// release-candidate) and release-body refuse, saying the state could not be
+// read, before anything is written.
 func TestReleaseRefusesAnUnreadableTreeState(t *testing.T) {
 	realGit, err := exec.LookPath("git")
 	if err != nil {
@@ -279,7 +278,6 @@ func TestReleaseRefusesAnUnreadableTreeState(t *testing.T) {
 			"if [ \"$1\" = status ]; then exit 128; fi\nexec "+strconv.Quote(realGit)+" \"$@\"\n", 0o755)
 
 	for _, tc := range []struct{ target, version, heading string }{
-		{"release-alpha", "", ""},
 		{"release", "v0.9.5", "\n## [0.9.5] - 2026-01-02\n\n- fixture stable\n"},
 		{"release-candidate", "v0.9.5-rc.2", "\n## [0.9.5-rc.2] - 2026-01-02\n\n- fixture rc\n"},
 	} {
@@ -321,7 +319,6 @@ func TestReleaseRefusesAnUnreadableTreeState(t *testing.T) {
 // form.
 func TestReleaseVersionIsOneWholeLine(t *testing.T) {
 	for _, tc := range []struct{ target, version string }{
-		{"release-alpha", "v0.9.5-alpha"},
 		{"release", "v0.9.5"},
 		{"release-candidate", "v0.9.5-rc.2"},
 	} {
@@ -438,9 +435,9 @@ func TestReleaseReportsAStaleLock(t *testing.T) {
 	writeFile(t, filepath.Join(lock, "owner"), owner, 0o644)
 	before := f.version()
 
-	out, err := f.releaseAlpha("RELEASE_ALLOWED_SIGNERS=" + signers)
+	out, err := f.cutRelease("RELEASE_ALLOWED_SIGNERS=" + signers)
 	if err == nil {
-		t.Fatalf("release-alpha ran while a stale release lock was in place:\n%s", out)
+		t.Fatalf("release ran while a stale release lock was in place:\n%s", out)
 	}
 	if !strings.Contains(out, lock) || !strings.Contains(out, "stale") || !strings.Contains(out, "rm -rf '"+lock+"'") {
 		t.Errorf("the refusal does not name the stale lock and how to remove it:\n%s", out)
@@ -470,9 +467,9 @@ func TestReleaseReportsALockItCannotCreate(t *testing.T) {
 	writeFile(t, lock, "not a directory\n", 0o644)
 	before := f.version()
 
-	out, err := f.releaseAlpha("RELEASE_ALLOWED_SIGNERS=" + signers)
+	out, err := f.cutRelease("RELEASE_ALLOWED_SIGNERS=" + signers)
 	if err == nil {
-		t.Fatalf("release-alpha ran without its release lock:\n%s", out)
+		t.Fatalf("release ran without its release lock:\n%s", out)
 	}
 	if !strings.Contains(out, "could not create the release lock "+lock) || strings.Contains(out, "stale") {
 		t.Errorf("the refusal does not say that the lock could not be created:\n%s", out)

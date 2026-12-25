@@ -26,8 +26,8 @@ on:
 
 permissions:
   # Read-only by default. A called job gets at most what the calling job
-  # grants, so both callers grant contents: read, actions: read and
-  # security-events: write.
+  # grants, so both callers grant what the jobs below ask for: the contents,
+  # the CI runs and the upload of the trivy results.
   contents: read
 
 # A called workflow does not see the env of its caller, so both values are set

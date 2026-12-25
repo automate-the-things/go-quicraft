@@ -26,7 +26,7 @@ import (
 	"testing"
 )
 
-var releaseWorkflowFile = filepath.Join(repoRoot, ".github", "workflows", "release.yml")
+var releaseWorkflowFile = filepath.Join(repoRoot, ".github", "workflows", "release-gates.yml")
 
 // buildTagSkipDirs are the trees the tag gate does not scan, relative to the
 // root: the repository's own metadata. The nested modules (contrib/...,
