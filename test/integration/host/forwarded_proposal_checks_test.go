@@ -24,6 +24,7 @@ import (
 
 	quicraft "github.com/jeremyhahn/go-quicraft/pkg"
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
+	"github.com/jeremyhahn/go-quicraft/test/applyorder"
 )
 
 // forwardedLimitShard is the shard TestForwardedProposal_PayloadLimit starts.
@@ -70,7 +71,7 @@ func TestForwardedProposal_PayloadLimit(t *testing.T) {
 
 	// Compressible on purpose: the payload is above the leader's limit both
 	// before and after Snappy, so the outcome does not hinge on compression.
-	big := encodeKVPut("forwarded-big", strings.Repeat("a", 2*smallLimit))
+	big := applyorder.EncodeKVPut("forwarded-big", strings.Repeat("a", 2*smallLimit))
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	//quicraft:direct-propose replica 1 is chosen as the forwarding follower above
 	_, err := forwarder.SyncPropose(ctx, forwardedLimitShard, big)
@@ -131,7 +132,7 @@ func TestForwardedProposal_SmallerFollowerLimitApplies(t *testing.T) {
 	value := strings.Repeat("a", 2*smallLimit)
 	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
 	//quicraft:direct-propose replica 1 is chosen as the large-limit leader above
-	_, err := leader.SyncPropose(ctx, forwardedLimitShard, encodeKVPut("leader-big", value))
+	_, err := leader.SyncPropose(ctx, forwardedLimitShard, applyorder.EncodeKVPut("leader-big", value))
 	cancel()
 	if err != nil {
 		t.Fatalf("leader refused a payload within its own limit: %v", err)

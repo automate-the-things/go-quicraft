@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/jeremyhahn/go-quicraft/pkg"
+	"github.com/jeremyhahn/go-quicraft/test/applyorder"
 	"github.com/jeremyhahn/go-quicraft/test/proposer"
 	"github.com/jeremyhahn/go-quicraft/test/testpki"
 )
@@ -328,7 +329,7 @@ func TestMultiNode_ProposeToFollower(t *testing.T) {
 	// Bound for the StaleRead assertion at the end; the WRITE below goes
 	// through the current leader rather than this cached host.
 	leaderHost := cluster.hosts[leaderIdx]
-	proposeToLeader(t, cluster, 1, encodeKVPut("warmup", "init"), defaultTimeout)
+	proposeToLeader(t, cluster, 1, applyorder.EncodeKVPut("warmup", "init"), defaultTimeout)
 
 	// Wait until the follower knows who the leader is.
 	waitForLeader(t, cluster.hosts[followerIdx], 1, leaderElectionTimeout)
@@ -338,7 +339,7 @@ func TestMultiNode_ProposeToFollower(t *testing.T) {
 	// its cached host: routing it to the leader would test nothing.
 	followerHost := cluster.hosts[followerIdx]
 	//quicraft:direct-propose the follower is the subject: this asserts leader forwarding
-	rs, err := followerHost.Propose(ctx, 1, encodeKVPut("follower-forwarded", "value"))
+	rs, err := followerHost.Propose(ctx, 1, applyorder.EncodeKVPut("follower-forwarded", "value"))
 	if err != nil {
 		t.Fatalf("Propose via follower failed: %v", err)
 	}

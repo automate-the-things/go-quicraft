@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/jeremyhahn/go-quicraft/test/applyorder"
 	"github.com/jeremyhahn/go-quicraft/test/netfault"
 	"github.com/jeremyhahn/go-quicraft/test/proposer"
 )
@@ -51,7 +52,7 @@ func TestLeaderReady_SameLeaderReelectedAtHigherTerm(t *testing.T) {
 	if got := netfault.BlockedCount(); got < 1 {
 		t.Fatalf("fault injection is not in effect: BlockedCount()=%d", got)
 	}
-	if _, err := proposer.Once(c.hosts[a], readyShard, encodeKVPut("k", "v"), defaultTimeout); err != nil {
+	if _, err := proposer.Once(c.hosts[a], readyShard, applyorder.EncodeKVPut("k", "v"), defaultTimeout); err != nil {
 		t.Fatalf("propose on leader %d with %d isolated: %v", a+1, cc+1, err)
 	}
 	netfault.Isolate(uint64(b + 1))
