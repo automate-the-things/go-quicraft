@@ -87,6 +87,67 @@ func TestCriticalWindow_RunLoopMarksBatchUnpersisted(t *testing.T) {
 	})
 }
 
+// TestCommitWorkerPanic_LeavesOtherShardsQueued: the recovery of a commit
+// worker that panicked settles only the batch the worker held. An item another
+// shard queued on commitC stays there for the restarted worker, and that shard
+// keeps running with its update still in flight.
+func TestCommitWorkerPanic_LeavesOtherShardsQueued(t *testing.T) {
+	_, restore := captureLogOutput(t)
+	t.Cleanup(restore)
+	ldb := newTestLogDB()
+	ldb.setSaveError(errors.New("disk error"))
+	cb := newTestCallback()
+	e := NewEngine(newTestHostConfig(), ldb, newTestSender(), nil, cb, nil)
+	cw := e.commitWorkers[1]
+
+	batched := newFenceTestNode(1)
+	other := newFenceTestNode(1 + uint64(e.NumWorkers())) // same worker
+	for _, node := range []*Node{batched, other} {
+		e.LoadNode(node)
+		node.commitPending.Store(true)
+	}
+	queued := &commitItem{node: other, update: proto.Update{ShardID: other.shardID, ReplicaID: 1,
+		State: proto.State{Term: 1}}}
+	// The hook runs inside processBatch, after the worker gathered its batch,
+	// so the item it queues is not part of that batch.
+	cw.retryHookForTest = func(int) {
+		cw.commitC <- queued
+		panic("retry hook")
+	}
+	cw.commitC <- &commitItem{node: batched, update: proto.Update{ShardID: 1, ReplicaID: 1,
+		State: proto.State{Term: 1}}}
+
+	panicked := make(chan bool, 1)
+	go func() { panicked <- e.runCommitWorkerOnce(cw) }()
+	select {
+	case p := <-panicked:
+		if !p {
+			t.Fatal("fixture: the commit worker did not panic")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the commit worker did not return")
+	}
+
+	if batched.commitPending.Load() {
+		t.Error("the batch's shard is still commitPending: the recovery did not settle it")
+	}
+	if other.IsFailed() || cb.shardFailedCount.Load() != 0 {
+		t.Error("the panic failed a shard whose item was only queued")
+	}
+	if !other.commitPending.Load() {
+		t.Error("commitPending was cleared for a shard whose item is still to be processed")
+	}
+	select {
+	case item := <-cw.commitC:
+		if item != queued {
+			t.Errorf("commitC holds an item of shard %d, want the queued one of shard %d",
+				item.update.ShardID, other.shardID)
+		}
+	default:
+		t.Error("the queued item of the other shard is gone from commitC")
+	}
+}
+
 // contractPiggybackNode returns a follower with entries 1-3 durable and a
 // piggyback that commits them and carries a granted vote for replica 3 at
 // term 2.
