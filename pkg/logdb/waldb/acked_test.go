@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"math"
 	"os"
@@ -818,6 +819,65 @@ func TestAcked_UnflushedMarksKeepTheFlushedSlot(t *testing.T) {
 			t.Fatalf("write %d overwrote the flushed mark %+v: %+v counter %d valid %v", i, flushed, m, counter, ok)
 		}
 	}
+}
+
+// ackedWriteFailFS fails every write to an open ACKED file.
+type ackedWriteFailFS struct{ FS }
+
+type ackedWriteFailFile struct{ File }
+
+var errAckedWrite = errors.New("injected mark write failure")
+
+func (f ackedWriteFailFS) OpenFile(name string, flag int, perm fs.FileMode) (File, error) {
+	file, err := f.FS.OpenFile(name, flag, perm)
+	if err != nil || filepath.Base(name) != ackedFilename {
+		return file, err
+	}
+	return ackedWriteFailFile{file}, nil
+}
+
+// LockDir keeps the directory lock of the wrapped file system.
+func (f ackedWriteFailFS) LockDir(dir, name string) (io.Closer, error) {
+	return f.FS.(DirLocker).LockDir(dir, name)
+}
+
+func (ackedWriteFailFile) WriteAt([]byte, int64) (int, error) { return 0, errAckedWrite }
+
+// TestAcked_MarkWriteFailureAtStartupFailsOpen: the open that finishes an
+// interrupted node removal collects the segment the mark names. When the mark
+// cannot be moved, Open fails and closes the store; it never returns one that
+// refuses every write.
+func TestAcked_MarkWriteFailureAtStartupFailsOpen(t *testing.T) {
+	dir := t.TempDir()
+	db := openAckedDB(t, dir)
+	saveAckedBatch(t, db, []uint64{1, 2}, 1, 4)
+	// The removal stops after the retirement is published.
+	if _, err := db.retired.retire(db.opts.fs, dir, []nodeKey{{ShardID: 1, ReplicaID: ackedReplica}}, false, nil); err != nil {
+		t.Fatalf("retire: %v", err)
+	}
+	closeLogHoldDB(t, db)
+	mark := readAcked(t, DefaultFS(), ackedShardDir(dir)).mark
+
+	bad, err := Open(dir, WithFS(ackedWriteFailFS{DefaultFS()}), WithBlockSize(ackedBlockSize), WithMaxFileSize(ackedMaxFile))
+	if err == nil {
+		werr := bad.SaveState(ackedBatch([]uint64{2}, 5, 1))
+		_ = bad.Close()
+		t.Fatalf("Open returned a store whose mark cannot be written; its first write returns: %v", werr)
+	}
+	if !errors.Is(err, ErrDBPoisoned) {
+		t.Fatalf("Open = %v, want ErrDBPoisoned", err)
+	}
+	if _, err := os.Stat(filepath.Join(ackedShardDir(dir), segmentFilename(mark.seg))); err != nil {
+		t.Fatalf("the segment the mark names was removed although the mark did not move: %v", err)
+	}
+
+	// The failed open released the directory lock.
+	db = openAckedDB(t, dir)
+	defer closeLogHoldDB(t, db)
+	if err := wantNoHolds(t, db); err != nil {
+		t.Fatal(err)
+	}
+	saveAckedBatch(t, db, []uint64{2}, 5, 1)
 }
 
 // syncFailFS fails every fsync of a segment while armed.
