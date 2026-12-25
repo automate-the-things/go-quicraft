@@ -92,7 +92,10 @@ depend on Dragonboat or on [Pebble](https://github.com/cockroachdb/pebble).
   `Terminated()`, and its `Sync…` form returns `ErrShardClosed` after
   `StopShard` or `ErrClosed` after `Close`; such a
   proposal may still have been applied; a snapshot request reports `Aborted()`,
-  because there `quicraft.ErrAborted` also means "retry".
+  because there `quicraft.ErrAborted` also means "retry". A `RequestState`
+  still pending at its timeout gets `Timeout()` from the host's periodic sweep,
+  which runs every 10 seconds, so up to that long after the deadline. A caller
+  that needs the deadline itself selects on its own timer.
 - `statemachine.Result.Value` has one reserved value, `math.MaxUint64 - 2`
   (QuicRaft's `sm.ResultSessionExpired`). An `Update` that returns it reaches
   the caller as a session-expired error (`Rejected()`, or `ErrRejected` from a

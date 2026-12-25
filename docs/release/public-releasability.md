@@ -62,8 +62,8 @@ Every tracked file is published except three:
 | `.github/workflows/code-review.yml` | The pull-request review: part of the maintainers' process, not of the CI a public reader runs |
 | `.release-allowed-signers` | The private repository's release trust anchor: the internal principal and its public key |
 
-Nothing a public reader runs calls or reads the two workflows. `make
-release-alpha` reads the trust anchor from the checkout it runs in by default; a
+Nothing a public reader runs calls or reads the two workflows. The release
+recipe reads the trust anchor from the checkout it runs in by default; a
 maintainer releasing from an export names their own allowed-signers file with
 `RELEASE_ALLOWED_SIGNERS` (Releasing, in `CONTRIBUTING.md`). The three are
 `privateWorkflowFiles` in `test/releasability/manifest_test.go`, exact paths.
@@ -77,7 +77,7 @@ The exclusion list is `.gitattributes`. Each entry is `export-ignore`, which
 every archive git builds applies: `git archive`, and the source tarball a forge
 serves for a tag. `.dockerignore` is a separate list: it keeps the same three
 files, `automerge.yml` and the editor and tool settings out of every image
-build context. The release workflow checks both container images for fixed high
+build context. Each release workflow checks both container images for fixed high
 or critical vulnerabilities and scans their history and configuration before
 any push. The vulnerability scan leaves out `/opt/go/mod` and vulnerabilities
 that have no fix yet. The workflow attaches signed CycloneDX image inventories
@@ -97,8 +97,8 @@ to the GitHub release.
 A new private-release file goes in `privateWorkflowFiles` and in
 `.gitattributes` and `.dockerignore` together.
 
-The release recipe names no identity of its own. `test/buildgates` drives `make
-release-alpha` end to end with plain git, throwaway ed25519 keys and a
+The release recipe names no identity of its own. `test/buildgates` drives the
+recipe end to end with plain git, throwaway ed25519 keys and a
 fabricated allowed-signers file, so those gates run in an export too. The
 remote is a local bare repository, which the recipe reads back with plain git
 after the push, so the gates that substitute a misbehaving `RELEASE_GIT` at the

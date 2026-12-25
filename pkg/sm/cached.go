@@ -169,13 +169,8 @@ func (c *CachedDiskStateMachine) Update(ctx context.Context, entries []Entry, re
 		if !c.applied(entries[p.idx].Cmd, results[p.idx]) {
 			continue
 		}
-		value := p.value
 		// Copy the value before caching: it may alias e.Cmd, which the engine recycles under ZeroCopyEntryCmd.
-		if value != nil {
-			cached := make([]byte, len(value))
-			copy(cached, value)
-			value = cached
-		}
+		value := copyValue(p.value)
 		c.cache.Put(p.key, value)
 	}
 	return nil
@@ -285,7 +280,7 @@ func (c *CachedDiskStateMachine) CacheStats() (hits, misses uint64) {
 // Helpers
 // ---------------------------------------------------------------------------
 
-// copyValue returns an owned copy of a cached value, preserving nil.
+// copyValue returns an owned copy of val, preserving nil and an empty value.
 func copyValue(val []byte) []byte {
 	if val == nil {
 		return nil
