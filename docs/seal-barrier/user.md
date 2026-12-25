@@ -672,8 +672,8 @@ be re-encrypted under a new AES-GCM barrier.
 
 ## Run without encryption
 
-`NewNoneStrategy()` gives you `StrategyNone`: the identity encrypter, which
-preserves the 8-byte epoch prefix so downstream readers stay well-formed but
+`NewNoneStrategy()` gives you `StrategyNone`: a pass-through encrypter, which
+adds an 8-byte zero epoch prefix so downstream readers stay well-formed but
 encrypts nothing. Snapshot artifacts are then protected only by their recorded
 length and xxhash64, and WAL records only by CRC32: both detect accidental
 corruption, not tampering.
