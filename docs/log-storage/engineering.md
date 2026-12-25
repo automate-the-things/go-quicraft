@@ -184,7 +184,7 @@ in [api.md](api.md#optional-interfaces). `waldb.DB` implements
 ```go
 type LogDBMetrics interface {
     ObserveWriteLatency(d time.Duration)      // per SaveState batch
-    ObserveFsyncLatency(d time.Duration)      // per sync of a commit, and per sync and close at a rotation
+    ObserveFsyncLatency(d time.Duration)      // per sync of a commit, per sync and close at a rotation, and per segment close at Close
     ObserveCompactionLatency(d time.Duration) // per Compact
     IncWriteBytes(n int64)                    // record bytes after sealing, without framing or padding
 }
@@ -1245,7 +1245,8 @@ directory fsynced; only then is the damaged segment truncated to its clean end
 and fsynced. Only `waldb.Repair` finds segments above the damage; `Open` refuses
 damage in any segment but the highest, so it deletes nothing. It still fsyncs
 the directory before the cut, because an earlier repair may have deleted higher
-segments and then failed to fsync it.
+segments and then failed to fsync it. If that fsync fails, `Open` returns the
+`*DirSyncError` and does not cut the segment.
 Every intermediate crash state is still a valid prefix: the damaged
 segment keeps its damaged tail, so the next recovery stops at the same offset
 and repeats the same repair. Truncating first would let a restart replay the cut
@@ -1282,6 +1283,7 @@ non-final, and the open after that would refuse it.
 | `ErrNonFinalSegmentCorruption` | damage in a segment that is not the highest | [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost), or authorize `waldb.Repair` |
 | `ErrRecordSequenceRegression` | a generation lower than the clean prefix's | [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost), or authorize `waldb.Repair`; treat the device as suspect |
 | `*SegmentReadError` in `*RecoveryError` | an I/O error during the scan | hardware fault; [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost) |
+| `*DirSyncError` | the directory fsync before a torn tail is cut failed; the tail is not cut | fix the disk or file system fault, then open again |
 | `*WALDecryptError` | a record failed authentication | wrong barrier, wrong epoch, or tampering. Never retried without the context. |
 | `ErrTruncatedEntryRecord`, `ErrTruncatedStateRecord`, `ErrTruncatedSnapshotRecord`, `ErrTruncatedBootstrapRecord`, `ErrTruncatedCompactionRecord`, `ErrCmdTooLarge` | a record passed its checksum but its content does not have the layout this build reads | the directory holds a stale layout, or the record is damaged: after an upgrade over a boundary marked wipe, the [cold upgrade of the whole cluster](../compatibility/user.md#upgrade-path); [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost) only for one damaged node. `Repair` does not apply. |
 | `fsutil.ErrDirLocked` | another open store, in this process or another, holds `LOCK` | stop the other process; never delete the lock file |

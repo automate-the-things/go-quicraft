@@ -275,7 +275,9 @@ vote history was removed with its data.
 ## Recover a damaged segment
 
 On open, the store cuts off an interrupted write at the end of the last
-segment. Nothing in such a write was ever acknowledged. It never discards
+segment. Nothing in such a write was ever acknowledged. It syncs the directory
+first; if that fails, the open fails with a `*waldb.DirSyncError` and nothing is
+cut. Fix the disk fault and open again. The store never discards
 acknowledged data on its own: when it finds damage it cannot explain as an
 interrupted write, it refuses to open and says why:
 

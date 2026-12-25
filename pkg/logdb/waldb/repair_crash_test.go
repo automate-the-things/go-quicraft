@@ -545,7 +545,6 @@ func TestRepair_CloseFailureAfterTheCutIsReported(t *testing.T) {
 	if !slices.Equal(res.SegmentsDeleted, c.orphans) {
 		t.Fatalf("failed Repair reported deleted segments %v, want %v", res.SegmentsDeleted, c.orphans)
 	}
-	delete(rfs.failClose, c.segPath)
 	c.finish(t, cfs)
 }
 
@@ -652,13 +651,10 @@ func TestRecover_TornTailSyncsTheDirectoryBeforeTheCut(t *testing.T) {
 	if err == nil {
 		_ = db.Close()
 	}
-	var recErr *RecoveryError
-	if !errors.Is(err, injected) || !errors.As(err, &recErr) || recErr.SegmentID != tornID {
-		t.Fatalf("Open = %v, want a *RecoveryError for segment %d with the injected failure", err, tornID)
-	}
-	var dirErr *DirSyncError
-	if !errors.As(recErr, &dirErr) || dirErr.Dir != shardDir {
-		t.Fatalf("Open = %v, want a *DirSyncError for %s in the *RecoveryError", err, shardDir)
+	// The error itself is the *DirSyncError, not one wrapped in another type.
+	dirErr, ok := err.(*DirSyncError)
+	if !ok || dirErr.Dir != shardDir || !errors.Is(err, injected) {
+		t.Fatalf("Open = %v (%T), want a *DirSyncError for %s with the injected failure", err, err, shardDir)
 	}
 	if !bytes.Equal(cfs.nodes[segPath].live, before) {
 		t.Fatal("the torn tail was cut although the directory fsync failed")
@@ -984,9 +980,8 @@ func TestOpen_AfterRepairDirectorySyncFailureIsDurable(t *testing.T) {
 		if err == nil {
 			_ = db.Close()
 		}
-		var recErr *RecoveryError
-		if !errors.Is(err, injected) || !errors.As(err, &recErr) {
-			t.Errorf("Open = %v, want a RecoveryError with the injected failure", err)
+		if _, ok := err.(*DirSyncError); !ok || !errors.Is(err, injected) {
+			t.Errorf("Open = %v (%T), want a *DirSyncError with the injected failure", err, err)
 		}
 		if !bytes.Equal(cfs.nodes[c.segPath].live, c.original) {
 			t.Error("the named segment was cut although the directory fsync failed")
