@@ -1584,16 +1584,10 @@ func (s *walShard) recover() error {
 				if _, tErr := s.truncateCorruptSegment(segID, cleanEnd); tErr != nil {
 					return &RecoveryError{SegmentID: segID, Err: tErr}
 				}
-				// The deletions, and any earlier removal still pending, are made
-				// durable by discardSegmentsAbove's directory fsync before the
-				// cut, and the truncation by the file fsync inside
-				// truncateCorruptSegment, so this is belt and braces rather than
-				// the only proof. It is kept because an unproven repair replays
-				// as corruption again on the next restart, and a second fsync of
-				// an already-clean directory costs one syscall once per boot.
-				if sErr := syncDirFS(s.fs, s.dir); sErr != nil {
-					return &RecoveryError{SegmentID: segID, Err: sErr}
-				}
+				// The cut changes no directory entry and is made durable by the
+				// file fsync inside truncateCorruptSegment, so the directory
+				// needs no fsync after it.
+				//
 				// The repaired segment's clean prefix is recovered and fully
 				// reflected in memory, like any clean segment's, and nothing is
 				// in flight during recovery: it is committed, and GC may
@@ -1832,13 +1826,12 @@ func (s *walShard) discardSegmentsAbove(orphans []uint64) ([]uint64, error) {
 		discarded = append(discarded, segID)
 	}
 	// The unlinks are not durable until the directory entry updates are, and
-	// this failure is FATAL rather than a warning. recover() happens to repeat
-	// the directory fsync fatally a few lines later, but Repair does not: it
-	// would return a RepairResult naming the segments it deleted while a crash
-	// could still resurrect their directory entries — segments holding CRC-valid
-	// records ABOVE the offset the operator authorized truncating at, which is
-	// the term/vote regression (a node voting twice in one term) that the
-	// directory fsync exists to prevent. Reporting it lets both callers stop.
+	// this failure is FATAL rather than a warning. Both callers cut the segment
+	// below next. Were they to go on, a crash could resurrect the directory
+	// entries above that cut — segments holding CRC-valid records recovery or
+	// the operator had discarded, which is the term/vote regression (a node
+	// voting twice in one term) that the directory fsync exists to prevent.
+	// Reporting it lets both callers stop.
 	//
 	// The fsync runs also when there is no segment to discard. Removals made
 	// earlier but never made durable — a Repair whose directory fsync failed —

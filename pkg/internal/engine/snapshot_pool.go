@@ -1042,6 +1042,23 @@ func (p *snapshotPool) handleSnapshot(req snapshotRequest) (uint64, LogCompactio
 	return index, LogCompaction{}, err
 }
 
+// exportNothingAppliedErr is the answer of a save on a replica that has
+// applied nothing. A plain save has nothing to snapshot and reports success
+// with index 0. An export cannot be served: its caller asked for an artifact
+// at exportPath and none can exist, so it fails as an export that advances
+// nothing does, with ErrSnapshotIndexNotAdvanced.
+func exportNothingAppliedErr(req snapshotRequest) error {
+	if req.exportPath == "" {
+		return nil
+	}
+	return &SnapshotError{
+		ShardID:   req.shardID,
+		ReplicaID: req.replicaID,
+		Save:      true,
+		Err:       ErrSnapshotIndexNotAdvanced,
+	}
+}
+
 func recordedArtifactExists(rec logdb.Snapshot) bool {
 	if rec.Filepath == "" {
 		// A metadata-only record (a witness snapshot) has no artifact to lose.
@@ -1088,7 +1105,7 @@ func (p *snapshotPool) saveSnapshotCompacting(req snapshotRequest) (uint64, LogC
 
 	// Cheap early-out: nothing applied yet means nothing to snapshot.
 	if snapshotter.LastApplied() == 0 {
-		return 0, LogCompaction{}, nil
+		return 0, LogCompaction{}, exportNothingAppliedErr(req)
 	}
 
 	// A CONFIGURED barrier that is SEALED means encryption is temporarily
@@ -1148,7 +1165,7 @@ func (p *snapshotPool) saveSnapshotCompacting(req snapshotRequest) (uint64, LogC
 	// term (which would corrupt raft log matching on InstallSnapshot).
 	snapshotIndex := snapshotter.LastApplied()
 	if snapshotIndex == 0 {
-		return 0, LogCompaction{}, nil
+		return 0, LogCompaction{}, exportNothingAppliedErr(req)
 	}
 
 	// A non-advancing index is a NO-OP, and it must be decided here, before any

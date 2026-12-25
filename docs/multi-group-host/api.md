@@ -944,7 +944,7 @@ does not hold, or for an identity the artifact's tombstones hold, is refused.
 | `*ImportLayoutUnknownError` | Layout not discoverable and none supplied |
 | `*ImportDataDirMismatchError` | `WithImportDataDir` disagrees with the recorded `DataDir` |
 | `*ImportSnapshotOutOfDateError` | The artifact's index does not advance the recorded snapshot. Repeating an import that recorded its snapshot and then failed is not refused: with the same artifact and options it finishes the earlier one |
-| `*ImportSnapshotDirExistsError` | The destination directory exists. Clearing it is an operator decision; an import never removes a directory it did not create. An import whose snapshot record failed with `waldb.ErrDBPoisoned` keeps its directory, because its record may be on disk: restart the process and repeat the import with the same artifact. It completes if the record survived; refused with this error after the restart, the record did not survive and the directory can be removed. An import that failed earlier, while storing the snapshot's term, removes its directory, as does one whose log store had already failed and refused the record before writing it; repeat either after the restart |
+| `*ImportSnapshotDirExistsError` | The destination directory exists. Clearing it is an operator decision; an import never removes a directory it did not create. An import whose snapshot record failed with `waldb.ErrDBPoisoned` keeps its directory, because its record may be on disk: restart the process and repeat the import with the same artifact. It completes if the record survived; refused with this error after the restart, the record did not survive and the directory can be removed. An import that failed earlier, while storing the snapshot's term, removes its directory, as does one that the built-in `waldb` store, having already failed, refused before writing the record; repeat either after the restart. With any other log store (`WithLogDB`), one that wraps `waldb` included, an import whose snapshot record failed with `waldb.ErrDBPoisoned` always keeps its directory |
 | `*ImportMembershipInvalidError` | `WithImportMembership` or `WithImportMemberIdentities` broke a rule, or a member lacks a required identity |
 | `*ImportMembershipUnsafeError` | `WithImportMembership` names a replica other than the importing one, or this replica's log goes past the snapshot. Nothing is written |
 | `*ImportWireVersionError` | The artifact's membership commits a wire version outside this host's `WireWindow`. Matches `proto.ErrUnsupportedVersion`. Nothing is written |
@@ -1211,7 +1211,10 @@ before the shard is in the engine, and `ErrShardFailed` once the failure latch
 has tripped.
 `NodeHostInfo` returns a snapshot of all loaded shards; pass
 `NodeHostInfoOption{SkipLogInfo: true}` to skip the per-shard log info, which is
-the expensive part.
+the expensive part. `LogInfo` lists the replicas the log store holds data for,
+loaded on this host or not, by shard and replica identifier only. It is nil with
+`SkipLogInfo` and also nil when the log store's listing failed; the host logs a
+failed listing at WARN.
 
 `WireWindow` returns the wire versions this host speaks: `Current`, the newest it
 advertises, and `Previous`, the oldest it still reads and sends.
@@ -1267,7 +1270,14 @@ A point-in-time assessment. Precedence is fixed, so a sealed barrier reports
 
 A shard in `ShardLagging`, `ShardRecovering` or `ShardSnapshotting`, or in
 `ShardNoLeader` for less than that time, leaves the host `"ok"`; inspect `Shards`
-to alert on those. `DiskOK` is reported but does not affect `Status`.
+to alert on those. A shard held on a log write its own sealed barrier refused
+is reported without a leader (`LeaderID` 0, `ShardNoLeader`), but that does not
+by itself make the host `"not-ready"`: the not-ready window follows the
+replica's own view of the leader, which the hold freezes, so while the hold
+lasts it opens no leaderless window. Each retry of the refused write lets the
+replica step again and may change that view (to no leader, for one), and the
+window then follows it as for any replica. `DiskOK` is
+reported but does not affect `Status`.
 
 `DiagnosticsDropped` counts the library's log records dropped since the
 process started because the handler installed through `slog.SetDefault` was
@@ -1585,7 +1595,8 @@ human-readable role with its timers (`leader(hb=1 et=4)`), followed by
 `DiagRemotes` read the snapshot the step worker publishes each tick; the first
 call enables publication, so it reports `(diagnostics warming up)`.
 `RemotesDiag.Text` renders the leader's view of each remote, and is
-`not leader` elsewhere; use `ShardInfo.Replicas` for the same state structured.
+`not leader` elsewhere, including on a paused replica and on one held on a log
+write the sealed barrier refused; use `ShardInfo.Replicas` for the same state structured.
 Neither `State` nor `Text` is a format to parse.
 
 `DiagShardGates` reports the two gates that suspend state machine work. While
@@ -3135,8 +3146,16 @@ true between `PauseShard` and `ResumeShard`.
 
 `Replicas` covers every remote member the leader tracks: voters, observers
 (learners) and witnesses, each tagged with its `Role`. It is empty on a
-follower, which tracks no such state, and on the first call for a shard, because
-it is published on the next tick. Callers that want voters only, for quorum or
+follower, which tracks no such state, on a paused replica and on one held on a
+log write the sealed barrier refused, which lead nothing, and on the first call
+for a shard, because it is published on the next tick. A held replica, like a
+paused one, reports `LeaderID` 0, `IsLeader` false and, unless a snapshot or the
+failure latch says more, `Health` `ShardNoLeader` until the refused write is
+retried after the unseal. A barrier that gives no unseal notification is retried
+once a second, so the held report lasts at least until the next retry finds it
+unsealed. During each retry the replica is briefly not held and reports its
+own view until the write is refused again, so a single read can land in one.
+Callers that want voters only, for quorum or
 health arithmetic, filter on `Role`.
 
 ### ReplicaProgress
@@ -3177,7 +3196,7 @@ type NodeHostInfoOption struct {
 type NodeHostInfo struct {
     RaftAddress   string           `json:"raft_address"`
     ShardInfoList []ShardInfo      `json:"shard_info_list"`
-    LogInfo       []logdb.NodeInfo `json:"log_info,omitempty"` // nil with SkipLogInfo
+    LogInfo       []logdb.NodeInfo `json:"log_info,omitempty"` // nil with SkipLogInfo or a failed listing
 }
 
 type LogRange struct {
