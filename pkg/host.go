@@ -13548,11 +13548,13 @@ func (h *Host) SyncRequestSnapshot(ctx context.Context, shardID uint64, opt Snap
 // ErrShardNotReady until StopShard's teardown has unloaded the node; the
 // caller retries.
 //
-// RemoveData does not wait for another operation that holds the shard. It
-// returns ErrImportInProgress while an ImportSnapshot, a RelocateReplica or
-// another RemoveData of the shard runs, and ErrShardNotReady while a
-// StartShard of it runs, whichever replica of the shard that operation is
-// for. Nothing is changed by the refused call; the caller retries.
+// RemoveData does not wait for another operation that holds the shard: it
+// tries the shard's import lock once. When an ImportSnapshot, a
+// RelocateReplica, another RemoveData or a StartShard of the shard holds the
+// lock at that moment, whichever replica of the shard it is for, the call is
+// refused with nothing changed: with ErrShardNotReady if a StartShard of the
+// shard has begun when the refusal is decided, with ErrImportInProgress
+// otherwise. The caller retries either.
 func (h *Host) RemoveData(shardID, replicaID uint64) error {
 	// Admit the call into removeDataWG under admitMu: Close sets h.closed and
 	// then takes admitMu.Lock, so every call admitted before that barrier is
@@ -15780,7 +15782,10 @@ func (h *Host) snapshotRecordMayName(shardID, replicaID uint64, dir string) bool
 // differ, so a comparison that ignores it is meaningless. The index is read
 // just before the hash and nothing stops an apply in between, so the hash can
 // cover a newer state than the index says, and healthy replicas can report
-// one index with different hashes. Compare with no proposals in flight.
+// one index with different hashes. That no proposal is in flight does not
+// rule this out: a follower can apply a write after the write was
+// acknowledged. Pause writes, wait until every compared replica has applied
+// through the same final committed index, and only then read the hashes.
 //
 // This is a diagnostic, not a hot path: it hashes the whole state machine.
 func (h *Host) StateMachineHash(shardID uint64) (hash uint64, appliedIndex uint64, ok bool, err error) {
@@ -15794,10 +15799,9 @@ func (h *Host) StateMachineHash(shardID uint64) (hash uint64, appliedIndex uint6
 	if ns.rsm == nil {
 		return 0, 0, false, ErrShardNotFound
 	}
-	// The index is read just before the hash, and nothing stops an apply in
-	// between: the hash can then cover a newer state than the index says, so
-	// healthy replicas can report one index with different hashes. Callers
-	// compare with no proposals in flight.
+	// The index is read first, so it is never newer than the state the hash
+	// covers. An apply between the two reads pairs an older index with a newer
+	// state, which a comparison at that index sees as a false divergence.
 	appliedIndex = ns.rsm.LastApplied()
 	hash, ok, err = ns.rsm.GetHash()
 	if err != nil {
