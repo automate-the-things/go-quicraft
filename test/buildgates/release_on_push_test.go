@@ -497,7 +497,8 @@ func (r *signingRelease) step(t *testing.T, job, name string, env ...string) (st
 	cmd.Dir = r.checkout
 	cmd.Env = append(isolatedEnv(), "PATH="+os.Getenv("PATH"), "RUNNER_TEMP="+r.temp, "TMPDIR="+r.scratch,
 		"GITHUB_OUTPUT="+filepath.Join(r.scratch, "output"), "SUMS_DIGEST="+r.digest,
-		"RELEASE_IMAGES=ghcr.io/example/quicraft/toolchain ghcr.io/example/quicraft/integration", "RELEASE_ALLOWED_SIGNERS=")
+		"RELEASE_IMAGES=ghcr.io/example/quicraft/toolchain ghcr.io/example/quicraft/integration", "RELEASE_ALLOWED_SIGNERS=",
+		"RELEASE_SBOMS="+strings.Join(alphaSBOMs, " "))
 	cmd.Env = append(append(cmd.Env, r.env...), env...)
 	out, err := cmd.CombinedOutput()
 	return string(out), err
@@ -671,16 +672,97 @@ exec "$REAL" "$@"
 			}
 		})
 	}
-	for _, sbom := range alphaSBOMs {
-		removeFile(t, r.asset(sbom))
+}
+
+// TestReleaseSigningStepTakesOnlyTheExpectedSBOMs: a build with an SBOM too
+// many or too few gets no signature at all, although its digest matches: the
+// signing job refuses before ssh-keygen runs (#1961).
+func TestReleaseSigningStepTakesOnlyTheExpectedSBOMs(t *testing.T) {
+	stubs := t.TempDir()
+	writeFile(t, filepath.Join(stubs, "ssh-keygen"), "#!/bin/sh\necho called >> \"$TRACE\"\n", 0o755)
+	addSBOM := func(name string) func(*testing.T, *signingRelease) {
+		return func(t *testing.T, r *signingRelease) {
+			writeFile(t, filepath.Join(r.temp, "release-sboms", name), `{"bomFormat":"CycloneDX"}`, 0o644)
+		}
 	}
-	if err := os.RemoveAll(filepath.Join(r.temp, "release-signatures")); err != nil {
-		t.Fatal(err)
-	}
-	if out, err := r.step(t, "sign", signSBOMsStep, key, signers); err == nil {
-		t.Fatalf("a set without an SBOM was signed:\n%s", out)
+	for _, tc := range []struct {
+		name   string
+		change func(t *testing.T, r *signingRelease)
+		env    string
+		signed int
+	}{
+		{name: "the expected set", change: func(*testing.T, *signingRelease) {}, signed: len(alphaSBOMs)},
+		{name: "one more", change: addSBOM("extra.cdx.json")},
+		{name: "one more that sorts first", change: addSBOM("a.cdx.json")},
+		{name: "one more with a space", change: addSBOM("root.cdx.json integration.cdx.json")},
+		{name: "a module missing", change: func(t *testing.T, r *signingRelease) {
+			removeFile(t, filepath.Join(r.temp, "release-sboms", "tools-gotestsum.cdx.json"))
+		}},
+		{name: "an image missing", change: func(t *testing.T, r *signingRelease) {
+			removeFile(t, filepath.Join(r.temp, "release-image-sboms", "toolchain.cdx.json"))
+		}},
+		{name: "another name", change: func(t *testing.T, r *signingRelease) {
+			removeFile(t, filepath.Join(r.temp, "release-sboms", "root.cdx.json"))
+			addSBOM("other.cdx.json")(t, r)
+		}},
+		{name: "no list", change: func(*testing.T, *signingRelease) {}, env: "RELEASE_SBOMS="},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newSigningRelease(t)
+			tc.change(t, r)
+			r.build(t)
+			r.mustStep(t, "sign", checkAssetsStep)
+			trace := filepath.Join(t.TempDir(), "trace")
+			writeFile(t, trace, "", 0o644)
+			out, err := r.step(t, "sign", signSBOMsStep, "PATH="+stubs+":"+os.Getenv("PATH"), "TRACE="+trace,
+				"RELEASE_SIGNING_KEY=fixture", "RELEASE_SBOM_ALLOWED_SIGNERS=fixture", tc.env)
+			if got := strings.Count(readFile(t, trace), "called"); got != tc.signed {
+				t.Errorf("ssh-keygen ran %d times, want %d", got, tc.signed)
+			}
+			if tc.signed > 0 {
+				if err != nil {
+					t.Fatalf("the expected set was refused: %v\n%s", err, out)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(out, "nothing is signed") {
+				t.Fatalf("got %v, want a refusal before signing\n%s", err, out)
+			}
+			if _, err := os.Stat(filepath.Join(r.temp, "release-signatures")); !os.IsNotExist(err) {
+				t.Errorf("a refused build left a directory of signatures: %v", err)
+			}
+		})
 	}
 }
+
+// TestReleaseSBOMList: RELEASE_SBOMS is what this tree releases, its modules
+// as release-sbom.py names them and the images of the workflow. A new module
+// without its name there would stop every release at the signing job.
+func TestReleaseSBOMList(t *testing.T) {
+	cmd := exec.CommandContext(t.Context(), "python3", "-I", "-c",
+		`import runpy; m = runpy.run_path("scripts/release-sbom.py"); print("\n".join(m["asset_name"](d) for d in m["module_dirs"]()))`)
+	cmd.Dir = repoRoot
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("list the modules: %v", err)
+	}
+	modules := strings.Fields(string(out))
+	for _, file := range releaseSigningWorkflows {
+		env := parseCallWorkflow(t, string(readWorkflow(t, file))).Env
+		want := slices.Clone(modules)
+		for _, image := range strings.Fields(env["RELEASE_IMAGES"]) {
+			want = append(want, image[strings.LastIndex(image, "/")+1:]+".cdx.json")
+		}
+		slices.Sort(want)
+		got := strings.Fields(env["RELEASE_SBOMS"])
+		if slices.Sort(got); !slices.Equal(got, want) {
+			t.Errorf("%s: RELEASE_SBOMS names %q, want %q", file, got, want)
+		}
+	}
+}
+
+// releaseSigningWorkflows are the workflows that sign and publish a release.
+var releaseSigningWorkflows = []string{"release-on-push.yml"}
 
 // TestReleaseOnPushSignatureCheck: the publish job refuses a release whose
 // SBOMs are not this commit's complete set, each signed by a key of the trust
@@ -701,14 +783,18 @@ func TestReleaseOnPushSignatureCheck(t *testing.T) {
 		{name: "changed image SBOM", want: "does not hold under", after: func(t *testing.T, r *signingRelease) {
 			appendFile(t, r.asset("integration.cdx.json"), " ")
 		}},
-		{name: "module without its SBOM", want: "not the complete set", before: func(t *testing.T, r *signingRelease) {
-			removeFile(t, filepath.Join(r.temp, "release-sboms", "tools-gotestsum.cdx.json"))
+		{name: "module without its SBOM", want: "not the complete set", after: func(t *testing.T, r *signingRelease) {
+			removeFile(t, r.asset("tools-gotestsum.cdx.json"))
 		}},
-		{name: "image without its SBOM", want: "not the complete set", before: func(t *testing.T, r *signingRelease) {
-			removeFile(t, filepath.Join(r.temp, "release-image-sboms", "toolchain.cdx.json"))
+		{name: "image without its SBOM", want: "not the complete set", after: func(t *testing.T, r *signingRelease) {
+			removeFile(t, r.asset("toolchain.cdx.json"))
 		}},
-		{name: "extra SBOM", want: "not the complete set", before: func(t *testing.T, r *signingRelease) {
-			writeFile(t, filepath.Join(r.temp, "release-sboms", "extra.cdx.json"), `{"bomFormat":"CycloneDX"}`, 0o644)
+		{name: "extra SBOM", want: "not the complete set", after: func(t *testing.T, r *signingRelease) {
+			writeFile(t, r.asset("extra.cdx.json"), `{"bomFormat":"CycloneDX"}`, 0o644)
+		}},
+		{name: "module the signing job does not know", want: "not the complete set", before: func(t *testing.T, r *signingRelease) {
+			r.write(t, filepath.Join(r.checkout, "tools", "new", "go.mod"), "module example.test/quicraft/tools/new\n")
+			r.commit(t)
 		}},
 		{name: "missing signature", want: "exactly one signature", after: func(t *testing.T, r *signingRelease) {
 			removeFile(t, r.signature("root.cdx.json.sig"))
