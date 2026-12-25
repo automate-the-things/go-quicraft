@@ -1497,13 +1497,7 @@ func TestRelocate_ExcludesShardOperationsDuringCall(t *testing.T) {
 		_, err := h.RelocateReplica(relocateShard, relocateReplica, dirB)
 		done <- err
 	}()
-	deadline := time.Now().Add(10 * time.Second)
-	for h.importLocks.count() != 1 {
-		if time.Now().After(deadline) {
-			t.Fatal("RelocateReplica did not take the shard's import lock")
-		}
-		time.Sleep(time.Millisecond)
-	}
+	waitRelocateHoldsImportLock(t, h)
 
 	if _, err := startRelocated(t, h, dirA); !errors.Is(err, ErrImportInProgress) {
 		t.Errorf("StartShard during the relocation = %v, want ErrImportInProgress", err)
@@ -1589,6 +1583,21 @@ func holdPurgeLock(t *testing.T, h *Host) func() {
 	return release
 }
 
+// waitRelocateHoldsImportLock waits until relocateShard's import lock is held.
+// A lock record alone does not show that: tryAcquire counts its caller before
+// it takes the lock.
+func waitRelocateHoldsImportLock(t *testing.T, h *Host) {
+	t.Helper()
+	if !waitUntil(10*time.Second, func() bool {
+		h.importLocks.mu.Lock()
+		defer h.importLocks.mu.Unlock()
+		rec := h.importLocks.locks[relocateShard]
+		return rec != nil && len(rec.ch) == 1
+	}) {
+		t.Fatal("RelocateReplica did not take the shard's import lock")
+	}
+}
+
 // TestRetentionPurge_HeldLockEndsWithContext pins plan 1706, R3: the
 // rotation's retention purge never waits for the purge lock, so when a
 // snapshot worker holds the lock while its barrier provider blocks until
@@ -1637,13 +1646,7 @@ func TestRelocate_HeldPurgeLockEndsAtClose(t *testing.T) {
 		_, err := h.RelocateReplica(relocateShard, relocateReplica, dirB)
 		done <- err
 	}()
-	deadline := time.Now().Add(10 * time.Second)
-	for h.importLocks.count() != 1 {
-		if time.Now().After(deadline) {
-			t.Fatal("RelocateReplica did not take the shard's import lock")
-		}
-		time.Sleep(time.Millisecond)
-	}
+	waitRelocateHoldsImportLock(t, h)
 	closed := make(chan error, 1)
 	go func() {
 		closed <- h.Close()
