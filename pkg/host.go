@@ -6512,11 +6512,11 @@ func (h *Host) StartShard(members map[uint64]string, join bool, create sm.Create
 	// a registration after LoadNode could follow the shard's first sample. A
 	// StopShard or Close that already claimed teardown owns the shard, and
 	// the engine must not run it: no UnregisterShard would follow its samples.
-	// If the claim came while RegisterShard ran, StopShard's teardown
-	// unregisters the shard; Close leaves it to this start.
-	if !h.registerShardMetrics(ns, cfg.ShardID) {
-		h.unregisterMetricsAfterClose(ns, cfg.ShardID)
-		h.logStartAborted(cfg.ShardID, cfg.ReplicaID)
+	// Close raises h.closed long before it claims the shard, so the host's
+	// flags are read here as well: the engine must not run a shard for the
+	// time Close needs to reach it.
+	if !h.registerShardMetrics(ns, cfg.ShardID) || h.closed.Load() || h.draining.Load() {
+		h.abortStart(ns, cfg.ShardID, cfg.ReplicaID, false)
 		return ErrClosed
 	}
 	if hook := testHookStartShardBeforeLoad; hook != nil {
@@ -6552,23 +6552,7 @@ func (h *Host) StartShard(members map[uint64]string, join bool, create sm.Create
 	// member address registration below, which runs under ns.lifecycleMu and
 	// re-checks ns.stopped there.
 	if h.closed.Load() || h.draining.Load() || ns.stopped.Load() {
-		if ns.stopped.CompareAndSwap(false, true) {
-			// ErrClosed is the caller's answer here — the shard never became
-			// usable — so the state machine's Close error is logged rather
-			// than returned in its place.
-			if cerr := h.teardownShard(ns, cfg.ShardID, ErrClosed); cerr != nil {
-				logger, shardID := h.logger, cfg.ShardID
-				supervise.LogContained(func() {
-					logger.Warn("state machine close failed while aborting shard start",
-						"shard_id", shardID, "error", cerr)
-				})
-			}
-			h.closingShards.CompareAndDelete(cfg.ShardID, ns)
-		} else {
-			h.engine.UnloadNode(cfg.ShardID)
-			h.unregisterMetricsAfterClose(ns, cfg.ShardID)
-		}
-		h.logStartAborted(cfg.ShardID, cfg.ReplicaID)
+		h.abortStart(ns, cfg.ShardID, cfg.ReplicaID, true)
 		return ErrClosed
 	}
 
@@ -6622,6 +6606,33 @@ func (h *Host) StartShard(members map[uint64]string, join bool, create sm.Create
 	})
 
 	return nil
+}
+
+// abortStart undoes a published start that found the host closing or its shard
+// stopped. If no StopShard or Close has claimed the shard, it tears the shard
+// down itself. Otherwise the claimant owns the teardown, and this call undoes
+// only what the claimant may have missed: the engine load, when loaded is set,
+// and after a Close, which unregisters no metrics, the metrics registration.
+func (h *Host) abortStart(ns *nodeState, shardID, replicaID uint64, loaded bool) {
+	if ns.stopped.CompareAndSwap(false, true) {
+		// ErrClosed is the caller's answer here — the shard never became
+		// usable — so the state machine's Close error is logged rather
+		// than returned in its place.
+		if cerr := h.teardownShard(ns, shardID, ErrClosed); cerr != nil {
+			logger := h.logger
+			supervise.LogContained(func() {
+				logger.Warn("state machine close failed while aborting shard start",
+					"shard_id", shardID, "error", cerr)
+			})
+		}
+		h.closingShards.CompareAndDelete(shardID, ns)
+	} else {
+		if loaded {
+			h.engine.UnloadNode(shardID)
+		}
+		h.unregisterMetricsAfterClose(ns, shardID)
+	}
+	h.logStartAborted(shardID, replicaID)
 }
 
 // logStartAborted reports, on the Host's logger, a StartShard that lost to a
@@ -6740,7 +6751,7 @@ type speculativeAddress struct {
 	// prior was read, empty when it was no member.
 	committed string
 	// displaced is the record this one took the entry over from, nil if none
-	// is left. Only records whose proposal has not failed are linked: a
+	// is left or if that record's address was the committed one. Only records whose proposal has not failed are linked: a
 	// rollback unlinks its own, so the list is no longer than the number of
 	// unfinished proposals for the replica.
 	displaced *speculativeAddress
@@ -6763,8 +6774,10 @@ func (h *Host) preRegisterAddress(ns *nodeState, peer *raft.Peer, cc proto.Confi
 		rec.prior, rec.hadPrior = addr, true
 	}
 	if last := ns.speculativeAddrs[cc.ReplicaID]; last != nil && rec.prior == last.addr {
-		rec.displaced = last
+		// When last's address is the committed one, the chain ends here and
+		// prior is that address: no older proposal's address may replace it.
 		if rec.committed != last.addr {
+			rec.displaced = last
 			rec.prior, rec.hadPrior, rec.committed = last.prior, last.hadPrior, last.committed
 		}
 	}
@@ -6780,7 +6793,8 @@ func (h *Host) preRegisterAddress(ns *nodeState, peer *raft.Peer, cc proto.Confi
 // rollbackPreRegisteredAddress takes back the address rec registered for
 // replicaID. When rec displaced the address of a proposal that has not failed,
 // that proposal gets the entry back, because its change can still commit;
-// otherwise the address from before the proposals returns. It changes no
+// otherwise the address from before the proposals returns. An entry that
+// already holds the committed address keeps it in either case. It changes no
 // address when ns is stopped, because the teardown removes the speculative
 // ones, or when rec no longer owns the entry: a later proposal took it over, or
 // a change of the replica applied. It may run more than once.
@@ -6811,11 +6825,14 @@ func (h *Host) rollbackPreRegisteredAddress(ns *nodeState, peer *raft.Peer, repl
 	case isMember && member.Address != rec.committed:
 		// A change of the replica committed since: its address stays.
 		h.registry.CompareAndRegister(ns.shardID, replicaID, rec.addr, member.Address)
+	case isMember && member.Address == rec.addr:
+		// The entry holds the committed address, which a committed change of
+		// role leaves equal to rec.committed: it stays.
 	case rec.displaced != nil:
 		h.registry.CompareAndRegister(ns.shardID, replicaID, rec.addr, rec.displaced.addr)
 		ns.speculativeAddrs[replicaID] = rec.displaced
 		return
-	case isMember && (member.Address == rec.addr || !rec.hadPrior):
+	case isMember && !rec.hadPrior:
 		h.registry.CompareAndRegister(ns.shardID, replicaID, rec.addr, member.Address)
 	case rec.hadPrior:
 		h.registry.CompareAndRegister(ns.shardID, replicaID, rec.addr, rec.prior)
