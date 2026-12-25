@@ -77,6 +77,21 @@ const certifiedModule = "$(FIPS_MODULE)"
 // readRepoFile reads a repository file, failing rather than skipping if it has
 // moved: a gate test that silently passes when its subject is gone is worse
 // than no test.
+// init gives the go commands this package's tests start GOFIPS140=latest when
+// the package runs under a frozen module version. GOFIPS140 is a build setting:
+// this binary is already linked with the frozen module, and GODEBUG is left as
+// it is. Those commands build throwaway trees, some with a module cache in
+// t.TempDir; the go command unpacks a frozen module there read-only, and the
+// test then fails when it removes the directory.
+func init() {
+	if !strings.HasPrefix(os.Getenv("GOFIPS140"), "v") {
+		return
+	}
+	if err := os.Setenv("GOFIPS140", "latest"); err != nil {
+		panic(err)
+	}
+}
+
 func readRepoFile(t *testing.T, path string) string {
 	t.Helper()
 	raw, err := os.ReadFile(path)
