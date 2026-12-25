@@ -224,7 +224,7 @@ func vulnFindings(dir string, hits map[string][]advisory, required map[string]bo
 	return out
 }
 
-// scanDir is the directory govulncheck runs in for the module at dir. A
+// packageDir is the directory govulncheck runs in for the module at dir. A
 // module scan takes no package pattern and loads the directory it runs in,
 // so a module root with no Go files of its own fails with "no Go files".
 // Any package directory of the same module reads the same go.mod, so the
@@ -235,14 +235,9 @@ func vulnFindings(dir string, hits map[string][]advisory, required map[string]bo
 // behind a build tag names that tag in -vuln-tags. Tags do not change what a
 // module scan reports, which is the go.mod build list. A module with no such
 // package but with tool directives (tools/gotestsum) is scanned at its root
-// as a package scan of its tool packages: see scanArgs.
-func scanDir(goPath, tags, dir string) (string, error) {
-	run, _, err := packageDir(goPath, tags, dir)
-	return run, err
-}
-
-// packageDir is scanDir that also reports whether a package directory was
-// found (false: dir itself is returned because the module has no package).
+// as a package scan of its tool packages: see scanArgs. The second result
+// reports whether a package directory was found (false: dir itself is
+// returned because the module has no package).
 func packageDir(goPath, tags, dir string) (string, bool, error) {
 	args := []string{"list", "-e"}
 	if tags != "" {
