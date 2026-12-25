@@ -2957,7 +2957,9 @@ event for that moment, so a consumer waits on it instead of retrying:
   behind its own `OnLeaderUpdated`, never dropped.
 - Witnesses store no log, cannot serve reads, and never receive it. Neither
   does a replica while its configured witness role disagrees with the
-  membership.
+  membership. A disagreement that starts after the announcement also ends
+  readiness, and no event reports it: `ReadIndex` and `ShardReadReady` then
+  return `ErrInvalidOperation`.
 
 `Host.ShardReadReady` answers the same question synchronously.
 

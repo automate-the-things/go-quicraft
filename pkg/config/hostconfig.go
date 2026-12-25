@@ -191,8 +191,10 @@ type EventListener struct {
 	// which OnLeaderLost does not report — and with OnShardFailed or the
 	// replica being unloaded. Witnesses cannot serve reads and never receive
 	// it, and neither does a replica while its configured witness role
-	// disagrees with the membership. Host.ShardReadReady answers the same
-	// question synchronously.
+	// disagrees with the membership. A disagreement that starts after the
+	// announcement also ends readiness, and no event reports it: ReadIndex and
+	// Host.ShardReadReady then return ErrInvalidOperation. Host.ShardReadReady
+	// answers the same question synchronously.
 	OnLeaderReady func(info LeaderInfo)
 	// OnCampaignLaunched fires when this replica starts an election.
 	OnCampaignLaunched func(info EventShardInfo)

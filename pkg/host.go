@@ -2930,8 +2930,8 @@ func (c *hostEngineCallback) OnLeaderUpdated(shardID uint64, leaderID uint64, te
 // so the mirror is set only after that update stored the pair. A witness
 // cannot serve reads, so it is neither marked nor announced. A replica whose
 // configured witness role disagrees with the membership is marked but not
-// announced: the two can agree again, and ShardReadReady checks the role when
-// it is called.
+// announced: the mark only mirrors the engine's pair, and ShardReadReady checks
+// the role itself when it is called.
 func (c *hostEngineCallback) OnLeaderReady(shardID, replicaID, leaderID, term uint64) {
 	v, exists := c.h.nodes.Load(shardID)
 	if !exists {
@@ -12303,7 +12303,9 @@ func (h *Host) pendingSweepLoopOnce(interval time.Duration) (panicked bool) {
 // sweepExpiredPending iterates all loaded node states and completes
 // pending proposals, reads, and snapshots whose RS deadline has passed.
 // Each expired entry is completed with ErrTimeout and removed from its
-// pending map. The method is safe to call concurrently with proposal
+// pending map. On a replica whose witness role disagrees with the membership
+// every pending read ends with ErrInvalidOperation instead, expired or not
+// (see sweepPendingReads). The method is safe to call concurrently with proposal
 // registration and completion; it acquires the per-map mutex for each
 // scan. RequestState.complete uses CAS, so racing with other completion
 // paths is a harmless no-op.
