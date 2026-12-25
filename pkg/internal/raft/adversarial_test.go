@@ -653,6 +653,34 @@ type raftInvariants struct {
 	ledTerms map[uint64]bool
 	// votes records the vote cast in each term.
 	votes map[uint64]uint64
+
+	// foldedConfig, when set, is the one configuration the replica may move
+	// to: baseConfig with the committed config entries of its own log folded
+	// in. The move is one way.
+	foldedConfig string
+	// committedVoters, when set, is the voting set those entries commit. A
+	// leader must hold grants from a majority of it.
+	committedVoters []uint64
+}
+
+// checkCommittedMajority fails when r leads without grants from a majority of
+// committedVoters. The set comes from the harness, not from r: r's own
+// configuration is what may be out of date.
+func (inv *raftInvariants) checkCommittedMajority(tb testing.TB, r *raft, label string) {
+	tb.Helper()
+	if inv.committedVoters == nil || r.state != leader {
+		return
+	}
+	granted := 0
+	for _, id := range inv.committedVoters {
+		if r.votes[id] {
+			granted++
+		}
+	}
+	if need := len(inv.committedVoters)/2 + 1; granted < need {
+		tb.Fatalf("%s: leads term %d on %d grants, want %d of the committed voting set %v; votes %v, configuration %s",
+			label, r.term, granted, need, inv.committedVoters, r.votes, configFingerprint(r))
+	}
 }
 
 func newRaftInvariants(r *raft) *raftInvariants {
@@ -732,6 +760,10 @@ func (inv *raftInvariants) check(tb testing.TB, r *raft, label string) {
 	// quorum() is computed over, the replicated witness policy, or the
 	// self-role latches. This is the direct guard for the forged
 	// InstallSnapshot finding: that message carried a full Membership.
+	if inv.foldedConfig != "" && cur.config == inv.foldedConfig {
+		inv.baseConfig = inv.foldedConfig
+	}
+	inv.checkCommittedMajority(tb, r, label)
 	if cur.config != inv.baseConfig {
 		fatal("configuration changed from a wire message\n  base:   %s\n  now:    %s",
 			inv.baseConfig, cur.config)
@@ -1019,12 +1051,23 @@ func runAdversarialStepSequence(tb testing.TB, data []byte) {
 func runAdversarialStepSequenceCov(tb testing.TB, data []byte, cov *harnessCoverage) {
 	tb.Helper()
 	r, lr := newAdversarialRaft(tb)
+	runAdversarialSteps(tb, r, lr, data, cov, nil)
+}
 
+// runAdversarialSteps drives r, whose log lr backs, through the operations
+// data decodes to. prepare, when set, completes the invariants before the
+// first check, which then covers the election the first byte asks for too.
+func runAdversarialSteps(tb testing.TB, r *raft, lr *testLogReader, data []byte, cov *harnessCoverage, prepare func(*raftInvariants)) {
+	tb.Helper()
 	s := &fuzzStream{b: data}
 	if s.next()&0x01 != 0 {
 		electSelf(r)
 	}
 	inv := newRaftInvariants(r)
+	if prepare != nil {
+		prepare(inv)
+		inv.check(tb, r, "start")
+	}
 	startCommit := r.log.committed
 	startLast := r.log.lastIndex()
 
@@ -1354,6 +1397,111 @@ func TestAdversarialStepSeeds(t *testing.T) {
 		t.Run(seed.name, func(t *testing.T) {
 			runAdversarialStepSequence(t, seed.data)
 		})
+	}
+}
+
+// staleConfigFixture is a replica whose log commits AddNode(4) while the
+// membership it started from is still {1,2,3}, with the production campaign
+// gate installed and its calls counted.
+type staleConfigFixture struct {
+	peer *Peer
+	lr   *testLogReader
+	// staleConfig and foldedConfig are the fingerprints before and after the
+	// committed AddNode is folded.
+	staleConfig, foldedConfig string
+	// staleCalls counts the gate's calls made while the configuration was
+	// behind the commit index.
+	staleCalls int
+}
+
+// staleConfigCommittedVoters is the voting set the fixture's log commits.
+func staleConfigCommittedVoters() []uint64 { return []uint64{1, 2, 3, 4} }
+
+func newStaleConfigFixture(t *testing.T) *staleConfigFixture {
+	t.Helper()
+	cfg := raftTestCfg(adversarialShardID, adversarialSelfID)
+	cfg.PreVote = config.BoolPtr(true)
+	cfg.CheckQuorum = config.BoolPtr(true)
+
+	bootstrap, err := BuildInitialMembershipEntry(proto.Membership{Addresses: adversarialMembers()})
+	if err != nil {
+		t.Fatalf("BuildInitialMembershipEntry: %v", err)
+	}
+	entries := []proto.Entry{
+		bootstrap,
+		{Index: 2, Term: 1, Type: proto.EntryConfigChange, Cmd: marshalConfigChange(t, proto.ConfigChange{
+			Type: proto.AddNode, ReplicaID: 4, Address: "addr4",
+		})},
+		{Index: 3, Term: 1, Type: proto.EntryNormal},
+	}
+	lr := newTestLogReader(entries, proto.State{Term: 1, Commit: 2})
+	lr.membership = proto.Membership{Addresses: adversarialMembers()}
+	p, err := NewPeer(cfg, lr, nil)
+	if err != nil {
+		t.Fatalf("NewPeer: %v", err)
+	}
+	f := &staleConfigFixture{peer: p, lr: lr, staleConfig: configFingerprint(p.r)}
+	f.foldedConfig = strings.Replace(f.staleConfig, "v=2,3,;", "v=2,3,4,;", 1)
+	if f.foldedConfig == f.staleConfig {
+		t.Fatalf("fixture: the replica starts with %s, want the peers 2,3", f.staleConfig)
+	}
+	if p.r.resolveStaleConfig == nil {
+		t.Fatal("fixture: NewPeer installed no campaign gate")
+	}
+	gate := p.r.resolveStaleConfig
+	p.r.resolveStaleConfig = func() bool {
+		if p.configFoldedThrough < p.r.log.committed {
+			f.staleCalls++
+		}
+		return gate()
+	}
+	return f
+}
+
+// TestAdversarialStepSeeds_WithStaleConfigGate replays the corpus against a
+// replica that starts on a configuration older than its own committed log,
+// where two grants are a majority of what it holds and a minority of what is
+// committed. The invariants hold and it never leads on that minority.
+func TestAdversarialStepSeeds_WithStaleConfigGate(t *testing.T) {
+	quietLogs(t)
+
+	// Without the gate this replica does win on two grants, so the check
+	// below has something to find.
+	t.Run("without-gate-control", func(t *testing.T) {
+		f := newStaleConfigFixture(t)
+		f.peer.r.resolveStaleConfig = nil
+		electSelf(f.peer.r)
+		granted, _ := f.peer.r.countVotes()
+		if f.peer.r.state != leader || granted != 2 || configFingerprint(f.peer.r) != f.staleConfig {
+			t.Fatalf("state %v on %d grants with %s, want a leader on 2 grants with %s",
+				f.peer.r.state, granted, configFingerprint(f.peer.r), f.staleConfig)
+		}
+	})
+
+	elected := 0
+	for _, seed := range adversarialSeeds() {
+		t.Run(seed.name, func(t *testing.T) {
+			f := newStaleConfigFixture(t)
+			startsAsLeader := seed.data[0]&0x01 != 0
+			runAdversarialSteps(t, f.peer.r, f.lr, seed.data, nil, func(inv *raftInvariants) {
+				inv.baseConfig = f.staleConfig
+				inv.foldedConfig = f.foldedConfig
+				inv.committedVoters = staleConfigCommittedVoters()
+				if !startsAsLeader {
+					return
+				}
+				if f.staleCalls == 0 {
+					t.Fatal("the election never asked the gate while the configuration was stale")
+				}
+				if f.peer.r.state != leader {
+					t.Fatalf("the replica is %v after the election, want leader", f.peer.r.state)
+				}
+				elected++
+			})
+		})
+	}
+	if elected == 0 {
+		t.Fatal("no seed elected the replica, so no majority was checked")
 	}
 }
 
