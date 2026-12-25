@@ -234,8 +234,8 @@ type EventListener struct {
 	// is established.
 	OnConnectionEstablished func(info ConnectionInfo)
 	// OnConnectionFailed fires for every dial to a peer that fails after the
-	// address was resolved; an address that is malformed or does not resolve
-	// fires no event. For an
+	// address was resolved; an address that is malformed, does not resolve or
+	// names no host (":5000") fires no event. For an
 	// established connection it fires only when the periodic connection
 	// sweep finds it closed: a loss that a send notices first is followed by
 	// a re-dial without this event.
