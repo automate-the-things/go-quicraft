@@ -78,6 +78,7 @@ Also in progress, outside that milestone:
 ## Next
 
 - **member-connection-close** — a host closes one member's live connections without removing it; early data and session resumption are not available between members — [#1734](../../issues/1734) — planned
+- **pq-peer-auth** — the peer-verification exchange gains a second proof version for a hook whose proof is an RFC 9261 exported authenticator; additive, nothing released changes — [#1944](../../issues/1944) — planned; waits on go-truststrap `exported-authenticator`
 
 Work on a planned row starts only after its plan is on `main` and accepted.
 
