@@ -44,9 +44,10 @@ type DiskUsageFunc func(dir string) (usedBytes uint64, err error)
 // configured thresholds are exceeded. Checks are throttled to every N
 // writes to avoid syscall overhead on every WAL write.
 //
-// Thread safety: all fields are either immutable after construction or
-// use atomic operations. MaybeCheck is safe to call from multiple
-// goroutines concurrently.
+// Thread safety: the configuration fields do not change after construction.
+// The counters and the two state flags are atomic, mu serializes check, and
+// notifyMu guards pending and draining. MaybeCheck is safe to call from
+// multiple goroutines concurrently.
 type DiskMonitor struct {
 	dir        string
 	maxBytes   uint64
@@ -330,8 +331,10 @@ func (dm *DiskMonitor) enqueue(fns ...func()) {
 	dm.notifyMu.Unlock()
 }
 
-// checkLocked samples usage and applies the transition under mu. It returns
-// the notification to run once mu is released, or nil.
+// checkLocked samples usage and applies the transition under mu, and
+// queues the sample's callbacks for drain to run once mu is released. It
+// returns ErrDiskFull when usage is at or above the full threshold, and nil
+// otherwise, also when usage cannot be read.
 func (dm *DiskMonitor) checkLocked() error {
 	dm.mu.Lock()
 	defer dm.mu.Unlock()
