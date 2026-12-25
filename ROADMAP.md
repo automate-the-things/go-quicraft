@@ -1,6 +1,6 @@
 # go-quicraft roadmap
 
-> **Status: REFERENCE** · Scope: the order in which the SPEC features are built · Last verified: 2026-11-12
+> **Status: REFERENCE** · Scope: the order in which the SPEC features are built · Last verified: 2026-12-25
 
 Every line names the [SPEC](docs/SPEC.md) feature it belongs to. The features
 across Complete, Now, Next, Later and Future are exactly the SPEC feature table.
@@ -18,7 +18,7 @@ model or client of its own ([SPEC](docs/SPEC.md#boundaries)).
 ## Milestones
 
 - [`v1.0.0 release candidate`](../../milestone/4): open, the current milestone.
-  Three of its seven rows are shipped. What must be true for the candidate, and
+  Two of its seven rows are shipped. What must be true for the candidate, and
   the evidence: [release/engineering.md](docs/release/engineering.md).
 - `v1.0.0 bar`: waits on a public release of go-enclave and on
   go-trusted-platform ([SPEC](docs/SPEC.md#release-criteria)).
@@ -29,7 +29,7 @@ model or client of its own ([SPEC](docs/SPEC.md#boundaries)).
 - **multi-group-host** — many Raft shards in one process, each with its own configuration — [0.1.0-alpha](CHANGELOG.md) — done
 - **raft-consensus** — election, replication, PreVote, CheckQuorum, leadership transfer; step, commit and apply workers — [0.1.0-alpha](CHANGELOG.md) — done
 - **lease-read** — linearizable reads without a heartbeat round while a lease is valid — [0.1.0-alpha](CHANGELOG.md) — done
-- **read-index-readiness** — a ReadIndex read a new leader cannot serve yet returns `ErrReadIndexNotReady` instead of waiting — [CHANGELOG](CHANGELOG.md) — done
+- **read-index-readiness** — a ReadIndex read a new leader cannot serve yet returns `ErrReadIndexNotReady` instead of waiting — [0.22.0-alpha](../../releases/tag/v0.22.0-alpha), [0.23.0-alpha](../../releases/tag/v0.23.0-alpha) — done
 - **heartbeat-under-fsync** — a follower answers a Heartbeat during an in-flight WAL fsync when its hard state and log are unchanged — [0.24.0-alpha](../../releases/tag/v0.24.0-alpha) — done
 - **membership-changes** — replicas, observers and witnesses; identity-bound members since 0.3.0-alpha — [0.1.0-alpha](CHANGELOG.md), [0.3.0-alpha](../../releases/tag/v0.3.0-alpha) — done
 - **campaign-config-current** — a replica never campaigns with a voting set older than the membership changes its log proves committed — [#1459](../../issues/1459) — done
@@ -51,7 +51,6 @@ model or client of its own ([SPEC](docs/SPEC.md#boundaries)).
 - **memory-enclave** — key material in go-enclave locked memory — [0.11.0-alpha](../../releases/tag/v0.11.0-alpha) — done
 - **observability** — metrics, logging and event notifications — [0.1.0-alpha](CHANGELOG.md) — done
 - **compatibility** — the format-version policy, version discriminators and upgrade notes — [CHANGELOG](CHANGELOG.md) — done
-- **rolling-upgrade-proof** — the two-build upgrade test gates transport, wire-type and version-switch changes and each release candidate — [#1465](../../issues/1465) — in progress
 - **contrib-dragonboat** — the Dragonboat compatibility layer, in its own module — [0.2.0-alpha](CHANGELOG.md) — done
 - **testing** — the suites, fault injectors, fuzzing, linearizability checks and coverage gates — [0.1.0-alpha](CHANGELOG.md) — done
 - **clusterproof-harness** — three replicas as separate processes, killed at random under load, lose no acknowledged write — [#1301](../../issues/1301) — done
@@ -64,20 +63,21 @@ model or client of its own ([SPEC](docs/SPEC.md#boundaries)).
 
 The open rows of the `v1.0.0 release candidate` milestone, in order:
 
-- **lost-log-replica** — a replica that restarts without acknowledged entries never helps elect a leader that lacks committed entries — [#1463](../../issues/1463) — in progress
-- **log-memory-bounds** — a byte limit, on by default, on Raft log and send-queue memory; reaching it refuses proposals with `ErrSystemBusy` — [#1464](../../issues/1464) — in progress
-- **consensus-fault-evidence** — linearizability checked against live replicas under network faults, membership changes, snapshot recovery and transfer — [#1466](../../issues/1466) — in progress
-- **relocate-replica** — a stopped replica continues under another data directory with the same replica ID, identity and membership; it adds a log record type, so it lands before the formats freeze — [#1706](../../issues/1706) — in progress
+- **lost-log-replica** — a replica that restarts without acknowledged entries never helps elect a leader that lacks committed entries — [#1463](../../issues/1463) — open
+- **log-memory-bounds** — a byte limit, on by default, on Raft log and send-queue memory; reaching it refuses proposals with `ErrSystemBusy` — [#1464](../../issues/1464) — open
+- **rolling-upgrade-proof** — the two-build upgrade test gates transport, wire-type and version-switch changes and each release candidate — [#1465](../../issues/1465) — open
+- **consensus-fault-evidence** — linearizability checked against live replicas under network faults, membership changes, snapshot recovery and transfer — [#1466](../../issues/1466) — open
+- **relocate-replica** — a stopped replica continues under another data directory with the same replica ID, identity and membership; it adds a log record type, so it lands before the formats freeze — [#1706](../../issues/1706) — open
 
-Also in progress, outside that milestone:
+Also open, outside that milestone:
 
-- **maintenance** — standing row: dependency updates and CI configuration; it gates no release — [#1202](../../issues/1202) — in progress
-- **sbom** — a signed CycloneDX SBOM for each released artifact, and a licence check on every pull request — [#1721](../../issues/1721) — in progress
-- **docs-match-main** — the documentation describes what `main` does today — [#1740](../../issues/1740) — in progress
+- **maintenance** — standing row: dependency updates and CI configuration; it gates no release — [#1202](../../issues/1202) — open
+- **sbom** — a signed CycloneDX SBOM for each released artifact, and a licence check on every pull request — [#1721](../../issues/1721) — open
+- **docs-match-main** — the documentation describes what `main` does today — [#1740](../../issues/1740) — open
 
 ## Next
 
-- **member-connection-close** — a host closes one member's live connections without removing it; early data and session resumption are not available between members — [#1734](../../issues/1734) — planned
+- **member-connection-close** — a host closes one member's live connections without removing it; early data and session resumption are not available between members — [#1734](../../issues/1734) — open
 
 Work on a planned row starts only after its plan is on `main` and accepted.
 
