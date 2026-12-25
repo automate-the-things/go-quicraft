@@ -1,7 +1,7 @@
 # Log Storage — Engineering Contract
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg/logdb`, `pkg/logdb/waldb`,
-> `pkg/logdb/memdb` · Last verified: 2026-12-23
+> `pkg/logdb/memdb` · Last verified: 2026-12-25
 > Conflicts with this document are defects. Fix them here first.
 
 Import paths:
@@ -190,7 +190,8 @@ type LogDBMetrics interface {
 }
 ```
 
-`nil` disables collection. The concrete collector is the public `quicraft`
+`waldb.LogDBMetrics` is the interface that `waldb.WithMetrics` accepts; `nil`
+disables collection. The concrete collector is the public `quicraft`
 package's, which the host wires in when it has a `MetricsCollector`.
 
 ## Sharding and locking
@@ -1483,6 +1484,7 @@ the latency histograms cover the same ground per batch.
 | `pkg/logdb/waldb/format.go` | the `WALFORMAT` marker |
 | `pkg/logdb/waldb/retired.go` | the retired-replica registry |
 | `pkg/logdb/waldb/repair.go` | `Repair` |
+| `pkg/logdb/waldb/relocate.go` | `RelocateNode`, the relocation record (`0x10`), its replay, `RelocateError` |
 | `pkg/logdb/waldb/reencrypt.go` | `Reencrypt` |
 | `pkg/logdb/waldb/index.go` | the in-memory index |
 | `pkg/logdb/waldb/compaction.go` | segment garbage collection |
