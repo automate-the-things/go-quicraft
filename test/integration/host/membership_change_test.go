@@ -18,9 +18,12 @@ package host_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"reflect"
 	"testing"
 
+	quicraft "github.com/jeremyhahn/go-quicraft/pkg"
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
 	"github.com/jeremyhahn/go-quicraft/test/membership"
 )
@@ -274,5 +277,87 @@ func TestHostAPI_MembershipChange_RemoveFollowerFromTwoVoters(t *testing.T) {
 			val, ok := got.(string)
 			return ok && val == expectedVal
 		})
+	}
+}
+
+// TestHostAPI_MembershipChange_IsPerShard: two shards run on the same three
+// hosts, and a replica is added to one of them. The other shard keeps its
+// membership, its config change index included, on every host and through a
+// commit made after the change.
+func TestHostAPI_MembershipChange_IsPerShard(t *testing.T) {
+	cluster := newTestCluster(t, 3)
+	t.Cleanup(func() { cluster.close() })
+
+	const (
+		changedShard   uint64 = 1
+		untouchedShard uint64 = 2
+		newReplicaID   uint64 = 4
+	)
+	changedTrackers := cluster.startShard(changedShard)
+	untouchedTrackers := cluster.startShard(untouchedShard)
+	founders := cluster.hosts[:3:3]
+	cluster.waitForClusterLeader(changedShard, leaderElectionTimeout)
+	cluster.waitForClusterLeader(untouchedShard, leaderElectionTimeout)
+	proposeAndWait(t, cluster, changedTrackers, changedShard, "before", "changed")
+	proposeAndWait(t, cluster, untouchedTrackers, untouchedShard, "before", "untouched")
+	waitForReplication(t, cluster, changedTrackers, changedShard, "before", "changed", defaultTimeout)
+	waitForReplication(t, cluster, untouchedTrackers, untouchedShard, "before", "untouched", defaultTimeout)
+
+	// Both shards are founded on the same hosts. Every host has applied each
+	// shard's founding configuration once it has applied the entry above.
+	memberships := func(shardID uint64) []*quicraft.Membership {
+		t.Helper()
+		got := make([]*quicraft.Membership, len(founders))
+		for i, h := range founders {
+			m, err := h.ShardMembership(shardID)
+			if err != nil {
+				t.Fatalf("node[%d] ShardMembership(%d): %v", i, shardID, err)
+			}
+			got[i] = m
+		}
+		return got
+	}
+	changedBefore := memberships(changedShard)
+	untouchedBefore := memberships(untouchedShard)
+	for i, m := range untouchedBefore {
+		if len(m.Nodes) != len(founders) {
+			t.Fatalf("node[%d] shard %d has voters %v before the change, want %d",
+				i, untouchedShard, m.Nodes, len(founders))
+		}
+	}
+
+	joined := addNodeToCluster(t, cluster, changedShard, newReplicaID, testShardConfig)
+	waitForMembershipConverged(t, cluster, changedShard,
+		[]uint64{1, 2, 3, newReplicaID}, nil, membershipTimeout)
+
+	// The control: the same comparison sees the change on the changed shard.
+	for i, m := range memberships(changedShard) {
+		if reflect.DeepEqual(m, changedBefore[i]) {
+			t.Fatalf("node[%d] shard %d membership reads the same after replica %d was added: %+v",
+				i, changedShard, newReplicaID, m)
+		}
+	}
+
+	// A commit on the other shard after the change, applied on all its
+	// replicas: whatever the change put in that shard's log is applied too.
+	proposeAndWait(t, cluster, untouchedTrackers, untouchedShard, "after", "untouched")
+	for i := range founders {
+		machine := untouchedTrackers[i].Get(untouchedShard, uint64(i+1))
+		waitForCondition(t, defaultTimeout,
+			fmt.Sprintf("node[%d] applies the commit on shard %d", i, untouchedShard),
+			func() bool {
+				val, ok := machine.Get("after")
+				return ok && val == "untouched"
+			})
+	}
+	for i, m := range memberships(untouchedShard) {
+		if !reflect.DeepEqual(m, untouchedBefore[i]) {
+			t.Errorf("node[%d] shard %d membership changed when replica %d was added to shard %d:\n got %+v\nwant %+v",
+				i, untouchedShard, newReplicaID, changedShard, m, untouchedBefore[i])
+		}
+	}
+	if _, err := joined.host.ShardInfo(untouchedShard); !errors.Is(err, quicraft.ErrShardNotFound) {
+		t.Errorf("the host added for shard %d answers for shard %d: err = %v, want ErrShardNotFound",
+			changedShard, untouchedShard, err)
 	}
 }
