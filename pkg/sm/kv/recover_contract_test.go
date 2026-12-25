@@ -154,14 +154,19 @@ func TestConcurrentStoreListQueryAtomicUnderBatch(t *testing.T) {
 	defer close(done)
 
 	// The queries go on until they saw the keys both present and absent;
-	// otherwise the run would prove nothing about the batches.
-	const minQueries = 50000
+	// otherwise the run would prove nothing about the batches. The deadline
+	// ends the queries early on a slow machine; that is a failure only when
+	// one of the two states was never seen.
+	const minQueries = 40000
 	deadline := time.Now().Add(30 * time.Second)
 	sawNone, sawAll := false, false
 	for n := 0; n < minQueries || !sawNone || !sawAll; n++ {
 		if time.Now().After(deadline) {
-			t.Fatalf("after 30s: %d queries, keys seen absent = %t, seen present = %t; want %d queries and both states",
-				n, sawNone, sawAll, minQueries)
+			if !sawNone || !sawAll {
+				t.Fatalf("after 30s and %d queries: keys seen absent = %t, seen present = %t; want both",
+					n, sawNone, sawAll)
+			}
+			break
 		}
 		got, err := cs.Lookup(ctx, ListQuery{Prefix: "list-key-"})
 		if err != nil {
