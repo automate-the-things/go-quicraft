@@ -58,8 +58,14 @@ var peerProofCryptoImport = regexp.MustCompile(`(?i)(^|/)(crypto|circl|liboqs|pq
 
 // peerProofImportsAllowed are the crypto imports that name no signature or
 // key-exchange algorithm: the TLS state and the certificate chain the hook is
-// given, and the random source of the transport's own send identifiers.
-var peerProofImportsAllowed = []string{"crypto/tls", "crypto/x509", "crypto/rand"}
+// given, the random source of the transport's own send identifiers, and the
+// hash recv.go takes of a peer's public key.
+var peerProofImportsAllowed = []string{"crypto/tls", "crypto/x509", "crypto/rand", "crypto/sha256"}
+
+// peerProofHookNames are the identifiers a file that handles the hook uses:
+// the type and Config field, the transport's field, and the two sides of the
+// exchange.
+var peerProofHookNames = []string{"PeerVerifier", "peerVerifier", "verifyPeerOutbound", "verifyPeerInbound"}
 
 // peerProofAlgorithmFaults returns what in file names an algorithm.
 func peerProofAlgorithmFaults(file *ast.File) []string {
@@ -89,11 +95,11 @@ func peerProofAlgorithmFaults(file *ast.File) []string {
 	return faults
 }
 
-// peerProofUsesHook reports whether file names the PeerVerifier type or field.
+// peerProofUsesHook reports whether file uses one of peerProofHookNames.
 func peerProofUsesHook(file *ast.File) bool {
 	used := false
 	ast.Inspect(file, func(n ast.Node) bool {
-		if id, ok := n.(*ast.Ident); ok && id.Name == "PeerVerifier" {
+		if id, ok := n.(*ast.Ident); ok && slices.Contains(peerProofHookNames, id.Name) {
 			used = true
 		}
 		return !used
@@ -119,6 +125,7 @@ func TestPeerProof_NoAlgorithmInTransport(t *testing.T) {
 		{"package p\nimport \"github.com/cloudflare/circl/sign\"\n", 1},
 		{"package p\nconst s = \"proof is ML-DSA-65\"\n", 1},
 		{"package p\nconst s = `RSA`\n", 1},
+		{"package p\nimport \"crypto/sha256\"\n", 0},
 	} {
 		file, err := parser.ParseFile(fset, "sample.go", c.src, 0)
 		if err != nil {
@@ -126,6 +133,26 @@ func TestPeerProof_NoAlgorithmInTransport(t *testing.T) {
 		}
 		if got := peerProofAlgorithmFaults(file); len(got) != c.faults {
 			t.Fatalf("sample %q: found %q, want %d faults", c.src, got, c.faults)
+		}
+	}
+
+	// A file is picked by any one of the hook's names, and not without one.
+	for _, c := range []struct {
+		src  string
+		want bool
+	}{
+		{"package p\nvar v PeerVerifier\n", true},
+		{"package p\nfunc f(t *T) bool { return t.peerVerifier != nil }\n", true},
+		{"package p\nfunc f() error { return verifyPeerOutbound() }\n", true},
+		{"package p\nfunc f() error { return verifyPeerInbound() }\n", true},
+		{"package p\n\n// f has no peerVerifier.\nfunc f() {}\n", false},
+	} {
+		file, err := parser.ParseFile(fset, "sample.go", c.src, parser.ParseComments)
+		if err != nil {
+			t.Fatalf("parse sample %q: %v", c.src, err)
+		}
+		if got := peerProofUsesHook(file); got != c.want {
+			t.Fatalf("sample %q: picked = %v, want %v", c.src, got, c.want)
 		}
 	}
 
@@ -150,7 +177,7 @@ func TestPeerProof_NoAlgorithmInTransport(t *testing.T) {
 			t.Errorf("%s handles the peer-verification hook and names an algorithm: %s", path, fault)
 		}
 	}
-	for _, need := range []string{"peerproof.go", "config.go", "quic.go"} {
+	for _, need := range []string{"peerproof.go", "config.go", "quic.go", "conn.go", "recv.go"} {
 		if !slices.Contains(checked, need) {
 			t.Errorf("%s was not checked; checked %v", need, checked)
 		}

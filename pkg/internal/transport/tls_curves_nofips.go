@@ -21,21 +21,24 @@ import "crypto/tls"
 // handshakeCurves is the key-exchange group list for both roles of the
 // intra-cluster TLS 1.3 handshake in a standard build.
 //
-// X25519MLKEM768 comes first: the hybrid of RFC 10024
+// The list is a set: crypto/tls ignores its order and prefers groups by an
+// order of its own, in which both hybrids here come before every classical
+// group. The order below is for the reader.
+//
+// X25519MLKEM768 is the hybrid of RFC 10024
 // (pinned; docs/references/), X25519 combined with the FIPS 203 ML-KEM-768
 // KEM. Every byte of replicated user data crosses these connections, and a
 // recorded classical handshake is one a future quantum adversary can decrypt;
 // the hybrid stays at least as strong as X25519 if ML-KEM falls. Two standard
-// nodes always land on it in one round trip, because the client sends its key
-// share for the first group it names.
+// nodes land on it, because it is the group crypto/tls prefers most.
 //
-// SecP256r1MLKEM768 is second because it is the hybrid a `-tags fips` build
+// SecP256r1MLKEM768 is listed because it is the hybrid a `-tags fips` build
 // offers (both halves approved). A standard node meeting a FIPS node agrees on
 // it instead of falling back to classical P-256, so converting a cluster to
 // FIPS one node at a time never drops the post-quantum half.
 //
-// X25519, P-256 and P-384 follow, unchanged in order, so a peer that offers no
-// hybrid still gets the fastest classical group it supports. They must not be
+// X25519, P-256 and P-384 are the groups for a peer that offers no hybrid;
+// crypto/tls chooses among those it shares with the peer. They must not be
 // trimmed: P-256 is the classical group shared with a FIPS build, and a list
 // sharing nothing with the other build fails every cross-build handshake with
 // `tls: no supported elliptic curves for ECDHE`.
