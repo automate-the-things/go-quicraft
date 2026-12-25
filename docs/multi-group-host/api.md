@@ -579,8 +579,8 @@ worker where it can only be logged.
 | unknown to this shard | `*ReplicaNotFoundError` |
 
 **Errors:** the table above, plus `ErrClosed`, `ErrShardNotFound`,
-`*NotLeaderError`, `ErrShardNotReady`, `ErrSystemBusy`, `ErrShardPaused`, and
-`ErrCanceled` / `ErrTimeout` from `ctx`.
+`*NotLeaderError`, `ErrShardNotReady`, `ErrShardFailed` (on a leader whose shard has
+failed, whatever the target), `ErrSystemBusy`, `ErrShardPaused`, and `ErrCanceled` / `ErrTimeout` from `ctx`.
 
 ### Pause and resume
 
@@ -939,12 +939,12 @@ does not hold, or for an identity the artifact's tombstones hold, is refused.
 | Error | Condition |
 |---|---|
 | `ErrClosed` | Host closed |
-| `ErrInvalidOperation` (wrapped) | The shard is running (including one started while the import waited for its lock), there is no LogDB, or this host holds data for more than one replica of the shard. Remove the stale replica's data (`RemoveData`) first. Also returned while an earlier `RemoveData` of the replica is pending (it failed or crashed after recording its intent): retry `RemoveData` to finish it |
+| `ErrInvalidOperation` (wrapped) | The shard is running (including one started while the import waited for its lock), there is no LogDB, or this host holds data for more than one replica of the shard. Remove the stale replica's data (`RemoveData`) first. Also returned while an earlier `RemoveData` of a replica that has no bootstrap record (one joined before joins were recorded) is pending (it failed or crashed after recording its intent): retry `RemoveData` to finish it. A replica with a bootstrap record imports into the tree that record names, which is the one a later `RemoveData` removes |
 | `ErrShardNotFound` | This host has no record of the shard. Start it here once, stop it, then import. No option replaces the record |
 | `*ImportLayoutUnknownError` | Layout not discoverable and none supplied |
 | `*ImportDataDirMismatchError` | `WithImportDataDir` disagrees with the recorded `DataDir` |
 | `*ImportSnapshotOutOfDateError` | The artifact's index does not advance the recorded snapshot. Repeating an import that recorded its snapshot and then failed is not refused: with the same artifact and options it finishes the earlier one |
-| `*ImportSnapshotDirExistsError` | The destination directory exists. Clearing it is an operator decision; an import never removes a directory it did not create. An import that failed with `waldb.ErrDBPoisoned` keeps its directory, because its record may be on disk: restart the process and repeat the import with the same artifact. It completes if the record survived; refused with this error after the restart, the record did not survive and the directory can be removed |
+| `*ImportSnapshotDirExistsError` | The destination directory exists. Clearing it is an operator decision; an import never removes a directory it did not create. An import whose snapshot record failed with `waldb.ErrDBPoisoned` keeps its directory, because its record may be on disk: restart the process and repeat the import with the same artifact. It completes if the record survived; refused with this error after the restart, the record did not survive and the directory can be removed. An import that failed earlier, while storing the snapshot's term, removes its directory, as does one whose log store had already failed and refused the record before writing it; repeat either after the restart |
 | `*ImportMembershipInvalidError` | `WithImportMembership` or `WithImportMemberIdentities` broke a rule, or a member lacks a required identity |
 | `*ImportMembershipUnsafeError` | `WithImportMembership` names a replica other than the importing one, or this replica's log goes past the snapshot. Nothing is written |
 | `*ImportWireVersionError` | The artifact's membership commits a wire version outside this host's `WireWindow`. Matches `proto.ErrUnsupportedVersion`. Nothing is written |
@@ -1139,6 +1139,43 @@ on a closed host, and an `*MTLSReloadError` for `ErrNoLocalCertificate` under
 Calls are serialised; it is safe alongside all other Host methods. The
 procedure for replacing a CA is the
 [CA rollover runbook](../quic-transport/ca-rollover.md).
+
+### Close one member's connections
+
+```go
+func (h *Host) CloseMemberConnections(identity string) (int, error)
+func NodeIdentityFromCertificate(leaf *x509.Certificate) string
+```
+
+`CloseMemberConnections` closes every connection this host holds with the
+member presenting `identity`, in both directions, including a dial or an
+inbound connection still in its peer-proof exchange, and leaves every other
+connection alone. It returns how many open connections it closed. The member
+stays a member: membership is not consulted or changed, the call does not
+check that the identity belongs to any shard, and the member's next connection
+runs the TLS handshake and the [peer proof](../quic-transport/api.md#peer-verification)
+again. The call is local to this host; to cut a member off from a whole
+cluster, call it on every host.
+
+To refuse the member, change what the `PeerVerifier` answers for it first,
+then call. A connection that was not yet registered when the call swept the
+connections is not closed; its `Verify` starts after the sweep and sees the
+new answer.
+
+The identity is `"spki:"` followed by 64 hex digits, the form `NodeIdentity`
+returns. Upper-case hex is accepted and lowered. Any other string returns
+`ErrInvalidNodeIdentity`. A closed host returns `ErrClosed`. A host without a
+transport, or one with no connection to that identity, returns `(0, nil)`.
+
+`NodeIdentityFromCertificate` returns the identity of a leaf certificate, the
+value a `PeerVerifier` compares against: in `Verify`,
+`NodeIdentityFromCertificate(chain[0])` names the peer. It returns `""` for a
+nil leaf.
+
+The member that is cut off sees its connections close with application code
+`0xB`. Its next send dials at once. If this host now refuses it, the refusal
+is remembered and it dials again once a second. A snapshot being sent to it is
+aborted and sent again on a new connection.
 
 ### Informational
 
@@ -2069,6 +2106,7 @@ Validation:
 | `ErrSessionBusy` | the session already has a proposal in flight |
 | `ErrInvalidRange` | log query with `firstIndex >= lastIndex` or `maxSize == 0` |
 | `ErrInvalidMember` | sentinel form of `*InvalidMemberError` |
+| `ErrInvalidNodeIdentity` | `CloseMemberConnections` was given a string that is not `"spki:"` and 64 hex digits |
 | `ErrEntryTooLarge` | sentinel form of `*EntryTooLargeError` |
 | `ErrStaleConfigChange` | sentinel form of `*StaleConfigChangeError` |
 | `ErrNonVotingRoleInMembers` | sentinel form of `*NonVotingRoleInMembersError` |

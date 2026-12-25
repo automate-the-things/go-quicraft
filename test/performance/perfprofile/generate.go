@@ -386,8 +386,8 @@ func writeExclusive(sb *strings.Builder, heading string, scenarios []*perfresult
 	sb.WriteString("| Scenario | Throughput | Latency |\n|---|---|---|\n")
 	for _, sc := range scenarios {
 		r := sc.Results[system]
-		fmt.Fprintf(sb, "| %s | %s ops/s | %s |\n",
-			scenarioLabel(sc.Scenario), perfresult.FormatOps(r.OpsPerSec), latencies(r))
+		fmt.Fprintf(sb, "| %s | %s ops/s | %s%s |\n",
+			scenarioLabel(sc.Scenario), perfresult.FormatOps(r.OpsPerSec), latencies(r), failedSuffix(r))
 	}
 	sb.WriteString("\n")
 }
@@ -418,11 +418,17 @@ func cell(r *perfresult.ScenarioResult) string {
 	if r == nil {
 		return notMeasuredCell
 	}
-	out := perfresult.FormatOps(r.OpsPerSec) + " ops/s, " + latencies(r)
+	return perfresult.FormatOps(r.OpsPerSec) + " ops/s, " + latencies(r) + failedSuffix(r)
+}
+
+// failedSuffix returns ", N failed" for a result that recorded N > 0 failed
+// operations, and "" otherwise. Every table that renders a result uses it, so
+// a failure shows wherever the figure does.
+func failedSuffix(r *perfresult.ScenarioResult) string {
 	if n := r.FailedOps(); n > 0 {
-		out += ", " + strconv.FormatInt(n, 10) + " failed"
+		return ", " + strconv.FormatInt(n, 10) + " failed"
 	}
-	return out
+	return ""
 }
 
 // latencies renders the percentile summary carried in every result cell.

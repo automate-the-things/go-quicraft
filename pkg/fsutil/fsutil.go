@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 )
 
 // Dir is the handle SyncDirWith needs from an opened directory.
@@ -69,8 +70,9 @@ func SyncDir(dir string) error {
 
 // SyncDirWith opens dir with open, flushes it and closes it. It flushes with
 // SyncMetadata when the handle implements MetadataSyncer, and with Sync
-// otherwise. The handle is closed even when the flush fails, and the flush
-// error takes precedence over the close error. Errors are returned unwrapped.
+// otherwise. The handle is closed even when the flush fails. A single error is
+// returned unwrapped; when the flush and the close both fail, the two are
+// joined with errors.Join, so errors.Is matches either.
 func SyncDirWith[D Dir](open func(string) (D, error), dir string) error {
 	d, err := open(dir)
 	if err != nil {
@@ -83,6 +85,9 @@ func SyncDirWith[D Dir](open func(string) (D, error), dir string) error {
 		syncErr = d.Sync()
 	}
 	closeErr := d.Close()
+	if syncErr != nil && closeErr != nil {
+		return errors.Join(syncErr, closeErr)
+	}
 	if syncErr != nil {
 		return syncErr
 	}
@@ -165,45 +170,108 @@ func SyncDirChainWith(syncDir func(string) error, leaf, stopAt string) error {
 	}
 }
 
-// MkdirAllSynced creates path and any missing parents with perm, then fsyncs
-// each directory it created and the pre-existing parent of the topmost one, so
-// every new directory entry is durable. For an existing path it fsyncs path
-// and its parent, so a call repeated after one that failed before the
-// parent's sync makes the entry naming path durable; a parent that cannot be
-// opened for lack of permission is tolerated, and a path without a parent
-// (the root, ".") is synced once. Ancestors above the parent are not synced
-// on such a repeat: when the failed call created several levels, the repeat
-// makes durable only path and the entry that names it.
+// MkdirAllSynced creates path and any missing parents with perm, so that
+// the directory entries on the way are durable. path is cleaned with
+// filepath.Clean first, as every caller joins names to it with filepath.Join,
+// which cleans too; an empty path is refused with an error matching
+// fs.ErrInvalid.
+//
+// It works top-down: it fsyncs the parent of the deepest existing directory
+// and, when a level is missing, that directory itself, then creates each
+// missing level and fsyncs the directory that holds its entry before it
+// creates the next, and finally fsyncs path. A deepest existing directory
+// that cannot be opened or flushed therefore refuses the call before anything
+// is created, and a level is created only after the entry naming the level
+// above it is durable. A call repeated after one that failed or was killed
+// part way makes every level durable: the only entry the earlier call can
+// have left undurable is the one naming the deepest existing directory, which
+// the repeat syncs first. Entries above the parent of the deepest existing
+// directory are not flushed: they are taken to be durable already.
+//
+// A failed sync of that parent is tolerated when the parent cannot be opened
+// for lack of permission, or when its flush answers EINVAL or ENOTSUP because
+// the filesystem has no directory sync; the entry naming the deepest existing
+// directory is then not checked. A path without a parent (the root, ".") is
+// synced once.
 func MkdirAllSynced(path string, perm fs.FileMode) error {
 	return MkdirAllSyncedWith(osFS{}, SyncDir, path, perm)
 }
 
 // MkdirAllSyncedWith performs MkdirAllSynced through fsys, fsyncing each
-// directory with syncDir. The deepest existing ancestor is recorded before the
-// MkdirAll, so the chain sync covers exactly the directories it created and
-// the parent of the topmost one; for a path that already existed it syncs the
-// path and its parent, as MkdirAllSynced describes.
+// directory with syncDir, in the order MkdirAllSynced describes.
 func MkdirAllSyncedWith(fsys FS, syncDir func(string) error, path string, perm fs.FileMode) error {
-	stopAt := DeepestExistingAncestorWith(fsys.Stat, path)
-	if err := fsys.MkdirAll(path, perm); err != nil {
-		return err
+	// The test runs before Clean, which turns an empty path into ".".
+	if path == "" {
+		return &fs.PathError{Op: "mkdir", Path: path, Err: fs.ErrInvalid}
 	}
 	leaf := filepath.Clean(path)
-	if filepath.Clean(stopAt) != leaf {
-		return SyncDirChainWith(syncDir, path, stopAt)
+	base := DeepestExistingAncestorWith(fsys.Stat, leaf)
+	// The entry naming base may have been created by an earlier call that
+	// failed before it was durable, so base's parent is synced first. base
+	// itself was not created by this call, so a parent this process may not
+	// open (permission), or whose flush is not supported (EINVAL, ENOTSUP), does not refuse the call; every other error is returned.
+	if parent := filepath.Dir(base); parent != base {
+		if err := syncDir(parent); err != nil && !parentSyncTolerable(err) {
+			return err
+		}
 	}
-	// path existed before the call. An earlier call may have created it and
-	// failed before its parent's entry was durable, so the parent is synced
-	// too.
-	if err := syncDir(leaf); err != nil {
+	// The missing levels, from the one below base down to leaf.
+	var missing []string
+	for dir := leaf; dir != base; {
+		missing = append(missing, dir)
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+	if len(missing) == 0 {
+		// path exists. MkdirAll still runs so that a path naming something
+		// other than a directory is refused.
+		if err := fsys.MkdirAll(leaf, perm); err != nil {
+			return err
+		}
+	} else if err := syncDir(base); err != nil {
+		// base holds the entry of the first missing level. If it cannot be
+		// synced, that entry can never be made durable, so nothing is created.
 		return err
 	}
-	parent := filepath.Dir(leaf)
-	if parent == leaf {
-		return nil
+	// Each level is created only after the entry naming the level above it
+	// is durable, and its own entry is synced before the next level is
+	// created. A repeat after any failure then finds at most one entry not
+	// yet durable, the one naming its base, which the sync above covers.
+	for i := len(missing) - 1; i >= 0; i-- {
+		level := missing[i]
+		if err := fsys.MkdirAll(level, perm); err != nil {
+			return err
+		}
+		if err := syncDir(filepath.Dir(level)); err != nil {
+			return err
+		}
 	}
-	if err := syncDir(parent); err != nil && !errors.Is(err, fs.ErrPermission) {
-		return err
+	return syncDir(leaf)
+}
+
+// parentSyncTolerable reports whether a failed sync of an existing
+// directory's parent is one MkdirAllSyncedWith tolerates: the parent may not
+// be opened (a permission error from the open only), or its filesystem does
+// not support a directory flush (EINVAL or ENOTSUP from the flush only). Every
+// error of the close is returned, also when the flush failed with it.
+func parentSyncTolerable(err error) bool {
+	// Joined errors are a failed flush and a failed close (SyncDirWith).
+	var joined interface{ Unwrap() []error }
+	if errors.As(err, &joined) {
+		return false
 	}
-	return nil
+	var pathErr *fs.PathError
+	if errors.As(err, &pathErr) {
+		switch pathErr.Op {
+		case "open":
+			return errors.Is(err, fs.ErrPermission)
+		case "close":
+			return false
+		}
+	}
+	return errors.Is(err, syscall.EINVAL) ||
+		errors.Is(err, syscall.ENOTSUP)
 }
