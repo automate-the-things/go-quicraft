@@ -53,7 +53,7 @@ var waiverCategories = []string{"hardware", "oversize"}
 var credentialJob = struct{ file, job string }{"code-review.yml", "review"}
 
 // hostedOnlyWorkflows are the workflows in which no job is waived.
-var hostedOnlyWorkflows = []string{"ci.yml", "release.yml"}
+var hostedOnlyWorkflows = []string{"ci.yml", "release.yml", "release-gates.yml", "release-on-push.yml"}
 
 // The ci-template v1.54 runs-on expressions. preflightRunsOn is the
 // withdrawn v1.66 preflight expression (CI_RUNNER_POOL=balanced placing a
