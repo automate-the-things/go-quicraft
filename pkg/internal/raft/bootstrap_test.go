@@ -564,3 +564,29 @@ func TestReconstructMembership_UnsupportedWireVersionIsFatal(t *testing.T) {
 		}
 	})
 }
+
+// TestReconstructMembership_InitialMembershipAboveBootstrapIndexIsSkipped is
+// the recovery-side twin of TestInitialMembershipOutsideBootstrapIndexIsRefused:
+// a founding entry above the bootstrap index must not roll the voting set back.
+func TestReconstructMembership_InitialMembershipAboveBootstrapIndexIsSkipped(t *testing.T) {
+	founding, err := BuildInitialMembershipEntry(proto.Membership{
+		Addresses: map[uint64]string{1: "a", 2: "b", 3: "c"},
+	})
+	if err != nil {
+		t.Fatalf("BuildInitialMembershipEntry: %v", err)
+	}
+	addNode := configChangeEntry(t, 2, proto.ConfigChange{
+		Type: proto.AddNode, ReplicaID: 4, Address: "d",
+	})
+	stray := founding
+	stray.Index = 3
+
+	got, err := ReconstructMembership([]proto.Entry{founding, addNode, stray})
+	if err != nil {
+		t.Fatalf("ReconstructMembership: %v, want the stray founding entry skipped", err)
+	}
+	want := map[uint64]string{1: "a", 2: "b", 3: "c", 4: "d"}
+	if !reflect.DeepEqual(got.Addresses, want) {
+		t.Fatalf("addresses = %v, want %v", got.Addresses, want)
+	}
+}
