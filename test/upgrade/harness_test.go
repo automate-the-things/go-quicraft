@@ -172,6 +172,9 @@ type proc struct {
 	// expected.
 	ended atomic.Bool
 	err   error
+	// udp watches the UDP sockets of a process started isolated for its
+	// whole life (watchUDP); nil for one started with its transport.
+	udp *udpWatch
 }
 
 func startProc(cmd *exec.Cmd, logFile *os.File) (*proc, error) {
@@ -448,6 +451,9 @@ func (h *harness) startSpec(r *replica, b build, specPath, how, hold string) {
 		logFile.Close()
 		h.t.Fatalf("start replica %d: %v", r.id+1, err)
 	}
+	if specPath == r.isolatedSpecPath {
+		p.udp = watchUDP(h.t.Context(), cmd.Process.Pid, p.exited)
+	}
 	r.proc, r.build, r.logStart = p, b, st.Size()
 }
 
@@ -621,10 +627,11 @@ func (h *harness) holdRaftAddr(r *replica, what string) net.PacketConn {
 // replica r reached none of its peers and heard from none of them: after
 // isolationWait, several of r's election timeouts, the harness still holds
 // r's raft address (held, from holdRaftAddr), so nothing r runs listens
-// there, and r's process owns no UDP socket at all, so it has no QUIC
-// endpoint to send or receive on (#1537). Those two checks are what covers a
-// campaign of r: with no socket and its address held, no vote request of r
-// leaves its process. A peer's term is not asserted unchanged: the two
+// there, and r's process owns no UDP socket at all and owned none at any
+// inventory since it started (its UDP watch), so it has had no QUIC endpoint
+// to send or receive on (#1537). Those checks are what covers a campaign of
+// r: with no socket and its address held, no vote request of r leaves its
+// process. A peer's term is not asserted unchanged: the two
 // connected peers may elect between themselves while r runs isolated, which
 // moves their term without r reaching either. What is asserted is the one
 // campaign the harness can attribute to r: no peer names r as its leader,
@@ -670,9 +677,10 @@ func (h *harness) assertIsolated(r *replica, k string, held net.PacketConn, term
 	}
 }
 
-// assertNoUDPSockets checks that r's running process owns no UDP socket, so
-// it has no QUIC endpoint to send or receive on, once the detector passes
-// its positive control (#1537).
+// assertNoUDPSockets checks that r's running process owns no UDP socket,
+// once the detector passes its positive control, and that its UDP watch saw
+// none since the process started, so it has had no QUIC endpoint to send or
+// receive on during the whole isolated window (#1537).
 func (h *harness) assertNoUDPSockets(r *replica, what string) {
 	h.t.Helper()
 	select {
@@ -689,6 +697,19 @@ func (h *harness) assertNoUDPSockets(r *replica, what string) {
 	}
 	if len(socks) > 0 {
 		h.fatalf("%s: isolated replica %d owns UDP sockets %v: it has a transport endpoint a peer could reach", what, r.id+1, socks)
+	}
+	// The inventory above is one instant; the watch covers the whole
+	// isolated window since the process started, so a transport that
+	// campaigned and closed before that instant is caught too.
+	if r.proc.udp == nil {
+		h.fatalf("%s: isolated replica %d was started without a UDP watch", what, r.id+1)
+	}
+	seen, scans := r.proc.udp.result()
+	if scans == 0 {
+		h.fatalf("%s: the UDP watch of isolated replica %d completed no inventory", what, r.id+1)
+	}
+	if len(seen) > 0 {
+		h.fatalf("%s: isolated replica %d owned UDP sockets %v during its isolated window: it had a transport endpoint a peer could reach", what, r.id+1, seen)
 	}
 }
 
@@ -760,6 +781,16 @@ func lsofUDPSockets(ctx context.Context, pid int) ([]string, error) {
 	return socks, nil
 }
 
+// udpInventoryName is how udpSockets lists the loopback UDP socket bound at
+// addr: /proc/net/udp's local_address column, hex IPv4 in host order and hex
+// port; off Linux, lsof's numeric address:port.
+func udpInventoryName(addr *net.UDPAddr) string {
+	if runtime.GOOS != "linux" {
+		return addr.String()
+	}
+	return fmt.Sprintf("0100007F:%04X", addr.Port)
+}
+
 // udpDetectorControl is udpSockets's positive control: a UDP socket this
 // process opens must be reported for this process, and gone once closed, so
 // a detector that finds nothing (wrong /proc table, wrong inode column, an
@@ -770,12 +801,7 @@ func udpDetectorControl(ctx context.Context) error {
 		return fmt.Errorf("open the control socket: %w", err)
 	}
 	addr := conn.LocalAddr().(*net.UDPAddr)
-	// /proc/net/udp's local_address column: hex IPv4 in host order, hex port;
-	// off Linux, lsof's numeric address:port.
-	want := fmt.Sprintf("0100007F:%04X", addr.Port)
-	if runtime.GOOS != "linux" {
-		want = addr.String()
-	}
+	want := udpInventoryName(addr)
 	has := func() (bool, error) {
 		socks, err := udpSockets(ctx, os.Getpid())
 		if err != nil {
@@ -807,6 +833,92 @@ func udpDetectorControl(ctx context.Context) error {
 func TestUDPDetectorControl(t *testing.T) {
 	if err := udpDetectorControl(t.Context()); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// udpWatchInterval is how often watchUDP reads a process's UDP sockets.
+// A transport that campaigns lives at least one election timeout (50 ticks
+// of rttMillisecond, a second) before its first vote request, far longer
+// than this.
+const udpWatchInterval = 10 * time.Millisecond
+
+// udpWatch is every UDP socket one process owned while it was watched.
+type udpWatch struct {
+	mu    sync.Mutex
+	seen  []string
+	scans int
+}
+
+// watchUDP reads pid's UDP sockets every udpWatchInterval from now until
+// exited is closed, so a transport endpoint that opens and closes between
+// two checks of the isolated window (a campaign, then a close before the
+// end-of-window inventory) is still seen (#1537). A read that fails, as one
+// racing a file descriptor the process is closing can, is not counted.
+func watchUDP(ctx context.Context, pid int, exited <-chan struct{}) *udpWatch {
+	w := &udpWatch{}
+	go func() {
+		tick := time.NewTicker(udpWatchInterval)
+		defer tick.Stop()
+		for {
+			if socks, err := udpSockets(ctx, pid); err == nil {
+				w.mu.Lock()
+				w.scans++
+				for _, s := range socks {
+					if !slices.Contains(w.seen, s) {
+						w.seen = append(w.seen, s)
+					}
+				}
+				w.mu.Unlock()
+			}
+			select {
+			case <-exited:
+				return
+			case <-tick.C:
+			}
+		}
+	}()
+	return w
+}
+
+// result is every UDP socket the watch has seen so far, and how many
+// inventories it completed.
+func (w *udpWatch) result() ([]string, int) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return slices.Clone(w.seen), w.scans
+}
+
+// TestUDPWatchSeesShortLivedSocket: a UDP socket that opens and closes
+// inside the watched window, as a transport that campaigned and closed
+// before the end-of-window inventory would, is in what the watch saw,
+// though the end-of-window inventory no longer lists it (#1537).
+func TestUDPWatchSeesShortLivedSocket(t *testing.T) {
+	exited := make(chan struct{})
+	defer close(exited)
+	w := watchUDP(t.Context(), os.Getpid(), exited)
+	conn, err := (&net.ListenConfig{}).ListenPacket(t.Context(), "udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("open the short-lived socket: %v", err)
+	}
+	want := udpInventoryName(conn.LocalAddr().(*net.UDPAddr))
+	time.Sleep(200 * time.Millisecond)
+	if err := conn.Close(); err != nil {
+		t.Fatalf("close the short-lived socket: %v", err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	end, err := udpSockets(t.Context(), os.Getpid())
+	if err != nil {
+		t.Fatalf("end-of-window inventory: %v", err)
+	}
+	if slices.Contains(end, want) {
+		t.Fatalf("the end-of-window inventory still lists the closed socket %s: %v", want, end)
+	}
+	seen, scans := w.result()
+	if scans == 0 {
+		t.Fatalf("the watch completed no inventory in the window")
+	}
+	if !slices.Contains(seen, want) {
+		t.Fatalf("the watch over the window saw %v, not the socket %s that lived 200ms inside it", seen, want)
 	}
 }
 
