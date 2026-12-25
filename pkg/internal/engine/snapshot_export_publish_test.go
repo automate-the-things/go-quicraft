@@ -46,6 +46,34 @@ func withExportSyncDir(t *testing.T, syncDir func(string) error) {
 	t.Cleanup(func() { exportSyncDir = orig })
 }
 
+// withExportReadDir replaces the sweep's directory listing for the rest of the
+// test.
+func withExportReadDir(t *testing.T, readDir func(string) ([]os.DirEntry, error)) {
+	t.Helper()
+	orig := exportReadDir
+	exportReadDir = readDir
+	t.Cleanup(func() { exportReadDir = orig })
+}
+
+// exportBackupLeft reports whether exportPath holds a previous pair's backup.
+func exportBackupLeft(t *testing.T, exportPath string) bool {
+	t.Helper()
+	entries, err := os.ReadDir(exportPath)
+	if err != nil {
+		t.Fatalf("read export dir: %v", err)
+	}
+	for _, e := range entries {
+		ok, err := filepath.Match(exportBackupPattern, e.Name())
+		if err != nil {
+			t.Fatalf("match %q: %v", e.Name(), err)
+		}
+		if ok {
+			return true
+		}
+	}
+	return false
+}
+
 // exportPairSource writes data as a snapshot.dat source and returns its path
 // with the record that vouches for it.
 func exportPairSource(t *testing.T, data []byte) (string, []byte) {
@@ -305,6 +333,87 @@ func TestWriteSnapshotExport_PreviousPairRemovalIsDurable(t *testing.T) {
 	assertOnlyExportPair(t, exportPath)
 	if !removedDurably {
 		t.Fatal("the export directory was not fsynced after the previous pair was removed")
+	}
+}
+
+// TestWriteSnapshotExport_CleanUpFailureAfterThePreviousPairIsRemoved: once
+// the new pair is durable and the previous one removed, a failed listing of
+// the export directory does not skip the fsync that makes the removal durable,
+// and neither that listing nor that fsync fails the export: each is warned,
+// and the new pair reads back and verifies.
+func TestWriteSnapshotExport_CleanUpFailureAfterThePreviousPairIsRemoved(t *testing.T) {
+	const (
+		listWarning = "failed to list the export directory"
+		syncWarning = "leftovers is not durable"
+	)
+	tests := []struct {
+		name               string
+		failList, failSync bool
+	}{
+		{name: "the listing fails", failList: true},
+		{name: "the fsync fails", failSync: true},
+		{name: "both fail", failList: true, failSync: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			exportPath := filepath.Join(t.TempDir(), "export")
+			oldSrc, oldMeta := exportPairSource(t, []byte("the previous export"))
+			if err := writeSnapshotExport(oldSrc, exportPath, oldMeta); err != nil {
+				t.Fatalf("previous export: %v", err)
+			}
+
+			listed, syncedAfterRemoval := 0, 0
+			withExportReadDir(t, func(dir string) ([]os.DirEntry, error) {
+				listed++
+				if exportBackupLeft(t, exportPath) {
+					t.Error("the sweep listed the directory before the previous pair was removed")
+				}
+				if tt.failList {
+					return nil, errInjectedExport
+				}
+				return os.ReadDir(dir)
+			})
+			// The previous pair is moved aside before the first fsync of the
+			// export directory, so one without a backup follows its removal.
+			withExportSyncDir(t, func(dir string) error {
+				if filepath.Clean(dir) == exportPath && !exportBackupLeft(t, exportPath) {
+					syncedAfterRemoval++
+					if tt.failSync {
+						return errInjectedExport
+					}
+				}
+				return fsutil.SyncDir(dir)
+			})
+			logs, restore := captureWarnOutput(t)
+			defer restore()
+
+			newData := []byte("the newer export, published over it")
+			newSrc, newMeta := exportPairSource(t, newData)
+			if err := writeSnapshotExport(newSrc, exportPath, newMeta); err != nil {
+				t.Fatalf("an export whose clean-up failed = %v, want success", err)
+			}
+			if listed != 1 {
+				t.Errorf("the sweep listed the export directory %d times, want 1", listed)
+			}
+			if syncedAfterRemoval != 1 {
+				t.Errorf("the export directory was fsynced %d times after the previous pair was removed, want 1",
+					syncedAfterRemoval)
+			}
+			if got := strings.Contains(logs.String(), listWarning); got != tt.failList {
+				t.Errorf("listing warning logged = %t, want %t; log: %s", got, tt.failList, logs)
+			}
+			if got := strings.Contains(logs.String(), syncWarning); got != tt.failSync {
+				t.Errorf("fsync warning logged = %t, want %t; log: %s", got, tt.failSync, logs)
+			}
+			gotData, gotMeta := readExportPair(t, exportPath)
+			if !bytes.Equal(gotData, newData) || !bytes.Equal(gotMeta, newMeta) {
+				t.Error("the export directory does not hold the newer pair")
+			}
+			if err := VerifySnapshotArtifact(exportPath, filepath.Join(exportPath, snapshotDataFile)); err != nil {
+				t.Errorf("the newer export fails verification: %v", err)
+			}
+			assertOnlyExportPair(t, exportPath)
+		})
 	}
 }
 

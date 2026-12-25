@@ -230,6 +230,16 @@ func recorded(n int, rec *recorder, done chan error) {
 	benchutil.RequireFloor(nil, "proposals", n, int(errCount.Load()))
 }
 
+func sharedRecord(n int, rec *recorder) {
+	var errored int
+	var errCount counter
+	for i := 0; i < n; i++ {
+		errored++
+		errCount.Add(1)
+		rec.RecordError()
+	}
+}
+
 func conditionCounted(n int) {
 	var errCount counter
 	for i := 0; i < n; i++ {
@@ -253,8 +263,8 @@ func clean() {}
 	for _, l := range loops {
 		got[l.Func] = l
 	}
-	if len(got) != 5 {
-		t.Fatalf("found %d loops (%v); want floored, unfloored, halfRecorded, recorded and conditionCounted",
+	if len(got) != 6 {
+		t.Fatalf("found %d loops (%v); want floored, unfloored, halfRecorded, recorded, sharedRecord and conditionCounted",
 			len(got), loops)
 	}
 	if !got["floored"].Floored || !got["floored"].Calls["tolerable"] {
@@ -268,6 +278,9 @@ func clean() {}
 	}
 	if got["halfRecorded"].Recorded {
 		t.Errorf("halfRecorded counts at two sites and records at one but is marked recorded")
+	}
+	if got["sharedRecord"].Recorded {
+		t.Errorf("sharedRecord has two counters and one RecordError in one block but is marked recorded")
 	}
 	if got["conditionCounted"].Recorded {
 		t.Errorf("conditionCounted counts in a condition without RecordError but is marked recorded")
