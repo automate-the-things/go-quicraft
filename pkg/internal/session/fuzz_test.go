@@ -19,6 +19,7 @@ package session
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"math"
 	"testing"
 
@@ -140,8 +141,8 @@ func FuzzManagerMarshalRoundTrip(f *testing.F) {
 }
 
 // FuzzManagerUnmarshalCrash feeds arbitrary bytes to UnmarshalFrom to
-// verify that the deserializer never panics. All malformed input must
-// produce an error, not a crash.
+// verify that the deserializer never panics: malformed input must produce an
+// error, not a crash. Input it accepts must marshal to a stable form.
 func FuzzManagerUnmarshalCrash(f *testing.F) {
 	// Corpus seed: empty input.
 	f.Add([]byte{})
@@ -153,13 +154,16 @@ func FuzzManagerUnmarshalCrash(f *testing.F) {
 	f.Add([]byte{0x00, 0x00, 0x00, 0x00})
 
 	// Corpus seed: one session with valid structure.
-	f.Add(buildMinimalManagerBytes(1, 0))
+	f.Add(buildManagerSeed(f, 1, 0))
 
 	// Corpus seed: one session with one response.
-	f.Add(buildMinimalManagerBytes(1, 1))
+	f.Add(buildManagerSeed(f, 1, 1))
+
+	// Corpus seed: two sessions with three responses each, two of them with data.
+	f.Add(buildManagerSeed(f, 2, 3))
 
 	// Corpus seed: session count at configured limit.
-	f.Add(buildMinimalManagerBytes(64, 0))
+	f.Add(buildManagerSeed(f, fuzzMaxSessions, 0))
 
 	// Corpus seed: session count exceeding limit (triggers BoundsError).
 	{
@@ -170,19 +174,35 @@ func FuzzManagerUnmarshalCrash(f *testing.F) {
 
 	// Corpus seed: response data length set to a huge value.
 	{
-		b := buildMinimalManagerBytes(1, 1)
-		// Overwrite the dataLen field (last 4 bytes before lastActiveIndex)
-		// with a value exceeding maxResponseDataSize.
-		if len(b) >= 12 {
-			binary.LittleEndian.PutUint32(b[len(b)-12:len(b)-8], math.MaxUint32)
+		b := buildManagerSeed(f, 1, 1)
+		// The response has no data, so its dataLen field is the last 4 bytes
+		// before lastActiveIndex. Set it above maxResponseDataSize.
+		binary.LittleEndian.PutUint32(b[len(b)-12:len(b)-8], math.MaxUint32)
+		var bounds *BoundsError
+		err := newFuzzManager().UnmarshalFrom(bytes.NewReader(b))
+		if !errors.As(err, &bounds) || bounds.Field != "responseDataLen" {
+			f.Fatalf("seed with an over-limit data length = %v, want a BoundsError for responseDataLen", err)
 		}
 		f.Add(b)
 	}
 
 	f.Fuzz(func(t *testing.T, data []byte) {
-		mgr := NewManager(256, 128, 0)
+		mgr := newFuzzManager()
 		// Must not panic. Errors are expected for malformed input.
-		_ = mgr.UnmarshalFrom(bytes.NewReader(data))
+		if err := mgr.UnmarshalFrom(bytes.NewReader(data)); err != nil {
+			return
+		}
+		// What was accepted marshals to a form that a second round trip
+		// leaves as it is. The input itself may differ from that form: it
+		// may hold trailing bytes, or sessions out of order or repeated.
+		first := marshalFuzzManager(t, mgr)
+		again := newFuzzManager()
+		if err := again.UnmarshalFrom(bytes.NewReader(first)); err != nil {
+			t.Fatalf("UnmarshalFrom of a marshalled table: %v", err)
+		}
+		if second := marshalFuzzManager(t, again); !bytes.Equal(first, second) {
+			t.Fatalf("the second round trip changed the table:\nfirst  %x\nsecond %x", first, second)
+		}
 	})
 }
 
@@ -378,48 +398,50 @@ func FuzzCheckDuplicateConsistency(f *testing.F) {
 	})
 }
 
-// buildMinimalManagerBytes constructs a valid serialized Manager state
-// with the given number of sessions, each having numResponses responses.
-// Used as corpus seeds for FuzzManagerUnmarshalCrash.
-func buildMinimalManagerBytes(numSessions, numResponses uint32) []byte {
+// fuzzMaxSessions and fuzzMaxResponses are the limits of the managers
+// FuzzManagerUnmarshalCrash uses.
+const (
+	fuzzMaxSessions  = 256
+	fuzzMaxResponses = 128
+)
+
+func newFuzzManager() *Manager {
+	return NewManager(fuzzMaxSessions, fuzzMaxResponses, 0)
+}
+
+// marshalFuzzManager returns what MarshalTo writes for mgr.
+func marshalFuzzManager(tb testing.TB, mgr *Manager) []byte {
+	tb.Helper()
 	var buf bytes.Buffer
-	var tmp [8]byte
-
-	// Session count.
-	binary.LittleEndian.PutUint32(tmp[:4], numSessions)
-	buf.Write(tmp[:4])
-
-	for i := uint32(0); i < numSessions; i++ {
-		// clientID
-		binary.LittleEndian.PutUint64(tmp[:8], uint64(i+1))
-		buf.Write(tmp[:8])
-
-		// respondedTo
-		binary.LittleEndian.PutUint64(tmp[:8], 0)
-		buf.Write(tmp[:8])
-
-		// numResponses
-		binary.LittleEndian.PutUint32(tmp[:4], numResponses)
-		buf.Write(tmp[:4])
-
-		for j := uint32(0); j < numResponses; j++ {
-			// seriesID
-			binary.LittleEndian.PutUint64(tmp[:8], uint64(j+1))
-			buf.Write(tmp[:8])
-
-			// result value
-			binary.LittleEndian.PutUint64(tmp[:8], uint64(j*10))
-			buf.Write(tmp[:8])
-
-			// data length (0 = no data)
-			binary.LittleEndian.PutUint32(tmp[:4], 0)
-			buf.Write(tmp[:4])
-		}
-
-		// lastActiveIndex
-		binary.LittleEndian.PutUint64(tmp[:8], 5)
-		buf.Write(tmp[:8])
+	if err := mgr.MarshalTo(&buf); err != nil {
+		tb.Fatalf("MarshalTo: %v", err)
 	}
-
 	return buf.Bytes()
+}
+
+// buildManagerSeed returns the marshalled form of a manager with the given
+// number of sessions, each holding numResponses responses; the first response
+// of a session has no data. It fails if UnmarshalFrom refuses the bytes.
+func buildManagerSeed(tb testing.TB, numSessions, numResponses uint64) []byte {
+	tb.Helper()
+	mgr := newFuzzManager()
+	index := uint64(0)
+	for client := uint64(1); client <= numSessions; client++ {
+		index++
+		if err := mgr.Register(client, client+1000, index); err != nil {
+			tb.Fatalf("Register(%d): %v", client, err)
+		}
+		for series := uint64(1); series <= numResponses; series++ {
+			index++
+			result := sm.Result{Value: series * 10, Data: bytes.Repeat([]byte{0xd7}, int(series-1))}
+			if err := mgr.RecordResult(client, series, 0, index, result); err != nil {
+				tb.Fatalf("RecordResult(%d, %d): %v", client, series, err)
+			}
+		}
+	}
+	seed := marshalFuzzManager(tb, mgr)
+	if err := newFuzzManager().UnmarshalFrom(bytes.NewReader(seed)); err != nil {
+		tb.Fatalf("UnmarshalFrom refuses a marshalled seed: %v", err)
+	}
+	return seed
 }

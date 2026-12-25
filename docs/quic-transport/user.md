@@ -524,9 +524,12 @@ host starts and logs the same message at ERROR instead.)
 
 **Heartbeats look delayed under load.** Stream 0 is reserved for heartbeats,
 and they ride a priority channel. The one send worker per peer drains it ahead
-of data and after each data frame, so a heartbeat waits for at most the data
-frame being written. If you see longer delays, look at `queue_full` drops and
-at whether the process is CPU-starved.
+of data and after each data frame. A heartbeat can wait for the data frame being
+written, for the heartbeats being written before it, and for one more data frame
+when it is queued while those heartbeats go out. When there is no open
+connection or stream, it also waits for the dial or the stream open, which comes
+before the 2 s write deadline is set. If you see longer delays, look at
+`queue_full` drops and at whether the process is CPU-starved.
 
 **Replication to a peer on a slow link never catches up, and the connection is
 re-dialed over and over.** Each frame must be written within the 2 s send
@@ -535,7 +538,8 @@ deadline. A frame can hold up to 16 MiB, and with the default
 needs about 8 MB/s (64 Mbit/s) to the peer for incompressible entries. On a
 slower link lower `MaxApplyEntrySize` to about the link's rate × 2 s, with
 margin. The first entry of a message is always sent whole, even when it is larger
-than `MaxApplyEntrySize`, so keep single proposals under that size too. The
+than `MaxApplyEntrySize`, so size `MaxProposalPayloadSize` together with it to
+keep single proposals under that size too. The
 setting bounds each message, not each frame: several messages queued for
 one peer at once can still be packed into one frame of up to 16 MiB.
 

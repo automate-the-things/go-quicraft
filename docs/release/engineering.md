@@ -26,10 +26,9 @@ repository today; the rows' plans are in [`docs/plans/`](../plans/).
   person checks each one.
 - The signature of the tag inside `release.yml`. The Makefile recipe verifies
   the signatures before it pushes; the workflow checks the tag's form, its
-  `VERSION` file and its changelog section. For a candidate or final tag it
-  also requires a successful `main` push run of `ci.yml` on the tagged commit
-  or, for a release commit pushed with its tag, on the commit it was cut from;
-  a hand-made alpha is not checked.
+  `VERSION` file and its changelog section. It also requires a successful `main` push run of `ci.yml` on the tagged commit
+  or, for a release commit pushed with its tag, on the commit it was cut from.
+  "What `release.yml` does with the tag" below has the exact rule.
 
 ## A. Before the candidate is cut
 
@@ -90,31 +89,98 @@ writes nothing unless `main` is still that commit, so a `main` that moves while
 the gates run, locally or on the remote, stops the release before `VERSION` is
 written. A missing record stops it too. The record is one file in the
 checkout's git directory, so only one release may run in a checkout at a
-time: a second run removes and rewrites the first one's record. `make
-release-alpha` runs none of steps 0, 1 and 2 and reads no record, and neither
-it nor `make release` runs the upgrade test's check of step 3, even with
-`REL_UPGRADE_GATE` set in the environment. Separately, `release-on-push.yml` publishes an alpha from
-each push to `main` whose CI run passed. Its tags are made by the workflow and
-are not signed. Rerunning a CI run whose release is already published
-dispatches nothing and ends successfully.
+time: the release lock, described below, refuses a second one. `make
+release` does not run the upgrade test's check of step 3, even with
+`REL_UPGRADE_GATE` set in the environment. `make release-alpha` cuts nothing:
+it refuses and names `release-on-push.yml`, which publishes every alpha.
+
+One release runs at a time in a clone. A release that is interrupted can leave
+its lock, the directory `quicraft-release.lock` in the git directory. The next
+one then stops, names the lock and prints the command that removes it. Remove it
+only when no release is running.
+
+### How an alpha is published
+
+`release-on-push.yml` starts when a CI run for a push to `main` succeeds. It
+tags a commit only after the release gates passed on it:
+
+1. **Plan.** `scripts/release-publish.sh` first finishes an interrupted
+   release, if there is one. Then it chooses the version: the highest version
+   tag with its patch number raised by one, or the version in `VERSION` when
+   that is higher, with the suffix `-alpha`. A commit that a release already
+   contains gets none, so rerunning its CI run releases nothing.
+2. **Gates.** `release-gates.yml` runs every release gate on that commit.
+3. **Build.** The job builds and scans the assets and the images, and pushes
+   each image as `sha-<commit>`, not under the version. It hands on the
+   unsigned assets with their `SHA256SUMS`, and the SHA-256 digest of that file
+   as a job output.
+4. **Sign.** The job checks the assets against that digest and signs each SBOM
+   with `ssh-keygen`. It is the only job in the `release` environment and the
+   only one that can read the signing key. It has no checkout, runs no code of
+   the repository, and its token has no permission.
+5. **Publish.** The job checks the assets against the digest, and the SBOMs and
+   signatures against the commit: the complete set, each signed by a key of the
+   release trust anchor that is also the published signer. It adds the
+   signatures to the assets and to `SHA256SUMS`, makes a draft release and
+   checks that it holds every asset. It pushes the three tags, `<tag>`, `test/performance/<tag>` and
+   `contrib/dragonboat/<tag>`, in one atomic push. It then adds the version tag
+   to the images and makes the release public, as a prerelease.
+
+The workflow makes the tags, and they are not signed. `VERSION` and
+`CHANGELOG.md` do not change. The release notes name the commit and list the
+commits since the version tag before it.
+
+**A failed gate uses no number.** A run that fails before the tags are pushed
+leaves no tag, and the next green commit gets the same number. A draft it left
+is deleted and made again under that number. The workflow reports a failed
+release as an issue.
+
+**Commits between two releases share the next number.** One release runs at a
+time and one waits. A newer green commit replaces the one that waits, so a
+commit that arrives while a release runs may get no version of its own; the
+next release contains it.
+
+**An interrupted release is finished by the next run.** When a run dies after
+its tags are pushed, its checked draft is still there. The next run compares
+the tags on the remote with the tagged commit, tags the images and publishes
+the draft, without running a gate or a build again. It then plans its own
+commit. Two cases differ:
+
+- The draft was deleted. The next run gates and builds the tagged commit again
+  under its existing tags. The new commit gets no version in that run; the next
+  release contains it.
+- A higher version tag was pushed in between. The workflow looks only at the
+  highest tag, so a maintainer publishes the older draft by hand.
 
 ### What `release.yml` does with the tag
 
-Before the gates, the `validate` job requires, for a candidate or final tag,
-a successful `main` push run of `ci.yml` on the tagged commit or, for a release
-commit pushed with its tag, on the commit it was cut from; a hand-made alpha is
-not checked.
+`release.yml` is for candidate and final tags. An `-alpha` tag pushed by hand is
+refused.
 
-The gates are lint, security, trivy, integration, netfault, errfs, mixed wire
+Before the gates, the `validate` job requires
+a successful `main` push run of `ci.yml` on the tagged commit or, for a release
+commit pushed with its tag, on the commit it was cut from. If the latest
+completed run on the tagged commit itself did not
+succeed, the tag is refused whatever its parent's result. The parent counts only
+when it is on `main` and the release commit changes nothing but `VERSION` and
+the go-quicraft require line of `contrib/dragonboat/go.mod`, both to the tag's
+version.
+
+The gates are in `release-gates.yml`, which `release.yml` and
+`release-on-push.yml` both call. They are lint, security, trivy,
+integration, netfault, errfs, mixed wire
 versions, upgrade, process-crash, FIPS, 0-RTT, fuzz, the nested modules and
-`contrib/dragonboat`. The build job then runs the race suite with a 91% coverage
+`contrib/dragonboat`, and the race suite with a 91% coverage
 floor.
 
-The build job also generates a CycloneDX JSON SBOM for each source module and
+The build job generates a CycloneDX JSON SBOM for each source module and
 uploads them, unsigned, to the workflow run. A separate publish job in the
 `release` Actions environment signs each SBOM and attaches it with its detached
-SSH signature to the GitHub release. Configure that environment to require
-release-owner approval and to allow only protected release tags. The release
+SSH signature to the GitHub release. For an alpha, the `sign` job of
+`release-on-push.yml` signs the SBOMs in the same environment, and its publish
+job verifies the signatures outside that environment. A rule on
+that environment must allow the `main` branch, because `release-on-push.yml`
+runs there, and the release tags. The release
 owner provisions the environment secret `RELEASE_SIGNING_KEY` with the release
 private key and the environment variable `RELEASE_SBOM_ALLOWED_SIGNERS` with
 the corresponding public allowed-signers line, using principal
@@ -123,7 +189,9 @@ key); a trailing key comment fails publication. The signing key must also be aut
 canonical Git release trust anchor, `.release-allowed-signers` in the
 approved commit. For a public source export, the release owner provisions
 the environment variable `RELEASE_ALLOWED_SIGNERS` with the contents of
-the same allowed-signers file used for the maintainer's Git release.
+the same allowed-signers file used for the maintainer's Git release. The
+publish job of `release-on-push.yml` is in no environment, so an export that
+publishes alphas needs `RELEASE_ALLOWED_SIGNERS` as a repository variable.
 The tracked anchor takes precedence when present. A missing verifier or
 a missing or untrusted key fails publication.
 
@@ -132,7 +200,7 @@ The GitHub release holds:
 | Asset | Signed |
 |---|---|
 | `go-quicraft-linux-amd64.a`, `go-quicraft-linux-arm64.a` | no |
-| `SHA256SUMS`, over the two archives | no |
+| `SHA256SUMS`, over the two archives; for an alpha, over every other asset | no |
 | one `.cdx.json` per source module, and one each for the `toolchain` and `integration` images | yes, a `.cdx.json.sig` beside each |
 | `sbom-allowed-signers` | no; compare its key as described below |
 
@@ -158,8 +226,9 @@ asset pair, and to the `toolchain.cdx.json` and `integration.cdx.json` image
 SBOMs the publish job builds, scans and signs before it pushes the images. The
 registry at times denies the first push of a new package, so each image push is
 tried up to four times, 30 seconds apart, with the tag checked again before
-every attempt. On an automatic alpha the tags of the nested modules are checked
-with the root tag, before each push and just before the release is created. The
+every attempt. An alpha has no tag yet at that point: the build job of
+`release-on-push.yml` pushes its images with the same retry, as
+`sha-<commit>`. The
 module paths are encoded in the asset names. On a clean
 checkout, `make integration-test-sbom` exercises SBOM generation for the
 actual modules and signature verification with a temporary test key.
@@ -169,7 +238,7 @@ actual modules and signature verification with a temporary test key.
 | # | What must be true | Proof | Exists |
 |---|---|---|---|
 | 14 | The long fault-injection run passes: 60 machine-hours, different seeds, no violation and no "unknown" | A run of `make ci-fault-linearizability` on `<rc>` for that time, and its record | the suite, not the long run or the record |
-| 15 | A cluster upgrades from rc.2 to `<rc>` on its own data, under load, with and without encryption | The `upgrade` job of `release.yml`; `make test-upgrade` on the tag | yes |
+| 15 | A cluster upgrades from rc.2 to `<rc>` on its own data, under load, with and without encryption | The `upgrade` job of `release-gates.yml`, which `release.yml` calls; `make test-upgrade` on the tag | yes |
 | 16 | It is no slower than rc.2 on the append, commit and apply paths | `make bench-compare BASELINE=v1.0.0-rc.2` on a quiet machine, with benchstat. A loss above 5% is explained or fixed | yes |
 | 17 | go-qrdb is green on it | In go-qrdb, on a branch that requires `<rc>`: `make build`, `make lint`, `make test`, `make integration-test`, `make integration-test-features` | in go-qrdb |
 | 18 | go-qrdb runs on it in staging for 7 days without a Raft fault, with one node replaced and one upgrade from its current release | go-qrdb's staging record; no shard failure, no lost write, no unexplained election | in go-qrdb |

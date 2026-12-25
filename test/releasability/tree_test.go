@@ -155,6 +155,8 @@ var agentFilesAndWorkflows = []string{
 	".github/workflows/batch.yml",
 	".github/workflows/ci.yml",
 	".github/workflows/release.yml",
+	".github/workflows/release-gates.yml",
+	".github/workflows/release-on-push.yml",
 }
 
 // TestThePublishedTreeIsTheTrackedTreeLessThePrivateWorkflow is the exclusion
