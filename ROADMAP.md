@@ -26,33 +26,33 @@ model or client of its own ([SPEC](docs/SPEC.md#boundaries)).
 
 ## Complete
 
-- **multi-group-host** — many Raft shards in one process, each with its own configuration — [0.1.0-alpha](../../releases/tag/v0.1.0-alpha) — done
-- **raft-consensus** — election, replication, PreVote, CheckQuorum, leadership transfer; step, commit and apply workers — [0.1.0-alpha](../../releases/tag/v0.1.0-alpha) — done
-- **lease-read** — linearizable reads without a heartbeat round while a lease is valid — [0.1.0-alpha](../../releases/tag/v0.1.0-alpha) — done
+- **multi-group-host** — many Raft shards in one process, each with its own configuration — [0.1.0-alpha](CHANGELOG.md) — done
+- **raft-consensus** — election, replication, PreVote, CheckQuorum, leadership transfer; step, commit and apply workers — [0.1.0-alpha](CHANGELOG.md) — done
+- **lease-read** — linearizable reads without a heartbeat round while a lease is valid — [0.1.0-alpha](CHANGELOG.md) — done
 - **read-index-readiness** — a ReadIndex read a new leader cannot serve yet returns `ErrReadIndexNotReady` instead of waiting — [0.22.0-alpha](../../releases/tag/v0.22.0-alpha), [0.23.0-alpha](../../releases/tag/v0.23.0-alpha) — done
 - **heartbeat-under-fsync** — a follower answers a Heartbeat during an in-flight WAL fsync when its hard state and log are unchanged — [0.24.0-alpha](../../releases/tag/v0.24.0-alpha) — done
-- **membership-changes** — replicas, observers and witnesses; identity-bound members since 0.3.0-alpha — [0.1.0-alpha](../../releases/tag/v0.1.0-alpha), [0.3.0-alpha](../../releases/tag/v0.3.0-alpha) — done
+- **membership-changes** — replicas, observers and witnesses; identity-bound members since 0.3.0-alpha — [0.1.0-alpha](CHANGELOG.md), [0.3.0-alpha](../../releases/tag/v0.3.0-alpha) — done
 - **campaign-config-current** — a replica never campaigns with a voting set older than the membership changes its log proves committed — [#1459](../../issues/1459) — done
-- **quic-transport** — QUIC-only transport with mutual TLS — [0.1.0-alpha](../../releases/tag/v0.1.0-alpha) — done
+- **quic-transport** — QUIC-only transport with mutual TLS — [0.1.0-alpha](CHANGELOG.md) — done
 - **0-rtt-policy** — 0-RTT off by default; early-data frames and snapshots refused on receive — [0.13.1-alpha](../../releases/tag/v0.13.1-alpha) — done
 - **peer-verification-hook** — a host-supplied hook proves and checks every transport peer over the TLS exporter before any Raft message is accepted — [#1712](../../issues/1712) — done
 - **fips-builds** — `-tags fips` at rest, and the QUIC transport inside the approved-only gate — [0.7.0-alpha](../../releases/tag/v0.7.0-alpha), [0.11.0-alpha](../../releases/tag/v0.11.0-alpha) — done
 - **pq-key-exchange** — the handshake offers a post-quantum hybrid group first, in both builds — [0.24.0-alpha](../../releases/tag/v0.24.0-alpha) — done
-- **wire-protocol** — fixed-layout binary wire format — [0.1.0-alpha](../../releases/tag/v0.1.0-alpha) — done
-- **log-storage** — 16-shard WAL, compaction, crash recovery — [0.1.0-alpha](../../releases/tag/v0.1.0-alpha) — done
-- **snapshots** — creation, streaming, import, export and re-encryption — [0.1.0-alpha](../../releases/tag/v0.1.0-alpha) — done
-- **state-machines** — three state machine interfaces, the RSM adapter, reference KV backends — [0.1.0-alpha](../../releases/tag/v0.1.0-alpha) — done
-- **client-sessions** — at-most-once proposal delivery — [0.1.0-alpha](../../releases/tag/v0.1.0-alpha) — done
+- **wire-protocol** — fixed-layout binary wire format — [0.1.0-alpha](CHANGELOG.md) — done
+- **log-storage** — 16-shard WAL, compaction, crash recovery — [0.1.0-alpha](CHANGELOG.md) — done
+- **snapshots** — creation, streaming, import, export and re-encryption — [0.1.0-alpha](CHANGELOG.md) — done
+- **state-machines** — three state machine interfaces, the RSM adapter, reference KV backends — [0.1.0-alpha](CHANGELOG.md) — done
+- **client-sessions** — at-most-once proposal delivery — [0.1.0-alpha](CHANGELOG.md) — done
 - **write-batching** — `pkg/batch` and `pkg/writemode` — [CHANGELOG](CHANGELOG.md) — done
 - **execute-on-leader** — `Host.ExecuteOnLeader` — [0.21.0-rc.1](../../releases/tag/v0.21.0-rc.1) — done
-- **seal-barrier** — at-rest encryption, epoch rotation, sealed shards refuse with `ErrBarrierSealed` — [0.1.0-alpha](../../releases/tag/v0.1.0-alpha), [0.21.0-rc.2](../../releases/tag/v0.21.0-rc.2) — done
+- **seal-barrier** — at-rest encryption, epoch rotation, sealed shards refuse with `ErrBarrierSealed` — [0.1.0-alpha](CHANGELOG.md), [0.21.0-rc.2](../../releases/tag/v0.21.0-rc.2) — done
 - **shard-pause** — `Host.PauseShard` and `Host.ResumeShard`, so an embedder can seal a loaded shard at runtime — [0.22.0-alpha](../../releases/tag/v0.22.0-alpha) — done
 - **shamir-primitive** — the GF(2^8) split/combine primitive; share values in protected memory — [0.4.0-alpha](../../releases/tag/v0.4.0-alpha), [0.7.0-alpha](../../releases/tag/v0.7.0-alpha) — done
 - **memory-enclave** — key material in go-enclave locked memory — [0.11.0-alpha](../../releases/tag/v0.11.0-alpha) — done
-- **observability** — metrics, logging and event notifications — [0.1.0-alpha](../../releases/tag/v0.1.0-alpha) — done
+- **observability** — metrics, logging and event notifications — [0.1.0-alpha](CHANGELOG.md) — done
 - **compatibility** — the format-version policy, version discriminators and upgrade notes — [CHANGELOG](CHANGELOG.md) — done
-- **contrib-dragonboat** — the Dragonboat compatibility layer, in its own module — [0.2.0-alpha](../../releases/tag/v0.2.0-alpha) — done
-- **testing** — the suites, fault injectors, fuzzing, linearizability checks and coverage gates — [0.1.0-alpha](../../releases/tag/v0.1.0-alpha) — done
+- **contrib-dragonboat** — the Dragonboat compatibility layer, in its own module — [0.2.0-alpha](CHANGELOG.md) — done
+- **testing** — the suites, fault injectors, fuzzing, linearizability checks and coverage gates — [0.1.0-alpha](CHANGELOG.md) — done
 - **clusterproof-harness** — three replicas as separate processes, killed at random under load, lose no acknowledged write — [#1301](../../issues/1301) — done
 - **clusterproof-ci** — CI runs that harness on `main` and on the pull requests that touch what it covers — [#1302](../../issues/1302) — done
 - **durable-by-default** — with the defaults a write is acknowledged only after a quorum has fsynced it — [#1303](../../issues/1303) — done
@@ -77,7 +77,7 @@ Also open, outside that milestone:
 
 ## Next
 
-- **member-connection-close** — a host closes one member's live connections without removing it; early data and session resumption are not available between members — [#1734](../../issues/1734) — planned
+- **member-connection-close** — a host closes one member's live connections without removing it; early data and session resumption are not available between members — [#1734](../../issues/1734) — open
 
 Work on a planned row starts only after its plan is on `main` and accepted.
 
