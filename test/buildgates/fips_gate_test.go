@@ -74,9 +74,6 @@ var (
 // certifiedModule is the Makefile's reference to the one certified version.
 const certifiedModule = "$(FIPS_MODULE)"
 
-// readRepoFile reads a repository file, failing rather than skipping if it has
-// moved: a gate test that silently passes when its subject is gone is worse
-// than no test.
 // init gives the go commands this package's tests start GOFIPS140=latest when
 // the package runs under a frozen module version. GOFIPS140 is a build setting:
 // this binary is already linked with the frozen module, and GODEBUG is left as
@@ -92,6 +89,9 @@ func init() {
 	}
 }
 
+// readRepoFile reads a repository file, failing rather than skipping if it has
+// moved: a gate test that silently passes when its subject is gone is worse
+// than no test.
 func readRepoFile(t *testing.T, path string) string {
 	t.Helper()
 	raw, err := os.ReadFile(path)
