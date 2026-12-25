@@ -18,8 +18,13 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/jeremyhahn/go-quicraft/pkg/config"
+	"github.com/jeremyhahn/go-quicraft/pkg/internal/raft"
+	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 )
 
 // pauseOnlyCalls are the entry points a pause refuses beyond the client work
@@ -78,6 +83,162 @@ func shardPaused(t *testing.T, h *Host, shardID uint64) bool {
 		t.Fatalf("ShardInfo(%d): %v", shardID, err)
 	}
 	return info.Paused
+}
+
+// A pause is not persisted: a replica paused when its host closed starts
+// unpaused on the same directories and commits.
+func TestPauseShard_NotPersistedAcrossRestart(t *testing.T) {
+	cfg := testHostConfig(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	start := func() *Host {
+		h, err := NewHost(cfg, WithoutTransport(), WithoutEncryption())
+		if err != nil {
+			t.Fatalf("NewHost: %v", err)
+		}
+		t.Cleanup(func() { h.Close() })
+		if err := h.StartShard(map[uint64]string{1: cfg.RaftAddress}, false, testCreateFunc, testShardConfig(1, 1)); err != nil {
+			t.Fatalf("StartShard: %v", err)
+		}
+		waitForLeader(t, h, 1)
+		return h
+	}
+
+	h := start()
+	if _, err := h.SyncPropose(ctx, 1, []byte("before")); err != nil {
+		t.Fatalf("SyncPropose before the pause: %v", err)
+	}
+	if err := h.PauseShard(ctx, 1); err != nil {
+		t.Fatalf("PauseShard: %v", err)
+	}
+	if !shardPaused(t, h, 1) {
+		t.Fatal("ShardInfo does not report the shard paused before the restart")
+	}
+	if err := h.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	h = start()
+	if shardPaused(t, h, 1) {
+		t.Error("ShardInfo reports the restarted replica paused")
+	}
+	if _, err := h.SyncPropose(ctx, 1, []byte("after")); err != nil {
+		t.Errorf("SyncPropose after the restart: %v", err)
+	}
+}
+
+// The transfer target of a pausing leader is the reachable voter with the
+// highest replicated index, 0 when there is none.
+func TestPauseTransferTarget_PicksHighestMatch(t *testing.T) {
+	const self = 1
+	voter := func(id, match uint64, active bool) raft.RemoteProgress {
+		return raft.RemoteProgress{ReplicaID: id, Role: raft.RoleVoter, Match: match, Active: active}
+	}
+	for _, tc := range []struct {
+		name     string
+		progress []raft.RemoteProgress
+		want     uint64
+	}{
+		{"highest last", []raft.RemoteProgress{voter(self, 90, true), voter(2, 10, true), voter(3, 20, true)}, 3},
+		{"highest first", []raft.RemoteProgress{voter(2, 20, true), voter(3, 10, true), voter(self, 90, true)}, 2},
+		{"highest unreachable", []raft.RemoteProgress{voter(2, 10, true), voter(3, 20, false), voter(4, 15, true)}, 4},
+		{"highest is no voter", []raft.RemoteProgress{
+			{ReplicaID: 2, Role: raft.RoleObserver, Match: 30, Active: true},
+			{ReplicaID: 3, Role: raft.RoleWitness, Match: 30, Active: true},
+			voter(4, 0, true),
+		}, 4},
+		{"all unreachable", []raft.RemoteProgress{voter(self, 90, true), voter(2, 10, false), voter(3, 20, false)}, 0},
+		{"no progress", nil, 0},
+	} {
+		if got := pauseTransferTarget(tc.progress, self); got != tc.want {
+			t.Errorf("%s: pauseTransferTarget = %d, want %d", tc.name, got, tc.want)
+		}
+	}
+}
+
+// heartbeatTap counts the heartbeats a host receives from each replica of a
+// three-replica shard and discards the answers followers send a leader, so no
+// leader ever sees a voter as reachable.
+type heartbeatTap struct {
+	engineDeliverer
+	// beats[id] counts heartbeats sent by replica id, over all hosts.
+	beats *[4]atomic.Uint64
+}
+
+func (d *heartbeatTap) DeliverMessage(shardID uint64, msg proto.Message) bool {
+	switch msg.Type {
+	case proto.Heartbeat:
+		d.beats[msg.From].Add(1)
+	case proto.HeartbeatResp, proto.ReplicateResp:
+		return true
+	}
+	return d.engineDeliverer.DeliverMessage(shardID, msg)
+}
+
+// A paused leader with no reachable voter to hand to keeps the leadership and
+// stops heartbeating.
+func TestPauseShard_LeaderWithNoVoterSendsNoHeartbeat(t *testing.T) {
+	var beats [4]atomic.Uint64
+	c := newFilteredCluster(t, func(_ int, eng engineDeliverer) engineDeliverer {
+		return &heartbeatTap{engineDeliverer: eng, beats: &beats}
+	}, func(cfg *config.Config) {
+		steadyElections(cfg)
+		// A leader no voter answers would otherwise step down by itself.
+		cfg.CheckQuorum = config.BoolPtr(false)
+	})
+	leaderID, term := c.agreedLeader(transferWait)
+	h := c.hosts[leaderID-1]
+	engNode := h.engine.GetNode(transferShard)
+
+	// The leader heartbeats before the pause, and has no transfer target.
+	first := beats[leaderID].Load()
+	if !waitUntil(transferWait, func() bool {
+		return beats[leaderID].Load() >= first+4 && len(engNode.ReplicaProgress()) != 0
+	}) {
+		t.Fatalf("leader %d sent %d heartbeats before the pause and published progress %+v, want at least 4 and a view",
+			leaderID, beats[leaderID].Load()-first, engNode.ReplicaProgress())
+	}
+	if target := pauseTransferTarget(engNode.ReplicaProgress(), leaderID); target != 0 {
+		t.Fatalf("replica %d is a transfer target, want no reachable voter", target)
+	}
+
+	var before [4]uint64
+	for id := range before {
+		before[id] = beats[id].Load()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), transferWait)
+	defer cancel()
+	if err := h.PauseShard(ctx, transferShard); err != nil {
+		t.Fatalf("PauseShard: %v", err)
+	}
+	if id, tm := engNode.LeaderAndTerm(); id != leaderID || tm != term {
+		t.Fatalf("paused replica reports leader %d at term %d, want itself (%d) at term %d", id, tm, leaderID, term)
+	}
+
+	// Heartbeats already on the wire may still arrive, so the silence is
+	// measured from the last one received.
+	last, since := beats[leaderID].Load(), time.Now()
+	quiet := 2 * steadyElectionTimeout
+	if !waitUntil(transferWait, func() bool {
+		if n := beats[leaderID].Load(); n != last {
+			last, since = n, time.Now()
+		}
+		return time.Since(since) >= quiet
+	}) {
+		t.Fatalf("paused leader %d was never silent for %v: %d heartbeats received so far", leaderID, quiet, last)
+	}
+	// The same tap sees the heartbeats of the leader the others elect, more
+	// than any of them sent before the pause.
+	if !waitUntil(transferWait, func() bool {
+		for id := uint64(1); id <= 3; id++ {
+			if id != leaderID && beats[id].Load() > before[id] {
+				return true
+			}
+		}
+		return false
+	}) {
+		t.Fatal("no heartbeat of a new leader was received after the pause")
+	}
 }
 
 // Every public entry point refuses a paused shard with ErrShardPaused, which

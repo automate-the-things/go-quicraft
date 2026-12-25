@@ -189,6 +189,30 @@ func TestTransportConfig_SetDefaults(t *testing.T) {
 	})
 }
 
+// TestTransportConfig_Enable0RTTDefaultOff: 0-RTT is an operator's explicit
+// choice. Neither the zero value nor the defaulted config turns it on, and
+// SetDefaults keeps an explicit true.
+func TestTransportConfig_Enable0RTTDefaultOff(t *testing.T) {
+	var cfg TransportConfig
+	if cfg.Enable0RTT {
+		t.Fatal("the zero TransportConfig has Enable0RTT on, want off")
+	}
+	cfg.SetDefaults()
+	if cfg.Enable0RTT {
+		t.Fatal("SetDefaults turned Enable0RTT on, want it left off")
+	}
+	// SetDefaults ran on this value: without it the check above proves nothing.
+	if cfg.StreamPoolSize == 0 {
+		t.Fatal("SetDefaults left StreamPoolSize at zero, so no default was applied")
+	}
+
+	on := TransportConfig{Enable0RTT: true}
+	on.SetDefaults()
+	if !on.Enable0RTT {
+		t.Fatal("SetDefaults cleared an explicit Enable0RTT")
+	}
+}
+
 func TestTransportConfig_Validate_MaxStreamsPerConnection(t *testing.T) {
 	tc := validTransportConfig()
 	tc.MaxStreamsPerConnection = 0
