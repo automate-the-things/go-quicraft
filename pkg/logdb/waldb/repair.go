@@ -213,7 +213,7 @@ func Repair(dir string, target RepairTarget, opts ...Option) (RepairResult, erro
 	// is left ahead of the log first: the next Open holds every replica of the
 	// shard (see acked.go). A crash before the cut leaves the corruption, and
 	// a re-run of the repair does the same again.
-	if err := markRepairedShard(o.fs, dir, target.ShardIndex, target.SegmentID, cleanEnd); err != nil {
+	if err := markRepairedShard(o, dir, target.ShardIndex, target.SegmentID, cleanEnd); err != nil {
 		return RepairResult{}, err
 	}
 	// A failure from here on is reported with the segments already gone, so

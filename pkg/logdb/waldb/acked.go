@@ -602,16 +602,18 @@ func (s *walShard) holdEveryReplica(cause uint64, retired func(nodeKey) bool) er
 
 // markRepairedShard is Repair's part: it leaves the repaired shard's mark
 // ahead of the log it is about to cut, flagged as a repair, and flushed. A
-// directory without ACKMARKS first gets a mark in every shard directory with
-// segments, so publishing ACKMARKS cannot make a shard look as if it lost its
-// mark.
-func markRepairedShard(fsys FS, dir string, shardIdx int, segID uint64, cleanEnd int64) error {
+// directory without ACKMARKS first gets a mark at the readable end of every
+// shard directory with segments: once ACKMARKS is published the next open
+// trusts the marks, so a missing one would look lost and an empty one would
+// hide a loss.
+func markRepairedShard(o dbOptions, dir string, shardIdx int, segID uint64, cleanEnd int64) error {
+	fsys := o.fs
 	if _, err := fsys.Stat(filepath.Join(dir, ackMarksFilename)); err != nil {
 		if !errors.Is(err, fs.ErrNotExist) {
 			return err
 		}
 		for i := 0; i < DefaultShardCount; i++ {
-			if err := ensureUpgradeMark(fsys, filepath.Join(dir, shardDirName(i))); err != nil {
+			if err := ensureUpgradeMark(repairShard(o, filepath.Join(dir, shardDirName(i)), i)); err != nil {
 				return err
 			}
 		}
@@ -639,36 +641,77 @@ func markRepairedShard(fsys FS, dir string, shardIdx int, segID uint64, cleanEnd
 	return nil
 }
 
-// ensureUpgradeMark writes an empty mark, which checks nothing until the
-// shard next acknowledges a write, for a shard directory that has segments
-// and no readable mark.
-func ensureUpgradeMark(fsys FS, shardDir string) error {
-	entries, err := fsys.ReadDir(shardDir)
+// ensureUpgradeMark writes a mark at the readable end of the log, the one an
+// upgrading Open would write (recoveredEnd), for a shard directory that has
+// segments and no readable mark.
+func ensureUpgradeMark(s *walShard) error {
+	entries, err := s.fs.ReadDir(s.dir)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil
 		}
 		return err
 	}
-	hasSegments := false
+	var segIDs []uint64
 	for _, e := range entries {
-		if _, ok := parseSegmentFilename(e.Name()); ok {
-			hasSegments = true
-			break
+		if id, ok := parseSegmentFilename(e.Name()); ok {
+			segIDs = append(segIDs, id)
 		}
 	}
-	if !hasSegments {
+	if len(segIDs) == 0 {
 		return nil
 	}
-	af, err := readAckedFile(fsys, shardDir)
+	af, err := readAckedFile(s.fs, s.dir)
 	if err != nil || af.valid {
 		return err
 	}
-	f, _, err := createAckedFile(fsys, shardDir, ackedMark{}, false)
-	if err != nil {
-		return &AckedMarkError{Dir: shardDir, Err: err}
+	sort.Slice(segIDs, func(i, j int) bool { return segIDs[i] > segIDs[j] })
+	var m ackedMark
+	for _, id := range segIDs {
+		end, err := s.readableEnd(id)
+		if err != nil {
+			return err
+		}
+		if end > 0 {
+			m = ackedMark{seg: id, off: uint32(min(end, math.MaxUint32))}
+			break
+		}
 	}
-	return f.Close()
+	if m.off > 0 {
+		// A killed process may have left the last sync mark in the page
+		// cache. The mark must not outlive the bytes it counts.
+		if err := s.syncSegmentFile(m.seg); err != nil {
+			return err
+		}
+	}
+	f, _, err := createAckedFile(s.fs, s.dir, m, false)
+	if err != nil {
+		return &AckedMarkError{Dir: s.dir, Err: err}
+	}
+	if err := f.Close(); err != nil {
+		return &AckedMarkError{Dir: s.dir, Err: err}
+	}
+	return nil
+}
+
+// readableEnd reads a segment and returns the end of its clean prefix.
+func (s *walShard) readableEnd(segID uint64) (int64, error) {
+	f, err := s.fs.Open(filepath.Join(s.dir, segmentFilename(segID)))
+	if err != nil {
+		return 0, &RecoveryError{SegmentID: segID, Err: err}
+	}
+	seg := &segment{
+		f:         f,
+		id:        segID,
+		dir:       s.dir,
+		blockSize: s.opts.blockSize,
+		blockBuf:  make([]byte, s.opts.blockSize),
+	}
+	_, _, err = seg.ReadAll()
+	if err = errors.Join(err, f.Close()); err != nil {
+		return 0, &RecoveryError{SegmentID: segID, Err: err}
+	}
+	return seg.dataEnd, nil
 }
 
 // AckedMarkError reports a failure to read or write a WAL shard's

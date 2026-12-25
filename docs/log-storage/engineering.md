@@ -320,8 +320,9 @@ acknowledged. Flag 1 says `Repair` set it (`acked.go`).
   at the end recovery found, and `ACKMARKS` is published last, like
   `WALFORMAT`. A new shard directory gets its flushed mark before its first
   segment.
-- **`Repair`** writes any missing marks (and `ACKMARKS`) first, then leaves the
-  mark of the shard it cuts ahead of the cut, flagged, and flushed. The next
+- **`Repair`** writes any missing marks first, each at the readable end of its
+  shard's log and after a flush of the segment it names, then `ACKMARKS`. Then
+  it leaves the mark of the shard it cuts ahead of the cut, flagged, and flushed. The next
   `Open` holds every replica of that shard with `LogHoldCauseRepair`.
 - **Without flushes** (`WithNoSync`) the mark still never leads what was
   written, but the holds are no more durable than any other record.
