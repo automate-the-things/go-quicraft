@@ -599,8 +599,9 @@ type raft struct {
 	// election timeout.
 	rateLimitTick int
 	// rateLimitReportedFull is true when the last report this follower
-	// sent while quiesced named more bytes than its limit, so it owes the
-	// leader one more report once it is below (tickQuiescedRateLimit).
+	// sent, quiesced or not, named more bytes than its limit, so a quiesced
+	// follower owes the leader one more report once it is below
+	// (tickQuiescedRateLimit). sendRateLimitMessage sets it.
 	rateLimitReportedFull bool
 
 	// PRNG for election jitter, seeded from crypto/rand.
@@ -4709,20 +4710,22 @@ func (r *raft) tickQuiescedRateLimit() {
 	if r.rateLimitTick >= r.electionTimeout {
 		r.rateLimitTick = 0
 		r.sendRateLimitMessage()
-		r.rateLimitReportedFull = full
 	}
 }
 
 // sendRateLimitMessage sends the local in-memory log size to the leader
-// via a RateLimit message. The Hint field carries the size.
+// via a RateLimit message. The Hint field carries the size, and
+// rateLimitReportedFull records whether that same size is over the limit.
 func (r *raft) sendRateLimitMessage() {
 	if r.leaderID == noLeader {
 		return
 	}
+	held := r.rl.HeldBytes()
+	r.rateLimitReportedFull = held > r.rl.MaxSize()
 	r.send(proto.Message{
 		Type: proto.RateLimit,
 		To:   r.leaderID,
-		Hint: r.rl.HeldBytes(),
+		Hint: held,
 	})
 }
 
