@@ -28,9 +28,9 @@ type lruEntry struct {
 
 // lruCache is a concurrency-safe LRU cache using a map and doubly-linked list.
 // The head is the most recently used entry and the tail is the least recently
-// used. The RWMutex allows concurrent reads (Get) while serializing writes
-// (Put/Delete/Clear). Atomic hit/miss counters avoid lock contention on the
-// read path for metrics.
+// used. Get takes the full lock, because a hit promotes the entry to the head;
+// only Len takes the read lock. The hit and miss counters are atomic: they are
+// updated outside the lock, and Stats takes no lock.
 type lruCache struct {
 	maxEntries int
 	mu         sync.RWMutex

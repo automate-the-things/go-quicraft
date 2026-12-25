@@ -2,7 +2,7 @@
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg/internal/transport`,
 > `pkg/internal/transport/revocation`, `pkg/internal/registry`,
-> `pkg/internal/netaddr` · Last verified: 2026-10-13
+> `pkg/internal/netaddr` · Last verified: 2026-12-23
 > Conflicts with this document are defects. Fix them here first.
 
 These packages are internal: they are not importable from outside the
@@ -31,7 +31,9 @@ authenticated. The properties that made QUIC the right substrate:
   independently, so a healthy pair normally holds two connections, one in each
   direction.)
 - **Session resumption.** The client config keeps a 256-entry LRU session cache,
-  so a reconnect costs one round trip instead of two.
+  so a reconnect can resume the TLS session and skip the certificate exchange
+  and its signatures. It does not save a round trip: a full QUIC handshake
+  already takes one, and this node never sends 0-RTT data.
 
 0-RTT exists as a config knob (`Enable0RTT`) but buys this library nothing and
 is off by default. 0-RTT data is replayable (RFC 9001 §8), the dial path uses
@@ -40,10 +42,10 @@ receive path refuses any message frame or snapshot that arrived over 0-RTT.
 Turning it on only opens a replay surface for non-quicraft clients.
 
 The transport is implemented in `pkg/internal/transport/` as a concrete
-`QUICTransport` type. There is no `Transport` interface: the engine holds
-`*QUICTransport` directly, because there is one implementation and the send path
-is hot. The underlying QUIC library is
-[quic-go](https://github.com/quic-go/quic-go) v0.65.0 (see `go.mod`).
+`QUICTransport` type. There is no `Transport` interface: the `Host` holds
+`*QUICTransport` directly and gives the engine an internal `transportSender`
+that wraps it and satisfies the engine's `MessageSender`. The underlying QUIC library is
+[quic-go](https://github.com/quic-go/quic-go) v0.67.0 (see `go.mod`).
 v0.60.0 is a hard floor, not merely the current requirement: below it, packet
 protection is built with the general `cipher.NewGCM` and a process panics under
 `GODEBUG=fips140=only`. See
@@ -61,6 +63,8 @@ Source files:
 | `flags.go`            | `FlagSnapshot` and `FlagPeerProof`, the frame flags defined outside `frame.go` |
 | `peerproof.go`        | Peer verification: the two TLS exporter values of a connection, the peer-proof frame and its reader |
 | `tls.go`              | mTLS config builder (`buildMTLSTLS`), CA bundle parsing, revocation callback |
+| `tls_reload.go`       | In-place swap of the certificate, key and CA pool            |
+| `tls_curves_fips.go` / `tls_curves_nofips.go` | The key-exchange groups of a `-tags fips` build and of a standard build |
 | `revocation/`         | CRL/OCSP checker with hot reload and negative caching       |
 | `config.go`           | Internal `Config`, defaults, validation, metric label sets  |
 | `handler.go`          | `MessageHandler` and `PeerAuth`                             |
@@ -68,6 +72,8 @@ Source files:
 | `snapshot_recv.go`    | Snapshot receiver: concurrency, memory, rate and liveness bounds |
 | `shutdown_tracker.go` | Lock-free in-flight counter that can reject new work atomically |
 | `errors.go`           | Typed transport errors and QUIC application error codes     |
+| `events.go`           | Runs event callbacks isolated from the transport's own goroutines |
+| `sockopt_unix.go` / `sockopt_windows.go` | Listener socket buffer sizes per platform |
 | `netfault_on.go` / `netfault_off.go` | Build-tagged (`quicraft_netfault`) partition injector; compiled away in normal builds |
 
 ## Connection management
@@ -105,8 +111,8 @@ shared result. The dial deadline is `Config.DialTimeout` (default
 getConnection(target, want)
     |-- RLock: check conns[target]
     |   |-- alive? return
-    |   |-- dead? removeConnection + evictStreamsForTarget
-    |-- dialGroup.Do(target+want, dialAndPool)   // runs no user code
+    |   |-- dead? removeConnection + evictStreamsOwnedBy
+    |-- dialGroup.Do(target+want, dialAndPool)   // runs no listener or log handler
     |   |-- turn = dialReports.take(target+want)  // place in report order
     |   |-- net.ResolveUDPAddr
     |   |-- net.SplitHostPort(target) -> host   (empty host => ErrEmptyDialHost)
@@ -114,6 +120,7 @@ getConnection(target, want)
     |   |-- clientTLS.ServerName = host
     |   |-- quicTr.Dial(ctx, addr, clientTLS, quicCfg)
     |   |-- peer identity == want, or close    // exact pin (see Identity pinning)
+    |   |-- PeerVerifier exchange, if one is set, or close   // calls the verifier
     |   |-- Lock: re-check cache, then conns[target] = conn
     |   |             connEpoch[target] = dialEpoch
     |   |-- go preOpenHeartbeatStream(target, conn)
@@ -151,7 +158,10 @@ already requires them to return quickly.
 
 **Server name and the empty-host rule.** `dialAndPool` extracts the host with
 `net.SplitHostPort(target)` and sets `clientTLS.ServerName = host`, which is what
-makes the peer's SANs load bearing. A malformed target returns a `DialError`.
+makes the peer's SANs load bearing. A target that does not resolve, a malformed
+one included, returns the resolver's own error, not a `DialError`. These
+failures, and an empty host, happen before the dial, so they deliver no
+`OnConnectionFailed` event.
 An *empty* host is refused with `ErrEmptyDialHost` rather than defaulted:
 verifying a peer certificate against an implicit `"localhost"` would mask a
 misconfigured address and silently fail SAN matching against real
@@ -206,7 +216,8 @@ pre-opened streams diverging from the pool's bookkeeping.
 `connectionCleanupInterval` (30 s) and performs four sweeps:
 
 - `cleanStaleConnections` drops pooled outbounds whose `Context()` is done,
-  evicts their streams, and fires `OnConnectionFailed`, all outside `connMu`,
+  evicts the streams of each dead connection (`evictStreamsOwnedBy`, so a
+  stream already pooled on a replacement for the same address stays), and fires `OnConnectionFailed`, all outside `connMu`,
   because that lock is on every shard's send path and the listener callback is
   user code of unbounded duration. Every dead target's streams are evicted
   before any user code runs; then the diagnostics (contained) and the
@@ -234,7 +245,44 @@ A committed membership removal reaches both halves: `CloseTarget` tears down the
 outbound and `closeInboundFromPeer` closes every inbound whose verified leaf
 covers the removed address. Matching there is by **certificate**, not by remote
 address: a connection's remote address carries the peer's ephemeral source port,
-which never equals the Raft address a membership change names.
+which never equals the Raft address a membership change names. A removed peer on
+this node's own host, or at a loopback address, is skipped on the inbound side,
+because a certificate cannot tell the two apart. While any snapshot transfer is
+in flight, to or from any peer, `CloseTarget` closes nothing and returns false.
+
+`CloseMember(identity)` closes the connections of a member that **stays** a
+member, matched by the node identity each connection presented (`connPeer` for
+pooled outbounds, `peerNodeIdentity` for the rest), so two members on one host or
+on loopback are told apart exactly. Under `connMu` it takes every matching entry
+out of `conns` (with `connPeer` and `connEpoch`), `draining` (taking over the close
+obligation, so `closeAfterDrain` does not close it again) and `pending`; outside
+the lock it collects the matching `inboundConns`, closes everything once with
+`QUICErrMemberClosed` and the redacted reason, and evicts the pooled streams of
+the closed outbounds. It differs from `CloseTarget` on purpose: it is not
+deferred by a snapshot in flight (only a transfer on a closed connection is cut),
+it does not skip a peer that shares this node's host name, and it keeps the
+member's send queue, peer incarnation and remembered dial refusals.
+
+`pending` (connection to presented identity, guarded by `connMu`) makes a dial
+visible to that sweep from the moment its handshake and identity pin pass,
+before `verifyPeerOutbound` starts. `dialAndPool` pools the connection only if it
+is still pending, in the critical section that removes the entry; every other
+exit removes it. A dial whose connection the sweep took fails with a plain dial
+error (`errMemberClosed`), not a remembered refusal, so the next send dials at
+once. Inbound connections are already visible before their proof exchange:
+`publishInboundConn` runs before `verifyInboundPeer`, and an inbound exchange the
+call ends is not counted or reported as a refusal: `refuseInboundPeer` skips the
+report when the connection was already closed locally with `QUICErrMemberClosed`.
+A connection not yet registered when the sweep runs (a dial before its identity
+pin passes, an inbound before `publishInboundConn`) is not closed. With a peer
+verifier configured, such a connection's `Verify` starts after the sweep, so a
+caller that means to refuse the member changes what its hook answers first, then
+calls. `CloseMember` returns the number of connections it closed that were still
+open when it collected them, so a second call right after the first returns 0
+even while a closed connection is still being torn down. Calls that overlap count
+each connection once between them: a map entry taken under `connMu` belongs to one
+call, and an inbound entry, which stays until its owner removes it, is claimed in
+its `inboundConnState` by the call that counts it.
 
 ### Connection close codes
 
@@ -245,16 +293,18 @@ the code stays distinct per verdict because that is the protocol contract.
 
 | Code | Name | Meaning |
 |------|------|---------|
-| `0x1` | `QUICErrShutdown` | Graceful transport shutdown, or an outbound evicted as predating the peer's current incarnation |
+| `0x0` | (no name) | An outbound this node evicted after a failed write, or closed because its peer was removed from membership |
+| `0x1` | `QUICErrShutdown` | Graceful transport shutdown, an outbound evicted as predating the peer's current incarnation, or a connection that ended during the peer-verification exchange, which is not a refusal |
 | `0x2` | `QUICErrConnLimitReached` | `MaxIncomingConnections` exhausted |
 | `0x3` | `QUICErrIPLimitReached` | `MaxConnectionsPerIP` exhausted |
 | `0x4` | `QUICErrDuplicateDial` | This dial lost a race; the cached connection is being reused |
 | `0x5` | `QUICErrPromiscuousCert` | The peer's leaf also covers this node's own host |
 | `0x6` | `QUICErrRevoked` | The peer's certificate is no longer admissible |
 | `0x7` | `QUICErrInboundIdle` | Reclaimed after `inboundIdleRetention` with no frames |
-| `0x8` | `QUICErrPeerRemoved` | A committed membership change removed this peer |
+| `0x8` | `QUICErrPeerRemoved` | A committed membership change removed this peer; sent on its inbound connections only |
 | `0x9` | `QUICErrDialIdentity` | The peer did not present the identity bound to the destination: a fresh dial that failed the pin, or a pooled connection whose peer is no longer bound at the address (`replaceUnboundPeer`) |
 | `0xA` | `QUICErrPeerProof` | The peer-verification exchange refused the peer: no proof, a proof the hook refused, a late frame, or a connection that used 0-RTT (see [Peer verification](#peer-verification)) |
+| `0xB` | `QUICErrMemberClosed` | `CloseMember` closed this member's connections; it stays a member and its next connection runs the handshake and peer proof again. The end that closes does not count a proof exchange it cut as a refusal; nor does a remote dialer whose exchange it ends: that is a lost connection (`errPeerProofConnLost`), a failed dial that is not remembered, so its next send dials at once. The dialer still records a refusal, and waits its 1 s `dialRefusalCooldown`, if its own hook refused or failed, or if its stream reported the close and the connection's context did not follow within `peerProofLostGrace` (100 ms). Only `0xA` is a refusal by the peer |
 
 Stream-level codes: `QUICStreamErrReceiverGone` (`0x1`) means this receiver has
 abandoned the stream, `QUICStreamErrShutdown` (`0x2`) cancels a snapshot write
@@ -293,7 +343,15 @@ unknown flag.
   arrive in time, or a connection that used 0-RTT is refused.
 - **Bounds.** Every `Prove` and `Verify` call runs under the exchange's
   context; a hook that does not return is left on its own goroutine and the
-  peer is refused (`PeerVerificationTimedOut`).
+  peer is refused (`PeerVerificationTimedOut`). One transport has at most 256
+  hook calls outstanding (`maxPeerHookCalls`): a call holds its slot until the
+  hook returns, so hooks that never return pin at most 256 goroutines, and a
+  call that gets no slot before the deadline is refused without reaching the
+  hook; a slot taken after the exchange has ended is given back and the hook is
+  not called. A hook that succeeds after the deadline refuses the peer too: the
+  exchange checks its context after each hook and before it passes, comparing
+  the deadline with the clock as well as reading `ctx.Err`, since a deadline
+  can pass before its timer cancels the context.
 - **Refusals.** The connection is closed with `QUICErrPeerProof` (`0xA`) and
   the redacted reason phrase. Locally the refusal is a `*PeerVerificationError`
   (`ErrPeerVerification`): the remote address, inbound or outbound, the reason
@@ -302,7 +360,24 @@ unknown flag.
   handed to `Config.OnPeerRefused(remote, err)` and delivered to
   `EventListener.OnPeerVerificationFailed`: an inbound refusal from the
   accept side, a refused dial with its connection report, before
-  `OnConnectionFailed`.
+  `OnConnectionFailed`. The collector and `OnPeerRefused` run isolated
+  (`deliverEvent`), so one that panics or calls `runtime.Goexit` skips
+  neither the connection events nor the refusal's cooldown.
+- **Lost connections.** When the connection itself ends during the exchange
+  (the peer closed it, the network was lost, or this host is stopping), the
+  connection is not admitted, but no peer is refused: nothing is counted in
+  `PeerRefusals`, logged as a protocol violation, handed to `OnPeerRefused` or
+  delivered to `OnPeerVerificationFailed`. The exchange fails with
+  `errPeerProofConnLost` (`peerProofConnLost`), decided by the cause of
+  `conn.Context()`, never by an error's text, and only for a step that was
+  waiting for the peer's proof or ran out of time; a proof that arrived and
+  failed, a malformed frame and this side's own hook failing stay refusals.
+  A close by the peer with `QUICErrPeerProof` is the peer refusing this host
+  and is reported as `PeerVerificationRefusedByPeer`. A refused dial of this
+  kind is an ordinary failed dial (`OnConnectionFailed`), not remembered for
+  the cooldown, and this side closes with `QUICErrShutdown`, so the peer does
+  not read it as a refusal either. A peer that stays connected and sends no
+  proof, and a timeout with the connection still open, are refusals.
 - **Mixed pairs.** A node with a hook and a node without refuse each other in
   both directions, so a running cluster cannot be converted by rolling restart
   without the two groups parting.
@@ -378,9 +453,19 @@ failure path would then tear down the healthy connection.
 | Owner is the cached conn and dead | Evict the connection and all its streams; redial |
 | Owner is some other conn, or none is cached | Evict just that stream; the slow path opens a fresh one on the current connection |
 
-**Failed write handling.** A `SetWriteDeadline` or `Write` failure evicts the
-whole connection and all its streams (`removeAndCloseConnection` +
-`evictStreamsForTarget`), so the next send dials fresh. The one exception is a
+**Failed write handling.** A `SetWriteDeadline` or `Write` failure tears down
+the connection the failed stream was on, and only that one
+(`dropFailedStreamConn`). The stream's owner is read from its shard; the shard
+lock is released before `connMu` is taken, and every close runs with neither
+held:
+
+| Failed stream | Action |
+| --- | --- |
+| Still pooled, owner known | Unpool the owner by compare-and-delete, close it, evict only its streams (`evictStreamsOwnedBy`); the next send dials fresh |
+| No longer pooled | Nothing: the path that dropped it already dealt with its connection, and a connection that replaced it for the same address is healthy and stays pooled with its streams |
+| Pooled, owner unknown (test-injected streams only) | Close the address's pooled connection and evict all its streams |
+
+The teardown runs before the drop metric and the diagnostic. The one exception is a
 stream reset carrying `QUICStreamErrFrameRejected`: the peer's decoder refused
 the frame, which proves the connection is alive, so only the batch is dropped
 and only that stream is replaced (`evictStream`). Treating it as a dead
@@ -472,14 +557,16 @@ sendQueueWorker
     |   (heartbeats drained before data; up to 16 hb / 256 data per batch)
     |-- sendToTarget: heartbeat-only batch -> sendHeartbeatBatch (fast path)
     |                 otherwise            -> sendBatch
+    |-- clear the batch once written, so sent entries are not kept reachable
     v
 sendBatch(target, msgs)
     |-- loop: sendableGroup(headerSize, msgs) -> how many fit ONE frame
     |   |-- msgs[0] unframeable? drop it ("unsendable"), continue
     |   |-- sendFrame(target, msgs[:n], payloadSize)
+    |   |-- heartbeats waiting in hbCh? write up to 16 now, before the next frame
     v
 sendFrame
-    |-- build MessageBatch{BinVer, DeploymentID, SourceEpoch, SourceAddress, Requests}
+    |-- build MessageBatch{BinVer, DeploymentID, SourceEpoch, MaxBinVer, SourceAddress, Requests}
     |-- bufPtr = getBuf(size + FrameHeaderSize)   // sync.Pool
     |-- mb.MarshalTo(payloadBuf)
     |-- non-heartbeat && !DisableCompression: Snappy encode; keep only if smaller
@@ -501,6 +588,9 @@ Key properties:
   error that the worker's `recover` cannot catch.
 - **Best-effort drop on full.** A full channel drops the message, counts
   `queue_full`, and Raft retransmits on the next heartbeat or replicate cycle.
+  With `MaxSendQueueBytes` set, a data message that would take the queue past
+  that size is dropped the same way. A queue holding no counted bytes always
+  takes one message, and heartbeats are not counted.
 - **Per-target send queues.** Each target address gets its own buffered queue and
   a dedicated `sendQueueWorker`, so a slow target cannot block a fast one.
 - **A batch is a coalescing artifact, never all-or-nothing.** Messages whose
@@ -517,15 +607,40 @@ Key properties:
   are left for GC. A separate pool recycles Snappy encode destinations.
 - **Compression.** Snappy is applied to non-heartbeat frames by default, and the
   compressed payload is kept only when it is actually smaller. Heartbeats skip
-  it (under 200 bytes, where Snappy costs more latency than it saves).
+  it (about 100 bytes each, where Snappy costs more latency than it saves).
   `TransportConfig.DisableCompression` turns it off entirely.
 - **Heartbeat fast path.** A heartbeat-only batch uses `sendHeartbeatBatch`,
   which writes through a `MessageBatch` header prefix pre-serialized once in
-  `Start` (`BinVer`, `DeploymentID`, `SourceEpoch`, `SourceAddress`), computes
-  the frame size from the constant `proto.HeartbeatMessageSize` (100 bytes), and
-  skips compression. The wire result is an ordinary `FlagNone` frame.
+  `Start` (`BinVer`, `DeploymentID`, `SourceEpoch`, `MaxBinVer`,
+  `SourceAddress`), overwrites its `BinVer` with the lowest committed wire
+  version among the batch's shards, computes the frame size from the constant
+  `proto.HeartbeatMessageSize` (100 bytes), and skips compression. The wire
+  result is an ordinary `FlagNone` frame.
+- **Heartbeat metrics.** `sendHeartbeatBatch` counts each heartbeat it writes
+  with `IncMessagesSent` and observes one `ObserveSendLatency` per write, as
+  `sendFrame` does for data, without an allocation per heartbeat.
+- **Heartbeats between data frames.** The one worker per peer writes both data
+  and heartbeats. After each data frame of a batch it writes every heartbeat
+  waiting in `hbCh` when it looks (in writes of at most 16), so a heartbeat
+  waits for at most the data frame being written. Heartbeats queued while those
+  are written wait for the next frame, so a fast producer cannot hold back the
+  data frames left in that batch. Before a batch starts, waiting heartbeats
+  still go first. Data order is unchanged, and each frame keeps its own
+  netfault identities.
 - **Write deadline.** `sendWriteDeadline` is 2 s, kept short so a peer restart is
-  detected quickly instead of stalling replication.
+  detected quickly instead of stalling replication. `heartbeatWriteDeadline` is
+  the same 2 s. One frame is one `Write` under that deadline, so the link must
+  carry a whole frame in 2 s. `sendableGroup` packs queued messages into a frame
+  of up to `MaxFrameSize` (16 MiB) before Snappy, and one Replicate message
+  carries up to `Config.MaxApplyEntrySize` of entries (default
+  `MaxReplicationPayloadBytes`, about 16 MB). A full frame of incompressible
+  entries therefore needs about 8 MB/s (about 64 Mbit/s) of goodput to the
+  peer. A slower link fails the write, evicts the connection and drops the
+  frame; raft sends the same entries again and the follower does not catch up.
+  On a slower link lower `MaxApplyEntrySize` to about link rate × 2 s, with
+  margin. Remaining limit: this bounds each message, not each frame. When
+  several Replicate messages for one peer are queued together, the worker still
+  packs them into one frame of up to `MaxFrameSize`.
 
 ### Replication payload sizing
 
@@ -541,9 +656,10 @@ MaxFrameSize - FrameHeaderSize - batchFramingReserve
 Raft's `maxReplicationPayload` is `Config.MaxApplyEntrySize`, whose default is
 this constant (`config.DefaultMaxApplyEntrySize`), and `config.Validate` rejects
 any larger value with `*MaxApplyEntrySizeExceededError`. `pkg/config` carries a
-duplicate of the constant with a compile-time assertion that fails the build if
-the two ever drift, because `pkg/internal/transport` imports `pkg/config` and
-the dependency cannot go the other way.
+duplicate of the constant, and a compile-time assertion in `frame.go` fails the
+build if the duplicate is ever larger than the transport's bound. The duplicate
+exists because `pkg/internal/transport` imports `pkg/config` and the dependency
+cannot go the other way.
 
 The clamp is load bearing. An oversized message is dropped by the send path,
 raft does not advance the follower's next index, so it rebuilds the identical
@@ -563,26 +679,42 @@ as cluster membership changes, a worker that sees no traffic for
 exits; the next `Send` to that target lazily recreates the queue.
 
 That idle-prune introduces a race: a producer may have already obtained the
-`*sendQueue` from `getOrCreateSendQueue` and enqueued into a channel whose worker
+`*sendQueue` from `getOrCreateSendQueue` and offer into a channel whose worker
 has just pruned the map entry and returned, leaving the message in an orphaned
-channel with no drainer. To close this without silently losing the message, each
-`sendQueue` carries a `closed atomic.Bool`:
+channel with no drainer. To close it, each `sendQueue` carries a
+`closed atomic.Bool`, set only under `sendQueuesMu` (write), and the offer
+(`tryEnqueue`) checks `closed` and sends under `sendQueuesMu` (read), so a
+message enters a queue only while it is open and enters exactly one queue:
 
-- The worker sets `closed = true` and deletes the map entry **under
-  `sendQueuesMu`**, immediately before exiting on idle timeout.
-- After a successful channel send, the enqueue path (`enqueueToTarget`) checks
-  `sq.closed`. If it observes `true`, the message was orphaned, so it re-acquires
-  a fresh queue via `getOrCreateSendQueue` (which starts a new worker) and
-  re-enqueues exactly once.
+- The idle prune checks that both channels are empty, sets `closed` and
+  deletes the map entry, all under the write lock, then exits.
+- `retireSendQueue` (a committed member removal) sets `closed` and deletes the
+  map entry under the write lock; the worker drains what is buffered and then
+  prunes itself.
+- The worker's close owns the end of a queue whose worker ends for good: the
+  worker on `Stop`, its terminal exit after a panic, and the supervisor's
+  stopped callback each call `closeSendQueue`, which sets `closed` under the
+  write lock **before** it releases the netfault copies and, when
+  `MaxSendQueueBytes` bounds the queues, drains the data channel. A producer that
+  resolved the queue before `Stop` and offers after
+  that point finds it closed, asks for a fresh queue, and is refused because
+  the transport stopped. No caller holds `sendQueuesMu` when it calls
+  `closeSendQueue`.
 - `getOrCreateSendQueue` treats a `closed` queue as absent on both its RLock
   fast path and its write-locked double-check, so it never hands back a
-  mid-prune queue.
+  closed queue.
 
-The retry is bounded to a single attempt: a freshly created queue cannot have
-been pruned yet (its idle timer has not run), so a second orphaning is
-impossible. Best-effort delivery is preserved (full queues still drop and Raft
-retransmits), but a message cannot be silently lost into an orphaned
-channel.
+A producer that finds its queue closed takes a fresh one before it offers;
+the message is never sent and then re-sent. Best-effort delivery is preserved
+(full queues still drop and Raft retransmits), but a message cannot be
+silently lost into an orphaned channel.
+
+When `MaxSendQueueBytes` bounds the queues, each queue counts the encoded
+size of the data messages its channel holds (heartbeats are not counted).
+The offer reserves the bytes before the channel send and gives them back if
+the channel is full; the worker gives them back as it takes each message;
+`closeSendQueue` drops what the closed queue still holds and gives back its
+bytes, so a queue whose worker ended counts zero.
 
 ### Snapshot send
 
@@ -607,8 +739,9 @@ streams:
 
 **There is no in-stream acknowledgment.** The sender writes the chunks and
 closes; it does not wait for the receiver to confirm them. Delivery is confirmed
-at the raft layer instead, through the `SnapshotStatus` path described in
-[Snapshot transfer sequencing](#snapshot-transfer-sequencing).
+at the raft layer instead, by the follower's `ReplicateResp` once its raft has
+processed the install. `SnapshotStatus` tells the leader only how the send
+ended; see [Snapshot transfer sequencing](#snapshot-transfer-sequencing).
 
 **Deadlines.** Every chunk write is preceded by
 `SetWriteDeadline(now + snapshotChunkWriteDeadline)` (30 s), far longer than the
@@ -651,8 +784,10 @@ re-sends of the same snapshot *index*, which are otherwise indistinguishable.
 control messages `snapshotCtrlDeliverAttempts` (5) times with a
 `snapshotCtrlDeliverBackoff` (100 ms) pause, because these messages have no
 protocol-level retransmission: a dropped status leaves the leader's remote
-paused in snapshot state with no ack countdown armed. Full state-machine detail
-lives in [Raft Protocol](../raft-consensus/engineering.md).
+paused in snapshot state until the follower's acknowledgment arrives or the
+backstop countdown armed when the send began (`snapshotTransferTicks`, 60 ticks)
+runs out. Full state-machine detail lives in [Raft
+Protocol](../raft-consensus/engineering.md).
 
 ## Receive path
 
@@ -676,6 +811,7 @@ acceptLoop(sem, ipTracker)  [scoped by shutdownCtx]
     v
 handleConnection(conn, activity)  [scoped by conn.Context()]
     |-- acquirePeerMsgBudgetRef(conn)             // per-PEER receive sub-budget
+    |-- verifyInboundPeer(conn), if a PeerVerifier is set   // refused: close, return
     |-- streamSem = make(chan struct{}, MaxStreamsPerConnection)   // data streams
     |-- snapSem   = make(chan struct{}, MaxConcurrentSnapshotRecv) // snapshot streams
     |-- loop: conn.AcceptStream(connCtx) -> stream
@@ -701,9 +837,9 @@ handleMessageFrame(...)
     |-- buf = getRecvBuf(length)             // sync.Pool
     |-- io.ReadFull(stream, payload)
     |-- if FlagCompressed: bound declared size, charge the delta, Snappy decode
-    |-- batch.UnmarshalFrom(payload)         // pooled *proto.MessageBatch
+    |-- batch.UnmarshalFromWindow(payload, Wire.Proto)   // pooled *proto.MessageBatch
     |-- reject any msg with ShardID == 0
-    |-- validate DeploymentID               // cross-deployment rejection, FIRST
+    |-- validate DeploymentID               // cross-deployment rejection, before any connection state changes
     |-- clear SourceAddress unless the peer cert covers it
     |-- evictStaleOutboundOnRecv(SourceAddress, SourceEpoch, conn)
     |-- validate message count <= proto.MaxMessagesPerBatch
@@ -713,6 +849,7 @@ handleMessageFrame(...)
     v
 hostMessageHandler.HandleMessage()
     |-- bind msg.From to PeerAuth.Identity (committed, pending or anchor config)
+    |-- drop it if the batch's wire version is outside this host's window
     |-- LeaderExec / LeaderExecResp: host.serveLeaderExec / completeLeaderExec
     |-- otherwise engine.DeliverMessage(msg.ShardID, msg); engine.NotifyWork(msg.ShardID)
 ```
@@ -775,8 +912,11 @@ in-process multi-node deployments.
 recovery boundary (`acceptLoopIteration`). A recovered panic is logged with a
 full stack trace and, before re-entering, the loop applies a
 `supervise.RestartDelay` (100 ms) backoff so a persistent panic trigger cannot
-spin the CPU or flood logs. A normal (non-panicking) iteration re-enters
-immediately, so accept latency is unaffected. This mirrors the backoff applied
+spin the CPU or flood logs. An `Accept` error while the transport is not
+stopped takes the same backoff: quic-go returns one only once the listener is
+closed, and then on every call, so a listener that failed for good costs one
+logged attempt per restart delay rather than a spin. A successful accept and a
+refused admission re-enter immediately, so accept latency is unaffected. This mirrors the backoff applied
 to `sendQueueWorker` and `connectionCleanup`.
 
 **Goexit and hostile log handlers:** the accept loop, the connection cleanup
@@ -802,9 +942,12 @@ rejects cannot grow the goroutine count through their diagnostics. The cleanup
 sweep releases the connection-pool lock by `defer`, so a panic in it cannot
 leave the pool locked for the restarted sweep and every sender.
 
-**Critical windows.** The transport runs user code at three kinds of point:
+**Critical windows.** The transport runs code it does not own at these points:
 a slog handler (any log call), an `EventListener` callback or the revocation
-`OnCertRevoked` notification, and a `MetricsCollector`. None of it runs between
+`OnCertRevoked` notification, a `MetricsCollector`, the host's identity resolver
+and refusal callbacks (`OnPeerRefused`, `OnWireVersionRefused`), and the
+`PeerVerifier` hook, which runs during connection setup on a contained
+goroutine. None of it runs between
 a state change and the cleanup or hand-off that settles it. Inside a window
 like that, a panic or `runtime.Goexit` would skip the settlement. Each window
 is closed one of three ways:
@@ -825,7 +968,7 @@ is closed one of three ways:
 | inbound batch delivered | receive metrics are recorded after `HandleMessage` |
 | dead connections removed from the pool, before their streams are evicted and `OnConnectionFailed` delivered | every eviction runs first; then the logs (contained), then one isolated callback per target |
 | revoked, idle, removed or shutting-down connection found | closed before its log, which is contained |
-| stale outbound found on the receive path | closed, unpooled and its streams evicted before the log |
+| stale outbound found on the receive path | unpooled, handed to its drain goroutine and its streams evicted before the log; closed after `staleOutboundDrainGrace` (1 s), so frames already written still arrive |
 | write failure on the send or heartbeat path | buffer returned and connection or stream evicted before the drop metric and log |
 | stream dropped from the pool, before it is closed | every dropped stream is closed before any log |
 | dial complete, before senders coalesced on it are released | the connection event is reported after `singleflight.Do` returns, by the dialing goroutine only |
@@ -852,14 +995,17 @@ transfers can never starve acceptance of replication and heartbeat streams:
 - `snapSem` (sized to `MaxConcurrentSnapshotRecv`, default 4) bounds concurrent
   **snapshot** receives.
 
-Every accepted stream first acquires a `streamSem` slot and holds it only while
-`handleStream` reads the stream's first frame header. On detecting
+Every accepted stream first acquires a `streamSem` slot. A data stream holds it
+until `handleStream` returns; a snapshot stream gives it up early. On detecting
 `FlagSnapshot`, `handleStream` releases the `streamSem` slot and acquires a
 `snapSem` slot for the duration of the (potentially multi-second) transfer; a
 `streamSemHeld` flag tracks ownership so the slot is released exactly once and
 never double-released in the deferred cleanup. If the snapshot budget is
 exhausted (or the connection is closing) the acquisition is non-blocking and the
-snapshot is dropped rather than blocking acceptance of new streams.
+snapshot is dropped rather than blocking acceptance of new streams. A drop at
+this limit is reported only by the sampled WARN `snapshot stream dropped:
+per-connection snapshot limit reached`; it reaches neither
+`IncSnapshotsRejected` nor `OnSnapshotRejected`.
 
 Because snapshot transfers are accounted against `snapSem` rather than
 `streamSem`, the QUIC-level `MaxIncomingStreams` limit (set in
@@ -901,9 +1047,7 @@ can reserve under the two reservations above, 128 MB at today's constants. The
 default is `config.DefaultMessageReceiveBudgetFrames` (4) of those, 512 MB, and
 `Validate` rejects a budget below one with `*MaxMessageReceiveMemoryTooSmallError`.
 Because the default and the receive path both build on `proto.DecodeCharge`, a
-change to the frame size or the decode factor moves both together. A fixed
-256 MB held two maximum-size frames, and the wire-byte per-peer cap let one
-peer hold both.
+change to the frame size or the decode factor moves both together.
 
 The sub-budget is keyed on the peer's authenticated node identity, not on
 `*quic.Conn`. A per-connection key bounds nothing: `MaxConnectionsPerIP` is 16,
@@ -986,10 +1130,13 @@ type SnapshotHeader struct {
 }
 ```
 
-All seven fields are big-endian. `Epoch` is the barrier encryption epoch the
-snapshot was saved under (0 means plaintext); the receiver persists it to LogDB
-so recovery can decrypt, and registers it with the barrier's `EpochTracker`
-while the transfer is in flight so the key is not purged underneath it.
+All seven fields are big-endian. `Epoch` is the barrier encryption epoch of the
+streamed bytes, and it is 0 from every current sender: the sender decrypts
+before streaming and sends the snapshot as plaintext inside TLS. The receiver
+does not persist it: it encrypts the artifact under its own barrier as it
+writes it and records its own epoch in `snapshot.meta` and LogDB. A non-zero
+`Epoch` would be registered with the barrier's `EpochTracker` while the
+transfer is in flight, so its key is not purged underneath it.
 
 `From` is the sending replica. The receiver authorizes the transfer from the
 header alone, through `MessageHandler.AuthorizeSnapshot(shard, replica, from,
@@ -1019,6 +1166,8 @@ The `snapshotReceiver` enforces host-wide limits:
   concurrent transfers hold multiples of the configured budget.
 - **MaxSnapshotReceiveRate** (default 256 MB/s): the receive loop paces chunk
   reads by sleeping proportional to each chunk's size (`rateLimitChunkSleep`).
+  This one is not host-wide: it paces each transfer separately, so the
+  host-wide ceiling is the rate times `MaxConcurrentSnapshotReceives`.
 
 ...and per-peer sub-limits on top of them, because a host-global semaphore and
 budget are both holdable in full by one peer, after which every legitimate
@@ -1047,15 +1196,40 @@ close that:
 | `minSnapshotReceiveBytesPerSec` | 1024 | Average throughput required past the grace period; far below any real link, it only evicts a peer trickling bytes to hold a slot |
 | `maxConsecutiveZeroLengthFrames` | 8 | A legitimate sender emits none, so a run of them is a peer burning the declared `ChunkCount` |
 
-Every rejection routes through `rejectSnapshotStream`, which fires
-`OnSnapshotRejected` (delivered on the host's listener dispatcher, installed
-with `SetListenerDispatcher`) and increments `IncSnapshotsRejected` with a
-reason from a closed label set (`shutdown`, `concurrency_limit`, `memory_budget`, `liveness`,
+Two drops come before the snapshot header is read and neither increments
+`IncSnapshotsRejected` nor fires `OnSnapshotRejected`: a stream over the
+per-connection snapshot limit (`recv.go`), which is logged at a sampled rate,
+and a stream whose connection has ended or whose transport is stopping when it
+is handed to the snapshot budget. Every other transfer that does not complete, including one whose
+header could not be read (counted under shard 0), increments
+`IncSnapshotsRejected` exactly once and submits `OnSnapshotRejected` exactly
+once (delivered on the host's listener dispatcher, installed with
+`SetListenerDispatcher`). When the
+listener queue is full that notification is dropped, logged and counted in
+`ListenerNotificationsDropped`; the rejection counter still counts the
+transfer. A refusal routes through `rejectStream` or `rejectSnapshot`, which
+do both. A stream read that fails while the transport is stopping (a stop
+cancels a blocked read) counts as `shutdown`, not `io_error`. A frame header
+that was read in full but is invalid (bad magic, version, flags or length)
+counts as `malformed`, also while the transport is stopping. A transfer that ends
+before every declared chunk arrived does both too, with the reason `shutdown`
+when the transport is stopping, `malformed` when the header declared no
+chunks, and `io_error` otherwise (an early EOF or a failed read deadline). A
+complete transfer whose snapshot handler returns an error (a refused chunk
+set; a refusal for a paused or stopped shard, a sender that is not a member,
+an identity mismatch or a superseded install; a failure to store the
+snapshot; or a recovery that could not be
+queued after the snapshot was recorded) is logged and counted as `io_error`,
+but does not fire `OnSnapshotRejected`: that event fires only for a transfer
+that did not complete. A handler that returns no error (a duplicate or a
+declined snapshot) is not counted. The reason comes from a closed label set (`shutdown`, `concurrency_limit`, `memory_budget`, `liveness`,
 `malformed`, `io_error`, `policy`, `unauthorized`, `not_accepting`). The set is
 closed deliberately: the label
 feeds Prometheus, and a per-transfer string would create unbounded child series.
 A silent return would leave the sender waiting out its ack timeout with no local
-record of why the transfer never landed.
+record of why the transfer never landed. A transfer that ends early (the peer
+closes the stream, or the transport stops) fires `OnSnapshotRejected` and logs a
+warning, but does not increment the counter.
 
 **0-RTT snapshots are refused** under the `policy` reason, for the same replay
 reason message frames are.
@@ -1063,14 +1237,15 @@ reason message frames are.
 **Rate-limit bounds:** A per-chunk sleep is capped at `maxRateLimitChunkSleep`
 (5 s) so a pathologically small configured rate cannot compute a multi-day sleep
 that holds the concurrency semaphore and memory budget for the entire duration.
-The configured rate is still honored on average across chunks. As a complementary
-guard at the config boundary, `TransportConfig.Validate` rejects any non-zero
-`MaxSnapshotReceiveRate` below `MinMaxSnapshotReceiveRate` (64 KB/s); a value of 0
-selects the default. The 5 s ceiling is a defense-in-depth backstop behind that
-minimum-rate floor.
+A chunk whose sleep is capped arrives faster than the configured rate, and the
+difference is not made up later: with 2 MiB chunks, rates below about 410 KiB/s
+are not reached. As a complementary guard at the config boundary,
+`TransportConfig.Validate` rejects any non-zero `MaxSnapshotReceiveRate` below
+`MinMaxSnapshotReceiveRate` (64 KB/s); a value of 0 selects the default. The 5 s
+ceiling is a defense-in-depth backstop behind that minimum-rate floor.
 
 **Memory budget safety:** `receiveChunks` uses a `defer` statement to restore
-`totalBytes` to the memory budget on all exit paths, including early returns
+`charged` to the memory budgets on all exit paths, including early returns
 on error. Without this, early returns after processing N>0 chunks would
 permanently leak the budget for those chunks, eventually starving other
 snapshot receives.
@@ -1101,24 +1276,24 @@ Every message and snapshot chunk is wrapped in an 8-byte binary frame header:
 | Field   | Offset | Size   | Value                             |
 |---------|--------|--------|-----------------------------------|
 | Magic   | 0      | 2      | `0x51 0x43` ("QC" for QuicRaft)   |
-| Version | 2      | 1      | `0x01` exactly (`transport.WireVersion`) |
+| Version | 2      | 1      | `0x01` (`transport.WireVersion`)  |
 | Flags   | 3      | 1      | Bitfield (see below)              |
 | Length  | 4      | 4      | uint32 big-endian, max 16 MB      |
 
 Maximum frame payload: `MaxFrameSize = 16 * 1024 * 1024` (16 MB).
 
-**Version validation:** the byte is gated on **exact equality** with
-`transport.WireVersion` -- any other value, 0x00 and 0xFF alike, returns
-`ErrUnsupportedVersion`. Rejecting 0x00 keeps an uninitialized buffer from
-being read as a valid frame; rejecting everything above keeps a peer built from
-another commit from being misparsed rather than refused. There is no accepted
-range, because there is no version other than 1 to accept.
+**Version validation:** `ValidateFrameHeaderWindow` accepts the closed set
+`{transport.WireVersion, transport.PreviousWireVersion}`, both `0x01` today.
+Any other value, 0x00 and 0xFF alike, returns a `*FrameVersionError` naming the
+version found and the two accepted; it matches `ErrUnsupportedVersion` under
+`errors.Is`. Rejecting 0x00 keeps an uninitialized buffer from being read as a
+valid frame. The gate is a set and not a range, so it does not widen when the
+constant moves.
 
-`transport.WireVersion`, like every format version in this repository, is
-pinned at 1 until the first production release. A frame layout change before
-then is made in place and every peer is rebuilt, so the byte does not move for
-it, and two builds from different commits can disagree on layout while both
-stamp `0x01`. See [Compatibility](../compatibility/architecture.md).
+A release that changes the frame layout moves `transport.WireVersion` and sets
+`PreviousWireVersion` to the value it replaced. Two builds from different
+unreleased commits can still disagree on layout while both stamp `0x01`. See
+[format versioning](../compatibility/architecture.md#format-versioning).
 
 **Decompression limit:** Payloads are decompressed only if the decompressed
 size is within `MaxDecompressedSize`, which is PINNED to `MaxFrameSize` (16 MB)
@@ -1155,8 +1330,8 @@ receiver decompresses before unmarshaling.
 `FlagSnapshot` marks **only the first frame** of a snapshot stream, the one
 carrying the `SnapshotHeader`. It is what routes the stream to
 `handleSnapshotStream`. Every subsequent chunk frame on that stream is written
-with `FlagNone`: both `SendSnapshot` and `SendSnapshotStreaming` call
-`WriteFrame(stream, chunkBuf[:chunkN], FlagNone)`.
+with `FlagNone`: both `SendSnapshot` and `SendSnapshotStreaming` write it through
+`writeSnapshotChunkFrame`.
 
 `FlagPeerProof` marks the one peer-proof frame of the peer-verification
 exchange (SPEC row `peer-verification-hook`, plan `docs/plans/1712.md`), sent
@@ -1173,7 +1348,10 @@ byte, `PeerProofVersion` (`0x01`), followed by the proof: 1 to
 the length before it reads the payload, refuses a proof version it does not
 know (`errPeerProofVersion`), a longer proof (`errPeerProofTooLarge`) and a
 frame with no proof or any other flags (`errPeerProofMissing`). The writer
-refuses an empty or oversized proof and writes nothing.
+refuses an empty or oversized proof and writes nothing, and stamps the
+window's previous frame version (`FramePrevious`), the one a build a version
+behind reads too, so the exchange passes between two adjacent builds during a
+wire version change.
 
 Each end proves over, and checks with, a 32-byte TLS 1.3 exporter value
 (RFC 8446 section 7.5) read with an empty context and one of two fixed,
@@ -1201,8 +1379,9 @@ bounds and version gates are specified once, in
 [`../wire-protocol/engineering.md`](../wire-protocol/engineering.md). The facts
 this layer depends on:
 
-- `MessageBatch.BinVer` must equal `proto.WireVersion` exactly, and
-  `DeploymentID` must equal this host's; a mismatch drops the whole batch.
+- `MessageBatch.BinVer` must be in this host's wire window,
+  `{proto.WireVersion, proto.PreviousWireVersion}`, and `DeploymentID` must
+  equal this host's; a mismatch drops the whole batch.
 - `SourceAddress` and `SourceEpoch` are in-band and unauthenticated by mTLS;
   see [Per-node SANs](#per-node-sans-are-a-hard-deployment-precondition).
 - A decoded `Entry.Cmd` aliases the receive buffer until the transport detaches
@@ -1291,8 +1470,9 @@ at-rest side.
   suite selection is left to `crypto/tls`. FIPS-mode *cipher* selection is a
   sealing-layer concern; see [Encryption](../seal-barrier/architecture.md).
 - **Session resumption**: the client keeps a
-  `tls.NewLRUClientSessionCache(256)`, cutting a reconnect from two round trips
-  to one. Revocation still applies on resumption, because the callback is
+  `tls.NewLRUClientSessionCache(256)`, so a reconnect can skip the certificate
+  exchange; it does not save a round trip. Revocation still applies on
+  resumption, because the callback is
   `VerifyConnection` (below). Resumption is scoped to one set of TLS
   material. Each `buildMTLSTLS` call gets its own client cache, and its server
   config seals tickets with its own keys through `WrapSession`/`UnwrapSession`.
@@ -1309,14 +1489,15 @@ at-rest side.
   session until it reconnects. See the [CA rollover runbook](ca-rollover.md).
 - **Issuers of established sessions**: `Checker.SetIssuers` moves an issuer
   the new bundle drops into a retained set instead of forgetting it. The
-  handshake path calls `IsRevoked`, which resolves against the trusted set
-  only, so a retained issuer never admits a connection. The sweep in
+  handshake path calls `IsRevokedUnder`, which resolves against the bundle of
+  the `tls.Config` that verified the chain, so a retained issuer never admits a
+  new handshake. The sweep in
   `revokeCheckConnections` calls `IsRevokedEstablished`, which falls back to
   the retained set, so an old-CA session keeps its issuer-scoped CRL entries
   and its OCSP lookups instead of being closed for want of an issuer. CRL
   signatures verify against both sets. After each sweep
-  `PruneRetainedIssuers` keeps only the retained issuers a surviving leaf
-  needs (`TestReloadMTLS_CADropKeepsSessionUnderEnforcedOCSP`,
+  `PruneRetainedIssuers` keeps only the retained issuers that a surviving leaf
+  needs or that signed a loaded CRL (`TestReloadMTLS_CADropKeepsSessionUnderEnforcedOCSP`,
   `TestReloadMTLS_CADropStillRevokesUnderIssuerScopedCRL`).
 - **Reload against admission**: `Host.ReloadMTLS` and peer admission
   (`StartShard`, a membership add) share `Host.peerAdmitMu`. Admission checks
@@ -1331,8 +1512,10 @@ at-rest side.
 the bundle and keeps those able to issue. TLS verification consumes the whole
 bundle via `AppendCertsFromPEM`, so revocation must be able to select the same
 issuer the peer's leaf was actually signed by, and in a root plus
-issuing-intermediate PKI that is never the first block. A bundle with no usable
-issuer is a fatal startup error (`CACertificateParseError`): OCSP requests would
+issuing-intermediate PKI that is never the first block. With `RevocationConfig`
+set, a bundle with no usable issuer is a fatal startup error
+(`CACertificateParseError`); without it, startup requires only that the bundle
+holds a parsable certificate. The error is fatal because OCSP requests would
 otherwise name the wrong CA, which is a permanent silent no-op under soft-fail
 and a total handshake outage when revocation is enforced.
 
@@ -1536,6 +1719,7 @@ change.
 | `CompareAndRegister`  | `CompareAndSwap`: restore a prior mapping on rollback   |
 | `AddressInUse`        | Whether *any* shard still resolves a replica to an address |
 | `ReplicasAt`          | Every `(shardID, replicaID)` currently routed to an address |
+| `Addresses`           | Every distinct registered address; a certificate reload checks SAN exclusivity against each |
 | `Count`               | Number of registered nodes                              |
 
 The compare-and-swap variants are not conveniences. A sender the committed
@@ -1586,7 +1770,7 @@ is dropped at Debug level and counted as `unresolved_target`.
 | `MaxStreamPoolSize`             | int           | 256            | Validation ceiling for `StreamPoolSize` (the pool does not auto-scale) |
 | `MaxStreamsPerConnection`       | int           | 256            | Concurrent inbound data-stream goroutines per connection |
 | `StreamReadIdleTimeout`         | time.Duration | 30 s           | Idle re-check interval at a clean frame boundary; not a stream lifetime |
-| `MaxSnapshotReceiveRate`        | int64         | 256 MB/s       | Inbound snapshot bandwidth; non-zero values below 64 KB/s are rejected |
+| `MaxSnapshotReceiveRate`        | int64         | 256 MB/s       | Inbound bandwidth of each snapshot transfer, not of the host; non-zero values below 64 KB/s are rejected |
 | `MaxConcurrentSnapshotReceives` | int           | 4              | Parallel inbound snapshot transfers  |
 | `MaxSnapshotReceiveMemory`      | int64         | 1 GB           | Total in-flight snapshot chunk budget |
 | `MaxMessageReceiveMemory`       | int64         | 512 MB (derived) | Aggregate in-flight message-frame heap budget (each frame charged at 8x its wire length plus decompression delta); zero derives `MessageReceiveBudgetFrames` x 128 MB; below 128 MB is rejected; also derives the QUIC per-connection receive window |
@@ -1595,17 +1779,19 @@ is dropped at Debug level and counted as `unresolved_target`.
 | `MaxConnectionsPerIP`           | int           | 16             | Concurrent inbound connections per source IP |
 | `MaxIncomingConnections`        | int           | 256            | Total inbound connection limit       |
 | `SendBatchMaxSize`              | int           | 64 KB          | Initial capacity of pooled send buffers; it does not cap a batch |
-| `UDPRecvBufSize`                | int           | 7 MB           | `SO_RCVBUF`; 0 takes the default, a negative value leaves the OS default |
-| `UDPSendBufSize`                | int           | 7 MB           | `SO_SNDBUF`; 0 takes the default, a negative value leaves the OS default |
+| `UDPRecvBufSize`                | int           | 7 MB           | `SO_RCVBUF`; 0 takes the default, a negative value skips the `setsockopt`, but `quic-go` still tries to raise a smaller buffer to 7 MiB |
+| `UDPSendBufSize`                | int           | 7 MB           | `SO_SNDBUF`; 0 takes the default, a negative value skips the `setsockopt`, but `quic-go` still tries to raise a smaller buffer to 7 MiB |
 | `Enable0RTT`                    | bool          | false          | 0-RTT reconnection; replayable, and the receive path refuses 0-RTT frames anyway |
 | `DisableCompression`            | bool          | false          | Disable Snappy compression           |
 | `TransportDisabled`             | bool          | false          | Skip mTLS validation and skip building the transport (same effect as `WithoutTransport()`) |
 
 The internal `transport.Config` adds fields the public struct does not
 expose. The host supplies `ListenAddress`, `AdvertiseAddress` (its
-`RaftAddress`), `DeploymentID` and `EventListener` from `HostConfig`, and
-`Metrics` and `ReplicaIdentity` from its own wiring; `DialTimeout` is left at
-its 5 s default. `AdvertiseAddress` takes priority over the OS-reported
+`RaftAddress`), `DeploymentID`, `EventListener` and `MaxSendQueueBytes` (its
+`MaxSendQueueSize`) from `HostConfig`; `Wire`, `PeerVerifier` and `Metrics` from
+its host options; and `ReplicaIdentity` and `OnWireVersionRefused` from its own
+wiring. `DialTimeout` is left at its 5 s default, and `OnPeerRefused` is left
+nil. `AdvertiseAddress` takes priority over the OS-reported
 socket address when stamping `MessageBatch.SourceAddress`, which is what lets a
 node behind NAT or in a container advertise a reachable external address rather
 than `0.0.0.0` or `[::]`.
@@ -1639,11 +1825,14 @@ label values from them creates unbounded Prometheus child series.
 
 `shardID` is 0 for `IncSnapshotsRejected` when the transfer was rejected before
 its sender was authorized, since until then the shard the header names is
-unverified, and both `shardID` and `to` are 0 for `protocol_violation`, where
-the frame is discarded before its messages are parsed.
+unverified. Both `shardID` and `to` are 0 for `protocol_violation`: the whole
+frame is refused, for a bad header, an undecodable batch, a foreign
+`DeploymentID` or too many messages, or the peer is refused by the
+peer-verification exchange, so no single target is named.
 
 Beyond the metrics interface, `QUICTransport` keeps unconditional atomic
-counters for the sampled diagnostics (`PeerFrameRejections()` is exported;
+counters for the sampled diagnostics (`PeerFrameRejections()` and
+`PeerRefusals()` are exported;
 `recvBudgetDrops`, `zeroShardDrops`, `spoofedSourceClears`,
 `snapshotStreamDrops` and `zeroRTTRefusals` are reported inside the sampled log
 lines), plus `ConnectionCount()`, `StreamCount()` and `SendQueueCount()`.
@@ -1651,19 +1840,21 @@ lines), plus `ConnectionCount()`, `StreamCount()` and `SendQueueCount()`.
 ## Test strategy
 
 Targets: `make test-transport`, `make bench-transport`, `make ci-fuzz-seeds`,
-`make ci-fuzz-mutation`, `make ci-netfault`.
+`make ci-fuzz-mutation`, `make fuzz-transport`, `make ci-netfault`,
+`make ci-fault-linearizability`.
 
 | Layer | What it covers |
 |---|---|
 | **Unit** (`pkg/internal/transport/*_test.go`) | frame encode/decode, the stream pool, connection admission and per-IP limits, the mTLS config builder, node-identity derivation, the revocation checker's CRL reload and OCSP cache |
-| **Fuzz** (build tag `quicraft_fuzz`) | `FuzzFrameHeaderRoundTrip`, `FuzzFrameHeaderUnmarshalCrash`, `FuzzFrameWithPayload`, `FuzzMessageFrameDecode`, `FuzzHeartbeatDetection`: frame-header and payload decoding against arbitrary bytes. The transport is the one place in the repository where the input is genuinely adversarial. `make ci-fuzz-seeds` replays the seed corpora; `make ci-fuzz-mutation` runs a bounded mutation pass per target. |
+| **Fuzz** (build tag `quicraft_fuzz`) | `FuzzFrameHeaderRoundTrip`, `FuzzFrameHeaderUnmarshalCrash`, `FuzzFrameWithPayload`, `FuzzMessageFrameDecode`, `FuzzHeartbeatDetection`, `FuzzSnapshotHeaderRoundTrip`, `FuzzSnapshotHeaderUnmarshalCrash`, `FuzzSnapshotChunkRoundTrip`, `FuzzSnapshotChunkStreamCrash`, and `FuzzParseCRLs` in `revocation/`: frame, snapshot-stream, payload and CRL decoding against arbitrary bytes. The transport is the one place in the repository where the input is genuinely adversarial. `make ci-fuzz-seeds` replays the seed corpora; `make ci-fuzz-mutation` runs a bounded mutation pass per target. |
 | **Integration** (`test/integration`) | real QUIC connections between real hosts, with real certificates (one leaf per host from a per-cluster CA, `test/testpki`) |
-| **Fault injection** (`test/netfault`, `make ci-netfault`) | directed partitions between live replicas, run over the `test/integration/e2e` and `test/integration/host` suites with the `quicraft_netfault` build tag. It exercises what a process kill cannot: a live leader deposed by a quorum it can no longer reach. |
+| **Fault injection** (`test/netfault`, `make ci-netfault`) | partitions, loss, delay, duplication and reordering between live replicas (`quicraft_netfault` build tag). `make ci-netfault` runs the `e2e` and `host` integration suites, the transport package and the fault-evidence checks; `make ci-fault-linearizability` runs the live-fault linearizability cases and is not in the pull-request gate. It exercises what a process kill cannot: a live leader deposed by a quorum it can no longer reach. |
 
 **Seams for fault injection**: `test/netfault` is consulted from the transport's
 send path, and only in a build tagged `quicraft_netfault` (`netfault_on.go`); in
-a normal build the check is a false constant and folds away. Drops are applied
-on the sending side, so both nodes stay alive and keep their term and role.
+a normal build the check is a false constant and folds away. Faults are applied
+on the sending side, so both nodes stay alive and keep their term and role; the
+receive path only reports deliveries back to the injector.
 There is deliberately no injectable dialer: a fake dialer cannot reproduce
 QUIC's own loss recovery and flow control, which is what most transport bugs
 are about.
@@ -1671,8 +1862,9 @@ are about.
 **Fixtures**: certificates are generated per test run rather than checked in. A
 checked-in key is a real key.
 
-**Coverage**: the repository floor is `COVER_MIN = 91`, applied to the module total (`make coverage`) and to every
-package under `pkg/` (`make coverage-packages`).
+**Coverage**: the repository floor is `COVER_MIN = 91`, applied to the module
+total (`make coverage`) and to every package under `pkg/`
+(`make coverage-packages`).
 
 ## Observability
 
@@ -1694,7 +1886,7 @@ The signals worth alerting on:
 | `IncSnapshotsRejected` with `concurrency_limit` or `memory_budget` | snapshot transfers are being shed |
 | `IncUnauthorizedMessageDropped` with `identity_mismatch` | a forged `From`, or a stale identity after a key rotation; never routine |
 | `IncUnauthorizedMessageDropped` with `missing_identity` | committed membership names the sender but records no node identity for it, so nothing can authorize it; every message from that member is dropped |
-| `OnConnectionFailed` events | dial failures, including TLS handshake refusals and revoked peers |
+| `OnConnectionFailed` events | dial failures, including TLS handshake refusals and revoked peers, and established connections the 30 s sweep found closed |
 
 **Logging** (`log/slog`). The events worth alerting on:
 
@@ -1719,6 +1911,6 @@ address, both of which are already public.
 - [Raft Protocol](../raft-consensus/engineering.md) -- snapshot state machine, `SnapshotStatus` sequencing, replication
 - [Engine Pipeline](../raft-consensus/engineering.md) -- step workers, ready loop, LogReader buffer ownership
 - [Encryption](../seal-barrier/architecture.md) -- barrier epochs, at-rest snapshot and WAL sealing
-- [Compatibility](../compatibility/architecture.md) -- wire-version pinning, node identities
+- [Compatibility](../compatibility/architecture.md) -- format versioning, node identities
 - [Session Deduplication](../client-sessions/engineering.md) -- Entry session fields and at-most-once delivery
 - [Deployment](../multi-group-host/user.md) -- certificate issuance, per-node SAN requirements

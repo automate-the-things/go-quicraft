@@ -1,6 +1,6 @@
 # Membership changes: CLI
 
-> **Status: NORMATIVE** · Scope: go-quicraft membership · Last verified: 2026-11-12
+> **Status: NORMATIVE** · Scope: go-quicraft membership · Last verified: 2026-12-23
 > Conflicts with this document are defects. Fix them here first.
 
 **No CLI surface: go-quicraft is a library and ships no binaries.** There is no
@@ -8,10 +8,11 @@
 executable. Membership changes are made through the `Host` methods in
 [`api.md`](api.md).
 
-This feature contributes no `CommandDefinition` to any integration parity suite.
-A membership change needs a `configChangeIndex` read from the current membership
-and must be sent to the current leader; a command line that guessed either would
-mostly produce `*StaleConfigChangeError`.
+A membership change takes a `configChangeIndex` read from the current membership
+and must be sent to the current leader. A command line that guessed the index
+would get `*StaleConfigChangeError` (an index of 0 is not checked without
+`WithBoundConfigChangeIndex()`), and one that guessed the leader would get
+`*NotLeaderError`.
 
 ## Where the operator verbs live
 
@@ -32,6 +33,6 @@ cluster formation.
 | `make integration-test-host` | membership changes and observer promotion across real hosts |
 | `make integration-test-e2e` | membership changes and replica replacement in a multi-node cluster |
 
-Configuration levers (`OrderedConfigChange`, `IsObserver`, `IsWitness`,
-`Witness`, `MemberIdentities`) are listed in [`api.md`](api.md#configuration),
-and the operator procedures in [`user.md`](user.md).
+Configuration levers (`IsObserver`, `IsWitness`, `Witness`, `MemberIdentities`)
+are listed in [`api.md`](api.md#configuration), and the operator procedures in
+[`user.md`](user.md). `OrderedConfigChange` has no effect.

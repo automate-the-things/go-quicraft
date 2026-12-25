@@ -1,6 +1,6 @@
 # Wire Protocol — API
 
-> **Status: NORMATIVE** · Scope: go-quicraft `pkg/proto` · Last verified: 2026-10-13
+> **Status: NORMATIVE** · Scope: go-quicraft `pkg/proto` · Last verified: 2026-12-23
 > Conflicts with this document are defects. Fix them here first.
 
 ## Transport coverage
@@ -18,7 +18,8 @@ unusually literal: the "transport" is the byte layout below.
 | MCP | n/a — this repository registers no MCP tools |
 
 These are not missing capabilities: the codec is consumed in-process by the
-transport and the WAL, not called by a client.
+transport and the Raft engine, not called by a client. The WAL has its own
+record codec.
 
 ## Go API
 
@@ -37,20 +38,20 @@ func (t *T) Reset()                              // pool-friendly
 |---|---|---|
 | `Entry` | 68 | the unit of replication: `Term`, `Index`, `Type`, `Key`, `ClientID`, `SeriesID`, `RespondedTo`, `OwnerID`, `CmdLen`, `Cmd` |
 | `Message` | 88 | one Raft message, plus `Entries` and an inline `Snapshot` |
-| `MessageBatch` | 24 | `BinVer`, `DeploymentID`, `SourceEpoch`, `SourceAddress`, `Requests` |
+| `MessageBatch` | 32 | `BinVer`, `DeploymentID`, `SourceEpoch`, `MaxBinVer`, `SourceAddress`, `Requests` |
 | `State` | 32 (whole) | persisted `Term`, `Vote`, `Commit`, `VoteWindow` |
 | `Snapshot` | 32 | position (`ShardID`, `ReplicaID`, `Index`, `Term`), embedded `Membership`, `Filepath`, `FileSize`, `OnDiskIndex`, `Epoch`, `Compression` |
 | `SnapshotFile` | — | one file within a snapshot, with application `Metadata` |
 | `SnapshotChunk` | 72 | one streamed chunk, with `BinVer` and embedded `Membership` |
-| `Membership` | 57 | version byte, addresses, observers, witnesses, removed set, session policy, identity maps |
-| `ConfigChange` | 52 | a membership change proposal, with the added member's `NodeIdentity` |
+| `Membership` | 65 | version byte, witness policy, session policy, committed wire version, addresses, observers, witnesses, removed set, identity maps |
+| `ConfigChange` | 60, not contiguous (`Address` sits inside it), plus a 4-byte `NodeIdentity` length; smallest encoding 64 | a membership change proposal, with the added member's `NodeIdentity` |
 | `ReadyToRead` | 16 (whole) | a resolved ReadIndex |
 | `UpdateCommit` | 48 (whole) | commit bookkeeping |
 | `Update` | — | **in-process only**; not a wire type |
 
 Full field-offset tables, validation rules and per-type semantics are in
 [`engineering.md`](engineering.md). Read offsets from there, not from memory:
-a layout change before the first production release is made in place.
+two unreleased builds can differ in layout under one version number.
 
 ### Capability: encode a value
 
@@ -115,12 +116,14 @@ func MessageTypeName(t uint64) string        // "Unknown(N)" for unrecognized
 func ConfigChangeTypeName(t uint64) string
 func StateMachineTypeName(smType uint64) string
 func IsFreeOrderMessage(msgType uint64) bool
+func IsFreeOrder(m *Message) bool
 ```
 
-`IsFreeOrderMessage` is the one with semantics rather than presentation: it
-reports whether a message may be sent **before** the state it promises is
-durable. The engine sends free-order messages from the step worker and holds the
-rest for the commit worker.
+`IsFreeOrder` has semantics rather than presentation: it reports whether a
+message may be sent **before** the state it promises is durable. It is
+`IsFreeOrderMessage` on the type, plus a `ReadIndexResp` with `Reject` set. The
+engine sends free-order messages from the step worker and holds the rest for the
+commit worker. `IsFreeOrderMessage` looks at the type alone.
 
 `ExampleMessageTypeName` in
 [`pkg/proto/example_test.go`](../../pkg/proto/example_test.go) prints a known
@@ -149,11 +152,14 @@ const MaxLogIndex             uint64 = math.MaxUint64 - 1024
 ```
 
 `MaxTerm` and `MaxLogIndex` are protocol bounds rather than decode limits: the
-codec accepts any `uint64`, and the values are refused where they are admitted:
-`raft.step` for a wire term, `Snapshot.CheckBounds` on every snapshot
-admission path (chunk validation, LogDB `SaveSnapshot` and `SaveState`,
-`handleSnapshot`), and a leader's proposals once its log reaches
-`MaxLogIndex`, with `ErrTermOutOfRange` / `ErrLogIndexOutOfRange`. Persisted
+codec accepts any `uint64`, and the values are refused where they are admitted.
+`raft.step` refuses a wire term with raft's internal `ErrTermCeilingExceeded`,
+which does not wrap `ErrTermOutOfRange`. `Snapshot.CheckBounds` on every
+snapshot admission path (chunk validation, LogDB `SaveSnapshot` and `SaveState`,
+`handleSnapshot`), a leader's proposals that would pass `MaxLogIndex`, and a
+follower's check of a replicated batch (last index, and each entry's term
+between 1 and the message term) use `ErrTermOutOfRange` /
+`ErrLogIndexOutOfRange`. Persisted
 state is refused at open only at the ceiling itself, a few below `MaxUint64`;
 the headroom between the two is what local `term+1` / `index+1` transitions
 spend without ever wrapping.
@@ -164,8 +170,9 @@ decoder**. A producer that exceeds one emits a payload every peer rejects, and a
 rejection is indistinguishable from a broken connection at the sender.
 **Producers MUST bound themselves by these values.**
 
-`MaxDecodeMemoryFactor` is not checked by the codec. It is the measured
-heap-per-wire-byte ceiling of a decode, and the transport charges every inbound
+`MaxDecodeMemoryFactor` is not checked by the codec. It is an upper
+bound, with headroom, on the measured heap per wire byte of a decode, and the
+transport charges every inbound
 frame at that multiple against `TransportConfig.MaxMessageReceiveMemory`, so
 the budget bounds decoded heap. `DecodeCharge(n)` is that charge for `n` wire
 bytes, saturating at `MaxInt64`, and `FrameDecodeCharge(wireLen, decodedLen)` is
@@ -209,10 +216,13 @@ See [`../client-sessions/engineering.md`](../client-sessions/engineering.md).
 
 ```go
 type MessageOrigin uint8
-const OriginRemote MessageOrigin = iota
+const (
+    OriginRemote MessageOrigin = iota // decoded from the wire (the zero value)
+    OriginLocal                       // injected by this process; exempt from the term gate
+)
 ```
 
-`Message.Origin` is a twelfth field that `MarshalTo` never writes,
+`Message.Origin` is the one field that `MarshalTo` never writes,
 `UnmarshalFrom` sets to `OriginRemote`, and `Reset` zeroes. `OriginRemote` is
 the zero value, so a message decoded from the network, or recycled through the
 pool, is never mistaken for a locally generated one. Putting it on the wire
@@ -220,26 +230,32 @@ would let a sender assert its own provenance.
 
 ### Error vocabulary
 
-All sentinels, matched with `errors.Is`. One typed error,
-`*UnsupportedMembershipVersionError`, matches `ErrUnsupportedVersion` under
-`errors.Is` and names both the version found and the one supported. Full table
-in [`engineering.md`](engineering.md#error-types).
+All sentinels, matched with `errors.Is`. Two typed errors match
+`ErrUnsupportedVersion` under `errors.Is`: `*UnsupportedMembershipVersionError`
+names the persisted version found and the one supported, and
+`*BatchVersionError` names a batch's `BinVer`, its `MaxBinVer` when present and
+the window that refused it. Full table in
+[`engineering.md`](engineering.md#error-types).
 
 ## Versioning and deprecation
 
-- `WireVersion` = 1, transport-scoped, **exact match** at
-  `MessageBatch.UnmarshalFrom` and `SnapshotChunk.UnmarshalFrom`.
-- The `Membership` section version byte = 1, persisted-scoped, **exact match**.
-  It is a separate namespace and must not be derived from `WireVersion`.
+- `WireVersion` = 1, transport-scoped. `MessageBatch.UnmarshalFrom` and
+  `SnapshotChunk.UnmarshalFrom` accept the closed set
+  `{WireVersion, PreviousWireVersion}` (`WireWindow`), whose two members are
+  equal today. `UnmarshalFromWindow` takes the window as an argument.
+- The `Membership` section version byte = 1, persisted-scoped, gated on a closed
+  set of the current and the previous version, both 1 today. It is a separate
+  namespace and must not be derived from `WireVersion`.
 - **Both follow the
   [format versioning rule](../compatibility/architecture.md#format-versioning).**
-  Between releases a layout change is made in place, with every consuming
-  repository updated in the same change, so two binaries from different
-  unreleased commits may be mutually unreadable while both stamp the same
-  version.
-- From v1.0.0-rc.1: **bump `WireVersion` whenever any type
-  reachable from `MessageBatch` or `SnapshotChunk` changes layout, including the
-  embedded persisted ones.** It is a supremum, not a transport-only counter.
+  Two binaries from different unreleased commits may be mutually unreadable
+  while both stamp the same version.
+- **Bump `WireVersion` in every release that changes the layout of any type
+  reachable from `MessageBatch` or `SnapshotChunk`, including the embedded
+  persisted ones,** and set `PreviousWireVersion` to the value it replaced. It
+  is a supremum, not a transport-only counter.
+- **Bump the persisted version when a persisted layout changes.** The new build
+  decodes both the old and the new layout.
 - `Update` is in-process only and carries no version.
 - Nothing in this package is deprecated.
 

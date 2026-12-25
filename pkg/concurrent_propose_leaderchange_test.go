@@ -271,11 +271,25 @@ func TestConcurrentPropose_ProposalToStoppedFormerLeader(t *testing.T) {
 		leaderID = info.ReplicaID
 		follower := leaderID%3 + 1
 		proposer = c.hosts[follower-1]
+		// The wait also ends when the named leader no longer leads: the
+		// follower may then never name it, and the attempt resolves the
+		// leader again.
+		learned := false
 		if !waitUntil(10*time.Second, func() bool {
 			info, err := proposer.ShardInfo(concurrentProposeShard)
-			return err == nil && info.LeaderID == leaderID
+			if err == nil && info.LeaderID == leaderID {
+				learned = true
+				return true
+			}
+			li, err := leader.ShardInfo(concurrentProposeShard)
+			return err == nil && !li.IsLeader
 		}) {
 			t.Fatalf("replica %d never learned leader %d", follower, leaderID)
+		}
+		if !learned {
+			t.Logf("leader %d lost its term before replica %d learned it; resolving the leader again",
+				leaderID, follower)
+			continue
 		}
 		key := fmt.Sprintf("acked-%02d", attempt)
 		_, err = proposer.SyncPropose(ctx, concurrentProposeShard, []byte(key))

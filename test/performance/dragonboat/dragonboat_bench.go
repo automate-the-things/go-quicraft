@@ -140,7 +140,10 @@ func SetupDragonboatHost(b *testing.B) (*dragonboat.NodeHost, func()) {
 	}
 	certs := generateTLSCerts(b, tlsDir, 1)
 
-	addr := freeTCPPort(b)
+	// Dragonboat binds by address, not by inherited listener, so the port is
+	// chosen before the NodeHost exists; benchutil/port.go says why it is
+	// reserved from outside the kernel's ephemeral range.
+	addr := benchutil.MustReserveTCPPort(b.Fatalf)
 
 	nhCfg := nodeHostConfig(dir, addr, certs[0])
 
@@ -185,7 +188,7 @@ func SetupDragonboatHost(b *testing.B) (*dragonboat.NodeHost, func()) {
 func waitForDragonboatLeader(nh *dragonboat.NodeHost, shardID uint64, timeout time.Duration) error {
 	ticker := time.NewTicker(leaderPollInterval)
 	defer ticker.Stop()
-	deadline := time.NewTimer(clusterLeaderTimeout)
+	deadline := time.NewTimer(timeout)
 	defer deadline.Stop()
 	for {
 		leaderID, _, ok, err := nh.GetLeaderID(shardID)
@@ -228,18 +231,19 @@ func BenchDragonboatPropose(b *testing.B, nh *dragonboat.NodeHost, rec *perfresu
 		elapsed := time.Since(start)
 		if err != nil {
 			// A transient refusal is Raft weather, not a failed benchmark;
-			// requireFloor decides whether there were too many.
+			// benchutil.RequireFloor decides whether there were too many.
 			if !tolerable(err) {
 				b.Fatalf("iteration %d: permanent error, not Raft weather: %v", i, err)
 			}
 			errored++
+			rec.RecordError()
 			b.Logf("SyncPropose failed at iteration %d: %v", i, err)
 			continue
 		}
 		completed++
 		rec.Record(elapsed)
 	}
-	requireFloor(b, "proposals", completed, errored)
+	benchutil.RequireFloor(b, "proposals", completed, errored)
 }
 
 // BenchDragonboatSyncRead benchmarks linearizable read throughput.
@@ -346,18 +350,19 @@ func BenchDragonboatCommitLatency(b *testing.B, nh *dragonboat.NodeHost, rec *pe
 		elapsed := time.Since(start)
 		if err != nil {
 			// A transient refusal is Raft weather, not a failed benchmark;
-			// requireFloor decides whether there were too many.
+			// benchutil.RequireFloor decides whether there were too many.
 			if !tolerable(err) {
 				b.Fatalf("iteration %d: permanent error, not Raft weather: %v", i, err)
 			}
 			errored++
+			rec.RecordError()
 			b.Logf("SyncPropose failed at iteration %d: %v", i, err)
 			continue
 		}
 		completed++
 		rec.Record(elapsed)
 	}
-	requireFloor(b, "proposals", completed, errored)
+	benchutil.RequireFloor(b, "proposals", completed, errored)
 }
 
 // BenchDragonboatElection benchmarks the Raft election algorithm time,
@@ -377,7 +382,7 @@ func BenchDragonboatElection(b *testing.B, rec *perfresult.LatencyRecorder) {
 	}
 	certs := generateTLSCerts(b, tlsDir, 1)
 
-	addr := freeTCPPort(b)
+	addr := benchutil.MustReserveTCPPort(b.Fatalf)
 
 	nhCfg := nodeHostConfig(dir, addr, certs[0])
 
@@ -479,6 +484,7 @@ func BenchDragonboatConcurrentProposeFixed(b *testing.B, nh *dragonboat.NodeHost
 						return
 					}
 					errCount.Add(1)
+					rec.RecordError()
 					continue
 				}
 				okCount.Add(1)
@@ -496,7 +502,7 @@ func BenchDragonboatConcurrentProposeFixed(b *testing.B, nh *dragonboat.NodeHost
 	// Counted AND checked: a loop that tolerates every error and logs the
 	// total without checking it lets a run in which every proposal failed
 	// report no samples and pass clean.
-	requireFloor(b, "proposals", int(okCount.Load()), int(errCount.Load()))
+	benchutil.RequireFloor(b, "proposals", int(okCount.Load()), int(errCount.Load()))
 }
 
 // ---------------------------------------------------------------------------
@@ -550,17 +556,6 @@ func (c *BenchCluster) seed(b *testing.B, key []byte) {
 	if err != nil {
 		b.Fatalf("seed propose failed after %d attempts: %v", benchutil.WarmupAttempts, err)
 	}
-}
-
-// freeTCPPort reserves a loopback address for a Dragonboat transport listener.
-// Dragonboat binds by address rather than by inherited listener, so the port
-// has to be chosen before the NodeHost exists; benchutil.ReserveTCPPort picks
-// one from outside the kernel's ephemeral range so no outbound connection can
-// be assigned it in the gap. See benchutil/port.go for the failure this
-// replaced.
-func freeTCPPort(b testing.TB) string {
-	b.Helper()
-	return benchutil.MustReserveTCPPort(b.Fatalf)
 }
 
 // nodeHostConfig returns the benchmark NodeHostConfig: directories under dir, mutual TLS from cert, and Tan as the LogDB.
@@ -659,7 +654,7 @@ func SetupDragonboatCluster(b *testing.B, numNodes int) *BenchCluster {
 	// Allocate ports for all nodes before starting any of them.
 	addrs := make([]string, numNodes)
 	for i := range numNodes {
-		addrs[i] = freeTCPPort(b)
+		addrs[i] = benchutil.MustReserveTCPPort(b.Fatalf)
 	}
 
 	hosts := make([]*dragonboat.NodeHost, numNodes)
@@ -773,7 +768,7 @@ func BenchDragonboatElectionCluster(b *testing.B, numNodes int, rec *perfresult.
 
 	addrs := make([]string, numNodes)
 	for j := range numNodes {
-		addrs[j] = freeTCPPort(b)
+		addrs[j] = benchutil.MustReserveTCPPort(b.Fatalf)
 	}
 
 	// Create all NodeHosts once outside the benchmark loop.
@@ -886,6 +881,7 @@ func BenchDragonboatProposeCluster(b *testing.B, cluster *BenchCluster, rec *per
 				b.Fatalf("iteration %d: permanent error, not Raft weather: %v", i, err)
 			}
 			errored++
+			rec.RecordError()
 			b.Logf("SyncPropose failed at iteration %d: %v", i, err)
 			continue
 		}
@@ -895,7 +891,7 @@ func BenchDragonboatProposeCluster(b *testing.B, cluster *BenchCluster, rec *per
 	// This loop tolerates errors and counts them, and the count must be
 	// checked, or a run in which EVERY proposal failed reports zero samples
 	// and passes clean.
-	requireFloor(b, "proposals", completed, errored)
+	benchutil.RequireFloor(b, "proposals", completed, errored)
 }
 
 // BenchDragonboatConcurrentProposeFixedCluster benchmarks concurrent
@@ -939,6 +935,7 @@ func BenchDragonboatConcurrentProposeFixedCluster(b *testing.B, cluster *BenchCl
 						return
 					}
 					errCount.Add(1)
+					rec.RecordError()
 					continue
 				}
 				okCount.Add(1)
@@ -953,7 +950,7 @@ func BenchDragonboatConcurrentProposeFixedCluster(b *testing.B, cluster *BenchCl
 		b.Fatalf("permanent error, not Raft weather: %v", *p)
 	}
 
-	requireFloor(b, "proposals", int(okCount.Load()), int(errCount.Load()))
+	benchutil.RequireFloor(b, "proposals", int(okCount.Load()), int(errCount.Load()))
 }
 
 // BenchDragonboatCommitLatencyCluster benchmarks per-proposal commit
@@ -999,6 +996,7 @@ func BenchDragonboatCommitLatencyCluster(b *testing.B, cluster *BenchCluster, re
 				b.Fatalf("iteration %d: permanent error, not Raft weather: %v", i, err)
 			}
 			errored++
+			rec.RecordError()
 			b.Logf("SyncPropose failed at iteration %d: %v", i, err)
 			continue
 		}
@@ -1007,7 +1005,7 @@ func BenchDragonboatCommitLatencyCluster(b *testing.B, cluster *BenchCluster, re
 	}
 	// Counted AND checked: tolerating and logging is not enough unless
 	// something reads the count.
-	requireFloor(b, "proposals", completed, errored)
+	benchutil.RequireFloor(b, "proposals", completed, errored)
 }
 
 // BenchDragonboatSyncReadCluster benchmarks linearizable read throughput
@@ -1037,6 +1035,7 @@ func BenchDragonboatSyncReadCluster(b *testing.B, cluster *BenchCluster, rec *pe
 				b.Fatalf("iteration %d: permanent error, not Raft weather: %v", i, err)
 			}
 			errored++
+			rec.RecordError()
 			b.Logf("SyncRead failed at iteration %d: %v", i, err)
 			continue
 		}
@@ -1045,7 +1044,7 @@ func BenchDragonboatSyncReadCluster(b *testing.B, cluster *BenchCluster, rec *pe
 	}
 	// A linearizable read is leader-bound exactly as a proposal is and fails
 	// on the same transients, so it takes the same floor.
-	requireFloor(b, "reads", completed, errored)
+	benchutil.RequireFloor(b, "reads", completed, errored)
 }
 
 // BenchDragonboatStaleReadCluster benchmarks stale (non-linearizable)
@@ -1076,27 +1075,6 @@ func BenchDragonboatStaleReadCluster(b *testing.B, cluster *BenchCluster, rec *p
 // Propose-loop error tolerance
 // ---------------------------------------------------------------------------
 
-// maxProposeErrorRate is the share of a propose loop's iterations that may fail before its latencies are not published.
-const maxProposeErrorRate = 0.20
-
-// minProposeSample is the number of attempts below which the floor withholds
-// judgement instead of applying a rate.
-//
-// Go's benchmark runner invokes every benchmark first with b.N=1, and only
-// launches the larger calibrated runs if that invocation returns without
-// failing. At b.N=1 the sequential loops make ONE proposal and the concurrent
-// helper makes eight (one per goroutine), so a single transient refusal is a
-// 100% or 12.5% error rate -- and a rate-based floor would call b.Fatal on the
-// calibration probe and abort the whole benchmark before it measured anything.
-// That is the exact failure this file was changed to remove, arriving by a
-// different door.
-//
-// A rate is not meaningful over a handful of attempts anyway. Below this many,
-// the floor applies only the zero-completions check (a probe that could not
-// propose at all IS a real failure and should stop calibration) and lets the
-// calibrated run, with thousands of attempts, be the one that is judged.
-const minProposeSample = 100
-
 // tolerable reports whether err is transient Raft weather a benchmark loop may
 // count and continue past, as opposed to a real result that must stop the run.
 //
@@ -1111,79 +1089,3 @@ const minProposeSample = 100
 // retrying with the exact same input" -- and it covers the two transient
 // failures actually observed: ErrShardNotReady and ErrTimeout.
 func tolerable(err error) bool { return dragonboat.IsTempError(err) }
-
-// requireFloor fails the benchmark unless enough of its proposals
-// completed for the recorded latencies to mean anything.
-//
-// # Why this exists at all
-//
-// Calling b.Fatalf on the FIRST error, under a 5-second per-proposal deadline,
-// would let one transient "request dropped as the shard is not ready" destroy
-// a whole run, so the Dragonboat baseline could not be measured at all on a
-// host carrying ordinary CI load. Those are precisely the conditions a
-// benchmark must not treat as failures.
-//
-// # Why a floor and not merely tolerance
-//
-// Tolerance alone replaces a loud failure with a silent one. The concurrent
-// loop already counted its errors and logged them -- and would have reported
-// ZERO successful proposals as a clean pass, because nothing checked. A
-// benchmark that publishes percentiles over no samples is worse than one that
-// crashes, since the number reaches a comparison table.
-//
-// So both halves are here: a transient error does not abort the run, and a
-// run that failed to measure the thing it exists to measure fails loudly and
-// says which of the two it was. This is the shape linearizability's
-// minSuccessfulReads floor already uses in the integration suites.
-func requireFloor(b *testing.B, op string, completed, errored int) {
-	b.Helper()
-	note, fatal := proposeFloorVerdict(op, completed, errored)
-	if note == "" {
-		return
-	}
-	if fatal {
-		b.Fatal(note)
-	}
-	b.Log(note)
-}
-
-// proposeFloorVerdict is requireFloor's decision, separated from the
-// *testing.B it reports through so the thresholds can be tested at their
-// boundaries rather than only exercised by a 30-minute benchmark run.
-//
-// It returns the message to report and whether it is fatal; an empty message
-// means the loop was clean and there is nothing to say.
-func proposeFloorVerdict(op string, completed, errored int) (string, bool) {
-	attempted := completed + errored
-	if attempted == 0 {
-		return "", false // b.N was 0; nothing was asked of the engine.
-	}
-	if completed == 0 {
-		return fmt.Sprintf("every one of %d %s failed: there are no samples "+
-			"to report, so this benchmark measured nothing", attempted, op), true
-	}
-	rate := float64(errored) / float64(attempted)
-	if attempted < minProposeSample {
-		// A calibration probe, or a run too short to rate. Something
-		// completed, so calibration may continue; the calibrated run is
-		// where the rate is judged. Still say what happened.
-		if errored > 0 {
-			return fmt.Sprintf("total %s errors: %d/%d (%.1f%%) -- below the "+
-				"%d-attempt sample floor, not judged", op, errored, attempted, 100*rate,
-				minProposeSample), false
-		}
-		return "", false
-	}
-	if rate > maxProposeErrorRate {
-		return fmt.Sprintf("%d of %d %s failed (%.1f%%, limit %.0f%%): the "+
-			"surviving samples describe a contended host rather than the engine, so "+
-			"publishing them would put a measurement of this machine's load into a "+
-			"comparison table. Re-run on a quiet host.",
-			errored, attempted, op, 100*rate, 100*maxProposeErrorRate), true
-	}
-	if errored > 0 {
-		return fmt.Sprintf("total %s errors: %d/%d (%.1f%%)",
-			op, errored, attempted, 100*rate), false
-	}
-	return "", false
-}

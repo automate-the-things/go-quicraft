@@ -22,7 +22,10 @@ const (
 	votePending voteResult = iota
 	// voteWon means the candidate has received a quorum of votes.
 	voteWon
-	// voteLost means the candidate has received a quorum of rejections.
+	// voteLost means the candidate has received so many rejections that a
+	// quorum of grants is out of reach: more than the voting members minus
+	// the quorum. With an even number of voters that is fewer rejections
+	// than a quorum (two of four).
 	voteLost
 )
 

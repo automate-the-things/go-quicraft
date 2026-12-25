@@ -43,8 +43,9 @@ func amplifyingFrames(t *testing.T) map[string][]byte {
 	t.Helper()
 
 	// A membership whose five string maps each hold n zero-length values. A map
-	// entry is 12 bytes on the wire ([key:8][valueLen:4]) and about 57 in a Go
-	// map, which is the densest per-byte allocation the format has.
+	// entry is 12 bytes on the wire ([key:8][valueLen:4]) and up to about 62 in
+	// a Go map, the map's own header and table bookkeeping included, which is
+	// the densest per-byte allocation the format has.
 	denseMembership := func(n int) Membership {
 		mk := func() map[uint64]string {
 			m := make(map[uint64]string, n)
@@ -64,8 +65,8 @@ func amplifyingFrames(t *testing.T) map[string][]byte {
 
 	frames := map[string]MessageBatch{}
 
-	// Minimal messages: 100 wire bytes each become a 304-byte Message in the
-	// decoded slice. This is the floor every batch pays.
+	// Minimal messages: 100 wire bytes each become a 312-byte Message in the
+	// decoded slice (64-bit). This is the floor every batch pays.
 	minimal := MessageBatch{BinVer: WireVersion, Requests: make([]Message, 1000)}
 	for i := range minimal.Requests {
 		minimal.Requests[i] = Message{Type: Heartbeat}

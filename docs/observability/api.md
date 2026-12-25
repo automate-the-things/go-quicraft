@@ -1,7 +1,7 @@
 # Observability: API
 
 > **Status: NORMATIVE** · Scope: go-quicraft metrics, logging and event
-> notifications · Last verified: 2026-10-13
+> notifications · Last verified: 2026-12-23
 > Conflicts with this document are defects. Fix them here first.
 
 ## Transport coverage
@@ -85,9 +85,11 @@ constructors return it.
 `NewPrometheusMetricsCollector()` uses the zero `config.MetricsConfig`, so
 per-shard metrics are off. The label mode cannot change after construction.
 
-Setting `EnablePerMessageMetrics` after construction populates the
-`_detailed_` transport counters with a per-shard, per-peer, per-message-type
-breakdown. It is expensive and meant for debugging.
+Set `EnablePerMessageMetrics` after construction and before you pass the
+collector to `NewHost`: it is read without synchronisation, so changing it on a
+running host is a data race. It populates the `_detailed_` transport counters
+with a per-shard, per-peer, per-message-type breakdown. It is expensive and
+meant for debugging.
 
 Metric names and labels are listed in
 [`engineering.md`](engineering.md#8-metric-reference).
@@ -100,6 +102,24 @@ func NewSampledMetricsCollector(inner MetricsCollector, sampleRate uint64) *Samp
 
 Records one in `sampleRate` commit-latency and apply-latency observations.
 `sampleRate` is the inverse rate; 0 becomes 100. Counters are never sampled.
+
+### Report log memory
+
+```go
+type LogMemoryMetrics interface {
+    SetLogMemorySource(total func() uint64)
+}
+```
+
+Optional interface, not part of `MetricsCollector`. When your collector
+implements it and the LogDB implements `logdb.LogMemoryReporter` (the default
+WAL does), `NewHost` calls `SetLogMemorySource` with the source, unless another
+open host already owns this collector's gauge. Closing the owning host calls it
+again with nil, which an implementation must accept and report as 0. `total`
+returns the bytes of log entries held in memory; it is safe for concurrent use.
+The reference collector exports it as `quicraft_logdb_memory_bytes`, and
+`SampledMetricsCollector` forwards it. The contract is in
+[the host API](../multi-group-host/api.md#logmemorymetrics).
 
 ### No-op
 
@@ -153,14 +173,16 @@ No event reports a refused election. Detect a leaderless shard with
 committed an entry of that term, which is when ReadIndex stops returning
 `ErrReadIndexNotReady`. It follows the `OnLeaderUpdated` for the same pair and
 lasts until the next one, which also covers the same leader re-elected at a
-higher term, a case `OnLeaderLost` does not report.
+higher term, a case `OnLeaderLost` does not report. It never fires on a witness.
 `Host.ShardReadReady` is its synchronous form. The contract is in
 [the host API](../multi-group-host/api.md#event-listener).
 
 `ShardFailedInfo.Err` is one of the public error types `quicraft.ApplyError`,
 `SMPanicError`, `SaveStateError`, `CommitError`, `WorkerPanicError`,
 `SnapshotError`, `SnapshotRecoveryExhaustedError` or `CorruptConfigEntryError`;
-match it with `errors.As`.
+match it with `errors.As`. Two failures carry the LogDB's own error instead: the
+log could not return committed entries the state machine still needs, or a
+snapshot received from the leader could not be recorded.
 
 `SnapshotInfo.Err` is set only on `OnSnapshotRejected`, to the rejection's
 cause when one exists: the snapshot pool's refusal of a duplicate request or
@@ -178,7 +200,7 @@ Delivery comes in two classes:
 
 | Class | Callbacks | Runs on | You may |
 |---|---|---|---|
-| dispatched | `OnLeaderUpdated`, `OnLeaderReady`, `OnLeaderLost`, `OnCampaignLaunched`, `OnShardFailed`, `OnSnapshotCreated`, `OnSnapshotCompacted`, `OnSnapshotRecovered`, `OnLogCompacted`, `OnLogDBCompacted`, `OnSnapshotRejected` | one dispatcher goroutine holding no engine lock, FIFO | call any `Host` API, including `StopShard` |
+| dispatched | `OnLeaderUpdated`, `OnLeaderReady`, `OnLeaderLost`, `OnCampaignLaunched`, `OnShardFailed`, `OnSnapshotCreated`, `OnSnapshotCompacted`, `OnSnapshotRecovered`, `OnLogCompacted`, `OnLogDBCompacted`, `OnSnapshotRejected` | one dispatcher goroutine holding no engine lock, FIFO | call any `Host` API, including `StopShard`, except `Close`, which waits for the dispatcher; move a call that waits for a later notification (`ExecuteOnLeader` while no leader is known) to another goroutine |
 | inline | every other callback | the goroutine that produced the event | return quickly; do not call a synchronous `Host` API that stops or unloads a shard |
 
 There is no ordering guarantee between the two classes.

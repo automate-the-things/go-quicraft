@@ -79,8 +79,10 @@ var newSizedProtectedMemory = enclave.NewMemorySized
 // the call.
 //
 // Both constructors take ownership of value and wipe it on every path,
-// including a budget refusal, so callers keep one ownership contract whichever
-// is chosen.
+// including a budget refusal, except one: a value this process cannot write is
+// refused with [enclave.ErrSourceReadOnly] and left as it was. The exception is
+// the same for both, so callers keep one ownership contract whichever is
+// chosen.
 func lockValue(a enclave.Allocator, value []byte) (enclave.ByteAccess, error) {
 	if a == nil {
 		return newProtectedMemory(value)
@@ -126,8 +128,11 @@ func lockSized(a enclave.Allocator, n int) (enclave.ByteAccess, error) {
 // consumer that must observe a refused release holds the enclave itself and
 // checks what Destroy returns.
 //
-// Detected canary corruption still panics inside Destroy, as go-enclave
-// documents; that is not dropped here.
+// Detected canary or guard-page corruption does not panic: Destroy still wipes
+// and releases the pages and returns ErrEnclaveCorrupted, which this drops with
+// the rest. Dropping it loses no record of the corruption: go-enclave counts
+// every enclave whose Destroy reported it, and the next WipeAll reports the
+// count in its SweepError.
 func release(e enclave.ByteAccess) {
 	if e == nil {
 		return
@@ -248,8 +253,8 @@ func lockedBytes(n int) int {
 // host's page size. Both paths that can allocate a whole set enforce it before
 // they allocate any of it: SplitProtected against the page-rounded footprint its
 // parameters imply, and UnmarshalShareSet against the page-rounded sum of the
-// undecoded elements (every share value is a substring of its element, so the
-// element bounds the buffer it will produce).
+// share values, measured before any of them is copied into locked memory. The
+// measuring makes a temporary heap copy of each value and wipes it.
 //
 // It is a POLICY bound, unlike maxProtectedValueBytes and maxShares which are
 // properties of the scheme, and it exists because the per-value bounds are
@@ -271,8 +276,8 @@ func lockedBytes(n int) int {
 // page count — so stating it in the bytes of one particular host would make the
 // primitive's headline case fail on every other. A fixed 2 << 20 is 512 pages
 // on a 4 KiB-page host only: on a 16 KiB-page host the 255-share split of a
-// 32-byte root key costs the same 260 pages, which is 4,259,840 bytes and would
-// be refused; at 64 KiB it would miss by a factor of eight. 64 KiB pages are not
+// 32-byte root key costs 258 pages, which is 4,227,072 bytes and would be
+// refused; at 64 KiB it would miss by a factor of eight. 64 KiB pages are not
 // exotic — RHEL and CentOS Stream arm64 kernels ship with them.
 //
 // The page size comes from enclave.LockedSize(1), the allocator's own answer,
@@ -298,9 +303,9 @@ func lockedBytes(n int) int {
 // it names.
 //
 // The floor is the headline case this primitive exists to serve — the full
-// 255-share split of a 32-byte root key, which is 259 pages and does not fit
-// 256. A cap that refuses the operation the package is for is not a cap, it is
-// a bug; what follows is where the cap is put and why.
+// 255-share split of a 32-byte root key, which is 259 pages on a 4 KiB-page
+// host and does not fit 256. A cap that refuses the operation the package is
+// for is not a cap, it is a bug; what follows is where the cap is put and why.
 //
 // 512 pages is set at the natural edge of the regime the primitive serves: a
 // split whose ENCODED SHARE FITS ONE PAGE. That is every secret up to 3070
@@ -313,7 +318,8 @@ func lockedBytes(n int) int {
 // rather than a key. Envelope large payloads under a key that IS this size,
 // exactly as MaxSecretBytes says.
 //
-// Every one of those figures is a page count and holds at any page size.
+// Every one of those figures is for a 4 KiB-page host. Larger pages never cost
+// the same split more pages, so the budget admits at least as much there.
 //
 // This bounds ONE call: a process running several at once — or holding sets
 // after they return — still has to bound itself.
@@ -358,7 +364,7 @@ func maxShareSetBytesFor(pageSize int) int { return maxShareSetPages * pageSize 
 // first and rounding once at the end would price 255 four-byte share values at
 // 1020 bytes when the kernel charges 255 pages: measured against VmLck, a
 // 255-share split of a one-byte secret priced that way comes out 680x over its
-// own price — 1,044,480 charged against 1,536 priced. The per-share rounding,
+// own price — 1,044,480 charged against 1,532 priced. The per-share rounding,
 // not the secret size, is what dominates a wide split.
 //
 // There is no encoding-scratch term. Each share is encoded directly into its
@@ -453,6 +459,12 @@ type ProtectedShare struct {
 //     value has ALREADY BEEN WIPED — the locked-memory constructor wipes its
 //     source before reporting a refusal. Do NOT retry with the same buffer; it
 //     is zeroes. This is why the two are different types.
+//   - [enclave.ErrSourceReadOnly], returned as itself, means value is memory
+//     this process cannot write, such as a frozen enclave's view inside its
+//     WithBytes. go-enclave refuses it before allocating anything, because it
+//     cannot wipe it, so the value is LEFT AS IT WAS and its material is still
+//     resident: the caller still owns it and must release it. Pass a writable
+//     copy instead.
 //
 // The value must be syntactically valid standard base64 and no longer than the
 // encoding of a MaxSecretBytes payload; both are checked BEFORE any locked
@@ -475,7 +487,8 @@ func NewProtectedShare(index, threshold, total int, value []byte) (*ProtectedSha
 // value would exceed a's budget it returns a *ProtectedMemoryError matching
 // [enclave.ErrBudgetExhausted] under errors.Is — decided before any locked
 // memory is requested, and, as for every *ProtectedMemoryError, with value
-// ALREADY WIPED. The refusal fails this call alone; shares built earlier, from
+// ALREADY WIPED. A read-only value is refused with [enclave.ErrSourceReadOnly]
+// and left as it was, exactly as NewProtectedShare does. The refusal fails this call alone; shares built earlier, from
 // a or anywhere else, are untouched.
 //
 // A nil a is refused with [enclave.ErrNilAllocator] before value is touched,
@@ -535,6 +548,13 @@ func newProtectedShare(a enclave.Allocator, index, threshold, total int, value [
 	// kernel can decline, a budget can be exhausted, and this constructor runs on
 	// operator-supplied JSON at a recovery ceremony.
 	held, err := lockValue(a, value)
+	if errors.Is(err, enclave.ErrSourceReadOnly) {
+		// Refused before anything was wiped: value is left as it was, so it
+		// is NOT a ProtectedMemoryError. See the contract above. The sentinel
+		// itself, not err: an Allocator that delegates may have wrapped it,
+		// and the contract promises a caller that compares with ==.
+		return nil, enclave.ErrSourceReadOnly
+	}
 	if err != nil {
 		// NOT a ValidationError: value is wiped by now. See the contract above.
 		return nil, &ProtectedMemoryError{Op: "locking share value", Err: err}
@@ -1272,11 +1292,12 @@ func shareSetLockedBytes(raw []json.RawMessage) int {
 // carries ~48 bytes of JSON header on top of its value, and when the encoded
 // value is an exact multiple of the page size that header pushes every element
 // into an extra page. Priced per element, a 171-share set of 6142-byte secrets
-// costs 2,101,248 here and 1,429,504 in splitLockedBytes: SplitProtected admits
+// (threshold 2, 4 KiB pages) costs 2,101,248 here and 1,421,312 in
+// splitLockedBytes: SplitProtected admits
 // it and this refuses it, so a ceremony cannot read back a set the library
 // itself produced. Priced per value the two agree by construction — this sum is
 // exactly splitLockedBytes' total*lockedBytes(encoded) term, and that function
-// adds four more positive terms on top — so whatever a split admits, this
+// adds three more positive terms on top — so whatever a split admits, this
 // admits.
 //
 // The value is read out as a RAW token, so its length is the length of the
@@ -1404,9 +1425,8 @@ func unmarshalShareSet(a enclave.Allocator, data []byte) ([]*ProtectedShare, err
 		return nil, &ValidationError{Field: "shares", Reason: fmt.Sprintf(
 			"share set has %d shares, exceeding the maximum of %d", len(raw), maxShares)}
 	}
-	// Summed over the elements rather than taken from len(data): the same
-	// bound, but it cannot be evaded by whitespace accounting, and each
-	// element's length is an upper bound on the length of the value inside it.
+	// Summed over the value of each element rather than taken from len(data),
+	// which also counts whitespace and the other fields.
 	//
 	// PAGE-ROUNDED per element, because that is what the element will cost. Each
 	// one becomes exactly one enclave, and the kernel charges a whole page for
@@ -1476,9 +1496,12 @@ func validateShareHeader(index, threshold, total int) error {
 // second plaintext copy of the share payload, which is the one thing this type
 // exists to avoid, and the grammar is decidable from the encoded form alone.
 //
-// The grammar checked is exactly the one base64.StdEncoding.Decode accepts, so
-// a value that passes here is a value the combine paths can decode. That
-// includes non-canonical trailing bits in the final quantum (the low bits
+// The grammar checked is the one base64.StdEncoding.Decode accepts, less the
+// line breaks: the decoder skips '\r' and '\n' anywhere in its input, and this
+// refuses them, because MarshalJSON writes the value into a JSON string literal
+// unescaped. So CombineBytes accepts a value with a line break and
+// NewProtectedShare refuses it; every value that passes here is one the
+// combine paths can decode. The grammar includes non-canonical trailing bits in the final quantum (the low bits
 // dropped by the padding), which the standard-library decoder tolerates and
 // only StdEncoding.Strict rejects: refusing them here would reject shares the
 // decoder — and therefore CombineBytes — accepts, splitting the byte and

@@ -15,6 +15,7 @@
 package engine
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 	"runtime/debug"
@@ -140,6 +141,11 @@ func NewEngine(cfg config.HostConfig, ldb logdb.LogDB, sender MessageSender, bar
 	var globalRL *server.RateLimiter
 	if cfg.MaxTotalInMemLogSize > 0 && cfg.MaxTotalInMemLogSize != config.NoLimit {
 		globalRL = server.NewRateLimiter(cfg.MaxTotalInMemLogSize)
+		// The host limit counts the entries the log store holds as well
+		// as the unapplied ones.
+		if rep, ok := ldb.(logdb.LogMemoryReporter); ok {
+			globalRL.SetStoredSource(rep.TotalLogMemory)
+		}
 	}
 
 	// Compute tick interval from RTTMillisecond. Each Raft tick
@@ -242,6 +248,13 @@ func NewEngine(cfg config.HostConfig, ldb logdb.LogDB, sender MessageSender, bar
 	// needed by another shard's retained snapshot.
 	snapshots.nodes = e.loadedNodes
 
+	// The host's log limit lets the snapshot pool ask the shard holding the
+	// most stored bytes for a snapshot once the host passes half of it. 0 and
+	// NoLimit leave that check off.
+	if cfg.MaxTotalInMemLogSize != config.NoLimit {
+		snapshots.hostLogBytesLimit = cfg.MaxTotalInMemLogSize
+	}
+
 	return e
 }
 
@@ -282,6 +295,28 @@ func (e *Engine) SetShardBarriers(fn func(shardID uint64) SnapshotBarrier) {
 // Like SetShardBarriers, it must be called before Start().
 func (e *Engine) SetPlaintextHostRoute() {
 	e.snapshots.plaintextHostRoute = true
+}
+
+// HoldSnapshotPurge waits for an epoch purge in progress to finish and keeps
+// new ones from starting until release is called. The snapshot worker's
+// purge and the host's retention purge after a key rotation both hold it from
+// the floor scan to the key purge. RelocateReplica holds it
+// while it moves a replica's recorded snapshot path: a scan that captured the
+// replica at its old directory ends while that directory still exists, and a
+// later scan reads the new path from the LogDB.
+//
+// The wait ends with ctx: when ctx is done while the lock is held elsewhere,
+// HoldSnapshotPurge returns ctx's error and holds nothing. A holder whose
+// barrier provider blocks until shutdown therefore cannot stall a caller
+// that Close cancels. A free lock is taken even under a done ctx, so a done
+// ctx makes the call a try that never waits. The snapshot worker's purge
+// after a save does not wait: it is skipped while the lock is held. release
+// is idempotent.
+func (e *Engine) HoldSnapshotPurge(ctx context.Context) (release func(), err error) {
+	if !e.snapshots.holdPurge(ctx.Done()) {
+		return nil, ctx.Err()
+	}
+	return sync.OnceFunc(e.snapshots.releasePurge), nil
 }
 
 // GlobalSafePurgeFloor returns the minimum barrier epoch still required by
@@ -328,9 +363,9 @@ func (e *Engine) Start() {
 
 	// Start commit workers with restart-on-panic. If a commit worker
 	// panics, all shards assigned to it would stall permanently without
-	// restart logic. The restart loop clears commitPending on all nodes
-	// owned by this worker to unblock them, then restarts after a brief
-	// delay to avoid tight panic loops.
+	// restart logic. The restart loop clears commitPending on the nodes of the
+	// batch the panic cut short, then restarts after a brief delay to avoid
+	// tight panic loops.
 	for _, cw := range e.commitWorkers {
 		// A worker that exited abnormally once the engine is stopping still
 		// owes its shutdown drain: persisting and forwarding what is queued
@@ -341,10 +376,7 @@ func (e *Engine) Start() {
 		supervise.Supervise(&e.commitWg, cw.stopC,
 			func() { e.runCommitWorkerLoop(cw) },
 			func() {
-				supervise.RunResilient(func() {
-					for e.runCommitWorkerOnce(cw) {
-					}
-				})
+				supervise.RunResilient(func() { e.finishStoppedCommitWorker(cw) })
 			})
 	}
 
@@ -444,6 +476,9 @@ func (e *Engine) UnloadNode(shardID uint64) {
 		// incarnation's work, and keep an engine shutdown's.
 		node.unloaded.Store(true)
 		node.Stop()
+		// Drop the byte-snapshot retry record after the mark, so a snapshot
+		// finishing now cannot record one again.
+		e.snapshots.forgetByteRetry(node)
 		// A snapshot receive writing on this incarnation's behalf — its
 		// publish, or the record of an install raft adopted — finishes before
 		// a new incarnation can load LogDB and the snapshot tree.
@@ -502,8 +537,8 @@ func releaseGlobalRateLimitLocked(node *Node) {
 
 // DeliverMessage routes a WIRE-RECEIVED Raft message to the target shard's
 // node inbox for processing by the step worker. Returns true if the
-// message was delivered, false if the shard is not loaded or the
-// inbox is full.
+// message was delivered, false if the shard is not loaded, its node has
+// failed, or the inbox is full.
 //
 // This is the transport's entry point and the message is stamped
 // OriginRemote (see Node.Deliver). Locally injected control messages must
@@ -520,7 +555,8 @@ func (e *Engine) DeliverMessage(shardID uint64, msg proto.Message) bool {
 
 // DeliverLocal routes a message injected by this process to the target
 // shard's node inbox, stamping it OriginLocal. Returns true if the message
-// was delivered, false if the shard is not loaded or the inbox is full.
+// was delivered, false if the shard is not loaded, has failed (its inbox is
+// closed) or the inbox is full.
 //
 // Safe for concurrent use by multiple goroutines.
 func (e *Engine) DeliverLocal(shardID uint64, msg proto.Message) bool {
@@ -536,7 +572,8 @@ func (e *Engine) DeliverLocal(shardID uint64, msg proto.Message) bool {
 // it for an install whose verdict it awaits on that node: delivering by shard
 // ID lets a StopShard/StartShard during the receive hand the install to the
 // NEW node, which adopts it while the receive, waiting on the old one, is told
-// it was abandoned. A stopped node accepts nothing.
+// it was abandoned. A stopped or failed node accepts nothing: it reports
+// false, as it does for a full inbox.
 func (e *Engine) DeliverLocalTo(node *Node, msg proto.Message) bool {
 	if node == nil || node.IsStopped() {
 		return false
@@ -756,12 +793,26 @@ func settleWorkerExit(workerType string, workerID int, r any, settle func(cause 
 // panic. If the worker panics, the loop logs the panic with a full stack
 // trace, unblocks the nodes whose updates died with the panicking batch,
 // and restarts the worker after a brief delay. The loop exits cleanly when
-// the commit stop channel is closed.
+// the commit stop channel is closed; a stop that arrives while a panicked
+// worker is down still runs the shutdown drain (finishStoppedCommitWorker).
 func (e *Engine) runCommitWorkerLoop(cw *commitWorker) {
 	for e.runCommitWorkerOnce(cw) {
 		if !supervise.AwaitRestart(cw.stopC) {
+			e.finishStoppedCommitWorker(cw)
 			return
 		}
+	}
+}
+
+// finishStoppedCommitWorker runs a panicked commit worker's stop path until a
+// run ends normally: run sees stopC closed and drains commitC, persisting and
+// forwarding every queued update, then returns. A run that panics again drops
+// only the batch it held (its recovery unblocks those nodes), so the next run
+// drains what is left. Returning straight from runCommitWorkerLoop instead
+// left every update still queued in commitC unpersisted at shutdown, the drain
+// the engine's stop promises.
+func (e *Engine) finishStoppedCommitWorker(cw *commitWorker) {
+	for e.runCommitWorkerOnce(cw) {
 	}
 }
 
@@ -944,6 +995,29 @@ func (e *Engine) RequestSnapshot(shardID, replicaID uint64, node *Node, opt Snap
 // it to the state machine via Snapshotter.RecoverFromSnapshot.
 func (e *Engine) RequestSnapshotRecovery(shardID, replicaID uint64, node *Node) error {
 	return e.snapshots.requestRecovery(shardID, replicaID, node)
+}
+
+// DeferSnapshotRecovery leaves the recovery of the snapshot node's Raft log
+// adopted to the step worker, for a receive that could not queue it because a
+// running save holds the node's snapshotting slot. Raft has acknowledged the
+// install, so the leader does not send the snapshot again: without this the
+// replica would hold every entry above it, and apply nothing, until a restart.
+//
+// It arms node's recovery re-drive through recoveryRedrive.deferred, which
+// counts no attempt, and wakes the step worker; the worker queues the
+// recovery once the slot is free. It reports false, and arms nothing, when
+// node has stopped or holds no adopted snapshot ahead of its state machine.
+// Safe from any goroutine.
+func (e *Engine) DeferSnapshotRecovery(node *Node) bool {
+	if node == nil || node.IsStopped() {
+		return false
+	}
+	if _, holding := adoptedSnapshotIndex(node); !holding {
+		return false
+	}
+	node.redrive.deferred(time.Now())
+	e.workSignal.Notify(node.shardID)
+	return true
 }
 
 // FailShard trips node's shard-failure latch for a fault detected outside the

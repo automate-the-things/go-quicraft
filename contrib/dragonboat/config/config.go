@@ -58,7 +58,7 @@ type Config struct {
 	PreVote bool
 
 	// ElectionRTT is the election timeout measured in multiples of
-	// RTTMillisecond. Must be greater than HeartbeatRTT.
+	// RTTMillisecond. Must be greater than 2 * HeartbeatRTT.
 	ElectionRTT uint64
 
 	// HeartbeatRTT is the heartbeat interval measured in multiples of
@@ -66,7 +66,11 @@ type Config struct {
 	HeartbeatRTT uint64
 
 	// SnapshotEntries is the number of applied entries between automatic
-	// snapshots. Set to 0 to disable automatic snapshots.
+	// snapshots. Set to 0 to turn off the entry-count trigger. Unlike
+	// Dragonboat, 0 does not turn off every automatic snapshot: the byte
+	// triggers stay on, so a shard still snapshots when its log reaches
+	// half of MaxInMemLogSize, or when the host's logs pass half of the
+	// host-wide log limit (quicraft HostConfig.MaxTotalInMemLogSize).
 	SnapshotEntries uint64
 
 	// CompactionOverhead is the number of entries to retain after log

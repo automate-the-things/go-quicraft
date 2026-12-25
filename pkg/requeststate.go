@@ -373,8 +373,15 @@ func (rs *RequestState) ResultC() <-chan RequestResult {
 // carries Value=0 and nil Data because the state machine has not yet applied
 // the entry. Returns nil if the RequestState has been released.
 //
-// CommittedC is only signaled when NotifyCommit is enabled on the host.
-// When NotifyCommit is disabled, this channel never receives a value.
+// CommittedC is only signaled when HostConfig.NotifyCommit is set. When it
+// is unset, this channel never receives a value. A request that fails before
+// its entry is saved locally never signals CommittedC, and its error arrives
+// on ResultC only. A signal on CommittedC is not a final outcome: the request
+// can still fail afterwards, and that error arrives on ResultC. A caller
+// waiting for the early notification must therefore select on ResultC as
+// well, or it waits forever on a failed request. A request Propose refuses
+// returns its error from Propose; there may then be no RequestState to wait
+// on.
 func (rs *RequestState) CommittedC() <-chan RequestResult {
 	if rs.released.Load() {
 		return nil

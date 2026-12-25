@@ -1,6 +1,6 @@
 # Membership changes: API
 
-> **Status: NORMATIVE** · Scope: go-quicraft membership · Last verified: 2026-11-12
+> **Status: NORMATIVE** · Scope: go-quicraft membership · Last verified: 2026-12-23
 > Conflicts with this document are defects. Fix them here first.
 > Go blocks are excerpts: declarations quoted from the package, and fragments
 > that compile against the public API once `host`, `ctx`, `shardID` and the
@@ -16,9 +16,6 @@ go-quicraft is a library. The Go API is the API.
 | QUIC | a committed `proto.ConfigChange` replicates like any other entry, and `proto.Membership` travels inside snapshots. There is no membership RPC. |
 | Unix socket / REST / gRPC / MCP | n/a: this repository serves none of them |
 
-These are not missing-capability rows. The feature is part of the go-quicraft
-Raft row, which the portfolio register marks as consumed by implementing
-interfaces rather than by calling a client.
 
 ## Go API
 
@@ -27,24 +24,29 @@ Import: `github.com/jeremyhahn/go-quicraft/pkg` (package `quicraft`).
 Every change below is proposed to the shard's current leader and takes a
 `configChangeIndex`: pass `Membership.ConfigChangeID` read immediately before
 the call. A non-zero value that does not match the shard's current
-configuration is refused with `*StaleConfigChangeError`; 0 skips the check.
-`Sync*` forms block until the change commits. A context without a deadline is
+configuration is refused with `*StaleConfigChangeError`; 0 skips the check,
+unless an add passes `WithBoundConfigChangeIndex()`. The Host makes the check
+when it takes the request, and the leader repeats it right before the change
+enters the log. `Sync*` forms block until the change commits. A context without a deadline is
 bounded by the host's 5-minute pending-request backstop.
 
 ### Capability: add a voting member
 
 ```go
-func (h *Host) RequestAddNode(ctx context.Context, shardID, replicaID uint64, addr string, configChangeIndex uint64) (*RequestState, error)
-func (h *Host) RequestAddNodeWithIdentity(ctx context.Context, shardID, replicaID uint64, addr, identity string, configChangeIndex uint64) (*RequestState, error)
-func (h *Host) SyncRequestAddNode(ctx context.Context, shardID, replicaID uint64, addr string, configChangeIndex uint64) error
-func (h *Host) SyncRequestAddNodeWithIdentity(ctx context.Context, shardID, replicaID uint64, addr, identity string, configChangeIndex uint64) error
+type ConfigChangeOption func(*configChangeOptions)
+func WithBoundConfigChangeIndex() ConfigChangeOption // check configChangeIndex even when it is 0
+
+func (h *Host) RequestAddNode(ctx context.Context, shardID, replicaID uint64, addr string, configChangeIndex uint64, opts ...ConfigChangeOption) (*RequestState, error)
+func (h *Host) RequestAddNodeWithIdentity(ctx context.Context, shardID, replicaID uint64, addr, identity string, configChangeIndex uint64, opts ...ConfigChangeOption) (*RequestState, error)
+func (h *Host) SyncRequestAddNode(ctx context.Context, shardID, replicaID uint64, addr string, configChangeIndex uint64, opts ...ConfigChangeOption) error
+func (h *Host) SyncRequestAddNodeWithIdentity(ctx context.Context, shardID, replicaID uint64, addr, identity string, configChangeIndex uint64, opts ...ConfigChangeOption) error
 ```
 
 | | |
 |---|---|
 | Request | the shard, the new replica ID, its advertised address, its node identity, and the `configChangeIndex` |
 | Response | a `*RequestState`, or only an error from the `Sync` form |
-| Errors | see [Errors](#errors); before validation also `ErrCanceled` / `ErrTimeout` (a context already done: nothing is submitted), `ErrClosed`, `ErrDraining`, `ErrShardNotFound` (the shard is not running on this host), `ErrBarrierSealed`, `*NotLeaderError`, `ErrSystemBusy` (global rate limiter, or a full proposal queue), `ErrShardNotReady`, `ErrShardFailed` (the shard halted) |
+| Errors | see [Errors](#errors); before validation also `ErrCanceled` / `ErrTimeout` (a context already done: nothing is submitted), `ErrClosed`, `ErrDraining`, `ErrShardNotFound` (the shard is not running on this host), `ErrShardPaused`, `ErrBarrierSealed`, `*NotLeaderError`, `ErrSystemBusy` (global rate limiter, or a full proposal queue), `ErrShardNotReady`, `ErrShardFailed` (the shard halted) |
 | Permission | none in this library; the caller must be talking to the leader |
 
 `identity` is the SPKI pin the transport derives from the peer's mTLS leaf,
@@ -57,18 +59,23 @@ hosts.
 
 `AddNode` on an existing observer promotes it to a voter in place.
 
+A shard that has had no config change reports `ConfigChangeID` 0. Pass
+`WithBoundConfigChangeIndex()` with every add, so that the first one is guarded
+like the rest. Removals and witness-policy changes take no option: with an
+index of 0 they are not guarded.
+
 ### Capability: add an observer or a witness
 
 ```go
-func (h *Host) RequestAddObserver(ctx context.Context, shardID, replicaID uint64, addr string, configChangeIndex uint64) (*RequestState, error)
-func (h *Host) RequestAddObserverWithIdentity(ctx context.Context, shardID, replicaID uint64, addr, identity string, configChangeIndex uint64) (*RequestState, error)
-func (h *Host) SyncRequestAddObserver(ctx context.Context, shardID, replicaID uint64, addr string, configChangeIndex uint64) error
-func (h *Host) SyncRequestAddObserverWithIdentity(ctx context.Context, shardID, replicaID uint64, addr, identity string, configChangeIndex uint64) error
+func (h *Host) RequestAddObserver(ctx context.Context, shardID, replicaID uint64, addr string, configChangeIndex uint64, opts ...ConfigChangeOption) (*RequestState, error)
+func (h *Host) RequestAddObserverWithIdentity(ctx context.Context, shardID, replicaID uint64, addr, identity string, configChangeIndex uint64, opts ...ConfigChangeOption) (*RequestState, error)
+func (h *Host) SyncRequestAddObserver(ctx context.Context, shardID, replicaID uint64, addr string, configChangeIndex uint64, opts ...ConfigChangeOption) error
+func (h *Host) SyncRequestAddObserverWithIdentity(ctx context.Context, shardID, replicaID uint64, addr, identity string, configChangeIndex uint64, opts ...ConfigChangeOption) error
 
-func (h *Host) RequestAddWitness(ctx context.Context, shardID, replicaID uint64, addr string, configChangeIndex uint64) (*RequestState, error)
-func (h *Host) RequestAddWitnessWithIdentity(ctx context.Context, shardID, replicaID uint64, addr, identity string, configChangeIndex uint64) (*RequestState, error)
-func (h *Host) SyncRequestAddWitness(ctx context.Context, shardID, replicaID uint64, addr string, configChangeIndex uint64) error
-func (h *Host) SyncRequestAddWitnessWithIdentity(ctx context.Context, shardID, replicaID uint64, addr, identity string, configChangeIndex uint64) error
+func (h *Host) RequestAddWitness(ctx context.Context, shardID, replicaID uint64, addr string, configChangeIndex uint64, opts ...ConfigChangeOption) (*RequestState, error)
+func (h *Host) RequestAddWitnessWithIdentity(ctx context.Context, shardID, replicaID uint64, addr, identity string, configChangeIndex uint64, opts ...ConfigChangeOption) (*RequestState, error)
+func (h *Host) SyncRequestAddWitness(ctx context.Context, shardID, replicaID uint64, addr string, configChangeIndex uint64, opts ...ConfigChangeOption) error
+func (h *Host) SyncRequestAddWitnessWithIdentity(ctx context.Context, shardID, replicaID uint64, addr, identity string, configChangeIndex uint64, opts ...ConfigChangeOption) error
 ```
 
 | Role | Votes | Stores log | Serves reads | Proposes |
@@ -85,7 +92,8 @@ tracks, observers and witnesses included, and `ReplicaProgress.Role` is one of
 `ReplicaRoleVoter`, `ReplicaRoleObserver` or `ReplicaRoleWitness`. An embedder
 replacing a replica by learner-then-promote waits for the observer's `Match` to
 reach the leader's index before the promoting `AddNode`. `Replicas` is empty on
-a follower and for the first call on a shard; the full type is in
+a follower, on a paused replica, on one held on a log write the sealed barrier
+refused, and for the first call on a shard; the full type is in
 [`../multi-group-host/api.md`](../multi-group-host/api.md#replicaprogress).
 `Host.DiagRemotes` renders the same state as text with a `role=` field.
 
@@ -134,8 +142,19 @@ type Membership struct {
     Removed           map[uint64]struct{}
     Identities        map[uint64]string   // committed node identity per replica
     RemovedIdentities map[uint64]string   // banned identities, never evicted
-    // plus the replicated witness policy (MaxWitnesses,
-    // RequireFullReplicaMajority) and session policy fields
+
+    // replicated witness policy
+    MaxWitnesses               uint64
+    RequireFullReplicaMajority bool
+
+    // replicated session policy
+    SessionExpiryEntries   uint64
+    MaxTotalSessions       uint64
+    MaxResponsesPerSession uint64
+    MaxSessionsPerOwner    uint64
+
+    // the shard's committed wire version, 0 before any switch
+    WireVersion uint64
 }
 ```
 
@@ -156,9 +175,13 @@ These do not reach consensus. They act on this node's own copy, and
 `RemoveData` deletes it. Remove the replica from the cluster first, then stop
 it, then remove its data.
 
-- `RemoveData` on a running replica returns `*ShardNotStoppedError`; while a
-  start or import holds the shard it returns `ErrShardNotReady` or
-  `ErrImportInProgress`.
+- `RemoveData` on a running replica returns `*ShardNotStoppedError`, and so
+  does one called before the stopped state machine's `Close` has returned.
+  While the replica is still stopping, or a start holds the shard, it returns
+  `ErrShardNotReady`; while an import does, `ErrImportInProgress`. Wait for the
+  stop to finish and call it again.
+- A removal that fails part-way has recorded its intent durably. Call
+  `RemoveData` again to finish it.
 - `RemoveData` retires the replica ID on this host. From then on `StartShard`
   refuses it with `*ReplicaRetiredError` (matches `ErrReplicaRetired`), and
   `ImportSnapshot` finds no data to import into (`ErrShardNotFound`). The
@@ -166,7 +189,7 @@ it, then remove its data.
   Raft never lets a removed replica return under the same ID. Rejoin under a
   new replica ID.
 - `StopReplica` returns `*ReplicaNotFoundError` when this host runs a different
-  replica of the shard.
+  replica of the shard, and `ErrShardNotFound` when it runs none.
 
 ### Capability: transfer leadership
 
@@ -174,7 +197,14 @@ it, then remove its data.
 func (h *Host) RequestLeaderTransfer(ctx context.Context, shardID, targetReplicaID uint64) error
 ```
 
-Not a membership change, but the operation you run before removing a leader.
+Not a membership change, but the operation you run before removing a leader. It
+returns once the request is queued, before leadership has moved: poll
+`Host.LeaderID` until it names the target. Naming the current leader is a no-op
+that succeeds. A target that is 0, removed, an observer or a witness is refused
+with `*InvalidMemberError`, and one the shard does not know with
+`*ReplicaNotFoundError`. It also returns `*NotLeaderError`, `ErrShardFailed`
+(whatever the target), `ErrShardPaused`, `ErrShardNotReady`, `ErrSystemBusy`, `ErrShardNotFound`, `ErrClosed`, and
+`ErrCanceled` or `ErrTimeout` when `ctx` has ended.
 
 ### Errors
 
@@ -187,13 +217,15 @@ may still commit. Re-read the membership with `SyncGetShardMembership` before
 proposing again; a retry against a configuration the change already altered is
 refused with `*StaleConfigChangeError` when it carries the old
 `configChangeIndex`. A refusal from the table below is definite (nothing
-entered the log) and is never wrapped; `ErrRejected` is delivered through the
-`*RequestState` rather than returned by the call.
+entered the log) and is never wrapped. `ErrRejected` is delivered through the
+`*RequestState` rather than returned by the call; `*StaleConfigChangeError` can
+arrive either way, because the leader checks the index again.
 
 | Error | Meaning |
 |---|---|
 | `*StaleConfigChangeError` (`ErrStaleConfigChange`) | the `configChangeIndex` did not match; another change landed first. Re-read `Membership.ConfigChangeID` and retry. |
 | `ErrRejected` | another config change is still uncommitted. Retry once it commits. |
+| `ErrTransferInProgress` | a leadership transfer is running. It is temporary; retry. |
 | `ErrMemberIdentityRequired` | an add without a node identity on a host with a transport |
 | `ErrRemovedMemberIdentity` | the add binds an identity this shard has removed, under any replica ID; see `Membership.RemovedIdentities` |
 | `ErrDuplicateMemberAddress` | the add names a new replica at an address another active member holds |
@@ -212,14 +244,17 @@ entered the log) and is never wrapped; `ErrRejected` is delivered through the
 | `*ShardNotStoppedError` | a local data operation on a running replica |
 | `*EmptyMembersError`, `*SelfNotInMembersError`, `*InvalidMemberError` | `StartShard` was given an unusable founding member map |
 | `*NonVotingRoleInMembersError` (`ErrNonVotingRoleInMembers`) | `StartShard`, on a first start, for a replica configured as observer or witness that is also listed in the founding member map |
-| `*CorruptConfigEntryError`, `*BootstrapEntryMissingError` | the log's own membership record is unreadable or absent; the shard cannot start |
+| `ErrCorruptConfigEntry`, `*BootstrapEntryMissingError` | inside a `*HostInitError` from `StartShard`: a membership record in the replica's own log is unreadable or absent; the shard cannot start |
+| `*CorruptConfigEntryError`, or a `*CommitError` that matches `ErrCorruptConfigEntry` | on a running shard, through `OnShardFailed`: a committed membership record is unreadable; the shard has failed |
 | `*UnauthorizedMessageError` | an inbound snapshot transfer from a sender not authorized for the shard. Ordinary Raft messages from such a sender are dropped and counted, not returned. |
 
 ### Wire types
 
 ```go
 proto.ConfigChange                 // Type: AddNode | RemoveNode | AddNonVoting |
-                                   //       AddWitness | UpdateWitnessPolicy
+                                   //       AddWitness | UpdateWitnessPolicy |
+                                   //       UpdateWireVersion (proposed by the leader
+                                   //       itself, no Host method)
 proto.Membership                   // replicated configuration
 const proto.EntryInitialMembership uint64 = 4
 const proto.MaxNodeIdentityLength = 256
@@ -244,7 +279,8 @@ transport; whatever the caller puts there is overwritten.
 
 - `proto.Membership` carries a persisted-scoped version byte
   (`membershipFormatVersion` = 1), a separate namespace from
-  `proto.WireVersion`, gated on exact equality. It is stamped into the WAL,
+  `proto.WireVersion`. A decoder accepts the current and the previous revision
+  (both 1 today) and refuses any other. It is stamped into the WAL,
   snapshot records, exported artifacts, and the `EntryInitialMembership` entry
   at log index 1. See
   [`../wire-protocol/architecture.md`](../wire-protocol/architecture.md).

@@ -2,7 +2,7 @@
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg/session.go`,
 > `pkg/internal/session`, and the session fields of `pkg/proto` ·
-> Last verified: 2026-10-13
+> Last verified: 2026-12-23
 > Conflicts with this document are defects. Fix them here first.
 
 ## The problem
@@ -86,6 +86,13 @@ the whole lifecycle is ordered by the log:
 | `NotSessionManagedClientID` | 0 | no session; the entry bypasses dedup |
 | `SessionSeriesIDForRegister` | `MaxUint64 - 1` | register this session |
 | `SessionSeriesIDForUnregister` | `MaxUint64` | unregister it |
+
+Two client IDs are reserved. Zero is `NotSessionManagedClientID`. The other is
+`sm.ResultSessionExpired` (`MaxUint64 - 2`): a registration's apply answer is
+the client ID itself, so a session with that ID would read as expired although
+it is registered. `NewSession` draws again when the CSPRNG returns either, and
+`RegisterSession` refuses either with a `*SessionError` wrapping
+`ErrInvalidSession`. `CloseSession` still accepts the reserved ID.
 
 `Entry.RespondedTo` carries the highest series the client has acknowledged,
 which lets the cache release entries without a separate round trip.

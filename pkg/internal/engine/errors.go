@@ -688,10 +688,14 @@ func (e *NodeNotLoadedError) Error() string {
 	return fmt.Sprintf("engine: node not loaded for shard %d", e.ShardID)
 }
 
-// MessageHandleError is returned when Peer.Handle fails to process an
-// incoming Raft message. This error is non-fatal and logged at warn
-// level for observability. It typically indicates a message from a
-// stale term, an unknown sender, or a corrupted message.
+// MessageHandleError describes a failure of Peer.Handle to process an
+// incoming Raft message. Nothing returns it today: an error from Peer.Handle
+// is logged, at a level that depends on the path. For a message handled from
+// the inbox (drainAndHandleInbox) a refusal for full log memory
+// (raft.ErrLogMemoryFull) is logged at DEBUG and every other error at WARN.
+// For a message held while a commit was pending (commitPendingPhase1Locked,
+// commitPendingPhase2Locked) every error is logged at WARN, that refusal
+// included.
 type MessageHandleError struct {
 	ShardID   uint64
 	ReplicaID uint64

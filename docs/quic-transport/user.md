@@ -1,7 +1,7 @@
 # QUIC Transport — Usage
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg/internal/transport` and its
-> configuration surface · Last verified: 2026-10-13
+> configuration surface · Last verified: 2026-12-25
 > Conflicts with this document are defects. Fix them here first.
 
 You deal with the transport in four ways: giving it certificates, giving every
@@ -60,8 +60,9 @@ The leaf must be issued for the node's existing key, because the key is the
 node's identity (next task). A refused reload returns `*MTLSReloadError` and
 leaves the old material in force. New handshakes use the new material right
 away. Connections that are already up keep theirs until they reconnect. To
-replace the CA itself, follow the three-step
-[CA rollover runbook](ca-rollover.md). A node reloaded out of order refuses
+replace the CA itself, follow the
+[CA rollover runbook](ca-rollover.md): three steps, and a fourth when a mode
+that consults CRLs is on. A node reloaded out of order refuses
 its peers.
 
 ## Task: give every member its identity
@@ -123,7 +124,8 @@ it will take your cluster down if the CRL file goes missing.
 Every CA in the bundle that issues peer leaves needs its CRL loaded, as its
 own file in `CRLPaths` or as another PEM block in a configured file. Under
 enforcement a leaf whose issuer signed none of the loaded CRLs is refused
-with `ErrNoCRLForIssuer`. A running node reads only the `CRLPaths` it started
+with `ErrNoCRLForIssuer`. (The error names in this section appear only as log
+text; see the API page.) A running node reads only the `CRLPaths` it started
 with, so a new path needs a restart; a new block in a configured file is
 read at the next poll. See
 [A CRL error per mode](api.md#a-crl-error-per-mode) for what each mode does.
@@ -161,7 +163,7 @@ peer loses its existing sessions too.
 The defaults suit an ordinary cluster. The ones worth revisiting:
 
 ```go
-cfg.TransportConfig.UDPRecvBufSize = 7 << 20 // the default; negative leaves the OS default, usually far smaller
+cfg.TransportConfig.UDPRecvBufSize = 7 << 20 // the default; a lower setting does not save memory, see below
 cfg.TransportConfig.UDPSendBufSize = 7 << 20
 cfg.TransportConfig.MessageReceiveBudgetFrames = 4 // or set MaxMessageReceiveMemory outright
 cfg.TransportConfig.MaxSnapshotReceiveRate = 256 << 20
@@ -184,11 +186,24 @@ Two things people get wrong:
   peer may hold at most a quarter of the budget, never less than one
   maximum-size frame. The budget also sets each connection's QUIC receive
   window (budget divided by `MaxIncomingConnections`, between 8 MB and 32 MB).
-  On long fat links, 10 GbE beyond about 7 ms RTT, raise it or lower
-  `MaxIncomingConnections`.
+  At the defaults the quotient is 2 MB, so the window is the 8 MB floor. It
+  grows only when the budget passes 2 GB at 256 connections, or
+  `MaxIncomingConnections` falls below 64 at 512 MB. A larger window helps
+  many shards that share one connection on a long fat link, 10 GbE beyond
+  about 7 ms RTT. Each stream keeps a fixed 8 MB maximum, so one shard's
+  stream or one snapshot does not get faster. No metric counts the frames
+  dropped for a full budget; watch the log for WARN lines that end in
+  `receive memory budget exhausted`.
 - **Raising `UDPRecvBufSize` above the kernel maximum silently clamps.** On
-  Linux, check `net.core.rmem_max` and `net.core.wmem_max`; a refused
-  `setsockopt` is logged at WARN and the OS default is used.
+  Linux, check `net.core.rmem_max` and `net.core.wmem_max`: a request over the
+  maximum is cut to it with no error and no go-quicraft WARN. `quic-go` writes
+  one line through the standard `log` package (`failed to sufficiently
+  increase receive buffer size`) when the buffer stays too small. A smaller or
+  negative setting does not keep a small buffer, because `quic-go` still tries
+  to raise it to 7 MiB. The default
+  buffers are 7 MiB (7340032 bytes) each. Set both ceilings at least that high:
+  `sudo sysctl -w net.core.rmem_max=7340032 net.core.wmem_max=7340032`. To keep
+  them after a reboot, put the two settings in a file in `/etc/sysctl.d/`.
 
 Leave `Enable0RTT` off. 0-RTT data is replayable, the transport never sends
 early data, and it refuses message frames and snapshots that arrive over it,
@@ -209,11 +224,28 @@ The transport's internals are not exported. You see it through the
   membership; it is never routine.
 - **`IncMessagesDropped` with `identity_mismatch`** is the outbound side: the
   peer at a replica's address does not present that replica's identity.
-- **`OnConnectionFailed`** fires for every failed dial, TLS refusals included.
-- **`OnPeerVerificationFailed`** fires for every peer the peer-verification
-  hook refused, in either direction; see the next task.
+- **`OnConnectionFailed`** fires when a dial fails after its address resolved,
+  TLS refusals included, and, with a nil `Err`, when the 30-second sweep finds
+  an established outbound connection dead; a loss that a send notices first is
+  followed by a re-dial without this event. A peer name that does not resolve
+  delivers no event: a dropped message batch shows as `IncMessagesDropped` with
+  `stream_unavailable` and a DEBUG log line, and a snapshot that cannot be sent
+  shows as the WARN log line `snapshot send failed`.
+- **`OnPeerVerificationFailed`** (not in 1.0.0-rc.2) fires for every peer the
+  peer-verification exchange refused, in either direction: a proof that is
+  missing, malformed, too large or of an unknown version, a hook that refuses
+  or fails, an exchange that runs out of time with the connection still open, a
+  0-RTT connection, and a peer that refused this host
+  (`PeerVerificationRefusedByPeer`). It does not fire when the connection itself
+  ends during the exchange: the peer closed it, the network was lost, or this
+  host is stopping. Such a connection is still not admitted, but it is not
+  logged or counted as a protocol violation; a dial that ends this way is
+  reported to `OnConnectionFailed` only. See the next task.
 
 ## Task: verify every peer with a hook
+
+**Not in 1.0.0-rc.2.** Builds of `main` after it have this hook; 1.0.0-rc.2
+has no `WithPeerVerifier`, so the code below does not compile against it.
 
 A host can require, on top of mTLS, that every peer proves something about
 the connection it is on: for example a post-quantum signature from the host's
@@ -241,14 +273,18 @@ Things to plan for:
   three-replica shard cannot commit while its middle node restarts. Build a
   cluster that must not pause with the hook from the start, or convert it
   with every node stopped.
-- **Stay inside the dial timeout.** `Prove` and `Verify` run once per
-  connection, bounded by the transport's 5-second dial timeout. A node that restarts
-  makes one proof for each peer in each direction at once; a signer slower
-  than the timeout refuses every peer (`PeerVerificationTimedOut`).
+- **Stay well inside the dial timeout.** The whole exchange shares one
+  5-second dial timeout: the handshake, the dialer's `Prove`, the acceptor's
+  `Verify`, the acceptor's `Prove` and the dialer's `Verify` run one after
+  another. A signer that takes more than about 2.5 seconds refuses every peer
+  (`PeerVerificationTimedOut`). A node that restarts makes one proof for each
+  peer in each direction at once, so measure the signer under that load.
 - **Checked once per connection.** A proof is not checked again while the
-  connection lives. To cut a peer off later, revoke its certificate or remove
-  it from the membership. `ReloadMTLS` does not re-run the exchange on live
-  connections; the next connection runs it under the new material.
+  connection lives. To cut a peer off later and keep it a member, make the
+  hook refuse its identity, then close its connections (next task). To cut
+  it off for good, revoke its certificate or remove it from the membership.
+  `ReloadMTLS` does not re-run the exchange on live connections; the next
+  connection runs it under the new material.
 - **Watch `OnPeerVerificationFailed`.** On an ordinary cluster it never
   fires; each event carries a `*quicraft.PeerVerificationError` naming the
   peer, the direction, the reason and the hook's own error. The peer is told
@@ -256,6 +292,35 @@ Things to plan for:
 
 `NewHost` refuses a nil hook (`ErrNilPeerVerifier`) and a hook on a host
 without a transport (`ErrPeerVerifierWithoutTransport`).
+
+## Task: cut one member off
+
+To make a member prove itself again, or to shut it out while it stays a
+member, close its connections on each host:
+
+```go
+v.Refuse(identity) // your hook: Verify now refuses this identity
+n, err := host.CloseMemberConnections(identity)
+```
+
+Change what the hook answers first, then call: a connection that was not yet
+registered when the call looked for connections of its kind (dialed or accepted)
+is not closed, but its `Verify` starts after that look, which can be before the
+call returns, and sees the new answer. In `Verify`,
+`quicraft.NodeIdentityFromCertificate(chain[0])` names the peer, in the form
+`Host.NodeIdentity()` reports. The call closes connections with that one
+member only, in both directions, and only on the host it runs on; call it on
+every host to cut the member off from all of them. A string that is not an
+identity returns `ErrInvalidNodeIdentity`.
+
+What the member sees: its connections close with code `0xB`; its next send
+dials at once. The same holds for a dial of its own that the call caught in the
+proof exchange: it fails as a lost connection, not as a refusal, unless the
+member's own hook refused or failed, or its connection was more than 100 ms late
+in reporting the close; then it waits one second. If the host now refuses it, it
+is refused at the proof exchange (code `0xA`) and dials again once a second. A snapshot being sent to it is
+aborted and sent again. Once the hook accepts it again it reconnects and
+catches up; nothing has to be added back.
 
 ## Task: run without a transport
 
@@ -285,8 +350,8 @@ If you deploy into a FIPS-regulated environment, this is the decision to make.
 
 ### What works, measured
 
-Measured with `quic-go` v0.62.0, `-tags fips`, real handshakes and
-live three- and five-node clusters:
+Measured with `-tags fips`, real handshakes and live three- and five-node
+clusters:
 
 | | `fips140=on` | `fips140=only` |
 |---|---|---|
@@ -305,9 +370,12 @@ go-quicraft is a library, so the build tag and the environment belong to your
 binary:
 
 ```bash
-go build -tags fips -o your-service ./cmd/your-service
-GOFIPS140=latest GODEBUG=fips140=only ./your-service
+GOFIPS140=latest go build -tags fips -o your-service ./cmd/your-service
+GODEBUG=fips140=only ./your-service
 ```
+
+`GOFIPS140` is read by `go build`, not by the running program.
+`go version -m your-service` shows the value the binary was built with.
 
 ```go
 cfg.TransportConfig.RevocationConfig = &config.RevocationConfig{
@@ -326,7 +394,7 @@ checking at all. That is a security tradeoff, not a FIPS one; see
 Four requirements. Three make it approved-only; the second is defence in
 depth, and you want it anyway:
 
-1. **`quic-go` v0.60.0 or later.** go-quicraft requires v0.65.0. Below v0.60.0
+1. **`quic-go` v0.60.0 or later.** go-quicraft requires v0.67.0. Below v0.60.0
    the process panics constructing the initial packet-protection AEAD, before
    any handshake.
 2. **`-tags fips`.** Not for the curve list: Go filters X25519 out of the
@@ -338,8 +406,8 @@ depth, and you want it anyway:
    environment or stored metadata can reach them. Untagged, they are present
    and refused at runtime (`ErrKDFNotFIPSApproved`). Absence beats refusal,
    and this is the only combination the project's gate tests.
-3. **`GODEBUG=fips140=only`** with `GOFIPS140=latest`. `on` loads the module
-   but still permits non-approved algorithms, so it proves less than it looks.
+3. **`GODEBUG=fips140=only`** in a binary built with `GOFIPS140`. `on` loads the
+   module but still permits non-approved algorithms, so it proves less than it looks.
 4. **Revocation `Mode: "crl"`.** This is the one that is easy to miss, because
    the default (`any`) reaches OCSP whenever a responder URL is configured.
 
@@ -454,19 +522,36 @@ the original key, or remove and re-add the replica with the new identity. (If
 the binding was committed after the snapshot the restart recovered from, the
 host starts and logs the same message at ERROR instead.)
 
-**Heartbeats look delayed under load.** They should not be: stream 0 is
-reserved for heartbeats and they ride a priority channel drained ahead of data.
-If you see it anyway, look at `queue_full` drops and at whether the process is
-CPU-starved.
+**Heartbeats look delayed under load.** Stream 0 is reserved for heartbeats,
+and they ride a priority channel. The one send worker per peer drains it ahead
+of data and after each data frame. A heartbeat can wait for the data frame being
+written, for the heartbeats being written before it, and for one more data frame
+when it is queued while those heartbeats go out. When there is no open
+connection or stream, it also waits for the dial or the stream open, which comes
+before the 2 s write deadline is set. If you see longer delays, look at
+`queue_full` drops and at whether the process is CPU-starved.
+
+**Replication to a peer on a slow link never catches up, and the connection is
+re-dialed over and over.** Each frame must be written within the 2 s send
+deadline. A frame can hold up to 16 MiB, and with the default
+`MaxApplyEntrySize` (about 16 MB) a single Replicate message can fill it. That
+needs about 8 MB/s (64 Mbit/s) to the peer for incompressible entries. On a
+slower link lower `MaxApplyEntrySize` to about the link's rate × 2 s, with
+margin. The first entry of a message is always sent whole, even when it is larger
+than `MaxApplyEntrySize`, so size `MaxProposalPayloadSize` together with it to
+keep single proposals under that size too. The
+setting bounds each message, not each frame: several messages queued for
+one peer at once can still be packed into one frame of up to 16 MiB.
 
 **A recovering follower saturates the link.** That is what
 `MaxSnapshotReceiveRate`, `MaxConcurrentSnapshotReceives` and
 `MaxSnapshotReceiveMemory` bound. Snapshot transfers use their own streams
 outside the stream pool, so they do not block replication, but they use the
-bandwidth you allow them.
+bandwidth you allow them. The rate applies to each transfer, so the total is
+the rate times `MaxConcurrentSnapshotReceives`: 1 GB/s by default.
 
 **The process panics inside the QUIC library under `GODEBUG=fips140=only`.**
-Your `quic-go` is older than v0.60.0. go-quicraft requires v0.65.0, so this
+Your `quic-go` is older than v0.60.0. go-quicraft requires v0.67.0, so this
 means a `replace` directive or a downgrade in the embedding module.
 
 **The process panics with `crypto/sha1: use of SHA-1 is not allowed` under
@@ -475,7 +560,10 @@ revocation `Mode: "crl"` and it is never computed. See
 [Choose a FIPS mode](#task-choose-a-fips-mode).
 
 **`inbound frame header rejected` with an unsupported version, or decode
-errors between nodes.** The two binaries were built from different commits.
-Until the first production release, formats are pinned at version 1 and changed
-in place, so builds from different commits may disagree on layout while both
-stamp 1. Rebuild every node from one commit.
+errors between nodes.** The two binaries do not read each other's wire format.
+Each build accepts its own wire version and the previous one; a release that
+changes a layout moves the version, so an unsupported version means the two
+releases are too far apart. A decode error under a matching version means a node
+runs an unreleased build: two such builds can differ in layout and stamp the
+same version. Run one release on every node; see
+[format versioning](../compatibility/architecture.md#format-versioning).

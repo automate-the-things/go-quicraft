@@ -23,6 +23,8 @@ import (
 	"log/slog"
 	"strings"
 	"testing"
+
+	"github.com/jeremyhahn/go-enclave"
 )
 
 // destroyAll releases every share in a set. Locked memory is a finite kernel
@@ -153,6 +155,124 @@ func TestNewProtectedShare_WipesSource(t *testing.T) {
 	}
 	if !bytes.Equal(valueCopy(share), want) {
 		t.Errorf("protected value = %q, want %q", valueCopy(share), want)
+	}
+}
+
+// TestNewProtectedShare_ReadOnlySourceIsLeftAsItWas pins the third ownership
+// outcome. go-enclave refuses a source it cannot write with
+// [enclave.ErrSourceReadOnly] BEFORE it wipes anything, so the value is left as
+// it was. Reporting that as a *ProtectedMemoryError, whose contract says the
+// value is already wiped, would tell the caller that share material still
+// resident in memory is gone. Both allocation paths are covered: the
+// unbudgeted NewMemory one and the Allocator.New one.
+func TestNewProtectedShare_ReadOnlySourceIsLeftAsItWas(t *testing.T) {
+	values, err := SplitBytes([]byte("read-only source"), 2, 3)
+	if err != nil {
+		t.Fatalf("SplitBytes: %v", err)
+	}
+	want := append([]byte(nil), values[0]...)
+
+	a, err := enclave.NewAllocator(4 * enclave.LockedSize(1))
+	if err != nil {
+		t.Fatalf("NewAllocator: %v", err)
+	}
+	paths := map[string]func([]byte) (*ProtectedShare, error){
+		"NewProtectedShare": func(v []byte) (*ProtectedShare, error) {
+			return NewProtectedShare(1, 2, 3, v)
+		},
+		"NewProtectedShareWith": func(v []byte) (*ProtectedShare, error) {
+			return NewProtectedShareWith(a, 1, 2, 3, v)
+		},
+	}
+	for name, construct := range paths {
+		t.Run(name, func(t *testing.T) {
+			// A frozen enclave's view inside WithBytes is read-only memory:
+			// the source go-enclave refuses to wipe.
+			frozen, err := enclave.NewMemoryCopy(values[0])
+			if err != nil {
+				t.Fatalf("NewMemoryCopy: %v", err)
+			}
+			defer frozen.Destroy()
+			var share *ProtectedShare
+			var cerr error
+			var intact bool
+			if err := frozen.WithBytes(func(view []byte) error {
+				share, cerr = construct(view)
+				intact = bytes.Equal(view, want)
+				return nil
+			}); err != nil {
+				t.Fatalf("WithBytes: %v", err)
+			}
+			if share != nil {
+				share.Destroy()
+				t.Fatal("a read-only source was accepted")
+			}
+			if !errors.Is(cerr, enclave.ErrSourceReadOnly) {
+				t.Fatalf("errors.Is(err, ErrSourceReadOnly) = false; err = %v", cerr)
+			}
+			var pme *ProtectedMemoryError
+			if errors.As(cerr, &pme) {
+				t.Fatalf("got *ProtectedMemoryError, whose contract says the value is wiped: %v", cerr)
+			}
+			if !intact {
+				t.Fatal("the read-only source was changed")
+			}
+		})
+	}
+}
+
+// wrappingAllocator is an Allocator that delegates and wraps every New error,
+// as a caller's instrumented or budget-sharing allocator may.
+type wrappingAllocator struct {
+	enclave.Allocator
+}
+
+func (w wrappingAllocator) New(data []byte) (enclave.ByteAccess, error) {
+	held, err := w.Allocator.New(data)
+	if err != nil {
+		return nil, fmt.Errorf("delegating allocator: %w", err)
+	}
+	return held, nil
+}
+
+// TestNewProtectedShareWith_ReadOnlySourceSentinelIsExact pins "returned as
+// itself": an Allocator that wraps ErrSourceReadOnly still yields the bare
+// sentinel, so a caller comparing with == sees it, and the value is untouched.
+func TestNewProtectedShareWith_ReadOnlySourceSentinelIsExact(t *testing.T) {
+	values, err := SplitBytes([]byte("read-only source"), 2, 3)
+	if err != nil {
+		t.Fatalf("SplitBytes: %v", err)
+	}
+	want := append([]byte(nil), values[0]...)
+	inner, err := enclave.NewAllocator(4 * enclave.LockedSize(1))
+	if err != nil {
+		t.Fatalf("NewAllocator: %v", err)
+	}
+	a := wrappingAllocator{Allocator: inner}
+	frozen, err := enclave.NewMemoryCopy(values[0])
+	if err != nil {
+		t.Fatalf("NewMemoryCopy: %v", err)
+	}
+	defer frozen.Destroy()
+	var share *ProtectedShare
+	var cerr error
+	var intact bool
+	if err := frozen.WithBytes(func(view []byte) error {
+		share, cerr = NewProtectedShareWith(a, 1, 2, 3, view)
+		intact = bytes.Equal(view, want)
+		return nil
+	}); err != nil {
+		t.Fatalf("WithBytes: %v", err)
+	}
+	if share != nil {
+		share.Destroy()
+		t.Fatal("a read-only source was accepted")
+	}
+	if cerr != enclave.ErrSourceReadOnly { //nolint:errorlint // the contract is ==
+		t.Fatalf("err = %v, want enclave.ErrSourceReadOnly itself", cerr)
+	}
+	if !intact {
+		t.Fatal("the read-only source was changed")
 	}
 }
 
@@ -1076,15 +1196,17 @@ func TestSplitProtected_AcceptsRealCeremonies(t *testing.T) {
 // A fixed 2 << 20 is 512 pages on a 4 KiB-page host and on no other. Every
 // figure in the derivation is a page count, so stating it in the bytes of one
 // particular host would make the primitive's headline case — the 255-share
-// split of a 32-byte root key — fail everywhere else: the same 260 pages is
-// 4,259,840 bytes at 16 KiB and 17,039,360 at 64 KiB, both refused by a 2 MiB
-// cap. RHEL and CentOS Stream arm64 ship 64 KiB pages, and CI is amd64-only,
-// so no gate would see it.
+// split of a 32-byte root key — fail everywhere else. It costs 259 pages at
+// 4 KiB and 258 at 16 KiB and 64 KiB, because the coefficients then fit one
+// page: 4,227,072 bytes at 16 KiB and 16,908,288 at 64 KiB, both refused by
+// a 2 MiB cap. RHEL and CentOS Stream arm64 ship 64 KiB pages, and CI is
+// amd64-only, so no gate would see it.
 //
-// The test does not need a big-page host, because the quantity that matters is
-// page-size independent. It takes the footprint the REAL implementation prices
-// — no second copy of the formula here — converts it to pages using this host's
-// page size, and then asserts the budget holds at 4 KiB, 16 KiB and 64 KiB.
+// The test does not need a big-page host, because larger pages never cost the
+// same split more pages, so the page count at 4 KiB is the highest. It takes the
+// footprint the REAL implementation prices — no second copy of the formula here
+// — converts it to pages using this host's page size, and then asserts the
+// budget holds at 4 KiB, 16 KiB and 64 KiB.
 func TestMaxShareSetBytesIsAPageBudgetAtEveryPageSize(t *testing.T) {
 	page := lockedBytes(1)
 	if page <= 0 {

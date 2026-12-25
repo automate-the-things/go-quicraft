@@ -2,9 +2,12 @@ package main
 
 import (
 	"bufio"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -172,8 +175,7 @@ func newForge(t *testing.T) *forge {
 	}
 	dir := t.TempDir()
 	f := &forge{t: t, git: git, origin: filepath.Join(dir, "origin.git"), work: filepath.Join(dir, "work"), bin: filepath.Join(dir, "bin"), log: filepath.Join(dir, "calls.log")}
-	f.baseEnv = append(os.Environ(),
-		"GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1",
+	f.baseEnv = append(testGitEnv(),
 		"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.com",
 		"GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@example.com")
 	f.run("", "init", "-q", "--bare", f.origin)
@@ -202,6 +204,126 @@ func newForge(t *testing.T) *forge {
 	require.NoError(t, os.WriteFile(filepath.Join(f.bin, "gh"), []byte(fakeGh), 0o700))   //#nosec G306 -- an executable test fake
 	require.NoError(t, os.WriteFile(filepath.Join(f.bin, "git"), []byte(fakeGit), 0o700)) //#nosec G306 -- an executable test fake
 	return f
+}
+
+// testGitEnv is the environment of every git command of a test repository in
+// this package: no global or system configuration, and gitFixtureSettings.
+func testGitEnv() []string {
+	var env []string
+	for _, kv := range os.Environ() {
+		name, _, _ := strings.Cut(kv, "=")
+		if slices.Contains(gitRepositoryVars, name) {
+			continue
+		}
+		env = append(env, kv)
+	}
+	return gitFixtureEnv(append(env, "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1"))
+}
+
+// gitRepositoryVars name a repository, a work tree or a part of one: set by
+// the caller (a git hook, a make run inside a worktree), they would point the
+// fixture's git at the caller's repository instead of the temporary one.
+var gitRepositoryVars = []string{"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
+	"GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_NAMESPACE"}
+
+// TestWorkflowGitFixtureIgnoresCallerRepository runs the fixture's `git init` with GIT_DIR set to an empty
+// directory: testGitEnv drops it, so the repository is made in the
+// fixture's directory and the caller's is not touched. It uses t.Setenv, so
+// it does not run in parallel.
+func TestWorkflowGitFixtureIgnoresCallerRepository(t *testing.T) {
+	callerDir := t.TempDir()
+	t.Setenv("GIT_DIR", callerDir)
+	dir := t.TempDir()
+	cmd := exec.CommandContext(t.Context(), "git", "init", "-q")
+	cmd.Dir = dir
+	cmd.Env = testGitEnv()
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v\n%s", err, out)
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".git")); err != nil {
+		t.Errorf("git init made no .git in the fixture's directory: %v", err)
+	}
+	if entries, err := os.ReadDir(callerDir); err != nil || len(entries) != 0 {
+		t.Errorf("git init wrote into the caller's GIT_DIR %s (%d entries, err %v)", callerDir, len(entries), err)
+	}
+}
+
+// TestGitFixturesRunNoBackgroundMaintenance: TestGitBase's repository and the
+// forge's origin, seed and clone run no background gc or maintenance (#1202).
+func TestGitFixturesRunNoBackgroundMaintenance(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("no git")
+	}
+	requireGitFixtureSettings(t, "testGitEnv", testGitEnv())
+	t.Run("forge", func(t *testing.T) {
+		requireGitFixtureSettings(t, "forge", newForge(t).baseEnv)
+	})
+	// `git -c maintenance.auto=true` exports GIT_CONFIG_PARAMETERS to the
+	// test it runs; git reads it after the GIT_CONFIG_COUNT pairs.
+	t.Run("an inherited GIT_CONFIG_PARAMETERS is dropped", func(t *testing.T) {
+		t.Setenv("GIT_CONFIG_PARAMETERS", "'maintenance.auto'='true'")
+		requireGitFixtureSettings(t, "testGitEnv", testGitEnv())
+	})
+}
+
+// gitFixtureSettings switch off every background gc and maintenance path of
+// git (#1202). `git commit` and a push received by a bare repository can start
+// a detached `git maintenance run --auto` or `git gc --auto`, which goes on
+// writing into .git/objects after the command returns; t.TempDir's RemoveAll
+// then fails with "directory not empty".
+var gitFixtureSettings = [...][2]string{
+	{"gc.auto", "0"},
+	{"gc.autoDetach", "false"},
+	{"maintenance.auto", "false"},
+	{"receive.autogc", "false"},
+}
+
+// gitFixtureEnv returns env with gitFixtureSettings added as command-scope
+// configuration (GIT_CONFIG_COUNT, GIT_CONFIG_KEY_n, GIT_CONFIG_VALUE_n),
+// after any pairs env already carries. An inherited GIT_CONFIG_PARAMETERS,
+// which a caller's `git -c` exports and which git reads after those pairs, is
+// dropped, so it cannot override them. Being environment, the settings also
+// reach every git a script under test runs. Every git command of a test
+// repository in this package runs with an environment built by it.
+func gitFixtureEnv(env []string) []string {
+	n := 0
+	out := make([]string, 0, len(env)+1+2*len(gitFixtureSettings))
+	for _, kv := range env {
+		if v, ok := strings.CutPrefix(kv, "GIT_CONFIG_COUNT="); ok {
+			if c, err := strconv.Atoi(v); err == nil {
+				n = c
+			}
+			continue
+		}
+		if strings.HasPrefix(kv, "GIT_CONFIG_PARAMETERS=") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	for i, kv := range gitFixtureSettings {
+		out = append(out,
+			fmt.Sprintf("GIT_CONFIG_KEY_%d=%s", n+i, kv[0]),
+			fmt.Sprintf("GIT_CONFIG_VALUE_%d=%s", n+i, kv[1]))
+	}
+	return append(out, fmt.Sprintf("GIT_CONFIG_COUNT=%d", n+len(gitFixtureSettings)))
+}
+
+// requireGitFixtureSettings fails t unless git, run in a scratch directory
+// under env, reads every gitFixtureSettings value.
+func requireGitFixtureSettings(t *testing.T, helper string, env []string) {
+	t.Helper()
+	dir := t.TempDir()
+	// The settings are listed again here, so the check does not shrink with
+	// gitFixtureSettings.
+	for _, kv := range [...][2]string{{"gc.auto", "0"}, {"gc.autoDetach", "false"}, {"maintenance.auto", "false"}, {"receive.autogc", "false"}} {
+		cmd := exec.CommandContext(t.Context(), "git", "config", "--get", kv[0])
+		cmd.Dir, cmd.Env = dir, env
+		out, err := cmd.Output()
+		if got := strings.TrimSpace(string(out)); err != nil || got != kv[1] {
+			t.Errorf("%s: git reads %s = %q (%v), want %q: a background gc or maintenance run "+
+				"can still write into .git/objects while t.TempDir removes it", helper, kv[0], got, err, kv[1])
+		}
+	}
 }
 
 func (f *forge) run(dir string, args ...string) string {

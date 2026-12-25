@@ -86,6 +86,11 @@ func newLeaseFenceFixture(t *testing.T) (*snapshotPool, *Node, *closeDetectingSn
 // from before the recovering gate is raised until it has settled.
 func TestSnapshotRecovery_UnloadWaitsForTheRestore(t *testing.T) {
 	pool, node, ss, cb := newLeaseFenceFixture(t)
+	// Registered after the fixture's cleanup, so it runs first: a failed
+	// check releases the restore and the pool stop does not wait on it.
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(ss.release) }) }
+	t.Cleanup(release)
 	if !node.TryStartSnapshot() {
 		t.Fatal("snapshot slot busy")
 	}
@@ -106,7 +111,7 @@ func TestSnapshotRecovery_UnloadWaitsForTheRestore(t *testing.T) {
 		ss.closed.Store(true)
 		node.leaseMu.Unlock()
 	}
-	close(ss.release)
+	release()
 	waitRecoveryIdle(t, node)
 	node.awaitWriteLeases()
 	ss.closed.Store(true)

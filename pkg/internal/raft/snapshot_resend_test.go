@@ -224,6 +224,61 @@ func TestSnapshotResend_StaleRejectionKeepsRetryArmed(t *testing.T) {
 	}
 }
 
+// TestSnapshotResend_AcceptedRejectionEndsRetry pins that a rejection the
+// leader accepts answers the probe after a snapshot: the transfer is reported
+// done, the follower, whose log ends at 2, rejects the probe that checks 3,
+// and the leader goes on from 2. The retry timer ends with the rejection, so
+// no second snapshot is sent when it would have expired.
+func TestSnapshotResend_AcceptedRejectionEndsRetry(t *testing.T) {
+	ld, lr := newResendLeader(t)
+	rm := ld.remotes[1]
+	retry := snapshotAckWaitMultiplier * ld.electionTimeout
+
+	ld.sendSnapshot(1)
+	ld.drainMessages()
+	if err := ld.step(proto.Message{
+		Type: proto.SnapshotStatus, Origin: proto.OriginLocal,
+		From: 1, Term: ld.term, Hint: rm.snapshotSeq,
+	}); err != nil {
+		t.Fatalf("SnapshotStatus: %v", err)
+	}
+	for i := 0; rm.state == remoteSnapshot; i++ {
+		if i > retry {
+			t.Fatalf("follower remote %s, the snapshot wait never expired", rm)
+		}
+		ld.tickSnapshotWaits()
+	}
+	ld.sendAppend(1) // the probe after the snapshot
+	ld.drainMessages()
+	if rm.state != remoteProbe || !rm.probeSent || rm.next != 4 || rm.snapshotProbeTicks != retry {
+		t.Fatalf("follower remote %s with %d retry ticks, want a probe sent at next 4 with %d",
+			rm, rm.snapshotProbeTicks, retry)
+	}
+	lr.snapshot = proto.Snapshot{Index: 5, Term: 2, Membership: threeNodeMembership()}
+
+	if err := ld.step(proto.Message{
+		Type: proto.ReplicateResp, From: 1, To: 2, Term: ld.term,
+		Reject: true, LogIndex: 3, Hint: 2,
+	}); err != nil {
+		t.Fatalf("rejection: %v", err)
+	}
+	msgs := slices.Clone(ld.drainMessages())
+	if !slices.ContainsFunc(msgs, func(m proto.Message) bool {
+		return m.To == 1 && m.Type == proto.Replicate && m.LogIndex == 2
+	}) {
+		t.Fatalf("follower remote %s, want an append that checks 2 after the accepted rejection", rm)
+	}
+
+	sent := sentSnapshots(msgs)
+	for range retry + 1 {
+		ld.tickSnapshotWaits()
+		sent = append(sent, sentSnapshots(ld.drainMessages())...)
+	}
+	if len(sent) != 0 {
+		t.Fatalf("snapshots sent after the accepted rejection %v, want none", sent)
+	}
+}
+
 // TestSnapshotResend_StaleAckKeepsRetryArmed pins that an acknowledgement
 // below the index the probe after a snapshot checks does not answer that
 // probe: the peer stays in probe with the probe outstanding, and the latest
@@ -386,5 +441,192 @@ func TestSnapshotResend_LostAnswerTimesOut(t *testing.T) {
 	}
 	if last := f.r.log.lastIndex(); last != ld.log.lastIndex() {
 		t.Fatalf("follower log ends at %d, leader's at %d", last, ld.log.lastIndex())
+	}
+}
+
+// newIdleSnapshotPair returns a leader whose latest snapshot is at the last
+// index of its log, so that the probe after it carries no entries, and an
+// empty follower to receive it. Nothing is proposed: the shard is idle, and
+// the follower, once it holds the snapshot, can only acknowledge the index
+// the probe checks (#1459).
+func newIdleSnapshotPair(t *testing.T) (*raft, *Peer) {
+	t.Helper()
+	ld, lr := newResendLeader(t)
+	last := ld.log.lastIndex()
+	term, err := ld.log.term(last)
+	if err != nil {
+		t.Fatalf("term at %d: %v", last, err)
+	}
+	lr.snapshot = proto.Snapshot{Index: last, Term: term, Membership: threeNodeMembership()}
+	return ld, newUnreadableTermPeer(t, nil, 0)
+}
+
+// TestSnapshotResend_IdleFollowerHoldingSnapshotGetsOne: on an idle shard an
+// acknowledgement at the index the empty probe checks is all a follower that
+// holds the snapshot can send. It leads to one more probe, whose
+// acknowledgement ends the retry: through five waits the leader sends the
+// snapshot once and the peer ends in replicate.
+func TestSnapshotResend_IdleFollowerHoldingSnapshotGetsOne(t *testing.T) {
+	ld, f := newIdleSnapshotPair(t)
+	rm := ld.remotes[1]
+	last := ld.log.lastIndex()
+
+	ld.sendSnapshot(1)
+	sent := exchangeResend(t, ld, f)
+	extra := false
+	ticks := 5*snapshotAckWaitMultiplier*ld.electionTimeout + 2*ld.electionTimeout
+	for range ticks {
+		tickLeader(ld)
+		extra = extra || rm.snapshotProbeExtra
+		sent = append(sent, exchangeResend(t, ld, f)...)
+	}
+	if !slices.Equal(sent, []uint64{last}) {
+		t.Fatalf("snapshots sent %v, want [%d]", sent, last)
+	}
+	if !extra {
+		t.Fatal("the leader never sent the extra probe")
+	}
+	if rm.state != remoteReplicate || rm.match != last {
+		t.Fatalf("follower remote %s, want replicating with match %d", rm, last)
+	}
+}
+
+// TestSnapshotResend_ExtraProbeUnansweredSendsSnapshot: when the answer to
+// the extra probe is lost, the leader sends the snapshot again at the end of
+// its countdown.
+func TestSnapshotResend_ExtraProbeUnansweredSendsSnapshot(t *testing.T) {
+	ld, f := newIdleSnapshotPair(t)
+	rm := ld.remotes[1]
+	last := ld.log.lastIndex()
+
+	ld.sendSnapshot(1)
+	if sent := exchangeResend(t, ld, f); !slices.Equal(sent, []uint64{last}) {
+		t.Fatalf("snapshots sent %v, want [%d]", sent, last)
+	}
+	drop := false
+	extraAt, extraWait := 0, 0
+	ticks := 3*snapshotAckWaitMultiplier*ld.electionTimeout + 2*ld.electionTimeout
+	for tick := range ticks {
+		tickLeader(ld)
+		if !drop && rm.snapshotProbeExtra {
+			drop, extraAt, extraWait = true, tick, rm.snapshotProbeWait
+		}
+		for range 100 {
+			lm := slices.Clone(ld.drainMessages())
+			fm := slices.Clone(f.r.drainMessages())
+			if len(lm) == 0 && len(fm) == 0 {
+				break
+			}
+			for _, m := range lm {
+				if m.To != 1 {
+					continue
+				}
+				if m.Type == proto.InstallSnapshot {
+					if !drop {
+						t.Fatalf("snapshot sent again before the extra probe")
+					}
+					if m.Snapshot.Index != last {
+						t.Fatalf("snapshot at %d sent again, want %d", m.Snapshot.Index, last)
+					}
+					if want := snapshotAckWaitMultiplier * ld.electionTimeout; extraWait != want || tick-extraAt != want {
+						t.Fatalf("snapshot sent %d ticks after the extra probe (countdown %d), want %d",
+							tick-extraAt, extraWait, want)
+					}
+					return
+				}
+				_ = f.Handle(m)
+			}
+			for _, m := range fm {
+				if m.To != 2 || (drop && m.Type == proto.ReplicateResp) {
+					continue // the answer to the extra probe is lost
+				}
+				if err := ld.step(m); err != nil {
+					t.Fatalf("leader step type %d: %v", m.Type, err)
+				}
+			}
+		}
+	}
+	t.Fatalf("follower remote %s: the snapshot was never sent again (extra probe sent: %v)", rm, drop)
+}
+
+// TestSnapshotResend_ExtraProbeCarryingEntriesRecordsThem: the extra probe
+// after an empty probe acknowledged at its index can carry entries the first
+// did not. Its own last entry is recorded when it is sent, so the delayed
+// acknowledgement at the index the first probe checked does not answer it,
+// and the countdown it re-armed keeps running.
+func TestSnapshotResend_ExtraProbeCarryingEntriesRecordsThem(t *testing.T) {
+	const wait, snap = 4, 10
+	rm := newRemote(1, 8)
+	rm.becomeSnapshot(snap, 1)
+	rm.becomeProbe()
+	rm.armSnapshotProbe(wait, snap, true)
+	rm.noteSnapshotProbeAck(snap)
+	for range wait - 1 {
+		rm.tickSnapshotProbe()
+	}
+	if !rm.tickSnapshotProbe() || !rm.extraSnapshotProbe() {
+		t.Fatalf("remote %s: no extra probe at the end of the countdown", rm)
+	}
+	// The extra probe is sent with the entries proposed meanwhile.
+	rm.armSnapshotProbe(wait, snap+2, false)
+	if rm.snapshotProbeTicks != wait || !rm.snapshotProbeExtra {
+		t.Fatalf("remote %s: sending the extra probe changed its countdown (ticks %d, extra %v)",
+			rm, rm.snapshotProbeTicks, rm.snapshotProbeExtra)
+	}
+	if rm.answersSnapshotProbe(snap) {
+		t.Fatalf("acknowledgement at %d answers an extra probe carrying entries to %d", snap, snap+2)
+	}
+	if rm.answersSnapshotProbe(snap + 1) {
+		t.Fatalf("acknowledgement at %d answers an extra probe carrying entries to %d", snap+1, snap+2)
+	}
+	if !rm.answersSnapshotProbe(snap + 2) {
+		t.Fatalf("acknowledgement at %d does not answer the extra probe", snap+2)
+	}
+	// A later probe leaves the extra probe's record alone.
+	rm.armSnapshotProbe(wait, snap+5, false)
+	if !rm.answersSnapshotProbe(snap + 2) {
+		t.Fatal("a later probe replaced the extra probe's record")
+	}
+}
+
+// TestSnapshotRetrySurvivesLeadershipRegained pins how a leadership change
+// treats the retry after a snapshot. A transfer still unfinished when the
+// replica regains leadership owes the new term's first probe a retry, so an
+// unanswered probe still ends in a snapshot; a retry armed in the previous
+// term is not carried over.
+func TestSnapshotRetrySurvivesLeadershipRegained(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		setup     func(rm *remote)
+		wantRetry bool
+	}{
+		{"unfinished transfer owes the new term a retry",
+			func(rm *remote) { rm.becomeSnapshot(1, 1) }, true},
+		{"previous term's armed retry ends with it",
+			func(rm *remote) {
+				rm.becomeSnapshot(1, 1)
+				rm.becomeProbe()
+				rm.armSnapshotProbe(4, rm.next, false)
+			}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newTestRaft(1)
+			electLeader(r)
+			rm := r.remotes[2]
+			tc.setup(rm)
+			r.becomeFollower(r.term+1, 3)
+			electLeader(r)
+			if r.state != leader {
+				t.Fatalf("state %v, want leader", r.state)
+			}
+			if rm.state != remoteProbe {
+				t.Fatalf("remote state %v, want probe", rm.state)
+			}
+			retry := rm.snapshotProbeOwed || rm.snapshotProbeTicks > 0
+			if retry != tc.wantRetry {
+				t.Fatalf("retry owed %v ticks %d, want retry %v",
+					rm.snapshotProbeOwed, rm.snapshotProbeTicks, tc.wantRetry)
+			}
+		})
 	}
 }

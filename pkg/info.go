@@ -29,7 +29,8 @@ const (
 	ShardHealthy ShardHealth = iota
 
 	// ShardNoLeader indicates no leader is known for this shard,
-	// typically during election or network partition.
+	// typically during election or network partition. A paused replica, and
+	// one held on a log write the sealed barrier refused, report it too.
 	ShardNoLeader
 
 	// ShardLagging indicates the shard's apply index is significantly
@@ -174,15 +175,26 @@ type ShardInfo struct {
 
 	// LogMemory is the bytes of this replica's log entries the log store
 	// holds in memory, as logdb.LogMemoryReporter reports them. It is 0 when
-	// the store does not report. Nothing is limited by it.
+	// the store does not report. These bytes count toward
+	// config.Config.MaxInMemLogSize and config.Config.SnapshotLogBytes.
 	LogMemory uint64 `json:"log_memory"`
 
 	// Replicas reports how far each remote member has replicated, as this
 	// leader understands it: voters, observers (learners) and witnesses, each
 	// tagged with its Role. Callers that want voters only, for quorum or
-	// health arithmetic, must filter on ReplicaProgress.Role. It is empty on a follower, which tracks no such state,
+	// health arithmetic, must filter on ReplicaProgress.Role. It is empty on a
+	// follower, which tracks no such state; empty on a paused replica and on
+	// one held on a log write the sealed barrier refused, which lead nothing;
 	// and empty on the first call for a shard because publication is opt-in
 	// and the next tick has not run yet.
+	//
+	// A replica held on such a write reports LeaderID 0, IsLeader false and,
+	// unless a snapshot gate or the failure latch gives a more specific
+	// value, Health ShardNoLeader, as a paused one does, until the refused
+	// write is retried after the unseal. A barrier that gives no unseal
+	// notification is retried once a second; during each retry the replica
+	// is briefly not held and reports its own view until the write is
+	// refused again. Paused stays false for it.
 	//
 	// This is what answers "which replica is behind, and why". Before it
 	// existed the same information was reachable only by parsing the
@@ -254,8 +266,19 @@ type ReplicaProgress struct {
 // Host.DiagPipelineState for debugging stalls. Every field is a point-in-time
 // read; the fields are not captured atomically together.
 type PipelineDiag struct {
-	// CommitPending is true while a batch is handed to the commit worker and
-	// not yet persisted.
+	// CommitPending is true while one Raft update of the shard is in flight:
+	// handed to the commit worker (or, in memory mode, committed inline and
+	// handed straight to the apply worker) and not yet through persistence
+	// and apply. No second update is extracted until it clears. The shard
+	// normally still ticks and steps inbound messages meanwhile, so
+	// heartbeats, elections and ReadIndex quorum keep making progress and a
+	// true value is not by itself a stall.
+	//
+	// The exception is a WAL write refused by a sealed barrier: the update is
+	// held with CommitPending still set and the shard frozen, so the step
+	// worker neither ticks it nor steps its inbox — it sends no heartbeats
+	// and may be deposed — until the barrier unseals and the write is
+	// retried.
 	CommitPending bool `json:"commit_pending"`
 
 	// ProposalQueueLen is the number of proposals queued for the step worker.
@@ -329,7 +352,7 @@ type RemotesDiag struct {
 }
 
 // HealthStatus describes the overall health of a Host instance. The Status
-// field is one of "ok", "degraded", "sealed", or "unhealthy".
+// field is one of "ok", "degraded", "sealed", "not-ready", or "unhealthy".
 type HealthStatus struct {
 	// Status is the aggregate health verdict: "ok", "degraded",
 	// "not-ready", "sealed", or "unhealthy". "not-ready" means at least one
@@ -388,7 +411,9 @@ type NodeHostInfo struct {
 	// ShardInfoList contains status information for each loaded shard.
 	ShardInfoList []ShardInfo `json:"shard_info_list"`
 
-	// LogInfo contains per-shard log entry information. This field is
-	// nil when NodeHostInfoOption.SkipLogInfo is true.
+	// LogInfo lists the replicas the log store holds data for, loaded on
+	// this host or not, by shard and replica identifier only. It is nil when
+	// NodeHostInfoOption.SkipLogInfo is true, and nil when the listing
+	// failed; the host logs a failed listing at WARN.
 	LogInfo []logdb.NodeInfo `json:"log_info,omitempty"`
 }

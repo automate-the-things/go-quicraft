@@ -2,8 +2,8 @@
 
 > **Generated file.** `perfcompare generate` deletes and rewrites this
 > document from `results/*.json`; edits made here are lost on the next
-> run. Written analysis belongs in [analysis.md](analysis.md), which the
-> generator never touches.
+> run. Written analysis belongs in an `analysis.md` beside this file, which
+> the generator never touches.
 
 | | |
 |---|---|
@@ -12,7 +12,7 @@
 | Specs captured | 2026-10-04T20:00:07Z |
 | QuicRaft run | 2026-10-04T20:00:25Z (version 0.17.0) |
 | Etcd run | 2026-10-04T20:22:14Z (version v3.7.0) |
-| Document generated | 2026-11-22 12:58:28 UTC |
+| Document generated | 2026-12-23 13:05:18 UTC |
 
 Numbers below were measured on this profile's machine only. Nothing here is
 comparable with a number from another profile; do not compute a ratio across two.
@@ -96,9 +96,9 @@ The Etcd harness implements no equivalent scenario.
 |---|---|---|
 | Payload | 128 bytes | 128 bytes |
 | Concurrent goroutines | 8 | 8 |
-| TLS | yes | no |
+| TLS | yes | yes |
 | RTT | 1ms | 1ms |
 | Election RTT | 10 ticks | 10 ticks |
 | Heartbeat RTT | 1 ticks | 1 ticks |
 
-Written analysis of these numbers lives in [analysis.md](analysis.md).
+This profile has no `analysis.md`, so these numbers carry no written analysis.

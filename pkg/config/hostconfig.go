@@ -35,6 +35,7 @@ const (
 	DefaultCommitCBufferSize    int           = 64
 	DefaultShutdownTimeout      time.Duration = 30 * time.Second
 	DefaultMaxTotalInMemLogSize uint64        = 0
+	DefaultMaxSendQueueSize     uint64        = 0
 )
 
 // LogFormat specifies the output format for structured logging.
@@ -120,16 +121,18 @@ type MetricsConfig struct {
 	// It defaults to false because the cost is far higher than the count of
 	// shard-labelled metric NAMES suggests: a Prometheus histogram child is
 	// one series per bucket plus _sum and _count, so a shard's handful of
-	// latency histograms expand into dozens of series. Measured (see
-	// TestPrometheusMetrics_AggregatedModeSeriesBudget), each active shard
-	// costs 113 series with PerShardMetrics on and 6 with it off. At the
-	// 10,000-shard scale this library is designed for that is 1.13M active
-	// series from a single host versus 60k — enough to destabilise a shared
-	// Prometheus, a failure that lands on every other tenant of that
-	// Prometheus and not only on the operator who enabled it.
+	// latency histograms expand into dozens of series. Counted (see
+	// TestPrometheusMetrics_AggregatedModeSeriesBudget), a started shard
+	// costs 116 series with PerShardMetrics on and 2 with it off, plus one
+	// series per drop reason the shard has seen. At the 10,000-shard scale
+	// this library is designed for that is 1.16M active series from a single
+	// host versus 20k — enough to destabilise a shared Prometheus, a failure
+	// that lands on every other tenant of that Prometheus and not only on the operator who enabled it.
 	//
 	// Disabling it never costs an alert. The signals worth paging on keep
-	// their shard_id in BOTH modes: elections (leader change), dropped
+	// their shard_id in BOTH modes: elections (rounds of vote requests
+	// sent; a pre-vote and a vote round each count one, and a single-voter
+	// shard sends none), dropped
 	// proposals, transport message and snapshot drops, and every security
 	// counter. What aggregates is the volume-and-latency telemetry, whose
 	// per-shard breakdown is a debugging luxury rather than an alerting
@@ -146,7 +149,13 @@ type MetricsConfig struct {
 // OnSnapshotRecovered, OnLogCompacted, OnLogDBCompacted and OnSnapshotRejected
 // (whether the snapshot pool or the snapshot receiver rejected) — run on a
 // dedicated dispatcher goroutine that holds no engine lock, so a listener may
-// call any Host API from them, including the synchronous StopShard. They are
+// call any Host API from them except Close, including the synchronous
+// StopShard. Close waits for the dispatcher, so a listener that calls it waits
+// for itself. So does a listener that waits for a later notification, which
+// the same goroutine must deliver: Host.ExecuteOnLeader called from
+// OnLeaderUpdated with LeaderID 0 waits for the next OnLeaderUpdated, and
+// returns only when its context ends or the shard or host stops. Move work
+// that waits for a later notification to another goroutine. They are
 // delivered FIFO by that one goroutine and are therefore ordered per shard.
 // The queue is bounded and never blocks the producer: a refused leader change
 // or readiness is re-published on the next tick, and any other refused
@@ -163,6 +172,11 @@ type MetricsConfig struct {
 // OnNodeDeleted, OnProposalDropped, OnReadIndexDropped and
 // OnNodeHostShuttingDown on the goroutine calling the Host method that caused
 // them. There is no ordering guarantee between the two classes.
+//
+// OnNodeUnloaded runs inside the StopShard or StopReplica that Close waits
+// for, so it must not call Close: the stop and Close would wait for each
+// other. The same holds for OnNodeDeleted, which runs inside the RemoveData
+// that Close waits for, for a state machine's Close and for an import's reader.
 type EventListener struct {
 	// Raft events
 
@@ -175,10 +189,11 @@ type EventListener struct {
 	// OnLeaderReady fires when the shard's leader for info.Term, as this
 	// replica knows it, has committed an entry of that term — the condition
 	// Raft requires before a leader may serve ReadIndex (§6.4 of the Raft
-	// thesis). From then until the next OnLeaderUpdated for the shard, a
-	// ReadIndex issued on this replica is not refused with
-	// ErrReadIndexNotReady: on the leader it is served, and on a follower or
-	// observer it is forwarded to a leader that will serve it.
+	// thesis). From then until the next OnLeaderUpdated for the shard, that
+	// condition no longer refuses a ReadIndex issued on this replica. The
+	// leader can still refuse one for another reason, such as a leadership
+	// transfer or too many pending reads; a follower or observer reports every
+	// such refusal as ErrReadIndexNotReady, and the read can be retried.
 	//
 	// It is delivered after the OnLeaderUpdated carrying the same LeaderID and
 	// Term, with no other OnLeaderUpdated for the shard in between, and at most
@@ -223,8 +238,10 @@ type EventListener struct {
 	// OnConnectionEstablished fires when an outbound connection to a peer
 	// is established.
 	OnConnectionEstablished func(info ConnectionInfo)
-	// OnConnectionFailed fires when a connection to a peer fails to
-	// establish or is lost.
+	// OnConnectionFailed fires for every failed dial to a peer. For an
+	// established connection it fires only when the periodic connection
+	// sweep finds it closed: a loss that a send notices first is followed by
+	// a re-dial without this event.
 	OnConnectionFailed func(info ConnectionInfo)
 	// OnPeerVerificationFailed fires when the peer-verification exchange
 	// (WithPeerVerifier) refuses a peer on one connection, inbound or
@@ -303,13 +320,16 @@ type SnapshotInfo struct {
 	Index     uint64
 	From      uint64
 	// Err is the cause of an OnSnapshotRejected event when one is known: the
-	// snapshot pool's refusal (*SnapshotDuplicateError,
-	// *SnapshotPoolBusyError), an abandonment (ErrStopped, a save's
-	// *SnapshotSavePanicError), the error or panic that rejected a recovery
-	// before the state machine restore began, or the error behind an inbound
-	// transfer the receiver rejected. It is nil for every other event, and for
-	// a rejection without an underlying error (an incomplete transfer, a
-	// shutdown or policy refusal).
+	// snapshot pool's refusal (the shard already has a snapshot in flight, or
+	// the pool is busy), an abandonment because the node stopped, a save's
+	// panic (quicraft.SnapshotSavePanicError, matched with errors.As), the
+	// error or panic that rejected a recovery before the state machine
+	// restore began, or the error behind an inbound transfer the receiver
+	// rejected. The pool's refusals and the stop are internal values that no
+	// exported error matches (quicraft.ErrStopped does not), so read them as
+	// opaque causes. It is nil for every other event, and for a rejection
+	// without an underlying error (an incomplete transfer, a shutdown or
+	// policy refusal).
 	Err error
 }
 
@@ -396,7 +416,8 @@ type HostConfig struct {
 	// ShutdownTimeout is the maximum time to wait for graceful shutdown.
 	// Default: 30s.
 	//
-	// It bounds Drain ONLY. Host.Close additionally waits, with NO timeout,
+	// It bounds Drain and, in Host.Close, the leadership hand-off and the
+	// drain together. Host.Close additionally waits, with NO timeout,
 	// for every in-flight SM.Apply to return: the apply worker's shutdown
 	// joins its per-shard goroutines, and one parked inside a user state
 	// machine's Apply never returns. A state machine that blocks in Apply
@@ -406,6 +427,14 @@ type HostConfig struct {
 	// while an apply goroutine still touches state the caller is about to free
 	// — so this is a documented limit rather than a bug to configure around.
 	// The shards still applying at shutdown are logged before the wait begins.
+	//
+	// Close also waits, with no timeout, for every snapshot send still
+	// running when the engine has stopped (each ends when it completes or a
+	// chunk deadline passes; Close logs a WARN when the wait passes 2s), for
+	// a StopShard or StopReplica still closing its state machine, and for an
+	// ImportSnapshot it cancelled whose reader is still blocked in Read.
+	// Each send's deadline is per chunk, so a large send that keeps making
+	// progress holds Close for the whole transfer.
 	ShutdownTimeout time.Duration
 
 	// MaxWALDiskSize is a disk ceiling in bytes for the filesystem holding
@@ -436,6 +465,15 @@ type HostConfig struct {
 	// NoLimit for no limit.
 	MaxTotalInMemLogSize uint64
 
+	// MaxSendQueueSize is the maximum bytes of Raft messages queued for one
+	// peer. A message that would pass it is dropped (counted as queue_full
+	// in the dropped messages metric) and Raft resends it; a queue holding
+	// nothing always takes one message, however large. Heartbeats have
+	// their own queue and are not counted. Zero selects
+	// DefaultMaxSendQueueSize, which is currently 0 (no limit). Assign
+	// NoLimit for no limit.
+	MaxSendQueueSize uint64
+
 	// AllowZeroDeploymentID permits DeploymentID=0. Intended for
 	// development and testing only.
 	AllowZeroDeploymentID bool
@@ -448,9 +486,10 @@ type HostConfig struct {
 	NotifyCommit bool
 
 	// HostID is the unique host identifier. When empty, it is loaded from
-	// NodeHostDir/host.id, or, when that file cannot be read (absent,
-	// unreadable or malformed), generated as 16 random bytes hex-encoded (32
-	// characters) and written there, replacing any existing file.
+	// NodeHostDir/host.id, or, when that file does not exist, generated as 16
+	// random bytes hex-encoded (32 characters) and written there. A file that
+	// is unreadable or malformed is refused with *HostInitError and never
+	// overwritten.
 	HostID string
 
 	// EventListener holds per-type event callbacks. Nil means no events
@@ -472,8 +511,15 @@ type HostConfig struct {
 	// MaxRetainedEpochs is the maximum number of old encryption key
 	// epochs to retain after rotation. Epochs older than
 	// currentEpoch - MaxRetainedEpochs are purged from memory.
-	// Zero means retain all epochs (no automatic purging).
-	// Default: 0 (no purging for backward compatibility).
+	// An epoch that retained log records or a replica's latest recorded
+	// snapshot still need is never purged; the older snapshots of a replica
+	// that is not running are not counted.
+	// Zero means a rotation purges nothing. A snapshot save still purges,
+	// whatever this setting, the epochs that no retained data needs from the
+	// barrier of the shard that saved: the WithBarrier barrier, or the
+	// shard's own barrier when it has one. So with zero, and a barrier of
+	// its own for every shard, the WithBarrier barrier keeps all its epochs.
+	// Default: 0.
 	MaxRetainedEpochs uint64
 
 	// LogConfig controls structured logging format and verbosity.
@@ -500,6 +546,9 @@ func (hc *HostConfig) SetDefaults() {
 	}
 	if hc.MaxTotalInMemLogSize == 0 {
 		hc.MaxTotalInMemLogSize = DefaultMaxTotalInMemLogSize
+	}
+	if hc.MaxSendQueueSize == 0 {
+		hc.MaxSendQueueSize = DefaultMaxSendQueueSize
 	}
 	hc.TransportConfig.SetDefaults()
 	hc.LogConfig.SetDefaults()
@@ -559,7 +608,7 @@ func (hc *HostConfig) Validate() error {
 		}
 	}
 	if hc.KeyRotationInterval > 0 && hc.MaxRetainedEpochs == 0 {
-		slog.Warn("KeyRotationInterval is set but MaxRetainedEpochs is 0: all epochs will be retained (unbounded growth)",
+		slog.Warn("KeyRotationInterval is set but MaxRetainedEpochs is 0: rotation purges nothing; only a snapshot save of a shard that uses this barrier purges unneeded epochs, which otherwise accumulate",
 			"key_rotation_interval", hc.KeyRotationInterval,
 		)
 	}

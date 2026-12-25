@@ -1,7 +1,7 @@
 # Compatibility and upgrades: API
 
 > **Status: NORMATIVE** · Scope: go-quicraft, all persisted and wire formats ·
-> Last verified: 2026-10-13
+> Last verified: 2026-12-23
 > Conflicts with this document are defects. Fix them here first.
 
 ## Transport coverage
@@ -96,28 +96,36 @@ before it touches the disk.
 
 ## Errors the version checks return
 
-Every one is fatal for the operation and none is retried. The remedy for each
-format error is in [user.md](user.md#upgrade-path).
+Every one is fatal for the operation that returns it; the transport may still
+dial a refused peer again. The remedy for each
+format error is in [user.md](user.md#troubleshooting); for an error that
+follows an upgrade across a wipe boundary, see the
+[upgrade path](user.md#upgrade-path).
 
 | Error | Package | Returned when |
 |---|---|---|
-| `ErrUnsupportedVersion` | `pkg/proto` | a `MessageBatch` or `SnapshotChunk` carries a `BinVer` outside the receiver's window, or an `UpdateWireVersion` change or restored `Membership.WireVersion` is outside it; on the apply path the replica stops the shard |
-| `*UnsupportedMembershipVersionError` | `pkg/proto` | a persisted `Membership` section's version byte is not 1; matches `ErrUnsupportedVersion` |
+| `ErrUnsupportedVersion` | `pkg/proto` | a `MessageBatch` or `SnapshotChunk` carries a `BinVer` outside the receiver's window, or a restored `Membership.WireVersion` is outside it, or an `UpdateWireVersion` change is outside it or below the shard's committed version; on the apply path the replica stops the shard |
+| `*UnsupportedMembershipVersionError` | `pkg/proto` | a persisted `Membership` section's version byte is outside the decoder's accept set; matches `ErrUnsupportedVersion` |
 | `ErrBufferTooSmall` | `pkg/proto` | a `ConfigChange` payload is cut short |
-| `ErrWALFormatUnsupportedVersion` (`*WALFormatVersionError`) | `pkg/logdb/waldb` | the `WALFORMAT` marker records another version |
+| `ErrUnsupportedMembershipVersion` | `pkg/logdb/waldb` | the membership section of a WAL snapshot record carries a version outside the accept set |
+| `ErrWALFormatUnsupportedVersion` (`*WALFormatVersionError`) | `pkg/logdb/waldb` | the `WALFORMAT` marker records a version outside the accept set |
 | `ErrWALFormatMalformed` | `pkg/logdb/waldb` | the marker cannot be parsed |
 | `ErrWALFormatMissing` | `pkg/logdb/waldb` | segments exist with no marker |
 | `ErrUnknownPayloadType` | `pkg/logdb/waldb` | a record's payload-type byte is retired or unknown, or the WAL is encrypted and was opened with no barrier |
-| `ErrTruncatedSnapshotRecord` | `pkg/logdb/waldb` | a snapshot record's membership section is shorter than 82 bytes |
+| `ErrTruncatedSnapshotRecord` | `pkg/logdb/waldb` | a snapshot record is cut short or malformed: its header, file path or membership section (at least 82 bytes) does not fit the record, or bytes are left over |
 | `ErrBarrierContextBindingUnreportable` | `pkg/logdb/waldb` | the barrier lacks `ContextBindingResolved()` |
 | `ErrSnapshotCorrupt` | `pkg` | a `snapshot.meta` lacks `DataLen`/`DataHash`, an at-rest snapshot is truncated to nothing, or an artifact hash mismatches |
-| `*SnapshotArtifactError` | `pkg` | an imported artifact's trailer is missing, truncated or mismatched |
+| `*SnapshotArtifactError` | `pkg` | an imported artifact has a format version, magic, compression or header this build cannot read, or its trailer is missing, truncated or mismatched |
 | `ErrSealedStateUnauthenticated` | `pkg/seal` | a sealed root key has no state MAC, or one that does not verify |
 | `*AlgorithmMismatchError` | `pkg/seal` | a sealed root key's `Algorithm` disagrees with the barrier configuration |
-| `ErrKDFUnsupportedVersion` | `pkg/seal` | a passphrase-sealed root key carries no KDF version byte, or one naming no known KDF |
-| `ErrMemberIdentityRequired` | `pkg` | a member is added without an identity |
-| `ErrDuplicateMemberIdentity` | `pkg` | one identity is bound to two replicas |
-| `*InvalidMemberError` | `pkg` | `StartShard` member identities are incomplete or inconsistent |
+| `ErrKDFUnsupportedVersion` | `pkg/seal` | a passphrase-sealed root key carries no KDF version byte, or one naming no known KDF; or a `-tags fips` build reads a key sealed under Argon2id |
+| `ErrStrategyMismatch` | `pkg/seal` | a sealed root key's `Strategy` is empty or names another strategy |
+| `ErrUnsupportedHKDFVersion` | `pkg/seal` | a sealed root key's `HKDFVersion` is not the current one |
+| `*WireVersionMismatchError` | `pkg` | logged, not returned to a caller: a peer's versions are outside this host's window; matches `proto.ErrUnsupportedVersion` |
+| `*ImportWireVersionError` | `pkg` | an imported artifact's membership carries a wire version outside this host's window |
+| `ErrMemberIdentityRequired` | `pkg` | a member is added without an identity on a host that has a transport, or a `WithIdentity` form is given an empty one |
+| `ErrDuplicateMemberIdentity` | `pkg` | an add would bind an identity that another member of the shard holds. For the same fault `StartShard` returns `*InvalidMemberError` and `ImportSnapshot` returns `*ImportMembershipInvalidError` |
+| `*InvalidMemberError` | `pkg` | a member argument is invalid; from `StartShard` this includes member identities that are incomplete, inconsistent or bound twice |
 | `ErrNextWireWindowOutsideTest` (`*NextWireWindowOutsideTestError`) | `pkg` | `NewHost` is given `WithNextWireWindow` in a binary that is not a test binary |
 
 ## Versioning and deprecation
@@ -126,13 +134,16 @@ format error is in [user.md](user.md#upgrade-path).
   before 1.0 ([architecture.md](architecture.md#stability-guarantee)). A
   removal, a signature change, or a run-time behaviour change a caller can
   observe is listed in the CHANGELOG under BREAKING.
-- There is no deprecation window. A deprecated alias lives at most until the
-  next minor version; `seal.ProtectedCredentials` was removed in 0.17.0 that
-  way.
+- Before 1.0 there is no deprecation window: a deprecated alias lives at most
+  until the next minor version. From v1.0.0 a name is deprecated at least one
+  MINOR release before the MAJOR that removes it
+  ([architecture.md](architecture.md#from-v100)).
 - Every format version constant follows the
   [format versioning rule](architecture.md#format-versioning).
-  None of them is exported for an embedder to compare against except
-  `proto.WireVersion`.
+  An embedder compares against `proto.WireVersion` and
+  `proto.PreviousWireVersion`. Of the persisted formats only the sealed root
+  key exports version constants: `seal.HKDFV2`, `seal.KDFArgon2id` and
+  `seal.KDFPbkdf2SHA256`.
 - `Membership.WireVersion` reports the shard's committed wire version (zero:
   never switched, read as the previous version). The host moves it on its
   own; there is no API to propose `UpdateWireVersion`, and nothing for an

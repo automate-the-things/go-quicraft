@@ -67,21 +67,20 @@ var (
 
 	// ErrInvalidConfigChangeType is returned when a ConfigChange.Type
 	// field does not match any known config change type constant
-	// (AddNode, RemoveNode, AddNonVoting, AddWitness).
+	// (AddNode, RemoveNode, AddNonVoting, AddWitness,
+	// UpdateWitnessPolicy, UpdateWireVersion).
 	ErrInvalidConfigChangeType = errors.New("proto: invalid config change type")
 
 	// ErrUnsupportedVersion is returned when a version stamp in the buffer
-	// does not name the layout this build decodes. Every format is pinned at
-	// version 1 pre-release and every gate is an EXACT match (see the
-	// compatibility contract in the package comment), so this sentinel covers
-	// both version namespaces identically:
+	// does not name a layout this build decodes. Every gate is a closed set of
+	// the current version and the previous one, not a range:
 	//
 	//   - transport-scoped: MessageBatch.BinVer and SnapshotChunk.BinVer must
-	//     equal WireVersion.
+	//     be in the receiver's WireWindow.
 	//   - persisted-scoped: the Membership section's leading version byte must
-	//     equal membershipFormatVersion. That case returns the richer
-	//     *UnsupportedMembershipVersionError, which matches this sentinel
-	//     under errors.Is.
+	//     be membershipFormatVersion or previousMembershipFormatVersion. That
+	//     case returns the richer *UnsupportedMembershipVersionError, which
+	//     matches this sentinel under errors.Is.
 	ErrUnsupportedVersion = errors.New("proto: unsupported wire version")
 
 	// ErrFilepathTooLong is returned when a filepath string exceeds
@@ -125,7 +124,7 @@ var (
 )
 
 // UnsupportedMembershipVersionError is returned when a persisted Membership
-// section's leading version byte is not the one version this build decodes. It
+// section's leading version byte is outside the set this build decodes. It
 // names the version found alongside the supported one so an operator reading a
 // log line can tell the two causes apart without consulting the source: a byte
 // that is a plausible version number means the data was written by a binary

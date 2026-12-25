@@ -2,7 +2,7 @@
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg/internal/raft`,
 > `pkg/internal/engine`, `pkg/internal/queue`, `pkg/internal/server`,
-> `pkg/internal/invariant` · Last verified: 2026-11-12
+> `pkg/internal/invariant` · Last verified: 2026-12-23
 > Conflicts with this document are defects. Fix them here first.
 
 ## The problem
@@ -51,11 +51,11 @@ Step Workers (N)    tick; drain proposalQ, inboxQ, readIndexQ; Peer.Handle;
        │            (Replicate, Heartbeat, …)
        ▼            commitC, cap CommitCBufferSize (64)
 Commit Workers (N)  LogDB.SaveState — persist entries + term/vote;
-                    THEN send ORDERED messages (RequestVoteResp, HeartbeatResp);
+                    THEN send ORDERED messages (RequestVoteResp, …);
        │            Peer.Commit
        ▼            applyC, cap max(CommitCBufferSize*4, 256)
 Apply Workers (N)   dispatcher fans out to a per-shard goroutine (chan cap 64),
-                    each gated by the MaxApplyWorkers semaphore
+                    at most MaxApplyWorkers running per worker
        │
 Snapshot Pool       max(NumWorkers/2, 2) workers, async save and recover
 Listener Dispatcher one goroutine, user-visible cold-path notifications
@@ -68,7 +68,7 @@ state is durable, because it promises nothing about the sender. A `RequestVoteRe
 worker has actually persisted it. Sending a vote response before the vote is
 durable is how a crash produces two leaders in one term.
 
-One narrowing (#390, heartbeat-under-fsync): while a WAL write is in flight, a
+One narrowing, for heartbeats during an fsync: while a WAL write is in flight, a
 `HeartbeatResp` whose step left term, vote and the owed vote window at their
 durable values and appended nothing is released with the free-order set. It
 carries no log index of the follower's, so the only state it vouches for is
@@ -108,7 +108,9 @@ return. Stopping a failed shard is the obvious handler to write.
 Cheaper by one channel hop, and unsafe for the reason above.
 
 The dispatcher goroutine holds no engine lock, so a listener may call any `Host`
-API including the synchronous `StopShard`. Notifications are FIFO on a single
+API except `Close`, including the synchronous `StopShard`. A listener must not
+wait for a later notification, as `ExecuteOnLeader` does while no leader is
+known; move such work to another goroutine. Notifications are FIFO on a single
 consumer, giving a total order and therefore a per-shard order.
 
 ## Read paths, and what each one costs
@@ -157,10 +159,11 @@ its own seqlock, and every leader update clears the mirrored flag;
 event.
 
 **A refused readiness is retried, never dropped.** A full dispatcher queue
-refuses a notification. A dropped leader change is harmless because the next
-one supersedes it, but a consumer waiting for readiness has nothing else to
-wake it, so the step worker re-publishes it on the next tick, behind its leader
-change.
+refuses a notification. The step worker publishes a refused leader change again
+on the next tick, because the `Host` learns from it whether it leads. Readiness
+is treated the same way, behind its leader change, because a consumer waiting for
+it has nothing else to wake it. Every other refused notification is dropped,
+counted and logged.
 
 #### Rejected: readiness on the leader only
 
@@ -185,24 +188,29 @@ shard `Handle` resolves the ReadIndex synchronously, so registering afterwards
 would let `OnReadyToRead` complete and delete the batch key before the aliases
 were attached, stranding every aliased caller until its context deadline.
 
-The leader's heartbeat carries its own monotonic `readIndexCtx`, and **ctx 0 is
-reserved for plain heartbeats**, so an ordinary heartbeat response can never
-satisfy a ReadIndex quorum.
+The leader's heartbeat carries its own monotonic `readIndexCtx`. **Context 0
+means that no ReadIndex is pending**: a regular heartbeat carries it only then,
+so its response never counts for a read. While reads are pending, each regular
+heartbeat carries the latest `readIndexCtx` and so repeats their confirmation
+round.
 
 `LeaseRead` (PhD §6.4) resolves inline while the lease holds, with no heartbeat
 at all. It requires `CheckQuorum` (`ErrLeaseReadRequiresCheckQuorum` otherwise:
 a lease without quorum checking is a linearizability violation waiting for a
-partition) and `ElectionRTT >= 5` (a `*config.ValidationError` otherwise). The lease is
+partition). The lease is
 measured in monotonic real time from when the acknowledged heartbeat round was
-sent, so a paused leader loses it, and it assumes clock rates within 1% of each
-other. Every heartbeat acknowledgement states the vote window its sender
+sent, so a paused leader loses it, and it assumes clock rates within
+`MaxClockDrift` of each other (default 1%), by which it is shortened. Every heartbeat acknowledgement states the vote window its sender
 promises, and the leader counts only acknowledgements whose window covers the
 lease, so a replica configured to promise less backs no lease rather than an
 unsound one. The promise is recorded in the replica's Raft hard state before
 any acknowledgement makes it, and a restarted replica withholds its vote, and
 does not campaign, for the longer of the recorded window and the one it now
 promises, whatever configuration it restarted into, so a full-shard restart
-elects about one election timeout later.
+elects about one election timeout later. On a `LeaseRead` shard a replica that
+promises no window, an observer, still holds one election span, and a
+recorded window is lowered no further than one election span while a promise
+made since the restart still runs.
 
 ## Request keys are random draws, and applied entries are placed by index too
 
@@ -245,8 +253,8 @@ Deliberately **not**, and this is stated so nobody "fixes" it:
   consumer takes it once per drain cycle. The design goal is **amortizing
   acquisitions over a batch**, not eliminating them.
 - The per-node `raftMu`, which serializes `Peer.Tick` against `Peer.Commit` and
-  covers the step worker's `Peer.Handle` calls during a `commitPending` window
-and its inbox handling. It is not reentrant,
+  covers the step worker's inbox handling and its `Peer.Handle` calls during a
+  `commitPending` window. It is not reentrant,
   which is why event callbacks are invoked outside it.
 
 ## Trust boundary
@@ -259,10 +267,11 @@ and its inbox handling. It is not reentrant,
 - **A message from a sender not authorized for the shard is dropped** and
   counted before it reaches `Peer`; an unauthorized snapshot transfer is
   refused with `*UnauthorizedMessageError`. The gate is in
-  [`../membership-changes/engineering.md`](../membership-changes/engineering.md#per-shard-authorization-is-a-deny-list).
+  [`../membership-changes/engineering.md`](../membership-changes/engineering.md#per-shard-authorization).
 - **Rate limiting is two-level**: a global in-memory-log limiter
-  (`MaxTotalInMemLogSize`) and a per-shard one, both applied before a proposal
-  is accepted. Without them a single client can grow the in-memory log until the
+  (`MaxTotalInMemLogSize`, `ErrSystemBusy`) and a per-shard one
+  (`MaxInMemLogSize`, `*BusyError`), both applied before a proposal is accepted.
+  Both are off by default. Without them a single client can grow the in-memory log until the
   process dies.
 - **Proposal payloads are application data.** Bounded by
   `min(MaxProposalPayloadSize, MaxEntrySize)` and never inspected or logged.
@@ -287,8 +296,8 @@ All are `internal/`; the embedder drives them only through `pkg.Host`.
 
 ## What this feature deliberately does not do
 
-- **No peer discovery and no cluster-formation bootstrap.** Those live in
-  go-qrdb and must not be added here. `StartShard(members, join, create, cfg)` is
+- **No peer discovery and no cluster-formation bootstrap.** Those belong to the
+  embedder and must not be added here. `StartShard(members, join, create, cfg)` is
   the primitive a cluster manager builds on; the caller supplies the member map.
 - **No quorum validation before starting a shard.** The caller's problem.
 - **No apply retry**, and no configuration to add one.
@@ -296,13 +305,14 @@ All are `internal/`; the embedder drives them only through `pkg.Host`.
   multiples of `RTTMillisecond`, driven by ticks, because two replicas with
   different clocks would otherwise make different decisions. The only
   real-time measurements are the read lease and the post-restart vote
-  hold-down, both on a monotonic clock and both bounded by the 1% clock-rate
-  assumption.
+  hold-down, both on a monotonic clock and both bounded by the `MaxClockDrift`
+  clock-rate assumption.
 - **No sleeping to wait for consensus.** The protocol never sleeps; the engine
   waits on channels and selects. The exceptions are fixed backoffs: on the
   snapshot paths, a 50 µs yield while an apply drains around snapshot recovery,
   and retry backoffs (100 ms, 50 ms) when a snapshot control message or a
-  recovery request meets a full queue; on the commit path, the waits between
+  recovery request meets a full queue, or a snapshot save holds the shard's
+  snapshot slot; on the commit path, the waits between
   `LogDB.SaveState` retries (10, 50, 200, 500 ms, five attempts) before the
   shard is failed.
 - **No multi-Raft transactions.** Each shard is independent; there is no

@@ -206,8 +206,8 @@ func TestInMemRateLimiter_FollowerGC(t *testing.T) {
 	rl.SetFollowerState(2, 101)
 	rl.SetFollowerState(3, 50)
 
-	// Advance past gcTick to trigger GC.
-	for i := 0; i <= int(gcTick)+1; i++ {
+	// Advance past two report intervals to trigger GC.
+	for i := 0; i <= 2*int(DefaultReportInterval)+1; i++ {
 		rl.Tick()
 	}
 
@@ -233,7 +233,7 @@ func TestInMemRateLimiter_FollowerGC(t *testing.T) {
 
 func TestInMemRateLimiter_Reset(t *testing.T) {
 	rl := NewInMemRateLimiter(100)
-	rl.Set(101)
+	rl.Set(50)
 	rl.SetFollowerState(2, 200)
 	// Advance past debounce.
 	for i := 0; i < int(ChangeTickThreshold)+2; i++ {
@@ -245,12 +245,11 @@ func TestInMemRateLimiter_Reset(t *testing.T) {
 	}
 	tick := rl.GetTick()
 
-	// Reset clears follower states, the limited flag, and the local size.
-	// The local size belongs to the previous term, so backpressure
-	// accounting starts clean after a leadership transition.
+	// Reset clears follower states and the limited flag, and keeps the
+	// local size: the entries it counts are still in memory.
 	rl.Reset()
-	if rl.Get() != 0 {
-		t.Fatalf("Get = %d, want 0 after reset", rl.Get())
+	if rl.Get() != 50 {
+		t.Fatalf("Get = %d, want 50 after reset", rl.Get())
 	}
 	if rl.IsLimited() {
 		t.Fatal("IsLimited should be false after Reset")
@@ -415,6 +414,36 @@ func TestInMemRateLimiter_HysteresisExitAtExact70Percent(t *testing.T) {
 	rl.Set(69)
 	if rl.RateLimited() {
 		t.Fatal("expected not rate limited at 69%")
+	}
+}
+
+// TestInMemRateLimiter_ZeroAfterReleaseLeavesNoDebounce: a release below 70
+// percent stamps the debounce; when the count then reaches zero that stamp
+// goes too, so an oversized entry inside the window is limited at once.
+func TestInMemRateLimiter_ZeroAfterReleaseLeavesNoDebounce(t *testing.T) {
+	rl := NewInMemRateLimiter(100)
+	for i := 0; i < int(ChangeTickThreshold)+2; i++ {
+		rl.Tick()
+	}
+	rl.Set(101)
+	if !rl.RateLimited() {
+		t.Fatal("expected rate limited at 101%")
+	}
+	for i := 0; i < int(ChangeTickThreshold)+2; i++ {
+		rl.Tick()
+	}
+	rl.Set(50)
+	if rl.RateLimited() {
+		t.Fatal("expected the limiter released at 50%")
+	}
+	rl.Set(0)
+	if rl.RateLimited() {
+		t.Fatal("expected not limited with nothing held")
+	}
+	rl.Tick()
+	rl.Set(150)
+	if !rl.RateLimited() {
+		t.Fatal("an oversized entry inside the release's debounce window was admitted")
 	}
 }
 

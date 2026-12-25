@@ -2,7 +2,7 @@
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg/internal/raft`,
 > `pkg/internal/engine`, and the `Host` methods that drive them ·
-> Last verified: 2026-11-12
+> Last verified: 2026-12-23
 > Conflicts with this document are defects. Fix them here first.
 > Go blocks are excerpts: declarations quoted from the package, and fragments
 > that compile against the public API once `host`, `ctx`, `shardID` and the
@@ -17,11 +17,6 @@ go-quicraft is a library. The Go API is the API.
 | Embedded (Go call) | the `Host` methods below |
 | QUIC | Raft messages between replicas of one shard, as `proto.MessageBatch` frames. A peer protocol, not a client-facing service: there is no "propose" RPC an external caller can issue. |
 | Unix socket / REST / gRPC / MCP | n/a: this repository serves none of them |
-
-These are not missing-capability rows. This feature is the go-quicraft
-capability row covering Raft consensus, log replication and QUIC transport,
-which the portfolio register marks as consumed by implementing interfaces
-rather than by calling a client.
 
 ## There are no exported Raft types
 
@@ -49,12 +44,16 @@ func (h *Host) SyncPropose(ctx context.Context, shardID uint64, cmd []byte) (sm.
 |---|---|
 | Request | shard and command; `len(cmd) <= min(MaxProposalPayloadSize, MaxEntrySize)` |
 | Response | a `*RequestState` to await, or the `sm.Result` directly |
-| Errors | `*NotLeaderError`, `ErrBusy` (`*BusyError`; the global limiter's `ErrSystemBusy` matches it), `ErrDropped` (proposal queue full), `*EntryTooLargeError`, `ErrDiskFull`, `ErrShardFailed`, `ErrTransferInProgress`, `*MaybeAppliedError`, `ErrInvalidOperation` on a witness, `ErrClosed`, `ErrDraining`, `ErrShardNotFound`, `ErrShardNotReady`, `ErrTimeout` / `ErrCanceled` |
+| Errors | `*NotLeaderError`, `ErrBusy` (`*BusyError`; the global limiter's `ErrSystemBusy` matches it), `ErrDropped` (proposal queue full), `*EntryTooLargeError`, `ErrDiskFull`, `ErrShardPaused`, `ErrBarrierSealed`, `ErrShardFailed`, `ErrTransferInProgress`, `*MaybeAppliedError`, `ErrInvalidOperation` on a witness, `ErrClosed`, `ErrDraining`, `ErrShardNotFound`, `ErrShardNotReady`, `ErrTimeout` / `ErrCanceled` |
 | Permission | none in this library |
 
 Rejected before any work: a done context, a closed or draining host, an unknown
-shard, a witness, a full disk, an oversized command, and no known leader, which
-returns `*NotLeaderError` at once rather than waiting for a timeout.
+shard, a witness, a full disk, a paused shard, a sealed barrier, an oversized
+command, no known leader (`*NotLeaderError`), a memory limit, a failed shard and
+a full proposal queue. None of them waits for a timeout.
+
+A proposal made with a context that has no deadline ends with a timeout after 5
+minutes at the latest.
 
 The leader checks every proposed entry again before it appends it: an entry
 over the shard's payload limit, or whose type is not one a caller may propose,
@@ -82,17 +81,30 @@ func (h *Host) StaleReadBuf(ctx context.Context, shardID uint64, key []byte) (re
 | Method | Guarantee |
 |---|---|
 | `SyncRead`, `ReadIndex`, `SyncReadBuf` | linearizable: a confirmed read index, then the state machine |
-| `FollowerRead` | waits until local apply reaches the local commit index; no leadership check, so it may lag the leader during a partition |
+| `FollowerRead` | waits until local apply reaches the local commit index; no leadership check, so it may lag the leader, without bound during a partition |
 | `StaleRead`, `QueryLocalNode`, `StaleReadBuf` | this replica's applied state, no guarantee. `StaleRead` is the preferred name; `QueryLocalNode` is the same call. |
 
 | | |
 |---|---|
-| Errors | `*NotLeaderError`, `ErrSystemBusy` (read queue full), `ErrShardFailed`, `ErrShardNotReady`, `ErrTransferInProgress`, `ErrInvalidOperation` on a witness (it stores no log data), `ErrClosed`, `ErrDraining`, `ErrTimeout` / `ErrCanceled` |
+| Errors | `*NotLeaderError`, `ErrReadIndexNotReady`, `ErrSystemBusy` (too many reads waiting), `ErrShardPaused`, `ErrBarrierSealed`, `ErrShardFailed`, `ErrShardNotFound`, `ErrShardNotReady`, `ErrTransferInProgress`, `ErrInvalidOperation` on a witness (it stores no log data) and from the `*Buf` forms as described below, `ErrClosed`, `ErrDraining`, `ErrTimeout` / `ErrCanceled` |
 | Permission | none |
+
+`ErrReadIndexNotReady` means this replica has not yet seen an entry of the
+current term commit, or the leader refused a read a follower forwarded, for any
+reason (a transfer and an overload included). It is temporary. The local reads
+(`FollowerRead`, `StaleRead` and its variants) make no leadership check, so they
+never return it, `*NotLeaderError` or `ErrTransferInProgress`, and a draining
+host still serves them. A shard whose failure latch has tripped still answers
+`StaleRead` when its state machine can.
 
 The `*Buf` forms return a pooled buffer plus a `release` function. **Call
 `release`.** They avoid the allocation when the state machine implements
-`sm.NALookupInto` and fall back to an ordinary `Lookup` otherwise.
+`sm.NALookupInto` and fall back to an ordinary `Lookup` otherwise. When that
+`Lookup` returns a value that is not a `[]byte`, they return
+`ErrInvalidOperation`: use `SyncRead` or `StaleRead` then.
+
+An error that the state machine's `Lookup` returns is passed through unchanged,
+except that a context error becomes `ErrTimeout` or `ErrCanceled`.
 
 Concurrent linearizable readers on one shard share a single heartbeat round;
 see [`architecture.md`](architecture.md).
@@ -119,14 +131,18 @@ implement `sm.Hasher`.
 (`[]ReplicaProgress`) is the leader's progress view of every remote member it
 tracks: voters, observers (learners) and witnesses, each with a `Role`
 (`ReplicaRoleVoter`, `ReplicaRoleObserver` or `ReplicaRoleWitness`), `Match`,
-`Next` and `State`. It is empty on a follower. Only voters and witnesses count
-toward quorum, so a caller computing quorum or health figures filters on
-`Role`. The type is in
+`Next` and `State`. It is empty on a follower, on a replica that is paused or held on a log write the
+sealed barrier refused, and on the leader's first call for
+a shard: that call asks for the view and the step worker publishes it on its
+next tick, so ask again. Only voters and witnesses count toward quorum, so a
+caller computing quorum or health figures filters on `Role`. The type is in
 [`../multi-group-host/api.md`](../multi-group-host/api.md#replicaprogress).
 
 `ShardReadReady` reports, without blocking, whether the shard's leader for
 `term` has committed an entry of that term as this replica knows it — the
-synchronous form of `OnLeaderReady` below. It is never ahead of the event.
+synchronous form of `OnLeaderReady` below. It is never ahead of the event. It
+does not look at a pause or a sealed barrier: a `ReadIndex` can still be refused
+with `ErrShardPaused` or `ErrBarrierSealed` while `ready` is true.
 
 ### Capability: diagnostics
 
@@ -146,13 +162,22 @@ For incident response, not monitoring. The struct fields are listed in
 func (h *Host) RequestLeaderTransfer(ctx context.Context, shardID, targetReplicaID uint64) error
 ```
 
-While a transfer is active the leader refuses proposals and reads with
-`ErrTransferInProgress`.
+Call it on the leader (`*NotLeaderError` elsewhere). The target must be a current
+voter: 0, a removed replica, an observer or a witness is refused with
+`*InvalidMemberError`, and an unknown replica with `*ReplicaNotFoundError`.
+Naming the leader itself succeeds and does nothing. A nil error means the
+transfer was requested, not that it finished: watch `OnLeaderUpdated` or poll
+`LeaderID`. Other refusals are `ErrShardFailed`, `ErrShardPaused`, `ErrShardNotReady`,
+`ErrSystemBusy`, `ErrShardNotFound`, `ErrClosed`, and `ErrCanceled` or
+`ErrTimeout` when `ctx` has ended.
+
+While a transfer is active the leader refuses proposals and its own reads with
+`ErrTransferInProgress`, and reads forwarded to it with `ErrReadIndexNotReady`.
 
 ### `RequestState` and error classification
 
 ```go
-type RequestState struct{ ... }   // await via ResultC() or Result(); call Release()
+type RequestState struct{ ... }   // await via Wait(ctx), ResultC() or Result(); call Release()
 type RequestResult struct{ ... }
 func NewRequestStatePool() *sync.Pool
 
@@ -161,25 +186,34 @@ func Temporary(err error) bool
 func MaybeApplied(err error) bool
 ```
 
-`NotLeader` extracts the leader to redirect to, when one is known.
-`Temporary` reports whether a retry is reasonable.
+`Wait` returns a `*MaybeAppliedError` when its context ends after the proposal
+may have been handed to Raft, and a definite `ErrTimeout` or `ErrCanceled` when
+it was not. A caller's own `select` on `ResultC()` and the context does not tell
+the two cases apart.
+
+`NotLeader` extracts the leader to redirect to. The leader ID is 0 when none is
+known. `Temporary` reports whether a retry can succeed, not whether it is safe: a
+proposal's timeout is both `Temporary` and `MaybeApplied`, so check
+`MaybeApplied` first.
 
 **`MaybeApplied` needs deliberate handling.** It reports that the proposal may
 or may not have been applied. A caller that treats it as "failed" and retries a
 non-idempotent command applies it twice; sessions
 ([`../client-sessions/`](../client-sessions/user.md)) make that retry safe.
-Every failure delivered after the proposal was handed to Raft reports it:
-a timeout, a leadership change, a stopped, closed or halted shard, and a
-persist, commit or apply failure. Only a refusal before the hand-off is
+A proposal is handed to Raft when the step worker takes it from the shard's
+proposal queue. Every failure delivered after that reports `MaybeApplied`: a
+timeout, a leadership change, a stopped, closed or halted shard, and a persist,
+commit or apply failure. A refusal by the call itself, a proposal still queued
+when its shard halted or stopped, and one Raft refused before appending it are
 definite; the full list is in
 [`../multi-group-host/api.md`](../multi-group-host/api.md#classification-helpers).
 
 ### Error vocabulary
 
-Sentinels: `ErrBusy`, `ErrSystemBusy`, `ErrDropped`, `ErrRejected`,
-`ErrInvalidOperation`, `ErrDiskFull`, `ErrShardFailed`,
-`ErrTransferInProgress`, `ErrShardNotFound`, `ErrShardNotReady`, `ErrClosed`,
-`ErrDraining`, `ErrTimeout`, `ErrCanceled`, `ErrEntropyDegenerate`,
+Sentinels: `ErrNotLeader`, `ErrBusy`, `ErrSystemBusy`, `ErrDropped`,
+`ErrRejected`, `ErrInvalidOperation`, `ErrDiskFull`, `ErrShardFailed`,
+`ErrTransferInProgress`, `ErrReadIndexNotReady`, `ErrShardPaused`,
+`ErrBarrierSealed`, `ErrShardNotFound`, `ErrShardNotReady`, `ErrClosed`, `ErrDraining`, `ErrTimeout`, `ErrCanceled`, `ErrEntropyDegenerate`,
 `ErrSessionsUnsupportedOnDisk`, `ErrInvalidShardHealth`.
 
 Typed: `*NotLeaderError`, `*BusyError`, `*MaybeAppliedError`,
@@ -196,9 +230,11 @@ with `errors.Is` / `errors.As`.
 `OnLeaderReady`, `OnLeaderLost`, `OnCampaignLaunched`, `OnShardFailed` for step,
 commit and apply failures, and the snapshot and compaction notifications
 (`OnSnapshotCreated`, `OnSnapshotCompacted`, `OnSnapshotRecovered`,
-`OnLogCompacted`, `OnLogDBCompacted`, `OnSnapshotRejected`) are delivered on a dedicated dispatcher goroutine that holds no
-engine lock, so a listener may call any `Host` API, including the synchronous
-`StopShard`. Delivery is FIFO, so it is ordered per shard. The other callbacks
+`OnLogCompacted`, `OnLogDBCompacted`, `OnSnapshotRejected`) are delivered
+on a dedicated dispatcher goroutine that holds no engine lock, so a listener may call any `Host` API except `Close`, including the synchronous
+`StopShard`. A listener that waits for a later notification blocks its delivery:
+`ExecuteOnLeader` waits for one while no leader is known, so call it from
+another goroutine. Delivery is FIFO, so it is ordered per shard. The other callbacks
 run on the goroutine that produced them and must not block. There is no
 ordering guarantee between the two groups.
 
@@ -206,7 +242,10 @@ ordering guarantee between the two groups.
 committed an entry of that term, the ReadIndex precondition of Raft thesis §6.4,
 on the leader and on every follower and observer whose commit index reaches such
 an entry. From then until the next `OnLeaderUpdated`, a `ReadIndex` on that
-replica is not refused with `ErrReadIndexNotReady`. It follows the
+replica is not refused for that reason. A read that a follower or observer
+forwards can still end with `ErrReadIndexNotReady` when the leader refuses it
+for another one: a leadership transfer, or too many reads waiting. The event
+follows the
 `OnLeaderUpdated` for the same leader and term, at most once per announcement;
 the next `OnLeaderUpdated` (always a different pair, including the same leader
 re-elected at a higher term, which `OnLeaderLost` misses), `OnShardFailed` and
@@ -230,7 +269,7 @@ four that change behavior rather than performance:
 |---|---|---|
 | `CheckQuorum` | `*bool`, nil = enabled | the leader steps down without quorum |
 | `PreVote` | `*bool`, nil = enabled | stops a partitioned node disrupting a healthy term |
-| `LeaseRead` | `false` | requires `CheckQuorum` (`config.ErrLeaseReadRequiresCheckQuorum`) and `ElectionRTT >= 5` (`*config.ValidationError`) |
+| `LeaseRead` | `false` | requires `CheckQuorum` (`config.ErrLeaseReadRequiresCheckQuorum`) |
 | `MaxClockDrift` | `0` = 1% | the clock-RATE difference between replicas the lease tolerates, as a fraction; the leader shortens its lease by it. Non-zero must be in `[config.MaxClockDriftMin, config.MaxClockDriftMax]` = `[1e-6, 0.5]`, else `*config.ValidationError` |
 
 The `*bool`s are pointers so the zero value means "unset", not "off".

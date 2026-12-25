@@ -211,7 +211,7 @@ func TestHandleSnapshot_DuplicateInFlightTakesEarlyReturn(t *testing.T) {
 	}
 
 	// Simulate a concurrent receive holding the claim.
-	key := snapshotRecvKey{shardID: shardID, replicaID: localReplicaID, index: snapIndex}
+	key := snapshotRecvKey{shardID: shardID, replicaID: localReplicaID, index: snapIndex, node: eng.GetNode(shardID)}
 	handler.inflightSnapshotRecv.Store(key, struct{}{})
 
 	if err := handler.HandleSnapshot(chunks, authorizeAllSenders); err != nil {

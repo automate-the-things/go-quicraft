@@ -21,7 +21,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/jeremyhahn/go-quicraft/pkg/internal/supervise"
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 	"github.com/jeremyhahn/go-quicraft/pkg/sm"
 )
@@ -57,6 +59,22 @@ func (c *policyLogs) matching(msg string) []slog.Record {
 		}
 	}
 	return out
+}
+
+// settled waits until every contained diagnostic submitted so far has been
+// handed to its logger, and returns the records with message msg. The worker
+// runs records in submission order (supervise.LogContained), so once a record
+// submitted now has run, all earlier ones have.
+func (c *policyLogs) settled(t *testing.T, msg string) []slog.Record {
+	t.Helper()
+	reached := make(chan struct{})
+	supervise.LogContained(func() { close(reached) })
+	select {
+	case <-reached:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the contained diagnostics did not run within 10s")
+	}
+	return c.matching(msg)
 }
 
 const policyDisagreementMsg = "rsm: refusing the shard: this node's session settings disagree " +
@@ -103,7 +121,7 @@ func TestLogPolicyDisagreement_ReachesWithLogger(t *testing.T) {
 		WithLogger(slog.New(logs))); !errors.Is(err, ErrSessionPolicyMismatch) {
 		t.Fatalf("NewStateMachine = %v, want ErrSessionPolicyMismatch", err)
 	}
-	got := logs.matching(policyDisagreementMsg)
+	got := logs.settled(t, policyDisagreementMsg)
 	if len(got) != 1 {
 		t.Fatalf("%d refusal records at construction, want 1", len(got))
 	}
@@ -123,7 +141,7 @@ func TestLogPolicyDisagreement_ReachesWithLogger(t *testing.T) {
 	if err := s.Apply([]proto.Entry{{Index: 1, Cmd: makeCmd("k", "v")}}, results); !errors.Is(err, ErrSessionPolicyMismatch) {
 		t.Fatalf("Apply = %v, want ErrSessionPolicyMismatch", err)
 	}
-	got = logs.matching(policyDisagreementMsg)
+	got = logs.settled(t, policyDisagreementMsg)
 	if len(got) != 1 {
 		t.Fatalf("%d refusal records after the shard published a disagreeing policy, want 1", len(got))
 	}
@@ -144,7 +162,165 @@ func TestLogPolicyDisagreement_AgreementIsSilent(t *testing.T) {
 		t.Fatalf("NewStateMachine = %v", err)
 	}
 	defer s.Close()
-	if got := logs.matching(policyDisagreementMsg); len(got) != 0 {
+	if got := logs.settled(t, policyDisagreementMsg); len(got) != 0 {
 		t.Fatalf("%d disagreement records for an agreeing policy, want 0", len(got))
 	}
+}
+
+// faultyLogger reports the record whose message is message on seen and then
+// panics or, when release is not nil, blocks until release closes. Every other
+// record is dropped at once.
+type faultyLogger struct {
+	message string
+	seen    chan struct{}
+	release chan struct{}
+}
+
+func (h *faultyLogger) Enabled(context.Context, slog.Level) bool { return true }
+
+func (h *faultyLogger) Handle(_ context.Context, r slog.Record) error {
+	if r.Message != h.message {
+		return nil
+	}
+	select {
+	case h.seen <- struct{}{}:
+	default:
+	}
+	if h.release == nil {
+		panic("rsm test: logger panics")
+	}
+	<-h.release
+	return nil
+}
+
+func (h *faultyLogger) WithAttrs([]slog.Attr) slog.Handler { return h }
+
+func (h *faultyLogger) WithGroup(string) slog.Handler { return h }
+
+// TestSessionPolicyRefusal_FailedCloseDoesNotWaitForTheLogger: a refused
+// construction closes the user state machine and logs a Close that fails. The
+// logger is user code: the refusal is returned whether the handler panics on
+// that line or does not return from it, and the line is still emitted.
+func TestSessionPolicyRefusal_FailedCloseDoesNotWaitForTheLogger(t *testing.T) {
+	local := proto.SessionPolicy{ExpiryEntries: 700, MaxTotalSessions: 11, MaxResponsesPerSession: 7}
+	replicated := proto.SessionPolicy{ExpiryEntries: 800, MaxTotalSessions: 11, MaxResponsesPerSession: 7}
+	createFn := sm.NewCreateFunc(func(shardID, replicaID uint64) sm.StateMachine {
+		return &testCloseErrorKV{testKV: *newTestKV()}
+	})
+	for _, tc := range []struct {
+		name   string
+		blocks bool
+	}{
+		{name: "the logger panics"},
+		{name: "the logger does not return", blocks: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			handler := &faultyLogger{
+				message: "state machine close failed after a session policy mismatch",
+				seen:    make(chan struct{}, 1),
+			}
+			unblock := func() {}
+			if tc.blocks {
+				handler.release = make(chan struct{})
+				unblock = sync.OnceFunc(func() { close(handler.release) })
+			}
+			// The diagnostics queue is shared by the whole process: a handler
+			// left blocked would hold the diagnostics of every later test.
+			t.Cleanup(unblock)
+
+			type outcome struct {
+				err       error
+				recovered any
+			}
+			done := make(chan outcome, 1)
+			dir := t.TempDir()
+			go func() {
+				var o outcome
+				defer func() {
+					o.recovered = recover()
+					done <- o
+				}()
+				_, o.err = NewStateMachine(1, 2, createFn, dir, local,
+					func() proto.SessionPolicy { return replicated }, false,
+					WithLogger(slog.New(handler)))
+			}()
+			select {
+			case o := <-done:
+				if o.recovered != nil {
+					t.Fatalf("the logger's panic reached the caller: %v", o.recovered)
+				}
+				if !errors.Is(o.err, ErrSessionPolicyMismatch) {
+					t.Fatalf("NewStateMachine = %v, want ErrSessionPolicyMismatch", o.err)
+				}
+			case <-time.After(10 * time.Second):
+				unblock()
+				<-done
+				t.Fatal("NewStateMachine did not return within 10s while the logger was blocked")
+			}
+			select {
+			case <-handler.seen:
+			case <-time.After(10 * time.Second):
+				t.Fatalf("%q was not emitted within 10s", handler.message)
+			}
+		})
+	}
+}
+
+// TestApplyMessages_FollowWithLogger pins that the apply path's messages go
+// to the logger given through WithLogger and, without one, to the process
+// slog default: the session-expired warning and the committed-entry-gap
+// error, each on both paths.
+func TestApplyMessages_FollowWithLogger(t *testing.T) {
+	const (
+		sessionMsg = "rsm: session error, returning SESSION_EXPIRED"
+		gapMsg     = "rsm: committed entry gap before apply"
+	)
+	createFn := sm.NewCreateFunc(func(shardID, replicaID uint64) sm.StateMachine {
+		return newTestKV()
+	})
+	drive := func(t *testing.T, opts ...Option) {
+		t.Helper()
+		s, err := NewStateMachine(1, 2, createFn, t.TempDir(), testPolicy(100, 100, 0), nil, false, opts...)
+		if err != nil {
+			t.Fatalf("NewStateMachine: %v", err)
+		}
+		defer s.Close()
+		// A session-managed entry for a client never registered.
+		results := make([]sm.Result, 1)
+		if err := s.Apply([]proto.Entry{{Index: 1, ClientID: 99, SeriesID: 5, Cmd: makeCmd("k", "v")}}, results); err != nil {
+			t.Fatalf("Apply: %v", err)
+		}
+		// A batch that skips index 2.
+		_ = s.Apply([]proto.Entry{{Index: 3, Cmd: makeCmd("k", "v")}}, results)
+	}
+	want := func(t *testing.T, logs *policyLogs) {
+		t.Helper()
+		for _, msg := range []string{sessionMsg, gapMsg} {
+			if got := logs.matching(msg); len(got) != 1 {
+				t.Errorf("%d %q records, want 1", len(got), msg)
+			}
+		}
+	}
+
+	t.Run("WithLogger", func(t *testing.T) {
+		given, def := &policyLogs{}, &policyLogs{}
+		prev := slog.Default()
+		slog.SetDefault(slog.New(def))
+		defer slog.SetDefault(prev)
+		drive(t, WithLogger(slog.New(given)))
+		want(t, given)
+		for _, msg := range []string{sessionMsg, gapMsg} {
+			if got := def.matching(msg); len(got) != 0 {
+				t.Errorf("%d %q records reached the default logger, want 0", len(got), msg)
+			}
+		}
+	})
+	t.Run("default", func(t *testing.T) {
+		def := &policyLogs{}
+		prev := slog.Default()
+		slog.SetDefault(slog.New(def))
+		defer slog.SetDefault(prev)
+		drive(t)
+		want(t, def)
+	})
 }

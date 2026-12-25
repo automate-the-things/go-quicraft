@@ -1,14 +1,13 @@
 # Public releasability
 
 > **Status: REFERENCE** · Scope: what may be published from this repository,
-> and the gate that enforces it · Last verified: 2026-10-20
+> and the gate that enforces it · Last verified: 2026-12-23
 
 This repository ships publicly as a Go module, release archives built from a
 tagged commit, and the toolchain and integration container images in the
-repository organisation's GHCR namespace. Everything tracked here is published, `.serena/` and
-the CI template's workflows included, except the private forge's own workflows
-and the private release trust anchor, which `.gitattributes` excludes (below). This page states the rule and the gate that
-enforces it.
+repository organisation's GHCR namespace. Everything tracked here is
+published except the three files under [What is published](#what-is-published).
+This page states the rule and the gate that enforces it.
 
 ## The rule
 
@@ -22,23 +21,24 @@ internal identities or its internal repositories. Concretely, six classes:
 | `owner-path` | A path under the lab's NFS mount | A repository-relative path, or `/var/lib`, `/srv`, or the agent account's home directory |
 | `owner-account` | The owner's account name, in a home path or on its own | A role: `user`, `operator`, or the module path |
 | `internal-identity` | An address in the internal mail domain, or an agent principal of the form `agent-<name>@...` on any domain | A neutral example identity: `release@example.invalid`, `ops@forge.example` |
-| `internal-repository` | A private-forge repository that is not this project (the company repository, the agent tooling repository) or an issue number on the handbook's tracker | The decision itself, stated in place, or a public document |
+| `internal-repository` | A private-forge repository that is not this project or an issue number on one of its trackers | The decision itself, stated in place, or a public document |
 
 The `patterns` list in `test/releasability/scanner_test.go` names the
 placeholder vocabulary the published tree uses for the fleet's subnet,
 hostnames, path prefixes and internal mail domain, so a placeholder copied into
-new prose or a new fixture is caught like the value it stands for. The values a
-private scan of an unpublished tree needs live outside this repository.
+new prose or a new fixture is caught like the value it stands for. The
+real values are not in this repository, so the gate does not find them; whoever
+publishes scans for them separately.
 
 Site configuration (which machine the remote targets offload to, which forge a
-build host fetches modules from) is supplied at invocation time
-(`REMOTE_HOST`, `FORGE_SSH_HOST`, `PERF_HOST`) or lives in the private
-infrastructure repository. The Makefile carries no default for any of them.
+build host fetches modules from) is supplied at invocation time (`REMOTE_HOST`,
+`FORGE_SSH_HOST`, `PERF_HOST`). The Makefile carries no default for any of
+them.
 
 Two things are explicitly *not* violations:
 
 - **Benchmark provenance.** A throughput figure is a property of the machine
-  that measured it, so "measured on `<host>`, 2026-09-14" is the measurement's
+  that measured it, so "measured on `<host>`, `<date>`" is the measurement's
   meaning, not a leak. The stored profiles under `test/performance/profiles/`
   and the baselines under `test/performance/baselines/` are named after their
   machines; prose that cites them waives the line.
@@ -58,8 +58,8 @@ Every tracked file is published except three:
 
 | Path | What it is |
 |---|---|
-| `.github/workflows/revert-red-main.yml` | The private forge's red-main revert driver: part of its SDLC, not the CI template |
-| `.github/workflows/code-review.yml` | The private forge's pull-request review on its own runners (company template, verbatim): part of its SDLC, not the CI template |
+| `.github/workflows/revert-red-main.yml` | The revert driver for a red `main`: part of the maintainers' process, not of the CI a public reader runs |
+| `.github/workflows/code-review.yml` | The pull-request review: part of the maintainers' process, not of the CI a public reader runs |
 | `.release-allowed-signers` | The private repository's release trust anchor: the internal principal and its public key |
 
 Nothing a public reader runs calls or reads the two workflows. `make
@@ -68,23 +68,20 @@ maintainer releasing from an export names their own allowed-signers file with
 `RELEASE_ALLOWED_SIGNERS` (Releasing, in `CONTRIBUTING.md`). The three are
 `privateWorkflowFiles` in `test/releasability/manifest_test.go`, exact paths.
 
-`CLAUDE.md`, `AGENTS.md` and `.claude/` are no longer tracked. `.serena/` and
-every other workflow under `.github/workflows` are published as they are and
-scanned like everything else. That includes `.github/workflows/automerge.yml`:
-its restart-held job is the only path that restarts a held CI run when
-`needs-owner` is removed, because `ci.yml` has no `unlabeled` trigger, and it
-reads its approvers, logins and token from repository variables and secrets.
-So they are neutralised the same way as the rest of the tree: no internal host,
-repository number or domain. `.github/dependabot.yml` is published too: it is a
-github.com service file, inert on the private forge.
+Every other workflow under `.github/workflows`, `.github/dependabot.yml` and
+`.serena/` are published and scanned like everything else, so they hold no
+internal host, repository number or domain; a workflow reads its approvers,
+logins and tokens from repository variables and secrets.
 
 The exclusion list is `.gitattributes`. Each entry is `export-ignore`, which
 every archive git builds applies: `git archive`, and the source tarball a forge
-serves for a tag. `.dockerignore` is a separate list: it keeps the agent files
-and the private forge's workflows out of every image build context as well.
-The release workflow checks both container images for fixed high or critical
-vulnerabilities and scans their history and configuration before any push.
-It attaches signed CycloneDX image inventories to the GitHub release.
+serves for a tag. `.dockerignore` is a separate list: it keeps the same three
+files, `automerge.yml` and the editor and tool settings out of every image
+build context. The release workflow checks both container images for fixed high
+or critical vulnerabilities and scans their history and configuration before
+any push. The vulnerability scan leaves out `/opt/go/mod` and vulnerabilities
+that have no fix yet. The workflow attaches signed CycloneDX image inventories
+to the GitHub release.
 `test/releasability` enforces both:
 
 - `TestThePublishedTreeIsTheTrackedTreeLessThePrivateWorkflow`: the published
@@ -93,37 +90,36 @@ It attaches signed CycloneDX image inventories to the GitHub release.
   template's workflows, and nothing else is export-ignored.
 - `TestGitArchiveHonoursTheExclusionList`: a repository carrying this tree's
   `.gitattributes`, archived as a forge would, leaves out the private forge's
-  workflows and the trust anchor and keeps the agent files and every other
-  workflow.
+  workflows and the trust anchor and keeps every other file.
 - `TestTheExclusionListsCarryTheirEntries`: `.gitattributes` and
   `.dockerignore` both carry every entry.
 
 A new private-release file goes in `privateWorkflowFiles` and in
 `.gitattributes` and `.dockerignore` together.
 
-The release recipe names no identity of its own. `test/buildgates` drives
-`make release-alpha` end to end with plain git, throwaway ed25519 keys and a
+The release recipe names no identity of its own. `test/buildgates` drives `make
+release-alpha` end to end with plain git, throwaway ed25519 keys and a
 fabricated allowed-signers file, so those gates run in an export too. The
 remote is a local bare repository, which the recipe reads back with plain git
 after the push, so the gates that substitute a misbehaving `RELEASE_GIT` at the
-push need no network either. One gate
-reads a private-forge file: `TestReleaseAllowedSignersIsWellFormed` checks that
-every entry in `.release-allowed-signers` names a principal and a key
-`ssh-keygen` parses. It goes through `requirePrivateWorkflowFile`, which skips
-when the file is absent *and* `.gitattributes` export-ignores it exactly (a
-published export, where there is no private machinery to check), and fails
-when it is absent for any other reason.
-`TestPrivateWorkflowFilesAreExportIgnored` pins that the file is
-export-ignored, so an export skips the gate instead of failing it.
+push need no network either. Two gates read a private-forge file,
+`.release-allowed-signers`: `TestReleaseAllowedSignersIsWellFormed` checks that
+every entry names a principal and a key `ssh-keygen` parses, and
+`TestReleaseAllowedSignersVerifiesRC2` checks that it verifies the signature of
+the v1.0.0-rc.2 tag. Both go through `requirePrivateWorkflowFile`, which skips
+when the file is absent *and* `.gitattributes` export-ignores it exactly (a published export, where
+there is no private machinery to check), and fails when it is absent for any
+other reason. `TestPrivateWorkflowFilesAreExportIgnored` pins that the file is
+export-ignored, so an export skips the gates instead of failing them.
 
 **Not covered: the module zip and a history push.** The Go module zip
-(`proxy.golang.org`, `go mod download`) is built from the repository at the
-tag and does not honour `export-ignore`. Neither does pushing this repository's
+(`proxy.golang.org`, `go mod download`) is built from the repository at the tag
+and does not honour `export-ignore`. Neither does pushing this repository's
 history to a public remote, where every commit carries the internal signer
-principal and every earlier commit the agent files and workflows as they were
-before they were neutralised. For the exclusion to
-hold there, the public repository must be produced as an export (`git archive`
-of the release commit, committed fresh), not as a push of this history.
+principal and earlier commits hold text the gate never scanned. For the
+exclusion to hold there, the public repository must be produced as an export
+(`git archive` of the release commit, committed fresh), not as a push of this
+history.
 
 ## The gate
 
@@ -133,7 +129,7 @@ a value in one of the six classes. It runs as
 includes the package, so there is no target to remember. Every file in the
 package is a `_test.go` file: the gate adds nothing to the module's importable
 API. Resolution is textual, so it covers Markdown, YAML, shell, Makefiles and
-Go alike; binary files are skipped.
+Go alike; binary files and files over 16 MiB are skipped.
 
 ```
 go test ./test/releasability/       # the gate, well under a second
@@ -180,14 +176,9 @@ The list is meant to shrink. Today it holds:
 
 ### Adding a placeholder to the rule set
 
-One entry in `patterns` (a real fleet value never goes here): the regexp, a lowercase `needle` literal every match
-must contain (the scanner searches for needles first, which is what keeps a
-whole-tree scan cheap), and the guidance a tripping engineer reads. Add a sample
-to `TestPatternsEveryNeedleIsImpliedByItsExpr`, which is what stops a needle
-from silently blinding its own pattern.
-
-## Origin
-
-The classes, patterns, waiver syntax and allow-list rules mirror
-`pkg/labstrings` in go-quicbaas. go-quicbaas depends on this module, so this
-repository cannot import it and reimplements the gate at its own size.
+One entry in `patterns` (a real fleet value never goes here): the regexp, a
+lowercase `needle` literal every match must contain (the scanner searches for
+needles first, which is what keeps a whole-tree scan cheap), and the guidance a
+tripping engineer reads. Add a sample to
+`TestPatternsEveryNeedleIsImpliedByItsExpr`, which is what stops a needle from
+silently blinding its own pattern.

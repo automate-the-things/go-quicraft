@@ -113,6 +113,7 @@ func TestRunnerTemplateScripts(t *testing.T) {
 		{"testdata/code-review-v5152-tests.py", cr},
 		{"testdata/code-review-v5160-tests.py", cr},
 		{"testdata/code-review-v5161-tests.py", cr},
+		{"testdata/code-review-v5162-tests.py", cr},
 		{"testdata/code-review-v5180-tests.py", cr},
 		{"testdata/code-review-v5190-tests.py", cr},
 		{"testdata/code-review-v5200-tests.py", cr},
@@ -145,11 +146,17 @@ func TestRunnerTemplateScripts(t *testing.T) {
 	ciJSON := workflowJSON(t, ci)
 	for _, c := range cases {
 		t.Run(c[0], func(t *testing.T) {
+			// Every script works only in temporary directories of its own
+			// (tempfile), reads the checkout without writing to it, binds no
+			// fixed port (code-review-v5200's socket is in its temporary
+			// directory) and has no deadline near its run time, so the
+			// scripts run in parallel (#1202).
+			t.Parallel()
 			// -B: ci-v185-tests.py and ci-v186-tests.py import ci_data.py; no
 			// __pycache__ is left in the checkout.
 			args := append([]string{"-I", "-B"}, c...)
 			cmd := exec.CommandContext(t.Context(), py, args...)
-			cmd.Env = append(os.Environ(), "CI_WORKFLOW_JSON="+ciJSON)
+			cmd.Env = gitFixtureEnv(append(os.Environ(), "CI_WORKFLOW_JSON="+ciJSON))
 			out, err := cmd.CombinedOutput()
 			if err != nil {
 				t.Fatalf("%s: err %v, want exit 0; output:\n%s", c[0], err, out)

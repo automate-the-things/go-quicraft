@@ -80,7 +80,13 @@ const (
 	snapshotRejectMalformed snapshotRejectReason = "malformed"
 
 	// snapshotRejectIO covers stream read failures during the header or
-	// chunk stages.
+	// chunk stages (a read cut short by a stop counts as shutdown), a
+	// transfer that ended before every declared chunk arrived, and a
+	// complete transfer whose snapshot handler returned an error: a refused
+	// chunk set, a refusal (paused or stopped shard, sender not a member,
+	// identity mismatch, superseded install), a failure to store the
+	// snapshot, or a recovery that could not be queued after the snapshot was
+	// recorded.
 	snapshotRejectIO snapshotRejectReason = "io_error"
 
 	// snapshotRejectPolicy covers transfers refused by a security policy
@@ -352,6 +358,13 @@ type Config struct {
 	// gets a buffer of the size it needs. Default: 64 KB.
 	SendBatchMaxSize int
 
+	// MaxSendQueueBytes bounds the bytes of the data messages one peer's send
+	// queue holds. A message that would pass it is dropped with reason
+	// queue_full and Raft resends it; a queue holding nothing always takes
+	// one message, however large. Heartbeats are not counted. 0 or
+	// math.MaxUint64 means no limit, and nothing is counted.
+	MaxSendQueueBytes uint64
+
 	// MaxDecompressedSize is the maximum allowed decompressed payload size.
 	// Prevents decompression bombs. It must equal MaxFrameSize; zero selects
 	// that value and anything else is rejected by Validate.
@@ -437,8 +450,8 @@ type Config struct {
 	// replicaID of shard shardID, or "" when none is bound. It pins outbound
 	// traffic to the replica it is for: a message, or a snapshot, is written
 	// only to a connection whose peer presents its destination's identity,
-	// and a dial is refused unless the peer presents the identity of some
-	// replica routed to the dialed address. The TLS handshake alone proves
+	// and a dial is kept only when the peer presents exactly that identity.
+	// The TLS handshake alone proves
 	// only a certificate from the cluster CA whose SAN covers the host, which
 	// a wildcard or shared-SAN certificate held by anyone on the path to that
 	// address also satisfies. Nil disables pinning; the host always sets it.

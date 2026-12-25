@@ -1,7 +1,7 @@
 # Log Storage — Architecture
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg/logdb`, `pkg/logdb/waldb`,
-> `pkg/logdb/memdb` · Last verified: 2026-11-12
+> `pkg/logdb/memdb` · Last verified: 2026-12-23
 > Conflicts with this document are defects. Fix them here first.
 
 ## The problem
@@ -22,9 +22,11 @@ every read served from memory.
 
 ```
    <WALDir>/
+     LOCK                                   held while a process has the store open
      WALFORMAT                              block size + format version
      RETIRED                                retired-replica registry (once a replica is removed)
      shard-0/  000000.log 000001.log ...    own active segment, index, mutex
+               COMPACTED                    compaction floors (once a compaction follows a raised floor)
      shard-1/  ...
      ...
      shard-15/                              shardID % DefaultShardCount
@@ -40,18 +42,21 @@ every read served from memory.
 - **Fixed binary encoding**, little-endian, no serialization dependency. The one
   exception is the positional context-AAD of an encrypted record, which is
   big-endian.
-- **Lazy initialization.** Shard directories and segment files are created on
-  first write, not at `Open`, so a node using three shards does not create
-  sixteen directories.
+- **Lazy initialization.** A shard directory and its first segment are created on
+  the first write, not at `Open`, so a node using three log shards does not
+  create sixteen directories. In a log shard that already has segments, `Open`
+  starts a new one.
 - **Fail closed.** Anything recovery cannot prove safe stops the open rather
   than being skipped or guessed at.
+- **One writer.** `Open` takes an exclusive lock on the directory, and a second
+  open fails at once with `fsutil.ErrDirLocked`.
 
 ### Rejected: an embedded KV store (Pebble, BoltDB, ...)
 
 It would give indexing, compaction and crash recovery for free. It would also
-bring a large dependency into a Layer-1 library whose dependency budget is near
-zero, an LSM's write amplification on a workload that is already an append log,
-and a compaction scheduler competing with Raft's own. The access pattern here is
+bring a large dependency into a library whose dependency budget is near zero,
+an LSM's write amplification on a workload that is already an append log, and a
+compaction scheduler competing with Raft's own. The access pattern here is
 append, then read back sequentially once at recovery: the narrowest case there
 is, and the one a general KV store suits least.
 
@@ -100,7 +105,9 @@ mismatch. A recovery that truncates on CRC mismatch alone silently discards
 acknowledged entries, which is the one failure Raft cannot tolerate. Any chunk
 that survives above the damage names the acknowledged end exactly: damage at or
 above it is an interrupted write, damage below it fails the open with
-`ErrAcknowledgedDataLost`.
+`ErrMidSegmentCorruption` or `ErrAcknowledgedDataLost`. Any damage in a segment
+that is not the last fails it with `ErrNonFinalSegmentCorruption`, because such
+a segment was synced in full before the next one was created.
 
 After each completed `fdatasync`, `Sync` appends a header-only **sync mark**
 chunk. Without it, the last generation of a segment has nothing above it to
@@ -115,7 +122,8 @@ The rules are in [engineering.md](engineering.md#recovery).
 An `fdatasync` failure **poisons** the whole DB: every later write returns
 `ErrDBPoisoned` and the process must restart into crash recovery. There is no
 in-process reset. A failed directory fsync after the retired-replica registry
-was renamed into place poisons it the same way.
+was renamed into place poisons it the same way, and so does a rollback of a
+failed write that itself fails.
 
 The reason is fsyncgate. After a failed `fdatasync` the kernel may have marked
 dirty pages clean without writing them, so the durability of those bytes is no
@@ -138,7 +146,7 @@ recovery work out the truth from what is actually on the medium.
 
  reads ──▶ in-memory maps          (never touches a segment file)
 
- restart ─▶ Open ─▶ check WALFORMAT, load RETIRED
+ restart ─▶ Open ─▶ take LOCK, check WALFORMAT, load RETIRED
                 ─▶ replay every segment of every shard, in order
                 ─▶ barrier decrypt ─▶ rebuild every in-memory map
                 ─▶ drop retired replicas' records
@@ -158,8 +166,10 @@ filesystem, and the only external dependency is the `FS` seam.
 `memdb` is not a toy. It keeps per-node read-write locks, an atomic closed flag,
 the same compaction floor, the same retirement rules and the same error
 contract, because a test harness that behaves differently from production hides
-races instead of exposing them. It provides no durability, and that is the whole
-difference. The `Host` selects it with `WithMemoryLogDB()`.
+races instead of exposing them. It differs in two ways that matter: it provides
+no durability, and it has none of `waldb`'s size and disk limits
+(`ErrCmdTooLarge`, `ErrRecordTooLarge`, `ErrMembershipTooLarge`, `ErrDiskFull`).
+The `Host` selects it with `WithMemoryLogDB()`.
 
 ## Trust boundaries
 
@@ -186,7 +196,8 @@ difference. The `Host` selects it with `WithMemoryLogDB()`.
   [`../seal-barrier/architecture.md`](../seal-barrier/architecture.md).
 - **Metadata leaks.** The chunk framing (CRC, length, type, durability sequence,
   generation start) and each record's epoch are unencrypted, so a reader of the
-  file sees record sizes, record types, sync boundaries and the rotation epoch.
+  file sees record sizes, chunk types, sync boundaries and the rotation epoch. The
+  payload type of an encrypted record is inside the ciphertext.
   This is accepted: local read access to the file is already a high-privilege
   position.
 - **Decryption failure during replay is fatal**, never skipped. Dropping an
@@ -195,11 +206,13 @@ difference. The `Host` selects it with `WithMemoryLogDB()`.
 ## Component boundaries
 
 - **`pkg/logdb`**: the `LogDB` interface and the storage-layer types (`Entry`,
-  `State`, `Membership`, `Snapshot`, `Bootstrap`, `Update`, `NodeInfo`). These
+  `State`, `Membership`, `Snapshot`, `Bootstrap`, `Update`, `LogHold`,
+  `NodeInfo`). These
   are separate from `pkg/proto`'s types so serialization and persistence can
-  change independently. It also declares the optional interfaces the engine
-  probes for: `AtRestProtectedLogDB`, `EpochAwareLogDB`,
-  `PerBarrierEpochAwareLogDB`, `BarrierShardEnumerator`.
+  change independently. It also declares the optional interfaces the host and the
+  engine probe for: `AtRestProtectedLogDB`, `EpochAwareLogDB`,
+  `PerBarrierEpochAwareLogDB`, `BarrierShardEnumerator`, `LogHoldStore`,
+  `LogMemoryReporter`.
 - **`pkg/logdb/waldb`**: the durable implementation, the `FS`/`File`
   abstraction, `DiskMonitor`, the retired-replica registry, `Repair` and
   `Reencrypt`.
@@ -221,16 +234,20 @@ difference. The `Host` selects it with `WithMemoryLogDB()`.
 - **No automatic repair.** `Repair` takes an explicit target and offset, and
   refuses a segment that is not corrupt (`ErrRepairNoCorruption`) or an offset
   that is not the clean-prefix end (`ErrRepairOffsetMismatch`). Recovery never
-  repairs on its own, because a repair discards data.
+  runs it, because a repair discards data. Recovery itself truncates only an
+  interrupted write, which was never acknowledged; it never discards
+  acknowledged data.
 - **No re-encryption in place.** `Reencrypt` writes to a new directory. Changing
   the sealing strategy across a restart while the WAL holds records is not a
   supported migration.
-- **No format migration.** `walFormatVersion` is pinned at 1 until the first
-  production release. Layout changes are made in place, and development data
-  directories are wiped and re-synced from peers, not migrated. A record layout
-  change stays detectable at the record level: its payload-type byte is retired
-  (left unallocated, never reused) and the new layout takes the next free byte,
-  so a stale record fails replay with `ErrUnknownPayloadType`.
+- **No rewrite of an old directory at open.** From v1.0.0-rc.2 on, a layout change
+  bumps the discriminator of its format, and the next release still reads the
+  version before it. `walFormatVersion` is 1 and is checked against the closed
+  set `{current, previous}`. A changed record layout takes the next free
+  payload-type byte. A byte no release may still read is left unallocated and
+  never reused, so a record this build does not know, one a newer build wrote
+  included, fails replay with `ErrUnknownPayloadType`. The policy is in
+  [Compatibility](../compatibility/architecture.md#format-versioning).
 - **`BlockSize` is immutable for the life of a data directory.** `Open` refuses
   a changed value rather than destroying the log.
 - **A removed replica ID never comes back.** `RemoveNodeData` retires it, and
