@@ -1635,6 +1635,96 @@ func TestLeaderExecRouter_CloseHandlerErrClosedIsHandlerFailure(t *testing.T) {
 	}
 }
 
+// TestExecuteOnLeader_LocalHandlerErrClosedOnCloseIsHandlerFailure: Host.Close
+// sets the closed flag before it ends handler contexts, so a handler running
+// for a caller on the leader itself can fail with the ErrClosed of a host call
+// while its replica still leads. The caller gets a *LeaderHandlerError, as a
+// remote caller does.
+func TestExecuteOnLeader_LocalHandlerErrClosedOnCloseIsHandlerFailure(t *testing.T) {
+	c := newExecCluster(t)
+	h := c.hosts[1]
+	started, closing := make(chan struct{}), make(chan struct{})
+	err := h.RegisterLeaderHandler(execShard, func(ctx context.Context, _ uint64, _ []byte) ([]byte, error) {
+		close(started)
+		<-closing
+		if ctx.Err() != nil {
+			t.Errorf("the handler's context ended before the router closed: %v", ctx.Err())
+		}
+		_, callErr := h.ExecuteOnLeader(ctx, execShard, nil)
+		return nil, callErr
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.elect(1, 5, 1)
+
+	res := c.execute(context.Background(), 1, "req")
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the handler never started")
+	}
+	h.closed.Store(true)
+	close(closing)
+
+	err = c.result(res).err
+	var failed *LeaderHandlerError
+	if !errors.As(err, &failed) || failed.LeaderID != 1 || failed.Term != 5 || failed.Message != ErrClosed.Error() {
+		t.Fatalf("err = %#v, want *LeaderHandlerError from replica 1 term 5 with %q", err, ErrClosed.Error())
+	}
+}
+
+// TestExecuteOnLeader_LocalCallerWaitingAtCloseIsErrStopped: a caller on the
+// leader itself whose handler has not returned when the router closes gets
+// ErrStopped, whatever the handler returns later, and close waits for that
+// handler.
+func TestExecuteOnLeader_LocalCallerWaitingAtCloseIsErrStopped(t *testing.T) {
+	c := newExecCluster(t)
+	h := c.hosts[1]
+	started, release := make(chan struct{}), make(chan struct{})
+	err := h.RegisterLeaderHandler(execShard, func(context.Context, uint64, []byte) ([]byte, error) {
+		close(started)
+		<-release
+		return nil, ErrClosed
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.elect(1, 5, 1)
+
+	res := c.execute(context.Background(), 1, "req")
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the handler never started")
+	}
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		h.leaderExec.close()
+	}()
+	got := func() execResult {
+		// The handler is released also when the caller never returns, so the
+		// cluster's cleanup does not wait for it.
+		defer close(release)
+		got := c.result(res)
+		select {
+		case <-closed:
+			t.Error("close returned while the handler was still running")
+		default:
+		}
+		return got
+	}()
+	if !errors.Is(got.err, ErrStopped) {
+		t.Fatalf("err = %v, want ErrStopped", got.err)
+	}
+	select {
+	case <-closed:
+	case <-time.After(10 * time.Second):
+		t.Fatal("close did not return after the handler did")
+	}
+}
+
 // TestLeaderExecRouter_CloseIsNilSafeAndIdempotent, and refuses new work.
 func TestLeaderExecRouter_CloseIsNilSafeAndIdempotent(t *testing.T) {
 	var none *leaderExecRouter

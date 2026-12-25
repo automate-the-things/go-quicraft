@@ -6668,8 +6668,16 @@ func (h *Host) restoreRestartedAddress(old *nodeState, shardID, replicaID uint64
 	if !named || addr == "" {
 		return
 	}
+	if hook := testHookBeforeRestoreAddress; hook != nil {
+		hook(cur)
+	}
 	h.registry.RegisterIfAbsent(shardID, replicaID, addr)
 }
+
+// testHookBeforeRestoreAddress, when non-nil, runs in restoreRestartedAddress
+// after it read the replica's address from cur's membership and before it
+// registers that address. Tests only.
+var testHookBeforeRestoreAddress func(cur *nodeState)
 
 // testHookStartShardBeforeRegister, when non-nil, is called by StartShard
 // after its Close/StopShard TOCTOU check and immediately before it registers

@@ -267,3 +267,83 @@ func TestRequestConfigChange_PreRegister_RestartKeepsCommittedAddress(t *testing
 		})
 	}
 }
+
+// TestRestoreRestartedAddress_RemovalMeanwhileLeavesNoAddress applies the
+// removal of a member on the restarted shard after the rollback of the stopped
+// incarnation read that member's address and before it registers it. The
+// removed member must have no address in the registry once both are done: the
+// removal deletes the member and then its registry entry, so an address
+// registered after that would stay for a replica that is no member.
+func TestRestoreRestartedAddress_RemovalMeanwhileLeavesNoAddress(t *testing.T) {
+	const (
+		wait    = 10 * time.Second
+		replica = uint64(2)
+		addr    = "127.0.0.1:6206"
+	)
+	h := startSingleVoterShard(t)
+	cur := testLoadNode(h, 1)
+
+	ctx, cancel := context.WithTimeout(context.Background(), wait)
+	defer cancel()
+	before := cur.configChangeIndex.Load()
+	rs, err := h.RequestAddObserver(ctx, 1, replica, addr, 0)
+	if err != nil {
+		t.Fatalf("RequestAddObserver: %v", err)
+	}
+	rs.Release()
+	waitAddApplied(t, cur, before, replica, addr, wait)
+
+	cc := proto.ConfigChange{Type: proto.RemoveNode, ReplicaID: replica}
+	cmd := make([]byte, cc.Size())
+	if _, err := cc.MarshalTo(cmd); err != nil {
+		t.Fatalf("MarshalTo: %v", err)
+	}
+	removal := []proto.Entry{{
+		Type:  proto.EntryConfigChange,
+		Index: cur.configChangeIndex.Load() + 1,
+		Cmd:   cmd,
+	}}
+	removed := make(chan struct{})
+	remove := func() {
+		defer close(removed)
+		(&hostEngineCallback{h: h}).applyMembershipRouting(cur, 1, removal)
+	}
+	reached := false
+	testHookBeforeRestoreAddress = func(got *nodeState) {
+		reached = true
+		if got != cur {
+			t.Errorf("the rollback read node state %p, want the running %p", got, cur)
+		}
+		// When nothing keeps the membership from changing here, the removal
+		// runs to its end before the address is registered. Otherwise it
+		// waits for the rollback to let go of the membership.
+		if cur.nodesMu.TryLock() {
+			cur.nodesMu.Unlock()
+			remove()
+			return
+		}
+		go remove()
+	}
+	t.Cleanup(func() { testHookBeforeRestoreAddress = nil })
+
+	// The rollback on the stopped incarnation removed the address.
+	h.registry.Remove(1, replica)
+	h.restoreRestartedAddress(&nodeState{}, 1, replica)
+	if !reached {
+		t.Fatal("the rollback did not reach the registration of the address")
+	}
+	select {
+	case <-removed:
+	case <-time.After(wait):
+		t.Fatalf("the removal did not apply within %v of the rollback", wait)
+	}
+	cur.nodesMu.RLock()
+	_, named := cur.nodes[replica]
+	cur.nodesMu.RUnlock()
+	if named {
+		t.Fatalf("replica %d is still a member after its removal applied", replica)
+	}
+	if got, err := h.registry.Resolve(1, replica); err == nil {
+		t.Fatalf("Resolve(1, %d) = %q after the removal, want no address", replica, got)
+	}
+}
