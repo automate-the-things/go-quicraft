@@ -219,6 +219,24 @@ func (r *raft) logHoldRefusesVote(msg proto.Message) bool {
 	return false
 }
 
+// logHoldAllowsVote returns whether msg, a vote or pre-vote request that the
+// other vote rules grant (granted), is still granted under the log hold. It
+// asks the hold in either case, because a longer candidate log is evidence of
+// a lost log even when the vote is refused for another reason.
+func (r *raft) logHoldAllowsVote(msg proto.Message, granted bool) bool {
+	refused := r.logHoldRefusesVote(msg)
+	if refused && granted {
+		slog.Warn("vote refused: this replica is held",
+			"shard", r.shardID,
+			"replica", r.replicaID,
+			"candidate", msg.From,
+			"term", r.term,
+			"msg_term", msg.Term,
+			"pre_vote", msg.Type == proto.RequestPreVote)
+	}
+	return granted && !refused
+}
+
 // logHoldDropsLeaderMessage reports whether the empty-log rule drops msg, a
 // message from a leader, before anything of it is processed. An empty-log
 // replica ignores leader messages during its start window, unless it voted
