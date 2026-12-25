@@ -29,7 +29,8 @@ const (
 	ShardHealthy ShardHealth = iota
 
 	// ShardNoLeader indicates no leader is known for this shard,
-	// typically during election or network partition.
+	// typically during election or network partition. A paused replica, and
+	// one held on a log write the sealed barrier refused, report it too.
 	ShardNoLeader
 
 	// ShardLagging indicates the shard's apply index is significantly
@@ -174,7 +175,8 @@ type ShardInfo struct {
 
 	// LogMemory is the bytes of this replica's log entries the log store
 	// holds in memory, as logdb.LogMemoryReporter reports them. It is 0 when
-	// the store does not report. Nothing is limited by it.
+	// the store does not report. These bytes count toward
+	// config.Config.MaxInMemLogSize and config.Config.SnapshotLogBytes.
 	LogMemory uint64 `json:"log_memory"`
 
 	// Replicas reports how far each remote member has replicated, as this
@@ -350,7 +352,7 @@ type RemotesDiag struct {
 }
 
 // HealthStatus describes the overall health of a Host instance. The Status
-// field is one of "ok", "degraded", "sealed", or "unhealthy".
+// field is one of "ok", "degraded", "sealed", "not-ready", or "unhealthy".
 type HealthStatus struct {
 	// Status is the aggregate health verdict: "ok", "degraded",
 	// "not-ready", "sealed", or "unhealthy". "not-ready" means at least one
