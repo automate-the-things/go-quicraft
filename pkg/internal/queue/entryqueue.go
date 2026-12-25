@@ -134,6 +134,20 @@ func (q *EntryQueue[T]) Close() {
 	q.mu.Unlock()
 }
 
+// CloseAndDrop is Close that also releases every item still queued, under the
+// same lock, so no item added before the close stays referenced afterwards.
+// It is the form for a queue whose consumer will never run again: a Swap
+// followed by a Close leaves an item added between them held until the queue
+// is dropped, and a Swap after Close releases nothing. Idempotent.
+func (q *EntryQueue[T]) CloseAndDrop() {
+	q.mu.Lock()
+	q.closed = true
+	q.nonEmpty.Store(false)
+	clear(q.writeBuf)
+	q.writeBuf = nil
+	q.mu.Unlock()
+}
+
 // AddOne appends a single item to the write buffer. Returns true if the
 // item was accepted, false if the queue is at capacity. This avoids the
 // overhead of slice creation for single-item producers (e.g., transport

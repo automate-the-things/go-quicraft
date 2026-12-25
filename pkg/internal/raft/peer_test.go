@@ -5168,3 +5168,65 @@ func TestLeaderAndTermIsAConsistentPair(t *testing.T) {
 	}
 	t.Logf("%d consistent pair reads under a concurrent writer", reads)
 }
+
+// TestPeer_PublishMembership_LatchesRoleFirst checks that a membership listing
+// this full replica as a witness is never readable before the refusal: the
+// latch is stored by publishMembership itself, before the snapshot, and not
+// only by the syncRaftRemotes call that follows it. A membership that does not
+// list the replica, or lists it with its own role, sets nothing.
+func TestPeer_PublishMembership_LatchesRoleFirst(t *testing.T) {
+	quietLogs(t)
+
+	cfg := testConfigWithID(1, 4)
+	cfg.IsWitness = false
+	p := newTestPeer(t, cfg, proto.State{}, proto.Membership{
+		ConfigChangeID: 1,
+		Addresses:      map[uint64]string{1: "a1", 2: "a2", 3: "a3"},
+	})
+	if p.RoleMismatch() {
+		t.Fatal("fixture: a joining replica reports a role mismatch")
+	}
+
+	// Listed with its own role: nothing is latched.
+	p.membership = newMembership(proto.Membership{
+		ConfigChangeID: 2,
+		Addresses:      map[uint64]string{1: "a1", 2: "a2", 3: "a3", 4: "a4"},
+	})
+	p.publishMembership()
+	if p.RoleMismatch() {
+		t.Fatal("RoleMismatch() = true after a membership listing the replica with its own role")
+	}
+
+	// Listed as a witness: latched by the publication alone.
+	p.membership = newMembership(proto.Membership{
+		ConfigChangeID: 3,
+		Addresses:      map[uint64]string{1: "a1", 2: "a2", 3: "a3"},
+		Witnesses:      map[uint64]string{4: "a4"},
+	})
+	// Between the two stores the latch is already set and the new
+	// membership is not yet readable.
+	var seamCalls int
+	var seamMismatch, seamListed bool
+	p.beforePublish = func() {
+		seamCalls++
+		seamMismatch = p.RoleMismatch()
+		_, seamListed = p.GetMembership().Witnesses[4]
+	}
+	p.publishMembership()
+	p.beforePublish = nil
+	if seamCalls != 1 {
+		t.Fatalf("beforePublish ran %d times, want 1", seamCalls)
+	}
+	if !seamMismatch {
+		t.Fatal("RoleMismatch() = false before the membership listing the replica as a witness is stored")
+	}
+	if seamListed {
+		t.Fatal("the membership listing the replica as a witness is readable before the role latch is set")
+	}
+	if _, ok := p.GetMembership().Witnesses[4]; !ok {
+		t.Fatal("fixture: the published membership does not list replica 4 as a witness")
+	}
+	if !p.RoleMismatch() {
+		t.Fatal("RoleMismatch() = false once the membership listing the replica as a witness is published")
+	}
+}

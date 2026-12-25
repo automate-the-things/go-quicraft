@@ -130,7 +130,7 @@ func ClassifyExit(recovered any, normalReturn bool) (value any, abnormal bool) {
 // It supervises every long-lived goroutine that runs user code or callbacks:
 // the engine's apply, commit and step workers, each per-shard apply
 // goroutine, the snapshot pool workers and the listener dispatcher, the
-// host's key-rotation loop, and the transport's send-queue workers,
+// host's key-rotation loop and pending-sweep loop, and the transport's send-queue workers,
 // connection cleanup and accept loop, and the contained-diagnostics worker
 // (LogContained).
 func Supervise(wg *sync.WaitGroup, stopC <-chan struct{}, loop, stopped func()) {
@@ -169,21 +169,23 @@ func Supervise(wg *sync.WaitGroup, stopC <-chan struct{}, loop, stopped func()) 
 // before running user code on it, so that a rerun resumes where the last run
 // stopped instead of repeating it. It is for paths that must finish — a
 // shutdown drain whose callers then close a done channel, or a sequence of
-// callbacks every one of which must run (RunEach).
+// callbacks every one of which must run (RunEach). Each run that ends in a
+// panic or a Goexit gives one contained diagnostic (LogContained) naming the
+// panic value or ErrGoexit, emitted after the outcome is published.
 func RunResilient(fn func()) {
 	for {
 		normal := make(chan bool, 1)
 		go func() {
 			ok := false
 			defer func() {
-				r := recover()
+				v, abnormal := ClassifyExit(recover(), ok)
 				// The outcome is published first: nothing below may keep the
 				// caller waiting.
 				normal <- ok
-				if r != nil {
+				if abnormal {
 					LogContained(func() {
-						slog.Error("panic recovered in a resilient run; resuming it",
-							"panic", fmt.Sprint(r))
+						slog.Error("user code ended a resilient run; resuming it",
+							"panic", fmt.Sprint(v))
 					})
 				}
 			}()
@@ -201,7 +203,8 @@ func RunResilient(fn func()) {
 // callback, a revocation notification — and is consumed before it runs, so a
 // call that panics or calls runtime.Goexit ends only itself: the calls after
 // it still run, none runs twice, and the caller is never ended (RunResilient).
-// A panic's diagnostic is contained (LogContained).
+// A call that panics or calls runtime.Goexit gives one contained diagnostic
+// (LogContained) naming the panic value or ErrGoexit.
 //
 // The calls run on a helper goroutine while the caller waits, so a callback
 // documented to run synchronously, in order, on the goroutine of the

@@ -16,6 +16,11 @@ package waldb
 
 import (
 	"errors"
+	"io"
+	"io/fs"
+	"os"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
@@ -146,5 +151,156 @@ func TestNonBatchFsyncFailurePoisonsDB(t *testing.T) {
 	}
 	if err := db.SaveSnapshot(2, 1, logdb.Snapshot{Index: 1, Term: 1}); !errors.Is(err, ErrDBPoisoned) {
 		t.Fatalf("subsequent SaveSnapshot = %v, want ErrDBPoisoned", err)
+	}
+}
+
+// failingCreateFS fails the next file creation once armed, so a write that
+// must rotate to a new segment fails before its record reaches any file.
+type failingCreateFS struct {
+	FS
+	armed     atomic.Bool
+	createErr error
+}
+
+func (f *failingCreateFS) OpenFile(name string, flag int, perm fs.FileMode) (File, error) {
+	if flag&os.O_CREATE != 0 && f.armed.CompareAndSwap(true, false) {
+		return nil, f.createErr
+	}
+	return f.FS.OpenFile(name, flag, perm)
+}
+
+func (f *failingCreateFS) LockDir(dir, name string) (io.Closer, error) {
+	return f.FS.(DirLocker).LockDir(dir, name)
+}
+
+// TestStandaloneSyncFailureReportsPoisoned pins that every standalone write
+// whose own fdatasync fails reports ErrDBPoisoned together with its cause.
+// The store is poisoned and nothing was rolled back, so the record may be on
+// disk; a caller that saw only the bare filesystem error would take the write
+// for a clean failure and remove what the record names.
+func TestStandaloneSyncFailureReportsPoisoned(t *testing.T) {
+	writes := []struct {
+		name  string
+		write func(db *DB) error
+	}{
+		{"SaveSnapshot", func(db *DB) error {
+			return db.SaveSnapshot(1, 1, logdb.Snapshot{Index: 5, Term: 1})
+		}},
+		{"SaveBootstrap", func(db *DB) error {
+			return db.SaveBootstrap(1, 1, logdb.Bootstrap{Addresses: map[uint64]string{1: "a"}})
+		}},
+		{"RemoveEntriesTo", func(db *DB) error { return db.RemoveEntriesTo(1, 1, 2) }},
+		{"SaveLogHold", func(db *DB) error {
+			return db.SaveLogHold(1, 1, logdb.LogHold{Index: 3, Cause: logdb.LogHoldCauseNewReplica})
+		}},
+	}
+	for _, w := range writes {
+		t.Run(w.name, func(t *testing.T) {
+			db, err := Open(t.TempDir(), WithBlockSize(4096), WithMaxFileSize(64*1024))
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			defer db.Close()
+			if err := db.SaveEntries(1, 1, makeEntries(1, 3, 1)); err != nil {
+				t.Fatalf("initial SaveEntries: %v", err)
+			}
+			simulated := errors.New("simulated EIO on fdatasync")
+			shard := db.getShard(1)
+			shard.mu.Lock()
+			shard.activeSegment.f = &failingSyncFile{File: shard.activeSegment.f, syncErr: simulated}
+			shard.mu.Unlock()
+
+			err = w.write(db)
+			if !errors.Is(err, ErrDBPoisoned) {
+				t.Fatalf("%s = %v, want ErrDBPoisoned in the chain", w.name, err)
+			}
+			if !errors.Is(err, simulated) {
+				t.Fatalf("%s = %v, want the fdatasync cause in the chain", w.name, err)
+			}
+			var batchErr *BatchWriteError
+			if errors.As(err, &batchErr) {
+				t.Fatalf("%s = %v: nothing was rolled back, so no BatchWriteError", w.name, err)
+			}
+		})
+	}
+}
+
+// TestPoisonedGateRefusalIsTheBareSentinel pins the distinction DB.gate
+// documents: the write whose fdatasync fails reports ErrDBPoisoned joined with
+// its cause, never the bare sentinel, and every later write the gate refuses,
+// before writing anything, reports exactly the bare sentinel. A caller tells a
+// refused write from one whose record may be on disk by this alone.
+func TestPoisonedGateRefusalIsTheBareSentinel(t *testing.T) {
+	db, err := Open(t.TempDir(), WithBlockSize(4096), WithMaxFileSize(64*1024))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer db.Close()
+	if err := db.SaveEntries(1, 1, makeEntries(1, 3, 1)); err != nil {
+		t.Fatalf("initial SaveEntries: %v", err)
+	}
+	simulated := errors.New("simulated EIO on fdatasync")
+	shard := db.getShard(1)
+	shard.mu.Lock()
+	shard.activeSegment.f = &failingSyncFile{File: shard.activeSegment.f, syncErr: simulated}
+	shard.mu.Unlock()
+
+	err = db.SaveSnapshot(1, 1, logdb.Snapshot{Index: 5, Term: 1})
+	if !errors.Is(err, ErrDBPoisoned) || !errors.Is(err, simulated) {
+		t.Fatalf("SaveSnapshot with a failing fdatasync = %v, want ErrDBPoisoned and its cause", err)
+	}
+	if err == ErrDBPoisoned { //nolint:errorlint // the bare sentinel is what must not be returned
+		t.Fatal("a failed fdatasync reported the bare ErrDBPoisoned, the gate's refusal")
+	}
+
+	refused := []struct {
+		name  string
+		write func() error
+	}{
+		{"SaveSnapshot", func() error { return db.SaveSnapshot(1, 1, logdb.Snapshot{Index: 6, Term: 1}) }},
+		{"SaveSnapshot other shard", func() error { return db.SaveSnapshot(2, 1, logdb.Snapshot{Index: 1, Term: 1}) }},
+		{"SaveState", func() error {
+			return db.SaveState([]logdb.Update{{ShardID: 1, ReplicaID: 1, State: logdb.State{Term: 2}}})
+		}},
+		{"SaveNodeState", func() error { return db.SaveNodeState(1, 1, logdb.State{Term: 2}) }},
+		{"SaveEntries", func() error { return db.SaveEntries(1, 1, makeEntries(4, 1, 1)) }},
+		{"SaveBootstrap", func() error { return db.SaveBootstrap(1, 1, logdb.Bootstrap{}) }},
+	}
+	for _, r := range refused {
+		if err := r.write(); err != ErrDBPoisoned { //nolint:errorlint // identity is the guarantee under test
+			t.Fatalf("%s on a poisoned store = %v, want exactly the bare ErrDBPoisoned", r.name, err)
+		}
+	}
+}
+
+// TestStandaloneCleanRollbackIsNotPoisoned pins the other side: a standalone
+// write that fails before its record reaches a file is rolled back and
+// reports the bare error, not ErrDBPoisoned, and the store stays writable.
+func TestStandaloneCleanRollbackIsNotPoisoned(t *testing.T) {
+	fsys := &failingCreateFS{FS: DefaultFS(), createErr: errors.New("simulated EIO on create")}
+	db, err := Open(t.TempDir(), WithBlockSize(4096), WithMaxFileSize(64*1024), WithFS(fsys))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer db.Close()
+	if err := db.SaveEntries(1, 1, []logdb.Entry{{Index: 1, Term: 1, Cmd: make([]byte, 40*1024)}}); err != nil {
+		t.Fatalf("initial SaveEntries: %v", err)
+	}
+	// The snapshot record does not fit the rest of the segment, so the write
+	// rotates, and the new segment cannot be created.
+	big := logdb.Snapshot{Index: 2, Term: 1, Filepath: strings.Repeat("d", 30*1024)}
+	fsys.armed.Store(true)
+	err = db.SaveSnapshot(1, 1, big)
+	if !errors.Is(err, fsys.createErr) {
+		t.Fatalf("SaveSnapshot = %v, want the create error", err)
+	}
+	if errors.Is(err, ErrDBPoisoned) {
+		t.Fatalf("SaveSnapshot = %v: a cleanly rolled-back write must not report ErrDBPoisoned", err)
+	}
+	if db.poisoned.Load() {
+		t.Fatal("a cleanly rolled-back write poisoned the DB")
+	}
+	if err := db.SaveSnapshot(1, 1, big); err != nil {
+		t.Fatalf("SaveSnapshot after the clean rollback: %v", err)
 	}
 }

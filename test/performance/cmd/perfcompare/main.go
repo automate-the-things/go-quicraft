@@ -307,13 +307,27 @@ func resolveSystems(args []string) ([]string, error) {
 
 // runSystem executes the benchmark for a single system and returns the parsed suite.
 func runSystem(ctx context.Context, system string, cfg runConfig) (*perfresult.BenchmarkSuite, error) {
+	var (
+		suite *perfresult.BenchmarkSuite
+		err   error
+	)
 	if _, ok := dockerGoSystems[system]; ok {
-		return runGoDocker(ctx, system, cfg)
+		suite, err = runGoDocker(ctx, system, cfg)
+	} else if system == "openraft" {
+		suite, err = runOpenraft(ctx, cfg)
+	} else {
+		return nil, fmt.Errorf("unknown system: %s", system)
 	}
-	if system == "openraft" {
-		return runOpenraft(ctx, cfg)
+	if err != nil {
+		return nil, err
 	}
-	return nil, fmt.Errorf("unknown system: %s", system)
+	// A suite with an empty or missing scenario, or one that names another
+	// system (and would be saved over that system's file), is refused here, before it
+	// is saved, so a partial run never becomes the data of record.
+	if err := perfresult.CheckCompleteFor(system, suite); err != nil {
+		return nil, err
+	}
+	return suite, nil
 }
 
 // runGoDocker builds (unless --no-build) and runs a Go benchmark system inside

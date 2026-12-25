@@ -16,6 +16,7 @@ package raft
 
 import (
 	"sync/atomic"
+	"unsafe"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/internal/invariant"
 	"github.com/jeremyhahn/go-quicraft/pkg/internal/server"
@@ -32,6 +33,15 @@ const (
 	// minEntrySliceFreeSize is the minimum free capacity required
 	// before a resize is triggered after shrinking.
 	minEntrySliceFreeSize = 64
+
+	// minWastedCmdBytes is the least total length of applied commands the
+	// dropped prefix slots must hold before resizeIfNeeded copies the live
+	// entries to let go of them (see wastedCmdBytes).
+	minWastedCmdBytes = 64 << 10
+
+	// entrySlotBytes is the size of one slot of the entries array, the cost
+	// of copying one live entry.
+	entrySlotBytes = uint64(unsafe.Sizeof(proto.Entry{}))
 )
 
 // getEntrySliceInMemSize returns the total in-memory size of the given
@@ -75,12 +85,28 @@ type inMemory struct {
 	// wastedPrefix tracks the number of entries truncated from the front
 	// of the backing array without compaction. This avoids pathological
 	// reallocation on every single appliedLogTo call by deferring
-	// compaction until the wasted prefix space exceeds live entries.
+	// compaction until the wasted prefix is at least entrySliceSize slots
+	// and twice the live entries. It bounds the dropped slots, not the
+	// commands they hold; wastedCmdBytes bounds those.
 	wastedPrefix uint64
 	// shrunk is set when entries have been truncated from the front,
 	// indicating the slice may benefit from reallocation on the next
 	// resize opportunity.
 	shrunk bool
+	// wastedCmdBytes is the total length of the commands still referenced by
+	// the dropped prefix slots of the backing array (entries truncated by
+	// appliedLogTo). Those slots cannot be cleared in place: slices of the
+	// same array handed out by getEntries (outbound messages not yet drained
+	// from raft.msgs, CommittedEntries on their way to the apply worker) and
+	// entriesToSave may still be read. resizeIfNeeded copies the live
+	// entries into a fresh array once this reaches both minWastedCmdBytes
+	// and the size of the live slots (len(entries) * entrySlotBytes), so
+	// after each apply the array holds fewer applied command bytes than the
+	// larger of the two. The copy is paid for by the commands it lets go
+	// of: applying N entries costs O(N) copied slots, not one copy of the
+	// whole log per apply. The old array goes when the last handed-out
+	// slice is dropped.
+	wastedCmdBytes uint64
 	// rl is the per-shard in-memory rate limiter. Nil when rate limiting
 	// is disabled (MaxInMemLogSize == 0).
 	rl *server.InMemRateLimiter
@@ -334,6 +360,9 @@ func (im *inMemory) appliedLogTo(index uint64) {
 
 	newMarkerIndex := index + 1
 	truncated := newMarkerIndex - im.markerIndex
+	for i := range im.entries[:truncated] {
+		im.wastedCmdBytes += uint64(len(im.entries[i].Cmd))
+	}
 	im.entries = im.entries[truncated:]
 	im.wastedPrefix += truncated
 	im.markerIndex = newMarkerIndex
@@ -351,6 +380,7 @@ func (im *inMemory) restore(ss proto.Snapshot) {
 	im.appliedToTerm.Store(ss.Term)
 	im.shrunk = false
 	im.wastedPrefix = 0
+	im.wastedCmdBytes = 0
 	im.entries = nil
 	im.savedTo = ss.Index
 	if im.rl != nil {
@@ -387,6 +417,7 @@ func (im *inMemory) merge(entries []proto.Entry) {
 		im.markerIndex = firstNewIndex
 		im.shrunk = false
 		im.wastedPrefix = 0
+		im.wastedCmdBytes = 0
 		im.entries = im.newEntrySlice(entries)
 		im.savedTo = firstNewIndex - 1
 		if im.rl != nil || im.globalRL != nil {
@@ -403,6 +434,7 @@ func (im *inMemory) merge(entries []proto.Entry) {
 		offset := firstNewIndex - im.markerIndex
 		im.shrunk = false
 		im.wastedPrefix = 0
+		im.wastedCmdBytes = 0
 		if offset > uint64(len(im.entries)) {
 			// Only legal when there are no buffered entries (post
 			// snapshot restore); with a non-empty buffer this would
@@ -445,9 +477,14 @@ func (im *inMemory) merge(entries []proto.Entry) {
 // only a handful of entries are live. This avoids the 50KB allocation
 // (512 * ~100 bytes) and associated memclr/GC overhead that dominated
 // the sequential propose hot path.
+//
+// It copies every live entry, so resizeIfNeeded calls it only when the
+// dropped prefix outweighs the copy: by count, or by the applied command
+// bytes it still references.
 func (im *inMemory) resize() {
 	im.shrunk = false
 	im.wastedPrefix = 0
+	im.wastedCmdBytes = 0
 	n := len(im.entries)
 	newCap := n + minEntrySliceFreeSize
 	if newCap < minEntrySliceFreeSize*2 {
@@ -463,9 +500,15 @@ func (im *inMemory) resize() {
 // pressure by:
 //  1. Releasing the backing array immediately when no live entries remain
 //     (zero-allocation fast path).
-//  2. Requiring the wasted prefix to reach the absolute minimum threshold
+//  2. Copying the live entries when the dropped slots hold applied
+//     commands of at least minWastedCmdBytes and at least the size of the
+//     live slots, which bounds the applied command bytes the array keeps
+//     to the larger of the two (see wastedCmdBytes).
+//
+// Otherwise the dropped slots alone decide, by count:
+//  3. Requiring the wasted prefix to reach the absolute minimum threshold
 //     (entrySliceSize = 512) before any compaction is considered.
-//  3. Requiring the wasted prefix to be at least 2x the live entry count,
+//  4. Requiring the wasted prefix to be at least 2x the live entry count,
 //     so compaction is deferred when the waste is modest relative to live
 //     data (avoids allocating a new slice just to save a small prefix).
 func (im *inMemory) resizeIfNeeded() {
@@ -479,6 +522,15 @@ func (im *inMemory) resizeIfNeeded() {
 		im.entries = nil
 		im.shrunk = false
 		im.wastedPrefix = 0
+		im.wastedCmdBytes = 0
+		return
+	}
+	// Applied commands are let go of once the dropped slots hold at least
+	// minWastedCmdBytes of them and no less than the live slots the copy
+	// moves (see wastedCmdBytes for the bound, and for why the slots are not
+	// cleared in place).
+	if im.wastedCmdBytes >= minWastedCmdBytes && im.wastedCmdBytes >= n*entrySlotBytes {
+		im.resize()
 		return
 	}
 	// Only compact when wasted prefix exceeds the absolute threshold.

@@ -5978,9 +5978,9 @@ jobs:
       # The only suite without -race. TestSnapshotOver0RTTRejected drives quic-go's
       # DialAddrEarly, and quic-go has an unsynchronised private field on that
       # path that the detector reports. No production path uses DialEarly, and
-      # Enable0RTT is off by default. The test skips under the detector, so it
-      # is a no-op in the image job's coverage run. Full tier, as the zero-rtt
-      # job was.
+      # Enable0RTT is off by default. The test does not skip under the
+      # detector, and the -race runs execute it too; this run checks it without
+      # the detector's reports. Full tier, as the zero-rtt job was.
       - name: Run the 0-RTT tests without the race detector
         id: zero-rtt
         if: ${{ !cancelled() && env.TOOLCHAIN_IMAGE != '' && (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/deps-bump') && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')) && !github.event.pull_request.draft && needs.preflight.outputs.verdict == 'run' && needs.preflight.outputs.docs_only != 'true' }}

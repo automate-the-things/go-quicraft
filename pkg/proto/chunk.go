@@ -15,7 +15,7 @@
 package proto
 
 // SnapshotChunk is used for streaming snapshots between nodes via
-// transport. The wire format has 16 fixed uint64 fields plus HasFileInfo
+// transport. The wire format has 15 fixed uint64 fields plus HasFileInfo
 // (bool as uint64), followed by variable-length fields:
 //
 //	[ShardID:8][ReplicaID:8][From:8][Index:8][Term:8]
@@ -60,7 +60,8 @@ type SnapshotChunk struct {
 	// DeploymentID identifies the deployment.
 	DeploymentID uint64
 	// BinVer is the transport wire format version. Senders stamp
-	// WireVersion; receivers require exact equality (see UnmarshalFrom).
+	// WireVersion; receivers accept only a version in their WireWindow (see
+	// UnmarshalFrom).
 	BinVer uint64
 	// Epoch is the barrier encryption epoch used when the snapshot was
 	// saved. Zero indicates no encryption (plaintext snapshot). The

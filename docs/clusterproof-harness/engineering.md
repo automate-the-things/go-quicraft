@@ -1,6 +1,8 @@
 # clusterproof-harness
 
-Status: in progress ([#1301](../../../issues/1301)).
+> **Status: REFERENCE** · Scope: the process-crash proof harness and its CI step · Last verified: 2026-12-23
+>
+> Requirements: rows `clusterproof-harness` and `clusterproof-ci` in [SPEC.md](../SPEC.md).
 
 `test/clusterproof` proves, under process crashes, the guarantee an embedder
 relies on: a write the cluster acknowledged is never lost, and a
@@ -10,15 +12,20 @@ linearizable read sees it.
 
 ```sh
 make test-clusterproof
-make test-clusterproof CLUSTERPROOF_ARGS='-clusterproof.cycles=50 -clusterproof.seed=7'
+make test-clusterproof CLUSTERPROOF_TIMEOUT=1500s CLUSTERPROOF_ARGS='-clusterproof.cycles=50 -clusterproof.seed=7'
 ```
 
-The target runs `go test -race -tags=integration ./test/clusterproof/...`.
-The default run (10 cycles) takes about a minute.
+You need Go and a C compiler (the race detector uses cgo); no container and no
+network beyond loopback. The target runs
+`go test -race -count=1 -v -tags=integration -timeout=600s ./test/clusterproof/...`.
+`CLUSTERPROOF_TIMEOUT` sets the timeout, and a long `-clusterproof.cycles` run
+needs a longer one. The default run (10 cycles) takes about a minute. The
+consensus nightly (`.github/workflows/consensus-nightly.yml`) runs 50 cycles
+with a timeout of 1500s, on a seed derived from the run.
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `-clusterproof.cycles` | 10 | SIGKILL-restart cycles |
+| `-clusterproof.cycles` | 10 | SIGKILL-restart cycles; every fourth kills all three replicas |
 | `-clusterproof.seed` | 0 (clock) | seed of the kill schedule and of the clients |
 | `-clusterproof.writers` | 4 | concurrent writers |
 | `-clusterproof.readers` | 2 | concurrent linearizable readers |
@@ -26,8 +33,9 @@ The default run (10 cycles) takes about a minute.
 | `-clusterproof.ack-before-commit` | false | negative check, see below |
 
 A failure names the lost writes or the stale read, prints the tail of each
-replica's log, and prints the `CLUSTERPROOF_ARGS` that rerun the same kill
-schedule (the seed fixes which replica dies and for how long; timing still
+replica's log, and prints the `make test-clusterproof` command that reruns
+the same kill schedule with the run's `CLUSTERPROOF_TIMEOUT` and its
+`CLUSTERPROOF_ARGS` (the seed fixes which replica dies and for how long; timing still
 varies between runs).
 
 ## What it does
@@ -49,22 +57,36 @@ varies between runs).
 2. Writers put unique keys to random replicas, the dead one included. A
    write counts as acknowledged only after the replica answered it
    committed and the writer appended it to the ack log and fsynced the log.
+   The state machine answers each put with an FNV-1a hash of its key and
+   value, and the replica checks that hash against the put it proposed: a
+   result delivered to another proposal is not answered at all but ends the
+   replica process, which fails the run. The
+   state machine also requires every entry's index to be above the last one
+   it applied or restored from a snapshot; an entry applied twice or out of
+   order ends the replica process, which fails the run.
 3. Readers pick an acknowledged write and read it through a random replica;
    a read that answers must return the acknowledged value.
 4. Each cycle picks a random replica and, through `GET /snap`, waits up
    to 2 min until it has saved a snapshot and compacted its log. It then
-   SIGKILLs that replica, keeps it down for 300 ms to 1.5 s while the
-   writers continue, restarts it on the same WAL and NodeHost directories,
+   SIGKILLs that replica and keeps it down for 300 ms to 1.5 s while the
+   clients continue, and beyond that until at least one write and, with
+   readers on, one read that were called after the kill have been answered
+   by the other replicas; if that takes more than 60 s, the run fails. It
+   then restarts the replica on the same WAL and NodeHost directories,
    and waits until it serves a linearizable read and `GET /snap` reports a
    recovery from a snapshot with a non-zero index; either wait timing out
-   fails the run. The cycle log line prints the three indices. The checker
+   fails the run. The cycle log line prints the indices and the writes and
+   reads answered while the replica was down. Every fourth cycle instead
+   waits until all three replicas have saved a snapshot and compacted their
+   logs, SIGKILLs all three at once, keeps them down for the cycle's time,
+   restarts them, requires each to recover from a snapshot and the cluster
+   to acknowledge a new write within 60 s. The checker
    then reads the ack log back from disk and, after that, reads each
    replica's state through `GET /all`. That read is linearizable, so an
    answer that lacks an acknowledged write or holds another value for it
    is a stale read and fails at once; only an unavailable read (transport
    error, no leader) is retried, for up to 60 s, and every retried answer
-   is checked the same way before it is kept. The checker also requires
-   that the cluster acknowledged writes during the cycle.
+   is checked the same way before it is kept.
 5. At the end the clients stop, every acknowledged write must be on every
    replica, and the three replicas' states must be identical. With readers
    on, at least one linearizable read must have matched; with
@@ -79,14 +101,20 @@ flags. `TestClusterproof_CheckerReadersZero` runs the harness as a child
 with `-clusterproof.readers=0`, twice: the baseline must pass, and
 `-clusterproof.ack-before-commit` must fail on missing acknowledgements.
 
-CI's `clusterproof` job also runs `make test-clusterproof` in the toolchain
-image on every push to main, and on a pull request when a changed file
-matches `CLUSTERPROOF_PATTERN` (`pkg/internal/raft/`, `pkg/logdb/`,
-`pkg/internal/transport/`, `test/clusterproof/`). CI Gate requires it; it
-skips only on a docs-only pull request or when no changed file matches. A
-failed run uploads the harness log, with its seed and reproduce line, as the
-`clusterproof-log` artifact. `make integration-test-clusterproof-ci` runs the
-`test/buildgates` tests that pin this wiring, then the harness.
+CI also runs `make test-clusterproof` in the toolchain image, as a step of the
+`toolchain-suites` job ("Toolchain suites [errfs, 0-RTT, modules, cluster
+proof, toolchain image]"). The step runs on every push to main, in the merge
+queue, on the weekly schedule and on a manual run on main. On a pull request
+that is not a draft it runs with the `ci:full` label, or when a changed file
+matches `CLUSTERPROOF_PATTERN` in `ci.yml`: `pkg/internal/raft/`,
+`pkg/logdb/`, `pkg/internal/transport/`, `pkg/proto/`, `pkg/wireswitch*`,
+`test/clusterproof/` or `test/upgrade/`. CI Gate requires the job; it accepts a
+skip only on a docs-only pull request, or when no changed file selects the
+job. A failed run uploads the harness log, with its seed and reproduce line, as
+the `clusterproof-log` artifact.
+
+`release.yml` does not run the harness. `make integration-test-clusterproof-ci`
+runs the `test/buildgates` tests that pin this wiring, then the harness.
 
 ## Negative check
 

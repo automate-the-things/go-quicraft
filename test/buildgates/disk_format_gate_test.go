@@ -4,6 +4,7 @@
 package buildgates
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -428,7 +429,7 @@ func TestDecodesPrevious(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Decode([]byte("new")); err != nil {
+	if _, err := Decode(b); err != nil {
 		t.Fatal(err)
 	}
 	checkOld(t, b)
@@ -618,7 +619,7 @@ func TestDecodesPrevious(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Decode([]byte("new")); err != nil {
+	if _, err := Decode(b); err != nil {
 		t.Fatal(err)
 	}
 	h := extharness.H{}
@@ -644,7 +645,7 @@ func TestDecodesPrevious(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Decode([]byte("new")); err != nil {
+	if _, err := Decode(b); err != nil {
 		t.Fatal(err)
 	}
 	checkOld(t, b)
@@ -1078,11 +1079,18 @@ func (r *diskGateRepo) write(rel, content string) {
 	writeFile(r.t, p, content, 0o644)
 }
 
+// diskGateEnv is the environment of every git command of a diskGateRepo and
+// of the gate run in it: no global or system configuration, and no
+// background gc or maintenance (gitFixtureEnv).
+func diskGateEnv() []string {
+	return gitIsolatedEnv()
+}
+
 func (r *diskGateRepo) git(args ...string) string {
 	r.t.Helper()
 	cmd := exec.CommandContext(r.t.Context(), "git", args...)
 	cmd.Dir = r.dir
-	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+	cmd.Env = diskGateEnv()
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		r.t.Fatalf("git %v: %v\n%s", args, err, out)
@@ -1108,7 +1116,7 @@ func (r *diskGateRepo) gateAt(tag, version string) (string, error) {
 	r.t.Helper()
 	cmd := exec.CommandContext(r.t.Context(), "bash", diskGateScript, tag, version)
 	cmd.Dir = r.dir
-	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+	cmd.Env = diskGateEnv()
 	out, err := cmd.CombinedOutput()
 	return string(out), err
 }
@@ -1120,7 +1128,7 @@ func (r *diskGateRepo) value(id string) string {
 	r.t.Helper()
 	cmd := exec.CommandContext(r.t.Context(), "bash", diskGateScript, "--values")
 	cmd.Dir = r.dir
-	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+	cmd.Env = diskGateEnv()
 	out, _ := cmd.Output()
 	for line := range strings.SplitSeq(string(out), "\n") {
 		if f := strings.SplitN(line, " ", 4); len(f) == 4 && f[2] == id {
@@ -1296,7 +1304,7 @@ func TestDiskFormatGate_VersionedFromRC2(t *testing.T) {
 			r.commit("change the entry layout")
 			cmd := exec.CommandContext(t.Context(), "bash", diskGateScript, diskGateBaseline)
 			cmd.Dir = r.dir
-			cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+			cmd.Env = diskGateEnv()
 			out, err := cmd.CombinedOutput()
 			if tc.wantPass && err != nil {
 				t.Fatalf("%s: gate failed with VERSION 1.0.0: %v\n%s", tc.name, err, out)
@@ -1325,13 +1333,219 @@ func TestDiskFormatGate_VersionedFromRC2(t *testing.T) {
 			r.commit("change the entry layout in place")
 			cmd := exec.CommandContext(t.Context(), "bash", diskGateScript, tag, "1.0.0-rc.2")
 			cmd.Dir = r.dir
-			cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+			cmd.Env = diskGateEnv()
 			out, err := cmd.CombinedOutput()
 			if err != nil {
 				t.Fatalf("gate refused an in-place change since %s: %v\n%s", tag, err, out)
 			}
 			if !strings.Contains(string(out), "changed in place") {
 				t.Errorf("gate does not report the in-place change:\n%s", out)
+			}
+		})
+	}
+}
+
+// TestDiskFormatGate_NamesLayoutsWithoutBaselineFixture checks that a tracked
+// layout whose fixture the tag lacks is never passed over in silence: when the
+// tag already declares a discriminator of the layout, the tag wrote it and the
+// gate compares the discriminator's value; otherwise it names the layout as
+// new since the tag.
+func TestDiskFormatGate_NamesLayoutsWithoutBaselineFixture(t *testing.T) {
+	const (
+		recordState = "pkg/logdb/waldb/testdata/golden/record-state.bin"
+		hostID      = "pkg/testdata/golden/host-identity.bin"
+		movedState  = "package waldb\n\nconst (\n\tpayloadTypeState byte = 0x0e\n\tpayloadTypeEntries byte = 0x0b\n)\n"
+	)
+	t.Run("layout the tag wrote is compared by its discriminator", func(t *testing.T) {
+		r := newDiskGateRepo(t)
+		r.commit("no layout change")
+		out, err := r.gate("1.0.0-rc.3")
+		if err != nil {
+			t.Fatalf("gate failed on an unchanged tree: %v\n%s", err, out)
+		}
+		if !strings.Contains(out, recordState+" has no fixture at "+diskGateBaseline) || !strings.Contains(out, "payloadTypeState n:13 unchanged") {
+			t.Errorf("gate does not name %s and the discriminator it compared:\n%s", recordState, out)
+		}
+	})
+	t.Run("layout new since the tag is named", func(t *testing.T) {
+		r := newDiskGateRepo(t)
+		r.commit("no layout change")
+		out, err := r.gate("1.0.0-rc.3")
+		if err != nil {
+			t.Fatalf("gate failed on an unchanged tree: %v\n%s", err, out)
+		}
+		if !strings.Contains(out, hostID+" has no fixture at "+diskGateBaseline+"; its layout is new since "+diskGateBaseline) {
+			t.Errorf("gate does not name %s as new since %s:\n%s", hostID, diskGateBaseline, out)
+		}
+	})
+	t.Run("moved discriminator of a layout the tag wrote without a fixture fails", func(t *testing.T) {
+		r := newDiskGateRepo(t)
+		r.write(diskGateDiscriminator, movedState)
+		r.commit("move the state payload type")
+		out, err := r.gate("1.0.0-rc.3")
+		if err == nil {
+			t.Fatalf("gate passed a moved discriminator of a layout %s wrote and no fixture pins:\n%s", diskGateBaseline, out)
+		}
+		if !strings.Contains(out, recordState) || !strings.Contains(out, "payloadTypeState n:13 -> n:14") {
+			t.Errorf("failure does not name %s and its moved discriminator:\n%s", recordState, out)
+		}
+	})
+	t.Run("moved discriminator since a tag before rc.2 is reported and passes", func(t *testing.T) {
+		r := newDiskGateRepo(t)
+		r.git("-c", "tag.gpgsign=false", "tag", "v1.0.0-rc.1", diskGateBaseline)
+		r.write(diskGateDiscriminator, movedState)
+		r.commit("move the state payload type")
+		out, err := r.gateAt("v1.0.0-rc.1", "1.0.0-rc.2")
+		if err != nil {
+			t.Fatalf("gate refused a moved discriminator since v1.0.0-rc.1: %v\n%s", err, out)
+		}
+		if !strings.Contains(out, recordState) || !strings.Contains(out, "payloadTypeState n:13 -> n:14") {
+			t.Errorf("gate does not report %s and its moved discriminator:\n%s", recordState, out)
+		}
+		if !strings.Contains(out, hostID+" has no fixture at v1.0.0-rc.1; its layout is new since v1.0.0-rc.1") {
+			t.Errorf("gate does not name %s as new since v1.0.0-rc.1:\n%s", hostID, out)
+		}
+	})
+}
+
+// The kept bytes must reach the production reader: the cases below name the
+// kept file and call a reader, but only some feed what they read to it.
+const (
+	// unrelatedDecodeReadsKept reads the kept file and decodes other bytes.
+	unrelatedDecodeReadsKept = `package proto
+
+import (
+	"os"
+	"testing"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	b, err := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+	if err != nil || len(b) == 0 {
+		t.Fatal(err)
+	}
+	got, err := Decode([]byte("old bytes\x00\x01"))
+	if err != nil || got != "old bytes\x00\x01" {
+		t.Fatalf("decoded %q, %v", got, err)
+	}
+}
+`
+	// otherPackageDecodeReadsKept feeds the kept bytes to a function of
+	// another package that shares the production reader's name.
+	otherPackageDecodeReadsKept = `package proto
+
+import (
+	"os"
+	"testing"
+
+	"example.invalid/diskgate/pkg/proto/extcodec"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	b, err := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := extcodec.Decode(b)
+	if err != nil || got != "old bytes\x00\x01" {
+		t.Fatalf("decoded %q, %v", got, err)
+	}
+}
+`
+	extCodec = `package extcodec
+
+func Decode(b []byte) (string, error) { return string(b), nil }
+`
+	// localFlowReadsKept reaches the reader through local variables: the
+	// path, the bytes read from it and a slice of them.
+	localFlowReadsKept = `package proto
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	const name = "entry.` + diskGateBaseline + `.bin"
+	p := filepath.Join("testdata", "golden", name)
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var data []byte
+	data = b[:]
+	got, err := Decode(data)
+	if err != nil || got != "old bytes\x00\x01" {
+		t.Fatalf("decoded %q, %v", got, err)
+	}
+}
+`
+	// methodCodec adds a production reader method.
+	methodCodec = diskGateCodec + `
+type Reader struct{}
+
+func (Reader) Read(b []byte) (string, error) { return Decode(b) }
+`
+	// methodReadsKept feeds the kept bytes to the production method.
+	methodReadsKept = `package proto
+
+import (
+	"os"
+	"testing"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	b, err := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := Reader{}
+	got, err := r.Read(b)
+	if err != nil || got != "old bytes\x00\x01" {
+		t.Fatalf("decoded %q, %v", got, err)
+	}
+}
+`
+)
+
+// TestDiskFormatGate_KeptBytesReachTheReader checks that a compatibility
+// test counts only when the bytes it reads from the kept file, directly or
+// through local variables, are an argument of the package's own reader: a
+// test that reads the kept file and decodes other bytes, or feeds them to
+// another package's function of the reader's name, is refused.
+func TestDiskFormatGate_KeptBytesReachTheReader(t *testing.T) {
+	const version = "1.0.0-rc.3"
+	for _, tc := range []struct {
+		name     string
+		files    map[string]string
+		test     string
+		wantPass bool
+	}{
+		{"kept bytes read, other bytes decoded, is refused", nil, unrelatedDecodeReadsKept, false},
+		{"kept bytes fed to another package's function of the reader's name is refused",
+			map[string]string{"pkg/proto/extcodec/extcodec.go": extCodec}, otherPackageDecodeReadsKept, false},
+		{"kept bytes reaching the reader through local variables pass", nil, localFlowReadsKept, true},
+		{"kept bytes fed to a production method of a local value pass",
+			map[string]string{"pkg/proto/codec.go": methodCodec}, methodReadsKept, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newDiskGateRepo(t)
+			for rel, content := range tc.files {
+				r.write(rel, content)
+			}
+			r.change(true, tc.test)
+			out, err := r.gate(version)
+			if tc.wantPass && err != nil {
+				t.Fatalf("gate failed, want pass: %v\n%s", err, out)
+			}
+			if !tc.wantPass {
+				if err == nil {
+					t.Fatalf("gate passed, want refusal:\n%s", out)
+				}
+				if want := "no test in pkg/proto names " + diskGateKept; !strings.Contains(out, want) {
+					t.Errorf("failure is not the gate's refusal %q:\n%s", want, out)
+				}
 			}
 		})
 	}
@@ -1625,19 +1839,16 @@ const wireOnlyFixtureDir = "pkg/internal/transport/testdata/golden/"
 // every listed fixture exists.
 func TestDiskFormatGate_ListMatchesPinnedLayouts(t *testing.T) {
 	doc := readFile(t, filepath.Join(repoRoot, "docs/compatibility/engineering.md"))
-	_, section, ok := strings.Cut(doc, "## Pinned layouts and their golden fixtures")
-	if !ok {
-		t.Fatal("engineering.md has no pinned layouts table")
-	}
-	if end := strings.Index(section, "\n#"); end >= 0 {
-		section = section[:end]
+	all, err := pinnedLayoutFixtures(doc)
+	if err != nil {
+		t.Fatalf("engineering.md: %v", err)
 	}
 	var want []string
-	for _, m := range regexp.MustCompile("(?m)^\\|.*\\| `([^`]+\\.bin)` \\|$").FindAllStringSubmatch(section, -1) {
-		if slices.Contains(wireOnlyFixtures, m[1]) || strings.HasPrefix(m[1], wireOnlyFixtureDir) {
+	for _, f := range all {
+		if slices.Contains(wireOnlyFixtures, f) || strings.HasPrefix(f, wireOnlyFixtureDir) {
 			continue
 		}
-		want = append(want, m[1])
+		want = append(want, f)
 	}
 	if len(want) == 0 {
 		t.Fatal("no disk fixtures parsed from engineering.md")
@@ -1659,6 +1870,118 @@ func TestDiskFormatGate_ListMatchesPinnedLayouts(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(repoRoot, f)); err != nil {
 			t.Errorf("listed fixture %s: %v", f, err)
 		}
+	}
+}
+
+// pinnedLayoutsHeading is the heading of the table in
+// docs/compatibility/engineering.md that lists every pinned layout.
+const pinnedLayoutsHeading = "## Pinned layouts and their golden fixtures"
+
+// pinnedFixtureCell is the Fixture cell a row of the pinned layouts table must
+// hold: one `.bin` path under a testdata/golden/ directory.
+var pinnedFixtureCell = regexp.MustCompile("^`([^`]*/testdata/golden/[^`/]+\\.bin)`$")
+
+// pinnedLayoutFixtures returns the Fixture cell, the last one, of every data
+// row of the pinned layouts table in doc, in table order. A data row whose
+// Fixture cell is not a `.bin` path under a testdata/golden/ directory is an
+// error, so no row escapes the release gates' lists in silence, as is a table
+// with no data row.
+func pinnedLayoutFixtures(doc string) ([]string, error) {
+	_, section, ok := strings.Cut(doc, pinnedLayoutsHeading)
+	if !ok {
+		return nil, fmt.Errorf("no %q table", pinnedLayoutsHeading)
+	}
+	if end := strings.Index(section, "\n#"); end >= 0 {
+		section = section[:end]
+	}
+	var fixtures []string
+	rows := 0
+	for _, line := range strings.Split(section, "\n") {
+		line = strings.TrimSpace(line)
+		if rows == 0 && !strings.HasPrefix(line, "|") {
+			// Prose before the table.
+			continue
+		}
+		if line == "" {
+			// The table ends at the first blank line; prose may follow.
+			break
+		}
+		// From its first line to the next blank line, every line of the table
+		// starts with a pipe: a row without one would otherwise be skipped,
+		// and its fixture never compared.
+		if !strings.HasPrefix(line, "|") {
+			return nil, fmt.Errorf("line %q of the %q table does not start with |", line, pinnedLayoutsHeading)
+		}
+		rows++
+		// Row 1 is the header and row 2 the delimiter row. A header without a
+		// leading pipe would make the delimiter row look like the header and
+		// the first data row like the delimiter; the check below refuses it.
+		if rows == 1 {
+			continue
+		}
+		if rows == 2 {
+			if strings.Trim(line, "|-: ") != "" {
+				return nil, fmt.Errorf("line %q of the %q table is not the delimiter row (is the header missing its leading |?)",
+					line, pinnedLayoutsHeading)
+			}
+			continue
+		}
+		cells := strings.Split(strings.TrimSuffix(line, "|"), "|")
+		last := strings.TrimSpace(cells[len(cells)-1])
+		m := pinnedFixtureCell.FindStringSubmatch(last)
+		if m == nil || !strings.HasSuffix(line, "|") {
+			return nil, fmt.Errorf("row %q: the Fixture cell is not a `.bin` path under a testdata/golden/ directory", line)
+		}
+		fixtures = append(fixtures, m[1])
+	}
+	if len(fixtures) == 0 {
+		return nil, fmt.Errorf("the %q table has no data row", pinnedLayoutsHeading)
+	}
+	return fixtures, nil
+}
+
+// TestPinnedLayoutFixtures_RefusesUnpinnedRow pins that a row of the pinned
+// layouts table whose Fixture cell is not a golden `.bin` file fails the
+// parse instead of being skipped.
+func TestPinnedLayoutFixtures_RefusesUnpinnedRow(t *testing.T) {
+	head := pinnedLayoutsHeading + "\n\nText.\n\n| Layout | Encoder | Decoder | Fixture |\n|---|---|---|---|\n" +
+		"| a | `enc` | `dec` | `pkg/a/testdata/golden/a.bin` |\n"
+	got, err := pinnedLayoutFixtures(head + "\n## Next\n| x | y | z | `w.golden` |\n")
+	if err != nil || !slices.Equal(got, []string{"pkg/a/testdata/golden/a.bin"}) {
+		t.Fatalf("well-formed table: got %v, %v", got, err)
+	}
+	for name, row := range map[string]string{
+		"golden suffix":    "| b | `enc` | `dec` | `pkg/b/testdata/golden/b.golden` |",
+		"not under golden": "| b | `enc` | `dec` | `pkg/b/testdata/b.bin` |",
+		"no code span":     "| b | `enc` | `dec` | pkg/b/testdata/golden/b.bin |",
+		"empty cell":       "| b | `enc` | `dec` | |",
+		"two paths":        "| b | `enc` | `dec` | `pkg/b/testdata/golden/b.bin`, `pkg/b/testdata/golden/c.bin` |",
+		"unterminated row": "| b | `enc` | `dec` | `pkg/b/testdata/golden/b.bin`",
+	} {
+		if got, err := pinnedLayoutFixtures(head + row + "\n"); err == nil {
+			t.Errorf("%s: row %q parsed as %v, want an error", name, row, got)
+		}
+	}
+	if _, err := pinnedLayoutFixtures("# Doc\n"); err == nil {
+		t.Error("a document without the table parsed")
+	}
+	// Every line of the table starts with a pipe, and its second line is the
+	// delimiter row: otherwise a row is skipped, or a data row taken for the
+	// delimiter, and its fixture is never compared.
+	for name, doc := range map[string]string{
+		"row without the leading pipe": head + "b | `enc` | `dec` | `pkg/b/testdata/golden/b.bin` |\n",
+		"row without both outer pipes": head + "b | `enc` | `dec` | `pkg/b/testdata/golden/b.bin`\n",
+		"header without the leading pipe": pinnedLayoutsHeading + "\n\nLayout | Encoder | Decoder | Fixture |\n|---|---|---|---|\n" +
+			"| a | `enc` | `dec` | `pkg/a/testdata/golden/a.bin` |\n" +
+			"| b | `enc` | `dec` | `pkg/b/testdata/golden/b.bin` |\n",
+	} {
+		if got, err := pinnedLayoutFixtures(doc); err == nil {
+			t.Errorf("%s: parsed as %v, want an error", name, got)
+		}
+	}
+	got, err = pinnedLayoutFixtures(head + "\nProse after the table | with a pipe.\n")
+	if err != nil || !slices.Equal(got, []string{"pkg/a/testdata/golden/a.bin"}) {
+		t.Errorf("prose after a blank line: got %v, %v", got, err)
 	}
 }
 

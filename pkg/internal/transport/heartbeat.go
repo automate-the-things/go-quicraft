@@ -31,7 +31,8 @@ import (
 const heartbeatBatchFixedPrefix = 8 + 8 + 8 + 8 + 4 // 36 bytes: BinVer+DeploymentID+SourceEpoch+MaxBinVer+AddrLen
 
 // heartbeatWriteDeadline is the write deadline for heartbeat stream writes.
-// Shorter than the 5s general deadline since heartbeats are tiny.
+// It equals sendWriteDeadline, the data frame deadline; a heartbeat frame is
+// tiny, so the deadline only bounds how long a stalled stream holds it.
 const heartbeatWriteDeadline = 2 * time.Second
 
 // initHeartbeatPrefix pre-serializes the MessageBatch header fields that
@@ -110,6 +111,10 @@ func (t *QUICTransport) batchSendVersions(msgs []proto.Message) (uint64, byte) {
 // the receiver sees a normal FlagNone frame containing a MessageBatch.
 func (t *QUICTransport) sendHeartbeatBatch(target, want string, msgs []proto.Message) {
 	msgCount := len(msgs)
+	var sendStart time.Time
+	if t.metrics != nil {
+		sendStart = time.Now()
+	}
 
 	// Payload: prefix + requestsCount(4) + N * HeartbeatMessageSize
 	payloadSize := len(t.hbPrefix) + 4 + msgCount*proto.HeartbeatMessageSize
@@ -186,12 +191,14 @@ func (t *QUICTransport) sendHeartbeatBatch(target, want string, msgs []proto.Mes
 
 	if err := stream.SetWriteDeadline(time.Now().Add(heartbeatWriteDeadline)); err != nil {
 		t.putBuf(bufPtr)
-		t.removeAndCloseConnection(target, "heartbeat write deadline failure")
-		t.evictStreamsForTarget(target)
+		t.dropFailedStreamConn(target, streamKey{target: target, idx: t.streamIndexFor(shardID, true)}, stream, "heartbeat write deadline failure")
 		t.incBatchDropped(msgs, dropReasonWriteFailed)
 		return
 	}
 
+	if t.frameWriteHook != nil {
+		t.frameWriteHook()
+	}
 	_, err = stream.Write(buf[:frameSize])
 	t.putBuf(bufPtr)
 	if err != nil {
@@ -206,8 +213,7 @@ func (t *QUICTransport) sendHeartbeatBatch(target, want string, msgs []proto.Mes
 			t.recordPeerFrameRejection(target, shardID, msgCount, err)
 			return
 		}
-		t.removeAndCloseConnection(target, "heartbeat stream write failure")
-		t.evictStreamsForTarget(target)
+		t.dropFailedStreamConn(target, streamKey{target: target, idx: t.streamIndexFor(shardID, true)}, stream, "heartbeat stream write failure")
 		// Debug level: a dead peer fails every heartbeat until eviction
 		// completes; the next tick retries on a fresh connection.
 		if debugEnabled() {
@@ -218,6 +224,14 @@ func (t *QUICTransport) sendHeartbeatBatch(target, want string, msgs []proto.Mes
 			)
 		}
 		t.incBatchDropped(msgs, dropReasonWriteFailed)
+		return
+	}
+	// Count the sent heartbeats as sendFrame counts a data frame's messages.
+	if t.metrics != nil {
+		t.metrics.ObserveSendLatency(time.Since(sendStart))
+		for i := range msgs {
+			t.metrics.IncMessagesSent(msgs[i].ShardID, msgs[i].To, msgs[i].Type)
+		}
 	}
 }
 
