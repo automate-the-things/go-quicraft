@@ -250,9 +250,10 @@ func (s *membershipSnapshot) toProto() proto.Membership {
 }
 
 // membership tracks the current cluster membership configuration. It maintains
-// maps of voting members, observers, witnesses, and removed replicas. All
-// mutations go through the Apply method which validates and dispatches config
-// changes.
+// maps of voting members, observers, witnesses, and removed replicas. Config
+// changes go through apply, which dispatches to the handler for the type;
+// validate is the separate propose-time check, although the handlers still
+// refuse a few changes.
 //
 // The membership struct is owned by a single goroutine (the step worker) and
 // requires no synchronization. After each mutation, the caller must publish
@@ -1047,8 +1048,8 @@ func validateAddWitness(m *membership, cc proto.ConfigChange) error {
 }
 
 // handleUpdateWitnessPolicy replaces the shard's replicated witness policy.
-// Like every handler it is unconditional: an already-committed policy change
-// must replay identically on every replica.
+// This handler is unconditional: an already-committed policy change must
+// replay identically on every replica.
 func handleUpdateWitnessPolicy(m *membership, cc proto.ConfigChange) error {
 	m.maxWitnesses = cc.MaxWitnesses
 	m.requireFullReplicaMajority = cc.RequireFullReplicaMajority
