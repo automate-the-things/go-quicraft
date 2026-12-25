@@ -22,23 +22,30 @@ import (
 // TestDiagnosticWorker_NoStrandedRecord: a record submitted while the worker
 // is giving itself up still runs, with no later submission to start the worker
 // again. In each round record A starts the goroutine that submits record B, so
-// that B arrives at about the time the worker finds its queue empty.
+// that B arrives at about the time the worker finds its queue empty. Each round
+// waits at most boundedWait for B; a B that has run by the time the timer is
+// seen to fire passes the round.
 func TestDiagnosticWorker_NoStrandedRecord(t *testing.T) {
 	const rounds = 10_000
 	w := newDiagnosticWorker(2)
-	timer := time.NewTimer(time.Second)
+	timer := time.NewTimer(boundedWait)
 	defer timer.Stop()
 	for i := range rounds {
 		ran := make(chan struct{})
 		w.submit(func() {
 			go w.submit(func() { close(ran) })
 		})
-		timer.Reset(time.Second)
+		timer.Reset(boundedWait)
 		select {
 		case <-ran:
 		case <-timer.C:
-			t.Fatalf("round %d: the record submitted while the worker was ending did not run within 1s (worker running %v, %d queued, %d dropped)",
-				i, w.running.Load(), len(w.queue), w.dropped.Load())
+			// Both channels may have been ready; ran decides.
+			select {
+			case <-ran:
+			default:
+				t.Fatalf("round %d: the record submitted while the worker was ending did not run within %v (worker running %v, %d queued, %d dropped)",
+					i, boundedWait, w.running.Load(), len(w.queue), w.dropped.Load())
+			}
 		}
 	}
 	if d := w.dropped.Load(); d != 0 {
