@@ -16,6 +16,10 @@ go-quicraft does.
 - A process memory-lock limit (`RLIMIT_MEMLOCK`) large enough for the keys you
   hold. Containers often ship with a small default; if allocations report a
   locked-memory failure, raise the limit rather than reduce protection.
+  `ulimit -l` in the shell that starts the process shows the limit in KiB. Under
+  systemd set `LimitMEMLOCK=` in the unit's `[Service]` section; with Docker pass
+  `--ulimit memlock=BYTES:BYTES`. Restart the process afterwards: a running
+  process keeps its old limit.
 - Nothing else: no configuration file, environment variable or daemon.
 
 ## Choose a container
@@ -124,9 +128,10 @@ key.Destroy()
 
 After this, `Open` returns `ErrEnclaveDestroyed` (checked by
 `Example_enclaveWithBytes`). Calling `Destroy` twice is
-fine, and so is calling it while another goroutine is in `Open`. A constructor
-that fails returns a nil interface, and calling `Destroy` on that panics. It does not wait for that call: an open already in flight completes
-against the envelope it pinned, and the last open out wipes the ciphertext.
+fine, and so is calling it while another goroutine is in `Open`. It does not
+wait for that `Open`: an open already in flight completes against the envelope
+it pinned, and the last open out wipes the ciphertext. A constructor that fails
+returns a nil interface, and calling `Destroy` on that panics.
 
 `Destroy` wipes the ciphertext and the wrapped-key blob before releasing them.
 Enclaves a previous `Open` handed out are not affected; those are yours to
@@ -174,8 +179,9 @@ irreversible. A refused freeze leaves the enclave alive and writable, so destroy
 it rather than hand back material whose protection was not established.
 
 Do not freeze an enclave whose bytes go to `NewSealed` or `NewMemory` next:
-both wipe the slice they are given. `NewSealed` refuses a read-only slice with
-`ErrSealSourceReadOnly`, and `NewMemory` faults the process.
+both wipe the slice they are given, and both refuse a read-only slice and leave
+it as it was: `NewSealed` with `ErrSealSourceReadOnly`, `NewMemory` with
+`ErrSourceReadOnly`.
 
 ## Clean up a slice you could not avoid
 
