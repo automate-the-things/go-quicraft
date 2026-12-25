@@ -167,7 +167,12 @@ happens when:
   entries, or a node catching up, samples only through the WAL.
 
 Size `MaxWALDiskSize` so that 5% of it covers the volume's growth between
-samples, and alert on `OnLogDBDiskWarning` (85%).
+samples, and alert on both events: `OnLogDBDiskWarning` (85%) and
+`OnLogDBDiskFull`. Two cases raise only the full event, never the warning
+before it, so a handler of the warning alone misses them: the proposal gate at
+90%, which samples ten times as often as the WAL and can see usage pass 90%
+before a WAL sample has seen it pass 85%, and usage that jumps past 95% between
+two samples.
 
 ## Limit the memory the log uses
 
@@ -313,8 +318,12 @@ the syncs run.
 open. Stop it. Do not delete `LOCK`: the lock is held by the process, not by the
 file, and is released when the process ends.
 
-**`ErrDBPoisoned`**: an `fdatasync` failed, or a failed write could not be
-rolled back, so no later write can be proven durable. Every write is refused
+**`ErrDBPoisoned`**: an `fdatasync` failed, a failed write could not be
+rolled back, or the flush of a shard directory after segments were deleted
+failed (a compaction, the reclaim after `RemoveNodeData`, or the purge of
+removed replicas at open, which then fails the open), so no later write can
+be proven durable. `RemoveNodeData` itself still returns nil in that case: the
+node is removed, and the next write reports the error. Every write is refused
 and the process must restart; there is no in-process reset. Do not treat it as
 transient: after a failed `fdatasync` the kernel may have dropped the data
 while marking it clean. Check the disk.

@@ -13,7 +13,11 @@ import (
 	"time"
 )
 
-const imageTagDockerfile = "build/docker/devcontainer/Dockerfile"
+const (
+	imageTagDockerfile = "build/docker/devcontainer/Dockerfile"
+	gotestsumModFile   = "tools/gotestsum/go.mod"
+	gotestsumSumFile   = "tools/gotestsum/go.sum"
+)
 
 var (
 	integrationTagForm = regexp.MustCompile(`^go-quicraft-ci-it:[0-9a-f]{16}$`)
@@ -79,10 +83,13 @@ func newImageTagTree(t *testing.T) string {
 		imageTagDockerfile: "FROM scratch\n",
 		"go.mod":           "module example.com/tree\n\ngo 1.21\n",
 		"go.sum":           "",
+		gotestsumModFile:   "module example.com/tools\n\ngo 1.21\n",
+		gotestsumSumFile:   "",
 		"pkg/a.go":         "package pkg\n",
 		"test/b_test.go":   "package test\n",
 		"README.md":        "tree\n",
 		".gitignore":       "*.ignored\n",
+		".dockerignore":    "pkg/*.skipped\n",
 	} {
 		p := filepath.Join(dir, filepath.FromSlash(name))
 		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
@@ -143,9 +150,14 @@ func TestImageTags_FollowTheContentTheyHash(t *testing.T) {
 		{name: "changed tool pins", change: add(toolPinFile, "# more\n"), integration: true, toolchain: true},
 		{name: "changed go.mod", change: add("go.mod", "// more\n"), integration: true, toolchain: true},
 		{name: "changed go.sum", change: add("go.sum", "example.com/m v1.0.0 h1:x\n"), integration: true, toolchain: true},
+		{name: "given GO_IMAGE", vars: []string{"GO_IMAGE=example.com/go:other"}, integration: true},
+		{name: "changed gotestsum go.mod", change: add(gotestsumModFile, "// more\n"), integration: true, toolchain: true},
+		{name: "changed gotestsum go.sum", change: add(gotestsumSumFile, "example.com/m v1.0.0 h1:x\n"), integration: true, toolchain: true},
 		{name: "given APK_INDEX_SUM", vars: []string{"APK_INDEX_SUM=abc"}, integration: true},
 		{name: "changed README.md", change: add("README.md", "more\n")},
-		{name: "new ignored pkg/x.ignored", change: create("pkg/x.ignored")},
+		// Docker copies a file git ignores, but not one .dockerignore excludes.
+		{name: "new git-ignored pkg/x.ignored", change: create("pkg/x.ignored"), integration: true},
+		{name: "new docker-ignored pkg/x.skipped", change: create("pkg/x.skipped")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := newImageTagTree(t)

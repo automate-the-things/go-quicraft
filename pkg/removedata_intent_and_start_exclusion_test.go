@@ -266,7 +266,8 @@ func TestRemoveData_IntentDropSyncFailureIsReported(t *testing.T) {
 // TestRemoveData_RefusesStartAndSecondRemovalWhileRunning: a start let in
 // between RemoveData's checks and the retirement would run a replica whose
 // data is being deleted, so both a start and a second removal are refused
-// until the running RemoveData returns.
+// with ErrImportInProgress, before they change anything, until the running
+// RemoveData returns.
 func TestRemoveData_RefusesStartAndSecondRemovalWhileRunning(t *testing.T) {
 	r := newStoppedRemovalReplica(t, nil)
 	entered, release := make(chan struct{}), make(chan struct{})
@@ -302,8 +303,8 @@ func TestRemoveData_RefusesStartAndSecondRemovalWhileRunning(t *testing.T) {
 		created.Add(1)
 		return testCreateFunc(shardID, replicaID)
 	}
-	if err := r.start(create); err == nil {
-		t.Fatal("StartShard succeeded while RemoveData of the replica was running")
+	if err := r.start(create); !errors.Is(err, ErrImportInProgress) {
+		t.Fatalf("StartShard while RemoveData of the replica was running: err = %v, want %v", err, ErrImportInProgress)
 	}
 	if n := created.Load(); n != 0 {
 		t.Fatalf("the refused StartShard called its create function %d times, want 0", n)
@@ -311,8 +312,11 @@ func TestRemoveData_RefusesStartAndSecondRemovalWhileRunning(t *testing.T) {
 	if _, loaded := r.host.nodes.Load(uint64(1)); loaded {
 		t.Fatal("the refused StartShard left the shard in the host's node map")
 	}
-	if err := r.host.RemoveData(1, 1); err == nil {
-		t.Fatal("a second RemoveData succeeded while the first was running")
+	if err := r.host.RemoveData(1, 1); !errors.Is(err, ErrImportInProgress) {
+		t.Fatalf("a second RemoveData while the first was running: err = %v, want %v", err, ErrImportInProgress)
+	}
+	if n := retirements.Load(); n != 1 {
+		t.Fatalf("the replica was retired %d times while the first RemoveData was running, want 1", n)
 	}
 
 	releaseRemoval()
