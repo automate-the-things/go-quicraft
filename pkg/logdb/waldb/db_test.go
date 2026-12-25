@@ -197,6 +197,15 @@ func TestDefaultShardCountIsSixteen(t *testing.T) {
 	if err := db.SaveEntries(37, 1, []logdb.Entry{{Index: 1, Term: 1, Cmd: []byte(marker)}}); err != nil {
 		t.Fatalf("SaveEntries(shard 37): %v", err)
 	}
+	// Reads find a shard's directory by a rule of their own; it has to agree
+	// with the one the write used.
+	got, err := db.GetEntries(37, 1, 1, 2, 0)
+	if err != nil {
+		t.Fatalf("GetEntries(shard 37): %v", err)
+	}
+	if len(got) != 1 || string(got[0].Cmd) != marker {
+		t.Fatalf("GetEntries(shard 37) = %+v, want the entry just saved", got)
+	}
 	if err := db.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
