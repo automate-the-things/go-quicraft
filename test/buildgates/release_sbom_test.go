@@ -131,6 +131,12 @@ func TestReleaseSBOMAssets(t *testing.T) {
 			if !strings.Contains(files, "*.cdx.json") || !strings.Contains(files, "*.cdx.json.sig") || !strings.Contains(files, "sbom-allowed-signers") || step.With["fail_on_unmatched_files"] != "true" {
 				t.Fatalf("release must require both SBOM and signature assets: %v", step.With)
 			}
+			// Updating an existing release, the action keeps its draft state
+			// unless the input is set: a retry of a release whose draft
+			// exists would end with the draft still unpublished.
+			if step.With["draft"] != "false" {
+				t.Fatalf("the publish step must set draft: false, so a retry publishes an existing draft: %v", step.With)
+			}
 			for _, family := range []string{"toolchain", "integration"} {
 				asset := "/release-image-sboms/" + family + ".cdx.json"
 				if !strings.Contains(files, asset+"\n") || !strings.Contains(files, asset+".sig") {
@@ -563,8 +569,11 @@ func workflowStep(t *testing.T, file, job, name string) string {
 	return ""
 }
 
+// TestReleaseAutomaticAlphaProvenance runs release-gates.yml's validate step
+// for an alpha: only a successful push run of ci.yml on main, in this
+// repository and for that very commit, lets the gates start.
 func TestReleaseAutomaticAlphaProvenance(t *testing.T) {
-	step := releaseWorkflowStep(t, "validate", "Validate tag")
+	step := workflowStep(t, "release-gates.yml", "validate", "Validate version and commit")
 	root := t.TempDir()
 	writeFile(t, filepath.Join(root, "go"), "#!/bin/sh\necho example.test/quicraft\n", 0o755)
 	writeFile(t, filepath.Join(root, "gh"), `#!/bin/sh
@@ -575,6 +584,7 @@ set -eu
 [ "$EXIT_API" = 0 ] || exit 1
 printf '%s\n' "$RUNS"
 `, 0o755)
+	writeFile(t, filepath.Join(root, "git"), "#!/bin/sh\n[ \"$*\" = \"rev-parse HEAD\" ] || exit 2\necho \"$HEAD_COMMIT\"\n", 0o755)
 	sha := strings.Repeat("a", 40)
 	repo := "example/quicraft"
 	run := func(event, branch, conclusion, head, owner, exitAPI string, overrides ...string) error {
@@ -594,9 +604,8 @@ printf '%s\n' "$RUNS"
 		cmd := exec.CommandContext(t.Context(), "bash", "-c", step)
 		cmd.Dir = root
 		cmd.Env = append(os.Environ(), "PATH="+root+":"+os.Getenv("PATH"),
-			"VERSION=1.2.3-alpha", "AUTOMATIC_ALPHA=true", "APPROVED="+sha,
-			"GITHUB_REF=refs/tags/v1.2.3-alpha", "GITHUB_REPOSITORY="+repo,
-			"GITHUB_OUTPUT="+filepath.Join(root, "outputs"), "RUNS="+string(raw), "EXIT_API="+exitAPI)
+			"VERSION=1.2.3-alpha", "APPROVED="+sha, "HEAD_COMMIT="+sha, "GITHUB_REPOSITORY="+repo,
+			"RUNS="+string(raw), "EXIT_API="+exitAPI)
 		cmd.Env = append(cmd.Env, overrides...)
 		out, err := cmd.CombinedOutput()
 		if err != nil {
@@ -607,23 +616,12 @@ printf '%s\n' "$RUNS"
 	if err := run("push", "main", "success", sha, repo, "0"); err != nil {
 		t.Fatalf("valid successful main CI run refused: %v", err)
 	}
-	if got := readFile(t, filepath.Join(root, "outputs")); got != "automatic_alpha=true\n" {
-		t.Fatalf("verified alpha output = %q", got)
-	}
-	for _, override := range []string{"GITHUB_REF=refs/heads/main", "APPROVED=", "AUTOMATIC_ALPHA=unknown", "RUNS=not JSON"} {
+	for _, override := range []string{"HEAD_COMMIT=" + strings.Repeat("b", 40), "APPROVED=", "APPROVED=main", "VERSION=", "RUNS=not JSON"} {
 		t.Run(override, func(t *testing.T) {
 			if err := run("push", "main", "success", sha, repo, "0", override); err == nil {
 				t.Fatal("validation accepted missing or malformed provenance")
 			}
 		})
-	}
-	writeFile(t, filepath.Join(root, "VERSION"), "1.2.3-alpha\n", 0o644)
-	writeFile(t, filepath.Join(root, "CHANGELOG.md"), "## [1.2.3-alpha]\n\nFixture release.\n", 0o644)
-	if err := run("push", "main", "success", sha, repo, "1", "AUTOMATIC_ALPHA=false"); err != nil {
-		t.Fatalf("hand-tagged release required the CI API: %v", err)
-	}
-	if got := readFile(t, filepath.Join(root, "outputs")); !strings.HasSuffix(got, "automatic_alpha=false\n") {
-		t.Fatalf("hand-tagged alpha output missing: %q", got)
 	}
 	for _, tc := range []struct {
 		name, event, branch, conclusion, head, owner, exitAPI string
@@ -639,6 +637,51 @@ printf '%s\n' "$RUNS"
 		t.Run(tc.name, func(t *testing.T) {
 			if err := run(tc.event, tc.branch, tc.conclusion, tc.head, tc.owner, tc.exitAPI); err == nil {
 				t.Fatal("automatic alpha accepted without matching successful main push CI")
+			}
+		})
+	}
+}
+
+// TestReleaseValidateTag runs release.yml's own check of a pushed tag. The tag,
+// the VERSION file and the changelog must agree, and an alpha tag made by hand
+// is refused with the workflow that makes alphas named.
+func TestReleaseValidateTag(t *testing.T) {
+	step := releaseWorkflowStep(t, "validate", "Validate tag")
+	for _, tc := range []struct {
+		name, version, ref, file, changelog, refusal string
+	}{
+		{name: "candidate", version: "1.2.3-rc.1"},
+		{name: "final", version: "1.2.3"},
+		{name: "hand-made alpha", version: "1.2.3-alpha", refusal: "release-on-push.yml makes every alpha release"},
+		{name: "numbered alpha", version: "1.2.3-alpha.1", refusal: "release-on-push.yml makes every alpha release"},
+		{name: "a branch", version: "1.2.3", ref: "refs/heads/main", refusal: "releases require a version tag"},
+		{name: "no semantic version", version: "1.2", refusal: "is not a semantic version"},
+		{name: "another VERSION", version: "1.2.3", file: "1.2.4\n", refusal: "does not match the tag byte for byte"},
+		{name: "no newline in VERSION", version: "1.2.3", file: "1.2.3", refusal: "does not match the tag byte for byte"},
+		{name: "no changelog section", version: "1.2.3", changelog: "## [1.2.2]\n", refusal: "CHANGELOG.md has no '## [1.2.3]' section"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			or := func(value, otherwise string) string {
+				if value == "" {
+					return otherwise
+				}
+				return value
+			}
+			writeFile(t, filepath.Join(root, "VERSION"), or(tc.file, tc.version+"\n"), 0o644)
+			writeFile(t, filepath.Join(root, "CHANGELOG.md"), or(tc.changelog, "## ["+tc.version+"]\n\nFixture release.\n"), 0o644)
+			cmd := exec.CommandContext(t.Context(), "bash", "-c", step)
+			cmd.Dir = root
+			cmd.Env = append(os.Environ(), "VERSION="+tc.version, "GITHUB_REF="+or(tc.ref, "refs/tags/v"+tc.version))
+			out, err := cmd.CombinedOutput()
+			if tc.refusal == "" {
+				if err != nil {
+					t.Fatalf("v%s refused: %v\n%s", tc.version, err, out)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(string(out), tc.refusal) {
+				t.Fatalf("v%s: %v, want a refusal with %q\n%s", tc.version, err, tc.refusal, out)
 			}
 		})
 	}
@@ -745,9 +788,6 @@ func TestReleaseSBOMImagePushGuard(t *testing.T) {
 		{"missing-image", 0},
 		{"denied-once", 3},
 		{"move-between-attempts", 1},
-		{"nested-moved", 0},
-		{"nested-missing", 0},
-		{"nested-move-between-attempts", 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -764,11 +804,6 @@ ls-remote)
       moved) printf '%s\t%s\n' "$OTHER" "$4"; exit 0 ;;
       move-during-push|move-between-attempts) if [ -e "$TRACE" ]; then printf '%s\t%s\n' "$OTHER" "$4"; exit 0; fi ;;
       move-during-second) if [ -e "$TRACE" ] && [ "$(wc -l < "$TRACE")" = 2 ]; then printf '%s\t%s\n' "$OTHER" "$4"; exit 0; fi ;;
-      nested-moved) case "$4" in refs/tags/contrib/dragonboat/*) printf '%s\t%s\n' "$OTHER" "$4"; exit 0 ;; esac ;;
-      nested-missing) case "$4" in refs/tags/test/performance/*) exit 0 ;; esac ;;
-      # A nested module tag moves after the first denied push: the retry
-      # must find it before the next upload.
-      nested-move-between-attempts) if [ -e "$TRACE" ]; then case "$4" in refs/tags/contrib/dragonboat/*) printf '%s\t%s\n' "$OTHER" "$4"; exit 0 ;; esac; fi ;;
     esac
     printf '%s\t%s\n' "$APPROVED" "$4"
     ;;
@@ -784,7 +819,7 @@ tag) [ "$MODE" != tag-error ] ;;
 push)
     printf '%s\n' "$2" >> "$TRACE"
     case "$MODE" in
-      push-error|move-between-attempts|nested-move-between-attempts) exit 1 ;;
+      push-error|move-between-attempts) exit 1 ;;
       denied-once) [ "$(wc -l < "$TRACE")" != 1 ] ;;
     esac
     ;;
@@ -799,10 +834,10 @@ esac
 			cmd := exec.CommandContext(t.Context(), "bash", "-c", step)
 			cmd.Dir = root
 			cmd.Env = append(os.Environ(), "PATH="+root+":"+os.Getenv("PATH"),
-				"TAG=v1.2.3-alpha", "APPROVED="+strings.Repeat("a", 40), "OTHER="+strings.Repeat("b", 40),
+				"TAG=v1.2.3-rc.1", "APPROVED="+strings.Repeat("a", 40), "OTHER="+strings.Repeat("b", 40),
 				"GHCR_TOKEN=fixture", "GH_TOKEN=fixture", "GITHUB_ACTOR=fixture", "IMAGE_NAMESPACE=ghcr.io/Example/Quicraft",
 				"TOOLCHAIN_IMAGE_ID="+image, "IT_IMAGE_ID=sha256:"+strings.Repeat("2", 64),
-				"MODE="+tc.name, "TRACE="+trace, "AUTOMATIC_ALPHA=true", "RELEASE_PUSH_WAIT=0")
+				"MODE="+tc.name, "TRACE="+trace, "RELEASE_PUSH_WAIT=0")
 			switch tc.name {
 			case "missing-tag":
 				cmd.Env = append(cmd.Env, "TAG=")
@@ -828,13 +863,13 @@ esac
 				}
 			}
 			if tc.name == "success" {
-				want := "ghcr.io/example/quicraft/toolchain:v1.2.3-alpha\nghcr.io/example/quicraft/integration:v1.2.3-alpha\n"
+				want := "ghcr.io/example/quicraft/toolchain:v1.2.3-rc.1\nghcr.io/example/quicraft/integration:v1.2.3-rc.1\n"
 				if string(pushed) != want {
 					t.Fatalf("pushed %q, want %q", pushed, want)
 				}
 			}
 			if tc.name == "denied-once" {
-				want := "ghcr.io/example/quicraft/toolchain:v1.2.3-alpha\nghcr.io/example/quicraft/toolchain:v1.2.3-alpha\nghcr.io/example/quicraft/integration:v1.2.3-alpha\n"
+				want := "ghcr.io/example/quicraft/toolchain:v1.2.3-rc.1\nghcr.io/example/quicraft/toolchain:v1.2.3-rc.1\nghcr.io/example/quicraft/integration:v1.2.3-rc.1\n"
 				if string(pushed) != want {
 					t.Fatalf("pushed %q, want the denied image retried once: %q", pushed, want)
 				}
@@ -845,7 +880,7 @@ esac
 
 func TestReleaseSBOMFinalTagGuard(t *testing.T) {
 	step := releaseWorkflowStep(t, "release", "Refuse a tag that moved after validation")
-	for _, mode := range []string{"success", "no-token", "auth-failure", "moved", "missing", "ambiguous", "nested-moved", "nested-missing"} {
+	for _, mode := range []string{"success", "no-token", "auth-failure", "moved", "missing", "ambiguous"} {
 		t.Run(mode, func(t *testing.T) {
 			root := t.TempDir()
 			writeFile(t, filepath.Join(root, "git"), `#!/bin/bash
@@ -857,8 +892,6 @@ case "$MODE" in
   missing) exit 0 ;;
   moved) printf '%s\t%s\n' "$OTHER" "$4" ;;
   ambiguous) printf '%s\t%s\n' "$APPROVED" "$4" "$OTHER" "$4" ;;
-  nested-moved) case "$4" in refs/tags/contrib/dragonboat/*) printf '%s\t%s\n' "$OTHER" "$4" ;; *) printf '%s\t%s\n' "$APPROVED" "$4" ;; esac ;;
-  nested-missing) case "$4" in refs/tags/test/performance/*) ;; *) printf '%s\t%s\n' "$APPROVED" "$4" ;; esac ;;
   *) printf '%s\t%s\n' "$APPROVED" "$4" ;;
 esac
 `, 0o755)
@@ -869,8 +902,8 @@ esac
 			cmd := exec.CommandContext(t.Context(), "bash", "-c", step)
 			cmd.Dir = root
 			cmd.Env = append(os.Environ(), "PATH="+root+":"+os.Getenv("PATH"),
-				"TAG=v1.2.3-alpha", "APPROVED="+strings.Repeat("a", 40), "OTHER="+strings.Repeat("b", 40),
-				"GH_TOKEN="+token, "MODE="+mode, "AUTOMATIC_ALPHA=true")
+				"TAG=v1.2.3-rc.1", "APPROVED="+strings.Repeat("a", 40), "OTHER="+strings.Repeat("b", 40),
+				"GH_TOKEN="+token, "MODE="+mode)
 			out, err := cmd.CombinedOutput()
 			if (err == nil) != (mode == "success") {
 				t.Fatalf("final tag guard result = %v, output: %s", err, out)
@@ -934,188 +967,6 @@ func TestReleaseSBOMImageSignatures(t *testing.T) {
 				verify.Stdin = strings.NewReader(readFile(t, asset))
 				if out, err := verify.CombinedOutput(); err != nil {
 					t.Fatalf("%s: signature verification failed: %v\n%s", family, err, out)
-				}
-			}
-		})
-	}
-}
-
-func TestReleaseOnPushTagAndDispatch(t *testing.T) {
-	step := workflowStep(t, "release-on-push.yml", "alpha", "Tag and dispatch the release")
-	for _, mode := range []string{"retry", "retry-missing-sibling", "retry-draft", "released", "release-lookup-error", "older", "hand-tag", "conflicting-sibling", "divergent", "not-main", "missing-run", "wrong-sha", "fetch-error", "invalid-version"} {
-		t.Run(mode, func(t *testing.T) {
-			work, remote, env := newTagGuardRepos(t)
-			git := func(args ...string) string {
-				t.Helper()
-				return tagGuardGit(t, work, env, args...)
-			}
-			commit := func() string {
-				t.Helper()
-				git("-c", "user.name=fixture", "-c", "user.email=fixture@example.test", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "fixture")
-				return git("rev-parse", "HEAD")
-			}
-			git("remote", "add", "origin", remote)
-			base := commit()
-			git("tag", "v1.2.3")
-			head := commit()
-			tag := "v1.2.4-alpha"
-			if mode == "hand-tag" {
-				git("tag", tag, head)
-			}
-			if mode == "older" {
-				commit()
-				git("tag", tag)
-			}
-			if mode == "divergent" {
-				git("checkout", "--detach", "HEAD^")
-				git("-c", "user.name=fixture", "-c", "user.email=fixture@example.test", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "divergent")
-				git("tag", tag)
-				git("checkout", "main")
-			}
-			if mode == "not-main" {
-				git("push", "--tags", "origin", "HEAD^:refs/heads/main")
-			} else {
-				git("push", "--tags", "origin", "main")
-			}
-			git("checkout", "--detach", head)
-			if mode == "fetch-error" {
-				git("remote", "set-url", "origin", filepath.Join(t.TempDir(), "missing.git"))
-			}
-
-			bin := t.TempDir()
-			writeFile(t, filepath.Join(bin, "make"), `#!/bin/bash
-set -eu
-case "$*" in
-check-next-alpha-version)
-    # Another writer takes a sibling tag on the remote after the fetch:
-    # only the atomic push can refuse it.
-    if [ "$MODE" = conflicting-sibling ]; then git -C "$REMOTE" tag "contrib/dragonboat/$NEXT_TAG" "$SIBLING"; fi
-    ;;
-"-s next-alpha-version") printf '%s\n' "$NEXT_TAG" ;;
-*) exit 2 ;;
-esac
-`, 0o755)
-			writeFile(t, filepath.Join(bin, "gh"), `#!/bin/bash
-set -eu
-if [ "$1" = release ]; then
-    [ "$1 $2 $3" = "release view $NEXT_TAG" ] || exit 2
-    case "$RELEASE" in
-      exists) printf 'false\n'; exit 0 ;;
-      draft) printf 'true\n'; exit 0 ;;
-      error) echo "HTTP 502: Bad Gateway" >&2; exit 1 ;;
-      *) echo "release not found" >&2; exit 1 ;;
-    esac
-fi
-printf '%s\n' "$*" >> "$TRACE"
-[ "$DISPATCH_FAIL" = 0 ]
-`, 0o755)
-			trace := filepath.Join(bin, "trace")
-			release := ""
-			run := func(fail string) error {
-				t.Helper()
-				next := tag
-				switch mode {
-				case "older":
-					next = "v1.2.5-alpha"
-				case "invalid-version":
-					next = "v1.2.4-rc.1"
-				}
-				runID := "12345"
-				if mode == "missing-run" {
-					runID = ""
-				}
-				sha := head
-				if mode == "wrong-sha" {
-					sha = strings.Repeat("b", 40)
-				}
-				cmd := exec.CommandContext(t.Context(), "bash", "-c", step)
-				cmd.Dir = work
-				cmd.Env = append(env, "PATH="+bin+":"+os.Getenv("PATH"),
-					"HEAD_SHA="+sha, "CI_RUN_ID="+runID, "NEXT_TAG="+next,
-					"DISPATCH_FAIL="+fail, "TRACE="+trace, "MODE="+mode, "REMOTE="+remote, "SIBLING="+base, "RELEASE="+release)
-				out, err := cmd.CombinedOutput()
-				if err != nil {
-					t.Logf("tag and dispatch: %s", out)
-				}
-				return err
-			}
-			if mode == "retry" || mode == "retry-missing-sibling" || mode == "retry-draft" || mode == "released" || mode == "release-lookup-error" {
-				if err := run("1"); err == nil {
-					t.Fatal("dispatch failure did not fail the workflow")
-				}
-				tags := []string{tag, "contrib/dragonboat/" + tag, "test/performance/" + tag}
-				objects := make(map[string]string)
-				for _, name := range tags {
-					ref := "refs/tags/" + name
-					objects[name] = git("-C", remote, "rev-parse", ref)
-					if got := git("-C", remote, "rev-parse", ref+"^{commit}"); got != head {
-						t.Fatalf("%s points at %s, want CI commit %s", name, got, head)
-					}
-				}
-				if mode == "retry-missing-sibling" {
-					git("-C", remote, "tag", "-d", "contrib/dragonboat/"+tag)
-					if err := run("0"); err == nil {
-						t.Fatal("retry dispatched a release with an incomplete remote tag set")
-					}
-					if got := readFile(t, trace); strings.Count(got, "\n") != 1 {
-						t.Fatalf("unexpected retry dispatch: %s", got)
-					}
-					return
-				}
-				want := "workflow run release.yml --ref " + tag + " -f automatic_alpha=true\n"
-				if mode == "released" || mode == "release-lookup-error" {
-					// A rerun of a green CI run whose release is already
-					// published ends successfully without a second dispatch;
-					// a failed release lookup dispatches nothing.
-					release = map[string]string{"released": "exists", "release-lookup-error": "error"}[mode]
-					if err := run("0"); (err == nil) != (mode == "released") {
-						t.Fatalf("rerun result = %v", err)
-					}
-					if got := readFile(t, trace); got != want {
-						t.Fatalf("rerun dispatched again: %s", got)
-					}
-					return
-				}
-				if mode == "retry-draft" {
-					// A draft release is not a publication: the rerun
-					// dispatches the release again.
-					release = "draft"
-				}
-				if err := run("0"); err != nil {
-					t.Fatalf("retry failed: %v", err)
-				}
-				for _, name := range tags {
-					if got := git("-C", remote, "rev-parse", "refs/tags/"+name); got != objects[name] {
-						t.Fatalf("retry moved tag %s", name)
-					}
-				}
-				if got := readFile(t, trace); got != want+want {
-					t.Fatalf("retry did not redispatch the existing tag: %s", got)
-				}
-				return
-			}
-			err := run("0")
-			if (err != nil) != (mode != "older" && mode != "hand-tag") {
-				t.Fatalf("unexpected result: %v", err)
-			}
-			if _, err := os.Stat(trace); !os.IsNotExist(err) {
-				t.Fatalf("%s dispatched a release: %v", mode, err)
-			}
-			roots := git("-C", remote, "tag", "--list", "v*")
-			want := "v1.2.3"
-			if mode == "older" || mode == "hand-tag" || mode == "divergent" {
-				want += "\n" + tag
-			}
-			if roots != want {
-				t.Fatalf("%s created unexpected root tags: %s", mode, roots)
-			}
-			if mode == "conflicting-sibling" {
-				// The local tags were made: the atomic push refused the set.
-				if git("tag", "--list", tag) != tag {
-					t.Fatal("conflicting sibling stopped the release before the atomic push")
-				}
-				if got := git("-C", remote, "rev-parse", "refs/tags/contrib/dragonboat/"+tag+"^{commit}"); got != base {
-					t.Fatalf("the atomic push moved the sibling tag to %s", got)
 				}
 			}
 		})

@@ -1196,15 +1196,17 @@ func TestSplitProtected_AcceptsRealCeremonies(t *testing.T) {
 // A fixed 2 << 20 is 512 pages on a 4 KiB-page host and on no other. Every
 // figure in the derivation is a page count, so stating it in the bytes of one
 // particular host would make the primitive's headline case — the 255-share
-// split of a 32-byte root key — fail everywhere else: the same 260 pages is
-// 4,259,840 bytes at 16 KiB and 17,039,360 at 64 KiB, both refused by a 2 MiB
-// cap. RHEL and CentOS Stream arm64 ship 64 KiB pages, and CI is amd64-only,
-// so no gate would see it.
+// split of a 32-byte root key — fail everywhere else. It costs 259 pages at
+// 4 KiB and 258 at 16 KiB and 64 KiB, because the coefficients then fit one
+// page: 4,227,072 bytes at 16 KiB and 16,908,288 at 64 KiB, both refused by
+// a 2 MiB cap. RHEL and CentOS Stream arm64 ship 64 KiB pages, and CI is
+// amd64-only, so no gate would see it.
 //
-// The test does not need a big-page host, because the quantity that matters is
-// page-size independent. It takes the footprint the REAL implementation prices
-// — no second copy of the formula here — converts it to pages using this host's
-// page size, and then asserts the budget holds at 4 KiB, 16 KiB and 64 KiB.
+// The test does not need a big-page host, because larger pages never cost the
+// same split more pages, so the page count at 4 KiB is the highest. It takes the
+// footprint the REAL implementation prices — no second copy of the formula here
+// — converts it to pages using this host's page size, and then asserts the
+// budget holds at 4 KiB, 16 KiB and 64 KiB.
 func TestMaxShareSetBytesIsAPageBudgetAtEveryPageSize(t *testing.T) {
 	page := lockedBytes(1)
 	if page <= 0 {

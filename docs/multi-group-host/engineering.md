@@ -924,8 +924,9 @@ StopShard(shardID)
   |  2. Mark ShardUnloaded; cancel an in-progress DiskStateMachine.Open
   |  3. engine.UnloadNode(shardID)
   |     - mark the node unloaded, then node.Stop(); awaited installs answered
-  |     - node.awaitWriteLeases(): a snapshot receive's writes and a
-  |       running snapshot recovery finish
+  |     - node.awaitWriteLeases(): a snapshot receive's staging-directory
+  |       creation, publish and record, and a running snapshot recovery,
+  |       finish; a receive's data write does not hold the lease
   |     - step worker drops the node
   |     - commit fence, waited on (below)
   |     - apply unload, waited on (below)
