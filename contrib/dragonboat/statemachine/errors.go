@@ -14,7 +14,10 @@
 
 package statemachine
 
-import "errors"
+import (
+	"errors"
+	"strconv"
+)
 
 // Sentinel errors matching dragonboat v4's statemachine package.
 var (
@@ -57,14 +60,17 @@ type AdapterResultLengthError struct {
 // Error reports how many results the update returned against how many
 // entries it was given.
 func (e *AdapterResultLengthError) Error() string {
-	return "statemachine adapter: update returned " + uitoa(uint64(e.Actual)) +
-		" results for " + uitoa(uint64(e.Expected)) + " entries"
+	return "statemachine adapter: update returned " + strconv.Itoa(e.Actual) +
+		" results for " + strconv.Itoa(e.Expected) + " entries"
 }
 
 // AdapterUpdateError wraps an error returned by the inner state machine's
-// Update method, preserving the entry index where the failure occurred.
+// Update method, with the index of the entry that failed when the adapter
+// knows it.
 type AdapterUpdateError struct {
-	// Index is the Raft log index of the entry that caused the error.
+	// Index is the Raft log index of the entry that caused the error. It
+	// is 0 for a concurrent or on-disk state machine, whose Update reports
+	// one error for the whole batch without naming the entry.
 	Index uint64
 
 	// Cause is the underlying error from the inner state machine.
@@ -72,9 +78,12 @@ type AdapterUpdateError struct {
 }
 
 // Error reports the log index at which the update failed, followed by the
-// message of Cause.
+// message of Cause. The index is left out when it is 0 (not known).
 func (e *AdapterUpdateError) Error() string {
-	return "statemachine adapter: update failed at index: " + uitoa(e.Index) + ": " + e.Cause.Error()
+	if e.Index == 0 {
+		return "statemachine adapter: update failed: " + e.Cause.Error()
+	}
+	return "statemachine adapter: update failed at index: " + strconv.FormatUint(e.Index, 10) + ": " + e.Cause.Error()
 }
 
 // Unwrap returns Cause, the inner state machine's error, so errors.Is and
@@ -197,20 +206,4 @@ func (e *AdapterPrepareSnapshotError) Error() string {
 // errors.As can match it.
 func (e *AdapterPrepareSnapshotError) Unwrap() error {
 	return e.Cause
-}
-
-// uitoa converts a uint64 to its decimal string representation without
-// importing strconv, keeping the error package dependency-free.
-func uitoa(val uint64) string {
-	if val == 0 {
-		return "0"
-	}
-	var buf [20]byte // max uint64 is 20 digits
-	i := len(buf)
-	for val > 0 {
-		i--
-		buf[i] = byte('0' + val%10)
-		val /= 10
-	}
-	return string(buf[i:])
 }

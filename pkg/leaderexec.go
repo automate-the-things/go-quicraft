@@ -653,9 +653,24 @@ func (h *Host) awaitAttempt(ctx context.Context, ns *nodeState, leaderID, term u
 
 // forwardToLeader sends one LeaderExec to leaderID and waits for its answer
 // (awaitAttempt). The attempt is sent ONCE. A late answer, for an attempt
-// abandoned when the view moved, finds no call registered and is dropped.
+// abandoned when the view moved, finds no call registered and is dropped. With
+// no time left in ctx nothing is sent, and the mapped context error is returned.
 func (h *Host) forwardToLeader(ctx context.Context, ns *nodeState, leaderID, term uint64,
 	request []byte, changed <-chan struct{}) (leaderExecOutcome, <-chan struct{}, error) {
+
+	// Nothing is sent once the time is up: a budget of 0 on the wire means the
+	// caller gave none, and the leader would run the request under its default.
+	if err := ctx.Err(); err != nil {
+		return leaderExecOutcome{}, changed, mapContextError(err)
+	}
+	var budget uint64
+	if deadline, ok := ctx.Deadline(); ok {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return leaderExecOutcome{}, changed, mapContextError(context.DeadlineExceeded)
+		}
+		budget = uint64(remaining)
+	}
 
 	r := h.leaderExec
 	call := &leaderExecCall{
@@ -667,12 +682,6 @@ func (h *Host) forwardToLeader(ctx context.Context, ns *nodeState, leaderID, ter
 	id := r.register(call)
 	defer r.calls.CompareAndDelete(id, call)
 
-	var budget uint64
-	if deadline, ok := ctx.Deadline(); ok {
-		if remaining := time.Until(deadline); remaining > 0 {
-			budget = uint64(remaining)
-		}
-	}
 	h.sender.Send([]proto.Message{{
 		Type:     proto.LeaderExec,
 		ShardID:  ns.shardID,
