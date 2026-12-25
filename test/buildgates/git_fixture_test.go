@@ -222,4 +222,8 @@ func TestGitFixturesRunNoBackgroundMaintenance(t *testing.T) {
 			return f.git(t, "config", "--get", key), nil
 		})
 	})
+	t.Run("sbomRepo", func(t *testing.T) {
+		r := newSBOMRepo(t)
+		requireNoBackgroundMaintenance(t, "sbomRepo", gitConfigWith(t, r.dir, r.env))
+	})
 }
