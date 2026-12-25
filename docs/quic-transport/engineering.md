@@ -1477,8 +1477,12 @@ at-rest side.
   (`TestMTLSConfig_NoTicketsNoCache`). A session can therefore never carry a
   chain the current pool did not verify: every handshake verifies the chain
   against the current pool. When `RevocationConfig` is set, every handshake also
-  runs `VerifyConnection`, so no connection carries a leaf revoked since; without
-  it no leaf is revocation-checked. The cost is the
+  runs `VerifyConnection`, which refuses a leaf that the checker's current
+  verdict calls revoked. That verdict can lag the CA: a cached OCSP `good` is
+  used for up to `OCSPCacheSeconds` (five minutes by default), less if the
+  response's `NextUpdate` comes first, and a new CRL file counts from the next
+  `CheckInterval` reload. Without `RevocationConfig` no leaf is
+  revocation-checked. The cost is the
   certificate flight, one chain verification and one handshake signature per
   side per reconnect; connections are pooled and long-lived, so it is paid on
   reconnects only (a leaf key in hardware pays one hardware signature per

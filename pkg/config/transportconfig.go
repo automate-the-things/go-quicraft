@@ -77,10 +77,12 @@ type MTLSConfig struct {
 // When set on TransportConfig, the transport installs a VerifyConnection
 // callback that rejects revoked peer certificates at TLS handshake time.
 // No TLS session is resumed between members, so every connection, a
-// reconnect included, is a full handshake and is checked: a peer whose
-// certificate was revoked after its first handshake cannot reconnect. CRL
-// files are periodically reloaded from disk for hot-reload support without
-// requiring a restart.
+// reconnect included, is a full handshake and is checked against the
+// checker's current verdict. A peer whose certificate was revoked after its
+// first handshake can therefore reconnect only until that verdict is renewed:
+// a cached OCSP "good" is used for up to OCSPCacheSeconds (5 minutes by
+// default), less if the response's NextUpdate comes first, and CRL files are
+// reloaded from disk every CheckInterval, without a restart.
 type RevocationConfig struct {
 	// CRLPaths are file paths to PEM-encoded CRL files. These files are
 	// watched for content changes on each CheckInterval tick using
