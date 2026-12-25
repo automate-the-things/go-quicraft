@@ -67,7 +67,7 @@ func CombineProtected(shares []*ProtectedShare) (enclave.ByteAccess, error)
 |---|---|
 | Request | `shares`: at least `threshold` shares of one split; `Threshold` is taken from `shares[0]` and is unauthenticated |
 | Response | the reconstructed secret in a frozen `enclave.ByteAccess` |
-| Errors | `*CombineError` on any bound violation, duplicate/zero x-coordinate, ragged share set, or a share already destroyed; `enclave.ErrEnclaveDestroyed` when another goroutine destroys a share while it is being decoded; `*ProtectedMemoryError` when a lock is refused |
+| Errors | `*CombineError` on any bound violation, duplicate/zero x-coordinate, ragged share set, a nil element, a `Threshold` or `Total` that differs from share 0's, or a share already destroyed; `enclave.ErrEnclaveDestroyed` when another goroutine destroys a share while it is being decoded; `*ProtectedMemoryError` when a lock is refused |
 | Permission | none; in-process call |
 | Caller obligation | `Destroy` the returned enclave, and the input shares |
 
@@ -189,7 +189,7 @@ func CombineBytes(values [][]byte, threshold int) ([]byte, error)
 |---|---|
 | Request | `values`: M..255 base64-encoded share values (what `SplitBytes` returned); `threshold`: the true M, from a trusted source |
 | Response | the reconstructed secret |
-| Errors | `*CombineError` for structural violations: `threshold` below 2, no values, too few, too many, a value that is not standard base64, a share too short to carry a header, wrong format version, zero or duplicate x, mismatched payload length, oversized payload |
+| Errors | `*CombineError` for structural violations: `threshold` below 2, no values, too few, too many, a value that is not standard base64 (line breaks are ignored), a share too short to carry a header, wrong format version, zero or duplicate x, mismatched payload length, oversized payload |
 | Permission | none |
 | Caller obligation | authenticate the result out of band; wipe the input buffers |
 
@@ -220,7 +220,7 @@ func VerifyShare(share *ProtectedShare, otherShares []*ProtectedShare) error
 |---|---|
 | Request | one share and a set to compare it against |
 | Response | `nil` if consistent |
-| Errors | `*ValidationError` when `share` itself fails `Validate` (nil, bad header or empty value), for a nil element of `otherShares` (its position named), a `Threshold`/`Total` mismatch, or a duplicate `Index` |
+| Errors | `*ValidationError` when `share` itself fails `Validate` (nil, destroyed, bad header or empty value), for a nil element of `otherShares` (its position named), a `Threshold`/`Total` mismatch, or a duplicate `Index` |
 | Permission | none |
 
 This checks metadata consistency, not cryptographic validity. It cannot tell you
@@ -305,9 +305,9 @@ coefficients alone.
 It is counted in the pages the kernel charges, not the bytes a caller asks for.
 Every region is its own enclave and a 32-byte enclave locks a full page, so a
 figure summed from requested sizes cannot be compared to `RLIMIT_MEMLOCK` at
-all. A full 255-share ceremony over a 32-byte root key costs 259 pages, which is
-why the budget is 512 pages rather than 256. 512 pages admits every split whose
-encoded share fits one page, meaning secrets up to 3,070 bytes at the full 255
+all. On a host with 4 KiB pages, a 255-of-255 split of a 32-byte root key costs
+259 pages, which is why the budget is 512 pages rather than 256. There, 512
+pages admits every split whose encoded share fits one page, meaning secrets up to 3,070 bytes at the full 255
 ways; sharing a 4 KiB payload 255 ways does not fit and should be enveloped under
 a key that does.
 

@@ -1,7 +1,7 @@
 # Multi-Group Host — CLI
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg`, `pkg/config` ·
-> Last verified: 2026-11-12
+> Last verified: 2026-12-23
 > Conflicts with this document are defects. Fix them here first.
 
 **No CLI surface: go-quicraft is a library and ships no commands.**
@@ -22,7 +22,7 @@ key custody and access control through its own SDK and CLI.
 
 ## Build and verification targets
 
-`make help` lists every target. The ones you are most likely to need:
+`make help` lists the main targets. The ones you are most likely to need:
 
 | Target | Runs |
 |---|---|
@@ -31,8 +31,8 @@ key custody and access control through its own SDK and CLI.
 | `make lint` | the gofmt check, `go vet`, then golangci-lint over every module |
 | `make ci` | `fmt no-mutants check-tool-versions vet lint lint-gates security build test` |
 | `make ci-full` | `ci` plus all modules, cross-platform build and vet, I/O faults, the next-wire-version suite, fuzz seeds and mutation, integration, network faults and the FIPS targets |
-| `make coverage` | module coverage against `COVER_MIN` (91%, set with `COVERAGE_THRESHOLD`) |
-| `make coverage-packages` | every package under `pkg/` against `COVER_MIN` |
+| `make coverage` | the unit suite with coverage; the module total and every package under `pkg/` against `COVER_MIN` (91%, set with `COVERAGE_THRESHOLD`) |
+| `make coverage-packages` | the old name of `make coverage`; runs the same checks |
 | `make integration-test` | real clusters in containers |
 | `make integration-test-linearizability` | the linearizability checker |
 | `make ci-errfs` | I/O fault injection |
@@ -41,7 +41,7 @@ key custody and access control through its own SDK and CLI.
 | `make build-fips` | a compile check only, under `GOFIPS140=v1.26.0` and `latest`. No artifact, and no cryptographic operation runs |
 | `make verify-fips` | approved-only enforcement (`GODEBUG=fips140=only`) over everything except `pkg/internal/transport/revocation/...`. The QUIC transport is inside this gate. Runs once under `GOFIPS140=v1.26.0` and once under `latest` |
 | `make verify-fips-exempt` | that one excluded tree at `GODEBUG=fips140=on`, in the same two runs; see the [exemption record](../quic-transport/architecture.md#fips-140-3-exemption-record) |
-| `make bench-compare` | benchmark regression against stored baselines |
+| `make bench-compare` | benchmark regression of the working tree against the git ref `BASELINE` (default `origin/main`) |
 | `make security` | `gosec vuln modverify trivy` |
 | `make deps-check` | every module's dependencies against their current releases and known vulnerabilities |
 
@@ -67,7 +67,9 @@ deployment:
 | `TransportConfig.MTLSConfig` | none | the host refuses to start without it whenever the transport is enabled |
 | `KeyRotationInterval` | 0 (no scheduled rotation) | 24h is a reasonable production value when a barrier is configured; the minimum is 1s |
 
-Three fields do not treat zero as "off": `SnapshotEntries`,
-`SessionExpiryEntries` and `MaxSessionsPerOwner`. Zero selects the default.
-Assign `config.SnapshotsDisabled`, `config.SessionExpiryDisabled` or
-`config.SessionsPerOwnerUnlimited` to turn them off.
+Four fields do not treat zero as "off": `SnapshotEntries`,
+`SessionExpiryEntries`, `MaxSessionsPerOwner` and `SnapshotLogBytes`. Zero
+selects the default. For `SnapshotLogBytes` that is half of `MaxInMemLogSize`
+when that limit is set, otherwise off. Assign `config.SnapshotsDisabled`,
+`config.SessionExpiryDisabled`, `config.SessionsPerOwnerUnlimited` or
+`config.NoLimit`, in that order, to turn them off.

@@ -26,7 +26,7 @@ The only command-line surface this feature has:
 | `make test-seal` | `go test ./pkg/seal/...` | the unit suite |
 | `make bench-seal` | benchmarks in `./pkg/seal/...` | throughput of the data path |
 | `make fuzz-seal` | the four `FuzzBarrier*` targets | decode robustness, and that `Decrypt` stays non-discriminating |
-| `make build-fips` | `go build` (± `-tags fips`) under `GOFIPS140=v1.26.0`, then `latest` | only that the tree compiles. The module has no `main`, so nothing is produced, and `GOFIPS140` alone never runs a cryptographic operation. Not a compliance gate. |
+| `make build-fips` | `go build` (± `-tags fips`) under `GOFIPS140=v1.26.0`, then `latest` | only that the tree compiles. `./...` names many packages, so no binary is written, and `GOFIPS140` alone never runs a cryptographic operation. Not a compliance gate. |
 | `make verify-fips` | `GODEBUG=fips140=only go test -tags fips`, once with `GOFIPS140=v1.26.0` and once with `latest`, over every package except `pkg/internal/transport/revocation/...` | everything inside the FIPS boundary, the QUIC transport included, runs under approved-only enforcement |
 | `make verify-fips-exempt` | `GODEBUG=fips140=on go test -tags fips`, once with `GOFIPS140=v1.26.0` and once with `latest`, over exactly `pkg/internal/transport/revocation/...` | the excluded tree is still gated, at `on` rather than `only` |
 
@@ -49,7 +49,7 @@ embedding application, not as flags:
 
 | Lever | Field | Why an operator cares |
 |---|---|---|
-| algorithm | `Algorithm` | pin it; the default reads the local CPU, and a data directory restored onto a different CPU then fails to decrypt |
+| algorithm | `Algorithm` | pin it; the default reads the local CPU, and a data directory restored onto a different CPU is then refused with `*AlgorithmMismatchError` |
 | replay floor | `MinEpoch` | refuses a rolled-back sealed blob |
 | positional binding | `RequireContextAAD` | refuses a deployment that cannot bind frame position |
 | FIPS | `RequireFIPS` | turns a silent non-FIPS downgrade into a startup refusal |
