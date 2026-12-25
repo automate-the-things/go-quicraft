@@ -127,12 +127,12 @@ publish_draft() { # tag commit
 
 finish() {
   : "${HEAD_SHA:?}" "${GITHUB_OUTPUT:?}"
-  local highest at name got
+  local highest at name got state=none
   on_main "$HEAD_SHA"
   highest=$(highest_tag)
-  if [ -z "$highest" ] || ! own_tag "$highest" || [ "$(release_state "$highest")" != draft ]; then
-    echo "no interrupted release"; return
-  fi
+  # Read on its own line: inside a test, a failed lookup would read as "no draft".
+  if [ -n "$highest" ] && own_tag "$highest"; then state=$(release_state "$highest"); fi
+  if [ "$state" != draft ]; then echo "no interrupted release"; return; fi
   at=$(git rev-parse --verify "refs/tags/$highest^{commit}")
   while IFS= read -r name; do
     got=$(remote_commit "$name")
@@ -233,7 +233,8 @@ publish() {
   local body
   body=$(mktemp)
   notes "$tag" "$sha" > "$body"
-  gh release create "$tag" --draft --prerelease --target "$sha" --title "$tag (incomplete)" --notes-file "$body" "${files[@]}"
+  # No --target: GitHub refuses a commit that changes a workflow file to this token, and the tag pushed below names the commit.
+  gh release create "$tag" --draft --prerelease --title "$tag (incomplete)" --notes-file "$body" "${files[@]}"
   rm -f -- "${body:?}"
   local want uploaded
   want=$(for name in "${files[@]}"; do printf '%s %s\n' "$(basename "$name")" "$(stat -c %s "$name")"; done | sort)

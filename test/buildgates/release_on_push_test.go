@@ -37,6 +37,21 @@ func TestReleasePublishScript(t *testing.T) {
 // workflow. Only scripts/release-publish.sh does any of it.
 var publishesByHand = regexp.MustCompile(`git push|git tag|gh release|gh workflow|imagetools|action-gh-release`)
 
+// recipeTagModules are the nested modules the Makefile's release recipe tags
+// beside the root, sorted. An alpha carries the same set of tags.
+func recipeTagModules(t *testing.T) []string {
+	t.Helper()
+	var modules []string
+	for _, m := range regexp.MustCompile(`relgit tag -a "([^"$]+)/\$\$REL_VERSION"`).FindAllStringSubmatch(readFile(t, filepath.Join(repoRoot, "Makefile")), -1) {
+		modules = append(modules, m[1])
+	}
+	if len(modules) == 0 {
+		t.Fatal("the Makefile's release recipe tags no nested module: the pattern here no longer matches it")
+	}
+	slices.Sort(modules)
+	return modules
+}
+
 // releaseOnPushProblems lists every way doc breaks the order plan, gates,
 // build, tags, release: a tag may exist only for a commit that passed every
 // gate and whose assets are built.
@@ -48,6 +63,10 @@ func releaseOnPushProblems(t *testing.T, doc string) []string {
 
 	if got := slices.Sorted(maps.Keys(wf.On)); !slices.Equal(got, []string{"workflow_run"}) {
 		add("runs on %v, want only workflow_run", got)
+	}
+	modules := strings.Fields(wf.Env["RELEASE_MODULES"])
+	if slices.Sort(modules); !slices.Equal(modules, recipeTagModules(t)) {
+		add("RELEASE_MODULES names %v, want the nested modules the Makefile's release recipe tags: %v", modules, recipeTagModules(t))
 	}
 	want := []string{"build", "cut-off", "failure-issue", "gates", "plan", "publish"}
 	if got := slices.Sorted(maps.Keys(wf.Jobs)); !slices.Equal(got, want) {
@@ -144,6 +163,7 @@ func TestReleaseOnPushOrder(t *testing.T) {
 		"build may write tags":      {"      contents: read\n      packages: write ", "      contents: write\n      packages: write ", "build has permissions"},
 		"version tag on an image":   {`ref="$image:sha-$SHA"`, `ref="$image:$VERSION"`, "pushes an image before the tag"},
 		"build of another commit":   {"          ref: ${{ needs.plan.outputs.sha }}\n", "          ref: ${{ github.sha }}\n", "build checks out ref"},
+		"module without its tag":    {`"contrib/dragonboat test/performance"`, `"contrib/dragonboat"`, "RELEASE_MODULES names"},
 		"key in another step":       {checksums, checksums + "        env:\n          K: ${{ secrets.RELEASE_SIGNING_KEY }}\n", "the release signing secret is read at"},
 	} {
 		t.Run(name, func(t *testing.T) {

@@ -35,14 +35,15 @@ if cmd == "view":
     else: print("\n".join("%s %d" % (n, s) for n, s in r[tag]["assets"]))
 elif cmd == "create":
     if tag in r: sys.exit("a release with the same tag name already exists")
+    if [x for x in a if x.startswith("--target")]: sys.exit("HTTP 403: Resource not accessible by integration (--target)")
     tagged = subprocess.run(["git", "ls-remote", "--tags", "origin", tag], capture_output=True, text=True).stdout
     skip, files = False, []
     for x in a[3:]:
         if skip: skip = False; continue
-        if x in ("--target", "--title", "--notes-file"): skip = True; continue
+        if x in ("--title", "--notes-file"): skip = True; continue
         if not x.startswith("--"): files.append([os.path.basename(x), os.path.getsize(x)])
     if os.environ.get("GH_LOSE_ASSET"): files.pop()
-    r[tag] = {"draft": "--draft" in a, "pre": "--prerelease" in a, "target": a[a.index("--target") + 1],
+    r[tag] = {"draft": "--draft" in a, "pre": "--prerelease" in a,
               "notes": open(a[a.index("--notes-file") + 1]).read(), "assets": files, "tagged_first": bool(tagged),
               "name": a[a.index("--title") + 1]}
 elif cmd == "edit":
@@ -147,10 +148,11 @@ def green(r, n):
     check(r.tags() == set() and r.releases() == {}, f"{n}: plan writes nothing")
     rc, out = r.publish("v0.1.0-alpha", a)
     rel = r.releases().get("v0.1.0-alpha", {})
-    check(rc == 0 and rel.get("draft") is False and rel.get("pre") and rel.get("target") == a, f"{n}: published pre-release: {out}")
+    check(rc == 0 and rel.get("draft") is False and rel.get("pre"), f"{n}: published pre-release: {out}")
     check(rel.get("name") == "v0.1.0-alpha", f"{n}: the final title {rel.get('name')}")
     check(rel.get("tagged_first") is False, f"{n}: the draft exists before the tag")
     check(r.tags() == {"v0.1.0-alpha", "sdk/go/v0.1.0-alpha"}, f"{n}: lockstep tags {r.tags()}")
+    check({r.git("-C", r.bare, "rev-parse", t + "^{commit}") for t in r.tags()} == {a}, f"{n}: every tag names the released commit")
     check(f"docker buildx imagetools create --tag ghcr.io/o/r/x:v0.1.0-alpha ghcr.io/o/r/x:sha-{a}" in r.calls(), f"{n}: image tag")
     b = r.commit("second")
     rc, out, o = r.plan(b)
@@ -192,6 +194,37 @@ def push_dies_then_resumes(r, n):
     check(rc == 0 and o == "", f"{n}: nothing left to finish: {out}")
     _, _, o = r.plan(b)
     check(o.get("tag") == "v0.1.1-alpha" and o.get("sha") == b, f"{n}: the same run then releases its own commit: {o}")
+
+
+def finish_lookup_fails_once(r, n):
+    # A failed lookup must not read as "no interrupted release".
+    a = r.commit("first")
+    r.publish("v0.1.0-alpha", a, DOCKER_FAIL="1")
+    rc, out, o = r.finish(a, GH_FAIL="view")
+    check(rc != 0 and "cannot tell" in out and o == "" and r.releases()["v0.1.0-alpha"]["draft"], f"{n}: {rc} {out}")
+    rc, out, o = r.finish(a)
+    check(rc == 0 and o == "finished=v0.1.0-alpha", f"{n}: the next run finishes it: {out}")
+
+
+def another_commit_checked_out(r, n):
+    a = r.commit("first")
+    r.commit("second")  # stays checked out
+    path = os.path.join(r.stub, "output")
+    open(path, "w").close()
+    for args, env in ((("plan",), {"HEAD_SHA": a, "GITHUB_OUTPUT": path}),
+                      (("publish", r.assets), {"RELEASE_TAG": "v0.1.0-alpha", "RELEASE_SHA": a})):
+        rc, out = r.script(*args, **env)
+        check(rc != 0 and f"the checkout is not {a}" in out, f"{n}: {args[0]}: {rc} {out}")
+        check(open(path).read() == "" and r.tags() == set() and r.releases() == {}, f"{n}: {args[0]} leaves nothing: {r.tags()} {r.releases()}")
+
+
+def version_without_patch(r, n):
+    with open(os.path.join(r.work, "VERSION"), "w") as f:
+        f.write("1.0\n")
+    r.git("add", "VERSION")
+    rc, out, o = r.plan(r.commit("first"))
+    check(rc != 0 and "VERSION does not name" in out and o == {}, f"{n}: {rc} {out} {o}")
+    check(r.tags() == set() and r.releases() == {}, f"{n}: leaves nothing: {r.tags()} {r.releases()}")
 
 
 def publish_rerun_keeps_the_draft(r, n):
@@ -338,7 +371,8 @@ def divergent_tag(r, n):
     check(rc != 0 and "divergent" in out and o == {}, f"{n}: {out}")
 
 
-for fn in (green, failed_gate_uses_no_number, push_dies_then_resumes, publish_rerun_keeps_the_draft,
+for fn in (green, failed_gate_uses_no_number, push_dies_then_resumes, finish_lookup_fails_once,
+           another_commit_checked_out, version_without_patch, publish_rerun_keeps_the_draft,
            draft_deleted_by_a_person, draft_deleted_then_upload_dies, draft_incomplete_or_stale, hand_tags,
            nested_tag_taken, nested_tag_moved, nested_tag_taken_meanwhile, divergent_tag, refusals, unreadable_tags):
     case(fn)

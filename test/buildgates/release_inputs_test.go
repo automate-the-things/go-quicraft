@@ -477,7 +477,7 @@ func TestReleaseRefusesBeforeMutatingAnything(t *testing.T) {
 			}
 
 			// The accepted form is `override`: a command-line REL_PATTERN (or
-			// REL_FORM) must not widen it, or `release` could cut a
+			// REL_FORM) must not widen it, or `release-candidate` could cut a
 			// stable tag and `release` a pre-release.
 			wrongForm := target.wrong[1]
 			if out := run(wrongForm, "REL_PATTERN=.", "REL_FORM=anything"); !strings.Contains(out, "not of the form") {

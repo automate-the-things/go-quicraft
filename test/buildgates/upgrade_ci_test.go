@@ -255,27 +255,53 @@ func jobNeeds(t *testing.T, n yaml.Node) []string {
 	return list
 }
 
-// TestReleasePublishNeedsUpgrade: release.yml's Publish job (`release`)
-// needs the `gates` job, which calls release-gates.yml. The `upgrade` job
+// releaseNeedsGatesProblems lists every job of doc, a release.yml, that would
+// build or publish a release without the gates, or run them on a refused tag.
+func releaseNeedsGatesProblems(t *testing.T, doc string) []string {
+	t.Helper()
+	var wf releaseNeeds
+	if err := yaml.Unmarshal([]byte(doc), &wf); err != nil {
+		t.Fatalf("parse release.yml: %v", err)
+	}
+	var problems []string
+	for _, name := range []string{"release-build", "release"} {
+		job, ok := wf.Jobs[name]
+		if !ok {
+			problems = append(problems, fmt.Sprintf("release.yml has no %s job", name))
+			continue
+		}
+		if needs := jobNeeds(t, job.Needs); !slices.Contains(needs, "gates") {
+			problems = append(problems, fmt.Sprintf("release.yml's %s job needs %v, not `gates`: it would run without the upgrade test", name, needs))
+		}
+		if runsAfterFailedNeed(job.If) {
+			problems = append(problems, fmt.Sprintf("release.yml's %s job runs if %q: it would run after a failed upgrade (#1653)", name, job.If))
+		}
+	}
+	if gates := wf.Jobs["gates"]; runsAfterFailedNeed(gates.If) {
+		problems = append(problems, fmt.Sprintf("release.yml's gates job runs if %q: it would run on a refused tag", gates.If))
+	}
+	return problems
+}
+
+// TestReleasePublishNeedsUpgrade: release.yml's build job (`release-build`)
+// and its Publish job (`release`) each
+// need the `gates` job, which calls release-gates.yml. The `upgrade` job
 // there needs validate and runs the two-build upgrade test from the release previous-candidate.sh picks, so no release
 // publishes without it (#1512).
 func TestReleasePublishNeedsUpgrade(t *testing.T) {
-	var wf releaseNeeds
-	if err := yaml.Unmarshal(readWorkflow(t, "release.yml"), &wf); err != nil {
-		t.Fatalf("parse release.yml: %v", err)
+	doc := string(readWorkflow(t, "release.yml"))
+	for _, p := range releaseNeedsGatesProblems(t, doc) {
+		t.Error(p)
 	}
-	release, ok := wf.Jobs["release"]
-	if !ok {
-		t.Fatalf("release.yml has no `release` (Publish) job")
-	}
-	if !slices.Contains(jobNeeds(t, release.Needs), "gates") {
-		t.Errorf("release.yml's Publish job needs %v, not `gates`: a release would publish without the upgrade test", jobNeeds(t, release.Needs))
-	}
-	if runsAfterFailedNeed(release.If) {
-		t.Errorf("release.yml's Publish job runs if %q: it would publish after a failed upgrade (#1653)", release.If)
-	}
-	if gates := wf.Jobs["gates"]; runsAfterFailedNeed(gates.If) {
-		t.Errorf("release.yml's gates job runs if %q: it would run on a refused tag", gates.If)
+	for _, name := range []string{"release-build", "release"} {
+		t.Run(name+" without the gates", func(t *testing.T) {
+			at := strings.Index(doc, "\n  "+name+":\n")
+			if at < 0 {
+				t.Fatalf("release.yml has no job %s", name)
+			}
+			changed := doc[:at] + mustEdit(t, doc[at:], ", gates", "")
+			requireProblem(t, releaseNeedsGatesProblems(t, changed), "release.yml's "+name+" job needs")
+		})
 	}
 	var called releaseNeeds
 	if err := yaml.Unmarshal(readWorkflow(t, "release-gates.yml"), &called); err != nil {

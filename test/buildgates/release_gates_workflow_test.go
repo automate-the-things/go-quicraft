@@ -33,6 +33,19 @@ var releaseGateNames = []string{
 	"contrib-dragonboat", "build-test",
 }
 
+// releaseGateStepIfs are the conditions a gate's step may carry, by "job/step".
+// Under any other condition a gate could pass without running its check.
+var releaseGateStepIfs = map[string]string{
+	"lint/Verify baked analysis tools":                "github.server_url != 'https://github.com'",
+	"lint/Provision analysis tools (GitHub-hosted)":   "github.server_url == 'https://github.com'",
+	"trivy/Trivy scan (SARIF for code scanning)":      "github.server_url == 'https://github.com'",
+	"trivy/Upload Trivy SARIF":                        "always() && github.server_url == 'https://github.com'",
+	"trivy/Trivy gate (fail on CRITICAL/HIGH)":        "github.server_url == 'https://github.com'",
+	"trivy/Install Trivy (Gitea)":                     "github.server_url != 'https://github.com'",
+	"trivy/Trivy gate (Gitea)":                        "github.server_url != 'https://github.com'",
+	"process-crash/Remove the module credential file": "always()",
+}
+
 // callWorkflow is what the release order tests read of a workflow.
 type callWorkflow struct {
 	On   map[string]yaml.Node `yaml:"on"`
@@ -53,6 +66,7 @@ type callJob struct {
 
 type callStep struct {
 	Name            string            `yaml:"name"`
+	If              string            `yaml:"if"`
 	Uses            string            `yaml:"uses"`
 	Run             string            `yaml:"run"`
 	With            map[string]string `yaml:"with"`
@@ -111,6 +125,9 @@ func releaseGatesProblems(t *testing.T, doc string) []string {
 			if step.ContinueOnError != nil {
 				add("gate %s: step %q has continue-on-error", name, step.Name)
 			}
+			if step.If != releaseGateStepIfs[name+"/"+step.Name] {
+				add("gate %s: step %q has if: %q; a skipped step counts as passed", name, step.Name, step.If)
+			}
 			if callerCommit.MatchString(step.Run) || strings.Contains(step.Run, "GITHUB_SHA") || strings.Contains(step.Run, "GITHUB_REF") {
 				add("gate %s: step %q reads the commit or ref of the event, not inputs.sha", name, step.Name)
 			}
@@ -166,6 +183,21 @@ func requireProblem(t *testing.T, problems []string, want string) {
 	}
 }
 
+// conditionStep gives the named step of a job an `if`, in place of the one it
+// has.
+func conditionStep(t *testing.T, doc, job, step, condition string) string {
+	t.Helper()
+	at := strings.Index(doc, "\n  "+job+":\n")
+	if at < 0 {
+		t.Fatalf("the workflow has no job %s", job)
+	}
+	header := regexp.MustCompile(`(?m)^      - name: ` + regexp.QuoteMeta(step) + `\n(?:        if: .*\n)?`).FindStringIndex(doc[at:])
+	if header == nil {
+		t.Fatalf("job %s has no step %q", job, step)
+	}
+	return doc[:at+header[0]] + "      - name: " + step + "\n        if: " + condition + "\n" + doc[at+header[1]:]
+}
+
 // TestReleaseGatesWorkflow: release-gates.yml holds every gate, none of them
 // can be skipped or ignored, and each checks the commit the caller names
 // (#1961).
@@ -186,6 +218,16 @@ func TestReleaseGatesWorkflow(t *testing.T) {
 			changed := mustEdit(t, doc, "\n  "+name+":\n", "\n  "+name+":\n    continue-on-error: true\n")
 			requireProblem(t, releaseGatesProblems(t, changed), "gate "+name+" has continue-on-error")
 		})
+		// Every named step, so the one that runs the gate's check is among them.
+		for _, step := range parseCallWorkflow(t, doc).Jobs[name].Steps {
+			if step.Name == "" {
+				continue
+			}
+			t.Run("conditional step in "+name+"/"+step.Name, func(t *testing.T) {
+				changed := conditionStep(t, doc, name, step.Name, "${{ !endsWith(inputs.version, '-alpha') }}")
+				requireProblem(t, releaseGatesProblems(t, changed), fmt.Sprintf("gate %s: step %q has if:", name, step.Name))
+			})
+		}
 		t.Run("other commit in "+name, func(t *testing.T) {
 			at := strings.Index(doc, "\n  "+name+":\n")
 			if at < 0 {

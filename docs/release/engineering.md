@@ -89,7 +89,7 @@ writes nothing unless `main` is still that commit, so a `main` that moves while
 the gates run, locally or on the remote, stops the release before `VERSION` is
 written. A missing record stops it too. The record is one file in the
 checkout's git directory, so only one release may run in a checkout at a
-time: a second run removes and rewrites the first one's record. `make
+time: the release lock, described below, refuses a second one. `make
 release` does not run the upgrade test's check of step 3, even with
 `REL_UPGRADE_GATE` set in the environment. `make release-alpha` cuts nothing:
 it refuses and names `release-on-push.yml`, which publishes every alpha.
@@ -168,10 +168,9 @@ The build job generates a CycloneDX JSON SBOM for each source module and
 uploads them, unsigned, to the workflow run. A separate publish job in the
 `release` Actions environment signs each SBOM and attaches it with its detached
 SSH signature to the GitHub release. For an alpha, the build job of
-`release-on-push.yml` signs the SBOMs in the same environment. That environment
-has no protection rule, so no release waits for an approval. A required
-approval would hold every alpha, and a rule that allows only tags would refuse
-it, because `release-on-push.yml` runs on `main`. The release
+`release-on-push.yml` signs the SBOMs in the same environment. A rule on
+that environment must allow the `main` branch, because `release-on-push.yml`
+runs there, and the release tags. The release
 owner provisions the environment secret `RELEASE_SIGNING_KEY` with the release
 private key and the environment variable `RELEASE_SBOM_ALLOWED_SIGNERS` with
 the corresponding public allowed-signers line, using principal
