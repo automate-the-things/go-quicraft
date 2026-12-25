@@ -182,6 +182,7 @@ func TestPauseShard_LeaderWithNoVoterSendsNoHeartbeat(t *testing.T) {
 	c := newFilteredCluster(t, func(_ int, eng engineDeliverer) engineDeliverer {
 		return &heartbeatTap{engineDeliverer: eng, beats: &beats}
 	}, func(cfg *config.Config) {
+		steadyElections(cfg)
 		// A leader no voter answers would otherwise step down by itself.
 		cfg.CheckQuorum = config.BoolPtr(false)
 	})
@@ -201,6 +202,10 @@ func TestPauseShard_LeaderWithNoVoterSendsNoHeartbeat(t *testing.T) {
 		t.Fatalf("replica %d is a transfer target, want no reachable voter", target)
 	}
 
+	var before [4]uint64
+	for id := range before {
+		before[id] = beats[id].Load()
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), transferWait)
 	defer cancel()
 	if err := h.PauseShard(ctx, transferShard); err != nil {
@@ -213,7 +218,7 @@ func TestPauseShard_LeaderWithNoVoterSendsNoHeartbeat(t *testing.T) {
 	// Heartbeats already on the wire may still arrive, so the silence is
 	// measured from the last one received.
 	last, since := beats[leaderID].Load(), time.Now()
-	quiet := 2 * c.electionTimeout()
+	quiet := 2 * steadyElectionTimeout
 	if !waitUntil(transferWait, func() bool {
 		if n := beats[leaderID].Load(); n != last {
 			last, since = n, time.Now()
@@ -222,10 +227,11 @@ func TestPauseShard_LeaderWithNoVoterSendsNoHeartbeat(t *testing.T) {
 	}) {
 		t.Fatalf("paused leader %d was never silent for %v: %d heartbeats received so far", leaderID, quiet, last)
 	}
-	// The same tap sees the heartbeats of the leader the others elect.
+	// The same tap sees the heartbeats of the leader the others elect, more
+	// than any of them sent before the pause.
 	if !waitUntil(transferWait, func() bool {
 		for id := uint64(1); id <= 3; id++ {
-			if id != leaderID && beats[id].Load() != 0 {
+			if id != leaderID && beats[id].Load() > before[id] {
 				return true
 			}
 		}
