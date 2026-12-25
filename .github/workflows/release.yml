@@ -80,7 +80,7 @@ jobs:
             exit 1
           fi
           case "$VERSION" in
-            *-alpha)
+            *-alpha*)
               echo "FAIL: v$VERSION is an alpha tag. release-on-push.yml makes every alpha release, and tags it only after its gates pass. Delete this tag; the next green push to main gets an alpha of its own."
               exit 1
               ;;
