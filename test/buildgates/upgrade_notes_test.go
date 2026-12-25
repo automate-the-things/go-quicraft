@@ -57,11 +57,12 @@ func upgradeNoteProblem(doc, version string) string {
 	return "the table under " + upgradeNotesHeading + " has no row for " + version
 }
 
-// TestEveryReleaseHasAnUpgradeNote: the release VERSION names has its row in
-// the upgrade notes (docs/SPEC.md compatibility). The release commit changes
-// VERSION and no document, so a release's row must be on main before its cut;
-// without it this test fails on the release commit.
-func TestEveryReleaseHasAnUpgradeNote(t *testing.T) {
+// TestCurrentReleaseHasAnUpgradeNote: the release VERSION names has its row in
+// the upgrade notes (docs/SPEC.md compatibility). Only that release is
+// checked, not the rows of earlier ones. The release commit changes VERSION
+// and no document, so a release's row must be on main before its cut; without
+// it this test fails on the release commit.
+func TestCurrentReleaseHasAnUpgradeNote(t *testing.T) {
 	version := strings.TrimSpace(readFile(t, filepath.Join(repoRoot, "VERSION")))
 	const docPath = "docs/compatibility/user.md"
 	if p := upgradeNoteProblem(readFile(t, filepath.Join(repoRoot, docPath)), version); p != "" {
