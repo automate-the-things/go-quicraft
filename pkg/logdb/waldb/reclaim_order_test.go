@@ -22,7 +22,9 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -339,6 +341,158 @@ func TestSegmentFailure_StoreStoppedBeforeLogCall(t *testing.T) {
 			return shard.closeActiveSegment(true)
 		})
 	})
+}
+
+// closeCountFS counts the closes of every segment file opened while armed. The
+// pre-allocation of those files fails when failPrealloc is set.
+type closeCountFS struct {
+	*dirSyncFailFS
+	armed, failPrealloc bool
+	files               []*closeCountFile
+}
+
+type closeCountFile struct {
+	File
+	owner  *closeCountFS
+	closes int
+}
+
+func (f *closeCountFS) OpenFile(name string, flag int, perm fs.FileMode) (File, error) {
+	file, err := f.FS.OpenFile(name, flag, perm)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err != nil || !f.armed {
+		return file, err
+	}
+	counted := &closeCountFile{File: file, owner: f}
+	f.files = append(f.files, counted)
+	return counted, nil
+}
+
+// arm starts the count; set installs the failures.
+func (f *closeCountFS) arm(set func()) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.armed = true
+	set()
+}
+
+// disarm ends the count and the failures and returns the counts so far.
+func (f *closeCountFS) disarm() []int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.armed, f.failPrealloc, f.failDir = false, false, ""
+	return f.countsLocked()
+}
+
+func (f *closeCountFS) countsLocked() []int {
+	counts := make([]int, 0, len(f.files))
+	for _, file := range f.files {
+		counts = append(counts, file.closes)
+	}
+	return counts
+}
+
+func (f *closeCountFile) PreAllocate(int64) error {
+	f.owner.mu.Lock()
+	defer f.owner.mu.Unlock()
+	if f.owner.failPrealloc {
+		return errReclaimFault
+	}
+	return nil
+}
+
+func (f *closeCountFile) Close() error {
+	f.owner.mu.Lock()
+	f.closes++
+	f.owner.mu.Unlock()
+	return f.File.Close()
+}
+
+// TestNewSegment_ClosedOnceWhenLogHandlerEndsAbnormally ends each log call
+// made between the creation of a segment's file and its installation in the
+// shard abnormally. No shard holds the file yet, so nothing but the creation
+// itself can close it: it must do so, and only once.
+func TestNewSegment_ClosedOnceWhenLogHandlerEndsAbnormally(t *testing.T) {
+	const diskMax = 1 << 40
+	for _, tc := range []struct {
+		name    string
+		tripMsg string
+		arm     func(fsys *closeCountFS, shardDir string, diskUsed *atomic.Uint64)
+		stopped bool
+	}{
+		{
+			name:    "directory flush fails",
+			tripMsg: "waldb: fsync failure",
+			arm: func(fsys *closeCountFS, shardDir string, _ *atomic.Uint64) {
+				fsys.failDir, fsys.syncErr = shardDir, errReclaimFault
+			},
+			stopped: true,
+		},
+		{
+			name:    "pre-allocation fails",
+			tripMsg: "waldb: fallocate failed",
+			arm: func(fsys *closeCountFS, _ string, _ *atomic.Uint64) {
+				fsys.failPrealloc = true
+			},
+		},
+		{
+			name:    "disk check reports pressure",
+			tripMsg: "waldb: disk check after fallocate failure",
+			arm: func(fsys *closeCountFS, _ string, diskUsed *atomic.Uint64) {
+				fsys.failPrealloc = true
+				diskUsed.Store(diskMax)
+			},
+		},
+	} {
+		for _, exit := range []abnormalExit{exitPanic, exitGoexit} {
+			t.Run(tc.name+"/"+exit.String(), func(t *testing.T) {
+				var diskUsed atomic.Uint64
+				fsys := &closeCountFS{dirSyncFailFS: &dirSyncFailFS{FS: defaultFS()}}
+				db := openReplacedDB(t, t.TempDir(), WithFS(fsys), WithDiskMonitorOpts(diskMax,
+					WithDiskUsageFunc(func(string) (uint64, error) { return diskUsed.Load(), nil })))
+				defer func() { _ = db.Close() }()
+				mustSave(t, db, replicaB, makeEntries(1, 5, 1))
+
+				shard := db.getShard(replacedShardID)
+				fsys.arm(func() { tc.arm(fsys, shard.dir, &diskUsed) })
+				fired := false
+				setLogHook(t, func(msg string) {
+					if fired || !strings.HasPrefix(msg, tc.tripMsg) {
+						return
+					}
+					fired = true
+					if exit == exitGoexit {
+						runtime.Goexit()
+					}
+					panic("abnormal log handler")
+				})
+				returned := false
+				runAbnormal(t, "rotateSegment", func() {
+					shard.mu.Lock()
+					defer shard.mu.Unlock()
+					_ = shard.rotateSegment()
+					returned = true
+				})
+				if !fired || returned {
+					t.Fatalf("log call reached: %v, rotateSegment returned: %v; want true, false", fired, returned)
+				}
+				if got := fsys.disarm(); !slices.Equal(got, []int{1}) {
+					t.Fatalf("closes of the new segment files = %v, want one file closed once", got)
+				}
+
+				diskUsed.Store(0)
+				if err := db.diskMon.ForceCheck(); err != nil {
+					t.Fatalf("ForceCheck: %v", err)
+				}
+				assertStopped(t, db, tc.stopped)
+				_ = db.Close()
+				if got := fsys.disarm(); !slices.Equal(got, []int{1}) {
+					t.Fatalf("closes after DB.Close = %v, want one file closed once", got)
+				}
+			})
+		}
+	}
 }
 
 // TestReclaim_MissedRecomputeIsMadeUpFor fails the directory read of the
