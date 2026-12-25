@@ -20,7 +20,51 @@ import (
 	"testing"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
+	"github.com/jeremyhahn/go-quicraft/test/testpki"
 )
+
+// steadyWitnessRTTMillis gives the shard a one second election timeout. With
+// the 200 ms of newWitnessPolicyCluster a scheduling delay deposes the leader
+// between a change's proposal and its answer: the caller is told "not leader"
+// for a change that commits, and proposing it again is refused.
+const steadyWitnessRTTMillis = uint64(100)
+
+// newSteadyWitnessPolicyCluster is newWitnessPolicyCluster with
+// steadyWitnessRTTMillis.
+func newSteadyWitnessPolicyCluster(t *testing.T, spares int) *witnessPolicyCluster {
+	t.Helper()
+	leaves := testpki.NewCA(t).Leaves(t, 3+spares)
+	c := &witnessPolicyCluster{t: t, ids: make(map[uint64]string, 3), members: make(map[uint64]string, 3)}
+	for i, leaf := range leaves {
+		hcfg := config.HostConfig{
+			WALDir:          t.TempDir(),
+			NodeHostDir:     t.TempDir(),
+			RaftAddress:     "127.0.0.1:0",
+			ListenAddress:   "127.0.0.1:0",
+			RTTMillisecond:  steadyWitnessRTTMillis,
+			DeploymentID:    1,
+			NoSyncWAL:       true,
+			TransportConfig: config.TransportConfig{MTLSConfig: leaf},
+		}
+		h, err := NewHost(hcfg, WithoutEncryption())
+		if err != nil {
+			t.Fatalf("NewHost[%d]: %v", i, err)
+		}
+		t.Cleanup(func() { _ = h.Close() })
+		if i >= 3 {
+			c.spares = append(c.spares, h)
+			continue
+		}
+		c.hosts = append(c.hosts, h)
+		c.cfgs = append(c.cfgs, hcfg)
+		c.ids[uint64(i+1)] = h.NodeIdentity()
+		c.members[uint64(i+1)] = h.RaftAddress()
+	}
+	for i := range c.hosts {
+		c.startShard(i)
+	}
+	return c
+}
 
 // asyncWitnessPolicyRun records what one RequestUpdateWitnessPolicy call
 // returned: how many RequestStates the call handed out and how many of them
@@ -91,7 +135,7 @@ func whenNoChangePending(request func() error) error {
 // and leaves the old policy in place, and a stale configChangeIndex is
 // refused with *StaleConfigChangeError.
 func TestWitnessPolicy_AsyncRequestCompletesAndRefusesAViolatedPolicyOrAStaleIndex(t *testing.T) {
-	c := newWitnessPolicyCluster(t, 2)
+	c := newSteadyWitnessPolicyCluster(t, 2)
 
 	// Seed a tight policy through the sync form, so (a) can loosen it.
 	if err := whenNoChangePending(func() error { return c.updatePolicy(1, true) }); err != nil {
