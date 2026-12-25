@@ -36,9 +36,12 @@ import (
 // The targets in this file feed arbitrary bytes to the production decoders of
 // the files and records the WAL reads at open: the replayed record payloads,
 // the COMPACTED and RETIRED side files, the WAL format marker and the
-// membership maps inside a snapshot record. Each is seeded from the committed
-// golden fixture of the current format, the same bytes cut one short, and one
-// oversize or bad-checksum variant.
+// membership maps inside a snapshot record. FuzzReplayRecord,
+// FuzzParseCompactionFloors, FuzzParseRetiredRegistry and FuzzReadWALFormat are
+// seeded from the committed golden fixture of the current format, the same
+// bytes cut one short, and one oversize or bad-checksum variant.
+// FuzzReplayMapBounds has no golden fixture of its own: its seeds are
+// hand-built address and removed maps, their cut variants, and oversize counts.
 
 // Allocation bound for a decode of n input bytes: replayAllocFactor bytes per
 // input byte plus replayAllocSlack. The factor covers the decoded structures a

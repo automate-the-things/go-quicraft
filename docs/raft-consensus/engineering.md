@@ -768,7 +768,9 @@ states:
 ```
 
 **Probe**: one message in flight, gated by `probeSent`. The leader waits for
-the response to discover the follower's position.
+the response to discover the follower's position. A `HeartbeatResp` repeats
+the probe only when no `Replicate` of the current term to that peer still
+waits to be sent.
 
 **Replicate**: sliding window of up to `maxInflightMsgs` (256) entries in
 flight. `rm.next` advances optimistically on send.
@@ -2344,14 +2346,17 @@ in memory only: no wire field, no format change. The `GetUpdate`, piggyback
 and memory-mode paths keep `HeartbeatResp` ordered.
 
 **A `Replicate` of a term not yet durable is ordered.** Figure 2 has a server
-save `currentTerm` and `votedFor` before it sends any RPC, and Log Matching
-needs a leader never to hand out entries of a term it could forget in a crash.
+save `currentTerm` and `votedFor` before it responds to RPCs; it says nothing of
+the RPCs it sends. The reason a leader must not send entries of a term it has
+not saved is Log Matching: a leader that forgets its term in a crash can win
+the same term again and hand out a different entry at the same index and term.
 A leader with two or more voters saved its term and vote before its
 `RequestVote` left, but a replica that is the only voter wins inside the step
 that raised its term, so its first `Replicate` messages exist before that save.
 While the term or vote differs from `Peer.durableState` (`Peer.termDurable`),
-every `Replicate` is therefore treated as ordered: it leaves with the commit
-worker after the `SaveState` that records the term, on every path that splits
+every `Replicate` is therefore treated as ordered: it leaves only after the
+`SaveState` that records the term: with the commit worker when it was split
+from that update, otherwise in a later cycle. This holds on every path that splits
 or drains messages (`Peer.FreeOrder` in `enqueueForCommit`,
 `DrainFreeOrderMessages` while a commit is pending or the commit channel is
 full, and the piggyback path). Held messages keep their order per target and

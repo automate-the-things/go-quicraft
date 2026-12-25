@@ -14,7 +14,10 @@
 
 package perfresult
 
-import "strings"
+import (
+	"strconv"
+	"strings"
+)
 
 // IncompleteSuiteError reports a suite that cannot be scored: Empty names the
 // scenarios with zero operations, Missing the scenarios the system's harness
@@ -36,6 +39,20 @@ func (e *IncompleteSuiteError) Error() string {
 		parts = append(parts, "missing "+strings.Join(e.Missing, ", "))
 	}
 	return "incomplete " + e.System + " results: " + strings.Join(parts, "; ")
+}
+
+// SystemMismatchError reports a suite that names another system than the one
+// it was run or stored for. Its completeness would be checked against the
+// wrong set of scenarios (none, for an empty or unknown name), and saving it
+// would write over the file of the system it names.
+type SystemMismatchError struct {
+	Want string
+	Got  string
+}
+
+// Error implements the error interface.
+func (e *SystemMismatchError) Error() string {
+	return "results name system " + strconv.Quote(e.Got) + "; want " + strconv.Quote(e.Want)
 }
 
 // NoResultsError indicates that no benchmark results were collected.

@@ -356,7 +356,7 @@ an election (the ReadIndex warmup of Raft PhD §6.4).
 | `ErrClosed` | Host closed |
 | `ErrDraining` | Host in drain mode |
 | `ErrShardNotFound` | Shard not loaded |
-| `ErrInvalidOperation` | This replica is a witness; witnesses store no log data |
+| `ErrInvalidOperation` | This replica is a witness, or a replica the membership lists as a witness although it was started as a full replica; neither stores the log data the write needs, so nothing is proposed |
 | `ErrDiskFull` | usage of the WAL's filesystem reached the proposal threshold (90% of `MaxWALDiskSize`, sampled every 10 proposals); the WAL itself refuses writes at 95% |
 | `ErrShardPaused` | The shard is paused by `PauseShard` |
 | `ErrBarrierSealed` | The shard's barrier is sealed |
@@ -432,8 +432,9 @@ index; its `Value` is that read index. Observers and followers forward the
 request to the leader. Witnesses cannot serve reads.
 
 **Errors:** `ErrCanceled` / `ErrTimeout` (context already done), `ErrClosed`,
-`ErrDraining`, `ErrShardNotFound`, `ErrInvalidOperation` (witness),
-`ErrShardPaused`, `ErrBarrierSealed`, `ErrShardNotReady`, `ErrShardFailed`,
+`ErrDraining`, `ErrShardNotFound`, `ErrInvalidOperation` (a witness, or
+a replica the membership lists as a witness although it was started as a full replica; a read the membership change overtakes
+completes with it), `ErrShardPaused`, `ErrBarrierSealed`, `ErrShardNotReady`, `ErrShardFailed`,
 `ErrSystemBusy` (the shard's read queue is full; `OnReadIndexDropped` fires). `ErrShardFailed` is returned at once when the failure latch has
 tripped, and is also delivered to a read already pending when it trips: a halted
 shard never applies again, so the read could otherwise only time out. There is
@@ -578,8 +579,8 @@ worker where it can only be logged.
 | unknown to this shard | `*ReplicaNotFoundError` |
 
 **Errors:** the table above, plus `ErrClosed`, `ErrShardNotFound`,
-`*NotLeaderError`, `ErrShardNotReady`, `ErrSystemBusy`, `ErrShardPaused`, and
-`ErrCanceled` / `ErrTimeout` from `ctx`.
+`*NotLeaderError`, `ErrShardNotReady`, `ErrShardFailed` (on a leader whose shard has
+failed, whatever the target), `ErrSystemBusy`, `ErrShardPaused`, and `ErrCanceled` / `ErrTimeout` from `ctx`.
 
 ### Pause and resume
 
@@ -938,12 +939,12 @@ does not hold, or for an identity the artifact's tombstones hold, is refused.
 | Error | Condition |
 |---|---|
 | `ErrClosed` | Host closed |
-| `ErrInvalidOperation` (wrapped) | The shard is running (including one started while the import waited for its lock), there is no LogDB, or this host holds data for more than one replica of the shard. Remove the stale replica's data (`RemoveData`) first. Also returned while an earlier `RemoveData` of the replica is pending (it failed or crashed after recording its intent): retry `RemoveData` to finish it |
+| `ErrInvalidOperation` (wrapped) | The shard is running (including one started while the import waited for its lock), there is no LogDB, or this host holds data for more than one replica of the shard. Remove the stale replica's data (`RemoveData`) first. Also returned while an earlier `RemoveData` of a replica that has no bootstrap record (one joined before joins were recorded) is pending (it failed or crashed after recording its intent): retry `RemoveData` to finish it. A replica with a bootstrap record imports into the tree that record names, which is the one a later `RemoveData` removes |
 | `ErrShardNotFound` | This host has no record of the shard. Start it here once, stop it, then import. No option replaces the record |
 | `*ImportLayoutUnknownError` | Layout not discoverable and none supplied |
 | `*ImportDataDirMismatchError` | `WithImportDataDir` disagrees with the recorded `DataDir` |
 | `*ImportSnapshotOutOfDateError` | The artifact's index does not advance the recorded snapshot. Repeating an import that recorded its snapshot and then failed is not refused: with the same artifact and options it finishes the earlier one |
-| `*ImportSnapshotDirExistsError` | The destination directory exists. Clearing it is an operator decision; an import never removes a directory it did not create. An import that failed with `waldb.ErrDBPoisoned` keeps its directory, because its record may be on disk: restart the process and repeat the import with the same artifact. It completes if the record survived; refused with this error after the restart, the record did not survive and the directory can be removed |
+| `*ImportSnapshotDirExistsError` | The destination directory exists. Clearing it is an operator decision; an import never removes a directory it did not create. An import whose snapshot record failed with `waldb.ErrDBPoisoned` keeps its directory, because its record may be on disk: restart the process and repeat the import with the same artifact. It completes if the record survived; refused with this error after the restart, the record did not survive and the directory can be removed. An import that failed earlier, while storing the snapshot's term, removes its directory, as does one whose log store had already failed and refused the record before writing it; repeat either after the restart |
 | `*ImportMembershipInvalidError` | `WithImportMembership` or `WithImportMemberIdentities` broke a rule, or a member lacks a required identity |
 | `*ImportMembershipUnsafeError` | `WithImportMembership` names a replica other than the importing one, or this replica's log goes past the snapshot. Nothing is written |
 | `*ImportWireVersionError` | The artifact's membership commits a wire version outside this host's `WireWindow`. Matches `proto.ErrUnsupportedVersion`. Nothing is written |
@@ -1204,7 +1205,8 @@ listener, never ahead of it, and it never blocks. A `ReadIndex` issued on the
 replica while it reports ready is not refused with `ErrReadIndexNotReady` for
 that term; a later leader change can still make it fail in the ordinary ways.
 It refuses as `ReadIndex` does before reaching Raft: `ErrClosed`, `ErrDraining`,
-`ErrShardNotFound`, `ErrInvalidOperation` on a witness, `ErrShardNotReady`
+`ErrShardNotFound`, `ErrInvalidOperation` on a witness and on a replica whose
+configured witness role disagrees with the membership, `ErrShardNotReady`
 before the shard is in the engine, and `ErrShardFailed` once the failure latch
 has tripped.
 `NodeHostInfo` returns a snapshot of all loaded shards; pass
@@ -1744,8 +1746,9 @@ func (s *Session) IsNoOPSession() bool
 
 Fields are unexported so deduplication cannot be broken by mutation.
 
-`NewSession` creates a tracked session. The client ID must not be zero, which is
-reserved for no-op sessions. The session must be registered through Raft before
+`NewSession` creates a tracked session. The client ID must be neither zero, which
+is reserved for no-op sessions, nor `sm.ResultSessionExpired`, which a
+registration's apply answer would be mistaken for. The session must be registered through Raft before
 use.
 
 `NewSessionWithOwner` declares a principal, so the session counts against the
@@ -1765,7 +1768,8 @@ func (h *Host) NewSession(ctx context.Context, shardID uint64) (*Session, error)
 func (h *Host) NewSessionWithOwner(ctx context.Context, shardID, ownerID uint64) (*Session, error)
 ```
 
-1. Draw a client ID from `crypto/rand`, rejecting zero.
+1. Draw a client ID from `crypto/rand`, rejecting the reserved values zero and
+   `sm.ResultSessionExpired`.
 2. Set `seriesID = SeriesIDForRegister`.
 3. Propose the registration through Raft and wait until it is applied.
 4. Check the result carries the expected client ID.
@@ -1774,11 +1778,14 @@ func (h *Host) NewSessionWithOwner(ctx context.Context, shardID, ownerID uint64)
 Zero is rejected because it is the "no session" marker on the wire. A session
 minted with it would be a no-op session that looked registered, and at-most-once
 delivery would be silently off. If the CSPRNG returns zero on every attempt, the
-call fails with `ErrEntropyDegenerate` instead of looping.
+call fails with `ErrEntropyDegenerate` instead of looping. `sm.ResultSessionExpired`
+is rejected because the apply answer of a registration is the client ID itself,
+so a session with that ID would be reported as expired although it is registered.
 
 **Errors:** `ErrClosed`, `ErrDraining`, `ErrShardNotFound`,
 `ErrShardNotReady`, `ErrShardFailed`, `ErrShardPaused`, `ErrBarrierSealed`,
-`ErrSessionsUnsupportedOnDisk`, `*NotLeaderError`, `ErrBusy` / `ErrSystemBusy`,
+`ErrSessionsUnsupportedOnDisk`, `ErrInvalidOperation` (unwrapped, before anything
+is proposed, on a witness or on a replica the membership lists as a witness although it was started as a full replica), `*NotLeaderError`, `ErrBusy` / `ErrSystemBusy`,
 `ErrDropped`, `ErrTimeout` / `ErrCanceled` from `ctx`, `*HostInitError` (field
 `session_rand`, wrapping `ErrEntropyDegenerate` or the random source's read
 error), and `*SessionError` wrapping `ErrInvalidOperation` when the
@@ -1790,10 +1797,12 @@ func (h *Host) RegisterSession(ctx context.Context, session *Session) (*Session,
 ```
 
 Registers a pre-created session through Raft, keeping its client ID. Used by
-adapters that choose client IDs themselves. The session must have a non-zero
-client ID. On success it is ready for proposals. **Errors:** those of
-`NewSession`, `ErrInvalidSession` for a nil session, and `*SessionError` wrapping
-`ErrInvalidSession` for client ID 0.
+adapters that choose client IDs themselves. The client ID must be neither of the
+reserved values, zero and `sm.ResultSessionExpired`. On success it is ready for
+proposals. **Errors:** those of `NewSession`, `ErrInvalidSession` for a nil
+session, and `*SessionError` wrapping `ErrInvalidSession` for either reserved
+client ID. The `ErrInvalidOperation` refusal on a witness or a mismatched replica
+leaves the session as it was.
 
 ```go
 func (h *Host) CloseSession(ctx context.Context, shardID uint64, session *Session) (*RequestState, error)
@@ -1802,8 +1811,8 @@ func (h *Host) CloseSession(ctx context.Context, shardID uint64, session *Sessio
 Proposes unregistration (`seriesID = SeriesIDForUnregister`). The
 `RequestState` resolves when it is applied. **Errors:** `ErrClosed`,
 `ErrDraining`, `ErrShardNotFound`, `ErrSessionsUnsupportedOnDisk`,
-`ErrInvalidOperation` (nil session), `ErrInvalidSession` (wrong shard, or a no-op
-session), `ErrShardPaused`, `ErrBarrierSealed`, `*NotLeaderError`, `ErrTimeout` /
+`ErrInvalidOperation` (nil session; or a witness, or a replica the membership lists as a witness although it was started as a full replica, with the session left as it was), `ErrInvalidSession` (wrong
+shard, or a no-op session), `ErrShardPaused`, `ErrBarrierSealed`, `*NotLeaderError`, `ErrTimeout` /
 `ErrCanceled` when `ctx` has already ended, and the other submission errors of
 `Propose`.
 
@@ -2210,7 +2219,7 @@ Each type below implements `error`; those with an `Err` field implement
 | `LeaderHandlerError` | `ShardID`, `LeaderID`, `Term`, `Message` | The leader's `LeaderHandler` ran and failed, panicked, ended its goroutine with `runtime.Goexit`, or returned a reply over the payload limit. The request was executed, by `LeaderID` under `Term`. `Message` is the error text, which is all that crosses the transport. No `Unwrap` |
 | `EntryTooLargeError` | `Size`, `MaxSize` | `len(cmd)` exceeded the effective limit; `MaxSize` is that limit. Matches `ErrEntryTooLarge` |
 | `BusyError` | `ShardID`, `CurrentSize`, `MaxSize`, unexported message | Per-shard rate limit. `ErrSystemBusy` is itself a `*BusyError`, so one `errors.Is(err, ErrBusy)` catches both limiters |
-| `SessionError` | `ClientID`, `Op` ("register" or "unregister"), `Err` | A session registration failed: `ErrInvalidOperation` when it was refused (a session cap), `ErrInvalidSession` when `RegisterSession` was given client ID 0. A client ID that could not be minted is a `*HostInitError` wrapping `ErrEntropyDegenerate` instead |
+| `SessionError` | `ClientID`, `Op` ("register" or "unregister"), `Err` | A session registration failed: `ErrInvalidOperation` when the shard refused the registration (shard full, owner at its cap, or the client ID already registered), `ErrInvalidSession` when `RegisterSession` was given a zero client ID or the reserved `sm.ResultSessionExpired`. A client ID that could not be minted is a `*HostInitError` wrapping `ErrEntropyDegenerate` instead. A witness, or a replica the membership lists as a witness although it was started as a full replica, refuses with a bare `ErrInvalidOperation` before anything is proposed, not a `SessionError` |
 | `SessionExpiredError` | `ShardID`, `ClientID` | A session-managed proposal named a client ID whose session is no longer registered. Matches `ErrSessionExpired` |
 | `ShardNotStoppedError` | `ShardID`, `ReplicaID` | `RemoveData` on a running shard. Matches `ErrShardNotStopped` |
 | `ReplicaNotFoundError` | `ShardID`, `ReplicaID` | The replica ID does not match the local replica (`StopReplica`, `RequestCompaction`) or names no member (`RequestLeaderTransfer`). Matches `ErrReplicaNotFound` |

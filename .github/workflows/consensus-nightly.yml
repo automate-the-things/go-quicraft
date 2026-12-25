@@ -29,8 +29,9 @@
 #     asks for a fixed time. A failing input is printed in the log and
 #     uploaded; committed under the same path it replays as a unit test.
 #     Ten targets at 360s: 60 minutes.
-#   - clusterproof: `make test-clusterproof`, three replica processes with a
-#     random one SIGKILLed and restarted per cycle under concurrent writes,
+#   - clusterproof: `make test-clusterproof`, three replica processes with
+#     one random replica SIGKILLed and restarted per cycle, and all three at
+#     once in every fourth cycle, under concurrent writes and reads,
 #     for 50 cycles on a seed derived from the run, so each night runs a kill
 #     schedule no earlier night did. A failure names its seed and the
 #     CLUSTERPROOF_TIMEOUT and CLUSTERPROOF_ARGS that rerun it; the harness
@@ -60,8 +61,11 @@ env:
   # Must match ci.yml's pin.
   GO_VERSION: "1.27.5"
   GOWORK: "off"
-  # go test's -timeout for clusterproof's 50 cycles: one measured run of
-  # them took about 5.5 minutes, so about 4.5 times that, never under 1200s.
+  # go test's -timeout for clusterproof's 50 cycles. With every fourth cycle
+  # killing all three replicas, a measured 8-cycle run took 60s in the
+  # harness test and 91s for the package (about 7.5s a cycle with warm-up),
+  # so 50 cycles take about 7 minutes: 1500s is over 3 times that, never
+  # under 1200s.
   # At workflow level so that the clusterproof job runs with it and both its
   # replay commands (the job's error annotation, failure-seeds' comment)
   # name it: a replay with the Makefile's 600s default could time out before
