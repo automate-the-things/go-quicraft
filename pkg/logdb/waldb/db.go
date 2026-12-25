@@ -4169,15 +4169,10 @@ func (db *DB) SaveState(updates []logdb.Update) error {
 	// Phase 2b: every shard of the batch is flushed, so move each one's
 	// acknowledged mark before the batch takes effect (see acked.go). Nothing
 	// rolls the batch back from here on. A failed mark write is fail-stop.
-	for i := range dirtyShards {
-		if dirtyShards[i] == nil {
-			continue
-		}
-		if err := dirtyShards[i].advanceAcked(); err != nil {
-			db.poison(err)
-			db.commitPendingEpochs(&pending)
-			return errors.Join(ErrDBPoisoned, err)
-		}
+	if err := advanceDirtyShardsLocked(&dirtyShards); err != nil {
+		db.poison(err)
+		db.commitPendingEpochs(&pending)
+		return errors.Join(ErrDBPoisoned, err)
 	}
 
 	// Phase 3: Apply in-memory updates now that all WAL data is durable. This
@@ -4593,6 +4588,21 @@ type shardSyncResult struct {
 	latency time.Duration
 	synced  bool
 	err     error
+}
+
+// advanceDirtyShardsLocked moves the acknowledged mark of every shard in
+// dirtyShards and stops at the first failure, which the caller treats as
+// fail-stop. The caller holds each shard's mu and has synced it.
+func advanceDirtyShardsLocked(dirtyShards *[DefaultShardCount]*walShard) error {
+	for i := range dirtyShards {
+		if dirtyShards[i] == nil {
+			continue
+		}
+		if err := dirtyShards[i].advanceAcked(); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // syncDirtyShardsLocked fsyncs every dirty shard's active segment to stable
