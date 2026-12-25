@@ -37,6 +37,7 @@ import (
 	"github.com/jeremyhahn/go-quicraft/pkg/internal/raft"
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
+	"github.com/jeremyhahn/go-quicraft/pkg/seal"
 )
 
 // snapshotTestSnapshotter is a minimal Snapshotter implementation for
@@ -4309,6 +4310,82 @@ func TestSnapshotPool_SaveSnapshot_NeverWritesPlaintextToCanonicalPath(t *testin
 	if !bytes.Equal(roundTripped, want) {
 		t.Fatalf("decrypted artifact is %d bytes, want %d: sealing inline must not "+
 			"change what the state machine wrote", len(roundTripped), len(want))
+	}
+}
+
+// TestSnapshotPool_SaveSnapshot_ChaChaBarrierIsEncrypted saves a snapshot under
+// a real barrier whose cipher is not the default: the file is a sequence of
+// that cipher's frames without the state in the clear, and it decrypts to what
+// the state machine wrote. A build or process in FIPS mode must refuse the
+// cipher instead.
+func TestSnapshotPool_SaveSnapshot_ChaChaBarrierIsEncrypted(t *testing.T) {
+	cfg := seal.DefaultBarrierConfig(1)
+	cfg.StatePersister = func(*seal.SealedRootKey) error { return nil }
+	cfg.Algorithm = seal.AlgChaCha20Poly1305
+	barrier, err := seal.NewBarrier(cfg)
+	if seal.FIPSEnabled() || !seal.AlgChaCha20Poly1305.Valid() {
+		if err == nil {
+			t.Fatal("NewBarrier accepted ChaCha20-Poly1305 in FIPS mode, want a refusal")
+		}
+		return
+	}
+	if err != nil {
+		t.Fatalf("NewBarrier: %v", err)
+	}
+	t.Cleanup(seal.AllowWeakKDFParams())
+	strategy, err := seal.NewSoftwareStrategyFIPS(context.Background(), []byte("chacha-snapshot"), 1000)
+	if err != nil {
+		t.Fatalf("NewSoftwareStrategyFIPS: %v", err)
+	}
+	t.Cleanup(func() { strategy.Close() })
+	if err := barrier.Initialize(context.Background(), strategy, seal.Credentials{}); err != nil {
+		t.Fatalf("barrier.Initialize: %v", err)
+	}
+
+	const (
+		shardID   = 11
+		replicaID = 1
+		index     = 100
+	)
+	tmpDir := t.TempDir()
+	stopC := make(chan struct{})
+	defer close(stopC)
+	canary := bytes.Repeat([]byte("PLAINTEXT-STATE-MACHINE-CANARY!!"), 4)
+	filler := bytes.Repeat([]byte{0xA5}, snapshotEncryptChunkSize*2)
+	ss := &canarySnapshotter{lastApplied: index, canary: canary, filler: filler, midSave: func() {}}
+	p := newSnapshotPool(2, newSnapshotTestLogDB(), barrier, nil, nil, stopC, nil)
+	node := NewNode(nil, nil, nil, config.Config{ShardID: shardID, ReplicaID: replicaID, CompactionOverhead: 50}, ss, tmpDir, nil)
+	if _, err := p.saveSnapshot(snapshotRequest{shardID: shardID, replicaID: replicaID, node: node, save: true}); err != nil {
+		t.Fatalf("saveSnapshot: %v", err)
+	}
+
+	dataPath := filepath.Join(snapshotSaveDir(tmpDir, shardID, replicaID, index), snapshotDataFile)
+	sealed, err := os.ReadFile(dataPath)
+	if err != nil {
+		t.Fatalf("read the snapshot: %v", err)
+	}
+	if bytes.Contains(sealed, canary) {
+		t.Fatalf("%s holds the state machine in the clear under a ChaCha20-Poly1305 barrier", snapshotDataFile)
+	}
+	epoch := barrier.CurrentEpoch()
+	// A sealed frame starts with the epoch and the cipher's identifier.
+	frame := append(binary.BigEndian.AppendUint64(nil, epoch), byte(seal.AlgChaCha20Poly1305))
+	if !bytes.Contains(sealed, frame) {
+		t.Fatalf("%s (%d bytes) holds no frame with the ChaCha20-Poly1305 header % x", snapshotDataFile, len(sealed), frame)
+	}
+
+	plainPath, err := p.decryptSnapshotToScratch(filepath.Dir(dataPath), dataPath, shardID, replicaID, index, epoch, barrier)
+	if err != nil {
+		t.Fatalf("decrypt the snapshot: %v", err)
+	}
+	defer func() { _ = os.Remove(plainPath) }()
+	got, err := os.ReadFile(plainPath)
+	if err != nil {
+		t.Fatalf("read the decrypted snapshot: %v", err)
+	}
+	want := append(append(append([]byte{}, canary...), filler...), canary...)
+	if !bytes.Equal(got, want) {
+		t.Fatalf("the decrypted snapshot is %d bytes and differs from the %d bytes the state machine wrote", len(got), len(want))
 	}
 }
 

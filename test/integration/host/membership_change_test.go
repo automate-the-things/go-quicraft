@@ -19,8 +19,10 @@ package host_test
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"testing"
 
+	quicraft "github.com/jeremyhahn/go-quicraft/pkg"
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
 	"github.com/jeremyhahn/go-quicraft/test/membership"
 )
@@ -140,6 +142,78 @@ func TestHostAPI_MembershipChange_AddAndRemoveNode(t *testing.T) {
 	}
 
 	t.Logf("phase 5 complete: all %d entries verified via SyncRead on 3 remaining nodes", len(allData))
+}
+
+// TestHostAPI_MembershipChange_IsPerShard: two shards share the same three
+// hosts, and a replica added to one is not added to the other. Shard 2's whole
+// membership, its ConfigChangeID included, reads the same on every host before
+// and after shard 1's change.
+func TestHostAPI_MembershipChange_IsPerShard(t *testing.T) {
+	cluster := newTestCluster(t, 3)
+	t.Cleanup(func() { cluster.close() })
+
+	const changed, other uint64 = 1, 2
+	trackers := make(map[uint64][]*smTracker, 2)
+	for _, shardID := range []uint64{changed, other} {
+		trackers[shardID] = cluster.startShard(shardID)
+		cluster.waitForClusterLeader(shardID, leaderElectionTimeout)
+		verifyAllData(t, cluster, trackers[shardID], shardID,
+			proposeNEntries(t, cluster, trackers[shardID], shardID, 1, "before"))
+	}
+	founders := cluster.hosts[:3:3]
+
+	changedBefore := readPerShardMembership(t, founders, changed)
+	otherBefore := readPerShardMembership(t, founders, other)
+	for i := range founders {
+		if len(changedBefore[i].Nodes) != 3 || len(otherBefore[i].Nodes) != 3 {
+			t.Fatalf("node[%d] before the change: shard %d has voters %v and shard %d has %v, want three each",
+				i, changed, changedBefore[i].Nodes, other, otherBefore[i].Nodes)
+		}
+	}
+
+	const newReplicaID uint64 = 4
+	joined := addNodeToCluster(t, cluster, changed, newReplicaID, testShardConfig)
+
+	// An entry committed and applied everywhere on the other shard after the
+	// change: anything the change had put in its log is applied by now too.
+	// The joined host does not run that shard, so only the founders are asked.
+	after := proposeNEntries(t, cluster, trackers[other], other, 1, "after")
+	for i := range founders {
+		waitForNodeData(t, trackers[other][i], other, uint64(i+1), after, membershipTimeout)
+	}
+
+	changedAfter := readPerShardMembership(t, founders, changed)
+	otherAfter := readPerShardMembership(t, founders, other)
+	for i := range founders {
+		if got := changedAfter[i]; got.Nodes[newReplicaID] != joined.addr || len(got.Nodes) != 4 ||
+			got.ConfigChangeID <= changedBefore[i].ConfigChangeID {
+			t.Errorf("node[%d] shard %d after the change = %+v, want replica %d at %s added to %+v",
+				i, changed, *got, newReplicaID, joined.addr, *changedBefore[i])
+		}
+		if !reflect.DeepEqual(otherAfter[i], otherBefore[i]) {
+			t.Errorf("node[%d] shard %d changed with shard %d: membership = %+v, want %+v",
+				i, other, changed, *otherAfter[i], *otherBefore[i])
+		}
+	}
+}
+
+// readPerShardMembership returns shardID's membership from a linearizable read
+// on each host, retrying the reads a leader change refuses.
+func readPerShardMembership(t *testing.T, hosts []*quicraft.Host, shardID uint64) []*quicraft.Membership {
+	t.Helper()
+	out := make([]*quicraft.Membership, len(hosts))
+	for i, h := range hosts {
+		waitForCondition(t, membershipTimeout,
+			fmt.Sprintf("node[%d] serves a linearizable membership read of shard %d", i, shardID),
+			func() bool {
+				ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+				defer cancel()
+				m, err := h.SyncGetShardMembership(ctx, shardID)
+				out[i] = m
+				return err == nil
+			})
+	}
+	return out
 }
 
 // TestHostAPI_MembershipChange_AddRemoveWithSnapshot verifies that a
