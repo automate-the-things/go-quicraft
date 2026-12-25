@@ -1,10 +1,10 @@
-"""Tests for release-on-push.yml and release-publish.sh (owner order 2026-12-25).
+"""Tests for release-on-push.yml and release-publish.sh.
 
 Every tag has a release and the numbers are contiguous: the tag is pushed only
 after the gates passed and a complete draft exists. A local bare repository is
 the remote; a stub gh keeps the releases in a JSON file; a stub docker logs.
 
-  python3 -I software/templates/github-actions/testdata/release-publish-tests.py
+  python3 -I test/buildgates/testdata/release-publish-tests.py
 """
 import json
 import os
@@ -14,9 +14,9 @@ import sys
 import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-TEMPLATES = os.path.dirname(HERE)
-SCRIPT = os.path.join(TEMPLATES, "release-publish.sh")
-WORKFLOW = os.path.join(TEMPLATES, "release-on-push.yml")
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
+SCRIPT = os.path.join(ROOT, "scripts", "release-publish.sh")
+WORKFLOW = os.path.join(ROOT, ".github", "workflows", "release-on-push.yml")
 
 GH = r'''#!/usr/bin/env python3
 import json, os, subprocess, sys
