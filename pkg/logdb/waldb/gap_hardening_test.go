@@ -390,6 +390,68 @@ func TestReencryptPropagatesCompactionFloor(t *testing.T) {
 	}
 }
 
+// TestReencrypt_KeepsAFloorOnlyNode pins that a node known only by its
+// compaction floor is copied: ListNodeInfo does not return it, and a copy
+// without the floor would no longer report that its log was compacted.
+func TestReencrypt_KeepsAFloorOnlyNode(t *testing.T) {
+	srcDir := filepath.Join(t.TempDir(), "src")
+	dstDir := filepath.Join(t.TempDir(), "dst")
+
+	src, err := Open(srcDir, WithNoSync(true))
+	if err != nil {
+		t.Fatalf("Open src: %v", err)
+	}
+	if err := src.RemoveEntriesTo(1, 1, 7); err != nil {
+		t.Fatalf("RemoveEntriesTo of the floor-only node: %v", err)
+	}
+	if err := src.SaveEntries(2, 1, makeEntries(1, 4, 1)); err != nil {
+		t.Fatalf("SaveEntries: %v", err)
+	}
+	if err := src.RemoveEntriesTo(3, 1, 5); err != nil {
+		t.Fatalf("RemoveEntriesTo of the retired node: %v", err)
+	}
+	if err := src.RemoveNodeData(3, 1); err != nil {
+		t.Fatalf("RemoveNodeData: %v", err)
+	}
+	if err := src.Close(); err != nil {
+		t.Fatalf("close src: %v", err)
+	}
+
+	n, err := Reencrypt(srcDir, nil, dstDir, nil, nil)
+	if err != nil {
+		t.Fatalf("Reencrypt: %v", err)
+	}
+	if n != 2 {
+		t.Fatalf("re-encrypted %d nodes, want 2 (the floor-only node counts)", n)
+	}
+
+	for round := 0; round < 2; round++ {
+		dst, err := Open(dstDir, WithNoSync(true))
+		if err != nil {
+			t.Fatalf("round %d: Open dst: %v", round, err)
+		}
+		floor, err := dst.CompactedTo(1, 1)
+		if err != nil {
+			t.Fatalf("round %d: CompactedTo: %v", round, err)
+		}
+		if floor != 7 {
+			t.Fatalf("round %d: the floor-only node's floor = %d in the copy, want 7", round, floor)
+		}
+		if _, _, err := dst.IterateEntries(nil, 0, 1, 1, 3, 8, 0); !errors.Is(err, logdb.ErrCompacted) {
+			t.Fatalf("round %d: IterateEntries below the floor = %v, want ErrCompacted", round, err)
+		}
+		if floor, err := dst.CompactedTo(3, 1); err != nil || floor != 0 {
+			t.Fatalf("round %d: the retired node's floor = %d, %v in the copy, want 0, nil", round, floor, err)
+		}
+		if removed, err := dst.NodeRemoved(3, 1); err != nil || !removed {
+			t.Fatalf("round %d: NodeRemoved(3, 1) = %v, %v in the copy, want true, nil", round, removed, err)
+		}
+		if err := dst.Close(); err != nil {
+			t.Fatalf("round %d: close dst: %v", round, err)
+		}
+	}
+}
+
 // --- Retired snapshot payload types fail loud ---
 
 // TestOpenFailsOnRetiredSnapshotPayloadType verifies that a snapshot record
@@ -867,5 +929,65 @@ func TestCrashBetweenStateAndSnapshotOfOneUpdate(t *testing.T) {
 	first, n, err := db.EntryRange(shardID, replicaID)
 	if err != nil || first != 1 || n != 3 {
 		t.Fatalf("EntryRange = (%d, %d, %v), want (1, 3, nil)", first, n, err)
+	}
+}
+
+// TestRemoveEntriesToZeroOnUnknownNodeWritesNothing checks that a floor of 0
+// for a node the store holds nothing for writes no record and creates no
+// node, as in memdb: the log does not grow, the shard records no floor for
+// the node, and ListNodeInfo lists nothing, before and after a restart. A floor above 0 for the same node does write,
+// so the size comparison can see a record.
+func TestRemoveEntriesToZeroOnUnknownNodeWritesNothing(t *testing.T) {
+	dir := t.TempDir()
+	total := func() int64 {
+		var n int64
+		for _, sz := range segmentSizes(t, dir) {
+			n += sz
+		}
+		return n
+	}
+	db, err := Open(dir, WithNoSync(true))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	before := total()
+	if err := db.RemoveEntriesTo(1, 1, 0); err != nil {
+		t.Fatalf("RemoveEntriesTo(0): %v", err)
+	}
+	if after := total(); after != before {
+		t.Fatalf("log size %d after a floor of 0 on an unknown node, want %d", after, before)
+	}
+	shard := db.getShard(1)
+	shard.mu.Lock()
+	_, floored := shard.compactedTo[nodeKey{ShardID: 1, ReplicaID: 1}]
+	shard.mu.Unlock()
+	if floored {
+		t.Fatal("compactedTo has a key for the node after a floor of 0, want none")
+	}
+	nodes, err := db.ListNodeInfo()
+	if err != nil {
+		t.Fatalf("ListNodeInfo: %v", err)
+	}
+	if len(nodes) != 0 {
+		t.Fatalf("ListNodeInfo = %v after a floor of 0, want none", nodes)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	db, err = Open(dir, WithNoSync(true))
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer db.Close()
+	if nodes, err := db.ListNodeInfo(); err != nil || len(nodes) != 0 {
+		t.Fatalf("ListNodeInfo after restart = %v, %v, want none", nodes, err)
+	}
+	before = total()
+	if err := db.RemoveEntriesTo(1, 1, 5); err != nil {
+		t.Fatalf("RemoveEntriesTo(5): %v", err)
+	}
+	if after := total(); after <= before {
+		t.Fatalf("fixture: log size %d after a floor of 5, want above %d", after, before)
 	}
 }

@@ -69,14 +69,15 @@ func (h *Host) SyncProposeWithSession(ctx context.Context, session *Session, cmd
   cached result and the state machine is not called again. Do not propose a
   different command until the failed one has succeeded: it would reuse the
   series and could get the first command's result without being applied.
-- Every failure delivered after the proposal was handed to Raft, except the two
-  answers of the state machine itself, is wrapped in `*MaybeAppliedError`, so
-  `MaybeApplied(err)` is true: a timeout or cancellation of the caller's wait, a
+- A failure that leaves open whether the entry was or will be applied is wrapped
+  in `*MaybeAppliedError`, so `MaybeApplied(err)` is true: a timeout or cancellation of the caller's wait, a
   leadership change, a stopped or halted shard (`ErrAborted`, `ErrClosed`,
-  `ErrShardFailed`), and a persist, commit or apply failure. `errors.Is`,
+  `ErrShardFailed`), and a persist, commit or apply failure. A wait that ends
+  while the proposal is still queued counts too. `errors.Is`,
   `errors.As`, `Temporary` and `NotLeader` still match the underlying error. A
   refusal before the hand-off (the submit errors above, a full proposal queue)
-  is definite. The same classification applies to `NewSession`,
+  is definite, and so is one by Raft before it appends the entry: no leader is
+  known, or a leadership transfer is in progress. The same classification applies to `NewSession`,
   `RegisterSession` and `CloseSession`, which are proposals. The two exceptions
   are `*SessionExpiredError` and the `*SessionError` of a refused registration:
   they are definite for that entry and say nothing about an earlier attempt.

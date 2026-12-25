@@ -184,28 +184,33 @@ happens when:
   entries, or a node catching up, samples only through the WAL.
 
 Size `MaxWALDiskSize` so that 5% of it covers the volume's growth between
-samples. Alert on both callbacks: `OnLogDBDiskWarning` (85%) is sampled only
-every 100 WAL writes, so `OnLogDBDiskFull` can fire first, and a sample that is
-already at 95% sends no warning at all.
+samples, and alert on both events: `OnLogDBDiskWarning` (85%) and
+`OnLogDBDiskFull`. Two cases raise only the full event, never the warning
+before it, so a handler of the warning alone misses them: the proposal gate at
+90%, which samples ten times as often as the WAL and can see usage pass 90%
+before a WAL sample has seen it pass 85%, and usage that jumps past 95% between
+two samples.
 
 ## Limit the memory the log uses
 
 Every live log entry is also held in memory, so the log's memory grows until a
-snapshot lets it be compacted. No setting caps that memory in bytes yet.
+snapshot lets it be compacted.
 
-The two byte limits below count only entries that are not applied yet. An
-applied entry leaves the count, but the log store keeps it in memory until
-compaction. Messages waiting to be sent to peers are not counted either. So the
-limits slow down writers when applying falls behind; they do not cap the memory
-of the host. Leave room for the retained log and for those messages.
+With a store that implements `logdb.LogMemoryReporter`, as the built-in stores
+do, the two byte limits below count the entries that are not applied yet and
+the log the store holds, applied entries included. With any other store, and in
+v1.0.0-rc.2, they count only the entries that are not applied yet: an applied
+entry leaves the count, but the store keeps it in memory until compaction. The
+limits refuse new proposals; they are not a hard cap on the memory of the host.
+Messages waiting to be sent to peers are not counted, so leave room for them.
 `HostConfig.MaxSendQueueSize` (off by default, not in v1.0.0-rc.2) limits the
 messages queued for each peer.
 
 | Setting | Default | Effect |
 |---|---|---|
-| `Config.MaxInMemLogSize` | 0, off | bytes of unapplied entries one shard may hold; above it proposals fail with `quicraft.ErrBusy` |
+| `Config.MaxInMemLogSize` | 0, off | bytes of log one shard may hold, counted as described above; above it proposals fail with `quicraft.ErrBusy` |
 | `HostConfig.MaxTotalInMemLogSize` | 0, off | the same limit over all shards of the host; above it proposals fail with `quicraft.ErrSystemBusy`. When the stored log of all shards reaches half of it, the shard holding the most is asked for a snapshot (not in v1.0.0-rc.2) |
-| `Config.SnapshotLogBytes` (not in v1.0.0-rc.2) | half of a set `MaxInMemLogSize`, otherwise off | bytes the log store holds for one shard, applied entries included, at which the shard asks for a snapshot. Must be below a set `MaxInMemLogSize`, or `config.NoLimit` to turn this trigger off |
+| `Config.SnapshotLogBytes` (not in v1.0.0-rc.2) | half of a set `MaxInMemLogSize` and at least 1, otherwise off | bytes the log store holds for one shard, applied entries included, at which the shard asks for a snapshot. Must be below a set `MaxInMemLogSize`, or `config.NoLimit` to turn this trigger off; a one-byte `MaxInMemLogSize` allows a trigger of 1 |
 | `Config.SnapshotEntries` | 100,000 | applied entries between automatic snapshots |
 
 `config.NoLimit` states explicitly that a limit is off. A set limit has no
@@ -323,8 +328,12 @@ Two consequences to plan for:
   of the snapshot its log was compacted to, repairing again does not help.
   `StartShard` then fails with a `*quicraft.HostInitError` that wraps
   `logdb.ErrLogGapDetected`, and applies nothing. Restore that replica from a
-  backup or an exported snapshot ([snapshots](../snapshots/user.md)), or replace
-  it with a new replica.
+  backup, or from an exported snapshot ([snapshots](../snapshots/user.md)) whose
+  index is at or above the index the log is compacted to; otherwise replace it
+  with a new replica. An exported snapshot below that index is imported without
+  an error, but the next start is refused again. The import refuses to overwrite
+  a snapshot directory it did not create, so remove the directory a lost
+  snapshot record named before importing a snapshot at the same index.
 
 ## Test against I/O failures
 
@@ -349,8 +358,12 @@ the syncs run.
 open. Stop it. Do not delete `LOCK`: the lock is held by the process, not by the
 file, and is released when the process ends.
 
-**`ErrDBPoisoned`**: an `fdatasync` failed, or a failed write could not be
-rolled back, so no later write can be proven durable. Every write is refused
+**`ErrDBPoisoned`**: an `fdatasync` failed, a failed write could not be
+rolled back, or the flush of a shard directory after segments were deleted
+failed (a compaction, the reclaim after `RemoveNodeData`, or the purge of
+removed replicas at open, which then fails the open), so no later write can
+be proven durable. `RemoveNodeData` itself still returns nil in that case: the
+node is removed, and the next write reports the error. Every write is refused
 and the process must restart; there is no in-process reset. Do not treat it as
 transient: after a failed `fdatasync` the kernel may have dropped the data
 while marking it clean. Check the disk.

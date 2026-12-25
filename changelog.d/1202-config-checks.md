@@ -16,9 +16,6 @@
 - A dialer that refuses the peer proof while the acceptor's verification hook
   is still running is reported on the acceptor as refused by the peer, not as
   timed out (#1202).
-- The transport reads a pooled connection and its identity in one locked read
-  when it reuses or retries a stream, so a connection replaced in between is
-  not judged by the other's identity (#1202).
 
 ### Documentation
 
@@ -27,7 +24,8 @@
   the defaults); a larger snapshot is refused on every attempt (#1202).
 - `SnapshotsDisabled` turns off only the entry-count trigger: `SnapshotLogBytes`
   and `MaxTotalInMemLogSize` still trigger snapshots. Manual-only snapshots need
-  `SnapshotsDisabled` plus `SnapshotLogBytes = NoLimit` (#1202).
+  `SnapshotsDisabled` plus `SnapshotLogBytes = NoLimit`, with
+  `MaxTotalInMemLogSize` left off (#1202).
 - `OnConnectionFailed` fires for every dial that fails after the address was
   resolved, except for a target without a host such as `":5000"`, which is
   refused after it resolves without the event (#1202).

@@ -273,17 +273,15 @@ default; `REMOTE_USER` and `REMOTE_WORKDIR` are optional) and runs
 
 ```
 make remote-ci-integration REMOTE_HOST=build-host.example
-make remote-test-raft REMOTE_HOST=build-host.example
-make remote-test-transport REMOTE_HOST=build-host.example REMOTE_WORKDIR='~/ci/qr-myfeature'
+make remote-build REMOTE_HOST=build-host.example REMOTE_USER=ci
+make remote-test-raft REMOTE_HOST=build-host.example REMOTE_WORKDIR='~/ci/qr-myfeature'
 make remote-tools REMOTE_HOST=build-host.example   # one-time scanner install
 ```
 
-`.git` and `build/` are not copied. A target that reads git fails there
-(`remote-ci`, `remote-ci-full`, `remote-lint-gates`, `remote-test-upgrade`), and
-so does one that needs the devcontainer files under `build/docker/` (every image
-target such as `remote-integration-test`, and `remote-test`, whose
-`test/buildgates` tests read them). Use `remote-ci-integration` for the
-integration suites.
+`.git` is not copied, so a target that reads git does not work there: `ci`,
+`ci-full`, `test`, `coverage` and the container `integration-test` targets are
+among those that fail. The list of common testing targets that fail is in
+[infrastructure.md](infrastructure.md#running-heavyweight-suites-off-box).
 
 Develop with targeted local runs; do final verification through the Makefile
 targets on the remote host. Why is in
@@ -332,7 +330,7 @@ meet the per-package coverage floor. `GO_TEST_PKGS=./pkg/seal` narrows `test`,
 | `ci-nextwire` | `quicraft_nextwire` | the `TestNextWire_` cases of `./pkg/`: replicas on two wire versions in one cluster |
 | `ci-netfault` | `integration quicraft_netfault` | `./test/integration/e2e/...`, `./test/integration/host/...` and `./pkg/internal/transport/...`; then the `TestFaults_` evidence checks that start no cluster |
 | `ci-fault-linearizability` | `integration quicraft_netfault` | every `TestFaults_` case: loss, delay, duplication, reordering and partitions under a linearizability check. `QUICRAFT_FAULT_SEED=<logged seed>` replays one |
-| `fuzz-proto`, `fuzz-transport`, `fuzz-waldb`, `fuzz-seal`, `fuzz-session`, `fuzz-raft`, `fuzz-batch`, `fuzz-shamir`, `fuzz-engine`, `fuzz-revocation`, `fuzz-kv`, `fuzz-rsm` | `quicraft_fuzz` | every target in the package, one at a time, for `FUZZ_TIME` (60s) each |
+| `fuzz-host`, `fuzz-proto`, `fuzz-transport`, `fuzz-waldb`, `fuzz-seal`, `fuzz-session`, `fuzz-raft`, `fuzz-batch`, `fuzz-shamir`, `fuzz-engine`, `fuzz-revocation`, `fuzz-kv`, `fuzz-rsm` | `quicraft_fuzz` | every target in the package, one at a time, for `FUZZ_TIME` (60s) each |
 | `fuzz-all` | `quicraft_fuzz` | all of the above |
 | `ci-fuzz-seeds` | `quicraft_fuzz` | `-run=Fuzz` over `./...`: seeds and committed corpus only |
 | `ci-fuzz-mutation` | `quicraft_fuzz` | a fixed execution count per target, over the packages in `FUZZ_MUT_PKGS` |
@@ -370,7 +368,7 @@ meet the per-package coverage floor. `GO_TEST_PKGS=./pkg/seal` narrows `test`,
 |---|---|
 | `docker-build` | builds the `toolchain` and `integration` stages of `build/docker/devcontainer/Dockerfile`, with every pin from `scripts/tool-pins.sh` |
 | `docker-run CMD=…` | `CMD` (default `make build`) in the toolchain image as the invoking user, checkout bind-mounted (compose service `toolchain`) |
-| `toolchain-image` | prints the toolchain image tag, hashed from the Dockerfile, the pin file, `go.mod` and `go.sum` |
+| `toolchain-image` | prints the toolchain image tag, hashed from the Dockerfile, the pin file, `go.mod`, `go.sum`, `tools/gotestsum/go.mod` and `tools/gotestsum/go.sum` |
 | `it-image` | prints the integration image tag |
 | `integration-test` | the integration suites in the integration image (compose service `integration`: read-only, no network, no capabilities) |
 | `docker-make` | `make $(DOCKER_MAKE_TARGET)` (default `ci`) in the toolchain image against a copy of the checkout; nothing is bind-mounted, so it honours `DOCKER_HOST`. `DOCKER_MAKE_NETWORK=none` runs it offline |

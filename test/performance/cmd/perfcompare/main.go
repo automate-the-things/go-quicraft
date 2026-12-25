@@ -321,9 +321,10 @@ func runSystem(ctx context.Context, system string, cfg runConfig) (*perfresult.B
 	if err != nil {
 		return nil, err
 	}
-	// A suite with an empty or missing scenario is refused here, before it
+	// A suite with an empty or missing scenario, or one that names another
+	// system (and would be saved over that system's file), is refused here, before it
 	// is saved, so a partial run never becomes the data of record.
-	if err := perfresult.CheckComplete(suite); err != nil {
+	if err := perfresult.CheckCompleteFor(system, suite); err != nil {
 		return nil, err
 	}
 	return suite, nil

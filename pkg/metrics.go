@@ -107,8 +107,8 @@ type TransportMetrics interface {
 	// ended early, and also a complete transfer whose snapshot handler
 	// returned an error (counted as "io_error"): a refused chunk set, a
 	// refusal (paused or stopped shard, sender not a member, identity
-	// mismatch, superseded install), or a recovery that could not be queued
-	// after the snapshot was recorded. A duplicate or declined snapshot is
+	// mismatch, superseded install), a failure to store the snapshot, or a
+	// recovery that could not be queued after the snapshot was recorded. A duplicate or declined snapshot is
 	// not counted, and a read cut short by a stop counts as "shutdown". reason comes from a closed set
 	// defined by the transport: "shutdown", "concurrency_limit",
 	// "memory_budget", "liveness", "malformed", "io_error", "policy",
@@ -125,8 +125,8 @@ type TransportMetrics interface {
 	// "write_failed", "marshal_failed", "protocol_violation", "unsendable",
 	// "peer_rejected", "identity_mismatch". Implementations must treat it as a metric label and
 	// must not derive new label values from it. shardID and to are both 0
-	// for "protocol_violation", where the frame is discarded before its
-	// messages are parsed.
+	// for "protocol_violation", which refuses a whole frame, or a peer that
+	// fails peer verification, rather than one message.
 	IncMessagesDropped(shardID, to uint64, reason string)
 }
 
@@ -147,11 +147,12 @@ type SecurityMetrics interface {
 	//   - "unknown_member" is the benign config-change window (a voter added
 	//     by a change this replica has not applied yet). It rises and falls on
 	//     its own.
-	//   - "identity_mismatch" is the strongest signal here. Committed
-	//     membership records a node identity for the claimed replica and the
-	//     connection presented a different one, so the sender does not hold
-	//     that replica's private key. It is a forged From or a stale identity
-	//     after a key rotation; it is never routine.
+	//   - "identity_mismatch" is the strongest signal here. The connection's
+	//     node identity is not the one that the committed membership, a
+	//     pending config change or Config.MemberIdentities records for the
+	//     claimed replica, or the committed membership binds it to another
+	//     replica. It is a forged From, a stale identity after a key rotation,
+	//     or a wrong Config.MemberIdentities entry; it is never routine.
 	//   - "missing_identity" means the shard records no identity for a
 	//     replica the configuration names. Admission requires one on every
 	//     host with a transport, so this is a configuration written by a
@@ -203,7 +204,8 @@ type MetricsCollector interface {
 // once. Use one collector per host when the gauge matters.
 type LogMemoryMetrics interface {
 	// SetLogMemorySource sets the function the collector calls to read the
-	// total bytes of log entries the log store holds in memory.
+	// total bytes of log entries the log store holds in memory. A nil total
+	// clears it: the host that owns the gauge passes nil when it closes.
 	SetLogMemorySource(total func() uint64)
 }
 

@@ -724,6 +724,14 @@ func (n *Node) IsFailed() bool {
 	return n.failed.Load()
 }
 
+// IsSealHeld reports whether the commit worker holds this shard on a log
+// write the sealed barrier refused. A held shard is frozen until the write is
+// retried after the unseal: it steps, ticks and campaigns nothing, so it leads
+// nothing and follows no leader while held.
+func (n *Node) IsSealHeld() bool {
+	return n.sealHeld.Load()
+}
+
 // failShard is the one latch-and-report path for a shard failure, in this
 // order:
 //
@@ -775,7 +783,7 @@ func failShard(node *Node, cb Callback, err error, failBatch func()) bool {
 					slog.Error("shard failure report panicked while a failed batch was panicking",
 						"shard", shardID,
 						"replica", replicaID,
-						"panic", p,
+						"panic", fmt.Sprint(p),
 					)
 				})
 				return
@@ -841,11 +849,12 @@ func (n *Node) markFailed() bool {
 	n.proposalQ.Close()
 	// Nothing drains a failed node's inbox or read queue again, so release
 	// what they hold, and close the inbox so a peer's later messages are
-	// refused (Deliver reports false) rather than queued for nobody. A read
-	// key released here is still answered: the host fails every request
-	// pending on the shard when failShard reports.
-	n.inboxQ.Swap(nil)
-	n.inboxQ.Close()
+	// refused (Deliver reports false) rather than queued for nobody. The
+	// inbox is closed and emptied under one lock: a message accepted between
+	// a separate drain and close would stay held until the shard is
+	// unloaded. A read key released here is still answered: the host fails
+	// every request pending on the shard when failShard reports.
+	n.inboxQ.CloseAndDrop()
 	n.readIndexQ.Swap(nil)
 	n.abandonInstallVerdicts()
 	return true

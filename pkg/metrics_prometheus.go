@@ -283,7 +283,7 @@ func NewPrometheusMetricsCollectorWithConfig(cfg config.MetricsConfig) *Promethe
 			"Total number of dropped proposals."),
 
 		electionsVec: newShardCounterVec("raft", "elections_total",
-			"Total number of elections triggered."),
+			"Total number of rounds of vote requests this replica sent: a pre-vote round and a vote round each count one, and a single-voter shard sends none."),
 
 		commitBatchSize: prometheus.NewHistogram(prometheus.HistogramOpts{
 			Namespace: "quicraft",

@@ -550,7 +550,9 @@ and neither does a barrier with an injected `InvocationCounter` or with counting
 disabled, so a long-running process must purge on its own schedule.
 
 The host also purges, at two moments, and never an epoch that retained log
-records or snapshots still need:
+records or the latest recorded snapshot of a replica still need. The older
+snapshots of a replica that is not running are not counted, so a purge can leave
+them undecryptable:
 
 - **After a snapshot is saved**, whatever `HostConfig.MaxRetainedEpochs` says:
   every epoch older than the oldest one retained data still needs. This covers
@@ -702,9 +704,18 @@ Wire one.
 
 **`ErrInvalidSealedEpoch` from `Rotate`**: the epoch is already the largest
 value it can hold, so there is no next one. Nothing was derived or persisted,
-and the current key keeps decrypting. It encrypts only while its invocation
-budget lasts, and after a restart that budget counts as spent, so writes are
-refused. Initialize a new barrier and re-encrypt the data under it.
+and the current key keeps decrypting. `Rotate` reports this before
+`ErrKnownEpochsExhausted`, because a purge cannot help here. The key encrypts
+only while its invocation budget lasts. With the default invocation counter,
+that budget counts as spent after a restart, so writes are refused. With
+counting disabled (`InvocationLimit` of -1), nothing is enforced and writes
+continue. With your own `InvocationCounter`, the barrier trusts that counter's
+state, so writes continue until that counter reaches its limit. In every case,
+initialize a new barrier and re-encrypt the data under it. The new barrier
+starts at epoch 1, below the `MinEpoch` of the old one, so it needs its own
+protected epoch record for `MinEpoch` (see [Set `MinEpoch`](#set-minepoch)).
+Switch to that record at the same time as the migrated data and the new sealed
+blob.
 
 **`ErrBarrierSuperseded`**: another process loaded the same sealed blob. This
 barrier has stopped encrypting, permanently, and sealing and unsealing again

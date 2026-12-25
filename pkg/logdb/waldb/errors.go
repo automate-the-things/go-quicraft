@@ -177,6 +177,21 @@ var (
 	// parse failure is corruption or a format skew.
 	ErrTruncatedBootstrapRecord = errors.New("waldb: bootstrap record malformed")
 
+	// ErrTruncatedRelocateRecord is returned when WAL replay cannot parse a
+	// relocation record: a short header, a length past the record end, or
+	// trailing bytes. Fatal: the record already passed its chunk CRC, so a
+	// parse failure is corruption or a format skew, and skipping it would
+	// start the replica from the directory it was moved away from.
+	ErrTruncatedRelocateRecord = errors.New("waldb: relocation record malformed")
+
+	// ErrRelocateRecordUnresolved is returned by Open when a relocation
+	// record of a replica that is not retired finds, at the end of replay,
+	// neither the bootstrap record nor the snapshot record it changed, and no
+	// later records replace them. The recorded directory is then unknown, so
+	// the log is not opened.
+	ErrRelocateRecordUnresolved = errors.New(
+		"waldb: relocation record names a bootstrap or snapshot record the log no longer holds")
+
 	// ErrTruncatedCompactionRecord is returned when WAL replay finds a
 	// compaction marker whose length does not match the fixed on-disk layout.
 	// Fatal: a lost marker resets compactedTo to 0, so reads below the true

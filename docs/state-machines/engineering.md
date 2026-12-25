@@ -565,8 +565,10 @@ engine's apply worker with a pre-sized results slice.
    A hole means committed entries were dropped or `lastApplied` was never
    seeded. The engine's apply worker makes the same check against its own
    counter as an equality; the adapter's is an upper bound because an
-   already-applied entry reaching it is the on-disk replay case: it is passed
-   to `Update` again, which must be idempotent, and `lastApplied` does not move.
+   already-applied entry can reach it, the on-disk replay case. Such an entry is
+   a no-op only for the applied index, which never moves back: the adapter does
+   not filter it, so `Update` is called again for an entry at or below
+   `lastApplied` and must be idempotent.
 3. **Policy.** Adopt the shard's replicated session policy, or return
    `ErrSessionPolicyMismatch` when it differs from this node's configuration;
    the shard fails.
@@ -834,7 +836,7 @@ change how a state machine is driven:
 | `MaxEntrySize` | 8 MiB | cap on one proposal payload, checked when it is proposed. Apply bounds decompression by `proto.MaxEntrySize` on every replica, not by this field; `Validate` rejects values above `proto.MaxEntrySize` (8 MiB) |
 | `MaxProposalPayloadSize` | `proto.MaxEntrySize` | user-facing propose limit; the effective limit is `min(MaxProposalPayloadSize, MaxEntrySize)` |
 | `MaxApplyEntrySize` | `config.MaxReplicationPayloadBytes` (16,711,672) | bounds one outbound replication message. Despite the name it does not bound an `Update` call; `Validate` refuses larger values. |
-| `SnapshotEntries` | 100000 | applied entries between automatic snapshots. Zero selects the default; `config.SnapshotsDisabled` turns this trigger off. When the byte triggers (`SnapshotLogBytes`, `HostConfig.MaxTotalInMemLogSize`) are off as well, no automatic snapshot runs, which also stops snapshot-directory GC, epoch purging and at-rest re-encryption. |
+| `SnapshotEntries` | 100000 | applied entries between automatic snapshots. Zero selects the default; `config.SnapshotsDisabled` turns this trigger off. When the byte triggers (`SnapshotLogBytes`, `HostConfig.MaxTotalInMemLogSize`) are off as well, the replica saves no snapshot on its own, and the clean-up that follows such a save does not run either: snapshot-directory GC, epoch purging and at-rest re-encryption. A requested snapshot, one received from the leader and a rotation the host performs still clean up. |
 | `CompactionOverhead` | 5000 | entries kept after compaction; `SnapshotEntries` must exceed it. With `MaxInMemLogSize` set, fewer are kept when they would hold more than a quarter of it. |
 | `MaxSnapshotSize` | 4 GiB | maximum snapshot file size |
 

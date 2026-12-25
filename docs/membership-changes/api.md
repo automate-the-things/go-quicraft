@@ -92,7 +92,8 @@ tracks, observers and witnesses included, and `ReplicaProgress.Role` is one of
 `ReplicaRoleVoter`, `ReplicaRoleObserver` or `ReplicaRoleWitness`. An embedder
 replacing a replica by learner-then-promote waits for the observer's `Match` to
 reach the leader's index before the promoting `AddNode`. `Replicas` is empty on
-a follower and for the first call on a shard; the full type is in
+a follower, on a paused replica, on one held on a log write the sealed barrier
+refused, and for the first call on a shard; the full type is in
 [`../multi-group-host/api.md`](../multi-group-host/api.md#replicaprogress).
 `Host.DiagRemotes` renders the same state as text with a `role=` field.
 
@@ -201,8 +202,8 @@ returns once the request is queued, before leadership has moved: poll
 `Host.LeaderID` until it names the target. Naming the current leader is a no-op
 that succeeds. A target that is 0, removed, an observer or a witness is refused
 with `*InvalidMemberError`, and one the shard does not know with
-`*ReplicaNotFoundError`. It also returns `*NotLeaderError`, `ErrShardPaused`,
-`ErrShardNotReady`, `ErrSystemBusy`, `ErrShardNotFound`, `ErrClosed`, and
+`*ReplicaNotFoundError`. It also returns `*NotLeaderError`, `ErrShardFailed`
+(whatever the target), `ErrShardPaused`, `ErrShardNotReady`, `ErrSystemBusy`, `ErrShardNotFound`, `ErrClosed`, and
 `ErrCanceled` or `ErrTimeout` when `ctx` has ended.
 
 ### Errors

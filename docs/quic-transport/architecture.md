@@ -26,9 +26,11 @@ QUIC 1.0 (RFC 9000) gives:
 - **Built-in TLS 1.3.** 0-RTT is available and off by default, because 0-RTT
   data is replayable.
 - **Stream 0 reserved for heartbeats**, pre-opened per connection and reused
-  across ticks. Heartbeats also ride a separate priority channel drained ahead
-  of data, so a large replication batch cannot delay one past the election
-  timeout.
+  across ticks. Heartbeats also ride a separate priority channel that the
+  peer's one send worker drains ahead of data and again after every data frame
+  of a batch, so a heartbeat waits for at most the data frame being written,
+  never for the rest of the batch. That frame has to be written within the 2 s
+  send deadline (see the link-speed limit in the user guide).
 - A fixed pool of `StreamPoolSize` (16) stream indices per connection, index 0
   for heartbeats and the rest for data keyed by shard, to cut mutex contention.
   `MaxStreamPoolSize` (256) is only the ceiling `Validate` checks it against;

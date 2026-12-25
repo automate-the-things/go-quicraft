@@ -29,8 +29,9 @@
 #     asks for a fixed time. A failing input is printed in the log and
 #     uploaded; committed under the same path it replays as a unit test.
 #     Ten targets at 360s: 60 minutes.
-#   - clusterproof: `make test-clusterproof`, three replica processes with a
-#     random one SIGKILLed and restarted per cycle under concurrent writes,
+#   - clusterproof: `make test-clusterproof`, three replica processes with
+#     one random replica SIGKILLed and restarted per cycle, and all three at
+#     once in every fourth cycle, under concurrent writes and reads,
 #     for 50 cycles on a seed derived from the run, so each night runs a kill
 #     schedule no earlier night did. A failure names its seed and the
 #     CLUSTERPROOF_TIMEOUT and CLUSTERPROOF_ARGS that rerun it; the harness
@@ -60,8 +61,11 @@ env:
   # Must match ci.yml's pin.
   GO_VERSION: "1.27.5"
   GOWORK: "off"
-  # go test's -timeout for clusterproof's 50 cycles: one measured run of
-  # them took about 5.5 minutes, so about 4.5 times that, never under 1200s.
+  # go test's -timeout for clusterproof's 50 cycles. With every fourth cycle
+  # killing all three replicas, a measured 8-cycle run took 60s in the
+  # harness test and 91s for the package (about 7.5s a cycle with warm-up),
+  # so 50 cycles take about 7 minutes: 1500s is over 3 times that, never
+  # under 1200s.
   # At workflow level so that the clusterproof job runs with it and both its
   # replay commands (the job's error annotation, failure-seeds' comment)
   # name it: a replay with the Makefile's 600s default could time out before
@@ -97,19 +101,44 @@ jobs:
       # checks, so a red night is never only a new seed's fault.
       # A failed fixed seed is a subtest <test>/seed=<n>, named in its
       # "--- FAIL:" line; each goes to the job's seeds output, so the failure
-      # issue names it with the command that reruns that subtest.
+      # issue names it with the command that reruns that subtest. A run that
+      # times out prints no "---" line for a subtest of a test still running
+      # (go test prints a subtest's result when its parent ends): the seeds
+      # still running are the subtests in the "running tests:" list of the
+      # timeout's panic, and each is reported as well. The tests run
+      # verbosely, so the output of a test that never ends is still printed;
+      # the job log leaves out the RUN, PAUSE, CONT, PASS and SKIP lines, and
+      # the file keeps them.
       - name: Simulated cluster, the pull-request seeds
         id: fixed
         run: |
           set -uo pipefail
           log="$RUNNER_TEMP/cluster-sim-fixed.log"
+          # The runner starts the script with bash -e: the status of go test,
+          # not of the display, is kept in rc instead of ending the script.
           rc=0
-          go test -count=1 -timeout=900s -run '^TestClusterSim_' ./pkg/internal/raft/ 2>&1 | tee "$log" || rc=$?
+          go test -v -count=1 -timeout=900s -run '^TestClusterSim_' ./pkg/internal/raft/ 2>&1 | tee "$log" | while IFS= read -r line; do
+            [[ $line =~ ^[[:space:]]*(===\ (RUN|PAUSE|CONT)|---\ (PASS|SKIP):) ]] || printf '%s\n' "$line"
+          done || rc=${PIPESTATUS[0]}
           failed=""
+          declare -A named=()
+          report() {
+            if [ -z "${named[$1/seed=$2]:-}" ]; then
+              named[$1/seed=$2]=1
+              echo "::error::simulated cluster $3 at fixed seed $2: rerun with go test -count=1 ./pkg/internal/raft/ -run '^$1\$/^seed=$2\$'"
+              failed="$failed $1/seed=$2"
+            fi
+          }
+          running=0
           while IFS= read -r line; do
             if [[ $line =~ ^[[:space:]]*---\ FAIL:\ (TestClusterSim_[A-Za-z0-9_]+)/seed=([0-9]+)[[:space:]] ]]; then
-              echo "::error::simulated cluster failed at fixed seed ${BASH_REMATCH[2]}: rerun with go test -count=1 ./pkg/internal/raft/ -run '^${BASH_REMATCH[1]}\$/^seed=${BASH_REMATCH[2]}\$'"
-              failed="$failed ${BASH_REMATCH[1]}/seed=${BASH_REMATCH[2]}"
+              report "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" failed
+            elif [[ $line =~ ^[[:space:]]*running\ tests:$ ]]; then
+              running=1
+            elif [ "$running" -eq 1 ] && [[ $line =~ ^[[:space:]]+(TestClusterSim_[A-Za-z0-9_]+)/seed=([0-9]+)\ \( ]]; then
+              report "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "timed out"
+            elif ! [[ $line =~ ^[[:space:]]+Test ]]; then
+              running=0
             fi
           done < "$log"
           if [ -n "$failed" ]; then

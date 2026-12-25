@@ -110,7 +110,9 @@ StartShard(members, join, create, cfg)
   |     or a close still finishing (ErrShardNotReady), an import in progress (ErrImportInProgress), a
   |     retired replica ID (*ReplicaRetiredError), a cfg.DataDir other than
   |     the one the replica's bootstrap record, pending RemoveData intent or
-  |     snapshot record names (matches ErrInvalidOperation)
+  |     snapshot record names (matches ErrInvalidOperation), a recorded
+  |     snapshot outside the tree cfg.DataDir or NodeHostDir selects
+  |     (*SnapshotOutsideDataDirError)
   |  6. recoverLogReader (see Crash recovery)
   |  7. Membership:
   |     - recovered from a snapshot: used as is
@@ -484,8 +486,10 @@ Procedure:
       **A shard held on a sealed write gives no boundary.** A held shard is
       frozen: it is not ticked and publishes nothing, so its `Committed`,
       `Processed` and `LastApplied` can agree and stand still while entries
-      wait behind the refused write. No exported call reports one shard as
-      held, so the check rests on the barrier alone. A read taken while
+      wait behind the refused write. `ShardInfo` shows a held shard only as
+      one without a leader (`LeaderID` 0), which an election shows too, and
+      during a retry of the write it shows the replica's own view. So the
+      check rests on the barrier alone. A read taken while
       the barrier reads sealed is not used, and it starts the window again.
       Once the barrier is unsealed, a held shard stays frozen until its
       commit worker retries the refused write. It retries at once when the
@@ -656,11 +660,13 @@ Procedure:
    missing the importing replica, an empty address, an identity that is not this
    host's) is refused with `ErrImportMembershipInvalid`. An artifact whose index
    does not advance the replica's recorded snapshot is refused with
-   `*ImportSnapshotOutOfDateError`. A replica whose `RemoveData` failed before it
-   retired the replica ID is refused with an error matching
-   `ErrInvalidOperation`; retry `RemoveData` to finish it first. Once the ID is
-   retired the import returns `ErrShardNotFound`: finish the removal if it had
-   failed, then use a new replica ID.
+   `*ImportSnapshotOutOfDateError`. A replica with no bootstrap record (one joined
+   before joins were recorded) and a pending `RemoveData` (one that failed
+   part-way) is refused with an error matching `ErrInvalidOperation`; retry
+   `RemoveData` to finish it first. With a bootstrap record the import goes into
+   the tree that record names, which a later `RemoveData` also removes.
+   Once `RemoveData` has retired the ID the import returns `ErrShardNotFound`:
+   finish the removal if it had failed, then use a new replica ID.
 
    Go on only after `ImportSnapshot` has returned nil, or after the completed
    import described below: a replica started without the import elects itself
@@ -788,8 +794,8 @@ resolver returns for shard 7, as 2.3 says.
 
 To verify, `ShardInfo.Replicas` on the leader reports each remote member's `Role`
 (`voter`, `observer`, `witness`), `Match`, `Next`, `State` (`probe`, `replicate`, `snapshot`), `Paused`, `Active` and
-`Inflights`. The slice is empty on a follower and on the first call for a shard,
-so an empty `Replicas` means "ask the leader, and ask again". Compare
+`Inflights`. The slice is empty on a follower, on a replica that is paused or held on a
+sealed log write, and on the first call for a shard, so an empty `Replicas` means "ask the leader, and ask again". Compare
 `Host.StateMachineHash` across replicas only at the same `appliedIndex`.
 
 ## Graceful shutdown
@@ -811,7 +817,9 @@ Host.Close()
   |  3. Stop key rotation: close(keyRotStopC), <-keyRotDone
   |  4. Stop the pending-request sweeper: close(sweepStopC), <-sweepDone
   |  5. Close the leader-exec router: local callers get ErrStopped, handlers
-  |     serving remote callers see their context end, and Close waits for them
+  |     serving remote callers see their context end, and Close waits for them;
+  |     a remote caller whose handler ended so is answered as deposed and
+  |     retries on the next leader
   |  6. engine.Stop() (ordered, below), then wait for wire-version switches
   |     in progress
   |  7. transportSender.Wait(): join snapshot sends the step workers started

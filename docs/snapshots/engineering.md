@@ -53,9 +53,15 @@ func engine.NewSnapshotAAD(shardID, replicaID, index uint64, barrier contextAADB
 ```
 
 `SnapshotOption`'s zero value uses the shard's defaults. `ExportPath` must be
-absolute and is created if absent. `Exported` is derived from `ExportPath`
-(`IsExport`) and callers should not set it. An exported snapshot is also written
-to the standard snapshot directory, so log compaction still happens.
+absolute and is created if absent. `ExportPath` alone makes the request an export
+(`IsExport`), so callers need not set `Exported`. `Validate` refuses `Exported`
+without `ExportPath`: an export must name its destination. An exported snapshot
+is also written to the standard snapshot directory, so log compaction still
+happens.
+A request on a replica that has applied nothing writes no snapshot: without
+`ExportPath` it completes at index 0 with no error, and with `ExportPath` it
+fails with a `*SnapshotFailedError` whose cause is
+`ErrSnapshotIndexNotAdvanced`, because the export it asked for cannot be made.
 `CompactionOverhead` takes effect only with `OverrideCompactionOverhead`.
 
 ## 2. Invariants
@@ -375,8 +381,9 @@ Watch three things:
 
 - **Time since the newest snapshot, per shard.** A shard that has stopped
   snapshotting will not compact its log, and its old DEKs can never be purged.
-  Track it from the `OnSnapshotCreated` event. `IncSnapshot` also counts a save
-  that had nothing new to capture and wrote no snapshot.
+  Track it from the `OnSnapshotCreated` event. `IncSnapshot` counts the same
+  saves: one that had nothing new to capture wrote no snapshot and is not
+  counted.
 - **Rejected transfers** by reason.
 - **Any `ErrSnapshotCorrupt`**, which means a damaged or truncated artifact, not
   a transient error.

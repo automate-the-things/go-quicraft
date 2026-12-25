@@ -34,6 +34,7 @@ type LogDB interface {
     ListNodeInfo() ([]NodeInfo, error)
     SaveBootstrap(shardID, replicaID uint64, bootstrap Bootstrap) error
     GetBootstrap(shardID, replicaID uint64) (Bootstrap, bool, error)
+    RelocateNode(shardID, replicaID uint64, dataDir, snapshotPath string) error
     Close() error
 }
 
@@ -45,8 +46,7 @@ type LogHoldStore interface {
 ```
 
 `LogHoldStore` is optional, like `LogMemoryReporter`: it is not part of
-`LogDB`, so a `LogDB` written against v1.0.0-rc.1 still compiles. waldb and
-memdb implement it. A `LogDB` that does not can hold no hold, and the host
+`LogDB`, so a `LogDB` compiles without it. waldb and memdb implement it. A `LogDB` that does not can hold no hold, and the host
 reads it as holding none.
 
 `LogHold{Index, Term, Cause uint64}` is a replica's log hold: it must not vote
@@ -57,6 +57,11 @@ refuses a hold with a zero `Index` or an unknown `Cause` with
 `ErrInvalidLogHold` (`ValidLogHold` reports the same rule). `ClearLogHold`
 durably ends the hold and does nothing for a replica that has none.
 `RemoveNodeData` drops the hold. Nothing in this release sets one.
+
+`RelocateNode` replaces the `DataDir` of a stopped node's bootstrap record and
+the `Filepath` of its snapshot record together, so that a crash leaves both old
+values or both new ones. For a node with a snapshot and no bootstrap record it
+replaces the path alone. A `LogDB` written against v1.0.0-rc.2 has to add it.
 
 The doc comments on the declaration (`pkg/logdb/logdb.go`) carry the
 per-method contract; [engineering.md](engineering.md) restates what an
@@ -125,7 +130,8 @@ snapshot silently.
 |---|---|
 | `ErrNoState` | no saved hard state for this node |
 | `ErrNoSnapshot` | no saved snapshot |
-| `ErrNoBootstrap` | no saved bootstrap record; `GetBootstrap` does not return it, it answers `(Bootstrap{}, false, nil)` |
+| `ErrNoBootstrap` | no saved bootstrap record; `GetBootstrap` does not return it, it answers `(Bootstrap{}, false, nil)`; from `RelocateNode`, no snapshot record naming a file either |
+| `ErrRelocateSnapshotPath` | `RelocateNode` with a snapshot path for a node that has none recorded, or without one for a node that has. Nothing is changed. |
 | `ErrClosed` | the store is closed |
 | `ErrCompacted` | `low` is at or below the node's compaction floor |
 | `ErrUnavailable` | unknown node, or a range holding no entries |
@@ -195,7 +201,11 @@ persistence change independently. Every field must be persisted; see
 is dropped.
 
 `LogReader` (`NewLogReader(shardID, replicaID, logdb)`) is the read-side
-adapter the Raft peer uses.
+adapter the Raft peer uses. Its `IndexRange` returns the first and last
+available entry indices. The reader holds no entries when the first is above
+the last, as after `ApplySnapshot` of a snapshot at N, where it returns
+(N+1, N), or when both are 0, for a reader with no entries whose log starts at
+index 0. `CreateSnapshot` records a snapshot and leaves the range as it was.
 
 ```go
 func (lr *LogReader) IndexRange() (first, last uint64) // no entries when first > last, or (0, 0)
@@ -323,7 +333,7 @@ never runs one on its own. Recovery itself truncates only an interrupted write,
 which was never acknowledged; it never discards acknowledged data.
 A repair that fails after it has started deleting
 segments still returns, beside the error, a `RepairResult` whose
-`SegmentsDeleted` lists the segments already removed.
+`SegmentsDeleted` lists the segments already removed or emptied.
 
 ### Re-encrypt a WAL
 
@@ -335,7 +345,8 @@ type SnapshotReencryptFunc func(shardID, replicaID uint64, snap logdb.Snapshot) 
 ```
 
 Copies every node into an empty `dstDir` and returns how many nodes it copied.
-`dstDir` must be absent or empty; this is checked before anything is created
+`dstDir` must be absent or empty (a lock file left by an earlier open does
+not count); this is checked before anything is created
 or changed there, and any other destination is refused with a
 `*ReencryptError` whose `Op` is `"dest-not-empty"`, wrapping `fs.ErrExist`. A
 destination another opener holds is refused as before (`Op` `"open-dest"`,
@@ -427,7 +438,8 @@ Sentinels: `ErrCorruptedRecord`, `ErrMidSegmentCorruption`,
 `ErrSnapshotReencryptRequired`, the replay decode errors
 (`ErrTruncatedEntryRecord`, `ErrTruncatedStateRecord`,
 `ErrTruncatedSnapshotRecord`, `ErrTruncatedBootstrapRecord`,
-`ErrTruncatedCompactionRecord`), the option errors (`ErrEmptyWALDir`,
+`ErrTruncatedCompactionRecord`, `ErrTruncatedRelocateRecord`),
+`ErrRelocateRecordUnresolved`, the option errors (`ErrEmptyWALDir`,
 `ErrInvalidBlockSize`, `ErrInvalidMaxFileSize`, `ErrSegmentTooSmallForEntry`)
 and the repair sentinels above.
 
@@ -437,7 +449,7 @@ Typed errors: `*SegmentCorruptionError`, `*RecoveryError`, `*DBOpenError`,
 `*DirSyncError`, `*DiskUsageError`, `*CompactionDeleteError`,
 `*CompactionReadDirError`, `*ReencryptError`, `*WALFormatVersionError`,
 `*WALGeometryMismatchError`, `*RepairOffsetMismatchError`,
-`*WriteBootstrapBatchModeError`.
+`*WriteBootstrapBatchModeError`, `*RelocateError`.
 
 Fields that help to find the cause: `SegmentReadError.Offset` is the file offset
 of the failed read; `WALWriteError.WriteErr`, `TruncateErr` and `SwitchErr` are

@@ -37,7 +37,7 @@ type SnapshotOption struct {
     ExportPath                 string   // absolute; created if absent
     CompactionOverhead         uint64   // used only with OverrideCompactionOverhead
     OverrideCompactionOverhead bool
-    Exported                   bool     // derived from ExportPath; do not set
+    Exported                   bool     // implied by ExportPath; refused without one
 }
 func (o *SnapshotOption) IsExport() bool
 func (o *SnapshotOption) Validate() error
@@ -45,6 +45,10 @@ func (o *SnapshotOption) Validate() error
 
 `ExportPath` writes the files `snapshot.dat` and `snapshot.meta`. They are not an
 import artifact: `ImportSnapshot` accepts only what `ExportSnapshot` wrote.
+
+An export must name its destination: `Exported` without `ExportPath` is refused
+at the request with `*SnapshotOptionError` for the field `ExportPath`, as is a
+relative `ExportPath`. Set `ExportPath` alone to export.
 
 An exported snapshot is also written to the standard snapshot directory, so log
 compaction still happens.
@@ -78,7 +82,7 @@ func (h *Host) ExportSnapshot(ctx context.Context, shardID uint64, w io.Writer) 
 |---|---|
 | Request | the shard and a destination writer |
 | Response | none; the artifact is streamed to `w` |
-| Errors | `ErrSnapshotNotFound` (the shard has no snapshot yet, or its data file is missing; any other failure to open the file is returned as the wrapped I/O error), `ErrSnapshotCorrupt` (the stored file fails its recorded length or hash, or a frame fails to decrypt), `ErrSnapshotEncryptedBarrierUnavailable` (an encrypted snapshot and no barrier, or a sealed one), `ErrShardNotFound`, `ErrShardBarrierUnresolved`, `ErrClosed`, `ErrCanceled` / `ErrTimeout` |
+| Errors | `ErrSnapshotNotFound` (the shard has no snapshot yet, or its data file is missing; any other failure to open the file is returned as the wrapped I/O error), `ErrSnapshotCorrupt` (the stored file fails its recorded length or hash, or a frame fails to decrypt), `ErrSnapshotSizeMismatch` (before anything is written: the snapshot's LogDB record states a nonzero size and the data file has another), `ErrSnapshotEncryptedBarrierUnavailable` (an encrypted snapshot and no barrier, or a sealed one), `ErrShardNotFound`, `ErrShardBarrierUnresolved`, `ErrClosed`, `ErrCanceled` / `ErrTimeout` |
 | Permission | none |
 
 Needs a live `Host` that knows the shard. The artifact is a header, the
@@ -105,7 +109,7 @@ func WithImportMemberIdentities(identities map[uint64]string) ImportOption
 |---|---|
 | Request | the shard, a reader, and optionally the shard's data directory, a replacement membership, and node identities for the resulting membership |
 | Response | none |
-| Errors | `*SnapshotArtifactError` (also `ErrSnapshotCorrupt` on a length or hash mismatch), `*SnapshotTooLargeError` (more than 4 GiB of data), `*ImportSnapshotDirExistsError`, `*ImportSnapshotOutOfDateError`, `*ImportDataDirMismatchError`, `*ImportLayoutUnknownError`, `*ImportMembershipInvalidError`, `*ImportMembershipUnsafeError`, `*ImportWireVersionError` (matches `proto.ErrUnsupportedVersion`), `*ReplicaRetiredError`, `ErrSnapshotBarrierSealed`, `ErrShardBarrierUnresolved`. Before anything is read: `ErrInvalidOperation` (the shard is running on this host, this host holds data for more than one of its replicas, or a `RemoveData` of the replica is pending: retry `RemoveData` to finish it), `ErrShardNotFound` (this host has no record of a replica of the shard: start it once and stop it first), `ErrShardPaused`, `ErrDiskFull`, `ErrClosed`, `ErrCanceled` / `ErrTimeout` |
+| Errors | `*SnapshotArtifactError` (also `ErrSnapshotCorrupt` on a length or hash mismatch), `*SnapshotTooLargeError` (more than 4 GiB of data), `*ImportSnapshotDirExistsError`, `*ImportSnapshotOutOfDateError`, `*ImportDataDirMismatchError`, `*ImportLayoutUnknownError`, `*ImportMembershipInvalidError`, `*ImportMembershipUnsafeError`, `*ImportWireVersionError` (matches `proto.ErrUnsupportedVersion`), `*ReplicaRetiredError`, `ErrSnapshotBarrierSealed`, `ErrShardBarrierUnresolved`. Before anything is read: `ErrInvalidOperation` (the shard is running on this host, this host holds data for more than one of its replicas, or a `RemoveData` of a replica with no bootstrap record is pending: retry `RemoveData` to finish it; a replica with a bootstrap record imports into the tree that record names, which a later `RemoveData` also removes), `ErrShardNotFound` (this host has no record of a replica of the shard: start it once and stop it first), `ErrShardPaused`, `ErrDiskFull`, `ErrClosed`, `ErrCanceled` / `ErrTimeout` |
 | Permission | none in this library |
 
 **This rewrites the replica's membership.** It is an offline, deliberate

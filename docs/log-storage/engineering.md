@@ -435,6 +435,7 @@ Each logical record starts with a one-byte payload type.
 | `0x0d` | `payloadTypeState` | current | hard state, 48 bytes |
 | `0x0e` | `payloadTypeSnapshot` | current | snapshot metadata, policy tail with the committed `WireVersion` |
 | `0x0f` | `payloadTypeLogHold` | current | log hold, 40 bytes; all-zero ends the hold |
+| `0x10` | `payloadTypeRelocate` | current | relocation: a stopped node's new `DataDir` and snapshot path |
 
 **The rule for changing a layout.** A record layout is never changed under an
 existing payload type. The new layout takes the next free byte. From
@@ -576,6 +577,41 @@ fails with `ErrMembershipTooLarge`.
 [ShardID:8][ReplicaID:8][CompactedTo:8]   = 24 bytes
 ```
 
+**Relocation** (`0x10`), written by `RelocateNode`:
+
+```
+[ShardID:8][ReplicaID:8][SnapshotIndex:8][Flags:1]
+[DataDirLen:4][DataDir:N][SnapshotPathLen:4][SnapshotPath:N]   base 33 bytes (relocateRecordBaseSize)
+```
+
+One record replaces the `DataDir` of the node's bootstrap record and the
+`Filepath` of its snapshot record, so a crash leaves either both old values or
+both new ones. `DataDir` "" is a stated value, as in a bootstrap record.
+`SnapshotIndex` is the index of the snapshot record the relocation changes, 0
+when the node had none; then `SnapshotPath` must be empty. `Flags` bit 0
+(`relocateFlagBootstrap`) is set when the node had a bootstrap record when the
+record was written; every other bit is zero. Both lengths are bounded at 4096
+(`maxRelocatePathLen`). A short record, a length past its end, trailing bytes,
+an unknown flag bit, a path with index 0, or index 0 without the bootstrap flag
+is `ErrTruncatedRelocateRecord`.
+
+Replay applies the `DataDir` to the node's bootstrap record and the path to its
+snapshot record when that is the one at `SnapshotIndex`, each half on its own;
+later bootstrap and snapshot records win as usual. A node with a snapshot path
+and no bootstrap record (one that joined before joins were recorded) is
+relocated too: only its snapshot path changes, and no bootstrap record is
+created. Its segment stays pinned until a later bootstrap record (when the node
+had one) and, when it changed a snapshot path, a later snapshot record have
+been written. Compaction can meanwhile take the bootstrap (or snapshot) the
+record changed once a later one replaced it, so replay can meet the record
+without it: a missing snapshot, or a missing bootstrap under a record with the
+bootstrap flag, is held missing, and its segment pinned, until the later
+record of its kind is replayed; a record of the other kind does not resolve
+it. A record without the bootstrap flag is not held for a missing bootstrap,
+since a node without one is relocated by design. A half no later record replaces is
+refused at the open with `ErrRelocateRecordUnresolved` (wrapped in a
+`RelocateError` naming the node), unless the node is retired.
+
 ## Write path
 
 ### SaveState
@@ -658,8 +694,10 @@ and return a `recordLanding` naming the segment and the epoch.
   fit, `writeRecord` returns `ErrLandingSegmentOverflow` instead of writing a
   ciphertext where its AAD does not point. An unbound record may rotate and
   retry.
-- **Inside a batch, no fsync.** Standalone writers (`RemoveEntriesTo`,
-  `SaveSnapshot`, `SaveBootstrap`, `SaveLogHold`, `ClearLogHold`) run with
+- **Inside a batch, no fsync, except when the segment rotates.** `rotateSegment`
+  syncs the segment it closes, inside a batch too. Standalone writers (`RemoveEntriesTo`,
+  `SaveSnapshot`, `SaveBootstrap`, `RelocateNode`, `SaveLogHold`,
+  `ClearLogHold`) run with
   `batchMode` off and `writeRecord` syncs inline; a failure poisons the DB.
 - **The landing is returned, not applied**, because the record is not durable
   yet. Each caller folds it into the epoch floor at its own commit point, so a
@@ -693,8 +731,16 @@ Directory fsyncs:
   may create several levels, and POSIX durability needs each new directory's
   parent synced, or a crash after an acknowledged write can take the tree with
   it and the node boots with no term and no vote. The walk is
-  `fsutil.MkdirAllSyncedWith`, run through the database's `FS`, and it reaches
-  the filesystem root when nothing above the WAL root existed.
+  `fsutil.MkdirAllSyncedWith`, run through the database's `FS`. It fsyncs the
+  parent of the deepest existing ancestor, then creates the missing levels
+  top-down, fsyncing the directory that holds each new entry before it creates
+  the next level, and fsyncs the WAL root last; it reaches the filesystem root
+  when nothing above the WAL root existed. A level is created only after the
+  entry above it is durable, so an `Open` repeated after one that failed or was
+  killed part way makes every level durable, with two tolerated exceptions: the
+  parent of the deepest existing level cannot be opened for lack of permission,
+  or its filesystem does not support a directory flush (`EINVAL`, `ENOTSUP`).
+  The entry of the deepest existing level is then not known to be durable.
 - When a lazy shard creates its directory, the WAL root is fsynced.
 - After each new segment is created, the shard directory is fsynced. If that
   fails, the segment is closed and the write fails.
@@ -798,6 +844,9 @@ file of another length is refused when the shard starts.
    write.
 3. Per node: log hold, bootstrap, latest snapshot metadata, compaction floor, the live
    entry range in 64 MiB batches (`reencryptBatchBytes`), then hard state.
+   A node known only by its compaction floor, which `ListNodeInfo` does not
+   return, is copied too and counted like any node: its floor is what refuses a
+   start on the compacted log. A retired replica's floor is not copied.
 
 - **Hard state goes last.** Each step is fsynced and the destination recovers at
   a prefix, so a crash mid-migration can lose state while keeping entries, never
@@ -818,8 +867,9 @@ file of another length is refused when the shard starts.
   `Reencrypt` fails with `ErrSnapshotReencryptRequired` rather than copy
   metadata pointing at a file the destination cannot decrypt. A node with no
   snapshot (`logdb.ErrNoSnapshot`) is copied without one.
-- **`dstDir` must be absent or empty.** It is checked before anything is
-  created or changed there; a destination holding anything is refused
+- **`dstDir` must be absent or empty.** A lock file left by an earlier open
+  does not count. It is checked before anything is created or changed there;
+  a destination holding anything else is refused
   (`Op` `"dest-not-empty"`, wrapping `fs.ErrExist`). The caller verifies the result and swaps the
   directories; a partial run never changes the source's Raft-visible content.
   A destination left by a failed or interrupted run opens like a complete one,
@@ -861,7 +911,9 @@ highest-numbered segment anywhere. Tests only.
    disk.**
 5. **An fsync failure is terminal for the DB**, and so is a rollback that cannot
    finish, and so is a failed fsync of the WAL root or of the shard directory
-   when a segment is created. After `poison`, every write
+   when a segment is created, and a failed flush of the shard directory after
+   a segment collection (`Compact`, the reclaim after `RemoveNodeData`, the
+   purge of retired replicas at open). After `poison`, every write
    returns `ErrDBPoisoned` until the process restarts into recovery.
 6. **Only `ErrNotExist` reads as absence.** Any other error from the `Stat` of a
    shard directory fails the open. Treating `EACCES`, `EIO` or `ENOTDIR` as
@@ -968,9 +1020,23 @@ undoes a batch before its commit point, so it never sees a note, and the open
 rebuilds every note whose segments survive.
 
 **Deletion durability.** After deleting, the shard directory is fsynced, or a
-metadata-lazy filesystem could resurrect a deleted segment after a crash. A
-failed directory fsync is logged at `WARN` and retried by the next compaction,
-which syncs the directory even when it deletes nothing.
+metadata-lazy filesystem could resurrect a deleted segment after a crash.
+`Compact` returns a directory-sync error (a `*DirSyncError`) and logs it at
+`WARN`; the two failures are handled differently:
+
+- A directory that cannot be opened was never flushed: the segments are
+  already unlinked, but the unlinks are not yet durable, and a crash can bring
+  them back. The error is reported, the epoch floor is not raised on them, and
+  the sync is tried again by the next compaction, which syncs the directory
+  even when it deletes nothing.
+- A flush that fails stops the store (`ErrDBPoisoned`, joined to the returned
+  error) until the process restarts into recovery. The kernel may have dropped
+  the dirty directory state with the failed flush, so a later flush that
+  succeeds would wrongly be taken as proof that the unlinks are durable. The
+  same holds for the reclaim after `RemoveNodeData`, which itself returns nil
+  (the node is already retired) so that the next write reports
+  `ErrDBPoisoned`, and for the purge of retired replicas at open, whose failed
+  flush fails the open.
 
 **The epoch floor is raised only on proven deletions.** After a successful
 collection and directory fsync, the shard recomputes its minimum live epoch from
@@ -981,6 +1047,44 @@ the DEK go while the segment reappears, and the next restart would fail with
 `*WALDecryptError`. Deferring the raise is always safe. A record that is sealed
 but not yet counted in the floor holds its epoch in the barrier, so a purge in
 between cannot take its DEK.
+
+### Compaction by stored log bytes
+
+The engine compacts a shard whose stored log passes `Config.SnapshotLogBytes`,
+or the shard holding the most when the host passes half of
+`HostConfig.MaxTotalInMemLogSize`. These rules decide what it removes:
+
+- **Every set limit has a trigger.** `SnapshotLogBytes` defaults to half of a
+  set `MaxInMemLogSize`, and to 1 when that half is 0, so a one-byte limit
+  still compacts. A host limit with no shard limit gets its own byte budget,
+  so it does not wait for the entry-count overhead.
+- **The kept suffix is counted in bytes.** Entries are read from the newest
+  end in batches of at most 64 entries and at most the bytes still allowed.
+  The read stops as soon as the kept bytes reach the budget, because a read
+  of size 0 means no limit. One large entry therefore cannot pull the whole
+  log into memory, or keep it from being removed.
+- **A retry against the recorded snapshot.** When a byte-triggered save
+  cannot advance past the recorded snapshot, the engine compacts against that
+  record. It reads the stored range first and does nothing, without opening
+  the artifact, when no stored entry lies at or below the compaction point.
+  Otherwise it verifies the artifact as recovery does, resolving an empty
+  `Filepath` to the snapshot directory at the record's index by the rule
+  recovery uses, under the snapshot-directory lock. An empty `Filepath` does
+  not mark a witness: only a replica configured as a witness, which keeps no
+  artifact, skips the check. An artifact that is missing or does not verify
+  removes nothing; the retry reports the error and its backoff starts.
+
+Nothing is removed that a verified snapshot does not cover, and never more
+than a lagging follower's retention allows.
+
+**Admission after a refusal.** A leader whose log memory is full refuses a
+follower's forwarded proposals with a `RateLimit` message carrying the full
+hint. The step worker sends that refusal without waiting for the pending
+commit, because it promises no persisted state. A follower applies it at once,
+without the ten-tick debounce that ordinary reports use. A follower above its
+limit keeps reporting while the shard is quiesced, and the report does not end
+quiesce. After a shard releases its last entry it holds no debounce, so the
+next oversized entry is refused at once.
 
 ### RemoveNodeData and retirement
 
@@ -1040,7 +1144,14 @@ Open(dir)
 `recover()` takes no locks: the shard is not reachable by any caller yet. After
 recovery, a shard that had segments gets a fresh active segment. If `Open` fails,
 each shard already opened unlinks the empty segment it created, so repeated
-failed opens during diagnosis do not pile up files.
+failed opens during diagnosis do not pile up files. The exception is a shard
+whose segment collection unlinked segments without a directory flush proving
+the unlinks: it keeps its new segment, whose number is the only record that
+the numbers below it were used. A crash can bring an unlinked segment back,
+and the next open must still write above it. An open that does not return,
+because the metrics collector or a file system call panicked or ended its
+goroutine, closes its shards and releases the directory lock the same way; the
+samples the open queued reach the collector only after it has finished.
 
 ### Scanning a segment
 
@@ -1072,10 +1183,14 @@ configured, then dispatched by payload type:
   new record, fdatasyncs it and logs a `WARN`;
 - snapshot, bootstrap and log-hold records replace earlier ones, last writer
   wins; an all-zero log hold ends the hold;
+- a relocation record rewrites the bootstrap's `DataDir` and the matching
+  snapshot's path; a half that matches no earlier record is held unresolved
+  until a later record of its kind (bootstrap or snapshot) replaces it;
 - compaction markers prune the index and entry map; a marker below the current
   floor changes nothing;
 - every record re-establishes its segment pin and epoch-floor contribution,
-  except a compaction marker at or below the current floor, which pins nothing.
+  except a compaction marker at or below the current floor, which pins nothing
+  but still contributes its epoch while its segment remains.
 
 **No replay failure is skipped.** The one record passed over, with a `WARN`, is an
 empty one, which carries nothing. A record that passed its CRC and fails to
@@ -1121,7 +1236,9 @@ or tampering.
 **Repair runs high to low.** Segments above the damage are deleted first and the
 directory fsynced; only then is the damaged segment truncated to its clean end
 and fsynced. Only `waldb.Repair` finds segments above the damage; `Open` refuses
-damage in any segment but the highest, so for it the first step is empty.
+damage in any segment but the highest, so it deletes nothing. It still fsyncs
+the directory before the cut, because an earlier repair may have deleted higher
+segments and then failed to fsync it.
 Every intermediate crash state is still a valid prefix: the damaged
 segment keeps its damaged tail, so the next recovery stops at the same offset
 and repeats the same repair. Truncating first would let a restart replay the cut
@@ -1162,6 +1279,8 @@ non-final, and the open after that would refuse it.
 | `ErrTruncatedEntryRecord`, `ErrTruncatedStateRecord`, `ErrTruncatedSnapshotRecord`, `ErrTruncatedBootstrapRecord`, `ErrTruncatedCompactionRecord`, `ErrCmdTooLarge` | a record passed its checksum but its content does not have the layout this build reads | the directory holds a stale layout, or the record is damaged: after an upgrade over a boundary marked wipe, the [cold upgrade of the whole cluster](../compatibility/user.md#upgrade-path); [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost) only for one damaged node. `Repair` does not apply. |
 | `fsutil.ErrDirLocked` | another open store, in this process or another, holds `LOCK` | stop the other process; never delete the lock file |
 | `logdb.ErrInvalidLogHold` | a log-hold record has another length, a zero `Index`, or an unknown `Cause` | [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost) |
+| `ErrTruncatedRelocateRecord` | a relocation record does not parse | [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost) |
+| `ErrRelocateRecordUnresolved` (`*RelocateError`) | a relocation record changed a bootstrap or snapshot record the log no longer holds, no later one replaced it, and the replica is not retired | [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost) |
 | `ErrBarrierContextUnresolved` | the barrier is sealed at `Open` | unseal it before opening |
 | `ErrBarrierContextBindingUnreportable` | the barrier lacks `ContextBindingResolved()` | add the method to the out-of-tree barrier; see [Compatibility](../compatibility/api.md#interface-requirements-for-embedders) |
 | `ErrBarrierContextUnsupported` | the barrier cannot bind caller context | use a context-capable barrier; there is no epoch-only fallback |
@@ -1173,7 +1292,7 @@ These surface from `Open`. Three fail a running DB instead:
 
 | Error | Raised when | Recovery |
 |---|---|---|
-| `ErrDBPoisoned` | an `fdatasync` (a batch, a standalone write or the closing sync of a rotated segment), the directory fsync of the WAL root or of the shard directory when a segment is created, the directory fsync after publishing a retirement, or the rollback of a failed write failed | restart the process into recovery; there is no in-process reset |
+| `ErrDBPoisoned` | an `fdatasync` (a batch, a standalone write or the closing sync of a rotated segment), the directory fsync of the WAL root or of the shard directory when a segment is created, the directory fsync after publishing a retirement, the flush of the shard directory after a segment collection (`Compact`, the reclaim after `RemoveNodeData`, the purge of retired replicas at open, which fails the open), or the rollback of a failed write failed | restart the process into recovery; there is no in-process reset |
 | `ErrBarrierContextBindingChanged` | a shard latched "cannot bind" and the barrier now reports it can | the barrier was resealed under another strategy; restart the node |
 | `ErrLandingSegmentOverflow` | a sealed record no longer fits the segment its AAD names | unreachable with the software barrier; give a delegated encryptor more segment headroom |
 
@@ -1326,7 +1445,7 @@ Logging uses `log/slog` with the caller's handler:
 | ERROR | a gap on the read path | a hole in the stored log; the read fails |
 | WARN | `replay merged a hard state that went back; writing the merged state` | the log held a hard state older than one before it |
 | WARN | compaction floor re-derived at recovery | a compaction marker was lost |
-| WARN | directory sync failed after garbage collection | deletions not yet durable; the epoch floor was not raised |
+| WARN | directory sync failed after garbage collection | deletions not yet durable; the epoch floor was not raised; with `flush_failed=true` the store has stopped |
 | WARN | a barrier that cannot bind context | records are encrypted without positional binding |
 | WARN | a barrier in plaintext mode | records are not encrypted |
 | ERROR | a directory with segments but no `WALFORMAT` | the open is refused with `ErrWALFormatMissing` |

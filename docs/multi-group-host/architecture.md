@@ -499,7 +499,8 @@ Three replica roles:
 
 On the leader, `ShardInfo.Replicas` reports each remote member's replication
 progress tagged with its `ReplicaRole` (`ReplicaRoleVoter`,
-`ReplicaRoleObserver`, `ReplicaRoleWitness`); it is empty on a follower.
+`ReplicaRoleObserver`, `ReplicaRoleWitness`); it is empty on a follower and on a
+replica that is paused or held on a sealed log write.
 
 Witnesses use a unified quorum: the same voting set (remotes, witnesses and
 self) decides elections, commit, ReadIndex confirmation and lease reads. The
