@@ -47,16 +47,17 @@ import (
 //   - It is not flushed per write: a lagging mark is safe. It is flushed when
 //     a segment is closed and at most once a second.
 //   - Anything that removes log bytes moves the mark below them first and
-//     flushes it: a rollback, and garbage collection deleting the segment the
-//     mark names. Repair is the one exception, by design: it leaves the mark
+//     flushes it: a rollback, and garbage collection deleting a segment the
+//     current or the last flushed mark names. Repair is the one exception, by design: it leaves the mark
 //     ahead of the log so the next Open holds the shard.
 //   - Open writes and flushes the holds before it moves the mark back, so a
 //     crash in between repeats the holds. No new segment takes the ID of the
 //     one the mark names, so the holds cannot make up for a lost segment.
 //
-// The file has two slots of ackedSlotSize bytes, written in turn. Each carries
-// a counter and a checksum; the valid slot with the higher counter is the
-// mark, so a torn slot write leaves the other one.
+// The file has two slots of ackedSlotSize bytes. Each carries a counter and a
+// checksum; the valid slot with the higher counter is the mark. The slot of the
+// flushed mark is not written again before a newer one is flushed, so a torn
+// slot write leaves the flushed mark.
 //
 // The root file ACKMARKS says this WAL keeps marks. Without it (a directory an
 // older build wrote) Open writes a mark for each shard directory that has
@@ -116,6 +117,9 @@ type ackedState struct {
 	f File
 	// file is the last slot written.
 	file ackedFile
+	// flushed is the last slot known to be on the medium: the mark a power
+	// loss may bring back while dirty is set.
+	flushed ackedFile
 	// dirty says a slot was written and not yet flushed.
 	dirty    bool
 	lastSync time.Time
@@ -247,8 +251,10 @@ func createAckedFile(fsys FS, shardDir string, m ackedMark, noSync bool) (File, 
 	return f, ackedFile{mark: m, slot: 0, counter: 1, valid: true}, nil
 }
 
-// storeAckedMark writes m as the shard's mark, in the slot after the current
-// one, and flushes it when sync is set. It writes whatever it is given: the
+// storeAckedMark writes m as the shard's mark and flushes it when sync is set.
+// It never writes the slot of the flushed mark: a mark not yet flushed is
+// overwritten in its own slot, so a power loss that tears it leaves the
+// flushed one. It writes whatever it is given: the
 // callers decide the mark never leads the log. Caller holds s.mu.
 func (s *walShard) storeAckedMark(m ackedMark, sync bool) error {
 	a := &s.acked
@@ -257,11 +263,14 @@ func (s *walShard) storeAckedMark(m ackedMark, sync bool) error {
 		if err != nil {
 			return &AckedMarkError{Dir: s.dir, Err: err}
 		}
-		a.f, a.file, a.dirty, a.lastSync = f, af, false, time.Now()
+		a.f, a.file, a.flushed, a.dirty, a.lastSync = f, af, af, false, time.Now()
 		return nil
 	}
 	slot, counter := 0, uint64(1)
-	if a.file.valid {
+	switch {
+	case a.file.valid && a.dirty:
+		slot, counter = a.file.slot, a.file.counter
+	case a.file.valid:
 		slot, counter = 1-a.file.slot, a.file.counter+1
 	}
 	var buf [ackedSlotSize]byte
@@ -290,6 +299,7 @@ func (s *walShard) syncAcked() error {
 		}
 	}
 	a.dirty = false
+	a.flushed = a.file
 	a.lastSync = time.Now()
 	return nil
 }
@@ -337,22 +347,34 @@ func (s *walShard) ackedNotAbove(seg uint64, off int64) error {
 	return s.storeAckedMark(limit, true)
 }
 
-// ackedBeforeRemove is garbage collection's hook: before it deletes the
-// segment the mark names, the mark moves to the active segment's
-// acknowledged end and is flushed. A failed write is fail-stop. Caller holds
-// s.mu.
+// names reports whether the mark lies in segment segID, so that Open would
+// miss it.
+func (af ackedFile) names(segID uint64) bool {
+	return af.valid && af.mark.off > 0 && af.mark.seg == segID
+}
+
+// ackedBeforeRemove is garbage collection's hook, on every path that collects:
+// before it deletes a segment, no mark a power loss can bring back names it.
+// The mark moves to the active segment's acknowledged end if it names the
+// segment itself, and is flushed if only the flushed one does. A failed write
+// is fail-stop. Caller holds s.mu.
 func (s *walShard) ackedBeforeRemove(segID uint64) error {
 	a := &s.acked
-	if a.f == nil || !a.file.valid || a.file.mark.seg != segID || a.file.mark.off == 0 {
+	if a.f == nil {
 		return nil
 	}
-	var pos ackedMark
-	if s.activeSegment != nil {
-		pos = ackedMark{seg: s.activeSegmentID, off: s.activeSegment.genStart}
-	} else {
-		pos = ackedMark{seg: s.activeSegmentID}
+	var err error
+	switch {
+	case a.file.names(segID):
+		pos := ackedMark{seg: s.activeSegmentID}
+		if s.activeSegment != nil {
+			pos.off = s.activeSegment.genStart
+		}
+		err = s.storeAckedMark(pos, true)
+	case a.flushed.names(segID):
+		err = s.syncAcked()
 	}
-	if err := s.storeAckedMark(pos, true); err != nil {
+	if err != nil {
 		if s.poison != nil {
 			s.poison(err)
 		}
@@ -521,14 +543,15 @@ func (s *walShard) settleAcked(marksPresent bool, retired func(nodeKey) bool) er
 	return nil
 }
 
-// openAckedFile opens an existing ACKED for slot writes.
+// openAckedFile opens an existing ACKED for slot writes and flushes it: after a
+// process was killed, the mark read may be in the page cache only.
 func (s *walShard) openAckedFile(af ackedFile) error {
 	f, err := s.fs.OpenFile(filepath.Join(s.dir, ackedFilename), os.O_RDWR, 0o600)
 	if err != nil {
 		return &AckedMarkError{Dir: s.dir, Err: err}
 	}
-	s.acked.f, s.acked.file, s.acked.dirty, s.acked.lastSync = f, af, false, time.Now()
-	return nil
+	s.acked.f, s.acked.file, s.acked.dirty = f, af, true
+	return s.syncAcked()
 }
 
 // holdEveryReplica writes a hold with an unknown target for every replica the
