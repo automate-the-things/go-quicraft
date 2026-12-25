@@ -140,22 +140,23 @@ func TestAudit_RLockContext_DeadlineWhileParkedLeavesGuardFree(t *testing.T) {
 	}
 }
 
-// TestAudit_RLockContext_RecoveryDoesNotParkReaders checks the snapshot
-// recovery interaction: RecoverFromSnapshot holds the guard's read side, so
-// a context-aware read during a recovery is not queued behind it (only
-// applyMu excludes Apply), and no reader is left registered.
-func TestAudit_RLockContext_RecoveryDoesNotParkReaders(t *testing.T) {
+// TestAudit_RLockContext_SharedHoldDoesNotParkReaders checks that a
+// context-aware read is not queued behind another holder of the guard's read
+// side, and that no reader is left registered. RecoverFromSnapshot is such a
+// holder on the concurrent and on-disk tiers only; on the basic tier it holds
+// the guard exclusively and readers wait for it.
+func TestAudit_RLockContext_SharedHoldDoesNotParkReaders(t *testing.T) {
 	s := newAuditStateMachine(t)
 	defer s.Close()
 
-	// Hold the read side as RecoverFromSnapshot does for its whole span.
+	// Hold the read side for the whole span of the Lookup.
 	s.readGuard.RLock()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	_, err := s.Lookup(ctx, "key")
 	s.readGuard.RUnlock()
 	if err != nil {
-		t.Fatalf("Lookup during a recovery's read hold = %v, want nil", err)
+		t.Fatalf("Lookup beside a read hold = %v, want nil", err)
 	}
 	if n := s.readWait.waiters.Load(); n != 0 {
 		t.Fatalf("readWait holds %d waiters, want 0", n)

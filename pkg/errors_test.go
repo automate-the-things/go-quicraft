@@ -20,10 +20,9 @@ import (
 	"testing"
 )
 
-// allSentinelErrors enumerates every sentinel error in the package.
-// Adding a sentinel error to errors.go without adding it here will
-// cause TestSentinelErrors_NonEmptyMessages to miss it, so keep
-// this slice in sync.
+// allSentinelErrors lists sentinel errors of the package. It is kept by hand
+// and is not complete: a sentinel that is not named here is not covered by the
+// tests that range over it.
 var allSentinelErrors = []struct {
 	name string
 	err  error

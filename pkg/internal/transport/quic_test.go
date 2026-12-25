@@ -4254,20 +4254,6 @@ func TestNetFaultStandIns_NormalBuild(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// Stop edge cases (quic.go:384)
-// ---------------------------------------------------------------------------
-
-// TestStop_DoubleStopIsNoop verifies that calling Stop twice does not panic.
-
-// ---------------------------------------------------------------------------
-// sendHeartbeatBatch write deadline error path (heartbeat.go:114-118)
-// ---------------------------------------------------------------------------
-
-// TestSendHeartbeatBatch_WriteDeadlineError verifies that the heartbeat
-// fast path handles SetWriteDeadline errors gracefully by closing the
-// connection and evicting streams.
-
 func TestSend_DeepCopyEntries(t *testing.T) {
 	t1, _, _, handler2, cleanup := transportPair(t, 42)
 	defer cleanup()
@@ -4700,14 +4686,6 @@ func TestStop_WithListenerCloseError(t *testing.T) {
 	_ = t1.Stop()
 	_ = t2.Stop()
 }
-
-// ---------------------------------------------------------------------------
-// sendBatch direct call with dead stream (quic.go:838-857)
-// ---------------------------------------------------------------------------
-
-// TestSendBatch_DirectCallWriteDeadlineError verifies that sendBatch
-// handles SetWriteDeadline errors by directly calling sendBatch on a
-// transport with a cached but dead stream.
 
 func TestSendSnapshotStreaming_ProducerErrorWithEventListener(t *testing.T) {
 	handler1 := newTestHandler()
