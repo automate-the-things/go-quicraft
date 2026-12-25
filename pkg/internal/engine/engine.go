@@ -363,9 +363,9 @@ func (e *Engine) Start() {
 
 	// Start commit workers with restart-on-panic. If a commit worker
 	// panics, all shards assigned to it would stall permanently without
-	// restart logic. The restart loop clears commitPending on all nodes
-	// owned by this worker to unblock them, then restarts after a brief
-	// delay to avoid tight panic loops.
+	// restart logic. The restart loop clears commitPending on the nodes of the
+	// batch the panic cut short, then restarts after a brief delay to avoid
+	// tight panic loops.
 	for _, cw := range e.commitWorkers {
 		// A worker that exited abnormally once the engine is stopping still
 		// owes its shutdown drain: persisting and forwarding what is queued

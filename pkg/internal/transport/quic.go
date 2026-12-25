@@ -375,7 +375,8 @@ type QUICTransport struct {
 	localAddrStr string
 
 	// hbPrefix is the pre-serialized MessageBatch header for heartbeat
-	// frames: [BinVer:8][DeploymentID:8][SourceAddrLen:4][SourceAddr:N].
+	// frames: [BinVer:8][DeploymentID:8][SourceEpoch:8][MaxBinVer:8]
+	// [SourceAddrLen:4][SourceAddr:N]; each send overwrites BinVer.
 	// Computed once in Start() after the local address is known. Used by
 	// sendHeartbeatBatch to avoid repeated serialization of invariant
 	// fields on the ReadIndex critical path.
@@ -865,7 +866,9 @@ func (t *QUICTransport) SetShardEpochTrackers(fn func(shardID uint64) EpochTrack
 // SetListenerDispatcher installs the host's listener dispatcher, which
 // delivers OnSnapshotRejected for a transfer the snapshot receiver rejected off
 // the receive goroutine, the same way the engine delivers that event, so a
-// listener may call any Host API from it, including StopShard. dispatch
+// listener may call any Host API from it, including StopShard, except
+// Host.Close, which waits for the dispatcher, and a call that waits for a
+// later notification, which the dispatcher must deliver. dispatch
 // reports whether it accepted fn; a refused notification is dropped and logged.
 // Every other EventListener callback the transport fires stays inline.
 //

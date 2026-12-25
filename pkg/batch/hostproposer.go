@@ -34,7 +34,7 @@ type SyncProposer interface {
 // returns (sm.Result, error) while Proposer requires error alone, so a Host is
 // passed to NewAggregator wrapped in a HostProposer:
 //
-//	agg := batch.NewAggregator(batch.HostProposer{Host: host}, ...)
+//	agg, err := batch.NewAggregator(batch.HostProposer{Host: host}, ...)
 //
 // The discarded sm.Result is not an oversight but the limitation it names: a
 // batched proposal carries commands from mutually unaware callers, and the
