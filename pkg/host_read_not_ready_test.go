@@ -2,7 +2,9 @@ package quicraft
 
 import (
 	"context"
+	"crypto/x509"
 	"errors"
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -46,6 +48,30 @@ func newDropTypeCluster(t *testing.T, dropType uint64) (*transferCluster, []*dro
 	return c, drops
 }
 
+// handlerGate is a PeerVerifier that accepts every peer, but only once it is
+// closed. A transport runs the verifier on a connection before it reads the
+// first message from it, so a write to a host's message handler made before
+// the close happens before every read of the handler by a receive goroutine.
+// Every host of a cluster needs one: a peer without a verifier sends no proof.
+type handlerGate chan struct{}
+
+func (g handlerGate) wait(ctx context.Context) error {
+	select {
+	case <-g:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("the message handlers were not in place in time: %w", ctx.Err())
+	}
+}
+
+func (g handlerGate) Prove(ctx context.Context, _ []byte) ([]byte, error) {
+	return []byte("in place"), g.wait(ctx)
+}
+
+func (g handlerGate) Verify(ctx context.Context, _ []*x509.Certificate, _, _ []byte) error {
+	return g.wait(ctx)
+}
+
 // newFilteredCluster is newTransferCluster with every host's inbound Raft
 // messages delivered to filter's result instead of the host's engine, and
 // each shard's configuration passed through configure when it is not nil.
@@ -61,6 +87,7 @@ func newFilteredCluster(t *testing.T, filter func(i int, eng engineDeliverer) en
 	})
 	members := make(map[uint64]string, 3)
 	ids := make(map[uint64]string, 3)
+	gate := make(handlerGate)
 	for i := range 3 {
 		h, err := NewHost(config.HostConfig{
 			WALDir:          t.TempDir(),
@@ -71,17 +98,18 @@ func newFilteredCluster(t *testing.T, filter func(i int, eng engineDeliverer) en
 			DeploymentID:    1,
 			NoSyncWAL:       true,
 			TransportConfig: config.TransportConfig{MTLSConfig: leaves[i]},
-		}, WithoutEncryption())
+		}, WithoutEncryption(), WithPeerVerifier(gate))
 		if err != nil {
 			t.Fatalf("NewHost[%d]: %v", i, err)
 		}
 		c.hosts = append(c.hosts, h)
 		members[uint64(i+1)] = h.RaftAddress()
 		ids[uint64(i+1)] = h.NodeIdentity()
-		// No host dials another before a shard starts, so no message is
-		// being handled while the handler's engine is replaced.
+		// The gate is still shut, so no receive goroutine has got as far as
+		// reading the handler's engine.
 		h.msgHandler.engine = filter(i, h.msgHandler.engine)
 	}
+	close(gate)
 	for i, h := range c.hosts {
 		scfg := testShardConfig(transferShard, uint64(i+1))
 		scfg.MemberIdentities = ids
