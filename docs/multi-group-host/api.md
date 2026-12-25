@@ -1469,8 +1469,14 @@ records name it has been relocated, started from its new place and caught
 up: a `NodeHostDir` holds the snapshots of every shard without a `DataDir`,
 and each of their relocations needs its original. A `dataDir` (or, for `""`, a `NodeHostDir`)
 inside the old one, or containing it, is refused with `ErrInvalidOperation`:
-removing the original would remove the copy. The check compares path names, so
-name both directories without symbolic links.
+removing the original would remove the copy. So is a change of the recorded
+`DataDir` between `""` and the `snapshots` directory of that `NodeHostDir`, in
+either direction: both select the same snapshot tree, nothing was copied, and
+removing the old directory would remove the live data. Keep the recorded
+`DataDir`, or copy to a separate directory. A replica without a bootstrap
+record has no recorded `DataDir` to change, so either name is accepted for the
+tree it already lies in; there is then no old directory to remove. The check
+compares path names, so name both directories without symbolic links.
 
 The call is idempotent: when the records already name `dataDir` and the same
 replica directory it returns `Changed: false` and writes nothing, so a
@@ -1511,7 +1517,7 @@ for a replica `RemoveData` retired; LogDB errors; and `*RelocateReplicaError`,
 which names the step and path and wraps the cause. It matches
 `ErrInvalidOperation` for a pending `RemoveData`, a relative `dataDir`, a
 snapshot of a replica the host's log has no record of, a
-`dataDir` that is not a directory, old and new trees nested in each other, a
+`dataDir` that is not a directory, old and new directories nested in each other, a
 snapshot path in no known layout moved to another `DataDir`, or one outside the
 shard's snapshot tree under `dataDir` (it then also wraps the
 `*SnapshotOutsideDataDirError` `StartShard` would return). It matches

@@ -394,7 +394,7 @@ func (h *Host) planRelocate(shardID, replicaID uint64, dataDir string) (*relocat
 }
 
 // checkRelocateTrees refuses a new root that is missing or not a directory
-// and old and new trees that nest.
+// and old and new trees or roots that nest.
 func (h *Host) checkRelocateTrees(p *relocatePlan, newRoot string) error {
 	if info, err := h.snapshotFsys().Stat(newRoot); err != nil {
 		return p.refuse("stat new directory", newRoot, err)
@@ -411,10 +411,12 @@ func (h *Host) checkRelocateTrees(p *relocatePlan, newRoot string) error {
 	if err != nil {
 		return p.refuse("absolute replica trees", p.newReplicaDir, ErrInvalidOperation)
 	}
-	if oldTree == newTree {
-		// One directory under two names cannot lie inside itself. Its roots
-		// may still differ: a tree named snapshots/ gives its parent as the
-		// old root, while the new root is the tree itself.
+	sameTree := oldTree == newTree
+	if sameTree && !p.hasBoot {
+		// One directory under two names, and no recorded DataDir the call
+		// could change: the old root would only be inferred from the tree,
+		// where snapshots/ gives its parent even if the replica ran with
+		// snapshots/ itself as its DataDir.
 		return nil
 	}
 	if pathWithin(oldTree, newTree) || pathWithin(newTree, oldTree) {
@@ -422,8 +424,15 @@ func (h *Host) checkRelocateTrees(p *relocatePlan, newRoot string) error {
 	}
 	// The original is removed whole once the replica has caught up, so the
 	// roots the caller copies between, a DataDir or else the NodeHostDir
-	// holding snapshots/, must not nest either.
+	// holding snapshots/, must not nest either. That holds for one tree too:
+	// between a NodeHostDir and its own snapshots/ as DataDir the tree stays,
+	// and removing the old root would remove the live data.
 	oldRoot, known := p.oldRoot()
+	if !known && sameTree {
+		// No snapshot and no DataDir: the old tree was derived from this
+		// host's NodeHostDir.
+		oldRoot, known = h.cfg.NodeHostDir, true
+	}
 	if !known {
 		return nil
 	}
@@ -467,8 +476,13 @@ func absolutePair(a, b string) (string, string, error) {
 // known is false for a replica with neither, whose old NodeHostDir nothing
 // records.
 func (p *relocatePlan) oldRoot() (root string, known bool) {
-	if p.hasBoot && p.previousDataDir != "" && (!p.hasSnapshot || pathWithin(p.oldReplicaDir, p.previousDataDir)) {
-		return filepath.Clean(p.previousDataDir), true
+	if p.hasBoot && p.previousDataDir != "" {
+		// Absolute paths are compared: the snapshot may be recorded under a
+		// relative NodeHostDir and the DataDir under its absolute name.
+		replicaAbs, dataAbs, err := absolutePair(p.oldReplicaDir, p.previousDataDir)
+		if !p.hasSnapshot || (err == nil && pathWithin(replicaAbs, dataAbs)) {
+			return filepath.Clean(p.previousDataDir), true
+		}
 	}
 	if p.hasSnapshot {
 		tree := filepath.Dir(filepath.Dir(filepath.Dir(p.oldReplicaDir)))
