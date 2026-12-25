@@ -130,9 +130,11 @@ func (p *wireWrittenPair) awaitSnapshot(t *testing.T, want []proto.SnapshotChunk
 	}
 }
 
-// wireWrittenMsg is a message of the given type to replica 2 of shardID.
+// wireWrittenMsg is a message of the given type to replica 2 of shardID. Its
+// sender's ID is neither a shard ID used here (1, 2) nor the destination (2),
+// so a version looked up by sender differs from the shard's.
 func wireWrittenMsg(msgType, shardID uint64) proto.Message {
-	m := proto.Message{Type: msgType, ShardID: shardID, From: 1, To: 2, Term: 1}
+	m := proto.Message{Type: msgType, ShardID: shardID, From: 3, To: 2, Term: 1}
 	if msgType == proto.Replicate {
 		m.Entries = []proto.Entry{{Term: 1, Index: 1, Cmd: []byte("entry")}}
 	}
@@ -221,10 +223,11 @@ func TestWireVersionWritten_FollowsTheCommittedVersion(t *testing.T) {
 			for _, order := range orders {
 				t.Run(proto.MessageTypeName(msgType)+"/"+order.name, func(t *testing.T) {
 					p := newWireWrittenPair(t, WireWindow{}, func(shardID uint64) uint64 {
-						if shardID == 1 {
-							return current
+						// Only shard 2 has not switched: the sender's ID maps to current.
+						if shardID == 2 {
+							return previous
 						}
-						return previous
+						return current
 					})
 					// Both messages wait before the worker starts, so it
 					// takes them as one batch.
