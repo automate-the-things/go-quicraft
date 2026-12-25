@@ -348,17 +348,79 @@ func TestHostLimit_CountsUnappliedBytes(t *testing.T) {
 	}
 }
 
+// startHeldSaveShard starts a single-replica shard with the given shard limit,
+// waits for its leader, and then holds the shard's snapshot saves. The hold is
+// not armed earlier: with a one-byte limit the first log entry already asks
+// for a save, and while that is held nothing is applied and no leader is
+// reported.
+func startHeldSaveShard(t *testing.T, h *Host, shardID, shardLimit uint64) *holdableSM {
+	t.Helper()
+	machine := newHoldableSM()
+	// Registered after the host's own cleanup, so it runs before Host.Close,
+	// which joins the held save.
+	t.Cleanup(machine.release)
+	cfg := testShardConfig(shardID, 1)
+	cfg.MaxInMemLogSize = shardLimit
+	create := func(_, _ uint64) interface{} { return machine }
+	if err := h.StartShard(map[uint64]string{1: "127.0.0.1:5000"}, false, create, cfg); err != nil {
+		t.Fatalf("StartShard(%d): %v", shardID, err)
+	}
+	waitForLeader(t, h, shardID)
+	machine.holdSave.Store(true)
+	return machine
+}
+
+// fillBehindHeldSave proposes commands of size bytes to a shard of
+// startHeldSaveShard until one is refused while the save that is to free the
+// log is held. refused reports whether an error is the refusal the test wants;
+// any other error fails the test. A refusal before the save is held does not
+// count: an apply or an earlier save may still end it.
+//
+// The proposals' results are not waited for, because applies wait behind the
+// held save. The shard then takes no further proposal from its queue either,
+// so size must be over half of a host limit: the one or two entries it still
+// takes have to pass the limit.
+func fillBehindHeldSave(t *testing.T, h *Host, machine *holdableSM, shardID uint64, size int, refused func(error) bool) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := make([]byte, size)
+	for {
+		held := false
+		select {
+		case <-machine.saveIn:
+			held = true
+		default:
+		}
+		rs, err := h.Propose(ctx, shardID, cmd)
+		switch {
+		case err == nil:
+			rs.Release()
+		case ctx.Err() != nil:
+			t.Fatalf("no proposal was refused behind a held save before the deadline (save held: %t)", held)
+		case !refused(err):
+			t.Fatalf("refusal = %v (%T), not the one of the limit under test", err, err)
+		case held:
+			return
+		}
+		// Several ticks, so that the limiter sees the entry long before the
+		// proposal queue could fill.
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 // TestShardLimit_OneByteAdmitsAgainAfterSnapshot checks that a one-byte
-// shard limit gets a byte trigger: the first entry is admitted, the next is
-// refused, and once the snapshot compacts the log the shard admits again.
+// shard limit gets a byte trigger: the shard refuses while the snapshot is
+// held, and once the snapshot compacts the log it admits again.
 func TestShardLimit_OneByteAdmitsAgainAfterSnapshot(t *testing.T) {
 	h := newLogMemoryHost(t, 0, nil)
 	const shardID = 74
-	startLimitedShard(t, h, shardID, 1)
-	var busy *BusyError
-	if err := proposeUntilRefused(t, h, shardID); !errors.As(err, &busy) {
-		t.Fatalf("refusal = %v, want *BusyError", err)
-	}
+	machine := startHeldSaveShard(t, h, shardID, 1)
+	fillBehindHeldSave(t, h, machine, shardID, 4096, func(err error) bool {
+		var busy *BusyError
+		return errors.As(err, &busy) && busy.ShardID == shardID && busy.MaxSize == 1
+	})
+	machine.release()
 	proposeUntilAdmitted(t, h, shardID, []byte("x"))
 }
 
@@ -366,12 +428,16 @@ func TestShardLimit_OneByteAdmitsAgainAfterSnapshot(t *testing.T) {
 // shard limit, reached with far fewer entries than the compaction overhead,
 // is freed by the host-triggered snapshot.
 func TestHostLimit_AdmitsAgainAfterSnapshot(t *testing.T) {
-	h := newLogMemoryHost(t, 64*1024, nil)
-	const shardID = 75
-	startLimitedShard(t, h, shardID, 0)
-	if err := proposeUntilRefused(t, h, shardID); !errors.Is(err, ErrSystemBusy) {
-		t.Fatalf("refusal = %v, want ErrSystemBusy", err)
-	}
+	const (
+		shardID = 75
+		limit   = 64 * 1024
+	)
+	h := newLogMemoryHost(t, limit, nil)
+	machine := startHeldSaveShard(t, h, shardID, 0)
+	fillBehindHeldSave(t, h, machine, shardID, limit*5/8, func(err error) bool {
+		return errors.Is(err, ErrSystemBusy)
+	})
+	machine.release()
 	proposeUntilAdmitted(t, h, shardID, []byte("x"))
 }
 
