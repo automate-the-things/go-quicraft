@@ -157,13 +157,6 @@ func isTestName(name string) bool {
 	return rest == "" || !(rest[0] >= 'a' && rest[0] <= 'z')
 }
 
-// decodingTests returns name, with above (the full names of the tests that
-// start it, outermost first) as its chain, when body, the body of the test or subtest
-// name, is a leaf that decodes kept itself (see the file comment), and the
-// decoding tests of every subtest body starts with a string literal name. It
-// fails when a '/'-separated part of such a subtest's own name ends like a
-// "#NN" suffix: "old#01/layout" is the name go test gives the child
-// "layout" of a repeated "old".
 // decodingTest is a test found to decode the kept bytes: chain holds the full
 // names of the tests that start it, outermost first, then its own.
 type decodingTest struct {
@@ -173,6 +166,13 @@ type decodingTest struct {
 // full returns the full name go test reports the decoding test under.
 func (d decodingTest) full() string { return d.chain[len(d.chain)-1] }
 
+// decodingTests returns name, with above (the full names of the tests that
+// start it, outermost first) as its chain, when body, the body of the test or subtest
+// name, is a leaf that decodes kept itself (see the file comment), and the
+// decoding tests of every subtest body starts with a string literal name. It
+// fails when a '/'-separated part of such a subtest's own name ends like a
+// "#NN" suffix: "old#01/layout" is the name go test gives the child
+// "layout" of a repeated "old".
 func decodingTests(name string, above []string, body *ast.BlockStmt, kept string, rd readers, sc testScope) ([]decodingTest, error) {
 	chain := append(slices.Clip(above), name)
 	var names []decodingTest
@@ -362,13 +362,13 @@ func keptReachesReader(body *ast.BlockStmt, kept string, rd readers, sc testScop
 	return fed
 }
 
-// literalName returns the value of arg when it is a string literal.
 // isRunCall reports whether call has the shape of t.Run(name, f).
 func isRunCall(call *ast.CallExpr) bool {
 	sel, ok := call.Fun.(*ast.SelectorExpr)
 	return ok && sel.Sel.Name == "Run" && len(call.Args) == 2
 }
 
+// literalName returns the value of arg when it is a string literal.
 func literalName(arg ast.Expr) (string, bool) {
 	lit, ok := arg.(*ast.BasicLit)
 	if !ok || lit.Kind != token.STRING {
@@ -583,18 +583,6 @@ func suffixed(name string) bool {
 	return true
 }
 
-// calleeName returns the name a call's function is declared under: the
-// identifier of f(...) or the selected name of x.f(...), or "".
-func calleeName(call *ast.CallExpr) string {
-	switch fun := call.Fun.(type) {
-	case *ast.Ident:
-		return fun.Name
-	case *ast.SelectorExpr:
-		return fun.Sel.Name
-	}
-	return ""
-}
-
 // subtestStarters returns the names of the package's functions, methods and
 // package-level variables that can start a subtest: their body, function
 // literals included, holds a t.Run call, hands a *testing.T to a call it
@@ -807,7 +795,6 @@ func testingTNames(fn ast.Node, tp testingPkg) map[string]bool {
 	return names
 }
 
-// isTestingT reports whether typ is *testing.T or testing.TB.
 // testingPkg holds the names a file imports package testing under: the
 // identifiers of its named or default imports, and whether it dot-imports it.
 type testingPkg struct {
@@ -880,9 +867,9 @@ type tFlow struct {
 	vals    map[string]bool
 	aliases map[string]bool
 	plain   func(*ast.CallExpr) bool
-	// fields maps a receiver or parameter its callers may hand a value
-	// holding a *testing.T to the fields of its struct type that may hold
-	// it (see fieldsHoldingT): only those are read as one.
+	// fields holds the non-nil field sets of newSeededCallScope's seed.
+	// subtestStarters stores only nil ones (the whole value may hold a
+	// *testing.T), so it is always empty: nothing uses this per-field mode.
 	fields map[string]map[string]bool
 	// tField reports whether x.f is a field the struct type of the local
 	// name x declares as *testing.T (see pkgDecls.tPtrField).

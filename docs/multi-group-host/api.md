@@ -978,7 +978,7 @@ does not hold, or for an identity the artifact's tombstones hold, is refused.
 
 | Error | Condition |
 |---|---|
-| `ErrClosed` | Host closed |
+| `ErrClosed` | Host closed, including a `Close` that began while the import ran: `Close` cancels the import, which rolls back, and waits for it. A reader blocked in `Read` holds `Close` until `Read` returns. An error the import met other than the cancellation is returned joined with `ErrClosed` (`errors.Is` reaches both); an import whose snapshot was already recorded is not rolled back, and is repeated with the same artifact |
 | `ErrCanceled` / `ErrTimeout` | `ctx` had already ended, or ended while the call waited for the shard or read the artifact. Nothing is recorded by this call |
 | `ErrDiskFull` | The WAL volume is reported full |
 | `ErrShardPaused` | The shard is loaded and paused |
@@ -1139,13 +1139,13 @@ once.
 | Error | Meaning |
 |---|---|
 | `*LeaderUnavailableError` | `ctx`, or the five-minute bound of a `ctx` without a deadline, ended while waiting for a leader. `errors.Is` matches `ErrNoLeader` (none known) or `ErrLeadershipChanged` (leadership moving), and `ErrTimeout` or `ErrCanceled`. Temporary. The handler may have run under an earlier term. |
-| `ErrTimeout` / `ErrCanceled` | `ctx` had already ended when the call was made, or ended with an attempt still in flight to a leader the view still names. `ErrTimeout` also ends a call whose `ctx` has no deadline after five minutes. The handler may have run. |
+| `ErrTimeout` / `ErrCanceled` | `ctx` had already ended when the call was made, or ended with an attempt still in flight to a leader the view still names. `ErrTimeout` also ends a call whose `ctx` has no deadline after five minutes. If `ctx` had already ended when the call was made, nothing was sent; otherwise the handler may have run. |
 | `*LeaderHandlerError` | The handler ran and failed, panicked, ended its goroutine with `runtime.Goexit`, or returned a reply over the payload limit. Carries the leader, the term and the error text. |
 | `ErrLeaderHandlerNotRegistered` | The leader has no handler for the shard. This leader did not run the request; an attempt under an earlier term may have. |
 | `ErrBusy` | The leader is already executing 1024 remote requests. This leader ran nothing; an attempt under an earlier term may have run. |
-| `ErrShardPaused` | This replica's shard, or the leader's, is paused by `PauseShard`. That leader did not run the request; an attempt under an earlier term may have. `Temporary` |
-| `ErrBarrierSealed` | This replica's barrier, or the leader's, is sealed. That leader did not run the request; an attempt under an earlier term may have. |
-| `*EntryTooLargeError` | The request exceeds the shard's proposal payload limit on this replica or on the leader. 1.0.0-rc.2 checks only this replica's limit. |
+| `ErrShardPaused` | This replica's shard, or the leader's, is paused by `PauseShard`. This replica's pause is checked before the first attempt, so nothing was sent. A leader that refuses did not run the request; an attempt under an earlier term may have. `Temporary` |
+| `ErrBarrierSealed` | This replica's barrier, or the leader's, is sealed. This replica's barrier is checked before the first attempt, so nothing was sent. A leader that refuses did not run the request; an attempt under an earlier term may have. |
+| `*EntryTooLargeError` | The request exceeds the shard's proposal payload limit on this replica or on the leader. This replica's limit is checked before the first attempt, so nothing was sent. A leader that refuses did not run the request; an attempt under an earlier term may have. 1.0.0-rc.2 checks only this replica's limit. |
 | `ErrStopped` | The shard or the host stopped while the request waited. |
 | `ErrShardFailed` | This replica's failure latch tripped (an apply or persistence failure). Permanent until the shard is reloaded. |
 | `ErrClosed`, `ErrDraining`, `ErrShardNotFound` | Refused before anything was sent. |
@@ -1722,6 +1722,21 @@ that writes were lost.
 
 A concurrent or repeated `Close` blocks until the running shutdown finishes, then
 returns the same error.
+
+`Close` waits for a `StopShard` or `StopReplica` already running when it began.
+The stopped state machine's `Close` error is returned to the stop's caller and
+joined into `Close`'s result. It also cancels an `ImportSnapshot` already
+running, which returns `ErrClosed`, and waits for it before it releases
+`NodeHostDir`. A reader blocked in `Read` holds `Close` until `Read` returns. A
+snapshot send still running when the engine stops is waited for with no
+timeout; it ends when it completes or a chunk deadline passes, so a large send
+that keeps making progress holds `Close` for the whole transfer, and `Close`
+logs a WARN once the wait passes 2 seconds.
+
+Because `Close` waits for these, it must not be called from an
+`OnNodeUnloaded` or `OnNodeDeleted` listener, from a state machine's `Close`, or
+from an import's reader: each runs inside the stop, `RemoveData` or import that
+`Close` waits for, so both wait for each other and neither returns.
 
 Order: mark the host closed and fire `OnNodeHostShuttingDown` (first caller
 only), hand off leadership of the shards this host leads that have another
@@ -2662,7 +2677,7 @@ Source: `pkg/config/config.go`.
 | `OrderedConfigChange` | `*bool` | nil = on | no effect: membership changes are always serialised (one at a time). `false` is accepted and logged |
 | `ElectionRTT` | `uint64` | `10` | election timeout in `RTTMillisecond` multiples; at least 5 and at least `2 * HeartbeatRTT` |
 | `HeartbeatRTT` | `uint64` | `1` | heartbeat interval in `RTTMillisecond` multiples |
-| `SnapshotEntries` | `uint64` | `100000` | applied entries between automatic snapshots; must be greater than `CompactionOverhead`. `config.SnapshotsDisabled` turns off this trigger only; for manual snapshots only, also set `SnapshotLogBytes` to `config.NoLimit`, which turns off the `HostConfig.MaxTotalInMemLogSize` request for the shard too |
+| `SnapshotEntries` | `uint64` | `100000` | applied entries between automatic snapshots; must be greater than `CompactionOverhead`. `config.SnapshotsDisabled` turns off this trigger only; for manual snapshots only, also set `SnapshotLogBytes` to `config.NoLimit`. `HostConfig.MaxTotalInMemLogSize` can stay on: its trigger skips such a shard |
 | `CompactionOverhead` | `uint64` | `5000` | entries kept after compaction |
 | `MaxInMemLogSize` | `uint64` | `0` (disabled) | per-shard rate limit in bytes; `config.NoLimit` sets no limit |
 | `SnapshotLogBytes` | `uint64` | half of `MaxInMemLogSize` when that is a limit, otherwise `0` (off) | bytes the log store holds for the shard at which it asks for a snapshot; checked on apply and on every tick. `config.NoLimit` is off; any other value must be below a set `MaxInMemLogSize`. It triggers nothing when the log store does not implement `logdb.LogMemoryReporter`; keep `SnapshotEntries` on with such a store |
@@ -3092,7 +3107,10 @@ change or readiness notification is re-published on the next tick, and any
 other dispatched notification is dropped and logged at ERROR
 (`listener notification dropped`, naming the event). Other callbacks run synchronously with the operation that produced
 them; connection and snapshot-transfer callbacks run on a helper goroutine that the
-transport waits for. Every callback must return promptly.
+transport waits for. Every callback must return promptly. `OnNodeUnloaded` runs inside the
+`StopShard` or `StopReplica` that `Close` waits for, and `OnNodeDeleted` inside
+the `RemoveData` it waits for, so neither may call `Close`: the two calls would
+wait for each other.
 
 Raft events:
 

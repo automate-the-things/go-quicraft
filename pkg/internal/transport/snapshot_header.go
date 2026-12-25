@@ -34,10 +34,11 @@ type SnapshotHeader struct {
 	Term uint64
 	// ChunkCount is the total number of chunks in this snapshot.
 	ChunkCount uint64
-	// Epoch is the barrier encryption epoch used when the snapshot was
-	// saved. Zero indicates no encryption (plaintext snapshot). The
-	// receiver uses this to save the correct epoch to LogDB so that
-	// snapshot recovery can decrypt the data.
+	// Epoch is the barrier encryption epoch of the streamed bytes. Every
+	// current sender decrypts before streaming and sends the snapshot as
+	// plaintext inside TLS, so it is always 0. The receiver does not record
+	// it: it encrypts the artifact under its own barrier as it writes it,
+	// and records its own epoch in snapshot.meta and LogDB.
 	Epoch uint64
 	// From is the sending replica. The receiver authorizes it against the
 	// connection's verified identity BEFORE it takes a receive slot or any

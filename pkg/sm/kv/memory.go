@@ -19,58 +19,12 @@ import (
 	"encoding/binary"
 	"io"
 	"sort"
-	"strings"
 	"sync"
 
 	"github.com/cespare/xxhash/v2"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/sm"
 )
-
-// opHandlerFunc is a handler for a specific operation within Update.
-type opHandlerFunc func(m *MemoryStore, cmd Command) sm.Result
-
-// opHandlers maps operation codes to their handler functions for O(1) dispatch.
-var opHandlers = map[byte]opHandlerFunc{
-	OpPut:         handlePut,
-	OpGet:         handleGetNoop,
-	OpDelete:      handleDelete,
-	OpPutIfAbsent: handlePutIfAbsent,
-}
-
-func handlePut(m *MemoryStore, cmd Command) sm.Result {
-	val := make([]byte, len(cmd.Value))
-	copy(val, cmd.Value)
-	m.data[string(cmd.Key)] = val
-	return sm.Result{Value: uint64(len(cmd.Value))}
-}
-
-// handlePutIfAbsent stores the value only when the key is absent.
-//
-// The existence check runs here, inside Update, so it is evaluated against the
-// replicated state at this log position on every replica — the same input
-// producing the same decision everywhere, which is what keeps the replicas
-// identical. Declining is a normal outcome reported through Result.Value, not
-// an error: a caller losing the race has received a correct answer.
-func handlePutIfAbsent(m *MemoryStore, cmd Command) sm.Result {
-	if _, exists := m.data[string(cmd.Key)]; exists {
-		return sm.Result{Value: ResultNotStored}
-	}
-	val := make([]byte, len(cmd.Value))
-	copy(val, cmd.Value)
-	m.data[string(cmd.Key)] = val
-	return sm.Result{Value: ResultStored}
-}
-
-func handleGetNoop(_ *MemoryStore, _ Command) sm.Result {
-	// Get in Update is a no-op (reads go through Lookup).
-	return sm.Result{Value: 0}
-}
-
-func handleDelete(m *MemoryStore, cmd Command) sm.Result {
-	delete(m.data, string(cmd.Key))
-	return sm.Result{Value: 1}
-}
 
 // MemoryStore is a simple in-memory KV state machine. A RWMutex protects the
 // data map and the cmds scratch slice.
@@ -119,28 +73,19 @@ func (m *MemoryStore) Update(_ context.Context, entries []sm.Entry, results []sm
 	}
 	cmds := m.cmds[:len(entries)]
 	for i, e := range entries {
-		cmd, err := DecodeCommand(e.Cmd)
-		if err != nil {
-			cmds[i] = Command{}
+		cmd, ok := decodeEntry(e.Cmd)
+		if !ok {
 			results[i] = sm.Result{Value: sm.ResultInvalidCommand}
-			continue
-		}
-		if _, ok := opHandlers[cmd.Op]; !ok {
-			// Unreachable while DecodeCommand validates the opcode
-			// range; kept so a future opcode gap stays deterministic.
-			cmds[i] = Command{}
-			results[i] = sm.Result{Value: sm.ResultInvalidCommand}
-			continue
 		}
 		cmds[i] = cmd
 	}
 
-	// Pass 2: apply. Handlers cannot fail, so the batch applies fully.
+	// Pass 2: apply. applyCommand cannot fail, so the batch applies fully.
 	for i := range cmds {
 		if cmds[i].Op == 0 {
 			continue
 		}
-		results[i] = opHandlers[cmds[i].Op](m, cmds[i])
+		results[i] = applyCommand(m.data, &cmds[i])
 	}
 	// Drop aliases into Entry.Cmd buffers, which the engine may recycle
 	// after Update returns (Config.ZeroCopyEntryCmd).
@@ -154,33 +99,17 @@ func (m *MemoryStore) Lookup(_ context.Context, query interface{}) (interface{},
 	defer m.mu.RUnlock()
 
 	if lq, ok := query.(ListQuery); ok {
-		var keys []string
-		for k := range m.data {
-			if strings.HasPrefix(k, lq.Prefix) {
-				keys = append(keys, k)
-			}
-		}
-		sort.Strings(keys)
-		if keys == nil {
-			keys = []string{}
-		}
-		return keys, nil
+		return listResult(appendKeysWithPrefix(nil, m.data, lq.Prefix)), nil
 	}
-	key, ok := query.([]byte)
-	if !ok {
-		if s, ok := query.(string); ok {
-			key = []byte(s)
-		} else {
-			return nil, &InvalidCommandError{Reason: "query must be []byte or string"}
-		}
+	key, err := queryKey(query)
+	if err != nil {
+		return nil, err
 	}
 	val, exists := m.data[string(key)]
 	if !exists {
 		return nil, &KeyNotFoundError{Key: string(key)}
 	}
-	cp := make([]byte, len(val))
-	copy(cp, val)
-	return cp, nil
+	return cloneValue(val), nil
 }
 
 // BytesLookup performs a byte-slice lookup, returning an owned copy.
@@ -192,9 +121,7 @@ func (m *MemoryStore) BytesLookup(key []byte) ([]byte, error) {
 	if !exists {
 		return nil, &KeyNotFoundError{Key: string(key)}
 	}
-	cp := make([]byte, len(val))
-	copy(cp, val)
-	return cp, nil
+	return cloneValue(val), nil
 }
 
 // BytesLookupInto implements sm.NALookupInto. It copies the value for key
@@ -261,8 +188,8 @@ func hashLenPrefixed(h *xxhash.Digest, key string, val []byte) error {
 	return nil
 }
 
-// SaveSnapshot serializes all key-value pairs to the writer.
-// Format: [count:4 LE] then for each pair: [keyLen:4 LE][key][valLen:4 LE][val].
+// SaveSnapshot serializes all key-value pairs to the writer in the format
+// writeSnapshot documents.
 //
 // A deep copy of the data map is taken under a read lock so that
 // serialization proceeds without blocking concurrent Update calls.
@@ -271,100 +198,23 @@ func (m *MemoryStore) SaveSnapshot(_ context.Context, w io.Writer, stopper <-cha
 	m.mu.RLock()
 	clone := make(map[string][]byte, len(m.data))
 	for k, v := range m.data {
-		cp := make([]byte, len(v))
-		copy(cp, v)
-		clone[k] = cp
+		clone[k] = cloneValue(v)
 	}
 	m.mu.RUnlock()
 
-	count := uint32(len(clone))
-	if err := binary.Write(w, binary.LittleEndian, count); err != nil {
-		return err
-	}
-	// Serialise in key order. Ranging the map directly emits pairs in Go's
-	// randomised iteration order, so two replicas holding IDENTICAL state
-	// produce different snapshot bytes — and so does one replica snapshotting
-	// the same state twice. That defeats every byte-level comparison a
-	// consensus engine wants to make of a snapshot: divergence detection,
-	// deduplication, and any digest an operator compares across replicas. The
-	// decoder is order-independent, so this changes only what is written.
-	keys := make([]string, 0, len(clone))
-	for k := range clone {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	for _, k := range keys {
-		v := clone[k]
-		select {
-		case <-stopper:
-			return context.Canceled
-		default:
-		}
-		keyBytes := []byte(k)
-		if err := binary.Write(w, binary.LittleEndian, uint32(len(keyBytes))); err != nil {
-			return err
-		}
-		if _, err := w.Write(keyBytes); err != nil {
-			return err
-		}
-		if err := binary.Write(w, binary.LittleEndian, uint32(len(v))); err != nil {
-			return err
-		}
-		if _, err := w.Write(v); err != nil {
-			return err
-		}
-	}
-	return nil
+	return writeSnapshot(w, clone, stopper)
 }
 
 // RecoverFromSnapshot restores state from the reader, replacing all
-// existing data.
+// existing data once the whole stream has parsed.
 func (m *MemoryStore) RecoverFromSnapshot(_ context.Context, r io.Reader, stopper <-chan struct{}) error {
-	var count uint32
-	if err := binary.Read(r, binary.LittleEndian, &count); err != nil {
+	var newData map[string][]byte
+	err := readSnapshot(r, stopper,
+		func(hint int) { newData = make(map[string][]byte, hint) },
+		func(key, val []byte) { newData[string(key)] = val },
+	)
+	if err != nil {
 		return err
-	}
-
-	// count is an untrusted length prefix from a peer snapshot. Do NOT size the
-	// map directly from it: a hostile/corrupt count (up to ~4 billion) would
-	// trigger a multi-GB map preallocation before a single record is read.
-	// Cap the hint; if the snapshot really has more entries the map grows
-	// organically, and a count larger than the actual stream simply ends the
-	// loop early when io.ReadFull hits EOF.
-	hint := int(count)
-	if hint > maxSnapshotMapHint {
-		hint = maxSnapshotMapHint
-	}
-	newData := make(map[string][]byte, hint)
-	for i := uint32(0); i < count; i++ {
-		select {
-		case <-stopper:
-			return context.Canceled
-		default:
-		}
-		var keyLen uint32
-		if err := binary.Read(r, binary.LittleEndian, &keyLen); err != nil {
-			return err
-		}
-		if keyLen > MaxKeyLength {
-			return errCorruptSnapshotLength
-		}
-		key := make([]byte, keyLen)
-		if _, err := io.ReadFull(r, key); err != nil {
-			return err
-		}
-		var valLen uint32
-		if err := binary.Read(r, binary.LittleEndian, &valLen); err != nil {
-			return err
-		}
-		if valLen > MaxValueLength {
-			return errCorruptSnapshotLength
-		}
-		val := make([]byte, valLen)
-		if _, err := io.ReadFull(r, val); err != nil {
-			return err
-		}
-		newData[string(key)] = val
 	}
 
 	m.mu.Lock()

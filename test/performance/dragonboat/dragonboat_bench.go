@@ -140,7 +140,10 @@ func SetupDragonboatHost(b *testing.B) (*dragonboat.NodeHost, func()) {
 	}
 	certs := generateTLSCerts(b, tlsDir, 1)
 
-	addr := freeTCPPort(b)
+	// Dragonboat binds by address, not by inherited listener, so the port is
+	// chosen before the NodeHost exists; benchutil/port.go says why it is
+	// reserved from outside the kernel's ephemeral range.
+	addr := benchutil.MustReserveTCPPort(b.Fatalf)
 
 	nhCfg := nodeHostConfig(dir, addr, certs[0])
 
@@ -379,7 +382,7 @@ func BenchDragonboatElection(b *testing.B, rec *perfresult.LatencyRecorder) {
 	}
 	certs := generateTLSCerts(b, tlsDir, 1)
 
-	addr := freeTCPPort(b)
+	addr := benchutil.MustReserveTCPPort(b.Fatalf)
 
 	nhCfg := nodeHostConfig(dir, addr, certs[0])
 
@@ -555,17 +558,6 @@ func (c *BenchCluster) seed(b *testing.B, key []byte) {
 	}
 }
 
-// freeTCPPort reserves a loopback address for a Dragonboat transport listener.
-// Dragonboat binds by address rather than by inherited listener, so the port
-// has to be chosen before the NodeHost exists; benchutil.ReserveTCPPort picks
-// one from outside the kernel's ephemeral range so no outbound connection can
-// be assigned it in the gap. See benchutil/port.go for the failure this
-// replaced.
-func freeTCPPort(b testing.TB) string {
-	b.Helper()
-	return benchutil.MustReserveTCPPort(b.Fatalf)
-}
-
 // nodeHostConfig returns the benchmark NodeHostConfig: directories under dir, mutual TLS from cert, and Tan as the LogDB.
 func nodeHostConfig(dir, addr string, cert tlsCertBundle) dbconfig.NodeHostConfig {
 	return dbconfig.NodeHostConfig{
@@ -662,7 +654,7 @@ func SetupDragonboatCluster(b *testing.B, numNodes int) *BenchCluster {
 	// Allocate ports for all nodes before starting any of them.
 	addrs := make([]string, numNodes)
 	for i := range numNodes {
-		addrs[i] = freeTCPPort(b)
+		addrs[i] = benchutil.MustReserveTCPPort(b.Fatalf)
 	}
 
 	hosts := make([]*dragonboat.NodeHost, numNodes)
@@ -776,7 +768,7 @@ func BenchDragonboatElectionCluster(b *testing.B, numNodes int, rec *perfresult.
 
 	addrs := make([]string, numNodes)
 	for j := range numNodes {
-		addrs[j] = freeTCPPort(b)
+		addrs[j] = benchutil.MustReserveTCPPort(b.Fatalf)
 	}
 
 	// Create all NodeHosts once outside the benchmark loop.
