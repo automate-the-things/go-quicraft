@@ -19,29 +19,46 @@ package seal
 import (
 	"bytes"
 	"context"
+	"crypto/fips140"
 	"errors"
 	"testing"
 )
 
 // newTestStrategy returns a SoftwareStrategy wrapped with the cheapest KDF this
-// build supports, so tests that need *a* working strategy do not each hard-code
-// one. Argon2id here; PBKDF2-SHA256 in a build with -tags fips, which has no
-// Argon2id compiled in (see kdf_argon2.go).
+// process may use, so tests that need *a* working strategy do not each hard-code
+// one. Argon2id here, or PBKDF2-SHA256 when the process started in FIPS mode,
+// which refuses Argon2id. A build with -tags fips has no Argon2id compiled in
+// (see kdf_argon2.go) and always uses PBKDF2-SHA256.
 //
 // The work factors are far below the production floor and rely on the bypass
 // TestMain installs. Tests that are ABOUT a specific KDF must name it directly
 // rather than go through this helper.
 func newTestStrategy(passphrase []byte) (*SoftwareStrategy, error) {
-	return NewSoftwareStrategyWithParams(context.Background(), passphrase, 1, 64*1024, 1)
+	p := testKDFParams()
+	if testKDFVersion == KDFPbkdf2SHA256 {
+		return NewSoftwareStrategyFIPS(context.Background(), passphrase, p.Iterations)
+	}
+	return NewSoftwareStrategyWithParams(context.Background(), passphrase, p.Time, p.Memory, p.Threads)
 }
 
 // testKDFVersion is the KDF version newTestStrategy seals with, for tests that
 // assert on the version stamped into SealedRootKey.Metadata. It is also the KDF
-// that build-neutral derivation tests exercise.
-const testKDFVersion = KDFArgon2id
+// that build-neutral derivation tests exercise. It is chosen once, at start, so
+// a test that changes GOFIPS140 does not change it.
+var testKDFVersion = selectTestKDFVersion()
+
+func selectTestKDFVersion() KDFVersion {
+	if FIPSEnabled() {
+		return KDFPbkdf2SHA256
+	}
+	return KDFArgon2id
+}
 
 // testKDFParams are cheap parameters for testKDFVersion.
 func testKDFParams() KDFParams {
+	if testKDFVersion == KDFPbkdf2SHA256 {
+		return KDFParams{Iterations: 1000, KeyLen: 32, SaltLen: 32}
+	}
 	return KDFParams{Time: 1, Memory: 64 * 1024, Threads: 1, KeyLen: 32, SaltLen: 32}
 }
 
@@ -55,9 +72,14 @@ func assertDefaultKDFVersionOutsideFIPS(t *testing.T) {
 }
 
 // assertArgon2idBaseline pins what this build does with Argon2id when FIPS is
-// NOT requested: it derives normally, because the deriver is compiled in.
+// NOT requested: it derives normally, because the deriver is compiled in. When
+// the process is in FIPS mode from the start, the baseline is the refusal.
 func assertArgon2idBaseline(t *testing.T, pass, salt []byte) {
 	t.Helper()
+	if FIPSEnabled() {
+		assertArgon2idRefusedUnderFIPS(t, pass, salt)
+		return
+	}
 	if _, err := DeriveKey(pass, salt, KDFArgon2id, DefaultKDFParams()); err != nil {
 		t.Fatalf("DeriveKey(Argon2id) outside FIPS: %v", err)
 	}
@@ -109,9 +131,14 @@ func assertChaChaRefusedUnderFIPS(t *testing.T) {
 
 // assertChaChaOutsideFIPS pins that a normal build still offers ChaCha20 when
 // FIPS is not requested. The FIPS constraint is about approval, not about
-// removing the algorithm from a non-FIPS deployment.
+// removing the algorithm from a non-FIPS deployment. An active FIPS module
+// cannot be switched off by the environment, so there the test is skipped.
 func assertChaChaOutsideFIPS(t *testing.T) {
 	t.Helper()
+	if fips140.Enabled() {
+		t.Skip("the Go FIPS 140 module is active in this process: there is no " +
+			"mode outside FIPS in which ChaCha20 could be offered")
+	}
 	cfg := BarrierConfig{Algorithm: AlgChaCha20Poly1305, DeploymentID: 1}
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("validate(ChaCha20) outside FIPS = %v, want nil", err)
