@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -40,6 +41,8 @@ import (
 //   * dropping the step that covers the one tree already exempt from
 //     approved-only, which would turn a documented exemption into no coverage
 //     at all.
+//   * dropping the run under the certified module version, or the one under
+//     `latest`, or naming a second certified version somewhere.
 //
 // These tests are cheap and static: they read the Makefile and the workflow as
 // text. They do not run the toolchain, and they say nothing about whether the
@@ -58,7 +61,18 @@ var (
 	// word boundary is load-bearing: "on" is a prefix of "only", so a substring
 	// test cannot tell the weakened mode from the enforcing one.
 	fipsModePattern = regexp.MustCompile(`GODEBUG=fips140=([a-z]+)\b`)
+
+	// fipsModulePattern captures the module a run selects with GOFIPS140.
+	fipsModulePattern = regexp.MustCompile(`\bGOFIPS140=(\S+)`)
+
+	// frozenModulePattern captures a frozen module named by GOFIPS140 in shell
+	// or YAML form. `certified` and `inprocess` are the go command's aliases for
+	// a version it chooses, so they name one too.
+	frozenModulePattern = regexp.MustCompile(`\bGOFIPS140\s*[:=]\s*["']?(v[0-9]+(?:\.[0-9]+)*|certified|inprocess)`)
 )
+
+// certifiedModule is the Makefile's reference to the one certified version.
+const certifiedModule = "$(FIPS_MODULE)"
 
 // readRepoFile reads a repository file, failing rather than skipping if it has
 // moved: a gate test that silently passes when its subject is gone is worse
@@ -110,31 +124,104 @@ func makeRecipe(t *testing.T, makefile, name string) []string {
 	return recipe
 }
 
+// fipsTestRuns returns each `go test` command of a Makefile target as one line,
+// continuations joined. Every run is judged on its own: a check over the whole
+// recipe would accept a weakened run beside a correct one.
+func fipsTestRuns(t *testing.T, makefile, name string) []string {
+	t.Helper()
+
+	recipe := strings.Join(makeRecipe(t, makefile, name), "\n")
+	recipe = strings.ReplaceAll(recipe, "\\\n", "")
+	var runs []string
+	for _, command := range strings.Split(recipe, "\n") {
+		if strings.Contains(command, "$(GO) test") {
+			runs = append(runs, command)
+		}
+	}
+	if len(runs) == 0 {
+		t.Fatalf("Makefile target %q runs no `$(GO) test`:\n%s", name, recipe)
+	}
+	return runs
+}
+
+// TestFIPSTestTargetsRunBothModules pins that each FIPS test target runs once
+// under the certified module version and once under latest. The certified run
+// covers the module a deployment names; the latest run covers the source the
+// toolchain ships.
+func TestFIPSTestTargetsRunBothModules(t *testing.T) {
+	makefile := readRepoFile(t, makefilePath)
+
+	for _, target := range []string{"verify-fips", "verify-fips-exempt"} {
+		runs := fipsTestRuns(t, makefile, target)
+		var modules []string
+		for _, run := range runs {
+			module := "(none)"
+			if m := fipsModulePattern.FindStringSubmatch(run); m != nil {
+				module = m[1]
+			}
+			modules = append(modules, module)
+		}
+		slices.Sort(modules)
+		if want := []string{certifiedModule, "latest"}; !slices.Equal(modules, want) {
+			t.Errorf("%s runs under GOFIPS140 modules %v, want one run under each of %v:\n%s",
+				target, modules, want, strings.Join(runs, "\n"))
+		}
+	}
+}
+
+// TestOneCertifiedFIPSModule pins that the Makefile and the workflows name no
+// frozen module version but the one FIPS_MODULE holds.
+func TestOneCertifiedFIPSModule(t *testing.T) {
+	version := ""
+	makefile := readRepoFile(t, makefilePath)
+	if m := regexp.MustCompile(`(?m)^FIPS_MODULE\s*:?=\s*(v[0-9]+\.[0-9]+\.[0-9]+)\s*$`).FindStringSubmatch(makefile); m != nil {
+		version = m[1]
+	} else {
+		t.Error("Makefile defines no FIPS_MODULE holding a vX.Y.Z version; the " +
+			"certified module is no longer stated in one place.")
+	}
+
+	workflows, err := filepath.Glob(filepath.Join(filepath.Dir(fipsWorkflow), "*.y*ml"))
+	if err != nil || len(workflows) == 0 {
+		t.Fatalf("no workflow found beside %s (err %v)", fipsWorkflow, err)
+	}
+	for _, path := range append([]string{makefilePath}, workflows...) {
+		for i, line := range strings.Split(readRepoFile(t, path), "\n") {
+			for _, m := range frozenModulePattern.FindAllStringSubmatch(line, -1) {
+				if m[1] != version {
+					t.Errorf("%s:%d names GOFIPS140 module %s, want only the Makefile's FIPS_MODULE (%q):\n%s",
+						path, i+1, m[1], version, strings.TrimSpace(line))
+				}
+			}
+		}
+	}
+}
+
 // TestVerifyFIPSRunsApprovedOnly pins the mode string in the compliance target.
 // fips140=on would leave the job green on a non-approved primitive, which is
 // the regression the target exists to prevent.
 func TestVerifyFIPSRunsApprovedOnly(t *testing.T) {
-	recipe := strings.Join(makeRecipe(t, readRepoFile(t, makefilePath), "verify-fips"), "\n")
-
-	// Matched as a whole word rather than by substring: "fips140=on" is a
-	// PREFIX of "fips140=only", so a Contains check for the weakened mode
-	// reports every correct recipe as broken.
-	mode := fipsModePattern.FindStringSubmatch(recipe)
-	if mode == nil {
-		t.Fatalf("verify-fips sets no GODEBUG=fips140 mode:\n%s\n\n"+
-			"Without one the module is not enforcing, and the target tests "+
-			"nothing a plain `go test` does not.", recipe)
-	}
-	if mode[1] != "only" {
-		t.Errorf("verify-fips runs GODEBUG=fips140=%s, want only:\n%s\n\n"+
-			"Anything short of `only` permits non-approved algorithms -- MD5, "+
-			"SHA-1 and arbitrary-IV AES-GCM all succeed -- so the compliance gate "+
-			"would report green on exactly what it exists to catch.", mode[1], recipe)
-	}
-	if !strings.Contains(recipe, "-tags fips") {
-		t.Errorf("verify-fips does not pass -tags fips:\n%s\n\n"+
-			"Untagged, the non-approved algorithms are still compiled in and the "+
-			"gate proves only that nothing happened to call one.", recipe)
+	for _, run := range fipsTestRuns(t, readRepoFile(t, makefilePath), "verify-fips") {
+		// Matched as a whole word rather than by substring: "fips140=on" is a
+		// PREFIX of "fips140=only", so a Contains check for the weakened mode
+		// reports every correct recipe as broken.
+		mode := fipsModePattern.FindStringSubmatch(run)
+		if mode == nil {
+			t.Fatalf("verify-fips sets no GODEBUG=fips140 mode:\n%s\n\n"+
+				"Without one the module is not enforcing, and the target tests "+
+				"nothing a plain `go test` does not.", run)
+		}
+		if mode[1] != "only" {
+			t.Errorf("verify-fips runs GODEBUG=fips140=%s, want only:\n%s\n\n"+
+				"Anything short of `only` permits non-approved algorithms -- MD5, "+
+				"SHA-1 and arbitrary-IV AES-GCM all succeed -- so the compliance gate "+
+				"would report green on exactly what it exists to catch.", mode[1], run)
+		}
+		if !strings.Contains(run, "test -tags fips") {
+			t.Errorf("verify-fips does not pass -tags fips:\n%s\n\n"+
+				"Untagged, the non-approved algorithms are still compiled in and the "+
+				"gate proves only that nothing happened to call one.", run)
+		}
 	}
 }
 
@@ -174,11 +261,12 @@ func TestFIPSExclusionIsOneDocumentedTree(t *testing.T) {
 	// The deny-list is applied with grep -v. A second filter would shrink the
 	// gate just as effectively as a second FIPS_EXCLUDED entry, and would not
 	// show up in the assignment above.
-	recipe := strings.Join(makeRecipe(t, makefile, "verify-fips"), "\n")
-	if n := strings.Count(recipe, "grep -v"); n != 1 {
-		t.Errorf("verify-fips applies %d `grep -v` filters, want exactly 1:\n%s\n\n"+
-			"One filter, one documented exemption. A second one narrows the gate "+
-			"without touching FIPS_EXCLUDED.", n, recipe)
+	for _, run := range fipsTestRuns(t, makefile, "verify-fips") {
+		if n := strings.Count(run, "grep -v"); n != 1 {
+			t.Errorf("verify-fips applies %d `grep -v` filters in one run, want exactly 1:\n%s\n\n"+
+				"One filter, one documented exemption. A second one narrows the gate "+
+				"without touching FIPS_EXCLUDED.", n, run)
+		}
 	}
 }
 
@@ -228,32 +316,32 @@ func TestQUICTransportIsInsideApprovedOnly(t *testing.T) {
 // it still passes its suite.
 func TestExcludedTreeIsStillGated(t *testing.T) {
 	makefile := readRepoFile(t, makefilePath)
-	recipe := strings.Join(makeRecipe(t, makefile, "verify-fips-exempt"), "\n")
-
-	if !strings.Contains(recipe, "$(FIPS_EXCLUDED)") {
-		t.Errorf("verify-fips-exempt does not run $(FIPS_EXCLUDED):\n%s\n\n"+
-			"It must name the same variable verify-fips excludes, so the two "+
-			"targets are a partition by construction rather than by coincidence.",
-			recipe)
-	}
-	// `on` is what this tree is expected to run at today and `only` is where it
-	// would go if x/crypto/ocsp ever stopped needing the exemption -- or if the
-	// OCSP path were excluded from the run some other way -- so both pass. Anything else -- no mode, or fips140=off -- means the
-	// excluded tree is not gated at all.
-	switch mode := fipsModePattern.FindStringSubmatch(recipe); {
-	case mode == nil:
-		t.Errorf("verify-fips-exempt sets no GODEBUG=fips140 mode:\n%s\n\n"+
-			"Then it is an ordinary `go test` run and the excluded tree is not "+
-			"gated at all.", recipe)
-	case mode[1] != "on" && mode[1] != "only":
-		t.Errorf("verify-fips-exempt runs GODEBUG=fips140=%s:\n%s\n\n"+
-			"Only `on` or `only` load the Go Cryptographic Module; anything else "+
-			"leaves this tree ungated.", mode[1], recipe)
-	}
-	if !strings.Contains(recipe, "-tags fips") {
-		t.Errorf("verify-fips-exempt does not pass -tags fips:\n%s\n\n"+
-			"The tagged build of the transport would then never run its tests "+
-			"anywhere, and the FIPS curve list could break unnoticed.", recipe)
+	for _, run := range fipsTestRuns(t, makefile, "verify-fips-exempt") {
+		if !strings.Contains(run, "$(FIPS_EXCLUDED)") {
+			t.Errorf("verify-fips-exempt does not run $(FIPS_EXCLUDED):\n%s\n\n"+
+				"It must name the same variable verify-fips excludes, so the two "+
+				"targets are a partition by construction rather than by coincidence.",
+				run)
+		}
+		// `on` is what this tree is expected to run at today and `only` is where it
+		// would go if x/crypto/ocsp ever stopped needing the exemption -- or if the
+		// OCSP path were excluded from the run some other way -- so both pass. Anything else -- no mode, or fips140=off -- means the
+		// excluded tree is not gated at all.
+		switch mode := fipsModePattern.FindStringSubmatch(run); {
+		case mode == nil:
+			t.Errorf("verify-fips-exempt sets no GODEBUG=fips140 mode:\n%s\n\n"+
+				"Then it is an ordinary `go test` run and the excluded tree is not "+
+				"gated at all.", run)
+		case mode[1] != "on" && mode[1] != "only":
+			t.Errorf("verify-fips-exempt runs GODEBUG=fips140=%s:\n%s\n\n"+
+				"Only `on` or `only` load the Go Cryptographic Module; anything else "+
+				"leaves this tree ungated.", mode[1], run)
+		}
+		if !strings.Contains(run, "test -tags fips") {
+			t.Errorf("verify-fips-exempt does not pass -tags fips:\n%s\n\n"+
+				"The tagged build of the transport would then never run its tests "+
+				"anywhere, and the FIPS curve list could break unnoticed.", run)
+		}
 	}
 }
 
