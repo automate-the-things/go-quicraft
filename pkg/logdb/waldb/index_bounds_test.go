@@ -49,32 +49,30 @@ func TestIndexBoundsEmpty(t *testing.T) {
 	requireIndexBounds(t.Context(), t, newIndex(), 0, 0, 0)
 }
 
-// TestIndexBoundsMatchesFirstLastLen checks Bounds agrees field for field
-// with First, Last and Len after appending Index 1..10.
-func TestIndexBoundsMatchesFirstLastLen(t *testing.T) {
+// TestIndexBoundsMatchesAppended checks Bounds reports the first and the last
+// appended entry field for field, and agrees with Last, after appending Index
+// 1..10.
+func TestIndexBoundsMatchesAppended(t *testing.T) {
 	idx := newIndex()
+	var appended []indexEntry
 	for i := uint64(1); i <= 10; i++ {
-		idx.Append(indexEntry{Index: i, Term: i, SegmentID: i % 3, Offset: int64(i * 64), Size: 64})
+		e := indexEntry{Index: i, Term: i, SegmentID: i % 3, Offset: int64(i * 64), Size: 64}
+		appended = append(appended, e)
+		idx.Append(e)
 	}
 	first, last, count := idx.Bounds()
-	wantFirst, ok := idx.First()
-	if !ok {
-		t.Fatal("First: got ok=false on a non-empty index")
+	if first != appended[0] {
+		t.Fatalf("Bounds first: got %+v, want %+v", first, appended[0])
 	}
-	wantLast, ok := idx.Last()
-	if !ok {
-		t.Fatal("Last: got ok=false on a non-empty index")
+	if want := appended[len(appended)-1]; last != want {
+		t.Fatalf("Bounds last: got %+v, want %+v", last, want)
 	}
-	if first != wantFirst {
-		t.Fatalf("Bounds first: got %+v, First %+v", first, wantFirst)
+	if count != len(appended) {
+		t.Fatalf("Bounds count: got %d, want %d", count, len(appended))
 	}
-	if last != wantLast {
-		t.Fatalf("Bounds last: got %+v, Last %+v", last, wantLast)
+	if got, ok := idx.Last(); !ok || got != last {
+		t.Fatalf("Last: got %+v ok=%v, Bounds last %+v", got, ok, last)
 	}
-	if count != idx.Len() {
-		t.Fatalf("Bounds count: got %d, Len %d", count, idx.Len())
-	}
-	requireIndexBounds(t.Context(), t, idx, 1, 10, 10)
 }
 
 // TestIndexBoundsAfterOverwriteAndCompact checks Bounds after an overwrite
@@ -130,13 +128,9 @@ func TestIndexBoundsConcurrentAppendCompact(t *testing.T) {
 		defer wg.Done()
 		started.Done()
 		for ctx.Err() == nil {
-			last, ok := idx.Last()
-			if !ok || last.Index <= 1 {
-				continue
-			}
-			// Only the compactor moves First, so an upTo at or above it
-			// removes at least one entry.
-			if first, ok := idx.First(); ok && first.Index <= last.Index-1 {
+			// Only the compactor moves the first entry, so an upTo at or
+			// above it removes at least one entry.
+			if first, last, count := idx.Bounds(); count > 1 && first.Index <= last.Index-1 {
 				idx.Compact(last.Index - 1)
 				compactions.Add(1)
 			}

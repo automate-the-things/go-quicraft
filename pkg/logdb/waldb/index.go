@@ -97,22 +97,6 @@ func (idx *index) appendLocked(e indexEntry) {
 	idx.entries = append(idx.entries[:pos], e)
 }
 
-// Lookup finds the indexEntry for the given Raft log index using binary
-// search. Returns the entry and true if found, or a zero-valued entry
-// and false if no entry with that index exists.
-func (idx *index) Lookup(raftIndex uint64) (indexEntry, bool) {
-	idx.mu.RLock()
-	defer idx.mu.RUnlock()
-
-	pos := sort.Search(len(idx.entries), func(i int) bool {
-		return idx.entries[i].Index >= raftIndex
-	})
-	if pos < len(idx.entries) && idx.entries[pos].Index == raftIndex {
-		return idx.entries[pos], true
-	}
-	return indexEntry{}, false
-}
-
 // Range returns all indexEntry values whose Raft log index is in [low, high).
 // Returns nil if no entries fall within the range.
 //
@@ -174,23 +158,6 @@ func (idx *index) Compact(upTo uint64) {
 	idx.entries = idx.entries[:remaining]
 }
 
-// Len returns the number of entries currently in the index.
-func (idx *index) Len() int {
-	idx.mu.RLock()
-	defer idx.mu.RUnlock()
-	return len(idx.entries)
-}
-
-// First returns the first (lowest-index) entry or false if the index is empty.
-func (idx *index) First() (indexEntry, bool) {
-	idx.mu.RLock()
-	defer idx.mu.RUnlock()
-	if len(idx.entries) == 0 {
-		return indexEntry{}, false
-	}
-	return idx.entries[0], true
-}
-
 // Last returns the last (highest-index) entry or false if the index is empty.
 func (idx *index) Last() (indexEntry, bool) {
 	idx.mu.RLock()
@@ -203,9 +170,8 @@ func (idx *index) Last() (indexEntry, bool) {
 
 // Bounds returns the first entry, last entry, and entry count under a single
 // lock acquisition, so callers deriving a range from all three see one
-// consistent snapshot instead of racing First/Last/Len against a concurrent
-// append or compaction. count == 0 means the index is empty and both entries
-// are zero-valued.
+// consistent snapshot that no concurrent append or compaction can split.
+// count == 0 means the index is empty and both entries are zero-valued.
 func (idx *index) Bounds() (first, last indexEntry, count int) {
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
