@@ -4456,8 +4456,8 @@ func NewHost(cfg config.HostConfig, opts ...HostOption) (*Host, error) {
 		return nil, err
 	}
 
-	// Shared disk full flag set by the WAL's disk monitor callback and
-	// read by Host.HealthCheck(). Allocated before the WAL is opened so
+	// Shared disk full flag, published by diskFullState from the WAL's
+	// monitor and the proposal gate, read by Host.HealthCheck(). Allocated before the WAL is opened so
 	// the callback closure captures the same atomic as the Host struct.
 	var diskFullFlag atomic.Bool
 	// diskGate refuses proposals below the WAL's own full threshold; built
@@ -6015,7 +6015,8 @@ func (h *Host) StartShard(members map[uint64]string, join bool, create sm.Create
 
 	// Recover SM state from a persisted snapshot on restart.
 	//
-	// There are three cases, distinguished by SM kind and Open()'s result:
+	// There are four cases, distinguished by SM kind, Open()'s result and
+	// the local snapshot record:
 	//
 	//  1. On-disk SM whose Open() returns lastApplied > 0. Its database is
 	//     authoritative and already reflects every applied entry. The local
@@ -7076,7 +7077,8 @@ lookup:
 // after which result MUST NOT be used.
 //
 // Use SyncReadBuf on hot paths where the result is immediately consumed (e.g.,
-// serialized into a response) to eliminate per-call heap allocation. For
+// serialized into a response) to avoid allocating the result buffer on each
+// call. The call still makes small allocations, such as the release function. For
 // queries that are not []byte or where the underlying SM does not implement
 // sm.NALookupInto, the method falls back to a standard allocation.
 //
@@ -7805,8 +7807,8 @@ func (h *Host) ReadIndex(ctx context.Context, shardID uint64) (*RequestState, er
 
 	// Generate a unique key for correlating this read request through
 	// the raft pipeline. The key is carried in the ReadIndex message's
-	// Hint field and returned in ReadyToRead.Key. Uses a dedicated
-	// counter separate from proposals and snapshots to avoid contention.
+	// Hint field and returned in ReadyToRead.Key. It is a random draw (see
+	// nextRequestKey).
 	readKey := nextRequestKey()
 
 	deadline := pendingDeadline(ctx)
@@ -8743,8 +8745,8 @@ func (h *Host) ShardReadReady(shardID uint64) (leaderID, term uint64, ready bool
 // follower, it returns *InvalidMemberError. A removed replica, an observer
 // and a witness are each rejected with *InvalidMemberError, and a replica
 // this shard has never seen with *ReplicaNotFoundError. Naming the current
-// leader is an idempotent no-op success. On a leader whose shard has failed
-// it returns ErrShardFailed, whatever the target.
+// leader is an idempotent no-op success. On a replica whose shard has failed,
+// leader or not, it returns ErrShardFailed, whatever the target.
 //
 // This is otherwise fire-and-forget: once the target validates, the method
 // returns immediately and the transfer completes asynchronously via the raft
@@ -9128,7 +9130,7 @@ func (h *Host) ResumeShard(ctx context.Context, shardID uint64) error {
 // A request made when nothing has been applied since the last recorded
 // snapshot is a no-op: it is accepted, writes nothing, and resolves with
 // Value 0 and no error. An export request in that state fails instead,
-// with a *SnapshotFailedError whose cause is ErrSnapshotIndexNotAdvanced,
+// with a *SnapshotFailedError whose cause, an engine error, is not exported,
 // because the export it asked for cannot be produced. Each shard runs one
 // snapshot at a time: a request made while another is still in flight
 // returns ErrSnapshotInProgress without being queued, so of two concurrent
@@ -10769,6 +10771,18 @@ func (h *Host) advanceImportLogFloor(shardID, replicaID, index uint64) error {
 	// the floor is already advanced (a re-import of the same artifact is then
 	// refused as out of date). Log it for the operator instead.
 	if compactErr := h.logdb.Compact(shardID, replicaID); compactErr != nil {
+		// A compaction that stopped the log store (a failed directory flush
+		// after its unlinks) still leaves the restore complete, but the whole
+		// store has stopped: every later write of every shard of this host is
+		// refused until the host restarts. Say so: the
+		// warning below would read as if nothing needed doing.
+		if errors.Is(compactErr, waldb.ErrDBPoisoned) {
+			h.logger.Error("imported snapshot recorded and log floor advanced, but "+
+				"the log store has stopped after WAL segment garbage collection; "+
+				"no shard of this host can write until the host is restarted",
+				"shard_id", shardID, "replica_id", replicaID, "error", compactErr)
+			return nil
+		}
 		h.logger.Warn("imported snapshot recorded and log floor advanced, but WAL "+
 			"segment garbage collection failed; the restore is complete and the "+
 			"obsolete segments will be reclaimed by a later compaction",
@@ -15210,9 +15224,12 @@ func (e *HostInitError) Unwrap() error {
 // map — silently drops the witnesses, observers, Removed tombstones, committed
 // identities and replicated policies the shard agreed on.
 //
-// The remedy is operational: restore this replica's data directory from a
-// backup, or wipe it and re-add the replica with join=true so it receives the
-// configuration by replication.
+// The remedy is operational: replace the replica. Remove it from the shard and
+// add a new one with a new replica ID and a new key, started with join=true so
+// it receives the configuration by replication. Do not restore this replica's
+// data directory from a backup, and do not start it again under its old replica
+// ID, on empty storage either: it may have acknowledged entries or cast votes
+// that it no longer holds.
 type BootstrapEntryMissingError struct {
 	// Index is the log index inspected (raft.BootstrapMembershipIndex).
 	Index uint64
@@ -15570,9 +15587,10 @@ func newProposalDiskGate(cfg config.HostConfig, gateOpts []waldb.DiskMonitorOpti
 // and then reads the flag either monitor sets. It does not republish the
 // gate's refusal into the flag: a stale refusal stored after a concurrent
 // recovery would keep the flag set with no transition left to clear it. The
-// gate publishes its own transitions under its mutex, and HealthCheck reads
-// the gate's Full state, so DiskOK stays false while the gate refuses even
-// after the WAL's monitor (with its higher threshold) has recovered.
+// gate publishes its own transitions under its mutex. HealthCheck reads only
+// the flag, the state diskFullState reconciles from both monitors' newest
+// samples, so DiskOK can recover on a newer healthy WAL sample while the
+// gate's latch still refuses until the next proposal re-samples it.
 func (h *Host) proposalDiskFull() bool {
 	if h.diskGate != nil && h.diskGate.MaybeCheck() != nil {
 		return true

@@ -39,8 +39,9 @@ generation. The design priorities are:
 - **Bounded sizes.** Every variable-length field is validated against a
   hard limit during unmarshal before any allocation occurs. This prevents
   memory exhaustion from crafted payloads. The same limits are applied on
-  the **write** side, so no type in this package can emit bytes its own
-  decoder refuses.
+  the **write** side, with two exceptions the encoder leaves to its caller:
+  the `BinVer` window (`MessageBatch`, `SnapshotChunk`) and `MaxBatchSize`
+  (`MessageBatch`).
 
 - **Hand-written codecs.** Every type implements `MarshalTo(buf []byte)
   (int, error)` and `UnmarshalFrom(buf []byte) (int, error)`. No
@@ -329,7 +330,7 @@ the conversion.
 
 ### Message.Origin is not on the wire
 
-`Message` carries a twelfth field, `Origin` (`MessageOrigin`, a `uint8`),
+`Message` also carries a field, `Origin` (`MessageOrigin`, a `uint8`),
 which is **process-local and deliberately absent from the layout**.
 `MarshalTo` never writes it, `UnmarshalFrom` sets it to `OriginRemote`
 explicitly, and `Reset` zeroes it. `OriginRemote` is the zero value, so a
@@ -412,9 +413,11 @@ leader-exec router and never reach Raft. They reuse the fixed fields:
 | `Reject`   | —                                              | set when the request was refused or not answered  |
 | `Entries`  | exactly one; `Cmd` is the request              | exactly one; `Cmd` is the reply or error text     |
 
-Refusal statuses: 1 not leader in that term, or shard stopped or failed (not
-executed), 2 deposed, or shard stopped or failed, while executing (term spent), 3 no handler registered (sent only by the
-ready leader of that term), 4 handler failed (text in `Cmd`), 5 busy (not
+Refusal statuses: 1 not leader in that term, or shard stopped or failed, or the
+request's time budget ended before the leader was ready (not executed),
+2 deposed, or shard stopped or failed, while executing (term spent), 3 no
+handler registered (sent only by the ready leader of that term), 4 handler failed or the reply is over the leader's
+payload limit (text in `Cmd`), 5 busy (not
 executed), 6 shard paused and 7 barrier sealed (both not executed), 8 request
 over the leader's payload limit (not executed; sent only by the ready leader
 of that term; `Cmd` is the request size and the limit, 8 bytes each,
@@ -546,8 +549,8 @@ The receiver validates fields in order during `UnmarshalFrom`:
    must not exceed them), so a short frame claiming thousands of requests
    cannot drive the slice allocation before failing. Without it a 40-byte
    frame claiming 10,000 requests allocates roughly 3 MB before the
-   decode fails, and the transport's receive-memory budget charges only the
-   frame length.
+   decode fails, while the transport's receive-memory budget charges that
+   frame only 320 bytes (eight times its length).
 
 4. **Cumulative size**: after unmarshaling each message, the running byte
    offset is checked against `MaxBatchSize` (64 MB). Exceeding returns
@@ -736,7 +739,7 @@ The layout, at version **1**:
 |--------|------|------------------------------|--------|--------------------------------------|
 | 0      | 1    | Version                      | uint8  | Layout version byte (1)              |
 | 1      | 8    | ConfigChangeID               | uint64 | Log index that produced this config  |
-| 9      | 8    | MaxWitnesses                 | uint64 | Replicated witness cap (0 = none)    |
+| 9      | 8    | MaxWitnesses                 | uint64 | Replicated witness cap (0 = no explicit cap) |
 | 17     | 8    | RequireFullReplicaMajority   | bool   | Replicated full-replica-majority policy |
 | 25     | 8    | SessionExpiryEntries         | uint64 | Replicated session inactivity threshold |
 | 33     | 8    | MaxTotalSessions             | uint64 | Replicated cap on registered sessions |
@@ -935,15 +938,18 @@ entry. It describes a membership change operation.
 
 | Offset | Size | Field                      | Type   | Description                     |
 |--------|------|----------------------------|--------|---------------------------------|
-| 0      | 8    | ConfigChangeID             | uint64 | Log index of this change        |
+| 0      | 8    | ConfigChangeID             | uint64 | Configuration the change is made against: the shard's current `Membership.ConfigChangeID`. A mismatch is refused as stale. 0 skips the check unless `MustMatchConfigChangeID` is set |
 | 8      | 8    | Type                       | uint64 | See the type table below        |
 | 16     | 8    | ReplicaID                  | uint64 | Target replica (0 for `UpdateWitnessPolicy` and `UpdateWireVersion`) |
-| 24     | 4+N  | Address                    | string | Network address (empty for remove) |
+| 24     | 4+N  | Address                    | string | Network address (empty for `RemoveNode`, `UpdateWitnessPolicy` and `UpdateWireVersion`) |
 | 28+N   | 8    | Initialize                 | bool   | Needs initial state flag        |
 | 36+N   | 8    | MaxWitnesses               | uint64 | New witness cap for `UpdateWitnessPolicy` |
 | 44+N   | 8    | RequireFullReplicaMajority | bool   | New policy for `UpdateWitnessPolicy` |
 | 52+N   | 8    | WireVersion                | uint64 | New committed wire version for `UpdateWireVersion`; 0 otherwise |
 | 60+N   | 4+M  | NodeIdentity               | string | Committed node identity (always present; `M` may be 0) |
+
+`MustMatchConfigChangeID` is an in-memory field and is never encoded. It makes
+the check apply even when `ConfigChangeID` is 0.
 
 Fixed portion: `configChangeFixedSize = 7*8 + 4 = 60 bytes`
 (`pkg/proto/configchange.go`): the seven uint64-width fields plus the
@@ -1181,6 +1187,8 @@ it checks the destination buffer size **first**, so a short buffer reports
 validate `BinVer`: the reader's version gate has to be exercisable by a test
 that marshals an unstamped chunk, and both production producers
 (`emptySnapshotChunk`, `forEachSnapshotChunk`) already stamp `WireVersion`.
+The transport then overwrites `BinVer` and `DeploymentID` on every chunk with
+the values of the stream it is sent on.
 
 ## State machine type constants
 
@@ -1204,7 +1212,8 @@ persists is `logdb.Bootstrap` (`pkg/logdb/types.go`), written through
 
 | Constant                  | Value      | Enforced In              | Description                      |
 |---------------------------|------------|--------------------------|----------------------------------|
-| `WireVersion`             | 1          | `MessageBatch.UnmarshalFrom`, `SnapshotChunk.UnmarshalFrom` | Current transport wire format version (closed set with `PreviousWireVersion`) |
+| `WireVersion`             | 1          | `MessageBatch` and `SnapshotChunk`: `UnmarshalFromWindow` (used by the transport) and `UnmarshalFrom` | Current transport wire format version (closed set with `PreviousWireVersion`) |
+| `PreviousWireVersion`     | 1          | as `WireVersion`         | The previous release's version, the second member of the accepted set |
 | `MaxEntrySize`            | 8 MB       | `Entry` (both codecs)    | Max `Entry.Cmd` payload          |
 | `MaxBatchSize`            | 64 MB      | `MessageBatch.UnmarshalFrom` | Max cumulative batch size    |
 | `MaxAddressLength`        | 256 bytes  | `getString`, `getMap`, `checkWritableMap` | Max node address string |
@@ -1216,10 +1225,12 @@ persists is `logdb.Bootstrap` (`pkg/logdb/types.go`), written through
 | `MaxEntriesPerMessage`    | 10,000     | `Message` (both codecs)  | Max log entries per message      |
 | `MaxMembershipEntries`    | 10,000     | `getMap`, `getBoolMap`, `checkWritable*` | Max entries per membership map |
 | `MaxDecodeMemoryFactor`   | 8          | not checked by the codec; the transport charges each frame at this multiple | Heap bytes one decode may allocate, as a multiple of the frame's wire length |
+| `MaxTerm`, `MaxLogIndex`  | `math.MaxUint64 - 1024` | not checked by the decoder; enforced where a term, index or snapshot is admitted | Exclusive upper bounds |
 
-All limits are validated **before** allocation during `UnmarshalFrom`.
-This prevents a crafted payload from exhausting memory by claiming a
-large count and triggering a proportional `make()`.
+Every limit except `MaxBatchSize` is validated **before** the allocation it
+bounds; `MaxBatchSize` is checked after each decoded message. This
+prevents a crafted payload from exhausting memory by claiming a large count and
+triggering a proportional `make()`.
 
 `MaxMessagesPerBatch`, `MaxEntriesPerMessage` and `MaxMembershipEntries` are
 **exported** because they are properties of the wire protocol, not of the
@@ -1232,9 +1243,9 @@ Producers MUST bound themselves by these values.
 A wire-byte budget is not a memory budget. The decoded form of a frame is
 materially larger than the frame: a 100-byte heartbeat becomes a 312-byte
 `Message` in a slice, and a membership map entry costs 12 bytes on the wire
-and roughly 57 in a Go map. The transport therefore reserves the frame
-length times this factor against `MaxMessageReceiveMemory` before reading the
-body (`proto.DecodeCharge`, and `proto.FrameDecodeCharge` for a frame plus its
+and, in a Go map, roughly 57 in slot arrays and about 62 measured. The transport
+therefore reserves the frame length times this factor against
+`MaxMessageReceiveMemory` before reading the body (`proto.DecodeCharge`, and `proto.FrameDecodeCharge` for a frame plus its
 decompression delta), so that budget bounds the heap decoded frames can occupy
 rather than the bytes read. The default budget is four maximum-size frames at
 that charge, 512 MB, which admits at most 64 MB of frames in flight.
@@ -1298,15 +1309,16 @@ offset += putString(buf[offset:], s.Filepath)
 
 Every `UnmarshalFrom` validates input before use:
 
-1. **Minimum size check.** The buffer must be at least as large as the
-   fixed header before reading any field.
+1. **Minimum size check.** Each fixed block is length-checked before it is
+   read. `MessageBatch` and `Membership` check their version as soon as its
+   bytes are present, before the rest of the header.
 
 2. **Count/length limits.** Variable-length counts are checked against
    hard limits before allocation (`MaxEntrySize`, `MaxMessagesPerBatch`,
    `MaxEntriesPerMessage`, `MaxMembershipEntries`, `MaxAddressLength`).
 
-3. **Enum validation.** `Entry.Type` and `Message.Type` are checked
-   against the known range after decoding.
+3. **Enum validation.** `Entry.Type`, `Message.Type` and
+   `ConfigChange.Type` are checked against the known range after decoding.
 
 4. **Cumulative size tracking.** `MessageBatch.UnmarshalFrom` tracks the
    running byte offset and validates against `MaxBatchSize` after each
@@ -1317,12 +1329,13 @@ Every `UnmarshalFrom` validates input before use:
 
 ### Error types
 
-All errors are package-level sentinel values (not `fmt.Errorf`):
+Except for the two typed errors below, all errors are package-level sentinel
+values (not `fmt.Errorf`):
 
 | Error                          | Condition                                        |
 |--------------------------------|--------------------------------------------------|
 | `ErrBufferTooSmall`            | Input buffer shorter than required                |
-| `ErrInvalidEntryType`          | Unknown `Entry.Type` (after masking)              |
+| `ErrInvalidEntryType`          | Unknown `Entry.Type` (after masking), or a reserved upper bit of the type field is set |
 | `ErrInvalidMessageType`        | Unknown `Message.Type`                            |
 | `ErrInvalidConfigChangeType`   | `ConfigChange.Type` above `UpdateWireVersion`     |
 | `ErrAddressTooLong`            | Address string exceeds `MaxAddressLength`         |
@@ -1340,6 +1353,11 @@ All errors are package-level sentinel values (not `fmt.Errorf`):
 | `ErrLogIndexOutOfRange`        | `Snapshot.CheckBounds`: `Index` at or above `MaxLogIndex` |
 | `ErrTermOutOfRange`            | `Snapshot.CheckBounds`: `Term` at or above `MaxTerm` |
 | `ErrUnsupportedVersion`        | `BinVer` outside the wire window, or a `Membership` section version byte outside its accepted set |
+
+Raft also returns `ErrLogIndexOutOfRange` and `ErrTermOutOfRange` for persisted
+state that is out of range, `ErrLogIndexOutOfRange` for a proposed or
+replicated batch that would pass `MaxLogIndex`, and `ErrTermOutOfRange` for a
+replicated entry whose term is 0 or above the leader's.
 
 Two errors are typed rather than sentinel, and each matches a sentinel under
 `errors.Is`:
@@ -1547,6 +1565,12 @@ happens to hold the same value, gated on the closed set
 `ValidateFrameHeaderWindow`, and is documented in
 [Transport](../quic-transport/engineering.md).
 
+`Length` is **big-endian**, unlike the little-endian integers inside the
+payload. It may not exceed `MaxFrameSize` (16 MB), so a sender splits a batch
+to fit one frame long before `MaxBatchSize` (64 MB) applies. Snapshot headers
+and chunks use the same frame header. The payload may be Snappy-compressed, as
+`FlagCompressed` marks.
+
 **Persisted-scoped: the `Membership` version byte = 1.** Written into the
 `EntryInitialMembership` entry at log index 1 and into the exported snapshot
 artifact header. Those bytes outlive the process, and the binary, that
@@ -1643,7 +1667,7 @@ constants](#size-limits-and-constants) is a compile-time constant and part of
 the protocol, not a tunable: a producer that raises one locally emits payloads
 every peer rejects.
 
-Two configuration values elsewhere interact with this package and are worth
+Three configuration values elsewhere interact with this package and are worth
 naming so they are not mistaken for wire fields:
 
 | Setting | Owner | Relationship |
@@ -1672,6 +1696,13 @@ Targets: `make test-proto`, `make bench-proto`, `make ci-fuzz-seeds`,
 | `golden_test.go` | the encoded bytes of each layout against `testdata/golden/` |
 | `wire_layout_test.go` | the transport layout fingerprint and the `WireVersion` it was recorded at |
 | `wireversion_test.go`, `wirewindow_test.go` | both version namespaces, their accepted sets and the window rules |
+| `bounds_test.go` | `Snapshot.CheckBounds` |
+| `validation_gates_test.go` | the refusal of a chunk whose `ChunkSize` disagrees with its data |
+| `writeside_chunk_test.go`, `writeside_limits_test.go`, `writeside_types_test.go` | that the encoders refuse the sizes and types the decoders refuse |
+| `message_origin_test.go` | that `Origin` never reaches the wire and decodes as `OriginRemote` |
+| `leaderexec_test.go` | the `LeaderExec` and `LeaderExecResp` round trip |
+| `snapshotfile_contract_test.go` | the `SnapshotFile` bounds and its `Metadata` aliasing |
+| `example_test.go` | the runnable examples |
 
 **Fuzz** (build tag `quicraft_fuzz`). Thirteen targets:
 
@@ -1694,7 +1725,8 @@ unboundedly; this decoder's inputs arrive from the network.
 and take a `[]byte`; a malformed frame is constructed directly.
 
 **Fixtures**: the fuzz corpora are the fixtures, and they are checked in so a
-crash found once stays a regression test.
+crash found once stays a regression test. The byte layouts are also pinned by
+`testdata/golden/*.bin` and `testdata/wire_layout.golden`.
 
 ## Observability
 

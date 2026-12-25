@@ -2111,13 +2111,12 @@ func (p *Peer) Commit(update proto.Update) error {
 	if p.configFault != nil {
 		return p.configFault
 	}
-	// Register durable state with the LogReader FIRST. These are the only
-	// fallible steps in Commit; running them before any marker advances
-	// keeps an error fully RE-DELIVERABLE — the processed marker has not
-	// moved, so entriesToApply() will offer the same batch again. If they
-	// ran after appliedTo, a failure here would strand committed entries
-	// that can never be re-emitted (the state machine would silently miss
-	// a range while the shard kept serving reads).
+	// Register durable state with the LogReader FIRST. Only a failure in
+	// these steps leaves the update RE-DELIVERABLE: the processed marker
+	// has not moved, so entriesToApply() will offer the same batch again.
+	// If they ran after appliedTo, a failure here would strand committed
+	// entries that can never be re-emitted (the state machine would
+	// silently miss a range while the shard kept serving reads).
 	if !update.Snapshot.IsEmpty() {
 		// Without this the LogReader keeps its initial empty range and
 		// subsequent Append calls for entries after the snapshot index
@@ -2136,9 +2135,9 @@ func (p *Peer) Commit(update proto.Update) error {
 		}
 	}
 
-	// Advance the processed marker before commitUpdate, which asserts
-	// that LastApplied <= processed. Everything from here on is
-	// infallible, so the update is guaranteed to reach the apply stage.
+	// Advance the processed marker before commitUpdate, which asserts that
+	// LastApplied <= processed. From here on only processConfigChanges can
+	// fail, and that failure is terminal for the shard.
 	configChanged := false
 	if len(update.CommittedEntries) > 0 {
 		lastProcessed := update.CommittedEntries[len(update.CommittedEntries)-1].Index

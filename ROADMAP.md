@@ -52,7 +52,7 @@ model or client of its own ([SPEC](docs/SPEC.md#boundaries)).
 - **memory-enclave** — key material in go-enclave locked memory — [0.11.0-alpha](../../releases/tag/v0.11.0-alpha) — done
 - **observability** — metrics, logging and event notifications — [0.1.0-alpha](CHANGELOG.md) — done
 - **compatibility** — the format-version policy, version discriminators and upgrade notes — [CHANGELOG](CHANGELOG.md) — done
-- **rolling-upgrade-proof** — the two-build upgrade test gates transport, wire-type and version-switch changes and each release candidate — [#1465](../../issues/1465) — done
+- **rolling-upgrade-proof** — the two-build upgrade test gates transport, wire-type and version-switch changes and each release candidate — [#1465](../../issues/1465) — in progress
 - **contrib-dragonboat** — the Dragonboat compatibility layer, in its own module — [0.2.0-alpha](CHANGELOG.md) — done
 - **testing** — the suites, fault injectors, fuzzing, linearizability checks and coverage gates — [0.1.0-alpha](CHANGELOG.md) — done
 - **clusterproof-harness** — three replicas as separate processes, killed at random under load, lose no acknowledged write — [#1301](../../issues/1301) — done

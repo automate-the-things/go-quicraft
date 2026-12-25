@@ -10,7 +10,7 @@
   a failed leader returned nil for a transfer that never ran, or
   `ErrSystemBusy` once its message queue was full (#1202).
 - A snapshot export on a replica that has applied nothing fails with a
-  `*SnapshotFailedError` whose cause is `ErrSnapshotIndexNotAdvanced`; a
+  `*SnapshotFailedError`; its cause is an engine error that is not exported. A
   request without an export still completes at index 0 (#1202).
 - `errors.Is(err, ErrSnapshotSizeMismatch)` matches a
   `*SnapshotSizeMismatchError` (#1202).

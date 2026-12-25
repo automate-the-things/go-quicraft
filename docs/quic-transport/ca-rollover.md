@@ -42,7 +42,8 @@ is step 2 on its own, using the current CA.
   entries and OCSP lookups keep resolving against it, so after step 3 such a
   session stays up while its leaf is good and is closed by the next 30-second
   sweep once its leaf is revoked. The dropped CA admits no new handshake. The
-  checker releases it after the last such connection closes. In a mode that
+  checker releases it once the last such connection has closed and no loaded
+  CRL is signed by it. In a mode that
   consults CRLs, each issuer needs its own CRL loaded: under enforcement a
   leaf whose issuer signed none of the loaded CRLs is refused with
   `ErrNoCRLForIssuer`, and a live session of such a leaf is closed by the
@@ -62,7 +63,9 @@ is step 2 on its own, using the current CA.
 Let `OLD` be the CA in use and `NEW` its replacement. Each step is applied to
 **every** node before the next step starts on **any** node. Node order within
 a step does not matter. Confirm after each node that `ReloadMTLS` returned
-nil, and after each step that the shard still commits.
+nil, and after each step that the shard still commits. Commits alone do not
+prove the step: they can run on connections made before it. Also open a fresh
+mTLS connection to every node after each step, as described in step 1.
 
 1. **Trust both.** Reload every node with its current leaf and key and the
    CA bundle `OLD + NEW`. In a mode that consults CRLs, then publish a CRL
@@ -71,20 +74,34 @@ nil, and after each step that the shard still commits.
    complete file in the same directory and rename it over the old path. Do
    not append to the file in place. A poll that reads it mid-append finds
    `NEW`'s block cut off and fails the file with `ErrCRLMalformedPEM`: it logs
-   `CRL reload failed` and marks the CRL set stale, which refuses every peer
-   under enforcement until a later poll reads a complete file. A poll that
+   `CRL reload failed` and marks the CRL set stale, which under enforcement
+   refuses every new handshake and also closes live connections, until a later
+   poll reads a complete file. A poll that
    reads it before `NEW`'s begin line is complete loads `OLD`'s block alone
    and logs `CRL reloaded`. Wait for the node's next CRL
    poll (`CheckInterval`) to log `CRL reloaded` for that path, with no
    `CRL reload failed` after it. That log names the file, not the issuers it
    covered, so before step 2 starts also confirm that a `NEW`-issued peer is
    admitted: open an mTLS connection to the node's transport address with a
-   spare leaf `NEW` issued for this check. A refusal with
-   `ErrNoCRLForIssuer` means `NEW`'s CRL has not loaded; republish the file
-   and wait for another poll. Do not put `NEW`'s CRL at a new path: the
+   spare leaf `NEW` issued for this check. Judge only the TLS result, and wait
+   about a second after the dial returns: in TLS 1.3 the client side can
+   finish before the node has checked the leaf. A TLS alert (a QUIC crypto
+   error) is a refusal. The node does not log its cause; at this point the
+   likely one is that `NEW`'s CRL has not loaded, so republish the file and
+   wait for another poll. A close with an application error is not a refusal:
+   the leaf was accepted, and the node closed the connection because the probe
+   is not a member. Do not put `NEW`'s CRL at a new path: the
    running node does not read it, and step 2 then refuses `NEW`'s leaves under
    enforcement (see Revocation above). A new path takes effect only after a
    restart with it in `CRLPaths`.
+
+   In a mode that consults OCSP, also make the responder at
+   `OCSPResponderURL` answer for leaves `NEW` issues, signed by `NEW` or by a
+   delegate `NEW` issued with the OCSP-signing key usage. A node has one
+   responder URL for every issuer. Under enforcement an `unknown` or
+   unverifiable answer refuses the peer, so check that the responder returns
+   `good` for a leaf issued by `NEW` before step 2 starts. Keep it answering
+   for `OLD` until every connection admitted under `OLD` has closed.
 2. **Rotate the leaves.** Have `NEW` issue a leaf for each node's **existing**
    key, with the same SANs. Reload every node with that leaf, its key, and
    still `OLD + NEW`.
@@ -94,8 +111,9 @@ nil, and after each step that the shard still commits.
    current one's `NextUpdate` and write it into the file as before. The
    running node still verifies `OLD`'s CRL with the issuer it retained for
    the connections it admitted under `OLD`, and an expired `OLD` CRL marks
-   the whole CRL set stale, which refuses every peer under enforcement. **Do
-   not restart a node between step 3 and step 4**: a restarted node has only
+   the whole CRL set stale, which under enforcement refuses every new
+   handshake and also closes live connections.
+   **Do not restart a node between step 3 and step 4**: a restarted node has only
    the `NEW` bundle and no retained `OLD` issuer, so it cannot verify `OLD`'s
    CRL, rejects the file, marks the whole CRL set stale, and under
    enforcement refuses healthy `NEW` peers.
@@ -113,12 +131,14 @@ nil, and after each step that the shard still commits.
    leaf. Only after this reload succeeds is a restart with the `NEW`-only
    bundle safe.
 
-Without CRLs, the rollover ends at step 3: let established connections cycle
-as they normally do, and every connection authenticates against `NEW` once it
-has reconnected.
+In a mode that consults no CRLs, the rollover ends at step 3: let established
+connections cycle as they normally do, and every connection authenticates
+against `NEW` once it has reconnected. With OCSP, keep the responder answering
+for `OLD` until then.
 
-`test/integration/host/ca_rollover_test.go` runs this procedure on a live
-3-node shard under continuous proposals.
+`test/integration/host/ca_rollover_test.go` runs steps 1 to 3 on a live 3-node
+shard under continuous proposals, with revocation checking off. It does not
+cover the revocation parts of steps 1 and 3, or step 4.
 
 ## What fails if a step is skipped or misordered
 
@@ -127,7 +147,7 @@ has reconnected.
 | Step 2 on a node before step 1 reached every peer | That node's new leaf is signed by `NEW`, which some peers do not yet trust. Its new connections to those peers are refused in both directions. If that splits enough nodes, the shard loses quorum once old connections drop. |
 | Step 3 on a node before step 2 reached every peer | That node no longer trusts `OLD`, but some peers still present `OLD` leaves. Its new connections to them are refused. |
 | Restart a node after step 3 with `OLD`'s CRL block still in its CRL file | The restarted node cannot verify `OLD`'s CRL without a retained `OLD` issuer. It rejects the file, marks the whole CRL set stale, and under enforcement refuses every peer, including healthy `NEW` peers. Finish step 4 first. |
-| `OLD`'s CRL left to expire between step 3 and step 4 | The expired CRL marks the whole CRL set stale, and under enforcement every peer is refused. Keep `OLD`'s CRL fresh until step 4 removes it. |
+| `OLD`'s CRL left to expire between step 3 and step 4 | The expired CRL marks the whole CRL set stale. Under enforcement every new handshake is refused and live connections are closed. If the file expires on enough nodes, the shard loses quorum until a fresh CRL loads. Keep `OLD`'s CRL fresh until step 4 removes it. |
 | Step 3 skipped | The rollover is incomplete. Anything signed by `OLD`, including a compromised or retired `OLD`, is still trusted. |
 | Leaf re-issued for a new key | The reload is refused (`NodeIdentityChangedError`), and nothing changes. |
 | Leaf covering another member's host | The reload is refused (`SharedPeerCertificateError`), and nothing changes. |
