@@ -353,6 +353,13 @@ var (
 	// StartShard succeeds once the import returns.
 	ErrImportInProgress = errors.New("quicraft: snapshot import in progress for shard")
 
+	// ErrRelocateStale is returned by Host.RelocateReplica when the new
+	// directory does not hold the replica's recorded snapshot. The log is
+	// compacted up to that snapshot, so a copy without it misses state that
+	// exists nowhere else on this host. Copy the current directory again and
+	// repeat the call.
+	ErrRelocateStale = errors.New("quicraft: relocation target does not hold the recorded snapshot")
+
 	// ErrStopped is returned when an operation is interrupted because the
 	// shard or the engine stopped underneath it — a snapshot save or recovery
 	// abandoned because the node's stop channel closed. It is distinct from
@@ -464,6 +471,11 @@ var (
 	// when a member in the initial members map has a zero replica ID or an
 	// empty address.
 	ErrInvalidMember = errors.New("quicraft: invalid member")
+
+	// ErrInvalidNodeIdentity is returned by Host.CloseMemberConnections when
+	// the identity is not "spki:" followed by 64 hex digits, the form
+	// Host.NodeIdentity and NodeIdentityFromCertificate return.
+	ErrInvalidNodeIdentity = errors.New("quicraft: invalid node identity")
 
 	// ErrSnapshotTooLarge is the sentinel form of SnapshotTooLargeError,
 	// returned when an imported snapshot artifact exceeds the configured
@@ -1771,15 +1783,13 @@ var errRemoveDataLayoutConflict = errors.New("quicraft: RemoveData refused: the 
 // replica and report success while its snapshot survives in the other tree,
 // so RemoveData refuses before anything is retired, deleted or recorded.
 //
-// To repair, start the replica again under the DataDir its bootstrap record
-// states and make sure a new entry has been committed and applied on it (for
-// example propose a no-op or any write to the shard and wait for this replica
-// to apply it): a snapshot request on a replica whose applied index has not
-// advanced past its latest snapshot takes nothing and returns index 0, which
-// leaves the snapshot record in the old tree. Then request a snapshot and
-// confirm it reports an index greater than the one the old record held; only
-// then stop the replica and retry RemoveData. Finally delete SnapshotDir,
-// which no record references any more. It matches ErrInvalidOperation under errors.Is.
+// StartShard refuses such a replica, so it cannot be repaired by starting it.
+// To repair, copy the replica's directory from the tree that holds
+// SnapshotDir to the same place under the DataDir the bootstrap record
+// states, keeping the original, and call Host.RelocateReplica with that
+// DataDir: it checks the copy against the recorded snapshot and moves the
+// snapshot record into the bootstrap record's tree. Then retry RemoveData,
+// and finally delete the original tree, which no record references any more. It matches ErrInvalidOperation under errors.Is.
 type removeDataLayoutConflictError struct {
 	// ShardID is the shard whose data removal was refused.
 	ShardID uint64

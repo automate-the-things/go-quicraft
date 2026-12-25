@@ -8,7 +8,30 @@
 # records a fingerprint of the encoded MessageBatch and SnapshotChunk fixtures,
 # how it was derived and the WireVersion it was recorded at. When the
 # fingerprint differs between <last-release-tag> and HEAD while the version line
-# did not move, the wire layout changed without a WireVersion bump: fail.
+# did not go up (read as integers; a lower version is no bump), the wire layout
+# changed without a WireVersion bump: fail.
+#
+# Before any successful exit the gate also compares
+# pkg/proto/testdata/wire_types.golden, the message, entry and config-change
+# types this build accepts, each value with the name of its constant, with the
+# tag. A changed set (a removed type included) or a changed name for a value
+# (two types that swapped values included) passes only when proto.WireVersion
+# in pkg/proto/constants.go is higher at HEAD. A new type extends a range and
+# changes no layout, but an old node refuses every batch that carries a
+# message or entry type it does not know, and stores a config change of a
+# type it does not know and fails the shard when it applies it, so the type
+# waits for the wire switch. A tag without the file is compared with the set
+# v1.0.0-rc.1 and rc.2 accept, names included (types_before_golden below); a
+# tag whose file has no names is compared by value only. The file missing at HEAD fails when
+# the tag has it or when pkg/proto/constants.go exists at HEAD.
+#
+# Whenever proto.WireVersion is higher at HEAD than at the tag, for any
+# reason, PreviousWireVersion at HEAD must be the tag's proto.WireVersion, the
+# value it replaced (an integer literal, or WireVersion itself, read as its
+# value): a bump that also raises PreviousWireVersion to the new value leaves
+# the two releases no common version, and fails. A WireVersion that is an
+# integer literal at the tag and not at HEAD fails too, since no bump can be
+# shown.
 #
 # One exception: the one-time move of the fingerprint derivation to
 # encoded-fixtures. Fingerprints across that move are not comparable, so the
@@ -136,6 +159,188 @@ only_frame_version_differs() {
 	[ "${a[2]}" != "${b[2]}" ]
 }
 
+# The accepted wire types. pkg/proto/testdata/wire_types.golden lists, one line
+# per kind, the message, entry and config-change types this build accepts, and
+# one <kind>-name line per accepted value with the name of its constant. A
+# changed set, a removed type included, or a changed name passes only when
+# proto.WireVersion (pkg/proto/constants.go, not the transport's WireVersion)
+# is higher at HEAD than at the tag: a node on the old build refuses every
+# batch that carries a message or entry type it does not know, and stores a
+# config change of a type it does not know and fails the shard when it
+# applies it, so a new type is sent only on a shard that switched.
+types_golden=pkg/proto/testdata/wire_types.golden
+types_kinds=(message entry config-change)
+proto_version_file=pkg/proto/constants.go
+proto_version_id=WireVersion
+proto_previous_id=PreviousWireVersion
+# v1.0.0-rc.1 and v1.0.0-rc.2 predate wire_types.golden and accept exactly
+# these types, under these names (the type constants and name maps in
+# pkg/proto/constants.go are the same at both tags and at the commit that
+# added the file); a tag without the file is compared with them.
+types_before_golden='message 0-29
+message-name 0 LocalTick
+message-name 1 Election
+message-name 2 LeaderHeartbeat
+message-name 3 ConfigChangeEvent
+message-name 4 NoOP
+message-name 5 Ping
+message-name 6 Pong
+message-name 7 Propose
+message-name 8 SnapshotStatus
+message-name 9 Unreachable
+message-name 10 CheckQuorum
+message-name 11 BatchedReadIndex
+message-name 12 Replicate
+message-name 13 ReplicateResp
+message-name 14 RequestVote
+message-name 15 RequestVoteResp
+message-name 16 InstallSnapshot
+message-name 17 Heartbeat
+message-name 18 HeartbeatResp
+message-name 19 ReadIndex
+message-name 20 ReadIndexResp
+message-name 21 Quiesce
+message-name 22 SnapshotReceived
+message-name 23 LeaderTransfer
+message-name 24 TimeoutNow
+message-name 25 RequestPreVote
+message-name 26 RequestPreVoteResp
+message-name 27 RateLimit
+message-name 28 LeaderExec
+message-name 29 LeaderExecResp
+entry 0-4,16-20
+entry-name 0 EntryNormal
+entry-name 1 EntryConfigChange
+entry-name 2 EntryEncodedEntry
+entry-name 3 EntryMetadata
+entry-name 4 EntryInitialMembership
+entry-name 16 EntryNormal|EntryCompressFlag
+entry-name 17 EntryConfigChange|EntryCompressFlag
+entry-name 18 EntryEncodedEntry|EntryCompressFlag
+entry-name 19 EntryMetadata|EntryCompressFlag
+entry-name 20 EntryInitialMembership|EntryCompressFlag
+config-change 0-5
+config-change-name 0 AddNode
+config-change-name 1 RemoveNode
+config-change-name 2 AddNonVoting
+config-change-name 3 AddWitness
+config-change-name 4 UpdateWitnessPolicy
+config-change-name 5 UpdateWireVersion'
+
+# check_types prints why and fails when the accepted wire types or their names
+# changed since the tag without a proto.WireVersion bump, or when the record
+# of them is missing at HEAD where it is expected.
+check_types() {
+	local old new kind ol nl why changed=() renamed=() missing=0
+	if [ -n "$(blob "$tag" "$types_golden")" ]; then
+		old=$(git show "$tag:$types_golden")
+	else
+		old=$types_before_golden
+	fi
+	if [ -z "$(blob HEAD "$types_golden")" ]; then
+		if [ -n "$(blob "$tag" "$types_golden")" ] || [ -n "$(blob HEAD "$proto_version_file")" ]; then
+			echo "  $types_golden: missing at HEAD; regenerate it with go test ./pkg/proto/ -run TestWireTypesGolden -update" >&2
+			return 1
+		fi
+		echo "check-wire-version: no $types_golden at $tag or HEAD and no $proto_version_file at HEAD; no wire types to compare"
+		return 0
+	fi
+	new=$(git show "HEAD:$types_golden")
+	for kind in "${types_kinds[@]}"; do
+		ol=$(line "$old" "$kind")
+		nl=$(line "$new" "$kind")
+		if [ -z "$nl" ]; then
+			if [ -n "$(blob "$tag" "$types_golden")" ] || [ -n "$(blob HEAD "$proto_version_file")" ]; then
+				echo "  $types_golden: no $kind line at HEAD" >&2
+				missing=1
+			fi
+			continue
+		fi
+		if [ "$ol" != "$nl" ]; then
+			changed+=("$kind")
+		fi
+		# The names: a baseline recorded without them is compared by value only.
+		ol=$(lines "$old" "$kind-name")
+		[ -n "$ol" ] || continue
+		nl=$(lines "$new" "$kind-name")
+		if [ -z "$nl" ]; then
+			echo "  $types_golden: no $kind-name lines at HEAD" >&2
+			missing=1
+		elif [ "$ol" != "$nl" ]; then
+			renamed+=("$kind")
+		fi
+	done
+	[ "$missing" -eq 0 ] || return 1
+	if [ ${#changed[@]} -eq 0 ] && [ ${#renamed[@]} -eq 0 ]; then
+		echo "check-wire-version: accepted wire types unchanged since $tag"
+		return 0
+	fi
+	if why=$(raised "$types_golden" "$proto_version_file" "$proto_version_id" 2>&1); then
+		echo "check-wire-version: accepted types changed since $tag with a WireVersion bump" \
+			"(values: ${changed[*]:-none}; names: ${renamed[*]:-none})"
+		return 0
+	fi
+	for kind in "${changed[@]}"; do
+		ol=$(line "$old" "$kind")
+		nl=$(line "$new" "$kind")
+		echo "  the accepted $kind types changed: $tag: ${ol#"$kind "}, HEAD: ${nl#"$kind "}" >&2
+	done
+	for kind in "${renamed[@]}"; do
+		echo "  the $kind type names changed ($tag <, HEAD >):" >&2
+		diff <(lines "$old" "$kind-name") <(lines "$new" "$kind-name") | grep '^[<>]' | head -n 20 >&2 || true
+	done
+	printf '%s\n' "$why" >&2
+	echo "  Bump WireVersion in $proto_version_file (proto.WireVersion, not the transport's WireVersion)," >&2
+	echo "  set PreviousWireVersion to the old value, and send the new type only on a switched shard." >&2
+	return 1
+}
+
+# line <text> <key> prints the first line of <text> that starts with "<key> ".
+line() { printf '%s\n' "$1" | grep -m 1 "^$2 " || true; }
+
+# lines <text> <key> prints every line of <text> that starts with "<key> ".
+lines() { printf '%s\n' "$1" | grep "^$2 " || true; }
+
+# previousval <rev> prints, in decimal, PreviousWireVersion in
+# pkg/proto/constants.go at <rev>: an integer literal, or WireVersion itself,
+# read as its value. It fails, printing nothing, when it reads neither.
+previousval() {
+	local decl rhs
+	decl=$(git show "$1:$proto_version_file" 2>/dev/null |
+		grep -m 1 -E "^[[:space:]]*(const[[:space:]]+)?$proto_previous_id([[:space:]]+[A-Za-z0-9_.]+)?[[:space:]]*=([^=]|\$)" || true)
+	[ -n "$decl" ] || return 1
+	rhs=${decl#*=}
+	rhs=${rhs%%//*}
+	rhs=${rhs//[[:space:]]/}
+	if [ "$rhs" = "$proto_version_id" ]; then
+		intval "$1" "$proto_version_file" "$proto_version_id"
+	else
+		intval "$1" "$proto_version_file" "$proto_previous_id"
+	fi
+}
+
+# check_previous prints why and fails when proto.WireVersion is higher at HEAD
+# than at the tag while PreviousWireVersion at HEAD is not the tag's
+# proto.WireVersion, the value it replaced. It also fails when the tag's
+# WireVersion is an integer literal and HEAD's is not, since no bump can then
+# be shown; a tag whose WireVersion is not one is judged by the checks that
+# read it, not here.
+check_previous() {
+	local old new prev
+	old=$(intval "$tag" "$proto_version_file" "$proto_version_id") || return 0
+	if ! new=$(intval HEAD "$proto_version_file" "$proto_version_id"); then
+		echo "  $proto_version_file: WireVersion is $old at $tag but not an integer literal at HEAD, so neither the version nor $proto_previous_id can be checked; write it as a decimal literal" >&2
+		return 1
+	fi
+	[ "$new" -gt "$old" ] || return 0
+	prev=$(previousval HEAD) || prev=unreadable
+	if [ "$prev" != "$old" ]; then
+		echo "  $proto_version_file: WireVersion went from $old ($tag) to $new (HEAD), but $proto_previous_id is $prev, not $old, the value it replaced; the two releases would share no wire version" >&2
+		return 1
+	fi
+	echo "check-wire-version: WireVersion $old -> $new with $proto_previous_id $prev"
+}
+
 fixture_rc=0
 for f in "${transport_fixtures[@]}"; do
 	old_blob=$(blob "$tag" "$f")
@@ -181,8 +386,20 @@ for f in "${transport_fixtures[@]}"; do
 	esac
 	echo "check-wire-version: $f changed since $tag with a version bump"
 done
+types_rc=0
+check_types || types_rc=1
+previous_rc=0
+check_previous || previous_rc=1
 if [ $fixture_rc -ne 0 ]; then
 	echo "check-wire-version: a pinned transport frame changed or was removed since $tag without the version bump it needs (scripts/check-wire-version.sh header)." >&2
+fi
+if [ $types_rc -ne 0 ]; then
+	echo "check-wire-version: the accepted message, entry or config-change types changed since $tag without a proto.WireVersion bump, or $types_golden is missing (scripts/check-wire-version.sh header)." >&2
+fi
+if [ $previous_rc -ne 0 ]; then
+	echo "check-wire-version: the version pair is wrong or cannot be read: when proto.WireVersion is higher than at $tag, $proto_previous_id must be the value it replaced (scripts/check-wire-version.sh header)." >&2
+fi
+if [ $fixture_rc -ne 0 ] || [ $types_rc -ne 0 ] || [ $previous_rc -ne 0 ]; then
 	exit 1
 fi
 if [ ! -f "$golden" ]; then
@@ -194,8 +411,6 @@ if ! old=$(git show "$tag:$golden" 2>/dev/null); then
 	exit 0
 fi
 new=$(cat "$golden")
-
-line() { printf '%s\n' "$1" | grep -m 1 "^$2 " || true; }
 
 if [ "$old" = "$new" ]; then
 	echo "check-wire-version: wire layout unchanged since $tag ($(line "$new" version))"
@@ -212,8 +427,14 @@ if [ "$(line "$old" derivation)" = "" ] &&
 		"unchanged ($(line "$new" version))"
 	exit 0
 fi
-if [ "$(line "$old" version)" = "$(line "$new" version)" ]; then
-	echo "check-wire-version: the Raft wire layout changed since $tag but WireVersion did not." >&2
+# The version lines are compared as integers: a lower version at HEAD is no
+# bump, and neither is one that cannot be read.
+old_v=$(line "$old" version)
+new_v=$(line "$new" version)
+old_v=${old_v#version }
+new_v=${new_v#version }
+if ! [[ $old_v =~ ^[0-9]+$ ]] || ! [[ $new_v =~ ^[0-9]+$ ]] || [ "$((10#$new_v))" -le "$((10#$old_v))" ]; then
+	echo "check-wire-version: the Raft wire layout changed since $tag but WireVersion did not go up." >&2
 	echo "  $tag: $(line "$old" version), $(line "$old" sha256)" >&2
 	echo "  HEAD: $(line "$new" version), $(line "$new" sha256)" >&2
 	echo "Bump WireVersion in pkg/proto/constants.go, set PreviousWireVersion to the old value," >&2
