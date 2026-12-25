@@ -396,7 +396,8 @@ func TestWriteSnapshotExport_CleanUpFailureAfterThePreviousPairIsRemoved(t *test
 				t.Errorf("the sweep listed the export directory %d times, want 1", listed)
 			}
 			if syncedAfterRemoval != 1 {
-				t.Errorf("the export directory was fsynced %d times after the previous pair was removed, want 1",
+				t.Errorf("the export directory was fsynced %d times with no backup in it, want 1: "+
+					"only the fsync after the previous pair is removed, none before it is moved aside",
 					syncedAfterRemoval)
 			}
 			if got := strings.Contains(logs.String(), listWarning); got != tt.failList {

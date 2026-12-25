@@ -247,7 +247,8 @@ const maxCiphertextExpansion = 8 + 1 + 24 + 16
 type LogDBMetrics interface {
 	// ObserveWriteLatency records the duration of one write.
 	ObserveWriteLatency(d time.Duration)
-	// ObserveFsyncLatency records the duration of one fsync.
+	// ObserveFsyncLatency records the duration of one segment fsync, or of
+	// one segment close, which fsyncs: at a rotation or at Close.
 	ObserveFsyncLatency(d time.Duration)
 	// ObserveCompactionLatency records the duration of one compaction.
 	ObserveCompactionLatency(d time.Duration)
@@ -1668,14 +1669,11 @@ func (s *walShard) recover() error {
 				// Even with the set empty the discard fsyncs the directory
 				// before the cut, so removals an earlier run left undurable
 				// cannot come back above the cut segment after a crash.
+				// A failed directory fsync is returned as its *DirSyncError, as
+				// Repair does: it is a fault of the directory, not of segID,
+				// which is still uncut.
 				if _, dErr := s.discardSegmentsAbove(segIDs[i+1:]); dErr != nil {
-					// A failure on one orphan already names its segment; a
-					// failed directory fsync names the segment to be cut.
-					var recErr *RecoveryError
-					if errors.As(dErr, &recErr) {
-						return dErr
-					}
-					return &RecoveryError{SegmentID: segID, Err: dErr}
+					return dErr
 				}
 				if _, tErr := s.truncateCorruptSegment(segID, cleanEnd); tErr != nil {
 					return &RecoveryError{SegmentID: segID, Err: tErr}
