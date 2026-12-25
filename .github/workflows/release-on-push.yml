@@ -5,15 +5,17 @@
 #   plan     publishes the checked draft of an earlier run that died after its
 #            tag, if there is one; then the commit and the version it will get
 #   gates    release-gates.yml, the project's own release gates, on that commit
-#   build    the assets, and the images as :sha-<commit>
-#   publish  draft release with every asset -> tags -> image tags -> published
+#   build    the assets, unsigned, and the images as :sha-<commit>
+#   sign     the signatures of the SBOMs; the one job with the signing key
+#   publish  checks the signatures, then: draft release with every asset ->
+#            tags -> image tags -> published
 #
 # Why the tag is last: a workflow that tags first and runs the gates in
 # release.yml afterwards leaves a tag with no release whenever a gate fails,
 # and a later number is published before it. Here a failed gate uses no
 # number: the next green commit gets the same one.
 #
-# All four jobs run in ONE serialized group. GitHub keeps one running and one
+# All of these jobs run in ONE serialized group. GitHub keeps one running and one
 # waiting run per group, and a newer waiting run replaces the older. While a
 # long release runs, commits between it and the newest green one therefore
 # get no version of their own; the next release contains them. The same holds
@@ -110,19 +112,23 @@ jobs:
       sha: ${{ needs.plan.outputs.sha }}
       version: ${{ needs.plan.outputs.version }}
 
-  # The build is the one release.yml does for a pushed tag, with two
+  # The build is the one release.yml does for a pushed tag, with three
   # differences: the version comes from the plan job, because the tag does not
-  # exist yet and the VERSION file only names the floor for it, and the images
-  # get no version tag. The publish job makes the tags.
+  # exist yet and the VERSION file only names the floor for it; the images get
+  # no version tag, because the publish job makes the tags; and the SBOMs leave
+  # unsigned. This job runs the repository's build code, so it runs in no
+  # environment and can read no signing key.
   build:
     name: Build the release
     needs: [plan, gates]
     runs-on: ubuntu-latest
-    environment: release
     timeout-minutes: 120
     permissions:
       contents: read
       packages: write         # the images, as :sha-<commit> only
+    outputs:
+      # The digest of SHA256SUMS, which lists every asset of this job.
+      sums: ${{ steps.collect.outputs.sums }}
     steps:
       # LOCAL (go-quicraft): actions/checkout v7.0.1 ahead of template ci-template v1.86.0, from Dependabot #1415; drop when an adoption reaches it.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -208,43 +214,13 @@ jobs:
             esac
           done
 
-      # The release environment supplies the signing key and its public
-      # verifier. Only this step receives the private key; no other
-      # step and no other job does. Module and image SBOMs are
-      # verified against the same published verifier.
-      - name: Sign and verify release SBOMs
-        env:
-          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
-          RELEASE_SBOM_ALLOWED_SIGNERS: ${{ vars.RELEASE_SBOM_ALLOWED_SIGNERS }}
-          # Canonical Git release trust anchor for public source exports.
-          # The signer always prefers the anchor tracked in the approved tree.
-          RELEASE_ALLOWED_SIGNERS: ${{ vars.RELEASE_ALLOWED_SIGNERS }}
-        run: |
-          set -euo pipefail
-          python3 scripts/release-sbom.py sign "$RUNNER_TEMP/release-sboms"
-          if [ -z "${RELEASE_SBOM_ALLOWED_SIGNERS//[[:space:]]/}" ]; then
-            echo "FAIL: RELEASE_SBOM_ALLOWED_SIGNERS is missing"
-            exit 1
-          fi
-          umask 077
-          work="$(mktemp -d)"
-          trap 'rm -rf "$work"' EXIT
-          printf '%s\n' "$RELEASE_SIGNING_KEY" > "$work/key"
-          printf '%s\n' "$RELEASE_SBOM_ALLOWED_SIGNERS" > "$work/allowed-signers"
-          unset RELEASE_SIGNING_KEY
-          for family in toolchain integration; do
-            asset="$RUNNER_TEMP/release-image-sboms/$family.cdx.json"
-            jq -e '.bomFormat == "CycloneDX" and .metadata.component.type == "container"' "$asset" >/dev/null
-            ssh-keygen -Y sign -f "$work/key" -n go-quicraft-sbom "$asset" </dev/null
-            ssh-keygen -Y verify -f "$work/allowed-signers" -I go-quicraft-release \
-              -n go-quicraft-sbom -s "$asset.sig" < "$asset"
-          done
-
-      # The publish job takes every asset as a plain file at the top of one
-      # directory and refuses the release if one does not match SHA256SUMS. So
+      # The sign and publish jobs take every asset as a plain file at the top of
+      # one directory and refuse the release if one does not match SHA256SUMS. So
       # the sums cover every file but themselves, not only the two archives
-      # that make release-artifacts lists.
+      # that make release-artifacts lists. The digest of the sums reaches those
+      # jobs as an output, outside the artifact.
       - name: Collect the assets and their checksums
+        id: collect
         run: |
           set -euo pipefail
           shopt -s nullglob
@@ -255,12 +231,11 @@ jobs:
             echo "FAIL: the build made no archive or no SBOM"
             exit 1
           fi
-          for asset in "${sboms[@]}" "${sboms[@]/%/.sig}" "$RUNNER_TEMP/release-sboms/sbom-allowed-signers"; do
+          for asset in "${sboms[@]}"; do
             if [ -e "$release/${asset##*/}" ]; then
               echo "FAIL: two release assets are named ${asset##*/}"
               exit 1
             fi
-            # An SBOM without its signature ends the step here.
             cp -- "$asset" "$release/"
           done
           if [ -n "$(find "$release" -mindepth 1 ! -type f -print -quit)" ]; then
@@ -272,6 +247,8 @@ jobs:
           sums="$(sha256sum -- *)"
           printf '%s\n' "$sums" > SHA256SUMS
           cat SHA256SUMS
+          digest="$(sha256sum < SHA256SUMS)"
+          printf 'sums=%s\n' "${digest%% *}" >> "$GITHUB_OUTPUT"
 
       # Only the scanned image IDs leave the runner, and only under the commit.
       # The version tag is put on them by the publish job, after the gates and
@@ -328,9 +305,85 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # The one job that can read the signing key. It runs nothing of this
+  # repository: no checkout, no script, no installed tool. It has no token
+  # scope, and it signs only files that match the build job's digest.
+  sign:
+    name: Sign the SBOMs
+    needs: [plan, gates, build]
+    runs-on: ubuntu-latest
+    environment: release
+    timeout-minutes: 10
+    permissions: {}
+    steps:
+      # LOCAL (go-quicraft): actions/download-artifact v8.0.2 ahead of template ci-template v1.86.0, from Dependabot #1415; drop when an adoption reaches it.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-assets
+          path: ${{ runner.temp }}/release-assets
+
+      - name: Check the assets against the build's digest
+        env:
+          SUMS_DIGEST: ${{ needs.build.outputs.sums }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$SUMS_DIGEST" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "FAIL: the build job gave no digest of its assets"
+            exit 1
+          fi
+          cd "$RUNNER_TEMP/release-assets"
+          odd="$(find . -mindepth 1 ! -type f -print -quit)"
+          if [ -n "$odd" ]; then
+            echo "FAIL: the build's artifact holds something that is not a plain file"
+            exit 1
+          fi
+          printf '%s  SHA256SUMS\n' "$SUMS_DIGEST" | sha256sum --check --strict --quiet
+          sha256sum --check --strict --quiet SHA256SUMS
+          listed="$({ cut -c 67- SHA256SUMS; echo SHA256SUMS; } | LC_ALL=C sort)"
+          present="$(find . -type f -printf '%P\n' | LC_ALL=C sort)"
+          if [ "$listed" != "$present" ]; then
+            echo "FAIL: the build's artifact does not hold exactly the files SHA256SUMS lists"
+            exit 1
+          fi
+
+      # Only this step receives the private key. The public signer line travels
+      # with the signatures, because only this job can read the variables of the
+      # release environment; the publish job checks both.
+      - name: Sign the SBOMs
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+          RELEASE_SBOM_ALLOWED_SIGNERS: ${{ vars.RELEASE_SBOM_ALLOWED_SIGNERS }}
+        run: |
+          key="$RELEASE_SIGNING_KEY"
+          unset RELEASE_SIGNING_KEY
+          set -euo pipefail
+          if [ -z "${key//[[:space:]]/}" ] || [ -z "${RELEASE_SBOM_ALLOWED_SIGNERS//[[:space:]]/}" ]; then
+            echo "FAIL: RELEASE_SIGNING_KEY or RELEASE_SBOM_ALLOWED_SIGNERS is missing"
+            exit 1
+          fi
+          umask 077
+          signatures="$RUNNER_TEMP/release-signatures"
+          mkdir "$signatures"
+          work="$(mktemp -d)"
+          trap 'rm -rf -- "${work:?}"' EXIT
+          printf '%s\n' "$key" > "$work/key"
+          unset key
+          for sbom in "$RUNNER_TEMP"/release-assets/*.cdx.json; do
+            ssh-keygen -Y sign -f "$work/key" -n go-quicraft-sbom < "$sbom" > "$signatures/${sbom##*/}.sig"
+          done
+          printf '%s\n' "$RELEASE_SBOM_ALLOWED_SIGNERS" > "$signatures/sbom-allowed-signers"
+
+      # LOCAL (go-quicraft): actions/upload-artifact v7.0.2 ahead of template ci-template v1.86.0, from Dependabot #1415; drop when an adoption reaches it.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-signatures
+          path: ${{ runner.temp }}/release-signatures/
+          if-no-files-found: error
+          retention-days: 7
+
   publish:
     name: Publish the release
-    needs: [plan, gates, build]
+    needs: [plan, gates, build, sign]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -347,6 +400,114 @@ jobs:
         with:
           name: release-assets
           path: ${{ runner.temp }}/release-assets
+      # LOCAL (go-quicraft): actions/download-artifact v8.0.2 ahead of template ci-template v1.86.0, from Dependabot #1415; drop when an adoption reaches it.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-signatures
+          path: ${{ runner.temp }}/release-signatures
+
+      - name: Check the assets against the build's digest
+        env:
+          SUMS_DIGEST: ${{ needs.build.outputs.sums }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$SUMS_DIGEST" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "FAIL: the build job gave no digest of its assets"
+            exit 1
+          fi
+          cd "$RUNNER_TEMP/release-assets"
+          odd="$(find . -mindepth 1 ! -type f -print -quit)"
+          if [ -n "$odd" ]; then
+            echo "FAIL: the build's artifact holds something that is not a plain file"
+            exit 1
+          fi
+          printf '%s  SHA256SUMS\n' "$SUMS_DIGEST" | sha256sum --check --strict --quiet
+          sha256sum --check --strict --quiet SHA256SUMS
+          listed="$({ cut -c 67- SHA256SUMS; echo SHA256SUMS; } | LC_ALL=C sort)"
+          present="$(find . -type f -printf '%P\n' | LC_ALL=C sort)"
+          if [ "$listed" != "$present" ]; then
+            echo "FAIL: the build's artifact does not hold exactly the files SHA256SUMS lists"
+            exit 1
+          fi
+
+      # The signatures come from another job, so nothing about them is taken on
+      # trust: the SBOMs are the ones this commit has, and each signature holds
+      # under the trust anchor of this commit and under the published signer.
+      - name: Verify and add the SBOM signatures
+        env:
+          # Read only when the commit tracks no anchor (a public source export).
+          RELEASE_ALLOWED_SIGNERS: ${{ vars.RELEASE_ALLOWED_SIGNERS }}
+        run: |
+          set -euo pipefail
+          shopt -s inherit_errexit
+          fail() { echo "FAIL: $*"; exit 1; }
+          assets="$RUNNER_TEMP/release-assets"
+          signatures="$RUNNER_TEMP/release-signatures"
+          work="$(mktemp -d)"
+          trap 'rm -rf -- "${work:?}"' EXIT
+
+          # The SBOMs this commit must have: its modules, as release-sbom.py
+          # names them, and its images.
+          modules="$(python3 -I -c 'import runpy; m = runpy.run_path("scripts/release-sbom.py"); print("\n".join(m["asset_name"](d) for d in m["module_dirs"]()))')"
+          images="$(for image in $RELEASE_IMAGES; do echo "${image##*/}.cdx.json"; done)"
+          sboms="$(printf '%s\n%s\n' "$modules" "$images" | LC_ALL=C sort)"
+          present="$(find "$assets" -mindepth 1 -name '*.cdx.json' -printf '%P\n' | LC_ALL=C sort)"
+          [ "$present" = "$sboms" ] || fail "the SBOMs are not the complete set of this commit's modules and images"
+          want="$({ while IFS= read -r name; do echo "f $name.sig"; done <<< "$sboms"; echo "f sbom-allowed-signers"; } | LC_ALL=C sort)"
+          present="$(find "$signatures" -mindepth 1 -printf '%y %P\n' | LC_ALL=C sort)"
+          [ "$present" = "$want" ] || fail "the signing job did not give exactly one signature for each SBOM and the signer"
+
+          # The signer: one line of three fields for the release principal.
+          signer="$(cat "$signatures/sbom-allowed-signers")"
+          read -r -a fields <<< "$signer"
+          if [[ "$signer" == *$'\n'* ]] || [ "${#fields[@]}" -ne 3 ] || [ "${fields[0]}" != go-quicraft-release ]; then
+            fail "RELEASE_SBOM_ALLOWED_SIGNERS must name exactly one release public key"
+          fi
+          printf '%s\n' "${fields[*]}" > "$work/signer"
+
+          # A configured variable cannot override a tracked anchor.
+          tracked="$(git ls-tree --name-only HEAD -- .release-allowed-signers)"
+          if [ -n "$tracked" ]; then
+            anchor="$(git show HEAD:.release-allowed-signers)"
+          else
+            anchor="$RELEASE_ALLOWED_SIGNERS"
+          fi
+          [ -n "${anchor//[[:space:]]/}" ] || fail "the canonical release allowed-signers is missing"
+          printf '%s\n' "$anchor" > "$work/anchor"
+
+          while IFS= read -r name; do
+            kind='.bomFormat == "CycloneDX"'
+            if grep -qxF -- "$name" <<< "$images"; then
+              kind+=' and .metadata.component.type == "container"'
+            fi
+            jq -e "$kind" "$assets/$name" > /dev/null || fail "$name is not a CycloneDX SBOM of its kind"
+            principals="$(ssh-keygen -Y find-principals -f "$work/anchor" -s "$signatures/$name.sig")" ||
+              fail "the signature of $name is by a key outside the release trust anchor"
+            authorized=false
+            while IFS= read -r principal; do
+              if ssh-keygen -Y verify -f "$work/anchor" -I "$principal" -n go-quicraft-sbom -s "$signatures/$name.sig" < "$assets/$name"; then
+                authorized=true
+                break
+              fi
+            done <<< "$principals"
+            "$authorized" || fail "the signature of $name does not hold under the release trust anchor"
+            ssh-keygen -Y verify -f "$work/signer" -I go-quicraft-release -n go-quicraft-sbom -s "$signatures/$name.sig" < "$assets/$name" ||
+              fail "the signature of $name does not hold under the published signer"
+          done <<< "$sboms"
+
+          # The published set, and the sums over all of it.
+          while IFS= read -r name; do
+            [ ! -e "$assets/$name.sig" ] || fail "the build's artifact already holds $name.sig"
+            cp -- "$signatures/$name.sig" "$assets/"
+          done <<< "$sboms"
+          [ ! -e "$assets/sbom-allowed-signers" ] || fail "the build's artifact already holds sbom-allowed-signers"
+          cp -- "$work/signer" "$assets/sbom-allowed-signers"
+          cd "$assets"
+          rm -f -- SHA256SUMS
+          sums="$(sha256sum -- *)"
+          printf '%s\n' "$sums" > SHA256SUMS
+          cat SHA256SUMS
+
       - name: Log in to the image registry
         if: ${{ env.RELEASE_IMAGES != '' }}
         env:
@@ -364,7 +525,7 @@ jobs:
   # becomes a failure here.
   cut-off:
     name: No release job was cut off
-    needs: [plan, gates, build, publish]
+    needs: [plan, gates, build, sign, publish]
     if: ${{ always() && contains(needs.*.result, 'cancelled') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -378,7 +539,7 @@ jobs:
   # A failed release is never silent: ONE issue, closed by the next published
   # release. A run that had nothing to release neither opens nor closes it.
   failure-issue:
-    needs: [plan, gates, build, publish, cut-off]
+    needs: [plan, gates, build, sign, publish, cut-off]
     if: ${{ always() && github.server_url == 'https://github.com' && (contains(needs.*.result, 'failure') || needs.publish.result == 'success' || needs.plan.outputs.finished != '') }}
     permissions:
       issues: write
