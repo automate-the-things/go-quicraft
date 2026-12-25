@@ -51,6 +51,7 @@ func TestStartShard_RegistryHoldsOnlyMemberMap(t *testing.T) {
 	var refusals [3]strangerDropMetrics
 	addrs := make(map[uint64]string, 3)
 	ids := make(map[uint64]string, 3)
+	gate := make(handlerGate)
 	for i := range 3 {
 		h, err := NewHost(config.HostConfig{
 			WALDir:          t.TempDir(),
@@ -61,7 +62,7 @@ func TestStartShard_RegistryHoldsOnlyMemberMap(t *testing.T) {
 			DeploymentID:    1,
 			NoSyncWAL:       true,
 			TransportConfig: config.TransportConfig{MTLSConfig: leaves[i]},
-		}, WithoutEncryption(), WithMetrics(&refusals[i]))
+		}, WithoutEncryption(), WithMetrics(&refusals[i]), WithPeerVerifier(gate))
 		if err != nil {
 			t.Fatalf("NewHost[%d]: %v", i, err)
 		}
@@ -69,9 +70,11 @@ func TestStartShard_RegistryHoldsOnlyMemberMap(t *testing.T) {
 		addrs[uint64(i+1)] = h.RaftAddress()
 		ids[uint64(i+1)] = h.NodeIdentity()
 	}
-	// No shard runs yet, so no message is being handled here.
+	// The gate is still shut, so no receive goroutine has got as far as reading
+	// the handler's engine.
 	inbound := &inboundCounter{engineDeliverer: hosts[stranger-1].msgHandler.engine}
 	hosts[stranger-1].msgHandler.engine = inbound
+	close(gate)
 
 	members := map[uint64]string{1: addrs[1], 2: addrs[2]}
 	start := func(replicaID uint64, members map[uint64]string) {
