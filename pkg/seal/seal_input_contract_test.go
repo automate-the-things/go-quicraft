@@ -24,17 +24,21 @@ func (s *keptKeyStrategy) UnsealRootKey(context.Context, *SealedRootKey, Credent
 
 // TestBarrier_UnsealWrongSizeRootKeyIsCountedAndWiped checks what a root key of
 // the wrong length leaves behind: one counted failure, handed to the persister
-// once, and a wiped key slice.
+// once, and a key slice that is wiped before the persister runs.
 func TestBarrier_UnsealWrongSizeRootKeyIsCountedAndWiped(t *testing.T) {
-	var persisted []uint64
+	strategy := &keptKeyStrategy{key: bytes.Repeat([]byte{0xa5}, 16)}
+	wiped := func() bool { return bytes.Equal(strategy.key, make([]byte, 16)) }
+
+	var persisted []int64
+	wipedFirst := false
 	cfg := DefaultBarrierConfig(1)
 	cfg.StatePersister = func(s *SealedRootKey) error {
-		persisted = append(persisted, uint64(s.FailedAttempts))
+		persisted = append(persisted, s.FailedAttempts)
+		wipedFirst = wiped()
 		return nil
 	}
 	b := MustNewBarrier(cfg)
 
-	strategy := &keptKeyStrategy{key: bytes.Repeat([]byte{0xa5}, 16)}
 	if err := b.SetSealedRootKey(&SealedRootKey{
 		Strategy:    "test",
 		Epoch:       1,
@@ -55,7 +59,10 @@ func TestBarrier_UnsealWrongSizeRootKeyIsCountedAndWiped(t *testing.T) {
 	if len(persisted) != 1 || persisted[0] != 1 {
 		t.Errorf("the persister received failure counts %v, want exactly [1]", persisted)
 	}
-	if !bytes.Equal(strategy.key, make([]byte, 16)) {
+	if !wipedFirst {
+		t.Error("the persister ran before the root key slice was zeroed")
+	}
+	if !wiped() {
 		t.Error("the root key slice the strategy returned is not zeroed")
 	}
 }
