@@ -182,10 +182,21 @@ func requestPanicSnapshot(t *testing.T, h *Host) (uint64, error) {
 }
 
 // closeAndCountFailed closes h, which drains the listener dispatcher, and
-// fails the test if OnShardFailed fired.
+// fails the test if OnShardFailed fired. Closing the state machine takes the
+// read guard exclusively, so a guard the panic left held blocks Close: the
+// test fails at a deadline instead of waiting for it.
 func closeAndCountFailed(t *testing.T, h *Host, failed *atomic.Int32, what string) {
 	t.Helper()
-	h.Close()
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		h.Close()
+	}()
+	select {
+	case <-closed:
+	case <-time.After(30 * time.Second):
+		t.Fatalf("Close did not return within 30s after a panic in %s: a guard is still held", what)
+	}
 	if n := failed.Load(); n != 0 {
 		t.Fatalf("OnShardFailed fired %d times after a panic in %s, want 0", n, what)
 	}
@@ -203,8 +214,9 @@ func TestStateMachinePanic_LookupDoesNotFailShard(t *testing.T) {
 		tier panicTier
 	}{
 		// On the on-disk tier Apply takes the read guard shared, so a guard
-		// left held would block no later proposal or read; on the in-memory
-		// tier Apply takes it exclusively, so the next proposal shows it.
+		// left held would block no later proposal or read, only Close; on
+		// the in-memory tier Apply takes it exclusively, so the next
+		// proposal shows it.
 		{name: "on-disk", tier: tierOnDisk},
 		{name: "in-memory", tier: tierInMemory},
 	} {
