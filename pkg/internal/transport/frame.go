@@ -42,8 +42,9 @@ const (
 	// format in this repository it was PINNED at 1 until v1.0.0-rc.1: a layout
 	// change was made in place and every peer was rebuilt. From v1.0.0-rc.1 it
 	// bumps with every frame layout change, as the transport version does.
-	// Receivers accept it or PreviousWireVersion, a closed set; see
-	// ValidateFrameHeader and docs/compatibility/architecture.md.
+	// Receivers accept the closed set {WireVersion, PreviousWireVersion}, the
+	// rolling-upgrade window; see ValidateFrameHeaderWindow and
+	// docs/compatibility/architecture.md.
 	WireVersion byte = 0x01
 
 	// PreviousWireVersion is the previous MINOR's frame version, the second
