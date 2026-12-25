@@ -3548,6 +3548,11 @@ func (c *hostEngineCallback) OnReadIndexFailed(shardID uint64, keys []uint64, er
 	apiErr := c.h.translateProposalError(ns, err)
 
 	ns.pendingReadsMu.Lock()
+	// A replica whose witness role disagrees with the membership refuses the
+	// read whatever the submission failed with, as in failPendingReads.
+	if c.h.roleMismatch(ns) {
+		apiErr = ErrInvalidOperation
+	}
 	// fail completes key's read with apiErr and returns its batch aliases,
 	// read before the release recycles the RequestState.
 	fail := func(key uint64) []uint64 {
@@ -12367,9 +12372,15 @@ func (h *Host) failPendingProposals(ns *nodeState, err error, onlyHandedOff bool
 }
 
 // failPendingReads completes every pending read of ns with err, as given: a
-// read appends nothing that could commit, so it is never maybe-applied.
+// read appends nothing that could commit, so it is never maybe-applied. On a
+// replica whose witness role disagrees with the membership every read ends
+// with ErrInvalidOperation instead, as in completeAppliedReads and
+// sweepPendingReads, so the result does not depend on which of them runs first.
 func (h *Host) failPendingReads(ns *nodeState, err error) {
 	ns.pendingReadsMu.Lock()
+	if h.roleMismatch(ns) {
+		err = ErrInvalidOperation
+	}
 	for k, pr := range ns.pendingReads {
 		pr.rs.complete(RequestResult{Err: err})
 		delete(ns.pendingReads, k)
