@@ -86,7 +86,12 @@ type NodeHostConfig struct {
 	// transport receive queues internally.
 	MaxReceiveQueueSize uint64
 
-	// NotifyCommit enables WAL-durable early notification.
+	// NotifyCommit enables an early notification for each proposal, before its
+	// apply result. An early result whose Committed() is true means the entry
+	// is saved in the write-ahead log of the replica that took the proposal
+	// (the leader, for a proposal made on the leader), not that it is saved on
+	// a quorum. The proposal can still fail afterwards; the apply result
+	// reports that.
 	NotifyCommit bool
 
 	// DefaultNodeRegistryEnabled enables dragonboat's gossip-based
