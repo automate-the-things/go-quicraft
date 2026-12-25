@@ -406,6 +406,9 @@ func startUntilCollectorGoexit(t *testing.T, h *Host, gc *goexitCollector, close
 	if n := closes.Load(); n != 0 {
 		t.Fatalf("state machine closed %d times by the exited start, want 0: the shard is still in h.nodes", n)
 	}
+	if n := len(lifecycleIndices(gc.snapshot(), "UnregisterShard", gc.shardID)); n != 0 {
+		t.Fatalf("UnregisterShard(%d) calls = %d by the exited start, want 0: no StopShard or Close has claimed the shard", gc.shardID, n)
+	}
 }
 
 // TestStartShard_CollectorGoexit_StopShardCompletes checks that StartShard
@@ -462,6 +465,9 @@ func TestStartShard_CollectorGoexit_CloseCompletes(t *testing.T) {
 	}
 	if n := closes.Load(); n != 1 {
 		t.Fatalf("state machine closed %d times after Close, want 1", n)
+	}
+	if n := len(lifecycleIndices(gc.snapshot(), "UnregisterShard", gc.shardID)); n != 1 {
+		t.Fatalf("UnregisterShard(%d) calls = %d after Close, want 1", gc.shardID, n)
 	}
 }
 

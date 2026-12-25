@@ -247,7 +247,10 @@ func newOwnReadHost(t *testing.T, pooled bool) (*roleChangeFixture, *Host) {
 
 // makeOwnReplicaWitness commits a change that names replica 1, the fixture's
 // own, a witness. No leader of this build proposes one for an existing voter,
-// so the entry arrives as the append of a leader of the next term.
+// so the entry arrives as the append of a leader of the next term. The sender,
+// replica 2, is no member: this relies on raft taking a Replicate of a higher
+// term from any sender. If the step path comes to refuse a non-member, the
+// wait below fails, and the fixture then needs a second voter as the sender.
 func (f *roleChangeFixture) makeOwnReplicaWitness(t *testing.T, h *Host) {
 	t.Helper()
 	cc := proto.ConfigChange{Type: proto.AddWitness, ReplicaID: 1, Address: "127.0.0.1:5000"}
