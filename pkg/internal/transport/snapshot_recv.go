@@ -535,9 +535,10 @@ func cancelSnapshotReadOnStop(stream *quic.Stream, stopC <-chan struct{}) func()
 // receiveSnapshot processes a snapshot stream. It enforces the concurrency
 // semaphore, registers the epoch for in-flight protection, and delegates
 // to receiveChunks for the actual I/O. The epoch is the snapshot header's
-// Epoch field, the barrier epoch the snapshot was saved under. When the
-// epoch is 0 (no encryption) or no tracker is set, in-flight tracking is
-// skipped.
+// Epoch field, the barrier epoch of the streamed bytes, which every current
+// sender sets to 0: it streams plaintext inside TLS, and the receiver encrypts
+// under its own barrier and records its own epoch (see HandleSnapshot). When
+// the epoch is 0 or no tracker is set, in-flight tracking is skipped.
 func (sr *snapshotReceiver) receiveSnapshot(stream *quic.Stream, hdr *SnapshotHeader, peerKey string, peer PeerAuth, stopC <-chan struct{}) {
 	// Atomically register this receive operation. TryAdd returns false
 	// if Stop() has already initiated shutdown, preventing the race
