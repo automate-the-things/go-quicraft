@@ -20,6 +20,8 @@ import (
 	"context"
 	"fmt"
 	"testing"
+
+	"github.com/jeremyhahn/go-quicraft/test/applyorder"
 )
 
 // TestHostAPI_SessionCatchUp_SameResults writes more client-session entries
@@ -27,7 +29,7 @@ import (
 // restarts the follower. The follower catches up in whatever batch shape it
 // forms locally and must end with every entry the running replicas applied.
 func TestHostAPI_SessionCatchUp_SameResults(t *testing.T) {
-	assertApplyOrder(t)
+	applyorder.Assert(t)
 
 	cluster, nodeConfigs := newTestClusterWithRestart(t, 3)
 	t.Cleanup(func() { cluster.close() })
@@ -53,7 +55,7 @@ func TestHostAPI_SessionCatchUp_SameResults(t *testing.T) {
 	for i := 0; i < nEntries; i++ {
 		key, val := fmt.Sprintf("catchup-%03d", i), fmt.Sprintf("v%03d", i)
 		pctx, pcancel := context.WithTimeout(context.Background(), defaultTimeout)
-		_, err := leader.SyncProposeWithSession(pctx, sess, encodeKVPut(key, val))
+		_, err := leader.SyncProposeWithSession(pctx, sess, applyorder.EncodeKVPut(key, val))
 		pcancel()
 		if err != nil {
 			t.Fatalf("SyncProposeWithSession(%s): %v", key, err)

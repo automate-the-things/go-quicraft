@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
+	"github.com/jeremyhahn/go-quicraft/test/applyorder"
 )
 
 // TestHostAPI_RollingRestart_LeaderFirst verifies the rolling restart
@@ -126,7 +127,7 @@ func TestHostAPI_RollingRestart_WritesDuringRestart(t *testing.T) {
 	for i := range 10 {
 		key := fmt.Sprintf("during-down-%03d", i)
 		value := fmt.Sprintf("val-during-%03d", i)
-		proposeToLeader(t, cluster, shardID, encodeKVPut(key, value), defaultTimeout)
+		proposeToLeader(t, cluster, shardID, applyorder.EncodeKVPut(key, value), defaultTimeout)
 		expected[key] = value
 	}
 	t.Logf("proposed 10 entries while node[%d] was down", followerIdx)

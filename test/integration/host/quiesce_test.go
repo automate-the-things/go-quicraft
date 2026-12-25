@@ -14,6 +14,7 @@ import (
 	quicraft "github.com/jeremyhahn/go-quicraft/pkg"
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
+	"github.com/jeremyhahn/go-quicraft/test/applyorder"
 	"github.com/jeremyhahn/go-quicraft/test/testpki"
 )
 
@@ -80,7 +81,7 @@ func (l *quiesceLog) since(campaigns, leaders int) ([]config.EventShardInfo, []c
 // each Host reporting election events into its own quiesceLog.
 func newQuiesceCluster(t *testing.T, logs []*quiesceLog, ms []*quiesceMetrics) *testCluster {
 	t.Helper()
-	assertApplyOrder(t)
+	applyorder.Assert(t)
 
 	n := len(logs)
 	ca := testpki.NewCA(t)
@@ -407,7 +408,7 @@ func proposeWithin(t *testing.T, c *testCluster, idx int, key, value string, bud
 	ctx, cancel := context.WithTimeout(context.Background(), budget)
 	defer cancel()
 	//quicraft:direct-propose the caller names the leader it just observed
-	rs, err := c.hosts[idx].Propose(ctx, quiesceShard, encodeKVPut(key, value))
+	rs, err := c.hosts[idx].Propose(ctx, quiesceShard, applyorder.EncodeKVPut(key, value))
 	if err != nil {
 		t.Fatalf("Propose(%s) through host[%d]: %v", key, idx, err)
 	}

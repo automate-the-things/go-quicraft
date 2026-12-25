@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
+	"github.com/jeremyhahn/go-quicraft/test/applyorder"
 )
 
 // TestHostAPI_FullClusterRestart_KeepsAcknowledgedWrites closes every host
@@ -35,7 +36,7 @@ import (
 func TestHostAPI_FullClusterRestart_KeepsAcknowledgedWrites(t *testing.T) {
 	// Any applied index that fails to advance on any state machine (a
 	// duplicate or replayed apply) fails the test at cleanup.
-	assertApplyOrder(t)
+	applyorder.Assert(t)
 
 	cluster, nodeConfigs := newTestClusterWithRestart(t, 3)
 	t.Cleanup(func() { cluster.close() })
