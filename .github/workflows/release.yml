@@ -97,6 +97,22 @@ jobs:
                 .conclusion == "success" and .head_repository.full_name == $repo)
               ' <<< "$runs" >/dev/null
           }
+          # Succeeds only if the latest completed push run of ci.yml on main
+          # in this repository for the commit in $1 did not succeed. No run, a
+          # run in progress, an API error or malformed JSON fails it.
+          main_ci_failed() {
+            local sha="$1" runs
+            runs="$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs" \
+              -f head_sha="$sha" -f branch=main -f event=push -f per_page=100)" || return 1
+            jq -e --arg sha "$sha" --arg repo "$GITHUB_REPOSITORY" '
+              [.workflow_runs[] | select(
+                .head_sha == $sha and .head_branch == "main" and
+                .event == "push" and .status == "completed" and
+                .head_repository.full_name == $repo)]
+              | sort_by(.created_at, .run_attempt) | last
+              | . != null and .conclusion != "success"
+              ' <<< "$runs" >/dev/null
+          }
           if [ "$GITHUB_REF" != "refs/tags/v$VERSION" ]; then
             echo "FAIL: releases require a version tag"
             exit 1
@@ -148,16 +164,52 @@ jobs:
                   exit 1
                 fi
                 if ! main_ci_passed "$APPROVED"; then
+                  # A run of the tagged commit's own that failed is final: its
+                  # parent's run does not stand in for it. No run yet, a run in
+                  # progress or a failed lookup falls back to the parent.
+                  if main_ci_failed "$APPROVED"; then
+                    echo "FAIL: the latest main push CI run in $GITHUB_REPOSITORY for the tagged commit $APPROVED did not succeed. Get CI green on $APPROVED and rerun this workflow."
+                    exit 1
+                  fi
                   if ! commit="$(gh api --method GET "repos/$GITHUB_REPOSITORY/commits/$APPROVED")"; then
                     echo "FAIL: no successful main push CI run for $APPROVED, and the commit cannot be read"
                     exit 1
                   fi
-                  if ! parent="$(jq -er '
+                  # A release commit has one parent and changes two files,
+                  # line by line: VERSION to the tag's version, and in
+                  # contrib/dragonboat/go.mod only the require line of this
+                  # module, to the tag's version. A missing patch refuses.
+                  if ! parent="$(jq -er --arg v "$VERSION" '
+                    def changed($f): [.files[] | select(.filename == $f) | .patch
+                      | if type == "string" then . else error("no patch") end
+                      | split("\n")[] | select(test("^[-+]"))];
+                    def is_require: test("^-(require |\t)github\\.com/jeremyhahn/go-quicraft v[^ \t]+$");
                     if (.parents | length) == 1 and
-                       ([.files[].filename] | sort) == ["VERSION", "contrib/dragonboat/go.mod"]
+                       ([.files[].filename] | sort) == ["VERSION", "contrib/dragonboat/go.mod"] and
+                       ([changed("VERSION")[] | select(startswith("+"))] == ["+" + $v]) and
+                       ([changed("VERSION")[] | select(startswith("-"))] | length) <= 1 and
+                       ([changed("contrib/dragonboat/go.mod")[] | select(startswith("+"))] as $added |
+                        $added == ["+require github.com/jeremyhahn/go-quicraft v" + $v] or
+                        $added == ["+\tgithub.com/jeremyhahn/go-quicraft v" + $v]) and
+                       ([changed("contrib/dragonboat/go.mod")[] | select(startswith("-"))] as $removed |
+                        ($removed | length) == 1 and ($removed[0] | is_require))
                     then .parents[0].sha else error("not a release commit") end
                     ' <<< "$commit")" || ! [[ "$parent" =~ ^[0-9a-f]{40}$ ]]; then
-                    echo "FAIL: no successful main push CI run for $APPROVED, and it is not a release commit with one parent that changes only VERSION and contrib/dragonboat/go.mod"
+                    echo "FAIL: no successful main push CI run for $APPROVED, and it is not a release commit with one parent that sets VERSION to $VERSION and changes only the go-quicraft require line of contrib/dragonboat/go.mod, to v$VERSION"
+                    exit 1
+                  fi
+                  # The parent stands in only if it is on main. A shallow
+                  # checkout has no history to prove it, so fetch it.
+                  fetch=(--no-tags --quiet)
+                  if [ "$(git rev-parse --is-shallow-repository)" != false ]; then
+                    fetch+=(--unshallow)
+                  fi
+                  if ! git fetch "${fetch[@]}" origin "+refs/heads/main:refs/remotes/origin/main"; then
+                    echo "FAIL: could not fetch main to check that $parent, the commit v$VERSION was cut from, is on it"
+                    exit 1
+                  fi
+                  if ! git merge-base --is-ancestor "$parent" refs/remotes/origin/main; then
+                    echo "FAIL: $parent, the commit v$VERSION was cut from, is not on main"
                     exit 1
                   fi
                   if ! main_ci_passed "$parent"; then
@@ -1059,6 +1111,9 @@ jobs:
           tag_name: ${{ github.ref_name }}
           name: v${{ needs.validate.outputs.version }}
           prerelease: ${{ needs.validate.outputs.prerelease }}
+          # Set explicitly: on an existing release the action keeps its draft
+          # state otherwise, and a retry would leave the draft unpublished.
+          draft: false
           body_path: release-notes.md
           fail_on_unmatched_files: true
           files: |

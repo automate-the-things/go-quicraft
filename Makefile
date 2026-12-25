@@ -2448,6 +2448,41 @@ export GOWORK=off
 # re-derives the pinned go.mod from main to compare it with the release commit.
 release-contrib-pin = awk -v v="$$REL_VERSION" '$$1 == "require" && $$2 == "github.com/jeremyhahn/go-quicraft" && NF == 3 { $$3 = v; n++ } { print } END { exit n == 1 ? 0 : 1 }'
 
+# One release runs at a time in a clone (#1720). Two invocations share the
+# records in the git directory (quicraft-release-validated and
+# quicraft-release-upgrade-tested), so a second one could overwrite the first's
+# record between its check and its commit. release-lock, the first step of
+# release-alpha, release and release-candidate, takes the release lock: it
+# creates the directory quicraft-release.lock in the git directory (mkdir is
+# atomic) and writes into it a random value and the process ID of the make
+# running the release. A second invocation finds the directory and stops with
+# an error that names the lock; when the recorded make is not running, it says
+# the lock is stale and how to remove it, and never removes it itself. Every
+# later recipe line starts with release-lock-hold, which refuses unless the
+# lock still holds this invocation's value and, if the line fails, removes the
+# lock only while it is still this invocation's. A line that sets its own EXIT
+# trap calls release_unlock from it. release-unlock, the last step, removes
+# the lock after a release that succeeded. An interrupted release can leave a
+# stale lock behind; the next invocation reports it.
+release-lock-token = $(eval release-lock-token := $(shell od -An -N16 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n'))$(release-lock-token)
+release-lock-path = git rev-parse --path-format=absolute --git-path quicraft-release.lock
+release-lock = @lock="$$($(release-lock-path))" || { echo "ERROR: could not locate the release lock in the git directory. Nothing has been written."; exit 1; }; \
+	printf '%s\n' "$(release-lock-token)" | grep -Eq '^[0-9a-f]{32}$$' || { echo "ERROR: could not make the random value of the release lock. Nothing has been written."; exit 1; }; \
+	if ! err="$$(mkdir "$$lock" 2>&1)"; then \
+	  if [ ! -d "$$lock" ]; then echo "ERROR: could not create the release lock $$lock: $$err. Nothing has been written."; exit 1; fi; \
+	  owner="$$(cat "$$lock/owner" 2>/dev/null)"; pid="$${owner\#\#* }"; \
+	  if [ -n "$$owner" ] && kill -0 "$$pid" 2>/dev/null; then echo "ERROR: another release is running in this clone and holds the release lock $$lock (owner $$owner). One release runs at a time: wait for it to end. If it is not a release of this clone, the lock is stale: remove it with rm -rf '$$lock'. Nothing has been written."; \
+	  else echo "ERROR: the release lock $$lock is stale: the make that took it ($${owner:-no owner recorded}) is not running. One release runs at a time; if no release is running in this clone, remove the stale lock with rm -rf '$$lock' and run the release again. Nothing has been written."; fi; \
+	  exit 1; \
+	fi; \
+	printf '%s %s\n' "$(release-lock-token)" "$$PPID" > "$$lock/owner" || { rm -rf "$$lock"; echo "ERROR: could not write the release lock $$lock. Nothing has been written."; exit 1; }
+release-lock-hold = lock="$$($(release-lock-path))" || { echo "ERROR: could not locate the release lock in the git directory. Refusing to continue."; exit 1; }; \
+	release_held() { test "$$(cat "$$lock/owner" 2>/dev/null)" = "$(release-lock-token) $$PPID"; }; \
+	release_unlock() { ! release_held || rm -rf "$$lock"; }; \
+	release_held || { echo "ERROR: this release no longer holds the release lock $$lock: it was removed or another release took it. One release runs at a time; run it again from the start when no other release is running. Refusing to continue."; exit 1; }; \
+	trap 'rc=$$?; test $$rc -eq 0 || release_unlock' EXIT;
+release-unlock = @$(release-lock-hold) rm -rf "$$lock" || { echo "ERROR: could not remove the release lock $$lock after the release. Remove it with rm -rf '$$lock'."; exit 1; }
+
 # release-entry-checks are the read-only checks of the inputs every release
 # target makes first: the version is stated and of the target's form, the
 # branch is main, RELEASE_GIT runs, the allowed-signers file is readable and
@@ -2456,13 +2491,13 @@ release-contrib-pin = awk -v v="$$REL_VERSION" '$$1 == "require" && $$2 == "gith
 # leaving it in $$local_main; it is one shell line, so a recipe line can go on
 # after it.
 define release-entry-checks
-@test -n "$$REL_VERSION" || { echo "ERROR: state the version explicitly: make $$REL_TARGET VERSION=$$REL_FORM (release-versioning.md decides patch/minor/major -- the recipe refuses to guess)"; exit 1; }
-@test "$$(printf '%s\n' "$$REL_VERSION" | grep -c '')" = 1 && printf '%s' "$$REL_VERSION" | grep -Eq "$$REL_PATTERN" || { echo "ERROR: VERSION is not of the form $$REL_FORM (no leading zeroes, one line, nothing before or after it): $$REL_VERSION"; exit 1; }
-@test "$$(git rev-parse --abbrev-ref HEAD)" = main || { echo "ERROR: releases are cut from main; you are on $$(git rev-parse --abbrev-ref HEAD). 'push $$REL_REMOTE HEAD' would publish this branch."; exit 1; }
-@set -- $$REL_GIT; test $$# -gt 0 && command -v "$$1" >/dev/null 2>&1 || { echo 'ERROR: RELEASE_GIT does not name an executable command -- every git write in this recipe runs through it, and a bad command must fail before VERSION is written'; exit 1; }
-@test -f "$$REL_SIGNERS" && test -r "$$REL_SIGNERS" || { echo "ERROR: the allowed-signers file $$REL_SIGNERS is missing or unreadable. It is the trust anchor the release is verified against; set RELEASE_ALLOWED_SIGNERS to a git allowed-signers file listing your signing key. Nothing has been written."; exit 1; }
-@test -n "$$REL_REMOTE" || { echo 'ERROR: RELEASE_REMOTE is empty -- set it to the remote the release tag is pushed to'; exit 1; }
-@git remote get-url "$$REL_REMOTE" >/dev/null 2>&1 || { echo "ERROR: no git remote named $$REL_REMOTE. Set RELEASE_REMOTE to the remote the release tag is pushed to; the duplicate-tag check below cannot answer against a remote that does not resolve"; exit 1; }
+@$(release-lock-hold) test -n "$$REL_VERSION" || { echo "ERROR: state the version explicitly: make $$REL_TARGET VERSION=$$REL_FORM (release-versioning.md decides patch/minor/major -- the recipe refuses to guess)"; exit 1; }
+@$(release-lock-hold) test "$$(printf '%s\n' "$$REL_VERSION" | grep -c '')" = 1 && printf '%s' "$$REL_VERSION" | grep -Eq "$$REL_PATTERN" || { echo "ERROR: VERSION is not of the form $$REL_FORM (no leading zeroes, one line, nothing before or after it): $$REL_VERSION"; exit 1; }
+@$(release-lock-hold) test "$$(git rev-parse --abbrev-ref HEAD)" = main || { echo "ERROR: releases are cut from main; you are on $$(git rev-parse --abbrev-ref HEAD). 'push $$REL_REMOTE HEAD' would publish this branch."; exit 1; }
+@$(release-lock-hold) set -- $$REL_GIT; test $$# -gt 0 && command -v "$$1" >/dev/null 2>&1 || { echo 'ERROR: RELEASE_GIT does not name an executable command -- every git write in this recipe runs through it, and a bad command must fail before VERSION is written'; exit 1; }
+@$(release-lock-hold) test -f "$$REL_SIGNERS" && test -r "$$REL_SIGNERS" || { echo "ERROR: the allowed-signers file $$REL_SIGNERS is missing or unreadable. It is the trust anchor the release is verified against; set RELEASE_ALLOWED_SIGNERS to a git allowed-signers file listing your signing key. Nothing has been written."; exit 1; }
+@$(release-lock-hold) test -n "$$REL_REMOTE" || { echo 'ERROR: RELEASE_REMOTE is empty -- set it to the remote the release tag is pushed to'; exit 1; }
+@$(release-lock-hold) git remote get-url "$$REL_REMOTE" >/dev/null 2>&1 || { echo "ERROR: no git remote named $$REL_REMOTE. Set RELEASE_REMOTE to the remote the release tag is pushed to; the duplicate-tag check below cannot answer against a remote that does not resolve"; exit 1; }
 endef
 
 release-main-check = git -c fetch.pruneTags=false -c "remote.$$REL_REMOTE.pruneTags=false" fetch --quiet --no-tags --refmap= --no-prune --no-prune-tags "$$REL_REMOTE" refs/heads/main || { echo "ERROR: could not fetch main from $$REL_REMOTE to compare it with the local main. Refusing to continue: an unreachable remote is not a matching main. Nothing has been written."; exit 1; }; \
@@ -2483,31 +2518,31 @@ test "$$local_main" = "$$remote_main" || { echo "ERROR: the local main $$local_m
 # one checked commit. release-alpha runs no gate and no preflight, and reads
 # no record.
 define release-preflight
-@validated_file="$$(git rev-parse --git-path quicraft-release-validated)" && rm -f "$$validated_file" || { echo "ERROR: could not clear the record of the checked main commit. Nothing has been written."; exit 1; }
+@$(release-lock-hold) validated_file="$$(git rev-parse --git-path quicraft-release-validated)" && rm -f "$$validated_file" || { echo "ERROR: could not clear the record of the checked main commit. Nothing has been written."; exit 1; }
 $(release-entry-checks)
-@st="$$(git status --porcelain)" || { echo 'ERROR: could not read the working tree state: git status failed. A state that cannot be read is not a clean tree, so the release gates do not run. Nothing has been written.'; exit 1; }; \
+@$(release-lock-hold) st="$$(git status --porcelain)" || { echo 'ERROR: could not read the working tree state: git status failed. A state that cannot be read is not a clean tree, so the release gates do not run. Nothing has been written.'; exit 1; }; \
 test -z "$$st" || { echo 'ERROR: working tree not clean. The release gates run scripts of the commit being released, so they run only on a clean main that the release remote holds. Nothing has been written.'; exit 1; }
-@validated_file="$$(git rev-parse --git-path quicraft-release-validated)" || { echo "ERROR: could not locate the record of the checked main commit. Nothing has been written."; exit 1; }; \
+@$(release-lock-hold) validated_file="$$(git rev-parse --git-path quicraft-release-validated)" || { echo "ERROR: could not locate the record of the checked main commit. Nothing has been written."; exit 1; }; \
 $(release-main-check); \
 printf '%s\n' "$$local_main" > "$$validated_file" || { echo "ERROR: could not record the checked main commit. Nothing has been written."; exit 1; }
 endef
 
 define release-body
 $(release-entry-checks)
-@! git rev-parse -q --verify "refs/tags/$$REL_VERSION" >/dev/null || { echo "ERROR: tag $$REL_VERSION already exists locally"; exit 1; }
-@rc=0; git ls-remote --exit-code --tags "$$REL_REMOTE" "refs/tags/$$REL_VERSION" >/dev/null 2>&1 || rc=$$?; \
+@$(release-lock-hold) ! git rev-parse -q --verify "refs/tags/$$REL_VERSION" >/dev/null || { echo "ERROR: tag $$REL_VERSION already exists locally"; exit 1; }
+@$(release-lock-hold) rc=0; git ls-remote --exit-code --tags "$$REL_REMOTE" "refs/tags/$$REL_VERSION" >/dev/null 2>&1 || rc=$$?; \
 case "$$rc" in \
   0) echo "ERROR: tag $$REL_VERSION already exists on $$REL_REMOTE (a local check alone would miss this and fail the push AFTER committing VERSION)"; exit 1 ;; \
   2) : ;; \
   *) echo "ERROR: could not reach $$REL_REMOTE to check whether tag $$REL_VERSION exists. Refusing to continue: an unreachable remote is not an absent tag"; exit 1 ;; \
 esac
-@st="$$(git status --porcelain)" || { echo 'ERROR: could not read the working tree state: git status failed. A state that cannot be read is not a clean tree. Nothing has been written.'; exit 1; }; \
+@$(release-lock-hold) st="$$(git status --porcelain)" || { echo 'ERROR: could not read the working tree state: git status failed. A state that cannot be read is not a clean tree. Nothing has been written.'; exit 1; }; \
 test -z "$$st" || { echo 'ERROR: working tree not clean'; exit 1; }
-@ver="## [$${REL_VERSION#v}]"; awk -v ver="$$ver" 'index($$0, ver) == 1 { f = 1 } END { exit f ? 0 : 1 }' CHANGELOG.md || { echo "ERROR: CHANGELOG.md has no \"$$ver\" section heading. Matched LITERALLY and anchored at the line start, at least as strictly as .github/workflows/release.yml matches it -- an unanchored prose mention does not count, and neither does a near-miss heading"; exit 1; }
-@$(release-contrib-pin) contrib/dragonboat/go.mod >/dev/null || { echo "ERROR: contrib/dragonboat/go.mod does not hold exactly one 'require github.com/jeremyhahn/go-quicraft <version>' line. The release commit pins it to $$REL_VERSION so the contrib/dragonboat/$$REL_VERSION tag is importable; nothing has been written."; exit 1; }
-@! git rev-parse -q --verify "refs/tags/contrib/dragonboat/$$REL_VERSION" >/dev/null || { echo "ERROR: tag contrib/dragonboat/$$REL_VERSION already exists locally"; exit 1; }
-@! git rev-parse -q --verify "refs/tags/test/performance/$$REL_VERSION" >/dev/null || { echo "ERROR: tag test/performance/$$REL_VERSION already exists locally"; exit 1; }
-@for t in "test/performance/$$REL_VERSION" "contrib/dragonboat/$$REL_VERSION"; do \
+@$(release-lock-hold) ver="## [$${REL_VERSION#v}]"; awk -v ver="$$ver" 'index($$0, ver) == 1 { f = 1 } END { exit f ? 0 : 1 }' CHANGELOG.md || { echo "ERROR: CHANGELOG.md has no \"$$ver\" section heading. Matched LITERALLY and anchored at the line start, at least as strictly as .github/workflows/release.yml matches it -- an unanchored prose mention does not count, and neither does a near-miss heading"; exit 1; }
+@$(release-lock-hold) $(release-contrib-pin) contrib/dragonboat/go.mod >/dev/null || { echo "ERROR: contrib/dragonboat/go.mod does not hold exactly one 'require github.com/jeremyhahn/go-quicraft <version>' line. The release commit pins it to $$REL_VERSION so the contrib/dragonboat/$$REL_VERSION tag is importable; nothing has been written."; exit 1; }
+@$(release-lock-hold) ! git rev-parse -q --verify "refs/tags/contrib/dragonboat/$$REL_VERSION" >/dev/null || { echo "ERROR: tag contrib/dragonboat/$$REL_VERSION already exists locally"; exit 1; }
+@$(release-lock-hold) ! git rev-parse -q --verify "refs/tags/test/performance/$$REL_VERSION" >/dev/null || { echo "ERROR: tag test/performance/$$REL_VERSION already exists locally"; exit 1; }
+@$(release-lock-hold) for t in "test/performance/$$REL_VERSION" "contrib/dragonboat/$$REL_VERSION"; do \
   rc=0; git ls-remote --exit-code --tags "$$REL_REMOTE" "refs/tags/$$t" >/dev/null 2>&1 || rc=$$?; \
   case "$$rc" in \
     0) echo "ERROR: tag $$t already exists on $$REL_REMOTE (the release would fail at the push AFTER committing VERSION and tagging $$REL_VERSION)"; exit 1 ;; \
@@ -2515,8 +2550,8 @@ test -z "$$st" || { echo 'ERROR: working tree not clean'; exit 1; }
     *) echo "ERROR: could not reach $$REL_REMOTE to check whether tag $$t exists. Refusing to continue: an unreachable remote is not an absent tag"; exit 1 ;; \
   esac; \
 done
-@$(release-main-check)
-@url="$$(git remote get-url "$$REL_REMOTE")" && base="$$(git rev-parse --verify -q 'refs/heads/main^{commit}')" || { echo "ERROR: could not resolve $$REL_REMOTE's URL or main before writing anything"; exit 1; }; \
+@$(release-lock-hold) $(release-main-check)
+@$(release-lock-hold) url="$$(git remote get-url "$$REL_REMOTE")" && base="$$(git rev-parse --verify -q 'refs/heads/main^{commit}')" || { echo "ERROR: could not resolve $$REL_REMOTE's URL or main before writing anything"; exit 1; }; \
 relgit() { printf '%s\n' "$$REL_GIT $$*"; $$REL_GIT "$$@"; }; \
 if [ -n "$$REL_ONE_COMMIT" ]; then validated="$$(cat "$$(git rev-parse --git-path quicraft-release-validated)" 2>/dev/null)"; test -n "$$validated" && test "$$base" = "$$validated" || { echo "ERROR: main $$base is not the commit release-preflight checked and the release gates ran on ($${validated:-none recorded}). Every gate and the release parent use one checked commit; run the release again from the start. Nothing has been written."; exit 1; }; fi; \
 if [ -n "$$REL_UPGRADE_GATE" ]; then tested="$$(cat "$$(git rev-parse --git-path quicraft-release-upgrade-tested)" 2>/dev/null)"; test -n "$$tested" && test "$$base" = "$$tested" || { echo "ERROR: main $$base is not the commit the upgrade gate tested ($${tested:-none recorded}). Refusing to publish a commit the upgrade test did not pass on. Nothing has been written."; exit 1; }; fi; \
@@ -2544,7 +2579,7 @@ for pair in "$$tag $$REL_VERSION" "$$ptag test/performance/$$REL_VERSION" "$$cta
   git cat-file tag "$$1" | awk -v o="object $$commit" -v n="tag $$2" 'NR == 1 { a = ($$0 == o) } NR == 2 { b = ($$0 == "type commit") } NR == 3 { c = ($$0 == n) } END { exit !(a && b && c) }' || { echo "ERROR: tag object $$1 does not point at the release commit $$commit under the name $$2. Nothing has been pushed. Reset with: $$reset"; exit 1; }; \
 done; \
 author="$$(git log -1 --format='%ae' "$$commit")"; \
-pinned="$$(mktemp)" || exit 1; trap 'rm -f "$$pinned"' EXIT; \
+pinned="$$(mktemp)" || exit 1; trap 'rc=$$?; rm -f "$$pinned"; test $$rc -eq 0 || release_unlock' EXIT; \
 awk -v who="$$author" '/^[[:space:]]*(#|$$)/ { next } { n = split($$1, p, ","); for (i = 1; i <= n; i++) if (p[i] == who) { print; next } }' "$$REL_SIGNERS" > "$$pinned" || exit 1; \
 test -s "$$pinned" || { echo "ERROR: the release commit's author <$$author> is not a principal in $$REL_SIGNERS. Nothing has been pushed. Reset with: $$reset"; exit 1; }; \
 verify() { git -c gpg.program=false -c gpg.openpgp.program=false -c gpg.x509.program=false -c gpg.ssh.allowedSignersFile="$$pinned" "$$@" >/dev/null 2>&1; }; \
@@ -2592,13 +2627,13 @@ endef
 # has a wire layout to protect), and is skipped only when that golden is
 # absent. An empty or unresolved $$REL_REMOTE is refused by release-preflight
 # before the gate runs.
-release-wire-gate = @if test -n "$$REL_REMOTE" && git remote get-url "$$REL_REMOTE" >/dev/null 2>&1; then \
+release-wire-gate = @$(release-lock-hold) if test -n "$$REL_REMOTE" && git remote get-url "$$REL_REMOTE" >/dev/null 2>&1; then \
 	validated="$$(cat "$$(git rev-parse --git-path quicraft-release-validated)" 2>/dev/null)"; \
 	test -n "$$validated" && test "$$(git rev-parse --abbrev-ref HEAD)" = main && test "$$(git rev-parse --verify -q 'refs/heads/main^{commit}')" = "$$validated" && test -z "$$(git status --porcelain)" || { echo "ERROR: the wire gate runs only the scripts of the main commit release-preflight checked against $$REL_REMOTE ($${validated:-none recorded}), on a clean main at that commit; main, the branch or the working tree is not that. Nothing has been written."; exit 1; }; \
 	git -c fetch.pruneTags=false -c "remote.$$REL_REMOTE.pruneTags=false" fetch --quiet --no-tags --refmap= --prune --no-prune-tags "$$REL_REMOTE" '+refs/tags/v*:refs/release-baseline/v*' || { echo "ERROR: could not fetch tags from $$REL_REMOTE to choose the wire version baseline. Refusing to continue: an unreachable remote is not an absent baseline. Nothing has been written."; exit 1; }; \
 	tag="$$(git for-each-ref --sort=-v:refname --format='%(refname:lstrip=2)' refs/release-baseline/ | grep -v -- '-alpha$$' | head -n 1)"; \
 	work="$$(mktemp -d)" || { echo "ERROR: could not make the wire gate's temporary directory. Nothing has been written."; exit 1; }; \
-	trap 'git worktree remove --force "$$work/tree" >/dev/null 2>&1; rm -rf "$$work"' EXIT; \
+	trap 'rc=$$?; git worktree remove --force "$$work/tree" >/dev/null 2>&1; rm -rf "$$work"; test $$rc -eq 0 || release_unlock' EXIT; \
 	git worktree add -q --detach "$$work/tree" "$$validated" || { echo "ERROR: could not make a worktree of the checked main commit $$validated. Nothing has been written."; exit 1; }; \
 	if [ -z "$$tag" ] && [ -e "$$work/tree/pkg/proto/testdata/wire_layout.golden" ]; then echo "ERROR: $$REL_REMOTE advertises no non-alpha v* release tag to use as the wire version baseline, but this tree holds pkg/proto/testdata/wire_layout.golden, so it has a wire layout to protect. Refusing to continue: push the baseline release tag to $$REL_REMOTE first. Nothing has been written."; exit 1; \
 	elif [ -z "$$tag" ]; then echo "check-wire-version: no non-alpha v* release tag yet; skipping the wire version gate"; \
@@ -2633,7 +2668,9 @@ release-wire-gate = @if test -n "$$REL_REMOTE" && git remote get-url "$$REL_REMO
 #
 # The gate runs only on a clean main at the commit release-preflight recorded
 # (quicraft-release-validated), the commit the wire gate ran on, and refuses
-# when main is another one or no record exists. It builds the new side from a
+# when main is another one or no record exists. The selector is read from that
+# commit (git show) into a private temporary file and run from there, never
+# from the checkout, which can change after the commit was recorded. It builds the new side from a
 # temporary git worktree of that commit, never the live checkout, so a branch change
 # in between does not change what is built; a trap removes the worktree on
 # every exit, a failure included. The sub-make runs there under env -i with a
@@ -2645,29 +2682,32 @@ release-wire-gate = @if test -n "$$REL_REMOTE" && git remote get-url "$$REL_REMO
 # tree changed while the test ran, and release-body (REL_UPGRADE_GATE) writes
 # the release commit only on top of that recorded commit, so the candidate
 # published is the commit the upgrade test passed on.
-release-upgrade-gate = @if test -n "$$REL_REMOTE" && git remote get-url "$$REL_REMOTE" >/dev/null 2>&1 && printf '%s\n' "$$REL_VERSION" | grep -Eq -- "$$REL_PATTERN"; then \
+release-upgrade-gate = @$(release-lock-hold) if test -n "$$REL_REMOTE" && git remote get-url "$$REL_REMOTE" >/dev/null 2>&1 && printf '%s\n' "$$REL_VERSION" | grep -Eq -- "$$REL_PATTERN"; then \
 	tested_file="$$(git rev-parse --git-path quicraft-release-upgrade-tested)" && rm -f "$$tested_file" || { echo "ERROR: could not clear the upgrade gate's record of the tested commit. Nothing has been written."; exit 1; }; \
 	test "$$(git rev-parse --abbrev-ref HEAD)" = main && test -z "$$(git status --porcelain)" || { echo "ERROR: the upgrade test runs on a clean main, the commit the release publishes; you are on $$(git rev-parse --abbrev-ref HEAD) or the working tree is not clean. Nothing has been written."; exit 1; }; \
 	validated="$$(cat "$$(git rev-parse --git-path quicraft-release-validated)" 2>/dev/null)"; tested="$$(git rev-parse --verify -q 'refs/heads/main^{commit}')"; \
 	test -n "$$validated" && test "$$tested" = "$$validated" || { echo "ERROR: the upgrade test runs only on the main commit release-preflight checked and the wire gate ran on ($${validated:-none recorded}); main is $${tested:-unresolved}. Refusing to continue. Nothing has been written."; exit 1; }; \
-	from="$$(PREVIOUS_CANDIDATE_TAGS=refs/release-baseline bash test/upgrade/previous-candidate.sh "$$REL_VERSION" HEAD)" || { echo "ERROR: could not choose the release to upgrade from: $$REL_REMOTE advertises no base line for $$REL_VERSION (a candidate or final from v1.0.0-rc.2 on, ordering below it, at a commit other than HEAD). Refusing to continue: the upgrade test never skips. Nothing has been written."; exit 1; }; \
-	if test -z "$$from"; then test "$$(git rev-parse --verify -q 'refs/heads/main^{commit}')" = "$$tested" || { echo "ERROR: main changed while the upgrade gate chose its base line: it is no longer the commit release-preflight checked ($$tested). Refusing to continue. Nothing has been written."; exit 1; }; echo "release-upgrade-gate: $$REL_VERSION has no base line, so there is no upgrade to test; recording main ($$tested)"; printf '%s\n' "$$tested" > "$$tested_file" || { echo "ERROR: could not record the tested commit. Nothing has been written."; exit 1; }; exit 0; fi; \
+	selector="$$(mktemp)" || { echo "ERROR: could not make a private file for the upgrade gate's selector. Nothing has been written."; exit 1; }; trap 'rc=$$?; rm -f "$$selector"; test $$rc -eq 0 || release_unlock' EXIT; \
+	git show "$$tested:test/upgrade/previous-candidate.sh" > "$$selector" || { echo "ERROR: could not read test/upgrade/previous-candidate.sh from the checked main commit $$tested. Nothing has been written."; exit 1; }; \
+	from="$$(PREVIOUS_CANDIDATE_TAGS=refs/release-baseline bash "$$selector" "$$REL_VERSION" HEAD)" || { echo "ERROR: could not choose the release to upgrade from: $$REL_REMOTE advertises no base line for $$REL_VERSION (a candidate or final from v1.0.0-rc.2 on, ordering below it, at a commit other than HEAD). Refusing to continue: the upgrade test never skips. Nothing has been written."; exit 1; }; \
+	if test -z "$$from"; then test "$$(git rev-parse --verify -q 'refs/heads/main^{commit}')" = "$$tested" || { echo "ERROR: main changed while the upgrade gate chose its base line: it is no longer the commit release-preflight checked ($$tested). Refusing to continue. Nothing has been written."; exit 1; }; echo "release-upgrade-gate: $$REL_VERSION has no base line, so there is no upgrade to test; recording main ($$tested)"; release_held || { echo "ERROR: this release lost the release lock $$lock while the upgrade gate ran. Refusing to record the tested commit. Nothing has been written."; exit 1; }; printf '%s\n' "$$tested" > "$$tested_file" || { echo "ERROR: could not record the tested commit. Nothing has been written."; exit 1; }; exit 0; fi; \
 	test -f "$$REL_SIGNERS" && test -r "$$REL_SIGNERS" || { echo "ERROR: could not authenticate the release to upgrade from, $$from: the allowed-signers file $$REL_SIGNERS is missing or unreadable. Refusing to build or run it. Nothing has been written."; exit 1; }; \
 	tagobj="$$(git rev-parse --verify -q "refs/release-baseline/$$from")" && test "$$(git cat-file -t "$$tagobj")" = tag || { echo "ERROR: could not authenticate the release to upgrade from, $$from: $$REL_REMOTE's tag is not an annotated tag object, so it carries no signature. Refusing to build or run it. Nothing has been written."; exit 1; }; \
 	git cat-file tag "$$tagobj" | awk -v n="tag $$from" 'NR == 2 { b = ($$0 == "type commit") } NR == 3 { c = ($$0 == n) } END { exit !(b && c) }' || { echo "ERROR: could not authenticate the release to upgrade from, $$from: the tag object $$tagobj is not a tag of a commit named $$from. Refusing to build or run it. Nothing has been written."; exit 1; }; \
 	tagger="$$(git for-each-ref --format='%(taggeremail)' "refs/release-baseline/$$from" | tr -d '<>')"; \
-	pinned="$$(mktemp)" || exit 1; trap 'rm -f "$$pinned"' EXIT; \
+	pinned="$$(mktemp)" || exit 1; trap 'rc=$$?; rm -f "$$selector" "$$pinned"; test $$rc -eq 0 || release_unlock' EXIT; \
 	awk -v who="$$tagger" '/^[[:space:]]*(\#|$$)/ { next } { n = split($$1, p, ","); for (i = 1; i <= n; i++) if (p[i] == who) { print; next } }' "$$REL_SIGNERS" > "$$pinned" || exit 1; \
 	test -n "$$tagger" && test -s "$$pinned" || { echo "ERROR: could not authenticate the release to upgrade from, $$from: its tagger <$$tagger> is not a principal in $$REL_SIGNERS. Refusing to build or run it. Nothing has been written."; exit 1; }; \
 	git -c gpg.program=false -c gpg.openpgp.program=false -c gpg.x509.program=false -c gpg.ssh.allowedSignersFile="$$pinned" verify-tag "$$tagobj" >/dev/null 2>&1 || { echo "ERROR: could not authenticate the release to upgrade from, $$from: its signature does not verify against a key $$REL_SIGNERS lists for <$$tagger>. Refusing to build or run it. Nothing has been written."; exit 1; }; \
 	fromcommit="$$(git rev-parse --verify -q "$$tagobj^{commit}")" || { echo "ERROR: could not authenticate the release to upgrade from, $$from: the verified tag does not peel to a commit. Nothing has been written."; exit 1; }; \
 	echo "release-upgrade-gate: upgrading from $$from ($$fromcommit, signed tag verified against $$REL_SIGNERS) to main ($$tested)"; \
 	work="$$(mktemp -d)" || { echo "ERROR: could not make the upgrade test's temporary directory. Nothing has been written."; exit 1; }; \
-	trap 'git worktree remove --force "$$work/tree" >/dev/null 2>&1; rm -rf "$$work"; rm -f "$$pinned"' EXIT; \
+	trap 'rc=$$?; git worktree remove --force "$$work/tree" >/dev/null 2>&1; rm -rf "$$work"; rm -f "$$selector" "$$pinned"; test $$rc -eq 0 || release_unlock' EXIT; \
 	mkdir "$$work/home" "$$work/tmp" && git worktree add -q --detach "$$work/tree" "$$tested" || { echo "ERROR: could not make a worktree of the tested commit $$tested. Nothing has been written."; exit 1; }; \
 	gocache="$$($(GO) env GOCACHE)" && gomodcache="$$($(GO) env GOMODCACHE)" || { echo "ERROR: could not read the Go cache locations. Nothing has been written."; exit 1; }; \
 	( cd "$$work/tree" && env -i PATH="$$PATH" HOME="$$work/home" TMPDIR="$$work/tmp" GOCACHE="$$gocache" GOMODCACHE="$$gomodcache" UPGRADE_FROM="$$fromcommit" $(MAKE) --no-print-directory test-upgrade ) || { echo "ERROR: the upgrade test from $$from failed. Refusing to continue. Nothing has been written."; exit 1; }; \
 	test "$$(git rev-parse --abbrev-ref HEAD)" = main && test "$$(git rev-parse --verify -q 'refs/heads/main^{commit}')" = "$$tested" && test -z "$$(git status --porcelain)" || { echo "ERROR: main, the branch or the working tree changed while the upgrade test ran: main is $$(git rev-parse --verify -q 'refs/heads/main^{commit}'), not the commit the upgrade gate tested ($$tested). Refusing to continue. Nothing has been written."; exit 1; }; \
+	release_held || { echo "ERROR: this release lost the release lock $$lock while the upgrade test ran. Refusing to record the tested commit. Nothing has been written."; exit 1; }; \
 	printf '%s\n' "$$tested" > "$$tested_file" || { echo "ERROR: could not record the tested commit. Nothing has been written."; exit 1; }; \
 	fi
 
@@ -2681,7 +2721,9 @@ release-alpha: export override REL_PATTERN := ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)
 release-alpha: export override REL_ONE_COMMIT :=
 release-alpha: export override REL_UPGRADE_GATE :=
 release-alpha:
+	$(release-lock)
 	$(release-body)
+	$(release-unlock)
 
 # QuicRaft is a Go library. Publish its compiled package archive for each
 # supported Linux release architecture, and a checksum manifest.
@@ -2736,9 +2778,11 @@ release: export override REL_PATTERN := ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[
 release: export override REL_ONE_COMMIT := 1
 release: export override REL_UPGRADE_GATE :=
 release:
+	$(release-lock)
 	$(release-preflight)
 	$(release-wire-gate)
 	$(release-body)
+	$(release-unlock)
 
 # release-candidate cuts a release candidate, vX.Y.Z-rc.N (release-versioning.md
 # §1a). N is a positive integer without leading zeroes. A candidate is never
@@ -2754,10 +2798,12 @@ release-candidate: export override REL_PATTERN := ^v(0|[1-9][0-9]*)\.(0|[1-9][0-
 release-candidate: export override REL_UPGRADE_GATE := 1
 release-candidate: export override REL_ONE_COMMIT := 1
 release-candidate:
+	$(release-lock)
 	$(release-preflight)
 	$(release-wire-gate)
 	$(release-upgrade-gate)
 	$(release-body)
+	$(release-unlock)
 
 deps-latest:
 	@GOWORK=off sh -c ' \

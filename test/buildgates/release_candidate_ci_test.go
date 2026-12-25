@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -27,6 +28,7 @@ type candidateCIFixture struct {
 	runs      any    // the runs API document for the parent, or a raw string
 	tagged    any    // the runs API document for the tagged commit; nil is no run
 	exitAPI   string // "commit", "runs" or "tagged" makes that call fail
+	offMain   bool   // the parent is not an ancestor of main
 	overrides []string
 }
 
@@ -69,14 +71,33 @@ case "$4" in
 *) exit 2 ;;
 esac
 `, 0o755)
+	// The checkout is shallow, so the step must unshallow it before it asks
+	// whether the parent is on main.
+	writeFile(t, filepath.Join(root, "git"), `#!/bin/sh
+set -eu
+printf 'git %s\n' "$*" >> "$CALLS"
+case "$*" in
+"rev-parse --is-shallow-repository") echo true ;;
+"fetch --no-tags --quiet --unshallow origin +refs/heads/main:refs/remotes/origin/main") ;;
+"merge-base --is-ancestor $PARENT refs/remotes/origin/main") [ "$OFF_MAIN" != true ] || exit 1 ;;
+*) exit 2 ;;
+esac
+`, 0o755)
 
 	sha := strings.Repeat("a", 40)
 	parent := strings.Repeat("b", 40)
 	repo := "example/quicraft"
+	// The patches a release commit makes; {{V}} is the tag's version.
+	patches := map[string]string{
+		"VERSION":                   "@@ -1 +1 @@\n-1.0.0-rc.2\n+{{V}}",
+		"contrib/dragonboat/go.mod": "@@ -11,7 +11,7 @@ go 1.25\n \n-require github.com/jeremyhahn/go-quicraft v1.0.0-rc.2\n+require github.com/jeremyhahn/go-quicraft v{{V}}\n \n require (",
+		"CHANGELOG.md":              "@@ -1,3 +1,5 @@\n+## [{{V}}]\n+\n",
+		"go.mod":                    "@@ -1 +1 @@\n-go 1.25\n+go 1.26",
+	}
 	files := func(names ...string) []map[string]string {
 		out := make([]map[string]string, 0, len(names))
 		for _, n := range names {
-			out = append(out, map[string]string{"filename": n})
+			out = append(out, map[string]string{"filename": n, "patch": patches[n]})
 		}
 		return out
 	}
@@ -88,6 +109,16 @@ esac
 		return map[string]any{"sha": sha, "parents": ps, "files": files(changed...)}
 	}
 	releaseCommit := commit([]string{parent}, "contrib/dragonboat/go.mod", "VERSION")
+	// withPatch is the release commit with the patch of one file replaced.
+	withPatch := func(name, patch string) map[string]any {
+		c := commit([]string{parent}, "contrib/dragonboat/go.mod", "VERSION")
+		for _, f := range c["files"].([]map[string]string) {
+			if f["filename"] == name {
+				f["patch"] = patch
+			}
+		}
+		return c
+	}
 	runOf := func(event, branch, conclusion, head, owner string) map[string]any {
 		return map[string]any{"workflow_runs": []map[string]any{{
 			"event": event, "head_branch": branch, "conclusion": conclusion,
@@ -122,7 +153,8 @@ esac
 			"VERSION="+version, "AUTOMATIC_ALPHA=false", "APPROVED="+sha, "PARENT="+parent,
 			"GITHUB_REF=refs/tags/v"+version, "GITHUB_REPOSITORY="+repo,
 			"GITHUB_OUTPUT="+filepath.Join(root, "outputs"), "CALLS="+calls,
-			"COMMIT="+encode(f.commit), "RUNS="+encode(f.runs), "EXIT_API="+f.exitAPI)
+			"COMMIT="+strings.ReplaceAll(encode(f.commit), "{{V}}", version),
+			"RUNS="+encode(f.runs), "EXIT_API="+f.exitAPI, "OFF_MAIN="+strconv.FormatBool(f.offMain))
 		tagged := f.tagged
 		if tagged == nil {
 			tagged = none
@@ -169,6 +201,14 @@ esac
 		{"extra changed file", candidateCIFixture{commit: commit([]string{parent}, "VERSION", "contrib/dragonboat/go.mod", "go.mod"), runs: green}},
 		{"only VERSION changed", candidateCIFixture{commit: commit([]string{parent}, "VERSION"), runs: green}},
 		{"no approved commit", candidateCIFixture{commit: releaseCommit, runs: green, overrides: []string{"APPROVED="}}},
+		{"tagged: failed CI, parent green", candidateCIFixture{commit: releaseCommit, runs: green, tagged: runOf("push", "main", "failure", sha, repo)}},
+		{"tagged: cancelled CI, parent green", candidateCIFixture{commit: releaseCommit, runs: green, tagged: runOf("push", "main", "cancelled", sha, repo)}},
+		{"another require changed", candidateCIFixture{commit: withPatch("contrib/dragonboat/go.mod", "@@ -11,8 +11,8 @@\n-require github.com/jeremyhahn/go-quicraft v1.0.0-rc.2\n+require github.com/jeremyhahn/go-quicraft v{{V}}\n-\tgithub.com/lni/dragonboat/v4 v4.0.0\n+\tgithub.com/lni/dragonboat/v4 v4.0.1"), runs: green}},
+		{"another require removed", candidateCIFixture{commit: withPatch("contrib/dragonboat/go.mod", "@@ -11,8 +11,7 @@\n-require github.com/jeremyhahn/go-quicraft v1.0.0-rc.2\n+require github.com/jeremyhahn/go-quicraft v{{V}}\n-\tgithub.com/lni/goutils v1.4.0"), runs: green}},
+		{"require set to another version", candidateCIFixture{commit: withPatch("contrib/dragonboat/go.mod", "@@ -14 +14 @@\n-require github.com/jeremyhahn/go-quicraft v1.0.0-rc.2\n+require github.com/jeremyhahn/go-quicraft v9.9.9"), runs: green}},
+		{"VERSION differs from the tag", candidateCIFixture{commit: withPatch("VERSION", "@@ -1 +1 @@\n-1.0.0-rc.2\n+9.9.9"), runs: green}},
+		{"no patch", candidateCIFixture{commit: withPatch("VERSION", ""), runs: green}},
+		{"parent not on main", candidateCIFixture{commit: releaseCommit, runs: green, offMain: true}},
 	}
 	for _, version := range []string{"1.2.3-rc.1", "1.2.3"} {
 		t.Run(version, func(t *testing.T) {
@@ -180,6 +220,12 @@ esac
 				"merged release commit green":          {commit: merged, runs: none, tagged: taggedGreen},
 				"tagged runs API error, parent green":  {commit: releaseCommit, runs: green, exitAPI: "tagged"},
 				"tagged green, commit API unreachable": {commit: releaseCommit, runs: none, tagged: taggedGreen, exitAPI: "commit"},
+				"tagged run in progress, parent green": {commit: releaseCommit, runs: green, tagged: map[string]any{"workflow_runs": []map[string]any{{
+					"event": "push", "head_branch": "main", "conclusion": nil, "status": "in_progress", "head_sha": sha,
+					"head_repository": map[string]string{"full_name": repo},
+				}}}},
+				"tagged malformed JSON, parent green": {commit: releaseCommit, runs: green, tagged: "not JSON"},
+				"go.mod require in a block":           {commit: withPatch("contrib/dragonboat/go.mod", "@@ -14 +14 @@\n-\tgithub.com/jeremyhahn/go-quicraft v1.0.0-rc.2\n+\tgithub.com/jeremyhahn/go-quicraft v{{V}}"), runs: green},
 			} {
 				if out, err := run(step, version, f); err != nil {
 					t.Fatalf("%s refused: %v\n%s", name, err, out)
@@ -191,7 +237,7 @@ esac
 			for _, tc := range refused {
 				t.Run(tc.name, func(t *testing.T) {
 					if out, err := run(step, version, tc.f); err == nil {
-						t.Fatalf("v%s accepted without a successful main push CI run on its parent\n%s", version, out)
+						t.Fatalf("v%s accepted (%s): a release must have green main CI on its own commit or on the main commit its release commit was cut from\n%s", version, tc.name, out)
 					}
 					if out, err := run(without, version, tc.f); err != nil {
 						t.Fatalf("the step without the candidate CI block refused it too, so the test proves nothing: %v\n%s", err, out)

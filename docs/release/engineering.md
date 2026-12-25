@@ -29,7 +29,8 @@ repository today; the rows' plans are in [`docs/plans/`](../plans/).
   `VERSION` file and its changelog section. For a candidate or final tag it
   also requires a successful `main` push run of `ci.yml` on the tagged commit
   or, for a release commit pushed with its tag, on the commit it was cut from;
-  a hand-made alpha is not checked.
+  a hand-made alpha is not checked. "What `release.yml` does with the tag"
+  below has the exact rule.
 
 ## A. Before the candidate is cut
 
@@ -98,12 +99,21 @@ each push to `main` whose CI run passed. Its tags are made by the workflow and
 are not signed. Rerunning a CI run whose release is already published
 dispatches nothing and ends successfully.
 
+One release runs at a time in a clone. A release that is interrupted can leave
+its lock, the directory `quicraft-release.lock` in the git directory. The next
+one then stops, names the lock and prints the command that removes it. Remove it
+only when no release is running.
+
 ### What `release.yml` does with the tag
 
 Before the gates, the `validate` job requires, for a candidate or final tag,
 a successful `main` push run of `ci.yml` on the tagged commit or, for a release
 commit pushed with its tag, on the commit it was cut from; a hand-made alpha is
-not checked.
+not checked. If the latest completed run on the tagged commit itself did not
+succeed, the tag is refused whatever its parent's result. The parent counts only
+when it is on `main` and the release commit changes nothing but `VERSION` and
+the go-quicraft require line of `contrib/dragonboat/go.mod`, both to the tag's
+version.
 
 The gates are lint, security, trivy, integration, netfault, errfs, mixed wire
 versions, upgrade, process-crash, FIPS, 0-RTT, fuzz, the nested modules and
