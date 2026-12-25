@@ -1860,11 +1860,6 @@ type pendingRead struct {
 	readIndex uint64   // set when OnReadyToRead confirms
 	confirmed bool     // true once readIndex is known
 	aliases   []uint64 // other readKeys that share this ReadIndex result
-	// expired is set when the sweep has completed rs with ErrTimeout but
-	// kept the entry as the key of its batch, because an unconfirmed alias
-	// with a later or no deadline still waits for the batch's confirmation,
-	// which arrives keyed by this entry's key (see sweepPendingReads).
-	expired bool
 }
 
 // nodeState holds per-shard state managed by the Host. This is the
@@ -2565,7 +2560,7 @@ func (c *hostEngineCallback) completeAppliedReads(ns *nodeState, shardID, newLas
 				delete(ns.pendingReads, key)
 				pr.rs.releaseRef()
 				c.h.completePendingOp()
-				if observe && !createdAt.IsZero() && !pr.expired {
+				if observe && !createdAt.IsZero() {
 					latencies = append(latencies, time.Since(createdAt))
 				}
 			}
@@ -2813,7 +2808,7 @@ func (c *hostEngineCallback) confirmReadyReads(ns *nodeState, readyToRead []prot
 		delete(ns.pendingReads, key)
 		pr.rs.releaseRef()
 		c.h.completePendingOp()
-		if observe && !createdAt.IsZero() && !pr.expired {
+		if observe && !createdAt.IsZero() {
 			latencies = append(latencies, time.Since(createdAt))
 		}
 	}
@@ -2884,29 +2879,13 @@ func (c *hostEngineCallback) OnReadIndexBatched(shardID uint64, batchKey uint64,
 		// and commitPending paths) submit batchKey to raft after this call,
 		// so its confirmation, or OnReadIndexFailed for a refused
 		// submission, still comes keyed by batchKey; the alias reads are
-		// reachable only through an entry under that key. The first alias
-		// still pending takes the batch key's place and the others attach to
-		// it: the batch's confirmation, or a failure of the batch, then
-		// reaches every one of them, and each still expires at its own
-		// deadline (see sweepPendingReads). When no alias is pending nothing
-		// is added.
-		var rest []uint64
-		for n, aliasKey := range aliasKeys {
-			aliasPR, aliasOK := ns.pendingReads[aliasKey]
-			if !aliasOK {
-				continue
-			}
-			delete(ns.pendingReads, aliasKey)
-			ns.pendingReads[batchKey] = aliasPR
-			rest = aliasKeys[n+1:]
-			batchPR, ok = aliasPR, true
-			break
-		}
-		if !ok {
-			ns.pendingReadsMu.Unlock()
-			return
-		}
-		aliasKeys = rest
+		// reachable only through an entry under that key, so the first one
+		// that still waits takes it (see promoteAlias). A batch key is
+		// submitted once, after this call, so its confirmation cannot have
+		// been delivered already.
+		promoteAlias(ns, batchKey, aliasKeys, time.Now())
+		ns.pendingReadsMu.Unlock()
+		return
 	}
 	// Append alias keys. Pre-allocate if this is the first batch for
 	// this key, otherwise append to existing aliases (multiple
@@ -6719,6 +6698,12 @@ func (h *Host) unregisterShardMetrics(ns *nodeState, shardID uint64) {
 // in registerShardMetrics. After a Close that did, it does nothing. A shard
 // claimed by StopShard is left to teardownShard, which unregisters after it
 // has unloaded the node.
+//
+// While the host is open it does nothing, also for a start that a collector's
+// Goexit ended with no claim on the shard: the shard stays in h.nodes and
+// registered, and the StopShard or Close that claims it later unregisters it.
+// A Close that sets closed after the check here finds metricsRegistering
+// clear, so it unregisters the shard itself.
 func (h *Host) unregisterMetricsAfterClose(ns *nodeState, shardID uint64) {
 	if h.closed.Load() {
 		h.unregisterShardMetrics(ns, shardID)
@@ -8819,12 +8804,7 @@ func (h *Host) SyncGetShardMembership(ctx context.Context, shardID uint64) (*Mem
 	if ns.stopped.Load() {
 		return nil, ErrClosed
 	}
-	peer := engNode.Peer()
-	if peer == nil {
-		return nil, ErrShardNotReady
-	}
-	pm := peer.GetMembership()
-	return protoMembershipToPublic(&pm), nil
+	return nodeMembership(engNode)
 }
 
 // ShardMembership returns the current membership of a shard from local
@@ -8843,11 +8823,17 @@ func (h *Host) ShardMembership(shardID uint64) (*Membership, error) {
 // GetMembership method returns deep copies of all maps, so this is safe to
 // call from any goroutine.
 func (h *Host) getMembershipFromPeer(shardID uint64) (*Membership, error) {
-	engNode := h.engine.GetNode(shardID)
+	return nodeMembership(h.engine.GetNode(shardID))
+}
+
+// nodeMembership reads the committed membership from engNode's Raft peer. A
+// missing node or peer, ErrShardNotReady, is the only refusal here: whether
+// the shard is closed, sealed, paused or failed, or its replica a witness, is
+// checked by the callers that promise it (see readIndexNode).
+func nodeMembership(engNode *engine.Node) (*Membership, error) {
 	if engNode == nil || engNode.Peer() == nil {
 		return nil, ErrShardNotReady
 	}
-
 	pm := engNode.Peer().GetMembership()
 	return protoMembershipToPublic(&pm), nil
 }
@@ -13094,74 +13080,55 @@ func (h *Host) sweepPendingProposals(ns *nodeState, now time.Time) {
 
 // sweepPendingReads expires read requests whose deadline has passed.
 //
-// An expired read's caller gets ErrTimeout. When the read is the key of a
-// batch and an unconfirmed alias with a later or no deadline still waits,
-// the entry stays in the map, marked expired, as the key the batch's
-// confirmation or failure arrives under; a later sweep removes it once no
-// such alias remains. Otherwise the entry is removed and its remaining
-// UNCONFIRMED aliases, whose deadlines have passed too, are expired with it: an unconfirmed alias is
-// reachable ONLY through the batch key's pendingRead (OnReadyToRead
-// looks up the batch key and walks pr.aliases), so once the batch entry
-// is removed a deadline-less alias could never complete and its
-// RequestState would never return to the pool. Confirmed aliases are
-// left in place — confirmation (which happens for the batch key and all
-// aliases atomically under pendingReadsMu) makes each alias
-// independently completable by the OnApplied read scan.
+// An expired read's caller gets ErrTimeout, and its entry and pending
+// operation are released. When the read is the key of a batch that is not
+// confirmed yet, an alias that still waits takes its place under the key
+// (promoteAlias), because the batch's confirmation or failure arrives under
+// it. The batch then holds one entry per read that still waits and none for
+// the expired one. An alias whose own deadline has passed is expired by its
+// own entry. Confirmed aliases need no batch key: each carries its readIndex
+// and OnApplied completes it.
 func (h *Host) sweepPendingReads(ns *nodeState, now time.Time) {
 	ns.pendingReadsMu.Lock()
 	for key, pr := range ns.pendingReads {
-		if pr.expired {
-			// Kept as a batch key only while a read still waits on it.
-			if !hasWaitingAlias(ns, pr, now) {
-				delete(ns.pendingReads, key)
-				pr.rs.releaseRef()
-				h.completePendingOp()
-			}
-			continue
-		}
 		deadline := pr.rs.Deadline()
 		if deadline.IsZero() || now.Before(deadline) {
 			continue
 		}
 		pr.rs.complete(RequestResult{Err: ErrTimeout})
-		if !pr.confirmed && hasWaitingAlias(ns, pr, now) {
-			// Its caller has its ErrTimeout; the entry stays so the batch's
-			// confirmation, or a failure of the batch, still reaches the
-			// reads that share it.
-			pr.expired = true
-			continue
-		}
 		delete(ns.pendingReads, key)
 		pr.rs.releaseRef()
 		h.completePendingOp()
-		for _, aliasKey := range pr.aliases {
-			aliasPR, ok := ns.pendingReads[aliasKey]
-			if !ok || aliasPR.confirmed {
-				continue
-			}
-			aliasPR.rs.complete(RequestResult{Err: ErrTimeout})
-			delete(ns.pendingReads, aliasKey)
-			aliasPR.rs.releaseRef()
-			h.completePendingOp()
+		if !pr.confirmed {
+			// The range may still produce the entry added here; its
+			// deadline has not passed, so it is then skipped.
+			promoteAlias(ns, key, pr.aliases, now)
 		}
 	}
 	ns.pendingReadsMu.Unlock()
 }
 
-// hasWaitingAlias reports whether a batch entry pr has an alias still
-// pending, unconfirmed, and with no deadline or one after now: a read
-// reachable only through pr's key. ns.pendingReadsMu must be held.
-func hasWaitingAlias(ns *nodeState, pr *pendingRead, now time.Time) bool {
-	for _, aliasKey := range pr.aliases {
-		aliasPR, ok := ns.pendingReads[aliasKey]
-		if !ok || aliasPR.confirmed {
+// promoteAlias moves the first read of aliases that still waits (pending,
+// unconfirmed, with no deadline or one after now) under batchKey, which has
+// no entry, and attaches the aliases after it. The confirmation or failure of
+// the batch, which arrives keyed by batchKey, then reaches all of them. An
+// alias it passes over has ended or is about to be ended by the sweep. When
+// no alias waits nothing is added. ns.pendingReadsMu must be held.
+func promoteAlias(ns *nodeState, batchKey uint64, aliases []uint64, now time.Time) {
+	for n, aliasKey := range aliases {
+		pr, ok := ns.pendingReads[aliasKey]
+		if !ok || pr.confirmed {
 			continue
 		}
-		if d := aliasPR.rs.Deadline(); d.IsZero() || now.Before(d) {
-			return true
+		if d := pr.rs.Deadline(); !d.IsZero() && !now.Before(d) {
+			continue
 		}
+		delete(ns.pendingReads, aliasKey)
+		ns.pendingReads[batchKey] = pr
+		// Copied: OnReadIndexBatched passes the step worker's reused buffer.
+		pr.aliases = append(pr.aliases, aliases[n+1:]...)
+		return
 	}
-	return false
 }
 
 // sweepPendingSnapshots expires snapshot requests whose deadline has passed.
