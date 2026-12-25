@@ -20,23 +20,18 @@
 # for the one commit whose run has to make a release again because a person
 # deleted its draft (release-publish.sh).
 #
-# release-gates.yml is the project's file, not a template:
+# release-gates.yml holds every gate, and release.yml calls it too. Each gate
+# checks out `ref: ${{ inputs.sha }}` and reads inputs.version. A job skipped
+# by its own `if` counts as passed there, so no gate carries an `if`.
 #
-#   on:
-#     workflow_call:
-#       inputs:
-#         sha:     {type: string, required: true}
-#         version: {type: string, required: true}
-#
-# It holds every gate job release.yml ran before publishing, moved unchanged:
-# no gate is dropped. Each checks out `ref: ${{ inputs.sha }}` and reads
-# inputs.version where it read GITHUB_REF_NAME. A job skipped by its own `if`
-# counts as passed there, so no gate carries an `if`.
+# For a run started by workflow_run, github.sha and github.ref name the newest
+# commit of the default branch, not the commit being released. So every job
+# here takes the commit from the plan job.
 #
 # A tag pushed with the workflow token starts no workflow, so release.yml's
 # `push: tags` trigger does not run for these tags. release.yml stays for the
 # -rc.N and vX.Y.Z tags, which a maintainer makes. A repository with this workflow
-# cuts no -alpha by hand and dispatches release.yml from nowhere.
+# cuts no -alpha by hand, and release.yml refuses such a tag.
 name: Release on push
 
 on:
@@ -55,6 +50,11 @@ permissions:
   contents: read
 
 env:
+  # Must match ci.yml, release.yml and release-gates.yml, so the assets are
+  # built with the toolchain the gates used.
+  GO_VERSION: "1.27.5"
+  # Nothing here may resolve through a workspace.
+  GOWORK: "off"
   RELEASE_MODULES: "contrib/dragonboat test/performance"
   RELEASE_IMAGES: "ghcr.io/automate-the-things/go-quicraft/toolchain ghcr.io/automate-the-things/go-quicraft/integration"
 
@@ -73,7 +73,8 @@ jobs:
       version: ${{ steps.plan.outputs.version }}
       sha: ${{ steps.plan.outputs.sha }}
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      # LOCAL (go-quicraft): actions/checkout v7.0.1 ahead of template ci-template v1.86.0, from Dependabot #1415; drop when an adoption reaches it.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.workflow_run.head_sha }}
           fetch-depth: 0
@@ -99,37 +100,228 @@ jobs:
     name: Release gates
     needs: plan
     if: ${{ needs.plan.outputs.tag != '' }}
-    permissions:              # CUSTOMIZE: what the project's gates read
+    # The most a gate gets; each job there takes only what it needs.
+    permissions:
       contents: read
-      packages: read
+      actions: read           # the commit's CI run
+      security-events: write  # the trivy SARIF upload
     uses: ./.github/workflows/release-gates.yml
     with:
       sha: ${{ needs.plan.outputs.sha }}
       version: ${{ needs.plan.outputs.version }}
 
+  # The build is the one release.yml does for a pushed tag, with two
+  # differences: the version comes from the plan job, because the tag does not
+  # exist yet and the VERSION file only names the floor for it, and the images
+  # get no version tag. The publish job makes the tags.
   build:
     name: Build the release
     needs: [plan, gates]
     runs-on: ubuntu-latest
-    timeout-minutes: 60       # CUSTOMIZE: ceil(1.5 x a release build's p95)
+    environment: release
+    timeout-minutes: 120
     permissions:
       contents: read
       packages: write         # the images, as :sha-<commit> only
-    env:
-      VERSION: ${{ needs.plan.outputs.version }}
-      SHA: ${{ needs.plan.outputs.sha }}
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      # LOCAL (go-quicraft): actions/checkout v7.0.1 ahead of template ci-template v1.86.0, from Dependabot #1415; drop when an adoption reaches it.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.plan.outputs.sha }}
           fetch-depth: 0
           persist-credentials: false
-      # CUSTOMIZE: release.yml's build steps, moved unchanged. They write every
-      # asset as a plain file into build/release/ (with SHA256SUMS), and push
-      # each of RELEASE_IMAGES as <image>:sha-$SHA, never under the version.
-      - name: Build the assets
-        run: make release-assets VERSION="$VERSION"
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          cache: ${{ runner.environment != 'self-hosted' }}
+          go-version: ${{ env.GO_VERSION }}
+
+      # Source modules are the release artifacts (SPEC sbom). Build and
+      # inventory all seven, including the tool-only module, on this checkout.
+      # The SBOMs must come from the same resolved module graphs as the build.
+      - name: Build modules and generate CycloneDX SBOMs
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+          APPROVED: ${{ needs.plan.outputs.sha }}
+        run: python3 scripts/release-sbom.py generate "$RUNNER_TEMP/release-sboms" "$TAG" "$APPROVED"
+
+      - name: Build release artifacts and checksums
+        run: make release-artifacts
+
+      - name: Free runner disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Build release images
+        run: |
+          set -euo pipefail
+          APK_INDEX_SUM=$(. scripts/tool-pins.sh && APK_BASE_IMAGES="$GO_IMAGE" scripts/apk-index-sum.sh)
+          export APK_INDEX_SUM
+          make docker-build
+          echo "TOOLCHAIN_IMAGE=$(make -s toolchain-image)" >> "$GITHUB_ENV"
+          echo "IT_IMAGE=$(make -s it-image)" >> "$GITHUB_ENV"
+
+      # Run the same image publication checks as ci-image-cache.sh on the
+      # exact image IDs that will be uploaded. Inventory both images from
+      # those same archives, before either image can leave the runner.
+      - name: Scan and inventory release images
+        env:
+          IN_IMAGE_NETWORK: bridge
+          APPROVED: ${{ needs.plan.outputs.sha }}
+        run: |
+          set -euo pipefail
+          test -n "$APPROVED"
+          work="$(mktemp -d .release-images.XXXXXX)"
+          trap 'rm -rf "$work"' EXIT
+          output="$RUNNER_TEMP/release-image-sboms"
+          mkdir "$output"
+          for family in toolchain integration; do
+            case "$family" in
+              toolchain) image="$TOOLCHAIN_IMAGE" ;;
+              integration) image="$IT_IMAGE" ;;
+            esac
+            id="$(docker image inspect --format '{{.Id}}' "$image")"
+            if ! [[ "$id" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "FAIL: cannot resolve image ID for $image"
+              exit 1
+            fi
+            scripts/ci-image-history.sh "$id"
+            archive="$work/$family.tar"
+            docker save -o "$archive" "$id"
+            scripts/in-toolchain-image.sh "$TOOLCHAIN_IMAGE" \
+              trivy image --input "$archive" --ignore-unfixed --skip-dirs /opt/go/mod --severity CRITICAL,HIGH --exit-code 1
+            scripts/in-toolchain-image.sh "$TOOLCHAIN_IMAGE" \
+              trivy image --input "$archive" --format cyclonedx > "$work/$family.json"
+            jq -e --arg id "$id" --arg commit "$APPROVED" '
+              select(.bomFormat == "CycloneDX" and .metadata.component.type == "container")
+              | .metadata.component.properties += [
+                  {"name": "go-quicraft:image-id", "value": $id},
+                  {"name": "go-quicraft:source-commit", "value": $commit}
+                ]
+              ' "$work/$family.json" > "$output/$family.cdx.json"
+            rm "$archive"
+            case "$family" in
+              toolchain) echo "TOOLCHAIN_IMAGE_ID=$id" >> "$GITHUB_ENV" ;;
+              integration) echo "IT_IMAGE_ID=$id" >> "$GITHUB_ENV" ;;
+            esac
+          done
+
+      # The release environment supplies the signing key and its public
+      # verifier. Only this step receives the private key; no other
+      # step and no other job does. Module and image SBOMs are
+      # verified against the same published verifier.
+      - name: Sign and verify release SBOMs
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+          RELEASE_SBOM_ALLOWED_SIGNERS: ${{ vars.RELEASE_SBOM_ALLOWED_SIGNERS }}
+          # Canonical Git release trust anchor for public source exports.
+          # The signer always prefers the anchor tracked in the approved tree.
+          RELEASE_ALLOWED_SIGNERS: ${{ vars.RELEASE_ALLOWED_SIGNERS }}
+        run: |
+          set -euo pipefail
+          python3 scripts/release-sbom.py sign "$RUNNER_TEMP/release-sboms"
+          if [ -z "${RELEASE_SBOM_ALLOWED_SIGNERS//[[:space:]]/}" ]; then
+            echo "FAIL: RELEASE_SBOM_ALLOWED_SIGNERS is missing"
+            exit 1
+          fi
+          umask 077
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          printf '%s\n' "$RELEASE_SIGNING_KEY" > "$work/key"
+          printf '%s\n' "$RELEASE_SBOM_ALLOWED_SIGNERS" > "$work/allowed-signers"
+          unset RELEASE_SIGNING_KEY
+          for family in toolchain integration; do
+            asset="$RUNNER_TEMP/release-image-sboms/$family.cdx.json"
+            jq -e '.bomFormat == "CycloneDX" and .metadata.component.type == "container"' "$asset" >/dev/null
+            ssh-keygen -Y sign -f "$work/key" -n go-quicraft-sbom "$asset" </dev/null
+            ssh-keygen -Y verify -f "$work/allowed-signers" -I go-quicraft-release \
+              -n go-quicraft-sbom -s "$asset.sig" < "$asset"
+          done
+
+      # The publish job takes every asset as a plain file at the top of one
+      # directory and refuses the release if one does not match SHA256SUMS. So
+      # the sums cover every file but themselves, not only the two archives
+      # that make release-artifacts lists.
+      - name: Collect the assets and their checksums
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          release=build/release
+          archives=("$release"/*.a)
+          sboms=("$RUNNER_TEMP"/release-sboms/*.cdx.json "$RUNNER_TEMP"/release-image-sboms/*.cdx.json)
+          if [ "${#archives[@]}" -eq 0 ] || [ "${#sboms[@]}" -eq 0 ]; then
+            echo "FAIL: the build made no archive or no SBOM"
+            exit 1
+          fi
+          for asset in "${sboms[@]}" "${sboms[@]/%/.sig}" "$RUNNER_TEMP/release-sboms/sbom-allowed-signers"; do
+            if [ -e "$release/${asset##*/}" ]; then
+              echo "FAIL: two release assets are named ${asset##*/}"
+              exit 1
+            fi
+            # An SBOM without its signature ends the step here.
+            cp -- "$asset" "$release/"
+          done
+          if [ -n "$(find "$release" -mindepth 1 ! -type f -print -quit)" ]; then
+            echo "FAIL: $release holds something that is not a plain file"
+            exit 1
+          fi
+          cd "$release"
+          rm -f -- SHA256SUMS
+          sums="$(sha256sum -- *)"
+          printf '%s\n' "$sums" > SHA256SUMS
+          cat SHA256SUMS
+
+      # Only the scanned image IDs leave the runner, and only under the commit.
+      # The version tag is put on them by the publish job, after the gates and
+      # behind a complete draft release.
+      - name: Push release images
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SHA: ${{ needs.plan.outputs.sha }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || [ "$(git rev-parse HEAD)" != "$SHA" ]; then
+            echo "FAIL: the checkout is not the commit being released"
+            exit 1
+          fi
+          for id in "$TOOLCHAIN_IMAGE_ID" "$IT_IMAGE_ID"; do
+            if ! [[ "$id" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "FAIL: missing scanned release image ID"
+              exit 1
+            fi
+          done
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io' EXIT
+          for image in $RELEASE_IMAGES; do
+            case "${image##*/}" in
+              toolchain) id="$TOOLCHAIN_IMAGE_ID" ;;
+              integration) id="$IT_IMAGE_ID" ;;
+              *) echo "FAIL: this job builds no image for $image"; exit 1 ;;
+            esac
+            ref="$image:sha-$SHA"
+            docker tag "$id" "$ref"
+            # ghcr.io at times denies the push that creates a new package and
+            # takes the same push later (scripts/ci-image-cache.sh): a bounded
+            # retry.
+            try=1
+            while :; do
+              if docker push "$ref"; then
+                break
+              fi
+              if [ "$try" -ge "${RELEASE_PUSH_TRIES:-4}" ]; then
+                echo "FAIL: ghcr.io refused the push of $ref $try times; if the package exists, an organization owner adds this repository with the Write role under the package's Manage Actions access"
+                exit 1
+              fi
+              echo "ghcr.io refused the push of $ref (attempt $try); retrying in ${RELEASE_PUSH_WAIT:-30}s"
+              sleep "${RELEASE_PUSH_WAIT:-30}"
+              try=$((try + 1))
+            done
+          done
+
+      # LOCAL (go-quicraft): actions/upload-artifact v7.0.2 ahead of template ci-template v1.86.0, from Dependabot #1415; drop when an adoption reaches it.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-assets
           path: build/release/
@@ -145,11 +337,13 @@ jobs:
       contents: write         # the tags and the release
       packages: write         # the version tag on the images
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      # LOCAL (go-quicraft): actions/checkout v7.0.1 ahead of template ci-template v1.86.0, from Dependabot #1415; drop when an adoption reaches it.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.plan.outputs.sha }}
           fetch-depth: 0
-      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+      # LOCAL (go-quicraft): actions/download-artifact v8.0.2 ahead of template ci-template v1.86.0, from Dependabot #1415; drop when an adoption reaches it.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-assets
           path: ${{ runner.temp }}/release-assets

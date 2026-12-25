@@ -7,7 +7,7 @@
   go-quicraft require line of `contrib/dragonboat/go.mod`, to that version,
   and only when the parent is on `main`. A retry of a release whose draft
   exists publishes it.
-- Release (#1720): one `make release`, `release-candidate` or `release-alpha`
+- Release (#1720): one `make release` or `release-candidate`
   runs at a time in a clone. A second one, or a lock left by a release that
   is no longer running, is refused with the lock named and how to remove a
   stale one. The upgrade gate runs `test/upgrade/previous-candidate.sh` as the

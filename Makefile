@@ -821,7 +821,7 @@ errfs-waldb:
 	$(GOERRFS) $(ERRFS_PKGS)
 
 # CI parity: identical to the `make ci-errfs` step of the `toolchain-suites` job
-# in .github/workflows/ci.yml and the `errfs` gate in release.yml. -race stays on because the tests inject I/O
+# in .github/workflows/ci.yml and the `errfs` gate in release-gates.yml. -race stays on because the tests inject I/O
 # failures from concurrent goroutines.
 .PHONY: ci-errfs
 ci-errfs:
@@ -830,7 +830,7 @@ ci-errfs:
 # The mixed-version (rolling upgrade) test: three hosts on this build's wire
 # window restarted one at a time onto the next build's. CI runs it when a pull
 # request changes the transport, pkg/proto, pkg/wireswitch.go or the raft
-# package, and on the full tier; release.yml runs it as a gate (#1465).
+# package, and on the full tier; release-gates.yml runs it as a gate (#1465).
 .PHONY: ci-nextwire
 #
 # `go test` passes when -run matches nothing (a dropped tag, a renamed test),
@@ -2355,8 +2355,8 @@ export GOWORK=off
 # ---------------------------------------------------------------------------
 # Release
 #
-# `make release-alpha VERSION=vX.Y.Z-alpha`, `make release-candidate
-# VERSION=vX.Y.Z-rc.N` or `make release VERSION=vX.Y.Z`.
+# `make release-candidate VERSION=vX.Y.Z-rc.N` or `make release VERSION=vX.Y.Z`.
+# No alpha is cut here: .github/workflows/release-on-push.yml publishes them.
 # The version is explicit; the recipe never guesses. Every git write goes
 # through RELEASE_GIT, the tag is annotated, only the release commit and its
 # tags are pushed (atomically, by object ID), any failing step aborts before
@@ -2409,9 +2409,9 @@ export GOWORK=off
 # $(shell ...) in a command-line value. $(origin ...) accepts VERSION only from
 # the command line, not from an inherited environment variable.
 #
-# release-body is shared by release-alpha (vX.Y.Z-alpha), release-candidate
-# (vX.Y.Z-rc.N) and release (vX.Y.Z); they differ only in REL_PATTERN /
-# REL_FORM, so every guard applies to all three.
+# release-body is shared by release-candidate (vX.Y.Z-rc.N) and release
+# (vX.Y.Z); every guard applies to both, and only release-candidate also sets
+# REL_UPGRADE_GATE.
 # release.yml publishes a tag with no alpha/beta/rc suffix as a full release.
 #
 # Before VERSION is written, the recipe fetches $$REL_REMOTE's main into
@@ -2452,7 +2452,7 @@ release-contrib-pin = awk -v v="$$REL_VERSION" '$$1 == "require" && $$2 == "gith
 # records in the git directory (quicraft-release-validated and
 # quicraft-release-upgrade-tested), so a second one could overwrite the first's
 # record between its check and its commit. release-lock, the first step of
-# release-alpha, release and release-candidate, takes the release lock: it
+# release and release-candidate, takes the release lock: it
 # creates the directory quicraft-release.lock in the git directory (mkdir is
 # atomic) and writes into it a random value and the process ID of the make
 # running the release. A second invocation finds the directory and stops with
@@ -2515,8 +2515,7 @@ test "$$local_main" = "$$remote_main" || { echo "ERROR: the local main $$local_m
 # every check itself afterwards, because time passes while the gates run, and
 # in release and release-candidate (REL_ONE_COMMIT) it writes nothing unless
 # main is still the recorded commit: every gate and the release parent use
-# one checked commit. release-alpha runs no gate and no preflight, and reads
-# no record.
+# one checked commit.
 define release-preflight
 @$(release-lock-hold) validated_file="$$(git rev-parse --git-path quicraft-release-validated)" && rm -f "$$validated_file" || { echo "ERROR: could not clear the record of the checked main commit. Nothing has been written."; exit 1; }
 $(release-entry-checks)
@@ -2653,8 +2652,8 @@ release-wire-gate = @$(release-lock-hold) if test -n "$$REL_REMOTE" && git remot
 # or before v1.0.0-rc.2 has no base line (the disk formats' wipe boundary,
 # docs/compatibility/architecture.md): the selector says so, and the gate
 # records the commit and passes without the test. Any other $$REL_VERSION with
-# no base line, or a failing upgrade test, refuses. release.yml's upgrade job runs the same test again
-# before Publish. An empty or unresolved $$REL_REMOTE, or a $$REL_VERSION not
+# no base line, or a failing upgrade test, refuses. The upgrade job of release-gates.yml, which release.yml
+# calls, runs the same test again before Publish. An empty or unresolved $$REL_REMOTE, or a $$REL_VERSION not
 # of the target's form, is left to release-body, which refuses it.
 #
 # The test builds and runs the chosen release, so it is authenticated first,
@@ -2711,19 +2710,10 @@ release-upgrade-gate = @$(release-lock-hold) if test -n "$$REL_REMOTE" && git re
 	printf '%s\n' "$$tested" > "$$tested_file" || { echo "ERROR: could not record the tested commit. Nothing has been written."; exit 1; }; \
 	fi
 
-release-alpha: export override REL_VERSION := $(if $(filter command line,$(origin VERSION)),$(value VERSION),)
-release-alpha: export override REL_REMOTE  := $(value RELEASE_REMOTE)
-release-alpha: export override REL_GIT     := $(value RELEASE_GIT)
-release-alpha: export override REL_SIGNERS := $(value RELEASE_ALLOWED_SIGNERS)
-release-alpha: export override REL_TARGET  := release-alpha
-release-alpha: export override REL_FORM    := vX.Y.Z-alpha
-release-alpha: export override REL_PATTERN := ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-alpha$$
-release-alpha: export override REL_ONE_COMMIT :=
-release-alpha: export override REL_UPGRADE_GATE :=
+# release-alpha cuts nothing and always refuses: release-on-push.yml publishes
+# every alpha, after its release gates passed (#1961).
 release-alpha:
-	$(release-lock)
-	$(release-body)
-	$(release-unlock)
+	@echo "ERROR: no alpha is cut by hand. .github/workflows/release-on-push.yml publishes one for a green push to main, after the release gates pass. Use make release-candidate or make release for the other versions. Nothing has been written." >&2; exit 1
 
 # QuicRaft is a Go library. Publish its compiled package archive for each
 # supported Linux release architecture, and a checksum manifest.
@@ -2734,8 +2724,8 @@ release-artifacts:
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(GO) build -trimpath -buildmode=archive -o "$(BUILD_DIR)/release/go-quicraft-linux-arm64.a" ./pkg
 	cd "$(BUILD_DIR)/release" && sha256sum go-quicraft-linux-amd64.a go-quicraft-linux-arm64.a > SHA256SUMS
 
-# Green main pushes use the same vX.Y.Z-alpha form as release-alpha.
-# The selector is read-only; the workflow creates the tag on the CI commit.
+# The alpha version after the highest tag. The selector is read-only. No
+# workflow calls it: scripts/release-publish.sh chooses an alpha's version.
 .PHONY: next-alpha-version
 next-alpha-version:
 	@set -eu; \
@@ -2747,7 +2737,7 @@ next-alpha-version:
 	test "$$next" -gt "$$patch" || { echo "Patch overflow: $$latest" >&2; exit 1; }; \
 	printf '%s.%s-alpha\n' "$${base%.*}" "$$next"
 
-# Exercise the same version selector the green-main release workflow uses.
+# Exercise the next-alpha-version selector.
 .PHONY: check-next-alpha-version
 check-next-alpha-version:
 	@set -eu; \
