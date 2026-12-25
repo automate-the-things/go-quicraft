@@ -15,6 +15,7 @@
 package waldb
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"os"
@@ -169,6 +170,79 @@ func TestSaveAndGetEntries(t *testing.T) {
 		if string(e.Cmd) != "cmd" {
 			t.Fatalf("GetEntries[%d]: Cmd=%q, want %q", i, e.Cmd, "cmd")
 		}
+	}
+}
+
+// TestDefaultShardCountIsSixteen pins the on-disk layout: 16 directories, and
+// a shard's log in directory shardID mod 16. Both numbers are literals here,
+// because a data directory written with another count is read from the wrong
+// place.
+func TestDefaultShardCountIsSixteen(t *testing.T) {
+	if DefaultShardCount != 16 {
+		t.Fatalf("DefaultShardCount = %d, want 16", DefaultShardCount)
+	}
+
+	dir := t.TempDir()
+	db, err := Open(dir, WithNoSync(true), WithBlockSize(1024), WithMaxFileSize(64*1024))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	for shardID := uint64(0); shardID < 32; shardID++ {
+		if err := db.SaveEntries(shardID, 1, makeEntries(1, 1, 1)); err != nil {
+			t.Fatalf("SaveEntries(shard %d): %v", shardID, err)
+		}
+	}
+	const marker = "LAYOUT-MARKER-OF-SHARD-37"
+	if err := db.SaveEntries(37, 1, []logdb.Entry{{Index: 1, Term: 1, Cmd: []byte(marker)}}); err != nil {
+		t.Fatalf("SaveEntries(shard 37): %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	want := map[string]bool{
+		"shard-0": true, "shard-1": true, "shard-2": true, "shard-3": true,
+		"shard-4": true, "shard-5": true, "shard-6": true, "shard-7": true,
+		"shard-8": true, "shard-9": true, "shard-10": true, "shard-11": true,
+		"shard-12": true, "shard-13": true, "shard-14": true, "shard-15": true,
+	}
+	dirEntries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	found := 0
+	for _, e := range dirEntries {
+		if !e.IsDir() {
+			continue
+		}
+		found++
+		if !want[e.Name()] {
+			t.Errorf("unexpected directory %q in the data directory", e.Name())
+		}
+	}
+	if found != 16 {
+		t.Errorf("the data directory holds %d directories, want 16", found)
+	}
+
+	// Every segment is read, so the marker is shown to be in shard-5 and in
+	// no other directory.
+	segments, err := filepath.Glob(filepath.Join(dir, "shard-*", segmentFilename(0)))
+	if err != nil {
+		t.Fatalf("Glob: %v", err)
+	}
+	var holders []string
+	for _, path := range segments {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("ReadFile: %v", err)
+		}
+		if bytes.Contains(raw, []byte(marker)) {
+			holders = append(holders, filepath.Base(filepath.Dir(path)))
+		}
+	}
+	if len(holders) != 1 || holders[0] != "shard-5" {
+		t.Fatalf("the entry of shard 37 is in %v of %d segments, want only shard-5", holders, len(segments))
 	}
 }
 
