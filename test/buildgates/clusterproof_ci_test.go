@@ -121,6 +121,22 @@ func TestClusterproofCIScope(t *testing.T) {
 	}
 }
 
+// TestClusterproofCIScopeWireAndUpgrade: CLUSTERPROOF_PATTERN alone selects
+// the wire types, the version switch and the upgrade test, which the
+// clusterproof-ci SPEC row names. TestUpgradeRunsInCI checks them only against
+// the union with NEXTWIRE_PATTERN, which the clusterproof step does not use.
+func TestClusterproofCIScopeWireAndUpgrade(t *testing.T) {
+	pattern := ciPattern(t, []byte(readFile(t, ciWorkflowPath)), "CLUSTERPROOF_PATTERN")
+	for _, p := range []string{"pkg/proto/entry.go", "pkg/wireswitch.go", "test/upgrade/upgrade_test.go"} {
+		if _, err := os.Stat(filepath.Join(repoRoot, p)); err != nil {
+			t.Errorf("%v; the row names it, so a move must update CLUSTERPROOF_PATTERN and this list", err)
+		}
+		if !pattern.MatchString(p) {
+			t.Errorf("CLUSTERPROOF_PATTERN %q does not match %s; a PR changing it must run clusterproof", pattern, p)
+		}
+	}
+}
+
 // TestImageJobRunsForTheSuitesThatNeedIt pins the image job's selection to the
 // toolchain-suites job's: the suites need the image job, so a diff with no Go
 // path must still run it when the cluster proof or the mixed-version test is

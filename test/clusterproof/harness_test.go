@@ -581,40 +581,82 @@ func (h *harness) waitServing(r *replica) {
 // polls. It returns the replicas' snapshot records and the time the recovery
 // took (on an error, the time spent), and on an error what was missing. The
 // writers must be running; check runs on every poll.
+//
+// Each replica is probed in a goroutine of its own, at most one probe at a
+// time, so a slow probe delays no other replica's. probe must therefore not
+// end the test; restart and check run on the calling goroutine and may. No
+// probe outlives the call: when the limit has passed, it waits for the
+// outstanding ones, which adds at most one probe's own bound to a failing
+// call (allKillCycle's probe: two requests of at most 10s each).
 func (h *harness) recoverAll(limit time.Duration, restart func(i int), probe func(i int) (snapStatus, error), check func()) ([replicas]snapStatus, time.Duration, error) {
 	var (
 		recs      [replicas]snapStatus
-		errs      [replicas]error
+		errs      [replicas]error // of the last probe
 		recovered [replicas]bool
 		last      time.Time // when the last replica's recovery was reported
+
+		wg      sync.WaitGroup
+		probing [replicas]bool // a probe is outstanding
 	)
 	start := time.Now()
 	deadline := start.Add(limit)
+	type answer struct {
+		i   int
+		rec snapStatus
+		err error
+		at  time.Time // when the probe returned
+	}
+	// One slot for each replica's only outstanding probe: no send blocks.
+	answers := make(chan answer, replicas)
+	record := func(a answer) {
+		probing[a.i] = false
+		recs[a.i], errs[a.i] = a.rec, a.err
+		switch {
+		case a.err != nil || a.rec.Recovered == 0 || a.rec.SMRecoveries == 0:
+		case a.at.After(deadline):
+			errs[a.i] = fmt.Errorf("answered only after %v", a.at.Sub(start))
+		default:
+			recovered[a.i] = true
+			if a.at.After(last) {
+				last = a.at
+			}
+		}
+	}
 	win := h.openDown()
 	defer h.closeDown()
+	defer wg.Wait() // for a check that ends the test
 	for i := range recs {
+		errs[i] = errors.New("no probe before the limit")
 		restart(i)
 	}
 	for {
 		check()
-		for i := range recs {
-			if recovered[i] {
-				continue
-			}
-			recs[i], errs[i] = probe(i)
-			at := time.Now()
-			if errs[i] != nil || recs[i].Recovered == 0 || recs[i].SMRecoveries == 0 {
-				continue
-			}
-			if at.After(deadline) {
-				errs[i] = fmt.Errorf("answered only after %v", at.Sub(start))
-				continue
-			}
-			recovered[i], last = true, at
-		}
 		// The clock is read before the window: a write acknowledged in time
 		// is then in the counts of the poll that gives up.
 		now := time.Now()
+		if now.After(deadline) {
+			// A new probe would be late. An outstanding one may have
+			// answered in time without its answer being read yet.
+			wg.Wait()
+		}
+		// The finished answers are recorded before the replicas to probe are
+		// chosen: a replica whose probe failed since the last poll is then
+		// probed again in this poll, not one poll later.
+		for n := len(answers); n > 0; n-- {
+			record(<-answers)
+		}
+		if !now.After(deadline) {
+			for i := range recs {
+				if recovered[i] || probing[i] {
+					continue
+				}
+				probing[i] = true
+				wg.Go(func() {
+					rec, err := probe(i)
+					answers <- answer{i: i, rec: rec, err: err, at: time.Now()}
+				})
+			}
+		}
 		_, _, wrote := win.counts()
 		acked := !wrote.IsZero() && !wrote.After(deadline)
 		if acked && recovered == [replicas]bool{true, true, true} {
@@ -634,7 +676,7 @@ func (h *harness) recoverAll(limit time.Duration, restart func(i int), probe fun
 			if !acked {
 				missing = append(missing, fmt.Sprintf("no write called after the restart was acknowledged within %v", limit))
 			}
-			return recs, now.Sub(start), errors.New(strings.Join(missing, "; "))
+			return recs, time.Since(start), errors.New(strings.Join(missing, "; "))
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
@@ -658,6 +700,8 @@ func (h *harness) allKillCycle(c int, down time.Duration) {
 	// Every replica is down: the time it stays so is the seed's schedule,
 	// not a wait for a condition.
 	time.Sleep(down)
+	// probe runs outside the test's goroutine: get and snap only return
+	// errors, they never end the test.
 	probe := func(i int) (snapStatus, error) {
 		if _, _, err := h.get(h.reps[i], "probe"); err != nil {
 			return snapStatus{}, err

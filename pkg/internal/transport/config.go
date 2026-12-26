@@ -284,14 +284,11 @@ type Config struct {
 	// transport connections. Must provide CACert, Cert, and Key.
 	MTLSConfig *MTLSConfig
 
-	// Enable0RTT enables QUIC 0-RTT for reduced latency reconnects.
-	// Default: false.
-	//
-	// WARNING: 0-RTT data is replayable (RFC 9001 Section 8). Requires
-	// MTLSConfig to be set; returns ErrInsecure0RTT otherwise.
-	// Raft's internal idempotency (duplicate detection, term/index
-	// checks) provides defense-in-depth against replayed internal
-	// messages. See TransportConfig.Enable0RTT for full details.
+	// Enable0RTT has no effect: early data needs a resumed TLS session, and
+	// no session is resumed between members (buildMTLSTLS keeps no session
+	// cache and issues no tickets), so no connection carries early data.
+	// It is still accepted and still requires MTLSConfig; Validate returns
+	// ErrInsecure0RTT without it. Default: false.
 	Enable0RTT bool
 
 	// StreamPoolSize is the number of streams in the pool per connection.
@@ -441,8 +438,8 @@ type Config struct {
 	// RevocationConfig holds optional certificate revocation checking
 	// configuration. When non-nil, a revocation.Checker is created and
 	// wired into the TLS VerifyConnection callback to reject revoked peer
-	// certificates. VerifyConnection, not VerifyPeerCertificate: the latter
-	// is skipped on resumed sessions, so resumption would bypass revocation.
+	// certificates. VerifyConnection runs on every handshake, and no session
+	// is resumed between members, so every connection is checked.
 	// CRL files are periodically reloaded from disk for hot-reload support.
 	RevocationConfig *revocation.Config
 
@@ -450,8 +447,8 @@ type Config struct {
 	// replicaID of shard shardID, or "" when none is bound. It pins outbound
 	// traffic to the replica it is for: a message, or a snapshot, is written
 	// only to a connection whose peer presents its destination's identity,
-	// and a dial is refused unless the peer presents the identity of some
-	// replica routed to the dialed address. The TLS handshake alone proves
+	// and a dial is kept only when the peer presents exactly that identity.
+	// The TLS handshake alone proves
 	// only a certificate from the cluster CA whose SAN covers the host, which
 	// a wildcard or shared-SAN certificate held by anyone on the path to that
 	// address also satisfies. Nil disables pinning; the host always sets it.

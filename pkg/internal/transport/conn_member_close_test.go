@@ -624,6 +624,41 @@ func TestCloseMember_NextDialRunsProofAgain(t *testing.T) {
 	a.delivers(t, c, 1, 3)
 }
 
+// TestCloseMember_ReconnectIsFullHandshake: after CloseMember the member's
+// next connection, in either direction, is a full TLS handshake with no early
+// data on both of its halves, though both connections before it completed a
+// handshake and a proof exchange, which leaves time for any ticket to arrive.
+func TestCloseMember_ReconnectIsFullHandshake(t *testing.T) {
+	ms := newMembers(t, 2)
+	a, b := ms[0], ms[1]
+	ab := a.dial(t, b)
+	b.awaitInbound(t, a)
+	ba := b.dial(t, a)
+	a.awaitInbound(t, b)
+
+	a.tr.CloseMember(b.id)
+	wantClosedWith(t, "B's outbound to A", ba, true)
+	wantClosedWith(t, "A's outbound to B", ab, false)
+	halves := map[string]*quic.Conn{
+		"A's new outbound to B":  a.dial(t, b),
+		"B's new inbound from A": b.awaitInbound(t, a),
+		"B's new outbound to A":  b.dial(t, a),
+		"A's new inbound from B": a.awaitInbound(t, b),
+	}
+	for what, conn := range halves {
+		if conn == ab || conn == ba {
+			t.Fatalf("%s: the connection CloseMember closed is still in use", what)
+		}
+		cs := conn.ConnectionState()
+		if cs.TLS.DidResume {
+			t.Errorf("%s: the TLS session was resumed", what)
+		}
+		if cs.Used0RTT {
+			t.Errorf("%s: the connection used early data", what)
+		}
+	}
+}
+
 // TestCloseMember_UnknownIdentityIsNoOp: an identity no connection presents,
 // or none at all, closes nothing.
 func TestCloseMember_UnknownIdentityIsNoOp(t *testing.T) {
@@ -918,6 +953,161 @@ func TestRetryStreamOnFreshConn_UnpooledEntryIsReplaced(t *testing.T) {
 	shard.mu.Unlock()
 	if pooled != stream || owner != current {
 		t.Fatalf("pooled stream is the returned one: %v, owned by the pooled connection: %v; want both", pooled == stream, owner == current)
+	}
+}
+
+// closeMemberInLook arms connServesHook once: at the next look at the pool,
+// which runs under the shard lock, CloseMember(p) starts on m, and the look
+// returns once the connection to p has left the pool. The sweep of its streams
+// waits for that shard lock. The returned func waits for CloseMember to end.
+func (m *member) closeMemberInLook(t *testing.T, p *member) (wait func()) {
+	t.Helper()
+	done := make(chan int, 1)
+	var once sync.Once
+	connServesHook = func() {
+		once.Do(func() {
+			go func() { done <- m.tr.CloseMember(p.id) }()
+			deadline := time.Now().Add(peerProofTestDeadline)
+			for m.pooledTo(p) != nil {
+				if time.Now().After(deadline) {
+					t.Error("CloseMember never took the connection out of the pool")
+					return
+				}
+				time.Sleep(time.Millisecond)
+			}
+		})
+	}
+	t.Cleanup(func() { connServesHook = nil })
+	return func() {
+		t.Helper()
+		select {
+		case got := <-done:
+			if got != 1 {
+				t.Fatalf("CloseMember closed %d connections, want 1", got)
+			}
+		case <-time.After(peerProofTestDeadline):
+			t.Fatal("CloseMember did not run at the look, or did not return")
+		}
+	}
+}
+
+// openOn opens a stream on conn, which nothing has pooled.
+func openOn(t *testing.T, conn *quic.Conn) *quic.Stream {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), peerProofTestDeadline)
+	defer cancel()
+	s, err := conn.OpenStreamSync(ctx)
+	if err != nil {
+		t.Fatalf("open stream: %v", err)
+	}
+	return s
+}
+
+// streamSlot returns the shard and key of shard 1's data stream to p.
+func (m *member) streamSlot(p *member) (*streamShard, streamKey) {
+	idx := m.tr.streamIndexFor(1, false)
+	return &m.tr.streamShards[idx&(streamShardCount-1)], streamKey{target: p.addr(), idx: idx}
+}
+
+// TestRetryStreamOnFreshConn_OwnConnectionLeavesPool: the retry's own
+// connection leaves the pool after its stream opened and before the insert.
+// The send fails with ErrStreamClosed, nothing is pooled for the key or on
+// that connection, and there is no second retry.
+func TestRetryStreamOnFreshConn_OwnConnectionLeavesPool(t *testing.T) {
+	ms := newMembers(t, 2)
+	a, b := ms[0], ms[1]
+	// An entry of an unpooled connection makes the retry look at the pool
+	// once its stream is open.
+	c0 := a.dial(t, b)
+	stale := openOn(t, c0)
+	a.tr.removeConnection(b.addr(), c0)
+	c1 := a.dial(t, b)
+	s1 := openOn(t, c1)
+	a.tr.removeConnection(b.addr(), c1)
+	shard, key := a.streamSlot(b)
+	shard.mu.Lock()
+	shard.put(key, stale, c0)
+	shard.mu.Unlock()
+
+	dials := a.hook.verifies.Load()
+	var retryConn *quic.Conn
+	wait := a.closeMemberInLook(t, b)
+	unpool := connServesHook
+	connServesHook = func() {
+		if retryConn == nil {
+			retryConn = a.pooledTo(b)
+		}
+		unpool()
+	}
+	stream, err := a.tr.retryStreamOnFreshConn(shard, key, 1, b.id, c1, s1)
+	if !errors.Is(err, ErrStreamClosed) || stream != nil {
+		t.Fatalf("retryStreamOnFreshConn: stream %v, error %v; want none and ErrStreamClosed", stream, err)
+	}
+	wait()
+	if retryConn == nil || retryConn == c0 || retryConn == c1 {
+		t.Fatalf("the retry's connection: %v, want a fresh one", retryConn)
+	}
+	shard.mu.Lock()
+	_, pooled := shard.streams[key]
+	shard.mu.Unlock()
+	if pooled {
+		t.Fatal("a stream is pooled for the key after the failed retry")
+	}
+	if n := ownedStreams(a.tr, retryConn); n != 0 {
+		t.Fatalf("%d streams pooled on the connection that left the pool", n)
+	}
+	if got := a.hook.verifies.Load() - dials; got != 1 {
+		t.Fatalf("the retry dialed %d times, want 1", got)
+	}
+}
+
+// TestGetStream_EntryOwnerLeavesPoolAfterLook: the connection of a stream
+// already pooled at the key leaves the pool, and so loses its peer entry,
+// right after getStream or its retry looked at it. The look saw the wanted
+// peer, so the send is not refused as an identity mismatch.
+func TestGetStream_EntryOwnerLeavesPoolAfterLook(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		get  func(a, b *member, lost *quic.Conn, lostStream *quic.Stream, pool func()) (*quic.Stream, error)
+	}{
+		{"getStream", func(a, b *member, _ *quic.Conn, _ *quic.Stream, pool func()) (*quic.Stream, error) {
+			a.tr.beforeStreamInsert = pool
+			defer func() { a.tr.beforeStreamInsert = nil }()
+			return a.tr.getStream(b.addr(), 1, false, b.id)
+		}},
+		{"retry", func(a, b *member, lost *quic.Conn, lostStream *quic.Stream, pool func()) (*quic.Stream, error) {
+			pool()
+			shard, key := a.streamSlot(b)
+			return a.tr.retryStreamOnFreshConn(shard, key, 1, b.id, lost, lostStream)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ms := newMembers(t, 2)
+			a, b := ms[0], ms[1]
+			// The connection the retried send lost: open, but not pooled.
+			lost := a.dial(t, b)
+			lostStream := openOn(t, lost)
+			a.tr.removeConnection(b.addr(), lost)
+			owner := a.dial(t, b)
+			entry := openOn(t, owner)
+			shard, key := a.streamSlot(b)
+			wait := a.closeMemberInLook(t, b)
+			stream, err := tc.get(a, b, lost, lostStream, func() {
+				shard.mu.Lock()
+				shard.put(key, entry, owner)
+				shard.mu.Unlock()
+			})
+			if err != nil {
+				t.Fatalf("the send was refused: %v", err)
+			}
+			if stream != entry {
+				t.Fatal("the send did not get the entry the look found usable")
+			}
+			wait()
+			if n := ownedStreams(a.tr, owner); n != 0 {
+				t.Fatalf("%d streams pooled on the connection that left the pool", n)
+			}
+		})
 	}
 }
 

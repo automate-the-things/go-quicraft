@@ -281,9 +281,9 @@ func (t *QUICTransport) acceptLoopIteration(sem chan struct{}, ipTracker *ipConn
 	// why it is answered once per connection rather than per message.
 	//
 	// The handshake has completed by the time Accept returns, so the peer
-	// certificate is verified and present here, and this runs on RESUMED
-	// sessions too — Accept yields every inbound connection regardless of
-	// whether its TLS session was resumed.
+	// certificate is verified and present here. Every inbound connection is a
+	// full handshake (no TLS session is resumed between members), and Accept
+	// yields each one, so this runs on every connection.
 	refuse := t.refuseInboundPromiscuousCert
 	if t.inboundRefusalForTest != nil {
 		refuse = t.inboundRefusalForTest
@@ -595,9 +595,10 @@ func (t *QUICTransport) handleStream(inboundConn *quic.Conn, stream *quic.Stream
 		// connection property, so this is a cheap repeated read, not a new
 		// handshake decision.
 		//
-		// 0-RTT is default-off, and this node never SENDS early data
-		// (dialAndPool uses Dial, not DialEarly), so enabling it today buys
-		// latency only for non-quicraft clients — all risk, no benefit.
+		// No client can send early data to this listener today: early data
+		// needs a resumed TLS session, and the listener issues no session
+		// ticket (buildMTLSTLS sets SessionTicketsDisabled). The check stays
+		// as a second line of defence.
 		if inboundConn != nil && inboundConn.ConnectionState().Used0RTT {
 			cnt := t.zeroRTTRefusals.Add(1)
 			if LogSampled(&t.lastZeroRTTLog, protocolViolationLogInterval) {
@@ -665,9 +666,10 @@ func LogSampled(stamp *atomic.Int64, interval time.Duration) bool {
 // silent stream teardown and re-dial churn. Ordinary end-of-stream and I/O
 // errors are not violations and are skipped.
 //
-// The frame is discarded before its batch is parsed, so neither the shard nor
-// the target replica is known; the counter is attributed to shard 0, target 0.
-// The counter is incremented before the log rate limit so it reflects every
+// The violation belongs to a whole frame, not to one message: most are found
+// before the batch is decoded, and a decoded batch can name several shards
+// and targets. The counter is therefore attributed to shard 0, target 0. The
+// counter is incremented before the log rate limit so it reflects every
 // violation rather than the sampled subset the warning shows.
 func (t *QUICTransport) recordProtocolViolation(msg string, conn *quic.Conn, err error) {
 	if err == nil || !isProtocolViolation(err) {
@@ -1165,7 +1167,7 @@ func (t *QUICTransport) handleMessageFrame(inboundConn *quic.Conn, stream io.Rea
 		}
 	}
 
-	// Validate deployment ID FIRST, before any connection-state mutation, so
+	// Validate the deployment ID before any connection-state mutation, so
 	// a foreign-deployment (or replayed) batch cannot perturb our epoch
 	// tracking / evict a live outbound. mTLS already authenticated the peer;
 	// this adds deployment isolation as a precondition for trusting the batch.
@@ -1388,7 +1390,9 @@ func (t *QUICTransport) processSnapshotHeader(inboundConn *quic.Conn, r io.Reade
 	// a snapshot flight could replay it to re-inject stale state. The
 	// snapshot path persists to disk and feeds InstallSnapshot into raft,
 	// so unlike idempotent Raft RPCs it must not run on replayable early
-	// data. (0-RTT is default-off; this is defense-in-depth when enabled.)
+	// data. No client can send early data to this listener today, whatever
+	// Enable0RTT says: the listener issues no session ticket (buildMTLSTLS).
+	// The check stays as a second line of defence.
 	if inboundConn != nil && inboundConn.ConnectionState().Used0RTT {
 		t.snapshotRecv.rejectSnapshotStream(snapshotRejectPolicy, "received over 0-RTT (replayable early data)", &hdr, nil)
 		return

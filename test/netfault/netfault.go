@@ -670,8 +670,10 @@ func Release() {
 // transport has not yet released: a copy on its timer, waiting in a send
 // queue or being written. Decide registers a copy before it returns, so after
 // Heal returns no copy can be added; a caller that has healed the network
-// waits for Pending to reach zero, and from then on no copy decided under a
-// fault plan can still reach the wire.
+// waits for Pending to reach zero, and from then on every copy decided under
+// a fault plan has been written to its stream or discarded. A written copy
+// may still arrive at the peer shortly afterwards, so no check of the window
+// that follows may rest on its absence.
 func Pending() int64 {
 	return held.Load()
 }

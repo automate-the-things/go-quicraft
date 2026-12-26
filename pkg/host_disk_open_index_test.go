@@ -129,9 +129,11 @@ func startOpenIndexHost(t *testing.T, cfg config.HostConfig, m *openIndexDiskSM)
 	if err != nil {
 		t.Fatalf("NewHost: %v", err)
 	}
+	// Close may be called twice: the test closes the host itself to restart
+	// it, and this closes one that a failed step left running.
+	t.Cleanup(func() { h.Close() })
 	create := func(uint64, uint64) interface{} { return m }
 	if err := h.StartShard(map[uint64]string{1: "127.0.0.1:5000"}, false, create, testShardConfig(1, 1)); err != nil {
-		h.Close()
 		t.Fatalf("StartShard: %v", err)
 	}
 	waitForLeader(t, h, 1)
@@ -164,20 +166,21 @@ func readOpenIndex(t *testing.T, h *Host, key, want string) {
 }
 
 // TestDiskOpenIndex_RecoversOnlyWhenBehindSnapshot pins the restart rule of
-// docs/state-machines (engineering.md, "On-disk state machines"): an index
-// from Open below the local snapshot means the store is behind it, and
-// StartShard recovers the store from the snapshot exactly once; an index at
-// the snapshot means the store already holds it, and RecoverFromSnapshot is
-// never called. Either way the restarted shard serves every write made before
+// docs/state-machines (engineering.md, "The interfaces" > "`DiskStateMachine`"):
+// an index from Open below the local snapshot means the store is behind it,
+// and StartShard recovers the store from the snapshot exactly once; an index
+// at or above the snapshot means the store already holds it, and
+// RecoverFromSnapshot is never called. Either way the restarted shard serves every write made before
 // the restart and accepts and serves new ones.
 func TestDiskOpenIndex_RecoversOnlyWhenBehindSnapshot(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
-		behind       bool
+		open         string // "behind", "at" or "above" the snapshot index
 		wantRecovers int32
 	}{
-		{name: "open below the snapshot index", behind: true, wantRecovers: 1},
-		{name: "open at the snapshot index", behind: false, wantRecovers: 0},
+		{name: "open below the snapshot index", open: "behind", wantRecovers: 1},
+		{name: "open at the snapshot index", open: "at", wantRecovers: 0},
+		{name: "open above the snapshot index", open: "above", wantRecovers: 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := testHostConfig(t)
@@ -206,20 +209,26 @@ func TestDiskOpenIndex_RecoversOnlyWhenBehindSnapshot(t *testing.T) {
 			if behindAt == 0 || behindAt >= snapIdx {
 				t.Fatalf("write k2 applied at %d, want above 0 and below the snapshot index %d", behindAt, snapIdx)
 			}
+			var aboveAt uint64
 			for i := 5; i <= 6; i++ {
 				key, value := fmt.Sprintf("k%d", i), fmt.Sprintf("v%d", i)
-				putOpenIndex(t, h, key, value)
+				aboveAt = putOpenIndex(t, h, key, value)
 				want[key] = value
+			}
+			if aboveAt <= snapIdx {
+				t.Fatalf("write k6 applied at %d, want above the snapshot index %d", aboveAt, snapIdx)
 			}
 			h.Close()
 
 			openAt := snapIdx
-			if tc.behind {
+			switch tc.open {
+			case "behind":
 				openAt = behindAt
+			case "above":
+				openAt = aboveAt
 			}
 			second := newOpenIndexDiskSM(openAt, first.writes())
 			h = startOpenIndexHost(t, cfg, second)
-			defer h.Close()
 
 			if got := second.recovers.Load(); got != tc.wantRecovers {
 				t.Fatalf("Open returned %d with a snapshot at %d: RecoverFromSnapshot called %d times, want %d",
