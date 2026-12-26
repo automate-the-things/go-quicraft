@@ -110,6 +110,10 @@ func newRejoinExampleCluster(ctx context.Context, t *testing.T) *removeDataClust
 	t.Helper()
 	c := newRemoveDataClusterWith(t, nil)
 	scfg := testShardConfig(removeDataShard, 1)
+	// The example adds the joiner once. The leader gives a joiner up after an
+	// election timeout, so that is longer here than a loaded machine takes to
+	// connect the joiner.
+	scfg.ElectionRTT = 100
 	scfg.MemberIdentities = map[uint64]string{1: c.hosts[0].NodeIdentity()}
 	if err := c.hosts[0].StartShard(map[uint64]string{1: c.addrs[0]}, false,
 		kv.NewMemoryCreateFunc(), scfg); err != nil {
