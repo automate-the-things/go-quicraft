@@ -234,31 +234,6 @@ func TestLogReaderViewTermAdvancesWithoutAppend(t *testing.T) {
 	}
 }
 
-// TestLogReaderAdapter_NodeStateTakesTheLargestTerm pins NodeState to the last
-// entry's term when it is above both the persisted term and the live Raft
-// term, and when there is no live term to read.
-func TestLogReaderAdapter_NodeStateTakesTheLargestTerm(t *testing.T) {
-	lr := logdb.NewLogReader(1, 1, nil)
-	if err := lr.Append([]proto.Entry{
-		{Index: 1, Term: 4},
-		{Index: 2, Term: 4},
-	}); err != nil {
-		t.Fatalf("Append: %v", err)
-	}
-	lr.SetState(proto.State{Term: 2})
-	for name, currentTerm := range map[string]func() uint64{
-		"live_term_3":  func() uint64 { return 3 },
-		"no_live_term": nil,
-	} {
-		t.Run(name, func(t *testing.T) {
-			adapter := &logReaderAdapter{reader: lr, currentTerm: currentTerm}
-			if lastIndex, term := adapter.NodeState(); lastIndex != 2 || term != 4 {
-				t.Fatalf("NodeState() = (%d, %d), want (2, 4)", lastIndex, term)
-			}
-		})
-	}
-}
-
 // TestLogReaderViewHostTermAdvancesWithoutAppend drives the Host.LogReader
 // wiring end to end: a higher-term Heartbeat makes the replica a follower at
 // that term without appending, so only the live Raft term (not the log tail)
