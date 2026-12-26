@@ -26,6 +26,7 @@ import (
 
 	quicraft "github.com/jeremyhahn/go-quicraft/pkg"
 	"github.com/jeremyhahn/go-quicraft/pkg/seal"
+	"github.com/jeremyhahn/go-quicraft/test/applyorder"
 	"github.com/jeremyhahn/go-quicraft/test/proposer"
 )
 
@@ -108,7 +109,7 @@ func runSealedReplica(t *testing.T, sealLeader, underLoad bool) {
 				// sealed replica's log.
 				key := fmt.Sprintf("load-%04d", i)
 				if _, err := proposer.Try(proposer.Pinned(cluster.hosts[healthy]), 1,
-					encodeKVPut(key, "v"), 500*time.Millisecond); err == nil {
+					applyorder.EncodeKVPut(key, "v"), 500*time.Millisecond); err == nil {
 					lastLoadKey = key
 				}
 			}
@@ -120,7 +121,7 @@ func runSealedReplica(t *testing.T, sealLeader, underLoad bool) {
 	for time.Now().Before(deadline) {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		//quicraft:direct-propose the sealed replica itself is the subject: it must refuse
-		_, propErr := host.SyncPropose(ctx, 1, encodeKVPut("sealed", "x"))
+		_, propErr := host.SyncPropose(ctx, 1, applyorder.EncodeKVPut("sealed", "x"))
 		//quicraft:direct-read the sealed replica itself is the subject: it must refuse
 		_, readErr := host.SyncRead(ctx, 1, encodeKVGet("warmup"))
 		cancel()
@@ -166,7 +167,7 @@ func runSealedReplica(t *testing.T, sealLeader, underLoad bool) {
 		waitForReplication(t, cluster.testCluster, trackers, 1, lastLoadKey, "v", defaultTimeout)
 	}
 	if _, err := proposer.TryWith(proposer.Pinned(host), 1,
-		encodeKVPut("via-unsealed", "ok"), defaultTimeout, quicraft.Temporary); err != nil {
+		applyorder.EncodeKVPut("via-unsealed", "ok"), defaultTimeout, quicraft.Temporary); err != nil {
 		t.Fatalf("propose through the unsealed %s: %v", role, err)
 	}
 	waitForReplication(t, cluster.testCluster, trackers, 1, "via-unsealed", "ok", defaultTimeout)

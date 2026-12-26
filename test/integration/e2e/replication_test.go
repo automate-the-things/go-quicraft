@@ -26,6 +26,7 @@ import (
 	"time"
 
 	quicraft "github.com/jeremyhahn/go-quicraft/pkg"
+	"github.com/jeremyhahn/go-quicraft/test/applyorder"
 )
 
 // TestE2E_Replication_MultipleEntries verifies that 50 entries are
@@ -43,7 +44,7 @@ func TestE2E_Replication_MultipleEntries(t *testing.T) {
 	for i := range numEntries {
 		key := fmt.Sprintf("key-%03d", i)
 		value := fmt.Sprintf("value-%03d", i)
-		result := proposeToLeader(t, cluster, 1, encodeKVPut(key, value), defaultTimeout)
+		result := proposeToLeader(t, cluster, 1, applyorder.EncodeKVPut(key, value), defaultTimeout)
 		if result.Value != uint64(len(value)) {
 			t.Errorf("entry %d: result.Value = %d, want %d", i, result.Value, len(value))
 		}
@@ -59,7 +60,7 @@ func TestE2E_Replication_MultipleEntries(t *testing.T) {
 	// A 64 KB value replicates intact: waitForReplication compares the full
 	// value on every live node.
 	largeValue := strings.Repeat("A", 64*1024)
-	proposeToLeader(t, cluster, 1, encodeKVPut("large-key", largeValue), defaultTimeout)
+	proposeToLeader(t, cluster, 1, applyorder.EncodeKVPut("large-key", largeValue), defaultTimeout)
 	waitForReplication(t, cluster, trackers, 1, "large-key", largeValue, defaultTimeout)
 }
 
@@ -200,7 +201,7 @@ func TestE2E_FiveNode_Replication_MultipleEntries(t *testing.T) {
 	for i := range numEntries {
 		key := fmt.Sprintf("f5-key-%03d", i)
 		value := fmt.Sprintf("f5-value-%03d", i)
-		cmd := encodeKVPut(key, value)
+		cmd := applyorder.EncodeKVPut(key, value)
 
 		var proposed bool
 		for attempt := range 5 {

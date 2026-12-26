@@ -24,6 +24,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jeremyhahn/go-quicraft/test/applyorder"
 	"github.com/jeremyhahn/go-quicraft/test/electionbudget"
 )
 
@@ -324,7 +325,7 @@ func testLeaderHoldsTermUnderLoad(t *testing.T) {
 				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 				//quicraft:direct-propose pinned to the baseline leader on purpose: the term assertion is the subject
 				_, err := s.cluster.hosts[s.leaderIdx].SyncPropose(ctx, shardID,
-					encodeKVPut(fmt.Sprintf("load-%d-%d", writer, n), "v"))
+					applyorder.EncodeKVPut(fmt.Sprintf("load-%d-%d", writer, n), "v"))
 				cancel()
 				if err == nil {
 					committed.Add(1)

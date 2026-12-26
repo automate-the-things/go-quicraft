@@ -31,6 +31,7 @@ import (
 
 	quicraft "github.com/jeremyhahn/go-quicraft/pkg"
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
+	"github.com/jeremyhahn/go-quicraft/test/applyorder"
 	"github.com/jeremyhahn/go-quicraft/test/testpki"
 )
 
@@ -166,7 +167,7 @@ func TestHostAPI_CRLRevocation_ThreeNode(t *testing.T) {
 		defer done.Done()
 		for i := 0; proposerCtx.Err() == nil; i++ {
 			key := fmt.Sprintf("crl-%05d", i)
-			if _, err := tryProposeToLeader(cluster, shardID, encodeKVPut(key, "v"), defaultTimeout); err != nil {
+			if _, err := tryProposeToLeader(cluster, shardID, applyorder.EncodeKVPut(key, "v"), defaultTimeout); err != nil {
 				failures.Add(1)
 				lastErr.Store(err.Error())
 				continue

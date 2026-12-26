@@ -35,6 +35,7 @@ import (
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
 	"github.com/jeremyhahn/go-quicraft/pkg/seal"
 	"github.com/jeremyhahn/go-quicraft/pkg/sm"
+	"github.com/jeremyhahn/go-quicraft/test/applyorder"
 	"github.com/jeremyhahn/go-quicraft/test/proposer"
 	"github.com/jeremyhahn/go-quicraft/test/testpki"
 )
@@ -971,7 +972,7 @@ func runbookProposeNoWait(t *testing.T, cluster *testCluster, shardID uint64, ke
 		if idx := cluster.findLeader(shardID); idx >= 0 {
 			ctx, cancel := context.WithTimeout(context.Background(), failoverTimeout)
 			//quicraft:direct-propose resolved at the top of this same retry iteration
-			rs, err := cluster.hosts[idx].Propose(ctx, shardID, encodeKVPut(key, value))
+			rs, err := cluster.hosts[idx].Propose(ctx, shardID, applyorder.EncodeKVPut(key, value))
 			if err == nil {
 				t.Cleanup(func() { rs.Release(); cancel() })
 				return
@@ -1231,7 +1232,7 @@ func runRunbookDrainRefusal(t *testing.T, kind string) {
 	}
 
 	// One entry commits on the other two replicas.
-	if _, err := proposer.Try(cluster.leaderHost, shardID, encodeKVPut("after-hazard", "v"), defaultTimeout); err != nil {
+	if _, err := proposer.Try(cluster.leaderHost, shardID, applyorder.EncodeKVPut("after-hazard", "v"), defaultTimeout); err != nil {
 		t.Fatalf("propose after the hazard: %v", err)
 	}
 	switch kind {

@@ -24,6 +24,7 @@ import (
 
 	quicraft "github.com/jeremyhahn/go-quicraft/pkg"
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
+	"github.com/jeremyhahn/go-quicraft/test/applyorder"
 	"github.com/jeremyhahn/go-quicraft/test/membership"
 	"github.com/jeremyhahn/go-quicraft/test/testpki"
 )
@@ -119,7 +120,7 @@ func TestHostAPI_SnapshotTransferEvents(t *testing.T) {
 	}
 
 	// A one-host cluster whose host records its snapshot-transfer events.
-	assertApplyOrder(t)
+	applyorder.Assert(t)
 	ca := testpki.NewCA(t)
 	leaves := ca.Leaves(t, 1)
 	leaderRec := &snapshotEventRecorder{}
