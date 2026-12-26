@@ -115,7 +115,9 @@ want discovery (static, multicast, DNS SRV or token), quorum checks and
 bootstrap orchestration, use go-qrdb's cluster formation (`cluster.BootstrapShard`
 or its `qrdbd` daemon), which ends by calling `StartShard` for you.
 
-To do it yourself, for a three-node cluster:
+A shard is founded with **one** node, and the others are added to it, one at a
+time. A shard that runs on one node today and gets more nodes later takes the
+same path. To do it yourself, for a three-node cluster:
 
 1. Create one CA for the cluster. On each node, generate a key and have the CA
    issue a certificate for it whose SAN covers that node's `RaftAddress` host
@@ -124,11 +126,18 @@ To do it yourself, for a three-node cluster:
    ([minimal setup](../seal-barrier/user.md#minimal-correct-setup)). A
    development cluster can pass `WithoutEncryption()` instead.
 3. On each node, call `NewHost` and record what `host.NodeIdentity()` returns.
-4. Give all three identities to every node.
-5. On each node, call `StartShard` with the same `members`, the same
-   `MemberIdentities` and the same shard settings, changing only `ReplicaID`.
-6. Wait for `host.ShardReadReady(shardID)` to report `ready`. Two of the three
-   nodes must be running for a leader to be elected.
+4. On node 1, found the shard: call `StartShard` with a member map that names
+   node 1 alone. Wait for `host.ShardReadReady(shardID)` to report `ready`.
+5. On node 2, start the shard with `join = true` and `IsObserver` set, and with
+   node 1's identity in `MemberIdentities`.
+6. On the leader, add node 2 as an observer, wait until its `Match` has reached
+   the leader's last log index, and promote it
+   ([Promote an observer to a voter](../membership-changes/user.md#promote-an-observer-to-a-voter)).
+7. Do steps 5 and 6 for node 3, whose `MemberIdentities` names nodes 1 and 2.
+
+Found the shard on a host with a transport, so that the shard records node 1's
+identity. The shard survives the loss of no node until node 3 is a voter: with
+one voter it needs that one, and with two it needs both.
 
 On node 1:
 
@@ -148,35 +157,69 @@ if err != nil {
     return err
 }
 
-members := map[uint64]string{
-    1: "node1.example.com:63100",
-    2: "node2.example.com:63100",
-    3: "node3.example.com:63100",
-}
+founder := map[uint64]string{1: "node1.example.com:63100"}
 shardCfg := config.Config{
-    ShardID:   100,
-    ReplicaID: 1, // 2 on node2, 3 on node3
-    MemberIdentities: map[uint64]string{
-        1: node1Identity, // each node's host.NodeIdentity()
-        2: node2Identity,
-        3: node3Identity,
-    },
+    ShardID:          100,
+    ReplicaID:        1,
+    MemberIdentities: map[uint64]string{1: node1Identity}, // host.NodeIdentity()
 }
-if err := host.StartShard(members, false, sm.NewCreateFunc(newStore), shardCfg); err != nil {
+if err := host.StartShard(founder, false, sm.NewCreateFunc(newStore), shardCfg); err != nil {
     return err
 }
 ```
 
-**Give every founder identical input.** The initial membership, identities,
-witness policy and session limits are committed as the shard's first log entry,
-written independently by each founder. Founders that disagree write different
-first entries, and the shard can never reconcile them.
+On node 2, with its own `hostCfg` and the same shard settings:
+
+```go
+shardCfg := config.Config{
+    ShardID:          100,
+    ReplicaID:        2,
+    IsObserver:       true,
+    MemberIdentities: map[uint64]string{1: node1Identity},
+}
+if err := host.StartShard(nil, true, sm.NewCreateFunc(newStore), shardCfg); err != nil {
+    return err
+}
+```
+
+On the leader, the add, and the promotion once node 2 has caught up:
+
+```go
+m, err := host.SyncGetShardMembership(ctx, 100)
+if err != nil {
+    return err
+}
+if err := host.SyncRequestAddObserverWithIdentity(ctx, 100, 2,
+    "node2.example.com:63100", node2Identity, m.ConfigChangeID,
+    quicraft.WithBoundConfigChangeIndex()); err != nil {
+    return err
+}
+// Wait: ShardInfo(100).Replicas lists replica 2 with a Match at the last index.
+if m, err = host.SyncGetShardMembership(ctx, 100); err != nil {
+    return err
+}
+err = host.SyncRequestAddNodeWithIdentity(ctx, 100, 2,
+    "node2.example.com:63100", node2Identity, m.ConfigChangeID,
+    quicraft.WithBoundConfigChangeIndex())
+```
+
+**Name only the founder in the founding map.** The initial membership,
+identities, witness policy and session limits are committed as the shard's first
+log entry, which the founder writes. The other nodes learn them from the log.
+Planned (#1463): a first
+start whose founding map names more than one voter is refused with a typed error,
+and the call that adds a voter does the observer step, the wait and the promotion
+itself.
 
 `DeploymentID` keeps clusters from talking to each other by accident. It is not a
 security boundary; give each cluster its own CA for that.
 
-On restart, call `StartShard` the same way, with the same `Config.DataDir`. Membership comes from the shard's own
-log, not from the map you pass.
+**On a restart,** use the same `Config.DataDir`. Membership comes from the shard's
+own log, not from the map you pass. Once the shard has a second member, start it
+with `join = true` on every node, node 1 included, and name the other members in
+`MemberIdentities`. A node whose directory was emptied then founds nothing. A
+shard that has one member only restarts with `join = false` and its own entry in
+the map.
 
 ## Change membership
 
@@ -224,10 +267,9 @@ Each `Sync*` call has an async `Request*` form returning a `*RequestState`.
    snapshot keeps reporting true, so do not wait on it alone: check the replica's
    `Match` in `ShardInfo` on the leader.
 
-Start witnesses and observers this way too. Never list them in the `members` map
-of a bootstrap: that map is the voting set. Only the witness's or observer's own
-`StartShard` refuses it (`*NonVotingRoleInMembersError`). The other founders
-cannot tell, and commit the replica as a voter, which raises the quorum.
+Start witnesses and observers this way too. The `members` map of a founding start
+names the founder alone: that map is the voting set, and a witness or an observer
+that is listed in it is refused (`*NonVotingRoleInMembersError`).
 An observer you later promote becomes a voter in
 place; nothing needs restarting, and restarting it with `IsObserver` still set is
 harmless.
@@ -252,13 +294,14 @@ again.
 (`*ReplicaRetiredError`) from then on. The removal also tombstones the node's
 identity in the shard, so the same keypair is refused under any replica ID
 (`ErrRemovedMemberIdentity`). To bring the machine back, give it a new replica ID
-and a new key.
+and a new key. For a machine that stays and lost only its storage, see
+[Replace a replica whose storage is lost](#replace-a-replica-whose-storage-is-lost).
 
 ### Replace a replica whose storage is lost
 
 When a replica's storage is lost or damaged, or must be emptied, do not start
 the replica again under its old replica ID. Bring it back as a new replica, with
-a new replica ID and a new key, on empty storage:
+a new replica ID, on empty storage. On another host it has that host's key:
 
 1. Add the new replica as an observer
    ([Join a new replica](#join-a-new-replica)), wait until it has caught up from
@@ -273,10 +316,31 @@ voters and needs three of them, so remove the lost one at once. Remove first onl
 when the new replica takes the lost one's address: two members cannot hold one
 address (`ErrDuplicateMemberAddress`).
 
+**On the same host,** the plain removal of step 2 bans the host's key in this
+shard, so the host needs a new key, and with it a new replica in every shard it
+runs. Planned (#1463): a
+replace call that keeps the key and the address. While the shard has its
+majority:
+
+1. On the host, call `RemoveData` for the lost replica ID and delete an on-disk
+   state machine's own files.
+2. Start the shard there under the new replica ID, with `join = true`.
+3. On the leader, make the replace call with the lost ID and the new one. It
+   adds, catches up, promotes and removes. If it returns an error, make the same
+   call again.
+
+Use it only for a machine you still trust. To shut a machine out, remove its
+replica: a plain removal bans the key
+([what each call does](../membership-changes/user.md#replace-a-replica-learner-first-then-promote)).
+
 When the shard has lost its majority, follow the
 [quorum-loss runbook](engineering.md#runbook-recovering-a-shard-that-has-lost-quorum)
 instead. A shard of two voters needs both, so the loss of either one is such a
-case.
+case. When no voter is healthy, what a lost replica still holds is the source:
+see [Recover a damaged segment](../log-storage/user.md#recover-a-damaged-segment).
+Planned (#1463): a call for the operator makes the export from the store of a
+lost replica without starting it, up to the last entry the store proves, and
+records who admitted the loss.
 
 ## Read and write
 
