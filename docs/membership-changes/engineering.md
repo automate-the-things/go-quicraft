@@ -107,6 +107,33 @@ CheckQuorum.
 validates, serializes to an `EntryConfigChange`, and steps a `Propose`; the
 membership mutation happens later, on commit, on every replica alike.
 
+## A new voter is caught up first (PhD 4.2.1)
+
+An `AddNode` of a replica that is no member is two config changes. The Host
+submits an `AddNonVoting`, waits until it has committed, and hands the leader a
+`raft.CatchUp` with the `AddNode` (`voterAdd` in `pkg/host.go`,
+`pkg/internal/raft/catch_up.go`). An `AddNode` of an observer starts with the
+second step. The step worker advances the catch-up at every tick, so it reads no
+clock:
+
+- **Rounds.** A round ends when the observer's `match` reaches the leader's last
+  index of the time the round began. Nothing counts before the first response of
+  the replica: what the leader knew of it is from before the call.
+- **Promotion.** After ten rounds, the last one shorter than `ElectionRTT`
+  ticks, the leader proposes the `AddNode` through the same path as any other
+  change. While another change or a leadership transfer is under way it waits
+  and goes on with further rounds.
+- **Giving up.** `ErrCatchUpNoProgress` after `ElectionRTT` ticks in which the
+  replica stored nothing and no snapshot was on its way to it;
+  `ErrCatchUpTooSlow` when the last round took `ElectionRTT` ticks or more. The
+  Host reports both as `*VoterNotCaughtUpError`.
+- **The end of the leadership or of the caller's wait** drops the catch-up. The
+  promotion becomes a pending proposal immediately before it is appended, so an
+  end before that is definite and one after it is `MaybeApplied`.
+
+In every case without a promotion the replica stays an observer, and a further
+`AddNode` goes on from there. A quiesced shard stays awake during a catch-up.
+
 ## Log truncation needs no membership rollback
 
 Because membership only mutates on COMMITTED entries and committed entries are
@@ -582,6 +609,7 @@ membership files in `pkg/` are:
 
 | File | Pins |
 |---|---|
+| `host_add_voter_test.go` | the rounds before a new voter's promotion, and every way the add ends without one |
 | `host_membership_identity_test.go` | the identity binding |
 | `host_membership_limits_test.go` | the 64-voting-member cap and the witness limits |
 | `host_membership_reconstruct_test.go` | reconstructing membership from the log |
@@ -646,6 +674,8 @@ caller computing a quorum or health figure must filter on `Role`.
 | ERROR | `refusing initial-membership entry outside the bootstrap index` | an `EntryInitialMembership` at an index other than 1; it is skipped identically on every replica and the shard does not fault |
 | ERROR | `shard membership exceeds the ReadIndex ackBits word` | the 64-member cap was reached on a path that fails the shard |
 | WARN | `config change apply skipped` | a deterministic apply refusal, identical on every replica |
+| INFO | `new server caught up, promoting it to a voter` | the leader proposes the promotion |
+| WARN | `giving up on a new server, it stays an observer` | the replica is not running, not reachable or too slow; the add returns `*VoterNotCaughtUpError` |
 | INFO | `replica promoted in place` / observer role derived from the membership | the replica's own role changed |
 
 No certificate material appears in any log line. A node identity is an SPKI
