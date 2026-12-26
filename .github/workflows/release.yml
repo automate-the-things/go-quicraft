@@ -411,7 +411,7 @@ jobs:
           fi
           # Before the key is on the disk: the build's SBOMs are the ones a
           # release has, none missing and none added.
-          expected="$(printf '%s\n' $RELEASE_SBOMS | LC_ALL=C sort)"
+          expected="$(for sbom in $RELEASE_SBOMS; do echo "$sbom"; done | LC_ALL=C sort)"
           present="$(cd "$RUNNER_TEMP/release-assets" && printf '%s\n' *.cdx.json | LC_ALL=C sort)"
           if [ -z "$expected" ] || [ "$present" != "$expected" ]; then
             echo "FAIL: the build's SBOMs are not exactly the ones RELEASE_SBOMS names; nothing is signed"
