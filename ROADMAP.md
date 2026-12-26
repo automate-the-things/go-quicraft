@@ -79,6 +79,7 @@ Also open, outside that milestone:
 ## Next
 
 - **pq-peer-auth** — the peer-verification exchange gains a second proof version for a hook whose proof is an RFC 9261 exported authenticator; additive, nothing released changes — [#1944](../../issues/1944) — blocked: go-truststrap `exported-authenticator`
+- **seal-algorithm-parameters** — the barrier records the algorithm and the costs of every construction and reads them back; key rotation can move data to another cipher; an earlier candidate's data directory opens unchanged — [#2028](../../issues/2028) — blocked: two names wait for the owner
 
 Work on a planned row starts only after its plan is on `main` and accepted.
 
@@ -92,6 +93,6 @@ No SPEC feature is future.
 
 ## Dependencies
 
-- Up: go-enclave. [`go.mod`](go.mod) requires v0.13.17-alpha; v1.0.0 needs a public release of it.
+- Up: go-enclave. [`go.mod`](go.mod) requires v0.13.19-alpha; v1.0.0 needs a public release of it.
 - Down: go-qrdb. Its `go.mod` is the source of truth for the go-quicraft version it uses.
 - Standards watch: draft-irtf-cfrg-xchacha, pinned at -03 (`AlgXChaCha20Poly1305`) — [pkg/seal](pkg/seal); copy in [docs/references/](docs/references/README.md)

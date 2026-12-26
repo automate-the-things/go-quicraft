@@ -540,8 +540,12 @@ no state machine data) and from a replica whose configured role disagrees
 with the replicated membership: a full replica the membership lists as a
 witness, or a witness it lists as a full replica. Such a replica's state
 machine does not hold what the membership says it holds, so it serves no
-local read until the two agree; the disagreement is read back from the
-persisted membership, so it survives a restart. A role change the
+local read until the two agree. The disagreement survives a restart: it is
+read from the recorded snapshot or, on a replica without one, from the log as
+the first committed batch applies. Until that batch such a replica knows the
+founding membership and the changes its state machine had applied, and a local
+read answers from what the state machine held at the restart, as on every
+replica restarted without a snapshot. A role change the
 membership agrees with, such as an observer promoted to voter, does not
 stop the replica serving. A lookup that started before the membership named
 the replica a witness, and that the change overtook, has its answer dropped
@@ -626,7 +630,7 @@ While paused:
 
 | Area | Behaviour |
 |---|---|
-| Client calls | Proposals, sessions, membership changes, `ExecuteOnLeader`, `RequestLeaderTransfer`, `RequestSnapshot`, `RequestCompaction`, `ImportSnapshot` and every read (`ReadIndex`, `SyncRead`, `SyncReadBuf`, LeaseRead, `StaleRead`, `StaleReadBuf`, `FollowerRead`) return `ErrShardPaused`, which is `Temporary` |
+| Client calls | Proposals, sessions, membership changes, `ExecuteOnLeader`, `RequestLeaderTransfer`, `RequestSnapshot`, `RequestCompaction`, `ImportSnapshot` and every read (`ReadIndex`, `SyncRead`, `SyncReadBuf`, LeaseRead, `StaleRead`, `StaleReadBuf`, `FollowerRead`) return `ErrShardPaused`, which is `Temporary`. A configured witness still answers proposals, session calls and reads with `ErrInvalidOperation`: that refusal is permanent, so it is checked first |
 | Forwarded work | Proposals and reads forwarded by peers, like every inbound Raft message, are discarded. An `ExecuteOnLeader` request forwarded to a paused leader is refused before its handler runs, and the caller gets `ErrShardPaused` (`ErrBarrierSealed` from a leader whose barrier is sealed). A handler already running when the pause begins has its answer withheld, as a deposed leader's is: a caller on another replica retries on the next leader and gets its answer. A caller on the paused replica itself gets the next leader's answer when this replica learned of that leader before the pause took hold; otherwise it waits until `ResumeShard` or the end of its `ctx` |
 | Raft | The replica neither campaigns, votes, replicates nor acknowledges |
 | Applies | Nothing applies, including committed entries already handed to the apply worker. They apply in log order after `ResumeShard` |
@@ -3284,7 +3288,10 @@ A point-in-time copy returned by `ShardInfo`. `StateMachineType` is 0
 regular, 1 concurrent, 2 on-disk. `IsObserver` is the effective role from the
 applied membership (a promoted observer reports `false` without a restart);
 `IsWitness` is the configured witness role. `Nodes` covers all known members;
-use `SyncGetShardMembership` for observers and witnesses separately. `Paused` is
+use `SyncGetShardMembership` for observers and witnesses separately. After a
+restart without a snapshot, `Nodes` and `IsObserver` follow the founding
+membership until the first committed batch applies; a replica that membership
+does not name reports its configured observer role. `Paused` is
 true between `PauseShard` and `ResumeShard`. While paused the replica reports
 `LeaderID` 0 and `IsLeader` false, and a healthy one reports `ShardNoLeader`.
 `Term` is the term of the last leadership change this replica published, not its

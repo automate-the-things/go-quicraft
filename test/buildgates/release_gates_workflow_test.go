@@ -315,7 +315,13 @@ func TestReleaseGatesCallers(t *testing.T) {
 				"no call":            {"uses: ./.github/workflows/release-gates.yml", "uses: ./.github/workflows/ci.yml", "0 jobs call"},
 			} {
 				t.Run(change, func(t *testing.T) {
-					requireProblem(t, releaseGatesCallProblems(t, mustEdit(t, doc, tc[0], tc[1]), args[0], args[1]), tc[2])
+					// Edit the gates job only: another job may hold the same text.
+					at := strings.Index(doc, "\n  gates:\n")
+					if at < 0 {
+						t.Fatal("no job gates")
+					}
+					changed := doc[:at] + mustEdit(t, doc[at:], tc[0], tc[1])
+					requireProblem(t, releaseGatesCallProblems(t, changed, args[0], args[1]), tc[2])
 				})
 			}
 		})
