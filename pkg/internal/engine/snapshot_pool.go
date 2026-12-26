@@ -546,9 +546,11 @@ func (p *snapshotPool) abandonRequest(req snapshotRequest) {
 // node stopped (the caller was refused the node's write lease), declined as
 // stale, rejected before the state machine restore began, or failed — and
 // lowers the recovering gate. It reports whether the recovery was abandoned,
-// in which case no callback may report it, and whether it was rejected, in
-// which case it is reported as OnSnapshotRejected rather than completed.
-func (p *snapshotPool) settleRecovery(req snapshotRequest, err error, stopped bool) (abandoned, rejected bool) {
+// in which case no callback may report it, whether it was rejected, in which
+// case it is reported as OnSnapshotRejected rather than completed, and whether
+// it waits for a sealed barrier, in which case it is neither: the same
+// recovery runs again after the unseal and is reported then.
+func (p *snapshotPool) settleRecovery(req snapshotRequest, err error, stopped bool) (abandoned, rejected, waiting bool) {
 	var (
 		stale    *SnapshotRecoveryStaleError
 		rejectBy *recoveryRejectedError
@@ -611,6 +613,12 @@ func (p *snapshotPool) settleRecovery(req snapshotRequest, err error, stopped bo
 		// fails it. Entries above the snapshot stay held until a
 		// recovery succeeds (Node.snapshotAdoptionPending), so the untouched
 		// state machine is never applied onto with a hole beneath it.
+		// A refusal by a sealed barrier is not an attempt: it is re-driven
+		// the same way, uncounted, until the barrier is unsealed.
+		if p.settleSealedRecovery(req, rejectBy.err) {
+			waiting = true
+			break
+		}
 		if p.settleRejectedRecovery(req, rejectBy.err) {
 			slog.Error("snapshot recovery rejected before the state machine "+
 				"restore began, and no attempts remain; failing the shard",
@@ -669,7 +677,7 @@ func (p *snapshotPool) settleRecovery(req snapshotRequest, err error, stopped bo
 	if p.workSignal != nil {
 		p.workSignal.Notify(req.shardID)
 	}
-	return abandoned, rejected
+	return abandoned, rejected, waiting
 }
 
 // rejectBeforeRestore classifies err, returned by a recovery step before the
@@ -933,9 +941,9 @@ func (p *snapshotPool) handleRequest(req snapshotRequest) {
 	}
 	abandoned := !leased
 	progress.abandoned = abandoned
-	rejected := false
+	rejected, waiting := false, false
 	if !req.save {
-		abandoned, rejected = p.settleRecovery(req, err, !leased)
+		abandoned, rejected, waiting = p.settleRecovery(req, err, !leased)
 		progress.abandoned = abandoned
 	} else if err != nil && !abandoned {
 		// A failed save does NOT fail the shard: the state machine was only
@@ -968,7 +976,7 @@ func (p *snapshotPool) handleRequest(req snapshotRequest) {
 	// released, so no later snapshot of this shard can be admitted, run and
 	// reported ahead of it: listeners see this shard's snapshots, and the
 	// compactions they made possible, in the order they happened.
-	if p.callback != nil && !abandoned && !rejected {
+	if p.callback != nil && !abandoned && !rejected && !waiting {
 		p.reportCompleted(req, index, compaction, err)
 	}
 	// Record a byte-triggered save's backoff before its slots are released,
@@ -2522,6 +2530,15 @@ func (p *snapshotPool) recoverSnapshotIndex(req snapshotRequest) (index uint64, 
 		return 0, err
 	}
 
+	// A recovery already waiting for the unseal polls the barrier before it
+	// reads the artifact, or every poll would hash the whole file. The attempt
+	// after the unseal makes every check below.
+	if logdbSnap.Epoch > 0 && node.redrive.waitingForUnseal() {
+		if b, resolveErr := p.barrierForShard(req.shardID); resolveErr == nil && b != nil && b.IsSealed() {
+			return 0, sealedBarrierRefusal(req, ErrSnapshotEncryptedBarrierUnavailable)
+		}
+	}
+
 	// When the snapshot was encrypted at rest (non-zero epoch) and a barrier
 	// is available, decrypt it to an anonymous (already unlinked) scratch file
 	// in the replica's own snapshot directory and recover from that handle,
@@ -2598,9 +2615,10 @@ func (p *snapshotPool) recoverSnapshotIndex(req snapshotRequest) (index uint64, 
 
 	// An encrypted artifact with no usable barrier fails CLOSED, matching
 	// Host.StartShard on the identical predicate. Falling through would hand
-	// the raw ciphertext to RecoverFromSnapshot; the leader must re-send
-	// instead. Reachable whenever the barrier is sealed or torn down between
-	// the snapshot receive and the (asynchronous, retried) recovery.
+	// the raw ciphertext to RecoverFromSnapshot. Reachable whenever the barrier
+	// is sealed or torn down between the snapshot receive and the
+	// (asynchronous, retried) recovery. A sealed barrier makes the recovery
+	// wait for the unseal; a missing one is an ordinary rejection.
 	barrier, barrierErr := p.barrierForShard(req.shardID)
 	if barrierErr != nil {
 		return 0, &SnapshotError{
@@ -2610,7 +2628,7 @@ func (p *snapshotPool) recoverSnapshotIndex(req snapshotRequest) (index uint64, 
 			Err:       barrierErr,
 		}
 	}
-	if logdbSnap.Epoch > 0 && (barrier == nil || barrier.IsSealed()) {
+	if logdbSnap.Epoch > 0 && barrier == nil {
 		return 0, &SnapshotError{
 			ShardID:   req.shardID,
 			ReplicaID: req.replicaID,
@@ -2618,6 +2636,10 @@ func (p *snapshotPool) recoverSnapshotIndex(req snapshotRequest) (index uint64, 
 			Err:       ErrSnapshotEncryptedBarrierUnavailable,
 		}
 	}
+	if logdbSnap.Epoch > 0 && barrier.IsSealed() {
+		return 0, sealedBarrierRefusal(req, ErrSnapshotEncryptedBarrierUnavailable)
+	}
+	node.redrive.barrierPassed()
 	// The plaintext is read back through the open handle: an encrypted
 	// artifact is decrypted into an anonymous scratch file, unlinked before
 	// the first plaintext byte is written, so no crash point leaves a named
@@ -2628,6 +2650,11 @@ func (p *snapshotPool) recoverSnapshotIndex(req snapshotRequest) (index uint64, 
 		scratch, decryptErr := p.decryptSnapshotToAnonymousScratch(
 			node.ReplicaSnapshotDir(), dataPath, req.shardID, req.replicaID, artifactIndex, logdbSnap.Epoch, barrier)
 		if decryptErr != nil {
+			// A barrier sealed under the decryption fails it as well. Sealed
+			// and unsealed again by now is an ordinary rejection.
+			if barrier.IsSealed() {
+				return 0, sealedBarrierRefusal(req, decryptErr)
+			}
 			return 0, &SnapshotError{
 				ShardID:   req.shardID,
 				ReplicaID: req.replicaID,

@@ -15,6 +15,8 @@
 package engine
 
 import (
+	"errors"
+	"log/slog"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -33,6 +35,12 @@ import (
 // attempt was made against: a newer snapshot adopted mid-episode does not grant
 // fresh attempts, or a persistent fault plus a stream of newer snapshots would
 // hold entries indefinitely.
+//
+// A recovery refused only because the shard's barrier is sealed is not a
+// rejection in that sense: the seal is an operator's state, not a fault, and
+// the snapshot can be read as soon as the barrier is unsealed. It waits, as a
+// paused shard's recovery does: re-driven at the backoff of the current count
+// without raising or clearing that count (settleSealedRecovery).
 const (
 	// maxRecoveryAttempts counts every attempt in one holding episode, the
 	// recovery the snapshot receive queued included. The last rejection fails
@@ -65,6 +73,10 @@ type recoveryRedrive struct {
 	// step worker calls for every node on every cycle.
 	armed atomic.Bool
 	dueAt time.Time
+	// sealedWait is set while the recovery waits for the barrier to be
+	// unsealed: from the first sealed refusal, which is the one logged, until
+	// an attempt gets past the check of the barrier.
+	sealedWait bool
 }
 
 // reject records a rejected attempt and reports how many have been rejected in
@@ -109,6 +121,33 @@ func (r *recoveryRedrive) deferred(now time.Time) {
 	r.armed.Store(true)
 }
 
+// deferSealed re-arms the re-drive of a recovery a sealed barrier refused, as
+// deferred does, and reports whether this refusal began the wait.
+func (r *recoveryRedrive) deferSealed(now time.Time) (began bool) {
+	r.deferred(now)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	began = !r.sealedWait
+	r.sealedWait = true
+	return began
+}
+
+// waitingForUnseal reports whether the last attempt that reached the barrier
+// was refused because it was sealed.
+func (r *recoveryRedrive) waitingForUnseal() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.sealedWait
+}
+
+// barrierPassed ends a sealed wait: an attempt got past the check of the
+// barrier, so a later seal begins a new wait.
+func (r *recoveryRedrive) barrierPassed() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.sealedWait = false
+}
+
 // claim disarms the owed re-drive for the attempt about to be queued. It MUST
 // run before the request is published to the pool: from the publish on, a
 // worker may run and reject the attempt at once, and reject re-arms the next
@@ -122,11 +161,11 @@ func (r *recoveryRedrive) claim() {
 	r.armed.Store(false)
 }
 
-// reset forgets every rejected attempt.
+// reset forgets every rejected attempt and any sealed wait.
 func (r *recoveryRedrive) reset() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.rejected, r.dueAt = 0, time.Time{}
+	r.rejected, r.dueAt, r.sealedWait = 0, time.Time{}, false
 	r.armed.Store(false)
 }
 
@@ -141,6 +180,54 @@ func adoptedSnapshotIndex(node *Node) (uint64, bool) {
 	}
 	_, processed := node.LogMarkers()
 	return processed, processed > node.LastApplied()
+}
+
+// sealedRecoveryError marks the cause of a recovery that was refused only
+// because the shard's barrier is sealed. It adds nothing to the text and
+// unwraps to the cause, so callers see the error they would see without it.
+type sealedRecoveryError struct {
+	err error
+}
+
+func (e *sealedRecoveryError) Error() string { return e.err.Error() }
+
+func (e *sealedRecoveryError) Unwrap() error { return e.err }
+
+// sealedBarrierRefusal is the recovery error for cause, marked as the work of
+// a sealed barrier.
+func sealedBarrierRefusal(req snapshotRequest, cause error) error {
+	return &SnapshotError{
+		ShardID:   req.shardID,
+		ReplicaID: req.replicaID,
+		Save:      false,
+		Err:       &sealedRecoveryError{err: cause},
+	}
+}
+
+// settleSealedRecovery re-arms a recovery refused by a sealed barrier and
+// reports whether it did. It does not when cause is any other rejection, or
+// when the node holds no entries for an adopted snapshot, so that nothing is
+// owed; the caller then settles an ordinary rejection. The caller holds the
+// write lease.
+func (p *snapshotPool) settleSealedRecovery(req snapshotRequest, cause error) (waiting bool) {
+	var sealed *sealedRecoveryError
+	if !errors.As(cause, &sealed) {
+		return false
+	}
+	index, holding := adoptedSnapshotIndex(req.node)
+	if !holding {
+		return false
+	}
+	if req.node.redrive.deferSealed(time.Now()) {
+		slog.Warn("snapshot recovery waits for the seal barrier to be unsealed; "+
+			"the replica applies nothing until then",
+			"shard_id", req.shardID,
+			"replica_id", req.replicaID,
+			"snapshot_index", index,
+			"error", cause,
+		)
+	}
+	return true
 }
 
 // settleRejectedRecovery records a rejected recovery and reports exhaustion, having failed the shard with *SnapshotRecoveryExhaustedError; the caller holds the write lease.
