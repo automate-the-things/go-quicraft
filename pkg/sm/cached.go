@@ -15,8 +15,10 @@
 package sm
 
 import (
+	"cmp"
 	"context"
 	"io"
+	"slices"
 )
 
 // EntryKeyFunc extracts a cache key and value from a committed entry's Cmd.
@@ -126,8 +128,20 @@ func (c *CachedDiskStateMachine) Open(ctx context.Context, initialDir string, st
 	return lastApplied, nil
 }
 
+// cachePair is the key and value extracted from one entry of a batch.
+type cachePair struct {
+	key   string
+	value []byte
+	idx   int // index into the batch's entries and results
+}
+
 // Update invalidates the affected cache keys, applies entries to the inner
 // SM, then repopulates the cache.
+//
+// One entry per key and batch reaches the cache: the last one that took
+// effect. The store already holds the outcome of the whole batch when the
+// cache is repopulated, so caching an earlier value of the key, even for a
+// moment, would let a concurrent Lookup return a value already replaced.
 //
 // The invalidation MUST happen before the inner write: if the cache were
 // only repopulated afterwards, a Lookup racing with Update could return the
@@ -139,16 +153,11 @@ func (c *CachedDiskStateMachine) Update(ctx context.Context, entries []Entry, re
 	// Extract once; the (key, value) pairs alias e.Cmd, which stays valid
 	// until this Update returns (the engine recycles Cmd buffers only after
 	// that, see ZeroCopyEntryCmd).
-	type kvPair struct {
-		key   string
-		value []byte
-		idx   int // index into entries/results for this pair
-	}
-	pairs := make([]kvPair, 0, len(entries))
+	pairs := make([]cachePair, 0, len(entries))
 	for i := range entries {
 		key, value := c.extractKV(entries[i].Cmd)
 		if key != "" {
-			pairs = append(pairs, kvPair{key: key, value: value, idx: i})
+			pairs = append(pairs, cachePair{key: key, value: value, idx: i})
 			c.cache.Delete(key)
 		}
 	}
@@ -159,26 +168,45 @@ func (c *CachedDiskStateMachine) Update(ctx context.Context, entries []Entry, re
 		return err
 	}
 
+	// Do not cache the new value for an entry that did not take effect -- a
+	// rejected payload, or a conditional write the store declined. In either
+	// case the store state was left unchanged, so caching the would-be value
+	// would let Lookup return a value the store never held. If no entry of the
+	// key took effect, the key stays invalidated and a later Lookup correctly
+	// falls through to the inner SM.
+	took := pairs[:0]
 	for _, p := range pairs {
-		// Do not cache the new value for an entry that did not take effect --
-		// a rejected payload, or a conditional write the store declined. In
-		// either case the store state was left unchanged, so caching the
-		// would-be value would let Lookup return a value the store never held.
-		// The key was already invalidated above, so a later Lookup correctly
-		// falls through to the inner SM.
-		if !c.applied(entries[p.idx].Cmd, results[p.idx]) {
-			continue
+		if c.applied(entries[p.idx].Cmd, results[p.idx]) {
+			took = append(took, p)
 		}
-		value := p.value
+	}
+	for _, p := range lastPerKey(took) {
 		// Copy the value before caching: it may alias e.Cmd, which the engine recycles under ZeroCopyEntryCmd.
-		if value != nil {
-			cached := make([]byte, len(value))
-			copy(cached, value)
-			value = cached
-		}
+		value := copyValue(p.value)
 		c.cache.Put(p.key, value)
 	}
 	return nil
+}
+
+// lastPerKey keeps the last pair of every key, in log order, which is the
+// order the cache's recency list needs. It works in place: sorting by key puts
+// the pairs of a key next to each other without a map per batch.
+func lastPerKey(pairs []cachePair) []cachePair {
+	if len(pairs) < 2 {
+		return pairs
+	}
+	slices.SortFunc(pairs, func(a, b cachePair) int {
+		return cmp.Or(cmp.Compare(a.key, b.key), cmp.Compare(a.idx, b.idx))
+	})
+	last := pairs[:0]
+	for i, p := range pairs {
+		if i+1 < len(pairs) && pairs[i+1].key == p.key {
+			continue
+		}
+		last = append(last, p)
+	}
+	slices.SortFunc(last, func(a, b cachePair) int { return cmp.Compare(a.idx, b.idx) })
+	return last
 }
 
 // applied reports whether an entry took effect and its extracted value may
@@ -285,7 +313,7 @@ func (c *CachedDiskStateMachine) CacheStats() (hits, misses uint64) {
 // Helpers
 // ---------------------------------------------------------------------------
 
-// copyValue returns an owned copy of a cached value, preserving nil.
+// copyValue returns an owned copy of val, preserving nil and an empty value.
 func copyValue(val []byte) []byte {
 	if val == nil {
 		return nil

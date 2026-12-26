@@ -16,7 +16,7 @@
 # key (or is a verified GitHub web-flow commit), 1 otherwise.
 # The workflow's default shell ran the inline step with errexit; kept here.
 set -euo pipefail
-zero() { [ -z "$1" ] || printf '%s' "$1" | grep -qE '^0+$'; }
+zero() { [ -z "$1" ] || grep -qE '^0+$' <<<"$1"; }
 isrev() { ! zero "$1" && git cat-file -e "$1^{commit}" 2>/dev/null; }
 ASF="${RUNNER_TEMP:-/tmp}/allowed_signers"
 # The registry is read from the base, so a pull request cannot add the key
@@ -65,7 +65,7 @@ N=$(printf '%s\n' "$COMMITS" | grep -c . || true)
 echo "checking $N commit(s) in $RANGE"
 reg_principals=$(awk '!/^[[:space:]]*(#|$)/ {print $1}' "$ASF")
 shown() { # print an email only when it is public: a registry principal or a GitHub noreply
-  if printf '%s\n' "$reg_principals" | grep -qxF -- "$1" || printf '%s' "$1" | grep -qE '@users\.noreply\.github\.com$|^noreply@github\.com$'; then
+  if grep -qxF -- "$1" <<<"$reg_principals" || grep -qE '@users\.noreply\.github\.com$|^noreply@github\.com$' <<<"$1"; then
     printf '%s' "$1"; else printf 'an address not in the registry'; fi
 }
 BAD=0

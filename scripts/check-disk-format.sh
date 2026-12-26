@@ -373,7 +373,7 @@ read_by_test() {
 		return 1
 	fi
 	while IFS= read -r t; do
-		if ! printf '%s\n' "$out" | grep -q -F -e "--- PASS: $t ("; then
+		if ! grep -q -F -e "--- PASS: $t (" <<<"$out"; then
 			echo "  $f: $t, which reads $kept, did not pass (skipped or not run)" >&2
 			return 1
 		fi
@@ -418,7 +418,7 @@ unpinned() {
 		covered=0
 		for g in "${changed[@]}"; do
 			[ "$g" != "$f" ] || continue
-			if printf '%s\n' "$discriminators" | grep -q -x -F -e "$g $file $id"; then
+			if grep -q -x -F -e "$g $file $id" <<<"$discriminators"; then
 				covered=1
 			fi
 		done

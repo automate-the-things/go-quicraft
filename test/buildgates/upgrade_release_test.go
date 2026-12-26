@@ -22,7 +22,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// releaseStep is the part of a release.yml step the release upgrade gate
+// releaseStep is the part of a release-gates.yml step the release upgrade gate
 // reads.
 type releaseStep struct {
 	Uses            string            `yaml:"uses"`
@@ -34,14 +34,14 @@ type releaseStep struct {
 	Shell           string            `yaml:"shell"`
 }
 
-// releaseDefaults is the defaults block of a release.yml workflow or job.
+// releaseDefaults is the defaults block of a release-gates.yml workflow or job.
 type releaseDefaults struct {
 	Run struct {
 		Shell string `yaml:"shell"`
 	} `yaml:"run"`
 }
 
-// releaseJob is the part of a release.yml job the release upgrade gate reads.
+// releaseJob is the part of a release-gates.yml job the release upgrade gate reads.
 type releaseJob struct {
 	If              string          `yaml:"if"`
 	ContinueOnError any             `yaml:"continue-on-error"`
@@ -49,7 +49,7 @@ type releaseJob struct {
 	Steps           []releaseStep   `yaml:"steps"`
 }
 
-// releaseWorkflow is the part of release.yml the release upgrade gate reads.
+// releaseWorkflow is the part of release-gates.yml the release upgrade gate reads.
 type releaseWorkflow struct {
 	Defaults releaseDefaults       `yaml:"defaults"`
 	Jobs     map[string]releaseJob `yaml:"jobs"`
@@ -64,9 +64,9 @@ func bashShell(shell string) bool {
 
 // upgradeSelectorLine is the line of the upgrade step that names the
 // preceding candidate from the tag being released.
-const upgradeSelectorLine = `UPGRADE_FROM="$(test/upgrade/previous-candidate.sh "$TAG")"`
+const upgradeSelectorLine = `UPGRADE_FROM="$(test/upgrade/previous-candidate.sh "$TAG" "$SHA")"`
 
-// TestReleaseUpgradeJobSeesEveryTag: release.yml's upgrade job, whose step
+// TestReleaseUpgradeJobSeesEveryTag: release-gates.yml's upgrade job, whose step
 // names the preceding candidate with test/upgrade/previous-candidate.sh
 // (TestReleasePublishNeedsUpgrade), always runs, so Publish is never skipped
 // with it, checks out the full history and every tag the selector reads
@@ -75,15 +75,15 @@ const upgradeSelectorLine = `UPGRADE_FROM="$(test/upgrade/previous-candidate.sh 
 // (docs/SPEC.md rolling-upgrade-proof, #1537).
 func TestReleaseUpgradeJobSeesEveryTag(t *testing.T) {
 	var wf releaseWorkflow
-	if err := yaml.Unmarshal(readWorkflow(t, "release.yml"), &wf); err != nil {
-		t.Fatalf("parse release.yml: %v", err)
+	if err := yaml.Unmarshal(readWorkflow(t, "release-gates.yml"), &wf); err != nil {
+		t.Fatalf("parse release-gates.yml: %v", err)
 	}
 	job, ok := wf.Jobs["upgrade"]
 	if !ok {
-		t.Fatalf("release.yml has no upgrade job")
+		t.Fatalf("release-gates.yml has no upgrade job")
 	}
 	if !bashShell(wf.Defaults.Run.Shell) {
-		t.Errorf("release.yml has defaults.run.shell: %q; the upgrade step must run under bash", wf.Defaults.Run.Shell)
+		t.Errorf("release-gates.yml has defaults.run.shell: %q; the upgrade step must run under bash", wf.Defaults.Run.Shell)
 	}
 	for _, p := range upgradeJobProblems(job) {
 		t.Error(p)
@@ -117,8 +117,12 @@ func upgradeJobProblems(job releaseJob) []string {
 			continue
 		}
 		named = true
-		if s.Env["TAG"] != "${{ github.ref_name }}" {
-			problems = append(problems, "the upgrade step does not set TAG: ${{ github.ref_name }}")
+		// The tag may not exist yet (release-on-push.yml), so the step names
+		// the commit as well.
+		for name, want := range map[string]string{"TAG": "v${{ inputs.version }}", "SHA": "${{ inputs.sha }}"} {
+			if s.Env[name] != want {
+				problems = append(problems, fmt.Sprintf("the upgrade step does not set %s: %s", name, want))
+			}
 		}
 		if s.ContinueOnError != nil {
 			problems = append(problems, fmt.Sprintf("the upgrade step has continue-on-error: %v; a failed upgrade must fail the step", s.ContinueOnError))
@@ -198,7 +202,7 @@ func TestUpgradeJobProblems(t *testing.T) {
         persist-credentials: false
 `
 	const good = `set -euo pipefail
-UPGRADE_FROM="$(test/upgrade/previous-candidate.sh "$TAG")"
+UPGRADE_FROM="$(test/upgrade/previous-candidate.sh "$TAG" "$SHA")"
 if [ -z "$UPGRADE_FROM" ]; then
   exit 0
 fi
@@ -209,7 +213,7 @@ make test-upgrade
 		var b strings.Builder
 		b.WriteString("    - name: upgrade\n")
 		b.WriteString(extra)
-		b.WriteString("      env:\n        TAG: ${{ github.ref_name }}\n      run: |\n")
+		b.WriteString("      env:\n        TAG: v${{ inputs.version }}\n        SHA: ${{ inputs.sha }}\n      run: |\n")
 		for _, l := range strings.Split(strings.TrimRight(run, "\n"), "\n") {
 			b.WriteString("        " + l + "\n")
 		}

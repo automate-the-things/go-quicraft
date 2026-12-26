@@ -730,15 +730,25 @@ apart, and none speaks for the others:
 
 | Target | Does | Proves |
 |---|---|---|
-| `make build-fips` | `go build` (± `-tags fips`) under `GOFIPS140=v1.0.0` | the tree compiles, nothing more: this module has no `main`, so no artifact is produced, and `GOFIPS140` alone never executes a cryptographic operation. |
-| `make verify-fips` | `GOFIPS140=latest GODEBUG=fips140=only go test -tags fips` over every package except `pkg/internal/transport/revocation/...` | everything inside the boundary, the QUIC transport included, runs under approved-only enforcement. The exclusion is a deny-list of that one tree, so a package added later is inside the gate by default. |
-| `make verify-fips-exempt` | `GOFIPS140=latest GODEBUG=fips140=on go test -tags fips` over exactly `pkg/internal/transport/revocation/...` | the excluded tree is still gated, at `on` rather than `only`: the exemption buys a weaker mode, not an unmeasured one. |
+| `make build-fips` | `go build` (± `-tags fips`) under `GOFIPS140=v1.26.0`, then `latest` | the tree compiles, nothing more: this module has no `main`, so no artifact is produced, and `GOFIPS140` alone never executes a cryptographic operation. |
+| `make verify-fips` | `GODEBUG=fips140=only go test -tags fips`, once with `GOFIPS140=v1.26.0` and once with `latest`, over every package except `pkg/internal/transport/revocation/...` | everything inside the boundary, the QUIC transport included, runs under approved-only enforcement. The exclusion is a deny-list of that one tree, so a package added later is inside the gate by default. |
+| `make verify-fips-exempt` | `GODEBUG=fips140=on go test -tags fips`, once with `GOFIPS140=v1.26.0` and once with `latest`, over exactly `pkg/internal/transport/revocation/...` | the excluded tree is still gated, at `on` rather than `only`: the exemption buys a weaker mode, not an unmeasured one. |
+
+Built on the Go Cryptographic Module v1.26.0, NIST certificate 5581, run in its approved mode.
+That sentence describes the FIPS configuration these targets build and test. This library
+ships no FIPS artifact: the build settings of the application (`GOFIPS140`, `GODEBUG`)
+decide which module is linked and in which mode it runs.
+Sources: [NIST certificate 5581](https://csrc.nist.gov/projects/cryptographic-module-validation-program/certificate/5581)
+and the [Go FIPS 140-3 page](https://go.dev/doc/security/fips140), which names it as the
+certificate of module v1.26.0.
 
 Do not read `build-fips` as a compliance gate or a shippable FIPS artifact.
 
 All three run in CI, and `test/buildgates/fips_gate_test.go` fails if the mode
-is weakened from `only`, if the exclusion list grows, or if the excluded tree
-stops being gated. The exemption itself (which primitives, under which RFCs, and
+is weakened from `only`, if the exclusion list grows, if the excluded tree
+stops being gated, if either module run of a target is dropped, if `verify-fips`
+tests without a package list, or if the Makefile or a workflow names another
+certified version. The exemption itself (which primitives, under which RFCs, and
 what it means for FedRAMP/PCI/HIPAA) is recorded in
 [`../quic-transport/architecture.md`](../quic-transport/architecture.md#fips-140-3-exemption-record).
 
