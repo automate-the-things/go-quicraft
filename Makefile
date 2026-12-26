@@ -1283,6 +1283,9 @@ $(COVER_DIR):
 # (test/buildgates/fips_gate_test.go enforces this). Each run stops when the
 # package list fails or is empty: `go test` without a package would test only the
 # current directory.
+#
+# verify-fips allows a package 1800s: test/buildgates needs 390 to 440 s on a
+# hosted runner and went past 900 s on a busy self-hosted one.
 # ============================================================================
 
 # The one package tree outside the approved-only gate.
@@ -1301,11 +1304,11 @@ verify-fips:
 	pkgs=$$($(FIPS_GOENV) $(GO) list -tags fips ./...) && \
 		pkgs=$$(printf '%s\n' "$$pkgs" | grep -v '^$(FIPS_EXCLUDED)') && test -n "$$pkgs" || \
 		{ echo "verify-fips: go list failed or left no package to test" >&2; exit 1; }; \
-	$(FIPS_GOENV) GOFIPS140=$(FIPS_MODULE) GODEBUG=fips140=only $(GO) test -tags fips -timeout=900s $$pkgs
+	$(FIPS_GOENV) GOFIPS140=$(FIPS_MODULE) GODEBUG=fips140=only $(GO) test -tags fips -timeout=1800s $$pkgs
 	pkgs=$$($(GO) list -tags fips ./...) && \
 		pkgs=$$(printf '%s\n' "$$pkgs" | grep -v '^$(FIPS_EXCLUDED)') && test -n "$$pkgs" || \
 		{ echo "verify-fips: go list failed or left no package to test" >&2; exit 1; }; \
-	GOFIPS140=latest GODEBUG=fips140=only $(GO) test -tags fips -timeout=900s $$pkgs
+	GOFIPS140=latest GODEBUG=fips140=only $(GO) test -tags fips -timeout=1800s $$pkgs
 
 .PHONY: verify-fips-exempt
 verify-fips-exempt:
