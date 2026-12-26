@@ -19,12 +19,13 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"io"
 	"testing"
 )
 
 // TestRecoverFromSnapshot_RejectsOversizedLengths is the regression test for
-// A corrupt/malicious snapshot length prefix must be rejected before the
-// oversized allocation, for both KV backends.
+// recovery from an untrusted snapshot: a corrupt or malicious length prefix
+// must be rejected before the oversized allocation, for both KV backends.
 func TestRecoverFromSnapshot_RejectsOversizedLengths(t *testing.T) {
 	// count=1, keyLen=huge.
 	var buf bytes.Buffer
@@ -57,6 +58,43 @@ func TestRecoverFromSnapshot_RejectsOversizedLengths(t *testing.T) {
 			err := c.RecoverFromSnapshot(context.Background(), bytes.NewReader(data), nil)
 			if !errors.Is(err, errCorruptSnapshotLength) {
 				t.Fatalf("got %v, want errCorruptSnapshotLength", err)
+			}
+		})
+	}
+}
+
+// TestRecoverAcceptsExactMaxKeyAndValueLength holds the inclusive side of the
+// length bounds: a pair whose key and value are exactly as long as Update
+// admits must come back from a snapshot, for both KV backends. It is not
+// parallel because each recovery holds a value of MaxValueLength bytes.
+func TestRecoverAcceptsExactMaxKeyAndValueLength(t *testing.T) {
+	key := bytes.Repeat([]byte("k"), MaxKeyLength)
+	val := bytes.Repeat([]byte("v"), MaxValueLength)
+	snapshot := func() io.Reader {
+		head := binary.LittleEndian.AppendUint32(nil, 1)
+		head = binary.LittleEndian.AppendUint32(head, MaxKeyLength)
+		head = append(head, key...)
+		head = binary.LittleEndian.AppendUint32(head, MaxValueLength)
+		return io.MultiReader(bytes.NewReader(head), bytes.NewReader(val))
+	}
+	stores := map[string]interface {
+		RecoverFromSnapshot(ctx context.Context, r io.Reader, stopper <-chan struct{}) error
+		Lookup(ctx context.Context, query interface{}) (interface{}, error)
+	}{
+		"memory":     NewMemoryStore(),
+		"concurrent": NewConcurrentStore(),
+	}
+	for name, store := range stores {
+		t.Run(name, func(t *testing.T) {
+			if err := store.RecoverFromSnapshot(context.Background(), snapshot(), nil); err != nil {
+				t.Fatalf("RecoverFromSnapshot of a pair at the exact limits: %v", err)
+			}
+			got, err := store.Lookup(context.Background(), key)
+			if err != nil {
+				t.Fatalf("Lookup: %v", err)
+			}
+			if b, ok := got.([]byte); !ok || !bytes.Equal(b, val) {
+				t.Fatalf("Lookup returned %T of %d bytes, want the %d byte value", got, len(b), len(val))
 			}
 		})
 	}

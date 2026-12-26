@@ -27,7 +27,7 @@ import (
 
 const (
 	witnessPolicyShard = uint64(837)
-	witnessPolicyRTTMs = uint64(20)
+	witnessPolicyRTTMs = uint64(100)
 )
 
 // witnessPolicyCluster is three real Hosts running one shard over mTLS, plus
@@ -266,12 +266,16 @@ func TestWitnessPolicy_UpdateReplicatesSurvivesRestartAndRefusesAViolatedPolicy(
 			stale = ccid
 			if err := h.SyncRequestUpdateWitnessPolicy(ctx, witnessPolicyShard,
 				config.WitnessConfig{MaxWitnesses: 3, RequireFullReplicaMajority: config.BoolPtr(false)}, ccid); err != nil {
+				stale = 0
 				return fmt.Errorf("the update that moves the index: %w", err)
 			}
 		}
 		return h.SyncRequestUpdateWitnessPolicy(ctx, witnessPolicyShard,
 			config.WitnessConfig{MaxWitnesses: 2, RequireFullReplicaMajority: config.BoolPtr(true)}, stale)
 	})
+	if stale == 0 {
+		t.Fatalf("(d) %v", err)
+	}
 	var sce *StaleConfigChangeError
 	if !errors.As(err, &sce) {
 		t.Fatalf("(d) an update with the configChangeIndex %d from before the last change: got %v, want *StaleConfigChangeError", stale, err)

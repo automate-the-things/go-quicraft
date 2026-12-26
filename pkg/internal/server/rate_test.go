@@ -243,7 +243,7 @@ func TestInMemRateLimiter_Reset(t *testing.T) {
 	if !rl.RateLimited() {
 		t.Fatal("expected rate limited before reset")
 	}
-	tick := rl.GetTick()
+	tick := rl.tick
 
 	// Reset clears follower states and the limited flag, and keeps the
 	// local size: the entries it counts are still in memory.
@@ -260,8 +260,8 @@ func TestInMemRateLimiter_Reset(t *testing.T) {
 
 	// The tick is an opaque counter that keeps advancing across a reset.
 	rl.Tick()
-	if rl.GetTick() != tick+1 {
-		t.Fatalf("GetTick = %d, want %d (tick continues after reset)", rl.GetTick(), tick+1)
+	if rl.tick != tick+1 {
+		t.Fatalf("tick = %d, want %d (tick continues after reset)", rl.tick, tick+1)
 	}
 }
 

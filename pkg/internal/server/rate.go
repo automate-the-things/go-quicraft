@@ -254,11 +254,6 @@ func (r *InMemRateLimiter) Tick() {
 	r.gc()
 }
 
-// GetTick returns the current logical tick.
-func (r *InMemRateLimiter) GetTick() uint64 {
-	return r.tick
-}
-
 // Reset clears all follower states and resets the rate limit state.
 // Called on leadership transitions. The local size is kept: the entries
 // it counts are still in memory, and the new leader sets it from them.
