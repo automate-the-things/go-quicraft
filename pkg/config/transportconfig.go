@@ -171,7 +171,26 @@ type TransportConfig struct {
 	MaxConcurrentSnapshotReceives int
 
 	// MaxSnapshotReceiveMemory is the total bytes allowed for in-flight
-	// snapshot receives across all connections. Default: 1 GB.
+	// snapshot receives across all connections. A receiver holds every chunk
+	// of an inbound snapshot in memory until the transfer ends, so this budget
+	// bounds the largest snapshot a peer can send, not only how many arrive
+	// at once.
+	//
+	// One peer gets at most ceil(n/2) of the n MaxConcurrentSnapshotReceives
+	// slots and the same share of this budget: ceil(n/2)/n of it, 512 MiB at
+	// the defaults (1 GiB, n = 4). A snapshot larger than its sender's share
+	// is refused on every attempt, and a follower that needs it never catches
+	// up; the receiver logs "per-peer receive memory budget exhausted". Size
+	// the budget to at least the largest snapshot (Config.MaxSnapshotSize,
+	// 4 GiB by default) times n/ceil(n/2), about twice the largest snapshot,
+	// plus a small per-chunk overhead.
+	//
+	// 0 uses the default. A value above 0 must be at least the memory one
+	// largest legal chunk needs (proto.MaxSnapshotChunkDataLen, 8 MiB, plus
+	// 64 KiB); Validate refuses a smaller one, which cannot hold one chunk of
+	// the largest legal size. A host with a smaller value must raise it even
+	// if its snapshots were small enough so far.
+	// Default: 1 GB.
 	MaxSnapshotReceiveMemory int64
 
 	// MaxMessageReceiveMemory is the total bytes allowed for in-flight inbound
@@ -298,6 +317,21 @@ type TransportConfig struct {
 	TransportDisabled bool
 }
 
+// snapshotChunkReceiveAllowance is the memory one snapshot chunk needs beyond
+// its Data payload: the chunk's frame header and fixed fields, the longest
+// file path it may name (4 KiB) and the retained struct header the receiver
+// charges. 64 KiB covers all of them with room to spare.
+const snapshotChunkReceiveAllowance int64 = 64 * 1024
+
+// minSnapshotReceiveMemory is the smallest non-zero MaxSnapshotReceiveMemory
+// Validate accepts: the memory one chunk of the largest legal size
+// (proto.MaxSnapshotChunkDataLen, 8 MiB) needs. The receiver refuses a chunk
+// its budget cannot hold, so a smaller budget cannot hold such a chunk, and a
+// host with a smaller value must raise it even if its snapshots were small
+// enough so far. The transport package tests that this floor is at or above
+// the receiver's own largest-chunk charge.
+const minSnapshotReceiveMemory = int64(proto.MaxSnapshotChunkDataLen) + snapshotChunkReceiveAllowance
+
 // SetDefaults fills zero-valued fields with their documented defaults.
 func (tc *TransportConfig) SetDefaults() {
 	if tc.StreamPoolSize == 0 {
@@ -393,6 +427,13 @@ func (tc *TransportConfig) validateLimits() error {
 	if tc.MaxSnapshotReceiveMemory < 0 {
 		return newValidationError("TransportConfig.MaxSnapshotReceiveMemory",
 			"must be >= 0")
+	}
+	if tc.MaxSnapshotReceiveMemory > 0 && tc.MaxSnapshotReceiveMemory < minSnapshotReceiveMemory {
+		return newValidationError("TransportConfig.MaxSnapshotReceiveMemory",
+			"must be 0 (use default) or at least the memory one largest snapshot "+
+				"chunk needs (proto.MaxSnapshotChunkDataLen, 8 MiB, plus 64 KiB): a "+
+				"smaller budget cannot hold one chunk of the largest legal size; "+
+				"raise it even if snapshots were small enough so far")
 	}
 	if tc.MaxDecompressedSize != DefaultMaxDecompressedSize {
 		return newValidationError("TransportConfig.MaxDecompressedSize",

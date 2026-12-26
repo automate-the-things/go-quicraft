@@ -422,11 +422,19 @@ type chunkMemoryRejection struct {
 func (sr *snapshotReceiver) reserveChunkMemory(peerKey string, n int64) *chunkMemoryRejection {
 	if remaining := sr.memoryBudget.Add(-n); remaining < 0 {
 		sr.memoryBudget.Add(n)
-		return &chunkMemoryRejection{detail: "receive memory budget exhausted", budget: sr.maxMemory}
+		return &chunkMemoryRejection{
+			detail: "receive memory budget exhausted: raise TransportConfig.MaxSnapshotReceiveMemory",
+			budget: sr.maxMemory,
+		}
 	}
 	if !sr.reservePeerMemory(peerKey, n) {
 		sr.memoryBudget.Add(n)
-		return &chunkMemoryRejection{detail: "per-peer receive memory budget exhausted", budget: sr.maxPerPeerMemory}
+		return &chunkMemoryRejection{
+			detail: "per-peer receive memory budget exhausted: one peer may use only " +
+				"its share, ceil(n/2)/n of TransportConfig.MaxSnapshotReceiveMemory for " +
+				"n = MaxConcurrentSnapshotReceives; raise MaxSnapshotReceiveMemory",
+			budget: sr.maxPerPeerMemory,
+		}
 	}
 	return nil
 }

@@ -246,7 +246,7 @@ var errPeerProofNoChain = errors.New("transport: no verified peer certificate ch
 // out no stream on conn.
 func verifyPeerOutbound(ctx context.Context, conn *quic.Conn, v PeerVerifier, w WireWindow) error {
 	fail := func(reason PeerVerificationReason, err error) error {
-		reason = peerProofReason(ctx, reason, err)
+		reason = peerProofReason(ctx, conn, reason, err)
 		if lost := peerProofConnLost(conn, reason, err); lost != nil {
 			return lost
 		}
@@ -310,7 +310,7 @@ func verifyPeerOutbound(ctx context.Context, conn *quic.Conn, v PeerVerifier, w 
 // no other stream of conn.
 func verifyPeerInbound(ctx context.Context, conn *quic.Conn, v PeerVerifier, w WireWindow) error {
 	fail := func(reason PeerVerificationReason, err error) error {
-		reason = peerProofReason(ctx, reason, err)
+		reason = peerProofReason(ctx, conn, reason, err)
 		if lost := peerProofConnLost(conn, reason, err); lost != nil {
 			return lost
 		}
@@ -386,8 +386,12 @@ func peerProofInputs(state tls.ConnectionState) (peerProofBindings, []*x509.Cert
 
 // peerProofReason refines the step's reason from its error: a frame too
 // large or of an unknown version, the peer's QUICErrPeerProof close, and a
-// done ctx each have their own reason.
-func peerProofReason(ctx context.Context, step PeerVerificationReason, err error) PeerVerificationReason {
+// done ctx each have their own reason. A peer's QUICErrPeerProof close that
+// ended the exchange while this side was inside a hook is read from conn's
+// context and reported as refused by the peer, not as timed out, when the
+// exchange ctx ended or err is a context error; a hook's own refusal stays
+// the hook's.
+func peerProofReason(ctx context.Context, conn *quic.Conn, step PeerVerificationReason, err error) PeerVerificationReason {
 	var appErr *quic.ApplicationError
 	switch {
 	case errors.Is(err, errPeerProofTooLarge) && step == PeerVerificationNoProof:
@@ -396,10 +400,29 @@ func peerProofReason(ctx context.Context, step PeerVerificationReason, err error
 		return PeerVerificationUnknownVersion
 	case errors.As(err, &appErr) && appErr.Remote && appErr.ErrorCode == QUICErrPeerProof:
 		return PeerVerificationRefusedByPeer
+	case peerClosedWithProofRefusal(conn) && (peerExchangeEnded(ctx) != nil ||
+		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)):
+		// The peer's close ended the exchange while this side waited on
+		// something other than the connection, a hook for one, so err is the
+		// ended ctx and not the close itself. A hook that returned its own
+		// refusal while the exchange still ran keeps that refusal, even when
+		// the peer's close came first.
+		return PeerVerificationRefusedByPeer
 	case peerExchangeEnded(ctx) != nil:
 		return PeerVerificationTimedOut
 	}
 	return step
+}
+
+// peerClosedWithProofRefusal reports whether conn has ended because its peer
+// closed it with QUICErrPeerProof, read from the cause of the connection's
+// context.
+func peerClosedWithProofRefusal(conn *quic.Conn) bool {
+	if conn == nil || conn.Context().Err() == nil {
+		return false
+	}
+	var appErr *quic.ApplicationError
+	return errors.As(context.Cause(conn.Context()), &appErr) && appErr.Remote && appErr.ErrorCode == QUICErrPeerProof
 }
 
 // peerProofLate refuses a step that finished after the exchange's deadline:

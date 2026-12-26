@@ -20,6 +20,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 )
 
 // requiredOnlyHostConfig returns a zero HostConfig with only the fields
@@ -48,6 +50,38 @@ func TestHostConfig_Validate_RequiredFieldsOnlyPasses(t *testing.T) {
 	hc.KeyRotationInterval = time.Second
 	if err := hc.Validate(); err != nil {
 		t.Fatalf("Validate() with KeyRotationInterval=1s = %v, want nil", err)
+	}
+}
+
+// TestHostConfig_Validate_AcceptsBoundaryValues pins the accepted side of the
+// MaxSnapshotReceiveMemory floor and the NumWorkers cap: the rejection rows
+// alone would also pass if the bound were off by one in the strict direction.
+func TestHostConfig_Validate_AcceptsBoundaryValues(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(*HostConfig)
+	}{
+		{"MaxSnapshotReceiveMemory at the one-chunk floor", func(hc *HostConfig) {
+			hc.TransportConfig.MaxSnapshotReceiveMemory = minSnapshotReceiveMemory
+		}},
+		{"MaxSnapshotReceiveMemory 0 selects the default", func(hc *HostConfig) {
+			hc.TransportConfig.MaxSnapshotReceiveMemory = 0
+		}},
+		{"NumWorkers at the cap", func(hc *HostConfig) { hc.NumWorkers = maxNumWorkers }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hc := requiredOnlyHostConfig()
+			tc.mutate(&hc)
+			if err := hc.Validate(); err != nil {
+				t.Fatalf("Validate() = %v, want nil", err)
+			}
+		})
+	}
+	// The floor covers the largest legal chunk payload with room for its
+	// header and file path.
+	if minSnapshotReceiveMemory <= int64(proto.MaxSnapshotChunkDataLen) {
+		t.Fatalf("minSnapshotReceiveMemory = %d, want more than one chunk payload (%d)",
+			minSnapshotReceiveMemory, proto.MaxSnapshotChunkDataLen)
 	}
 }
 
@@ -92,6 +126,7 @@ func TestHostConfig_Validate_RejectsEveryOutOfRangeField(t *testing.T) {
 		{"RTTMillisecond above 1 minute", func(hc *HostConfig) { hc.RTTMillisecond = 60_001 }, validation, "RTTMillisecond"},
 		{"zero DeploymentID", func(hc *HostConfig) { hc.DeploymentID = 0 }, validation, "DeploymentID"},
 		{"zero NumWorkers", func(hc *HostConfig) { hc.NumWorkers = 0 }, validation, "NumWorkers"},
+		{"NumWorkers above the cap", func(hc *HostConfig) { hc.NumWorkers = maxNumWorkers + 1 }, validation, "NumWorkers"},
 		{"negative MaxApplyWorkers", func(hc *HostConfig) { hc.MaxApplyWorkers = -1 }, validation, "MaxApplyWorkers"},
 		{"negative CommitCBufferSize", func(hc *HostConfig) { hc.CommitCBufferSize = -1 }, validation, "CommitCBufferSize"},
 		{"negative ShutdownTimeout", func(hc *HostConfig) { hc.ShutdownTimeout = -time.Second }, validation, "ShutdownTimeout"},
@@ -110,6 +145,9 @@ func TestHostConfig_Validate_RejectsEveryOutOfRangeField(t *testing.T) {
 		}, validation, "TransportConfig.MaxSnapshotReceiveRate"},
 		{"zero MaxConcurrentSnapshotReceives", func(hc *HostConfig) { hc.TransportConfig.MaxConcurrentSnapshotReceives = 0 }, validation, "TransportConfig.MaxConcurrentSnapshotReceives"},
 		{"negative MaxSnapshotReceiveMemory", func(hc *HostConfig) { hc.TransportConfig.MaxSnapshotReceiveMemory = -1 }, validation, "TransportConfig.MaxSnapshotReceiveMemory"},
+		{"MaxSnapshotReceiveMemory one byte below one chunk", func(hc *HostConfig) {
+			hc.TransportConfig.MaxSnapshotReceiveMemory = minSnapshotReceiveMemory - 1
+		}, validation, "TransportConfig.MaxSnapshotReceiveMemory"},
 		{"MaxDecompressedSize off the frame size", func(hc *HostConfig) { hc.TransportConfig.MaxDecompressedSize = DefaultMaxDecompressedSize - 1 }, validation, "TransportConfig.MaxDecompressedSize"},
 		{"negative MessageReceiveBudgetFrames", func(hc *HostConfig) { hc.TransportConfig.MessageReceiveBudgetFrames = -1 }, validation, "TransportConfig.MessageReceiveBudgetFrames"},
 		{"negative MaxMessageReceiveMemory", func(hc *HostConfig) { hc.TransportConfig.MaxMessageReceiveMemory = -1 }, validation, "TransportConfig.MaxMessageReceiveMemory"},
