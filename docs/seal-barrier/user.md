@@ -351,7 +351,10 @@ After `Unseal` returns nil, the same calls work again with no restart, so
 `ErrBarrierSealed` is safe to retry once the barrier is unsealed. A shard whose
 log write was refused while sealed writes that update once and resumes, and its
 `LeaseRead` lease is dropped, so its first linearizable read goes through
-`ReadIndex`. A shard halted by any other write fault (`ErrShardFailed`) still
+`ReadIndex`. A replica that received an encrypted snapshot while sealed applies
+nothing above it until the unseal, then restores it by itself. That wait uses up
+none of the five recovery attempts, which still limit every other refusal, such
+as a damaged snapshot. A shard halted by any other write fault (`ErrShardFailed`) still
 needs `StopShard` and then `StartShard`. That is not enough after the default
 write-ahead log fails an fsync: it then refuses every write with
 `ErrDBPoisoned` until the host is closed and a new one reopens the log.

@@ -419,6 +419,18 @@ retried after the same backoff, counts nothing and reports nothing, so each
 `OnSnapshotRejected` is one real attempt. The re-drive uses no goroutine or
 timer of its own, so a stopped or unloaded node simply stops being re-driven.
 
+A recovery refused only because the shard's barrier is sealed waits for the
+unseal instead. That covers a barrier found sealed before the decryption and one
+sealed in the middle of it, as long as it is still sealed when the decryption
+fails. The re-drive is armed again after the backoff of the current count, which
+the refusal neither raises nor clears, so earlier rejections still count after
+the unseal. The wait is logged once at WARN and fires no `OnSnapshotRejected`. A
+later seal begins a new wait and is logged again. While it waits, a re-drive
+checks the barrier before it reads the artifact, so the file is not hashed on
+every poll; the attempt after the unseal makes every check. The limit of five
+holds for every other refusal, including an encrypted snapshot with no barrier
+configured and an artifact that does not decrypt under an unsealed barrier.
+
 The same re-drive keeps a received snapshot's recovery owed when it cannot be
 queued at once. A save in progress holds the node's snapshotting slot, an
 automatic one until its stream ends, and a receive retries for a bounded time
@@ -458,7 +470,8 @@ The re-drive bound matters because a replica holding entries
 still votes and can win an election, and as leader it commits entries it
 does not apply: the window in which it can do so is the backoff schedule
 (100 + 200 + 400 + 800 ms) plus the five attempts themselves, after which the
-latch takes it out of the protocol. This covers
+latch takes it out of the protocol. A wait for a sealed barrier is outside that
+bound and lasts as long as the seal. This covers
 the snapshot pool's runtime recovery only: `StartShard` restores on its own path
 and still returns integrity failures as `*HostInitError` (`ErrSnapshotCorrupt`).
 A save that returns an error fires no event, because the
