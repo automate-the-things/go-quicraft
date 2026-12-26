@@ -2533,10 +2533,8 @@ func (p *snapshotPool) recoverSnapshotIndex(req snapshotRequest) (index uint64, 
 	// A recovery already waiting for the unseal polls the barrier before it
 	// reads the artifact, or every poll would hash the whole file. The attempt
 	// after the unseal makes every check below.
-	if logdbSnap.Epoch > 0 && node.redrive.waitingForUnseal() {
-		if b, resolveErr := p.barrierForShard(req.shardID); resolveErr == nil && b != nil && b.IsSealed() {
-			return 0, sealedBarrierRefusal(req, ErrSnapshotEncryptedBarrierUnavailable)
-		}
+	if p.sealedWaitContinues(req, logdbSnap.Epoch) {
+		return 0, sealedBarrierRefusal(req, ErrSnapshotEncryptedBarrierUnavailable)
 	}
 
 	// When the snapshot was encrypted at rest (non-zero epoch) and a barrier
@@ -2613,33 +2611,10 @@ func (p *snapshotPool) recoverSnapshotIndex(req snapshotRequest) (index uint64, 
 	SweepStaleDecryptTmp(snapshotDir)
 	SweepStaleImportStageDirs(node.SnapshotDir(), req.shardID, req.replicaID)
 
-	// An encrypted artifact with no usable barrier fails CLOSED, matching
-	// Host.StartShard on the identical predicate. Falling through would hand
-	// the raw ciphertext to RecoverFromSnapshot. Reachable whenever the barrier
-	// is sealed or torn down between the snapshot receive and the
-	// (asynchronous, retried) recovery. A sealed barrier makes the recovery
-	// wait for the unseal; a missing one is an ordinary rejection.
-	barrier, barrierErr := p.barrierForShard(req.shardID)
+	barrier, barrierErr := p.recoveryBarrier(req, logdbSnap.Epoch)
 	if barrierErr != nil {
-		return 0, &SnapshotError{
-			ShardID:   req.shardID,
-			ReplicaID: req.replicaID,
-			Save:      false,
-			Err:       barrierErr,
-		}
+		return 0, barrierErr
 	}
-	if logdbSnap.Epoch > 0 && barrier == nil {
-		return 0, &SnapshotError{
-			ShardID:   req.shardID,
-			ReplicaID: req.replicaID,
-			Save:      false,
-			Err:       ErrSnapshotEncryptedBarrierUnavailable,
-		}
-	}
-	if logdbSnap.Epoch > 0 && barrier.IsSealed() {
-		return 0, sealedBarrierRefusal(req, ErrSnapshotEncryptedBarrierUnavailable)
-	}
-	node.redrive.barrierPassed()
 	// The plaintext is read back through the open handle: an encrypted
 	// artifact is decrypted into an anonymous scratch file, unlinked before
 	// the first plaintext byte is written, so no crash point leaves a named
