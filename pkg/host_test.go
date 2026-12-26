@@ -4182,7 +4182,7 @@ func TestHostEngineCallback_OnLeaderUpdated_SetsLeaderState(t *testing.T) {
 
 	// Directly call OnLeaderUpdated to verify leader state update.
 	cb := &hostEngineCallback{h: h}
-	cb.OnLeaderUpdated(nil, 1, 1, 5)
+	cb.OnLeaderUpdated(testLoadNode(h, 1).peer, 1, 1, 5)
 
 	ns := testLoadNode(h, 1)
 
@@ -4234,7 +4234,7 @@ func TestHostEngineCallback_OnLeaderUpdated_FailsPendingOnLeadershipLoss(t *test
 
 	// Simulate leadership loss (leader changed to replica 2, we are replica 1).
 	cb := &hostEngineCallback{h: h}
-	cb.OnLeaderUpdated(nil, 1, 2, 10)
+	cb.OnLeaderUpdated(ns.peer, 1, 2, 10)
 
 	// The pending proposal should be completed with NotLeaderError.
 	result, err := rs.Result()
@@ -4282,7 +4282,7 @@ func TestHostEngineCallback_OnLeaderUpdated_KeepsPendingOnSelfLeader(t *testing.
 
 	// Simulate leader update where we ARE the leader (replica 1).
 	cb := &hostEngineCallback{h: h}
-	cb.OnLeaderUpdated(nil, 1, 1, 10)
+	cb.OnLeaderUpdated(ns.peer, 1, 1, 10)
 
 	// Pending proposals should NOT be failed.
 	pendingCount := 0
@@ -4855,7 +4855,7 @@ func TestOnLeaderUpdated_FailsPendingReads(t *testing.T) {
 
 	// Simulate leadership loss: leader changed to replica 2 (we are replica 1).
 	cb := &hostEngineCallback{h: h}
-	cb.OnLeaderUpdated(nil, 1, 2, 10)
+	cb.OnLeaderUpdated(ns.peer, 1, 2, 10)
 
 	// Both pending reads should be completed with NotLeaderError.
 	result1, err := rs1.Result()
@@ -4913,7 +4913,7 @@ func TestOnLeaderUpdated_KeepsPendingReadsOnSelfLeader(t *testing.T) {
 
 	// Simulate leader update where we ARE the leader (replica 1).
 	cb := &hostEngineCallback{h: h}
-	cb.OnLeaderUpdated(nil, 1, 1, 10)
+	cb.OnLeaderUpdated(ns.peer, 1, 1, 10)
 
 	// Pending reads should NOT be failed.
 	ns.pendingReadsMu.Lock()
@@ -5544,7 +5544,7 @@ func TestOnLeaderUpdated_LeavesPendingSnapshotsAlone(t *testing.T) {
 
 	// Simulate leadership loss (leader changed to replica 2, we are replica 1).
 	cb := &hostEngineCallback{h: h}
-	cb.OnLeaderUpdated(nil, 1, 2, 10)
+	cb.OnLeaderUpdated(ns.peer, 1, 2, 10)
 
 	select {
 	case result := <-rs.ResultC():
