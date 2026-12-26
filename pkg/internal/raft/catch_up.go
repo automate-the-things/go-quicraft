@@ -39,10 +39,8 @@ var (
 )
 
 // CatchUp asks the leader to bring an observer up to date and then promote it
-// to a voter (Raft thesis Section 4.2.1). Exactly one of three things ends it:
-// Abandoned or BeforePromote drops it, Ended reports why there will be no
-// promotion, or the promotion is appended and its outcome is the outcome of
-// the entry with Key.
+// to a voter (Raft thesis Section 4.2.1). Exactly one of two things ends it:
+// Abandoned or BeforePromote drops it, or Ended is called.
 //
 // The functions are called on the step worker. They must be quick and must not
 // call into the Peer.
@@ -61,10 +59,12 @@ type CatchUp struct {
 	// False drops the catch-up without a call of Ended.
 	BeforePromote func() bool
 
-	// Ended receives the reason when the catch-up ends with no promotion in
-	// the log: a NotLeaderError, ErrCatchUpTooSlow, ErrCatchUpNoProgress, the
-	// membership's refusal of the change, or the leader's refusal of the
-	// entry. It can follow a BeforePromote that returned true.
+	// Ended receives nil when the promotion is in the log, where the outcome
+	// of the entry with Key is the outcome of the call. Otherwise nothing was
+	// appended and it receives the reason: a NotLeaderError,
+	// ErrCatchUpTooSlow, ErrCatchUpNoProgress, the membership's refusal of the
+	// change, or the leader's refusal of the entry, which follows a
+	// BeforePromote that returned true.
 	Ended func(err error)
 }
 
@@ -313,6 +313,7 @@ func (r *raft) promoteCaughtUp(c *catchUp) {
 		"new_replica", c.Change.ReplicaID,
 		"last_round_ticks", c.last,
 	)
+	c.Ended(nil)
 }
 
 // endCatchUp gives up on c's server, which stays an observer.
