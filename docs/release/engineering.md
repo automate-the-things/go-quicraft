@@ -133,7 +133,17 @@ commits since the version tag before it.
 **A failed gate uses no number.** A run that fails before the tags are pushed
 leaves no tag, and the next green commit gets the same number. A draft it left
 is deleted and made again under that number. The workflow reports a failed
-release as an issue.
+release as an issue. The tags made before this order, from `v1.0.34-alpha` on,
+have no release where their gates failed after the tag was made. They stay as
+they are: no tag is moved or deleted.
+
+**The random fuzz search is a release gate only.** CI on `main` runs no fuzz
+target, so a green `main` can still meet a red gate. The finding is fixed, and
+the next green commit is released.
+
+**Nobody approves an automatic alpha.** The owner approved the publishes of
+green pushes as a whole. A candidate or a final version is cut only on the
+owner's word.
 
 **Commits between two releases share the next number.** One release runs at a
 time and one waits. A newer green commit replaces the one that waits, so a
