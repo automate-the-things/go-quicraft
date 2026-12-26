@@ -25,6 +25,7 @@ import (
 
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb/memdb"
+	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 )
 
 // lifecycleCall is one collector call recorded by lifecycleCollector.
@@ -226,13 +227,15 @@ func TestStartShard_CollectorCallsShardInfo_NoDeadlock(t *testing.T) {
 
 // pausingCollector records lifecycle calls like lifecycleCollector, and its
 // first RegisterShard for shardID signals entered and then blocks until
-// release is closed.
+// release is closed. leave, if not nil, is the last thing every RegisterShard
+// for shardID calls.
 type pausingCollector struct {
 	lifecycleCollector
 	shardID uint64
 	once    sync.Once
 	entered chan struct{}
 	release chan struct{}
+	leave   func()
 }
 
 func (c *pausingCollector) RegisterShard(shardID uint64) {
@@ -243,6 +246,9 @@ func (c *pausingCollector) RegisterShard(shardID uint64) {
 		})
 	}
 	c.lifecycleCollector.RegisterShard(shardID)
+	if shardID == c.shardID && c.leave != nil {
+		c.leave()
+	}
 }
 
 // countEngineLoads counts the times StartShard is about to load a shard into
@@ -400,6 +406,9 @@ func startUntilCollectorGoexit(t *testing.T, h *Host, gc *goexitCollector, close
 	if n := closes.Load(); n != 0 {
 		t.Fatalf("state machine closed %d times by the exited start, want 0: the shard is still in h.nodes", n)
 	}
+	if n := len(lifecycleIndices(gc.snapshot(), "UnregisterShard", gc.shardID)); n != 0 {
+		t.Fatalf("UnregisterShard(%d) calls = %d by the exited start, want 0: no StopShard or Close has claimed the shard", gc.shardID, n)
+	}
 }
 
 // TestStartShard_CollectorGoexit_StopShardCompletes checks that StartShard
@@ -456,6 +465,9 @@ func TestStartShard_CollectorGoexit_CloseCompletes(t *testing.T) {
 	}
 	if n := closes.Load(); n != 1 {
 		t.Fatalf("state machine closed %d times after Close, want 1", n)
+	}
+	if n := len(lifecycleIndices(gc.snapshot(), "UnregisterShard", gc.shardID)); n != 1 {
+		t.Fatalf("UnregisterShard(%d) calls = %d after Close, want 1", gc.shardID, n)
 	}
 }
 
@@ -579,6 +591,82 @@ func TestStartShard_CloseAfterMetricsRegistration_Unregisters(t *testing.T) {
 	}
 }
 
+// TestHostClose_DuringRegisterShard_UnregistersOnce checks that a Close on
+// another goroutine returns while the collector's RegisterShard is still
+// running, and that the start then unregisters the shard exactly once, also
+// when RegisterShard ends the start's goroutine instead of returning.
+func TestHostClose_DuringRegisterShard_UnregistersOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		leave func()
+	}{
+		{name: "RegisterShard returns"},
+		{name: "RegisterShard ends the goroutine", leave: runtime.Goexit},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const shardID = 88
+			pc := &pausingCollector{
+				shardID: shardID,
+				entered: make(chan struct{}),
+				release: make(chan struct{}),
+				leave:   tc.leave,
+			}
+			h := newMetricsLifecycleHost(t, pc)
+			var releaseOnce sync.Once
+			releaseRegister := func() { releaseOnce.Do(func() { close(pc.release) }) }
+			t.Cleanup(releaseRegister)
+
+			// startDone is closed without a value when the goroutine ends
+			// inside StartShard.
+			startDone := make(chan error, 1)
+			go func() {
+				defer close(startDone)
+				startDone <- h.StartShard(map[uint64]string{1: "127.0.0.1:5000"}, false, testCreateFunc, testShardConfig(shardID, 1))
+			}()
+			select {
+			case <-pc.entered:
+			case err := <-startDone:
+				t.Fatalf("StartShard returned %v before RegisterShard(%d) was called", err, shardID)
+			case <-time.After(10 * time.Second):
+				t.Fatalf("RegisterShard(%d) not called within 10s", shardID)
+			}
+
+			closeDone := make(chan error, 1)
+			go func() { closeDone <- h.Close() }()
+			select {
+			case err := <-closeDone:
+				if err != nil {
+					t.Fatalf("Close: %v", err)
+				}
+			case <-time.After(30 * time.Second):
+				t.Fatal("Close did not return within 30s while RegisterShard was running")
+			}
+			if calls := pc.snapshot(); len(calls) != 0 {
+				t.Fatalf("collector calls recorded before RegisterShard was released: %v", calls)
+			}
+
+			releaseRegister()
+			select {
+			case err, returned := <-startDone:
+				if returned != (tc.leave == nil) {
+					t.Fatalf("StartShard returned = %v (error %v), want %v", returned, err, tc.leave == nil)
+				}
+				if returned && !errors.Is(err, ErrClosed) {
+					t.Fatalf("StartShard = %v, want ErrClosed", err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("StartShard did not end within 10s after RegisterShard was released")
+			}
+			calls := pc.snapshot()
+			regs := lifecycleIndices(calls, "RegisterShard", shardID)
+			unregs := lifecycleIndices(calls, "UnregisterShard", shardID)
+			if len(regs) != 1 || len(unregs) != 1 || regs[0] > unregs[0] {
+				t.Fatalf("want RegisterShard(%d) once and then UnregisterShard once: %v", shardID, calls)
+			}
+		})
+	}
+}
+
 // TestStartShard_StoppedBeforeMetricsRegistration_NoCollectorCall checks that
 // a start whose shard is stopped before the metrics registration makes no
 // collector call for the shard, not even UnregisterShard, and never loads it
@@ -694,6 +782,146 @@ func TestHostMetricsShardLifecycle_RecordingCollector(t *testing.T) {
 	unregs := lifecycleIndices(calls, "UnregisterShard", 1)
 	if regs[1] < unregs[0] {
 		t.Fatalf("(d) second RegisterShard(1) at %d precedes UnregisterShard(1) at %d", regs[1], unregs[0])
+	}
+}
+
+// TestHostClose_UnregistersEachShardOnce: Host.Close unregisters every shard
+// it stops from the metrics collector exactly once, and a shard stopped
+// before Close, already unregistered by its own teardown, is not
+// unregistered again.
+func TestHostClose_UnregistersEachShardOnce(t *testing.T) {
+	rc := &lifecycleCollector{}
+	h, err := NewHost(testHostConfig(t), WithMemoryLogDB(), WithoutTransport(), WithoutEncryption(), WithMetrics(rc))
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	for _, id := range []uint64{1, 2, 3} {
+		startLifecycleShard(t, h, id)
+	}
+	if err := h.StopShard(3); err != nil {
+		t.Fatalf("StopShard(3): %v", err)
+	}
+	if err := h.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	calls := rc.snapshot()
+	for _, id := range []uint64{1, 2, 3} {
+		if n := len(lifecycleIndices(calls, "UnregisterShard", id)); n != 1 {
+			t.Errorf("UnregisterShard(%d) calls after Close = %d, want 1", id, n)
+		}
+	}
+}
+
+// abortUnregisterCollector records every lifecycle call and runs abort, which
+// does not return, in UnregisterShard for one shard.
+type abortUnregisterCollector struct {
+	lifecycleCollector
+	shardID uint64
+	abort   func()
+}
+
+func (c *abortUnregisterCollector) UnregisterShard(shardID uint64) {
+	c.lifecycleCollector.UnregisterShard(shardID)
+	if shardID == c.shardID {
+		c.abort()
+	}
+}
+
+// TestHostClose_AbortedUnregisterStillUnregistersOthers: a collector whose
+// UnregisterShard panics or calls runtime.Goexit for one shard during Close
+// ends only that call; the other shards are still unregistered and Close
+// returns. The host's collector wrapper contains a panic by itself; Goexit is
+// the case only unregisterStoppedShardMetrics contains.
+func TestHostClose_AbortedUnregisterStillUnregistersOthers(t *testing.T) {
+	for name, abort := range map[string]func(){
+		"panic":  func() { panic("collector UnregisterShard panics") },
+		"Goexit": runtime.Goexit,
+	} {
+		t.Run(name, func(t *testing.T) { checkAbortedUnregister(t, abort) })
+	}
+}
+
+// checkAbortedUnregister closes a host of three shards whose collector ends
+// shard 2's UnregisterShard with abort, and checks that Close returns and
+// each shard was unregistered once.
+func checkAbortedUnregister(t *testing.T, abort func()) {
+	t.Helper()
+	pc := &abortUnregisterCollector{shardID: 2, abort: abort}
+	h, err := NewHost(testHostConfig(t), WithMemoryLogDB(), WithoutTransport(), WithoutEncryption(), WithMetrics(pc))
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	for _, id := range []uint64{1, 2, 3} {
+		startLifecycleShard(t, h, id)
+	}
+	closed := make(chan error, 1)
+	go func() {
+		defer close(closed)
+		closed <- h.Close()
+	}()
+	select {
+	case err, returned := <-closed:
+		if !returned {
+			t.Fatal("the collector ended the goroutine that called Close")
+		}
+		if err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("Close did not return after a collector call was aborted in UnregisterShard")
+	}
+	calls := pc.snapshot()
+	for _, id := range []uint64{1, 2, 3} {
+		if n := len(lifecycleIndices(calls, "UnregisterShard", id)); n != 1 {
+			t.Errorf("UnregisterShard(%d) calls after Close = %d, want 1", id, n)
+		}
+	}
+}
+
+// droppedCountCollector counts IncProposalDropped per shard.
+type droppedCountCollector struct {
+	NoOpMetricsCollector
+	dropped atomic.Int64
+}
+
+func (c *droppedCountCollector) IncProposalDropped(uint64) { c.dropped.Add(1) }
+
+// TestConfigChange_FullQueueCountsDroppedProposal: a config change a full
+// proposal queue refuses returns ErrSystemBusy and is counted once as a
+// dropped proposal.
+func TestConfigChange_FullQueueCountsDroppedProposal(t *testing.T) {
+	dc := &droppedCountCollector{}
+	h := newMetricsLifecycleHost(t, dc)
+	startLifecycleShard(t, h, 1)
+	engNode := h.engine.GetNode(1)
+	if engNode == nil {
+		t.Fatal("engine node should not be nil")
+	}
+	// Park the step worker off this shard so the queue stays full.
+	engNode.SetRecovering(true)
+	defer engNode.SetRecovering(false)
+	filled := 0
+	for i := 0; i < 1<<20; i++ {
+		if !engNode.DeliverProposal([]proto.Entry{{Cmd: []byte("fill")}}) {
+			break
+		}
+		filled++
+	}
+	if filled == 0 {
+		t.Fatal("proposal queue accepted nothing; cannot exercise the full-queue path")
+	}
+	before := dc.dropped.Load()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	rs, err := h.RequestAddObserver(ctx, 1, 2, "127.0.0.1:5001", 0)
+	if !errors.Is(err, ErrSystemBusy) {
+		if rs != nil {
+			rs.Release()
+		}
+		t.Fatalf("RequestAddObserver on a full queue: err = %v, want ErrSystemBusy", err)
+	}
+	if got := dc.dropped.Load() - before; got != 1 {
+		t.Errorf("IncProposalDropped calls for the refused config change = %d, want 1", got)
 	}
 }
 

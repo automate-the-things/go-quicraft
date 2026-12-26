@@ -997,8 +997,10 @@ func (r *roleSubstitute) toWitness() bool {
 // the read paths against a node state whose Peer is in a mismatched role
 // (case a: the read is refused and the lookup never runs) or is moved into
 // one by the lookup itself (case b: the answer is dropped). SyncRead and
-// SyncReadBuf see the substitute only after their read index, through
-// syncReadLookupHook; StaleReadBuf and FollowerRead see it from the start.
+// SyncReadBuf register their read index on the substitute, and in case a its
+// Peer changes role only once that index is applied, in syncReadLookupHook, so
+// that the check before the lookup is the one that refuses them. StaleReadBuf
+// and FollowerRead find the Peer in the mismatched role from the start.
 func TestLocalReads_RoleMismatchOfSubstituteRefused(t *testing.T) {
 	h := newTestHost(t)
 	scfg := testShardConfig(1, 1)
@@ -1066,16 +1068,14 @@ func TestLocalReads_RoleMismatchOfSubstituteRefused(t *testing.T) {
 				var latched atomic.Bool
 				if moved {
 					sub.sm.onLookup = func() { latched.Store(sub.toWitness()) }
-				} else if !sub.toWitness() {
-					t.Fatal("fixture: the substitute Peer did not latch the witness membership")
-				}
-				install := func() { h.nodes.Store(uint64(1), sub.ns) }
-				if rd.viaHook {
-					syncReadLookupHook.Store(&install)
+				} else if rd.viaHook {
+					toWitness := func() { latched.Store(sub.toWitness()) }
+					syncReadLookupHook.Store(&toWitness)
 					defer syncReadLookupHook.Store(nil)
 				} else {
-					install()
+					latched.Store(sub.toWitness())
 				}
+				h.nodes.Store(uint64(1), sub.ns)
 				defer restore()
 
 				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -1088,14 +1088,13 @@ func TestLocalReads_RoleMismatchOfSubstituteRefused(t *testing.T) {
 					t.Fatalf("%s returned %v with the refusal, want nil", name, v)
 				}
 				lookups := sub.sm.lookups.Load()
-				if moved {
-					if lookups == 0 {
-						t.Fatalf("%s never ran the lookup that moves the role", name)
-					}
-					if !latched.Load() {
-						t.Fatal("fixture: the lookup did not latch the witness membership")
-					}
-				} else if lookups != 0 {
+				if moved && lookups == 0 {
+					t.Fatalf("%s never ran the lookup that moves the role", name)
+				}
+				if !latched.Load() {
+					t.Fatal("fixture: the substitute Peer did not latch the witness membership")
+				}
+				if !moved && lookups != 0 {
 					t.Fatalf("%s ran %d lookups on a replica in a mismatched role, want 0", name, lookups)
 				}
 			})

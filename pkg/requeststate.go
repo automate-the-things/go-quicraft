@@ -271,7 +271,10 @@ func (rs *RequestState) Result() (RequestResult, error) {
 
 	timeout := time.Until(deadline)
 	if timeout <= 0 {
-		// Already expired.
+		// Already expired. A result that already waits still wins.
+		if result, ok := rs.pollResult(); ok {
+			return result, result.Err
+		}
 		return RequestResult{}, rs.lostWait(ErrTimeout)
 	}
 
@@ -282,7 +285,26 @@ func (rs *RequestState) Result() (RequestResult, error) {
 	case result := <-rs.completedC:
 		return result, result.Err
 	case <-timer.C:
+		// select picks at random among ready cases: a result delivered in
+		// the same instant the timer fired must not be reported a timeout.
+		if result, ok := rs.pollResult(); ok {
+			return result, result.Err
+		}
 		return RequestResult{}, rs.lostWait(ErrTimeout)
+	}
+}
+
+// pollResult receives the result without waiting. It reports false when no
+// result waits on the completion channel. Every wait that is about to report
+// a timeout or a cancelled context calls it first, so a result delivered
+// before the wait gave up is never lost to the random choice select makes
+// among ready cases.
+func (rs *RequestState) pollResult() (RequestResult, bool) {
+	select {
+	case result := <-rs.completedC:
+		return result, true
+	default:
+		return RequestResult{}, false
 	}
 }
 
@@ -310,6 +332,11 @@ func awaitResult(ctx context.Context, rs *RequestState) (RequestResult, error) {
 		result.Err = withDeadlineCause(ctx, result.Err)
 		return result, result.Err
 	case <-ctx.Done():
+		// A result that already waits beats the ended context.
+		if result, ok := rs.pollResult(); ok {
+			result.Err = withDeadlineCause(ctx, result.Err)
+			return result, result.Err
+		}
 		// mapContextError keeps ctx.Err() under the ErrTimeout/ErrCanceled
 		// sentinel, so the error matches both inside a MaybeAppliedError.
 		return RequestResult{}, rs.lostWait(mapContextError(ctx.Err()))

@@ -1970,9 +1970,14 @@ type nodeState struct {
 	// The apply path reads it first, so that with no proposal in flight it
 	// never waits for a RegisterShard that holds lifecycleMu.
 	speculativeCount atomic.Int64
-	requestPool      *sync.Pool
-	stopped          atomic.Bool
-	rsm              *rsm.StateMachine // for local reads (Lookup)
+	// metricsRegistering is set while registerShardMetrics runs, from before
+	// it reads stopped. Host.Close, which sets stopped first, reads it to
+	// leave the shard to its start instead of waiting for lifecycleMu: the
+	// collector's RegisterShard may itself have called Close.
+	metricsRegistering atomic.Bool
+	requestPool        *sync.Pool
+	stopped            atomic.Bool
+	rsm                *rsm.StateMachine // for local reads (Lookup)
 
 	// peer is the shard's raft peer, set before the nodeState is published
 	// and never changed. The role checks read it (see Host.roleMismatch):
@@ -2843,8 +2848,8 @@ func (c *hostEngineCallback) confirmReadyReads(ns *nodeState, readyToRead []prot
 }
 
 // OnReadIndexBatched registers alias keys that should complete when the
-// batchKey's ReadIndex is confirmed. This is called by the step worker
-// BEFORE submitting the ReadIndex to raft, ensuring aliases are in place
+// batchKey's ReadIndex is confirmed. This is called by the step worker,
+// on both of its read paths, BEFORE submitting the ReadIndex to raft, ensuring aliases are in place
 // before the raft layer can produce a readState. The batchKey is the
 // first key in the batch (used as the raft ReadIndex hint), and
 // aliasKeys are the remaining keys that piggyback on the same heartbeat
@@ -2868,22 +2873,17 @@ func (c *hostEngineCallback) OnReadIndexBatched(shardID uint64, batchKey uint64,
 	ns.pendingReadsMu.Lock()
 	batchPR, ok := ns.pendingReads[batchKey]
 	if !ok {
-		// The batch key was already removed (expired by the sweep or failed
-		// by a close/leadership sweep) before the aliases could attach.
-		// Alias reads are reachable ONLY through the batch entry — the raft
-		// confirmation arrives keyed by batchKey — so without it they could
-		// never complete. Fail them now instead of leaving deadline-less
-		// callers blocked forever.
-		for _, aliasKey := range aliasKeys {
-			aliasPR, aliasOK := ns.pendingReads[aliasKey]
-			if !aliasOK {
-				continue
-			}
-			aliasPR.rs.complete(RequestResult{Err: ErrTimeout})
-			delete(ns.pendingReads, aliasKey)
-			aliasPR.rs.releaseRef()
-			c.h.completePendingOp()
-		}
+		// The batch key's read left the map before its aliases were
+		// attached: a sweep expired it, or a leader change or Close failed it
+		// while it was still queued. Both callers (stepWorker's processReady
+		// and commitPending paths) submit batchKey to raft after this call,
+		// so its confirmation, or OnReadIndexFailed for a refused
+		// submission, still comes keyed by batchKey; the alias reads are
+		// reachable only through an entry under that key, so the first one
+		// that still waits takes it (see promoteAlias). A batch key is
+		// submitted once, after this call, so its confirmation cannot have
+		// been delivered already.
+		promoteAlias(ns, batchKey, aliasKeys, time.Now())
 		ns.pendingReadsMu.Unlock()
 		return
 	}
@@ -5061,6 +5061,31 @@ func (h *Host) detachLogMemorySource() {
 	}
 }
 
+// unregisterStoppedShardMetrics unregisters each node in stopped, which Close
+// claimed, from the metrics collector (unregisterShardMetrics). The collector
+// is embedder code running inside Close's stopOnce, so the calls run isolated,
+// as in detachLogMemorySource: one that panics or calls runtime.Goexit ends
+// only itself, and the shards after it are still unregistered.
+//
+// A node whose start is in registerShardMetrics is left to that start, which
+// finds the node stopped, there or in StartShard's check after the engine load,
+// and calls unregisterMetricsAfterClose; registerShardMetrics calls it when the
+// collector ends the start's goroutine. Close must not wait for the start: the
+// collector's RegisterShard, which runs under ns.lifecycleMu, may be what
+// called Close.
+func (h *Host) unregisterStoppedShardMetrics(stopped []*nodeState) {
+	if h.metrics == nil {
+		return
+	}
+	supervise.RunEach(len(stopped), func(i int) {
+		ns := stopped[i]
+		if ns.metricsRegistering.Load() {
+			return
+		}
+		h.unregisterShardMetrics(ns, ns.shardID)
+	})
+}
+
 // copyIdentityMap returns a deep copy of a replicaID -> node identity map,
 // dropping empty values so a map with a blank entry is indistinguishable from
 // one that never named that replica. Returns nil for an empty input, which is
@@ -6545,8 +6570,9 @@ func (h *Host) StartShard(members map[uint64]string, join bool, create sm.Create
 	// registered here. On the stopped path the claimant owns the shard: the
 	// check above saw stopped false, so its UnloadNode runs after LoadNode
 	// and the engine load needs no undo. The metrics registered above are
-	// unregistered by StopShard's teardown, but not by Close, so this start
-	// does it when the host closed.
+	// unregistered by StopShard's teardown or by Close; this start does it
+	// too when the host closed, for a Close that found it still registering.
+	// The second call does nothing.
 	if !h.registerStartedShard(ns, cfg.ShardID, effectiveNodes) {
 		h.unregisterMetricsAfterClose(ns, cfg.ShardID)
 		h.logStartAborted(cfg.ShardID, cfg.ReplicaID)
@@ -6630,9 +6656,25 @@ func (h *Host) logStartAborted(shardID, replicaID uint64) {
 // teardownShard's barrier forever. The lock is not ns.nodesMu, because
 // RegisterShard may call ShardInfo, which takes that one.
 func (h *Host) registerShardMetrics(ns *nodeState, shardID uint64) bool {
+	returned := false
+	// Runs last, with the lock released and metricsRegistering cleared. When
+	// RegisterShard ends this goroutine, StartShard does not get to undo the
+	// registration for a Close that left it to this start; a Close that has
+	// not looked yet finds metricsRegistering clear and does it itself.
+	defer func() {
+		if !returned {
+			h.unregisterMetricsAfterClose(ns, shardID)
+		}
+	}()
 	ns.lifecycleMu.Lock()
 	defer ns.lifecycleMu.Unlock()
+	// Set before stopped is read: Close sets stopped before it reads this, so
+	// either the check below sees the claim, or Close sees the registration
+	// and leaves the shard to this start.
+	ns.metricsRegistering.Store(true)
+	defer ns.metricsRegistering.Store(false)
 	if ns.stopped.Load() {
+		returned = true
 		return false
 	}
 	if h.metrics != nil {
@@ -6641,6 +6683,7 @@ func (h *Host) registerShardMetrics(ns *nodeState, shardID uint64) bool {
 		ns.metricsRegistered = true
 		h.metrics.RegisterShard(shardID)
 	}
+	returned = true
 	// Read again: a StopShard or Close can claim the shard while the
 	// collector runs, and the engine must not load a shard it claimed.
 	return !ns.stopped.Load()
@@ -6662,9 +6705,16 @@ func (h *Host) unregisterShardMetrics(ns *nodeState, shardID uint64) {
 }
 
 // unregisterMetricsAfterClose unregisters the metrics of a start that found
-// its shard claimed by Host.Close, whose sweep does not unregister. A shard
+// its shard claimed by Host.Close, which does not unregister a shard it finds
+// in registerShardMetrics. After a Close that did, it does nothing. A shard
 // claimed by StopShard is left to teardownShard, which unregisters after it
 // has unloaded the node.
+//
+// While the host is open it does nothing, also for a start that a collector's
+// Goexit ended with no claim on the shard: the shard stays in h.nodes and
+// registered, and the StopShard or Close that claims it later unregisters it.
+// A Close that sets closed after the check here finds metricsRegistering
+// clear, so it unregisters the shard itself.
 func (h *Host) unregisterMetricsAfterClose(ns *nodeState, shardID uint64) {
 	if h.closed.Load() {
 		h.unregisterShardMetrics(ns, shardID)
@@ -7181,8 +7231,9 @@ func (h *Host) SyncPropose(ctx context.Context, shardID uint64, cmd []byte) (sm.
 	return sm.Result{Value: result.Value, Data: result.Data}, nil
 }
 
-// syncReadLookupHook, when set, runs after SyncRead or SyncReadBuf has its
-// read index applied and before it takes the state machine's read guard.
+// syncReadLookupHook, when set, runs after SyncRead, SyncReadBuf or
+// SyncGetShardMembership has its read index applied and before it reads the
+// state machine or the membership.
 // Tests set it to hold an Update across the lookup stage; it is nil in
 // production, costing one atomic load per read.
 var syncReadLookupHook atomic.Pointer[func()]
@@ -7235,49 +7286,29 @@ func runStartClaimHook() {
 // has expired. Use StaleRead to read a replica's applied state without a
 // quorum.
 func (h *Host) SyncRead(ctx context.Context, shardID uint64, query interface{}) (interface{}, error) {
-	// Step 1: Get a confirmed read index via ReadIndex.
-	rs, err := h.ReadIndex(ctx, shardID)
+	// Step 1: Get a confirmed read index via ReadIndex. ns is the node the
+	// read is registered on; the lookup below queries that node and no
+	// other (see readIndexNode).
+	rs, ns, _, err := h.readIndexNode(ctx, shardID)
 	if err != nil {
 		return nil, err
 	}
 	defer rs.Release()
 
 	// Step 2: Wait for the SM to catch up to the read index.
-	// Try a non-blocking receive first to catch immediately available
-	// results (common for single-node ReadIndex via ReadOnly bypass).
-	resultC := rs.ResultC()
-	select {
-	case result := <-resultC:
-		if result.Err != nil {
-			return nil, withDeadlineCause(ctx, result.Err)
-		}
-		goto lookup
-	default:
+	if err := awaitRead(ctx, rs); err != nil {
+		return nil, err
 	}
-	// Result not immediately available. Block on the channel.
-	select {
-	case result := <-resultC:
-		if result.Err != nil {
-			return nil, withDeadlineCause(ctx, result.Err)
-		}
-	case <-ctx.Done():
-		return nil, mapContextError(ctx.Err())
-	}
-lookup:
 
-	// Re-check context after the goto label. The non-blocking receive
-	// path above jumps here without passing through the ctx.Done()
-	// select case, so the context may have been canceled in between.
+	// Re-check context: a result that was already waiting wins over an
+	// ended context in awaitRead, but the lookup itself must not run for a
+	// caller that has given up.
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return nil, mapContextError(ctxErr)
 	}
 	runSyncReadLookupHook()
 
 	// Step 3: Execute the query on the caught-up state machine.
-	ns, err := h.getNode(shardID)
-	if err != nil {
-		return nil, err
-	}
 	// Bail if the shard is stopping/stopped: its state machine may be closing
 	// (Host.Close sets stopped before closing the SM). This avoids issuing a
 	// Lookup against a state machine that is being torn down.
@@ -7304,6 +7335,20 @@ lookup:
 	return result, nil
 }
 
+// awaitRead waits for the read index rs to be confirmed and applied, or for
+// ctx to end. A result already delivered when ctx ends wins over it.
+func awaitRead(ctx context.Context, rs *RequestState) error {
+	select {
+	case result := <-rs.ResultC():
+		return withDeadlineCause(ctx, result.Err)
+	case <-ctx.Done():
+		if result, ok := rs.pollResult(); ok {
+			return withDeadlineCause(ctx, result.Err)
+		}
+		return mapContextError(ctx.Err())
+	}
+}
+
 // SyncReadBuf is the pooled-buffer variant of SyncRead for []byte key queries.
 // It performs a linearizable read and returns the result in a buffer acquired
 // from an internal pool. The caller MUST call release() when done with result,
@@ -7322,39 +7367,22 @@ lookup:
 //	defer release()
 //	// use result before returning
 func (h *Host) SyncReadBuf(ctx context.Context, shardID uint64, key []byte) (result []byte, release func(), err error) {
-	rs, readErr := h.ReadIndex(ctx, shardID)
+	rs, ns, _, readErr := h.readIndexNode(ctx, shardID)
 	if readErr != nil {
 		return nil, nopHostRelease, readErr
 	}
 	defer rs.Release()
 
-	resultC := rs.ResultC()
-	select {
-	case r := <-resultC:
-		if r.Err != nil {
-			return nil, nopHostRelease, withDeadlineCause(ctx, r.Err)
-		}
-		goto lookup
-	default:
+	if waitErr := awaitRead(ctx, rs); waitErr != nil {
+		return nil, nopHostRelease, waitErr
 	}
-	select {
-	case r := <-resultC:
-		if r.Err != nil {
-			return nil, nopHostRelease, withDeadlineCause(ctx, r.Err)
-		}
-	case <-ctx.Done():
-		return nil, nopHostRelease, mapContextError(ctx.Err())
-	}
-lookup:
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return nil, nopHostRelease, mapContextError(ctxErr)
 	}
 	runSyncReadLookupHook()
-	ns, nsErr := h.getNode(shardID)
-	if nsErr != nil {
-		return nil, nopHostRelease, nsErr
-	}
-	// Shard is stopping/stopped: its state machine may be closing.
+	// The lookup queries the node the read index was confirmed on (see
+	// readIndexNode). Shard is stopping/stopped: its state machine may be
+	// closing.
 	if ns.stopped.Load() {
 		return nil, nopHostRelease, ErrClosed
 	}
@@ -7980,44 +8008,55 @@ func (h *Host) registerPendingProposal(ns *nodeState, engNode *engine.Node, key 
 // A forwarded ReadIndex or its response that is lost in transit is not
 // answered by anything; that wait is bounded only by ctx.
 func (h *Host) ReadIndex(ctx context.Context, shardID uint64) (*RequestState, error) {
+	rs, _, _, err := h.readIndexNode(ctx, shardID)
+	return rs, err
+}
+
+// readIndexNode is ReadIndex that also returns the node state and engine
+// node the read was registered on. SyncRead, SyncReadBuf and
+// SyncGetShardMembership answer from that same node: a lookup that took the
+// shard a second time after the read index was confirmed could reach a
+// replica restarted in between, whose state machine has not yet applied the
+// confirmed index, and answer from older state.
+func (h *Host) readIndexNode(ctx context.Context, shardID uint64) (*RequestState, *nodeState, *engine.Node, error) {
 	// See Propose: an already-done context must not submit work, or the
 	// outcome is a coin flip between the result and the cancellation.
 	if err := ctx.Err(); err != nil {
-		return nil, mapContextError(err)
+		return nil, nil, nil, mapContextError(err)
 	}
 	if h.closed.Load() {
-		return nil, ErrClosed
+		return nil, nil, nil, ErrClosed
 	}
 	if h.draining.Load() {
-		return nil, ErrDraining
+		return nil, nil, nil, ErrDraining
 	}
 
 	ns, err := h.getNode(shardID)
 	if err != nil {
-		return nil, err
+		return nil, nil, nil, err
 	}
 
 	// Witnesses vote but don't store log data; they cannot serve reads.
 	if ns.cfg.IsWitness {
-		return nil, ErrInvalidOperation
+		return nil, nil, nil, ErrInvalidOperation
 	}
 
 	// Refused while paused (see Host.PauseShard).
 	if ns.paused.Load() {
-		return nil, ErrShardPaused
+		return nil, nil, nil, ErrShardPaused
 	}
 	// A sealed replica serves no linearizable read: the barrier that sealed
 	// is the one its log is written under, so it can neither persist nor
 	// prove the state the read would be answered from (see
 	// nodeState.barrierSealed). SyncRead and SyncReadBuf come through here.
 	if ns.barrierSealed() {
-		return nil, ErrBarrierSealed
+		return nil, nil, nil, ErrBarrierSealed
 	}
 
 	// Verify the engine node and Peer exist.
 	engNode := h.engine.GetNode(shardID)
 	if engNode == nil || engNode.Peer() == nil {
-		return nil, ErrShardNotReady
+		return nil, nil, nil, ErrShardNotReady
 	}
 
 	// Refuse a read against a halted shard, exactly as the propose path does.
@@ -8035,7 +8074,7 @@ func (h *Host) ReadIndex(ctx context.Context, shardID uint64) (*RequestState, er
 	// ErrShardFailed is a refusal, not a retry hint: it is deliberately not in
 	// temporaryErrors, because the shard stays failed until reloaded.
 	if engNode.IsFailed() {
-		return nil, ErrShardFailed
+		return nil, nil, nil, ErrShardFailed
 	}
 
 	// Generate a unique key for correlating this read request through
@@ -8052,7 +8091,7 @@ func (h *Host) ReadIndex(ctx context.Context, shardID uint64) (*RequestState, er
 	// registered.
 	if err := h.admitPendingOp(); err != nil {
 		rs.Release()
-		return nil, err
+		return nil, nil, nil, err
 	}
 
 	// Register the pending read BEFORE delivering the message to avoid
@@ -8097,9 +8136,9 @@ func (h *Host) ReadIndex(ctx context.Context, shardID uint64) (*RequestState, er
 		// won; a drain that beat us drops only its own.
 		rs.Release()
 		if engNode.IsFailed() {
-			return nil, ErrShardFailed
+			return nil, nil, nil, ErrShardFailed
 		}
-		return nil, ErrClosed
+		return nil, nil, nil, ErrClosed
 	}
 
 	// Deliver the ReadIndex key to the MPSC ReadIndex queue. The step
@@ -8134,13 +8173,13 @@ func (h *Host) ReadIndex(ctx context.Context, shardID uint64) (*RequestState, er
 				ReplicaID: ns.replicaID,
 			})
 		}
-		return nil, ErrSystemBusy
+		return nil, nil, nil, ErrSystemBusy
 	}
 
 	// Wake the step worker so it processes the ReadIndex queue.
 	h.engine.NotifyWork(shardID)
 
-	return rs, nil
+	return rs, ns, engNode, nil
 }
 
 // QueryLocalNode reads this replica's state machine via SM.Lookup, bypassing
@@ -8759,8 +8798,9 @@ func (h *Host) NoOPSession(shardID uint64) *Session {
 //
 // The context must carry a deadline or timeout to bound the read.
 func (h *Host) SyncGetShardMembership(ctx context.Context, shardID uint64) (*Membership, error) {
-	// Step 1: Linearizable fence via ReadIndex.
-	rs, err := h.ReadIndex(ctx, shardID)
+	// Step 1: Linearizable fence via ReadIndex. The membership is read from
+	// the node the read index was confirmed on (see readIndexNode).
+	rs, ns, engNode, err := h.readIndexNode(ctx, shardID)
 	if err != nil {
 		return nil, err
 	}
@@ -8768,19 +8808,20 @@ func (h *Host) SyncGetShardMembership(ctx context.Context, shardID uint64) (*Mem
 
 	// Step 2: Wait for the SM to catch up to the confirmed read index,
 	// respecting context cancellation and deadlines.
-	select {
-	case result := <-rs.ResultC():
-		if result.Err != nil {
-			return nil, withDeadlineCause(ctx, result.Err)
-		}
-	case <-ctx.Done():
-		return nil, mapContextError(ctx.Err())
+	if err := awaitRead(ctx, rs); err != nil {
+		return nil, err
 	}
 
-	// Step 3: Read membership from the Raft peer. GetMembership returns a
-	// deep copy (all maps are copied), so this is safe outside the step
-	// worker goroutine.
-	return h.getMembershipFromPeer(shardID)
+	runSyncReadLookupHook()
+
+	// Step 3: Read membership from that node's Raft peer. GetMembership
+	// returns a deep copy (all maps are copied), so this is safe outside the
+	// step worker goroutine. A node stopped since gives the error a stopped
+	// shard gives, never a later incarnation's membership.
+	if ns.stopped.Load() {
+		return nil, ErrClosed
+	}
+	return nodeMembership(engNode)
 }
 
 // ShardMembership returns the current membership of a shard from local
@@ -8799,11 +8840,17 @@ func (h *Host) ShardMembership(shardID uint64) (*Membership, error) {
 // GetMembership method returns deep copies of all maps, so this is safe to
 // call from any goroutine.
 func (h *Host) getMembershipFromPeer(shardID uint64) (*Membership, error) {
-	engNode := h.engine.GetNode(shardID)
+	return nodeMembership(h.engine.GetNode(shardID))
+}
+
+// nodeMembership reads the committed membership from engNode's Raft peer. A
+// missing node or peer, ErrShardNotReady, is the only refusal here: whether
+// the shard is closed, sealed, paused or failed, or its replica a witness, is
+// checked by the callers that promise it (see readIndexNode).
+func nodeMembership(engNode *engine.Node) (*Membership, error) {
 	if engNode == nil || engNode.Peer() == nil {
 		return nil, ErrShardNotReady
 	}
-
 	pm := engNode.Peer().GetMembership()
 	return protoMembershipToPublic(&pm), nil
 }
@@ -12247,6 +12294,14 @@ func (h *Host) Close() error {
 			h.closingShards.CompareAndDelete(ns.shardID, ns)
 		}
 
+		// Unregister the shards this Close stopped from the metrics
+		// collector, now that engine and transport have stopped and nothing
+		// records for them any more. A shard still in its metrics
+		// registration is left to its start. A shard stopped before was unregistered
+		// by its own teardown and is not in stoppedNodes, so no shard is
+		// unregistered twice.
+		h.unregisterStoppedShardMetrics(stoppedNodes)
+
 		// Join every admitted RemoveData, StopShard, StopReplica and
 		// ImportSnapshot before the LogDB they write is closed and
 		// NodeHostDir, where they delete or write snapshots, is released.
@@ -13042,15 +13097,14 @@ func (h *Host) sweepPendingProposals(ns *nodeState, now time.Time) {
 
 // sweepPendingReads expires read requests whose deadline has passed.
 //
-// When an expired entry is a batch key with coalesced aliases, its
-// UNCONFIRMED aliases are expired with it: an unconfirmed alias is
-// reachable ONLY through the batch key's pendingRead (OnReadyToRead
-// looks up the batch key and walks pr.aliases), so once the batch entry
-// is removed a deadline-less alias could never complete and its
-// RequestState would never return to the pool. Confirmed aliases are
-// left in place — confirmation (which happens for the batch key and all
-// aliases atomically under pendingReadsMu) makes each alias
-// independently completable by the OnApplied read scan.
+// An expired read's caller gets ErrTimeout, and its entry and pending
+// operation are released. When the read is the key of a batch that is not
+// confirmed yet, an alias that still waits takes its place under the key
+// (promoteAlias), because the batch's confirmation or failure arrives under
+// it. The batch then holds one entry per read that still waits and none for
+// the expired one. An alias whose own deadline has passed is expired by its
+// own entry. Confirmed aliases need no batch key: each carries its readIndex
+// and OnApplied completes it.
 func (h *Host) sweepPendingReads(ns *nodeState, now time.Time) {
 	ns.pendingReadsMu.Lock()
 	for key, pr := range ns.pendingReads {
@@ -13062,18 +13116,36 @@ func (h *Host) sweepPendingReads(ns *nodeState, now time.Time) {
 		delete(ns.pendingReads, key)
 		pr.rs.releaseRef()
 		h.completePendingOp()
-		for _, aliasKey := range pr.aliases {
-			aliasPR, ok := ns.pendingReads[aliasKey]
-			if !ok || aliasPR.confirmed {
-				continue
-			}
-			aliasPR.rs.complete(RequestResult{Err: ErrTimeout})
-			delete(ns.pendingReads, aliasKey)
-			aliasPR.rs.releaseRef()
-			h.completePendingOp()
+		if !pr.confirmed {
+			// The range may still produce the entry added here; its
+			// deadline has not passed, so it is then skipped.
+			promoteAlias(ns, key, pr.aliases, now)
 		}
 	}
 	ns.pendingReadsMu.Unlock()
+}
+
+// promoteAlias moves the first read of aliases that still waits (pending,
+// unconfirmed, with no deadline or one after now) under batchKey, which has
+// no entry, and attaches the aliases after it. The confirmation or failure of
+// the batch, which arrives keyed by batchKey, then reaches all of them. An
+// alias it passes over has ended or is about to be ended by the sweep. When
+// no alias waits nothing is added. ns.pendingReadsMu must be held.
+func promoteAlias(ns *nodeState, batchKey uint64, aliases []uint64, now time.Time) {
+	for n, aliasKey := range aliases {
+		pr, ok := ns.pendingReads[aliasKey]
+		if !ok || pr.confirmed {
+			continue
+		}
+		if d := pr.rs.Deadline(); !d.IsZero() && !now.Before(d) {
+			continue
+		}
+		delete(ns.pendingReads, aliasKey)
+		ns.pendingReads[batchKey] = pr
+		// Copied: OnReadIndexBatched passes the step worker's reused buffer.
+		pr.aliases = append(pr.aliases, aliases[n+1:]...)
+		return
+	}
 }
 
 // sweepPendingSnapshots expires snapshot requests whose deadline has passed.
@@ -13783,6 +13855,13 @@ func (h *Host) SyncRequestSnapshot(ctx context.Context, shardID uint64, opt Snap
 		}
 		return result.Value, nil
 	case <-ctx.Done():
+		// A result that already waits beats the ended context.
+		if result, ok := rs.pollResult(); ok {
+			if result.Err != nil {
+				return 0, withDeadlineCause(ctx, result.Err)
+			}
+			return result.Value, nil
+		}
 		return 0, mapContextError(ctx.Err())
 	}
 }
@@ -14468,6 +14547,12 @@ func (h *Host) requestConfigChange(ctx context.Context, shardID uint64, cc proto
 		pp.onFailure()
 		if refusal := closedQueueRefusal(engNode); refusal != nil {
 			return nil, refusal
+		}
+		// A full proposal queue refused the change: counted as a dropped
+		// proposal, the condition IncProposalDropped counts. The error stays
+		// the one the config-change methods document.
+		if h.metrics != nil {
+			h.metrics.IncProposalDropped(shardID)
 		}
 		return nil, ErrSystemBusy
 	}
