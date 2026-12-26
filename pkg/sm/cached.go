@@ -289,13 +289,17 @@ func (c *CachedDiskStateMachine) SaveSnapshot(ctx context.Context, snapshotCtx i
 	return c.inner.SaveSnapshot(ctx, snapshotCtx, w, stopper)
 }
 
-// RecoverFromSnapshot restores the inner SM state and clears the cache.
+// RecoverFromSnapshot clears the cache and restores the inner SM state.
+//
+// The cache MUST be cleared before the inner recovery: lookups run beside it,
+// and a key still cached would return its replaced value while a key that is
+// not cached already returns the new one. Nothing fills the cache again before
+// the recovery returns, because only Update does and it never runs beside a
+// recovery. After a failed recovery the cache stays empty, and lookups fall
+// through to the inner SM, which is the source of truth.
 func (c *CachedDiskStateMachine) RecoverFromSnapshot(ctx context.Context, r io.Reader, stopper <-chan struct{}) error {
-	if err := c.inner.RecoverFromSnapshot(ctx, r, stopper); err != nil {
-		return err
-	}
 	c.cache.Clear()
-	return nil
+	return c.inner.RecoverFromSnapshot(ctx, r, stopper)
 }
 
 // Close releases resources of both the cache and the inner SM.
