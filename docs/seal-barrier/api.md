@@ -310,9 +310,11 @@ Implementer obligations:
 - **`BarrierEncryptor` returning `(nil, nil)` is correct and intended.** It
   means "I seal only the root key; the barrier derives epoch DEKs and does all
   bulk encryption itself." `SoftwareStrategy` returns it. `NoneStrategy` does
-  not: it returns a non-nil identity encryptor, and a strategy with the ID
+  not: it returns a non-nil pass-through encryptor, which adds an 8-byte zero
+  epoch prefix and encrypts nothing, and a strategy with the ID
   `StrategyNone` that returns nil is refused by `Unseal` with
-  `ErrNoBarrierEncryptor`. A non-nil return delegates the entire data path; see [`architecture.md`](architecture.md).
+  `ErrNoBarrierEncryptor`. A non-nil return delegates the entire data path;
+  see [`architecture.md`](architecture.md).
 - `Available()` is a startup diagnostic, not an auto-selection mechanism. There
   is no default strategy and no preference order anywhere in `pkg/seal`;
   selection is always explicit at barrier or tenant setup.

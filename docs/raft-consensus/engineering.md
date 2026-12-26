@@ -1227,8 +1227,9 @@ only**. When a snapshot is being restored:
    `recovering`, in which the log's processed marker already sits at the
    snapshot index while the state machine does not, and extracting there would
    hand the apply worker a gapped batch (`ErrApplyGap`). Client work (proposals and
-   ReadIndex) stays queued, which lets the queues apply their own backpressure
-   (`ErrSystemBusy`).
+   ReadIndex) stays queued, which lets the queues apply their own backpressure:
+   a full proposal queue refuses a proposal with `ErrDropped`, and a full read
+   queue refuses a ReadIndex with `ErrSystemBusy`.
 3. The apply worker parks before touching the state machine, and the commit
    worker skips piggyback extraction (handing the apply worker a batch would
    park it holding `commitPending`).

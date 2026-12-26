@@ -238,8 +238,9 @@ deployments you are in:
 
 `(nil, nil)` is correct and intended, not an unimplemented stub.
 `SoftwareStrategy` returns it. `NoneStrategy` does not: it returns a non-nil
-identity encryptor, and a strategy with the ID `StrategyNone` that returns nil
-is refused by `Unseal` with `ErrNoBarrierEncryptor`.
+pass-through encryptor, which adds an 8-byte zero epoch prefix and encrypts
+nothing, and a strategy with the ID `StrategyNone` that returns nil is refused
+by `Unseal` with `ErrNoBarrierEncryptor`.
 
 Delegation is total. A non-nil encryptor bypasses epoch DEK derivation, the
 `[epoch][algID]` header, the nonce-reuse tracker, the SP 800-38D invocation

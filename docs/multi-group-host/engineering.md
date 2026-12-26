@@ -1026,6 +1026,7 @@ Client
   v
 Step worker (tick or work notification)
   | drain queues -> peer.Handle(...)
+  | commitC full: send free-order messages only, skip this shard this pass
   | peer.GetUpdate() -> Update:
   |   EntriesToSave, CommittedEntries, Messages, State, ReadyToRead
   | send free-order messages (pipelined with persist); InstallSnapshot goes
@@ -1049,6 +1050,25 @@ Apply dispatcher -> per-shard goroutine (ordered per shard)
   |   SnapshotLogBytes is reached (the step tick also checks SnapshotLogBytes)
   | commitPending.Store(false); notify step worker
 ```
+
+Who may call a shard's `Peer` follows `commitPending`. While no commit is
+pending (the flag is clear), the step worker owns the `Peer` alone and calls it
+without a lock, except for `Tick`, which always takes `raftMu`. While a commit
+is pending, the step and commit workers share it, and every call that can
+overlap holds the per-shard `raftMu`; the step worker extracts no further
+`Update` until the commit or apply worker that finishes the cycle clears the
+flag. The few accessors that read published atomics (leader, term, membership)
+need neither.
+
+A full `commitC` (in memory mode, a full `applyC`) does not block the step
+worker. Before `GetUpdate`, the worker checks the channel; when it is full it
+sends that shard's free-order messages (`Peer.DrainFreeOrderMessages`:
+heartbeats, `Ping`, `Quiesce`, pre-vote traffic, refusals that depend on no
+saved state, `Replicate` once the term and vote are on stable storage, and a
+`HeartbeatResp` whose step changed nothing that must be saved) so the shard's
+followers and leader keep hearing from it, extracts no `Update`, and moves on to
+the next shard. Ordered messages wait for a later cycle. The blocking send
+with the `stopC` escape is reached only once the check has passed.
 
 ## Error handling and shard failure
 
@@ -1111,12 +1131,13 @@ fail with `ErrDropped`.
 ## Key invariants
 
 1. **One caller of the peer, one update in flight.** `Peer` is not thread-safe.
-   While `commitPending` is false only the step worker touches it. While it is
-   true, the step, commit and tick calls that can overlap are made under the
-   node's `raftMu`; taking `raftMu` alone does not make a call from any other
-   goroutine safe. `commitPending` limits a shard to one update in flight. While
-   it is true, `tick()` still advances Raft's clock (except for a shard that is
-   paused or held on a sealed log write), but `processReady()` does not call
+   While `commitPending` is false only the step worker touches it, except that
+   `Tick` always runs under the node's `raftMu`. While it is true, the step,
+   commit and tick calls that can overlap are made under `raftMu`; taking
+   `raftMu` alone does not make a call from any other goroutine safe.
+   `commitPending` limits a shard to one update in flight. While it is true,
+   `tick()` still advances Raft's clock (except for a shard that is paused or
+   held on a sealed log write), but `processReady()` does not call
    `GetUpdate`. It does not re-enqueue
    the shard, which would spin and starve the downstream workers.
 2. **Ordered shutdown.** Per-tier stop channels and WaitGroups drain each tier
@@ -1218,7 +1239,8 @@ Propose
   -> per-shard limiter         *BusyError
   -> proposalQ (256 entries)   full: ErrDropped
   -> step worker
-  -> commitC (CommitCBufferSize)  full: step worker skips the shard and retries
+  -> commitC (CommitCBufferSize)  full: step worker skips the shard, sends its
+                                  free-order messages and retries
   -> LogDB.SaveState           fsync latency bounds throughput
   -> applyC                    full: commit worker blocks
   -> StateMachine.Update

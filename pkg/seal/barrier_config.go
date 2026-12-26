@@ -72,7 +72,9 @@ type StatePersister func(*SealedRootKey) error
 // BarrierConfig configures the algorithm-agile epoch barrier.
 type BarrierConfig struct {
 	// Algorithm selects the symmetric encryption algorithm used for barrier
-	// data encryption. Default: auto-selected via SelectOptimalAlgorithm().
+	// data encryption. REQUIRED: the zero value is not an algorithm and
+	// Validate refuses it with ErrUnsupportedAlgorithm. DefaultBarrierConfig
+	// sets it from SelectOptimalAlgorithm(false).
 	//
 	// PIN THIS EXPLICITLY for any deployment whose at-rest data outlives the
 	// host that wrote it. The default is derived from the local CPU, and the
@@ -132,7 +134,10 @@ type BarrierConfig struct {
 	// InvocationLimit is the max encrypt operations per key epoch.
 	// Default: 2^32 (NIST SP 800-38D for random 96-bit nonces).
 	// Set to 0 for default; -1 to disable. See NonceTracking: with tracking on,
-	// the epoch must rotate well before this limit or the tracker exhausts memory.
+	// the epoch must rotate well before this limit, or the default nonce
+	// tracker reaches its limit of entries and saturates: it then records no
+	// new nonce, so only a repeat of one it already holds is detected for the
+	// rest of the epoch.
 	InvocationLimit int64
 
 	// RotationThreshold is the percentage of InvocationLimit at which
