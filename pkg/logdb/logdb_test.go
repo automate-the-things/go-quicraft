@@ -154,6 +154,15 @@ func TestEntriesBelowCompactionFloorError(t *testing.T) {
 	}
 }
 
+// TestAtRestProtectionZeroValueIsUnprotected verifies that an unset value
+// reads as unprotected, never as one of the states that claim protection.
+func TestAtRestProtectionZeroValueIsUnprotected(t *testing.T) {
+	var zero AtRestProtection
+	if zero != AtRestUnprotected {
+		t.Fatalf("zero AtRestProtection = %v, want %v", zero, AtRestUnprotected)
+	}
+}
+
 // TestAtRestProtectionString pins every rendering, including an
 // out-of-range value, since these strings reach structured logs and errors.
 func TestAtRestProtectionString(t *testing.T) {
