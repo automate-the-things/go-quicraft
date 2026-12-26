@@ -17,6 +17,7 @@ package waldb
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"os"
 	"path/filepath"
@@ -1186,5 +1187,77 @@ func TestAtRestProtection_RealBarrierIsEncrypted(t *testing.T) {
 	}
 	if got := db.AtRestProtection(); got != logdb.AtRestBarrierEncrypted {
 		t.Fatalf("AtRestProtection() = %v, want %v", got, logdb.AtRestBarrierEncrypted)
+	}
+}
+
+// TestAtRestProtection_ChaChaBarrierIsEncrypted is the WAL under the cipher
+// that is not the default: the command is not on disk in the clear, the
+// segment holds frames of that cipher, and a reopened log returns the command.
+// A build or process in FIPS mode must refuse the cipher instead.
+func TestAtRestProtection_ChaChaBarrierIsEncrypted(t *testing.T) {
+	cfg := testBarrierConfig(1)
+	cfg.Algorithm = seal.AlgChaCha20Poly1305
+	barrier, err := seal.NewBarrier(cfg)
+	if seal.FIPSEnabled() || !seal.AlgChaCha20Poly1305.Valid() {
+		if err == nil {
+			t.Fatal("NewBarrier accepted ChaCha20-Poly1305 in FIPS mode, want a refusal")
+		}
+		return
+	}
+	if err != nil {
+		t.Fatalf("NewBarrier: %v", err)
+	}
+	_ = seal.AllowWeakKDFParams()
+	strategy, err := newTestSealStrategy([]byte("test-passphrase"))
+	if err != nil {
+		t.Fatalf("newTestSealStrategy: %v", err)
+	}
+	t.Cleanup(func() { strategy.Close() })
+	if err := barrier.Initialize(context.Background(), strategy, seal.Credentials{}); err != nil {
+		t.Fatalf("barrier.Initialize: %v", err)
+	}
+
+	dir := t.TempDir()
+	open := func() *DB {
+		db, err := Open(dir, WithBlockSize(1024), WithMaxFileSize(64*1024), WithBarrier(barrier))
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		return db
+	}
+	const marker = "SEALED-USER-COMMAND-CHACHA-4e1f"
+	db := open()
+	if err := db.SaveEntries(1, 1, []logdb.Entry{{Index: 1, Term: 1, Cmd: []byte(marker)}}); err != nil {
+		t.Fatalf("SaveEntries: %v", err)
+	}
+	if got := db.AtRestProtection(); got != logdb.AtRestBarrierEncrypted {
+		t.Fatalf("AtRestProtection() = %v, want %v", got, logdb.AtRestBarrierEncrypted)
+	}
+	seg0 := segmentPath(db, 1, 0)
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	raw, err := os.ReadFile(seg0)
+	if err != nil {
+		t.Fatalf("read segment: %v", err)
+	}
+	if bytes.Contains(raw, []byte(marker)) {
+		t.Fatalf("the user command appears in cleartext in %s under a ChaCha20-Poly1305 barrier", seg0)
+	}
+	// A sealed frame starts with the epoch and the cipher's identifier.
+	frame := append(binary.BigEndian.AppendUint64(nil, barrier.CurrentEpoch()), byte(seal.AlgChaCha20Poly1305))
+	if !bytes.Contains(raw, frame) {
+		t.Fatalf("%s (%d bytes) holds no frame with the ChaCha20-Poly1305 header % x", seg0, len(raw), frame)
+	}
+
+	db = open()
+	defer func() { _ = db.Close() }()
+	got, err := db.GetEntries(1, 1, 1, 2, 0)
+	if err != nil {
+		t.Fatalf("GetEntries after reopen: %v", err)
+	}
+	if len(got) != 1 || string(got[0].Cmd) != marker {
+		t.Fatalf("GetEntries after reopen = %+v, want the one saved command", got)
 	}
 }
