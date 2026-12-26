@@ -228,10 +228,6 @@ func readPeerProofFrame(r io.Reader, w WireWindow) ([]byte, error) {
 	return payload[1:], nil
 }
 
-// errPeerProofZeroRTT refuses a connection that used 0-RTT: its early data
-// was sent before the handshake, and so before any proof.
-var errPeerProofZeroRTT = errors.New("transport: connection used 0-RTT")
-
 // errPeerProofNoChain refuses a connection whose TLS state holds no
 // verified peer chain to hand to the hook.
 var errPeerProofNoChain = errors.New("transport: no verified peer certificate chain")
@@ -300,11 +296,10 @@ func verifyPeerOutbound(ctx context.Context, conn *quic.Conn, v PeerVerifier, w 
 }
 
 // verifyPeerInbound runs the acceptor's side of the peer-verification
-// exchange on conn: it waits for the handshake, refuses a connection that
-// used 0-RTT, accepts the first stream, reads the dialer's proof frame and
-// has v check it with the dialer value, and only then proves over the
-// acceptor value and writes its own proof frame, so a refused peer costs no
-// proof. ctx bounds every wait, hook calls included. A non-nil error is a
+// exchange on conn: it waits for the handshake, accepts the first stream,
+// reads the dialer's proof frame and has v check it with the dialer value,
+// and only then proves over the acceptor value and writes its own proof
+// frame, so a refused peer costs no proof. ctx bounds every wait, hook calls included. A non-nil error is a
 // *PeerVerificationError, or errPeerProofConnLost when the connection itself
 // ended during the exchange (peerProofConnLost); either way the caller reads
 // no other stream of conn.
@@ -322,9 +317,6 @@ func verifyPeerInbound(ctx context.Context, conn *quic.Conn, v PeerVerifier, w W
 		return fail(PeerVerificationTimedOut, fmt.Errorf("wait for the handshake: %w", ctx.Err()))
 	}
 	cs := conn.ConnectionState()
-	if cs.Used0RTT {
-		return fail(PeerVerificationZeroRTT, errPeerProofZeroRTT)
-	}
 	bindings, chain, err := peerProofInputs(cs.TLS)
 	if err != nil {
 		return fail(PeerVerificationNoBinding, err)

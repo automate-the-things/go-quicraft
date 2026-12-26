@@ -80,11 +80,6 @@ var (
 	// receives a payload larger than MaxFrameSize.
 	ErrPayloadTooLarge = errors.New("transport: payload too large")
 
-	// ErrInsecure0RTT is returned when Enable0RTT is true but MTLSConfig
-	// is nil. QUIC 0-RTT data is replayable and must only be used with
-	// mutual TLS authentication to prevent unauthenticated replay attacks.
-	ErrInsecure0RTT = errors.New("transport: 0-RTT requires mTLS (MTLSConfig must be set)")
-
 	// ErrMTLSConfigRequired is returned when MTLSConfig is nil. QUIC
 	// transport requires mutual TLS authentication for all connections.
 	// Self-signed and unauthenticated modes are not supported.
@@ -473,8 +468,9 @@ const (
 	// PeerVerificationRefusedByPeer means the peer closed the connection with
 	// QUICErrPeerProof.
 	PeerVerificationRefusedByPeer
-	// PeerVerificationZeroRTT means the connection used 0-RTT.
-	PeerVerificationZeroRTT
+	// The value 8 is reserved: it named a removed reason, and the reasons after
+	// it keep their numbers.
+	_
 	// PeerVerificationNoBinding means the connection's TLS state gives no
 	// exporter value or no verified peer chain.
 	PeerVerificationNoBinding
@@ -497,8 +493,6 @@ func (r PeerVerificationReason) String() string {
 		return "timed out"
 	case PeerVerificationRefusedByPeer:
 		return "refused by the peer"
-	case PeerVerificationZeroRTT:
-		return "connection used 0-RTT"
 	case PeerVerificationNoBinding:
 		return "no exporter value or verified chain"
 	default:
