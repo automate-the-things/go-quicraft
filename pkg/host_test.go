@@ -2684,22 +2684,6 @@ func TestEmergencySeal_AlreadySealed(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// updateNodeLeader
-// ---------------------------------------------------------------------------
-
-func TestUpdateNodeLeader_NonExistentShard(t *testing.T) {
-	cfg := testHostConfig(t)
-	h, err := NewHost(cfg, WithMemoryLogDB(), WithoutTransport(), WithoutEncryption())
-	if err != nil {
-		t.Fatalf("NewHost failed: %v", err)
-	}
-	defer h.Close()
-
-	// Should not panic.
-	h.updateNodeLeader(999, 1, 1)
-}
-
-// ---------------------------------------------------------------------------
 // nodeState lastApplied / health via direct field access
 // ---------------------------------------------------------------------------
 
@@ -4198,7 +4182,7 @@ func TestHostEngineCallback_OnLeaderUpdated_SetsLeaderState(t *testing.T) {
 
 	// Directly call OnLeaderUpdated to verify leader state update.
 	cb := &hostEngineCallback{h: h}
-	cb.OnLeaderUpdated(1, 1, 5)
+	cb.OnLeaderUpdated(testLoadNode(h, 1).peer, 1, 1, 5)
 
 	ns := testLoadNode(h, 1)
 
@@ -4223,7 +4207,7 @@ func TestHostEngineCallback_OnLeaderUpdated_NonexistentShard(t *testing.T) {
 
 	// Should not panic for non-existent shard.
 	cb := &hostEngineCallback{h: h}
-	cb.OnLeaderUpdated(999, 1, 5)
+	cb.OnLeaderUpdated(nil, 999, 1, 5)
 }
 
 func TestHostEngineCallback_OnLeaderUpdated_FailsPendingOnLeadershipLoss(t *testing.T) {
@@ -4250,7 +4234,7 @@ func TestHostEngineCallback_OnLeaderUpdated_FailsPendingOnLeadershipLoss(t *test
 
 	// Simulate leadership loss (leader changed to replica 2, we are replica 1).
 	cb := &hostEngineCallback{h: h}
-	cb.OnLeaderUpdated(1, 2, 10)
+	cb.OnLeaderUpdated(ns.peer, 1, 2, 10)
 
 	// The pending proposal should be completed with NotLeaderError.
 	result, err := rs.Result()
@@ -4298,7 +4282,7 @@ func TestHostEngineCallback_OnLeaderUpdated_KeepsPendingOnSelfLeader(t *testing.
 
 	// Simulate leader update where we ARE the leader (replica 1).
 	cb := &hostEngineCallback{h: h}
-	cb.OnLeaderUpdated(1, 1, 10)
+	cb.OnLeaderUpdated(ns.peer, 1, 1, 10)
 
 	// Pending proposals should NOT be failed.
 	pendingCount := 0
@@ -4871,7 +4855,7 @@ func TestOnLeaderUpdated_FailsPendingReads(t *testing.T) {
 
 	// Simulate leadership loss: leader changed to replica 2 (we are replica 1).
 	cb := &hostEngineCallback{h: h}
-	cb.OnLeaderUpdated(1, 2, 10)
+	cb.OnLeaderUpdated(ns.peer, 1, 2, 10)
 
 	// Both pending reads should be completed with NotLeaderError.
 	result1, err := rs1.Result()
@@ -4929,7 +4913,7 @@ func TestOnLeaderUpdated_KeepsPendingReadsOnSelfLeader(t *testing.T) {
 
 	// Simulate leader update where we ARE the leader (replica 1).
 	cb := &hostEngineCallback{h: h}
-	cb.OnLeaderUpdated(1, 1, 10)
+	cb.OnLeaderUpdated(ns.peer, 1, 1, 10)
 
 	// Pending reads should NOT be failed.
 	ns.pendingReadsMu.Lock()
@@ -5560,7 +5544,7 @@ func TestOnLeaderUpdated_LeavesPendingSnapshotsAlone(t *testing.T) {
 
 	// Simulate leadership loss (leader changed to replica 2, we are replica 1).
 	cb := &hostEngineCallback{h: h}
-	cb.OnLeaderUpdated(1, 2, 10)
+	cb.OnLeaderUpdated(ns.peer, 1, 2, 10)
 
 	select {
 	case result := <-rs.ResultC():
@@ -10547,7 +10531,7 @@ func TestOnLeaderUpdated_FollowerLeaderChangeFailsForwardedProposals(t *testing.
 
 	// Simulate leader change: old leader=2, new leader=3.
 	cb := &hostEngineCallback{h: h}
-	cb.OnLeaderUpdated(1, 3, 5)
+	cb.OnLeaderUpdated(nil, 1, 3, 5)
 
 	// Both pending proposal and read should be completed with NotLeaderError.
 	select {
@@ -10600,7 +10584,7 @@ func TestOnLeaderUpdated_FollowerLeaderlessThenNewLeaderFailsProposals(t *testin
 	// The dying leader is observed as "no leader" first.
 	ns.leaderID.Store(2)
 	ns.isLeader.Store(false)
-	cb.OnLeaderUpdated(1, 0, 5)
+	cb.OnLeaderUpdated(nil, 1, 0, 5)
 	if got := ns.leaderID.Load(); got != 0 {
 		t.Fatalf("leaderID = %d after leader loss, want 0", got)
 	}
@@ -10611,7 +10595,7 @@ func TestOnLeaderUpdated_FollowerLeaderlessThenNewLeaderFailsProposals(t *testin
 	h.addPendingOp()
 
 	// A new leader is elected. prevLeaderID is 0 at this point.
-	cb.OnLeaderUpdated(1, 3, 6)
+	cb.OnLeaderUpdated(nil, 1, 3, 6)
 
 	select {
 	case result := <-rs.ResultC():
@@ -10649,7 +10633,7 @@ func TestOnLeaderUpdated_BecomingLeaderKeepsPendingProposals(t *testing.T) {
 	h.addPendingOp()
 
 	// This replica (1) wins the election.
-	cb.OnLeaderUpdated(1, 1, 7)
+	cb.OnLeaderUpdated(nil, 1, 1, 7)
 
 	select {
 	case result := <-rs.ResultC():
@@ -10681,7 +10665,7 @@ func TestOnLeaderUpdated_FollowerSameLeaderReelectedDoesNotFail(t *testing.T) {
 
 	// Same leader re-elected with a new term.
 	cb := &hostEngineCallback{h: h}
-	cb.OnLeaderUpdated(1, 2, 6)
+	cb.OnLeaderUpdated(nil, 1, 2, 6)
 
 	// Proposal should NOT be failed (same leader).
 	select {
@@ -10723,7 +10707,7 @@ func TestOnLeaderUpdated_FollowerNoPreviousLeaderFailsStrandedProposals(t *testi
 	h.addPendingOp()
 
 	cb := &hostEngineCallback{h: h}
-	cb.OnLeaderUpdated(1, 2, 5)
+	cb.OnLeaderUpdated(nil, 1, 2, 5)
 
 	select {
 	case result := <-rs.ResultC():
@@ -10763,7 +10747,8 @@ func TestHostEngineCallback_OnCampaignLaunched_WithListener(t *testing.T) {
 	defer h.Close()
 
 	cb := &hostEngineCallback{h: h}
-	cb.OnCampaignLaunched(7, 3, 42)
+	addTestNodeState(h, 7, 3)
+	cb.OnCampaignLaunched(nil, 7, 3, 42)
 
 	if !called.Load() {
 		t.Fatal("expected OnCampaignLaunched listener to be called")
@@ -10790,9 +10775,10 @@ func TestHostEngineCallback_OnCampaignLaunched_NilListener(t *testing.T) {
 	}
 	defer h.Close()
 
+	addTestNodeState(h, 1, 1)
 	cb := &hostEngineCallback{h: h}
 	// Should not panic with nil EventListener.
-	cb.OnCampaignLaunched(1, 1, 1)
+	cb.OnCampaignLaunched(nil, 1, 1, 1)
 }
 
 func TestHostEngineCallback_OnCampaignLaunched_NilCallback(t *testing.T) {
@@ -10806,9 +10792,10 @@ func TestHostEngineCallback_OnCampaignLaunched_NilCallback(t *testing.T) {
 	}
 	defer h.Close()
 
+	addTestNodeState(h, 1, 1)
 	cb := &hostEngineCallback{h: h}
 	// Should not panic with nil callback function.
-	cb.OnCampaignLaunched(1, 1, 1)
+	cb.OnCampaignLaunched(nil, 1, 1, 1)
 }
 
 // ---------------------------------------------------------------------------
@@ -15633,16 +15620,8 @@ func TestHostEngineCallback_OnReadIndexFailed_BadNodeStateType(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// Coverage: updateNodeLeader type assertion failure and normal paths
+// Coverage: updateNodeLeader
 // ---------------------------------------------------------------------------
-
-func TestUpdateNodeLeader_BadNodeStateType(t *testing.T) {
-	h := newTestHost(t)
-	h.nodes.Store(uint64(99), []byte("bogus"))
-
-	// Should not panic.
-	h.updateNodeLeader(99, 1, 5)
-}
 
 func TestUpdateNodeLeader_NotLeader(t *testing.T) {
 	h := newTestHost(t)
@@ -15898,7 +15877,7 @@ func TestOnLeaderUpdated_LostLeadership(t *testing.T) {
 
 	cb := &hostEngineCallback{h: h}
 	// Leader changed to replica 99 (not us).
-	cb.OnLeaderUpdated(1, 99, 5)
+	cb.OnLeaderUpdated(nil, 1, 99, 5)
 
 	// Verify the proposal was completed with NotLeaderError.
 	select {
@@ -15981,7 +15960,7 @@ func TestOnLeaderUpdated_BadNodeStateType(t *testing.T) {
 	h.nodes.Store(uint64(99), 42)
 
 	cb := &hostEngineCallback{h: h}
-	cb.OnLeaderUpdated(99, 1, 5)
+	cb.OnLeaderUpdated(nil, 99, 1, 5)
 }
 
 // ---------------------------------------------------------------------------
@@ -16007,7 +15986,7 @@ func TestOnLeaderUpdated_FollowerDetectsLeaderChange(t *testing.T) {
 
 	cb := &hostEngineCallback{h: h}
 	// Leader changed from 5 to 99. This should fail forwarded proposals.
-	cb.OnLeaderUpdated(1, 99, 5)
+	cb.OnLeaderUpdated(nil, 1, 99, 5)
 
 	select {
 	case result := <-rs.ResultC():
@@ -16044,7 +16023,7 @@ func TestOnLeaderUpdated_BecameLeaderLogsAndFiresEvent(t *testing.T) {
 	ns.leaderID.Store(0) // no previous leader
 
 	cb := &hostEngineCallback{h: h}
-	cb.OnLeaderUpdated(1, 1, 3) // we become leader
+	cb.OnLeaderUpdated(nil, 1, 1, 3) // we become leader
 
 	if !eventFired.Load() {
 		t.Error("expected OnLeaderUpdated event to fire")
@@ -16078,7 +16057,7 @@ func TestOnLeaderUpdated_LostLeadershipFiresEvent(t *testing.T) {
 	ns.leaderID.Store(1)
 
 	cb := &hostEngineCallback{h: h}
-	cb.OnLeaderUpdated(1, 99, 5) // lost leadership
+	cb.OnLeaderUpdated(nil, 1, 99, 5) // lost leadership
 
 	if !lostFired.Load() {
 		t.Error("expected OnLeaderLost event to fire")

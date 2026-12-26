@@ -122,9 +122,10 @@ The copy carries `.git`, because the releasability gate in `make test` reads
 the git index. Run it from a regular clone: in a `git
 worktree`, `.git` is only a pointer to a path on your machine.
 
-Nothing is bind-mounted, so the same command works against a remote daemon
-through `DOCKER_HOST`. Images are tagged per checkout, so checkouts sharing a
-daemon do not overwrite each other.
+`make docker-make` bind-mounts nothing, so it works against a remote daemon
+through `DOCKER_HOST`; `make docker-shell` bind-mounts the checkout. Images are
+tagged by a hash of what they are built from, so checkouts that differ do not
+overwrite each other's images, and identical ones share them.
 
 ## Code style
 
@@ -249,20 +250,21 @@ model.
 
 Maintainers cut releases with the Makefile recipe only, never with a hand-made
 tag. The one automatic exception: after a green CI run for a push to `main`,
-`.github/workflows/release-on-push.yml` tags that commit as the next
-`vX.Y.Z-alpha` pre-release.
+`.github/workflows/release-on-push.yml` runs the release gates on that commit
+and, when they pass, tags it and publishes it as the next `vX.Y.Z-alpha`
+pre-release. No alpha is cut by hand: `make release-alpha` refuses.
 
 ```bash
-make release-alpha VERSION=vX.Y.Z-alpha   # or: make release VERSION=vX.Y.Z
+make release VERSION=vX.Y.Z
 make release-candidate VERSION=vX.Y.Z-rc.N   # a release candidate, N >= 1
 ```
 
 Run it on a clean `main` that equals the release remote's `main` and whose
-`CHANGELOG.md` has a `## [X.Y.Z-alpha]` (`[X.Y.Z-rc.N]` for a candidate,
-`[X.Y.Z]` for `make release`) heading. `make release` and `make
+`CHANGELOG.md` has a `## [X.Y.Z-rc.N]` (`[X.Y.Z]` for `make release`)
+heading. `make release` and `make
 release-candidate` first run the wire and disk format checks, and `make
-release-candidate` also runs the upgrade test from the previous candidate;
-`make release-alpha` runs neither. The recipe writes `VERSION`, pins
+release-candidate` also runs the upgrade test from the previous candidate.
+The recipe writes `VERSION`, pins
 `contrib/dragonboat/go.mod`'s `require github.com/jeremyhahn/go-quicraft` line
 to the version being cut, commits both, creates the annotated root,
 `test/performance/` and `contrib/dragonboat/` tags, verifies them, pushes the
@@ -295,7 +297,7 @@ it:
 
 ```bash
 echo "you@example.org $(cat ~/.ssh/id_ed25519.pub)" > ~/release-signers
-make release-alpha VERSION=vX.Y.Z-alpha RELEASE_REMOTE=origin \
+make release-candidate VERSION=vX.Y.Z-rc.N RELEASE_REMOTE=origin \
   RELEASE_ALLOWED_SIGNERS=$HOME/release-signers
 ```
 

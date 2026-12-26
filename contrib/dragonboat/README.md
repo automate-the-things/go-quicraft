@@ -45,6 +45,8 @@ depend on Dragonboat or on [Pebble](https://github.com/cockroachdb/pebble).
     `NewNodeHostWithOptions` with `quicraft.WithMetrics`, and are exposed by
     that collector. `config.NodeHostConfig.EnableMetrics` is accepted and
     ignored.
+  - `config.NodeHostConfig.MaxSendQueueSize` and `MaxReceiveQueueSize` are
+    accepted and ignored. QuicRaft sizes its transport queues itself.
   - External snapshot files. A state machine that adds a file to the
     `ISnapshotFileCollection` during `SaveSnapshot` fails the snapshot with
     `statemachine.ErrSnapshotFilesNotSupported` rather than producing one
@@ -90,7 +92,10 @@ depend on Dragonboat or on [Pebble](https://github.com/cockroachdb/pebble).
   `Terminated()`, and its `Sync…` form returns `ErrShardClosed` after
   `StopShard` or `ErrClosed` after `Close`; such a
   proposal may still have been applied; a snapshot request reports `Aborted()`,
-  because there `quicraft.ErrAborted` also means "retry".
+  because there `quicraft.ErrAborted` also means "retry". A `RequestState`
+  still pending at its timeout gets `Timeout()` from the host's periodic sweep,
+  which runs every 10 seconds, so up to that long after the deadline. A caller
+  that needs the deadline itself selects on its own timer.
 - `statemachine.Result.Value` has one reserved value, `math.MaxUint64 - 2`
   (QuicRaft's `sm.ResultSessionExpired`). An `Update` that returns it reaches
   the caller as a session-expired error (`Rejected()`, or `ErrRejected` from a
@@ -154,10 +159,10 @@ this table or the table names one the package does not export.
 | `RequestCompaction` | yes | Runs synchronously; the `SysOpState` is already complete. A shard that is not loaded is not compacted to `MaxUint64`: segment GC follows the existing compaction markers. |
 | `RequestDeleteReplica` | yes | A change invalid against the current membership fails at once, with a nil `RequestState`. On a shard with `OrderedConfigChange`, a `configChangeIndex` of 0 is not ordered: the native remove call takes no config change option, so the delete is not refused as stale. |
 | `RequestLeaderTransfer` | yes | |
-| `RequestSnapshot` | yes | An ordinary request that finds nothing new since the last snapshot resolves as `Rejected()`. An export (`Exported` set) that finds nothing new resolves as `Aborted()`, where Dragonboat exports the shard; an export of a shard that has applied nothing yet resolves as `Rejected()`. Asking again does not help until the shard has applied a new entry; `ExportSnapshot` streams the latest snapshot instead. |
+| `RequestSnapshot` | yes | A non-zero `SnapshotOption.CompactionIndex` is refused with `CompactionIndexNotSupportedError`; use `CompactionOverhead`. An ordinary request that finds nothing new since the last snapshot resolves as `Rejected()`. An export (`Exported` set) that finds nothing new resolves as `Aborted()`, where Dragonboat exports the shard; an export of a shard that has applied nothing yet resolves as `Rejected()`. Asking again does not help until the shard has applied a new entry; `ExportSnapshot` streams the latest snapshot instead. |
 | `SetQueryTimeout` | no | QuicRaft extension: sets `QueryTimeout`; zero or negative restores no deadline. |
 | `StaleRead` | yes | |
-| `StartConcurrentReplica` | yes | On a host with a transport, `config.Config.MemberIdentities` names the founding members' identities. |
+| `StartConcurrentReplica` | yes | On a host with a transport, `config.Config.MemberIdentities` names the founding members' identities. With `config.Config.WaitReady` the call waits at most 30 seconds for a known leader, then logs a warning and returns nil: a nil error does not mean the shard is ready. |
 | `StartOnDiskReplica` | yes | As `StartConcurrentReplica`. |
 | `StartReplica` | yes | As `StartConcurrentReplica`. |
 | `StopReplica` | yes | |

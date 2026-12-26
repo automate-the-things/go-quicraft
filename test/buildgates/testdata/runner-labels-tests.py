@@ -803,6 +803,36 @@ if not L_OK:
     print("  " + "; ".join(L_BAD or ["preflight's runs-on not read"]))
 
 
+# L8 (v1.89.1): preflight, gitleaks and queue-sweep name their runner
+# themselves, so they have no overflow: they are ubuntu-latest on every event,
+# merge_group included, and none of them reads CI_QUEUE_RUNNER_LABEL.
+L8_BAD, L8_JOBS = [], 0
+_lines = PRE_TEXT.splitlines()
+for i, s in enumerate(_lines):
+    if not re.match(r"jobs\s*:\s*(#.*)?$", s):
+        continue
+    for j, name, _ in NS["keys_under"](_lines, i):
+        if name not in ("preflight", "gitleaks", "queue-sweep"):
+            continue
+        for k, key, inline in NS["keys_under"](_lines, j):
+            if key != "runs-on":
+                continue
+            L8_JOBS += 1
+            ro = NS["body"](_lines, k, inline)
+            if "CI_QUEUE_RUNNER_LABEL" in ro:
+                L8_BAD.append(f"{name}: reads the queue label")
+                continue
+            for label, ev, ref, head in L_EVENTS:
+                got = NS["runs_on_labels"](ro, ev, ref, head, "unset" if name == "preflight" else "default")
+                if got != HOSTED:
+                    L8_BAD.append(f"{name}, {label}: {got}, wanted {HOSTED}")
+L8_OK = L8_JOBS == 3 and not L8_BAD
+print(f"{'PASS' if L8_OK else 'FAIL'}: L8 preflight, gitleaks and queue-sweep: ubuntu-latest on every event, merge_group included (v1.89.1)")
+if not L8_OK:
+    FAILS += 1
+    print(f"  {L8_JOBS} job(s) read; " + "; ".join(L8_BAD))
+
+
 # L7 (v1.66, the v1.65 defect): CI_MAIN_RUNNER_LABEL is never spliced into
 # preflight's labels. With a hostile value (CI_MAIN_RUNNER_LABEL_DOCKER valid),
 # balanced, the template's preflight on a push to main is ubuntu-latest, or

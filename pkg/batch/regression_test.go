@@ -1063,30 +1063,68 @@ func TestSubmit_ManyStalledShardsBoundedInAggregate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewAggregator: %v", err)
 	}
+	var callers sync.WaitGroup
 	defer func() {
 		close(s.release)
 		_ = agg.Close()
+		callers.Wait()
 	}()
+
+	// outstanding counts the admitted proposals from the per-shard budgets,
+	// not from the aggregate count under test.
+	outstanding := func() int {
+		agg.shardMu.Lock()
+		defer agg.shardMu.Unlock()
+		n := 0
+		for _, pending := range agg.shardPending {
+			n += pending
+		}
+		return n
+	}
 
 	admitted := 0
 	sawFull := false
-	for shard := uint64(1); shard <= shards; shard++ {
-		for i := 0; i < queueSize; i++ {
-			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-			err := agg.Submit(ctx, shard, []byte{byte(shard), byte(i)})
-			cancel()
-			var qfe *QueueFullError
-			if errors.As(err, &qfe) {
-				sawFull = true
+	// submit reports whether the submission was admitted. An admitted caller
+	// keeps waiting until the end of the test: a proposal whose context ends
+	// before its flush is dropped and gives its slot to another one. submit
+	// returns once the proposal has left the shared queue, so that only the
+	// admission budgets can refuse the next one.
+	submit := func(shard uint64, i int) bool {
+		result := make(chan error, 1)
+		callers.Add(1)
+		go func() {
+			defer callers.Done()
+			result <- agg.Submit(context.Background(), shard, []byte{byte(shard), byte(i)})
+		}()
+		deadline := time.Now().Add(30 * time.Second)
+		for time.Now().Before(deadline) {
+			select {
+			case err := <-result:
+				var qfe *QueueFullError
+				if !errors.As(err, &qfe) {
+					t.Fatalf("Submit to stalled shard %d returned %v, want QueueFullError or no return", shard, err)
+				}
 				if qfe.QueueSize != queueSize {
 					t.Errorf("QueueFullError.QueueSize = %d, want %d", qfe.QueueSize, queueSize)
 				}
-				continue
+				return false
+			default:
 			}
-			if err == nil {
-				t.Fatalf("Submit to stalled shard %d succeeded", shard)
+			if outstanding() > admitted && len(agg.queue) == 0 {
+				return true
 			}
-			admitted++
+			time.Sleep(100 * time.Microsecond)
+		}
+		t.Fatalf("Submit %d to stalled shard %d was neither admitted nor refused within 30s", i, shard)
+		return false
+	}
+	for shard := uint64(1); shard <= shards; shard++ {
+		for i := range queueSize {
+			if submit(shard, i) {
+				admitted++
+			} else {
+				sawFull = true
+			}
 		}
 	}
 	if !sawFull {

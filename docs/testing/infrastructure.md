@@ -47,19 +47,23 @@ ci-full` compiles and runs every tag. It leaves out `make test-upgrade`,
 
 | Suite | `ci.yml` job | Other workflows |
 |---|---|---|
-| Unit | `unit` (4 shards), then `coverage` | `release.yml` |
-| Integration | `integration` (package shards, plus WAL-sync legs) | `release.yml` (`test/integration/` only) |
-| Process crashes | `toolchain-suites` | `consensus-nightly.yml`, 50 cycles; `release.yml` (`process-crash`, with `test/durable/`) |
-| Rolling upgrade | `toolchain-suites` | `release.yml`, for a tag after `v1.0.0-rc.2` that is not an alpha |
-| Mixed wire versions | `toolchain-suites` | `release.yml` |
-| I/O fault injection | `toolchain-suites` | `release.yml` |
-| Network partition | `netfault` | `consensus-nightly.yml`, `release.yml` |
+| Unit | `unit` (4 shards), then `coverage` | `release-gates.yml` |
+| Integration | `integration` (package shards, plus WAL-sync legs) | `release-gates.yml` (`test/integration/` only) |
+| Process crashes | `toolchain-suites` | `consensus-nightly.yml`, 50 cycles; `release-gates.yml` (`process-crash`, with `test/durable/`) |
+| Rolling upgrade | `toolchain-suites` | `release-gates.yml`, for a version after `v1.0.0-rc.2` that is not an alpha |
+| Mixed wire versions | `toolchain-suites` | `release-gates.yml` |
+| I/O fault injection | `toolchain-suites` | `release-gates.yml` |
+| Network partition | `netfault` | `consensus-nightly.yml`, `release-gates.yml` |
 | Linearizability under faults | none | `consensus-nightly.yml` |
-| Simulated cluster | `unit` | `consensus-nightly.yml`, with fresh seeds |
-| Fuzz seeds and corpus | `fuzz-seeds`, on the weekly schedule and by hand only | none |
-| Fuzz mutation | none | `consensus-nightly.yml`, `release.yml`, `fuzz.yml`, `batch.yml` |
-| FIPS | `fips` | `release.yml` |
+| Simulated cluster | `unit` | `consensus-nightly.yml`, with fresh seeds; `release-gates.yml` |
+| Fuzz seeds and corpus | `fuzz-seeds`, on the weekly schedule and by hand only | `release-gates.yml` |
+| Fuzz mutation | none | `consensus-nightly.yml`, `release-gates.yml`, `fuzz.yml`, `batch.yml` |
+| FIPS | `fips` | `release-gates.yml` |
 | Soak | `soak`, on the weekly schedule and by hand only | `batch.yml` |
+
+`release-gates.yml` holds the release gates and runs only when another workflow
+calls it: `release.yml` for a candidate or final tag, and `release-on-push.yml`
+for the commit an automatic alpha is made from.
 
 `ci.yml` runs on pull requests, in the merge queue, on pushes to `main`, by
 hand, and weekly (Thursday 05:00 UTC). On a pull request the `integration`,
@@ -143,7 +147,7 @@ majority; the partition primitive catches that mutant.
 | `SetLinkFaults(from, to, LinkFaults{Loss, Duplicate, Delay, Jitter})` | seeded loss, duplication and delay on one directed edge; a non-zero `Jitter` reorders messages on that edge; the zero `LinkFaults` removes the plan |
 | `Decide(shardID, from, to)` | the `Action` (drop, delay, duplicates) for the next message on an edge: a partition drop, else the edge's seeded plan; the transport calls it on every `Send` |
 | `Injected()` | `Counters` of messages dropped, delayed and duplicated since the last `Heal` |
-| `Heal()` | removes every fault, link plans, per-link sequences and counters; register it with `t.Cleanup`, because the state is process-global |
+| `Heal()` | removes every fault, link plans, per-link sequences and the `Injected` counters; register it with `t.Cleanup`, because the state is process-global. `CutDropped`, `Holds` and the snapshot counts are kept for the life of the process, and a copy already held is still in flight until `Pending()` is 0 |
 | `BlockedCount()` | number of installed faults, link plans included |
 
 Drops apply on the sending side, which can express any directed cut, and they
@@ -188,8 +192,9 @@ target runs it.
 
 `make ci-fault-linearizability` runs every `TestFaults_` case: partitions,
 loss with delay and reordering, membership churn, snapshot recovery, leadership
-transfer, and all of them at once, each under the Porcupine checker. Replay a
-failure with `QUICRAFT_FAULT_SEED=<logged seed>`.
+transfer, and all of them at once, each under the Porcupine checker, plus the
+harness checks that start no cluster. Replay a failure with
+`QUICRAFT_FAULT_SEED=<logged seed>`.
 
 `TestFaults_Partitions` runs once with ReadIndex reads and once with LeaseRead
 on. Its plan runs each kind of cut (isolated leader, minority split, one
@@ -199,15 +204,16 @@ the leader is cut off, the case waits for a majority node to lead a later term,
 writes a key through the majority and then reads it from the old leader for as
 long as that one still reports that it leads, and once more after it steps
 down. Every read is called after the write returned, so a stale answer fails
-the checker, and a refused or timed-out read still counts. The case logs how
-many reads met the old leader while it still reported that it led: those are
-the reads a lease the old leader wrongly trusted would serve, and a lease check
-forced to pass fails the LeaseRead run on them. A read sent after the
-step-down proves only that the old leader stepped down. With LeaseRead on, an
-isolated-leader phase repeats, up to four runs of each, until one probe read
-has met the old leader while it still reported that it led; a run in which
-none did is reported as skipped, since it did not test the lease, and every
-run logs how often the phase was repeated.
+the checker, and a refused or timed-out read still counts. For each
+read the case looks up what the old leader's lease check recorded for that
+read's request key. A lease it still held fails the case, whatever value the read
+returned, so a lease check forced to pass fails the LeaseRead run. A refused
+lease is the evidence that the lease was tested. That the old leader still
+reported that it led when the read was sent is not, because the read may never
+have reached the check. With LeaseRead on, an isolated-leader phase repeats, up
+to four runs of each, until the lease check has refused a probe read; a run in
+which it never did is reported as skipped, and every run logs how often the
+phase was repeated.
 
 The tests in `partition_test.go`, `asymmetric_partition_test.go` and
 `quorum_loss_test.go` use `stopNode`, so they do not cover the
@@ -241,7 +247,7 @@ Two tiers:
 `make errfs-waldb` runs the tagged suite with `-v`, which you want when one
 fails: the test name is the only way to tell which injection point produced the
 failure. `make ci-errfs` is the same without `-v`; CI runs it in the
-`toolchain-suites` job and in release.yml's `errfs` gate. Both keep `-race`, because a torn
+`toolchain-suites` job and in the `errfs` gate of `release-gates.yml`. Both keep `-race`, because a torn
 recovery path shows up as a race rather than a wrong answer.
 
 ### Fuzzing
@@ -286,7 +292,7 @@ Three different things are called fuzzing here:
   budget divided by `FUZZ_MUT_DIVISOR` (6). A package
   without a calibrated budget fails the gate instead of running unbounded.
 
-  The target covers the packages in `FUZZ_MUT_PKGS`; `release.yml` runs it for
+  The target covers the packages in `FUZZ_MUT_PKGS`; `release-gates.yml` runs it for
   every package in the table above, `pkg/internal/rsm` and `pkg` included.
 
 The search stays off the pull-request path: a crash it finds depends on the RNG
@@ -316,7 +322,6 @@ Durations are for the default tick; they lengthen with the WAL fsync on.
 | Test (`TestLinearizability_…`) | Nodes | Clients | Duration | Fault |
 |---|---|---|---|---|
 | `3Node_Normal` | 3 | 8 | 5s | none |
-| `5Node_Normal` | 5 | 8 | 5s | none |
 | `3Node_SingleKeyContention` | 3 | 8 | 5s | none, one key |
 | `3Node_LeaseRead` | 3 | 8 | 5s | none, LeaseRead path |
 | `3Node_SessionProposal` | 3 | 4 | 5s | none, at-most-once sessions; fails unless a duplicate under a reused series returned |
@@ -328,7 +333,7 @@ Durations are for the default tick; they lengthen with the WAL fsync on.
 | `3Node_LeaderRestart` | 3 | 4 | 12s | leader restarted, rejoins as follower |
 | `5Node_MultipleLeaderFailovers` | 5 | 4 | 15s | two leaders stopped in sequence |
 | `5Node_MembershipAddRemove` | 5 | 4 | 15s | add then remove a node |
-| `5Node_RollingRestart` | 5 | 4 | 20s | each node restarted, never two down |
+| `5Node_RollingRestart` | 5 | 4 | 20s | three followers restarted in turn, never two down; the leader is not restarted |
 | `5Node_HighThroughput` | 5 | 16 | 30s | none |
 
 The rest of the package: `TestRestartedReplicaResumesReplication`
@@ -412,6 +417,50 @@ invariant within 4000 steps:
 | 363 | 960 | committed entries durable: leader 2 of term 4 lacks committed index 25 |
 | 1021 | 785 | committed entries durable: leader 4 of term 3 lacks committed index 22 |
 
+### Release candidate evidence
+
+`make candidate-evidence` runs, in rounds until `EVIDENCE_SECONDS` have passed:
+the linearizability suite under live faults (`make ci-fault-linearizability`),
+fresh simulated cluster seeds, `make ci-netfault` and mutation fuzzing. The
+first round always runs whole. `EVIDENCE_SEED` is the base of every seed and
+`EVIDENCE_JOB` numbers the job, so parallel jobs need different values of both,
+with the bases at least a million apart.
+The logs and `job-<n>.json` go to `EVIDENCE_OUT`.
+
+`candidate-evidence.yml` runs it for a candidate as 12 jobs of 5 hours, each on
+seeds of its own. Start it by hand on the candidate's tag, which must contain
+the workflow:
+
+```sh
+gh workflow run candidate-evidence.yml --ref vX.Y.Z-rc.N
+```
+
+It refuses any other ref. Each job uploads its result and logs, passed or
+failed. The last job joins the results into the record, shows it in the run's
+summary and uploads it as `<tag>.md`. The workflow commits nothing: a person
+commits that file as `docs/testing/rc-evidence/<tag>.md`. "Re-run failed jobs"
+may repeat a job that was lost without a result. Two results of one job fail
+the record, and a run cannot be repeated as a whole: start a new one.
+
+A run is evidence for one commit, so it refuses a tree with uncommitted
+changes. It counts passes: a skipped suite, a fault case without a Porcupine
+verdict, or zero operations fails the job, and so does a suite that hangs or a
+fuzz target that ran for less than the time asked. The
+two tests of the lease probe itself record no history and need no verdict. A
+fault case may skip a round that could not test its property, but it must pass
+in another round of the job.
+
+`scripts/candidate-evidence.py record` joins the job files into
+`docs/testing/rc-evidence/<tag>.md`. It writes a failing record when a job is
+missing, doubled, unreadable, failed, ran another commit or shares a seed with
+another job, and when the jobs add up to less than 60 machine-hours.
+
+`make release` runs `scripts/check-rc-evidence.sh`. A stable version is refused
+unless the newest `-rc.N` tag of that version has a passing record of at least
+60 machine-hours for its own commit, and only `VERSION`, `CHANGELOG.md`,
+`changelog.d/` and `docs/` changed since the tag. Pre-release versions need no
+record.
+
 ## Shared test packages
 
 | Directory | What it is |
@@ -451,7 +500,7 @@ CI's `unit` job runs `make coverage-shard` and its `coverage` job runs
 `make coverage-merge`, the two halves of `make coverage`, with
 `COVERAGE_THRESHOLD=90`. The one point of tolerance is the workflow's, not the
 Makefile's: a single package's flaky test contributes no coverage when it
-fails, and must not fail the gate twice. `release.yml` holds the total to 91.
+fails, and must not fail the gate twice. `release-gates.yml` holds the total to 91.
 
 The gate fails on a missing or empty profile and on any value that is not a
 number before it compares, because a comparison with an empty value can pass
@@ -512,7 +561,8 @@ OS fails before merge.
 `make remote-<target>` rsyncs the working tree to `REMOTE_HOST` (required, no
 default; optional `REMOTE_USER` and `REMOTE_WORKDIR`, default
 `~/ci/go-quicraft`) and runs `make <target>` there, streaming output back. It is
-a pattern rule, so no target needs enrolling.
+a pattern rule, so no target needs enrolling, but one that reads git
+fails there; see [the overview](overview.md#running-heavyweight-suites-off-box).
 
 Every target runs under `-race`, and the integration suites stand up multi-node
 QUIC clusters. On a busy workstation that contention expires the 30-second

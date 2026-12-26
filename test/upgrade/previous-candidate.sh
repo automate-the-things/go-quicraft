@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 # previous-candidate.sh <tag> [<commit>]: prints the base line a release of
 # <tag> upgrades from, in make release-candidate's upgrade gate and in
-# release.yml's upgrade job (#1512): the newest release tag that orders below
+# release-gates.yml's upgrade job (#1512): the newest release tag that orders below
 # <tag>, is not an alpha (a vX.Y.Z-rc.N candidate or a vX.Y.Z final) and is at
 # another commit. v1.0.1 upgrades from v1.0.0, v1.0.0 from its last candidate,
 # v1.0.0-rc.3 from v1.0.0-rc.2.
 #
 # Order is semver precedence on the numeric key, never on tag text:
 # vX.Y.Z-alpha < vX.Y.Z-rc.N < vX.Y.Z, and rc.9 < rc.10. When the tag <tag>
-# does not exist yet (make release-candidate runs the gate before it makes
-# the tag), <commit> is where it will be.
+# does not exist yet (make release-candidate and release-on-push.yml run the
+# gate before they make the tag), <commit> is where it will be.
 #
 # Two kinds of target have no base line: a target at or before v1.0.0-rc.2,
 # because data directories written up to v1.0.0-rc.1 are wiped, not upgraded

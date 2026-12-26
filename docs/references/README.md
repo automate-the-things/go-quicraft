@@ -13,10 +13,21 @@ A standard is listed only when go-quicraft code chooses, configures or
 implements it. One a library uses internally, without this code choosing it,
 is not listed.
 
+The thesis is followed together with its author's corrections. Each correction has
+its own row below the thesis. Those files are summaries that link to the original,
+because the originals are mailing list posts and repository pages. Where a
+correction and the thesis differ, the correction applies. A row marked "statement"
+is the author's comment, not a correction, and changes no rule.
+
 | File | Standard (title, revision) | Implementing package | Pinned draft revision |
 |---|---|---|---|
 | [raft.pdf](raft.pdf) | Ongaro and Ousterhout, *In Search of an Understandable Consensus Algorithm (Extended Version)*, USENIX ATC 2014 | [pkg/internal/raft](../../pkg/internal/raft) | — |
 | [OngaroPhD.pdf](OngaroPhD.pdf) | Ongaro, *Consensus: Bridging Theory and Practice*, PhD dissertation, Stanford University, 2014 (PreVote, CheckQuorum, ReadIndex, leader transfer, membership change) | [pkg/internal/raft](../../pkg/internal/raft) | — |
+| [ongaro-single-server-change-fix.md](ongaro-single-server-change-fix.md) | Ongaro, *bug in single-server membership changes*, raft-dev, 10 July 2015; corrects thesis §4.1 (a leader commits an entry of its own term before it appends a configuration entry) | [pkg/internal/raft](../../pkg/internal/raft) | — |
+| [ongaro-last-applied.md](ongaro-last-applied.md) | Ongaro, thesis *Updates and Errata*, chapter 3, 15 September 2015; corrects thesis Figure 3.1 and applies to paper Figure 2 (`lastApplied` is as durable as the state machine) | [pkg/internal/raft](../../pkg/internal/raft) | — |
+| [ongaro-tla-specification-updates.md](ongaro-tla-specification-updates.md) | Ongaro, *raft.tla*, commit `6ecbdbcf`, 18 February 2025; updates thesis appendix B.2 (the formal specification) | [pkg/internal/raft](../../pkg/internal/raft) | — |
+| [ongaro-minor-errata.md](ongaro-minor-errata.md) | Ongaro, thesis *Updates and Errata*, commit `0c10ea1b`, 24 May 2016 (the entries that change no rule) | [pkg/internal/raft](../../pkg/internal/raft) | — |
+| [ongaro-request-vote-rule-required.md](ongaro-request-vote-rule-required.md) | Ongaro, *leader election questions*, raft-dev, 17 and 18 June 2015; statement on thesis §4.2.3 and §9.6 (the RequestVote rule is required with membership changes) | [pkg/internal/raft](../../pkg/internal/raft) | — |
 | [rfc9000.txt](rfc9000.txt) | RFC 9000, *QUIC: A UDP-Based Multiplexed and Secure Transport*, May 2021 | [pkg/internal/transport](../../pkg/internal/transport) | — |
 | [rfc9001.txt](rfc9001.txt) | RFC 9001, *Using TLS to Secure QUIC*, May 2021 (0-RTT and its §8 replay rules) | [pkg/internal/transport](../../pkg/internal/transport) | — |
 | [rfc8446.txt](rfc8446.txt) | RFC 8446, *The Transport Layer Security (TLS) Protocol Version 1.3*, August 2018 | [pkg/internal/transport](../../pkg/internal/transport) | — |

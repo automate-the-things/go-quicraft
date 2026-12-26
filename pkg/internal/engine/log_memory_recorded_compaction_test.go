@@ -28,11 +28,18 @@ import (
 // and recorded snapshot. failRemoves is how many removals fail after it.
 func recordedSaveFixture(t *testing.T, failRemoves int) (*snapshotPool, *byteLogDB, *Node, logdb.Snapshot) {
 	t.Helper()
+	return recordedSaveFixtureAs(t, failRemoves, false)
+}
+
+// recordedSaveFixtureAs is recordedSaveFixture for a replica configured as a
+// witness, or not.
+func recordedSaveFixtureAs(t *testing.T, failRemoves int, witness bool) (*snapshotPool, *byteLogDB, *Node, logdb.Snapshot) {
+	t.Helper()
 	ldb := newByteLogDB()
 	ldb.setEntries(7, 1, uniformLens(60, 1000))
 	ldb.failRemoves = failRemoves
 	p, _ := newByteRetryPool(t, ldb)
-	cfg := config.Config{ShardID: 7, ReplicaID: 1, SnapshotLogBytes: 20_000, CompactionOverhead: 5}
+	cfg := config.Config{ShardID: 7, ReplicaID: 1, SnapshotLogBytes: 20_000, CompactionOverhead: 5, IsWitness: witness}
 	node := NewNode(nil, nil, nil, cfg, newSnapshotTestSnapshotter(60), t.TempDir(), nil)
 	node.lastApplied.Store(60)
 	if !p.maybeSnapshotByBytes(node) {
@@ -108,8 +115,8 @@ func TestRecordedCompaction_DamagedArtifactStillRefused(t *testing.T) {
 // TestRecordedCompaction_EmptyFilepathChecksResolvedArtifact checks that a
 // record with no Filepath is checked against the directory recovery would
 // use, the one named for its index: a missing or damaged artifact removes
-// nothing, an intact one compacts. Only a witness replica has no artifact
-// to check.
+// nothing, an intact one compacts. Only a witness whose record has no
+// Filepath has no artifact to check.
 func TestRecordedCompaction_EmptyFilepathChecksResolvedArtifact(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -148,6 +155,66 @@ func TestRecordedCompaction_EmptyFilepathChecksResolvedArtifact(t *testing.T) {
 			}
 			if removed != 0 {
 				t.Fatalf("compacted to %d, want nothing removed", removed)
+			}
+		})
+	}
+}
+
+// TestRecordedCompaction_WitnessNamedArtifactChecked checks that a witness
+// whose record names an artifact is checked like any other replica: a damaged
+// one returns the check's error and leaves the stored entries and the log
+// reader's marker as they were, an intact one compacts both.
+func TestRecordedCompaction_WitnessNamedArtifactChecked(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		break_ func(t *testing.T, dir string)
+		wantOK bool
+	}{
+		{"damaged", damageArtifact, false},
+		{"intact", func(*testing.T, string) {}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, ldb, node, rec := recordedSaveFixtureAs(t, 1, true)
+			node.logReader = advancingReader(t, 7, 1, ldb, 60)
+			tc.break_(t, rec.Filepath)
+			checkErr := verifyRecoveryArtifact(rec.Filepath, filepath.Join(rec.Filepath, snapshotDataFile), rec)
+			if (checkErr == nil) != tc.wantOK {
+				t.Fatalf("artifact check = %v, want it to pass: %v", checkErr, tc.wantOK)
+			}
+			first, count, err := ldb.EntryRange(7, 1)
+			if err != nil || count != 60 {
+				t.Fatalf("stored entries before = (%d, %d, %v), want 60 of them", first, count, err)
+			}
+			marker, _ := node.LogReader().IndexRange()
+
+			req := snapshotRequest{shardID: 7, replicaID: 1, node: node, save: true, byteTriggered: true}
+			compaction, err := p.compactAgainstRecorded(req, node, rec, rec.Index)
+			gotFirst, gotCount, rangeErr := ldb.EntryRange(7, 1)
+			if rangeErr != nil {
+				t.Fatalf("EntryRange: %v", rangeErr)
+			}
+			gotMarker, _ := node.LogReader().IndexRange()
+			if tc.wantOK {
+				if err != nil || !compaction.Reader || !compaction.LogDB {
+					t.Fatalf("intact artifact: compaction %+v, err %v; want the log and its reader compacted", compaction, err)
+				}
+				if gotFirst <= first || gotMarker <= marker {
+					t.Fatalf("intact artifact: first stored entry %d (was %d), reader's first %d (was %d); want both advanced",
+						gotFirst, first, gotMarker, marker)
+				}
+				return
+			}
+			if err == nil || err.Error() != checkErr.Error() {
+				t.Fatalf("damaged artifact: err %v, want the check's error %v", err, checkErr)
+			}
+			if compaction != (LogCompaction{}) {
+				t.Fatalf("damaged artifact: compaction %+v, want none", compaction)
+			}
+			if gotFirst != first || gotCount != count {
+				t.Fatalf("damaged artifact: stored entries (%d, %d), want (%d, %d) unchanged", gotFirst, gotCount, first, count)
+			}
+			if gotMarker != marker {
+				t.Fatalf("damaged artifact: reader's first index %d, want %d unchanged", gotMarker, marker)
 			}
 		})
 	}

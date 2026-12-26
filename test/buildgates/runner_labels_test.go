@@ -113,6 +113,7 @@ func TestRunnerTemplateScripts(t *testing.T) {
 		{"testdata/code-review-v5152-tests.py", cr},
 		{"testdata/code-review-v5160-tests.py", cr},
 		{"testdata/code-review-v5161-tests.py", cr},
+		{"testdata/code-review-v5162-tests.py", cr},
 		{"testdata/code-review-v5180-tests.py", cr},
 		{"testdata/code-review-v5190-tests.py", cr},
 		{"testdata/code-review-v5200-tests.py", cr},
@@ -120,6 +121,7 @@ func TestRunnerTemplateScripts(t *testing.T) {
 		{"testdata/code-review-v5211-tests.py", cr},
 		{"testdata/code-review-v5212-tests.py", cr},
 		{"testdata/code-review-v5220-tests.py", cr},
+		{"testdata/code-review-v5230-tests.py", cr},
 		{"testdata/hold-tests.py"},
 		{"testdata/ci-gate-cancel-tests.py"},
 		{"testdata/main-proof-tests.py", ci},
@@ -130,6 +132,9 @@ func TestRunnerTemplateScripts(t *testing.T) {
 		{"testdata/ci-v184-tests.py", ci},
 		{"testdata/ci-v185-tests.py", ci},
 		{"testdata/ci-v186-tests.py", ci},
+		{"testdata/ci-download-timeout-tests.py"},
+		{"testdata/ci-docs-push-tests.py"},
+		{"testdata/spec-roadmap-check-tests.py"},
 	}
 	const script = "the template test scripts"
 	py, err := exec.LookPath("python3")
