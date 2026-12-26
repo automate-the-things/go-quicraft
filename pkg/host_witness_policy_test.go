@@ -129,8 +129,10 @@ func (c *witnessPolicyCluster) leader() *Host {
 	var leader *Host
 	if !waitUntil(30*time.Second, func() bool {
 		for i, h := range c.hosts {
-			id, ok, err := h.LeaderID(witnessPolicyShard)
-			if err == nil && ok && id == uint64(i+1) {
+			// A leader refuses a change until it has committed an entry of
+			// its term, so a leader that is not ready is not returned.
+			id, _, ready, err := h.ShardReadReady(witnessPolicyShard)
+			if err == nil && ready && id == uint64(i+1) {
 				leader = h
 				return true
 			}

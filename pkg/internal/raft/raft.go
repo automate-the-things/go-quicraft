@@ -2781,17 +2781,10 @@ func (r *raft) handleLeaderPropose(msg proto.Message) error {
 	for i := range msg.Entries {
 		err := r.proposedEntryError(&msg.Entries[i])
 		if err == nil && msg.Entries[i].Type == proto.EntryConfigChange {
-			switch {
-			case r.pendingConfigChange || foundCC:
-				err = ErrPendingConfigChange
-			case !r.hasCommittedEntryAtCurrentTerm():
-				err = ErrConfigChangeLeaderNotReady
-			default:
-				var logRefusal func()
-				logRefusal, err = r.validateProposedConfigChange(msg.Entries[i].Key, msg.Entries[i].Cmd)
-				if logRefusal != nil {
-					refusalLogs = append(refusalLogs, logRefusal)
-				}
+			var logRefusal func()
+			logRefusal, err = r.judgeProposedConfigChange(&msg.Entries[i], foundCC)
+			if logRefusal != nil {
+				refusalLogs = append(refusalLogs, logRefusal)
 			}
 			if err == nil {
 				foundCC = true
@@ -2867,6 +2860,20 @@ func (r *raft) handleLeaderPropose(msg proto.Message) error {
 		return refused
 	}
 	return nil
+}
+
+// judgeProposedConfigChange returns why the leader refuses the config change e,
+// nil if it accepts it: a change is unfinished or already accepted from this
+// batch (inBatch), the leader has not committed an entry of its term, or the
+// change itself is invalid. See validateProposedConfigChange for logRefusal.
+func (r *raft) judgeProposedConfigChange(e *proto.Entry, inBatch bool) (logRefusal func(), err error) {
+	if r.pendingConfigChange || inBatch {
+		return nil, ErrPendingConfigChange
+	}
+	if !r.hasCommittedEntryAtCurrentTerm() {
+		return nil, ErrConfigChangeLeaderNotReady
+	}
+	return r.validateProposedConfigChange(e.Key, e.Cmd)
 }
 
 // validateProposedConfigChange is the leader's propose-time gate for one
