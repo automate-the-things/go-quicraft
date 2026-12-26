@@ -22,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync/atomic"
+	"time"
 )
 
 // segment represents a single WAL segment file divided into fixed-size blocks.
@@ -97,6 +98,11 @@ type segment struct {
 	// maxDurabilitySeq, wrap the counter CanFit guards.
 	unsynced bool
 	closed   bool
+	// closeSyncIssued reports that Close issued its closing fdatasync, and
+	// closeSyncLatency is how long that call alone took, whether it failed or
+	// not. Both are set by Close and read after it, under the shard's mu.
+	closeSyncIssued  bool
+	closeSyncLatency time.Duration
 	// stoppedAtCorruption is set by ReadAll when it halts at a corrupt/torn
 	// record (as opposed to a clean zero-filled EOF). Recovery uses it to stop
 	// replaying any HIGHER-numbered segment: a WAL is valid only as a prefix,
@@ -179,6 +185,13 @@ func createSegment(fs FS, dir string, id uint64, blockSize int, maxFileSize int6
 	if err != nil {
 		return nil, false, err
 	}
+	// The caller gets no segment to close when the pre-allocation or the log
+	// call below panics or ends the goroutine.
+	defer func() {
+		if seg == nil {
+			_ = f.Close()
+		}
+	}()
 
 	// Pre-allocate disk space. Errors are non-fatal; writes will fail with
 	// a clear error if disk is truly full.
@@ -990,7 +1003,9 @@ func (s *segment) gatherEvidence(block []byte, blockStart int64, from int, prefi
 // would fail its CRC and turn an ordinary crash into a refused open. One
 // fdatasync per segment lifetime buys that back; under noSync there is no
 // durability to speak of and none is issued. A failure is reported as
-// errSegmentCloseSync so the caller can fail-stop on it as it does for Sync.
+// errSegmentCloseSync so the caller can fail-stop on it as it does for Sync;
+// nothing is logged on that path, because a log handler of the application
+// would run before the caller has stopped the store.
 func (s *segment) Close() error {
 	if s.closed {
 		return ErrClosed
@@ -1009,15 +1024,12 @@ func (s *segment) Close() error {
 		return err
 	}
 	if !s.noSync {
-		if err := s.f.Sync(); err != nil {
-			if closeErr := s.f.Close(); closeErr != nil {
-				slog.Debug("waldb: file close failed after sync error",
-					"segment_id", s.id,
-					"dir", s.dir,
-					"error", closeErr,
-				)
-			}
-			return fmt.Errorf("%w: %w", errSegmentCloseSync, err)
+		s.closeSyncIssued = true
+		start := time.Now()
+		err := s.f.Sync()
+		s.closeSyncLatency = time.Since(start)
+		if err != nil {
+			return fmt.Errorf("%w: %w", errSegmentCloseSync, errors.Join(err, s.f.Close()))
 		}
 	}
 

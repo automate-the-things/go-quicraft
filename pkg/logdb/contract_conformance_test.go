@@ -23,6 +23,7 @@ import (
 	"testing"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
+	"github.com/jeremyhahn/go-quicraft/pkg/logdb/internal/hardstate"
 )
 
 // TestConformanceRemoveEntriesToUnknownNodeRecordsTheFloor pins that
@@ -137,6 +138,57 @@ func TestConformanceSaveSnapshotRefusesNotNewer(t *testing.T) {
 		got, _, err := db.IterateEntries(nil, 0, 1, 1, 1, 6, 0)
 		if err != nil || len(got) != 5 {
 			t.Fatalf("entries below the snapshot = %d, %v; want 5, nil", len(got), err)
+		}
+	})
+}
+
+// TestConformanceStaleSnapshotWithUnknownCompression gives a snapshot both
+// faults. Staleness comes first: SaveSnapshot returns ErrSnapshotOutOfDate and
+// SaveState ignores the snapshot. A newer one is refused for its compression
+// and leaves nothing behind.
+func TestConformanceStaleSnapshotWithUnknownCompression(t *testing.T) {
+	const unknown = 0xFFFF
+	forEachBackend(t, func(t *testing.T, db logdb.LogDB) {
+		err := db.SaveSnapshot(1, 1, logdb.Snapshot{Index: 10, Term: 2, Compression: unknown})
+		if !errors.Is(err, hardstate.ErrUnsupportedSnapshotCompression) {
+			t.Fatalf("SaveSnapshot on a fresh replica = %v, want ErrUnsupportedSnapshotCompression", err)
+		}
+		if infos, err := db.ListNodeInfo(); err != nil || len(infos) != 0 {
+			t.Fatalf("ListNodeInfo after a refusal = %v, %v; want none", infos, err)
+		}
+		if err := db.SaveSnapshot(1, 1, logdb.Snapshot{Index: 10, Term: 2}); err != nil {
+			t.Fatalf("SaveSnapshot(10): %v", err)
+		}
+		save := func(snaps ...logdb.Snapshot) error {
+			updates := make([]logdb.Update, len(snaps))
+			for i, snap := range snaps {
+				updates[i] = logdb.Update{ShardID: 1, ReplicaID: 1, Snapshot: snap}
+			}
+			return db.SaveState(updates)
+		}
+		for _, idx := range []uint64{10, 5} {
+			stale := logdb.Snapshot{Index: idx, Term: 2, Compression: unknown}
+			if err := db.SaveSnapshot(1, 1, stale); !errors.Is(err, logdb.ErrSnapshotOutOfDate) {
+				t.Fatalf("SaveSnapshot(%d) after 10 = %v, want ErrSnapshotOutOfDate", idx, err)
+			}
+			if err := save(stale); err != nil {
+				t.Fatalf("SaveState with stale snapshot %d = %v, want nil", idx, err)
+			}
+		}
+		newer := logdb.Snapshot{Index: 11, Term: 2, Compression: unknown}
+		if err := db.SaveSnapshot(1, 1, newer); !errors.Is(err, hardstate.ErrUnsupportedSnapshotCompression) {
+			t.Fatalf("SaveSnapshot(11) = %v, want ErrUnsupportedSnapshotCompression", err)
+		}
+		if err := save(newer); !errors.Is(err, hardstate.ErrUnsupportedSnapshotCompression) {
+			t.Fatalf("SaveState(11) = %v, want ErrUnsupportedSnapshotCompression", err)
+		}
+		// Stale against an earlier update of the same batch.
+		if err := save(logdb.Snapshot{Index: 12, Term: 2}, newer); err != nil {
+			t.Fatalf("SaveState(12, 11) = %v, want nil", err)
+		}
+		ss, err := db.GetSnapshot(1, 1)
+		if err != nil || ss.Index != 12 || ss.Compression != 0 {
+			t.Fatalf("GetSnapshot = index %d compression %d, %v; want 12, 0, nil", ss.Index, ss.Compression, err)
 		}
 	})
 }

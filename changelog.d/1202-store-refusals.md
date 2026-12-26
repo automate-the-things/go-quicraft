@@ -15,5 +15,22 @@
 - logdb/waldb: `Compact` raises the epoch floor after a directory sync that
   succeeds on retry; before, the floor stayed low, so encryption keys of old
   data were kept longer than needed (#1202).
+- logdb/waldb: a failed directory flush after segment deletions, or for a new
+  segment, stops the store before anything is logged, so a log handler that
+  blocks, panics or ends its goroutine cannot keep the store writable (#1202).
+- logdb/waldb: a log handler that panics or ends its goroutine while a segment
+  is created no longer leaves the segment's file open (#1202).
+- logdb/waldb: `RemoveNodeData`, and the purge of retired replicas at open,
+  flush the directory only after a segment removal, also one that reported an
+  error; before, a failed flush stopped the store although nothing had been
+  removed (#1202).
+- logdb/waldb: when the epoch floor could not be recomputed after a deletion,
+  the next compaction does it even if it deletes nothing; before, the floor of
+  an idle shard stayed low and old encryption keys were kept (#1202).
+- logdb: a snapshot at or below the stored index is refused with
+  `ErrSnapshotOutOfDate` by `SaveSnapshot` and ignored by `SaveState` also
+  when its compression is unknown (#1202).
+- logdb/waldb: the fsync latency reported for closing a segment is that of the
+  sync alone, and a close that fails before the sync reports none (#1202).
 - A snapshot import whose compaction stopped the log store now logs that the
   host must be restarted (#1202).

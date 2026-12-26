@@ -184,7 +184,7 @@ in [api.md](api.md#optional-interfaces). `waldb.DB` implements
 ```go
 type LogDBMetrics interface {
     ObserveWriteLatency(d time.Duration)      // per SaveState batch
-    ObserveFsyncLatency(d time.Duration)      // per commit sync; a rotation's syncs are not observed
+    ObserveFsyncLatency(d time.Duration)      // per sync issued, the sync alone
     ObserveCompactionLatency(d time.Duration) // per Compact
     IncWriteBytes(n int64)                    // record bytes after sealing, without framing or padding
 }
@@ -1031,7 +1031,7 @@ metadata-lazy filesystem could resurrect a deleted segment after a crash.
   the sync is tried again by the next compaction, which syncs the directory
   even when it deletes nothing.
 - A flush that fails stops the store (`ErrDBPoisoned`, joined to the returned
-  error) until the process restarts into recovery. The kernel may have dropped
+  error), before anything is logged, until the process restarts into recovery. The kernel may have dropped
   the dirty directory state with the failed flush, so a later flush that
   succeeds would wrongly be taken as proof that the unlinks are durable. The
   same holds for the reclaim after `RemoveNodeData`, which itself returns nil
@@ -1039,13 +1039,22 @@ metadata-lazy filesystem could resurrect a deleted segment after a crash.
   `ErrDBPoisoned`, and for the purge of retired replicas at open, whose failed
   flush fails the open.
 
+A pass that issues no removal, with no earlier unlink left to make durable,
+issues no flush and so cannot stop the store. A collection stops at the first
+removal that reports an error. The directory is flushed after it, also when it
+was the first of the pass: the error does not prove that the file is still
+there. A collection that could not list the directory removed nothing and
+flushes nothing of its own.
+
 **The epoch floor is raised only on proven deletions.** After a successful
 collection and directory fsync, the shard recomputes its minimum live epoch from
 the segments actually on disk (never from the intended live set, since
 collection deletes one file at a time and can stop partway). The engine purges
 DEKs below that floor. Raising it on an unlink that a crash could undo would let
 the DEK go while the segment reappears, and the next restart would fail with
-`*WALDecryptError`. Deferring the raise is always safe. A record that is sealed
+`*WALDecryptError`. Deferring the raise is always safe. A recompute that did not
+run, because the collection returned an error or the directory could not be
+read, stays owed: the next pass runs it even when it deletes nothing. A record that is sealed
 but not yet counted in the floor holds its epoch in the barrier, so a purge in
 between cannot take its DEK.
 

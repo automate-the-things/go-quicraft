@@ -677,11 +677,22 @@ type walShard struct {
 	replaced        map[nodeKey][]suffixReplacement
 	replacedScratch []uint64
 
-	// unlinkUnsynced records that a garbage-collection pass unlinked a
-	// segment and the directory sync that makes the unlink durable has not
-	// yet succeeded. Compact retries the sync while it is set, and no note in
-	// replaced is settled on an unlink that is not durable. Protected by mu.
+	// unlinkUnsynced records that a garbage-collection pass unlinked a segment,
+	// or tried to and got an error, and the directory sync that makes the
+	// unlink durable has not yet succeeded. The next pass syncs the directory
+	// while it is set, and no note in replaced is settled on an unlink that is
+	// not durable. It is set for the whole of a pass that may unlink
+	// (collectSegmentsLocked). Protected by mu.
 	unlinkUnsynced bool
+
+	// floorRecomputeOwed records that segments may have gone since the epoch
+	// floor was last derived from the shard directory. It is set before a pass
+	// unlinks and cleared only when recomputeMinWriteEpochFromDisk has read
+	// the directory, so a pass that unlinks nothing makes up for a recompute
+	// an earlier pass missed. It only asks for the recompute and never raises
+	// the floor by itself: until then the floor is too low, which is safe.
+	// Protected by mu.
+	floorRecomputeOwed bool
 
 	// marshalBuf is a reusable buffer for encoding records.
 	marshalBuf []byte
@@ -1150,9 +1161,9 @@ func (db *DB) openShards(dir string, o dbOptions) error {
 // garbage collection can take it, and every open drops them again until then.
 //
 // Every retired node is dropped first and each affected shard reclaimed once
-// afterwards: a reclaim scans the shard directory and fsyncs it, and doing it
-// per node would make an open after many interrupted removals cost one scan
-// and one fsync per retired replica.
+// afterwards: a reclaim scans the shard directory and, after an unlink, may
+// fsync it, and doing it per node would make an open after many interrupted
+// removals cost one scan, and up to one fsync, per retired replica.
 func (db *DB) purgeRetired() {
 	var affected [DefaultShardCount]bool
 	for _, key := range db.retired.keys() {
@@ -1324,7 +1335,8 @@ func (db *DB) validateBatchLocked(updates []logdb.Update) error {
 			if err := u.Snapshot.CheckBounds(); err != nil {
 				return hardstate.RefuseShard(u.ShardID, err)
 			}
-			if !u.Snapshot.Compression.IsValid() {
+			// A stale snapshot is ignored, whatever its compression.
+			if !u.Snapshot.Compression.IsValid() && !db.staleSnapshotLocked(updates, i) {
 				return hardstate.RefuseShard(u.ShardID, ErrUnsupportedSnapshotCompression)
 			}
 		}
@@ -1349,6 +1361,25 @@ func (db *DB) validateBatchLocked(updates []logdb.Update) error {
 		}
 	}
 	return nil
+}
+
+// staleSnapshotLocked reports whether the write path will ignore updates[i]'s
+// snapshot: it is at or below the stored one, or at or below the one of an
+// earlier update for the same replica in the batch. Caller holds every touched
+// shard's mu.
+func (db *DB) staleSnapshotLocked(updates []logdb.Update, i int) bool {
+	u := &updates[i]
+	key := nodeKey{ShardID: u.ShardID, ReplicaID: u.ReplicaID}
+	if stored, ok := db.getShard(u.ShardID).snapshots[key]; ok && u.Snapshot.Index <= stored.Index {
+		return true
+	}
+	for j := range updates[:i] {
+		p := &updates[j]
+		if p.ShardID == u.ShardID && p.ReplicaID == u.ReplicaID && u.Snapshot.Index <= p.Snapshot.Index {
+			return true
+		}
+	}
+	return false
 }
 
 // checkHardStateLocked refuses updates[i]'s hard state if it goes back
@@ -3257,6 +3288,23 @@ func (s *walShard) ensureActiveSegment() error {
 	}
 	seg.noSync = s.opts.noSync
 
+	// Until the shard holds the segment, only this function can close it. The
+	// close is deferred because the calls below reach code of the application
+	// (a log handler, a disk monitor callback), which may panic or end the
+	// goroutine. On a failed flush it runs after the store was stopped.
+	defer func() {
+		if s.activeSegment == seg {
+			return
+		}
+		if closeErr := seg.Close(); closeErr != nil {
+			slog.Debug("waldb: close of a segment that was not installed failed",
+				"segment_id", segID,
+				"dir", s.dir,
+				"error", closeErr,
+			)
+		}
+	}()
+
 	// A failed pre-allocation means the ENOSPC backstop is gone; force an
 	// immediate disk-usage check so the DiskMonitor can trip ErrDiskFull
 	// before writes start landing on a near-full filesystem.
@@ -3272,16 +3320,8 @@ func (s *walShard) ensureActiveSegment() error {
 	// directory entry, causing data written to it to disappear on recovery.
 	if !s.opts.noSync {
 		if err := syncDirFS(s.fs, s.dir); err != nil {
-			// Close the segment we just created; the caller cannot use it
-			// if we failed to make its directory entry durable.
-			if closeErr := seg.Close(); closeErr != nil {
-				slog.Debug("waldb: segment close failed after dir sync error",
-					"segment_id", segID,
-					"dir", s.dir,
-					"error", closeErr,
-				)
-			}
-			// Fail-stop, as for the WAL root above.
+			// Fail-stop, as for the WAL root above, and before the deferred
+			// close, whose failure is logged: the log handler may block.
 			if s.poison != nil {
 				s.poison(err)
 			}
@@ -3761,24 +3801,23 @@ func (s *walShard) close() error {
 }
 
 // closeActiveSegment drops the active segment from the shard and closes it.
-// When the close issues an fdatasync (not noSync) its latency is queued as an
-// fsync's (pendingFsync): segment.Close makes the segment's last sync mark
-// durable with one, and the sample spans that close (flush, fdatasync and
-// truncate). The segment is dropped before the close, and the sample is only
-// queued, so the collector is never called while the shard still holds a
-// closed segment; the caller observes it once its write is settled
-// (observePendingMetrics). When poisonSync is set and the closing fdatasync
-// failed, the DB is poisoned. The caller must hold s.mu.
+// The closing fdatasync, which makes the segment's last sync mark durable, is
+// queued as an fsync latency (pendingFsync) with the duration the segment
+// measured for it alone, and only when it was issued: a close that failed
+// before it, or a noSync one, gives no sample. The segment is dropped before
+// the close, and the sample is only queued, so the collector is never called
+// while the shard still holds a closed segment; the caller observes it once
+// its write is settled (observePendingMetrics). When poisonSync is set and the
+// closing fdatasync failed, the DB is poisoned. The caller must hold s.mu.
 func (s *walShard) closeActiveSegment(poisonSync bool) error {
 	seg := s.activeSegment
 	s.activeSegment = nil
-	start := time.Now()
 	err := seg.Close()
 	if poisonSync && errors.Is(err, errSegmentCloseSync) && s.poison != nil {
 		s.poison(err)
 	}
-	if !s.opts.noSync {
-		s.pendingFsync = append(s.pendingFsync, time.Since(start))
+	if seg.closeSyncIssued {
+		s.pendingFsync = append(s.pendingFsync, seg.closeSyncLatency)
 	}
 	return err
 }
@@ -5457,64 +5496,22 @@ func (db *DB) Compact(shardID, _ uint64) error {
 		return err
 	}
 
-	comp.survivors = shard.replacementSurvivors()
-	deleted, err := comp.GarbageCollect(liveSegments, shard.activeSegmentID, shard.committedSegmentHWM)
-
-	// Fsync the parent directory so the segment-file deletions survive a
-	// crash. Without this a metadata-lazy filesystem could resurrect a
-	// deleted segment, replaying records that were supposed to be gone.
-	// Best-effort for the deletions themselves: the next compaction retries.
-	//
-	// This MUST precede the epoch-floor recompute below. The recompute raises
-	// the shard's minWriteEpoch on the strength of the unlinks, and the engine
-	// purges the corresponding DEK once MinLiveEpoch reports the higher floor.
-	// If the directory fsync failed (or the process crashed first) the unlink
-	// is not durable, the segment reappears on restart, and replay hits a
-	// fatal WALDecryptError with the DEK already gone — the node cannot start
-	// at all. Deferring the floor raise is always safe; raising it on an
-	// unproven deletion is not.
-	// An earlier pass whose directory could not be opened left unlinks to
-	// make durable too. A flush that failed is fail-stop (syncDirAfterUnlink):
-	// a later flush that succeeds would be taken as proof that these unlinks
-	// are durable, raising the epoch floor and settling the replacement notes
-	// on it, and it proves nothing. An open that failed issued no flush, so
-	// it is returned and tried again at the next compaction.
-	dirSynced := true
-	retriedUnlink := shard.unlinkUnsynced
-	if deleted > 0 || retriedUnlink {
-		flushFailed, syncErr := syncDirAfterUnlink(shard.fs, shard.dir)
-		shard.unlinkUnsynced = syncErr != nil
-		if syncErr != nil {
-			dirSynced = false
-			slog.Warn("waldb: directory sync failed after compaction; "+
-				"skipping epoch-floor recompute so an unproven deletion cannot purge a live DEK",
-				"shard_dir", shard.dir,
-				"shard_id", shardID,
-				"flush_failed", flushFailed,
-				"error", syncErr,
-			)
-			if flushFailed {
-				db.poison(syncErr)
-				syncErr = errors.Join(ErrDBPoisoned, syncErr)
-			}
-			err = errors.Join(err, syncErr)
+	res := shard.collectSegmentsLocked(comp, liveSegments)
+	err := res.gcErr
+	if res.syncErr != nil {
+		syncErr := res.syncErr
+		if res.flushFailed {
+			syncErr = errors.Join(ErrDBPoisoned, syncErr)
 		}
+		err = errors.Join(err, syncErr)
+		slog.Warn("waldb: directory sync failed after compaction; "+
+			"skipping epoch-floor recompute so an unproven deletion cannot purge a live DEK",
+			"shard_dir", shard.dir,
+			"shard_id", shardID,
+			"flush_failed", res.flushFailed,
+			"error", res.syncErr,
+		)
 	}
-
-	// Recompute minWriteEpoch from the segments that actually survived ON
-	// DISK — never from the intended liveSegments set. GC deletes files one at
-	// a time and can abort partway, so a segment absent from liveSegments may
-	// still exist; dropping its segmentEpochs entry would raise the epoch
-	// floor past an epoch that segment still needs. The recompute is skipped
-	// entirely when GC failed (conservative: a too-low floor only defers DEK
-	// purging, never breaks recovery) and only needed when segments were
-	// actually deleted — by this pass, or by an earlier one whose directory
-	// sync this pass made good — and a barrier is configured (otherwise
-	// segmentEpochs is empty).
-	if err == nil && (deleted > 0 || retriedUnlink) && dirSynced && shard.barrier != nil {
-		shard.recomputeMinWriteEpochFromDisk()
-	}
-	shard.settleReplacementsLocked(durableSurvivors(comp.survivors, err == nil && dirSynced))
 
 	if db.metrics != nil {
 		db.metrics.ObserveCompactionLatency(time.Since(compactStart))
@@ -5555,12 +5552,6 @@ func (db *DB) SaveSnapshot(shardID, replicaID uint64, snapshot logdb.Snapshot) e
 	if err := snapshot.CheckBounds(); err != nil {
 		return err
 	}
-	// A compression replay refuses is refused here, before the checkpoint
-	// below can create a segment (writeSnapshot checks it as well).
-	if !snapshot.Compression.IsValid() {
-		return ErrUnsupportedSnapshotCompression
-	}
-
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
 	// Metrics are reported once the write is committed or rolled back.
@@ -5575,6 +5566,13 @@ func (db *DB) SaveSnapshot(shardID, replicaID uint64, snapshot logdb.Snapshot) e
 	// Reject stale snapshots, consistent with MemDB behavior.
 	if existing, ok := shard.snapshots[key]; ok && snapshot.Index <= existing.Index {
 		return logdb.ErrSnapshotOutOfDate
+	}
+	// A compression replay refuses is refused here: after the stale check, so
+	// a stale snapshot gets the contract's error whatever its compression, and
+	// before the checkpoint below can create a segment (writeSnapshot checks
+	// it as well).
+	if !snapshot.Compression.IsValid() {
+		return ErrUnsupportedSnapshotCompression
 	}
 
 	// Standalone snapshot write — apply the in-memory update immediately since
@@ -5692,54 +5690,96 @@ func (s *walShard) reclaimSegmentsLocked(op string, logAttrs ...any) {
 			append([]any{"shard_dir", s.dir, "error", err}, logAttrs...)...)
 		return
 	}
-	comp := newCompactor(s.fs, s.dir, s.opts.blockSize)
-	comp.survivors = s.replacementSurvivors()
-	// Until the directory sync below succeeds no unlink is proven durable.
-	// The flag is set first so that it also holds when a call below ends
-	// abnormally: the clean-up of a failed open then keeps the segment number.
-	s.unlinkUnsynced = true
-	_, gcErr := comp.GarbageCollect(liveSegments, s.activeSegmentID, s.committedSegmentHWM)
-	if gcErr != nil {
+	// A reclaim recomputes the floor even when it unlinks nothing.
+	s.floorRecomputeOwed = true
+	res := s.collectSegmentsLocked(newCompactor(s.fs, s.dir, s.opts.blockSize), liveSegments)
+	if res.gcErr != nil {
 		slog.Warn("waldb: garbage collection failed after "+op,
-			append([]any{"shard_dir", s.dir, "error", gcErr}, logAttrs...)...)
+			append([]any{"shard_dir", s.dir, "error", res.gcErr}, logAttrs...)...)
 	}
-
-	// Fsync the shard directory to make segment deletions durable. It MUST
-	// run BEFORE the epoch-floor recompute below — see the identical ordering
-	// rationale in Compact: raising the floor on an unlink that a crash can
-	// undo lets the engine purge a DEK the resurrected segment still needs,
-	// and the next restart fails with WALDecryptError.
-	// A flush that failed is fail-stop, an open that failed is tried again at
-	// the next compaction, exactly as in Compact (syncDirAfterUnlink).
-	dirSynced := true
-	if flushFailed, err := syncDirAfterUnlink(s.fs, s.dir); err != nil {
-		dirSynced = false
+	if res.syncErr != nil {
 		slog.Warn("waldb: directory sync failed after "+op+"; "+
 			"skipping epoch-floor recompute so an unproven deletion cannot purge a live DEK",
-			append([]any{"shard_dir", s.dir, "flush_failed", flushFailed, "error", err}, logAttrs...)...)
-		if flushFailed && s.poison != nil {
-			s.poison(err)
-		}
+			append([]any{"shard_dir", s.dir, "flush_failed", res.flushFailed, "error", res.syncErr}, logAttrs...)...)
+	}
+}
+
+// collectResult is what a pass of collectSegmentsLocked reports.
+type collectResult struct {
+	gcErr       error // the collection stopped early or could not list the directory
+	syncErr     error // the directory sync that makes the unlinks durable failed
+	flushFailed bool  // syncErr is a failed flush, and the DB is poisoned
+}
+
+// collectSegmentsLocked is the pass Compact and reclaimSegmentsLocked share:
+// it unlinks the segments outside liveSegments, makes the unlinks durable,
+// recomputes the epoch floor and settles the replacement notes, in that order.
+// It logs no failure of the collection or of the directory sync itself: a log
+// handler belongs to the application and may block, panic or end the
+// goroutine, so the caller logs from the result, after the DB is poisoned.
+// Caller holds s.mu and has published the compaction floors.
+func (s *walShard) collectSegmentsLocked(comp *compactor, liveSegments map[uint64]bool) collectResult {
+	var res collectResult
+	comp.survivors = s.replacementSurvivors()
+
+	// Until the directory sync below succeeds no unlink is proven durable, and
+	// until the recompute has read the directory the floor may be too low.
+	// Both flags are set first so that they also hold when a call below ends
+	// abnormally: the next pass then syncs before it recomputes, and the
+	// clean-up of a failed open keeps the segment number.
+	//
+	// Only a pass that issued no removal puts them back: it deleted no file
+	// and did not stop at one. The collection stops at the first removal that
+	// reports an error and counts only the files before it, and that error
+	// does not prove that the file is still there, so the directory is synced
+	// after it too. A pass that could not list the directory removed nothing.
+	unsynced, owed := s.unlinkUnsynced, s.floorRecomputeOwed
+	s.unlinkUnsynced, s.floorRecomputeOwed = true, true
+	var deleted int
+	deleted, res.gcErr = comp.GarbageCollect(liveSegments, s.activeSegmentID, s.committedSegmentHWM)
+	var removal *CompactionDeleteError
+	if deleted == 0 && !errors.As(res.gcErr, &removal) {
+		s.unlinkUnsynced, s.floorRecomputeOwed = unsynced, owed
 	}
 
-	// Recompute minWriteEpoch from the segments that actually survived ON
-	// DISK, and only after a fully successful GC. Without a recompute, the
-	// minimum live epoch can stay pinned to an epoch whose segments were just
-	// GC'd, indefinitely blocking DEK purging for that epoch. Driving
-	// the recompute from the intended liveSegments set instead of the on-disk
-	// survivors would be unsafe: a GC that failed partway (or whose ReadDir
-	// failed outright) leaves non-live segment files on disk, and dropping
-	// their segmentEpochs entries would raise the floor past an epoch those
-	// segments still need — the engine would purge the DEK and the next
-	// restart would hit a fatal WALDecryptError. Skipping the recompute on GC
-	// failure is conservative: a too-low floor only defers DEK purging.
-	if gcErr == nil && dirSynced && s.barrier != nil {
-		s.recomputeMinWriteEpochFromDisk()
+	// Fsync the shard directory so the unlinks survive a crash: without it a
+	// deleted segment can come back and replay records that were gone. This
+	// MUST precede the recompute below. The recompute raises the shard's
+	// minWriteEpoch on the strength of the unlinks, and the engine purges the
+	// DEK once MinLiveEpoch reports the higher floor. A segment that a crash
+	// brings back after that stops replay with a fatal WALDecryptError.
+	//
+	// The sync runs only for a removal of this pass, also one that reported an
+	// error, or for an unlink of an earlier pass that is not yet durable. With
+	// neither there is nothing to make durable, and a failure would stop the
+	// store for nothing.
+	//
+	// A flush that failed is fail-stop (syncDirAfterUnlink): a later flush that
+	// succeeds would be taken as proof that these unlinks are durable, and it
+	// proves nothing. An open that failed issued no flush, so the next pass
+	// tries it again.
+	if s.unlinkUnsynced {
+		res.flushFailed, res.syncErr = syncDirAfterUnlink(s.fs, s.dir)
+		if res.flushFailed && s.poison != nil {
+			s.poison(res.syncErr)
+		}
+		s.unlinkUnsynced = res.syncErr != nil
 	}
-	if dirSynced {
-		s.unlinkUnsynced = false
+
+	// Recompute minWriteEpoch from the segments that survived ON DISK, never
+	// from liveSegments: a collection that stopped early leaves files outside
+	// that set, and dropping their segmentEpochs entries would raise the floor
+	// past an epoch they still need. It is skipped when the collection or the
+	// sync failed, and stays owed. It needs no sync of its own when none ran
+	// above: unlinkUnsynced is then clear, so every file that is gone was made
+	// durable by an earlier pass, and the directory shows no unproven unlink.
+	// Without a barrier segmentEpochs is empty and there is no floor to raise.
+	settled := res.gcErr == nil && res.syncErr == nil
+	if settled && s.floorRecomputeOwed && (s.barrier == nil || s.recomputeMinWriteEpochFromDisk()) {
+		s.floorRecomputeOwed = false
 	}
-	s.settleReplacementsLocked(durableSurvivors(comp.survivors, gcErr == nil && dirSynced))
+	s.settleReplacementsLocked(durableSurvivors(comp.survivors, settled))
+	return res
 }
 
 // NodeRemoved reports whether RemoveNodeData has removed the node, and so
@@ -6440,14 +6480,15 @@ func (s *walShard) addMetaSegmentsToLive(liveSegments map[uint64]bool) {
 // let the engine purge a DEK the surviving segment still needs, making the
 // next restart fail with WALDecryptError. A ReadDir failure keeps the floor
 // unchanged, which is conservative: the floor can only be too LOW, retaining
-// DEKs longer than strictly necessary. Caller must hold s.mu; this takes
-// s.dataMu itself for the map rewrite.
-func (s *walShard) recomputeMinWriteEpochFromDisk() {
+// DEKs longer than strictly necessary. It reports whether it read the
+// directory; after a false the recompute is still owed (floorRecomputeOwed).
+// Caller must hold s.mu; this takes s.dataMu itself for the map rewrite.
+func (s *walShard) recomputeMinWriteEpochFromDisk() bool {
 	dirEntries, err := s.fs.ReadDir(s.dir)
 	if err != nil {
 		slog.Warn("waldb: skipping minWriteEpoch recompute; cannot list shard directory",
 			"dir", s.dir, "error", err)
-		return
+		return false
 	}
 	surviving := make(map[uint64]bool, len(dirEntries))
 	for _, de := range dirEntries {
@@ -6466,6 +6507,7 @@ func (s *walShard) recomputeMinWriteEpochFromDisk() {
 	for _, epoch := range released {
 		s.pinner.DeregisterInFlightEpoch(epoch)
 	}
+	return true
 }
 
 // recomputeMinWriteEpoch recalculates the shard's minWriteEpoch from the
