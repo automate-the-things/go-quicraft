@@ -207,7 +207,7 @@ func TestIntegration_DB_ConfigChangeRetry_AlreadyExistsInAnotherRoleStillFails(t
 	}{
 		"voter requested, non-voting present": {
 			cc:   addTen(),
-			m:    membershipOf(nil, map[uint64]dragonboat.Target{10: helperTestAddr}, nil),
+			m:    membershipOf(nil, map[uint64]dragonboat.Target{10: helperOtherAddr}, nil),
 			role: roleNonVoting,
 		},
 		"voter requested, witness present": {
@@ -231,12 +231,27 @@ func TestIntegration_DB_ConfigChangeRetry_AlreadyExistsInAnotherRoleStillFails(t
 			attempts := &scriptedAttempts{errs: []error{postDeliverySubmitted(), errAlreadyExistsHere}}
 			err := driveConfigChange(tc.cc, helperBudget, attempts.attempt, readsOf(tc.m).read)
 			if err == nil {
-				t.Fatal("the replica ID is held in a different ROLE at the same address; that is a conflict, not a landed retry")
+				t.Fatal("the replica ID is held in a different ROLE; that is a conflict, not a landed retry")
 			}
 			if conflict := requireConflict(t, err); conflict.role != tc.role {
 				t.Fatalf("conflict names %s, want %s", membershipRoleNames[conflict.role], membershipRoleNames[tc.role])
 			}
 		})
+	}
+}
+
+// TestIntegration_DB_ConfigChangeRetry_InterruptedVoterAddGoesOn: an add of a
+// voter whose outcome is unknown can leave the replica as a non-voting member
+// at the requested address. That is an add not finished yet, so the next
+// attempt goes on.
+func TestIntegration_DB_ConfigChangeRetry_InterruptedVoterAddGoesOn(t *testing.T) {
+	attempts := &scriptedAttempts{errs: []error{dragonboat.ErrTimeout, nil}}
+	observer := membershipOf(nil, map[uint64]dragonboat.Target{10: helperTestAddr}, nil)
+	if err := driveConfigChange(addTen(), helperBudget, attempts.attempt, readsOf(observer).read); err != nil {
+		t.Fatalf("driveConfigChange = %v, want the second attempt to land", err)
+	}
+	if attempts.calls != 2 {
+		t.Fatalf("%d attempts, want 2", attempts.calls)
 	}
 }
 
