@@ -401,6 +401,25 @@ func (s *StateMachine) log() *slog.Logger {
 	return slog.Default()
 }
 
+// warnSessionEntry logs a warning about a session-managed entry and the error
+// it met, through supervise.LogContained: the logger is user code, and it must
+// not hold the apply path. The entry's fields are read before it returns,
+// because the engine recycles the entry's buffer after Apply.
+func (s *StateMachine) warnSessionEntry(msg string, entry *proto.Entry, err error) {
+	logger, shardID, replicaID := s.log(), s.shardID, s.replicaID
+	clientID, seriesID, index := entry.ClientID, entry.SeriesID, entry.Index
+	supervise.LogContained(func() {
+		logger.Warn(msg,
+			"shardID", shardID,
+			"replicaID", replicaID,
+			"clientID", clientID,
+			"seriesID", seriesID,
+			"index", index,
+			"error", err,
+		)
+	})
+}
+
 // effectiveSessionPolicy returns the policy the apply path must use: the
 // shard's replicated policy when one is known, this node's configuration
 // otherwise.
@@ -666,18 +685,19 @@ func (s *StateMachine) applyLocked(entries []proto.Entry, results []sm.Result) e
 	// down against its own counter (internal/engine, ErrApplyGap), stated as
 	// an upper bound rather than an equality because the two layers see
 	// different streams: the worker filters entries at or below its marker
-	// before checking, whereas an already-applied entry can reach here: the
-	// documented on-disk replay case. It is a no-op only for the applied
-	// index, which never moves back (advanceLastApplied); the entry is not
-	// filtered, so the user state machine's Update is called again for an
-	// entry at or below lastApplied and must tolerate it.
+	// before checking, whereas an already-applied entry can reach here on the
+	// documented on-disk replay path: it is accepted, reaches Update again,
+	// and does not move lastApplied.
 	if prev := s.lastApplied.Load(); entries[0].Index > prev+1 {
-		s.log().Error("rsm: committed entry gap before apply",
-			"shardID", s.shardID,
-			"replicaID", s.replicaID,
-			"last_applied", prev,
-			"batch_first_index", entries[0].Index,
-		)
+		logger, shardID, replicaID, first := s.log(), s.shardID, s.replicaID, entries[0].Index
+		supervise.LogContained(func() {
+			logger.Error("rsm: committed entry gap before apply",
+				"shardID", shardID,
+				"replicaID", replicaID,
+				"last_applied", prev,
+				"batch_first_index", first,
+			)
+		})
 		return ErrApplyGap
 	}
 
@@ -921,14 +941,7 @@ func (s *StateMachine) applyBatch(entries []proto.Entry, results []sm.Result) er
 				// Both conditions map to SESSION_EXPIRED per Raft PhD Figure 6.1, step 3:
 				// "Reply SESSION_EXPIRED if no record of clientId or if response
 				// for client's sequenceNum already discarded."
-				s.log().Warn("rsm: session error, returning SESSION_EXPIRED",
-					"shardID", s.shardID,
-					"replicaID", s.replicaID,
-					"clientID", entry.ClientID,
-					"seriesID", entry.SeriesID,
-					"index", entry.Index,
-					"error", err,
-				)
+				s.warnSessionEntry("rsm: session error, returning SESSION_EXPIRED", entry, err)
 				results[i] = sm.Result{Value: sm.ResultSessionExpired}
 				continue
 			}
@@ -959,14 +972,7 @@ func (s *StateMachine) applyBatch(entries []proto.Entry, results []sm.Result) er
 			// (index/series driven, no wall clock).
 			if err := s.sessions.CanRecord(
 				entry.ClientID, entry.RespondedTo, 0); err != nil {
-				s.log().Warn("rsm: session response cache full, returning SESSION_EXPIRED",
-					"shardID", s.shardID,
-					"replicaID", s.replicaID,
-					"clientID", entry.ClientID,
-					"seriesID", entry.SeriesID,
-					"index", entry.Index,
-					"error", err,
-				)
+				s.warnSessionEntry("rsm: session response cache full, returning SESSION_EXPIRED", entry, err)
 				results[i] = sm.Result{Value: sm.ResultSessionExpired}
 				continue
 			}
@@ -1065,13 +1071,7 @@ func (s *StateMachine) flushSubBatch(entries []proto.Entry, results []sm.Result,
 			if !errors.Is(err, session.ErrSessionNotFound) {
 				return err
 			}
-			s.log().Warn("rsm: session removed within apply batch, response not cached",
-				"shardID", s.shardID,
-				"replicaID", s.replicaID,
-				"clientID", entry.ClientID,
-				"seriesID", entry.SeriesID,
-				"index", entry.Index,
-			)
+			s.warnSessionEntry("rsm: session removed within apply batch, response not cached", entry, err)
 		}
 	}
 	return nil

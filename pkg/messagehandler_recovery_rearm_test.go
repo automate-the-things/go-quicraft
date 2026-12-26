@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -173,12 +174,22 @@ func TestHandleSnapshot_RecoveryRearm_StoppedNodeQueuesNothing(t *testing.T) {
 		t.Fatal("could not take the snapshotting slot")
 	}
 	done := make(chan error, 1)
+	idC := make(chan string, 1)
 	go func() {
+		idC <- currentGoroutineID()
 		done <- handler.HandleSnapshot(rearmSnapshotChunks(shardID, localID, fromID, snapIndex), authorizeAllSenders)
 	}()
+	recvID := <-idC
 	waitRearm(t, "the snapshot to be recorded", func() bool {
 		snap, err := h.logdb.GetSnapshot(shardID, localID)
 		return err == nil && snap.Index == snapIndex
+	})
+	// The node's own commit pipeline can write the record before the receive
+	// holds its write lease; a stop in that gap is the receive's "install"
+	// refusal, not the recovery retry this test is about. Stop only once the
+	// receive is retrying the recovery.
+	waitRearm(t, "the receive to retry the recovery", func() bool {
+		return strings.Contains(goroutineStacks()[recvID], "(*hostMessageHandler).requestRecoveryWithRetry")
 	})
 	node.Stop()
 
