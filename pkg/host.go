@@ -1978,7 +1978,8 @@ type nodeState struct {
 	// and never changed. The role checks read it (see Host.roleMismatch):
 	// the engine has no node for the shard until LoadNode, which comes after
 	// the publication, and a check through the engine answered "no
-	// mismatch" in that window.
+	// mismatch" in that window. Every start makes a new one, so it also
+	// identifies this start of the replica: see OnLeaderUpdated.
 	peer *raft.Peer
 
 	// openStopper is the channel StartShard gave the state machine's Open and
@@ -2901,10 +2902,18 @@ func (c *hostEngineCallback) OnReadIndexBatched(shardID uint64, batchKey uint64,
 // OnLeaderUpdated updates the Host's cached leader information for the
 // shard. If the local replica lost leadership, all pending proposals
 // are completed with a NotLeaderError so callers do not block forever.
-func (c *hostEngineCallback) OnLeaderUpdated(shardID uint64, leaderID uint64, term uint64) {
+//
+// The listener dispatcher can deliver it after the replica was stopped, and
+// started again under the same IDs. peer names the start it was made for: a
+// notice of another start, or of a shard no longer in h.nodes, is dropped. The
+// nodeState is loaded once, so a restart after the check leaves the writes on
+// the stopped replica's nodeState. No notice of the running replica is dropped
+// by the check: StartShard publishes the nodeState with its peer before it
+// loads the engine node, and teardownShard unloads that before it removes the
+// nodeState, so whatever the engine produces finds its own nodeState here.
+func (c *hostEngineCallback) OnLeaderUpdated(peer *raft.Peer, shardID, leaderID, term uint64) {
 	v, exists := c.h.nodes.Load(shardID)
 	if !exists {
-		c.h.updateNodeLeader(shardID, leaderID, term)
 		return
 	}
 	ns, ok := v.(*nodeState)
@@ -2918,11 +2927,14 @@ func (c *hostEngineCallback) OnLeaderUpdated(shardID uint64, leaderID uint64, te
 			})
 		return
 	}
+	if ns.peer != peer {
+		return
+	}
 
 	// Capture previous leadership state and leader identity before updating.
 	wasLeader := ns.isLeader.Load()
 	prevLeaderID := ns.leaderID.Load()
-	c.h.updateNodeLeader(shardID, leaderID, term)
+	ns.updateNodeLeader(leaderID, term, c.h.leaderlessNow())
 
 	// Log leadership transitions.
 	if leaderID == ns.replicaID && !wasLeader {
@@ -3016,8 +3028,9 @@ func (c *hostEngineCallback) OnLeaderUpdated(shardID uint64, leaderID uint64, te
 // for ShardReadReady and fires the OnLeaderReady listener. It runs on the
 // listener dispatcher behind the OnLeaderUpdated that announced the same pair,
 // so the mirror is set only after that update stored the pair. A witness
-// cannot serve reads, so it is neither marked nor announced.
-func (c *hostEngineCallback) OnLeaderReady(shardID, replicaID, leaderID, term uint64) {
+// cannot serve reads, so it is neither marked nor announced. A notice of
+// another start of the replica is dropped, as in OnLeaderUpdated.
+func (c *hostEngineCallback) OnLeaderReady(peer *raft.Peer, shardID, replicaID, leaderID, term uint64) {
 	v, exists := c.h.nodes.Load(shardID)
 	if !exists {
 		return
@@ -3033,7 +3046,7 @@ func (c *hostEngineCallback) OnLeaderReady(shardID, replicaID, leaderID, term ui
 			})
 		return
 	}
-	if ns.cfg.IsWitness || !ns.markLeaderReady(leaderID, term) {
+	if ns.peer != peer || ns.cfg.IsWitness || !ns.markLeaderReady(leaderID, term) {
 		return
 	}
 	// A shard with no other member never receives an advertisement, so a new
@@ -3332,8 +3345,13 @@ func advanceConfigChangeIndex(ns *nodeState, idx uint64) {
 }
 
 // OnCampaignLaunched is called by the step worker when the raft state
-// machine starts an election. This is a cold path.
-func (c *hostEngineCallback) OnCampaignLaunched(shardID, replicaID, term uint64) {
+// machine starts an election. This is a cold path. A notice of another start
+// of the replica, or of a stopped one, is dropped, as in OnLeaderUpdated.
+func (c *hostEngineCallback) OnCampaignLaunched(peer *raft.Peer, shardID, replicaID, term uint64) {
+	v, _ := c.h.nodes.Load(shardID)
+	if ns, ok := v.(*nodeState); !ok || ns.peer != peer {
+		return
+	}
 	if el := c.h.cfg.EventListener; el != nil && el.OnCampaignLaunched != nil {
 		el.OnCampaignLaunched(config.EventShardInfo{
 			ShardID:   shardID,
@@ -15547,24 +15565,9 @@ func (ns *nodeState) leaderTermReady() (leaderID, term uint64, isLeader, readRea
 }
 
 // updateNodeLeader updates the leader information for a node. This is
-// called by the engine when a leader change is detected.
-func (h *Host) updateNodeLeader(shardID, leaderID, term uint64) {
-	v, exists := h.nodes.Load(shardID)
-	if !exists {
-		return
-	}
-	ns, ok := v.(*nodeState)
-	if !ok {
-		h.logger.Error("updateNodeLeader: nodeState type assertion failed",
-			"shard_id", shardID,
-			"error", &TypeAssertionError{
-				Context:      "updateNodeLeader nodeState lookup",
-				ExpectedType: "*nodeState",
-				ActualValue:  v,
-			})
-		return
-	}
-
+// called by the engine when a leader change is detected. now is the host's
+// leaderlessNow.
+func (ns *nodeState) updateNodeLeader(leaderID, term uint64, now int64) {
 	// Odd for the duration of the update, even once the triple is settled: see
 	// nodeState.leaderSeq.
 	ns.leaderSeq.Add(1)
@@ -15577,7 +15580,7 @@ func (h *Host) updateNodeLeader(shardID, leaderID, term uint64) {
 	// leader opens the window once (CAS keeps the first loss time across
 	// repeated leaderless updates); a known leader closes it.
 	if leaderID == 0 {
-		ns.leaderlessSince.CompareAndSwap(0, h.leaderlessNow())
+		ns.leaderlessSince.CompareAndSwap(0, now)
 	} else {
 		ns.leaderlessSince.Store(0)
 	}

@@ -1215,7 +1215,9 @@ func (w *stepWorker) drainAndHandleReadIndex(shardID uint64, node *Node) {
 // a listener that reacts to a leadership change by stopping the shard would
 // re-enter nodesMu.Lock() on this very goroutine. The (leader, term) pair is
 // captured here, so what the listener eventually sees is the state at detection
-// time, not a later re-read.
+// time, not a later re-read. So is the raft peer, which names the start of the
+// replica the notification is about: the shard can be stopped and started again
+// before the dispatcher delivers it (see Callback).
 func (w *stepWorker) publishLeaderChange(shardID uint64, node *Node) {
 	if w.callback == nil || node.peer == nil {
 		return
@@ -1223,7 +1225,7 @@ func (w *stepWorker) publishLeaderChange(shardID uint64, node *Node) {
 	// One consistent triple: the readiness published below belongs to exactly
 	// the (leader, term) pair published first.
 	currentLeader, term, readReady := node.peer.LeaderTermReady()
-	if !w.publishLeaderUpdate(shardID, currentLeader, term) {
+	if !w.publishLeaderUpdate(shardID, node, currentLeader, term) {
 		return
 	}
 	if readReady {
@@ -1235,7 +1237,7 @@ func (w *stepWorker) publishLeaderChange(shardID uint64, node *Node) {
 // differs from the last published pair, and reports whether the published pair
 // now IS (currentLeader, term) — which is what publishLeaderReady requires, so
 // readiness is never announced for a pair the listener has not been told of.
-func (w *stepWorker) publishLeaderUpdate(shardID, currentLeader, term uint64) bool {
+func (w *stepWorker) publishLeaderUpdate(shardID uint64, node *Node, currentLeader, term uint64) bool {
 	// Compare the (leader, term) PAIR: a same-leader re-election at a higher
 	// term (leader unchanged, term advanced) is a real leadership event that
 	// keying on the leader ID alone would silently swallow.
@@ -1260,8 +1262,9 @@ func (w *stepWorker) publishLeaderUpdate(shardID, currentLeader, term uint64) bo
 	// (queue full) re-publish on the next tick instead of losing the event.
 	// This is why the queue-full policy for leadership is retry, not drop.
 	cb := w.callback
+	peer := node.peer
 	if !w.listeners.dispatch(func() {
-		cb.OnLeaderUpdated(shardID, currentLeader, term)
+		cb.OnLeaderUpdated(peer, shardID, currentLeader, term)
 	}) {
 		slog.Warn("leader update notification deferred: listener queue full",
 			"shard_id", shardID,
@@ -1290,8 +1293,9 @@ func (w *stepWorker) publishLeaderReady(shardID uint64, node *Node, leaderID, te
 	}
 	cb := w.callback
 	replicaID := node.replicaID
+	peer := node.peer
 	if !w.listeners.dispatch(func() {
-		cb.OnLeaderReady(shardID, replicaID, leaderID, term)
+		cb.OnLeaderReady(peer, shardID, replicaID, leaderID, term)
 	}) {
 		slog.Warn("leader ready notification deferred: listener queue full",
 			"shard_id", shardID,
@@ -1376,8 +1380,9 @@ func (w *stepWorker) fireCampaign(shardID uint64, node *Node, term uint64) {
 	}
 	cb := w.callback
 	replicaID := node.ReplicaID()
+	peer := node.peer
 	if !w.listeners.dispatch(func() {
-		cb.OnCampaignLaunched(shardID, replicaID, term)
+		cb.OnCampaignLaunched(peer, shardID, replicaID, term)
 	}) {
 		slog.Error("campaign notification dropped: listener queue full",
 			"shard_id", shardID,

@@ -75,6 +75,10 @@ const listenerQueueSize = 1024
 // code. They are also unordered with respect to each other (they run on three
 // different worker tiers).
 //
+// Nor is there one against UnloadNode: a notification can be delivered after
+// its node was unloaded and the same replica was loaded again. The leader and
+// campaign notifications name their node's raft peer for that (see Callback).
+//
 // # Queue-full policy
 //
 // dispatch NEVER blocks the producing worker. Blocking would reintroduce the
