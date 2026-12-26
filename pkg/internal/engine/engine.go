@@ -946,7 +946,10 @@ type SnapshotRequestOption struct {
 	// OverrideCompaction controls whether CompactionOverhead is used.
 	OverrideCompaction bool
 
-	// Exported marks this snapshot as an export operation on the metadata.
+	// Exported says that the caller asked for an export. RequestSnapshot copies
+	// it into the request, and nothing reads it there: ExportPath alone makes
+	// the save write an export, and the snapshot metadata does not record that
+	// there was one.
 	Exported bool
 
 	// RequestKey identifies the requester waiting on this snapshot. It is

@@ -56,11 +56,11 @@ func run(args []string) error {
 		quicraft.WithNextWireWindow())
 	if err == nil {
 		_ = h.Close()
-		return errors.New("NewHost accepted WithNextWireWindow in an ordinary executable")
+		return errors.New("host creation accepted WithNextWireWindow in an ordinary executable")
 	}
 	var typed *quicraft.NextWireWindowOutsideTestError
 	if !errors.Is(err, quicraft.ErrNextWireWindowOutsideTest) || !errors.As(err, &typed) {
-		return fmt.Errorf("NewHost error = %v (%T), want *NextWireWindowOutsideTestError", err, err)
+		return fmt.Errorf("host creation error = %v (%T), want *NextWireWindowOutsideTestError", err, err)
 	}
 	for _, dir := range []string{cfg.WALDir, cfg.NodeHostDir} {
 		if _, statErr := os.Stat(dir); !errors.Is(statErr, os.ErrNotExist) {
