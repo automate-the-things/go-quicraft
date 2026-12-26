@@ -30,7 +30,8 @@ type catchUpFixture struct {
 	t        *testing.T
 	p        *Peer
 	promoted int   // calls of BeforePromote
-	ended    int   // calls of Ended
+	appended int   // calls of Ended without an error
+	ended    int   // calls of Ended with an error
 	err      error // what Ended received
 }
 
@@ -54,8 +55,17 @@ func (f *catchUpFixture) start() {
 		Key:           catchUpKey,
 		Abandoned:     func() bool { return false },
 		BeforePromote: func() bool { f.promoted++; return true },
-		Ended:         func(err error) { f.ended++; f.err = err },
+		Ended:         f.end,
 	})
+}
+
+func (f *catchUpFixture) end(err error) {
+	if err == nil {
+		f.appended++
+		return
+	}
+	f.ended++
+	f.err = err
 }
 
 // tick runs one leader tick and everything it leads to, and returns what
@@ -168,6 +178,9 @@ func TestCatchUp_PromotesAfterAShortLastRound(t *testing.T) {
 	f.ack(held)
 	committed := f.tick()
 	f.wantVoter()
+	if f.appended != 1 {
+		t.Fatalf("told %d times that the promotion is in the log, want 1", f.appended)
+	}
 	if len(committed) != 1 || committed[0].Key != catchUpKey || committed[0].Type != proto.EntryConfigChange {
 		t.Fatalf("committed %+v, want the one promotion with its key", committed)
 	}
@@ -395,7 +408,7 @@ func TestCatchUp_EndsWithoutPromotion(t *testing.T) {
 			Change:        proto.ConfigChange{Type: proto.AddNode, ReplicaID: 2, Address: "addr2"},
 			Abandoned:     func() bool { return abandoned },
 			BeforePromote: func() bool { f.promoted++; return true },
-			Ended:         func(err error) { f.ended++; f.err = err },
+			Ended:         f.end,
 		})
 		f.tick()
 		f.wantRunning("before the caller left")
