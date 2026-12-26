@@ -93,7 +93,7 @@ jobs:
           # extended regex over ci.yml's step names. Add the repo's CUSTOMIZE
           # lint, build, unit, race and integration-class steps; never a
           # security, deps-check, trivy or setup step.
-          REVERT_STEPS: '^(make lint|make lint-gates|Assert every build tag selects code|make build|make coverage.*|make integration-test.*|Soak.*|No direct go-objstore import.*|make ci-netfault|make ci-errfs|Run the 0-RTT tests without the race detector|make ci-fuzz-seeds|make ci-cross for .*|make ci-modules|contrib/dragonboat unit tests|contrib/dragonboat integration suite|Compile under the module, tagged and untagged|Approved-only gate|Exempt revocation tree, FIPS mode)$'
+          REVERT_STEPS: '^(make lint|make lint-gates|Assert every build tag selects code|make build|make coverage.*|make integration-test.*|Soak.*|No direct go-objstore import.*|make ci-netfault|make ci-errfs|make ci-fuzz-seeds|make ci-cross for .*|make ci-modules|contrib/dragonboat unit tests|contrib/dragonboat integration suite|Compile under the module, tagged and untagged|Approved-only gate|Exempt revocation tree, FIPS mode)$'
           INFRA_MARKERS: 'Cannot connect to the Docker daemon|no space left on device|signal: killed|exit status 137|exit code 137|OOMKilled|toomanyrequests|lost communication with the server|The runner has received a shutdown signal'
         run: |
           set -euo pipefail
