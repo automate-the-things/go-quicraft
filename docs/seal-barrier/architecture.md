@@ -357,7 +357,10 @@ already holds. Known limit (tracked in #1659): the barrier cannot tell an
 honest restart from a replay at or above the floor, so after a restart the
 floor stays where the record holds it until the next `Rotate`; and the
 `StatePersister` can be handed an epoch that unseal has not verified, so it
-must not raise the record from what it receives. Do not derive it from the epochs live WAL
+must not raise the record from what it receives. Waits for the owner: whether
+the barrier reports each durable rotation, the host's own included, to the
+embedder through a new hook. Such a hook reports nothing after an `Unseal`, the
+rotation `Unseal` makes at a restart included. Do not derive it from the epochs live WAL
 segments or retained snapshots reference, such as the engine's global
 safe-purge floor: that is the value for `PurgeEpochsBefore`, it lags the current
 epoch, and every replayed sealed state at or above it is accepted.
