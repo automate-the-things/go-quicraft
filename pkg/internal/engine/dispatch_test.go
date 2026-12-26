@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
+	"github.com/jeremyhahn/go-quicraft/pkg/internal/raft"
 )
 
 // unloadOnLeaderCallback is an engine Callback that reacts to a leadership
@@ -35,8 +36,8 @@ type unloadOnLeaderCallback struct {
 	unloads atomic.Int64
 }
 
-func (c *unloadOnLeaderCallback) OnLeaderUpdated(shardID, leaderID, term uint64) {
-	c.testCallback.OnLeaderUpdated(shardID, leaderID, term)
+func (c *unloadOnLeaderCallback) OnLeaderUpdated(peer *raft.Peer, shardID, leaderID, term uint64) {
+	c.testCallback.OnLeaderUpdated(peer, shardID, leaderID, term)
 	c.once.Do(func() {
 		c.engine.UnloadNode(shardID)
 		c.unloads.Add(1)
