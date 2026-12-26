@@ -17,9 +17,11 @@ is step 2 on its own, using the current CA.
 - **New handshakes only.** Every handshake that starts after `ReloadMTLS`
   returns uses the new material, inbound and outbound. An established
   connection keeps the session it was authenticated with until it closes and
-  reconnects. A reload never tears down a live connection. A session ticket
-  issued before a reload does not resume after it, so every reconnect after a
-  reload is a full handshake verified against the new pool.
+  reconnects. A reload never tears down a live connection. No TLS session
+  is resumed between members (no session tickets, no client session cache), so
+  every reconnect after a reload is a full handshake verified against the new
+  pool; when `RevocationConfig` is set, its leaf is also checked for
+  revocation.
 - **All or nothing.** The new material is validated before anything changes.
   A refused reload returns `*MTLSReloadError` and leaves the old material in
   force.

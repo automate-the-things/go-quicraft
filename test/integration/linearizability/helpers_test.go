@@ -25,6 +25,7 @@ import (
 	"maps"
 	"math/rand/v2"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -1663,6 +1664,10 @@ func partitionPlan(rng *rand.Rand, phases, numNodes int) []partitionPhase {
 func TestPartitionPlan_RunsEveryKind(t *testing.T) {
 	for seed := range uint64(1000) {
 		plan := partitionPlan(rand.New(rand.NewPCG(seed, 0x1466)), 4, 5)
+		// A logged seed replays a failure only when it draws the same plan again.
+		if again := partitionPlan(rand.New(rand.NewPCG(seed, 0x1466)), 4, 5); !reflect.DeepEqual(plan, again) {
+			t.Fatalf("seed %d planned %v, then %v", seed, plan, again)
+		}
 		seen := make([]bool, partitionKinds)
 		for _, ph := range plan {
 			seen[ph.kind] = true

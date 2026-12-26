@@ -18,6 +18,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -330,5 +331,59 @@ func TestRemoveData_RefusesStartAndSecondRemovalWhileRunning(t *testing.T) {
 	}
 	if err := r.start(create); !errors.Is(err, ErrReplicaRetired) {
 		t.Fatalf("StartShard after RemoveData: err = %v, want %v", err, ErrReplicaRetired)
+	}
+}
+
+// TestRelocate_PendingRemoveDataRefused: a replica whose RemoveData has not
+// finished is not relocated. The refusal writes no record and leaves the
+// removal pending; once the removal intent is gone, the same call with the
+// same copy moves the replica.
+func TestRelocate_PendingRemoveDataRefused(t *testing.T) {
+	root, d := newRelocateDirs(t)
+	dirA, dirB := filepath.Join(root, "a"), filepath.Join(root, "b")
+	seedRelocateReplica(t, d, dirA, true)
+	copyTree(t, dirA, dirB)
+	h := newRelocateHost(t, d)
+	defer mustCloseHost(t, h)
+
+	bootBefore, ok, err := h.logdb.GetBootstrap(relocateShard, relocateReplica)
+	if err != nil || !ok || bootBefore.DataDir != dirA {
+		t.Fatalf("bootstrap record before the call = %+v, %v, %v; want DataDir %s", bootBefore, ok, err, dirA)
+	}
+	snapBefore, err := h.logdb.GetSnapshot(relocateShard, relocateReplica)
+	if err != nil {
+		t.Fatalf("GetSnapshot before the call: %v", err)
+	}
+	snapDir := engine.ReplicaSnapshotDir(shardSnapshotBaseDir("", dirA, relocateShard), relocateShard, relocateReplica)
+	if err := h.writeRemoveDataIntent(relocateShard, relocateReplica, snapDir); err != nil {
+		t.Fatalf("writeRemoveDataIntent: %v", err)
+	}
+
+	res, err := h.RelocateReplica(relocateShard, relocateReplica, dirB)
+	var re *RelocateReplicaError
+	if !errors.As(err, &re) || re.Op != "pending RemoveData" || !errors.Is(err, ErrInvalidOperation) {
+		t.Fatalf("RelocateReplica with a pending RemoveData = %+v, %v; want *RelocateReplicaError with Op %q matching ErrInvalidOperation",
+			res, err, "pending RemoveData")
+	}
+	if res.Changed {
+		t.Fatalf("the refused RelocateReplica = %+v, want Changed false", res)
+	}
+	bootAfter, ok, err := h.logdb.GetBootstrap(relocateShard, relocateReplica)
+	if err != nil || !ok || !reflect.DeepEqual(bootAfter, bootBefore) {
+		t.Fatalf("bootstrap record after the refusal = %+v, %v, %v; want %+v", bootAfter, ok, err, bootBefore)
+	}
+	snapAfter, err := h.logdb.GetSnapshot(relocateShard, relocateReplica)
+	if err != nil || !reflect.DeepEqual(snapAfter, snapBefore) {
+		t.Fatalf("snapshot record after the refusal = %+v, %v; want %+v", snapAfter, err, snapBefore)
+	}
+	if p, pending, err := h.readRemoveDataIntent(relocateShard, relocateReplica); err != nil || !pending || p != snapDir {
+		t.Fatalf("removal intent after the refusal = %q, %v, %v; want %q pending", p, pending, err, snapDir)
+	}
+
+	if err := h.clearRemoveDataIntent(relocateShard, relocateReplica); err != nil {
+		t.Fatalf("clearRemoveDataIntent: %v", err)
+	}
+	if res, err := h.RelocateReplica(relocateShard, relocateReplica, dirB); err != nil || !res.Changed {
+		t.Fatalf("RelocateReplica after the intent was cleared = %+v, %v; want changed", res, err)
 	}
 }

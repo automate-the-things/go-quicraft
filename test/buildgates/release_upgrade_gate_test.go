@@ -27,9 +27,9 @@ func TestReleaseUpgradeGateRunsBeforeReleaseBody(t *testing.T) {
 	for _, line := range strings.Split(strings.TrimRight(recipe[1], "\n"), "\n") {
 		steps = append(steps, strings.TrimSpace(line))
 	}
-	want := []string{"$(release-preflight)", "$(release-wire-gate)", "$(release-upgrade-gate)", "$(release-body)"}
+	want := []string{"$(release-lock)", "$(release-preflight)", "$(release-wire-gate)", "$(release-upgrade-gate)", "$(release-body)", "$(release-unlock)"}
 	if strings.Join(steps, " ") != strings.Join(want, " ") {
-		t.Errorf("release-candidate runs %q, want %q: the checks of the version, the branch, the tree and main come first (#1465), and the upgrade test runs after the wire gate and before release-body writes anything", steps, want)
+		t.Errorf("release-candidate runs %q, want %q: the release lock is taken first and removed last (#1720), the checks of the version, the branch, the tree and main come next (#1465), and the upgrade test runs after the wire gate and before release-body writes anything", steps, want)
 	}
 
 	def := regexp.MustCompile(`(?m)^release-upgrade-gate = (?:.*\\\n)*.*\n`).FindString(mk)

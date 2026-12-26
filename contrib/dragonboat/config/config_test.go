@@ -284,6 +284,35 @@ func TestConfig_ToQuicraft_UnsetCompactionOverheadSmallSnapshotEntries(t *testin
 	}
 }
 
+func TestConfig_ToQuicraft_DisableAutoCompactionsSnapshotEntriesOne(t *testing.T) {
+	// The overhead is derived from the interval, so the interval must be
+	// raised to quicraft's minimum first: an overhead derived from 1 is 0,
+	// which SetDefaults replaces with a value above the interval.
+	c := Config{
+		ShardID:                1,
+		ReplicaID:              1,
+		ElectionRTT:            10,
+		HeartbeatRTT:           1,
+		SnapshotEntries:        1,
+		DisableAutoCompactions: true,
+	}
+	if err := c.Validate(); err != nil {
+		t.Fatalf("shim Validate failed: %v", err)
+	}
+
+	qc := c.ToQuicraft()
+	if qc.SnapshotEntries != 2 {
+		t.Errorf("SnapshotEntries: got %d, want 2", qc.SnapshotEntries)
+	}
+	if qc.CompactionOverhead != 1 {
+		t.Errorf("CompactionOverhead: got %d, want 1", qc.CompactionOverhead)
+	}
+	qc.SetDefaults()
+	if err := qc.Validate(); err != nil {
+		t.Errorf("quicraft Validate failed after SetDefaults: %v", err)
+	}
+}
+
 func TestConfig_ToQuicraft_UnsetCompactionOverheadLargeSnapshotEntries(t *testing.T) {
 	// When SnapshotEntries exceeds quicraft's default overhead, the
 	// conversion uses quicraft's DefaultCompactionOverhead unchanged.

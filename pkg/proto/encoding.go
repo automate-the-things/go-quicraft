@@ -184,18 +184,8 @@ func mapSize(m map[uint64]string) int {
 	return sz
 }
 
-// sortedKeys returns the keys of a map[uint64]string sorted ascending.
-func sortedKeys(m map[uint64]string) []uint64 {
-	keys := make([]uint64, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Slice(keys, func(i, j int) bool { return keys[i] < keys[j] })
-	return keys
-}
-
-// sortedBoolKeys returns the keys of a map[uint64]bool sorted ascending.
-func sortedBoolKeys(m map[uint64]bool) []uint64 {
+// sortedKeys returns the keys of m sorted ascending.
+func sortedKeys[V any](m map[uint64]V) []uint64 {
 	keys := make([]uint64, 0, len(m))
 	for k := range m {
 		keys = append(keys, k)
@@ -331,7 +321,7 @@ func boolMapSize(m map[uint64]bool) int {
 func putBoolMap(buf []byte, m map[uint64]bool) int {
 	binary.LittleEndian.PutUint32(buf, uint32(len(m)))
 	offset := 4
-	for _, k := range sortedBoolKeys(m) {
+	for _, k := range sortedKeys(m) {
 		binary.LittleEndian.PutUint64(buf[offset:], k)
 		offset += 8
 		putBool(buf[offset:], m[k])
