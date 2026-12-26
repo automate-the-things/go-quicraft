@@ -85,6 +85,11 @@ also fails a case whose curl command line carries the token.
      host-Docker list); a push to main never takes it and keeps its main-only
      or pool lists; unset, empty or invalid changes nothing; a pull request,
      a fork and a hosted selection never take it.
+  P. ci-template v1.88.0 (2026-12-26): on a pull request
+     and a push to main CI_PR_RUNNER_LABEL is appended to every self-hosted
+     list, beside the pool label; a merge_group run, a fork, a hosted
+     selection and the main-only lists never take it; unset, empty or
+     invalid changes nothing.
 
 Run: python3 -I software/templates/github-actions/testdata/runner-select-tests.py
 """
@@ -175,7 +180,7 @@ def jobs(*js, total=None):
 
 
 def run(resp, server="https://github.com", hs="10", c1="10", c2="10", event="push", head="", ref="refs/heads/main", private="false",
-        ml="", mld="", pool="balanced", ql=None, run_d="5"):
+        ml="", mld="", pool="balanced", ql=None, run_d="5", pl=None):
     with tempfile.TemporaryDirectory() as d:
         d = pathlib.Path(d)
         (d / "bin").mkdir()
@@ -200,6 +205,8 @@ def run(resp, server="https://github.com", hs="10", c1="10", c2="10", event="pus
             env["POOL"] = pool
         if ql is not None:
             env["QL"] = ql
+        if pl is not None:
+            env["PL"] = pl
         p = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", str(d / "step.sh")],
                            env=env, capture_output=True, text=True, timeout=60)
         outs = dict(l.split("=", 1) for l in (d / "out").read_text().splitlines() if "=" in l)
@@ -647,6 +654,33 @@ case("Q14 off github.com, label set: no selection, no label",
 case("Q15 merge_group with the main labels and the queue label: queue lists only, never the main-only label",
      pool(h=10, s1=0), QSELF, QSELF_D, ["queue runner label merge-queue"], ['"m1'], event="merge_group", ref=QREF,
      ml="m1", mld="m1-docker", ql="merge-queue")
+
+# P. v1.88.0 (2026-12-26): CI_PR_RUNNER_LABEL.
+V88 = "ci-template v1.88.0"
+PSELF = '["self-hosted","linux","x64","bigdisk","pr-tier"]'
+PSELF_D = '["self-hosted","linux","x64","bigdisk-docker","pr-tier"]'
+PR = dict(event="pull_request", head="o/r", ref="refs/pull/1/merge")
+case("P1 pull request, CI_PR_RUNNER_LABEL set: the label beside each pool label, with a notice; no queue label",
+     pool(h=10, s1=0), PSELF, PSELF_D, ["a pull_request run", "the label pr-tier", V88], ["merge-queue\"", V82], pl="pr-tier", ql="merge-queue", **PR)
+case("P2 push to main, label set: the label beside each pool label",
+     pool(h=10, s1=0), PSELF, PSELF_D, ["a push run", V88], [V82], pl="pr-tier", ql="merge-queue")
+case("P3 merge_group, both labels set: the queue label only, never pr-tier",
+     pool(h=10, s1=0), QSELF, QSELF_D, [V82], ["pr-tier", V88], event="merge_group", ref=QREF, pl="pr-tier", ql="merge-queue")
+case("P4 merge_group, only CI_PR_RUNNER_LABEL set: the pool lists, never pr-tier",
+     pool(h=10, s1=0), SELF, SELF_D, [], ["pr-tier", V88], event="merge_group", ref=QREF, pl="pr-tier")
+case("P5 pull request, label unset: unchanged", pool(h=10, s1=0), SELF, SELF_D, [], [V88], **PR)
+case("P6 push to main, label empty: unchanged", pool(h=10, s1=0), SELF, SELF_D, [], [V88], pl="")
+case("P7 pull request, an invalid label: unchanged, with a warning",
+     pool(h=10, s1=0), SELF, SELF_D, ["CI_PR_RUNNER_LABEL=", "is not a runner label", V88], ["::notice::runner selection: a pull_request run"], pl='bad","x', **PR)
+case("P8 push to main with the main-only labels: the main-only lists, never pr-tier",
+     pool(h=9), '["self-hosted","linux","x64","m1"]', '["self-hosted","linux","x64","m1-docker"]',
+     ["main-only runners"], ["pr-tier", V88], calls=0, ml="m1", mld="m1-docker", pl="pr-tier")
+case("P9 a fork's pull request, label set: hosted, no label",
+     pool(h=9), HOSTED, HOSTED, [], ["pr-tier", V88], calls=0, event="pull_request", head="f/r", ref="refs/pull/1/merge", pl="pr-tier")
+case("P10 pull request, label set, hosted below its share: hosted, no label",
+     pool(h=2, s1=5), HOSTED, HOSTED, [], ["pr-tier", V88], pl="pr-tier", **PR)
+case("P11 pull request, CI_RUNNER_POOL=self-hosted: the label beside each pool label",
+     pool(h=0), PSELF, PSELF_D, [V88], [], calls=0, pool="self-hosted", pl="pr-tier", **PR)
 
 print(f"{'ALL PASS' if not FAILS else f'{FAILS} FAILED'}")
 sys.exit(1 if FAILS else 0)
