@@ -133,7 +133,23 @@ commits since the version tag before it.
 **A failed gate uses no number.** A run that fails before the tags are pushed
 leaves no tag, and the next green commit gets the same number. A draft it left
 is deleted and made again under that number. The workflow reports a failed
-release as an issue.
+release as an issue. The tags made before this order, from `v1.0.34-alpha` on,
+have no release where their gates failed after the tag was made. They stay as
+they are: no tag is moved or deleted.
+
+**The random fuzz search is a release gate.** For each package with a fuzz
+target, the gate runs the seeds and the committed corpus, then a short random
+search (`make ci-fuzz-mutation`). CI on a push to `main` runs no fuzz
+target, so a green `main` can still meet a red gate. The finding is fixed, and
+the next green commit is released. The other fuzz runs gate no release: the
+weekly and manual runs of `ci.yml` replay the seeds and the corpus
+(`fuzz-seeds`), `consensus-nightly.yml` searches `pkg/internal/raft`,
+`pkg/internal/session` and `pkg/internal/engine` for longer every night, and
+`fuzz.yml` and `batch.yml` search when started by hand.
+
+**Nobody approves an automatic alpha.** The owner approved the publishes of
+green pushes as a whole. A candidate or a final version is cut only on the
+owner's word.
 
 **Commits between two releases share the next number.** One release runs at a
 time and one waits. A newer green commit replaces the one that waits, so a
@@ -237,7 +253,7 @@ actual modules and signature verification with a temporary test key.
 
 | # | What must be true | Proof | Exists |
 |---|---|---|---|
-| 14 | The long fault-injection run passes: 60 machine-hours, different seeds, no violation and no "unknown" | A run of `make ci-fault-linearizability` on `<rc>` for that time, and its record | the suite, not the long run or the record |
+| 14 | The long fault-injection run passes: 60 machine-hours, different seeds, no violation and no "unknown" | `candidate-evidence.yml`, started by hand on `<rc>`: `make candidate-evidence` as 12 jobs of 5 hours, joined into `docs/testing/rc-evidence/<rc>.md` ([testing](../testing/infrastructure.md#release-candidate-evidence)) | yes |
 | 15 | A cluster upgrades from rc.2 to `<rc>` on its own data, under load, with and without encryption | The `upgrade` job of `release-gates.yml`, which `release.yml` calls; `make test-upgrade` on the tag | yes |
 | 16 | It is no slower than rc.2 on the append, commit and apply paths | `make bench-compare BASELINE=v1.0.0-rc.2` on a quiet machine, with benchstat. A loss above 5% is explained or fixed | yes |
 | 17 | go-qrdb is green on it | In go-qrdb, on a branch that requires `<rc>`: `make build`, `make lint`, `make test`, `make integration-test`, `make integration-test-features` | in go-qrdb |
@@ -260,6 +276,6 @@ and all of B and C again.
 | # | What must be true | Proof | Exists |
 |---|---|---|---|
 | 19 | go-enclave has a public release: its types are part of go-quicraft's public API | The release | no |
-| 20 | Nothing but `VERSION`, the changelog and `docs/` changed since `<rc>` | A comparison with `<rc>`. If anything else changed, cut a new candidate and repeat B and C | by hand |
+| 20 | Nothing but `VERSION`, the changelog and `docs/` changed since `<rc>` | `scripts/check-rc-evidence.sh`, run by `make release`. If anything else changed, cut a new candidate and repeat B and C | yes |
 | 21 | Formats are frozen from this release | `TestWireLayoutGolden`, and a disk-format gate that treats v1.0.0 as the frozen baseline | only `TestWireLayoutGolden` |
 | 22 | The owner signs off | Then `make release VERSION=v1.0.0` | by hand |

@@ -417,6 +417,50 @@ invariant within 4000 steps:
 | 363 | 960 | committed entries durable: leader 2 of term 4 lacks committed index 25 |
 | 1021 | 785 | committed entries durable: leader 4 of term 3 lacks committed index 22 |
 
+### Release candidate evidence
+
+`make candidate-evidence` runs, in rounds until `EVIDENCE_SECONDS` have passed:
+the linearizability suite under live faults (`make ci-fault-linearizability`),
+fresh simulated cluster seeds, `make ci-netfault` and mutation fuzzing. The
+first round always runs whole. `EVIDENCE_SEED` is the base of every seed and
+`EVIDENCE_JOB` numbers the job, so parallel jobs need different values of both,
+with the bases at least a million apart.
+The logs and `job-<n>.json` go to `EVIDENCE_OUT`.
+
+`candidate-evidence.yml` runs it for a candidate as 12 jobs of 5 hours, each on
+seeds of its own. Start it by hand on the candidate's tag, which must contain
+the workflow:
+
+```sh
+gh workflow run candidate-evidence.yml --ref vX.Y.Z-rc.N
+```
+
+It refuses any other ref. Each job uploads its result and logs, passed or
+failed. The last job joins the results into the record, shows it in the run's
+summary and uploads it as `<tag>.md`. The workflow commits nothing: a person
+commits that file as `docs/testing/rc-evidence/<tag>.md`. "Re-run failed jobs"
+may repeat a job that was lost without a result. Two results of one job fail
+the record, and a run cannot be repeated as a whole: start a new one.
+
+A run is evidence for one commit, so it refuses a tree with uncommitted
+changes. It counts passes: a skipped suite, a fault case without a Porcupine
+verdict, or zero operations fails the job, and so does a suite that hangs or a
+fuzz target that ran for less than the time asked. The
+two tests of the lease probe itself record no history and need no verdict. A
+fault case may skip a round that could not test its property, but it must pass
+in another round of the job.
+
+`scripts/candidate-evidence.py record` joins the job files into
+`docs/testing/rc-evidence/<tag>.md`. It writes a failing record when a job is
+missing, doubled, unreadable, failed, ran another commit or shares a seed with
+another job, and when the jobs add up to less than 60 machine-hours.
+
+`make release` runs `scripts/check-rc-evidence.sh`. A stable version is refused
+unless the newest `-rc.N` tag of that version has a passing record of at least
+60 machine-hours for its own commit, and only `VERSION`, `CHANGELOG.md`,
+`changelog.d/` and `docs/` changed since the tag. Pre-release versions need no
+record.
+
 ## Shared test packages
 
 | Directory | What it is |
