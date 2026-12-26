@@ -354,7 +354,8 @@ func NewCachedDiskStateMachine(inner DiskStateMachine, cfg CacheConfig) (*Cached
 - Affected keys are invalidated before the inner `Update` and repopulated after,
   so a racing `Lookup` gets a miss, not a stale hit. An `Update` error leaves
   them invalidated.
-- The cache is cleared on `Open`, `RecoverFromSnapshot` and `Close`. Values are
+- The cache is cleared on `Close` and on an `Open` or `RecoverFromSnapshot` that
+  succeeds. Values are
   copied on the way in and out.
 - `GetHash` delegates to the inner store, or returns `*InvalidCacheConfigError`
   if it does not implement `Hasher`.
