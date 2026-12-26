@@ -603,3 +603,108 @@ func TestCRLIssuerCoverage_RestartAfterDropNeedsOldCRLRemoved(t *testing.T) {
 	}
 	requireVerdict(t, c, leafNew, false, nil)
 }
+
+// certSignOnly returns a self-signed CA with ca's name and key whose keyUsage
+// asserts keyCertSign but not cRLSign.
+func certSignOnly(t *testing.T, ca *testCA) *x509.Certificate {
+	t.Helper()
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(4),
+		RawSubject:            ca.cert.RawSubject,
+		NotBefore:             time.Now().Add(-time.Minute),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &ca.key.PublicKey, ca.key)
+	if err != nil {
+		t.Fatalf("create certSign-only CA: %v", err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatalf("parse certSign-only CA: %v", err)
+	}
+	return cert
+}
+
+// TestCRLIssuerCoverage_SignerWithoutCRLSignRefused pins RFC 5280 section
+// 6.3.3 (f): a CRL is refused when the keyUsage of the CA that signed it lacks
+// cRLSign. The same file loads under a certificate that differs only in
+// asserting the bit, so neither the name nor the signature is the cause.
+func TestCRLIssuerCoverage_SignerWithoutCRLSignRefused(t *testing.T) {
+	ca := newTestCA(t)
+	noCRLSign := certSignOnly(t, ca)
+	leaf := ca.issueLeaf(t, coverageLeafA)
+	path := writeCRLFile(t, t.TempDir(), "ca.crl", ca.createCRL(t, coverageRevokedA))
+	if err := leaf.CheckSignatureFrom(noCRLSign); err != nil {
+		t.Fatalf("setup: the certSign-only CA must verify the leaf: %v", err)
+	}
+
+	refusing := NewChecker(Config{Mode: ModeCRL, CRLPaths: []string{path}}, noCRLSign)
+	err := refusing.ReloadCRLs()
+	var sigErr *CRLSignatureError
+	if !errors.As(err, &sigErr) {
+		t.Fatalf("ReloadCRLs = %v (%T), want *CRLSignatureError", err, err)
+	}
+	if sigErr.Path != path || !errors.Is(sigErr.Err, ErrCRLSignature) {
+		t.Fatalf("CRLSignatureError = {%q, %v}, want {%q, ErrCRLSignature}", sigErr.Path, sigErr.Err, path)
+	}
+	requireVerdict(t, refusing, leaf, false, ErrCRLStale)
+
+	accepting := NewChecker(Config{Mode: ModeCRL, CRLPaths: []string{path}}, ca.cert)
+	if err := accepting.ReloadCRLs(); err != nil {
+		t.Fatalf("ReloadCRLs under the cRLSign certificate: %v", err)
+	}
+	requireVerdict(t, accepting, leaf, false, nil)
+}
+
+// noRevAvailLeaf issues a leaf carrying the noRevAvail extension (RFC 9608):
+// OID 2.5.29.56, non-critical, with a NULL value.
+func noRevAvailLeaf(t *testing.T, ca *testCA, serial int64) *x509.Certificate {
+	t.Helper()
+	tmpl := *ca.issueLeaf(t, serial)
+	tmpl.ExtraExtensions = []pkix.Extension{{Id: asn1.ObjectIdentifier{2, 5, 29, 56}, Value: asn1.NullBytes}}
+	der, err := x509.CreateCertificate(rand.Reader, &tmpl, ca.cert, tmpl.PublicKey, ca.key)
+	if err != nil {
+		t.Fatalf("create noRevAvail leaf: %v", err)
+	}
+	leaf, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatalf("parse noRevAvail leaf: %v", err)
+	}
+	return leaf
+}
+
+// TestCRLIssuerCoverage_NoRevAvailLeafCheckedAsAnyOther records that the
+// checker gives the noRevAvail extension of RFC 9608 no meaning: such a leaf
+// is looked up like any other, so it is refused when revoked and when no
+// revocation source covers its issuer.
+func TestCRLIssuerCoverage_NoRevAvailLeafCheckedAsAnyOther(t *testing.T) {
+	ca, other := newTestCA(t), newTestCA(t)
+	leaf := noRevAvailLeaf(t, ca, coverageLeafA)
+	revoked := noRevAvailLeaf(t, ca, coverageRevokedA)
+	uncovered := noRevAvailLeaf(t, other, coverageLeafB)
+
+	t.Run("crl", func(t *testing.T) {
+		path := writeCRLFile(t, t.TempDir(), "ca.crl", ca.createCRL(t, coverageRevokedA))
+		c := NewChecker(Config{Mode: ModeCRL, CRLPaths: []string{path}}, ca.cert, other.cert)
+		if err := c.ReloadCRLs(); err != nil {
+			t.Fatalf("ReloadCRLs: %v", err)
+		}
+		requireVerdict(t, c, leaf, false, nil)
+		requireVerdict(t, c, revoked, true, nil)
+		requireVerdict(t, c, uncovered, false, ErrNoCRLForIssuer)
+	})
+	t.Run("ocsp", func(t *testing.T) {
+		skipOCSPUnderFIPS(t, true)
+		srv := newSerialOCSPResponderRevoking(t,
+			map[int64]*testCA{coverageLeafA: ca, coverageRevokedA: ca},
+			map[int64]bool{coverageRevokedA: true})
+		c := NewChecker(Config{Mode: ModeOCSP, OCSPResponderURL: srv.URL, OCSPTimeoutSeconds: 30}, ca.cert, other.cert)
+		defer c.Stop()
+		requireVerdict(t, c, leaf, false, nil)
+		requireVerdict(t, c, revoked, true, nil)
+		requireVerdict(t, c, uncovered, false, ErrOCSPUnavailable)
+	})
+}

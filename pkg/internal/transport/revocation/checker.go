@@ -1763,7 +1763,7 @@ func (c *Checker) queryOCSP(cert, issuerCert *x509.Certificate) (bool, time.Time
 	// Build the OCSP request using golang.org/x/crypto/ocsp.
 	//
 	// Nonce note: this x/crypto/ocsp version cannot attach a nonce
-	// extension (RFC 8954) — CreateRequest's RequestOptions carries only a
+	// extension (RFC 8954, RFC 9654) — CreateRequest's RequestOptions carries only a
 	// Hash field and no extension support — so request/response binding via
 	// nonce is not possible here. Replay protection instead relies on the
 	// freshness validation below (validateOCSPFreshness): a captured "good"
