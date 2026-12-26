@@ -265,8 +265,11 @@ func retryAttempts(ctx context.Context, per time.Duration, pick func() int,
 // attemptRetryable reports whether err, returned by one bounded attempt,
 // may be retried: a leadership move (ErrNotLeader, ErrDropped), a refusal
 // (ErrRejected), a read before a new leader committed in its term
-// (ErrReadIndexNotReady), or the attempt's own deadline (ErrTimeout or
-// context.DeadlineExceeded) while the parent ctx is still live.
+// (ErrReadIndexNotReady), a new voter the leader gave up on
+// (ErrVoterNotCaughtUp: a loaded machine can take longer than the election
+// timeout to connect it, and the next add goes on from the observer), or the
+// attempt's own deadline (ErrTimeout or context.DeadlineExceeded) while the
+// parent ctx is still live.
 func attemptRetryable(ctx context.Context, err error) bool {
 	if ctx.Err() != nil {
 		return false
@@ -274,6 +277,7 @@ func attemptRetryable(ctx context.Context, err error) bool {
 	return errors.Is(err, ErrNotLeader) || errors.Is(err, ErrRejected) ||
 		errors.Is(err, ErrDropped) || errors.Is(err, ErrTimeout) ||
 		errors.Is(err, ErrReadIndexNotReady) ||
+		errors.Is(err, ErrVoterNotCaughtUp) ||
 		errors.Is(err, context.DeadlineExceeded)
 }
 
