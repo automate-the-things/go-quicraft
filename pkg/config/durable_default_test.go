@@ -37,7 +37,6 @@ var durabilityWeakeningFields = map[string]string{
 // records here, whether it weakens durability.
 var durabilityNeutralFields = map[string]string{
 	"AllowZeroDeploymentID":                          "cluster identity check",
-	"TransportConfig.Enable0RTT":                     "handshake latency; early data is refused",
 	"TransportConfig.DisableCompression":             "wire compression",
 	"TransportConfig.TransportDisabled":              "no transport at all",
 	"TransportConfig.RevocationConfig.AllowSoftFail": "certificate revocation",

@@ -5,3 +5,5 @@
 #
 # #1706 (owner-approved): RelocateReplica's LogDB support, record type 0x10.
 v1.0.0-rc.2 github.com/jeremyhahn/go-quicraft/pkg/logdb - LogDB.RelocateNode: added
+# #1734 (owner-approved): company ruling 2130; the early-data option had no effect.
+v1.0.0-rc.2 github.com/jeremyhahn/go-quicraft/pkg/config - TransportConfig.Enable0RTT: removed

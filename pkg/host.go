@@ -14873,7 +14873,6 @@ func buildTransportConfig(hc config.HostConfig) transport.Config {
 		ListenAddress:             hc.ListenAddress,
 		AdvertiseAddress:          hc.RaftAddress,
 		DeploymentID:              hc.DeploymentID,
-		Enable0RTT:                tc.Enable0RTT,
 		StreamPoolSize:            tc.StreamPoolSize,
 		MaxStreamPoolSize:         tc.MaxStreamPoolSize,
 		MaxSnapshotReceiveRate:    tc.MaxSnapshotReceiveRate,

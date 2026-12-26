@@ -555,7 +555,7 @@
 # v1.61: each push to main gets its own concurrency group, main-push-<sha>, so a later push no longer cancels an earlier commit's run.
 # v1.60: a selection tie goes self-hosted; preflight and the selection go self-hosted only on a push to main or a same-repository pull request (the rule landed in #1207).
 # LOCAL against v1.67 (kept on purpose):
-# - The CUSTOMIZE full-tier suites (netfault, errfs, zero-rtt, cross-arch,
+# - The CUSTOMIZE full-tier suites (netfault, errfs, cross-arch,
 #   modules, contrib-dragonboat, fips) copied CI_FULL_TIER's expression, so
 #   they take the v1.67 one, as integration does (netfault,
 #   contrib-dragonboat and fips also need integration): a pull_request runs
@@ -575,7 +575,7 @@
 #   request whose changed files match CLUSTERPROOF_PATTERN (preflight's
 #   clusterproof output); CI Gate checks it as `clusterproof`, skipped only
 #   when not selected. A failing run uploads the harness log.
-# - LOCAL (CI wave 1): errfs, zero-rtt, modules and clusterproof are steps
+# - LOCAL (CI wave 1): errfs, modules and clusterproof are steps
 #   of one toolchain-suites job, each under its old job's `if:`; CI Gate
 #   checks it as `suites`, skipped only where both a `full` and a
 #   `clusterproof` skip pass. cross-arch is one job over its five targets.
@@ -646,7 +646,7 @@
 # The history of v1.30 and older (down to v1.6) left this header with v1.87.0:
 # GitHub refuses a workflow file of about 512 KB. It is in this file at
 # commit 58cc57ac5.
-# go-quicraft: errfs, zero-rtt, cross-arch and modules need no skipped job, so
+# go-quicraft: errfs, cross-arch and modules need no skipped job, so
 # each carries the draft guard itself, as integration does.
 # v1.5 (2026-08-18): triggers narrowed to `[main]`. The template shipped
 # `[master, main, develop]` with a "CUSTOMIZE" note, so 15 of 20 repos still
@@ -724,7 +724,7 @@
 
 # >>> CUSTOMIZE (go-quicraft)
 # go-quicraft runs the v1.24 tiers. The pr tier (preflight, image)
-# runs on every event. The full tier (integration, netfault, errfs, zero-rtt,
+# runs on every event. The full tier (integration, netfault, errfs,
 # cross-arch, modules, contrib-dragonboat, fips) runs on push to main, on
 # the merge queue (v1.67), nightly, on workflow_dispatch and on a PR labelled
 # ci:full; its jobs carry
@@ -5807,11 +5807,9 @@ jobs:
         if: always()
         run: rm -f "$RUNNER_TEMP/gomodauth.env"
 
-  # LOCAL (CI wave 1): four suites on one runner and one toolchain image
+  # LOCAL (CI wave 1): these suites on one runner and one toolchain image
   # setup, each step under the if: its own job had:
   # - errfs: the WAL under injected I/O failures (full tier).
-  # - zero-rtt: the 0-RTT replay policy, the one suite run without -race
-  #   (full tier).
   # - modules: every module in the tree, discovered rather than declared
   #   (full tier).
   # - clusterproof (LOCAL #1302): three replica processes, a random one
@@ -5821,10 +5819,10 @@ jobs:
   #   transport or the harness (CLUSTERPROOF_PATTERN), not only with ci:full.
   # The job runs when either condition holds (the OR of the full tier and
   # the clusterproof condition), and CI Gate passes its skip only where it
-  # passed the four old jobs' skips. A failed suite fails the job; the later
+  # passed the old jobs' skips. A failed suite fails the job; the later
   # suites still run, and the last step names each failed suite.
   toolchain-suites:
-    name: Toolchain suites [errfs, 0-RTT, modules, cluster proof, toolchain image]
+    name: Toolchain suites [errfs, modules, cluster proof, toolchain image]
     runs-on: ${{ github.server_url == 'https://github.com' && fromJSON(needs.preflight.outputs.runner_docker) || 'bigdisk' }}   # the preflight runner selection, as integration
     # v1.26: never on a draft PR. v1.29.3, v1.30: only on the schedule
     # guard's `run`. v1.67: CI_FULL_TIER's expression, the full tier (a
@@ -6024,17 +6022,6 @@ jobs:
         if: ${{ !cancelled() && env.TOOLCHAIN_IMAGE != '' && (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/deps-bump') && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')) && !github.event.pull_request.draft && needs.preflight.outputs.verdict == 'run' && needs.preflight.outputs.docs_only != 'true' }}
         run: scripts/in-toolchain-image.sh "$TOOLCHAIN_IMAGE" make ci-errfs
 
-      # The only suite without -race. TestSnapshotOver0RTTRejected drives quic-go's
-      # DialAddrEarly, and quic-go has an unsynchronised private field on that
-      # path that the detector reports. No production path uses DialEarly, and
-      # Enable0RTT is off by default. The test does not skip under the
-      # detector, and the -race runs execute it too; this run checks it without
-      # the detector's reports. Full tier, as the zero-rtt job was.
-      - name: Run the 0-RTT tests without the race detector
-        id: zero-rtt
-        if: ${{ !cancelled() && env.TOOLCHAIN_IMAGE != '' && (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/deps-bump') && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')) && !github.event.pull_request.draft && needs.preflight.outputs.verdict == 'run' && needs.preflight.outputs.docs_only != 'true' }}
-        run: scripts/in-toolchain-image.sh "$TOOLCHAIN_IMAGE" "go test -count=1 -run 0RTT ./pkg/internal/transport/"
-
       # contrib/ and the benchmark harnesses under test/performance/ are separate
       # Go modules that replace or require the root, so a root change can break
       # them. The module list is discovered, and MODULE_FLOOR fails the target
@@ -6112,7 +6099,6 @@ jobs:
         if: ${{ failure() }}
         env:
           ERRFS: ${{ steps.errfs.outcome }}
-          ZERO_RTT: ${{ steps.zero-rtt.outcome }}
           MODULES: ${{ steps.modules.outcome }}
           CLUSTERPROOF: ${{ steps.clusterproof.outcome }}
           UPGRADE_TAGS: ${{ steps.upgrade-tags.outcome }}
@@ -6121,7 +6107,6 @@ jobs:
         run: |
           failed=
           [ "$ERRFS" != failure ] || failed="$failed errfs"
-          [ "$ZERO_RTT" != failure ] || failed="$failed zero-rtt"
           [ "$MODULES" != failure ] || failed="$failed modules"
           [ "$CLUSTERPROOF" != failure ] || failed="$failed clusterproof"
           [ "$UPGRADE_TAGS" != failure ] || failed="$failed upgrade-tags"
@@ -7509,7 +7494,7 @@ jobs:
     # check line below; remove none of the template's jobs. v1.30: lint
     # joins; publish-images is the one job outside the gate (see its comment).
     # LOCAL (#1302): clusterproof joins the needs. LOCAL (CI wave 1):
-    # toolchain-suites carries errfs, zero-rtt, modules and clusterproof.
+    # toolchain-suites carries errfs, modules and clusterproof.
     needs: [preflight, toolchain, row, lint, image, unit, coverage, lint-gates, integration-image, integration, soak, netfault, toolchain-suites, fuzz-seeds, cross-arch, contrib-dragonboat, fips, openraft-tls, signatures, template-harness, gitleaks]   # v1.80 gitleaks; v1.85.0 toolchain, integration-image; LOCAL (#1506) openraft-tls
     steps:
       # v1.70 (the Codex review of go-xkms #2518): a held pull request run (a
@@ -7705,7 +7690,7 @@ jobs:
           check gitleaks    "${{ needs.gitleaks.result }}" diff   # v1.80
           # >>> CUSTOMIZE (go-quicraft)
           check netfault    "${{ needs.netfault.result }}" full
-          # LOCAL (CI wave 1): errfs, zero-rtt and modules (full) and
+          # LOCAL (CI wave 1): errfs and modules (full) and
           # clusterproof (LOCAL #1302, path-scoped on a pull request), each
           # a step under its old job's if:.
           check toolchain-suites "${{ needs.toolchain-suites.result }}" suites

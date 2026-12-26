@@ -507,13 +507,11 @@ type QUICTransport struct {
 	lastZeroShardLog      atomic.Int64
 	lastSpoofedSourceLog  atomic.Int64
 	lastSnapshotRejectLog atomic.Int64
-	lastZeroRTTLog        atomic.Int64
 
 	recvBudgetDrops     atomic.Uint64
 	zeroShardDrops      atomic.Uint64
 	spoofedSourceClears atomic.Uint64
 	snapshotStreamDrops atomic.Uint64
-	zeroRTTRefusals     atomic.Uint64
 
 	// peerFrameRejections counts every frame a peer's decoder refused
 	// (QUICStreamErrFrameRejected). The warning below it is rate-limited, and
@@ -674,12 +672,6 @@ func NewQUICTransport(
 		InitialStreamReceiveWindow: initialStreamReceiveWindow,
 		MaxStreamReceiveWindow:     maxStreamReceiveWindow,
 		MaxConnectionReceiveWindow: connectionReceiveWindow(cfg.MaxMessageReceiveMemory, cfg.MaxIncomingConnections),
-		// Allow0RTT yields no early data: it needs a resumed TLS session,
-		// and none is resumed between members (buildMTLSTLS). The receive
-		// path refuses early data in any case, because it is replayable
-		// (RFC 9001 Section 8). Config.Validate() ensures MTLSConfig is
-		// set when Enable0RTT is true (returns ErrInsecure0RTT otherwise).
-		Allow0RTT: cfg.Enable0RTT,
 	}
 
 	shutdownCtx, shutdownCancel := context.WithCancel(context.Background())

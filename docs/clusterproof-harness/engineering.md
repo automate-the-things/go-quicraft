@@ -104,7 +104,7 @@ with `-clusterproof.readers=0`, twice: the baseline must pass, and
 `-clusterproof.ack-before-commit` must fail on missing acknowledgements.
 
 CI also runs `make test-clusterproof` in the toolchain image, as a step of the
-`toolchain-suites` job ("Toolchain suites [errfs, 0-RTT, modules, cluster
+`toolchain-suites` job ("Toolchain suites [errfs, modules, cluster
 proof, toolchain image]"). The step runs on every push to main, in the merge
 queue, on the weekly schedule and on a manual run on main. On a pull request
 that is not a draft it runs with the `ci:full` label, or when a changed file

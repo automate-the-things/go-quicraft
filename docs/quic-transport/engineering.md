@@ -38,11 +38,9 @@ authenticated. The properties that made QUIC the right substrate:
   reconnect costs one certificate flight and one handshake signature per side;
   TLS 1.3 resumption without early data saves no round trip.
 
-`Enable0RTT` has no effect. Early data needs a resumed TLS session, and members
-resume none, so no connection carries early data whatever the value. The option
-is still accepted and still requires `MTLSConfig`. The receive path still
-refuses any message frame or snapshot that arrived over 0-RTT, as a second line
-of defence: 0-RTT data is replayable (RFC 9001 §8).
+Early data (0-RTT) is not available. It needs a resumed TLS session, and members
+resume none; no setting enables it, and the listener's `quic.Config` leaves
+`Allow0RTT` false. 0-RTT data is replayable (RFC 9001 §8).
 
 The transport is implemented in `pkg/internal/transport/` as a concrete
 `QUICTransport` type. There is no `Transport` interface: the `Host` holds
@@ -306,7 +304,7 @@ the code stays distinct per verdict because that is the protocol contract.
 | `0x7` | `QUICErrInboundIdle` | Reclaimed after `inboundIdleRetention` with no frames |
 | `0x8` | `QUICErrPeerRemoved` | A committed membership change removed this peer; sent on its inbound connections only |
 | `0x9` | `QUICErrDialIdentity` | The peer did not present the identity bound to the destination: a fresh dial that failed the pin, or a pooled connection whose peer is no longer bound at the address (`replaceUnboundPeer`) |
-| `0xA` | `QUICErrPeerProof` | The peer-verification exchange refused the peer: no proof, a proof the hook refused, a late frame, or a connection that used 0-RTT (see [Peer verification](#peer-verification)) |
+| `0xA` | `QUICErrPeerProof` | The peer-verification exchange refused the peer: no proof, a proof the hook refused, or a late frame (see [Peer verification](#peer-verification)) |
 | `0xB` | `QUICErrMemberClosed` | `CloseMember` closed this member's connections; it stays a member and its next connection runs the handshake and peer proof again. The end that closes does not count a proof exchange it cut as a refusal; nor does a remote dialer whose exchange it ends: that is a lost connection (`errPeerProofConnLost`), a failed dial that is not remembered, so its next send dials at once. The dialer still records a refusal, and waits its 1 s `dialRefusalCooldown`, if its own hook refused or failed, or if its stream reported the close and the connection's context did not follow within `peerProofLostGrace` (100 ms). Only `0xA` is a refusal by the peer |
 
 Stream-level codes: `QUICStreamErrReceiverGone` (`0x1`) means this receiver has
@@ -342,8 +340,8 @@ unknown flag.
 - **Accept side.** `handleConnection` runs it on the connection's own
   goroutine, never on the accept loop, bounded by `DialTimeout`, before the
   stream loop: no stream reaches `handleStream` before the peer has passed. A
-  first stream that holds anything but a proof frame, a frame that does not
-  arrive in time, or a connection that used 0-RTT is refused.
+  first stream that holds anything but a proof frame, or a frame that does not
+  arrive in time, is refused.
 - **Bounds.** Every `Prove` and `Verify` call runs under the exchange's
   context; a hook that does not return is left on its own goroutine and the
   peer is refused (`PeerVerificationTimedOut`). One transport has at most 256
@@ -489,7 +487,6 @@ qcfg := &quic.Config{
     MaxStreamReceiveWindow:     maxStreamReceiveWindow,     // 8 MB
     MaxConnectionReceiveWindow: connectionReceiveWindow(
         cfg.MaxMessageReceiveMemory, cfg.MaxIncomingConnections), // derived
-    Allow0RTT: cfg.Enable0RTT,
 }
 ```
 
@@ -830,7 +827,6 @@ handleStream(...)
     |   |-- if flags & FlagSnapshot:
     |   |       handoffToSnapSem: release streamSem, non-blocking acquire snapSem
     |   |       handleSnapshotStream, return
-    |   |-- if conn.ConnectionState().Used0RTT: refuse (replayable), return
     |   |-- handleMessageFrame(conn, stream, length, flags)
     v
 handleMessageFrame(...)
@@ -906,7 +902,7 @@ line there puts a write syscall on the raft receive path and serializes every
 other log call in the process behind it. Each is gated by `LogSampled` at
 `protocolViolationLogInterval` (10 s) and paired with an unconditional counter
 (`recvBudgetDrops`, `zeroShardDrops`, `spoofedSourceClears`,
-`snapshotStreamDrops`, `zeroRTTRefusals`, `peerFrameRejections`) so the sampled
+`snapshotStreamDrops`, `peerFrameRejections`) so the sampled
 line can carry the true total. The rate-limit stamps are per transport instance,
 not package-global: many transports run in one process during tests and
 in-process multi-node deployments.
@@ -985,7 +981,7 @@ What remains, and why it is safe: a log, metric or identity resolver on a path
 that drops messages (an unresolved target, a full queue, an unsendable
 message, an identity mismatch) holds nothing, so an abnormal exit there loses
 only messages that Raft retransmits. A log on a stream-teardown path
-(protocol violation, 0-RTT refusal, drain failure) runs while every stream
+(protocol violation, drain failure) runs while every stream
 resource is still owned by a defer.
 
 ### Stream isolation (data vs snapshot)
@@ -1226,16 +1222,13 @@ queued after the snapshot was recorded) is logged and counted as `io_error`,
 but does not fire `OnSnapshotRejected`: that event fires only for a transfer
 that did not complete. A handler that returns no error (a duplicate or a
 declined snapshot) is not counted. The reason comes from a closed label set (`shutdown`, `concurrency_limit`, `memory_budget`, `liveness`,
-`malformed`, `io_error`, `policy`, `unauthorized`, `not_accepting`). The set is
+`malformed`, `io_error`, `unauthorized`, `not_accepting`). The set is
 closed deliberately: the label
 feeds Prometheus, and a per-transfer string would create unbounded child series.
 A silent return would leave the sender waiting out its ack timeout with no local
 record of why the transfer never landed. A transfer that ends early (the peer
 closes the stream, or the transport stops) fires `OnSnapshotRejected` and logs a
 warning, but does not increment the counter.
-
-**0-RTT snapshots are refused** under the `policy` reason, for the same replay
-reason message frames are.
 
 **Rate-limit bounds:** A per-chunk sleep is capped at `maxRateLimitChunkSleep`
 (5 s) so a pathologically small configured rate cannot compute a multi-day sleep
@@ -1496,8 +1489,7 @@ at-rest side.
   `TestNoResumption_ProductionClientIgnoresTickets`,
   `TestReloadMTLS_NoResumptionBeforeOrAfterReload`,
   `TestCloseMember_ReconnectIsFullHandshake`). With no resumed session there is
-  no early data either, whatever `Enable0RTT` says
-  (`TestEnable0RTTYieldsNoEarlyData`).
+  no early data either (`TestEarlyData_ReconnectingNodeSendsNone`).
 - **Live reload**: the server config, client config and own leaf form one
   `tlsPair` in an `atomic.Pointer`. The listener is created once with
   `GetConfigForClient` returning the current pair's server config. Each dial
@@ -1799,7 +1791,6 @@ is dropped at Debug level and counted as `unresolved_target`.
 | `SendBatchMaxSize`              | int           | 64 KB          | Initial capacity of pooled send buffers; it does not cap a batch |
 | `UDPRecvBufSize`                | int           | 7 MB           | `SO_RCVBUF`; 0 takes the default, a negative value skips the `setsockopt`, but `quic-go` still tries to raise a smaller buffer to 7 MiB |
 | `UDPSendBufSize`                | int           | 7 MB           | `SO_SNDBUF`; 0 takes the default, a negative value skips the `setsockopt`, but `quic-go` still tries to raise a smaller buffer to 7 MiB |
-| `Enable0RTT`                    | bool          | false          | No effect: members resume no TLS session, so there is no early data; still accepted, still requires `MTLSConfig` |
 | `DisableCompression`            | bool          | false          | Disable Snappy compression           |
 | `TransportDisabled`             | bool          | false          | Skip mTLS validation and skip building the transport (same effect as `WithoutTransport()`) |
 
@@ -1838,7 +1829,7 @@ label values from them creates unbounded Prometheus child series.
 
 | Counter | Reasons |
 |---------|---------|
-| `IncSnapshotsRejected` | `shutdown`, `concurrency_limit`, `memory_budget`, `liveness`, `malformed`, `io_error`, `policy`, `unauthorized`, `not_accepting` |
+| `IncSnapshotsRejected` | `shutdown`, `concurrency_limit`, `memory_budget`, `liveness`, `malformed`, `io_error`, `unauthorized`, `not_accepting` |
 | `IncMessagesDropped` | `unresolved_target`, `queue_full`, `stream_unavailable`, `write_failed`, `marshal_failed`, `protocol_violation`, `unsendable`, `peer_rejected`, `identity_mismatch` |
 
 `shardID` is 0 for `IncSnapshotsRejected` when the transfer was rejected before
@@ -1852,7 +1843,7 @@ Beyond the metrics interface, `QUICTransport` keeps unconditional atomic
 counters for the sampled diagnostics (`PeerFrameRejections()` and
 `PeerRefusals()` are exported;
 `recvBudgetDrops`, `zeroShardDrops`, `spoofedSourceClears`,
-`snapshotStreamDrops` and `zeroRTTRefusals` are reported inside the sampled log
+and `snapshotStreamDrops` are reported inside the sampled log
 lines), plus `ConnectionCount()`, `StreamCount()` and `SendQueueCount()`.
 
 ## Test strategy
