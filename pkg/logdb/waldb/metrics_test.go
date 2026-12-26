@@ -208,6 +208,35 @@ func TestWALMetrics_NoSyncSkipsFsync(t *testing.T) {
 	}
 }
 
+// TestWALMetrics_CloseReportsTheSegmentClose checks that Close reports one
+// fsync latency for the one segment it closes, and none under noSync.
+func TestWALMetrics_CloseReportsTheSegmentClose(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		noSync bool
+		want   int
+	}{
+		{name: "synced", want: 1},
+		{name: "noSync", noSync: true, want: 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			sink := &countingMetrics{}
+			db := openWALMetricsDB(ctx, t, sink, tt.noSync)
+			if err := db.SaveState(walMetricsUpdate(ctx, t)); err != nil {
+				t.Fatalf("SaveState: %v", err)
+			}
+			base := sink.snapshot()
+			if err := db.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+			if got := sink.snapshot().delta(base); got != (metricsCounts{fsync: tt.want}) {
+				t.Errorf("Close reported %+v, want %d fsync latencies and nothing else", got, tt.want)
+			}
+		})
+	}
+}
+
 // TestWALMetrics_ClosedDBReportsNothing checks (e): after Close, SaveState
 // returns logdb.ErrClosed and calls no sink method.
 func TestWALMetrics_ClosedDBReportsNothing(t *testing.T) {

@@ -599,8 +599,14 @@ replicas are not exposed by this one's key):
    its WAL with and a `snapFn` that returns the `(epoch, fileSize, err)` of
    `quicraft.ReencryptSnapshotFileSized` for each snapshot, so the migrated record
    carries the re-encrypted file's size ([log storage](../log-storage/user.md),
-   [snapshots](../snapshots/user.md)). If the copy fails or is interrupted,
-   delete the destination and start again: a partial copy opens without an error.
+   [snapshots](../snapshots/user.md)). If the copy fails part way or is
+   interrupted, delete the partial destination before you try again: a
+   partial copy opens without an error, and a second run refuses a
+   destination that is not empty. Delete it only if you know that it was
+   absent or empty before the run that failed. A run refused because the
+   destination was not empty (`dest-not-empty`) or locked (`ErrDirLocked`)
+   wrote nothing there. After either, and after any other `open-dest` error,
+   check what that directory holds before you delete anything.
 3. Verify the destination, swap it into place, and persist the new barrier's
    sealed blob (`SealedRootKeyData`). If you keep a `MinEpoch` record, start a
    new one for the new barrier, set to the new barrier's `CurrentEpoch()`.
