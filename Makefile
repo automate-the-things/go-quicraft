@@ -530,6 +530,22 @@ ci-fault-linearizability:
 	$(GO) test -v -race -count=1 -tags='integration quicraft_netfault' -timeout=1800s -p 1 \
 		-run '^TestFaults_' $(FAULT_LIN_PKGS)
 
+# The long fault run of a release candidate (docs/plans/1466.md slice 5): the
+# consensus nightly's suites in rounds for EVIDENCE_SECONDS, from
+# EVIDENCE_SEED (default: the clock, printed in the result). It writes
+# $(EVIDENCE_OUT)/job-$(EVIDENCE_JOB).json. A candidate needs 12 jobs of
+# 5 hours on its tag, each with its own EVIDENCE_JOB and EVIDENCE_SEED;
+# scripts/candidate-evidence.py record joins them.
+EVIDENCE_SECONDS ?= 18000
+EVIDENCE_JOB ?= 1
+EVIDENCE_SEED ?= $(shell date +%s)000001
+EVIDENCE_OUT ?= $(BUILD_DIR)/candidate-evidence
+
+.PHONY: candidate-evidence
+candidate-evidence:
+	python3 scripts/candidate-evidence.py run --seconds "$(EVIDENCE_SECONDS)" --job "$(EVIDENCE_JOB)" \
+		--base-seed "$(EVIDENCE_SEED)" --out "$(EVIDENCE_OUT)"
+
 # ============================================================================
 # Benchmarks
 # ============================================================================
@@ -2748,6 +2764,18 @@ release-upgrade-gate = @$(release-lock-hold) if test -n "$$REL_REMOTE" && git re
 	printf '%s\n' "$$tested" > "$$tested_file" || { echo "ERROR: could not record the tested commit. Nothing has been written."; exit 1; }; \
 	fi
 
+# release-evidence-gate runs scripts/check-rc-evidence.sh in release, after
+# release-wire-gate and before release-body: a stable version needs a passing
+# candidate run (make candidate-evidence) recorded for its newest candidate's
+# commit, and no change since but VERSION, the changelog and docs/. The
+# candidate is chosen among the release remote's tags as release-wire-gate
+# fetched them into refs/release-baseline/, never a local-only tag. An empty
+# or unresolved $$REL_REMOTE, or a $$REL_VERSION not of the target's form, is
+# left to release-body, which refuses it.
+release-evidence-gate = @if test -n "$$REL_REMOTE" && git remote get-url "$$REL_REMOTE" >/dev/null 2>&1 && printf '%s\n' "$$REL_VERSION" | grep -Eq -- "$$REL_PATTERN"; then \
+	bash scripts/check-rc-evidence.sh "$$REL_VERSION" refs/release-baseline || exit 1; \
+	fi
+
 # release-alpha cuts nothing and always refuses: release-on-push.yml publishes
 # every alpha, after its release gates passed (#1961).
 release-alpha:
@@ -2809,6 +2837,7 @@ release:
 	$(release-lock)
 	$(release-preflight)
 	$(release-wire-gate)
+	$(release-evidence-gate)
 	$(release-body)
 	$(release-unlock)
 
