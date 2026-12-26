@@ -66,6 +66,7 @@ func TestHostClose_CloseInflight_LostQuorum(t *testing.T) {
 	// which the unreachable replica 2 is needed for every commit and read.
 	addCtx, addCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer addCancel()
+	stopReplica2 := standInReplica(t, h, 1, 2)
 	rs, err := h.RequestAddNode(addCtx, 1, 2, "127.0.0.1:9999", 0)
 	if err != nil {
 		t.Fatalf("RequestAddNode: %v", err)
@@ -78,6 +79,7 @@ func TestHostClose_CloseInflight_LostQuorum(t *testing.T) {
 	case <-addCtx.Done():
 		t.Fatal("RequestAddNode did not complete")
 	}
+	stopReplica2()
 	rs.Release()
 	// deliverProposal completes the result before it decrements pendingOps,
 	// so wait for the membership operation's count to drain before the
