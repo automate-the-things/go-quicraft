@@ -817,10 +817,17 @@ Host.Close()
   |     and joined into Close's error
   |  3. Stop key rotation: close(keyRotStopC), <-keyRotDone
   |  4. Stop the pending-request sweeper: close(sweepStopC), <-sweepDone
-  |  5. Close the leader-exec router: local callers get ErrStopped, handlers
+  |  5. Close the leader-exec router: local callers still waiting get
+  |     ErrStopped, whatever their handler returns later; handlers
   |     serving remote callers see their context end, and Close waits for them;
-  |     a remote caller whose handler ended so is answered as deposed and
-  |     retries on the next leader
+  |     a remote caller whose handler returned its context's error is
+  |     answered as deposed and retries on the next leader, as is any
+  |     result once the replica no longer leads the term (Close hands
+  |     leadership over first). Close refused host calls at step 1, so a
+  |     handler that returns another error (an ErrClosed from a host call)
+  |     while the replica still leads is a handler failure: the caller,
+  |     local or remote, gets *LeaderHandlerError, except a local caller
+  |     whose wait this step ended first
   |  6. engine.Stop() (ordered, below), then wait for wire-version switches
   |     in progress
   |  7. transportSender.Wait(): join snapshot sends the step workers started
