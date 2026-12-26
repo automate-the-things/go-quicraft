@@ -57,6 +57,10 @@ FUZZ_TARGETS = ("fuzz-raft", "fuzz-session", "fuzz-engine")
 # What Go prints when a fuzz target ends on its own deadline, not on a finding.
 FUZZ_DEADLINE = re.compile(r"^\s+context deadline exceeded$", re.M)
 FUZZ_FINDING = re.compile(r"Failing input written to|seed corpus entry")
+# The time a fuzz target has run, by its own count: Go prints a rounded
+# time.Duration ("9s", "1m0s", "1h0m0s") every 3 seconds and once at the end.
+FUZZ_ELAPSED = re.compile(r"^fuzz: elapsed: ((?:\d+h)?(?:\d+m)?\d+s),", re.M)
+DURATION = re.compile(r"(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?")
 
 # What the jobs must add up to; scripts/check-rc-evidence.sh asks the same.
 MIN_SECONDS = 60 * 3600
@@ -96,6 +100,21 @@ def changes():
     """What the checkout holds beyond its commit: changed files and new sources."""
     return git("status", "--porcelain", "--untracked-files=no") + \
         git("ls-files", "--others", "--exclude-standard", "--", "*.go", "go.mod", "go.sum")
+
+
+def duration(text):
+    """The seconds of a Go duration in whole hours, minutes and seconds."""
+    parts = DURATION.fullmatch(text)
+    if not text or not parts:
+        raise ValueError(f"{text!r} is not a duration in whole hours, minutes and seconds")
+    hours, minutes, seconds = (int(n or 0) for n in parts.groups())
+    return hours * 3600 + minutes * 60 + seconds
+
+
+def fuzzed_for(text):
+    """The seconds the last status line of one fuzz target's output names."""
+    printed = FUZZ_ELAPSED.findall(text)
+    return duration(printed[-1]) if printed else 0
 
 
 def tests(text, result):
@@ -214,16 +233,24 @@ class Job:
         elif missing:
             self.fail(f"live-fault suites: no test passed in {', '.join(missing)}", log, "make ci-netfault")
 
-    def fuzz(self, _):
-        clean = True
+    def fuzz(self, rnd):
+        clean, asked = True, duration(self.args.fuzz_time)
         for target in FUZZ_TARGETS:
+            # Asked before each target, so a job outlasts its budget by one
+            # suite timeout at most. A round cut here does not count.
+            if rnd > 0 and self.spent():
+                return
             log = self.log(target)
             rc = execute(["make", target, f"FUZZ_TIME={self.args.fuzz_time}"], log,
                          self.args.suite_timeout)
             text = read(log)
             # One "==> <package> <target>" line per fuzz target, then its counts.
             runs = text.split("==> ")[1:]
-            if rc == 0 and runs and all(re.search(r"^fuzz: elapsed: .*execs: [1-9]", r, re.M) for r in runs):
+            fuzzed = runs and all(re.search(r"^fuzz: elapsed: .*execs: [1-9]", r, re.M) for r in runs)
+            # The fuzzing clock starts before the -fuzztime deadline is set, so
+            # a target that ran its whole time never prints less than it.
+            short = [f"{r.splitlines()[0]} for {fuzzed_for(r)}s" for r in runs if fuzzed_for(r) < asked]
+            if rc == 0 and fuzzed and not short:
                 continue
             clean = False
             if rc not in (0, 124) and FUZZ_DEADLINE.search(text) and not FUZZ_FINDING.search(text):
@@ -231,7 +258,10 @@ class Job:
                 # no finding, but not a clean round either.
                 print(f"::warning::{target} ended on its deadline with no failing input", flush=True)
                 continue
-            if rc == 0:
+            if rc == 0 and fuzzed:
+                self.fail(f"{target} fuzzed {', '.join(short)}, not the {asked}s asked for", log,
+                          f"make {target} FUZZ_TIME={self.args.fuzz_time}")
+            elif rc == 0:
                 self.fail(f"{target} fuzzed nothing", log, f"make {target}")
             else:
                 self.fail(f"{target} (exit {rc})", log, f"make {target}, with the failing input the log names")
@@ -254,6 +284,11 @@ class Job:
 def run(args):
     if args.seconds < 1 or args.job < 1 or args.base_seed < 1:
         sys.exit("candidate-evidence: --seconds, --job and --base-seed must be positive")
+    try:
+        if duration(args.fuzz_time) < 1:
+            raise ValueError("it must be positive")
+    except ValueError as err:
+        sys.exit(f"candidate-evidence: --fuzz-time: {err}")
     commit = git("rev-parse", "HEAD")
     if changes():
         sys.exit("candidate-evidence: the tree has changes, so the run would not be evidence for its commit")
@@ -308,12 +343,15 @@ def load(path):
 
 def record(args):
     jobs, problems = [], []
-    for name in sorted(os.listdir(args.jobs_dir)):
-        if re.fullmatch(r"job-\d+\.json", name):
+    # Subdirectories too: each attempt of a job has its own, so a second result
+    # of one job number stands beside the first and fails the record.
+    paths = sorted(os.path.join(d, name) for d, _, names in os.walk(args.jobs_dir) for name in names)
+    for path in paths:
+        if re.fullmatch(r"job-\d+\.json", os.path.basename(path)):
             try:
-                jobs.append(load(os.path.join(args.jobs_dir, name)))
+                jobs.append(load(path))
             except (OSError, ValueError) as err:
-                problems.append(f"{name} is not a job's result: {err}")
+                problems.append(f"{os.path.relpath(path, args.jobs_dir)} is not a job's result: {err}")
     jobs.sort(key=lambda j: j["job"])
     if [j["job"] for j in jobs] != list(range(1, args.jobs + 1)):
         problems.append(f"the run has jobs {[j['job'] for j in jobs]}, not 1 to {args.jobs}")
@@ -366,7 +404,7 @@ def main():
     p.add_argument("--base-seed", type=int, required=True)
     p.add_argument("--job", type=int, default=1)
     p.add_argument("--sim-seconds", type=int, default=600, help="fresh simulation seeds per round")
-    p.add_argument("--fuzz-time", default="60s", help="per fuzz target and round")
+    p.add_argument("--fuzz-time", default="60s", help="per fuzz target and round, as 90s or 1m30s")
     p.add_argument("--suite-timeout", type=int, default=2400, help="seconds one make target may take before it fails")
     p.add_argument("--out", required=True)
     p.set_defaults(run=run)

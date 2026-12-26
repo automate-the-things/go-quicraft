@@ -253,7 +253,7 @@ actual modules and signature verification with a temporary test key.
 
 | # | What must be true | Proof | Exists |
 |---|---|---|---|
-| 14 | The long fault-injection run passes: 60 machine-hours, different seeds, no violation and no "unknown" | `make candidate-evidence` on `<rc>` as 12 jobs of 5 hours, joined into `docs/testing/rc-evidence/<rc>.md` ([testing](../testing/infrastructure.md#release-candidate-evidence)) | the run, the record and the gate that reads it, not the workflow that starts the jobs |
+| 14 | The long fault-injection run passes: 60 machine-hours, different seeds, no violation and no "unknown" | `candidate-evidence.yml`, started by hand on `<rc>`: `make candidate-evidence` as 12 jobs of 5 hours, joined into `docs/testing/rc-evidence/<rc>.md` ([testing](../testing/infrastructure.md#release-candidate-evidence)) | yes |
 | 15 | A cluster upgrades from rc.2 to `<rc>` on its own data, under load, with and without encryption | The `upgrade` job of `release-gates.yml`, which `release.yml` calls; `make test-upgrade` on the tag | yes |
 | 16 | It is no slower than rc.2 on the append, commit and apply paths | `make bench-compare BASELINE=v1.0.0-rc.2` on a quiet machine, with benchstat. A loss above 5% is explained or fixed | yes |
 | 17 | go-qrdb is green on it | In go-qrdb, on a branch that requires `<rc>`: `make build`, `make lint`, `make test`, `make integration-test`, `make integration-test-features` | in go-qrdb |

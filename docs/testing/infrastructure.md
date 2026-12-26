@@ -427,9 +427,25 @@ first round always runs whole. `EVIDENCE_SEED` is the base of every seed and
 with the bases at least a million apart.
 The logs and `job-<n>.json` go to `EVIDENCE_OUT`.
 
+`candidate-evidence.yml` runs it for a candidate as 12 jobs of 5 hours, each on
+seeds of its own. Start it by hand on the candidate's tag, which must contain
+the workflow:
+
+```sh
+gh workflow run candidate-evidence.yml --ref vX.Y.Z-rc.N
+```
+
+It refuses any other ref. Each job uploads its result and logs, passed or
+failed. The last job joins the results into the record, shows it in the run's
+summary and uploads it as `<tag>.md`. The workflow commits nothing: a person
+commits that file as `docs/testing/rc-evidence/<tag>.md`. "Re-run failed jobs"
+may repeat a job that was lost without a result. Two results of one job fail
+the record, and a run cannot be repeated as a whole: start a new one.
+
 A run is evidence for one commit, so it refuses a tree with uncommitted
 changes. It counts passes: a skipped suite, a fault case without a Porcupine
-verdict, or zero operations fails the job, and so does a suite that hangs. The
+verdict, or zero operations fails the job, and so does a suite that hangs or a
+fuzz target that ran for less than the time asked. The
 two tests of the lease probe itself record no history and need no verdict. A
 fault case may skip a round that could not test its property, but it must pass
 in another round of the job.

@@ -143,6 +143,13 @@ func TestReleaseNeedsCandidateEvidence(t *testing.T) {
 		{name: "a job checked nothing", record: edit("| 18000 | 1000 |", "| 18000 | 0 |"), refusal: "no operations checked"},
 		{name: "a job names no seeds", record: edit("| 2000000000001000001..2000000000001000009 |", "| none |"), refusal: "does not name its seeds"},
 		{name: "a job repeated", record: edit("| 2 | pass | 18000 | 1000 | 2000000000002000001..", "| 2 | pass | 18000 | 1000 | 2000000000001000001.."), refusal: "repeats the seeds"},
+		// Job 1 has 2000000000001000001..1000500, and job 2 starts at ..2000001.
+		{name: "a job's simulation runs into the next job", record: edit("..2000000000001000500 |", "..2000000000002000001 |"), refusal: "job 2 repeats the seeds"},
+		{name: "a job's faults run into the next job", record: edit("..2000000000001000009 |", "..2000000000002000001 |"), refusal: "job 2 repeats the seeds"},
+		{name: "a job ends right before the next", record: edit("..2000000000001000500 |", "..2000000000002000000 |")},
+		{name: "a job's seeds hold another job's, with more digits", record: edit("| 2000000000012000001..2000000000012000009 | 2000000000012000001..2000000000012000500 |", "| 9..10 | 9..10000000000000000000 |"), refusal: "job 12 repeats the seeds"},
+		{name: "fault seeds that end below their start", record: edit("..2000000000001000009 |", "..2000000000001000000 |"), refusal: "job 1 has a seed range that ends below its start"},
+		{name: "simulation seeds that end below their start", record: edit("..2000000000001000500 |", "..999 |"), refusal: "job 1 has a seed range that ends below its start"},
 		{name: "a job without fuzzing", record: edit("| 9 | 8 |", "| 9 | 0 |"), refusal: "did not run every suite"},
 		{name: "two result lines", record: edit("- Result: pass\n", "- Result: pass\n- Result: pass\n"), refusal: "exactly one Tag"},
 		{name: "a malformed job row", record: edit("| 7 | pass |", "| 7 | pass "), refusal: "job 7 has a malformed row"},
@@ -298,7 +305,7 @@ const (
 	stubSeed  = "    x_test.go:1: netfault seed 41 (replay with QUICRAFT_FAULT_SEED=41)\n"
 	stubOk    = "    y_test.go:1: porcupine result: Ok (checked 200 events in 1ms)\n"
 	stubFixed = "--- PASS: TestClusterSim_RandomSchedules (0.00s)\n--- PASS: TestClusterSim_KnownSeeds (0.00s)\n--- SKIP: TestClusterSim_Replay (0.00s)\n"
-	stubFuzz  = "==> ./pkg/x FuzzA\nfuzz: elapsed: 1s, execs: 10 (10/sec), new interesting: 0 (total: 1)\n"
+	stubFuzz  = "==> ./pkg/x FuzzA\nfuzz: elapsed: 57s, execs: 9 (3/sec), new interesting: 0 (total: 1)\nfuzz: elapsed: 1m0s, execs: 10 (3/sec), new interesting: 0 (total: 1)\n"
 )
 
 // passingStubs is a job in which every suite passes: two fault cases of 200
@@ -420,6 +427,12 @@ func TestCandidateEvidenceRun(t *testing.T) {
 		{"a live-fault package skipped", func(s *evidenceStubs) { s.netfault = strings.Replace(s.netfault, "--- PASS", "--- SKIP", 1) }, "no test passed in " + evidenceNetfaultPackages[0], "make ci-netfault"},
 		{"fuzz target fails", func(s *evidenceStubs) { s.failing = "fuzz-session" }, "fuzz-session (exit 2)", "make fuzz-session"},
 		{"fuzz target fuzzes nothing", func(s *evidenceStubs) { s.fuzz += "==> ./pkg/x FuzzB\nok\n" }, "fuzz-session fuzzed nothing", "make fuzz-session"},
+		{"a fuzz target stops early", func(s *evidenceStubs) {
+			s.fuzz += "==> ./pkg/x FuzzB\nfuzz: elapsed: 59s, execs: 10 (3/sec), new interesting: 0 (total: 1)\n"
+		}, "fuzz-session fuzzed ./pkg/x FuzzB for 59s, not the 60s asked for", "make fuzz-session FUZZ_TIME=60s"},
+		{"a fuzz target counts its last line", func(s *evidenceStubs) {
+			s.fuzz += "fuzz: elapsed: 9s, execs: 10 (3/sec), new interesting: 0 (total: 1)\n"
+		}, "fuzz-session fuzzed ./pkg/x FuzzA for 9s", "make fuzz-session FUZZ_TIME=60s"},
 		{"fuzz always ends on its deadline", func(s *evidenceStubs) {
 			s.fuzz, s.failing = stubFuzz+"--- FAIL: FuzzA (1.00s)\n    context deadline exceeded\n", "fuzz-session"
 		}, "no fuzz rounds", ""},
@@ -439,6 +452,53 @@ func TestCandidateEvidenceRun(t *testing.T) {
 				t.Errorf("failures %+v, want %q replayed with %q", job.FailedReplays, tc.suite, tc.replay)
 			}
 		})
+	}
+}
+
+// TestCandidateEvidenceFuzzStopsAtTheBudget pins what candidate-evidence.yml's
+// job limit counts on: once the budget is spent, a later round starts no
+// further fuzz target and does not count, while the first round runs whole.
+// It also pins the durations --fuzz-time and Go's status lines may have.
+func TestCandidateEvidenceFuzzStopsAtTheBudget(t *testing.T) {
+	const drive = `
+import argparse, importlib.util, sys
+spec = importlib.util.spec_from_file_location("evidence", sys.argv[1])
+ev = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(ev)
+line = "==> ./pkg/x FuzzA\nfuzz: elapsed: 1m30s, execs: 10 (3/sec), new interesting: 0 (total: 1)\n"
+for rnd in (0, 1):
+    calls = []
+    def execute(cmd, log, timeout):
+        calls.append(cmd[1])
+        with open(log, "w") as f:
+            f.write(line)
+        return 0
+    ev.execute = execute
+    job = ev.Job(argparse.Namespace(out=sys.argv[2], fuzz_time="90s", suite_timeout=1))
+    job.spent = lambda: bool(calls)
+    job.fuzz(rnd)
+    print(rnd, ",".join(calls), job.counts["fuzz_rounds"], len(job.failures))
+for text in ("9s", "1m0s", "1h0m5s", "2m", "", "20000x", "1.5s", "500ms"):
+    try:
+        print(repr(text), ev.duration(text))
+    except ValueError:
+        print(repr(text), "refused")
+`
+	const want = `0 fuzz-raft,fuzz-session,fuzz-engine 1 0
+1 fuzz-raft 0 0
+'9s' 9
+'1m0s' 60
+'1h0m5s' 3605
+'2m' 120
+'' refused
+'20000x' refused
+'1.5s' refused
+'500ms' refused
+`
+	cmd := exec.CommandContext(t.Context(), "python3", "-B", "-c", drive, filepath.Join(repoRoot, evidenceRunScript), t.TempDir())
+	out, err := cmd.CombinedOutput()
+	if err != nil || string(out) != want {
+		t.Errorf("err %v, output:\n%s\nwant:\n%s", err, out, want)
 	}
 }
 
