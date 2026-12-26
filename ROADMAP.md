@@ -76,6 +76,10 @@ Also open, outside that milestone:
 - **sbom** — a signed CycloneDX SBOM for each released artifact, and a licence check on every pull request — [#1721](../../issues/1721) — open
 - **docs-match-main** — the documentation describes what `main` does today — [#1740](../../issues/1740) — open
 
+Open work on shipped rows:
+
+- `raft-consensus`, `membership-changes`, `campaign-config-current` — membership changes follow thesis section 4.1 with its author's correction: a leader's own entry first, votes by term and log, a configuration in effect on append — [#2041](../../issues/2041) — open; two of its slices wait for slices of `lost-log-replica`
+
 ## Next
 
 No SPEC feature is next.
