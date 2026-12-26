@@ -12,3 +12,10 @@
   had not committed.
 - host: the connection to a removed member is closed also when an add of that
   member fails between the commit of the removal and its apply (#1202).
+- host: the rollback of a failed membership add no longer replaces a member's
+  committed address with the address of an earlier add that is still pending
+  (#1202).
+- host: a `StartShard` that overlaps `Host.Close` or `Drain` no longer loads the
+  shard into the engine when the host began to close while the metrics
+  collector's `RegisterShard` ran (#1202). It stops the shard and returns
+  `ErrClosed`.

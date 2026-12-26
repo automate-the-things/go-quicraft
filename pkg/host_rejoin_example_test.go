@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
+	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 	"github.com/jeremyhahn/go-quicraft/pkg/sm"
 	"github.com/jeremyhahn/go-quicraft/pkg/sm/kv"
 )
@@ -42,15 +43,7 @@ func TestRejoinExample_AddsTheJoinerUnderItsNewReplicaID(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
-	c := newRemoveDataClusterWith(t, nil)
-	scfg := testShardConfig(removeDataShard, 1)
-	scfg.MemberIdentities = map[uint64]string{1: c.hosts[0].NodeIdentity()}
-	if err := c.hosts[0].StartShard(map[uint64]string{1: c.addrs[0]}, false,
-		kv.NewMemoryCreateFunc(), scfg); err != nil {
-		t.Fatalf("StartShard(alone): %v", err)
-	}
-	c.waitServing(ctx, []int{0})
-
+	c := newRejoinExampleCluster(ctx, t)
 	members := map[uint64]string{1: c.hosts[0].NodeIdentity()}
 	// cfg is the joiner's shard config before the example sets its replica ID
 	// and identities: the replica ID it holds here is not the joiner's.
@@ -62,6 +55,70 @@ func TestRejoinExample_AddsTheJoinerUnderItsNewReplicaID(t *testing.T) {
 	if got := c.replicaOf(1); got != 9 {
 		t.Fatalf("the joiner runs replica %d, want 9", got)
 	}
+	c.waitRejoinedListed(ctx)
+}
+
+// TestRejoinExample_StartsTheJoinerWhenTheAddMayHaveCommitted runs the example
+// with an add whose deadline passes before raft takes it, and which commits
+// after that: the example starts the joiner, returns the add's error, and the
+// two members then commit a proposal together.
+func TestRejoinExample_StartsTheJoinerWhenTheAddMayHaveCommitted(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	c := newRejoinExampleCluster(ctx, t)
+	leader := c.hosts[0]
+	ns, err := leader.getNode(removeDataShard)
+	if err != nil {
+		t.Fatalf("getNode: %v", err)
+	}
+	expired := false
+	testHookBeforeConfigChangeDeliver = func(cc proto.ConfigChange) {
+		if cc.ReplicaID != 9 {
+			return
+		}
+		testHookBeforeConfigChangeDeliver = nil
+		expired = true
+		// Fail the caller as its deadline does; the entry is delivered after.
+		leader.sweepPendingProposals(ns, time.Now().Add(time.Hour))
+	}
+	t.Cleanup(func() { testHookBeforeConfigChangeDeliver = nil })
+
+	members := map[uint64]string{1: leader.NodeIdentity()}
+	err = rejoinReplica(ctx, leader, c.hosts[1], removeDataShard, c.addrs[1],
+		members, kv.NewMemoryCreateFunc(), testShardConfig(removeDataShard, 1))
+	if !expired {
+		t.Fatal("the add never reached the hook that expires it")
+	}
+	if !errors.Is(err, ErrTimeout) || !MaybeApplied(err) {
+		t.Fatalf("rejoin example = %v, want the add's ErrTimeout with MaybeApplied true", err)
+	}
+	if got := c.replicaOf(1); got != 9 {
+		t.Fatalf("the joiner runs replica %d, want 9", got)
+	}
+	// With replica 9 a member the quorum is both hosts.
+	c.waitRejoinedListed(ctx)
+	c.waitServing(ctx, []int{0, 1})
+}
+
+// newRejoinExampleCluster starts the shard on host 0 as its only member and
+// returns once it commits.
+func newRejoinExampleCluster(ctx context.Context, t *testing.T) *removeDataCluster {
+	t.Helper()
+	c := newRemoveDataClusterWith(t, nil)
+	scfg := testShardConfig(removeDataShard, 1)
+	scfg.MemberIdentities = map[uint64]string{1: c.hosts[0].NodeIdentity()}
+	if err := c.hosts[0].StartShard(map[uint64]string{1: c.addrs[0]}, false,
+		kv.NewMemoryCreateFunc(), scfg); err != nil {
+		t.Fatalf("StartShard(alone): %v", err)
+	}
+	c.waitServing(ctx, []int{0})
+	return c
+}
+
+// waitRejoinedListed returns once hosts 0 and 1 both list replica 9.
+func (c *removeDataCluster) waitRejoinedListed(ctx context.Context) {
+	c.t.Helper()
 	var last error
 	for {
 		done := true
