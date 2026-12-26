@@ -1,0 +1,789 @@
+name: Release gates
+
+# Every check a commit must pass before it is released. Two workflows call
+# this one: release-on-push.yml for the -alpha release of a commit on main,
+# before the tag exists, and release.yml for a pushed -rc.N or vX.Y.Z tag.
+# One list of gates means the two cannot drift apart.
+#
+# The caller names the commit and the version. No job here reads github.sha,
+# github.ref or github.ref_name to learn what it checks: for a run started by
+# another workflow they name the newest commit of the default branch, which
+# may not be the commit being released. Every checkout names inputs.sha.
+#
+# No job carries an `if`. A skipped job does not fail the call, so a gate that
+# skipped itself would read as passed.
+on:
+  workflow_call:
+    inputs:
+      sha:
+        description: The full ID of the commit to release
+        type: string
+        required: true
+      version:
+        description: The version it gets, without the leading v
+        type: string
+        required: true
+
+permissions:
+  # Read-only by default. A called job gets at most what the calling job
+  # grants, so both callers grant what the jobs below ask for: the contents,
+  # the CI runs and the upload of the trivy results.
+  contents: read
+
+# A called workflow does not see the env of its caller, so both values are set
+# here as well.
+env:
+  # Must match ci.yml, so the commit is certified on the toolchain the push
+  # gate used.
+  GO_VERSION: "1.27.5"
+  # Nothing here may resolve through a workspace.
+  GOWORK: "off"
+
+jobs:
+  # A separate job so a version or a commit that cannot be released fails in
+  # seconds, before the gates. It needs no tag; release.yml checks what
+  # concerns the tag itself.
+  validate:
+    name: Validate version and commit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Checkout
+        # LOCAL (go-quicraft): actions/checkout v7.0.1 ahead of template ci-template v1.86.0, from Dependabot #1415; drop when an adoption reaches it.
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          cache: ${{ runner.environment != 'self-hosted' }}
+          go-version: ${{ env.GO_VERSION }}
+
+      # A version is published forever: the module proxy caches it and it
+      # cannot be retracted by deleting the tag. Validate before anything else.
+      - name: Validate version and commit
+        env:
+          VERSION: ${{ inputs.version }}
+          APPROVED: ${{ inputs.sha }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # Succeeds only if ci.yml has a successful, completed push run on
+          # main in this repository for the commit in $1. An API error or
+          # malformed JSON fails it.
+          main_ci_passed() {
+            local sha="$1" runs
+            runs="$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs" \
+              -f head_sha="$sha" -f branch=main -f event=push -f status=success -f per_page=100)" || return 1
+            jq -e --arg sha "$sha" --arg repo "$GITHUB_REPOSITORY" '
+              any(.workflow_runs[];
+                .head_sha == $sha and .head_branch == "main" and
+                .event == "push" and .status == "completed" and
+                .conclusion == "success" and .head_repository.full_name == $repo)
+              ' <<< "$runs" >/dev/null
+          }
+          # Succeeds only if the latest completed push run of ci.yml on main
+          # in this repository for the commit in $1 did not succeed. No run, a
+          # run in progress, an API error or malformed JSON fails it.
+          main_ci_failed() {
+            local sha="$1" runs
+            runs="$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs" \
+              -f head_sha="$sha" -f branch=main -f event=push -f per_page=100)" || return 1
+            jq -e --arg sha "$sha" --arg repo "$GITHUB_REPOSITORY" '
+              [.workflow_runs[] | select(
+                .head_sha == $sha and .head_branch == "main" and
+                .event == "push" and .status == "completed" and
+                .head_repository.full_name == $repo)]
+              | sort_by(.created_at, .run_attempt) | last
+              | . != null and .conclusion != "success"
+              ' <<< "$runs" >/dev/null
+          }
+          if ! [[ "$APPROVED" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "FAIL: '$APPROVED' is not a full commit ID"
+            exit 1
+          fi
+          if [ "$(git rev-parse HEAD)" != "$APPROVED" ]; then
+            echo "FAIL: the checkout is not $APPROVED"
+            exit 1
+          fi
+          if ! echo "$VERSION" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "FAIL: $VERSION is not a semantic version"
+            exit 1
+          fi
+          case "$VERSION" in
+            # An automatic alpha is made from the commit CI tested, without a
+            # release commit. So only that commit's own run counts, and no
+            # parent stands in for it.
+            *-alpha)
+              if ! printf '%s\n' "$VERSION" | grep -qE '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-alpha$'; then
+                echo "FAIL: an alpha release must have an X.Y.Z-alpha version"
+                exit 1
+              fi
+              if ! main_ci_passed "$APPROVED"; then
+                echo "FAIL: no successful main push CI run for $APPROVED in $GITHUB_REPOSITORY"
+                exit 1
+              fi
+              ;;
+            # Nothing else takes the exemption below: only an X.Y.Z-rc.N or an
+            # X.Y.Z version has a release commit.
+            *-*)
+              if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+$ ]]; then
+                echo "FAIL: $VERSION is not an X.Y.Z-alpha, X.Y.Z-rc.N or X.Y.Z version"
+                exit 1
+              fi
+              ;;
+          esac
+          case "$VERSION" in
+            *-alpha) ;;
+            # A candidate or final version needs green main CI. A release
+            # commit that landed through a pull request has its own push run.
+            # One pushed with the tag has none yet, so the main commit it was
+            # cut from, its only parent, is checked.
+            *)
+              if ! main_ci_passed "$APPROVED"; then
+                # A run of the tagged commit's own that failed is final: its
+                # parent's run does not stand in for it. No run yet, a run in
+                # progress or a failed lookup falls back to the parent.
+                if main_ci_failed "$APPROVED"; then
+                  echo "FAIL: the latest main push CI run in $GITHUB_REPOSITORY for the tagged commit $APPROVED did not succeed. Get CI green on $APPROVED and rerun this workflow."
+                  exit 1
+                fi
+                if ! commit="$(gh api --method GET "repos/$GITHUB_REPOSITORY/commits/$APPROVED")"; then
+                  echo "FAIL: no successful main push CI run for $APPROVED, and the commit cannot be read"
+                  exit 1
+                fi
+                # A release commit has one parent and changes two files,
+                # line by line: VERSION to the tag's version, and in
+                # contrib/dragonboat/go.mod only the require line of this
+                # module, to the tag's version. A missing patch refuses.
+                if ! parent="$(jq -er --arg v "$VERSION" '
+                  def changed($f): [.files[] | select(.filename == $f) | .patch
+                    | if type == "string" then . else error("no patch") end
+                    | split("\n")[] | select(test("^[-+]"))];
+                  def is_require: test("^-(require |\t)github\\.com/jeremyhahn/go-quicraft v[^ \t]+$");
+                  if (.parents | length) == 1 and
+                     ([.files[].filename] | sort) == ["VERSION", "contrib/dragonboat/go.mod"] and
+                     ([changed("VERSION")[] | select(startswith("+"))] == ["+" + $v]) and
+                     ([changed("VERSION")[] | select(startswith("-"))] | length) <= 1 and
+                     ([changed("contrib/dragonboat/go.mod")[] | select(startswith("+"))] as $added |
+                      $added == ["+require github.com/jeremyhahn/go-quicraft v" + $v] or
+                      $added == ["+\tgithub.com/jeremyhahn/go-quicraft v" + $v]) and
+                     ([changed("contrib/dragonboat/go.mod")[] | select(startswith("-"))] as $removed |
+                      ($removed | length) == 1 and ($removed[0] | is_require))
+                  then .parents[0].sha else error("not a release commit") end
+                  ' <<< "$commit")" || ! [[ "$parent" =~ ^[0-9a-f]{40}$ ]]; then
+                  echo "FAIL: no successful main push CI run for $APPROVED, and it is not a release commit with one parent that sets VERSION to $VERSION and changes only the go-quicraft require line of contrib/dragonboat/go.mod, to v$VERSION"
+                  exit 1
+                fi
+                # The parent stands in only if it is on main. A shallow
+                # checkout has no history to prove it, so fetch it.
+                fetch=(--no-tags --quiet)
+                if [ "$(git rev-parse --is-shallow-repository)" != false ]; then
+                  fetch+=(--unshallow)
+                fi
+                if ! git fetch "${fetch[@]}" origin "+refs/heads/main:refs/remotes/origin/main"; then
+                  echo "FAIL: could not fetch main to check that $parent, the commit v$VERSION was cut from, is on it"
+                  exit 1
+                fi
+                if ! git merge-base --is-ancestor "$parent" refs/remotes/origin/main; then
+                  echo "FAIL: $parent, the commit v$VERSION was cut from, is not on main"
+                  exit 1
+                fi
+                if ! main_ci_passed "$parent"; then
+                  echo "FAIL: no successful main push CI run in $GITHUB_REPOSITORY for the tagged commit $APPROVED or for $parent, the commit v$VERSION was cut from. Get CI green on $parent and rerun this workflow."
+                  exit 1
+                fi
+              fi
+              ;;
+          esac
+          # A v2+ module must carry the major suffix in its module path, or
+          # every `go get` of it silently resolves to the v1 line.
+          MAJOR="${VERSION%%.*}"
+          # GOWORK=off: inside a workspace go list -m prints every module.
+          MODULE="$(GOWORK=off go list -m)"
+          if [ "$MAJOR" -ge 2 ] && [ "${MODULE##*/}" != "v$MAJOR" ]; then
+            echo "FAIL: module path '$MODULE' lacks the required /v$MAJOR suffix"
+            exit 1
+          fi
+
+  # ci.yml does not run on tags, so the same gates run here on the commit being
+  # released; keep them in step with ci.yml.
+
+  # Lint, security and trivy on the exact commit being released. Advisories
+  # are time-sensitive, so one published since the last branch build is caught
+  # here.
+  lint:
+    timeout-minutes: 60
+    name: Gate - lint
+    needs: validate
+    runs-on: ubuntu-latest
+    steps:
+      # LOCAL (go-quicraft): actions/checkout v7.0.1 ahead of template ci-template v1.86.0, from Dependabot #1415; drop when an adoption reaches it.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          cache: ${{ runner.environment != 'self-hosted' }}
+          go-version: ${{ env.GO_VERSION }}
+
+      - name: Check formatting
+        run: |
+          UNFORMATTED=$(gofmt -l .)
+          if [ -n "${UNFORMATTED}" ]; then
+            echo "Files not formatted:"
+            echo "${UNFORMATTED}"
+            exit 1
+          fi
+
+      - name: Vet
+        run: go vet ./...
+
+      # Analysis tools are pinned in the runner image; each job verifies its own. Change pins here, in ci.yml and in the Makefile.
+      - name: Verify baked analysis tools
+        if: github.server_url != 'https://github.com'
+        run: |
+          set -euo pipefail
+          rc=0
+          check() { # <tool> <expected> <actual>
+            if [ "$3" != "$2" ]; then
+              echo "FAIL $1: image has '$3', this repo pins '$2'"; rc=1
+            else
+              echo "OK   $1 $2"
+            fi
+          }
+          # Read versions from go version -m build info, not --version output.
+          modver() { go version -m "$(command -v "$1")" 2>/dev/null | awk '$1=="mod"{print $3; exit}'; }
+          for t in golangci-lint; do
+            command -v "$t" >/dev/null 2>&1 || { echo "FAIL $t: not in the runner image"; rc=1; }
+          done
+          [ "$rc" -eq 0 ] || { echo "The runner image is missing a baked tool."; exit 1; }
+          check golangci-lint v2.15.0 "$(modver golangci-lint)"
+          exit $rc
+
+      # GitHub-hosted runners bake none of these tools, so install them at the
+      # same pins.
+      - name: Provision analysis tools (GitHub-hosted)
+        if: github.server_url == 'https://github.com'
+        run: |
+          set -euo pipefail
+          go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
+
+      - name: golangci-lint
+        run: golangci-lint run --timeout=5m ./...
+
+  security:
+    timeout-minutes: 120
+    name: Gate - security
+    needs: validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+
+      - name: Free runner disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Build the toolchain image
+        run: |
+          make docker-build-toolchain
+          echo "TOOLCHAIN_IMAGE=$(make -s toolchain-image)" >> "$GITHUB_ENV"
+
+      # CI moved these checks to scans.yml's make security target. Use the
+      # same pinned tools, build flags and Makefile targets on release commits.
+      - name: Run gosec
+        env:
+          IN_IMAGE_NETWORK: bridge
+        run: scripts/in-toolchain-image.sh "$TOOLCHAIN_IMAGE" make gosec
+
+      - name: Run govulncheck
+        env:
+          IN_IMAGE_NETWORK: bridge
+        run: scripts/in-toolchain-image.sh "$TOOLCHAIN_IMAGE" make vuln
+
+  trivy:
+    timeout-minutes: 60
+    name: Gate - trivy
+    needs: validate
+    permissions:
+      contents: read
+      actions: read
+      # The trivy SARIF upload.
+      security-events: write
+    runs-on: ubuntu-latest
+    steps:
+      # LOCAL (go-quicraft): actions/checkout v7.0.1 ahead of template ci-template v1.86.0, from Dependabot #1415; drop when an adoption reaches it.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+
+      - name: Trivy scan (SARIF for code scanning)
+        if: github.server_url == 'https://github.com'
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,secret
+          format: sarif
+          output: trivy-results.sarif
+          exit-code: 0
+          skip-dirs: test,examples,contrib,scripts/depscheck/testdata
+          trivyignores: .trivyignore
+
+      - name: Upload Trivy SARIF
+        if: always() && github.server_url == 'https://github.com'
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v3
+        with:
+          sarif_file: trivy-results.sarif
+          category: trivy-fs-release
+          # Name the scanned commit: by default the upload is filed under the
+          # event's ref and commit, which for a run started by another workflow
+          # are the default branch and its newest commit. An alpha has no tag
+          # yet, so its result is filed under main, which holds the commit.
+          ref: ${{ github.event_name == 'workflow_run' && 'refs/heads/main' || github.ref }}
+          sha: ${{ inputs.sha }}
+
+      - name: Trivy gate (fail on CRITICAL/HIGH)
+        if: github.server_url == 'https://github.com'
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,secret
+          severity: CRITICAL,HIGH
+          exit-code: 1
+          format: table
+          skip-dirs: test,examples,contrib,scripts/depscheck/testdata
+          trivyignores: .trivyignore
+
+      - name: Install Trivy (Gitea)
+        if: github.server_url != 'https://github.com'
+        run: scripts/install-trivy.sh /usr/local/bin
+
+      - name: Trivy gate (Gitea)
+        if: github.server_url != 'https://github.com'
+        run: trivy fs --scanners vuln,secret --severity CRITICAL,HIGH --exit-code 1 --format table --skip-dirs test,examples,contrib,scripts/depscheck/testdata --ignorefile .trivyignore .
+
+  integration:
+    name: Gate - integration suite
+    runs-on: ubuntu-latest
+    # Runs after the cheap gates so its multi-node -race clusters do not share the runner with them.
+    needs: [validate, errfs, fuzz, modules]
+    timeout-minutes: 45
+    steps:
+      # LOCAL (go-quicraft): actions/checkout v7.0.1 ahead of template ci-template v1.86.0, from Dependabot #1415; drop when an adoption reaches it.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          cache: ${{ runner.environment != 'self-hosted' }}
+          go-version: ${{ env.GO_VERSION }}
+
+      - name: Tune QUIC UDP buffers
+        run: sudo sysctl -w net.core.rmem_max=7340032 net.core.wmem_max=7340032
+
+      # -p 1: see the matching step in ci.yml.
+      - name: Run integration suite
+        run: go test -race -count=1 -tags=integration -timeout=1800s -p 1 ./test/integration/...
+
+  # The live network-partition suite; serialised behind integration because it waits on election timeouts.
+  netfault:
+    name: Gate - network partitions [build tag quicraft_netfault]
+    runs-on: ubuntu-latest
+    needs: [validate, integration]
+    timeout-minutes: 30
+    steps:
+      # LOCAL (go-quicraft): actions/checkout v7.0.1 ahead of template ci-template v1.86.0, from Dependabot #1415; drop when an adoption reaches it.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          cache: ${{ runner.environment != 'self-hosted' }}
+          go-version: ${{ env.GO_VERSION }}
+
+      - name: Tune QUIC UDP buffers
+        run: sudo sysctl -w net.core.rmem_max=7340032 net.core.wmem_max=7340032
+
+      # Same Makefile target as ci.yml. Every test asserts
+      # netfault.BlockedCount() is non-zero, so a missing build tag fails the
+      # job.
+      - name: Run network-partition suite
+        run: make ci-netfault
+
+  errfs:
+    name: Gate - errfs injection
+    runs-on: ubuntu-latest
+    needs: validate
+    timeout-minutes: 20
+    steps:
+      # LOCAL (go-quicraft): actions/checkout v7.0.1 ahead of template ci-template v1.86.0, from Dependabot #1415; drop when an adoption reaches it.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          cache: ${{ runner.environment != 'self-hosted' }}
+          go-version: ${{ env.GO_VERSION }}
+
+      - name: Run errfs suite
+        run: go test -race -count=1 -tags=quicraft_errfs ./test/errfs/...
+
+  # LOCAL (#1465): the mixed-version upgrade test (quicraft_nextwire), through
+  # the same Makefile target as ci.yml.
+  nextwire:
+    name: Gate - mixed-version upgrade
+    runs-on: ubuntu-latest
+    needs: validate
+    timeout-minutes: 20
+    steps:
+      # LOCAL (go-quicraft): actions/checkout v7.0.1 ahead of template ci-template v1.86.0, from Dependabot #1415; drop when an adoption reaches it.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          cache: ${{ runner.environment != 'self-hosted' }}
+          go-version: ${{ env.GO_VERSION }}
+
+      - name: Run the mixed-version upgrade test
+        run: make ci-nextwire
+
+  # LOCAL (#1512): the two-build rolling-upgrade test (docs/SPEC.md
+  # rolling-upgrade-proof), through the same Makefile target as ci.yml, from
+  # the tag's base line: previous-candidate.sh names the newest earlier
+  # release tag that is not an alpha, from the tags, so the checkout fetches
+  # them all (fetch-depth 0). A target at or before v1.0.0-rc.2 (the wipe
+  # boundary, docs/compatibility/architecture.md) or an alpha has no base
+  # line: the selector says so and the step passes without the test. Any
+  # other target with no base line fails, so the gate never skips for it.
+  # The tag of an alpha does not exist yet, so the selector also gets the
+  # commit. Both reach the shell and make only as environment data.
+  upgrade:
+    name: Gate - rolling upgrade from the previous release candidate
+    runs-on: ubuntu-latest
+    needs: validate
+    timeout-minutes: 45
+    steps:
+      # LOCAL (go-quicraft): actions/checkout v7.0.1 ahead of template ci-template v1.86.0, from Dependabot #1415; drop when an adoption reaches it.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          cache: ${{ runner.environment != 'self-hosted' }}
+          go-version: ${{ env.GO_VERSION }}
+
+      - name: Tune QUIC UDP buffers
+        run: sudo sysctl -w net.core.rmem_max=7340032 net.core.wmem_max=7340032
+
+      - name: make test-upgrade from the previous release candidate
+        env:
+          TAG: v${{ inputs.version }}
+          SHA: ${{ inputs.sha }}
+        run: |
+          set -euo pipefail
+          # An empty base line is the selector's pass: it printed why on
+          # stderr (an alpha, or a target at or before v1.0.0-rc.2).
+          UPGRADE_FROM="$(test/upgrade/previous-candidate.sh "$TAG" "$SHA")"
+          if [ -z "$UPGRADE_FROM" ]; then
+            echo "$TAG has no base line; there is no upgrade to test"
+            exit 0
+          fi
+          export UPGRADE_FROM
+          echo "Upgrading from $UPGRADE_FROM to $TAG"
+          make test-upgrade
+
+  fips:
+    name: Gate - FIPS [GODEBUG=fips140=only]
+    runs-on: ubuntu-latest
+    needs: validate
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+
+      - name: Tune QUIC UDP buffers
+        run: |
+          sudo -n sysctl -w net.core.rmem_max=7340032 net.core.wmem_max=7340032 \
+            || echo "::warning::could not raise the UDP buffer limits; quic-go runs with the kernel default"
+
+      - name: Free runner disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Build the toolchain image
+        run: |
+          make docker-build-toolchain
+          echo "TOOLCHAIN_IMAGE=$(make -s toolchain-image)" >> "$GITHUB_ENV"
+
+      # Run the same Makefile targets in the same toolchain image as ci.yml.
+      - name: Compile under the module, tagged and untagged
+        run: scripts/in-toolchain-image.sh "$TOOLCHAIN_IMAGE" make build-fips
+
+      - name: Approved-only gate
+        run: scripts/in-toolchain-image.sh "$TOOLCHAIN_IMAGE" make verify-fips
+
+      - name: Exempt revocation tree, FIPS mode
+        run: scripts/in-toolchain-image.sh "$TOOLCHAIN_IMAGE" make verify-fips-exempt
+
+  zero-rtt:
+    name: Gate - 0-RTT replay policy [no -race]
+    runs-on: ubuntu-latest
+    needs: validate
+    timeout-minutes: 10
+    steps:
+      # LOCAL (go-quicraft): actions/checkout v7.0.1 ahead of template ci-template v1.86.0, from Dependabot #1415; drop when an adoption reaches it.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          cache: ${{ runner.environment != 'self-hosted' }}
+          go-version: ${{ env.GO_VERSION }}
+
+      # The build-test job runs `go test -race`, which executes this test too
+      # (it does not skip under the race detector), but quic-go's DialAddrEarly path has an
+      # unsynchronised field the detector reports. This gate verifies, without
+      # the detector, that a snapshot arriving as 0-RTT early data is refused.
+      - name: Run the 0-RTT tests without the race detector
+        run: go test -count=1 -run '0RTT' ./pkg/internal/transport/
+
+  fuzz:
+    name: Gate - fuzz ${{ matrix.package }}
+    runs-on: ubuntu-latest
+    needs: validate
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        package:
+          - ./pkg/proto
+          - ./pkg/internal/transport
+          - ./pkg/internal/session
+          - ./pkg/internal/raft
+          - ./pkg/logdb/waldb
+          - ./pkg/seal
+          - ./pkg/batch
+          - ./pkg/crypto/shamir
+          - ./pkg/internal/engine
+          - ./pkg/internal/transport/revocation
+          - ./pkg/sm/kv
+          - ./pkg/internal/rsm
+          - ./pkg
+    steps:
+      # LOCAL (go-quicraft): actions/checkout v7.0.1 ahead of template ci-template v1.86.0, from Dependabot #1415; drop when an adoption reaches it.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          cache: ${{ runner.environment != 'self-hosted' }}
+          go-version: ${{ env.GO_VERSION }}
+
+      # The seed pass is the gate; the short mutation pass after it is a last look, real fuzzing is dispatched.
+      - name: Seed and committed-corpus pass
+        run: go test -race -count=1 -tags=quicraft_fuzz -run=Fuzz '${{ matrix.package }}'
+
+      # The same Makefile target a developer runs. ci-fuzz-mutation budgets each
+      # target as an execution count rather than a duration; see the Makefile.
+      - name: Bounded mutation pass
+        run: make ci-fuzz-mutation FUZZ_MUT_PKGS='${{ matrix.package }}'
+
+  # The process-crash suites: clusterproof kills and restarts node processes,
+  # and test/durable checks what survives a crash. ci.yml runs clusterproof in
+  # its toolchain-suites job and test/durable in its integration shards.
+  process-crash:
+    name: Gate - process-crash suites
+    runs-on: ubuntu-latest
+    needs: validate
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+
+      - name: Tune QUIC UDP buffers
+        run: |
+          sudo -n sysctl -w net.core.rmem_max=7340032 net.core.wmem_max=7340032 \
+            || echo "::warning::could not raise the UDP buffer limits; quic-go runs with the kernel default"
+
+      - name: Free runner disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Build the toolchain image
+        run: |
+          make docker-build-toolchain
+          echo "TOOLCHAIN_IMAGE=$(make -s toolchain-image)" >> "$GITHUB_ENV"
+
+      - name: make test-clusterproof
+        run: scripts/in-toolchain-image.sh "$TOOLCHAIN_IMAGE" make test-clusterproof
+
+      - name: Write the module credential file
+        run: |
+          umask 077
+          : > "$RUNNER_TEMP/gomodauth.env"
+          for v in GOPRIVATE GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0; do
+            if [ -n "${!v:-}" ]; then printf '%s=%s\n' "$v" "${!v}" >> "$RUNNER_TEMP/gomodauth.env"; fi
+          done
+
+      # The same target and image ci.yml's integration shards use for test/durable.
+      - name: make integration-test (test/durable)
+        run: make integration-test MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env" IT_PKGS='./test/durable/...' IT_WALSYNC=0
+
+      - name: Remove the module credential file
+        if: always()
+        run: rm -f "$RUNNER_TEMP/gomodauth.env"
+
+  modules:
+    name: Gate - sibling modules build
+    runs-on: ubuntu-latest
+    needs: validate
+    timeout-minutes: 30
+    steps:
+      # LOCAL (go-quicraft): actions/checkout v7.0.1 ahead of template ci-template v1.86.0, from Dependabot #1415; drop when an adoption reaches it.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          cache: ${{ runner.environment != 'self-hosted' }}
+          go-version: ${{ env.GO_VERSION }}
+
+      # Discovered rather than listed, so a new go.mod is enrolled
+      # automatically. Keep this in step with ci.yml, MODULE_FLOOR included:
+      # without the floor, a discovery that finds nothing passes.
+      - name: Build and vet every module in the tree
+        run: |
+          set -uo pipefail
+          MODULE_FLOOR=6
+          # ./tools holds tool-only modules with no packages; same prune as Makefile MODULE_DIRS.
+          MODULES="$(find . -mindepth 1 -type d \( -name '.*' -o -name '_*' -o -name testdata -o -path ./tools \) -prune -o -name go.mod -printf '%h\n' | sort)"
+          COUNT="$(printf '%s\n' "${MODULES}" | grep -c . || true)"
+          echo "Discovered ${COUNT} module(s):"
+          printf '%s\n' "${MODULES}"
+          if [ "${COUNT}" -lt "${MODULE_FLOOR}" ]; then
+            echo "FAIL: discovered ${COUNT} modules but expected at least ${MODULE_FLOOR}."
+            echo "If a module was removed on purpose, lower MODULE_FLOOR in the same commit."
+            echo "Otherwise discovery has broken and this gate is verifying nothing."
+            exit 1
+          fi
+          FAILED=""
+          for dir in ${MODULES}; do
+            echo "==> ${dir}"
+            if ! (cd "${dir}" && go build ./... && go vet ./...); then
+              FAILED="${FAILED} ${dir}"
+            fi
+          done
+          if [ -n "${FAILED}" ]; then
+            echo "FAIL: module(s) did not build or vet cleanly:${FAILED}"
+            exit 1
+          fi
+
+  contrib-dragonboat:
+    name: Gate - contrib/dragonboat compatibility [unit + integration]
+    runs-on: ubuntu-latest
+    # Runs after the other heavy suites: it starts multi-node QUIC clusters
+    # under -race, and sharing the runner flakes the 30s waits.
+    needs: [validate, integration, netfault]
+    timeout-minutes: 45
+    # Runs the same two suites as ci.yml's contrib-dragonboat job, on the
+    # exact tree being tagged.
+    steps:
+      # LOCAL (go-quicraft): actions/checkout v7.0.1 ahead of template ci-template v1.86.0, from Dependabot #1415; drop when an adoption reaches it.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          cache: ${{ runner.environment != 'self-hosted' }}
+          go-version: ${{ env.GO_VERSION }}
+
+      - name: Tune QUIC UDP buffers
+        run: sudo sysctl -w net.core.rmem_max=7340032 net.core.wmem_max=7340032
+
+      - name: Run contrib/dragonboat unit tests
+        working-directory: contrib/dragonboat
+        run: go test -race -count=1 -timeout=900s ./...
+
+      # -p 1 is required: every package here starts multi-node QUIC clusters
+      # under -race, and running them concurrently flakes the 30s waits.
+      - name: Run contrib/dragonboat integration suite
+        working-directory: contrib/dragonboat
+        run: go test -race -count=1 -tags=integration -timeout=1800s -p 1 ./test/integration/...
+
+  build-test:
+    name: Gate - build and race suite with coverage
+    runs-on: ubuntu-latest
+    needs: [validate, lint, security, trivy, integration, netfault, errfs, nextwire, upgrade, fips, zero-rtt, fuzz, modules, contrib-dragonboat, process-crash]
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        # LOCAL (go-quicraft): actions/checkout v7.0.1 ahead of template ci-template v1.86.0, from Dependabot #1415; drop when an adoption reaches it.
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          cache: ${{ runner.environment != 'self-hosted' }}
+          go-version: ${{ env.GO_VERSION }}
+
+      # Smoke check; the gate jobs above carry the real weight.
+      - name: Build
+        run: go build ./...
+
+      - name: Build FIPS variant
+        run: GOFIPS140=v1.26.0 CGO_ENABLED=0 go build ./...
+
+      - name: Vet
+        run: go vet ./...
+
+      # Runs the race-enabled suite with a coverage floor, like ci.yml's
+      # `test` job.
+      - name: Test
+        run: |
+          go test -race -count=1 -timeout=900s -coverprofile=coverage.out ./...
+          if [ ! -s coverage.out ]; then
+            echo "FAIL: coverage.out is missing or empty; the test run produced no coverage data"
+            exit 1
+          fi
+          COVERAGE=$(go tool cover -func=coverage.out | awk '/^total:/ {print $3}' | sed 's/%//')
+          case "${COVERAGE}" in
+            '' | *[!0-9.]* )
+              echo "FAIL: coverage could not be read from coverage.out (got '${COVERAGE}')"
+              exit 1 ;;
+          esac
+          echo "Total coverage: ${COVERAGE}%"
+          if [ "$(echo "${COVERAGE} < 91" | bc -l)" -eq 1 ]; then
+            echo "FAIL: coverage ${COVERAGE}% is below minimum 91%"
+            exit 1
+          fi

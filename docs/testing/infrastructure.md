@@ -47,19 +47,23 @@ ci-full` compiles and runs every tag. It leaves out `make test-upgrade`,
 
 | Suite | `ci.yml` job | Other workflows |
 |---|---|---|
-| Unit | `unit` (4 shards), then `coverage` | `release.yml` |
-| Integration | `integration` (package shards, plus WAL-sync legs) | `release.yml` (`test/integration/` only) |
-| Process crashes | `toolchain-suites` | `consensus-nightly.yml`, 50 cycles; `release.yml` (`process-crash`, with `test/durable/`) |
-| Rolling upgrade | `toolchain-suites` | `release.yml`, for a tag after `v1.0.0-rc.2` that is not an alpha |
-| Mixed wire versions | `toolchain-suites` | `release.yml` |
-| I/O fault injection | `toolchain-suites` | `release.yml` |
-| Network partition | `netfault` | `consensus-nightly.yml`, `release.yml` |
+| Unit | `unit` (4 shards), then `coverage` | `release-gates.yml` |
+| Integration | `integration` (package shards, plus WAL-sync legs) | `release-gates.yml` (`test/integration/` only) |
+| Process crashes | `toolchain-suites` | `consensus-nightly.yml`, 50 cycles; `release-gates.yml` (`process-crash`, with `test/durable/`) |
+| Rolling upgrade | `toolchain-suites` | `release-gates.yml`, for a version after `v1.0.0-rc.2` that is not an alpha |
+| Mixed wire versions | `toolchain-suites` | `release-gates.yml` |
+| I/O fault injection | `toolchain-suites` | `release-gates.yml` |
+| Network partition | `netfault` | `consensus-nightly.yml`, `release-gates.yml` |
 | Linearizability under faults | none | `consensus-nightly.yml` |
-| Simulated cluster | `unit` | `consensus-nightly.yml`, with fresh seeds; `release.yml` |
-| Fuzz seeds and corpus | `fuzz-seeds`, on the weekly schedule and by hand only | `release.yml` |
-| Fuzz mutation | none | `consensus-nightly.yml`, `release.yml`, `fuzz.yml`, `batch.yml` |
-| FIPS | `fips` | `release.yml` |
+| Simulated cluster | `unit` | `consensus-nightly.yml`, with fresh seeds; `release-gates.yml` |
+| Fuzz seeds and corpus | `fuzz-seeds`, on the weekly schedule and by hand only | `release-gates.yml` |
+| Fuzz mutation | none | `consensus-nightly.yml`, `release-gates.yml`, `fuzz.yml`, `batch.yml` |
+| FIPS | `fips` | `release-gates.yml` |
 | Soak | `soak`, on the weekly schedule and by hand only | `batch.yml` |
+
+`release-gates.yml` holds the release gates and runs only when another workflow
+calls it: `release.yml` for a candidate or final tag, and `release-on-push.yml`
+for the commit an automatic alpha is made from.
 
 `ci.yml` runs on pull requests, in the merge queue, on pushes to `main`, by
 hand, and weekly (Thursday 05:00 UTC). On a pull request the `integration`,
@@ -243,7 +247,7 @@ Two tiers:
 `make errfs-waldb` runs the tagged suite with `-v`, which you want when one
 fails: the test name is the only way to tell which injection point produced the
 failure. `make ci-errfs` is the same without `-v`; CI runs it in the
-`toolchain-suites` job and in release.yml's `errfs` gate. Both keep `-race`, because a torn
+`toolchain-suites` job and in the `errfs` gate of `release-gates.yml`. Both keep `-race`, because a torn
 recovery path shows up as a race rather than a wrong answer.
 
 ### Fuzzing
@@ -288,7 +292,7 @@ Three different things are called fuzzing here:
   budget divided by `FUZZ_MUT_DIVISOR` (6). A package
   without a calibrated budget fails the gate instead of running unbounded.
 
-  The target covers the packages in `FUZZ_MUT_PKGS`; `release.yml` runs it for
+  The target covers the packages in `FUZZ_MUT_PKGS`; `release-gates.yml` runs it for
   every package in the table above, `pkg/internal/rsm` and `pkg` included.
 
 The search stays off the pull-request path: a crash it finds depends on the RNG
@@ -413,6 +417,34 @@ invariant within 4000 steps:
 | 363 | 960 | committed entries durable: leader 2 of term 4 lacks committed index 25 |
 | 1021 | 785 | committed entries durable: leader 4 of term 3 lacks committed index 22 |
 
+### Release candidate evidence
+
+`make candidate-evidence` runs, in rounds until `EVIDENCE_SECONDS` have passed:
+the linearizability suite under live faults (`make ci-fault-linearizability`),
+fresh simulated cluster seeds, `make ci-netfault` and mutation fuzzing. The
+first round always runs whole. `EVIDENCE_SEED` is the base of every seed and
+`EVIDENCE_JOB` numbers the job, so parallel jobs need different values of both,
+with the bases at least a million apart.
+The logs and `job-<n>.json` go to `EVIDENCE_OUT`.
+
+A run is evidence for one commit, so it refuses a tree with uncommitted
+changes. It counts passes: a skipped suite, a fault case without a Porcupine
+verdict, or zero operations fails the job, and so does a suite that hangs. The
+two tests of the lease probe itself record no history and need no verdict. A
+fault case may skip a round that could not test its property, but it must pass
+in another round of the job.
+
+`scripts/candidate-evidence.py record` joins the job files into
+`docs/testing/rc-evidence/<tag>.md`. It writes a failing record when a job is
+missing, doubled, unreadable, failed, ran another commit or shares a seed with
+another job, and when the jobs add up to less than 60 machine-hours.
+
+`make release` runs `scripts/check-rc-evidence.sh`. A stable version is refused
+unless the newest `-rc.N` tag of that version has a passing record of at least
+60 machine-hours for its own commit, and only `VERSION`, `CHANGELOG.md`,
+`changelog.d/` and `docs/` changed since the tag. Pre-release versions need no
+record.
+
 ## Shared test packages
 
 | Directory | What it is |
@@ -452,7 +484,7 @@ CI's `unit` job runs `make coverage-shard` and its `coverage` job runs
 `make coverage-merge`, the two halves of `make coverage`, with
 `COVERAGE_THRESHOLD=90`. The one point of tolerance is the workflow's, not the
 Makefile's: a single package's flaky test contributes no coverage when it
-fails, and must not fail the gate twice. `release.yml` holds the total to 91.
+fails, and must not fail the gate twice. `release-gates.yml` holds the total to 91.
 
 The gate fails on a missing or empty profile and on any value that is not a
 number before it compares, because a comparison with an empty value can pass

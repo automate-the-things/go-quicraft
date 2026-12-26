@@ -225,6 +225,12 @@ func (c Config) ToQuicraft() qcConfig.Config {
 	snapshotEntries := c.SnapshotEntries
 	compactionOverhead := c.CompactionOverhead
 	if snapshotEntries > 0 {
+		// Quicraft requires SnapshotEntries > CompactionOverhead >= 1, so
+		// the smallest interval is 2. Raise it before the overhead is
+		// derived from it: an overhead of 0 would become quicraft's default.
+		if snapshotEntries < 2 {
+			snapshotEntries = 2
+		}
 		if compactionOverhead == 0 {
 			// Dragonboat with CompactionOverhead 0 retains no extra
 			// entries after compaction. Use quicraft's default retention,
@@ -248,12 +254,8 @@ func (c Config) ToQuicraft() qcConfig.Config {
 		if c.DisableAutoCompactions {
 			warnAutoCompactionsNotDisablable()
 		}
-		// Quicraft requires SnapshotEntries > CompactionOverhead >= 1.
-		// Dragonboat accepts pairs that violate both bounds, so clamp
-		// rather than fail the shard start.
-		if snapshotEntries < 2 {
-			snapshotEntries = 2
-		}
+		// Dragonboat accepts an overhead that is not below the interval, so
+		// clamp rather than fail the shard start.
 		if compactionOverhead >= snapshotEntries {
 			compactionOverhead = snapshotEntries - 1
 		}

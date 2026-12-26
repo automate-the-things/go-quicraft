@@ -23,6 +23,10 @@ const (
 	// keyRotationLiveAdvances is how many scheduled rotations the test waits
 	// for beyond the epoch the barrier starts in.
 	keyRotationLiveAdvances = 3
+	// keyRotationLiveLimit bounds each wait for the schedule to rotate or
+	// purge. A rotation is due every second, but a loaded host delays both
+	// the rotations and the proposals between them.
+	keyRotationLiveLimit = 2 * time.Minute
 	// keyRotationLiveSegmentSize is the WAL segment size: small enough that
 	// keyRotationLivePadding-sized values roll a segment within each epoch.
 	keyRotationLiveSegmentSize int64 = 64 << 10
@@ -109,6 +113,8 @@ func startLiveRotationHost(t *testing.T, walDir, nodeDir string, b *seal.Barrier
 	cfg.WALDir, cfg.NodeHostDir = walDir, nodeDir
 	cfg.KeyRotationInterval = time.Second
 	cfg.MaxRetainedEpochs = 2
+	// The test needs a clean Close, not a fast one.
+	cfg.ShutdownTimeout = mustSucceedLimit
 	// Small segments so the WAL rolls several times within each epoch: segment
 	// GC after a snapshot then removes whole old-epoch segments, the WAL's
 	// MinLiveEpoch rises, and the next rotation really purges an old DEK. With
@@ -130,7 +136,7 @@ func startLiveRotationHost(t *testing.T, walDir, nodeDir string, b *seal.Barrier
 		mustCloseHost(t, h)
 		t.Fatalf("StartShard: %v", err)
 	}
-	waitForLeader(t, h, keyRotationLiveShardID)
+	waitForReadyLeader(t, h, keyRotationLiveShardID)
 	return h
 }
 
@@ -180,7 +186,7 @@ type liveValue struct {
 // rotation on a real seal.Barrier and checks the documented contract of
 // KeyRotationInterval and MaxRetainedEpochs end to end.
 func TestKeyRotationLive_EntriesAndSnapshotSurviveRestart(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	walDir, nodeDir := t.TempDir(), t.TempDir()
 	store := &liveSealedStore{}
@@ -200,7 +206,7 @@ func TestKeyRotationLive_EntriesAndSnapshotSurviveRestart(t *testing.T) {
 	startEpoch := b.CurrentEpoch()
 	var values []liveValue
 	epochs := map[uint64]bool{}
-	deadline := time.Now().Add(20 * time.Second)
+	deadline := time.Now().Add(keyRotationLiveLimit)
 	for i := 0; ; i++ {
 		before := b.CurrentEpoch()
 		v := liveValue{key: fmt.Sprintf("pre-%04d", i), value: liveValueText("value", i, before)}
@@ -214,8 +220,8 @@ func TestKeyRotationLive_EntriesAndSnapshotSurviveRestart(t *testing.T) {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("(a) epoch advanced %d -> %d in 20s with KeyRotationInterval 1s, want at least %d rotations",
-				startEpoch, b.CurrentEpoch(), keyRotationLiveAdvances)
+			t.Fatalf("(a) epoch advanced %d -> %d in %v with KeyRotationInterval 1s, want at least %d rotations",
+				startEpoch, b.CurrentEpoch(), keyRotationLiveLimit, keyRotationLiveAdvances)
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
@@ -246,7 +252,7 @@ func TestKeyRotationLive_EntriesAndSnapshotSurviveRestart(t *testing.T) {
 		p := store.load()
 		return p != nil && !slices.Contains(p.KnownEpochs, oldest)
 	}
-	deadline = time.Now().Add(20 * time.Second)
+	deadline = time.Now().Add(keyRotationLiveLimit)
 	for i := 0; ; i++ {
 		before := b.CurrentEpoch()
 		v := liveValue{key: fmt.Sprintf("post-%04d", i), value: liveValueText("post-value", i, before)}

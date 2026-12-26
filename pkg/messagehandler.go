@@ -155,14 +155,17 @@ func deliverSnapshotControl(eng snapshotCtrlDeliverer, shardID uint64, msg proto
 	return deliverWithRetry(
 		func() bool { return eng.DeliverLocal(shardID, msg) },
 		func() { eng.NotifyWork(shardID) },
+		nil, // by shard ID: a node started later can still accept it
 	)
 }
 
 // deliverWithRetry makes one delivery attempt per snapshotCtrlDeliverBackoff,
 // up to snapshotCtrlDeliverAttempts, and wakes the shard's worker on success.
 // It is the one retry loop for snapshot control messages, whichever way they
-// are addressed.
-func deliverWithRetry(deliver func() bool, notify func()) bool {
+// are addressed. A delivery bound to one node passes that node's StopC as
+// stopC, which ends the retries: a stopped node accepts nothing. A nil stopC
+// never ends them.
+func deliverWithRetry(deliver func() bool, notify func(), stopC <-chan struct{}) bool {
 	for attempt := 0; ; attempt++ {
 		if deliver() {
 			notify()
@@ -171,7 +174,22 @@ func deliverWithRetry(deliver func() bool, notify func()) bool {
 		if attempt >= snapshotCtrlDeliverAttempts-1 {
 			return false
 		}
-		time.Sleep(snapshotCtrlDeliverBackoff)
+		if !waitUnlessStopped(stopC, snapshotCtrlDeliverBackoff) {
+			return false
+		}
+	}
+}
+
+// waitUnlessStopped waits for d and reports true, or reports false as soon as
+// stopC is closed.
+func waitUnlessStopped(stopC <-chan struct{}, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-stopC:
+		return false
+	case <-timer.C:
+		return true
 	}
 }
 
@@ -1398,7 +1416,16 @@ func (h *hostMessageHandler) HandleSnapshot(chunks []proto.SnapshotChunk, peer t
 			if !deliverWithRetry(
 				func() bool { return h.engine.DeliverLocalTo(node, installMsg) },
 				func() { h.engine.NotifyWork(shardID) },
+				node.StopC(),
 			) {
+				if node.IsStopped() {
+					return &SnapshotReceiveError{
+						ShardID:   shardID,
+						ReplicaID: replicaID,
+						Op:        "deliver_install",
+						Err:       ErrShardNotReady,
+					}
+				}
 				slog.Warn("failed to re-deliver InstallSnapshot for persisted snapshot",
 					"shard", shardID,
 					"replica", replicaID,
@@ -1932,8 +1959,19 @@ func (h *hostMessageHandler) HandleSnapshot(chunks []proto.SnapshotChunk, peer t
 	if !deliverWithRetry(
 		func() bool { return h.engine.DeliverLocalTo(node, installMsg) },
 		func() { h.engine.NotifyWork(shardID) },
+		node.StopC(),
 	) {
 		node.CancelInstallVerdict(snapshotIndex)
+		// A stop during the receive is ordinary: the next incarnation
+		// receives the leader's re-send.
+		if node.IsStopped() {
+			return &SnapshotReceiveError{
+				ShardID:   shardID,
+				ReplicaID: replicaID,
+				Op:        "deliver_install",
+				Err:       ErrShardNotReady,
+			}
+		}
 		// Fatal for this transfer: nothing is recorded, so the leader's
 		// re-send is received afresh.
 		slog.Error("failed to deliver InstallSnapshot to raft",
@@ -2194,8 +2232,10 @@ func (h *hostMessageHandler) HandleSnapshot(chunks []proto.SnapshotChunk, peer t
 // full. Recovery is mandatory once InstallSnapshot has been delivered
 // (see HandleSnapshot). When the budget ends with the slot still held, the
 // recovery is left owed on the engine's re-drive (Engine.DeferSnapshotRecovery)
-// and the receive succeeds; only a recovery the engine cannot take over (the
-// node has stopped, or holds no adopted snapshot) fails the receive.
+// and the receive succeeds; a recovery the engine cannot take over (the node
+// holds no adopted snapshot) fails the receive. So does a stop of the node, at
+// once and with ErrShardNotReady: no recovery runs on a stopped node, and the
+// next start recovers from the record.
 func (h *hostMessageHandler) requestRecoveryWithRetry(shardID, replicaID uint64, engNode *engine.Node) error {
 	attempts, backoff := h.recoveryRetryAttempts, h.recoveryRetryBackoff
 	if attempts <= 0 {
@@ -2205,6 +2245,9 @@ func (h *hostMessageHandler) requestRecoveryWithRetry(shardID, replicaID uint64,
 		backoff = defaultRecoveryRetryBackoff
 	}
 	for i := 0; i < attempts; i++ {
+		if engNode.IsStopped() {
+			return recoveryStoppedError(shardID, replicaID, engNode)
+		}
 		if engNode.TryStartSnapshot() {
 			err := h.engine.RequestSnapshotRecovery(shardID, replicaID, engNode)
 			if err == nil {
@@ -2219,7 +2262,9 @@ func (h *hostMessageHandler) requestRecoveryWithRetry(shardID, replicaID uint64,
 				"error", err,
 			)
 		}
-		time.Sleep(backoff)
+		if !waitUnlessStopped(engNode.StopC(), backoff) {
+			return recoveryStoppedError(shardID, replicaID, engNode)
+		}
 	}
 	// A save still holds the slot: an automatic one holds it until its stream
 	// ends, which can outlast any fixed budget. Raft has acknowledged the
@@ -2233,12 +2278,29 @@ func (h *hostMessageHandler) requestRecoveryWithRetry(shardID, replicaID uint64,
 		)
 		return nil
 	}
+	if engNode.IsStopped() {
+		return recoveryStoppedError(shardID, replicaID, engNode)
+	}
 	return &SnapshotReceiveError{
 		ShardID:   shardID,
 		ReplicaID: replicaID,
 		Op:        "recover",
 		Err:       ErrSnapshotInProgress,
 	}
+}
+
+// recoveryStoppedError is the error of a recovery that was not queued because
+// engNode stopped. It wraps ErrShardNotReady, and ErrSnapshotInProgress as
+// well while a save still holds the snapshotting slot, which is what kept the
+// recovery from being queued before the stop.
+func recoveryStoppedError(shardID, replicaID uint64, engNode *engine.Node) error {
+	cause := ErrShardNotReady
+	if engNode.TryStartSnapshot() {
+		engNode.ClearSnapshotting()
+	} else {
+		cause = fmt.Errorf("%w: %w", ErrShardNotReady, ErrSnapshotInProgress)
+	}
+	return &SnapshotReceiveError{ShardID: shardID, ReplicaID: replicaID, Op: "recover", Err: cause}
 }
 
 // validateSnapshotChunks verifies that a received chunk set forms a

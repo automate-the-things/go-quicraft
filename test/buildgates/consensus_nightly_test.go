@@ -895,10 +895,6 @@ func seedFromRun(run, line, val string, env map[string]string) bool {
 	})
 }
 
-// nightlyLengthProblems lists what keeps the nightly from its lengths: the
-// clusterproof job runs nightlyClusterproofCycles cycles on a seed of the
-// run, FUZZ_TIME times fuzzTargets is nightlyFuzzBudget, and each job's
-// timeout-minutes exceeds its budget by its headroom.
 // scriptLines splits a step script into its command lines as bash reads them:
 // a line that ends in an unescaped backslash goes on with the next, the
 // backslash and newline removed.
@@ -920,6 +916,10 @@ func scriptLines(run string) []string {
 	return lines
 }
 
+// nightlyLengthProblems lists what keeps the nightly from its lengths: the
+// clusterproof job runs nightlyClusterproofCycles cycles on a seed of the
+// run, FUZZ_TIME times fuzzTargets is nightlyFuzzBudget, and each job's
+// timeout-minutes exceeds its budget by its headroom.
 func nightlyLengthProblems(wf *nightlyWorkflow, fuzzTargets int) []string {
 	var problems []string
 
@@ -942,15 +942,23 @@ func nightlyLengthProblems(wf *nightlyWorkflow, fuzzTargets int) []string {
 					continue
 				}
 				ran = true
-				if m := cyclesArg.FindStringSubmatch(code); m == nil || m[1] != strconv.Itoa(nightlyClusterproofCycles) {
-					got := "none"
-					if m != nil {
-						got = m[1]
+				// The arguments the harness gets: the command's last
+				// CLUSTERPROOF_ARGS=, and in it the last of each flag.
+				args, _, err := commandAssignment(l, "CLUSTERPROOF_ARGS")
+				if err != nil {
+					problems = append(problems, fmt.Sprintf("%s: %v", nightlyClusterproofJob, err))
+				} else {
+					cycles := "none"
+					if all := cyclesArg.FindAllStringSubmatch(args, -1); len(all) > 0 {
+						cycles = all[len(all)-1][1]
 					}
-					problems = append(problems, fmt.Sprintf("%s runs %s clusterproof cycles, want %d", nightlyClusterproofJob, got, nightlyClusterproofCycles))
-				}
-				if m := seedArg.FindStringSubmatch(code); m == nil || !seedFromRun(strings.Join(lines, "\n"), l, m[1], env) {
-					problems = append(problems, nightlyClusterproofJob+" passes no -clusterproof.seed taken from the run")
+					if cycles != strconv.Itoa(nightlyClusterproofCycles) {
+						problems = append(problems, fmt.Sprintf("%s runs %s clusterproof cycles, want %d", nightlyClusterproofJob, cycles, nightlyClusterproofCycles))
+					}
+					all := seedArg.FindAllStringSubmatch(args, -1)
+					if len(all) == 0 || !seedFromRun(strings.Join(lines, "\n"), l, all[len(all)-1][1], env) {
+						problems = append(problems, nightlyClusterproofJob+" passes no -clusterproof.seed taken from the run")
+					}
 				}
 				// The timeout make test-clusterproof gets: the command's
 				// own CLUSTERPROOF_TIMEOUT=, else the environment's.
@@ -1162,6 +1170,21 @@ func TestConsensusNightly_Lengths_FailOnChangedCopies(t *testing.T) {
 		// assignment on the continued line is the command's.
 		{"CLUSTERPROOF_TIMEOUT 10m0s is under", func(wf *nightlyWorkflow) {
 			replaceInRuns(wf, `CLUSTERPROOF_TIMEOUT="$CLUSTERPROOF_TIMEOUT" `, "CLUSTERPROOF_TIMEOUT=\"$CLUSTERPROOF_TIMEOUT\" \\\n            CLUSTERPROOF_TIMEOUT=600s ")
+		}},
+		// make takes the last CLUSTERPROOF_ARGS, and the harness's flag
+		// parser the last value of a repeated flag.
+		{"runs 1 clusterproof cycles", func(wf *nightlyWorkflow) {
+			replaceInRuns(wf, `CLUSTERPROOF_ARGS="-clusterproof.cycles=50 -clusterproof.seed=$seed"`,
+				`CLUSTERPROOF_ARGS="-clusterproof.cycles=50 -clusterproof.seed=$seed" CLUSTERPROOF_ARGS="-clusterproof.cycles=1 -clusterproof.seed=$seed"`)
+		}},
+		{"runs 1 clusterproof cycles", func(wf *nightlyWorkflow) {
+			replaceInRuns(wf, `CLUSTERPROOF_ARGS="-clusterproof.cycles=50 `, `CLUSTERPROOF_ARGS="-clusterproof.cycles=50 -clusterproof.cycles=1 `)
+		}},
+		{"passes no -clusterproof.seed taken from the run", func(wf *nightlyWorkflow) {
+			replaceInRuns(wf, `-clusterproof.seed=$seed" `, `-clusterproof.seed=$seed -clusterproof.seed=7" `)
+		}},
+		{"assigns CLUSTERPROOF_ARGS with +=, which the gate cannot resolve", func(wf *nightlyWorkflow) {
+			replaceInRuns(wf, `CLUSTERPROOF_ARGS="-clusterproof.cycles=50 `, `CLUSTERPROOF_ARGS+="-clusterproof.cycles=50 `)
 		}},
 		{"timeout-minutes 60 does not exceed 1h0m0s of fuzzing", func(wf *nightlyWorkflow) {
 			setJob(wf, "fuzz", func(j *nightlyJob) { j.TimeoutMinutes = 60 })
