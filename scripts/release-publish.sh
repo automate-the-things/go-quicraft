@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# release-publish: v1.0. The version, the tag and the GitHub release of
+# release-publish: v1.3. The version, the tag and the GitHub release of
 # release-on-push.yml. Copy to scripts/release-publish.sh (chmod +x).
 #
 #   release-publish.sh finish            publish the draft of a run that died
@@ -25,6 +25,16 @@
 # no version of its own and the next release contains it.
 # `finish` looks at the highest tag only: when a person pushes a higher tag
 # while a release is interrupted, a person must also publish that draft.
+# `plan` names every draft below the highest tag in a warning, on each run,
+# until a person publishes or deletes it.
+# A commit that changes documentation only (ci.yml's docs-only rule against
+# its first parent) gets no release: its CI run on main ran the docs checks and
+# proves nothing about the code. Such a commit's run may still have replaced
+# the waiting run of the code commit before it, so `plan` then looks back: the
+# newest code commit since the highest tag is released on the first later or
+# equal commit that has a CI run on main, the one that tested it, when that run
+# is green. A red, running or missing run releases nothing; that run, or the
+# next code commit, does it.
 # A tag without that subject (a hand tag, an older workflow's tag) is never
 # resumed; it only counts as the highest version.
 #
@@ -34,13 +44,14 @@
 #   RELEASE_SHA      publish: plan's `sha`
 #   RELEASE_MODULES  nested Go modules tagged in lockstep ("sdk/go test/x")
 #   RELEASE_IMAGES   images without a tag; build pushed each as :sha-<commit>
-#   GH_TOKEN         the job's token
+#   GH_TOKEN         the job's token (plan: actions: read, for the lookup above)
 set -euo pipefail
 # Without this a failed git or gh inside $( ) would read as "no such tag".
 shopt -s inherit_errexit
 
 NUM='(0|[1-9][0-9]*)'
 SUBJECT='release-on-push:'
+DOCS_ONLY_PATTERN='(\.md$|^docs/)'   # as in ci.yml
 read -r -a MODULES <<<"${RELEASE_MODULES:-}"
 read -r -a IMAGES <<<"${RELEASE_IMAGES:-}"
 
@@ -142,6 +153,53 @@ finish() {
   echo "finished=$highest" >> "$GITHUB_OUTPUT"
 }
 
+# A draft below the highest tag is one no later run finishes. It holds no
+# release, so this only warns; a failed lookup is said, not read as "none".
+warn_older_drafts() { # highest tag
+  local drafts draft
+  if ! drafts=$(gh release list --limit 1000 --json tagName,isDraft --jq '.[] | select(.isDraft) | .tagName' 2>&1); then
+    echo "::warning::cannot list the draft releases, so an older unpublished one may exist: ${drafts%%$'\n'*}"
+    return
+  fi
+  while IFS= read -r draft; do
+    [ -n "$draft" ] && [ "$draft" != "$1" ] || continue
+    # `~` makes sort -V put v1.2.0-alpha before v1.2.0, as highest_tag does.
+    [ "$(printf '%s\n%s\n' "${draft/-/\~}" "${1/-/\~}" | sort -V | tail -n 1)" = "${1/-/\~}" ] || continue
+    echo "::warning::release $draft is still a draft and older than $1: no run publishes it, a person must publish or delete it"
+  done <<<"$drafts"
+}
+
+# Is every file this commit changes documentation? No parent, an unreadable or
+# an empty diff is no.
+docs_only() { # commit
+  local files rc=0
+  files=$(git diff --name-only --no-renames "$1^1" "$1" 2>/dev/null) || return 1
+  [ -n "$files" ] || return 1
+  grep -qvE "$DOCS_ONLY_PATTERN" <<<"$files" || rc=$?
+  [ "$rc" = 1 ]
+}
+
+# For a documentation commit: the commit whose green CI run tested the newest
+# code since the highest tag, or nothing. A failed lookup ends the script.
+tested_code() { # documentation commit, highest tag's commit or empty
+  local commit list code='' runs
+  list=$(git rev-list --first-parent "$1" ${2:+"^$2"})
+  while IFS= read -r commit; do
+    [ -n "$commit" ] || continue
+    if ! docs_only "$commit"; then code=$commit; break; fi
+  done <<<"$list"
+  [ -n "$code" ] || return 0
+  list=$(git rev-list --first-parent --reverse "$code..$1")
+  while IFS= read -r commit; do
+    # A run's conclusion is empty until it has ended.
+    runs=$(gh run list --workflow CI --branch main --event push --commit "$commit" --json conclusion --jq '.[] | "run \(.conclusion)"') ||
+      fail "cannot read the CI runs of $commit"
+    [ -n "$runs" ] || continue
+    if grep -qx 'run success' <<<"$runs"; then printf '%s' "$commit"; fi
+    return 0
+  done <<<"$code"$'\n'"$list"
+}
+
 plan() {
   : "${HEAD_SHA:?}" "${GITHUB_OUTPUT:?}"
   local highest at tag sha name state got
@@ -149,6 +207,7 @@ plan() {
   on_main "$HEAD_SHA"
   highest=$(highest_tag)
   if [ -n "$highest" ]; then
+    warn_older_drafts "$highest"
     at=$(git rev-parse --verify "refs/tags/$highest^{commit}")
     if own_tag "$highest"; then
       state=$(release_state "$highest")
@@ -167,7 +226,15 @@ plan() {
       fail "$highest and $HEAD_SHA have divergent histories"
     fi
   fi
-  tag=$(next_tag); sha=$HEAD_SHA
+  sha=$HEAD_SHA
+  if docs_only "$HEAD_SHA"; then
+    sha=$(tested_code "$HEAD_SHA" "${at:-}")
+    if [ -z "$sha" ]; then
+      echo "$HEAD_SHA changes documentation only, and no green code commit waits: nothing to release"; return
+    fi
+    echo "$HEAD_SHA changes documentation only; $sha is the newest green commit with code"
+  fi
+  tag=$(next_tag)
   while IFS= read -r name; do
     got=$(remote_commit "$name")
     [ "$got" = none ] || fail "$name already exists on $got"
@@ -233,7 +300,8 @@ publish() {
   local body
   body=$(mktemp)
   notes "$tag" "$sha" > "$body"
-  # No --target: GitHub refuses a commit that changes a workflow file to this token, and the tag pushed below names the commit.
+  # No --target: GitHub refuses this token a target commit that changes a
+  # workflow file. The tag pushed below names the commit.
   gh release create "$tag" --draft --prerelease --title "$tag (incomplete)" --notes-file "$body" "${files[@]}"
   rm -f -- "${body:?}"
   local want uploaded
