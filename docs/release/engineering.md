@@ -179,7 +179,7 @@ version.
 The gates are in `release-gates.yml`, which `release.yml` and
 `release-on-push.yml` both call. They are lint, security, trivy,
 integration, netfault, errfs, mixed wire
-versions, upgrade, process-crash, FIPS, 0-RTT, fuzz, the nested modules and
+versions, upgrade, process-crash, FIPS, fuzz, the nested modules and
 `contrib/dragonboat`, and the race suite with a 91% coverage
 floor.
 
