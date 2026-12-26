@@ -15,8 +15,8 @@
 # `scripts/candidate-evidence.py record` wrote:
 #   - it names the tag, and the commit the tag points at;
 #   - its result is "pass", and so is every job's;
-#   - its jobs add up to at least 60 machine-hours, no two share a base seed,
-#     and each checked operations and ran every suite.
+#   - its jobs add up to at least 60 machine-hours, no two ran the same
+#     seeds, and each checked operations and ran every suite.
 # The totals are added up from the job rows, not read from the summary lines.
 set -euo pipefail
 
@@ -50,6 +50,8 @@ record=$(git cat-file blob "HEAD:$path" 2>/dev/null) ||
 
 problem=$(awk -v tag="$tag" -v commit="$commit" -v min="$MIN_SECONDS" '
 	function bad(m) { if (msg == "") msg = m }
+	# Compared as text: a seed has more digits than an awk number keeps.
+	function less(a, b) { return length(a) != length(b) ? length(a) < length(b) : (a "") < (b "") }
 	/^- Tag: / { tags++; if ($0 != "- Tag: " tag) bad("it is the record of another tag") }
 	/^- Commit: / { commits++; if ($0 != "- Commit: " commit) bad("its commit is not the commit " tag " points at, " commit) }
 	/^- Result: / { results++; if ($0 != "- Result: pass") bad("its result is not \"pass\"") }
@@ -63,10 +65,13 @@ problem=$(awk -v tag="$tag" -v commit="$commit" -v min="$MIN_SECONDS" '
 		if (c[4] !~ /^[1-9][0-9]*$/ || c[5] !~ /^[1-9][0-9]*$/) bad(job " has no seconds or no operations checked")
 		if (c[6] !~ /^[1-9][0-9]*\.\.[1-9][0-9]*$/ || c[7] !~ /^[1-9][0-9]*\.\.[1-9][0-9]*$/) bad(job " does not name its seeds")
 		if (c[8] !~ /^[1-9][0-9]*$/ || c[9] !~ /^[1-9][0-9]*$/) bad(job " did not run every suite")
-		base = c[6]; sub(/\.\..*/, "", base)
-		# Compared as text: a seed has more digits than an awk number keeps.
-		if (("s" base) in seen) bad(job " repeats the seeds of another job")
-		seen["s" base] = 1
+		split(c[6], fault, /\.\./); split(c[7], sim, /\.\./)
+		if (less(fault[2], fault[1]) || less(sim[2], sim[1])) bad(job " has a seed range that ends below its start")
+		# The seeds of a job are both ranges together, as in record().
+		lo = less(sim[1], fault[1]) ? sim[1] : fault[1]
+		hi = less(fault[2], sim[2]) ? sim[2] : fault[2]
+		for (i = 1; i < jobs; i++) if (!less(hi, first[i]) && !less(last[i], lo)) bad(job " repeats the seeds of another job")
+		first[jobs] = lo; last[jobs] = hi
 		seconds += c[4]
 	}
 	END {
