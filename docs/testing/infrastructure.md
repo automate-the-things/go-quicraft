@@ -417,6 +417,34 @@ invariant within 4000 steps:
 | 363 | 960 | committed entries durable: leader 2 of term 4 lacks committed index 25 |
 | 1021 | 785 | committed entries durable: leader 4 of term 3 lacks committed index 22 |
 
+### Release candidate evidence
+
+`make candidate-evidence` runs, in rounds until `EVIDENCE_SECONDS` have passed:
+the linearizability suite under live faults (`make ci-fault-linearizability`),
+fresh simulated cluster seeds, `make ci-netfault` and mutation fuzzing. The
+first round always runs whole. `EVIDENCE_SEED` is the base of every seed and
+`EVIDENCE_JOB` numbers the job, so parallel jobs need different values of both,
+with the bases at least a million apart.
+The logs and `job-<n>.json` go to `EVIDENCE_OUT`.
+
+A run is evidence for one commit, so it refuses a tree with uncommitted
+changes. It counts passes: a skipped suite, a fault case without a Porcupine
+verdict, or zero operations fails the job, and so does a suite that hangs. The
+two tests of the lease probe itself record no history and need no verdict. A
+fault case may skip a round that could not test its property, but it must pass
+in another round of the job.
+
+`scripts/candidate-evidence.py record` joins the job files into
+`docs/testing/rc-evidence/<tag>.md`. It writes a failing record when a job is
+missing, doubled, unreadable, failed, ran another commit or shares a seed with
+another job, and when the jobs add up to less than 60 machine-hours.
+
+`make release` runs `scripts/check-rc-evidence.sh`. A stable version is refused
+unless the newest `-rc.N` tag of that version has a passing record of at least
+60 machine-hours for its own commit, and only `VERSION`, `CHANGELOG.md`,
+`changelog.d/` and `docs/` changed since the tag. Pre-release versions need no
+record.
+
 ## Shared test packages
 
 | Directory | What it is |

@@ -186,9 +186,7 @@ func runQuorumLossRunbook(t *testing.T, sc runbookScenario) {
 
 	// Lose quorum: every replica but the survivors goes, and the survivors
 	// cannot elect a leader among themselves.
-	for idx := numSurvivors; idx < numNodes; idx++ {
-		cluster.stopNode(idx)
-	}
+	runbookLoseQuorum(t, cluster, trackers, shardID, numSurvivors, expected)
 	waitForCondition(t, failoverTimeout, "no leader after quorum loss", func() bool {
 		return cluster.findLeader(shardID) < 0
 	})
@@ -481,6 +479,50 @@ func runQuorumLossRunbook(t *testing.T, sc runbookScenario) {
 
 	assertLinearizableRead(t, cluster, shardID, "pre-loss-000", expected["pre-loss-000"])
 	verifyAllData(t, cluster, cluster.trackers, shardID, expected)
+}
+
+// runbookLoseQuorum stops every node but the first numSurvivors without an
+// election on the way. A leader elected while the nodes stop appends an entry
+// that can reach a survivor's log and never commit; the runbook then rightly
+// refuses the boundary, and the walk ends before the steps it is here to prove.
+//
+// A closing host hands leadership off, so the leader must not close while the
+// nodes left can elect:
+//   - survivors who with one more node are a quorum: one of them leads first,
+//     and an entry of its term is applied everywhere before any node stops.
+//     It is added to expected.
+//   - fewer survivors: the leader closes last, when no quorum is left.
+//
+// The others close at once, which keeps the time with a bare quorum short.
+func runbookLoseQuorum(t *testing.T, cluster *testCluster, trackers []*smTracker, shardID uint64, numSurvivors int, expected map[string]string) {
+	t.Helper()
+	numNodes := len(cluster.hosts)
+	if numSurvivors+1 >= numNodes/2+1 {
+		ctx, cancel := context.WithTimeout(context.Background(), growShrinkBudget)
+		defer cancel()
+		for try := 0; ; try++ {
+			growShrinkTransferLeader(ctx, t, cluster, shardID, uint64(numSurvivors))
+			key := fmt.Sprintf("survivor-leads-%d", try)
+			proposeAndWait(t, cluster, trackers, shardID, key, "yes")
+			expected[key] = "yes"
+			verifyAllData(t, cluster, trackers, shardID, expected)
+			if cluster.findLeader(shardID) == numSurvivors-1 {
+				break
+			}
+		}
+	}
+
+	leader := cluster.findLeader(shardID)
+	var wg sync.WaitGroup
+	for idx := numSurvivors; idx < numNodes; idx++ {
+		if idx != leader {
+			wg.Go(func() { cluster.stopNode(idx) })
+		}
+	}
+	wg.Wait()
+	if leader >= numSurvivors {
+		cluster.stopNode(leader)
+	}
 }
 
 // runbookAppendHost builds a host that holds no data, under its own leaf from
