@@ -202,7 +202,7 @@ per shard at a time.
 
 | Task | Call |
 |---|---|
-| add a voter | `SyncRequestAddNodeWithIdentity` |
+| add a voter, which must be running | `SyncRequestAddNodeWithIdentity` |
 | add an observer (replicates, does not vote) | `SyncRequestAddObserverWithIdentity` |
 | add a witness (votes, stores no data) | `SyncRequestAddWitnessWithIdentity` |
 | promote an observer to voter | `SyncRequestAddNodeWithIdentity` with the same replica ID, address and identity |
@@ -218,7 +218,10 @@ Each `Sync*` call has an async `Request*` form returning a `*RequestState`.
    `Config.MemberIdentities` must name at least one existing replica (the
    anchor), which is who it will accept the shard's state from. Naming the
    current leader, or every member, is safest.
-2. On the leader, add it with the matching `...WithIdentity` call.
+2. On the leader, add it with the matching `...WithIdentity` call. The add of a
+   voter returns once the replica has caught up and votes, or with
+   `*VoterNotCaughtUpError` while it is still an observer; see
+   [add a voting member](../membership-changes/user.md#add-a-voting-member).
 3. `host.IsShardJoining(shardID)` on the new node turns false once it has
    received its first snapshot. A joiner that catches up from the log without a
    snapshot keeps reporting true, so do not wait on it alone: check the replica's
