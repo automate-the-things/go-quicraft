@@ -229,15 +229,14 @@ func TestReleaseRunsTheEvidenceGate(t *testing.T) {
 }
 
 // TestReleaseEvidenceGateAsksStableVersionsOnly pins that a stable version with
-// a passing record is published, and that a pre-release version needs none:
-// the gate refuses every version that is not stable, so running it for a
-// pre-release would stop these two.
+// a passing record is published, and that a candidate needs none: the gate
+// refuses every version that is not stable, so running it for a candidate would
+// stop it. No alpha is cut by hand (TestReleaseAlphaRefuses).
 func TestReleaseEvidenceGateAsksStableVersionsOnly(t *testing.T) {
 	const stable, candidate = "v0.9.5", "v0.9.5-rc.1"
 	for _, tc := range []struct{ target, version string }{
 		{"release", stable},
 		{"release-candidate", candidate},
-		{"release-alpha", "v0.9.5-alpha"},
 	} {
 		t.Run(tc.target, func(t *testing.T) {
 			f, pub := newEvidenceFixture(t, true)
