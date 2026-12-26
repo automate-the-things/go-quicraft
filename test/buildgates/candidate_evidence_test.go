@@ -38,7 +38,7 @@ func evidenceRecord(t *testing.T, tag, commit string) string {
 	dir := t.TempDir()
 	for job := 1; job <= 12; job++ {
 		raw, err := json.Marshal(map[string]any{
-			"job": job, "commit": commit, "base_seed": 2_000_000_000_000_000_001 + job*1_000_000,
+			"job": job, "commit": commit, "base_seed": int64(2_000_000_000_000_000_001) + int64(job)*1_000_000,
 			"seconds": 18000, "result": "pass", "failures": []any{}, "fault_rounds": 9,
 			"operations": 1000, "sim_seeds": 500, "netfault_rounds": 9, "fuzz_rounds": 8,
 		})
