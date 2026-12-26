@@ -9,6 +9,14 @@ acknowledged only after a quorum of the shard's voting members has written it
 to the WAL and synced it (`fdatasync` on Linux, `fsync` elsewhere). Nothing has to be set to get this behaviour.
 Every setting that acknowledges earlier is opt-in, and you have to name it.
 
+A witness counts toward the commit quorum but stores no log payload, so in a
+shard with witnesses the quorum can be the leader and witnesses, and a commit
+can rest on one full copy of the payload, the leader's. The entry survives any
+minority of crash-restart failures, but if every replica that holds it loses
+its storage for good, the entry is gone. `WitnessConfig.RequireFullReplicaMajority`
+(on by default) bounds the membership shape, not which replicas a given
+commit rests on.
+
 ## What the default gives
 
 - `HostConfig.NoSyncWAL` is `false`, so a replica syncs the WAL write
@@ -27,7 +35,7 @@ Every setting that acknowledges earlier is opt-in, and you have to name it.
 | `HostConfig.NoSyncWAL = true` | the WAL write reaches the OS page cache, with no fsync | Committed entries can be lost on power loss or an OS crash. `Validate` refuses it with `ErrNoSyncWALOutsideTest` outside a `go test` binary, so a production process cannot enable it. |
 | `HostConfig.NotifyCommit = true` | `CommittedC()` fires after the local WAL persist | A caller that treats `CommittedC` as the acknowledgement may see a write that a quorum has not yet stored, and a leader change can lose it. Use `ApplyResultC()` or `SyncPropose` for quorum durability. |
 | `writemode.WALDurable` (aliases `wal_durable`, `wal`, `async`) | local WAL persistence (`Host.Propose` plus `CommittedC()`, which needs `NotifyCommit`) | The same as `NotifyCommit`: there is no quorum before the acknowledgement. |
-| `WithMemoryLogDB()` | a quorum holds the entry in memory; nothing is written to disk | Everything on the host is lost when its process ends. If a quorum of replicas stops, acknowledged writes are lost. For tests, development, benchmarks and ephemeral nodes. |
+| `WithMemoryLogDB()` | a quorum holds the entry in memory; the log is not written to disk (host identity files and snapshots still are) | The log on the host is lost when its process ends. If a quorum of replicas stops, acknowledged writes are lost. For tests, development, benchmarks and ephemeral nodes. |
 | `WithLogDB(l)` | whatever the supplied `logdb.LogDB` guarantees when its write returns | The default WAL's guarantee is replaced by the store's own. `HostConfig.NoSyncWAL` and its refusal do not apply to a store you open yourself, so one opened without fsync can lose acknowledged writes on power loss. |
 
 `writemode.Batched` is not opt-in. Each write in a batch is acknowledged only

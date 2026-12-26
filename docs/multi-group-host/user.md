@@ -416,7 +416,13 @@ proposals ends at its deadline.
   followers; raise it if followers often need full snapshots.
 - Transport limits (`MaxSnapshotReceiveRate`, `MaxConcurrentSnapshotReceives`,
   connection limits) are covered in
-  [quic-transport](../quic-transport/user.md).
+  [quic-transport](../quic-transport/user.md). `MaxSnapshotReceiveRate` paces
+  each inbound snapshot transfer on its own stream by sleeping after each
+  chunk, and one sleep is capped at 5 s, so at a rate too low to take one chunk
+  in 5 s the transfer runs faster than the rate set. The rate also sizes the
+  transfer's deadline: 16 times the time the declared chunks, each taken at the
+  largest chunk size, need at that rate, plus a grace period, kept between
+  5 minutes and 1 hour.
 
 ## Encrypt at rest
 

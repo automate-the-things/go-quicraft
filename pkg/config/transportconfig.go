@@ -164,6 +164,15 @@ type TransportConfig struct {
 	// chunk, so a transfer of large chunks can run faster than a low rate.
 	// Transfers are limited one by one, so the total inbound rate can reach
 	// this value times MaxConcurrentSnapshotReceives. Default: 256 MB/s.
+	//
+	// The receiver paces each inbound transfer, on its own stream, by
+	// sleeping after each chunk for the chunk's length at this rate. One
+	// sleep is capped at 5s and the time cut off is not made up, so at a
+	// rate too low to take one chunk in 5s the transfer runs faster than
+	// this rate. The rate also sizes the whole transfer's deadline (16 times
+	// the declared chunks at their largest size at this rate, plus a grace
+	// period, kept between 5 minutes and 1 hour); a lower rate allows a
+	// longer transfer.
 	MaxSnapshotReceiveRate int64
 
 	// MaxConcurrentSnapshotReceives is the maximum number of concurrent
