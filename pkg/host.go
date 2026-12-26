@@ -12046,10 +12046,10 @@ func (h *Host) DiagRemotes(shardID uint64) (RemotesDiag, error) {
 	if engNode == nil {
 		return RemotesDiag{}, ErrShardNotReady
 	}
-	// A paused replica, or one held on a sealed log write, leads nothing (see
-	// buildShardInfo): its last published progress is stale, so it answers
-	// as a follower does.
-	if engNode.IsSealHeld() {
+	// A paused replica, one held on a sealed log write, or a failed one leads
+	// nothing (see buildShardInfo): its last published progress is stale, so
+	// it answers as a follower does.
+	if engNode.IsSealHeld() || engNode.IsFailed() {
 		return RemotesDiag{Text: "not leader"}, nil
 	}
 	if ns, err := h.loadNode(shardID); err == nil && ns.paused.Load() {
@@ -14554,8 +14554,9 @@ func (h *Host) buildShardInfo(ns *nodeState) *ShardInfo {
 	// A replica held on a log write the sealed barrier refused is frozen the
 	// same way until the write is retried after the unseal: it steps, ticks
 	// and campaigns nothing, so its published leadership is as stale as a
-	// paused one's and is reported the same way.
-	frozen := paused || h.shardSealHeld(ns.shardID)
+	// paused one's and is reported the same way. A replica whose failure
+	// latch has tripped is frozen for good, until the shard is reloaded.
+	frozen := paused || h.shardHalted(ns.shardID)
 	if frozen {
 		leaderID, isLeader = 0, false
 	}
@@ -14641,11 +14642,13 @@ func (h *Host) replicaProgress(shardID uint64) []ReplicaProgress {
 	return out
 }
 
-// shardSealHeld reports whether shardID's engine node is held on a log write
-// the sealed barrier refused (see engine.Node.IsSealHeld).
-func (h *Host) shardSealHeld(shardID uint64) bool {
+// shardHalted reports whether shardID's engine node steps nothing for a
+// reason other than a pause: it is held on a log write the sealed barrier
+// refused (see engine.Node.IsSealHeld), or its failure latch has tripped (see
+// engine.Node.IsFailed).
+func (h *Host) shardHalted(shardID uint64) bool {
 	engNode := h.engine.GetNode(shardID)
-	return engNode != nil && engNode.IsSealHeld()
+	return engNode != nil && (engNode.IsSealHeld() || engNode.IsFailed())
 }
 
 // shardLaggingThreshold is the number of committed-but-unapplied entries at
