@@ -115,7 +115,9 @@ tags a commit only after the release gates passed on it:
    unsigned assets with their `SHA256SUMS`, and the SHA-256 digest of that file
    as a job output.
 4. **Sign.** The job checks the assets against that digest and signs each SBOM
-   with `ssh-keygen`. It is the only job in the `release` environment and the
+   with `ssh-keygen`. It signs nothing when the SBOMs are not exactly the ones
+   `RELEASE_SBOMS` in the workflow names; a new module or image adds its SBOM
+   to that list in both workflows. It is the only job in the `release` environment and the
    only one that can read the signing key. It has no checkout, runs no code of
    the repository, and its token has no permission.
 5. **Publish.** The job checks the assets against the digest, and the SBOMs and
@@ -183,7 +185,8 @@ uses:
    the scanned image ID and pushed digest of each image. It runs the
    repository's build code in no environment, so it can read no signing key.
 2. **`sign`** checks the assets against that digest and signs each SBOM with
-   `ssh-keygen`. It is the only job in the `release` environment and the only
+   `ssh-keygen`, or nothing when the SBOMs are not exactly the ones
+   `RELEASE_SBOMS` names. It is the only job in the `release` environment and the only
    one that can read the signing key. It has no checkout, runs no code of the
    repository, and its token has no permission.
 3. **`release`** checks the assets against the digest, and the SBOMs and

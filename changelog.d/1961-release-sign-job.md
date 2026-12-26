@@ -3,7 +3,8 @@
 - release: the job `sign` of `release.yml` signs the SBOMs of a candidate or
   final release (Refs #1961). Only that job reaches the signing key and the
   `release` environment. It has no checkout and no token permission, checks the
-  built assets by digest, and runs only `ssh-keygen`. The job `release-build`
+  built assets by digest, signs nothing when the SBOMs are not exactly the
+  expected ones, and runs only `ssh-keygen`. The job `release-build`
   builds and scans the archives and images and pushes the images as
   `sha-<commit>`. The job `release` verifies every signature before it gives an
   image its version tag, by digest, or makes the GitHub release.

@@ -1119,8 +1119,6 @@ func TestReleaseSBOMImageSignatures(t *testing.T) {
 			key, signers := r.key, "go-quicraft-release "+r.pub
 			image := filepath.Join(r.temp, "release-image-sboms", "integration.cdx.json")
 			switch mode {
-			case "missing":
-				removeFile(t, image)
 			case "malformed":
 				writeFile(t, image, "{}", 0o644)
 			case "untrusted":
@@ -1149,6 +1147,8 @@ func TestReleaseSBOMImageSignatures(t *testing.T) {
 				if out, err := r.step(t, "release", checkAssetsStep); err == nil {
 					t.Fatalf("a changed SBOM passed the digest check:\n%s", out)
 				}
+			case "missing":
+				removeFile(t, r.asset("integration.cdx.json"))
 			case "unsigned":
 				removeFile(t, r.signature("integration.cdx.json.sig"))
 			}

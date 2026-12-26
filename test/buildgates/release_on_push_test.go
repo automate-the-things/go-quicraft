@@ -707,37 +707,39 @@ func TestReleaseSigningStepTakesOnlyTheExpectedSBOMs(t *testing.T) {
 		}},
 		{name: "no list", change: func(*testing.T, *signingRelease) {}, env: "RELEASE_SBOMS="},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			r := newSigningRelease(t)
-			tc.change(t, r)
-			r.build(t)
-			r.mustStep(t, "sign", checkAssetsStep)
-			trace := filepath.Join(t.TempDir(), "trace")
-			writeFile(t, trace, "", 0o644)
-			out, err := r.step(t, "sign", signSBOMsStep, "PATH="+stubs+":"+os.Getenv("PATH"), "TRACE="+trace,
-				"RELEASE_SIGNING_KEY=fixture", "RELEASE_SBOM_ALLOWED_SIGNERS=fixture", tc.env)
-			if got := strings.Count(readFile(t, trace), "called"); got != tc.signed {
-				t.Errorf("ssh-keygen ran %d times, want %d", got, tc.signed)
-			}
-			if tc.signed > 0 {
-				if err != nil {
-					t.Fatalf("the expected set was refused: %v\n%s", err, out)
+		for _, release := range []signedRelease{alphaRelease, taggedRelease} {
+			t.Run(release.file+"/"+tc.name, func(t *testing.T) {
+				r := newSigningRelease(t, release)
+				tc.change(t, r)
+				r.collect(t)
+				r.mustStep(t, "sign", checkAssetsStep)
+				trace := filepath.Join(t.TempDir(), "trace")
+				writeFile(t, trace, "", 0o644)
+				out, err := r.step(t, "sign", signSBOMsStep, "PATH="+stubs+":"+os.Getenv("PATH"), "TRACE="+trace,
+					"RELEASE_SIGNING_KEY=fixture", "RELEASE_SBOM_ALLOWED_SIGNERS=fixture", tc.env)
+				if got := strings.Count(readFile(t, trace), "called"); got != tc.signed {
+					t.Errorf("ssh-keygen ran %d times, want %d", got, tc.signed)
 				}
-				return
-			}
-			if err == nil || !strings.Contains(out, "nothing is signed") {
-				t.Fatalf("got %v, want a refusal before signing\n%s", err, out)
-			}
-			if _, err := os.Stat(filepath.Join(r.temp, "release-signatures")); !os.IsNotExist(err) {
-				t.Errorf("a refused build left a directory of signatures: %v", err)
-			}
-		})
+				if tc.signed > 0 {
+					if err != nil {
+						t.Fatalf("the expected set was refused: %v\n%s", err, out)
+					}
+					return
+				}
+				if err == nil || !strings.Contains(out, "nothing is signed") {
+					t.Fatalf("got %v, want a refusal before signing\n%s", err, out)
+				}
+				if _, err := os.Stat(filepath.Join(r.temp, "release-signatures")); !os.IsNotExist(err) {
+					t.Errorf("a refused build left a directory of signatures: %v", err)
+				}
+			})
+		}
 	}
 }
 
 // TestReleaseSBOMList: RELEASE_SBOMS is what this tree releases, its modules
-// as release-sbom.py names them and the images of the workflow. A new module
-// without its name there would stop every release at the signing job.
+// as release-sbom.py names them and its images. A new module without its name
+// there would stop every release at the signing job.
 func TestReleaseSBOMList(t *testing.T) {
 	cmd := exec.CommandContext(t.Context(), "python3", "-I", "-c",
 		`import runpy; m = runpy.run_path("scripts/release-sbom.py"); print("\n".join(m["asset_name"](d) for d in m["module_dirs"]()))`)
@@ -746,23 +748,22 @@ func TestReleaseSBOMList(t *testing.T) {
 	if err != nil {
 		t.Fatalf("list the modules: %v", err)
 	}
-	modules := strings.Fields(string(out))
-	for _, file := range releaseSigningWorkflows {
-		env := parseCallWorkflow(t, string(readWorkflow(t, file))).Env
-		want := slices.Clone(modules)
-		for _, image := range strings.Fields(env["RELEASE_IMAGES"]) {
-			want = append(want, image[strings.LastIndex(image, "/")+1:]+".cdx.json")
-		}
-		slices.Sort(want)
-		got := strings.Fields(env["RELEASE_SBOMS"])
+	want := strings.Fields(string(out))
+	images := strings.Fields(parseCallWorkflow(t, string(readWorkflow(t, alphaRelease.file))).Env["RELEASE_IMAGES"])
+	if len(images) == 0 {
+		t.Fatalf("%s names no release image", alphaRelease.file)
+	}
+	for _, image := range images {
+		want = append(want, image[strings.LastIndex(image, "/")+1:]+".cdx.json")
+	}
+	slices.Sort(want)
+	for _, file := range []string{alphaRelease.file, taggedRelease.file} {
+		got := strings.Fields(parseCallWorkflow(t, string(readWorkflow(t, file))).Env["RELEASE_SBOMS"])
 		if slices.Sort(got); !slices.Equal(got, want) {
 			t.Errorf("%s: RELEASE_SBOMS names %q, want %q", file, got, want)
 		}
 	}
 }
-
-// releaseSigningWorkflows are the workflows that sign and publish a release.
-var releaseSigningWorkflows = []string{"release-on-push.yml"}
 
 // TestReleaseOnPushSignatureCheck: the publish job refuses a release whose
 // SBOMs are not this commit's complete set, each signed by a key of the trust
