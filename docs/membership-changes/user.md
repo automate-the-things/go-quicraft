@@ -6,8 +6,9 @@
 > `ctx`, `shardID` and the other variables they name are in scope.
 
 This page covers adding, removing and re-roling replicas in a shard that
-already exists. Forming the shard in the first place is `StartShard`; see
-[`../multi-group-host/user.md`](../multi-group-host/user.md).
+already exists. A shard is founded with one server, and all the others are added
+as described here; see
+[Form a multi-node shard](../multi-group-host/user.md#form-a-multi-node-shard).
 
 ## Before you start
 
@@ -76,7 +77,8 @@ err := newHost.StartShard(nil, true, createFn, cfg)
 Add first, then start. A node started with `join = true` before the cluster
 knows about it has nobody to catch up from.
 
-**Growing a shard that has one voter**: the add commits at once and the quorum
+**Growing a shard that has one voter** is how every shard of several nodes comes
+about: the add commits at once and the quorum
 becomes 2, so the shard commits nothing, not even a removal, until the new voter
 runs with the identity you committed and is reachable. When the shard has one
 voter, or cannot spare one, add the node as an observer, wait for its `Match`,
@@ -113,9 +115,9 @@ Choose by what you want:
   returns `ErrInvalidOperation`.
 
 Start the new replica with `join = true`, as for a voter, with `IsObserver` or
-`IsWitness` set in its own `Config` (never both). Do not list it in a founding
-member map: that map seeds the voting set, and `StartShard` refuses with
-`*NonVotingRoleInMembersError`.
+`IsWitness` set in its own `Config` (never both). The founding member map names
+the founder and nobody else: it seeds the voting set, and `StartShard` refuses an
+observer or a witness that is listed in it with `*NonVotingRoleInMembersError`.
 
 ## Promote an observer to a voter
 
@@ -161,6 +163,23 @@ Each step is a separate change with a fresh `ConfigChangeID`. Skipping the wait
 in step 2 still works, since the observer is promoted in place and catches up
 as a voter, but until it has caught up it counts toward every quorum without
 holding the log.
+
+**On the same host.** A host has one key for all its shards, and removing a
+replica bans that key in the shard, so the steps above need another host or a new
+key. Planned (#1463): a
+replace call for a replica that lost its storage on a host that stays. It takes
+the lost replica ID and a new one, adds the new ID as an observer under the same
+key and address, catches it up, promotes it and removes the lost ID without
+banning the key. If it gives up, or is interrupted, make the same call again.
+
+| | Remove | Replace (planned) |
+|---|---|---|
+| Use it when | the member is not wanted any more | the machine is wanted and its replica lost its storage |
+| The old replica ID | never used again | never used again |
+| The key | banned in this shard, under every replica ID | stays the key of the new replica ID |
+
+Give both calls to the same permission in your application. go-quicraft checks
+none. To shut a machine out, use Remove, never Replace.
 
 The voting set is capped at 64, counting voters, witnesses and self, because
 acknowledgements are tracked in a 64-bit word.
@@ -239,7 +258,7 @@ member.
 `RemoveData` also retires the replica ID on that host: `StartShard` refuses it
 from then on with `*ReplicaRetiredError`, because the deleted data held the
 replica's term, vote and lease vote window. To bring the machine back, rejoin
-it under a new replica ID.
+it under a new replica ID and a new key: the removal banned the old one.
 
 ## Change the witness policy
 
@@ -312,7 +331,8 @@ witness and is also listed in the founding member map. Start it with
 replica this shard removed. The ban is on the keypair, under any replica ID,
 and is permanent; `Membership.RemovedIdentities` lists every banned identity.
 Give the node a new keypair. Reusing its address under a new replica ID is
-fine.
+fine. The planned replace call lifts no ban: it is made instead of the removal, not
+after it.
 
 **`ErrCorruptConfigEntry` or `*BootstrapEntryMissingError` at startup**: a
 membership record in the replica's own log is unreadable, or the one at index 1
