@@ -809,12 +809,13 @@ func TestConfigChangeGate_ConservativeArmingReleasesOnApply(t *testing.T) {
 			}},
 		}
 	}
-	if err := r.step(ccMsg()); !errors.Is(err, ErrPendingConfigChange) {
+	if err := r.step(ccMsg()); !refusedAsPending(err) {
 		t.Fatalf("config change accepted over an unclassified tail: %v", err)
 	}
 
 	// Apply the recovered tail: nothing in it was a config change, and the
 	// gate must now open.
+	commitOwnTermEntry(t, r)
 	r.log.appliedTo(r.log.committed)
 	if r.hasConfigChangeToApply() {
 		t.Fatal("the gate stayed armed after the recovered tail was applied")
@@ -956,7 +957,7 @@ func TestConfigChangeGate_ArmedByCommittedButUnappliedChange(t *testing.T) {
 			Cmd:  marshalConfigChange(t, next),
 		}},
 	})
-	if !errors.Is(err, ErrPendingConfigChange) {
+	if !refusedAsPending(err) {
 		t.Fatalf("second config change accepted (err = %v) while the first "+
 			"had not been applied to membership: the leader computes commit "+
 			"quorum over the OLD voting set while the log's newest "+
@@ -981,6 +982,7 @@ func TestConfigChangeGate_ReleasedOnceChangeIsApplied(t *testing.T) {
 		t.Fatal("becomeLeader armed pendingConfigChange over a fully " +
 			"applied log")
 	}
+	commitOwnTermEntry(t, r)
 
 	next := proto.ConfigChange{Type: proto.AddNode, ReplicaID: 5, Address: "a5"}
 	err := r.step(proto.Message{

@@ -3735,13 +3735,15 @@ func (h *Host) translateProposalError(ns *nodeState, err error) error {
 	}
 	if errors.Is(err, raft.ErrPendingConfigChange) {
 		// A config change proposed while another is still uncommitted, or
-		// two batched into one Propose (PhD 4.1 permits only one in flight).
+		// two batched into one Propose (PhD 4.1 permits only one in flight),
+		// or one proposed before the leader has committed an entry of its term
+		// (the thesis author's correction; OnLeaderReady reports that commit).
 		// Without this the internal error escapes verbatim, and since it
 		// lives in an internal package no caller can match it with
 		// errors.Is — every consumer falls through to its own catch-all and
 		// reports a retryable rejection as a fatal error. It IS retryable:
 		// nothing entered the log, so re-proposing once the pending change
-		// commits succeeds.
+		// commits, or the leader is ready, succeeds.
 		return ErrRejected
 	}
 	var stale *raft.StaleConfigChangeError
@@ -13490,6 +13492,12 @@ func (h *Host) ReloadMTLS(mtls *config.MTLSConfig) error {
 // The same applies to RequestAddObserver, RequestAddWitness and their
 // WithIdentity and Sync forms.
 //
+// A leader accepts one membership change at a time, and none before it has
+// committed an entry of its own term. Until then the request completes with
+// ErrRejected and nothing entered the log: try again once the earlier change
+// commits, or after OnLeaderReady (see ShardReadReady). This holds for every
+// membership call, removals and witness-policy updates included.
+//
 // It commits NO node identity for the replica. On a host with a transport that
 // is refused with ErrMemberIdentityRequired unless the configuration already
 // holds an identity for the replica (a role change), because a member is
@@ -13617,7 +13625,8 @@ func awaitConfigChange(ctx context.Context, rs *RequestState, err error) error {
 
 // RequestRemoveNode requests removing a replica from a shard via Raft
 // config change. The configChangeIndex should be obtained from
-// SyncGetShardMembership().ConfigChangeID.
+// SyncGetShardMembership().ConfigChangeID. A leader that is not ready refuses
+// it with ErrRejected, as RequestAddNode describes.
 func (h *Host) RequestRemoveNode(ctx context.Context, shardID, replicaID uint64, configChangeIndex uint64) (*RequestState, error) {
 	return h.requestConfigChange(ctx, shardID, proto.ConfigChange{
 		ConfigChangeID: configChangeIndex,
@@ -13755,7 +13764,8 @@ func (h *Host) RequestAddWitnessWithIdentity(ctx context.Context, shardID, repli
 // membership: tightening a policy the shard already violates is rejected
 // with ErrTooManyWitnesses or ErrBreaksFullReplicaMajority — reshape the
 // membership first, then tighten. configChangeIndex carries the usual
-// staleness guard (0 to skip).
+// staleness guard (0 to skip). A leader that is not ready refuses the change
+// with ErrRejected, as RequestAddNode describes.
 func (h *Host) RequestUpdateWitnessPolicy(ctx context.Context, shardID uint64, policy config.WitnessConfig, configChangeIndex uint64) (*RequestState, error) {
 	if policy.MaxWitnesses < 0 {
 		return nil, &HostInitError{

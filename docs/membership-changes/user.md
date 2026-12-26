@@ -278,8 +278,11 @@ this read on a running single-node shard.
 **`*StaleConfigChangeError`**: another change landed between your read and
 your write. Re-read `ConfigChangeID` and retry.
 
-**`ErrRejected` on a config change**: an earlier change is still uncommitted.
-Retry once it commits.
+**`ErrRejected` on a config change**: an earlier change is still uncommitted, or
+the leader was just elected and has not committed an entry of its term. Nothing
+entered the log. Retry once the earlier change commits, or once the leader is
+ready: `EventListener.OnLeaderReady` is called then, and `Host.ShardReadReady`
+answers the same question at any time.
 
 **An error for which `quicraft.MaybeApplied(err)` is true** (a timeout, a
 leader change, the shard stopping while the change was pending): the change
