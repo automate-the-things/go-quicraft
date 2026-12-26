@@ -204,6 +204,47 @@ func sealedBarrierRefusal(req snapshotRequest, cause error) error {
 	}
 }
 
+// sealedWaitContinues reports whether the node's recovery is waiting for the
+// unseal, needs the barrier for a snapshot written at epoch, and still finds
+// the barrier sealed.
+func (p *snapshotPool) sealedWaitContinues(req snapshotRequest, epoch uint64) bool {
+	if epoch == 0 || !req.node.redrive.waitingForUnseal() {
+		return false
+	}
+	barrier, err := p.barrierForShard(req.shardID)
+	return err == nil && barrier != nil && barrier.IsSealed()
+}
+
+// recoveryBarrier returns the barrier for recovering a snapshot written at
+// epoch, 0 for a plaintext one.
+//
+// An encrypted artifact with no usable barrier fails CLOSED, matching
+// Host.StartShard on the identical predicate. Falling through would hand the
+// raw ciphertext to RecoverFromSnapshot. Reachable whenever the barrier is
+// sealed or torn down between the snapshot receive and the (asynchronous,
+// retried) recovery. A sealed barrier makes the recovery wait for the unseal;
+// a missing one is an ordinary rejection.
+func (p *snapshotPool) recoveryBarrier(req snapshotRequest, epoch uint64) (SnapshotBarrier, error) {
+	barrier, err := p.barrierForShard(req.shardID)
+	if err == nil && epoch > 0 {
+		if barrier == nil {
+			err = ErrSnapshotEncryptedBarrierUnavailable
+		} else if barrier.IsSealed() {
+			return nil, sealedBarrierRefusal(req, ErrSnapshotEncryptedBarrierUnavailable)
+		}
+	}
+	if err != nil {
+		return nil, &SnapshotError{
+			ShardID:   req.shardID,
+			ReplicaID: req.replicaID,
+			Save:      false,
+			Err:       err,
+		}
+	}
+	req.node.redrive.barrierPassed()
+	return barrier, nil
+}
+
 // settleSealedRecovery re-arms a recovery refused by a sealed barrier and
 // reports whether it did. It does not when cause is any other rejection, or
 // when the node holds no entries for an adopted snapshot, so that nothing is
