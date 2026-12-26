@@ -387,8 +387,8 @@ func TestRetry_PendingConfigChangeIsRetried(t *testing.T) {
 }
 
 // TestRetry_SuccessNeedsNoRead: an attempt that returns nil ends the loop
-// without a read. A second voter added to a one-voter shard leaves no quorum for
-// a read until the caller starts that voter, after Drive returned.
+// without a read. A witness added to a one-voter shard leaves no quorum for a
+// read until the caller starts that witness, after Drive returned.
 func TestRetry_SuccessNeedsNoRead(t *testing.T) {
 	calls, reads := 0, 0
 	read := func(context.Context) (*quicraft.Membership, error) {

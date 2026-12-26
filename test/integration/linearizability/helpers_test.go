@@ -1072,8 +1072,8 @@ func (c *testCluster) startShardWithConfig(shardID uint64, cfgFn func(shardID, r
 }
 
 // addNode dynamically adds a new node to the cluster for the given shard.
-// The new node is registered with the leader via SyncRequestAddNode and
-// starts the shard in join mode. Returns the index of the new node.
+// The new node starts the shard in join mode and is then registered with the
+// leader via SyncRequestAddNode. Returns the index of the new node.
 func (c *testCluster) addNode(shardID uint64) int {
 	c.t.Helper()
 
@@ -1089,6 +1089,16 @@ func (c *testCluster) addNode(shardID uint64) int {
 
 	newReplicaID := uint64(len(c.addrs) + 1)
 
+	// Start the shard in join mode on the new host, anchored to the
+	// existing members: the bootstrap snapshot may come from whichever leads.
+	createFn, tracker := kvCreateFunc()
+	scfg := testShardConfig(shardID, newReplicaID)
+	scfg.MemberIdentities = c.identities()
+	if err := h.StartShard(nil, true, createFn, scfg); err != nil {
+		h.Close()
+		c.t.Fatalf("addNode: StartShard(join=true) replica=%d failed: %v", newReplicaID, err)
+	}
+
 	// The change goes through whichever node leads the shard at each attempt,
 	// and is accepted only once a linearizable membership read confirms it.
 	// addNode is called mid-test under sustained client load, where a transient
@@ -1098,16 +1108,6 @@ func (c *testCluster) addNode(shardID uint64) int {
 	if err := membership.TryAddNode(c.leaderHost, shardID, newReplicaID, addr, h.NodeIdentity(), membershipTimeout); err != nil {
 		h.Close()
 		c.t.Fatalf("addNode: %v", err)
-	}
-
-	// Start the shard in join mode on the new host, anchored to the
-	// existing members: the bootstrap snapshot may come from whichever leads.
-	createFn, tracker := kvCreateFunc()
-	scfg := testShardConfig(shardID, newReplicaID)
-	scfg.MemberIdentities = c.identities()
-	if err := h.StartShard(nil, true, createFn, scfg); err != nil {
-		h.Close()
-		c.t.Fatalf("addNode: StartShard(join=true) replica=%d failed: %v", newReplicaID, err)
 	}
 
 	// Append to all cluster slices under write lock.
