@@ -452,7 +452,10 @@ host, err := quicraft.NewHost(cfg, quicraft.WithBarrier(barrier))
   barrier is unsealed. The shard then carries on by itself; `OnShardFailed`
   does not fire and nothing needs a restart. Only the sealed refusal is held:
   a write that also hits a disk fault (a failed fsync, a poisoned log, a
-  rollback that did not complete) still fails the shard.
+  rollback that did not complete) still fails the shard. A snapshot recovery
+  that needs the sealed key waits the same way and runs after the unseal, with
+  one log line and no `OnSnapshotRejected`. A recovery refused for any other
+  reason still fails the shard at the fifth attempt.
 - **Planned seal.** To seal a running shard with no log, apply or snapshot work
   in flight, call `host.PauseShard(ctx, shardID)`, seal the barrier once it
   returns, unseal it, then call `host.ResumeShard(ctx, shardID)`. If other shards
