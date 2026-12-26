@@ -115,7 +115,9 @@ tags a commit only after the release gates passed on it:
    unsigned assets with their `SHA256SUMS`, and the SHA-256 digest of that file
    as a job output.
 4. **Sign.** The job checks the assets against that digest and signs each SBOM
-   with `ssh-keygen`. It is the only job in the `release` environment and the
+   with `ssh-keygen`. It signs nothing when the SBOMs are not exactly the ones
+   `RELEASE_SBOMS` in the workflow names; a new module or image adds its SBOM
+   to that list in both workflows. It is the only job in the `release` environment and the
    only one that can read the signing key. It has no checkout, runs no code of
    the repository, and its token has no permission.
 5. **Publish.** The job checks the assets against the digest, and the SBOMs and
@@ -189,34 +191,50 @@ versions, upgrade, process-crash, FIPS, 0-RTT, fuzz, the nested modules and
 `contrib/dragonboat`, and the race suite with a 91% coverage
 floor.
 
-The build job generates a CycloneDX JSON SBOM for each source module and
-uploads them, unsigned, to the workflow run. A separate publish job in the
-`release` Actions environment signs each SBOM and attaches it with its detached
-SSH signature to the GitHub release. For an alpha, the `sign` job of
-`release-on-push.yml` signs the SBOMs in the same environment, and its publish
-job verifies the signatures outside that environment. A rule on
-that environment must allow the `main` branch, because `release-on-push.yml`
-runs there, and the release tags. The release
+`release.yml` then publishes the tag in three jobs, with the steps an alpha
+uses:
+
+1. **`release-build`** builds the archives and the images, scans the images, and
+   generates a CycloneDX JSON SBOM for each source module and each image. It
+   pushes each image as `sha-<commit>`, not under the version. It hands on the
+   unsigned assets with their `SHA256SUMS`, the SHA-256 digest of that file, and
+   the scanned image ID and pushed digest of each image. It runs the
+   repository's build code in no environment, so it can read no signing key.
+2. **`sign`** checks the assets against that digest and signs each SBOM with
+   `ssh-keygen`, or nothing when the SBOMs are not exactly the ones
+   `RELEASE_SBOMS` names. It is the only job in the `release` environment and the only
+   one that can read the signing key. It has no checkout, runs no code of the
+   repository, and its token has no permission.
+3. **`release`** checks the assets against the digest, and the SBOMs and
+   signatures against the approved commit: the complete set, each signed by a
+   key of the release trust anchor that is also the published signer. Only then
+   does it put the version tag on each image, by its digest and after a check
+   that the digest is the scanned image, and make the GitHub release. It runs in
+   no environment.
+
+`release.yml` and `release-on-push.yml` share the `release` Actions environment.
+A rule on that environment must allow the `main` branch, because
+`release-on-push.yml` runs there, and the release tags. The release
 owner provisions the environment secret `RELEASE_SIGNING_KEY` with the release
 private key and the environment variable `RELEASE_SBOM_ALLOWED_SIGNERS` with
 the corresponding public allowed-signers line, using principal
 `go-quicraft-release`. That line has exactly three fields (principal, key type,
 key); a trailing key comment fails publication. The signing key must also be authorized by the
 canonical Git release trust anchor, `.release-allowed-signers` in the
-approved commit. For a public source export, the release owner provisions
-the environment variable `RELEASE_ALLOWED_SIGNERS` with the contents of
-the same allowed-signers file used for the maintainer's Git release. The
-publish job of `release-on-push.yml` is in no environment, so an export that
-publishes alphas needs `RELEASE_ALLOWED_SIGNERS` as a repository variable.
-The tracked anchor takes precedence when present. A missing verifier or
-a missing or untrusted key fails publication.
+approved commit. The tracked anchor takes precedence when present. A public
+source export that does not track it needs the variable
+`RELEASE_ALLOWED_SIGNERS` with the contents of the same allowed-signers file
+used for the maintainer's Git release. It must be a repository or organization
+variable: the jobs that verify are in no environment and read a variable of the
+`release` environment as empty. A missing verifier or a missing or untrusted key
+fails publication before a version tag or a release is made.
 
 The GitHub release holds:
 
 | Asset | Signed |
 |---|---|
 | `go-quicraft-linux-amd64.a`, `go-quicraft-linux-arm64.a` | no |
-| `SHA256SUMS`, over the two archives; for an alpha, over every other asset | no |
+| `SHA256SUMS`, over every other asset | no |
 | one `.cdx.json` per source module, and one each for the `toolchain` and `integration` images | yes, a `.cdx.json.sig` beside each |
 | `sbom-allowed-signers` | no; compare its key as described below |
 
@@ -239,12 +257,12 @@ ssh-keygen -Y verify -f sbom-allowed-signers \
 
 The same command applies to each module's `.cdx.json` and `.cdx.json.sig`
 asset pair, and to the `toolchain.cdx.json` and `integration.cdx.json` image
-SBOMs the publish job builds, scans and signs before it pushes the images. The
-registry at times denies the first push of a new package, so each image push is
-tried up to four times, 30 seconds apart, with the tag checked again before
-every attempt. An alpha has no tag yet at that point: the build job of
-`release-on-push.yml` pushes its images with the same retry, as
-`sha-<commit>`. The
+SBOMs. To check the archives and the SBOMs you downloaded against
+`SHA256SUMS`, use `sha256sum --check --ignore-missing SHA256SUMS`.
+
+The registry at times denies the first push of a new package, so each image push
+is tried up to four times, 30 seconds apart. `release.yml` tries each version tag
+in the same way, with the release tag checked again before every attempt. The
 module paths are encoded in the asset names. On a clean
 checkout, `make integration-test-sbom` exercises SBOM generation for the
 actual modules and signature verification with a temporary test key.

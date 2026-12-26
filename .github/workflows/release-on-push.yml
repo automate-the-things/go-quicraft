@@ -62,6 +62,19 @@ env:
   GOWORK: "off"
   RELEASE_MODULES: "contrib/dragonboat test/performance"
   RELEASE_IMAGES: "ghcr.io/automate-the-things/go-quicraft/toolchain ghcr.io/automate-the-things/go-quicraft/integration"
+  # The SBOMs a release has: one for each module of the tree, as release-sbom.py
+  # names them, and one for each image. The signing job has no checkout, so it
+  # takes the list from here and signs nothing else.
+  RELEASE_SBOMS: >-
+    contrib-dragonboat.cdx.json
+    integration.cdx.json
+    root.cdx.json
+    test-performance-dragonboat.cdx.json
+    test-performance-etcd.cdx.json
+    test-performance-quicraft.cdx.json
+    test-performance.cdx.json
+    toolchain.cdx.json
+    tools-gotestsum.cdx.json
 
 jobs:
   plan:
@@ -365,6 +378,14 @@ jobs:
             echo "FAIL: RELEASE_SIGNING_KEY or RELEASE_SBOM_ALLOWED_SIGNERS is missing"
             exit 1
           fi
+          # Before the key is on the disk: the build's SBOMs are the ones a
+          # release has, none missing and none added.
+          expected="$(for sbom in $RELEASE_SBOMS; do echo "$sbom"; done | LC_ALL=C sort)"
+          present="$(cd "$RUNNER_TEMP/release-assets" && printf '%s\n' *.cdx.json | LC_ALL=C sort)"
+          if [ -z "$expected" ] || [ "$present" != "$expected" ]; then
+            echo "FAIL: the build's SBOMs are not exactly the ones RELEASE_SBOMS names; nothing is signed"
+            exit 1
+          fi
           umask 077
           signatures="$RUNNER_TEMP/release-signatures"
           mkdir "$signatures"
@@ -372,8 +393,8 @@ jobs:
           trap 'rm -rf -- "${work:?}"' EXIT
           printf '%s\n' "$key" > "$work/key"
           unset key
-          for sbom in "$RUNNER_TEMP"/release-assets/*.cdx.json; do
-            ssh-keygen -Y sign -f "$work/key" -n go-quicraft-sbom < "$sbom" > "$signatures/${sbom##*/}.sig"
+          for sbom in $RELEASE_SBOMS; do
+            ssh-keygen -Y sign -f "$work/key" -n go-quicraft-sbom < "$RUNNER_TEMP/release-assets/$sbom" > "$signatures/$sbom.sig"
           done
           printf '%s\n' "$RELEASE_SBOM_ALLOWED_SIGNERS" > "$signatures/sbom-allowed-signers"
 
