@@ -79,6 +79,7 @@ Also open, outside that milestone:
 ## Next
 
 - **pq-peer-auth** — the peer-verification exchange gains a second proof version for a hook whose proof is an RFC 9261 exported authenticator; additive, nothing released changes — [#1944](../../issues/1944) — blocked: go-truststrap `exported-authenticator`
+
 Work on a planned row starts only after its plan is on `main` and accepted.
 
 ## Later
