@@ -92,8 +92,8 @@ tracks, observers and witnesses included, and `ReplicaProgress.Role` is one of
 `ReplicaRoleVoter`, `ReplicaRoleObserver` or `ReplicaRoleWitness`. An embedder
 replacing a replica by learner-then-promote waits for the observer's `Match` to
 reach the leader's index before the promoting `AddNode`. `Replicas` is empty on
-a follower, on a paused replica, on one held on a log write the sealed barrier
-refused, and for the first call on a shard; the full type is in
+a follower, on a paused replica, on a failed one, on one held on a log write the
+sealed barrier refused, and for the first call on a shard; the full type is in
 [`../multi-group-host/api.md`](../multi-group-host/api.md#replicaprogress).
 `Host.DiagRemotes` renders the same state as text with a `role=` field.
 

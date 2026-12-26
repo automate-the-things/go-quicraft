@@ -1677,8 +1677,10 @@ human-readable role with its timers (`leader(hb=1 et=4)`), followed by
 `DiagRemotes` read the snapshot the step worker publishes each tick; the first
 call enables publication, so it reports `(diagnostics warming up)`.
 `RemotesDiag.Text` renders the leader's view of each remote, and is
-`not leader` elsewhere, including on a paused replica and on one held on a log
-write the sealed barrier refused; use `ShardInfo.Replicas` for the same state structured.
+`not leader` elsewhere, including on a paused replica, on a failed one and on
+one held on a log write the sealed barrier refused; use `ShardInfo.Replicas` for
+the same state structured. On a failed replica `DiagRaftState` keeps the last
+state it published.
 Neither `State` nor `Text` is a format to parse.
 
 `DiagShardGates` reports the two gates that suspend state machine work. While
@@ -3300,9 +3302,12 @@ for the current term.
 
 `Replicas` covers every remote member the leader tracks: voters, observers
 (learners) and witnesses, each tagged with its `Role`. It is empty on a
-follower, which tracks no such state, on a paused replica and on one held on a
-log write the sealed barrier refused, which lead nothing, and on the first call
-for a shard, because it is published on the next tick. A held replica, like a
+follower, which tracks no such state, on a paused replica, on a failed one and
+on one held on a log write the sealed barrier refused, which lead nothing, and
+on the first call for a shard, because it is published on the next tick. A
+failed replica reports `LeaderID` 0, `IsLeader` false and `Health` `ShardError`
+until the shard is stopped and started again; `Term`, `LastApplied` and `Nodes`
+keep their last values. A held replica, like a
 paused one, reports `LeaderID` 0, `IsLeader` false and, unless a snapshot or the
 failure latch says more, `Health` `ShardNoLeader` until the refused write is
 retried after the unseal. A barrier that gives no unseal notification is retried
