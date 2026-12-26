@@ -1223,6 +1223,24 @@ func (c *dbTestCluster) startOnDiskShard(shardID uint64) []*dbOnDiskSMTracker {
 	return trackers
 }
 
+// startJoiner starts replicaID of shardID on a host of its own, in join mode.
+// An add of a voter returns once the new replica has caught up and votes, so
+// the replica runs before the add names it. The caller closes the host.
+func (c *dbTestCluster) startJoiner(t *testing.T, shardID, replicaID uint64) *dragonboat.NodeHost {
+	t.Helper()
+	nh, err := dragonboat.NewNodeHostWithOptions(dbTestNodeHostConfig(t, kernelAddr, c.pki.leaf(t)),
+		quicraft.WithMemoryLogDB(), quicraft.WithoutEncryption())
+	if err != nil {
+		t.Fatalf("NewNodeHostWithOptions for replica %d failed: %v", replicaID, err)
+	}
+	createFn, _ := dbKVCreateFunc()
+	if err := nh.StartReplica(nil, true, createFn, c.shardConfig(shardID, replicaID)); err != nil {
+		nh.Close()
+		t.Fatalf("StartReplica(join) of replica %d failed: %v", replicaID, err)
+	}
+	return nh
+}
+
 // close shuts down all hosts in the cluster.
 //
 // NodeHost.Close returns nothing: the dragonboat API it mirrors has a void
@@ -1857,7 +1875,10 @@ func (e *membershipConflictError) Error() string {
 //
 // For an add, the replica ID must be present in exactly the requested role at
 // exactly the requested address; found in any other role, or at any other
-// address, it is a conflict. Peer.validateAddNode answers "already exists"
+// address, it is a conflict. The exception is a voter requested and a
+// non-voting member found at the requested address: the add of a voter passes
+// through that state, so the change has not landed yet and the next attempt
+// goes on from there. Peer.validateAddNode answers "already exists"
 // from the replica ID alone, so "already exists" is also what a genuine
 // replica-ID collision looks like, and confirming the ID without the address
 // would turn that membership bug into a green test. For a delete, the replica
@@ -1871,6 +1892,9 @@ func (cc configChange) landed(m *dragonboat.Membership) (bool, error) {
 		return role == roleNone, nil
 	}
 	if role == roleNone {
+		return false, nil
+	}
+	if cc.kind == addReplica && role == roleNonVoting && addr == cc.addr {
 		return false, nil
 	}
 	if role != want || addr != cc.addr {
@@ -1950,7 +1974,9 @@ func configChangeMaybeSubmitted(err error) bool {
 // ErrRejected is here for membership calls specifically: on this path its
 // producer is raft.ErrPendingConfigChange, which Host.translateProposalError
 // maps and documents as retryable -- nothing entered the log, so re-proposing
-// once the pending change commits succeeds. It is NOT retried by the proposal
+// once the pending change commits succeeds. An add of a voter the leader gave
+// up on (quicraft.ErrVoterNotCaughtUp) reads the same, and a second add goes
+// on with the replica, which is a non-voting member by then. It is NOT retried by the proposal
 // helpers, where ErrRejected is also what an expired session maps to.
 //
 // ErrStaleConfigChange, "already exists" and "not found" are deliberately

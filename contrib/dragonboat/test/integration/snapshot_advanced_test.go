@@ -289,17 +289,9 @@ func TestIntegration_DB_SnapshotTransferToNewNode(t *testing.T) {
 	defer newHost.Close()
 	newAddr := newHost.RaftAddress()
 
-	// Add the 4th replica to the cluster's membership through the current
-	// leader, confirmed by a linearizable read showing it as a voter at
-	// newAddr. The address half of that confirmation is what this site needs
-	// most: the replica is about to be STARTED at that address, so an
-	// "already exists" for replica 4 elsewhere would be a real conflict.
+	// Start the replica on the new NodeHost (join=true since it is added to
+	// an existing cluster), before the add that waits for it to catch up.
 	const newReplicaID = 4
-	cluster.addReplicaToLeader(t, 1, newReplicaID, newAddr, newHost.NodeIdentity(), membership.ConfigChangeID, membershipTimeout)
-	t.Logf("replica %d added to membership at address %s", newReplicaID, newAddr)
-
-	// Start the replica on the new NodeHost (join=true since it was
-	// added to an existing cluster).
 	createFn, newTracker := dbKVCreateFunc()
 	cfg := dbTestShardConfigWithSnapshot(1, newReplicaID, 10, 5)
 	// A first-start joiner holds no configuration: the founders' identities
@@ -309,6 +301,14 @@ func TestIntegration_DB_SnapshotTransferToNewNode(t *testing.T) {
 		t.Fatalf("StartReplica on 4th node failed: %v", startErr)
 	}
 	t.Logf("4th node started, waiting for snapshot transfer and catch-up")
+
+	// Add the 4th replica to the cluster's membership through the current
+	// leader, confirmed by a linearizable read showing it as a voter at
+	// newAddr. The address half of that confirmation is what this site needs
+	// most: the replica already runs at that address, so an
+	// "already exists" for replica 4 elsewhere would be a real conflict.
+	cluster.addReplicaToLeader(t, 1, newReplicaID, newAddr, newHost.NodeIdentity(), membership.ConfigChangeID, membershipTimeout)
+	t.Logf("replica %d added to membership at address %s", newReplicaID, newAddr)
 
 	// Wait for the new node's state machine to appear and catch up
 	// with all expected data. The new node must receive a snapshot
