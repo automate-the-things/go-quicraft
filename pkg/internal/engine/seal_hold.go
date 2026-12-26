@@ -300,6 +300,14 @@ func (w *commitWorker) holdSealedBatch(batchErr error) bool {
 		// shard's own cause decides hold or fail (shardCause).
 		w.saveErrs = append(w.saveErrs, shardCause(w.saveOne(w.logdbBuf[i:i+1]), w.batch[i].ShardID))
 	}
+	return w.settleBatchSaveErrs()
+}
+
+// settleBatchSaveErrs settles every update of the batch whose entry in
+// saveErrs is an error — a sealed one is held (holdSealed), any other fails
+// its shard — and compacts the batch to the rest. It reports whether any
+// update is left.
+func (w *commitWorker) settleBatchSaveErrs() bool {
 	for i, err := range w.saveErrs {
 		if err == nil {
 			continue

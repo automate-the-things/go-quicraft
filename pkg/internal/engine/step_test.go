@@ -2425,6 +2425,14 @@ func TestProcessReady_RecoveringNodeDrainsInbox(t *testing.T) {
 
 	tickPeerToLeader(peer)
 	priorTerm := peer.Term()
+	// The leader's log ends past the bootstrap entry, so the empty-log rule
+	// does not decide what it does with a higher-term leader's message.
+	if err := peer.Handle(proto.Message{
+		Type: proto.Propose, Origin: proto.OriginLocal,
+		Entries: []proto.Entry{{Cmd: []byte("x")}},
+	}); err != nil {
+		t.Fatalf("Propose: %v", err)
+	}
 
 	// A higher-term heartbeat must be stepped, not left queued.
 	if !node.Deliver(proto.Message{

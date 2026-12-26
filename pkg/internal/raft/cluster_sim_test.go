@@ -15,14 +15,18 @@
 package raft
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
+	"log/slog"
+	"math"
 	mathrand "math/rand"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 )
 
@@ -45,22 +49,50 @@ import (
 // applies no membership; this simulation exists to reach the membership paths
 // (config-in-log folding, the stale configuration gate) it cannot.
 //
-// Replay: every run is a pure function of its seed and its gate mode. A
-// failure names the seed, the mode, the step, the invariant and the command
-// that replays it (TestClusterSim_Replay with -sim.seed and -sim.mode); a seed
-// it finds belongs in simKnownSeeds.
+// A run may also lose one replica's log (simOptions.loseLog): the replica
+// restarts from its bootstrap content, as after a wiped data directory. It is
+// off by default and draws nothing from the seed's random stream.
+//
+// Replay: every run is a pure function of its seed, its mode and whether it
+// loses a log. A failure names the seed, the mode, the step, the invariant and
+// the command that replays it (TestClusterSim_Replay with -sim.seed, -sim.mode
+// and -sim.loselog); a seed it finds belongs in simKnownSeeds.
 //
 // Determinism needs two things the production code leaves to chance: each
 // Peer's election jitter PRNG is reseeded from the run's seed, and every batch
 // of outgoing messages is sorted by destination before it enters the network
 // (the raft layer builds broadcasts by iterating a map).
 
-// simStore is one replica's durable record: the log and hard state that
-// survive a crash. Unlike testLogReader, Append replaces a conflicting tail,
-// as LogDB does when a follower's log is overwritten.
+// simStore is one replica's durable record: the log, the hard state and the
+// log hold that survive a crash. Unlike testLogReader, Append replaces a
+// conflicting tail, as LogDB does when a follower's log is overwritten.
 type simStore struct {
 	testLogReader
+	logHold logdb.LogHold // Index 0 is no hold
 }
+
+// LogHold gives a start the saved log hold, as LogDB does (LogHoldReader).
+func (s *simStore) LogHold() (logdb.LogHold, bool, error) {
+	return s.logHold, s.logHold.Index != 0, nil
+}
+
+// saveLogHold keeps the log hold an update carries, if it carries one.
+func (s *simStore) saveLogHold(u *proto.Update) {
+	if u.LogHold.Index != 0 {
+		s.logHold = logdb.LogHold{Index: u.LogHold.Index, Term: u.LogHold.Term, Cause: u.LogHold.Cause}
+	}
+}
+
+// loseLog takes the store back to its bootstrap content: the bootstrap entry
+// and the hard state every replica of the run starts with, and no log hold.
+func (s *simStore) loseLog() {
+	s.entries = slices.Clone(s.entries[:1])
+	s.state = simBootstrapState
+	s.logHold = logdb.LogHold{}
+}
+
+// simBootstrapState is the hard state every replica starts a run with.
+var simBootstrapState = proto.State{Term: 1, Commit: 1}
 
 // Append records entries as durable, truncating whatever the store held at
 // and above the first one. It is idempotent: the simulation persists a batch
@@ -105,7 +137,8 @@ type simReplica struct {
 	viewStale   bool
 	// durableCommit is the highest commit index the store has ever persisted,
 	// across crashes and restarts. Every entry through it is committed, and
-	// the store must keep holding it whatever recovery makes of it.
+	// the store must keep holding it whatever recovery makes of it. Only a
+	// deliberate loss of this replica's log (loseLog) takes it back.
 	durableCommit uint64
 	storeStale    bool // the store changed since observe last checked it
 }
@@ -153,10 +186,10 @@ var simSchedule = []simStep{
 	{stepPartition, 2},
 }
 
-// simMode names the stale configuration gate a run's Peers carry. The modes
-// other than simGated are test-only hooks on the simulation's Peers, never a
+// simMode names the guards a run's Peers carry: the stale configuration gate
+// and the log hold. The modes other than simGated are test-only hooks on the simulation's Peers, never a
 // production flag; they exist so the negative controls can show the
-// invariants see what the gate prevents.
+// invariants see what the guard prevents.
 type simMode string
 
 const (
@@ -168,36 +201,47 @@ const (
 	simPreFix simMode = "prefix"
 	// simNoGate removes the gate altogether, the startup half included.
 	simNoGate simMode = "nogate"
+	// simNoHold runs the production gate and switches the log hold off
+	// (handleWithoutLogHold): a replica that lost its log votes at once.
+	simNoHold simMode = "nohold"
 )
 
 // simModes are the modes a replay accepts.
-var simModes = []simMode{simGated, simPreFix, simNoGate}
+var simModes = []simMode{simGated, simPreFix, simNoGate, simNoHold}
 
 // simOptions are the knobs a test sets on one run.
 type simOptions struct {
 	steps int
 	mode  simMode // "" is simGated
+	// loseLog makes one replica restart with a lost log (clusterSim.loseLog).
+	loseLog bool
 }
 
 // simFailure is a run that broke an invariant, or whose Peer failed.
 type simFailure struct {
-	seed  int64
-	mode  simMode
-	step  int
-	err   error
-	trace []string
+	seed    int64
+	mode    simMode
+	loseLog bool
+	step    int
+	err     error
+	trace   []string
 }
 
 func (f *simFailure) Error() string {
 	return fmt.Sprintf("seed=%d mode=%s step=%d: %v\nreplay: %s\nlast steps:\n  %s",
-		f.seed, f.mode, f.step, f.err, simReplayCommand(f.seed, f.mode),
+		f.seed, f.mode, f.step, f.err, simReplayCommand(f.seed, f.mode, f.loseLog),
 		strings.Join(f.trace, "\n  "))
 }
 
-// simReplayCommand is the command that replays one seed in one mode.
-func simReplayCommand(seed int64, mode simMode) string {
-	return fmt.Sprintf("go test ./pkg/internal/raft -run 'TestClusterSim_Replay$' -sim.seed=%d -sim.mode=%s",
+// simReplayCommand is the command that replays one seed in one mode, with a
+// lost log if the run had one.
+func simReplayCommand(seed int64, mode simMode, loseLog bool) string {
+	cmd := fmt.Sprintf("go test ./pkg/internal/raft -run 'TestClusterSim_Replay$' -sim.seed=%d -sim.mode=%s",
 		seed, mode)
+	if loseLog {
+		cmd += " -sim.loselog"
+	}
+	return cmd
 }
 
 func (f *simFailure) Unwrap() error { return f.err }
@@ -218,6 +262,16 @@ type clusterSim struct {
 	trace    []string
 	// gate counts what the stale configuration gate saw.
 	gate simGateStats
+	loss simLogLoss
+}
+
+// simLogLoss records the one log a run with simOptions.loseLog loses.
+type simLogLoss struct {
+	replica uint64 // 0 until a log is lost
+	// refused counts the votes, pre-votes not included, that this replica
+	// would have granted after the loss and refused because it is held.
+	// simHoldWatch counts them.
+	refused int
 }
 
 // simGateStats counts the campaigns the stale configuration gate was asked
@@ -255,7 +309,7 @@ func newClusterSim(seed int64, opts simOptions) (*clusterSim, error) {
 	}
 	for id := uint64(1); id <= uint64(pool); id++ {
 		st := &simStore{testLogReader: *newTestLogReader(
-			[]proto.Entry{bootstrap}, proto.State{Term: 1, Commit: 1})}
+			[]proto.Entry{bootstrap}, simBootstrapState)}
 		st.membership = proto.Membership{Addresses: maps(base)}
 		r := &simReplica{id: id, store: st, durableCommit: st.state.Commit}
 		if err := s.start(r); err != nil {
@@ -286,6 +340,8 @@ func (s *clusterSim) start(r *simReplica) error {
 		p.r.resolveStaleConfig = preFixResolver(p, armed)
 	case simNoGate:
 		p.r.resolveStaleConfig = nil
+	case simNoHold:
+		p.r.logHold.hold = logdb.LogHold{}
 	default:
 		return fmt.Errorf("unknown simulation mode %q", s.opts.mode)
 	}
@@ -313,6 +369,32 @@ func preFixResolver(p *Peer, armed uint64) func() bool {
 		complete, err := p.advanceConfigFold(armed, nil)
 		return err == nil && complete
 	}
+}
+
+// handleWithoutLogHold hands m to a Peer as if raft had no log hold rule. It
+// steps around the rule from outside, so production code needs no switch:
+//
+//   - An empty log refuses a vote only to a candidate whose log is longer than
+//     its own. The candidate is shown as one that ends at index 1. Ordinary
+//     Raft judges both alike there: a log that ends at index 1 is behind every
+//     candidate with the same or a later last term.
+//   - A held replica takes a leader's messages as an ordinary follower does,
+//     so the Peer is held for the length of the call.
+func handleWithoutLogHold(p *Peer, m proto.Message) error {
+	switch m.Type {
+	case proto.RequestVote, proto.RequestPreVote:
+		if p.r.log.lastIndex() <= 1 {
+			m.LogIndex = min(m.LogIndex, 1)
+		}
+	case proto.Replicate, proto.Heartbeat, proto.InstallSnapshot:
+		p.r.logHold.hold = logdb.LogHold{Index: math.MaxUint64}
+		p.r.logHold.durable = true
+		defer func() {
+			p.r.logHold.hold = logdb.LogHold{}
+			p.r.logHold.durable = false
+		}()
+	}
+	return p.Handle(m)
 }
 
 // watchGate wraps a Peer's stale configuration gate to count, in s.gate, the
@@ -354,7 +436,7 @@ func (s *clusterSim) run() error {
 }
 
 func (s *clusterSim) fail(err error) error {
-	return &simFailure{seed: s.seed, mode: s.opts.mode, step: s.step, err: err, trace: slices.Clone(s.trace)}
+	return &simFailure{seed: s.seed, mode: s.opts.mode, loseLog: s.opts.loseLog, step: s.step, err: err, trace: slices.Clone(s.trace)}
 }
 
 func (s *clusterSim) note(format string, args ...any) {
@@ -490,7 +572,14 @@ func (s *clusterSim) deliverOne() error {
 	s.note("deliver %s", simMsgString(m))
 	// A refused message (an unknown sender, a stale term) is the receiver's
 	// answer, not a failure of the run.
-	_ = r.peer.Handle(m)
+	if s.opts.mode == simNoHold {
+		_ = handleWithoutLogHold(r.peer, m)
+		if r.peer.LogHeld() {
+			return fmt.Errorf("replica %d is held in mode %s", r.id, simNoHold)
+		}
+	} else {
+		_ = r.peer.Handle(m)
+	}
 	r.viewStale = true
 	s.sendFreeOrder(r)
 	return s.recordLeader(r)
@@ -590,6 +679,13 @@ func (s *clusterSim) cycle(r *simReplica, tear bool) error {
 		return fmt.Errorf("replica %d: unexpected snapshot at %d", r.id, u.Snapshot.Index)
 	}
 	r.viewStale = true
+	// The engine saves a log hold before the entries and the hard state of
+	// the update that carries it, and ends one after them. Only a run that
+	// loses a log keeps holds: the seeds of the other runs were found with a
+	// store that forgets them, and a kept hold changes what they reach.
+	if s.opts.loseLog {
+		r.store.saveLogHold(&u)
+	}
 	if tear {
 		// The batch is written entries first, hard state last, and the tear
 		// cuts it anywhere: a prefix of the entries survives, and the hard
@@ -621,6 +717,9 @@ func (s *clusterSim) cycle(r *simReplica, tear bool) error {
 	r.store.state = u.State
 	if err := r.store.Append(u.EntriesToSave); err != nil {
 		return err
+	}
+	if u.LogHoldEnd {
+		r.store.logHold = logdb.LogHold{}
 	}
 	s.stored(r)
 	s.send(u.Messages)
@@ -661,9 +760,26 @@ func (s *clusterSim) restart() error {
 	if r == nil {
 		return nil
 	}
+	if s.opts.loseLog && s.loss.replica == 0 && r.durableCommit > 1 && r.store.logHold.Index == 0 {
+		s.loseLog(r)
+	}
 	s.note("restart %d (durable term %d commit %d last %d)", r.id,
 		r.store.state.Term, r.store.state.Commit, r.store.entries[len(r.store.entries)-1].Index)
 	return s.start(r)
+}
+
+// loseLog takes a crashed replica's store back to its bootstrap content, hard
+// state included, while every other replica keeps its own. A run does it once,
+// to the first restarting replica that has a committed entry to lose and was
+// free to vote: one replica is a minority of the three or more voters every
+// configuration has. Only that replica's durable commit index goes back with
+// the store; the history of the run still holds every entry it committed.
+func (s *clusterSim) loseLog(r *simReplica) {
+	s.note("replica %d loses its log (durable commit %d)", r.id, r.durableCommit)
+	r.store.loseLog()
+	r.durableCommit = r.store.state.Commit
+	r.storeStale = true
+	s.loss.replica = r.id
 }
 
 // tear crashes a replica in the middle of persisting its next update.
@@ -862,18 +978,40 @@ const (
 // condition the campaign-config-current fix (#1473) covers. Each reproduces
 // #1459: it breaks an invariant both with the stale configuration gate removed
 // and with the gate as it was before the fix (TestClusterSim_KnownSeeds*
-// below). The first five break election safety with the gate removed.
-var simKnownSeeds = []int64{1348, 1376, 2817, 3020, 3575, 363, 1021}
+// below). The first three break election safety with the gate removed.
+var simKnownSeeds = []int64{5273, 20592, 23456, 1664, 1899, 2140, 2216}
 
 // simTwoLeaderSeeds are the known seeds that break election safety with the
 // stale configuration gate removed.
-var simTwoLeaderSeeds = simKnownSeeds[:5]
+var simTwoLeaderSeeds = simKnownSeeds[:3]
+
+// simLostLogSeeds are the seeds that break an invariant when one voter loses
+// its log and the log hold is switched off, and the invariant each breaks. In
+// every one the voter forgets its term, its vote and the entries it
+// acknowledged, and then votes again: in the first two it completes the quorum
+// of a second leader in a term that already had one, in the others it elects a
+// leader that lacks a committed entry. With the hold in place it refuses at
+// least one vote in each.
+//
+// Not every seed runs clean with the hold in place. A shard in which one voter
+// lost its log, another never received an entry and the rest are out of reach
+// looks like a new shard (docs/plans/1463.md, "What stays undetectable").
+var simLostLogSeeds = []struct {
+	seed      int64
+	invariant string
+}{
+	{2176, invElectionSafety},   // replicas 1 and 3 both lead term 4
+	{3117, invElectionSafety},   // replicas 1 and 2 both lead term 3
+	{95, invCommittedDurable},   // the leader of term 3 lacks committed index 3
+	{4039, invCommittedDurable}, // the leader of term 3 lacks committed index 4
+}
 
 // Flags of TestClusterSim_Replay, the one entry point that replays any seed in
 // any mode (simReplayCommand prints it on every failure).
 var (
 	simSeedFlag  = flag.Int64("sim.seed", 0, "TestClusterSim_Replay: the seed to replay (0 skips the test)")
-	simModeFlag  = flag.String("sim.mode", string(simGated), "TestClusterSim_Replay: gated, prefix or nogate")
+	simModeFlag  = flag.String("sim.mode", string(simGated), "TestClusterSim_Replay: gated, prefix, nogate or nohold")
+	simLoseFlag  = flag.Bool("sim.loselog", false, "TestClusterSim_Replay: restart one replica with a lost log")
 	simStepsFlag = flag.Int("sim.steps", simSteps, "TestClusterSim_Replay: the number of steps")
 )
 
@@ -883,14 +1021,54 @@ func runSim(t *testing.T, seed int64, opts simOptions) (*clusterSim, error) {
 	if err != nil {
 		t.Fatalf("seed=%d: %v", seed, err)
 	}
+	watchHoldRefusals(t, s)
 	err = s.run()
 	t.Logf("seed=%d mode=%s replicas=%d steps=%d committed=%d config changes=%d applied=%d terms=%d "+
-		"gate consulted=%d stale=%d refused=%d",
+		"gate consulted=%d stale=%d refused=%d lost log=%d votes refused by its hold=%d",
 		seed, s.opts.mode, len(s.replicas), opts.steps, s.history.maxCommitted,
 		s.committedConfigChanges(), len(s.history.applied), len(s.history.leaders),
-		s.gate.consulted, s.gate.stale, s.gate.refused)
+		s.gate.consulted, s.gate.stale, s.gate.refused, s.loss.replica, s.loss.refused)
 	return s, err
 }
+
+// simHoldWatch counts, in the run's simLogLoss, the votes the replica that
+// lost its log refuses because it is held. Raft logs that refusal only when
+// it would have granted the vote otherwise, which nothing outside
+// handleVoteRequest can tell. Every other record is discarded.
+type simHoldWatch struct{ sim *clusterSim }
+
+// watchHoldRefusals installs a simHoldWatch for the rest of the test.
+func watchHoldRefusals(t *testing.T, s *clusterSim) {
+	t.Helper()
+	prev := slog.Default()
+	slog.SetDefault(slog.New(simHoldWatch{sim: s}))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+}
+
+func (simHoldWatch) Enabled(_ context.Context, l slog.Level) bool { return l == slog.LevelWarn }
+
+func (w simHoldWatch) Handle(_ context.Context, rec slog.Record) error {
+	if rec.Message != "vote refused: this replica is held" || w.sim.loss.replica == 0 {
+		return nil
+	}
+	var lost, vote bool
+	rec.Attrs(func(a slog.Attr) bool {
+		switch a.Key {
+		case "replica":
+			lost = a.Value.Uint64() == w.sim.loss.replica
+		case "pre_vote":
+			vote = !a.Value.Bool()
+		}
+		return true
+	})
+	if lost && vote {
+		w.sim.loss.refused++
+	}
+	return nil
+}
+
+func (w simHoldWatch) WithAttrs([]slog.Attr) slog.Handler { return w }
+func (w simHoldWatch) WithGroup(string) slog.Handler      { return w }
 
 // committedConfigChanges counts the config changes committed after the
 // bootstrap entry.
@@ -1010,10 +1188,50 @@ func TestClusterSim_FindsTwoLeadersWithoutTheConfigGate(t *testing.T) {
 	}
 }
 
+// TestClusterSim_FindsVoteForgottenAfterLostLog restarts one voter with a lost
+// log. With the log hold switched off the run must break the invariant the
+// seed is listed with, and must not when no log is lost: the loss, not the
+// switch, does the damage. With the hold in place the same seed runs clean,
+// and not by luck: a log was lost, and the voter refused a vote it would have
+// granted had it not been held.
+func TestClusterSim_FindsVoteForgottenAfterLostLog(t *testing.T) {
+	quietLogs(t)
+	for _, tc := range simLostLogSeeds {
+		t.Run(fmt.Sprintf("seed=%d", tc.seed), func(t *testing.T) {
+			s, err := runSim(t, tc.seed, simOptions{steps: simSteps, mode: simNoHold, loseLog: true})
+			v := requireSimFailure(t, tc.seed, simNoHold, err)
+			if v.Invariant != tc.invariant {
+				t.Fatalf("seed=%d without the log hold: want an %q violation, got %v", tc.seed, tc.invariant, v)
+			}
+			if s.loss.replica == 0 {
+				t.Fatalf("seed=%d without the log hold: the run failed before a log was lost: %v", tc.seed, v)
+			}
+			t.Logf("seed=%d without the log hold: %v", tc.seed, v)
+
+			if _, err := runSim(t, tc.seed, simOptions{steps: simSteps, mode: simNoHold}); err != nil {
+				t.Fatalf("seed=%d without the log hold fails though no log is lost: %v", tc.seed, err)
+			}
+
+			s, err = runSim(t, tc.seed, simOptions{steps: simSteps, loseLog: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if s.loss.replica == 0 {
+				t.Fatalf("seed=%d: no log was lost", tc.seed)
+			}
+			if s.loss.refused == 0 {
+				t.Fatalf("seed=%d: replica %d lost its log and refused no vote because of the hold",
+					tc.seed, s.loss.replica)
+			}
+		})
+	}
+}
+
 // TestClusterSim_Replay replays one seed in one mode:
 //
-//	go test ./pkg/internal/raft -run 'TestClusterSim_Replay$' -sim.seed=N -sim.mode=gated|prefix|nogate
+//	go test ./pkg/internal/raft -run 'TestClusterSim_Replay$' -sim.seed=N -sim.mode=gated|prefix|nogate|nohold
 //
+// With -sim.loselog one replica restarts with a lost log.
 // It fails on any failure of the run, whatever the mode, and prints the run's
 // trace; without -sim.seed it skips.
 func TestClusterSim_Replay(t *testing.T) {
@@ -1025,7 +1243,7 @@ func TestClusterSim_Replay(t *testing.T) {
 		t.Fatalf("-sim.mode=%s: want one of %v", mode, simModes)
 	}
 	quietLogs(t)
-	if _, err := runSim(t, *simSeedFlag, simOptions{steps: *simStepsFlag, mode: mode}); err != nil {
+	if _, err := runSim(t, *simSeedFlag, simOptions{steps: *simStepsFlag, mode: mode, loseLog: *simLoseFlag}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -1033,6 +1251,14 @@ func TestClusterSim_Replay(t *testing.T) {
 func TestClusterSim_FailureNamesItsReplayCommand(t *testing.T) {
 	f := &simFailure{seed: 1348, mode: simPreFix, step: 7, err: errors.New("boom")}
 	want := "-run 'TestClusterSim_Replay$' -sim.seed=1348 -sim.mode=prefix"
+	if !strings.Contains(f.Error(), want) {
+		t.Fatalf("failure %q does not name its replay command %q", f.Error(), want)
+	}
+	if strings.Contains(f.Error(), "-sim.loselog") {
+		t.Fatalf("failure %q of a run that lost no log asks for a lost log", f.Error())
+	}
+	f.mode, f.loseLog = simNoHold, true
+	want = "-run 'TestClusterSim_Replay$' -sim.seed=1348 -sim.mode=nohold -sim.loselog"
 	if !strings.Contains(f.Error(), want) {
 		t.Fatalf("failure %q does not name its replay command %q", f.Error(), want)
 	}

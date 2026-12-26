@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
+	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 )
 
@@ -757,6 +758,14 @@ func TestRaft_Election_SplitVoteCausesReelection(t *testing.T) {
 func TestRaft_Election_HigherTermCausesStepDown(t *testing.T) {
 	r := newTestRaftPreVoteDisabled(1)
 	electLeader(r)
+	// The leader's log ends past the bootstrap entry, so the empty-log rule
+	// does not decide what it does with a higher-term leader's message.
+	if err := r.step(proto.Message{
+		Type: proto.Propose, Origin: proto.OriginLocal,
+		Entries: []proto.Entry{{Cmd: []byte("x")}},
+	}); err != nil {
+		t.Fatalf("propose: %v", err)
+	}
 
 	// Receive a message from a higher term.
 	higherTerm := r.term + 1
@@ -1041,6 +1050,7 @@ func TestRaft_Replication_AppendRejectedWhenLogMismatch(t *testing.T) {
 	r.log.append([]proto.Entry{
 		{Index: 1, Term: 1},
 	})
+	votedForLeader(r, 3, 2)
 	r.msgs = nil
 
 	// Leader claims prevLogIndex=5, prevLogTerm=3 which we don't have.
@@ -1336,6 +1346,7 @@ func TestRaft_Commit_OnlyCommitsCurrentTerm(t *testing.T) {
 func TestRaft_Heartbeat_FollowerResponds(t *testing.T) {
 	r := atTerm(newTestRaft(1), 1)
 	r.leaderID = 2
+	votedForLeader(r, 1, 2)
 	r.msgs = nil
 
 	err := r.step(proto.Message{
@@ -1384,8 +1395,11 @@ func TestRaft_Heartbeat_DoesNotExceedLocalLog(t *testing.T) {
 		{Index: 1, Term: 1},
 	})
 	r.leaderID = 2
+	votedForLeader(r, 1, 2)
 
-	// Leader claims commit=5 but we only have entry at index 1.
+	// Leader claims commit=5 but we only have entry at index 1. A leader
+	// caps that value at what this replica acknowledged, so the replica lost
+	// acknowledged entries: it is held and the heartbeat moves nothing.
 	err := r.step(proto.Message{
 		Type:   proto.Heartbeat,
 		From:   2,
@@ -1396,8 +1410,11 @@ func TestRaft_Heartbeat_DoesNotExceedLocalLog(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	if r.log.committed != 1 {
-		t.Fatalf("expected committed clamped to 1, got %d", r.log.committed)
+	if !r.logHeld() || r.logHold.hold.Cause != logdb.LogHoldCauseLostAcknowledged {
+		t.Fatalf("hold = %+v, want a hold with cause LostAcknowledged", r.logHold.hold)
+	}
+	if r.log.committed != 0 {
+		t.Fatalf("expected committed 0 (unchanged), got %d", r.log.committed)
 	}
 }
 
@@ -1829,6 +1846,7 @@ func TestRaft_Snapshot_FollowerRestoresFromSnapshot(t *testing.T) {
 	r.log.append([]proto.Entry{{Index: 1, Term: 1}})
 	r.log.commitTo(1)
 	r.leaderID = 2
+	votedForLeader(r, 3, 2)
 
 	ss := proto.Snapshot{
 		Index: 10,
@@ -2324,6 +2342,9 @@ func TestRaft_Observer_DoesNotStartElection(t *testing.T) {
 
 func TestRaft_Candidate_RevertsToFollowerOnAppend(t *testing.T) {
 	r := newTestRaftPreVoteDisabled(1)
+	// A log past the bootstrap entry: the candidate voted for itself, and an
+	// empty-log replica follows only a leader it voted for.
+	r.log.append(makeEntries(1, 3, 1))
 	r.becomeCandidate()
 
 	err := r.step(proto.Message{
@@ -2347,6 +2368,9 @@ func TestRaft_Candidate_RevertsToFollowerOnAppend(t *testing.T) {
 
 func TestRaft_Candidate_RevertsToFollowerOnHeartbeat(t *testing.T) {
 	r := newTestRaftPreVoteDisabled(1)
+	// A log past the bootstrap entry: the candidate voted for itself, and an
+	// empty-log replica follows only a leader it voted for.
+	r.log.append(makeEntries(1, 3, 1))
 	r.becomeCandidate()
 
 	err := r.step(proto.Message{
@@ -3060,6 +3084,7 @@ func TestRaft_Append_CommitClampedToLastNewIndex(t *testing.T) {
 		{Index: 1, Term: 1},
 	})
 	r.leaderID = 2
+	votedForLeader(r, 1, 2)
 	r.msgs = nil
 
 	// Leader sends entries 2-3 with commit=10, but we only have up to index 3.
@@ -3091,6 +3116,7 @@ func TestRaft_Append_CommitDoesNotExceedLeaderCommit(t *testing.T) {
 		{Index: 1, Term: 1},
 	})
 	r.leaderID = 2
+	votedForLeader(r, 1, 2)
 	r.msgs = nil
 
 	// Leader sends entries 2-5 with commit=3.
@@ -3897,6 +3923,9 @@ func TestRaft_Step_HigherTermVoteRequestSetsLeaderToNoLeader(t *testing.T) {
 
 func TestRaft_Candidate_RevertsToFollowerOnSnapshot(t *testing.T) {
 	r := newTestRaftPreVoteDisabled(1)
+	// A log past the bootstrap entry: the candidate voted for itself, and an
+	// empty-log replica follows only a leader it voted for.
+	r.log.append(makeEntries(1, 3, 1))
 	r.becomeCandidate()
 
 	ss := proto.Snapshot{Index: 10, Term: r.term}
@@ -4289,6 +4318,7 @@ func TestRaft_BroadcastAppend_WitnessElectionTimerReset(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	witness = atTerm(witness, 1)
+	votedForLeader(witness, 1, 1)
 
 	// Simulate some ticks elapsing on the witness.
 	for i := 0; i < 5; i++ {
@@ -5594,6 +5624,7 @@ func TestRaft_HandleSnapshot_UpdatesRemotes(t *testing.T) {
 	// After applying, remotes must reflect the new membership.
 	r := newTestRaftPreVoteDisabled(1)
 	r.becomeFollower(2, 2)
+	votedForLeader(r, 2, 2)
 
 	ss := proto.Snapshot{
 		Index: 10,
@@ -7567,6 +7598,7 @@ func TestLeaseRead_HeartbeatEchoesRound(t *testing.T) {
 	// which is what lets the leader date the ack.
 	r := newTestRaft(2)
 	r.becomeFollower(1, noLeader)
+	votedForLeader(r, 1, 1)
 	if err := r.step(proto.Message{
 		Type:     proto.Heartbeat,
 		From:     1,
@@ -7720,6 +7752,16 @@ func TestLeaseRead_OldLeaderClearsLeaseAfterSuccessfulTransfer(t *testing.T) {
 	if !r.hasValidLease() {
 		t.Fatal("expected valid lease before transfer")
 	}
+
+	// The old leader's log ends past the bootstrap entry, so the empty-log
+	// rule does not decide what it does with the new leader's message.
+	if err := r.step(proto.Message{
+		Type: proto.Propose, Origin: proto.OriginLocal,
+		Entries: []proto.Entry{{Cmd: []byte("x")}},
+	}); err != nil {
+		t.Fatalf("propose: %v", err)
+	}
+	r.drainMessages()
 
 	// Simulate the old leader receiving an Append from a new leader
 	// in a higher term, causing it to step down.
@@ -10071,6 +10113,7 @@ func TestRaft_LogMatchingProperty_SameIndexTermImpliesSameCommand(t *testing.T) 
 	followerNode := newTestRaftPreVoteDisabled(2)
 	followerNode.term = leaderNode.term
 	followerNode.leaderID = 1
+	votedForLeader(followerNode, leaderNode.term, 1)
 	// Give follower the noop entry so prevLogIndex/prevLogTerm matches.
 	followerNode.log.append([]proto.Entry{{Index: 1, Term: leaderNode.term}})
 
@@ -10140,6 +10183,7 @@ func TestRaft_LogMatchingProperty_PrefixConsistency(t *testing.T) {
 	followerNode := newTestRaftPreVoteDisabled(2)
 	followerNode.term = leaderNode.term
 	followerNode.leaderID = 1
+	votedForLeader(followerNode, leaderNode.term, 1)
 
 	// Build entries 1..leaderLastIdx from the leader's log.
 	leaderEntries, lerr := leaderNode.log.entries(1, leaderLastIdx+1, math.MaxUint64)
@@ -10304,6 +10348,7 @@ func TestRaft_AppendEntries_Idempotent(t *testing.T) {
 	})
 	r.term = 2
 	r.leaderID = 3
+	votedForLeader(r, 2, 3)
 	r.msgs = nil
 
 	// Build a Replicate message with entries at index 2 and 3.
@@ -10409,6 +10454,7 @@ func TestRaft_Safety_StateMachineSafety_NoDivergentApply(t *testing.T) {
 	followerNode := newTestRaftPreVoteDisabled(2)
 	followerNode.term = leaderNode.term
 	followerNode.leaderID = 1
+	votedForLeader(followerNode, leaderNode.term, 1)
 	// Give follower the noop entry.
 	followerNode.log.append([]proto.Entry{{Index: 1, Term: leaderNode.term}})
 
@@ -10548,6 +10594,7 @@ func TestRaft_Safety_LeaderCompleteness_CommittedEntryOnNewLeader(t *testing.T) 
 	node2 := newTestRaftPreVoteDisabled(2)
 	node2.term = leaderTerm
 	node2.leaderID = 1
+	votedForLeader(node2, leaderTerm, 1)
 	// Replicate all leader entries to node2.
 	node2.log.append([]proto.Entry{{Index: 1, Term: leaderTerm}})
 	err = node2.step(replicateMsg)
@@ -10726,6 +10773,7 @@ func TestRaft_Safety_EntriesRetainOriginalTermOnReplication(t *testing.T) {
 	followerNode := newTestRaftPreVoteDisabled(2)
 	followerNode.term = leaderNode.term
 	followerNode.leaderID = 1
+	votedForLeader(followerNode, leaderNode.term, 1)
 
 	err = followerNode.step(replicateMsg)
 	if err != nil {

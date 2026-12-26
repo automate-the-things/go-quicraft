@@ -1140,8 +1140,11 @@ func TestVoteDeniedToCandidateOutsideTheConfiguration(t *testing.T) {
 // deny every real member and strand a shard whose quorum needs its vote. An
 // incomplete configuration is not evidence of non-membership.
 func TestVoteGrantedWhenTheConfigurationIsIncomplete(t *testing.T) {
-	p := newTestPeer(t, testConfigWithID(1, 6), proto.State{Term: 5},
-		proto.Membership{Addresses: map[uint64]string{6: "self"}})
+	// The replica has caught up on part of the log, so the empty-log rule
+	// (a log that ends at or below index 1 votes only for a candidate whose
+	// log ends there too) does not decide this vote.
+	p := newTestPeerWithLog(t, testConfigWithID(1, 6), makeEntries(1, 3, 5),
+		proto.State{Term: 5}, proto.Membership{Addresses: map[uint64]string{6: "self"}})
 	p.MarkJoining()
 	if !p.joining.Load() {
 		t.Fatal("fixture: the replica must still be joining")

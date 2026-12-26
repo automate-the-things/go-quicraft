@@ -65,6 +65,8 @@ func TestRecovering_CommittedGrowthWithheldIsNotCampaignedAgainst(t *testing.T) 
 	}
 	node := NewNode(peer, nil, lr, cfg, nil, "", nil)
 	sw.loadNode(node)
+	// The replica voted for 3, the leader that replicates the adds.
+	voteForLeader(t, peer, 1, 3)
 
 	// cycle steps the inbox and persists what the step worker hands the
 	// commit worker, applying nothing beyond what the update carries.
@@ -161,6 +163,8 @@ func TestFoldFault_FailsTheShardWithoutACommit(t *testing.T) {
 	}
 	node := NewNode(peer, nil, lr, cfg, nil, "", nil)
 	sw.loadNode(node)
+	// The replica voted for 2, the leader that replicates the tail.
+	voteForLeader(t, peer, 1, 2)
 
 	// step runs one step-worker pass and persists what it hands the commit
 	// worker. The update may carry no committed entry.

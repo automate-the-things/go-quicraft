@@ -379,8 +379,9 @@ func TestJoiningNode_TimeoutNowDoesNotElect(t *testing.T) {
 // membership: that is the only mechanism that repairs its view and clears
 // the joining flag.
 func TestJoiningNode_AdoptsSnapshotWithEqualConfigChangeID(t *testing.T) {
-	// A joining node starts with empty membership.
-	p := newTestPeer(t, testConfigWithID(1, 4), proto.State{}, proto.Membership{})
+	// A joining node starts with empty membership. It voted for the leader
+	// whose snapshot it receives.
+	p := newTestPeer(t, testConfigWithID(1, 4), proto.State{Term: 2, Vote: 1}, proto.Membership{})
 	p.MarkJoining()
 
 	// The joining node applied its own AddNode at index 7.

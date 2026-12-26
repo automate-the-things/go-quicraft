@@ -45,7 +45,8 @@ import (
 // f's HeartbeatResp to it.
 func promisedAck(t *testing.T, f *raft) proto.Message {
 	t.Helper()
-	if err := f.step(proto.Message{Type: proto.Heartbeat, From: 1, Term: max(f.term, 1), LogIndex: 1}); err != nil {
+	votedForLeader(f, max(f.term, 1), 1)
+	if err := f.step(proto.Message{Type: proto.Heartbeat, From: 1, Term: f.term, LogIndex: 1}); err != nil {
 		t.Fatalf("step(Heartbeat): %v", err)
 	}
 	for _, m := range f.drainMessages() {
@@ -143,7 +144,10 @@ func TestLeaseVoteWindow_LeaderCountsOnlyAcksThatCoverItsLease(t *testing.T) {
 // state before any ordered message leaves.
 func TestLeaseVoteWindow_PromiseIsRecordedBeforeAnyAck(t *testing.T) {
 	p, err := NewPeer(raftTestCfgLeaseRead(1, 2), func() *testLogReader {
-		return newTestLogReaderWithMembership(map[uint64]string{1: "addr1", 2: "addr2", 3: "addr3"})
+		lr := newTestLogReaderWithMembership(map[uint64]string{1: "addr1", 2: "addr2", 3: "addr3"})
+		// The follower voted for the leader whose heartbeat it acks.
+		lr.state = proto.State{Term: 1, Vote: 1}
+		return lr
 	}(), nil)
 	if err != nil {
 		t.Fatalf("NewPeer: %v", err)
@@ -383,6 +387,7 @@ func ackedFollower(t *testing.T) *raft {
 	t.Helper()
 	f := newReplicaOwing(t, raftTestCfgLeaseRead(1, 2), 0)
 	passVoteHoldDown(f)
+	votedForLeader(f, f.term, 1)
 	if err := f.step(proto.Message{Type: proto.Heartbeat, From: 1, Term: f.term}); err != nil {
 		t.Fatalf("step(Heartbeat): %v", err)
 	}

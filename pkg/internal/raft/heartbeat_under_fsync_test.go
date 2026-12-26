@@ -18,6 +18,12 @@ var hbMembers = map[uint64]string{1: "addr1", 2: "addr2", 3: "addr3"}
 // state and whose durable log is entries.
 func newHBFollower(t *testing.T, cfg config.Config, entries []proto.Entry, state proto.State) *Peer {
 	t.Helper()
+	// A follower whose log ends at or below index 1 voted for leader 1 in its
+	// saved term, so it follows that leader at once. A test that needs the vote
+	// free passes a longer log.
+	if state.Vote == 0 && (len(entries) == 0 || entries[len(entries)-1].Index <= 1) {
+		state.Vote = 1
+	}
 	lr := newTestLogReader(entries, state)
 	lr.membership = proto.Membership{Addresses: hbMembers}
 	p, err := NewPeer(cfg, lr, nil)
@@ -68,7 +74,9 @@ func TestHeartbeatUnderFsync_CommitOnlyChangeStaysFree(t *testing.T) {
 }
 
 func TestHeartbeatUnderFsync_TermChangeStaysOrdered(t *testing.T) {
-	p := newHBFollower(t, raftTestCfg(1, 2), nil, proto.State{Term: 5})
+	// A log past the bootstrap entry: a leader at a higher term than the
+	// follower's vote is followed only by a replica with a log.
+	p := newHBFollower(t, raftTestCfg(1, 2), makeEntries(1, 3, 5), proto.State{Term: 5})
 	mustHandle(t, p, proto.Message{Type: proto.Heartbeat, From: 1, To: 2, Term: 6})
 	if n := countType(p.DrainFreeOrderMessages(), proto.HeartbeatResp); n != 0 {
 		t.Fatal("a HeartbeatResp at a term not yet durable was released before the fsync")
@@ -84,8 +92,8 @@ func TestHeartbeatUnderFsync_TermChangeStaysOrdered(t *testing.T) {
 }
 
 func TestHeartbeatUnderFsync_VoteInSameStepStaysOrdered(t *testing.T) {
-	p := newHBFollower(t, raftTestCfg(1, 2), nil, proto.State{Term: 5})
-	mustHandle(t, p, proto.Message{Type: proto.RequestVote, From: 3, To: 2, Term: 5})
+	p := newHBFollower(t, raftTestCfg(1, 2), makeEntries(1, 3, 5), proto.State{Term: 5})
+	mustHandle(t, p, proto.Message{Type: proto.RequestVote, From: 3, To: 2, Term: 5, LogIndex: 2, LogTerm: 5})
 	if p.r.vote != 3 {
 		t.Fatalf("vote = %d, want 3", p.r.vote)
 	}

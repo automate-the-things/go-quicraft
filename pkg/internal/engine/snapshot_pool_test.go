@@ -3089,11 +3089,14 @@ func TestSnapshotPool_SaveSnapshot_TermFromAppliedToTerm(t *testing.T) {
 	ms := proto.Membership{
 		Addresses: map[uint64]string{replicaID: "localhost:0"},
 	}
-	// Bootstrap with initial snapshot at index 0.
+	// Bootstrap with initial snapshot at index 0. Its membership names 2, the
+	// leader this replica votes for below; a replica votes only for a member.
 	lr.ApplySnapshot(proto.Snapshot{
-		Index:      0,
-		Term:       0,
-		Membership: ms,
+		Index: 0,
+		Term:  0,
+		Membership: proto.Membership{
+			Addresses: map[uint64]string{replicaID: "localhost:0", 2: "localhost:1"},
+		},
 	})
 	cfg := config.Config{ShardID: shardID, ReplicaID: replicaID, CompactionOverhead: 50}
 	cfg.SetDefaults()
@@ -3116,6 +3119,8 @@ func TestSnapshotPool_SaveSnapshot_TermFromAppliedToTerm(t *testing.T) {
 			Membership: ms,
 		},
 	}
+	// The replica voted for 2, the leader that sends it the snapshot.
+	voteForLeader(t, peer, 7, 2)
 	if handleErr := peer.Handle(snapMsg); handleErr != nil {
 		t.Fatalf("Handle snapshot failed: %v", handleErr)
 	}

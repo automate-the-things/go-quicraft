@@ -5616,6 +5616,9 @@ func (h *Host) StartShard(members map[uint64]string, join bool, create sm.Create
 	if err != nil {
 		return &HostInitError{Field: "log_recovery", Err: err}
 	}
+	if err := h.saveRecoveryLogHold(lr, cfg.ShardID, cfg.ReplicaID); err != nil {
+		return &HostInitError{Field: "log_hold", Err: err}
+	}
 
 	// Initialize the LogReader's membership with the bootstrap members
 	// so the Raft state machine knows about all cluster members for
@@ -15360,6 +15363,31 @@ func (h *Host) logHeld(shardID, replicaID uint64) (bool, error) {
 	}
 	_, held, err := holds.GetLogHold(shardID, replicaID)
 	return held, err
+}
+
+// errLogHoldUnsupported refuses to start a replica that must be held on a
+// LogDB that cannot save a log hold.
+var errLogHoldUnsupported = errors.New("replica must be held, but the log store cannot save a log hold")
+
+// saveRecoveryLogHold saves a log hold for a replica whose recovered commit
+// index is above its recovered log, before the Raft peer is built: the
+// peer would otherwise save the lowered commit with no record that it lost
+// acknowledged entries. A hold already saved is kept as it is.
+func (h *Host) saveRecoveryLogHold(lr *logdb.LogReader, shardID, replicaID uint64) error {
+	if !lr.CommitAboveLog() {
+		return nil
+	}
+	holds, ok := h.logdb.(logdb.LogHoldStore)
+	if !ok {
+		return errLogHoldUnsupported
+	}
+	if _, held, err := holds.GetLogHold(shardID, replicaID); err != nil || held {
+		return err
+	}
+	return holds.SaveLogHold(shardID, replicaID, logdb.LogHold{
+		Index: math.MaxUint64,
+		Cause: logdb.LogHoldCauseCommitAboveLog,
+	})
 }
 
 // logdbMembershipToProto converts a logdb.Membership to a proto.Membership.

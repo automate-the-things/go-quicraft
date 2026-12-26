@@ -43,6 +43,7 @@ func newTestFollowerPeer(t *testing.T, shardID, replicaID, leaderID uint64) (*ra
 	if err != nil {
 		t.Fatalf("newPeer: %v", err)
 	}
+	voteForLeader(t, p, 1, leaderID)
 	if err := p.Handle(proto.Message{
 		Type:    proto.Heartbeat,
 		From:    leaderID,
