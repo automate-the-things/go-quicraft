@@ -273,9 +273,13 @@ func (im *inMemory) term(index uint64) (uint64, bool) {
 }
 
 // entriesToSave returns entries that have not yet been persisted to LogDB.
-// These are entries with index > savedTo.
+// These are entries with index > savedTo. savedTo is never below the entry
+// before markerIndex: otherwise the offset would wrap and unsaved entries
+// would be withheld without an error.
 func (im *inMemory) entriesToSave() []proto.Entry {
 	idx := im.savedTo + 1
+	invariant.Assert(idx >= im.markerIndex,
+		"entriesToSave: saved index below the first in-memory entry")
 	offset := idx - im.markerIndex
 	if offset > uint64(len(im.entries)) {
 		return nil
@@ -356,6 +360,15 @@ func (im *inMemory) appliedLogTo(index uint64) {
 			im.rl.Decrease(sz)
 		}
 		im.subGlobalSize(sz)
+	}
+
+	// An applied entry is saved: by the update that handed it out for apply,
+	// by the one that followed a snapshot covering it, or before either. It is
+	// committed, so it is never replaced. savedLogTo records nothing when the
+	// last entry of the save was replaced meanwhile, so savedTo can still be
+	// below index here.
+	if im.savedTo < index {
+		im.savedTo = index
 	}
 
 	newMarkerIndex := index + 1
