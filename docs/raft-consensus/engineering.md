@@ -2138,10 +2138,9 @@ broadcast inside the current granule reuses its round and keeps the round's
 first send time, which can only date an ack early. An ack naming round 0, a
 round never issued, or one that has left the window renews nothing.
 
-CheckQuorum should be enabled (it is a `*bool` whose nil zero value means
-enabled, so this holds unless explicitly disabled with `config.BoolPtr(false)`)
-so the leader periodically re-verifies quorum and `resetLeaseAcks` forces the
-lease to be re-earned.
+CheckQuorum is always on (`Config.Validate` refuses `false`), so the leader
+periodically re-verifies quorum and `resetLeaseAcks` forces the lease to be
+re-earned.
 
 The lease is invalidated at every point the clock regime or the role changes:
 `becomeFollower`, `exitQuiesce`, quiesce entry, `handleLeaderTransfer`, and the
@@ -2920,7 +2919,7 @@ duration, so one number retunes a cluster for its network.
 |---|---|---|
 | `ElectionRTT` | 10 | election timeout, in RTT multiples; at least 5 and at least twice `HeartbeatRTT` |
 | `HeartbeatRTT` | 1 | heartbeat interval, in RTT multiples |
-| `CheckQuorum` | `*bool`, nil = **enabled** | the leader steps down when quorum becomes unavailable |
+| `CheckQuorum` | `*bool`, nil = **on** | the leader steps down when quorum becomes unavailable. Always on: `false` is refused with `*config.ValidationError` |
 | `PreVote` | `*bool`, nil = **enabled** | the pre-vote extension, which stops a partitioned node disrupting a healthy term |
 | `OrderedConfigChange` | `*bool`, nil = **enabled** | no effect: membership changes are always serialised; `false` is accepted and logged |
 | `LeaseRead` | `false` | lease-based linearizable reads (PhD §6.4). Requires `CheckQuorum` (`ErrLeaseReadRequiresCheckQuorum`). |
@@ -2933,8 +2932,8 @@ duration, so one number retunes a cluster for its network.
 
 The three `*bool` fields are pointers so the **zero value means "unset, use the
 default"** rather than "off". A plain `bool` would have made every hand-built
-`Config` silently disable `CheckQuorum` and `PreVote`. Use `config.BoolPtr(false)`
-to disable deliberately.
+`Config` silently disable `PreVote`. Use `config.BoolPtr(false)` to disable
+`PreVote` deliberately; `CheckQuorum` cannot be disabled.
 
 Per host, on `config.HostConfig`:
 

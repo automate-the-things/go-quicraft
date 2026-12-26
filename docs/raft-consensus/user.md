@@ -111,14 +111,14 @@ so you do not need to batch them yourself.
 
 ```go
 cfg.LeaseRead   = true
-cfg.CheckQuorum = nil        // nil means enabled, which is required
 cfg.ElectionRTT = 10         // every shard needs at least 5
 ```
 
 Linearizable reads then resolve without a heartbeat round while the lease
 holds. Validation refuses `LeaseRead` with a
 `*config.LeaseReadRequiresCheckQuorumError` (matching
-`config.ErrLeaseReadRequiresCheckQuorum`) if `CheckQuorum` is off. Checked by
+`config.ErrLeaseReadRequiresCheckQuorum`) if `CheckQuorum` is set to false.
+Leave that field unset: the check is always on. Checked by
 `ExampleHost_StartShard_leaseRead` in `pkg/example_raft_test.go`.
 
 The lease is measured on the leader's monotonic clock, so a leader that is
@@ -153,12 +153,12 @@ default, which is also its minimum. To detect a failed leader sooner, lower
 `ElectionRTT` or `RTTMillisecond`; a lower `RTTMillisecond` sends more
 heartbeats on every shard.
 
-**Leave `CheckQuorum` and `PreVote` alone.** Both default to enabled.
-`CheckQuorum` makes a leader that lost its quorum step down, so callers get
-`*NotLeaderError` instead of waiting out their deadlines;
-`PreVote` stops a rejoining node forcing an election in a healthy term. They
-are `*bool`, so nil means enabled. Use `config.BoolPtr(false)` only if you mean
-to disable one.
+**Leave `CheckQuorum` and `PreVote` alone.** Both are `*bool`, and nil means
+enabled. `CheckQuorum` makes a leader that lost its quorum step down, so callers
+get `*NotLeaderError` instead of waiting out their deadlines. It is always on:
+validation refuses `config.BoolPtr(false)` with a `*config.ValidationError`.
+`PreVote` stops a rejoining node forcing an election in a healthy term. Use
+`config.BoolPtr(false)` there only if you mean to disable it.
 
 ## Set the rate limiter
 

@@ -314,7 +314,7 @@ operations idempotent. `ProposeWithSession` accepts a `NoOPSession` on no shard
 (`ErrInvalidSession`).
 
 `LeaseRead: true` lets the leader answer linearizable reads without a heartbeat
-round while its lease holds. It needs `CheckQuorum` (on by default) and clocks
+round while its lease holds. It needs `CheckQuorum` (always on) and clocks
 whose rates differ by no more than `MaxClockDrift` (default 1%). Configure `ElectionRTT`, `RTTMillisecond` and
 `LeaseRead` alike on every replica for lease reads to be fast: a follower that
 promises a shorter vote window backs no lease, which is still safe, and reads
