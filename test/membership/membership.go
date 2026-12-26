@@ -224,7 +224,8 @@ func AddObserverLanded(replicaID uint64, addr string) Confirm {
 // must be a FULL VOTER at exactly addr. It differs from AddNodeLanded in one
 // state only — the observer being promoted, at the same address, is the state
 // the change STARTS from, so it reads as "not landed yet" rather than as a
-// conflict. An observer at a different address, or a witness, still conflicts.
+// conflict. The add of a voter passes through the same state: the replica
+// joins as an observer and is promoted when it has caught up. An observer at a different address, or a witness, still conflicts.
 func PromoteNodeLanded(replicaID uint64, addr string) Confirm {
 	voter := AddNodeLanded(replicaID, addr)
 	return func(m *quicraft.Membership) (bool, error) {
@@ -352,9 +353,9 @@ func IsRetryable(err error) bool {
 //
 // An attempt that returns nil is the end of the loop: the request reports
 // success only after its entry was applied. No read follows it, because the
-// change may have grown the quorum. After a second voter joins a one-voter
-// shard, no linearizable read succeeds until the caller starts that replica,
-// and the caller starts it only once Drive has returned.
+// change may have grown the quorum. After a witness joins a one-voter shard,
+// no linearizable read succeeds until the caller starts that replica, and the
+// caller may start it only once Drive has returned.
 func Drive(
 	desc string,
 	budget time.Duration,
@@ -484,14 +485,16 @@ func resolved(
 // required on a host with a transport, see config.Config.RequireMemberIdentities),
 // through whichever replica leads shardID at each attempt, and returns nil once
 // a request succeeds or, after one whose outcome is unknown, a linearizable
-// read of the membership shows it there. It is AddNode's error-returning form,
-// for callers with resources to release before failing the test.
+// read of the membership shows it there. The request returns once the new
+// replica has caught up and votes, so the replica must run at addr, started in
+// join mode, before the call. It is AddNode's error-returning form, for callers
+// with resources to release before failing the test.
 func TryAddNode(resolve proposer.Resolver, shardID, replicaID uint64, addr, identity string, budget time.Duration) error {
 	attempt, read := resolved(resolve, shardID, func(ctx context.Context, h *quicraft.Host) error {
 		return h.SyncRequestAddNodeWithIdentity(ctx, shardID, replicaID, addr, identity, 0) //quicraft:direct-config-change the single attempt Drive is built from
 	})
 	desc := fmt.Sprintf("SyncRequestAddNodeWithIdentity(replica=%d, addr=%s)", replicaID, addr)
-	return Drive(desc, budget, attempt, read, AddNodeLanded(replicaID, addr))
+	return Drive(desc, budget, attempt, read, PromoteNodeLanded(replicaID, addr))
 }
 
 // TryAddObserver adds replicaID as a non-voting observer at addr, committing

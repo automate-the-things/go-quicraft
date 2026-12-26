@@ -493,10 +493,6 @@ func addCountingNode(t *testing.T, c *testCluster, shardID uint64) (int, *recove
 	cfg.RaftAddress = addr
 	cfg.ListenAddress = addr
 	newReplicaID := uint64(len(c.addrs) + 1)
-	if err := membership.TryAddNode(c.leaderHost, shardID, newReplicaID, addr, h.NodeIdentity(), membershipTimeout); err != nil {
-		h.Close()
-		t.Fatalf("addCountingNode: %v", err)
-	}
 	counts := new(recoveryCounter)
 	createFn, tracker := countingCreateFunc(counts)
 	scfg := snapshotShardConfig(shardID, newReplicaID)
@@ -504,6 +500,10 @@ func addCountingNode(t *testing.T, c *testCluster, shardID uint64) (int, *recove
 	if err := h.StartShard(nil, true, createFn, scfg); err != nil {
 		h.Close()
 		t.Fatalf("addCountingNode: StartShard(join=true) replica=%d failed: %v", newReplicaID, err)
+	}
+	if err := membership.TryAddNode(c.leaderHost, shardID, newReplicaID, addr, h.NodeIdentity(), membershipTimeout); err != nil {
+		h.Close()
+		t.Fatalf("addCountingNode: %v", err)
 	}
 	recordCountingReplica(t, h, scfg, tracker)
 	c.hostsMu.Lock()
