@@ -137,9 +137,15 @@ release as an issue. The tags made before this order, from `v1.0.34-alpha` on,
 have no release where their gates failed after the tag was made. They stay as
 they are: no tag is moved or deleted.
 
-**The random fuzz search is a release gate only.** CI on `main` runs no fuzz
+**The random fuzz search is a release gate.** For each package with a fuzz
+target, the gate runs the seeds and the committed corpus, then a short random
+search (`make ci-fuzz-mutation`). CI on a push to `main` runs no fuzz
 target, so a green `main` can still meet a red gate. The finding is fixed, and
-the next green commit is released.
+the next green commit is released. The other fuzz runs gate no release: the
+weekly and manual runs of `ci.yml` replay the seeds and the corpus
+(`fuzz-seeds`), `consensus-nightly.yml` searches `pkg/internal/raft`,
+`pkg/internal/session` and `pkg/internal/engine` for longer every night, and
+`fuzz.yml` and `batch.yml` search when started by hand.
 
 **Nobody approves an automatic alpha.** The owner approved the publishes of
 green pushes as a whole. A candidate or a final version is cut only on the

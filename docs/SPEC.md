@@ -59,7 +59,7 @@ folder `docs/<feature>/` is the detail behind its row; where a row links an
 | compatibility | shipped | The format-version rule (a version changes with its layout), every version discriminator, the interface requirements for embedders, and upgrade notes for each release. [architecture.md](compatibility/architecture.md) | [compatibility/](compatibility/) |
 | contrib-dragonboat | shipped | A Dragonboat API compatibility layer over the `Host`, in its own module under `contrib/dragonboat/`. Detail: [architecture.md](multi-group-host/architecture.md), Package structure. | [multi-group-host/](multi-group-host/) |
 | testing | shipped | The test infrastructure: suite organisation, build tags, fault injectors, fuzzing, linearizability verification, coverage gates and benchmark regression. [overview.md](testing/overview.md) Issues: [#1565](../../../issues/1565), [#1596](../../../issues/1596), [#1611](../../../issues/1611), [#1638](../../../issues/1638), [#1655](../../../issues/1655), [#1663](../../../issues/1663), [#1694](../../../issues/1694). | [testing/](testing/) |
-| release | shipped | Public releasability: what may be published from this tree, the development-tooling exclusion list and the `test/releasability` gate; the release recipe (`make release-candidate`, `make release-alpha`); successful main push CI triggers a patch `-alpha` pre-release with the CI commit and sibling module tags, skipping commits that already have a release tag or predate the latest release, subject to the release gates. [public-releasability.md](release/public-releasability.md) Issue: [#1720](../../../issues/1720). | [release/](release/) |
+| release | shipped | Public releasability: what may be published from this tree, the development-tooling exclusion list and the `test/releasability` gate; the candidate recipe (`make release-candidate`); `release-on-push.yml` publishes every `-alpha`: successful main push CI triggers a patch pre-release of that commit, which gets its version and sibling module tags only after the release gates pass, skipping commits that already have a release tag or predate the latest release. [public-releasability.md](release/public-releasability.md) Issue: [#1720](../../../issues/1720). | [release/](release/) |
 | maintenance | in progress | A standing row for dependency updates and CI configuration. Dependency bumps, automated and manual, are worked on one row branch and land as PRs from it; CI workflow changes, template adoptions included, land from their own branches and PRs. It stays open and gates no release. Issues: [#1202](../../../issues/1202), [#1250](../../../issues/1250), [#1649](../../../issues/1649), [#1727](../../../issues/1727). | none |
 | v1.0.0-hardening | shipped | The v1.0.0 hardening work as one row and one PR: review fixes on the multi-group host and on the Dragonboat compatibility layer, worked on the row branch. Issues: [#1150](../../../issues/1150), [#1218](../../../issues/1218). | [multi-group-host/](multi-group-host/) |
 | clusterproof-harness | shipped | A harness runs a three-replica cluster as separate OS processes with WAL fsync on, SIGKILLs a random replica in each of N cycles, and in every fourth cycle all three at once instead, under concurrent writes, and restarts what it killed; every acknowledged write is present on every replica after each cycle and at the end, and reads are linearizable. `make test-clusterproof` runs it; a failure prints its seed. [engineering.md](clusterproof-harness/engineering.md) Issue: [#1301](../../../issues/1301). | [clusterproof-harness/](clusterproof-harness/) |
@@ -103,17 +103,20 @@ closes when:
   `relocate-replica` (#1706).
 - `TestLinearizability_3Node_LeaderFailover` and its soak pass reliably.
 - CI builds, tests and scans the commit, with the project's toolchain image or
-  the integration image built on it. The jobs of `.github/workflows/ci.yml`:
+  the integration image built on it. The build and
+  test jobs of `.github/workflows/ci.yml`:
 
   | Runs on | Jobs |
   |---|---|
-  | every pull request, the merge queue and pushes to `main` | `lint`, `lint-gates`, `image` (`make build`), `unit` and `coverage` (the unit suite under `-race`, with the coverage floors) |
-  | the merge queue, pushes to `main`, the weekly run, and pull requests labelled `ci:full` | `integration-image`, `integration`, `netfault`, `toolchain-suites`, `cross-arch`, `contrib-dragonboat`, `fips` |
+  | every pull request, the merge queue, pushes to `main`, the weekly run and manual runs | `lint`, `lint-gates`, `image` (`make build`), `unit` and `coverage` (the unit suite under `-race`, with the coverage floors) |
+  | the merge queue, pushes to `main`, the weekly run, manual runs, and pull requests labelled `ci:full` | `integration-image`, `integration`, `netfault`, `toolchain-suites`, `cross-arch`, `contrib-dragonboat`, `fips` |
   | the weekly run and manual runs | `soak`, `fuzz-seeds` |
+  | every run, except a pull request that does not touch `test/performance/openraft/` | `openraft-tls` (in the `rust:1.100-bookworm` image, not one of the project's) |
 
   `toolchain-suites` also runs the crash and upgrade suites on a pull request
   that touches the paths they cover. A documentation-only pull request skips
-  the build and test jobs. `.github/workflows/nightly.yml` runs
+  the build and test jobs, and so does a push to `main` whose commit already has
+  a green merge queue run. `.github/workflows/nightly.yml` runs
   `make security`, `trivy image` and the latest-version check,
   `make deps-check`, on `main`. The required check is `CI Gate`.
 - The latest-version check, `make deps-check`, runs in the project's toolchain
@@ -126,7 +129,7 @@ v1.0.0 is tagged only on the owner's word, and only when all of this holds too:
 
 - go-enclave is at a public release, because its types are part of this
   library's public API (memory-enclave, #427). Not met: `go.mod` requires
-  v0.13.17-alpha.
+  v0.13.19-alpha.
 - go-trusted-platform is dev complete, every seam row its SPEC names on
   go-quicraft is shipped, and every library below it has a stable, complete
   API. Not met: it is decided outside this repository.
