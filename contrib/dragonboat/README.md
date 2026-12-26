@@ -47,6 +47,9 @@ depend on Dragonboat or on [Pebble](https://github.com/cockroachdb/pebble).
     ignored.
   - `config.NodeHostConfig.MaxSendQueueSize` and `MaxReceiveQueueSize` are
     accepted and ignored. QuicRaft sizes its transport queues itself.
+  - `config.Config.CheckQuorum` has no effect. The check is always on: a leader
+    that hears no majority within an election timeout steps down, also when the
+    field is `false`, its default.
   - External snapshot files. A state machine that adds a file to the
     `ISnapshotFileCollection` during `SaveSnapshot` fails the snapshot with
     `statemachine.ErrSnapshotFilesNotSupported` rather than producing one
