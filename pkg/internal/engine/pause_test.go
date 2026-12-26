@@ -233,6 +233,197 @@ func TestPause_LeaderStopsAndRejoinsAsFollower(t *testing.T) {
 	}
 }
 
+// pauseCapture is a router filter that records every message replica id sends
+// and counts the heartbeats other replicas address to it. With isolate set it
+// drops both, so only what the test delivers directly reaches the replica.
+type pauseCapture struct {
+	id      uint64
+	isolate bool
+
+	mu         sync.Mutex
+	sent       []proto.Message
+	heartbeats int
+}
+
+func (p *pauseCapture) filter(m proto.Message) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	switch {
+	case m.From == p.id:
+		p.sent = append(p.sent, m)
+		return p.isolate
+	case m.To == p.id:
+		if m.Type == proto.Heartbeat {
+			p.heartbeats++
+		}
+		return p.isolate
+	}
+	return false
+}
+
+// ofType returns the captured messages of type typ.
+func (p *pauseCapture) ofType(typ uint64) []proto.Message {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var out []proto.Message
+	for _, m := range p.sent {
+		if m.Type == typ {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func (p *pauseCapture) awaitSent(t *testing.T, typ uint64, when string) {
+	t.Helper()
+	waitFor(t, 15*time.Second, 5*time.Millisecond,
+		fmt.Sprintf("replica %d sent no %s %s", p.id, proto.MessageTypeName(typ), when),
+		func() bool { return len(p.ofType(typ)) > 0 })
+}
+
+// assertSilentForElections waits until the shard's leader has addressed 40
+// heartbeats to the paused replica, one per tick and so twice the longest
+// randomized election timeout of a testCluster, and fails if the replica sent
+// anything in that time or left the delivered messages in its inbox.
+func (p *pauseCapture) assertSilentForElections(t *testing.T, r *clusterReplica) {
+	t.Helper()
+	waitFor(t, 30*time.Second, 5*time.Millisecond, "the leader never sent the paused replica 40 heartbeats", func() bool {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		return p.heartbeats >= 40
+	})
+	waitFor(t, 15*time.Second, 5*time.Millisecond, "the paused replica never discarded its inbox",
+		func() bool { return r.node.DiagState().InboxLen == 0 })
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.sent) != 0 {
+		t.Fatalf("paused replica %d sent %d messages, the first a %s to %d", p.id, len(p.sent),
+			proto.MessageTypeName(p.sent[0].Type), p.sent[0].To)
+	}
+}
+
+func pauseDeliver(t *testing.T, c *testCluster, msgs ...proto.Message) {
+	t.Helper()
+	for _, m := range msgs {
+		m.ShardID = c.shardID
+		if !c.replicas[m.To].engine.DeliverMessage(c.shardID, m) {
+			t.Fatalf("replica %d refused %s", m.To, proto.MessageTypeName(m.Type))
+		}
+		c.replicas[m.To].engine.NotifyWork(c.shardID)
+	}
+}
+
+// A paused replica sends nothing: a follower does not campaign, vote or
+// acknowledge, and a leader does not replicate, heartbeat or serve a proposal
+// or read a peer forwarded to it. Each subtest shows that the same messages
+// are answered by the replica when it is not paused.
+func TestPause_PausedReplicaSendsNothingAndServesNoForward(t *testing.T) {
+	forwarded := func(from, to, term uint64) []proto.Message {
+		return []proto.Message{
+			{Type: proto.Propose, From: from, To: to, Term: term, Entries: []proto.Entry{{Key: 0xf0, Cmd: []byte("forwarded")}}},
+			{Type: proto.ReadIndex, From: from, To: to, Term: term, Hint: 0xf1},
+		}
+	}
+
+	t.Run("follower", func(t *testing.T) {
+		c, appliers := pauseCluster(t)
+		leader := c.waitForLeader(t, 15*time.Second)
+		if leader == 0 {
+			t.Fatal("no leader elected")
+		}
+		follower := otherReplicas(c, leader)[0]
+		f := c.replicas[follower]
+		var key uint64
+		proposeOn(t, c, leader, 3, &key)
+		waitApplied(t, appliers[follower], 3, "follower before the pause")
+		if err := f.engine.PauseNode(pauseCtx(t, 10*time.Second), f.node); err != nil {
+			t.Fatalf("PauseNode: %v", err)
+		}
+		before, _, err := f.ldb.ReadState(c.shardID, follower)
+		if err != nil {
+			t.Fatalf("ReadState at the pause: %v", err)
+		}
+
+		paused := &pauseCapture{id: follower, isolate: true}
+		c.router.setDrop(paused.filter)
+		// A vote request hinted with its sender is a leadership transfer's,
+		// which a replica grants even while it knows a live leader.
+		heartbeat := proto.Message{Type: proto.Heartbeat, From: leader, To: follower, Term: before.Term}
+		vote := proto.Message{
+			Type: proto.RequestVote, From: leader, To: follower, Term: before.Term + 1,
+			Hint: leader, LogIndex: 1000, LogTerm: before.Term,
+		}
+		pauseDeliver(t, c, heartbeat,
+			proto.Message{Type: proto.Replicate, From: leader, To: follower, Term: before.Term})
+		pauseDeliver(t, c, forwarded(leader, follower, before.Term)...)
+		pauseDeliver(t, c, vote)
+		paused.assertSilentForElections(t, f)
+		after, _, err := f.ldb.ReadState(c.shardID, follower)
+		if err != nil {
+			t.Fatalf("ReadState during the pause: %v", err)
+		}
+		if after.Term != before.Term || after.Vote != before.Vote {
+			t.Fatalf("paused follower moved term %d vote %d to term %d vote %d", before.Term, before.Vote, after.Term, after.Vote)
+		}
+		if got := appliers[follower].count(); got != 3 {
+			t.Fatalf("paused follower applied %d commands, want the 3 from before the pause", got)
+		}
+
+		// Positive control: resumed and still isolated, it campaigns,
+		// acknowledges and votes, and the capture sees each.
+		resumed := &pauseCapture{id: follower, isolate: true}
+		c.router.setDrop(resumed.filter)
+		f.engine.ResumeNode(f.node)
+		resumed.awaitSent(t, proto.RequestPreVote, "after the resume with its leader silent")
+		pauseDeliver(t, c, heartbeat)
+		resumed.awaitSent(t, proto.HeartbeatResp, "after the resume")
+		pauseDeliver(t, c, vote)
+		resumed.awaitSent(t, proto.RequestVoteResp, "after the resume")
+		if resp := resumed.ofType(proto.RequestVoteResp)[0]; resp.Reject {
+			t.Fatal("control: the resumed follower rejected the vote request, so its silence while paused proves nothing")
+		}
+	})
+
+	t.Run("leader", func(t *testing.T) {
+		c, appliers := pauseCluster(t)
+		leader := c.waitForLeader(t, 15*time.Second)
+		if leader == 0 {
+			t.Fatal("no leader elected")
+		}
+		peer := otherReplicas(c, leader)[0]
+		l := c.replicas[leader]
+		var key uint64
+		proposeOn(t, c, leader, 3, &key)
+		for id, a := range appliers {
+			waitApplied(t, a, 3, fmt.Sprintf("replica %d before the pause", id))
+		}
+		_, term := l.node.LeaderAndTerm()
+
+		// Positive control: unpaused, the leader serves both forwards.
+		serving := &pauseCapture{id: leader}
+		c.router.setDrop(serving.filter)
+		pauseDeliver(t, c, forwarded(peer, leader, term)...)
+		serving.awaitSent(t, proto.ReadIndexResp, "before the pause")
+		for id, a := range appliers {
+			waitApplied(t, a, 4, fmt.Sprintf("replica %d, forwarded proposal", id))
+		}
+
+		if err := l.engine.PauseNode(pauseCtx(t, 10*time.Second), l.node); err != nil {
+			t.Fatalf("PauseNode: %v", err)
+		}
+		paused := &pauseCapture{id: leader, isolate: true}
+		c.router.setDrop(paused.filter)
+		pauseDeliver(t, c, forwarded(peer, leader, term)...)
+		// The other two elect a leader, whose heartbeats time the wait.
+		paused.assertSilentForElections(t, l)
+		for id, a := range appliers {
+			if got := a.count(); got != 4 {
+				t.Fatalf("replica %d applied %d commands, want 4: the paused leader served a forwarded proposal", id, got)
+			}
+		}
+	})
+}
+
 // PauseNode waits for an apply already running; on ctx expiry it returns
 // ctx's error and the node stays paused. The batch already handed to the
 // apply goroutine completes, and nothing more is applied until the resume.

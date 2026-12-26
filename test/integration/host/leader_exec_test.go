@@ -114,6 +114,104 @@ func TestIntegration_LeaderExec_FollowerRequestIsExecutedByTheLeader(t *testing.
 	}
 }
 
+// execLogPosition is where every replica's log and state machine stand.
+type execLogPosition struct {
+	last uint64 // last log index, and last applied index
+	term uint64
+}
+
+// awaitExecLogPosition waits until every replica holds the same log, has
+// applied all of it, and reports the same term, and returns that position.
+func awaitExecLogPosition(t *testing.T, cluster *testCluster) execLogPosition {
+	t.Helper()
+	var pos execLogPosition
+	waitForConditionDiag(t, failoverTimeout, "every replica applied the same last log index",
+		func() bool {
+			for i, h := range cluster.hosts {
+				lr, err := h.LogRange(execShard)
+				if err != nil {
+					return false
+				}
+				info, err := h.ShardInfo(execShard)
+				if err != nil || info.LeaderID == 0 || info.LastApplied != lr.LastIndex {
+					return false
+				}
+				cur := execLogPosition{last: lr.LastIndex, term: info.Term}
+				if i == 0 {
+					pos = cur
+				} else if cur != pos {
+					return false
+				}
+			}
+			return true
+		},
+		func() string { return shardStateDump(cluster, execShard) })
+	return pos
+}
+
+// TestIntegration_LeaderExec_AppendsNoLogEntry: a request executed for a
+// follower returns its reply and leaves every replica's log and applied index
+// where they were. The proposal made next takes the very next index, so the
+// request put nothing in the log that was only late to show.
+func TestIntegration_LeaderExec_AppendsNoLogEntry(t *testing.T) {
+	cluster := newTestCluster(t, 3)
+	defer cluster.close()
+	serveLeaderExec(t, cluster, nil)
+	trackers := cluster.startShard(execShard)
+	cluster.waitForClusterLeader(execShard, failoverTimeout)
+	proposeAndWait(t, cluster, trackers, execShard, "warmup", "ok")
+
+	// A leader elected in the middle appends an entry of its own, which says
+	// nothing about the request: such a round is measured again. So is a round
+	// whose control proposal fails, since that proposal may still be appended.
+	const rounds = 5
+	for round := range rounds {
+		before := awaitExecLogPosition(t, cluster)
+		followerIdx := cluster.waitForFollower(execShard, failoverTimeout)
+
+		ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+		reply, err := cluster.hosts[followerIdx].ExecuteOnLeader(ctx, execShard, []byte("renew"))
+		cancel()
+		if err != nil {
+			t.Fatalf("ExecuteOnLeader on follower node[%d]: %v", followerIdx, err)
+		}
+		after := awaitExecLogPosition(t, cluster)
+		leaderIdx := cluster.waitForClusterLeader(execShard, failoverTimeout)
+		proposeCtx, proposeCancel := context.WithTimeout(context.Background(), defaultTimeout)
+		//quicraft:direct-propose one attempt: a retry could append a second entry
+		rs, err := cluster.hosts[leaderIdx].Propose(proposeCtx, execShard, encodeKVPut(fmt.Sprintf("control-%d", round), "ok"))
+		if err == nil {
+			// Propose returns before the entry is in any log.
+			_, err = rs.Wait(proposeCtx)
+			rs.Release()
+		}
+		proposeCancel()
+		if err != nil {
+			t.Logf("round %d: control proposal: %v, measuring again", round, err)
+			continue
+		}
+		control := awaitExecLogPosition(t, cluster)
+		if control.term != before.term {
+			t.Logf("round %d: term moved from %d to %d, measuring again", round, before.term, control.term)
+			continue
+		}
+
+		var replica, term uint64
+		if _, err := fmt.Sscanf(string(reply), "%d@%d:renew", &replica, &term); err != nil || term != before.term {
+			t.Fatalf("reply = %q (%v), want the handler's under term %d", reply, err, before.term)
+		}
+		if after != before {
+			t.Fatalf("every replica stood at %+v before the request and at %+v after it, want no log entry", before, after)
+		}
+		if control.last != before.last+1 {
+			t.Fatalf("the proposal after the request ended at index %d, want %d: the request's log entries = %d",
+				control.last, before.last+1, control.last-before.last-1)
+		}
+		return
+	}
+	t.Fatalf("the term moved or the control proposal failed in each of %d rounds, so none was measured", rounds)
+}
+
 // TestIntegration_LeaderExec_LeaderChangeMidRequestIsRetried: the leader is
 // executing a follower's request when leadership moves away from it. The
 // follower takes the request to the new leader, which executes it under the
