@@ -2517,7 +2517,8 @@ func (c *hostEngineCallback) OnApplied(shardID uint64, entries []proto.Entry, re
 // completeAppliedReads raises ns's applied index to newLastApplied and
 // completes every confirmed pending read the resulting index satisfies, both
 // under pendingReadsMu (see OnApplied for why the store and the scan share
-// the lock). The applied index only rises, never falls (#1600): a
+// the lock). On a replica whose witness role disagrees with the membership it
+// ends every pending read with ErrInvalidOperation instead. The applied index only rises, never falls (#1600): a
 // compare-and-swap loop stores newLastApplied only when it is above the
 // current value, so the apply that follows a snapshot recovery below the
 // current index leaves it unchanged, and the reads are completed against the
@@ -2542,10 +2543,13 @@ func (c *hostEngineCallback) completeAppliedReads(ns *nodeState, shardID, newLas
 		}
 		// A replica the membership now lists as a witness answers no read,
 		// including one confirmed before the change: a direct ReadIndex
-		// caller looks up on its own after this completion.
+		// caller looks up on its own after this completion. The refusal is
+		// set before the config entry reaches this scan, and a read
+		// registered after the scan needs no check in ReadIndex: raft
+		// refuses it, which arrives through OnReadIndexFailed.
 		mismatch := c.h.roleMismatch(ns)
 		for key, pr := range ns.pendingReads {
-			if pr.confirmed && applied >= pr.readIndex {
+			if mismatch || (pr.confirmed && applied >= pr.readIndex) {
 				// Read before the release, after which rs may be recycled.
 				createdAt := pr.rs.createdAt
 				if mismatch {
@@ -2784,7 +2788,9 @@ func (c *hostEngineCallback) OnReadyToRead(shardID uint64, readyToRead []proto.R
 // confirmReadyReads applies the ReadIndex confirmations in readyToRead to
 // ns's pending reads under pendingReadsMu, completing each read whose index
 // the state machine has already applied, and returns the completed reads'
-// latencies appended to latencies. It runs no user code, and the lock is
+// latencies appended to latencies. On a replica whose witness role disagrees
+// with the membership each confirmed read ends with ErrInvalidOperation,
+// applied or not. It runs no user code, and the lock is
 // released by defer.
 func (c *hostEngineCallback) confirmReadyReads(ns *nodeState, readyToRead []proto.ReadyToRead, latencies []time.Duration) []time.Duration {
 	ns.pendingReadsMu.Lock()
@@ -2821,7 +2827,7 @@ func (c *hostEngineCallback) confirmReadyReads(ns *nodeState, readyToRead []prot
 		}
 		pr.readIndex = rtr.Index
 		pr.confirmed = true
-		if lastApplied >= rtr.Index {
+		if mismatch || lastApplied >= rtr.Index {
 			complete(rtr.Key, pr, rtr.Index)
 			// Complete all alias keys that share this batch's ReadIndex.
 			for _, aliasKey := range pr.aliases {
@@ -2869,18 +2875,23 @@ func (c *hostEngineCallback) OnReadIndexBatched(shardID uint64, batchKey uint64,
 	ns.pendingReadsMu.Lock()
 	batchPR, ok := ns.pendingReads[batchKey]
 	if !ok {
-		// The batch key was already removed (expired by the sweep or failed
-		// by a close/leadership sweep) before the aliases could attach.
+		// The batch key was already removed (expired by the sweep, failed by
+		// a close/leadership sweep, or refused after a witness role change)
+		// before the aliases could attach.
 		// Alias reads are reachable ONLY through the batch entry — the raft
 		// confirmation arrives keyed by batchKey — so without it they could
 		// never complete. Fail them now instead of leaving deadline-less
 		// callers blocked forever.
+		aliasErr := ErrTimeout
+		if c.h.roleMismatch(ns) {
+			aliasErr = ErrInvalidOperation
+		}
 		for _, aliasKey := range aliasKeys {
 			aliasPR, aliasOK := ns.pendingReads[aliasKey]
 			if !aliasOK {
 				continue
 			}
-			aliasPR.rs.complete(RequestResult{Err: ErrTimeout})
+			aliasPR.rs.complete(RequestResult{Err: aliasErr})
 			delete(ns.pendingReads, aliasKey)
 			aliasPR.rs.releaseRef()
 			c.h.completePendingOp()
@@ -3028,8 +3039,11 @@ func (c *hostEngineCallback) OnLeaderUpdated(peer *raft.Peer, shardID, leaderID,
 // for ShardReadReady and fires the OnLeaderReady listener. It runs on the
 // listener dispatcher behind the OnLeaderUpdated that announced the same pair,
 // so the mirror is set only after that update stored the pair. A witness
-// cannot serve reads, so it is neither marked nor announced. A notice of
-// another start of the replica is dropped, as in OnLeaderUpdated.
+// cannot serve reads, so it is neither marked nor announced. A replica whose
+// configured witness role disagrees with the membership is marked but not
+// announced: the mark only mirrors the engine's pair, and ShardReadReady checks
+// the role itself when it is called. A notice of another start of the replica is
+// dropped, as in OnLeaderUpdated.
 func (c *hostEngineCallback) OnLeaderReady(peer *raft.Peer, shardID, replicaID, leaderID, term uint64) {
 	v, exists := c.h.nodes.Load(shardID)
 	if !exists {
@@ -3056,7 +3070,7 @@ func (c *hostEngineCallback) OnLeaderReady(peer *raft.Peer, shardID, replicaID, 
 		c.h.wireSwitchWG.Add(1)
 		go c.h.retryWireSwitch(ns, term)
 	}
-	if el := c.h.cfg.EventListener; el != nil && el.OnLeaderReady != nil {
+	if el := c.h.cfg.EventListener; el != nil && el.OnLeaderReady != nil && !c.h.roleMismatch(ns) {
 		el.OnLeaderReady(config.LeaderInfo{
 			ShardID:   shardID,
 			ReplicaID: replicaID,
@@ -3587,6 +3601,11 @@ func (c *hostEngineCallback) OnReadIndexFailed(shardID uint64, keys []uint64, er
 	apiErr := c.h.translateProposalError(ns, err)
 
 	ns.pendingReadsMu.Lock()
+	// A replica whose witness role disagrees with the membership refuses the
+	// read whatever the submission failed with, as in failPendingReads.
+	if c.h.roleMismatch(ns) {
+		apiErr = ErrInvalidOperation
+	}
 	// fail completes key's read with apiErr and returns its batch aliases,
 	// read before the release recycles the RequestState.
 	fail := func(key uint64) []uint64 {
@@ -3641,7 +3660,9 @@ func (c *hostEngineCallback) OnReadIndexFailed(shardID uint64, keys []uint64, er
 // applies them. Its outcome is unknown, so the error reports MaybeApplied true
 // — an unsessioned caller must not retry it blindly — while still matching
 // ErrShardFailed. A read appends nothing, and a request refused at admission
-// never reached raft; both get the bare ErrShardFailed.
+// never reached raft; both get the bare ErrShardFailed. On a replica whose
+// witness role disagrees with the membership the read gets ErrInvalidOperation
+// instead (failPendingReads).
 func (c *hostEngineCallback) OnShardFailed(shardID uint64, err error) {
 	v, exists := c.h.nodes.Load(shardID)
 	if !exists {
@@ -7080,7 +7101,8 @@ func (h *Host) waitWarnSlow(wait func(), msg string) {
 // activeNodes negative.
 //
 // pendingErr is the error delivered to the shard's still-pending proposals,
-// reads, and snapshots.
+// reads, and snapshots. On a replica whose witness role disagrees with the
+// membership the reads get ErrInvalidOperation instead.
 //
 // It returns the USER STATE MACHINE's Close error and nothing else. Every other
 // step here is unconditional cleanup whose failure has a local remedy; the
@@ -7997,6 +8019,10 @@ func (h *Host) registerPendingProposal(ns *nodeState, engNode *engine.Node, key 
 // refusal reason does not travel back. Retry after a short backoff.
 // A forwarded ReadIndex or its response that is lost in transit is not
 // answered by anything; that wait is bounded only by ctx.
+//
+// On a replica whose witness role disagrees with the membership the read ends
+// with ErrInvalidOperation, also when a leadership change, a shard failure, a
+// stop or a host close ends it first.
 func (h *Host) ReadIndex(ctx context.Context, shardID uint64) (*RequestState, error) {
 	// See Propose: an already-done context must not submit work, or the
 	// outcome is a coin flip between the result and the cancellation.
@@ -12577,7 +12603,8 @@ func (h *Host) failPendingRequests(ns *nodeState, err error) {
 //
 // A proposal gets err reported as maybe-applied (failClaimedProposal): it was
 // registered, so it has been or will be handed to raft. A read gets err as
-// given: it appends nothing that could commit.
+// given, since it appends nothing that could commit, or ErrInvalidOperation on
+// a replica whose witness role disagrees with the membership.
 //
 // Saving a snapshot is a purely LOCAL operation: it reads this replica's own
 // state machine and writes this replica's own disk, and it proceeds regardless
@@ -12651,9 +12678,15 @@ func (h *Host) failPendingProposals(ns *nodeState, err error, onlyHandedOff bool
 }
 
 // failPendingReads completes every pending read of ns with err, as given: a
-// read appends nothing that could commit, so it is never maybe-applied.
+// read appends nothing that could commit, so it is never maybe-applied. On a
+// replica whose witness role disagrees with the membership every read ends
+// with ErrInvalidOperation instead, as in completeAppliedReads and
+// sweepPendingReads, so the result does not depend on which of them runs first.
 func (h *Host) failPendingReads(ns *nodeState, err error) {
 	ns.pendingReadsMu.Lock()
+	if h.roleMismatch(ns) {
+		err = ErrInvalidOperation
+	}
 	for k, pr := range ns.pendingReads {
 		pr.rs.complete(RequestResult{Err: err})
 		delete(ns.pendingReads, k)
@@ -12998,7 +13031,9 @@ func (h *Host) pendingSweepLoopOnce(interval time.Duration) (panicked bool) {
 // sweepExpiredPending iterates all loaded node states and completes
 // pending proposals, reads, and snapshots whose RS deadline has passed.
 // Each expired entry is completed with ErrTimeout and removed from its
-// pending map. The method is safe to call concurrently with proposal
+// pending map. On a replica whose witness role disagrees with the membership
+// every pending read ends with ErrInvalidOperation instead, expired or not
+// (see sweepPendingReads). The method is safe to call concurrently with proposal
 // registration and completion; it acquires the per-map mutex for each
 // scan. RequestState.complete uses CAS, so racing with other completion
 // paths is a harmless no-op.
@@ -13058,7 +13093,8 @@ func (h *Host) sweepPendingProposals(ns *nodeState, now time.Time) {
 	})
 }
 
-// sweepPendingReads expires read requests whose deadline has passed.
+// sweepPendingReads expires read requests whose deadline has passed, and all
+// of them on a replica the membership gives another witness role.
 //
 // When an expired entry is a batch key with coalesced aliases, its
 // UNCONFIRMED aliases are expired with it: an unconfirmed alias is
@@ -13069,9 +13105,21 @@ func (h *Host) sweepPendingProposals(ns *nodeState, now time.Time) {
 // left in place — confirmation (which happens for the batch key and all
 // aliases atomically under pendingReadsMu) makes each alias
 // independently completable by the OnApplied read scan.
+//
+// On a replica whose witness role disagrees with the membership every read
+// ends with ErrInvalidOperation, whatever its deadline: such a replica serves
+// none of them, and no further apply or confirmation may arrive to say so.
 func (h *Host) sweepPendingReads(ns *nodeState, now time.Time) {
 	ns.pendingReadsMu.Lock()
+	mismatch := h.roleMismatch(ns)
 	for key, pr := range ns.pendingReads {
+		if mismatch {
+			pr.rs.complete(RequestResult{Err: ErrInvalidOperation})
+			delete(ns.pendingReads, key)
+			pr.rs.releaseRef()
+			h.completePendingOp()
+			continue
+		}
 		deadline := pr.rs.Deadline()
 		if deadline.IsZero() || now.Before(deadline) {
 			continue

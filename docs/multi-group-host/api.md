@@ -3147,7 +3147,11 @@ event for that moment, so a consumer waits on it instead of retrying:
   also ends with `OnShardFailed` and when the replica is unloaded.
 - A refused delivery (the listener queue is full) is retried on the next tick
   behind its own `OnLeaderUpdated`, never dropped.
-- Witnesses store no log, cannot serve reads, and never receive it.
+- Witnesses store no log, cannot serve reads, and never receive it. Neither
+  does a replica while its configured witness role disagrees with the
+  membership. A disagreement that starts after the announcement also ends
+  readiness, and no event reports it: `ReadIndex` and `ShardReadReady` then
+  return `ErrInvalidOperation`.
 
 `Host.ShardReadReady` answers the same question synchronously.
 
