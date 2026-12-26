@@ -940,9 +940,9 @@ func TestUnmarshalShareSet_RoundTrip(t *testing.T) {
 // it to take.
 func TestUnmarshalShareSet_BoundsTheSetBeforeAllocating(t *testing.T) {
 	small := base64.StdEncoding.EncodeToString([]byte{shareFormatVersion, 0x01, 0xab})
-	// Individually legal at exactly the per-share maximum: it takes only 13 of
-	// these to pass the 1 MiB set budget, which is the point — 255 of them
-	// would lock ~22 MiB.
+	// Individually legal at exactly the per-share maximum: with 4 KiB pages it
+	// takes only 24 of these to pass the set budget of 512 pages (2 MiB), which
+	// is the point — 255 of them would lock ~22 MiB.
 	large := strings.Repeat("A", maxProtectedValueBytes)
 
 	tests := []struct {

@@ -27,6 +27,25 @@ import (
 	"github.com/jeremyhahn/go-enclave"
 )
 
+// contractKDFParams are cheap parameters for PBKDF2-SHA256, which is approved
+// in FIPS mode and present in every build.
+func contractKDFParams() KDFParams {
+	return KDFParams{Iterations: 1000, KeyLen: 32, SaltLen: 32}
+}
+
+// contractStrategy returns a strategy with a cheap KDF that works with FIPS
+// mode on, in a build with and without -tags fips. It is closed when the test
+// ends.
+func contractStrategy(t *testing.T) *SoftwareStrategy {
+	t.Helper()
+	s, err := NewSoftwareStrategyFIPS(context.Background(), []byte("test-passphrase"), contractKDFParams().Iterations)
+	if err != nil {
+		t.Fatalf("NewSoftwareStrategyFIPS: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	return s
+}
+
 // TestNoneStrategyContext pins that no-encryption mode refuses a context it
 // cannot authenticate, and that a nil context asks for nothing and round-trips.
 func TestNoneStrategyContext(t *testing.T) {
@@ -61,7 +80,7 @@ func TestNoneStrategyContext(t *testing.T) {
 // four root-key methods.
 func TestDeferredDestroyedCredentialRefused(t *testing.T) {
 	ctx := context.Background()
-	s, err := NewDeferredSoftwareStrategyWithParams(testKDFVersion, testKDFParams())
+	s, err := NewDeferredSoftwareStrategyWithParams(KDFPbkdf2SHA256, contractKDFParams())
 	if err != nil {
 		t.Fatalf("NewDeferredSoftwareStrategyWithParams: %v", err)
 	}
@@ -118,15 +137,8 @@ func TestDeferredDestroyedCredentialRefused(t *testing.T) {
 // TestSealRootKeyProtectedRandFailureAndCancelledCtx pins that a protected seal
 // without a salt, or with an ended context, returns its error and no blob.
 func TestSealRootKeyProtectedRandFailureAndCancelledCtx(t *testing.T) {
-	newStrategy := func(t *testing.T) *SoftwareStrategy {
-		t.Helper()
-		s := testStrategy(t)
-		t.Cleanup(func() { _ = s.Close() })
-		return s
-	}
-
 	t.Run("random reader fails", func(t *testing.T) {
-		s := newStrategy(t)
+		s := contractStrategy(t)
 		s.randReader = &errReader{err: io.ErrUnexpectedEOF}
 		rootKey, _ := protectedRootKey(t)
 		sealed, err := s.SealRootKeyProtected(context.Background(), rootKey, Credentials{})
@@ -140,7 +152,7 @@ func TestSealRootKeyProtectedRandFailureAndCancelledCtx(t *testing.T) {
 	})
 
 	t.Run("context cancelled", func(t *testing.T) {
-		s := newStrategy(t)
+		s := contractStrategy(t)
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 		rootKey, _ := protectedRootKey(t)

@@ -755,9 +755,10 @@ func (w *stepWorker) deferSnapshot(node *Node, shardID uint64, msg proto.Message
 
 // filterSnapshots moves every InstallSnapshot message in msgs into the
 // shard's deferred-snapshot buffer and returns the remaining messages.
-// The input slice is filtered in place into a fresh header, so the caller
-// must use the returned slice. When msgs holds no snapshot it is returned
-// unchanged and nothing is allocated.
+// When msgs holds a snapshot, the remaining messages are copied to a new
+// slice, which the first append allocates; msgs itself is not changed, so the
+// caller must use the returned slice. When msgs holds no snapshot it is
+// returned as it is and nothing is allocated.
 func (w *stepWorker) filterSnapshots(shardID uint64, node *Node, msgs []proto.Message) []proto.Message {
 	hasSnapshot := false
 	for i := range msgs {
