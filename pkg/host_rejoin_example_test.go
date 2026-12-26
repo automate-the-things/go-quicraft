@@ -23,17 +23,15 @@ import (
 func rejoinReplica(ctx context.Context, leader, joiner *Host, shardID uint64, joinerAddr string,
 	members map[uint64]string, create sm.CreateFunc, cfg config.Config) error {
 	members[9] = joiner.NodeIdentity() // members: replica ID -> identity of every member
-	addErr := leader.SyncRequestAddNodeWithIdentity(ctx, shardID, 9, joinerAddr, members[9], 0)
-	if addErr != nil && !MaybeApplied(addErr) {
-		return addErr // refused: this call changed nothing
-	}
-	// The add committed, or it may have: start the joiner in both cases.
 	cfg.ReplicaID = 9
 	cfg.MemberIdentities = maps.Clone(members)
+	// Start the joiner first: the add waits until it has caught up.
 	if err := joiner.StartShard(nil, true, create, cfg); err != nil {
-		return errors.Join(err, addErr)
+		return err
 	}
-	return addErr // not nil: reconcile the membership before any other add
+	// Not nil: leave the joiner running, read the membership, and make this
+	// call again unless replica 9 is a voter.
+	return leader.SyncRequestAddNodeWithIdentity(ctx, shardID, 9, joinerAddr, members[9], 0)
 }
 
 // TestRejoinExample_AddsTheJoinerUnderItsNewReplicaID runs the documented
@@ -59,9 +57,10 @@ func TestRejoinExample_AddsTheJoinerUnderItsNewReplicaID(t *testing.T) {
 }
 
 // TestRejoinExample_StartsTheJoinerWhenTheAddMayHaveCommitted runs the example
-// with an add whose deadline passes before raft takes it, and which commits
-// after that: the example starts the joiner, returns the add's error, and the
-// two members then commit a proposal together.
+// with an add whose deadline passes before raft takes its first change, which
+// commits after that: the example returns the add's error with the joiner
+// running as an observer. The same call then makes it a voter, and the two
+// members commit a proposal together.
 func TestRejoinExample_StartsTheJoinerWhenTheAddMayHaveCommitted(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -96,7 +95,11 @@ func TestRejoinExample_StartsTheJoinerWhenTheAddMayHaveCommitted(t *testing.T) {
 	if got := c.replicaOf(1); got != 9 {
 		t.Fatalf("the joiner runs replica %d, want 9", got)
 	}
-	// With replica 9 a member the quorum is both hosts.
+	awaitLocalMembership(ctx, t, leader, removeDataShard, isObserver(9))
+	if err := leader.SyncRequestAddNodeWithIdentity(ctx, removeDataShard, 9, c.addrs[1], members[9], 0); err != nil {
+		t.Fatalf("the add made again: %v", err)
+	}
+	// With replica 9 a voter the quorum is both hosts.
 	c.waitRejoinedListed(ctx)
 	c.waitServing(ctx, []int{0, 1})
 }

@@ -71,9 +71,7 @@ func TestRequestConfigChange_RollbackRestoresPriorAddress(t *testing.T) {
 	// and the rollback under test never runs.
 	seedCtx, seedCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer seedCancel()
-	if err := h.SyncRequestAddNode(seedCtx, shardID, 2, "127.0.0.1:7001", 0); err != nil {
-		t.Fatalf("seeding a second voter: %v", err)
-	}
+	addAbsentVoter(seedCtx, t, h, shardID, 2, "127.0.0.1:7001")
 
 	// The observer is already replicating under its own address.
 	h.registry.Register(shardID, observerID, observerAddr)
@@ -148,9 +146,7 @@ func TestRequestConfigChange_RollbackRemovesFirstTimeAdd(t *testing.T) {
 	// sibling promotion-rollback test above.
 	seedCtx, seedCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer seedCancel()
-	if err := h.SyncRequestAddNode(seedCtx, shardID, 2, "127.0.0.1:7001", 0); err != nil {
-		t.Fatalf("seeding a second voter: %v", err)
-	}
+	addAbsentVoter(seedCtx, t, h, shardID, 2, "127.0.0.1:7001")
 
 	if _, resolveErr := h.registry.Resolve(shardID, newReplicaID); resolveErr == nil {
 		t.Fatal("precondition: the new replica must have no registry entry")

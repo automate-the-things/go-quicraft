@@ -141,30 +141,23 @@ func importTermRestore(ctx context.Context, t *testing.T, c *removeDataCluster, 
 	c.leaderCtx(ctx, []int{0})
 }
 
-// importTermAdd adds host i, which holds no data for the shard, back as
-// replica i+1 through the leader among live, and starts it as a joining
-// replica. It catches up from the restored replica.
+// importTermAdd starts host i, which holds no data for the shard, as a joining
+// replica and adds it back as replica i+1 through the leader among live, which
+// catches it up. It returns once every replica in live, and the new one, lists
+// it.
 func importTermAdd(ctx context.Context, t *testing.T, c *removeDataCluster, live []int, i int) {
-	t.Helper()
-	id := uint64(i + 1)
-	c.changeMembership(ctx, live, fmt.Sprintf("SyncRequestAddNodeWithIdentity(%d)", id),
-		func(actx context.Context, lead int) error {
-			return c.hosts[lead].SyncRequestAddNodeWithIdentity(actx, removeDataShard, id,
-				c.addrs[i], c.hosts[i].NodeIdentity(), 0)
-		},
-		func(m *Membership) bool { _, ok := m.Nodes[id]; return ok }, nil)
-	importTermJoin(ctx, t, c, live, i)
-}
-
-// importTermJoin starts host i's replica as a joiner and waits until every
-// replica in live, and the joiner, lists it.
-func importTermJoin(ctx context.Context, t *testing.T, c *removeDataCluster, live []int, i int) {
 	t.Helper()
 	id := uint64(i + 1)
 	if err := c.hosts[i].StartShard(nil, true, kv.NewMemoryCreateFunc(),
 		importTermShardConfig(c, id, i)); err != nil {
 		t.Fatalf("StartShard(join, %d): %v", id, err)
 	}
+	c.changeMembership(ctx, live, fmt.Sprintf("SyncRequestAddNodeWithIdentity(%d)", id),
+		func(actx context.Context, lead int) error {
+			return c.hosts[lead].SyncRequestAddNodeWithIdentity(actx, removeDataShard, id,
+				c.addrs[i], c.hosts[i].NodeIdentity(), 0)
+		},
+		func(m *Membership) bool { _, ok := m.Nodes[id]; return ok }, nil)
 	// One at a time: the next step waits until every replica, the new one
 	// included, has applied the membership that names it.
 	var last error
@@ -409,25 +402,25 @@ func TestImportSnapshot_InstallSnapshotFollowerKeepsAnsweredWrites(t *testing.T)
 			"InstallSnapshot", snap.Index, err)
 	}
 
-	// Host 2 joins as a voter holding only a snapshot taken before the
-	// acknowledged writes: the leader snapshots after the membership change
-	// names host 2 and before host 2 starts, so InstallSnapshot is all host 2
-	// receives and no entry lies past it.
-	c.changeMembership(ctx, []int{0, 1}, "SyncRequestAddNodeWithIdentity(3)",
-		func(actx context.Context, lead int) error {
-			return c.hosts[lead].SyncRequestAddNodeWithIdentity(actx, removeDataShard, 3,
-				c.addrs[2], c.hosts[2].NodeIdentity(), 0)
-		},
-		func(m *Membership) bool { _, ok := m.Nodes[3]; return ok }, nil)
-	snapIndex, err := c.hosts[0].SyncRequestSnapshot(ctx, removeDataShard, SnapshotOption{})
+	// Host 2 is a voter holding only a snapshot taken before the acknowledged
+	// writes: it is stopped after its add, and the leader snapshots and
+	// compacts its log past what host 2 holds before host 2 starts again, so
+	// InstallSnapshot is all host 2 receives and no entry lies past it.
+	importTermAdd(ctx, t, c, []int{0, 1}, 2)
+	importTermStop(t, c, 2)
+	importTermWrite(ctx, t, c, []int{0, 1}, 1)
+	snapIndex, err := c.hosts[c.leaderCtx(ctx, []int{0, 1})].SyncRequestSnapshot(ctx, removeDataShard,
+		SnapshotOption{OverrideCompactionOverhead: true})
 	if err != nil {
-		t.Fatalf("SyncRequestSnapshot (host 0): %v", err)
+		t.Fatalf("SyncRequestSnapshot (leader): %v", err)
 	}
-	importTermJoin(ctx, t, c, []int{0, 1}, 2)
+	if err := c.hosts[2].StartShard(c.members(), false, kv.NewMemoryCreateFunc(),
+		importTermShardConfig(c, 3, 2)); err != nil {
+		t.Fatalf("StartShard(restart behind the snapshot, 3): %v", err)
+	}
 	snap, err := c.hosts[2].logdb.GetSnapshot(removeDataShard, 3)
-	if err != nil || snap.Index < snapIndex {
-		t.Fatalf("host 2 holds snapshot index %d (err %v), want at least %d: it was not "+
-			"caught up by InstallSnapshot", snap.Index, err, snapIndex)
+	for ; err != nil || snap.Index < snapIndex; snap, err = c.hosts[2].logdb.GetSnapshot(removeDataShard, 3) {
+		c.pollTick(ctx, fmt.Sprintf("host 2 to install the snapshot at %d, it holds %d", snapIndex, snap.Index), err)
 	}
 	// Host 2 stops before the writes, so it holds only the snapshot when the
 	// election below needs its vote.

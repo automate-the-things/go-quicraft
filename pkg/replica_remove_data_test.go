@@ -588,7 +588,16 @@ func TestSyncRemoveData_RefusesRunningRemovesStoppedReplica(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = fh.Close() })
 	c.hosts[f] = fh
+	// It starts before the add, which waits until it has caught up.
 	newID := uint64(4)
+	rejoin := testShardConfig(removeDataShard, newID)
+	rejoin.MemberIdentities = map[uint64]string{newID: fh.NodeIdentity()}
+	for _, i := range live {
+		rejoin.MemberIdentities[uint64(i+1)] = c.hosts[i].NodeIdentity()
+	}
+	if err := fh.StartShard(nil, true, hashingCreateFunc, rejoin); err != nil {
+		t.Fatalf("StartShard(join, %d): %v", newID, err)
+	}
 	// The removal can move leadership while the add is in flight; a
 	// not-leader refusal may still commit, and a new leader holds the
 	// removal as a pending change until it applies it (ErrRejected), so
@@ -599,14 +608,6 @@ func TestSyncRemoveData_RefusesRunningRemovesStoppedReplica(t *testing.T) {
 		},
 		func(m *Membership) bool { _, ok := m.Nodes[newID]; return ok },
 		func() { c.waitRemovedEverywhere(ctx, live, fid) })
-	rejoin := testShardConfig(removeDataShard, newID)
-	rejoin.MemberIdentities = map[uint64]string{newID: fh.NodeIdentity()}
-	for _, i := range live {
-		rejoin.MemberIdentities[uint64(i+1)] = c.hosts[i].NodeIdentity()
-	}
-	if err := fh.StartShard(nil, true, hashingCreateFunc, rejoin); err != nil {
-		t.Fatalf("StartShard(join, %d): %v", newID, err)
-	}
 	c.proposeCtx(ctx, live, "rejoined", 5)
 	c.waitMatchCtx(ctx, f, live, true)
 }
