@@ -207,8 +207,8 @@ err = host.SyncRequestAddNodeWithIdentity(ctx, 100, 2,
 identities, witness policy and session limits are committed as the shard's first
 log entry, which the founder writes. The other nodes learn them from the log.
 Planned (#1463): a first
-start whose founding map names more than one voter is refused with a typed error,
-and the call that adds a voter does the observer step, the wait and the promotion
+start whose founding map names more than one voter is refused with
+`*MultipleFoundersError`, and the call that adds a voter does the observer step, the wait and the promotion
 itself.
 
 `DeploymentID` keeps clusters from talking to each other by accident. It is not a
@@ -319,7 +319,8 @@ address (`ErrDuplicateMemberAddress`).
 **On the same host,** the plain removal of step 2 bans the host's key in this
 shard, so the host needs a new key, and with it a new replica in every shard it
 runs. Planned (#1463): a
-replace call that keeps the key and the address. While the shard has its
+replace call, `SyncRequestReplaceNode`, that keeps the key and the address.
+While the shard has its
 majority:
 
 1. On the host, call `RemoveData` for the lost replica ID and delete an on-disk
@@ -338,9 +339,10 @@ When the shard has lost its majority, follow the
 instead. A shard of two voters needs both, so the loss of either one is such a
 case. When no voter is healthy, what a lost replica still holds is the source:
 see [Recover a damaged segment](../log-storage/user.md#recover-a-damaged-segment).
-Planned (#1463): a call for the operator makes the export from the store of a
+Planned (#1463): a call for the operator, `ExportLostReplica`, makes the export
+from the store of a
 lost replica without starting it, up to the last entry the store proves, and
-records who admitted the loss.
+records who admitted the loss in `data-loss-admission.json` beside the export.
 
 ## Read and write
 

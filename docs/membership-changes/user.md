@@ -167,7 +167,8 @@ holding the log.
 **On the same host.** A host has one key for all its shards, and removing a
 replica bans that key in the shard, so the steps above need another host or a new
 key. Planned (#1463): a
-replace call for a replica that lost its storage on a host that stays. It takes
+replace call, `RequestReplaceNode` or its waiting form `SyncRequestReplaceNode`,
+for a replica that lost its storage on a host that stays. It takes
 the lost replica ID and a new one, adds the new ID as an observer under the same
 key and address, catches it up, promotes it and removes the lost ID without
 banning the key. If it gives up, or is interrupted, make the same call again.
