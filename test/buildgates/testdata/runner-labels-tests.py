@@ -434,9 +434,12 @@ PRE66 = PRE65.replace(MAIN_FMT, "'ubuntu-latest' || ").replace(
 PRE66_LINE = f"    runs-on: {PRE66}   # v1.66\n"
 # v1.76: the template's preflight runs on ubuntu-latest; PRE66 stays as a
 # synthetic case for parts F, K and L.
-PRE76_LINE = "    runs-on: ubuntu-latest   # v1.76\n"
+# v1.89.0 (2026-12-26): a merge queue runner in a merge_group run whose queue
+# label is `merge-queue`; else as v1.76.
+PRE76_LINE = """    runs-on: ${{ github.event_name == 'merge_group' && vars.CI_QUEUE_RUNNER_LABEL == 'merge-queue' && fromJSON('["self-hosted","linux","x64","bigdisk","merge-queue"]') || 'ubuntu-latest' }}   # v1.89.0
+"""
 if PRE_TEXT.count(PRE76_LINE) != 1:
-    fatal("ci.yml's preflight runs-on is not the v1.76 form (ubuntu-latest), exactly once")
+    fatal("ci.yml's preflight runs-on is not the v1.89.0 form (ubuntu-latest, a merge queue unit in merge_group), exactly once")
 if "vars.CI_MAIN_RUNNER_LABEL)" in PRE66 or "format(" in PRE66:
     fatal("the v1.66 form still reads CI_MAIN_RUNNER_LABEL's value")
 case("F1 ci.yml: preflight's runs-on passes, unset and set to the fallback",
@@ -787,7 +790,8 @@ L_EVENTS = (("push to main", "push", "refs/heads/main", None),
 # v1.76: the template's preflight is
 # ubuntu-latest in every state for every event; the v1.66 balanced table
 # (bigdisk for bal-unset/bal-main pushes, same-repository PRs and merge_group)
-# is withdrawn.
+# is withdrawn. v1.89.0: read with the queue label unset; L8 covers a set one.
+PRE_RO = PRE_RO.replace("vars.CI_QUEUE_RUNNER_LABEL", "''") if PRE_RO else None
 L_WANT = {}
 L_BAD = []
 for sel in NS["PRE_SELS"]:
@@ -801,6 +805,39 @@ print(f"{'PASS' if L_OK else 'FAIL'}: N6 this repository's preflight (v1.76): ub
 if not L_OK:
     FAILS += 1
     print("  " + "; ".join(L_BAD or ["preflight's runs-on not read"]))
+
+
+# L8 (v1.89.0): with CI_QUEUE_RUNNER_LABEL `merge-queue`, preflight, gitleaks
+# and queue-sweep take a merge queue unit in a merge_group run, and in no other
+# event; unset, or any other value, they are ubuntu-latest on every event.
+QUEUE_UNIT = ["self-hosted", "linux", "x64", "bigdisk", "merge-queue"]
+L8_BAD, L8_JOBS = [], 0
+_lines = PRE_TEXT.splitlines()
+for i, s in enumerate(_lines):
+    if not re.match(r"jobs\s*:\s*(#.*)?$", s):
+        continue
+    for j, name, _ in NS["keys_under"](_lines, i):
+        if name not in ("preflight", "gitleaks", "queue-sweep"):
+            continue
+        for k, key, inline in NS["keys_under"](_lines, j):
+            if key != "runs-on":
+                continue
+            L8_JOBS += 1
+            ro = NS["body"](_lines, k, inline)
+            if ro.count("vars.CI_QUEUE_RUNNER_LABEL") != 1:
+                L8_BAD.append(f"{name}: reads the queue label {ro.count('vars.CI_QUEUE_RUNNER_LABEL')} times")
+            for value in ("", "merge-queue", "other-label"):
+                for label, ev, ref, head in L_EVENTS:
+                    got = NS["runs_on_labels"](ro.replace("vars.CI_QUEUE_RUNNER_LABEL", f"'{value}'"), ev, ref, head,
+                                               "unset" if name == "preflight" else "default")
+                    want = QUEUE_UNIT if value == "merge-queue" and ev == "merge_group" else HOSTED
+                    if got != want:
+                        L8_BAD.append(f"{name}, {value!r}, {label}: {got}, wanted {want}")
+L8_OK = L8_JOBS == 3 and not L8_BAD
+print(f"{'PASS' if L8_OK else 'FAIL'}: L8 preflight, gitleaks and queue-sweep: a merge queue unit only in a merge_group run with the queue label (v1.89.0)")
+if not L8_OK:
+    FAILS += 1
+    print(f"  {L8_JOBS} job(s) read; " + "; ".join(L8_BAD))
 
 
 # L7 (v1.66, the v1.65 defect): CI_MAIN_RUNNER_LABEL is never spliced into
