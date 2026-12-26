@@ -257,12 +257,26 @@ and a new key.
 ### Replace a replica whose storage is lost
 
 When a replica's storage is lost or damaged, or must be emptied, do not start
-the replica again under its old replica ID. Remove it from the shard as above,
-then add it back as a new replica, with a new replica ID and a new key, on empty
-storage ([Join a new replica](#join-a-new-replica)); it catches up from the
-leader. When the shard has lost its majority, follow the
+the replica again under its old replica ID. Bring it back as a new replica, with
+a new replica ID and a new key, on empty storage:
+
+1. Add the new replica as an observer
+   ([Join a new replica](#join-a-new-replica)), wait until it has caught up from
+   the leader, and promote it
+   ([learner first, then promote](../membership-changes/user.md#replace-a-replica-learner-first-then-promote)).
+2. Remove the lost replica
+   ([Remove a replica for good](#remove-a-replica-for-good)).
+
+Add before you remove, where the shard has its majority. After the promotion the
+shard counts the lost replica and the new one: a shard of three then has four
+voters and needs three of them, so remove the lost one at once. Remove first only
+when the new replica takes the lost one's address: two members cannot hold one
+address (`ErrDuplicateMemberAddress`).
+
+When the shard has lost its majority, follow the
 [quorum-loss runbook](engineering.md#runbook-recovering-a-shard-that-has-lost-quorum)
-instead.
+instead. A shard of two voters needs both, so the loss of either one is such a
+case.
 
 ## Read and write
 
