@@ -134,6 +134,7 @@ func TestRunnerTemplateScripts(t *testing.T) {
 		{"testdata/ci-v186-tests.py", ci},
 		{"testdata/ci-download-timeout-tests.py"},
 		{"testdata/ci-docs-push-tests.py"},
+		{"testdata/spec-roadmap-check-tests.py"},
 	}
 	const script = "the template test scripts"
 	py, err := exec.LookPath("python3")

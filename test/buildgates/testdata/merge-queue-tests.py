@@ -119,12 +119,10 @@ def main():
     # v1.76: preflight runs on
     # ubuntu-latest on every event; the v1.65/v1.66 balanced placement is
     # withdrawn, so no form of it and no CI_PREFLIGHT_RUNS_ON read is left.
-    # v1.89.0 (2026-12-26): a merge_group run with
-    # CI_QUEUE_RUNNER_LABEL `merge-queue` takes a merge queue unit instead.
+    # v1.89.1 (2026-12-26): so again in a merge_group run, after v1.89.0.
     ro = pre and re.findall(r"\n    runs-on: (.*)\n", pre.group(1))
-    want = """${{ github.event_name == 'merge_group' && vars.CI_QUEUE_RUNNER_LABEL == 'merge-queue' && fromJSON('["self-hosted","linux","x64","bigdisk","merge-queue"]') || 'ubuntu-latest' }}   # v1.89.0"""
-    check(ro == [want],
-          f"M7 preflight runs on ubuntu-latest, and on a merge queue unit only in a merge_group run with the queue label: {ro}")
+    check(ro == ["ubuntu-latest   # v1.76"],
+          f"M7 preflight runs on ubuntu-latest on every event, merge_group included: {ro}")
     code = "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("#"))
     check("vars.CI_PREFLIGHT_RUNS_ON" not in code,
           "M8 CI_PREFLIGHT_RUNS_ON is read nowhere (CI_RUNNER_POOL stays in the selection step for the later jobs)")

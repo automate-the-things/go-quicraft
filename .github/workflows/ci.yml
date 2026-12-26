@@ -1,4 +1,12 @@
-# ci-template: v1.89.0 — canonical CI for all first-party Go repos.
+# ci-template: v1.89.1 — canonical CI for all first-party Go repos.
+# v1.89.1 (2026-12-26): Preflight, Gitleaks and Queue sweep run on
+# ubuntu-latest in a merge_group run again, as before v1.89.0. They name their
+# runner themselves, so on a queue runner they had no overflow: with every
+# queue runner busy, the whole group waits for Preflight.
+# testdata/runner-labels-tests.py L8, testdata/merge-queue-tests.py M7.
+# LOCAL: Lint also runs the SPEC and ROADMAP agreement check of v1.56
+# (scripts/spec-roadmap-check.py), on every event.
+# testdata/spec-roadmap-check-tests.py.
 # v1.89.0 (2026-12-26): a merge_group run took the hosted pool first while the
 # merge queue runners stood ready, and its jobs waited for a hosted runner.
 # With CI_QUEUE_RUNNER_LABEL set and valid under `balanced`, the runner
@@ -7,13 +15,10 @@
 # queue label has waited past CI_OVERFLOW_WAIT_SECONDS and longer than its
 # oldest queued hosted job. The jobs of pull requests and pushes no longer
 # count against a merge_group run. Label unset, or another event: unchanged.
-# Preflight, Gitleaks and Queue sweep, which name their runner themselves,
-# take a queue runner in a merge_group run when the label is `merge-queue`;
-# they have no hosted overflow. testdata/runner-select-tests.py part M,
-# testdata/runner-labels-tests.py L8.
+# testdata/runner-select-tests.py part M.
 # LOCAL: Signatures follows the selection in a merge_group run. In that run
-# only Template harness, OpenRaft benchmark TLS and Toolchain (which runs only
-# when the hosted pool is picked) stay hosted; each says why above its runs-on.
+# Preflight, Gitleaks, Queue sweep, Template harness, OpenRaft benchmark TLS
+# and Toolchain (which runs only when the hosted pool is picked) are hosted.
 # v1.88.0 (2026-12-26): GitHub hands a runner any queued job whose labels it
 # covers, so a merge queue runner took older pull request and push jobs, and
 # merge_group jobs waited. With the repository variable CI_PR_RUNNER_LABEL
@@ -1070,9 +1075,7 @@ jobs:
     # v1.76: ubuntu-latest on every
     # event. The v1.65/v1.66 CI_RUNNER_POOL=balanced placement and the
     # CI_PREFLIGHT_RUNS_ON fallback described above are withdrawn here.
-    # v1.89.0: a merge_group run with CI_QUEUE_RUNNER_LABEL `merge-queue` starts
-    # on a merge queue unit; every job of the group waits for this one.
-    runs-on: ${{ github.event_name == 'merge_group' && vars.CI_QUEUE_RUNNER_LABEL == 'merge-queue' && fromJSON('["self-hosted","linux","x64","bigdisk","merge-queue"]') || 'ubuntu-latest' }}   # v1.89.0
+    runs-on: ubuntu-latest   # v1.76
     # v1.26: a draft PR runs no CI; every job that needs this one skips with it.
     # v1.67: no job-level `if:`. A draft's run reaches the hold step, which
     # holds it (verdict `held`), so CI Gate reports it held, not failed.
@@ -3236,6 +3239,13 @@ jobs:
           mkdir -p "$l/gocache" "$l/gomod" "$l/host"
           echo "::notice::the runner's $d is read-only on this runner; the job runs with a job-local cache"
           { echo "GOCACHE=$l/gocache"; echo "GOMODCACHE=$l/gomod"; echo "CI_HOST_CACHE=$l/host"; } >> "$GITHUB_ENV"
+
+      # v1.56: the SPEC and ROADMAP agreement check, from the checkout, with no
+      # token and no network. Every feature in docs/SPEC.md's `## Features`
+      # table sits in the ROADMAP.md section its status names, and ROADMAP.md
+      # names no other. It runs on every event, a docs-only change included.
+      - name: SPEC and ROADMAP agree (roadmap.md §2a)
+        run: python3 -I scripts/spec-roadmap-check.py
 
       # v1.30 (fix 1): the registry cache first. A miss, or an unreachable
       # registry, falls through to the local build below.
@@ -7405,7 +7415,7 @@ jobs:
   gitleaks:
     name: Gitleaks [pull request diff]
     needs: [preflight]
-    runs-on: ${{ github.event_name == 'merge_group' && vars.CI_QUEUE_RUNNER_LABEL == 'merge-queue' && fromJSON('["self-hosted","linux","x64","bigdisk","merge-queue"]') || github.server_url == 'https://github.com' && 'ubuntu-latest' || 'batch' }}   # v1.89.0: a queue unit in merge_group; v1.80: else hosted
+    runs-on: ${{ github.server_url == 'https://github.com' && 'ubuntu-latest' || 'batch' }}   # v1.80: hosted, as template-harness
     if: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && !github.event.pull_request.draft && needs.preflight.outputs.verdict == 'run' && !contains(needs.preflight.outputs.mq_skip, ',gitleaks,') }}
     timeout-minutes: 10
     permissions:
@@ -7720,7 +7730,7 @@ jobs:
   # nothing out and runs no repository code. Not in CI Gate's needs.
   queue-sweep:
     name: Queue sweep [merge_group, v1.86.0]
-    runs-on: ${{ github.event_name == 'merge_group' && vars.CI_QUEUE_RUNNER_LABEL == 'merge-queue' && fromJSON('["self-hosted","linux","x64","bigdisk","merge-queue"]') || 'ubuntu-latest' }}   # v1.89.0: a queue unit; API calls only
+    runs-on: ubuntu-latest   # v1.86.0: hosted, API calls only
     if: ${{ github.event_name == 'merge_group' && github.server_url == 'https://github.com' }}
     timeout-minutes: 5
     permissions:
