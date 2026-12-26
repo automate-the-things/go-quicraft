@@ -1,0 +1,503 @@
+"""Tests for release-on-push.yml and release-publish.sh.
+
+Every tag has a release and the numbers are contiguous: the tag is pushed only
+after the gates passed and a complete draft exists. A local bare repository is
+the remote; a stub gh keeps the releases in a JSON file; a stub docker logs.
+
+  python3 -I test/buildgates/testdata/release-publish-tests.py
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
+SCRIPT = os.path.join(ROOT, "scripts", "release-publish.sh")
+WORKFLOW = os.path.join(ROOT, ".github", "workflows", "release-on-push.yml")
+
+GH = r'''#!/usr/bin/env python3
+import json, os, subprocess, sys
+d = os.environ["STUB_DIR"]; path = d + "/releases.json"
+r = json.load(open(path)) if os.path.exists(path) else {}
+a = sys.argv[1:]
+open(d + "/calls", "a").write("gh " + " ".join(a[:3]) + "\n")
+if os.environ.get("GH_FAIL") == a[1]:
+    sys.exit("HTTP 502")
+if a[0] == "run":
+    c = a[a.index("--commit") + 1]
+    assert a == ["run", "list", "--workflow", "CI", "--branch", "main", "--event", "push", "--commit", c,
+                 "--json", "conclusion", "--jq", '.[] | "run \\(.conclusion)"'], a
+    runs = json.load(open(d + "/runs.json")) if os.path.exists(d + "/runs.json") else {}
+    print("\n".join("run " + x for x in runs.get(c, []))); sys.exit()
+assert a[0] == "release", a
+cmd, tag = a[1], a[2]
+if cmd == "list":
+    assert a[2:] == ["--limit", "1000", "--json", "tagName,isDraft", "--jq", ".[] | select(.isDraft) | .tagName"], a
+    print("\n".join(t for t in r if r[t]["draft"])); sys.exit()
+if cmd == "view":
+    if tag not in r: sys.exit("release not found")
+    if "isDraft" in a: print(str(r[tag]["draft"]).lower())
+    elif "isDraft,name" in a: print(str(r[tag]["draft"]).lower(), r[tag]["name"])
+    else: print("\n".join("%s %d" % (n, s) for n, s in r[tag]["assets"]))
+elif cmd == "create":
+    if tag in r: sys.exit("a release with the same tag name already exists")
+    if [x for x in a if x.startswith("--target")]: sys.exit("HTTP 403: Resource not accessible by integration (--target)")
+    tagged = subprocess.run(["git", "ls-remote", "--tags", "origin", tag], capture_output=True, text=True).stdout
+    skip, files = False, []
+    for x in a[3:]:
+        if skip: skip = False; continue
+        if x in ("--title", "--notes-file"): skip = True; continue
+        if not x.startswith("--"): files.append([os.path.basename(x), os.path.getsize(x)])
+    if os.environ.get("GH_LOSE_ASSET"): files.pop()
+    r[tag] = {"draft": "--draft" in a, "pre": "--prerelease" in a,
+              "notes": open(a[a.index("--notes-file") + 1]).read(), "assets": files, "tagged_first": bool(tagged),
+              "name": a[a.index("--title") + 1]}
+elif cmd == "edit":
+    if a[3] == "--title": r[tag]["name"] = a[4]
+    else:
+        assert a[3:] == ["--draft=false"], a
+        r[tag]["draft"] = False
+elif cmd == "delete":
+    assert "--cleanup-tag" not in a
+    del r[tag]
+else: sys.exit("stub gh: unexpected " + " ".join(a))
+json.dump(r, open(path, "w"))
+'''
+DOCKER = '#!/bin/sh\necho "docker $*" >> "$STUB_DIR/calls"\n[ -z "$DOCKER_FAIL" ]\n'
+
+failures = []
+
+
+def check(cond, msg):
+    if not cond:
+        failures.append(msg)
+
+
+class Repo:
+    def __init__(self, root):
+        self.work, self.stub, self.assets = (os.path.join(root, x) for x in ("work", "stub", "assets"))
+        self.bare = os.path.join(root, "remote.git")
+        os.mkdir(self.stub), os.mkdir(self.assets)
+        for name, body in (("gh", GH), ("docker", DOCKER)):
+            with open(os.path.join(self.stub, name), "w") as f:
+                f.write(body)
+            os.chmod(os.path.join(self.stub, name), 0o700)
+        self.env = {"PATH": self.stub + ":" + os.environ["PATH"], "HOME": root, "STUB_DIR": self.stub,
+                    "GIT_CONFIG_NOSYSTEM": "1", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
+                    "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com",
+                    "RELEASE_MODULES": "sdk/go", "RELEASE_IMAGES": "ghcr.io/o/r/x"}
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", self.bare], check=True, env=self.env)
+        subprocess.run(["git", "init", "-q", "-b", "main", self.work], check=True, env=self.env)
+        self.git("remote", "add", "origin", self.bare)
+        with open(os.path.join(self.work, "VERSION"), "w") as f:
+            f.write("0.1.0-alpha\n")
+        self.git("add", "VERSION")
+        with open(os.path.join(self.assets, "tool.tar.gz"), "w") as f:
+            f.write("binary")
+        with open(os.path.join(self.assets, "SHA256SUMS"), "w") as f:
+            f.write(subprocess.run(["sha256sum", "tool.tar.gz"], cwd=self.assets, capture_output=True, text=True).stdout)
+
+    def git(self, *a):
+        return subprocess.run(["git", *a], cwd=self.work, env=self.env, check=True, capture_output=True, text=True).stdout.strip()
+
+    def commit(self, msg):
+        self.git("commit", "-q", "--allow-empty", "-m", msg)
+        self.git("push", "-q", "origin", "main")
+        return self.git("rev-parse", "HEAD")
+
+    def change(self, *paths):
+        for p in paths:
+            full = os.path.join(self.work, p)
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            with open(full, "a") as f:
+                f.write("x\n")
+            self.git("add", p)
+        self.git("commit", "-q", "-m", " ".join(paths))
+        self.git("push", "-q", "origin", "main")
+        return self.git("rev-parse", "HEAD")
+
+    def runs(self, **by_commit):
+        with open(os.path.join(self.stub, "runs.json"), "w") as f:
+            json.dump({k[1:]: v for k, v in by_commit.items()}, f)
+
+    def script(self, *a, **env):
+        out = subprocess.run(["bash", SCRIPT, *a], cwd=self.work, env={**self.env, **env}, capture_output=True, text=True)
+        return out.returncode, out.stdout + out.stderr
+
+    def plan(self, sha, **env):
+        self.git("checkout", "-q", sha)
+        path = os.path.join(self.stub, "output")
+        open(path, "w").close()
+        rc, out = self.script("plan", HEAD_SHA=sha, GITHUB_OUTPUT=path, **env)
+        self.git("checkout", "-q", "main")
+        return rc, out, dict(x.split("=", 1) for x in open(path).read().splitlines())
+
+    def finish(self, sha, **env):
+        path = os.path.join(self.stub, "output")
+        open(path, "w").close()
+        rc, out = self.script("finish", HEAD_SHA=sha, GITHUB_OUTPUT=path, **env)
+        return rc, out, open(path).read().strip()
+
+    def publish(self, tag, sha, **env):
+        self.git("checkout", "-q", sha)
+        rc, out = self.script("publish", self.assets, RELEASE_TAG=tag, RELEASE_SHA=sha, **env)
+        self.git("checkout", "-q", "main")
+        return rc, out
+
+    def tags(self):
+        out = self.git("ls-remote", "--tags", "origin")
+        return {x.split("refs/tags/")[1] for x in out.splitlines() if not x.endswith("^{}")}
+
+    def releases(self):
+        path = os.path.join(self.stub, "releases.json")
+        return json.load(open(path)) if os.path.exists(path) else {}
+
+    def calls(self):
+        path = os.path.join(self.stub, "calls")
+        return open(path).read().splitlines() if os.path.exists(path) else []
+
+
+def case(fn):
+    with tempfile.TemporaryDirectory() as root:
+        fn(Repo(root), fn.__name__)
+
+
+def green(r, n):
+    a = r.commit("first")
+    rc, out, o = r.plan(a)
+    check(rc == 0 and o == {"tag": "v0.1.0-alpha", "version": "0.1.0-alpha", "sha": a}, f"{n}: VERSION is the floor: {out} {o}")
+    check(r.tags() == set() and r.releases() == {}, f"{n}: plan writes nothing")
+    rc, out = r.publish("v0.1.0-alpha", a)
+    rel = r.releases().get("v0.1.0-alpha", {})
+    check(rc == 0 and rel.get("draft") is False and rel.get("pre"), f"{n}: published pre-release: {out}")
+    check(rel.get("name") == "v0.1.0-alpha", f"{n}: the final title {rel.get('name')}")
+    check(rel.get("tagged_first") is False, f"{n}: the draft exists before the tag")
+    check(r.tags() == {"v0.1.0-alpha", "sdk/go/v0.1.0-alpha"}, f"{n}: lockstep tags {r.tags()}")
+    check({r.git("-C", r.bare, "rev-parse", t + "^{commit}") for t in r.tags()} == {a}, f"{n}: every tag names the released commit")
+    check(f"docker buildx imagetools create --tag ghcr.io/o/r/x:v0.1.0-alpha ghcr.io/o/r/x:sha-{a}" in r.calls(), f"{n}: image tag")
+    b = r.commit("second")
+    rc, out, o = r.plan(b)
+    check(o.get("tag") == "v0.1.1-alpha", f"{n}: next PATCH {o}")
+    rc, out = r.publish("v0.1.1-alpha", b)
+    notes = r.releases().get("v0.1.1-alpha", {}).get("notes", "")
+    check(rc == 0 and "- second" in notes and "- first" not in notes, f"{n}: notes since the last tag: {notes!r} {out}")
+    rc, out, o = r.plan(b)
+    check(rc == 0 and o == {}, f"{n}: a rerun has nothing to release")
+    rc, out, o = r.plan(a)
+    check(rc == 0 and o == {}, f"{n}: an older green commit gets no number")
+
+
+def failed_gate_uses_no_number(r, n):
+    a = r.commit("gate fails here")
+    _, _, first = r.plan(a)
+    b = r.commit("fixed")
+    _, _, second = r.plan(b)
+    check(first["tag"] == second["tag"] == "v0.1.0-alpha" and r.tags() == set(), f"{n}: {first} {second}")
+
+
+def push_dies_then_resumes(r, n):
+    a = r.commit("first")
+    rc, _ = r.publish("v0.1.0-alpha", a, DOCKER_FAIL="1")
+    check(rc != 0 and r.releases()["v0.1.0-alpha"]["draft"], f"{n}: the image step fails after the tag")
+    b = r.commit("second")
+    rc, out, o = r.plan(b)
+    check(rc != 0 and o == {}, f"{n}: no new number while the draft waits: {out} {o}")
+    rc, out, o = r.finish(b, DOCKER_FAIL="1")
+    check(rc != 0 and o == "" and r.releases()["v0.1.0-alpha"]["draft"], f"{n}: finish fails with its image step: {out}")
+    before = r.releases()["v0.1.0-alpha"]
+    seen = len(r.calls())
+    rc, out, o = r.finish(b)
+    after = r.releases()["v0.1.0-alpha"]
+    check(rc == 0 and o == "finished=v0.1.0-alpha" and after == {**before, "draft": False}, f"{n}: the same draft is published: {out}")
+    check(not [c for c in r.calls()[seen:] if "create v" in c or "delete" in c], f"{n}: no second draft: {r.calls()[seen:]}")
+    check(f"docker buildx imagetools create --tag ghcr.io/o/r/x:v0.1.0-alpha ghcr.io/o/r/x:sha-{a}" in r.calls()[seen:], f"{n}: image of the old commit")
+    rc, out, o = r.finish(b)
+    check(rc == 0 and o == "", f"{n}: nothing left to finish: {out}")
+    _, _, o = r.plan(b)
+    check(o.get("tag") == "v0.1.1-alpha" and o.get("sha") == b, f"{n}: the same run then releases its own commit: {o}")
+
+
+def finish_lookup_fails_once(r, n):
+    # A failed lookup must not read as "no interrupted release".
+    a = r.commit("first")
+    r.publish("v0.1.0-alpha", a, DOCKER_FAIL="1")
+    rc, out, o = r.finish(a, GH_FAIL="view")
+    check(rc != 0 and "cannot tell" in out and o == "" and r.releases()["v0.1.0-alpha"]["draft"], f"{n}: {rc} {out}")
+    rc, out, o = r.finish(a)
+    check(rc == 0 and o == "finished=v0.1.0-alpha", f"{n}: the next run finishes it: {out}")
+
+
+def older_draft_is_named(r, n):
+    a = r.commit("first")
+    r.publish("v0.1.0-alpha", a, DOCKER_FAIL="1")
+    b = r.commit("second")
+    r.git("tag", "v0.2.0-rc.1", b)
+    r.git("push", "-q", "origin", "v0.2.0-rc.1")
+    c = r.commit("third")
+    rc, out, o = r.finish(c)
+    check(rc == 0 and o == "" and r.releases()["v0.1.0-alpha"]["draft"], f"{n}: finish looks at the highest tag only: {out}")
+    rc, out, o = r.plan(c)
+    check(rc == 0 and o.get("tag") == "v0.2.1-alpha", f"{n}: the warning holds no release: {out} {o}")
+    check(out.count("::warning::") == 1 and "::warning::release v0.1.0-alpha is still a draft" in out, f"{n}: the draft is named: {out}")
+    rc, out, o = r.plan(c, GH_FAIL="list")
+    check(rc == 0 and o.get("tag") == "v0.2.1-alpha" and "::warning::cannot list the draft releases" in out, f"{n}: a failed lookup is said: {out} {o}")
+    # The draft of the next number is replaced by the next publish: not an older one.
+    r.publish("v0.2.1-alpha", c, GH_LOSE_ASSET="1")
+    rc, out, o = r.plan(c)
+    check(r.releases()["v0.2.1-alpha"]["draft"] and "release v0.2.1-alpha is still" not in out, f"{n}: a newer draft is not named: {out}")
+    path = os.path.join(r.stub, "releases.json")
+    rel = r.releases()
+    rel["v0.1.0-alpha"]["draft"] = False
+    json.dump(rel, open(path, "w"))
+    rc, out, o = r.plan(c)
+    check(rc == 0 and "::warning::" not in out, f"{n}: no warning once it is published: {out}")
+
+
+def draft_of_the_same_number(r, n):
+    path = os.path.join(r.stub, "releases.json")
+    a = r.commit("first")
+    r.publish("v0.1.0-alpha", a, DOCKER_FAIL="1")
+    entry = r.releases()["v0.1.0-alpha"]
+    b = r.commit("second")
+    for older, newer in (("v0.2.0-alpha", "v0.2.0-rc.2"), ("v0.2.0-rc.2", "v0.2.0-rc.10"), ("v0.2.0-rc.10", "v0.2.0")):
+        r.git("tag", newer, b)
+        r.git("push", "-q", "origin", newer)
+        json.dump({older: dict(entry)}, open(path, "w"))
+        rc, out, o = r.plan(b)
+        check(rc == 0 and f"::warning::release {older} is still a draft and older than {newer}" in out, f"{n}: {older} is older than {newer}: {out}")
+        if newer != "v0.2.0":
+            json.dump({"v0.2.0": dict(entry)}, open(path, "w"))
+            rc, out, o = r.plan(b)
+            check(rc == 0 and "::warning::" not in out, f"{n}: v0.2.0 is newer than {newer}: {out}")
+
+
+def another_commit_checked_out(r, n):
+    a = r.commit("first")
+    r.commit("second")  # stays checked out
+    path = os.path.join(r.stub, "output")
+    open(path, "w").close()
+    for args, env in ((("plan",), {"HEAD_SHA": a, "GITHUB_OUTPUT": path}),
+                      (("publish", r.assets), {"RELEASE_TAG": "v0.1.0-alpha", "RELEASE_SHA": a})):
+        rc, out = r.script(*args, **env)
+        check(rc != 0 and f"the checkout is not {a}" in out, f"{n}: {args[0]}: {rc} {out}")
+        check(open(path).read() == "" and r.tags() == set() and r.releases() == {}, f"{n}: {args[0]} leaves nothing: {r.tags()} {r.releases()}")
+
+
+def version_without_patch(r, n):
+    with open(os.path.join(r.work, "VERSION"), "w") as f:
+        f.write("1.0\n")
+    r.git("add", "VERSION")
+    rc, out, o = r.plan(r.commit("first"))
+    check(rc != 0 and "VERSION does not name" in out and o == {}, f"{n}: {rc} {out} {o}")
+    check(r.tags() == set() and r.releases() == {}, f"{n}: leaves nothing: {r.tags()} {r.releases()}")
+
+
+def publish_rerun_keeps_the_draft(r, n):
+    a = r.commit("first")
+    r.publish("v0.1.0-alpha", a, DOCKER_FAIL="1")
+    seen = len(r.calls())
+    rc, out = r.publish("v0.1.0-alpha", a)
+    check(rc == 0 and r.releases()["v0.1.0-alpha"]["draft"] is False, f"{n}: {out}")
+    check(not [c for c in r.calls()[seen:] if "delete" in c], f"{n}: a tagged draft is never deleted")
+
+
+def draft_deleted_by_a_person(r, n):
+    a = r.commit("first")
+    r.publish("v0.1.0-alpha", a, DOCKER_FAIL="1")
+    os.unlink(os.path.join(r.stub, "releases.json"))
+    b = r.commit("second")
+    rc, out, o = r.finish(b)
+    check(rc == 0 and o == "", f"{n}: no draft to finish: {out}")
+    rc, out, o = r.plan(b)
+    check(rc == 0 and o.get("tag") == "v0.1.0-alpha" and o.get("sha") == a, f"{n}: made again first: {out} {o}")
+    rc, out = r.publish("v0.1.0-alpha", a)
+    check(rc == 0 and r.releases()["v0.1.0-alpha"]["draft"] is False, f"{n}: {out}")
+
+
+def draft_deleted_then_upload_dies(r, n):
+    # The tag stands, so only the title tells a half-uploaded draft from a checked one.
+    a = r.commit("first")
+    r.publish("v0.1.0-alpha", a, DOCKER_FAIL="1")
+    os.unlink(os.path.join(r.stub, "releases.json"))
+    rc, out = r.publish("v0.1.0-alpha", a, GH_LOSE_ASSET="1")
+    check(rc != 0 and "every asset" in out, f"{n}: the second upload fails: {out}")
+    b = r.commit("second")
+    rc, out, o = r.finish(b)
+    check(rc == 0 and o == "" and r.releases()["v0.1.0-alpha"]["draft"], f"{n}: finish publishes no incomplete draft: {out}")
+    rc, out, o = r.plan(b)
+    check(rc == 0 and o.get("tag") == "v0.1.0-alpha" and o.get("sha") == a, f"{n}: the old tag is made again: {out} {o}")
+    rc, out = r.publish("v0.1.0-alpha", a)
+    rel = r.releases()["v0.1.0-alpha"]
+    check(rc == 0 and rel["draft"] is False and len(rel["assets"]) == 2, f"{n}: a rerun of publish replaces it: {out}")
+
+
+def draft_incomplete_or_stale(r, n):
+    a = r.commit("first")
+    rc, out = r.publish("v0.1.0-alpha", a, GH_LOSE_ASSET="1")
+    check(rc != 0 and "every asset" in out and r.tags() == set(), f"{n}: an incomplete draft pushes no tag: {out}")
+    rc, out = r.publish("v0.1.0-alpha", a)
+    check(rc == 0 and len(r.releases()["v0.1.0-alpha"]["assets"]) == 2, f"{n}: the stale draft is replaced: {out}")
+
+
+def hand_tags(r, n):
+    a = r.commit("first")
+    r.git("tag", "v0.3.0-rc.1", a)
+    r.git("push", "-q", "origin", "v0.3.0-rc.1")
+    rc, out, o = r.finish(a)
+    check(rc == 0 and o == "", f"{n}: finish leaves a hand tag alone: {out}")
+    rc, out, o = r.plan(a)
+    check(rc == 0 and o == {}, f"{n}: a hand tag without a release is left alone: {out}")
+    b = r.commit("second")
+    _, _, o = r.plan(b)
+    check(o.get("tag") == "v0.3.1-alpha", f"{n}: the highest tag counts: {o}")
+    r.git("tag", "v0.3.1-alpha", b)
+    r.git("push", "-q", "origin", "v0.3.1-alpha")
+    rc, out = r.publish("v0.3.1-alpha", b)
+    check(rc != 0 and r.releases() == {}, f"{n}: a hand tag taken meanwhile is not adopted: {out}")
+
+
+def nested_tag_taken(r, n):
+    a = r.commit("first")
+    r.git("tag", "sdk/go/v0.1.0-alpha", a)
+    r.git("push", "-q", "origin", "sdk/go/v0.1.0-alpha")
+    rc, out, o = r.plan(a)
+    check(rc != 0 and o == {} and "already exists" in out, f"{n}: {out}")
+
+
+def refusals(r, n):
+    a = r.commit("first")
+    rc, out = r.publish("v0.1.0-alpha", a, GH_FAIL="view")
+    check(rc != 0 and "cannot tell" in out and r.tags() == set(), f"{n}: an unreadable release is not a missing one: {out}")
+    r.git("checkout", "-q", "-b", "side")
+    r.git("commit", "-q", "--allow-empty", "-m", "side")
+    side = r.git("rev-parse", "HEAD")
+    r.git("checkout", "-q", "main")
+    rc, out, o = r.plan(side)
+    check(rc != 0 and "not on main" in out and o == {}, f"{n}: a commit off main: {out}")
+    with open(os.path.join(r.assets, "tool.tar.gz"), "a") as f:
+        f.write("x")
+    rc, out = r.publish("v0.1.0-alpha", a)
+    check(rc != 0 and "SHA256SUMS" in out and r.releases() == {}, f"{n}: a wrong checksum: {out}")
+    os.unlink(os.path.join(r.assets, "SHA256SUMS"))
+    rc, out = r.publish("v0.1.0-alpha", a)
+    check(rc != 0 and "no SHA256SUMS" in out and r.releases() == {}, f"{n}: missing checksums: {out}")
+    r.git("config", "remote.origin.url", r.bare + ".gone")
+    rc, out, o = r.plan(a)
+    check(rc != 0 and o == {}, f"{n}: an unreadable remote allocates nothing: {out}")
+
+
+def unreadable_tags(r, n):
+    # Only ls-remote fails: it must not read as "the tag is free".
+    a = r.commit("first")
+    real = subprocess.run(["which", "git"], capture_output=True, text=True).stdout.strip()
+    with open(os.path.join(r.stub, "git"), "w") as f:
+        f.write(f'#!/bin/sh\n[ "$1" = ls-remote ] && [ -n "$LS_FAIL" ] && exit 128\nexec {real} "$@"\n')
+    os.chmod(os.path.join(r.stub, "git"), 0o700)
+    rc, out, o = r.plan(a, LS_FAIL="1")
+    check(rc != 0 and o == {}, f"{n}: plan: {out}")
+    rc, out = r.publish("v0.1.0-alpha", a, LS_FAIL="1")
+    check(rc != 0 and r.releases() == {} and r.tags() == set(), f"{n}: publish: {out}")
+
+
+def nested_tag_moved(r, n):
+    # A lockstep tag of an interrupted release that moved or is gone stops it.
+    a = r.commit("first")
+    r.publish("v0.1.0-alpha", a, DOCKER_FAIL="1")
+    b = r.commit("second")
+    for args in (("tag", "-f", "sdk/go/v0.1.0-alpha", b), ("tag", "-d", "sdk/go/v0.1.0-alpha")):
+        r.git("-C", r.bare, *args)
+        r.git("fetch", "-q", "--tags", "--force", "--prune-tags", "origin")  # the next run starts from a fresh checkout
+        rc, out, o = r.finish(b)
+        check(rc != 0 and "a person must look" in out and o == "", f"{n}: finish after {args[1]}: {out}")
+        rc, out = r.publish("v0.1.0-alpha", a)
+        check(rc != 0 and r.releases()["v0.1.0-alpha"]["draft"], f"{n}: publish after {args[1]}: {out}")
+
+
+def nested_tag_taken_meanwhile(r, n):
+    # Another writer takes the lockstep tag after the last check: only the atomic push can refuse the set.
+    a = r.commit("first")
+    real = subprocess.run(["which", "git"], capture_output=True, text=True).stdout.strip()
+    with open(os.path.join(r.stub, "git"), "w") as f:
+        f.write(f'#!/bin/sh\n[ "$1" != push ] || [ -z "$RACE" ] || {real} -C {r.bare} tag sdk/go/v0.1.0-alpha {a} || exit 3\nexec {real} "$@"\n')
+    os.chmod(os.path.join(r.stub, "git"), 0o700)
+    rc, out = r.publish("v0.1.0-alpha", a, RACE="1")
+    check(rc != 0 and r.tags() == {"sdk/go/v0.1.0-alpha"} and r.releases()["v0.1.0-alpha"]["draft"], f"{n}: {out} {r.tags()}")
+
+
+def divergent_tag(r, n):
+    r.commit("first")
+    r.git("checkout", "-q", "-b", "side")
+    r.git("commit", "-q", "--allow-empty", "-m", "side")
+    r.git("tag", "v0.2.0-rc.1")
+    r.git("push", "-q", "origin", "v0.2.0-rc.1")
+    r.git("checkout", "-q", "main")
+    b = r.commit("second")
+    rc, out, o = r.plan(b)
+    check(rc != 0 and "divergent" in out and o == {}, f"{n}: {out}")
+
+
+def docs_only_commits(r, n):
+    a = r.change("main.go")
+    rc, out, o = r.plan(a)
+    check(rc == 0 and o.get("sha") == a and not [c for c in r.calls() if c.startswith("gh run")], f"{n}: a code commit needs no lookup: {out}")
+    r.publish("v0.1.0-alpha", a)
+    d = r.change("README.md", "docs/a.png")
+    rc, out, o = r.plan(d)
+    check(rc == 0 and o == {} and "documentation only" in out, f"{n}: docs after a release: {out} {o}")
+    b = r.change("main.go", "docs/b.md")
+    d1, d2 = r.change("docs/c.md"), r.change("x/y.md")
+    want = {"tag": "v0.1.1-alpha", "version": "0.1.1-alpha", "sha": b}
+    r.runs(**{"c" + b: ["success"], "c" + d1: ["success"]})
+    rc, out, o = r.plan(d2)
+    check(rc == 0 and o == want, f"{n}: a green code commit whose run was replaced is released: {out} {o}")
+    for name, runs in (("red", ["failure"]), ("cancelled", ["cancelled"]), ("running", [""])):
+        r.runs(**{"c" + b: runs, "c" + d1: ["success"], "c" + d2: ["success"]})
+        rc, out, o = r.plan(d2)
+        check(rc == 0 and o == {}, f"{n}: a {name} code commit is not released on a docs run: {out} {o}")
+    r.runs()
+    rc, out, o = r.plan(d2)
+    check(rc == 0 and o == {}, f"{n}: no run at all: {out} {o}")
+    # b and d1 arrived in one push: d1's run tested b.
+    r.runs(**{"c" + d1: ["success"], "c" + d2: ["success"]})
+    rc, out, o = r.plan(d2)
+    check(rc == 0 and o == {**want, "sha": d1}, f"{n}: the head of the push that held the code: {out} {o}")
+    rc, out, o = r.plan(d2, GH_FAIL="list")
+    check(rc != 0 and o == {}, f"{n}: a failed lookup plans nothing: {out} {o}")
+    r.publish("v0.1.1-alpha", d1)
+    rc, out, o = r.plan(d2)
+    check(rc == 0 and o == {}, f"{n}: docs after that release: {out} {o}")
+    e = r.commit("empty")
+    rc, out, o = r.plan(e)
+    check(rc == 0 and o.get("sha") == e, f"{n}: an empty diff is not documentation: {out} {o}")
+
+
+for fn in (green, docs_only_commits, failed_gate_uses_no_number, push_dies_then_resumes, finish_lookup_fails_once,
+           older_draft_is_named, draft_of_the_same_number, another_commit_checked_out, version_without_patch, publish_rerun_keeps_the_draft,
+           draft_deleted_by_a_person, draft_deleted_then_upload_dies, draft_incomplete_or_stale, hand_tags,
+           nested_tag_taken, nested_tag_moved, nested_tag_taken_meanwhile, divergent_tag, refusals, unreadable_tags):
+    case(fn)
+
+# ---- the workflow --------------------------------------------------------------
+text = open(WORKFLOW).read()
+jobs = dict(re.findall(r"^  ([a-z-]+):\n((?:    .*\n|\n)+)", text.split("\njobs:\n")[1], re.M))
+check(list(jobs) == ["plan", "gates", "build", "sign", "publish", "cut-off", "failure-issue"], f"jobs {list(jobs)}")
+check("needs: [plan, gates]" in jobs["build"] and "needs: [plan, gates, build, sign]" in jobs["publish"], "publish waits for every gate")
+check("needs: [plan, gates, build]\n" in jobs["sign"] and "if:" not in jobs["sign"], "the SBOMs are signed after the build, always")
+check([j for j in jobs if "environment:" in jobs[j]] == ["sign"] == [j for j in jobs if "secrets.RELEASE_SIGNING_KEY" in jobs[j]], "one job reaches the signing key")
+check("checkout@" not in jobs["sign"] and "scripts/" not in jobs["sign"] and "permissions: {}" in jobs["sign"], "the signing job runs nothing of the repository")
+check("if:" not in jobs["publish"].split("steps:")[0], "publish carries no `if` that could run it past a failed gate")
+check([j for j in jobs if "release-publish.sh publish" in jobs[j]] == ["publish"], "one job publishes")
+check(jobs["plan"].index("release-publish.sh finish") < jobs["plan"].index("release-publish.sh plan"), "an interrupted release is finished before a number is given")
+check("contains(needs.*.result, 'cancelled')" in jobs["cut-off"] and "exit 1" in jobs["cut-off"] and "sign, publish]" in jobs["cut-off"] and "sign, publish, cut-off]" in jobs["failure-issue"], "a cancelled job opens the issue")
+check("git push" not in text and "gh workflow run" not in text, "the workflow itself pushes no tag and dispatches nothing")
+check("cancel-in-progress: false" in text and "'release-on-push' || format(" in text, "one serialized group, red CI runs outside it")
+check("actions: read" in jobs["plan"], "plan can read the CI runs")
+check("contents: write" not in jobs["gates"] + jobs["build"] + jobs["sign"], "gates, build and sign cannot write a tag")
+
+if failures:
+    print("\n".join("FAIL " + f for f in failures))
+    sys.exit(1)
+print("ok: release-on-push.yml and release-publish.sh")

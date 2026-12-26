@@ -114,12 +114,7 @@ func (cr *ComparisonReport) renderTerminal(w *strings.Builder) {
 	fmt.Fprintln(w)
 
 	for _, sc := range cr.Scenarios {
-		label := ScenarioLabels[sc.Scenario]
-		if label == "" {
-			label = sc.Scenario
-		}
-
-		fmt.Fprintf(w, "  Scenario: %s\n", label)
+		fmt.Fprintf(w, "  Scenario: %s\n", ScenarioLabel(sc.Scenario))
 		fmt.Fprintln(w, thinSep)
 
 		// Header row.

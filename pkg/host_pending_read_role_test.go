@@ -358,9 +358,10 @@ func TestOnLeaderReadyRole_MismatchNotAnnounced(t *testing.T) {
 		{"matching", 3, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f.cb.OnLeaderUpdated(tc.shardID, leader, term)
-			f.cb.OnLeaderReady(tc.shardID, 1, leader, term)
-			assertMirror(t, testLoadNode(f.h, tc.shardID), leader, term, true)
+			ns := testLoadNode(f.h, tc.shardID)
+			f.cb.OnLeaderUpdated(ns.peer, tc.shardID, leader, term)
+			f.cb.OnLeaderReady(ns.peer, tc.shardID, 1, leader, term)
+			assertMirror(t, ns, leader, term, true)
 			if got := announced(tc.shardID); got != tc.want {
 				t.Fatalf("OnLeaderReady announced %d times, want %d", got, tc.want)
 			}

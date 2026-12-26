@@ -638,7 +638,14 @@ func (h *harness) recoverAll(limit time.Duration, restart func(i int), probe fun
 			// A new probe would be late. An outstanding one may have
 			// answered in time without its answer being read yet.
 			wg.Wait()
-		} else {
+		}
+		// The finished answers are recorded before the replicas to probe are
+		// chosen: a replica whose probe failed since the last poll is then
+		// probed again in this poll, not one poll later.
+		for n := len(answers); n > 0; n-- {
+			record(<-answers)
+		}
+		if !now.After(deadline) {
 			for i := range recs {
 				if recovered[i] || probing[i] {
 					continue
@@ -649,9 +656,6 @@ func (h *harness) recoverAll(limit time.Duration, restart func(i int), probe fun
 					answers <- answer{i: i, rec: rec, err: err, at: time.Now()}
 				})
 			}
-		}
-		for n := len(answers); n > 0; n-- {
-			record(<-answers)
 		}
 		_, _, wrote := win.counts()
 		acked := !wrote.IsZero() && !wrote.After(deadline)

@@ -115,8 +115,9 @@ skip only on a docs-only pull request, or when no changed file selects the
 job. A failed run uploads the harness log, with its seed and reproduce line, as
 the `clusterproof-log` artifact.
 
-`release.yml` runs the harness too: its process-crash gate runs
-`make test-clusterproof` on the release tag.
+Every release runs the harness too: the process-crash gate of
+`release-gates.yml`, which `release.yml` and `release-on-push.yml` call, runs
+`make test-clusterproof` on the commit being released.
 `make integration-test-clusterproof-ci` runs the `test/buildgates` tests that
 pin this wiring, then the harness.
 

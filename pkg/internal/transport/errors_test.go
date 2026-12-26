@@ -110,8 +110,8 @@ func TestTypedErrorContracts(t *testing.T) {
 		},
 		{
 			name:   "dial error",
-			err:    &DialError{Target: "192.168.1.1:9999", Err: refused},
-			wants:  []string{"dial", "192.168.1.1:9999", "connection refused"},
+			err:    &DialError{Target: "192.0.2.1:9999", Err: refused},
+			wants:  []string{"dial", "192.0.2.1:9999", "connection refused"},
 			unwrap: refused,
 		},
 		{

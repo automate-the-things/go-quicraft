@@ -136,9 +136,9 @@ type sendQueue struct {
 	bytes atomic.Uint64
 	// batch and hbBatch are the worker's scratch slices for the data and
 	// heartbeat batches it writes. Only the goroutine draining this queue
-	// touches them, and it clears each after the write returns, so a sent
-	// message's entries and snapshot metadata are not kept reachable until
-	// the slot is reused.
+	// touches them, and each send clears its batch however it ends, a panic or
+	// a runtime.Goexit included (sendQueuedFrom), so a sent message's entries
+	// and snapshot metadata are not kept reachable until the slot is reused.
 	batch   []proto.Message
 	hbBatch []proto.Message
 }
@@ -602,8 +602,8 @@ func NewQUICTransport(
 	}
 
 	// Create the revocation checker when configured. The checker is
-	// passed to buildMTLSTLS to wire VerifyConnection (not
-	// VerifyPeerCertificate, which resumed sessions skip) on both
+	// passed to buildMTLSTLS to wire VerifyConnection, which runs on
+	// every handshake (no session is resumed between members), on both
 	// server and client TLS configs. The WHOLE CA bundle is parsed and
 	// handed to the checker, which selects the actual issuer per leaf and
 	// per CRL: TLS verifies against every block in the bundle
@@ -674,12 +674,11 @@ func NewQUICTransport(
 		InitialStreamReceiveWindow: initialStreamReceiveWindow,
 		MaxStreamReceiveWindow:     maxStreamReceiveWindow,
 		MaxConnectionReceiveWindow: connectionReceiveWindow(cfg.MaxMessageReceiveMemory, cfg.MaxIncomingConnections),
-		// 0-RTT is replayable per RFC 9001 Section 8. Raft's internal
-		// idempotency (duplicate message detection, term checks, log
-		// index checks) causes replayed RPCs to be harmlessly discarded.
-		// Session deduplication further protects client proposals.
-		// Config.Validate() ensures MTLSConfig is set when Enable0RTT
-		// is true (returns ErrInsecure0RTT otherwise).
+		// Allow0RTT yields no early data: it needs a resumed TLS session,
+		// and none is resumed between members (buildMTLSTLS). The receive
+		// path refuses early data in any case, because it is replayable
+		// (RFC 9001 Section 8). Config.Validate() ensures MTLSConfig is
+		// set when Enable0RTT is true (returns ErrInsecure0RTT otherwise).
 		Allow0RTT: cfg.Enable0RTT,
 	}
 
@@ -1246,9 +1245,10 @@ func copyMessageRefs(msg *proto.Message) {
 // send-queue lock, and send-queue channels are never closed. It returns false
 // only when the transport stopped before an immediate enqueue. The injector
 // registered every copy as held when it decided it; each copy is released
-// once it is written or discarded (netFaultEnqueue), so a test can wait until
-// no copy decided under a fault plan is still on a timer, in a send queue or
-// in flight.
+// once it is written to its stream or discarded (netFaultEnqueue), so a test
+// can wait until no copy decided under a fault plan is still on a timer, in a
+// send queue or being written. A written copy may still arrive at the peer
+// shortly afterwards, so no check may rest on its absence.
 func (t *QUICTransport) netFaultDeliver(addr string, msg proto.Message, fault netFaultAction, debugOn bool) bool {
 	c := netFaultCopy{id: fault.ID, gen: fault.Gen}
 	running := true
@@ -2148,10 +2148,8 @@ func (t *QUICTransport) drainSendQueue(target string, sq *sendQueue) {
 			}
 
 			sq.batch = batch[:0]
+			// The send clears batch, however it ends (see sendQueuedFrom).
 			t.sendQueued(target, sq, batch)
-			// Let go of the sent messages: the slots keep their entries and
-			// snapshot metadata reachable until a later batch overwrites them.
-			clear(batch)
 		}
 
 		// Reset the idle timer after a successful send.
@@ -2164,7 +2162,7 @@ func (t *QUICTransport) drainSendQueue(target string, sq *sendQueue) {
 const maxHeartbeatsPerWrite = 16
 
 // sendHeartbeatsFrom writes first and up to min(limit, maxHeartbeatsPerWrite)-1
-// more heartbeats waiting in sq.hbCh as one batch, then clears the batch. It
+// more heartbeats waiting in sq.hbCh as one batch, which the send clears. It
 // returns the number of heartbeats it took, first included, whether or not the
 // write succeeded. Only sq's worker calls it.
 func (t *QUICTransport) sendHeartbeatsFrom(target string, sq *sendQueue, first proto.Message, limit int) int {
@@ -2182,8 +2180,7 @@ drain:
 	}
 	n := len(hb)
 	sq.hbBatch = hb[:0]
-	t.sendQueuedFrom(target, sq, hb, nil)
-	clear(hb)
+	t.sendQueuedFrom(target, sq, hb, nil) // clears hb, however the send ends
 	return n
 }
 
@@ -2214,7 +2211,7 @@ func (t *QUICTransport) sendHeartbeatsBetweenFrames(target string, sq *sendQueue
 // sendQueued is sendToTarget for a batch sq's worker took. In an
 // integration build it moves the batch's identities, registered with sq, to
 // the frames that write it and releases each held copy once the write
-// returned.
+// returned. It clears batch, as sendQueuedFrom does.
 func (t *QUICTransport) sendQueued(target string, sq *sendQueue, batch []proto.Message) {
 	t.sendQueuedFrom(target, sq, batch, sq)
 }
@@ -2222,7 +2219,14 @@ func (t *QUICTransport) sendQueued(target string, sq *sendQueue, batch []proto.M
 // sendQueuedFrom is sendQueued writing, between two data frames of batch,
 // the heartbeats waiting in hb (see sendHeartbeatsBetweenFrames); hb is nil
 // when batch is itself a heartbeat batch, so a heartbeat write never nests.
+//
+// It clears batch on every way out. The worker's batches are scratch slices
+// that outlive the send, and a slot keeps its message's entries and snapshot
+// metadata reachable until a later batch overwrites it. A metrics callback can
+// end the send in a panic or a runtime.Goexit, which skips whatever the caller
+// does after this returns, so the clear is deferred here, once per send.
 func (t *QUICTransport) sendQueuedFrom(target string, sq *sendQueue, batch []proto.Message, hb *sendQueue) {
+	defer clear(batch)
 	var f *netFaultFlight
 	if netFaultEnabled && t.netFault != nil {
 		f = t.netFault.take(sq, batch)

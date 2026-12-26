@@ -808,7 +808,8 @@ returns the same error.
 ```
 Host.Close()
   |  1. Set the closed flag (new work is refused with ErrClosed), then fire
-  |     OnNodeHostShuttingDown
+  |     OnNodeHostShuttingDown; then close closeStartC, which cancels every
+  |     running ImportSnapshot
   |  2. Hand leadership of every led, unpaused shard with at least two voters
   |     to the active voter with the highest match index, all shards at once,
   |     each for at most one election timeout; then drain: wait for accepted
@@ -823,14 +824,18 @@ Host.Close()
   |  6. engine.Stop() (ordered, below), then wait for wire-version switches
   |     in progress
   |  7. transportSender.Wait(): join snapshot sends the step workers started
+  |     (no timeout: each send ends when it completes or a chunk deadline
+  |     passes; a WARN after 2s)
   |  8. transport.Stop()
   |  9. For each shard: claim teardown (a concurrent StopShard owns a shard it
   |     claimed first), mark unloaded, cancel an in-progress
   |     DiskStateMachine.Open, fail pending proposals, reads and snapshots
   |     with ErrClosed; a second sweep catches requests registered during
   |     the first; close each state machine. Then take and release admitMu
-  |     (a barrier for a RemoveData between its closed check and its count)
-  |     and wait for every admitted RemoveData (removeDataWG.Wait())
+  |     (a barrier for a call between its closed check and its count)
+  |     and wait for every admitted RemoveData, StopShard, StopReplica and
+  |     ImportSnapshot (removeDataWG, stopWG, importWG); join the state
+  |     machine Close error of each such stop that ended after Close began
   | 10. Detach the log-memory source; logdb.Close()
   | 11. Seal the host-wide barrier and every distinct per-shard barrier the
   |     host was given; an already-sealed barrier is not an error
@@ -856,6 +861,21 @@ every in-flight `SM.Apply` to return, so a state machine that blocks in `Apply`
 blocks `Close`. When the wait has lasted 2 seconds, each apply worker logs the
 shards it is still waiting on at WARN (`apply worker still waiting for in-flight
 SM.Apply calls`).
+
+`Close` also waits, with no timeout, for three more things:
+
+- every snapshot send still running once the engine has stopped. Each send ends
+  when it completes or a chunk deadline passes. When the wait has lasted
+  2 seconds, `Close` logs one WARN (`host close still waiting for snapshot
+  sends`).
+- a `StopShard` or `StopReplica` admitted before the closed flag was set, which
+  may still be in its state machine's `Close`. Its error is returned to its
+  caller and joined into `Close`'s. A stop called from a dispatched listener
+  has returned once `engine.Stop()` has joined the listener dispatcher, which
+  happens before this wait, so it never waits for itself.
+- an `ImportSnapshot` admitted the same way. `Close` cancels its context when it
+  begins, and the import rolls back and returns `ErrClosed`. A reader blocked in
+  `Read` holds `Close` until `Read` returns.
 
 ### Engine.Stop
 
@@ -904,8 +924,9 @@ StopShard(shardID)
   |  2. Mark ShardUnloaded; cancel an in-progress DiskStateMachine.Open
   |  3. engine.UnloadNode(shardID)
   |     - mark the node unloaded, then node.Stop(); awaited installs answered
-  |     - node.awaitWriteLeases(): a snapshot receive's writes and a
-  |       running snapshot recovery finish
+  |     - node.awaitWriteLeases(): a snapshot receive's staging-directory
+  |       creation, publish and record, and a running snapshot recovery,
+  |       finish; a receive's data write does not hold the lease
   |     - step worker drops the node
   |     - commit fence, waited on (below)
   |     - apply unload, waited on (below)
@@ -1302,7 +1323,7 @@ default is a trap:
 | `HostConfig.NoSyncWAL` | false | tests and container benchmarks only; outside a test binary `Validate` refuses it with `ErrNoSyncWALOutsideTest`, in one it logs a warning |
 | `HostConfig.KeyRotationInterval` | 0 | no scheduled rotation; 24h is a reasonable production value. Budget-driven rotation runs whenever a barrier is configured |
 | `HostConfig.MaxRetainedEpochs` | 0 (no purge after a rotation) | see [seal-barrier](../seal-barrier/user.md) |
-| `Config.SnapshotEntries` | 100000 | zero selects the default; use `config.SnapshotsDisabled` |
+| `Config.SnapshotEntries` | 100000 | zero selects the default; use `config.SnapshotsDisabled`, and for manual snapshots only also set `Config.SnapshotLogBytes` to `config.NoLimit` |
 | `Config.SessionExpiryEntries` | 100000 | zero selects the default; use `config.SessionExpiryDisabled` |
 | `Config.CheckQuorum`, `PreVote` | nil = enabled | use `config.BoolPtr(false)` to disable; each logs a warning |
 | `Config.OrderedConfigChange` | nil = enabled | no effect: membership changes are always serialised; `config.BoolPtr(false)` is accepted and logs a warning |

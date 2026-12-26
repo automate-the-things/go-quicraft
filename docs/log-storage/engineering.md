@@ -1,7 +1,7 @@
 # Log Storage — Engineering Contract
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg/logdb`, `pkg/logdb/waldb`,
-> `pkg/logdb/memdb` · Last verified: 2026-12-23
+> `pkg/logdb/memdb` · Last verified: 2026-12-25
 > Conflicts with this document are defects. Fix them here first.
 
 Import paths:
@@ -190,7 +190,8 @@ type LogDBMetrics interface {
 }
 ```
 
-`nil` disables collection. The concrete collector is the public `quicraft`
+`waldb.LogDBMetrics` is the interface that `waldb.WithMetrics` accepts; `nil`
+disables collection. The concrete collector is the public `quicraft`
 package's, which the host wires in when it has a `MetricsCollector`.
 
 ## Sharding and locking
@@ -1048,6 +1049,14 @@ the DEK go while the segment reappears, and the next restart would fail with
 but not yet counted in the floor holds its epoch in the barrier, so a purge in
 between cannot take its DEK.
 
+The rule holds at open too. A directory listing alone proves no removal: after a
+failed flush and a restart of the process on the same boot, it can miss a
+segment that a crash would bring back. So an open flushes the directory of every
+WAL shard that has segments before `Open` returns, and no caller can read
+`MinLiveEpoch` before that. The flush comes after the open has created the
+shard's new active segment, so the directory has a new change to write. A flush
+that fails fails the open.
+
 ### Compaction by stored log bytes
 
 The engine compacts a shard whose stored log passes `Config.SnapshotLogBytes`,
@@ -1259,6 +1268,13 @@ non-final, and the open after that would refuse it.
 - Under `noSync`, truncation is permitted anywhere in the highest-numbered
   segment, since nothing was ever acknowledged. Damage in a lower segment is
   still refused with `ErrNonFinalSegmentCorruption`.
+- A segment below the highest whose end reads as zeros, or is cut exactly
+  between two chunks, replays as a clean, shorter segment, and the segments
+  above it replay over the gap. Nothing on disk names where a lower segment
+  ended. An ordinary crash does not produce this: a segment is synced in full
+  before the next one is created. Waits for the owner: whether each new segment
+  records the number and the acknowledged end of the segment before it, and in
+  which form.
 
 ### Recovery error reference
 
@@ -1477,6 +1493,7 @@ the latency histograms cover the same ground per batch.
 | `pkg/logdb/waldb/format.go` | the `WALFORMAT` marker |
 | `pkg/logdb/waldb/retired.go` | the retired-replica registry |
 | `pkg/logdb/waldb/repair.go` | `Repair` |
+| `pkg/logdb/waldb/relocate.go` | `RelocateNode`, the relocation record (`0x10`), its replay, `RelocateError` |
 | `pkg/logdb/waldb/reencrypt.go` | `Reencrypt` |
 | `pkg/logdb/waldb/index.go` | the in-memory index |
 | `pkg/logdb/waldb/compaction.go` | segment garbage collection |

@@ -148,7 +148,10 @@ type snapshotRequest struct {
 	// overrideCompaction controls whether compactionOverhead is used.
 	overrideCompaction bool
 
-	// exported marks this snapshot as an export operation on the metadata.
+	// exported is set by Engine.RequestSnapshot from
+	// SnapshotRequestOption.Exported. Nothing reads it: exportPath is what
+	// makes a save write an export, and the snapshot metadata does not record
+	// that there was one.
 	exported bool
 
 	// requestKey identifies the requester waiting on this save, and is
@@ -2257,13 +2260,15 @@ func (p *snapshotPool) compactCoveredLog(req snapshotRequest, node *Node, snapsh
 // snapshot-<index> directory. The caller holds the node's write lease and its
 // snapshot-directory lock.
 //
-// An occupant of the canonical name is replaced only when it is an orphan —
-// no receive claims it (Node.ClaimSnapshotDir) and no LogDB record names it —
-// or when it is the recorded artifact this save is rebuilding. A claimed
-// directory is a receive's published artifact still awaiting raft's verdict:
-// unrecorded now and possibly recorded a moment later, so the record alone
-// cannot tell it from an orphan. A recorded one is raft's. Both are refused
-// with ErrSnapshotIndexNotAdvanced. A true orphan — a crash between a save's
+// An occupant of the canonical name is replaced only when no receive claims
+// it (Node.ClaimSnapshotDir), no recovery is reading it
+// (Node.IsSnapshotDirPinned) and no LogDB record names it. Each of the three
+// is refused with ErrSnapshotIndexNotAdvanced. The one exception is the
+// recorded artifact this save is rebuilding: its record does not refuse it,
+// a claim or a pin still does. A claimed directory is a receive's published
+// artifact still awaiting raft's verdict: unrecorded now and possibly
+// recorded a moment later, so the record alone cannot tell it from an orphan.
+// A recorded one is raft's. A true orphan — a crash between a save's
 // rename and its record, or a failed receive's leftovers — is replaced; a
 // quiescent shard keeps re-saving at the same index, so refusing it would
 // block that shard's snapshots for good, and GC never reclaims the newest
@@ -3798,8 +3803,8 @@ func IsSnapshotImportStage(name string) bool {
 // two have different liveness proofs. An import staging directory is protected
 // by the shard's import lock, which StartShard holds while it sweeps; a
 // receive holds no such lock, so a sweeper matching this prefix must run only
-// where no receive is possible — Host.StartShard, before the shard's node
-// exists to route an InstallSnapshot to.
+// where no receive of the current incarnation is possible — Host.StartShard,
+// before the shard's node exists to route an InstallSnapshot to.
 //
 // Like an import staging directory, this one holds CIPHERTEXT whenever the
 // shard has an encrypting barrier: the receive encrypts inline as it writes.
@@ -3833,9 +3838,12 @@ func IsSnapshotRecvStage(name string) bool {
 // name is invisible to listSnapshotDirs by construction, so snapshot garbage
 // collection, the recovery fallback and the DEK purge-floor scan all skip it.
 //
-// The caller must ensure no receive is in flight for the shard. Host.StartShard
-// is the only such place: a receive needs the shard's engine node to route to,
-// and StartShard runs before that node exists.
+// The caller must ensure no receive of the current incarnation is in flight
+// for the shard. Host.StartShard is the only such place: a receive needs the
+// shard's engine node to route to, and StartShard runs before that node
+// exists. A receive admitted by a PREVIOUS incarnation still writing when the
+// sweep runs loses its stage and fails — it could not have published anyway,
+// since its stopped node refuses the lease.
 //
 // Errors are logged and counted through the same reporting path a failed
 // scratch sweep uses; a failed cleanup must not abort startup.
@@ -5278,6 +5286,11 @@ func GCSnapshotDirs(baseDir string, shardID, replicaID uint64, recorded string, 
 
 // gcSnapshotDirs removes old snapshot directories, keeping only the
 // most recent maxSnapshotsRetained. Returns nil if no cleanup is needed.
+//
+// A directory that cannot be removed does not stop the cleanup: the others are
+// still removed and the base directory is still flushed. The returned error
+// joins the error of every failed removal, each naming its directory, and that
+// of the flush.
 func gcSnapshotDirs(baseDir string, shardID, replicaID uint64, recorded string, spare ...string) error {
 	dirs, err := listSnapshotDirs(baseDir, shardID, replicaID)
 	if err != nil {
@@ -5295,6 +5308,7 @@ func gcSnapshotDirs(baseDir string, shardID, replicaID uint64, recorded string, 
 	// nothing. The save's publish (publishStagedSave) has the same guard; GC,
 	// which removes far more directories, did not.
 	toRemove := dirs[:len(dirs)-maxSnapshotsRetained]
+	var errs []error
 	for _, d := range toRemove {
 		if recorded != "" && filepath.Clean(d.path) == recorded {
 			slog.Error("snapshot: refusing to GC the directory LogDB records",
@@ -5313,14 +5327,17 @@ func gcSnapshotDirs(baseDir string, shardID, replicaID uint64, recorded string, 
 			continue
 		}
 		if err := os.RemoveAll(d.path); err != nil {
-			return err
+			errs = append(errs, fmt.Errorf("remove snapshot directory %s: %w", d.path, err))
 		}
 	}
-	// Make the removals durable. Without this a metadata-lazy filesystem can
+	// Make the removals durable, also when some failed. Without this a metadata-lazy filesystem can
 	// resurrect a GC'd directory after a crash, and the resurrected one is a
 	// half-deleted tree no consumer validates. waldb fsyncs after segment
 	// deletion for exactly this reason.
-	return fsutil.SyncDir(snapshotBaseDir(baseDir, shardID, replicaID))
+	if err := fsutil.SyncDir(snapshotBaseDir(baseDir, shardID, replicaID)); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
 }
 
 // recordedSnapshotDir returns the cleaned path LogDB records for the node: ""

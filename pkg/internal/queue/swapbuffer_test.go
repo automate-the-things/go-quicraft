@@ -14,7 +14,10 @@
 
 package queue
 
-import "testing"
+import (
+	"slices"
+	"testing"
+)
 
 func TestSwapBuffer_SwapClearsBuffer(t *testing.T) {
 	sb := NewSwapBuffer[int](4, 0)
@@ -108,6 +111,24 @@ func TestSwapBuffer_UnboundedWhenMaxLenZero(t *testing.T) {
 	items := sb.Swap()
 	if len(items) != 1000 {
 		t.Fatalf("expected 1000 items, got %d", len(items))
+	}
+}
+
+func TestSwapBuffer_ReturnedSliceValidUntilNextSwap(t *testing.T) {
+	sb := NewSwapBuffer[int](4, 0)
+	sb.Add(1)
+	sb.Add(2)
+	first := sb.Swap()
+	sb.Add(9)
+	if !slices.Equal(first, []int{1, 2}) {
+		t.Fatalf("first slice = %v after a later Add, want [1 2]", first)
+	}
+
+	// From the second Swap on, the write buffer is a recycled one.
+	second := sb.Swap()
+	sb.Add(10)
+	if !slices.Equal(second, []int{9}) {
+		t.Fatalf("second slice = %v after a later Add, want [9]", second)
 	}
 }
 

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
+	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 	"github.com/jeremyhahn/go-quicraft/pkg/sm"
 )
 
@@ -202,6 +203,54 @@ func (f *roleChangeFixture) newRedirectedReadHost(t *testing.T) *Host {
 	return x
 }
 
+// newOwnReadHost returns a host whose single replica leads the fixture's shard
+// and so confirms its own reads. Lookups pass at once and are counted in
+// f.entered, so a missing check fails the test and does not hang it.
+func newOwnReadHost(t *testing.T, pooled bool) (*roleChangeFixture, *Host) {
+	t.Helper()
+	gate := make(chan struct{})
+	close(gate)
+	f := &roleChangeFixture{release: func() {}}
+	create := func(_, _ uint64) interface{} {
+		if pooled {
+			return &pooledLookupGateSM{entered: &f.entered, release: gate}
+		}
+		return &lookupGateSM{entered: &f.entered, release: gate}
+	}
+	h := newTestHost(t)
+	if err := h.StartShard(map[uint64]string{1: "127.0.0.1:5000"}, false, create,
+		testShardConfig(observerShard, 1)); err != nil {
+		t.Fatalf("StartShard: %v", err)
+	}
+	waitForLeader(t, h, observerShard)
+	f.ns = testLoadNode(h, observerShard)
+	return f, h
+}
+
+// makeOwnReplicaWitness commits a change that names replica 1, the fixture's
+// own, a witness. No leader of this build proposes one for an existing voter,
+// so the entry arrives as the append of a leader of the next term.
+func (f *roleChangeFixture) makeOwnReplicaWitness(t *testing.T, h *Host) {
+	t.Helper()
+	cc := proto.ConfigChange{Type: proto.AddWitness, ReplicaID: 1, Address: "127.0.0.1:5000"}
+	cmd := make([]byte, cc.Size())
+	if _, err := cc.MarshalTo(cmd); err != nil {
+		t.Fatalf("MarshalTo: %v", err)
+	}
+	last := h.engine.GetNode(observerShard).CommittedIndex()
+	_, term := f.ns.peer.LeaderAndTerm()
+	if !h.engine.DeliverMessage(observerShard, proto.Message{
+		Type: proto.Replicate, From: 2, To: 1, ShardID: observerShard, Term: term + 1,
+		LogIndex: last, LogTerm: term, Commit: last + 1,
+		Entries: []proto.Entry{{Index: last + 1, Term: term + 1, Type: proto.EntryConfigChange, Cmd: cmd}},
+	}) {
+		t.Fatal("the append that changes the role was not delivered")
+	}
+	if !waitUntil(20*time.Second, func() bool { return h.roleMismatch(f.ns) }) {
+		t.Fatal("the replica never latched the role mismatch of its change to a witness")
+	}
+}
+
 // TestSyncRead_RoleChangeAroundLookupRefused checks that SyncRead and
 // SyncReadBuf give no answer from a replica the membership names a witness
 // after the read index was confirmed: not when the change lands before the
@@ -234,15 +283,27 @@ func TestSyncRead_RoleChangeAroundLookupRefused(t *testing.T) {
 	}
 	for _, tc := range before {
 		t.Run("before lookup/"+tc.name, func(t *testing.T) {
-			f := newRoleChangeFixture(t, tc.pooled)
-			// Open, so a missing check fails the test and does not hang it.
-			f.release()
-			f.changeRole(t)
-			x := f.newRedirectedReadHost(t)
-			f.start(t, x, tc.call).requireRefused(t)
-			if testLoadNode(x, observerShard) != f.ns {
-				t.Error("the read was refused before it had its read index")
+			f, h := newOwnReadHost(t, tc.pooled)
+			reached, proceed := make(chan struct{}), make(chan struct{})
+			goOn := sync.OnceFunc(func() { close(proceed) })
+			hook := func() {
+				close(reached)
+				<-proceed
 			}
+			syncReadLookupHook.Store(&hook)
+			t.Cleanup(func() { syncReadLookupHook.Store(nil) })
+			r := f.start(t, h, tc.call)
+			t.Cleanup(goOn)
+			select {
+			case <-reached:
+			case <-r.finished:
+				t.Fatalf("the read ended before its lookup: %v, %v", r.result, r.err)
+			case <-time.After(30 * time.Second):
+				t.Fatal("the read did not get its read index")
+			}
+			f.makeOwnReplicaWitness(t, h)
+			goOn()
+			r.requireRefused(t)
 			if n := f.entered.Load(); n != 0 {
 				t.Errorf("the read entered %d lookups after the role change, want 0", n)
 			}
