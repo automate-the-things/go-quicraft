@@ -111,11 +111,13 @@ func restartSingleVoterShard(t *testing.T, h *Host) {
 		t.Errorf("StartShard on the kept log: %v", err)
 		return
 	}
+	// The leader refuses a membership change until it has committed an entry of
+	// its new term, so being elected is not enough for the callers.
 	if !waitUntil(addressOwnerWait, func() bool {
-		info, err := h.ShardInfo(1)
-		return err == nil && info.IsLeader
+		leader, _, ready, err := h.ShardReadReady(1)
+		return err == nil && ready && leader == 1
 	}) {
-		t.Errorf("the restarted shard did not elect itself within %v", addressOwnerWait)
+		t.Errorf("the restarted shard was not a ready leader within %v", addressOwnerWait)
 	}
 }
 

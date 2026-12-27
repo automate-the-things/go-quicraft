@@ -23,7 +23,8 @@ import (
 
 // TestRepair_SegmentSyncFailureReportsDeletedSegments: when the sync of the cut
 // segment fails, the cut is not durable and the repair has not succeeded, but
-// the segments above it are gone for good and the result still names them.
+// the segments above it are gone for good and the result still names them. It
+// also reports the bytes cut, beside the error.
 func TestRepair_SegmentSyncFailureReportsDeletedSegments(t *testing.T) {
 	c := newRepairCrashCase(t)
 	cfs := loadIntoCrashFS(t, c.dir)
@@ -45,9 +46,10 @@ func TestRepair_SegmentSyncFailureReportsDeletedSegments(t *testing.T) {
 	if !slices.Equal(res.SegmentsDeleted, c.orphans) {
 		t.Fatalf("failed Repair reported deleted segments %v, want %v", res.SegmentsDeleted, c.orphans)
 	}
-	if res.RecordsKept != 0 || res.BytesDiscarded != 0 {
-		t.Fatalf("failed Repair reported %d records kept and %d bytes discarded, want 0 and 0",
-			res.RecordsKept, res.BytesDiscarded)
+	wantCut := int64(len(c.original) - len(c.repaired))
+	if res.RecordsKept != 0 || res.BytesDiscarded != wantCut {
+		t.Fatalf("failed Repair reported %d records kept and %d bytes discarded, want 0 and %d",
+			res.RecordsKept, res.BytesDiscarded, wantCut)
 	}
 	if got := cfs.nodes[c.segPath].live; !bytes.Equal(got, c.repaired) {
 		t.Fatalf("before the power cut the named segment is %d bytes, want the cut %d: the sync was not what failed",

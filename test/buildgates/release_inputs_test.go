@@ -22,6 +22,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -102,6 +103,7 @@ func runMake(t *testing.T, target string, vars ...string) string {
 // parse time, and all four inputs cross into the recipe through $(value ...),
 // which yields a variable's raw text instead of expanding it.
 func TestSettableReleaseInputsAreNeverExpandedByMake(t *testing.T) {
+	t.Parallel()
 	const canary = "MAKE_FUNCTION_EXECUTED"
 
 	for _, input := range injectableInputs {
@@ -285,8 +287,14 @@ func newReleaseFixture(t *testing.T, withRemote bool) *releaseFixture {
 // and make them pass for the wrong reason. GIT_TERMINAL_PROMPT=0 makes an
 // unreachable remote fail instead of blocking on a credential prompt.
 func isolatedEnv() []string {
-	env := make([]string, 0, len(os.Environ())+3)
-	for _, kv := range os.Environ() {
+	return isolatedEnvFrom(os.Environ())
+}
+
+// isolatedEnvFrom is isolatedEnv made from caller instead of this process's
+// environment, so a parallel test can check what it drops.
+func isolatedEnvFrom(caller []string) []string {
+	env := make([]string, 0, len(caller)+3)
+	for _, kv := range caller {
 		// GIT_CONFIG_COUNT/KEY_n/VALUE_n and GIT_CONFIG_PARAMETERS inject git
 		// configuration that GIT_CONFIG_GLOBAL and GIT_CONFIG_NOSYSTEM do not
 		// switch off: a launcher that sets user.signingkey or gpg.ssh.program
@@ -428,6 +436,7 @@ func writeSigners(t *testing.T, lines ...string) string {
 // the first write, so this test cannot cut a release however wrong the recipe
 // becomes.
 func TestReleaseRefusesBeforeMutatingAnything(t *testing.T) {
+	t.Parallel()
 	f := newReleaseFixture(t, false)
 	versionBefore := f.version()
 	// Existence is all the guards before the first write check; the
@@ -580,6 +589,7 @@ func TestReleaseRemoteDefaultsToDev(t *testing.T) {
 // the recipe must refuse, naming the default file, before anything is written:
 // a release that cannot be verified is not attempted.
 func TestReleaseAllowedSignersDefaultsToTheCheckoutFile(t *testing.T) {
+	t.Parallel()
 	f := newReleaseFixture(t, true)
 	f.commitGateScripts("", "", "")
 	versionBefore, headBefore := f.version(), f.git("rev-parse", "HEAD")
@@ -606,6 +616,7 @@ func TestReleaseAllowedSignersDefaultsToTheCheckoutFile(t *testing.T) {
 // what an -rc.N version becomes: the unprefixed VERSION file, the tag names, the
 // release commit touching VERSION alone, and a refusal of a duplicate candidate.
 func TestReleaseCandidateCutsAnRcTag(t *testing.T) {
+	t.Parallel()
 	const maintainer = "release@example.invalid"
 	key, pub := newSigningKey(t)
 	f := newReleaseFixture(t, true)
@@ -663,6 +674,7 @@ func TestReleaseCandidateCutsAnRcTag(t *testing.T) {
 // a release commit and root tag behind that the next run refuses as its own
 // duplicate.
 func TestReleaseRefusesAnExistingLockstepTag(t *testing.T) {
+	t.Parallel()
 	const maintainer = "release@example.invalid"
 	key, pub := newSigningKey(t)
 	signers := writeSigners(t, maintainer+" "+pub)
@@ -677,6 +689,7 @@ func TestReleaseRefusesAnExistingLockstepTag(t *testing.T) {
 		{"remote contrib/dragonboat", "contrib/dragonboat/", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			f := newReleaseFixture(t, true)
 			tag := tc.prefix + f.release
 			f.git("tag", tag)
@@ -721,6 +734,7 @@ func TestReleaseRefusesAnExistingLockstepTag(t *testing.T) {
 // no main to compare against refuses too. The fetch that reads the remote's
 // main must not move a remote-tracking ref either.
 func TestReleaseRefusesALocalMainTheRemoteDoesNotHold(t *testing.T) {
+	t.Parallel()
 	const maintainer = "release@example.invalid"
 	key, pub := newSigningKey(t)
 
@@ -734,6 +748,7 @@ func TestReleaseRefusesALocalMainTheRemoteDoesNotHold(t *testing.T) {
 				name = tc.target + "/remote-without-main"
 			}
 			t.Run(name, func(t *testing.T) {
+				t.Parallel()
 				f := newReleaseFixture(t, true)
 				f.signWith(maintainer, key, true, true)
 				signers := writeSigners(t, maintainer+" "+pub)
@@ -798,6 +813,7 @@ func TestReleaseRefusesALocalMainTheRemoteDoesNotHold(t *testing.T) {
 // verify against a key the file lists FOR THAT PRINCIPAL. Each refusal case
 // has a real bare remote, so the push would succeed if the check were absent.
 func TestReleaseVerifiesAgainstTheAllowedSigners(t *testing.T) {
+	t.Parallel()
 	const maintainer = "release@example.invalid"
 	keyA, pubA := newSigningKey(t)
 	keyB, pubB := newSigningKey(t)
@@ -813,6 +829,7 @@ func TestReleaseVerifiesAgainstTheAllowedSigners(t *testing.T) {
 	}
 
 	t.Run("principal on a multi-principal line", func(t *testing.T) {
+		t.Parallel()
 		f := newReleaseFixture(t, true)
 		f.signWith(maintainer, keyA, true, true)
 		out, err := f.cutRelease("RELEASE_ALLOWED_SIGNERS=" + writeSigners(t, "other@example.invalid,"+maintainer+" "+pubA))
@@ -823,6 +840,7 @@ func TestReleaseVerifiesAgainstTheAllowedSigners(t *testing.T) {
 	})
 
 	t.Run("signing wrapper with a leading argument", func(t *testing.T) {
+		t.Parallel()
 		// A wrapper in the shape of a per-project signing helper: its first
 		// argument names the project and it sets identity and signing itself.
 		// The project name becomes the author's address, so a recipe that did
@@ -872,6 +890,7 @@ func TestReleaseVerifiesAgainstTheAllowedSigners(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			f := newReleaseFixture(t, true)
 			f.signWith(tc.author, tc.key, tc.signCommits, tc.signTags)
 			out, err := f.cutRelease("RELEASE_ALLOWED_SIGNERS=" + writeSigners(t, tc.signers...))
@@ -895,6 +914,7 @@ func TestReleaseVerifiesAgainstTheAllowedSigners(t *testing.T) {
 // shape that defeats grepping `cat-file` output. Only real verification against
 // the pinned key rejects it.
 func TestReleaseRefusesForgedSignatureMarkers(t *testing.T) {
+	t.Parallel()
 	const maintainer = "release@example.invalid"
 	_, pub := newSigningKey(t)
 	f := newReleaseFixture(t, true)
@@ -939,6 +959,7 @@ func TestReleaseRefusesForgedSignatureMarkers(t *testing.T) {
 // gpg.ssh.allowedSignersFile. The recipe must still refuse, because its anchor
 // is the allowed-signers file the caller named and nothing the helper reaches.
 func TestReleaseRefusesAKeyTheAnchorDoesNotPin(t *testing.T) {
+	t.Parallel()
 	const maintainer = "release@example.invalid"
 	_, pinned := newSigningKey(t)
 	forged, forgedPub := newSigningKey(t)
@@ -1005,6 +1026,7 @@ func signingHelper(t *testing.T, key, maintainer, onWrite, onPush string) string
 // the verified objects by ID, atomically, so moving a ref after verification
 // cannot change what is published.
 func TestReleasePushesObjectIDsThroughTheHelper(t *testing.T) {
+	t.Parallel()
 	const maintainer = "release@example.invalid"
 	key, pub := newSigningKey(t)
 	f := newReleaseFixture(t, true)
@@ -1042,6 +1064,7 @@ func TestReleasePushesObjectIDsThroughTheHelper(t *testing.T) {
 // helper signs correctly, so every pre-push check passes, then misbehaves at
 // the push and exits 0.
 func TestReleaseVerifiesWhatTheRemoteHolds(t *testing.T) {
+	t.Parallel()
 	const maintainer = "release@example.invalid"
 	key, pub := newSigningKey(t)
 
@@ -1055,6 +1078,7 @@ func TestReleaseVerifiesWhatTheRemoteHolds(t *testing.T) {
 		{"pushes to a different remote", `"${g[@]}" push --atomic "$DECOY" "$branch" "$tag" "$ptag" "$ctag"`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			f := newReleaseFixture(t, true)
 			decoy := filepath.Join(t.TempDir(), "decoy.git")
 			f.gitIn(filepath.Dir(decoy), "init", "-q", "--bare", decoy)
@@ -1081,6 +1105,7 @@ func TestReleaseVerifiesWhatTheRemoteHolds(t *testing.T) {
 // name. A helper that signs whatever it likes passes signature verification,
 // so each case must be refused before anything is pushed.
 func TestReleaseBindsTheVerifiedObjectsToTheRelease(t *testing.T) {
+	t.Parallel()
 	const maintainer = "release@example.invalid"
 	key, pub := newSigningKey(t)
 
@@ -1107,6 +1132,7 @@ func TestReleaseBindsTheVerifiedObjectsToTheRelease(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			f := newReleaseFixture(t, true)
 			out, err := f.cutRelease("RELEASE_GIT="+signingHelper(t, key, maintainer, tc.onWrite, "")+" go-quicraft",
 				"RELEASE_ALLOWED_SIGNERS="+writeSigners(t, maintainer+" "+pub))
@@ -1180,6 +1206,11 @@ func readFile(t *testing.T, p string) string {
 
 func writeFile(t *testing.T, p, content string, mode os.FileMode) {
 	t.Helper()
+	// No child starts while the file is open for writing. In a parallel test
+	// it would inherit the descriptor, and running p would then fail with
+	// "text file busy".
+	syscall.ForkLock.RLock()
+	defer syscall.ForkLock.RUnlock()
 	if err := os.WriteFile(p, []byte(content), mode); err != nil {
 		t.Fatalf("write %s: %v", p, err)
 	}
@@ -1187,6 +1218,9 @@ func writeFile(t *testing.T, p, content string, mode os.FileMode) {
 
 func appendFile(t *testing.T, p, content string) {
 	t.Helper()
+	// As in writeFile: p may be a script that is run next.
+	syscall.ForkLock.RLock()
+	defer syscall.ForkLock.RUnlock()
 	f, err := os.OpenFile(p, os.O_APPEND|os.O_WRONLY, 0o644)
 	if err != nil {
 		t.Fatalf("open %s: %v", p, err)
