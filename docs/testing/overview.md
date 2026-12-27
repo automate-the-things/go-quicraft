@@ -67,7 +67,9 @@ untagged tests under `test/` (the injector self-tests, the `test/applyorder`, `t
 Four packages under `test/integration/`, plus `test/clusterproof/` and
 `test/durable/`, all behind `//go:build integration`. Every target runs with
 `-race -count=1`. The package table and the reasoning behind `-p 1` and the timeouts are in
-[infrastructure.md](infrastructure.md#integration-tests).
+[infrastructure.md](infrastructure.md#integration-tests). Which SPEC feature each
+test proves, and what no integration test covers, is in
+[COVERAGE.md](../../test/integration/COVERAGE.md).
 
 | Target | Runs | Timeout | Where |
 |---|---|---|---|
