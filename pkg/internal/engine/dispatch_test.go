@@ -275,7 +275,7 @@ func TestListenerDispatcher_FullQueueRefusesWithoutBlocking(t *testing.T) {
 	wg.Wait()
 }
 
-// TestStepWorker_LeaderChangeIsRepublishedWhenQueueIsFull pins the one
+// TestStepWorker_LeaderChangeIsRepublishedWhenQueueIsFull pins a
 // queue-full policy that is NOT drop. OnLeaderUpdated maintains the Host's
 // isLeader mirror — the flag clients route writes by — so losing one leaves
 // ShardInfo permanently wrong. publishLeaderChange therefore commits its
