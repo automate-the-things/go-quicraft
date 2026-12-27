@@ -715,8 +715,8 @@ func (t *QUICTransport) reportWireVersionRefused(conn *quic.Conn, err error) {
 // exchange on conn when a PeerVerifier is set, bounded by DialTimeout and by
 // the connection's life. It reports whether conn may carry streams; a
 // refused peer's connection is closed with QUICErrPeerProof and a redacted
-// reason, and the refusal is reported. Without a verifier it reads nothing
-// and returns true.
+// reason, and the refusal is reported, OnPeerVerificationFailed included.
+// Without a verifier it reads nothing and returns true.
 func (t *QUICTransport) verifyInboundPeer(conn *quic.Conn) bool {
 	v := t.cfg.PeerVerifier
 	if v == nil {
@@ -727,6 +727,9 @@ func (t *QUICTransport) verifyInboundPeer(conn *quic.Conn) bool {
 	if err := verifyPeerInbound(ctx, conn, v, t.cfg.Wire); err != nil {
 		_ = conn.CloseWithError(QUICErrPeerProof, closeReasonRedacted)
 		t.reportPeerRefused(conn, err)
+		// A refused dial reaches OnPeerVerificationFailed with its
+		// connection report (connectionEvent); an inbound one here.
+		deliverEvent(t.peerVerificationEvent(remoteAddrOf(conn), err))
 		return false
 	}
 	return true

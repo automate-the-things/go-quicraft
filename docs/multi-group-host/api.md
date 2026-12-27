@@ -80,6 +80,7 @@ transport listener are running before it returns.
 | `WithMetrics(c)` | `MetricsCollector` | Metrics collection |
 | `WithLogger(l)` | `*slog.Logger` | Custom logger. Default: built from `LogConfig` |
 | `WithoutTransport()` | | No-op sender; messages are dropped. Single-node testing only |
+| `WithPeerVerifier(v)` | `PeerVerifier` | The one peer-verification hook every transport connection runs, in both directions, before any Raft message; see [Peer verification](../quic-transport/api.md#peer-verification). `NewHost` refuses a nil `v` (`ErrNilPeerVerifier`) and the option with `WithoutTransport` (`ErrPeerVerifierWithoutTransport`) |
 
 **At-rest encryption is stated, never defaulted.** Every host passes
 `WithBarrier`, `WithShardBarriers` or `WithoutEncryption`. `NewHost` returns
@@ -2547,6 +2548,7 @@ System events:
 | `OnNodeHostShuttingDown` | none | host shutdown started |
 | `OnConnectionEstablished` | `ConnectionInfo` | a QUIC connection to a peer was established |
 | `OnConnectionFailed` | `ConnectionInfo` | a QUIC connection to a peer failed to establish or was lost |
+| `OnPeerVerificationFailed` | `ConnectionInfo` | the peer-verification hook (`WithPeerVerifier`) refused a peer, inbound or outbound; `Err` is a `*PeerVerificationError` |
 | `OnSnapshotSendStarted` | `SnapshotInfo` | a snapshot transfer started |
 | `OnSnapshotSent` | `SnapshotInfo` | a snapshot transfer was sent |
 | `OnSnapshotSendAborted` | `SnapshotInfo` | a snapshot transfer was abandoned |

@@ -74,7 +74,7 @@ func netFaultSnapshotChunkWrite(from, to, stream uint64, final bool, write func(
 
 // netFaultSnapshotReceived tells the injector the receiver of the link
 // from->to received every chunk of the snapshot stream identified stream,
-// before its handler runs.
+// before the final chunk's rate-limit sleep and its handler run.
 func netFaultSnapshotReceived(from, to, stream uint64) {
 	netfault.SnapshotReceived(from, to, stream)
 }

@@ -513,8 +513,9 @@ func (t *QUICTransport) dialAndPool(target, want string) (*quic.Conn, func(), er
 
 // connectionEvent returns the report of a dial to target that settled with
 // conn (pooled) or err: its diagnostics, contained, and then
-// OnConnectionFailed (err != nil) or OnConnectionEstablished, isolated
-// (deliverEvent).
+// OnConnectionFailed (err != nil, preceded by OnPeerVerificationFailed when
+// the peer-verification exchange refused the peer) or
+// OnConnectionEstablished, isolated (deliverEvent).
 func (t *QUICTransport) connectionEvent(target string, conn *quic.Conn, err error) func() {
 	return func() {
 		supervise.LogContained(func() {
@@ -533,9 +534,17 @@ func (t *QUICTransport) connectionEvent(target string, conn *quic.Conn, err erro
 			return
 		}
 		if err != nil {
-			if cb := t.eventListener.OnConnectionFailed; cb != nil {
-				deliverEvent(func() { cb(config.ConnectionInfo{Address: target, Err: err}) })
+			// A dial the peer-verification exchange refused is reported
+			// as that first, then as the failed dial it also is.
+			var refused func()
+			if _, ok := errors.AsType[*PeerVerificationError](err); ok {
+				refused = t.peerVerificationEvent(target, err)
 			}
+			var failed func()
+			if cb := t.eventListener.OnConnectionFailed; cb != nil {
+				failed = func() { cb(config.ConnectionInfo{Address: target, Err: err}) }
+			}
+			deliverEvent(refused, failed)
 			return
 		}
 		if cb := t.eventListener.OnConnectionEstablished; cb != nil {
