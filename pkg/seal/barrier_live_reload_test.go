@@ -59,8 +59,8 @@ func TestRotateRefusesTheMaximumEpoch(t *testing.T) {
 	beforeState := cloneSealedRootKey(b.SealedRootKeyData())
 
 	next, err := b.Rotate(ctx)
-	if !errors.Is(err, ErrInvalidSealedEpoch) {
-		t.Fatalf("Rotate at the maximum epoch = (%d, %v), want ErrInvalidSealedEpoch", next, err)
+	if !errors.Is(err, ErrEpochExhausted) {
+		t.Fatalf("Rotate at the maximum epoch = (%d, %v), want ErrEpochExhausted", next, err)
 	}
 	if *persists != before {
 		t.Fatalf("Rotate at the maximum epoch persisted state %d time(s)", *persists-before)
@@ -79,7 +79,7 @@ func TestRotateRefusesTheMaximumEpoch(t *testing.T) {
 
 // TestRotateAtTheMaximumEpochWithAFullEpochSet pins the order of the two
 // refusals: a barrier at the largest epoch that also names MaxKnownEpochs
-// epochs reports ErrInvalidSealedEpoch, which no purge can clear, and not
+// epochs reports ErrEpochExhausted, which no purge can clear, and not
 // ErrKnownEpochsExhausted, which tells the caller to purge and retry.
 func TestRotateAtTheMaximumEpochWithAFullEpochSet(t *testing.T) {
 	ctx := context.Background()
@@ -92,8 +92,8 @@ func TestRotateAtTheMaximumEpochWithAFullEpochSet(t *testing.T) {
 	}
 
 	next, err := b.Rotate(ctx)
-	if !errors.Is(err, ErrInvalidSealedEpoch) || errors.Is(err, ErrKnownEpochsExhausted) {
-		t.Fatalf("Rotate at the maximum epoch with a full epoch set = (%d, %v), want ErrInvalidSealedEpoch", next, err)
+	if !errors.Is(err, ErrEpochExhausted) || errors.Is(err, ErrKnownEpochsExhausted) {
+		t.Fatalf("Rotate at the maximum epoch with a full epoch set = (%d, %v), want ErrEpochExhausted", next, err)
 	}
 	if next != 0 {
 		t.Fatalf("refused Rotate returned epoch %d, want 0", next)
@@ -111,7 +111,7 @@ func TestRotateAtTheMaximumEpochWithAFullEpochSet(t *testing.T) {
 
 // TestRotateAtTheMaximumEpochRefusesBeforeOpeningTheRootKey pins that the
 // refusal at the largest epoch comes before the root key is opened: with a
-// context already cancelled, Rotate still reports ErrInvalidSealedEpoch, not
+// context already cancelled, Rotate still reports ErrEpochExhausted, not
 // the cancellation the opening would return.
 func TestRotateAtTheMaximumEpochRefusesBeforeOpeningTheRootKey(t *testing.T) {
 	b, persists := newMaxEpochBarrier(t)
@@ -120,8 +120,8 @@ func TestRotateAtTheMaximumEpochRefusesBeforeOpeningTheRootKey(t *testing.T) {
 	cancel()
 
 	next, err := b.Rotate(ctx)
-	if !errors.Is(err, ErrInvalidSealedEpoch) || errors.Is(err, context.Canceled) {
-		t.Fatalf("Rotate at the maximum epoch with a cancelled context = (%d, %v), want ErrInvalidSealedEpoch", next, err)
+	if !errors.Is(err, ErrEpochExhausted) || errors.Is(err, context.Canceled) {
+		t.Fatalf("Rotate at the maximum epoch with a cancelled context = (%d, %v), want ErrEpochExhausted", next, err)
 	}
 	if *persists != before {
 		t.Fatalf("refused Rotate persisted state %d time(s)", *persists-before)

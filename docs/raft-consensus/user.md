@@ -1,7 +1,7 @@
 # Raft consensus: usage
 
 > **Status: NORMATIVE** · Scope: consensus behavior as an embedder experiences
-> it, through `pkg.Host` · Last verified: 2026-12-23
+> it, through `pkg.Host` · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 > Go blocks are fragments: they compile against the public API once `host`,
 > `ctx`, `shardID` and the other variables they name are in scope.
@@ -235,7 +235,8 @@ per announcement, and the next `OnLeaderUpdated` ends it. That covers the same
 leader re-elected at a higher term, which `OnLeaderLost` does not. Witnesses
 never receive it. `host.ShardReadReady(shardID)` returns the same
 `(leaderID, term, ready, err)` without blocking; `err` is set on a closed or
-draining host and on a witness, unknown, unloaded or failed shard. A paused shard
+draining host, on a witness, unknown, unloaded or failed shard, and on a replica
+whose configured witness role disagrees with the membership. A paused shard
 or a sealed barrier is not reported there: the read itself is refused.
 
 ## Diagnose a stuck shard
@@ -270,6 +271,8 @@ reads are waiting.
 
 **`ErrInvalidOperation` on a propose or a read**: the replica is a witness.
 Witnesses vote but store no log data, so they cannot propose or serve a read.
+A replica whose configured witness role disagrees with the membership refuses
+both the same way.
 From `SyncReadBuf` or `StaleReadBuf` on another replica, it means that the state
 machine's `Lookup` returned something other than a `[]byte`.
 See [`../membership-changes/user.md`](../membership-changes/user.md).

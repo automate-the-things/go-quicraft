@@ -331,9 +331,8 @@ func TestRepair_RefusesTheWrongBlockSize(t *testing.T) {
 // error in discardSegmentsAbove.
 //
 // The directory fsync that makes the orphan unlinks durable must not be
-// logged and swallowed. Inside recover() a swallowed failure would be masked by
-// a second, fatal directory fsync a few lines later; Repair has no such
-// backstop. It would therefore return a RepairResult naming the segments it
+// logged and swallowed. No later directory fsync would report it. Repair would
+// return a RepairResult naming the segments it
 // had deleted while the deletions might never reach the medium — and a crash
 // would then resurrect segments holding CRC-valid records ABOVE the offset the
 // operator authorized truncating at, whose stale HardState replays and lets
