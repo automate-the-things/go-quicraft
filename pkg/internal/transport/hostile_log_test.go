@@ -181,10 +181,9 @@ func TestConnectionCleanup_SurvivesHostileRecoveryLog(t *testing.T) {
 	}
 }
 
-// TestAcceptLoop_SurvivesAbnormalExits: the accept loop keeps admitting (and
-// refusing) connections after its own log handler — run inline for the
-// per-IP limit warning — panics, with the recovery's handler panicking or
-// exiting in turn, or calls runtime.Goexit.
+// TestAcceptLoop_SurvivesAbnormalExits: the accept loop keeps taking (and
+// refusing) connections after the log handler of its per-IP limit warning —
+// run on the contained-diagnostics worker — panics or calls runtime.Goexit.
 func TestAcceptLoop_SurvivesAbnormalExits(t *testing.T) {
 	type exitCase struct {
 		prefix string
@@ -195,10 +194,10 @@ func TestAcceptLoop_SurvivesAbnormalExits(t *testing.T) {
 		recoveredRecord = "panic recovered in acceptLoop"
 	)
 	cases := map[string]exitCase{
-		// The warning's handler panics; the iteration's recovery logs, and its
-		// handler panics too (the empty prefix selects anyOfHandler).
+		// The warning's handler panics, as would the handler of the iteration's
+		// recovery record (the empty prefix selects anyOfHandler).
 		"limit panic/log panic": {"", func() { panic("slog handler panicked") }},
-		// The warning's handler calls runtime.Goexit inside the accept loop.
+		// The warning's handler calls runtime.Goexit on the diagnostics worker.
 		"limit Goexit": {limitRecord, runtime.Goexit},
 	}
 	for name, c := range cases {
@@ -250,7 +249,7 @@ func TestAcceptLoop_SurvivesAbnormalExits(t *testing.T) {
 
 			var limited *atomic.Int32
 			if c.prefix == "" {
-				// Both records exit: the warning (inline in the loop) and the
+				// Either record's handler panics: the warning's and the
 				// recovery's own diagnostic.
 				limited = new(atomic.Int32)
 				prev := slog.Default()
