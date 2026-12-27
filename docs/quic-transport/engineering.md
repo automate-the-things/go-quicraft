@@ -30,16 +30,19 @@ authenticated. The properties that made QUIC the right substrate:
   head-of-line block another shard's heartbeats. (Each node dials the other
   independently, so a healthy pair normally holds two connections, one in each
   direction.)
-- **Session resumption.** The client config keeps a 256-entry LRU session cache,
-  so a reconnect can resume the TLS session and skip the certificate exchange
-  and its signatures. It does not save a round trip: a full QUIC handshake
-  already takes one, and this node never sends 0-RTT data.
+- **No session resumption.** No TLS session is resumed between members: the
+  client keeps no session cache and the server issues no session tickets, so
+  every connection, a reconnect included, is a full handshake that verifies the
+  chain against the current pool and, when `RevocationConfig` is set, checks the
+  leaf for revocation. A
+  reconnect costs one certificate flight and one handshake signature per side;
+  TLS 1.3 resumption without early data saves no round trip.
 
-0-RTT exists as a config knob (`Enable0RTT`) but buys this library nothing and
-is off by default. 0-RTT data is replayable (RFC 9001 §8), the dial path uses
-`Dial` rather than `DialEarly` so this node never *sends* early data, and the
-receive path refuses any message frame or snapshot that arrived over 0-RTT.
-Turning it on only opens a replay surface for non-quicraft clients.
+`Enable0RTT` has no effect. Early data needs a resumed TLS session, and members
+resume none, so no connection carries early data whatever the value. The option
+is still accepted and still requires `MTLSConfig`. The receive path still
+refuses any message frame or snapshot that arrived over 0-RTT, as a second line
+of defence: 0-RTT data is replayable (RFC 9001 §8).
 
 The transport is implemented in `pkg/internal/transport/` as a concrete
 `QUICTransport` type. There is no `Transport` interface: the `Host` holds
@@ -1469,17 +1472,32 @@ at-rest side.
   intra-cluster handshake under `GODEBUG=fips140=on`. No cipher suites are configured explicitly; TLS 1.3
   suite selection is left to `crypto/tls`. FIPS-mode *cipher* selection is a
   sealing-layer concern; see [Encryption](../seal-barrier/architecture.md).
-- **Session resumption**: the client keeps a
-  `tls.NewLRUClientSessionCache(256)`, so a reconnect can skip the certificate
-  exchange; it does not save a round trip. Revocation still applies on
-  resumption, because the callback is
-  `VerifyConnection` (below). Resumption is scoped to one set of TLS
-  material. Each `buildMTLSTLS` call gets its own client cache, and its server
-  config seals tickets with its own keys through `WrapSession`/`UnwrapSession`.
-  Without those hooks, `crypto/tls` would take the ticket keys from the
-  listener's base config instead of the config `GetConfigForClient` returned,
-  and a ticket would resume across `ReloadMTLS` without its chain being
-  checked against the new pool (`TestReloadMTLS_TicketsResumeOnlyWithinOnePair`).
+- **No session resumption**: the client config has no `ClientSessionCache` and
+  the server config sets `SessionTicketsDisabled`, so no ticket is issued or
+  offered and every handshake is a full one. The listener clones the server
+  config and `GetConfigForClient` returns it, so every path that serves a
+  handshake, before and after `ReloadMTLS`, has tickets disabled
+  (`TestMTLSConfig_NoTicketsNoCache`). A session can therefore never carry a
+  chain the current pool did not verify: every handshake verifies the chain
+  against the current pool. When `RevocationConfig` is set, every handshake also
+  runs `VerifyConnection`, which refuses a leaf that the checker's current
+  verdict calls revoked. That verdict can lag the CA: a cached OCSP `good` is
+  used for up to `OCSPCacheSeconds` (five minutes by default), less if the
+  response's `NextUpdate` comes first, and a new CRL file counts from the next
+  `CheckInterval` reload. Without `RevocationConfig` no leaf is
+  revocation-checked. The cost is the
+  certificate flight, one chain verification and one handshake signature per
+  side per reconnect; connections are pooled and long-lived, so it is paid on
+  reconnects only (a leaf key in hardware pays one hardware signature per
+  reconnect per direction). Mixed builds: a dialer that still keeps a cache is
+  offered no ticket, and a member that dials an acceptor that still issues
+  tickets keeps none, so both get a full handshake
+  (`TestNoResumption_CacheKeepingClientGetsFullHandshake`,
+  `TestNoResumption_ProductionClientIgnoresTickets`,
+  `TestReloadMTLS_NoResumptionBeforeOrAfterReload`,
+  `TestCloseMember_ReconnectIsFullHandshake`). With no resumed session there is
+  no early data either, whatever `Enable0RTT` says
+  (`TestEnable0RTTYieldsNoEarlyData`).
 - **Live reload**: the server config, client config and own leaf form one
   `tlsPair` in an `atomic.Pointer`. The listener is created once with
   `GetConfigForClient` returning the current pair's server config. Each dial
@@ -1521,9 +1539,9 @@ and a total handshake outage when revocation is enforced.
 
 **Certificate revocation.** When `RevocationConfig` is set, a `VerifyConnection`
 callback is installed on both the server and client `tls.Config`.
-`VerifyConnection` (rather than `VerifyPeerCertificate`) is used deliberately
-because it runs on **all** connections including resumed TLS sessions, so
-revocation is still enforced on session resumption.
+`VerifyConnection` runs on every handshake, and every handshake is a full one
+(no session is resumed between members), so every connection, a reconnect
+included, is revocation-checked.
 
 - **Empty peer-certificate sets fail closed.** `ErrNoPeerCertificate` is
   returned rather than nil. Mandatory mTLS makes this unreachable today, but
@@ -1628,8 +1646,8 @@ handed the local API, so a malicious joiner never runs it. The enforcing
 counterpart is on the receive path.
 
 **Inbound peers with a promiscuous certificate are refused at accept.**
-`refuseInboundPromiscuousCert` runs on every accepted connection, including
-resumed TLS sessions, since `Accept` yields every inbound connection regardless,
+`refuseInboundPromiscuousCert` runs on every accepted connection, since
+`Accept` yields every inbound connection,
 and closes it with `QUICErrPromiscuousCert` (`0x5`) when the peer's verified
 leaf **also covers this node's own host**. A certificate that covers this member
 covers every member, so its holder can satisfy the address binding for any
@@ -1781,7 +1799,7 @@ is dropped at Debug level and counted as `unresolved_target`.
 | `SendBatchMaxSize`              | int           | 64 KB          | Initial capacity of pooled send buffers; it does not cap a batch |
 | `UDPRecvBufSize`                | int           | 7 MB           | `SO_RCVBUF`; 0 takes the default, a negative value skips the `setsockopt`, but `quic-go` still tries to raise a smaller buffer to 7 MiB |
 | `UDPSendBufSize`                | int           | 7 MB           | `SO_SNDBUF`; 0 takes the default, a negative value skips the `setsockopt`, but `quic-go` still tries to raise a smaller buffer to 7 MiB |
-| `Enable0RTT`                    | bool          | false          | 0-RTT reconnection; replayable, and the receive path refuses 0-RTT frames anyway |
+| `Enable0RTT`                    | bool          | false          | No effect: members resume no TLS session, so there is no early data; still accepted, still requires `MTLSConfig` |
 | `DisableCompression`            | bool          | false          | Disable Snappy compression           |
 | `TransportDisabled`             | bool          | false          | Skip mTLS validation and skip building the transport (same effect as `WithoutTransport()`) |
 

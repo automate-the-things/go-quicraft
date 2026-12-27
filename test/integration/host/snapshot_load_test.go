@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
+	"github.com/jeremyhahn/go-quicraft/test/applyorder"
 )
 
 // snapshotLoadShardConfig creates a per-shard config with very aggressive
@@ -57,7 +58,7 @@ func TestHostAPI_SnapshotUnderLoad_ConcurrentWriters(t *testing.T) {
 	t.Logf("leader elected at node[%d] with SnapshotEntries=50, CompactionOverhead=10", leaderIdx)
 
 	// Warmup write to establish a committed entry at the current term.
-	proposeToLeader(t, cluster, shardID, encodeKVPut("warmup", "ok"), defaultTimeout)
+	proposeToLeader(t, cluster, shardID, applyorder.EncodeKVPut("warmup", "ok"), defaultTimeout)
 
 	const (
 		numWriters       = 4
@@ -98,7 +99,7 @@ func TestHostAPI_SnapshotUnderLoad_ConcurrentWriters(t *testing.T) {
 					defer retryTicker.Stop()
 					defer retryDeadlineTimer.Stop()
 					for {
-						_, wErr := tryProposeToLeader(cluster, shardID, encodeKVPut(key, value), defaultTimeout)
+						_, wErr := tryProposeToLeader(cluster, shardID, applyorder.EncodeKVPut(key, value), defaultTimeout)
 						if wErr == nil {
 							successCount.Add(1)
 							pairsCh <- kvPair{key: key, val: value}

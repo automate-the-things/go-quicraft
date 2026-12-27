@@ -817,10 +817,17 @@ Host.Close()
   |     and joined into Close's error
   |  3. Stop key rotation: close(keyRotStopC), <-keyRotDone
   |  4. Stop the pending-request sweeper: close(sweepStopC), <-sweepDone
-  |  5. Close the leader-exec router: local callers get ErrStopped, handlers
+  |  5. Close the leader-exec router: local callers still waiting get
+  |     ErrStopped, whatever their handler returns later; handlers
   |     serving remote callers see their context end, and Close waits for them;
-  |     a remote caller whose handler ended so is answered as deposed and
-  |     retries on the next leader
+  |     a remote caller whose handler returned its context's error is
+  |     answered as deposed and retries on the next leader, as is any
+  |     result once the replica no longer leads the term (Close hands
+  |     leadership over first). Close refused host calls at step 1, so a
+  |     handler that returns another error (an ErrClosed from a host call)
+  |     while the replica still leads is a handler failure: the caller,
+  |     local or remote, gets *LeaderHandlerError, except a local caller
+  |     whose wait this step ended first
   |  6. engine.Stop() (ordered, below), then wait for wire-version switches
   |     in progress
   |  7. transportSender.Wait(): join snapshot sends the step workers started
@@ -1323,7 +1330,7 @@ default is a trap:
 | `HostConfig.NoSyncWAL` | false | tests and container benchmarks only; outside a test binary `Validate` refuses it with `ErrNoSyncWALOutsideTest`, in one it logs a warning |
 | `HostConfig.KeyRotationInterval` | 0 | no scheduled rotation; 24h is a reasonable production value. Budget-driven rotation runs whenever a barrier is configured |
 | `HostConfig.MaxRetainedEpochs` | 0 (no purge after a rotation) | see [seal-barrier](../seal-barrier/user.md) |
-| `Config.SnapshotEntries` | 100000 | zero selects the default; use `config.SnapshotsDisabled` |
+| `Config.SnapshotEntries` | 100000 | zero selects the default; use `config.SnapshotsDisabled`, and for manual snapshots only also set `Config.SnapshotLogBytes` to `config.NoLimit` |
 | `Config.SessionExpiryEntries` | 100000 | zero selects the default; use `config.SessionExpiryDisabled` |
 | `Config.CheckQuorum`, `PreVote` | nil = enabled | use `config.BoolPtr(false)` to disable; each logs a warning |
 | `Config.OrderedConfigChange` | nil = enabled | no effect: membership changes are always serialised; `config.BoolPtr(false)` is accepted and logs a warning |

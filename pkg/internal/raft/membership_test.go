@@ -1077,7 +1077,7 @@ func TestLeaderRejectsConfigChangeWhileAnEarlierOneIsUnapplied(t *testing.T) {
 		Entries: []proto.Entry{{Type: proto.EntryConfigChange, Cmd: buf}},
 	})
 
-	if !errors.Is(err, ErrPendingConfigChange) {
+	if !refusedAsPending(err) {
 		t.Fatalf("leader ACCEPTED a second config change (err=%v) while the one at "+
 			"index %d is still unapplied (processed=%d). The single-pending "+
 			"invariant handleLeaderPropose documents is not enforced: Peer.Commit "+

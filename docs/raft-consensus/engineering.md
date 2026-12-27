@@ -2011,11 +2011,13 @@ front-truncation. `resizeIfNeeded()` drops an empty buffer. Otherwise it copies
 the live entries into a new array when the commands of the truncated entries
 add up to at least 64 KiB and to at least the size of the live slots it copies,
 so after each apply the array holds fewer bytes of applied commands than the
-larger of the two, and applying N entries copies O(N) slots in all. The old
-slots are not cleared, because slices already handed out may still read them;
+larger of the two, and the slot bytes such a copy moves never exceed the
+command bytes it releases: over a log of large commands the copies together
+are bounded by its command bytes, not by its entry count. The old slots are not cleared, because slices already handed out may still read them;
 the old array is freed with the last such slice. Apart from commands, the copy
 waits until the truncated prefix is at least 512 entries and at least twice the
-live count. The new array has at least 128 slots and keeps
+live count, so such a copy moves at most half the slots dropped since the
+last one. The new array has at least 128 slots and keeps
 `minEntrySliceFreeSize` (64) free.
 
 ### Term resolution

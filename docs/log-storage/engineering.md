@@ -437,6 +437,7 @@ Each logical record starts with a one-byte payload type.
 | `0x0e` | `payloadTypeSnapshot` | current | snapshot metadata, policy tail with the committed `WireVersion` |
 | `0x0f` | `payloadTypeLogHold` | current | log hold, 40 bytes; all-zero ends the hold |
 | `0x10` | `payloadTypeRelocate` | current | relocation: a stopped node's new `DataDir` and snapshot path |
+| `0x11` | `payloadTypeSegmentLink` | planned ([#1463](../plans/1463.md)) | segment link, 16 bytes: the segment before this one and where it ended |
 
 **The rule for changing a layout.** A record layout is never changed under an
 existing payload type. The new layout takes the next free byte. From
@@ -612,6 +613,36 @@ it. A record without the bootstrap flag is not held for a missing bootstrap,
 since a node without one is relocated by design. A half no later record replaces is
 refused at the open with `ErrRelocateRecordUnresolved` (wrapped in a
 `RelocateError` naming the node), unless the node is retired.
+
+Planned ([plan #1463](../plans/1463.md), slice `segment-link`): **Segment link**
+(`0x11`, `payloadTypeSegmentLink`), fixed width:
+
+```
+[PrevSegmentID:8][PrevEnd:8]                                       = 16 bytes
+```
+
+The first record of every segment. It is written in front of the segment's
+first other record and flushed by the same `fdatasync`, so a segment without
+records has none. `PrevSegmentID` is the highest lower segment that holds a
+record, and `PrevEnd` is where that segment ended: its acknowledged end, the
+file offset after its last record, sync marks not counted. Both are zero when no
+lower segment holds a record. The record is framed, sealed and bound to its
+position like every other. It adds its epoch to the segment's and pins no
+segment. A batch that is rolled back after a rotation takes the link with it, and
+the next write to the segment writes a new one with the end the rollback left.
+A link of another length, one that is not the first record of its segment, one
+that names its own or a higher segment, or one with only one zero field is
+refused at the open with `ErrTruncatedSegmentLinkRecord`.
+
+`Open` compares each link with the segment it names. When that segment's last
+record ends before `PrevEnd`, the open is refused with
+`ErrNonFinalSegmentCorruption`, and the error names that segment and the end of
+its last record. The node's replicas are then
+[replaced under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost)
+(Raft thesis, section 3.8), or `waldb.Repair` is authorized for the named
+segment. When the named segment was garbage collected, there is nothing to
+compare. A segment without a link, as 1.0.0-rc.2 writes it, opens; every segment
+the new build writes carries one.
 
 ## Write path
 
@@ -1049,6 +1080,14 @@ the DEK go while the segment reappears, and the next restart would fail with
 but not yet counted in the floor holds its epoch in the barrier, so a purge in
 between cannot take its DEK.
 
+The rule holds at open too. A directory listing alone proves no removal: after a
+failed flush and a restart of the process on the same boot, it can miss a
+segment that a crash would bring back. So an open flushes the directory of every
+WAL shard that has segments before `Open` returns, and no caller can read
+`MinLiveEpoch` before that. The flush comes after the open has created the
+shard's new active segment, so the directory has a new change to write. A flush
+that fails fails the open.
+
 ### Compaction by stored log bytes
 
 The engine compacts a shard whose stored log passes `Config.SnapshotLogBytes`,
@@ -1260,6 +1299,13 @@ non-final, and the open after that would refuse it.
 - Under `noSync`, truncation is permitted anywhere in the highest-numbered
   segment, since nothing was ever acknowledged. Damage in a lower segment is
   still refused with `ErrNonFinalSegmentCorruption`.
+
+Planned ([plan #1463](../plans/1463.md), slice `segment-link`): each new segment
+starts with a record that names the segment before it and its acknowledged end
+([Record layouts](#record-layouts), `0x11`). A lower segment that ends before
+that point is refused with `ErrNonFinalSegmentCorruption`. An ordinary crash
+does not produce this: a segment is synced in full before the next one is
+created.
 
 ### Recovery error reference
 

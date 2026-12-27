@@ -44,6 +44,7 @@ func (f *releaseFixture) commitGateScripts(heading, disk, selector string) {
 // release before VERSION is written, before any commit or tag. The control
 // case changes nothing and must publish, so a refusal means something.
 func TestReleaseUsesOneCheckedCommit(t *testing.T) {
+	t.Parallel()
 	const maintainer = "release@example.invalid"
 	key, pub := newSigningKey(t)
 
@@ -74,6 +75,7 @@ func TestReleaseUsesOneCheckedCommit(t *testing.T) {
 				continue
 			}
 			t.Run(tc.target+"/"+sc.name, func(t *testing.T) {
+				t.Parallel()
 				f := newReleaseFixture(t, true)
 				f.signWith(maintainer, key, true, true)
 				signers := writeSigners(t, maintainer+" "+pub)
@@ -178,6 +180,7 @@ func TestReleaseIgnoresAnInheritedUpgradeGate(t *testing.T) {
 // the wrong form, a missing allowed-signers file) or for a dirty tree leaves
 // no record behind, so no later run reads it.
 func TestReleasePreflightRemovesTheOldRecordFirst(t *testing.T) {
+	t.Parallel()
 	for _, target := range []struct{ name, version, wrongForm, heading string }{
 		{"release", "v0.9.5", "v0.9.5-rc.2", "\n## [0.9.5] - 2026-01-02\n\n- fixture stable\n"},
 		{"release-candidate", "v0.9.5-rc.2", "v0.9.5", "\n## [0.9.5-rc.2] - 2026-01-02\n\n- fixture rc\n"},
@@ -194,6 +197,7 @@ func TestReleasePreflightRemovesTheOldRecordFirst(t *testing.T) {
 			{name: "dirty tree", version: target.version, dirty: true, want: "working tree not clean"},
 		} {
 			t.Run(target.name+"/"+tc.name, func(t *testing.T) {
+				t.Parallel()
 				f := newReleaseFixture(t, true)
 				appendFile(t, filepath.Join(f.dir, "CHANGELOG.md"), target.heading)
 				f.git("add", ".")
@@ -318,6 +322,7 @@ func TestReleaseRefusesAnUnreadableTreeState(t *testing.T) {
 // a valid version, is refused, though one of its lines is of the target's
 // form.
 func TestReleaseVersionIsOneWholeLine(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ target, version string }{
 		{"release", "v0.9.5"},
 		{"release-candidate", "v0.9.5-rc.2"},
@@ -329,6 +334,7 @@ func TestReleaseVersionIsOneWholeLine(t *testing.T) {
 			tc.version + " junk",
 		} {
 			t.Run(tc.target+"/"+strconv.Quote(bad), func(t *testing.T) {
+				t.Parallel()
 				f := newReleaseFixture(t, true)
 				f.pushMain()
 				before := f.version()

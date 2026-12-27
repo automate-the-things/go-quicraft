@@ -380,8 +380,10 @@ func requireNoItImage(t *testing.T, dir, cause string) {
 // image, from the working tree only and from the index too: Docker's COPY
 // would fail on it, so there is no image for a tag to name.
 func TestIntegrationTagFailsOnAMissingInput(t *testing.T) {
+	t.Parallel()
 	for _, in := range makeWords(t, repoRoot, "IT_INPUTS", os.Environ()) {
 		t.Run(in, func(t *testing.T) {
+			t.Parallel()
 			cause := in + " is missing"
 			if in == "scripts/tool-pins.sh" {
 				cause = in // the Makefile includes it, so make itself stops first
@@ -429,6 +431,7 @@ func TestIntegrationTagFailsOnAFailedListingOrHash(t *testing.T) {
 // under pkg or test: the tag changes when Docker's copy does, by .dockerignore
 // and not by .gitignore, and stays when it does not.
 func TestIntegrationTagFollowsWhatDockerCopies(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, file string
 		remove     bool
@@ -447,6 +450,7 @@ func TestIntegrationTagFollowsWhatDockerCopies(t *testing.T) {
 		{name: "file no stage copies", file: "scripts/unused.sh"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			dir := itTagTree(t)
 			before := itImage(t, dir)
 			if tc.remove {
@@ -478,6 +482,7 @@ func symlinkTreePath(t *testing.T, dir, f, text string) {
 // TestIntegrationTagSeesASymlinkAsASymlink: Docker copies a link under pkg or
 // test as a link, so the tag follows its text and not its target's bytes.
 func TestIntegrationTagSeesASymlinkAsASymlink(t *testing.T) {
+	t.Parallel()
 	const link = "pkg/a/link.go"
 	for _, tc := range []struct {
 		name, text string
@@ -502,6 +507,7 @@ func TestIntegrationTagSeesASymlinkAsASymlink(t *testing.T) {
 		}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			dir := itTagTree(t)
 			without := itImage(t, dir)
 			symlinkTreePath(t, dir, link, tc.text)
