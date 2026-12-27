@@ -313,7 +313,7 @@ func TestBuildMTLSTLSPairForConfig(t *testing.T) {
 	}
 }
 
-// TestDialConnectionResolveFailure verifies that dialConnection handles
+// TestDialConnectionResolveFailure verifies that dialAndPool handles
 // address resolution failure correctly.
 func TestDialConnectionResolveFailure(t *testing.T) {
 	handler := newTestHandler()
