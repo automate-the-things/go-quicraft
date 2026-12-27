@@ -679,8 +679,8 @@ be re-encrypted under a new AES-GCM barrier.
 
 ## Run without encryption
 
-`NewNoneStrategy()` gives you `StrategyNone`: the identity encrypter, which
-preserves the 8-byte epoch prefix so downstream readers stay well-formed but
+`NewNoneStrategy()` gives you `StrategyNone`: a pass-through encrypter, which
+adds an 8-byte zero epoch prefix so downstream readers stay well-formed but
 encrypts nothing. Snapshot artifacts are then protected only by their recorded
 length and xxhash64, and WAL records only by CRC32: both detect accidental
 corruption, not tampering.
@@ -735,6 +735,14 @@ process must own a sealed blob at a time; the fence detects the violation but is
 `Host` already holds an exclusive lock on its `NodeHostDir` and `WALDir`
 (`ErrDirLocked`), which covers a blob persisted inside them; a blob persisted
 anywhere else needs its own exclusive lock or a compare-and-swap persister.
+
+**`*StatePersistError` with `Op` `"claim"` from `Unseal`**: your
+`StatePersister` returned an error while `Unseal` claimed the blob, and the
+barrier stays sealed. The persister may still have stored the blob. Call
+`Unseal` again on the same barrier once storage works; do not load the blob
+again with `SetSealedRootKey` first. If this barrier was unsealed before in
+the same process, the stored claim then looks like a second process and the
+barrier answers `ErrBarrierSuperseded`; restart the process in that case.
 
 **`ErrLiveReloadKeyChange`**: you called `SetSealedRootKey` on an unsealed
 barrier with a blob that its loaded root key does not verify, or with one that
