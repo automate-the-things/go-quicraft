@@ -1,6 +1,6 @@
 # go-quicraft roadmap
 
-> **Status: REFERENCE** · Scope: the order in which the SPEC features are built · Last verified: 2026-12-26
+> **Status: REFERENCE** · Scope: the order in which the SPEC features are built · Last verified: 2026-12-27
 
 Every line names the [SPEC](docs/SPEC.md) feature it belongs to. The features
 across Complete, Now, Next, Later and Future are exactly the SPEC feature table.
@@ -20,9 +20,10 @@ model or client of its own ([SPEC](docs/SPEC.md#boundaries)).
 - [`v1.0.0 release candidate`](../../milestone/4): open, the current milestone.
   Two of its seven rows are shipped. What must be true for the candidate, and
   the evidence: [release/engineering.md](docs/release/engineering.md).
-- `v1.0.0 bar`: waits on a public release of go-enclave and on
-  go-trusted-platform ([SPEC](docs/SPEC.md#release-criteria)).
-- `Dev complete` and `Working fundamentally`: closed.
+- `v1.1.0`, the first stable version, has no milestone yet: it waits on a public
+  release of go-enclave and on go-trusted-platform
+  ([SPEC](docs/SPEC.md#release-criteria)).
+- `Dev complete`, `Working fundamentally` and `v1.0.0 bar`: closed.
 
 ## Complete
 
@@ -64,7 +65,7 @@ model or client of its own ([SPEC](docs/SPEC.md#boundaries)).
 
 The open rows of the `v1.0.0 release candidate` milestone, in order:
 
-- **lost-log-replica** — a replica that restarts without acknowledged entries never helps elect a leader that lacks committed entries — [#1463](../../issues/1463) — open
+- **lost-log-replica** — a replica that restarts with less than it had acknowledged takes no part in the shard under its replica ID; a new replica with a new ID replaces it — [#1463](../../issues/1463) — open
 - **log-memory-bounds** — a byte limit, on by default, on Raft log and send-queue memory; reaching it refuses proposals with `ErrSystemBusy` — [#1464](../../issues/1464) — open
 - **rolling-upgrade-proof** — the two-build upgrade test gates transport, wire-type and version-switch changes and each release candidate — [#1465](../../issues/1465) — open
 - **consensus-fault-evidence** — linearizability checked against live replicas under network faults, membership changes, snapshot recovery and transfer — [#1466](../../issues/1466) — open
@@ -82,6 +83,8 @@ Open work on shipped rows:
 - `log-storage` — each new segment names the segment before it and where that one ended — [#1463](../../issues/1463) — open; slice `segment-link` of `lost-log-replica`'s plan
 - `quic-transport`, `seal-barrier` — TLS, QUIC, certificate and revocation checks and the barrier follow the current text of each pinned standard; the references index names its updates and errata — [#2042](../../issues/2042) — open
 - `seal-barrier` — the program is told the new epoch after every finished key rotation — [#1659](../../issues/1659) — open
+- `shard-pause` — a snapshot recovery refused only because the barrier is sealed is not counted as a failed attempt — [#2020](../../issues/2020) — open
+- `release` — alphas keep their `v1.0.N-alpha` numbers when a candidate is tagged — [#1720](../../issues/1720) — open
 
 ## Next
 
@@ -100,6 +103,6 @@ No SPEC feature is future.
 
 ## Dependencies
 
-- Up: go-enclave. [`go.mod`](go.mod) requires v0.13.19-alpha; v1.1.0 needs a public release of it.
+- Up: go-enclave. [`go.mod`](go.mod) requires v0.13.24-alpha; v1.1.0 needs a public release of it.
 - Down: go-qrdb. Its `go.mod` is the source of truth for the go-quicraft version it uses.
 - Standards watch: draft-irtf-cfrg-xchacha, pinned at -03 (`AlgXChaCha20Poly1305`) — [pkg/seal](pkg/seal); copy in [docs/references/](docs/references/README.md)
