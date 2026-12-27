@@ -288,5 +288,5 @@ and all of B and C again.
 |---|---|---|---|
 | 19 | go-enclave has a public release: its types are part of go-quicraft's public API | The release | no |
 | 20 | Nothing but `VERSION`, the changelog and `docs/` changed since `<rc>` | `scripts/check-rc-evidence.sh`, run by `make release`. If anything else changed, cut a new candidate and repeat B and C | yes |
-| 21 | Formats are frozen from this release | `TestWireLayoutGolden`, and a disk-format gate that treats v1.1.0 as the frozen baseline | only `TestWireLayoutGolden` |
+| 21 | Formats are frozen from this release | `TestWireLayoutGolden`, and `scripts/check-disk-format.sh`, run by `make release` and `make release-candidate` against the newest release or candidate tag, which is v1.1.0 for the release after it | yes |
 | 22 | The owner signs off | Then `make release VERSION=v1.1.0` | by hand |
