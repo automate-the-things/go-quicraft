@@ -354,7 +354,8 @@ func NewCachedDiskStateMachine(inner DiskStateMachine, cfg CacheConfig) (*Cached
 - Affected keys are invalidated before the inner `Update` and repopulated after,
   so a racing `Lookup` gets a miss, not a stale hit. An `Update` error leaves
   them invalidated.
-- The cache is cleared on `Open`, `RecoverFromSnapshot` and `Close`. Values are
+- The cache is cleared on `Close` and on an `Open` or `RecoverFromSnapshot` that
+  succeeds. Values are
   copied on the way in and out.
 - `GetHash` delegates to the inner store, or returns `*InvalidCacheConfigError`
   if it does not implement `Hasher`.
@@ -886,7 +887,8 @@ These live in the internal package to avoid an import cycle with `pkg`.
 - A panic in `RecoverFromSnapshot` on a running shard is recovered by the
   snapshot worker and fails the shard with an `*SMPanicError`.
 - A panic in `Sync`, `PrepareSnapshot` or `SaveSnapshot` during a save fails
-  only the save: the shard keeps running, and the requester gets a
+  only the save: none of them applies an entry, so the shard keeps running, and
+  the requester gets a
   `*SnapshotSavePanicError` inside its save error, which does not match
   `ErrShardFailed`.
 - A panic in `Lookup`, `NALookup`, `GetHash`, `Open`, `Close` or the

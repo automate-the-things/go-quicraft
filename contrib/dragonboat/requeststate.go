@@ -345,7 +345,8 @@ type RequestState struct {
 
 	// shardID records the shard this request belongs to. This is used
 	// by ReadLocalNode to query the correct shard after ReadIndex
-	// resolves. Set by WrapRequestStateForShard.
+	// resolves. The internal constructors newWrappedRequestState and
+	// wrapSnapshotRequestState set it.
 	shardID uint64
 
 	// resolved holds the pre-resolved result for synchronous operations
@@ -467,8 +468,8 @@ func WrapRequestState(inner *quicraft.RequestState, notifyCommit bool) *RequestS
 }
 
 // WrapRequestStateForShard wraps a quicraft RequestState with an
-// explicit shardID. Used by ReadIndex so that ReadLocalNode can
-// determine which shard to query.
+// explicit shardID, which ReadLocalNode uses to determine which shard to
+// query.
 func WrapRequestStateForShard(inner *quicraft.RequestState, shardID uint64, notifyCommit bool) *RequestState {
 	return wrapRequestState(inner, shardID, nil, notifyCommit)
 }
@@ -482,9 +483,9 @@ func WrapRequestStateWithCancel(inner *quicraft.RequestState, cancel context.Can
 }
 
 // WrapRequestStateForShardWithCancel wraps a quicraft RequestState with
-// an explicit shardID and an associated context cancel function. Used by
-// ReadIndex so that ReadLocalNode can determine which shard to query,
-// while ensuring the context outlives the async operation.
+// an explicit shardID, which ReadLocalNode uses to determine which shard to
+// query, and an associated context cancel function, invoked when Release()
+// is called so that the context outlives the async operation.
 func WrapRequestStateForShardWithCancel(inner *quicraft.RequestState, shardID uint64, cancel context.CancelFunc, notifyCommit bool) *RequestState {
 	return wrapRequestState(inner, shardID, cancel, notifyCommit)
 }
@@ -707,10 +708,11 @@ func newAsyncOpRequestState(cancel context.CancelFunc, op func() RequestResult) 
 	return rs
 }
 
-// SysOpState wraps quicraft's RequestState for system operations such as
-// membership changes and snapshot requests. In dragonboat v4, SysOpState
-// signals completion via a closed struct{} channel, not a RequestResult
-// channel.
+// SysOpState is what NodeHost.RequestCompaction returns, already complete
+// and with no inner request; membership changes and snapshot requests return
+// a *RequestState. WrapSysOpState builds one over a quicraft RequestState. As
+// in dragonboat v4, SysOpState signals completion via a closed struct{}
+// channel, not a RequestResult channel.
 type SysOpState struct {
 	inner *quicraft.RequestState
 

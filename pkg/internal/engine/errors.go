@@ -690,9 +690,12 @@ func (e *NodeNotLoadedError) Error() string {
 
 // MessageHandleError describes a failure of Peer.Handle to process an
 // incoming Raft message. Nothing returns it today: an error from Peer.Handle
-// is logged at WARN by the step worker, or at DEBUG when it is a refusal for
-// full log memory. A logged WARN typically indicates a message from a stale
-// term, an unknown sender, or a corrupted message.
+// is logged, at a level that depends on the path. For a message handled from
+// the inbox (drainAndHandleInbox) a refusal for full log memory
+// (raft.ErrLogMemoryFull) is logged at DEBUG and every other error at WARN.
+// For a message held while a commit was pending (commitPendingPhase1Locked,
+// commitPendingPhase2Locked) every error is logged at WARN, that refusal
+// included.
 type MessageHandleError struct {
 	ShardID   uint64
 	ReplicaID uint64

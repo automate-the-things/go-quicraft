@@ -2,7 +2,7 @@
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg/session.go`,
 > `pkg/internal/session`, and the session fields of `pkg/proto` ·
-> Last verified: 2026-12-23
+> Last verified: 2026-12-25
 > Conflicts with this document are defects. Fix them here first.
 
 Client sessions give at-most-once proposal delivery by tracking
@@ -98,9 +98,10 @@ reservation (the series number, 0 when idle):
 
 `CloseSession(ctx, shardID, session)` refuses a disk state machine shard, a nil
 session (`ErrInvalidOperation`) and a session failing `ValidForSessionOp`
-(no-op or wrong shard: `ErrInvalidSession`). It then sets the series to
-`SeriesIDForUnregister` and proposes, returning the `RequestState`. Every
-replica removes the session, its cached responses and its owner slot.
+(no-op or wrong shard: `ErrInvalidSession`). On a witness replica, or on one
+the membership lists as a witness, it returns `ErrInvalidOperation` and leaves
+the session as it was. Otherwise it sets the series to `SeriesIDForUnregister`
+and proposes, returning the `RequestState`. Every replica removes the session, its cached responses and its owner slot.
 
 ## Sentinels and entry detection
 

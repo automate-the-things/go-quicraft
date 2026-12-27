@@ -47,9 +47,9 @@ func craftedBatchHeader(reqCount uint32) []byte {
 
 // TestMessageBatch_UnmarshalFrom_CountExceedsBuffer asserts that a request
 // count the remaining buffer cannot possibly hold is rejected before the
-// []Message is allocated. Before the length cross-check, this 32-byte payload
+// []Message is allocated. Before the length cross-check, this 40-byte payload
 // allocated ~2.88 MB (10000 * 288-byte Message) and then returned
-// ErrBufferTooSmall — a ~90,000x amplification over the frame length the
+// ErrBufferTooSmall — a ~72,000x amplification over the frame length the
 // transport's receive-memory budget charges.
 func TestMessageBatch_UnmarshalFrom_CountExceedsBuffer(t *testing.T) {
 	buf := craftedBatchHeader(MaxMessagesPerBatch)

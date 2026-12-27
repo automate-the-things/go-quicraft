@@ -281,9 +281,9 @@ func (t *QUICTransport) acceptLoopIteration(sem chan struct{}, ipTracker *ipConn
 	// why it is answered once per connection rather than per message.
 	//
 	// The handshake has completed by the time Accept returns, so the peer
-	// certificate is verified and present here, and this runs on RESUMED
-	// sessions too — Accept yields every inbound connection regardless of
-	// whether its TLS session was resumed.
+	// certificate is verified and present here. Every inbound connection is a
+	// full handshake (no TLS session is resumed between members), and Accept
+	// yields each one, so this runs on every connection.
 	refuse := t.refuseInboundPromiscuousCert
 	if t.inboundRefusalForTest != nil {
 		refuse = t.inboundRefusalForTest
@@ -579,34 +579,6 @@ func (t *QUICTransport) handleStream(inboundConn *quic.Conn, stream *quic.Stream
 				defer func() { <-snapSem }()
 				t.handleSnapshotStream(inboundConn, stream, length)
 			}()
-			return
-		}
-
-		// 0-RTT early data is REPLAYABLE by definition (RFC 9001 §8): an
-		// on-path attacker who captured a 0-RTT flight can re-inject it
-		// arbitrarily many times. The SNAPSHOT branch above already refuses it
-		// (processSnapshotHeader, with its own rejection accounting); a
-		// MessageBatch is no more replay-safe just because raft happens to be
-		// idempotent for most message types — that is a property of another
-		// package which this one neither enforces nor can check.
-		//
-		// Checked here rather than at the top of handleStream so the snapshot
-		// path keeps producing its own, more specific rejection. Used0RTT is a
-		// connection property, so this is a cheap repeated read, not a new
-		// handshake decision.
-		//
-		// 0-RTT is default-off, and this node never SENDS early data
-		// (dialAndPool uses Dial, not DialEarly), so enabling it today buys
-		// latency only for non-quicraft clients — all risk, no benefit.
-		if inboundConn != nil && inboundConn.ConnectionState().Used0RTT {
-			cnt := t.zeroRTTRefusals.Add(1)
-			if LogSampled(&t.lastZeroRTTLog, protocolViolationLogInterval) {
-				slog.Warn("message frame refused: arrived over 0-RTT early "+
-					"data, which is replayable",
-					"remote", remoteAddrOf(inboundConn),
-					"total", cnt,
-				)
-			}
 			return
 		}
 
@@ -1381,17 +1353,6 @@ func (t *QUICTransport) processSnapshotHeader(inboundConn *quic.Conn, r io.Reade
 	if maxChunks := t.snapshotRecv.maxAdmissibleChunkCount(); hdr.ChunkCount > maxChunks {
 		t.snapshotRecv.rejectSnapshotStream(snapshotRejectMalformed, "declared chunk count exceeds bound", &hdr,
 			&SnapshotChunkCountError{Declared: hdr.ChunkCount, Max: maxChunks})
-		return
-	}
-
-	// Reject snapshots delivered over a 0-RTT (early-data) connection.
-	// 0-RTT data is replayable per RFC 9001 §8: an attacker who captured
-	// a snapshot flight could replay it to re-inject stale state. The
-	// snapshot path persists to disk and feeds InstallSnapshot into raft,
-	// so unlike idempotent Raft RPCs it must not run on replayable early
-	// data. (0-RTT is default-off; this is defense-in-depth when enabled.)
-	if inboundConn != nil && inboundConn.ConnectionState().Used0RTT {
-		t.snapshotRecv.rejectSnapshotStream(snapshotRejectPolicy, "received over 0-RTT (replayable early data)", &hdr, nil)
 		return
 	}
 

@@ -20,7 +20,51 @@ import (
 	"testing"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
+	"github.com/jeremyhahn/go-quicraft/test/testpki"
 )
+
+// steadyWitnessRTTMillis gives the shard a one second election timeout. With
+// the 200 ms of newWitnessPolicyCluster a scheduling delay deposes the leader
+// between a change's proposal and its answer: the caller is told "not leader"
+// for a change that commits, and proposing it again is refused.
+const steadyWitnessRTTMillis = uint64(100)
+
+// newSteadyWitnessPolicyCluster is newWitnessPolicyCluster with
+// steadyWitnessRTTMillis.
+func newSteadyWitnessPolicyCluster(t *testing.T, spares int) *witnessPolicyCluster {
+	t.Helper()
+	leaves := testpki.NewCA(t).Leaves(t, 3+spares)
+	c := &witnessPolicyCluster{t: t, ids: make(map[uint64]string, 3), members: make(map[uint64]string, 3)}
+	for i, leaf := range leaves {
+		hcfg := config.HostConfig{
+			WALDir:          t.TempDir(),
+			NodeHostDir:     t.TempDir(),
+			RaftAddress:     "127.0.0.1:0",
+			ListenAddress:   "127.0.0.1:0",
+			RTTMillisecond:  steadyWitnessRTTMillis,
+			DeploymentID:    1,
+			NoSyncWAL:       true,
+			TransportConfig: config.TransportConfig{MTLSConfig: leaf},
+		}
+		h, err := NewHost(hcfg, WithoutEncryption())
+		if err != nil {
+			t.Fatalf("NewHost[%d]: %v", i, err)
+		}
+		t.Cleanup(func() { _ = h.Close() })
+		if i >= 3 {
+			c.spares = append(c.spares, h)
+			continue
+		}
+		c.hosts = append(c.hosts, h)
+		c.cfgs = append(c.cfgs, hcfg)
+		c.ids[uint64(i+1)] = h.NodeIdentity()
+		c.members[uint64(i+1)] = h.RaftAddress()
+	}
+	for i := range c.hosts {
+		c.startShard(i)
+	}
+	return c
+}
 
 // asyncWitnessPolicyRun records what one RequestUpdateWitnessPolicy call
 // returned: how many RequestStates the call handed out and how many of them
@@ -62,6 +106,27 @@ func (r *asyncWitnessPolicyRun) requestPolicy(ctx context.Context, t *testing.T,
 	return err
 }
 
+// whenNoChangePending calls request until its answer is about the request
+// itself, for at most mustSucceedLimit, and returns that answer. Two refusals
+// say only that the leader is not done with an earlier config change, and
+// nothing entered the log: ErrRejected (another change, such as the one of a
+// leader elected a moment ago, is not committed yet) and a
+// StaleConfigChangeError for an index newer than the one the Host compares it
+// with (ShardMembership reports a change shortly before the Host records its
+// index). An index older than the Host's is returned as it is.
+func whenNoChangePending(request func() error) error {
+	var err error
+	waitUntil(mustSucceedLimit, func() bool {
+		err = request()
+		var sce *StaleConfigChangeError
+		if errors.As(err, &sce) && sce.Got > sce.Expected {
+			return false
+		}
+		return !errors.Is(err, ErrRejected)
+	})
+	return err
+}
+
 // TestWitnessPolicy_AsyncRequestCompletesAndRefusesAViolatedPolicyOrAStaleIndex
 // checks docs/membership-changes/api.md (Capability: change the witness
 // policy) for the async form: RequestUpdateWitnessPolicy hands back a
@@ -70,10 +135,10 @@ func (r *asyncWitnessPolicyRun) requestPolicy(ctx context.Context, t *testing.T,
 // and leaves the old policy in place, and a stale configChangeIndex is
 // refused with *StaleConfigChangeError.
 func TestWitnessPolicy_AsyncRequestCompletesAndRefusesAViolatedPolicyOrAStaleIndex(t *testing.T) {
-	c := newWitnessPolicyCluster(t, 2)
+	c := newSteadyWitnessPolicyCluster(t, 2)
 
 	// Seed a tight policy through the sync form, so (a) can loosen it.
-	if err := c.updatePolicy(1, true); err != nil {
+	if err := whenNoChangePending(func() error { return c.updatePolicy(1, true) }); err != nil {
 		t.Fatalf("seeding MaxWitnesses=1 RequireFullReplicaMajority=true: %v", err)
 	}
 	c.expectEverywhere("after the seed", witnessPolicyView{max: 1, rfrm: true})
@@ -81,8 +146,10 @@ func TestWitnessPolicy_AsyncRequestCompletesAndRefusesAViolatedPolicyOrAStaleInd
 	// (a) A loosening policy completes through its RequestState and every
 	// replica adopts it.
 	var a asyncWitnessPolicyRun
-	if err := c.change(func(ctx context.Context, h *Host, ccid uint64) error {
-		return a.requestPolicy(ctx, t, h, 2, false, ccid)
+	if err := whenNoChangePending(func() error {
+		return c.change(func(ctx context.Context, h *Host, ccid uint64) error {
+			return a.requestPolicy(ctx, t, h, 2, false, ccid)
+		})
 	}); err != nil {
 		t.Fatalf("(a) RequestUpdateWitnessPolicy(MaxWitnesses=2, RequireFullReplicaMajority=false): %v", err)
 	}
@@ -92,10 +159,13 @@ func TestWitnessPolicy_AsyncRequestCompletesAndRefusesAViolatedPolicyOrAStaleInd
 	c.expectEverywhere("(a) after the async update", witnessPolicyView{max: 2})
 
 	// Admit two witnesses, which the loosened policy allows.
-	if err := c.addWitness(0, 4); err != nil {
+	if err := whenNoChangePending(func() error { return c.addWitness(0, 4) }); err != nil {
 		t.Fatalf("adding the first witness under MaxWitnesses=2: %v", err)
 	}
-	if err := c.addWitness(1, 5); err != nil {
+	// The next add reads the index of the last change from the leader, which
+	// may be another replica by then: wait until all of them have it.
+	c.expectEverywhere("with one witness", witnessPolicyView{max: 2, witness: 1})
+	if err := whenNoChangePending(func() error { return c.addWitness(1, 5) }); err != nil {
 		t.Fatalf("adding the second witness under MaxWitnesses=2: %v", err)
 	}
 	c.expectEverywhere("with two witnesses", witnessPolicyView{max: 2, witness: 2})
@@ -103,8 +173,10 @@ func TestWitnessPolicy_AsyncRequestCompletesAndRefusesAViolatedPolicyOrAStaleInd
 	// (b) Tightening below the current witness count is refused, from the
 	// call or from the result, and every replica keeps the old policy.
 	var b asyncWitnessPolicyRun
-	err := c.change(func(ctx context.Context, h *Host, ccid uint64) error {
-		return b.requestPolicy(ctx, t, h, 1, false, ccid)
+	err := whenNoChangePending(func() error {
+		return c.change(func(ctx context.Context, h *Host, ccid uint64) error {
+			return b.requestPolicy(ctx, t, h, 1, false, ccid)
+		})
 	})
 	if !errors.Is(err, ErrTooManyWitnesses) && !errors.Is(err, ErrBreaksFullReplicaMajority) {
 		t.Fatalf("(b) tightening to MaxWitnesses=1 with two witnesses: got %v, want ErrTooManyWitnesses or ErrBreaksFullReplicaMajority", err)
@@ -121,15 +193,17 @@ func TestWitnessPolicy_AsyncRequestCompletesAndRefusesAViolatedPolicyOrAStaleInd
 	// refused and the policy stays as the last change left it.
 	var cr asyncWitnessPolicyRun
 	stale := uint64(0)
-	err = c.change(func(ctx context.Context, h *Host, ccid uint64) error {
-		if stale == 0 {
-			stale = ccid
-			if err := cr.requestPolicy(ctx, t, h, 3, false, ccid); err != nil {
-				stale = 0
-				return err
+	err = whenNoChangePending(func() error {
+		return c.change(func(ctx context.Context, h *Host, ccid uint64) error {
+			if stale == 0 {
+				stale = ccid
+				if err := cr.requestPolicy(ctx, t, h, 3, false, ccid); err != nil {
+					stale = 0
+					return err
+				}
 			}
-		}
-		return cr.requestPolicy(ctx, t, h, 2, true, stale)
+			return cr.requestPolicy(ctx, t, h, 2, true, stale)
+		})
 	})
 	if stale == 0 {
 		t.Fatalf("(c) the update that moves the index: %v", err)
@@ -137,6 +211,9 @@ func TestWitnessPolicy_AsyncRequestCompletesAndRefusesAViolatedPolicyOrAStaleInd
 	var sce *StaleConfigChangeError
 	if !errors.As(err, &sce) {
 		t.Fatalf("(c) an update with the configChangeIndex %d from before the last change: got %v, want *StaleConfigChangeError", stale, err)
+	}
+	if sce.Got != stale || sce.Expected <= stale {
+		t.Fatalf("(c) refusal names index %d against %d, want the stale index %d against a newer one", sce.Got, sce.Expected, stale)
 	}
 	if cr.states == 0 || cr.releases != cr.states {
 		t.Fatalf("(c) %d RequestStates returned, %d released: want each released once", cr.states, cr.releases)

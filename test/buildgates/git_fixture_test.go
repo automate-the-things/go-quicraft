@@ -170,6 +170,7 @@ func gitConfigWith(t *testing.T, dir string, env []string) func(string) (string,
 // that creates a git repository runs git with gitFixtureSettings (#1202),
 // and gitFixtureEnv keeps configuration pairs its input already carries.
 func TestGitFixturesRunNoBackgroundMaintenance(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git is not on PATH")
 	}
@@ -221,5 +222,9 @@ func TestGitFixturesRunNoBackgroundMaintenance(t *testing.T) {
 		requireNoBackgroundMaintenance(t, "sigFixture.git", func(key string) (string, error) {
 			return f.git(t, "config", "--get", key), nil
 		})
+	})
+	t.Run("sbomRepo", func(t *testing.T) {
+		r := newSBOMRepo(t)
+		requireNoBackgroundMaintenance(t, "sbomRepo", gitConfigWith(t, r.dir, r.env))
 	})
 }

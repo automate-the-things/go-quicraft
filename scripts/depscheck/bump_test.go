@@ -9,14 +9,14 @@ import (
 )
 
 // listScanner runs the real package listing govulncheck's Scan runs first
-// (scanDir, the go list -e ./... that finds the directory to scan), then
+// (packageDir, the go list -e ./... that finds the directory to scan), then
 // answers the scan itself from memory, keyed by module directory.
 type listScanner struct {
 	hits map[string]map[string][]advisory
 }
 
 func (s listScanner) Scan(dir string) (map[string][]advisory, error) {
-	if _, err := scanDir("go", "", dir); err != nil {
+	if _, _, err := packageDir("go", "", dir); err != nil {
 		return nil, err
 	}
 	return s.hits[dir], nil

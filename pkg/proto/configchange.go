@@ -33,9 +33,15 @@ package proto
 // length-discriminated. See UnmarshalFrom.
 type ConfigChange struct {
 	// ConfigChangeID is the configuration the change is made against: the
-	// current Membership.ConfigChangeID. A nonzero ID that does not match is
-	// refused as stale; 0 skips the check unless MustMatchConfigChangeID is
-	// set. It is not the log index of the change.
+	// current Membership.ConfigChangeID. It is not the log index of the change.
+	// The leader checks it before it proposes the change, not when a committed
+	// change is applied.
+	//
+	// For an add, a remove or a witness-policy update, 0 is not checked unless
+	// MustMatchConfigChangeID is set, and any other value that is not the
+	// current ID is refused with raft.ErrStaleConfigChange. A wire-version
+	// update is always checked, 0 included, and a mismatch is refused with an
+	// error that wraps ErrPendingConfigChange.
 	ConfigChangeID uint64
 	// Type is the change type: AddNode, RemoveNode, AddNonVoting,
 	// AddWitness, UpdateWitnessPolicy, or UpdateWireVersion.
@@ -173,10 +179,11 @@ func (cc *ConfigChange) MarshalTo(buf []byte) (int, error) {
 // prefix of a valid 78-byte encoding would decode with err == nil and silently
 // drop the identity the receive-side gate checks.
 //
-// Under the pinning policy there is nothing to discriminate anyway — one
-// layout, all of it required — so the length test is a bound: anything that
-// does not span the layout is refused, and an identity-less change is spelled
-// with an explicit zero length prefix by MarshalTo.
+// The layout is fixed and every field in it is mandatory, so the length test is
+// a bound: anything that does not span the layout is refused, and an
+// identity-less change is spelled with an explicit zero length prefix by
+// MarshalTo. There is no version byte, so a later change to the layout needs a
+// way to tell an old payload from a new one.
 func (cc *ConfigChange) UnmarshalFrom(buf []byte) (int, error) {
 	if len(buf) < 24+4 { // 3 uint64 fields + address length prefix
 		return 0, ErrBufferTooSmall
