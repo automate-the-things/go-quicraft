@@ -585,7 +585,10 @@ that one with `errors.As`. Match the rest with `errors.Is` / `errors.As`.
 
 - **`Decrypt` never discriminates** between an unknown epoch, a failed
   authentication and corruption, to deny an error oracle. Only a sealed barrier
-  has its own error, unless the strategy has its own encryptor.
+  has its own error (`ErrBarrierSealed`); a frame below the minimum length
+  gives the same `ErrDecryptionFailed` as the rest. A delegated encryptor
+  answers with its own errors; see `ErrCiphertextTooShort` and
+  `ErrNoneStrategyEncryptedData` in section 3 for the `StrategyNone` case.
 - **Nonce read failure** on a caller-nonce AEAD returns an error rather than
   falling back to a weaker entropy source.
 - **`ErrPlaintextTooLarge` is checked before allocating or sealing**, because
@@ -804,6 +807,18 @@ type SealedRootKey struct {
 3. It runs with the write lock held and must not re-enter the barrier.
 4. Returning an error aborts the operation with the previous epoch intact. The
    one exception is a backoff-counter write, which is best effort.
+5. An error does not prove the blob was not written. The barrier assumes it was
+   not and keeps the state it had, so a persister that stored the blob and then
+   failed leaves storage one step ahead of the barrier. After a
+   `*StatePersistError` with `Op` `"claim"`, call `Unseal` again on the same
+   barrier and do not load the blob again: the retry claims the same generation
+   and writes it again. What loading the stored blob with `SetSealedRootKey`
+   does depends on the barrier. One that never claimed a generation adopts the
+   blob, and its next `Unseal` claims the generation above the stored one. One
+   that claimed a generation earlier in the process finds a generation above
+   its claim and is superseded; if `ErrBarrierSuperseded` came back, restart
+   the process, which loads the blob fresh. The fence itself is unchanged: a
+   generation above the claim is still treated as another loader.
 
 Called by: `Rotate` (always), `PurgeEpochsBefore` (only when something would
 actually be purged), `Unseal` (to claim the blob, again if it rotates, and
