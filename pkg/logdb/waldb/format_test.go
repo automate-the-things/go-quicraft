@@ -470,9 +470,9 @@ func (f *markerRecordingFS) recorded() []string {
 }
 
 func (f *markerRecordingFS) OpenFile(name string, flag int, perm iofs.FileMode) (File, error) {
-	// Creations are recorded as well as writes, so a test can assert the ORDER
-	// of the marker publication against the first segment ever created. The
-	// marker has to win that race; see TestOpen_MarkerWrittenBeforeAnySegmentExists.
+	// Creations are recorded as well as writes, so a test can assert that the
+	// marker is created under its temporary name; see
+	// TestWriteWALFormat_PublishesByRenameAndSyncs.
 	if flag&os.O_CREATE != 0 {
 		f.record("create " + filepath.Base(name))
 	}
@@ -534,8 +534,8 @@ func (f *markerRecordingFile) SyncMetadata() error {
 //
 // The order is the whole guarantee. A marker created in place and then written
 // passes through states a crash can freeze — present but empty, or sized ahead
-// of its data — and the package's response to a marker it cannot parse is to
-// refuse the open. Publishing by rename means the marker's name only ever
+// of its data — and a directory that holds segments under such a marker is
+// refused. Publishing by rename means the marker's name only ever
 // refers to bytes that were already complete and durable, so there is no
 // partial state for any reader to classify.
 func TestWriteWALFormat_PublishesByRenameAndSyncs(t *testing.T) {
@@ -578,12 +578,11 @@ func TestWriteWALFormat_PublishesByRenameAndSyncs(t *testing.T) {
 // TestWriteWALFormat_FailedWriteLeavesNothingBehind covers a stamp that fails
 // on ENOSPC or EIO rather than on a crash.
 //
-// The in-place version created the file before it could fail, so a failed stamp
-// left a zero-length WALFORMAT in the root. That open still succeeded (the
-// stamp is best-effort and only warns) and EVERY LATER ONE failed on the
-// unreadable marker — a permanent, self-inflicted refusal to start. Publishing
-// by rename plus unlinking the temp means a failed stamp leaves the directory
-// exactly as it found it.
+// A marker created in place would exist before its write could fail, so a
+// failed stamp would leave a WALFORMAT without its content in the root.
+// Publishing by rename plus unlinking the temp means a failed stamp leaves the
+// directory exactly as it found it. Open treats the failure as fatal; see
+// TestOpen_FailedStampFailsTheOpen.
 func TestWriteWALFormat_FailedWriteLeavesNothingBehind(t *testing.T) {
 	dir := t.TempDir()
 	ffs := newMarkerRecordingFS()
@@ -601,7 +600,7 @@ func TestWriteWALFormat_FailedWriteLeavesNothingBehind(t *testing.T) {
 		t.Fatalf("a failed stamp left its temporary file behind: %v", err)
 	}
 
-	// A directory a failed stamp touched is still a directory that opens.
+	// A directory a failed stamp touched still reads as one without a marker.
 	blockSize, present, err := readWALFormat(defaultFS(), dir)
 	if err != nil {
 		t.Fatalf("readWALFormat after a failed stamp: %v", err)
@@ -752,9 +751,9 @@ func TestOpen_FailedOpensDoNotAccumulateEmptySegments(t *testing.T) {
 }
 
 // TestOpen_NoSyncDirectoryIsStamped covers the geometry gap a lazily created
-// root would leave open. Under noSync the WAL root is not created at Open, so
-// without creating it for the stamp the directory would spend its entire first
-// life without a marker — exactly the window in which a changed block size produces
+// root would leave open. Under noSync the shard directories are created on
+// first write but Open creates the WAL root and stamps it; without that the
+// directory would spend its entire first life without a marker — exactly the window in which a changed block size produces
 // the misparse the marker exists to name.
 func TestOpen_NoSyncDirectoryIsStamped(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "wal")
