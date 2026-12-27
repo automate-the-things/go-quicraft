@@ -1,7 +1,7 @@
 # Write Batching — Architecture
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg/batch`, `pkg/writemode` ·
-> Last verified: 2026-12-23
+> Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 ## The problem
@@ -132,7 +132,7 @@ substitute any implementation, and `HostProposer` depends on a one-method
 - Batched commands are application data, bounded by `MaxBatchBytes` (default
   `proto.MaxEntrySize`, 8 MiB) and never inspected.
 - `SubmitNoCopy` hands the caller's slice to the aggregator, which reads it
-  later on the flush goroutine, possibly after the caller has returned. A caller
+  later on the shard's flush worker, possibly after the caller has returned. A caller
   that mutates or reuses the buffer commits a wrong command on every replica,
   which no later check can detect. Use it only for a buffer allocated per call
   and then dropped.
