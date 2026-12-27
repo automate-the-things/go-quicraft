@@ -18,11 +18,35 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
+	"sync/atomic"
 	"testing"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 	"github.com/jeremyhahn/go-quicraft/pkg/sm"
 )
+
+// callCountingKV is a testKV that counts the calls that a closed state machine
+// must not make.
+type callCountingKV struct {
+	*testKV
+	calls atomic.Int32
+}
+
+func (kv *callCountingKV) Update(ctx context.Context, entries []sm.Entry, results []sm.Result) error {
+	kv.calls.Add(1)
+	return kv.testKV.Update(ctx, entries, results)
+}
+
+func (kv *callCountingKV) SaveSnapshot(ctx context.Context, w io.Writer, stopper <-chan struct{}) error {
+	kv.calls.Add(1)
+	return kv.testKV.SaveSnapshot(ctx, w, stopper)
+}
+
+func (kv *callCountingKV) RecoverFromSnapshot(ctx context.Context, r io.Reader, stopper <-chan struct{}) error {
+	kv.calls.Add(1)
+	return kv.testKV.RecoverFromSnapshot(ctx, r, stopper)
+}
 
 // TestStateMachine_ClosedGuard verifies the defence-in-depth guard on the
 // basic tier: Apply, SaveSnapshot and RecoverFromSnapshot on a closed state
@@ -46,7 +70,8 @@ func TestStateMachine_ClosedGuard(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			createFn := func(_, _ uint64) interface{} { return newTestKV() }
+			kv := &callCountingKV{testKV: newTestKV()}
+			createFn := func(_, _ uint64) interface{} { return kv }
 			machine, err := NewStateMachine(1, 1, createFn, t.TempDir(), testPolicy(100, 100, 0), nil, false)
 			if err != nil {
 				t.Fatalf("NewStateMachine failed: %v", err)
@@ -56,6 +81,9 @@ func TestStateMachine_ClosedGuard(t *testing.T) {
 			}
 			if err := c.call(machine); !errors.Is(err, ErrClosed) {
 				t.Fatalf("%s on closed SM returned %v, want ErrClosed", c.name, err)
+			}
+			if n := kv.calls.Load(); n != 0 {
+				t.Fatalf("%s on closed SM called the user state machine %d times, want 0", c.name, n)
 			}
 		})
 	}
