@@ -3279,7 +3279,7 @@ func (s *walShard) ensureActiveSegment() error {
 	// Lazily create shard directory on first write, then fsync its PARENT (the
 	// WAL root) so the shard directory's own entry is durable. The segment
 	// file's dirent inside this shard directory is made durable by the
-	// syncDirFS(s.dir) below; without also persisting the shard directory entry
+	// directory sync of s.dir below; without also persisting the shard directory entry
 	// itself, a crash on a filesystem without a global metadata journal could
 	// lose the whole shard directory (and every Raft group hashing to it) even
 	// though SaveState fsynced the segment and returned success.
@@ -3291,10 +3291,7 @@ func (s *walShard) ensureActiveSegment() error {
 	// kernel may have dropped the dirty directory state, so a retry that
 	// succeeds proves nothing about the entry it should have persisted.
 	if !s.opts.noSync {
-		if err := syncDirFS(s.fs, filepath.Dir(s.dir)); err != nil {
-			if s.poison != nil {
-				s.poison(err)
-			}
+		if err := s.syncDirFailStop(filepath.Dir(s.dir)); err != nil {
 			return &DBOpenError{Dir: s.dir, Err: errors.Join(ErrDBPoisoned, err)}
 		}
 	}
@@ -3337,12 +3334,9 @@ func (s *walShard) ensureActiveSegment() error {
 	// durable. Without this, a crash on Linux ext4 could lose the new file's
 	// directory entry, causing data written to it to disappear on recovery.
 	if !s.opts.noSync {
-		if err := syncDirFS(s.fs, s.dir); err != nil {
-			// Fail-stop, as for the WAL root above, and before the deferred
-			// close, whose failure is logged: the log handler may block.
-			if s.poison != nil {
-				s.poison(err)
-			}
+		// Fail-stop, as for the WAL root above, and before the deferred close
+		// of the segment, whose failure is logged: the log handler may block.
+		if err := s.syncDirFailStop(s.dir); err != nil {
 			return errors.Join(ErrDBPoisoned, err)
 		}
 	}
@@ -3956,33 +3950,56 @@ func syncDirFS(filesystem FS, dir string) error {
 	return nil
 }
 
-// syncDirAfterUnlink is syncDirFS for the directory sync that makes a
-// garbage-collection pass's unlinks durable, and tells its failures apart.
-// flushFailed reports that the directory was opened and its flush failed:
-// the kernel may then have dropped the dirty directory state, so no later
-// sync that succeeds proves the unlinks durable (fsyncgate), and the caller
-// poisons the DB. An open that fails (or a close after a flush that
-// succeeded) changes nothing on disk and issues no flush, so it is returned
-// with flushFailed false and the sync is tried again at the next compaction.
-func syncDirAfterUnlink(filesystem FS, dir string) (flushFailed bool, err error) {
+// syncDirAfterUnlink is syncDirFS for a directory sync whose failed flush is
+// fail-stop, such as the one that makes a garbage-collection pass's unlinks
+// durable, and tells its failures apart. flushFailed reports that the
+// directory was opened and its flush failed: the kernel may then have dropped
+// the dirty directory state, so no later sync that succeeds proves the changes
+// durable (fsyncgate). poison, when not nil, is called with that error before
+// the directory is closed. The close is deferred: it may fail, panic or end
+// the goroutine, and the DB is stopped by then. An open that fails (or a close
+// after a flush that succeeded) loses no directory state, so it is returned
+// with flushFailed false and without a call of poison; the caller decides
+// whether to try again.
+func syncDirAfterUnlink(filesystem FS, dir string, poison func(error)) (flushFailed bool, err error) {
 	d, err := filesystem.Open(dir)
 	if err != nil {
 		return false, &DirSyncError{Dir: dir, Err: err}
 	}
 	var syncErr error
+	defer func() {
+		closeErr := d.Close()
+		switch {
+		case closeErr == nil:
+		case syncErr == nil:
+			err = &DirSyncError{Dir: dir, Err: closeErr}
+		default:
+			err = &DirSyncError{Dir: dir, Err: errors.Join(syncErr, closeErr)}
+		}
+	}()
 	if ms, ok := d.(FileMetadataSyncer); ok {
 		syncErr = ms.SyncMetadata()
 	} else {
 		syncErr = d.Sync()
 	}
-	closeErr := d.Close()
-	if syncErr != nil {
-		return true, &DirSyncError{Dir: dir, Err: syncErr}
+	if syncErr == nil {
+		return false, nil
 	}
-	if closeErr != nil {
-		return false, &DirSyncError{Dir: dir, Err: closeErr}
+	err = &DirSyncError{Dir: dir, Err: syncErr}
+	if poison != nil {
+		poison(err)
 	}
-	return false, nil
+	return true, err
+}
+
+// syncDirFailStop syncs dir and poisons the DB on any failure: a failed flush
+// before the directory is closed, a failed open or close when it is reported.
+func (s *walShard) syncDirFailStop(dir string) error {
+	flushFailed, err := syncDirAfterUnlink(s.fs, dir, s.poison)
+	if err != nil && !flushFailed && s.poison != nil {
+		s.poison(err)
+	}
+	return err
 }
 
 // getShard returns the WAL shard for the given Raft shardID.
@@ -4527,10 +4544,7 @@ func rollbackShard(ds *walShard, cp *shardCheckpoint) (err error) {
 	// data-fsync failures in syncSegment/writeRecord: the rollback cannot be
 	// proven durable, so the DB is poisoned and the error is surfaced through
 	// rollbackBatch to the SaveState caller.
-	if err := syncDirFS(ds.fs, ds.dir); err != nil {
-		if ds.poison != nil {
-			ds.poison(err)
-		}
+	if err := ds.syncDirFailStop(ds.dir); err != nil {
 		return errors.Join(ErrDBPoisoned, err)
 	}
 
@@ -5777,10 +5791,7 @@ func (s *walShard) collectSegmentsLocked(comp *compactor, liveSegments map[uint6
 	// proves nothing. An open that failed issued no flush, so the next pass
 	// tries it again.
 	if s.unlinkUnsynced {
-		res.flushFailed, res.syncErr = syncDirAfterUnlink(s.fs, s.dir)
-		if res.flushFailed && s.poison != nil {
-			s.poison(res.syncErr)
-		}
+		res.flushFailed, res.syncErr = syncDirAfterUnlink(s.fs, s.dir, s.poison)
 		s.unlinkUnsynced = res.syncErr != nil
 	}
 
