@@ -17,6 +17,7 @@ package quicraft
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"path/filepath"
@@ -62,6 +63,17 @@ func (*closeFailingSM) Close(_ context.Context) error { return errCloseSM }
 var _ sm.StateMachine = (*closeFailingSM)(nil)
 
 func closeFailingCreateFunc(uint64, uint64) interface{} { return &closeFailingSM{} }
+
+// shardCloseFailingSM is a closeFailingSM whose Close fails with an error of
+// its own shard.
+type shardCloseFailingSM struct {
+	closeFailingSM
+	closeErr error
+}
+
+func (m *shardCloseFailingSM) Close(_ context.Context) error { return m.closeErr }
+
+var _ sm.StateMachine = (*shardCloseFailingSM)(nil)
 
 // TestStopShard_ReportsStateMachineCloseFailure requires StopShard to return the
 // user state machine's Close error rather than swallowing it into a log line.
@@ -181,16 +193,23 @@ func TestHostClose_JoinsEveryShardsCloseFailure(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewHost: %v", err)
 	}
+	machines := make(map[uint64]*shardCloseFailingSM)
 	for _, shardID := range []uint64{1, 2, 3} {
+		machine := &shardCloseFailingSM{closeErr: fmt.Errorf("shard %d: %w", shardID, errCloseSM)}
+		machines[shardID] = machine
+		create := func(uint64, uint64) interface{} { return machine }
 		if err := h.StartShard(map[uint64]string{1: "127.0.0.1:5000"}, false,
-			closeFailingCreateFunc, testShardConfig(shardID, 1)); err != nil {
+			create, testShardConfig(shardID, 1)); err != nil {
 			t.Fatalf("StartShard(%d): %v", shardID, err)
 		}
 	}
 
 	closeErr := h.Close()
-	if !errors.Is(closeErr, errCloseSM) {
-		t.Fatalf("Host.Close = %v, want the shards' Close error (%v)", closeErr, errCloseSM)
+	for shardID, machine := range machines {
+		if !errors.Is(closeErr, machine.closeErr) {
+			t.Errorf("Host.Close = %v, want it to carry shard %d's Close error (%v)",
+				closeErr, shardID, machine.closeErr)
+		}
 	}
 	if got := h.ShardCount(); got != 0 {
 		t.Fatalf("ShardCount = %d after Close, want 0: a shard whose Close failed "+
