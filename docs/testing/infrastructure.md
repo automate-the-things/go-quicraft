@@ -468,6 +468,69 @@ unless the newest `-rc.N` tag of that version has a passing record of at least
 `changelog.d/` and `docs/` changed since the tag. Pre-release versions need no
 record.
 
+#### The run with the `campaign-config-current` fix undone
+
+The candidate run must fail when a known consensus fix is taken out. It was
+checked once, on a commit made for the run and never merged, on top of
+`1d9f7b6c5`. That commit changed one assignment in `NewPeer`
+(`pkg/internal/raft/peer.go`): the campaign gate folds the configuration up to
+the commit index the replica recovered at its start and no further, which is
+what the simulation's `prefix` mode does:
+
+```go
+armed := r.log.committed
+r.resolveStaleConfig = func() bool { // was: p.resolveStaleStartupConfig
+	if p.configFoldedThrough >= armed {
+		return true
+	}
+	complete, err := p.advanceConfigFold(armed, nil)
+	return err == nil && complete
+}
+```
+
+```bash
+make candidate-evidence EVIDENCE_SECONDS=1 EVIDENCE_SEED=1376
+```
+
+The first round ran whole, in 31 minutes, and the job failed in the simulated
+cluster, twice:
+
+- **The fixed seeds.** `TestClusterSim_KnownSeeds` failed on the 11 seeds of the
+  table above, each at the step and on the invariant given there. The five
+  earlier known seeds and `TestClusterSim_RandomSchedules` passed.
+- **The job's own seed.** `TestClusterSim_Replay` failed on seed 1376.
+
+The log names the seed, the invariant that broke and the replay command. The
+mode is `gated` because the production gate itself was changed:
+
+```text
+seed=1376 mode=gated step=2956: invariant violated: election safety: replicas 1 and 3 both led term 8
+    replay: go test ./pkg/internal/raft -run 'TestClusterSim_Replay$' -sim.seed=1376 -sim.mode=gated
+```
+
+`job-1.json` has `"result": "fail"` and names the replay of each failure. The
+entry of the fixed seeds replays them all; their log names each seed:
+
+```json
+{
+  "suite": "simulated cluster, fixed seeds (exit 1)",
+  "replay": "go test ./pkg/internal/raft/ -run '^TestClusterSim_'"
+},
+{
+  "suite": "simulated cluster (exit 1)",
+  "replay": "go test ./pkg/internal/raft/ -run '^TestClusterSim_Replay$' -sim.seed=1376"
+}
+```
+
+On `1d9f7b6c5` itself, with the fix in place, both replay commands pass.
+
+Only the simulated cluster saw the defect. The live-fault suites and the fuzz
+targets reported no violation. The job listed a third failure that is not
+evidence of the defect: `TestFaults_Partitions/LeaseRead` was skipped in its
+only round, which fails a job of one round. It passed when
+`make ci-fault-linearizability` was repeated on the same commit with the same
+seed.
+
 ## Shared test packages
 
 | Directory | What it is |
