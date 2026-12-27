@@ -165,7 +165,7 @@ func TestWriteSnapshotExport_FsyncsEveryCreatedDirectory(t *testing.T) {
 // it was — complete, consistent and verifiable. Renaming snapshot.dat over
 // the old one and then failing on snapshot.meta left the new data beside the
 // old record: the previous export destroyed, and nothing published in its
-// place. Each step after the previous pair is moved aside is failed in turn.
+// place. The metadata rename and the final directory fsync are failed in turn.
 func TestWriteSnapshotExport_FailedPublishKeepsThePreviousPair(t *testing.T) {
 	isMetaPublish := func(oldpath, newpath string) bool {
 		return strings.HasPrefix(filepath.Base(oldpath), ".snapshot-export-") &&
