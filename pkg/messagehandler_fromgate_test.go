@@ -28,9 +28,10 @@ import (
 // ---------------------------------------------------------------------------
 // msg.From must be bound to the AUTHENTICATED sender before raft acts on it
 //
-// The gate these tests pin is authorizeInbound's sender binding for
-// QUORUM-BEARING message types: the connection's verified peer certificate must
-// cover the address the shard's COMMITTED MEMBERSHIP assigns to msg.From.
+// The gate these tests pin is authorizeInbound's sender binding, which covers
+// every message type: the connection's authenticated node identity must be the
+// one the shard's COMMITTED MEMBERSHIP binds to msg.From, or, for a member it
+// does not name, the pending configuration or the join anchor.
 //
 // Three earlier shapes of this check were wrong, and the tests below cover all
 // of them. The first resolved the address registry AFTER learnSourceAddress had
@@ -45,13 +46,13 @@ import (
 // ---------------------------------------------------------------------------
 
 // certCovering models the transport's per-connection certificate binding: the
-// senderAuthorized closure passed to HandleMessage answers for ONE inbound
+// AuthorizesAddress closure passed to HandleMessage answers for ONE inbound
 // connection's verified leaf certificate, so it covers that peer's own SANs and
-// nothing else.
+// nothing else. The peer carries no node identity.
 //
 // This is the fixture detail that decides whether these tests prove anything. A
-// closure that answers true for every address (authorizeAllSenders) models an
-// attacker holding every node's private key, which is not the threat: an
+// peer that presents every fixture member's identity (authorizeAllSenders) models
+// an attacker holding every node's private key, which is not the threat: an
 // attacker holding a valid CLUSTER certificate has its OWN identity and is
 // trying to speak as another replica.
 func certCovering(addresses ...string) transport.PeerAuth {
@@ -98,10 +99,10 @@ func fromGateRig(t *testing.T, ms proto.Membership, registered map[uint64]string
 }
 
 // quorumBearingTypes are the message types that hand the sender a quorum
-// outcome. Each one is a complete forgery primitive on its own, so every test
-// below drives all six. ReadIndexResp and TimeoutNow are here because accepting
-// one is accepting the RESULT of a quorum round that was never run — see
-// TestIsQuorumBearing_EveryKnownMessageTypeIsClassified.
+// outcome. Each one is a complete forgery primitive on its own, so the tests
+// that range over this list drive all six. ReadIndexResp and TimeoutNow are here
+// because accepting one is accepting the RESULT of a quorum round that was never
+// run.
 var quorumBearingTypes = []uint64{
 	proto.ReplicateResp,
 	proto.HeartbeatResp,
@@ -224,7 +225,7 @@ func TestHandleMessage_RemovedReplicaCannotBypassItsTombstoneWithAForgedFrom(t *
 // that member forever: the shard could not commit or elect, and it presented as
 // a network partition over a completely healthy network. The old (forgeable)
 // code self-healed this because address learning made the comparison reflexive.
-// The binding is on the certificate, so both spellings work.
+// The binding is on the node identity, so both spellings work.
 func TestHandleMessage_MemberAdvertisingAnEquivalentAddressIsNotPartitioned(t *testing.T) {
 	const committedAddr = "node5.example.com:5001"
 	const advertisedAddr = "10.0.0.5:5001"
@@ -264,8 +265,8 @@ func TestHandleMessage_MemberAdvertisingAnEquivalentAddressIsNotPartitioned(t *t
 // TestHandleMessage_MemberAtANewAddressIsStillCounted pins the liveness WIN the
 // identity binding buys, so it is not lost to a later "tightening".
 //
-// A member that comes back at an address its certificate does not cover — a
-// genuinely new host — keeps its keypair, so its identity is unchanged and its
+// A member that comes back at an address the committed configuration does not
+// name — a genuinely new host — keeps its keypair, so its identity is unchanged and its
 // quorum-bearing traffic keeps being counted with no config change at all. The
 // address binding this replaced refused it until a config change carrying the
 // new address COMMITTED, and during quorum loss no config change can commit,
@@ -305,7 +306,7 @@ func TestHandleMessage_MemberAtANewAddressIsStillCounted(t *testing.T) {
 }
 
 // TestHandleMessage_JoiningReplicaStillLearnsAndAcks is the other liveness
-// half, and the reason the gate is scoped to quorum-bearing types only.
+// half: the gate covers every message type, the leader's Replicate included.
 //
 // A replica joining a shard starts with an EMPTY configuration and an empty
 // registry: it knows no members, so a binding on the committed configuration
@@ -362,8 +363,8 @@ func TestHandleMessage_JoiningReplicaStillLearnsAndAcks(t *testing.T) {
 // form of the escalation. A quorum-bearing message from an unknown source used
 // to have its address learned first and then be checked against the entry it
 // had just written. Neither half may happen now: the claimed From is a
-// configured member, but the sender's certificate does not cover that member's
-// committed address, so the message is refused — and because the decision
+// configured member, but the committed configuration holds no identity for that
+// member, so the message is refused — and because the decision
 // precedes learning, it also teaches the routing registry nothing on its way
 // out.
 func TestHandleMessage_LearnCannotAuthorizeItsOwnMessage(t *testing.T) {
@@ -412,7 +413,7 @@ func TestHandleMessage_LearnCannotAuthorizeItsOwnMessage(t *testing.T) {
 // inbound traffic writes.
 //
 // The registry is still learnable — routing has to be, so a peer that moved
-// stays reachable — so this test lets the poisoning SUCCEED and asserts it buys
+// stays reachable — so this test attempts the poisoning and asserts it buys
 // nothing. Committed membership changes only through consensus.
 func TestHandleMessage_RegistryPoisoningCannotUnlockTheQuorumGate(t *testing.T) {
 	const victimAddr, attackerAddr = "127.0.0.1:5002", "127.0.0.1:5099"
@@ -426,11 +427,9 @@ func TestHandleMessage_RegistryPoisoningCannotUnlockTheQuorumGate(t *testing.T) 
 
 	eng, handler := fromGateRig(t, ms, map[uint64]string{2: victimAddr})
 
-	// Step 1: an exempt message claiming replica 2's From. It is delivered
-	// (raft validates its term and it hands the sender no quorum outcome). With
-	// the victim's identity committed the routing overwrite is refused, and
-	// that is asserted so a regression in routingOverwriteAuthorized shows up
-	// here rather than only in the exfiltration test.
+	// Step 1: a RequestVote claiming replica 2's From. The sender binding
+	// refuses it, as it refuses every type, before any address is learned, so
+	// the registry entry must not move.
 	poison := proto.MessageBatch{
 		SourceAddress: attackerAddr,
 		Requests: []proto.Message{
@@ -475,7 +474,7 @@ func TestHandleMessage_RegistryPoisoningCannotUnlockTheQuorumGate(t *testing.T) 
 // TestHandleMessage_QuorumBearingRefusedForUnloadedShard pins the fail-closed
 // case. With no loaded node there is no committed membership to authorize
 // against, and a quorum outcome can only answer a request a loaded shard sent —
-// so unlike bootstrap traffic, it must not pass through.
+// so it must not pass through.
 func TestHandleMessage_QuorumBearingRefusedForUnloadedShard(t *testing.T) {
 	reg := registry.NewRegistry()
 	reg.Register(1, 2, "127.0.0.1:5002")
@@ -519,7 +518,7 @@ func TestHandleMessage_QuorumBearingRefusedForUnloadedShard(t *testing.T) {
 // the committed addresses the message-path gate reads — the attacker ends up
 // having written the table that authorizes it.
 //
-// Both paths now resolve the sender through committedSenderAddress.
+// Both paths now resolve the sender through senderBinding.
 func TestHandleSnapshot_RegistryPoisoningCannotAuthorizeASnapshot(t *testing.T) {
 	const leaderAddr, attackerAddr = "127.0.0.1:5001", "127.0.0.1:5099"
 	const leaderID = "spki:1111111111111111111111111111111111111111111111111111111111111111"
@@ -533,9 +532,9 @@ func TestHandleSnapshot_RegistryPoisoningCannotAuthorizeASnapshot(t *testing.T) 
 	eng, handler := fromGateRig(t, ms, map[uint64]string{1: leaderAddr})
 
 	// Step 1: try to poison the routing entry for the leader. With the
-	// leader's identity committed the overwrite is refused. Either
+	// leader's identity committed the message is refused. Either
 	// way the snapshot path below must not consult the registry, so the
-	// registry is driven to whichever value it will take and the step-2
+	// registry is then written directly and the step-2
 	// assertion stands on the committed membership alone.
 	poison := proto.MessageBatch{
 		SourceAddress: attackerAddr,
@@ -598,13 +597,14 @@ func TestHandleSnapshot_RegistryPoisoningCannotAuthorizeASnapshot(t *testing.T) 
 // a configuration that gives ONE address to two active replicas.
 //
 // Nothing is forged here and no certificate is abused: the host at that address
-// legitimately authenticates as itself. But the authorization chain is replica
-// ID -> committed address -> certificate, so that one host is authorized to
+// legitimately authenticates as itself. But an authorization chain of replica
+// ID -> committed address -> certificate would authorize that one host to
 // speak as BOTH replicas — two votes in an election and two match indices in a
 // commit quorum that believes they are independent. Config-change validation
 // refuses to create this (see raft.membership.addressHolder), but a shard seeded
 // through StartShard or restored from an older snapshot can already be in it, so
-// the receive path must fail closed rather than assume validation ran.
+// the receive path must fail closed rather than assume validation ran. It binds
+// the sender to a committed identity, and this configuration holds none.
 func TestHandleMessage_SharedCommittedAddressFailsClosed(t *testing.T) {
 	const sharedAddr = "10.0.0.5:5001"
 	ms := proto.Membership{Addresses: map[uint64]string{
