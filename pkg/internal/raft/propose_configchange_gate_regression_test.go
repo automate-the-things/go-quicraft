@@ -30,9 +30,9 @@ import (
 //
 // Besides the entry TYPE and the one-pending-config-change rule,
 // handleLeaderPropose runs the full membership validator on each config change.
-// validateConfigChangePolicy alone — the voting-member cap and the witness
-// policy — would check nothing else: no duplicate identity, no duplicate
-// address, no Removed tombstone, no empty address. An undecodable payload is
+// validateConfigChangePolicy alone would make none of the four structural
+// checks tested here: duplicate identity, duplicate address, Removed tombstone,
+// empty address. An undecodable payload is
 // refused, because it would enter the log having been judged by nothing at all.
 //
 // Duplicate identity is the sharpest of these. committedSenderBinding
