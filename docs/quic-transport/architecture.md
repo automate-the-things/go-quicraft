@@ -2,7 +2,7 @@
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg/internal/transport`,
 > `pkg/internal/transport/revocation`, `pkg/internal/registry`,
-> `pkg/internal/netaddr` · Last verified: 2026-12-23
+> `pkg/internal/netaddr` · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 ## The problem
@@ -251,7 +251,8 @@ between members (no tickets, no client session cache), so every handshake is
 checked, a reconnect included; a reconnect costs one certificate flight and one
 handshake signature per side. Live connections are re-checked on the 30 s
 cleanup tick, so a certificate revoked after admission loses its session
-within one tick.
+within one tick of the checker learning of it: at the next CRL reload, or when
+a cached OCSP answer expires.
 
 ### Memory is budgeted before it is committed
 
@@ -416,7 +417,8 @@ unexported `crypto/tls.aeadAESGCMTLS13`. Three consequences:
   [golang/go#79219](https://github.com/golang/go/issues/79219) and the pending
   `NewGCMForQUIC` constructor; when the standard library exports one, the
   linkname goes away. A toolchain bump is something to re-measure this gate
-  against, which `make verify-fips` does on every nightly run.
+  against, which `make verify-fips` does in the merge queue and on a weekly
+  schedule.
 
 go-quicraft requires `quic-go` v0.67.0. The dispatch, the linkname and the `go`
 directive above are that version's.
