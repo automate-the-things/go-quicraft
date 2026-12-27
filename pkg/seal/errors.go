@@ -378,11 +378,12 @@ func (e *TrackerError) Unwrap() error {
 
 // StatePersistError is returned when BarrierConfig.StatePersister fails to
 // durably write the sealed root-key state. The operation that triggered the
-// write (rotation, purge, the Unseal load-generation claim) is aborted with the
-// previous epoch fully intact.
+// write (rotation, purge, the load-generation claim of Unseal or of a live
+// SetSealedRootKey) is aborted with the previous epoch fully intact.
 type StatePersistError struct {
 	// Op is the aborted operation: "rotate", "purge", or "claim" (the
-	// load-generation claim Unseal persists).
+	// load-generation claim that Unseal, or SetSealedRootKey on an unsealed
+	// barrier, persists).
 	Op string
 	// Epoch is the epoch the aborted operation tried to persist.
 	Epoch uint64

@@ -367,9 +367,11 @@ epoch, and every replayed sealed state at or above it is accepted.
 ### The load-generation fence: detecting a competing claim
 
 `LoadGeneration` counts how many times a blob has been claimed. `Initialize`
-stamps 1; every `Unseal` that can persist writes `LoadGeneration+1` before the
-barrier will encrypt. A barrier later handed a blob naming a higher generation
-marks itself permanently superseded and refuses `Encrypt`, `Rotate`,
+stamps 1; every `Unseal` that can persist writes a generation one above both the
+blob's and the highest this barrier has held, before the barrier will encrypt. A
+live reload of a verified blob below the claim is persisted with the claimed
+generation before it is adopted. A barrier later handed a blob naming a higher
+generation marks itself permanently superseded and refuses `Encrypt`, `Rotate`,
 `PurgeEpochsBefore` and `Reset`; `Decrypt` is unaffected, and it cannot launder
 the state by sealing and unsealing again. The winner's state is deliberately not
 adopted: picking up the winner's epoch would make this instance a second writer
