@@ -91,6 +91,11 @@ type remote struct {
 	// armed.
 	snapshotWaitTicks int
 
+	// snapshotRetry records that the transfer was reported failed, so that
+	// snapshotWaitTicks is a retry backoff and no snapshot is on its way. Only
+	// meaningful when state is remoteSnapshot.
+	snapshotRetry bool
+
 	// probeSent indicates whether a probe message has been sent and
 	// the leader is waiting for a response. Only meaningful when
 	// state is remoteProbe.
@@ -247,6 +252,7 @@ func (r *remote) becomeSnapshot(snapshotIndex, seq uint64) {
 	// runs through tickSnapshotWaits -> becomeProbe, which re-derives
 	// next = max(match+1, snapshotIndex+1) and resumes the normal retry path.
 	r.snapshotWaitTicks = snapshotTransferTicks
+	r.snapshotRetry = false
 	r.snapshotProbeTicks = 0
 	r.snapshotProbeOwed = false
 	r.clearSnapshotProbeAcks()
@@ -375,6 +381,13 @@ func (r *remote) snapshotDone(waitTicks int) {
 // snapshotDone.
 func (r *remote) snapshotFailed(waitTicks int) {
 	r.snapshotWaitTicks = max(1, waitTicks)
+	r.snapshotRetry = true
+}
+
+// snapshotInTransfer reports whether a snapshot is on its way to the peer or
+// waits for its acknowledgement, within the time limits of snapshotWaitTicks.
+func (r *remote) snapshotInTransfer() bool {
+	return r.state == remoteSnapshot && !r.snapshotRetry
 }
 
 // tickSnapshotWait advances the snapshot ack/retry countdown by one leader

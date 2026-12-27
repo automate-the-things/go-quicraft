@@ -554,6 +554,10 @@ type raft struct {
 	transferTarget  uint64
 	transferElapsed int
 
+	// catchUps are the running attempts to bring a non-voting member up to
+	// date, advanced by tickCatchUps.
+	catchUps []*CatchUp
+
 	// Vote tracking for elections.
 	votes map[uint64]bool
 
