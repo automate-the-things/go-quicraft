@@ -3,6 +3,7 @@ package quicraft
 import (
 	"context"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -36,6 +37,34 @@ func (d *inboundCounter) DeliverMessage(shardID uint64, msg proto.Message) bool 
 	return d.engineDeliverer.DeliverMessage(shardID, msg)
 }
 
+// dialCounter counts a host's outbound connection attempts by destination
+// address, whether or not the peer let the connection through.
+type dialCounter struct {
+	mu    sync.Mutex
+	dials map[string]int
+}
+
+func (d *dialCounter) record(info config.ConnectionInfo) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.dials == nil {
+		d.dials = make(map[string]int)
+	}
+	d.dials[info.Address]++
+}
+
+func (d *dialCounter) to(addr string) int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.dials[addr]
+}
+
+// listener has every dial of a host recorded in d: a dial ends in one of the
+// two events.
+func (d *dialCounter) listener() *config.EventListener {
+	return &config.EventListener{OnConnectionEstablished: d.record, OnConnectionFailed: d.record}
+}
+
 // A shard knows the replicas of its member map and no others: a host outside
 // the map that runs the same shard ID and contacts the members is not
 // registered, not added and sent nothing, until a config change admits it.
@@ -49,6 +78,7 @@ func TestStartShard_RegistryHoldsOnlyMemberMap(t *testing.T) {
 		}
 	})
 	var refusals [3]strangerDropMetrics
+	var dials [3]dialCounter
 	addrs := make(map[uint64]string, 3)
 	ids := make(map[uint64]string, 3)
 	gate := make(handlerGate)
@@ -61,6 +91,7 @@ func TestStartShard_RegistryHoldsOnlyMemberMap(t *testing.T) {
 			RTTMillisecond:  transferRTTMillis,
 			DeploymentID:    1,
 			NoSyncWAL:       true,
+			EventListener:   dials[i].listener(),
 			TransportConfig: config.TransportConfig{MTLSConfig: leaves[i]},
 		}, WithoutEncryption(), WithMetrics(&refusals[i]), WithPeerVerifier(gate))
 		if err != nil {
@@ -108,6 +139,11 @@ func TestStartShard_RegistryHoldsOnlyMemberMap(t *testing.T) {
 				len(m.Observers) != 0 || len(m.Witnesses) != 0 {
 				t.Errorf("%s: host %d has membership %+v, want exactly the member map", when, i+1, m)
 			}
+			// Counted at the member, so a contact the stranger refuses
+			// before it reads a message is seen too.
+			if n := dials[i].to(addrs[stranger]); n != 0 {
+				t.Errorf("%s: host %d tried to connect to the stranger %d times, want none", when, i+1, n)
+			}
 		}
 	}
 
@@ -142,6 +178,9 @@ func TestStartShard_RegistryHoldsOnlyMemberMap(t *testing.T) {
 	}
 	if !waitUntil(transferWait, func() bool { return inbound.received.Load() != 0 }) {
 		t.Fatal("the admitted replica received no message")
+	}
+	if !waitUntil(transferWait, func() bool { return dials[leaderID-1].to(addrs[stranger]) != 0 }) {
+		t.Fatal("no connection attempt of the leader to the admitted replica was counted")
 	}
 	if addr, err := hosts[leaderID-1].registry.Resolve(transferShard, stranger); err != nil || addr != addrs[stranger] {
 		t.Errorf("leader resolves the admitted replica to %q (err %v), want %q", addr, err, addrs[stranger])

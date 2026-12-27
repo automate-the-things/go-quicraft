@@ -609,7 +609,7 @@ SELECTION_JOBS = {"preflight", "row", "lint", "image", "lint-gates", "integratio
                   "integration-image",  # ci-template v1.85.0: wherever the image jobs run
                   "unit", "coverage", "netfault", "cross-arch",
                   "contrib-dragonboat", "fips",
-                  "toolchain-suites"}  # LOCAL (CI wave 1): errfs, zero-rtt, modules and clusterproof (#1302)
+                  "toolchain-suites"}  # LOCAL (CI wave 1): errfs, modules and clusterproof (#1302)
 
 
 def selection_case(label, head, want):
