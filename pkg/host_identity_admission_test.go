@@ -479,7 +479,14 @@ func TestStartShard_RestartHeldToRecoveredIdentities(t *testing.T) {
 		t.Fatalf("restart with a members map the identities do not cover = %v, want nil: "+
 			"the map is ignored on a restart and must not be held to the bootstrap rule", err)
 	}
-	waitForLeader(t, restarted, 1)
+	// The recovered entries satisfy waitForLeader before the new term's entry
+	// is committed, and the leader refuses the changes below until then.
+	if !waitUntil(mustSucceedLimit, func() bool {
+		leader, _, ready, readyErr := restarted.ShardReadReady(1)
+		return readyErr == nil && ready && leader == 1
+	}) {
+		t.Fatal("the restarted replica never became a ready leader")
+	}
 	// Commit a removal so the recovered configuration carries a tombstoned
 	// identity, then restart with the founding map still naming it.
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

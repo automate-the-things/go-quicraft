@@ -1041,7 +1041,8 @@ func (s *transportSender) SendSnapshot(msg proto.Message) {
 			if r, abnormal := supervise.ClassifyExit(recover(), normalReturn); abnormal {
 				// Notify the raft layer that the snapshot was rejected so
 				// the leader transitions the remote out of snapshot state.
-				// Without this, the follower is permanently stuck. It comes
+				// Without this, the follower stays paused until the
+				// snapshotTransferTicks countdown runs out. It comes
 				// before the diagnostic, which is contained: the logger is
 				// user code and must not be able to skip the notification.
 				s.safeNotifySnapshotRejected(msg.ShardID, msg.From, msg.To, msg.Hint)
@@ -1536,7 +1537,9 @@ func decryptSnapshotFrames(barrier Barrier, shardID, replicaID, index uint64,
 // snapshot index — instead of arming the ack countdown (or forcing a
 // backoff) for a newer in-flight one. Delivery is retried briefly:
 // this is a one-shot message with no protocol-level retransmission,
-// and losing it leaves the remote paused with no countdown armed.
+// and losing it leaves the remote paused in snapshot state until the
+// follower acknowledges or the snapshotTransferTicks countdown that
+// becomeSnapshot armed runs out.
 func (s *transportSender) notifySnapshotStatus(shardID, localReplicaID, targetReplicaID, transferSeq uint64, rejected bool) {
 	statusMsg := proto.Message{
 		Type:    proto.SnapshotStatus,
@@ -1978,7 +1981,8 @@ type nodeState struct {
 	// and never changed. The role checks read it (see Host.roleMismatch):
 	// the engine has no node for the shard until LoadNode, which comes after
 	// the publication, and a check through the engine answered "no
-	// mismatch" in that window.
+	// mismatch" in that window. Every start makes a new one, so it also
+	// identifies this start of the replica: see OnLeaderUpdated.
 	peer *raft.Peer
 
 	// openStopper is the channel StartShard gave the state machine's Open and
@@ -2516,7 +2520,8 @@ func (c *hostEngineCallback) OnApplied(shardID uint64, entries []proto.Entry, re
 // completeAppliedReads raises ns's applied index to newLastApplied and
 // completes every confirmed pending read the resulting index satisfies, both
 // under pendingReadsMu (see OnApplied for why the store and the scan share
-// the lock). The applied index only rises, never falls (#1600): a
+// the lock). On a replica whose witness role disagrees with the membership it
+// ends every pending read with ErrInvalidOperation instead. The applied index only rises, never falls (#1600): a
 // compare-and-swap loop stores newLastApplied only when it is above the
 // current value, so the apply that follows a snapshot recovery below the
 // current index leaves it unchanged, and the reads are completed against the
@@ -2541,10 +2546,13 @@ func (c *hostEngineCallback) completeAppliedReads(ns *nodeState, shardID, newLas
 		}
 		// A replica the membership now lists as a witness answers no read,
 		// including one confirmed before the change: a direct ReadIndex
-		// caller looks up on its own after this completion.
+		// caller looks up on its own after this completion. The refusal is
+		// set before the config entry reaches this scan, and a read
+		// registered after the scan needs no check in ReadIndex: raft
+		// refuses it, which arrives through OnReadIndexFailed.
 		mismatch := c.h.roleMismatch(ns)
 		for key, pr := range ns.pendingReads {
-			if pr.confirmed && applied >= pr.readIndex {
+			if mismatch || (pr.confirmed && applied >= pr.readIndex) {
 				// Read before the release, after which rs may be recycled.
 				createdAt := pr.rs.createdAt
 				if mismatch {
@@ -2783,7 +2791,9 @@ func (c *hostEngineCallback) OnReadyToRead(shardID uint64, readyToRead []proto.R
 // confirmReadyReads applies the ReadIndex confirmations in readyToRead to
 // ns's pending reads under pendingReadsMu, completing each read whose index
 // the state machine has already applied, and returns the completed reads'
-// latencies appended to latencies. It runs no user code, and the lock is
+// latencies appended to latencies. On a replica whose witness role disagrees
+// with the membership each confirmed read ends with ErrInvalidOperation,
+// applied or not. It runs no user code, and the lock is
 // released by defer.
 func (c *hostEngineCallback) confirmReadyReads(ns *nodeState, readyToRead []proto.ReadyToRead, latencies []time.Duration) []time.Duration {
 	ns.pendingReadsMu.Lock()
@@ -2820,7 +2830,7 @@ func (c *hostEngineCallback) confirmReadyReads(ns *nodeState, readyToRead []prot
 		}
 		pr.readIndex = rtr.Index
 		pr.confirmed = true
-		if lastApplied >= rtr.Index {
+		if mismatch || lastApplied >= rtr.Index {
 			complete(rtr.Key, pr, rtr.Index)
 			// Complete all alias keys that share this batch's ReadIndex.
 			for _, aliasKey := range pr.aliases {
@@ -2868,18 +2878,23 @@ func (c *hostEngineCallback) OnReadIndexBatched(shardID uint64, batchKey uint64,
 	ns.pendingReadsMu.Lock()
 	batchPR, ok := ns.pendingReads[batchKey]
 	if !ok {
-		// The batch key was already removed (expired by the sweep or failed
-		// by a close/leadership sweep) before the aliases could attach.
+		// The batch key was already removed (expired by the sweep, failed by
+		// a close/leadership sweep, or refused after a witness role change)
+		// before the aliases could attach.
 		// Alias reads are reachable ONLY through the batch entry — the raft
 		// confirmation arrives keyed by batchKey — so without it they could
 		// never complete. Fail them now instead of leaving deadline-less
 		// callers blocked forever.
+		aliasErr := ErrTimeout
+		if c.h.roleMismatch(ns) {
+			aliasErr = ErrInvalidOperation
+		}
 		for _, aliasKey := range aliasKeys {
 			aliasPR, aliasOK := ns.pendingReads[aliasKey]
 			if !aliasOK {
 				continue
 			}
-			aliasPR.rs.complete(RequestResult{Err: ErrTimeout})
+			aliasPR.rs.complete(RequestResult{Err: aliasErr})
 			delete(ns.pendingReads, aliasKey)
 			aliasPR.rs.releaseRef()
 			c.h.completePendingOp()
@@ -2901,10 +2916,18 @@ func (c *hostEngineCallback) OnReadIndexBatched(shardID uint64, batchKey uint64,
 // OnLeaderUpdated updates the Host's cached leader information for the
 // shard. If the local replica lost leadership, all pending proposals
 // are completed with a NotLeaderError so callers do not block forever.
-func (c *hostEngineCallback) OnLeaderUpdated(shardID uint64, leaderID uint64, term uint64) {
+//
+// The listener dispatcher can deliver it after the replica was stopped, and
+// started again under the same IDs. peer names the start it was made for: a
+// notice of another start, or of a shard no longer in h.nodes, is dropped. The
+// nodeState is loaded once, so a restart after the check leaves the writes on
+// the stopped replica's nodeState. No notice of the running replica is dropped
+// by the check: StartShard publishes the nodeState with its peer before it
+// loads the engine node, and teardownShard unloads that before it removes the
+// nodeState, so whatever the engine produces finds its own nodeState here.
+func (c *hostEngineCallback) OnLeaderUpdated(peer *raft.Peer, shardID, leaderID, term uint64) {
 	v, exists := c.h.nodes.Load(shardID)
 	if !exists {
-		c.h.updateNodeLeader(shardID, leaderID, term)
 		return
 	}
 	ns, ok := v.(*nodeState)
@@ -2918,11 +2941,14 @@ func (c *hostEngineCallback) OnLeaderUpdated(shardID uint64, leaderID uint64, te
 			})
 		return
 	}
+	if ns.peer != peer {
+		return
+	}
 
 	// Capture previous leadership state and leader identity before updating.
 	wasLeader := ns.isLeader.Load()
 	prevLeaderID := ns.leaderID.Load()
-	c.h.updateNodeLeader(shardID, leaderID, term)
+	ns.updateNodeLeader(leaderID, term, c.h.leaderlessNow())
 
 	// Log leadership transitions.
 	if leaderID == ns.replicaID && !wasLeader {
@@ -3016,8 +3042,12 @@ func (c *hostEngineCallback) OnLeaderUpdated(shardID uint64, leaderID uint64, te
 // for ShardReadReady and fires the OnLeaderReady listener. It runs on the
 // listener dispatcher behind the OnLeaderUpdated that announced the same pair,
 // so the mirror is set only after that update stored the pair. A witness
-// cannot serve reads, so it is neither marked nor announced.
-func (c *hostEngineCallback) OnLeaderReady(shardID, replicaID, leaderID, term uint64) {
+// cannot serve reads, so it is neither marked nor announced. A replica whose
+// configured witness role disagrees with the membership is marked but not
+// announced: the mark only mirrors the engine's pair, and ShardReadReady checks
+// the role itself when it is called. A notice of another start of the replica is
+// dropped, as in OnLeaderUpdated.
+func (c *hostEngineCallback) OnLeaderReady(peer *raft.Peer, shardID, replicaID, leaderID, term uint64) {
 	v, exists := c.h.nodes.Load(shardID)
 	if !exists {
 		return
@@ -3033,7 +3063,7 @@ func (c *hostEngineCallback) OnLeaderReady(shardID, replicaID, leaderID, term ui
 			})
 		return
 	}
-	if ns.cfg.IsWitness || !ns.markLeaderReady(leaderID, term) {
+	if ns.peer != peer || ns.cfg.IsWitness || !ns.markLeaderReady(leaderID, term) {
 		return
 	}
 	// A shard with no other member never receives an advertisement, so a new
@@ -3043,7 +3073,7 @@ func (c *hostEngineCallback) OnLeaderReady(shardID, replicaID, leaderID, term ui
 		c.h.wireSwitchWG.Add(1)
 		go c.h.retryWireSwitch(ns, term)
 	}
-	if el := c.h.cfg.EventListener; el != nil && el.OnLeaderReady != nil {
+	if el := c.h.cfg.EventListener; el != nil && el.OnLeaderReady != nil && !c.h.roleMismatch(ns) {
 		el.OnLeaderReady(config.LeaderInfo{
 			ShardID:   shardID,
 			ReplicaID: replicaID,
@@ -3332,8 +3362,13 @@ func advanceConfigChangeIndex(ns *nodeState, idx uint64) {
 }
 
 // OnCampaignLaunched is called by the step worker when the raft state
-// machine starts an election. This is a cold path.
-func (c *hostEngineCallback) OnCampaignLaunched(shardID, replicaID, term uint64) {
+// machine starts an election. This is a cold path. A notice of another start
+// of the replica, or of a stopped one, is dropped, as in OnLeaderUpdated.
+func (c *hostEngineCallback) OnCampaignLaunched(peer *raft.Peer, shardID, replicaID, term uint64) {
+	v, _ := c.h.nodes.Load(shardID)
+	if ns, ok := v.(*nodeState); !ok || ns.peer != peer {
+		return
+	}
 	if el := c.h.cfg.EventListener; el != nil && el.OnCampaignLaunched != nil {
 		el.OnCampaignLaunched(config.EventShardInfo{
 			ShardID:   shardID,
@@ -3569,6 +3604,11 @@ func (c *hostEngineCallback) OnReadIndexFailed(shardID uint64, keys []uint64, er
 	apiErr := c.h.translateProposalError(ns, err)
 
 	ns.pendingReadsMu.Lock()
+	// A replica whose witness role disagrees with the membership refuses the
+	// read whatever the submission failed with, as in failPendingReads.
+	if c.h.roleMismatch(ns) {
+		apiErr = ErrInvalidOperation
+	}
 	// fail completes key's read with apiErr and returns its batch aliases,
 	// read before the release recycles the RequestState.
 	fail := func(key uint64) []uint64 {
@@ -3623,7 +3663,9 @@ func (c *hostEngineCallback) OnReadIndexFailed(shardID uint64, keys []uint64, er
 // applies them. Its outcome is unknown, so the error reports MaybeApplied true
 // — an unsessioned caller must not retry it blindly — while still matching
 // ErrShardFailed. A read appends nothing, and a request refused at admission
-// never reached raft; both get the bare ErrShardFailed.
+// never reached raft; both get the bare ErrShardFailed. On a replica whose
+// witness role disagrees with the membership the read gets ErrInvalidOperation
+// instead (failPendingReads).
 func (c *hostEngineCallback) OnShardFailed(shardID uint64, err error) {
 	v, exists := c.h.nodes.Load(shardID)
 	if !exists {
@@ -3717,13 +3759,15 @@ func (h *Host) translateProposalError(ns *nodeState, err error) error {
 	}
 	if errors.Is(err, raft.ErrPendingConfigChange) {
 		// A config change proposed while another is still uncommitted, or
-		// two batched into one Propose (PhD 4.1 permits only one in flight).
+		// two batched into one Propose (PhD 4.1 permits only one in flight),
+		// or one proposed before the leader has committed an entry of its term
+		// (the thesis author's correction; OnLeaderReady reports that commit).
 		// Without this the internal error escapes verbatim, and since it
 		// lives in an internal package no caller can match it with
 		// errors.Is — every consumer falls through to its own catch-all and
 		// reports a retryable rejection as a fatal error. It IS retryable:
 		// nothing entered the log, so re-proposing once the pending change
-		// commits succeeds.
+		// commits, or the leader is ready, succeeds.
 		return ErrRejected
 	}
 	var stale *raft.StaleConfigChangeError
@@ -6487,11 +6531,11 @@ func (h *Host) StartShard(members map[uint64]string, join bool, create sm.Create
 	// a registration after LoadNode could follow the shard's first sample. A
 	// StopShard or Close that already claimed teardown owns the shard, and
 	// the engine must not run it: no UnregisterShard would follow its samples.
-	// If the claim came while RegisterShard ran, StopShard's teardown
-	// unregisters the shard; Close does not, so this start does it.
-	if !h.registerShardMetrics(ns, cfg.ShardID) {
-		h.unregisterMetricsAfterClose(ns, cfg.ShardID)
-		h.logStartAborted(cfg.ShardID, cfg.ReplicaID)
+	// Close raises h.closed long before it claims the shard, so the host's
+	// flags are read here as well: the engine must not run a shard for the
+	// time Close needs to reach it.
+	if !h.registerShardMetrics(ns, cfg.ShardID) || h.closed.Load() || h.draining.Load() {
+		h.abortStart(ns, cfg.ShardID, cfg.ReplicaID, false)
 		return ErrClosed
 	}
 	if hook := testHookStartShardBeforeLoad; hook != nil {
@@ -6527,23 +6571,7 @@ func (h *Host) StartShard(members map[uint64]string, join bool, create sm.Create
 	// member address registration below, which runs under ns.lifecycleMu and
 	// re-checks ns.stopped there.
 	if h.closed.Load() || h.draining.Load() || ns.stopped.Load() {
-		if ns.stopped.CompareAndSwap(false, true) {
-			// ErrClosed is the caller's answer here — the shard never became
-			// usable — so the state machine's Close error is logged rather
-			// than returned in its place.
-			if cerr := h.teardownShard(ns, cfg.ShardID, ErrClosed); cerr != nil {
-				logger, shardID := h.logger, cfg.ShardID
-				supervise.LogContained(func() {
-					logger.Warn("state machine close failed while aborting shard start",
-						"shard_id", shardID, "error", cerr)
-				})
-			}
-			h.closingShards.CompareAndDelete(cfg.ShardID, ns)
-		} else {
-			h.engine.UnloadNode(cfg.ShardID)
-			h.unregisterMetricsAfterClose(ns, cfg.ShardID)
-		}
-		h.logStartAborted(cfg.ShardID, cfg.ReplicaID)
+		h.abortStart(ns, cfg.ShardID, cfg.ReplicaID, true)
 		return ErrClosed
 	}
 
@@ -6596,6 +6624,33 @@ func (h *Host) StartShard(members map[uint64]string, join bool, create sm.Create
 	})
 
 	return nil
+}
+
+// abortStart undoes a published start that found the host closing or its shard
+// stopped. If no StopShard or Close has claimed the shard, it tears the shard
+// down itself. Otherwise the claimant owns the teardown, and this call undoes
+// only what the claimant may have missed: the engine load, when loaded is set,
+// and after a Close, which unregisters no metrics, the metrics registration.
+func (h *Host) abortStart(ns *nodeState, shardID, replicaID uint64, loaded bool) {
+	if ns.stopped.CompareAndSwap(false, true) {
+		// ErrClosed is the caller's answer here — the shard never became
+		// usable — so the state machine's Close error is logged rather
+		// than returned in its place.
+		if cerr := h.teardownShard(ns, shardID, ErrClosed); cerr != nil {
+			logger := h.logger
+			supervise.LogContained(func() {
+				logger.Warn("state machine close failed while aborting shard start",
+					"shard_id", shardID, "error", cerr)
+			})
+		}
+		h.closingShards.CompareAndDelete(shardID, ns)
+	} else {
+		if loaded {
+			h.engine.UnloadNode(shardID)
+		}
+		h.unregisterMetricsAfterClose(ns, shardID)
+	}
+	h.logStartAborted(shardID, replicaID)
 }
 
 // logStartAborted reports, on the Host's logger, a StartShard that lost to a
@@ -6690,7 +6745,7 @@ type speculativeAddress struct {
 	// prior was read, empty when it was no member.
 	committed string
 	// displaced is the record this one took the entry over from, nil if none
-	// is left. Only records whose proposal has not failed are linked: a
+	// is left or if that record's address was the committed one. Only records whose proposal has not failed are linked: a
 	// rollback unlinks its own, so the list is no longer than the number of
 	// unfinished proposals for the replica.
 	displaced *speculativeAddress
@@ -6713,8 +6768,10 @@ func (h *Host) preRegisterAddress(ns *nodeState, peer *raft.Peer, cc proto.Confi
 		rec.prior, rec.hadPrior = addr, true
 	}
 	if last := ns.speculativeAddrs[cc.ReplicaID]; last != nil && rec.prior == last.addr {
-		rec.displaced = last
+		// When last's address is the committed one, the chain ends here and
+		// prior is that address: no older proposal's address may replace it.
 		if rec.committed != last.addr {
+			rec.displaced = last
 			rec.prior, rec.hadPrior, rec.committed = last.prior, last.hadPrior, last.committed
 		}
 	}
@@ -6730,7 +6787,8 @@ func (h *Host) preRegisterAddress(ns *nodeState, peer *raft.Peer, cc proto.Confi
 // rollbackPreRegisteredAddress takes back the address rec registered for
 // replicaID. When rec displaced the address of a proposal that has not failed,
 // that proposal gets the entry back, because its change can still commit;
-// otherwise the address from before the proposals returns. It changes no
+// otherwise the address from before the proposals returns. An entry that
+// already holds the committed address keeps it in either case. It changes no
 // address when ns is stopped, because the teardown removes the speculative
 // ones, or when rec no longer owns the entry: a later proposal took it over, or
 // a change of the replica applied. It may run more than once.
@@ -6761,11 +6819,14 @@ func (h *Host) rollbackPreRegisteredAddress(ns *nodeState, peer *raft.Peer, repl
 	case isMember && member.Address != rec.committed:
 		// A change of the replica committed since: its address stays.
 		h.registry.CompareAndRegister(ns.shardID, replicaID, rec.addr, member.Address)
+	case isMember && member.Address == rec.addr:
+		// The entry holds the committed address, which a committed change of
+		// role leaves equal to rec.committed: it stays.
 	case rec.displaced != nil:
 		h.registry.CompareAndRegister(ns.shardID, replicaID, rec.addr, rec.displaced.addr)
 		ns.speculativeAddrs[replicaID] = rec.displaced
 		return
-	case isMember && (member.Address == rec.addr || !rec.hadPrior):
+	case isMember && !rec.hadPrior:
 		h.registry.CompareAndRegister(ns.shardID, replicaID, rec.addr, member.Address)
 	case rec.hadPrior:
 		h.registry.CompareAndRegister(ns.shardID, replicaID, rec.addr, rec.prior)
@@ -7045,7 +7106,8 @@ func (h *Host) waitWarnSlow(wait func(), msg string) {
 // activeNodes negative.
 //
 // pendingErr is the error delivered to the shard's still-pending proposals,
-// reads, and snapshots.
+// reads, and snapshots. On a replica whose witness role disagrees with the
+// membership the reads get ErrInvalidOperation instead.
 //
 // It returns the USER STATE MACHINE's Close error and nothing else. Every other
 // step here is unconditional cleanup whose failure has a local remedy; the
@@ -7962,6 +8024,10 @@ func (h *Host) registerPendingProposal(ns *nodeState, engNode *engine.Node, key 
 // refusal reason does not travel back. Retry after a short backoff.
 // A forwarded ReadIndex or its response that is lost in transit is not
 // answered by anything; that wait is bounded only by ctx.
+//
+// On a replica whose witness role disagrees with the membership the read ends
+// with ErrInvalidOperation, also when a leadership change, a shard failure, a
+// stop or a host close ends it first.
 func (h *Host) ReadIndex(ctx context.Context, shardID uint64) (*RequestState, error) {
 	// See Propose: an already-done context must not submit work, or the
 	// outcome is a coin flip between the result and the cancellation.
@@ -12542,7 +12608,8 @@ func (h *Host) failPendingRequests(ns *nodeState, err error) {
 //
 // A proposal gets err reported as maybe-applied (failClaimedProposal): it was
 // registered, so it has been or will be handed to raft. A read gets err as
-// given: it appends nothing that could commit.
+// given, since it appends nothing that could commit, or ErrInvalidOperation on
+// a replica whose witness role disagrees with the membership.
 //
 // Saving a snapshot is a purely LOCAL operation: it reads this replica's own
 // state machine and writes this replica's own disk, and it proceeds regardless
@@ -12616,9 +12683,15 @@ func (h *Host) failPendingProposals(ns *nodeState, err error, onlyHandedOff bool
 }
 
 // failPendingReads completes every pending read of ns with err, as given: a
-// read appends nothing that could commit, so it is never maybe-applied.
+// read appends nothing that could commit, so it is never maybe-applied. On a
+// replica whose witness role disagrees with the membership every read ends
+// with ErrInvalidOperation instead, as in completeAppliedReads and
+// sweepPendingReads, so the result does not depend on which of them runs first.
 func (h *Host) failPendingReads(ns *nodeState, err error) {
 	ns.pendingReadsMu.Lock()
+	if h.roleMismatch(ns) {
+		err = ErrInvalidOperation
+	}
 	for k, pr := range ns.pendingReads {
 		pr.rs.complete(RequestResult{Err: err})
 		delete(ns.pendingReads, k)
@@ -12963,7 +13036,9 @@ func (h *Host) pendingSweepLoopOnce(interval time.Duration) (panicked bool) {
 // sweepExpiredPending iterates all loaded node states and completes
 // pending proposals, reads, and snapshots whose RS deadline has passed.
 // Each expired entry is completed with ErrTimeout and removed from its
-// pending map. The method is safe to call concurrently with proposal
+// pending map. On a replica whose witness role disagrees with the membership
+// every pending read ends with ErrInvalidOperation instead, expired or not
+// (see sweepPendingReads). The method is safe to call concurrently with proposal
 // registration and completion; it acquires the per-map mutex for each
 // scan. RequestState.complete uses CAS, so racing with other completion
 // paths is a harmless no-op.
@@ -13023,7 +13098,8 @@ func (h *Host) sweepPendingProposals(ns *nodeState, now time.Time) {
 	})
 }
 
-// sweepPendingReads expires read requests whose deadline has passed.
+// sweepPendingReads expires read requests whose deadline has passed, and all
+// of them on a replica the membership gives another witness role.
 //
 // When an expired entry is a batch key with coalesced aliases, its
 // UNCONFIRMED aliases are expired with it: an unconfirmed alias is
@@ -13034,9 +13110,21 @@ func (h *Host) sweepPendingProposals(ns *nodeState, now time.Time) {
 // left in place — confirmation (which happens for the batch key and all
 // aliases atomically under pendingReadsMu) makes each alias
 // independently completable by the OnApplied read scan.
+//
+// On a replica whose witness role disagrees with the membership every read
+// ends with ErrInvalidOperation, whatever its deadline: such a replica serves
+// none of them, and no further apply or confirmation may arrive to say so.
 func (h *Host) sweepPendingReads(ns *nodeState, now time.Time) {
 	ns.pendingReadsMu.Lock()
+	mismatch := h.roleMismatch(ns)
 	for key, pr := range ns.pendingReads {
+		if mismatch {
+			pr.rs.complete(RequestResult{Err: ErrInvalidOperation})
+			delete(ns.pendingReads, key)
+			pr.rs.releaseRef()
+			h.completePendingOp()
+			continue
+		}
 		deadline := pr.rs.Deadline()
 		if deadline.IsZero() || now.Before(deadline) {
 			continue
@@ -13455,6 +13543,12 @@ func (h *Host) ReloadMTLS(mtls *config.MTLSConfig) error {
 // The same applies to RequestAddObserver, RequestAddWitness and their
 // WithIdentity and Sync forms.
 //
+// A leader accepts one membership change at a time, and none before it has
+// committed an entry of its own term. Until then the request completes with
+// ErrRejected and nothing entered the log: try again once the earlier change
+// commits, or after OnLeaderReady (see ShardReadReady). This holds for every
+// membership call, removals and witness-policy updates included.
+//
 // It commits NO node identity for the replica. On a host with a transport that
 // is refused with ErrMemberIdentityRequired unless the configuration already
 // holds an identity for the replica (a role change), because a member is
@@ -13582,7 +13676,8 @@ func awaitConfigChange(ctx context.Context, rs *RequestState, err error) error {
 
 // RequestRemoveNode requests removing a replica from a shard via Raft
 // config change. The configChangeIndex should be obtained from
-// SyncGetShardMembership().ConfigChangeID.
+// SyncGetShardMembership().ConfigChangeID. A leader that is not ready refuses
+// it with ErrRejected, as RequestAddNode describes.
 func (h *Host) RequestRemoveNode(ctx context.Context, shardID, replicaID uint64, configChangeIndex uint64) (*RequestState, error) {
 	return h.requestConfigChange(ctx, shardID, proto.ConfigChange{
 		ConfigChangeID: configChangeIndex,
@@ -13720,7 +13815,8 @@ func (h *Host) RequestAddWitnessWithIdentity(ctx context.Context, shardID, repli
 // membership: tightening a policy the shard already violates is rejected
 // with ErrTooManyWitnesses or ErrBreaksFullReplicaMajority — reshape the
 // membership first, then tighten. configChangeIndex carries the usual
-// staleness guard (0 to skip).
+// staleness guard (0 to skip). A leader that is not ready refuses the change
+// with ErrRejected, as RequestAddNode describes.
 func (h *Host) RequestUpdateWitnessPolicy(ctx context.Context, shardID uint64, policy config.WitnessConfig, configChangeIndex uint64) (*RequestState, error) {
 	if policy.MaxWitnesses < 0 {
 		return nil, &HostInitError{
@@ -14838,7 +14934,6 @@ func buildTransportConfig(hc config.HostConfig) transport.Config {
 		ListenAddress:             hc.ListenAddress,
 		AdvertiseAddress:          hc.RaftAddress,
 		DeploymentID:              hc.DeploymentID,
-		Enable0RTT:                tc.Enable0RTT,
 		StreamPoolSize:            tc.StreamPoolSize,
 		MaxStreamPoolSize:         tc.MaxStreamPoolSize,
 		MaxSnapshotReceiveRate:    tc.MaxSnapshotReceiveRate,
@@ -15530,24 +15625,9 @@ func (ns *nodeState) leaderTermReady() (leaderID, term uint64, isLeader, readRea
 }
 
 // updateNodeLeader updates the leader information for a node. This is
-// called by the engine when a leader change is detected.
-func (h *Host) updateNodeLeader(shardID, leaderID, term uint64) {
-	v, exists := h.nodes.Load(shardID)
-	if !exists {
-		return
-	}
-	ns, ok := v.(*nodeState)
-	if !ok {
-		h.logger.Error("updateNodeLeader: nodeState type assertion failed",
-			"shard_id", shardID,
-			"error", &TypeAssertionError{
-				Context:      "updateNodeLeader nodeState lookup",
-				ExpectedType: "*nodeState",
-				ActualValue:  v,
-			})
-		return
-	}
-
+// called by the engine when a leader change is detected. now is the host's
+// leaderlessNow.
+func (ns *nodeState) updateNodeLeader(leaderID, term uint64, now int64) {
 	// Odd for the duration of the update, even once the triple is settled: see
 	// nodeState.leaderSeq.
 	ns.leaderSeq.Add(1)
@@ -15560,7 +15640,7 @@ func (h *Host) updateNodeLeader(shardID, leaderID, term uint64) {
 	// leader opens the window once (CAS keeps the first loss time across
 	// repeated leaderless updates); a known leader closes it.
 	if leaderID == 0 {
-		ns.leaderlessSince.CompareAndSwap(0, h.leaderlessNow())
+		ns.leaderlessSince.CompareAndSwap(0, now)
 	} else {
 		ns.leaderlessSince.Store(0)
 	}

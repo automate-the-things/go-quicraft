@@ -64,7 +64,6 @@ Zero-valued fields take the defaults below (`SetDefaults`).
 | `MaxDecompressedSize` | `uint32` | 16 MB | Snappy decompression ceiling; must equal the transport's frame size, any other value is rejected |
 | `SendBatchMaxSize` | `int` | 64 KB | initial capacity of pooled send buffers; it does not cap a batch |
 | `UDPRecvBufSize` / `UDPSendBufSize` | `int` | 7 MB each | socket buffers. Zero takes the default. A negative value skips go-quicraft's own `setsockopt`, but `quic-go` still tries to raise a smaller buffer to 7 MiB, so these settings are useful only to ask for more. |
-| `Enable0RTT` | `bool` | false | QUIC 0-RTT. 0-RTT data is replayable, and the receive path refuses message frames and snapshots that arrive over it. |
 | `DisableCompression` | `bool` | false | turn off Snappy for message frames (benchmarking) |
 | `TransportDisabled` | `bool` | false | set by `WithoutTransport()`; skips mTLS validation and does not build the transport |
 
@@ -112,11 +111,11 @@ The transport keeps the material in one atomically swapped value. The
 listener's `GetConfigForClient` and each dial read it at the start of a
 handshake, so every new handshake, inbound and outbound, uses the material in
 force at that moment. **An established connection keeps the session it was
-authenticated with until it closes and reconnects.** Each server
-configuration seals session tickets with its own keys, and each client
-configuration has its own session cache, so a session from before a reload
-never resumes after it. The reconnect is a full handshake against the new
-pool. Replacing a CA is the [CA rollover runbook](ca-rollover.md).
+authenticated with until it closes and reconnects.** No TLS session is
+resumed between members: servers issue no session tickets and clients keep no
+session cache, so a reconnect, after a reload or not, is a full handshake
+against the pool in force, at the cost of one certificate flight and one
+handshake signature per side. Replacing a CA is the [CA rollover runbook](ca-rollover.md).
 
 ### `RevocationConfig`
 
@@ -177,8 +176,9 @@ A refused handshake fails; a live connection whose leaf is refused is closed
 by the next 30-second check with `QUICErrRevoked`. A leaf whose issuer is not
 in the bundle at all is refused with `ErrNoIssuerCertificate` instead.
 
-The check is installed as `VerifyConnection`, so resumed sessions are checked
-too, and live connections are re-checked every 30 seconds.
+The check is installed as `VerifyConnection`, and no TLS session is resumed
+between members, so every handshake is checked, a reconnect included, and live
+connections are re-checked every 30 seconds.
 
 The error names in this section are internal to go-quicraft and cannot be
 matched from an application. Look for their text in the log. A refused load is
@@ -265,7 +265,7 @@ snapshot being sent to it is aborted and sent again. See
 | `EventListener.OnConnectionFailed` | an outbound dial failed after its address resolved, including TLS refusals, a peer presenting the wrong identity and a peer the peer-verification exchange refused; or, with a nil `Err`, the 30-second sweep found an established outbound connection dead. An address that does not resolve gives no event, nor does a target without a host such as `":5000"`. A loss that a send notices first is followed by a re-dial without this event |
 | `quicraft.ErrInvalidNodeIdentity` | `Host.CloseMemberConnections` was given a string that is not `"spki:"` and 64 hex digits |
 | `quicraft.ErrNilPeerVerifier`, `quicraft.ErrPeerVerifierWithoutTransport` | `NewHost` was given `WithPeerVerifier(nil)`, or the option on a host without a transport |
-| `EventListener.OnPeerVerificationFailed` (`ConnectionInfo.Err` is a `*quicraft.PeerVerificationError`, matching `quicraft.ErrPeerVerification`) | the peer-verification exchange refused a peer, inbound or outbound; `Reason` names the step (`PeerVerificationNoProof`, `PeerVerificationHookRefused`, `PeerVerificationProveFailed`, `PeerVerificationProofTooLarge`, `PeerVerificationUnknownVersion`, `PeerVerificationTimedOut`, `PeerVerificationRefusedByPeer`, `PeerVerificationZeroRTT`, `PeerVerificationNoBinding`) and `Err` the cause, the hook's own error included. The connection is closed with application code `0xA`, and none of the peer's Raft messages is processed. |
+| `EventListener.OnPeerVerificationFailed` (`ConnectionInfo.Err` is a `*quicraft.PeerVerificationError`, matching `quicraft.ErrPeerVerification`) | the peer-verification exchange refused a peer, inbound or outbound; `Reason` names the step (`PeerVerificationNoProof`, `PeerVerificationHookRefused`, `PeerVerificationProveFailed`, `PeerVerificationProofTooLarge`, `PeerVerificationUnknownVersion`, `PeerVerificationTimedOut`, `PeerVerificationRefusedByPeer`, `PeerVerificationNoBinding`) and `Err` the cause, the hook's own error included. The connection is closed with application code `0xA`, and none of the peer's Raft messages is processed. |
 
 Host-level errors and the full vocabulary are in
 [`../multi-group-host/api.md`](../multi-group-host/api.md).

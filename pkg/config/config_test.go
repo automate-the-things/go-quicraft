@@ -17,6 +17,7 @@ package config
 import (
 	"errors"
 	"math"
+	"strings"
 	"testing"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
@@ -624,7 +625,7 @@ func TestConfig_SetDefaults_SessionExpiryEntries(t *testing.T) {
 }
 
 func TestConfig_Validate_SessionExpiryEntries(t *testing.T) {
-	t.Run("zero is valid (disabled)", func(t *testing.T) {
+	t.Run("zero (unset) passes validation, since SetDefaults resolves it", func(t *testing.T) {
 		c := validConfig()
 		c.SessionExpiryEntries = 0
 		if err := c.Validate(); err != nil {
@@ -666,6 +667,28 @@ func TestConfig_Validate_SessionExpiryEntries(t *testing.T) {
 		// Should not return error, just warn
 		if err := c.Validate(); err != nil {
 			t.Errorf("Validate() = %v, want nil (warning only)", err)
+		}
+	})
+
+	t.Run("unset SnapshotEntries is not compared with", func(t *testing.T) {
+		buf := captureSafetyFlagWarnings(t)
+		const warning = "SessionExpiryEntries exceeds SnapshotEntries"
+		c := validConfig()
+		c.SessionExpiryEntries = 20000
+
+		// The set value shows that the warning is seen when it is given.
+		for _, tc := range []struct {
+			snapshotEntries uint64
+			want            bool
+		}{{10000, true}, {0, false}} {
+			buf.Reset()
+			c.SnapshotEntries = tc.snapshotEntries
+			if err := c.Validate(); err != nil {
+				t.Fatalf("Validate() with SnapshotEntries %d = %v, want nil", tc.snapshotEntries, err)
+			}
+			if got := strings.Contains(buf.String(), warning); got != tc.want {
+				t.Errorf("SnapshotEntries %d: warned = %v, want %v", tc.snapshotEntries, got, tc.want)
+			}
 		}
 	})
 }

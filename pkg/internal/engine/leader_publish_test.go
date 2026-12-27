@@ -262,7 +262,7 @@ type lockProbeCallback struct {
 	lastLeader uint64
 }
 
-func (c *lockProbeCallback) OnLeaderUpdated(shardID, leaderID, term uint64) {
+func (c *lockProbeCallback) OnLeaderUpdated(_ *raft.Peer, shardID, leaderID, term uint64) {
 	c.calls++
 	c.lastLeader = leaderID
 	// raftMu is not reentrant. If the caller still holds it, TryLock fails.

@@ -507,13 +507,11 @@ type QUICTransport struct {
 	lastZeroShardLog      atomic.Int64
 	lastSpoofedSourceLog  atomic.Int64
 	lastSnapshotRejectLog atomic.Int64
-	lastZeroRTTLog        atomic.Int64
 
 	recvBudgetDrops     atomic.Uint64
 	zeroShardDrops      atomic.Uint64
 	spoofedSourceClears atomic.Uint64
 	snapshotStreamDrops atomic.Uint64
-	zeroRTTRefusals     atomic.Uint64
 
 	// peerFrameRejections counts every frame a peer's decoder refused
 	// (QUICStreamErrFrameRejected). The warning below it is rate-limited, and
@@ -602,8 +600,8 @@ func NewQUICTransport(
 	}
 
 	// Create the revocation checker when configured. The checker is
-	// passed to buildMTLSTLS to wire VerifyConnection (not
-	// VerifyPeerCertificate, which resumed sessions skip) on both
+	// passed to buildMTLSTLS to wire VerifyConnection, which runs on
+	// every handshake (no session is resumed between members), on both
 	// server and client TLS configs. The WHOLE CA bundle is parsed and
 	// handed to the checker, which selects the actual issuer per leaf and
 	// per CRL: TLS verifies against every block in the bundle
@@ -674,13 +672,6 @@ func NewQUICTransport(
 		InitialStreamReceiveWindow: initialStreamReceiveWindow,
 		MaxStreamReceiveWindow:     maxStreamReceiveWindow,
 		MaxConnectionReceiveWindow: connectionReceiveWindow(cfg.MaxMessageReceiveMemory, cfg.MaxIncomingConnections),
-		// 0-RTT is replayable per RFC 9001 Section 8. Raft's internal
-		// idempotency (duplicate message detection, term checks, log
-		// index checks) causes replayed RPCs to be harmlessly discarded.
-		// Session deduplication further protects client proposals.
-		// Config.Validate() ensures MTLSConfig is set when Enable0RTT
-		// is true (returns ErrInsecure0RTT otherwise).
-		Allow0RTT: cfg.Enable0RTT,
 	}
 
 	shutdownCtx, shutdownCancel := context.WithCancel(context.Background())

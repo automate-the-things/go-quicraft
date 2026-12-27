@@ -15,8 +15,8 @@ differences:
 - **QUIC instead of TCP.** All inter-node traffic, including snapshot
   streaming, runs over [quic-go](https://github.com/quic-go/quic-go), with
   multiplexed streams and TLS 1.3 built into the protocol. There is no TCP
-  fallback. 0-RTT is not used: the dialer never sends early data, and frames
-  that arrive as early data are refused because they are replayable.
+  fallback. Early data (0-RTT) is not available: no setting enables it, and
+  every reconnect is a full handshake.
 - **Identity-bound membership.** Each member is authorized by its node
   identity, a hash of its certificate's public key, not by its address.
 - **At-rest encryption.** WAL entries and snapshots are sealed by a barrier
@@ -360,7 +360,9 @@ most recent full run is the
 [`bench-01` profile](test/performance/profiles/bench-01/), a dual-socket
 Xeon Gold 6258R server, which measured QuicRaft 0.17.0 with every engine on one
 common configuration (same timing, keys, warmup, durability and TLS; Dragonboat
-on its Tan LogDB). The current version, 1.0.0-rc.2, has not
+on its Tan LogDB), except that the etcd warmup and the OpenRaft
+heartbeat of that run do not follow the current fairness rules.
+The current version, 1.0.0-rc.2, has not
 been measured. Treat the results as one machine's numbers, and read the
 [fairness rules](test/performance/README.md#fairness),
 which list where an engine could not match the common configuration, before

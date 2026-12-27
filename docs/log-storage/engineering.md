@@ -1,7 +1,7 @@
 # Log Storage — Engineering Contract
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg/logdb`, `pkg/logdb/waldb`,
-> `pkg/logdb/memdb` · Last verified: 2026-12-25
+> `pkg/logdb/memdb` · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 Import paths:
@@ -184,7 +184,7 @@ in [api.md](api.md#optional-interfaces). `waldb.DB` implements
 ```go
 type LogDBMetrics interface {
     ObserveWriteLatency(d time.Duration)      // per SaveState batch
-    ObserveFsyncLatency(d time.Duration)      // per commit sync; a rotation's syncs are not observed
+    ObserveFsyncLatency(d time.Duration)      // per sync of a commit, per sync and close at a rotation, and per segment close at Close
     ObserveCompactionLatency(d time.Duration) // per Compact
     IncWriteBytes(n int64)                    // record bytes after sealing, without framing or padding
 }
@@ -437,6 +437,7 @@ Each logical record starts with a one-byte payload type.
 | `0x0e` | `payloadTypeSnapshot` | current | snapshot metadata, policy tail with the committed `WireVersion` |
 | `0x0f` | `payloadTypeLogHold` | current | log hold, 40 bytes; all-zero ends the hold |
 | `0x10` | `payloadTypeRelocate` | current | relocation: a stopped node's new `DataDir` and snapshot path |
+| `0x11` | `payloadTypeSegmentLink` | planned ([#1463](../plans/1463.md)) | segment link, 16 bytes: the segment before this one and where it ended |
 
 **The rule for changing a layout.** A record layout is never changed under an
 existing payload type. The new layout takes the next free byte. From
@@ -612,6 +613,36 @@ it. A record without the bootstrap flag is not held for a missing bootstrap,
 since a node without one is relocated by design. A half no later record replaces is
 refused at the open with `ErrRelocateRecordUnresolved` (wrapped in a
 `RelocateError` naming the node), unless the node is retired.
+
+Planned ([plan #1463](../plans/1463.md), slice `segment-link`): **Segment link**
+(`0x11`, `payloadTypeSegmentLink`), fixed width:
+
+```
+[PrevSegmentID:8][PrevEnd:8]                                       = 16 bytes
+```
+
+The first record of every segment. It is written in front of the segment's
+first other record and flushed by the same `fdatasync`, so a segment without
+records has none. `PrevSegmentID` is the highest lower segment that holds a
+record, and `PrevEnd` is where that segment ended: its acknowledged end, the
+file offset after its last record, sync marks not counted. Both are zero when no
+lower segment holds a record. The record is framed, sealed and bound to its
+position like every other. It adds its epoch to the segment's and pins no
+segment. A batch that is rolled back after a rotation takes the link with it, and
+the next write to the segment writes a new one with the end the rollback left.
+A link of another length, one that is not the first record of its segment, one
+that names its own or a higher segment, or one with only one zero field is
+refused at the open with `ErrTruncatedSegmentLinkRecord`.
+
+`Open` compares each link with the segment it names. When that segment's last
+record ends before `PrevEnd`, the open is refused with
+`ErrNonFinalSegmentCorruption`, and the error names that segment and the end of
+its last record. The node's replicas are then
+[replaced under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost)
+(Raft thesis, section 3.8), or `waldb.Repair` is authorized for the named
+segment. When the named segment was garbage collected, there is nothing to
+compare. A segment without a link, as 1.0.0-rc.2 writes it, opens; every segment
+the new build writes carries one.
 
 ## Write path
 
@@ -873,8 +904,14 @@ file of another length is refused when the shard starts.
   a destination holding anything else is refused
   (`Op` `"dest-not-empty"`, wrapping `fs.ErrExist`). The caller verifies the result and swaps the
   directories; a partial run never changes the source's Raft-visible content.
-  A destination left by a failed or interrupted run opens like a complete one,
-  so delete it and start again with an empty directory.
+  A run that fails or is interrupted part way leaves a partial destination,
+  which opens like a complete one. A retry
+  refuses it as not empty, so the caller deletes it before trying again, but
+  only when it was absent or empty before the failed run. A run refused with
+  `dest-not-empty` or `ErrDirLocked` wrote nothing there. Another `open-dest`
+  error can leave the format marker behind, or mean that the directory could
+  not be read. After any of these the caller checks what the directory holds
+  before deleting anything.
 - **Closing the destination is part of the migration.** Its error is reported
   (`Op` `"close-dest"`), because `DB.Close` completes every active segment and a
   swallowed error would report success for an unfinished WAL. The source's close
@@ -1048,6 +1085,14 @@ the DEK go while the segment reappears, and the next restart would fail with
 `*WALDecryptError`. Deferring the raise is always safe. A record that is sealed
 but not yet counted in the floor holds its epoch in the barrier, so a purge in
 between cannot take its DEK.
+
+The rule holds at open too. A directory listing alone proves no removal: after a
+failed flush and a restart of the process on the same boot, it can miss a
+segment that a crash would bring back. So an open flushes the directory of every
+WAL shard that has segments before `Open` returns, and no caller can read
+`MinLiveEpoch` before that. The flush comes after the open has created the
+shard's new active segment, so the directory has a new change to write. A flush
+that fails fails the open.
 
 ### Compaction by stored log bytes
 
@@ -1239,7 +1284,8 @@ directory fsynced; only then is the damaged segment truncated to its clean end
 and fsynced. Only `waldb.Repair` finds segments above the damage; `Open` refuses
 damage in any segment but the highest, so it deletes nothing. It still fsyncs
 the directory before the cut, because an earlier repair may have deleted higher
-segments and then failed to fsync it.
+segments and then failed to fsync it. If that fsync fails, `Open` returns the
+`*DirSyncError` and does not cut the segment.
 Every intermediate crash state is still a valid prefix: the damaged
 segment keeps its damaged tail, so the next recovery stops at the same offset
 and repeats the same repair. Truncating first would let a restart replay the cut
@@ -1261,6 +1307,13 @@ non-final, and the open after that would refuse it.
   segment, since nothing was ever acknowledged. Damage in a lower segment is
   still refused with `ErrNonFinalSegmentCorruption`.
 
+Planned ([plan #1463](../plans/1463.md), slice `segment-link`): each new segment
+starts with a record that names the segment before it and its acknowledged end
+([Record layouts](#record-layouts), `0x11`). A lower segment that ends before
+that point is refused with `ErrNonFinalSegmentCorruption`. An ordinary crash
+does not produce this: a segment is synced in full before the next one is
+created.
+
 ### Recovery error reference
 
 | Error | Raised when | Recovery |
@@ -1276,6 +1329,7 @@ non-final, and the open after that would refuse it.
 | `ErrNonFinalSegmentCorruption` | damage in a segment that is not the highest | [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost), or authorize `waldb.Repair` |
 | `ErrRecordSequenceRegression` | a generation lower than the clean prefix's | [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost), or authorize `waldb.Repair`; treat the device as suspect |
 | `*SegmentReadError` in `*RecoveryError` | an I/O error during the scan | hardware fault; [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost) |
+| `*DirSyncError` | the directory fsync before a torn tail is cut failed; the tail is not cut | fix the disk or file system fault, then open again |
 | `*WALDecryptError` | a record failed authentication | wrong barrier, wrong epoch, or tampering. Never retried without the context. |
 | `ErrTruncatedEntryRecord`, `ErrTruncatedStateRecord`, `ErrTruncatedSnapshotRecord`, `ErrTruncatedBootstrapRecord`, `ErrTruncatedCompactionRecord`, `ErrCmdTooLarge` | a record passed its checksum but its content does not have the layout this build reads | the directory holds a stale layout, or the record is damaged: after an upgrade over a boundary marked wipe, the [cold upgrade of the whole cluster](../compatibility/user.md#upgrade-path); [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost) only for one damaged node. `Repair` does not apply. |
 | `fsutil.ErrDirLocked` | another open store, in this process or another, holds `LOCK` | stop the other process; never delete the lock file |
@@ -1423,7 +1477,7 @@ filesystem call. `osFS` is the production implementation; `osFile.Sync` is
 |---|---|
 | `make test-waldb`, `make test-logdb` | unit and conformance tests, including crash simulation on an in-process crash filesystem (`crashfs_test.go`, `crash_durability_test.go`), durability generations (`durability_seq_test.go`), torn blocks and holes, mid-segment corruption, repair, retirement (`retired_test.go`, `node_retired_test.go`), poisoning, rollback under concurrency, aliasing and gap hardening |
 | `make ci-errfs` | `test/errfs`: an `FS` that injects I/O errors into a real filesystem, exercising every error path through the public API |
-| `make fuzz-waldb` | fuzzing of the chunk, entry, state and bootstrap codecs, the address and removed maps, and segment replay |
+| `make fuzz-waldb` | fuzzing of the chunk, entry, state and bootstrap codecs, the address and removed maps, record and segment replay, and the `WALFORMAT`, `COMPACTED` and `RETIRED` files |
 | `make bench-waldb` | write, sync, compaction and read benchmarks |
 
 `pkg/logdb/conformance_test.go` runs the same contract suite against

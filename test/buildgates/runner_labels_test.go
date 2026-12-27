@@ -32,9 +32,10 @@ import (
 // with the step's own reader.
 const runnerLabelsTests = "testdata/runner-labels-tests.py"
 
-// runTemplateTests runs one of the CI template's python test scripts and
-// fails unless it exits 0 and reports ALL PASS.
-func runTemplateTests(t *testing.T, script string) {
+// runTemplateTests runs one of the CI template's python test scripts, with env
+// added to the process environment, and fails unless it exits 0 and reports
+// ALL PASS.
+func runTemplateTests(t *testing.T, script string, env ...string) {
 	t.Helper()
 	py, err := exec.LookPath("python3")
 	if err != nil {
@@ -49,13 +50,16 @@ func runTemplateTests(t *testing.T, script string) {
 	}
 	// -B: a script that imports a file beside it (ci_data.py) leaves no
 	// __pycache__ in the checkout.
-	out, err := exec.CommandContext(t.Context(), py, "-I", "-B", script).CombinedOutput()
+	cmd := exec.CommandContext(t.Context(), py, "-I", "-B", script)
+	cmd.Env = append(os.Environ(), env...)
+	out, err := cmd.CombinedOutput()
 	if err != nil || !strings.Contains(string(out), "ALL PASS") {
 		t.Fatalf("%s: err %v, want exit 0 and ALL PASS; output:\n%s", script, err, out)
 	}
 }
 
 func TestRunnerLabelsStepRejects(t *testing.T) {
+	t.Parallel()
 	runTemplateTests(t, runnerLabelsTests)
 }
 
@@ -96,6 +100,7 @@ func TestPreflightHasNoRunnerTemplateTestsStep(t *testing.T) {
 // template-harness job sets it on a hosted runner, so CI never passes on a
 // skip.
 func TestRunnerTemplateScripts(t *testing.T) {
+	t.Parallel()
 	const ci = "../../.github/workflows/ci.yml"
 	const cr = "../../.github/workflows/code-review.yml"
 	cases := [][]string{
@@ -121,6 +126,8 @@ func TestRunnerTemplateScripts(t *testing.T) {
 		{"testdata/code-review-v5211-tests.py", cr},
 		{"testdata/code-review-v5212-tests.py", cr},
 		{"testdata/code-review-v5220-tests.py", cr},
+		{"testdata/code-review-v5230-tests.py", cr},
+		{"testdata/code-review-v5240-tests.py", cr},
 		{"testdata/hold-tests.py"},
 		{"testdata/ci-gate-cancel-tests.py"},
 		{"testdata/main-proof-tests.py", ci},
@@ -131,6 +138,9 @@ func TestRunnerTemplateScripts(t *testing.T) {
 		{"testdata/ci-v184-tests.py", ci},
 		{"testdata/ci-v185-tests.py", ci},
 		{"testdata/ci-v186-tests.py", ci},
+		{"testdata/ci-download-timeout-tests.py"},
+		{"testdata/ci-docs-push-tests.py"},
+		{"testdata/spec-roadmap-check-tests.py"},
 	}
 	const script = "the template test scripts"
 	py, err := exec.LookPath("python3")
@@ -150,7 +160,8 @@ func TestRunnerTemplateScripts(t *testing.T) {
 			// (tempfile), reads the checkout without writing to it, binds no
 			// fixed port (code-review-v5200's socket is in its temporary
 			// directory) and has no deadline near its run time, so the
-			// scripts run in parallel (#1202).
+			// scripts run in parallel with each other (#1202) and with the
+			// package's other tests (#2048).
 			t.Parallel()
 			// -B: ci-v185-tests.py and ci-v186-tests.py import ci_data.py; no
 			// __pycache__ is left in the checkout.

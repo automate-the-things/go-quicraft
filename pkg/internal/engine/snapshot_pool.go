@@ -4973,18 +4973,20 @@ func writeSnapshotExport(srcDataPath, exportPath string, metaBytes []byte) error
 // pair is published over it.
 const exportBackupPattern = ".snapshot-export-prev-*"
 
-// exportRename and exportSyncDir are the rename and the directory fsync the
-// export's publication performs. They are variables solely so tests can fail
-// a chosen step and observe which directories are fsynced: a rename refused
-// between the two halves of a pair, or a directory entry lost to a power
-// failure, cannot be produced on demand against a real filesystem — and
-// unprivileged tricks that refuse a rename do not refuse it for root, which is
-// how the suite runs in a CI container.
+// exportRename, exportSyncDir and exportReadDir are the rename, the directory
+// fsync and the directory listing the export's publication and its sweep
+// perform. They are variables solely so tests can fail a chosen step and
+// observe which directories are fsynced: a rename refused between the two
+// halves of a pair, a directory entry lost to a power failure, or a listing
+// refused once the previous pair is removed, cannot be produced on demand
+// against a real filesystem — and unprivileged tricks that refuse a rename do
+// not refuse it for root, which is how the suite runs in a CI container.
 //
 // Production code must never assign to them.
 var (
 	exportRename  = os.Rename
 	exportSyncDir = fsutil.SyncDir
+	exportReadDir = os.ReadDir
 )
 
 // publishSnapshotExport renames the staged dataTmp and metaTmp onto
@@ -5068,7 +5070,7 @@ func sweepExportOrphans(exportPath string, removed bool) {
 	// is any absolute directory the caller names, and joined into a glob its
 	// own '*', '?', '[' or '\\' would be read as pattern syntax, so the sweep
 	// could miss this directory's leftovers and remove a sibling's.
-	entries, err := os.ReadDir(exportPath)
+	entries, err := exportReadDir(exportPath)
 	if err != nil {
 		slog.Warn("snapshot export: failed to list the export directory for a crashed export's leftovers",
 			"path", exportPath,
@@ -5286,6 +5288,11 @@ func GCSnapshotDirs(baseDir string, shardID, replicaID uint64, recorded string, 
 
 // gcSnapshotDirs removes old snapshot directories, keeping only the
 // most recent maxSnapshotsRetained. Returns nil if no cleanup is needed.
+//
+// A directory that cannot be removed does not stop the cleanup: the others are
+// still removed and the base directory is still flushed. The returned error
+// joins the error of every failed removal, each naming its directory, and that
+// of the flush.
 func gcSnapshotDirs(baseDir string, shardID, replicaID uint64, recorded string, spare ...string) error {
 	dirs, err := listSnapshotDirs(baseDir, shardID, replicaID)
 	if err != nil {
@@ -5303,6 +5310,7 @@ func gcSnapshotDirs(baseDir string, shardID, replicaID uint64, recorded string, 
 	// nothing. The save's publish (publishStagedSave) has the same guard; GC,
 	// which removes far more directories, did not.
 	toRemove := dirs[:len(dirs)-maxSnapshotsRetained]
+	var errs []error
 	for _, d := range toRemove {
 		if recorded != "" && filepath.Clean(d.path) == recorded {
 			slog.Error("snapshot: refusing to GC the directory LogDB records",
@@ -5321,14 +5329,17 @@ func gcSnapshotDirs(baseDir string, shardID, replicaID uint64, recorded string, 
 			continue
 		}
 		if err := os.RemoveAll(d.path); err != nil {
-			return err
+			errs = append(errs, fmt.Errorf("remove snapshot directory %s: %w", d.path, err))
 		}
 	}
-	// Make the removals durable. Without this a metadata-lazy filesystem can
+	// Make the removals durable, also when some failed. Without this a metadata-lazy filesystem can
 	// resurrect a GC'd directory after a crash, and the resurrected one is a
 	// half-deleted tree no consumer validates. waldb fsyncs after segment
 	// deletion for exactly this reason.
-	return fsutil.SyncDir(snapshotBaseDir(baseDir, shardID, replicaID))
+	if err := fsutil.SyncDir(snapshotBaseDir(baseDir, shardID, replicaID)); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
 }
 
 // recordedSnapshotDir returns the cleaned path LogDB records for the node: ""

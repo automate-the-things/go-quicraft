@@ -179,10 +179,11 @@ func (cc *ConfigChange) MarshalTo(buf []byte) (int, error) {
 // prefix of a valid 78-byte encoding would decode with err == nil and silently
 // drop the identity the receive-side gate checks.
 //
-// Under the pinning policy there is nothing to discriminate anyway — one
-// layout, all of it required — so the length test is a bound: anything that
-// does not span the layout is refused, and an identity-less change is spelled
-// with an explicit zero length prefix by MarshalTo.
+// The layout is fixed and every field in it is mandatory, so the length test is
+// a bound: anything that does not span the layout is refused, and an
+// identity-less change is spelled with an explicit zero length prefix by
+// MarshalTo. There is no version byte, so a later change to the layout needs a
+// way to tell an old payload from a new one.
 func (cc *ConfigChange) UnmarshalFrom(buf []byte) (int, error) {
 	if len(buf) < 24+4 { // 3 uint64 fields + address length prefix
 		return 0, ErrBufferTooSmall

@@ -188,6 +188,16 @@ const (
 	FlagCompressed FrameFlags = 0x01
 )
 
+// putFrameHeader writes the frame header for a payload of length bytes into the
+// first FrameHeaderSize bytes of dst, which must be at least that long.
+func putFrameHeader(dst []byte, length uint32, flags FrameFlags, ver byte) {
+	dst[0] = MagicByte0
+	dst[1] = MagicByte1
+	dst[2] = ver
+	dst[3] = byte(flags)
+	binary.BigEndian.PutUint32(dst[4:8], length)
+}
+
 // WriteFrame writes a complete frame (header + payload) to w. The payload
 // must not exceed MaxFrameSize. Returns ErrPayloadTooLarge if the payload
 // is oversized.
@@ -201,11 +211,7 @@ func writeFrameAt(w io.Writer, payload []byte, flags FrameFlags, ver byte) error
 		return ErrPayloadTooLarge
 	}
 	var header [FrameHeaderSize]byte
-	header[0] = MagicByte0
-	header[1] = MagicByte1
-	header[2] = ver
-	header[3] = byte(flags)
-	binary.BigEndian.PutUint32(header[4:8], uint32(len(payload)))
+	putFrameHeader(header[:], uint32(len(payload)), flags, ver)
 	if _, err := w.Write(header[:]); err != nil {
 		return err
 	}
@@ -297,11 +303,7 @@ func marshalFrameAt(buf []byte, payload []byte, flags FrameFlags, ver byte) (int
 	if len(buf) < total {
 		return 0, ErrBufferTooSmall
 	}
-	buf[0] = MagicByte0
-	buf[1] = MagicByte1
-	buf[2] = ver
-	buf[3] = byte(flags)
-	binary.BigEndian.PutUint32(buf[4:8], uint32(len(payload)))
+	putFrameHeader(buf, uint32(len(payload)), flags, ver)
 	copy(buf[FrameHeaderSize:], payload)
 	return total, nil
 }

@@ -145,19 +145,18 @@ func TestCompressEntry_PreservesEntryType(t *testing.T) {
 			Cmd:   bytes.Repeat([]byte("test"), 100),
 		}
 		CompressEntry(&e)
-		if e.Type&proto.EntryCompressFlag != 0 {
-			// If compressed, verify the lower bits are preserved.
-			if e.Type&proto.EntryTypeMask != entryType {
-				t.Fatalf("entry type %d: lower bits corrupted after compression", entryType)
-			}
-			// Decompress and verify type is restored.
-			err := DecompressEntry(&e, 0)
-			if err != nil {
-				t.Fatalf("entry type %d: decompress error: %v", entryType, err)
-			}
-			if e.Type != entryType {
-				t.Fatalf("entry type %d: type not restored after decompress, got %d", entryType, e.Type)
-			}
+		if e.Type&proto.EntryCompressFlag == 0 {
+			t.Fatalf("entry type %d: compress flag not set for a compressible payload", entryType)
+		}
+		if e.Type&proto.EntryTypeMask != entryType {
+			t.Fatalf("entry type %d: lower bits corrupted after compression", entryType)
+		}
+		// Decompress and verify type is restored.
+		if err := DecompressEntry(&e, 0); err != nil {
+			t.Fatalf("entry type %d: decompress error: %v", entryType, err)
+		}
+		if e.Type != entryType {
+			t.Fatalf("entry type %d: type not restored after decompress, got %d", entryType, e.Type)
 		}
 	}
 }

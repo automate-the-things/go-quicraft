@@ -124,6 +124,7 @@ func TestReservedEntryType_RefusedAloneInBatch(t *testing.T) {
 	for _, remote := range []bool{false, true} {
 		for _, typ := range []uint64{proto.EntryInitialMembership, proto.EntryMetadata} {
 			r := reservedTypeLeader(ctx, t)
+			commitOwnTermEntry(t, r)
 			before := takeReservedTypeSnapshot(ctx, t, r)
 			err := r.step(reservedTypePropose(ctx, t, r, remote, []proto.Entry{
 				{Key: 1, Type: proto.EntryNormal, Cmd: []byte("a")},
@@ -167,6 +168,7 @@ func TestReservedEntryType_ProposableTypesAccepted(t *testing.T) {
 	for _, remote := range []bool{false, true} {
 		for _, tc := range cases {
 			r := reservedTypeLeader(ctx, t)
+			commitOwnTermEntry(t, r)
 			last := r.log.lastIndex()
 			if err := r.step(reservedTypePropose(ctx, t, r, remote, []proto.Entry{tc.entry()})); err != nil {
 				t.Fatalf("remote=%v %s: step returned %v, want nil", remote, tc.name, err)

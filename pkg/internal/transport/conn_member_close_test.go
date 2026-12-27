@@ -624,6 +624,41 @@ func TestCloseMember_NextDialRunsProofAgain(t *testing.T) {
 	a.delivers(t, c, 1, 3)
 }
 
+// TestCloseMember_ReconnectIsFullHandshake: after CloseMember the member's
+// next connection, in either direction, is a full TLS handshake with no early
+// data on both of its halves, though both connections before it completed a
+// handshake and a proof exchange, which leaves time for any ticket to arrive.
+func TestCloseMember_ReconnectIsFullHandshake(t *testing.T) {
+	ms := newMembers(t, 2)
+	a, b := ms[0], ms[1]
+	ab := a.dial(t, b)
+	b.awaitInbound(t, a)
+	ba := b.dial(t, a)
+	a.awaitInbound(t, b)
+
+	a.tr.CloseMember(b.id)
+	wantClosedWith(t, "B's outbound to A", ba, true)
+	wantClosedWith(t, "A's outbound to B", ab, false)
+	halves := map[string]*quic.Conn{
+		"A's new outbound to B":  a.dial(t, b),
+		"B's new inbound from A": b.awaitInbound(t, a),
+		"B's new outbound to A":  b.dial(t, a),
+		"A's new inbound from B": a.awaitInbound(t, b),
+	}
+	for what, conn := range halves {
+		if conn == ab || conn == ba {
+			t.Fatalf("%s: the connection CloseMember closed is still in use", what)
+		}
+		cs := conn.ConnectionState()
+		if cs.TLS.DidResume {
+			t.Errorf("%s: the TLS session was resumed", what)
+		}
+		if cs.Used0RTT {
+			t.Errorf("%s: the connection used early data", what)
+		}
+	}
+}
+
 // TestCloseMember_UnknownIdentityIsNoOp: an identity no connection presents,
 // or none at all, closes nothing.
 func TestCloseMember_UnknownIdentityIsNoOp(t *testing.T) {

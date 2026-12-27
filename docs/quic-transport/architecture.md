@@ -2,7 +2,7 @@
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg/internal/transport`,
 > `pkg/internal/transport/revocation`, `pkg/internal/registry`,
-> `pkg/internal/netaddr` · Last verified: 2026-12-23
+> `pkg/internal/netaddr` · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 ## The problem
@@ -23,8 +23,8 @@ QUIC 1.0 (RFC 9000) gives:
 
 - **Multiplexed streams**, so one stalled shard does not head-of-line-block
   the others. This is the reason for the choice; the rest is a bonus.
-- **Built-in TLS 1.3.** 0-RTT is available and off by default, because 0-RTT
-  data is replayable.
+- **Built-in TLS 1.3.** Early data (0-RTT) is not available: members resume no
+  TLS session, and no setting enables it.
 - **Stream 0 reserved for heartbeats**, pre-opened per connection and reused
   across ticks. Heartbeats also ride a separate priority channel that the
   peer's one send worker drains ahead of data and again after every data frame
@@ -245,10 +245,13 @@ Without that, a revoked node, which still holds its own CA-issued certificate,
 could answer its own OCSP query "good" from a position on the path to the
 responder.
 
-The check is installed as `VerifyConnection`, not `VerifyPeerCertificate`, so
-resumed sessions are checked too. Live connections are re-checked on the 30 s
+The check is installed as `VerifyConnection` and no TLS session is resumed
+between members (no tickets, no client session cache), so every handshake is
+checked, a reconnect included; a reconnect costs one certificate flight and one
+handshake signature per side. Live connections are re-checked on the 30 s
 cleanup tick, so a certificate revoked after admission loses its session
-within one tick.
+within one tick of the checker learning of it: at the next CRL reload, or when
+a cached OCSP answer expires.
 
 ### Memory is budgeted before it is committed
 
@@ -380,6 +383,9 @@ is the one package tree `make verify-fips` does not judge, and what covers it
 instead. It is not a waiver for that tree's cryptography: `make
 verify-fips-exempt` runs it under `GODEBUG=fips140=on`, so everything on the
 revocation path other than the one primitive below is still proven approved.
+Both targets run twice: once under the Go Cryptographic Module v1.26.0
+(`GOFIPS140=v1.26.0`, NIST certificate 5581) and once under `latest`, the
+toolchain's own module source.
 
 The QUIC transport itself is inside the approved-only gate.
 
@@ -412,7 +418,8 @@ unexported `crypto/tls.aeadAESGCMTLS13`. Three consequences:
   [golang/go#79219](https://github.com/golang/go/issues/79219) and the pending
   `NewGCMForQUIC` constructor; when the standard library exports one, the
   linkname goes away. A toolchain bump is something to re-measure this gate
-  against, which `make verify-fips` does on every nightly run.
+  against, which `make verify-fips` does in the merge queue and on a weekly
+  schedule.
 
 go-quicraft requires `quic-go` v0.67.0. The dispatch, the linkname and the `go`
 directive above are that version's.
@@ -482,7 +489,9 @@ Four things, all checkable:
    The tag is for the seal layer: Argon2id and ChaCha20-Poly1305 are compiled
    out rather than refused at runtime. It is also the only combination
    `make verify-fips` exercises.
-3. Build with `GOFIPS140=latest` and run with `GODEBUG=fips140=only`.
+3. Build with `GOFIPS140=v1.26.0`, the certified module version, and run with
+   `GODEBUG=fips140=only`. `GOFIPS140=latest` is tested the same way, but it
+   links the toolchain's own module source, not the certified version.
 4. Configure revocation `Mode: "crl"` with at least one CRL path, so the OCSP
    CertID is never computed.
 
@@ -508,8 +517,8 @@ anyone's word:
    one package tree, by a deny-list keyed on a single Makefile variable
    (`FIPS_EXCLUDED`), and `test/buildgates/fips_gate_test.go` fails if that
    list grows, if the tree it names is widened to the whole transport, if the
-   mode is weakened from `only`, or if the excluded tree stops being run by
-   `make verify-fips-exempt`.
+   mode is weakened from `only`, if either module run is dropped, or if the
+   excluded tree stops being run by `make verify-fips-exempt`.
 2. **The excluded tree is still gated**, one notch lower, at
    `GODEBUG=fips140=on`. `on` loads the validated module, so it proves
    everything on the revocation path apart from the cited hash is approved.

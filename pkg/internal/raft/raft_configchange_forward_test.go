@@ -67,6 +67,7 @@ func TestRaft_BoundConfigChangeNotForwarded(t *testing.T) {
 	// Leadership moves to replica 2 before the worker takes the entry.
 	r1.becomeFollower(r1.term+1, 2)
 	electLeader(r2)
+	commitOwnTermEntry(t, r2)
 	r1.msgs = nil
 	lastBefore := r2.log.lastIndex()
 
@@ -151,6 +152,7 @@ func TestRaft_BoundConfigChangeRefusedAlone(t *testing.T) {
 
 	// Leader known: only the bound change is refused.
 	electLeader(r2)
+	commitOwnTermEntry(t, r2)
 	r1.becomeFollower(r2.term, 2)
 	r1.msgs = nil
 	lastBefore := r2.log.lastIndex()

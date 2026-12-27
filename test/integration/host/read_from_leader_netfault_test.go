@@ -37,6 +37,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jeremyhahn/go-quicraft/test/applyorder"
 	"github.com/jeremyhahn/go-quicraft/test/netfault"
 	"github.com/jeremyhahn/go-quicraft/test/proposer"
 )
@@ -57,7 +58,7 @@ func TestNetPartition_ReadFromLeader_ResolvesPastAnIsolatedIncumbent(t *testing.
 	trackers := cluster.startShard(shardID)
 	cluster.waitForClusterLeader(shardID, leaderElectionTimeout)
 
-	proposeToLeader(t, cluster, shardID, encodeKVPut("rfl-pre", "ok"), defaultTimeout)
+	proposeToLeader(t, cluster, shardID, applyorder.EncodeKVPut("rfl-pre", "ok"), defaultTimeout)
 	waitForReplication(t, cluster, trackers, shardID, "rfl-pre", "ok", defaultTimeout)
 
 	// The observation a test would cache and then treat as fixed.

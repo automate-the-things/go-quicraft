@@ -840,6 +840,9 @@ func (nh *NodeHost) SyncPropose(ctx context.Context, session *dbClient.Session, 
 	if err := checkContextDeadline(ctx); err != nil {
 		return dbSM.Result{}, err
 	}
+	if err := requireSession(session); err != nil {
+		return dbSM.Result{}, err
+	}
 	if err := nh.requireNoOPSessionOnDisk(session); err != nil {
 		return dbSM.Result{}, err
 	}
@@ -959,6 +962,9 @@ func (nh *NodeHost) SyncCloseSession(ctx context.Context, cs *dbClient.Session) 
 	if err := checkContextDeadline(ctx); err != nil {
 		return err
 	}
+	if err := requireSession(cs); err != nil {
+		return err
+	}
 
 	rs, err := nh.host.CloseSession(ctx, cs.ShardID, cs.Inner())
 	if err != nil {
@@ -974,6 +980,15 @@ func (nh *NodeHost) SyncCloseSession(ctx context.Context, cs *dbClient.Session) 
 		return translateSyncError(err)
 	}
 	return validateCloseSessionResult(result.Value, cs.ClientID())
+}
+
+// requireSession refuses a session that holds nothing to propose with: a nil
+// pointer, or a zero client.Session that no constructor made.
+func requireSession(session *dbClient.Session) error {
+	if session == nil || session.Inner() == nil {
+		return ErrInvalidSession
+	}
+	return nil
 }
 
 // requireNoOPSessionOnDisk enforces dragonboat's rule that replicas backed
@@ -993,7 +1008,7 @@ func (nh *NodeHost) SyncCloseSession(ctx context.Context, cs *dbClient.Session) 
 // caller's proposal would have met, reported before any work starts, as
 // dragonboat's getShard check does.
 func (nh *NodeHost) requireNoOPSessionOnDisk(session *dbClient.Session) error {
-	if session == nil || session.IsNoOPSession() {
+	if session.IsNoOPSession() {
 		return nil
 	}
 	info, err := nh.host.ShardInfo(session.ShardID)
@@ -1033,6 +1048,9 @@ func validateCloseSessionResult(resultValue, clientID uint64) error {
 func (nh *NodeHost) Propose(session *dbClient.Session, cmd []byte, timeout time.Duration) (*RequestState, error) {
 	cmd = bytes.Clone(cmd)
 	if err := nh.checkTimeout(timeout); err != nil {
+		return nil, err
+	}
+	if err := requireSession(session); err != nil {
 		return nil, err
 	}
 	if err := nh.requireNoOPSessionOnDisk(session); err != nil {
@@ -1085,6 +1103,9 @@ func (nh *NodeHost) Propose(session *dbClient.Session, cmd []byte, timeout time.
 // dragonboat pattern) is an idempotent no-op, so the series never
 // regresses.
 func (nh *NodeHost) ProposeSession(session *dbClient.Session, timeout time.Duration) (*RequestState, error) {
+	if err := requireSession(session); err != nil {
+		return nil, err
+	}
 	if !session.ValidForSessionOp(session.ShardID) {
 		return nil, ErrInvalidSession
 	}

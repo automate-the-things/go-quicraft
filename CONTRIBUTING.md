@@ -40,8 +40,21 @@ where the make targets look first, and gosec, govulncheck and nancy in Go's bin
 directory. golangci-lint is built with your Go toolchain; after a Go upgrade,
 `make install-lint` rebuilds it alone.
 
-`make lint-gates` compares the API with the newest `v*` tag reachable from your
-branch. In a clone without tags it prints a notice and compares nothing, so
+The trivy step supports only Linux on x86_64 and arm64. Elsewhere it fails and
+`make install-tools` stops there. On such a system, install the version
+`TRIVY_VERSION` in `scripts/tool-pins.sh` names yourself and put it on `PATH`,
+where the make targets find it, and install the other tools with:
+
+```bash
+make install-gosec install-govulncheck install-nancy install-lint install-actionlint
+```
+
+`make docker-make` runs the targets in an image that holds all of these tools but
+nancy.
+
+`make lint-gates` compares the API with the newest release or candidate tag
+reachable from your branch, or with an alpha tag when there is neither.
+In a clone without tags it prints a notice and compares nothing, so
 fetch them first (`git fetch --tags`).
 
 ## Make targets
@@ -250,20 +263,23 @@ model.
 
 Maintainers cut releases with the Makefile recipe only, never with a hand-made
 tag. The one automatic exception: after a green CI run for a push to `main`,
-`.github/workflows/release-on-push.yml` tags that commit as the next
-`vX.Y.Z-alpha` pre-release.
+`.github/workflows/release-on-push.yml` runs the release gates on that commit
+and, when they pass, tags it and publishes it as the next `vX.Y.Z-alpha`
+pre-release. No alpha is cut by hand: `make release-alpha` refuses.
 
 ```bash
-make release-alpha VERSION=vX.Y.Z-alpha   # or: make release VERSION=vX.Y.Z
+make release VERSION=vX.Y.Z
 make release-candidate VERSION=vX.Y.Z-rc.N   # a release candidate, N >= 1
 ```
 
 Run it on a clean `main` that equals the release remote's `main` and whose
-`CHANGELOG.md` has a `## [X.Y.Z-alpha]` (`[X.Y.Z-rc.N]` for a candidate,
-`[X.Y.Z]` for `make release`) heading. `make release` and `make
+`CHANGELOG.md` has a `## [X.Y.Z-rc.N]` (`[X.Y.Z]` for `make release`)
+heading. `make release` and `make
 release-candidate` first run the wire and disk format checks, and `make
-release-candidate` also runs the upgrade test from the previous candidate;
-`make release-alpha` runs neither. The recipe writes `VERSION`, pins
+release-candidate` also runs the upgrade test from the previous candidate.
+`make release` also requires the newest candidate's record of a passed long
+fault run, and that only `VERSION`, the changelog and `docs/` changed since.
+The recipe writes `VERSION`, pins
 `contrib/dragonboat/go.mod`'s `require github.com/jeremyhahn/go-quicraft` line
 to the version being cut, commits both, creates the annotated root,
 `test/performance/` and `contrib/dragonboat/` tags, verifies them, pushes the
@@ -296,7 +312,7 @@ it:
 
 ```bash
 echo "you@example.org $(cat ~/.ssh/id_ed25519.pub)" > ~/release-signers
-make release-alpha VERSION=vX.Y.Z-alpha RELEASE_REMOTE=origin \
+make release-candidate VERSION=vX.Y.Z-rc.N RELEASE_REMOTE=origin \
   RELEASE_ALLOWED_SIGNERS=$HOME/release-signers
 ```
 

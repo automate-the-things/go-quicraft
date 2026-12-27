@@ -1,7 +1,7 @@
 # Multi-Group Host — Engineering Contract
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg` — host lifecycle, startup,
-> crash recovery, shutdown, and the performance contract · Last verified: 2026-11-12
+> crash recovery, shutdown, and the performance contract · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 > Go blocks are excerpts: abridged from the source they describe, they do not
 > compile on their own.
@@ -127,9 +127,10 @@ StartShard(members, join, create, cfg)
   |     First start only: a witness or observer listed in members is
   |     refused (*NonVotingRoleInMembersError). On a restart the anchor
   |     is checked against the recovered identities
-  |  8. raft.NewPeer(cfg, lr, globalRateLimiter)
+  |  8. raft.NewPeer(cfg, lr, engine.GlobalRateLimiter())
   |  9. Create the replica's snapshot directory; rsm.NewStateMachine(...)
-  |     (type detection DiskSM > ConcurrentSM > StateMachine); Open
+  |     (type detection DiskStateMachine > ConcurrentStateMachine >
+  |     StateMachine); Open
   | 10. Recover the recorded snapshot, if any: in-memory tiers always, an
   |     on-disk state machine only when Open returned 0 or an index below
   |     the snapshot's
@@ -796,7 +797,9 @@ To verify, `ShardInfo.Replicas` on the leader reports each remote member's `Role
 (`voter`, `observer`, `witness`), `Match`, `Next`, `State` (`probe`, `replicate`, `snapshot`), `Paused`, `Active` and
 `Inflights`. The slice is empty on a follower, on a replica that is paused or held on a
 sealed log write, and on the first call for a shard, so an empty `Replicas` means "ask the leader, and ask again". Compare
-`Host.StateMachineHash` across replicas only at the same `appliedIndex`.
+`Host.StateMachineHash` across replicas only at the same `appliedIndex`,
+with writes paused and every compared replica applied through the same final
+committed index.
 
 ## Graceful shutdown
 
@@ -808,8 +811,9 @@ returns the same error.
 ```
 Host.Close()
   |  1. Set the closed flag (new work is refused with ErrClosed), then fire
-  |     OnNodeHostShuttingDown; then close closeStartC, which cancels every
-  |     running ImportSnapshot
+  |     OnNodeHostShuttingDown; stop every StartShard still in
+  |     DiskStateMachine.Open or its start-up restore, without waiting for
+  |     it; then close closeStartC, which cancels every running ImportSnapshot
   |  2. Hand leadership of every led, unpaused shard with at least two voters
   |     to the active voter with the highest match index, all shards at once,
   |     each for at most one election timeout; then drain: wait for accepted
@@ -817,10 +821,17 @@ Host.Close()
   |     and joined into Close's error
   |  3. Stop key rotation: close(keyRotStopC), <-keyRotDone
   |  4. Stop the pending-request sweeper: close(sweepStopC), <-sweepDone
-  |  5. Close the leader-exec router: local callers get ErrStopped, handlers
+  |  5. Close the leader-exec router: local callers still waiting get
+  |     ErrStopped, whatever their handler returns later; handlers
   |     serving remote callers see their context end, and Close waits for them;
-  |     a remote caller whose handler ended so is answered as deposed and
-  |     retries on the next leader
+  |     a remote caller whose handler returned its context's error is
+  |     answered as deposed and retries on the next leader, as is any
+  |     result once the replica no longer leads the term (Close hands
+  |     leadership over first). Close refused host calls at step 1, so a
+  |     handler that returns another error (an ErrClosed from a host call)
+  |     while the replica still leads is a handler failure: the caller,
+  |     local or remote, gets *LeaderHandlerError, except a local caller
+  |     whose wait this step ended first
   |  6. engine.Stop() (ordered, below), then wait for wire-version switches
   |     in progress
   |  7. transportSender.Wait(): join snapshot sends the step workers started
@@ -828,8 +839,8 @@ Host.Close()
   |     passes; a WARN after 2s)
   |  8. transport.Stop()
   |  9. For each shard: claim teardown (a concurrent StopShard owns a shard it
-  |     claimed first), mark unloaded, cancel an in-progress
-  |     DiskStateMachine.Open, fail pending proposals, reads and snapshots
+  |     claimed first), mark unloaded, close the stopper its
+  |     DiskStateMachine.Open was given, fail pending proposals, reads and snapshots
   |     with ErrClosed; a second sweep catches requests registered during
   |     the first; close each state machine. Then take and release admitMu
   |     (a barrier for a call between its closed check and its count)
@@ -910,8 +921,9 @@ a state machine still writing.
 
 `Node.Stop()` closes `stopC` once (`sync.Once`), closes the node's proposal
 queue and answers any install a snapshot receive is awaiting. Closing `stopC` cancels
-`SaveSnapshot`, `RecoverFromSnapshot` and an in-progress `Open`, all of which
-select on the stopper.
+`SaveSnapshot` and a running replica's `RecoverFromSnapshot`, which select on the
+stopper. An `Open` or a start-up restore still in progress has no node yet: only
+`Host.Close` stops it, and `StopShard` cannot.
 
 ## StopShard
 
@@ -921,7 +933,7 @@ select on the stopper.
 StopShard(shardID)
   |  1. Claim teardown (mark the node stopped); wake ExecuteOnLeader callers
   |     waiting on the shard, which return ErrStopped
-  |  2. Mark ShardUnloaded; cancel an in-progress DiskStateMachine.Open
+  |  2. Mark ShardUnloaded; close the stopper DiskStateMachine.Open was given
   |  3. engine.UnloadNode(shardID)
   |     - mark the node unloaded, then node.Stop(); awaited installs answered
   |     - node.awaitWriteLeases(): a snapshot receive's staging-directory
@@ -1091,9 +1103,10 @@ Raft (a failed `SaveState`, commit or apply, or a committed batch discarded
 unapplied) may still commit and apply, so its error is wrapped in
 `*MaybeAppliedError` and still matches its own type and sentinel. A proposal
 Raft refused before appending it (no leader, a transfer or config change in
-progress) gets the bare error. When the failure latch trips, every proposal and
+progress, a config change before the leader has committed an entry of its term) gets the bare error. When the failure latch trips, every proposal and
 read still pending on the shard is failed with `ErrShardFailed`: a proposal's
-wrapped in `*MaybeAppliedError`, a read's bare. Snapshot requests are answered
+wrapped in `*MaybeAppliedError` if it was handed to Raft and bare if it was
+still queued, a read's bare. Snapshot requests are answered
 by the snapshot pool.
 
 **Abnormal exits in user code.** Every long-lived goroutine that runs user code
@@ -1237,7 +1250,7 @@ share one heartbeat round; see [architecture](architecture.md#read-path-lineariz
 **LeaseRead.** With `Config.LeaseRead`, the leader records, per voter, the send
 time of the newest heartbeat round it acked (`remoteLastAck`). The lease holds
 while a quorum's acked rounds were sent less than `ElectionRTT - 2` ticks of real
-time ago, less 1% for clock drift, on the leader's monotonic clock, and only
+time ago, less `MaxClockDrift` (default 1%), on the leader's monotonic clock, and only
 acks whose promised vote window covers the lease count. A paused leader loses
 the lease. A valid lease serves ReadIndex with no heartbeat round; otherwise the
 heartbeat path is used. See
@@ -1295,7 +1308,8 @@ and rotation is between the other two from then on.
   behind a large Replicate. Lookup is double-checked: a read lock for an existing
   stream, a write lock with a re-check to open one. A peer that rejects a frame
   costs only that stream (`evictStream`); a write failure or dead connection
-  evicts every stream for the target (`evictStreamsForTarget`).
+  evicts only the streams opened on that connection (`evictStreamsOwnedBy`), not
+  those of one that has replaced it.
 - **Send path.** `Send()` walks the messages once, deep-copies entries and
   snapshot references (breaking the alias with the step worker's reused
   buffers), resolves the target, and enqueues on that target's queues (data
@@ -1323,7 +1337,7 @@ default is a trap:
 | `HostConfig.NoSyncWAL` | false | tests and container benchmarks only; outside a test binary `Validate` refuses it with `ErrNoSyncWALOutsideTest`, in one it logs a warning |
 | `HostConfig.KeyRotationInterval` | 0 | no scheduled rotation; 24h is a reasonable production value. Budget-driven rotation runs whenever a barrier is configured |
 | `HostConfig.MaxRetainedEpochs` | 0 (no purge after a rotation) | see [seal-barrier](../seal-barrier/user.md) |
-| `Config.SnapshotEntries` | 100000 | zero selects the default; use `config.SnapshotsDisabled` |
+| `Config.SnapshotEntries` | 100000 | zero selects the default; use `config.SnapshotsDisabled`, and for manual snapshots only also set `Config.SnapshotLogBytes` to `config.NoLimit` |
 | `Config.SessionExpiryEntries` | 100000 | zero selects the default; use `config.SessionExpiryDisabled` |
 | `Config.CheckQuorum`, `PreVote` | nil = enabled | use `config.BoolPtr(false)` to disable; each logs a warning |
 | `Config.OrderedConfigChange` | nil = enabled | no effect: membership changes are always serialised; `config.BoolPtr(false)` is accepted and logs a warning |
@@ -1342,7 +1356,7 @@ are in each feature folder's `cli.md`.
 | Layer | Command | Covers |
 |---|---|---|
 | unit | `make test` | every package, under the race detector (`go test -race ./...`, no build tags) |
-| fuzz | `make fuzz-all` | every `Fuzz*` target of the proto, transport, waldb, seal, session, raft, batch, shamir, engine, revocation, kv and rsm packages |
+| fuzz | `make fuzz-all` | every `Fuzz*` target of the host (`pkg`), proto, transport, waldb, seal, session, raft, batch, shamir, engine, revocation, kv and rsm packages |
 | integration | `make integration-test` | real clusters in containers |
 | linearizability | `make integration-test-linearizability` | observed histories are linearizable |
 | I/O faults | `make ci-errfs` | the `test/errfs` harness |
