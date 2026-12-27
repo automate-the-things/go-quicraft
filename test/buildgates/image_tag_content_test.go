@@ -116,6 +116,7 @@ func newImageTagTree(t *testing.T) string {
 // used without a build, so a tag that misses a changed input runs the tests on
 // old source, and one that follows an unrelated file rebuilds for nothing.
 func TestImageTags_FollowTheContentTheyHash(t *testing.T) {
+	t.Parallel()
 	for _, tool := range []string{"make", "git"} {
 		if _, err := exec.LookPath(tool); err != nil {
 			t.Skipf("%s is not on PATH: %v", tool, err)
@@ -123,6 +124,7 @@ func TestImageTags_FollowTheContentTheyHash(t *testing.T) {
 	}
 
 	t.Run("unchanged tree", func(t *testing.T) {
+		t.Parallel()
 		dir := newImageTagTree(t)
 		if first, second := readImageTags(t, dir), readImageTags(t, dir); first != second {
 			t.Fatalf("two runs on one tree gave %+v and %+v", first, second)
@@ -170,6 +172,7 @@ func TestImageTags_FollowTheContentTheyHash(t *testing.T) {
 		{name: "new docker-ignored pkg/x.skipped", change: create("pkg/x.skipped")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			dir := newImageTagTree(t)
 			before := readImageTags(t, dir)
 			if tc.change != nil {
@@ -198,6 +201,7 @@ func TestImageTags_FollowTheContentTheyHash(t *testing.T) {
 // looking tag that no source change moves. Only the targets that use the tag
 // may stop.
 func TestImageTags_FailedListingFails(t *testing.T) {
+	t.Parallel()
 	requireTools(t, "make", "git")
 	for _, tc := range []struct {
 		name   string

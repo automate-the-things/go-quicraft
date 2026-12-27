@@ -2276,7 +2276,6 @@ Peer verification (`WithPeerVerifier`):
 | `PeerVerificationUnknownVersion` | the peer's proof carries a version this build does not know |
 | `PeerVerificationTimedOut` | the exchange did not finish in time |
 | `PeerVerificationRefusedByPeer` | the peer closed the connection because it refused this node's proof |
-| `PeerVerificationZeroRTT` | the connection used 0-RTT |
 | `PeerVerificationNoBinding` | the TLS state gave no exporter value or no verified peer chain |
 
 Sessions:
@@ -2812,7 +2811,6 @@ Source: `pkg/config/transportconfig.go`. Behaviour is documented in
 | `SendBatchMaxSize` | `int` | `64 KiB` | initial capacity of each pooled send buffer. A sizing hint: it neither triggers a flush nor caps a batch |
 | `UDPRecvBufSize` | `int` | `7 MiB` | UDP receive buffer; a negative value keeps the OS default |
 | `UDPSendBufSize` | `int` | `7 MiB` | UDP send buffer; a negative value keeps the OS default |
-| `Enable0RTT` | `bool` | `false` | No effect: members resume no TLS session, so there is no early data; still accepted, still requires `MTLSConfig` |
 | `DisableCompression` | `bool` | `false` | disable Snappy compression of message batches |
 | `TransportDisabled` | `bool` | `false` | skip mTLS validation and transport construction; equivalent to `WithoutTransport()` |
 
@@ -3158,7 +3156,11 @@ event for that moment, so a consumer waits on it instead of retrying:
   also ends with `OnShardFailed` and when the replica is unloaded.
 - A refused delivery (the listener queue is full) is retried on the next tick
   behind its own `OnLeaderUpdated`, never dropped.
-- Witnesses store no log, cannot serve reads, and never receive it.
+- Witnesses store no log, cannot serve reads, and never receive it. Neither
+  does a replica while its configured witness role disagrees with the
+  membership. A disagreement that starts after the announcement also ends
+  readiness, and no event reports it: `ReadIndex` and `ShardReadReady` then
+  return `ErrInvalidOperation`.
 
 `Host.ShardReadReady` answers the same question synchronously.
 

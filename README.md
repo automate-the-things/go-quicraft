@@ -15,8 +15,8 @@ differences:
 - **QUIC instead of TCP.** All inter-node traffic, including snapshot
   streaming, runs over [quic-go](https://github.com/quic-go/quic-go), with
   multiplexed streams and TLS 1.3 built into the protocol. There is no TCP
-  fallback. 0-RTT is not used: the dialer never sends early data, and frames
-  that arrive as early data are refused because they are replayable.
+  fallback. Early data (0-RTT) is not available: no setting enables it, and
+  every reconnect is a full handshake.
 - **Identity-bound membership.** Each member is authorized by its node
   identity, a hash of its certificate's public key, not by its address.
 - **At-rest encryption.** WAL entries and snapshots are sealed by a barrier

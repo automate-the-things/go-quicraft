@@ -34,7 +34,7 @@ model or client of its own ([SPEC](docs/SPEC.md#boundaries)).
 - **membership-changes** — replicas, observers and witnesses; identity-bound members since 0.3.0-alpha — [0.1.0-alpha](CHANGELOG.md), [0.3.0-alpha](../../releases/tag/v0.3.0-alpha) — done
 - **campaign-config-current** — a replica never campaigns with a voting set older than the membership changes its log proves committed — [#1459](../../issues/1459) — done
 - **quic-transport** — QUIC-only transport with mutual TLS — [0.1.0-alpha](CHANGELOG.md) — done
-- **0-rtt-policy** — 0-RTT off by default; early-data frames and snapshots refused on receive — [0.13.1-alpha](../../releases/tag/v0.13.1-alpha) — done
+- **0-rtt-policy** — early data (0-RTT) is not available: no setting enables it, no session is resumed, and a node neither sends nor accepts it — [0.13.1-alpha](../../releases/tag/v0.13.1-alpha) — done
 - **peer-verification-hook** — a host-supplied hook proves and checks every transport peer over the TLS exporter before any Raft message is accepted — [#1712](../../issues/1712) — done
 - **member-connection-close** — a host closes one member's live connections without removing it; early data and session resumption are not available between members — [#1734](../../issues/1734) — done
 - **fips-builds** — `-tags fips` at rest, and the QUIC transport inside the approved-only gate — [0.7.0-alpha](../../releases/tag/v0.7.0-alpha), [0.11.0-alpha](../../releases/tag/v0.11.0-alpha) — done
@@ -80,6 +80,7 @@ Open work on shipped rows:
 
 - `raft-consensus`, `membership-changes`, `campaign-config-current` — membership changes follow thesis section 4.1 with its author's correction: a leader's own entry first, votes by term and log, a configuration in effect on append — [#2041](../../issues/2041) — open; two of its slices wait for slices of `lost-log-replica`
 - `log-storage` — each new segment names the segment before it and where that one ended — [#1463](../../issues/1463) — open; slice `segment-link` of `lost-log-replica`'s plan
+- `quic-transport`, `seal-barrier` — TLS, QUIC, certificate and revocation checks and the barrier follow the current text of each pinned standard; the references index names its updates and errata — [#2042](../../issues/2042) — open
 - `seal-barrier` — the program is told the new epoch after every finished key rotation — [#1659](../../issues/1659) — open
 
 ## Next
