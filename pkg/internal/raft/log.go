@@ -142,8 +142,9 @@ type raftLog struct {
 	// It is exact, not a bound like confChangeIndex: maintained by
 	// noteConfigChanges as entries enter the log, trimmed by dropPendingAbove
 	// when a conflicting append truncates them, cleared by restore, and seeded
-	// from the recovered UNCOMMITTED tail by newRaftLog. Keyed by index rather
-	// than by replica so that truncating a later entry for a replica leaves an
+	// by seedPendingAdds on the first PublishPendingConfig, from the recovered
+	// committed-but-unfolded stretch (up to pendingSeedBudget) and the
+	// uncommitted tail. Keyed by index rather than by replica so that truncating a later entry for a replica leaves an
 	// earlier surviving entry for the same replica in force; the reader takes
 	// the highest surviving index per replica above the applied configuration.
 	//
@@ -411,8 +412,8 @@ func (l *raftLog) clearPendingAdds() {
 }
 
 // pendingSeedBudget bounds the bytes seedPendingAdds reads from the COMMITTED
-// tail at construction. The read blocks StartShard, and a shard that never
-// snapshots has a committed tail that is its whole log; reading all of it on
+// tail on the first PublishPendingConfig. The read blocks StartShard, and a
+// shard that never snapshots has a committed tail that is its whole log; reading all of it on
 // every restart is the StartShard-latency regression
 // reconstructShardMembership was rewritten to avoid. Within the budget the
 // restart gate is exactly as wide as it was before the restart; past it the
@@ -421,8 +422,8 @@ func (l *raftLog) clearPendingAdds() {
 var pendingSeedBudget uint64 = 64 << 20
 
 // seedPendingAdds classifies the recovered log above the FOLDED configuration
-// once, at construction, so the receive gate admits after the restart what it
-// admitted before it: every config change this replica holds that the
+// once, on the first PublishPendingConfig, so the receive gate admits after
+// the restart what it admitted before it: every config change this replica holds that the
 // configuration it applied does not yet reflect.
 //
 // Two stretches of the log qualify. The uncommitted tail (committed,
@@ -479,9 +480,7 @@ func (l *raftLog) seedPendingAdds(applied uint64, logger *slog.Logger) {
 			break
 		}
 		l.noteConfigChanges(entries)
-		for i := range entries {
-			read += uint64(entries[i].Size())
-		}
+		read += getEntrySliceInMemSize(entries)
 		next = entries[len(entries)-1].Index + 1
 	}
 	// The uncommitted tail, whole.
@@ -695,12 +694,8 @@ func (l *raftLog) lastTerm() (uint64, bool) {
 // term returns the term at the given index. Checks in-memory first,
 // then falls back to LogDB.
 //
-// Errors from the LogDB layer (logdb.ErrCompacted, logdb.ErrUnavailable)
-// are translated to raft-package sentinels so that all callers within the
-// raft package see a single, consistent error type. Without this
-// translation, getConflictIndex and tryCommit fail to recognize compacted
-// entries from the real LogReader and produce false conflicts or missed
-// commits.
+// Errors from the LogDB layer (logdb.ErrCompacted, logdb.ErrUnavailable) are
+// returned unchanged; callers match them with errors.Is.
 //
 // The LogDB fallback is bounded ABOVE by lastIndex(), because the LogReader is
 // not authoritative there and lags in the unsafe direction. A conflicting

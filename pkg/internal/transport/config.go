@@ -89,10 +89,6 @@ const (
 	// recorded.
 	snapshotRejectIO snapshotRejectReason = "io_error"
 
-	// snapshotRejectPolicy covers transfers refused by a security policy
-	// rather than by a defect, currently only arrival over 0-RTT.
-	snapshotRejectPolicy snapshotRejectReason = "policy"
-
 	// snapshotRejectUnauthorized covers transfers the handler refused from
 	// the stream header (MessageHandler.AuthorizeSnapshot), before any receive
 	// slot or memory was taken.
@@ -284,16 +280,6 @@ type Config struct {
 	// transport connections. Must provide CACert, Cert, and Key.
 	MTLSConfig *MTLSConfig
 
-	// Enable0RTT enables QUIC 0-RTT for reduced latency reconnects.
-	// Default: false.
-	//
-	// WARNING: 0-RTT data is replayable (RFC 9001 Section 8). Requires
-	// MTLSConfig to be set; returns ErrInsecure0RTT otherwise.
-	// Raft's internal idempotency (duplicate detection, term/index
-	// checks) provides defense-in-depth against replayed internal
-	// messages. See TransportConfig.Enable0RTT for full details.
-	Enable0RTT bool
-
 	// StreamPoolSize is the number of streams in the pool per connection.
 	// Stream 0 is reserved for heartbeats; streams 1..N-1 carry data.
 	// Default: 16.
@@ -441,8 +427,8 @@ type Config struct {
 	// RevocationConfig holds optional certificate revocation checking
 	// configuration. When non-nil, a revocation.Checker is created and
 	// wired into the TLS VerifyConnection callback to reject revoked peer
-	// certificates. VerifyConnection, not VerifyPeerCertificate: the latter
-	// is skipped on resumed sessions, so resumption would bypass revocation.
+	// certificates. VerifyConnection runs on every handshake, and no session
+	// is resumed between members, so every connection is checked.
 	// CRL files are periodically reloaded from disk for hot-reload support.
 	RevocationConfig *revocation.Config
 
@@ -681,12 +667,6 @@ func (c *Config) Validate() error {
 	}
 	if c.MaxStreamsPerConnection < 1 {
 		return ErrInvalidMaxStreamsPerConnection
-	}
-	// 0-RTT requires mTLS because 0-RTT data is replayable. Without
-	// mutual authentication, an attacker could replay captured 0-RTT
-	// packets to execute unauthorized operations.
-	if c.Enable0RTT && c.MTLSConfig == nil {
-		return ErrInsecure0RTT
 	}
 	return validateMTLSConfig(c.MTLSConfig)
 }

@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/jeremyhahn/dragonboat/v4"
+	"github.com/jeremyhahn/go-quicraft/test/performance/benchutil"
 )
 
 // TestRaftConfigMatchesCommonConfiguration pins the Raft timing every
@@ -69,7 +70,7 @@ func TestTransportNegotiatesTLS13(t *testing.T) {
 		t.Fatal(err)
 	}
 	certs := generateTLSCerts(t, tlsDir, 2)
-	addr := freeTCPPort(t)
+	addr := benchutil.MustReserveTCPPort(t.Fatalf)
 
 	nh, err := dragonboat.NewNodeHost(nodeHostConfig(dir, addr, certs[0]))
 	if err != nil {

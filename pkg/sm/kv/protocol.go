@@ -88,15 +88,7 @@ var errCorruptSnapshotLength = errors.New("kv: snapshot length prefix exceeds ma
 
 // EncodePut creates a binary Put command: [op:1][keyLen:2 LE][key][value].
 func EncodePut(key, value []byte) ([]byte, error) {
-	if len(key) > MaxKeyLength {
-		return nil, &KeyTooLongError{Length: len(key)}
-	}
-	buf := make([]byte, headerSize+len(key)+len(value))
-	buf[0] = OpPut
-	binary.LittleEndian.PutUint16(buf[1:3], uint16(len(key)))
-	copy(buf[headerSize:], key)
-	copy(buf[headerSize+len(key):], value)
-	return buf, nil
+	return encodeKV(OpPut, key, value)
 }
 
 // EncodePutIfAbsent creates a binary conditional-put command:
@@ -107,38 +99,30 @@ func EncodePut(key, value []byte) ([]byte, error) {
 // rather than misreading it as a Put, which would silently turn a conditional
 // write into an unconditional one.
 func EncodePutIfAbsent(key, value []byte) ([]byte, error) {
-	if len(key) > MaxKeyLength {
-		return nil, &KeyTooLongError{Length: len(key)}
-	}
-	buf := make([]byte, headerSize+len(key)+len(value))
-	buf[0] = OpPutIfAbsent
-	binary.LittleEndian.PutUint16(buf[1:3], uint16(len(key)))
-	copy(buf[headerSize:], key)
-	copy(buf[headerSize+len(key):], value)
-	return buf, nil
+	return encodeKV(OpPutIfAbsent, key, value)
 }
 
 // EncodeGet creates a binary Get command: [op:1][keyLen:2 LE][key].
 func EncodeGet(key []byte) ([]byte, error) {
-	if len(key) > MaxKeyLength {
-		return nil, &KeyTooLongError{Length: len(key)}
-	}
-	buf := make([]byte, headerSize+len(key))
-	buf[0] = OpGet
-	binary.LittleEndian.PutUint16(buf[1:3], uint16(len(key)))
-	copy(buf[headerSize:], key)
-	return buf, nil
+	return encodeKV(OpGet, key, nil)
 }
 
 // EncodeDelete creates a binary Delete command: [op:1][keyLen:2 LE][key].
 func EncodeDelete(key []byte) ([]byte, error) {
+	return encodeKV(OpDelete, key, nil)
+}
+
+// encodeKV builds the layout every command shares:
+// [op:1][keyLen:2 LE][key][value].
+func encodeKV(op byte, key, value []byte) ([]byte, error) {
 	if len(key) > MaxKeyLength {
 		return nil, &KeyTooLongError{Length: len(key)}
 	}
-	buf := make([]byte, headerSize+len(key))
-	buf[0] = OpDelete
-	binary.LittleEndian.PutUint16(buf[1:3], uint16(len(key)))
+	buf := make([]byte, headerSize+len(key)+len(value))
+	buf[0] = op
+	binary.LittleEndian.PutUint16(buf[1:headerSize], uint16(len(key)))
 	copy(buf[headerSize:], key)
+	copy(buf[headerSize+len(key):], value)
 	return buf, nil
 }
 

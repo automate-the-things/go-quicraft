@@ -45,8 +45,9 @@ const (
 
 	// DefaultProposeTimeout is the ceiling on one batch's SyncPropose. It is
 	// generous — a propose that has to wait out an election legitimately takes
-	// seconds — but finite: an unbounded propose stalls that shard's later
-	// batches and wedges Close (see proposeContext).
+	// seconds — but finite: an unbounded propose pins that shard's worker,
+	// holds up that shard's later batches and wedges Close, because the flush
+	// loop waits for every shard worker before it exits (see proposeContext).
 	DefaultProposeTimeout = 30 * time.Second
 
 	// DefaultMaxBatchBytes is the maximum encoded size of one flushed batch.
@@ -179,10 +180,10 @@ func WithRegistry(reg prometheus.Registerer) Option {
 // aggregatorMetrics holds all Prometheus metrics for the aggregator.
 //
 // Cardinality policy: the library targets 10K+ shards, so the per-shard
-// "shard" label is carried ONLY by the batchesTotal counter (2 series per
-// shard, needed for per-shard flush/failure attribution). The batchSize and
-// flushDuration histograms are deliberately unlabeled aggregates — with
-// their 11/14 buckets a shard label would multiply into hundreds of
+// "shard" label is carried ONLY by the batchesTotal counter (up to 3 series
+// per shard, one per status, needed for per-shard flush/failure
+// attribution). The batchSize and flushDuration histograms are deliberately
+// unlabeled aggregates — with their 11/14 buckets a shard label would multiply into hundreds of
 // thousands of time series from this component alone.
 type aggregatorMetrics struct {
 	batchesTotal     *prometheus.CounterVec
@@ -320,7 +321,9 @@ func NewAggregator(proposer Proposer, opts ...Option) (*Aggregator, error) {
 }
 
 // Submit enqueues a proposal for batching and blocks until the batch
-// containing this proposal is flushed or the context is canceled.
+// containing this proposal is flushed or the context is canceled. It reports
+// only success or failure: the state machine's per-command result is not
+// returned.
 //
 // OWNERSHIP: Submit COPIES data. The aggregator holds a proposal until its
 // batch flushes — up to FlushInterval later, plus the propose itself — and
@@ -353,8 +356,8 @@ func (a *Aggregator) Submit(ctx context.Context, shardID uint64, data []byte) er
 //
 // OWNERSHIP: the caller PERMANENTLY transfers data to the aggregator. The
 // aggregator reads the slice at an unspecified later time — after Submit's
-// caller has returned, on the flush goroutine — and the caller must never
-// write to, reslice into, reuse, or return data to a pool, whatever
+// caller has returned, on the shard's flush worker — and the caller must
+// never write to, reslice into, reuse, or return data to a pool, whatever
 // SubmitNoCopy returned and however it returned. That includes the error
 // paths: a QueueFullError means the proposal was never enqueued, but a
 // context error means it WAS, and the batch it is in may still be encoded and
@@ -718,7 +721,7 @@ func (a *Aggregator) flushShard(shardID uint64, proposals []*proposal) {
 	if batchLen == 0 {
 		// Nobody is left to receive a result, and proposing anyway would
 		// replicate a batch whose outcome no one observes while occupying the
-		// flush goroutine for the whole propose.
+		// shard's flush worker for the whole propose.
 		a.metrics.batchesTotal.WithLabelValues(shardLabel, "failed").Inc()
 		return
 	}

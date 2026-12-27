@@ -187,7 +187,7 @@ func TestEngine_UnloadNodeReleasesGlobalRateLimit(t *testing.T) {
 	e := NewEngine(cfg, newTestLogDB(), newTestSender(), nil, nil, nil)
 	global := e.GlobalRateLimiter()
 	if global == nil {
-		t.Skip("host config has no global in-memory limit configured")
+		t.Fatal("NewEngine built no global in-memory limiter for a host config that sets MaxTotalInMemLogSize")
 	}
 
 	const shardID = 11

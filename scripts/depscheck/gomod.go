@@ -29,8 +29,8 @@ type directive struct {
 	Comment string
 }
 
-// parseGoMod reads the require and replace directives of a go.mod file, in
-// both the single-line and the block form. A comment belongs to a line when
+// parseGoMod reads the require, replace and tool directives of a go.mod file,
+// in both the single-line and the block form. A comment belongs to a line when
 // it trails the line or sits directly above it with no blank line between;
 // a comment above a "require (" block belongs to no line in it.
 func parseGoMod(file string, data []byte) ([]directive, error) {

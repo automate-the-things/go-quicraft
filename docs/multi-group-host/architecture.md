@@ -214,6 +214,8 @@ callback.OnReadyToRead(shardID, []ReadyToRead)
   | lastApplied >= readIndex -> rs.complete now
   | Failure latch trips while pending -> OnShardFailed drains it with
   |   ErrShardFailed (a halted shard never applies again)
+  | Witness role disagrees with the membership -> ErrInvalidOperation,
+  |   whichever event ends the read
   | Otherwise wait for OnApplied
   v
 Host.SyncRead() continues
@@ -307,8 +309,8 @@ transport is enabled, mTLS configuration is required; validation fails with
 
 What QUIC (RFC 9000) provides here:
 
-- TLS 1.3 built in, with optional 0-RTT reconnection (off by default, because
-  0-RTT data is replayable)
+- TLS 1.3 built in; early data (0-RTT) is not available, and every reconnect
+  is a full handshake
 - multiplexed streams, so one stalled shard does not block others
 - stream 0 reserved for heartbeats, pre-opened per connection. Heartbeats also
   use a priority channel drained ahead of data, so a large replication batch

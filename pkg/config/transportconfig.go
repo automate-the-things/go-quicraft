@@ -76,10 +76,13 @@ type MTLSConfig struct {
 // RevocationConfig holds certificate revocation checking configuration.
 // When set on TransportConfig, the transport installs a VerifyConnection
 // callback that rejects revoked peer certificates at TLS handshake time.
-// VerifyConnection rather than VerifyPeerCertificate is deliberate: the
-// latter is skipped on resumed TLS sessions, which would let a peer whose
-// certificate was revoked after its first handshake keep reconnecting. CRL files are periodically reloaded from disk
-// for hot-reload support without requiring a restart.
+// No TLS session is resumed between members, so every connection, a
+// reconnect included, is a full handshake and is checked against the
+// checker's current verdict. A peer whose certificate was revoked after its
+// first handshake can therefore reconnect only until that verdict is renewed:
+// a cached OCSP "good" is used for up to OCSPCacheSeconds (5 minutes by
+// default), less if the response's NextUpdate comes first, and CRL files are
+// reloaded from disk every CheckInterval, without a restart.
 type RevocationConfig struct {
 	// CRLPaths are file paths to PEM-encoded CRL files. These files are
 	// watched for content changes on each CheckInterval tick using
@@ -260,24 +263,6 @@ type TransportConfig struct {
 	// buffer itself. Linux cuts a request above net.core.wmem_max to that
 	// maximum and reports no error.
 	UDPSendBufSize int
-
-	// Enable0RTT enables QUIC 0-RTT reconnection for reduced latency on
-	// resumed connections. Disabled by default because 0-RTT data is
-	// inherently replayable per RFC 9001 Section 8: an attacker who
-	// captures a 0-RTT flight can replay it to the server.
-	//
-	// Security considerations:
-	//   - Requires MTLSConfig to be set (validated at startup). Without
-	//     mutual TLS, replayed packets could execute unauthenticated
-	//     operations.
-	//   - Raft's internal idempotency provides defense-in-depth against
-	//     replay of internal messages: duplicate message detection, term
-	//     checks, and log index checks cause replayed Raft RPCs to be
-	//     harmlessly discarded. Session deduplication further protects
-	//     client proposals.
-	//   - Enable only in trusted networks where the mTLS + Raft
-	//     idempotency combination provides acceptable replay resistance.
-	Enable0RTT bool
 
 	// DisableCompression disables Snappy compression on the transport
 	// wire. By default, non-heartbeat messages are Snappy-compressed

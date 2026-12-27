@@ -24,6 +24,7 @@ import (
 	"time"
 
 	quicraft "github.com/jeremyhahn/go-quicraft/pkg"
+	"github.com/jeremyhahn/go-quicraft/test/applyorder"
 )
 
 // Shard IDs for the partial-placement test. Shard A lives on hosts 1-3
@@ -266,7 +267,7 @@ func TestPartialPlacement_OverlappingShardsAreIndependent(t *testing.T) {
 		t.Errorf("host 4 SyncRead(shard A) = %v, want ErrShardNotFound", err)
 	}
 	//quicraft:direct-propose the test is about host 4, which does not host shard A, refusing it
-	if _, err := host4.SyncPropose(opCtx, partialShardA, encodeKVPut("a-host4", "x")); !errors.Is(err, quicraft.ErrShardNotFound) {
+	if _, err := host4.SyncPropose(opCtx, partialShardA, applyorder.EncodeKVPut("a-host4", "x")); !errors.Is(err, quicraft.ErrShardNotFound) {
 		t.Errorf("host 4 SyncPropose(shard A) = %v, want ErrShardNotFound", err)
 	}
 	if _, err := host4.ShardInfo(partialShardA); !errors.Is(err, quicraft.ErrShardNotFound) {

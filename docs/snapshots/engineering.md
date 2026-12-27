@@ -381,7 +381,8 @@ Watch three things:
   snapshotting will not compact its log, and its old DEKs can never be purged.
   Track it from the `OnSnapshotCreated` event. `IncSnapshot` counts the same
   saves: one that had nothing new to capture wrote no snapshot and is not
-  counted.
+  counted. The count can rise without an event when the shard is being unloaded
+  as the save completes.
 - **Rejected transfers** by reason.
 - **Any `ErrSnapshotCorrupt`**, which means a damaged or truncated artifact, not
   a transient error.
