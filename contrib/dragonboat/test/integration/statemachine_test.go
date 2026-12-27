@@ -49,7 +49,7 @@ func TestIntegration_DB_ConcurrentStateMachine(t *testing.T) {
 		replicaID := uint64(i + 1)
 		sm := concTrackers[i].Get(1, replicaID)
 		if sm == nil {
-			continue
+			t.Fatalf("node[%d]: no concurrent state machine was created for shard 1 replica %d", i, replicaID)
 		}
 		waitForCondition(t, defaultTimeout, fmt.Sprintf("node[%d] warmup", i), func() bool {
 			val, ok := sm.Get("warmup")
@@ -76,7 +76,7 @@ func TestIntegration_DB_ConcurrentStateMachine(t *testing.T) {
 		replicaID := uint64(i + 1)
 		sm := concTrackers[i].Get(1, replicaID)
 		if sm == nil {
-			continue
+			t.Fatalf("node[%d]: no concurrent state machine was created for shard 1 replica %d", i, replicaID)
 		}
 		for key, val := range expected {
 			waitForCondition(t, defaultTimeout, fmt.Sprintf("node[%d] key=%q", i, key), func() bool {
@@ -129,7 +129,7 @@ func TestIntegration_DB_OnDiskStateMachine(t *testing.T) {
 		replicaID := uint64(i + 1)
 		sm := diskTrackers[i].Get(1, replicaID)
 		if sm == nil {
-			continue
+			t.Fatalf("node[%d]: no on-disk state machine was created for shard 1 replica %d", i, replicaID)
 		}
 		waitForCondition(t, defaultTimeout, fmt.Sprintf("node[%d] warmup", i), func() bool {
 			val, ok := sm.Get("warmup")
@@ -156,7 +156,7 @@ func TestIntegration_DB_OnDiskStateMachine(t *testing.T) {
 		replicaID := uint64(i + 1)
 		sm := diskTrackers[i].Get(1, replicaID)
 		if sm == nil {
-			continue
+			t.Fatalf("node[%d]: no on-disk state machine was created for shard 1 replica %d", i, replicaID)
 		}
 		for key, val := range expected {
 			waitForCondition(t, defaultTimeout, fmt.Sprintf("node[%d] key=%q", i, key), func() bool {
