@@ -88,11 +88,10 @@ func (ws *WorkSignal) Swap(workerID int) map[uint64]struct{} {
 }
 
 // HasWork returns true if the worker has been notified of pending work.
-// This is a cheap atomic load (~1ns) used by the adaptive spin-wait
-// loop in the step worker to detect new work without the overhead of
-// a channel receive (~500us-1ms goroutine wake-up on high-core-count
-// machines). It does not consume the notification; the caller must
-// still call ClearNotified after processing.
+// It is a cheap atomic load that observes a pending notification without
+// consuming it; no worker spin-waits on it (a step worker blocks on its
+// notification channel). The caller must still call ClearNotified after
+// processing.
 func (ws *WorkSignal) HasWork(workerID int) bool {
 	return ws.notified[workerID].Load()
 }

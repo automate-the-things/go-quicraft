@@ -2,7 +2,7 @@
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg/session.go`,
 > `pkg/internal/session`, and the session fields of `pkg/proto` ·
-> Last verified: 2026-10-13
+> Last verified: 2026-12-25
 > Conflicts with this document are defects. Fix them here first.
 
 Client sessions give at-most-once proposal delivery by tracking
@@ -31,8 +31,9 @@ the same with owner 0):
 1. Refuse a `DiskStateMachine` shard with `ErrSessionsUnsupportedOnDisk`.
 2. Draw a client ID from `crypto/rand`, redrawing on zero (zero is
    `NotSessionManagedClientID`; a session minted with it would silently carry no
-   deduplication). Eight zero draws in a row return
-   `*HostInitError` wrapping `ErrEntropyDegenerate`.
+   deduplication) and on `sm.ResultSessionExpired` (a registration answers with
+   the client ID, so that ID would read as an expired session). Eight such draws
+   in a row return `*HostInitError` wrapping `ErrEntropyDegenerate`.
 3. `PrepareForRegister()`: series becomes `SeriesIDForRegister`, `respondedTo`
    is cleared.
 4. Propose `Entry{ClientID, SeriesID, RespondedTo, OwnerID}` with an empty
@@ -44,19 +45,20 @@ the same with owner 0):
 6. `PrepareForPropose()`: series becomes `SeriesIDFirstProposal` (1).
 
 `RegisterSession(ctx, session)` does steps 1 and 3-6 for a caller-built session,
-keeping its client ID. A zero client ID returns `*SessionError` wrapping
-`ErrInvalidSession`.
+keeping its client ID. A zero client ID, or `sm.ResultSessionExpired`, returns
+`*SessionError` wrapping `ErrInvalidSession`. On a witness every registration
+returns `ErrInvalidOperation` and nothing is proposed.
 
 A proposal that is already cancelled when submitted is refused before an entry
-is built, so a session the caller abandoned is never registered or closed
-behind its back.
+is built. One cancelled while it waits can still be applied: the error reports
+`MaybeApplied`, and the session may exist until it is closed or expires.
 
 ### Proposals
 
 `ProposeWithSession(ctx, session, cmd)` checks, in order: a context already
 done (`ErrCanceled`/`ErrTimeout`), closed host, draining, nil session, shard, witness (`ErrInvalidOperation`), disk state
-machine, `ValidForProposal` (`ErrInvalidSession`), disk full, sealed barrier
-(`ErrBarrierSealed`), entry size, known leader. It then reserves the session's series and proposes
+machine, `ValidForProposal` (`ErrInvalidSession`), disk full, paused shard
+(`ErrShardPaused`), sealed barrier (`ErrBarrierSealed`), entry size, known leader. It then reserves the session's series and proposes
 `Entry{Cmd, ClientID, SeriesID, RespondedTo}`.
 
 After a successful result the caller calls `session.ProposalCompleted()`, which
@@ -79,24 +81,27 @@ reservation (the series number, 0 when idle):
   A failed claim returns `ErrSessionBusy` (`Temporary`).
 - The reservation is released by `ProposalCompleted` on success, by the
   `RequestState` when it completes with an error (before the caller sees the
-  error, so a retry on the same session is admitted), or by
-  `RequestState.Release`. Releasing a series other than the reserved one is a
+  error, so a retry on the same session is admitted), by
+  `RequestState.Release`, or by `proposeEntry` itself when it refuses before a
+  `RequestState` is bound. Releasing a series other than the reserved one is a
   no-op, so a late `Release` cannot clear the next proposal's reservation.
 - Series 0 is the idle value, so `ValidForProposal` refuses a session at series
   0 (constructed and never registered). It also refuses the register and
   unregister sentinels, so a session whose registration did not complete, or
   that was closed, cannot propose.
-- `Release` pins the `RequestState` before electing the releaser, so the
-  binding is not recycled mid-release. Call `Release` exactly once: the object
+- `Release` first elects one releaser, then releases the reservation while it
+  still holds the caller's reference, so the binding is not recycled
+  mid-release. Call `Release` exactly once: the object
   is pooled, and a second call is a use-after-free.
 
 ### Closure
 
 `CloseSession(ctx, shardID, session)` refuses a disk state machine shard, a nil
 session (`ErrInvalidOperation`) and a session failing `ValidForSessionOp`
-(no-op or wrong shard: `ErrInvalidSession`). It then sets the series to
-`SeriesIDForUnregister` and proposes, returning the `RequestState`. Every
-replica removes the session, its cached responses and its owner slot.
+(no-op or wrong shard: `ErrInvalidSession`). On a witness replica, or on one
+the membership lists as a witness, it returns `ErrInvalidOperation` and leaves
+the session as it was. Otherwise it sets the series to `SeriesIDForUnregister`
+and proposes, returning the `RequestState`. Every replica removes the session, its cached responses and its owner slot.
 
 ## Sentinels and entry detection
 
@@ -127,21 +132,29 @@ func (e *Entry) IsNewSessionRequest() bool {
 
 ## Routing in `Apply`
 
-`rsm.StateMachine.Apply` checks contiguity (`ErrApplyGap`), adopts the shard's
-replicated session policy, splits the batch at expiry checkpoints (see
+`rsm.StateMachine.Apply` checks contiguity (`ErrApplyGap`), checks the shard's
+replicated session policy against its own (`ErrSessionPolicyMismatch`), splits
+the batch at expiry checkpoints (see
 [Deterministic expiry](#deterministic-expiry)) and passes each segment to
-`applyBatch`, which classifies every entry in order:
+`applyBatch`. Entries for the user state machine collect in a sub-batch;
+`pending` holds the client IDs with a session entry in it. `applyBatch` takes
+the entries in order:
 
 ```
-config change or bootstrap membership  -> Result{}; skip
+config change or bootstrap membership   -> Result{}; skip
 no session and empty Cmd (leader no-op) -> Result{}; skip
 
+flush the sub-batch first if the entry is
+  a register or an unregister,
+  a session entry whose client is in pending, or
+  a session entry whose response is already cached
+
 register   -> Register(clientID, OwnerID, index)
-                ok:  Result{Value: clientID}; record lifecycle transition
+                ok:  Result{Value: clientID}
                 err: Result{}
               skip the user state machine
 unregister -> Unregister(clientID)
-                ok:  Result{Value: clientID}; record lifecycle transition
+                ok:  Result{Value: clientID}
                 err: Result{Value: ResultSessionExpired}
               skip
 
@@ -149,43 +162,39 @@ session-managed:
   CheckDuplicate(clientID, seriesID, index)
     error     -> ResultSessionExpired; skip
     duplicate -> owned copy of the cached result; skip
-  same (clientID, seriesID) earlier in this batch -> mirror its result; skip
-  CanRecord(clientID, RespondedTo, admittedThisBatch[clientID])
+  CanRecord(clientID, RespondedTo, 0)
     full      -> ResultSessionExpired; skip
-  admittedThisBatch[clientID]++; batchSeen[clientID][seriesID] = i
+  add clientID to pending
 
-forward to the user state machine
+add the entry to the sub-batch
 
-after the single Update call:
-  RecordResult for each admitted entry (Data deep-copied),
-    unless its client has a lifecycle transition later in this batch
-  copy each mirror's result from its first occurrence
+after the last entry: flush the sub-batch
 ```
+
+A flush (`flushSubBatch`) is one `Update` call for the whole sub-batch, then
+`RecordResult` for each session entry in it (Data deep-copied). `lastApplied`
+then advances to the entry before the flush point. If the flush fails,
+`lastApplied` covers only the entries before the failed sub-batch.
 
 Session register/unregister failures are per-entry results, never fatal: they
 are expected on replay (a duplicate register after recovery, a double
 unregister from a retry).
 
-Three pieces of batch-scoped state carry the correctness of this loop:
+The flush rule carries the correctness of this loop. Every session decision
+sees the session table exactly as the entry before it left it, so the outcome is
+the same as applying one entry at a time, whatever batches the entries arrive
+in:
 
-- **`batchSeen` and `mirrors`: in-batch duplicates.** A retry whose original
-  had not committed yet can commit into the same batch. Neither is in the
-  session table yet, so `CheckDuplicate` reports both as new. The first
-  occurrence is recorded in `batchSeen`; later ones become `mirrors` and copy its
-  result without applying or recording again. This runs before the capacity
-  gate, because a retry consumes no new cache slot and gating it could reject it
-  as "cache full".
-- **`admittedThisBatch`: projected capacity.** `RecordResult` runs only after
-  the batched `Update`, so the gate counts new series already admitted earlier
-  in the batch for the same client. Without it a batch of new series could
-  overflow the cache together.
-- **`sessionLifecycleAt`: transitions inside a batch.** It records the batch
-  position of each client's last successful register or unregister. An entry
-  admitted before a later transition for its client does not record a response:
-  for a closed session the cache is moot, and for a re-registered client ID it
-  would deduplicate a future proposal the new session never applied. A
-  transition also clears that client's `batchSeen` and `admittedThisBatch`
-  entries, since a new incarnation restarts its series.
+- **Duplicates in one batch.** A retry whose original had not committed yet can
+  commit into the same batch. The client is in `pending`, so the original is
+  applied and its response recorded before `CheckDuplicate` sees the retry.
+- **Capacity.** A client has at most one entry in a sub-batch, so `CanRecord`
+  sees every earlier response of that client in the cache.
+- **Register and unregister inside a batch.** Entries before the transition are
+  applied and recorded under the old session, entries after it are checked
+  against the new state.
+
+Entries of different clients still share one `Update` call.
 
 ### The admission gate preserves at-most-once
 
@@ -194,6 +203,8 @@ user state machine sees it. Applying it without caching would let a later
 replay find no cached response and apply it again. `CanRecord` is a read-only
 projection of `RecordResult` (advance `respondedTo`, evict, count survivors) and
 returns `ErrResponseLimitExceeded` when `surviving + pending >= maxResponses`.
+`applyBatch` passes 0 for `pending`, because the flush has already recorded the
+client's earlier entries.
 It is driven by the entry's `RespondedTo` and the cache contents, never a clock,
 so every replica reaches the same answer. The entry's own series is not an
 input: a new response always takes a slot, and duplicates never reach the gate.
@@ -242,8 +253,11 @@ Nothing is mutated unless both pass. `index` becomes `registeredIndex` and
 - `ErrSessionNotFound` if the client is not registered.
 - `ErrSessionNotFound` if `index < registeredIndex`: the entry belongs to an
   earlier incarnation of the same client ID (expired, then re-registered with a
-  persisted ID). The new incarnation starts with an empty cache, so without this
-  floor the stale entry would look new and apply twice.
+  persisted ID). This is a guard only: entries apply in index order, so an entry
+  applied after the re-registration has a higher index. An old session's
+  proposal appended after the re-registration is treated as the new session's
+  proposal; see [Choose the client ID
+  yourself](user.md#choose-the-client-id-yourself).
 - `ErrResponseEvicted` if `seriesID <= respondedTo`: already acknowledged and
   evicted.
 - The cached result and `true` if present (`lastActiveIndex` advances).
@@ -279,7 +293,8 @@ since zero there means the cap is off. Existing sessions are kept; lowering
 eight bytes the caller picks, so one client could register until the table is
 full and every other tenant loses at-most-once delivery. `MaxSessionsPerOwner`
 bounds concurrent sessions per declared owner, carried in the log as
-`Entry.OwnerID` from `NewSessionWithOwner` or `NewSessionWithOwner`.
+`Entry.OwnerID` from `Host.NewSessionWithOwner` or, for `RegisterSession`, the
+package function `NewSessionWithOwner`.
 
 - It is a state machine decision. Every replica must reach the same verdict from
   the log alone, including on replay; the connection that carried the proposal
@@ -299,7 +314,7 @@ restored count cannot disagree with the table.
 |---|---|
 | `ErrSessionAlreadyExists` | `Register` on an active client ID |
 | `ErrSessionNotFound` | unknown client, or an entry below `registeredIndex` |
-| `ErrSessionLimitExceeded` | shard or owner cap; the public `quicraft.ErrTooManySessions` is an alias of `quicraft.ErrSessionLimitExceeded` |
+| `ErrSessionLimitExceeded` | shard or owner cap; the host reports it as `*SessionError` wrapping `ErrInvalidOperation`, never as `quicraft.ErrTooManySessions` |
 | `ErrResponseLimitExceeded` | cache full after eviction; becomes `ResultSessionExpired` |
 | `ErrResponseEvicted` | series already acknowledged and evicted; becomes `ResultSessionExpired` |
 | `ErrSnapshotCorrupted` | sentinel matched by `*BoundsError` when a decoded count exceeds its limit |
@@ -355,6 +370,16 @@ Little-endian. Sorting makes identical tables produce identical bytes.
 violation returns `*BoundsError`, which matches `ErrSnapshotCorrupted`. It parses
 into a staging map and swaps it in only after the whole table parses.
 
+`MarshalTo` applies the reader's data limit at save time, before it writes the
+first byte: a cached response whose data is longer than 64 MiB fails the save
+with a `*MarshalError`, so no snapshot is written that the reader would
+refuse. The error names the client and series (the lowest, when several are
+over) and does not match `ErrSnapshotCorrupted`. Only the save is refused; the
+apply path keeps every result as it is, since replicas on different builds
+would otherwise hold different tables. The shard's snapshots fail, and are
+retried like any failed save, until the client acknowledges that response or
+its session ends.
+
 On recovery the adapter checks the replicated policy first (the table was
 written under the shard's limits, and a node whose `Config` disagrees with them
 is refused with `ErrSessionPolicyMismatch` before anything is read), decodes into a separate
@@ -363,9 +388,10 @@ only if that succeeds. Session metadata and user state therefore always
 describe the same index. See
 [`../state-machines/engineering.md`](../state-machines/engineering.md#snapshots).
 
-A session absent from the snapshot does not exist on the recovered replica, and
-its next proposal is answered `*SessionExpiredError`. That matches every other
-replica, because the snapshot reflects the log.
+A session absent from the snapshot, and not registered by a later log entry,
+does not exist on the recovered replica, and its next proposal is
+answered `*SessionExpiredError`. That matches every other replica, because the
+snapshot reflects the log.
 
 ## Configuration
 
@@ -401,8 +427,8 @@ with the setting's name and both values.
 
 A founding replica writes the four values into the shard's initial membership
 (the session fields of `proto.Membership`, read as a `proto.SessionPolicy`
-through `Membership.SessionPolicy()`), and every replica applies the
-committed values from then on. That is what makes expiry deterministic in
+through `Membership.SessionPolicy()`), and every replica runs
+under the committed values from then on. That is what makes expiry deterministic in
 practice: two replicas with different thresholds or caps would diverge with
 every Raft invariant intact.
 
@@ -411,8 +437,10 @@ non-zero once seeded), so `ExpiryEntries == 0` keeps its own meaning (expiry
 disabled) instead of reading as "no policy".
 
 - All founders must supply the same values, or their index-1 entries differ.
-- A node whose configuration disagrees applies the shard's values and logs the
-  disagreement at WARN; it does not refuse to start.
+- A node whose configuration disagrees is refused with
+  `ErrSessionPolicyMismatch`, logged at ERROR: `StartShard` returns it on a
+  restart, and a joiner that first learns the policy in `Apply` or snapshot
+  recovery fails the shard.
 - `Host.ShardMembership` reports the committed policy.
 - There is no config change for the policy; it is fixed for the life of the
   shard.
@@ -465,5 +493,5 @@ embedder's identifiers.
 - [State machines](../state-machines/engineering.md): the adapter that drives `Apply`
 - [Wire protocol](../wire-protocol/engineering.md): `Entry` session fields and `SessionPolicy`
 - [Raft consensus](../raft-consensus/engineering.md): commit, apply and snapshot ordering
-- [Compatibility](../compatibility/architecture.md): format pinning
+- [Compatibility](../compatibility/architecture.md#format-versioning): format versioning
 - [Multi-group host](../multi-group-host/api.md): the `Host` session methods and proposal errors

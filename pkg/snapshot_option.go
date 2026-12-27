@@ -24,17 +24,16 @@ import (
 // SnapshotOption{}).
 //
 // When ExportPath is set, the snapshot is written to the specified
-// directory as an exported snapshot (Exported = true on the snapshot
-// metadata). When OverrideCompactionOverhead is true, CompactionOverhead
-// replaces the shard-level Config.CompactionOverhead for the log
-// compaction that follows this snapshot.
+// directory as an exported snapshot. When OverrideCompactionOverhead is
+// true, CompactionOverhead replaces the shard-level
+// Config.CompactionOverhead for the log compaction that follows this
+// snapshot.
 type SnapshotOption struct {
 	// ExportPath, when non-empty, causes the snapshot to be written to
 	// this directory path. The directory must be an absolute path and
-	// will be created if it does not exist. When set, the snapshot
-	// metadata is marked as exported (Imported = true in proto.Snapshot)
-	// and the snapshot is additionally written to the standard snapshot
-	// directory for log compaction purposes.
+	// will be created if it does not exist. The snapshot is also written
+	// to the standard snapshot directory for log compaction purposes. The
+	// snapshot metadata does not record that the snapshot was exported.
 	ExportPath string
 
 	// CompactionOverhead overrides the shard-level
@@ -48,8 +47,9 @@ type SnapshotOption struct {
 	OverrideCompactionOverhead bool
 
 	// Exported indicates whether this snapshot is an export operation.
-	// This is set automatically when ExportPath is non-empty and should
-	// not normally be set by callers directly.
+	// A non-empty ExportPath implies it, so callers need not set it. An
+	// export needs a destination: Validate refuses Exported without
+	// ExportPath.
 	Exported bool
 }
 
@@ -59,14 +59,23 @@ type SnapshotOption struct {
 var DefaultSnapshotOption = SnapshotOption{}
 
 // Validate checks that the SnapshotOption fields are consistent and
-// valid. Returns a *SnapshotOptionError on failure or nil if valid.
+// valid: an export (see IsExport) must name its destination directory in
+// ExportPath, as an absolute path. Returns a *SnapshotOptionError on
+// failure or nil if valid.
 func (o *SnapshotOption) Validate() error {
-	if o.ExportPath != "" {
-		if !filepath.IsAbs(o.ExportPath) {
-			return &SnapshotOptionError{
-				Field:  "ExportPath",
-				Reason: "must be an absolute path",
-			}
+	if !o.IsExport() {
+		return nil
+	}
+	if o.ExportPath == "" {
+		return &SnapshotOptionError{
+			Field:  "ExportPath",
+			Reason: "an export needs a destination directory",
+		}
+	}
+	if !filepath.IsAbs(o.ExportPath) {
+		return &SnapshotOptionError{
+			Field:  "ExportPath",
+			Reason: "must be an absolute path",
 		}
 	}
 	return nil
@@ -74,6 +83,8 @@ func (o *SnapshotOption) Validate() error {
 
 // IsExport returns true if this option requests a snapshot export
 // (either via ExportPath being set or Exported being explicitly true).
+// It does not check the option: Validate refuses an export without an
+// ExportPath.
 func (o *SnapshotOption) IsExport() bool {
 	return o.Exported || o.ExportPath != ""
 }

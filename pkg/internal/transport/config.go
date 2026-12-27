@@ -80,7 +80,13 @@ const (
 	snapshotRejectMalformed snapshotRejectReason = "malformed"
 
 	// snapshotRejectIO covers stream read failures during the header or
-	// chunk stages.
+	// chunk stages (a read cut short by a stop counts as shutdown), a
+	// transfer that ended before every declared chunk arrived, and a
+	// complete transfer whose snapshot handler returned an error: a refused
+	// chunk set, a refusal (paused or stopped shard, sender not a member,
+	// identity mismatch, superseded install), a failure to store the
+	// snapshot, or a recovery that could not be queued after the snapshot was
+	// recorded.
 	snapshotRejectIO snapshotRejectReason = "io_error"
 
 	// snapshotRejectPolicy covers transfers refused by a security policy
@@ -278,14 +284,11 @@ type Config struct {
 	// transport connections. Must provide CACert, Cert, and Key.
 	MTLSConfig *MTLSConfig
 
-	// Enable0RTT enables QUIC 0-RTT for reduced latency reconnects.
-	// Default: false.
-	//
-	// WARNING: 0-RTT data is replayable (RFC 9001 Section 8). Requires
-	// MTLSConfig to be set; returns ErrInsecure0RTT otherwise.
-	// Raft's internal idempotency (duplicate detection, term/index
-	// checks) provides defense-in-depth against replayed internal
-	// messages. See TransportConfig.Enable0RTT for full details.
+	// Enable0RTT has no effect: early data needs a resumed TLS session, and
+	// no session is resumed between members (buildMTLSTLS keeps no session
+	// cache and issues no tickets), so no connection carries early data.
+	// It is still accepted and still requires MTLSConfig; Validate returns
+	// ErrInsecure0RTT without it. Default: false.
 	Enable0RTT bool
 
 	// StreamPoolSize is the number of streams in the pool per connection.
@@ -351,6 +354,13 @@ type Config struct {
 	// not trigger a flush or cap a batch, and a batch that encodes larger
 	// gets a buffer of the size it needs. Default: 64 KB.
 	SendBatchMaxSize int
+
+	// MaxSendQueueBytes bounds the bytes of the data messages one peer's send
+	// queue holds. A message that would pass it is dropped with reason
+	// queue_full and Raft resends it; a queue holding nothing always takes
+	// one message, however large. Heartbeats are not counted. 0 or
+	// math.MaxUint64 means no limit, and nothing is counted.
+	MaxSendQueueBytes uint64
 
 	// MaxDecompressedSize is the maximum allowed decompressed payload size.
 	// Prevents decompression bombs. It must equal MaxFrameSize; zero selects
@@ -428,8 +438,8 @@ type Config struct {
 	// RevocationConfig holds optional certificate revocation checking
 	// configuration. When non-nil, a revocation.Checker is created and
 	// wired into the TLS VerifyConnection callback to reject revoked peer
-	// certificates. VerifyConnection, not VerifyPeerCertificate: the latter
-	// is skipped on resumed sessions, so resumption would bypass revocation.
+	// certificates. VerifyConnection runs on every handshake, and no session
+	// is resumed between members, so every connection is checked.
 	// CRL files are periodically reloaded from disk for hot-reload support.
 	RevocationConfig *revocation.Config
 
@@ -437,8 +447,8 @@ type Config struct {
 	// replicaID of shard shardID, or "" when none is bound. It pins outbound
 	// traffic to the replica it is for: a message, or a snapshot, is written
 	// only to a connection whose peer presents its destination's identity,
-	// and a dial is refused unless the peer presents the identity of some
-	// replica routed to the dialed address. The TLS handshake alone proves
+	// and a dial is kept only when the peer presents exactly that identity.
+	// The TLS handshake alone proves
 	// only a certificate from the cluster CA whose SAN covers the host, which
 	// a wildcard or shared-SAN certificate held by anyone on the path to that
 	// address also satisfies. Nil disables pinning; the host always sets it.
@@ -455,6 +465,23 @@ type Config struct {
 	// line to supervise.LogContained. A panic in it cannot tear down a
 	// stream. Nil is a no-op.
 	OnWireVersionRefused func(remote string, err error)
+
+	// PeerVerifier, when set, runs the peer-verification exchange on every
+	// connection, in both directions, after the TLS handshake and before any
+	// stream carries a Raft message (see peerproof.go). A peer that sends no
+	// proof, or one the verifier refuses, is refused with a
+	// *PeerVerificationError and its connection is closed with
+	// QUICErrPeerProof. Nil sends and expects no proof, and changes nothing
+	// on the wire. It is set once and never changed while the transport runs.
+	PeerVerifier PeerVerifier
+
+	// OnPeerRefused, when set, is told of every peer refused by the
+	// peer-verification exchange, inbound or outbound: remote is the
+	// connection's remote address and err is a *PeerVerificationError. It is
+	// called once per refusal, panic-contained, on the goroutine that ran
+	// the exchange, in addition to the refusal counter and the sampled log
+	// line. It must be bounded and non-blocking. Nil is a no-op.
+	OnPeerRefused func(remote string, err error)
 
 	// EventListener holds optional event callbacks for connection and
 	// snapshot lifecycle events. May be nil.

@@ -2,7 +2,7 @@
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg` — the `Host`, its options,
 > `RequestState`, `Membership`, `ShardInfo`, the error and metrics vocabulary,
-> and `pkg/config` · Last verified: 2026-11-12
+> and `pkg/config` · Last verified: 2026-12-23
 > Conflicts with this document are defects. Fix them here first.
 > Go blocks are excerpts: abridged from the source they describe, they do not
 > compile on their own.
@@ -80,17 +80,17 @@ Public API:
 |---|---|
 | `pkg/` (package `quicraft`) | `Host`, `RequestState`, `Session`, `Membership`, `ShardInfo`, `LeaderHandler`, errors, metrics |
 | `pkg/config/` | `HostConfig`, `Config`, `TransportConfig`, `MTLSConfig`, `EventListener` |
-| `pkg/sm/` | the `StateMachine`, `ConcurrentStateMachine` and `DiskStateMachine` interfaces |
-| `pkg/sm/kv/` | reference stores: `MemoryStore`, `ConcurrentStore` |
+| `pkg/sm/` | the `StateMachine`, `ConcurrentStateMachine` and `DiskStateMachine` interfaces, and `CachedDiskStateMachine` |
+| `pkg/sm/kv/` | reference stores: `MemoryStore`, `ConcurrentStore`, and their create functions |
 | `pkg/proto/` | wire types: `Entry`, `Message`, `MessageBatch`, `Snapshot` |
 | `pkg/logdb/` | the `LogDB` interface, `LogReader`, storage types |
 | `pkg/logdb/waldb/` | the WAL-backed `LogDB` |
 | `pkg/logdb/memdb/` | an in-memory `LogDB` for tests |
 | `pkg/seal/` | the barrier (epoch DEK, HKDF, AEAD, rotation), algorithm selection, `SealingStrategy` and its protected-memory siblings |
-| `pkg/crypto/` | type aliases re-exporting `pkg/seal`; no implementation |
 | `pkg/crypto/shamir/` | the GF(256) split/combine primitive. Share custody, M-of-N quorum and recovery ceremonies belong to go-qrdb |
 | `pkg/batch/` | proposal batching aggregator |
 | `pkg/writemode/` | write durability modes |
+| `pkg/fsutil/` | directory locks, and directory changes that survive a crash |
 
 Internal (not importable):
 
@@ -107,6 +107,7 @@ Internal (not importable):
 | `pkg/internal/queue/` | `EntryQueue` (double-buffered MPSC) and `SwapBuffer` |
 | `pkg/internal/server/` | the global in-memory-log rate limiter |
 | `pkg/internal/invariant/` | debug assertions |
+| `pkg/internal/golden/` | test support: checks encoded bytes against the pinned format fixtures |
 | `pkg/internal/supervise/` | Goexit-resilient supervision (`Supervise`, `ClassifyExit`, `RunResilient`, `RunEach`) and contained diagnostics (`LogContained`) for every goroutine that runs user code |
 
 `contrib/dragonboat/` is a Dragonboat API compatibility layer.
@@ -123,7 +124,8 @@ Client
 Host.Propose()
   | ctx already done? closed? draining?
   | Find nodeState (h.nodes sync.Map)
-  | Reject witnesses (ErrInvalidOperation) and full disks (ErrDiskFull)
+  | Reject witnesses (ErrInvalidOperation), full disks (ErrDiskFull),
+  |   a paused shard (ErrShardPaused), a sealed barrier (ErrBarrierSealed)
   | len(cmd) <= min(MaxProposalPayloadSize, MaxEntrySize)?
   | No leader known at all? -> NotLeaderError (fail fast)
   v
@@ -140,7 +142,7 @@ Host.proposeEntry()
   v
 Engine step worker (shardID % NumWorkers)
   | Drain proposalQ, inboxQ and readIndexQ into reusable buffers
-  | peer.Handle(...) under node.raftMu
+  | peer.Handle(...)   // under node.raftMu while commitPending is set
   | peer.GetUpdate() -> proto.Update
   | Send free-order messages now, before persist (Replicate, Heartbeat, ...)
   |   Ordered messages (VoteResp, HeartbeatResp) wait for the commit worker
@@ -153,7 +155,7 @@ Engine commit worker
   | peer.Commit() -- logReader.Append, advance markers, truncate inmem
   | applyC <- {update, node}
   v
-Engine apply worker -> per-shard goroutine (bounded by a semaphore)
+Engine apply worker -> per-shard goroutine (Apply calls bounded by a semaphore)
   | rsm.Apply(entries) -> session routing, then the user SM
   | callback.OnApplied(shardID, entries, results)
   | commitPending.Store(false); workSignal.Notify()
@@ -190,6 +192,7 @@ Client
   v
 Host.ReadIndex()
   | Witnesses rejected (ErrInvalidOperation): they store no log data
+  | Paused shard (ErrShardPaused), sealed barrier (ErrBarrierSealed)
   | Refused at once with ErrShardFailed if the failure latch has tripped
   | readKey = nextRequestKey()
   | ns.pendingReads[readKey] = &pendingRead{rs}   (under ns.pendingReadsMu)
@@ -262,6 +265,8 @@ forwarded proposal.
   handler surfaces as `*LeaderHandlerError`; a context that ends while no leader
   is settled yields `*LeaderUnavailableError` (`ErrNoLeader` or
   `ErrLeadershipChanged`).
+- A context without a deadline is bounded to five minutes over the whole call
+  (`defaultPendingRequestTimeout`, as for proposals and reads).
 
 Registration may precede `StartShard` and survives `StopShard`;
 `UnregisterLeaderHandler` lets requests already executing finish.
@@ -284,12 +289,12 @@ encoding with no protobuf and no code generation:
 |---|---|---|
 | `Entry` | 68 | `Cmd`, length-prefixed |
 | `Message` | 88 | entries and an inline snapshot |
-| `MessageBatch` | 24 | source address and messages |
+| `MessageBatch` | 32 | source address and messages |
 
 `Entry` is eight uint64 fields plus a uint32 `CmdLen`. `Message` is eleven
 uint64 fields; a heartbeat (no entries, no snapshot) encodes to 100 bytes. The
-`MessageBatch` header is `BinVer`, `DeploymentID`, `SourceEpoch`, with `BinVer`
-first so a receiver can reject a foreign wire version before parsing anything
+`MessageBatch` header is `BinVer`, `DeploymentID`, `SourceEpoch`, `MaxBinVer`,
+with `BinVer` first so a receiver can reject a foreign wire version before parsing anything
 else. Field tables are in [wire-protocol](../wire-protocol/engineering.md).
 
 ### QUIC-only transport
@@ -308,8 +313,9 @@ What QUIC (RFC 9000) provides here:
 - stream 0 reserved for heartbeats, pre-opened per connection. Heartbeats also
   use a priority channel drained ahead of data, so a large replication batch
   cannot delay one past the election timeout
-- `StreamPoolSize` (default 16) data streams per connection, growable to
-  `MaxStreamPoolSize` (256)
+- `StreamPoolSize` (default 16) data streams per connection, fixed for the
+  connection's lifetime; `MaxStreamPoolSize` (256) is only the largest value
+  validation accepts
 - pooled buffers on the send and receive paths, and `singleflight` to coalesce
   concurrent dials to the same peer
 
@@ -342,8 +348,9 @@ Commit workers (N)  persist entries to LogDB, Peer.Commit()
        |
    apply channels   (max(CommitCBufferSize*4, 256), per worker)
        |
-Apply workers (N)   fan out to per-shard goroutines (channel cap 64),
-                    gated by the MaxApplyWorkers semaphore
+Apply workers (N)   fan out to per-shard goroutines (channel cap 64); each
+                    worker has its own MaxApplyWorkers semaphore, held for
+                    one Apply call (host-wide: NumWorkers x MaxApplyWorkers)
        |
 Snapshot pool       max(NumWorkers/2, 2) workers, async save and recover
 ```
@@ -355,8 +362,9 @@ straight to `applyC`; no `Host` configuration reaches that mode.
 
 Every tier runs under `supervise.Supervise` and restarts on a panic or a
 `runtime.Goexit` (reported as `supervise.ErrGoexit`). A dead worker would
-otherwise stall every shard mapped to it for good, so recovery clears
-`commitPending` for the affected nodes and re-enters the loop on a fresh
+otherwise stall every shard mapped to it for good, so recovery fails
+each shard whose in-flight committed batch cannot be offered again, clears
+`commitPending` for the other affected nodes, and re-enters the loop on a fresh
 goroutine after `supervise.RestartDelay` (100 ms).
 
 Shutdown runs in six ordered steps: stop all nodes (unblocking in-flight
@@ -367,8 +375,8 @@ loss or shard failure observed during teardown still reaches the listener.
 ### Listener dispatcher
 
 Engine notifications for user code (leader changes, read readiness, campaign
-launches, shard failure, log compaction, snapshot creation and rejection) run
-on one dedicated goroutine rather than on the worker that produced them.
+launches, shard failure, log compaction, snapshot save, recovery and rejection)
+run on one dedicated goroutine rather than on the worker that produced them.
 
 The reason is deadlock, not throughput. The step worker fires callbacks while
 holding `stepWorker.nodesMu.RLock`, and `Host.StopShard` takes the same
@@ -377,11 +385,25 @@ reentrant, so a handler that stopped the shard from inside the callback would
 deadlock that shard and every other shard on the same worker. Stopping a failed
 shard is the obvious handler to write.
 
-The dispatcher holds no engine lock, so a listener may call any Host method,
-including the synchronous `StopShard`. Notifications are FIFO on a single
+The dispatcher holds no engine lock, so a listener may call any Host method
+except `Close` from a dispatched notification, including the synchronous
+`StopShard`. `Close` waits for the dispatcher to finish, so a listener that
+calls it waits for itself; close the host from another goroutine. A listener
+that waits for a later notification also waits for itself: `ExecuteOnLeader`
+does while no leader is known. Move such work to another goroutine.
+
+`OnSnapshotReceived` and the snapshot-send events are not dispatched. The
+transport runs them synchronously with the transfer and waits for them to
+return, so they must not block or close the host. Every other `EventListener`
+callback (connection and disk events, `OnMembershipChanged`, `OnNodeReady`,
+`OnNodeUnloaded`, `OnNodeDeleted`, `OnProposalDropped`, `OnReadIndexDropped`,
+`OnNodeHostShuttingDown`) also runs synchronously, on the goroutine that
+produced the event, and must not block.
+
+Dispatched notifications are FIFO on a single
 consumer, which gives a total order and therefore a per-shard order. There is
-no ordering guarantee between dispatched notifications and the callbacks that
-stay synchronous (`OnApplied`, `OnCommitted`, `OnReadyToRead`,
+no ordering guarantee between dispatched notifications and the engine's internal
+callbacks that stay synchronous (`OnApplied`, `OnCommitted`, `OnReadyToRead`,
 `OnProposalFailed`, `OnReadIndexBatched`, `OnReadIndexFailed`). Those resolve
 pending client requests and have happens-before requirements against
 `Peer.Handle`, so they cannot queue behind user code.
@@ -392,7 +414,7 @@ Lock-free:
 
 - request keys: draws from `math/rand/v2`'s process-wide generator
   (`nextRequestKey`), with no per-Host counter to contend on
-- `Node.commitPending` and `Node.lastApplied`, each padded to 128 bytes (the
+- `Node.commitPending` and `Node.lastApplied`, each padded to at least 128 bytes (the
   adjacent-line prefetch pair on x86 and ARM) to prevent false sharing between
   the step worker, which reads them, and the apply worker, which writes them
 - `nodeState` leader ID, term, last applied and leader flag, all atomics
@@ -423,9 +445,12 @@ The full field tables, with defaults, are in
   `SM.Update` error marks the shard failed. See
   [engineering.md](engineering.md#error-handling-and-shard-failure).
 - `SnapshotEntries`, `SessionExpiryEntries` and `MaxSessionsPerOwner` treat zero
-  as "use the default". Each has a named sentinel for "off". Never snapshotting
-  also means never reclaiming snapshot directories, never purging an old
-  epoch's DEK and never invoking the at-rest barrier.
+  as "use the default". Each has a named sentinel for "off". A zero
+  `SnapshotLogBytes` means half of `MaxInMemLogSize`, or off when that is not a
+  limit; `config.NoLimit` turns it off. Never snapshotting
+  also means never reclaiming snapshot directories, never compacting the log
+  and, with `MaxRetainedEpochs` at 0, never purging an old epoch's DEK. With a
+  barrier configured, the WAL is still encrypted.
 - `CheckQuorum`, `PreVote` and `OrderedConfigChange` are `*bool`; nil means
   enabled.
 - `Config.Witness` and the four session limits are bootstrap seeds. The live
@@ -474,7 +499,8 @@ Three replica roles:
 
 On the leader, `ShardInfo.Replicas` reports each remote member's replication
 progress tagged with its `ReplicaRole` (`ReplicaRoleVoter`,
-`ReplicaRoleObserver`, `ReplicaRoleWitness`); it is empty on a follower.
+`ReplicaRoleObserver`, `ReplicaRoleWitness`); it is empty on a follower and on a
+replica that is paused or held on a sealed log write.
 
 Witnesses use a unified quorum: the same voting set (remotes, witnesses and
 self) decides elections, commit, ReadIndex confirmation and lease reads. The
@@ -518,8 +544,9 @@ Design:
 - the 32-byte root key is generated by `crypto/rand` directly into locked
   memory and held in a go-enclave `Sealed`, encrypted at rest in process
   memory
-- per-epoch DEKs are derived with HKDF-SHA256 from a 32-byte salt. The v2 info
-  layout binds the algorithm identifier and DEK length; v1 remains readable
+- per-epoch DEKs are derived with HKDF-SHA256 from a 32-byte salt. The HKDF info
+  binds the deployment ID, the epoch, the algorithm identifier and the DEK
+  length
 - ciphertext is `[epoch:8][algID:1][nonce:N][ciphertext+tag]`, so a ciphertext
   names the AEAD that wrote it
 - `Rotate(ctx)` increments the epoch and derives a new DEK. Old DEKs stay for
@@ -693,14 +720,18 @@ initial-membership entry itself.
 `join = true` grows an existing shard. The joiner holds no configuration and
 learns one by replicating the log. Its `MemberIdentities` is the operator
 anchor: it must name at least one other replica it may accept the bootstrap
-snapshot from. On an existing member, an operator first adds the joiner with
+snapshot from. On an existing member, an operator adds the joiner with
 `RequestAddNodeWithIdentity` (or `SyncRequestAddNodeWithIdentity`), and the
-config change commits before the joiner catches up.
+config change commits before the joiner catches up. The joiner can be started
+before that, as [Usage](user.md) does, so the larger quorum never waits for a
+replica that is not running.
 
 A replica configured as a witness (`cfg.IsWitness`) or observer
 (`cfg.IsObserver`) must not appear in `members` on a first start: that map seeds
-the voting membership, and naming one is refused with
-`*NonVotingRoleInMembersError`. Bootstrap the voters, then start the witness or
+the voting membership, and the witness or observer that finds itself in it is
+refused with `*NonVotingRoleInMembersError`. A founder that names another
+replica cannot see its role and commits it as a voter.
+Bootstrap the voters, then start the witness or
 observer with `join = true` and add it with `RequestAddWitnessWithIdentity` or
 `RequestAddObserverWithIdentity`.
 
@@ -717,7 +748,7 @@ whose `Cmd` is a marshaled `proto.Membership`. Every replica reconstructs its
 membership by replaying the committed log, so a joiner learns the full
 configuration from the log even if no snapshot ever reaches it. One entry
 carrying the whole `Membership` is used, rather than one `ConfigChange` per
-member, so the first real proposal lands at index 2.
+member. The first leader's no-op follows at index 2.
 
 **Every founder must be given identical bootstrap input.** `proto.Membership`
 marshals its maps with sorted keys, so the entry is byte-identical across
@@ -736,8 +767,8 @@ session policy.
 #### Per-node certificate exclusivity is checked, and fails closed
 
 `StartShard` calls
-`QUICTransport.VerifyPeerAddressExclusivity(RaftAddress, memberAddresses)` and
-refuses to start when this node's own leaf certificate also covers another
+`QUICTransport.VerifyPeerAddressExclusivity` with this host's `RaftAddress` and
+the members' addresses, and refuses to start when this node's own leaf certificate also covers another
 member's host (`ErrSharedPeerCertificate`, a `*SharedPeerCertificateError`).
 
 A wildcard certificate (`*.raft.svc.cluster.local`), or one carrying every
@@ -756,8 +787,7 @@ joiner never runs it. The enforcing counterpart is on the receive path
 ### Every sender is bound to a replica it can prove it is
 
 Per-shard authorization first refuses the replicas, and the node identities,
-whose removal the shard has committed: a tombstone deny-list, as etcd and Consul
-keep. It then binds every inbound message's `From` to the authenticated peer.
+whose removal the shard has committed: a tombstone deny-list. It then binds every inbound message's `From` to the authenticated peer.
 Three facts can vouch for a sender, and each binds the connection's identity,
 never an address (`senderBinding`):
 
@@ -814,24 +844,13 @@ identities are required at admission.
 
 ### Forming a cluster automatically (go-qrdb)
 
-Everything above the member map lives in go-qrdb:
+This library has no discovery. Everything that produces the member map
+(finding the peers, checking that a quorum answered, building one identical map
+on every founder) must finish before `StartShard` is called. go-qrdb does this:
+call its `cluster.BootstrapShard`, or run its `qrdbd` daemon.
 
-- `pkg/discovery` implements the discovery methods behind a common `Method`
-  interface (static, multicast, DNS SRV, token), plus a `Manager` that chains
-  several methods as a fallback list.
-- `pkg/cluster` orchestrates formation. `Bootstrapper.Bootstrap` runs
-  discover, validate addresses, check quorum, add self, build the member map,
-  then `StartShard`. `BootstrapShard(ctx, node, opts, shardID, createFn,
-  shardCfg)` is the reusable entry point that builds the discovery method from
-  options and runs that sequence. `MinPeers` defaults to 3, and quorum is
-  checked before any shard starts.
-- Dynamic membership is opt-in, also in `pkg/cluster`: members register under
-  the `__sys:cluster/members/` prefix with a lease (10 s TTL, refreshed every
-  3 s), and a watcher drives Raft add and remove with bounded retries.
-
-To form a multi-node cluster automatically, call go-qrdb's
-`cluster.BootstrapShard` or run its `qrdbd` daemon. The reference is go-qrdb's
-clustering feature documentation (`docs/clustering/` in that repository).
+To form a cluster by hand, call `StartShard` on every founder with the same
+`members` map and the same `MemberIdentities`; see [Usage](user.md).
 
 ## Cross-references
 

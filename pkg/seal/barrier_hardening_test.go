@@ -243,6 +243,18 @@ func TestSealedEpochRollback_ReplayFloor(t *testing.T) {
 	if err := withFloor.SetSealedRootKey(cloneSealedRootKey(epoch2)); !errors.Is(err, ErrSealedEpochRollback) {
 		t.Fatalf("SetSealedRootKey(replayed, floor=5) = %v, want ErrSealedEpochRollback", err)
 	}
+	// A floor that lags the current epoch, such as the engine's minimum live
+	// epoch (the oldest epoch retained data still needs), refuses nothing at
+	// or above it: the epoch-2 replay is accepted (docs/threat-model.md T4,
+	// #1654). The floor must be the current epoch, from a record the attacker
+	// cannot roll back.
+	lagCfg := DefaultBarrierConfig(1)
+	lagCfg.MinEpoch = 2
+	lagging := MustNewBarrier(lagCfg)
+	if err := lagging.SetSealedRootKey(cloneSealedRootKey(epoch2)); err != nil {
+		t.Fatalf("SetSealedRootKey(replayed, floor=2 below current 5) = %v, want accepted", err)
+	}
+
 	// The floor must not reject the state that is actually current.
 	if err := withFloor.SetSealedRootKey(cloneSealedRootKey(current)); err != nil {
 		t.Fatalf("SetSealedRootKey(current, floor=5): %v", err)

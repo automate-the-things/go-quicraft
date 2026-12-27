@@ -680,10 +680,10 @@ func TestUnmarshalShareSet_BoundIsPageRoundedPerShareValue(t *testing.T) {
 // Pricing a decode by the ELEMENT breaks it. A share's element carries ~48
 // bytes of JSON header, and when the encoded value lands on an exact page
 // multiple that header pushes every element into a further page: 171 shares of
-// a 6142-byte secret would split at 1,429,504 and decode at 2,101,248, so the
-// split would be admitted and the decode refused. Pricing the VALUE makes the
-// decode sum exactly splitLockedBytes' per-share term, which that function then
-// adds four positive terms to — so the invariant is structural rather than
+// a 6142-byte secret at threshold 2 would split at 1,421,312 and decode at
+// 2,101,248, so the split would be admitted and the decode refused. Pricing the
+// VALUE makes the decode sum exactly splitLockedBytes' per-share term, which
+// that function then adds three positive terms to — so the invariant is structural rather than
 // lucky, and this walks the space to say so rather than pinning one point.
 //
 // # Why the sweep is shaped the way it is

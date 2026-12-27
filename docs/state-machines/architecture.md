@@ -1,7 +1,7 @@
 # State Machines — Architecture
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg/sm`, `pkg/sm/kv`,
-> `pkg/internal/rsm` · Last verified: 2026-10-11
+> `pkg/internal/rsm` · Last verified: 2026-12-23
 > Conflicts with this document are defects. Fix them here first.
 
 ## The problem
@@ -81,7 +81,7 @@ type NALookupInto interface{ NALookup; BytesLookupInto(key, dst []byte) ([]byte,
 
 These are detected by type assertion. A method with the wrong signature does not
 satisfy the interface, produces no compile error, and is never called. Hash
-verification or the zero-allocation read path is then off with nothing to say
+verification or the pooled-buffer read path is then off with nothing to say
 so. Assert the interface at compile time:
 
 ```go
@@ -106,7 +106,7 @@ shipped to followers. `StateMachineHash` needs `sm.Hasher`.
         │  committed entries, in order
         ▼
    rsm adapter
-        │  config changes, no-ops, session lifecycle ── handled here, SM not called
+        │  config changes, no-ops and empty commands, session lifecycle ── handled here, SM not called
         │  session duplicate? ──────────────────────── cached result, SM not called
         ▼
    your Update(ctx, entries []sm.Entry, results []sm.Result) error
@@ -136,7 +136,7 @@ applied entry on the hottest path. Its cost is this rule: a retained alias reads
 whatever the buffer holds later.
 
 `NALookupInto` is the read-side counterpart: a lookup into a caller-supplied
-buffer, so a read serves bytes without allocating.
+buffer, so a read does not allocate a new buffer for each value.
 
 ## Trust boundary
 

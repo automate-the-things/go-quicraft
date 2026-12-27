@@ -203,12 +203,16 @@ func TestCRLReload_SignerAddedDuringLaterReadCommits(t *testing.T) {
 	pathA := writeCRLFile(t, dir, "a.crl", ca.createCRL(t))
 	pathB := writeCRLFile(t, dir, "b.crl", ca.createCRL(t))
 	reading := make(chan struct{})
-	release := make(chan struct{})
+	releaseC := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseC) }) }
+	// A failed check releases the held read, so the reload goroutine ends.
+	defer release()
 	var block bool
 	readCRL := func(path string) ([]byte, error) {
 		if block && path == pathB {
 			close(reading)
-			<-release
+			<-releaseC
 		}
 		return os.ReadFile(path)
 	}
@@ -237,11 +241,26 @@ func TestCRLReload_SignerAddedDuringLaterReadCommits(t *testing.T) {
 	}
 	stillCurrent := crlCurrentNow(c)
 	// The CA bundle reload adds the signer while the second file is read.
-	c.SetIssuers(ca.cert, other.cert)
-	close(release)
+	// It must not wait for the read: it returns before the release.
+	set := make(chan struct{})
+	go func() {
+		c.SetIssuers(ca.cert, other.cert)
+		close(set)
+	}()
+	select {
+	case <-set:
+	case <-time.After(10 * time.Second):
+		t.Fatal("SetIssuers did not return while a CRL read was held: it waits on the reload")
+	}
+	release()
 
-	if err := <-done; err != nil {
-		t.Fatalf("ReloadCRLs = %v, want nil once the signer is an issuer at commit", err)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("ReloadCRLs = %v, want nil once the signer is an issuer at commit", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("ReloadCRLs did not return after the held read was released")
 	}
 	if stillCurrent {
 		t.Fatal("the set stayed current while a later file was read after a bad signature")

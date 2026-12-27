@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sort"
 	"time"
 )
 
@@ -218,6 +219,22 @@ type ScenarioResult struct {
 	DurationNs int64        `json:"duration_ns"`
 	OpsPerSec  float64      `json:"ops_per_sec"`
 	Latency    LatencyStats `json:"latency"`
+	// Errors is the number of operations that failed. They have no latency
+	// sample, so the percentiles cover successful operations only, but the
+	// time they took is in DurationNs. Nil means the count was not recorded:
+	// results written before the field existed read that way, and so do
+	// OpenRaft's, whose harness never writes the count: any failed write ends
+	// its run, so a finished OpenRaft run had none.
+	Errors *int64 `json:"errors,omitempty"`
+}
+
+// FailedOps returns the recorded number of failed operations, or 0 when none
+// failed or the count was not recorded.
+func (r *ScenarioResult) FailedOps() int64 {
+	if r == nil || r.Errors == nil {
+		return 0
+	}
+	return *r.Errors
 }
 
 // LatencyStats holds percentile latency values in nanoseconds.
@@ -267,8 +284,12 @@ func (s *BenchmarkSuite) AddResult(scenario string, ops int, dur time.Duration, 
 		OpsPerSec:  opsPerSec,
 	}
 
-	if rec != nil && rec.Count() > 0 {
-		result.Latency = rec.Stats()
+	if rec != nil {
+		if rec.Count() > 0 {
+			result.Latency = rec.Stats()
+		}
+		failed := int64(rec.Errors())
+		result.Errors = &failed
 	}
 
 	s.Results[scenario] = result
@@ -324,4 +345,90 @@ func ReadSuiteFromOutput(output []byte) (*BenchmarkSuite, error) {
 	}
 
 	return &suite, nil
+}
+
+// raftRows returns every cluster layout of the given scenario kinds that a
+// harness measures on both single-node log stores and on the 3- and 5-node WAL
+// clusters.
+func raftRows(memory bool, kinds ...[4]string) []string {
+	var rows []string
+	for _, k := range kinds {
+		if memory {
+			rows = append(rows, k[0], k[1], k[2], k[3])
+			continue
+		}
+		rows = append(rows, k[0], k[2], k[3])
+	}
+	return rows
+}
+
+// Scenario kinds in [WAL, memory, 3N WAL, 5N WAL] order.
+var (
+	electionRows      = [4]string{ScenarioElectionWAL, ScenarioElectionMemory, ScenarioElection3NWAL, ScenarioElection5NWAL}
+	proposeSEQRows    = [4]string{ScenarioProposeSEQWAL, ScenarioProposeSEQMemory, ScenarioProposeSEQ3NWAL, ScenarioProposeSEQ5NWAL}
+	proposeConc8Rows  = [4]string{ScenarioProposeConc8WAL, ScenarioProposeConc8Memory, ScenarioProposeConc83NWAL, ScenarioProposeConc85NWAL}
+	commitLatencyRows = [4]string{ScenarioCommitLatencyWAL, ScenarioCommitLatencyMemory, ScenarioCommitLatency3NWAL, ScenarioCommitLatency5NWAL}
+	syncReadRows      = [4]string{ScenarioSyncReadWAL, ScenarioSyncReadMemory, ScenarioSyncRead3NWAL, ScenarioSyncRead5NWAL}
+	staleReadRows     = [4]string{ScenarioStaleReadWAL, ScenarioStaleReadMemory, ScenarioStaleRead3NWAL, ScenarioStaleRead5NWAL}
+)
+
+// requiredScenarios lists, for each comparison harness, the scenarios it runs
+// on every complete run. A suite missing one of them is a run that stopped
+// early or a harness that lost a benchmark, and scoring it would compare the
+// engines over different sets of rows.
+//
+// The documented exceptions (test/performance/README.md, Fairness) are simply
+// not listed: Dragonboat has no in-memory log store, etcd and OpenRaft have
+// no read rows, and OpenRaft has no single-node election rows, so a suite
+// that has them is accepted and so is one that does not.
+var requiredScenarios = map[string][]string{
+	"quicraft": append(raftRows(true, electionRows, proposeSEQRows, proposeConc8Rows,
+		commitLatencyRows, syncReadRows, staleReadRows),
+		ScenarioSyncRead3NWALLeaseRead, ScenarioSyncRead5NWALLeaseRead),
+	"dragonboat": raftRows(false, electionRows, proposeSEQRows, proposeConc8Rows,
+		commitLatencyRows, syncReadRows, staleReadRows),
+	"etcd": raftRows(true, electionRows, proposeSEQRows, proposeConc8Rows, commitLatencyRows),
+	"openraft": append(raftRows(true, proposeSEQRows, proposeConc8Rows, commitLatencyRows),
+		ScenarioElection3NWAL, ScenarioElection5NWAL),
+}
+
+// RequiredScenarios returns a copy of the scenarios the named system's harness
+// runs on every complete run, or nil for a system without a required set.
+func RequiredScenarios(system string) []string {
+	return append([]string(nil), requiredScenarios[system]...)
+}
+
+// CheckComplete refuses a suite that cannot be scored: one with a scenario of
+// zero operations, or one without a scenario its harness always runs. The
+// error names every such scenario. A system with no required set (not one of
+// the comparison harnesses) is checked for empty scenarios only.
+func CheckComplete(s *BenchmarkSuite) error {
+	var empty, missing []string
+	for name, r := range s.Results {
+		if r == nil || r.Ops <= 0 {
+			empty = append(empty, name)
+		}
+	}
+	for _, name := range requiredScenarios[s.System] {
+		if _, ok := s.Results[name]; !ok {
+			missing = append(missing, name)
+		}
+	}
+	if len(empty) == 0 && len(missing) == 0 {
+		return nil
+	}
+	sort.Strings(empty)
+	sort.Strings(missing)
+	return &IncompleteSuiteError{System: s.System, Empty: empty, Missing: missing}
+}
+
+// CheckCompleteFor is CheckComplete for a suite that must belong to system:
+// it first refuses, with *SystemMismatchError, a suite that names any other
+// system, since CheckComplete would check it against that system's scenarios
+// (none for an empty or unknown name).
+func CheckCompleteFor(system string, s *BenchmarkSuite) error {
+	if s.System != system {
+		return &SystemMismatchError{Want: system, Got: s.System}
+	}
+	return CheckComplete(s)
 }

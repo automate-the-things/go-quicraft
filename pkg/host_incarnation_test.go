@@ -62,7 +62,11 @@ func TestPropose_RegistersTheFloor(t *testing.T) {
 		t.Fatalf("Propose(poison): %v", err)
 	}
 	defer poison.Release()
-	<-machine.poisonHeld
+	select {
+	case <-machine.poisonHeld:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the poison proposal never reached the state machine")
+	}
 
 	rs, err := h.Propose(ctx, 1, []byte("held behind the poison"))
 	if err != nil {

@@ -98,9 +98,13 @@ func TestRequestState_PoolRecycleFullLifecycle(t *testing.T) {
 
 	// Complete the recycled request.
 	rs2.complete(RequestResult{Value: 20})
-	result := <-rs2.ResultC()
-	if result.Value != 20 {
-		t.Errorf("recycled result Value = %d, want 20", result.Value)
+	select {
+	case result := <-rs2.ResultC():
+		if result.Value != 20 {
+			t.Errorf("recycled result Value = %d, want 20", result.Value)
+		}
+	default:
+		t.Fatal("completing the recycled request delivered no result")
 	}
 	rs2.Release()
 }

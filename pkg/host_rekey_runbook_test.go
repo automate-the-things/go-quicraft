@@ -74,7 +74,7 @@ func (s *rekeyRunbookSM) RecoverFromSnapshot(_ context.Context, r io.Reader, _ <
 // so two calls give two barriers with independent root keys.
 func newRekeyRunbookBarrier(ctx context.Context, t *testing.T, passphrase string) (*seal.Barrier, seal.SealingStrategy) {
 	t.Helper()
-	_ = seal.AllowWeakKDFParams()
+	t.Cleanup(seal.AllowWeakKDFParams())
 	cfg := seal.DefaultBarrierConfig(1)
 	cfg.StatePersister = func(*seal.SealedRootKey) error { return nil }
 	b := seal.MustNewBarrier(cfg)

@@ -487,6 +487,12 @@ func (s *kv) Update(_ context.Context, entries []sm.Entry, results []sm.Result) 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i, e := range entries {
+		// An entry at or below the last applied index is applied twice or out
+		// of order: the replica's state is no longer the log's, so the shard
+		// stops with the error rather than serve it.
+		if e.Index <= s.last {
+			return fmt.Errorf("apply order: entry index %d does not rise above the last applied index %d", e.Index, s.last)
+		}
 		k, v, err := decodePut(e.Cmd)
 		if err != nil {
 			return err

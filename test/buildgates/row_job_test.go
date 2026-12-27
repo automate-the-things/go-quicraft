@@ -30,3 +30,15 @@ func TestRowJobCases(t *testing.T) {
 	}
 	runTemplateTests(t, rowJobTests)
 }
+
+// TestRowJobCasesIgnoreCallerGitDir runs the Row job's test with GIT_DIR set
+// to an empty directory: every git command of the script must run in its own
+// temporary repository, not in the one the caller's environment names. It
+// uses t.Setenv, so it does not run in parallel.
+func TestRowJobCasesIgnoreCallerGitDir(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skipf("git not found; %s needs it", rowJobTests)
+	}
+	t.Setenv("GIT_DIR", t.TempDir())
+	runTemplateTests(t, rowJobTests)
+}

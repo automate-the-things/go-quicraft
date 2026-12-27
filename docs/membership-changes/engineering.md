@@ -3,7 +3,7 @@
 > **Status: NORMATIVE** · Scope: go-quicraft membership: `pkg/membership.go`,
 > the `Host` replica methods, `proto.ConfigChange`, `proto.Membership`,
 > `config.WitnessConfig`, and the membership half of `pkg/internal/raft` ·
-> Last verified: 2026-12-17
+> Last verified: 2026-12-23
 > Conflicts with this document are defects. Fix them here first.
 > Go blocks are excerpts: abridged from the source they describe, they do not
 > compile on their own.
@@ -47,7 +47,8 @@ config-carrying entry that does not decode is FATAL on both paths
 differs from the rest of the shard. A partial fold is not a degraded
 membership, it is a different one. A zero-length `EntryConfigChange` payload is
 a silent no-op on both paths: every replica reads the same nothing and skips
-identically.
+identically. An `EntryInitialMembership` away from index 1 is skipped on both
+paths, and a wire version outside this build's window is fatal on both.
 
 ## One-at-a-time configuration (PhD 4.1, Paper Section 6)
 
@@ -134,15 +135,15 @@ membership and the marker, and nothing else does:
 
 | Method | Called from | Effect |
 |---|---|---|
-| `advanceConfigFold(to, batch)` | `processConfigChanges` (commit), `SetProcessedIndex` (start), `resolveStaleStartupConfig` (campaign) | The only method that moves the marker forward. It starts at marker + 1, takes entries from the committed batch where the batch holds them and reads the rest from the log, and stops at the first entry it cannot get. `to` is cut to the commit index |
+| `advanceConfigFold(to, batch)` | `processConfigChanges` (commit), `SetProcessedIndex` (start), `resolveStaleStartupConfig` (campaign), `retryConfigFold` (tick) | The only method that moves the marker forward. It starts at marker + 1, takes entries from the committed batch where the batch holds them and reads the rest from the log, and stops at the first entry it cannot get. `to` is cut to the commit index |
 | `rebaseConfigFold(membership, index)` | `NewPeer`, an adopted snapshot | Replaces both, and drops a campaign view |
 
 - Entries at or below the marker are skipped, so every config entry is offered
   to the membership once. The bootstrap entry at index 1 is folded once.
 - A gap is not an answer. A read error, an empty read, a "compacted" read and
   an entry returned out of order all stop the fold with the marker below the
-  gap. No error is raised: the next commit batch or campaign reads the gap
-  again. `SetProcessedIndex` records an unread gap in `UnfoldedConfig`.
+  gap. No error is raised: the next tick, commit batch or campaign reads the
+  gap again. `SetProcessedIndex` records an unread gap in `UnfoldedConfig`.
 - **The base at start** is the snapshot's index when the recovered membership
   is the snapshot's, otherwise the membership's `ConfigChangeID` (0 for the
   bootstrap membership, so the fold starts at index 1). It is never above the
@@ -163,7 +164,9 @@ accepts the second only after the first was applied (the
 change committed before this replica's commit index reaches it.
 
 Before a campaign, `resolveStaleStartupConfig` runs, in order: the stored
-fault (below); `advanceConfigFold` up to the commit index; the proof scan over
+fault (below); `advanceConfigFold` up to the commit index, or up to the last
+processed index while a committed batch is still on its way through `Commit`
+(the campaign is then refused); the proof scan over
 the rest of the log (`provenCommittedConfigIndex`); and, if the scan proves
 changes, the **campaign view**: a copy of the membership with the proven
 changes applied, plus its last index. Raft's voting maps are built from the
@@ -224,17 +227,22 @@ var configChangeHandlers = map[uint64]configChangeHandler{
     proto.AddNonVoting:        handleAddNonVoting,
     proto.AddWitness:          handleAddWitness,
     proto.UpdateWitnessPolicy: handleUpdateWitnessPolicy,
+    proto.UpdateWireVersion:   handleUpdateWireVersion,
 }
 ```
 
 `configChangeValidators` mirrors it one-for-one. An unknown type is
-`ErrInvalidConfigChangeType`. Every type except `UpdateWitnessPolicy` must name
-a non-zero target replica (`ErrZeroReplicaID`); `UpdateWitnessPolicy` targets
-the shard.
+`ErrInvalidConfigChangeType`. `UpdateWitnessPolicy` and `UpdateWireVersion`
+target the shard; every other type must name a non-zero target replica
+(`ErrZeroReplicaID`).
+
+`UpdateWireVersion` has no Host method. The leader proposes it itself
+(`pkg/wireswitch.go`) once every other member has advertised that it can read
+the newer version, and the committed version never moves back.
 
 The handlers update `addresses`, `observers`, `witnesses`, `removed`,
-`identities`, `removedIdentities`, the two witness-policy fields, and
-`configChangeID`.
+`identities`, `removedIdentities`, the two witness-policy fields,
+`wireVersion`, and `configChangeID`.
 
 ## Replay guard
 
@@ -249,6 +257,15 @@ state.
 
 The initial membership's `ConfigChangeID` is left at 0, so a caller observes 0
 until the first real membership change.
+
+At propose time the guard is the caller's `configChangeIndex`
+(`checkConfigChangeBound`, `ErrStaleConfigChange`). The Host tests it when it
+takes the request, and the leader's step worker tests it again before the entry
+enters the log. An index of 0 is not tested unless the change carries
+`MustMatchConfigChangeID`, the in-memory marker `WithBoundConfigChangeIndex`
+sets. A bound change that reaches a replica which no longer leads is refused
+(`ErrBoundConfigChangeNotLeader`) and never forwarded, because the encoded entry
+does not carry the marker.
 
 ## Node types
 
@@ -310,14 +327,18 @@ but store only entry metadata (Index/Term, no command payload). The durability
 trade-off is in
 [`../raft-consensus/engineering.md`](../raft-consensus/engineering.md#6-commit-calculation).
 
-## Per-shard authorization is a deny-list
+## Per-shard authorization
 
-Per-shard authorization is a removed-node TOMBSTONE deny-list (the
-etcd/Consul model), never a member allow-list. `Peer.IsRemoved` and
-`Peer.IsRemovedIdentity` answer it. Joining is therefore not an auth bypass: a
-replica the configuration has simply not heard of yet is not refused, which is
-what a joining node and a member that recovered at a new address both depend
-on. The `joining` flag exists for the two decisions an incomplete configuration
+An inbound message passes two checks. The first is a deny-list of removed-node
+tombstones: `Peer.IsRemoved`, `Peer.IsRemovedIdentity` and
+`Peer.PendingRemoval` refuse a removed replica or its key. The second binds the
+sender to the replica it names: its authenticated identity must match the one
+in the committed configuration. When that configuration does not name the
+replica, a pending config change in this replica's own log is asked, then
+`Config.MemberIdentities`. A sender none of the three names is refused
+(`unknown_member`). A joining replica therefore learns from
+`Config.MemberIdentities` who may send to it, and a member that recovers at a
+new address is accepted because its identity did not change. The `joining` flag exists for the two decisions an incomplete configuration
 cannot safely support (campaigning and the candidate test in
 `handleVoteRequest`), not to bypass authorization.
 
@@ -337,6 +358,8 @@ replica ID. Nothing is ever evicted from `removedIdentities`.
 Validate-time (`configChangeValidators`), evaluated on the leader before the
 entry is proposed:
 
+- Cannot name a `configChangeIndex` the shard has moved past
+  (`ErrStaleConfigChange`; see "Replay guard").
 - Cannot remove the last full (non-witness) replica (`ErrRemoveLastFullReplica`).
 - Cannot remove the last voting member (`ErrRemoveLastVoter`).
 - Cannot add a previously removed node (`ErrNodeRemoved`).
@@ -428,10 +451,14 @@ a `Removed` tombstone and the two role transitions the seed can never
 manufacture.
 
 This is required because a membership is not always built purely from committed
-entries. `Host.StartShard` seeds `Membership.Addresses` from the caller's
-`members` map whenever recovery restored nothing, which is the ordinary state
-of a caught-up replica that has never snapshotted, since membership is
-persisted only alongside a snapshot record. That map is the operator's list of
+entries. A restart takes its membership from the snapshot, or without one from
+the committed log (`reconstructShardMembership`). When neither yields one,
+because the persisted commit index does not cover the entry at index 1 or the
+log does not hold that entry (`logdb.ErrCompacted`, `logdb.ErrUnavailable`),
+`Host.StartShard` seeds `Membership.Addresses` from the caller's `members` map.
+Any other failure makes `StartShard` return an error and never uses the seed: a
+storage read error, an entry that does not decode, or another entry type at
+index 1 (`*BootstrapEntryMissingError`). The `members` map is the operator's list of
 replica IDs and records no roles, so **every witness and observer in it is
 seeded as a full voter**, including the local replica (`join=false` requires
 self to be listed). The committed `AddWitness` / `AddNonVoting` entries that
@@ -586,11 +613,14 @@ whose membership was seeded from the `StartShard` members map.
 
 **Metrics.** `SecurityMetrics.IncUnauthorizedMessageDropped(shardID, from,
 reason)` counts every inbound message refused by the sender gate. The reason
-set is closed: `removed_replica` (usually a removed node that has not noticed),
+set is closed: `removed_replica` (usually a removed node that has not noticed;
+it also counts a sender that a committed but not yet applied config change
+removes),
 `removed_identity` (a removed keypair claiming another replica ID; alert on
 it), `misrouted`, `unknown_member` (the benign window before a config change
 reaches this replica), `identity_mismatch` (a forged sender or a stale identity
-after a key change; never routine) and `missing_identity`. There is no
+after a key change; never routine) and `missing_identity`. A message for a
+shard that is not loaded here is dropped at DEBUG and not counted. There is no
 dedicated membership collector; watch the voting-member count against the 64
 cap.
 
@@ -602,7 +632,8 @@ inflights=...]`, and voters, observers and witnesses all appear. The structured
 form is `ShardInfo.Replicas` (`[]ReplicaProgress`, `Role` of type `ReplicaRole`:
 `ReplicaRoleVoter`, `ReplicaRoleObserver`, `ReplicaRoleWitness`), published by
 the step worker with the rest of the leader's diagnostic snapshot, so it is
-empty on a follower and on the first call for a shard. It lets an embedder
+empty on a follower, on a replica that is paused or held on a sealed log write,
+and on the first call for a shard. It lets an embedder
 watch an observer's `Match` reach the leader's index before promoting it; a
 caller computing a quorum or health figure must filter on `Role`.
 

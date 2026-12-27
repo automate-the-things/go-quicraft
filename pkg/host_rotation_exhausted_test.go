@@ -17,7 +17,10 @@ package quicraft
 import (
 	"context"
 	"errors"
+	"math"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -217,5 +220,79 @@ func TestNewHost_RestartAtMaxKnownEpochsRecoversBeforeFirstWrite(t *testing.T) {
 	}
 	if b2.ShouldRotateKey() {
 		t.Fatal("barrier still reports its invocation budget exhausted after startup recovery")
+	}
+}
+
+// writeCount reports how many times the store persisted a blob.
+func (s *liveSealedStore) writeCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.writes
+}
+
+// purgeCountingBarrier wraps a real barrier and counts PurgeEpochsBefore
+// calls, so a test can prove the host ran no purge.
+type purgeCountingBarrier struct {
+	*seal.Barrier
+	purges atomic.Int64
+}
+
+func (b *purgeCountingBarrier) PurgeEpochsBefore(ctx context.Context, minEpoch uint64) (int, error) {
+	b.purges.Add(1)
+	return b.Barrier.PurgeEpochsBefore(ctx, minEpoch)
+}
+
+// TestRotateBarrierKey_RotationAtMaxEpochWithFullEpochSetRunsNoPurge pins the host side
+// of the refusal order: a real barrier at the largest epoch that also tracks
+// MaxKnownEpochs epochs refuses rotation with ErrInvalidSealedEpoch, so the
+// host must not take the ErrKnownEpochsExhausted path that purges epochs and
+// retries. No purge runs, nothing is persisted and every epoch is kept.
+func TestRotateBarrierKey_RotationAtMaxEpochWithFullEpochSetRunsNoPurge(t *testing.T) {
+	ctx := context.Background()
+	store := &liveSealedStore{}
+	first := newLiveRotationBarrier(ctx, t, store, nil)
+
+	atMax := first.SealedRootKeyData()
+	atMax.Epoch = math.MaxUint64
+	atMax.KnownEpochs = make([]uint64, 0, seal.MaxKnownEpochs)
+	for e := uint64(1); e < seal.MaxKnownEpochs; e++ {
+		atMax.KnownEpochs = append(atMax.KnownEpochs, e)
+	}
+	atMax.KnownEpochs = append(atMax.KnownEpochs, math.MaxUint64)
+	atMax.StateMAC = nil
+	if err := first.StampSealedStateMAC(ctx, atMax); err != nil {
+		t.Fatalf("StampSealedStateMAC: %v", err)
+	}
+	if err := first.Seal(); err != nil {
+		t.Fatalf("Seal: %v", err)
+	}
+
+	rb := &purgeCountingBarrier{Barrier: newLiveRotationBarrier(ctx, t, store, atMax)}
+	if got := rb.CurrentEpoch(); got != math.MaxUint64 {
+		t.Fatalf("fixture: epoch = %d, want the maximum", got)
+	}
+	writes := store.writeCount()
+	known := slices.Clone(rb.SealedRootKeyData().KnownEpochs)
+	if len(known) != seal.MaxKnownEpochs {
+		t.Fatalf("fixture: %d known epochs, want %d", len(known), seal.MaxKnownEpochs)
+	}
+
+	h, logs := newRotationLogHost(t, rb, true)
+	h.rotateBarrierKey(ctx)
+
+	if got := rb.purges.Load(); got != 0 {
+		t.Fatalf("purge calls = %d, want 0: no purge makes a rotation past the largest epoch possible; logs:\n%s", got, logs.String())
+	}
+	if got := rb.CurrentEpoch(); got != math.MaxUint64 {
+		t.Fatalf("epoch = %d after the refused rotation, want the maximum", got)
+	}
+	if got := store.writeCount(); got != writes {
+		t.Fatalf("the refused rotation persisted state %d time(s)", got-writes)
+	}
+	if got := rb.SealedRootKeyData().KnownEpochs; !slices.Equal(got, known) {
+		t.Fatalf("known epochs changed: %d before, %d after", len(known), len(got))
+	}
+	if !strings.Contains(logs.String(), "ErrInvalidSealedEpoch") && !strings.Contains(logs.String(), "cannot rotate past epoch") {
+		t.Fatalf("the host did not report the refusal; logs:\n%s", logs.String())
 	}
 }

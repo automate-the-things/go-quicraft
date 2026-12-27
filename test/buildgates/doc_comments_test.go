@@ -297,57 +297,13 @@ type docGap struct {
 // a tag is held to the same rule.
 func TestExportedIdentifiersHaveDocComments(t *testing.T) {
 	var gaps []docGap
-	scanned := 0
-	var parsed []parsedFile
-
-	for _, root := range docCommentRoots {
-		rootScanned := 0
-		err := filepath.WalkDir(root.dir, func(path string, d fs.DirEntry, err error) error {
-			if err != nil {
-				return err
-			}
-			if d.IsDir() {
-				switch d.Name() {
-				case "internal", "testdata", "vendor":
-					return filepath.SkipDir
-				}
-				return nil
-			}
-			if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
-				return nil
-			}
-			rel, rerr := repoRelative(path)
-			if rerr != nil {
-				return rerr
-			}
-			fset := token.NewFileSet()
-			// ParseComments is required: without it every Doc field is nil
-			// and the gate reports every identifier.
-			file, perr := parser.ParseFile(fset, path, nil, parser.ParseComments)
-			if perr != nil {
-				return perr
-			}
-			rootScanned++
-
-			dir := filepath.ToSlash(filepath.Dir(rel))
-			parsed = append(parsed, parsedFile{rel: rel, fset: fset, file: file})
-			for _, g := range undocumentedDecls(fset, rel, file) {
-				g.pkgDir = dir
-				gaps = append(gaps, g)
-			}
-			return nil
-		})
-		if err != nil {
-			t.Fatalf("walking %s: %v", root.dir, err)
+	parsed, scanned := parseDocCommentRoots(t)
+	for _, pf := range parsed {
+		dir := filepath.ToSlash(filepath.Dir(pf.rel))
+		for _, g := range undocumentedDecls(pf.fset, pf.rel, pf.file) {
+			g.pkgDir = dir
+			gaps = append(gaps, g)
 		}
-		// A root that suddenly holds almost nothing means the tree moved and
-		// the gate is passing over an empty set.
-		if rootScanned < root.minFiles {
-			t.Fatalf("scanned only %d files under %s, expected at least %d; "+
-				"the tree moved and this gate is checking nothing",
-				rootScanned, root.dir, root.minFiles)
-		}
-		scanned += rootScanned
 	}
 
 	gaps = append(gaps, packageDocGaps(parsed)...)
@@ -430,6 +386,61 @@ type parsedFile struct {
 	rel  string
 	fset *token.FileSet
 	file *ast.File
+}
+
+// parseDocCommentRoots parses every non-test Go file under docCommentRoots,
+// skipping internal, testdata and vendor directories, with comments kept. It
+// fails the test when a root holds fewer than its minFiles: the tree moved and
+// a gate built on the walk would be checking nothing. The doc-comment gate and
+// the deprecated-names gate share it so they check the same API.
+func parseDocCommentRoots(t *testing.T) ([]parsedFile, int) {
+	t.Helper()
+	var parsed []parsedFile
+	scanned := 0
+	for _, root := range docCommentRoots {
+		rootScanned := 0
+		err := filepath.WalkDir(root.dir, func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if d.IsDir() {
+				switch d.Name() {
+				case "internal", "testdata", "vendor":
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+				return nil
+			}
+			rel, rerr := repoRelative(path)
+			if rerr != nil {
+				return rerr
+			}
+			fset := token.NewFileSet()
+			// ParseComments is required: without it every Doc field is nil
+			// and the gates see no comment at all.
+			file, perr := parser.ParseFile(fset, path, nil, parser.ParseComments)
+			if perr != nil {
+				return perr
+			}
+			rootScanned++
+			parsed = append(parsed, parsedFile{rel: rel, fset: fset, file: file})
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("walking %s: %v", root.dir, err)
+		}
+		// A root that suddenly holds almost nothing means the tree moved and
+		// the gate is passing over an empty set.
+		if rootScanned < root.minFiles {
+			t.Fatalf("scanned only %d files under %s, expected at least %d; "+
+				"the tree moved and this gate is checking nothing",
+				rootScanned, root.dir, root.minFiles)
+		}
+		scanned += rootScanned
+	}
+	return parsed, scanned
 }
 
 // packageDocGaps reports, once per package directory, a package none of

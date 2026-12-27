@@ -35,7 +35,7 @@ func TestSnapshotPool_SaveStagingIsFencedByUnload(t *testing.T) {
 	node := NewNode(nil, nil, nil, cfg, newSnapshotTestSnapshotter(100), dir, nil)
 
 	entered := make(chan struct{})
-	release := make(chan struct{})
+	releaseC := make(chan struct{})
 	var once sync.Once
 	hook := func(n *Node) {
 		if n != node {
@@ -43,11 +43,16 @@ func TestSnapshotPool_SaveStagingIsFencedByUnload(t *testing.T) {
 		}
 		once.Do(func() {
 			close(entered)
-			<-release
+			<-releaseC
 		})
 	}
 	saveStageHook.Store(&hook)
 	t.Cleanup(func() { saveStageHook.Store(nil) })
+	// Registered last, so it runs first: a failed check releases the parked
+	// save before the hook is cleared and the pool is stopped.
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseC) }) }
+	t.Cleanup(release)
 
 	if err := p.requestSnapshot(snapshotRequest{shardID: 10, replicaID: 1, node: node, save: true}); err != nil {
 		t.Fatalf("requestSnapshot: %v", err)
@@ -67,10 +72,9 @@ func TestSnapshotPool_SaveStagingIsFencedByUnload(t *testing.T) {
 	select {
 	case <-fenced:
 	case <-time.After(10 * time.Second):
-		close(release)
 		t.Fatal("the unload fence waited for a save that holds no lease yet")
 	}
-	close(release)
+	release()
 
 	res := awaitSnapshotResult(t, p, "snapshot")
 	if !errors.Is(res.err, ErrStopped) {

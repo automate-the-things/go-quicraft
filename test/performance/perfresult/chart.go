@@ -141,7 +141,7 @@ func GenerateSystemChart(suite *BenchmarkSuite, outPath string) error {
 	y := chartHeaderH + chartMarginTop
 
 	for i, sc := range scenarios {
-		label := scenarioLabel(sc)
+		label := ScenarioLabel(sc)
 		result, ok := suite.Results[sc]
 
 		// Alternating row background.
@@ -259,7 +259,7 @@ func GenerateComparisonChart(suites map[string]*BenchmarkSuite, outPath string) 
 	y := chartHeaderH + chartMarginTop
 
 	for scIdx, sc := range scenarios {
-		label := scenarioLabel(sc)
+		label := ScenarioLabel(sc)
 		grpH := scenarioGroupHeight(systemCount)
 
 		// Alternating group background.
@@ -376,9 +376,10 @@ func scenarioGroupHeight(systemCount int) int {
 		chartGroupPadBot + chartScenarioGap
 }
 
-// scenarioLabel returns the human-readable label for a scenario key.
-func scenarioLabel(sc string) string {
-	if label, ok := ScenarioLabels[sc]; ok {
+// ScenarioLabel returns the human-readable label for a scenario key, falling
+// back to the key itself so a newly added scenario is never rendered as blank.
+func ScenarioLabel(sc string) string {
+	if label := ScenarioLabels[sc]; label != "" {
 		return label
 	}
 	return sc

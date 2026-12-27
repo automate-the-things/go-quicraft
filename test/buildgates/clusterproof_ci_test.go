@@ -121,6 +121,51 @@ func TestClusterproofCIScope(t *testing.T) {
 	}
 }
 
+// TestClusterproofCIScopeWireAndUpgrade: CLUSTERPROOF_PATTERN alone selects
+// the wire types, the version switch and the upgrade test, which the
+// clusterproof-ci SPEC row names. TestUpgradeRunsInCI checks them only against
+// the union with NEXTWIRE_PATTERN, which the clusterproof step does not use.
+func TestClusterproofCIScopeWireAndUpgrade(t *testing.T) {
+	pattern := ciPattern(t, []byte(readFile(t, ciWorkflowPath)), "CLUSTERPROOF_PATTERN")
+	for _, p := range []string{"pkg/proto/entry.go", "pkg/wireswitch.go", "test/upgrade/upgrade_test.go"} {
+		if _, err := os.Stat(filepath.Join(repoRoot, p)); err != nil {
+			t.Errorf("%v; the row names it, so a move must update CLUSTERPROOF_PATTERN and this list", err)
+		}
+		if !pattern.MatchString(p) {
+			t.Errorf("CLUSTERPROOF_PATTERN %q does not match %s; a PR changing it must run clusterproof", pattern, p)
+		}
+	}
+}
+
+// TestImageJobRunsForTheSuitesThatNeedIt pins the image job's selection to the
+// toolchain-suites job's: the suites need the image job, so a diff with no Go
+// path must still run it when the cluster proof or the mixed-version test is
+// selected. CI Gate refuses a suites skip while either is selected.
+func TestImageJobRunsForTheSuitesThatNeedIt(t *testing.T) {
+	raw, err := os.ReadFile(ciWorkflowPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", ciWorkflowPath, err)
+	}
+	body := string(raw)
+
+	suites := clusterproofJob(t, body)
+	if !regexp.MustCompile(`(?m)^    needs: \[(?:[\w-]+, )*image[,\]]`).MatchString(suites) {
+		t.Fatalf("toolchain-suites no longer needs the image job; this test pins that dependency (#1611)")
+	}
+	image := regexp.MustCompile(`(?m)^  image:\n(?:(?:    |\n).*\n)*`).FindString(body)
+	if image == "" {
+		t.Fatalf("%s has no image job", ciWorkflowPath)
+	}
+	cond, ok := jobCondition(image)
+	if !ok {
+		t.Fatalf("image job has no if: line")
+	}
+	want := "(needs.preflight.outputs.go_paths != 'false' || needs.preflight.outputs.clusterproof == 'true' || needs.preflight.outputs.nextwire == 'true')"
+	if !strings.Contains(cond, want) {
+		t.Errorf("image `if:` %q skips on a diff with no Go path while toolchain-suites is selected; want the term %s (#1611)", cond, want)
+	}
+}
+
 // TestClusterproofCIKeepsTheHarnessLog pins the failure path: the harness's
 // exit status fails the step (pipefail through tee), the log is written to
 // the runner, and a failed run uploads it on both forges.

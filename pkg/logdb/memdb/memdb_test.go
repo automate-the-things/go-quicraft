@@ -590,10 +590,19 @@ func TestEntryRangeAfterCompaction(t *testing.T) {
 
 // --- RemoveEntriesTo ---
 
-func TestRemoveEntriesToUnknownNodeIsNoOp(t *testing.T) {
+func TestRemoveEntriesToUnknownNodeRecordsTheFloor(t *testing.T) {
 	db := New()
 	if err := db.RemoveEntriesTo(99, 99, 5); err != nil {
-		t.Errorf("RemoveEntriesTo() unknown node: got %v, want nil", err)
+		t.Fatalf("RemoveEntriesTo() unknown node: got %v, want nil", err)
+	}
+	// The floor is kept, as waldb keeps its compaction marker: a read at or
+	// below it is compacted and a write at or below it is refused.
+	if _, _, err := db.IterateEntries(nil, 0, 99, 99, 5, 6, 0); !errors.Is(err, logdb.ErrCompacted) {
+		t.Fatalf("IterateEntries at the floor = %v, want ErrCompacted", err)
+	}
+	err := db.SaveState([]logdb.Update{{ShardID: 99, ReplicaID: 99, Entries: []logdb.Entry{{Index: 5, Term: 1}}}})
+	if !errors.Is(err, logdb.ErrEntriesBelowCompactionFloor) {
+		t.Fatalf("SaveState at the floor = %v, want ErrEntriesBelowCompactionFloor", err)
 	}
 }
 

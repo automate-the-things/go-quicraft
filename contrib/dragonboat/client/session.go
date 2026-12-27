@@ -18,11 +18,12 @@
 // MIGRATION NOTE: this is the type migrating code touches most, and its
 // shape differs from dragonboat's. Dragonboat's client.Session exposes
 // ShardID, ClientID, SeriesID and RespondedTo as struct FIELDS. Here only
-// ShardID is a field; ClientID, SeriesID and RespondedTo are METHODS,
-// because the underlying quicraft session is swapped atomically during
-// registration and cannot be read as plain fields. Code reading those
-// fields fails to compile — loudly, never silently — and must be changed
-// to method calls (s.ClientID() instead of s.ClientID).
+// ShardID is a field; ClientID and SeriesID are METHODS, and RespondedTo is
+// read from the wrapped quicraft session (s.Inner().RespondedTo()), because
+// the underlying quicraft session is swapped atomically during registration
+// and cannot be read as plain fields. Code reading those fields fails to
+// compile — loudly, never silently — and must be changed to the calls
+// (s.ClientID() instead of s.ClientID).
 package client
 
 import (
@@ -71,9 +72,10 @@ func newSessionFromInner(inner *quicraft.Session, shardID uint64) *Session {
 // secure random source is used. The generated client ID is guaranteed to be
 // non-zero.
 //
-// The session is NOT yet registered. The caller must register it through
-// NodeHost.SyncGetSession or by proposing a session registration before
-// using it for normal proposals.
+// The session is NOT yet registered. Before using it for normal proposals,
+// the caller must register it: call PrepareForRegister, then
+// NodeHost.ProposeSession. NodeHost.SyncGetSession does not take a session;
+// it creates, registers and returns its own.
 func NewSession(shardID uint64, rng Source) *Session {
 	clientID := generateClientID(rng)
 	return newSessionFromInner(quicraft.NewSession(shardID, clientID), shardID)

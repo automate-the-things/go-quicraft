@@ -16,8 +16,16 @@ package engine
 
 import (
 	"encoding/binary"
+	"errors"
+	"fmt"
 	"io"
 )
+
+// ErrSnapshotFrameTooLong is the cause of the *SnapshotEncryptError a save
+// fails with when the barrier sealed a frame longer than the frame reader
+// accepts (snapshotEncryptChunkSize+maxSnapshotFrameOverhead). Writing it would
+// record an artifact that can never be read back.
+var ErrSnapshotFrameTooLong = errors.New("engine: sealed snapshot frame exceeds the frame length limit")
 
 // snapshotFrameWriter seals a snapshot into barrier frames AS IT IS WRITTEN.
 //
@@ -38,9 +46,9 @@ import (
 // what lets the reader detect tail truncation. A full chunk is therefore NOT
 // emitted the moment it fills: it is held until more plaintext arrives, which
 // proves it is not the last, or until Close, which proves it is. Close always
-// emits a terminal frame — an empty one if the plaintext was empty or ended on
-// a chunk boundary already emitted — so every sealed artifact has one, and a
-// reader can refuse an artifact truncated to nothing.
+// emits a terminal frame, so every sealed artifact has one and a reader can
+// refuse an artifact truncated to nothing. Because a full chunk is held, the
+// terminal frame is empty only when the plaintext was empty.
 //
 // # Why the save path streams through it
 //
@@ -162,6 +170,18 @@ func (w *snapshotFrameWriter) emit(final bool) error {
 	if err != nil {
 		return w.fail(&SnapshotEncryptError{Op: "encrypt", Err: err})
 	}
+	// A sealed frame may be at most snapshotEncryptChunkSize plus
+	// maxSnapshotFrameOverhead bytes long (65,792: a full 64 KiB plaintext
+	// chunk plus 256), whatever the length of the chunk it seals. The reader
+	// refuses a longer frame before allocating it, so such a frame would make
+	// an artifact that is recorded and can never be read. Refused before a
+	// byte of the frame is written.
+	if len(ct) > snapshotEncryptChunkSize+maxSnapshotFrameOverhead {
+		return w.fail(&SnapshotEncryptError{Op: "encrypt", Err: fmt.Errorf(
+			"%w: %d bytes sealed from %d bytes of plaintext, limit %d",
+			ErrSnapshotFrameTooLong, len(ct), w.n,
+			snapshotEncryptChunkSize+maxSnapshotFrameOverhead)})
+	}
 	w.seq++
 	if w.minEpoch == 0 || epoch < w.minEpoch {
 		w.minEpoch = epoch
@@ -190,7 +210,9 @@ func (w *snapshotFrameWriter) fail(err error) error {
 //
 // The writer releases them itself on a sealing or write failure. This is for
 // the caller's own failures — a read error on the source it was copying from,
-// say — where the pins are still held and the artifact is being abandoned.
+// say — where the pins are still held and the artifact is being abandoned —
+// and for a successful seal, whose pins the caller releases once the
+// artifact's recorded epoch is durable.
 func (w *snapshotFrameWriter) ReleasePins() { w.pins.releaseAll() }
 
 // MinEpoch is the LOWEST epoch any frame was sealed under, which is the value
@@ -201,8 +223,9 @@ func (w *snapshotFrameWriter) ReleasePins() { w.pins.releaseAll() }
 // on its own, but the single recorded epoch has to be the minimum or the
 // DEK-purge floor can drop a key a retained frame still needs.
 //
-// It is 0 until a frame has been sealed — before Close for an artifact that
-// never filled a chunk, and after a failure. A closed writer has sealed at
+// It is 0 until a frame has been sealed, which for an artifact that never
+// filled a chunk is not before Close. A failure does not clear it: after one
+// it keeps the value it had, and records nothing. A closed writer has sealed at
 // least the terminal frame, so its MinEpoch is the recorded epoch.
 func (w *snapshotFrameWriter) MinEpoch() uint64 { return w.minEpoch }
 

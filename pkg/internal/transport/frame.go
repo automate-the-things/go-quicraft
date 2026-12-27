@@ -27,8 +27,8 @@ import (
 // Frame layout: [Magic:2 | Version:1 | Flags:1 | Length:4 | Payload:Length]
 //
 // Magic:   0x51 0x43 ("QC" for QuicRaft)
-// Version: 0x01
-// Flags:   bitfield for compression, batching hints, etc.
+// Version: WireVersion; receivers accept it or PreviousWireVersion
+// Flags:   FlagCompressed, FlagSnapshot; FlagPeerProof alone on a proof frame
 // Length:  uint32 big-endian, max 16MB
 // Payload: serialized proto.MessageBatch or other data
 const (
@@ -42,8 +42,9 @@ const (
 	// format in this repository it was PINNED at 1 until v1.0.0-rc.1: a layout
 	// change was made in place and every peer was rebuilt. From v1.0.0-rc.1 it
 	// bumps with every frame layout change, as the transport version does.
-	// Receivers gate on EXACT equality; see
-	// ValidateFrameHeader and docs/compatibility/architecture.md.
+	// Receivers accept the closed set {WireVersion, PreviousWireVersion}, the
+	// rolling-upgrade window; see ValidateFrameHeaderWindow and
+	// docs/compatibility/architecture.md.
 	WireVersion byte = 0x01
 
 	// PreviousWireVersion is the previous MINOR's frame version, the second
@@ -88,10 +89,15 @@ const (
 const MaxReplicationPayloadBytes = int(MaxFrameSize) - FrameHeaderSize - batchFramingReserve
 
 // config.MaxReplicationPayloadBytes duplicates this value because this package
-// imports pkg/config (so config cannot import back). This assertion fails the
-// build if the two ever drift: config uses it to reject a MaxApplyEntrySize
-// that would make raft build replication batches this transport cannot frame.
-const _ = uint64(MaxReplicationPayloadBytes) - config.MaxReplicationPayloadBytes
+// imports pkg/config (so config cannot import back). These two assertions fail
+// the build if the two ever drift: each subtraction overflows uint64 when its
+// right side is the larger value. config uses the value to reject a
+// MaxApplyEntrySize that would make raft build replication batches this
+// transport cannot frame.
+const (
+	_ = uint64(MaxReplicationPayloadBytes) - config.MaxReplicationPayloadBytes
+	_ = config.MaxReplicationPayloadBytes - uint64(MaxReplicationPayloadBytes)
+)
 
 // Send-side framing admission control.
 //
@@ -182,6 +188,16 @@ const (
 	FlagCompressed FrameFlags = 0x01
 )
 
+// putFrameHeader writes the frame header for a payload of length bytes into the
+// first FrameHeaderSize bytes of dst, which must be at least that long.
+func putFrameHeader(dst []byte, length uint32, flags FrameFlags, ver byte) {
+	dst[0] = MagicByte0
+	dst[1] = MagicByte1
+	dst[2] = ver
+	dst[3] = byte(flags)
+	binary.BigEndian.PutUint32(dst[4:8], length)
+}
+
 // WriteFrame writes a complete frame (header + payload) to w. The payload
 // must not exceed MaxFrameSize. Returns ErrPayloadTooLarge if the payload
 // is oversized.
@@ -195,11 +211,7 @@ func writeFrameAt(w io.Writer, payload []byte, flags FrameFlags, ver byte) error
 		return ErrPayloadTooLarge
 	}
 	var header [FrameHeaderSize]byte
-	header[0] = MagicByte0
-	header[1] = MagicByte1
-	header[2] = ver
-	header[3] = byte(flags)
-	binary.BigEndian.PutUint32(header[4:8], uint32(len(payload)))
+	putFrameHeader(header[:], uint32(len(payload)), flags, ver)
 	if _, err := w.Write(header[:]); err != nil {
 		return err
 	}
@@ -262,6 +274,8 @@ func ValidateFrameHeaderWindow(buf []byte, w WireWindow) error {
 	}
 	// An undefined bit (from a peer, or a later build that adds a flag)
 	// would have the body parsed under the old meaning; refuse it instead.
+	// FlagPeerProof is left out on purpose: only readPeerProofFrame reads a
+	// proof frame, so on a message or snapshot stream it is refused here.
 	if FrameFlags(buf[3])&^(FlagCompressed|FlagSnapshot) != 0 {
 		return ErrUnknownFrameFlags
 	}
@@ -289,11 +303,7 @@ func marshalFrameAt(buf []byte, payload []byte, flags FrameFlags, ver byte) (int
 	if len(buf) < total {
 		return 0, ErrBufferTooSmall
 	}
-	buf[0] = MagicByte0
-	buf[1] = MagicByte1
-	buf[2] = ver
-	buf[3] = byte(flags)
-	binary.BigEndian.PutUint32(buf[4:8], uint32(len(payload)))
+	putFrameHeader(buf, uint32(len(payload)), flags, ver)
 	copy(buf[FrameHeaderSize:], payload)
 	return total, nil
 }

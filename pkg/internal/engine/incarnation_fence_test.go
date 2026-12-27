@@ -726,12 +726,21 @@ func TestSnapshotPool_SaveIsFencedByUnload(t *testing.T) {
 			entered:                 make(chan struct{}),
 			release:                 make(chan struct{}),
 		}
+		// Registered after newPool's cleanup, so it runs first: a failed
+		// check releases the capture before the pool is stopped.
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(ss.release) }) }
+		t.Cleanup(release)
 		dir := t.TempDir()
 		node := NewNode(nil, nil, nil, cfg, ss, dir, nil)
 		if err := p.requestSnapshot(snapshotRequest{shardID: 10, replicaID: 1, node: node, save: true}); err != nil {
 			t.Fatalf("requestSnapshot: %v", err)
 		}
-		<-ss.entered
+		select {
+		case <-ss.entered:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the save's capture never started")
+		}
 
 		fenced := make(chan struct{})
 		go func() {
@@ -742,11 +751,10 @@ func TestSnapshotPool_SaveIsFencedByUnload(t *testing.T) {
 		select {
 		case <-fenced:
 		case <-time.After(5 * time.Second):
-			close(ss.release)
 			t.Fatal("the unload waited for the state machine's capture: a state machine " +
 				"that ignores the stopper, or waits on its own shard, would hang StopShard")
 		}
-		close(ss.release)
+		release()
 		if res := awaitSnapshotResult(t, p, "snapshot"); res.err == nil {
 			t.Fatal("a save whose node stopped during its capture reported success")
 		}

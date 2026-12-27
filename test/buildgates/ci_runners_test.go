@@ -53,7 +53,7 @@ var waiverCategories = []string{"hardware", "oversize"}
 var credentialJob = struct{ file, job string }{"code-review.yml", "review"}
 
 // hostedOnlyWorkflows are the workflows in which no job is waived.
-var hostedOnlyWorkflows = []string{"ci.yml", "release.yml"}
+var hostedOnlyWorkflows = []string{"ci.yml", "release.yml", "release-gates.yml", "release-on-push.yml"}
 
 // The ci-template v1.54 runs-on expressions. preflightRunsOn is the
 // withdrawn v1.66 preflight expression (CI_RUNNER_POOL=balanced placing a
@@ -68,11 +68,17 @@ const (
 	preflightRunsOn = `${{ vars.CI_RUNNER_POOL == 'balanced' && (github.server_url == 'https://github.com' && github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.CI_MAIN_RUNNER_LABEL && vars.CI_MAIN_RUNNER_LABEL_DOCKER && 'ubuntu-latest' || github.server_url == 'https://github.com' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || github.event_name == 'merge_group') && fromJSON(vars.CI_PREFLIGHT_RUNS_ON || '["self-hosted","linux","x64","bigdisk"]') || 'ubuntu-latest') || 'ubuntu-latest' }}`
 	dockerRunsOn    = `${{ github.server_url == 'https://github.com' && fromJSON(needs.preflight.outputs.runner_docker) || 'bigdisk' }}`
 	gateRunsOn      = `${{ github.server_url == 'https://github.com' && fromJSON(needs.preflight.outputs.runner || '"ubuntu-latest"') || 'ci-gate' }}`
+	// The withdrawn v1.89.0 expression: a merge queue runner in a merge_group
+	// run, with no hosted overflow. Kept only as a regression a mutation puts
+	// back (ci-template v1.89.1).
+	queueUnitRunsOn = `${{ github.event_name == 'merge_group' && vars.CI_QUEUE_RUNNER_LABEL == 'merge-queue' && fromJSON('["self-hosted","linux","x64","bigdisk","merge-queue"]') || 'ubuntu-latest' }}`
+	// LOCAL: the preflight runner selection in a merge_group run only.
+	queueSelectionRunsOn = `${{ github.event_name == 'merge_group' && fromJSON(needs.preflight.outputs.runner || '"ubuntu-latest"') || 'ubuntu-latest' }}`
 )
 
 // ciRunnerSelection maps each ci.yml job the template gives a runner
 // selection to its runs-on expression; every other ci.yml job, preflight
-// included since ci-template v1.76, runs on hostedRunner.
+// and queue-sweep included, runs on hostedRunner.
 var ciRunnerSelection = map[string]string{
 	"lint":               dockerRunsOn,
 	"image":              dockerRunsOn,
@@ -94,7 +100,8 @@ var ciRunnerSelection = map[string]string{
 	"template-harness": "${{ github.server_url == 'https://github.com' && 'ubuntu-latest' || 'batch' }}",
 	// ci-template v1.80: gitleaks scans the pull request diff on a hosted
 	// runner on github.com, as template-harness; `batch` only off it.
-	"gitleaks": "${{ github.server_url == 'https://github.com' && 'ubuntu-latest' || 'batch' }}",
+	"gitleaks":   "${{ github.server_url == 'https://github.com' && 'ubuntu-latest' || 'batch' }}",
+	"signatures": queueSelectionRunsOn,
 }
 
 // workflowJob is one job of a workflow and its runs-on node.
@@ -282,6 +289,11 @@ func TestRunnerProblems(t *testing.T) {
 		{"a waived ci.yml job", ci("coverage", "bigdisk  "+selfHostedWaiver+"oversize: measured 40 GB of disk"), "ci.yml job coverage carries a self-hosted waiver"},
 		{"a ci.yml expression", ci("coverage", expr), "ci.yml job coverage runs on an expression"},
 		{"the runner selection on a job the template gives none", ci("signatures", dockerRunsOn), "ci.yml job signatures runs on an expression"},
+		{"signatures on the selection on every event", ci("signatures", gateRunsOn), "ci.yml job signatures runs on an expression"},
+		{"the queue runner on a job the template gives none", ci("openraft-tls", queueUnitRunsOn), "ci.yml job openraft-tls runs on an expression"},
+		{"preflight back on the queue runner", ci("preflight", queueUnitRunsOn), "ci.yml job preflight runs on an expression"},
+		{"gitleaks back on the queue runner", ci("gitleaks", queueUnitRunsOn), "ci.yml job gitleaks runs on an expression"},
+		{"queue-sweep back on the queue runner", ci("queue-sweep", queueUnitRunsOn), "ci.yml job queue-sweep runs on an expression"},
 		{"another job's selection", ci("lint", gateRunsOn), "ci.yml job lint runs on an expression"},
 		{"preflight's expression on another job", ci("ci-gate", preflightRunsOn), "ci.yml job ci-gate runs on an expression"},
 		{"a selection with another overflow label", ci("image", strings.Replace(dockerRunsOn, "'bigdisk'", "'release'", 1)), "ci.yml job image runs on an expression"},

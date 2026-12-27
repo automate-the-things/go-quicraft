@@ -22,7 +22,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sync"
 	"syscall"
 	"testing"
@@ -771,9 +770,37 @@ func TestReencryptSnapshotFile_ConcurrentDestinationIsExclusive(t *testing.T) {
 	bAtRename := make(chan struct{})
 	aHashed := make(chan struct{})
 	bDone := make(chan struct{})
+	// stop ends every hook wait when the test ends: the hook then fails the
+	// call, so no worker is left inside it.
+	stop := make(chan struct{})
+	errStopped := errors.New("test ended while the call was held in the hook")
+	// The hook runs on the workers' goroutines: it records its failures here
+	// and the test goroutine reports them.
+	const hookWait = 10 * time.Second
+	const outerWait = 3 * hookWait
 	var mu sync.Mutex
+	var hookErrs []string
+	fail := func(msg string) {
+		mu.Lock()
+		hookErrs = append(hookErrs, msg)
+		mu.Unlock()
+	}
+	reportHookErrs := func() {
+		mu.Lock()
+		errs := hookErrs
+		hookErrs = nil
+		mu.Unlock()
+		for _, msg := range errs {
+			t.Error(msg)
+		}
+	}
 	dataRenames, metaTemps := 0, 0
 	aReleased := false
+	release := func() {
+		mu.Lock()
+		aReleased = true
+		mu.Unlock()
+	}
 	cfs.setHook(func(op crashOp, path string) error {
 		switch {
 		case op == opRename && path == dstPath:
@@ -784,25 +811,41 @@ func TestReencryptSnapshotFile_ConcurrentDestinationIsExclusive(t *testing.T) {
 			switch n {
 			case 1: // A, before publishing its snapshot.dat.
 				close(aAtRename)
-				// Wait for B to pass the destination check, or to block on
-				// A's claim; either way B has run as far as it can.
+				// Wait for B to pass the destination check or to block on
+				// A's claim; either way B has run as far as it can. B
+				// ending first means it did not wait for A's claim.
+				deadline := time.Now().Add(hookWait)
 				for {
 					select {
+					case <-stop:
+						return errStopped
 					case <-bAtRename:
+					case <-bDone:
+						fail("the second call ended before the first published its snapshot.dat: " +
+							"it did not wait for the first call's claim on the destination")
 					default:
 						if reencryptDestinationWaiters(dstDir) == 0 {
+							if time.Now().After(deadline) {
+								fail("B neither reached the rename, waited on A's claim nor ended")
+								release()
+								return nil
+							}
 							time.Sleep(time.Millisecond)
 							continue
 						}
 					}
-					mu.Lock()
-					aReleased = true
-					mu.Unlock()
+					release()
 					return nil
 				}
 			case 2: // B, after A hashed its snapshot.dat, if B got this far.
 				close(bAtRename)
-				<-aHashed
+				select {
+				case <-aHashed:
+				case <-stop:
+					return errStopped
+				case <-time.After(hookWait):
+					fail("A did not hash its snapshot.dat while B was held at its rename")
+				}
 			}
 		case op == opCreateTemp && path == dstDir:
 			mu.Lock()
@@ -819,7 +862,13 @@ func TestReencryptSnapshotFile_ConcurrentDestinationIsExclusive(t *testing.T) {
 				select {
 				case <-bAtRename:
 					close(aHashed)
-					<-bDone
+					select {
+					case <-bDone:
+					case <-stop:
+						return errStopped
+					case <-time.After(hookWait):
+						fail("B did not finish while A was held before its snapshot.meta")
+					}
 				default:
 				}
 			}
@@ -829,20 +878,55 @@ func TestReencryptSnapshotFile_ConcurrentDestinationIsExclusive(t *testing.T) {
 
 	var errA, errB error
 	doneA := make(chan struct{})
+	bStarted := false
+	// Registered after the barriers' cleanups, so it runs before them: it
+	// ends the hook's waits, waits for each started call and reports what
+	// the hook recorded.
+	t.Cleanup(func() {
+		close(stop)
+		workers := map[string]chan struct{}{"first": doneA}
+		if bStarted {
+			workers["second"] = bDone
+		}
+		for name, done := range workers {
+			select {
+			case <-done:
+			case <-time.After(outerWait):
+				t.Errorf("cleanup: the %s call did not return within %v after the hook was stopped", name, outerWait)
+			}
+		}
+		reportHookErrs()
+	})
 	go func() {
 		defer close(doneA)
 		_, errA = reencryptSnapshotFile(cfs, srcPath, dstPath,
 			testSnapShardID, testSnapReplicaID, testSnapIndex, srcBarrier, dstBarrier)
 	}()
-	<-aAtRename
+	select {
+	case <-aAtRename:
+	case <-doneA:
+		t.Fatalf("first call ended without signalling its rename of snapshot.dat: %v", errA)
+	case <-time.After(outerWait):
+		t.Fatal("first call did not reach the rename of snapshot.dat")
+	}
+	bStarted = true
 	go func() {
 		defer close(bDone)
 		_, errB = reencryptSnapshotFile(cfs, srcPath, dstPath,
 			testSnapShardID, testSnapReplicaID, testSnapIndex, srcBarrier, dstBarrier)
 	}()
-	<-doneA
-	<-bDone
+	for name, done := range map[string]chan struct{}{"first": doneA, "second": bDone} {
+		select {
+		case <-done:
+		case <-time.After(outerWait):
+			t.Fatalf("%s call did not return within %v", name, outerWait)
+		}
+	}
 	cfs.setHook(nil)
+	reportHookErrs()
+	if t.Failed() {
+		t.FailNow()
+	}
 
 	if errA != nil {
 		t.Fatalf("first call: %v", errA)
@@ -951,6 +1035,7 @@ func TestReencryptDestinationClaim_DanglingAliasSharesTheClaim(t *testing.T) {
 	release := reencryptDestinationClaims.acquire(realDir)
 	acquired := make(chan func(), 1)
 	go func() { acquired <- reencryptDestinationClaims.acquire(aliasDir) }()
+	deadline := time.Now().Add(10 * time.Second)
 	for reencryptDestinationWaiters(realDir) == 0 {
 		select {
 		case r := <-acquired:
@@ -958,11 +1043,20 @@ func TestReencryptDestinationClaim_DanglingAliasSharesTheClaim(t *testing.T) {
 			release()
 			t.Fatal("the dangling alias acquired a separate claim while the target's was held")
 		default:
-			runtime.Gosched()
 		}
+		if time.Now().After(deadline) {
+			release()
+			t.Fatal("the call on the dangling alias neither waited nor acquired")
+		}
+		time.Sleep(time.Millisecond)
 	}
 	release()
-	(<-acquired)()
+	select {
+	case r := <-acquired:
+		r()
+	case <-time.After(10 * time.Second):
+		t.Fatal("the call on the dangling alias did not acquire after the target's claim was released")
+	}
 }
 
 // EncryptWithEpochPinnedContext is the path every snapshot frame now takes:

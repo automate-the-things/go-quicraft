@@ -332,7 +332,7 @@ func TestSnapshotPool_PerBarrier_PurgeIsolation(t *testing.T) {
 	writeShardSnapshot(t, baseDir, 2, 1, 100, 7)
 
 	// Purge for shard 1 -> dispatches to BarrierA only at floor 2.
-	p.purgeOldEpochs("", 1, 1)
+	p.purgeOldEpochs("", 1)
 	if bA.PurgeCallCount() != 1 || bA.PurgedBefore() != 2 {
 		t.Fatalf("BarrierA purge = (calls=%d, before=%d), want (1, 2)", bA.PurgeCallCount(), bA.PurgedBefore())
 	}
@@ -342,7 +342,7 @@ func TestSnapshotPool_PerBarrier_PurgeIsolation(t *testing.T) {
 
 	// Purge for shard 2 -> dispatches to BarrierB only at floor 7; BarrierA
 	// must be left exactly as it was.
-	p.purgeOldEpochs("", 2, 1)
+	p.purgeOldEpochs("", 2)
 	if bB.PurgeCallCount() != 1 || bB.PurgedBefore() != 7 {
 		t.Fatalf("BarrierB purge = (calls=%d, before=%d), want (1, 7)", bB.PurgeCallCount(), bB.PurgedBefore())
 	}
@@ -371,7 +371,7 @@ func TestSnapshotPool_PerBarrier_FailSafeWithoutPerBarrierLogDB(t *testing.T) {
 	if floor, ok := p.perBarrierSafePurgeFloor(bA); ok {
 		t.Fatalf("perBarrierSafePurgeFloor with non-per-barrier LogDB = (%d, true), want (_, false)", floor)
 	}
-	p.purgeOldEpochs("", 1, 1)
+	p.purgeOldEpochs("", 1)
 	if bA.PurgeCallCount() != 0 {
 		t.Fatalf("expected fail-safe (no purge), got %d purge calls", bA.PurgeCallCount())
 	}
@@ -395,7 +395,7 @@ func TestSnapshotPool_PerBarrier_WALQueryErrorFailSafe(t *testing.T) {
 	if _, ok := p.perBarrierSafePurgeFloor(bA); ok {
 		t.Fatal("perBarrierSafePurgeFloor on WAL query error = (_, true), want (_, false)")
 	}
-	p.purgeOldEpochs("", 1, 1)
+	p.purgeOldEpochs("", 1)
 	if bA.PurgeCallCount() != 0 {
 		t.Fatalf("expected fail-safe (no purge) on WAL error, got %d purge calls", bA.PurgeCallCount())
 	}
@@ -426,7 +426,7 @@ func TestSnapshotPool_PerBarrier_UnknownBarrierFailSafe(t *testing.T) {
 	if floor, ok := p.perBarrierSafePurgeFloor(bUnknown); ok {
 		t.Fatalf("perBarrierSafePurgeFloor(unknown barrier) = (%d, true), want fail-safe (_, false)", floor)
 	}
-	p.purgeOldEpochs("", 1, 1)
+	p.purgeOldEpochs("", 1)
 	if bUnknown.PurgeCallCount() != 0 {
 		t.Fatalf("expected fail-safe (no purge) for unknown barrier, got %d purge calls", bUnknown.PurgeCallCount())
 	}
@@ -462,7 +462,7 @@ func TestSnapshotPool_PerBarrier_CorruptSnapshotMetaFailSafe(t *testing.T) {
 	if floor, ok := p.perBarrierSafePurgeFloor(bA); ok {
 		t.Fatalf("perBarrierSafePurgeFloor with corrupt meta = (%d, true), want fail-safe (_, false)", floor)
 	}
-	p.purgeOldEpochs("", 1, 1)
+	p.purgeOldEpochs("", 1)
 	if bA.PurgeCallCount() != 0 {
 		t.Fatalf("expected fail-safe (no purge) on corrupt meta, got %d purge calls", bA.PurgeCallCount())
 	}
@@ -513,7 +513,7 @@ func TestSnapshotPool_PerBarrier_SharedBarrierAllShardsCounted(t *testing.T) {
 	if floor, ok := p.perBarrierSafePurgeFloor(bShared); ok {
 		t.Fatalf("floor with shard 3 absent = (%d, true), want fail-safe (_, false)", floor)
 	}
-	p.purgeOldEpochs("", 1, 1)
+	p.purgeOldEpochs("", 1)
 	if bShared.PurgeCallCount() != 0 {
 		t.Fatalf("expected fail-safe (no purge) with a mapped shard absent, got %d purge calls", bShared.PurgeCallCount())
 	}
@@ -535,7 +535,7 @@ func TestSnapshotPool_PerBarrier_NilNodesFailSafe(t *testing.T) {
 	if _, ok := p.perBarrierSafePurgeFloor(bA); ok {
 		t.Fatal("perBarrierSafePurgeFloor with nil node enumerator = (_, true), want (_, false)")
 	}
-	p.purgeOldEpochs("", 1, 1)
+	p.purgeOldEpochs("", 1)
 	if bA.PurgeCallCount() != 0 {
 		t.Fatalf("expected fail-safe (no purge) with nil nodes, got %d purge calls", bA.PurgeCallCount())
 	}
@@ -762,7 +762,7 @@ func TestSnapshotPool_PerBarrier_NonComparableBarrierDeclinesPurge(t *testing.T)
 			if floor, ok := p.perBarrierSafePurgeFloor(tc.target); ok {
 				t.Fatalf("floor = (%d, true), want fail-safe (_, false)", floor)
 			}
-			p.purgeOldEpochs(baseDir, 1, 1)
+			p.purgeOldEpochs(baseDir, 1)
 			if got := keyring.PurgeCallCount(); got != 0 {
 				t.Fatalf("purge calls = %d, want 0", got)
 			}

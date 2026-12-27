@@ -19,8 +19,50 @@ package waldb
 import (
 	"errors"
 	"path/filepath"
+	"syscall"
 	"testing"
 )
+
+// TestStatfsUsedBytes_CountsInFragmentSize verifies the block counts are
+// multiplied by f_frsize, the unit statfs(2) gives them in, and not by
+// f_bsize when the two differ; f_bsize is used only when f_frsize is 0.
+func TestStatfsUsedBytes_CountsInFragmentSize(t *testing.T) {
+	// The sizes are set by untyped constants: the field types of
+	// syscall.Statfs_t differ between architectures.
+	cases := []struct {
+		name  string
+		sizes func(st *syscall.Statfs_t)
+		want  uint64
+	}{
+		{name: "frsize differs from bsize", sizes: func(st *syscall.Statfs_t) { st.Bsize, st.Frsize = 65536, 4096 }, want: (1000 - 400) * 4096},
+		{name: "frsize zero falls back to bsize", sizes: func(st *syscall.Statfs_t) { st.Bsize, st.Frsize = 8192, 0 }, want: (1000 - 400) * 8192},
+		{name: "equal sizes", sizes: func(st *syscall.Statfs_t) { st.Bsize, st.Frsize = 4096, 4096 }, want: (1000 - 400) * 4096},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var st syscall.Statfs_t
+			st.Blocks = 1000
+			st.Bavail = 400
+			st.Bfree = 500
+			c.sizes(&st)
+			if got := statfsUsedBytes(&st); got != c.want {
+				t.Fatalf("statfsUsedBytes = %d, want %d", got, c.want)
+			}
+		})
+	}
+}
+
+// TestStatfsUsedBytes_AvailableAboveTotal verifies a report whose available
+// count exceeds the total reads as no usage, not as a wrapped difference.
+func TestStatfsUsedBytes_AvailableAboveTotal(t *testing.T) {
+	var st syscall.Statfs_t
+	st.Blocks = 10
+	st.Bavail = 20
+	st.Frsize = 4096
+	if got := statfsUsedBytes(&st); got != 0 {
+		t.Fatalf("statfsUsedBytes = %d, want 0", got)
+	}
+}
 
 // TestPlatformDiskUsage_MissingDirectory verifies a statfs failure is
 // reported as a DiskUsageError naming the directory.

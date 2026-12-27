@@ -451,9 +451,10 @@ func TestCachedDiskStateMachine_RecoverFromSnapshotError(t *testing.T) {
 		t.Fatal("expected RecoverFromSnapshot error for truncated data")
 	}
 
-	// Cache should NOT be cleared on error (recovery failed, old state preserved).
-	if cached.cache.Len() != 1 {
-		t.Errorf("cache should be preserved when RecoverFromSnapshot fails, got len=%d", cached.cache.Len())
+	// The cache is empty after a failed recovery too: the inner machine may
+	// have replaced part of its state, and a miss reads what it holds now.
+	if cached.cache.Len() != 0 {
+		t.Errorf("cache should be empty when RecoverFromSnapshot fails, got len=%d", cached.cache.Len())
 	}
 }
 

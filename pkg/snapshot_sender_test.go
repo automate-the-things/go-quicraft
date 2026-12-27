@@ -697,7 +697,7 @@ func TestSendSnapshot_WitnessInAnEncryptedClusterIsMetadataOnly(t *testing.T) {
 // restart, so the barrier refuses it.
 func createTestBarrier(t *testing.T) *seal.Barrier {
 	t.Helper()
-	_ = seal.AllowWeakKDFParams()
+	t.Cleanup(seal.AllowWeakKDFParams())
 	cfg := seal.DefaultBarrierConfig(1)
 	cfg.StatePersister = func(*seal.SealedRootKey) error { return nil }
 	b := seal.MustNewBarrier(cfg)
@@ -709,6 +709,39 @@ func createTestBarrier(t *testing.T) *seal.Barrier {
 		t.Fatalf("barrier.Initialize: %v", err)
 	}
 	return b
+}
+
+// TestWeakKDFBypassEndsWithTheFixture runs each barrier fixture that turns on
+// the test-only weak key-derivation bypass (createTestBarrier, newLiveRotationBarrier and newRekeyRunbookBarrier) in a subtest, and
+// then wants the bypass off again: a fixture that stopped restoring it would
+// let every later test in the binary derive keys below the production floor
+// without noticing. It changes the key-derivation setting, so it does not run
+// in parallel.
+func TestWeakKDFBypassEndsWithTheFixture(t *testing.T) {
+	requireWeakKDFRefused := func(t *testing.T, why string) {
+		t.Helper()
+		_, err := seal.DeriveKey([]byte("passphrase"), make([]byte, 16), seal.KDFPbkdf2SHA256,
+			seal.KDFParams{KeyLen: 32, Iterations: 1})
+		if !errors.Is(err, seal.ErrKDFWeakParams) {
+			t.Fatalf("seal.DeriveKey with 1 PBKDF2 iteration = %v, want seal.ErrKDFWeakParams: %s", err, why)
+		}
+	}
+	requireWeakKDFRefused(t, "an earlier test left the weak key-derivation setting on")
+	for _, fx := range []struct {
+		name string
+		run  func(t *testing.T)
+	}{
+		{"createTestBarrier", func(t *testing.T) { createTestBarrier(t) }},
+		{"newLiveRotationBarrier", func(t *testing.T) {
+			newLiveRotationBarrier(t.Context(), t, &liveSealedStore{}, nil)
+		}},
+		{"newRekeyRunbookBarrier", func(t *testing.T) {
+			newRekeyRunbookBarrier(t.Context(), t, "weak-kdf-bypass")
+		}},
+	} {
+		t.Run(fx.name, fx.run)
+		requireWeakKDFRefused(t, "the "+fx.name+" fixture did not restore the weak key-derivation setting when its test ended")
+	}
 }
 
 // writeEncryptedSnapshotFile encrypts plaintext in the snapshot pool's frame

@@ -836,6 +836,7 @@ func benchEtcdRaftConcurrentPropose(b *testing.B, tn *etcdRaftTestNode, payloadS
 				start := time.Now()
 				if err := proposeAndWait(tn.node, tn.proposals, id, cmd); err != nil {
 					errCount.Add(1)
+					rec.RecordError()
 					continue
 				}
 				rec.Record(time.Since(start))
@@ -845,9 +846,8 @@ func benchEtcdRaftConcurrentPropose(b *testing.B, tn *etcdRaftTestNode, payloadS
 	wg.Wait()
 	b.StopTimer()
 
-	if count := errCount.Load(); count > 0 {
-		b.Logf("warning: %d/%d proposals failed during concurrent benchmark", count, b.N)
-	}
+	errored := int(errCount.Load())
+	benchutil.RequireFloor(b, "proposals", b.N-errored, errored)
 }
 
 // benchEtcdRaftElection measures the time from node creation to leader
@@ -1125,6 +1125,7 @@ func benchEtcdRaftConcurrentProposeCluster(b *testing.B, cluster *EtcdCluster, p
 				}
 				if err != nil {
 					errCount.Add(1)
+					rec.RecordError()
 					continue
 				}
 				rec.Record(time.Since(start))
@@ -1134,9 +1135,8 @@ func benchEtcdRaftConcurrentProposeCluster(b *testing.B, cluster *EtcdCluster, p
 	wg.Wait()
 	b.StopTimer()
 
-	if count := errCount.Load(); count > 0 {
-		b.Logf("warning: %d/%d proposals failed during cluster concurrent benchmark", count, b.N)
-	}
+	errored := int(errCount.Load())
+	benchutil.RequireFloor(b, "proposals", b.N-errored, errored)
 }
 
 // benchEtcdRaftCommitLatencyCluster measures per-proposal commit latency

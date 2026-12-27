@@ -4,6 +4,7 @@
 package buildgates
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -428,7 +429,7 @@ func TestDecodesPrevious(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Decode([]byte("new")); err != nil {
+	if _, err := Decode(b); err != nil {
 		t.Fatal(err)
 	}
 	checkOld(t, b)
@@ -575,6 +576,28 @@ func (H) Open(t *testing.T, b []byte) {
 func Start(t *testing.T, b []byte) {
 	t.Run("old", func(t *testing.T) { t.Skip("later") })
 }
+
+// W holds a t and declares a Cleanup of its own, which starts a subtest.
+type W struct{ T *testing.T }
+
+func (w W) Cleanup() {
+	w.T.Run("old", func(t *testing.T) { t.Skip("later") })
+}
+
+// R embeds a *testing.T, so it is a testing.TB, and declares a Cleanup of
+// its own, which starts a subtest.
+type R struct{ *testing.T }
+
+func (r R) Cleanup(f func()) {
+	r.T.Run("old", func(t *testing.T) { t.Skip("later") })
+}
+
+// Reach starts a subtest on the t err holds, when it holds one.
+func Reach(err error, b []byte) {
+	if h, ok := err.(interface{ TB() *testing.T }); ok {
+		h.TB().Run("old", func(t *testing.T) { t.Skip("later") })
+	}
+}
 `
 	// sameNameMethodReadsKept names the kept file and calls Decode, then
 	// hands its t to extharness.H's Open, which starts a subtest that skips.
@@ -596,7 +619,7 @@ func TestDecodesPrevious(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Decode([]byte("new")); err != nil {
+	if _, err := Decode(b); err != nil {
 		t.Fatal(err)
 	}
 	h := extharness.H{}
@@ -622,10 +645,302 @@ func TestDecodesPrevious(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Decode([]byte("new")); err != nil {
+	if _, err := Decode(b); err != nil {
 		t.Fatal(err)
 	}
 	checkOld(t, b)
+}
+`
+	// aliasHandsTOffReadsKept decodes the kept bytes in a test that hands a
+	// local alias of its t to another package's function, which starts a
+	// subtest that skips: the test is not a leaf.
+	aliasHandsTOffReadsKept = `package proto
+
+import (
+	"os"
+	"testing"
+
+	"example.invalid/diskgate/pkg/proto/extharness"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	b, err := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Decode(b); err != nil {
+		t.Fatal(err)
+	}
+	tt := t
+	extharness.Start(tt, b)
+}
+`
+	// localHarnessReadsKept decodes the kept bytes in a test that builds a
+	// harness the package declares holding its t and calls the harness's
+	// own method, which hands the stored t to a helper of another package
+	// that starts a subtest that skips.
+	localHarnessReadsKept = `package proto
+
+import (
+	"os"
+	"testing"
+
+	"example.invalid/diskgate/pkg/proto/extharness"
+)
+
+type harness struct{ t *testing.T }
+
+func newHarness(t *testing.T) *harness { return &harness{t: t} }
+
+func (h *harness) open(b []byte) { extharness.Start(h.t, b) }
+
+func TestDecodesPrevious(t *testing.T) {
+	b, err := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Decode(b); err != nil {
+		t.Fatal(err)
+	}
+	h := newHarness(t)
+	h.open(b)
+}
+`
+	// sharedStorageReadsKept decodes the kept bytes in a test that stores
+	// its t through one slice and hands an element of another slice sharing
+	// that storage to a helper of another package that starts a subtest
+	// that skips.
+	sharedStorageReadsKept = `package proto
+
+import (
+	"os"
+	"testing"
+
+	"example.invalid/diskgate/pkg/proto/extharness"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	b, err := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Decode(b); err != nil {
+		t.Fatal(err)
+	}
+	ts := make([]*testing.T, 1)
+	us := ts
+	us[0] = t
+	extharness.Start(ts[0], b)
+}
+`
+	// harnessCleanupReadsKept decodes the kept bytes in a test that builds a
+	// harness of another package holding its t and calls the harness's own
+	// Cleanup, which starts a subtest that skips: a method named like one of
+	// testing.TB proves nothing on a receiver that is not a *testing.T.
+	harnessCleanupReadsKept = `package proto
+
+import (
+	"os"
+	"testing"
+
+	"example.invalid/diskgate/pkg/proto/extharness"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	b, err := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Decode(b); err != nil {
+		t.Fatal(err)
+	}
+	h := extharness.W{T: t}
+	h.Cleanup()
+}
+`
+	// errorHoldsTReadsKept decodes the kept bytes in a test that has a local
+	// helper wrap its t in an error and hands the error to another package,
+	// which starts a subtest that skips on the t it holds: an error result
+	// can hold a *testing.T.
+	errorHoldsTReadsKept = `package proto
+
+import (
+	"os"
+	"testing"
+
+	"example.invalid/diskgate/pkg/proto/extharness"
+)
+
+type tErr struct{ t *testing.T }
+
+func (e tErr) Error() string   { return "wrapped" }
+func (e tErr) TB() *testing.T { return e.t }
+
+func wrap(t *testing.T) error { return tErr{t} }
+
+func TestDecodesPrevious(t *testing.T) {
+	b, err := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Decode(b); err != nil {
+		t.Fatal(err)
+	}
+	werr := wrap(t)
+	extharness.Reach(werr, b)
+}
+`
+	// methodValueReadsKept decodes the kept bytes in a test that stores the
+	// Cleanup method of a harness holding its t in a local and calls it: the
+	// method starts a subtest that skips, so the test is not a leaf.
+	methodValueReadsKept = `package proto
+
+import (
+	"os"
+	"testing"
+
+	"example.invalid/diskgate/pkg/proto/extharness"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	b, err := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Decode(b); err != nil {
+		t.Fatal(err)
+	}
+	h := extharness.W{T: t}
+	cleanup := h.Cleanup
+	cleanup()
+}
+`
+	// tbWrapperReadsKept decodes the kept bytes in a test that hands a
+	// local helper's testing.TB parameter a wrapper of its t whose own
+	// Cleanup starts a subtest that skips: a testing.TB is an interface, so
+	// its method names prove nothing of the value behind it.
+	tbWrapperReadsKept = `package proto
+
+import (
+	"os"
+	"testing"
+
+	"example.invalid/diskgate/pkg/proto/extharness"
+)
+
+func tidy(tb testing.TB) { tb.Cleanup(func() {}) }
+
+func TestDecodesPrevious(t *testing.T) {
+	b, err := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Decode(b); err != nil {
+		t.Fatal(err)
+	}
+	tidy(extharness.R{T: t})
+}
+`
+	// buildVariantReadsKept decodes the kept bytes in a test that calls the
+	// Cleanup of a harness a local helper builds around its t; the
+	// helperVariant file declares the same helper for another build, with
+	// an int result. A result is plain only when every declaration of the
+	// function has plain results.
+	buildVariantReadsKept = `package proto
+
+import (
+	"os"
+	"testing"
+
+	"example.invalid/diskgate/pkg/proto/extharness"
+)
+
+func holder(t *testing.T) extharness.W { return extharness.W{T: t} }
+
+func TestDecodesPrevious(t *testing.T) {
+	b, err := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Decode(b); err != nil {
+		t.Fatal(err)
+	}
+	h := holder(t)
+	h.Cleanup()
+}
+`
+	// helperVariant declares buildVariantReadsKept's holder for a build
+	// that never runs, with a result that holds no *testing.T.
+	helperVariant = `//go:build never
+
+package proto
+
+import "testing"
+
+func holder(t *testing.T) int { return 0 }
+`
+	// cleanupReadsKept decodes the kept bytes in a leaf test that registers
+	// an inline t.Cleanup callback capturing t to report a cleanup error:
+	// the callback starts no subtest, so the test is a leaf.
+	cleanupReadsKept = `package proto
+
+import (
+	"os"
+	"testing"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	dir := t.TempDir()
+	t.Cleanup(func() {
+		if err := os.RemoveAll(dir); err != nil {
+			t.Error(err)
+		}
+	})
+	b, err := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := Decode(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "old bytes\x00\x01" {
+		t.Fatalf("decoded %q", got)
+	}
+}
+`
+	// internalShadowsExternal is a test of the internal package with the
+	// name of the external package's decoding test and a passing subtest
+	// "old": both are compiled into one test binary, the internal one runs
+	// first, so it is reported as TestDecodesPrevious/old and the decoding
+	// one as TestDecodesPrevious#01/old.
+	internalShadowsExternal = `package proto
+
+import "testing"
+
+func TestDecodesPrevious(t *testing.T) {
+	t.Run("old", func(t *testing.T) {})
+}
+`
+	// externalSkipsKept decodes the kept bytes in the external test package
+	// in a subtest that skips.
+	externalSkipsKept = `package proto_test
+
+import (
+	"os"
+	"testing"
+
+	"example.invalid/diskgate/pkg/proto"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	t.Run("old", func(t *testing.T) {
+		t.Skip("later")
+		b, _ := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+		if _, err := proto.Decode(b); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 `
 	// localMethodReadsKept decodes the kept bytes in a test that hands its t
@@ -764,11 +1079,18 @@ func (r *diskGateRepo) write(rel, content string) {
 	writeFile(r.t, p, content, 0o644)
 }
 
+// diskGateEnv is the environment of every git command of a diskGateRepo and
+// of the gate run in it: no global or system configuration, and no
+// background gc or maintenance (gitFixtureEnv).
+func diskGateEnv() []string {
+	return gitIsolatedEnv()
+}
+
 func (r *diskGateRepo) git(args ...string) string {
 	r.t.Helper()
 	cmd := exec.CommandContext(r.t.Context(), "git", args...)
 	cmd.Dir = r.dir
-	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+	cmd.Env = diskGateEnv()
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		r.t.Fatalf("git %v: %v\n%s", args, err, out)
@@ -794,7 +1116,7 @@ func (r *diskGateRepo) gateAt(tag, version string) (string, error) {
 	r.t.Helper()
 	cmd := exec.CommandContext(r.t.Context(), "bash", diskGateScript, tag, version)
 	cmd.Dir = r.dir
-	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+	cmd.Env = diskGateEnv()
 	out, err := cmd.CombinedOutput()
 	return string(out), err
 }
@@ -806,7 +1128,7 @@ func (r *diskGateRepo) value(id string) string {
 	r.t.Helper()
 	cmd := exec.CommandContext(r.t.Context(), "bash", diskGateScript, "--values")
 	cmd.Dir = r.dir
-	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+	cmd.Env = diskGateEnv()
 	out, _ := cmd.Output()
 	for line := range strings.SplitSeq(string(out), "\n") {
 		if f := strings.SplitN(line, " ", 4); len(f) == 4 && f[2] == id {
@@ -982,7 +1304,7 @@ func TestDiskFormatGate_VersionedFromRC2(t *testing.T) {
 			r.commit("change the entry layout")
 			cmd := exec.CommandContext(t.Context(), "bash", diskGateScript, diskGateBaseline)
 			cmd.Dir = r.dir
-			cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+			cmd.Env = diskGateEnv()
 			out, err := cmd.CombinedOutput()
 			if tc.wantPass && err != nil {
 				t.Fatalf("%s: gate failed with VERSION 1.0.0: %v\n%s", tc.name, err, out)
@@ -1011,13 +1333,219 @@ func TestDiskFormatGate_VersionedFromRC2(t *testing.T) {
 			r.commit("change the entry layout in place")
 			cmd := exec.CommandContext(t.Context(), "bash", diskGateScript, tag, "1.0.0-rc.2")
 			cmd.Dir = r.dir
-			cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+			cmd.Env = diskGateEnv()
 			out, err := cmd.CombinedOutput()
 			if err != nil {
 				t.Fatalf("gate refused an in-place change since %s: %v\n%s", tag, err, out)
 			}
 			if !strings.Contains(string(out), "changed in place") {
 				t.Errorf("gate does not report the in-place change:\n%s", out)
+			}
+		})
+	}
+}
+
+// TestDiskFormatGate_NamesLayoutsWithoutBaselineFixture checks that a tracked
+// layout whose fixture the tag lacks is never passed over in silence: when the
+// tag already declares a discriminator of the layout, the tag wrote it and the
+// gate compares the discriminator's value; otherwise it names the layout as
+// new since the tag.
+func TestDiskFormatGate_NamesLayoutsWithoutBaselineFixture(t *testing.T) {
+	const (
+		recordState = "pkg/logdb/waldb/testdata/golden/record-state.bin"
+		hostID      = "pkg/testdata/golden/host-identity.bin"
+		movedState  = "package waldb\n\nconst (\n\tpayloadTypeState byte = 0x0e\n\tpayloadTypeEntries byte = 0x0b\n)\n"
+	)
+	t.Run("layout the tag wrote is compared by its discriminator", func(t *testing.T) {
+		r := newDiskGateRepo(t)
+		r.commit("no layout change")
+		out, err := r.gate("1.0.0-rc.3")
+		if err != nil {
+			t.Fatalf("gate failed on an unchanged tree: %v\n%s", err, out)
+		}
+		if !strings.Contains(out, recordState+" has no fixture at "+diskGateBaseline) || !strings.Contains(out, "payloadTypeState n:13 unchanged") {
+			t.Errorf("gate does not name %s and the discriminator it compared:\n%s", recordState, out)
+		}
+	})
+	t.Run("layout new since the tag is named", func(t *testing.T) {
+		r := newDiskGateRepo(t)
+		r.commit("no layout change")
+		out, err := r.gate("1.0.0-rc.3")
+		if err != nil {
+			t.Fatalf("gate failed on an unchanged tree: %v\n%s", err, out)
+		}
+		if !strings.Contains(out, hostID+" has no fixture at "+diskGateBaseline+"; its layout is new since "+diskGateBaseline) {
+			t.Errorf("gate does not name %s as new since %s:\n%s", hostID, diskGateBaseline, out)
+		}
+	})
+	t.Run("moved discriminator of a layout the tag wrote without a fixture fails", func(t *testing.T) {
+		r := newDiskGateRepo(t)
+		r.write(diskGateDiscriminator, movedState)
+		r.commit("move the state payload type")
+		out, err := r.gate("1.0.0-rc.3")
+		if err == nil {
+			t.Fatalf("gate passed a moved discriminator of a layout %s wrote and no fixture pins:\n%s", diskGateBaseline, out)
+		}
+		if !strings.Contains(out, recordState) || !strings.Contains(out, "payloadTypeState n:13 -> n:14") {
+			t.Errorf("failure does not name %s and its moved discriminator:\n%s", recordState, out)
+		}
+	})
+	t.Run("moved discriminator since a tag before rc.2 is reported and passes", func(t *testing.T) {
+		r := newDiskGateRepo(t)
+		r.git("-c", "tag.gpgsign=false", "tag", "v1.0.0-rc.1", diskGateBaseline)
+		r.write(diskGateDiscriminator, movedState)
+		r.commit("move the state payload type")
+		out, err := r.gateAt("v1.0.0-rc.1", "1.0.0-rc.2")
+		if err != nil {
+			t.Fatalf("gate refused a moved discriminator since v1.0.0-rc.1: %v\n%s", err, out)
+		}
+		if !strings.Contains(out, recordState) || !strings.Contains(out, "payloadTypeState n:13 -> n:14") {
+			t.Errorf("gate does not report %s and its moved discriminator:\n%s", recordState, out)
+		}
+		if !strings.Contains(out, hostID+" has no fixture at v1.0.0-rc.1; its layout is new since v1.0.0-rc.1") {
+			t.Errorf("gate does not name %s as new since v1.0.0-rc.1:\n%s", hostID, out)
+		}
+	})
+}
+
+// The kept bytes must reach the production reader: the cases below name the
+// kept file and call a reader, but only some feed what they read to it.
+const (
+	// unrelatedDecodeReadsKept reads the kept file and decodes other bytes.
+	unrelatedDecodeReadsKept = `package proto
+
+import (
+	"os"
+	"testing"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	b, err := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+	if err != nil || len(b) == 0 {
+		t.Fatal(err)
+	}
+	got, err := Decode([]byte("old bytes\x00\x01"))
+	if err != nil || got != "old bytes\x00\x01" {
+		t.Fatalf("decoded %q, %v", got, err)
+	}
+}
+`
+	// otherPackageDecodeReadsKept feeds the kept bytes to a function of
+	// another package that shares the production reader's name.
+	otherPackageDecodeReadsKept = `package proto
+
+import (
+	"os"
+	"testing"
+
+	"example.invalid/diskgate/pkg/proto/extcodec"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	b, err := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := extcodec.Decode(b)
+	if err != nil || got != "old bytes\x00\x01" {
+		t.Fatalf("decoded %q, %v", got, err)
+	}
+}
+`
+	extCodec = `package extcodec
+
+func Decode(b []byte) (string, error) { return string(b), nil }
+`
+	// localFlowReadsKept reaches the reader through local variables: the
+	// path, the bytes read from it and a slice of them.
+	localFlowReadsKept = `package proto
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	const name = "entry.` + diskGateBaseline + `.bin"
+	p := filepath.Join("testdata", "golden", name)
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var data []byte
+	data = b[:]
+	got, err := Decode(data)
+	if err != nil || got != "old bytes\x00\x01" {
+		t.Fatalf("decoded %q, %v", got, err)
+	}
+}
+`
+	// methodCodec adds a production reader method.
+	methodCodec = diskGateCodec + `
+type Reader struct{}
+
+func (Reader) Read(b []byte) (string, error) { return Decode(b) }
+`
+	// methodReadsKept feeds the kept bytes to the production method.
+	methodReadsKept = `package proto
+
+import (
+	"os"
+	"testing"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	b, err := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := Reader{}
+	got, err := r.Read(b)
+	if err != nil || got != "old bytes\x00\x01" {
+		t.Fatalf("decoded %q, %v", got, err)
+	}
+}
+`
+)
+
+// TestDiskFormatGate_KeptBytesReachTheReader checks that a compatibility
+// test counts only when the bytes it reads from the kept file, directly or
+// through local variables, are an argument of the package's own reader: a
+// test that reads the kept file and decodes other bytes, or feeds them to
+// another package's function of the reader's name, is refused.
+func TestDiskFormatGate_KeptBytesReachTheReader(t *testing.T) {
+	const version = "1.0.0-rc.3"
+	for _, tc := range []struct {
+		name     string
+		files    map[string]string
+		test     string
+		wantPass bool
+	}{
+		{"kept bytes read, other bytes decoded, is refused", nil, unrelatedDecodeReadsKept, false},
+		{"kept bytes fed to another package's function of the reader's name is refused",
+			map[string]string{"pkg/proto/extcodec/extcodec.go": extCodec}, otherPackageDecodeReadsKept, false},
+		{"kept bytes reaching the reader through local variables pass", nil, localFlowReadsKept, true},
+		{"kept bytes fed to a production method of a local value pass",
+			map[string]string{"pkg/proto/codec.go": methodCodec}, methodReadsKept, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newDiskGateRepo(t)
+			for rel, content := range tc.files {
+				r.write(rel, content)
+			}
+			r.change(true, tc.test)
+			out, err := r.gate(version)
+			if tc.wantPass && err != nil {
+				t.Fatalf("gate failed, want pass: %v\n%s", err, out)
+			}
+			if !tc.wantPass {
+				if err == nil {
+					t.Fatalf("gate passed, want refusal:\n%s", out)
+				}
+				if want := "no test in pkg/proto names " + diskGateKept; !strings.Contains(out, want) {
+					t.Errorf("failure is not the gate's refusal %q:\n%s", want, out)
+				}
 			}
 		})
 	}
@@ -1168,6 +1696,14 @@ func TestDiskFormatGate_RetainedOlderRecords(t *testing.T) {
 			t.Fatalf("gate failed with t handed to a resolved local method: %v\n%s", err, out)
 		}
 	})
+	t.Run("retained record read in a leaf test with an inline t.Cleanup callback passes", func(t *testing.T) {
+		r := released(t)
+		r.write("pkg/proto/golden_previous_test.go", cleanupReadsKept)
+		r.commit("report a cleanup error through t")
+		if out, err := r.gateAt(prev, version); err != nil {
+			t.Fatalf("gate failed with an inline t.Cleanup callback in the decoding test: %v\n%s", err, out)
+		}
+	})
 	goldenSrc := readFile(t, filepath.Join(repoRoot, "pkg/internal/golden/golden.go"))
 	for _, tc := range []struct {
 		name  string
@@ -1184,6 +1720,22 @@ func TestDiskFormatGate_RetainedOlderRecords(t *testing.T) {
 			map[string]string{"pkg/proto/extharness/extharness.go": extHarness}, sameNameMethodReadsKept},
 		{"kept copy decoded beside a local helper handing t to another package is refused",
 			map[string]string{"pkg/proto/extharness/extharness.go": extHarness}, helperHandsTOffReadsKept},
+		{"kept copy decoded beside a local alias of t handed to another package is refused",
+			map[string]string{"pkg/proto/extharness/extharness.go": extHarness}, aliasHandsTOffReadsKept},
+		{"kept copy decoded beside a local harness method handing its stored t to another package is refused",
+			map[string]string{"pkg/proto/extharness/extharness.go": extHarness}, localHarnessReadsKept},
+		{"kept copy decoded beside t stored through a slice sharing storage handed to another package is refused",
+			map[string]string{"pkg/proto/extharness/extharness.go": extHarness}, sharedStorageReadsKept},
+		{"kept copy decoded beside a harness's own Cleanup method on a value holding t is refused",
+			map[string]string{"pkg/proto/extharness/extharness.go": extHarness}, harnessCleanupReadsKept},
+		{"kept copy decoded beside an error a local helper wraps t in handed to another package is refused",
+			map[string]string{"pkg/proto/extharness/extharness.go": extHarness}, errorHoldsTReadsKept},
+		{"kept copy decoded beside a stored method value of a harness holding t is refused",
+			map[string]string{"pkg/proto/extharness/extharness.go": extHarness}, methodValueReadsKept},
+		{"kept copy decoded beside a wrapper of t handed to a local helper's testing.TB is refused",
+			map[string]string{"pkg/proto/extharness/extharness.go": extHarness}, tbWrapperReadsKept},
+		{"kept copy decoded beside a helper whose other build variant has a plain result is refused",
+			map[string]string{"pkg/proto/extharness/extharness.go": extHarness, "pkg/proto/holder_variant_test.go": helperVariant}, buildVariantReadsKept},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := released(t)
@@ -1249,6 +1801,10 @@ func TestDiskFormatGate_RetainedOlderRecords(t *testing.T) {
 		{"decode subtest a helper starts skipped under a parent that names the kept copy fails", func(r *diskGateRepo) {
 			r.write("pkg/proto/golden_previous_test.go", helperSubtestSkipsKept)
 		}},
+		{"external decode subtest skipped behind a passing internal subtest of the same name fails", func(r *diskGateRepo) {
+			r.write("pkg/proto/golden_previous_test.go", externalSkipsKept)
+			r.write("pkg/proto/shadow_internal_test.go", internalShadowsExternal)
+		}},
 		{"kept copy rewritten fails", func(r *diskGateRepo) {
 			r.write(diskGateKept, "new bytes\x00\x09")
 		}},
@@ -1283,19 +1839,16 @@ const wireOnlyFixtureDir = "pkg/internal/transport/testdata/golden/"
 // every listed fixture exists.
 func TestDiskFormatGate_ListMatchesPinnedLayouts(t *testing.T) {
 	doc := readFile(t, filepath.Join(repoRoot, "docs/compatibility/engineering.md"))
-	_, section, ok := strings.Cut(doc, "## Pinned layouts and their golden fixtures")
-	if !ok {
-		t.Fatal("engineering.md has no pinned layouts table")
-	}
-	if end := strings.Index(section, "\n#"); end >= 0 {
-		section = section[:end]
+	all, err := pinnedLayoutFixtures(doc)
+	if err != nil {
+		t.Fatalf("engineering.md: %v", err)
 	}
 	var want []string
-	for _, m := range regexp.MustCompile("(?m)^\\|.*\\| `([^`]+\\.bin)` \\|$").FindAllStringSubmatch(section, -1) {
-		if slices.Contains(wireOnlyFixtures, m[1]) || strings.HasPrefix(m[1], wireOnlyFixtureDir) {
+	for _, f := range all {
+		if slices.Contains(wireOnlyFixtures, f) || strings.HasPrefix(f, wireOnlyFixtureDir) {
 			continue
 		}
-		want = append(want, m[1])
+		want = append(want, f)
 	}
 	if len(want) == 0 {
 		t.Fatal("no disk fixtures parsed from engineering.md")
@@ -1317,6 +1870,118 @@ func TestDiskFormatGate_ListMatchesPinnedLayouts(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(repoRoot, f)); err != nil {
 			t.Errorf("listed fixture %s: %v", f, err)
 		}
+	}
+}
+
+// pinnedLayoutsHeading is the heading of the table in
+// docs/compatibility/engineering.md that lists every pinned layout.
+const pinnedLayoutsHeading = "## Pinned layouts and their golden fixtures"
+
+// pinnedFixtureCell is the Fixture cell a row of the pinned layouts table must
+// hold: one `.bin` path under a testdata/golden/ directory.
+var pinnedFixtureCell = regexp.MustCompile("^`([^`]*/testdata/golden/[^`/]+\\.bin)`$")
+
+// pinnedLayoutFixtures returns the Fixture cell, the last one, of every data
+// row of the pinned layouts table in doc, in table order. A data row whose
+// Fixture cell is not a `.bin` path under a testdata/golden/ directory is an
+// error, so no row escapes the release gates' lists in silence, as is a table
+// with no data row.
+func pinnedLayoutFixtures(doc string) ([]string, error) {
+	_, section, ok := strings.Cut(doc, pinnedLayoutsHeading)
+	if !ok {
+		return nil, fmt.Errorf("no %q table", pinnedLayoutsHeading)
+	}
+	if end := strings.Index(section, "\n#"); end >= 0 {
+		section = section[:end]
+	}
+	var fixtures []string
+	rows := 0
+	for _, line := range strings.Split(section, "\n") {
+		line = strings.TrimSpace(line)
+		if rows == 0 && !strings.HasPrefix(line, "|") {
+			// Prose before the table.
+			continue
+		}
+		if line == "" {
+			// The table ends at the first blank line; prose may follow.
+			break
+		}
+		// From its first line to the next blank line, every line of the table
+		// starts with a pipe: a row without one would otherwise be skipped,
+		// and its fixture never compared.
+		if !strings.HasPrefix(line, "|") {
+			return nil, fmt.Errorf("line %q of the %q table does not start with |", line, pinnedLayoutsHeading)
+		}
+		rows++
+		// Row 1 is the header and row 2 the delimiter row. A header without a
+		// leading pipe would make the delimiter row look like the header and
+		// the first data row like the delimiter; the check below refuses it.
+		if rows == 1 {
+			continue
+		}
+		if rows == 2 {
+			if strings.Trim(line, "|-: ") != "" {
+				return nil, fmt.Errorf("line %q of the %q table is not the delimiter row (is the header missing its leading |?)",
+					line, pinnedLayoutsHeading)
+			}
+			continue
+		}
+		cells := strings.Split(strings.TrimSuffix(line, "|"), "|")
+		last := strings.TrimSpace(cells[len(cells)-1])
+		m := pinnedFixtureCell.FindStringSubmatch(last)
+		if m == nil || !strings.HasSuffix(line, "|") {
+			return nil, fmt.Errorf("row %q: the Fixture cell is not a `.bin` path under a testdata/golden/ directory", line)
+		}
+		fixtures = append(fixtures, m[1])
+	}
+	if len(fixtures) == 0 {
+		return nil, fmt.Errorf("the %q table has no data row", pinnedLayoutsHeading)
+	}
+	return fixtures, nil
+}
+
+// TestPinnedLayoutFixtures_RefusesUnpinnedRow pins that a row of the pinned
+// layouts table whose Fixture cell is not a golden `.bin` file fails the
+// parse instead of being skipped.
+func TestPinnedLayoutFixtures_RefusesUnpinnedRow(t *testing.T) {
+	head := pinnedLayoutsHeading + "\n\nText.\n\n| Layout | Encoder | Decoder | Fixture |\n|---|---|---|---|\n" +
+		"| a | `enc` | `dec` | `pkg/a/testdata/golden/a.bin` |\n"
+	got, err := pinnedLayoutFixtures(head + "\n## Next\n| x | y | z | `w.golden` |\n")
+	if err != nil || !slices.Equal(got, []string{"pkg/a/testdata/golden/a.bin"}) {
+		t.Fatalf("well-formed table: got %v, %v", got, err)
+	}
+	for name, row := range map[string]string{
+		"golden suffix":    "| b | `enc` | `dec` | `pkg/b/testdata/golden/b.golden` |",
+		"not under golden": "| b | `enc` | `dec` | `pkg/b/testdata/b.bin` |",
+		"no code span":     "| b | `enc` | `dec` | pkg/b/testdata/golden/b.bin |",
+		"empty cell":       "| b | `enc` | `dec` | |",
+		"two paths":        "| b | `enc` | `dec` | `pkg/b/testdata/golden/b.bin`, `pkg/b/testdata/golden/c.bin` |",
+		"unterminated row": "| b | `enc` | `dec` | `pkg/b/testdata/golden/b.bin`",
+	} {
+		if got, err := pinnedLayoutFixtures(head + row + "\n"); err == nil {
+			t.Errorf("%s: row %q parsed as %v, want an error", name, row, got)
+		}
+	}
+	if _, err := pinnedLayoutFixtures("# Doc\n"); err == nil {
+		t.Error("a document without the table parsed")
+	}
+	// Every line of the table starts with a pipe, and its second line is the
+	// delimiter row: otherwise a row is skipped, or a data row taken for the
+	// delimiter, and its fixture is never compared.
+	for name, doc := range map[string]string{
+		"row without the leading pipe": head + "b | `enc` | `dec` | `pkg/b/testdata/golden/b.bin` |\n",
+		"row without both outer pipes": head + "b | `enc` | `dec` | `pkg/b/testdata/golden/b.bin`\n",
+		"header without the leading pipe": pinnedLayoutsHeading + "\n\nLayout | Encoder | Decoder | Fixture |\n|---|---|---|---|\n" +
+			"| a | `enc` | `dec` | `pkg/a/testdata/golden/a.bin` |\n" +
+			"| b | `enc` | `dec` | `pkg/b/testdata/golden/b.bin` |\n",
+	} {
+		if got, err := pinnedLayoutFixtures(doc); err == nil {
+			t.Errorf("%s: parsed as %v, want an error", name, got)
+		}
+	}
+	got, err = pinnedLayoutFixtures(head + "\nProse after the table | with a pipe.\n")
+	if err != nil || !slices.Equal(got, []string{"pkg/a/testdata/golden/a.bin"}) {
+		t.Errorf("prose after a blank line: got %v, %v", got, err)
 	}
 }
 

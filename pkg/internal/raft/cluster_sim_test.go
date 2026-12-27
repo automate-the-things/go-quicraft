@@ -628,7 +628,7 @@ func (s *clusterSim) cycle(r *simReplica, tear bool) error {
 		return fmt.Errorf("replica %d Commit: %w", r.id, err)
 	}
 	if n := len(u.CommittedEntries); n > 0 {
-		if err := s.history.apply(r.id, u.CommittedEntries); err != nil {
+		if err := s.history.apply(r.id, r.lastApplied, u.CommittedEntries); err != nil {
 			return err
 		}
 		r.lastApplied = u.CommittedEntries[n-1].Index
@@ -919,8 +919,15 @@ func TestClusterSim_RandomSchedules(t *testing.T) {
 	quietLogs(t)
 	for seed := int64(1); seed <= simRandomSeeds; seed++ {
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
-			if _, err := runSim(t, seed, simOptions{steps: simSteps}); err != nil {
+			s, err := runSim(t, seed, simOptions{steps: simSteps})
+			if err != nil {
 				t.Fatal(err)
+			}
+			// A schedule that commits or applies nothing checks no safety
+			// property over replicated entries; it must not pass silently.
+			if s.history.maxCommitted < 2 || len(s.history.applied) < 2 {
+				t.Fatalf("seed=%d: no progress: committed through %d, applied %d entries",
+					seed, s.history.maxCommitted, len(s.history.applied))
 			}
 		})
 	}

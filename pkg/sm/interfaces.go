@@ -20,8 +20,9 @@ import (
 )
 
 // StateMachine is the basic in-memory state machine interface. All state
-// fits in memory and snapshots serialize the full state. QuicRaft serializes
-// all method calls -- Update and Lookup are never called concurrently.
+// fits in memory and snapshots serialize the full state. Update never
+// runs concurrently with any other method. Lookup calls may run alongside each
+// other and alongside SaveSnapshot.
 //
 // All methods accept context.Context for cancellation propagation, deadline
 // enforcement, and distributed tracing.
@@ -97,7 +98,7 @@ type ConcurrentStateMachine interface {
 
 	// PrepareSnapshot returns an opaque context capturing a point-in-time
 	// view of the state machine for snapshot purposes. The returned value
-	// is passed to SaveSnapshot. This method is called on the apply worker
+	// is passed to SaveSnapshot. This method is called on a snapshot pool
 	// goroutine while Update is paused.
 	PrepareSnapshot() (interface{}, error)
 
@@ -134,17 +135,26 @@ type ConcurrentStateMachine interface {
 //
 // The reason is Open. The session table is replicated state that travels only
 // inside the snapshot stream, so it is restored by RecoverFromSnapshot — and a
-// DiskStateMachine that reports a non-zero applied index from Open never takes
-// that path on restart, because recovering would replace its database files and
-// roll it back to the snapshot index. The replica would come up with the right
-// data and no sessions at all, then answer ResultSessionExpired for entries its
-// peers apply normally: a permanent, silent divergence. The same constraint
-// applies to dragonboat's IOnDiskStateMachine.
+// DiskStateMachine whose Open reports a non-zero applied index at or past the
+// local snapshot does not take that path on restart, because recovering would
+// replace its database files and roll it back to the snapshot index. The
+// replica would come up with the right data and no sessions at all, then
+// answer ResultSessionExpired for entries its peers apply normally: a
+// permanent, silent divergence. The same constraint applies to dragonboat's
+// IOnDiskStateMachine.
 type DiskStateMachine interface {
 	// Open initializes the state machine and returns the last applied index.
 	// If this is a fresh start, returns 0. The initialDir is the working
 	// directory assigned by QuicRaft for persistent storage. The stopper
-	// channel signals cancellation.
+	// channel signals cancellation: Host.Close closes it while Open runs, and
+	// an Open that sees it closed should return an error. StopShard cannot
+	// reach an Open still running, as the shard is loaded only after Open
+	// returns.
+	//
+	// When Open returns an error, or the shard fails to start after it,
+	// Close is still called, once, so release whatever Open acquired before
+	// it failed. Close is also called, without Open, when the host refuses
+	// the shard before opening it.
 	Open(ctx context.Context, initialDir string, stopper <-chan struct{}) (uint64, error)
 
 	// Update applies committed entries (all-or-nothing semantics).
@@ -186,7 +196,8 @@ type DiskStateMachine interface {
 // so GetHash must synchronize with Update and hash the state either before or
 // after a batch, never part-way through one. A hash of a half-applied batch
 // reports a divergence between replicas that does not exist. kv.ConcurrentStore
-// does this by holding every bucket lock across both Update and GetHash.
+// does this by holding the lock of every affected bucket across Update, and
+// every bucket lock across GetHash.
 type Hasher interface {
 	// GetHash returns a hash of the state machine's current state.
 	GetHash() (uint64, error)

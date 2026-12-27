@@ -36,8 +36,13 @@ func TestPendingReadNeverCompletesRecycledRequestState(t *testing.T) {
 			if !callerReleased {
 				// The caller takes the result and releases.
 				callerReleased = true
-				if got := <-first.ResultC(); got.Value != 1 {
-					t.Errorf("first read result = %d, want 1", got.Value)
+				select {
+				case got := <-first.ResultC():
+					if got.Value != 1 {
+						t.Errorf("first read result = %d, want 1", got.Value)
+					}
+				default:
+					t.Error("the completed first read had no result when the recycle check began")
 				}
 				first.Release()
 			}
@@ -57,8 +62,13 @@ func TestPendingReadNeverCompletesRecycledRequestState(t *testing.T) {
 	testHookTryRecycle = nil
 
 	if !callerReleased {
-		if got := <-first.ResultC(); got.Value != 1 {
-			t.Fatalf("first read result = %d, want 1", got.Value)
+		select {
+		case got := <-first.ResultC():
+			if got.Value != 1 {
+				t.Fatalf("first read result = %d, want 1", got.Value)
+			}
+		default:
+			t.Fatal("the completed first read had no result")
 		}
 		first.Release()
 	}
@@ -78,8 +88,13 @@ func TestPendingReadNeverCompletesRecycledRequestState(t *testing.T) {
 	// The next read completes normally and returns to the pool once.
 	next.complete(RequestResult{Value: 2})
 	next.releaseRef()
-	if got := <-next.ResultC(); got.Value != 2 {
-		t.Fatalf("next read result = %d, want 2", got.Value)
+	select {
+	case got := <-next.ResultC():
+		if got.Value != 2 {
+			t.Fatalf("next read result = %d, want 2", got.Value)
+		}
+	default:
+		t.Fatal("the completed next read had no result")
 	}
 	next.Release()
 	if !next.recycled.Load() {
@@ -122,7 +137,16 @@ func TestPendingReadRecycleUnderContention(t *testing.T) {
 					rs.complete(RequestResult{Value: key})
 					rs.releaseRef()
 				}()
-				result := <-rs.ResultC()
+				var result RequestResult
+				timer := time.NewTimer(10 * time.Second)
+				select {
+				case result = <-rs.ResultC():
+					timer.Stop()
+				case <-timer.C:
+					failures.Add(1)
+					t.Errorf("request %d received no result after its completer ran", key)
+					return
+				}
 				if result.Value != key || rs.key != key || rs.recycled.Load() {
 					failures.Add(1)
 				}

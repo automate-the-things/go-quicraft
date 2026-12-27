@@ -559,6 +559,123 @@ func TestInMemory_AppliedLogTo_NoCompactionBelowThreshold(t *testing.T) {
 	}
 }
 
+// TestInMemory_AppliedLogTo_RetainedCommandBytesBounded applies a log of
+// commands a few entries at a time and checks after every apply that the
+// applied commands the array still holds in its dropped slots stay under
+// the larger of minWastedCmdBytes and the size of the live slots, and that
+// a slice handed out before the applies still reads its entries intact (the
+// slots are not cleared under a reader).
+func TestInMemory_AppliedLogTo_RetainedCommandBytesBounded(t *testing.T) {
+	const total, cmdLen, step = 2048, 512, 7
+	im := newInMemory(0)
+	entries := makeEntries(1, total+1, 1)
+	for i := range entries {
+		entries[i].Cmd = make([]byte, cmdLen)
+		entries[i].Cmd[0] = byte(entries[i].Index)
+	}
+	im.merge(entries)
+	im.savedLogTo(total, 1)
+	handedOut, err := im.getEntries(1, total+1)
+	if err != nil {
+		t.Fatalf("getEntries: %v", err)
+	}
+
+	// base is the array the live entries sit in, from its first slot.
+	base := im.entries
+	copies := 0
+	for applied := uint64(step); applied < total; applied += step {
+		im.appliedLogTo(applied)
+		if len(im.entries) == 0 || im.entries[0].Index != applied+1 {
+			t.Fatalf("after applying %d the log starts at %v", applied, im.entries)
+		}
+		dropped := im.entries[0].Index - base[0].Index
+		if dropped >= uint64(len(base)) || &base[dropped] != &im.entries[0] {
+			copies++
+			base = im.entries
+			dropped = 0
+		}
+		var held uint64
+		for i := range base[:dropped] {
+			held += uint64(len(base[i].Cmd))
+		}
+		bound := max(uint64(minWastedCmdBytes), uint64(len(im.entries))*entrySlotBytes)
+		if held >= bound {
+			t.Fatalf("after applying %d the array holds %d bytes of applied commands, want < %d",
+				applied, held, bound)
+		}
+	}
+	if copies == 0 {
+		t.Fatal("the applies never copied the live entries: the bound was not exercised")
+	}
+	for i := range handedOut {
+		want := uint64(i + 1)
+		if handedOut[i].Index != want || len(handedOut[i].Cmd) != cmdLen || handedOut[i].Cmd[0] != byte(want) {
+			t.Fatalf("handed-out entry %d changed by the applies", want)
+		}
+	}
+	for i := range im.entries {
+		if e := im.entries[i]; len(e.Cmd) != cmdLen || e.Cmd[0] != byte(e.Index) {
+			t.Fatalf("live entry %d lost its command", e.Index)
+		}
+	}
+}
+
+// TestInMemory_AppliedLogTo_CopiesGrowLinearly applies a long log of
+// commands one entry at a time and counts the copies of the live entries:
+// the slot bytes they move never exceed the command bytes the applies
+// released, plus at most half a slot per entry for copies made by count,
+// so they grow with the log's length and not with its square. Copying the
+// whole log whenever an applied entry carried a command made one copy per
+// apply, about total*total/2 slots in all. With 64 KiB commands every apply
+// reaches minWastedCmdBytes on its own, so only the live-slot condition
+// keeps that case from copying the whole log per apply.
+func TestInMemory_AppliedLogTo_CopiesGrowLinearly(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		total, cmdLen int
+	}{
+		{name: "64 B commands", total: 1 << 14, cmdLen: 64},
+		{name: "64 KiB commands", total: 1 << 13, cmdLen: 64 << 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			total, cmdLen := tc.total, tc.cmdLen
+			im := newInMemory(0)
+			entries := makeEntries(1, uint64(total)+1, 1)
+			// One shared buffer: only the commands' lengths matter here.
+			cmd := make([]byte, cmdLen)
+			for i := range entries {
+				entries[i].Cmd = cmd
+			}
+			im.merge(entries)
+			im.savedLogTo(uint64(total), 1)
+
+			resizes, copied := 0, 0
+			for i := uint64(1); i < uint64(total); i++ {
+				next := &im.entries[1]
+				im.appliedLogTo(i)
+				if &im.entries[0] != next {
+					resizes++
+					copied += len(im.entries)
+				}
+			}
+			// A copy by command bytes needs minWastedCmdBytes of applied
+			// commands and moves no more slot bytes than those commands
+			// released; a copy by count needs entrySliceSize dropped slots and
+			// moves at most half of them.
+			maxResizes := total*cmdLen/minWastedCmdBytes + total/entrySliceSize + 1
+			if resizes > maxResizes {
+				t.Fatalf("%d copies of the live entries over %d applies, want at most %d", resizes, total, maxResizes)
+			}
+			copiedBytes := uint64(copied) * entrySlotBytes
+			maxBytes := uint64(total)*uint64(cmdLen) + uint64(total)*entrySlotBytes/2
+			if copiedBytes > maxBytes {
+				t.Fatalf("the copies moved %d slot bytes over %d applies releasing %d command bytes, want at most %d",
+					copiedBytes, total, total*cmdLen, maxBytes)
+			}
+		})
+	}
+}
+
 // TestInMemory_AppliedLogTo_CompactsAtAbsoluteThreshold verifies that
 // compaction triggers when both the absolute threshold (wastedPrefix >=
 // entrySliceSize) and the proportional gate (wastedPrefix >= 2*live)

@@ -113,10 +113,16 @@ func TestRunnerTemplateScripts(t *testing.T) {
 		{"testdata/code-review-v5152-tests.py", cr},
 		{"testdata/code-review-v5160-tests.py", cr},
 		{"testdata/code-review-v5161-tests.py", cr},
+		{"testdata/code-review-v5162-tests.py", cr},
 		{"testdata/code-review-v5180-tests.py", cr},
 		{"testdata/code-review-v5190-tests.py", cr},
 		{"testdata/code-review-v5200-tests.py", cr},
 		{"testdata/code-review-v5206-tests.py", cr},
+		{"testdata/code-review-v5211-tests.py", cr},
+		{"testdata/code-review-v5212-tests.py", cr},
+		{"testdata/code-review-v5220-tests.py", cr},
+		{"testdata/code-review-v5230-tests.py", cr},
+		{"testdata/code-review-v5240-tests.py", cr},
 		{"testdata/hold-tests.py"},
 		{"testdata/ci-gate-cancel-tests.py"},
 		{"testdata/main-proof-tests.py", ci},
@@ -127,6 +133,9 @@ func TestRunnerTemplateScripts(t *testing.T) {
 		{"testdata/ci-v184-tests.py", ci},
 		{"testdata/ci-v185-tests.py", ci},
 		{"testdata/ci-v186-tests.py", ci},
+		{"testdata/ci-download-timeout-tests.py"},
+		{"testdata/ci-docs-push-tests.py"},
+		{"testdata/spec-roadmap-check-tests.py"},
 	}
 	const script = "the template test scripts"
 	py, err := exec.LookPath("python3")
@@ -142,11 +151,17 @@ func TestRunnerTemplateScripts(t *testing.T) {
 	ciJSON := workflowJSON(t, ci)
 	for _, c := range cases {
 		t.Run(c[0], func(t *testing.T) {
+			// Every script works only in temporary directories of its own
+			// (tempfile), reads the checkout without writing to it, binds no
+			// fixed port (code-review-v5200's socket is in its temporary
+			// directory) and has no deadline near its run time, so the
+			// scripts run in parallel (#1202).
+			t.Parallel()
 			// -B: ci-v185-tests.py and ci-v186-tests.py import ci_data.py; no
 			// __pycache__ is left in the checkout.
 			args := append([]string{"-I", "-B"}, c...)
 			cmd := exec.CommandContext(t.Context(), py, args...)
-			cmd.Env = append(os.Environ(), "CI_WORKFLOW_JSON="+ciJSON)
+			cmd.Env = gitFixtureEnv(append(os.Environ(), "CI_WORKFLOW_JSON="+ciJSON))
 			out, err := cmd.CombinedOutput()
 			if err != nil {
 				t.Fatalf("%s: err %v, want exit 0; output:\n%s", c[0], err, out)

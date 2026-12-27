@@ -211,8 +211,10 @@ func (v *SnapshotDataVerifier) Write(p []byte) (int, error) {
 }
 
 // Verify compares every byte written so far against the recorded length and
-// hash. It returns ErrSnapshotCorrupt on a mismatch, and nil when the policy
-// finds nothing recorded to check against.
+// hash. It returns ErrSnapshotCorrupt on a mismatch. It never returns nil when
+// there was nothing to compare against: a snapshot.meta that is missing or
+// cannot be read, or one without a data hash, is refused with a
+// *SnapshotMetaInvalidError.
 func (v *SnapshotDataVerifier) Verify() error {
 	return checkSnapshotArtifact(v.dir, v.meta, v.metaErr, func() (uint64, uint64, error) {
 		return v.digest.Sum64(), v.n, nil
@@ -268,12 +270,11 @@ func VerifySnapshotFileSize(dataPath string, recorded uint64) error {
 // together. A missing or unusable snapshot.meta fails the recovery (see
 // VerifySnapshotArtifact) rather than skipping the hash.
 //
-// The size is checked only when the record NAMES a directory. The recovery's
-// discovery fallback picks the newest directory on disk, which may be a
-// different index, and rec.FileSize describes the file in the RECORDED
-// directory — not that one. The meta check applies to that fallback all the
-// same: a published "snapshot-<index>" directory is only ever produced by a
-// rename of a stage whose snapshot.meta is already written and fsynced.
+// The size is checked only when the record NAMES a directory. For a record
+// without a path, recovery finds the directory by the recorded index
+// (recordedSnapshotDir) and relies on the meta check alone: a published
+// "snapshot-<index>" directory is only ever produced by a rename of a stage
+// whose snapshot.meta is already written and fsynced.
 func verifyRecoveryArtifact(snapshotDir, dataPath string, rec logdb.Snapshot) error {
 	if err := VerifySnapshotArtifact(snapshotDir, dataPath); err != nil {
 		return err

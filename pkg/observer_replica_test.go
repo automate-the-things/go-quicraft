@@ -32,11 +32,13 @@ type observerNode struct {
 
 func observerHostConfig(n *observerNode) config.HostConfig {
 	return config.HostConfig{
-		WALDir:         n.walDir,
-		NodeHostDir:    n.nodeHostDir,
-		RaftAddress:    n.addr,
-		ListenAddress:  n.addr,
-		RTTMillisecond: 5,
+		WALDir:        n.walDir,
+		NodeHostDir:   n.nodeHostDir,
+		RaftAddress:   n.addr,
+		ListenAddress: n.addr,
+		// An election timeout of 200 ms or more: with less, a candidate on a
+		// loaded machine starts again before its votes come back.
+		RTTMillisecond: 20,
 		DeploymentID:   1,
 		NoSyncWAL:      true,
 		TransportConfig: config.TransportConfig{
@@ -283,7 +285,7 @@ func TestObserverReplica_ReceivesEveryEntryAndNeverCountsTowardQuorum(t *testing
 	if len(m.Nodes) != 3 {
 		t.Fatalf("Membership.Nodes = %v, want the three voters", m.Nodes)
 	}
-	c.assertObserverNeverLeads(200 * time.Millisecond)
+	c.assertObserverNeverLeads(800 * time.Millisecond)
 
 	// Stop two voters. One voter and one observer are no quorum: no proposal
 	// commits, through the surviving voter or the observer, and the observer

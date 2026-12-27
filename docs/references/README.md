@@ -1,19 +1,33 @@
 # Reference standards
 
-**Standards first** ([handbook documentation.md §9](../../../handbook/software/conventions/documentation.md#9-standards-first)):
-where an industry standard such as an RFC exists, go-quicraft implements it
-precisely and designs nothing in its place. The standard's text is copied into
-this directory, and a draft is adopted at one pinned revision, which
-[ROADMAP.md](../../ROADMAP.md) `## Dependencies` watches.
+> **Status: REFERENCE** · Scope: every standard this library implements, its
+> pinned copy and the package that implements it · Last verified: 2026-12-23
+
+**Standards first:** where an industry standard such as an RFC exists,
+go-quicraft implements it precisely and designs nothing in its place. The
+standard's text is copied into this directory. A draft is adopted at one pinned
+revision; [ROADMAP.md](../../ROADMAP.md#dependencies) `## Dependencies` watches
+the drafts that no RFC has replaced.
 
 A standard is listed only when go-quicraft code chooses, configures or
 implements it. One a library uses internally, without this code choosing it,
 is not listed.
 
+The thesis is followed together with its author's corrections. Each correction has
+its own row below the thesis. Those files are summaries that link to the original,
+because the originals are mailing list posts and repository pages. Where a
+correction and the thesis differ, the correction applies. A row marked "statement"
+is the author's comment, not a correction, and changes no rule.
+
 | File | Standard (title, revision) | Implementing package | Pinned draft revision |
 |---|---|---|---|
 | [raft.pdf](raft.pdf) | Ongaro and Ousterhout, *In Search of an Understandable Consensus Algorithm (Extended Version)*, USENIX ATC 2014 | [pkg/internal/raft](../../pkg/internal/raft) | — |
 | [OngaroPhD.pdf](OngaroPhD.pdf) | Ongaro, *Consensus: Bridging Theory and Practice*, PhD dissertation, Stanford University, 2014 (PreVote, CheckQuorum, ReadIndex, leader transfer, membership change) | [pkg/internal/raft](../../pkg/internal/raft) | — |
+| [ongaro-single-server-change-fix.md](ongaro-single-server-change-fix.md) | Ongaro, *bug in single-server membership changes*, raft-dev, 10 July 2015; corrects thesis §4.1 (a leader commits an entry of its own term before it appends a configuration entry) | [pkg/internal/raft](../../pkg/internal/raft) | — |
+| [ongaro-last-applied.md](ongaro-last-applied.md) | Ongaro, thesis *Updates and Errata*, chapter 3, 15 September 2015; corrects thesis Figure 3.1 and applies to paper Figure 2 (`lastApplied` is as durable as the state machine) | [pkg/internal/raft](../../pkg/internal/raft) | — |
+| [ongaro-tla-specification-updates.md](ongaro-tla-specification-updates.md) | Ongaro, *raft.tla*, commit `6ecbdbcf`, 18 February 2025; updates thesis appendix B.2 (the formal specification) | [pkg/internal/raft](../../pkg/internal/raft) | — |
+| [ongaro-minor-errata.md](ongaro-minor-errata.md) | Ongaro, thesis *Updates and Errata*, commit `0c10ea1b`, 24 May 2016 (the entries that change no rule) | [pkg/internal/raft](../../pkg/internal/raft) | — |
+| [ongaro-request-vote-rule-required.md](ongaro-request-vote-rule-required.md) | Ongaro, *leader election questions*, raft-dev, 17 and 18 June 2015; statement on thesis §4.2.3 and §9.6 (the RequestVote rule is required with membership changes) | [pkg/internal/raft](../../pkg/internal/raft) | — |
 | [rfc9000.txt](rfc9000.txt) | RFC 9000, *QUIC: A UDP-Based Multiplexed and Secure Transport*, May 2021 | [pkg/internal/transport](../../pkg/internal/transport) | — |
 | [rfc9001.txt](rfc9001.txt) | RFC 9001, *Using TLS to Secure QUIC*, May 2021 (0-RTT and its §8 replay rules) | [pkg/internal/transport](../../pkg/internal/transport) | — |
 | [rfc8446.txt](rfc8446.txt) | RFC 8446, *The Transport Layer Security (TLS) Protocol Version 1.3*, August 2018 | [pkg/internal/transport](../../pkg/internal/transport) | — |
@@ -38,7 +52,7 @@ is not listed.
 | [NIST.FIPS.140-3.pdf](NIST.FIPS.140-3.pdf) | NIST FIPS 140-3, *Security Requirements for Cryptographic Modules*, March 2019 (`RequireFIPS`, the `fips` build) | [pkg/seal](../../pkg/seal), [pkg/internal/transport](../../pkg/internal/transport) | — |
 | not copied: the paper is published by the ACM and is not freely redistributable | Shamir, *How to Share a Secret*, Communications of the ACM 22(11):612–613, 1979, <https://doi.org/10.1145/359168.359176> | [pkg/crypto/shamir](../../pkg/crypto/shamir) | — |
 | [rfc4648.txt](rfc4648.txt) | RFC 4648, *The Base16, Base32, and Base64 Data Encodings*, October 2006 (§4 base64, the share encoding) | [pkg/crypto/shamir](../../pkg/crypto/shamir) | — |
-| [rfc7143.txt](rfc7143.txt) | RFC 7143, *Internet Small Computer System Interface (iSCSI) Protocol (Consolidated)*, April 2014 (§13.1: the CRC32C polynomial 0x11EDC6F41) | [pkg/logdb/waldb](../../pkg/logdb/waldb) | — |
+| [rfc7143.txt](rfc7143.txt) | RFC 7143, *Internet Small Computer System Interface (iSCSI) Protocol (Consolidated)*, April 2014 (§13.1: the CRC32C polynomial 0x11EDC6F41) | [pkg/logdb/waldb](../../pkg/logdb/waldb), [pkg](../../pkg) (the host identity file) | — |
 
 The CRC32C polynomial is Castagnoli, Brauer and Herrmann, *Optimization of
 Cyclic Redundancy-Check Codes with 24 and 32 Parity Bits*, IEEE Transactions on

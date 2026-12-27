@@ -1,5 +1,5 @@
 #!/bin/sh
-# api-check.sh -- compare each public package's exported API with apidiff against the last release tag (or API_BASE); exit 0 compatible or allowed, 1 incompatible, 2 could not run.
+# api-check.sh -- compare each public package's exported API with apidiff against the last release or candidate tag (or API_BASE); exit 0 compatible or allowed, 1 incompatible, 2 could not run.
 
 set -eu
 
@@ -21,7 +21,13 @@ command -v git >/dev/null 2>&1 || fail "no git on PATH; refusing to report a pas
 
 base=${API_BASE:-}
 if [ -z "$base" ]; then
-	base=$(git describe --tags --abbrev=0 --match 'v[0-9]*' HEAD 2>/dev/null || true)
+	# v1.0.N-alpha tags are cut automatically from main, so one of them already
+	# holds the change to report. An alpha is the base only when no release or
+	# candidate is reachable.
+	base=$(git describe --tags --abbrev=0 --match 'v[0-9]*' --exclude '*-alpha*' HEAD 2>/dev/null || true)
+	if [ -z "$base" ]; then
+		base=$(git describe --tags --abbrev=0 --match 'v[0-9]*' HEAD 2>/dev/null || true)
+	fi
 fi
 if [ -z "$base" ]; then
 	echo "api-check: no release tag (v*) is reachable from HEAD; there is no released API to compare against"
@@ -100,6 +106,42 @@ for mod in $API_MODULES; do
 done
 
 cd "$root"
+
+# An approved change: during the first pre-release cycle of a major, while
+# VERSION is MAJOR.0.0-pre and the base a pre-release of that same MAJOR.0.0,
+# a line "<base> <package> <apidiff line>" in the tracked list
+# scripts/api-approved.txt lets that one
+# change pass against that one base. A stable base or a final release honours
+# no entry. An entry for this base that apidiff does not report fails, even
+# when nothing is reported, so the list never outlives the change it names.
+# Only the tracked list is read, so an approval is always a reviewed change
+# to the tree, never a setting of the environment the check runs in.
+approved=scripts/api-approved.txt
+initial_prerelease=0
+case $version in
+"$base_major.0.0-"*)
+	case ${base#v} in
+	"$base_major.0.0-"*) initial_prerelease=1 ;;
+	esac
+	;;
+esac
+awk '/^- /{print pkg " " $0; next} {pkg=$0}' "$report" | sort -u >"$tmp/changes"
+: >"$tmp/allowed"
+if [ "$initial_prerelease" -eq 1 ]; then
+	if [ -f "$approved" ]; then
+		awk -v b="$base" '$1 == b {sub(/^[^ ]+ /, ""); print}' "$approved" | sort -u >"$tmp/allowed"
+	fi
+elif [ "$incompatible" -ne 0 ] && [ -f "$approved" ] && [ -s "$approved" ]; then
+	echo "api-check: VERSION $version against $base is not in the first pre-release cycle of a major, so $approved is not honoured"
+fi
+comm -23 "$tmp/changes" "$tmp/allowed" >"$tmp/unapproved"
+comm -13 "$tmp/changes" "$tmp/allowed" >"$tmp/stale"
+if [ -s "$tmp/stale" ]; then
+	echo "api-check: FAIL: $approved approves changes against $base that are not reported; remove them:" >&2
+	cat "$tmp/stale" >&2
+	exit 1
+fi
+
 if [ "$incompatible" -eq 0 ]; then
 	echo "api-check: the exported API is compatible with $base"
 	exit 0
@@ -115,5 +157,11 @@ if [ "$new_major" -gt "$base_major" ]; then
 	echo "api-check: VERSION $version is a new major over $base, so these are permitted"
 	exit 0
 fi
+if [ ! -s "$tmp/unapproved" ]; then
+	echo "api-check: every incompatible change since $base is approved in $approved"
+	exit 0
+fi
+echo "api-check: not approved:"
+cat "$tmp/unapproved"
 echo "api-check: FAIL: an incompatible change after v1.0.0 needs a new major; VERSION is $version and the base is $base" >&2
 exit 1

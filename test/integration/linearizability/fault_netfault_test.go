@@ -60,6 +60,7 @@ import (
 	"os"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -153,13 +154,21 @@ func requireInstalled(t *testing.T) {
 	}
 }
 
+// inversionReporter is the part of a test requireInversions reports to.
+type inversionReporter interface {
+	Helper()
+	Logf(format string, args ...any)
+	Errorf(format string, args ...any)
+}
+
 // requireInversions logs, for every directed link among replicas 1..n, how
 // many messages the receiver first received after a distinct one sent later
 // on that link, judged at the receiver against each send's own identity and
-// not from the send queue, and fails the case when the jittered links
-// reordered nothing. Read it while the plans stand, so the inversions fall
-// within the fault window.
-func requireInversions(t *testing.T, n uint64) {
+// not from the send queue (inversions reads a link's count, netfault.Inversions
+// in the cases), and fails the case when the jittered links reordered nothing.
+// Read it while the plans stand, so the inversions fall within the fault
+// window: faultWorkload.stop reads it as the window ends, before the heal.
+func requireInversions(t inversionReporter, n uint64, inversions func(from, to uint64) uint64) {
 	t.Helper()
 	var total uint64
 	for from := uint64(1); from <= n; from++ {
@@ -167,7 +176,7 @@ func requireInversions(t *testing.T, n uint64) {
 			if from == to {
 				continue
 			}
-			inv := netfault.Inversions(from, to)
+			inv := inversions(from, to)
 			t.Logf("link %d->%d: %d messages first received out of send order", from, to, inv)
 			total += inv
 		}
@@ -536,8 +545,26 @@ func isolateUntilSnapshot(t *testing.T, w *faultWorkload, shardID uint64, idx in
 		nodes := len(c.hosts)
 		c.hostsMu.RUnlock()
 		rest := otherNodes(nodes, []int{idx})
-		dropped := netfault.Injected().Partitioned
-		netfault.Isolate(replica)
+		dropped := cutDrops([]int{idx}, rest)
+		begun := recoveries.mark()
+		cut := netfault.IsolateMark(replica)
+		// Taken once the cut is in: the transport checks the cut before it
+		// numbers a stream and again before every chunk, so a stream numbered
+		// above cutMark meets the cut at its first chunk and cannot reach the
+		// node before the rejoin. A stream numbered below the mark and still
+		// in progress is stopped at its next chunk, its final chunk included;
+		// this case cannot place a cut between two chunks, so the transport's
+		// own tests pin that stop on both send paths
+		// (TestNetFaultSnapshotStream_CutMidTransfer...,
+		// TestNetFaultSendSnapshot_CutAfterOpen...,
+		// TestNetFaultSnapshotSend_FinalChunkBoundary). cut, the cut's own
+		// snapshot event number, divides the streams numbered below cutMark:
+		// one whose final chunk was written before the cut completed before
+		// it, and may be received during the isolation; one still in
+		// progress may not (SnapshotLeaks, checked once the rejoin is in). A
+		// final chunk is written and recorded finished in one step against
+		// the cut, so the cut cannot land mid-write.
+		cutMark := netfault.SnapshotMark()
 		requireInstalled(t)
 		requireCut(t, shardID, []int{idx}, rest)
 		end := w.phase(fmt.Sprintf("isolation round %d of node[%d]", round, idx), rest, []int{idx})
@@ -554,9 +581,9 @@ func isolateUntilSnapshot(t *testing.T, w *faultWorkload, shardID uint64, idx in
 		}
 		// The window closes before the rejoin starts.
 		end()
-		roundDropped := netfault.Injected().Partitioned - dropped
+		roundDropped := cutDrops([]int{idx}, rest) - dropped
 		if roundDropped == 0 {
-			t.Fatalf("round %d: the isolation of node[%d] dropped no message", round, idx)
+			t.Fatalf("round %d: the isolation of node[%d] dropped no message on its own edges", round, idx)
 		}
 		caughtUp := func() bool {
 			l := c.findLeader(shardID)
@@ -605,7 +632,21 @@ func isolateUntilSnapshot(t *testing.T, w *faultWorkload, shardID uint64, idx in
 		// The applied index the node rejoins at, read again after the wait
 		// for an in-flight recovery, right before the rejoin.
 		atEnd := shardApplied(c, idx, shardID)
-		netfault.Rejoin(replica)
+		if netfault.SnapshotDeliveredAfter(replica, cutMark) {
+			t.Fatalf("round %d: a snapshot stream opened during the isolation of node[%d] reached it: the cut leaked", round, idx)
+		}
+		t.Logf("round %d: %d snapshot recoveries began on node[%d] during its isolation (from streams opened before the cut; none is credited, only one begun after the rejoin baseline is)",
+			round, recoveries.mark()-begun, idx)
+		rejoin := netfault.RejoinMark(replica)
+		// Bounded by the rejoin's own mark, the check covers every reception
+		// up to the moment the cut was lifted: none falls between the check
+		// and the rejoin. A reception is reported before its handler runs,
+		// so a handler still waiting on the Raft verdict at the rejoin
+		// cannot move it past the window.
+		if leaks := netfault.SnapshotLeaks(replica, cut, rejoin); len(leaks) != 0 {
+			t.Fatalf("round %d: snapshot streams %v, in progress when node[%d] was isolated, reached it during the isolation: the cut leaked",
+				round, leaks, idx)
+		}
 		t.Logf("round %d: rejoined node[%d] after %v at applied=%d; %d messages dropped, %d snapshot streams to it before the rejoin",
 			round, idx, time.Since(start), atEnd, roundDropped, streams)
 
@@ -708,8 +749,9 @@ type faultPhase struct {
 	// serving are the nodes that must complete operations within the
 	// window; nil means every node.
 	serving []int
-	// cut are the nodes the fault cut off; operations sent to them are
-	// counted as attempts, apart from the serving side.
+	// cut are the nodes the fault cut off; operations sent to them that
+	// overlap the window are counted as attempts, apart from the serving
+	// side.
 	cut []int
 	// settle, when set, marks a handoff phase (transferPhase): end is the
 	// mark taken as the new leader reported and settle the mark taken
@@ -899,6 +941,37 @@ func (w *faultWorkload) get(clientID, node int, host *quicraft.Host, key string)
 	// what it checks
 	result, err := host.SyncRead(ctx, w.shardID, encodeKVGet(key))
 	cancel()
+	return w.finishGet(rec, node, key, result, err)
+}
+
+// probeGet is get in the three public steps SyncRead is made of, because only
+// ReadIndex hands out the request key the replica's records name. It returns
+// that key, zero when ReadIndex itself failed.
+func (w *faultWorkload) probeGet(clientID, node int, host *quicraft.Host, key string) (uint64, error) {
+	rec := w.recorder.begin(clientID, kvInput{Op: "get", Key: key})
+	w.track(node, rec)
+	ctx, cancel := context.WithTimeout(w.ctx, faultReadTimeout)
+	defer cancel()
+	//quicraft:direct-read the chosen node on purpose: the read must be served
+	// by the replica the case targets, so a transparent re-resolve would erase
+	// what it checks
+	rs, err := host.ReadIndex(ctx, w.shardID)
+	if err != nil {
+		return 0, w.finishGet(rec, node, key, nil, err)
+	}
+	requestKey := rs.Key()
+	_, err = rs.Wait(ctx)
+	rs.Release()
+	var result any
+	if err == nil {
+		//quicraft:direct-read the Lookup half of SyncRead, on the host that confirmed the read index
+		result, err = host.StaleRead(ctx, w.shardID, encodeKVGet(key))
+	}
+	return requestKey, w.finishGet(rec, node, key, result, err)
+}
+
+// finishGet records the outcome of the read rec of key on node.
+func (w *faultWorkload) finishGet(rec *opRecord, node int, key string, result any, err error) error {
 	if err != nil {
 		w.recorder.indeterminate(rec, err)
 		return err
@@ -1007,8 +1080,27 @@ func (w *faultWorkload) ackedKeys() []string {
 	return keys
 }
 
+// awaitFaultsEnd keeps the faults and the clients running until minRun less
+// faultObserveWindow has passed since the clients started, the end of the
+// fault window. With link faults, whose jitter reorders messages, it then
+// fails the case (requireInversions; inversions as there) unless a receiver
+// among replicas 1..replicas got a message out of send order at some point
+// of that whole window: it reads the counts after the wait and before stop
+// heals the faults. A case without link faults is not judged on reordering.
+func (w *faultWorkload) awaitFaultsEnd(t inversionReporter, minRun time.Duration, links linkFaultKind, replicas uint64, inversions func(from, to uint64) uint64) {
+	t.Helper()
+	if rest := minRun - faultObserveWindow - time.Since(w.start); rest > 0 {
+		sleepFor(rest)
+	}
+	if links != noLinkFaults {
+		requireInversions(t, replicas, inversions)
+	}
+}
+
 // stop keeps the faults and the clients running until minRun less
-// faultObserveWindow has passed since the clients started, then reads the
+// faultObserveWindow has passed since the clients started and, with link
+// faults, requires a reordering among replicas 1..replicas within that window
+// (awaitFaultsEnd), then reads the
 // fault counters (requireInjected; links as there), clears every fault
 // plan and partition and lets the delayed copies drain, and only then opens
 // the observation window: faultObserveWindow of a healed network, which must
@@ -1017,11 +1109,9 @@ func (w *faultWorkload) ackedKeys() []string {
 // with link faults the window of the link faults from the start of the clients
 // to the heal, holds faultWindowServed operations completed by its serving
 // side and an attempt at its cut side.
-func (w *faultWorkload) stop(minRun time.Duration, links linkFaultKind) {
+func (w *faultWorkload) stop(minRun time.Duration, links linkFaultKind, replicas uint64) {
 	w.t.Helper()
-	if rest := minRun - faultObserveWindow - time.Since(w.start); rest > 0 {
-		sleepFor(rest)
-	}
+	w.awaitFaultsEnd(w.t, minRun, links, replicas, netfault.Inversions)
 	requireInjected(w.t, links)
 	if links != noLinkFaults {
 		// The link faults stood on every link from the start of the
@@ -1035,8 +1125,10 @@ func (w *faultWorkload) stop(minRun time.Duration, links linkFaultKind) {
 	if got := netfault.BlockedCount(); got != 0 {
 		w.t.Fatalf("netfault.BlockedCount() = %d after Heal: a fault plan survived", got)
 	}
-	// The window opens only once no copy decided under a fault plan is still
-	// on a timer, in a send queue or in flight: each is written or discarded.
+	// The window opens only once every copy decided under a fault plan is
+	// released: written to its stream or discarded. A written copy may still
+	// arrive at the peer shortly afterwards, so no check of the window may
+	// rest on its absence.
 	waitForCondition(w.t, 30*time.Second, "every held copy is written or discarded", func() bool {
 		return netfault.Pending() == 0
 	})
@@ -1088,7 +1180,8 @@ func (w *faultWorkload) stop(minRun time.Duration, links linkFaultKind) {
 // window counts, for the window of p, the operations sent to p.serving (any
 // node when nil) that were called after p.begin, completed by p.end and kept
 // in the pruned history, and apart from them the attempts sent to p.cut that
-// were called within the window, whatever their outcome. For a handoff phase
+// overlap the window (called by p.end and not returned by p.begin, so one
+// already in flight when the cut began counts), whatever their outcome. For a handoff phase
 // (p.settle set) the attempts are the operations that overlap the transfer and
 // served those called after p.end and completed by p.settle. Call it only
 // after the clients stopped.
@@ -1107,11 +1200,15 @@ func (w *faultWorkload) window(p faultPhase, kept map[int]bool) (served, attempt
 			}
 			continue
 		}
-		if op.rec.callSeq <= p.begin || op.rec.callSeq > p.end {
+		if p.cut != nil && containsNode(p.cut, op.node) {
+			// An attempt overlaps the window: one already in flight when
+			// the cut began counts as much as one called within it.
+			if op.rec.callSeq <= p.end && (op.rec.endSeq == 0 || op.rec.endSeq > p.begin) {
+				attempts++
+			}
 			continue
 		}
-		if p.cut != nil && containsNode(p.cut, op.node) {
-			attempts++
+		if op.rec.callSeq <= p.begin || op.rec.callSeq > p.end {
 			continue
 		}
 		if !op.rec.determinate || op.rec.endSeq == 0 || op.rec.endSeq > p.end || !kept[op.rec.id] {
@@ -1173,6 +1270,20 @@ func replicas(nodes []int) []uint64 {
 	return out
 }
 
+// cutDrops returns the messages the partition dropped on the edges between
+// cut and rest, both directions, over the life of the process. Random loss
+// and drops on any other edge are not in it, so the rise across a cut window
+// is the cut's own evidence.
+func cutDrops(cut, rest []int) uint64 {
+	var n uint64
+	for _, a := range replicas(cut) {
+		for _, b := range replicas(rest) {
+			n += netfault.CutDropped(a, b) + netfault.CutDropped(b, a)
+		}
+	}
+	return n
+}
+
 // requireCut fails unless the injector drops every message between cut and
 // rest in both directions. Unlike requireInstalled, link plans installed for
 // the whole run cannot satisfy it.
@@ -1187,13 +1298,6 @@ func requireCut(t *testing.T, shardID uint64, cut, rest []int) {
 	}
 }
 
-// holdCut keeps the installed cut between cut and rest in place at least hold
-// and until rest, which holds a quorum, has applied cutMargin entries past
-// everything applied anywhere when it was called; it then waits cutCatchUp and
-// fails if a node of cut has applied the entry rest had reached, cannot be
-// read (requireApplied), or the
-// injector dropped nothing meanwhile. That attributes the drops to the cut:
-// loss on the links alone does not keep a replica cutMargin entries behind.
 // requireApplied reads node idx's last applied index, retrying for up to
 // faultReadTimeout, and fails the case without a successful read: an error
 // from ShardInfo is not an applied index of zero.
@@ -1212,15 +1316,44 @@ func requireApplied(t *testing.T, c *testCluster, idx int, shardID uint64) uint6
 	}
 }
 
+// errCutWriteApplied is the verdict of cutEvidence that a node of cut applied
+// the write made after the cut.
+var errCutWriteApplied = errors.New("the cut held nothing back")
+
+// holdCut requires the cut between cut and rest to be installed (requireCut),
+// keeps it in place at least hold and fails unless cutEvidence shows that it
+// held.
 func holdCut(t *testing.T, c *testCluster, shardID uint64, cut, rest []int, hold time.Duration) {
 	t.Helper()
 	requireCut(t, shardID, cut, rest)
+	if err := cutEvidence(t, c, shardID, cut, rest, hold); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// cutEvidence waits at least hold and until rest, which holds a quorum, has
+// applied cutMargin entries past everything applied anywhere when it was
+// called; it then waits cutCatchUp and returns an error if a node of cut has
+// applied a write the quorum side acknowledged after the cut
+// (ackPostCutWrite; the error is errCutWriteApplied) or the entry rest had
+// reached, or if the injector dropped nothing meanwhile. That attributes the
+// drops to the cut: loss on the links alone does not keep a replica cutMargin
+// entries behind. A read or a wait that fails (requireLocalValue,
+// requireApplied) ends the test. Every node of cut must run the data state
+// machine: a witness has none to read the write from. It does not check that
+// a cut is installed; that is holdCut's part.
+func cutEvidence(t *testing.T, c *testCluster, shardID uint64, cut, rest []int, hold time.Duration) error {
+	t.Helper()
 	start := time.Now()
-	dropped := netfault.Injected().Partitioned
+	dropped := cutDrops(cut, rest)
 	var base uint64
 	for _, i := range append(append([]int(nil), cut...), rest...) {
-		base = max(base, shardApplied(c, i, shardID))
+		base = max(base, requireApplied(t, c, i, shardID))
 	}
+	// The evidence that the cut side missed entries committed after the cut
+	// is a write proposed only once the cut stood and acknowledged by the
+	// quorum side: a backlog committed before the cut cannot stand in for it.
+	key, value := ackPostCutWrite(t, c, shardID, rest)
 	var reached uint64
 	waitForCondition(t, 60*time.Second, "the side with a quorum commits past the cut", func() bool {
 		for _, i := range rest {
@@ -1233,16 +1366,103 @@ func holdCut(t *testing.T, c *testCluster, shardID uint64, cut, rest []int, hold
 	})
 	sleepFor(max(cutCatchUp, hold-time.Since(start)))
 	for _, i := range cut {
+		if got := requireLocalValue(t, c, i, shardID, key); got == value {
+			return fmt.Errorf("node[%d] applied %s=%q, written and acknowledged after the cut went in: %w", i, key, value, errCutWriteApplied)
+		}
 		a := requireApplied(t, c, i, shardID)
 		if a >= reached {
-			t.Fatalf("node[%d] applied %d, at or past %d which was committed behind the cut (applied %d when it went in): the cut dropped nothing",
+			return fmt.Errorf("node[%d] applied %d, at or past %d which was committed behind the cut (applied %d when it went in): the cut dropped nothing",
 				i, a, reached, base)
 		}
 	}
-	if got := netfault.Injected().Partitioned; got == dropped {
-		t.Fatalf("the cut dropped no message while it stood")
+	if got := cutDrops(cut, rest); got == dropped {
+		return errors.New("the cut dropped no message on its own edges while it stood")
 	}
-	t.Logf("cut %v | %v held %v: quorum side reached %d from %d", replicas(cut), replicas(rest), time.Since(start), reached, base)
+	t.Logf("cut %v | %v held %v: quorum side reached %d from %d and acknowledged %s, which the cut side did not apply",
+		replicas(cut), replicas(rest), time.Since(start), reached, base, key)
+	return nil
+}
+
+// cutWriteSerial numbers the writes ackPostCutWrite makes, so each cut has a
+// key of its own.
+var cutWriteSerial atomic.Uint64
+
+// ackPostCutWrite writes a fresh key through the nodes of rest, retrying
+// until one acknowledges it, and waits until a node of rest serves it from
+// its own state machine. Call it only once the cut is installed: the write is
+// then proposed, and so committed, after the cut, and a node of cut that
+// holds the value received an entry the cut should have held back. The key
+// is outside the workload's key space and the write is not recorded.
+func ackPostCutWrite(t *testing.T, c *testCluster, shardID uint64, rest []int) (key, value string) {
+	t.Helper()
+	n := cutWriteSerial.Add(1)
+	key = fmt.Sprintf("cut-evidence-%d", n)
+	value = fmt.Sprintf("written-after-cut-%d", n)
+	waitForCondition(t, 60*time.Second, "a write acknowledged by the quorum side after the cut", func() bool {
+		for _, i := range rest {
+			c.hostsMu.RLock()
+			h := c.hosts[i]
+			c.hostsMu.RUnlock()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			//quicraft:direct-propose through the quorum side on purpose: a
+			// helper that re-resolved the leader could reach the cut side
+			result, err := h.SyncPropose(ctx, shardID, encodeKVPut(key, value))
+			cancel()
+			if err == nil && result.Value == uint64(len(value)) {
+				return true
+			}
+		}
+		return false
+	})
+	waitForCondition(t, 30*time.Second, "the quorum side serves the write made after the cut", func() bool {
+		for _, i := range rest {
+			if v, err := localValue(c, i, shardID, key); err == nil && v == value {
+				return true
+			}
+		}
+		return false
+	})
+	return key, value
+}
+
+// localValue reads key from node idx's own state machine (StaleRead), with
+// no quorum: "" when the node has not applied a write of it.
+func localValue(c *testCluster, idx int, shardID uint64, key string) (string, error) {
+	c.hostsMu.RLock()
+	h := c.hosts[idx]
+	c.hostsMu.RUnlock()
+	ctx, cancel := context.WithTimeout(context.Background(), faultReadTimeout)
+	defer cancel()
+	result, err := h.StaleRead(ctx, shardID, encodeKVGet(key))
+	if err != nil {
+		return "", err
+	}
+	if result == nil {
+		return "", nil
+	}
+	v, ok := result.(string)
+	if !ok {
+		return "", fmt.Errorf("StaleRead(%s) returned %T, want string", key, result)
+	}
+	return v, nil
+}
+
+// requireLocalValue is localValue retried for up to faultReadTimeout; it
+// fails the case without a successful read, so a node that cannot be read
+// does not pass for one that missed the write.
+func requireLocalValue(t *testing.T, c *testCluster, idx int, shardID uint64, key string) string {
+	t.Helper()
+	deadline := time.Now().Add(faultReadTimeout)
+	for {
+		v, err := localValue(c, idx, shardID, key)
+		if err == nil {
+			return v
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("node[%d]: no successful StaleRead of %s within %v: %v", idx, key, faultReadTimeout, err)
+		}
+		sleepFor(50 * time.Millisecond)
+	}
 }
 
 // pickFollower waits for a leader and returns a live non-leader node below n,
@@ -1295,10 +1515,145 @@ func pickFollower(t *testing.T, c *testCluster, shardID uint64, n int, draw int)
 	return followers[draw%len(followers)]
 }
 
+// staleReadKey is the key the stale-read probe rewrites and reads back.
+const staleReadKey = "key-0"
+
+// staleReadProbe runs from the moment a cut isolates the old leader, which
+// led oldTerm. Once a majority node leads a later term it writes a fresh
+// value of staleReadKey through the majority side, retrying until a write is
+// acknowledged, and then reads the key from the old leader, still cut off,
+// for as long as the old leader reports that it leads oldTerm, and once more
+// after. Every read is called after the write returned, so the checker orders
+// it after that commit: an old leader that served a read from its own state
+// (a lease it still trusted, a read index it confirmed alone) returns the
+// value the write replaced and fails the case. A refused or timed-out read is
+// the correct outcome and still counts as called.
+//
+// It returns the recorder mark taken as the write returned and the reads:
+// whileLeader+1 of them, unless a stale read or a held lease ended the probe
+// early. whileLeader is the number of reads sent while the old leader still
+// reported that it led. That is no evidence that its lease was tested: it can
+// step down, or refuse the read for another reason, before the lease check.
+// refusals is the evidence: the number of reads for which decisions has the
+// old leader's Raft refusing the lease. A read it served from its lease is an
+// error whatever value it returned: a later term's write was acknowledged
+// before the read was called, so no lease of oldTerm may still be valid.
+func (w *faultWorkload) staleReadProbe(phase, oldLeader int, oldTerm uint64, majority []int, decisions *leaseDecisions) (written int64, reads []*opRecord, whileLeader, refusals int) {
+	w.t.Helper()
+	c := w.cluster
+	clientID := int(w.readers.Add(1))
+	newLeader := -1
+	var newTerm uint64
+	waitForCondition(w.t, failoverTimeout, "a majority node leads a term past the old leader's", func() bool {
+		for _, i := range majority {
+			if v, ok := viewOf(c, i, w.shardID); ok && v.isLeader && v.term > oldTerm {
+				newLeader, newTerm = i, v.term
+				return true
+			}
+		}
+		return false
+	})
+	attempt := 0
+	var value string
+	waitForCondition(w.t, failoverTimeout, "the majority side acknowledges a write of "+staleReadKey, func() bool {
+		node := newLeader
+		if attempt > 0 {
+			node = majority[attempt%len(majority)]
+		}
+		c.hostsMu.RLock()
+		host := c.hosts[node]
+		c.hostsMu.RUnlock()
+		// clientID is new for every probe, so a repeat of the phase writes a
+		// value no earlier probe wrote.
+		value = fmt.Sprintf("probe-%d-%d-%d", phase, clientID, attempt)
+		attempt++
+		return w.put(clientID, node, host, staleReadKey, value) == nil
+	})
+	written = w.recorder.mark()
+	c.hostsMu.RLock()
+	host := c.hosts[oldLeader]
+	c.hostsMu.RUnlock()
+	// Read the old leader for as long as it reports that it leads oldTerm,
+	// and once more after: the loop ends after the first read sent once the
+	// old leader no longer reports that it leads, so the reads number one
+	// more than whileLeader. Every read is called after the write returned.
+	deadline := time.Now().Add(failoverTimeout)
+	for {
+		v, ok := viewOf(c, oldLeader, w.shardID)
+		leading := ok && v.isLeader && v.term == oldTerm
+		if leading && time.Now().After(deadline) {
+			w.t.Fatalf("phase %d: node[%d], cut off, still reports that it leads term %d %v after a write in term %d",
+				phase, oldLeader, oldTerm, failoverTimeout, newTerm)
+		}
+		if leading {
+			whileLeader++
+		}
+		requestKey, err := w.probeGet(clientID, oldLeader, host, staleReadKey)
+		read := w.lastGet(oldLeader, clientID)
+		if read == nil {
+			w.t.Fatalf("the stale-read probe's read on node[%d] was not recorded", oldLeader)
+		}
+		reads = append(reads, read)
+		replica := uint64(oldLeader + 1)
+		decision := decisions.decision(replica, requestKey)
+		refusals += leaseRefusals(w.t, replica, requestKey, decision, leading)
+		if decision == leaseDecisionHeld {
+			w.t.Errorf("phase %d: replica %d, cut off, held a valid lease of term %d for read %d, called after a write in term %d was acknowledged",
+				phase, replica, oldTerm, requestKey, newTerm)
+		}
+		switch {
+		case err != nil:
+		case read.output.Value != value:
+			// One stale read fails the case; the checker sees it too.
+			w.t.Errorf("phase %d: node[%d], cut off (leading=%v), served a stale read of %s: %q, after the majority acknowledged %q",
+				phase, oldLeader, leading, staleReadKey, read.output.Value, value)
+			return written, reads, whileLeader, refusals
+		default:
+			w.t.Logf("phase %d: node[%d], cut off (leading=%v), served %s=%q", phase, oldLeader, leading, staleReadKey, value)
+		}
+		if decision == leaseDecisionHeld {
+			return written, reads, whileLeader, refusals
+		}
+		if !leading {
+			break
+		}
+	}
+	w.t.Logf("phase %d: node[%d] led term %d; node[%d] led term %d and wrote %s=%q; %d reads on the old leader, %d sent while it reported that it led, %d refused by its lease check",
+		phase, oldLeader, oldTerm, newLeader, newTerm, staleReadKey, value, len(reads), whileLeader, refusals)
+	return written, reads, whileLeader, refusals
+}
+
+// lastGet returns the record of the latest get clientID sent to node, or nil.
+func (w *faultWorkload) lastGet(node, clientID int) *opRecord {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for i := len(w.ops) - 1; i >= 0; i-- {
+		if op := w.ops[i]; op.node == node && op.rec.clientID == clientID && op.rec.input.Op == "get" {
+			return op.rec
+		}
+	}
+	return nil
+}
+
 // TestFaults_Partitions cuts live replicas off under load: an isolated
 // leader that keeps believing it leads, a minority/majority split and an
-// asymmetric cut, each chosen and timed by the seed.
+// asymmetric cut, each run once in an order the seed chooses and a fourth
+// phase drawn from them. It runs with ReadIndex reads and with LeaseRead on;
+// every cut outlasts any lease. From the moment the leader is cut off, the
+// case waits for a new leader, rewrites a key through the majority and reads
+// it from the old leader until that one steps down, and once more after (see
+// staleReadProbe). With LeaseRead on, the isolated-leader phase repeats, a
+// bounded number of times, until the old leader's Raft has refused the lease
+// for a probe read; a run in which it never did is skipped, as it did not test
+// the lease. That the old leader still reported that it led when a read was
+// sent does not count: the read may never have reached the lease check.
 func TestFaults_Partitions(t *testing.T) {
+	t.Run("ReadIndex", func(t *testing.T) { runPartitions(t, false) })
+	t.Run("LeaseRead", func(t *testing.T) { runPartitions(t, true) })
+}
+
+// runPartitions is TestFaults_Partitions with LeaseRead set as given.
+func runPartitions(t *testing.T, leaseRead bool) {
 	const (
 		numNodes   = 5
 		numClients = 6
@@ -1313,26 +1668,19 @@ func TestFaults_Partitions(t *testing.T) {
 	// so each phase takes the same draws whatever it observes and a replay
 	// runs the same phases. The leader a phase cuts is the live one; its
 	// replica is logged.
-	type partitionPhase struct {
-		hold time.Duration
-		kind int
-		perm []int
-		to   int
-	}
-	plan := make([]partitionPhase, phases)
+	plan := partitionPlan(rng, phases, numNodes)
 	for p := range plan {
-		plan[p] = partitionPhase{
-			hold: 2*time.Second + time.Duration(rng.Int64N(int64(2*time.Second))),
-			kind: rng.IntN(3),
-			perm: rng.Perm(numNodes),
-			to:   rng.IntN(numNodes - 1),
-		}
 		t.Logf("phase %d plan: %+v", p, plan[p])
 	}
 
+	decisions := installLeaseDecisions(t)
 	cluster := newTestCluster(t, numNodes)
 	t.Cleanup(cluster.close)
-	cluster.startShard(shardID)
+	cluster.startShardWithConfig(shardID, func(sid, rid uint64) config.Config {
+		c := config.Config{ShardID: sid, ReplicaID: rid, LeaseRead: leaseRead}
+		c.SetDefaults()
+		return c
+	})
 	cluster.waitForClusterLeader(shardID, leaderElectionTimeout)
 	startLeaderTermGuard(t, cluster, shardID)
 	recorder := &opRecorder{}
@@ -1340,20 +1688,64 @@ func TestFaults_Partitions(t *testing.T) {
 
 	w := startFaultWorkload(t, cluster, shardID, numClients, numKeys, recorder)
 
+	// isolateLeader cuts the live leader off for at least ph.hold, runs the
+	// stale-read probe against it and rejoins it. It returns the number of
+	// probe reads for which the old leader's lease check found no valid lease.
+	isolateLeader := func(p, attempt int, ph partitionPhase) int {
+		leader := cluster.waitForClusterLeader(shardID, failoverTimeout)
+		rest := otherNodes(numNodes, []int{leader})
+		r := uint64(leader + 1)
+		lv, ok := viewOf(cluster, leader, shardID)
+		if !ok || !lv.isLeader {
+			t.Fatalf("phase %d: node[%d] did not report that it leads before the cut", p, leader)
+		}
+		t.Logf("phase %d (attempt %d): isolate leader replica %d (term %d) for at least %v (LeaseRead=%v)",
+			p, attempt, r, lv.term, ph.hold, leaseRead)
+		netfault.Isolate(r)
+		cutAt := time.Now()
+		requireInstalled(t)
+		end := w.phase(fmt.Sprintf("%d.%d: isolate leader replica %d", p, attempt, r), rest, []int{leader})
+		written, reads, whileLeader, refusals := w.staleReadProbe(p, leader, lv.term, rest, decisions)
+		for _, read := range reads {
+			if read.callSeq <= written {
+				t.Fatalf("phase %d: a read on the old leader was called at %d, not after the write returned at %d",
+					p, read.callSeq, written)
+			}
+		}
+		if !t.Failed() && len(reads) != whileLeader+1 {
+			t.Fatalf("phase %d: the probe sent %d reads on the old leader, %d of them while it led: not one read after the step-down",
+				p, len(reads), whileLeader)
+		}
+		holdCut(t, cluster, shardID, []int{leader}, rest, ph.hold-time.Since(cutAt))
+		if held := time.Since(cutAt); held <= partitionLeaseCeiling {
+			t.Fatalf("phase %d: the cut stood %v, not past the lease ceiling %v", p, held, partitionLeaseCeiling)
+		}
+		end()
+		netfault.Rejoin(r)
+		return refusals
+	}
+
+	// With LeaseRead on, a run tests the lease only if the old leader's Raft
+	// refused it for a probe read; until it has, an isolated-leader phase is
+	// repeated, up to leaseAttempts runs of each. With LeaseRead off the same
+	// record says only that the read went to the quorum round.
+	const leaseAttempts = 4
+	probes, refusals, leaseRepeats := 0, 0, 0
 	for p, ph := range plan {
 		sleepFor(time.Second)
 		switch ph.kind {
 		case 0:
-			leader := cluster.waitForClusterLeader(shardID, failoverTimeout)
-			rest := otherNodes(numNodes, []int{leader})
-			r := uint64(leader + 1)
-			t.Logf("phase %d: isolate leader replica %d for at least %v", p, r, ph.hold)
-			netfault.Isolate(r)
-			requireInstalled(t)
-			end := w.phase(fmt.Sprintf("%d: isolate leader replica %d", p, r), rest, []int{leader})
-			holdCut(t, cluster, shardID, []int{leader}, rest, ph.hold)
-			end()
-			netfault.Rejoin(r)
+			for attempt := 0; ; attempt++ {
+				probes++
+				refusals += isolateLeader(p, attempt, ph)
+				if !repeatLeasePhase(leaseRead, refusals, attempt, leaseAttempts) {
+					break
+				}
+				leaseRepeats++
+				t.Logf("phase %d: no probe read has been refused by the old leader's lease check yet; repeating the isolated-leader phase", p)
+				cluster.waitForClusterLeader(shardID, failoverTimeout)
+				sleepFor(time.Second)
+			}
 		case 1:
 			cut, rest := ph.perm[:numNodes/2], ph.perm[numNodes/2:]
 			minority, majority := replicas(cut), replicas(rest)
@@ -1374,7 +1766,7 @@ func TestFaults_Partitions(t *testing.T) {
 			to := otherNodes(numNodes, []int{leader})[ph.to]
 			from, toR := uint64(leader+1), uint64(to+1)
 			t.Logf("phase %d: block link %d->%d for %v", p, from, toR, ph.hold)
-			dropped := netfault.Injected().Partitioned
+			dropped := netfault.CutDropped(from, toR)
 			netfault.BlockLink(from, toR)
 			requireInstalled(t)
 			end := w.phase(fmt.Sprintf("%d: block link %d->%d", p, from, toR), nil, []int{to})
@@ -1382,17 +1774,30 @@ func TestFaults_Partitions(t *testing.T) {
 				t.Fatalf("link %d->%d is not blocked", from, toR)
 			}
 			sleepFor(ph.hold)
-			if netfault.Injected().Partitioned == dropped {
-				t.Fatalf("netfault dropped no message on the blocked link %d->%d", from, toR)
+			if netfault.CutDropped(from, toR) == dropped {
+				t.Fatalf("netfault dropped no message on the blocked link %d->%d itself", from, toR)
 			}
 			end()
 			netfault.HealLink(from, toR)
 		}
 		cluster.waitForClusterLeader(shardID, failoverTimeout)
 	}
+	if probes == 0 {
+		t.Fatalf("no phase isolated the leader, so no read was sent to a cut-off leader")
+	}
+	if leaseRead {
+		t.Logf("in %d isolated-leader probes the old leader's lease check refused %d reads; the phase was repeated %d times",
+			probes, refusals, leaseRepeats)
+	} else {
+		t.Logf("in %d isolated-leader probes the old leader sent %d reads to the quorum round (LeaseRead off)", probes, refusals)
+	}
 
-	w.stop(testDur, noLinkFaults)
+	w.stop(testDur, noLinkFaults, numNodes)
 	checkLinearizability(t, recorder, faultFloor(numClients, testDur/2))
+	if leaseRead && refusals == 0 {
+		t.Skipf("no probe read was refused by the old leader's lease check, in %d isolated-leader probes (%d repeats): this run did not test the lease",
+			probes, leaseRepeats)
+	}
 }
 
 // TestFaults_LossDelayReorder puts a seeded loss, delay, duplicate and
@@ -1418,11 +1823,10 @@ func TestFaults_LossDelayReorder(t *testing.T) {
 	faultEveryLink(t, rng, numNodes, 0.10, 0.10, 3*time.Millisecond, 15*time.Millisecond)
 
 	w := startFaultWorkload(t, cluster, shardID, numClients, numKeys, recorder)
-	// The plans stay on every link until the observation window, so the
-	// inversions are read while they stand: stop clears them.
-	sleepFor(testDur - faultObserveWindow)
-	requireInversions(t, numNodes)
-	w.stop(testDur, lossyLinks)
+	// The plans stay on every link until the observation window; stop
+	// requires the jitter to have reordered what a receiver got before it
+	// clears them.
+	w.stop(testDur, lossyLinks, numNodes)
 	checkLinearizability(t, recorder, faultFloor(numClients, testDur))
 }
 
@@ -1471,7 +1875,9 @@ func TestFaults_MembershipChurn(t *testing.T) {
 	commitsPast(t, cluster, shardID, func() int { return cluster.findLeader(shardID) })
 	end()
 
-	w.stop(testDur, lossyLinks)
+	// stop requires the link jitter to have reordered what a receiver got,
+	// as in TestFaults_LossDelayReorder; numNodes+1 counts the added node.
+	w.stop(testDur, lossyLinks, numNodes+1)
 	checkLinearizability(t, recorder, faultFloor(numClients, testDur-4*time.Second))
 }
 
@@ -1510,7 +1916,9 @@ func TestFaults_SnapshotRecovery(t *testing.T) {
 	w.readBack(idx)
 	end()
 
-	w.stop(testDur, losslessLinks)
+	// stop requires the other links' jitter to have reordered what a
+	// receiver got.
+	w.stop(testDur, losslessLinks, numNodes)
 	checkLinearizability(t, recorder, faultFloor(numClients, testDur/2))
 }
 
@@ -1552,7 +1960,8 @@ func TestFaults_LeadershipTransfer(t *testing.T) {
 		end()
 	}
 
-	w.stop(testDur, lossyLinks)
+	// stop requires the link jitter to have reordered what a receiver got.
+	w.stop(testDur, lossyLinks, numNodes)
 	checkLinearizability(t, recorder, faultFloor(numClients, testDur/2))
 }
 
@@ -1642,10 +2051,9 @@ func TestFaults_AllAtOnce(t *testing.T) {
 	commitsPast(t, cluster, shardID, func() int { return cluster.findLeader(shardID) })
 	end()
 
-	// The link jitter must have reordered what a receiver got, as in
-	// TestFaults_LossDelayReorder; numNodes+1 counts the added node.
-	requireInversions(t, numNodes+1)
-	w.stop(testDur, lossyLinks)
+	// stop requires the link jitter to have reordered what a receiver got,
+	// as in TestFaults_LossDelayReorder; numNodes+1 counts the added node.
+	w.stop(testDur, lossyLinks, numNodes+1)
 	checkLinearizability(t, recorder, faultFloor(numClients, testDur/4))
 }
 
@@ -1653,6 +2061,83 @@ func TestFaults_AllAtOnce(t *testing.T) {
 // evidence isolateUntilSnapshot waits for needs a recovery that began after
 // the mark AND installed a snapshot above the index the replica rejoined at:
 // a recovery from an older snapshot does not satisfy it.
+// TestFaults_RecoveryWindow_CountsCutAttemptInFlight checks that window counts
+// as an attempt at the cut every operation sent to a cut node that overlaps
+// the window, including one already in flight when the cut began, and none
+// that ended before the window or was called after it. It starts no cluster,
+// so NETFAULT_EVIDENCE_RUN runs it in the pull-request gate.
+func TestFaults_RecoveryWindow_CountsCutAttemptInFlight(t *testing.T) {
+	const cutNode, servingNode = 3, 1
+	op := func(node int, id int, callSeq, endSeq int64) faultOp {
+		return faultOp{node: node, rec: &opRecord{id: id, callSeq: callSeq, endSeq: endSeq, determinate: endSeq != 0}}
+	}
+	w := &faultWorkload{recorder: &opRecorder{}}
+	w.ops = []faultOp{
+		op(cutNode, 1, 5, 0),       // in flight at the cut, never returned: attempt
+		op(cutNode, 2, 5, 12),      // in flight at the cut, returned within it: attempt
+		op(cutNode, 3, 5, 8),       // returned before the cut: not an attempt
+		op(cutNode, 4, 15, 0),      // called within the window: attempt
+		op(cutNode, 5, 25, 30),     // called after the window: not an attempt
+		op(servingNode, 6, 12, 18), // served within the window
+	}
+	p := faultPhase{name: "cut", begin: 10, end: 20, serving: []int{servingNode}, cut: []int{cutNode}}
+	kept := map[int]bool{1: true, 2: true, 3: true, 4: true, 5: true, 6: true}
+	served, attempts := w.window(p, kept)
+	if served != 1 || attempts != 3 {
+		t.Errorf("window = served %d, attempts %d; want served 1, attempts 3", served, attempts)
+	}
+}
+
+// failRecorder is an inversionReporter that records a failure.
+type failRecorder struct {
+	failed bool
+	msgs   []string
+}
+
+func (r *failRecorder) Helper()             {}
+func (r *failRecorder) Logf(string, ...any) {}
+func (r *failRecorder) Errorf(f string, a ...any) {
+	r.failed = true
+	r.msgs = append(r.msgs, fmt.Sprintf(f, a...))
+}
+
+// TestFaults_Inversions_JudgedOverTheWholeFaultWindow checks that a case with
+// link faults is judged on reordering over its whole fault window: a link that
+// reorders only late in the window passes, a window with no reordering fails,
+// and a case without link faults is not judged. It starts no cluster.
+func TestFaults_Inversions_JudgedOverTheWholeFaultWindow(t *testing.T) {
+	const late = 100 * time.Millisecond
+	const replicas = 3
+	minRun := faultObserveWindow + late
+
+	w := &faultWorkload{start: time.Now()}
+	var lateReorder failRecorder
+	w.awaitFaultsEnd(&lateReorder, minRun, lossyLinks, replicas, func(from, to uint64) uint64 {
+		if from == 2 && to == 3 && time.Since(w.start) >= late {
+			return 1
+		}
+		return 0
+	})
+	if lateReorder.failed {
+		t.Errorf("a reordering late in the fault window was not counted: %v", lateReorder.msgs)
+	}
+
+	none := func(from, to uint64) uint64 { return 0 }
+	w = &faultWorkload{start: time.Now()}
+	var noReorder failRecorder
+	w.awaitFaultsEnd(&noReorder, minRun, losslessLinks, replicas, none)
+	if !noReorder.failed {
+		t.Error("a fault window with link faults and no reordering passed")
+	}
+
+	w = &faultWorkload{start: time.Now()}
+	var partitionsOnly failRecorder
+	w.awaitFaultsEnd(&partitionsOnly, minRun, noLinkFaults, replicas, none)
+	if partitionsOnly.failed {
+		t.Errorf("a case without link faults was judged on reordering: %v", partitionsOnly.msgs)
+	}
+}
+
 func TestFaults_RecoveryCounter_OldSnapshotIsNotEvidence(t *testing.T) {
 	const self, peer, serialMark = 3, 1, 10
 	var c recoveryCounter
@@ -1672,6 +2157,48 @@ func TestFaults_RecoveryCounter_OldSnapshotIsNotEvidence(t *testing.T) {
 	}
 	if c.recoveredSince(fresh, atEnd, serialMark, self) {
 		t.Fatal("a recovery begun before the mark counted")
+	}
+}
+
+// TestFaults_PostCutWriteReachesAnUncutNode shows the evidence holdCut takes
+// is not vacuous: with no cut, the write ackPostCutWrite makes through some
+// nodes is applied and read back on the others, so a cut node that lacks it
+// missed an entry rather than a read that can never see one.
+func TestFaults_PostCutWriteReachesAnUncutNode(t *testing.T) {
+	const shardID = 1
+	cluster := newTestCluster(t, 3)
+	t.Cleanup(cluster.close)
+	cluster.startShard(shardID)
+	cluster.waitForClusterLeader(shardID, leaderElectionTimeout)
+	key, value := ackPostCutWrite(t, cluster, shardID, []int{0, 1})
+	waitForCondition(t, 30*time.Second, "the node outside rest applies the write", func() bool {
+		return requireLocalValue(t, cluster, 2, shardID, key) == value
+	})
+	if got := requireLocalValue(t, cluster, 2, shardID, "cut-evidence-never-written"); got != "" {
+		t.Fatalf("a key never written read back as %q, want empty", got)
+	}
+}
+
+// TestFaults_HoldCut_WriteCheckFailsWithDeliveryOn shows that the write check
+// of holdCut can fail: with every message delivered, the node taken for the
+// cut side applies the write made after the cut, and cutEvidence says so.
+func TestFaults_HoldCut_WriteCheckFailsWithDeliveryOn(t *testing.T) {
+	const shardID = 1
+	netfault.Heal()
+	t.Cleanup(netfault.Heal)
+	if n := netfault.BlockedCount(); n != 0 {
+		t.Fatalf("%d faults are installed after Heal, want 0", n)
+	}
+	cluster := newTestCluster(t, 3)
+	t.Cleanup(cluster.close)
+	cluster.startShard(shardID)
+	cluster.waitForClusterLeader(shardID, leaderElectionTimeout)
+	// cutEvidence waits until the quorum side has applied more than cutMargin
+	// further entries.
+	startFaultWorkload(t, cluster, shardID, 6, 12, &opRecorder{})
+	err := cutEvidence(t, cluster, shardID, []int{2}, []int{0, 1}, 3*time.Second)
+	if !errors.Is(err, errCutWriteApplied) || !strings.Contains(err.Error(), "node[2]") {
+		t.Fatalf("cutEvidence with every message delivered = %v, want node[2] and %q", err, errCutWriteApplied)
 	}
 }
 
