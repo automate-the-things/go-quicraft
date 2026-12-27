@@ -1975,7 +1975,7 @@ func configChangeMaybeSubmitted(err error) bool {
 // producer is raft.ErrPendingConfigChange, which Host.translateProposalError
 // maps and documents as retryable -- nothing entered the log, so re-proposing
 // once the pending change commits succeeds. An add of a voter the leader gave
-// up on (quicraft.ErrVoterNotCaughtUp) reads the same, and a second add goes
+// up on (quicraft.ErrCatchUp) reads the same, and a second add goes
 // on with the replica, which is a non-voting member by then. It is NOT retried by the proposal
 // helpers, where ErrRejected is also what an expired session maps to.
 //

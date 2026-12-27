@@ -263,7 +263,7 @@ Each `Sync*` call has an async `Request*` form returning a `*RequestState`.
    current leader, or every member, is safest.
 2. On the leader, add it with the matching `...WithIdentity` call. The add of a
    voter returns once the replica has caught up and votes, or with
-   `*VoterNotCaughtUpError` while it is still an observer; see
+   `*CatchUpError` while it is still an observer; see
    [add a voting member](../membership-changes/user.md#add-a-voting-member).
 3. `host.IsShardJoining(shardID)` on the new node turns false once it has
    received its first snapshot. A joiner that catches up from the log without a
