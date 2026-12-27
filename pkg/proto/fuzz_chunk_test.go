@@ -24,9 +24,7 @@ import (
 // FuzzSnapshotChunkUnmarshalCrash fuzzes the decoder that parses
 // attacker-supplied snapshot frames off the wire.
 //
-// SnapshotChunk.UnmarshalFrom had ZERO fuzz coverage anywhere in the
-// repository — neither here nor in pkg/internal/transport — while being the
-// most branch-dense network-facing decoder in the package: it parses an
+// SnapshotChunk.UnmarshalFrom parses an
 // embedded Membership, an optional SnapshotFile, a 4096-bounded Filepath, a
 // zero-copy Data payload, a BinVer gate and a ChunkSize cross-check, on a
 // buffer whose length comes from a frame header the peer controls
@@ -65,8 +63,9 @@ func FuzzSnapshotChunkUnmarshalCrash(f *testing.F) {
 	})
 }
 
-// FuzzSnapshotChunkRoundTrip pins that every field survives a round trip,
-// including the ones the crash target above cannot observe.
+// FuzzSnapshotChunkRoundTrip pins that ShardID, ReplicaID, Index, Term,
+// Filepath, HasFileInfo and Data survive a round trip, which the crash target
+// above cannot observe.
 func FuzzSnapshotChunkRoundTrip(f *testing.F) {
 	f.Add(uint64(1), uint64(2), uint64(10), uint64(3), "/snap.dat", []byte("data"), true)
 	f.Add(uint64(0), uint64(0), uint64(0), uint64(0), "", []byte{}, false)
@@ -79,8 +78,8 @@ func FuzzSnapshotChunkRoundTrip(f *testing.F) {
 		if uint64(len(data)) > uint64(MaxSnapshotChunkDataLen) {
 			data = data[:MaxSnapshotChunkDataLen]
 		}
-		// A NUL or path-traversal filepath is rejected by design, not a
-		// round-trip failure; keep the input inside the accepted domain.
+		// A filepath with a NUL byte is skipped. The codec itself checks only
+		// the length of the path.
 		if strings.ContainsAny(filepath, "\x00") {
 			return
 		}
