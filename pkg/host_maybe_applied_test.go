@@ -199,6 +199,12 @@ func TestMaybeAppliedHostRefusalsBeforeRaft(t *testing.T) {
 			},
 			want: ErrShardNotFound,
 		},
+		"cancelled context": {
+			refuse: func(t *testing.T, h *Host) error {
+				return maybeAppliedPropose(cancelledContext(), t, h, []byte("cancelled"))
+			},
+			want: ErrCanceled,
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			h := newTestHost(t)
