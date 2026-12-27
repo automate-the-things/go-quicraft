@@ -406,8 +406,10 @@ func crashPhaseMidBatch(t *testing.T, h *crashDurHarness) {
 // crashPhaseMidBatchRotation acks ONE batch large enough to rotate INSIDE
 // itself, then cuts power.
 //
-// This is the state no other phase in this suite produces, and it is the only
-// one in which the rotation's own fsyncs are load-bearing. SaveState sets
+// This is the state no other phase in this suite produces: the outgoing segment
+// also holds entry data that was not synced. (Between batches the rotation's
+// fsyncs still protect the last sync mark, see
+// TestWALCrashDurability_ClosingMarkIsDurable.) SaveState sets
 // batchMode, which suppresses writeRecord's inline sync (db.go), and syncSegment
 // flushes only s.activeSegment — so when a batch rotates part-way through, the
 // OUTGOING segment is flushed only by the rotation: the Sync in rotateSegment

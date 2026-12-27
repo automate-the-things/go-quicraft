@@ -406,7 +406,7 @@ func TestEntryFieldCount(t *testing.T) {
 // case: Compression zero means "uncompressed", so a snappy artifact is handed
 // to the state machine as garbage; Epoch zero means "plaintext", so ciphertext
 // is handed to it raw; FileSize zero disagrees with a non-empty artifact on
-// disk, so the send path refuses to ship it.
+// disk, so the send path refuses to ship a plaintext snapshot.
 //
 // The counts differ on purpose. proto.Snapshot carries the identity pair
 // ShardID/ReplicaID, which has no logdb counterpart (LogDB keys records by
