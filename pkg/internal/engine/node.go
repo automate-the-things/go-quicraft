@@ -112,8 +112,8 @@ const defaultReadIndexQueueSize = 4096
 // pipeline and the commitPending atomic flag. At any point in time,
 // exactly one worker tier owns the node's mutable state.
 //
-// The inboxC channel is the exception: it is written by the transport
-// (any goroutine) and read by the step worker. The buffered channel
+// The inboxQ queue is the exception: it is written by the transport
+// (any goroutine) and drained by the step worker. The queue's own locking
 // provides the synchronization boundary.
 //
 // The commitPending and lastApplied fields are cache-line padded to

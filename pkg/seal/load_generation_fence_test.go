@@ -171,6 +171,12 @@ func TestLoadGenerationFenceSupersedesEarlierLoader(t *testing.T) {
 	if _, err := first.EncryptWithContext(nil, []byte("x"), []byte("ctx")); !errors.Is(err, ErrBarrierSuperseded) {
 		t.Fatalf("EncryptWithContext on a superseded barrier returned %v", err)
 	}
+	if _, _, err := first.EncryptWithEpochContext(nil, []byte("x"), []byte("ctx")); !errors.Is(err, ErrBarrierSuperseded) {
+		t.Fatalf("EncryptWithEpochContext on a superseded barrier returned %v", err)
+	}
+	if _, _, err := first.EncryptWithEpochPinnedContext(nil, []byte("x"), []byte("ctx")); !errors.Is(err, ErrBarrierSuperseded) {
+		t.Fatalf("EncryptWithEpochPinnedContext on a superseded barrier returned %v", err)
+	}
 	// Writing the blob is refused too: rotating or purging would stamp this
 	// instance's stale state over the winner's claim.
 	if _, err := first.Rotate(context.Background()); !errors.Is(err, ErrBarrierSuperseded) {

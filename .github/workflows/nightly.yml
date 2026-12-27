@@ -210,7 +210,7 @@ jobs:
       # download).
       - name: Install Trivy (Gitea)
         if: github.server_url != 'https://github.com'
-        run: curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin
+        run: scripts/install-trivy.sh /usr/local/bin
 
       - name: Trivy gate (Gitea)
         if: github.server_url != 'https://github.com'

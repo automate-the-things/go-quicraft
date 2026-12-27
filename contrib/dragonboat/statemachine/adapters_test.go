@@ -1055,6 +1055,8 @@ func TestAdapterErrors_MessageAndUnwrap(t *testing.T) {
 	}{
 		{"update", &AdapterUpdateError{Index: 123, Cause: updateCause}, updateCause,
 			"statemachine adapter: update failed at index: 123: boom"},
+		{"update without an index", &AdapterUpdateError{Cause: updateCause}, updateCause,
+			"statemachine adapter: update failed: boom"},
 		{"lookup", &AdapterLookupError{Cause: lookupCause}, lookupCause,
 			"statemachine adapter: lookup failed: bad query"},
 		{"snapshot save", &AdapterSnapshotSaveError{Cause: saveCause}, saveCause,
@@ -1078,13 +1080,6 @@ func TestAdapterErrors_MessageAndUnwrap(t *testing.T) {
 				t.Error("Unwrap did not return the cause")
 			}
 		})
-	}
-}
-
-func TestUitoa_Zero(t *testing.T) {
-	result := uitoa(0)
-	if result != "0" {
-		t.Errorf("expected %q, got %q", "0", result)
 	}
 }
 

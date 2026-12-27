@@ -231,9 +231,11 @@ passphrase is that key's protection, not a lesser secret, so accepting it in a
 plain `[]byte` would protect the wrong half. `Credentials.Secret` is a
 `enclave.Sealed` for every strategy method.
 
-Every root-key method derives straight from the credential's sealed passphrase
-rather than building a temporary inner strategy from a plain slice, so a
-FIPS-unapproved KDF is refused at `DeriveKey`.
+Every root-key method of a deferred strategy derives straight from the
+credential's sealed passphrase rather than building a temporary inner strategy
+from a plain slice. A strategy built with a passphrase uses its own sealed copy
+and ignores the credential. The constructors that can return an error refuse a
+FIPS-unapproved KDF; `DeriveKey` refuses it again.
 
 The `Barrier` calls the `[]byte` root-key pair, never the protected one, so in
 `Barrier.Unseal` the root key passes through the heap slice `UnsealRootKey`
@@ -263,7 +265,9 @@ what reconstruction uses, so a share string is self-contained. No function
 compares the two: a share whose `Index` was changed still combines, under its `x`.
 
 `parseRawShare` is the single copy of these rules, shared by every
-reconstruction path, so they can never diverge on which shares they accept.
+reconstruction path. The base64 text before it is not judged alike:
+`CombineBytes` ignores carriage returns and line feeds in a value, and a
+`ProtectedShare` refuses them. Trim a value read from a file first.
 
 ## 3. Invariants
 

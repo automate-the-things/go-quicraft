@@ -24,6 +24,7 @@ import (
 	"time"
 
 	quicraft "github.com/jeremyhahn/go-quicraft/pkg"
+	"github.com/jeremyhahn/go-quicraft/test/applyorder"
 	"github.com/jeremyhahn/go-quicraft/test/proposer"
 )
 
@@ -139,7 +140,7 @@ func growShrinkWrite(ctx context.Context, t *testing.T, c *testCluster, shardID 
 	for i := range n {
 		key := fmt.Sprintf("%s-%03d", prefix, i)
 		value := "val-" + key
-		proposeToLeader(t, c, shardID, encodeKVPut(key, value), growShrinkLeft(ctx, t, failoverTimeout))
+		proposeToLeader(t, c, shardID, applyorder.EncodeKVPut(key, value), growShrinkLeft(ctx, t, failoverTimeout))
 		acked[key] = value
 	}
 }

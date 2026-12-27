@@ -21,6 +21,8 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+
+	"github.com/jeremyhahn/go-quicraft/test/applyorder"
 )
 
 // execShard is the one shard every test in this file starts.
@@ -179,7 +181,7 @@ func TestIntegration_LeaderExec_AppendsNoLogEntry(t *testing.T) {
 		leaderIdx := cluster.waitForClusterLeader(execShard, failoverTimeout)
 		proposeCtx, proposeCancel := context.WithTimeout(context.Background(), defaultTimeout)
 		//quicraft:direct-propose one attempt: a retry could append a second entry
-		rs, err := cluster.hosts[leaderIdx].Propose(proposeCtx, execShard, encodeKVPut(fmt.Sprintf("control-%d", round), "ok"))
+		rs, err := cluster.hosts[leaderIdx].Propose(proposeCtx, execShard, applyorder.EncodeKVPut(fmt.Sprintf("control-%d", round), "ok"))
 		if err == nil {
 			// Propose returns before the entry is in any log.
 			_, err = rs.Wait(proposeCtx)

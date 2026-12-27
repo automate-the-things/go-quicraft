@@ -16,11 +16,11 @@ package transport
 
 import (
 	"bytes"
-	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"io"
 	"testing"
 	"time"
@@ -587,98 +587,57 @@ func TestConnectionReceiveWindowDerivedFromMessageBudget(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// 0-RTT snapshot rejection (recv.go processSnapshotHeader)
+// Enable0RTT yields no early data: no session is resumed between members
 // ---------------------------------------------------------------------------
 
-// TestSnapshotOver0RTTRejected pins the replay policy end to end: 0-RTT data is
-// replayable per RFC 9001 §8, and the snapshot path persists to disk and feeds
-// InstallSnapshot into raft, so unlike an idempotent Raft RPC it must not run
-// on early data. The check is defense-in-depth (0-RTT is default-off), which is
-// exactly why it needs a test — nothing else would notice it regressing.
-func TestSnapshotOver0RTTRejected(t *testing.T) {
+// TestEnable0RTTYieldsNoEarlyData: with Enable0RTT on, a dialer that keeps a
+// session cache and dials early gets neither a resumed session nor early data
+// from the member's listener (its TLS and QUIC configs), because a member
+// sends no session ticket and early data needs one. The control proves the
+// dialer would send early data to a stand-in that sends it a ticket.
+func TestEnable0RTTYieldsNoEarlyData(t *testing.T) {
 	mtls := testMTLSConfig(t)
-	rec := &dropRecorder{}
 	receiver, err := NewQUICTransport(Config{
 		ListenAddress: "127.0.0.1:0",
 		DeploymentID:  42,
 		MTLSConfig:    mtls,
 		Enable0RTT:    true,
-		Metrics:       rec,
 	}, newTestHandler(), registry.NewRegistry())
 	if err != nil {
 		t.Fatalf("NewQUICTransport: %v", err)
 	}
-	if err := receiver.Start(); err != nil {
-		t.Fatalf("receiver.Start: %v", err)
+	if !receiver.quicCfg.Allow0RTT {
+		t.Fatal("Enable0RTT did not reach the QUIC config; the test would show nothing")
 	}
-	defer receiver.Stop()
-	receiver.snapshotRecv.metrics = rec
-
 	pair, err := buildMTLSTLS(mtls, nil)
 	if err != nil {
 		t.Fatalf("buildMTLSTLS: %v", err)
 	}
-	addr := receiver.Addr().String()
-	qcfg := &quic.Config{
-		MaxIdleTimeout:       10 * time.Second,
-		HandshakeIdleTimeout: 5 * time.Second,
-		Allow0RTT:            true,
+	qcfg := &quic.Config{MaxIdleTimeout: 10 * time.Second, HandshakeIdleTimeout: 5 * time.Second, Allow0RTT: true}
+
+	// Control: the stand-in pair, which sends and keeps tickets, resumes
+	// with early data on the second dial.
+	addr, states := listenEcho(t, ticketServer(pair.server), qcfg)
+	cc, cache := cachingClient(pair.client)
+	echoDial(t, quic.DialAddrEarly, addr, cc, qcfg, states)
+	select {
+	case <-cache.put:
+	default:
+		t.Fatal("control: the stand-in server sent no session ticket")
+	}
+	c, _ := echoDial(t, quic.DialAddrEarly, addr, cc, qcfg, states)
+	if !c.TLS.DidResume || !c.Used0RTT {
+		t.Fatalf("control: the stand-ins did not resume with early data (resumed %v, early data %v)", c.TLS.DidResume, c.Used0RTT)
 	}
 
-	// First connection: completes a full handshake so the server issues a
-	// session ticket the client caches. The ticket arrives shortly AFTER the
-	// handshake, so the connection is held open until the client cache holds
-	// it (keyed by the SNI DialAddrEarly derives from the address).
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	warm, err := quic.DialAddrEarly(ctx, addr, pair.client, qcfg)
-	if err != nil {
-		t.Fatalf("warm-up dial: %v", err)
+	addr, states = listenEcho(t, receiver.listenerTLS(), receiver.quicCfg)
+	cc, cache = cachingClient(pair.client)
+	for i := 1; i <= 3; i++ {
+		c, srv := echoDial(t, quic.DialAddrEarly, addr, cc, qcfg, states)
+		wantFullHandshake(t, fmt.Sprintf("dial %d", i), c, srv)
+		if c.Used0RTT || srv.Used0RTT {
+			t.Fatalf("dial %d: early data was used (client %v, server %v)", i, c.Used0RTT, srv.Used0RTT)
+		}
 	}
-	<-warm.HandshakeComplete()
-	pollUntil(t, 5*time.Second, 5*time.Millisecond, "no session ticket cached after the warm-up handshake",
-		func() bool {
-			_, ok := pair.client.ClientSessionCache.Get("127.0.0.1")
-			return ok
-		})
-	_ = warm.CloseWithError(0, "warm-up done")
-
-	// Resumed connection: the snapshot header is written BEFORE the handshake
-	// completes, so it travels as replayable early data.
-	early, err := quic.DialAddrEarly(ctx, addr, pair.client, qcfg)
-	if err != nil {
-		t.Fatalf("early dial: %v", err)
-	}
-	defer func() { _ = early.CloseWithError(0, "done") }()
-
-	stream, err := early.OpenStreamSync(ctx)
-	if err != nil {
-		t.Fatalf("OpenStreamSync: %v", err)
-	}
-	hdr := SnapshotHeader{ShardID: 3, ReplicaID: 2, Index: 100, Term: 5, ChunkCount: 1}
-	var hdrBuf [SnapshotHeaderSize]byte
-	if _, marshalErr := hdr.MarshalTo(hdrBuf[:]); marshalErr != nil {
-		t.Fatalf("header MarshalTo: %v", marshalErr)
-	}
-	if writeErr := WriteFrame(stream, hdrBuf[:], FlagSnapshot); writeErr != nil {
-		t.Fatalf("WriteFrame: %v", writeErr)
-	}
-
-	<-early.HandshakeComplete()
-	if !early.ConnectionState().Used0RTT {
-		t.Fatal("resumption did not use 0-RTT; the replay-policy path cannot be exercised")
-	}
-
-	pollUntil(t, 10*time.Second, 20*time.Millisecond,
-		"snapshot arriving over 0-RTT was not rejected under the replay policy",
-		func() bool {
-			for _, r := range rec.rejects() {
-				// Counted unattributed: the transfer is refused before its
-				// sender was authorized, so the shard it names is unverified.
-				if r.reason == string(snapshotRejectPolicy) && r.shardID == 0 {
-					return true
-				}
-			}
-			return false
-		})
+	wantNoTicket(t, cache)
 }

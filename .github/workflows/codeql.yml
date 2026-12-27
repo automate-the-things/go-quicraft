@@ -1,4 +1,6 @@
-# codeql-template: v1.2 — CodeQL on main, in the merge queue and weekly, never on a pull request.
+# codeql-template: v1.4 — CodeQL on main, in the merge queue and weekly, never on a pull request.
+# v1.4 (2026-12-26): a push to main that changes documentation
+# only starts no run; the merge queue and the weekly run are unchanged.
 # v1.2 (2026-12-09, owner decision ruling 1878): CodeQL also runs in the
 # merge queue (`merge_group`, checks_requested), so a queued change is
 # scanned before it reaches main; the push to main, the weekly schedule and
@@ -31,6 +33,10 @@ name: CodeQL
 on:
   push:
     branches: [main]
+    # A push that changes documentation only starts no run
+    # (2026-12-26). The same rule as ci.yml's DOCS_ONLY_PATTERN;
+    # testdata/ci-docs-push-tests.py compares the two.
+    paths-ignore: ['**.md', 'docs/**']
   # v1.2 (ruling 1878): every merge queue entry, before it reaches main.
   merge_group:
     types: [checks_requested]
@@ -100,7 +106,8 @@ jobs:
   failure-issue:
     name: Failure issue
     needs: [analyze]
-    if: ${{ always() && github.server_url == 'https://github.com' && github.event_name == 'schedule' }}
+    # v1.3: not when analyze was skipped (no run to report on), as repositories carry it.
+    if: ${{ always() && github.server_url == 'https://github.com' && github.event_name == 'schedule' && needs.analyze.result != 'skipped' }}
     permissions:
       issues: write
     uses: ./.github/workflows/failure-issue.yml

@@ -24,6 +24,8 @@
   drops the revocations of the other configured CRLs (#1475). A CRL refused
   for its scope adds no revocation, and an entry with reason removeFromCRL
   is never a revocation.
+- The three errors named above are internal: they appear in error text and
+  logs, and callers cannot match them with `errors.Is` or `errors.As`.
 - A CRL file with an unparsable block now counts as failed while its valid
   blocks' revocations are kept (#1475).
 - Under enforcement, a CRL reload marks the revocation set not current at

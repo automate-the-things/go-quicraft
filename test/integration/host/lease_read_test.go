@@ -29,6 +29,7 @@ import (
 
 	quicraft "github.com/jeremyhahn/go-quicraft/pkg"
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
+	"github.com/jeremyhahn/go-quicraft/test/applyorder"
 )
 
 // ---------------------------------------------------------------------------
@@ -112,7 +113,7 @@ func TestHostAPI_LeaseRead_MonotonicReadsAfterLeaderFailover(t *testing.T) {
 		key := fmt.Sprintf("failover-key-%03d", i)
 		value := fmt.Sprintf("failover-val-%03d", i)
 
-		proposeToLeader(t, cluster, shardID, encodeKVPut(key, value), defaultTimeout)
+		proposeToLeader(t, cluster, shardID, applyorder.EncodeKVPut(key, value), defaultTimeout)
 	}
 
 	// Wait for the last entry to replicate to all live nodes.
@@ -229,7 +230,7 @@ func TestHostAPI_LeaseRead_ConcurrentWritersAndReaders(t *testing.T) {
 	t.Logf("leader elected at node[%d] with LeaseRead enabled", leaderIdx)
 
 	// Warmup to establish committed entry in current term (PhD 6.4).
-	proposeToLeader(t, cluster, shardID, encodeKVPut("warmup", "ok"), defaultTimeout)
+	proposeToLeader(t, cluster, shardID, applyorder.EncodeKVPut("warmup", "ok"), defaultTimeout)
 
 	const (
 		numWriters  = 4
@@ -277,7 +278,7 @@ func TestHostAPI_LeaseRead_ConcurrentWritersAndReaders(t *testing.T) {
 				// The seq is per-writer and monotonically increasing.
 				value := fmt.Sprintf("%08d-%04d-%06d", workerID, keyIdx, seq)
 
-				_, wErr := tryProposeToLeader(cluster, shardID, encodeKVPut(key, value), defaultTimeout)
+				_, wErr := tryProposeToLeader(cluster, shardID, applyorder.EncodeKVPut(key, value), defaultTimeout)
 				if wErr != nil {
 					if isLeaseReadRetryable(wErr) {
 						retryTimer := time.NewTimer(10 * time.Millisecond)
@@ -489,7 +490,7 @@ func TestHostAPI_LeaseRead_ReadAfterLeaderTransfer(t *testing.T) {
 		key := fmt.Sprintf("transfer-key-%03d", i)
 		value := fmt.Sprintf("transfer-val-%03d", i)
 
-		proposeToLeader(t, cluster, shardID, encodeKVPut(key, value), defaultTimeout)
+		proposeToLeader(t, cluster, shardID, applyorder.EncodeKVPut(key, value), defaultTimeout)
 	}
 
 	// Wait for replication to all nodes.
@@ -501,7 +502,7 @@ func TestHostAPI_LeaseRead_ReadAfterLeaderTransfer(t *testing.T) {
 	// Write a final value that we will verify after transfer.
 	finalKey := "transfer-final"
 	finalVal := "final-value"
-	proposeToLeader(t, cluster, shardID, encodeKVPut(finalKey, finalVal), defaultTimeout)
+	proposeToLeader(t, cluster, shardID, applyorder.EncodeKVPut(finalKey, finalVal), defaultTimeout)
 	waitForReplication(t, cluster, trackers, shardID, finalKey, finalVal, defaultTimeout)
 
 	// Find a follower to transfer leadership to.
