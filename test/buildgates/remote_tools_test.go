@@ -108,11 +108,11 @@ func TestRemoteToolsStopsOnAFailedInstall(t *testing.T) {
 }
 
 func TestRemoteToolsFailsOnAMissingTool(t *testing.T) {
-	out, err := runRemoteTools(t, "0", "golangci-lint", "gosec", "govulncheck")
+	out, err := runRemoteTools(t, "0", "golangci-lint", "govulncheck", "trivy")
 	if err == nil {
-		t.Fatalf("remote-tools passed with trivy missing from PATH:\n%s", out)
+		t.Fatalf("remote-tools passed with gosec missing from PATH:\n%s", out)
 	}
-	if !strings.Contains(out, "not on the remote PATH: trivy") {
+	if !strings.Contains(out, "not on the remote PATH: gosec") {
 		t.Fatalf("remote-tools failed without naming the missing tool:\n%s", out)
 	}
 }
