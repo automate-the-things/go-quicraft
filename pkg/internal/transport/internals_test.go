@@ -19,10 +19,12 @@ import (
 	"context"
 	"errors"
 	"io"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/golang/snappy"
+	"github.com/jeremyhahn/go-quicraft/pkg/config"
 	"github.com/jeremyhahn/go-quicraft/pkg/internal/registry"
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 	"github.com/quic-go/quic-go"
@@ -1317,6 +1319,61 @@ func buildChunkFrames(t *testing.T, chunks []proto.SnapshotChunk) []byte {
 	return buf.Bytes()
 }
 
+// rejectionLog records what a transfer refused by a snapshot receiver
+// reports: the reason counted and the event fired.
+type rejectionLog struct {
+	metrics *dropRecorder
+
+	mu     sync.Mutex
+	events []config.SnapshotInfo
+}
+
+func newRejectionLog() *rejectionLog {
+	return &rejectionLog{metrics: &dropRecorder{}}
+}
+
+// listener returns an event listener that adds each refusal to the log.
+func (l *rejectionLog) listener() *config.EventListener {
+	return &config.EventListener{OnSnapshotRejected: func(info config.SnapshotInfo) {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		l.events = append(l.events, info)
+	}}
+}
+
+// recordRejections makes sr report its refusals to the returned log.
+func recordRejections(sr *snapshotReceiver) *rejectionLog {
+	l := newRejectionLog()
+	sr.metrics = l.metrics
+	sr.listener = l.listener()
+	return l
+}
+
+// only returns the one refusal reported, and fails the test unless it was
+// counted once, for shardID and with the reason want.
+func (l *rejectionLog) only(t *testing.T, shardID uint64, want snapshotRejectReason) config.SnapshotInfo {
+	t.Helper()
+	if got := l.metrics.rejects(); len(got) != 1 || got[0].shardID != shardID || got[0].reason != string(want) {
+		t.Fatalf("counted rejections = %+v, want one for shard %d with reason %q", got, shardID, want)
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.events) != 1 {
+		t.Fatalf("fired %d rejection events, want 1", len(l.events))
+	}
+	return l.events[0]
+}
+
+// assertIncomplete checks that the one refusal, of a transfer to shard 1, is
+// the discard of an incomplete transfer. It alone carries no error: a refused
+// chunk and a failed read both name theirs.
+func (l *rejectionLog) assertIncomplete(t *testing.T, want snapshotRejectReason) {
+	t.Helper()
+	if info := l.only(t, 1, want); info.Err != nil {
+		t.Fatalf("rejection error = %v, want none: the transfer was refused, not incomplete", info.Err)
+	}
+}
+
 // TestReceiveChunksHappyPath verifies successful chunk reception via mock reader.
 func TestReceiveChunksHappyPath(t *testing.T) {
 	handler := newTestHandler()
@@ -1400,6 +1457,7 @@ func TestReceiveChunksSetReadDeadlineError(t *testing.T) {
 func TestReceiveChunksReadFrameHeaderEOF(t *testing.T) {
 	handler := newTestHandler()
 	sr := newSnapshotReceiver(4, 1<<30, 0, 0, handler)
+	rejected := recordRejections(sr)
 
 	// Create only 1 chunk but claim 2 in the header.
 	chunks := []proto.SnapshotChunk{
@@ -1408,7 +1466,7 @@ func TestReceiveChunksReadFrameHeaderEOF(t *testing.T) {
 	data := buildChunkFrames(t, chunks)
 
 	reader := &testChunkReader{data: data, readErr: io.EOF}
-	hdr := &SnapshotHeader{ChunkCount: 2} // Expect 2 but only 1 available.
+	hdr := &SnapshotHeader{ShardID: 1, ReplicaID: 2, ChunkCount: 2} // Expect 2 but only 1 available.
 	stopC := make(chan struct{})
 
 	sr.receiveChunks(reader, hdr, "", PeerAuth{}, stopC)
@@ -1418,6 +1476,7 @@ func TestReceiveChunksReadFrameHeaderEOF(t *testing.T) {
 	if len(snaps) != 0 {
 		t.Fatalf("expected 0 snapshots for truncated transfer, got %d", len(snaps))
 	}
+	rejected.assertIncomplete(t, snapshotRejectIO)
 }
 
 // TestReceiveChunksReadFrameHeaderNonEOFError verifies the non-EOF
@@ -1450,6 +1509,7 @@ func TestReceiveChunksReadFrameHeaderNonEOFError(t *testing.T) {
 func TestReceiveChunksZeroLengthChunk(t *testing.T) {
 	handler := newTestHandler()
 	sr := newSnapshotReceiver(4, 1<<30, 0, 0, handler)
+	rejected := recordRejections(sr)
 
 	// Build: zero-length frame + normal chunk.
 	var buf bytes.Buffer
@@ -1467,7 +1527,7 @@ func TestReceiveChunksZeroLengthChunk(t *testing.T) {
 	WriteFrame(&buf, payload[:n], FlagNone)
 
 	reader := &testChunkReader{data: buf.Bytes()}
-	hdr := &SnapshotHeader{ChunkCount: 2}
+	hdr := &SnapshotHeader{ShardID: 1, ReplicaID: 2, ChunkCount: 2}
 	stopC := make(chan struct{})
 
 	sr.receiveChunks(reader, hdr, "", PeerAuth{}, stopC)
@@ -1477,6 +1537,10 @@ func TestReceiveChunksZeroLengthChunk(t *testing.T) {
 	if len(snaps) != 0 {
 		t.Fatalf("expected 0 snapshots for incomplete transfer, got %d", len(snaps))
 	}
+	if reader.pos != len(reader.data) {
+		t.Fatalf("read %d of %d bytes, want the chunk after the zero-length frame read too", reader.pos, len(reader.data))
+	}
+	rejected.assertIncomplete(t, snapshotRejectIO)
 }
 
 // TestReceiveChunksMemoryBudgetExceeded verifies the memory budget
@@ -1570,6 +1634,7 @@ func TestReceiveChunksRateLimitWithStop(t *testing.T) {
 	handler := newTestHandler()
 	// Very slow rate to ensure rate limit kicks in: 1 byte/sec.
 	sr := newSnapshotReceiver(4, 1<<30, 1, 0, handler)
+	rejected := recordRejections(sr)
 
 	chunks := []proto.SnapshotChunk{
 		{BinVer: proto.WireVersion, ShardID: 1, ReplicaID: 2, ChunkID: 0, ChunkCount: 2, ChunkSize: 100, Data: make([]byte, 100)},
@@ -1580,8 +1645,9 @@ func TestReceiveChunksRateLimitWithStop(t *testing.T) {
 	// The first chunk read, the receiver waits out its 1 B/s rate (capped at
 	// 5s) before the second.
 	firstRead := make(chan struct{})
-	reader := &testChunkReader{data: data, mark: len(buildChunkFrames(t, chunks[:1])), reached: firstRead}
-	hdr := &SnapshotHeader{ChunkCount: 2}
+	firstLen := len(buildChunkFrames(t, chunks[:1]))
+	reader := &testChunkReader{data: data, mark: firstLen, reached: firstRead}
+	hdr := &SnapshotHeader{ShardID: 1, ReplicaID: 2, ChunkCount: 2}
 	stopC := make(chan struct{})
 
 	done := make(chan struct{})
@@ -1590,11 +1656,26 @@ func TestReceiveChunksRateLimitWithStop(t *testing.T) {
 		sr.receiveChunks(reader, hdr, "", PeerAuth{}, stopC)
 	}()
 
-	// Close stopC once the first chunk is read, to interrupt rate limiting.
+	// Without the rate limit the second chunk, already available, is read at
+	// once and the transfer completes. Give it the time to do so, then close
+	// stopC to interrupt the wait.
 	waitForChan(t, firstRead, 5*time.Second, "the first chunk was not read")
+	select {
+	case <-done:
+		t.Fatal("receiveChunks returned without waiting out the rate limit")
+	case <-time.After(100 * time.Millisecond):
+	}
 	close(stopC)
 
 	waitForChan(t, done, 2*time.Second, "receiveChunks did not exit on stop during the rate-limit wait")
+
+	if reader.pos != firstLen {
+		t.Fatalf("read %d bytes, want only the first chunk (%d)", reader.pos, firstLen)
+	}
+	if snaps := handler.getSnapshots(); len(snaps) != 0 {
+		t.Fatalf("expected 0 snapshots for a stopped transfer, got %d", len(snaps))
+	}
+	rejected.assertIncomplete(t, snapshotRejectShutdown)
 }
 
 // TestReceiveChunksEmptyChunkCount verifies behavior with ChunkCount=0.
