@@ -339,7 +339,10 @@ var (
 
 // Drop reports whether a partition cuts the link from->to. When built with
 // quicraft_netfault, the transport calls it before it opens a snapshot stream;
-// for every other outbound message it calls Decide, which applies Drop.
+// for every other outbound message whose target address resolved it calls
+// Decide, which applies Drop. A message whose target does not resolve is
+// skipped before Decide: it takes no link sequence number and counts as no
+// partition drop.
 //
 // shardID is accepted for symmetry with the call site and for future per-shard
 // cuts; partitions today are node-level, which is what a network partition
