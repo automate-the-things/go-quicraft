@@ -93,6 +93,10 @@ func TestAudit_RLockContext_ParkedReaderSeesCloseNotStaleState(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatal("a reader parked in readWait was never woken after Close released the guard")
 			}
+			// Whichever side took the guard first, a read after Close is refused.
+			if err := tc.read(s, ctx); !errors.Is(err, ErrClosed) {
+				t.Fatalf("a second read after Close = %v, want ErrClosed", err)
+			}
 			waitFor(t, 2*time.Second, "readWait to drain", func() bool {
 				return s.readWait.waiters.Load() == 0
 			})
