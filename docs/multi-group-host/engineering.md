@@ -127,9 +127,10 @@ StartShard(members, join, create, cfg)
   |     First start only: a witness or observer listed in members is
   |     refused (*NonVotingRoleInMembersError). On a restart the anchor
   |     is checked against the recovered identities
-  |  8. raft.NewPeer(cfg, lr, globalRateLimiter)
+  |  8. raft.NewPeer(cfg, lr, engine.GlobalRateLimiter())
   |  9. Create the replica's snapshot directory; rsm.NewStateMachine(...)
-  |     (type detection DiskSM > ConcurrentSM > StateMachine); Open
+  |     (type detection DiskStateMachine > ConcurrentStateMachine >
+  |     StateMachine); Open
   | 10. Recover the recorded snapshot, if any: in-memory tiers always, an
   |     on-disk state machine only when Open returned 0 or an index below
   |     the snapshot's
