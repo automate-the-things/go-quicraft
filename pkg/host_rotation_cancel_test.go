@@ -112,6 +112,25 @@ func cancelledContext() context.Context {
 	return ctx
 }
 
+// requireLoggedAt fails t unless out has a line holding message, and every line
+// holding it is logged at level.
+func requireLoggedAt(t *testing.T, out, level, message string) {
+	t.Helper()
+	found := false
+	for line := range strings.Lines(out) {
+		if !strings.Contains(line, message) {
+			continue
+		}
+		found = true
+		if !strings.Contains(line, "level="+level+" ") {
+			t.Fatalf("%q is not logged at %s: %s", message, level, line)
+		}
+	}
+	if !found {
+		t.Fatalf("want a %s line holding %q, got:\n%s", level, message, out)
+	}
+}
+
 // TestRotateBarrierKey_LifetimeCancelAbandonsQuietly pins the shutdown path: a
 // rotation the host's own lifetime cancellation cut short is logged at DEBUG
 // and never reported as rotation being disabled.
@@ -165,9 +184,7 @@ func TestRotateBarrierKey_PurgeLifetimeCancelLogsDebug(t *testing.T) {
 		t.Fatal("PurgeEpochsBefore was not reached")
 	}
 	out := logs.String()
-	if !strings.Contains(out, "epoch purge after rotation abandoned") {
-		t.Fatalf("want a DEBUG purge-abandonment line, got:\n%s", out)
-	}
+	requireLoggedAt(t, out, "DEBUG", "epoch purge after rotation abandoned")
 	if strings.Contains(out, "epoch purge after rotation failed") {
 		t.Fatalf("a cancelled purge was logged as a failure:\n%s", out)
 	}
