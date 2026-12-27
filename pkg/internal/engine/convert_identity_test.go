@@ -28,7 +28,7 @@ import (
 // LogDB. Identities reach membership only through the log, so if this drops
 // them the record on disk never had them and the recovery path has nothing to
 // read back — the replica returns with an identity-free configuration and
-// silently authorizes every member by address instead.
+// its receive-side gate refuses every member's messages.
 func TestProtoMembershipToLogDBCarriesIdentities(t *testing.T) {
 	pm := proto.Membership{
 		ConfigChangeID: 7,
