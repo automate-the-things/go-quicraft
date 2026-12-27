@@ -429,8 +429,8 @@ func TestProposeContext_DoesNotAdoptShortestCallerDeadline(t *testing.T) {
 // TestProposeContext_CapsLongCallerDeadline is the test for the other
 // direction. If ProposeTimeout applied ONLY when the caller supplied no
 // deadline of its own, a caller passing a legitimate one-hour deadline would
-// bypass it entirely: flush runs on the single flush loop and waits for the
-// shard goroutines, so the aggregator would stop flushing FOR EVERY SHARD and
+// bypass it entirely: the shard's flush worker would stay in that propose, so
+// the shard's later batches would be held behind it and
 // Close would block behind wg.Wait — exactly the wedge ProposeTimeout exists to
 // prevent.
 func TestProposeContext_CapsLongCallerDeadline(t *testing.T) {
@@ -484,9 +484,8 @@ func TestProposeContext_CapsLongCallerDeadline(t *testing.T) {
 	}
 }
 
-// TestProposeContext_UnrelatedShardKeepsFlushing pins the blast radius of the
-// same defect: flush waits for every shard's goroutine, so one shard proposing
-// under an hour-long caller deadline stopped shard 2 from ever flushing again.
+// TestProposeContext_UnrelatedShardKeepsFlushing pins that one shard proposing
+// for a caller with an hour-long deadline does not stop shard 2 from flushing.
 func TestProposeContext_UnrelatedShardKeepsFlushing(t *testing.T) {
 	p := &ctxBoundProposer{entered: make(chan struct{})}
 	agg, err := NewAggregator(p,
