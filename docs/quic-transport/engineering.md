@@ -657,7 +657,7 @@ MaxFrameSize - FrameHeaderSize - batchFramingReserve
 ```
 
 Raft's `maxReplicationPayload` is `Config.MaxApplyEntrySize`, whose default is
-this constant (`config.DefaultMaxApplyEntrySize`), and `config.Validate` rejects
+this constant (`config.DefaultMaxApplyEntrySize`), and `Config.Validate` rejects
 any larger value with `*MaxApplyEntrySizeExceededError`. `pkg/config` carries a
 duplicate of the constant, and a compile-time assertion in `frame.go` fails the
 build if the duplicate is ever larger than the transport's bound. The duplicate

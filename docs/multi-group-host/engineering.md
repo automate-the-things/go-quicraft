@@ -127,9 +127,10 @@ StartShard(members, join, create, cfg)
   |     First start only: a witness or observer listed in members is
   |     refused (*NonVotingRoleInMembersError). On a restart the anchor
   |     is checked against the recovered identities
-  |  8. raft.NewPeer(cfg, lr, globalRateLimiter)
+  |  8. raft.NewPeer(cfg, lr, engine.GlobalRateLimiter())
   |  9. Create the replica's snapshot directory; rsm.NewStateMachine(...)
-  |     (type detection DiskSM > ConcurrentSM > StateMachine); Open
+  |     (type detection DiskStateMachine > ConcurrentStateMachine >
+  |     StateMachine); Open
   | 10. Recover the recorded snapshot, if any: in-memory tiers always, an
   |     on-disk state machine only when Open returned 0 or an index below
   |     the snapshot's
@@ -796,7 +797,9 @@ To verify, `ShardInfo.Replicas` on the leader reports each remote member's `Role
 (`voter`, `observer`, `witness`), `Match`, `Next`, `State` (`probe`, `replicate`, `snapshot`), `Paused`, `Active` and
 `Inflights`. The slice is empty on a follower, on a replica that is paused or held on a
 sealed log write, and on the first call for a shard, so an empty `Replicas` means "ask the leader, and ask again". Compare
-`Host.StateMachineHash` across replicas only at the same `appliedIndex`.
+`Host.StateMachineHash` across replicas only at the same `appliedIndex`,
+with writes paused and every compared replica applied through the same final
+committed index.
 
 ## Graceful shutdown
 
@@ -1100,7 +1103,8 @@ unapplied) may still commit and apply, so its error is wrapped in
 Raft refused before appending it (no leader, a transfer or config change in
 progress) gets the bare error. When the failure latch trips, every proposal and
 read still pending on the shard is failed with `ErrShardFailed`: a proposal's
-wrapped in `*MaybeAppliedError`, a read's bare. Snapshot requests are answered
+wrapped in `*MaybeAppliedError` if it was handed to Raft and bare if it was
+still queued, a read's bare. Snapshot requests are answered
 by the snapshot pool.
 
 **Abnormal exits in user code.** Every long-lived goroutine that runs user code

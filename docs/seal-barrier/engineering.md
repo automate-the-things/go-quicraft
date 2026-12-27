@@ -438,7 +438,8 @@ caches must gate on `ContextBinding().Resolved()` (or
 structurally and cannot import the `ContextBinding` type) and refuse to record an
 unresolved answer. The capability is valid only while the barrier
 stays unsealed and can legitimately change across a seal/unseal cycle.
-`IsHardwareMode()` is true for both `Unsupported` and `Plaintext` and cannot
+`IsHardwareMode()` is true for both `ContextBindingUnsupported` and
+`ContextBindingPlaintext` and cannot
 tell them apart; `IsPlaintextMode()` separates them.
 
 ### Algorithm is a property of the data
@@ -579,7 +580,7 @@ that one with `errors.As`. Match the rest with `errors.Is` / `errors.As`.
 
 - **`Decrypt` never discriminates** between an unknown epoch, a failed
   authentication and corruption, to deny an error oracle. Only a sealed barrier
-  and a frame below the minimum length have their own errors.
+  has its own error, unless the strategy has its own encryptor.
 - **Nonce read failure** on a caller-nonce AEAD returns an error rather than
   falling back to a weaker entropy source.
 - **`ErrPlaintextTooLarge` is checked before allocating or sealing**, because

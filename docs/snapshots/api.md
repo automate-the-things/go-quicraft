@@ -193,7 +193,7 @@ delivers, and dropping it lets the next DEK purge orphan the artifact's key.
 
 `ErrSnapshotBarrierSealed`, `ErrSnapshotEncryptedBarrierUnavailable`,
 `ErrSnapshotCorrupt`, `ErrSnapshotInProgress`, `ErrSnapshotNotFound`,
-`ErrInvalidSnapshotOption`, and
+`ErrSnapshotSizeMismatch`, `ErrInvalidSnapshotOption`, and
 the typed errors `*SnapshotFailedError`, `*SnapshotTooLargeError`,
 `*SnapshotSendError`, `*SnapshotReceiveError`, `*SnapshotArtifactError`,
 `*SnapshotOptionError`, `*SnapshotDestinationError`, `*SnapshotCommittedNotDurableError`,

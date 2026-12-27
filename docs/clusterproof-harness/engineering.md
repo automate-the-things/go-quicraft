@@ -111,8 +111,8 @@ that is not a draft it runs with the `ci:full` label, or when a changed file
 matches `CLUSTERPROOF_PATTERN` in `ci.yml`: `pkg/internal/raft/`,
 `pkg/logdb/`, `pkg/internal/transport/`, `pkg/proto/`, `pkg/wireswitch*`,
 `test/clusterproof/` or `test/upgrade/`. CI Gate requires the job; it accepts a
-skip only on a docs-only pull request, or when no changed file selects the
-job. A failed run uploads the harness log, with its seed and reproduce line, as
+skip only on a docs-only change, on a push whose commit already has a green
+merge queue run, or when no changed file selects the job. A failed run uploads the harness log, with its seed and reproduce line, as
 the `clusterproof-log` artifact.
 
 Every release runs the harness too: the process-crash gate of

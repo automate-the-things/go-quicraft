@@ -322,7 +322,7 @@ previous pair survives whole across the export and backup directories until the
 new one is complete. The next successful export into the directory removes any
 leftover backup or temp file and fsyncs the directory.
 
-Snapshot metadata is also persisted through `logdb.SaveSnapshot`, which sets the
+Snapshot metadata is also persisted through `LogDB.SaveSnapshot`, which sets the
 log compaction floor. The membership inside that record carries the WAL's own
 `membershipSectionVersion`, separate from `proto.WireVersion`; see
 [the log-storage engineering doc](../log-storage/engineering.md#record-layouts).

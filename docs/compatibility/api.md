@@ -42,7 +42,7 @@ sealed or uninitialised. The WAL resolves the capability once and writes every
 record against it, so it must tell "cannot bind" from "cannot say yet".
 `*seal.Barrier` implements it.
 
-### `seal.ContextBinding`'s zero value is `Unresolved`
+### `seal.ContextBinding`'s zero value is `ContextBindingUnresolved`
 
 | Constant | Value | Meaning |
 |---|---|---|
