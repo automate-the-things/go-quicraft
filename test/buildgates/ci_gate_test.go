@@ -353,8 +353,9 @@ const (
 	// soakTakesIntegrationImage is soak's, which follows integration too.
 	soakTakesIntegrationImage = " && !" + cancelFunc + ` && needs.preflight.result == 'success' && needs.integration.result == 'success' && needs.integration-image.result == 'success'`
 	// toolchainIf is the toolchain job's condition (CI Gate reads it `once`):
-	// github.com, the guard's run, a registry miss and hosted image jobs.
-	toolchainIf = `github.server_url == 'https://github.com' && ` + guardRun + ` && needs.preflight.outputs.toolchain_hit == 'false' && !contains(needs.preflight.outputs.runner_docker, 'self-hosted')`
+	// github.com, the guard's run, a registry miss, hosted image jobs and no
+	// docs-only push to main.
+	toolchainIf = `github.server_url == 'https://github.com' && ` + guardRun + ` && needs.preflight.outputs.toolchain_hit == 'false' && needs.preflight.outputs.docs_push != 'true' && !contains(needs.preflight.outputs.runner_docker, 'self-hosted')`
 )
 
 const imageProvenPrefix = `!cancelled() && (needs.image.result == 'success' || (needs.image.result == 'skipped' && contains(needs.preflight.outputs.mq_skip, ',image,'))) && `

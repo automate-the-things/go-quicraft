@@ -1,14 +1,15 @@
 # The final release candidate
 
 > **Status: REFERENCE** · Scope: what must be true before, at and after the
-> final v1.0.0 release candidate, how it is cut, and what `release.yml`
+> final v1.1.0 release candidate, how it is cut, and what `release.yml`
 > publishes · Last verified: 2026-12-23
 
 go-quicraft stops at its release candidate: nothing is tagged v1 before
-go-trusted-platform is ready. The v1.0.0 conditions are in
+go-trusted-platform is ready. The v1.1.0 conditions are in
 [SPEC.md, Release criteria](../SPEC.md#release-criteria).
 
-`VERSION` is 1.0.0-rc.2, so the final candidate is v1.0.0-rc.3 or later. `<rc>`
+The first stable version is v1.1.0. `VERSION` is 1.0.0-rc.2, so the final
+candidate is v1.1.0-rc.1 or later. `<rc>`
 below is its tag. The **Exists** column says whether the proof is in this
 repository today; the rows' plans are in [`docs/plans/`](../plans/).
 
@@ -41,6 +42,7 @@ repository today; the rows' plans are in [`docs/plans/`](../plans/).
 | 5 | The checker runs under live faults | `make ci-fault-linearizability` | yes |
 | 5a | A stopped replica continues under another data directory with the same replica ID, and a moved directory started without the call is refused (adds record type `0x10` before formats freeze) | `TestRelocate*` in `make test`, `TestRelocate_KilledAtEveryStep` in `make ci-errfs`, `TestRelocate_ThreeReplicasUnderLoad` in `make ci-integration` | no |
 | 5b | With a peer-verification hook on both sides a cluster elects and replicates; a peer with no proof, a failing proof or a proof from another connection is refused; a build with no hook and rc.2 still form one cluster | `TestPeerProof_*` in `make test`, `TestPeerVerifier_*` in `make ci-integration`; `make test-upgrade` | yes |
+| 5c | A log segment that ends before the point its successor names is refused (adds record type `0x11` before formats freeze) | `TestSegmentLink_*` in `make test`, `TestSegmentLink_EveryCrashPointOpens` in `make ci-errfs` | no |
 | 6 | The consensus nightly is green 7 nights in a row on `main` | `consensus-nightly.yml` | yes |
 | 7 | The scan nightly is green | `nightly.yml`; its failures are dependency updates and scans, and each is landed or refused | yes |
 | 8 | No open issue or pull request is major or serious | The issue list | by hand |
@@ -108,7 +110,10 @@ tags a commit only after the release gates passed on it:
    release, if there is one. Then it chooses the version: the highest version
    tag with its patch number raised by one, or the version in `VERSION` when
    that is higher, with the suffix `-alpha`. A commit that a release already
-   contains gets none, so rerunning its CI run releases nothing.
+   contains gets none, so rerunning its CI run releases nothing. Planned
+   ([#1720](../plans/1720.md), slice 4): a candidate counts neither as the highest
+   tag nor as the version in `VERSION`, so the alphas go on as `v1.0.N-alpha`
+   beside `v1.1.0-rc.N`, and as `v1.1.N-alpha` after `v1.1.0`.
 2. **Gates.** `release-gates.yml` runs every release gate on that commit.
 3. **Build.** The job builds and scans the assets and the images, and pushes
    each image as `sha-<commit>`, not under the version. It hands on the
@@ -133,7 +138,23 @@ commits since the version tag before it.
 **A failed gate uses no number.** A run that fails before the tags are pushed
 leaves no tag, and the next green commit gets the same number. A draft it left
 is deleted and made again under that number. The workflow reports a failed
-release as an issue.
+release as an issue. The tags made before this order, from `v1.0.34-alpha` on,
+have no release where their gates failed after the tag was made. They stay as
+they are: no tag is moved or deleted.
+
+**The random fuzz search is a release gate.** For each package with a fuzz
+target, the gate runs the seeds and the committed corpus, then a short random
+search (`make ci-fuzz-mutation`). CI on a push to `main` runs no fuzz
+target, so a green `main` can still meet a red gate. The finding is fixed, and
+the next green commit is released. The other fuzz runs gate no release: the
+weekly and manual runs of `ci.yml` replay the seeds and the corpus
+(`fuzz-seeds`), `consensus-nightly.yml` searches `pkg/internal/raft`,
+`pkg/internal/session` and `pkg/internal/engine` for longer every night, and
+`fuzz.yml` and `batch.yml` search when started by hand.
+
+**Nobody approves an automatic alpha.** The owner approved the publishes of
+green pushes as a whole. A candidate or a final version is cut only on the
+owner's word.
 
 **Commits between two releases share the next number.** One release runs at a
 time and one waits. A newer green commit replaces the one that waits, so a
@@ -237,7 +258,7 @@ actual modules and signature verification with a temporary test key.
 
 | # | What must be true | Proof | Exists |
 |---|---|---|---|
-| 14 | The long fault-injection run passes: 60 machine-hours, different seeds, no violation and no "unknown" | A run of `make ci-fault-linearizability` on `<rc>` for that time, and its record | the suite, not the long run or the record |
+| 14 | The long fault-injection run passes: 60 machine-hours, different seeds, no violation and no "unknown" | `candidate-evidence.yml`, started by hand on `<rc>`: `make candidate-evidence` as 12 jobs of 5 hours, joined into `docs/testing/rc-evidence/<rc>.md` ([testing](../testing/infrastructure.md#release-candidate-evidence)) | yes |
 | 15 | A cluster upgrades from rc.2 to `<rc>` on its own data, under load, with and without encryption | The `upgrade` job of `release-gates.yml`, which `release.yml` calls; `make test-upgrade` on the tag | yes |
 | 16 | It is no slower than rc.2 on the append, commit and apply paths | `make bench-compare BASELINE=v1.0.0-rc.2` on a quiet machine, with benchstat. A loss above 5% is explained or fixed | yes |
 | 17 | go-qrdb is green on it | In go-qrdb, on a branch that requires `<rc>`: `make build`, `make lint`, `make test`, `make integration-test`, `make integration-test-features` | in go-qrdb |
@@ -260,6 +281,6 @@ and all of B and C again.
 | # | What must be true | Proof | Exists |
 |---|---|---|---|
 | 19 | go-enclave has a public release: its types are part of go-quicraft's public API | The release | no |
-| 20 | Nothing but `VERSION`, the changelog and `docs/` changed since `<rc>` | A comparison with `<rc>`. If anything else changed, cut a new candidate and repeat B and C | by hand |
-| 21 | Formats are frozen from this release | `TestWireLayoutGolden`, and a disk-format gate that treats v1.0.0 as the frozen baseline | only `TestWireLayoutGolden` |
-| 22 | The owner signs off | Then `make release VERSION=v1.0.0` | by hand |
+| 20 | Nothing but `VERSION`, the changelog and `docs/` changed since `<rc>` | `scripts/check-rc-evidence.sh`, run by `make release`. If anything else changed, cut a new candidate and repeat B and C | yes |
+| 21 | Formats are frozen from this release | `TestWireLayoutGolden`, and a disk-format gate that treats v1.1.0 as the frozen baseline | only `TestWireLayoutGolden` |
+| 22 | The owner signs off | Then `make release VERSION=v1.1.0` | by hand |

@@ -28,8 +28,10 @@ import (
 // keep the old key from ever being purged.
 func TestPinnedEncryptRefusalLeavesNoPin(t *testing.T) {
 	ctx := context.Background()
-	b, s := testInitializedBarrier(t)
-	defer func() { _ = s.Close() }()
+	b := MustNewBarrier(testBarrierConfig(1))
+	if err := b.Initialize(ctx, contractStrategy(t), Credentials{}); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
 	b.maxPlaintext = 64
 	oversized := make([]byte, 65)
 
@@ -99,8 +101,7 @@ func TestUnsealFailureAfterClaimLeavesSealedAndRetryable(t *testing.T) {
 				return nil
 			}
 			b := MustNewBarrier(cfg)
-			s := testStrategy(t)
-			defer func() { _ = s.Close() }()
+			s := contractStrategy(t)
 			if err := b.Initialize(ctx, s, Credentials{}); err != nil {
 				t.Fatalf("Initialize: %v", err)
 			}

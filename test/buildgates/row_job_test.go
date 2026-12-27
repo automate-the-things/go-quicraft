@@ -25,6 +25,7 @@ import (
 const rowJobTests = "testdata/row-job-tests.py"
 
 func TestRowJobCases(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skipf("git not found; %s needs it", rowJobTests)
 	}

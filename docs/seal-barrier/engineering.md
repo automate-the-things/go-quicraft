@@ -530,6 +530,8 @@ The primary defence is the KDF's cost, not the backoff.
 | `ErrNoStatePersister` | `Rotate`, or a purging `PurgeEpochsBefore`, with no persister |
 | `ErrKnownEpochsExhausted` | `Rotate` while the barrier already tracks `MaxKnownEpochs` epochs, below epoch `math.MaxUint64`; call `PurgeEpochsBefore` first |
 | `ErrInvalidSealedEpoch` (wrapped) | `Rotate` at epoch `math.MaxUint64`: there is no next epoch, and the barrier keeps the one it has |
+| `ErrEpochExhausted` (planned, #1659) | `Rotate` at epoch `math.MaxUint64`, the largest one: it cannot be raised |
+| `ErrLiveReloadKeyChange` (planned, #1659) | `SetSealedRootKey` on an unsealed barrier with a blob of another key; seal the barrier first |
 | `ErrUnsupportedHKDFVersion` | blob names a DEK-derivation layout this build lacks |
 | `ErrInvocationLimitExceeded` | SP 800-38D budget reached for the epoch |
 | `ErrNonceReuse` | tracker has already recorded this nonce for the epoch |
@@ -615,6 +617,7 @@ All on `BarrierConfig`. `DefaultBarrierConfig(deploymentID)` fills the defaults;
 | `InvocationLimit` | `int64` | 0 ⇒ 2^32; `-1` disables | SP 800-38D for random 96-bit nonces |
 | `RotationThreshold` | `float64` | 0 or out of range ⇒ 95.0 (`DefaultRotationThreshold`) | percentage of the limit at which `ShouldRotateKey()` turns true |
 | `StatePersister` | `StatePersister` | nil | **required** for `Rotate` and for a purging `PurgeEpochsBefore`. Without it a post-restart `Unseal` still succeeds, but the load-generation fence is inert, and `Encrypt` with a software key is refused unless an `InvocationCounter` is injected or counting is disabled (`InvocationLimit: -1`) |
+| `VerifiedEpochHook` (planned, #1659) | `func(epoch uint64) error` | nil | told the new epoch after every finished rotation, never after an `Unseal`; raises the `MinEpoch` record. Contract in §5 |
 | `InvocationCounter` | `InvocationCounter` | nil ⇒ in-memory | an injected counter owns cross-restart persistence and seeding; seeding too low is exactly as unsound as not counting |
 | `NonceTrackerProvider` | `NonceTrackerProvider` | nil ⇒ `InMemoryNonceTracker` | keys on the full nonce verbatim, with no truncation to a 12-byte prefix, so 24-byte XChaCha20 nonces sharing a prefix are never falsely rejected |
 | `AEADProvider` | `AEADProvider` | nil ⇒ `SoftwareAEADProvider` | injected code runs on the plaintext root key during derivation, which is why `rotateLocked` defers destruction of the root-key buffer: a panic in third-party provider code that some caller recovers would otherwise strand an `mlock`'d buffer holding the root key in the clear for the life of the process |
@@ -730,15 +733,25 @@ apart, and none speaks for the others:
 
 | Target | Does | Proves |
 |---|---|---|
-| `make build-fips` | `go build` (± `-tags fips`) under `GOFIPS140=v1.0.0` | the tree compiles, nothing more: this module has no `main`, so no artifact is produced, and `GOFIPS140` alone never executes a cryptographic operation. |
-| `make verify-fips` | `GOFIPS140=latest GODEBUG=fips140=only go test -tags fips` over every package except `pkg/internal/transport/revocation/...` | everything inside the boundary, the QUIC transport included, runs under approved-only enforcement. The exclusion is a deny-list of that one tree, so a package added later is inside the gate by default. |
-| `make verify-fips-exempt` | `GOFIPS140=latest GODEBUG=fips140=on go test -tags fips` over exactly `pkg/internal/transport/revocation/...` | the excluded tree is still gated, at `on` rather than `only`: the exemption buys a weaker mode, not an unmeasured one. |
+| `make build-fips` | `go build` (± `-tags fips`) under `GOFIPS140=v1.26.0`, then `latest` | the tree compiles, nothing more: this module has no `main`, so no artifact is produced, and `GOFIPS140` alone never executes a cryptographic operation. |
+| `make verify-fips` | `GODEBUG=fips140=only go test -tags fips`, once with `GOFIPS140=v1.26.0` and once with `latest`, over every package except `pkg/internal/transport/revocation/...` | everything inside the boundary, the QUIC transport included, runs under approved-only enforcement. The exclusion is a deny-list of that one tree, so a package added later is inside the gate by default. |
+| `make verify-fips-exempt` | `GODEBUG=fips140=on go test -tags fips`, once with `GOFIPS140=v1.26.0` and once with `latest`, over exactly `pkg/internal/transport/revocation/...` | the excluded tree is still gated, at `on` rather than `only`: the exemption buys a weaker mode, not an unmeasured one. |
+
+Built on the Go Cryptographic Module v1.26.0, NIST certificate 5581, run in its approved mode.
+That sentence describes the FIPS configuration these targets build and test. This library
+ships no FIPS artifact: the build settings of the application (`GOFIPS140`, `GODEBUG`)
+decide which module is linked and in which mode it runs.
+Sources: [NIST certificate 5581](https://csrc.nist.gov/projects/cryptographic-module-validation-program/certificate/5581)
+and the [Go FIPS 140-3 page](https://go.dev/doc/security/fips140), which names it as the
+certificate of module v1.26.0.
 
 Do not read `build-fips` as a compliance gate or a shippable FIPS artifact.
 
 All three run in CI, and `test/buildgates/fips_gate_test.go` fails if the mode
-is weakened from `only`, if the exclusion list grows, or if the excluded tree
-stops being gated. The exemption itself (which primitives, under which RFCs, and
+is weakened from `only`, if the exclusion list grows, if the excluded tree
+stops being gated, if either module run of a target is dropped, if `verify-fips`
+tests without a package list, or if the Makefile or a workflow names another
+certified version. The exemption itself (which primitives, under which RFCs, and
 what it means for FedRAMP/PCI/HIPAA) is recorded in
 [`../quic-transport/architecture.md`](../quic-transport/architecture.md#fips-140-3-exemption-record).
 
@@ -789,6 +802,34 @@ whenever the backoff state changes: a counted failure, the reset on the next
 success, or a backward clock step that re-anchors the time of the last failure). Not called by `Initialize` or `Reset`: the embedder persists
 `SealedRootKeyData()` itself at bootstrap, and removes it itself after a
 `Reset`.
+
+**`VerifiedEpochHook` contract** (planned, #1659). `BarrierConfig.VerifiedEpochHook`
+is a `func(epoch uint64) error`. It is the one source from which the embedder
+raises its `MinEpoch` record after `Initialize`.
+
+1. It is called once after every finished rotation, one the host starts
+   included, with the new epoch: the new sealed state is durable and the new
+   epoch is active. `Initialize`, `Unseal`, `SetSealedRootKey` and
+   `PurgeEpochsBefore` never call it, and neither does the rotation `Unseal`
+   makes at a restart.
+2. The epoch is verified: the rotation started from an epoch that `Initialize`
+   set or whose `StateMAC` was checked. On an unsealed barrier
+   `SetSealedRootKey` therefore checks the blob's `StateMAC` under the loaded
+   root key before it adopts anything. A blob that does not verify under that
+   key is refused with `ErrLiveReloadKeyChange` and changes nothing: a loaded
+   key is replaced only by `Seal`, `SetSealedRootKey` and `Unseal`.
+3. It runs with the write lock held, so the epochs arrive in order, and must not
+   re-enter the barrier.
+4. Returning nil must mean the record is durable. An error does not undo the
+   rotation: `Rotate` returns the new epoch with the error, and the next
+   rotation reports a higher epoch.
+
+`StatePersister` keeps its job, the count of failed unseals included. Every
+epoch the barrier puts into the state it hands over is a verified one; a write
+that only counts a failed unseal carries the epoch of the stored blob unchanged.
+
+A rotation at epoch `math.MaxUint64` is refused with `ErrEpochExhausted`, and
+`ErrInvalidSealedEpoch` then names only the epoch of a loaded blob.
 
 **`KnownEpochs` is what preserves epoch history.** Without it `Unseal` would
 derive only the current epoch's DEK and prior-epoch data would be unreadable.
