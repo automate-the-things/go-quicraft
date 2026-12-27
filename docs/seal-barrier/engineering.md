@@ -267,7 +267,7 @@ Uninitialized ──Initialize()──▶ Unsealed ──Seal()──▶ Sealed
 |---|---|---|
 | `Initialize` | Uninitialized | root key + salt generated, epoch-1 DEK derived, `HKDFVersion`/`Algorithm`/`LoadGeneration=1`/`StateMAC` stamped. **Does not call `StatePersister`.** A failed `Initialize` leaves the barrier uninitialized with no claimed load generation and no context binding, so it can be retried or a stored sealed key loaded. |
 | `SetSealedRootKey` | any | blob validated and adopted; Sealed if it was Uninitialized |
-| `Unseal` | Sealed | root key unwrapped, `StateMAC` verified **before deriving any DEK**, blob claimed (`LoadGeneration+1`), DEKs re-derived for every known epoch, invocation budget re-established |
+| `Unseal` | Sealed | root key unwrapped, `StateMAC` verified **before deriving any DEK**, blob claimed (`LoadGeneration` one above both the blob's and the highest this barrier has held), DEKs re-derived for every known epoch, invocation budget re-established |
 | `Seal` | Unsealed | every key reference dropped; delegated encryptor cleared; `binding` reset to `ContextBindingUnresolved` |
 | `Reset` | Sealed, not superseded, **an uncompleted first boot** (root key from this process's `Initialize`, no `SetSealedRootKey` since, epoch never advanced past 1), no epoch pinned in flight | Uninitialized: any remaining key enclave destroyed; in-memory sealed blob, salt, epoch, `KnownEpochs`, DEK/AEAD maps, load generation and backoff counters cleared; invocation counter reset and nonce tracker cleared. **Does not call `StatePersister`**; any persisted blob is the caller's to remove. `Initialize` may then run again and produces an unrelated root key and salt. |
 
@@ -280,8 +280,8 @@ DEK derives from a different root key and salt, so the AEAD fails closed with
 `ErrDecryptionFailed`.
 
 **`Reset` refuses anything but a first boot** (`ErrResetNotFirstBoot`).
-`SetSealedRootKey`'s in-process rollback floor is the epoch the barrier holds,
-and `Reset` discards it. On a barrier that had loaded a blob or reached epoch
+`SetSealedRootKey`'s in-process rollback floor is the highest epoch a root key
+has verified in this process, and `Reset` discards it. On a barrier that had loaded a blob or reached epoch
 N > 1, a `Reset` would let an older authentic blob load, and `Unseal`'s forced
 rotation would re-derive an epoch whose DEK was already used, with the
 invocation counter and nonce tracker freshly reset: nonce and DEK reuse. It also
@@ -339,7 +339,7 @@ error as always nil today.
 
 Check order in `rotateLocked`: sealed → superseded → hardware → nil sealed data
 → no persister → epoch already `math.MaxUint64`, which has no successor
-(`ErrInvalidSealedEpoch`, wrapped) → known-epoch set at `MaxKnownEpochs`
+(`ErrEpochExhausted`, wrapped) → known-epoch set at `MaxKnownEpochs`
 (`ErrKnownEpochsExhausted`). The epoch check comes first because no purge can
 clear it. All of them come before the root key is opened, so a refused rotation
 derives and persists nothing.
@@ -387,11 +387,17 @@ run `PurgeEpochsBefore` on its own schedule.
 
 ### `SetSealedRootKey` validation order
 
-Non-nil blob → `Epoch > 0` → rollback floor (`max(MinEpoch, b.epoch)`) →
+Non-nil blob → `Epoch > 0` → rollback floor (`max(MinEpoch, verified)`,
+where `verified` is the highest epoch a root key has verified in this process) →
 32-byte `Salt` → `len(KnownEpochs) <= MaxKnownEpochs` → no epoch `0` and none
 above `Epoch` in `KnownEpochs` → `Epoch` present in `KnownEpochs` →
-`HKDFVersion` equal to `HKDFV2` → `Algorithm` agreement → the
-load-generation fence.
+`HKDFVersion` equal to `HKDFV2` (`ErrUnsupportedHKDFVersion`; on an unsealed
+barrier the error also matches `ErrLiveReloadKeyChange`) → `Algorithm` agreement
+→ on an unsealed barrier only: the blob's `StateMAC` present, then verified under
+the loaded root key (`ErrLiveReloadKeyChange`) → the load-generation fence →
+`Epoch` and `Salt` unchanged (`ErrLiveReloadKeyChange`) → a blob below the
+claimed `LoadGeneration` re-stamped with the claim and written through the
+`StatePersister`, when one is configured (`*StatePersistError{Op: "claim"}`).
 
 Epoch `0` is rejected because accepting it is not inert: `Unseal` would derive
 and install a full epoch-0 DEK, the forced rotation would persist it durably, no
@@ -530,9 +536,8 @@ The primary defence is the KDF's cost, not the backoff.
 | `ErrResetNotFirstBoot` | `Reset` on a barrier that loaded a blob via `SetSealedRootKey` or whose epoch advanced past 1 |
 | `ErrNoStatePersister` | `Rotate`, or a purging `PurgeEpochsBefore`, with no persister |
 | `ErrKnownEpochsExhausted` | `Rotate` while the barrier already tracks `MaxKnownEpochs` epochs, below epoch `math.MaxUint64`; call `PurgeEpochsBefore` first |
-| `ErrInvalidSealedEpoch` (wrapped) | `Rotate` at epoch `math.MaxUint64`: there is no next epoch, and the barrier keeps the one it has |
-| `ErrEpochExhausted` (planned, #1659) | `Rotate` at epoch `math.MaxUint64`, the largest one: it cannot be raised |
-| `ErrLiveReloadKeyChange` (planned, #1659) | `SetSealedRootKey` on an unsealed barrier with a blob of another key; seal the barrier first |
+| `ErrEpochExhausted` (wrapped) | `Rotate` at epoch `math.MaxUint64`, the largest one: there is no next epoch, and the barrier keeps the one it has |
+| `ErrLiveReloadKeyChange` | `SetSealedRootKey` on an unsealed barrier with a blob its loaded root key does not verify, or one that changes `Epoch`, `Salt` or `HKDFVersion`; seal the barrier first |
 | `ErrUnsupportedHKDFVersion` | blob names a DEK-derivation layout this build lacks |
 | `ErrInvocationLimitExceeded` | SP 800-38D budget reached for the epoch |
 | `ErrNonceReuse` | tracker has already recorded this nonce for the epoch |
@@ -591,8 +596,11 @@ that one with `errors.As`. Match the rest with `errors.Is` / `errors.As`.
 - **`RequireContextAAD`** refuses at `Initialize`/`Unseal`, not at first write.
 - **`RequireFIPS`** refuses at `NewBarrier`.
 - **A missing `StateMAC`** refuses `Unseal` (`ErrSealedStateUnauthenticated`).
-  `SetSealedRootKey` does not check it, because the root key is not available
-  yet; `StrategyNone` has no root key and no MAC.
+  A sealed barrier has no root key yet, so its `SetSealedRootKey` does not check
+  the tag; an unsealed one checks it before it adopts anything and refuses a
+  blob without a tag, before it opens the root key, with
+  `ErrLiveReloadKeyChange` (which also matches `ErrSealedStateUnauthenticated`).
+  `StrategyNone` has no root key and no MAC.
 - **A superseded barrier** refuses to encrypt permanently, and cannot launder
   the state by re-sealing.
 - **An unpersisted rotation or purge** aborts rather than committing.
@@ -618,13 +626,13 @@ All on `BarrierConfig`. `DefaultBarrierConfig(deploymentID)` fills the defaults;
 | `InvocationLimit` | `int64` | 0 ⇒ 2^32; `-1` disables | SP 800-38D for random 96-bit nonces |
 | `RotationThreshold` | `float64` | 0 or out of range ⇒ 95.0 (`DefaultRotationThreshold`) | percentage of the limit at which `ShouldRotateKey()` turns true |
 | `StatePersister` | `StatePersister` | nil | **required** for `Rotate` and for a purging `PurgeEpochsBefore`. Without it a post-restart `Unseal` still succeeds, but the load-generation fence is inert, and `Encrypt` with a software key is refused unless an `InvocationCounter` is injected or counting is disabled (`InvocationLimit: -1`) |
-| `VerifiedEpochHook` (planned, #1659) | `func(epoch uint64) error` | nil | told the new epoch after every finished rotation, never after an `Unseal`; raises the `MinEpoch` record. Contract in §5 |
+| `VerifiedEpochHook` | `func(epoch uint64) error` | nil | told the new epoch after every finished rotation, never after an `Unseal`; raises the `MinEpoch` record. Contract in §5 |
 | `InvocationCounter` | `InvocationCounter` | nil ⇒ in-memory | an injected counter owns cross-restart persistence and seeding; seeding too low is exactly as unsound as not counting |
 | `NonceTrackerProvider` | `NonceTrackerProvider` | nil ⇒ `InMemoryNonceTracker` | keys on the full nonce verbatim, with no truncation to a 12-byte prefix, so 24-byte XChaCha20 nonces sharing a prefix are never falsely rejected |
 | `AEADProvider` | `AEADProvider` | nil ⇒ `SoftwareAEADProvider` | injected code runs on the plaintext root key during derivation, which is why `rotateLocked` defers destruction of the root-key buffer: a panic in third-party provider code that some caller recovers would otherwise strand an `mlock`'d buffer holding the root key in the clear for the life of the process |
 | `RequireContextAAD` | `bool` | false | fail closed at setup if positional binding is unavailable, `StrategyNone` included |
 | `RequireFIPS` | `bool` | false | fail closed at `NewBarrier` without the FIPS module |
-| `MinEpoch` | `uint64` | 0 (disabled) | replay floor; set to the current epoch, read from a record the attacker cannot roll back, raised, never lowered: first value `CurrentEpoch` after `Initialize` of a fresh barrier, then `Rotate`'s return after every rotation, only from a `Rotate` whose starting epoch came from `Initialize` or from an `Unseal` of the state in hand with no `SetSealedRootKey` since (a `SetSealedRootKey` on an unsealed barrier adopts an unverified epoch), which derives from the loaded blob and so is not a trusted floor and does not detect or undo a replay at or above it (#1659); never raised by the epoch read after `Unseal`, which a replayed blob at or above the floor can set (#1659 known limit), nor from the `StatePersister` (#1659); not the minimum live epoch |
+| `MinEpoch` | `uint64` | 0 (disabled) | replay floor; set to the current epoch, read from a record the attacker cannot roll back, raised, never lowered: first value `CurrentEpoch` after `Initialize` of a fresh barrier, then only the epochs `VerifiedEpochHook` reports. Such an epoch derives from the loaded blob, so it does not detect or undo a replay at or above the floor; never raised by the epoch read after `Unseal`, which a replayed blob at or above the floor can set, nor from the `StatePersister`, which a counted failed unseal hands the stored blob's unverified epoch; not the minimum live epoch |
 
 **Nonce-tracking memory.** The in-memory tracker admits at most
 `DefaultMaxTrackedNonces` (4Mi, ~160 MB) per epoch and then saturates: memory
@@ -804,7 +812,7 @@ success, or a backward clock step that re-anchors the time of the last failure).
 `SealedRootKeyData()` itself at bootstrap, and removes it itself after a
 `Reset`.
 
-**`VerifiedEpochHook` contract** (planned, #1659). `BarrierConfig.VerifiedEpochHook`
+**`VerifiedEpochHook` contract.** `BarrierConfig.VerifiedEpochHook`
 is a `func(epoch uint64) error`. It is the one source from which the embedder
 raises its `MinEpoch` record after `Initialize`.
 
@@ -830,7 +838,7 @@ epoch the barrier puts into the state it hands over is a verified one; a write
 that only counts a failed unseal carries the epoch of the stored blob unchanged.
 
 A rotation at epoch `math.MaxUint64` is refused with `ErrEpochExhausted`, and
-`ErrInvalidSealedEpoch` then names only the epoch of a loaded blob.
+`ErrInvalidSealedEpoch` names only the epoch of a loaded blob.
 
 **`KnownEpochs` is what preserves epoch history.** Without it `Unseal` would
 derive only the current epoch's DEK and prior-epoch data would be unreadable.

@@ -107,13 +107,16 @@ func (b *Barrier) Unseal(ctx context.Context, strategy SealingStrategy, creds Cr
 |---|---|
 | Request | the persisted blob, then the strategy and credentials |
 | Response | Unsealed, with a DEK re-derived for every known epoch |
-| Errors (`SetSealedRootKey`) | `ErrNilSealedData`, `ErrInvalidSealedEpoch`, `ErrSealedEpochRollback`, `ErrInvalidSealedSalt`, `ErrTooManyKnownEpochs`, `ErrKnownEpochAboveCurrent`, `ErrInvalidSealedEpochs`, `ErrUnsupportedHKDFVersion`, `*AlgorithmMismatchError`, `ErrBarrierSuperseded` |
+| Errors (`SetSealedRootKey`) | `ErrNilSealedData`, `ErrInvalidSealedEpoch`, `ErrSealedEpochRollback`, `ErrInvalidSealedSalt`, `ErrTooManyKnownEpochs`, `ErrKnownEpochAboveCurrent`, `ErrInvalidSealedEpochs`, `ErrUnsupportedHKDFVersion`, `*AlgorithmMismatchError`, `ErrBarrierSuperseded`, `ErrLiveReloadKeyChange` (the barrier is unsealed, and its root key does not verify the blob or the blob changes the epoch, salt or HKDF version; a changed HKDF version also matches `ErrUnsupportedHKDFVersion`), `*StatePersistError{Op:"claim"}` (the barrier is unsealed, and the claim carried into a blob below it was not persisted), and a root-key open error |
 | Errors (`Unseal`) | `ErrBarrierNotInit`, `ErrBarrierUnsealed`, `ErrBarrierSuperseded`, `ErrUnsealBackoff`, `ErrSealedStateUnauthenticated`, `ErrContextAADUnsupported`, `*UnsealError`, `*KeyDerivationError`, `*StatePersistError{Op:"claim"}`, `ErrInvalidRootKeySize`, `ErrNoBarrierEncryptor`, `*Error{Strategy:"unseal"}`, `ctx.Err()`, and errors from the strategy or the `AEADProvider` |
 | Permission | the credential |
 
-**`Unseal` writes**: it claims the blob (`LoadGeneration+1`) before the barrier
-will encrypt, and usually rotates. Both need a `StatePersister`. A counted failed
-attempt also writes its backoff counters through the persister.
+**`Unseal` writes**: it claims the blob (a `LoadGeneration` one above both the
+blob's and the highest this barrier has held) before the barrier will encrypt,
+and usually rotates. Both need a `StatePersister`. A counted failed attempt also
+writes its backoff counters through the persister. `SetSealedRootKey` writes only
+on an unsealed barrier, and only for a verified blob below the barrier's claim:
+it persists the blob with the claimed generation before it adopts it.
 
 ### Encrypt at rest
 
@@ -177,8 +180,8 @@ func (b *Barrier) DeregisterInFlightEpoch(epoch uint64)
 
 | | |
 |---|---|
-| `Rotate` response | the new epoch |
-| `Rotate` errors | `ErrBarrierSealed`, `ErrBarrierSuperseded`, `ErrHardwareMode`, `ErrNilSealedData`, `ErrNoStatePersister`, `ErrInvalidSealedEpoch` (the epoch is already the largest a `uint64` holds; nothing is derived or persisted), `ErrKnownEpochsExhausted` (the barrier tracks `MaxKnownEpochs` epochs; purge first), then a root-key open error, `*KeyDerivationError` or the `AEADProvider`'s own error (building the new epoch's cipher), `*Error{Strategy:"rotate"}` (sealing the new DEK), `*Error{Strategy:"state-mac"}` (re-stamping the state MAC) and `*StatePersistError{Op:"rotate"}`, in that order |
+| `Rotate` response | the new epoch, also when `VerifiedEpochHook` returned an error; 0 with every other error |
+| `Rotate` errors | `ErrBarrierSealed`, `ErrBarrierSuperseded`, `ErrHardwareMode`, `ErrNilSealedData`, `ErrNoStatePersister`, `ErrEpochExhausted` (the epoch is already the largest a `uint64` holds; nothing is derived or persisted), `ErrKnownEpochsExhausted` (the barrier tracks `MaxKnownEpochs` epochs; purge first), then a root-key open error, `*KeyDerivationError` or the `AEADProvider`'s own error (building the new epoch's cipher), `*Error{Strategy:"rotate"}` (sealing the new DEK), `*Error{Strategy:"state-mac"}` (re-stamping the state MAC) and `*StatePersistError{Op:"rotate"}`, in that order; last, once the rotation stands, the error of `VerifiedEpochHook`, wrapped |
 | `PurgeEpochsBefore` response | the number of epochs dropped |
 | `PurgeEpochsBefore` errors | `ErrBarrierSealed`, `ErrBarrierSuperseded`, `ErrHardwareMode`, `ErrPurgeCurrentEpoch` (`minEpoch` above the current epoch), then, only when something would be purged, `ErrNilSealedData`, `ErrNoStatePersister`, a root-key open error, `*Error{Strategy:"state-mac"}` and `*StatePersistError{Op:"purge"}` |
 | Permission | none |
