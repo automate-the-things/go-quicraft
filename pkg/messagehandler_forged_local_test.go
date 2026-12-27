@@ -48,7 +48,8 @@ import (
 //
 // The forged InstallSnapshot is one of six cases. localControlMessages exempts
 // Propose, ReadIndex, InstallSnapshot, SnapshotStatus, Unreachable and
-// LeaderTransfer from the term gate; all six decode off the wire, and
+// LeaderTransfer from the term gate when this process injected them; all six
+// decode off the wire, and
 // HandleMessage applies no type filter. Delivering each of them from a
 // "member" must leave the shard's membership intact and must not take the
 // shard down.
