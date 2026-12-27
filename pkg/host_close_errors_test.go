@@ -21,6 +21,7 @@ import (
 	"io"
 	"io/fs"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -65,13 +66,17 @@ var _ sm.StateMachine = (*closeFailingSM)(nil)
 func closeFailingCreateFunc(uint64, uint64) interface{} { return &closeFailingSM{} }
 
 // shardCloseFailingSM is a closeFailingSM whose Close fails with an error of
-// its own shard.
+// its own shard and is counted.
 type shardCloseFailingSM struct {
 	closeFailingSM
 	closeErr error
+	closes   atomic.Int32
 }
 
-func (m *shardCloseFailingSM) Close(_ context.Context) error { return m.closeErr }
+func (m *shardCloseFailingSM) Close(_ context.Context) error {
+	m.closes.Add(1)
+	return m.closeErr
+}
 
 var _ sm.StateMachine = (*shardCloseFailingSM)(nil)
 
@@ -209,6 +214,9 @@ func TestHostClose_JoinsEveryShardsCloseFailure(t *testing.T) {
 		if !errors.Is(closeErr, machine.closeErr) {
 			t.Errorf("Host.Close = %v, want it to carry shard %d's Close error (%v)",
 				closeErr, shardID, machine.closeErr)
+		}
+		if got := machine.closes.Load(); got != 1 {
+			t.Errorf("shard %d's state machine was closed %d times, want exactly once", shardID, got)
 		}
 	}
 	if got := h.ShardCount(); got != 0 {
