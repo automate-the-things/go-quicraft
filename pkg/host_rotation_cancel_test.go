@@ -141,9 +141,7 @@ func TestRotateBarrierKey_LifetimeCancelAbandonsQuietly(t *testing.T) {
 	h.rotateBarrierKey(cancelledContext())
 
 	out := logs.String()
-	if !strings.Contains(out, "level=DEBUG") || !strings.Contains(out, "key rotation abandoned") {
-		t.Fatalf("want a DEBUG abandonment line, got:\n%s", out)
-	}
+	requireLoggedAt(t, out, "DEBUG", "key rotation abandoned")
 	if strings.Contains(out, "DISABLED") {
 		t.Fatalf("a cancelled rotation was reported as a misconfiguration:\n%s", out)
 	}
@@ -163,9 +161,7 @@ func TestRotateBarrierKey_RealFailureDuringStopStillLogsError(t *testing.T) {
 	h.rotateBarrierKey(cancelledContext())
 
 	out := logs.String()
-	if !strings.Contains(out, "level=ERROR") || !strings.Contains(out, "DISABLED") {
-		t.Fatalf("want the ERROR misconfiguration report, got:\n%s", out)
-	}
+	requireLoggedAt(t, out, "ERROR", "DISABLED")
 	if strings.Contains(out, "key rotation abandoned") {
 		t.Fatalf("a persister failure was reported as a shutdown abandonment:\n%s", out)
 	}
@@ -200,9 +196,7 @@ func TestRotateBarrierKey_PurgeRealFailureDuringStopLogsError(t *testing.T) {
 	h.rotateBarrierKey(cancelledContext())
 
 	out := logs.String()
-	if !strings.Contains(out, "level=ERROR") || !strings.Contains(out, "epoch purge after rotation failed") {
-		t.Fatalf("want the ERROR purge failure, got:\n%s", out)
-	}
+	requireLoggedAt(t, out, "ERROR", "epoch purge after rotation failed")
 	if strings.Contains(out, "epoch purge after rotation abandoned") {
 		t.Fatalf("a persister failure was reported as a shutdown abandonment:\n%s", out)
 	}
