@@ -406,22 +406,37 @@ func TestSendVoteMessages(t *testing.T) {
 // receiver rejects chunks when memory budget is exhausted.
 func TestSnapshotReceiverMemoryBudgetExhaustion(t *testing.T) {
 	handler := newTestHandler()
-	// Very small memory budget (10 bytes) to trigger exhaustion.
-	sr := newSnapshotReceiver(4, 10, 0, 0, handler)
+	const budget = 10
+	sr := newSnapshotReceiver(4, budget, 0, 0, handler)
 
 	if sr.AvailableMemory() != 10 {
 		t.Fatalf("expected 10 bytes memory budget, got %d", sr.AvailableMemory())
 	}
 
-	// The receiveChunks method reads from a QUIC stream. Since we can't
-	// easily mock quic.Stream, we verify the budget accounting directly.
-	// Subtract more than available.
-	remaining := sr.memoryBudget.Add(-20)
-	if remaining >= 0 {
-		t.Fatal("expected negative remaining budget")
+	// Two reservations take the whole budget between them.
+	for _, n := range []int64{6, 4} {
+		if refused := sr.reserveChunkMemory("", n); refused != nil {
+			t.Fatalf("reservation of %d bytes within the budget refused: %s", n, refused.detail)
+		}
 	}
+	if got := sr.AvailableMemory(); got != 0 {
+		t.Fatalf("expected the budget used up, got %d bytes left", got)
+	}
+
+	// One byte more is refused, names the budget it hit, and charges nothing.
+	refused := sr.reserveChunkMemory("", 1)
+	if refused == nil {
+		t.Fatal("reservation over the budget was accepted")
+	}
+	if refused.budget != budget {
+		t.Fatalf("refusal names a budget of %d bytes, want %d", refused.budget, budget)
+	}
+	if got := sr.AvailableMemory(); got != 0 {
+		t.Fatalf("expected the refused reservation taken back, got %d bytes left", got)
+	}
+
 	// Restore.
-	sr.memoryBudget.Add(20)
+	sr.releaseChunkMemory("", budget)
 	if sr.AvailableMemory() != 10 {
 		t.Fatalf("expected restored budget, got %d", sr.AvailableMemory())
 	}
