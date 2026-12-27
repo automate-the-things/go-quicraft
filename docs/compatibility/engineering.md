@@ -32,7 +32,7 @@ Both ends of a connection are live processes, so a mismatch costs one rejected
 connection and nothing durable. A peer with a value outside the accept set is
 refused, not misparsed. There is no per-connection negotiation: a shard sends
 the version its membership committed, which moves only by the switch in
-[Rolling upgrade](#rolling-upgrade-what-v100-carries).
+[Rolling upgrade](#rolling-upgrade-what-v110-carries).
 
 Between releases a `BinVer` match does not mean two binaries agree on the
 bytes: the version moves only at a release
@@ -181,15 +181,18 @@ chunk; the chunk framing is the `WALFORMAT` marker's job.
 | `0x0e` | `payloadTypeSnapshot` | current: artifact `Compression` in the fixed region, four-field session policy tail followed by the committed `WireVersion` |
 | `0x0f` | `payloadTypeLogHold` | current: a replica's log hold, `Index`, `Term`, `Cause` (40-byte record; all-zero ends the hold) |
 | `0x10` | `payloadTypeRelocate` | current: a stopped node's new `DataDir` and snapshot path, keyed by `SnapshotIndex` |
+| `0x11` | `payloadTypeSegmentLink` | planned ([#1463](../plans/1463.md)): the segment before this one and its acknowledged end, `PrevSegmentID`, `PrevEnd` (16-byte record), the first record of each new segment |
 
 Retired bytes are left unallocated, not named, so `replayRecord`'s default case
-refuses them. The next layout change takes `0x11`.
+refuses them. The next layout change takes `0x12`.
 
 A build of v1.0.0-rc.2 or earlier does not know `0x0f` and refuses a log that
 holds one with `ErrUnknownPayloadType`: the replica's data directory then has to
 be replaced. No code path of the host writes a hold yet; only a caller of
 `logdb.LogHoldStore` does. The same build refuses `0x10` the same way;
-`Host.RelocateReplica` writes one for each replica it relocates.
+`Host.RelocateReplica` writes one for each replica it relocates. It refuses
+`0x11` the same way, which the first segment written by a build with the segment
+link holds.
 
 The remedy for every fatal error is the same: restore from a snapshot, or [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost).
 The corruption and `WALFORMAT` errors say so; the unknown-payload-type,
@@ -304,24 +307,24 @@ import, Shamir re-split) must stamp the MAC last, after the ciphertext:
 `StampSealedStateMACWithRootKey(rootKey, deploymentID, sealed)` when only the
 root key is in hand.
 
-## Rolling upgrade: what v1.0.0 carries
+## Rolling upgrade: what v1.1.0 carries
 
-Which formats may change before v1.0.0, and what a release candidate must read,
+Which formats may change before v1.1.0, and what a release candidate must read,
 is the rule in [Format versioning](architecture.md#format-versioning). This
-section is what a v1.0 node carries for the upgrade after it.
+section is what a v1.1 node carries for the upgrade after it.
 
 [Architecture question 3](architecture.md#open-questions-for-the-owner) binds
 a rolling upgrade across one MINOR by a fixed window and a switch committed
-through the Raft log. A v1.0 node is the *old* side of the first such upgrade,
-so v1.0 must already carry everything the old side does; a v1.1 cannot add it
-retroactively. In v1.0 every window below has one member and nothing switches.
+through the Raft log. A v1.1 node is the *old* side of the first such upgrade,
+so v1.1 must already carry everything the old side does; a v1.2 cannot add it
+retroactively. In v1.1 every window below has one member and nothing switches.
 
 ### The accept sets
 
 Each gate tests membership of a closed set, `{current, previous}`, and refuses
-everything else with the error it returns today. In v1.0 `previous` equals
-`current`, so each set has exactly one member; a v1.1 sets `previous` to the
-v1.0 value. A range test (`v >= previous && v <= current`) is not used: it
+everything else with the error it returns today. In v1.1 `previous` equals
+`current`, so each set has exactly one member; a v1.2 sets `previous` to the
+v1.1 value. A range test (`v >= previous && v <= current`) is not used: it
 widens silently when a constant moves.
 
 | Gate | Set | Refusal |
@@ -413,15 +416,15 @@ unreachable remote refuses too.
 
 ### Member-version knowledge
 
-A v1.1 leader must know that every member of a shard runs v1.1 before it
-commits the switch, and it learns that from v1.0 peers, so v1.0 sends it.
+A v1.2 leader must know that every member of a shard runs v1.2 before it
+commits the switch, and it learns that from v1.1 peers, so v1.1 sends it.
 Every `MessageBatch` carries `MaxBinVer`, the highest `proto.WireVersion` the
-sending build accepts (v1.0 stamps 1). The receiving host records the latest
+sending build accepts (v1.1 stamps 1). The receiving host records the latest
 `MaxBinVer` per `(shardID, replicaID)` of each request's `From`; the latest
 report, not the highest, so a node downgraded before the switch lowers it
 again. A member never heard from counts as previous. Recording is done only
 by a host whose window spans two versions (`Host.wireSwitchEnabled`), so a
-v1.0 receive path pays nothing for it.
+v1.1 receive path pays nothing for it.
 
 ### The switch is a config change
 
@@ -453,7 +456,7 @@ replica's own window rather than the build default, and it names the
 membership the leader checked by its `ConfigChangeID`: the leader's step
 worker refuses it before append, as a pending config change, if any config
 change has applied since, so a member added between the check and the
-proposal is never switched before it advertises the version. In v1.0 the
+proposal is never switched before it advertises the version. In v1.1 the
 effective version already equals `proto.WireVersion`, so it never proposes.
 
 Until the switch a node stamps each outbound `MessageBatch` and
@@ -470,16 +473,16 @@ one bumps `proto.WireVersion` even when no layout changes. The peer-proof frame
 is the exception: it belongs to a connection, not a shard, and always carries
 the build's current transport version.
 
-### A v1.0 node meeting the next version
+### A v1.1 node meeting the next version
 
 It fails closed and touches nothing durable. A frame, batch or chunk at the
 next version is refused with `ErrUnsupportedVersion`, which costs one
-connection and is retried; this is what happens to a v1.0 node left in, or
+connection and is retried; this is what happens to a v1.1 node left in, or
 added to, a switched cluster, and its remedy is to upgrade. An
 `UpdateWireVersion` entry, or a snapshot whose `Membership.WireVersion` is
 outside its set, is refused on apply with `proto.ErrUnsupportedVersion`, and
 the replica stops that shard rather than apply it. A switched data directory
-is therefore never run by a v1.0 build: no downgrade after the switch
+is therefore never run by a v1.1 build: no downgrade after the switch
 (question 5).
 
 ### Testing the next build
@@ -611,7 +614,10 @@ An approved change is one line of `scripts/api-approved.txt`:
 the final release of a major (#1706 adds `LogDB.RelocateNode` against
 v1.0.0-rc.2). A line applies only against its own base tag and only while
 `VERSION` and that tag are pre-releases of the same `MAJOR.0.0`, so the final
-release honours none, and the next tag retires it. A line for the current base that apidiff no longer
+release honours none, and the next tag retires it. Planned
+([#1720](../plans/1720.md), slice 5): the pre-release cycle is every version below
+v1.1.0, the first stable one, so a line also applies while `VERSION` or its base
+tag is a `v1.1.0-rc.N`. A line for the current base that apidiff no longer
 reports fails the gate, so the list cannot outlive its change.
 
 A removed public package is an incompatible change, and a new one is a
