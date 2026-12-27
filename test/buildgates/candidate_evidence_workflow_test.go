@@ -324,6 +324,7 @@ func TestCandidateEvidenceWorkflowSeeds(t *testing.T) {
 // and its repeated attempts. A lost job may be repeated; a job with two
 // results fails the record, whatever the second one says.
 func TestCandidateEvidenceWorkflowJoin(t *testing.T) {
+	t.Parallel()
 	const tag, commit = "v1.0.0-rc.3", "0123456789012345678901234567890123456789"
 	script := evidenceScript(t, "record", evidenceJoinStep)
 	for _, tc := range []struct {

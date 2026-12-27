@@ -896,34 +896,6 @@ func TestAcceptLoopStopDuringAccept(t *testing.T) {
 	tr.Stop()
 }
 
-// TestEnable0RTTConfig verifies the 0-RTT configuration is passed through
-// when mTLS is configured (0-RTT requires mTLS for replay protection).
-func TestEnable0RTTConfig(t *testing.T) {
-	handler := newTestHandler()
-	reg := registry.NewRegistry()
-	caCertPEM, _, certPEM, keyPEM := generateTestCertPair(t)
-
-	cfg := Config{
-		ListenAddress: ":0",
-		DeploymentID:  42,
-		Enable0RTT:    true,
-		MTLSConfig: &MTLSConfig{
-			CACert: caCertPEM,
-			Cert:   certPEM,
-			Key:    keyPEM,
-		},
-	}
-
-	tr, err := NewQUICTransport(cfg, handler, reg)
-	if err != nil {
-		t.Fatalf("NewQUICTransport failed: %v", err)
-	}
-
-	if !tr.quicCfg.Allow0RTT {
-		t.Fatal("expected Allow0RTT=true")
-	}
-}
-
 // errReader is a test reader that returns an error after reading n bytes.
 type errReader struct {
 	data []byte

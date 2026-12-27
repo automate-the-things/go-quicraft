@@ -103,6 +103,7 @@ func runMake(t *testing.T, target string, vars ...string) string {
 // parse time, and all four inputs cross into the recipe through $(value ...),
 // which yields a variable's raw text instead of expanding it.
 func TestSettableReleaseInputsAreNeverExpandedByMake(t *testing.T) {
+	t.Parallel()
 	const canary = "MAKE_FUNCTION_EXECUTED"
 
 	for _, input := range injectableInputs {
@@ -286,8 +287,14 @@ func newReleaseFixture(t *testing.T, withRemote bool) *releaseFixture {
 // and make them pass for the wrong reason. GIT_TERMINAL_PROMPT=0 makes an
 // unreachable remote fail instead of blocking on a credential prompt.
 func isolatedEnv() []string {
-	env := make([]string, 0, len(os.Environ())+3)
-	for _, kv := range os.Environ() {
+	return isolatedEnvFrom(os.Environ())
+}
+
+// isolatedEnvFrom is isolatedEnv made from caller instead of this process's
+// environment, so a parallel test can check what it drops.
+func isolatedEnvFrom(caller []string) []string {
+	env := make([]string, 0, len(caller)+3)
+	for _, kv := range caller {
 		// GIT_CONFIG_COUNT/KEY_n/VALUE_n and GIT_CONFIG_PARAMETERS inject git
 		// configuration that GIT_CONFIG_GLOBAL and GIT_CONFIG_NOSYSTEM do not
 		// switch off: a launcher that sets user.signingkey or gpg.ssh.program
@@ -582,6 +589,7 @@ func TestReleaseRemoteDefaultsToDev(t *testing.T) {
 // the recipe must refuse, naming the default file, before anything is written:
 // a release that cannot be verified is not attempted.
 func TestReleaseAllowedSignersDefaultsToTheCheckoutFile(t *testing.T) {
+	t.Parallel()
 	f := newReleaseFixture(t, true)
 	f.commitGateScripts("", "", "")
 	versionBefore, headBefore := f.version(), f.git("rev-parse", "HEAD")
@@ -906,6 +914,7 @@ func TestReleaseVerifiesAgainstTheAllowedSigners(t *testing.T) {
 // shape that defeats grepping `cat-file` output. Only real verification against
 // the pinned key rejects it.
 func TestReleaseRefusesForgedSignatureMarkers(t *testing.T) {
+	t.Parallel()
 	const maintainer = "release@example.invalid"
 	_, pub := newSigningKey(t)
 	f := newReleaseFixture(t, true)
@@ -950,6 +959,7 @@ func TestReleaseRefusesForgedSignatureMarkers(t *testing.T) {
 // gpg.ssh.allowedSignersFile. The recipe must still refuse, because its anchor
 // is the allowed-signers file the caller named and nothing the helper reaches.
 func TestReleaseRefusesAKeyTheAnchorDoesNotPin(t *testing.T) {
+	t.Parallel()
 	const maintainer = "release@example.invalid"
 	_, pinned := newSigningKey(t)
 	forged, forgedPub := newSigningKey(t)
@@ -1016,6 +1026,7 @@ func signingHelper(t *testing.T, key, maintainer, onWrite, onPush string) string
 // the verified objects by ID, atomically, so moving a ref after verification
 // cannot change what is published.
 func TestReleasePushesObjectIDsThroughTheHelper(t *testing.T) {
+	t.Parallel()
 	const maintainer = "release@example.invalid"
 	key, pub := newSigningKey(t)
 	f := newReleaseFixture(t, true)

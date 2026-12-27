@@ -4973,18 +4973,20 @@ func writeSnapshotExport(srcDataPath, exportPath string, metaBytes []byte) error
 // pair is published over it.
 const exportBackupPattern = ".snapshot-export-prev-*"
 
-// exportRename and exportSyncDir are the rename and the directory fsync the
-// export's publication performs. They are variables solely so tests can fail
-// a chosen step and observe which directories are fsynced: a rename refused
-// between the two halves of a pair, or a directory entry lost to a power
-// failure, cannot be produced on demand against a real filesystem — and
-// unprivileged tricks that refuse a rename do not refuse it for root, which is
-// how the suite runs in a CI container.
+// exportRename, exportSyncDir and exportReadDir are the rename, the directory
+// fsync and the directory listing the export's publication and its sweep
+// perform. They are variables solely so tests can fail a chosen step and
+// observe which directories are fsynced: a rename refused between the two
+// halves of a pair, a directory entry lost to a power failure, or a listing
+// refused once the previous pair is removed, cannot be produced on demand
+// against a real filesystem — and unprivileged tricks that refuse a rename do
+// not refuse it for root, which is how the suite runs in a CI container.
 //
 // Production code must never assign to them.
 var (
 	exportRename  = os.Rename
 	exportSyncDir = fsutil.SyncDir
+	exportReadDir = os.ReadDir
 )
 
 // publishSnapshotExport renames the staged dataTmp and metaTmp onto
@@ -5068,7 +5070,7 @@ func sweepExportOrphans(exportPath string, removed bool) {
 	// is any absolute directory the caller names, and joined into a glob its
 	// own '*', '?', '[' or '\\' would be read as pattern syntax, so the sweep
 	// could miss this directory's leftovers and remove a sibling's.
-	entries, err := os.ReadDir(exportPath)
+	entries, err := exportReadDir(exportPath)
 	if err != nil {
 		slog.Warn("snapshot export: failed to list the export directory for a crashed export's leftovers",
 			"path", exportPath,
