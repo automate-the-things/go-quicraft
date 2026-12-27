@@ -72,7 +72,8 @@ func dropReasonRig(t *testing.T) (*recordingDeliverer, *hostMessageHandler, *rec
 // of the removed_replica, removed_identity and misrouted drop reasons that
 // docs/observability/architecture.md documents for
 // SecurityMetrics.IncUnauthorizedMessageDropped, and checks that a valid
-// message from a current member in the same batch is still delivered.
+// message from a current member, in the same batch or in the next one, is still
+// delivered.
 func TestHandleMessage_DropReasonsAreCountedAsDocumented(t *testing.T) {
 	removedPeer := certCoveringAs(dropReasonRemovedID, dropReasonAddr4)
 	member2Peer := certCoveringAs(dropReasonID2, dropReasonAddr2)
@@ -142,8 +143,8 @@ func TestHandleMessage_DropReasonsAreCountedAsDocumented(t *testing.T) {
 			}
 		})
 
-		// (d) A batch carrying the bad message and a valid one from a current
-		// member: the valid one is delivered and counts nothing.
+		// (d) The bad message and a valid one from a current member, in one
+		// batch or in two: the valid one is delivered and counts nothing.
 		t.Run(tc.name+"/with_valid_in_batch", func(t *testing.T) {
 			eng, handler, metrics := dropReasonRig(t)
 			valid := proto.Message{ShardID: dropReasonShard, From: 3, To: 1, Type: proto.HeartbeatResp, Term: 5}
