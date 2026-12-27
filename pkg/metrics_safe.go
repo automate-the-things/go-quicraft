@@ -27,9 +27,11 @@ import (
 // safeMetricsCollector wraps a caller-supplied MetricsCollector so a panic in
 // it can never reach engine code.
 //
-// This is not defensive programming for its own sake. The engine calls the
-// collector from inside critical sections in the step and commit workers. Every
-// node.raftMu acquisition there releases the lock with defer, so an escaping
+// This is not defensive programming for its own sake. The step and commit
+// workers call the collector on their own goroutines. Their direct calls hold no
+// node.raftMu, but the transport's dropped-message count does when the step
+// worker sends a tick's messages under that lock. Every node.raftMu
+// acquisition there releases the lock with defer, so an escaping
 // panic does not leak the lock, but it would still unwind the engine worker:
 // the worker's recover-and-restart loop then drops the in-flight update, and
 // with it the readStates that GetUpdate already drained out of the peer, every
@@ -84,8 +86,8 @@ func (s *safeMetricsCollector) guard(op string, fn func()) {
 		// denial of service.
 		if n&(n-1) == 0 {
 			// Contained: the slog handler and the panic value's own
-			// methods are user code, and the caller is inside an engine
-			// critical section that must not be ended by either.
+			// methods are user code, and the caller may be an engine
+			// worker, possibly holding node.raftMu, that neither may end.
 			stack := debug.Stack()
 			supervise.LogContained(func() {
 				slog.Error("quicraft: panic recovered in MetricsCollector; "+

@@ -153,9 +153,9 @@ func relocateNode(t *testing.T, cluster *testCluster, idx int, dst string) quicr
 	cluster.hostsMu.RUnlock()
 	src := cfg.NodeHostDir
 	// An independent copy: RelocateReplica compares it with the original,
-	// which stays until the relocated replica has started and caught up.
-	// A destination left by an earlier move is such an original whose
-	// replica has since caught up, so it goes first.
+	// which stays. A destination left by an earlier move is such an original
+	// and goes first. Since that move the caller has waited for further
+	// acknowledged writes only, not for this replica to catch up.
 	if err := os.RemoveAll(dst); err != nil {
 		t.Fatalf("clear node[%d] destination %s: %v", idx, dst, err)
 	}
