@@ -61,6 +61,6 @@ Reading the table:
 | peer-verification-hook | `IT/e2e/peer_verifier_test.go`: `TestPeerVerifier_ClusterElectsAndReplicates`, `TestPeerVerifier_NodeWithoutHookStaysOut` | Unit: a failing proof (`TestPeerProof_FailingProofRefused_Inbound`) and a replayed proof (`TestPeerProof_ReplayedFromAnotherConnectionRefused`). |
 | sbom | None: a release artefact, not cluster behaviour | Unit: the `TestReleaseSBOM` tests, run by `make integration-test-sbom`, which despite its name uses no `integration` tag. |
 | member-connection-close | `IT/e2e/member_close_test.go`: `TestCloseMemberConnections_OthersStayConnected`, `TestCloseMemberConnections_RefusedMemberCannotReconnect` | Unit: both directions close (`TestCloseMember_ClosesBothDirectionsOnly`) and the next connection is a full handshake (`TestCloseMember_ReconnectIsFullHandshake`). |
-| docs-match-main | None: a rule for the documentation | Unit: the documentation gates in `test/releasability`. |
+| docs-match-main | None: a rule for the documentation | Unit, in part: exported identifiers have comments (`TestExportedIdentifiersHaveDocComments`), documented metrics exist (`TestMetricsDocumented_EveryMentionedNameIsRegistered`), format versions agree (`TestFormatVersioningDocsAgree`). |
 | pq-peer-auth | None: planned | Not covered: not built. |
 | seal-algorithm-parameters | None: planned | Not covered: not built. |
