@@ -57,7 +57,19 @@ is uncommitted returns `ErrPendingConfigChange`, which the Host reports as
 `quicraft.ErrRejected` (retryable: nothing entered the log). This prevents two
 overlapping config change entries, which could produce two disjoint majorities.
 
-The authoritative test is `raftLog.confChangeIndex > raftLog.processed`
+A leader also refuses every config change until it has committed an entry of its
+own term (`hasCommittedEntryAtCurrentTerm`), the author's correction to PhD 4.1.
+An unfinished change of an earlier term may be on servers this leader has not
+heard from; once an entry of its term is committed, no server without that entry
+can win an election and finish the old change. The no-op a leader appends when
+it is elected is that entry, so the wait is one round of replication. The
+condition covers every `EntryConfigChange`, local or forwarded, including the
+witness policy and the leader's own wire-version switch, which it proposes again
+later. The refusal is `ErrConfigChangeLeaderNotReady`, which wraps
+`ErrPendingConfigChange`, so the Host reports `quicraft.ErrRejected` for it too.
+Both refusals are per entry: the rest of the batch is appended.
+
+For an earlier change that is unfinished, the authoritative test is `raftLog.confChangeIndex > raftLog.processed`
 (`hasConfigChangeToApply`), and `r.pendingConfigChange` is a cached view of it
 that `handleLeaderPropose` re-derives UNCONDITIONALLY on every proposal. A
 guarded form (`if r.pendingConfigChange`) could only relax the flag, never

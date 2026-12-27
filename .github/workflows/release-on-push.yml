@@ -1,6 +1,9 @@
-# release-on-push: v1.0. One -alpha release per green push to main, tagged
+# release-on-push: v1.1. One -alpha release per green push to main, tagged
 # only after its release gates passed. scripts/release-publish.sh does the
 # planning and the publishing; failure-issue.yml reports a failed release.
+#
+# v1.1 (2026-12-26): a push that changes documentation only gets no
+# release (release-publish.sh v1.3); plan reads the CI runs (actions: read).
 #
 #   plan     publishes the checked draft of an earlier run that died after its
 #            tag, if there is one; then the commit and the version it will get
@@ -67,6 +70,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
+      actions: read           # the CI runs of the commits before a docs-only one
       contents: write         # a draft release is readable only with write
       packages: write         # the image tags of an interrupted release
     outputs:

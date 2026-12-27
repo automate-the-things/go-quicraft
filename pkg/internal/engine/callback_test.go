@@ -166,7 +166,7 @@ func (c *testCallback) OnCommitted(shardID uint64, entries []proto.Entry) {
 	c.mu.Unlock()
 }
 
-func (c *testCallback) OnLeaderUpdated(shardID uint64, leaderID uint64, term uint64) {
+func (c *testCallback) OnLeaderUpdated(_ *raft.Peer, shardID, leaderID, term uint64) {
 	c.leaderCallCount.Add(1)
 	c.mu.Lock()
 	call := leaderCall{
@@ -179,7 +179,7 @@ func (c *testCallback) OnLeaderUpdated(shardID uint64, leaderID uint64, term uin
 	c.mu.Unlock()
 }
 
-func (c *testCallback) OnLeaderReady(shardID, replicaID, leaderID, term uint64) {
+func (c *testCallback) OnLeaderReady(_ *raft.Peer, shardID, replicaID, leaderID, term uint64) {
 	c.leaderReadyCount.Add(1)
 	c.mu.Lock()
 	c.leaderEvents = append(c.leaderEvents, leaderEvent{
@@ -270,7 +270,7 @@ func (c *testCallback) getCompactionCalls() []compactionCall {
 	return append([]compactionCall(nil), c.compactionCalls...)
 }
 
-func (c *testCallback) OnCampaignLaunched(shardID, replicaID, term uint64) {
+func (c *testCallback) OnCampaignLaunched(_ *raft.Peer, shardID, replicaID, term uint64) {
 	c.campaignCount.Add(1)
 	c.mu.Lock()
 	c.campaignCalls = append(c.campaignCalls, campaignCall{

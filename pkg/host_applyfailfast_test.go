@@ -1518,12 +1518,12 @@ func TestLeaderChangeLeavesUnhandedProposalsToTheStepWorker(t *testing.T) {
 	term := ns.term.Load()
 
 	// The leader is lost: the leaderless drain runs.
-	cb.OnLeaderUpdated(1, 0, term)
+	cb.OnLeaderUpdated(ns.peer, 1, 0, term)
 	// A proposal registers in the leaderless window.
 	rs := registerTestProposal(t, h, time.Now().Add(time.Minute))
 	defer rs.Release()
 	// The new leader is observed: the leader-change drain runs again.
-	cb.OnLeaderUpdated(1, 2, term+1)
+	cb.OnLeaderUpdated(ns.peer, 1, 2, term+1)
 
 	select {
 	case res := <-rs.ResultC():
@@ -1575,7 +1575,7 @@ func TestLeaderChangeFailsHandedOffProposalsAsMaybeApplied(t *testing.T) {
 		t.Fatal("fixture: the step worker never took the proposal from the queue")
 	}
 
-	(&hostEngineCallback{h: h}).OnLeaderUpdated(1, 0, ns.term.Load())
+	(&hostEngineCallback{h: h}).OnLeaderUpdated(ns.peer, 1, 0, ns.term.Load())
 	err = awaitProposalErr(t, rs)
 	if !errors.Is(err, ErrNotLeader) || !MaybeApplied(err) {
 		t.Fatalf("handed-off proposal at a leadership change = %v, want NotLeader reporting MaybeApplied", err)

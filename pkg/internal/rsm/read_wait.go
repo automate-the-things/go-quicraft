@@ -117,6 +117,11 @@ func (q *readWaitQueue) signal() {
 // were registered before it, so reads cannot starve Update. A queued read
 // rechecks ctx after each acquisition and releases the guard when it was
 // cancelled, so a cancelled read never reaches the lookup.
+//
+// The exception is a context that can never be cancelled (nil Done channel):
+// it waits in a plain RLock and is not registered in readWait. It gets its
+// turn from the RWMutex itself, which admits the readers already waiting when
+// a writer unlocks, before the next writer.
 func (s *StateMachine) rlockContext(ctx context.Context) error {
 	if s.readGuard.TryRLock() {
 		return nil
