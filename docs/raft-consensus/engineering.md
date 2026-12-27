@@ -893,7 +893,7 @@ whose tail is behind the current term.
 ```go
 // Single quorum over the full voting set (remotes + witnesses + self),
 // used for BOTH elections and commit advancement.
-func quorum(remotes, witnesses) int {
+func quorum(remotes, witnesses map[uint64]*remote) int {
     return (len(remotes) + len(witnesses) + 1) / 2 + 1
 }
 ```
@@ -2726,7 +2726,7 @@ When the LogDB record says `Epoch > 0`:
 - If no barrier is available or the barrier is sealed, the attempt is rejected with `ErrSnapshotEncryptedBarrierUnavailable` and re-driven. Falling through would hand raw ciphertext to `RecoverFromSnapshot`.
 - Otherwise the artifact is decrypted to a scratch file in the replica's snapshot directory that is unlinked before plaintext is written to it, and recovery reads that, leaving the canonical `snapshot.dat` untouched. Decrypting in place is not crash-safe: a failure or crash after the rewrite would leave plaintext on disk while LogDB still records `Epoch > 0`, so every later recovery would re-attempt decryption on plaintext and fail, permanently losing an otherwise valid snapshot.
 
-**Compression**: When `config.SnapshotCompressionType == config.Snappy`, the data passes through `snappy.NewBufferedWriter` on save and `DecompressingSnapshotReader` on recover. The state machine is unaware of compression.
+**Compression**: When `Config.SnapshotCompressionType == config.Snappy`, the data passes through `snappy.NewBufferedWriter` on save and `DecompressingSnapshotReader` on recover. The state machine is unaware of compression.
 
 **Encryption**: When a `SnapshotBarrier` is configured, the state machine's output is sealed as it is written. Frame format: `[ChunkLen:4 LE | EncryptedChunk]`..., one frame per 64 KiB of plaintext, each with the barrier's epoch, nonce and tag. Every frame is bound to its shard, replica, snapshot index, sequence number and whether it is the last, so frames cannot be reordered, moved or cut off. `DecryptForEpoch()` supports key rotation: old snapshots are decrypted with their epoch's DEK even after rotation.
 
