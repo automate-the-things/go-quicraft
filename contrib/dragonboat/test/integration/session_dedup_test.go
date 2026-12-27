@@ -94,10 +94,10 @@ func TestIntegration_DB_TrackedSession_DuplicateRejection(t *testing.T) {
 	dupResult, dupErr := leaderHost.SyncPropose(dup1Ctx, session, cmd2)
 
 	if dupErr != nil {
-		// Duplicate proposal was rejected with an error. This is the
-		// expected behavior for at-most-once semantics: the session
-		// manager rejects the duplicate because the series ID has not
-		// advanced.
+		// Duplicate proposal was rejected with an error. This is
+		// valid for at-most-once semantics: the session manager rejects
+		// a duplicate whose cached result is evicted or whose session
+		// is gone.
 		t.Logf("duplicate proposal correctly rejected: %v", dupErr)
 		if !errors.Is(dupErr, dragonboat.ErrRejected) {
 			t.Logf("note: rejection error type is %T (may vary by implementation)", dupErr)
