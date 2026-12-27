@@ -33,7 +33,7 @@ import (
 // vacuously one). A heartbeat carrying entries is NOT routed to the
 // fixed-size fast path: the fast path sizes its buffer for
 // HeartbeatMessageSize records, so entries would overflow the marshal and
-// silently drop the whole batch. Such a batch must fall through to the
+// drop the whole batch. Such a batch must fall through to the
 // general sendBatch path.
 func TestIsHeartbeatBatch(t *testing.T) {
 	entry := []proto.Entry{{Index: 1, Term: 1, Cmd: []byte("x")}}
@@ -79,8 +79,8 @@ func TestIsHeartbeatBatch(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 // TestInitHeartbeatPrefix_CorrectFormat verifies that hbPrefix is nil before
-// Start and that Start serializes it with the fixed BinVer/DeploymentID
-// fields followed by the SourceAddress.
+// Start and that after Start its length is the fixed prefix plus the
+// SourceAddress.
 func TestInitHeartbeatPrefix_CorrectFormat(t *testing.T) {
 	handler := newTestHandler()
 	reg := registry.NewRegistry()
@@ -118,8 +118,7 @@ func TestInitHeartbeatPrefix_CorrectFormat(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 // TestSendHeartbeatBatch_MultipleMessages verifies that multiple heartbeat
-// messages coalesced to the same target are correctly delivered via the
-// fast path.
+// messages sent to the same target in one Send are all delivered.
 func TestSendHeartbeatBatch_MultipleMessages(t *testing.T) {
 	t1, _, _, handler2, cleanup := transportPair(t, 42)
 	defer cleanup()
@@ -132,8 +131,8 @@ func TestSendHeartbeatBatch_MultipleMessages(t *testing.T) {
 	t1.reg.Register(2, 2, t2Addr)
 	t1.reg.Register(3, 2, t2Addr)
 
-	// Send heartbeats for 3 shards to the same target. They will be
-	// grouped into one batch by Send() and sent via the heartbeat fast path.
+	// Send heartbeats for 3 shards to the same target. Send queues each one;
+	// the target's worker writes them via the heartbeat fast path.
 	t1.Send([]proto.Message{
 		{Type: proto.Heartbeat, ShardID: 1, From: 1, To: 2, Term: 10},
 		{Type: proto.Heartbeat, ShardID: 2, From: 1, To: 2, Term: 11},
@@ -152,8 +151,8 @@ func TestSendHeartbeatBatch_MultipleMessages(t *testing.T) {
 	}
 }
 
-// TestSendHeartbeatBatch_UnreachableTarget verifies that the heartbeat
-// fast path handles getStream failure gracefully.
+// TestSendHeartbeatBatch_UnreachableTarget verifies that sending a heartbeat
+// to an unreachable target neither panics nor blocks in Send.
 func TestSendHeartbeatBatch_UnreachableTarget(t *testing.T) {
 	handler := newTestHandler()
 	reg := registry.NewRegistry()
@@ -219,8 +218,8 @@ func TestSendHeartbeatBatch_MixedBatchUsesSlowPath(t *testing.T) {
 	}
 }
 
-// TestSendHeartbeatBatch_AllFieldsRoundTrip verifies that all Message
-// fields survive the heartbeat fast path serialization, and that the batch
+// TestSendHeartbeatBatch_AllFieldsRoundTrip verifies that the Message fields
+// it sets survive the heartbeat fast path serialization, and that the batch
 // header carries the sender's DeploymentID and a non-empty SourceAddress.
 func TestSendHeartbeatBatch_AllFieldsRoundTrip(t *testing.T) {
 	t1, _, _, handler2, cleanup := transportPair(t, 777)
@@ -290,7 +289,7 @@ func TestSendHeartbeatBatch_AllFieldsRoundTrip(t *testing.T) {
 }
 
 // TestSendHeartbeatBatch_RepeatedSendReusesBuffer verifies that repeated
-// heartbeat sends reuse the buffer pool without corruption.
+// heartbeat sends each deliver one message.
 func TestSendHeartbeatBatch_RepeatedSendReusesBuffer(t *testing.T) {
 	t1, _, _, handler2, cleanup := transportPair(t, 42)
 	defer cleanup()
@@ -508,7 +507,7 @@ func TestSendHeartbeatBatch_WriteDeadlineErrorEvicts(t *testing.T) {
 	t2.Stop()
 	waitConnDown(t, t1, t2Addr, 10*time.Second)
 
-	// Send another heartbeat. The write will fail, triggering eviction.
+	// Send another heartbeat. Its worker finds the connection dead and evicts it.
 	t1.Send([]proto.Message{
 		{Type: proto.Heartbeat, ShardID: 1, From: 1, To: 2, Term: 2},
 	})
