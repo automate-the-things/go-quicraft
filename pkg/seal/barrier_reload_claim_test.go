@@ -22,6 +22,7 @@ import (
 	"log/slog"
 	"maps"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -568,6 +569,81 @@ func TestLogHandlerCannotBlockOrFailARotation(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// lazyError builds its text when it is asked for it and counts how often.
+type lazyError struct {
+	text  string
+	calls int
+}
+
+func (e *lazyError) Error() string {
+	e.calls++
+	e.text = "epoch record is not writable"
+	return e.text
+}
+
+// TestHookFailureIsFormattedByTheCaller pins that the error, or the contained
+// panic value, of the verified epoch hook is turned into text once, on the
+// goroutine that called Rotate: the log handler gets a string, so it cannot race
+// with the caller's own use of the value.
+func TestHookFailureIsFormattedByTheCaller(t *testing.T) {
+	for _, hookPanics := range []bool{false, true} {
+		name, key := "hook fails", "error"
+		if hookPanics {
+			name, key = "tracker and hook panic", "panic"
+		}
+		t.Run(name, func(t *testing.T) {
+			s := testStrategy(t)
+			t.Cleanup(func() { _ = s.Close() })
+			errHook := &lazyError{}
+			cfg := (&reloadStore{}).config()
+			cfg.VerifiedEpochHook = func(uint64) error {
+				if hookPanics {
+					panic(errHook)
+				}
+				return errHook
+			}
+			b := MustNewBarrier(cfg)
+			if err := b.Initialize(context.Background(), s, Credentials{}); err != nil {
+				t.Fatalf("Initialize: %v", err)
+			}
+			if hookPanics {
+				b.invocations = panickingCounter{b.invocations}
+			}
+
+			type logged struct {
+				kind slog.Kind
+				text string
+			}
+			// Buffered past the one record each case logs.
+			records := make(chan logged, 4)
+			out := rotateWithHandler(t, b, slog.LevelError, func(r slog.Record) {
+				r.Attrs(func(a slog.Attr) bool {
+					if a.Key == key {
+						records <- logged{a.Value.Kind(), a.Value.String()}
+					}
+					return true
+				})
+			})
+			if hookPanics {
+				if out.panicked != "counter reset" {
+					t.Fatalf("Rotate panicked with %v, want the tracker's panic", out.panicked)
+				}
+			} else if out.panicked != nil || out.epoch != 2 || !errors.Is(out.err, errHook) {
+				t.Fatalf("Rotate = %+v, want epoch 2 with the hook's error", out)
+			}
+			if len(records) != 1 {
+				t.Fatalf("the log handler saw %d record(s) with %q, want 1", len(records), key)
+			}
+			if got := <-records; got.kind != slog.KindString || !strings.Contains(got.text, "epoch record is not writable") {
+				t.Fatalf("logged %q = %+v, want a string with the hook's text", key, got)
+			}
+			if errHook.calls != 1 {
+				t.Fatalf("the hook's value was formatted %d time(s), want 1", errHook.calls)
+			}
+		})
 	}
 }
 
