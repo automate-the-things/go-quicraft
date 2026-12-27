@@ -44,10 +44,10 @@ func TestCombine_BoundsPayloadAndShareCount(t *testing.T) {
 	// TestCombineProtected_Invalid.
 	tooManyValues := make([][]byte, maxShares+1)
 	for i := range tooManyValues {
-		tooManyValues[i] = []byte("AQE=")
+		tooManyValues[i] = []byte("not base64!")
 	}
-	// The values are malformed too, so only the reason shows that the count was
-	// checked before any share was decoded.
+	// No value is base64 either, so decoding the first one gives another reason:
+	// this one shows that the count was checked before any share was decoded.
 	_, err := CombineBytes(tooManyValues, 2)
 	var combineErr *CombineError
 	if !errors.As(err, &combineErr) || !strings.Contains(combineErr.Reason, "too many shares") {
