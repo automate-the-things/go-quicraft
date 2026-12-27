@@ -25,10 +25,10 @@ import (
 // ---------------------------------------------------------------------------
 //
 // The guard skips a config change whose log index is at or below the current
-// configChangeID. It is reached on every restart that recovers a snapshot:
-// CompactionOverhead (default 5000) deliberately RETAINS entries below the
-// snapshot index, so Peer.replayConfigChangesTo re-offers config changes the
-// snapshot membership already accounts for.
+// configChangeID. CompactionOverhead (default 5000) deliberately RETAINS
+// entries below the snapshot index, so a restart finds config changes in the
+// log that the snapshot membership already accounts for. The config fold starts
+// above them (configFoldBase); the guard covers a caller that offers one anyway.
 //
 // Removing the guard is not a harmless double-apply. configChangeID REGRESSES
 // to the replayed entry's index, and a replayed UpdateWitnessPolicy reverts the
@@ -108,8 +108,9 @@ func TestMembershipApply_ReplayGuard_SkipsAlreadyAppliedChanges(t *testing.T) {
 	}
 }
 
-// TestPeerReplay_GuardStopsSnapshotCoveredEntriesFromReverting reaches the
-// guard the way production does: a restart that recovered a snapshot whose
+// TestPeerReplay_GuardStopsSnapshotCoveredEntriesFromReverting covers the same
+// entries on the restart path, where the config fold starts above the recovered
+// configChangeID and never offers them to the guard: a restart whose recovered
 // membership is at configChangeID 5, over a log that still HOLDS the
 // superseded policy change at index 2 (CompactionOverhead retains it).
 func TestPeerReplay_GuardStopsSnapshotCoveredEntriesFromReverting(t *testing.T) {
@@ -162,15 +163,15 @@ func TestPeerReplay_GuardStopsSnapshotCoveredEntriesFromReverting(t *testing.T) 
 // ---------------------------------------------------------------------------
 
 // An on-disk state machine reports a durable lastApplied ahead of the
-// snapshot index, so the engine skips re-applying that window. Commit-time
-// membership semantics mean those entries never reach processConfigChanges,
-// which is the ONLY other place membership is applied. If SetProcessedIndex
-// does not fold them in here, nothing ever does, and this replica comes up
-// computing quorum over a stale voting set — exactly what the function's own
+// snapshot index, so the engine skips re-applying that window and those entries
+// are never in a committed batch handed to processConfigChanges. If
+// SetProcessedIndex does not fold them in here, this replica comes up
+// computing quorum over a stale voting set until a later commit or a campaign
+// gate reads the gap from the log — exactly what the function's own
 // doc comment warns about.
 //
-// The two pre-existing tests only assert the NEGATIVE (an UNCOMMITTED change
-// must not be folded), so deleting the replay call broke no test at all.
+// TestSetProcessedIndex_IgnoresUncommittedConfigChange asserts the NEGATIVE (an
+// UNCOMMITTED change must not be folded).
 func TestSetProcessedIndex_FoldsCommittedConfigChangeInSkippedWindow(t *testing.T) {
 	entries := []proto.Entry{
 		{Index: 1, Term: 1},
@@ -227,8 +228,9 @@ func TestSetProcessedIndex_FoldsCommittedConfigChangeInSkippedWindow(t *testing.
 		t.Fatalf("quorum is computed over a stale voting set: got %d, want 3 "+
 			"(4 voters)", got)
 	}
-	// The published snapshot backs IsMember on the transport recv path, so the
-	// fold has to be visible there too or replica 4's messages are refused.
+	// The published snapshot backs IsMember, and MemberBinding on the receive
+	// path, so the fold has to be visible there too or replica 4's
+	// quorum-bearing messages are refused.
 	if !p.IsMember(4) {
 		t.Fatal("replica 4 is absent from the published membership snapshot: " +
 			"the transport would reject its messages as unauthorized")
