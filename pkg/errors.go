@@ -1380,7 +1380,9 @@ func (e *StaleConfigChangeError) Is(target error) bool {
 // so the quorum is what it was. Start it if it is not running, then call again
 // to go on from the observer, or remove it.
 type VoterNotCaughtUpError struct {
-	ShardID   uint64
+	// ShardID is the shard the voter was to be added to.
+	ShardID uint64
+	// ReplicaID is the replica that did not catch up; it stays an observer.
 	ReplicaID uint64
 
 	// NoProgress is set when the server took nothing for an election timeout,
