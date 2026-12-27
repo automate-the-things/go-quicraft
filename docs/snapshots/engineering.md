@@ -1,7 +1,7 @@
 # Snapshots — Engineering Contract
 
 > **Status: NORMATIVE** · Scope: go-quicraft snapshot creation, streaming,
-> import/export and re-encryption · Last verified: 2026-12-23
+> import/export and re-encryption · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 Design rationale, the frame format, the AAD layout and the scope fence are in
@@ -443,10 +443,11 @@ lease, and its recovery never touches the state machine.
 A save holds no lease while it streams, so `UnloadNode` does not wait for a
 snapshot save to finish. That is deliberate. A save only reads the state
 machine, and it can stream for a long time after its capture point, so it should
-not hold up a shard stop. It takes the node's write lease only briefly, for
-three steps: creating its `.save-*` stage, writing `snapshot.meta`, and the
-rename that publishes it. A node that has stopped refuses the lease and the save
-returns `ErrStopped`, so once `UnloadNode` returns no save can create a stage or
+not hold up a shard stop. It takes the node's write lease briefly for
+two steps, creating its `.save-*` stage and writing `snapshot.meta`, and then
+from the rename that publishes it until the LogDB record, snapshot GC, log
+compaction and key purge after it are done. A node that has stopped refuses
+the lease and the save returns `ErrStopped`, so once `UnloadNode` returns no save can create a stage or
 publish a snapshot. The data file, and the temporary decrypted copy an
 `ExportPath` save makes, are written inside the existing stage without a lease,
 so a running save can still write there until it ends. The state machine adapter
