@@ -241,6 +241,30 @@ func importTermRequireAnswered(ctx context.Context, t *testing.T, c *removeDataC
 	}
 }
 
+// importTermRequireReplicasHold reads every answered key from each host in
+// replicas itself, not through the leader, and fails the test unless all of
+// them are there. Each host is read once it has applied what the hosts in among
+// have committed.
+func importTermRequireReplicasHold(ctx context.Context, t *testing.T, c *removeDataCluster,
+	replicas, among []int, keys []string, snapTerm uint64) {
+	t.Helper()
+	for _, i := range replicas {
+		importTermWaitCaughtUp(ctx, t, c, i, among)
+		v, err := c.hosts[i].StaleRead(ctx, removeDataShard, kv.ListQuery{Prefix: importTermAckedPrefix})
+		if err != nil {
+			t.Fatalf("StaleRead of replica %d, wanted %d answered writes %v: %v", i+1, len(keys), keys, err)
+		}
+		got, ok := v.([]string)
+		if !ok {
+			t.Fatalf("StaleRead of replica %d returned %T, want []string", i+1, v)
+		}
+		if !slices.Equal(got, keys) {
+			t.Fatalf("replica %d itself holds %d of the %d answered writes (imported snapshot "+
+				"term %d): got %v, want %v", i+1, len(got), len(keys), snapTerm, got, keys)
+		}
+	}
+}
+
 // importTermRequireAnsweredTerm reads the answered writes from the log store
 // of each surviving host and requires every one it finds to carry a term above
 // the imported snapshot's: a write committed at or below snapTerm would make a
@@ -329,7 +353,9 @@ func importTermWaitCaughtUp(ctx context.Context, t *testing.T, c *removeDataClus
 // entries written after the restore carry a higher term than the snapshot.
 // The restored replica then starts again from its own store and catches up,
 // and the leader of the other two stops, so the restarted replica is needed
-// for the quorum. Every answered write must still be there.
+// for the quorum. Every answered write must still be there. The restarted
+// replica's own state is read before that stop, and both remaining replicas'
+// own states after it, not only the leader's.
 func TestImportSnapshot_ImportedReplicasKeepAnsweredWrites(t *testing.T) {
 	artifact, snapTerm := exportHighTermSnapshot(t, removeDataShard)
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
@@ -351,7 +377,7 @@ func TestImportSnapshot_ImportedReplicasKeepAnsweredWrites(t *testing.T) {
 		importTermShardConfig(c, 1, 0)); err != nil {
 		t.Fatalf("StartShard(restart, 1): %v", err)
 	}
-	importTermWaitCaughtUp(ctx, t, c, 0, []int{1, 2})
+	importTermRequireReplicasHold(ctx, t, c, []int{0}, []int{1, 2}, keys, snapTerm)
 	stopped := 1
 	if c.leaderCtx(ctx, []int{0, 1, 2}) == 2 {
 		stopped = 2
@@ -359,6 +385,7 @@ func TestImportSnapshot_ImportedReplicasKeepAnsweredWrites(t *testing.T) {
 	importTermStop(t, c, stopped)
 	live := []int{0, 3 - stopped}
 	importTermRequireAnswered(ctx, t, c, live, keys, snapTerm)
+	importTermRequireReplicasHold(ctx, t, c, live, live, keys, snapTerm)
 	importTermRequireAnsweredTerm(t, c, live, snapTerm)
 }
 
@@ -367,7 +394,8 @@ func TestImportSnapshot_ImportedReplicasKeepAnsweredWrites(t *testing.T) {
 // back, which receives the snapshot by InstallSnapshot and then the writes.
 // The third host is added, the restored replica stops, and every answered
 // write must survive on the follower that received the snapshot by
-// InstallSnapshot.
+// InstallSnapshot. The own state of each of the two remaining replicas is read
+// as well, not only the leader's.
 func TestImportSnapshot_InstallSnapshotFollowerKeepsAnsweredWrites(t *testing.T) {
 	artifact, snapTerm := exportHighTermSnapshot(t, removeDataShard)
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
@@ -430,6 +458,7 @@ func TestImportSnapshot_InstallSnapshotFollowerKeepsAnsweredWrites(t *testing.T)
 	}
 
 	importTermRequireAnswered(ctx, t, c, []int{survivor, 2}, keys, snapTerm)
+	importTermRequireReplicasHold(ctx, t, c, []int{survivor, 2}, []int{survivor, 2}, keys, snapTerm)
 	importTermRequireAnsweredTerm(t, c, []int{survivor, 2}, snapTerm)
 }
 

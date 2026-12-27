@@ -253,8 +253,9 @@ func lockedBytes(n int) int {
 // host's page size. Both paths that can allocate a whole set enforce it before
 // they allocate any of it: SplitProtected against the page-rounded footprint its
 // parameters imply, and UnmarshalShareSet against the page-rounded sum of the
-// undecoded elements (every share value is a substring of its element, so the
-// element bounds the buffer it will produce).
+// share values, measured before any of them is copied into locked memory. The
+// measuring works on ordinary heap: UnmarshalShareSet states which copies of the
+// share material it makes there and when it wipes them.
 //
 // It is a POLICY bound, unlike maxProtectedValueBytes and maxShares which are
 // properties of the scheme, and it exists because the per-value bounds are
@@ -276,8 +277,8 @@ func lockedBytes(n int) int {
 // page count — so stating it in the bytes of one particular host would make the
 // primitive's headline case fail on every other. A fixed 2 << 20 is 512 pages
 // on a 4 KiB-page host only: on a 16 KiB-page host the 255-share split of a
-// 32-byte root key costs the same 260 pages, which is 4,259,840 bytes and would
-// be refused; at 64 KiB it would miss by a factor of eight. 64 KiB pages are not
+// 32-byte root key costs 258 pages, which is 4,227,072 bytes and would be
+// refused; at 64 KiB it would miss by a factor of eight. 64 KiB pages are not
 // exotic — RHEL and CentOS Stream arm64 kernels ship with them.
 //
 // The page size comes from enclave.LockedSize(1), the allocator's own answer,
@@ -303,9 +304,9 @@ func lockedBytes(n int) int {
 // it names.
 //
 // The floor is the headline case this primitive exists to serve — the full
-// 255-share split of a 32-byte root key, which is 259 pages and does not fit
-// 256. A cap that refuses the operation the package is for is not a cap, it is
-// a bug; what follows is where the cap is put and why.
+// 255-share split of a 32-byte root key, which is 259 pages on a 4 KiB-page
+// host and does not fit 256. A cap that refuses the operation the package is
+// for is not a cap, it is a bug; what follows is where the cap is put and why.
 //
 // 512 pages is set at the natural edge of the regime the primitive serves: a
 // split whose ENCODED SHARE FITS ONE PAGE. That is every secret up to 3070
@@ -318,7 +319,8 @@ func lockedBytes(n int) int {
 // rather than a key. Envelope large payloads under a key that IS this size,
 // exactly as MaxSecretBytes says.
 //
-// Every one of those figures is a page count and holds at any page size.
+// Every one of those figures is for a 4 KiB-page host. Larger pages never cost
+// the same split more pages, so the budget admits at least as much there.
 //
 // This bounds ONE call: a process running several at once — or holding sets
 // after they return — still has to bound itself.
@@ -363,7 +365,7 @@ func maxShareSetBytesFor(pageSize int) int { return maxShareSetPages * pageSize 
 // first and rounding once at the end would price 255 four-byte share values at
 // 1020 bytes when the kernel charges 255 pages: measured against VmLck, a
 // 255-share split of a one-byte secret priced that way comes out 680x over its
-// own price — 1,044,480 charged against 1,536 priced. The per-share rounding,
+// own price — 1,044,480 charged against 1,532 priced. The per-share rounding,
 // not the secret size, is what dominates a wide split.
 //
 // There is no encoding-scratch term. Each share is encoded directly into its
@@ -1225,21 +1227,40 @@ func (s *ProtectedShare) UnmarshalJSON(data []byte) error {
 // newProtectedShare, admitted against a when a is non-nil and unbudgeted when it
 // is nil (see lockValue).
 func decodeProtectedShare(a enclave.Allocator, data []byte) (*ProtectedShare, error) {
-	var aux struct {
-		Index     int               `json:"index"`
-		Threshold int               `json:"threshold"`
-		Total     int               `json:"total"`
-		Value     json.RawMessage   `json:"value"`
-		Metadata  map[string]string `json:"metadata,omitempty"`
-	}
-	if err := json.Unmarshal(data, &aux); err != nil {
+	var aux shareObject
+	return aux.decode(a, data)
+}
+
+// rawShareValue is the raw JSON token of a share value, held as a []byte copy
+// that can be wiped. A string field would mint the immortal share string
+// ProtectedShare exists to avoid.
+type rawShareValue []byte
+
+// UnmarshalJSON implements json.Unmarshaler. It wipes the bytes v already holds
+// before it takes the new ones, so v is the only place left to wipe afterwards.
+func (v *rawShareValue) UnmarshalJSON(data []byte) error {
+	wipe(*v)
+	*v = append((*v)[:0], data...)
+	return nil
+}
+
+// shareObject is the JSON shape of one share while it is decoded.
+type shareObject struct {
+	Index     int               `json:"index"`
+	Threshold int               `json:"threshold"`
+	Total     int               `json:"total"`
+	Value     rawShareValue     `json:"value"`
+	Metadata  map[string]string `json:"metadata,omitempty"`
+}
+
+// decode reads data into aux and builds the share from it. aux.Value is wiped on
+// every path out.
+func (aux *shareObject) decode(a enclave.Allocator, data []byte) (*ProtectedShare, error) {
+	// A closure: the decode sets aux.Value after this statement runs.
+	defer func() { wipe(aux.Value) }()
+	if err := json.Unmarshal(data, aux); err != nil {
 		return nil, err
 	}
-	// The value is decoded as a RAW token, not into a string field:
-	// json.RawMessage is a []byte copy of the quoted literal that can be
-	// wiped, whereas a string field would mint the immortal share string this
-	// type exists to avoid.
-	defer wipe(aux.Value)
 	if len(aux.Value) < 2 || aux.Value[0] != '"' || aux.Value[len(aux.Value)-1] != '"' {
 		return nil, &ValidationError{Field: "value", Reason: "must be a JSON string"}
 	}
@@ -1310,12 +1331,12 @@ func shareSetLockedBytes(raw []json.RawMessage) int {
 // one, and UnmarshalJSON reports the real error a moment later.
 func elementLockedBytes(elem json.RawMessage) int {
 	var aux struct {
-		Value json.RawMessage `json:"value"`
+		Value rawShareValue `json:"value"`
 	}
+	defer func() { wipe(aux.Value) }()
 	if err := json.Unmarshal(elem, &aux); err != nil || len(aux.Value) < 2 {
 		return lockedBytes(len(elem))
 	}
-	defer wipe(aux.Value)
 	// Less the two quotes: UnmarshalJSON passes aux.Value[1:len-1] to
 	// NewProtectedShare, and that slice is what becomes the enclave.
 	return lockedBytes(len(aux.Value) - 2)
@@ -1353,9 +1374,20 @@ func elementLockedBytes(elem json.RawMessage) int {
 //     page and puts this bound out of step with SplitProtected's, so a set the
 //     library produced could not be read back.
 //
-// Neither reads a value, and the second is measured on the raw elements the
-// standard decoder has already copied, so bounding costs no additional copy of
-// share material.
+// Neither check interprets a value, but the decode and the second check do copy
+// it. Beside the locked memory, the share material passes through these copies on
+// the ordinary heap:
+//
+//   - one copy of every element, made by the first decode. All of them are
+//     wiped when the call returns, on success and on error.
+//   - a copy of an element's value, made while the element is priced and wiped
+//     before the next one is priced. Pricing stops at the element that passes
+//     the budget.
+//   - a copy of an element's value, made while the share is built. It is wiped
+//     as it moves into locked memory, or when the element is refused.
+//
+// In the last two, a value that takes the place of an earlier one in the same
+// element is copied only after the earlier copy is wiped (see rawShareValue).
 //
 // Every returned share must be Destroyed. On any error nothing is returned and
 // every share already built is destroyed, so a rejected set leaks no locked
@@ -1424,9 +1456,8 @@ func unmarshalShareSet(a enclave.Allocator, data []byte) ([]*ProtectedShare, err
 		return nil, &ValidationError{Field: "shares", Reason: fmt.Sprintf(
 			"share set has %d shares, exceeding the maximum of %d", len(raw), maxShares)}
 	}
-	// Summed over the elements rather than taken from len(data): the same
-	// bound, but it cannot be evaded by whitespace accounting, and each
-	// element's length is an upper bound on the length of the value inside it.
+	// Summed over the value of each element rather than taken from len(data),
+	// which also counts whitespace and the other fields.
 	//
 	// PAGE-ROUNDED per element, because that is what the element will cost. Each
 	// one becomes exactly one enclave, and the kernel charges a whole page for

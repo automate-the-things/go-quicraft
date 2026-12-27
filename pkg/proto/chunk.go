@@ -60,8 +60,8 @@ type SnapshotChunk struct {
 	// DeploymentID identifies the deployment.
 	DeploymentID uint64
 	// BinVer is the transport wire format version. Senders stamp
-	// WireVersion; receivers accept only a version in their WireWindow (see
-	// UnmarshalFrom).
+	// WireVersion; receivers require it to be in their WireWindow (see
+	// UnmarshalFromWindow).
 	BinVer uint64
 	// Epoch is the barrier encryption epoch used when the snapshot was
 	// saved. Zero indicates no encryption (plaintext snapshot). The
@@ -234,19 +234,19 @@ func (sc *SnapshotChunk) UnmarshalFromWindow(buf []byte, w WireWindow) (int, err
 	// Closed-set gate against w, the rolling-upgrade window {current,
 	// previous} (one member until a release moves WireVersion), mirroring
 	// MessageBatch.UnmarshalFromWindow; the rest of this note explains why
-	// the set stays this small. The original exact-equality reasoning: This is a
-	// DELIBERATE choice, not the persisted-format oversight fixed in
-	// Membership: SnapshotChunk is transport-only. Its encoding exists
-	// solely between MarshalTo on the sending QUIC stream and UnmarshalFrom
-	// on the receiving one — the receiver keeps only chunk.Data (written to
-	// snapshot.dat) and re-derives the metadata into a logdb.Snapshot record
-	// with waldb's own layout, so no marshaled SnapshotChunk, and no BinVer
-	// byte, is ever written to disk or read back after a restart. Both ends
-	// are live processes, so rejecting a foreign dialect costs one snapshot
-	// transfer that the leader retries after the upgrade, and admitting one
-	// would mean parsing an embedded Membership whose layout this build
-	// cannot know. A widened range here would buy nothing and would have to
-	// carry a decode path per version for a format nothing persists.
+	// the set stays this small. This is a DELIBERATE choice, not the
+	// persisted-format oversight fixed in Membership: SnapshotChunk is
+	// transport-only. Its encoding exists solely between MarshalTo on the
+	// sending QUIC stream and UnmarshalFrom on the receiving one — the
+	// receiver keeps only chunk.Data (written to snapshot.dat) and re-derives
+	// the metadata into a logdb.Snapshot record with waldb's own layout, so no
+	// marshaled SnapshotChunk, and no BinVer byte, is ever written to disk or
+	// read back after a restart. Both ends are live processes, so rejecting a
+	// foreign dialect costs one snapshot transfer that the leader retries
+	// after the upgrade, and admitting one would mean parsing an embedded
+	// Membership whose layout this build cannot know. A widened range here
+	// would buy nothing and would have to carry a decode path per version for
+	// a format nothing persists.
 	//
 	// BinVer is a required field: senders stamp WireVersion, and an
 	// unstamped chunk (BinVer 0) is indistinguishable from a v1 sender's.

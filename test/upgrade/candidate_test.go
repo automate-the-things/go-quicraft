@@ -12,7 +12,7 @@ import (
 )
 
 // TestPreviousCandidate: previous-candidate.sh names the release
-// release.yml's upgrade gate and make release-candidate start from: the
+// release-gates.yml's upgrade gate and make release-candidate start from: the
 // newest vX.Y.Z, vX.Y.Z-rc.N or vX.Y.Z-alpha tag below the released tag in
 // semver order (never text order) at another commit, and fails when there
 // is none (#1512). A tag not made yet is placed by its <commit> argument.
@@ -97,6 +97,7 @@ func TestPreviousCandidate(t *testing.T) {
 		{"v1.0.0 from the last candidate", []string{"v1.0.0"}, "v1.0.0-rc.3"},
 		{"v1.0.1 from v1.0.0, skipping the alpha", []string{"v1.0.1"}, "v1.0.0"},
 		{"alpha has no base line", []string{"v1.0.1-alpha"}, ""},
+		{"alpha whose tag is made after the gates", []string{"v1.1.1-alpha", "HEAD"}, ""},
 		{"alpha before the wipe", []string{"v1.0.0-alpha"}, ""},
 		{"final before the wipe", []string{"v0.9.0"}, ""},
 		{"candidate before the wipe", []string{"v0.9.0-rc.1"}, ""},
@@ -129,6 +130,8 @@ func TestPreviousCandidate(t *testing.T) {
 		{"non-release name", []string{"main"}},
 		{"rc.0", []string{"v1.0.0-rc.0"}},
 		{"unknown commit", []string{"v9.9.9", "no-such-ref"}},
+		{"alpha tag not made yet, no commit", []string{"v1.1.1-alpha"}},
+		{"alpha tag not made yet, unknown commit", []string{"v1.1.1-alpha", "no-such-ref"}},
 		{"extra argument", []string{"v1.0.0", "HEAD", "HEAD"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

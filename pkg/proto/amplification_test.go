@@ -43,8 +43,9 @@ func amplifyingFrames(t *testing.T) map[string][]byte {
 	t.Helper()
 
 	// A membership whose five string maps each hold n zero-length values. A map
-	// entry is 12 bytes on the wire ([key:8][valueLen:4]) and about 57 in a Go
-	// map, which is the densest per-byte allocation the format has.
+	// entry is 12 bytes on the wire ([key:8][valueLen:4]) and up to about 62 in
+	// a Go map, the map's own header and table bookkeeping included, which is
+	// the densest per-byte allocation the format has.
 	denseMembership := func(n int) Membership {
 		mk := func() map[uint64]string {
 			m := make(map[uint64]string, n)

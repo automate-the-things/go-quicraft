@@ -156,6 +156,20 @@ func TestConcurrentRegisterResolveRemove(t *testing.T) {
 	}
 
 	wg.Wait()
+
+	// Which entries are left depends on the order of the goroutines; Count
+	// must be the number of those that resolve.
+	left := 0
+	for id := uint64(0); id < goroutines; id++ {
+		for replica := uint64(0); replica < 10; replica++ {
+			if _, err := r.Resolve(id, replica); err == nil {
+				left++
+			}
+		}
+	}
+	if got := r.Count(); got != left {
+		t.Fatalf("Count() = %d, want %d, the number of entries that resolve", got, left)
+	}
 }
 
 // ---------------------------------------------------------------------------

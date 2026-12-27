@@ -42,8 +42,9 @@ One change at a time, applied on commit, proved by the log.
   membership that raft's voting maps are built from. The view never reaches the
   membership, a snapshot or the commit index, and it is dropped when the fold
   catches up with it or the log under it is replaced.
-- **A snapshot never records a membership behind its index.** A save waits
-  until the fold has reached the snapshot's index.
+- **A snapshot never records a membership behind or ahead of its index.** A save
+  whose membership does not match the snapshot's index is refused, writes
+  nothing, and can be retried; the Host reports it as `ErrAborted`.
 - **A configuration fault fails the shard,** whichever path finds it.
 
 Details in [`engineering.md`](engineering.md#the-configuration-fold).
@@ -140,7 +141,9 @@ SPKI pin the transport derives from the mTLS leaf.
 ```
 
 Inbound messages are checked against that committed binding, and the address is
-never an authorization input. A sender the configuration names but holds no
+never an authorization input. A sender the committed configuration does not name
+yet is checked against a pending config change in this replica's log, then
+against `Config.MemberIdentities`. A sender the configuration names but holds no
 identity for is dropped (`missing_identity`). Admission requires an identity on
 every host with a transport, so only a shard on a transportless host can hold
 such a configuration.
@@ -152,18 +155,21 @@ key does not.
 
 ## Trust boundary
 
-- **Per-shard authorization is a deny-list**, not an allow-list. A removed
-  member's messages, and any connection presenting a removed identity, are
-  refused for that shard. Details in [`engineering.md`](engineering.md).
-- **A config change is a proposal**, so it inherits the same authorization as
-  any other: the sender must be a committed member of the shard.
+- **Every inbound sender must prove which replica it is.** A removed member's
+  messages, any connection presenting a removed identity, and a sender that no
+  configuration this replica holds names are refused for that shard. Details in [`engineering.md`](engineering.md).
+- **A config change is a proposal**, so an inbound one passes the same sender
+  check as any other message: the connection must present the identity that the
+  committed configuration, a config change pending in this replica's own log, or
+  `Config.MemberIdentities` holds for the sender.
 - **Membership travels inside snapshots**, so importing a snapshot changes who
   this replica believes the cluster is. That is why `ImportSnapshot` is an
   explicit offline operation; see
   [`../snapshots/architecture.md`](../snapshots/architecture.md).
-- **`RemoveData` and `StopReplica` are local and destructive.** They do not
-  reach consensus; they act on this node's copy. `RemoveData` also retires the
-  replica ID on this host: the WAL's `RETIRED` registry (16 bytes per retired
+- **`RemoveData` and `StopReplica` are local.** They do not reach consensus.
+  `StopReplica` only stops this node's replica; its data stays and it can start
+  again. `RemoveData` deletes this node's copy and also retires the replica ID
+  on this host: the WAL's `RETIRED` registry (16 bytes per retired
   replica, carried across re-encryption) records it, `LogDB.NodeRemoved`
   reports it, every LogDB writer refuses it, and `StartShard` refuses it with
   `*ReplicaRetiredError`. The deleted data held the replica's term, vote and

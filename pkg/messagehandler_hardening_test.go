@@ -84,12 +84,12 @@ func TestHandleSnapshot_RejectsForeignTargetReplica(t *testing.T) {
 
 	// The in-flight claim must not have been taken under either key, so an
 	// honest receive is not blocked by the rejected one.
-	for _, rid := range []uint64{localReplicaID, foreignReplicaID} {
-		key := snapshotRecvKey{shardID: shardID, replicaID: rid, index: snapIndex}
-		if _, loaded := handler.inflightSnapshotRecv.Load(key); loaded {
-			t.Errorf("rejected snapshot left an in-flight claim for replica %d", rid)
+	handler.inflightSnapshotRecv.Range(func(k, _ any) bool {
+		if key := k.(snapshotRecvKey); key.shardID == shardID && key.index == snapIndex {
+			t.Errorf("rejected snapshot left an in-flight claim for replica %d", key.replicaID)
 		}
-	}
+		return true
+	})
 }
 
 // ---------------------------------------------------------------------------

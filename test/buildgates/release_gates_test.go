@@ -31,17 +31,17 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// The release gates are ci.yml's gates run on the tagged tree (#1202): every
-// package with a fuzz target is fuzzed on the tag, and the process-crash
+// The release gates are ci.yml's gates run on the released commit (#1202): every
+// package with a fuzz target is fuzzed on it, and the process-crash
 // suites (test/clusterproof and test/durable) run on it before anything is
 // built or published.
 
-// processCrashJob is the release.yml job that runs the process-crash suites.
+// processCrashJob is the release-gates.yml job that runs the process-crash suites.
 const processCrashJob = "process-crash"
 
-// releaseGateJobsAfterGates are the release.yml jobs that must wait for every
-// gate: the build and the job that publishes what it built.
-var releaseGateJobsAfterGates = []string{"release-build", "release"}
+// releaseGateJobsAfterGates are the release-gates.yml jobs that must wait for
+// every other gate.
+var releaseGateJobsAfterGates = []string{"build-test"}
 
 var fuzzFuncPattern = regexp.MustCompile(`(?m)^func Fuzz\w*\(`)
 
@@ -154,7 +154,7 @@ func makeTargetLines(makefile, name string) (prereqs, recipe []string, ok bool) 
 	return nil, nil, false
 }
 
-// gatesJob is the part of a release.yml job these tests read.
+// gatesJob is the part of a release-gates.yml job these tests read.
 type gatesJob struct {
 	Needs           yaml.Node         `yaml:"needs"`
 	If              string            `yaml:"if"`
@@ -216,11 +216,11 @@ func hasBudget(text, pkg, key string) bool {
 	return regexp.MustCompile(`(?m)^\s*` + regexp.QuoteMeta(pkg) + `\)\s+` + key + `=\d+ ;;`).MatchString(text)
 }
 
-// fuzzGateProblems names every fuzz package that release.yml's or fuzz.yml's
+// fuzzGateProblems names every fuzz package that release-gates.yml's or fuzz.yml's
 // fuzz matrix, the budgets of either, FUZZ_MUT_PKGS or a fuzz-all target leaves
 // out.
 func fuzzGateProblems(pkgs []string, releaseYML, fuzzYML, makefile string) []string {
-	releaseMatrix, problems := fuzzMatrix("release.yml", releaseYML)
+	releaseMatrix, problems := fuzzMatrix("release-gates.yml", releaseYML)
 	nightlyMatrix, p := fuzzMatrix("fuzz.yml", fuzzYML)
 	problems = append(problems, p...)
 
@@ -252,7 +252,7 @@ func fuzzGateProblems(pkgs []string, releaseYML, fuzzYML, makefile string) []str
 			problems = append(problems, p+" has fuzz targets but no fuzz-<pkg> target in fuzz-all")
 		}
 		if !slices.Contains(releaseMatrix, p) {
-			problems = append(problems, p+" has fuzz targets but is not in release.yml's fuzz matrix")
+			problems = append(problems, p+" has fuzz targets but is not in release-gates.yml's fuzz matrix")
 		}
 		if !slices.Contains(nightlyMatrix, p) {
 			problems = append(problems, p+" has fuzz targets but is not in fuzz.yml's fuzz matrix")
@@ -271,18 +271,18 @@ func fuzzGateProblems(pkgs []string, releaseYML, fuzzYML, makefile string) []str
 }
 
 // TestReleaseGates_FuzzEveryPackage fails if a package with a func Fuzz target
-// is missing from release.yml's or fuzz.yml's fuzz matrix, from either one's
+// is missing from release-gates.yml's or fuzz.yml's fuzz matrix, from either one's
 // budgets, from FUZZ_MUT_PKGS or from the fuzz-<pkg> targets of fuzz-all: the
 // tag would then publish a package whose fuzz targets nothing ran on it.
 func TestReleaseGates_FuzzEveryPackage(t *testing.T) {
 	pkgs := fuzzPackagesInTree(t)
 	files := map[string]string{
-		"release.yml": string(readWorkflow(t, "release.yml")),
-		"fuzz.yml":    string(readWorkflow(t, "fuzz.yml")),
-		"Makefile":    readRepoFile(t, makefilePath),
+		"release-gates.yml": string(readWorkflow(t, "release-gates.yml")),
+		"fuzz.yml":          string(readWorkflow(t, "fuzz.yml")),
+		"Makefile":          readRepoFile(t, makefilePath),
 	}
 	problems := func(f map[string]string) []string {
-		return fuzzGateProblems(pkgs, f["release.yml"], f["fuzz.yml"], f["Makefile"])
+		return fuzzGateProblems(pkgs, f["release-gates.yml"], f["fuzz.yml"], f["Makefile"])
 	}
 
 	for _, p := range problems(files) {
@@ -294,7 +294,7 @@ func TestReleaseGates_FuzzEveryPackage(t *testing.T) {
 	for _, tc := range []struct {
 		name, from, old, new string
 	}{
-		{"release matrix", "release.yml", "          - " + probe + "\n", ""},
+		{"release matrix", "release-gates.yml", "          - " + probe + "\n", ""},
 		{"nightly matrix", "fuzz.yml", "          - " + probe + "\n", ""},
 		{"nightly budget", "fuzz.yml", probe + ")       EXECS=", "#" + probe + ")       EXECS="},
 		{"FUZZ_MUT_PKGS", "Makefile", "./pkg/sm/kv \\\n                 " + probe + "\n", "./pkg/sm/kv\n"},
@@ -357,7 +357,7 @@ func isClusterproofStep(st releaseStep) bool {
 
 // isDurableStep reports whether a step runs test/durable through make
 // integration-test: its one command must be, word for word, durableRun, the
-// command release.yml has. The Makefile chooses the packages by the effective
+// command release-gates.yml has. The Makefile chooses the packages by the effective
 // IT_PKGS value, so a second IT_PKGS assignment, another assignment form
 // (:=, ?=, +=) or a make option such as -n, -q or -t, which runs nothing, is
 // not the durable suite although one of its words is the wanted assignment.
@@ -438,7 +438,7 @@ func unconditionalProblems(what string, st releaseStep, job gatesJob, wf gatesWo
 func processCrashProblems(releaseYML string) []string {
 	wf, err := parseGatesWorkflow(releaseYML)
 	if err != nil {
-		return []string{"parse release.yml: " + err.Error()}
+		return []string{"parse release-gates.yml: " + err.Error()}
 	}
 	return processCrashWorkflowProblems(wf)
 }
@@ -450,7 +450,7 @@ func processCrashWorkflowProblems(wf gatesWorkflow) []string {
 	var problems []string
 	job, ok := wf.Jobs[processCrashJob]
 	if !ok {
-		problems = append(problems, "release.yml has no "+processCrashJob+" job")
+		problems = append(problems, "release-gates.yml has no "+processCrashJob+" job")
 	} else {
 		clusterproof, durable := false, false
 		for _, st := range job.Steps {
@@ -482,7 +482,7 @@ func processCrashWorkflowProblems(wf gatesWorkflow) []string {
 	for _, after := range releaseGateJobsAfterGates {
 		j, ok := wf.Jobs[after]
 		if !ok {
-			problems = append(problems, "release.yml has no "+after+" job")
+			problems = append(problems, "release-gates.yml has no "+after+" job")
 			continue
 		}
 		if !slices.Contains(gateNeeds(j), processCrashJob) {
@@ -495,7 +495,7 @@ func processCrashWorkflowProblems(wf gatesWorkflow) []string {
 // TestReleaseGates_ProcessCrashSuites fails if the tag can be built or
 // published without the process-crash suites having passed on it.
 func TestReleaseGates_ProcessCrashSuites(t *testing.T) {
-	releaseYML := string(readWorkflow(t, "release.yml"))
+	releaseYML := string(readWorkflow(t, "release-gates.yml"))
 	for _, p := range processCrashProblems(releaseYML) {
 		t.Error(p)
 	}
@@ -504,7 +504,7 @@ func TestReleaseGates_ProcessCrashSuites(t *testing.T) {
 	for _, after := range releaseGateJobsAfterGates {
 		start := strings.Index(releaseYML, "\n  "+after+":\n")
 		if start < 0 {
-			t.Errorf("release.yml has no %s job to drop a needs entry from", after)
+			t.Errorf("release-gates.yml has no %s job to drop a needs entry from", after)
 			continue
 		}
 		loc := needsLine.FindStringIndex(releaseYML[start:])
@@ -551,12 +551,12 @@ func TestReleaseGates_ProcessCrashSuites(t *testing.T) {
 		} {
 			wf, err := parseGatesWorkflow(releaseYML)
 			if err != nil {
-				t.Fatalf("parse release.yml: %v", err)
+				t.Fatalf("parse release-gates.yml: %v", err)
 			}
 			job := wf.Jobs[processCrashJob]
 			i := slices.IndexFunc(job.Steps, suite.is)
 			if i < 0 {
-				t.Errorf("%s: release.yml has no %s step to alter", tc.name, suite.name)
+				t.Errorf("%s: release-gates.yml has no %s step to alter", tc.name, suite.name)
 				continue
 			}
 			tc.alter(&job, &job.Steps[i])
@@ -568,7 +568,7 @@ func TestReleaseGates_ProcessCrashSuites(t *testing.T) {
 	}
 }
 
-// The commands release.yml's process-crash job runs the two crash suites
+// The commands release-gates.yml's process-crash job runs the two crash suites
 // with, as the job has them.
 const (
 	clusterproofRun = `scripts/in-toolchain-image.sh "$TOOLCHAIN_IMAGE" make test-clusterproof`
@@ -580,16 +580,16 @@ const (
 // command that is commented out, printed, quoted in a heredoc,
 // short-circuited, chained, run under an if or preceded by a line that can
 // skip it does not make the step a suite step, and the workflow check then
-// reports the job. The durable command must also match release.yml's word
+// reports the job. The durable command must also match release-gates.yml's word
 // for word (isDurableStep).
 func TestReleaseGates_CrashSuiteCommands(t *testing.T) {
-	wf, err := parseGatesWorkflow(string(readWorkflow(t, "release.yml")))
+	wf, err := parseGatesWorkflow(string(readWorkflow(t, "release-gates.yml")))
 	if err != nil {
-		t.Fatalf("parse release.yml: %v", err)
+		t.Fatalf("parse release-gates.yml: %v", err)
 	}
 	for _, want := range []string{clusterproofRun, durableRun} {
 		if !slices.ContainsFunc(wf.Jobs[processCrashJob].Steps, func(st releaseStep) bool { return strings.TrimSpace(st.Run) == want }) {
-			t.Errorf("release.yml's %s job has no step whose run is %q; update this test's copy", processCrashJob, want)
+			t.Errorf("release-gates.yml's %s job has no step whose run is %q; update this test's copy", processCrashJob, want)
 		}
 	}
 	type runCase struct {
@@ -627,7 +627,7 @@ func TestReleaseGates_CrashSuiteCommands(t *testing.T) {
 		}},
 	} {
 		cases := []runCase{
-			{"as release.yml has it", suite.cmd, true},
+			{"as release-gates.yml has it", suite.cmd, true},
 			{"indented between blank lines", "\n  " + suite.cmd + "\n\n", true},
 			{"continued over two lines", replace(suite.name+" continued over two lines", suite.cmd, suite.split, " \\\n  "+strings.TrimPrefix(suite.split, " ")), true},
 			{"continued inside a word", replace(suite.name+" continued inside a word", suite.cmd, "make ", "ma\\\nke "), true},
@@ -660,14 +660,14 @@ func TestReleaseGates_CrashSuiteCommands(t *testing.T) {
 				continue
 			}
 			// A step that is not found is reported by the workflow check.
-			wf, err := parseGatesWorkflow(string(readWorkflow(t, "release.yml")))
+			wf, err := parseGatesWorkflow(string(readWorkflow(t, "release-gates.yml")))
 			if err != nil {
-				t.Fatalf("parse release.yml: %v", err)
+				t.Fatalf("parse release-gates.yml: %v", err)
 			}
 			job := wf.Jobs[processCrashJob]
 			i := slices.IndexFunc(job.Steps, suite.is)
 			if i < 0 {
-				t.Fatalf("release.yml has no %s step", suite.name)
+				t.Fatalf("release-gates.yml has no %s step", suite.name)
 			}
 			job.Steps[i].Run = tc.run
 			wf.Jobs[processCrashJob] = job
@@ -688,7 +688,7 @@ func TestReleaseGates_CrashSuiteShell(t *testing.T) {
 		alter func(wf *gatesWorkflow, job *gatesJob, st *releaseStep)
 		ok    bool
 	}{
-		{"as release.yml has it", func(*gatesWorkflow, *gatesJob, *releaseStep) {}, true},
+		{"as release-gates.yml has it", func(*gatesWorkflow, *gatesJob, *releaseStep) {}, true},
 		{"step shell bash", func(_ *gatesWorkflow, _ *gatesJob, st *releaseStep) { st.Shell = "bash" }, true},
 		{"steps bash over job sh", func(_ *gatesWorkflow, job *gatesJob, _ *releaseStep) {
 			job.Defaults.Run.Shell = sh
@@ -712,14 +712,14 @@ func TestReleaseGates_CrashSuiteShell(t *testing.T) {
 			{"clusterproof", isClusterproofStep},
 			{"test/durable", isDurableStep},
 		} {
-			wf, err := parseGatesWorkflow(string(readWorkflow(t, "release.yml")))
+			wf, err := parseGatesWorkflow(string(readWorkflow(t, "release-gates.yml")))
 			if err != nil {
-				t.Fatalf("parse release.yml: %v", err)
+				t.Fatalf("parse release-gates.yml: %v", err)
 			}
 			job := wf.Jobs[processCrashJob]
 			i := slices.IndexFunc(job.Steps, suite.is)
 			if i < 0 {
-				t.Fatalf("release.yml has no %s step", suite.name)
+				t.Fatalf("release-gates.yml has no %s step", suite.name)
 			}
 			tc.alter(&wf, &job, &job.Steps[i])
 			wf.Jobs[processCrashJob] = job
@@ -752,7 +752,7 @@ func TestReleaseGates_CrashSuiteMakeEnv(t *testing.T) {
 		ok    bool
 	}
 	cases := []envCase{
-		{"as release.yml has it", func(*gatesWorkflow, *gatesJob, *releaseStep) {}, true},
+		{"as release-gates.yml has it", func(*gatesWorkflow, *gatesJob, *releaseStep) {}, true},
 		{"other step env", func(_ *gatesWorkflow, _ *gatesJob, st *releaseStep) { set(&st.Env, "GOFLAGS", "-count=1") }, true},
 	}
 	for _, v := range makeEnvVars {
@@ -770,14 +770,14 @@ func TestReleaseGates_CrashSuiteMakeEnv(t *testing.T) {
 			{"clusterproof", isClusterproofStep},
 			{"test/durable", isDurableStep},
 		} {
-			wf, err := parseGatesWorkflow(string(readWorkflow(t, "release.yml")))
+			wf, err := parseGatesWorkflow(string(readWorkflow(t, "release-gates.yml")))
 			if err != nil {
-				t.Fatalf("parse release.yml: %v", err)
+				t.Fatalf("parse release-gates.yml: %v", err)
 			}
 			job := wf.Jobs[processCrashJob]
 			i := slices.IndexFunc(job.Steps, suite.is)
 			if i < 0 {
-				t.Fatalf("release.yml has no %s step", suite.name)
+				t.Fatalf("release-gates.yml has no %s step", suite.name)
 			}
 			tc.alter(&wf, &job, &job.Steps[i])
 			wf.Jobs[processCrashJob] = job

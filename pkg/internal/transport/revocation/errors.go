@@ -16,8 +16,9 @@
 // and OCSP responders with hot-reload support. CRL files are periodically
 // reloaded from disk using content-hash change detection, and OCSP responses
 // are cached with configurable TTL. The checker integrates with the TLS
-// handshake via VerifyConnection -- which, unlike VerifyPeerCertificate, also
-// runs for resumed sessions -- to reject revoked peer certificates at
+// handshake via VerifyConnection, which runs on every handshake (the
+// transport resumes no TLS session, so every connection is a full
+// handshake), to reject revoked peer certificates at
 // connection time without requiring a restart.
 package revocation
 

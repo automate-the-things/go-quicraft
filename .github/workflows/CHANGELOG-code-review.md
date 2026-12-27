@@ -9,6 +9,18 @@ workflow. The workflow's own header keeps only the current version and what a
 reader needs to act. The text of each entry is as it was in the header.
 
 ```text
+# v5.23.0 (2026-12-26): CODEX_REVIEW=off. While the
+# Codex login is dead, each head still made a `codex` job that no runner
+# took. With the repository or organization variable CODEX_REVIEW at exactly
+# `off`, the probe job says codex_runner=absent at once, with no read of the
+# API: the route is claude, no `codex` job is made, on a docs-only head
+# either, and `Code Review (codex)` is the gate, as on every head with no
+# codex runner (v5.19.0). The gate's rules are unchanged: it passes only on
+# an allowlisted approval of the head or a change that needs no review.
+# Unset, or any other value: as v5.22.0. Not covered: a probe job that fails
+# itself leaves the route unset and still makes a codex job (it fails
+# closed). Jobs queued before the variable is set stay queued.
+# Tests: code-review-v5230-tests.py.
 # v5.22.0 (owner ruling 2105): A SECOND ROUND IS SCOPED. Round one is the
 # full review and lists every finding; one fix answers the list. When the
 # reviewer's latest verdict on another head of the pull request lists a
