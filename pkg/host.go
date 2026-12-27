@@ -13939,7 +13939,13 @@ func (h *Host) SyncRequestSnapshot(ctx context.Context, shardID uint64, opt Snap
 		return 0, err
 	}
 	defer rs.Release()
+	return awaitSnapshot(ctx, rs)
+}
 
+// awaitSnapshot waits for the snapshot request rs to complete, or for ctx to
+// end, and returns the snapshot index. A result already delivered when ctx
+// ends wins over it.
+func awaitSnapshot(ctx context.Context, rs *RequestState) (uint64, error) {
 	select {
 	case result := <-rs.ResultC():
 		if result.Err != nil {
