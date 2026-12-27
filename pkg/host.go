@@ -13508,16 +13508,17 @@ func (h *Host) ReloadMTLS(mtls *config.MTLSConfig) error {
 // The request completes when the promotion is committed. A replica that is an
 // observer already skips the first change.
 //
-// The leader gives up with *VoterNotCaughtUpError (errors.Is
-// ErrVoterNotCaughtUp) on a replica that does not catch up. The replica is
+// The leader gives up with *CatchUpError (errors.Is
+// ErrCatchUp) on a replica that does not catch up. The replica is
 // then an observer, not a voter, as it is when ctx ends or the leader changes
 // before the promotion; a further call goes on from there, and
 // RequestRemoveNode takes the replica out. ctx bounds the whole call,
 // including the time after RequestAddNode has returned.
 //
-// The configChangeIndex guards the first change of the call only. It should be obtained from
-// SyncGetShardMembership().ConfigChangeID to ensure ordered config
-// changes. A non-zero index is checked twice: early by the Host, and again
+// The configChangeIndex guards the first change of the call only: the add of
+// the observer, or the promotion when the replica is an observer already. It
+// should be obtained from SyncGetShardMembership().ConfigChangeID to ensure
+// ordered config changes. A non-zero index is checked twice: early by the Host, and again
 // by the leader's worker immediately before the change enters the log, so a
 // change that commits between the two is refused with
 // *StaleConfigChangeError (errors.Is ErrStaleConfigChange) and nothing is
@@ -13598,6 +13599,10 @@ func boundConfigChange(opts []ConfigChangeOption) bool {
 //
 // An empty identity means "commit no identity", which is exactly
 // RequestAddNode, with the same refusal behind a transport.
+//
+// An observer is promoted under the identity it joined with. The call returns
+// ErrNodeAlreadyExists when identity is another one: remove that replica and
+// add the server under a new replica ID.
 //
 // CONSIDERED AND REJECTED: capturing the identity from the joining node's own
 // connection instead of taking it as an argument. It reads as the more
@@ -14590,11 +14595,11 @@ func (h *Host) startVoterAdd(ctx context.Context, ns *nodeState, node *engine.No
 			h.voterAddWG.Done()
 			return nil, err
 		}
+		// The caller's index guards the first change of the call. That was the
+		// join, which moved the configuration on. Without a join it is the
+		// promotion, and the leader compares the index again at the append.
+		cc.ConfigChangeID, cc.MustMatchConfigChangeID = 0, false
 	}
-
-	// The index the caller gave guards the first change only: the join moved
-	// the configuration on, or requestConfigChange has compared it already.
-	cc.ConfigChangeID, cc.MustMatchConfigChangeID = 0, false
 
 	// A catch-up takes as long as the state is large, like a snapshot.
 	deadline := pendingDeadlineWithin(ctx, defaultPendingSnapshotTimeout)
@@ -14770,7 +14775,7 @@ func (a *voterAdd) register() bool {
 func (h *Host) translateVoterAddError(ns *nodeState, replicaID uint64, err error) error {
 	noProgress := errors.Is(err, raft.ErrCatchUpNoProgress)
 	if noProgress || errors.Is(err, raft.ErrCatchUpTooSlow) {
-		return &VoterNotCaughtUpError{ShardID: ns.shardID, ReplicaID: replicaID, NoProgress: noProgress}
+		return &CatchUpError{ShardID: ns.shardID, ReplicaID: replicaID, NoProgress: noProgress}
 	}
 	return h.translateProposalError(ns, err)
 }

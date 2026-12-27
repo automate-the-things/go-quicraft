@@ -256,8 +256,8 @@ func TestAddressOwner_LateRollbackLeavesRestartedShard(t *testing.T) {
 		}
 		requireAddress(t, h, 2, promoted, "after the late rollback")
 		held[1].proceed()
-		if _, err := second.Result(); !errors.Is(err, ErrVoterNotCaughtUp) {
-			t.Errorf("the promotion of a replica that does not run = %v, want ErrVoterNotCaughtUp", err)
+		if _, err := second.Result(); !errors.Is(err, ErrCatchUp) {
+			t.Errorf("the promotion of a replica that does not run = %v, want ErrCatchUp", err)
 		}
 		requireAddress(t, h, 2, committed, "after both rollbacks")
 	})

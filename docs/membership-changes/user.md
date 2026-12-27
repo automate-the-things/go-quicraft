@@ -89,8 +89,8 @@ The call can end before the replica is a voter:
 
 | Error | Meaning |
 |---|---|
-| `*VoterNotCaughtUpError` (`ErrVoterNotCaughtUp`), `NoProgress` true | the replica stored nothing for an election timeout. It is not running, not reachable, or it runs with another identity than the one you committed |
-| `*VoterNotCaughtUpError`, `NoProgress` false | the replica takes the log, but its last round took an election timeout or longer: it is too slow for the load |
+| `*CatchUpError` (`ErrCatchUp`), `NoProgress` true | the replica stored nothing for an election timeout. It is not running, not reachable, or it runs with another identity than the one you committed |
+| `*CatchUpError`, `NoProgress` false | the replica takes the log, but its last round took an election timeout or longer: it is too slow for the load |
 | `ErrTimeout`, `ErrCanceled`, `*NotLeaderError`, `ErrAborted` | `ctx` ended, the leader changed or the shard stopped. When `MaybeApplied` is true, the change under way may still commit |
 
 Read the membership then. When it lists the replica under `Observers`, remove
@@ -147,6 +147,14 @@ can be elected leader, and serves linearizable reads. Do not restart it.
 `ShardInfo.IsObserver` on its host turns `false` when the change is applied
 there. Restarting it later with `IsObserver` still set is harmless; that bit is
 only consulted while the membership does not name the replica.
+
+The index guards the promotion until it is in the log. When another change
+commits while the leader waits, the call returns `*StaleConfigChangeError`: read
+the membership again and repeat the call.
+
+The identity must be the one the observer joined with; another one is refused
+with `ErrNodeAlreadyExists`. To use a server with another key, remove the
+observer and add the server under a new replica ID.
 
 A witness cannot be promoted; the add is refused with `ErrNodeAlreadyExists`.
 
@@ -325,7 +333,7 @@ policy.
 
 **`ErrInvalidOperation` on a propose or read**: you are talking to a witness.
 
-**`ErrVoterNotCaughtUp`, or a newly added node never catches up.** Check, in
+**`ErrCatchUp`, or a newly added node never catches up.** Check, in
 order: is the replica running, started with `join = true`; does its certificate
 SAN cover the address you advertised; does the identity you committed for it match the one it
 reports from `NodeIdentity()` (an `identity_mismatch` reason on the

@@ -465,9 +465,9 @@ var (
 	// SyncGetShardMembership and retry with the fresh ConfigChangeID.
 	ErrStaleConfigChange = errors.New("quicraft: stale config change")
 
-	// ErrVoterNotCaughtUp is returned when the leader gives up on a new
-	// server before it promotes it to a voter. See VoterNotCaughtUpError.
-	ErrVoterNotCaughtUp = errors.New("quicraft: new voter not caught up")
+	// ErrCatchUp is returned when the leader gives up on a new
+	// server before it promotes it to a voter. See CatchUpError.
+	ErrCatchUp = errors.New("quicraft: new voter not caught up")
 
 	// ErrReplicaNotFound is returned when an operation references a
 	// replica ID that does not match the replica running on this host.
@@ -527,7 +527,8 @@ var (
 	ErrNodeNotFound = raft.ErrNodeNotFound
 
 	// ErrNodeAlreadyExists is returned when an add targets a replica that is
-	// already a member of the shard in the role being requested.
+	// already a member of the shard in the role being requested, or an observer
+	// that joined with another node identity than the add names.
 	ErrNodeAlreadyExists = raft.ErrNodeAlreadyExists
 
 	// ErrNodeRemoved is returned when an add targets a replica ID that this
@@ -1375,11 +1376,11 @@ func (e *StaleConfigChangeError) Is(target error) bool {
 	return target == ErrStaleConfigChange
 }
 
-// VoterNotCaughtUpError is returned by a call that adds a voter when the
+// CatchUpError is returned by a call that adds a voter when the
 // leader gave up on the new server. The server is an observer and not a voter,
 // so the quorum is what it was. Start it if it is not running, then call again
 // to go on from the observer, or remove it.
-type VoterNotCaughtUpError struct {
+type CatchUpError struct {
 	// ShardID is the shard the voter was to be added to.
 	ShardID uint64
 	// ReplicaID is the replica that did not catch up; it stays an observer.
@@ -1392,7 +1393,7 @@ type VoterNotCaughtUpError struct {
 }
 
 // Error returns a human-readable description.
-func (e *VoterNotCaughtUpError) Error() string {
+func (e *CatchUpError) Error() string {
 	reason := "its last round took longer than an election timeout"
 	if e.NoProgress {
 		reason = "it made no progress for an election timeout, is it running?"
@@ -1403,9 +1404,9 @@ func (e *VoterNotCaughtUpError) Error() string {
 	)
 }
 
-// Is reports whether target matches the sentinel ErrVoterNotCaughtUp error.
-func (e *VoterNotCaughtUpError) Is(target error) bool {
-	return target == ErrVoterNotCaughtUp
+// Is reports whether target matches the sentinel ErrCatchUp error.
+func (e *CatchUpError) Is(target error) bool {
+	return target == ErrCatchUp
 }
 
 // LoopPanicError is returned when a background loop (key rotation,
@@ -1991,7 +1992,7 @@ func (e *InvalidShardHealthError) Is(target error) bool {
 //   - ErrStaleConfigChange: the request carries a ConfigChangeID that is now
 //     stale, so the identical request fails forever. The caller must re-read
 //     membership via SyncGetShardMembership and build a NEW request.
-//   - ErrVoterNotCaughtUp: the new server is not running or too slow for the
+//   - ErrCatchUp: the new server is not running or too slow for the
 //     load, and a retry changes neither.
 //   - ErrSessionLimitExceeded: the shard is at its session cap. Whether that
 //     ever clears depends on Config.SessionExpiryEntries and on clients
