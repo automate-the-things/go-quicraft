@@ -29,8 +29,9 @@ const (
 	trivyReleaseURL   = "https://github.com/aquasecurity/trivy/releases/download/"
 )
 
-// trivyArchive is a release archive. The trivy in it leaves a file next to
-// itself when it runs, which the installer must never make it do.
+// trivyArchive is a release archive whose trivy is body. The body
+// TestInstallTrivy gives it leaves a file next to itself when it runs, which
+// the installer must never make it do.
 func trivyArchive(t *testing.T, body string) []byte {
 	t.Helper()
 	var buf bytes.Buffer
