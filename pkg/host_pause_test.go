@@ -183,8 +183,8 @@ func TestPauseShard_LeaderWithNoVoterSendsNoHeartbeat(t *testing.T) {
 		return &heartbeatTap{engineDeliverer: eng, beats: &beats}
 	}, func(cfg *config.Config) {
 		// A leader no voter answers steps down after one election timeout:
-		// 200 ticks (2 s) leave time to pause it before that.
-		cfg.ElectionRTT = 200
+		// 300 ticks (3 s) leave time to pause it before that.
+		cfg.ElectionRTT = 300
 	})
 	leaderID, term := c.agreedLeader(transferWait)
 	h := c.hosts[leaderID-1]
@@ -202,6 +202,14 @@ func TestPauseShard_LeaderWithNoVoterSendsNoHeartbeat(t *testing.T) {
 		t.Fatalf("replica %d is a transfer target, want no reachable voter", target)
 	}
 
+	// Without a transfer target PauseShard waits one election timeout, as long
+	// as the leader takes to step down. A short ctx ends that wait early and
+	// still leaves the shard pausing; the second call waits for the pause.
+	short, cancelShort := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancelShort()
+	if err := h.PauseShard(short, transferShard); err != nil && !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("PauseShard with a short ctx: %v", err)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), transferWait)
 	defer cancel()
 	if err := h.PauseShard(ctx, transferShard); err != nil {
