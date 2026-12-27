@@ -189,6 +189,16 @@ func TestMaybeAppliedHostRefusalsBeforeRaft(t *testing.T) {
 			},
 			want: ErrClosed,
 		},
+		"unknown shard": {
+			refuse: func(t *testing.T, h *Host) error {
+				pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				defer cancel()
+				// Only shard 1 is started.
+				_, err := h.SyncPropose(pctx, 2, []byte("unknown"))
+				return err
+			},
+			want: ErrShardNotFound,
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			h := newTestHost(t)
