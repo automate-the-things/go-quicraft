@@ -46,13 +46,16 @@ type snapshotRecvSpy struct {
 	// recovery refuses a recovery request with the error it returns.
 	recovery func(call int) error
 
-	installs   []proto.Message
-	recoveries int
+	// installs are the installs given to a node through DeliverLocalTo;
+	// installsByShardID are those that arrived through DeliverLocal.
+	installs          []proto.Message
+	installsByShardID []proto.Message
+	recoveries        int
 }
 
 func (s *snapshotRecvSpy) DeliverLocal(shardID uint64, msg proto.Message) bool {
 	if msg.Type == proto.InstallSnapshot {
-		s.installs = append(s.installs, msg)
+		s.installsByShardID = append(s.installsByShardID, msg)
 		if s.keepRedelivery {
 			return true
 		}
@@ -65,6 +68,9 @@ func (s *snapshotRecvSpy) DeliverLocalTo(node *engine.Node, msg proto.Message) b
 		s.installs = append(s.installs, msg)
 		if s.install != nil {
 			return s.install(node, msg)
+		}
+		if s.keepRedelivery {
+			return true
 		}
 	}
 	return s.engineDeliverer.DeliverLocalTo(node, msg)
