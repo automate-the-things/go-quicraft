@@ -40,7 +40,7 @@ authenticated. The properties that made QUIC the right substrate:
 
 Early data (0-RTT) is not available. It needs a resumed TLS session, and members
 resume none; no setting enables it, and the listener's `quic.Config` leaves
-`Allow0RTT` false. 0-RTT data is replayable (RFC 9001 §8).
+`Allow0RTT` false. 0-RTT data is replayable (RFC 9001 §9.2).
 
 The transport is implemented in `pkg/internal/transport/` as a concrete
 `QUICTransport` type. There is no `Transport` interface: the `Host` holds
