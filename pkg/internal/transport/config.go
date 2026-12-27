@@ -124,8 +124,11 @@ const (
 	// payload).
 	dropReasonMarshalFailed = "marshal_failed"
 
-	// dropReasonProtocolViolation is an inbound frame discarded before its
-	// messages could be parsed, so neither shard nor target is known.
+	// dropReasonProtocolViolation is an inbound frame refused as a protocol
+	// violation, or a peer refused by the peer verification exchange. Most
+	// frames are refused before their batch is decoded, some after (a foreign
+	// DeploymentID). A decoded batch can name several shards and targets, so
+	// every one is counted at shard 0 and target 0.
 	dropReasonProtocolViolation = "protocol_violation"
 
 	// dropReasonUnsendable is a message no peer can accept — more entries
