@@ -198,12 +198,27 @@ def sign(output):
     signers = os.environ.get("RELEASE_SBOM_ALLOWED_SIGNERS", "").strip()
     if not signers:
         raise ValueError("RELEASE_SBOM_ALLOWED_SIGNERS is missing")
+    fields = signers.split()
+    if len(signers.splitlines()) != 1 or len(fields) != 3 or fields[0] != RELEASE_PRINCIPAL:
+        raise ValueError("RELEASE_SBOM_ALLOWED_SIGNERS must name exactly one release public key")
+    # Use the same anchor as the Git release recipe. Public source exports
+    # omit that file, so their release owner supplies the canonical anchor
+    # separately. A configured variable cannot override a tracked anchor.
+    anchor_path = ".release-allowed-signers"
+    if command("git", "ls-tree", "--name-only", "HEAD", "--", anchor_path).strip():
+        trusted = command("git", "show", f"HEAD:{anchor_path}")
+    else:
+        trusted = os.environ.get("RELEASE_ALLOWED_SIGNERS", "")
+    if not trusted.strip():
+        raise ValueError("canonical release allowed-signers is missing")
     expected = {asset_name(directory) for directory in module_dirs()}
     if {path.name for path in output.iterdir()} != expected:
         raise ValueError("release SBOM asset set is incomplete or contains unexpected files")
     with tempfile.TemporaryDirectory(prefix="release-sbom-sign-") as temp:
         allowed_signers = Path(temp) / "sbom-allowed-signers"
         allowed_signers.write_text(signers + "\n", encoding="utf-8")
+        release_anchor = Path(temp) / "release-allowed-signers"
+        release_anchor.write_text(trusted.rstrip() + "\n", encoding="utf-8")
         private_key = Path(temp) / "release-key"
         fd = os.open(private_key, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -217,6 +232,24 @@ def sign(output):
             subprocess.run(["ssh-keygen", "-Y", "sign", "-f", str(private_key),
                             "-n", SIGNATURE_NAMESPACE, str(copy)],
                            check=True, stdin=subprocess.DEVNULL, timeout=60)
+            # Bind the SBOM identity to an actual authorized release key,
+            # before accepting the separately provisioned public verifier.
+            signature = str(copy) + ".sig"
+            principals = subprocess.check_output(
+                ["ssh-keygen", "-Y", "find-principals", "-f", str(release_anchor), "-s", signature],
+                text=True, timeout=60).splitlines()
+            if not principals:
+                raise ValueError("signing key is outside the canonical release trust anchor")
+            for principal in principals:
+                with asset.open("rb") as handle:
+                    result = subprocess.run(
+                        ["ssh-keygen", "-Y", "verify", "-f", str(release_anchor),
+                         "-I", principal, "-n", SIGNATURE_NAMESPACE, "-s", signature],
+                        stdin=handle, timeout=60)
+                if result.returncode == 0:
+                    break
+            else:
+                raise ValueError("SBOM signature is not authorized by the canonical release trust anchor")
             with asset.open("rb") as handle:
                 subprocess.run(["ssh-keygen", "-Y", "verify", "-f", str(allowed_signers),
                                 "-I", RELEASE_PRINCIPAL, "-n", SIGNATURE_NAMESPACE,
