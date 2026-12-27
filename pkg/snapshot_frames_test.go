@@ -190,8 +190,8 @@ func TestClassifySnapshotCompression(t *testing.T) {
 			want: config.NoCompression,
 		},
 		{
-			// Shorter than the identifier: cannot be a Snappy stream, and both
-			// reader chains yield EOF, so raw is the only safe answer.
+			// Shorter than the identifier: cannot be a Snappy stream, so raw is
+			// the only safe answer.
 			name: "short prefix",
 			head: snappyStreamIdentifier[:3],
 			want: config.NoCompression,
@@ -429,7 +429,7 @@ func TestReencryptSnapshotFile_FilesystemFailures(t *testing.T) {
 // Positional context-AAD binding of snapshot frames
 //
 // Every frame is sealed against magic || ShardID || ReplicaID || SnapshotIndex
-// || ChunkSeq. These tests run over the REAL seal.Barrier, so they assert the
+// || ChunkSeq || Final. These tests run over the REAL seal.Barrier, so they assert the
 // AEAD binding itself rather than a stand-in: a frame that is moved to another
 // ordinal, or read under another artifact identity, must fail to authenticate.
 // There is no weaker retry anywhere in the reader, by design — an epoch-only
@@ -507,7 +507,7 @@ func TestSnapshotFrameAAD_ReorderedFrameFailsToDecrypt(t *testing.T) {
 	}
 }
 
-// TestSnapshotFrameAAD_TruncatedTailFailsWhenSpliced proves a frame lifted out
+// TestSnapshotFrameAAD_ReplayedFrameAtAnotherOrdinalFails proves a frame lifted out
 // of one artifact cannot be pasted into another at a different ordinal: the
 // last frame of a 4-frame file is replayed as frame 0 of a 1-frame file.
 func TestSnapshotFrameAAD_ReplayedFrameAtAnotherOrdinalFails(t *testing.T) {
