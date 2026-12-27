@@ -182,8 +182,9 @@ func TestPauseShard_LeaderWithNoVoterSendsNoHeartbeat(t *testing.T) {
 	c := newFilteredCluster(t, func(_ int, eng engineDeliverer) engineDeliverer {
 		return &heartbeatTap{engineDeliverer: eng, beats: &beats}
 	}, func(cfg *config.Config) {
-		// A leader no voter answers would otherwise step down by itself.
-		cfg.CheckQuorum = config.BoolPtr(false)
+		// A leader no voter answers steps down after one election timeout:
+		// 200 ticks (2 s) leave time to pause it before that.
+		cfg.ElectionRTT = 200
 	})
 	leaderID, term := c.agreedLeader(transferWait)
 	h := c.hosts[leaderID-1]
