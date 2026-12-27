@@ -26,7 +26,7 @@ import (
 // Invariants of the simulated cluster (cluster_sim_test.go)
 // ---------------------------------------------------------------------------
 //
-// The simulation records, after every step, one view per replica and every
+// The simulation records, after every step, one view per live replica and every
 // entry each replica applies. simHistory checks four Raft safety properties
 // over that record:
 //
