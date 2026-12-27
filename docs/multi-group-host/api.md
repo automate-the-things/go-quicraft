@@ -757,7 +757,8 @@ is the only point where a grow-by-join deployment can be checked, since
 
 At most one membership change is in flight per shard: a second one
 while the first is uncommitted completes its `RequestState` with `ErrRejected`
-(the `Sync*` form returns it). `OrderedConfigChange` does not change this;
+(the `Sync*` form returns it). So does a change the leader gets before it has
+committed an entry of its own term; retry it after `OnLeaderReady`. `OrderedConfigChange` does not change this;
 `config.BoolPtr(false)` is accepted, logs a warning and has no effect.
 
 #### Config changes with node identity
@@ -2106,7 +2107,7 @@ and the rest), a full proposal queue (`ErrDropped`), a proposal still queued
 when its shard halted or stopped (the queue is closed first, so it can never
 be taken), and a batch Raft refused before appending it (`*NotLeaderError` with no known leader,
 `ErrTransferInProgress`, `ErrRejected` for a config change while another is
-pending). Reads append nothing and
+pending or before the leader has committed an entry of its own term). Reads append nothing and
 are never wrapped.
 
 **`Temporary`** reports whether the identical request can succeed on retry once
@@ -2187,7 +2188,7 @@ Request outcome:
 |---|---|
 | `ErrTimeout` | the request deadline expired |
 | `ErrCanceled` | the request was canceled through its context |
-| `ErrRejected` | the proposal was rejected, for example a config change already in progress |
+| `ErrRejected` | the proposal was rejected, for example a config change already in progress, or one asked of a leader that has not committed an entry of its term |
 | `ErrAborted` | an internal transition such as a leadership change or `StopShard` |
 | `ErrDropped` | the request was dropped before it reached Raft: queue overflow or shutdown, or a proposal, ReadIndex or read result an engine worker took out of the shard and could not hand on because user code it ran (a metrics collector, a callback, a logger) panicked or called `runtime.Goexit`. Never `MaybeApplied` |
 | `ErrReleased` | `Result` on a released `RequestState` |
@@ -2200,7 +2201,7 @@ Shard state:
 | `ErrShardNotStarted` | declared, and `Temporary`, but not returned by any `Host` method; a shard still starting answers `ErrShardNotReady` |
 | `ErrShardNotReady` | the shard is initializing or starting |
 | `ErrShardAlreadyExists` | `StartShard` for a running shard |
-| `ErrShardNotStopped` | `RemoveData` on a loaded shard |
+| `ErrShardNotStopped` | `RemoveData` or `RelocateReplica` on a loaded shard, or one still stopping |
 | `ErrReplicaRetired` | `StartShard` or `RelocateReplica` of a replica ID `RemoveData` retired; `ImportSnapshot` only when the removal ran while the import was starting |
 | `ErrImportInProgress` | `StartShard`, `RemoveData` or `RelocateReplica` while an `ImportSnapshot`, a `RemoveData` or a `RelocateReplica` of the shard runs |
 | `ErrRelocateStale` | `RelocateReplica` to a directory that does not hold the recorded snapshot |
