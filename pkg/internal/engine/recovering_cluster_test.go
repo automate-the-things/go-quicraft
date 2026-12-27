@@ -308,6 +308,39 @@ func TestRecovering_ClusterElectsLeaderWhileReplicasRecover(t *testing.T) {
 			alsoKilled = id
 		}
 	}
+	// Raise the gate only once the cluster is settled: the leader has
+	// applied everything it committed, and each replica about to recover
+	// has applied the same index with no committed batch in flight. This
+	// mirrors the production rule: runRecovery raises the gate only for an
+	// install the step worker adopted, which it does only with commitPending
+	// clear (installs are deferred while a batch is in flight), and
+	// snapshotAdoptionPending withholds extraction until the recovery seeds
+	// lastApplied. A recovery therefore never finds a committed batch in
+	// flight. Raising the gate on a replica whose step worker had already
+	// extracted the leader's first entry parked that batch in the apply gate
+	// with commitPending set, which withholds the replica's vote grants, so
+	// no quorum could elect a new leader.
+	waitSettled := func() bool {
+		lnode := c.replicas[leader].node
+		committed := lnode.CommittedIndex()
+		if committed == 0 || lnode.LastApplied() < committed {
+			return false
+		}
+		for _, id := range recovering {
+			n := c.replicas[id].node
+			if n.commitPending.Load() || n.LastApplied() < committed {
+				return false
+			}
+		}
+		return true
+	}
+	settleDeadline := time.Now().Add(15 * time.Second)
+	for !waitSettled() {
+		if time.Now().After(settleDeadline) {
+			t.Fatalf("replicas %v did not apply the leader's committed entries before the gate was raised", recovering)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 	for _, id := range recovering {
 		c.replicas[id].node.SetRecovering(true)
 	}

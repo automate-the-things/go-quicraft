@@ -158,11 +158,13 @@ func keepSending(n *peerNode, from, to uint64, d time.Duration) {
 	}
 }
 
-// waitPeerRefusals waits until tr has refused at least one peer.
-func waitPeerRefusals(t *testing.T, tr *QUICTransport, what string) {
+// waitPeerRefusals waits until n has refused at least one peer and its
+// OnPeerRefused has returned: the transport counts a refusal before it calls
+// the hook, so the count alone does not mean refusals() has an entry.
+func waitPeerRefusals(t *testing.T, n *peerNode, what string) {
 	t.Helper()
 	deadline := time.Now().Add(peerProofTestDeadline)
-	for tr.PeerRefusals() == 0 {
+	for n.tr.PeerRefusals() == 0 || len(n.refusals()) == 0 {
 		if time.Now().After(deadline) {
 			t.Fatalf("%s: no peer refused", what)
 		}
@@ -235,7 +237,7 @@ func TestPeerProof_NoMessageBeforeProof(t *testing.T) {
 	plain.reg.Register(1, 2, hooked.addr())
 
 	go keepSending(plain, 1, 2, peerProofRefusalWindow)
-	waitPeerRefusals(t, hooked.tr, "hooked acceptor")
+	waitPeerRefusals(t, hooked, "hooked acceptor")
 	time.Sleep(peerProofRefusalWindow)
 	if got := hooked.h.batchCount.Load(); got != 0 {
 		t.Fatalf("the handler received %d batches from a peer that sent no proof", got)
@@ -263,7 +265,7 @@ func TestPeerProof_NoProofRefused_Transport(t *testing.T) {
 	hooked.reg.Register(1, 2, plain.addr())
 
 	go keepSending(hooked, 1, 2, peerProofRefusalWindow)
-	waitPeerRefusals(t, hooked.tr, "hooked dialer")
+	waitPeerRefusals(t, hooked, "hooked dialer")
 	time.Sleep(peerProofRefusalWindow)
 	if got := plain.h.batchCount.Load(); got != 0 {
 		t.Fatalf("the hookless node received %d batches from a refused connection", got)
@@ -285,8 +287,8 @@ func TestPeerProof_FailingProofRefused_Transport(t *testing.T) {
 
 	go keepSending(a, 1, 2, peerProofRefusalWindow)
 	go keepSending(b, 2, 1, peerProofRefusalWindow)
-	waitPeerRefusals(t, a.tr, "node a")
-	waitPeerRefusals(t, b.tr, "node b")
+	waitPeerRefusals(t, a, "node a")
+	waitPeerRefusals(t, b, "node b")
 	time.Sleep(peerProofRefusalWindow)
 	if ga, gb := a.h.batchCount.Load(), b.h.batchCount.Load(); ga != 0 || gb != 0 {
 		t.Fatalf("handlers received %d and %d batches over refused connections", ga, gb)
@@ -315,7 +317,7 @@ func TestPeerProof_ReplayedFromAnotherConnectionRefused_Transport(t *testing.T) 
 	if !errors.Is(err, ErrPeerVerification) {
 		t.Fatalf("replayed proof: dial returned %v, want ErrPeerVerification", err)
 	}
-	waitPeerRefusals(t, a.tr, "acceptor")
+	waitPeerRefusals(t, a, "acceptor")
 	wantReason(t, "acceptor", a.refusals()[0], PeerVerificationHookRefused)
 	if got := a.h.batchCount.Load(); got != 0 {
 		t.Fatalf("the acceptor received %d batches", got)
@@ -371,7 +373,7 @@ func TestPeerProof_CloseCodeAndReasonRedacted(t *testing.T) {
 		t.Fatalf("peer closed with remote=%v code=%#x reason=%q, want remote 0x%x %q",
 			appErr.Remote, appErr.ErrorCode, appErr.ErrorMessage, QUICErrPeerProof, closeReasonRedacted)
 	}
-	waitPeerRefusals(t, a.tr, "acceptor")
+	waitPeerRefusals(t, a, "acceptor")
 	wantReason(t, "acceptor", a.refusals()[0], PeerVerificationHookRefused)
 	if d.refusals()[0] != err && !errors.Is(err, d.refusals()[0]) {
 		t.Fatalf("OnPeerRefused saw %v, the dial returned %v", d.refusals()[0], err)
