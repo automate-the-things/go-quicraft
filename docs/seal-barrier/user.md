@@ -740,9 +740,9 @@ anywhere else needs its own exclusive lock or a compare-and-swap persister.
 `StatePersister` returned an error while `Unseal` claimed the blob, and the
 barrier stays sealed. The persister may still have stored the blob. Call
 `Unseal` again on the same barrier once storage works; do not load the blob
-again with `SetSealedRootKey` first, because a stored claim then looks like a
-second process and the barrier answers `ErrBarrierSuperseded`. If you already
-loaded it again and got `ErrBarrierSuperseded`, restart the process.
+again with `SetSealedRootKey` first. If this barrier was unsealed before in
+the same process, the stored claim then looks like a second process and the
+barrier answers `ErrBarrierSuperseded`; restart the process in that case.
 
 **`ErrLiveReloadKeyChange`**: you called `SetSealedRootKey` on an unsealed
 barrier with a blob that its loaded root key does not verify, or with one that

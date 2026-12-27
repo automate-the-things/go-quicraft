@@ -360,7 +360,9 @@ most recent full run is the
 [`bench-01` profile](test/performance/profiles/bench-01/), a dual-socket
 Xeon Gold 6258R server, which measured QuicRaft 0.17.0 with every engine on one
 common configuration (same timing, keys, warmup, durability and TLS; Dragonboat
-on its Tan LogDB). The current version, 1.0.0-rc.2, has not
+on its Tan LogDB), except that the etcd warmup and the OpenRaft
+heartbeat of that run do not follow the current fairness rules.
+The current version, 1.0.0-rc.2, has not
 been measured. Treat the results as one machine's numbers, and read the
 [fairness rules](test/performance/README.md#fairness),
 which list where an engine could not match the common configuration, before
