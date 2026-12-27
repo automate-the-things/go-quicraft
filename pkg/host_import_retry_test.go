@@ -37,7 +37,7 @@ import (
 // ---------------------------------------------------------------------------
 
 // errImportTransient models the transient failure a disaster-recovery restore
-// hits: a LogDB write error, a failed directory fsync, a cancelled request.
+// hits: a LogDB write error, a failed marker removal or directory fsync.
 var errImportTransient = errors.New("import test: transient failure")
 
 // flakySaveSnapshotDB fails the first n SaveSnapshot calls and then behaves
@@ -658,8 +658,8 @@ func TestImportSnapshot_CleanupFailureAfterDurableFloorSucceeds(t *testing.T) {
 
 // TestImportSnapshot_RetryWithChangedLayoutIsRefused retries an import whose
 // floor advance failed with layout options that contradict the recorded
-// snapshot directory. The retry must be refused exactly as a fresh import
-// with those options is, and must not advance the floor.
+// snapshot directory, or that leave the layout unknown. The retry must be
+// refused with the typed error naming which, and must not advance the floor.
 func TestImportSnapshot_RetryWithChangedLayoutIsRefused(t *testing.T) {
 	const index uint64 = 900
 	artifact := buildSnapshotArtifact(t, index, 5, 0, proto.Membership{},
@@ -827,9 +827,9 @@ func TestImportSnapshot_PostPublishFailuresRollBackThePublish(t *testing.T) {
 //
 // A half-complete canonical directory is not a cosmetic problem. latestSnapshotDir
 // recovers the highest-numbered directory, and the DEK purge-floor scan reads
-// snapshot.meta from each directory it enumerates and treats a missing file as
-// "imposes no floor" — so an artifact published without its metadata loses the
-// DEK it needs at the next PurgeEpochsBefore.
+// snapshot.meta from each directory it enumerates and treats a missing file
+// beside an artifact as an unknown epoch — so an artifact published without its
+// metadata blocks every DEK purge.
 //
 // The sweep refuses to pass vacuously: it must reach the point where the
 // directory IS published, otherwise every case is trivially satisfied by an
