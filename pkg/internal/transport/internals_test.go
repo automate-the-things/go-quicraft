@@ -456,13 +456,34 @@ func TestSnapshotReceiverRateLimitZero(t *testing.T) {
 // TestHandleSnapshotStreamSmallHeaderLen verifies that handleSnapshotStream
 // rejects headers smaller than SnapshotHeaderSize.
 func TestHandleSnapshotStreamSmallHeaderLen(t *testing.T) {
-	// We test this by sending a snapshot with a crafted frame. But since
-	// handleSnapshotStream requires a real *quic.Stream, we test the
-	// condition indirectly via a full snapshot round-trip.
-	t1, _, _, handler2, cleanup := transportPair(t, 42)
+	handler2 := newTestHandler()
+	rejected := newRejectionLog()
+	t1, t2, cleanup := transportPairWith(t, 42, newTestHandler(), handler2, func(c *Config) {
+		c.Metrics = rejected.metrics
+		c.EventListener = rejected.listener()
+	})
 	defer cleanup()
 
-	// A normal single-chunk snapshot should work fine.
+	// A snapshot frame one byte shorter than a header, on a stream of its own.
+	conn, err := t1.dialForTest(t2.Addr().String())
+	if err != nil {
+		t.Fatalf("dial failed: %v", err)
+	}
+	stream, err := conn.OpenStream()
+	if err != nil {
+		t.Fatalf("OpenStream failed: %v", err)
+	}
+	if err := WriteFrame(stream, make([]byte, SnapshotHeaderSize-1), FlagSnapshot); err != nil {
+		t.Fatalf("WriteFrame failed: %v", err)
+	}
+	pollUntil(t, 10*time.Second, 5*time.Millisecond, "the short header was not refused",
+		func() bool { return len(rejected.metrics.rejects()) > 0 })
+	rejected.assertHeaderTooShort(t)
+	if snaps := handler2.getSnapshots(); len(snaps) != 0 {
+		t.Fatalf("expected no snapshot from a refused header, got %d", len(snaps))
+	}
+
+	// A normal single-chunk snapshot on the same connection still arrives.
 	chunks := []proto.SnapshotChunk{
 		{
 			BinVer:     proto.WireVersion,
@@ -1064,10 +1085,19 @@ func TestProcessSnapshotHeaderTooSmall(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewQUICTransport failed: %v", err)
 	}
+	rejected := recordRejections(tr.snapshotRecv)
 
-	// headerLen < SnapshotHeaderSize should return immediately.
-	tr.processSnapshotHeader(nil, bytes.NewReader(nil), SnapshotHeaderSize-1)
-	// Should not panic.
+	// The declared length alone is refused: nothing is read.
+	reader := bytes.NewReader(make([]byte, SnapshotHeaderSize))
+	tr.processSnapshotHeader(nil, reader, SnapshotHeaderSize-1)
+
+	rejected.assertHeaderTooShort(t)
+	if reader.Len() != SnapshotHeaderSize {
+		t.Fatalf("read %d bytes of a refused header, want none", SnapshotHeaderSize-reader.Len())
+	}
+	if snaps := handler.getSnapshots(); len(snaps) != 0 {
+		t.Fatalf("expected no snapshot from a refused header, got %d", len(snaps))
+	}
 }
 
 // TestProcessSnapshotHeaderReadError tests ReadFull error during header read.
@@ -1181,6 +1211,7 @@ func TestProcessSnapshotHeaderChunkCountTooLarge(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewQUICTransport failed: %v", err)
 	}
+	rejected := recordRejections(tr.snapshotRecv)
 
 	// Create a header with ChunkCount > defaultMaxSnapshotChunkCount.
 	hdr := SnapshotHeader{
@@ -1195,7 +1226,22 @@ func TestProcessSnapshotHeaderChunkCountTooLarge(t *testing.T) {
 
 	reader := bytes.NewReader(hdrBuf[:])
 	tr.processSnapshotHeader(nil, reader, SnapshotHeaderSize)
-	// Should return early without processing chunks.
+
+	info := rejected.only(t, 0, snapshotRejectMalformed)
+	if info.ShardID != hdr.ShardID || info.ReplicaID != hdr.ReplicaID || info.Index != hdr.Index {
+		t.Fatalf("rejection names shard %d replica %d index %d, want those of the header",
+			info.ShardID, info.ReplicaID, info.Index)
+	}
+	var countErr *SnapshotChunkCountError
+	if !errors.As(info.Err, &countErr) {
+		t.Fatalf("rejection error = %v, want a SnapshotChunkCountError", info.Err)
+	}
+	if countErr.Declared != hdr.ChunkCount || countErr.Max >= hdr.ChunkCount {
+		t.Fatalf("rejection error = %+v, want %d declared over a lower maximum", *countErr, hdr.ChunkCount)
+	}
+	if snaps := handler.getSnapshots(); len(snaps) != 0 {
+		t.Fatalf("expected no snapshot from a refused header, got %d", len(snaps))
+	}
 }
 
 // TestHandleMessageFrameTooManyMessages tests the message count limit path.
@@ -1213,11 +1259,19 @@ func TestHandleMessageFrameTooManyMessages(t *testing.T) {
 		t.Fatalf("NewQUICTransport failed: %v", err)
 	}
 
-	// Create a batch with more messages than proto.MaxMessagesPerBatch.
-	// We can't easily create 10001 real messages in the wire format,
-	// but we can verify the limit exists.
 	if proto.MaxMessagesPerBatch != 10000 {
 		t.Fatalf("expected proto.MaxMessagesPerBatch=10000, got %d", proto.MaxMessagesPerBatch)
+	}
+
+	// A batch that declares one message over the limit is refused and never
+	// reaches the handler.
+	over := overLimitMessageCountPayload(t, "")
+	err = tr.handleMessageFrame(nil, bytes.NewReader(over), uint32(len(over)), FlagNone)
+	if !errors.Is(err, proto.ErrTooManyMessages) {
+		t.Fatalf("handleMessageFrame over the limit = %v, want ErrTooManyMessages", err)
+	}
+	if batches := handler.getBatches(); len(batches) != 0 {
+		t.Fatalf("handler received %d batches from a refused frame, want 0", len(batches))
 	}
 
 	// Create a valid batch with correct deployment ID and 1 message
@@ -1377,6 +1431,21 @@ func (l *rejectionLog) only(t *testing.T, shardID uint64, want snapshotRejectRea
 		t.Fatalf("fired %d rejection events, want 1", len(l.events))
 	}
 	return l.events[0]
+}
+
+// assertHeaderTooShort checks that the one refusal is that of a header
+// declared one byte below the minimum.
+func (l *rejectionLog) assertHeaderTooShort(t *testing.T) {
+	t.Helper()
+	info := l.only(t, 0, snapshotRejectMalformed)
+	var lengthErr *SnapshotHeaderLengthError
+	if !errors.As(info.Err, &lengthErr) {
+		t.Fatalf("rejection error = %v, want a SnapshotHeaderLengthError", info.Err)
+	}
+	if lengthErr.Declared != SnapshotHeaderSize-1 || lengthErr.Min != SnapshotHeaderSize {
+		t.Fatalf("rejection error = %+v, want %d declared and a minimum of %d",
+			*lengthErr, SnapshotHeaderSize-1, SnapshotHeaderSize)
+	}
 }
 
 // assertIncomplete checks that the one refusal, of a transfer to shard 1, is
