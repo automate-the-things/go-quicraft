@@ -53,8 +53,10 @@ func TestActionlintTargetFinishes(t *testing.T) {
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, "make", "--no-print-directory", "-C", repoRoot, "actionlint")
-	// make, actionlint and shellcheck share one process group, so a hang
-	// is killed whole rather than leaving actionlint holding the output pipe.
+	// The kill reaches make and its shell. The recipe's timeout moves itself,
+	// actionlint and shellcheck to a process group of their own, so they
+	// outlive the kill until ACTIONLINT_TIMEOUT; WaitDelay ends the wait for
+	// the output pipe they hold.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.WaitDelay = 10 * time.Second
