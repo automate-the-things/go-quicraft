@@ -695,6 +695,9 @@ func (p *Peer) Tick() {
 		p.retryConfigFold()
 	}
 	p.replayDeferredTimeoutNow()
+	// Before the leader's tick, which can clear the activity of its members
+	// and enter quiesce.
+	p.r.tickCatchUps()
 	p.r.tickFunc(p.r)
 	p.syncLeaderID()
 }
