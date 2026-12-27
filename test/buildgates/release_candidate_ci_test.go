@@ -37,6 +37,7 @@ type candidateCIFixture struct {
 // main for the tagged commit or, for a release commit pushed with its tag,
 // for the commit it was cut from.
 func TestReleaseCandidateCIRequiresParentCI(t *testing.T) {
+	t.Parallel()
 	step := workflowStep(t, "release-gates.yml", "validate", "Validate version and commit")
 	start := strings.LastIndex(step, `case "$VERSION" in`)
 	end := strings.LastIndex(step, "esac\n")

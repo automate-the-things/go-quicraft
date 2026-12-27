@@ -20,6 +20,8 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+
+	"github.com/jeremyhahn/go-quicraft/test/applyorder"
 )
 
 // stressWrite is one key/value pair whose proposal COMMITTED AND APPLIED on
@@ -85,7 +87,7 @@ func TestStress_MultiNode_ConcurrentProposals(t *testing.T) {
 				// where t.Fatal only calls runtime.Goexit on this goroutine and
 				// lets the test continue with partial results. Failures are
 				// reported by the test goroutine after wg.Wait below.
-				_, propErr := tryProposeToLeader(cluster, 1, encodeKVPut(key, value), defaultTimeout)
+				_, propErr := tryProposeToLeader(cluster, 1, applyorder.EncodeKVPut(key, value), defaultTimeout)
 				if propErr != nil {
 					mu.Lock()
 					failures = append(failures, fmt.Sprintf("%s: propose: %v", key, propErr))

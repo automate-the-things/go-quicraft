@@ -1,7 +1,8 @@
-# Incompatible API changes approved before the final release of a major.
+# Incompatible API changes approved before v1.1.0, the first stable version.
 # One per line: <base tag> <package> <apidiff line>. scripts/api-check.sh
-# honours a line only while VERSION is a pre-release and only against its
-# base tag, and fails on a line apidiff no longer reports.
+# honours a line only against its base tag and only while VERSION and that tag
+# are pre-releases of a version up to v1.1.0, and fails on a line apidiff no
+# longer reports.
 #
 # #1706 (owner-approved): RelocateReplica's LogDB support, record type 0x10.
 v1.0.0-rc.2 github.com/jeremyhahn/go-quicraft/pkg/logdb - LogDB.RelocateNode: added

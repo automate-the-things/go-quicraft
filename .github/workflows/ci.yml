@@ -1,4 +1,7 @@
-# ci-template: v1.89.1 — canonical CI for all first-party Go repos.
+# ci-template: v1.89.2 — canonical CI for all first-party Go repos.
+# v1.89.2 (2026-12-26): the Row job's limit is 25 minutes, not 5. It checks the
+# repository out, and on a slow path to GitHub a checkout alone took 5 to 21
+# minutes. LOCAL: the Signatures job checks out too and gets the same limit.
 # v1.89.1 (2026-12-26): Preflight, Gitleaks and Queue sweep run on
 # ubuntu-latest in a merge_group run again, as before v1.89.0. They name their
 # runner themselves, so on a queue runner they had no overflow: with every
@@ -7190,7 +7193,7 @@ jobs:
     # it needs git, ssh-keygen, curl and jq, which the queue runners have.
     runs-on: ${{ github.event_name == 'merge_group' && fromJSON(needs.preflight.outputs.runner || '"ubuntu-latest"') || 'ubuntu-latest' }}
     if: ${{ !github.event.pull_request.draft && needs.preflight.outputs.verdict != 'held' }}
-    timeout-minutes: 5
+    timeout-minutes: 25       # v1.89.2: room for a slow checkout
     permissions:
       contents: read
     steps:
@@ -7241,7 +7244,7 @@ jobs:
     runs-on: ${{ github.server_url == 'https://github.com' && fromJSON(needs.preflight.outputs.runner || '"ubuntu-latest"') || 'ci-gate' }}   # v1.55: CI Gate's runner
     # v1.67: never on a held run (preflight's verdict `held`).
     if: ${{ github.event_name == 'pull_request' && !github.event.pull_request.draft && needs.preflight.outputs.verdict != 'held' }}
-    timeout-minutes: 5
+    timeout-minutes: 25       # v1.89.2: room for a slow checkout
     permissions:
       contents: read
       pull-requests: read

@@ -90,9 +90,10 @@ func tagCandidate(f *releaseFixture, tag string) string {
 // repository whose candidate has a genuine passing record, then breaks one
 // thing at a time. Each case must be refused for its own reason.
 func TestReleaseNeedsCandidateEvidence(t *testing.T) {
+	t.Parallel()
 	const version, tag = "v1.0.0", "v1.0.0-rc.3"
 	source := func(f *releaseFixture, name string) {
-		writeFile(t, filepath.Join(f.dir, name), "changed\n", 0o644)
+		writeFile(f.t, filepath.Join(f.dir, name), "changed\n", 0o644)
 		f.git("add", ".")
 		f.git("commit", "-qm", "change "+name)
 	}
@@ -115,7 +116,7 @@ func TestReleaseNeedsCandidateEvidence(t *testing.T) {
 		{name: "changelog, VERSION and docs may follow", after: func(f *releaseFixture) {
 			for _, name := range []string{"VERSION", "CHANGELOG.md", "changelog.d/x.md", "docs/x.md"} {
 				if err := os.MkdirAll(filepath.Dir(filepath.Join(f.dir, name)), 0o755); err != nil {
-					t.Fatal(err)
+					f.t.Fatal(err)
 				}
 				source(f, name)
 			}
@@ -161,6 +162,7 @@ func TestReleaseNeedsCandidateEvidence(t *testing.T) {
 		{name: "empty record", record: func(string) string { return "" }, refusal: "exactly one Tag"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			f, _ := newEvidenceFixture(t, false)
 			commit := tagCandidate(f, tag)
 			body := evidenceRecord(t, tag, commit)
@@ -198,6 +200,7 @@ func TestReleaseNeedsCandidateEvidence(t *testing.T) {
 // the remote's candidate before it writes anything, and that a candidate tag
 // only this clone has does not count.
 func TestReleaseRunsTheEvidenceGate(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name    string
 		local   string
@@ -207,6 +210,7 @@ func TestReleaseRunsTheEvidenceGate(t *testing.T) {
 		{"a local-only candidate is not the newest", "v0.9.5-rc.2", "the newest candidate v0.9.5-rc.1 has no committed record"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			f, pub := newEvidenceFixture(t, true)
 			signers := writeSigners(t, evidenceMaintainer+" "+pub)
 			appendFile(t, filepath.Join(f.dir, "CHANGELOG.md"), "\n## [0.9.5] - 2026-01-02\n\n- fixture stable\n")
@@ -240,12 +244,14 @@ func TestReleaseRunsTheEvidenceGate(t *testing.T) {
 // refuses every version that is not stable, so running it for a candidate would
 // stop it. No alpha is cut by hand (TestReleaseAlphaRefuses).
 func TestReleaseEvidenceGateAsksStableVersionsOnly(t *testing.T) {
+	t.Parallel()
 	const stable, candidate = "v0.9.5", "v0.9.5-rc.1"
 	for _, tc := range []struct{ target, version string }{
 		{"release", stable},
 		{"release-candidate", candidate},
 	} {
 		t.Run(tc.target, func(t *testing.T) {
+			t.Parallel()
 			f, pub := newEvidenceFixture(t, true)
 			signers := writeSigners(t, evidenceMaintainer+" "+pub)
 			appendFile(t, filepath.Join(f.dir, "CHANGELOG.md"), "\n## ["+strings.TrimPrefix(tc.version, "v")+"] - 2026-01-02\n\n- fixture\n")
@@ -388,7 +394,9 @@ func runEvidence(t *testing.T, stubs evidenceStubs) (evidenceJob, error) {
 // verdict other than Ok, a case with no verdict, a suite that skipped, checked
 // nothing, failed or hung each fail the job, with the command to replay.
 func TestCandidateEvidenceRun(t *testing.T) {
+	t.Parallel()
 	t.Run("passes", func(t *testing.T) {
+		t.Parallel()
 		job, err := runEvidence(t, passingStubs())
 		if err != nil || job.Result != "pass" || job.Job != 3 {
 			t.Fatalf("clean job: err %v, %+v", err, job)
@@ -442,6 +450,7 @@ func TestCandidateEvidenceRun(t *testing.T) {
 		{"a source file appears during the run", func(s *evidenceStubs) { s.leave = "new_test.go" }, "checkout changed", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			stubs := passingStubs()
 			tc.mutate(&stubs)
 			job, err := runEvidence(t, stubs)
