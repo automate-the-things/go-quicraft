@@ -70,15 +70,26 @@ func requirePersistOp(t *testing.T, err error, op string) {
 
 // TestPersistAfterWriteClaimRetryOnSameBarrier: a claim the persister stored
 // before failing leaves the barrier sealed; calling Unseal again on the SAME
-// barrier claims the same generation and unseals.
+// barrier writes the same claim again before anything else and unseals.
 func TestPersistAfterWriteClaimRetryOnSameBarrier(t *testing.T) {
 	captureLogs(t)
 	store := bootstrapFenced(t, 201)
-	before := store.read(t).LoadGeneration
+	original := store.read(t)
+	before := original.LoadGeneration
 
 	var armed atomic.Int32
 	armed.Store(1)
-	b := persistAfterWriteBarrier(t, 201, store, &armed)
+	persist := writeThenFailPersister(t, store, &armed)
+	var writes []*SealedRootKey
+	cfg := DefaultBarrierConfig(201)
+	cfg.StatePersister = func(sealed *SealedRootKey) error {
+		writes = append(writes, sealed)
+		return persist(sealed)
+	}
+	b := MustNewBarrier(cfg)
+	if err := b.SetSealedRootKey(store.read(t)); err != nil {
+		t.Fatalf("SetSealedRootKey: %v", err)
+	}
 
 	err := b.Unseal(context.Background(), testStrategy(t), Credentials{})
 	requirePersistOp(t, err, "claim")
@@ -89,8 +100,18 @@ func TestPersistAfterWriteClaimRetryOnSameBarrier(t *testing.T) {
 		t.Fatalf("stored LoadGeneration = %d, want %d (the persister wrote the claim)", got, before+1)
 	}
 
+	writes = nil
 	if err := b.Unseal(context.Background(), testStrategy(t), Credentials{}); err != nil {
 		t.Fatalf("Unseal retried on the same barrier: %v", err)
+	}
+	// The rotation that follows the claim carries the claimed generation too, so
+	// only the first write, still at the original epoch, shows the claim itself.
+	if len(writes) == 0 {
+		t.Fatal("the retried Unseal wrote nothing; it must write the claim again")
+	}
+	if got := writes[0]; got.Epoch != original.Epoch || got.LoadGeneration != before+1 {
+		t.Fatalf("first write of the retry has epoch %d and generation %d, want the claim: epoch %d, generation %d",
+			got.Epoch, got.LoadGeneration, original.Epoch, before+1)
 	}
 	if b.IsSuperseded() {
 		t.Fatal("the retried Unseal must not supersede the barrier")
