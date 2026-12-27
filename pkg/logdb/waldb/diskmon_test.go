@@ -368,8 +368,8 @@ func TestDiskMonitorStateTransitionFullToOK(t *testing.T) {
 	}
 }
 
-// TestDiskMonitorCustomThresholds verifies that a custom warning threshold
-// percentage is applied correctly.
+// TestDiskMonitorCustomThresholds verifies that custom threshold
+// percentages are applied correctly.
 func TestDiskMonitorCustomThresholds(t *testing.T) {
 	var usedBytes atomic.Uint64
 	var warningCalled atomic.Bool
