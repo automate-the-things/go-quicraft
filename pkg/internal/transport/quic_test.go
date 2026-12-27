@@ -2247,7 +2247,7 @@ func TestNetFaultTracker_IdentitiesFollowTheirMessagesAcrossFrames(t *testing.T)
 		msgs[i] = proto.Message{
 			Type: proto.Replicate, ShardID: 1, From: 1, To: 2, Term: 1,
 			LogIndex: uint64(i + 1), LogTerm: 1,
-			// 5MB each: two fit a frame, three do not.
+			// 5MB each: any two fit a frame.
 			Entries: compressibleEntriesOfSize(t, 5, 1024*1024, uint64(10*i+1)),
 		}
 	}
@@ -2921,8 +2921,8 @@ func TestNetFaultObserver_ReportsEachReceivedMessage(t *testing.T) {
 	}
 }
 
-// TestNetFaultKey_IdentifiesContent checks that the key a message is matched
-// by at the receiver depends on what the wire carries and on nothing else.
+// TestNetFaultKey_IdentifiesContent checks that the key the tracker pairs a
+// queued message with its identity by depends on what the wire carries and on nothing else.
 func TestNetFaultKey_IdentifiesContent(t *testing.T) {
 	base := proto.Message{
 		Type: proto.Replicate, ShardID: 1, From: 1, To: 2, Term: 3, LogTerm: 2, LogIndex: 7, Commit: 6,
@@ -3082,7 +3082,7 @@ func TestNetFaultTracker_PairsIdentitiesThroughTheQueue(t *testing.T) {
 }
 
 // TestNetFaultCarry_NormalBuildLeavesTheBatch checks that a frame carries an
-// identity carrier only in an integration build, and that the size bound for
+// identity carrier only in a quicraft_netfault build, and that the size bound for
 // a carrier covers every carrier of that many messages.
 func TestNetFaultCarry_NormalBuildLeavesTheBatch(t *testing.T) {
 	tr := &QUICTransport{netFault: newNetFaultTracker()}
@@ -4205,7 +4205,7 @@ func TestNetFaultSnapshotReception_RejoinDuringRateLimitSleep(t *testing.T) {
 
 // TestNetFaultStandIns_NormalBuild checks that a normal build's stand-ins for
 // the injector decide nothing: no drop, the zero action, no stream identity.
-// In an integration build they forward to the injector, which its own
+// In a quicraft_netfault build they forward to the injector, which its own
 // package tests.
 func TestNetFaultStandIns_NormalBuild(t *testing.T) {
 	if netFaultEnabled {
@@ -4571,10 +4571,6 @@ func TestSend_BackpressureLogging(t *testing.T) {
 
 	// The test verifies the backpressure path is exercised without panic.
 }
-
-// ---------------------------------------------------------------------------
-// Stop with revocationChecker
-// ---------------------------------------------------------------------------
 
 // TestStop_WithListenerCloseError exercises the listener close path
 // during Stop with active connections.
@@ -5648,7 +5644,7 @@ func TestSend_BackpressureLoggingOverflow(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// snappyEncPool bootstrap + cap (quic.go NewQUICTransport / sendBatch)
+// snappyEncPool bootstrap (quic.go NewQUICTransport)
 // ---------------------------------------------------------------------------
 
 // TestSnappyEncPool_Bootstraps verifies that the Snappy encode pool has a
@@ -5714,9 +5710,9 @@ func poolRoundTrips(put func(), observe func() bool) bool {
 // transport goroutines still serving connections started by earlier tests. A
 // bare bytes.Buffer there is a data race, and the detector caught it in CI:
 // a snapshot receiver's rejectSnapshot write against this test's String()
-// read. The other two tests in this package that redirect the default logger
-// (adversarial_test.go, failpath_test.go) send it to io.Discard, which is
-// already safe; this is the one that needed to keep the output.
+// read. A test that does not read the output (adversarial_test.go,
+// failpath_test.go) redirects the default logger to io.Discard, which is
+// already safe; this type is for a test that keeps the output.
 type syncBuffer struct {
 	mu  sync.Mutex
 	buf bytes.Buffer
