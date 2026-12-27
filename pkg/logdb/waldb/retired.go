@@ -231,8 +231,11 @@ func (r *retiredRegistry) retireGated(gate func() error, failPublished func(erro
 	}
 	if !noSync {
 		// The rename is durable only once the directory it published into is.
-		if err := syncDirFS(filesystem, dir); err != nil {
-			if failPublished != nil {
+		// A failed flush calls failPublished before the directory is closed,
+		// a failed open or close when it is reported.
+		flushFailed, err := syncDirAfterUnlink(filesystem, dir, failPublished)
+		if err != nil {
+			if !flushFailed && failPublished != nil {
 				failPublished(err)
 			}
 			return true, err
