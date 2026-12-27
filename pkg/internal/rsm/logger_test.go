@@ -296,7 +296,7 @@ func TestApplyMessages_FollowWithLogger(t *testing.T) {
 	want := func(t *testing.T, logs *policyLogs) {
 		t.Helper()
 		for _, msg := range []string{sessionMsg, gapMsg} {
-			if got := logs.matching(msg); len(got) != 1 {
+			if got := logs.settled(t, msg); len(got) != 1 {
 				t.Errorf("%d %q records, want 1", len(got), msg)
 			}
 		}
@@ -323,4 +323,88 @@ func TestApplyMessages_FollowWithLogger(t *testing.T) {
 		drive(t)
 		want(t, def)
 	})
+}
+
+// TestApplyMessages_DoNotWaitForTheLogger: the logger is user code, so Apply
+// returns while the handler is blocked on any of the apply path's messages,
+// and the message is still emitted.
+func TestApplyMessages_DoNotWaitForTheLogger(t *testing.T) {
+	const wait = 10 * time.Second
+	createFn := sm.NewCreateFunc(func(shardID, replicaID uint64) sm.StateMachine {
+		return newTestKV()
+	})
+	register := proto.Entry{Index: 1, ClientID: 7, SeriesID: proto.SessionSeriesIDForRegister}
+	managed := func(index, clientID, seriesID uint64) proto.Entry {
+		return proto.Entry{Index: index, ClientID: clientID, SeriesID: seriesID, Cmd: makeCmd("k", "v")}
+	}
+	apply := func(entries ...proto.Entry) func(*StateMachine) error {
+		return func(s *StateMachine) error { return s.Apply(entries, make([]sm.Result, len(entries))) }
+	}
+	for _, tc := range []struct {
+		message string
+		drive   func(*StateMachine) error
+		want    error
+	}{
+		{
+			message: "rsm: committed entry gap before apply",
+			drive:   apply(proto.Entry{Index: 3, Cmd: makeCmd("k", "v")}),
+			want:    ErrApplyGap,
+		},
+		{
+			message: "rsm: session error, returning SESSION_EXPIRED",
+			drive:   apply(managed(1, 99, 5)),
+		},
+		{
+			// The policy caches one response, and the client never
+			// acknowledges the first.
+			message: "rsm: session response cache full, returning SESSION_EXPIRED",
+			drive:   apply(register, managed(2, 7, 1), managed(3, 7, 2)),
+		},
+		{
+			// Apply admits no entry of a session it does not hold, so the
+			// flush is driven directly.
+			message: "rsm: session removed within apply batch, response not cached",
+			drive: func(s *StateMachine) error {
+				entry := managed(1, 99, 5)
+				return s.flushSubBatch([]proto.Entry{entry}, make([]sm.Result, 1),
+					[]sm.Entry{{Index: entry.Index, Cmd: entry.Cmd}}, make([]sm.Result, 1), []int{0})
+			},
+		},
+	} {
+		t.Run(tc.message, func(t *testing.T) {
+			handler := &faultyLogger{
+				message: tc.message,
+				seen:    make(chan struct{}, 1),
+				release: make(chan struct{}),
+			}
+			unblock := sync.OnceFunc(func() { close(handler.release) })
+			// The diagnostics queue is shared by the whole process: a handler
+			// left blocked would hold the diagnostics of every later test.
+			t.Cleanup(unblock)
+			s, err := NewStateMachine(1, 2, createFn, t.TempDir(), testPolicy(100, 1, 0), nil, false,
+				WithLogger(slog.New(handler)))
+			if err != nil {
+				t.Fatalf("NewStateMachine: %v", err)
+			}
+			defer s.Close()
+
+			done := make(chan error, 1)
+			go func() { done <- tc.drive(s) }()
+			select {
+			case err := <-done:
+				if !errors.Is(err, tc.want) {
+					t.Fatalf("apply = %v, want %v", err, tc.want)
+				}
+			case <-time.After(wait):
+				unblock()
+				<-done
+				t.Fatalf("the apply did not return within %v while the logger was blocked", wait)
+			}
+			select {
+			case <-handler.seen:
+			case <-time.After(wait):
+				t.Fatalf("%q was not emitted within %v", tc.message, wait)
+			}
+		})
+	}
 }
