@@ -124,8 +124,11 @@ const (
 	// payload).
 	dropReasonMarshalFailed = "marshal_failed"
 
-	// dropReasonProtocolViolation is an inbound frame discarded before its
-	// messages could be parsed, so neither shard nor target is known.
+	// dropReasonProtocolViolation is an inbound frame refused as a protocol
+	// violation, or a peer refused by the peer verification exchange. Most
+	// frames are refused before their batch is decoded, some after (a foreign
+	// DeploymentID). A decoded batch can name several shards and targets, so
+	// every one is counted at shard 0 and target 0.
 	dropReasonProtocolViolation = "protocol_violation"
 
 	// dropReasonUnsendable is a message no peer can accept — more entries
@@ -162,7 +165,7 @@ const (
 
 	// defaultStreamReadIdleTimeout bounds how long an inbound stream read
 	// waits at a clean frame boundary before re-checking the connection's
-	// liveness. It is NOT a stream lifetime: an idle stream on a live
+	// liveness. It is not a stream lifetime: an idle stream on a live
 	// connection is kept open across re-checks (replication streams sit idle
 	// between bursts while heartbeats keep the connection alive). Only a dead
 	// connection or a half-delivered frame stall ends a stream.
@@ -174,7 +177,7 @@ const (
 	frameReadActiveTimeout = 30 * time.Second
 
 	// QUIC flow-control window sizes. These bound memory quic-go buffers
-	// BEFORE the application reads a frame, which is separate from (and
+	// before the application reads a frame, which is separate from (and
 	// additional to) MaxMessageReceiveMemory.
 	//
 	// initialStreamReceiveWindow is the starting per-stream window;
@@ -317,7 +320,7 @@ type Config struct {
 	// *MaxMessageReceiveMemoryTooSmallError. One peer may hold at most a
 	// quarter of the budget, floored at one maximum-frame charge.
 	//
-	// It bounds APPLICATION frame buffers only. QUIC also buffers received
+	// It bounds application frame buffers only. QUIC also buffers received
 	// bytes before the application reads them, up to MaxIncomingConnections *
 	// the per-connection receive window; that window is derived from this
 	// value (see connectionReceiveWindow), so the total inbound receive
@@ -355,11 +358,11 @@ type Config struct {
 	// Prevents decompression bombs. It must equal MaxFrameSize; zero selects
 	// that value and anything else is rejected by Validate.
 	//
-	// It is NOT a per-node tunable. MaxFrameSize is a compile-time constant
-	// and is what the SEND path admits against (messageFrameError,
+	// It is not a per-node tunable. MaxFrameSize is a compile-time constant
+	// and is what the send path admits against (messageFrameError,
 	// sendableGroup), so a receiver configured below it rejects frames every
 	// sender in the cluster considers valid. The sender treats that rejection
-	// as a frame-level failure — it drops the batch and KEEPS the connection
+	// as a frame-level failure — it drops the batch and keeps the connection
 	// (deliberately, so a wire-version mismatch cannot become a dial storm) —
 	// so the misconfigured replica simply stops making replication progress,
 	// with a 10s-rate-limited warning and a "peer_rejected" drop counter as
@@ -406,7 +409,7 @@ type Config struct {
 
 	// StreamReadIdleTimeout bounds how long an inbound stream read waits at a
 	// clean frame boundary before re-checking connection liveness. An idle
-	// stream on a LIVE connection is kept open (not abandoned), so a
+	// stream on a live connection is kept open (not abandoned), so a
 	// replication stream that sits idle between bursts is not torn down while
 	// the leader still holds and reuses it. Default: 30s.
 	StreamReadIdleTimeout time.Duration

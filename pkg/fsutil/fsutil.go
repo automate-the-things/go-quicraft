@@ -33,7 +33,7 @@ type Dir interface {
 
 // MetadataSyncer is implemented by a Dir whose Sync deliberately omits
 // metadata, for example one that uses fdatasync on Linux. A directory's
-// content IS metadata (the entries created, removed and renamed in it), so
+// content is metadata (the entries created, removed and renamed in it), so
 // SyncDirWith uses SyncMetadata when a handle provides it and Sync only when
 // Sync already covers metadata, as it does for *os.File.
 type MetadataSyncer interface {
@@ -95,7 +95,7 @@ func SyncDirWith[D Dir](open func(string) (D, error), dir string) error {
 }
 
 // DeepestExistingAncestor returns the deepest ancestor of path that already
-// exists, or path itself when it exists. Record it BEFORE an os.MkdirAll(path)
+// exists, or path itself when it exists. Record it before an os.MkdirAll(path)
 // and pass it as the stopAt of the SyncDirChain that follows: the chain then
 // covers every directory the MkdirAll creates, plus the existing ancestor that
 // holds the entry for the first of them, and nothing above that.
@@ -137,7 +137,7 @@ func SyncDirChain(leaf, stopAt string) error {
 // SyncDirChainWith performs SyncDirChain's walk, fsyncing each directory with
 // syncDir in place of SyncDir. It stops at the first error and returns it.
 //
-// Containment is decided with filepath.Rel, NOT a string prefix. The prefix
+// Containment is decided with filepath.Rel, not a string prefix. The prefix
 // form fails for exactly the two values DeepestExistingAncestor returns when
 // nothing above the leaf already exists: stopAt "/" builds the prefix "//" and
 // stopAt "." builds "./", and a cleaned leaf starts with neither. Both quietly
@@ -145,7 +145,7 @@ func SyncDirChain(leaf, stopAt string) error {
 // just created. Rel handles both roots and reports a leaf outside stopAt as a
 // ".." prefix.
 //
-// The emptiness test runs BEFORE Clean because filepath.Clean("") is ".", which
+// The emptiness test runs before Clean because filepath.Clean("") is ".", which
 // is a legitimate stopAt (the working directory) rather than "no stop point".
 func SyncDirChainWith(syncDir func(string) error, leaf, stopAt string) error {
 	if stopAt == "" {

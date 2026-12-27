@@ -47,7 +47,7 @@ func TestIntegration_DB_ProposeSurvivesLeaderLoss(t *testing.T) {
 	trackers := cluster.startShard(1)
 	leaderIdx := cluster.waitForClusterLeader(1, leaderElectionTimeout)
 
-	// Warmup entry required after election (PhD 6.4).
+	// Warmup entry: its commit is an entry of the leader's own term (PhD 6.4).
 	proposeAndWait(t, cluster, trackers, 1, "warmup", "ok")
 	waitForReplication(t, cluster, trackers, 1, "warmup", "ok", defaultTimeout)
 
