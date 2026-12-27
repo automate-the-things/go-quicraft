@@ -134,9 +134,11 @@ applies, so the event cannot run ahead of what ReadIndex will accept. On a
 follower or observer the same predicate holds with no extra protocol: a
 follower learns its commit index only from a leader, and only the leader of its
 current term T can have sent it an entry of term T, so a committed entry of
-term T on the follower proves that leader had already committed it. A forwarded
-read is therefore not refused as not-ready either. Every replica that serves
-reads gets the event; witnesses store no log and are excluded.
+term T on the follower proves that leader had already committed it. The leader
+therefore does not refuse a forwarded read under this rule either. It can still
+refuse one during a leadership transfer, and the caller then gets
+`ErrReadIndexNotReady`. Every replica that serves reads gets the event;
+witnesses store no log and are excluded.
 
 **It is published with the leader and term, as one triple.** The peer's
 leader/term seqlock carries `(leaderID, term, readReady)`, written together by
