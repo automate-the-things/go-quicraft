@@ -349,10 +349,9 @@ func TestSoftwareStrategy_UnsealRootKeyProtectedErrors(t *testing.T) {
 	})
 }
 
-// The deferred strategy takes its passphrase at call time, and both protected
-// methods must route through the same temporary inner strategy the string-typed
-// pair uses — including refusing empty credentials rather than deriving from
-// nothing.
+// The deferred strategy takes its passphrase at call time: both protected
+// methods open the caller's credential directly, as the byte-slice pair does,
+// and refuse empty credentials rather than deriving from nothing.
 func TestDeferredSoftwareStrategy_ProtectedPathUsesCallTimeCredentials(t *testing.T) {
 	ctx := context.Background()
 	s := NewDeferredSoftwareStrategy()
