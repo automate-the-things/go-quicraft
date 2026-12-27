@@ -887,7 +887,8 @@ These live in the internal package to avoid an import cycle with `pkg`.
 - A panic in `RecoverFromSnapshot` on a running shard is recovered by the
   snapshot worker and fails the shard with an `*SMPanicError`.
 - A panic in `Sync`, `PrepareSnapshot` or `SaveSnapshot` during a save fails
-  only the save: the shard keeps running, and the requester gets a
+  only the save: none of them applies an entry, so the shard keeps running, and
+  the requester gets a
   `*SnapshotSavePanicError` inside its save error, which does not match
   `ErrShardFailed`.
 - A panic in `Lookup`, `NALookup`, `GetHash`, `Open`, `Close` or the

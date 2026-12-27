@@ -353,21 +353,27 @@ func (h *Host) UnregisterLeaderHandler(shardID uint64) {
 // call it from one of those callbacks; start another goroutine. A ctx without
 // a deadline is bounded to five minutes over the whole call, as a proposal or
 // a read is; a deadline of the caller's own is kept, however long. When ctx or
-// that bound ends first it returns a *LeaderUnavailableError whose
-// cause is ErrNoLeader or ErrLeadershipChanged; when ctx ends while an
-// attempt is in flight to a leader the view still names, ErrTimeout or
-// ErrCanceled. A failing handler, one that returns an error, panics or ends
-// its goroutine with runtime.Goexit, is reported as a *LeaderHandlerError, a
-// leader without a handler as ErrLeaderHandlerNotRegistered, and a leader
-// already executing leaderExecMaxInflight remote requests as ErrBusy, and a
-// leader whose shard is paused or sealed as ErrShardPaused or
-// ErrBarrierSealed, as this replica's own are: the leader giving one of these
-// did not run the request, though an attempt under an earlier term may have.
-// The request is held to the shard's proposal payload limit
-// (EntryTooLargeError), and so is the reply. ErrStopped means the shard or the host stopped while
-// the request waited, and ErrShardFailed that this replica's failure latch
-// tripped. A leader whose shard stops or fails refuses or withholds as a
-// deposed one does, so a caller elsewhere retries on the next leader.
+// that bound ends first it returns a *LeaderUnavailableError whose cause is
+// ErrNoLeader or ErrLeadershipChanged;
+// when ctx ends while an attempt is in flight to a leader the view still
+// names, ErrTimeout or ErrCanceled. After either, the handler may have run. A
+// failing handler, one that returns an error, panics or ends its goroutine
+// with runtime.Goexit, is reported as a *LeaderHandlerError, a leader without
+// a handler as ErrLeaderHandlerNotRegistered, a leader already executing
+// leaderExecMaxInflight remote requests as ErrBusy, and a leader whose shard
+// is paused or sealed as ErrShardPaused or ErrBarrierSealed, as this
+// replica's own are: the leader giving ErrLeaderHandlerNotRegistered, ErrBusy,
+// ErrShardPaused or ErrBarrierSealed did not run the request, though an
+// attempt under an earlier term may have. The request is held to the
+// proposal payload limit of this replica and of the leader
+// (EntryTooLargeError): over this replica's limit it is refused before
+// anything is sent; over the leader's, that leader did not run the request,
+// though an attempt under an earlier term may have. The reply is held to the
+// leader's limit too; a reply over it is a *LeaderHandlerError. ErrStopped
+// means the shard or the host stopped while the request waited, and
+// ErrShardFailed that this replica's failure latch tripped; after either, the
+// handler may have run. A leader whose shard stops or fails refuses or withholds as a deposed
+// one does, so a caller elsewhere retries on the next leader.
 //
 // Called on the leader, the handler runs on its own goroutine and the caller
 // watches the leadership view meanwhile, as it does for a forwarded attempt:

@@ -505,6 +505,13 @@ must not raise the record from what it receives.
 It must be set on the config before `NewBarrier`, so a real deployment reads
 the protected current epoch first and constructs the barrier afterwards.
 
+Planned (#1659): set `BarrierConfig.VerifiedEpochHook` and raise the record
+from it. The hook is told the new epoch after every finished rotation, the
+host's own included, and never after an `Unseal`, so no wrapper is needed and
+`KeyRotationInterval` can stay on. Make the record durable before the hook
+returns. The first value is still `CurrentEpoch` after `Initialize`. Its
+contract is in [engineering.md](engineering.md#5-persistence).
+
 ## Rotate keys
 
 ```go
