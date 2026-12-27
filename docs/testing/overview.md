@@ -1,7 +1,7 @@
 # Testing overview
 
 > **Status: REFERENCE** · Scope: how this repository's suites are organised and
-> run: `Makefile`, `test/`, `.github/workflows/ci.yml` · Last verified: 2026-12-23
+> run: `Makefile`, `test/`, `.github/workflows/ci.yml` · Last verified: 2026-12-27
 
 The commands, the common test patterns and the Makefile target reference. What
 each suite is built from, which build tag gates it, and why each gate is shaped
@@ -57,7 +57,7 @@ passes `-short`, so no `testing.Short()` guard skips a test there.
 
 Unit tests keep filesystem state in `t.TempDir()` and never modify the host. Most use the in-memory LogDB or a mock.
 `make test` runs `go test ./...` with no build tags, which also picks up the
-untagged tests under `test/` (the injector self-tests, the `test/netport`,
+untagged tests under `test/` (the injector self-tests, the `test/applyorder`, `test/netport`,
 `test/proposer`, `test/membership`, `test/electionbudget`, `test/leaderwait` and (on Linux)
 `test/lockedmem` helpers' own tests, `test/upgrade`, `test/upgrade/node`,
 `test/buildgates` and the `test/releasability` gate).
@@ -150,7 +150,7 @@ Host-level error paths.
 stores `[op:1][keyLen:2 big-endian][key][value]` updates in a map and snapshots
 the whole map. `checkIndexLocked` enforces strict forward progress of the
 applied index: a repeated or rolled-back index records an apply violation, and
-a jump records a gap counted by `ApplyGaps()`. `RecoverCount()` reports how many
+a jump records a gap counted by `ApplyGaps()`. In the e2e copy, `RecoverCount()` reports how many
 times the machine was rebuilt from a snapshot. A duplicate or reordered apply
 therefore fails on its own terms instead of being masked by a later write.
 
@@ -223,6 +223,8 @@ election budget and the WAL-sync mode.
 | `propose_to_leader_netfault_test.go` | `quicraft_netfault`: a proposal resolves past an isolated incumbent leader |
 | `grow_shrink_test.go` | a cluster grown from one replica to five and shrunk back to one |
 | `peer_verifier_test.go` | an application peer verifier: the cluster elects and replicates; a node without the hook stays out |
+| `member_close_test.go` | closing one member's connections leaves the others connected; a refused member cannot reconnect |
+| `relocate_test.go` | replica directories moved under load, each in turn, and one moved there and back |
 
 `partition_test.go`, `asymmetric_partition_test.go` and `quorum_loss_test.go`
 build their topologies with `stopNode`, a process kill. Only the netfault files
@@ -279,7 +281,7 @@ make remote-tools REMOTE_HOST=build-host.example   # one-time scanner install
 ```
 
 `.git` is not copied, so a target that reads git does not work there: `ci`,
-`ci-full`, `test`, `coverage` and the container `integration-test` targets are
+`ci-full`, `test` and `coverage` are
 among those that fail. The list of common testing targets that fail is in
 [infrastructure.md](infrastructure.md#running-heavyweight-suites-off-box).
 
