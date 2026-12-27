@@ -340,11 +340,24 @@ func TestApplyMessages_DoNotWaitForTheLogger(t *testing.T) {
 	apply := func(entries ...proto.Entry) func(*StateMachine) error {
 		return func(s *StateMachine) error { return s.Apply(entries, make([]sm.Result, len(entries))) }
 	}
+	// The shard's policy is unknown at construction and disagrees with the
+	// local one before Apply.
+	var replicated proto.SessionPolicy
 	for _, tc := range []struct {
 		message string
+		policy  func() proto.SessionPolicy
 		drive   func(*StateMachine) error
 		want    error
 	}{
+		{
+			message: policyDisagreementMsg,
+			policy:  func() proto.SessionPolicy { return replicated },
+			drive: func(s *StateMachine) error {
+				replicated = testPolicy(200, 1, 0)
+				return apply(proto.Entry{Index: 1, Cmd: makeCmd("k", "v")})(s)
+			},
+			want: ErrSessionPolicyMismatch,
+		},
 		{
 			message: "rsm: committed entry gap before apply",
 			drive:   apply(proto.Entry{Index: 3, Cmd: makeCmd("k", "v")}),
@@ -381,7 +394,7 @@ func TestApplyMessages_DoNotWaitForTheLogger(t *testing.T) {
 			// The diagnostics queue is shared by the whole process: a handler
 			// left blocked would hold the diagnostics of every later test.
 			t.Cleanup(unblock)
-			s, err := NewStateMachine(1, 2, createFn, t.TempDir(), testPolicy(100, 1, 0), nil, false,
+			s, err := NewStateMachine(1, 2, createFn, t.TempDir(), testPolicy(100, 1, 0), tc.policy, false,
 				WithLogger(slog.New(handler)))
 			if err != nil {
 				t.Fatalf("NewStateMachine: %v", err)
