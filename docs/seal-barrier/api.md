@@ -107,7 +107,7 @@ func (b *Barrier) Unseal(ctx context.Context, strategy SealingStrategy, creds Cr
 |---|---|
 | Request | the persisted blob, then the strategy and credentials |
 | Response | Unsealed, with a DEK re-derived for every known epoch |
-| Errors (`SetSealedRootKey`) | `ErrNilSealedData`, `ErrInvalidSealedEpoch`, `ErrSealedEpochRollback`, `ErrInvalidSealedSalt`, `ErrTooManyKnownEpochs`, `ErrKnownEpochAboveCurrent`, `ErrInvalidSealedEpochs`, `ErrUnsupportedHKDFVersion`, `*AlgorithmMismatchError`, `ErrBarrierSuperseded` |
+| Errors (`SetSealedRootKey`) | `ErrNilSealedData`, `ErrInvalidSealedEpoch`, `ErrSealedEpochRollback`, `ErrInvalidSealedSalt`, `ErrTooManyKnownEpochs`, `ErrKnownEpochAboveCurrent`, `ErrInvalidSealedEpochs`, `ErrUnsupportedHKDFVersion`, `*AlgorithmMismatchError`, `ErrBarrierSuperseded`, `ErrLiveReloadKeyChange` (the barrier is unsealed, and its root key does not verify the blob or the blob changes the epoch, salt or HKDF version) |
 | Errors (`Unseal`) | `ErrBarrierNotInit`, `ErrBarrierUnsealed`, `ErrBarrierSuperseded`, `ErrUnsealBackoff`, `ErrSealedStateUnauthenticated`, `ErrContextAADUnsupported`, `*UnsealError`, `*KeyDerivationError`, `*StatePersistError{Op:"claim"}`, `ErrInvalidRootKeySize`, `ErrNoBarrierEncryptor`, `*Error{Strategy:"unseal"}`, `ctx.Err()`, and errors from the strategy or the `AEADProvider` |
 | Permission | the credential |
 
@@ -177,8 +177,8 @@ func (b *Barrier) DeregisterInFlightEpoch(epoch uint64)
 
 | | |
 |---|---|
-| `Rotate` response | the new epoch |
-| `Rotate` errors | `ErrBarrierSealed`, `ErrBarrierSuperseded`, `ErrHardwareMode`, `ErrNilSealedData`, `ErrNoStatePersister`, `ErrKnownEpochsExhausted` (the barrier tracks `MaxKnownEpochs` epochs; purge first), `ErrInvalidSealedEpoch` (the epoch is already the largest a `uint64` holds; nothing is derived or persisted), then a root-key open error, `*KeyDerivationError` or the `AEADProvider`'s own error (building the new epoch's cipher), `*Error{Strategy:"rotate"}` (sealing the new DEK), `*Error{Strategy:"state-mac"}` (re-stamping the state MAC) and `*StatePersistError{Op:"rotate"}`, in that order |
+| `Rotate` response | the new epoch, also when `VerifiedEpochHook` returned an error; 0 with every other error |
+| `Rotate` errors | `ErrBarrierSealed`, `ErrBarrierSuperseded`, `ErrHardwareMode`, `ErrNilSealedData`, `ErrNoStatePersister`, `ErrKnownEpochsExhausted` (the barrier tracks `MaxKnownEpochs` epochs; purge first), `ErrEpochExhausted` (the epoch is already the largest a `uint64` holds; nothing is derived or persisted), then a root-key open error, `*KeyDerivationError` or the `AEADProvider`'s own error (building the new epoch's cipher), `*Error{Strategy:"rotate"}` (sealing the new DEK), `*Error{Strategy:"state-mac"}` (re-stamping the state MAC) and `*StatePersistError{Op:"rotate"}`, in that order; last, once the rotation stands, the error of `VerifiedEpochHook`, wrapped |
 | `PurgeEpochsBefore` response | the number of epochs dropped |
 | `PurgeEpochsBefore` errors | `ErrBarrierSealed`, `ErrBarrierSuperseded`, `ErrHardwareMode`, `ErrPurgeCurrentEpoch` (`minEpoch` above the current epoch), then, only when something would be purged, `ErrNilSealedData`, `ErrNoStatePersister`, a root-key open error, `*Error{Strategy:"state-mac"}` and `*StatePersistError{Op:"purge"}` |
 | Permission | none |
