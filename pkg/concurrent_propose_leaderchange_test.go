@@ -60,7 +60,6 @@ func TestConcurrentPropose_LeaderChangeHitsEveryOutcomeClass(t *testing.T) {
 // TestConcurrentPropose_LeaderChangeHitsEveryOutcomeClass on its own cluster.
 // It returns false when the leader lost its term before its apply was held.
 func concurrentProposeOutcomeRun(t *testing.T) bool {
-	t.Helper()
 	c := newConcurrentProposeCluster(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -94,11 +93,11 @@ func concurrentProposeOutcomeRun(t *testing.T) bool {
 	}
 
 	// The gate holds the LEADER's apply, so the leader is read after the last
-	// acknowledgement. A host whose apply is held keeps
-	// heartbeating but replicates no new entry and never gets a TimeoutNow
-	// out, so neither an election nor a transfer moves leadership; losing
-	// the quorum does. The held calls wait at the old leader and can only
-	// learn that their outcome is unknown.
+	// acknowledgement. A host whose apply is held keeps heartbeating but
+	// replicates no new entry and never gets a TimeoutNow out, so neither an
+	// election nor a transfer moves leadership; losing the quorum does. The
+	// held calls wait at the old leader and can only learn that their outcome
+	// is unknown.
 	leader := c.waitLeader(t)
 	info, err := leader.ShardInfo(concurrentProposeShard)
 	if err != nil {
