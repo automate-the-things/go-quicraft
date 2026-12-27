@@ -35,15 +35,17 @@ const (
 	opGet byte = 0x02
 )
 
-// proposalBytes is the total wire size of every proposed KV command. It is
-// fixed at 128 bytes and shared by all benchmarked engines (QuicRaft,
-// Dragonboat, etcd, OpenRaft) so each Raft log entry carries an identical
-// payload, keeping the comparison apples-to-apples.
+// proposalBytes is the total wire size of every measured KV command; the
+// setup warmup proposes smaller ones. It is fixed at 128 bytes and shared by
+// all benchmarked engines (QuicRaft, Dragonboat, etcd, OpenRaft) so each
+// measured Raft log entry carries a payload of the same size, keeping the
+// comparison apples-to-apples.
 const proposalBytes = 128
 
 // makeKVCmd builds a Put command whose total wire size is exactly
 // proposalBytes by padding the value to fill the space remaining after the
-// 3-byte header and the key.
+// 3-byte header and the key. A key longer than proposalBytes-3 gets an empty
+// value and makes the command larger.
 func makeKVCmd(key []byte) []byte {
 	valLen := proposalBytes - 3 - len(key)
 	if valLen < 0 {
@@ -201,7 +203,7 @@ func (s *dragonboatKVSM) RecoverFromSnapshot(r io.Reader, _ []dsm.SnapshotFile, 
 	return nil
 }
 
-// Close releases resources.
+// Close does nothing; the state machine holds only memory.
 func (s *dragonboatKVSM) Close() error {
 	return nil
 }
