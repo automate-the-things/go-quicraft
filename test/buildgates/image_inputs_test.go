@@ -401,6 +401,7 @@ func TestIntegrationTagFailsOnAMissingInput(t *testing.T) {
 // TestIntegrationTagFailsOnAFailedListingOrHash breaks one step of the tag at
 // a time, in a tree whose required files are all present.
 func TestIntegrationTagFailsOnAFailedListingOrHash(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, cause string
 		breakTree   func(t *testing.T, dir string)

@@ -556,6 +556,7 @@ func TestCandidateEvidenceSuitesExist(t *testing.T) {
 // missing, doubled, unreadable or failed job, repeated seeds, another commit,
 // too few hours or a suite that never ran says fail.
 func TestCandidateEvidenceRecordFails(t *testing.T) {
+	t.Parallel()
 	const commit = "0123456789012345678901234567890123456789"
 	for _, tc := range []struct {
 		name   string
