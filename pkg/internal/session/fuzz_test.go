@@ -27,11 +27,11 @@ import (
 	"github.com/jeremyhahn/go-quicraft/pkg/sm"
 )
 
-// FuzzManagerMarshalRoundTrip verifies that marshal/unmarshal produces
-// identical state for any combination of fuzzed client IDs, series IDs,
-// and result values. The test registers sessions, records results, marshals
-// the manager, unmarshals into a fresh manager, then verifies all sessions
-// and cached responses are preserved exactly.
+// FuzzManagerMarshalRoundTrip verifies that marshal/unmarshal preserves
+// a session and its response for any combination of fuzzed client IDs, series
+// IDs, and result values. The test registers one session, records one result,
+// marshals the manager, unmarshals into a fresh manager, then verifies the
+// session is registered and its cached response is preserved exactly.
 func FuzzManagerMarshalRoundTrip(f *testing.F) {
 	// Corpus seeds: varying session/response combinations.
 	f.Add(uint64(1), uint64(100), uint64(42), uint64(0), []byte{})
@@ -55,8 +55,8 @@ func FuzzManagerMarshalRoundTrip(f *testing.F) {
 			seriesID = 1
 		}
 
-		// Ensure respondedTo is less than seriesID so the response is
-		// retained in the cache and not immediately evicted.
+		// Ensure respondedTo is less than seriesID so CheckDuplicate answers
+		// from the cache and not with ErrResponseEvicted.
 		if respondedTo >= seriesID {
 			respondedTo = seriesID - 1
 		}
@@ -115,10 +115,9 @@ func FuzzManagerMarshalRoundTrip(f *testing.F) {
 			t.Fatalf("result data mismatch: want %x, got %x", result.Data, cachedResult.Data)
 		}
 
-		// Double round-trip: marshal the restored manager (without any
-		// intervening CheckDuplicate that would update lastActiveIndex)
-		// and verify the output bytes are identical to the first marshal.
-		// This confirms deterministic serialization.
+		// Double round-trip: marshal the restored manager. The
+		// CheckDuplicate above advanced its lastActiveIndex, so these bytes
+		// differ from the first marshal; they are the reference for the third.
 		var buf2 bytes.Buffer
 		if err := restored.MarshalTo(&buf2); err != nil {
 			t.Fatalf("second MarshalTo: %v", err)
@@ -208,9 +207,10 @@ func FuzzManagerUnmarshalCrash(f *testing.F) {
 
 // FuzzSessionSentinelBoundary fuzzes SeriesID values near the sentinel
 // boundaries (SessionSeriesIDForRegister = MaxUint64-1 and
-// SessionSeriesIDForUnregister = MaxUint64) to verify that no valid
-// recorded result uses a sentinel series ID, and that values near the
-// boundary do not produce incorrect duplicate detection behavior.
+// SessionSeriesIDForUnregister = MaxUint64) to verify that the manager
+// records, detects and marshals a result under a sentinel series ID like any
+// other, and that values near the boundary do not produce incorrect duplicate
+// detection behavior.
 func FuzzSessionSentinelBoundary(f *testing.F) {
 	// Boundary seeds around the sentinel values. SeriesID 0 is excluded
 	// because respondedTo starts at 0, and CheckDuplicate treats
@@ -249,8 +249,8 @@ func FuzzSessionSentinelBoundary(f *testing.F) {
 		result := sm.Result{Value: seriesID}
 		err := mgr.RecordResult(clientID, seriesID, 0, logIndex+1, result)
 		if err != nil {
-			// Some series IDs may legitimately fail (e.g., overflow).
-			// The key property is no panic.
+			// No series ID makes RecordResult fail here: the client is
+			// registered and its cache is empty. An error is not reported.
 			return
 		}
 
@@ -304,10 +304,11 @@ func FuzzSessionSentinelBoundary(f *testing.F) {
 	})
 }
 
-// FuzzCheckDuplicateConsistency verifies that once a result is recorded,
-// CheckDuplicate consistently reports it as a duplicate for any subsequent
-// check. The fuzzer varies seriesIDs and respondedTo values to exercise
-// eviction logic and boundary conditions.
+// FuzzCheckDuplicateConsistency verifies that once a result is recorded with
+// respondedTo below its series ID, CheckDuplicate reports it as a duplicate on
+// two checks in a row, and otherwise never reports it as one. The
+// fuzzer varies seriesIDs and respondedTo values to exercise eviction logic
+// and boundary conditions.
 func FuzzCheckDuplicateConsistency(f *testing.F) {
 	f.Add(uint64(1), uint64(0), uint64(100))
 	f.Add(uint64(0), uint64(0), uint64(0))
@@ -337,31 +338,27 @@ func FuzzCheckDuplicateConsistency(f *testing.F) {
 		result := sm.Result{Value: resultValue}
 		err := mgr.RecordResult(clientID, seriesID, respondedTo, logIndex+1, result)
 		if err != nil {
-			// RecordResult may fail due to response limit. The key
-			// property is consistency: if it succeeds, later checks
-			// must detect the duplicate.
+			// RecordResult has no reason to fail here: the client is
+			// registered and its cache is empty. An error is not reported.
 			return
 		}
 
-		// If respondedTo >= seriesID, the entry was evicted immediately
-		// during RecordResult's evictUpTo call. CheckDuplicate should
-		// return ErrResponseEvicted in this case.
+		// If respondedTo >= seriesID, the series is already acknowledged.
+		// RecordResult evicts before it stores, so the response is in the
+		// cache, but CheckDuplicate should return ErrResponseEvicted.
 		if respondedTo >= seriesID {
 			_, isDup, err := mgr.CheckDuplicate(clientID, seriesID, logIndex+2)
 			if err == ErrResponseEvicted {
-				// Correct: the response was evicted because
-				// respondedTo advanced past seriesID.
+				// Correct: CheckDuplicate compares seriesID with
+				// respondedTo before it looks in the cache.
 				return
 			}
 			if err != nil {
 				t.Fatalf("CheckDuplicate(%d) after eviction: unexpected error: %v", seriesID, err)
 			}
-			// If no error and not duplicate, the eviction removed the
-			// cached response. This is acceptable behavior: respondedTo
-			// advanced past seriesID, so the response was legitimately
-			// cleaned up. CheckDuplicate may return (zero, false, nil)
-			// if respondedTo was later lowered (not possible in this
-			// test), or ErrResponseEvicted.
+			// CheckDuplicate does not get here: respondedTo is never
+			// lowered, so it returns ErrResponseEvicted. Of the answers
+			// without an error, only a duplicate is reported as a failure.
 			if isDup {
 				t.Fatalf("CheckDuplicate(%d): found duplicate after respondedTo=%d >= seriesID",
 					seriesID, respondedTo)
