@@ -37,11 +37,19 @@ type catchUpFixture struct {
 
 func newCatchUpFixture(t *testing.T) *catchUpFixture {
 	t.Helper()
+	return newCatchUpFixtureAt(t, 1, nil)
+}
+
+// newCatchUpFixtureAt is newCatchUpFixture with the index of the configuration
+// and the identities it holds.
+func newCatchUpFixtureAt(t *testing.T, configChangeID uint64, identities map[uint64]string) *catchUpFixture {
+	t.Helper()
 	quietLogs(t)
 	p := newTestPeer(t, testConfig(), proto.State{}, proto.Membership{
-		ConfigChangeID: 1,
+		ConfigChangeID: configChangeID,
 		Addresses:      map[uint64]string{1: "addr1"},
 		Observers:      map[uint64]string{2: "addr2"},
+		Identities:     identities,
 	})
 	electSingleNodeLeader(t, p)
 	runUpdateCycles(t, p)
@@ -50,8 +58,13 @@ func newCatchUpFixture(t *testing.T) *catchUpFixture {
 
 // start asks for the promotion of replica 2.
 func (f *catchUpFixture) start() {
+	f.startChange(proto.ConfigChange{Type: proto.AddNode, ReplicaID: 2, Address: "addr2"})
+}
+
+// startChange asks for the promotion that change makes.
+func (f *catchUpFixture) startChange(change proto.ConfigChange) {
 	f.p.StartCatchUp(CatchUp{
-		Change:        proto.ConfigChange{Type: proto.AddNode, ReplicaID: 2, Address: "addr2"},
+		Change:        change,
 		Key:           catchUpKey,
 		Abandoned:     func() bool { return false },
 		BeforePromote: func() bool { f.promoted++; return true },
@@ -362,6 +375,78 @@ func TestCatchUp_WaitsForAnEarlierChange(t *testing.T) {
 
 // TestCatchUp_EndsWithoutPromotion covers the ends that are neither a
 // promotion nor a limit: each leaves the log alone.
+// TestCatchUp_GuardHoldsUntilTheAppend: a promotion that names the
+// configuration it was made for is appended while that one is current, and
+// refused when another change committed during the catch-up. No binding of its
+// key is left in either case.
+func TestCatchUp_GuardHoldsUntilTheAppend(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		index uint64
+		bound bool
+	}{
+		{"index above 0", 1, false},
+		{"bound index 0", 0, true},
+	} {
+		begin := func(t *testing.T) *catchUpFixture {
+			f := newCatchUpFixtureAt(t, tc.index, nil)
+			f.startChange(proto.ConfigChange{
+				Type: proto.AddNode, ReplicaID: 2, Address: "addr2",
+				ConfigChangeID: tc.index, MustMatchConfigChangeID: tc.bound,
+			})
+			f.tick()
+			f.wantRunning("before the server answers")
+			return f
+		}
+		noneBound := func(f *catchUpFixture) {
+			f.p.boundConfigChanges.Range(func(key, _ any) bool {
+				f.t.Errorf("proposal key %v is still bound", key)
+				return true
+			})
+		}
+
+		t.Run(tc.name+"/current", func(t *testing.T) {
+			f := begin(t)
+			f.ack(f.p.r.log.lastIndex())
+			f.tick()
+			f.wantVoter()
+			noneBound(f)
+		})
+		t.Run(tc.name+"/superseded", func(t *testing.T) {
+			f := begin(t)
+			if err := f.p.ProposeConfigChange(proto.ConfigChange{
+				Type: proto.AddNonVoting, ReplicaID: 3, Address: "addr3",
+			}); err != nil {
+				t.Fatalf("the other change: %v", err)
+			}
+			runUpdateCycles(t, f.p)
+			f.ack(f.p.r.log.lastIndex())
+			f.tick()
+			f.wantEnded(ErrStaleConfigChange)
+			var stale *StaleConfigChangeError
+			if current := f.p.membership.configChangeID; !errors.As(f.err, &stale) ||
+				stale.Expected != current || stale.Got != tc.index {
+				t.Fatalf("ended with %#v, want Expected %d and Got %d", f.err, current, tc.index)
+			}
+			noneBound(f)
+		})
+	}
+}
+
+// TestCatchUp_OtherIdentityIsNotPromoted: progress is tracked by replica ID, so
+// the server that is the observer completes the rounds. That promotes no server
+// with another identity.
+func TestCatchUp_OtherIdentityIsNotPromoted(t *testing.T) {
+	f := newCatchUpFixtureAt(t, 1, map[uint64]string{1: "spki:1", 2: "spki:2"})
+	f.startChange(proto.ConfigChange{
+		Type: proto.AddNode, ReplicaID: 2, Address: "addr2", NodeIdentity: "spki:other",
+	})
+	f.tick()
+	f.ack(f.p.r.log.lastIndex())
+	f.tick()
+	f.wantEnded(ErrNodeAlreadyExists)
+}
+
 func TestCatchUp_EndsWithoutPromotion(t *testing.T) {
 	t.Run("removed meanwhile", func(t *testing.T) {
 		f := newCatchUpFixture(t)
