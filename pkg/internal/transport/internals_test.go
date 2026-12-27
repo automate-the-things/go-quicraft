@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"sync"
 	"testing"
@@ -808,6 +809,68 @@ func TestGetStreamConcurrentDoubleCheck(t *testing.T) {
 	}
 }
 
+// sentFrame is one frame as its receiver reads it off the wire.
+type sentFrame struct {
+	streamID quic.StreamID
+	flags    FrameFlags
+	payload  []byte
+}
+
+// captureFrames starts a bare QUIC listener that accepts one connection from
+// src, and returns its address and the frames read on that connection.
+func captureFrames(t *testing.T, src *QUICTransport) (string, <-chan sentFrame) {
+	t.Helper()
+	ln, err := quic.ListenAddr("127.0.0.1:0", src.listenerTLS(), &quic.Config{HandshakeIdleTimeout: 3 * time.Second})
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	frames := make(chan sentFrame, 16)
+	readFrames := func(conn *quic.Conn, str *quic.Stream) {
+		for {
+			length, flags, err := ReadFrameHeader(str)
+			if err != nil {
+				return
+			}
+			payload := make([]byte, length)
+			if _, err := io.ReadFull(str, payload); err != nil {
+				return
+			}
+			select {
+			case frames <- sentFrame{streamID: str.StreamID(), flags: flags, payload: payload}:
+			case <-conn.Context().Done():
+				return
+			}
+		}
+	}
+	go func() {
+		conn, err := ln.Accept(context.Background())
+		if err != nil {
+			return
+		}
+		for {
+			str, err := conn.AcceptStream(context.Background())
+			if err != nil {
+				return
+			}
+			go readFrames(conn, str)
+		}
+	}()
+	return ln.Addr().String(), frames
+}
+
+// nextSentFrame returns the next captured frame.
+func nextSentFrame(t *testing.T, frames <-chan sentFrame) sentFrame {
+	t.Helper()
+	select {
+	case f := <-frames:
+		return f
+	case <-time.After(10 * time.Second):
+		t.Fatal("no frame arrived")
+		return sentFrame{}
+	}
+}
+
 // TestSendBatchWithHeartbeatDetection verifies that sendBatch correctly
 // identifies heartbeat messages and routes them to stream index 0.
 func TestSendBatchWithHeartbeatDetection(t *testing.T) {
@@ -829,6 +892,35 @@ func TestSendBatchWithHeartbeatDetection(t *testing.T) {
 	}
 	if batches[0].Requests[0].Type != proto.Heartbeat {
 		t.Fatalf("expected Heartbeat, got %d", batches[0].Requests[0].Type)
+	}
+
+	// The stream a heartbeat travels on is the one pooled at index 0; a data
+	// message of the same shard takes another.
+	target, frames := captureFrames(t, t1)
+	for _, tc := range []struct {
+		name  string
+		msg   proto.Message
+		index uint64
+	}{
+		{"heartbeat", proto.Message{Type: proto.Heartbeat, ShardID: 1, From: 1, To: 2, Term: 3}, 0},
+		{"data", proto.Message{Type: proto.Replicate, ShardID: 1, From: 1, To: 2, Term: 3}, t1.streamIndexFor(1, false)},
+	} {
+		t1.sendBatch(target, []proto.Message{tc.msg})
+		sent := nextSentFrame(t, frames)
+		shard := &t1.streamShards[tc.index&(streamShardCount-1)]
+		shard.mu.RLock()
+		pooled := shard.streams[streamKey{target: target, idx: tc.index}]
+		shard.mu.RUnlock()
+		if pooled == nil {
+			t.Fatalf("%s: no stream pooled at index %d", tc.name, tc.index)
+		}
+		if sent.streamID != pooled.StreamID() {
+			t.Fatalf("%s: batch went out on stream %d, want stream %d of index %d",
+				tc.name, sent.streamID, pooled.StreamID(), tc.index)
+		}
+	}
+	if t1.streamIndexFor(1, false) == 0 {
+		t.Fatal("data messages share stream index 0 with heartbeats")
 	}
 }
 
@@ -1789,21 +1881,56 @@ func TestStopPooledStreamsClosedOnShutdown(t *testing.T) {
 	target := t2.Addr().String()
 
 	// Create multiple streams.
+	pooled := make(map[string]*quic.Stream)
 	for shardID := uint64(1); shardID <= 5; shardID++ {
-		_, err := t1.getStream(target, shardID, false, "")
+		s, err := t1.getStream(target, shardID, false, "")
 		if err != nil {
 			t.Fatalf("getStream(%d) failed: %v", shardID, err)
 		}
+		pooled[fmt.Sprintf("shard %d", shardID)] = s
 	}
 
 	// Also create a heartbeat stream.
-	_, err := t1.getStream(target, 1, true, "")
+	hb, err := t1.getStream(target, 1, true, "")
 	if err != nil {
 		t.Fatalf("getStream(heartbeat) failed: %v", err)
 	}
+	pooled["heartbeat"] = hb
+
+	// Stop closes t1's own connections too, which ends the streams on them
+	// whatever it does with the pool. Pool one more on a connection of t2,
+	// which stays up, so that only the close of the stream can end it.
+	otherTarget, _ := captureFrames(t, t2)
+	otherConn, err := t2.dialForTest(otherTarget)
+	if err != nil {
+		t.Fatalf("dial failed: %v", err)
+	}
+	other, err := otherConn.OpenStream()
+	if err != nil {
+		t.Fatalf("OpenStream failed: %v", err)
+	}
+	pooled["on a live connection"] = other
+	shard := &t1.streamShards[0]
+	shard.mu.Lock()
+	shard.put(streamKey{target: otherTarget, idx: 0}, other, otherConn)
+	shard.mu.Unlock()
 
 	// Stop should close all streams without panic.
 	t1.Stop()
+
+	if err := otherConn.Context().Err(); err != nil {
+		t.Fatalf("t2's connection ended with t1: %v", err)
+	}
+	for name, s := range pooled {
+		if _, err := s.Write([]byte{0}); err == nil {
+			t.Errorf("stream %s still accepts a write after Stop", name)
+		}
+	}
+	for _, target := range []string{target, otherTarget} {
+		if n := t1.pooledStreamsForTest(target); n != 0 {
+			t.Errorf("%d streams to %s still pooled after Stop, want 0", n, target)
+		}
+	}
 }
 
 // TestHandleMessageFrame_CompressedPayload verifies that a Snappy-compressed
@@ -2088,6 +2215,13 @@ func TestSendBatch_DisableCompression(t *testing.T) {
 		if !bytes.Equal(msg.Entries[0].Cmd, largeCmd) {
 			t.Fatal("Cmd payload mismatch with compression enabled")
 		}
+
+		target, frames := captureFrames(t, t1)
+		t1.sendBatch(target, batches[0].Requests)
+		sent := nextSentFrame(t, frames)
+		if sent.flags != FlagCompressed || len(sent.payload) >= len(largeCmd) {
+			t.Fatalf("frame sent with flags %#x and %d bytes, want it compressed", sent.flags, len(sent.payload))
+		}
 	})
 
 	t.Run("compression_disabled", func(t *testing.T) {
@@ -2151,6 +2285,13 @@ func TestSendBatch_DisableCompression(t *testing.T) {
 		}
 		if !bytes.Equal(msg.Entries[0].Cmd, largeCmd) {
 			t.Fatal("Cmd payload mismatch with compression disabled")
+		}
+
+		target, frames := captureFrames(t, t1)
+		t1.sendBatch(target, batches[0].Requests)
+		sent := nextSentFrame(t, frames)
+		if sent.flags != FlagNone || !bytes.Contains(sent.payload, largeCmd) {
+			t.Fatalf("frame sent with flags %#x and %d bytes, want the entry uncompressed", sent.flags, len(sent.payload))
 		}
 	})
 }
