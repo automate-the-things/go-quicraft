@@ -31,7 +31,7 @@ import (
 // rsm.StateMachine.lastApplied is the lower bound of the session expiry
 // checkpoint walk. A restart that leaves it at 0 while raft resumes at N makes
 // the restarted replica re-walk every checkpoint in (0, N] that its peers
-// already walked — and session expiry is CAPPED at 64 deletions per checkpoint,
+// already walked — and session expiry CAPS the deletions per checkpoint,
 // so the re-walk is not idempotent: it deletes sessions the rest of the shard
 // still holds. The replica then answers ResultSessionExpired for entries its
 // peers route into the user state machine, with every raft invariant intact and
