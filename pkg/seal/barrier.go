@@ -2420,11 +2420,15 @@ func (b *Barrier) reportVerifiedEpochLocked(epoch uint64) error {
 		return nil
 	}
 	if err := hook(epoch); err != nil {
+		// The one place that formats err: its text method may write to it, so the
+		// logging goroutine gets the text.
+		wrapped := fmt.Errorf("quicraft/seal: rotated to epoch %d, but the verified epoch hook failed: %w", epoch, err)
+		text := wrapped.Error()
 		supervise.LogContained(func() {
 			slog.Error("key rotated but the verified epoch hook failed; the embedder's epoch record is behind",
-				"epoch", epoch, "error", err)
+				"epoch", epoch, "error", text)
 		})
-		return fmt.Errorf("quicraft/seal: rotated to epoch %d, but the verified epoch hook failed: %w", epoch, err)
+		return wrapped
 	}
 	return nil
 }
@@ -2441,9 +2445,10 @@ func (b *Barrier) reportEpochDuringPanicLocked(epoch uint64) {
 			return
 		}
 		if value := recover(); value != nil {
+			text := diagnosticText(value)
 			supervise.LogContained(func() {
 				slog.Error("key rotated but the verified epoch hook panicked; the embedder's epoch record is behind",
-					"epoch", epoch, "panic", value)
+					"epoch", epoch, "panic", text)
 			})
 		}
 	}()
