@@ -994,7 +994,7 @@ does not hold, or for an identity the artifact's tombstones hold, is refused.
 | `*ImportDataDirMismatchError` | `WithImportDataDir` disagrees with the recorded `DataDir` |
 | `*ImportSnapshotOutOfDateError` | The artifact's index does not advance the recorded snapshot. Repeating an import that recorded its snapshot and then failed is not refused: with the same artifact and options it finishes the earlier one |
 | `*ImportSnapshotDirExistsError` | The destination directory exists. Clearing it is an operator decision; an import never removes a directory it did not create. An import whose snapshot record failed with `waldb.ErrDBPoisoned` keeps its directory, because its record may be on disk: restart the process and repeat the import with the same artifact. It completes if the record survived; refused with this error after the restart, the record did not survive and the directory can be removed. An import that failed earlier, while storing the snapshot's term, removes its directory, as does one that the built-in `waldb` store, having already failed, refused before writing the record; repeat either after the restart. With any other log store (`WithLogDB`), one that wraps `waldb` included, an import whose snapshot record failed with `waldb.ErrDBPoisoned` always keeps its directory |
-| `*ImportMembershipInvalidError` | `WithImportMembership` or `WithImportMemberIdentities` broke a rule, or a member lacks a required identity |
+| `*ImportMembershipInvalidError` | `WithImportMembership` or `WithImportMemberIdentities` broke a rule, a member lacks a required identity, or the membership gives the importing replica an identity other than this host's `NodeIdentity` |
 | `*ImportMembershipUnsafeError` | `WithImportMembership` names a replica other than the importing one, or this replica's log goes past the snapshot. Nothing is written |
 | `*ImportWireVersionError` | The artifact's membership commits a wire version outside this host's `WireWindow`. Matches `proto.ErrUnsupportedVersion`. Nothing is written |
 | `*SnapshotTooLargeError` | The artifact exceeds `config.DefaultMaxSnapshotSize` (4 GiB). The shard is stopped, so its own `MaxSnapshotSize` is not available |
@@ -1564,14 +1564,17 @@ its `Config.DataDir` (or `NodeHostDir`) selects with
 `*SnapshotOutsideDataDirError`, which matches `ErrInvalidOperation`, and a
 replica started under another `DataDir` than its bootstrap record states. Both
 errors name `RelocateReplica`, and both refusals come before anything is read
-from either directory. The same directory reached through a symbolic link or a
-bind mount is not a move and starts. A recorded snapshot path in no layout this
+from either directory. A `NodeHostDir` or `DataDir` that reaches the recorded
+snapshot directory through a symbolic link or a bind mount is not a move and
+starts, as long as `Config.DataDir` equals the `DataDir` in the bootstrap record;
+one written differently is refused even when both name the same directory. A recorded snapshot path in no layout this
 release writes starts only when it lies inside the shard's snapshot tree under
 that `DataDir` (or `NodeHostDir`); elsewhere it is refused the same way.
 
 **Errors:** `ErrClosed`; `ErrInvalidOperation` for a host without a LogDB;
-`*ShardNotStoppedError` while the replica is loaded or still stopping;
-`ErrShardNotReady` while a `StartShard` for the shard is in progress;
+`*ShardNotStoppedError` while the replica runs, or its state machine is still
+closing after a stop; `ErrShardNotReady` while a `StartShard` for the shard is in
+progress, or a `StopShard` has not yet unloaded the replica;
 `ErrImportInProgress` while an `ImportSnapshot`, a `RemoveData` or another
 `RelocateReplica` for the shard runs; `*ReplicaRetiredError`
 for a replica `RemoveData` retired; LogDB errors; and `*RelocateReplicaError`,
@@ -1582,8 +1585,9 @@ snapshot of a replica the host's log has no record of, a
 snapshot path in no known layout moved to another `DataDir`, or one outside the
 shard's snapshot tree under `dataDir` (it then also wraps the
 `*SnapshotOutsideDataDirError` `StartShard` would return). It matches
-`ErrRelocateStale` when the recorded snapshot is not under `dataDir`, or its
-`snapshot.meta` names an encryption epoch below the one the log records or
+`ErrRelocateStale` when the recorded snapshot is not under `dataDir`, its
+content differs from the original, or its `snapshot.meta` names another replica,
+index or term than the log records, no encryption epoch, or one below the one the log records or
 above one its frames are sealed under (copy the directory again and retry; a
 snapshot the engine rebuilt under a newer epoch than its record relocates); otherwise it wraps the error of the integrity check,
 the flush, or a `Stat` (for example `fs.ErrNotExist` for a missing `dataDir`).
