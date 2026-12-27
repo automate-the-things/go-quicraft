@@ -207,7 +207,8 @@ func newForge(t *testing.T) *forge {
 }
 
 // testGitEnv is the environment of every git command the tests themselves run
-// on a test repository (TestGitBase's gitBase runs git in the process's own): no global or system configuration, and gitFixtureSettings.
+// on a test repository (TestGitBase's gitBase runs git in the process's own):
+// no global or system configuration, and gitFixtureSettings.
 func testGitEnv() []string {
 	var env []string
 	for _, kv := range os.Environ() {
