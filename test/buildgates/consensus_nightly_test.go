@@ -1302,6 +1302,7 @@ func fuzzStepScript(t *testing.T) string {
 // its time is up keeps no other target from running, and the step fails; a
 // target that ran its full time passes, even when it ends on the deadline.
 func TestConsensusNightly_FuzzStepFailsOnIncompleteFuzzing(t *testing.T) {
+	t.Parallel()
 	bash, err := exec.LookPath("bash")
 	if err != nil {
 		t.Skip("no bash")
@@ -1323,14 +1324,13 @@ func TestConsensusNightly_FuzzStepFailsOnIncompleteFuzzing(t *testing.T) {
 		{"crash", false},
 	} {
 		t.Run("FuzzStop="+c.stop, func(t *testing.T) {
+			t.Parallel()
 			dir := t.TempDir()
 			bin := filepath.Join(dir, "bin")
 			if err := os.Mkdir(bin, 0o755); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(filepath.Join(bin, "make"), []byte(fuzzStepStubMake), 0o755); err != nil { // #nosec G306 -- a test stub that must run
-				t.Fatal(err)
-			}
+			writeFile(t, filepath.Join(bin, "make"), fuzzStepStubMake, 0o755)
 			// The step lists new failing inputs with git, in the checkout.
 			if out, err := exec.CommandContext(t.Context(), "git", "init", "-q", dir).CombinedOutput(); err != nil {
 				t.Fatalf("git init: %v\n%s", err, out)
