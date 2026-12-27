@@ -1,6 +1,6 @@
 # go-quicraft roadmap
 
-> **Status: REFERENCE** · Scope: the order in which the SPEC features are built · Last verified: 2026-12-26
+> **Status: REFERENCE** · Scope: the order in which the SPEC features are built · Last verified: 2026-12-27
 
 Every line names the [SPEC](docs/SPEC.md) feature it belongs to. The features
 across Complete, Now, Next, Later and Future are exactly the SPEC feature table.
@@ -18,7 +18,7 @@ model or client of its own ([SPEC](docs/SPEC.md#boundaries)).
 ## Milestones
 
 - [`v1.0.0 release candidate`](../../milestone/4): open, the current milestone.
-  Two of its seven rows are shipped. What must be true for the candidate, and
+  Three of its seven rows are shipped. What must be true for the candidate, and
   the evidence: [release/engineering.md](docs/release/engineering.md).
 - `v1.0.0 bar`: waits on a public release of go-enclave and on
   go-trusted-platform ([SPEC](docs/SPEC.md#release-criteria)).
@@ -46,6 +46,7 @@ model or client of its own ([SPEC](docs/SPEC.md#boundaries)).
 - **client-sessions** — at-most-once proposal delivery — [0.1.0-alpha](CHANGELOG.md) — done
 - **write-batching** — `pkg/batch` and `pkg/writemode` — [CHANGELOG](CHANGELOG.md) — done
 - **execute-on-leader** — `Host.ExecuteOnLeader` — [0.21.0-rc.1](../../releases/tag/v0.21.0-rc.1) — done
+- **relocate-replica** — a stopped replica continues under another data directory with the same replica ID, identity and membership — [#1706](../../issues/1706) — done
 - **seal-barrier** — at-rest encryption, epoch rotation, sealed shards refuse with `ErrBarrierSealed` — [0.1.0-alpha](CHANGELOG.md), [0.21.0-rc.2](../../releases/tag/v0.21.0-rc.2) — done
 - **shard-pause** — `Host.PauseShard` and `Host.ResumeShard`, so an embedder can seal a loaded shard at runtime — [0.22.0-alpha](../../releases/tag/v0.22.0-alpha) — done
 - **shamir-primitive** — the GF(2^8) split/combine primitive; share values in protected memory — [0.4.0-alpha](../../releases/tag/v0.4.0-alpha), [0.7.0-alpha](../../releases/tag/v0.7.0-alpha) — done
@@ -68,7 +69,6 @@ The open rows of the `v1.0.0 release candidate` milestone, in order:
 - **log-memory-bounds** — a byte limit, on by default, on Raft log and send-queue memory; reaching it refuses proposals with `ErrSystemBusy` — [#1464](../../issues/1464) — open
 - **rolling-upgrade-proof** — the two-build upgrade test gates transport, wire-type and version-switch changes and each release candidate — [#1465](../../issues/1465) — open
 - **consensus-fault-evidence** — linearizability checked against live replicas under network faults, membership changes, snapshot recovery and transfer — [#1466](../../issues/1466) — open
-- **relocate-replica** — a stopped replica continues under another data directory with the same replica ID, identity and membership; it adds a log record type, so it lands before the formats freeze — [#1706](../../issues/1706) — open
 
 Also open, outside that milestone:
 
@@ -78,7 +78,7 @@ Also open, outside that milestone:
 
 Open work on shipped rows:
 
-- `raft-consensus`, `membership-changes`, `campaign-config-current` — membership changes follow thesis section 4.1 with its author's correction: a leader's own entry first, votes by term and log, a configuration in effect on append — [#2041](../../issues/2041) — open; two of its slices wait for slices of `lost-log-replica`
+- `raft-consensus`, `membership-changes`, `campaign-config-current` — membership changes follow thesis section 4.1 with its author's correction: votes by term and log, a configuration in effect on append — [#2041](../../issues/2041) — open; two of its slices wait for slices of `lost-log-replica`
 - `log-storage` — each new segment names the segment before it and where that one ended — [#1463](../../issues/1463) — open; slice `segment-link` of `lost-log-replica`'s plan
 - `seal-barrier` — the program is told the new epoch after every finished key rotation — [#1659](../../issues/1659) — open
 
@@ -99,6 +99,6 @@ No SPEC feature is future.
 
 ## Dependencies
 
-- Up: go-enclave. [`go.mod`](go.mod) requires v0.13.19-alpha; v1.1.0 needs a public release of it.
+- Up: go-enclave. [`go.mod`](go.mod) requires v0.13.24-alpha; v1.1.0 needs a public release of it.
 - Down: go-qrdb. Its `go.mod` is the source of truth for the go-quicraft version it uses.
 - Standards watch: draft-irtf-cfrg-xchacha, pinned at -03 (`AlgXChaCha20Poly1305`) — [pkg/seal](pkg/seal); copy in [docs/references/](docs/references/README.md)
