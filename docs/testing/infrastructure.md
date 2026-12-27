@@ -78,8 +78,9 @@ for 30 minutes, `make ci-netfault`, `make ci-fault-linearizability`, each raft,
 session and engine fuzz target alone for `FUZZ_TIME=360s`, and 50 cycles of
 `make test-clusterproof` on a fresh seed. A failure opens or updates one issue,
 with the commands that replay the failing seeds.
-`nightly.yml` holds the dependency and vulnerability scans and `make lint-sweeps`; it runs no test
-suite.
+`nightly.yml` holds the dependency and vulnerability scans, and a job that runs
+`make lint-sweeps` once the Makefile has that target; today it has none, so the
+job only looks for it. The workflow runs no test suite.
 
 ### Integration tests
 
