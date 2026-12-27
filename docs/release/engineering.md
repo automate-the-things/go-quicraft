@@ -260,6 +260,32 @@ module paths are encoded in the asset names. On a clean
 checkout, `make integration-test-sbom` exercises SBOM generation for the
 actual modules and signature verification with a temporary test key.
 
+### Find the source of a program in an image
+
+`toolchain.cdx.json` and `integration.cdx.json` hold the source address of
+every GPL and LGPL program and library in the two images, at the exact version
+the image holds, as an external reference of the type `source-distribution`:
+
+- an Alpine package: its directory in Alpine's `aports` repository at the
+  commit it was built from. The `APKBUILD` file there names the upstream
+  archive with its checksum, and the patches lie beside it;
+- a program built with Go: the archive of its main module on the public module
+  proxy. Every such program has the address, whatever its licence. The
+  programs of the Go distribution itself have none: they are not under the GPL
+  or the LGPL.
+
+To print name, version and address:
+
+```sh
+jq -r '.components[] | . as $c | .externalReferences[]?
+  | select(.type == "source-distribution") | [$c.name, $c.version, .url] | @tsv' \
+  toolchain.cdx.json integration.cdx.json
+```
+
+`scripts/release-sbom.py image` adds the addresses in the step "Scan and
+inventory release images" of both release workflows. A GPL or LGPL component
+that it can give no address stops the release before the push.
+
 ## C. On the candidate's own commit
 
 | # | What must be true | Proof | Exists |

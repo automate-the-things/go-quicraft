@@ -204,6 +204,8 @@ jobs:
             echo "\`\`\`"
             echo ""
             echo "See [docs/compatibility/architecture.md](https://github.com/${GITHUB_REPOSITORY}/blob/v$VERSION/docs/compatibility/architecture.md) for the API-stability guarantee and the upgrade path."
+            echo ""
+            echo "The addresses of the sources of the GPL and LGPL programs in the container images are in \`toolchain.cdx.json\` and \`integration.cdx.json\`, attached to this release. [Find the source of a program](https://github.com/${GITHUB_REPOSITORY}/blob/v$VERSION/docs/release/engineering.md#find-the-source-of-a-program-in-an-image) shows how to list them."
           } >> release-notes.md
 
       - name: Build release artifacts and checksums
