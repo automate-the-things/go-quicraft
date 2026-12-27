@@ -18,7 +18,7 @@ model or client of its own ([SPEC](docs/SPEC.md#boundaries)).
 ## Milestones
 
 - [`v1.0.0 release candidate`](../../milestone/4): open, the current milestone.
-  Three of its seven rows are shipped. What must be true for the candidate, and
+  Two of its seven rows are shipped. What must be true for the candidate, and
   the evidence: [release/engineering.md](docs/release/engineering.md).
 - `v1.0.0 bar`: waits on a public release of go-enclave and on
   go-trusted-platform ([SPEC](docs/SPEC.md#release-criteria)).
@@ -46,7 +46,6 @@ model or client of its own ([SPEC](docs/SPEC.md#boundaries)).
 - **client-sessions** — at-most-once proposal delivery — [0.1.0-alpha](CHANGELOG.md) — done
 - **write-batching** — `pkg/batch` and `pkg/writemode` — [CHANGELOG](CHANGELOG.md) — done
 - **execute-on-leader** — `Host.ExecuteOnLeader` — [0.21.0-rc.1](../../releases/tag/v0.21.0-rc.1) — done
-- **relocate-replica** — a stopped replica continues under another data directory with the same replica ID, identity and membership — [#1706](../../issues/1706) — done
 - **seal-barrier** — at-rest encryption, epoch rotation, sealed shards refuse with `ErrBarrierSealed` — [0.1.0-alpha](CHANGELOG.md), [0.21.0-rc.2](../../releases/tag/v0.21.0-rc.2) — done
 - **shard-pause** — `Host.PauseShard` and `Host.ResumeShard`, so an embedder can seal a loaded shard at runtime — [0.22.0-alpha](../../releases/tag/v0.22.0-alpha) — done
 - **shamir-primitive** — the GF(2^8) split/combine primitive; share values in protected memory — [0.4.0-alpha](../../releases/tag/v0.4.0-alpha), [0.7.0-alpha](../../releases/tag/v0.7.0-alpha) — done
@@ -69,6 +68,7 @@ The open rows of the `v1.0.0 release candidate` milestone, in order:
 - **log-memory-bounds** — a byte limit, on by default, on Raft log and send-queue memory; reaching it refuses proposals with `ErrSystemBusy` — [#1464](../../issues/1464) — open
 - **rolling-upgrade-proof** — the two-build upgrade test gates transport, wire-type and version-switch changes and each release candidate — [#1465](../../issues/1465) — open
 - **consensus-fault-evidence** — linearizability checked against live replicas under network faults, membership changes, snapshot recovery and transfer — [#1466](../../issues/1466) — open
+- **relocate-replica** — a stopped replica continues under another data directory with the same replica ID, identity and membership; it adds a log record type, so it lands before the formats freeze — [#1706](../../issues/1706) — open
 
 Also open, outside that milestone:
 
