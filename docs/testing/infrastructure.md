@@ -468,6 +468,27 @@ unless the newest `-rc.N` tag of that version has a passing record of at least
 `changelog.d/` and `docs/` changed since the tag. Pre-release versions need no
 record.
 
+The run catches an undone fix. On main at `1d9f7b6c5`, in a commit that was
+never merged, `NewPeer` got the gate from before the `campaign-config-current`
+fix (#1473): `r.resolveStaleConfig` folded to the commit index recovered at
+startup and no further, as `prefix` does. All four suites ran, and only the
+simulated cluster failed: `TestClusterSim_Replay`, and 11 of the 16 seeds of
+`TestClusterSim_KnownSeeds`. Shortened output, with the failures as in
+`job-1.json`:
+
+```text
+$ make candidate-evidence EVIDENCE_SECONDS=1 EVIDENCE_SEED=1376
+seed=1376 mode=gated step=2956: invariant violated: election safety: replicas 1 and 3 both led term 8
+"result": "fail"
+"suite": "simulated cluster, fixed seeds (exit 1)"
+"replay": "go test ./pkg/internal/raft/ -run '^TestClusterSim_'"
+"suite": "simulated cluster (exit 1)"
+"replay": "go test ./pkg/internal/raft/ -run '^TestClusterSim_Replay$' -sim.seed=1376"
+```
+
+The last replay command fails at the same step with the fix undone and passes
+on main.
+
 ## Shared test packages
 
 | Directory | What it is |
