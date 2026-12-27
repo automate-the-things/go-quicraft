@@ -186,9 +186,9 @@ func Temporary(err error) bool
 func MaybeApplied(err error) bool
 ```
 
-`Wait` returns a `*MaybeAppliedError` when its context ends after the proposal
-may have been handed to Raft, and a definite `ErrTimeout` or `ErrCanceled` when
-it was not. A caller's own `select` on `ResultC()` and the context does not tell
+`Wait` returns a `*MaybeAppliedError` when its context ends while the proposal
+is with Raft or may still reach it (queued on a running shard), and a definite
+`ErrTimeout` or `ErrCanceled` when it can no longer reach Raft. A caller's own `select` on `ResultC()` and the context does not tell
 the two cases apart.
 
 `NotLeader` extracts the leader to redirect to. The leader ID is 0 when none is
