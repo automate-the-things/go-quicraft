@@ -103,7 +103,8 @@ const defaultMaxExpirePerCheckpoint = 64
 // larger than the failure that caused it.
 //
 // Scaling to MaxTotalSessions/8, rounded down, bounds the drain at 8 windows,
-// or 9 when the capacity is not a multiple of 8, while keeping the amortised scan small. The value is
+// or 9 when the capacity is not a multiple of 8, while keeping the amortised
+// scan small. The value is
 // derived from the REPLICATED policy, so every replica computes the same cap
 // from the same committed state and expiry stays deterministic; ExpireSessions
 // already sorts candidates before truncating to the cap, so which sessions are
@@ -144,7 +145,8 @@ type StateMachine struct {
 	sessionPolicy proto.SessionPolicy
 
 	// localPolicy is this node's own configuration. A replicated policy is
-	// checked against it, and it is applied only while the shard has none: a shard bootstrapped before the policy became
+	// checked against it, and it is applied only while the shard has none: a
+	// shard bootstrapped before the policy became
 	// replicated state, or a join=true replica that has not yet received the
 	// shard's configuration. It is never preferred over a replicated value —
 	// that preference is exactly the divergence the replication closes.
@@ -195,7 +197,8 @@ type StateMachine struct {
 	indexMapBuf []int
 
 	// readGuard excludes Close from everything that calls into the underlying
-	// state machine except Open and a streaming snapshot (streamGuard), and — for the basic tier only — excludes reads
+	// state machine except Open and a streaming snapshot (streamGuard),
+	// and — for the basic tier only — excludes reads
 	// (Lookup/NALookup/NALookupBuf/GetHash) from Apply. Readers hold RLock for
 	// the duration of the call into the underlying state machine — and no
 	// longer, so no caller-held resource can pin it — which is what keeps the
@@ -1300,7 +1303,8 @@ func (s *StateMachine) SaveSnapshot(ctx context.Context, w io.Writer, stopper <-
 // exactly once, after the consistent point-in-time is captured (session state
 // marshaled and, for concurrent/on-disk SMs, PrepareSnapshot completed) and
 // before the user SM snapshot streams. For a regular SM the whole save is the
-// capture, so afterCapture runs once the save has succeeded. This lets the engine hold the apply gate
+// capture, so afterCapture runs once the save has succeeded. This lets the
+// engine hold the apply gate
 // only across the capture — which reads the session manager (never safe for
 // concurrent use) and, for a regular SM, its in-memory state — and release it
 // so applies resume while an on-disk/concurrent snapshot streams its immutable

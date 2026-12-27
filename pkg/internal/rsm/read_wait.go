@@ -115,7 +115,8 @@ func (q *readWaitQueue) signal() {
 // read, so repeated cancelled reads against a stalled Update cost no
 // goroutines. lockApply yields to the registered readers, so a continuous
 // Update stream cannot starve the read either, and while it yields a new read
-// takes the free guard without registering, so reads cannot starve Update. A queued read
+// takes the free guard without registering, so reads cannot starve Update.
+// A queued read
 // rechecks ctx after each acquisition and releases the guard when it was
 // cancelled, so a cancelled read never reaches the lookup.
 //
