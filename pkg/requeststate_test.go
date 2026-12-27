@@ -44,8 +44,8 @@ func TestReleaseTimer_StopsBeforeReturningToPool(t *testing.T) {
 }
 
 func TestReleaseTimer_DrainsFiredTimer(t *testing.T) {
-	// Acquire, wait for it to fire, then release. releaseTimer must drain
-	// the channel so the next caller gets a clean timer.
+	// Acquire, take the tick when it fires, then release. releaseTimer must
+	// not block on the empty channel, and the next caller gets a clean timer.
 	timer := acquireTimer(10 * time.Millisecond)
 	// Wait for the timer to actually fire before releasing it.
 	select {
@@ -53,7 +53,7 @@ func TestReleaseTimer_DrainsFiredTimer(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("timer did not fire within expected window")
 	}
-	releaseTimer(timer) // Stop() returns false; drains channel.
+	releaseTimer(timer) // Stop() returns false; the channel is already empty.
 
 	timer2 := acquireTimer(10 * time.Second)
 	defer releaseTimer(timer2)
@@ -90,8 +90,8 @@ func TestResult_PooledTimerReuse(t *testing.T) {
 // Benchmarks
 // ---------------------------------------------------------------------------
 
-// BenchmarkResultPooledTimer measures the allocations eliminated by the
-// timerPool in the Result() timeout path.
+// BenchmarkResultPooledTimer measures Result() on a completed request that
+// has a deadline; it never reaches the timeout path.
 func BenchmarkResultPooledTimer(b *testing.B) {
 	pool := NewRequestStatePool()
 	b.ReportAllocs()
@@ -368,7 +368,7 @@ func TestApplyResultC_AfterRelease(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// Release (idempotent)
+// Release
 // ---------------------------------------------------------------------------
 
 func TestRelease_ConcurrentSafety(t *testing.T) {
@@ -626,16 +626,16 @@ func pinnedStatePool() (*sync.Pool, *RequestState) {
 }
 
 // TestRefcount_NoCrossDeliveryAfterRecycle reproduces the use-after-Release
-// hazard: request A times out and is released, its RequestState is recycled
-// and reused for request B, then A's late completion fires. B's result
-// channel must be untouched.
+// hazard: request A is released with its result unread, its late releaseRef
+// recycles the RequestState, and request B reuses it. A's result must not
+// reach B's channels.
 func TestRefcount_NoCrossDeliveryAfterRecycle(t *testing.T) {
 	pool, storage := pinnedStatePool()
 
 	// Request A registers and, before the caller gives up, a result and an
 	// early commit notification land in its channels. Nobody consumes them:
-	// this is the timed-out Sync* caller that walked away. The recycled
-	// storage therefore carries A's stale payload into B's hands.
+	// this is the timed-out Sync* caller that walked away. Recycling must
+	// drain them before B gets the storage.
 	rsA := newRequestState(pool, 100, time.Time{}, true)
 	rsA.acquireRef()
 	rsA.commitNotify(RequestResult{Value: 1})
@@ -816,8 +816,8 @@ func TestTryAcquireRef_PinsAgainstRecycle(t *testing.T) {
 
 // TestTryAcquireRef_ConcurrentWithRelease races tryAcquireRef against the
 // claiming path's releaseRef and the caller's Release. Invariants checked:
-// every successful tryAcquireRef is balanced by releaseRef, the counter
-// never goes negative, and exactly one recycle happens. Run under -race.
+// every successful tryAcquireRef is balanced by releaseRef, the outstanding
+// count ends at zero, and the object is recycled. Run under -race.
 func TestTryAcquireRef_ConcurrentWithRelease(t *testing.T) {
 	for i := 0; i < 2000; i++ {
 		pool := &sync.Pool{New: func() interface{} {
