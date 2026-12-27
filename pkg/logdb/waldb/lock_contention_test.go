@@ -66,6 +66,12 @@ func TestReadsDoNotBlockOnFsync(t *testing.T) {
 		t.Fatalf("Open failed: %v", err)
 	}
 	defer func() { _ = db.Close() }()
+	// Deferred after Close, so it runs first: a failed check releases the
+	// writer parked in fsync while it holds shard.mu, and Close does not
+	// deadlock on it.
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(slow.release) }) }
+	defer release()
 
 	// Seed a node so there is something to read back.
 	seed := logdb.Entry{Index: 1, Term: 1, Cmd: []byte("seed")}
@@ -136,7 +142,6 @@ func TestReadsDoNotBlockOnFsync(t *testing.T) {
 	select {
 	case <-readDone:
 	case <-time.After(10 * time.Second):
-		close(slow.release)
 		t.Fatal("reads blocked on the writer's fsync — the shard lock is still " +
 			"shared between the segment write path and the in-memory read path")
 	}
@@ -147,9 +152,6 @@ func TestReadsDoNotBlockOnFsync(t *testing.T) {
 	// check into a no-op.
 	state, _, err := db.ReadState(1, 1)
 	if err != nil {
-		// Release the stalled writer first: failing while it still holds
-		// shard.mu inside fsync would deadlock the deferred Close.
-		close(slow.release)
 		t.Fatalf("ReadState during an unfinished fsync: %v — reads must not "+
 			"fail while a batch holds the shard's write path", err)
 	}
@@ -168,7 +170,7 @@ func TestReadsDoNotBlockOnFsync(t *testing.T) {
 			"pre-write count %d", totalDuring, preBytes)
 	}
 
-	close(slow.release)
+	release()
 	if err := <-writeDone; err != nil {
 		t.Fatalf("blocked SaveState failed: %v", err)
 	}

@@ -1,0 +1,4 @@
+# Findings gitleaks reports that are not secrets, one fingerprint per line
+# (commit:file:rule:line), each with the reason. A fingerprint names one
+# commit SHA, and the forge may carry a commit under another SHA than the
+# clone that wrote it: prefer a content-keyed allowlist in .gitleaks.toml.

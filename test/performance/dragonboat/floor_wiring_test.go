@@ -15,86 +15,52 @@
 package dragonboat_perf
 
 import (
-	"go/ast"
-	"go/parser"
-	"go/token"
-	"strings"
 	"testing"
+
+	"github.com/jeremyhahn/go-quicraft/test/performance/benchutil"
 )
 
 // TestEveryTolerantLoopIsFloored gates every tolerant loop on the floor.
 //
 // A benchmark loop that tolerates errors -- `errored++` or `errCount.Add(1)`
-// followed by `continue` -- MUST hand its counts to requireFloor, or a run in
+// followed by `continue` -- MUST hand its counts to benchutil.RequireFloor, or a run in
 // which every operation failed reports zero samples and passes clean. The
-// unit tests over proposeFloorVerdict prove the floor's arithmetic; nothing
+// benchutil tests over the verdict prove the floor's arithmetic; nothing
 // proved that each loop actually calls it, and the easy miss is a loop that is
 // counted, logged, and never checked.
 //
 // The gate parses this file rather than running it, so it costs nothing and
 // needs no cluster. For every function that increments an error counter, it
-// requires both a requireFloor call and a tolerable classification in the
+// requires both a RequireFloor call and a tolerable classification in the
 // same function body -- the floor bounds HOW MANY errors, tolerable bounds
 // WHICH, and a loop with only one of them is wrong in the other direction.
+// It also requires a RecordError call beside each counter, so the result's
+// error count includes every tolerated failure.
 func TestEveryTolerantLoopIsFloored(t *testing.T) {
-	fset := token.NewFileSet()
-	file, err := parser.ParseFile(fset, "dragonboat_bench.go", nil, parser.SkipObjectResolution)
+	loops, err := benchutil.TolerantLoops("dragonboat_bench.go")
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
-
-	var checked int
-	for _, decl := range file.Decls {
-		fn, ok := decl.(*ast.FuncDecl)
-		if !ok || fn.Body == nil {
-			continue
+	for _, loop := range loops {
+		if !loop.Recorded {
+			t.Errorf("%s counts a failed operation without calling RecordError beside it: "+
+				"the result's error count would miss that failure", loop.Func)
 		}
-		var counts, floors, stops bool
-		ast.Inspect(fn.Body, func(n ast.Node) bool {
-			switch x := n.(type) {
-			case *ast.IncDecStmt:
-				if id, ok := x.X.(*ast.Ident); ok && id.Name == "errored" && x.Tok == token.INC {
-					counts = true
-				}
-			case *ast.CallExpr:
-				if sel, ok := x.Fun.(*ast.SelectorExpr); ok {
-					if id, ok := sel.X.(*ast.Ident); ok && id.Name == "errCount" && sel.Sel.Name == "Add" {
-						counts = true
-					}
-				}
-				if id, ok := x.Fun.(*ast.Ident); ok {
-					switch id.Name {
-					case "requireFloor":
-						floors = true
-					case "tolerable":
-						stops = true
-					}
-				}
-			}
-			return true
-		})
-		if !counts {
-			continue
+		if !loop.Floored {
+			t.Errorf("%s counts tolerated errors but never calls benchutil.RequireFloor: "+
+				"a run in which every operation failed would report no samples and pass "+
+				"clean", loop.Func)
 		}
-		checked++
-		if !floors {
-			t.Errorf("%s counts tolerated errors but never calls requireFloor: a run "+
-				"in which every operation failed would report no samples and pass "+
-				"clean", fn.Name.Name)
-		}
-		if !stops {
+		if !loop.Calls["tolerable"] {
 			t.Errorf("%s counts tolerated errors without classifying them through "+
 				"tolerable: a PERMANENT error would be counted as weather and the run "+
-				"published at up to 20%% failures", fn.Name.Name)
+				"published at up to 20%% failures", loop.Func)
 		}
 	}
 	// The gate must be looking at something, or a rename of the counters
 	// would make it pass by checking an empty set.
-	if checked < 7 {
+	if len(loops) < 7 {
 		t.Fatalf("found only %d tolerant loop(s); there are seven, so the scan is "+
-			"no longer recognising them and this gate is verifying nothing", checked)
-	}
-	if !strings.Contains(fset.Position(file.Pos()).Filename, "dragonboat_bench.go") {
-		t.Fatal("parsed the wrong file")
+			"no longer recognising them and this gate is verifying nothing", len(loops))
 	}
 }

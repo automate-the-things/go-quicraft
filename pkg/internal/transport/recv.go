@@ -150,11 +150,13 @@ func extractIP(addr net.Addr) string {
 // released exactly once, and only once no admission can follow.
 func (t *QUICTransport) acceptLoop(sem chan struct{}, ipTracker *ipConnTracker) {
 	for !t.stopped.Load() {
-		// On a recovered panic, back off before re-entering to avoid a tight
-		// CPU loop and log flood, mirroring sendQueueWorker and
-		// connectionCleanup. A normal iteration (no panic) re-enters
+		// On a recovered panic or an Accept error, back off before
+		// re-entering to avoid a tight CPU loop and log flood, mirroring
+		// sendQueueWorker and connectionCleanup: a listener that failed for
+		// good (closed under a running transport) returns its error at once
+		// on every call. A successful accept and a refused admission re-enter
 		// immediately so accept latency is unaffected.
-		if panicked := t.acceptLoopIteration(sem, ipTracker); panicked && !supervise.AwaitRestart(t.stopC) {
+		if backoff := t.acceptLoopIteration(sem, ipTracker); backoff && !supervise.AwaitRestart(t.stopC) {
 			break
 		}
 	}
@@ -193,11 +195,12 @@ func logRecovered(msg string, recovered any, stack []byte, attrs ...any) {
 // returns control to the outer for-loop, which checks the stopped flag
 // and re-enters the next iteration. This ensures the accept loop is
 // never permanently killed by a panic. It returns true if a panic was
-// recovered so the caller can apply a restart backoff.
-func (t *QUICTransport) acceptLoopIteration(sem chan struct{}, ipTracker *ipConnTracker) (panicked bool) {
+// recovered, or Accept failed while the transport was not stopped, so the
+// caller can apply a restart backoff.
+func (t *QUICTransport) acceptLoopIteration(sem chan struct{}, ipTracker *ipConnTracker) (backoff bool) {
 	defer func() {
 		if r := recover(); r != nil {
-			panicked = true
+			backoff = true
 			logRecovered("panic recovered in acceptLoop, restarting", r, debug.Stack())
 		}
 	}()
@@ -207,9 +210,13 @@ func (t *QUICTransport) acceptLoopIteration(sem chan struct{}, ipTracker *ipConn
 		if t.stopped.Load() {
 			return
 		}
-		// Transient error, log and continue.
+		// The transport is running, but Accept failed. quic-go returns an
+		// error only once the listener is closed (or its context is done),
+		// and then on every call, so this is not known to be transient: log
+		// it and have acceptLoop wait before trying again, so a listener that
+		// failed for good costs one attempt per restart delay, not a spin.
 		supervise.LogContained(func() { slog.Warn("transport accept error", "error", err) })
-		return
+		return true
 	}
 
 	// From here until a handler goroutine takes them over, this goroutine
@@ -274,9 +281,9 @@ func (t *QUICTransport) acceptLoopIteration(sem chan struct{}, ipTracker *ipConn
 	// why it is answered once per connection rather than per message.
 	//
 	// The handshake has completed by the time Accept returns, so the peer
-	// certificate is verified and present here, and this runs on RESUMED
-	// sessions too — Accept yields every inbound connection regardless of
-	// whether its TLS session was resumed.
+	// certificate is verified and present here. Every inbound connection is a
+	// full handshake (no TLS session is resumed between members), and Accept
+	// yields each one, so this runs on every connection.
 	refuse := t.refuseInboundPromiscuousCert
 	if t.inboundRefusalForTest != nil {
 		refuse = t.inboundRefusalForTest
@@ -575,34 +582,6 @@ func (t *QUICTransport) handleStream(inboundConn *quic.Conn, stream *quic.Stream
 			return
 		}
 
-		// 0-RTT early data is REPLAYABLE by definition (RFC 9001 §8): an
-		// on-path attacker who captured a 0-RTT flight can re-inject it
-		// arbitrarily many times. The SNAPSHOT branch above already refuses it
-		// (processSnapshotHeader, with its own rejection accounting); a
-		// MessageBatch is no more replay-safe just because raft happens to be
-		// idempotent for most message types — that is a property of another
-		// package which this one neither enforces nor can check.
-		//
-		// Checked here rather than at the top of handleStream so the snapshot
-		// path keeps producing its own, more specific rejection. Used0RTT is a
-		// connection property, so this is a cheap repeated read, not a new
-		// handshake decision.
-		//
-		// 0-RTT is default-off, and this node never SENDS early data
-		// (dialAndPool uses Dial, not DialEarly), so enabling it today buys
-		// latency only for non-quicraft clients — all risk, no benefit.
-		if inboundConn != nil && inboundConn.ConnectionState().Used0RTT {
-			cnt := t.zeroRTTRefusals.Add(1)
-			if LogSampled(&t.lastZeroRTTLog, protocolViolationLogInterval) {
-				slog.Warn("message frame refused: arrived over 0-RTT early "+
-					"data, which is replayable",
-					"remote", remoteAddrOf(inboundConn),
-					"total", cnt,
-				)
-			}
-			return
-		}
-
 		if err := t.handleMessageFrame(inboundConn, stream, length, flags); err != nil {
 			// Receive-budget exhaustion is TRANSIENT and must not tear the
 			// stream down: handleMessageFrame has already drained the frame
@@ -658,9 +637,10 @@ func LogSampled(stamp *atomic.Int64, interval time.Duration) bool {
 // silent stream teardown and re-dial churn. Ordinary end-of-stream and I/O
 // errors are not violations and are skipped.
 //
-// The frame is discarded before its batch is parsed, so neither the shard nor
-// the target replica is known; the counter is attributed to shard 0, target 0.
-// The counter is incremented before the log rate limit so it reflects every
+// The violation belongs to a whole frame, not to one message: most are found
+// before the batch is decoded, and a decoded batch can name several shards
+// and targets. The counter is therefore attributed to shard 0, target 0. The
+// counter is incremented before the log rate limit so it reflects every
 // violation rather than the sampled subset the warning shows.
 func (t *QUICTransport) recordProtocolViolation(msg string, conn *quic.Conn, err error) {
 	if err == nil || !isProtocolViolation(err) {
@@ -669,12 +649,7 @@ func (t *QUICTransport) recordProtocolViolation(msg string, conn *quic.Conn, err
 	if t.metrics != nil {
 		t.metrics.IncMessagesDropped(0, 0, dropReasonProtocolViolation)
 	}
-	now := time.Now().UnixNano()
-	last := t.lastProtocolViolationLog.Load()
-	if now-last < int64(protocolViolationLogInterval) {
-		return
-	}
-	if !t.lastProtocolViolationLog.CompareAndSwap(last, now) {
+	if !t.protocolViolationLogDue() {
 		return
 	}
 	remote := "<unknown>"
@@ -686,6 +661,18 @@ func (t *QUICTransport) recordProtocolViolation(msg string, conn *quic.Conn, err
 		"error", err,
 		"rate_limit", protocolViolationLogInterval,
 	)
+}
+
+// protocolViolationLogDue reports whether a protocol-violation warning may be
+// logged now, at most one per protocolViolationLogInterval, and takes the
+// turn when it may.
+func (t *QUICTransport) protocolViolationLogDue() bool {
+	now := time.Now().UnixNano()
+	last := t.lastProtocolViolationLog.Load()
+	if now-last < int64(protocolViolationLogInterval) {
+		return false
+	}
+	return t.lastProtocolViolationLog.CompareAndSwap(last, now)
 }
 
 // reportWireVersionRefused hands a frame or batch refused for its version
@@ -718,37 +705,91 @@ func (t *QUICTransport) reportWireVersionRefused(conn *quic.Conn, err error) {
 // reason, and the refusal is reported, OnPeerVerificationFailed included.
 // Without a verifier it reads nothing and returns true.
 func (t *QUICTransport) verifyInboundPeer(conn *quic.Conn) bool {
-	v := t.cfg.PeerVerifier
+	v := t.peerVerifier
 	if v == nil {
 		return true
 	}
 	ctx, cancel := context.WithTimeout(conn.Context(), t.cfg.DialTimeout)
 	defer cancel()
 	if err := verifyPeerInbound(ctx, conn, v, t.cfg.Wire); err != nil {
-		_ = conn.CloseWithError(QUICErrPeerProof, closeReasonRedacted)
-		t.reportPeerRefused(conn, err)
-		// A refused dial reaches OnPeerVerificationFailed with its
-		// connection report (connectionEvent); an inbound one here.
-		deliverEvent(t.peerVerificationEvent(remoteAddrOf(conn), err))
+		if t.peerProofLost(err) != nil {
+			// The connection went away, or this host is stopping: not
+			// admitted, and not reported as a refused peer.
+			_ = conn.CloseWithError(QUICErrShutdown, "connection ended during peer verification")
+			return false
+		}
+		t.refuseInboundPeer(conn, err)
 		return false
 	}
 	return true
 }
 
-// reportPeerRefused records one peer refused by the peer-verification
-// exchange: it counts it, logs it at the sampled rate of a protocol
-// violation with the full reason (the peer was sent only the redacted
-// phrase), and hands it to Config.OnPeerRefused under recover.
-func (t *QUICTransport) reportPeerRefused(conn *quic.Conn, err error) {
-	t.peerRefusals.Add(1)
-	t.recordProtocolViolation("transport: peer refused by peer verification", conn, err)
-	cb := t.cfg.OnPeerRefused
-	if cb == nil {
+// refuseInboundPeer closes an inbound connection whose proof exchange failed
+// with QUICErrPeerProof and reports the refusal. A CloseMember that closed the
+// connection first, after the exchange judged it and before this close, wins:
+// the call and not the proof ended the connection, so nothing is counted or
+// reported.
+func (t *QUICTransport) refuseInboundPeer(conn *quic.Conn, err error) {
+	_ = conn.CloseWithError(QUICErrPeerProof, closeReasonRedacted)
+	if closedByMemberClose(conn) {
 		return
 	}
-	remote := remoteAddrOf(conn)
-	defer func() { _ = recover() }()
-	cb(remote, err)
+	t.reportPeerRefused(remoteAddrOf(conn), err)
+	// A refused dial reaches OnPeerVerificationFailed with its
+	// connection report (connectionEvent); an inbound one here.
+	deliverEvent(t.peerVerificationEvent(remoteAddrOf(conn), err))
+}
+
+// closedByMemberClose reports whether this end closed conn with
+// QUICErrMemberClosed. A close made first wins, so a later CloseWithError
+// does not change the cause.
+func closedByMemberClose(conn *quic.Conn) bool {
+	var appErr *quic.ApplicationError
+	if !errors.As(context.Cause(conn.Context()), &appErr) {
+		return false
+	}
+	return !appErr.Remote && appErr.ErrorCode == QUICErrMemberClosed
+}
+
+// peerProofLost returns the error of a peer-verification exchange that
+// ended because its connection did (errPeerProofConnLost) or because this
+// host is stopping, or nil when err is the peer's refusal. Such a
+// connection is not admitted, but its peer is not reported as refused.
+func (t *QUICTransport) peerProofLost(err error) error {
+	if errors.Is(err, errPeerProofConnLost) {
+		return err
+	}
+	if cause := context.Cause(t.shutdownCtx); cause != nil {
+		return fmt.Errorf("%w: this host is stopping: %w", errPeerProofConnLost, cause)
+	}
+	return nil
+}
+
+// reportPeerRefused records one peer refused by the peer-verification
+// exchange: it counts it as a protocol violation, logs it at that sampled
+// rate with the full reason (the peer was sent only the redacted phrase),
+// and hands it to Config.OnPeerRefused. The metrics collector and
+// OnPeerRefused run isolated (deliverEvent) and the log line on the
+// contained diagnostics worker (supervise.LogContained), so a panic or
+// runtime.Goexit in any of the three can stop neither the refusal nor the
+// events and the cooldown its caller settles after it.
+func (t *QUICTransport) reportPeerRefused(remote string, err error) {
+	t.peerRefusals.Add(1)
+	if m := t.metrics; m != nil {
+		deliverEvent(func() { m.IncMessagesDropped(0, 0, dropReasonProtocolViolation) })
+	}
+	if t.protocolViolationLogDue() {
+		supervise.LogContained(func() {
+			slog.Warn("transport: peer refused by peer verification",
+				"remote", remote,
+				"error", err,
+				"rate_limit", protocolViolationLogInterval,
+			)
+		})
+	}
+	if cb := t.cfg.OnPeerRefused; cb != nil {
+		deliverEvent(func() { cb(remote, err) })
+	}
 }
 
 // PeerRefusals returns how many peers the peer-verification exchange has
@@ -1097,7 +1138,7 @@ func (t *QUICTransport) handleMessageFrame(inboundConn *quic.Conn, stream io.Rea
 		}
 	}
 
-	// Validate deployment ID FIRST, before any connection-state mutation, so
+	// Validate the deployment ID before any connection-state mutation, so
 	// a foreign-deployment (or replayed) batch cannot perturb our epoch
 	// tracking / evict a live outbound. mTLS already authenticated the peer;
 	// this adds deployment isolation as a precondition for trusting the batch.
@@ -1288,14 +1329,14 @@ func (t *QUICTransport) processSnapshotHeader(inboundConn *quic.Conn, r io.Reade
 
 	var hdrBuf [SnapshotHeaderSize]byte
 	if _, err := io.ReadFull(r, hdrBuf[:]); err != nil {
-		t.snapshotRecv.rejectSnapshotStream(snapshotRejectIO, "header read failed", nil, err)
+		t.snapshotRecv.rejectSnapshotStream(readFailureReason(t.stopC), "header read failed", nil, err)
 		return
 	}
 	// Discard any remaining (forward-compat) header bytes without allocating
 	// the declared size: io.Discard copies through a small internal buffer.
 	if headerLen > SnapshotHeaderSize {
 		if _, err := io.CopyN(io.Discard, r, int64(headerLen-SnapshotHeaderSize)); err != nil {
-			t.snapshotRecv.rejectSnapshotStream(snapshotRejectIO, "forward-compat header discard failed", nil, err)
+			t.snapshotRecv.rejectSnapshotStream(readFailureReason(t.stopC), "forward-compat header discard failed", nil, err)
 			return
 		}
 	}
@@ -1312,17 +1353,6 @@ func (t *QUICTransport) processSnapshotHeader(inboundConn *quic.Conn, r io.Reade
 	if maxChunks := t.snapshotRecv.maxAdmissibleChunkCount(); hdr.ChunkCount > maxChunks {
 		t.snapshotRecv.rejectSnapshotStream(snapshotRejectMalformed, "declared chunk count exceeds bound", &hdr,
 			&SnapshotChunkCountError{Declared: hdr.ChunkCount, Max: maxChunks})
-		return
-	}
-
-	// Reject snapshots delivered over a 0-RTT (early-data) connection.
-	// 0-RTT data is replayable per RFC 9001 §8: an attacker who captured
-	// a snapshot flight could replay it to re-inject stale state. The
-	// snapshot path persists to disk and feeds InstallSnapshot into raft,
-	// so unlike idempotent Raft RPCs it must not run on replayable early
-	// data. (0-RTT is default-off; this is defense-in-depth when enabled.)
-	if inboundConn != nil && inboundConn.ConnectionState().Used0RTT {
-		t.snapshotRecv.rejectSnapshotStream(snapshotRejectPolicy, "received over 0-RTT (replayable early data)", &hdr, nil)
 		return
 	}
 

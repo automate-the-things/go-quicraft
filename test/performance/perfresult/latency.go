@@ -27,6 +27,10 @@ type LatencyRecorder struct {
 	mu      sync.Mutex
 	samples []time.Duration
 	sorted  bool
+	// errors counts the operations that failed and so left no sample. Their
+	// time stays in the scenario's duration, so a run with failures shows a
+	// lower throughput; this count is the reason.
+	errors int
 }
 
 // NewLatencyRecorder creates a LatencyRecorder pre-allocated for the
@@ -49,6 +53,22 @@ func (r *LatencyRecorder) Record(d time.Duration) {
 	r.mu.Unlock()
 }
 
+// RecordError counts one operation that failed and so has no latency
+// sample. Percentiles cover successful operations only.
+func (r *LatencyRecorder) RecordError() {
+	r.mu.Lock()
+	r.errors++
+	r.mu.Unlock()
+}
+
+// Errors returns the number of failed operations counted by RecordError.
+func (r *LatencyRecorder) Errors() int {
+	r.mu.Lock()
+	n := r.errors
+	r.mu.Unlock()
+	return n
+}
+
 // Count returns the number of recorded observations.
 func (r *LatencyRecorder) Count() int {
 	r.mu.Lock()
@@ -57,10 +77,12 @@ func (r *LatencyRecorder) Count() int {
 	return n
 }
 
-// Reset clears all recorded observations, retaining the backing allocation.
+// Reset clears all recorded observations and the failure count, retaining
+// the backing allocation.
 func (r *LatencyRecorder) Reset() {
 	r.mu.Lock()
 	r.samples = r.samples[:0]
+	r.errors = 0
 	r.sorted = true
 	r.mu.Unlock()
 }

@@ -1,0 +1,21 @@
+# gitleaks configuration: the default rules, with allowlists for findings
+# that are not secrets. Each allowlist is keyed on the file and the matched
+# line, never on a commit SHA: the forge may carry a commit under another SHA
+# than the clone that wrote it, and a SHA-keyed .gitleaksignore entry then
+# misses.
+
+[extend]
+useDefault = true
+
+# An api-check test fixture write in test/buildgates/api_check_test.go:
+#   r.write("scripts/api-approved.txt", approvePlanted+"v1.0.0-rc.1 ...")
+# generic-api-key reads the Go identifier approvePlanted as a key assigned to
+# the file name (PR #1710). Later commits moved the line into a constant; the
+# branch is never rewritten, so the commit that added it is still scanned.
+[[allowlists]]
+description = "api-check approved-change fixture write"
+targetRules = ["generic-api-key"]
+condition = "AND"
+regexTarget = "line"
+paths = ['''^test/buildgates/api_check_test\.go$''']
+regexes = ['''^\s*r\.write\("scripts/api-approved\.txt", approvePlanted\+''']

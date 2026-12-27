@@ -439,9 +439,13 @@ func TestComplete_DoubleComplete_AtomicGuard(t *testing.T) {
 	rs.complete(RequestResult{Value: 99})
 
 	// Verify only the first result was delivered.
-	result := <-rs.completedC
-	if result.Value != 42 {
-		t.Errorf("Value = %d, want 42 (first complete wins)", result.Value)
+	select {
+	case result := <-rs.completedC:
+		if result.Value != 42 {
+			t.Errorf("Value = %d, want 42 (first complete wins)", result.Value)
+		}
+	default:
+		t.Fatal("the first complete delivered no result")
 	}
 
 	// Channel should be empty after draining the single result.
@@ -509,9 +513,13 @@ func TestCommitNotify_Idempotent(t *testing.T) {
 	rs.commitNotify(RequestResult{Value: 99})
 
 	// Verify only the first notification was delivered.
-	result := <-rs.committedC
-	if result.Value != 0 {
-		t.Errorf("Value = %d, want 0 (first commitNotify wins)", result.Value)
+	select {
+	case result := <-rs.committedC:
+		if result.Value != 0 {
+			t.Errorf("Value = %d, want 0 (first commitNotify wins)", result.Value)
+		}
+	default:
+		t.Fatal("the first commitNotify delivered no notification")
 	}
 
 	// Channel should be empty after draining the single notification.

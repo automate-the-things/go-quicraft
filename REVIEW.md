@@ -1,15 +1,14 @@
 # Code review passes
 
-Copy this file to the repository root as `REVIEW.md` and edit the passes.
-The `code-review.yml` template (v5.13.0 and later, ruling 1142 (A)) reads it
-from the base branch, so a pull request cannot change its own review. It
-reads the first 16 KiB. With no `REVIEW.md`, the review makes the three
-passes below.
+A review of a pull request makes the passes below. The automated review
+(`.github/workflows/code-review.yml`) does not pass this file to the reviewer:
+its instructions are the prompt in the review image (`REVIEW_PROMPT`).
 
 Give every finding a priority (P0 to P3), the file, and the line in the head.
-Only a P0 or P1 finding on a line the pull request changes requests changes.
-P2 and P3 findings on changed lines are advisory. Findings on other lines go
-to one `review-followup` issue for the pull request and never block it.
+A P0 or P1 finding requests changes, unless the repository variable
+`REVIEW_BLOCKING` names another set. P2 and P3 findings are advisory. In a
+round that reviews only the fix for earlier findings, a new finding outside the
+fix is listed in the review as follow-up and does not block, except a P0.
 
 ## 1. Bugs
 

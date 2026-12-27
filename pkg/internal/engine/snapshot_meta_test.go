@@ -476,7 +476,7 @@ func TestGlobalSafePurgeFloor_LegacyDirectoryFailsSafe(t *testing.T) {
 		t.Fatalf("globalSafePurgeFloor = (%d, true) with an indeterminate directory present; "+
 			"purging below it would destroy the DEK its artifact needs", floor)
 	}
-	p.purgeOldEpochs("", 1, 1)
+	p.purgeOldEpochs("", 1)
 	if barrier.PurgeCallCount() != 0 {
 		t.Fatalf("purge ran %d times despite an indeterminate snapshot directory",
 			barrier.PurgeCallCount())
@@ -527,12 +527,12 @@ func TestPerBarrierPurgeFloor_LegacyDirectoryScopedToItsBarrier(t *testing.T) {
 		t.Fatalf("barrier B floor = %d, want 5 (min of its WAL floor 5 and snapshot epoch 7)", floorB)
 	}
 
-	p.purgeOldEpochs("", 1, 1)
+	p.purgeOldEpochs("", 1)
 	if bA.PurgeCallCount() != 0 {
 		t.Fatalf("barrier A purged %d times despite an indeterminate directory",
 			bA.PurgeCallCount())
 	}
-	p.purgeOldEpochs("", 2, 1)
+	p.purgeOldEpochs("", 2)
 	if bB.PurgeCallCount() == 0 {
 		t.Fatal("barrier B never purged: an unrelated barrier's legacy directory disabled it")
 	}

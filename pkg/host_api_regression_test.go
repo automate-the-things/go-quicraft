@@ -629,3 +629,24 @@ func TestNewClientID_FailsOnADegenerateEntropySource(t *testing.T) {
 			src.n, clientIDRerollLimit)
 	}
 }
+
+// TestNewClientID_RejectsTheReservedSessionExpired pins that a minted session
+// never carries sm.ResultSessionExpired: a registration answers with the
+// client ID itself, so a session with that ID would be reported as expired
+// although it is registered.
+func TestNewClientID_RejectsTheReservedSessionExpired(t *testing.T) {
+	// sm.ResultSessionExpired (math.MaxUint64 - 2), little endian.
+	reserved := []byte{0xFD, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}
+	good := []byte{2, 0, 0, 0, 0, 0, 0, 0}
+	src := &fixedEntropy{draws: [][]byte{reserved, good}}
+	id, err := newClientID(src)
+	if err != nil {
+		t.Fatalf("newClientID: %v", err)
+	}
+	if id != 2 {
+		t.Fatalf("newClientID = %#x, want 2 (the first draw that is not reserved)", id)
+	}
+	if src.n != 2 {
+		t.Fatalf("newClientID took %d draws, want 2: it kept the reserved ID", src.n)
+	}
+}

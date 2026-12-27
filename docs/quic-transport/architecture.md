@@ -2,7 +2,7 @@
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg/internal/transport`,
 > `pkg/internal/transport/revocation`, `pkg/internal/registry`,
-> `pkg/internal/netaddr` · Last verified: 2026-10-13
+> `pkg/internal/netaddr` · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 ## The problem
@@ -23,15 +23,18 @@ QUIC 1.0 (RFC 9000) gives:
 
 - **Multiplexed streams**, so one stalled shard does not head-of-line-block
   the others. This is the reason for the choice; the rest is a bonus.
-- **Built-in TLS 1.3.** 0-RTT is available and off by default, because 0-RTT
-  data is replayable.
+- **Built-in TLS 1.3.** Early data (0-RTT) is not available: members resume no
+  TLS session, and no setting enables it.
 - **Stream 0 reserved for heartbeats**, pre-opened per connection and reused
-  across ticks. Heartbeats also ride a separate priority channel drained ahead
-  of data, so a large replication batch cannot delay one past the election
-  timeout.
+  across ticks. Heartbeats also ride a separate priority channel that the
+  peer's one send worker drains ahead of data and again after every data frame
+  of a batch, so a heartbeat waits for at most the data frame being written,
+  never for the rest of the batch. That frame has to be written within the 2 s
+  send deadline (see the link-speed limit in the user guide).
 - A fixed pool of `StreamPoolSize` (16) stream indices per connection, index 0
-  for heartbeats and the rest for data keyed by shard, to cut mutex contention. `MaxStreamPoolSize` (256) is only the ceiling `Validate`
-  checks it against; the pool does not grow at runtime.
+  for heartbeats and the rest for data keyed by shard, to cut mutex contention.
+  `MaxStreamPoolSize` (256) is only the ceiling `Validate` checks it against;
+  the pool does not grow at runtime.
 - Pooled byte buffers on send and receive.
 - `singleflight.Group` coalescing concurrent dials to the same peer.
 
@@ -126,13 +129,13 @@ combines an ECDH exchange with FIPS 203 ML-KEM-768
 of replicated user data, and a classical handshake recorded today can be
 decrypted by a future quantum adversary; the hybrid's secret is at least as
 strong as its ECDH half if ML-KEM is ever broken. A full handshake costs about
-0.5 ms more than the classical list did (`BenchmarkQUICHandshake`, a 28%
+0.5 ms more than one over a classical group (`BenchmarkQUICHandshake`, a 28%
 increase in a standard build), paid once per connection, never per message.
 
 The standard list offers `X25519MLKEM768` first, the group two standard nodes
 always land on in one round trip, and `SecP256r1MLKEM768` second, the hybrid a
-FIPS build offers. The classical groups follow in their old order for a peer
-that offers no hybrid.
+FIPS build offers. The classical groups follow for a peer that offers no
+hybrid.
 
 The list is build-dependent because X25519 is not FIPS 140-3 approved.
 `tls_curves_fips.go` compiles every group with an X25519 half out of a
@@ -154,8 +157,8 @@ so the server asks for SecP256r1MLKEM768. In the other direction the FIPS
 client's share is for SecP256r1MLKEM768, which the standard server accepts
 rather than asking for its own first choice.
 
-An ML-KEM-768 key share adds about 1.2 KB, so a hybrid ClientHello no longer
-fits in one QUIC Initial packet. quic-go carries it in CRYPTO frames across two
+An ML-KEM-768 key share adds about 1.2 KB, so a hybrid ClientHello does not
+fit in one QUIC Initial packet. quic-go carries it in CRYPTO frames across two
 Initial packets and reassembles them; nothing in the transport configures that.
 
 An `[X25519]`-only list on either side would have an empty intersection with a
@@ -242,10 +245,13 @@ Without that, a revoked node, which still holds its own CA-issued certificate,
 could answer its own OCSP query "good" from a position on the path to the
 responder.
 
-The check is installed as `VerifyConnection`, not `VerifyPeerCertificate`, so
-resumed sessions are checked too. Live connections are re-checked on the 30 s
+The check is installed as `VerifyConnection` and no TLS session is resumed
+between members (no tickets, no client session cache), so every handshake is
+checked, a reconnect included; a reconnect costs one certificate flight and one
+handshake signature per side. Live connections are re-checked on the 30 s
 cleanup tick, so a certificate revoked after admission loses its session
-within one tick.
+within one tick of the checker learning of it: at the next CRL reload, or when
+a cached OCSP answer expires.
 
 ### Memory is budgeted before it is committed
 
@@ -260,7 +266,8 @@ A peer must not be able to make this process allocate by asserting a size.
   same unit, and never below one maximum-size frame.
 - `MaxSnapshotReceiveMemory` (1 GB), `MaxConcurrentSnapshotReceives` (4) and
   `MaxSnapshotReceiveRate` (256 MB/s) bound snapshot receives independently,
-  with per-peer sub-limits.
+  with per-peer sub-limits. The rate paces each transfer separately, so the
+  host-wide ceiling is the rate times `MaxConcurrentSnapshotReceives`.
 - `MaxIncomingConnections` (256), `MaxConnectionsPerIP` (16) and
   `MaxStreamsPerConnection` (256) bound the connection surface.
 - `StreamReadIdleTimeout` (30s) bounds how long a read waits at a clean frame
@@ -268,9 +275,11 @@ A peer must not be able to make this process allocate by asserting a size.
 
 ### Embedder code runs after the transport has settled
 
-The transport calls code it does not own in three places: a `slog` handler, an
+The transport calls code it does not own at these points: a `slog` handler, an
 `EventListener` callback (including the revocation `OnCertRevoked`
-notification), and a `MetricsCollector`. None of it runs between a state change
+notification), a `MetricsCollector`, the host's identity resolver and refusal
+callbacks, and the `PeerVerifier` hook, which runs
+during connection setup on a contained goroutine. None of it runs between a state change
 and the cleanup that settles it, because a panic or `runtime.Goexit` there would
 skip that cleanup and leave a slot taken, a dead connection pooled or a lock
 held. Structural work finishes first. Diagnostics on a path that still has work
@@ -372,6 +381,9 @@ is the one package tree `make verify-fips` does not judge, and what covers it
 instead. It is not a waiver for that tree's cryptography: `make
 verify-fips-exempt` runs it under `GODEBUG=fips140=on`, so everything on the
 revocation path other than the one primitive below is still proven approved.
+Both targets run twice: once under the Go Cryptographic Module v1.26.0
+(`GOFIPS140=v1.26.0`, NIST certificate 5581) and once under `latest`, the
+toolchain's own module source.
 
 The QUIC transport itself is inside the approved-only gate.
 
@@ -379,16 +391,16 @@ The QUIC transport itself is inside the approved-only gate.
 
 RFC 9001 §5.3 derives each packet's nonce by XOR-ing the packet number into a
 fixed IV, a caller-supplied IV that `cipher.NewGCMWithRandomNonce` cannot
-express. Before v0.60.0, `quic-go` reached that construction through the
-general `cipher.NewGCM`, which `fips140=only` declines, so a process panicked
+express. A `quic-go` below v0.60.0 reaches that construction through the
+general `cipher.NewGCM`, which `fips140=only` declines, so a process panics
 constructing the initial AEAD before any handshake.
 
 From v0.60.0, `quic-go` builds packet-protection AEADs through Go's TLS 1.3
-AES-GCM implementation instead. In v0.65.0 that is
+AES-GCM implementation instead. In v0.67.0 that is
 `internal/handshake/cipher_suite.go`, whose `aeadAESGCMTLS13` dispatches to
 `aeadAESGCMTLS13FIPS140` when `crypto/fips140.Enabled()`: the same approved
 path `crypto/tls` uses for its own records, for the same construction. The wire
-format did not change.
+format is the same on both paths.
 
 How it reaches that path matters to an assessor. The standard library does not
 yet export a constructor for it, so
@@ -398,23 +410,21 @@ unexported `crypto/tls.aeadAESGCMTLS13`. Three consequences:
 - The primitive executing is `crypto/tls`'s own AES-GCM, inside the Go
   Cryptographic Module. The linkname changes who can call it, not what it is.
 - It depends on a Go toolchain that has that symbol, not only on a `quic-go`
-  version. `quic-go` v0.65.0 declares `go 1.26.0`; this repository requires
-  Go 1.27.4.
+  version. `quic-go` v0.67.0 declares `go 1.26.0`; this repository requires
+  Go 1.27.5.
 - It is a stopgap. `quic-go`'s own comment cites
   [golang/go#79219](https://github.com/golang/go/issues/79219) and the pending
   `NewGCMForQUIC` constructor; when the standard library exports one, the
   linkname goes away. A toolchain bump is something to re-measure this gate
-  against, which `make verify-fips` does on every nightly run.
+  against, which `make verify-fips` does in the merge queue and on a weekly
+  schedule.
 
-go-quicraft requires `quic-go` v0.65.0, and the dispatch, the linkname and the
-`go` directive above were re-read from that version's source. Measured
-with real QUIC handshakes over loopback:
+go-quicraft requires `quic-go` v0.67.0. The dispatch, the linkname and the `go`
+directive above are that version's.
 
-| | v0.59.1 | v0.62.0 |
-|---|---|---|
-| `pkg/internal/transport` under `fips140=only` | panics on the first dial | ok, 155.6s |
-
-Measured against live clusters as well. Under `GOFIPS140=latest
+`make verify-fips` proves it with real QUIC handshakes over loopback in
+`pkg/internal/transport`. The integration suite covers live clusters, outside
+that target: under `GOFIPS140=latest
 GODEBUG=fips140=only go test -tags integration,fips`, three- and five-node
 clusters form, elect a leader, agree on it across every node, and replicate:
 single entries, concurrent proposals, large values, multiple shards, and stale
@@ -470,13 +480,16 @@ reaches the same call, so it skips when `crypto/fips140.Enforced()` reports
 
 Four things, all checkable:
 
-1. `quic-go` at v0.60.0 or later. go-quicraft requires v0.65.0.
+1. `quic-go` at v0.60.0 or later. go-quicraft requires v0.67.0.
 2. Build with `-tags fips`. This is not for the curve list: Go filters X25519
    out of the offer under `fips140` mode by itself, and
-   `TestHandshakeCurves_InteroperateAcrossBuilds` passes untagged under `only`. The tag is for the seal layer: Argon2id and
-   ChaCha20-Poly1305 are compiled out rather than refused at runtime. It is
-   also the only combination `make verify-fips` exercises.
-3. Run with `GOFIPS140=latest GODEBUG=fips140=only`.
+   `TestHandshakeCurves_InteroperateAcrossBuilds` passes untagged under `only`.
+   The tag is for the seal layer: Argon2id and ChaCha20-Poly1305 are compiled
+   out rather than refused at runtime. It is also the only combination
+   `make verify-fips` exercises.
+3. Build with `GOFIPS140=v1.26.0`, the certified module version, and run with
+   `GODEBUG=fips140=only`. `GOFIPS140=latest` is tested the same way, but it
+   links the toolchain's own module source, not the certified version.
 4. Configure revocation `Mode: "crl"` with at least one CRL path, so the OCSP
    CertID is never computed.
 
@@ -488,10 +501,8 @@ assurance that what you shipped is what CI exercises. Keep it.
 
 ### Acceptance
 
-The exemption above is accepted for the FedRAMP claim. It was accepted when the
-residual covered two primitives; QUIC packet protection has since been removed
-outright, so the acceptance applies to a strictly smaller residual than the one
-it was granted for.
+The exemption above is accepted for the FedRAMP claim. It covers one primitive;
+QUIC packet protection is approved and needs no exemption.
 
 The grounds are the ones the table states: the OCSP CertID is an issuer
 identifier matched against a responder's index, and carries no regulated data.
@@ -504,8 +515,8 @@ anyone's word:
    one package tree, by a deny-list keyed on a single Makefile variable
    (`FIPS_EXCLUDED`), and `test/buildgates/fips_gate_test.go` fails if that
    list grows, if the tree it names is widened to the whole transport, if the
-   mode is weakened from `only`, or if the excluded tree stops being run by
-   `make verify-fips-exempt`.
+   mode is weakened from `only`, if either module run is dropped, or if the
+   excluded tree stops being run by `make verify-fips-exempt`.
 2. **The excluded tree is still gated**, one notch lower, at
    `GODEBUG=fips140=on`. `on` loads the validated module, so it proves
    everything on the revocation path apart from the cited hash is approved.

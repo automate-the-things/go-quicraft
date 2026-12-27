@@ -88,6 +88,11 @@ func TestEvictStaleOutboundOnRecv_LiveOutboundDrainsWrittenVote(t *testing.T) {
 	h2 := newGatedHandler()
 	t1, t2, cleanup := transportPairWith(t, 42, newTestHandler(), h2)
 	defer cleanup()
+	// Deferred after cleanup, so it runs first: a failed check releases the
+	// parked handler and the transport stop does not block on it.
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(h2.release) }) }
+	defer release()
 
 	target := t2.Addr().String()
 	outbound, err := t1.getConnection(target, "")
@@ -124,7 +129,7 @@ func TestEvictStaleOutboundOnRecv_LiveOutboundDrainsWrittenVote(t *testing.T) {
 			"traffic would keep using a connection of unproven provenance", n)
 	}
 
-	close(h2.release)
+	release()
 	deadline := time.After(10 * time.Second)
 	for {
 		if terms := h2.received(); len(terms) == 2 {

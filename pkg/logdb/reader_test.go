@@ -16,6 +16,7 @@ package logdb
 
 import (
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 
@@ -261,6 +262,26 @@ func (m *memLogDB) GetBootstrap(shardID, replicaID uint64) (Bootstrap, bool, err
 	key := nodeKey{shardID, replicaID}
 	b, ok := m.bootstrap[key]
 	return b, ok, nil
+}
+
+func (m *memLogDB) RelocateNode(shardID, replicaID uint64, dataDir, snapshotPath string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return ErrClosed
+	}
+	key := nodeKey{shardID, replicaID}
+	b, ok := m.bootstrap[key]
+	if !ok {
+		return ErrNoBootstrap
+	}
+	b.DataDir = dataDir
+	m.bootstrap[key] = b
+	if ss, ok := m.snapshots[key]; ok {
+		ss.Filepath = snapshotPath
+		m.snapshots[key] = ss
+	}
+	return nil
 }
 
 func (m *memLogDB) Close() error {
@@ -1029,6 +1050,22 @@ func TestLogReaderConcurrentReaders(t *testing.T) {
 	wg.Wait()
 }
 
+// checkEntryRange returns an error unless entries holds exactly the indices
+// [low, high) in order, each with the term termOf gives for its index.
+func checkEntryRange(entries []proto.Entry, low, high uint64, termOf func(uint64) uint64) error {
+	if uint64(len(entries)) != high-low {
+		return fmt.Errorf("range [%d, %d) returned %d entries", low, high, len(entries))
+	}
+	for i := range entries {
+		want := low + uint64(i)
+		if entries[i].Index != want || entries[i].Term != termOf(want) {
+			return fmt.Errorf("range [%d, %d) position %d: index %d term %d, want index %d term %d",
+				low, high, i, entries[i].Index, entries[i].Term, want, termOf(want))
+		}
+	}
+	return nil
+}
+
 func TestLogReaderConcurrentReadersAndWriter(t *testing.T) {
 	db := newMemLogDB()
 	const shardID, replicaID uint64 = 1, 1
@@ -1040,18 +1077,31 @@ func TestLogReaderConcurrentReadersAndWriter(t *testing.T) {
 	mustSetRange(t, lr, 1, 50)
 
 	var wg sync.WaitGroup
+	start := make(chan struct{}) // closed once every goroutine exists, so they overlap
 
 	// Writer goroutine: extends the range.
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		for i := uint64(51); i <= 150; i++ {
+		<-start
+		for i := uint64(51); i <= 1050; i++ {
 			newEntries := makeEntries(i, 1, 2)
 			db.addEntries(shardID, replicaID, newEntries)
-			mustSetRange(t, lr, i, 1)
+			// t.Fatal must not be called off the test goroutine.
+			if err := lr.SetRange(i, 1); err != nil {
+				t.Errorf("concurrent SetRange(%d, 1) error: %v", i, err)
+				return
+			}
 			lr.SetState(proto.State{Term: 2, Vote: 1, Commit: i})
 		}
 	}()
+
+	termOf := func(index uint64) uint64 {
+		if index <= 50 {
+			return 1
+		}
+		return 2
+	}
 
 	// Multiple reader goroutines.
 	const readers = 5
@@ -1059,7 +1109,8 @@ func TestLogReaderConcurrentReadersAndWriter(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for j := 0; j < 200; j++ {
+			<-start
+			for j := uint64(0); j < 200; j++ {
 				// These should not panic or return unexpected errors.
 				// Term at markerIndex (0) is always valid.
 				_, err := lr.Term(0)
@@ -1068,11 +1119,31 @@ func TestLogReaderConcurrentReadersAndWriter(t *testing.T) {
 					return
 				}
 
+				// The range only grows, so every index it reports stays readable.
+				first, last := lr.IndexRange()
+				idx := first + j%(last-first+1)
+				term, err := lr.Term(idx)
+				if err != nil || term != termOf(idx) {
+					t.Errorf("concurrent Term(%d) = %d, %v, want %d, nil", idx, term, err, termOf(idx))
+					return
+				}
+				low := last - 20
+				entries, err := lr.GetRangeCopy(low, last+1, 0)
+				if err != nil {
+					t.Errorf("concurrent GetRangeCopy(%d, %d) error: %v", low, last+1, err)
+					return
+				}
+				if err := checkEntryRange(entries, low, last+1, termOf); err != nil {
+					t.Errorf("concurrent GetRangeCopy: %v", err)
+					return
+				}
+
 				lr.NodeState()
 			}
 		}()
 	}
 
+	close(start)
 	wg.Wait()
 }
 
@@ -1081,11 +1152,15 @@ func TestLogReaderConcurrentCompactAndRead(t *testing.T) {
 	const shardID, replicaID uint64 = 1, 1
 	lr := NewLogReader(shardID, replicaID, db)
 
-	dbEntries := makeEntries(1, 100, 5)
+	dbEntries := makeEntries(1, 1000, 5)
 	db.addEntries(shardID, replicaID, dbEntries)
-	mustSetRange(t, lr, 1, 100)
+	mustSetRange(t, lr, 1, 1000)
 
 	var wg sync.WaitGroup
+
+	const neverCompacted uint64 = 901 // the compactor stops at 900
+	start := make(chan struct{})      // closed once every goroutine exists, so they overlap
+	termOf := func(uint64) uint64 { return 5 }
 
 	// Reader goroutines: read Term and handle compaction gracefully.
 	// Because compaction runs concurrently, any index may become
@@ -1096,6 +1171,7 @@ func TestLogReaderConcurrentCompactAndRead(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			<-start
 			for j := 0; j < 100; j++ {
 				lr.mu.RLock()
 				idx := lr.markerIndex
@@ -1105,6 +1181,36 @@ func TestLogReaderConcurrentCompactAndRead(t *testing.T) {
 					t.Errorf("concurrent Term(%d) unexpected error: %v", idx, err)
 					return
 				}
+
+				// Stored entries: the first may be compacted before it is read,
+				// those above the last compaction point never are.
+				first, _ := lr.IndexRange()
+				for _, low := range []uint64{first, neverCompacted} {
+					high := low + 10
+					mayCompact := low < neverCompacted
+					term, err := lr.Term(low)
+					if err != nil {
+						if !mayCompact || !errors.Is(err, ErrCompacted) {
+							t.Errorf("concurrent Term(%d) unexpected error: %v", low, err)
+							return
+						}
+					} else if term != 5 {
+						t.Errorf("concurrent Term(%d) = %d, want 5", low, term)
+						return
+					}
+					entries, err := lr.GetRangeCopy(low, high, 0)
+					if err != nil {
+						if !mayCompact || !errors.Is(err, ErrCompacted) {
+							t.Errorf("concurrent GetRangeCopy(%d, %d) unexpected error: %v", low, high, err)
+							return
+						}
+						continue
+					}
+					if err := checkEntryRange(entries, low, high, termOf); err != nil {
+						t.Errorf("concurrent GetRangeCopy: %v", err)
+						return
+					}
+				}
 			}
 		}()
 	}
@@ -1113,7 +1219,8 @@ func TestLogReaderConcurrentCompactAndRead(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		for i := uint64(1); i <= 90; i += 10 {
+		<-start
+		for i := uint64(1); i < neverCompacted; i++ {
 			err := lr.Compact(i)
 			if err != nil {
 				// May get ErrCompacted if another compact already advanced.
@@ -1125,6 +1232,7 @@ func TestLogReaderConcurrentCompactAndRead(t *testing.T) {
 		}
 	}()
 
+	close(start)
 	wg.Wait()
 }
 
@@ -2542,6 +2650,22 @@ func TestLogReaderIndexRangeWithEntriesAfterSnapshot(t *testing.T) {
 	}
 }
 
+// TestLogReaderIndexRangeSnapshotOnly pins the empty range a snapshot leaves:
+// after ApplySnapshot at N with no entry past it, IndexRange returns
+// (N+1, N), first above last, and not the (0, 0) of a reader that has
+// neither entries nor a snapshot.
+func TestLogReaderIndexRangeSnapshotOnly(t *testing.T) {
+	db := newMemLogDB()
+	lr := NewLogReader(1, 1, db)
+	if err := lr.ApplySnapshot(proto.Snapshot{Index: 100, Term: 5}); err != nil {
+		t.Fatalf("ApplySnapshot: %v", err)
+	}
+	first, last := lr.IndexRange()
+	if first != 101 || last != 100 {
+		t.Errorf("IndexRange() after a snapshot at 100 = (%d, %d), want (101, 100)", first, last)
+	}
+}
+
 // --- Snapshot tests ---
 
 func TestLogReaderSnapshotEmptyReader(t *testing.T) {
@@ -3260,5 +3384,28 @@ func TestLogReaderRefreshSnapshotFileSize(t *testing.T) {
 	}
 	if got := lr.Snapshot().FileSize; got != 4096 {
 		t.Fatalf("a refused refresh changed FileSize to %d", got)
+	}
+}
+
+// TestLogReader_SnapshotIndexZero pins the index-0 cases ErrSnapshotOutOfDate
+// documents: an index-0 snapshot is accepted while none is recorded and
+// refused once one is, and RefreshSnapshotFileSize refuses index 0 even when
+// the recorded index is 0.
+func TestLogReader_SnapshotIndexZero(t *testing.T) {
+	lr := NewLogReader(1, 1, newMemLogDB())
+	if err := lr.CreateSnapshot(proto.Snapshot{}); err != nil {
+		t.Fatalf("CreateSnapshot(index 0) on a fresh reader = %v, want nil", err)
+	}
+	if err := lr.ApplySnapshot(proto.Snapshot{}); err != nil {
+		t.Fatalf("ApplySnapshot(index 0) on a fresh reader = %v, want nil", err)
+	}
+	if err := lr.RefreshSnapshotFileSize(0, 1); !errors.Is(err, ErrSnapshotOutOfDate) {
+		t.Fatalf("RefreshSnapshotFileSize(0) with none recorded = %v, want ErrSnapshotOutOfDate", err)
+	}
+	if err := lr.ApplySnapshot(proto.Snapshot{Index: 5, Term: 1}); err != nil {
+		t.Fatalf("ApplySnapshot(index 5): %v", err)
+	}
+	if err := lr.CreateSnapshot(proto.Snapshot{}); !errors.Is(err, ErrSnapshotOutOfDate) {
+		t.Fatalf("CreateSnapshot(index 0) with index 5 recorded = %v, want ErrSnapshotOutOfDate", err)
 	}
 }

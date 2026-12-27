@@ -46,6 +46,11 @@ func TestLogMemoryLimits_ZeroNoLimitAndFloor(t *testing.T) {
 		{name: "NoLimit passes", limit: NoLimit, wantLimit: NoLimit, wantSnapshotLogB: 0},
 		{name: "small limit passes", limit: 16 * 1024, wantLimit: 16 * 1024, wantSnapshotLogB: 8 * 1024},
 		{name: "large limit passes", limit: 64 << 20, wantLimit: 64 << 20, wantSnapshotLogB: 32 << 20},
+		// Half of a one-byte limit is 0, which turns the trigger off; every
+		// set limit gets a trigger of at least 1.
+		{name: "one-byte limit gets trigger 1", limit: 1, wantLimit: 1, wantSnapshotLogB: 1},
+		{name: "two-byte limit gets trigger 1", limit: 2, wantLimit: 2, wantSnapshotLogB: 1},
+		{name: "three-byte limit gets trigger 1", limit: 3, wantLimit: 3, wantSnapshotLogB: 1},
 	}
 	for _, tc := range shardCases {
 		t.Run("shard/"+tc.name, func(t *testing.T) {
@@ -97,11 +102,22 @@ func TestLogMemoryLimits_ZeroNoLimitAndFloor(t *testing.T) {
 		})
 	}
 
+	// Trigger 1 under a one-byte limit is the only exception to the rule.
+	for _, tc := range []struct{ limit, trigger uint64 }{{1, 2}, {2, 2}, {2, 3}} {
+		c := Config{ShardID: 1, ReplicaID: 1, MaxInMemLogSize: tc.limit, SnapshotLogBytes: tc.trigger}
+		c.SetDefaults()
+		var ve *ValidationError
+		if err := c.Validate(); !errors.As(err, &ve) || ve.Field != "SnapshotLogBytes" {
+			t.Fatalf("Validate(MaxInMemLogSize=%d, SnapshotLogBytes=%d) = %v, want a SnapshotLogBytes ValidationError", tc.limit, tc.trigger, err)
+		}
+	}
+
 	passCases := []struct {
 		name             string
 		limit            uint64
 		snapshotLogBytes uint64
 	}{
+		{name: "1 with a one-byte limit", limit: 1, snapshotLogBytes: 1},
 		{name: "NoLimit with a set limit", limit: 64 << 20, snapshotLogBytes: NoLimit},
 		{name: "below the limit", limit: 64 << 20, snapshotLogBytes: 64<<20 - 1},
 		{name: "any value with limit 0", limit: 0, snapshotLogBytes: 1 << 40},

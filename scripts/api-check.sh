@@ -1,9 +1,9 @@
 #!/bin/sh
-# api-check.sh -- compare each public package's exported API with apidiff against the last release tag (or API_BASE); exit 0 compatible or allowed, 1 incompatible, 2 could not run.
+# api-check.sh -- compare each public package's exported API with apidiff against the last release or candidate tag (or API_BASE); exit 0 compatible or allowed, 1 incompatible, 2 could not run.
 
 set -eu
 
-cd "$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+cd "$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
 root=$(pwd)
 
 GOWORK=off
@@ -21,7 +21,13 @@ command -v git >/dev/null 2>&1 || fail "no git on PATH; refusing to report a pas
 
 base=${API_BASE:-}
 if [ -z "$base" ]; then
-	base=$(git describe --tags --abbrev=0 --match 'v[0-9]*' HEAD 2>/dev/null || true)
+	# v1.0.N-alpha tags are cut automatically from main, so one of them already
+	# holds the change to report. An alpha is the base only when no release or
+	# candidate is reachable.
+	base=$(git describe --tags --abbrev=0 --match 'v[0-9]*' --exclude '*-alpha*' HEAD 2>/dev/null || true)
+	if [ -z "$base" ]; then
+		base=$(git describe --tags --abbrev=0 --match 'v[0-9]*' HEAD 2>/dev/null || true)
+	fi
 fi
 if [ -z "$base" ]; then
 	echo "api-check: no release tag (v*) is reachable from HEAD; there is no released API to compare against"
@@ -100,6 +106,58 @@ for mod in $API_MODULES; do
 done
 
 cd "$root"
+
+# An approved change: while VERSION and the base are both pre-releases of a
+# version up to v1.1.0, the first stable version, a line
+# "<base> <package> <apidiff line>" in the tracked list
+# scripts/api-approved.txt lets that one
+# change pass against that one base. A final version and a pre-release of a
+# later version honour no entry.
+# An entry for this base that apidiff does not report fails, whatever VERSION
+# is and even when nothing is reported, so the list never outlives the change
+# it names.
+# Only the tracked list is read, so an approval is always a reviewed change
+# to the tree, never a setting of the environment the check runs in.
+approved=scripts/api-approved.txt
+
+# before_first_stable succeeds when $1 is a pre-release of 0.x.y, 1.0.x or
+# 1.1.0.
+before_first_stable() {
+	core=${1%%-*}
+	case $1 in
+	"$core-"?*) ;;
+	*) return 1 ;;
+	esac
+	case $core in
+	*[!0-9.]* | *.*.*.*) return 1 ;;
+	0.*.* | 1.0.* | 1.1.0) return 0 ;;
+	esac
+	return 1
+}
+approvals_apply=0
+if before_first_stable "$version" && before_first_stable "${base#v}"; then
+	approvals_apply=1
+fi
+awk '/^- /{print pkg " " $0; next} {pkg=$0}' "$report" | sort -u >"$tmp/changes"
+: >"$tmp/listed"
+if [ -f "$approved" ]; then
+	awk -v b="$base" '$1 == b {sub(/^[^ ]+ /, ""); print}' "$approved" | sort -u >"$tmp/listed"
+fi
+if [ "$approvals_apply" -eq 1 ]; then
+	comm -23 "$tmp/changes" "$tmp/listed" >"$tmp/unapproved"
+else
+	cp "$tmp/changes" "$tmp/unapproved"
+	if [ "$incompatible" -ne 0 ] && [ -s "$approved" ]; then
+		echo "api-check: VERSION $version and the base $base are not both pre-releases of a version up to v1.1.0, so $approved is not honoured"
+	fi
+fi
+comm -13 "$tmp/changes" "$tmp/listed" >"$tmp/stale"
+if [ -s "$tmp/stale" ]; then
+	echo "api-check: FAIL: $approved approves changes against $base that are not reported; remove them:" >&2
+	cat "$tmp/stale" >&2
+	exit 1
+fi
+
 if [ "$incompatible" -eq 0 ]; then
 	echo "api-check: the exported API is compatible with $base"
 	exit 0
@@ -115,5 +173,11 @@ if [ "$new_major" -gt "$base_major" ]; then
 	echo "api-check: VERSION $version is a new major over $base, so these are permitted"
 	exit 0
 fi
+if [ ! -s "$tmp/unapproved" ]; then
+	echo "api-check: every incompatible change since $base is approved in $approved"
+	exit 0
+fi
+echo "api-check: not approved:"
+cat "$tmp/unapproved"
 echo "api-check: FAIL: an incompatible change after v1.0.0 needs a new major; VERSION is $version and the base is $base" >&2
 exit 1

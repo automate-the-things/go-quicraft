@@ -5,6 +5,7 @@ package host_test
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -13,6 +14,7 @@ import (
 	quicraft "github.com/jeremyhahn/go-quicraft/pkg"
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
+	"github.com/jeremyhahn/go-quicraft/test/applyorder"
 	"github.com/jeremyhahn/go-quicraft/test/testpki"
 )
 
@@ -79,7 +81,7 @@ func (l *quiesceLog) since(campaigns, leaders int) ([]config.EventShardInfo, []c
 // each Host reporting election events into its own quiesceLog.
 func newQuiesceCluster(t *testing.T, logs []*quiesceLog, ms []*quiesceMetrics) *testCluster {
 	t.Helper()
-	assertApplyOrder(t)
+	applyorder.Assert(t)
 
 	n := len(logs)
 	ca := testpki.NewCA(t)
@@ -136,6 +138,15 @@ type quiesceMetrics struct {
 	heartbeatsReceived atomic.Uint64
 	quiesceSent        atomic.Uint64
 	quiesceReceived    atomic.Uint64
+
+	mu       sync.Mutex
+	arrivals []quiesceCadence // one per Quiesce received, in order
+}
+
+// quiesceCadence is a heartbeat count and the time it was taken.
+type quiesceCadence struct {
+	start time.Time
+	count uint64
 }
 
 // IncMessagesSent counts the shard's Quiesce sends.
@@ -145,7 +156,8 @@ func (m *quiesceMetrics) IncMessagesSent(shardID, _ uint64, msgType uint64) {
 	}
 }
 
-// IncMessagesReceived counts the shard's Heartbeat and Quiesce receipts.
+// IncMessagesReceived counts the shard's Heartbeat and Quiesce receipts and
+// records the heartbeat count at each Quiesce.
 func (m *quiesceMetrics) IncMessagesReceived(shardID, _ uint64, msgType uint64) {
 	if shardID != quiesceShard {
 		return
@@ -154,8 +166,24 @@ func (m *quiesceMetrics) IncMessagesReceived(shardID, _ uint64, msgType uint64) 
 	case proto.Heartbeat:
 		m.heartbeatsReceived.Add(1)
 	case proto.Quiesce:
+		// The arrival is recorded first, so a reader that sees the counter
+		// finds it.
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		m.arrivals = append(m.arrivals, quiesceCadence{start: time.Now(), count: m.heartbeatsReceived.Load()})
 		m.quiesceReceived.Add(1)
 	}
+}
+
+// quiesceArrival returns the first Quiesce received after a snapshot that
+// counted n of them, or false when there is none.
+func (m *quiesceMetrics) quiesceArrival(n uint64) (quiesceCadence, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if n >= uint64(len(m.arrivals)) {
+		return quiesceCadence{}, false
+	}
+	return m.arrivals[n], true
 }
 
 // quiesceCounts is a point-in-time copy of every host's quiesceMetrics.
@@ -199,21 +227,40 @@ func assertActiveCadence(t *testing.T, c *testCluster, ms []*quiesceMetrics, lea
 	}
 }
 
-// quiesceCadenceWindow is how long assertQuiesced watches the followers'
-// heartbeats once the leader has broadcast Quiesce. An active leader
+// quiesceCadenceWindow is how long each follower's heartbeats must stay
+// suppressed for assertQuiesced once the leader has broadcast Quiesce. An active leader
 // heartbeats each follower every heartbeat RTT (one tick), about
 // 3*testElectionRTT heartbeats per follower in the window; a quiesced leader
 // sends one liveness probe per follower per quiesceLivenessInterval, which is
 // longer than the window, so at most one per follower falls inside it.
 const quiesceCadenceWindow = 3 * quiesceElectionTimeout
 
+// quiesceEntryRounds is how many heartbeat rounds a leader sends on the tick it
+// enters quiesce (tickLeader in pkg/internal/raft): the normal round, due every
+// tick at the default HeartbeatRTT, and the entry round after Quiesce.
+const quiesceEntryRounds = 2
+
+// quiesceMaxHeartbeats is the most heartbeats a follower may receive in the
+// time elapsed since its Quiesce arrived: the entry tick's rounds, which can
+// arrive after Quiesce, and the liveness probes, one per
+// quiesceLivenessInterval. A span holds at most one probe more than the whole
+// intervals in it; the leader entered quiesce an unknown time before the span
+// began, so that one is allowed.
+func quiesceMaxHeartbeats(elapsed time.Duration) uint64 {
+	return quiesceEntryRounds + uint64(elapsed/quiesceLivenessInterval) + 1
+}
+
 // assertQuiesced waits until the shard has entered quiesce since snap and
 // then checks the heartbeat cadence is suppressed. Entry is observed as the
 // leader sending a Quiesce message to every live follower and every live
 // follower receiving one; suppression as every live follower receiving at
-// most one heartbeat over quiesceCadenceWindow. With Quiesce off,
-// or its configuration not reaching the raft layer, no Quiesce message is
-// ever sent and the wait fails.
+// most one heartbeat over a full quiesceCadenceWindow, within
+// quiesceLivenessInterval of entry. Until then no follower may receive more
+// than quiesceMaxHeartbeats from the moment its Quiesce arrives, so a leader
+// that goes on with its normal cadence for a while fails even if it falls
+// silent in time. With Quiesce off, or its configuration
+// not reaching the raft layer, no Quiesce message is ever sent and the first
+// wait fails.
 func assertQuiesced(t *testing.T, c *testCluster, ms []*quiesceMetrics, snap quiesceCounts, leaderIdx int, phase string) {
 	t.Helper()
 	live := c.liveNodeIndexes()
@@ -223,36 +270,80 @@ func assertQuiesced(t *testing.T, c *testCluster, ms []*quiesceMetrics, snap qui
 			followers++
 		}
 	}
+	// entered holds each follower's heartbeat count when its first Quiesce
+	// since snap arrived. It never restarts.
+	entered := make(map[int]quiesceCadence, followers)
 	waitForConditionDiag(t, quiesceIdle+quiesceCadenceWindow,
 		phase+": the leader broadcasts Quiesce and every live follower receives it",
 		func() bool {
-			if ms[leaderIdx].quiesceSent.Load()-snap.quiesceSent[leaderIdx] < uint64(followers) {
-				return false
-			}
 			for _, i := range live {
-				if i != leaderIdx && ms[i].quiesceReceived.Load() == snap.quiesceReceived[i] {
-					return false
+				if i == leaderIdx {
+					continue
+				}
+				if arrival, ok := ms[i].quiesceArrival(snap.quiesceReceived[i]); ok {
+					entered[i] = arrival
 				}
 			}
-			return true
+			return len(entered) == followers &&
+				ms[leaderIdx].quiesceSent.Load()-snap.quiesceSent[leaderIdx] >= uint64(followers)
 		},
 		func() string {
 			return fmt.Sprintf("now %+v, since %+v\n%s",
 				quiesceMetricsSnapshot(ms), snap, shardStateDump(c, quiesceShard))
 		},
 	)
-	before := quiesceMetricsSnapshot(ms)
-	time.Sleep(quiesceCadenceWindow)
-	after := quiesceMetricsSnapshot(ms)
+	// On its entry tick the leader sends its normal heartbeat round, Quiesce,
+	// and one more heartbeat round. Heartbeats travel on their own stream, so
+	// Quiesce can be counted before both, and nothing marks their arrival.
+	// Each follower's window therefore starts again whenever a second
+	// heartbeat lands in it. One is allowed: a liveness probe may fall in it.
+	// The restarts forget what they discard; entered bounds the total.
+	windows := make(map[int]quiesceCadence, followers)
+	restart := func(i int) {
+		// The count is read first, so no heartbeat after start is missed.
+		count := ms[i].heartbeatsReceived.Load()
+		windows[i] = quiesceCadence{start: time.Now(), count: count}
+	}
 	for _, i := range live {
-		if i == leaderIdx {
-			continue
-		}
-		if got := after.heartbeatsReceived[i] - before.heartbeatsReceived[i]; got > 1 {
-			t.Fatalf("%s: follower host[%d] received %d heartbeats from the quiesced leader in %v, want at most 1 (one liveness probe)",
-				phase, i, got, quiesceCadenceWindow)
+		if i != leaderIdx {
+			restart(i)
 		}
 	}
+	waitForConditionDiag(t, quiesceLivenessInterval,
+		fmt.Sprintf("%s: heartbeat cadence suppressed: every live follower receives at most 1 heartbeat from the quiesced leader over %v",
+			phase, quiesceCadenceWindow),
+		func() bool {
+			quiet := true
+			for i, e := range entered {
+				got := ms[i].heartbeatsReceived.Load() - e.count
+				elapsed := time.Since(e.start)
+				if limit := quiesceMaxHeartbeats(elapsed); got > limit {
+					t.Fatalf("%s: follower host[%d] received %d heartbeats in the %v after its Quiesce, want at most %d (%d entry rounds and the liveness probes)\n%s",
+						phase, i, got, elapsed, limit, quiesceEntryRounds, shardStateDump(c, quiesceShard))
+				}
+			}
+			for i, w := range windows {
+				age := time.Since(w.start)
+				if ms[i].heartbeatsReceived.Load()-w.count > 1 {
+					restart(i)
+					quiet = false
+				} else if age < quiesceCadenceWindow {
+					quiet = false
+				}
+			}
+			return quiet
+		},
+		func() string {
+			var b strings.Builder
+			for _, i := range live {
+				if w, ok := windows[i]; ok {
+					fmt.Fprintf(&b, "follower host[%d]: %d heartbeats in its current window of %v\n",
+						i, ms[i].heartbeatsReceived.Load()-w.count, time.Since(w.start))
+				}
+			}
+			return b.String() + shardStateDump(c, quiesceShard)
+		},
+	)
 	t.Logf("%s: quiesce entered; heartbeat cadence suppressed over %v", phase, quiesceCadenceWindow)
 }
 
@@ -341,7 +432,7 @@ func proposeWithin(t *testing.T, c *testCluster, idx int, key, value string, bud
 	ctx, cancel := context.WithTimeout(context.Background(), budget)
 	defer cancel()
 	//quicraft:direct-propose the caller names the leader it just observed
-	rs, err := c.hosts[idx].Propose(ctx, quiesceShard, encodeKVPut(key, value))
+	rs, err := c.hosts[idx].Propose(ctx, quiesceShard, applyorder.EncodeKVPut(key, value))
 	if err != nil {
 		t.Fatalf("Propose(%s) through host[%d]: %v", key, idx, err)
 	}
@@ -370,6 +461,40 @@ func proposeWithin(t *testing.T, c *testCluster, idx int, key, value string, bud
 // behaviour on three Hosts over the real QUIC transport: an idle shard
 // keeps its leader without elections, wakes on the next proposal and read,
 // and a quiesced follower still elects a new leader when the leader dies.
+// TestQuiesceMetrics_BaselineIsTakenWhenQuiesceArrives checks that each
+// Quiesce keeps the heartbeat count of its own arrival, whatever arrives
+// before it is read.
+func TestQuiesceMetrics_BaselineIsTakenWhenQuiesceArrives(t *testing.T) {
+	m := &quiesceMetrics{}
+	receive := func(shardID, msgType uint64, n int) {
+		for range n {
+			m.IncMessagesReceived(shardID, 1, msgType)
+		}
+	}
+	receive(quiesceShard, proto.Heartbeat, 3)
+	receive(quiesceShard, proto.Quiesce, 1)
+	receive(quiesceShard, proto.Heartbeat, 2)
+	receive(quiesceShard+1, proto.Quiesce, 1) // another shard's: no arrival
+	receive(quiesceShard, proto.Quiesce, 1)
+	receive(quiesceShard, proto.Heartbeat, 1)
+
+	for n, want := range []uint64{3, 5} {
+		got, ok := m.quiesceArrival(uint64(n))
+		if !ok || got.count != want || got.start.IsZero() {
+			t.Errorf("quiesceArrival(%d) = %+v, %v, want count %d and its arrival time", n, got, ok, want)
+		}
+	}
+	if got, ok := m.quiesceArrival(2); ok {
+		t.Errorf("quiesceArrival(2) = %+v, want none: two Quiesce messages of the shard arrived", got)
+	}
+	if got := m.heartbeatsReceived.Load(); got != 6 {
+		t.Errorf("heartbeatsReceived = %d, want 6", got)
+	}
+	if got := m.quiesceReceived.Load(); got != 2 {
+		t.Errorf("quiesceReceived = %d, want 2", got)
+	}
+}
+
 func TestQuiesce_IdleShardKeepsLeaderAndWakes(t *testing.T) {
 	logs := []*quiesceLog{{}, {}, {}}
 	ms := []*quiesceMetrics{{}, {}, {}}

@@ -15,7 +15,9 @@
 package engine
 
 import (
+	"context"
 	"errors"
+	"io"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -346,6 +348,62 @@ func TestRecoveryRedrive_PoolBusyDoesNotStorm(t *testing.T) {
 	}
 }
 
+// TestRecoveryRedrive_DeferSnapshotRecoveryCountsNoAttempt pins that a receive
+// handing its recovery to the re-drive (a save held the slot past its retry
+// budget) arms a re-drive without consuming any of the episode's attempts,
+// however often it is called.
+func TestRecoveryRedrive_DeferSnapshotRecoveryCountsNoAttempt(t *testing.T) {
+	node, peer := newRecoveryTestNode(t, 1, 1, newSnapshotTestSnapshotter(0))
+	installSnapshotIntoLog(t, node, peer, redriveSnapshotIndex, 7)
+	e := &Engine{workSignal: NewWorkSignal(1)}
+
+	for range 2 * maxRecoveryAttempts {
+		if !e.DeferSnapshotRecovery(node) {
+			t.Fatal("DeferSnapshotRecovery refused a node holding an adopted snapshot")
+		}
+	}
+	node.redrive.mu.Lock()
+	rejected, armed := node.redrive.rejected, node.redrive.armed.Load()
+	node.redrive.mu.Unlock()
+	if !armed {
+		t.Fatal("DeferSnapshotRecovery armed no re-drive")
+	}
+	if rejected != 0 {
+		t.Fatalf("rejected = %d after deferred recoveries, want 0: nothing ran", rejected)
+	}
+	if !e.workSignal.HasWork(0) {
+		t.Fatal("DeferSnapshotRecovery did not wake the node's step worker")
+	}
+}
+
+// TestRecoveryRedrive_DeferSnapshotRecoveryLeavesIdleAndStoppedNodesAlone pins
+// that a node holding no adopted snapshot, or one that has stopped, is not
+// armed.
+func TestRecoveryRedrive_DeferSnapshotRecoveryLeavesIdleAndStoppedNodesAlone(t *testing.T) {
+	e := &Engine{workSignal: NewWorkSignal(1)}
+
+	idle, _ := newRecoveryTestNode(t, 1, 1, newSnapshotTestSnapshotter(0))
+	if e.DeferSnapshotRecovery(idle) {
+		t.Fatal("DeferSnapshotRecovery armed a node holding no adopted snapshot")
+	}
+	if idle.redrive.pending() {
+		t.Fatal("a node holding no adopted snapshot was left armed")
+	}
+
+	stopped, peer := newRecoveryTestNode(t, 2, 1, newSnapshotTestSnapshotter(0))
+	installSnapshotIntoLog(t, stopped, peer, redriveSnapshotIndex, 7)
+	stopped.Stop()
+	if e.DeferSnapshotRecovery(stopped) {
+		t.Fatal("DeferSnapshotRecovery armed a stopped node")
+	}
+	if stopped.redrive.pending() {
+		t.Fatal("a stopped node was left armed")
+	}
+	if e.DeferSnapshotRecovery(nil) {
+		t.Fatal("DeferSnapshotRecovery armed a nil node")
+	}
+}
+
 // rejectingCallback runs onRejected inside OnSnapshotRejected, on whatever
 // goroutine reports the rejection.
 type rejectingCallback struct {
@@ -390,6 +448,92 @@ func TestRecoveryRedrive_FastRejectionIsNotDisarmed(t *testing.T) {
 	if !node.redrive.pending() {
 		t.Fatal("a rejection that landed after the re-drive was published re-armed it, " +
 			"and the submitter then disarmed it: the node holds entries with no re-drive owed")
+	}
+}
+
+// blockingRecoverSnapshotter holds its first RecoverFromSnapshot until release
+// is closed, having closed entered once the restore began.
+type blockingRecoverSnapshotter struct {
+	*snapshotTestSnapshotter
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (s *blockingRecoverSnapshotter) RecoverFromSnapshot(ctx context.Context, r io.Reader, stopC <-chan struct{}) error {
+	s.once.Do(func() {
+		close(s.entered)
+		<-s.release
+	})
+	return s.snapshotTestSnapshotter.RecoverFromSnapshot(ctx, r, stopC)
+}
+
+// TestRecoveryRedrive_OlderRecoveryLeavesNewerOneOwed: a recovery that
+// completes for an older snapshot leaves the recovery of a newer snapshot,
+// adopted by raft and handed to the re-drive while the older one was being
+// restored, owed: the step worker's re-drive alone brings the state machine to
+// the newer index, with no further delivery.
+func TestRecoveryRedrive_OlderRecoveryLeavesNewerOneOwed(t *testing.T) {
+	_, restore := captureLogOutput(t)
+	t.Cleanup(restore)
+
+	var wg sync.WaitGroup
+	stopC := make(chan struct{})
+	t.Cleanup(wg.Wait)
+	t.Cleanup(func() { close(stopC) })
+
+	const newer = 2 * redriveSnapshotIndex
+	db := newSnapshotTestLogDB()
+	seedRecoverableSnapshot(t, db, 1, 1, redriveSnapshotIndex, 7, redriveSnapshotIndex)
+	ss := &blockingRecoverSnapshotter{
+		snapshotTestSnapshotter: newSnapshotTestSnapshotter(0),
+		entered:                 make(chan struct{}),
+		release:                 make(chan struct{}),
+	}
+	node, peer := newRecoveryTestNode(t, 1, 1, ss)
+	installSnapshotIntoLog(t, node, peer, redriveSnapshotIndex, 7)
+	cb := newTestCallback()
+	pool := newSnapshotPool(1, db, nil, cb, NewWorkSignal(1), stopC, nil)
+	pool.start(&wg)
+	sw := newStepWorker(0, time.Millisecond, newTestSender(), NewWorkSignal(1), nil, cb, make(chan struct{}), nil)
+	sw.snapshots = pool
+	e := &Engine{workSignal: NewWorkSignal(1)}
+
+	if !node.TryStartSnapshot() {
+		t.Fatal("fixture: snapshot slot busy")
+	}
+	if err := pool.requestRecovery(1, 1, node); err != nil {
+		t.Fatalf("requestRecovery: %v", err)
+	}
+	select {
+	case <-ss.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the older snapshot's restore never began")
+	}
+
+	// While the older snapshot is restored, raft adopts a newer one, whose
+	// record is written after the older one was chosen, and the receive that
+	// delivered it finds the slot held and defers its recovery.
+	installSnapshotIntoLog(t, node, peer, newer, 8)
+	seedRecoverableSnapshot(t, db, 1, 1, newer, 8, newer)
+	if !e.DeferSnapshotRecovery(node) {
+		t.Fatal("DeferSnapshotRecovery refused a node holding a newer adopted snapshot")
+	}
+	close(ss.release)
+
+	waitFor(t, 10*time.Second, 5*time.Millisecond, "the newer snapshot was never recovered", func() bool {
+		if node.LastApplied() == newer || node.IsFailed() {
+			return true
+		}
+		sw.redriveRecovery(node)
+		return false
+	})
+	waitRecoveryIdle(t, node)
+	if node.IsFailed() {
+		t.Fatal("the shard failed instead of recovering the newer snapshot")
+	}
+	if node.redrive.pending() {
+		t.Fatal("a re-drive is still owed after the newer snapshot was recovered")
 	}
 }
 

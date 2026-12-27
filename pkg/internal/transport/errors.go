@@ -80,11 +80,6 @@ var (
 	// receives a payload larger than MaxFrameSize.
 	ErrPayloadTooLarge = errors.New("transport: payload too large")
 
-	// ErrInsecure0RTT is returned when Enable0RTT is true but MTLSConfig
-	// is nil. QUIC 0-RTT data is replayable and must only be used with
-	// mutual TLS authentication to prevent unauthenticated replay attacks.
-	ErrInsecure0RTT = errors.New("transport: 0-RTT requires mTLS (MTLSConfig must be set)")
-
 	// ErrMTLSConfigRequired is returned when MTLSConfig is nil. QUIC
 	// transport requires mutual TLS authentication for all connections.
 	// Self-signed and unauthenticated modes are not supported.
@@ -183,6 +178,13 @@ const (
 	// a malformed proof frame, a hook error or a timeout. See
 	// verifyPeerOutbound and verifyPeerInbound (peerproof.go).
 	QUICErrPeerProof quic.ApplicationErrorCode = 0xA
+
+	// QUICErrMemberClosed closes every connection, inbound, outbound, draining
+	// or still in its peer-verification exchange, that presents the node
+	// identity a CloseMember call names. The member stays a member: its next
+	// connection runs the handshake and the peer proof again. Sent with the
+	// redacted reason. See CloseMember.
+	QUICErrMemberClosed quic.ApplicationErrorCode = 0xB
 )
 
 // closeReasonRedacted is the CONNECTION_CLOSE reason phrase used for every
@@ -206,6 +208,11 @@ const (
 // cost the peer the ability to tell a policy close from a resource limit — so
 // this narrows the disclosure to its coarsest form rather than removing it.
 const closeReasonRedacted = ""
+
+// errMemberClosed is the cause of a dial whose connection CloseMember closed
+// while its peer proof exchange ran. It is not a refusal and is not
+// remembered: the next send dials again at once.
+var errMemberClosed = errors.New("transport: connection closed by CloseMember before it was pooled")
 
 // Stream-level QUIC error codes, sent in STOP_SENDING / RESET_STREAM frames
 // via Stream.CancelRead / Stream.CancelWrite. These are distinct from the
@@ -461,8 +468,9 @@ const (
 	// PeerVerificationRefusedByPeer means the peer closed the connection with
 	// QUICErrPeerProof.
 	PeerVerificationRefusedByPeer
-	// PeerVerificationZeroRTT means the connection used 0-RTT.
-	PeerVerificationZeroRTT
+	// The value 8 is reserved: it named a removed reason, and the reasons after
+	// it keep their numbers.
+	_
 	// PeerVerificationNoBinding means the connection's TLS state gives no
 	// exporter value or no verified peer chain.
 	PeerVerificationNoBinding
@@ -485,8 +493,6 @@ func (r PeerVerificationReason) String() string {
 		return "timed out"
 	case PeerVerificationRefusedByPeer:
 		return "refused by the peer"
-	case PeerVerificationZeroRTT:
-		return "connection used 0-RTT"
 	case PeerVerificationNoBinding:
 		return "no exporter value or verified chain"
 	default:

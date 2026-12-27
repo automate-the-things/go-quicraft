@@ -27,7 +27,9 @@ type IStateMachine interface {
 	Lookup(query interface{}) (interface{}, error)
 
 	// SaveSnapshot writes the entire state to the writer. The fc parameter
-	// allows registering external snapshot files (no-op in QuicRaft).
+	// allows registering external snapshot files, which QuicRaft does not
+	// support: adding a file fails the snapshot with
+	// ErrSnapshotFilesNotSupported rather than ignoring the file.
 	// The stopper channel signals cancellation.
 	SaveSnapshot(w io.Writer, fc ISnapshotFileCollection, stopper <-chan struct{}) error
 

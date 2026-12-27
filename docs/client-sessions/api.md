@@ -1,7 +1,7 @@
 # Client Sessions — API
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg/session.go` and the `Host`
-> session methods · Last verified: 2026-10-13
+> session methods · Last verified: 2026-12-23
 > Conflicts with this document are defects. Fix them here first.
 
 ## Transport coverage
@@ -28,7 +28,7 @@ func (h *Host) RegisterSession(ctx context.Context, session *Session) (*Session,
 |---|---|
 | Request | the shard; for the owner form, the embedder's principal ID; for `RegisterSession`, a session built with `NewSession` or `NewSessionWithOwner` |
 | Response | a registered `*Session`, ready for its first proposal |
-| Errors | `ErrSessionsUnsupportedOnDisk`; `*SessionError` wrapping `ErrInvalidOperation` when the shard refused the registration (shard full, owner at its cap, or the client ID already registered); `*SessionError` wrapping `ErrInvalidSession` for a zero client ID (`RegisterSession`); `ErrInvalidSession` for a nil session; the proposal errors below; `ErrTimeout` or `ErrCanceled` |
+| Errors | `ErrSessionsUnsupportedOnDisk`; `*SessionError` wrapping `ErrInvalidOperation` when the shard refused the registration (shard full, owner at its cap, or the client ID already registered); `*SessionError` wrapping `ErrInvalidSession` for a zero client ID or the reserved `sm.ResultSessionExpired` (`RegisterSession`; `NewSession` never draws either); `ErrInvalidOperation`, unwrapped and before anything is proposed, on a witness, which keeps no session table, and on a replica the membership lists as a witness although it was started as a full replica; `ErrInvalidSession` for a nil session (`RegisterSession`); `*HostInitError` wrapping `ErrEntropyDegenerate` when the system CSPRNG returns only zeros (`NewSession`, `NewSessionWithOwner`); the proposal errors below; `ErrTimeout` or `ErrCanceled` |
 | Permission | none; `ClientID` and `OwnerID` are not authenticated by this library |
 
 `NewSession` draws the client ID from the system CSPRNG (never zero) and
@@ -36,6 +36,11 @@ registers it through the log, so it can fail like any proposal and blocks until
 the registration is applied or `ctx` ends. `RegisterSession` registers a
 caller-chosen client ID, which is how a client that persists its ID survives its
 own restart.
+
+A witness keeps no session table, so it refuses these calls and `CloseSession`
+at once with `ErrInvalidOperation`: it would never apply the entry its caller
+waits for. So does a replica the membership lists as a witness although it was started as a full replica.
+The refusal leaves the caller's session as it was. Call the session API on a full replica.
 
 ### Propose under a session
 
@@ -48,28 +53,34 @@ func (h *Host) SyncProposeWithSession(ctx context.Context, session *Session, cmd
 |---|---|
 | Request | a registered session and the command |
 | Response | a `*RequestState` (async) or the `sm.Result` (sync) |
-| Errors at submit | `ErrSessionBusy` (another proposal is in flight on this session; `Temporary`), `ErrInvalidSession` (a no-op, unregistered or wrong-shard session), `ErrSessionsUnsupportedOnDisk`, `ErrInvalidOperation` (on a witness), `*EntryTooLargeError`, `ErrDiskFull`, `ErrBarrierSealed`, `*NotLeaderError`, `ErrClosed`, `ErrDraining`, and the other proposal errors in [`../multi-group-host/api.md`](../multi-group-host/api.md) |
+| Errors at submit | `ErrSessionBusy` (another proposal is in flight on this session; `Temporary`), `ErrInvalidSession` (a no-op, unregistered or wrong-shard session), `ErrSessionsUnsupportedOnDisk`, `ErrInvalidOperation` (on a witness, or on a replica the membership lists as a witness although it was started as a full replica), `*EntryTooLargeError`, `ErrDiskFull`, `ErrShardPaused`, `ErrBarrierSealed`, `*NotLeaderError`, `ErrClosed`, `ErrDraining`, and the other proposal errors in [`../multi-group-host/api.md`](../multi-group-host/api.md) |
 | Errors in the result | `*SessionExpiredError` (`errors.Is` matches `ErrSessionExpired`), or the proposal's own failure |
 | Permission | none |
 
 - A session serves one proposal at a time. `ProposeWithSession` reserves the
   session's current series for the returned `RequestState`; the reservation is
-  released by `session.ProposalCompleted()`, by an error result, or by
-  `RequestState.Release()`.
+  released by `session.ProposalCompleted()`, by an error result, by
+  `RequestState.Release()`, or at once when the submit itself is refused.
 - After a successful `ProposeWithSession` result, call
   `session.ProposalCompleted()` to advance the series. `SyncProposeWithSession`
   does this for you.
-- On error the session is unchanged, and retrying with the same session is safe:
-  if the first attempt was applied, the retry returns the cached result and the
-  state machine is not called again.
-- Every failure delivered after the proposal was handed to Raft is wrapped in
-  `*MaybeAppliedError`, so `MaybeApplied(err)` is true: a timeout or
-  cancellation of the caller's wait, a leadership change, a stopped or halted
-  shard (`ErrAborted`, `ErrClosed`, `ErrShardFailed`), and a persist, commit or
-  apply failure. `errors.Is`, `errors.As`, `Temporary` and `NotLeader` still
-  match the underlying error. A refusal before the hand-off (the submit errors
-  above, a full proposal queue) is definite. The same classification applies to
-  `NewSession`, `RegisterSession` and `CloseSession`, which are proposals.
+- On error the session is unchanged, and retrying the same command with the same
+  session is safe: if the first attempt was applied, the retry returns the
+  cached result and the state machine is not called again. Do not propose a
+  different command until the failed one has succeeded: it would reuse the
+  series and could get the first command's result without being applied.
+- A failure that leaves open whether the entry was or will be applied is wrapped
+  in `*MaybeAppliedError`, so `MaybeApplied(err)` is true: a timeout or cancellation of the caller's wait, a
+  leadership change, a stopped or halted shard (`ErrAborted`, `ErrClosed`,
+  `ErrShardFailed`), and a persist, commit or apply failure. A wait that ends
+  while the proposal is still queued counts too. `errors.Is`,
+  `errors.As`, `Temporary` and `NotLeader` still match the underlying error. A
+  refusal before the hand-off (the submit errors above, a full proposal queue)
+  is definite, and so is one by Raft before it appends the entry: no leader is
+  known, or a leadership transfer is in progress. The same classification applies to `NewSession`,
+  `RegisterSession` and `CloseSession`, which are proposals. The two exceptions
+  are `*SessionExpiredError` and the `*SessionError` of a refused registration:
+  they are definite for that entry and say nothing about an earlier attempt.
 - A no-op session is refused here with `ErrInvalidSession`. Propose without a
   session using `Propose` or `SyncPropose`.
 
@@ -81,8 +92,12 @@ func (h *Host) CloseSession(ctx context.Context, shardID uint64, session *Sessio
 
 Proposes the unregister entry and returns a `RequestState` that completes when
 it is applied, releasing the session's cache and owner slot. Errors:
-`ErrSessionsUnsupportedOnDisk`, `ErrInvalidOperation` for a nil session,
-`ErrInvalidSession` for a no-op or wrong-shard session, and the proposal errors.
+`ErrSessionsUnsupportedOnDisk`, `ErrInvalidOperation` for a nil session and
+on a witness or a replica the membership lists as a witness although it was started as a full replica (nothing is
+proposed, and the session is unchanged),
+`ErrInvalidSession` for a no-op or wrong-shard session, and the proposal errors
+above. Registering and closing a session never return `ErrSessionBusy`,
+`*EntryTooLargeError` or `ErrDiskFull`.
 Unregistering a session the shard no longer has completes with
 `*SessionExpiredError`.
 
@@ -132,8 +147,9 @@ another proposal's cached result.
 `NewSession` and `NewSessionWithOwner` only construct the value;
 `Host.RegisterSession` registers it. `ValidForProposal` is false for a no-op
 session, a session on another shard, a session still at series 0 (constructed
-and never registered), and a session whose series is `SeriesIDForRegister` or
-`SeriesIDForUnregister` (registration not completed, or closed).
+and never registered), a session whose series is `SeriesIDForRegister` or
+`SeriesIDForUnregister` (registration not completed, or closed), and a session
+whose `RespondedTo` is above its series.
 
 ### Constants
 
@@ -159,13 +175,15 @@ const SessionSeriesIDForUnregister uint64 = math.MaxUint64
 | `ErrSessionsUnsupportedOnDisk` | the shard runs a `DiskStateMachine`; sessions are refused at every entry point |
 | `ErrSessionBusy` | the session already has a proposal in flight (`Temporary`) |
 | `ErrInvalidSession` | the session cannot be used for this call |
+| `ErrSessionPolicyMismatch` | the replica's `Config` disagrees with the shard's replicated session policy; returned by `StartShard`, or fails the shard of a joiner |
 | `*SessionError{ClientID, Op, Err}` | registration failed; `Err` says why |
-| `*SessionExpiredError{ShardID, ClientID}` | the shard had no session for this proposal (expired, closed, never registered, or a stale incarnation), or the response was already acknowledged and evicted; matches `ErrSessionExpired` |
+| `*SessionExpiredError{ShardID, ClientID}` | the shard had no session for this proposal (expired, closed or never registered), or the response was already acknowledged and evicted, or the session's response cache is full; matches `ErrSessionExpired` |
 
 ## Configuration
 
 Per shard on `config.Config`. All four are bootstrap seeds; the live policy is
-replicated in `proto.Membership` and fixed for the life of the shard.
+replicated in `proto.Membership` and fixed for the life of the shard. A replica
+started with other values is refused with `ErrSessionPolicyMismatch`.
 
 | Field | Default | Bounds |
 |---|---|---|
@@ -177,6 +195,6 @@ replicated in `proto.Membership` and fixed for the life of the shard.
 ## Versioning
 
 - The session fields are part of `proto.Entry`'s 68-byte fixed header and the
-  policy is part of `proto.Membership`. Both formats are pinned for the
-  pre-release period; see [`../wire-protocol/api.md`](../wire-protocol/api.md)
-  and [`../compatibility/`](../compatibility/architecture.md).
+  policy is part of `proto.Membership`. Both follow the
+  [format versioning](../compatibility/architecture.md#format-versioning) rule;
+  see also [`../wire-protocol/api.md`](../wire-protocol/api.md).

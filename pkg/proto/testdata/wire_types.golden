@@ -1,0 +1,57 @@
+# Wire types: the Message.Type, Entry.Type and ConfigChange.Type values
+# MarshalTo and UnmarshalFrom accept, probed from 0 to 1023, and each of
+# those with one higher bit set (a value valid only with two or more bits
+# above bit 9 set is not seen), and on a <kind>-name line each accepted
+# value with the name of its constant in pkg/proto. Regenerate with
+#   go test ./pkg/proto/ -run TestWireTypesGolden -update
+# A changed set or name needs a WireVersion bump; scripts/check-wire-version.sh
+# fails the release otherwise.
+message 0-29
+message-name 0 LocalTick
+message-name 1 Election
+message-name 2 LeaderHeartbeat
+message-name 3 ConfigChangeEvent
+message-name 4 NoOP
+message-name 5 Ping
+message-name 6 Pong
+message-name 7 Propose
+message-name 8 SnapshotStatus
+message-name 9 Unreachable
+message-name 10 CheckQuorum
+message-name 11 BatchedReadIndex
+message-name 12 Replicate
+message-name 13 ReplicateResp
+message-name 14 RequestVote
+message-name 15 RequestVoteResp
+message-name 16 InstallSnapshot
+message-name 17 Heartbeat
+message-name 18 HeartbeatResp
+message-name 19 ReadIndex
+message-name 20 ReadIndexResp
+message-name 21 Quiesce
+message-name 22 SnapshotReceived
+message-name 23 LeaderTransfer
+message-name 24 TimeoutNow
+message-name 25 RequestPreVote
+message-name 26 RequestPreVoteResp
+message-name 27 RateLimit
+message-name 28 LeaderExec
+message-name 29 LeaderExecResp
+entry 0-4,16-20
+entry-name 0 EntryNormal
+entry-name 1 EntryConfigChange
+entry-name 2 EntryEncodedEntry
+entry-name 3 EntryMetadata
+entry-name 4 EntryInitialMembership
+entry-name 16 EntryNormal|EntryCompressFlag
+entry-name 17 EntryConfigChange|EntryCompressFlag
+entry-name 18 EntryEncodedEntry|EntryCompressFlag
+entry-name 19 EntryMetadata|EntryCompressFlag
+entry-name 20 EntryInitialMembership|EntryCompressFlag
+config-change 0-5
+config-change-name 0 AddNode
+config-change-name 1 RemoveNode
+config-change-name 2 AddNonVoting
+config-change-name 3 AddWitness
+config-change-name 4 UpdateWitnessPolicy
+config-change-name 5 UpdateWireVersion

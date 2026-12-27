@@ -44,7 +44,7 @@ import (
 func startShardRecoveringFromSnapshot(t *testing.T, h *Host, index uint64) {
 	t.Helper()
 
-	snapDir := t.TempDir()
+	snapDir := testReplicaSnapshotDir(t, h.cfg.NodeHostDir, 1, 1, index)
 	if err := os.WriteFile(filepath.Join(snapDir, "snapshot.dat"),
 		[]byte{0, 0, 0, 0}, 0o600); err != nil {
 		t.Fatalf("writing the snapshot artifact: %v", err)

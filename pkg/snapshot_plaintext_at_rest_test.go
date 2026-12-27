@@ -177,9 +177,9 @@ func TestStartShard_LocalSnapshotRecovery_DecryptScratchIsUnnamed(t *testing.T) 
 	barrier := createTestBarrier(t)
 	db := newMockLogDB()
 	payload := atRestPayload()
-	dir := seedLocalSnapshot(t, db, v, barrier, 1, 1, 40, 3, payload)
-
 	cfg := testHostConfig(t)
+	dir := seedLocalSnapshot(t, cfg.NodeHostDir, db, v, barrier, 1, 1, 40, 3, payload)
+
 	spy := newNamedWriteSpyFS()
 	h, err := NewHost(cfg, WithLogDB(db), WithBarrier(barrier), WithoutTransport(), withSnapshotFS(spy))
 	if err != nil {
@@ -220,9 +220,9 @@ func TestStartShard_LocalSnapshotRecovery_FailedScratchUnlinkFailsStart(t *testi
 	barrier := createTestBarrier(t)
 	db := newMockLogDB()
 	payload := atRestPayload()
-	dir := seedLocalSnapshot(t, db, v, barrier, 1, 1, 40, 3, payload)
-
 	cfg := testHostConfig(t)
+	dir := seedLocalSnapshot(t, cfg.NodeHostDir, db, v, barrier, 1, 1, 40, 3, payload)
+
 	spy := unlinkRefusingSpyFS{namedWriteSpyFS: newNamedWriteSpyFS(), refused: new(atomic.Bool)}
 	h, err := NewHost(cfg, WithLogDB(db), WithBarrier(barrier), WithoutTransport(), withSnapshotFS(spy))
 	if err != nil {

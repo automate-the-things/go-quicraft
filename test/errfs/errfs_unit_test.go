@@ -246,6 +246,85 @@ func TestInjectedErrorMessagesIdentifyThemselves(t *testing.T) {
 	}
 }
 
+// TestCrashDropsWhatNoSyncMadeDurable drives the power-loss model: a write
+// made durable by a sync survives Crash, even when the sync came through
+// another handle of the file; unsynced bytes, an unsynced overwrite and a
+// file whose directory entry was never synced do not; and every operation
+// after Crash fails with ErrCrashed.
+func TestCrashDropsWhatNoSyncMadeDurable(t *testing.T) {
+	dir := t.TempDir()
+	efs := New(waldb.DefaultFS(), 0, nil).TrackCrash()
+	kept := filepath.Join(dir, "kept")
+	gone := filepath.Join(dir, "gone")
+
+	f, err := efs.OpenFile(kept, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatalf("OpenFile: %v", err)
+	}
+	if _, err := f.Write([]byte("durable")); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	// The data is synced through a second handle, the directory through a
+	// third: both count, as fsync of an inode does.
+	g, err := efs.OpenFile(kept, os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	if err := g.Sync(); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	d, err := efs.Open(dir)
+	if err != nil {
+		t.Fatalf("Open dir: %v", err)
+	}
+	if err := d.Sync(); err != nil {
+		t.Fatalf("dir Sync: %v", err)
+	}
+	_ = d.Close()
+	if _, err := g.WriteAt([]byte("X"), 0); err != nil {
+		t.Fatalf("WriteAt: %v", err)
+	}
+	if _, err := g.WriteAt([]byte("-lost"), 7); err != nil {
+		t.Fatalf("WriteAt tail: %v", err)
+	}
+
+	h, err := efs.OpenFile(gone, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatalf("OpenFile gone: %v", err)
+	}
+	if _, err := h.Write([]byte("never named")); err != nil {
+		t.Fatalf("Write gone: %v", err)
+	}
+	if err := h.Sync(); err != nil {
+		t.Fatalf("Sync gone: %v", err)
+	}
+
+	if err := efs.Crash(); err != nil {
+		t.Fatalf("Crash: %v", err)
+	}
+	got, err := os.ReadFile(kept)
+	if err != nil {
+		t.Fatalf("ReadFile kept: %v", err)
+	}
+	if string(got) != "durable" {
+		t.Fatalf("kept after Crash = %q, want %q", got, "durable")
+	}
+	if _, err := os.Stat(gone); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("Stat gone after Crash: err=%v, want not exist", err)
+	}
+	if _, err := g.Write([]byte("after")); !errors.Is(err, ErrCrashed) {
+		t.Fatalf("Write after Crash: err=%v, want ErrCrashed", err)
+	}
+	if _, err := efs.Stat(kept); !errors.Is(err, ErrCrashed) {
+		t.Fatalf("Stat after Crash: err=%v, want ErrCrashed", err)
+	}
+	_ = g.Close()
+	_ = h.Close()
+}
+
 // contains is a substring check kept local so this file needs no extra imports.
 func contains(s, sub string) bool {
 	for i := 0; i+len(sub) <= len(s); i++ {

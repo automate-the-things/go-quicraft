@@ -25,8 +25,20 @@ import (
 const rowJobTests = "testdata/row-job-tests.py"
 
 func TestRowJobCases(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skipf("git not found; %s needs it", rowJobTests)
 	}
 	runTemplateTests(t, rowJobTests)
+}
+
+// TestRowJobCasesIgnoreCallerGitDir runs the Row job's test with GIT_DIR set
+// to an empty directory: every git command of the script must run in its own
+// temporary repository, not in the one the caller's environment names.
+func TestRowJobCasesIgnoreCallerGitDir(t *testing.T) {
+	t.Parallel()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skipf("git not found; %s needs it", rowJobTests)
+	}
+	runTemplateTests(t, rowJobTests, "GIT_DIR="+t.TempDir())
 }

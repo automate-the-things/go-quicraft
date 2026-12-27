@@ -112,6 +112,15 @@ func TestImportSnapshot_RejectsMalformedArtifactHeader(t *testing.T) {
 			wantReason: "bad magic",
 		},
 		{
+			name: "unsupported version",
+			artifact: func() []byte {
+				b := artifactHeaderBytes(0)
+				binary.LittleEndian.PutUint32(b[8:12], snapshotArtifactVersion+1)
+				return b
+			}(),
+			wantReason: "unsupported version",
+		},
+		{
 			name:       "membership length exceeds maximum",
 			artifact:   artifactHeaderBytes(maxSnapshotArtifactMembLen + 1),
 			wantReason: "exceeds maximum",

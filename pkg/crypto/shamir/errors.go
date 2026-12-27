@@ -46,6 +46,10 @@ func (e *CombineError) Error() string {
 // reports a refused lock. A caller that could not tell them apart would retry a
 // legitimate-looking failure with a buffer that is now zeroes.
 //
+// A source go-enclave cannot write is the one refusal that wipes nothing, so it
+// is never reported as this type: NewProtectedShare returns
+// [github.com/jeremyhahn/go-enclave.ErrSourceReadOnly] itself, with the value left as it was.
+//
 // It is also the actionable one for an operator: it says the host or container
 // is out of locked memory, not that the input was wrong.
 type ProtectedMemoryError struct {

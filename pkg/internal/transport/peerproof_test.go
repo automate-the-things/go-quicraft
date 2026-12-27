@@ -87,9 +87,6 @@ func TestPeerProof_ExporterValuesAgreeOnBothEnds(t *testing.T) {
 		t.Fatalf("buildMTLSTLS: %v", err)
 	}
 	client := pair.client.Clone()
-	// Two full handshakes; a resumed one would differ too, but the claim
-	// under test is about two independent connections.
-	client.ClientSessionCache = nil
 	ln, err := quic.ListenAddr("127.0.0.1:0", pair.server, &quic.Config{HandshakeIdleTimeout: peerProofTestDeadline})
 	if err != nil {
 		t.Fatalf("quic.ListenAddr: %v", err)
@@ -201,7 +198,7 @@ var goldenPeerProof = []byte("golden peer proof")
 // TestGolden_PeerProofFrame pins the peer-proof frame in both directions.
 func TestGolden_PeerProofFrame(t *testing.T) {
 	var buf bytes.Buffer
-	if err := writePeerProofFrame(&buf, goldenPeerProof); err != nil {
+	if err := writePeerProofFrame(&buf, DefaultWireWindow(), goldenPeerProof); err != nil {
 		t.Fatalf("writePeerProofFrame: %v", err)
 	}
 	golden.Check(t, "peer_proof_frame.bin", buf.Bytes())
@@ -235,7 +232,7 @@ func peerProofFrameBytes(flags FrameFlags, length uint32, payload []byte) []byte
 // TestPeerProofFrame_TooLargeRefused checks both ends of the size limit.
 func TestPeerProofFrame_TooLargeRefused(t *testing.T) {
 	var buf bytes.Buffer
-	if err := writePeerProofFrame(&buf, make([]byte, MaxPeerProofSize+1)); !errors.Is(err, errPeerProofTooLarge) {
+	if err := writePeerProofFrame(&buf, DefaultWireWindow(), make([]byte, MaxPeerProofSize+1)); !errors.Is(err, errPeerProofTooLarge) {
 		t.Fatalf("write err = %v, want errPeerProofTooLarge", err)
 	}
 	if buf.Len() != 0 {
@@ -244,7 +241,7 @@ func TestPeerProofFrame_TooLargeRefused(t *testing.T) {
 
 	// The largest proof passes both ways.
 	largest := bytes.Repeat([]byte{0xA5}, MaxPeerProofSize)
-	if err := writePeerProofFrame(&buf, largest); err != nil {
+	if err := writePeerProofFrame(&buf, DefaultWireWindow(), largest); err != nil {
 		t.Fatalf("write the largest proof: %v", err)
 	}
 	got, err := readPeerProofFrame(&buf, DefaultWireWindow())
@@ -303,7 +300,7 @@ func TestPeerProofFrame_MissingProofRefused(t *testing.T) {
 		})
 	}
 	var buf bytes.Buffer
-	if err := writePeerProofFrame(&buf, nil); !errors.Is(err, errPeerProofMissing) {
+	if err := writePeerProofFrame(&buf, DefaultWireWindow(), nil); !errors.Is(err, errPeerProofMissing) {
 		t.Fatalf("write empty proof err = %v, want errPeerProofMissing", err)
 	}
 	if buf.Len() != 0 {
@@ -344,7 +341,7 @@ func TestValidateFrameHeader_StillRefusesProofFlag(t *testing.T) {
 		}
 	}
 	var buf bytes.Buffer
-	if err := writePeerProofFrame(&buf, goldenPeerProof); err != nil {
+	if err := writePeerProofFrame(&buf, DefaultWireWindow(), goldenPeerProof); err != nil {
 		t.Fatalf("writePeerProofFrame: %v", err)
 	}
 	if err := ValidateFrameHeader(buf.Bytes()); !errors.Is(err, ErrUnknownFrameFlags) {

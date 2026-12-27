@@ -29,7 +29,7 @@ jobs:
       # A crash in one package must not cancel the search in the others.
       fail-fast: false
       matrix:
-        # The six packages carrying `quicraft_fuzz` targets, one job per
+        # Every package carrying `quicraft_fuzz` targets, one job per
         # package. `go test -fuzz` takes one target per invocation, so the step
         # enumerates them and picks up a new FuzzXxx without a workflow edit.
         package:
@@ -44,6 +44,8 @@ jobs:
           - ./pkg/internal/engine
           - ./pkg/internal/transport/revocation
           - ./pkg/sm/kv
+          - ./pkg/internal/rsm
+          - ./pkg
     steps:
       # LOCAL (go-quicraft): actions/checkout v7.0.1 ahead of template ci-template v1.86.0, from Dependabot #1415; drop when an adoption reaches it.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -70,8 +72,7 @@ jobs:
             ./pkg/internal/session)   EXECS=3400000 ;;
             # 2 targets; FuzzRaftStepSequence at 3.0M execs/min sets it.
             ./pkg/internal/raft)      EXECS=680000 ;;
-            # 9 targets in two clusters 40x apart: four at 8.6M–13.6M execs/min
-            # set this budget, five are overridden below.
+            # 14 targets: six run at this budget, eight are overridden below.
             ./pkg/logdb/waldb)        EXECS=2000000 ;;
             # 4 targets, 11.6k–13.8k execs/min: every exec derives a key and
             # runs an AEAD seal or open.
@@ -83,6 +84,14 @@ jobs:
             ./pkg/internal/engine)    EXECS=480000 ;;
             ./pkg/internal/transport/revocation) EXECS=380000 ;;
             ./pkg/sm/kv)              EXECS=1500000 ;;
+            # 1 target, FuzzSessionBatchShape at 12-28 execs/s with two workers:
+            # every exec builds a random session log and applies it in each
+            # batch shape. The release gate's sixth (1000 execs, about 45s) must
+            # outlast the baseline run over the corpus: 5 seeds cold, 238 warm.
+            ./pkg/internal/rsm)       EXECS=6000 ;;
+            # 3 targets, about 160k execs/min with two workers: the package's
+            # coverage map, not the decoders, sets the rate.
+            ./pkg)                    EXECS=160000 ;;
             *)
               echo "FAIL: no execution budget is calibrated for ${PACKAGE} — add one before adding the package to the matrix"
               exit 1
@@ -120,7 +129,11 @@ jobs:
               # 44k–176k execs/min: each of these opens or replays real WAL
               # state rather than decoding a buffer.
               FuzzRecordRoundTrip|FuzzRecordDecodeCrash|FuzzSegmentReplayCrash|\
-              FuzzUnmarshalAddrMapCrash|FuzzUnmarshalRemovedMapCrash) echo 20000 ;;
+              FuzzUnmarshalAddrMapCrash|FuzzUnmarshalRemovedMapCrash|\
+              FuzzReadWALFormat) echo 20000 ;;
+              # About 390k and 515k execs/min: the first replays a record into
+              # a whole shard, the second a snapshot record's membership maps.
+              FuzzReplayRecord|FuzzReplayMapBounds) echo 400000 ;;
               *) echo "${EXECS}" ;;
             esac
           }

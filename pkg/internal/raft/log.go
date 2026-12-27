@@ -37,6 +37,20 @@ import (
 // readers into believing MaxApplyEntrySize sizes the apply batch.
 const maxEntriesToApplySize uint64 = 64 * 1024 * 1024 // 64MB
 
+// ErrTermUnreadable is the error a LogReader's Term returns, or wraps, when
+// the entry at the index is held but its term cannot be read. It is the only
+// lookup failure that says nothing about the entry itself: a missing or
+// damaged entry is reported with its own error (logdb.ErrLogGapDetected,
+// logdb.ErrUnavailable, or a store's corruption error), and must never be
+// reported as ErrTermUnreadable. The raft log continues an append from an
+// unreadable committed entry only on this error (see raft.appendAfter).
+//
+// Neither store of this repository returns it today. logdb.LogReader.Term
+// reads the term from the entry's own record (memdb and waldb), so for those
+// stores a term that cannot be read means the entry is missing or damaged,
+// or the store is closed, and the append is refused.
+var ErrTermUnreadable = errors.New("raft: entry held but its term cannot be read")
+
 // LogReader is the interface for reading from persistent storage (LogDB).
 // It provides access to persisted log entries, terms, snapshots, and
 // cluster state. Implementations must be safe for concurrent access
@@ -44,7 +58,9 @@ const maxEntriesToApplySize uint64 = 64 * 1024 * 1024 // 64MB
 type LogReader interface {
 	// GetRange returns entries in [low, high) up to maxSize bytes.
 	GetRange(low, high, maxSize uint64) ([]proto.Entry, error)
-	// Term returns the term for the entry at index.
+	// Term returns the term for the entry at index. An entry that is held
+	// but whose term cannot be read is reported with ErrTermUnreadable; any
+	// other failure is taken to say the entry may be missing or damaged.
 	Term(index uint64) (uint64, error)
 	// SetRange updates the LogReader to reflect newly available entries
 	// starting at firstIndex with the given length. Returns an error
@@ -126,8 +142,9 @@ type raftLog struct {
 	// It is exact, not a bound like confChangeIndex: maintained by
 	// noteConfigChanges as entries enter the log, trimmed by dropPendingAbove
 	// when a conflicting append truncates them, cleared by restore, and seeded
-	// from the recovered UNCOMMITTED tail by newRaftLog. Keyed by index rather
-	// than by replica so that truncating a later entry for a replica leaves an
+	// by seedPendingAdds on the first PublishPendingConfig, from the recovered
+	// committed-but-unfolded stretch (up to pendingSeedBudget) and the
+	// uncommitted tail. Keyed by index rather than by replica so that truncating a later entry for a replica leaves an
 	// earlier surviving entry for the same replica in force; the reader takes
 	// the highest surviving index per replica above the applied configuration.
 	//
@@ -395,8 +412,8 @@ func (l *raftLog) clearPendingAdds() {
 }
 
 // pendingSeedBudget bounds the bytes seedPendingAdds reads from the COMMITTED
-// tail at construction. The read blocks StartShard, and a shard that never
-// snapshots has a committed tail that is its whole log; reading all of it on
+// tail on the first PublishPendingConfig. The read blocks StartShard, and a
+// shard that never snapshots has a committed tail that is its whole log; reading all of it on
 // every restart is the StartShard-latency regression
 // reconstructShardMembership was rewritten to avoid. Within the budget the
 // restart gate is exactly as wide as it was before the restart; past it the
@@ -405,8 +422,8 @@ func (l *raftLog) clearPendingAdds() {
 var pendingSeedBudget uint64 = 64 << 20
 
 // seedPendingAdds classifies the recovered log above the FOLDED configuration
-// once, at construction, so the receive gate admits after the restart what it
-// admitted before it: every config change this replica holds that the
+// once, on the first PublishPendingConfig, so the receive gate admits after
+// the restart what it admitted before it: every config change this replica holds that the
 // configuration it applied does not yet reflect.
 //
 // Two stretches of the log qualify. The uncommitted tail (committed,
@@ -463,9 +480,7 @@ func (l *raftLog) seedPendingAdds(applied uint64, logger *slog.Logger) {
 			break
 		}
 		l.noteConfigChanges(entries)
-		for i := range entries {
-			read += uint64(entries[i].Size())
-		}
+		read += getEntrySliceInMemSize(entries)
 		next = entries[len(entries)-1].Index + 1
 	}
 	// The uncommitted tail, whole.
@@ -679,12 +694,8 @@ func (l *raftLog) lastTerm() (uint64, bool) {
 // term returns the term at the given index. Checks in-memory first,
 // then falls back to LogDB.
 //
-// Errors from the LogDB layer (logdb.ErrCompacted, logdb.ErrUnavailable)
-// are translated to raft-package sentinels so that all callers within the
-// raft package see a single, consistent error type. Without this
-// translation, getConflictIndex and tryCommit fail to recognize compacted
-// entries from the real LogReader and produce false conflicts or missed
-// commits.
+// Errors from the LogDB layer (logdb.ErrCompacted, logdb.ErrUnavailable) are
+// returned unchanged; callers match them with errors.Is.
 //
 // The LogDB fallback is bounded ABOVE by lastIndex(), because the LogReader is
 // not authoritative there and lags in the unsafe direction. A conflicting
@@ -917,18 +928,26 @@ func (l *raftLog) isUpToDate(lastIndex, lastTerm uint64) (upToDate, readable boo
 // detection encounters a compacted or unavailable entry, returns the error
 // so the caller can drop the message (the leader will retransmit).
 func (l *raftLog) tryAppend(prevLogIndex, prevLogTerm uint64, ents []proto.Entry) (lastIndex uint64, ok bool, truncated bool, err error) {
-	// The previous entry's term is read once. Above the end of the log there
-	// is no entry, and a compacted entry sits at or below the commit index:
-	// both are an ordinary rejection. Inside the log, a term that cannot be
-	// read proves neither a match nor a mismatch, so it is neither
-	// acknowledged nor rejected: the error is returned, handleAppend drops
-	// the message without an answer and the leader retries.
-	prevTerm, err := l.term(prevLogIndex)
-	if err != nil {
-		if prevLogIndex > l.lastIndex() || errors.Is(err, logdb.ErrCompacted) {
+	prevTerm, termErr := l.term(prevLogIndex)
+	return l.appendAt(prevLogIndex, prevLogTerm, prevTerm, termErr, ents)
+}
+
+// appendAt is tryAppend with the previous entry's term already looked up:
+// prevTerm and termErr are the result of that one lookup. A caller that had
+// to read the term to choose its path passes what it read, so the decision
+// never rests on a second lookup that could fail or answer differently.
+func (l *raftLog) appendAt(prevLogIndex, prevLogTerm, prevTerm uint64, termErr error, ents []proto.Entry) (lastIndex uint64, ok bool, truncated bool, err error) {
+	// Above the end of the log there is no entry, and a compacted entry sits
+	// at or below the commit index: both are an ordinary rejection. Inside
+	// the log, a term that cannot be read proves neither a match nor a
+	// mismatch, so it is neither acknowledged nor rejected: the error is
+	// returned, handleAppend drops the message without an answer and the
+	// leader retries.
+	if termErr != nil {
+		if prevLogIndex > l.lastIndex() || errors.Is(termErr, logdb.ErrCompacted) {
 			return 0, false, false, nil
 		}
-		return 0, false, false, err
+		return 0, false, false, termErr
 	}
 	if prevTerm != prevLogTerm {
 		return 0, false, false, nil

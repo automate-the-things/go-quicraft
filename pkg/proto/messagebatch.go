@@ -17,10 +17,11 @@ package proto
 // MessageBatch is a batch of Raft messages for transport. One batch per
 // network frame. The wire format is:
 //
-//	[BinVer:8][DeploymentID:8][SourceEpoch:8][SourceAddress:len+data][RequestsCount:4][requests...]
+//	[BinVer:8][DeploymentID:8][SourceEpoch:8][MaxBinVer:8]
+//	[SourceAddress:len+data][RequestsCount:4][requests...]
 //
-// BinVer is the FIRST field so the receiver can validate the wire version
-// before parsing the rest of the batch. UnmarshalFrom validates the
+// BinVer is the FIRST field so the receiver can check the wire version
+// against its WireWindow before parsing the rest of the batch. UnmarshalFrom validates the
 // requests count before allocating the slice and tracks cumulative bytes
 // to enforce MaxBatchSize.
 type MessageBatch struct {
@@ -47,7 +48,7 @@ type MessageBatch struct {
 	Requests []Message
 }
 
-// messageBatchFixedSize is the wire size of the three fixed uint64 fields
+// messageBatchFixedSize is the wire size of the four fixed uint64 fields
 // (BinVer, DeploymentID, SourceEpoch, MaxBinVer).
 const messageBatchFixedSize = 4 * 8 // 32 bytes
 
@@ -108,7 +109,7 @@ func (mb *MessageBatch) MarshalTo(buf []byte) (int, error) {
 }
 
 // UnmarshalFrom reads the message batch from buf and returns bytes
-// consumed. Validates BinVer == WireVersion, request count against
+// consumed. Validates BinVer against DefaultWireWindow, request count against
 // MaxMessagesPerBatch, and cumulative size against MaxBatchSize.
 // Returns ErrUnsupportedVersion, ErrTooManyMessages,
 // ErrBatchSizeLimitExceeded, or ErrBufferTooSmall as appropriate.
@@ -161,10 +162,11 @@ func (mb *MessageBatch) UnmarshalFromWindow(buf []byte, w WireWindow) (int, erro
 		return 0, ErrTooManyMessages
 	}
 	// The count alone drives the allocation below, so it must also be
-	// consistent with what is left in the buffer: a 32-byte frame claiming
-	// 10000 requests would otherwise allocate ~2.8 MB before failing. The
-	// transport's receive-memory budget charges only the frame length, so
-	// this check is the only bound on that amplification.
+	// consistent with what is left in the buffer: a 40-byte frame claiming
+	// 10000 requests would otherwise allocate ~3.1 MB before failing. The
+	// transport's receive-memory budget charges the frame length times
+	// MaxDecodeMemoryFactor (DecodeCharge), and that factor bounds the
+	// allocation only because of this check.
 	if uint64(reqCount)*minMessageWireSize > uint64(len(buf)-offset) {
 		return 0, ErrBufferTooSmall
 	}
@@ -222,6 +224,7 @@ func (mb *MessageBatch) Reset() {
 	mb.BinVer = 0
 	mb.DeploymentID = 0
 	mb.SourceEpoch = 0
+	mb.MaxBinVer = 0
 	mb.SourceAddress = ""
 	for i := range mb.Requests {
 		mb.Requests[i].Reset()
