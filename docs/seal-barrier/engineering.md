@@ -579,7 +579,7 @@ that one with `errors.As`. Match the rest with `errors.Is` / `errors.As`.
 
 - **`Decrypt` never discriminates** between an unknown epoch, a failed
   authentication and corruption, to deny an error oracle. Only a sealed barrier
-  and a frame below the minimum length have their own errors.
+  has its own error, unless the strategy has its own encryptor.
 - **Nonce read failure** on a caller-nonce AEAD returns an error rather than
   falling back to a weaker entropy source.
 - **`ErrPlaintextTooLarge` is checked before allocating or sealing**, because
