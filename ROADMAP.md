@@ -1,6 +1,6 @@
 # go-quicraft roadmap
 
-> **Status: REFERENCE** · Scope: the order in which the SPEC features are built · Last verified: 2026-12-25
+> **Status: REFERENCE** · Scope: the order in which the SPEC features are built · Last verified: 2026-12-26
 
 Every line names the [SPEC](docs/SPEC.md) feature it belongs to. The features
 across Complete, Now, Next, Later and Future are exactly the SPEC feature table.
@@ -36,6 +36,7 @@ model or client of its own ([SPEC](docs/SPEC.md#boundaries)).
 - **quic-transport** — QUIC-only transport with mutual TLS — [0.1.0-alpha](CHANGELOG.md) — done
 - **0-rtt-policy** — 0-RTT off by default; early-data frames and snapshots refused on receive — [0.13.1-alpha](../../releases/tag/v0.13.1-alpha) — done
 - **peer-verification-hook** — a host-supplied hook proves and checks every transport peer over the TLS exporter before any Raft message is accepted — [#1712](../../issues/1712) — done
+- **member-connection-close** — a host closes one member's live connections without removing it; early data and session resumption are not available between members — [#1734](../../issues/1734) — done
 - **fips-builds** — `-tags fips` at rest, and the QUIC transport inside the approved-only gate — [0.7.0-alpha](../../releases/tag/v0.7.0-alpha), [0.11.0-alpha](../../releases/tag/v0.11.0-alpha) — done
 - **pq-key-exchange** — the handshake offers a post-quantum hybrid group first, in both builds — [0.24.0-alpha](../../releases/tag/v0.24.0-alpha) — done
 - **wire-protocol** — fixed-layout binary wire format — [0.1.0-alpha](CHANGELOG.md) — done
@@ -75,15 +76,22 @@ Also open, outside that milestone:
 - **sbom** — a signed CycloneDX SBOM for each released artifact, and a licence check on every pull request — [#1721](../../issues/1721) — open
 - **docs-match-main** — the documentation describes what `main` does today — [#1740](../../issues/1740) — open
 
+Open work on shipped rows:
+
+- `raft-consensus`, `membership-changes`, `campaign-config-current` — membership changes follow thesis section 4.1 with its author's correction: a leader's own entry first, votes by term and log, a configuration in effect on append — [#2041](../../issues/2041) — open; two of its slices wait for slices of `lost-log-replica`
+- `log-storage` — each new segment names the segment before it and where that one ended — [#1463](../../issues/1463) — open; slice `segment-link` of `lost-log-replica`'s plan
+- `seal-barrier` — the program is told the new epoch after every finished key rotation — [#1659](../../issues/1659) — open
+
 ## Next
 
-- **member-connection-close** — a host closes one member's live connections without removing it; early data and session resumption are not available between members — [#1734](../../issues/1734) — open
-
-Work on a planned row starts only after its plan is on `main` and accepted.
+No SPEC feature is next.
 
 ## Later
 
-No SPEC feature is later.
+- **pq-peer-auth** — the peer-verification exchange gains a second proof version for a hook whose proof is an RFC 9261 exported authenticator; additive, nothing released changes — [#1944](../../issues/1944) — blocked: go-truststrap `exported-authenticator`
+- **seal-algorithm-parameters** — the barrier records the algorithm and the costs of every construction and reads them back; key rotation can move data to another cipher; an earlier candidate's data directory opens unchanged — [#2028](../../issues/2028) — open
+
+Work on a planned row starts only after its plan is on `main` and accepted.
 
 ## Future
 
@@ -91,6 +99,6 @@ No SPEC feature is future.
 
 ## Dependencies
 
-- Up: go-enclave. [`go.mod`](go.mod) requires v0.13.17-alpha; v1.0.0 needs a public release of it.
+- Up: go-enclave. [`go.mod`](go.mod) requires v0.13.19-alpha; v1.1.0 needs a public release of it.
 - Down: go-qrdb. Its `go.mod` is the source of truth for the go-quicraft version it uses.
 - Standards watch: draft-irtf-cfrg-xchacha, pinned at -03 (`AlgXChaCha20Poly1305`) — [pkg/seal](pkg/seal); copy in [docs/references/](docs/references/README.md)

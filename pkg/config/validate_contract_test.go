@@ -48,6 +48,7 @@ func TestConfig_Validate_ExpiryWarning(t *testing.T) {
 	}{
 		{"expiry above interval", 10000, 20000, 1},
 		{"expiry equal to interval", 10000, 10000, 0},
+		{"snapshots unset", 0, 20000, 0},
 		{"snapshots disabled", SnapshotsDisabled, 20000, 0},
 	}
 	for _, tc := range cases {

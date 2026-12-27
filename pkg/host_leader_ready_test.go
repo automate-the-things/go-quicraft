@@ -81,24 +81,24 @@ func TestHostLeaderReady_MirrorFollowsTheDeliveredPair(t *testing.T) {
 	ns := testLoadNode(h, 1)
 	cb := &hostEngineCallback{h: h}
 
-	cb.OnLeaderUpdated(1, 1, 3)
+	cb.OnLeaderUpdated(nil, 1, 1, 3)
 	assertMirror(t, ns, 1, 3, false)
-	cb.OnLeaderReady(1, 1, 1, 3)
+	cb.OnLeaderReady(nil, 1, 1, 1, 3)
 	assertMirror(t, ns, 1, 3, true)
 
 	// Re-elected at a higher term: not ready until the new term's own commit.
-	cb.OnLeaderUpdated(1, 1, 4)
+	cb.OnLeaderUpdated(nil, 1, 1, 4)
 	assertMirror(t, ns, 1, 4, false)
 
 	// A readiness for the superseded pair is not applied to the current one.
-	cb.OnLeaderReady(1, 1, 1, 3)
+	cb.OnLeaderReady(nil, 1, 1, 1, 3)
 	assertMirror(t, ns, 1, 4, false)
 
-	cb.OnLeaderReady(1, 1, 1, 4)
+	cb.OnLeaderReady(nil, 1, 1, 1, 4)
 	assertMirror(t, ns, 1, 4, true)
 
 	// CheckQuorum step-down: no leader in the same term.
-	cb.OnLeaderUpdated(1, 0, 4)
+	cb.OnLeaderUpdated(nil, 1, 0, 4)
 	assertMirror(t, ns, 0, 4, false)
 
 	ready, lost := rec.snapshot()
@@ -124,8 +124,8 @@ func TestHostLeaderReady_WitnessIsNeverReady(t *testing.T) {
 	ns.cfg.IsWitness = true
 	cb := &hostEngineCallback{h: h}
 
-	cb.OnLeaderUpdated(1, 2, 3)
-	cb.OnLeaderReady(1, 1, 2, 3)
+	cb.OnLeaderUpdated(nil, 1, 2, 3)
+	cb.OnLeaderReady(nil, 1, 1, 2, 3)
 	assertMirror(t, ns, 2, 3, false)
 	if ready, _ := rec.snapshot(); len(ready) != 0 {
 		t.Fatalf("witness announced readiness: %+v", ready)

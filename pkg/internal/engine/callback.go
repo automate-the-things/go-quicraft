@@ -15,6 +15,7 @@
 package engine
 
 import (
+	"github.com/jeremyhahn/go-quicraft/pkg/internal/raft"
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 	"github.com/jeremyhahn/go-quicraft/pkg/sm"
 )
@@ -51,7 +52,11 @@ import (
 //     including StopShard, except Close, which waits for the dispatcher, and
 //     must not wait for a later notification (Host.ExecuteOnLeader waits for
 //     one while no leader is known). They are NOT ordered relative to the
-//     inline methods.
+//     inline methods. The replica can be unloaded, and the same replica ID
+//     loaded again, before the delivery, so OnLeaderUpdated, OnLeaderReady and
+//     OnCampaignLaunched carry the raft peer of the node that produced them. A
+//     peer belongs to one start of a replica; an implementation must not apply
+//     the notification to a replica that runs on another peer.
 //   - Invoked INLINE on the producing worker: OnApplied, OnCommitted,
 //     OnReadyToRead, OnProposalFailed, OnReadIndexBatched, OnReadIndexFailed,
 //     OnShardFailed,
@@ -84,7 +89,7 @@ type Callback interface {
 	// time. Deliveries are never dropped: a refused dispatch leaves the step
 	// worker's published-leader bookkeeping uncommitted, so the change is
 	// re-published on the next tick. MUST be non-blocking.
-	OnLeaderUpdated(shardID uint64, leaderID uint64, term uint64)
+	OnLeaderUpdated(peer *raft.Peer, shardID, leaderID, term uint64)
 
 	// OnLeaderReady is called when the step worker observes that the leader of
 	// the current term, as replica replicaID knows it, has committed an entry
@@ -100,7 +105,7 @@ type Callback interface {
 	// published at most once per announced (leaderID, term) and per loaded
 	// replica, and like OnLeaderUpdated it is retried, never dropped, when the
 	// queue is full. MUST be non-blocking.
-	OnLeaderReady(shardID, replicaID, leaderID, term uint64)
+	OnLeaderReady(peer *raft.Peer, shardID, replicaID, leaderID, term uint64)
 
 	// OnReadyToRead is called by the step worker when read index
 	// requests have been confirmed by the leader via heartbeat quorum.
@@ -143,7 +148,7 @@ type Callback interface {
 	// (counted and logged at ERROR) rather than reporting the election at the
 	// wrong time later. The election metric is incremented inline regardless,
 	// so the counter stays exact. MUST be non-blocking.
-	OnCampaignLaunched(shardID, replicaID, term uint64)
+	OnCampaignLaunched(peer *raft.Peer, shardID, replicaID, term uint64)
 
 	// OnSnapshotRejected is called when the snapshot pool refuses a request
 	// (duplicate in-flight or pool full), abandons an accepted one (the pool

@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -221,20 +222,30 @@ func TestCleanStaleConnections_SettlesEveryDeadTarget(t *testing.T) {
 				}
 			})
 
+			// All peers listen at once until the last one has its batch: a
+			// stopped peer frees its port, and a later peer that got the same
+			// one would leave fewer dead targets than peers.
 			const peers = 3
 			addrs := make([]string, 0, peers)
+			running := make([]*QUICTransport, 0, peers)
 			for i := range peers {
 				received := newTestHandler()
 				peer := newStartedTransport(t, mtls, registry.NewRegistry(), received)
 				addr := peer.Addr().String()
+				if slices.Contains(addrs, addr) {
+					t.Fatalf("fixture: peer %d has address %s, already used by one of %v", i, addr, addrs)
+				}
 				replica := uint64(2 + i)
 				reg.Register(1, replica, addr)
 				sender.Send([]proto.Message{{Type: proto.Replicate, ShardID: 1, From: 1, To: replica, Term: 1}})
 				received.waitBatch(t, 10*time.Second)
+				addrs = append(addrs, addr)
+				running = append(running, peer)
+			}
+			for _, peer := range running {
 				if err := peer.Stop(); err != nil {
 					t.Fatalf("peer.Stop: %v", err)
 				}
-				addrs = append(addrs, addr)
 			}
 			for _, addr := range addrs {
 				pollUntil(t, 10*time.Second, time.Millisecond, "a stopped peer's connection never died", func() bool {

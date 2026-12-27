@@ -38,6 +38,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jeremyhahn/go-quicraft/test/applyorder"
 	"github.com/jeremyhahn/go-quicraft/test/netfault"
 )
 
@@ -176,7 +177,7 @@ func TestNetPartition_TwoOfFourCannotElect(t *testing.T) {
 					ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 					//quicraft:direct-propose a minority-side incumbent must not be able to commit
 					_, err := cluster.hosts[idx].SyncPropose(ctx, 1,
-						encodeKVPut("split-brain", "committed"))
+						applyorder.EncodeKVPut("split-brain", "committed"))
 					cancel()
 					if err == nil {
 						t.Fatalf("node[%d] committed a proposal while holding only "+
@@ -249,7 +250,7 @@ func TestNetPartition_DeposedLeaderStaysAliveAndCannotCommit(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	//quicraft:direct-propose the isolated deposed leader IS the subject: it must not commit
 	_, err := cluster.hosts[oldLeader].SyncPropose(ctx, 1,
-		encodeKVPut("ghost-write", "from-deposed-leader"))
+		applyorder.EncodeKVPut("ghost-write", "from-deposed-leader"))
 	cancel()
 	if err == nil {
 		t.Fatal("the isolated leader committed a proposal without a quorum; a " +
@@ -324,7 +325,7 @@ func TestNetPartition_AsymmetricLeaderCannotBeHeard(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	//quicraft:direct-propose the leader that cannot hear a quorum IS the subject
 	_, err := cluster.hosts[leaderIdx].SyncPropose(ctx, 1,
-		encodeKVPut("asym-write", "unheard"))
+		applyorder.EncodeKVPut("asym-write", "unheard"))
 	cancel()
 	if err == nil {
 		t.Fatal("a leader that cannot receive acknowledgements committed a write")

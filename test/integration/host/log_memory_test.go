@@ -33,6 +33,7 @@ import (
 	quicraft "github.com/jeremyhahn/go-quicraft/pkg"
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
 	"github.com/jeremyhahn/go-quicraft/pkg/sm"
+	"github.com/jeremyhahn/go-quicraft/test/applyorder"
 	"github.com/jeremyhahn/go-quicraft/test/testpki"
 )
 
@@ -73,7 +74,7 @@ func lmValue(i int) string {
 
 // lmCmd is the command that writes lmValue(i).
 func lmCmd(i int) []byte {
-	return encodeKVPut(lmKey, lmValue(i))
+	return applyorder.EncodeKVPut(lmKey, lmValue(i))
 }
 
 // lmEntryBytes is what the log counts for one entry holding cmd.
@@ -147,7 +148,7 @@ type lmSpec struct {
 // leader helpers work on it. The cluster closes at cleanup.
 func newLogMemoryCluster(t *testing.T, specs []lmSpec) (*testCluster, []*lmNode) {
 	t.Helper()
-	assertApplyOrder(t)
+	applyorder.Assert(t)
 	ca := testpki.NewCA(t)
 	leaves := ca.Leaves(t, len(specs))
 	nodes := make([]*lmNode, len(specs))
@@ -379,7 +380,7 @@ type lmRecorderSM struct {
 // Update records the entries and applies them as kvStateMachine does. It
 // records first, so a write counted in LastApplied is already recorded.
 func (s *lmRecorderSM) Update(ctx context.Context, entries []sm.Entry, results []sm.Result) error {
-	prefix := encodeKVPut(lmKey, "v")
+	prefix := applyorder.EncodeKVPut(lmKey, "v")
 	s.mu.Lock()
 	for _, e := range entries {
 		rest, ok := bytes.CutPrefix(e.Cmd, prefix)

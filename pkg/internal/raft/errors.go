@@ -84,6 +84,15 @@ var (
 	// be serialized.
 	ErrPendingConfigChange = errors.New("raft: pending config change not yet committed")
 
+	// ErrConfigChangeLeaderNotReady is returned when a config change is
+	// proposed to a leader that has not committed an entry of its current
+	// term. A change of an earlier term may still be unfinished then, so the
+	// author's correction to the single-server change of PhD thesis 4.1
+	// forbids a new one. It wraps ErrPendingConfigChange: nothing entered the
+	// log, and the proposer tries again.
+	ErrConfigChangeLeaderNotReady = fmt.Errorf(
+		"%w: the leader has not committed an entry of its term", ErrPendingConfigChange)
+
 	// ErrDecompressionBomb is returned when a decompressed entry payload
 	// exceeds the configured maximum size, preventing zip-bomb attacks.
 	// The quicraft package re-exports it as its public ErrDecompressionBomb,
