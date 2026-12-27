@@ -26,4 +26,5 @@
   has verified in this process, no longer the epoch last loaded: an epoch loaded
   into a sealed barrier and not yet verified no longer refuses a lower one.
 - A verified live reload below the barrier's claimed `LoadGeneration` keeps the
-  claimed generation in the retained blob, so the next `Rotate` persists it.
+  claimed generation in the retained blob, which is persisted before it is
+  adopted.

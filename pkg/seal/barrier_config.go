@@ -51,13 +51,17 @@ import "crypto/fips140"
 //     the exact duplicate-key condition the invocation cap exists to bound.
 //
 //     WHAT THE BARRIER NOW ENFORCES — the load-generation fence. This persister
-//     is the mechanism: every Unseal writes back SealedRootKey.LoadGeneration+1
-//     through it BEFORE the barrier will encrypt, so each load leaves a claim in
-//     the blob. A barrier later handed a blob whose generation is above its own
+//     is the mechanism: every Unseal writes back a SealedRootKey.LoadGeneration
+//     one above both the blob's and the highest this barrier has held, through
+//     it BEFORE the barrier will encrypt, so each load leaves a claim in the
+//     blob. SetSealedRootKey on an unsealed barrier writes a verified blob below
+//     the barrier's claim back with the claimed generation before it adopts it.
+//     A barrier later handed a blob whose generation is above its own
 //     claim knows another loader has taken the state and fails closed,
 //     permanently, with ErrBarrierSuperseded — Encrypt, Rotate and
 //     PurgeEpochsBefore all refuse, while Decrypt keeps working. The persister
-//     is therefore called once per Unseal even when nothing else changed.
+//     is therefore called at least once per Unseal even when nothing else
+//     changed.
 //
 //     WHAT IT DOES NOT DETECT. The fence is checked when state is LOADED
 //     (SetSealedRootKey) and enforced when state is WRITTEN or USED; the barrier

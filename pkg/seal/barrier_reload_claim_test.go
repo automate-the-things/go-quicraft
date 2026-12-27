@@ -1,0 +1,404 @@
+// Copyright 2026 Jeremy Hahn
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package seal
+
+import (
+	"context"
+	"errors"
+	"maps"
+	"reflect"
+	"testing"
+
+	"github.com/jeremyhahn/go-enclave"
+)
+
+// reloadStore is the persisted sealed state of one deployment. It keeps its
+// own copy of what it is handed and then wipes the argument's tag, so a barrier
+// that adopted the persister's argument instead of a private copy is noticed.
+type reloadStore struct {
+	stored *SealedRootKey
+	writes int
+	err    error
+}
+
+func (r *reloadStore) persist(s *SealedRootKey) error {
+	r.writes++
+	if r.err != nil {
+		return r.err
+	}
+	r.stored = cloneSealedRootKey(s)
+	clear(s.StateMAC)
+	return nil
+}
+
+// config persists into r and counts no invocations, so an Unseal claims a
+// generation without rotating to another epoch.
+func (r *reloadStore) config() BarrierConfig {
+	cfg := DefaultBarrierConfig(1)
+	cfg.InvocationLimit = -1
+	cfg.StatePersister = r.persist
+	return cfg
+}
+
+// twoClaims returns an unsealed barrier writing to r, and two authentic blobs
+// of it that share an epoch: older from before its latest claim, newer the
+// state that carries the claim.
+func (r *reloadStore) twoClaims(t *testing.T, s SealingStrategy) (b *Barrier, older, newer *SealedRootKey) {
+	t.Helper()
+	ctx := context.Background()
+	b = MustNewBarrier(r.config())
+	if err := b.Initialize(ctx, s, Credentials{}); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	if err := b.Seal(); err != nil {
+		t.Fatalf("Seal: %v", err)
+	}
+	older = cloneSealedRootKey(b.SealedRootKeyData())
+	if err := b.Unseal(ctx, s, Credentials{}); err != nil {
+		t.Fatalf("Unseal: %v", err)
+	}
+	newer = cloneSealedRootKey(b.SealedRootKeyData())
+	if newer.Epoch != older.Epoch || newer.LoadGeneration <= older.LoadGeneration {
+		t.Fatalf("fixture: epoch %d generation %d, then epoch %d generation %d; want one epoch and a higher generation",
+			older.Epoch, older.LoadGeneration, newer.Epoch, newer.LoadGeneration)
+	}
+	return b, older, newer
+}
+
+// reloadView is the part of a barrier's state a refused reload must not touch.
+type reloadView struct {
+	Sealed         *SealedRootKey
+	Epoch          uint64
+	Generation     uint64
+	Floor          uint64
+	Known          map[uint64]struct{}
+	FailedAttempts int64
+	Authoritative  bool
+	IsSealed       bool
+	Superseded     bool
+}
+
+func viewForReload(b *Barrier) reloadView {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return reloadView{
+		Sealed:         cloneSealedRootKey(b.sealed),
+		Epoch:          b.epoch,
+		Generation:     b.loadGeneration,
+		Floor:          b.verifiedEpochFloor,
+		Known:          maps.Clone(b.knownEpochs),
+		FailedAttempts: b.failedAttempts,
+		Authoritative:  b.invocationsAuthoritative,
+		IsSealed:       b.state != barrierUnsealed,
+		Superseded:     b.superseded.Load(),
+	}
+}
+
+// TestLiveReloadPersistsTheCarriedClaim pins that a live reload of a blob below
+// the barrier's claim writes the claimed generation back before it returns: a
+// barrier that starts from the persisted state claims above this one, and this
+// one notices it.
+func TestLiveReloadPersistsTheCarriedClaim(t *testing.T) {
+	ctx := context.Background()
+	s := testStrategy(t)
+	t.Cleanup(func() { _ = s.Close() })
+	store := &reloadStore{}
+	b, older, newer := store.twoClaims(t, s)
+
+	// The persisted state is the older one again.
+	store.stored = cloneSealedRootKey(older)
+	if err := b.SetSealedRootKey(cloneSealedRootKey(older)); err != nil {
+		t.Fatalf("SetSealedRootKey(older): %v", err)
+	}
+	if got := store.stored.LoadGeneration; got != newer.LoadGeneration {
+		t.Fatalf("persisted generation after the reload = %d, want the claimed %d", got, newer.LoadGeneration)
+	}
+	if got := b.SealedRootKeyData(); !reflect.DeepEqual(got, store.stored) {
+		t.Fatalf("retained state %+v differs from the persisted state %+v", got, store.stored)
+	}
+
+	otherStore := &reloadStore{}
+	other := MustNewBarrier(otherStore.config())
+	if err := other.SetSealedRootKey(cloneSealedRootKey(store.stored)); err != nil {
+		t.Fatalf("second barrier SetSealedRootKey: %v", err)
+	}
+	if err := other.Unseal(ctx, s, Credentials{}); err != nil {
+		t.Fatalf("second barrier Unseal: %v", err)
+	}
+	if got, want := other.LoadGeneration(), newer.LoadGeneration+1; got != want {
+		t.Fatalf("second barrier claimed generation %d, want %d", got, want)
+	}
+	if err := b.SetSealedRootKey(cloneSealedRootKey(otherStore.stored)); !errors.Is(err, ErrBarrierSuperseded) {
+		t.Fatalf("SetSealedRootKey(second barrier's claim) = %v, want ErrBarrierSuperseded", err)
+	}
+
+	// A reload that carries nothing writes nothing.
+	writes := otherStore.writes
+	if err := other.SetSealedRootKey(cloneSealedRootKey(otherStore.stored)); err != nil {
+		t.Fatalf("SetSealedRootKey(own claim): %v", err)
+	}
+	if otherStore.writes != writes {
+		t.Fatalf("a reload of the claimed generation persisted %d time(s), want none", otherStore.writes-writes)
+	}
+}
+
+// TestLiveReloadRefusedWhenTheClaimIsNotPersisted pins that a reload whose
+// carried claim cannot be persisted returns the persister's error and changes
+// nothing in the barrier.
+func TestLiveReloadRefusedWhenTheClaimIsNotPersisted(t *testing.T) {
+	s := testStrategy(t)
+	t.Cleanup(func() { _ = s.Close() })
+	store := &reloadStore{}
+	b, older, _ := store.twoClaims(t, s)
+	// Outside the StateMAC, so the blob stays authentic; it makes an adopted
+	// blob visible in the barrier's counters.
+	older.FailedAttempts = 3
+	before := viewForReload(b)
+
+	store.err = errors.New("disk full")
+	writes := store.writes
+	err := b.SetSealedRootKey(older)
+	var persistErr *StatePersistError
+	if !errors.Is(err, store.err) || !errors.As(err, &persistErr) {
+		t.Fatalf("SetSealedRootKey with a failing persister = %v, want *StatePersistError wrapping %v", err, store.err)
+	}
+	if persistErr.Op != "claim" || persistErr.Epoch != older.Epoch {
+		t.Fatalf("StatePersistError = {Op: %q, Epoch: %d}, want {claim, %d}", persistErr.Op, persistErr.Epoch, older.Epoch)
+	}
+	if got := store.writes - writes; got != 1 {
+		t.Fatalf("the persister ran %d time(s), want 1", got)
+	}
+	if after := viewForReload(b); !reflect.DeepEqual(after, before) {
+		t.Fatalf("a refused reload changed the barrier:\nbefore %+v\nafter  %+v", before, after)
+	}
+	if _, err := b.Encrypt(nil, []byte("still usable")); err != nil {
+		t.Fatalf("Encrypt after the refused reload: %v", err)
+	}
+
+	store.err = nil
+	if err := b.SetSealedRootKey(older); err != nil {
+		t.Fatalf("SetSealedRootKey once the persister works again: %v", err)
+	}
+}
+
+// TestLiveReloadCarriesTheClaimWithoutAPersister pins that a barrier without a
+// StatePersister accepts the reload and keeps the claim in memory.
+func TestLiveReloadCarriesTheClaimWithoutAPersister(t *testing.T) {
+	s := testStrategy(t)
+	t.Cleanup(func() { _ = s.Close() })
+	_, older, newer := (&reloadStore{}).twoClaims(t, s)
+
+	cfg := (&reloadStore{}).config()
+	cfg.StatePersister = nil
+	b := MustNewBarrier(cfg)
+	if err := b.SetSealedRootKey(newer); err != nil {
+		t.Fatalf("SetSealedRootKey(newer): %v", err)
+	}
+	if err := b.Unseal(context.Background(), s, Credentials{}); err != nil {
+		t.Fatalf("Unseal: %v", err)
+	}
+	if err := b.SetSealedRootKey(older); err != nil {
+		t.Fatalf("SetSealedRootKey(older) without a persister: %v", err)
+	}
+	if got := b.SealedRootKeyData().LoadGeneration; got != newer.LoadGeneration {
+		t.Fatalf("retained generation = %d, want %d", got, newer.LoadGeneration)
+	}
+}
+
+// TestUnsealClaimsAboveTheHighestGenerationSeen pins that an Unseal after a
+// sealed reload of an older blob claims above the generation this barrier
+// already held, not only above the one the blob names.
+func TestUnsealClaimsAboveTheHighestGenerationSeen(t *testing.T) {
+	ctx := context.Background()
+	s := testStrategy(t)
+	t.Cleanup(func() { _ = s.Close() })
+	store := &reloadStore{}
+	b, older, newer := store.twoClaims(t, s)
+
+	if err := b.Seal(); err != nil {
+		t.Fatalf("Seal: %v", err)
+	}
+	if err := b.SetSealedRootKey(older); err != nil {
+		t.Fatalf("SetSealedRootKey(older) on a sealed barrier: %v", err)
+	}
+	if err := b.Unseal(ctx, s, Credentials{}); err != nil {
+		t.Fatalf("Unseal: %v", err)
+	}
+	want := newer.LoadGeneration + 1
+	if got := b.LoadGeneration(); got != want {
+		t.Fatalf("claimed generation = %d, want %d", got, want)
+	}
+	if got := store.stored.LoadGeneration; got != want {
+		t.Fatalf("persisted generation = %d, want %d", got, want)
+	}
+
+	// A blob above both generations is claimed above itself.
+	fresh := MustNewBarrier((&reloadStore{}).config())
+	if err := fresh.SetSealedRootKey(cloneSealedRootKey(store.stored)); err != nil {
+		t.Fatalf("SetSealedRootKey on a fresh barrier: %v", err)
+	}
+	if err := fresh.Unseal(ctx, s, Credentials{}); err != nil {
+		t.Fatalf("Unseal of the persisted claim: %v", err)
+	}
+	if got := fresh.LoadGeneration(); got != want+1 {
+		t.Fatalf("fresh barrier claimed generation %d, want %d", got, want+1)
+	}
+}
+
+// panickingCounter and panickingTracker stand in for a caller's tracker that
+// panics when a rotation resets it.
+type panickingCounter struct{ InvocationCounter }
+
+func (panickingCounter) Reset() error { panic("counter reset") }
+
+type panickingTracker struct{ NonceTrackerProvider }
+
+func (panickingTracker) Clear() error { panic("tracker clear") }
+
+// TestRotateRaisesTheFloorWithTheEpoch pins that the rollback floor rises
+// together with the active epoch: when a tracker panics during the reset that
+// follows, the barrier already refuses a blob from before the rotation.
+func TestRotateRaisesTheFloorWithTheEpoch(t *testing.T) {
+	for name, arm := range map[string]func(*Barrier){
+		"invocation counter": func(b *Barrier) { b.invocations = panickingCounter{b.invocations} },
+		"nonce tracker":      func(b *Barrier) { b.nonceTracker = panickingTracker{b.nonceTracker} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			s := testStrategy(t)
+			t.Cleanup(func() { _ = s.Close() })
+			store := &reloadStore{}
+			b, _, before := store.twoClaims(t, s)
+			arm(b)
+
+			func() {
+				defer func() {
+					if recover() == nil {
+						t.Error("fixture: Rotate did not reach the panicking tracker")
+					}
+				}()
+				_, _ = b.Rotate(ctx)
+			}()
+			if got, want := b.CurrentEpoch(), before.Epoch+1; got != want {
+				t.Fatalf("epoch after the interrupted Rotate = %d, want %d", got, want)
+			}
+			if err := b.Seal(); err != nil {
+				t.Fatalf("Seal: %v", err)
+			}
+			if err := b.SetSealedRootKey(before); !errors.Is(err, ErrSealedEpochRollback) {
+				t.Fatalf("SetSealedRootKey(epoch %d) after epoch %d = %v, want ErrSealedEpochRollback",
+					before.Epoch, before.Epoch+1, err)
+			}
+		})
+	}
+}
+
+// failingOpenSealed is a root key that cannot be opened; it counts the tries.
+type failingOpenSealed struct {
+	enclave.Sealed
+	opens *int
+	err   error
+}
+
+func (f failingOpenSealed) Open(context.Context) (enclave.ByteAccess, error) {
+	*f.opens++
+	return nil, f.err
+}
+
+// TestLiveReloadJudgesAMissingTagWithoutTheRootKey pins that a blob without a
+// StateMAC is refused before the root key is opened and leaves the barrier as
+// it was, whatever generation it names, while a tagged blob naming a higher
+// generation still supersedes a barrier that cannot open its key.
+func TestLiveReloadJudgesAMissingTagWithoutTheRootKey(t *testing.T) {
+	s := testStrategy(t)
+	t.Cleanup(func() { _ = s.Close() })
+	b, _, current := (&reloadStore{}).twoClaims(t, s)
+	before := viewForReload(b)
+
+	opens := 0
+	openErr := errors.New("provider unavailable")
+	root := b.rootKey
+	b.rootKey = failingOpenSealed{Sealed: root, opens: &opens, err: openErr}
+	t.Cleanup(func() { b.rootKey = root })
+
+	higher := cloneSealedRootKey(current)
+	higher.LoadGeneration++
+	for name, blob := range map[string]*SealedRootKey{"same generation": current, "higher generation": higher} {
+		for tag, mac := range map[string][]byte{"nil": nil, "empty": {}} {
+			untagged := cloneSealedRootKey(blob)
+			untagged.StateMAC = mac
+			err := b.SetSealedRootKey(untagged)
+			if !errors.Is(err, ErrLiveReloadKeyChange) || !errors.Is(err, ErrSealedStateUnauthenticated) {
+				t.Fatalf("%s, %s tag: SetSealedRootKey = %v, want ErrLiveReloadKeyChange and ErrSealedStateUnauthenticated", name, tag, err)
+			}
+			if errors.Is(err, openErr) || errors.Is(err, ErrBarrierSuperseded) {
+				t.Fatalf("%s, %s tag: SetSealedRootKey = %v, want the missing tag alone", name, tag, err)
+			}
+			if after := viewForReload(b); !reflect.DeepEqual(after, before) {
+				t.Fatalf("%s, %s tag: a refused reload changed the barrier:\nbefore %+v\nafter  %+v", name, tag, before, after)
+			}
+		}
+	}
+	if opens != 0 {
+		t.Fatalf("the root key was opened %d time(s) for a blob without a tag, want 0", opens)
+	}
+
+	if err := b.SetSealedRootKey(higher); !errors.Is(err, ErrBarrierSuperseded) || !errors.Is(err, openErr) {
+		t.Fatalf("SetSealedRootKey(tagged, higher generation) = %v, want ErrBarrierSuperseded and the open error", err)
+	}
+	if !b.IsSuperseded() {
+		t.Fatal("a tagged higher generation did not supersede a barrier that cannot open its root key")
+	}
+}
+
+// TestReloadOfAnotherHKDFVersionNamesTheKeyChange pins the error of a reload
+// that names another HKDF version: on an unsealed, encrypting barrier it
+// matches ErrLiveReloadKeyChange too; on a sealed one, and in no-encryption
+// mode, it is ErrUnsupportedHKDFVersion alone.
+func TestReloadOfAnotherHKDFVersionNamesTheKeyChange(t *testing.T) {
+	ctx := context.Background()
+	s := testStrategy(t)
+	t.Cleanup(func() { _ = s.Close() })
+	b, _, current := (&reloadStore{}).twoClaims(t, s)
+	plain := MustNewBarrier(DefaultBarrierConfig(1))
+	if err := plain.Initialize(ctx, NewNoneStrategy(), Credentials{}); err != nil {
+		t.Fatalf("Initialize(none): %v", err)
+	}
+
+	reload := func(b *Barrier, blob *SealedRootKey, wantKeyChange bool) {
+		t.Helper()
+		for _, v := range []HKDFVersion{0, 1, currentHKDFVersion + 1} {
+			before := viewForReload(b)
+			changed := cloneSealedRootKey(blob)
+			changed.HKDFVersion = v
+			err := b.SetSealedRootKey(changed)
+			if !errors.Is(err, ErrUnsupportedHKDFVersion) {
+				t.Fatalf("SetSealedRootKey(HKDFVersion %d) = %v, want ErrUnsupportedHKDFVersion", v, err)
+			}
+			if got := errors.Is(err, ErrLiveReloadKeyChange); got != wantKeyChange {
+				t.Fatalf("SetSealedRootKey(HKDFVersion %d) = %v; matches ErrLiveReloadKeyChange = %v, want %v", v, err, got, wantKeyChange)
+			}
+			if after := viewForReload(b); !reflect.DeepEqual(after, before) {
+				t.Fatalf("SetSealedRootKey(HKDFVersion %d) changed the barrier:\nbefore %+v\nafter  %+v", v, before, after)
+			}
+		}
+	}
+	reload(b, current, true)
+	reload(plain, plain.SealedRootKeyData(), false)
+	if err := b.Seal(); err != nil {
+		t.Fatalf("Seal: %v", err)
+	}
+	reload(b, current, false)
+}
