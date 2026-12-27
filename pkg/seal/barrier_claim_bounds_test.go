@@ -20,6 +20,7 @@ import (
 	"math"
 	"reflect"
 	"testing"
+	"time"
 )
 
 // maxLoadGeneration is the largest generation a blob can name.
@@ -144,5 +145,165 @@ func TestUnsealWithoutAPersisterClaimsNothingAtTheBound(t *testing.T) {
 	}
 	if got := b.LoadGeneration(); got != maxLoadGeneration {
 		t.Fatalf("generation = %d, want the loaded %d", got, maxLoadGeneration)
+	}
+}
+
+// lockedOutCopy returns a copy of blob that is past the brute-force threshold,
+// with its last failure one hour after now: a backward clock step. The counters
+// are outside the StateMAC, so the copy stays authentic.
+func lockedOutCopy(blob *SealedRootKey, now time.Time) *SealedRootKey {
+	cp := cloneSealedRootKey(blob)
+	cp.FailedAttempts = bruteForceThreshold
+	cp.LastFailedUnixNano = now.Add(time.Hour).UnixNano()
+	return cp
+}
+
+// TestRefusedUnsealWritesNothing pins that an Unseal refused at the largest
+// claim leaves the stored state and the write count as they were when the
+// loaded blob is older and its last failure lies in the future, and that the
+// backoff delay is measured from the re-anchored clock afterwards.
+func TestRefusedUnsealWritesNothing(t *testing.T) {
+	s := testStrategy(t)
+	t.Cleanup(func() { _ = s.Close() })
+	now := time.Now()
+	blobs := blobsAtGenerations(t, s, firstLoadGeneration, maxLoadGeneration-1)
+	older, high := lockedOutCopy(blobs[0], now), blobs[1]
+
+	store := &reloadStore{}
+	b := MustNewBarrier(store.config())
+	b.timeNow = func() time.Time { return now }
+	requireClaim(t, b, store, s, high, maxLoadGeneration)
+	if err := b.Seal(); err != nil {
+		t.Fatalf("Seal: %v", err)
+	}
+	held := cloneSealedRootKey(store.stored)
+
+	requireNoClaim(t, b, store, s, older)
+	if !reflect.DeepEqual(store.stored, held) {
+		t.Fatalf("stored state after the refusal = %+v, want %+v", store.stored, held)
+	}
+	if err := b.Unseal(context.Background(), s, Credentials{}); !errors.Is(err, ErrUnsealBackoff) {
+		t.Fatalf("Unseal within the re-anchored delay = %v, want ErrUnsealBackoff", err)
+	}
+}
+
+// TestClaimCarriesTheReanchoredClock pins that a backward clock step makes no
+// write of its own: the first write of the Unseal is the claim, which carries
+// the attempt count and the re-anchored time, and the second is the reset of
+// the counters after the success.
+func TestClaimCarriesTheReanchoredClock(t *testing.T) {
+	s := testStrategy(t)
+	t.Cleanup(func() { _ = s.Close() })
+	now := time.Now()
+	blob := lockedOutCopy(blobsAtGenerations(t, s, firstLoadGeneration)[0], now)
+
+	type write struct {
+		Generation     uint64
+		FailedAttempts int64
+		LastFailed     int64
+	}
+	var writes []write
+	cfg := (&reloadStore{}).config()
+	cfg.StatePersister = func(sealed *SealedRootKey) error {
+		writes = append(writes, write{sealed.LoadGeneration, sealed.FailedAttempts, sealed.LastFailedUnixNano})
+		return nil
+	}
+	b := MustNewBarrier(cfg)
+	b.timeNow = func() time.Time { return now }
+	if err := b.SetSealedRootKey(blob); err != nil {
+		t.Fatalf("SetSealedRootKey: %v", err)
+	}
+	if err := b.Unseal(context.Background(), s, Credentials{}); err != nil {
+		t.Fatalf("Unseal: %v", err)
+	}
+	claim := blob.LoadGeneration + 1
+	want := []write{{claim, bruteForceThreshold, now.UnixNano()}, {claim, 0, 0}}
+	if !reflect.DeepEqual(writes, want) {
+		t.Fatalf("writes = %+v, want %+v", writes, want)
+	}
+}
+
+// failUnseal loads blob into the sealed barrier b and makes one counted failed
+// attempt, which must reach the store in exactly one write.
+func failUnseal(t *testing.T, b *Barrier, store *reloadStore, blob *SealedRootKey) {
+	t.Helper()
+	wrong, err := newTestStrategy([]byte("another-passphrase"))
+	if err != nil {
+		t.Fatalf("newTestStrategy: %v", err)
+	}
+	t.Cleanup(func() { _ = wrong.Close() })
+	if err := b.SetSealedRootKey(blob); err != nil {
+		t.Fatalf("SetSealedRootKey: %v", err)
+	}
+	writes := store.writes
+	if err := b.Unseal(context.Background(), wrong, Credentials{}); !errors.Is(err, ErrDecryptionFailed) {
+		t.Fatalf("Unseal with another passphrase = %v, want ErrDecryptionFailed", err)
+	}
+	if got := store.writes - writes; got != 1 {
+		t.Fatalf("the counted failure ran the persister %d time(s), want 1", got)
+	}
+}
+
+// TestCountedFailureKeepsTheClaim pins that the write of a counted failure
+// keeps the generation this barrier claimed when the loaded blob is the same
+// sealed state from before that claim: the stored state is the claimed one with
+// the new counters, it still unseals, and the delay holds for its next loader.
+func TestCountedFailureKeepsTheClaim(t *testing.T) {
+	ctx := context.Background()
+	s := testStrategy(t)
+	t.Cleanup(func() { _ = s.Close() })
+	now := time.Now()
+	store := &reloadStore{}
+	b, older, newer := store.twoClaims(t, s)
+	b.timeNow = func() time.Time { return now }
+	if err := b.Seal(); err != nil {
+		t.Fatalf("Seal: %v", err)
+	}
+
+	failUnseal(t, b, store, lockedOutCopy(older, now))
+	want := cloneSealedRootKey(newer)
+	want.FailedAttempts = bruteForceThreshold + 1
+	want.LastFailedUnixNano = now.UnixNano()
+	if !reflect.DeepEqual(store.stored, want) {
+		t.Fatalf("stored state after the failure = %+v, want %+v", store.stored, want)
+	}
+
+	next := MustNewBarrier((&reloadStore{}).config())
+	next.timeNow = func() time.Time { return now }
+	if err := next.SetSealedRootKey(store.stored); err != nil {
+		t.Fatalf("next barrier SetSealedRootKey: %v", err)
+	}
+	if err := next.Unseal(ctx, s, Credentials{}); !errors.Is(err, ErrUnsealBackoff) {
+		t.Fatalf("next barrier Unseal within the delay = %v, want ErrUnsealBackoff", err)
+	}
+	next.timeNow = func() time.Time { return now.Add(bruteForceMaxDelay) }
+	if err := next.Unseal(ctx, s, Credentials{}); err != nil {
+		t.Fatalf("next barrier Unseal after the delay: %v", err)
+	}
+	if got, want := next.LoadGeneration(), newer.LoadGeneration+1; got != want {
+		t.Fatalf("next barrier claimed generation %d, want %d", got, want)
+	}
+}
+
+// TestCountedFailureKeepsTheLoadedState pins that a counted failure never
+// replaces a loaded blob that differs from the claimed state in more than its
+// claim: that blob is written back as loaded, with the new counters.
+func TestCountedFailureKeepsTheLoadedState(t *testing.T) {
+	s := testStrategy(t)
+	t.Cleanup(func() { _ = s.Close() })
+	store := &reloadStore{}
+	b, older, _ := store.twoClaims(t, s)
+	if err := b.Seal(); err != nil {
+		t.Fatalf("Seal: %v", err)
+	}
+
+	other := cloneSealedRootKey(older)
+	other.ShamirTotal++
+	failUnseal(t, b, store, other)
+	want := cloneSealedRootKey(other)
+	want.FailedAttempts = 1
+	want.LastFailedUnixNano = store.stored.LastFailedUnixNano
+	if want.LastFailedUnixNano == 0 || !reflect.DeepEqual(store.stored, want) {
+		t.Fatalf("stored state after the failure = %+v, want %+v with a failure time", store.stored, want)
 	}
 }

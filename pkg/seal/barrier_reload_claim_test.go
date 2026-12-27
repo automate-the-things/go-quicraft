@@ -22,8 +22,11 @@ import (
 	"maps"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/jeremyhahn/go-enclave"
+
+	"github.com/jeremyhahn/go-quicraft/pkg/internal/supervise"
 )
 
 // reloadStore is the persisted sealed state of one deployment. It keeps its
@@ -356,6 +359,134 @@ func TestRotateRaisesTheFloorWithTheEpoch(t *testing.T) {
 					before.Epoch, before.Epoch+1, err)
 			}
 		})
+	}
+}
+
+// errorHandler is a slog handler that runs onError for every ERROR record.
+type errorHandler struct {
+	slog.Handler
+	onError func()
+}
+
+func (errorHandler) Enabled(context.Context, slog.Level) bool { return true }
+
+func (h errorHandler) Handle(_ context.Context, r slog.Record) error {
+	if r.Level == slog.LevelError {
+		h.onError()
+	}
+	return nil
+}
+
+// rotateOutcome is how a Rotate call ended for its caller.
+type rotateOutcome struct {
+	epoch    uint64
+	err      error
+	panicked any
+}
+
+// rotateWithHandler calls b.Rotate with onError as the process's handler of
+// ERROR records and returns how the call ended, once every contained diagnostic
+// it submitted has been handled. It fails the test when either does not end.
+func rotateWithHandler(t *testing.T, b *Barrier, onError func()) rotateOutcome {
+	t.Helper()
+	prev := slog.Default()
+	slog.SetDefault(slog.New(errorHandler{Handler: prev.Handler(), onError: onError}))
+	defer slog.SetDefault(prev)
+
+	ended := make(chan rotateOutcome, 1)
+	go func() {
+		var out rotateOutcome
+		defer func() {
+			out.panicked = recover()
+			ended <- out
+		}()
+		out.epoch, out.err = b.Rotate(context.Background())
+	}()
+	const wait = 10 * time.Second
+	var out rotateOutcome
+	select {
+	case out = <-ended:
+	case <-time.After(wait):
+		t.Fatal("Rotate did not end while the log handler ran")
+	}
+	drained := make(chan struct{})
+	supervise.LogContained(func() { close(drained) })
+	select {
+	case <-drained:
+	case <-time.After(wait):
+		t.Fatal("the contained diagnostics were not handled")
+	}
+	return out
+}
+
+// TestLogHandlerCannotChangeHowARotationEnds pins that the diagnostic of a
+// failed verified epoch hook reaches the log handler without its panic, or its
+// use of the barrier, reaching the caller of Rotate: after a tracker panic the
+// caller gets that panic, otherwise the new epoch with the hook's error, and the
+// barrier is usable in both cases.
+func TestLogHandlerCannotChangeHowARotationEnds(t *testing.T) {
+	errHook := errors.New("epoch record is not writable")
+	hooks := map[string]func(uint64) error{
+		"hook fails":  func(uint64) error { return errHook },
+		"hook panics": func(uint64) error { panic("hook panic") },
+	}
+	for _, c := range []struct {
+		hook         string
+		trackerPanic bool
+	}{{"hook fails", true}, {"hook panics", true}, {"hook fails", false}} {
+		for _, handler := range []string{"panics", "reads the epoch"} {
+			name := c.hook + "/handler " + handler
+			if c.trackerPanic {
+				name = "tracker panics/" + name
+			}
+			t.Run(name, func(t *testing.T) {
+				s := testStrategy(t)
+				t.Cleanup(func() { _ = s.Close() })
+				cfg := (&reloadStore{}).config()
+				cfg.VerifiedEpochHook = hooks[c.hook]
+				b := MustNewBarrier(cfg)
+				if err := b.Initialize(context.Background(), s, Credentials{}); err != nil {
+					t.Fatalf("Initialize: %v", err)
+				}
+				if c.trackerPanic {
+					b.invocations = panickingCounter{b.invocations}
+				}
+
+				// Buffered past the one record each case logs.
+				epochs := make(chan uint64, 4)
+				out := rotateWithHandler(t, b, func() {
+					if handler == "panics" {
+						epochs <- 0
+						panic("log handler")
+					}
+					epochs <- b.CurrentEpoch()
+				})
+				if c.trackerPanic {
+					if out.panicked != "counter reset" {
+						t.Fatalf("Rotate panicked with %v, want the tracker's panic", out.panicked)
+					}
+				} else if out.panicked != nil || out.epoch != 2 || !errors.Is(out.err, errHook) {
+					t.Fatalf("Rotate = %+v, want epoch 2 with the hook's error", out)
+				}
+				if len(epochs) != 1 {
+					t.Fatalf("the log handler saw %d ERROR record(s), want 1", len(epochs))
+				}
+				if got := <-epochs; handler != "panics" && got != 2 {
+					t.Fatalf("the log handler read epoch %d, want 2", got)
+				}
+
+				ct, err := b.Encrypt(nil, []byte("usable"))
+				if err != nil {
+					t.Fatalf("Encrypt after the rotation: %v", err)
+				}
+				if pt, err := b.Decrypt(nil, ct); err != nil || string(pt) != "usable" {
+					t.Fatalf("Decrypt after the rotation = %q, %v", pt, err)
+				}
+				if err := b.Seal(); err != nil {
+					t.Fatalf("Seal after the rotation: %v", err)
+				}
+			})
+		}
 	}
 }
 
