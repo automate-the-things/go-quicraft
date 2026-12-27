@@ -464,3 +464,62 @@ func TestPauseShard_RaftLeadsAheadOfTheView(t *testing.T) {
 	}
 	c.awaitHandedOver(x)
 }
+
+// TestPauseShard_LeaderHandsToTheVoterStillRunning pauses a caught-up
+// follower the leader still counts as active, then the leader: the pause
+// hands leadership to the other follower. The one paused first is the
+// follower with the higher ID.
+func TestPauseShard_LeaderHandsToTheVoterStillRunning(t *testing.T) {
+	c := newFilteredCluster(t, func(_ int, eng engineDeliverer) engineDeliverer { return eng },
+		func(cfg *config.Config) {
+			// The CheckQuorum round is what clears a voter's activity.
+			// Without it the paused follower stays marked active for as long
+			// as the test needs.
+			cfg.CheckQuorum = config.BoolPtr(false)
+		})
+	leaderID, term := c.agreedLeader(transferWait)
+	awaitSyncReadServed(t, c.hosts[leaderID-1], "leader before the pauses")
+	running, paused := leaderID%3+1, (leaderID+1)%3+1
+	if running > paused {
+		running, paused = paused, running
+	}
+	leaderNode := c.hosts[leaderID-1].engine.GetNode(transferShard)
+	// caughtUp reports whether the leader sees both followers active and
+	// holding every entry it has sent.
+	caughtUp := func() bool {
+		seen := 0
+		for _, p := range leaderNode.ReplicaProgress() {
+			if p.ReplicaID != leaderID && p.Active && p.Match != 0 && p.Match+1 == p.Next {
+				seen++
+			}
+		}
+		return seen == 2
+	}
+	if !waitUntil(transferWait, caughtUp) {
+		t.Fatalf("leader %d never saw both followers caught up and active: %+v", leaderID, leaderNode.ReplicaProgress())
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), transferWait)
+	defer cancel()
+	if err := c.hosts[paused-1].PauseShard(ctx, transferShard); err != nil {
+		t.Fatalf("PauseShard on follower %d: %v", paused, err)
+	}
+	if !caughtUp() {
+		t.Fatalf("leader %d no longer sees both followers caught up and active: %+v", leaderID, leaderNode.ReplicaProgress())
+	}
+	if err := c.hosts[leaderID-1].PauseShard(ctx, transferShard); err != nil {
+		t.Fatalf("PauseShard on leader %d: %v", leaderID, err)
+	}
+	// Two of three voters are paused now, so no election can succeed any
+	// more: the other follower leads by the hand-off or not at all.
+	if id, _ := leaderNode.LeaderAndTerm(); id == leaderID {
+		t.Fatalf("replica %d still leads after its pause: it handed leadership to nobody", leaderID)
+	}
+	if !waitUntil(transferWait, func() bool {
+		id, tm := c.leader(int(running - 1))
+		return id == running && tm > term
+	}) {
+		id, tm := c.leader(int(running - 1))
+		t.Fatalf("follower %d reports leader %d at term %d after the hand-off, want itself after term %d", running, id, tm, term)
+	}
+}
