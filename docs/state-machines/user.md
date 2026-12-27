@@ -1,7 +1,7 @@
 # State Machines — Usage
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg/sm`, `pkg/sm/kv` ·
-> Last verified: 2026-12-23
+> Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 This is the part of go-quicraft you write code against. You implement one
@@ -110,7 +110,7 @@ cannot fail.
 `Update` can be called several times for one committed batch, and the indexes it
 sees can have gaps: configuration changes, leader no-ops, session bookkeeping
 and duplicate session entries never reach you. Nor does a proposal with an empty
-command: it succeeds with a zero `Result` and `Update` is not called. Do not use
+command made without a client session: it succeeds with a zero `Result` and `Update` is not called. Do not use
 `Index` to count entries.
 
 ## Handle `Cmd` correctly
@@ -164,8 +164,8 @@ func (c *Counter) GetHash() (uint64, error) { return c.n, nil }
 var _ sm.Hasher = (*Counter)(nil) // compile-time check
 ```
 
-Then compare replicas at the same applied index, while no proposals are in
-flight:
+Then pause writes, wait until every replica has applied through the same final
+committed index, and compare the hashes at that applied index:
 
 ```go
 hash, appliedIndex, ok, err := host.StateMachineHash(shardID)
@@ -255,7 +255,8 @@ the shard is marked failed. Every proposal in the batch that was applying fails
 with the `*SMPanicError` (`errors.As` reaches the panic value and stack), and every other
 proposal pending on the shard with `ErrShardFailed`; both report
 `MaybeApplied`: the entries of the failed batch are committed and a reload
-replays them; the others may or may not be committed.
+replays them; the others may or may not be committed. A proposal still queued,
+not yet handed to Raft, gets the bare `ErrShardFailed` and was not applied.
 In a batch split at 64 MiB, proposals in parts already applied keep their
 results.
 Other shards keep running. `OnShardFailed` fires once. Return errors instead of
@@ -269,4 +270,5 @@ implement `ConcurrentStateMachine`.
 **Hash mismatches between replicas at the same index on a concurrent state
 machine.** `GetHash` is reading part-way through a batch. Hold the same lock
 `Update` holds for the whole hash. On any tier, a proposal applied during the
-comparison gives the same symptom: compare on an idle shard.
+comparison gives the same symptom: compare with writes paused, once every
+replica has applied through the same final committed index.

@@ -2,7 +2,7 @@
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg/internal/transport`,
 > `pkg/internal/transport/revocation`, `pkg/internal/registry`,
-> `pkg/internal/netaddr` · Last verified: 2026-12-23
+> `pkg/internal/netaddr` · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 These packages are internal: they are not importable from outside the
@@ -450,7 +450,7 @@ failure path would then tear down the healthy connection.
 
 | Owner state | Action |
 |-------------|--------|
-| Owner is the cached conn and alive | Return the stream (after re-checking it is still the cached entry) |
+| Owner is the cached conn and alive | Return the stream (after re-checking it is still the cached entry), unless the connection's certificate is not the member the send wants; the slow path then decides |
 | Owner is the cached conn and dead | Evict the connection and all its streams; redial |
 | Owner is some other conn, or none is cached | Evict just that stream; the slow path opens a fresh one on the current connection |
 
@@ -1190,7 +1190,7 @@ close that:
 
 | Bound | Value | Purpose |
 |-------|-------|---------|
-| `transferBudget` | derived, clamped to [`minSnapshotTransferDuration` 5 min, `maxSnapshotTransferDuration` 1 h] | Absolute deadline, scaled from the declared work at `snapshotTransferRateMultiple` (16) times the configured rate limit |
+| `transferBudget` | derived, clamped to [`minSnapshotTransferDuration` 5 min, `maxSnapshotTransferDuration` 1 h] | Absolute deadline: `snapshotProgressGracePeriod` plus `snapshotTransferRateMultiple` (16) times the time the declared chunks take at the configured rate limit |
 | `snapshotProgressGracePeriod` | 60 s | Grace before the throughput floor applies, absorbing stream setup and sender disk reads |
 | `minSnapshotReceiveBytesPerSec` | 1024 | Average throughput required past the grace period; far below any real link, it only evicts a peer trickling bytes to hold a slot |
 | `maxConsecutiveZeroLengthFrames` | 8 | A legitimate sender emits none, so a run of them is a peer burning the declared `ChunkCount` |
@@ -1227,8 +1227,8 @@ closed deliberately: the label
 feeds Prometheus, and a per-transfer string would create unbounded child series.
 A silent return would leave the sender waiting out its ack timeout with no local
 record of why the transfer never landed. A transfer that ends early (the peer
-closes the stream, or the transport stops) fires `OnSnapshotRejected` and logs a
-warning, but does not increment the counter.
+closes the stream, or the transport stops) fires `OnSnapshotRejected`, logs a
+warning and increments the counter.
 
 **Rate-limit bounds:** A per-chunk sleep is capped at `maxRateLimitChunkSleep`
 (5 s) so a pathologically small configured rate cannot compute a multi-day sleep
@@ -1584,7 +1584,8 @@ included, is revocation-checked.
   inbound and outbound leaf on the 30 s cleanup tick and closes any that is no
   longer admissible with `QUICErrRevoked`. A checker *error* is treated the same
   as revoked, matching the handshake posture. Post-revocation survival is
-  therefore bounded by one tick rather than by the process lifetime.
+  therefore bounded by one tick after the checker's verdict changes (which can
+  lag the CA, as above) rather than by the process lifetime.
   The verdict is logged locally and deliberately kept out of the
   CONNECTION_CLOSE reason phrase, which travels to the peer verbatim.
 

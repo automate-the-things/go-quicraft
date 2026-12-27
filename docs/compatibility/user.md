@@ -1,7 +1,7 @@
 # Compatibility and upgrades: user guide
 
 > **Status: NORMATIVE** · Scope: go-quicraft, all persisted and wire formats ·
-> Last verified: 2026-12-23
+> Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 How to move a cluster from one version to another, what each release changes,
@@ -13,7 +13,7 @@ are what they are is in [architecture.md](architecture.md).
 1. Read the breaking changes in every CHANGELOG entry between your version and
    the target, and the [notes by release](#upgrade-notes-by-release) below.
    Entries that are not released yet are in `changelog.d/`.
-2. Pin the exact target version. Until `v1.0.0` is tagged, `@latest` skips the
+2. Pin the exact target version. Until `v1.1.0` is tagged, `@latest` skips the
    pre-releases and picks an older 0.x release. Do not pick the highest tag
    either: `v1.0.N-alpha` sorts above `v1.0.0-rc.N`. An alpha carries no
    upgrade guarantee, as a source or as a target.
@@ -40,7 +40,7 @@ directory that rule does not cover: it is wiped and re-synced.
   v1.0.0-rc.1 stamped the same format versions as v1.0.0-rc.2, so do not expect
   an error, and do not take a directory that opens as permission to keep it.
 - **Written by v1.0.0-rc.2 or a later candidate: kept for one step.** Each
-  candidate reads the directories of the candidate before it, and v1.0.0 those
+  candidate reads the directories of the candidate before it, and v1.1.0 those
   of the last candidate. To skip a candidate, step through each skipped one in
   turn, or wipe and restore.
 
@@ -54,7 +54,7 @@ must do:
 
 - **Carry over**: the data directories were written by v1.0.0-rc.2 or a later
   candidate, and the target is the release right after it (the next
-  candidate, or v1.0.0 from the last candidate). Every node keeps its data
+  candidate, or v1.1.0 from the last candidate). Every node keeps its data
   directories. This route can also be
   [rolled out one node at a time](#roll-out-one-node-at-a-time), without
   stopping the cluster.
@@ -292,7 +292,7 @@ Changes from 0.4.0 that compile but fail at run time on a jump from 0.3.x:
 
 ## Downgrades
 
-Not supported at any boundary before v1.0.0. A downgrade is a wipe and a restore
+Not supported at any boundary before v1.1.0. A downgrade is a wipe and a restore
 from a backup taken on the older version. An older binary fails closed on a
 format version or a payload-type byte it does not know, but between builds that
 changed a layout in place it accepts the version and misreads the bytes.
@@ -302,12 +302,12 @@ version switched, do not open its directories with the older binary:
 [replace its replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost)
 on a node that runs the older release.
 
-## From v1.0.0
+## From v1.1.0
 
 From the first stable release a MINOR release never breaks the API, reads the
 data of the MINOR before it and can be rolled out one node at a time, and going
 back one MINOR is supported until the shard's wire version switches. The full
-policy is in [architecture.md](architecture.md#from-v100).
+policy is in [architecture.md](architecture.md#from-v110).
 
 ## Bootstrapping and growing a cluster
 

@@ -2,7 +2,7 @@
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg/internal/raft`,
 > `pkg/internal/engine`, and the `Host` methods that drive them ·
-> Last verified: 2026-12-23
+> Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 > Go blocks are excerpts: declarations quoted from the package, and fragments
 > that compile against the public API once `host`, `ctx`, `shardID` and the
@@ -44,7 +44,7 @@ func (h *Host) SyncPropose(ctx context.Context, shardID uint64, cmd []byte) (sm.
 |---|---|
 | Request | shard and command; `len(cmd) <= min(MaxProposalPayloadSize, MaxEntrySize)` |
 | Response | a `*RequestState` to await, or the `sm.Result` directly |
-| Errors | `*NotLeaderError`, `ErrBusy` (`*BusyError`; the global limiter's `ErrSystemBusy` matches it), `ErrDropped` (proposal queue full), `*EntryTooLargeError`, `ErrDiskFull`, `ErrShardPaused`, `ErrBarrierSealed`, `ErrShardFailed`, `ErrTransferInProgress`, `*MaybeAppliedError`, `ErrInvalidOperation` on a witness, `ErrClosed`, `ErrDraining`, `ErrShardNotFound`, `ErrShardNotReady`, `ErrTimeout` / `ErrCanceled` |
+| Errors | `*NotLeaderError`, `ErrBusy` (`*BusyError`; the global limiter's `ErrSystemBusy` matches it), `ErrDropped` (proposal queue full), `*EntryTooLargeError`, `ErrDiskFull`, `ErrShardPaused`, `ErrBarrierSealed`, `ErrShardFailed`, `ErrTransferInProgress`, `*MaybeAppliedError`, `ErrInvalidOperation` on a witness and on a replica whose configured witness role disagrees with the membership, `ErrClosed`, `ErrDraining`, `ErrShardNotFound`, `ErrShardNotReady`, `ErrTimeout` / `ErrCanceled` |
 | Permission | none in this library |
 
 Rejected before any work: a done context, a closed or draining host, an unknown
@@ -86,7 +86,7 @@ func (h *Host) StaleReadBuf(ctx context.Context, shardID uint64, key []byte) (re
 
 | | |
 |---|---|
-| Errors | `*NotLeaderError`, `ErrReadIndexNotReady`, `ErrSystemBusy` (too many reads waiting), `ErrShardPaused`, `ErrBarrierSealed`, `ErrShardFailed`, `ErrShardNotFound`, `ErrShardNotReady`, `ErrTransferInProgress`, `ErrInvalidOperation` on a witness (it stores no log data) and from the `*Buf` forms as described below, `ErrClosed`, `ErrDraining`, `ErrTimeout` / `ErrCanceled` |
+| Errors | `*NotLeaderError`, `ErrReadIndexNotReady`, `ErrSystemBusy` (too many reads waiting), `ErrShardPaused`, `ErrBarrierSealed`, `ErrShardFailed`, `ErrShardNotFound`, `ErrShardNotReady`, `ErrTransferInProgress`, `ErrInvalidOperation` on a witness (it stores no log data), on a replica whose configured witness role disagrees with the membership, and from the `*Buf` forms as described below, `ErrClosed`, `ErrDraining`, `ErrTimeout` / `ErrCanceled` |
 | Permission | none |
 
 `ErrReadIndexNotReady` means this replica has not yet seen an entry of the
