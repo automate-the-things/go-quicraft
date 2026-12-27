@@ -40,6 +40,18 @@ where the make targets look first, and gosec, govulncheck and nancy in Go's bin
 directory. golangci-lint is built with your Go toolchain; after a Go upgrade,
 `make install-lint` rebuilds it alone.
 
+The trivy step supports only Linux on x86_64 and arm64. Elsewhere it fails and
+`make install-tools` stops there. On such a system, install the version
+`TRIVY_VERSION` in `scripts/tool-pins.sh` names yourself and put it on `PATH`,
+where the make targets find it, and install the other tools with:
+
+```bash
+make install-gosec install-govulncheck install-nancy install-lint install-actionlint
+```
+
+`make docker-make` runs the targets in an image that holds all of these tools but
+nancy.
+
 `make lint-gates` compares the API with the newest release or candidate tag
 reachable from your branch, or with an alpha tag when there is neither.
 In a clone without tags it prints a notice and compares nothing, so
