@@ -92,6 +92,7 @@ No SPEC feature is next.
 
 ## Later
 
+- **pre-handshake-admission** — a host's admission check asked for every inbound connection before the TLS handshake; consumer go-quicbaas, through go-qrdb — [#2087](../../issues/2087) — open
 - **pq-peer-auth** — the peer-verification exchange gains a second proof version for a hook whose proof is an RFC 9261 exported authenticator; additive, nothing released changes — [#1944](../../issues/1944) — open
 - **seal-algorithm-parameters** — the barrier records the algorithm and the costs of every construction and reads them back; key rotation can move data to another cipher; an earlier candidate's data directory opens unchanged — [#2028](../../issues/2028) — open
 
