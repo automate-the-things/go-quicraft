@@ -342,7 +342,7 @@ under the rules of questions 2 to 5.
    a reverse migration is code nobody runs in normal operation.
 6. **Is there a deprecation window?** Yes. A name is marked with a
    `// Deprecated:` comment naming its replacement in a MINOR release at least
-   one release before the MAJOR that removes it, and the CHANGELOG lists it
+   two MINOR releases before the MAJOR that removes it, and the CHANGELOG lists it
    under `### Deprecated`. The name stays for the rest of that MAJOR line. A
    deprecation never removes a capability without a replacement.
 7. **How does a WAL record layout change?** It allocates the next free
