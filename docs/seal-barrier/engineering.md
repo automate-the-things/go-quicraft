@@ -438,7 +438,8 @@ caches must gate on `ContextBinding().Resolved()` (or
 structurally and cannot import the `ContextBinding` type) and refuse to record an
 unresolved answer. The capability is valid only while the barrier
 stays unsealed and can legitimately change across a seal/unseal cycle.
-`IsHardwareMode()` is true for both `Unsupported` and `Plaintext` and cannot
+`IsHardwareMode()` is true for both `ContextBindingUnsupported` and
+`ContextBindingPlaintext` and cannot
 tell them apart; `IsPlaintextMode()` separates them.
 
 ### Algorithm is a property of the data
