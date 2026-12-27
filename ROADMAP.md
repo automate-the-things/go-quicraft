@@ -79,6 +79,8 @@ Also open, outside that milestone:
 Open work on shipped rows:
 
 - `raft-consensus`, `membership-changes`, `campaign-config-current` — membership changes follow thesis section 4.1 with its author's correction: a leader's own entry first, votes by term and log, a configuration in effect on append — [#2041](../../issues/2041) — open; two of its slices wait for slices of `lost-log-replica`
+- `log-storage` — each new segment names the segment before it and where that one ended — [#1463](../../issues/1463) — open; slice `segment-link` of `lost-log-replica`'s plan
+- `seal-barrier` — the program is told the new epoch after every finished key rotation — [#1659](../../issues/1659) — open
 
 ## Next
 
@@ -97,6 +99,6 @@ No SPEC feature is future.
 
 ## Dependencies
 
-- Up: go-enclave. [`go.mod`](go.mod) requires v0.13.19-alpha; v1.0.0 needs a public release of it.
+- Up: go-enclave. [`go.mod`](go.mod) requires v0.13.19-alpha; v1.1.0 needs a public release of it.
 - Down: go-qrdb. Its `go.mod` is the source of truth for the go-quicraft version it uses.
 - Standards watch: draft-irtf-cfrg-xchacha, pinned at -03 (`AlgXChaCha20Poly1305`) — [pkg/seal](pkg/seal); copy in [docs/references/](docs/references/README.md)

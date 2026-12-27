@@ -131,13 +131,13 @@ follows an upgrade across a wipe boundary, see the
 ## Versioning and deprecation
 
 - The exported Go API carries no compatibility promise between minor versions
-  before 1.0 ([architecture.md](architecture.md#stability-guarantee)). A
+  before 1.1.0 ([architecture.md](architecture.md#stability-guarantee)). A
   removal, a signature change, or a run-time behaviour change a caller can
   observe is listed in the CHANGELOG under BREAKING.
-- Before 1.0 there is no deprecation window: a deprecated alias lives at most
-  until the next minor version. From v1.0.0 a name is deprecated at least one
+- Before 1.1.0 there is no deprecation window: a deprecated alias lives at most
+  until the next minor version. From v1.1.0 a name is deprecated at least one
   MINOR release before the MAJOR that removes it
-  ([architecture.md](architecture.md#from-v100)).
+  ([architecture.md](architecture.md#from-v110)).
 - Every format version constant follows the
   [format versioning rule](architecture.md#format-versioning).
   An embedder compares against `proto.WireVersion` and
