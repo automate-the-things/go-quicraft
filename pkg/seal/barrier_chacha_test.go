@@ -34,8 +34,12 @@ import (
 // AEAD in, hence //go:build !fips.
 
 // chachaBarrier returns an initialized barrier pinned to a caller-nonce AEAD.
+// It skips the test in FIPS mode, where no barrier can use the ChaCha20 family.
 func chachaBarrier(t *testing.T, alg SymmetricAlgorithm) (*Barrier, *SoftwareStrategy) {
 	t.Helper()
+	if FIPSEnabled() {
+		t.Skipf("%s is not FIPS approved: a barrier refuses it in FIPS mode", alg)
+	}
 	cfg := testBarrierConfig(1)
 	cfg.Algorithm = alg
 	b := MustNewBarrier(cfg)
