@@ -8,7 +8,9 @@
   the record behind `BarrierConfig.MinEpoch` from this hook. It runs with the
   barrier's write lock held and must not call the barrier. Return nil only when
   the record is durable; an error does not undo the rotation, and `Rotate`
-  returns it together with the new epoch.
+  returns it together with the new epoch. When the counter or nonce tracker
+  panics after the epoch is committed, the hook is still called once and the
+  panic continues unchanged.
 - `seal.ErrLiveReloadKeyChange`: `SetSealedRootKey` refused a blob on an
   unsealed barrier. Seal, load, then `Unseal`.
 - `seal.ErrEpochExhausted`: `Rotate` at epoch `math.MaxUint64`, which has no

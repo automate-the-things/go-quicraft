@@ -267,7 +267,7 @@ Uninitialized ──Initialize()──▶ Unsealed ──Seal()──▶ Sealed
 |---|---|---|
 | `Initialize` | Uninitialized | root key + salt generated, epoch-1 DEK derived, `HKDFVersion`/`Algorithm`/`LoadGeneration=1`/`StateMAC` stamped. **Does not call `StatePersister`.** A failed `Initialize` leaves the barrier uninitialized with no claimed load generation and no context binding, so it can be retried or a stored sealed key loaded. |
 | `SetSealedRootKey` | any | blob validated and adopted; Sealed if it was Uninitialized |
-| `Unseal` | Sealed | root key unwrapped, `StateMAC` verified **before deriving any DEK**, blob claimed (`LoadGeneration` one above both the blob's and the highest this barrier has held), DEKs re-derived for every known epoch, invocation budget re-established |
+| `Unseal` | Sealed | root key unwrapped, `StateMAC` verified **before deriving any DEK**, blob claimed (`LoadGeneration` one above both the blob's and the highest this barrier has held), DEKs re-derived for every known epoch, invocation budget re-established. With a `StatePersister`, a generation that has no successor is refused (`ErrInvalidSealedKey`) and nothing is written |
 | `Seal` | Unsealed | every key reference dropped; delegated encryptor cleared; `binding` reset to `ContextBindingUnresolved` |
 | `Reset` | Sealed, not superseded, **an uncompleted first boot** (root key from this process's `Initialize`, no `SetSealedRootKey` since, epoch never advanced past 1), no epoch pinned in flight | Uninitialized: any remaining key enclave destroyed; in-memory sealed blob, salt, epoch, `KnownEpochs`, DEK/AEAD maps, load generation and backoff counters cleared; invocation counter reset and nonce tracker cleared. **Does not call `StatePersister`**; any persisted blob is the caller's to remove. `Initialize` may then run again and produces an unrelated root key and salt. |
 
@@ -393,10 +393,11 @@ where `verified` is the highest epoch a root key has verified in this process) �
 above `Epoch` in `KnownEpochs` → `Epoch` present in `KnownEpochs` →
 `HKDFVersion` equal to `HKDFV2` (`ErrUnsupportedHKDFVersion`; on an unsealed
 barrier the error also matches `ErrLiveReloadKeyChange`) → `Algorithm` agreement
-→ on an unsealed barrier only: the blob's `StateMAC` present, then verified under
-the loaded root key (`ErrLiveReloadKeyChange`) → the load-generation fence →
-`Epoch` and `Salt` unchanged (`ErrLiveReloadKeyChange`) → a blob below the
-claimed `LoadGeneration` re-stamped with the claim and written through the
+→ on an unsealed barrier only: the blob's `StateMAC` present and 32 bytes long,
+then verified under the loaded root key (`ErrLiveReloadKeyChange`) → the
+load-generation fence → `Epoch` and `Salt` unchanged (`ErrLiveReloadKeyChange`) →
+a blob below the claimed `LoadGeneration` refused by a superseded barrier
+(`*SupersededError`), otherwise re-stamped with the claim and written through the
 `StatePersister`, when one is configured (`*StatePersistError{Op: "claim"}`).
 
 Epoch `0` is rejected because accepting it is not inert: `Unseal` would derive
@@ -542,8 +543,8 @@ The primary defence is the KDF's cost, not the backoff.
 | `ErrInvocationLimitExceeded` | SP 800-38D budget reached for the epoch |
 | `ErrNonceReuse` | tracker has already recorded this nonce for the epoch |
 | `ErrPlaintextTooLarge` | frame exceeds the algorithm's maximum message size |
-| `ErrBarrierSuperseded` | another loader claimed the blob; encrypt/rotate/purge, `Unseal` and `Reset` refuse permanently |
-| `ErrSealedStateUnauthenticated` | blob has no `StateMAC`, or it does not verify |
+| `ErrBarrierSuperseded` | another loader claimed the blob; encrypt/rotate/purge, `Unseal` and `Reset` refuse permanently, and so does a live reload of a blob below the barrier's claim |
+| `ErrSealedStateUnauthenticated` | blob has no `StateMAC`, one that is not 32 bytes long, or one that does not verify |
 | `ErrSealedEpochRollback` | blob `Epoch` below the effective floor |
 | `ErrTooManyKnownEpochs` | `KnownEpochs` exceeds `MaxKnownEpochs` |
 | `ErrKnownEpochAboveCurrent` | `KnownEpochs` names an epoch above `Epoch` |
@@ -558,7 +559,7 @@ The primary defence is the KDF's cost, not the backoff.
 | `ErrNoRootKeyAvailable` | no-encryption mode has no root key: `RootKey`, `RootKeyProtected`, `StampSealedStateMAC`, `NoneStrategy.UnsealRootKeyProtected`; also `StampSealedStateMACWithRootKey` without a usable root key |
 | `ErrInvalidKeySize` | key size does not match the algorithm |
 | `ErrInvocationBudgetUnknown` | logged, never returned: the cause recorded when a restart cannot re-establish a provable budget |
-| `ErrInvalidSealedKey` | `NoneStrategy` was handed a nil `SealedRootKey`, or `SoftwareStrategy.UnsealRootKeyProtected` one whose payload has the wrong length |
+| `ErrInvalidSealedKey` | `NoneStrategy` was handed a nil `SealedRootKey`, or `SoftwareStrategy.UnsealRootKeyProtected` one whose payload has the wrong length; `Unseal` with a `StatePersister` found the largest `LoadGeneration`, which has no successor to claim |
 | `ErrStrategyMismatch` | a strategy was asked to unseal a blob whose `Strategy` names another |
 | `ErrStrategyClosed` | the strategy's key material was released by `Close`; re-create it |
 | `ErrEmptyCredentials` | a deferred-passphrase strategy received a zero `Credentials` |
@@ -598,14 +599,16 @@ that one with `errors.As`. Match the rest with `errors.Is` / `errors.As`.
 - **Nonce reuse** returns the error and the ciphertext never reaches the caller.
 - **`RequireContextAAD`** refuses at `Initialize`/`Unseal`, not at first write.
 - **`RequireFIPS`** refuses at `NewBarrier`.
-- **A missing `StateMAC`** refuses `Unseal` (`ErrSealedStateUnauthenticated`).
+- **A `StateMAC` that is missing or not 32 bytes long** refuses `Unseal` (`ErrSealedStateUnauthenticated`).
   A sealed barrier has no root key yet, so its `SetSealedRootKey` does not check
   the tag; an unsealed one checks it before it adopts anything and refuses a
-  blob without a tag, before it opens the root key, with
+  blob without a tag of that length, before it opens the root key, with
   `ErrLiveReloadKeyChange` (which also matches `ErrSealedStateUnauthenticated`).
   `StrategyNone` has no root key and no MAC.
-- **A superseded barrier** refuses to encrypt permanently, and cannot launder
-  the state by re-sealing.
+- **A superseded barrier** refuses to encrypt permanently, cannot launder
+  the state by re-sealing, and writes no claim on a live reload.
+- **A load generation without a successor** refuses `Unseal`
+  (`ErrInvalidSealedKey`) when a `StatePersister` is configured.
 - **An unpersisted rotation or purge** aborts rather than committing.
 - **`NewSnapshotAAD`** asks `SupportsContextAAD` first and fails the write
   closed rather than silently dropping the binding.
@@ -835,7 +838,9 @@ raises its `MinEpoch` record after `Initialize`.
    included, with the new epoch: the new sealed state is durable and the new
    epoch is active. `Initialize`, `Unseal`, `SetSealedRootKey` and
    `PurgeEpochsBefore` never call it, and neither does the rotation `Unseal`
-   makes at a restart.
+   makes at a restart. When the counter or nonce tracker panics after the epoch
+   is committed, `Rotate` still makes the one call and the panic then continues
+   unchanged; an error or panic of the hook is only logged in that case.
 2. The epoch is verified: the rotation started from an epoch that `Initialize`
    set or whose `StateMAC` was checked. On an unsealed barrier
    `SetSealedRootKey` therefore checks the blob's `StateMAC` under the loaded
@@ -989,7 +994,9 @@ Worth alerting on rather than merely collecting:
 | WARN | barrier performs NO encryption | `StrategyNone` |
 | WARN | no `StatePersister`, so the load-generation fence is inert | a second process loading the same blob cannot be detected |
 | ERROR | unseal aborted; the load-generation claim was not persisted | the barrier stays sealed; the `StatePersister` failed |
-| ERROR | unseal refused; sealed root key carries no metadata MAC, or its metadata failed authentication | the persisted blob was altered or damaged; restore the genuine sealed state |
+| ERROR | sealed root key refused; its metadata MAC is missing or has the wrong length, or its metadata failed authentication | the persisted blob was altered or damaged; restore the genuine sealed state |
+| ERROR | unseal refused; the load generation is the largest one and has no successor to claim | the barrier stays sealed and nothing was persisted; restore the genuine sealed state |
+| ERROR | key rotated but the verified epoch hook failed, or panicked | the embedder's `MinEpoch` record is behind the barrier's epoch |
 | ERROR | sealed root key rejected; its epoch is below the rollback floor | an older blob was loaded |
 | ERROR | sealed root key rejected; `KnownEpochs` exceeds the derivation bound | the blob is damaged or forged |
 | ERROR | nonce tracker ceiling reached | reuse detection covers only the nonces already tracked |
