@@ -687,9 +687,15 @@ func TestReleaseValidateTag(t *testing.T) {
 	}
 }
 
+// TestReleaseSBOMImagePublication runs the step that scans and inventories the
+// release images, with the real scripts/release-sbom.py on a recorded image. A
+// failure of any part, a component without a source address included, fails the
+// step before the push, and the step leaves neither files nor containers.
 func TestReleaseSBOMImagePublication(t *testing.T) {
 	step := releaseWorkflowStep(t, "release", "Scan and inventory release images")
-	for _, failure := range []string{"", "missing-approved", "inspect", "invalid-id", "history", "save", "scan", "inventory", "bad-inventory"} {
+	inventory, packages := recordedImage(t)
+	for _, failure := range []string{"", "missing-approved", "inspect", "invalid-id", "history", "save", "scan", "inventory", "bad-inventory",
+		"container", "package-database", "sources"} {
 		t.Run(failure, func(t *testing.T) {
 			root := t.TempDir()
 			if err := os.Mkdir(filepath.Join(root, "scripts"), 0o755); err != nil {
@@ -708,9 +714,40 @@ image)
     esac
     ;;
 save) [ "$FAILURE" != save ]; printf 'save %s\n' "$4" >> "$TRACE"; touch "$3" ;;
+create)
+    [ "$FAILURE" != container ]
+    [ "$#" = 2 ]
+    printf 'create box-%s\n' "$2" >> "$TRACE"
+    printf 'box-%s\n' "$2"
+    ;;
+cp)
+    printf 'cp %s\n' "$2" >> "$TRACE"
+    case "$2" in
+      box-sha256:*:/lib/apk/db/installed)
+        [ "$FAILURE" != package-database ]
+        if [ "$FAILURE" = sources ]; then sed '/^c:/d' "$RECORDED/packages" > "$3"; else cp "$RECORDED/packages" "$3"; fi
+        ;;
+      box-sha256:*:/etc/apk/repositories) cp "$RECORDED/repositories" "$3" ;;
+      *) exit 2 ;;
+    esac
+    ;;
+rm)
+    [ "$2 $3" = "-f -v" ]
+    shift 3
+    printf 'rm %s\n' "$@" >> "$TRACE"
+    ;;
 *) exit 2 ;;
 esac
 `, 0o755)
+			writeFile(t, filepath.Join(root, "scripts", "release-sbom.py"),
+				readFile(t, filepath.Join(repoRoot, "scripts", "release-sbom.py")), 0o755)
+			recorded := filepath.Join(root, "recorded")
+			if err := os.Mkdir(recorded, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, filepath.Join(recorded, "inventory"), inventory, 0o644)
+			writeFile(t, filepath.Join(recorded, "packages"), packages, 0o644)
+			writeFile(t, filepath.Join(recorded, "repositories"), serveApkIndexes(t, recordedOrigins()), 0o644)
 			writeFile(t, filepath.Join(root, "scripts", "ci-image-history.sh"), `#!/bin/bash
 printf 'history %s\n' "$1" >> "$TRACE"
 [ "$FAILURE" != history ]
@@ -723,7 +760,7 @@ case "$*" in
 *--format\ cyclonedx*)
     [ "$FAILURE" != inventory ]
     if [ "$FAILURE" = bad-inventory ]; then printf "{}\n"; exit 0; fi
-    printf '{"bomFormat":"CycloneDX","metadata":{"component":{"type":"container"}}}\n'
+    cat "$RECORDED/inventory"
     ;;
 *) exit 2 ;;
 esac
@@ -734,7 +771,7 @@ esac
 			cmd.Env = append(os.Environ(), "PATH="+root+":"+os.Getenv("PATH"),
 				"TOOLCHAIN_IMAGE=local-toolchain", "IT_IMAGE=local-integration",
 				"RUNNER_TEMP="+root, "GITHUB_ENV="+filepath.Join(root, "env"),
-				"APPROVED="+strings.Repeat("a", 40), "TRACE="+trace, "FAILURE="+failure)
+				"APPROVED="+strings.Repeat("a", 40), "TRACE="+trace, "FAILURE="+failure, "RECORDED="+recorded)
 			if failure == "missing-approved" {
 				cmd.Env = append(cmd.Env, "APPROVED=")
 			}
@@ -742,16 +779,38 @@ esac
 			if paths, globErr := filepath.Glob(filepath.Join(root, ".release-images.*")); globErr != nil || len(paths) != 0 {
 				t.Fatalf("image scan scratch left behind: %v, %v", paths, globErr)
 			}
+			var calls string
+			if _, statErr := os.Stat(trace); statErr == nil {
+				calls = readFile(t, trace)
+			}
+			created := regexp.MustCompile(`(?m)^create (.*)$`).FindAllStringSubmatch(calls, -1)
+			for _, box := range created {
+				if strings.Count(calls, "rm "+box[1]+"\n") != 1 {
+					t.Errorf("the step did not remove its container %s:\n%s", box[1], calls)
+				}
+			}
 			if failure != "" {
 				if err == nil {
 					t.Fatal("image publication checks accepted a failed tool")
+				}
+				switch failure {
+				case "package-database":
+					if !strings.Contains(calls, "cp ") {
+						t.Fatalf("the step failed before it read the package database: %v\n%s", err, out)
+					}
+				case "sources":
+					if !strings.Contains(string(out), "release SBOM image failed: gmp: ") {
+						t.Fatalf("the step did not name the component without a source: %v\n%s", err, out)
+					}
 				}
 				return
 			}
 			if err != nil {
 				t.Fatalf("check images: %v\n%s", err, out)
 			}
-			calls := readFile(t, trace)
+			if len(created) != 2 {
+				t.Fatalf("the step read the packages of %d images, want 2:\n%s", len(created), calls)
+			}
 			if strings.Count(calls, "history ") != 2 || strings.Count(calls, "--exit-code 1") != 2 || strings.Count(calls, "--format cyclonedx") != 2 {
 				t.Fatalf("both release images require history, vulnerability and inventory checks: %s", calls)
 			}
@@ -760,6 +819,12 @@ esac
 				id := "sha256:" + strings.Repeat("0", 63) + string(rune('1'+i))
 				if !strings.Contains(readFile(t, asset), id) || !strings.Contains(calls, "save "+id+"\n") {
 					t.Fatalf("inventory of %s does not describe its scanned image ID %s", family, id)
+				}
+				if !strings.Contains(calls, "cp box-"+id+":/lib/apk/db/installed\n") {
+					t.Fatalf("the package database of %s is not the one of its scanned image ID %s:\n%s", family, id, calls)
+				}
+				if sources, _ := takeSources(t, readFile(t, asset)); len(sources) != 6 {
+					t.Fatalf("inventory of %s names the sources of %d components, want 6: %v", family, len(sources), sources)
 				}
 			}
 		})
