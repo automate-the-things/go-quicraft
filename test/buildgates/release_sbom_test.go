@@ -730,9 +730,9 @@ set -eu
 case "$MODE" in
   auth-failure) exit 1 ;;
   missing) exit 0 ;;
-  moved) printf '%s\\trefs/tags/%s\\n' "$OTHER" "$TAG" ;;
-  ambiguous) printf '%s\\trefs/tags/%s\\n' "$APPROVED" "$TAG" "$OTHER" "$TAG" ;;
-  *) printf '%s\\trefs/tags/%s\\n' "$APPROVED" "$TAG" ;;
+  moved) printf '%s\trefs/tags/%s\n' "$OTHER" "$TAG" ;;
+  ambiguous) printf '%s\trefs/tags/%s\n' "$APPROVED" "$TAG" "$OTHER" "$TAG" ;;
+  *) printf '%s\trefs/tags/%s\n' "$APPROVED" "$TAG" ;;
 esac
 `, 0o755)
 			token := "fixture"
