@@ -28,8 +28,9 @@ depend on Dragonboat or on [Pebble](https://github.com/cockroachdb/pebble).
   Dragonboat, stores the Raft log and snapshots as plaintext
   (`quicraft.WithoutEncryption`). `NewNodeHostWithOptions` also takes
   `quicraft.HostOption` values; they must state the at-rest encryption
-  (`quicraft.WithBarrier` or `quicraft.WithoutEncryption`), and the
-  constructor fails with a `NodeHostConstructionError` if they state neither.
+  (`quicraft.WithBarrier`, `quicraft.WithShardBarriers` or
+  `quicraft.WithoutEncryption`), and the constructor fails with a
+  `NodeHostConstructionError` if they state none of them.
 - The `NodeHost` surface, method by method, is in
   [NodeHost methods](#nodehost-methods) below.
 - `NAReadLocalNode` behaves as in Dragonboat v4: after a completed
