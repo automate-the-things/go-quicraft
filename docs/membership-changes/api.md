@@ -224,7 +224,7 @@ arrive either way, because the leader checks the index again.
 | Error | Meaning |
 |---|---|
 | `*StaleConfigChangeError` (`ErrStaleConfigChange`) | the `configChangeIndex` did not match; another change landed first. Re-read `Membership.ConfigChangeID` and retry. |
-| `ErrRejected` | another config change is still uncommitted. Retry once it commits. |
+| `ErrRejected` | another config change is still uncommitted, or the leader has not committed an entry of its term yet. Retry once the change commits, or after `OnLeaderReady`. |
 | `ErrTransferInProgress` | a leadership transfer is running. It is temporary; retry. |
 | `ErrMemberIdentityRequired` | an add without a node identity on a host with a transport |
 | `ErrRemovedMemberIdentity` | the add binds an identity this shard has removed, under any replica ID; see `Membership.RemovedIdentities` |

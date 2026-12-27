@@ -2597,7 +2597,8 @@ var proposableEntryTypes = map[uint64]struct{}{
 
 // RefusedEntry is one entry of a proposal batch the leader refused alone,
 // with the reason: ErrReservedEntryType, ErrEntryTooLarge,
-// ErrPendingConfigChange or the membership change's validation error.
+// ErrPendingConfigChange, ErrConfigChangeLeaderNotReady or the membership
+// change's validation error.
 type RefusedEntry struct {
 	Entry proto.Entry
 	// Pos is the entry's position in the proposed batch.
@@ -2757,8 +2758,13 @@ func (r *raft) handleLeaderPropose(msg proto.Message) error {
 	// A membership change is refused the same way. Per PhD thesis 4.1 one
 	// change is in flight at a time: a change while one is pending, or a
 	// second change in the batch, is refused with ErrPendingConfigChange, and
-	// a change that fails membership validation with its own error. The
-	// Host API pre-validates on the node the client contacted, but a
+	// a change that fails membership validation with its own error. By the
+	// author's correction to the thesis, a leader that has not committed an
+	// entry of its own term refuses every change too, with
+	// ErrConfigChangeLeaderNotReady: an unfinished change of an earlier term
+	// could otherwise still commit beside its own, and two disjoint majorities
+	// could decide. Once that entry is committed, no server without it can win
+	// an election. The Host API pre-validates on the node the client contacted, but a
 	// follower-forwarded Propose reaches this leader with no validation at
 	// all, and a differently-configured contact node may have validated
 	// against a laxer policy. This is the last gate before the change enters
@@ -2775,15 +2781,10 @@ func (r *raft) handleLeaderPropose(msg proto.Message) error {
 	for i := range msg.Entries {
 		err := r.proposedEntryError(&msg.Entries[i])
 		if err == nil && msg.Entries[i].Type == proto.EntryConfigChange {
-			switch {
-			case r.pendingConfigChange || foundCC:
-				err = ErrPendingConfigChange
-			default:
-				var logRefusal func()
-				logRefusal, err = r.validateProposedConfigChange(msg.Entries[i].Key, msg.Entries[i].Cmd)
-				if logRefusal != nil {
-					refusalLogs = append(refusalLogs, logRefusal)
-				}
+			var logRefusal func()
+			logRefusal, err = r.judgeProposedConfigChange(&msg.Entries[i], foundCC)
+			if logRefusal != nil {
+				refusalLogs = append(refusalLogs, logRefusal)
 			}
 			if err == nil {
 				foundCC = true
@@ -2859,6 +2860,20 @@ func (r *raft) handleLeaderPropose(msg proto.Message) error {
 		return refused
 	}
 	return nil
+}
+
+// judgeProposedConfigChange returns why the leader refuses the config change e,
+// nil if it accepts it: a change is unfinished or already accepted from this
+// batch (inBatch), the leader has not committed an entry of its term, or the
+// change itself is invalid. See validateProposedConfigChange for logRefusal.
+func (r *raft) judgeProposedConfigChange(e *proto.Entry, inBatch bool) (logRefusal func(), err error) {
+	if r.pendingConfigChange || inBatch {
+		return nil, ErrPendingConfigChange
+	}
+	if !r.hasCommittedEntryAtCurrentTerm() {
+		return nil, ErrConfigChangeLeaderNotReady
+	}
+	return r.validateProposedConfigChange(e.Key, e.Cmd)
 }
 
 // validateProposedConfigChange is the leader's propose-time gate for one
@@ -4856,7 +4871,8 @@ func (r *raft) tickLimiter() {
 // hasCommittedEntryAtCurrentTerm returns true if the leader has committed
 // at least one entry from its current term. Per PhD thesis 6.4, a new
 // leader must commit its no-op entry before serving ReadIndex requests,
-// otherwise the committed index may not reflect the true commit state.
+// otherwise the committed index may not reflect the true commit state. A
+// membership change waits for the same entry (see handleLeaderPropose).
 func (r *raft) hasCommittedEntryAtCurrentTerm() bool {
 	t, err := r.log.term(r.log.committed)
 	if err != nil {

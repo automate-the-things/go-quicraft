@@ -390,13 +390,13 @@ gate), `prefix` (the startup watermark is resolved but never raised) and
 invariant and its replay command:
 
 ```bash
-go test ./pkg/internal/raft -run 'TestClusterSim_Replay$' -sim.seed=1348 -sim.mode=prefix
+go test ./pkg/internal/raft -run 'TestClusterSim_Replay$' -sim.seed=1376 -sim.mode=prefix
 ```
 
 The known seeds also replay one at a time as subtests: `-run
-'TestClusterSim_KnownSeeds/seed=1348$'` (gated), `-run
-'TestClusterSim_KnownSeedsFailWithoutTheCampaignConfigFix/seed=1348$'` (prefix)
-and `-run 'TestClusterSim_FindsTwoLeadersWithoutTheConfigGate/seed=1348$'`
+'TestClusterSim_KnownSeeds/seed=1376$'` (gated), `-run
+'TestClusterSim_KnownSeedsFailWithoutTheCampaignConfigFix/seed=1376$'` (prefix)
+and `-run 'TestClusterSim_FindsTwoLeadersWithoutTheConfigGate/seed=1376$'`
 (nogate). `TestClusterSim_RandomSchedules/seed=N` covers seeds 1 to 16 only;
 the nightly run draws fresh seeds, numbered from its run ID, and stops after 30
 minutes.
@@ -404,18 +404,25 @@ minutes.
 Gated, every known seed must commit entries and a membership change, and its
 gate must meet a campaign whose log proves a config change committed above
 the watermark `NewPeer` armed; a gate that refused every campaign fails there.
+The earlier known seeds 1348, 2817, 3020, 3575 and 363 run there too; they no
+longer break an invariant without the gate. A change of the schedule, in the
+simulation or in what a `Peer` accepts, asks for a new choice of seeds.
 The negative control is `prefix`, where every known seed must break an
 invariant within 4000 steps:
 
 | Seed | Failing step (prefix) | Invariant |
 |---|---|---|
-| 1348 | 2225 | election safety: replicas 4 and 3 both led term 9 |
 | 1376 | 2956 | election safety: replicas 1 and 3 both led term 8 |
-| 2817 | 1298 | election safety: replicas 3 and 2 both led term 6 |
-| 3020 | 2783 | election safety: replicas 1 and 4 both led term 6 |
-| 3575 | 2265 | election safety: replicas 7 and 3 both led term 4 |
-| 363 | 960 | committed entries durable: leader 2 of term 4 lacks committed index 25 |
+| 4405 | 861 | election safety: replicas 4 and 3 both led term 4 |
+| 5160 | 1172 | election safety: replicas 1 and 3 both led term 6 |
+| 6990 | 1885 | election safety: replicas 3 and 1 both led term 6 |
+| 8121 | 1333 | election safety: replicas 4 and 2 both led term 5 |
 | 1021 | 785 | committed entries durable: leader 4 of term 3 lacks committed index 22 |
+| 98 | 2579 | committed entries durable: leader 2 of term 8 lacks committed index 48 |
+| 149 | 1873 | committed entries durable: leader 3 of term 8 lacks committed index 30 |
+| 384 | 1015 | committed entries durable: leader 2 of term 5 lacks committed index 27 |
+| 447 | 3432 | committed entries durable: leader 3 of term 8 lacks committed index 67 |
+| 519 | 3231 | committed entries durable: leader 4 of term 7 lacks committed index 61 |
 
 ### Release candidate evidence
 
