@@ -51,7 +51,7 @@ func ExampleSplitProtected() {
 		fmt.Println("split:", err)
 		return
 	}
-	// Destroy as each is consumed: locked memory is a finite kernel resource.
+	// Destroy every share on return: locked memory is a finite kernel resource.
 	defer func() {
 		for _, s := range shares {
 			s.Destroy()
