@@ -289,7 +289,7 @@ fails with `*InvalidMemberError`. See
 |---|---|
 | `ErrClosed` | Host is closed or draining, or closed while the start ran, or `StopShard` stopped the shard during the start |
 | `ErrInvalidConfig` | `ShardID == 0`, `ReplicaID == 0`, or `create` is nil |
-| a `pkg/config` validation error | `cfg.Validate()` or `cfg.ValidateElectionTimeout` failed, or `MemberIdentities` names replica 0, holds an empty identity, or gives this replica an identity other than this host's `NodeIdentity`; see [Validation errors](#validation-errors) |
+| a `pkg/config` validation error | `cfg.Validate()` or `cfg.ValidateElectionTimeout` failed; see [Validation errors](#validation-errors) |
 | `ErrShardAlreadyExists` | Shard already running on this host |
 | `ErrShardNotReady` | A concurrent `StartShard` of the same shard is still in progress, or a stop of the shard is still closing its state machine (transient) |
 | `ErrImportInProgress` | An `ImportSnapshot`, a `RemoveData` or a `RelocateReplica` of this shard is running (transient) |
@@ -298,11 +298,11 @@ fails with `*InvalidMemberError`. See
 | `*SnapshotOutsideDataDirError` | The recorded snapshot lies outside the tree `cfg.DataDir` (or `NodeHostDir`) selects. Matches `ErrInvalidOperation`; see [Relocating a replica](#relocating-a-replica) |
 | `*EmptyMembersError` | `join=false` with an empty `members` map (a restart too) |
 | `*SelfNotInMembersError` | `cfg.ReplicaID` absent from `members` with `join=false` (a restart too) |
-| `*InvalidMemberError` | A member has a zero replica ID, an empty or malformed address, or a duplicate address; a required identity is missing or bound twice; a joiner names no anchor; `MemberIdentities` contradicts the recovered membership; there are more than 64 voting members; or the map, an address or an identity exceeds its `pkg/proto` size limit (`MaxMembershipEntries`, `MaxAddressLength`). Matches `ErrInvalidMember` |
+| `*InvalidMemberError` | A member has a zero replica ID or an empty or duplicate address; a required identity is missing or bound twice; on a host with a transport, `MemberIdentities` names replica 0, holds an empty identity, or gives this replica an identity other than this host's `NodeIdentity`; a joiner names no anchor; `MemberIdentities` contradicts the recovered membership; there are more than 64 voting members; or the map, an address or an identity exceeds its `pkg/proto` size limit (`MaxMembershipEntries`, `MaxAddressLength`). Matches `ErrInvalidMember` |
 | `*NonVotingRoleInMembersError` | First start with `cfg.IsWitness` or `cfg.IsObserver` while this replica appears in `members` |
 | `*SharedPeerCertificateError` (`ErrSharedPeerCertificate`) | This node's certificate also covers another member's host. `CoveredPeers` names those hosts |
 | `ErrShardBarrierUnresolved`, `ErrShardBarrierLogDBMismatch` | Per-shard barrier problems; see [Constructor](#constructor) |
-| `ErrBarrierSealed` | The shard's barrier is sealed |
+| `ErrBarrierSealed` | On a host with `WithShardBarriers`, the barrier resolved for the shard is sealed |
 | `ErrSessionPolicyMismatch` | The session settings disagree with the policy the shard committed; see [Membership validation errors](#membership-validation-errors) |
 | `*BootstrapEntryMissingError` (inside `*HostInitError`, `membership_reconstruct`) | The durable log holds something other than the founding configuration at the bootstrap index |
 | `ErrInvalidSMType` | `CreateFunc` returned nil or a type implementing none of the three SM interfaces |
@@ -399,8 +399,9 @@ func (h *Host) ProposeWithSession(ctx context.Context, session *Session, cmd []b
 Submits a session-managed proposal for at-most-once delivery. The session must
 be registered and prepared for proposals (`NewSession` does both); one that
 is not returns `ErrInvalidSession`. After a successful result the caller must
-call `session.ProposalCompleted()`, or the series ID goes stale and no further
-proposal on that session succeeds.
+call `session.ProposalCompleted()`. Without it the next proposal on the session
+returns `ErrSessionBusy`, or, once the `RequestState` is released, reuses the
+series: its command does not run and it reports the earlier result.
 
 On error the session state is unchanged, so the same session can retry the same
 command. That is what the session is for.
@@ -443,8 +444,8 @@ index; its `Value` is that read index. Observers and followers forward the
 request to the leader. Witnesses cannot serve reads.
 
 **Errors:** `ErrCanceled` / `ErrTimeout` (context already done), `ErrClosed`,
-`ErrDraining`, `ErrShardNotFound`, `ErrInvalidOperation` (a witness, or
-a replica the membership lists as a witness although it was started as a full replica; a read the membership change overtakes
+`ErrDraining`, `ErrShardNotFound`, `ErrInvalidOperation` (a witness; on
+a replica the membership lists as a witness although it was started as a full replica, the `RequestState`
 completes with it), `ErrShardPaused`, `ErrBarrierSealed`, `ErrShardNotReady`, `ErrShardFailed`,
 `ErrSystemBusy` (the shard's read queue is full; `OnReadIndexDropped` fires). `ErrShardFailed` is returned at once when the failure latch has
 tripped, and is also delivered to a read already pending when it trips: a halted
@@ -452,7 +453,9 @@ shard never applies again, so the read could otherwise only time out. There is
 no entry-size or rate-limit check on this path. `ErrReadIndexNotReady` arrives
 on the `RequestState`, not from this call, when the leader has not yet committed
 an entry in its current term. On a follower it also covers a leader that is
-transferring leadership, is overloaded or has stepped down. Retry it. On the
+transferring leadership, is overloaded or has stepped down, and a follower that
+has no committed entry of the current term itself. A follower that knows no
+leader completes the read with `*NotLeaderError`. Retry it. On the
 leader these arrive as `ErrTransferInProgress`, `ErrSystemBusy` and
 `*NotLeaderError`.
 
@@ -466,7 +469,8 @@ A linearizable read in one call:
 
 1. Submit `ReadIndex` to confirm leadership.
 2. Wait until `lastApplied >= readIndex`.
-3. Run `SM.Lookup(query)` on the caught-up state machine.
+3. Run `SM.Lookup(query)` on the caught-up state machine, or `BytesLookup` when
+   the query is a `[]byte` and the state machine implements `sm.NALookup`.
 
 The result reflects every write committed before the call.
 
@@ -484,8 +488,8 @@ cancellation that fires while the read is queued behind `Apply` returns
 `ErrTimeout` or `ErrCanceled` (wrapping `ctx.Err()`, so `errors.Is` sees both)
 without running `Lookup`. Once the guard is held, the call hands `ctx` to the
 embedder's `Lookup` and waits for it to return; whether a lookup that is already
-running stops on cancellation is up to that implementation (`NALookupInto`
-takes no context and always runs to completion). The
+running stops on cancellation is up to that implementation (`NALookup` and
+`NALookupInto` take no context and always run to completion). The
 same applies to `SyncReadBuf`, `FollowerRead`, `QueryLocalNode`, `StaleRead` and
 `StaleReadBuf`. `ConcurrentStateMachine` and `DiskStateMachine` lookups run
 alongside `Apply`, so they do not queue on the guard. See
@@ -502,8 +506,9 @@ when done, after which `result` must not be touched. Use it where the result is
 consumed immediately, such as being written into a response.
 
 The pooled-buffer path needs the state machine to implement
-`sm.NALookupInto`. Without it the call falls back to `Lookup` and allocates.
-`ErrInvalidOperation` comes back when that fallback returns something other
+`sm.NALookupInto`. Without it the call uses `sm.NALookup` if implemented, else
+`Lookup`, and the result is not pooled.
+`ErrInvalidOperation` comes back when `Lookup` returns something other
 than `[]byte` (such a query belongs on `SyncRead`), and, as from `SyncRead`,
 from a witness and from a replica whose configured role disagrees with the
 membership.
@@ -524,7 +529,8 @@ func (h *Host) StaleRead(ctx context.Context, shardID uint64, query interface{})
 func (h *Host) QueryLocalNode(ctx context.Context, shardID uint64, query interface{}) (interface{}, error)
 ```
 
-Read this replica's state machine through `SM.Lookup` with no consensus check.
+Read this replica's state machine through `SM.Lookup` (`BytesLookup` for a
+`[]byte` query when it implements `sm.NALookup`) with no consensus check.
 Not linearizable: the result may be arbitrarily stale, and successive reads are
 not guaranteed to be monotonic. The two are the same operation; `StaleRead`
 names its guarantee, so prefer it.
@@ -650,7 +656,7 @@ elect a leader of their own.
 
 `PauseShard` returns once no log, apply or snapshot work of the shard is in
 flight. If `ctx` ends first — always the case for a `ctx` already done on
-entry, however quiet the shard — it returns `ErrTimeout` or `ErrCanceled`
+entry, however quiet the shard, unless the shard has failed — it returns `ErrTimeout` or `ErrCanceled`
 (wrapping `ctx.Err()`) and **the shard stays
 paused**; calling `PauseShard` again waits for the remaining work. `ResumeShard`
 rejoins the shard as a follower at its current term with a fresh election
@@ -733,7 +739,7 @@ Match these with `errors.Is`; they match through any wrapping:
 | `ErrZeroReplicaID` | `replicaID == 0` |
 | `ErrEmptyAddress` | Add with an empty address |
 | `ErrNodeNotFound` | Remove targets a replica that is not a current member |
-| `ErrNodeAlreadyExists` | Add targets a replica already present in the requested role, or a witness. Promoting an observer with `RequestAddNode` is allowed |
+| `ErrNodeAlreadyExists` | Add targets a replica that is already a member, in any role. Only promoting an observer with `RequestAddNode` is allowed |
 | `ErrNodeRemoved` | Add targets a replica ID carrying a removal tombstone. Removing such a replica again returns `ErrNodeNotFound` |
 | `ErrTooManyVotingMembers` | The add would exceed `raft.MaxVotingMembers` (64), the width of the ReadIndex quorum bitfield |
 | `ErrRemoveLastVoter` | Remove targets a witness that is the last voting member. Removing the only full replica returns `ErrRemoveLastFullReplica` |
