@@ -378,7 +378,8 @@ func TestTransportSender_BarrierFor(t *testing.T) {
 // TestDoSendSnapshot_PlaintextSendFailureRejects verifies that when the
 // transport cannot deliver the snapshot the leader is told the transfer was
 // REJECTED, carrying the transfer sequence of this attempt. Without the
-// rejection the follower stays pinned in snapshot state forever.
+// rejection the follower stays in snapshot state until the leader's
+// snapshotTransferTicks countdown runs out.
 func TestDoSendSnapshot_PlaintextSendFailureRejects(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "snapshot.dat")

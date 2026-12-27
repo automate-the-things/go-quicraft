@@ -251,8 +251,9 @@ func TestClusterproof_Node(t *testing.T) {
 //	GET  /all          a linearizable read of the whole state, as JSON
 //	GET  /snap         this process's snapshot record (snapStatus), as JSON
 //
-// Any error is a 503 with the error text; the harness never counts one as an
-// acknowledgement. A put whose result is another entry's ends the process
+// A put or read that fails is a 503 with the error text, and an answer of the
+// wrong type or one that cannot be encoded a 500; the harness never counts one
+// as an acknowledgement. A put whose result is another entry's ends the process
 // (putHandler).
 func nodeHandler(h *quicraft.Host) http.Handler {
 	mux := http.NewServeMux()
