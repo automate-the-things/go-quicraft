@@ -14,7 +14,7 @@
 
 //go:build integration && quicraft_netfault
 
-// One vote per term — the invariant no other test in the suite could fail on.
+// One vote per term — the invariant no other integration test could fail on.
 //
 // # What this file exists to catch
 //
@@ -31,7 +31,8 @@
 // three times out of three, with a clean porcupine verdict on ~7000 operations
 // each run. It is not a weak test; it is the wrong shape. It kills the leader
 // and lets ONE clean election run, and one election never asks a voter for a
-// second vote in a term it has already voted in. Nothing in the suite did.
+// second vote in a term it has already voted in. No integration test did; the
+// unit tests of pkg/internal/raft check the rule on a single replica.
 //
 // # Why the obvious construction does not work
 //
@@ -70,8 +71,9 @@
 //     the outgoing leader — two of five.
 //  3. Leadership is transferred TO the vote sink. A transfer campaigns
 //     immediately with Hint == From, which is exactly the case CheckQuorum
-//     exempts, so the vote request is heard by every voter even though the
-//     leader's lease is fresh. Replicas 1, 3 and 4 adopt term T+1 and spend
+//     exempts, so the vote request is heard by every voter it reaches even
+//     though the leader's lease is fresh.
+//     Replicas 1, 3 and 4 adopt term T+1 and spend
 //     their T+1 votes on the sink. The sink stays a candidate; nothing is
 //     appended anywhere, so every log stays equal.
 //  4. The disruptor (replica 5) is partitioned from the sink only, so it never
@@ -85,8 +87,8 @@
 //
 // Nothing here is timing-dependent. Every fault is installed before the
 // election that matters, the only short election timer belongs to the
-// disruptor, and the vote sink's own retry is an order of magnitude further
-// out than the entire test.
+// disruptor, and the vote sink's own retry is due no sooner than 100 ticks after
+// it campaigns, when the disruptor, at 20 to 40 ticks, has already campaigned.
 //
 // Run with:
 //
@@ -119,8 +121,9 @@ const (
 	esDisruptor uint64 = 5
 )
 
-// Election timing, in RTT multiples. RTTMillisecond is 50 in testHostConfig,
-// and a replica campaigns after a randomised electionTimeout in
+// Election timing, in RTT multiples. RTTMillisecond is 50 in testHostConfig
+// (500 in WAL-sync mode; the seconds below are for 50), and a replica
+// campaigns after a randomised electionTimeout in
 // [ElectionRTT, 2*ElectionRTT) ticks.
 const (
 	// esSlowElectionRTT is 5-10s. Every replica except the disruptor uses it,
@@ -214,7 +217,7 @@ func transferLeadershipTo(t *testing.T, cluster *testCluster, shardID, targetRep
 // the disruptor wins T+2 instead; a voter that has forgotten it already voted
 // elects a second leader in a term the cluster had already decided.
 //
-// This is the test that kills the mutation the rest of the suite could not:
+// This is the test that kills the mutation the other integration tests could not:
 // removing the r.vote test from canVote in handleVoteRequest.
 func TestElectionSafety_SpentTermCannotBeWonTwice(t *testing.T) {
 	const shardID uint64 = 1

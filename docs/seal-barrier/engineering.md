@@ -813,15 +813,34 @@ type SealedRootKey struct {
 5. An error does not prove the blob was not written. The barrier assumes it was
    not and keeps the state it had, so a persister that stored the blob and then
    failed leaves storage one step ahead of the barrier. After a
-   `*StatePersistError` with `Op` `"claim"`, call `Unseal` again on the same
-   barrier and do not load the blob again: the retry claims the same generation
-   and writes it again. What loading the stored blob with `SetSealedRootKey`
-   does depends on the barrier. One that never claimed a generation adopts the
-   blob, and its next `Unseal` claims the generation above the stored one. One
-   that claimed a generation earlier in the process finds a generation above
-   its claim and is superseded; if `ErrBarrierSuperseded` came back, restart
-   the process, which loads the blob fresh. The fence itself is unchanged: a
-   generation above the claim is still treated as another loader.
+   `*StatePersistError` with `Op` `"claim"`, repeat the call that returned it, on
+   the same barrier:
+   - From `Unseal`, the barrier is still sealed. Call `Unseal` again and do not
+     load the blob again: the retry claims the same generation and writes it
+     again.
+   - From `SetSealedRootKey` on an unsealed barrier (a live reload), the barrier
+     is still unsealed, with the state it had, and `Unseal` would return
+     `ErrBarrierUnsealed`. Call `SetSealedRootKey` again with the blob you meant
+     to load: the retry writes it again with the generation the barrier already
+     holds.
+
+   When the store kept the first write, both retries need a persister that
+   accepts the same epoch and generation a second time. A compare-and-swap
+   persister can refuse that repeated write. In that case, first confirm that no
+   other process owns the blob, and `Seal` the old barrier if it is unsealed. Then
+   load the current durable blob into a new `Barrier`, in a restarted process or
+   in this one, and call `Unseal` on it: it claims the generation above the stored
+   one. The persister of the new barrier must compare against the blob that was
+   just loaded.
+
+   After a failed claim in `Unseal`, what loading the stored blob into the same
+   barrier with `SetSealedRootKey` does depends on the barrier. One that never
+   claimed a generation adopts the blob, and its next `Unseal` claims the
+   generation above the stored one. One that claimed a generation earlier in the
+   process finds a generation above its claim and is superseded; if
+   `ErrBarrierSuperseded` came back, restart the process, which loads the blob
+   fresh. The fence itself is unchanged: a generation above the claim is still
+   treated as another loader.
 
 Called by: `Rotate` (always), `PurgeEpochsBefore` (only when something would
 actually be purged), `Unseal` (to claim the blob, again if it rotates, and
