@@ -22,8 +22,8 @@ import (
 	"github.com/jeremyhahn/go-quicraft/pkg/seal"
 )
 
-// newTestSealStrategy returns a passphrase sealing strategy with the cheapest
-// KDF this build supports. See the !fips variant of this file: Argon2id is not
+// newTestSealStrategy returns a passphrase sealing strategy with a low-cost
+// KDF setting, below the production floor of 100,000 iterations. See the !fips variant of this file: Argon2id is not
 // compiled into a -tags fips build, so tests seal with PBKDF2-SHA256 there.
 // Callers must have enabled seal.AllowWeakKDFParams.
 func newTestSealStrategy(passphrase []byte) (*seal.SoftwareStrategy, error) {
