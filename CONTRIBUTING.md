@@ -40,8 +40,9 @@ where the make targets look first, and gosec, govulncheck and nancy in Go's bin
 directory. golangci-lint is built with your Go toolchain; after a Go upgrade,
 `make install-lint` rebuilds it alone.
 
-`make lint-gates` compares the API with the newest `v*` tag reachable from your
-branch. In a clone without tags it prints a notice and compares nothing, so
+`make lint-gates` compares the API with the newest release or candidate tag
+reachable from your branch, or with an alpha tag when there is neither.
+In a clone without tags it prints a notice and compares nothing, so
 fetch them first (`git fetch --tags`).
 
 ## Make targets
@@ -264,6 +265,8 @@ Run it on a clean `main` that equals the release remote's `main` and whose
 heading. `make release` and `make
 release-candidate` first run the wire and disk format checks, and `make
 release-candidate` also runs the upgrade test from the previous candidate.
+`make release` also requires the newest candidate's record of a passed long
+fault run, and that only `VERSION`, the changelog and `docs/` changed since.
 The recipe writes `VERSION`, pins
 `contrib/dragonboat/go.mod`'s `require github.com/jeremyhahn/go-quicraft` line
 to the version being cut, commits both, creates the annotated root,
