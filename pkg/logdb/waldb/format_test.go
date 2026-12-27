@@ -26,7 +26,7 @@ import (
 )
 
 // segmentSizes maps every segment file under a WAL root to its size, so a test
-// can assert that a refused open left the directory byte-for-byte alone.
+// can assert that a refused open added, removed and resized no segment.
 func segmentSizes(t *testing.T, dir string) map[string]int64 {
 	t.Helper()
 	sizes := make(map[string]int64)
@@ -205,8 +205,8 @@ func TestOpen_BlockSizeMismatchIsRefused(t *testing.T) {
 // directory with no format marker.
 //
 // The marker records the RECORD FRAMING as well as the block geometry, and a
-// directory that holds segments without one was not written by this build. Its
-// segments cannot be assumed parseable by this build's chunk parser: every
+// directory that holds segments without one either lost its marker or was
+// written by a build that predates it. Its segments cannot be assumed parseable by this build's chunk parser: every
 // chunk may fail CRC from the first byte, the clean prefix comes back
 // empty, and — with nothing decodable above the damage to contradict it — the
 // torn-tail repair would truncate the entire log to zero and delete every
@@ -387,8 +387,8 @@ func mustCreate(t *testing.T, path string) string {
 // an unmarked directory whose segments all fit inside a single block, so
 // replaying it proves nothing about its block size.
 //
-// The marker is written before the first segment, so no directory this build
-// creates can be in this state; one that is was not written by this build and
+// The marker is written before the first segment, so this build leaves no
+// directory in this state; one that is has lost its marker or predates it and
 // is refused like any other unmarked populated directory. Asserting it here
 // keeps the awkward case from quietly acquiring different behaviour from the
 // rest.

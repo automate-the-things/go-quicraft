@@ -134,7 +134,7 @@ func TestWriteMarkerTemp_RoundTripAndNoSync(t *testing.T) {
 }
 
 // TestTruncateOrphanToZero verifies an orphan segment is emptied, and that an
-// open or truncate failure is returned rather than swallowed.
+// open failure is returned rather than swallowed.
 func TestTruncateOrphanToZero(t *testing.T) {
 	s := &walShard{fs: defaultFS()}
 	name := filepath.Join(t.TempDir(), "orphan")
