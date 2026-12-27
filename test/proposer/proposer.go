@@ -59,9 +59,8 @@
 // refusal a proposal never sees: a leader elected a moment ago refuses ReadIndex
 // with ErrReadIndexNotReady until it has committed an entry of its own term
 // (Raft PhD 6.4), as a follower does a read submitted on it until it has seen
-// one commit, and the
-// resolver names the new leader the instant it wins, before that
-// commit. Between attempts the loop waits and re-resolves, and both clear this
+// one commit, and the resolver names the new leader the instant it wins, before
+// that commit. Between attempts the loop waits and re-resolves, and both clear this
 // refusal: the wait lets the new leader commit its no-op within a heartbeat,
 // and if it is superseded instead, the re-resolve finds its successor. So the
 // read loops retry the not-leader rejection AND ErrReadIndexNotReady — the set
