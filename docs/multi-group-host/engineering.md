@@ -1,7 +1,7 @@
 # Multi-Group Host — Engineering Contract
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg` — host lifecycle, startup,
-> crash recovery, shutdown, and the performance contract · Last verified: 2026-11-12
+> crash recovery, shutdown, and the performance contract · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 > Go blocks are excerpts: abridged from the source they describe, they do not
 > compile on their own.
@@ -808,8 +808,9 @@ returns the same error.
 ```
 Host.Close()
   |  1. Set the closed flag (new work is refused with ErrClosed), then fire
-  |     OnNodeHostShuttingDown; then close closeStartC, which cancels every
-  |     running ImportSnapshot
+  |     OnNodeHostShuttingDown; stop every StartShard still in
+  |     DiskStateMachine.Open or its start-up restore, without waiting for
+  |     it; then close closeStartC, which cancels every running ImportSnapshot
   |  2. Hand leadership of every led, unpaused shard with at least two voters
   |     to the active voter with the highest match index, all shards at once,
   |     each for at most one election timeout; then drain: wait for accepted
@@ -835,8 +836,8 @@ Host.Close()
   |     passes; a WARN after 2s)
   |  8. transport.Stop()
   |  9. For each shard: claim teardown (a concurrent StopShard owns a shard it
-  |     claimed first), mark unloaded, cancel an in-progress
-  |     DiskStateMachine.Open, fail pending proposals, reads and snapshots
+  |     claimed first), mark unloaded, close the stopper its
+  |     DiskStateMachine.Open was given, fail pending proposals, reads and snapshots
   |     with ErrClosed; a second sweep catches requests registered during
   |     the first; close each state machine. Then take and release admitMu
   |     (a barrier for a call between its closed check and its count)
@@ -917,8 +918,9 @@ a state machine still writing.
 
 `Node.Stop()` closes `stopC` once (`sync.Once`), closes the node's proposal
 queue and answers any install a snapshot receive is awaiting. Closing `stopC` cancels
-`SaveSnapshot`, `RecoverFromSnapshot` and an in-progress `Open`, all of which
-select on the stopper.
+`SaveSnapshot` and a running replica's `RecoverFromSnapshot`, which select on the
+stopper. An `Open` or a start-up restore still in progress has no node yet: only
+`Host.Close` stops it, and `StopShard` cannot.
 
 ## StopShard
 
@@ -928,7 +930,7 @@ select on the stopper.
 StopShard(shardID)
   |  1. Claim teardown (mark the node stopped); wake ExecuteOnLeader callers
   |     waiting on the shard, which return ErrStopped
-  |  2. Mark ShardUnloaded; cancel an in-progress DiskStateMachine.Open
+  |  2. Mark ShardUnloaded; close the stopper DiskStateMachine.Open was given
   |  3. engine.UnloadNode(shardID)
   |     - mark the node unloaded, then node.Stop(); awaited installs answered
   |     - node.awaitWriteLeases(): a snapshot receive's staging-directory
@@ -1098,7 +1100,7 @@ Raft (a failed `SaveState`, commit or apply, or a committed batch discarded
 unapplied) may still commit and apply, so its error is wrapped in
 `*MaybeAppliedError` and still matches its own type and sentinel. A proposal
 Raft refused before appending it (no leader, a transfer or config change in
-progress) gets the bare error. When the failure latch trips, every proposal and
+progress, a config change before the leader has committed an entry of its term) gets the bare error. When the failure latch trips, every proposal and
 read still pending on the shard is failed with `ErrShardFailed`: a proposal's
 wrapped in `*MaybeAppliedError`, a read's bare. Snapshot requests are answered
 by the snapshot pool.
@@ -1244,7 +1246,7 @@ share one heartbeat round; see [architecture](architecture.md#read-path-lineariz
 **LeaseRead.** With `Config.LeaseRead`, the leader records, per voter, the send
 time of the newest heartbeat round it acked (`remoteLastAck`). The lease holds
 while a quorum's acked rounds were sent less than `ElectionRTT - 2` ticks of real
-time ago, less 1% for clock drift, on the leader's monotonic clock, and only
+time ago, less `MaxClockDrift` (default 1%), on the leader's monotonic clock, and only
 acks whose promised vote window covers the lease count. A paused leader loses
 the lease. A valid lease serves ReadIndex with no heartbeat round; otherwise the
 heartbeat path is used. See
@@ -1302,7 +1304,8 @@ and rotation is between the other two from then on.
   behind a large Replicate. Lookup is double-checked: a read lock for an existing
   stream, a write lock with a re-check to open one. A peer that rejects a frame
   costs only that stream (`evictStream`); a write failure or dead connection
-  evicts every stream for the target (`evictStreamsForTarget`).
+  evicts only the streams opened on that connection (`evictStreamsOwnedBy`), not
+  those of one that has replaced it.
 - **Send path.** `Send()` walks the messages once, deep-copies entries and
   snapshot references (breaking the alias with the step worker's reused
   buffers), resolves the target, and enqueues on that target's queues (data
@@ -1349,7 +1352,7 @@ are in each feature folder's `cli.md`.
 | Layer | Command | Covers |
 |---|---|---|
 | unit | `make test` | every package, under the race detector (`go test -race ./...`, no build tags) |
-| fuzz | `make fuzz-all` | every `Fuzz*` target of the proto, transport, waldb, seal, session, raft, batch, shamir, engine, revocation, kv and rsm packages |
+| fuzz | `make fuzz-all` | every `Fuzz*` target of the host (`pkg`), proto, transport, waldb, seal, session, raft, batch, shamir, engine, revocation, kv and rsm packages |
 | integration | `make integration-test` | real clusters in containers |
 | linearizability | `make integration-test-linearizability` | observed histories are linearizable |
 | I/O faults | `make ci-errfs` | the `test/errfs` harness |
