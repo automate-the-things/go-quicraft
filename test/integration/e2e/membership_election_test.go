@@ -27,6 +27,7 @@ import (
 
 	quicraft "github.com/jeremyhahn/go-quicraft/pkg"
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
+	"github.com/jeremyhahn/go-quicraft/test/applyorder"
 )
 
 // ---------------------------------------------------------------------------
@@ -191,7 +192,7 @@ func TestE2E_MembershipChange_ConcurrentWithProposals(t *testing.T) {
 					continue
 				}
 
-				cmd := encodeKVPut(key, value)
+				cmd := applyorder.EncodeKVPut(key, value)
 				//quicraft:direct-propose leaderHost is resolved at the top of this same loop iteration
 				rs, err := leaderHost.Propose(ctx, shardID, cmd)
 				if err != nil {
@@ -432,7 +433,7 @@ func TestE2E_MultiShardFailover_UnderLoad(t *testing.T) {
 				// cost of the failover this test measures, and re-sending it
 				// would make the test pass without the cluster recovering.
 				ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
-				cmd := encodeKVPut(key, value)
+				cmd := applyorder.EncodeKVPut(key, value)
 				//quicraft:direct-propose leaderHost is resolved at the top of this same loop iteration
 				rs, propErr := leaderHost.Propose(ctx, shardID, cmd)
 				if propErr != nil {
@@ -696,7 +697,7 @@ func TestE2E_LeaderTransfer_DuringConcurrentWrites(t *testing.T) {
 					continue
 				}
 
-				cmd := encodeKVPut(key, value)
+				cmd := applyorder.EncodeKVPut(key, value)
 				//quicraft:direct-propose leaderHost is resolved at the top of this same loop iteration
 				rs, propErr := leaderHost.Propose(ctx, shardID, cmd)
 				if propErr != nil {
