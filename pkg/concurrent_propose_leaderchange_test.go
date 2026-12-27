@@ -41,7 +41,26 @@ import (
 // workload test: the gate key, whose apply was reached, is applied exactly
 // once on every replica, and every other held proposal at most once, the
 // same number of times on every replica.
+//
+// Leadership can also move on its own on a loaded host. The acked proposals
+// find the leader again; once the single gate key has been proposed it cannot
+// be proposed again, so a leader lost before its apply is held ends that run,
+// checked with the same bounds, and a new cluster starts over.
 func TestConcurrentPropose_LeaderChangeHitsEveryOutcomeClass(t *testing.T) {
+	const attempts = 5
+	for range attempts {
+		if concurrentProposeOutcomeRun(t) {
+			return
+		}
+	}
+	t.Fatalf("no leader kept its term until its apply was held, in %d clusters", attempts)
+}
+
+// concurrentProposeOutcomeRun is one run of
+// TestConcurrentPropose_LeaderChangeHitsEveryOutcomeClass on its own cluster.
+// It returns false when the leader lost its term before its apply was held.
+func concurrentProposeOutcomeRun(t *testing.T) bool {
+	t.Helper()
 	c := newConcurrentProposeCluster(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -54,26 +73,38 @@ func TestConcurrentPropose_LeaderChangeHitsEveryOutcomeClass(t *testing.T) {
 	}
 	c.startShard(t, 1)
 	c.startShard(t, 2)
+	// The first leader can still lose its term just after the election. A
+	// proposal that fails for that reason is recorded (a may-commit key is
+	// checked later like any other), and the next attempt resolves the leader
+	// again and uses a fresh key.
+	const ackedWant, ackedAttempts = 4, 12
+	for attempt := 0; len(out.acked) < ackedWant; attempt++ {
+		if attempt == ackedAttempts {
+			t.Fatalf("%d of %d proposals were acknowledged in %d attempts", len(out.acked), ackedWant, ackedAttempts)
+		}
+		key := fmt.Sprintf("acked-%02d", attempt)
+		_, err := c.waitLeader(t).SyncPropose(ctx, concurrentProposeShard, []byte(key))
+		out.record(key, err)
+		if err != nil {
+			if !errors.Is(err, ErrNotLeader) {
+				t.Fatalf("SyncPropose(%s) at the leader: %v", key, err)
+			}
+			t.Logf("SyncPropose(%s) raced a leader change: %v", key, err)
+		}
+	}
+
+	// The gate holds the LEADER's apply, so the leader is read after the last
+	// acknowledgement. A host whose apply is held keeps
+	// heartbeating but replicates no new entry and never gets a TimeoutNow
+	// out, so neither an election nor a transfer moves leadership; losing
+	// the quorum does. The held calls wait at the old leader and can only
+	// learn that their outcome is unknown.
 	leader := c.waitLeader(t)
 	info, err := leader.ShardInfo(concurrentProposeShard)
 	if err != nil {
 		t.Fatalf("ShardInfo: %v", err)
 	}
 	leaderID := info.ReplicaID
-	// The gate holds the LEADER's apply. A host whose apply is held keeps
-	// heartbeating but replicates no new entry and never gets a TimeoutNow
-	// out, so neither an election nor a transfer moves leadership; losing
-	// the quorum does. The held calls wait at the old leader and can only
-	// learn that their outcome is unknown.
-	proposer := leader
-
-	for i := range 4 {
-		key := fmt.Sprintf("acked-%02d", i)
-		_, err := leader.SyncPropose(ctx, concurrentProposeShard, []byte(key))
-		if out.record(key, err); err != nil {
-			t.Fatalf("SyncPropose(%s) at a stable leader: %v", key, err)
-		}
-	}
 
 	const held = 8
 	heldCtx, cancelHeld := context.WithCancel(ctx)
@@ -84,7 +115,7 @@ func TestConcurrentPropose_LeaderChangeHitsEveryOutcomeClass(t *testing.T) {
 	// runs in the background. This is SyncPropose split at its submission:
 	// a refusal at Propose is recorded at once, as SyncPropose returns it.
 	propose := func(key string) {
-		rs, err := proposer.Propose(heldCtx, concurrentProposeShard, []byte(key))
+		rs, err := leader.Propose(heldCtx, concurrentProposeShard, []byte(key))
 		if err != nil {
 			results <- concurrentProposeResult{key, err}
 			return
@@ -97,10 +128,41 @@ func TestConcurrentPropose_LeaderChangeHitsEveryOutcomeClass(t *testing.T) {
 	}
 	c.gate.arm(leaderID)
 	propose(concurrentProposeGateKey)
+	lost := false
 	select {
 	case <-c.gate.reached:
+		info, err := leader.ShardInfo(concurrentProposeShard)
+		if err != nil {
+			t.Fatalf("ShardInfo: %v", err)
+		}
+		if !info.IsLeader {
+			lost = true
+			c.gate.open()
+			r := <-results
+			out.record(r.key, r.err)
+		}
+	case r := <-results:
+		// Nothing has opened the gate, so the call can only have failed.
+		if !errors.Is(r.err, ErrNotLeader) {
+			t.Fatalf("gated proposal at replica %d returned %v before its apply was held", leaderID, r.err)
+		}
+		lost = true
+		out.record(r.key, r.err)
 	case <-ctx.Done():
 		t.Fatalf("replica %d never reached the gated apply", leaderID)
+	}
+	if lost {
+		t.Logf("replica %d lost its term before its apply was held; starting over with a new cluster", leaderID)
+		for key, err := range out.failed {
+			t.Errorf("SyncPropose(%s): %v", key, err)
+		}
+		concurrentProposeVerify(ctx, t, c, out, []string{concurrentProposeGateKey})
+		for i, h := range c.hosts {
+			if err := h.Close(); err != nil {
+				t.Errorf("Close[%d]: %v", i, err)
+			}
+		}
+		return false
 	}
 	heldKeys := []string{concurrentProposeGateKey}
 	for i := range held {
@@ -154,22 +216,39 @@ func TestConcurrentPropose_LeaderChangeHitsEveryOutcomeClass(t *testing.T) {
 	for key, err := range out.failed {
 		t.Errorf("SyncPropose(%s): %v", key, err)
 	}
-	if len(out.acked) == 0 || len(out.maybe) == 0 || len(out.refused) == 0 {
-		t.Fatalf("outcome classes hit: acked=%d maybe=%d refused=%d, want every class at least once",
-			len(out.acked), len(out.maybe), len(out.refused))
+	// Only the held proposals count for the maybe class: one of the acked
+	// attempts can land there too when it races a leader change.
+	heldMaybe := 0
+	for _, key := range heldKeys {
+		if _, ok := out.maybe[key]; ok {
+			heldMaybe++
+		}
+	}
+	if len(out.acked) == 0 || heldMaybe == 0 || len(out.refused) == 0 {
+		t.Fatalf("outcome classes hit: acked=%d held maybe=%d refused=%d, want every class at least once",
+			len(out.acked), heldMaybe, len(out.refused))
 	}
 
-	barrierKey, barriers, want := concurrentProposeDrain(ctx, t, c, out)
-	concurrentProposeCheckPreRestart(t, c, out)
-	at, hashes := concurrentProposeConverge(ctx, t, c.hosts, want)
-	concurrentProposeCheck(t, c, out, barrierKey, barriers)
-	concurrentProposeSameCount(t, c, heldKeys)
+	concurrentProposeVerify(ctx, t, c, out, heldKeys)
 	// The gate key reached the old leader's apply, so it was committed.
 	for id := uint64(1); id <= 3; id++ {
 		if n := c.machine(id).snapshot()[concurrentProposeGateKey]; n != 1 {
 			t.Errorf("replica %d applied committed gate key %d times, want 1", id, n)
 		}
 	}
+	return true
+}
+
+// concurrentProposeVerify drains the cluster and checks every recorded
+// outcome against what the replicas applied: each class within its bound,
+// keys the same number of times on every replica, and equal state hashes.
+func concurrentProposeVerify(ctx context.Context, t *testing.T, c *concurrentProposeCluster, out *proposeOutcomes, keys []string) {
+	t.Helper()
+	barrierKey, barriers, want := concurrentProposeDrain(ctx, t, c, out)
+	concurrentProposeCheckPreRestart(t, c, out)
+	at, hashes := concurrentProposeConverge(ctx, t, c.hosts, want)
+	concurrentProposeCheck(t, c, out, barrierKey, barriers)
+	concurrentProposeSameCount(t, c, keys)
 	if hashes[0] != hashes[1] || hashes[0] != hashes[2] {
 		t.Fatalf("replica state hashes differ at index %d: %v", at, hashes)
 	}
@@ -450,13 +529,6 @@ func TestConcurrentPropose_ProposalToStoppedFormerLeader(t *testing.T) {
 		t.Errorf("SyncPropose(%s): %v", key, err)
 	}
 
-	barrierKey, barriers, want := concurrentProposeDrain(ctx, t, c, out)
-	concurrentProposeCheckPreRestart(t, c, out)
-	at, hashes := concurrentProposeConverge(ctx, t, c.hosts, want)
-	concurrentProposeCheck(t, c, out, barrierKey, barriers)
-	concurrentProposeSameCount(t, c, keys)
+	concurrentProposeVerify(ctx, t, c, out, keys)
 	concurrentProposeProbeReachedStoppedLeader(t, c, out, keys, leaderID)
-	if hashes[0] != hashes[1] || hashes[0] != hashes[2] {
-		t.Fatalf("replica state hashes differ at index %d: %v", at, hashes)
-	}
 }
