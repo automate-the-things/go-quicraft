@@ -3,7 +3,7 @@
 > **Status: NORMATIVE** · Scope: go-quicraft membership: `pkg/membership.go`,
 > the `Host` replica methods, `proto.ConfigChange`, `proto.Membership`,
 > `config.WitnessConfig`, and the membership half of `pkg/internal/raft` ·
-> Last verified: 2026-12-23
+> Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 > Go blocks are excerpts: abridged from the source they describe, they do not
 > compile on their own.
@@ -147,15 +147,16 @@ membership and the marker, and nothing else does:
 
 | Method | Called from | Effect |
 |---|---|---|
-| `advanceConfigFold(to, batch)` | `processConfigChanges` (commit), `SetProcessedIndex` (start), `resolveStaleStartupConfig` (campaign), `retryConfigFold` (tick) | The only method that moves the marker forward. It starts at marker + 1, takes entries from the committed batch where the batch holds them and reads the rest from the log, and stops at the first entry it cannot get. `to` is cut to the commit index |
+| `advanceConfigFold(to, batch)` | `processConfigChanges` (commit), `SetProcessedIndex` (start), `resolveStaleStartupConfig` (campaign), `retryConfigFold` (a tick after a refused snapshot save, a heartbeat after a failed read) | The only method that moves the marker forward. It starts at marker + 1, takes entries from the committed batch where the batch holds them and reads the rest from the log, and stops at the first entry it cannot get. `to` is cut to the commit index |
 | `rebaseConfigFold(membership, index)` | `NewPeer`, an adopted snapshot | Replaces both, and drops a campaign view |
 
 - Entries at or below the marker are skipped, so every config entry is offered
   to the membership once. The bootstrap entry at index 1 is folded once.
 - A gap is not an answer. A read error, an empty read, a "compacted" read and
   an entry returned out of order all stop the fold with the marker below the
-  gap. No error is raised: the next tick, commit batch or campaign reads the
-  gap again. `SetProcessedIndex` records an unread gap in `UnfoldedConfig`.
+  gap. No error is raised: the next commit batch or campaign reads the
+  gap again, and so does a heartbeat after a failed read, or the next tick after
+  a snapshot save was refused because the fold is behind. `SetProcessedIndex` records an unread gap in `UnfoldedConfig`.
 - **The base at start** is the snapshot's index when the recovered membership
   is the snapshot's, otherwise the membership's `ConfigChangeID` (0 for the
   bootstrap membership, so the fold starts at index 1). It is never above the

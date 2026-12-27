@@ -106,16 +106,53 @@ func TestPersistAfterWriteClaimRetryOnSameBarrier(t *testing.T) {
 	}
 }
 
-// TestPersistAfterWriteClaimReloadSupersedes: loading the stored blob again
-// after such a claim finds a generation above this barrier's claim and
-// supersedes it; a fresh process loading the same blob unseals.
-func TestPersistAfterWriteClaimReloadSupersedes(t *testing.T) {
+// TestPersistAfterWriteFirstClaimReloadAdopts: a barrier whose first claim the
+// persister stored before failing has claimed no generation, so it adopts the
+// stored blob when it is loaded again and claims the generation above it.
+func TestPersistAfterWriteFirstClaimReloadAdopts(t *testing.T) {
 	captureLogs(t)
 	store := bootstrapFenced(t, 202)
 
 	var armed atomic.Int32
 	armed.Store(1)
 	b := persistAfterWriteBarrier(t, 202, store, &armed)
+	requirePersistOp(t, b.Unseal(context.Background(), testStrategy(t), Credentials{}), "claim")
+
+	stored := store.read(t)
+	if err := b.SetSealedRootKey(stored); err != nil {
+		t.Fatalf("reloading the stored claim: %v", err)
+	}
+	if b.IsSuperseded() {
+		t.Fatal("a barrier that never claimed a generation must not be superseded by the reload")
+	}
+	if err := b.Unseal(context.Background(), testStrategy(t), Credentials{}); err != nil {
+		t.Fatalf("Unseal after the reload: %v", err)
+	}
+	if got, want := b.LoadGeneration(), stored.LoadGeneration+1; got != want {
+		t.Fatalf("LoadGeneration = %d after the reload, want %d", got, want)
+	}
+	if _, err := b.Encrypt(nil, []byte("after reload")); err != nil {
+		t.Fatalf("Encrypt after the reload: %v", err)
+	}
+}
+
+// TestPersistAfterWriteLaterClaimReloadSupersedes: on a barrier that claimed a
+// generation earlier in the process, loading the stored blob again after a
+// claim that was stored and then failed finds a generation above the barrier's
+// own and supersedes it; a fresh process loading the same blob unseals.
+func TestPersistAfterWriteLaterClaimReloadSupersedes(t *testing.T) {
+	captureLogs(t)
+	store := bootstrapFenced(t, 202)
+
+	var armed atomic.Int32
+	b := persistAfterWriteBarrier(t, 202, store, &armed)
+	if err := b.Unseal(context.Background(), testStrategy(t), Credentials{}); err != nil {
+		t.Fatalf("first Unseal: %v", err)
+	}
+	if err := b.Seal(); err != nil {
+		t.Fatalf("Seal: %v", err)
+	}
+	armed.Store(1)
 	requirePersistOp(t, b.Unseal(context.Background(), testStrategy(t), Credentials{}), "claim")
 
 	err := b.SetSealedRootKey(store.read(t))
