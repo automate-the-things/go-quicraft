@@ -181,9 +181,6 @@ func gitConfigWith(t *testing.T, dir string, env []string) func(string) (string,
 	}
 }
 
-// TestGitFixturesRunNoBackgroundMaintenance: every helper of this package
-// that creates a git repository runs git with gitFixtureSettings (#1202),
-// and gitFixtureEnv keeps configuration pairs its input already carries.
 // TestPushToBareFixtureStartsNoMaintenance: a push to the remote of a release
 // fixture starts neither `git maintenance` nor `git gc`, on either side. One
 // started by the receiving side detaches and can still write below the
@@ -223,6 +220,9 @@ func TestPushToBareFixtureStartsNoMaintenance(t *testing.T) {
 	}
 }
 
+// TestGitFixturesRunNoBackgroundMaintenance: every helper of this package
+// that creates a git repository runs git with gitFixtureSettings (#1202),
+// and gitFixtureEnv keeps configuration pairs its input already carries.
 func TestGitFixturesRunNoBackgroundMaintenance(t *testing.T) {
 	t.Parallel()
 	if _, err := exec.LookPath("git"); err != nil {
