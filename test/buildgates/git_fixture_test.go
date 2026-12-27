@@ -32,8 +32,9 @@ var gitFixtureSettings = [...][2]string{
 // after any pairs env already carries. An inherited GIT_CONFIG_PARAMETERS,
 // which a caller's `git -c` exports and which git reads after those pairs, is
 // dropped, so it cannot override them. Being environment, the settings also
-// reach every git a script under test runs. Every git command of a test
-// repository in this package runs with an environment built by it.
+// reach every git a script under test runs. Every helper of this package that
+// commits or pushes in a test repository runs git with an environment built by
+// it.
 func gitFixtureEnv(env []string) []string {
 	settings := append(gitFixtureSettings[:], [2]string{"core.excludesFile", os.DevNull})
 	n := 0
@@ -58,8 +59,8 @@ func gitFixtureEnv(env []string) []string {
 	return append(out, fmt.Sprintf("GIT_CONFIG_COUNT=%d", n+len(settings)))
 }
 
-// gitIsolatedEnv is the process environment with no global or system git
-// configuration, plus gitFixtureSettings.
+// gitIsolatedEnv is the process environment without gitRepositoryVars and with
+// no global or system git configuration, plus the settings gitFixtureEnv adds.
 func gitIsolatedEnv() []string {
 	var env []string
 	for _, kv := range os.Environ() {
@@ -166,8 +167,8 @@ func gitConfigWith(t *testing.T, dir string, env []string) func(string) (string,
 	}
 }
 
-// TestGitFixturesRunNoBackgroundMaintenance: every helper of this package
-// that creates a git repository runs git with gitFixtureSettings (#1202),
+// TestGitFixturesRunNoBackgroundMaintenance: each helper named below that
+// creates a git repository runs git with gitFixtureSettings (#1202),
 // and gitFixtureEnv keeps configuration pairs its input already carries.
 func TestGitFixturesRunNoBackgroundMaintenance(t *testing.T) {
 	t.Parallel()
