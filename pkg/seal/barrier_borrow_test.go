@@ -281,8 +281,7 @@ func TestUnseal_LockedMemoryRefusalStillWipesTheHeapKey(t *testing.T) {
 // This test takes the nil path, with a (nil, nil) allocator. The default
 // lockRootKey is enclave.NewMemorySized, which does not return that shape, but
 // lockRootKey is an injectable field. The destroyed-enclave path is reachable in
-// production, when enclave.WipeAll runs while Unseal is in flight, and is not
-// exercised here.
+// production, when enclave.WipeAll runs while Unseal is in flight.
 //
 // Without `defer enclave.Wipe(heapKey)` in Unseal this test fails: no other wipe
 // runs on the nil path.
