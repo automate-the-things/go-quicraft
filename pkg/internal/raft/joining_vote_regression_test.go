@@ -181,9 +181,9 @@ func TestJoiningNode_CaughtUpByReplay_StillDoesNotCampaign(t *testing.T) {
 }
 
 // TestJoiningNode_LocalTimeoutNowStillRefused keeps the raft-layer campaign gate
-// honest. Peer.Handle refuses a wire TimeoutNow before it reaches step, so the
-// raft gate is only reachable through a locally injected one — which is exactly
-// why it must exist independently.
+// honest. Peer.Handle refuses every TimeoutNow on a joining node before it
+// reaches step, so the test calls handleTimeoutNow directly: the raft gate must
+// refuse on its own.
 func TestJoiningNode_LocalTimeoutNowStillRefused(t *testing.T) {
 	p := newJoiningReplayCaughtUpPeer(t)
 	tickPastElectionTimeout(t, p)
