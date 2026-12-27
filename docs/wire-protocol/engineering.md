@@ -564,7 +564,7 @@ caller sets it.
 
 `Reset` drops a `Requests` slice whose capacity exceeds
 `maxRetainedRequests` (256), and resets each retained message in turn so
-`Message.maxRetainedEntries` is actually applied. Truncating `Requests`
+`maxRetainedEntries` is actually applied. Truncating `Requests`
 alone would leave the backing array holding messages whose `Entries` slices
 are still live.
 
@@ -785,7 +785,7 @@ invariant intact.
 does not limit sessions; the per-principal session cap is
 `MaxSessionsPerOwner`, a different field with a different failure mode.
 
-`MaxTotalSessions` is the policy-present discriminator: `config.Validate`
+`MaxTotalSessions` is the policy-present discriminator: `Config.Validate`
 rejects a zero value and `SetDefaults` fills it, so every seeded policy
 carries a non-zero cap. That is what lets `SessionExpiryEntries == 0` keep
 its own meaning (expiry explicitly disabled cluster-wide) instead of

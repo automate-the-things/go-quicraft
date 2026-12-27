@@ -40,7 +40,7 @@ authenticated. The properties that made QUIC the right substrate:
 
 Early data (0-RTT) is not available. It needs a resumed TLS session, and members
 resume none; no setting enables it, and the listener's `quic.Config` leaves
-`Allow0RTT` false. 0-RTT data is replayable (RFC 9001 §8).
+`Allow0RTT` false. 0-RTT data is replayable (RFC 9001 §9.2).
 
 The transport is implemented in `pkg/internal/transport/` as a concrete
 `QUICTransport` type. There is no `Transport` interface: the `Host` holds
@@ -654,7 +654,7 @@ MaxFrameSize - FrameHeaderSize - batchFramingReserve
 ```
 
 Raft's `maxReplicationPayload` is `Config.MaxApplyEntrySize`, whose default is
-this constant (`config.DefaultMaxApplyEntrySize`), and `config.Validate` rejects
+this constant (`config.DefaultMaxApplyEntrySize`), and `Config.Validate` rejects
 any larger value with `*MaxApplyEntrySizeExceededError`. `pkg/config` carries a
 duplicate of the constant, and a compile-time assertion in `frame.go` fails the
 build if the duplicate is ever larger than the transport's bound. The duplicate

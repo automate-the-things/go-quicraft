@@ -576,7 +576,8 @@ per bucket plus two, so per-shard labels multiply quickly:
 | default (`PerShardMetrics: false`) | 2 | about 20,000 |
 | `PerShardMetrics: true` | 116 | about 1,160,000 |
 
-Each distinct proposal drop reason a shard reports adds one more. A million
+Each distinct `reason` a drop or security counter records for a shard adds one
+more, at most 25. A million
 series from one host can destabilize a shared Prometheus for every
 tenant on it. Turn per-shard labels on for small deployments or while chasing one
 shard's latency:
