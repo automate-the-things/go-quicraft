@@ -87,7 +87,7 @@ func parseCallWorkflow(t *testing.T, doc string) callWorkflow {
 // callerCommit matches an expression that reads the commit or the ref of the
 // run's event. For a run started by another workflow they name the newest
 // commit of the default branch.
-var callerCommit = regexp.MustCompile(`github\.(sha|ref_name|event\.)`)
+var callerCommit = regexp.MustCompile(`github\.(sha\b|ref\b|ref_name\b|head_ref\b|event\.)`)
 
 // releaseGatesProblems lists every way doc falls short of release-gates.yml's
 // contract: each gate is there, always runs, cannot be ignored, and checks the
@@ -206,6 +206,18 @@ func TestReleaseGatesWorkflow(t *testing.T) {
 	doc := string(readWorkflow(t, "release-gates.yml"))
 	for _, p := range releaseGatesProblems(t, doc) {
 		t.Error(p)
+	}
+	const step = `step "Validate version and commit" `
+	t.Run("env reads the ref of the event", func(t *testing.T) {
+		changed := mustEdit(t, doc, "          VERSION: ${{ inputs.version }}\n", "          VERSION: ${{ github.ref }}\n")
+		requireProblem(t, releaseGatesProblems(t, changed), step+"reads VERSION from ${{ github.ref }}, not from the inputs")
+	})
+	for _, read := range []string{"${{ github.sha }}", "${{ github.ref }}", "$GITHUB_SHA"} {
+		t.Run("run text reads "+read, func(t *testing.T) {
+			const first = `          if ! [[ "$APPROVED" =~`
+			changed := mustEdit(t, doc, first, "          APPROVED=\""+read+"\"\n"+first)
+			requireProblem(t, releaseGatesProblems(t, changed), step+"reads the commit or ref of the event")
+		})
 	}
 	for _, name := range releaseGateNames {
 		t.Run("without "+name, func(t *testing.T) {
