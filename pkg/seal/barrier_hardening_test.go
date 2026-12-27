@@ -554,7 +554,8 @@ func TestVerifyAADBinding_Stages(t *testing.T) {
 
 // TestFIPS_ConstrainsKDF pins that FIPS mode constrains the KDF
 // (PBKDF2-SHA256 instead of Argon2id), as fips.go states; the data-path cipher
-// is TestFIPSConstrainsDataPathCipher's. If DeriveKey ignored FIPS, or NewSoftwareStrategyWithParams hardcoded
+// is TestFIPSConstrainsDataPathCipher's.
+// If DeriveKey ignored FIPS, or NewSoftwareStrategyWithParams hardcoded
 // Argon2id, a FIPS-140 deployment would wrap its root key under a non-approved
 // KDF with no error and no warning.
 func TestFIPS_ConstrainsKDF(t *testing.T) {
