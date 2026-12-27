@@ -1,7 +1,7 @@
 # Seal and barrier: engineering contract
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg/seal` ·
-> Last verified: 2026-12-23
+> Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 Import path: `github.com/jeremyhahn/go-quicraft/pkg/seal`
@@ -902,14 +902,16 @@ Targets: `make test-seal` (`./pkg/seal/...`), `make bench-seal`, `make fuzz-seal
 | `barrier_test.go` | the lifecycle state machine, encrypt/decrypt, rotation |
 | `barrier_reset_test.go` | `Reset`: first-boot only, superseded and in-flight refusals, an unrelated key afterwards |
 | `barrier_context_aad_test.go` | positional binding: right context opens, wrong context fails |
-| `barrier_hardware_aad_test.go`, `aad_binding_test.go` | the `verifyAADBinding` probe, including an encryptor that drops the AAD |
-| `load_generation_fence_test.go` | claim, supersession, permanence, the backwards-generation case, refusal of a version-1 tag |
+| `barrier_hardware_aad_test.go`, `aad_binding_test.go` | context binding through a delegated encryptor; the epoch is in the AAD |
+| `aad_probe_stages_test.go` | each stage of the `verifyAADBinding` probe |
+| `load_generation_fence_test.go` | claim, supersession, permanence, refusal of a version-1 tag |
 | `barrier_stamp_state_mac_test.go` | MAC coverage |
-| `barrier_bounds_regression_test.go`, `nonce_bound_regression_test.go` | the tracker ceiling and saturation |
+| `barrier_bounds_regression_test.go` | unbalanced in-flight releases, a zero known epoch, plaintext and ciphertext size limits |
+| `nonce_bound_regression_test.go` | the tracker ceiling and saturation |
 | `legacy_format_test.go` | checked-in ciphertext bytes from a caller-supplied-nonce writer decode under the current reader, proving `cipher.NewGCMWithRandomNonce` produces the same frame format |
 | `strategy_params_api_fips_test.go` | an external package, so the FIPS run fails to build if an exported symbol disappears under the tag |
 | `algorithm_table_fips_test.go` / `_nofips_test.go` | the registry contents in each build |
-| `barrier_hardening_test.go` | hardening regression tests |
+| `barrier_hardening_test.go` | hardening regression tests, including the probe on an encryptor that drops the AAD |
 
 **Fuzz**: `pkg/seal/fuzz_test.go`: `FuzzBarrierEncryptDecryptRoundTrip`,
 `FuzzBarrierDecryptGarbage`, `FuzzBarrierDecryptWrongEpoch`,
@@ -973,6 +975,7 @@ Worth alerting on rather than merely collecting:
 
 **No key material, no nonce and no plaintext appears in any log line.**
 
-Metrics for the barrier are exposed through the host's `SecurityMetrics`
-collector rather than from this package; see
+No metric covers the barrier: neither this package nor the host's
+`MetricsCollector` (`SecurityMetrics` included) reports one. For the metrics
+the host does report, see
 [`../observability/engineering.md`](../observability/engineering.md).
