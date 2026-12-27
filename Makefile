@@ -2012,8 +2012,8 @@ TOOLCHAIN_IMAGE = go-quicraft-toolchain:$(TOOLCHAIN_TAG)
 # out, which changes the tag. A symlink counts as a link, by its path and its
 # link text and never by what it points to: Docker copies the link, so one to a
 # directory or to nothing has a tag too. A missing file or directory of
-# IT_INPUTS, a listing git cannot give (no .git, as in the tree remote-% ships, or no git) and a
-# regular file that cannot be hashed each fail the target.
+# IT_INPUTS, a listing git cannot give (no .git, as in the tree remote-% ships,
+# or no git) and a regular file that cannot be hashed each fail the target.
 IT_INPUTS = $(DEVCONTAINER_DIR)/Dockerfile $(TOOL_PINS) go.mod go.sum $(GOTESTSUM_MODULE) pkg test
 IT_DIRS   = pkg test
 # The one directory of them that no stage copies: the benchmarks, which no
