@@ -2,7 +2,7 @@
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg/internal/transport`,
 > `pkg/internal/transport/revocation`, `pkg/internal/registry`,
-> `pkg/internal/netaddr` · Last verified: 2026-12-23
+> `pkg/internal/netaddr` · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 These packages are internal: they are not importable from outside the
@@ -452,7 +452,7 @@ failure path would then tear down the healthy connection.
 
 | Owner state | Action |
 |-------------|--------|
-| Owner is the cached conn and alive | Return the stream (after re-checking it is still the cached entry) |
+| Owner is the cached conn and alive | Return the stream (after re-checking it is still the cached entry), unless the connection's certificate is not the member the send wants; the slow path then decides |
 | Owner is the cached conn and dead | Evict the connection and all its streams; redial |
 | Owner is some other conn, or none is cached | Evict just that stream; the slow path opens a fresh one on the current connection |
 
@@ -1592,7 +1592,8 @@ included, is revocation-checked.
   inbound and outbound leaf on the 30 s cleanup tick and closes any that is no
   longer admissible with `QUICErrRevoked`. A checker *error* is treated the same
   as revoked, matching the handshake posture. Post-revocation survival is
-  therefore bounded by one tick rather than by the process lifetime.
+  therefore bounded by one tick after the checker's verdict changes (which can
+  lag the CA, as above) rather than by the process lifetime.
   The verdict is logged locally and deliberately kept out of the
   CONNECTION_CLOSE reason phrase, which travels to the peer verbatim.
 

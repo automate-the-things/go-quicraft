@@ -1,7 +1,7 @@
 # QUIC Transport — Usage
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg/internal/transport` and its
-> configuration surface · Last verified: 2026-12-25
+> configuration surface · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 You deal with the transport in four ways: giving it certificates, giving every
@@ -370,7 +370,7 @@ go-quicraft is a library, so the build tag and the environment belong to your
 binary:
 
 ```bash
-GOFIPS140=latest go build -tags fips -o your-service ./cmd/your-service
+GOFIPS140=v1.26.0 go build -tags fips -o your-service ./cmd/your-service
 GODEBUG=fips140=only ./your-service
 ```
 
@@ -406,7 +406,8 @@ depth, and you want it anyway:
    environment or stored metadata can reach them. Untagged, they are present
    and refused at runtime (`ErrKDFNotFIPSApproved`). Absence beats refusal,
    and this is the only combination the project's gate tests.
-3. **`GODEBUG=fips140=only`** in a binary built with `GOFIPS140`. `on` loads the
+3. **`GODEBUG=fips140=only`** in a binary built with `GOFIPS140=v1.26.0`, the
+   certified module version. `on` loads the
    module but still permits non-approved algorithms, so it proves less than it looks.
 4. **Revocation `Mode: "crl"`.** This is the one that is easy to miss, because
    the default (`any`) reaches OCSP whenever a responder URL is configured.
