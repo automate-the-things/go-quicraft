@@ -475,7 +475,7 @@ func TestNewNodeHost_RejectsInvalidConfig(t *testing.T) {
 
 // ---------------------------------------------------------------------------
 // quicraft's not-leader error must never reach the caller as ErrNotLeader, an
-// error dragonboat does not have and IsTempError would reject.
+// error dragonboat does not have.
 // ---------------------------------------------------------------------------
 
 func TestNodeHost_NotLeaderSurfacesAsShardNotReady(t *testing.T) {
@@ -573,8 +573,8 @@ func TestNodeHost_QueryRaftLog_OutOfRange(t *testing.T) {
 }
 
 // The range an out-of-range query reports is half-open, like the range of a
-// completed query: passed straight back to QueryRaftLog it yields every
-// retained entry, the newest included.
+// completed query: passed straight back to QueryRaftLog it yields the
+// retained entries up to the last applied one, that one included.
 func TestNodeHost_QueryRaftLog_OutOfRangeLogRangeIsHalfOpen(t *testing.T) {
 	nh := newTestNodeHost(t)
 	startTestShard(t, nh, 1, 1)
