@@ -1806,7 +1806,8 @@ func (t *QUICTransport) closeInboundFromPeer(address string) int {
 // (handler.destroy) instead of emitting a CONNECTION_CLOSE.
 //
 // The reason phrase is NOT redacted, unlike the other three. closeReasonRedacted
-// exists because those closes are authorization verdicts ON THE PEER, and the
+// exists because those closes are decisions about THE PEER (removed, idle or
+// revoked), and the
 // phrase travels to the peer verbatim; "transport shutdown" is a statement about
 // this node that the peer is entitled to and can observe anyway. It is the same
 // code and phrase the OUTBOUND half of stop() already sends, so a peer sees one
