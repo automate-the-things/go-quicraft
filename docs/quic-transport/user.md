@@ -205,9 +205,8 @@ Two things people get wrong:
   `sudo sysctl -w net.core.rmem_max=7340032 net.core.wmem_max=7340032`. To keep
   them after a reboot, put the two settings in a file in `/etc/sysctl.d/`.
 
-Leave `Enable0RTT` off. 0-RTT data is replayable, the transport never sends
-early data, and it refuses message frames and snapshots that arrive over it,
-so turning it on buys nothing.
+Early data (0-RTT) is not available, and no setting enables it: every
+reconnect is a full handshake.
 
 ## Task: watch the right signals
 
@@ -234,8 +233,8 @@ The transport's internals are not exported. You see it through the
 - **`OnPeerVerificationFailed`** (not in 1.0.0-rc.2) fires for every peer the
   peer-verification exchange refused, in either direction: a proof that is
   missing, malformed, too large or of an unknown version, a hook that refuses
-  or fails, an exchange that runs out of time with the connection still open, a
-  0-RTT connection, and a peer that refused this host
+  or fails, an exchange that runs out of time with the connection still open,
+  and a peer that refused this host
   (`PeerVerificationRefusedByPeer`). It does not fire when the connection itself
   ends during the exchange: the peer closed it, the network was lost, or this
   host is stopping. Such a connection is still not admitted, but it is not
