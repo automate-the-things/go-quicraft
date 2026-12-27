@@ -54,7 +54,8 @@ func TestHostAPI_SyncRead_ThreeNode(t *testing.T) {
 	}
 }
 
-// TestHostAPI_QueryLocalNode_ThreeNode does a local query after replication.
+// TestHostAPI_QueryLocalNode_ThreeNode does a local query on the leader after
+// the write is applied there.
 func TestHostAPI_QueryLocalNode_ThreeNode(t *testing.T) {
 	cluster := newTestCluster(t, 3)
 	defer cluster.close()
