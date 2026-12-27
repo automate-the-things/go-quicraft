@@ -25,7 +25,7 @@ import (
 	"github.com/jeremyhahn/go-enclave"
 )
 
-// The tests in this file drive the ...With variants against REAL go-enclave
+// All but the last test in this file drive the ...With variants against REAL go-enclave
 // allocators sized to refuse. That is the point: a budget is a
 // refusal this package can be shown to surface without any seam, because an
 // allocator's budget is local to the test that built it — unlike RLIMIT_MEMLOCK,

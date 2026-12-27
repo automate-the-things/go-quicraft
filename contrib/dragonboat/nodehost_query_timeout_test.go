@@ -149,7 +149,7 @@ func startBlockingShard(t *testing.T, extended bool, want []byte) (*NodeHost, *l
 	return nh, gate
 }
 
-// waitEntered asserts a lookup is (still) blocked on the gate.
+// waitEntered asserts that a lookup reached the closed gate.
 func waitEntered(t *testing.T, gate *lookupGate) {
 	t.Helper()
 	select {

@@ -31,7 +31,8 @@ import (
 )
 
 // TestOrderedConfigChange_Index0RefusedByOtherAdds covers the add calls
-// TestOrderedConfigChange_Index0RefusedAfterChange leaves out: each is
+// TestOrderedConfigChange_Index0RefusedAfterChange leaves out, except the
+// asynchronous ones that name an identity: each is
 // refused with index 0 on an ordered shard whose membership has changed.
 func TestOrderedConfigChange_Index0RefusedByOtherAdds(t *testing.T) {
 	nh, shardID := startOrderedCCShard(t, true)
