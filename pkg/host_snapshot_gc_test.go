@@ -36,7 +36,8 @@ import (
 // snapshot is requested.
 //
 // Without the receive path's own call, a follower that repeatedly falls behind
-// the leader's compaction floor would accumulate one full state-machine image per catch-up, forever. The
+// the leader's compaction floor would accumulate one full state-machine image
+// per catch-up, forever. The
 // disk cost is the visible half; the other half is that snapshotFloorScan folds
 // EVERY retained directory of EVERY loaded node into the host-wide DEK purge
 // floor, so one such shard's stale directories stop a co-hosted shard from ever
