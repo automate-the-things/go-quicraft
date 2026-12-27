@@ -58,7 +58,7 @@ func leaderPeerWithMembership(t *testing.T, ms proto.Membership) *Peer {
 	if !p.IsLeader() {
 		t.Fatal("fixture: the peer must be leader to exercise handleLeaderPropose")
 	}
-	p.r.drainMessages()
+	commitOwnTermEntry(t, p.r)
 	return p
 }
 
