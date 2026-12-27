@@ -226,7 +226,7 @@ func TestIntegration_DB_SystemEventListener_NodeReady(t *testing.T) {
 		t.Fatalf("StartReplica failed: %v", err)
 	}
 
-	// Wait for the shard to become ready (leader elected implies node ready).
+	// Wait for the NodeReady event, which the host fires once the shard has started.
 	waitForCondition(t, leaderElectionTimeout,
 		"SystemEventListener receives NodeReady event",
 		func() bool {
