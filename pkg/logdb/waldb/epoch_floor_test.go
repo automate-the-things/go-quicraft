@@ -297,7 +297,8 @@ func TestEpochFloorTracksCommittedWrites(t *testing.T) {
 
 // TestWriteRecord_SealEpochPinnedUntilCommit checks that a record's seal epoch
 // is held against PurgeEpochsBefore from the moment it is sealed, and stays held
-// by the shard after the commit, or until the record is proven gone. Between the seal
+// by the shard after the commit, or until the record is proven gone.
+// Between the seal
 // and the commit point the epoch is in neither the floor nor the barrier's
 // in-flight set unless writeRecord pins it, so a rotation plus a purge in that
 // window would drop the DEK of a record the write then acknowledges.

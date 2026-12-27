@@ -57,7 +57,8 @@ func TestOSFileSyncIssuesRealSyscall(t *testing.T) {
 
 // TestOSFileSyncMetadataIssuesRealSyscall fails if osFile.SyncMetadata stops
 // issuing a flush syscall on the underlying descriptor. fdatasync fails on a
-// pipe with the same error, so the test does not tell it from fsync. It is the call every DIRECTORY
+// pipe with the same error, so the test does not tell it from fsync.
+// It is the call every DIRECTORY
 // flush goes through, so a stub here silently un-publishes every rename,
 // create and unlink the WAL depends on.
 func TestOSFileSyncMetadataIssuesRealSyscall(t *testing.T) {

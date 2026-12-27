@@ -206,7 +206,8 @@ func TestOpen_BlockSizeMismatchIsRefused(t *testing.T) {
 //
 // The marker records the RECORD FRAMING as well as the block geometry, and a
 // directory that holds segments without one either lost its marker or was
-// written by a build that predates it. Its segments cannot be assumed parseable by this build's chunk parser: every
+// written by a build that predates it. Its
+// segments cannot be assumed parseable by this build's chunk parser: every
 // chunk may fail CRC from the first byte, the clean prefix comes back
 // empty, and — with nothing decodable above the damage to contradict it — the
 // torn-tail repair would truncate the entire log to zero and delete every
@@ -753,7 +754,8 @@ func TestOpen_FailedOpensDoNotAccumulateEmptySegments(t *testing.T) {
 // TestOpen_NoSyncDirectoryIsStamped covers the geometry gap a lazily created
 // root would leave open. Under noSync the shard directories are created on
 // first write but Open creates the WAL root and stamps it; without that the
-// directory would spend its entire first life without a marker — exactly the window in which a changed block size produces
+// directory would spend its entire first life without a marker —
+// exactly the window in which a changed block size produces
 // the misparse the marker exists to name.
 func TestOpen_NoSyncDirectoryIsStamped(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "wal")
