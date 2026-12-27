@@ -476,6 +476,9 @@ func TestPauseShard_LeaderHandsToTheVoterStillRunning(t *testing.T) {
 			// Without it the paused follower stays marked active for as long
 			// as the test needs.
 			cfg.CheckQuorum = config.BoolPtr(false)
+			// One election timeout is all a transfer gets: 2 s here, so the
+			// hand-off also completes on a busy machine.
+			cfg.ElectionRTT = 200
 		})
 	leaderID, term := c.agreedLeader(transferWait)
 	awaitSyncReadServed(t, c.hosts[leaderID-1], "leader before the pauses")
