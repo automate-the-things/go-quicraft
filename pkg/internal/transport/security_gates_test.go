@@ -108,8 +108,10 @@ func TestInboundPeerAuthCarriesConnectionIdentity(t *testing.T) {
 //
 // Asserting on the struct FIELDS of the *tls.Config that buildMTLSTLS returns
 // proves the config was built; it says nothing about the config Start actually
-// hands to Listen. This test dials a live listener with clients that genuinely
-// lack the property.
+// hands to Listen. This test dials a live listener with clients that lack a
+// required property and observes that none of their batches is delivered. It
+// does not isolate the check that stopped them: these clients trust another CA
+// than the listener's, so they can refuse the listener themselves.
 //
 // NOTE on the QUIC subtlety this test is built around: under TLS 1.3 the
 // CLIENT finishes its handshake before the server has verified the client

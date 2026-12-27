@@ -59,9 +59,9 @@ import (
 // to. A batch naming any other deployment must be refused.
 const adversarialDeploymentID uint64 = 42
 
-// quietTransportLogs silences the receive path's slog output. Frames dropped
-// over the receive budget, for a zero ShardID or for a spoofed source log a
-// sampled warning.
+// quietTransportLogs silences the receive path's slog output. A frame dropped
+// over the receive budget or for a zero ShardID logs a sampled warning, and so
+// does a batch whose spoofed source address was cleared before delivery.
 func quietTransportLogs(tb testing.TB) {
 	tb.Helper()
 	prev := slog.Default()

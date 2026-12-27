@@ -588,11 +588,11 @@ func TestAllowEviction_BudgetIsPerPeerAddress(t *testing.T) {
 // a check on what ARRIVES can refuse it, and this is that check.
 //
 // What makes the case concrete: the peer presents a *.raft.example.com
-// certificate, which covers this node's own host. A certificate that covers
-// THIS member covers every member, so its holder can satisfy the address
-// binding for any replica of any shard. (Sender authorization is by node
-// identity and does not depend on the address.) The connection is refused before it can
-// open a single stream.
+// certificate, which covers this node's own host. That overlap is the condition
+// for the refusal: a certificate that names two members lets its holder satisfy
+// the address binding of every host it covers. (Sender authorization is by node
+// identity and does not depend on the address.) The connection is refused
+// before it can open a single stream.
 func TestPeerCertificateExclusivity_RefusesWildcardPeer(t *testing.T) {
 	wildcard := leafOf(t, sharedSANMTLSConfig(t, "*.raft.example.com"))
 	perNode := leafOf(t, sharedSANMTLSConfig(t, "node-b.raft.example.com"))

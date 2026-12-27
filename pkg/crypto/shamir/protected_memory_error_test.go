@@ -450,7 +450,8 @@ func TestSplitProtected_OverBudgetIsRefusedBeforeAllocating(t *testing.T) {
 // each a whole page. Pricing the SUM of the requested sizes and rounding once —
 // or not rounding at all — under-counts by nearly a page per share, which for a
 // 255-share set is the entire figure: a one-byte secret split 255 ways priced
-// that way comes to 1,532 bytes and locks 1,044,480.
+// that way comes to 1,532 bytes and locks 1,056,768 at the peak, of which
+// 1,044,480 stay locked for the share values.
 //
 // The at-rest column is what a caller holds after the split returns (the three
 // transient regions are destroyed on the way out), so it is the page-rounded

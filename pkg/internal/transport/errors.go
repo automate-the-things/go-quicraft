@@ -415,9 +415,11 @@ func (e *ChunkHeaderMismatchError) Is(target error) bool {
 var ErrEmptyDialHost = errors.New("transport: dial target has empty host")
 
 // DialError is returned when a connection to a target is not made or not
-// usable: an invalid target address, a *DialIdentityError, a
+// usable: an empty target host (ErrEmptyDialHost), a *DialIdentityError, a
 // *PeerVerificationError, or a connection lost or closed during the peer
-// proof. It wraps that cause and includes the target address.
+// proof. It wraps that cause and includes the target address. A target that
+// net.ResolveUDPAddr refuses, such as one without a port, is returned as the
+// resolver's own error, not as a DialError.
 type DialError struct {
 	Target string
 	Err    error

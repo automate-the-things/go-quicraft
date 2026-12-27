@@ -573,8 +573,10 @@ func TestNodeHost_QueryRaftLog_OutOfRange(t *testing.T) {
 }
 
 // The range an out-of-range query reports is half-open, like the range of a
-// completed query: passed straight back to QueryRaftLog it yields the
-// retained entries up to the last applied one, that one included.
+// completed query: passed straight back to QueryRaftLog it covers the retained
+// entries up to the last applied one, that one included. The few entries of
+// this test fit one read; a longer range can take several, because maxSize and
+// the entry limit of a log read each end a query early.
 func TestNodeHost_QueryRaftLog_OutOfRangeLogRangeIsHalfOpen(t *testing.T) {
 	nh := newTestNodeHost(t)
 	startTestShard(t, nh, 1, 1)
