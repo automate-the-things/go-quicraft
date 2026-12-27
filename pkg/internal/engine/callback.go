@@ -133,8 +133,10 @@ type Callback interface {
 	// once and have it admitted. It resolves only the request with that key,
 	// so a request admitted after the release is never handed this result. A
 	// save refused because the shard is paused gets ErrShardPaused here with no
-	// OnSnapshotCompleted, and one that panicked gets OnSnapshotRejected first
-	// instead. MUST be non-blocking.
+	// OnSnapshotCompleted, and one a panic stopped before it completed gets
+	// OnSnapshotRejected first instead. A panic in OnSnapshotCompleted or
+	// OnLogCompacted comes after the save completed: there is no rejection, and
+	// the save's own index and error are delivered here. MUST be non-blocking.
 	OnSnapshotRequestCompleted(shardID, requestKey, index uint64, err error)
 
 	// OnLogCompacted is called by the snapshot pool worker, immediately after
