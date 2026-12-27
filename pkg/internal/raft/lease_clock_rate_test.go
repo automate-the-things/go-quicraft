@@ -58,7 +58,7 @@ func (c *rateClock) now() time.Time {
 }
 
 // rateDriftStep is the real-time resolution of the simulation. Every case
-// keeps the lease end and the promise end at least 7ms apart, so 1ms orders
+// keeps the lease end and the promise end at least 4ms apart, so 1ms orders
 // them without ambiguity.
 const rateDriftStep = time.Millisecond
 
@@ -76,8 +76,8 @@ type rateDriftOutcome struct {
 // runRateDrift builds the three-replica shard with the leader (1) on a clock
 // leaderPPM off real time and both followers on one followerPPM off it,
 // elects 1, lets replica 2 alone ack a heartbeat round, isolates 1 and walks
-// real time forward with the followers ticking freely until a new leader is
-// elected or the window is long past.
+// real time forward, ticking replica 2 alone, until a new leader is elected and
+// the lease has ended, or the window is long past.
 func runRateDrift(t *testing.T, maxClockDrift float64, leaderPPM, followerPPM int64) rateDriftOutcome {
 	t.Helper()
 	clock := &holdDownClock{t: time.Unix(1_700_000_000, 0)}
@@ -251,7 +251,8 @@ func checkRateDrift(t *testing.T, cases []rateDriftCase) {
 // to its claim: 0.9% of drift, all on the leader, all on the follower, or
 // split between them, leaves the lease safe; 1.1% does not. The reverse
 // direction — a leader clock running FAST or a follower clock running SLOW —
-// only shortens the lease in real time, so it is safe at any drift.
+// only shortens the lease or lengthens the promise in real time, so it is safe
+// at any drift.
 func TestLeaseRead_ClockRateDriftWithinDefaultBound(t *testing.T) {
 	checkRateDrift(t, []rateDriftCase{
 		{name: "leader_slow_0.9pct", leaderPPM: -9_000, within: true},
