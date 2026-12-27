@@ -144,7 +144,9 @@ func marshalCompactionFloors(floors map[nodeKey]uint64) []byte {
 // publishCompactionFloorsLocked makes the shard's current floors durable in
 // COMPACTED before a segment is unlinked. It writes nothing when the file
 // already holds them, so a compaction that raised no floor costs no I/O. On
-// error nothing may be unlinked: the caller skips garbage collection.
+// error nothing may be unlinked: the caller skips garbage collection. A failed
+// flush of the directory poisons the DB, which takes no lock, and the error
+// then matches ErrDBPoisoned.
 //
 // Caller holds s.mu, which every mutator of compactedTo holds as well.
 func (s *walShard) publishCompactionFloorsLocked() error {
@@ -163,7 +165,14 @@ func (s *walShard) publishCompactionFloorsLocked() error {
 	}
 	if !s.opts.noSync {
 		// The rename is durable only once the directory it published into is.
-		if err := syncDirFS(s.fs, s.dir); err != nil {
+		// A failed flush is fail-stop: a later flush that succeeds proves
+		// neither this rename nor an earlier unlink durable. Any other failure
+		// leaves durableFloors as it was, and the next pass publishes again.
+		flushFailed, err := syncDirAfterUnlink(s.fs, s.dir, s.poison)
+		if flushFailed {
+			return errors.Join(ErrDBPoisoned, err)
+		}
+		if err != nil {
 			return err
 		}
 	}

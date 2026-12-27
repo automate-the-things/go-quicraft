@@ -235,3 +235,79 @@ func TestShard_DirectoryCloseAfterFailedFlush(t *testing.T) {
 		}
 	}
 }
+
+// TestPublish_DirectoryCloseAfterFailedFlush does the same for the flushes
+// that make a renamed file durable: the retired-replica registry and the
+// compaction floors.
+func TestPublish_DirectoryCloseAfterFailedFlush(t *testing.T) {
+	shardDir := func(db *DB) string { return db.getShard(replacedShardID).dir }
+	compact := func(db *DB) error { return db.Compact(replacedShardID, replicaB) }
+	remove := func(db *DB) error { return db.RemoveNodeData(replacedShardID, replicaA) }
+	for _, tc := range []struct {
+		name    string
+		failDir func(db *DB) string
+		run     func(db *DB) error
+		wants   []error // what the call returns when the close reports an error
+	}{
+		{"registry", func(db *DB) string { return db.dir }, remove, []error{errReclaimFault, errDirClose}},
+		{"floors, Compact", shardDir, compact, []error{ErrDBPoisoned, errReclaimFault, errDirClose}},
+		// The reclaim is best-effort: the removal itself is durable by then.
+		{"floors, RemoveNodeData", shardDir, remove, nil},
+	} {
+		for _, exit := range dirCloseExits {
+			t.Run(tc.name+"/"+exit.name, func(t *testing.T) {
+				flushFS := &reclaimFS{FS: defaultFS()}
+				fsys := &dirCloseFS{FS: flushFS, end: exit.end}
+				db := openReplacedDB(t, t.TempDir(), WithFS(fsys))
+				defer func() { _ = db.Close() }()
+				mustSave(t, db, replicaA, makeEntries(1, 10, 1))
+				rotateTo(t, db, replacedShardID)
+				mustSave(t, db, replicaB, makeEntries(1, 5, 1))
+				mustRemoveTo(t, db, replicaA, 10)
+				mustRemoveTo(t, db, replicaB, 2)
+
+				var gateAtClose error
+				fsys.atClose = func() { gateAtClose = db.writeGate() }
+				flushFS.arm(tc.failDir(db), func(f *reclaimFS) {
+					f.failFlush = func(int, int) bool { return true }
+				})
+				var stepErr error
+				returned := false
+				runAbnormal(t, tc.name, func() {
+					stepErr = tc.run(db)
+					returned = true
+				})
+				if !fsys.closed() || returned == exit.abnormal {
+					t.Fatalf("close reached: %v, step returned: %v; want true, %v",
+						fsys.closed(), returned, !exit.abnormal)
+				}
+				if !errors.Is(gateAtClose, ErrDBPoisoned) {
+					t.Fatalf("write gate at the close = %v, want ErrDBPoisoned", gateAtClose)
+				}
+				if returned && tc.wants == nil && stepErr != nil {
+					t.Fatalf("step = %v, want nil", stepErr)
+				}
+				for _, want := range tc.wants {
+					if returned && !errors.Is(stepErr, want) {
+						t.Fatalf("step = %v, want %v in the chain", stepErr, want)
+					}
+				}
+
+				// Every later flush works, and nothing is written or unlinked.
+				flushFS.arm(shardDir(db), nil)
+				assertStopped(t, db, true)
+				for name, run := range map[string]func(*DB) error{"Compact": compact, "RemoveNodeData": remove} {
+					if err := run(db); !errors.Is(err, ErrDBPoisoned) {
+						t.Fatalf("%s after the failed flush = %v, want ErrDBPoisoned", name, err)
+					}
+				}
+				if n, flushes := flushFS.counts(); n != 0 || flushes != 0 {
+					t.Fatalf("the refused calls unlinked %d segments with %d flushes, want none", n, flushes)
+				}
+				if _, err := defaultFS().Stat(segmentPath(db, replacedShardID, 0)); err != nil {
+					t.Fatalf("the segment to reclaim is gone: %v", err)
+				}
+			})
+		}
+	}
+}
