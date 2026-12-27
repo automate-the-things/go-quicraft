@@ -63,8 +63,8 @@ func TestStampSealedStateMACCoversTheMetadata(t *testing.T) {
 	edited.KnownEpochs = append(edited.KnownEpochs, edited.Epoch)
 
 	// An unsealed barrier authenticates a live reload under its root key.
-	if err := b.SetSealedRootKey(edited); !errors.Is(err, ErrSealedStateUnauthenticated) {
-		t.Fatalf("SetSealedRootKey on an unsealed barrier: got %v, want %v", err, ErrSealedStateUnauthenticated)
+	if err := b.SetSealedRootKey(edited); !errors.Is(err, ErrLiveReloadKeyChange) {
+		t.Fatalf("SetSealedRootKey on an unsealed barrier: got %v, want %v", err, ErrLiveReloadKeyChange)
 	}
 	// A sealed barrier has no root key to check with; Unseal catches it.
 	if err := b.Seal(); err != nil {
@@ -149,8 +149,8 @@ func TestStampSealedStateMACWithRootKeyBindsTheDeployment(t *testing.T) {
 		t.Fatalf("StampSealedStateMACWithRootKey: %v", err)
 	}
 
-	if err := b.SetSealedRootKey(blob); !errors.Is(err, ErrSealedStateUnauthenticated) {
-		t.Fatalf("SetSealedRootKey on an unsealed barrier: got %v, want %v", err, ErrSealedStateUnauthenticated)
+	if err := b.SetSealedRootKey(blob); !errors.Is(err, ErrLiveReloadKeyChange) {
+		t.Fatalf("SetSealedRootKey on an unsealed barrier: got %v, want %v", err, ErrLiveReloadKeyChange)
 	}
 	if err := b.Seal(); err != nil {
 		t.Fatalf("Seal: %v", err)

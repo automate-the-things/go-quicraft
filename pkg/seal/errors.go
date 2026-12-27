@@ -143,11 +143,8 @@ var (
 	// at 1 (Initialize) and only ever increment, so nothing was sealed under
 	// epoch 0 and a DEK for it can never be legitimate.
 	//
-	// Rotate returns it too (wrapped), but only when the active epoch is the
-	// largest one (math.MaxUint64): there is no next epoch, so the remedy there
-	// is a new barrier, not another blob. That holds whether or not the set of
-	// known epochs is also full. Below math.MaxUint64 a full set is
-	// ErrKnownEpochsExhausted, which needs no new barrier.
+	// It names only the epoch of a loaded blob. A Rotate that has no next epoch
+	// returns ErrEpochExhausted.
 	ErrInvalidSealedEpoch = errors.New("quicraft/seal: sealed root key has invalid epoch (must be > 0)")
 
 	// ErrInvalidSealedSalt is returned when SetSealedRootKey receives a
@@ -171,7 +168,7 @@ var (
 	// refused before anything is derived or persisted. PurgeEpochsBefore, called
 	// with the minimum live epoch, can make room: it drops the older epochs that
 	// no operation is using. When the active epoch is math.MaxUint64, room does
-	// not help and Rotate returns ErrInvalidSealedEpoch instead.
+	// not help and Rotate returns ErrEpochExhausted instead.
 	ErrKnownEpochsExhausted = errors.New("quicraft/seal: known-epoch set is at MaxKnownEpochs; call PurgeEpochsBefore before rotating")
 
 	// ErrKnownEpochAboveCurrent is returned when SetSealedRootKey receives a
@@ -207,16 +204,21 @@ var (
 	ErrSealedEpochRollback = errors.New("quicraft/seal: sealed root key epoch is below the configured rollback floor")
 
 	// ErrLiveReloadKeyChange is returned by SetSealedRootKey on an UNSEALED
-	// barrier when the blob changes what derives the active data key (Epoch,
-	// Salt or HKDFVersion). The barrier keeps encrypting under the keys it
+	// barrier when the loaded root key does not verify the blob's StateMAC (the
+	// error then also matches the cause, e.g. ErrSealedStateUnauthenticated), or
+	// when the blob changes what derives the active data key (Epoch,
+	// Salt or HKDFVersion). Nothing changes. The barrier keeps encrypting under the keys it
 	// derived at Unseal, so adopting new derivation inputs live would label
 	// ciphertext with an epoch whose key it was not written under. Seal, load
 	// the blob, then Unseal.
-	ErrLiveReloadKeyChange = errors.New("quicraft/seal: a live reload cannot change the epoch, salt or HKDF version of an unsealed barrier; seal first")
+	ErrLiveReloadKeyChange = errors.New("quicraft/seal: an unsealed barrier takes no blob that its root key does not verify or that changes the epoch, salt or HKDF version; seal first")
 
-	// ErrEpochExhausted is returned by Rotate when the current epoch is the
-	// largest representable one: one more would wrap to epoch 0, which
-	// SetSealedRootKey refuses to load. Nothing is derived or persisted.
+	// ErrEpochExhausted is returned (wrapped) by Rotate when the current epoch is
+	// the largest representable one (math.MaxUint64): one more would wrap to
+	// epoch 0, which SetSealedRootKey refuses to load. Nothing is derived or
+	// persisted. The remedy is a new barrier, not a purge and not another blob;
+	// that holds whether or not the set of known epochs is also full. Below
+	// math.MaxUint64 a full set is ErrKnownEpochsExhausted.
 	ErrEpochExhausted = errors.New("quicraft/seal: the current epoch is the largest representable one; it cannot rotate")
 
 	// ErrInvocationBudgetUnknown is logged (not returned) when a restart cannot
