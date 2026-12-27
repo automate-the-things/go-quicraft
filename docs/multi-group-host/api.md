@@ -2163,17 +2163,18 @@ for {
 ### Sentinel errors
 
 Match with `errors.Is`. Sentinels declared in this package have the
-`"quicraft:"` prefix; those re-exported from an internal package keep that
-package's prefix (`"raft:"`, `"engine:"`, `"transport:"`). A re-export is the
+`"quicraft:"` prefix; those re-exported from another package have that prefix
+too or the package's own (`"raft:"`, `"engine:"`, `"transport:"`, `"fsutil:"`,
+`"quicraft/seal:"`). A re-export is the
 same value the internal package returns, so it matches through any wrapping.
 
 Host and request lifecycle:
 
 | Error | Returned when |
 |---|---|
-| `ErrClosed` | the Host is closed; also a local read whose shard `StopShard` closed while it waited |
+| `ErrClosed` | the Host is closed; `StartShard` during a drain; also a local read whose shard `StopShard` closed while it waited, or a proposal or membership change that found its shard stopped |
 | `ErrDraining` | new work submitted during drain |
-| `ErrStopped` | the shard or engine stopped underneath an in-progress snapshot save or recovery, or the shard or host stopped while an `ExecuteOnLeader` request waited |
+| `ErrStopped` | the shard or engine stopped underneath an in-progress snapshot save or recovery, the shard or host stopped while an `ExecuteOnLeader` request waited, or the shard stopped before a queued proposal reached Raft |
 | `ErrShutdownTimeout` | drain exceeded `ShutdownTimeout` |
 | `ErrAtRestEncryptionUnspecified` | `NewHost` was given no at-rest encryption choice |
 | `ErrAtRestEncryptionConflict` | `WithoutEncryption` combined with `WithBarrier` |
@@ -2188,7 +2189,7 @@ Request outcome:
 | `ErrTimeout` | the request deadline expired |
 | `ErrCanceled` | the request was canceled through its context |
 | `ErrRejected` | the proposal was rejected, for example a config change already in progress |
-| `ErrAborted` | an internal transition such as a leadership change or `StopShard` |
+| `ErrAborted` | `StopShard` ended the pending request, or a snapshot save met a config change that is committed but not yet applied. A leadership change gives `*NotLeaderError` instead |
 | `ErrDropped` | the request was dropped before it reached Raft: queue overflow or shutdown, or a proposal, ReadIndex or read result an engine worker took out of the shard and could not hand on because user code it ran (a metrics collector, a callback, a logger) panicked or called `runtime.Goexit`. Never `MaybeApplied` |
 | `ErrReleased` | `Result` on a released `RequestState` |
 
@@ -2198,14 +2199,14 @@ Shard state:
 |---|---|
 | `ErrShardNotFound` | the shard is not loaded on this Host |
 | `ErrShardNotStarted` | declared, and `Temporary`, but not returned by any `Host` method; a shard still starting answers `ErrShardNotReady` |
-| `ErrShardNotReady` | the shard is initializing or starting |
+| `ErrShardNotReady` | the shard is initializing or starting, or `StartShard` or `RemoveData` came before `StopShard` had finished |
 | `ErrShardAlreadyExists` | `StartShard` for a running shard |
 | `ErrShardNotStopped` | `RemoveData` on a loaded shard |
 | `ErrReplicaRetired` | `StartShard` or `RelocateReplica` of a replica ID `RemoveData` retired; `ImportSnapshot` only when the removal ran while the import was starting |
 | `ErrImportInProgress` | `StartShard`, `RemoveData` or `RelocateReplica` while an `ImportSnapshot`, a `RemoveData` or a `RelocateReplica` of the shard runs |
 | `ErrRelocateStale` | `RelocateReplica` to a directory that does not hold the recorded snapshot |
 | `ErrShardFailed` | the shard's failure latch tripped. A `*SMPanicError` matches it |
-| `ErrReplicaNotFound` | the replica ID does not match the replica on this host |
+| `ErrReplicaNotFound` | the replica ID does not match the replica on this host, or the `RequestLeaderTransfer` target is not a member |
 | `ErrInvalidShardHealth` | `ShardHealth.UnmarshalJSON` got an unrecognized value |
 
 Backpressure and leadership:
@@ -2323,7 +2324,7 @@ Encryption and storage:
 | `ErrShardBarriersPlaintextWAL` | `WithShardBarriers` over a LogDB that would store plaintext |
 | `ErrShardBarrierUnresolved` | the per-shard resolver returned nil and there is no declared host-wide route (`WithBarrier` or `WithoutEncryption`) |
 | `ErrShardBarrierLogDBMismatch` | the LogDB stores this shard under a different barrier than the resolver returned |
-| `ErrLogDBWrite` | a LogDB write failed |
+| `ErrLogDBWrite` | `StartShard` could not save the shard's bootstrap record. A batch that could not be saved gives `*SaveStateError` |
 | `ErrDecompressionBomb` | a decompressed payload exceeds `proto.MaxEntrySize` (8 MiB, not configurable). Proposals in the failed batch receive it; `ShardFailedInfo.Err` is a `*ApplyError` wrapping it |
 
 Engine, Raft and transport causes. These reach a caller inside a failed
@@ -2349,12 +2350,12 @@ Each type below implements `error`; those with an `Err` field implement
 
 | Type | Fields | Meaning |
 |---|---|---|
-| `NotLeaderError` | `ShardID`, `LeaderID` (0 if unknown), `LeaderAddress` (empty if unknown) | Returned by membership calls and `RequestLeaderTransfer` on a non-leader, and by `Propose` when no leader is known. Matches `ErrNotLeader`. Prefer `NotLeader(err)`, which also matches the bare sentinel |
+| `NotLeaderError` | `ShardID`, `LeaderID` (0 if unknown), `LeaderAddress` (empty if unknown, and always when leadership moved while the request was pending) | Returned by membership calls and `RequestLeaderTransfer` on a non-leader, by `Propose` and `ReadIndex` when no leader is known, and to requests pending when leadership moves. Matches `ErrNotLeader`. Prefer `NotLeader(err)`, which also matches the bare sentinel |
 | `LeaderUnavailableError` | `ShardID`, `Cause`, `Err` | `ExecuteOnLeader`'s `ctx`, or the five-minute bound of a `ctx` without a deadline, ended before a leader answered. `Unwrap() []error` returns `Cause` (`ErrNoLeader` or `ErrLeadershipChanged`) and `Err` (`ErrTimeout` or `ErrCanceled`), so `errors.Is` matches both and `Temporary` is true |
 | `LeaderHandlerError` | `ShardID`, `LeaderID`, `Term`, `Message` | The leader's `LeaderHandler` ran and failed, panicked, ended its goroutine with `runtime.Goexit`, or returned a reply over the payload limit. The request was executed, by `LeaderID` under `Term`. `Message` is the error text, which is all that crosses the transport. No `Unwrap` |
 | `EntryTooLargeError` | `Size`, `MaxSize` | `len(cmd)` exceeded the effective limit; `MaxSize` is that limit. Matches `ErrEntryTooLarge` |
 | `BusyError` | `ShardID`, `CurrentSize`, `MaxSize`, unexported message | Per-shard rate limit. `ErrSystemBusy` is itself a `*BusyError`, so one `errors.Is(err, ErrBusy)` catches both limiters |
-| `SessionError` | `ClientID`, `Op` ("register" or "unregister"), `Err` | A session registration failed: `ErrInvalidOperation` when the shard refused the registration (shard full, owner at its cap, or the client ID already registered), `ErrInvalidSession` when `RegisterSession` was given a zero client ID or the reserved `sm.ResultSessionExpired`. A client ID that could not be minted is a `*HostInitError` wrapping `ErrEntropyDegenerate` instead. A witness, or a replica the membership lists as a witness although it was started as a full replica, refuses with a bare `ErrInvalidOperation` before anything is proposed, not a `SessionError` |
+| `SessionError` | `ClientID`, `Op` (always "register"), `Err` | A session registration failed: `ErrInvalidOperation` when the shard refused the registration (shard full, owner at its cap, or the client ID already registered), `ErrInvalidSession` when `RegisterSession` was given a zero client ID or the reserved `sm.ResultSessionExpired`. A client ID that could not be minted is a `*HostInitError` wrapping `ErrEntropyDegenerate` instead. A witness, or a replica the membership lists as a witness although it was started as a full replica, refuses with a bare `ErrInvalidOperation` before anything is proposed, not a `SessionError` |
 | `SessionExpiredError` | `ShardID`, `ClientID` | A session-managed proposal named a client ID whose session is no longer registered. Matches `ErrSessionExpired` |
 | `ShardNotStoppedError` | `ShardID`, `ReplicaID` | `RemoveData` on a running shard. Matches `ErrShardNotStopped` |
 | `ReplicaNotFoundError` | `ShardID`, `ReplicaID` | The replica ID does not match the local replica (`StopReplica`, `RequestCompaction`) or names no member (`RequestLeaderTransfer`). Matches `ErrReplicaNotFound` |
@@ -2428,7 +2429,8 @@ type MetricsCollector interface {
 
 Passed to `WithMetrics`. Each component receives only its sub-interface:
 `RaftMetrics` to the engine, `TransportMetrics` to the transport,
-`LogDBMetrics` to the WAL. `RegisterShard` and `UnregisterShard` let an
+`LogDBMetrics` to the WAL `NewHost` opens (a LogDB you supply gets none from
+`WithMetrics`). `RegisterShard` and `UnregisterShard` let an
 implementation pre-bind per-shard metrics at shard start instead of looking up
 labels on every hot-path call.
 
@@ -2527,7 +2529,8 @@ type LogMemoryMetrics interface {
 
 Optional interface of a collector that reports the bytes of log entries held in
 memory. `NewHost` calls `SetLogMemorySource` once when the LogDB implements
-`logdb.LogMemoryReporter`; the default WAL does. `total` is safe for concurrent
+`logdb.LogMemoryReporter`; the default WAL does. When that host closes it calls
+`SetLogMemorySource(nil)`, so an implementation must accept nil. `total` is safe for concurrent
 use and reads 0 after the host closes. The first host that installs its source on
 a collector owns the gauge until it closes, and a later host on the same
 collector installs nothing, so use one collector per host.
