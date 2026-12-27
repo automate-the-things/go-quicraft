@@ -2,7 +2,7 @@
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg/session.go`,
 > `pkg/internal/session`, and the session fields of `pkg/proto` ·
-> Last verified: 2026-12-25
+> Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 Client sessions give at-most-once proposal delivery by tracking
@@ -46,8 +46,9 @@ the same with owner 0):
 
 `RegisterSession(ctx, session)` does steps 1 and 3-6 for a caller-built session,
 keeping its client ID. A zero client ID, or `sm.ResultSessionExpired`, returns
-`*SessionError` wrapping `ErrInvalidSession`. On a witness every registration
-returns `ErrInvalidOperation` and nothing is proposed.
+`*SessionError` wrapping `ErrInvalidSession`. On a witness replica, or on one
+the membership lists as a witness, every registration returns
+`ErrInvalidOperation` and nothing is proposed.
 
 A proposal that is already cancelled when submitted is refused before an entry
 is built. One cancelled while it waits can still be applied: the error reports
@@ -56,7 +57,7 @@ is built. One cancelled while it waits can still be applied: the error reports
 ### Proposals
 
 `ProposeWithSession(ctx, session, cmd)` checks, in order: a context already
-done (`ErrCanceled`/`ErrTimeout`), closed host, draining, nil session, shard, witness (`ErrInvalidOperation`), disk state
+done (`ErrCanceled`/`ErrTimeout`), closed host, draining, nil session, shard, witness or listed as one (`ErrInvalidOperation`), disk state
 machine, `ValidForProposal` (`ErrInvalidSession`), disk full, paused shard
 (`ErrShardPaused`), sealed barrier (`ErrBarrierSealed`), entry size, known leader. It then reserves the session's series and proposes
 `Entry{Cmd, ClientID, SeriesID, RespondedTo}`.
