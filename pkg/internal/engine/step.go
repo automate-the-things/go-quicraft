@@ -34,11 +34,14 @@ import (
 //
 // orderedMsgs holds messages that must be sent AFTER WAL persistence
 // completes. Per Raft PhD thesis section 10.2.1, only free-order
-// messages may be sent before SaveState: those Peer.FreeOrder accepts
-// (Ping, Heartbeat, Quiesce, the pre-vote messages, some refusals, and
-// Replicate once the leader's term and vote are durable). All other
-// messages (VoteResp, HeartbeatResp, etc.) are
+// messages of the update may be sent before its SaveState: those
+// Peer.FreeOrder accepts (Ping, Heartbeat, Quiesce, the pre-vote messages,
+// some refusals, and Replicate once the leader's term and vote are durable).
+// The update's other messages (VoteResp, HeartbeatResp, etc.) are
 // deferred here and sent by the commit worker after successful persist.
+// Messages produced after the update was handed out leave separately, through
+// Peer.DrainFreeOrderMessages, which can also release a HeartbeatResp early
+// when nothing the reply depends on changed or is unpersisted.
 type commitItem struct {
 	update      proto.Update
 	node        *Node
