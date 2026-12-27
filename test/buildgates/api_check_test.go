@@ -144,12 +144,14 @@ func buildAPIDiff(t *testing.T) string {
 // removal: it fails after v1.0.0, passes for a new major, and before v1.0.0
 // prints the change without failing.
 func TestAPICheckGate(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("builds apidiff and runs the gate on a temporary module")
 	}
 	apidiff := buildAPIDiff(t)
 
 	t.Run("compatible change passes", func(t *testing.T) {
+		t.Parallel()
 		r := newAPIGateRepo(t, "v1.0.0")
 		r.write("apigate.go", apiGateSource+"\n// Added is new.\nfunc Added() {}\n")
 		code, out := r.run(apidiff)
@@ -159,6 +161,7 @@ func TestAPICheckGate(t *testing.T) {
 	})
 
 	t.Run("removal after v1 fails", func(t *testing.T) {
+		t.Parallel()
 		r := newAPIGateRepo(t, "v1.0.0")
 		r.removePlanted("1.1.0")
 		code, out := r.run(apidiff)
@@ -168,6 +171,7 @@ func TestAPICheckGate(t *testing.T) {
 	})
 
 	t.Run("removal in a new major passes", func(t *testing.T) {
+		t.Parallel()
 		r := newAPIGateRepo(t, "v1.0.0")
 		r.removePlanted("2.0.0")
 		code, out := r.run(apidiff)
@@ -177,6 +181,7 @@ func TestAPICheckGate(t *testing.T) {
 	})
 
 	t.Run("removal before v1 is reported and passes", func(t *testing.T) {
+		t.Parallel()
 		r := newAPIGateRepo(t, "v0.23.0-alpha")
 		r.removePlanted("0.24.0-alpha")
 		code, out := r.run(apidiff)
@@ -186,6 +191,7 @@ func TestAPICheckGate(t *testing.T) {
 	})
 
 	t.Run("removed package after v1 fails", func(t *testing.T) {
+		t.Parallel()
 		r := newAPIGateRepo(t, "v1.0.0")
 		r.write("sub/sub.go", "package sub\n\nfunc S() {}\n")
 		r.git("add", "sub/sub.go")
@@ -204,6 +210,7 @@ func TestAPICheckGate(t *testing.T) {
 	const approveKept = "v1.0.0-rc.1 example.com/apigate - Kept: removed\n"
 
 	t.Run("approved removal in a pre-release passes", func(t *testing.T) {
+		t.Parallel()
 		r := newAPIGateRepo(t, "v1.0.0-rc.1")
 		r.removePlanted("1.0.0-rc.2")
 		r.write("scripts/api-approved.txt", "# comment\n"+approvePlanted)
@@ -216,6 +223,7 @@ func TestAPICheckGate(t *testing.T) {
 	// An automatic alpha tagged after the candidate already holds the removal,
 	// so taking it as the base would report nothing.
 	t.Run("a later alpha is not the base", func(t *testing.T) {
+		t.Parallel()
 		r := newAPIGateRepo(t, "v1.0.0-rc.1")
 		r.removePlanted("1.0.0-rc.1")
 		r.git("commit", "-q", "-a", "-m", "removal")
@@ -232,6 +240,7 @@ func TestAPICheckGate(t *testing.T) {
 	})
 
 	t.Run("an alpha is the base when there is no other tag", func(t *testing.T) {
+		t.Parallel()
 		r := newAPIGateRepo(t, "v1.0.1-alpha")
 		r.removePlanted("1.0.1")
 		code, out := r.run(apidiff)
@@ -241,6 +250,7 @@ func TestAPICheckGate(t *testing.T) {
 	})
 
 	t.Run("approval is not honoured by a final release", func(t *testing.T) {
+		t.Parallel()
 		r := newAPIGateRepo(t, "v1.0.0-rc.1")
 		r.removePlanted("1.0.0")
 		r.write("scripts/api-approved.txt", approvePlanted)
@@ -251,6 +261,7 @@ func TestAPICheckGate(t *testing.T) {
 	})
 
 	t.Run("approval for another base does not apply", func(t *testing.T) {
+		t.Parallel()
 		r := newAPIGateRepo(t, "v1.0.0-rc.1")
 		r.removePlanted("1.0.0-rc.2")
 		r.write("scripts/api-approved.txt", "v1.0.0-rc.0 example.com/apigate - Planted: removed\n")
@@ -263,6 +274,7 @@ func TestAPICheckGate(t *testing.T) {
 	// The approval list is the tracked file alone: a list named by the
 	// environment approves nothing.
 	t.Run("approval list from the environment is ignored", func(t *testing.T) {
+		t.Parallel()
 		r := newAPIGateRepo(t, "v1.0.0-rc.1")
 		r.removePlanted("1.0.0-rc.2")
 		r.write("elsewhere/approved.txt", approvePlanted)
@@ -279,6 +291,7 @@ func TestAPICheckGate(t *testing.T) {
 	})
 
 	t.Run("unreported approval fails", func(t *testing.T) {
+		t.Parallel()
 		r := newAPIGateRepo(t, "v1.0.0-rc.1")
 		r.removePlanted("1.0.0-rc.2")
 		r.write("scripts/api-approved.txt", approvePlanted+approveKept)
@@ -289,6 +302,7 @@ func TestAPICheckGate(t *testing.T) {
 	})
 
 	t.Run("approval against a stable base does not apply", func(t *testing.T) {
+		t.Parallel()
 		r := newAPIGateRepo(t, "v1.0.0")
 		r.removePlanted("1.1.0-rc.1")
 		r.write("scripts/api-approved.txt", "v1.0.0 example.com/apigate - Planted: removed\n")
@@ -299,6 +313,7 @@ func TestAPICheckGate(t *testing.T) {
 	})
 
 	t.Run("approval with nothing reported fails", func(t *testing.T) {
+		t.Parallel()
 		r := newAPIGateRepo(t, "v1.0.0-rc.1")
 		r.write("VERSION", "1.0.0-rc.2\n")
 		r.write("scripts/api-approved.txt", approvePlanted)
@@ -309,6 +324,7 @@ func TestAPICheckGate(t *testing.T) {
 	})
 
 	t.Run("unlistable base fails closed", func(t *testing.T) {
+		t.Parallel()
 		r := newAPIGateRepo(t, "v1.0.0")
 		r.write("go.mod", apiGateModule+"\nbogus directive\n")
 		r.git("add", "go.mod")
