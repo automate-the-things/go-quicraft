@@ -2935,7 +2935,7 @@ func setupPiggybackPeer(t *testing.T, shardID, replicaID uint64) (
 	return peer, lr, update, piggybackIndex
 }
 
-// TestCommitWorker_PiggybackHappyPath checks newly committable entries are forwarded to apply in the same cycle; the commit index is persisted with the next batch.
+// TestCommitWorker_PiggybackHappyPath checks newly committable entries are forwarded to apply in the same cycle, after a second SaveState has persisted the advanced commit index.
 func TestCommitWorker_PiggybackHappyPath(t *testing.T) {
 	ldb := newTestLogDB()
 	sender := newTestSender()
@@ -3143,7 +3143,7 @@ func TestCommitWorker_PiggybackPersistFailureReoffers(t *testing.T) {
 	}
 }
 
-// sequencingSender records Send calls for ordering verification.
+// sequencingSender passes each Send batch to onSend when it is set.
 type sequencingSender struct {
 	onSend func([]proto.Message)
 }
@@ -3290,7 +3290,7 @@ func TestApplyWorker_Dispatch_SkipsUnloadedShard(t *testing.T) {
 	}
 	item.node = node
 
-	// dispatch should skip the item silently.
+	// dispatch should skip the item (it logs a warning).
 	aw.dispatch(item)
 
 	// commitPending should be cleared.
@@ -3383,7 +3383,7 @@ func TestApplyWorker_Dispatch_Backpressure(t *testing.T) {
 
 	aw := newApplyWorker(0, applyC, applyPool, 4, &wg, nil, nil, NewWorkSignal(1), stopC, nil)
 
-	// Create a per-shard channel with capacity 1 by dispatching one item first.
+	// Build the node; its per-shard channel is created by the first dispatch.
 	goodSM := newTestSM()
 	rsmSM := newTestApplier(goodSM)
 	cfg := config.Config{ShardID: 1, ReplicaID: 1}
@@ -3397,7 +3397,7 @@ func TestApplyWorker_Dispatch_Backpressure(t *testing.T) {
 	}()
 
 	// Send enough items to fill the shard channel and trigger backpressure.
-	// defaultShardChanBuffer is typically small (e.g., 4-8).
+	// defaultShardChanBuffer is 64.
 	for i := 0; i < defaultShardChanBuffer+2; i++ {
 		node.commitPending.Store(true)
 		item := applyPool.Get().(*applyItem)
@@ -3704,8 +3704,8 @@ func TestStepWorker_DrainAndHandleInbox_HandleError(t *testing.T) {
 
 	tickPeerToLeader(peer)
 
-	// Deliver an invalid message that will cause peer.Handle to return
-	// an error (e.g., message with invalid term or from unknown node).
+	// Deliver a Replicate from an unknown replica at a far higher term.
+	// peer.Handle accepts it: the peer follows the sender at that term.
 	node.Deliver(proto.Message{
 		Type: proto.Replicate,
 		From: 999, // unknown replica
@@ -4623,7 +4623,8 @@ func TestCommitWorker_ProcessBatch_ApplyCStopC(t *testing.T) {
 
 	tickPeerToLeader(peer)
 
-	// Propose and get update to create committed entries.
+	// Propose and get an update with entries to save. None is committed yet:
+	// Peer.Commit in processBatch commits them once they are saved.
 	_, err := peer.Propose([]proto.Entry{{Cmd: []byte("test")}})
 	if err != nil {
 		t.Fatalf("propose failed: %v", err)
