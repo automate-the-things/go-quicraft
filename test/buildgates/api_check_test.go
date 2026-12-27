@@ -142,7 +142,8 @@ func buildAPIDiff(t *testing.T) string {
 
 // TestAPICheckGate proves the exported-API gate's whole policy on a planted
 // removal: it fails after v1.0.0, passes for a new major, and before v1.0.0
-// prints the change without failing.
+// prints the change without failing. An approved removal passes only between
+// pre-releases up to v1.1.0, the first stable version.
 func TestAPICheckGate(t *testing.T) {
 	if testing.Short() {
 		t.Skip("builds apidiff and runs the gate on a temporary module")
@@ -321,4 +322,49 @@ func TestAPICheckGate(t *testing.T) {
 			t.Fatalf("exit %d, want 2 reporting the unlistable module:\n%s", code, out)
 		}
 	})
+
+	// The first stable version is v1.1.0: every pre-release up to v1.1.0
+	// honours an approval, and no final version or later pre-release does.
+	for _, tc := range []struct {
+		base, version string
+		honoured      bool
+	}{
+		{"v1.0.0-rc.2", "1.1.0-rc.1", true},
+		{"v1.1.0-rc.1", "1.1.0-rc.2", true},
+		{"v1.0.0-rc.2", "1.0.7-alpha", true},
+		{"v1.1.0-rc.1", "1.1.0", false},
+		{"v1.1.0-rc.1", "1.1.0+build-1", false},
+		{"v1.1.0-rc.1", "1.1.1-rc.1", false},
+		{"v1.1.0-rc.1", "1.2.0-rc.1", false},
+		{"v1.1.0-rc.1", "1.10.0-rc.1", false},
+		{"v1.1.0", "1.1.0-rc.2", false},
+		{"v1.2.0-rc.1", "1.1.0-rc.2", false},
+	} {
+		t.Run("approval with VERSION "+tc.version+" against "+tc.base, func(t *testing.T) {
+			planted := tc.base + " example.com/apigate - Planted: removed\n"
+			r := newAPIGateRepo(t, tc.base)
+			r.removePlanted(tc.version)
+			code, out := r.run(apidiff)
+			if code != 1 || !strings.Contains(out, "not approved") {
+				t.Fatalf("no approval: exit %d, want 1 with the removal not approved:\n%s", code, out)
+			}
+			r.write("scripts/api-approved.txt", planted)
+			code, out = r.run(apidiff)
+			if !tc.honoured {
+				if code != 1 || !strings.Contains(out, "not honoured") || !strings.Contains(out, "not approved") {
+					t.Fatalf("exit %d, want 1 with the approval ignored:\n%s", code, out)
+				}
+				return
+			}
+			if code != 0 || !strings.Contains(out, "is approved in") {
+				t.Fatalf("exit %d, want 0 with the removal approved:\n%s", code, out)
+			}
+			stale := planted + tc.base + " example.com/apigate - Kept: removed\n"
+			r.write("scripts/api-approved.txt", stale)
+			code, out = r.run(apidiff)
+			if code != 1 || !strings.Contains(out, "Kept: removed") || !strings.Contains(out, "not reported") {
+				t.Fatalf("stale approval: exit %d, want 1 naming it:\n%s", code, out)
+			}
+		})
+	}
 }
