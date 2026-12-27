@@ -17,6 +17,7 @@ package rsm
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -34,6 +35,37 @@ func newAuditStateMachine(t *testing.T) *StateMachine {
 		t.Fatalf("NewStateMachine = %v", err)
 	}
 	return s
+}
+
+// closeWatchingKV is a testKV that counts the reads that start after its Close.
+type closeWatchingKV struct {
+	*testKV
+	closed    atomic.Bool
+	lateReads atomic.Int32
+}
+
+func (kv *closeWatchingKV) noteRead() {
+	if kv.closed.Load() {
+		kv.lateReads.Add(1)
+	}
+}
+
+func (kv *closeWatchingKV) Lookup(ctx context.Context, query interface{}) (interface{}, error) {
+	kv.noteRead()
+	return kv.testKV.Lookup(ctx, query)
+}
+
+// BytesLookup implements sm.NALookup, which NALookupBufContext reads through.
+func (kv *closeWatchingKV) BytesLookup(key []byte) ([]byte, error) {
+	kv.noteRead()
+	kv.mu.Lock()
+	defer kv.mu.Unlock()
+	return []byte(kv.data[string(key)]), nil
+}
+
+func (kv *closeWatchingKV) Close(ctx context.Context) error {
+	kv.closed.Store(true)
+	return kv.testKV.Close(ctx)
 }
 
 // TestAudit_RLockContext_ParkedReaderSeesCloseNotStaleState checks the
@@ -58,7 +90,12 @@ func TestAudit_RLockContext_ParkedReaderSeesCloseNotStaleState(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s := newAuditStateMachine(t)
+			kv := &closeWatchingKV{testKV: newTestKV()}
+			s, err := NewStateMachine(1, 1, sm.NewCreateFunc(func(_, _ uint64) sm.StateMachine { return kv }),
+				t.TempDir(), testPolicy(100, 100, 0), nil, false)
+			if err != nil {
+				t.Fatalf("NewStateMachine = %v", err)
+			}
 			s.lockApply()
 			// A cancellable context that is never cancelled: the reader takes
 			// the registered (queued) path and waits for the guard alone.
@@ -92,6 +129,11 @@ func TestAudit_RLockContext_ParkedReaderSeesCloseNotStaleState(t *testing.T) {
 				}
 			case <-time.After(5 * time.Second):
 				t.Fatal("a reader parked in readWait was never woken after Close released the guard")
+			}
+			// A read that ran after Close returns nil too, so the state machine
+			// itself tells the two apart.
+			if n := kv.lateReads.Load(); n != 0 {
+				t.Fatalf("%d reads ran on the closed state machine, want 0", n)
 			}
 			// Whichever side took the guard first, a read after Close is refused.
 			if err := tc.read(s, ctx); !errors.Is(err, ErrClosed) {
