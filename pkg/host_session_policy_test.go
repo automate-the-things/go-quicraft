@@ -29,8 +29,9 @@ import (
 )
 
 // TestStartShard_SeedsSessionPolicyIntoMembership pins that the shard's session
-// policy — the three limits the deterministic apply path reads — reaches
-// REPLICATED state at bootstrap, from the founder's Config and from nowhere
+// policy — here three of the four limits the deterministic apply path reads,
+// MaxSessionsPerOwner is not asserted — reaches REPLICATED state
+// at bootstrap, from the founder's Config and from nowhere
 // else.
 //
 // The seed is the whole mechanism: the apply path reads the committed value, so
