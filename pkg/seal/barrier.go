@@ -3442,10 +3442,7 @@ func (b *Barrier) SetSealedRootKey(sealed *SealedRootKey) error {
 	// embedder configured a floor. It is NOT raised to b.epoch: that may come
 	// from an earlier reload into a sealed barrier that no key has checked,
 	// and one forged high-epoch blob would then refuse the genuine one.
-	floor := b.config.MinEpoch
-	if b.verifiedEpochFloor > floor {
-		floor = b.verifiedEpochFloor
-	}
+	floor := max(b.config.MinEpoch, b.verifiedEpochFloor)
 	if sealed.Epoch < floor {
 		slog.Error("quicraft/seal: sealed root key rejected; its epoch is below the rollback floor",
 			"blob_epoch", sealed.Epoch,
@@ -3538,8 +3535,7 @@ func (b *Barrier) SetSealedRootKey(sealed *SealedRootKey) error {
 	// that cipher in place while Encrypt labels its output with the new epoch,
 	// so the record could not be read back, here or after a restart. The
 	// derivation inputs change only through Seal, SetSealedRootKey and Unseal.
-	if b.state == barrierUnsealed && !b.plaintextMode &&
-		(sealed.Epoch != b.epoch || !hmac.Equal(sealed.Salt, b.salt) || sealed.HKDFVersion != b.hkdfVersion) {
+	if b.changesActiveKeyLocked(sealed) {
 		slog.Error("quicraft/seal: live reload refused; it changes the active key's derivation inputs",
 			"blob_epoch", sealed.Epoch,
 			"epoch", b.epoch,
@@ -3623,6 +3619,14 @@ func (b *Barrier) SetSealedRootKey(sealed *SealedRootKey) error {
 		b.state = barrierSealed
 	}
 	return nil
+}
+
+// changesActiveKeyLocked reports whether the barrier is unsealed with a root
+// key and sealed names another epoch, salt or HKDF version than the ones its
+// active cipher was derived from. Caller must hold b.mu (write lock).
+func (b *Barrier) changesActiveKeyLocked(sealed *SealedRootKey) bool {
+	return b.state == barrierUnsealed && !b.plaintextMode &&
+		(sealed.Epoch != b.epoch || !hmac.Equal(sealed.Salt, b.salt) || sealed.HKDFVersion != b.hkdfVersion)
 }
 
 // persistBackoffState writes the current brute-force backoff counters to the

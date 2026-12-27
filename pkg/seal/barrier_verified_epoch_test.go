@@ -190,6 +190,46 @@ func TestBarrier_VerifiedEpochHook_ReportsFinishedRotationsOnly(t *testing.T) {
 	expect(restarted, restartRec, "a rotation after a restart", 5, 5)
 }
 
+// TestBarrier_VerifiedEpochHook_ReportsHostStartedRotation rotates the way the
+// host does when the invocation threshold is reached: through the interface
+// methods ShouldRotateKey and Rotate, without the embedder's own call. The
+// config's hook sees the new epoch once.
+func TestBarrier_VerifiedEpochHook_ReportsHostStartedRotation(t *testing.T) {
+	ctx := context.Background()
+	s := testStrategy(t)
+	defer s.Close()
+
+	rec := &verifiedEpochRecorder{}
+	cfg := rec.config()
+	cfg.InvocationLimit = 100
+	b := MustNewBarrier(cfg)
+	if err := b.Initialize(ctx, s, Credentials{}); err != nil {
+		t.Fatalf("Initialize failed: %v", err)
+	}
+	var host interface {
+		ShouldRotateKey() bool
+		Rotate(ctx context.Context) (uint64, error)
+	} = b
+	for i := 0; !host.ShouldRotateKey(); i++ {
+		if i == 100 {
+			t.Fatal("the invocation threshold was not reached within the limit")
+		}
+		if _, err := b.Encrypt(nil, []byte("x")); err != nil {
+			t.Fatalf("Encrypt %d: %v", i, err)
+		}
+	}
+	if len(rec.verified) != 0 {
+		t.Fatalf("VerifiedEpochHook saw %v before any rotation, want nothing", rec.verified)
+	}
+	if _, err := host.Rotate(ctx); err != nil {
+		t.Fatalf("Rotate at the threshold: %v", err)
+	}
+	if !slices.Equal(rec.verified, []uint64{2}) || host.ShouldRotateKey() {
+		t.Fatalf("VerifiedEpochHook saw %v (rotation still due: %v), want [2] and none due",
+			rec.verified, host.ShouldRotateKey())
+	}
+}
+
 // TestBarrier_VerifiedEpochHook_ErrorComesBackWithTheNewEpoch verifies that a
 // hook error does not undo the rotation: Rotate returns the new epoch with an
 // error matching the hook's, the new epoch is active, persisted and usable, and
