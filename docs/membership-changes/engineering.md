@@ -123,6 +123,10 @@ clock:
   ticks, the leader proposes the `AddNode` through the same path as any other
   change. While another change or a leadership transfer is under way it waits
   and goes on with further rounds.
+- **Checked twice.** The membership validates the `AddNode` before the catch-up
+  and again on the step worker immediately before the append. When the call made
+  no join, the second check compares the caller's `configChangeIndex` too, also
+  a bound 0, which the encoded entry does not carry.
 - **Giving up.** `ErrCatchUpNoProgress` after `ElectionRTT` ticks in which the
   replica stored nothing and no snapshot was on its way to it;
   `ErrCatchUpTooSlow` when the last round took `ElectionRTT` ticks or more. The
@@ -391,7 +395,9 @@ entry is proposed:
 - Cannot remove the last voting member (`ErrRemoveLastVoter`).
 - Cannot add a previously removed node (`ErrNodeRemoved`).
 - Cannot add a node that already exists (`ErrNodeAlreadyExists`). Observer-to-voter
-  promotion is exempt on the `AddNode` path.
+  promotion is exempt on the `AddNode` path, unless the change names another
+  identity than the observer's committed one: progress is tracked by replica ID,
+  so the observer would complete the catch-up for a server that lacks the log.
 - Cannot remove a node that is not a member (`ErrNodeNotFound`).
 - Reject a zero replica ID (`ErrZeroReplicaID`) or an empty address on an add
   (`ErrEmptyAddress`).

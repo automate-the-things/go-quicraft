@@ -148,6 +148,14 @@ can be elected leader, and serves linearizable reads. Do not restart it.
 there. Restarting it later with `IsObserver` still set is harmless; that bit is
 only consulted while the membership does not name the replica.
 
+The index guards the promotion until it is in the log. When another change
+commits while the leader waits, the call returns `*StaleConfigChangeError`: read
+the membership again and repeat the call.
+
+The identity must be the one the observer joined with; another one is refused
+with `ErrNodeAlreadyExists`. To use a server with another key, remove the
+observer and add the server under a new replica ID.
+
 A witness cannot be promoted; the add is refused with `ErrNodeAlreadyExists`.
 
 ### Know when the observer has caught up

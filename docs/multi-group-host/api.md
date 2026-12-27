@@ -738,7 +738,7 @@ Match these with `errors.Is`; they match through any wrapping:
 | `ErrZeroReplicaID` | `replicaID == 0` |
 | `ErrEmptyAddress` | Add with an empty address |
 | `ErrNodeNotFound` | Remove targets a replica that is not a current member |
-| `ErrNodeAlreadyExists` | Add targets a replica already present in the requested role, or a witness. Promoting an observer with `RequestAddNode` is allowed |
+| `ErrNodeAlreadyExists` | Add targets a replica already present in the requested role, or a witness. Promoting an observer with `RequestAddNode` is allowed, under the identity it joined with |
 | `ErrNodeRemoved` | Add targets a replica ID carrying a removal tombstone. Removing such a replica again returns `ErrNodeNotFound` |
 | `ErrTooManyVotingMembers` | The add would exceed `raft.MaxVotingMembers` (64), the width of the ReadIndex quorum bitfield |
 | `ErrRemoveLastVoter` | Remove targets a witness that is the last voting member. Removing the only full replica returns `ErrRemoveLastFullReplica` |
