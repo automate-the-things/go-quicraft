@@ -29,7 +29,7 @@ is the author's comment, not a correction, and changes no rule.
 | [ongaro-minor-errata.md](ongaro-minor-errata.md) | Ongaro, thesis *Updates and Errata*, commit `0c10ea1b`, 24 May 2016 (the entries that change no rule) | [pkg/internal/raft](../../pkg/internal/raft) | — |
 | [ongaro-request-vote-rule-required.md](ongaro-request-vote-rule-required.md) | Ongaro, *leader election questions*, raft-dev, 17 and 18 June 2015; statement on thesis §4.2.3 and §9.6 (the RequestVote rule is required with membership changes) | [pkg/internal/raft](../../pkg/internal/raft) | — |
 | [rfc9000.txt](rfc9000.txt) | RFC 9000, *QUIC: A UDP-Based Multiplexed and Secure Transport*, May 2021 | [pkg/internal/transport](../../pkg/internal/transport) | — |
-| [rfc9001.txt](rfc9001.txt) | RFC 9001, *Using TLS to Secure QUIC*, May 2021 (0-RTT and its §8 replay rules) | [pkg/internal/transport](../../pkg/internal/transport) | — |
+| [rfc9001.txt](rfc9001.txt) | RFC 9001, *Using TLS to Secure QUIC*, May 2021 (0-RTT and its §9.2 replay rules) | [pkg/internal/transport](../../pkg/internal/transport) | — |
 | [rfc8446.txt](rfc8446.txt) | RFC 8446, *The Transport Layer Security (TLS) Protocol Version 1.3*, August 2018; superseded by RFC 9846 | [pkg/internal/transport](../../pkg/internal/transport) | — |
 | [rfc9846.txt](rfc9846.txt) | RFC 9846, *The Transport Layer Security (TLS) Protocol Version 1.3*, July 2026 | [pkg/internal/transport](../../pkg/internal/transport) | — |
 | [rfc7301.txt](rfc7301.txt) | RFC 7301, *Transport Layer Security (TLS) Application-Layer Protocol Negotiation Extension*, July 2014 (ALPN `quicraft`) | [pkg/internal/transport](../../pkg/internal/transport) | — |
