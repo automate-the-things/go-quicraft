@@ -57,8 +57,9 @@ import (
 // ended in runtime.Goexit, for which recover returns nil (ClassifyExit).
 var ErrGoexit = errors.New("supervise: goroutine exited via runtime.Goexit")
 
-// RestartDelay is the delay before restarting a panicked
-// worker. This prevents tight panic-restart loops from consuming CPU
+// RestartDelay is the delay before restarting a worker that
+// ended in a panic or a runtime.Goexit. This prevents tight
+// panic-restart loops from consuming CPU
 // and flooding logs when a worker hits a persistent panic trigger.
 const RestartDelay = 100 * time.Millisecond
 

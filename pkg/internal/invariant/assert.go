@@ -27,12 +27,13 @@ package invariant
 // # Never assert on a value a peer chose
 //
 // Everything in the consensus engine that calls this runs on the raft step
-// worker, which serves messages from remote replicas. Before adding a call,
+// worker, which serves messages from remote replicas, or on the commit
+// worker, which commits what they led to. Before adding a call,
 // answer one question: can the asserted condition be made false by a field a
 // PEER controls?
 //
 // If yes, this is the wrong tool, however impossible the state looks. A panic
-// here kills the step worker; the engine recovers and restarts it, but the
+// here kills that worker; the engine recovers and restarts it, but the
 // shard stalls while it does, and a peer that can trigger the condition once
 // can trigger it on every retry — turning a message into an availability
 // primitive. Such a condition must be a check at the point the message is

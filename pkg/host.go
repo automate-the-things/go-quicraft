@@ -12819,6 +12819,12 @@ func endedBy(ctx context.Context, err error) bool {
 // DEKs when MaxRetainedEpochs is configured. Extracted from keyRotationLoop
 // to avoid duplication between scheduled and threshold-triggered rotations.
 //
+// Rotate returns a nonzero epoch together with an error when the rotation is
+// finished and persisted but seal.BarrierConfig.VerifiedEpochHook failed. The
+// epoch, not the error, therefore tells a finished rotation from a refused one:
+// a finished one is never repeated, whatever its error matches, and it purges
+// as a rotation without an error does.
+//
 // A rotation or purge cut short by ctx — the loop's lifetime context, cancelled
 // when the host closes — is logged at DEBUG: nothing was persisted and the
 // current epoch stays active. Any other failure keeps its normal level even
@@ -12828,7 +12834,7 @@ func (h *Host) rotateBarrierKey(ctx context.Context) {
 		return
 	}
 	newEpoch, err := h.barrier.Rotate(ctx)
-	if err != nil && errors.Is(err, seal.ErrKnownEpochsExhausted) {
+	if newEpoch == 0 && errors.Is(err, seal.ErrKnownEpochsExhausted) {
 		// A host restarted with a full known-epoch set refuses every
 		// rotation, and the retention purge below only runs after a
 		// successful one, so the set would never shrink. Purge under the
@@ -12841,6 +12847,17 @@ func (h *Host) rotateBarrierKey(ctx context.Context) {
 		if h.purgeRetainedEpochs(ctx, h.barrier.CurrentEpoch()) > 0 {
 			newEpoch, err = h.barrier.Rotate(ctx)
 		}
+	}
+	if err != nil && newEpoch != 0 {
+		// The new epoch is durable and active; only the embedder's hook
+		// failed. This comes before the check for an ended context: a hook
+		// error that matches it does not undo the rotation.
+		h.logger.Error("key rotated but the verified epoch hook failed: "+
+			"the embedder's epoch record is behind until the next rotation",
+			"epoch", newEpoch,
+			"error", err)
+		h.purgeRetainedEpochs(ctx, newEpoch)
+		return
 	}
 	if err != nil && endedBy(ctx, err) {
 		// The host is closing and cancelled the rotation. Nothing was
