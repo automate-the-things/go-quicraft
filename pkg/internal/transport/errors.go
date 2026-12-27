@@ -44,6 +44,10 @@ var (
 	// intend, so the frame is refused rather than misread.
 	ErrUnknownFrameFlags = errors.New("transport: frame header sets undefined flag bits")
 
+	// ErrPeerVerification is matched by every *PeerVerificationError: a peer
+	// refused by the peer-verification exchange (peerproof.go).
+	ErrPeerVerification = errors.New("transport: peer verification failed")
+
 	// ErrPeerIdentityMismatch is returned when the peer certificate SAN
 	// does not match the expected node address from the registry.
 	ErrPeerIdentityMismatch = errors.New("transport: peer identity mismatch")
@@ -173,6 +177,12 @@ const (
 	// node identity membership does not bind to any replica routed to the
 	// dialed address or is not a send's destination. See getConnection.
 	QUICErrDialIdentity quic.ApplicationErrorCode = 0x9
+
+	// QUICErrPeerProof closes a connection, from either end, whose
+	// peer-verification exchange failed: no proof, a proof the hook refused,
+	// a malformed proof frame, a hook error or a timeout. See
+	// verifyPeerOutbound and verifyPeerInbound (peerproof.go).
+	QUICErrPeerProof quic.ApplicationErrorCode = 0xA
 )
 
 // closeReasonRedacted is the CONNECTION_CLOSE reason phrase used for every
@@ -424,6 +434,98 @@ func (e *FrameVersionError) Error() string {
 // Is reports whether target is ErrUnsupportedVersion.
 func (e *FrameVersionError) Is(target error) bool {
 	return target == ErrUnsupportedVersion
+}
+
+// PeerVerificationReason names why a peer-verification exchange refused a
+// peer (peerproof.go).
+type PeerVerificationReason uint8
+
+const (
+	// PeerVerificationNoProof means the peer sent no peer-proof frame, another
+	// frame first, an empty proof or a malformed frame, or the stream ended
+	// before the proof did.
+	PeerVerificationNoProof PeerVerificationReason = iota + 1
+	// PeerVerificationHookRefused means this node's hook refused the peer's proof.
+	PeerVerificationHookRefused
+	// PeerVerificationProveFailed means this node's hook returned an error, an
+	// empty proof or one longer than MaxPeerProofSize when asked to prove.
+	PeerVerificationProveFailed
+	// PeerVerificationProofTooLarge means the peer's proof frame declares a proof
+	// longer than MaxPeerProofSize.
+	PeerVerificationProofTooLarge
+	// PeerVerificationUnknownVersion means the peer's proof frame carries a proof
+	// version this build does not know.
+	PeerVerificationUnknownVersion
+	// PeerVerificationTimedOut means the exchange did not finish within its bound.
+	PeerVerificationTimedOut
+	// PeerVerificationRefusedByPeer means the peer closed the connection with
+	// QUICErrPeerProof.
+	PeerVerificationRefusedByPeer
+	// PeerVerificationZeroRTT means the connection used 0-RTT.
+	PeerVerificationZeroRTT
+	// PeerVerificationNoBinding means the connection's TLS state gives no
+	// exporter value or no verified peer chain.
+	PeerVerificationNoBinding
+)
+
+// String returns the reason's name as logged and reported.
+func (r PeerVerificationReason) String() string {
+	switch r {
+	case PeerVerificationNoProof:
+		return "no proof"
+	case PeerVerificationHookRefused:
+		return "hook refused the proof"
+	case PeerVerificationProveFailed:
+		return "hook failed to prove"
+	case PeerVerificationProofTooLarge:
+		return "proof too large"
+	case PeerVerificationUnknownVersion:
+		return "unknown proof version"
+	case PeerVerificationTimedOut:
+		return "timed out"
+	case PeerVerificationRefusedByPeer:
+		return "refused by the peer"
+	case PeerVerificationZeroRTT:
+		return "connection used 0-RTT"
+	case PeerVerificationNoBinding:
+		return "no exporter value or verified chain"
+	default:
+		return fmt.Sprintf("unknown reason %d", uint8(r))
+	}
+}
+
+// PeerVerificationError is a peer refused by the peer-verification exchange
+// on one connection. It matches ErrPeerVerification with errors.Is and
+// unwraps to its cause (the hook's error, a frame error or an I/O error).
+type PeerVerificationError struct {
+	// Remote is the connection's remote address.
+	Remote string
+	// Inbound is true when this node accepted the connection, false when it
+	// dialed it.
+	Inbound bool
+	// Reason names the step that refused the peer.
+	Reason PeerVerificationReason
+	// Err is the cause.
+	Err error
+}
+
+// Error names the direction, the peer, the reason and the cause.
+func (e *PeerVerificationError) Error() string {
+	dir := "outbound"
+	if e.Inbound {
+		dir = "inbound"
+	}
+	return fmt.Sprintf("transport: peer verification of %s peer %s failed: %s: %v", dir, e.Remote, e.Reason, e.Err)
+}
+
+// Is reports whether target is ErrPeerVerification.
+func (e *PeerVerificationError) Is(target error) bool {
+	return target == ErrPeerVerification
+}
+
+// Unwrap returns the cause.
+func (e *PeerVerificationError) Unwrap() error {
+	return e.Err
 }
 
 // Error returns a human-readable description of the refusal.

@@ -456,6 +456,23 @@ type Config struct {
 	// stream. Nil is a no-op.
 	OnWireVersionRefused func(remote string, err error)
 
+	// PeerVerifier, when set, runs the peer-verification exchange on every
+	// connection, in both directions, after the TLS handshake and before any
+	// stream carries a Raft message (see peerproof.go). A peer that sends no
+	// proof, or one the verifier refuses, is refused with a
+	// *PeerVerificationError and its connection is closed with
+	// QUICErrPeerProof. Nil sends and expects no proof, and changes nothing
+	// on the wire. It is set once and never changed while the transport runs.
+	PeerVerifier PeerVerifier
+
+	// OnPeerRefused, when set, is told of every peer refused by the
+	// peer-verification exchange, inbound or outbound: remote is the
+	// connection's remote address and err is a *PeerVerificationError. It is
+	// called once per refusal, panic-contained, on the goroutine that ran
+	// the exchange, in addition to the refusal counter and the sampled log
+	// line. It must be bounded and non-blocking. Nil is a no-op.
+	OnPeerRefused func(remote string, err error)
+
 	// EventListener holds optional event callbacks for connection and
 	// snapshot lifecycle events. May be nil.
 	EventListener *config.EventListener

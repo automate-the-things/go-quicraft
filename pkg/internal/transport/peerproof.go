@@ -1,0 +1,404 @@
+// Copyright 2026 Jeremy Hahn
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package transport
+
+// Peer verification (SPEC row peer-verification-hook, docs/plans/1712.md).
+//
+// When the host supplies a peer-verification hook, each end of a transport
+// connection proves itself over a value only that connection has, and
+// checks the proof the other end sent over the matching value. The values
+// are TLS 1.3 exporter values (RFC 8446 section 7.5) read with two fixed,
+// private-use labels (RFC 5705 section 4), one per direction: the dialer
+// proves over the dialer value and the acceptor checks it with the same
+// value; the acceptor proves over the acceptor value and the dialer checks
+// it with that one. A proof returned to its maker is therefore checked
+// against the other value, and a proof taken from another connection is
+// checked against a value that depends on another handshake. Both fail.
+//
+// The proof travels in one peer-proof frame: the 8-byte frame header with
+// FlagPeerProof alone and an accepted frame version, then a payload of one
+// proof-version byte (PeerProofVersion) and the proof, 1 to
+// MaxPeerProofSize bytes. The transport never reads the proof: it carries
+// bytes and names no algorithm. A change to the frame layout or to a label
+// is a new proof version, not a WireVersion move: the frame is no part of
+// MessageBatch or SnapshotChunk.
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"time"
+
+	"github.com/quic-go/quic-go"
+)
+
+// PeerVerifier is the host's peer-verification hook. It is set once, when
+// the transport is built, and called once per connection on each end.
+// Implementations must be safe for concurrent use and should return when
+// ctx is done: the transport stops waiting at that point and refuses the
+// peer.
+type PeerVerifier interface {
+	// Prove returns the proof this node sends on one connection, made over
+	// binding, the exporter value this end proves over.
+	Prove(ctx context.Context, binding []byte) ([]byte, error)
+	// Verify checks the proof the peer sent on the same connection. chain
+	// is the peer's verified certificate chain, leaf first; binding is the
+	// exporter value the peer proved over. A nil error accepts the peer.
+	Verify(ctx context.Context, chain []*x509.Certificate, binding, proof []byte) error
+}
+
+const (
+	// PeerProofDialerLabel is the TLS exporter label of the value the
+	// dialer proves over and the acceptor checks the dialer's proof with.
+	// Fixed: a change is a new PeerProofVersion.
+	PeerProofDialerLabel = "EXPERIMENTAL quicraft peer proof v1 dialer"
+
+	// PeerProofAcceptorLabel is the TLS exporter label of the value the
+	// acceptor proves over and the dialer checks the acceptor's proof with.
+	// Fixed: a change is a new PeerProofVersion.
+	PeerProofAcceptorLabel = "EXPERIMENTAL quicraft peer proof v1 acceptor"
+
+	// PeerProofBindingSize is the length in bytes of each exporter value.
+	PeerProofBindingSize = 32
+
+	// PeerProofVersion is the first payload byte of a peer-proof frame: the
+	// version of the frame layout and of the two labels. A frame with any
+	// other version is refused.
+	PeerProofVersion byte = 0x01
+
+	// MaxPeerProofSize is the largest proof, in bytes, a peer-proof frame
+	// carries.
+	MaxPeerProofSize = 65535
+
+	// maxPeerProofPayload is the largest peer-proof frame payload: the
+	// version byte and the largest proof.
+	maxPeerProofPayload = 1 + MaxPeerProofSize
+)
+
+var (
+	// errPeerProofBinding refuses a connection whose TLS state cannot give
+	// the exporter values: a handshake that is not complete or not TLS 1.3.
+	errPeerProofBinding = errors.New("transport: peer proof binding needs a completed TLS 1.3 handshake")
+
+	// errPeerProofMissing refuses a first frame that is not a peer-proof
+	// frame, or one that carries no proof.
+	errPeerProofMissing = errors.New("transport: no peer proof")
+
+	// errPeerProofTooLarge refuses a proof longer than MaxPeerProofSize.
+	errPeerProofTooLarge = errors.New("transport: peer proof too large")
+
+	// errPeerProofVersion refuses a peer-proof frame whose proof version
+	// this build does not know.
+	errPeerProofVersion = errors.New("transport: unknown peer proof version")
+)
+
+// peerProofBindings holds the two exporter values of one connection.
+type peerProofBindings struct {
+	dialer   [PeerProofBindingSize]byte
+	acceptor [PeerProofBindingSize]byte
+}
+
+// peerProofBindingsFor reads the two exporter values from the TLS state of
+// a connection, with an empty context. Both ends of one connection read the
+// same two values; another connection, even between the same two nodes,
+// reads others. A state that is not a completed TLS 1.3 handshake is
+// refused.
+func peerProofBindingsFor(state tls.ConnectionState) (peerProofBindings, error) {
+	var b peerProofBindings
+	if !state.HandshakeComplete || state.Version != tls.VersionTLS13 {
+		return b, fmt.Errorf("%w: handshake complete %v, version %#04x",
+			errPeerProofBinding, state.HandshakeComplete, state.Version)
+	}
+	for _, v := range []struct {
+		label string
+		dst   *[PeerProofBindingSize]byte
+	}{
+		{PeerProofDialerLabel, &b.dialer},
+		{PeerProofAcceptorLabel, &b.acceptor},
+	} {
+		value, err := state.ExportKeyingMaterial(v.label, []byte{}, PeerProofBindingSize)
+		if err != nil {
+			return peerProofBindings{}, fmt.Errorf("%w: export %q: %w", errPeerProofBinding, v.label, err)
+		}
+		if len(value) != PeerProofBindingSize {
+			return peerProofBindings{}, fmt.Errorf("%w: export %q returned %d bytes, want %d",
+				errPeerProofBinding, v.label, len(value), PeerProofBindingSize)
+		}
+		copy(v.dst[:], value)
+	}
+	return b, nil
+}
+
+// forRole returns, for the end that dialed (dialer true) or accepted the
+// connection, the value it proves over (own) and the value it checks the
+// peer's proof with (peer). Each is a fresh copy, so a hook that keeps or
+// changes a slice cannot change the other value.
+func (b *peerProofBindings) forRole(dialer bool) (own, peer []byte) {
+	d := append([]byte(nil), b.dialer[:]...)
+	a := append([]byte(nil), b.acceptor[:]...)
+	if dialer {
+		return d, a
+	}
+	return a, d
+}
+
+// writePeerProofFrame writes one peer-proof frame carrying proof, in one
+// write, at the current frame version. An empty proof or one longer than
+// MaxPeerProofSize is refused and nothing is written.
+func writePeerProofFrame(w io.Writer, proof []byte) error {
+	if len(proof) == 0 {
+		return fmt.Errorf("%w: the proof to send is empty", errPeerProofMissing)
+	}
+	if len(proof) > MaxPeerProofSize {
+		return fmt.Errorf("%w: %d bytes, limit %d", errPeerProofTooLarge, len(proof), MaxPeerProofSize)
+	}
+	buf := make([]byte, FrameHeaderSize+1+len(proof))
+	buf[0] = MagicByte0
+	buf[1] = MagicByte1
+	buf[2] = WireVersion
+	buf[3] = byte(FlagPeerProof)
+	binary.BigEndian.PutUint32(buf[4:FrameHeaderSize], uint32(1+len(proof)))
+	buf[FrameHeaderSize] = PeerProofVersion
+	copy(buf[FrameHeaderSize+1:], proof)
+	if _, err := w.Write(buf); err != nil {
+		return fmt.Errorf("transport: write peer proof frame: %w", err)
+	}
+	return nil
+}
+
+// readPeerProofFrame reads one peer-proof frame from r and returns the
+// proof. The header must carry the magic bytes, a frame version w accepts,
+// FlagPeerProof alone and a length that fits a proof; the payload must
+// start with PeerProofVersion and carry at least one proof byte. The length
+// is checked before the payload is read, so a peer cannot make this end
+// allocate more than the largest proof frame.
+func readPeerProofFrame(r io.Reader, w WireWindow) ([]byte, error) {
+	var header [FrameHeaderSize]byte
+	if _, err := io.ReadFull(r, header[:]); err != nil {
+		return nil, fmt.Errorf("%w: read peer proof frame header: %w", errPeerProofMissing, err)
+	}
+	if header[0] != MagicByte0 || header[1] != MagicByte1 {
+		return nil, fmt.Errorf("read peer proof frame: %w", ErrInvalidMagic)
+	}
+	if !w.AcceptsFrame(header[2]) {
+		return nil, fmt.Errorf("read peer proof frame: %w",
+			&FrameVersionError{Found: header[2], Current: w.FrameCurrent, Previous: w.FramePrevious})
+	}
+	if flags := FrameFlags(header[3]); flags != FlagPeerProof {
+		return nil, fmt.Errorf("%w: first frame flags %#02x, want %#02x alone",
+			errPeerProofMissing, byte(flags), byte(FlagPeerProof))
+	}
+	length := binary.BigEndian.Uint32(header[4:FrameHeaderSize])
+	if length == 0 {
+		return nil, fmt.Errorf("%w: peer proof frame has no payload", errPeerProofMissing)
+	}
+	if length > maxPeerProofPayload {
+		return nil, fmt.Errorf("%w: frame payload %d bytes, limit %d",
+			errPeerProofTooLarge, length, maxPeerProofPayload)
+	}
+	payload := make([]byte, length)
+	if _, err := io.ReadFull(r, payload); err != nil {
+		return nil, fmt.Errorf("%w: read peer proof frame payload: %w", errPeerProofMissing, err)
+	}
+	if payload[0] != PeerProofVersion {
+		return nil, fmt.Errorf("%w: version %#02x, this build speaks %#02x",
+			errPeerProofVersion, payload[0], PeerProofVersion)
+	}
+	if len(payload) == 1 {
+		return nil, fmt.Errorf("%w: peer proof frame carries an empty proof", errPeerProofMissing)
+	}
+	return payload[1:], nil
+}
+
+// errPeerProofZeroRTT refuses a connection that used 0-RTT: its early data
+// was sent before the handshake, and so before any proof.
+var errPeerProofZeroRTT = errors.New("transport: connection used 0-RTT")
+
+// errPeerProofNoChain refuses a connection whose TLS state holds no
+// verified peer chain to hand to the hook.
+var errPeerProofNoChain = errors.New("transport: no verified peer certificate chain")
+
+// verifyPeerOutbound runs the dialer's side of the peer-verification
+// exchange on conn, whose handshake is complete: it proves over the dialer
+// value, opens the connection's first stream, writes its proof frame, reads
+// the acceptor's and has v check it with the acceptor value. ctx bounds
+// every wait, hook calls included. A non-nil error is a
+// *PeerVerificationError; the caller closes conn with QUICErrPeerProof and
+// hands out no stream on it.
+func verifyPeerOutbound(ctx context.Context, conn *quic.Conn, v PeerVerifier, w WireWindow) error {
+	fail := func(reason PeerVerificationReason, err error) error {
+		return &PeerVerificationError{Remote: conn.RemoteAddr().String(), Inbound: false, Reason: peerProofReason(ctx, reason, err), Err: err}
+	}
+	state := conn.ConnectionState().TLS
+	bindings, chain, err := peerProofInputs(state)
+	if err != nil {
+		return fail(PeerVerificationNoBinding, err)
+	}
+	own, peer := bindings.forRole(true)
+	var proof []byte
+	if err := callPeerHook(ctx, func() (hookErr error) {
+		proof, hookErr = v.Prove(ctx, own)
+		return hookErr
+	}); err != nil {
+		return fail(PeerVerificationProveFailed, fmt.Errorf("prove: %w", err))
+	}
+	stream, err := conn.OpenStreamSync(ctx)
+	if err != nil {
+		return fail(PeerVerificationNoProof, fmt.Errorf("open the proof stream: %w", err))
+	}
+	defer boundPeerProofStream(ctx, stream)()
+	if err := writePeerProofFrame(stream, proof); err != nil {
+		reason := PeerVerificationNoProof
+		if errors.Is(err, errPeerProofMissing) || errors.Is(err, errPeerProofTooLarge) {
+			reason = PeerVerificationProveFailed
+		}
+		return fail(reason, err)
+	}
+	got, err := readPeerProofFrame(stream, w)
+	if err != nil {
+		return fail(PeerVerificationNoProof, err)
+	}
+	if err := callPeerHook(ctx, func() error { return v.Verify(ctx, chain, peer, got) }); err != nil {
+		return fail(PeerVerificationHookRefused, fmt.Errorf("verify: %w", err))
+	}
+	if err := stream.Close(); err != nil {
+		return fail(PeerVerificationNoProof, fmt.Errorf("close the proof stream: %w", err))
+	}
+	return nil
+}
+
+// verifyPeerInbound runs the acceptor's side of the peer-verification
+// exchange on conn: it waits for the handshake, refuses a connection that
+// used 0-RTT, accepts the first stream, reads the dialer's proof frame and
+// has v check it with the dialer value, and only then proves over the
+// acceptor value and writes its own proof frame, so a refused peer costs no
+// proof. ctx bounds every wait, hook calls included. A non-nil error is a
+// *PeerVerificationError; the caller closes conn with QUICErrPeerProof and
+// reads no other stream of it.
+func verifyPeerInbound(ctx context.Context, conn *quic.Conn, v PeerVerifier, w WireWindow) error {
+	fail := func(reason PeerVerificationReason, err error) error {
+		return &PeerVerificationError{Remote: conn.RemoteAddr().String(), Inbound: true, Reason: peerProofReason(ctx, reason, err), Err: err}
+	}
+	select {
+	case <-conn.HandshakeComplete():
+	case <-ctx.Done():
+		return fail(PeerVerificationTimedOut, fmt.Errorf("wait for the handshake: %w", ctx.Err()))
+	}
+	cs := conn.ConnectionState()
+	if cs.Used0RTT {
+		return fail(PeerVerificationZeroRTT, errPeerProofZeroRTT)
+	}
+	bindings, chain, err := peerProofInputs(cs.TLS)
+	if err != nil {
+		return fail(PeerVerificationNoBinding, err)
+	}
+	own, peer := bindings.forRole(false)
+	stream, err := conn.AcceptStream(ctx)
+	if err != nil {
+		return fail(PeerVerificationNoProof, fmt.Errorf("accept the proof stream: %w", err))
+	}
+	defer boundPeerProofStream(ctx, stream)()
+	got, err := readPeerProofFrame(stream, w)
+	if err != nil {
+		return fail(PeerVerificationNoProof, err)
+	}
+	if err := callPeerHook(ctx, func() error { return v.Verify(ctx, chain, peer, got) }); err != nil {
+		return fail(PeerVerificationHookRefused, fmt.Errorf("verify: %w", err))
+	}
+	var proof []byte
+	if err := callPeerHook(ctx, func() (hookErr error) {
+		proof, hookErr = v.Prove(ctx, own)
+		return hookErr
+	}); err != nil {
+		return fail(PeerVerificationProveFailed, fmt.Errorf("prove: %w", err))
+	}
+	if err := writePeerProofFrame(stream, proof); err != nil {
+		reason := PeerVerificationNoProof
+		if errors.Is(err, errPeerProofMissing) || errors.Is(err, errPeerProofTooLarge) {
+			reason = PeerVerificationProveFailed
+		}
+		return fail(reason, err)
+	}
+	if err := stream.Close(); err != nil {
+		return fail(PeerVerificationNoProof, fmt.Errorf("close the proof stream: %w", err))
+	}
+	return nil
+}
+
+// peerProofInputs reads the two exporter values and the peer's verified
+// chain, leaf first, from a connection's TLS state.
+func peerProofInputs(state tls.ConnectionState) (peerProofBindings, []*x509.Certificate, error) {
+	bindings, err := peerProofBindingsFor(state)
+	if err != nil {
+		return peerProofBindings{}, nil, err
+	}
+	if len(state.VerifiedChains) == 0 || len(state.VerifiedChains[0]) == 0 {
+		return peerProofBindings{}, nil, errPeerProofNoChain
+	}
+	return bindings, append([]*x509.Certificate(nil), state.VerifiedChains[0]...), nil
+}
+
+// peerProofReason refines the step's reason from its error: a frame too
+// large or of an unknown version, the peer's QUICErrPeerProof close, and a
+// done ctx each have their own reason.
+func peerProofReason(ctx context.Context, step PeerVerificationReason, err error) PeerVerificationReason {
+	var appErr *quic.ApplicationError
+	switch {
+	case errors.Is(err, errPeerProofTooLarge) && step == PeerVerificationNoProof:
+		return PeerVerificationProofTooLarge
+	case errors.Is(err, errPeerProofVersion):
+		return PeerVerificationUnknownVersion
+	case errors.As(err, &appErr) && appErr.Remote && appErr.ErrorCode == QUICErrPeerProof:
+		return PeerVerificationRefusedByPeer
+	case ctx.Err() != nil:
+		return PeerVerificationTimedOut
+	}
+	return step
+}
+
+// callPeerHook runs one hook call and waits for it no longer than ctx: a
+// hook that ignores ctx is left to finish on its own goroutine, and the
+// peer is refused at once. A panic in the hook is returned as an error.
+func callPeerHook(ctx context.Context, call func() error) error {
+	done := make(chan error, 1)
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				done <- fmt.Errorf("transport: peer verification hook panicked: %v", r)
+			}
+		}()
+		done <- call()
+	}()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return fmt.Errorf("transport: peer verification hook did not return: %w", ctx.Err())
+	}
+}
+
+// boundPeerProofStream makes every read and write on the proof stream end
+// when ctx is done, and returns the function that releases the bound.
+func boundPeerProofStream(ctx context.Context, stream *quic.Stream) func() {
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = stream.SetDeadline(deadline)
+	}
+	stop := context.AfterFunc(ctx, func() { _ = stream.SetDeadline(time.Now()) })
+	return func() { stop() }
+}
