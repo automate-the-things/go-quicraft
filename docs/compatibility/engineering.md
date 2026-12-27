@@ -611,20 +611,20 @@ directory. Nothing is installed on the host.
 
 An approved change is one line of `scripts/api-approved.txt`:
 `<base tag> <package> <apidiff line>`, for a change the owner approved before
-the final release of a major (#1706 adds `LogDB.RelocateNode` against
+v1.1.0, the first stable version (#1706 adds `LogDB.RelocateNode` against
 v1.0.0-rc.2). A line applies only against its own base tag and only while
-`VERSION` and that tag are pre-releases of the same `MAJOR.0.0`, so the final
-release honours none, and the next tag retires it. Planned
-([#1720](../plans/1720.md), slice 5): the pre-release cycle is every version below
-v1.1.0, the first stable one, so a line also applies while `VERSION` or its base
-tag is a `v1.1.0-rc.N`. A line for the current base that apidiff no longer
+`VERSION` and that tag are both pre-releases of a version up to and including
+v1.1.0, such as `1.1.0-rc.1` against `v1.0.0-rc.2`. A final version honours
+none, nor does a pre-release of a later version such as `1.1.1-rc.1`, and the
+next tag retires the line. A line for the current base that apidiff no longer
 reports fails the gate, so the list cannot outlive its change.
 
 A removed public package is an incompatible change, and a new one is a
 compatible change. `test/buildgates/api_check_test.go` runs the gate on a
 temporary module with a planted removal and proves the major 0 and major 1 rows
-with the bases `v0.23.0-alpha` and `v1.0.0`. The row with no reachable tag and a
-release-candidate base have no test.
+with the bases `v0.23.0-alpha` and `v1.0.0`, and the rule for approved changes
+with candidate and stable versions up to and after v1.1.0. The row with no
+reachable tag has no test.
 
 ## Identities and session policy across a restart
 
