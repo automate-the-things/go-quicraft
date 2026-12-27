@@ -15,6 +15,7 @@
 package raft
 
 import (
+	"errors"
 	"fmt"
 	"testing"
 
@@ -340,5 +341,127 @@ func TestQuorum_EmptyVotingSetDecidesNothing(t *testing.T) {
 	c.setSelfMembership(false)
 	if got := c.tallyVotes(); got != votePending {
 		t.Errorf("tallyVotes = %d with no voter listed, want votePending", got)
+	}
+}
+
+// policyCase asks a leader for one membership change. others are the members
+// beside the leader; want is the answer worked out by hand from the listed
+// voting members, nil when the change is accepted.
+type policyCase struct {
+	name   string
+	listed bool
+	others countShape
+	want   error
+}
+
+// newPolicyLeader returns the leader of the case, with the full-replica
+// majority rule on or off.
+func newPolicyLeader(t *testing.T, c policyCase, rule bool) (*raft, []uint64) {
+	t.Helper()
+	r, others := newUnlistedLeader(t, c.others, false)
+	if c.listed {
+		r.setSelfMembership(true)
+		if err := r.rebuildReplicaToBit(); err != nil {
+			t.Fatalf("rebuildReplicaToBit: %v", err)
+		}
+	}
+	r.requireFullReplicaMajority = rule
+	return r, others
+}
+
+// runPolicyCases asks each case's leader for the change that change builds.
+func runPolicyCases(t *testing.T, rule bool, cases []policyCase, change func(others []uint64) proto.ConfigChange) {
+	t.Helper()
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			r, others := newPolicyLeader(t, c, rule)
+			if err := r.validateConfigChangePolicy(change(others)); !errors.Is(err, c.want) {
+				t.Fatalf("answer = %v, want %v", err, c.want)
+			}
+		})
+	}
+}
+
+// TestPolicy_EnableFullReplicaMajorityCountsListedMembers turns the rule on: it
+// holds when the listed full replicas alone are a majority of the listed
+// voting members.
+func TestPolicy_EnableFullReplicaMajorityCountsListedMembers(t *testing.T) {
+	runPolicyCases(t, false, []policyCase{
+		{"unlisted, 1 full of 2", false, countShape{1, 1}, ErrBreaksFullReplicaMajority},
+		{"unlisted, 2 full of 3", false, countShape{2, 1}, nil},
+		{"unlisted, 2 full of 4", false, countShape{2, 2}, ErrBreaksFullReplicaMajority},
+		{"unlisted, 3 full of 5", false, countShape{3, 2}, nil},
+		{"listed, 2 full of 3", true, countShape{1, 1}, nil},
+		{"listed, 2 full of 4", true, countShape{1, 2}, ErrBreaksFullReplicaMajority},
+		{"listed, 3 full of 5", true, countShape{2, 2}, nil},
+	}, func([]uint64) proto.ConfigChange {
+		return proto.ConfigChange{Type: proto.UpdateWitnessPolicy, RequireFullReplicaMajority: true}
+	})
+}
+
+// TestPolicy_AddWitnessCountsListedMembers adds a witness with the rule on. The
+// names give the membership after the change.
+func TestPolicy_AddWitnessCountsListedMembers(t *testing.T) {
+	runPolicyCases(t, true, []policyCase{
+		{"unlisted, 1 full of 2", false, countShape{1, 0}, ErrBreaksFullReplicaMajority},
+		{"unlisted, 2 full of 3", false, countShape{2, 0}, nil},
+		{"unlisted, 2 full of 4", false, countShape{2, 1}, ErrBreaksFullReplicaMajority},
+		{"unlisted, 3 full of 5", false, countShape{3, 1}, nil},
+		{"unlisted, 3 full of 6", false, countShape{3, 2}, ErrBreaksFullReplicaMajority},
+		{"listed, 2 full of 3", true, countShape{1, 0}, nil},
+		{"listed, 2 full of 4", true, countShape{1, 1}, ErrBreaksFullReplicaMajority},
+		{"listed, 3 full of 5", true, countShape{2, 1}, nil},
+	}, func(others []uint64) proto.ConfigChange {
+		return proto.ConfigChange{Type: proto.AddWitness, ReplicaID: uint64(len(others)) + 2, Address: "new"}
+	})
+}
+
+// TestPolicy_RemoveFullReplicaCountsListedMembers removes a listed full replica
+// with the rule on. The names give the membership after the change.
+func TestPolicy_RemoveFullReplicaCountsListedMembers(t *testing.T) {
+	runPolicyCases(t, true, []policyCase{
+		{"unlisted, 1 full of 2", false, countShape{2, 1}, ErrBreaksFullReplicaMajority},
+		{"unlisted, 2 full of 3", false, countShape{3, 1}, nil},
+		{"unlisted, 2 full of 4", false, countShape{3, 2}, ErrBreaksFullReplicaMajority},
+		{"unlisted, 3 full of 5", false, countShape{4, 2}, nil},
+		{"listed, 1 full of 2", true, countShape{1, 1}, ErrBreaksFullReplicaMajority},
+		{"listed, 2 full of 3", true, countShape{2, 1}, nil},
+	}, func(others []uint64) proto.ConfigChange {
+		return proto.ConfigChange{Type: proto.RemoveNode, ReplicaID: others[0]}
+	})
+}
+
+// TestPolicy_VotingMemberLimitCountsListedMembers adds a voting member below
+// and at the limit on listed voting members, as a full replica and as a
+// witness.
+func TestPolicy_VotingMemberLimitCountsListedMembers(t *testing.T) {
+	for kind, change := range map[string]uint64{"full replica": proto.AddNode, "witness": proto.AddWitness} {
+		for _, c := range []struct {
+			name   string
+			listed bool
+			others int // listed voting members beside the leader
+			want   error
+		}{
+			{"unlisted, one below the limit", false, maxVotingMembers - 1, nil},
+			{"unlisted, at the limit", false, maxVotingMembers, ErrTooManyVotingMembers},
+			{"listed, one below the limit", true, maxVotingMembers - 2, nil},
+			{"listed, at the limit", true, maxVotingMembers - 1, ErrTooManyVotingMembers},
+		} {
+			t.Run(kind+" "+c.name, func(t *testing.T) {
+				// The leader starts listed, so the limit leaves room for
+				// one member less beside it; the last one joins after.
+				start := min(c.others, maxVotingMembers-1)
+				r, _ := newPolicyLeader(t, policyCase{listed: c.listed, others: countShape{voters: start}}, false)
+				for id := uint64(start) + 2; id < uint64(c.others)+2; id++ {
+					r.remotes[id] = newRemote(r.log.lastIndex()+1, maxInflightMsgs)
+				}
+				err := r.validateConfigChangePolicy(proto.ConfigChange{
+					Type: change, ReplicaID: uint64(c.others) + 2, Address: "new",
+				})
+				if !errors.Is(err, c.want) {
+					t.Fatalf("answer = %v with %d other listed voting members, want %v", err, c.others, c.want)
+				}
+			})
+		}
 	}
 }
