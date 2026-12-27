@@ -315,7 +315,7 @@ func workflowMakeTargets(root string) ([]string, error) {
 }
 
 // untargetedBuildTags names every quicraft_* tag under root that no recipe
-// in root's Makefile runs, sorted, with a file carrying it.
+// in root's Makefile a workflow reaches runs, sorted, with a file carrying it.
 func untargetedBuildTags(root string) ([]string, error) {
 	tags, err := treeBuildTags(root)
 	if err != nil {
@@ -340,8 +340,8 @@ func untargetedBuildTags(root string) ([]string, error) {
 }
 
 // TestEveryBuildTagIsRunByATarget fails when a quicraft_* build tag in the
-// tree has no Makefile recipe that runs it: a tagged test no target runs is
-// a test CI never runs (#1465).
+// tree has no Makefile recipe that runs it and that a workflow reaches: a
+// tagged test no such target runs is a test CI never runs (#1465).
 func TestEveryBuildTagIsRunByATarget(t *testing.T) {
 	missing, err := untargetedBuildTags(repoRoot)
 	if err != nil {
