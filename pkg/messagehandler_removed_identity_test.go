@@ -28,17 +28,16 @@ import (
 // private key, so it authenticates normally and evades its own tombstone by
 // naming a different replica ID. TestHandleMessage_RemovedReplicaCannotBypass-
 // ItsTombstoneWithAForgedFrom covers the case where the forged ID names a LIVE
-// member — the sender binding refuses that on the identity mismatch.
+// member — the sender binding refuses that.
 //
-// What NOTHING refused, before proto.Membership.RemovedIdentities existed, is a
-// forged ID the configuration does not name AT ALL. That verdict
-// (dropUnknownMember) is deliberately DOWNGRADED for the leader-originated
-// class, because a replica whose configuration lags cannot yet name the leader
-// that would bring it up to date, and refusing there wedges the shard (round
-// 10). So a removed replica sending Replicate{From: <unnamed ID>} under its own
-// real certificate was accepted, made this replica adopt a higher term, and made
-// it name the attacker leader for an election timeout — from a host the shard
-// had explicitly ejected.
+// The other shape is a forged ID the configuration does not name AT ALL. The
+// sender binding refuses that too (dropUnknownMember), for every message type,
+// unless the pending configuration or the operator's anchor names the sender.
+// Before the binding runs, proto.Membership.RemovedIdentities lets the receive
+// path refuse the authenticated identity itself, whichever ID it claims. An
+// accepted Replicate{From: <unnamed ID>} would make this replica adopt a higher
+// term and name the attacker leader for an election timeout — from a host the
+// shard had explicitly ejected.
 //
 // The tests below drive that exact shape. The attacker holds a REAL certificate
 // and a REAL identity; the only thing it changes is which replica ID it claims.
@@ -70,16 +69,17 @@ func tombstonedShardMembership() proto.Membership {
 // TestHandleMessage_RemovedIdentityCannotEvadeItsTombstoneByRenamingItself is
 // the attacker test. Replica 9 was removed. It reconnects with its own,
 // genuinely valid certificate — nothing about the TLS handshake is wrong — and
-// claims a replica ID the configuration does not name, which is the one verdict
-// the leader-originated class admits. Every such message must be dropped.
+// claims its own replica ID, a live member's, and one the configuration does not
+// name. Every such message must be dropped.
 func TestHandleMessage_RemovedIdentityCannotEvadeItsTombstoneByRenamingItself(t *testing.T) {
 	const removedAddr = "127.0.0.1:5009"
 	// The attacker's REAL credentials: its own address, its own keypair.
 	attacker := certCoveringAs(removedIdentity, removedAddr)
 
-	// Every claimed ID it could pick. 9 is its own (the claimed-From check
-	// catches that one); 2 is a live member (the sender binding catches that
-	// one); 77 is named by nothing, which is the gap.
+	// Every kind of ID it could claim. 9 is its own (the claimed-From check
+	// catches that one); 2 is a live member and 77 is named by nothing (the
+	// authenticated-identity check catches both, and the sender binding behind
+	// it would refuse them too).
 	for _, claimed := range []uint64{9, 2, 77} {
 		for _, msgType := range []uint64{proto.Replicate, proto.Heartbeat, proto.HeartbeatResp} {
 			t.Run(proto.MessageTypeName(msgType)+"/from-"+strconv.FormatUint(claimed, 10), func(t *testing.T) {
