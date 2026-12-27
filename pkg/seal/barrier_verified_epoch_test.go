@@ -302,6 +302,124 @@ func TestBarrier_VerifiedEpochHook_PanicReleasesTheLock(t *testing.T) {
 	}
 }
 
+// recoverFrom runs f and returns the value it panicked with, nil for none.
+func recoverFrom(f func()) (value any) {
+	defer func() { value = recover() }()
+	f()
+	return nil
+}
+
+// trackerPanics arms a barrier with a tracker that panics when a rotation
+// resets it, by the value it panics with.
+var trackerPanics = map[string]func(*Barrier){
+	"counter reset": func(b *Barrier) { b.invocations = panickingCounter{b.invocations} },
+	"tracker clear": func(b *Barrier) { b.nonceTracker = panickingTracker{b.nonceTracker} },
+}
+
+// TestBarrier_VerifiedEpochHook_TrackerPanicReportsTheEpoch pins that a
+// rotation whose epoch is committed reports it once, under the write lock, also
+// when a caller's tracker panics afterwards, and that the caller gets the
+// tracker's panic whatever the hook does.
+func TestBarrier_VerifiedEpochHook_TrackerPanicReportsTheEpoch(t *testing.T) {
+	for want, arm := range trackerPanics {
+		for outcome, finish := range map[string]func() error{
+			"hook returns nil": func() error { return nil },
+			"hook fails":       func() error { return errors.New("epoch record is not writable") },
+			"hook panics":      func() error { panic("hook panic") },
+		} {
+			t.Run(want+"/"+outcome, func(t *testing.T) {
+				ctx := context.Background()
+				s := testStrategy(t)
+				defer s.Close()
+
+				probe := &lockProbe{}
+				cfg := (&verifiedEpochRecorder{}).config()
+				cfg.VerifiedEpochHook = func(epoch uint64) error {
+					_ = probe.hook(epoch)
+					return finish()
+				}
+				b := MustNewBarrier(cfg)
+				probe.b = b
+				if err := b.Initialize(ctx, s, Credentials{}); err != nil {
+					t.Fatalf("Initialize failed: %v", err)
+				}
+				arm(b)
+
+				if got := recoverFrom(func() { _, _ = b.Rotate(ctx) }); got != want {
+					t.Errorf("Rotate panicked with %v, want the tracker's %q", got, want)
+				}
+				if !slices.Equal(probe.verified, []uint64{2}) {
+					t.Errorf("VerifiedEpochHook saw %v, want [2]", probe.verified)
+				}
+				if len(probe.unlocked) != 0 {
+					t.Errorf("VerifiedEpochHook ran without the write lock for %v", probe.unlocked)
+				}
+				if !b.mu.TryLock() {
+					t.Fatal("the barrier's lock is still held after the tracker panicked")
+				}
+				b.mu.Unlock()
+				if got := b.CurrentEpoch(); got != 2 {
+					t.Fatalf("epoch after the tracker panicked = %d, want 2", got)
+				}
+			})
+		}
+	}
+}
+
+// TestBarrier_VerifiedEpochHook_PanicBeforeTheCommitReportsNothing pins that a
+// rotation that panics before its epoch is committed calls no hook.
+func TestBarrier_VerifiedEpochHook_PanicBeforeTheCommitReportsNothing(t *testing.T) {
+	ctx := context.Background()
+	s := testStrategy(t)
+	defer s.Close()
+
+	rec := &verifiedEpochRecorder{}
+	cfg := rec.config()
+	cfg.StatePersister = func(*SealedRootKey) error { panic("persister panic") }
+	b := MustNewBarrier(cfg)
+	if err := b.Initialize(ctx, s, Credentials{}); err != nil {
+		t.Fatalf("Initialize failed: %v", err)
+	}
+	if got := recoverFrom(func() { _, _ = b.Rotate(ctx) }); got != "persister panic" {
+		t.Fatalf("Rotate panicked with %v, want the persister's panic", got)
+	}
+	if got := b.CurrentEpoch(); got != 1 || len(rec.verified) != 0 {
+		t.Fatalf("epoch = %d, VerifiedEpochHook saw %v; want epoch 1 and nothing reported", got, rec.verified)
+	}
+	if !b.mu.TryLock() {
+		t.Fatal("the barrier's lock is still held after the persister panicked")
+	}
+	b.mu.Unlock()
+}
+
+// TestBarrier_VerifiedEpochHook_UnsealTrackerPanicReportsNothing pins that the
+// rotation Unseal makes at a restart stays unreported when a tracker panics
+// after its commit.
+func TestBarrier_VerifiedEpochHook_UnsealTrackerPanicReportsNothing(t *testing.T) {
+	for want, arm := range trackerPanics {
+		t.Run(want, func(t *testing.T) {
+			s := testStrategy(t)
+			defer s.Close()
+			blob := sealedBlobForVerifiedEpochTest(t, s)
+
+			rec := &verifiedEpochRecorder{}
+			b := MustNewBarrier(rec.config())
+			if err := b.SetSealedRootKey(blob); err != nil {
+				t.Fatalf("SetSealedRootKey failed: %v", err)
+			}
+			arm(b)
+			got := recoverFrom(func() { _ = b.Unseal(context.Background(), s, Credentials{}) })
+			if got != want {
+				t.Fatalf("Unseal panicked with %v, want the tracker's %q", got, want)
+			}
+			if epoch := b.CurrentEpoch(); epoch != blob.Epoch+1 || len(rec.verified) != 0 {
+				t.Fatalf("epoch = %d, VerifiedEpochHook saw %v; want epoch %d and nothing reported",
+					epoch, rec.verified, blob.Epoch+1)
+			}
+		})
+	}
+}
+
 // verifiedEpochCountingOffConfig is rec.config with invocation counting off,
 // so a successful Unseal keeps the loaded epoch instead of rotating off it.
 func verifiedEpochCountingOffConfig(rec *verifiedEpochRecorder) BarrierConfig {
