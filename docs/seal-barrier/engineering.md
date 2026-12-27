@@ -267,7 +267,7 @@ Uninitialized ──Initialize()──▶ Unsealed ──Seal()──▶ Sealed
 |---|---|---|
 | `Initialize` | Uninitialized | root key + salt generated, epoch-1 DEK derived, `HKDFVersion`/`Algorithm`/`LoadGeneration=1`/`StateMAC` stamped. **Does not call `StatePersister`.** A failed `Initialize` leaves the barrier uninitialized with no claimed load generation and no context binding, so it can be retried or a stored sealed key loaded. |
 | `SetSealedRootKey` | any | blob validated and adopted; Sealed if it was Uninitialized |
-| `Unseal` | Sealed | root key unwrapped, `StateMAC` verified **before deriving any DEK**, blob claimed (`LoadGeneration+1`), DEKs re-derived for every known epoch, invocation budget re-established |
+| `Unseal` | Sealed | root key unwrapped, `StateMAC` verified **before deriving any DEK**, blob claimed (`LoadGeneration` one above both the blob's and the highest this barrier has held), DEKs re-derived for every known epoch, invocation budget re-established |
 | `Seal` | Unsealed | every key reference dropped; delegated encryptor cleared; `binding` reset to `ContextBindingUnresolved` |
 | `Reset` | Sealed, not superseded, **an uncompleted first boot** (root key from this process's `Initialize`, no `SetSealedRootKey` since, epoch never advanced past 1), no epoch pinned in flight | Uninitialized: any remaining key enclave destroyed; in-memory sealed blob, salt, epoch, `KnownEpochs`, DEK/AEAD maps, load generation and backoff counters cleared; invocation counter reset and nonce tracker cleared. **Does not call `StatePersister`**; any persisted blob is the caller's to remove. `Initialize` may then run again and produces an unrelated root key and salt. |
 
@@ -391,10 +391,13 @@ Non-nil blob → `Epoch > 0` → rollback floor (`max(MinEpoch, verified)`,
 where `verified` is the highest epoch a root key has verified in this process) →
 32-byte `Salt` → `len(KnownEpochs) <= MaxKnownEpochs` → no epoch `0` and none
 above `Epoch` in `KnownEpochs` → `Epoch` present in `KnownEpochs` →
-`HKDFVersion` equal to `HKDFV2` → `Algorithm` agreement → on an unsealed
-barrier only: the blob's `StateMAC` under the loaded root key
-(`ErrLiveReloadKeyChange`) → the load-generation fence → `Epoch`, `Salt` and
-`HKDFVersion` unchanged (`ErrLiveReloadKeyChange`).
+`HKDFVersion` equal to `HKDFV2` (`ErrUnsupportedHKDFVersion`; on an unsealed
+barrier the error also matches `ErrLiveReloadKeyChange`) → `Algorithm` agreement
+→ on an unsealed barrier only: the blob's `StateMAC` present, then verified under
+the loaded root key (`ErrLiveReloadKeyChange`) → the load-generation fence →
+`Epoch` and `Salt` unchanged (`ErrLiveReloadKeyChange`) → a blob below the
+claimed `LoadGeneration` re-stamped with the claim and written through the
+`StatePersister`, when one is configured (`*StatePersistError{Op: "claim"}`).
 
 Epoch `0` is rejected because accepting it is not inert: `Unseal` would derive
 and install a full epoch-0 DEK, the forced rotation would persist it durably, no
@@ -592,8 +595,11 @@ that one with `errors.As`. Match the rest with `errors.Is` / `errors.As`.
 - **`RequireContextAAD`** refuses at `Initialize`/`Unseal`, not at first write.
 - **`RequireFIPS`** refuses at `NewBarrier`.
 - **A missing `StateMAC`** refuses `Unseal` (`ErrSealedStateUnauthenticated`).
-  `SetSealedRootKey` does not check it, because the root key is not available
-  yet; `StrategyNone` has no root key and no MAC.
+  A sealed barrier has no root key yet, so its `SetSealedRootKey` does not check
+  the tag; an unsealed one checks it before it adopts anything and refuses a
+  blob without a tag, before it opens the root key, with
+  `ErrLiveReloadKeyChange` (which also matches `ErrSealedStateUnauthenticated`).
+  `StrategyNone` has no root key and no MAC.
 - **A superseded barrier** refuses to encrypt permanently, and cannot launder
   the state by re-sealing.
 - **An unpersisted rotation or purge** aborts rather than committing.

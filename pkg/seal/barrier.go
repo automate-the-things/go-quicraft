@@ -306,8 +306,8 @@ type Barrier struct {
 	firstBoot bool
 
 	// loadGeneration is the LoadGeneration this barrier CLAIMED — stamped by
-	// Initialize (1) or written by the claim step in Unseal (loaded + 1). It is
-	// the number a later observation is compared against, and it is guarded by
+	// Initialize (1) or written by the claim step in Unseal (one above the
+	// higher of the loaded generation and this field). It is the number a later observation is compared against, and it is guarded by
 	// b.mu like the rest of the sealed state.
 	loadGeneration uint64
 
@@ -900,8 +900,9 @@ func abandonedWithoutVerdict(ctx context.Context, err error) bool {
 // deployment that never purges walks toward MaxKnownEpochs; the engine's
 // retention-driven purge is what keeps the set bounded.
 //
-// Unseal also CLAIMS the blob: it writes back SealedRootKey.LoadGeneration + 1
-// through the StatePersister before the barrier will encrypt, so a later loader
+// Unseal also CLAIMS the blob: it writes back a SealedRootKey.LoadGeneration one
+// above both the blob's and the highest this barrier has held, through the
+// StatePersister before the barrier will encrypt, so a later loader
 // can tell that this one was here. The claim is what makes ErrBarrierSuperseded
 // possible; see claimLoadGenerationLocked for what it does and does not detect,
 // and for the modes (delegated, no-encryption, no persister) in which it is
@@ -1267,7 +1268,8 @@ func (b *Barrier) unsealWithRootKey(ctx context.Context, strategy SealingStrateg
 }
 
 // claimLoadGenerationLocked takes ownership of the sealed blob by writing back
-// LoadGeneration + 1, and is what lets a later loader discover that this
+// a LoadGeneration one above both the blob's and the highest this barrier has
+// held, and is what lets a later loader discover that this
 // barrier was here. The caller must hold b.mu and must pass the plaintext root
 // key, which is needed to re-stamp the metadata MAC over the new generation.
 //
@@ -1319,7 +1321,9 @@ func (b *Barrier) claimLoadGenerationLocked(rootKey []byte) error {
 		return nil
 	}
 
-	claim := b.sealed.LoadGeneration + 1
+	// Above the highest generation this barrier has held as well: a sealed
+	// reload may have loaded a blob from before its own last claim.
+	claim := max(b.sealed.LoadGeneration, b.loadGeneration) + 1
 
 	// Persist a private copy first, exactly as Rotate does: the live state must
 	// not advance to a claim that never reached storage, or this barrier would
@@ -2490,6 +2494,10 @@ func (b *Barrier) rotateLocked(ctx context.Context) (uint64, error) {
 	// under the held write lock. After this point the NEW key is active and the
 	// rotation has succeeded; the trackers below are reset against the new epoch.
 	b.epoch = newEpoch
+	// The persister reported the new state durable and the root key stamped its
+	// StateMAC: the new epoch is verified. The floor rises with the epoch,
+	// before the caller's trackers run below.
+	b.raiseVerifiedEpochFloorLocked(newEpoch)
 	// An epoch above the first exists; Reset may no longer drop the floor.
 	b.firstBoot = false
 	b.currentDEK = dekPK
@@ -2525,10 +2533,6 @@ func (b *Barrier) rotateLocked(ctx context.Context) (uint64, error) {
 				"from_epoch", oldEpoch, "to_epoch", newEpoch, "tracker", "nonce", "op", "clear", "error", cerr)
 		}
 	}
-
-	// The persister reported the new state durable and the root key stamped
-	// its StateMAC: the new epoch is verified.
-	b.raiseVerifiedEpochFloorLocked(newEpoch)
 
 	slog.Info("key rotated", "from_epoch", oldEpoch, "to_epoch", newEpoch, "algorithm", b.config.Algorithm.String())
 	return newEpoch, nil
@@ -3089,18 +3093,27 @@ func (b *Barrier) verifySealedStateMAC(rootKey []byte) error {
 	return b.verifyStateMACOf(rootKey, b.sealed, "unseal")
 }
 
+// requireStateMAC refuses a blob that carries no metadata tag, which needs no
+// root key to judge; op names the refused operation in the log.
+func (b *Barrier) requireStateMAC(s *SealedRootKey, op string) error {
+	if len(s.StateMAC) != 0 {
+		return nil
+	}
+	slog.Error("quicraft/seal: sealed root key refused; it carries no metadata MAC",
+		"op", op,
+		"epoch", s.Epoch,
+		"deployment_id", b.config.DeploymentID,
+		"remedy", "restore the genuine sealed state; wipe and reseal only a blob in a format this build does not read",
+	)
+	return ErrSealedStateUnauthenticated
+}
+
 // verifyStateMACOf checks s's metadata tag against rootKey; op names the
 // refused operation in the log. See verifySealedStateMAC for why a blob with no
 // tag is refused. The caller must hold b.mu.
 func (b *Barrier) verifyStateMACOf(rootKey []byte, s *SealedRootKey, op string) error {
-	if len(s.StateMAC) == 0 {
-		slog.Error("quicraft/seal: sealed root key refused; it carries no metadata MAC",
-			"op", op,
-			"epoch", s.Epoch,
-			"deployment_id", b.config.DeploymentID,
-			"remedy", "restore the genuine sealed state; wipe and reseal only a blob in a format this build does not read",
-		)
-		return ErrSealedStateUnauthenticated
+	if err := b.requireStateMAC(s, op); err != nil {
+		return err
 	}
 	want, err := sealedStateMAC(rootKey, b.config.DeploymentID, s)
 	if err != nil {
@@ -3141,6 +3154,11 @@ func (b *Barrier) verifyLiveReloadLocked(s *SealedRootKey, op string) (checked b
 	if b.state != barrierUnsealed || b.plaintextMode {
 		return false, nil
 	}
+	// A blob without a tag fails the check whatever the root key is, so it is
+	// refused before the key is needed.
+	if err := b.requireStateMAC(s, op); err != nil {
+		return true, err
+	}
 	if b.rootKey == nil {
 		return false, ErrNoRootKeyAvailable
 	}
@@ -3179,7 +3197,8 @@ func (b *Barrier) verifyLiveReloadLocked(s *SealedRootKey, op string) (checked b
 // and the cause, except the superseding one below, which does change the
 // barrier.
 //
-// When the root key cannot be opened the check decides nothing. The open
+// A blob without a StateMAC is refused before the root key is opened. For a
+// tagged blob, a root key that cannot be opened decides nothing. The open
 // reads only this barrier's own enclave and never the blob, so the blob
 // cannot cause that failure. If the blob then names a generation above this
 // barrier's claim, the barrier fails closed and marks itself superseded, the
@@ -3408,10 +3427,13 @@ func StampSealedStateMACWithRootKey(rootKey []byte, deploymentID uint64, sealed 
 // the unsealed barrier cannot open its own root key the reload is refused, and
 // a blob naming a higher LoadGeneration still supersedes the barrier: it fails
 // closed rather than keep writing beside a possible second writer. An
-// authenticated blob that changes Epoch, Salt or HKDFVersion is refused with
-// ErrLiveReloadKeyChange (the barrier keeps the keys Unseal derived; seal
+// authenticated blob that changes Epoch or Salt, and any blob that names another
+// HKDFVersion (the error then also matches ErrUnsupportedHKDFVersion), is refused
+// with ErrLiveReloadKeyChange (the barrier keeps the keys Unseal derived; seal
 // first), and one below the barrier's claimed LoadGeneration is retained with
-// the claimed generation, re-stamped.
+// the claimed generation, re-stamped, after the StatePersister (when one is
+// configured) has written that copy; when the write fails the reload is refused
+// with *StatePersistError and the barrier is unchanged.
 //
 // The argument is COPIED. The barrier retains the copy and writes backoff state
 // into it, so an embedder may reuse or mutate its decode buffer afterwards
@@ -3505,7 +3527,11 @@ func (b *Barrier) SetSealedRootKey(sealed *SealedRootKey) error {
 	// than failing later with an opaque decryption error.
 	// A blob naming the retired v1 layout, or none at all (0), is refused the
 	// same way: this build derives under currentHKDFVersion only.
+	// On an unsealed barrier it also changes the active key's derivation.
 	if sealed.HKDFVersion != currentHKDFVersion {
+		if b.changesActiveKeyLocked(sealed) {
+			return fmt.Errorf("%w: %w", ErrLiveReloadKeyChange, ErrUnsupportedHKDFVersion)
+		}
 		return ErrUnsupportedHKDFVersion
 	}
 
@@ -3549,19 +3575,12 @@ func (b *Barrier) SetSealedRootKey(sealed *SealedRootKey) error {
 	// and persistBackoffState would write into the caller's live struct.
 	sealed = cloneSealedRootKey(sealed)
 
-	// A verified blob below this barrier's claim is its own older state. Carry
-	// the claim into the retained copy and re-stamp it, so the next Rotate or
-	// backoff write persists the claimed generation rather than the older one:
-	// otherwise the next loader could claim this barrier's generation again
-	// and both would keep writing. Restamping first leaves the barrier
-	// unchanged when the root key cannot be opened.
+	// A verified blob below this barrier's claim is its own older state. The
+	// claim is carried into the retained copy and made durable before the copy
+	// is adopted, so every loader of the persisted state claims above it.
 	if verified && sealed.LoadGeneration < b.loadGeneration {
-		sealed.LoadGeneration = b.loadGeneration
-		ctx, cancel := context.WithTimeout(context.Background(), liveReloadOpenTimeout)
-		macErr := b.restampStateMACFromEnclaveLocked(ctx, sealed)
-		cancel()
-		if macErr != nil {
-			return macErr
+		if err := b.carryClaimLocked(sealed); err != nil {
+			return err
 		}
 	}
 	b.sealed = sealed
@@ -3617,6 +3636,33 @@ func (b *Barrier) SetSealedRootKey(sealed *SealedRootKey) error {
 
 	if b.state == barrierUninitialized {
 		b.state = barrierSealed
+	}
+	return nil
+}
+
+// carryClaimLocked raises sealed, a private copy of a verified blob below this
+// barrier's claim, to the claimed load generation, re-stamps it and hands it to
+// the StatePersister when one is configured. On an error the barrier is
+// unchanged and sealed must not be adopted. The caller must hold b.mu (write
+// lock).
+func (b *Barrier) carryClaimLocked(sealed *SealedRootKey) error {
+	sealed.LoadGeneration = b.loadGeneration
+	ctx, cancel := context.WithTimeout(context.Background(), liveReloadOpenTimeout)
+	defer cancel()
+	if err := b.restampStateMACFromEnclaveLocked(ctx, sealed); err != nil {
+		return err
+	}
+	persist := b.config.StatePersister
+	if persist == nil {
+		return nil
+	}
+	if err := persist(cloneSealedRootKey(sealed)); err != nil {
+		slog.Error("quicraft/seal: live reload refused; the load-generation claim was not persisted",
+			"epoch", sealed.Epoch,
+			"claim", sealed.LoadGeneration,
+			"error", err,
+		)
+		return &StatePersistError{Op: "claim", Epoch: sealed.Epoch, Err: err}
 	}
 	return nil
 }
