@@ -245,8 +245,6 @@ func goInvocationTags(line string) []string {
 	return out
 }
 
-// workflowMakeTargets returns every target a workflow under root's
-// .github/workflows runs with make, outside comment lines, sorted.
 // workflowRunKey matches a step's run key: the indentation up to the key
 // (with a list item's "- "), and the value on the key's line.
 var workflowRunKey = regexp.MustCompile(`^(\s*(?:-\s+)?)run:(?:\s+(.*))?$`)
@@ -287,6 +285,8 @@ func workflowRunLines(body string) []string {
 	return out
 }
 
+// workflowMakeTargets returns every target a workflow under root's
+// .github/workflows runs with make, outside comment lines, sorted.
 func workflowMakeTargets(root string) ([]string, error) {
 	files, err := filepath.Glob(filepath.Join(root, ".github", "workflows", "*.y*ml"))
 	if err != nil {
