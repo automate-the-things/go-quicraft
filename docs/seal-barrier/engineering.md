@@ -503,8 +503,8 @@ them, so the backoff does not bind someone who can edit the blob.
 Backoff is measured against the wall clock, so a backward clock step could
 otherwise lock a node out permanently; `Unseal` treats negative elapsed time as
 satisfying the delay and re-anchors `lastFailedAt` to now. The new time is held
-in memory and stored with the claim or with a counted failure, so an `Unseal`
-that ends in neither writes nothing.
+in memory and stored with the claim or with a counted failure. An `Unseal`
+refused before the claim with no failure counted writes nothing.
 
 Four things deliberately do not count as a failed attempt: a `StateMAC`
 verification failure, a superseded barrier, in no-encryption mode the empty
