@@ -3120,7 +3120,8 @@ inside `RemoveData`: its handler must not call `Close`, which waits for that `Re
 import or remove the same shard, which is locked until `RemoveData` returns. The dispatcher's queue is bounded: when it is full, a leader
 change or readiness notification is re-published on the next tick, and any
 other dispatched notification is dropped and logged at ERROR
-(`listener notification dropped`, naming the event). Other callbacks run synchronously with the operation that produced
+(`listener notification dropped`, naming the event; `campaign notification dropped` for
+`OnCampaignLaunched` and `shard failure notification dropped` for `OnShardFailed`). Other callbacks run synchronously with the operation that produced
 them; connection and snapshot-transfer callbacks run on a helper goroutine that the
 transport waits for. Every callback must return promptly. `OnNodeUnloaded` runs inside the
 `StopShard` or `StopReplica` that `Close` waits for, and `OnNodeDeleted` inside
@@ -3192,7 +3193,7 @@ Failure events:
 
 | Callback | Payload | Fired when |
 |---|---|---|
-| `OnShardFailed` | `ShardFailedInfo` | the shard's failure latch tripped, once per shard incarnation, reporting the failure that tripped it; failures that race it are not reported again. Causes: SM error or panic, commit or save-state failure, a step-worker `GetUpdate` error, a snapshot recovery that failed or panicked once the state machine's `RecoverFromSnapshot` was invoked, a recovery whose every re-driven attempt was rejected before the restore (`*SnapshotRecoveryExhaustedError`), a corrupt committed config entry. The shard is offline until reloaded. Not fired for a failed snapshot save, which leaves the shard running (it is logged and returned to the `RequestSnapshot` caller), for a recovery that failed before `RecoverFromSnapshot` was invoked while attempts remain (rejected through `OnSnapshotRejected` and re-driven), nor when the engine declines a stale snapshot recovery, since the shard is already past that snapshot |
+| `OnShardFailed` | `ShardFailedInfo` | the shard's failure latch tripped, once per shard incarnation, reporting the failure that tripped it; failures that race it are not reported again. Causes: SM error or panic, commit or save-state failure, a step-worker `GetUpdate` error, a step-worker panic while installing a received snapshot, a received snapshot the log store could not record, a snapshot recovery that failed or panicked once the state machine's `RecoverFromSnapshot` was invoked, a recovery whose every re-driven attempt was rejected before the restore (`*SnapshotRecoveryExhaustedError`), a corrupt committed config entry. The shard is offline until reloaded. Not fired for a failed snapshot save, which leaves the shard running (it is logged and returned to the `RequestSnapshot` caller), for a recovery that failed before `RecoverFromSnapshot` was invoked while attempts remain (rejected through `OnSnapshotRejected` and re-driven), nor when the engine declines a stale snapshot recovery, since the shard is already past that snapshot |
 | `OnLogDBDiskWarning` | `DiskInfo` | usage of the WAL's filesystem crossed 85% of `HostConfig.MaxWALDiskSize`; requires `MaxWALDiskSize > 0` |
 | `OnLogDBDiskFull` | `DiskInfo` | usage of the WAL's filesystem reached 90% of `MaxWALDiskSize` (the proposal gate, sampled every 10 proposals) or 95% (the WAL, sampled every 100 writes), whichever comes first; fires once per crossing. From 90% new proposals and snapshot imports are refused with `ErrDiskFull` and `HealthCheck` reports `DiskOK` false until a sample sees usage below 90%; at 95% the WAL refuses writes, and a shard whose write is refused fails (`OnShardFailed`) and stays offline until it is reloaded. Requires `MaxWALDiskSize > 0` |
 
@@ -3246,7 +3247,8 @@ shards cannot be listed; empty does not mean that no shard is affected.
 `*SnapshotError`, `*SnapshotRecoveryExhaustedError` or `*CorruptConfigEntryError`;
 match it with `errors.As`. Their causes are listed under [Errors](#errors). A
 step-worker `GetUpdate` failure delivers the Raft log's own error, such as
-`logdb.ErrCompacted` or `logdb.ErrUnavailable`; match it with `errors.Is`.
+`logdb.ErrCompacted` or `logdb.ErrUnavailable`; match it with `errors.Is`. A
+received snapshot the log store could not record delivers the log store's own error.
 
 ## Information types
 
@@ -3365,7 +3367,7 @@ type NodeHostInfoOption struct {
 type NodeHostInfo struct {
     RaftAddress   string           `json:"raft_address"`
     ShardInfoList []ShardInfo      `json:"shard_info_list"`
-    LogInfo       []logdb.NodeInfo `json:"log_info,omitempty"` // nil with SkipLogInfo, and when the log store cannot list its shards (the error is not reported)
+    LogInfo       []logdb.NodeInfo `json:"log_info,omitempty"` // nil with SkipLogInfo, and when the log store cannot list its replicas (the error is logged at WARN)
 }
 
 type LogRange struct {
