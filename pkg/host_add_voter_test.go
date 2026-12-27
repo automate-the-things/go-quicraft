@@ -201,19 +201,7 @@ func resultOf(ctx context.Context, t *testing.T, rs *RequestState) error {
 func TestAddNode_NewServerIsNonVotingUntilCaughtUp(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), addVoterWait)
 	defer cancel()
-	h := newTestHost(t)
-	scfg := testShardConfig(1, 1)
-	scfg.CheckQuorum = config.BoolPtr(false)
-	scfg.ElectionRTT, scfg.HeartbeatRTT = 1000, 100
-	if err := h.StartShard(map[uint64]string{1: "127.0.0.1:5000"}, false, testCreateFunc, scfg); err != nil {
-		t.Fatalf("StartShard: %v", err)
-	}
-	if !waitUntil(addVoterWait, func() bool {
-		info, err := h.ShardInfo(1)
-		return err == nil && info.IsLeader
-	}) {
-		t.Fatal("the shard elected no leader")
-	}
+	h := startLoneVoter(t)
 	const behind = 20
 	for range behind {
 		if _, err := h.SyncPropose(ctx, 1, []byte("before")); err != nil {
@@ -445,6 +433,140 @@ func TestAddNode_StaleConfigChangeIndexAddsNothing(t *testing.T) {
 
 // TestAddNode_NewVoterVotesAtOnce adds a third voter and stops the leader. The
 // two that are left need each other's vote to elect one.
+// startLoneVoter starts shard 1 with one voter on a host without a transport.
+// Its election timeout is long, so a server that does not answer is waited for.
+func startLoneVoter(t *testing.T) *Host {
+	t.Helper()
+	h := newTestHost(t)
+	scfg := testShardConfig(1, 1)
+	scfg.CheckQuorum = config.BoolPtr(false)
+	scfg.ElectionRTT, scfg.HeartbeatRTT = 1000, 100
+	if err := h.StartShard(map[uint64]string{1: "127.0.0.1:5000"}, false, testCreateFunc, scfg); err != nil {
+		t.Fatalf("StartShard: %v", err)
+	}
+	if !waitUntil(addVoterWait, func() bool {
+		info, err := h.ShardInfo(1)
+		return err == nil && info.IsLeader
+	}) {
+		t.Fatal("the shard elected no leader")
+	}
+	return h
+}
+
+// TestAddNode_PromotionKeepsTheGuard promotes a replica that already is an
+// observer. The promotion is the first change of the call, so the caller's
+// index guards it until it is appended: a change that commits during the
+// catch-up refuses it.
+func TestAddNode_PromotionKeepsTheGuard(t *testing.T) {
+	const addr = "127.0.0.1:6002"
+	for _, tc := range []struct {
+		name string
+		// request asks for the promotion at the configuration read before it and
+		// returns the index it named.
+		request func(ctx context.Context, t *testing.T, h *Host, current uint64) (*RequestState, uint64, error)
+	}{
+		{"index above 0", func(ctx context.Context, _ *testing.T, h *Host, current uint64) (*RequestState, uint64, error) {
+			rs, err := h.RequestAddNode(ctx, 1, 2, addr, current)
+			return rs, current, err
+		}},
+		{"bound index 0", func(ctx context.Context, t *testing.T, h *Host, _ uint64) (*RequestState, uint64, error) {
+			// The add of the observer moved the index on, so the call enters
+			// after the check that would refuse it at once.
+			ns, err := h.getNode(1)
+			if err != nil {
+				t.Fatalf("getNode: %v", err)
+			}
+			rs, err := h.startVoterAdd(ctx, ns, h.engine.GetNode(1), proto.ConfigChange{
+				Type: proto.AddNode, ReplicaID: 2, Address: addr, MustMatchConfigChangeID: true,
+			}, func() {}, false)
+			return rs, 0, err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), addVoterWait)
+			defer cancel()
+			h := startLoneVoter(t)
+			if err := h.SyncRequestAddObserver(ctx, 1, 2, addr, 0); err != nil {
+				t.Fatalf("SyncRequestAddObserver(2): %v", err)
+			}
+			before := awaitLocalMembership(ctx, t, h, 1, isObserver(2))
+			rs, index, err := tc.request(ctx, t, h, before.ConfigChangeID)
+			if err != nil {
+				t.Fatalf("the request of the promotion: %v", err)
+			}
+			defer rs.Release()
+
+			if err := h.SyncRequestAddObserver(ctx, 1, 3, "127.0.0.1:6003", 0); err != nil {
+				t.Fatalf("SyncRequestAddObserver(3): %v", err)
+			}
+			after := awaitLocalMembership(ctx, t, h, 1, isObserver(3))
+			standInReplica(t, h, 1, 2)
+
+			err = resultOf(ctx, t, rs)
+			requireDefinite(t, err, ErrStaleConfigChange)
+			var stale *StaleConfigChangeError
+			if !errors.As(err, &stale) || stale.ShardID != 1 ||
+				stale.Expected != after.ConfigChangeID || stale.Got != index {
+				t.Fatalf("the promotion = %#v, want shard 1, Expected %d and Got %d", err, after.ConfigChangeID, index)
+			}
+			requireRole(t, h, func(m *Membership) bool {
+				return m.ConfigChangeID == after.ConfigChangeID && sameRoles(m, after)
+			}, "after the refused promotion")
+
+			// At the current index the same call goes on from the observer.
+			if err := h.SyncRequestAddNode(ctx, 1, 2, addr, after.ConfigChangeID); err != nil {
+				t.Fatalf("the promotion at the current index: %v", err)
+			}
+			requireRole(t, h, isVoter(2), "after the promotion")
+		})
+	}
+}
+
+// TestAddNode_BoundIndexZeroIsGoodForTheWholeCall adds the first voter to a
+// shard without a config change: the join of the call moves the index on and
+// does not refuse its own promotion.
+func TestAddNode_BoundIndexZeroIsGoodForTheWholeCall(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), addVoterWait)
+	defer cancel()
+	h := startLoneVoter(t)
+	standInReplica(t, h, 1, 2)
+	if err := h.SyncRequestAddNode(ctx, 1, 2, "127.0.0.1:6002", 0, WithBoundConfigChangeIndex()); err != nil {
+		t.Fatalf("the first add at the bound index 0: %v", err)
+	}
+	requireRole(t, h, isVoter(2), "after the add")
+}
+
+// TestAddNode_PromotionWithAnotherIdentityIsRefused names another server under
+// the replica ID of a running observer. The observer would complete the
+// catch-up for it, so the call is refused before.
+func TestAddNode_PromotionWithAnotherIdentityIsRefused(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), addVoterWait)
+	defer cancel()
+	const addr = "127.0.0.1:6002"
+	h := startLoneVoter(t)
+	if err := h.SyncRequestAddObserverWithIdentity(ctx, 1, 2, addr, testIdentity(2), 0); err != nil {
+		t.Fatalf("SyncRequestAddObserverWithIdentity: %v", err)
+	}
+	before := awaitLocalMembership(ctx, t, h, 1, isObserver(2))
+	standInReplica(t, h, 1, 2)
+
+	rs, err := h.RequestAddNodeWithIdentity(ctx, 1, 2, addr, testIdentity(9), 0)
+	if err == nil {
+		defer rs.Release()
+		t.Fatalf("the promotion was accepted and came to %v", resultOf(ctx, t, rs))
+	}
+	requireDefinite(t, err, ErrNodeAlreadyExists)
+	requireRole(t, h, func(m *Membership) bool {
+		return m.ConfigChangeID == before.ConfigChangeID && sameRoles(m, before) &&
+			m.Identities[2] == testIdentity(2)
+	}, "after the refused promotion")
+
+	if err := h.SyncRequestAddNodeWithIdentity(ctx, 1, 2, addr, testIdentity(2), 0); err != nil {
+		t.Fatalf("the promotion with the observer's identity: %v", err)
+	}
+	requireRole(t, h, isVoter(2), "after the promotion")
+}
+
 func TestAddNode_NewVoterVotesAtOnce(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), addVoterWait)
 	defer cancel()
