@@ -91,9 +91,9 @@ func TestStartShard_TransportHostRequiresFounderIdentities(t *testing.T) {
 // commit: one identity bound to two members (one keypair, two votes —
 // the forgery identities exist to defeat, and the shape a later add refuses),
 // and an identity for a replica the members map does not hold. The second is
-// not refused — it is the operator anchor, and a restarted replica that missed
-// an AddNode is vouched for exactly this way — but it must not be written into
-// the bootstrap entry for a replica no role holds.
+// not refused — it is the operator anchor, and a replica restarted after it
+// missed an AddNode is told of the added one exactly this way — but it must not
+// be written into the bootstrap entry for a replica no role holds.
 func TestStartShard_RefusesDuplicateIdentitiesAndKeepsAnchorEntriesOutOfBootstrap(t *testing.T) {
 	cfg := sanHostConfig(t, "node-a.raft.test:5000", "node-a.raft.test")
 	h, err := NewHost(cfg, WithMemoryLogDB(), WithoutEncryption())
