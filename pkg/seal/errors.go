@@ -409,7 +409,11 @@ func (e *StatePersistError) Unwrap() error {
 // It unwraps to ErrBarrierSuperseded, so errors.Is(err, ErrBarrierSuperseded)
 // matches both this and the bare sentinel the hot paths return.
 type SupersededError struct {
-	// Observed is the LoadGeneration carried by the blob just presented.
+	// Observed is the LoadGeneration this barrier lost its claim to. It is the
+	// one the blob just presented carries when that blob supersedes the
+	// barrier. When the barrier was superseded before this call and the blob is
+	// below its claim, it is the highest one an earlier call presented, not
+	// this blob's.
 	Observed uint64
 	// Claimed is the generation this barrier claimed when it last loaded or
 	// initialized the blob.
