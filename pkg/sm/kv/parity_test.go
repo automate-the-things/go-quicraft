@@ -151,8 +151,8 @@ func runStoreParity(t testing.TB, data []byte) {
 }
 
 // applyParity applies cmds through a private copy of each buffer and
-// scribbles over the copies afterwards, so a store that keeps an alias into
-// Entry.Cmd shows up as a later mismatch.
+// scribbles over the copies afterwards, so an alias into Entry.Cmd that only
+// one of the two stores keeps shows up as a later mismatch.
 func applyParity(t testing.TB, st parityStore, cmds [][]byte, index *uint64) []sm.Result {
 	t.Helper()
 	entries := make([]sm.Entry, len(cmds))
