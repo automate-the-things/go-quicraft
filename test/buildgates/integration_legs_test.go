@@ -29,8 +29,8 @@ type integrationLegsJob struct {
 }
 
 // TestIntegrationRunsInParallelLegs pins the integration job's layout: it
-// waits only on preflight, the full-tier jobs that used to queue behind it
-// (netfault, fips, contrib-dragonboat) no longer do, soak still does, and the
+// waits only on preflight and integration-image, the full-tier jobs netfault,
+// fips and contrib-dragonboat do not wait on it, soak does, and the
 // WAL-sync pass (#1164) runs as its own matrix legs while the package shards
 // leave it out with IT_WALSYNC=0. The Makefile side: IT_WALSYNC defaults to 1
 // and integration-test runs IT_WALSYNC_RUN only when it is 1, so a local
