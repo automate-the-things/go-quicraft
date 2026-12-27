@@ -45,7 +45,9 @@ var (
 // The functions are called on the step worker. They must be quick and must not
 // call into the Peer.
 type CatchUp struct {
-	// Change is the AddNode that promotes the observer.
+	// Change is the AddNode that promotes the observer. When it is bound to a
+	// configuration (ConfigChangeID, MustMatchConfigChangeID), that one must
+	// still be current when the promotion is appended.
 	Change proto.ConfigChange
 
 	// Key is the proposal key of the promotion's entry.
@@ -287,6 +289,12 @@ func (r *raft) noteCatchUpSnapshot(id, seq uint64) {
 func (r *raft) promoteCaughtUp(c *catchUp) {
 	cmd := make([]byte, c.Change.Size())
 	if _, err := c.Change.MarshalTo(cmd); err != nil {
+		c.Ended(err)
+		return
+	}
+	// The entry does not carry MustMatchConfigChangeID, so the change itself is
+	// checked. This is the step worker: nothing commits before the append.
+	if err := r.checkConfigChange(c.Change); err != nil {
 		c.Ended(err)
 		return
 	}

@@ -527,7 +527,8 @@ var (
 	ErrNodeNotFound = raft.ErrNodeNotFound
 
 	// ErrNodeAlreadyExists is returned when an add targets a replica that is
-	// already a member of the shard in the role being requested.
+	// already a member of the shard in the role being requested, or an observer
+	// that joined with another node identity than the add names.
 	ErrNodeAlreadyExists = raft.ErrNodeAlreadyExists
 
 	// ErrNodeRemoved is returned when an add targets a replica ID that this

@@ -64,8 +64,18 @@ as an observer, sends it the log in ten rounds and then promotes it to a voter
 leader's log when the round began; the promotion needs a last round shorter than
 an election timeout. The call completes when the promotion has committed, and
 `ctx` bounds all of it, also after `RequestAddNode` has returned. `AddNode` on
-an existing observer goes on from there and promotes it in place. The
-`configChangeIndex` guards the first change of the call.
+an existing observer goes on from there and promotes it in place.
+
+The `configChangeIndex` guards the first change of the call. For a replica that
+is no member that is the add of the observer, and the promotion follows whatever
+has committed since. For an existing observer it is the promotion: a change that
+commits during the catch-up ends the call with `*StaleConfigChangeError`, and
+the replica stays an observer.
+
+An observer is promoted under the identity it joined with. An `identity` that
+differs is refused with `ErrNodeAlreadyExists`; an empty one keeps the committed
+identity. A server with another key is another member: remove the observer and add
+the server under a new replica ID.
 
 The leader gives up with `*VoterNotCaughtUpError` when the replica stores
 nothing for an election timeout and no snapshot is on its way to it
@@ -248,7 +258,7 @@ arrive either way, because the leader checks the index again.
 | `ErrDuplicateMemberAddress` | the add names a new replica at an address another active member holds |
 | `ErrDuplicateMemberIdentity` | the add binds an identity another active member holds |
 | `ErrSharedPeerCertificate` / `*SharedPeerCertificateError` | this host's own certificate also covers the added replica's host |
-| `ErrNodeAlreadyExists` | the add targets an existing member: `AddNode` on a voter or a witness (a witness cannot be promoted), an observer or witness add on any member |
+| `ErrNodeAlreadyExists` | the add targets an existing member: `AddNode` on a voter or a witness (a witness cannot be promoted), or on an observer that joined with another identity; an observer or witness add on any member |
 | `ErrNodeRemoved` | the replica ID was removed from this shard; IDs are never reused |
 | `ErrNodeNotFound` | a removal targets a replica that is not a member |
 | `ErrRemoveLastFullReplica`, `ErrRemoveLastVoter` | the removal would leave the shard unable to elect |
