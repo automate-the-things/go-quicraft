@@ -749,7 +749,7 @@ Procedure:
    If `Nodes` lists the joiner, the add is done. If not, repeat the same add,
    with the same replica ID, address and identity: it goes on from an observer.
    `ErrNodeAlreadyExists` then means that the joiner is a voter, so read the
-   membership again. `ErrVoterNotCaughtUp` means that the joiner did not catch
+   membership again. `ErrCatchUp` means that the joiner did not catch
    up: check that it runs and is reachable first. Do not add another replica
    until `Nodes` lists this one.
 

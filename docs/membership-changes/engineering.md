@@ -130,7 +130,7 @@ clock:
 - **Giving up.** `ErrCatchUpNoProgress` after `ElectionRTT` ticks in which the
   replica stored nothing and no snapshot was on its way to it;
   `ErrCatchUpTooSlow` when the last round took `ElectionRTT` ticks or more. The
-  Host reports both as `*VoterNotCaughtUpError`.
+  Host reports both as `*CatchUpError`.
 - **The end of the leadership or of the caller's wait** drops the catch-up. The
   promotion becomes a pending proposal immediately before it is appended, so an
   end before that is definite and one after it is `MaybeApplied`.
@@ -681,7 +681,7 @@ caller computing a quorum or health figure must filter on `Role`.
 | ERROR | `shard membership exceeds the ReadIndex ackBits word` | the 64-member cap was reached on a path that fails the shard |
 | WARN | `config change apply skipped` | a deterministic apply refusal, identical on every replica |
 | INFO | `new server caught up, promoting it to a voter` | the leader proposes the promotion |
-| WARN | `giving up on a new server, it stays an observer` | the replica is not running, not reachable or too slow; the add returns `*VoterNotCaughtUpError` |
+| WARN | `giving up on a new server, it stays an observer` | the replica is not running, not reachable or too slow; the add returns `*CatchUpError` |
 | INFO | `replica promoted in place` / observer role derived from the membership | the replica's own role changed |
 
 No certificate material appears in any log line. A node identity is an SPKI

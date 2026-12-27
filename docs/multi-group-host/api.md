@@ -696,7 +696,7 @@ identity for that replica, for example when promoting an observer; use the
 
 `RequestAddNode` completes when the promotion has committed. A replica that does
 not catch up stays an observer and the request ends with
-`*VoterNotCaughtUpError`; the rules are in
+`*CatchUpError`; the rules are in
 [membership-changes](../membership-changes/api.md#capability-add-a-voting-member).
 
 Each serializes a `proto.ConfigChange`, wraps it in an `EntryConfigChange`
@@ -748,7 +748,7 @@ Match these with `errors.Is`; they match through any wrapping:
 | `ErrDuplicateMemberAddress` | The add names a new replica at an address another active member already holds. Promoting an observer at its own address is allowed |
 | `ErrDuplicateMemberIdentity` | The add binds a node identity another active member already holds. There is no co-location exception |
 | `ErrSharedPeerCertificate` / `*SharedPeerCertificateError` | This node's own certificate also covers the host of the replica being added; issue one certificate per node |
-| `ErrVoterNotCaughtUp` / `*VoterNotCaughtUpError` | The leader gave up on the replica `RequestAddNode` names: it is not running, not reachable or too slow. It is an observer; call again to go on, or remove it |
+| `ErrCatchUp` / `*CatchUpError` | The leader gave up on the replica `RequestAddNode` names: it is not running, not reachable or too slow. It is an observer; call again to go on, or remove it |
 
 **Other errors:** the delivery errors `Propose` returns (`ErrClosed`,
 `ErrDraining`, `ErrShardNotFound`, `ErrShardPaused`, `ErrBarrierSealed`,
@@ -2132,7 +2132,7 @@ look retryable and are not:
 | `ErrCanceled` | the caller's own decision. A deadline that elapses server-side surfaces as `ErrTimeout`, which is temporary |
 | `ErrDraining` | a one-way move into shutdown. Retry a different host |
 | `ErrStaleConfigChange` | the identical request fails forever. Re-read membership and build a new request |
-| `ErrVoterNotCaughtUp` | the new replica is not running or too slow for the load, and a retry changes neither |
+| `ErrCatchUp` | the new replica is not running or too slow for the load, and a retry changes neither |
 | `ErrSessionLimitExceeded` | clearing depends on `SessionExpiryEntries` and on clients closing sessions; a retry loop against a leaking client spins forever |
 | `ErrBarrierSealed` | needs an operator unseal |
 | `ErrShardBarrierUnresolved` | may mean "tenant not provisioned yet" (clears) or "misconfigured" (never clears), and the error cannot tell which |
@@ -2247,7 +2247,7 @@ Validation:
 | `ErrInvalidNodeIdentity` | `CloseMemberConnections` was given a string that is not `"spki:"` and 64 hex digits |
 | `ErrEntryTooLarge` | sentinel form of `*EntryTooLargeError` |
 | `ErrStaleConfigChange` | sentinel form of `*StaleConfigChangeError` |
-| `ErrVoterNotCaughtUp` | sentinel form of `*VoterNotCaughtUpError` |
+| `ErrCatchUp` | sentinel form of `*CatchUpError` |
 | `ErrNonVotingRoleInMembers` | sentinel form of `*NonVotingRoleInMembersError` |
 | `ErrInvalidSnapshotOption` | sentinel form of `*SnapshotOptionError` |
 | `ErrRecoveredTermUnknown` | an on-disk SM's recovered applied index has no resolvable Raft term. Seeding term 0 would let the replica grant a vote to every candidate, so the start fails |
@@ -2369,7 +2369,7 @@ Each type below implements `error`; those with an `Err` field implement
 | `RelocateReplicaError` | `ShardID`, `ReplicaID`, `Op`, `Path`, `Err` | `RelocateReplica` could not check the new directory, or it does not qualify; see [Relocating a replica](#relocating-a-replica) |
 | `SnapshotOutsideDataDirError` | `ShardID`, `ReplicaID`, `RecordedDir`, `ConfiguredDir` | `StartShard` of a replica whose recorded snapshot lies in another tree than the Config selects. Matches `ErrInvalidOperation` |
 | `StaleConfigChangeError` | `ShardID`, `Expected`, `Got` | The `configChangeIndex` guard failed. Matches `ErrStaleConfigChange`. Re-read membership; the identical request fails forever |
-| `VoterNotCaughtUpError` | `ShardID`, `ReplicaID`, `NoProgress` | The leader gave up on a new voter, which stays an observer. `NoProgress`: it stored nothing for an election timeout; otherwise its last round took that long. Matches `ErrVoterNotCaughtUp` |
+| `CatchUpError` | `ShardID`, `ReplicaID`, `NoProgress` | The leader gave up on a new voter, which stays an observer. `NoProgress`: it stored nothing for an election timeout; otherwise its last round took that long. Matches `ErrCatchUp` |
 | `HostInitError` | `Field`, `Err` | A component failed in `NewHost` or `StartShard`; `Field` names it. Session registration also returns one, `session_rand`, when no client ID could be drawn, and membership calls return one with `Field` `witness_policy` or `config_change_marshal`. `Err` is a public value: a stdlib or `pkg/logdb`/`pkg/proto`/`pkg/config` error, the state machine's own error, or one of the re-exports in this section (for example `snapshot_integrity` carries `*SnapshotMetaInvalidError` or `ErrSnapshotSizeMismatch`, `snapshot_decrypt` a `*SnapshotEncryptError`, `transport` a `*CACertificateParseError` or `ErrInvalidCertKeyPair`) |
 | `SnapshotSendError` | `ShardID`, `ReplicaID`, `Op`, `Err` | A snapshot send failed; `Op` names the step |
 | `SnapshotReceiveError` | `ShardID`, `ReplicaID`, `Op`, `Err` | A snapshot receive failed; `Op` names the step |
@@ -3502,7 +3502,7 @@ err = host.SyncRequestAddNodeWithIdentity(ctx, shardID, newReplicaID,
 if errors.Is(err, quicraft.ErrStaleConfigChange) {
     // the membership changed underneath; re-read and rebuild
 }
-if errors.Is(err, quicraft.ErrVoterNotCaughtUp) {
+if errors.Is(err, quicraft.ErrCatchUp) {
     // the replica is an observer: check that it runs, then call again
 }
 return err

@@ -13508,8 +13508,8 @@ func (h *Host) ReloadMTLS(mtls *config.MTLSConfig) error {
 // The request completes when the promotion is committed. A replica that is an
 // observer already skips the first change.
 //
-// The leader gives up with *VoterNotCaughtUpError (errors.Is
-// ErrVoterNotCaughtUp) on a replica that does not catch up. The replica is
+// The leader gives up with *CatchUpError (errors.Is
+// ErrCatchUp) on a replica that does not catch up. The replica is
 // then an observer, not a voter, as it is when ctx ends or the leader changes
 // before the promotion; a further call goes on from there, and
 // RequestRemoveNode takes the replica out. ctx bounds the whole call,
@@ -14775,7 +14775,7 @@ func (a *voterAdd) register() bool {
 func (h *Host) translateVoterAddError(ns *nodeState, replicaID uint64, err error) error {
 	noProgress := errors.Is(err, raft.ErrCatchUpNoProgress)
 	if noProgress || errors.Is(err, raft.ErrCatchUpTooSlow) {
-		return &VoterNotCaughtUpError{ShardID: ns.shardID, ReplicaID: replicaID, NoProgress: noProgress}
+		return &CatchUpError{ShardID: ns.shardID, ReplicaID: replicaID, NoProgress: noProgress}
 	}
 	return h.translateProposalError(ns, err)
 }

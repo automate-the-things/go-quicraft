@@ -139,22 +139,22 @@ func TestNodeHost_AddReplicaWaitsForThePromotion(t *testing.T) {
 	}
 }
 
-// TestTranslateError_VoterNotCaughtUp: an add the leader gave up on is a
+// TestTranslateError_CatchUp: an add the leader gave up on is a
 // refusal the caller does not simply retry, and the native error stays
 // reachable.
-func TestTranslateError_VoterNotCaughtUp(t *testing.T) {
-	native := &quicraft.VoterNotCaughtUpError{ShardID: 3, ReplicaID: 4, NoProgress: true}
+func TestTranslateError_CatchUp(t *testing.T) {
+	native := &quicraft.CatchUpError{ShardID: 3, ReplicaID: 4, NoProgress: true}
 	for _, in := range []error{native, fmt.Errorf("add replica: %w", native)} {
 		got := translateError(in)
 		if !errors.Is(got, ErrRejected) {
 			t.Errorf("translateError(%v) = %v, want ErrRejected", in, got)
 		}
-		if !errors.Is(got, quicraft.ErrVoterNotCaughtUp) {
-			t.Errorf("translateError(%v) = %v, want quicraft.ErrVoterNotCaughtUp reachable", in, got)
+		if !errors.Is(got, quicraft.ErrCatchUp) {
+			t.Errorf("translateError(%v) = %v, want quicraft.ErrCatchUp reachable", in, got)
 		}
-		var ne *quicraft.VoterNotCaughtUpError
+		var ne *quicraft.CatchUpError
 		if !errors.As(got, &ne) || *ne != *native {
-			t.Errorf("translateError(%v): native *VoterNotCaughtUpError not reachable", in)
+			t.Errorf("translateError(%v): native *CatchUpError not reachable", in)
 		}
 		if IsTempError(got) {
 			t.Errorf("translateError(%v) = %v is temporary, want a refusal", in, got)

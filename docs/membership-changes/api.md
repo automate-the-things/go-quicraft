@@ -77,7 +77,7 @@ differs is refused with `ErrNodeAlreadyExists`; an empty one keeps the committed
 identity. A server with another key is another member: remove the observer and add
 the server under a new replica ID.
 
-The leader gives up with `*VoterNotCaughtUpError` when the replica stores
+The leader gives up with `*CatchUpError` when the replica stores
 nothing for an election timeout and no snapshot is on its way to it
 (`NoProgress` true), or when the last round takes an election timeout or longer.
 The replica then stays an observer, as it does when `ctx` ends or the leader
@@ -242,8 +242,8 @@ proposing again; a retry against a configuration the change already altered is
 refused with `*StaleConfigChangeError` when it carries the old
 `configChangeIndex`. A refusal from the table below is definite (nothing
 entered the log) and is never wrapped, except that an `AddNode` may have added
-the replica as an observer before it (`ErrVoterNotCaughtUp` always means that).
-`ErrRejected` and `ErrVoterNotCaughtUp` are delivered through the
+the replica as an observer before it (`ErrCatchUp` always means that).
+`ErrRejected` and `ErrCatchUp` are delivered through the
 `*RequestState` rather than returned by the call; `*StaleConfigChangeError` can
 arrive either way, because the leader checks the index again.
 
@@ -251,7 +251,7 @@ arrive either way, because the leader checks the index again.
 |---|---|
 | `*StaleConfigChangeError` (`ErrStaleConfigChange`) | the `configChangeIndex` did not match; another change landed first. Re-read `Membership.ConfigChangeID` and retry. |
 | `ErrRejected` | another config change is still uncommitted. Retry once it commits. |
-| `*VoterNotCaughtUpError` (`ErrVoterNotCaughtUp`) | the leader gave up on the replica an `AddNode` names, which is an observer now. `NoProgress`: it is not running or not reachable; otherwise it is too slow for the load. Not temporary: remove the cause, then call again |
+| `*CatchUpError` (`ErrCatchUp`) | the leader gave up on the replica an `AddNode` names, which is an observer now. `NoProgress`: it is not running or not reachable; otherwise it is too slow for the load. Not temporary: remove the cause, then call again |
 | `ErrTransferInProgress` | a leadership transfer is running. It is temporary; retry. |
 | `ErrMemberIdentityRequired` | an add without a node identity on a host with a transport |
 | `ErrRemovedMemberIdentity` | the add binds an identity this shard has removed, under any replica ID; see `Membership.RemovedIdentities` |

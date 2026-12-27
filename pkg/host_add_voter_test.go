@@ -72,7 +72,7 @@ func addAbsentVoter(ctx context.Context, t *testing.T, h *Host, shardID, replica
 			return
 		}
 		// The ticks of a loaded machine can outrun the stand-in.
-		if !errors.Is(err, ErrVoterNotCaughtUp) {
+		if !errors.Is(err, ErrCatchUp) {
 			t.Fatalf("SyncRequestAddNode(%d): %v", replicaID, err)
 		}
 	}
@@ -335,10 +335,10 @@ func TestAddNode_ServerNotRunningGivesUpAndIsNoVoter(t *testing.T) {
 	c.startFounders(ctx, 1)
 
 	err := c.add(ctx, 0, 1)
-	requireDefinite(t, err, ErrVoterNotCaughtUp)
-	var gaveUp *VoterNotCaughtUpError
+	requireDefinite(t, err, ErrCatchUp)
+	var gaveUp *CatchUpError
 	if !errors.As(err, &gaveUp) || gaveUp.ShardID != removeDataShard || gaveUp.ReplicaID != 2 || !gaveUp.NoProgress {
-		t.Fatalf("the add = %+v, want a VoterNotCaughtUpError of replica 2 without progress", err)
+		t.Fatalf("the add = %+v, want a CatchUpError of replica 2 without progress", err)
 	}
 	requireRole(t, c.hosts[0], isObserver(2), "after the add gave up")
 	c.waitServing(ctx, []int{0})
@@ -352,7 +352,7 @@ func TestAddNode_SecondCallGoesOnFromTheObserver(t *testing.T) {
 	defer cancel()
 	c := newAddVoterCluster(t)
 	c.startFounders(ctx, 1)
-	requireDefinite(t, c.add(ctx, 0, 1), ErrVoterNotCaughtUp)
+	requireDefinite(t, c.add(ctx, 0, 1), ErrCatchUp)
 	c.join(1)
 	joined, err := c.hosts[0].ShardMembership(removeDataShard)
 	if err != nil {
