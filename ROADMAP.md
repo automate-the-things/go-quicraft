@@ -92,7 +92,7 @@ No SPEC feature is next.
 
 ## Later
 
-- **pq-peer-auth** — the peer-verification exchange gains a second proof version for a hook whose proof is an RFC 9261 exported authenticator; additive, nothing released changes — [#1944](../../issues/1944) — blocked: go-truststrap `exported-authenticator`
+- **pq-peer-auth** — the peer-verification exchange gains a second proof version for a hook whose proof is an RFC 9261 exported authenticator; additive, nothing released changes — [#1944](../../issues/1944) — open
 - **seal-algorithm-parameters** — the barrier records the algorithm and the costs of every construction and reads them back; key rotation can move data to another cipher; an earlier candidate's data directory opens unchanged — [#2028](../../issues/2028) — open
 
 Work on a planned row starts only after its plan is on `main` and accepted.
