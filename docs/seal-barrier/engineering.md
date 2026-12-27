@@ -833,10 +833,11 @@ type SealedRootKey struct {
    After a failed claim in `Unseal`, what loading the stored blob into the same
    barrier with `SetSealedRootKey` does depends on the barrier. One that never
    claimed a generation adopts the blob, and its next `Unseal` claims the
-   generation above the stored one. One that claimed a generation earlier in the process finds a generation above
-   its claim and is superseded; if `ErrBarrierSuperseded` came back, restart
-   the process, which loads the blob fresh. The fence itself is unchanged: a
-   generation above the claim is still treated as another loader.
+   generation above the stored one. One that claimed a generation earlier in the
+   process finds a generation above its claim and is superseded; if
+   `ErrBarrierSuperseded` came back, restart the process, which loads the blob
+   fresh. The fence itself is unchanged: a generation above the claim is still
+   treated as another loader.
 
 Called by: `Rotate` (always), `PurgeEpochsBefore` (only when something would
 actually be purged), `Unseal` (to claim the blob, again if it rotates, and
