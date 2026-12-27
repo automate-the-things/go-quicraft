@@ -127,6 +127,7 @@ func (r *sbomRepo) refuse(tag, want string) {
 // version of another one to be listed as the module that is built, with the
 // one it stands in for as a property.
 func TestReleaseSBOMNamesReplacementModule(t *testing.T) {
+	t.Parallel()
 	r := newSBOMRepo(t)
 	proxy := t.TempDir()
 	r.env = append(r.env, "GOPROXY=file://"+proxy)
@@ -202,6 +203,7 @@ func TestReleaseSBOMNamesReplacementModule(t *testing.T) {
 // the released commit: no edit before the build, none by the build, and a
 // version tag.
 func TestReleaseSBOMRefusesDirtyTreeAndBadTag(t *testing.T) {
+	t.Parallel()
 	const diffFailed = "'git', 'diff', '--quiet', 'HEAD'"
 	r := newSBOMRepo(t)
 	r.write("README.md", "fixture\n")
@@ -260,6 +262,7 @@ func TestReleaseSBOMRefusesOutsideLocalReplace(t *testing.T) {
 // TestReleaseSBOMModuleDiscovery requires an asset for every tracked module
 // that is no fixture, and a refusal when two would share an asset name.
 func TestReleaseSBOMModuleDiscovery(t *testing.T) {
+	t.Parallel()
 	r := newSBOMRepo(t)
 	for _, dir := range []string{"extra", "testdata/m", "_skip", ".hidden/m"} {
 		r.module(dir, "")

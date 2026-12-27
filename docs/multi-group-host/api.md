@@ -2290,7 +2290,6 @@ Peer verification (`WithPeerVerifier`):
 | `PeerVerificationUnknownVersion` | the peer's proof carries a version this build does not know |
 | `PeerVerificationTimedOut` | the exchange did not finish in time |
 | `PeerVerificationRefusedByPeer` | the peer closed the connection because it refused this node's proof |
-| `PeerVerificationZeroRTT` | the connection used 0-RTT |
 | `PeerVerificationNoBinding` | the TLS state gave no exporter value or no verified peer chain |
 
 Sessions:
@@ -2829,7 +2828,6 @@ Source: `pkg/config/transportconfig.go`. Behaviour is documented in
 | `SendBatchMaxSize` | `int` | `64 KiB` | initial capacity of each pooled send buffer. A sizing hint: it neither triggers a flush nor caps a batch |
 | `UDPRecvBufSize` | `int` | `7 MiB` | UDP receive buffer; a negative value skips the `setsockopt`, but `quic-go` still tries to raise a smaller buffer to 7 MiB |
 | `UDPSendBufSize` | `int` | `7 MiB` | UDP send buffer; a negative value skips the `setsockopt`, but `quic-go` still tries to raise a smaller buffer to 7 MiB |
-| `Enable0RTT` | `bool` | `false` | No effect: members resume no TLS session, so there is no early data; still accepted, still requires `MTLSConfig` |
 | `DisableCompression` | `bool` | `false` | disable Snappy compression of message batches |
 | `TransportDisabled` | `bool` | `false` | skip mTLS validation and transport construction; equivalent to `WithoutTransport()` |
 

@@ -89,10 +89,6 @@ const (
 	// recorded.
 	snapshotRejectIO snapshotRejectReason = "io_error"
 
-	// snapshotRejectPolicy covers transfers refused by a security policy
-	// rather than by a defect, currently only arrival over 0-RTT.
-	snapshotRejectPolicy snapshotRejectReason = "policy"
-
 	// snapshotRejectUnauthorized covers transfers the handler refused from
 	// the stream header (MessageHandler.AuthorizeSnapshot), before any receive
 	// slot or memory was taken.
@@ -283,13 +279,6 @@ type Config struct {
 	// MTLSConfig holds mTLS certificate material. Required for all
 	// transport connections. Must provide CACert, Cert, and Key.
 	MTLSConfig *MTLSConfig
-
-	// Enable0RTT has no effect: early data needs a resumed TLS session, and
-	// no session is resumed between members (buildMTLSTLS keeps no session
-	// cache and issues no tickets), so no connection carries early data.
-	// It is still accepted and still requires MTLSConfig; Validate returns
-	// ErrInsecure0RTT without it. Default: false.
-	Enable0RTT bool
 
 	// StreamPoolSize is the number of streams in the pool per connection.
 	// Stream 0 is reserved for heartbeats; streams 1..N-1 carry data.
@@ -678,12 +667,6 @@ func (c *Config) Validate() error {
 	}
 	if c.MaxStreamsPerConnection < 1 {
 		return ErrInvalidMaxStreamsPerConnection
-	}
-	// 0-RTT requires mTLS because 0-RTT data is replayable. Without
-	// mutual authentication, an attacker could replay captured 0-RTT
-	// packets to execute unauthorized operations.
-	if c.Enable0RTT && c.MTLSConfig == nil {
-		return ErrInsecure0RTT
 	}
 	return validateMTLSConfig(c.MTLSConfig)
 }

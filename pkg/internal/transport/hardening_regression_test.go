@@ -20,16 +20,13 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
-	"fmt"
 	"io"
 	"testing"
-	"time"
 	"unsafe"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/internal/registry"
 	"github.com/jeremyhahn/go-quicraft/pkg/internal/transport/revocation"
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
-	"github.com/quic-go/quic-go"
 )
 
 // ---------------------------------------------------------------------------
@@ -584,60 +581,4 @@ func TestConnectionReceiveWindowDerivedFromMessageBudget(t *testing.T) {
 	if got := tr.quicCfg.MaxConnectionReceiveWindow; got != 16<<20 {
 		t.Fatalf("quic MaxConnectionReceiveWindow = %d, want the derived 16 MB", got)
 	}
-}
-
-// ---------------------------------------------------------------------------
-// Enable0RTT yields no early data: no session is resumed between members
-// ---------------------------------------------------------------------------
-
-// TestEnable0RTTYieldsNoEarlyData: with Enable0RTT on, a dialer that keeps a
-// session cache and dials early gets neither a resumed session nor early data
-// from the member's listener (its TLS and QUIC configs), because a member
-// sends no session ticket and early data needs one. The control proves the
-// dialer would send early data to a stand-in that sends it a ticket.
-func TestEnable0RTTYieldsNoEarlyData(t *testing.T) {
-	mtls := testMTLSConfig(t)
-	receiver, err := NewQUICTransport(Config{
-		ListenAddress: "127.0.0.1:0",
-		DeploymentID:  42,
-		MTLSConfig:    mtls,
-		Enable0RTT:    true,
-	}, newTestHandler(), registry.NewRegistry())
-	if err != nil {
-		t.Fatalf("NewQUICTransport: %v", err)
-	}
-	if !receiver.quicCfg.Allow0RTT {
-		t.Fatal("Enable0RTT did not reach the QUIC config; the test would show nothing")
-	}
-	pair, err := buildMTLSTLS(mtls, nil)
-	if err != nil {
-		t.Fatalf("buildMTLSTLS: %v", err)
-	}
-	qcfg := &quic.Config{MaxIdleTimeout: 10 * time.Second, HandshakeIdleTimeout: 5 * time.Second, Allow0RTT: true}
-
-	// Control: the stand-in pair, which sends and keeps tickets, resumes
-	// with early data on the second dial.
-	addr, states := listenEcho(t, ticketServer(pair.server), qcfg)
-	cc, cache := cachingClient(pair.client)
-	echoDial(t, quic.DialAddrEarly, addr, cc, qcfg, states)
-	select {
-	case <-cache.put:
-	default:
-		t.Fatal("control: the stand-in server sent no session ticket")
-	}
-	c, _ := echoDial(t, quic.DialAddrEarly, addr, cc, qcfg, states)
-	if !c.TLS.DidResume || !c.Used0RTT {
-		t.Fatalf("control: the stand-ins did not resume with early data (resumed %v, early data %v)", c.TLS.DidResume, c.Used0RTT)
-	}
-
-	addr, states = listenEcho(t, receiver.listenerTLS(), receiver.quicCfg)
-	cc, cache = cachingClient(pair.client)
-	for i := 1; i <= 3; i++ {
-		c, srv := echoDial(t, quic.DialAddrEarly, addr, cc, qcfg, states)
-		wantFullHandshake(t, fmt.Sprintf("dial %d", i), c, srv)
-		if c.Used0RTT || srv.Used0RTT {
-			t.Fatalf("dial %d: early data was used (client %v, server %v)", i, c.Used0RTT, srv.Used0RTT)
-		}
-	}
-	wantNoTicket(t, cache)
 }

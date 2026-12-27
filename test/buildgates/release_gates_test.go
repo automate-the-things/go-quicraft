@@ -928,13 +928,9 @@ func perfRemoteProblems(t *testing.T, makefile, script string) []string {
 		}
 	}
 	for name, body := range perfRemoteStubs {
-		if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
-			t.Fatal(err)
-		}
+		writeFile(t, filepath.Join(bin, name), "#!/bin/sh\n"+body+"\n", 0o755)
 	}
-	if err := os.WriteFile(filepath.Join(perfDir, "run-remote.sh"), []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	writeFile(t, filepath.Join(perfDir, "run-remote.sh"), script, 0o755)
 	mk := filepath.Join(tmp, "Makefile")
 	if err := os.WriteFile(mk, []byte(makefile), 0o600); err != nil {
 		t.Fatal(err)
@@ -981,6 +977,7 @@ func perfRemoteProblems(t *testing.T, makefile, script string) []string {
 // the local generate as --systems=a,b: the Makefile must quote PERF_SYSTEMS
 // into run-remote.sh's environment, and run-remote.sh must join it with commas.
 func TestPerfSystemsIsOneForm_Remote(t *testing.T) {
+	t.Parallel()
 	const scriptPath = "../../test/performance/run-remote.sh"
 	makefile := readRepoFile(t, makefilePath)
 	script := readRepoFile(t, scriptPath)

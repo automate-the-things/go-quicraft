@@ -157,6 +157,7 @@ func TestReleaseAlphaRefuses(t *testing.T) {
 // with REL_UPGRADE_GATE=1 set, it still publishes to the fixture remote and
 // does not ask for the upgrade gate's record of a tested commit.
 func TestReleaseIgnoresAnInheritedUpgradeGate(t *testing.T) {
+	t.Parallel()
 	const maintainer = "release@example.invalid"
 	const version = "v0.9.5"
 	key, pub := newSigningKey(t)
@@ -369,6 +370,7 @@ const releaseRecordState = `{ stat -c '%i %y' "$checkout/.git/quicraft-release-v
 // the checked commit as the first wrote it; the first must then publish and
 // remove its lock.
 func TestReleaseRefusesASecondInvocation(t *testing.T) {
+	t.Parallel()
 	const maintainer = "release@example.invalid"
 	const version = "v0.9.5-rc.2"
 	key, pub := newSigningKey(t)
@@ -492,6 +494,7 @@ func TestReleaseReportsALockItCannotCreate(t *testing.T) {
 // the change from git status; the committed selector must be the one that
 // runs.
 func TestReleaseUpgradeGateRunsTheCommittedSelector(t *testing.T) {
+	t.Parallel()
 	const maintainer = "release@example.invalid"
 	const version = "v0.9.5-rc.2"
 	key, pub := newSigningKey(t)
