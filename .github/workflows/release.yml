@@ -234,7 +234,10 @@ jobs:
           set -euo pipefail
           test -n "$APPROVED"
           work="$(mktemp -d .release-images.XXXXXX)"
-          trap 'rm -rf "$work"' EXIT
+          # The containers are created to copy files out of the images and are
+          # never started.
+          boxes=()
+          trap 'rm -rf "${work:?}"; if [ "${#boxes[@]}" -gt 0 ]; then docker rm -f -v "${boxes[@]}"; fi' EXIT
           output="$RUNNER_TEMP/release-image-sboms"
           mkdir "$output"
           for family in toolchain integration; do
@@ -254,13 +257,21 @@ jobs:
               trivy image --input "$archive" --ignore-unfixed --skip-dirs /opt/go/mod --severity CRITICAL,HIGH --exit-code 1
             scripts/in-toolchain-image.sh "$TOOLCHAIN_IMAGE" \
               trivy image --input "$archive" --format cyclonedx > "$work/$family.json"
+            # Each GPL and LGPL component gets the address of its source, or
+            # the release stops here, before the push.
+            box="$(docker create "$id")"
+            boxes+=("$box")
+            docker cp "$box:/lib/apk/db/installed" "$work/$family.packages"
+            docker cp "$box:/etc/apk/repositories" "$work/$family.repositories"
+            python3 scripts/release-sbom.py image "$work/$family.json" \
+              "$work/$family.packages" "$work/$family.repositories" "$work/$family.sources.json"
             jq -e --arg id "$id" --arg commit "$APPROVED" '
               select(.bomFormat == "CycloneDX" and .metadata.component.type == "container")
               | .metadata.component.properties += [
                   {"name": "go-quicraft:image-id", "value": $id},
                   {"name": "go-quicraft:source-commit", "value": $commit}
                 ]
-              ' "$work/$family.json" > "$output/$family.cdx.json"
+              ' "$work/$family.sources.json" > "$output/$family.cdx.json"
             rm "$archive"
             case "$family" in
               toolchain) echo "TOOLCHAIN_IMAGE_ID=$id" >> "$GITHUB_ENV" ;;
