@@ -191,7 +191,7 @@ workers, so a large save or recovery cannot stall step, commit or apply.
 | `ErrSnapshotEncryptedBarrierUnavailable` | an encrypted artifact and no barrier able to open it | yes |
 | `ErrSnapshotCorrupt` | a frame or the file fails verification against `snapshot.meta`, or the record cannot vouch for the file | yes |
 | `ErrSnapshotSizeMismatch` | the data file's size differs from the size LogDB recorded, or a transfer's size differs from the one it declared | yes |
-| `ErrAborted` | the shard's membership does not match the index being saved yet; a retry takes the snapshot | n/a |
+| `ErrAborted` | the shard's membership does not match the index being saved yet; a retry takes the snapshot. Also when `StopShard` stopped the shard before the save completed | n/a |
 | `ErrSnapshotInProgress` | a snapshot is already running for this shard | n/a |
 | `*SnapshotFailedError` | the save failed | yes |
 | `*SnapshotTooLargeError` | the state machine's output exceeds `MaxSnapshotSize`, measured after compression and before sealing; or an import artifact holds more than 4 GiB of data, whatever `MaxSnapshotSize` is | yes |
