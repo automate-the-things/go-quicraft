@@ -33,7 +33,8 @@ import (
 // injectableInputs are every variable a caller could put a make function into
 // and have it reach a parse-time or recipe-time expansion.
 //
-// The first four are the release-alpha inputs: attacker-influenced in the only
+// The first four are the inputs of release and release-candidate
+// (release-alpha takes none): attacker-influenced in the only
 // sense that matters here, since a version string, a remote name or a path gets
 // copied out of an issue, a chat message or another repo's release notes and
 // nothing about it looks like code.
@@ -60,11 +61,11 @@ var injectableInputs = []string{
 // repo's real remote name breaks the day that name changes.
 const fixtureRemote = "fixture-remote"
 
-// makeTargets are the three places the payload was observed to fire before the
-// fix: the release target itself, an unrelated target, and a target that does
-// not exist at all. The last two matter most — they prove the expansion was
-// happening at PARSE time, before target selection, where no recipe guard could
-// ever have reached it.
+// makeTargets are the places a payload can fire: the three release targets, an
+// unrelated target, and a target that does
+// not exist at all. The last two matter most — a payload that fires there was
+// expanded at PARSE time, before target selection, where no recipe guard can
+// reach it.
 var makeTargets = []string{"release-alpha", "release", "release-candidate", "build", "no-such-target-exists"}
 
 // runMake runs `make -n <target> <vars...>` in the repository root and returns
@@ -80,27 +81,28 @@ func runMake(t *testing.T, target string, vars ...string) string {
 	if ctx.Err() != nil {
 		t.Fatalf("make timed out: %v", ctx.Err())
 	}
-	// A non-zero exit is expected and fine — most of these invocations are
-	// supposed to be refused. Only the OUTPUT is under test.
+	// A non-zero exit is fine: the target that does not exist fails, and under
+	// -n no guard runs to refuse the others. Only the OUTPUT is under test.
 	return string(out)
 }
 
 // TestSettableReleaseInputsAreNeverExpandedByMake is the regression test for a
-// command-injection class that was live on main.
+// command-injection class.
 //
 // A settable Make variable read anywhere in an IMMEDIATE (`:=`) assignment is
 // expanded when the Makefile is PARSED — before a target is chosen, and before
-// any guard in any recipe exists to reject it. While the build-metadata
-// variable was itself named VERSION and expanded into LDFLAGS, this executed:
+// any guard in any recipe exists to reject it. Were the build-metadata
+// variable itself named VERSION and expanded into LDFLAGS, this would execute:
 //
 //	make build VERSION='$(shell echo pwned >&2)'
 //
-// on `build`, on `release-alpha`, and on a target that does not exist. The
-// recipe's own guards were unreachable, being 1,500 lines further down.
+// on every target, one that does not exist included. No recipe's own guards
+// can stop it.
 //
-// Two things keep it closed and this test fails if either is undone: the build
+// Among the things that keep it closed: the build
 // metadata reads BUILD_VERSION so a command-line VERSION reaches nothing at
-// parse time, and all four inputs cross into the recipe through $(value ...),
+// parse time, that metadata is `override`, and all four inputs cross into the
+// recipe through $(value ...),
 // which yields a variable's raw text instead of expanding it.
 func TestSettableReleaseInputsAreNeverExpandedByMake(t *testing.T) {
 	t.Parallel()
@@ -115,8 +117,8 @@ func TestSettableReleaseInputsAreNeverExpandedByMake(t *testing.T) {
 				// make itself and quoting is no boundary at all.
 				payload := input + `=$(shell echo ` + canary + ` >&2)v1.2.3-alpha`
 
-				// A valid VERSION so the run gets past the first guard even when
-				// the payload is on one of the other three inputs.
+				// A valid VERSION for the payloads on the other inputs; one on
+				// VERSION itself comes later on the command line and wins.
 				out := runMake(t, target, "VERSION=v1.2.3-alpha", payload)
 
 				if strings.Contains(out, canary) {
@@ -141,7 +143,7 @@ func TestSettableReleaseInputsAreNeverExpandedByMake(t *testing.T) {
 // BUILD_VERSION back to VERSION "for consistency" looks entirely harmless.
 //
 // It cannot pass vacuously: it requires the LDFLAGS assignment to exist and to
-// read BUILD_VERSION before it judges anything, so deleting or moving the line
+// read BUILD_VERSION, so deleting or moving the line
 // fails here rather than silently passing with nothing to check.
 func TestNoImmediateAssignmentReadsVERSION(t *testing.T) {
 	raw, err := os.ReadFile(makefilePath)
@@ -426,8 +428,9 @@ func writeSigners(t *testing.T, lines ...string) string {
 
 // TestReleaseRefusesBeforeMutatingAnything pins the guard chain.
 //
-// Every guard in release is read-only, and the first thing that changes
-// state is `printf ... > VERSION`. A guard that stopped refusing would
+// The guards write only inside the git directory (records, the release lock,
+// fetched refs), and the first thing that changes the checkout's files
+// is `printf ... > VERSION`. A guard that stopped refusing would
 // therefore not merely permit a bad release — it would write VERSION and commit
 // before anything downstream noticed, and a published tag cannot be retracted.
 //
@@ -439,9 +442,9 @@ func TestReleaseRefusesBeforeMutatingAnything(t *testing.T) {
 	t.Parallel()
 	f := newReleaseFixture(t, false)
 	versionBefore := f.version()
-	// Existence is all the guards before the first write check; the
-	// verification that reads the file runs after the commit, which no case
-	// here reaches.
+	// Existence is all the guards these cases reach check; the
+	// verifications that read the file come later, and no case
+	// here reaches them.
 	signers := writeSigners(t)
 
 	// Both release targets run ONE recipe (define release-body) and differ only
@@ -548,10 +551,10 @@ func TestReleaseRefusesBeforeMutatingAnything(t *testing.T) {
 	}
 }
 
-// TestReleaseRemoteDefaultsToDev pins the DEFAULT, which is the only production
-// behaviour this file's other release tests do not cover.
+// TestReleaseRemoteDefaultsToDev pins the DEFAULT, which this file's
+// tests that publish to a remote do not cover.
 //
-// They all pass RELEASE_REMOTE explicitly — deliberately, so a rename of the
+// They pass RELEASE_REMOTE explicitly — deliberately, so a rename of the
 // repo's real remote cannot break them — and that leaves the default itself
 // unverified: reverting it to `origin`, or to any other name, would keep the
 // suite green while `make release` selected the wrong remote.
@@ -614,7 +617,7 @@ func TestReleaseAllowedSignersDefaultsToTheCheckoutFile(t *testing.T) {
 // TestReleaseCandidateCutsAnRcTag runs release-candidate end to end in the
 // scratch repository against a scratch bare remote, never the real one. It pins
 // what an -rc.N version becomes: the unprefixed VERSION file, the tag names, the
-// release commit touching VERSION alone, and a refusal of a duplicate candidate.
+// release commit touching VERSION and contrib/dragonboat/go.mod alone, and a refusal of a duplicate candidate.
 func TestReleaseCandidateCutsAnRcTag(t *testing.T) {
 	t.Parallel()
 	const maintainer = "release@example.invalid"
@@ -727,10 +730,10 @@ func TestReleaseRefusesAnExistingLockstepTag(t *testing.T) {
 }
 
 // TestReleaseRefusesALocalMainTheRemoteDoesNotHold cuts a release from a local
-// main one commit ahead of the release remote's main (#1251). The recipe
-// checked only that the release commit sits on the local main, so the atomic
-// push published the unpushed commit, which never passed a PR's CI, to main
-// and tagged it. It must refuse before VERSION is written, and a remote with
+// main one commit ahead of the release remote's main (#1251). Without
+// a check against the remote's main, the atomic
+// push would publish the unpushed commit, which never passed a PR's CI, to main
+// and tag it. The recipe must refuse before VERSION is written, and a remote with
 // no main to compare against refuses too. The fetch that reads the remote's
 // main must not move a remote-tracking ref either.
 func TestReleaseRefusesALocalMainTheRemoteDoesNotHold(t *testing.T) {
@@ -761,8 +764,8 @@ func TestReleaseRefusesALocalMainTheRemoteDoesNotHold(t *testing.T) {
 				// below sees only what the recipe's fetch writes.
 				f.git("update-ref", "-d", "refs/remotes/"+fixtureRemote+"/main")
 				// The commit the remote does not hold. It is one the release
-				// needs (the candidate's CHANGELOG heading) or a harmless
-				// change, so every other guard passes on it.
+				// needs (the CHANGELOG heading of its version) or a harmless
+				// change where the case has no heading, so every other guard passes on it.
 				if tc.heading != "" {
 					appendFile(t, filepath.Join(f.dir, "CHANGELOG.md"), tc.heading)
 				} else {
@@ -809,7 +812,7 @@ func TestReleaseRefusesALocalMainTheRemoteDoesNotHold(t *testing.T) {
 //
 // The recipe trusts no tool. After the release commit and tags exist and BEFORE
 // anything is pushed, the commit's author must be a principal in the
-// allowed-signers file, and the commit and both tags must carry signatures that
+// allowed-signers file, and the commit and all three tags must carry signatures that
 // verify against a key the file lists FOR THAT PRINCIPAL. Each refusal case
 // has a real bare remote, so the push would succeed if the check were absent.
 func TestReleaseVerifiesAgainstTheAllowedSigners(t *testing.T) {
@@ -992,7 +995,7 @@ func TestReleaseRefusesAKeyTheAnchorDoesNotPin(t *testing.T) {
 // maintainer, SSH-signed with key. onWrite runs before every command other
 // than push, and onPush replaces the push; both are bash, run with "$@"
 // holding the git arguments and g the signing git command. For a push, remote,
-// branch, tag and ptag hold the remote and the three refspecs, classified by
+// branch, tag, ptag and ctag hold the remote and the four refspecs, classified by
 // destination so the helper does not depend on their order. An empty onPush
 // performs the push it was asked for.
 func signingHelper(t *testing.T, key, maintainer, onWrite, onPush string) string {
@@ -1060,7 +1063,7 @@ func TestReleasePushesObjectIDsThroughTheHelper(t *testing.T) {
 // the one step the recipe still delegates to it. Signatures verified locally
 // say nothing about what a helper that ignores its arguments publishes, so
 // after the push the recipe reads the remote back with plain git and fails
-// unless the branch and both tags name exactly the verified objects. Each
+// unless the branch and all three tags name exactly the verified objects. Each
 // helper signs correctly, so every pre-push check passes, then misbehaves at
 // the push and exits 0.
 func TestReleaseVerifiesWhatTheRemoteHolds(t *testing.T) {
@@ -1100,7 +1103,8 @@ func TestReleaseVerifiesWhatTheRemoteHolds(t *testing.T) {
 
 // TestReleaseBindsTheVerifiedObjectsToTheRelease pins that the objects the
 // recipe signs off are the release it asked for, not merely objects the
-// anchor's key signed: the commit is exactly the VERSION bump on top of the
+// anchor's key signed: the commit is exactly the VERSION bump and
+// the parent pin of contrib/dragonboat/go.mod on top of the
 // main it started from, and each tag object targets that commit under its own
 // name. A helper that signs whatever it likes passes signature verification,
 // so each case must be refused before anything is pushed.
