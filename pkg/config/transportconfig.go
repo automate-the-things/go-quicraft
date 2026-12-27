@@ -264,17 +264,6 @@ type TransportConfig struct {
 	// maximum and reports no error.
 	UDPSendBufSize int
 
-	// Enable0RTT has no effect. Early data needs a resumed TLS session, and
-	// no session is resumed between members (members keep no session cache
-	// and issue no session tickets), so no connection carries early data
-	// whatever the value. Every reconnect is a full handshake.
-	//
-	// The option is still accepted, and setting it still requires MTLSConfig
-	// (the transport refuses to start without it). The receive path still
-	// refuses any message frame or snapshot that arrives as early data.
-	// Default: false.
-	Enable0RTT bool
-
 	// DisableCompression disables Snappy compression on the transport
 	// wire. By default, non-heartbeat messages are Snappy-compressed
 	// when the compressed payload is smaller than the original. Set

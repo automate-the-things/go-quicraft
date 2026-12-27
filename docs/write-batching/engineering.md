@@ -1,7 +1,7 @@
 # Write Batching — Engineering Contract
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg/batch`, `pkg/writemode` ·
-> Last verified: 2026-12-23
+> Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 Rationale and the scope fence are in [`architecture.md`](architecture.md); the
@@ -62,7 +62,7 @@ the flush loop has exited, which waits for every shard worker, so `Close`'s fina
 flush is not cancelled.
 
 **`Submit` copies `data`; `SubmitNoCopy` takes it.** The aggregator reads the
-slice later on the flush goroutine. Under `SubmitNoCopy` the caller must never
+slice later on the shard's flush worker. Under `SubmitNoCopy` the caller must never
 touch the slice again, on any return path: a context error means the proposal
 was enqueued and may still be encoded.
 
