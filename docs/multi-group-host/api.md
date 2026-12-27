@@ -1299,7 +1299,9 @@ sequence while replicas derive different state, and the first symptom is usually
 a linearizable read whose answer depends on which replica served it. `ok` is
 false when the state machine does not implement `sm.Hasher`, which is an absent
 facility rather than an error. Compare replicas at the same `appliedIndex`,
-while no proposals are in flight on the shard. The hash must be order-independent or it reports divergence that does not exist. It
+with writes paused and every compared replica applied through the same final
+committed index. That no proposal is in flight is not enough: a follower can
+apply a write after it was acknowledged. The hash must be order-independent or it reports divergence that does not exist. It
 hashes the whole state machine, so treat it as a diagnostic.
 
 ### Health check
@@ -2214,7 +2216,7 @@ Backpressure and leadership:
 |---|---|
 | `ErrBusy` | the per-shard in-memory log exceeded `MaxInMemLogSize`, the snapshot pool is full, or the leader was already executing 1024 remote `ExecuteOnLeader` requests |
 | `ErrSystemBusy` | the global limit `MaxTotalInMemLogSize` was exceeded, a read queue is full, or the shard's queue had no room for a membership change or a leadership transfer. It is a `*BusyError`, so `errors.Is(err, ErrBusy)` is also true |
-| `ErrDiskFull` | WAL usage reached the full threshold of `MaxWALDiskSize` |
+| `ErrDiskFull` | usage of the WAL's filesystem reached 90% of `MaxWALDiskSize` |
 | `ErrNotLeader` | sentinel form of `*NotLeaderError` |
 | `ErrReadIndexNotReady` | the leader has no committed entry in its current term |
 | `ErrTransferInProgress` | a leadership transfer is under way; raised before the entry enters the log |
@@ -2810,8 +2812,8 @@ Source: `pkg/config/transportconfig.go`. Behaviour is documented in
 | `MaxConnectionsPerIP` | `int` | `16` | inbound connections per source IP |
 | `MaxIncomingConnections` | `int` | `256` | total inbound connections |
 | `SendBatchMaxSize` | `int` | `64 KiB` | initial capacity of each pooled send buffer. A sizing hint: it neither triggers a flush nor caps a batch |
-| `UDPRecvBufSize` | `int` | `7 MiB` | UDP receive buffer; a negative value keeps the OS default |
-| `UDPSendBufSize` | `int` | `7 MiB` | UDP send buffer; a negative value keeps the OS default |
+| `UDPRecvBufSize` | `int` | `7 MiB` | UDP receive buffer; a negative value skips the `setsockopt`, but `quic-go` still tries to raise a smaller buffer to 7 MiB |
+| `UDPSendBufSize` | `int` | `7 MiB` | UDP send buffer; a negative value skips the `setsockopt`, but `quic-go` still tries to raise a smaller buffer to 7 MiB |
 | `Enable0RTT` | `bool` | `false` | No effect: members resume no TLS session, so there is no early data; still accepted, still requires `MTLSConfig` |
 | `DisableCompression` | `bool` | `false` | disable Snappy compression of message batches |
 | `TransportDisabled` | `bool` | `false` | skip mTLS validation and transport construction; equivalent to `WithoutTransport()` |
