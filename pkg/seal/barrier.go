@@ -950,7 +950,7 @@ func (b *Barrier) Unseal(ctx context.Context, strategy SealingStrategy, creds Cr
 		//
 		// In memory only: nothing has checked the loaded blob yet. The new time
 		// reaches storage with the claim or with a counted failure, and an
-		// Unseal that ends in neither writes nothing.
+		// Unseal refused before the claim with no failure counted writes nothing.
 		if elapsed < 0 {
 			b.lastFailedAt = b.timeNow()
 		} else if elapsed < b.backoffDelay() {
@@ -3749,8 +3749,10 @@ func (b *Barrier) SetSealedRootKey(sealed *SealedRootKey) error {
 
 	// Restore brute-force backoff state from persistence. Zero values
 	// (from v1 sealed keys without these fields) result in no backoff,
-	// preserving backward compatibility.
+	// preserving backward compatibility. A blob without a failure time clears
+	// the one held from an earlier attempt, or the next claim would store it.
 	b.failedAttempts = sealed.FailedAttempts
+	b.lastFailedAt = time.Time{}
 	if sealed.LastFailedUnixNano > 0 {
 		b.lastFailedAt = time.Unix(0, sealed.LastFailedUnixNano)
 	}
