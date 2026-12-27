@@ -2674,8 +2674,9 @@ blocks `Close` indefinitely. Abandoning that wait would let `Close` return while
 an apply goroutine still touches state the caller is about to free.
 
 Apply is fail-fast and nothing configures that. The first `SM.Update` or
-decompression error marks the shard failed, and `lastApplied` is not advanced,
-because advancing past a failed batch would diverge this replica from its peers.
+decompression error marks the shard failed, and `lastApplied` does not pass the
+last entry applied, because advancing past a failed entry would diverge this
+replica from its peers.
 
 ### Config (per shard)
 
@@ -2696,13 +2697,13 @@ Source: `pkg/config/config.go`.
 | `ElectionRTT` | `uint64` | `10` | election timeout in `RTTMillisecond` multiples; at least 5 and at least `2 * HeartbeatRTT` |
 | `HeartbeatRTT` | `uint64` | `1` | heartbeat interval in `RTTMillisecond` multiples |
 | `SnapshotEntries` | `uint64` | `100000` | applied entries between automatic snapshots; must be greater than `CompactionOverhead`. `config.SnapshotsDisabled` turns off this trigger only; for manual snapshots only, also set `SnapshotLogBytes` to `config.NoLimit`. `HostConfig.MaxTotalInMemLogSize` can stay on: its trigger skips such a shard |
-| `CompactionOverhead` | `uint64` | `5000` | entries kept after compaction |
+| `CompactionOverhead` | `uint64` | `5000` | entries kept after compaction; fewer when the log store implements `logdb.LogMemoryReporter` and they would hold more bytes than the log limits leave for them |
 | `MaxInMemLogSize` | `uint64` | `0` (disabled) | per-shard rate limit in bytes; `config.NoLimit` sets no limit |
 | `SnapshotLogBytes` | `uint64` | half of `MaxInMemLogSize` when that is a limit, otherwise `0` (off) | bytes the log store holds for the shard at which it asks for a snapshot; checked on apply and on every tick. `config.NoLimit` is off; any other value must be below a set `MaxInMemLogSize`. It triggers nothing when the log store does not implement `logdb.LogMemoryReporter`; keep `SnapshotEntries` on with such a store |
 | `MaxProposalPayloadSize` | `uint64` | `8 MiB` | user-facing proposal cap; may not exceed `proto.MaxEntrySize` |
 | `MaxEntrySize` | `uint64` | `8 MiB` | entry cap checked when an entry is proposed; may not exceed `proto.MaxEntrySize`, which is what bounds decompression on apply on every replica |
 | `MaxApplyEntrySize` | `uint64` | `16711672` | entry bytes one outbound replication message carries; may not exceed `config.MaxReplicationPayloadBytes`, the most a frame can carry. Despite the name it does not bound an `SM.Update` batch, which a fixed internal 64 MiB limit governs |
-| `MaxSnapshotSize` | `uint64` | `4 GiB` | maximum snapshot file size |
+| `MaxSnapshotSize` | `uint64` | `4 GiB` | maximum size of a snapshot this replica saves, after compression and before encryption |
 | `MaxResponsesPerSession` | `uint64` | `128` | cached responses per session. Bootstrap seed; replicated |
 | `MaxTotalSessions` | `uint64` | `16384` | shard-wide session cap. Bootstrap seed; replicated |
 | `MaxSessionsPerOwner` | `uint64` | `128` | per-owner session cap; `config.SessionsPerOwnerUnlimited` removes it. Bootstrap seed; replicated |
@@ -2802,8 +2803,8 @@ Source: `pkg/config/transportconfig.go`. Behaviour is documented in
 | `RevocationConfig` | `*RevocationConfig` | `nil` | certificate revocation checks, below. `nil` checks nothing |
 | `StreamPoolSize` | `int` | `16` | QUIC streams per connection |
 | `MaxStreamPoolSize` | `int` | `256` | upper bound for the stream pool |
-| `MaxStreamsPerConnection` | `int` | `256` | stream limit advertised per connection |
-| `StreamReadIdleTimeout` | `time.Duration` | `30s` | idle timeout on a stream read |
+| `MaxStreamsPerConnection` | `int` | `256` | inbound streams one connection serves at once, snapshot transfers not counted. The stream limit advertised to the peer adds `MaxConcurrentSnapshotReceives` and is never below `StreamPoolSize` plus 4 |
+| `StreamReadIdleTimeout` | `time.Duration` | `30s` | how long a read waits for the next frame before it checks the connection again; an idle stream on a live connection stays open |
 | `MaxSnapshotReceiveRate` | `int64` | `256 MiB/s` | bandwidth limit of each inbound snapshot transfer; transfers running at once (at most `MaxConcurrentSnapshotReceives`) each get the full rate; floor `MinMaxSnapshotReceiveRate` (64 KiB/s) |
 | `MaxConcurrentSnapshotReceives` | `int` | `4` | concurrent inbound snapshots |
 | `MaxSnapshotReceiveMemory` | `int64` | `1 GiB` | total snapshot receive buffer |
