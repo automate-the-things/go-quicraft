@@ -1507,8 +1507,8 @@ remote-%: remote-sync
 # pins, so a stale binary already on PATH is replaced; trivy is installed only
 # when the host has none, so its version there is not checked. The first install
 # that fails fails the target, and the closing listing fails it when any tool is
-# still missing from PATH. trivy's install script is downloaded to a file before
-# it runs, because a pipe would hide a failed download.
+# still missing from PATH. trivy comes through scripts/install-trivy.sh, sent
+# over the connection, which checks the release archive's SHA-256.
 #
 # FORGE_SSH_HOST optionally names a private forge that the remote host's git
 # insteadOf rewrites module fetches to; its host key is seeded with github.com's.
@@ -1521,12 +1521,10 @@ remote-tools:
 	@$(REMOTE_SSH) '$(REMOTE_ENV_PATH) && \
 		go install golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION) && \
 		$(call GOSEC_INSTALL,go) && \
-		go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_VERSION) && \
-		{ command -v trivy >/dev/null || ( f="$$(mktemp)" && curl -sfL -o "$$f" \
-			https://raw.githubusercontent.com/aquasecurity/trivy/$(TRIVY_VERSION)/contrib/install.sh && \
-			sh "$$f" -b $$HOME/go/bin $(TRIVY_VERSION) >/dev/null; \
-			rc=$$?; rm -f "$$f"; exit $$rc ); } && \
-		echo "remote tools ready ($(GOLANGCI_VERSION))"'
+		go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_VERSION)'
+	@$(REMOTE_SSH) '$(REMOTE_ENV_PATH) && \
+		{ command -v trivy >/dev/null || bash -s -- "$$HOME/go/bin" $(TRIVY_VERSION); } && \
+		echo "remote tools ready ($(GOLANGCI_VERSION))"' < scripts/install-trivy.sh
 	@# Seed known_hosts so module fetches rewritten to ssh do not fail with
 	@# "Host key verification failed".
 	@$(REMOTE_SSH) 'mkdir -p $$HOME/.ssh && chmod 700 $$HOME/.ssh; \
@@ -1892,15 +1890,13 @@ install-govulncheck:
 	$(GO) install golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION)
 
 # Installs the pinned scanner into $(TOOLS_BIN), where every trivy target looks
-# first. The installer comes from the same tag and checks the release
-# checksum. The closing version check is what fails the target on a failed
-# download, since `curl | sh` exits 0 on an empty one and a binary from an
-# earlier install would otherwise answer.
+# first. The script checks the release archive's SHA-256 and installs on Linux
+# x86_64 and arm64 only. On another system it fails, and a trivy of the pinned
+# version on PATH serves the trivy targets. The closing check runs the installed
+# binary and compares its version.
 .PHONY: install-trivy
 install-trivy:
-	@mkdir -p $(TOOLS_BIN)
-	curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/$(TRIVY_VERSION)/contrib/install.sh \
-		| sh -s -- -b $(TOOLS_BIN) $(TRIVY_VERSION)
+	scripts/install-trivy.sh $(TOOLS_BIN) $(TRIVY_VERSION)
 	@v=$$($(TOOLS_BIN)/trivy --version 2>/dev/null); \
 	case "$$v" in \
 		*"Version: $(patsubst v%,%,$(TRIVY_VERSION))"*) echo "trivy $(TRIVY_VERSION) installed in $(TOOLS_BIN)" ;; \
