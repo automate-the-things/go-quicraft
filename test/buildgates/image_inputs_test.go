@@ -276,7 +276,8 @@ func TestStageClosureFollowsFromAndCopyFrom(t *testing.T) {
 
 // itTagTree makes a git repository in a temporary directory with this tree's
 // Makefile and .dockerignore, every file IT_INPUTS names and a few files under
-// pkg and test, all in the index, and returns its path.
+// pkg and test, all in the index, and returns its path. Its .dockerignore
+// excludes pkg/a/out as well.
 func itTagTree(t *testing.T) string {
 	t.Helper()
 	requireTools(t, "make", "git", "sha256sum")
@@ -297,6 +298,7 @@ func itTagTree(t *testing.T) string {
 	for _, f := range copied {
 		files[f] = readRepoFile(t, filepath.Join(repoRoot, filepath.FromSlash(f)))
 	}
+	files[".dockerignore"] += "pkg/a/out/\n"
 	for f, body := range files {
 		writeTreeFile(t, dir, f, body)
 	}
@@ -433,11 +435,12 @@ func TestIntegrationTagFailsOnAFailedListingOrHash(t *testing.T) {
 // and not by .gitignore, and stays when it does not.
 func TestIntegrationTagFollowsWhatDockerCopies(t *testing.T) {
 	t.Parallel()
-	for _, tc := range []struct {
+	type tagCase struct {
 		name, file string
 		remove     bool
 		changes    bool
-	}{
+	}
+	cases := []tagCase{
 		{name: "tracked file changed", file: "pkg/a/a.go", changes: true},
 		{name: "tracked file deleted", file: "pkg/a/b.go", remove: true, changes: true},
 		{name: "untracked file", file: "pkg/a/new.go", changes: true},
@@ -447,9 +450,18 @@ func TestIntegrationTagFollowsWhatDockerCopies(t *testing.T) {
 		{name: "root-only .dockerignore pattern below the root", file: "pkg/a/go.work", changes: true},
 		{name: "directory .dockerignore excludes", file: "pkg/a/data/x.go"},
 		{name: "file .dockerignore excludes", file: "test/t/CLAUDE.md"},
-		{name: "path .dockerignore excludes", file: "test/performance/openraft/target/x"},
+		{name: "path .dockerignore excludes", file: "pkg/a/out/x"},
 		{name: "file no stage copies", file: "scripts/unused.sh"},
-	} {
+		{name: "benchmark, which no stage copies", file: "test/performance/bench.go"},
+		{name: "directory named like the benchmarks", file: "test/performance2/x.go", changes: true},
+	}
+	ins := dockerInstructions(readRepoFile(t, filepath.Join(repoRoot, toolchainDockerfile)))
+	for _, src := range contextCopies(ins, map[string]bool{"integration": true}) {
+		if strings.HasPrefix(src, "test") {
+			cases = append(cases, tagCase{name: "file under " + src, file: src + "/new.go", changes: true})
+		}
+	}
+	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			dir := itTagTree(t)
