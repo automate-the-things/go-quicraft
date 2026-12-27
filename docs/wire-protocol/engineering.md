@@ -1357,8 +1357,10 @@ values (not `fmt.Errorf`):
 Raft also returns `ErrLogIndexOutOfRange` and `ErrTermOutOfRange` for persisted
 state that is out of range, `ErrLogIndexOutOfRange` for a proposed or
 replicated batch that would pass `MaxLogIndex`, and `ErrTermOutOfRange` for a
-replicated entry whose term is 0 or above the leader's. A snapshot import also
-returns `ErrTermOutOfRange` for a term of `MaxTerm - 2^20` or above.
+replicated entry whose term is 0 or above the leader's. A replica that wins an
+election with its log already at `MaxLogIndex` cannot append the empty entry of
+its new term: it logs `ErrLogIndexOutOfRange` and stays a follower. A snapshot
+import also returns `ErrTermOutOfRange` for a term of `MaxTerm - 2^20` or above.
 
 Two errors are typed rather than sentinel, and each matches a sentinel under
 `errors.Is`:

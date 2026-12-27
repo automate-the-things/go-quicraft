@@ -67,7 +67,9 @@ untagged tests under `test/` (the injector self-tests, the `test/applyorder`, `t
 Four packages under `test/integration/`, plus `test/clusterproof/` and
 `test/durable/`, all behind `//go:build integration`. Every target runs with
 `-race -count=1`. The package table and the reasoning behind `-p 1` and the timeouts are in
-[infrastructure.md](infrastructure.md#integration-tests).
+[infrastructure.md](infrastructure.md#integration-tests). Which SPEC feature each
+test proves, and what no integration test covers, is in
+[COVERAGE.md](../../test/integration/COVERAGE.md).
 
 | Target | Runs | Timeout | Where |
 |---|---|---|---|
@@ -334,6 +336,8 @@ meet the per-package coverage floor. `GO_TEST_PKGS=./pkg/seal` narrows `test`,
 | `ci-fault-linearizability` | `integration quicraft_netfault` | every `TestFaults_` case: loss, delay, duplication, reordering and partitions under a linearizability check. `QUICRAFT_FAULT_SEED=<logged seed>` replays one |
 | `fuzz-host`, `fuzz-proto`, `fuzz-transport`, `fuzz-waldb`, `fuzz-seal`, `fuzz-session`, `fuzz-raft`, `fuzz-batch`, `fuzz-shamir`, `fuzz-engine`, `fuzz-revocation`, `fuzz-kv`, `fuzz-rsm` | `quicraft_fuzz` | every target in the package, one at a time, for `FUZZ_TIME` (60s) each |
 | `fuzz-all` | `quicraft_fuzz` | all of the above |
+| `fuzz-list` | `quicraft_fuzz` | prints the fuzz targets of `FUZZ_PKG` |
+| `fuzz-one` | `quicraft_fuzz` | the one target `FUZZ_TARGET` of `FUZZ_PKG`, for `FUZZ_TIME` |
 | `ci-fuzz-seeds` | `quicraft_fuzz` | `-run=Fuzz` over `./...`: seeds and committed corpus only |
 | `ci-fuzz-mutation` | `quicraft_fuzz` | a fixed execution count per target, over the packages in `FUZZ_MUT_PKGS` |
 
@@ -345,6 +349,9 @@ meet the per-package coverage floor. `GO_TEST_PKGS=./pkg/seal` narrows `test`,
 | `ci-full` | `ci`, then `ci-modules`, `ci-cross`, `ci-errfs`, `ci-nextwire`, `ci-fuzz-seeds`, `ci-fuzz-mutation`, `ci-integration`, `ci-netfault`, `build-fips`, `verify-fips`, `verify-fips-exempt`. Run it before opening a pull request. It does not run `test-upgrade` or `ci-fault-linearizability`. |
 | `ci-modules` | `go build` and `go vet` (also with `-tags=benchmark`) in every `go.mod` directory except `tools/`, and `go test` in the nested ones, with `GOWORK=off` |
 | `ci-cross` | `go build` and `go vet` in the same modules for each of `CROSS_PLATFORMS`: linux/arm64, linux/386, windows/amd64, darwin/arm64, freebsd/amd64 |
+| `build-fips` | `go build ./...` under the Go Cryptographic Module, with and without the `fips` tag |
+| `verify-fips` | `go test -tags fips` under `GODEBUG=fips140=only`, over every package outside `pkg/internal/transport/revocation/` |
+| `verify-fips-exempt` | the tests of `pkg/internal/transport/revocation/` under `GODEBUG=fips140=on` |
 | `remote-<target>` | `<target>` on `REMOTE_HOST` |
 | `remote-tools` | installs the remote host's scanners |
 
@@ -355,14 +362,16 @@ meet the per-package coverage floor. `GO_TEST_PKGS=./pkg/seal` narrows `test`,
 | `fmt` | fails if `gofmt -l .` lists anything |
 | `vet` | `go vet ./...` |
 | `lint` | `check-lint-toolchain`, `fmt`, `go vet`, then `golangci-lint run --build-tags benchmark` in the same modules as `ci-modules` with the root's config |
+| `check-tool-versions` | `check-lint-toolchain`, then fails if a `golangci-lint` pin in `.github`, the devcontainer or the Makefile differs from `GOLANGCI_VERSION` |
 | `lint-gates` | `actionlint`, then `api-check` |
 | `actionlint` | the pinned actionlint, with `shellcheck`, over `.github/workflows/`; `code-review.yml` is checked without `shellcheck` |
-| `api-check` | the exported API of every public package (root module and `contrib/dragonboat`) against the last `v*` tag with the pinned `apidiff`; from v1.0.0 an incompatible change fails unless `VERSION` is a new major, or the change is approved and `VERSION` and the tag are pre-releases up to v1.1.0 ([compatibility/engineering.md](../compatibility/engineering.md#exported-api-gate)) |
+| `api-check` | the exported API of every public package (root module and `contrib/dragonboat`) against the last release or candidate tag (an `-alpha` tag only when there is neither; `API_BASE` overrides it) with the pinned `apidiff`; from v1.0.0 an incompatible change fails unless `VERSION` is a new major, or the change is approved and `VERSION` and the tag are pre-releases up to v1.1.0 ([compatibility/engineering.md](../compatibility/engineering.md#exported-api-gate)) |
 | `no-mutants` | fails if `if false {`, `MUTANT` or `MUTATION` appears in non-test Go under `pkg/`, `test/`, `contrib/` |
 | `security` | `gosec`, `vuln` (govulncheck), `modverify` (`go mod verify`), `trivy` (filesystem scan) |
 | `trivy-image`, `nancy`, `security-sarif` | opt-in scans outside `ci` |
 | `integration-test-sbom` | the release SBOM tests, then the release SBOM generator on the checkout |
 | `deps-check` | every module's direct dependencies: fails when a newer release is at least 7 days old, or when a version in use has a known vulnerability |
+| `deps-bump` | moves every requirement `deps-check` fails to its latest version |
 
 ### Docker
 
