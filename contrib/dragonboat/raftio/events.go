@@ -111,8 +111,10 @@ type ISystemEventListener interface {
 	SnapshotRecovered(info SnapshotInfo)
 	// SnapshotCreated is called when a replica has created a snapshot.
 	SnapshotCreated(info SnapshotInfo)
-	// SnapshotCompacted is called when old snapshots of a replica have
-	// been removed.
+	// SnapshotCompacted is called after each snapshot a replica writes,
+	// right after SnapshotCreated and with the same payload. It does not
+	// report that old snapshots were removed: the host fires it on every
+	// successful snapshot save.
 	SnapshotCompacted(info SnapshotInfo)
 	// LogCompacted is called when log entries of a replica have been
 	// compacted.

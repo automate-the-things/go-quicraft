@@ -446,7 +446,7 @@ func TestStartShardSnapshotIntegrityReachesEmbedderByPublicIdentity(t *testing.T
 			}
 			defer h.Close()
 
-			if err := db.SaveSnapshot(1, 1, tt.record(t, t.TempDir())); err != nil {
+			if err := db.SaveSnapshot(1, 1, tt.record(t, testReplicaSnapshotDir(t, h.cfg.NodeHostDir, 1, 1, 42))); err != nil {
 				t.Fatalf("SaveSnapshot: %v", err)
 			}
 			startErr := h.StartShard(map[uint64]string{1: "127.0.0.1:5000"}, false,

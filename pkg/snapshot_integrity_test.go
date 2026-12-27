@@ -285,7 +285,7 @@ func TestExportImportSnapshot_CrossCompressionConfig(t *testing.T) {
 				testCreateFunc, tc.src.shardConfig(1, 1)); startErr != nil {
 				t.Fatalf("StartShard(src): %v", startErr)
 			}
-			seedLocalSnapshot(t, srcDB, tc.src, nil, 1, 1, 2100, 7, payload)
+			seedLocalSnapshot(t, src.cfg.NodeHostDir, srcDB, tc.src, nil, 1, 1, 2100, 7, payload)
 
 			var exported bytes.Buffer
 			if expErr := src.ExportSnapshot(context.Background(), 1, &exported); expErr != nil {

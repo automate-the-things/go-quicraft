@@ -1,20 +1,20 @@
 # Write Batching — CLI
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg/batch`, `pkg/writemode` ·
-> Last verified: 2026-11-12
+> Last verified: 2026-12-23
 > Conflicts with this document are defects. Fix them here first.
 
 **No CLI surface.** go-quicraft is a library and ships no binaries (there is no
 `cmd/` directory). The aggregator is an in-process component above the `Host`
 that holds un-flushed commands in memory for the calling application, so there
-is nothing for an operator to invoke and the feature contributes no
-`CommandDefinition` to any parity suite.
+is nothing for an operator to invoke.
 
 ## Build-time targets
 
 | Target | Runs |
 |---|---|
 | `make test-batch` | the `pkg/batch` unit tests |
+| `make fuzz-batch` | the `pkg/batch` fuzz targets |
 | `make bench-batch` | `go test -bench` over `pkg/batch`, which declares no benchmarks, so it runs none |
 | `make test-writemode` | the `pkg/writemode` unit tests |
 | `make bench-writemode` | `go test -bench` over `pkg/writemode`, which declares no benchmarks, so it runs none |
@@ -29,8 +29,8 @@ with `prometheus.DefaultRegisterer`:
 | Metric | Watch for |
 |---|---|
 | `quicraft_batch_flush_reason_total{reason}` | mostly `time`: batches time out instead of filling, so `MaxBatchSize` is too high for the load |
-| `quicraft_batch_queue_depth` | near `QueueSize`: `Submit` is about to return `*QueueFullError` |
-| `quicraft_batch_batches_total{shard,status}` | `failed` flushes: batches of caller commands that did not commit |
+| `quicraft_batch_queue_depth` | near `QueueSize`: `Submit` is about to return `*QueueFullError`. A stalled shard reaches its own limit while this stays low; watch its `failed` batches |
+| `quicraft_batch_batches_total{shard,status}` | `failed` flushes: batches whose callers got an error, or that had no caller left. Some may have committed; the `batch flush failed` log line says whether the outcome is `indeterminate` |
 
 Delivery through the aggregator is at-least-once. That is not a setting: a
 deployment that cannot tolerate replay makes its commands idempotent or does not

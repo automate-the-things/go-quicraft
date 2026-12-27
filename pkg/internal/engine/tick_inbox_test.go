@@ -21,13 +21,23 @@ import (
 // them is the tick stepping the inbox before it ticks raft. Both inbox paths
 // are covered: the ordinary one, and commitPending, where the commit/apply
 // pipeline owns the peer and processCommitPendingInbox steps the inbox.
+// A reply on every tick stays green under either order, since the reply of
+// the tick before is in the window too; the lateReply cases give the second
+// window a single reply, delivered just before the tick that closes it.
 func TestStepWorker_Tick_StepsInboxBeforeCheckQuorum(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
 		commitPending bool
+		// lateReply: the followers reply on every tick of the first window
+		// but its closing one, then in the second window only just before
+		// its closing tick. Only a tick that steps the inbox before it
+		// ticks raft counts that last reply in the window it closes.
+		lateReply bool
 	}{
 		{name: "idle", commitPending: false},
 		{name: "commitPending", commitPending: true},
+		{name: "idle/lateReply", commitPending: false, lateReply: true},
+		{name: "commitPending/lateReply", commitPending: true, lateReply: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			commitC := make(chan *commitItem, 64)
@@ -56,7 +66,22 @@ func TestStepWorker_Tick_StepsInboxBeforeCheckQuorum(t *testing.T) {
 			// Several CheckQuorum windows (ElectionRTT ticks each). Every
 			// tick finds a fresh HeartbeatResp from both followers already
 			// in the inbox.
-			for i := range 4 * int(cfg.ElectionRTT) {
+			window := int(cfg.ElectionRTT)
+			ticks := 4 * window
+			if tc.lateReply {
+				ticks = 2 * window
+			}
+			for i := range ticks {
+				// The leader's window starts at zero on becomeLeader and
+				// closes on tick window, then on tick 2*window.
+				n := i + 1
+				if tc.lateReply && (n == window || (n > window && n < 2*window)) {
+					sw.tick()
+					if peer.LeaderID() != 1 {
+						t.Fatalf("leader stepped down at tick %d", n)
+					}
+					continue
+				}
 				for _, from := range []uint64{2, 3} {
 					node.Deliver(proto.Message{
 						Type:    proto.HeartbeatResp,

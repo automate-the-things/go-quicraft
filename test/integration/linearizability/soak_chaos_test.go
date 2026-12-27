@@ -4,8 +4,10 @@ package linearizability_test
 
 import (
 	"log/slog"
+	"maps"
 	"math/rand"
 	"os"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -14,8 +16,11 @@ import (
 )
 
 // Soak knobs. The defaults keep the normal suite fast; a long campaign sets
-// QUICRAFT_SOAK_DURATION (e.g. "10m"). The seed is always logged so any
-// failure can be replayed exactly by setting QUICRAFT_SOAK_SEED.
+// QUICRAFT_SOAK_DURATION (e.g. "10m"). The seed is always logged, and setting
+// QUICRAFT_SOAK_SEED replays the same fault choices: which node each step
+// stops or restarts. It does not replay timing: when a fault lands relative
+// to client operations, elections and snapshots differs between runs, so a
+// replay retraces the schedule, not the interleaving.
 const (
 	defaultSoakDuration = 30 * time.Second
 	soakDurationEnv     = "QUICRAFT_SOAK_DURATION"
@@ -48,6 +53,59 @@ func soakSeed(t *testing.T) int64 {
 		t.Fatalf("%s=%q is not an integer: %v", soakSeedEnv, raw, err)
 	}
 	return seed
+}
+
+// soakNextFault draws the soak's next chaos step from rng: restart a node
+// that is down, or stop node idx (a step the caller skips when idx is
+// already down). It reads the down set only through its sorted keys, so the
+// same seed in the same state makes the same choice; ranging over the map
+// would not.
+func soakNextFault(rng *rand.Rand, down map[int]bool, numNodes, maxDown int) (idx int, restart bool) {
+	if len(down) >= maxDown || (len(down) > 0 && rng.Intn(2) == 0) {
+		keys := slices.Sorted(maps.Keys(down))
+		return keys[rng.Intn(len(keys))], true
+	}
+	return rng.Intn(numNodes), false
+}
+
+// TestSoakNextFault_SeedReplaysChoices runs the soak's choice of faults
+// against a model of its down set 100 times from one seed and requires the
+// same choices every time.
+func TestSoakNextFault_SeedReplaysChoices(t *testing.T) {
+	const (
+		seed     = 1466
+		numNodes = 5
+		maxDown  = 2
+		steps    = 200
+	)
+	schedule := func() []int {
+		rng := rand.New(rand.NewSource(seed))
+		down := map[int]bool{}
+		var out []int
+		restarts := 0
+		for range steps {
+			idx, restart := soakNextFault(rng, down, numNodes, maxDown)
+			switch {
+			case restart:
+				delete(down, idx)
+				restarts++
+				out = append(out, -1-idx)
+			case !down[idx]:
+				down[idx] = true
+				out = append(out, idx)
+			}
+		}
+		if restarts == 0 {
+			t.Fatalf("seed %d restarted no node in %d steps", seed, steps)
+		}
+		return out
+	}
+	want := schedule()
+	for run := range 100 {
+		if got := schedule(); !slices.Equal(got, want) {
+			t.Fatalf("run %d of seed %d chose %v, the first run %v", run, seed, got, want)
+		}
+	}
 }
 
 // TestSoak_ChaosUnderSustainedLoad runs a 5-node cluster under continuous
@@ -84,7 +142,7 @@ func TestSoak_ChaosUnderSustainedLoad(t *testing.T) {
 	duration := soakDuration(t)
 	seed := soakSeed(t)
 	rng := rand.New(rand.NewSource(seed))
-	t.Logf("soak: duration=%v seed=%d (replay with %s=%d)",
+	t.Logf("soak: duration=%v seed=%d (replay the fault choices, not their timing, with %s=%d)",
 		duration, seed, soakSeedEnv, seed)
 
 	cluster := newTestCluster(t, numNodes)
@@ -163,19 +221,14 @@ func TestSoak_ChaosUnderSustainedLoad(t *testing.T) {
 
 		// Choose a fault: restart something that is down, or take another node
 		// down while quorum still permits it.
+		idx, restart := soakNextFault(rng, down, numNodes, maxDownNode)
 		switch {
-		case len(down) >= maxDownNode || (len(down) > 0 && rng.Intn(2) == 0):
-			var idx int
-			for i := range down {
-				idx = i
-				break
-			}
+		case restart:
 			cluster.restartNode(idx, shardID)
 			delete(down, idx)
 			faults++
 			t.Logf("chaos[%d]: restarted node[%d] (%d down)", faults, idx, len(down))
 		default:
-			idx := rng.Intn(numNodes)
 			if down[idx] {
 				continue
 			}
@@ -197,7 +250,7 @@ func TestSoak_ChaosUnderSustainedLoad(t *testing.T) {
 	}
 
 	// Heal: bring everything back so the cluster can converge before the check.
-	for idx := range down {
+	for _, idx := range slices.Sorted(maps.Keys(down)) {
 		cluster.restartNode(idx, shardID)
 		t.Logf("heal: restarted node[%d]", idx)
 	}
@@ -205,6 +258,10 @@ func TestSoak_ChaosUnderSustainedLoad(t *testing.T) {
 
 	wg.Wait()
 	close(done)
+
+	// Nothing writes any more: every replica must reach the same applied
+	// index and hold the same state.
+	requireConvergedReplicas(t, cluster, shardID, 3*failoverTimeout)
 
 	ops := recorder.completed()
 	t.Logf("soak complete: %d faults injected, %d operations committed", faults, ops)

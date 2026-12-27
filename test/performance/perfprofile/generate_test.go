@@ -17,12 +17,17 @@ package perfprofile
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jeremyhahn/go-quicraft/test/performance/perfresult"
 )
 
 // generatedAt is a fixed clock so a document's "generated" line is not the one
@@ -161,8 +166,127 @@ func TestGenerateReportsUnmeasuredSystem(t *testing.T) {
 			t.Fatalf("dragonboat.md is missing %q; it did not render from the stored results", want)
 		}
 	}
-	if !strings.Contains(dragonboat, "["+AnalysisFile+"]") {
-		t.Fatalf("dragonboat.md does not link to %s", AnalysisFile)
+	// Whether the pages link the written analysis is TestGeneratedLinksResolve's
+	// concern: the fixture copies the real profile, which may gain one.
+}
+
+// markdownLink matches the target of an inline Markdown link or image.
+var markdownLink = regexp.MustCompile(`\]\(([^)\s]+)\)`)
+
+// TestGeneratedLinksResolve generates the pages of a profile once without and
+// once with its hand-written analysis and checks that every relative link in
+// every generated page names a file that exists. The analysis is linked only
+// when it exists: a link to a file that is not there is a dead link on every
+// regeneration.
+func TestGeneratedLinksResolve(t *testing.T) {
+	for _, withAnalysis := range []bool{false, true} {
+		name := "without-analysis"
+		if withAnalysis {
+			name = "with-analysis"
+		}
+		t.Run(name, func(t *testing.T) {
+			p := realBench02Profile(t)
+			if withAnalysis {
+				mkfile(t, p.AnalysisPath(), "# bench-02 analysis\n")
+			} else if err := os.Remove(p.AnalysisPath()); err != nil && !os.IsNotExist(err) {
+				// The fixture copies the real profile; a checked-in analysis
+				// must not turn this case into the other one.
+				t.Fatalf("remove %s from the fixture: %v", AnalysisFile, err)
+			}
+
+			result, err := p.Generate(generatedAt)
+			if err != nil {
+				t.Fatalf("Generate: %v", err)
+			}
+			if len(result.Generated) == 0 {
+				t.Fatal("Generate wrote no page")
+			}
+
+			for _, doc := range result.Generated {
+				docPath := filepath.Join(p.Dir(), doc)
+				body := readFile(t, docPath)
+
+				linked := strings.Contains(body, "("+AnalysisFile+")")
+				if linked != withAnalysis {
+					t.Fatalf("%s: links %s = %v with the file present = %v",
+						doc, AnalysisFile, linked, withAnalysis)
+				}
+
+				for _, m := range markdownLink.FindAllStringSubmatch(body, -1) {
+					target := m[1]
+					if strings.Contains(target, "://") || strings.HasPrefix(target, "mailto:") ||
+						strings.HasPrefix(target, "#") {
+						continue
+					}
+					if i := strings.IndexByte(target, '#'); i >= 0 {
+						target = target[:i]
+					}
+					resolved := filepath.Join(filepath.Dir(docPath), filepath.FromSlash(target))
+					if _, err := os.Stat(resolved); err != nil {
+						t.Errorf("%s: relative link %q does not resolve: %v", doc, m[1], err)
+					}
+				}
+			}
+		})
+	}
+}
+
+// TestGenerateRefusesAnalysisLookupError asserts that a lookup of analysis.md
+// that fails for a reason other than absence fails the run before anything is
+// written, instead of producing pages that say the profile has no analysis.
+func TestGenerateRefusesAnalysisLookupError(t *testing.T) {
+	p := realBench02Profile(t)
+	if err := os.Remove(p.AnalysisPath()); err != nil && !os.IsNotExist(err) {
+		t.Fatalf("remove %s from the fixture: %v", AnalysisFile, err)
+	}
+	if err := os.RemoveAll(p.ChartsDir()); err != nil {
+		t.Fatalf("clear charts from the fixture: %v", err)
+	}
+	// A symlink to itself: resolving it fails with a loop error, not with
+	// "does not exist".
+	if err := os.Symlink(AnalysisFile, p.AnalysisPath()); err != nil {
+		t.Fatalf("seed looping %s: %v", AnalysisFile, err)
+	}
+	if _, err := os.Stat(p.AnalysisPath()); err == nil || os.IsNotExist(err) {
+		t.Fatalf("precondition: stat of the looping link = %v; want a non-absence error", err)
+	}
+
+	if _, err := p.Generate(generatedAt); err == nil {
+		t.Fatal("Generate succeeded although analysis.md could not be looked up")
+	}
+	for _, sys := range KnownSystems {
+		if _, err := os.Stat(p.DocPath(sys)); !os.IsNotExist(err) {
+			t.Fatalf("%s.md was written (%v) before the lookup error was returned", sys, err)
+		}
+	}
+	if _, err := os.Stat(p.ChartsDir()); !os.IsNotExist(err) {
+		t.Fatalf("charts were written (%v) before the lookup error was returned", err)
+	}
+}
+
+// TestGenerateIgnoresAnalysisDirectory asserts that a directory named
+// analysis.md is not linked as a written document.
+func TestGenerateIgnoresAnalysisDirectory(t *testing.T) {
+	p := realBench02Profile(t)
+	if err := os.RemoveAll(p.AnalysisPath()); err != nil {
+		t.Fatalf("remove %s from the fixture: %v", AnalysisFile, err)
+	}
+	if err := os.Mkdir(p.AnalysisPath(), 0755); err != nil {
+		t.Fatalf("seed %s directory: %v", AnalysisFile, err)
+	}
+
+	result, err := p.Generate(generatedAt)
+	if err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+	if len(result.Generated) == 0 {
+		t.Fatal("Generate wrote no page")
+	}
+	for _, doc := range result.Generated {
+		body := readFile(t, filepath.Join(p.Dir(), doc))
+		if strings.Contains(body, "("+AnalysisFile+")") {
+			t.Fatalf("%s links %s, which is a directory, not a written analysis", doc, AnalysisFile)
+		}
 	}
 }
 
@@ -364,6 +488,155 @@ func TestGenerateRequiresBaseline(t *testing.T) {
 	for _, sys := range []string{"etcd", "dragonboat", "openraft"} {
 		if got := readFile(t, p.DocPath(sys)); got != sentinel {
 			t.Fatalf("%s.md was rewritten despite the refusal:\n%s", sys, got)
+		}
+	}
+}
+
+// TestGeneratedRowShowsFailedOperations pins the error count from the recorder
+// to the generated table cell: three samples and one failure render "1 failed",
+// and a stored result that never recorded the count renders as before.
+func TestGeneratedRowShowsFailedOperations(t *testing.T) {
+	suite := perfresult.NewBenchmarkSuite(BaselineSystem, "test")
+	rec := perfresult.NewLatencyRecorder(4)
+	for i := 1; i <= 3; i++ {
+		rec.Record(time.Duration(i) * time.Millisecond)
+	}
+	rec.RecordError()
+	suite.AddResult(perfresult.ScenarioProposeSEQWAL, 3, 10*time.Millisecond, rec)
+
+	data, err := json.Marshal(suite)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var back perfresult.BenchmarkSuite
+	if err := json.Unmarshal(data, &back); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	r := back.Results[perfresult.ScenarioProposeSEQWAL]
+	if got := cell(r); !strings.HasSuffix(got, ", 1 failed") {
+		t.Fatalf("cell = %q; want the failure count at its end", got)
+	}
+
+	r.Errors = nil
+	if got := cell(r); strings.Contains(got, "failed") {
+		t.Fatalf("cell = %q; a result without the count must render as before", got)
+	}
+	zero := int64(0)
+	r.Errors = &zero
+	if got := cell(r); strings.Contains(got, "failed") {
+		t.Fatalf("cell = %q; zero failures must not be shown", got)
+	}
+}
+
+// TestExclusiveTableShowsFailedOperations pins that a scenario only one
+// system measured shows its failure count too: one result with Errors=1
+// renders "1 failed" in the table of that system's own scenarios.
+func TestExclusiveTableShowsFailedOperations(t *testing.T) {
+	suite := perfresult.NewBenchmarkSuite(BaselineSystem, "test")
+	rec := perfresult.NewLatencyRecorder(2)
+	rec.Record(time.Millisecond)
+	rec.RecordError()
+	suite.AddResult(perfresult.ScenarioProposeSEQWAL, 1, 10*time.Millisecond, rec)
+	r := suite.Results[perfresult.ScenarioProposeSEQWAL]
+	if r.FailedOps() != 1 {
+		t.Fatalf("FailedOps = %d; want 1", r.FailedOps())
+	}
+	sc := &perfresult.ScenarioComparison{
+		Scenario: perfresult.ScenarioProposeSEQWAL,
+		Results:  map[string]*perfresult.ScenarioResult{BaselineSystem: r},
+	}
+	var sb strings.Builder
+	writeExclusive(&sb, "Measured for QuicRaft only", []*perfresult.ScenarioComparison{sc},
+		BaselineSystem, "why")
+	if got := sb.String(); !strings.Contains(got, ", 1 failed |") {
+		t.Fatalf("exclusive table does not show the failure:\n%s", got)
+	}
+}
+
+// TestGenerateRefusesIncompleteResults pins that generation refuses a stored
+// suite with a zero-operation row and a missing row, names both, and writes
+// nothing.
+func TestGenerateRefusesIncompleteResults(t *testing.T) {
+	p := realBench02Profile(t)
+	path := filepath.Join(p.ResultsDir(), "dragonboat.json")
+	var suite perfresult.BenchmarkSuite
+	if err := json.Unmarshal([]byte(readFile(t, path)), &suite); err != nil {
+		t.Fatalf("read fixture: %v", err)
+	}
+	suite.Results[perfresult.ScenarioSyncReadWAL].Ops = 0
+	delete(suite.Results, perfresult.ScenarioStaleRead3NWAL)
+	data, err := json.Marshal(&suite)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if err := os.WriteFile(path, data, 0644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	_, err = p.Generate(generatedAt)
+	var inc *IncompleteResultsError
+	if !errors.As(err, &inc) {
+		t.Fatalf("error = %T (%v); want *IncompleteResultsError", err, err)
+	}
+	for _, name := range []string{perfresult.ScenarioSyncReadWAL, perfresult.ScenarioStaleRead3NWAL} {
+		if !strings.Contains(err.Error(), name) {
+			t.Errorf("error does not name %s: %v", name, err)
+		}
+	}
+	for _, sys := range KnownSystems {
+		if _, statErr := os.Stat(p.DocPath(sys)); statErr == nil {
+			t.Errorf("%s.md was written despite the refusal", sys)
+		}
+	}
+}
+
+// TestLoadResultsRefusesMisnamedSuite pins that a stored suite whose system
+// name is not its file's name is refused even when it has no rows: an empty
+// name has no required scenarios, so the completeness check alone passes it.
+func TestLoadResultsRefusesMisnamedSuite(t *testing.T) {
+	p := realBench02Profile(t)
+	path := filepath.Join(p.ResultsDir(), "dragonboat.json")
+	var suite perfresult.BenchmarkSuite
+	if err := json.Unmarshal([]byte(readFile(t, path)), &suite); err != nil {
+		t.Fatalf("read fixture: %v", err)
+	}
+	suite.System = ""
+	suite.Results = map[string]*perfresult.ScenarioResult{}
+	data, err := json.Marshal(&suite)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if err := os.WriteFile(path, data, 0644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	_, err = p.LoadResults()
+	if err == nil {
+		t.Fatal("LoadResults accepted a suite with an empty system name and no rows")
+	}
+	var mismatch *perfresult.SystemMismatchError
+	if !errors.As(err, &mismatch) {
+		t.Fatalf("error = %T (%v); want a *perfresult.SystemMismatchError", err, err)
+	}
+	if !strings.Contains(err.Error(), path) {
+		t.Errorf("error does not name %s: %v", path, err)
+	}
+}
+
+// TestCommittedProfilesAreComplete pins that every committed profile still
+// reads: the completeness check must accept the data of record as it is.
+func TestCommittedProfilesAreComplete(t *testing.T) {
+	for _, name := range []string{"bench-01", "bench-02"} {
+		p, err := Open(filepath.Join("..", "profiles", name))
+		if err != nil {
+			t.Fatalf("open %s: %v", name, err)
+		}
+		suites, err := p.LoadResults()
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if len(suites) == 0 {
+			t.Fatalf("%s: no results read", name)
 		}
 	}
 }

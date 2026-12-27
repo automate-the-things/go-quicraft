@@ -48,6 +48,31 @@ func newEtcdSuite() *perfresult.BenchmarkSuite {
 	return perfresult.NewBenchmarkSuite("etcd", version)
 }
 
+// etcdTLSScenarios are the scenarios that run a 3-node or 5-node cluster. Those
+// clusters exchange raft messages over mutual TLS 1.3 (generateSharedTLS); a
+// 1-node cluster sends no transport traffic.
+var etcdTLSScenarios = []string{
+	perfresult.ScenarioElection3NWAL,
+	perfresult.ScenarioProposeSEQ3NWAL,
+	perfresult.ScenarioProposeConc83NWAL,
+	perfresult.ScenarioCommitLatency3NWAL,
+	perfresult.ScenarioElection5NWAL,
+	perfresult.ScenarioProposeSEQ5NWAL,
+	perfresult.ScenarioProposeConc85NWAL,
+	perfresult.ScenarioCommitLatency5NWAL,
+}
+
+// etcdRanOverTLS reports whether any recorded scenario sent its raft messages
+// over TLS.
+func etcdRanOverTLS(s *perfresult.BenchmarkSuite) bool {
+	for _, scenario := range etcdTLSScenarios {
+		if _, ran := s.Results[scenario]; ran {
+			return true
+		}
+	}
+	return false
+}
+
 // ---------------------------------------------------------------------------
 // Throughput Benchmarks (WAL)
 // ---------------------------------------------------------------------------
@@ -151,9 +176,10 @@ func BenchmarkCommitLatency_EtcdRaft(b *testing.B) {
 	tn := setupEtcdRaftNode(b)
 	rec := perfresult.NewLatencyRecorder(b.N)
 
-	start := time.Now()
 	benchEtcdRaftCommitLatency(b, tn, defaultPayloadSize, rec)
-	dur := time.Since(start)
+	// The bench function resets the timer after its warm-up proposals, so
+	// b.Elapsed covers the measured loop only, as in the other harnesses.
+	dur := b.Elapsed()
 
 	suite.AddResult(perfresult.ScenarioCommitLatencyWAL, b.N, dur, rec)
 
@@ -172,9 +198,10 @@ func BenchmarkCommitLatency_EtcdRaft_Memory(b *testing.B) {
 	tn := setupEtcdRaftNodeMemory(b)
 	rec := perfresult.NewLatencyRecorder(b.N)
 
-	start := time.Now()
 	benchEtcdRaftCommitLatency(b, tn, defaultPayloadSize, rec)
-	dur := time.Since(start)
+	// The bench function resets the timer after its warm-up proposals, so
+	// b.Elapsed covers the measured loop only, as in the other harnesses.
+	dur := b.Elapsed()
 
 	suite.AddResult(perfresult.ScenarioCommitLatencyMemory, b.N, dur, rec)
 
@@ -291,9 +318,10 @@ func BenchmarkCommitLatency_3N_EtcdRaft(b *testing.B) {
 
 	rec := perfresult.NewLatencyRecorder(b.N)
 
-	start := time.Now()
 	benchEtcdRaftCommitLatencyCluster(b, cluster, defaultPayloadSize, rec)
-	dur := time.Since(start)
+	// The bench function resets the timer after its warm-up proposals, so
+	// b.Elapsed covers the measured loop only, as in the other harnesses.
+	dur := b.Elapsed()
 
 	suite.AddResult(perfresult.ScenarioCommitLatency3NWAL, rec.Count(), dur, rec)
 
@@ -371,9 +399,10 @@ func BenchmarkCommitLatency_5N_EtcdRaft(b *testing.B) {
 
 	rec := perfresult.NewLatencyRecorder(b.N)
 
-	start := time.Now()
 	benchEtcdRaftCommitLatencyCluster(b, cluster, defaultPayloadSize, rec)
-	dur := time.Since(start)
+	// The bench function resets the timer after its warm-up proposals, so
+	// b.Elapsed covers the measured loop only, as in the other harnesses.
+	dur := b.Elapsed()
 
 	suite.AddResult(perfresult.ScenarioCommitLatency5NWAL, rec.Count(), dur, rec)
 
@@ -390,6 +419,7 @@ func TestMain(m *testing.M) {
 	exitCode := m.Run()
 
 	if len(suite.Results) > 0 {
+		suite.Config.TLS = etcdRanOverTLS(suite)
 		perfresult.WriteSuiteToStdout(suite)
 	}
 

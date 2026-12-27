@@ -628,7 +628,7 @@ func (s *clusterSim) cycle(r *simReplica, tear bool) error {
 		return fmt.Errorf("replica %d Commit: %w", r.id, err)
 	}
 	if n := len(u.CommittedEntries); n > 0 {
-		if err := s.history.apply(r.id, u.CommittedEntries); err != nil {
+		if err := s.history.apply(r.id, r.lastApplied, u.CommittedEntries); err != nil {
 			return err
 		}
 		r.lastApplied = u.CommittedEntries[n-1].Index
@@ -863,11 +863,19 @@ const (
 // #1459: it breaks an invariant both with the stale configuration gate removed
 // and with the gate as it was before the fix (TestClusterSim_KnownSeeds*
 // below). The first five break election safety with the gate removed.
-var simKnownSeeds = []int64{1348, 1376, 2817, 3020, 3575, 363, 1021}
+//
+// They come from a scan of the seeds from 1 upward for those that break the
+// same invariant in both modes. A change of the schedule, in the simulation or
+// in what a Peer accepts, asks for a new choice.
+var simKnownSeeds = []int64{1376, 4405, 5160, 6990, 8121, 1021, 98, 149, 384, 447, 519}
 
 // simTwoLeaderSeeds are the known seeds that break election safety with the
 // stale configuration gate removed.
 var simTwoLeaderSeeds = simKnownSeeds[:5]
+
+// simFormerSeeds are earlier known seeds that no longer break an invariant
+// without the gate; they still run with the gate in place.
+var simFormerSeeds = []int64{1348, 2817, 3020, 3575, 363}
 
 // Flags of TestClusterSim_Replay, the one entry point that replays any seed in
 // any mode (simReplayCommand prints it on every failure).
@@ -919,14 +927,22 @@ func TestClusterSim_RandomSchedules(t *testing.T) {
 	quietLogs(t)
 	for seed := int64(1); seed <= simRandomSeeds; seed++ {
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
-			if _, err := runSim(t, seed, simOptions{steps: simSteps}); err != nil {
+			s, err := runSim(t, seed, simOptions{steps: simSteps})
+			if err != nil {
 				t.Fatal(err)
+			}
+			// A schedule that commits or applies nothing checks no safety
+			// property over replicated entries; it must not pass silently.
+			if s.history.maxCommitted < 2 || len(s.history.applied) < 2 {
+				t.Fatalf("seed=%d: no progress: committed through %d, applied %d entries",
+					seed, s.history.maxCommitted, len(s.history.applied))
 			}
 		})
 	}
 }
 
-// TestClusterSim_KnownSeeds runs the regression seeds with the gate in place.
+// TestClusterSim_KnownSeeds runs the regression seeds, the former ones too,
+// with the gate in place.
 // Running clean is not enough: a gate that refused every campaign would leave
 // the cluster on its bootstrap configuration and break nothing. Each seed must
 // commit entries and a membership change, and its gate must meet the
@@ -934,7 +950,7 @@ func TestClusterSim_RandomSchedules(t *testing.T) {
 // proves a config change committed above the watermark NewPeer armed.
 func TestClusterSim_KnownSeeds(t *testing.T) {
 	quietLogs(t)
-	for _, seed := range simKnownSeeds {
+	for _, seed := range slices.Concat(simKnownSeeds, simFormerSeeds) {
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
 			s, err := runSim(t, seed, simOptions{steps: simSteps})
 			if err != nil {

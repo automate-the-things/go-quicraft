@@ -7,9 +7,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"maps"
+	"strings"
 	"sync"
+	"testing"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/sm"
 )
@@ -60,22 +63,62 @@ var _ sm.StateMachine = (*kv)(nil)
 
 func newKV(uint64, uint64) sm.StateMachine { return &kv{data: map[string]string{}} }
 
-// newKVCreate is the CreateFunc every replica starts its shard with.
-func newKVCreate() sm.CreateFunc { return sm.NewCreateFunc(newKV) }
+// nodeKV is the kv a replica process runs. An Update fault (an entry index
+// that does not rise, an undecodable put) ends the process, so the harness
+// sees an exit it did not cause and fails the run naming the replica,
+// instead of a shard that only stops serving.
+type nodeKV struct{ *kv }
 
-// Update applies each put and answers it with the value's length, which the
-// node checks so a misrouted result cannot pass for an acknowledgement.
+var _ sm.StateMachine = nodeKV{}
+
+func (s nodeKV) Update(ctx context.Context, entries []sm.Entry, results []sm.Result) error {
+	if err := s.kv.Update(ctx, entries, results); err != nil {
+		nodeDie("state machine: %v", err)
+	}
+	return nil
+}
+
+// newKVCreate is the CreateFunc every replica starts its shard with.
+func newKVCreate() sm.CreateFunc {
+	return sm.NewCreateFunc(func(uint64, uint64) sm.StateMachine { return nodeKV{&kv{data: map[string]string{}}} })
+}
+
+// putHash is the result Update answers put(key, value) with: an FNV-1a hash
+// of the proposal. The node checks it against its own command, so a result
+// delivered to another proposal does not pass for its acknowledgement.
+func putHash(key, value string) uint64 {
+	h := fnv.New64a()
+	_, _ = h.Write(encodePut(key, value))
+	return h.Sum64()
+}
+
+// checkPutResult fails a put whose result is not the hash of its own key and
+// value: the result of another entry.
+func checkPutResult(key, value string, got uint64) error {
+	if want := putHash(key, value); got != want {
+		return fmt.Errorf("put(%s) acknowledged with Value=%#x, want %#x, the hash of its own key and value", key, got, want)
+	}
+	return nil
+}
+
+// Update applies each put and answers it with putHash of its key and value.
+// Every entry's index must be above the last one applied (or restored from
+// a snapshot): one that is not is an entry applied twice or out of order,
+// and fails the batch.
 func (s *kv) Update(_ context.Context, entries []sm.Entry, results []sm.Result) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i, e := range entries {
+		if e.Index <= s.applied {
+			return fmt.Errorf("clusterproof: entry %d applied after entry %d: an index that does not rise is an entry applied twice or out of order", e.Index, s.applied)
+		}
 		k, v, err := decodePut(e.Cmd)
 		if err != nil {
 			return err
 		}
 		s.data[k] = v
 		s.applied = e.Index
-		results[i] = sm.Result{Value: uint64(len(v))}
+		results[i] = sm.Result{Value: putHash(k, v)}
 	}
 	return nil
 }
@@ -134,3 +177,46 @@ func (s *kv) RecoverFromSnapshot(_ context.Context, r io.Reader, _ <-chan struct
 }
 
 func (s *kv) Close(context.Context) error { return nil }
+
+// TestClusterproof_CheckerApplyOrder: an entry applied a second time, in a
+// later batch or in the same one, and an entry below the last applied index
+// fail Update.
+func TestClusterproof_CheckerApplyOrder(t *testing.T) {
+	put := func(i uint64, k string) sm.Entry { return sm.Entry{Index: i, Cmd: encodePut(k, "v")} }
+	s := newKV(0, 0)
+	if err := s.Update(t.Context(), []sm.Entry{put(5, "a")}, make([]sm.Result, 1)); err != nil {
+		t.Fatalf("first apply of entry 5: %v", err)
+	}
+	for _, batch := range [][]sm.Entry{
+		{put(5, "a")},
+		{put(4, "b")},
+		{put(6, "c"), put(6, "c")},
+	} {
+		if err := s.Update(t.Context(), batch, make([]sm.Result, len(batch))); err == nil || !strings.Contains(err.Error(), "does not rise") {
+			t.Fatalf("Update of entries %v after entry 5 = %v, want an index that does not rise", batch, err)
+		}
+	}
+}
+
+// TestClusterproof_CheckerSwappedResults: each put's result is checked
+// against its own key and value, so two results swapped between proposals,
+// even of values of the same length, fail.
+func TestClusterproof_CheckerSwappedResults(t *testing.T) {
+	entries := []sm.Entry{{Index: 1, Cmd: encodePut("a", "1")}, {Index: 2, Cmd: encodePut("b", "2")}}
+	results := make([]sm.Result, 2)
+	if err := newKV(0, 0).Update(t.Context(), entries, results); err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	if err := checkPutResult("a", "1", results[0].Value); err != nil {
+		t.Fatalf("a's own result: %v", err)
+	}
+	if err := checkPutResult("b", "2", results[1].Value); err != nil {
+		t.Fatalf("b's own result: %v", err)
+	}
+	if err := checkPutResult("a", "1", results[1].Value); err == nil {
+		t.Fatal("a accepted b's result")
+	}
+	if err := checkPutResult("b", "2", results[0].Value); err == nil {
+		t.Fatal("b accepted a's result")
+	}
+}

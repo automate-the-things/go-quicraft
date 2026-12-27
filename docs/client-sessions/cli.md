@@ -1,13 +1,12 @@
 # Client Sessions — CLI
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg/session.go`,
-> `pkg/internal/session` · Last verified: 2026-10-13
+> `pkg/internal/session` · Last verified: 2026-12-23
 > Conflicts with this document are defects. Fix them here first.
 
 **No CLI surface.** go-quicraft is a library and ships no binaries (there is no
 `cmd/` directory). A session belongs to an application's connection to a shard,
-so there is nothing for an operator to open, and the feature contributes no
-`CommandDefinition` to any parity suite.
+so there is nothing for an operator to open.
 
 There is deliberately no "list sessions" or "expire sessions" command either.
 Sessions are replicated state: expiring one out of band would change replicated

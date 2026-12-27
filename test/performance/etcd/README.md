@@ -69,8 +69,8 @@ recent full comparison is
 From the repository root:
 
 ```bash
-make perf-run PERF_PROFILE=<name> PERF_SYSTEMS=quicraft,etcd
-make perf-generate PERF_PROFILE=<name> PERF_SYSTEMS=quicraft,etcd
+make perf-run PERF_PROFILE=<name> PERF_SYSTEMS="quicraft etcd"
+make perf-generate PERF_PROFILE=<name> PERF_SYSTEMS="quicraft etcd"
 ```
 
 Or build and run the container directly; the build context must be the

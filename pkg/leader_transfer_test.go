@@ -37,6 +37,8 @@ const (
 	// transferWait bounds each wait on cluster state; every wait ends as
 	// soon as the state it waits for holds.
 	transferWait = 20 * time.Second
+	// raftAheadElectionRTT is the ElectionRTT of newRaftAheadOfViewCluster.
+	raftAheadElectionRTT = 100
 )
 
 // transferCluster is three in-process hosts, each running one replica of a
@@ -47,6 +49,42 @@ type transferCluster struct {
 }
 
 func newTransferCluster(t *testing.T) *transferCluster {
+	t.Helper()
+	return newTransferClusterWith(t, nil, 0)
+}
+
+// TestRequestLeaderTransfer_FailedShardReportsShardFailed: a transfer asked of
+// a leader whose shard has failed reports ErrShardFailed, whatever the target:
+// a valid voter or the leader's own replica, whose transfer is otherwise a
+// no-op success. The failed shard's inbox is closed, so without the check the
+// refused delivery was reported as the retryable ErrSystemBusy.
+func TestRequestLeaderTransfer_FailedShardReportsShardFailed(t *testing.T) {
+	c := newTransferCluster(t)
+	leaderID, _ := c.agreedLeader(transferWait)
+	h := c.hosts[leaderID-1]
+	h.engine.FailShard(h.engine.GetNode(transferShard), errors.New("latched for the test"))
+	for _, tc := range []struct {
+		name   string
+		target uint64
+	}{
+		{"another voter", leaderID%3 + 1},
+		{"its own replica", leaderID},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), transferWait)
+			defer cancel()
+			if err := h.RequestLeaderTransfer(ctx, transferShard, tc.target); !errors.Is(err, ErrShardFailed) {
+				t.Fatalf("RequestLeaderTransfer to %s (%d) on a failed leader = %v, want ErrShardFailed", tc.name, tc.target, err)
+			}
+		})
+	}
+}
+
+// newTransferClusterWith is newTransferCluster with hosts[i] given the event
+// listener listener(i); a nil listener func gives none. A non-zero
+// electionRTT replaces the shard's ElectionRTT.
+func newTransferClusterWith(t *testing.T, listener func(i int) *config.EventListener,
+	electionRTT uint64) *transferCluster {
 	t.Helper()
 	ca := testpki.NewCA(t)
 	leaves := ca.Leaves(t, 3)
@@ -59,6 +97,10 @@ func newTransferCluster(t *testing.T) *transferCluster {
 	members := make(map[uint64]string, 3)
 	ids := make(map[uint64]string, 3)
 	for i := range 3 {
+		var el *config.EventListener
+		if listener != nil {
+			el = listener(i)
+		}
 		h, err := NewHost(config.HostConfig{
 			WALDir:          t.TempDir(),
 			NodeHostDir:     t.TempDir(),
@@ -67,6 +109,7 @@ func newTransferCluster(t *testing.T) *transferCluster {
 			RTTMillisecond:  transferRTTMillis,
 			DeploymentID:    1,
 			NoSyncWAL:       true,
+			EventListener:   el,
 			TransportConfig: config.TransportConfig{MTLSConfig: leaves[i]},
 		}, WithoutEncryption())
 		if err != nil {
@@ -79,6 +122,9 @@ func newTransferCluster(t *testing.T) *transferCluster {
 	for i, h := range c.hosts {
 		scfg := testShardConfig(transferShard, uint64(i+1))
 		scfg.MemberIdentities = ids
+		if electionRTT != 0 {
+			scfg.ElectionRTT = electionRTT
+		}
 		if err := h.StartShard(members, false, kv.NewMemoryCreateFunc(), scfg); err != nil {
 			t.Fatalf("StartShard[%d]: %v", i, err)
 		}
@@ -609,4 +655,166 @@ func TestTransferState_SupersedingElectionVoidsAcceptedRequest(t *testing.T) {
 	if cp := *st; !cp.elected(2, 4) {
 		t.Fatal("agreed leader 2 term 4 after leader 3 accepted: not reported done")
 	}
+}
+
+// viewHold blocks a host's OnLeaderUpdated listener, once armed, on the
+// first event naming want as leader, until released. The host updates its
+// leadership view before it calls the listener of the same event, and calls
+// the listeners of later events only after it returns: while held, the view
+// keeps that event's leader whatever Raft does next.
+type viewHold struct {
+	want    atomic.Uint64
+	held    chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func newViewHold() *viewHold {
+	return &viewHold{held: make(chan struct{}), release: make(chan struct{})}
+}
+
+func (v *viewHold) listener() *config.EventListener {
+	return &config.EventListener{OnLeaderUpdated: func(info config.LeaderInfo) {
+		if want := v.want.Load(); want != 0 && info.LeaderID == want && v.want.CompareAndSwap(want, 0) {
+			close(v.held)
+			<-v.release
+		}
+	}}
+}
+
+func (v *viewHold) free() { v.once.Do(func() { close(v.release) }) }
+
+// newRaftAheadOfViewCluster starts a transferCluster and brings one replica,
+// x, to lead the shard by its Raft while its host's view still names another
+// leader, held so by a listener blocked on the earlier event. It returns the
+// cluster and x's host index.
+func newRaftAheadOfViewCluster(t *testing.T) (*transferCluster, int) {
+	t.Helper()
+	holds := []*viewHold{newViewHold(), newViewHold(), newViewHold()}
+	// The hand-off under test is given one election timeout; at 100 RTTs,
+	// one second, a stall on a loaded machine does not run it out.
+	c := newTransferClusterWith(t, func(i int) *config.EventListener { return holds[i].listener() },
+		raftAheadElectionRTT)
+	// Registered after the cluster's own cleanup, so it runs first: Close
+	// must not wait on a held listener.
+	t.Cleanup(func() {
+		for _, v := range holds {
+			v.free()
+		}
+	})
+
+	leaderID, _ := c.agreedLeader(transferWait)
+	x := 1 + int(leaderID)%3 // a follower
+	y := 1 + x%3             // the third replica
+	if uint64(y) == leaderID {
+		y = 1 + y%3
+	}
+	z := 6 - x - y // the replica that is neither x nor y
+	hx := c.hosts[x-1]
+	// raftLeader is the replica whose own Raft leads at the highest term, or
+	// 0 when none does. It is resolved again in every round of the waits
+	// below: the first leader can lose its term at any time, and a request
+	// sent to a former leader is refused.
+	raftLeader := func() (uint64, uint64) {
+		var leader, term uint64
+		for i, h := range c.hosts {
+			n := h.engine.GetNode(transferShard)
+			if n == nil {
+				continue
+			}
+			if id, tm := n.LeaderAndTerm(); id == uint64(i+1) && tm > term {
+				leader, term = id, tm
+			}
+		}
+		return leader, term
+	}
+	// Hand leadership to y and hold x's listener on the event naming it.
+	// Each wait has its own context, so that a slow first wait does not use
+	// up the second one's time.
+	holds[x-1].want.Store(uint64(y))
+	ctxY, cancelY := context.WithTimeout(context.Background(), transferWait)
+	defer cancelY()
+	var yTerm uint64
+	var yLeadSince time.Time
+	if !waitUntil(transferWait, func() bool {
+		select {
+		case <-holds[x-1].held:
+			return true
+		default:
+		}
+		lead, term := raftLeader()
+		switch {
+		case lead == 0:
+		case lead != uint64(y):
+			_ = c.hosts[lead-1].RequestLeaderTransfer(ctxY, transferShard, uint64(y))
+		case term != yTerm:
+			yTerm, yLeadSince = term, time.Now()
+		case time.Since(yLeadSince) > c.electionTimeout():
+			// y leads, but x's listener has not seen it within an election
+			// timeout: the event naming y came before the hold was armed.
+			// Move leadership away so that a new event names y.
+			_ = c.hosts[y-1].RequestLeaderTransfer(ctxY, transferShard, uint64(z))
+		}
+		return false
+	}) {
+		t.Fatalf("replica %d never saw replica %d lead", x, y)
+	}
+	// Then to x: x's Raft leads, its view still names y.
+	raftLeads := func() bool {
+		id, _ := hx.engine.GetNode(transferShard).LeaderAndTerm()
+		return id == uint64(x)
+	}
+	ctxX, cancelX := context.WithTimeout(context.Background(), transferWait)
+	defer cancelX()
+	if !waitUntil(transferWait, func() bool {
+		if raftLeads() {
+			return true
+		}
+		if lead, _ := raftLeader(); lead != 0 && lead != uint64(x) {
+			_ = c.hosts[lead-1].RequestLeaderTransfer(ctxX, transferShard, uint64(x))
+		}
+		return false
+	}) {
+		t.Fatalf("replica %d's Raft never took the lead", x)
+	}
+	if ns, err := hx.getNode(transferShard); err != nil || ns.isLeader.Load() {
+		t.Fatalf("replica %d's view already says it leads (err %v)", x, err)
+	}
+	return c, x
+}
+
+// awaitHandedOver waits until replica x's Raft no longer leads and the other
+// replicas agree on another leader.
+func (c *transferCluster) awaitHandedOver(x int) {
+	c.t.Helper()
+	if id, _ := c.hosts[x-1].engine.GetNode(transferShard).LeaderAndTerm(); id == uint64(x) {
+		c.t.Fatalf("replica %d's Raft still leads after the hand-off", x)
+	}
+	if !waitUntil(transferWait, func() bool {
+		var agreed uint64
+		for i := range c.hosts {
+			if i == x-1 {
+				continue
+			}
+			id, _ := c.leader(i)
+			if id == 0 || id == uint64(x) || (agreed != 0 && id != agreed) {
+				return false
+			}
+			agreed = id
+		}
+		return true
+	}) {
+		c.t.Fatalf("no other voter took over from replica %d", x)
+	}
+}
+
+// TestTransferBeforeClose_RaftLeadsAheadOfTheView closes the hand-off of a
+// replica whose Raft leads while its host's view does not yet: the view lags
+// a listener still running, and the hand-off goes by Raft too.
+func TestTransferBeforeClose_RaftLeadsAheadOfTheView(t *testing.T) {
+	c, x := newRaftAheadOfViewCluster(t)
+	ctx, cancel := context.WithTimeout(context.Background(), transferWait)
+	defer cancel()
+	c.hosts[x-1].transferBeforeClose(ctx)
+	c.awaitHandedOver(x)
 }

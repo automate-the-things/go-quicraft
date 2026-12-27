@@ -481,7 +481,7 @@ func newTagGuardRepos(t *testing.T) (work, remote string, env []string) {
 	if err := os.WriteFile(globalCfg, nil, 0o644); err != nil {
 		t.Fatalf("write gitconfig: %v", err)
 	}
-	env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+globalCfg)
+	env = gitFixtureEnv(append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+globalCfg))
 	tagGuardGit(t, base, env, "init", "-q", "--bare", remote)
 	tagGuardGit(t, work, env, "init", "-q", "-b", "main", ".")
 	// No background gc or maintenance on either side: a detached gc left
@@ -520,6 +520,7 @@ func tagGuardGit(t *testing.T, dir string, env []string, args ...string) string 
 // ("directory not empty"). The remote and the work tree must have every
 // background gc/maintenance path switched off.
 func TestTagMovementGuardRemoteHasNoBackgroundGC(t *testing.T) {
+	t.Parallel()
 	_, remote, env := newTagGuardRepos(t)
 	get := func(key string) string {
 		t.Helper()

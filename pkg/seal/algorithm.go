@@ -59,9 +59,10 @@ const (
 	// the implementation lives in algorithm_chacha.go behind //go:build !fips and
 	// is not registered when the binary is built with -tags fips: Valid() reports
 	// false and newAEADForAlgorithm returns ErrUnsupportedAlgorithm. The
-	// identifier itself is retained in every build because it is a WIRE value —
-	// it appears in the header of data already on disk, and a forensic reader
-	// must still be able to name what it is looking at.
+	// identifier itself is retained in every build because it is a WIRE value
+	// that appears in the header of data already on disk. In a FIPS build
+	// String() returns unknown(0x04) for it, because the name comes from the
+	// registry.
 	AlgChaCha20Poly1305 SymmetricAlgorithm = 0x04
 
 	// AlgXChaCha20Poly1305 selects XChaCha20-Poly1305: 32-byte key, 24-byte nonce.

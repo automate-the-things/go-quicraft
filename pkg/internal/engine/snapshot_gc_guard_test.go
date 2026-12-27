@@ -15,8 +15,11 @@
 package engine
 
 import (
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -51,5 +54,70 @@ func TestGCSnapshotDirs_RefusesToDeleteTheRecordedDirectory(t *testing.T) {
 		t.Fatalf("GC deleted the directory LogDB records (%s): the durable "+
 			"snapshot record now points at nothing, and every surviving "+
 			"directory here is a higher-indexed partial", recorded)
+	}
+}
+
+// TestGCSnapshotDirs_RemoveFailureReturnsError pins that one directory GC
+// cannot remove does not keep the others on disk: GC goes on with the next old
+// directory and returns the error of every one it could not remove.
+func TestGCSnapshotDirs_RemoveFailureReturnsError(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root bypasses file permissions")
+	}
+	base := t.TempDir()
+	const shardID, replicaID = 1, 1
+
+	mkdir := func(idx uint64) string {
+		t.Helper()
+		d := snapshotSaveDir(base, shardID, replicaID, idx)
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+		return d
+	}
+	// A file in a directory without write permission cannot be unlinked, so
+	// removing that directory fails.
+	mkLocked := func(idx uint64) string {
+		t.Helper()
+		d := mkdir(idx)
+		if err := os.WriteFile(filepath.Join(d, "held"), []byte("x"), 0o600); err != nil {
+			t.Fatalf("write into %s: %v", d, err)
+		}
+		t.Cleanup(func() {
+			if err := os.Chmod(d, 0o750); err != nil {
+				t.Errorf("restore the mode of %s: %v", d, err)
+			}
+		})
+		if err := os.Chmod(d, 0o500); err != nil {
+			t.Fatalf("chmod %s: %v", d, err)
+		}
+		return d
+	}
+
+	lockedOldest := mkLocked(1000)
+	old := mkdir(2000)
+	lockedLater := mkLocked(3000)
+	recorded := mkdir(4000)
+	kept := []string{recorded}
+	for i := range uint64(maxSnapshotsRetained) {
+		kept = append(kept, mkdir(5000+i))
+	}
+
+	err := gcSnapshotDirs(base, shardID, replicaID, filepath.Clean(recorded))
+	if !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("gcSnapshotDirs = %v, want an error matching fs.ErrPermission", err)
+	}
+	if _, statErr := os.Stat(old); !errors.Is(statErr, fs.ErrNotExist) {
+		t.Errorf("old directory %s was not removed after an earlier removal failed (stat: %v)", old, statErr)
+	}
+	for _, d := range []string{lockedOldest, lockedLater} {
+		if !strings.Contains(err.Error(), d) {
+			t.Errorf("error %q does not name %s, which could not be removed", err, d)
+		}
+	}
+	for _, d := range kept {
+		if _, statErr := os.Stat(d); statErr != nil {
+			t.Errorf("recorded or retained directory %s is gone: %v", d, statErr)
+		}
 	}
 }

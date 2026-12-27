@@ -76,15 +76,15 @@ const (
 	// inboundIdleRetention is how long an INBOUND connection may carry no
 	// frame at all before it is reclaimed.
 	//
-	// Nothing else ever reclaims one. This node's own quic.Config sets
+	// Nothing else reclaims one for being idle. This node's own quic.Config sets
 	// KeepAlivePeriod (10s) below MaxIdleTimeout (30s) for BOTH roles, so the
 	// listener PINGs every accepted connection indefinitely and QUIC's idle
-	// timeout can never fire on it; cleanStaleConnections reaps only
-	// connections whose context is ALREADY dead, and CloseTarget reaches the
-	// outbound half. A peer that completes a handshake and then says nothing
-	// therefore holds one of MaxIncomingConnections (256) and one of
-	// MaxConnectionsPerIP (16) for the process lifetime, for the cost of
-	// answering a PING every 10 seconds.
+	// timeout can never fire on it; cleanStaleConnections reaps only OUTBOUND
+	// connections whose context is ALREADY dead, and CloseTarget and
+	// CloseMember act only when called for that peer. A peer that completes a
+	// handshake and then says nothing would otherwise hold one of
+	// MaxIncomingConnections (256) and one of MaxConnectionsPerIP (16) for the
+	// process lifetime, for the cost of answering a PING every 10 seconds.
 	//
 	// It is set to the same order as peerIncarnationRetention and an order of
 	// magnitude above MaxIdleTimeout: any live Raft peering is far busier than
@@ -165,10 +165,12 @@ func (t *QUICTransport) getConnection(target, want string) (*quic.Conn, error) {
 	slog.Debug("initiating connection dial",
 		"target", target,
 	)
-	// The coalesced dial runs no user code: the connection event is reported
-	// by the goroutine that ran the dial, after Do has returned, so a listener
-	// that re-enters the transport finds no singleflight entry held (see
-	// dialAndPool). report stays nil on a goroutine whose Do only waited for
+	// The coalesced dial runs no event listener and no log handler: the
+	// connection event is reported by the goroutine that ran the dial, after
+	// Do has returned, so a listener that re-enters the transport finds no
+	// singleflight entry held (see dialAndPool). A configured PeerVerifier
+	// does run inside the dial, since the verification exchange is part of
+	// establishing the connection, so it runs while the flight is held. report stays nil on a goroutine whose Do only waited for
 	// another's dial; that goroutine waits on reported, which the dialing
 	// goroutine closes once report has returned.
 	//
@@ -322,13 +324,13 @@ func (t *QUICTransport) replaceUnboundPeer(target string, conn *quic.Conn, prese
 	t.connMu.Unlock()
 	if removed {
 		_ = conn.CloseWithError(QUICErrDialIdentity, closeReasonRedacted)
-		t.evictStreamsForTarget(target)
+		t.evictStreamsOwnedBy(target, conn)
 	}
 	return nil
 }
 
 // dialRefusalCooldown is how long a target whose peer failed the identity pin
-// is not dialed again. Refusing a peer costs a full QUIC and TLS handshake,
+// or the peer-verification exchange is not dialed again. Refusing a peer costs a full QUIC and TLS handshake,
 // and every send that misses the connection cache would otherwise pay one: a
 // handshake and log storm against that peer at the sender's message rate.
 const dialRefusalCooldown = time.Second
@@ -341,8 +343,8 @@ type dialRefusalKey struct {
 	want   string
 }
 
-// dialRefusal records a dial refused by the identity pin, for
-// dialRefusalCooldown.
+// dialRefusal records a dial refused by the identity pin or by the
+// peer-verification exchange, for dialRefusalCooldown.
 type dialRefusal struct {
 	at  time.Time
 	err error
@@ -442,14 +444,67 @@ func (t *QUICTransport) dialAndPool(target, want string) (*quic.Conn, func(), er
 			err = &DialError{Target: target, Err: &DialIdentityError{Presented: presented}}
 		}
 	}
-	if err == nil && t.cfg.PeerVerifier != nil {
+	if err == nil {
+		// From here the connection is visible to CloseMember: it is pending
+		// until the pooling step below takes it out, in the critical section
+		// that pools it, or until an exit of this function does. The
+		// deferred delete covers every exit, a panic included.
+		presented := peerNodeIdentity(conn)
+		t.connMu.Lock()
+		t.pending[conn] = presented
+		t.connMu.Unlock()
+		defer func() {
+			t.connMu.Lock()
+			delete(t.pending, conn)
+			t.connMu.Unlock()
+		}()
+		// A connection CloseMember swept ends the dial at once, so a local
+		// Verify hook still running does not hold every coalesced send to
+		// this target until DialTimeout. Only a swept connection cancels:
+		// a peer that sends a bad proof and closes must still be reported
+		// as refused, not as a lost connection. CloseMember deletes the
+		// pending entry before it closes, so the check is exact.
+		stop := context.AfterFunc(conn.Context(), func() {
+			t.connMu.RLock()
+			_, still := t.pending[conn]
+			t.connMu.RUnlock()
+			if !still {
+				cancel()
+			}
+		})
+		defer stop()
+	}
+	if err == nil && t.peerVerifier != nil {
 		// The exchange runs before the connection enters the pool, so no
 		// stream is handed out and no frame is sent on a connection whose
 		// peer has not passed. The dial's own context bounds it.
-		if perr := verifyPeerOutbound(ctx, conn, t.cfg.PeerVerifier, t.cfg.Wire); perr != nil {
+		if perr := verifyPeerOutbound(ctx, conn, t.peerVerifier, t.cfg.Wire); perr != nil {
+			if !t.takePending(conn) {
+				// CloseMember took the connection while its exchange ran, and
+				// closed it: the exchange failed because of that close, not
+				// because the peer was refused. The error is a plain dial
+				// error, never a remembered refusal, so the next send dials
+				// at once.
+				err = &DialError{Target: target, Err: errMemberClosed}
+				return nil, t.connectionEvent(target, nil, err), err
+			}
+			if lost := t.peerProofLost(perr); lost != nil {
+				// The connection went away, or this host is stopping:
+				// a failed dial, not a refused peer. The close carries no
+				// QUICErrPeerProof, so the peer does not read it as a
+				// refusal either.
+				_ = conn.CloseWithError(QUICErrShutdown, "connection ended during peer verification")
+				err = &DialError{Target: target, Err: lost}
+				return nil, t.connectionEvent(target, nil, err), err
+			}
 			_ = conn.CloseWithError(QUICErrPeerProof, closeReasonRedacted)
-			t.reportPeerRefused(conn, perr)
 			err = &DialError{Target: target, Err: perr}
+			// Reported with the dial's connection report, after the
+			// shared dial has settled: the collector, the logger and
+			// OnPeerRefused never run inside the dial every waiter on
+			// this destination shares.
+			remote, event := remoteAddrOf(conn), t.connectionEvent(target, nil, err)
+			return nil, func() { t.reportPeerRefused(remote, perr); event() }, err
 		}
 	}
 	if err != nil {
@@ -462,6 +517,14 @@ func (t *QUICTransport) dialAndPool(target, want string) (*quic.Conn, func(), er
 	// Stop began — in which case Stop's drain will close it. This prevents a
 	// connection leaking past shutdown when a dial races Stop().
 	t.connMu.Lock()
+	if _, still := t.pending[conn]; !still {
+		// CloseMember took the connection out of pending and closed it
+		// before it could be pooled: it is not pooled, and not closed again.
+		t.connMu.Unlock()
+		err = &DialError{Target: target, Err: errMemberClosed}
+		return nil, t.connectionEvent(target, nil, err), err
+	}
+	delete(t.pending, conn)
 	if t.stopped.Load() {
 		t.connMu.Unlock()
 		_ = conn.CloseWithError(QUICErrShutdown, "transport stopped during dial")
@@ -536,9 +599,11 @@ func (t *QUICTransport) connectionEvent(target string, conn *quic.Conn, err erro
 		if err != nil {
 			// A dial the peer-verification exchange refused is reported
 			// as that first, then as the failed dial it also is.
+			// The event carries the *PeerVerificationError
+			// config.EventListener promises, not the *DialError.
 			var refused func()
-			if _, ok := errors.AsType[*PeerVerificationError](err); ok {
-				refused = t.peerVerificationEvent(target, err)
+			if pe, ok := errors.AsType[*PeerVerificationError](err); ok {
+				refused = t.peerVerificationEvent(target, pe)
 			}
 			var failed func()
 			if cb := t.eventListener.OnConnectionFailed; cb != nil {
@@ -589,12 +654,29 @@ func (t *QUICTransport) serves(peer, want string) bool {
 	return peer == want
 }
 
-// connServes reports whether conn may carry a send that must reach want (see
-// serves).
-func (t *QUICTransport) connServes(conn *quic.Conn, want string) bool {
+// connServesHook is a test seam, nil outside tests: when set, connServes calls
+// it after its look at the pool, so a test can unpool a connection between the
+// look and the decision taken on it. A caller's shard lock is held.
+var connServesHook func()
+
+// connServes reports whether conn is the live pooled connection for target,
+// and whether it may carry a send that must reach want (see serves). Both come
+// from one look at the pool: leaving the pool also deletes the connection's
+// peer entry, so an identity read after a separate liveness check would take a
+// connection that has just left for one to another peer. served means nothing
+// for a conn that is not live, except for a retry entry without an owner,
+// which only tests create. A caller may hold a stream shard lock (see
+// isLivePooled).
+func (t *QUICTransport) connServes(target string, conn *quic.Conn, want string) (live, served bool) {
 	t.connMu.RLock()
-	defer t.connMu.RUnlock()
-	return t.serves(t.connPeer[conn], want)
+	cur, ok := t.conns[target]
+	live = ownerIsLivePooled(conn, cur, ok)
+	served = t.serves(t.connPeer[conn], want)
+	t.connMu.RUnlock()
+	if connServesHook != nil {
+		connServesHook()
+	}
+	return live, served
 }
 
 // dropIdentityMismatch counts, and logs at a sampled rate, a message the send
@@ -649,6 +731,14 @@ func (t *QUICTransport) preOpenHeartbeatStream(target string, conn *quic.Conn) {
 	key := streamKey{target: target, idx: 0}
 
 	shard.mu.Lock()
+	if !t.isLivePooled(target, conn) {
+		// The connection left the pool while the stream opened (CloseMember,
+		// a drain or a replacing dial), and its streams may already be
+		// evicted: a stream inserted now would stay pooled on it until Stop.
+		shard.mu.Unlock()
+		closeStreamQuietly(s, "transport: stream close failed during preopen on an unpooled connection", target, 0)
+		return
+	}
 	if existing, ok := shard.streams[key]; ok {
 		existingOwner := shard.owners[key]
 		// Keep the pooled entry unless its connection is dead; superseded entries are evicted lazily by getStream.
@@ -965,14 +1055,15 @@ func (t *QUICTransport) removeAndCloseConnection(target string, reason string) b
 // stream, send-queue and incarnation teardown, which stays keyed on a cached
 // outbound exactly as before.
 //
-// It exists because nothing else ever closes a connection to a peer that is
-// simply GONE. KeepAlivePeriod is below MaxIdleTimeout, so quic-go PINGs the
+// It exists because nothing else closes a busy or outbound connection to a peer
+// that is simply GONE. KeepAlivePeriod is below MaxIdleTimeout, so quic-go PINGs the
 // connection indefinitely and it never idle-closes; cleanStaleConnections only
 // reaps connections whose context is ALREADY dead, and a removed-but-still-
 // running member answers keep-alives forever. Without an explicit teardown the
 // connection, its streams, its epoch records and its keep-alive traffic persist
-// for the process lifetime. That is true in BOTH directions, and the inbound
-// one is not a subset of the outbound: a removed member that dialed this node
+// for the process lifetime; an inbound one goes earlier only once it has carried
+// no frame for inboundIdleRetention (reapIdleInboundConns). The inbound
+// direction is not a subset of the outbound: a removed member that dialed this node
 // while this node never dialed it has no outbound entry at all, so an
 // outbound-only teardown reclaimed exactly nothing.
 //
@@ -981,8 +1072,8 @@ func (t *QUICTransport) removeAndCloseConnection(target string, reason string) b
 // tear down live, healthy connections, because registry entries legitimately
 // vanish (or have not appeared yet) under a healthy connection — a shard
 // teardown that precedes its own restart, a rolled-back speculative
-// pre-register, a joining replica with empty membership, bootstrap-snapshot
-// authorization by address, and multi-minute in-flight snapshot streams.
+// pre-register, a joining replica with empty membership, and multi-minute
+// in-flight snapshot streams.
 //
 // CALLER CONTRACT: one connection is keyed by ADDRESS and multiplexed across
 // every shard that talks to that host (see conns and streamIndexFor, which maps
@@ -1057,6 +1148,124 @@ func (t *QUICTransport) CloseTarget(address string) bool {
 
 	slog.Info("closed connection to removed peer", "target", address)
 	return true
+}
+
+// CloseMember closes every live connection between this transport and the
+// member that presents identity, in both directions, and returns how many it
+// closed: pooled outbounds, outbounds draining after a newer peer incarnation
+// was seen, dials whose peer proof exchange is still running, and inbound
+// connections, each matched by the node identity its certificate presented.
+// Each is closed once, with QUICErrMemberClosed and the redacted reason, and
+// calls that overlap count it once between them.
+//
+// The member stays a member, and unlike CloseTarget nothing else is
+// forgotten: its send queue, peer incarnation and remembered dial refusals
+// stay, and only the pooled streams of the closed connections are evicted.
+// The call is not deferred by a snapshot in flight (only a transfer on a
+// closed connection is cut) and closes a peer that shares this node's host
+// name, since the identity, not the address, picks the connections.
+//
+// A connection whose handshake completes after the sweep is not closed; its
+// proof exchange has not begun, so the peer-verification hook judges it with
+// its current answer. A caller that means to refuse the member changes what
+// the hook answers first, then calls.
+func (t *QUICTransport) CloseMember(identity string) int {
+	if identity == "" {
+		return 0
+	}
+	type pooledConn struct {
+		target string
+		conn   *quic.Conn
+	}
+	var (
+		pooled []pooledConn
+		others []*quic.Conn
+		// live counts the connections not yet closed when collected: one
+		// that an earlier call, its peer or a stop already closed may stay
+		// in a map until its owner removes it, and is not counted again.
+		live int
+	)
+	countLive := func(conn *quic.Conn) {
+		if conn.Context().Err() == nil {
+			live++
+		}
+	}
+	t.connMu.Lock()
+	for target, conn := range t.conns {
+		if t.connPeer[conn] != identity {
+			continue
+		}
+		countLive(conn)
+		pooled = append(pooled, pooledConn{target: target, conn: conn})
+		delete(t.connPeer, conn)
+		delete(t.conns, target)
+		delete(t.connEpoch, target)
+	}
+	// Taking a draining entry takes over its close obligation:
+	// closeAfterDrain finds the entry gone and does not close it again.
+	for conn := range t.draining {
+		if peerNodeIdentity(conn) == identity {
+			countLive(conn)
+			others = append(others, conn)
+			delete(t.draining, conn)
+		}
+	}
+	// A pending dial whose entry is gone is never pooled: see dialAndPool.
+	for conn, presented := range t.pending {
+		if presented == identity {
+			countLive(conn)
+			others = append(others, conn)
+			delete(t.pending, conn)
+		}
+	}
+	t.connMu.Unlock()
+
+	// Inbound connections are published once their handshake completes and
+	// before their proof exchange starts, so one still being verified is
+	// matched here too. The entry stays for its owner to remove, so a call
+	// that overlaps this one can find it as well: both close it, and the one
+	// that claims it counts it. The claim comes after the liveness check: a
+	// call that claimed first could find the connection closed by the call it
+	// beat, and neither would count it.
+	t.inboundConns.Range(func(k, v any) bool {
+		conn, ok := k.(*quic.Conn)
+		if !ok || peerNodeIdentity(conn) != identity {
+			return true
+		}
+		if state, ok := v.(*inboundConnState); ok && conn.Context().Err() == nil &&
+			state.memberCloseCounted.CompareAndSwap(false, true) {
+			live++
+		}
+		others = append(others, conn)
+		return true
+	})
+
+	for _, p := range pooled {
+		_ = p.conn.CloseWithError(QUICErrMemberClosed, closeReasonRedacted)
+	}
+	for _, conn := range others {
+		_ = conn.CloseWithError(QUICErrMemberClosed, closeReasonRedacted)
+	}
+	for _, p := range pooled {
+		t.evictStreamsOwnedBy(p.target, p.conn)
+	}
+	closed := live
+	if closed > 0 {
+		supervise.LogContained(func() {
+			slog.Info("closed connections of member", "identity", identity, "connections", closed)
+		})
+	}
+	return closed
+}
+
+// takePending removes conn from the pending set and reports whether it was
+// still there; false means CloseMember took it and closed it.
+func (t *QUICTransport) takePending(conn *quic.Conn) bool {
+	t.connMu.Lock()
+	defer t.connMu.Unlock()
+	_, still := t.pending[conn]
+	delete(t.pending, conn)
+	return still
 }
 
 // forgetPeerIncarnation drops target's incarnation record outright.
@@ -1171,8 +1380,8 @@ func ownerIsLivePooled(owner, pooled *quic.Conn, pooledOK bool) bool {
 	return owner != nil && pooledOK && pooled == owner && owner.Context().Err() == nil
 }
 
-// closeStreamQuietly closes a stream getStream is discarding; a close error is
-// diagnostic only.
+// closeStreamQuietly closes a stream getStream or preOpenHeartbeatStream is
+// discarding; a close error is diagnostic only.
 //
 // The diagnostic is contained: getStream closes two streams back to back on
 // one path, and a log handler ending the first close's goroutine left the
@@ -1186,7 +1395,8 @@ func closeStreamQuietly(stream *quic.Stream, msg, target string, shardID uint64)
 }
 
 // getStream returns a pooled QUIC stream for the given target. Heartbeats
-// use stream index 0, data messages use (shardID % (poolSize-1)) + 1.
+// use stream index 0, data messages use (shardID % (poolSize-1)) + 1, or
+// index 0 too when the pool size is 1.
 // The stream pool is sharded across streamShardCount buckets to reduce
 // lock contention.
 //
@@ -1227,12 +1437,16 @@ func (t *QUICTransport) getStream(target string, shardID uint64, isHeartbeat boo
 		// while a fresh conn is cached, and returning a stream on a dead conn
 		// would block for the full write deadline before failing.
 		existingOwner := shard.owners[key]
-		t.connMu.RLock()
-		cachedConn, connOK := t.conns[target]
-		t.connMu.RUnlock()
-
-		existingLive := ownerIsLivePooled(existingOwner, cachedConn, connOK)
-		if existingLive && !t.connServes(existingOwner, want) {
+		judged := existingOwner
+		if judged == nil {
+			// Owner unknown (only test-injected raw streams reach this): fall
+			// back to the cached conn's liveness, preserving prior behavior.
+			t.connMu.RLock()
+			judged = t.conns[target]
+			t.connMu.RUnlock()
+		}
+		existingLive, existingServes := t.connServes(target, judged, want)
+		if existingOwner != nil && existingLive && !existingServes {
 			// The entry is on the live pooled connection, but its peer is not
 			// this send's destination: the connection we opened on was
 			// replaced meanwhile by one to another peer. Refuse rather than
@@ -1242,15 +1456,7 @@ func (t *QUICTransport) getStream(target string, shardID uint64, isHeartbeat boo
 			closeStreamQuietly(s, "transport: stream close failed during getStream refusal", target, shardID)
 			return nil, &DialError{Target: target, Err: &DialIdentityError{}}
 		}
-		existingUsable := false
-		if existingOwner != nil {
-			existingUsable = existingLive
-		} else if connOK {
-			// Owner unknown (only test-injected raw streams reach this): fall
-			// back to the cached conn's liveness, preserving prior behavior.
-			existingUsable = cachedConn.Context().Err() == nil && t.connServes(cachedConn, want)
-		}
-		if existingUsable {
+		if existingLive && existingServes {
 			// Prefer the already-cached stream; close the duplicate we opened.
 			shard.mu.Unlock()
 			closeStreamQuietly(s, "transport: stream close failed during getStream dedup", target, shardID)
@@ -1260,7 +1466,7 @@ func (t *QUICTransport) getStream(target string, shardID uint64, isHeartbeat boo
 		// The existing entry is stale. If the connection WE just opened on is
 		// the current, live cached conn, our fresh stream is good: replace the
 		// stale entry in place WITHOUT tearing down the healthy connection.
-		if connOK && cachedConn == conn && conn.Context().Err() == nil {
+		if t.isLivePooled(target, conn) {
 			shard.put(key, s, conn)
 			shard.mu.Unlock()
 			closeStreamQuietly(existing, "transport: stale stream close failed during getStream replace", target, shardID)
@@ -1274,44 +1480,96 @@ func (t *QUICTransport) getStream(target string, shardID uint64, isHeartbeat boo
 		shard.drop(key)
 		shard.mu.Unlock()
 		closeStreamQuietly(existing, "transport: stale stream close failed during getStream dedup", target, shardID)
-		closeStreamQuietly(s, "transport: new stream close failed during getStream dedup", target, shardID)
-		t.removeConnection(target, conn)
-		t.evictStreamsOwnedBy(target, conn)
-		retryConn, retryErr := t.getConnection(target, want)
-		if retryErr != nil {
-			return nil, retryErr
-		}
-		retryCtx, retryCancel := context.WithTimeout(t.shutdownCtx, streamOpenTimeout)
-		defer retryCancel()
-		retryStream, retryErr := retryConn.OpenStreamSync(retryCtx)
-		if retryErr != nil {
-			return nil, retryErr
-		}
-		// Double-check before inserting: between releasing the shard lock
-		// above (for eviction) and re-acquiring it here, a concurrent
-		// getStream/sendBatch/preOpenHeartbeatStream may have already cached
-		// a live stream at this key. Overwriting it would leak that stream
-		// (and its flow-control window), which is exactly the peer-restart
-		// churn scenario this path handles.
-		shard.mu.Lock()
-		if existingRetry, ok := shard.streams[key]; ok {
-			retryOwner := shard.owners[key]
-			shard.mu.Unlock()
-			closeStreamQuietly(retryStream, "transport: duplicate retry stream close failed", target, shardID)
-			if !t.connServes(retryOwner, want) {
-				// Cached meanwhile on a connection to another peer.
-				return nil, &DialError{Target: target, Err: &DialIdentityError{}}
-			}
-			return existingRetry, nil
-		}
-		shard.put(key, retryStream, retryConn)
+		return t.retryStreamOnFreshConn(shard, key, shardID, want, conn, s)
+	}
+	if !t.isLivePooled(target, conn) {
+		// The connection was taken out of the pool after the stream was
+		// opened on it (CloseMember, a drain or a replacing dial), and its
+		// streams may already be evicted: inserting would leave a stream
+		// pooled on a connection nothing sweeps again. Retry once on the
+		// pooled connection instead of failing the send, since a drained
+		// outbound is unpooled too and a vote dropped there is lost for the
+		// term.
 		shard.mu.Unlock()
-		return retryStream, nil
+		return t.retryStreamOnFreshConn(shard, key, shardID, want, conn, s)
 	}
 	shard.put(key, s, conn)
 	shard.mu.Unlock()
 
 	return s, nil
+}
+
+// isLivePooled reports whether conn is the live pooled connection for target.
+// A caller that holds a stream shard lock may call it: the lock order is
+// shard.mu, then connMu.
+func (t *QUICTransport) isLivePooled(target string, conn *quic.Conn) bool {
+	t.connMu.RLock()
+	cur, ok := t.conns[target]
+	t.connMu.RUnlock()
+	return ownerIsLivePooled(conn, cur, ok)
+}
+
+// retryStreamOnFreshConn is getStream's single retry when the stream s it
+// opened on conn cannot be pooled because conn is no longer the live pooled
+// connection. It closes s, takes conn out of the pool with its streams, opens
+// a stream on the connection getConnection returns, and pools it at key. It
+// is called without the shard lock held, and does not retry again.
+func (t *QUICTransport) retryStreamOnFreshConn(shard *streamShard, key streamKey, shardID uint64, want string, conn *quic.Conn, s *quic.Stream) (*quic.Stream, error) {
+	target := key.target
+	closeStreamQuietly(s, "transport: new stream close failed during getStream dedup", target, shardID)
+	t.removeConnection(target, conn)
+	t.evictStreamsOwnedBy(target, conn)
+	retryConn, retryErr := t.getConnection(target, want)
+	if retryErr != nil {
+		return nil, retryErr
+	}
+	retryCtx, retryCancel := context.WithTimeout(t.shutdownCtx, streamOpenTimeout)
+	defer retryCancel()
+	retryStream, retryErr := retryConn.OpenStreamSync(retryCtx)
+	if retryErr != nil {
+		return nil, retryErr
+	}
+	// Double-check before inserting: between releasing the shard lock
+	// (for eviction) and re-acquiring it here, a concurrent
+	// getStream/sendBatch/preOpenHeartbeatStream may have already cached
+	// a live stream at this key. Overwriting it would leak that stream
+	// (and its flow-control window), which is exactly the peer-restart
+	// churn scenario this path handles.
+	var stale *quic.Stream
+	shard.mu.Lock()
+	if existingRetry, ok := shard.streams[key]; ok {
+		retryOwner := shard.owners[key]
+		ownerLive, ownerServes := t.connServes(target, retryOwner, want)
+		if retryOwner == nil || ownerLive {
+			shard.mu.Unlock()
+			closeStreamQuietly(retryStream, "transport: duplicate retry stream close failed", target, shardID)
+			if !ownerServes {
+				// Cached meanwhile on a connection to another peer.
+				return nil, &DialError{Target: target, Err: &DialIdentityError{}}
+			}
+			return existingRetry, nil
+		}
+		// The entry's connection has left the pool and its streams are
+		// about to be evicted: replace the entry.
+		shard.drop(key)
+		stale = existingRetry
+	}
+	if !t.isLivePooled(target, retryConn) {
+		// The retry's connection left the pool too: fail this send rather
+		// than pool a stream nothing sweeps, and do not retry again.
+		shard.mu.Unlock()
+		if stale != nil {
+			closeStreamQuietly(stale, "transport: stale retry stream close failed", target, shardID)
+		}
+		closeStreamQuietly(retryStream, "transport: unpooled retry stream close failed", target, shardID)
+		return nil, ErrStreamClosed
+	}
+	shard.put(key, retryStream, retryConn)
+	shard.mu.Unlock()
+	if stale != nil {
+		closeStreamQuietly(stale, "transport: stale retry stream close failed", target, shardID)
+	}
+	return retryStream, nil
 }
 
 // connectionCleanup periodically scans all pooled connections and removes
@@ -1447,6 +1705,11 @@ func (t *QUICTransport) revokeCheckConnections() {
 type inboundConnState struct {
 	// lastActive is the Unix-nanosecond time of the last frame header read, written atomically per frame.
 	lastActive atomic.Int64
+	// memberCloseCounted is set by the CloseMember call that counts the
+	// connection. The entry outlives the close until its owner removes it, so
+	// overlapping calls can both find it open; only the one that sets this
+	// counts it.
+	memberCloseCounted atomic.Bool
 }
 
 // touch stamps the connection as having just carried a frame.
@@ -1462,9 +1725,9 @@ func (s *inboundConnState) touch(now time.Time) {
 // This is the IDLE half of the inbound reclaim policy; closeInboundFromPeer is
 // the UNAUTHORIZED half and revokeCheckConnections the REVOKED half. All three
 // run without a goroutine of their own — the first and third on the existing
-// 30s cleanup tick, the second event-driven from CloseTarget — so post-
-// admission inbound state is bounded by one tick interval rather than by the
-// process lifetime.
+// 30s cleanup tick, the second event-driven from CloseTarget — so an idle
+// inbound connection is held for at most inboundIdleRetention plus one tick
+// interval rather than for the process lifetime.
 //
 // The close is all that is needed to reclaim the rest: it cancels the
 // connection context, AcceptStream fails, handleConnection returns, and its
@@ -1573,9 +1836,9 @@ func (t *QUICTransport) closeInboundOnShutdown() int {
 
 // cleanStaleConnections removes connections whose context is done and
 // evicts all pooled streams that targeted the dead connection. Without
-// stream eviction, subsequent getStream calls would return cached but
-// broken streams, causing repeated write failures until the stream is
-// individually evicted by sendBatch. It also reaps the incarnation records of
+// stream eviction, each broken stream would stay pooled until a getStream
+// call for its key found its connection dead and evicted it
+// (cachedStream). It also reaps the incarnation records of
 // peers that are neither connected nor talking.
 //
 // Nothing but map surgery happens under connMu. connMu is the transport's
@@ -1591,8 +1854,16 @@ func (t *QUICTransport) cleanStaleConnections() {
 	// The scan releases connMu by defer: a panic in it must not leave the
 	// pool locked for the sweep the cleanup loop restarts, and for every
 	// sender after it.
-	deadTargets := func() []string {
-		var dead []string
+	//
+	// Each dead connection is kept with its address, so the eviction below
+	// drops only that connection's streams: a stream already pooled on a
+	// connection that replaced it for the same address is not touched.
+	type deadConn struct {
+		target string
+		conn   *quic.Conn
+	}
+	dead := func() []deadConn {
+		var dead []deadConn
 		t.connMu.Lock()
 		defer t.connMu.Unlock()
 		for addr, conn := range t.conns {
@@ -1601,12 +1872,16 @@ func (t *QUICTransport) cleanStaleConnections() {
 				delete(t.connPeer, conn)
 				delete(t.conns, addr)
 				delete(t.connEpoch, addr)
-				dead = append(dead, addr)
+				dead = append(dead, deadConn{target: addr, conn: conn})
 			default:
 			}
 		}
 		return dead
 	}()
+	deadTargets := make([]string, len(dead))
+	for i := range dead {
+		deadTargets[i] = dead[i].target
+	}
 
 	// Evict all pooled streams belonging to dead connections, then notify.
 	// This must happen outside connMu to avoid lock ordering issues with
@@ -1626,8 +1901,8 @@ func (t *QUICTransport) cleanStaleConnections() {
 	// that record (see removeConnection). They age out through
 	// reapPeerIncarnations instead, which only forgets an address that has
 	// been both disconnected and silent for a long window.
-	for _, target := range deadTargets {
-		t.evictStreamsForTarget(target)
+	for _, d := range dead {
+		t.evictStreamsOwnedBy(d.target, d.conn)
 	}
 	t.reapPeerIncarnations(time.Now())
 
@@ -1649,9 +1924,10 @@ func (t *QUICTransport) cleanStaleConnections() {
 }
 
 // evictStreamsForTarget removes and closes all pooled streams whose
-// streamKey targets the given address. Called when a connection dies
-// so that subsequent getStream calls will open fresh streams on a
-// new connection instead of returning stale, broken streams.
+// streamKey targets the given address, whichever connection they were
+// opened on. Called when the connection to an address is torn down as a
+// whole (CloseTarget, and dropFailedStreamConn for a stream with no known
+// owner); a dead connection's own streams go through evictStreamsOwnedBy.
 func (t *QUICTransport) evictStreamsForTarget(target string) {
 	for i := range t.streamShards {
 		shard := &t.streamShards[i]
@@ -1964,6 +2240,9 @@ func canonicalCertHost(host string) string {
 //     node by IP while its RaftAddress is a hostname, which made a node flag
 //     ITSELF.
 //
+// An EMPTY peerHost, which names no host to compare, is reported as co-located
+// too.
+//
 // Certificates are matched on host alone, so neither case can be given
 // per-node SANs; flagging them would fail single-machine and mixed-form
 // deployments while telling the operator nothing they could act on.
@@ -1984,7 +2263,7 @@ func isCoLocatedCertHost(selfHost, peerHost string) bool {
 // inboundAuthorizedFor answers "is the claimed address present in the sender's
 // certificate", and three separate controls reduce to that answer: clearing a
 // spoofed SourceAddress, deciding who may mutate peerEpoch and evict a live
-// outbound, and binding a snapshot sender to its shard identity. Presence is
+// outbound, and learning a member's route from a SourceAddress. Presence is
 // only a meaningful authorization when SANs are EXCLUSIVE per node. Issue the
 // cluster one wildcard certificate (*.raft.example.com) or one certificate
 // carrying every node's SAN — both routine, both perfectly valid against the CA
@@ -2052,22 +2331,23 @@ func verifyCertificateExclusivity(leaf *x509.Certificate, selfAddr string, peers
 // never executes them at all — it simply does not call them. Only a check on
 // what arrives can refuse a peer that did not cooperate.
 //
-// The rule, and why it is the right one: every in-band authorization the
-// transport and the message handler perform reduces to "does the sender's
+// The rule, and why it is the right one: every ADDRESS-scoped in-band decision
+// the transport and the message handler make reduces to "does the sender's
 // certificate cover this address". A leaf that covers this node's host covers
 // every OTHER member's host too under the certificate shapes that produce it —
 // a wildcard SAN (*.raft.example.com) or one shared certificate carrying every
-// node's SAN. Its holder can therefore assert any member's msg.From and have
-// forged ReplicateResp and RequestVoteResp counted toward quorum. This node
+// node's SAN. Its holder can therefore claim any member's SourceAddress. It
+// cannot assert another member's msg.From, which is bound to the peer's node
+// identity and not to its SANs (see PeerAuth). This node
 // cannot enumerate the other members here (the transport has no shard
 // membership), but it does not need to: it is itself a member, so "covers me"
 // is a sound proxy for "covers everyone", and it is a fact this node can check
 // against nothing but its own configured address.
 //
 // It is done ONCE PER CONNECTION, deliberately. The per-message alternative —
-// probing each member address through senderAuthorized — thrashes the
+// probing each member address through inboundAuthorizedForCached — thrashes the
 // 4-slot-per-connection decision cache and trips its 16-distinct-miss
-// fail-closed cap (see inboundAuthorizedForCached), which would permanently
+// fail-closed cap (srcAddrAuthMaxDistinct), which would permanently
 // kill every connection on any shard with five or more members. A certificate
 // is fixed for the life of a connection, so once is also sufficient.
 //
@@ -2380,8 +2660,8 @@ func (t *QUICTransport) releaseConnMsgRecvBudget(conn *quic.Conn, n int64) {
 	v.(*peerMsgBudget).reserved.Add(-n)
 }
 
-// ConnectionCount returns the number of active connections in the pool.
-// Used for testing and metrics.
+// ConnectionCount returns the number of outbound connections in the pool,
+// a dead one not yet removed included. Used for testing.
 func (t *QUICTransport) ConnectionCount() int {
 	t.connMu.RLock()
 	n := len(t.conns)
@@ -2390,7 +2670,7 @@ func (t *QUICTransport) ConnectionCount() int {
 }
 
 // StreamCount returns the total number of pooled streams across all shards.
-// Used for testing and metrics.
+// Used for testing.
 func (t *QUICTransport) StreamCount() int {
 	total := 0
 	for i := range t.streamShards {
@@ -2420,7 +2700,8 @@ func isPeerFrameRejection(err error) bool {
 
 // streamIndexFor returns the stream-pool index a message with the given shard
 // uses: heartbeats are pinned to index 0 so they are never queued behind a
-// replication burst, data messages are spread over the remaining indices.
+// replication burst, data messages are spread over the remaining indices. A
+// StreamPoolSize of 1 leaves none, and data shares index 0.
 func (t *QUICTransport) streamIndexFor(shardID uint64, isHeartbeat bool) uint64 {
 	if isHeartbeat {
 		return 0
@@ -2434,11 +2715,11 @@ func (t *QUICTransport) streamIndexFor(shardID uint64, isHeartbeat bool) uint64 
 
 // evictStream removes and closes exactly one pooled stream, leaving the
 // connection and every other stream on it untouched. Used when a stream is
-// individually unusable (the peer reset it) rather than when the connection is
-// suspect — evictStreamsForTarget plus removeAndCloseConnection remains the
-// response to a dead connection.
+// individually unusable (the peer reset it, or its connection is no longer the
+// pooled one) rather than when the pooled connection is suspect —
+// dropFailedStreamConn is the response to a failed write.
 //
-// The pooled entry is replaced only if it is still the same stream: a
+// The pooled entry is removed only if it is still the same stream: a
 // concurrent sender may already have opened a healthy replacement at this key,
 // and evicting that would leak it along with its flow-control credit.
 func (t *QUICTransport) evictStream(target string, shardID uint64, isHeartbeat bool, stream *quic.Stream) {
@@ -2459,6 +2740,48 @@ func (t *QUICTransport) evictStream(target string, shardID uint64, isHeartbeat b
 		supervise.LogContained(func() {
 			slog.Debug("transport: stream close failed during single-stream eviction",
 				"target", target, "shard_id", shardID, "error", closeErr)
+		})
+	}
+}
+
+// dropFailedStreamConn tears down the connection a stream write failed on,
+// and only that connection. The failed stream's owner is read from its shard
+// first; the shard lock is released before connMu is taken (where both are
+// held, the order is shard.mu, then connMu: see isLivePooled) and every
+// close runs with neither held.
+//
+//   - Still pooled with a known owner: the owner is unpooled by
+//     compare-and-delete, so a healthy connection that replaced it for the
+//     same address stays pooled, then closed, and only its streams are
+//     evicted.
+//   - No longer pooled: another path already dropped it, and every such path
+//     dealt with its connection (an eviction that unpooled it, a sweep or
+//     getConnection that found it dead, or a peer frame rejection that proved
+//     it alive), so there is nothing to do; tearing down whatever is pooled
+//     for the address now could close the connection that replaced it.
+//   - Pooled with no owner (only test-injected raw streams): the address's
+//     pooled connection and all its streams go, as they always have.
+func (t *QUICTransport) dropFailedStreamConn(target string, key streamKey, failed *quic.Stream, reason string) {
+	shard := &t.streamShards[key.idx&(streamShardCount-1)]
+	shard.mu.RLock()
+	cached, pooled := shard.streams[key]
+	owner := shard.owners[key]
+	shard.mu.RUnlock()
+	if !pooled || cached != failed {
+		return
+	}
+	if owner == nil {
+		t.removeAndCloseConnection(target, reason)
+		t.evictStreamsForTarget(target)
+		return
+	}
+	t.removeConnection(target, owner)
+	closeErr := owner.CloseWithError(0, reason)
+	t.evictStreamsOwnedBy(target, owner)
+	if closeErr != nil {
+		supervise.LogContained(func() {
+			slog.Debug("transport: connection close failed after a stream write failure",
+				"target", target, "error", closeErr)
 		})
 	}
 }

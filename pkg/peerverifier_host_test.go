@@ -84,6 +84,26 @@ func TestNewHost_NilPeerVerifierRefused(t *testing.T) {
 	}
 }
 
+// TestNewHost_TypedNilPeerVerifierRefused: a nil pointer in the interface is
+// no hook either; it is refused like a nil one, before anything touches the
+// disk, and is never called.
+func TestNewHost_TypedNilPeerVerifierRefused(t *testing.T) {
+	leaf := testpki.NewCA(t).Leaves(t, 1)[0]
+	cfg := pvHostConfig(t, leaf, nil)
+	cfg.WALDir = t.TempDir() + "/wal"
+	var v *refusingVerifier
+	h, err := NewHost(cfg, WithoutEncryption(), WithPeerVerifier(v))
+	if h != nil {
+		h.Close()
+	}
+	if !errors.Is(err, ErrNilPeerVerifier) {
+		t.Fatalf("NewHost(WithPeerVerifier((*refusingVerifier)(nil))) = %v, want ErrNilPeerVerifier", err)
+	}
+	if _, statErr := os.Stat(cfg.WALDir); !os.IsNotExist(statErr) {
+		t.Fatalf("a refused host created its WAL directory (stat: %v)", statErr)
+	}
+}
+
 // TestNewHost_PeerVerifierWithoutTransportRefused: a hook on a host without a
 // transport would check nothing, so it is refused, whether the transport is
 // off by WithoutTransport or by TransportConfig.TransportDisabled.

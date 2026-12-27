@@ -11,9 +11,15 @@
 // fixture: a func TestXxx, or a subtest it starts with t.Run and a string
 // literal name ("TestXxx/old_layout"), whose own statements (outside any
 // function literal) hold <kept-file-name> inside a string literal (a comment
-// does not count) and call a function or method the package declares in a
-// non-test file (the production reader the kept bytes are fed through), and
-// that can start no subtest of its own (no Run call, no helper of the package
+// does not count) and feed what they name to the production reader: a call of
+// a function the package declares in a non-test file, or of a method such a
+// file declares on the package's own type called on a local value of that
+// type, takes as an argument the kept file's name or a local variable
+// assigned from it, directly or through other local variables (the bytes
+// os.ReadFile or the shared fixture loader returns for it, a path built from
+// it; keptReachesReader). A call of another package's function that shares the
+// reader's name does not count, nor does a reader fed other bytes. And it is
+// a test that can start no subtest of its own (no Run call, no helper of the package
 // that can start one, and no call of another package handed a t but the
 // shared fixture loader's). A test that starts subtests passes when
 // they skip, so only a leaf can prove the decode ran: the kept bytes fed
@@ -72,7 +78,7 @@ func compatTests(dir, kept string) ([]string, error) {
 		return nil, err
 	}
 	fset := token.NewFileSet()
-	production := map[string]bool{}
+	rd := readers{funcs: map[string]bool{}, methods: map[string]map[string]bool{}}
 	var tests []*ast.File
 	// A directory holds a package and its external _test package: each is
 	// resolved against its own declarations.
@@ -89,7 +95,7 @@ func compatTests(dir, kept string) ([]string, error) {
 		}
 		for _, d := range f.Decls {
 			if fn, ok := d.(*ast.FuncDecl); ok {
-				production[fn.Name.Name] = true
+				rd.add(fn)
 			}
 		}
 	}
@@ -118,7 +124,7 @@ func compatTests(dir, kept string) ([]string, error) {
 				continue
 			}
 			sc := newTestScope(fn, starters[pkg], decls[pkg], golden, tp)
-			ds, err := decodingTests(fn.Name.Name, nil, fn.Body, kept, production, sc)
+			ds, err := decodingTests(fn.Name.Name, nil, fn.Body, kept, rd, sc)
 			if err != nil {
 				return nil, err
 			}
@@ -151,13 +157,6 @@ func isTestName(name string) bool {
 	return rest == "" || !(rest[0] >= 'a' && rest[0] <= 'z')
 }
 
-// decodingTests returns name, with above (the full names of the tests that
-// start it, outermost first) as its chain, when body, the body of the test or subtest
-// name, is a leaf that decodes kept itself (see the file comment), and the
-// decoding tests of every subtest body starts with a string literal name. It
-// fails when a '/'-separated part of such a subtest's own name ends like a
-// "#NN" suffix: "old#01/layout" is the name go test gives the child
-// "layout" of a repeated "old".
 // decodingTest is a test found to decode the kept bytes: chain holds the full
 // names of the tests that start it, outermost first, then its own.
 type decodingTest struct {
@@ -167,11 +166,18 @@ type decodingTest struct {
 // full returns the full name go test reports the decoding test under.
 func (d decodingTest) full() string { return d.chain[len(d.chain)-1] }
 
-func decodingTests(name string, above []string, body *ast.BlockStmt, kept string, production map[string]bool, sc testScope) ([]decodingTest, error) {
+// decodingTests returns name, with above (the full names of the tests that
+// start it, outermost first) as its chain, when body, the body of the test or subtest
+// name, is a leaf that decodes kept itself (see the file comment), and the
+// decoding tests of every subtest body starts with a string literal name. It
+// fails when a '/'-separated part of such a subtest's own name ends like a
+// "#NN" suffix: "old#01/layout" is the name go test gives the child
+// "layout" of a repeated "old".
+func decodingTests(name string, above []string, body *ast.BlockStmt, kept string, rd readers, sc testScope) ([]decodingTest, error) {
 	chain := append(slices.Clip(above), name)
 	var names []decodingTest
 	var walkErr error
-	namesKept, callsProduction, startsSubtest := false, false, false
+	namesKept, startsSubtest := false, false
 	ast.Inspect(body, func(n ast.Node) bool {
 		if walkErr != nil {
 			return false
@@ -192,7 +198,7 @@ func decodingTests(name string, above []string, body *ast.BlockStmt, kept string
 				fn, okFn := n.Args[1].(*ast.FuncLit)
 				if okName && okFn {
 					full := name + "/" + subtestName(sub)
-					found, err := decodingTests(full, chain, fn.Body, kept, production, sc)
+					found, err := decodingTests(full, chain, fn.Body, kept, rd, sc)
 					if err != nil {
 						walkErr = err
 						return false
@@ -204,26 +210,165 @@ func decodingTests(name string, above []string, body *ast.BlockStmt, kept string
 					names = append(names, found...)
 				}
 			}
-			callsProduction = callsProduction || production[calleeName(n)]
 		}
 		return true
 	})
 	if walkErr != nil {
 		return nil, walkErr
 	}
-	if namesKept && callsProduction && !startsSubtest && !sc.mayStartSubtest(body) {
+	if namesKept && !startsSubtest && keptReachesReader(body, kept, rd, sc) && !sc.mayStartSubtest(body) {
 		names = append(names, decodingTest{chain: chain})
 	}
 	return names, nil
 }
 
-// literalName returns the value of arg when it is a string literal.
+// readers holds the package's production readers: the functions and the
+// methods, by receiver type, its non-test files declare.
+type readers struct {
+	funcs   map[string]bool
+	methods map[string]map[string]bool
+}
+
+// add records fn, a declaration of a non-test file.
+func (rd readers) add(fn *ast.FuncDecl) {
+	if fn.Recv == nil {
+		rd.funcs[fn.Name.Name] = true
+		return
+	}
+	if recv := recvTypeName(fn); recv != "" {
+		if rd.methods[recv] == nil {
+			rd.methods[recv] = map[string]bool{}
+		}
+		rd.methods[recv][fn.Name.Name] = true
+	}
+}
+
+// isReader reports whether call calls a production reader: a function of the
+// package the test does not shadow with a local name, or a production method
+// called on a local value whose type the test resolves to the package's own
+// type. A call through another package's name (pkg.Decode) or on a value of
+// unresolved type is not one, whatever the callee's name.
+func (rd readers) isReader(call *ast.CallExpr, sc testScope) bool {
+	switch fun := call.Fun.(type) {
+	case *ast.Ident:
+		return rd.funcs[fun.Name] && !sc.bound[fun.Name]
+	case *ast.SelectorExpr:
+		x, ok := fun.X.(*ast.Ident)
+		if !ok {
+			return false
+		}
+		t := strings.TrimPrefix(sc.vars[x.Name], "*")
+		return t != "" && rd.methods[t][fun.Sel.Name]
+	}
+	return false
+}
+
+// keptReachesReader reports whether body, outside its function literals,
+// feeds kept to a production reader (readers.isReader): an argument of the
+// call holds a string literal naming kept, or a local variable that holds
+// what was read from it. A variable holds it when it is assigned (=, :=, var,
+// const or range) from an expression that holds kept or such a variable,
+// through any number of local variables; a field or element assigned so taints
+// the variable it belongs to. The flow is by name, not by scope, so it can
+// only accept more: the gate then runs the test, and its PASS line proves the
+// decode it asserts on ran.
+func keptReachesReader(body *ast.BlockStmt, kept string, rd readers, sc testScope) bool {
+	held := map[string]bool{}
+	var holds func(e ast.Node) bool
+	holds = func(e ast.Node) bool {
+		found := false
+		ast.Inspect(e, func(n ast.Node) bool {
+			if found {
+				return false
+			}
+			switch n := n.(type) {
+			case *ast.FuncLit:
+				return false
+			case *ast.SelectorExpr:
+				found = holds(n.X)
+				return false
+			case *ast.BasicLit:
+				if n.Kind == token.STRING {
+					if s, err := strconv.Unquote(n.Value); err == nil && strings.Contains(s, kept) {
+						found = true
+					}
+				}
+			case *ast.Ident:
+				found = held[n.Name]
+			}
+			return !found
+		})
+		return found
+	}
+	mark := func(lhs []ast.Expr, rhs []ast.Expr) bool {
+		grew := false
+		for i, l := range lhs {
+			id := rootIdent(l)
+			if id == nil || id.Name == "_" || held[id.Name] {
+				continue
+			}
+			src := rhs
+			if len(rhs) == len(lhs) {
+				src = rhs[i : i+1]
+			}
+			if slices.ContainsFunc(src, func(e ast.Expr) bool { return holds(e) }) {
+				held[id.Name] = true
+				grew = true
+			}
+		}
+		return grew
+	}
+	for grew := true; grew; {
+		grew = false
+		ast.Inspect(body, func(n ast.Node) bool {
+			switch n := n.(type) {
+			case *ast.FuncLit:
+				return false
+			case *ast.AssignStmt:
+				grew = mark(n.Lhs, n.Rhs) || grew
+			case *ast.ValueSpec:
+				lhs := make([]ast.Expr, len(n.Names))
+				for i, id := range n.Names {
+					lhs[i] = id
+				}
+				grew = mark(lhs, n.Values) || grew
+			case *ast.RangeStmt:
+				var lhs []ast.Expr
+				for _, e := range []ast.Expr{n.Key, n.Value} {
+					if e != nil {
+						lhs = append(lhs, e)
+					}
+				}
+				grew = mark(lhs, []ast.Expr{n.X}) || grew
+			}
+			return true
+		})
+	}
+	fed := false
+	ast.Inspect(body, func(n ast.Node) bool {
+		if fed {
+			return false
+		}
+		switch n := n.(type) {
+		case *ast.FuncLit:
+			return false
+		case *ast.CallExpr:
+			if rd.isReader(n, sc) && slices.ContainsFunc(n.Args, func(e ast.Expr) bool { return holds(e) }) {
+				fed = true
+			}
+		}
+		return !fed
+	})
+	return fed
+}
+
 // isRunCall reports whether call has the shape of t.Run(name, f).
 func isRunCall(call *ast.CallExpr) bool {
 	sel, ok := call.Fun.(*ast.SelectorExpr)
 	return ok && sel.Sel.Name == "Run" && len(call.Args) == 2
 }
 
+// literalName returns the value of arg when it is a string literal.
 func literalName(arg ast.Expr) (string, bool) {
 	lit, ok := arg.(*ast.BasicLit)
 	if !ok || lit.Kind != token.STRING {
@@ -438,18 +583,6 @@ func suffixed(name string) bool {
 	return true
 }
 
-// calleeName returns the name a call's function is declared under: the
-// identifier of f(...) or the selected name of x.f(...), or "".
-func calleeName(call *ast.CallExpr) string {
-	switch fun := call.Fun.(type) {
-	case *ast.Ident:
-		return fun.Name
-	case *ast.SelectorExpr:
-		return fun.Sel.Name
-	}
-	return ""
-}
-
 // subtestStarters returns the names of the package's functions, methods and
 // package-level variables that can start a subtest: their body, function
 // literals included, holds a t.Run call, hands a *testing.T to a call it
@@ -662,7 +795,6 @@ func testingTNames(fn ast.Node, tp testingPkg) map[string]bool {
 	return names
 }
 
-// isTestingT reports whether typ is *testing.T or testing.TB.
 // testingPkg holds the names a file imports package testing under: the
 // identifiers of its named or default imports, and whether it dot-imports it.
 type testingPkg struct {
@@ -735,9 +867,9 @@ type tFlow struct {
 	vals    map[string]bool
 	aliases map[string]bool
 	plain   func(*ast.CallExpr) bool
-	// fields maps a receiver or parameter its callers may hand a value
-	// holding a *testing.T to the fields of its struct type that may hold
-	// it (see fieldsHoldingT): only those are read as one.
+	// fields holds the non-nil field sets of newSeededCallScope's seed.
+	// subtestStarters stores only nil ones (the whole value may hold a
+	// *testing.T), so it is always empty: nothing uses this per-field mode.
 	fields map[string]map[string]bool
 	// tField reports whether x.f is a field the struct type of the local
 	// name x declares as *testing.T (see pkgDecls.tPtrField).

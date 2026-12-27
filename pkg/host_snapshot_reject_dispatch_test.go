@@ -72,7 +72,8 @@ func TestNewHost_InboundSnapshotRejectionIsDispatched(t *testing.T) {
 	}
 	// Registered first so it runs last: the listener must be free before B's
 	// Close drains the dispatcher, including when an assertion below fails.
-	t.Cleanup(func() { _ = b.Close() })
+	// Bounded: when B's transport Stop hangs, Close waits for the same Stop.
+	newBoundedCloser(t, b, 10*time.Second)
 	t.Cleanup(unblock)
 
 	a, err := NewHost(hostConfig(0), WithMemoryLogDB(), WithoutEncryption())
@@ -124,10 +125,14 @@ func TestNewHost_InboundSnapshotRejectionIsDispatched(t *testing.T) {
 	select {
 	case <-stopped:
 	case <-time.After(5 * time.Second):
-		unblock()
-		<-stopped
-		t.Fatal("B's transport could not stop while OnSnapshotRejected was blocked: " +
+		t.Error("B's transport could not stop while OnSnapshotRejected was blocked: " +
 			"the listener ran on the receive goroutine, so NewHost did not install " +
 			"the listener dispatcher on the transport")
+		unblock()
+		select {
+		case <-stopped:
+		case <-time.After(10 * time.Second):
+			t.Fatal("B's transport did not stop even after OnSnapshotRejected was released")
+		}
 	}
 }

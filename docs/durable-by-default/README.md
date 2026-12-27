@@ -1,14 +1,18 @@
 # durable-by-default
 
+> **Status: NORMATIVE** · Scope: go-quicraft `pkg`, `pkg/config`, `pkg/writemode` —
+> what an acknowledged write guarantees by default · Last verified: 2026-12-23
+> Conflicts with this document are defects. Fix them here first.
+
 With the default `HostConfig` and the default write mode, a write is
 acknowledged only after a quorum of the shard's voting members has written it
-to the WAL with `fdatasync`. Nothing has to be set to get this behaviour.
-Every setting that acknowledges earlier is opt-in, and you have to name it (#1303).
+to the WAL and synced it (`fdatasync` on Linux, `fsync` elsewhere). Nothing has to be set to get this behaviour.
+Every setting that acknowledges earlier is opt-in, and you have to name it.
 
 ## What the default gives
 
-- `HostConfig.NoSyncWAL` is `false`, so every WAL segment write is fsynced
-  before the replica reports the entry as persisted.
+- `HostConfig.NoSyncWAL` is `false`, so a replica syncs the WAL write
+  that carries an entry before it reports the entry as persisted.
 - The zero `writemode.Mode` is `Sync`, and `writemode.FromString("")` parses
   an unset mode to `Sync`. `Sync` (through `Host.SyncPropose`) acknowledges
   after quorum commit. Raft commits an entry only once a quorum has persisted
@@ -21,8 +25,10 @@ Every setting that acknowledges earlier is opt-in, and you have to name it (#130
 | Setting | Acknowledged after | Gives up |
 |---|---|---|
 | `HostConfig.NoSyncWAL = true` | the WAL write reaches the OS page cache, with no fsync | Committed entries can be lost on power loss or an OS crash. `Validate` refuses it with `ErrNoSyncWALOutsideTest` outside a `go test` binary, so a production process cannot enable it. |
-| `HostConfig.NotifyCommit = true` | `CommittedC()` fires after the local WAL persist (~1-2 ms) | A caller that treats `CommittedC` as the acknowledgement may see a write that a quorum has not yet stored, and a leader change can lose it. Use `ApplyResultC()` or `SyncPropose` for quorum durability. |
+| `HostConfig.NotifyCommit = true` | `CommittedC()` fires after the local WAL persist | A caller that treats `CommittedC` as the acknowledgement may see a write that a quorum has not yet stored, and a leader change can lose it. Use `ApplyResultC()` or `SyncPropose` for quorum durability. |
 | `writemode.WALDurable` (aliases `wal_durable`, `wal`, `async`) | local WAL persistence (`Host.Propose` plus `CommittedC()`, which needs `NotifyCommit`) | The same as `NotifyCommit`: there is no quorum before the acknowledgement. |
+| `WithMemoryLogDB()` | a quorum holds the entry in memory; nothing is written to disk | Everything on the host is lost when its process ends. If a quorum of replicas stops, acknowledged writes are lost. For tests, development, benchmarks and ephemeral nodes. |
+| `WithLogDB(l)` | whatever the supplied `logdb.LogDB` guarantees when its write returns | The default WAL's guarantee is replaced by the store's own. `HostConfig.NoSyncWAL` and its refusal do not apply to a store you open yourself, so one opened without fsync can lose acknowledged writes on power loss. |
 
 `writemode.Batched` is not opt-in. Each write in a batch is acknowledged only
 after a quorum has committed the batch that carries it.
@@ -42,6 +48,12 @@ the modes.
     and `durabilityNeutralFields`. A new setting therefore cannot ship
     until someone has decided whether it weakens durability. A weakening
     setting must also default to off.
+- `pkg/host_option_durability_test.go`
+  - `TestHostOption_EveryOptionIsClassified` parses package `pkg` and lists
+    every exported function that returns a `HostOption`. It fails if any of
+    them is missing from both `hostOptionsWeakeningDurability` and
+    `hostOptionsNeutralToDurability`, if a list names a function that no
+    longer exists, or if a weakening option has no row in the table above.
 - `pkg/writemode/default_test.go`
   - `TestDefaultMode_IsQuorumDurable` pins the zero and unset mode.
   - `TestNonQuorumModes_AreOptIn` fails if a mode or alias that skips the

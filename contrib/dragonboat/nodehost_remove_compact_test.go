@@ -17,6 +17,7 @@ package dragonboat
 import (
 	"context"
 	"errors"
+	"os"
 	"testing"
 	"time"
 
@@ -113,5 +114,62 @@ func TestNodeHost_RemoveCompact_Sequence(t *testing.T) {
 	}
 	if nh2.HasNodeInfo(shardID, replicaID) {
 		t.Error("HasNodeInfo on reopened NodeHost = true, want false")
+	}
+}
+
+// With a durable log store, the host's own retirement record refuses a
+// removed replica ID even when the shim's marker file is gone: the reopened
+// NodeHost reports ErrReplicaRemoved, with the native error reachable.
+func TestNodeHost_RemoveData_RetiredWithoutMarker(t *testing.T) {
+	const shardID, replicaID = uint64(1), uint64(1)
+	nhConfig := testNodeHostConfig(t.TempDir())
+	open := func() *NodeHost {
+		t.Helper()
+		nh, err := NewNodeHostWithOptions(nhConfig,
+			quicraft.WithoutTransport(), quicraft.WithoutEncryption(),
+		)
+		if err != nil {
+			t.Fatalf("NewNodeHostWithOptions: %v", err)
+		}
+		return nh
+	}
+
+	nh1 := open()
+	closed := false
+	t.Cleanup(func() {
+		if !closed {
+			nh1.Close()
+		}
+	})
+	startTestShard(t, nh1, shardID, replicaID)
+	if err := nh1.StopShard(shardID); err != nil {
+		t.Fatalf("StopShard: %v", err)
+	}
+	if err := nh1.RemoveData(shardID, replicaID); err != nil {
+		t.Fatalf("RemoveData: %v", err)
+	}
+	marker := nh1.removedMarkerPath(shardID, replicaID)
+	nh1.Close()
+	closed = true
+	if err := os.Remove(marker); err != nil {
+		t.Fatalf("remove marker: %v", err)
+	}
+
+	nh2 := open()
+	t.Cleanup(func() { nh2.Close() })
+	if nh2.isRemoved(shardID, replicaID) {
+		t.Fatal("the shim still knows the removal: the marker was not deleted")
+	}
+	cfg := dbConfig.Config{
+		ShardID: shardID, ReplicaID: replicaID,
+		ElectionRTT: 5, HeartbeatRTT: 1, CheckQuorum: true,
+	}
+	members := map[uint64]Target{replicaID: nh2.RaftAddress()}
+	err := nh2.StartReplica(members, false, testSMFactory(), cfg)
+	if !errors.Is(err, ErrReplicaRemoved) {
+		t.Fatalf("StartReplica of a retired replica without its marker = %v, want ErrReplicaRemoved", err)
+	}
+	if !errors.Is(err, quicraft.ErrReplicaRetired) {
+		t.Fatalf("StartReplica = %v, want quicraft.ErrReplicaRetired reachable", err)
 	}
 }

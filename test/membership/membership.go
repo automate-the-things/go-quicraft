@@ -296,7 +296,8 @@ func WasSubmitted(err error) bool {
 // ErrRejected is here for membership calls specifically. On this path it has
 // one producer, raft.ErrPendingConfigChange, which Host.translateProposalError
 // documents as retryable in the same breath as it maps it: nothing entered the
-// log, so re-proposing once the pending change commits succeeds. A suite that
+// log, so re-proposing once the pending change commits succeeds. A leader that
+// has not committed an entry of its term yet answers the same. A suite that
 // issues a remove and an add back to back routinely has the add arrive while
 // the remove is still committing. It is NOT retryable on the propose path,
 // where ErrRejected is also what an expired client session maps to, which is
@@ -349,6 +350,12 @@ func IsRetryable(err error) bool {
 // LINEARIZABLE membership read. Both resolve the leader themselves at the
 // point of use, and both may report a transient error, which is treated as
 // "ask again".
+//
+// An attempt that returns nil is the end of the loop: the request reports
+// success only after its entry was applied. No read follows it, because the
+// change may have grown the quorum. After a second voter joins a one-voter
+// shard, no linearizable read succeeds until the caller starts that replica,
+// and the caller starts it only once Drive has returned.
 func Drive(
 	desc string,
 	budget time.Duration,
@@ -477,9 +484,9 @@ func resolved(
 // as its node identity (the value the new node reports from Host.NodeIdentity;
 // required on a host with a transport, see config.Config.RequireMemberIdentities),
 // through whichever replica leads shardID at each attempt, and returns nil once
-// a linearizable read of the membership shows it there. It is AddNode's
-// error-returning form, for callers with resources to release before failing
-// the test.
+// a request succeeds or, after one whose outcome is unknown, a linearizable
+// read of the membership shows it there. It is AddNode's error-returning form,
+// for callers with resources to release before failing the test.
 func TryAddNode(resolve proposer.Resolver, shardID, replicaID uint64, addr, identity string, budget time.Duration) error {
 	attempt, read := resolved(resolve, shardID, func(ctx context.Context, h *quicraft.Host) error {
 		return h.SyncRequestAddNodeWithIdentity(ctx, shardID, replicaID, addr, identity, 0) //quicraft:direct-config-change the single attempt Drive is built from
@@ -490,8 +497,9 @@ func TryAddNode(resolve proposer.Resolver, shardID, replicaID uint64, addr, iden
 
 // TryAddObserver adds replicaID as a non-voting observer at addr, committing
 // identity as its node identity, through whichever replica leads shardID at
-// each attempt, and returns nil once a linearizable read of the membership
-// shows it there. It is AddObserver's error-returning form.
+// each attempt, and returns nil once a request succeeds or, after one whose
+// outcome is unknown, a linearizable read of the membership shows it there. It
+// is AddObserver's error-returning form.
 func TryAddObserver(resolve proposer.Resolver, shardID, replicaID uint64, addr, identity string, budget time.Duration) error {
 	attempt, read := resolved(resolve, shardID, func(ctx context.Context, h *quicraft.Host) error {
 		return h.SyncRequestAddObserverWithIdentity(ctx, shardID, replicaID, addr, identity, 0) //quicraft:direct-config-change the single attempt Drive is built from
@@ -503,8 +511,9 @@ func TryAddObserver(resolve proposer.Resolver, shardID, replicaID uint64, addr, 
 // TryPromoteNode promotes the observer replicaID at addr to a full voting
 // member — an AddNode for the same replica ID, address and identity — through
 // whichever replica leads shardID at each attempt, and returns nil once a
-// linearizable read of the membership shows it as a voter. It is
-// PromoteNode's error-returning form.
+// request succeeds or, after one whose outcome is unknown, a linearizable read
+// of the membership shows it as a voter. It is PromoteNode's error-returning
+// form.
 func TryPromoteNode(resolve proposer.Resolver, shardID, replicaID uint64, addr, identity string, budget time.Duration) error {
 	attempt, read := resolved(resolve, shardID, func(ctx context.Context, h *quicraft.Host) error {
 		return h.SyncRequestAddNodeWithIdentity(ctx, shardID, replicaID, addr, identity, 0) //quicraft:direct-config-change the single attempt Drive is built from
@@ -514,8 +523,9 @@ func TryPromoteNode(resolve proposer.Resolver, shardID, replicaID uint64, addr, 
 }
 
 // TryDeleteNode removes replicaID through whichever replica leads shardID at
-// each attempt, and returns nil once a linearizable read of the membership
-// shows it holding no role. It is DeleteNode's error-returning form.
+// each attempt, and returns nil once a request succeeds or, after one whose
+// outcome is unknown, a linearizable read of the membership shows it holding no
+// role. It is DeleteNode's error-returning form.
 func TryDeleteNode(resolve proposer.Resolver, shardID, replicaID uint64, budget time.Duration) error {
 	attempt, read := resolved(resolve, shardID, func(ctx context.Context, h *quicraft.Host) error {
 		return h.SyncRequestRemoveNode(ctx, shardID, replicaID, 0) //quicraft:direct-config-change the single attempt Drive is built from

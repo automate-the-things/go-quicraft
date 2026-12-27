@@ -146,3 +146,57 @@ func TestStopReplica_StopsLikeStopShardAndRestartsWithState(t *testing.T) {
 		t.Fatalf("StopReplica after Close: got %v, want ErrClosed", err)
 	}
 }
+
+// TestStopReplica_LeavesAReplacementReplicaRunning: StopReplica stops the
+// replica it checked and no other. Between its replica-ID check and the stop,
+// the hook stops the checked replica and starts another replica of the same
+// shard; StopReplica must return ErrShardNotFound, as StopShard does for a
+// stopped shard, and leave the replacement running.
+func TestStopReplica_LeavesAReplacementReplicaRunning(t *testing.T) {
+	cfg := testHostConfig(t)
+	h, err := NewHost(cfg, WithoutTransport(), WithoutEncryption())
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	defer func() { _ = h.Close() }()
+
+	if err := h.StartShard(map[uint64]string{1: "127.0.0.1:5000"}, false,
+		hashingCreateFunc, testShardConfig(1, 1)); err != nil {
+		t.Fatalf("StartShard replica 1: %v", err)
+	}
+	waitForLeader(t, h, 1)
+
+	var hookErr error
+	h.stopReplicaCheckedHook = func() {
+		h.stopReplicaCheckedHook = nil
+		if err := h.StopShard(1); err != nil {
+			hookErr = fmt.Errorf("StopShard in hook: %w", err)
+			return
+		}
+		if err := h.StartShard(map[uint64]string{2: "127.0.0.1:5000"}, false,
+			hashingCreateFunc, testShardConfig(1, 2)); err != nil {
+			hookErr = fmt.Errorf("StartShard replica 2 in hook: %w", err)
+		}
+	}
+
+	err = h.StopReplica(1, 1)
+	if hookErr != nil {
+		t.Fatal(hookErr)
+	}
+	if !errors.Is(err, ErrShardNotFound) {
+		t.Fatalf("StopReplica(1, 1) after the replica was replaced: got %v, want ErrShardNotFound", err)
+	}
+	info, err := h.ShardInfo(1)
+	if err != nil {
+		t.Fatalf("ShardInfo(1): %v; StopReplica(1, 1) stopped the replacement replica", err)
+	}
+	if info.ReplicaID != 2 {
+		t.Fatalf("ShardInfo(1) names replica %d, want the replacement replica 2", info.ReplicaID)
+	}
+	waitForLeader(t, h, 1)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := h.SyncPropose(ctx, 1, []byte("set:k=v")); err != nil {
+		t.Fatalf("SyncPropose to the replacement replica: %v", err)
+	}
+}

@@ -54,6 +54,33 @@ type LogDB interface {
 	// SaveState persists a batch of Updates atomically.
 	// Each Update contains entries and/or hard state for a single shard.
 	//
+	// A store that writes to disk returns only once the batch is durable. Of
+	// an Update's entries and state, a crash may lose the state while keeping
+	// the entries, never the reverse. It may also keep an Update's state and
+	// lose its snapshot (waldb writes the snapshot record last), so a
+	// recovered commit index can point past what the log and snapshot still
+	// hold; recovery lowers it.
+	//
+	// How far a recovered commit index reaches: recovery takes the larger of
+	// the stored state's commit and the durable snapshot's index (a snapshot
+	// is committed by construction), then lowers it to the last index the log
+	// holds, which is the last stored entry or, when the log holds no entry
+	// above it, the snapshot's index. A durable snapshot covering entries the
+	// log no longer holds therefore keeps the commit index at least at that
+	// snapshot's index, and past it only as far as the stored state's commit
+	// and the stored entries both reach.
+	//
+	// Update.Entries is in ascending index order without gaps, and a node's
+	// log starts at index 1. An Update whose first entry is already stored
+	// overwrites: every stored entry from that index on is removed, higher
+	// ones included, and the Update's entries take their place.
+	//
+	// A store may refuse an entry or a membership larger than it can hold
+	// (waldb does, with ErrCmdTooLarge, ErrRecordTooLarge or
+	// ErrMembershipTooLarge); the whole batch is then rejected. A write for a
+	// node RemoveNodeData retired returns ErrReplicaRetired, and a closed
+	// store ErrClosed.
+	//
 	// Implementations must not retain or alias the caller's Entry.Cmd
 	// backing arrays: callers may reuse those buffers after SaveState
 	// returns, so the stored log must hold its own copies.
@@ -85,13 +112,17 @@ type LogDB interface {
 	//
 	// Contract (identical for every implementation):
 	//   - Each entry is charged EntryOverheadBytes + len(Cmd) against
-	//     maxSize. maxSize of 0 means unlimited. At least one entry is
-	//     returned when any is available, even if it alone exceeds
-	//     maxSize; otherwise iteration stops BEFORE the entry that would
-	//     push the cumulative size past maxSize.
+	//     maxSize. maxSize of 0 means unlimited. When the entries slice
+	//     passed in is empty, at least one entry is returned when any is
+	//     available, even if it alone exceeds maxSize; otherwise iteration
+	//     stops BEFORE the entry that would push the cumulative size past
+	//     maxSize, so a non-empty slice whose size has used the budget gets
+	//     nothing appended and no error.
 	//   - low >= high returns (entries, size, nil) without touching store
 	//     state.
 	//   - low at or below the node's compaction floor returns ErrCompacted.
+	//     A node's floor is 0 until RemoveEntriesTo raises it, so low 0
+	//     returns ErrCompacted, for a node the store has not seen too.
 	//   - An unknown node, or a range holding no entries, returns
 	//     ErrUnavailable.
 	//   - A stored range that does not begin exactly at low, or that is
@@ -109,6 +140,8 @@ type LogDB interface {
 		low uint64, high uint64, maxSize uint64) ([]Entry, uint64, error)
 
 	// ReadState reads the persisted hard state and membership for the given node.
+	// It returns ErrNoState when the node has none, and a closed store
+	// ErrClosed.
 	ReadState(shardID uint64, replicaID uint64) (State, Membership, error)
 
 	// EntryRange returns the first index and total count of available log
@@ -125,15 +158,42 @@ type LogDB interface {
 
 	// RemoveEntriesTo removes log entries up to and including the given index
 	// for the specified node. Used for log compaction.
+	//
+	// The index becomes the node's compaction floor (see IterateEntries and
+	// ErrEntriesBelowCompactionFloor). The floor never goes back: an index at
+	// or below it changes nothing. It may be set past the last stored entry,
+	// which removes every entry. A node the store has not seen gets the
+	// floor recorded all the same. A store that writes to disk keeps the floor
+	// across a restart. A node RemoveNodeData retired returns
+	// ErrReplicaRetired, and a closed store ErrClosed.
 	RemoveEntriesTo(shardID uint64, replicaID uint64, index uint64) error
 
 	// Compact compacts the underlying storage for the given node.
 	Compact(shardID uint64, replicaID uint64) error
 
-	// SaveSnapshot persists snapshot metadata for the given node.
+	// SaveSnapshot persists snapshot metadata for the given node. A store that
+	// writes to disk returns only once it is durable. A snapshot at index 0, at
+	// the stored snapshot's index or below it is refused with
+	// ErrSnapshotOutOfDate. A snapshot newer than the log removes no entry:
+	// only RemoveEntriesTo does. A node RemoveNodeData retired returns
+	// ErrReplicaRetired, and a closed store ErrClosed.
+	//
+	// After an error the caller may delete the snapshot's files, so a failed
+	// call must say when its record may still be replayed at the next open: it
+	// returns waldb.ErrDBPoisoned joined with the cause (errors.Join, or an
+	// error with several causes), or an error that carries a
+	// *waldb.BatchWriteError or a *waldb.WALWriteError. ErrDBPoisoned alone,
+	// or under single-error wrapping, states that this call wrote nothing, as
+	// does every other error. A store that wraps another keeps its errors on
+	// the errors.Is/As chain in this shape. The host takes ErrDBPoisoned alone
+	// as "nothing written" only from waldb itself: after ErrDBPoisoned in any
+	// shape from another store, one that wraps waldb included, an import keeps
+	// the snapshot's files.
 	SaveSnapshot(shardID uint64, replicaID uint64, snapshot Snapshot) error
 
 	// GetSnapshot returns the most recent snapshot metadata for the given node.
+	// It returns ErrNoSnapshot when the node has none, and a closed store
+	// ErrClosed.
 	GetSnapshot(shardID uint64, replicaID uint64) (Snapshot, error)
 
 	// RemoveNodeData removes all data for the given node and RETIRES the
@@ -147,7 +207,11 @@ type LogDB interface {
 	// node, and so retired its replica ID.
 	NodeRemoved(shardID uint64, replicaID uint64) (bool, error)
 
-	// ListNodeInfo returns all NodeInfo entries in the LogDB.
+	// ListNodeInfo returns all NodeInfo entries in the LogDB: every node that
+	// holds entries, a hard state, a snapshot, a bootstrap record or a log
+	// hold, in no particular order. A node RemoveNodeData removed is not
+	// listed. Whether a node known only by its compaction floor is listed
+	// differs between stores, so a caller must not depend on it.
 	ListNodeInfo() ([]NodeInfo, error)
 
 	// SaveBootstrap persists bootstrap information for a node. A backend
@@ -157,8 +221,28 @@ type LogDB interface {
 	SaveBootstrap(shardID uint64, replicaID uint64, bootstrap Bootstrap) error
 
 	// GetBootstrap returns the bootstrap information for a node.
-	// The bool return value indicates whether bootstrap info was found.
+	// The bool return value indicates whether bootstrap info was found: a
+	// node without it returns (Bootstrap{}, false, nil), not ErrNoBootstrap.
 	GetBootstrap(shardID uint64, replicaID uint64) (Bootstrap, bool, error)
+
+	// RelocateNode records that a stopped node continues under another data
+	// directory: it replaces the DataDir of the node's bootstrap record and
+	// the Filepath of its snapshot record, both at once. Durable backends
+	// write it as one record, so after a crash either both fields hold their
+	// old values or both hold the new ones. dataDir "" is a stated value, as
+	// in SaveBootstrap. Nothing else changes: not the addresses, the hard
+	// state, the log or the snapshot's index.
+	//
+	// A node with a snapshot record naming a file and no bootstrap record
+	// (one that joined before joins were recorded) has only its snapshot
+	// Filepath replaced, and no bootstrap record is created.
+	//
+	// It returns ErrNoBootstrap when the node has neither a bootstrap record
+	// nor a snapshot record naming a file, ErrRelocateSnapshotPath when snapshotPath is "" for a node whose
+	// snapshot record names a file or is not "" for a node with none, and
+	// ErrReplicaRetired for a node RemoveNodeData removed. The caller makes
+	// sure the node is not running.
+	RelocateNode(shardID uint64, replicaID uint64, dataDir string, snapshotPath string) error
 
 	// Close closes the LogDB and releases resources.
 	Close() error
@@ -269,9 +353,8 @@ type BarrierShardEnumerator interface {
 // NOT the same question as "is this LogDB encrypted". waldb.DB implements
 // PerBarrierEpochAwareLogDB whether or not it was opened WithBarrier, so a type
 // assertion accepts a store that writes every command to disk in cleartext. The
-// three states below are the smallest set that separates the two facts a caller
-// must not conflate: reaching durable storage at all, and being sealed once
-// there.
+// states below separate the two facts a caller must not conflate: reaching
+// durable storage at all, and being sealed once there.
 type AtRestProtection uint8
 
 const (

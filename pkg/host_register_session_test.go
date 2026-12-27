@@ -153,6 +153,38 @@ func TestRegisterSessionClientIDHeldIsRefused(t *testing.T) {
 	}
 }
 
+// TestRegisterSessionClientIDReservedSessionExpiredIsRefused checks that the
+// client ID sm.ResultSessionExpired is refused as zero is, before anything is
+// proposed: the apply answer of a registration is the client ID itself, so
+// that ID would read as an expired session although it is registered.
+func TestRegisterSessionClientIDReservedSessionExpiredIsRefused(t *testing.T) {
+	h, _ := startRegisterSessionShard(t, testShardConfig(1, 1))
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	// Settle the applied index: the election's entry is applied with this one.
+	if _, err := h.SyncPropose(ctx, 1, []byte("settle")); err != nil {
+		t.Fatalf("SyncPropose: %v", err)
+	}
+	before, err := h.ShardInfo(1)
+	if err != nil {
+		t.Fatalf("ShardInfo: %v", err)
+	}
+	_, err = h.RegisterSession(ctx, NewSession(1, sm.ResultSessionExpired))
+	requireSessionError(t, "RegisterSession of the reserved client ID", sm.ResultSessionExpired, err)
+	if !errors.Is(err, ErrInvalidSession) {
+		t.Fatalf("RegisterSession of the reserved client ID = %v, want ErrInvalidSession", err)
+	}
+	after, err := h.ShardInfo(1)
+	if err != nil {
+		t.Fatalf("ShardInfo: %v", err)
+	}
+	if after.LastApplied != before.LastApplied {
+		t.Fatalf("applied index moved from %d to %d: the refused registration was proposed",
+			before.LastApplied, after.LastApplied)
+	}
+}
+
 // TestRegisterSessionClientIDReregisterAfterClose checks (b): after
 // CloseSession the client ID registers again, and an entry rebuilt from the
 // earlier session with its old series ID is answered as expired and is not

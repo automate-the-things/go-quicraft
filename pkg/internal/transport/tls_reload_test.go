@@ -24,6 +24,8 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"errors"
+	"fmt"
+	"io"
 	"math/big"
 	"net"
 	"sync"
@@ -249,8 +251,8 @@ func TestReloadMTLS_LeafReloadPresentsNewLeaf(t *testing.T) {
 	}
 }
 
-// ticketSignalCache signals each session ticket the client stores, so a test
-// waits for the ticket instead of sleeping.
+// ticketSignalCache is the session cache of a test's stand-in client: it
+// signals each session ticket the client stores.
 type ticketSignalCache struct {
 	tls.ClientSessionCache
 	put chan struct{}
@@ -267,62 +269,254 @@ func (c *ticketSignalCache) Put(key string, cs *tls.ClientSessionState) {
 	}
 }
 
-// TestReloadMTLS_TicketsResumeOnlyWithinOnePair verifies the session-ticket
-// hooks: without a reload a reconnect resumes (the 1-RTT reconnect is kept),
-// and after one it does not.
-func TestReloadMTLS_TicketsResumeOnlyWithinOnePair(t *testing.T) {
-	ca := newReloadCA(t, "ca")
-	key := newReloadKey(t)
-	tr := newReloadTransport(t, mtlsFor(t, ca, key, 600, ca), nil)
-	peer := peerPair(t, mtlsFor(t, ca, newReloadKey(t), 601, ca))
-	ln, err := quic.ListenAddr("127.0.0.1:0", tr.listenerTLS(), &quic.Config{HandshakeIdleTimeout: 3 * time.Second})
+// echoListener serves ln: for each accepted connection it waits for the
+// handshake, reads one byte from the first stream, reports the connection's
+// state and echoes the byte back. The echo is the dialer's proof that every
+// message the server sent after its handshake, a session ticket included,
+// has reached it, so the next dial offers that ticket if one was stored.
+func echoListener(t *testing.T, ln *quic.Listener) <-chan quic.ConnectionState {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	states := make(chan quic.ConnectionState, 8)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			conn, err := ln.Accept(ctx)
+			if err != nil {
+				return
+			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				defer func() { _ = conn.CloseWithError(0, "") }()
+				str, err := conn.AcceptStream(ctx)
+				if err != nil {
+					return
+				}
+				var b [1]byte
+				if _, err := io.ReadFull(str, b[:]); err != nil {
+					return
+				}
+				select {
+				case <-conn.HandshakeComplete():
+				case <-ctx.Done():
+					return
+				}
+				select {
+				case states <- conn.ConnectionState():
+				case <-ctx.Done():
+					return
+				}
+				_, _ = str.Write(b[:])
+				select {
+				case <-conn.Context().Done():
+				case <-ctx.Done():
+				}
+			}()
+		}
+	}()
+	t.Cleanup(func() {
+		cancel()
+		_ = ln.Close()
+		wg.Wait()
+	})
+	return states
+}
+
+// listenEcho listens on loopback with serverCfg and qc (a default handshake
+// timeout when nil) and serves the listener with echoListener.
+func listenEcho(t *testing.T, serverCfg *tls.Config, qc *quic.Config) (string, <-chan quic.ConnectionState) {
+	t.Helper()
+	if qc == nil {
+		qc = &quic.Config{HandshakeIdleTimeout: 3 * time.Second}
+	}
+	ln, err := quic.ListenAddr("127.0.0.1:0", serverCfg, qc)
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
-	defer func() { _ = ln.Close() }()
-	cache := &ticketSignalCache{ClientSessionCache: peer.client.ClientSessionCache, put: make(chan struct{}, 1)}
+	return ln.Addr().String(), echoListener(t, ln)
+}
 
-	resumed := func() bool {
-		t.Helper()
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		go func() {
-			if c, aerr := ln.Accept(ctx); aerr == nil {
-				<-c.Context().Done()
-			}
-		}()
-		select {
-		case <-cache.put:
-		default:
-		}
-		cc := peer.client.Clone()
-		cc.ServerName = "127.0.0.1"
-		cc.ClientSessionCache = cache
-		conn, derr := quic.DialAddr(ctx, ln.Addr().String(), cc, &quic.Config{HandshakeIdleTimeout: 3 * time.Second})
-		if derr != nil {
-			t.Fatalf("dial: %v", derr)
-		}
-		// The ticket arrives after the handshake; wait until it is stored.
-		select {
-		case <-cache.put:
-		case <-ctx.Done():
-			t.Fatal("no session ticket was stored after the handshake")
-		}
-		did := conn.ConnectionState().TLS.DidResume
-		_ = conn.CloseWithError(0, "")
-		return did
-	}
+// quicDialer is quic.DialAddr or quic.DialAddrEarly.
+type quicDialer func(context.Context, string, *tls.Config, *quic.Config) (*quic.Conn, error)
 
-	_ = resumed()
-	if !resumed() {
-		t.Fatal("a reconnect without a reload did not resume")
+// echoDial dials an echoListener at addr with a clone of cc, writes one byte
+// as soon as the connection allows it (as early data when dial is
+// quic.DialAddrEarly and the client holds a ticket), reads it back, waits for
+// the handshake, and returns the client's and the server's state.
+func echoDial(t *testing.T, dial quicDialer, addr string, cc *tls.Config, qc *quic.Config, server <-chan quic.ConnectionState) (client, srv quic.ConnectionState) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cc = cc.Clone()
+	cc.ServerName = "127.0.0.1"
+	if qc == nil {
+		qc = &quic.Config{HandshakeIdleTimeout: 3 * time.Second}
 	}
-	if err := tr.ReloadMTLS(mtlsFor(t, ca, key, 602, ca), "", nil); err != nil {
+	conn, err := dial(ctx, addr, cc, qc)
+	if err != nil {
+		t.Fatalf("dial %s: %v", addr, err)
+	}
+	defer func() { _ = conn.CloseWithError(0, "") }()
+	str, err := conn.OpenStreamSync(ctx)
+	if err != nil {
+		t.Fatalf("open stream to %s: %v", addr, err)
+	}
+	if _, err := str.Write([]byte{1}); err != nil {
+		t.Fatalf("write to %s: %v", addr, err)
+	}
+	_ = str.SetReadDeadline(time.Now().Add(10 * time.Second))
+	var b [1]byte
+	if _, err := io.ReadFull(str, b[:]); err != nil {
+		t.Fatalf("no echo from %s: %v", addr, err)
+	}
+	select {
+	case <-conn.HandshakeComplete():
+	case <-ctx.Done():
+		t.Fatalf("the handshake with %s did not complete", addr)
+	}
+	select {
+	case srv = <-server:
+	case <-ctx.Done():
+		t.Fatalf("the server at %s reported no connection", addr)
+	}
+	return conn.ConnectionState(), srv
+}
+
+// cachingClient is the stand-in for a dialer of the previous build: a clone
+// of cfg that keeps a session cache, so every dial after the first offers the
+// ticket the server sent.
+func cachingClient(cfg *tls.Config) (*tls.Config, *ticketSignalCache) {
+	cache := &ticketSignalCache{ClientSessionCache: tls.NewLRUClientSessionCache(8), put: make(chan struct{}, 1)}
+	cc := cfg.Clone()
+	cc.ClientSessionCache = cache
+	return cc, cache
+}
+
+// ticketServer is the stand-in for an acceptor of the previous build: a clone
+// of cfg that issues session tickets.
+func ticketServer(cfg *tls.Config) *tls.Config {
+	sc := cfg.Clone()
+	sc.SessionTicketsDisabled = false
+	// Seal tickets with sc's own keys. When a listener's GetConfigForClient
+	// returns sc, crypto/tls otherwise takes the keys of the listener's base
+	// config, which sends no tickets.
+	sc.WrapSession = func(cs tls.ConnectionState, ss *tls.SessionState) ([]byte, error) {
+		return sc.EncryptTicket(cs, ss)
+	}
+	sc.UnwrapSession = func(identity []byte, cs tls.ConnectionState) (*tls.SessionState, error) {
+		return sc.DecryptTicket(identity, cs)
+	}
+	return sc
+}
+
+// wantStandInsResume is the control for every no-resumption test: the
+// stand-in client receives a ticket from the stand-in server and resumes with
+// it on its next dial. Without it a DidResume false against the production
+// configs would show nothing.
+func wantStandInsResume(t *testing.T, server, client *tls.Config) {
+	t.Helper()
+	addr, states := listenEcho(t, ticketServer(server), nil)
+	cc, cache := cachingClient(client)
+	echoDial(t, quic.DialAddr, addr, cc, nil, states)
+	select {
+	case <-cache.put:
+	default:
+		t.Fatal("control: the stand-in server sent no session ticket")
+	}
+	c, srv := echoDial(t, quic.DialAddr, addr, cc, nil, states)
+	if !c.TLS.DidResume || !srv.TLS.DidResume {
+		t.Fatalf("control: the stand-ins did not resume (client %v, server %v)", c.TLS.DidResume, srv.TLS.DidResume)
+	}
+}
+
+// wantFullHandshake fails unless both sides of a connection ran a full
+// handshake that verified the other's chain.
+func wantFullHandshake(t *testing.T, what string, client, srv quic.ConnectionState) {
+	t.Helper()
+	if client.TLS.DidResume || srv.TLS.DidResume {
+		t.Fatalf("%s: the session was resumed (client %v, server %v)", what, client.TLS.DidResume, srv.TLS.DidResume)
+	}
+	if len(client.TLS.VerifiedChains) == 0 || len(srv.TLS.VerifiedChains) == 0 {
+		t.Fatalf("%s: a side verified no chain (client %d, server %d)", what, len(client.TLS.VerifiedChains), len(srv.TLS.VerifiedChains))
+	}
+}
+
+// wantNoTicket fails if a session ticket reached cache.
+func wantNoTicket(t *testing.T, cache *ticketSignalCache) {
+	t.Helper()
+	select {
+	case <-cache.put:
+		t.Fatal("the production listener sent a session ticket")
+	default:
+	}
+}
+
+// TestNoResumption_CacheKeepingClientGetsFullHandshake: a dialer that keeps a
+// session cache, as a member of the previous build does, reconnects to the
+// production listener and gets a full handshake every time; the listener
+// sends it no ticket.
+func TestNoResumption_CacheKeepingClientGetsFullHandshake(t *testing.T) {
+	ca := newReloadCA(t, "ca")
+	tr := newReloadTransport(t, mtlsFor(t, ca, newReloadKey(t), 600, ca), nil)
+	peer := peerPair(t, mtlsFor(t, ca, newReloadKey(t), 601, ca))
+	wantStandInsResume(t, peer.server, peer.client)
+
+	addr, states := listenEcho(t, tr.listenerTLS(), nil)
+	cc, cache := cachingClient(peer.client)
+	for i := 1; i <= 3; i++ {
+		c, srv := echoDial(t, quic.DialAddr, addr, cc, nil, states)
+		wantFullHandshake(t, fmt.Sprintf("dial %d", i), c, srv)
+	}
+	wantNoTicket(t, cache)
+}
+
+// TestNoResumption_ProductionClientIgnoresTickets: the production client
+// reconnects to an acceptor that issues tickets, as a member of the previous
+// build does, and gets a full handshake every time: it keeps no ticket.
+func TestNoResumption_ProductionClientIgnoresTickets(t *testing.T) {
+	ca := newReloadCA(t, "ca")
+	tr := newReloadTransport(t, mtlsFor(t, ca, newReloadKey(t), 610, ca), nil)
+	peer := peerPair(t, mtlsFor(t, ca, newReloadKey(t), 611, ca))
+	wantStandInsResume(t, peer.server, peer.client)
+
+	addr, states := listenEcho(t, ticketServer(peer.server), nil)
+	for i := 1; i <= 3; i++ {
+		c, srv := echoDial(t, quic.DialAddr, addr, tr.currentTLS().client, nil, states)
+		wantFullHandshake(t, fmt.Sprintf("dial %d", i), c, srv)
+	}
+}
+
+// TestReloadMTLS_NoResumptionBeforeOrAfterReload: a dialer that keeps a
+// session cache gets a full handshake from the production listener before
+// and after ReloadMTLS, so a session can never carry a chain or a leaf across
+// a reload.
+func TestReloadMTLS_NoResumptionBeforeOrAfterReload(t *testing.T) {
+	ca := newReloadCA(t, "ca")
+	key := newReloadKey(t)
+	tr := newReloadTransport(t, mtlsFor(t, ca, key, 620, ca), nil)
+	peer := peerPair(t, mtlsFor(t, ca, newReloadKey(t), 621, ca))
+	wantStandInsResume(t, peer.server, peer.client)
+
+	addr, states := listenEcho(t, tr.listenerTLS(), nil)
+	cc, cache := cachingClient(peer.client)
+	for i := 1; i <= 2; i++ {
+		c, srv := echoDial(t, quic.DialAddr, addr, cc, nil, states)
+		wantFullHandshake(t, fmt.Sprintf("dial %d before the reload", i), c, srv)
+	}
+	if err := tr.ReloadMTLS(mtlsFor(t, ca, key, 622, ca), "", nil); err != nil {
 		t.Fatalf("ReloadMTLS: %v", err)
 	}
-	if resumed() {
-		t.Fatal("a ticket issued before the reload resumed after it")
+	for i := 1; i <= 2; i++ {
+		c, srv := echoDial(t, quic.DialAddr, addr, cc, nil, states)
+		wantFullHandshake(t, fmt.Sprintf("dial %d after the reload", i), c, srv)
+		if got := c.TLS.PeerCertificates[0].SerialNumber.Int64(); got != 622 {
+			t.Fatalf("dial %d after the reload: the listener presented serial %d, want 622", i, got)
+		}
 	}
+	wantNoTicket(t, cache)
 }
 
 // TestReloadMTLS_CAPoolReload verifies a CA-pool reload in both directions:

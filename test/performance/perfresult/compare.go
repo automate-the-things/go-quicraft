@@ -43,10 +43,13 @@ type ScenarioComparison struct {
 	Scenario string
 	// Results maps system name to its ScenarioResult (nil if not available).
 	Results map[string]*ScenarioResult
-	// ThroughputWinner is the system name with highest ops/sec.
+	// ThroughputWinner is the system name with highest ops/sec, empty on a tie.
 	ThroughputWinner string
-	// LatencyWinner is the system name with lowest P99 latency.
+	// LatencyWinner is the system name with lowest P99 latency, empty on a tie.
 	LatencyWinner string
+	// ThroughputTie and LatencyTie tell a shared best value from missing data
+	// when there is no winner.
+	ThroughputTie, LatencyTie bool
 	// ThroughputSpeedups maps system name to speedup ratio vs the slowest.
 	ThroughputSpeedups map[string]float64
 }
@@ -100,8 +103,8 @@ func (ct *ComparisonTable) Compare() *ComparisonReport {
 
 		// Only compute winners/speedups when comparing 2+ systems.
 		if len(sc.Results) > 1 {
-			sc.ThroughputWinner = findWinner(sc.Results, metricComparators["throughput"])
-			sc.LatencyWinner = findWinner(sc.Results, metricComparators["p99_latency"])
+			sc.ThroughputWinner, sc.ThroughputTie = findWinner(sc.Results, metricComparators["throughput"])
+			sc.LatencyWinner, sc.LatencyTie = findWinner(sc.Results, metricComparators["p99_latency"])
 			computeSpeedups(sc)
 		}
 
@@ -133,9 +136,10 @@ func (ct *ComparisonTable) orderedSystems() []string {
 	return result
 }
 
-// findWinner returns the system name that wins for the given metric comparator.
-func findWinner(results map[string]*ScenarioResult, mc metricComparator) string {
-	var winner string
+// findWinner returns the system name that wins for the given metric comparator,
+// or "" when no system has a value or the best value is shared, which tied
+// reports.
+func findWinner(results map[string]*ScenarioResult, mc metricComparator) (winner string, tied bool) {
 	var winnerVal float64
 	first := true
 
@@ -144,21 +148,20 @@ func findWinner(results map[string]*ScenarioResult, mc metricComparator) string 
 		if val == 0 {
 			continue
 		}
-		if first {
-			winner = sys
-			winnerVal = val
-			first = false
-			continue
-		}
-		if mc.higherWins && val > winnerVal {
-			winner = sys
-			winnerVal = val
-		} else if !mc.higherWins && val < winnerVal {
-			winner = sys
-			winnerVal = val
+		switch {
+		case first,
+			mc.higherWins && val > winnerVal,
+			!mc.higherWins && val < winnerVal:
+			winner, winnerVal = sys, val
+			first, tied = false, false
+		case val == winnerVal:
+			tied = true
 		}
 	}
-	return winner
+	if tied {
+		return "", true
+	}
+	return winner, false
 }
 
 // computeSpeedups calculates throughput speedup ratios relative to the

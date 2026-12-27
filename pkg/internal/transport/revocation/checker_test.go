@@ -360,8 +360,9 @@ func TestCRLHotReload(t *testing.T) {
 	}
 }
 
-// TestCRLHashSkip verifies that unchanged CRL files skip re-parsing
-// by checking that the revoked set remains consistent.
+// TestCRLHashSkip verifies that the revoked set stays consistent while the
+// CRL file is unchanged. The file is still read and verified at every
+// CheckInterval; its hash only decides whether the reload is logged.
 func TestCRLHashSkip(t *testing.T) {
 	ca := newTestCA(t)
 	dir := t.TempDir()

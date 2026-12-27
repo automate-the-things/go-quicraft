@@ -609,7 +609,7 @@ SELECTION_JOBS = {"preflight", "row", "lint", "image", "lint-gates", "integratio
                   "integration-image",  # ci-template v1.85.0: wherever the image jobs run
                   "unit", "coverage", "netfault", "cross-arch",
                   "contrib-dragonboat", "fips",
-                  "toolchain-suites"}  # LOCAL (CI wave 1): errfs, zero-rtt, modules and clusterproof (#1302)
+                  "toolchain-suites"}  # LOCAL (CI wave 1): errfs, modules and clusterproof (#1302)
 
 
 def selection_case(label, head, want):
@@ -801,6 +801,36 @@ print(f"{'PASS' if L_OK else 'FAIL'}: N6 this repository's preflight (v1.76): ub
 if not L_OK:
     FAILS += 1
     print("  " + "; ".join(L_BAD or ["preflight's runs-on not read"]))
+
+
+# L8 (v1.89.1): preflight, gitleaks and queue-sweep name their runner
+# themselves, so they have no overflow: they are ubuntu-latest on every event,
+# merge_group included, and none of them reads CI_QUEUE_RUNNER_LABEL.
+L8_BAD, L8_JOBS = [], 0
+_lines = PRE_TEXT.splitlines()
+for i, s in enumerate(_lines):
+    if not re.match(r"jobs\s*:\s*(#.*)?$", s):
+        continue
+    for j, name, _ in NS["keys_under"](_lines, i):
+        if name not in ("preflight", "gitleaks", "queue-sweep"):
+            continue
+        for k, key, inline in NS["keys_under"](_lines, j):
+            if key != "runs-on":
+                continue
+            L8_JOBS += 1
+            ro = NS["body"](_lines, k, inline)
+            if "CI_QUEUE_RUNNER_LABEL" in ro:
+                L8_BAD.append(f"{name}: reads the queue label")
+                continue
+            for label, ev, ref, head in L_EVENTS:
+                got = NS["runs_on_labels"](ro, ev, ref, head, "unset" if name == "preflight" else "default")
+                if got != HOSTED:
+                    L8_BAD.append(f"{name}, {label}: {got}, wanted {HOSTED}")
+L8_OK = L8_JOBS == 3 and not L8_BAD
+print(f"{'PASS' if L8_OK else 'FAIL'}: L8 preflight, gitleaks and queue-sweep: ubuntu-latest on every event, merge_group included (v1.89.1)")
+if not L8_OK:
+    FAILS += 1
+    print(f"  {L8_JOBS} job(s) read; " + "; ".join(L8_BAD))
 
 
 # L7 (v1.66, the v1.65 defect): CI_MAIN_RUNNER_LABEL is never spliced into

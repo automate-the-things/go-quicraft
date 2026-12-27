@@ -85,8 +85,11 @@ func (w *commitWorker) isSealedSaveErr(err error) bool {
 }
 
 // shardRefusal is a SaveState error that refuses one shard's update for a
-// reason no retry changes: the store's hard-state regression error
-// (pkg/logdb/internal/hardstate) implements it. The batch is settled as a
+// reason no retry changes: a refusal that names its shard. The store's
+// hard-state regression error implements it, and so does every refusal the
+// store wraps in hardstate.RefuseShard (pkg/logdb/internal/hardstate):
+// entries below the compaction floor, a retired replica, a snapshot out of
+// bounds or with an unsupported compression. The batch is settled as a
 // sealed one is (holdSealedBatch): each update is written alone, the refused
 // shard fails and the rest are saved.
 //

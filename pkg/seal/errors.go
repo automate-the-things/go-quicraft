@@ -43,11 +43,12 @@ var (
 // Sentinel errors specific to the crypto package.
 var (
 	// ErrBarrierAlreadyInit is returned when Initialize is called on a
-	// barrier that has already been initialized.
+	// barrier that has already been initialized, whether it is sealed or
+	// unsealed.
 	ErrBarrierAlreadyInit = errors.New("quicraft/seal: barrier already initialized")
 
-	// ErrBarrierUnsealed is returned when Initialize or Unseal is called
-	// on a barrier that is already unsealed.
+	// ErrBarrierUnsealed is returned when Unseal or Reset is called on a
+	// barrier that is already unsealed.
 	ErrBarrierUnsealed = errors.New("quicraft/seal: barrier already unsealed")
 
 	// ErrInvalidSealedKey is returned when a SealedRootKey argument is
@@ -141,6 +142,9 @@ var (
 	// sealed key with Epoch == 0, or with 0 among its KnownEpochs. Epochs start
 	// at 1 (Initialize) and only ever increment, so nothing was sealed under
 	// epoch 0 and a DEK for it can never be legitimate.
+	//
+	// It names only the epoch of a loaded blob. A Rotate that has no next epoch
+	// returns ErrEpochExhausted.
 	ErrInvalidSealedEpoch = errors.New("quicraft/seal: sealed root key has invalid epoch (must be > 0)")
 
 	// ErrInvalidSealedSalt is returned when SetSealedRootKey receives a
@@ -161,8 +165,10 @@ var (
 	// ErrKnownEpochsExhausted is returned by Rotate when the known-epoch set
 	// already names MaxKnownEpochs epochs. One more would persist a blob that
 	// SetSealedRootKey refuses with ErrTooManyKnownEpochs, so the rotation is
-	// refused before anything is derived or persisted. Call PurgeEpochsBefore
-	// with the minimum live epoch to make room.
+	// refused before anything is derived or persisted. PurgeEpochsBefore, called
+	// with the minimum live epoch, can make room: it drops the older epochs that
+	// no operation is using. When the active epoch is math.MaxUint64, room does
+	// not help and Rotate returns ErrEpochExhausted instead.
 	ErrKnownEpochsExhausted = errors.New("quicraft/seal: known-epoch set is at MaxKnownEpochs; call PurgeEpochsBefore before rotating")
 
 	// ErrKnownEpochAboveCurrent is returned when SetSealedRootKey receives a
@@ -175,7 +181,9 @@ var (
 	// ErrSealedStateUnauthenticated is returned by Unseal when the persisted
 	// SealedRootKey's metadata does not authenticate under the root key: either
 	// the StateMAC does not match the metadata, or the blob carries no StateMAC
-	// at all. The remedy for a blob with no StateMAC is to wipe and reseal.
+	// at all. A wrong DeploymentID gives the same error. Check it first, then
+	// restore the genuine sealed state; wipe and reseal only a blob in a format
+	// this build does not read.
 	//
 	// Only the root-key CIPHERTEXT is covered by the wrapping AEAD; Epoch,
 	// KnownEpochs, Salt, HKDFVersion, Algorithm and Strategy sit beside it in
@@ -194,6 +202,24 @@ var (
 	// the same root key and salt: a key already used, counted again from zero
 	// with an empty nonce tracker.
 	ErrSealedEpochRollback = errors.New("quicraft/seal: sealed root key epoch is below the configured rollback floor")
+
+	// ErrLiveReloadKeyChange is returned by SetSealedRootKey on an UNSEALED
+	// barrier when the loaded root key does not verify the blob's StateMAC (the
+	// error then also matches the cause, e.g. ErrSealedStateUnauthenticated), or
+	// when the blob changes what derives the active data key (Epoch,
+	// Salt or HKDFVersion). Nothing changes. The barrier keeps encrypting under the keys it
+	// derived at Unseal, so adopting new derivation inputs live would label
+	// ciphertext with an epoch whose key it was not written under. Seal, load
+	// the blob, then Unseal.
+	ErrLiveReloadKeyChange = errors.New("quicraft/seal: an unsealed barrier takes no blob that its root key does not verify or that changes the epoch, salt or HKDF version; seal first")
+
+	// ErrEpochExhausted is returned (wrapped) by Rotate when the current epoch is
+	// the largest representable one (math.MaxUint64): one more would wrap to
+	// epoch 0, which SetSealedRootKey refuses to load. Nothing is derived or
+	// persisted. The remedy is a new barrier, not a purge and not another blob;
+	// that holds whether or not the set of known epochs is also full. Below
+	// math.MaxUint64 a full set is ErrKnownEpochsExhausted.
+	ErrEpochExhausted = errors.New("quicraft/seal: the current epoch is the largest representable one; it cannot rotate")
 
 	// ErrInvocationBudgetUnknown is logged (not returned) when a restart cannot
 	// establish how much of the current epoch's NIST SP 800-38D invocation
@@ -352,11 +378,12 @@ func (e *TrackerError) Unwrap() error {
 
 // StatePersistError is returned when BarrierConfig.StatePersister fails to
 // durably write the sealed root-key state. The operation that triggered the
-// write (rotation, purge, the Unseal load-generation claim) is aborted with the
-// previous epoch fully intact.
+// write (rotation, purge, the load-generation claim of Unseal or of a live
+// SetSealedRootKey) is aborted with the previous epoch fully intact.
 type StatePersistError struct {
 	// Op is the aborted operation: "rotate", "purge", or "claim" (the
-	// load-generation claim Unseal persists).
+	// load-generation claim that Unseal, or SetSealedRootKey on an unsealed
+	// barrier, persists).
 	Op string
 	// Epoch is the epoch the aborted operation tried to persist.
 	Epoch uint64

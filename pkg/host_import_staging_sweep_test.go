@@ -31,10 +31,9 @@ import (
 // TestStartShard_ReclaimsCrashOrphanedImportStaging is the regression guard for
 // the import staging directory's plaintext window.
 //
-// ImportSnapshot writes the artifact PLAINTEXT (ExportSnapshot decrypts before
-// writing, so an artifact never carries ciphertext) and re-encrypts it under
-// this host's barrier immediately afterwards. A process killed between the two
-// leaves the COMPLETE PLAINTEXT STATE MACHINE in the staging directory.
+// Without an encrypting barrier, ImportSnapshot writes the artifact PLAINTEXT,
+// and earlier builds did so with one too, re-encrypting afterwards. A process
+// killed during the import leaves the state machine in the staging directory.
 //
 // Only a dedicated sweep reclaims it. Every other sweep and every scan on the
 // host enumerates through engine.listSnapshotDirs, which skips any name without

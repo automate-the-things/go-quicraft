@@ -360,6 +360,14 @@ func TestPeerProof_RefusalIsRemembered(t *testing.T) {
 // reports the refusal as made by the peer, and only the acceptor's own
 // record carries the reason.
 func TestPeerProof_CloseCodeAndReasonRedacted(t *testing.T) {
+	// The reason numbers are fixed, and 8 stays unassigned.
+	if PeerVerificationNoProof != 1 || PeerVerificationRefusedByPeer != 7 || PeerVerificationNoBinding != 9 {
+		t.Fatalf("reason numbers moved: NoProof=%d RefusedByPeer=%d NoBinding=%d, want 1, 7 and 9",
+			PeerVerificationNoProof, PeerVerificationRefusedByPeer, PeerVerificationNoBinding)
+	}
+	if got := PeerVerificationReason(8).String(); got != "unknown reason 8" {
+		t.Fatalf("the reserved reason 8 is named %q", got)
+	}
 	_, d, a, err := failingDial(t)
 	if !errors.Is(err, ErrPeerVerification) {
 		t.Fatalf("dial error %v: want ErrPeerVerification", err)
@@ -395,7 +403,11 @@ func TestPeerProof_AcceptLoopNotBlocked(t *testing.T) {
 	t.Cleanup(func() { close(stuckHook.block) })
 
 	go func() { _, _ = stuck.tr.getConnection(a.addr(), "") }()
+	proveDeadline := time.Now().Add(10 * time.Second)
 	for stuckHook.proves.Load() == 0 {
+		if time.Now().After(proveDeadline) {
+			t.Fatal("the stuck peer never began its proof exchange")
+		}
 		time.Sleep(10 * time.Millisecond)
 	}
 	start := time.Now()
@@ -468,5 +480,58 @@ func TestPeerProof_WithoutHookNothingSent(t *testing.T) {
 	}
 	if got := plain.tr.PeerRefusals(); got != 0 {
 		t.Fatalf("a transport without a hook refused %d peers", got)
+	}
+}
+
+// TestEarlyData_ReconnectingNodeSendsNone: a node that dials a
+// peer again neither resumes its TLS session nor sends early data: the new
+// connection is a full handshake that did not use 0-RTT.
+func TestEarlyData_ReconnectingNodeSendsNone(t *testing.T) {
+	mtls := testMTLSConfig(t)
+	a := newPeerNode(t, mtls, nil)
+	b := newPeerNode(t, mtls, nil)
+	target := b.addr()
+	a.reg.Register(1, 2, target)
+	delivered := func(after int64, what string) {
+		t.Helper()
+		pollUntil(t, peerProofTestDeadline, 20*time.Millisecond, what, func() bool {
+			a.replicate(1, 2)
+			return b.h.batchCount.Load() > after
+		})
+	}
+	delivered(0, "no message reached the peer over the first connection")
+	pooled := func() *quic.Conn {
+		a.tr.connMu.Lock()
+		defer a.tr.connMu.Unlock()
+		return a.tr.conns[target]
+	}
+	first := pooled()
+	if first == nil {
+		t.Fatal("no pooled connection after the first dial")
+	}
+	if !a.tr.CloseTarget(target) {
+		t.Fatal("CloseTarget found no connection to close")
+	}
+	// A message still in flight on the first connection can arrive after
+	// CloseTarget, so a delivery alone does not show that the second dial
+	// has happened: wait for its connection before counting deliveries.
+	var second *quic.Conn
+	pollUntil(t, peerProofTestDeadline, 20*time.Millisecond,
+		"no second connection was pooled for the peer after CloseTarget", func() bool {
+			a.replicate(1, 2)
+			second = pooled()
+			return second != nil && second != first
+		})
+	before := b.h.batchCount.Load()
+	delivered(before, "no message reached the peer over the second connection")
+	if got := pooled(); got != second {
+		t.Fatal("the second connection was replaced before the delivery over it")
+	}
+	cs := second.ConnectionState()
+	if cs.TLS.DidResume {
+		t.Fatal("the second dial resumed the TLS session")
+	}
+	if cs.Used0RTT {
+		t.Fatal("the second connection sent early data")
 	}
 }

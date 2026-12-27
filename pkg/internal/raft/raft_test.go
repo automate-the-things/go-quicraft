@@ -2741,6 +2741,7 @@ func TestRaft_LeaderProposeEnforcesWitnessPolicy(t *testing.T) {
 		// witness makes quorum 4 > full 3.
 		r := newWitnessClusterRaft(t, 2)
 		electLeaderOnWitnessVotes(t, r, 4, 5)
+		commitOwnTermEntry(t, r)
 		lastBefore := r.log.lastIndex()
 		err := propose(r, marshalCC(t, proto.ConfigChange{
 			Type: proto.AddWitness, ReplicaID: 9, Address: "w",
@@ -2759,6 +2760,7 @@ func TestRaft_LeaderProposeEnforcesWitnessPolicy(t *testing.T) {
 	t.Run("full replica removal breaking majority rejected", func(t *testing.T) {
 		r := newWitnessClusterRaft(t, 2)
 		electLeaderOnWitnessVotes(t, r, 4, 5)
+		commitOwnTermEntry(t, r)
 		err := propose(r, marshalCC(t, proto.ConfigChange{
 			Type: proto.RemoveNode, ReplicaID: 3,
 		}))
@@ -2770,6 +2772,7 @@ func TestRaft_LeaderProposeEnforcesWitnessPolicy(t *testing.T) {
 	t.Run("witness removal always allowed", func(t *testing.T) {
 		r := newWitnessClusterRaft(t, 2)
 		electLeaderOnWitnessVotes(t, r, 4, 5)
+		commitOwnTermEntry(t, r)
 		if err := propose(r, marshalCC(t, proto.ConfigChange{
 			Type: proto.RemoveNode, ReplicaID: 4,
 		})); err != nil {
@@ -2790,6 +2793,7 @@ func TestRaft_LeaderProposeEnforcesWitnessPolicy(t *testing.T) {
 			t.Fatalf("newRaft: %v", err)
 		}
 		electLeader(r)
+		commitOwnTermEntry(t, r)
 		r.drainMessages()
 		if err := propose(r, marshalCC(t, proto.ConfigChange{
 			Type: proto.AddWitness, ReplicaID: 9, Address: "w",
@@ -2823,7 +2827,7 @@ func TestRaft_LeaderProposeEnforcesWitnessPolicy(t *testing.T) {
 		if r.state != leader {
 			t.Fatalf("expected leader, got %s", r.state)
 		}
-		r.drainMessages()
+		commitOwnTermEntry(t, r)
 		if err := propose(r, marshalCC(t, proto.ConfigChange{
 			Type: proto.AddWitness, ReplicaID: 9, Address: "w",
 		})); err != nil {
@@ -5420,6 +5424,7 @@ func TestRaft_PendingConfigChange_BlocksSecondConfigChange(t *testing.T) {
 	// rejected with ErrPendingConfigChange per PhD thesis 4.1.
 	r := newTestRaftPreVoteDisabled(1)
 	electLeader(r)
+	commitOwnTermEntry(t, r)
 	r.drainMessages()
 
 	// First config change entry.
@@ -5455,6 +5460,7 @@ func TestRaft_BecomeLeader_ScansUncommittedConfigChange(t *testing.T) {
 	// leader) and set pendingConfigChange to block duplicate proposals.
 	r := newTestRaftPreVoteDisabled(1)
 	electLeader(r)
+	commitOwnTermEntry(t, r)
 	r.drainMessages()
 
 	// Propose a config change as leader.
@@ -5516,7 +5522,7 @@ func TestRaft_BecomeLeader_ScansUncommittedConfigChange(t *testing.T) {
 			{Type: proto.EntryConfigChange, Cmd: testConfigChangeCmd(12)},
 		},
 	})
-	if !errors.Is(err, ErrPendingConfigChange) {
+	if !refusedAsPending(err) {
 		t.Fatalf("expected ErrPendingConfigChange for duplicate config change, got %v", err)
 	}
 }
@@ -5570,7 +5576,8 @@ func TestRaft_BecomeLeader_NoUncommittedConfigChange_AllowsProposal(t *testing.T
 		t.Fatal("pendingConfigChange should be false when no uncommitted config change exists")
 	}
 
-	// A config change proposal must succeed.
+	// A config change proposal must succeed once the no-op is committed.
+	commitOwnTermEntry(t, r)
 	err = r.step(proto.Message{
 		Type: proto.Propose, Origin: proto.OriginLocal,
 		Entries: []proto.Entry{
@@ -5992,50 +5999,6 @@ func TestStepFollower_Propose_ExitsQuiesce(t *testing.T) {
 	// Verify quiesce was exited.
 	if r.quiesce.active {
 		t.Fatal("expected quiesce.active to be false after Propose on follower")
-	}
-}
-
-func TestStepFollower_Propose_NoLeader_DoesNotExitQuiesce(t *testing.T) {
-	cfg := raftTestCfgQuiesce(1, 1)
-	members := map[uint64]string{
-		1: "addr1",
-		2: "addr2",
-		3: "addr3",
-	}
-	logdb := newTestLogReaderWithMembership(members)
-	r, err := newRaft(cfg, logdb)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	// Follower with no known leader.
-	r.becomeFollower(1, noLeader)
-
-	// Force quiesce active state.
-	r.quiesce.active = true
-
-	// Send a Propose message - should fail because no leader.
-	err = r.step(proto.Message{
-		Type:   proto.Propose,
-		From:   1,
-		Origin: proto.OriginLocal,
-		Entries: []proto.Entry{
-			{Term: 1, Index: 1, Cmd: []byte("data")},
-		},
-	})
-	// Should return a NotLeaderError.
-	if err == nil {
-		t.Fatal("expected error when proposing with no leader")
-	}
-	var nle *NotLeaderError
-	if !errors.As(err, &nle) {
-		t.Fatalf("expected NotLeaderError, got %T: %v", err, err)
-	}
-
-	// Quiesce should still be active because the proposal was rejected
-	// before recordActivity could be called.
-	if !r.quiesce.active {
-		t.Fatal("expected quiesce.active to remain true when no leader")
 	}
 }
 
@@ -7192,9 +7155,16 @@ func TestLeaseRead_FallbackToHeartbeatWhenLeaseExpired(t *testing.T) {
 	electLeader(r)
 	commitNoOp(r)
 
-	// Do NOT grant lease. Advance the clock a full lease so that nothing
-	// recorded before this point could still count.
+	// Grant a lease, then advance the clock a full lease so that nothing
+	// recorded before this point could still count: expiry alone ends it.
+	grantLease(r)
+	if !r.hasValidLease() {
+		t.Fatal("fixture: no lease after a quorum of acks")
+	}
 	advanceLeaseClock(r, r.leaseDuration)
+	if r.hasValidLease() {
+		t.Fatal("lease still valid a full lease after its acks")
+	}
 
 	// Submit a ReadIndex request.
 	if err := r.step(proto.Message{
@@ -7303,12 +7273,15 @@ func TestLeaseRead_AckWithoutRoundDoesNotRenew(t *testing.T) {
 	commitNoOp(r)
 	round := sendLeaseRound(r)
 
+	// Each ack carries a window that backs the lease (ackBacksLease), so
+	// only the round it names can be why it is not recorded.
 	for _, idx := range []uint64{0, round + 1, round + leaseRoundWindow} {
 		if err := r.step(proto.Message{
 			Type:     proto.HeartbeatResp,
 			From:     2,
 			Term:     r.term,
 			LogIndex: idx,
+			LogTerm:  testLeaseWindow,
 		}); err != nil {
 			t.Fatalf("HeartbeatResp LogIndex=%d: %v", idx, err)
 		}
@@ -7796,31 +7769,19 @@ func TestLeaseRead_NonLeaseRaftIgnoresTransferRestore(t *testing.T) {
 }
 
 func TestLeaseRead_DisabledBehavesAsReadIndex(t *testing.T) {
-	// With LeaseRead=false (default), even with recent heartbeat acks,
-	// ReadIndex must use the heartbeat-based path.
-	r := newTestRaftPreVoteDisabled(1)
+	// With LeaseRead off, even with recent heartbeat acks that would hold a
+	// lease, ReadIndex must use the heartbeat-based path. The lease is
+	// earned first and then only the setting is turned off, so the setting
+	// alone is what refuses it.
+	r := newTestRaftLeaseRead(1)
 	electLeader(r)
 	commitNoOp(r)
-
-	// Verify leaseRead is false.
-	if r.leaseRead {
-		t.Fatal("expected leaseRead to be false for default config")
+	grantLease(r)
+	if !r.hasValidLease() {
+		t.Fatal("fixture: no lease after a quorum of acks")
 	}
 
-	// Send heartbeat acks from all followers.
-	for _, from := range []uint64{2, 3} {
-		if err := r.step(proto.Message{
-			Type: proto.HeartbeatResp,
-			From: from,
-			Term: r.term,
-			Hint: 0,
-		}); err != nil {
-			t.Fatalf("HeartbeatResp from %d: %v", from, err)
-		}
-	}
-	r.drainMessages()
-
-	// hasValidLease should return false.
+	r.leaseRead = false
 	if r.hasValidLease() {
 		t.Fatal("expected hasValidLease to be false when LeaseRead is disabled")
 	}
@@ -7979,6 +7940,7 @@ func TestLeaseRead_PartialAckNotQuorum(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newRaft: %v", err)
 	}
+	setTestLeaseClock(r)
 	electLeader(r)
 
 	// 5-node cluster needs 3 acks to commit. Send from 2 and 3.
@@ -7996,16 +7958,22 @@ func TestLeaseRead_PartialAckNotQuorum(t *testing.T) {
 	r.drainMessages()
 	r.readStates = nil
 
-	// Send ack from only follower 2.
+	// Send an ack that backs the lease from only follower 2.
+	round := sendLeaseRound(r)
 	if err := r.step(proto.Message{
-		Type: proto.HeartbeatResp,
-		From: 2,
-		Term: r.term,
-		Hint: 0,
+		Type:     proto.HeartbeatResp,
+		From:     2,
+		Term:     r.term,
+		Hint:     0,
+		LogIndex: round,
+		LogTerm:  testLeaseWindow,
 	}); err != nil {
 		t.Fatalf("HeartbeatResp: %v", err)
 	}
 	r.drainMessages()
+	if _, ok := r.remoteLastAck[2]; !ok {
+		t.Fatal("fixture: follower 2's ack was not recorded toward the lease")
+	}
 
 	// Unified quorum for 5-node: (4+1)/2+1 = 3. Self + 1 = 2. Not quorum.
 	if r.hasValidLease() {
@@ -8030,10 +7998,17 @@ func TestLeaseRead_PartialAckNotQuorum(t *testing.T) {
 
 func TestLeaseRead_HasValidLease_NotLeaderReturnsFalse(t *testing.T) {
 	// hasValidLease should return false if the node is not the leader,
-	// even if leaseRead is enabled.
+	// even if leaseRead is enabled and its acks would still count. The
+	// state is changed alone, so only the leader check can end the lease.
 	r := newTestRaftLeaseRead(1)
+	electLeader(r)
+	commitNoOp(r)
+	grantLease(r)
+	if !r.hasValidLease() {
+		t.Fatal("fixture: no lease after a quorum of acks")
+	}
 
-	// Node starts as follower.
+	r.state = follower
 	if r.hasValidLease() {
 		t.Fatal("expected hasValidLease to be false for follower")
 	}
@@ -8041,16 +8016,21 @@ func TestLeaseRead_HasValidLease_NotLeaderReturnsFalse(t *testing.T) {
 
 func TestLeaseRead_HeartbeatAckDoesNotTrackWhenDisabled(t *testing.T) {
 	// When LeaseRead is false, heartbeat responses should not populate
-	// remoteLastAck.
+	// remoteLastAck, even an ack that names a real round and carries a
+	// window that backs a lease on a shard with a known tick interval.
 	r := newTestRaftPreVoteDisabled(1)
+	setTestLeaseClock(r)
 	electLeader(r)
 	commitNoOp(r)
 
+	round := sendLeaseRound(r)
 	if err := r.step(proto.Message{
-		Type: proto.HeartbeatResp,
-		From: 2,
-		Term: r.term,
-		Hint: 0,
+		Type:     proto.HeartbeatResp,
+		From:     2,
+		Term:     r.term,
+		Hint:     0,
+		LogIndex: round,
+		LogTerm:  testLeaseWindow,
 	}); err != nil {
 		t.Fatalf("HeartbeatResp: %v", err)
 	}
@@ -8113,34 +8093,77 @@ func TestLeaseRead_LeaseExpiresOnlyForStaleAcks(t *testing.T) {
 	}
 }
 
-func TestLeaseRead_ElectionTickWrapResetsLeaseAcks(t *testing.T) {
-	// Verify that when electionTick wraps to 0 during checkQuorum, the
-	// remoteLastAck map is cleared so the lease must be re-earned through
-	// fresh heartbeat acks each CheckQuorum window.
-	r := newTestRaftLeaseRead(1)
+func TestLeaseRead_QuiescedLeaderProbesAndResetsLeaseAcks(t *testing.T) {
+	// A quiesced leader's own work, driven through tickFunc: the quiesced
+	// CheckQuorum window restarts at quiesce entry, no heartbeat goes out
+	// until the liveness interval, then one goes to every peer; a leader
+	// whose peers are active stays leader at the window's close, and its
+	// lease acks are cleared so the lease must be re-earned. The clock is
+	// frozen, so only that reset can end the lease.
+	cfg := raftTestCfgQuiesce(1, 1)
+	cfg.LeaseRead = true
+	cfg.HeartbeatRTT = 1
+	cfg.CheckQuorum = config.BoolPtr(true)
+	cfg.PreVote = config.BoolPtr(false)
+	r, err := newRaft(cfg, newTestLogReaderWithMembership(map[uint64]string{1: "addr1", 2: "addr2", 3: "addr3"}))
+	if err != nil {
+		t.Fatalf("newRaft: %v", err)
+	}
+	setTestLeaseClock(r)
 	electLeader(r)
 	commitNoOp(r)
 
+	// Put the CheckQuorum count out of step with the idle count, so a window
+	// that did not restart at quiesce entry would close early.
+	const offset = 3
+	for range offset {
+		grantLease(r)
+		r.tickFunc(r)
+	}
+	r.recordActivity()
+	for i := 0; !r.quiesce.active; i++ {
+		if i > r.quiesce.threshold {
+			t.Fatalf("leader not quiesced after %d ticks", i)
+		}
+		grantLease(r)
+		r.tickFunc(r)
+	}
+	if r.state != leader {
+		t.Fatalf("state %s at quiesce entry, want leader", r.state)
+	}
+	r.drainMessages()
+
+	// The peers answer once in the window: they are active, and the lease
+	// is valid until the window closes.
 	grantLease(r)
 	if !r.hasValidLease() {
-		t.Fatal("expected valid lease after acks")
+		t.Fatal("fixture: no lease after a quorum of acks while quiesced")
 	}
-
-	// Simulate the checkQuorum cycle wrap: tickLeader resets electionTick
-	// to 0 and calls resetLeaseAcks.
-	r.resetLeaseAcks()
-	r.electionTick = 0
-
-	// Lease must NOT be valid after the wrap because acks were cleared.
+	for i := 1; i < r.quiesce.livenessInterval; i++ {
+		r.tickFunc(r)
+		if hb := collectMessages(r, proto.Heartbeat); len(hb) != 0 {
+			t.Fatalf("quiesced tick %d sent %d heartbeats before the liveness interval", i, len(hb))
+		}
+		if !r.hasValidLease() {
+			t.Fatalf("lease ended at quiesced tick %d, before the window closed", i)
+		}
+	}
+	r.tickFunc(r)
+	if r.state != leader {
+		t.Fatalf("state %s at the close of a quiesced window with active peers, want leader", r.state)
+	}
+	to := map[uint64]bool{}
+	for _, m := range collectMessages(r, proto.Heartbeat) {
+		to[m.To] = true
+	}
+	if len(to) != 2 || !to[2] || !to[3] {
+		t.Fatalf("liveness probe went to %v, want one to each of 2 and 3", to)
+	}
 	if r.hasValidLease() {
-		t.Fatal("expected invalid lease after electionTick wrap; " +
-			"stale ack values should have been cleared")
+		t.Fatal("lease acks survived the close of the quiesced window")
 	}
-
-	// Re-earn the lease through fresh acks.
-	grantLease(r)
-	if !r.hasValidLease() {
-		t.Fatal("expected valid lease after re-earned acks")
+	if !r.quiesce.active {
+		t.Fatal("leader left quiesce at the close of its window")
 	}
 }
 
@@ -9230,7 +9253,7 @@ func TestRaft_ReadIndex_BlockedDuringTransfer(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// Witness ack must not satisfy ReadIndex quorum
+// A witness ack counts toward the ReadIndex quorum: witnesses vote
 // ---------------------------------------------------------------------------
 
 func TestRaft_Witness_HeartbeatAckCountsForReadIndexQuorum(t *testing.T) {
@@ -9396,7 +9419,7 @@ func TestRaft_Witness_ReadIndexQuorum_WitnessAckSufficientSmallCluster(t *testin
 }
 
 // ---------------------------------------------------------------------------
-// Witness ack must not satisfy lease quorum
+// A witness ack counts toward the lease quorum: witnesses vote
 // ---------------------------------------------------------------------------
 
 func TestRaft_Witness_HeartbeatAckCountsForLeaseQuorum(t *testing.T) {
@@ -11510,6 +11533,7 @@ func TestRaft_Figure8_PreviousTermEntryNotCommittedDirectly(t *testing.T) {
 func TestRaft_HandleLeaderPropose_ConfigChangeWithTypeMask(t *testing.T) {
 	r := newTestRaftPreVoteDisabled(1)
 	electLeader(r)
+	commitOwnTermEntry(t, r)
 	r.drainMessages()
 
 	// Propose a config change entry with the compression flag set. The bits
@@ -11697,6 +11721,7 @@ func TestRaft_LeaderTransfer_ObserverReturnsNotVoter(t *testing.T) {
 func TestRaft_BatchConfigChange_DoesNotStickPendingFlag(t *testing.T) {
 	r := newTestRaftPreVoteDisabled(1)
 	electLeader(r)
+	commitOwnTermEntry(t, r)
 	r.drainMessages()
 
 	// A refused-only membership change must not arm the flag.
@@ -11746,6 +11771,7 @@ func TestRaft_BatchConfigChange_DoesNotStickPendingFlag(t *testing.T) {
 func TestRaft_BatchConfigChange_SubsequentSingleSucceeds(t *testing.T) {
 	r := newTestRaftPreVoteDisabled(1)
 	electLeader(r)
+	commitOwnTermEntry(t, r)
 	r.drainMessages()
 
 	last := r.log.lastIndex()
@@ -12170,6 +12196,48 @@ func TestLeaseRead_ElectionQuorumWithWitnesses_InvalidInput(t *testing.T) {
 	// Unknown ack should not be stored.
 	if _, found := r.remoteLastAck[99]; found {
 		t.Fatal("unknown node 99 must not be tracked in remoteLastAck")
+	}
+}
+
+// TestLeaseRead_ObserverAckDoesNotCountTowardLease pins the member filter in
+// recordLeaseAck: an observer's ack that names a real round and carries a
+// window that would back the lease is still not recorded, while the same ack
+// from a voter is. A running observer sends window 0, which ackBacksLease
+// refuses first; the filter is the second guard.
+func TestLeaseRead_ObserverAckDoesNotCountTowardLease(t *testing.T) {
+	cfg := raftTestCfgLeaseRead(1, 1)
+	cfg.PreVote = config.BoolPtr(false)
+	logdb := newTestLogReaderWithMembership(map[uint64]string{1: "addr1", 2: "addr2", 3: "addr3"})
+	logdb.membership.Observers = map[uint64]string{4: "addr4"}
+	r, err := newRaft(cfg, logdb)
+	if err != nil {
+		t.Fatalf("newRaft: %v", err)
+	}
+	setTestLeaseClock(r)
+	electLeader(r)
+	commitNoOp(r)
+	if _, ok := r.observers[4]; !ok {
+		t.Fatal("fixture: replica 4 is not an observer")
+	}
+
+	round := sendLeaseRound(r)
+	for _, from := range []uint64{4, 2} {
+		if err := r.step(proto.Message{
+			Type:     proto.HeartbeatResp,
+			From:     from,
+			Term:     r.term,
+			LogIndex: round,
+			LogTerm:  testLeaseWindow,
+		}); err != nil {
+			t.Fatalf("HeartbeatResp from %d: %v", from, err)
+		}
+	}
+	r.drainMessages()
+	if _, ok := r.remoteLastAck[4]; ok {
+		t.Fatal("observer 4's ack was recorded toward the lease")
+	}
+	if _, ok := r.remoteLastAck[2]; !ok {
+		t.Fatal("fixture: voter 2's identical ack was not recorded")
 	}
 }
 

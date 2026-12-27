@@ -22,7 +22,11 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"maps"
+	"math/rand/v2"
 	"os"
+	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1225,6 +1229,19 @@ type leaderTermGuard struct {
 	// goroutine, and stop once that has exited, touch it.
 	last []leaderObservation
 
+	// leaders maps each term to the replica first seen leading it, for the
+	// guard's whole life. A poll sees only the leaders of that instant, so
+	// without it replica 1 leading term 3 and, after one poll, replica 2
+	// leading term 3 would never be seen together. Only the guard goroutine,
+	// and stop once that has exited, touch it.
+	leaders map[uint64]uint64
+
+	// reported holds, per term, the replicas a violation already named, so a
+	// second leader that stays in place is reported once, not at every poll;
+	// a third replica leading the same term is reported again. Only the
+	// guard goroutine touches it.
+	reported map[uint64]map[uint64]bool
+
 	// mu guards the no-leader-known intervals, which checkLinearizability
 	// reads from the test goroutine.
 	mu sync.Mutex
@@ -1295,6 +1312,10 @@ type leaderTimeline struct {
 	mu      sync.Mutex
 	entries []string
 	total   int
+	// snapshotsCreated counts the snapshot saves any host of the cluster
+	// completed (OnSnapshotCreated), so a case that needs a snapshot can
+	// require one.
+	snapshotsCreated atomic.Int64
 }
 
 func newLeaderTimeline() *leaderTimeline {
@@ -1354,6 +1375,10 @@ func (tl *leaderTimeline) listener() *config.EventListener {
 			tl.add("shard %d event replica=%d CampaignLaunched leader=%d term=%d",
 				i.ShardID, i.ReplicaID, i.LeaderID, i.Term)
 		},
+		OnSnapshotCreated: func(i config.SnapshotInfo) {
+			tl.snapshotsCreated.Add(1)
+			tl.add("shard %d event replica=%d SnapshotCreated index=%d", i.ShardID, i.ReplicaID, i.Index)
+		},
 	}
 }
 
@@ -1395,7 +1420,20 @@ func (g *leaderTermGuard) check() {
 	obs := g.cluster.observeShard(g.shardID)
 	g.polls.Add(1)
 	g.record(obs)
+	for _, v := range g.judge(obs) {
+		// Errorf, not Fatalf: this runs on the guard goroutine.
+		g.t.Errorf("%s", v)
+	}
+}
 
+// judge folds one poll into the term-to-leader map and returns a message for
+// each term that two replicas led: two in this poll, or one in this poll and
+// another in any earlier one. A term is reported again only when a replica
+// not named by an earlier report of it leads it.
+func (g *leaderTermGuard) judge(obs []leaderObservation) []string {
+	if g.leaders == nil {
+		g.leaders = make(map[uint64]uint64)
+	}
 	byTerm := make(map[uint64][]leaderObservation, len(obs))
 	for _, o := range obs {
 		if !o.isLeader {
@@ -1406,18 +1444,48 @@ func (g *leaderTermGuard) check() {
 		}
 		byTerm[o.term] = append(byTerm[o.term], o)
 	}
-	for term, obs := range byTerm {
-		if len(obs) < 2 {
-			continue
-		}
+	var violations []string
+	for _, term := range slices.Sorted(maps.Keys(byTerm)) {
+		obs := byTerm[term]
 		var sb strings.Builder
+		seen := map[uint64]bool{}
 		for _, o := range obs {
+			seen[o.replicaID] = true
 			fmt.Fprintf(&sb, " node[%d](replica=%d)", o.index, o.replicaID)
 		}
-		// Errorf, not Fatalf: this runs on the guard goroutine.
-		g.t.Errorf("election safety violated on shard %d: %d leaders in term %d:%s",
-			g.shardID, len(obs), term, sb.String())
+		first, known := g.leaders[term]
+		if !known {
+			first = obs[0].replicaID
+			g.leaders[term] = first
+		} else if !seen[first] {
+			seen[first] = true
+			fmt.Fprintf(&sb, " replica=%d (an earlier poll)", first)
+		}
+		if len(seen) < 2 {
+			continue
+		}
+		if g.reported == nil {
+			g.reported = make(map[uint64]map[uint64]bool)
+		}
+		done := g.reported[term]
+		if done == nil {
+			done = make(map[uint64]bool, len(seen))
+			g.reported[term] = done
+		}
+		fresh := false
+		for r := range seen {
+			if !done[r] {
+				done[r] = true
+				fresh = true
+			}
+		}
+		if !fresh {
+			continue
+		}
+		violations = append(violations, fmt.Sprintf("election safety violated on shard %d: %d leaders in term %d:%s",
+			g.shardID, len(seen), term, sb.String()))
 	}
+	return violations
 }
 
 // record writes every change in a node's view since the previous poll to the
@@ -1543,6 +1611,215 @@ func waitForCondition(t *testing.T, timeout time.Duration, desc string, predicat
 			t.Fatalf("timed out after %v waiting for condition: %s", timeout, desc)
 			return
 		case <-ticker.C:
+		}
+	}
+}
+
+// partitionLeaseCeiling bounds a leader's read lease from above: the lease
+// is shorter than the election timeout, ElectionRTT ticks, so a cut that
+// outlasts this has outlasted any lease the cut-off leader held.
+var partitionLeaseCeiling = time.Duration(testElectionRTT) * raftTick
+
+// partitionKinds is the number of fault kinds a partition phase can be:
+// isolate the leader (0), split a minority from a majority (1), block one
+// link from the leader (2).
+const partitionKinds = 3
+
+// partitionPhase is one drawn phase of TestFaults_Partitions.
+type partitionPhase struct {
+	hold time.Duration
+	kind int
+	perm []int
+	to   int
+}
+
+// partitionPlan draws the phases of a partition case from rng. The first
+// partitionKinds phases run each kind once, in an order the seed chooses;
+// only the later phases draw their kind, so no seed leaves a kind out. Every
+// hold is at least 2s and at least twice partitionLeaseCeiling.
+func partitionPlan(rng *rand.Rand, phases, numNodes int) []partitionPhase {
+	minHold := max(2*time.Second, 2*partitionLeaseCeiling)
+	order := rng.Perm(partitionKinds)
+	plan := make([]partitionPhase, phases)
+	for p := range plan {
+		var kind int
+		if p < partitionKinds {
+			kind = order[p]
+		} else {
+			kind = rng.IntN(partitionKinds)
+		}
+		plan[p] = partitionPhase{
+			hold: minHold + time.Duration(rng.Int64N(int64(2*time.Second))),
+			kind: kind,
+			perm: rng.Perm(numNodes),
+			to:   rng.IntN(numNodes - 1),
+		}
+	}
+	return plan
+}
+
+// TestPartitionPlan_RunsEveryKind requires every one of 1000 seeds to
+// plan each partition kind at least once, with every hold past the lease
+// ceiling.
+func TestPartitionPlan_RunsEveryKind(t *testing.T) {
+	for seed := range uint64(1000) {
+		plan := partitionPlan(rand.New(rand.NewPCG(seed, 0x1466)), 4, 5)
+		// A logged seed replays a failure only when it draws the same plan again.
+		if again := partitionPlan(rand.New(rand.NewPCG(seed, 0x1466)), 4, 5); !reflect.DeepEqual(plan, again) {
+			t.Fatalf("seed %d planned %v, then %v", seed, plan, again)
+		}
+		seen := make([]bool, partitionKinds)
+		for _, ph := range plan {
+			seen[ph.kind] = true
+			if ph.hold <= partitionLeaseCeiling {
+				t.Fatalf("seed %d: hold %v is not past the lease ceiling %v", seed, ph.hold, partitionLeaseCeiling)
+			}
+		}
+		if slices.Contains(seen, false) {
+			t.Fatalf("seed %d planned kinds %v, not all %d", seed, plan, partitionKinds)
+		}
+	}
+}
+
+// replicaData returns a copy of the key-value state of node idx's replica of
+// shardID (replica idx+1), or nil when the node runs no machine for it.
+func replicaData(c *testCluster, shardID uint64, idx int) map[string]string {
+	c.hostsMu.RLock()
+	tr := c.trackers[idx]
+	c.hostsMu.RUnlock()
+	if tr == nil {
+		return nil
+	}
+	tr.mu.Lock()
+	kv := tr.machines[smKey{shardID, uint64(idx + 1)}]
+	tr.mu.Unlock()
+	if kv == nil {
+		return nil
+	}
+	kv.mu.RLock()
+	defer kv.mu.RUnlock()
+	return maps.Clone(kv.data)
+}
+
+// diffReplicaStates compares every node's state with the state of the lowest
+// node index and returns "" when all are equal, otherwise the first
+// difference, naming both nodes and the key.
+func diffReplicaStates(states map[int]map[string]string) string {
+	idxs := slices.Sorted(maps.Keys(states))
+	if len(idxs) < 2 {
+		return ""
+	}
+	ref := states[idxs[0]]
+	for _, i := range idxs[1:] {
+		other := states[i]
+		keys := slices.Sorted(maps.Keys(ref))
+		for k := range other {
+			if _, ok := ref[k]; !ok {
+				keys = append(keys, k)
+			}
+		}
+		slices.Sort(keys)
+		for _, k := range keys {
+			a, okA := ref[k]
+			b, okB := other[k]
+			if okA != okB || a != b {
+				return fmt.Sprintf("node[%d] and node[%d] differ at key %q: %q (present %v) vs %q (present %v)",
+					idxs[0], i, k, a, okA, b, okB)
+			}
+		}
+	}
+	return ""
+}
+
+// requireConvergedReplicas waits until every node of the cluster reports the
+// same applied index of shardID, then fails the test unless every node's
+// state machine holds the same state. Call it once nothing writes any more.
+func requireConvergedReplicas(t *testing.T, c *testCluster, shardID uint64, timeout time.Duration) {
+	t.Helper()
+	var applied []uint64
+	waitForCondition(t, timeout, "every replica reports the same applied index", func() bool {
+		c.hostsMu.RLock()
+		hosts := slices.Clone(c.hosts)
+		c.hostsMu.RUnlock()
+		applied = applied[:0]
+		for _, h := range hosts {
+			if h == nil {
+				return false
+			}
+			info, err := h.ShardInfo(shardID)
+			if err != nil {
+				return false
+			}
+			applied = append(applied, info.LastApplied)
+		}
+		return len(applied) > 0 && applied[0] > 0 && slices.Min(applied) == slices.Max(applied)
+	})
+	states := make(map[int]map[string]string, len(applied))
+	for i := range applied {
+		d := replicaData(c, shardID, i)
+		if d == nil {
+			t.Fatalf("node[%d] runs no state machine for shard %d", i, shardID)
+		}
+		states[i] = d
+	}
+	if diff := diffReplicaStates(states); diff != "" {
+		t.Fatalf("the replicas applied through index %d but hold different states: %s", applied[0], diff)
+	}
+	t.Logf("%d replicas applied through index %d and hold the same %d keys", len(states), applied[0], len(states[0]))
+}
+
+// TestLeaderTermGuard_RemembersEachTermsLeader feeds the guard two polls in
+// which replica 1 and then replica 2 lead term 3. Neither poll shows two
+// leaders, so only the guard's memory of term 3 can fail it. Once reported,
+// the same leaders are not reported again; a third leader of term 3 is.
+func TestLeaderTermGuard_RemembersEachTermsLeader(t *testing.T) {
+	leads := func(idx int, replica, term uint64) []leaderObservation {
+		return []leaderObservation{{index: idx, up: true, replicaID: replica, leaderID: replica, term: term, isLeader: true}}
+	}
+	g := &leaderTermGuard{shardID: 1}
+	if v := g.judge(leads(0, 1, 3)); len(v) != 0 {
+		t.Fatalf("replica 1 alone leading term 3 was judged a violation: %v", v)
+	}
+	if v := g.judge(leads(0, 1, 3)); len(v) != 0 {
+		t.Fatalf("replica 1 leading term 3 in two polls was judged a violation: %v", v)
+	}
+	if v := g.judge(leads(1, 2, 3)); len(v) != 1 {
+		t.Fatalf("replica 1 and then replica 2 leading term 3 gave %d violations, want 1: %v", len(v), v)
+	}
+	if v := g.judge(leads(1, 2, 3)); len(v) != 0 {
+		t.Fatalf("replica 2 still leading term 3 was reported again: %v", v)
+	}
+	if v := g.judge(append(leads(0, 1, 3), leads(1, 2, 3)...)); len(v) != 0 {
+		t.Fatalf("replicas 1 and 2, already reported for term 3, were reported again: %v", v)
+	}
+	if v := g.judge(leads(2, 5, 3)); len(v) != 1 {
+		t.Fatalf("a third replica leading term 3 gave %d violations, want 1: %v", len(v), v)
+	}
+	if v := g.judge(leads(1, 2, 4)); len(v) != 0 {
+		t.Fatalf("replica 2 leading term 4 after replica 1 led term 3 was judged a violation: %v", v)
+	}
+}
+
+// TestDiffReplicaStates_FindsAChangedKey requires the replica comparison to
+// pass equal states and to fail a state with one changed, extra or missing
+// key.
+func TestDiffReplicaStates_FindsAChangedKey(t *testing.T) {
+	base := map[string]string{"a": "1", "b": "2", "c": "3"}
+	states := func(mutate func(map[string]string)) map[int]map[string]string {
+		odd := maps.Clone(base)
+		mutate(odd)
+		return map[int]map[string]string{0: maps.Clone(base), 1: odd, 2: maps.Clone(base)}
+	}
+	if diff := diffReplicaStates(states(func(map[string]string) {})); diff != "" {
+		t.Fatalf("equal states reported a difference: %s", diff)
+	}
+	for name, mutate := range map[string]func(map[string]string){
+		"changed": func(m map[string]string) { m["b"] = "x" },
+		"extra":   func(m map[string]string) { m["d"] = "4" },
+		"missing": func(m map[string]string) { delete(m, "c") },
+	} {
+		if diff := diffReplicaStates(states(mutate)); diff == "" {
+			t.Errorf("a state with a %s key passed the comparison", name)
 		}
 	}
 }

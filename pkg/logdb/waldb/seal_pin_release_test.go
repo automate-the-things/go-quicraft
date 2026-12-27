@@ -2,6 +2,10 @@ package waldb
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"runtime"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -71,33 +75,42 @@ func TestSealPinReleaseDoesNotHoldDataMu(t *testing.T) {
 	// reaches the persister. Both records are sealed under epoch 2.
 	rotateBarrierTo(t, db, 2)
 
-	write := func() recordLanding {
-		t.Helper()
+	// write runs with shard.mu held, so it reports a failure instead of
+	// failing the test: the caller unlocks first, and the cleanup's Close
+	// does not wait on a mutex the failed test still holds.
+	write := func() (recordLanding, error) {
 		if err := shard.ensureActiveSegment(); err != nil {
-			t.Fatalf("ensureActiveSegment: %v", err)
+			return recordLanding{}, fmt.Errorf("ensureActiveSegment: %w", err)
 		}
 		shard.batchMode = true
 		landing, err := shard.writeRecord([]byte{payloadTypeCompact, 0})
 		shard.batchMode = false
 		if err != nil {
-			t.Fatalf("writeRecord: %v", err)
+			return recordLanding{}, fmt.Errorf("writeRecord: %w", err)
 		}
 		if landing.epoch != 2 || landing.pinnedEpoch != 2 {
-			t.Fatalf("landing epoch=%d pinned=%d, want 2/2", landing.epoch, landing.pinnedEpoch)
+			return recordLanding{}, fmt.Errorf("landing epoch=%d pinned=%d, want 2/2",
+				landing.epoch, landing.pinnedEpoch)
 		}
-		return landing
+		return landing, nil
 	}
 
 	// The first record is committed: the shard now holds the epoch-2 pin.
 	// The second is sealed and durable but not yet committed; its own pin
 	// is still in its landing.
 	shard.mu.Lock()
-	first := write()
-	var committed pendingMemUpdates
-	committed.stageEpoch(first)
-	committed.applyTo(shard)
-	second := write()
+	first, err := write()
+	var second recordLanding
+	if err == nil {
+		var committed pendingMemUpdates
+		committed.stageEpoch(first)
+		committed.applyTo(shard)
+		second, err = write()
+	}
 	shard.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	// Rotate past epoch 2 so the in-flight bookkeeping is the only thing
 	// keeping it, then block the purge inside the persister call, which
@@ -129,9 +142,14 @@ func TestSealPinReleaseDoesNotHoldDataMu(t *testing.T) {
 		pending.applyTo(shard)
 	}()
 
-	// Give the commit time to apply its in-memory state and, if it releases
-	// its pin under dataMu, to block in DeregisterInFlightEpoch.
-	time.Sleep(100 * time.Millisecond)
+	// Wait until the commit has applied its in-memory state and is handing
+	// its pin back: it is blocked in DeregisterInFlightEpoch on the
+	// inFlightMu the purge holds. Released under dataMu, that wait would
+	// also hold every reader of the shard.
+	if err := waitForGoroutineBlockedIn(10*time.Second,
+		"DeregisterInFlightEpoch", "applyTo"); err != nil {
+		t.Fatalf("the commit never reached its seal pin release: %v", err)
+	}
 
 	readDone := make(chan struct{})
 	go func() {
@@ -142,14 +160,57 @@ func TestSealPinReleaseDoesNotHoldDataMu(t *testing.T) {
 	case <-readDone:
 	case <-time.After(2 * time.Second):
 		unblock()
-		<-readDone
+		select {
+		case <-readDone:
+		case <-time.After(10 * time.Second):
+			t.Fatal("ReadState still blocked after the purge was released")
+		}
 		t.Fatal("ReadState blocked while a purge held inFlightMu: " +
 			"the commit released its seal pin under dataMu")
 	}
 
 	unblock()
-	if err := <-purgeDone; err != nil {
-		t.Fatalf("PurgeEpochsBefore: %v", err)
+	select {
+	case err := <-purgeDone:
+		if err != nil {
+			t.Fatalf("PurgeEpochsBefore: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("PurgeEpochsBefore did not return after the persister was released")
 	}
-	<-commitDone
+	select {
+	case <-commitDone:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the commit did not finish after the purge was released")
+	}
+}
+
+// waitForGoroutineBlockedIn waits until some goroutine's stack shows it
+// waiting on a sync.Mutex with every one of frames on its stack.
+func waitForGoroutineBlockedIn(timeout time.Duration, frames ...string) error {
+	buf := make([]byte, 1<<20)
+	deadline := time.Now().Add(timeout)
+	for {
+		n := runtime.Stack(buf, true)
+		for _, g := range strings.Split(string(buf[:n]), "\n\n") {
+			if !strings.Contains(g, "sync.(*Mutex).Lock") {
+				continue
+			}
+			found := true
+			for _, f := range frames {
+				if !strings.Contains(g, f) {
+					found = false
+					break
+				}
+			}
+			if found {
+				return nil
+			}
+		}
+		if time.Now().After(deadline) {
+			return errors.New("no goroutine in " + strings.Join(frames, ", ") +
+				" is waiting on a mutex after " + timeout.String())
+		}
+		time.Sleep(time.Millisecond)
+	}
 }

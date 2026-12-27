@@ -80,12 +80,14 @@ const (
 	snapshotRejectMalformed snapshotRejectReason = "malformed"
 
 	// snapshotRejectIO covers stream read failures during the header or
-	// chunk stages.
+	// chunk stages (a read cut short by a stop counts as shutdown), a
+	// transfer that ended before every declared chunk arrived, and a
+	// complete transfer whose snapshot handler returned an error: a refused
+	// chunk set, a refusal (paused or stopped shard, sender not a member,
+	// identity mismatch, superseded install), a failure to store the
+	// snapshot, or a recovery that could not be queued after the snapshot was
+	// recorded.
 	snapshotRejectIO snapshotRejectReason = "io_error"
-
-	// snapshotRejectPolicy covers transfers refused by a security policy
-	// rather than by a defect, currently only arrival over 0-RTT.
-	snapshotRejectPolicy snapshotRejectReason = "policy"
 
 	// snapshotRejectUnauthorized covers transfers the handler refused from
 	// the stream header (MessageHandler.AuthorizeSnapshot), before any receive
@@ -278,16 +280,6 @@ type Config struct {
 	// transport connections. Must provide CACert, Cert, and Key.
 	MTLSConfig *MTLSConfig
 
-	// Enable0RTT enables QUIC 0-RTT for reduced latency reconnects.
-	// Default: false.
-	//
-	// WARNING: 0-RTT data is replayable (RFC 9001 Section 8). Requires
-	// MTLSConfig to be set; returns ErrInsecure0RTT otherwise.
-	// Raft's internal idempotency (duplicate detection, term/index
-	// checks) provides defense-in-depth against replayed internal
-	// messages. See TransportConfig.Enable0RTT for full details.
-	Enable0RTT bool
-
 	// StreamPoolSize is the number of streams in the pool per connection.
 	// Stream 0 is reserved for heartbeats; streams 1..N-1 carry data.
 	// Default: 16.
@@ -351,6 +343,13 @@ type Config struct {
 	// not trigger a flush or cap a batch, and a batch that encodes larger
 	// gets a buffer of the size it needs. Default: 64 KB.
 	SendBatchMaxSize int
+
+	// MaxSendQueueBytes bounds the bytes of the data messages one peer's send
+	// queue holds. A message that would pass it is dropped with reason
+	// queue_full and Raft resends it; a queue holding nothing always takes
+	// one message, however large. Heartbeats are not counted. 0 or
+	// math.MaxUint64 means no limit, and nothing is counted.
+	MaxSendQueueBytes uint64
 
 	// MaxDecompressedSize is the maximum allowed decompressed payload size.
 	// Prevents decompression bombs. It must equal MaxFrameSize; zero selects
@@ -428,8 +427,8 @@ type Config struct {
 	// RevocationConfig holds optional certificate revocation checking
 	// configuration. When non-nil, a revocation.Checker is created and
 	// wired into the TLS VerifyConnection callback to reject revoked peer
-	// certificates. VerifyConnection, not VerifyPeerCertificate: the latter
-	// is skipped on resumed sessions, so resumption would bypass revocation.
+	// certificates. VerifyConnection runs on every handshake, and no session
+	// is resumed between members, so every connection is checked.
 	// CRL files are periodically reloaded from disk for hot-reload support.
 	RevocationConfig *revocation.Config
 
@@ -437,8 +436,8 @@ type Config struct {
 	// replicaID of shard shardID, or "" when none is bound. It pins outbound
 	// traffic to the replica it is for: a message, or a snapshot, is written
 	// only to a connection whose peer presents its destination's identity,
-	// and a dial is refused unless the peer presents the identity of some
-	// replica routed to the dialed address. The TLS handshake alone proves
+	// and a dial is kept only when the peer presents exactly that identity.
+	// The TLS handshake alone proves
 	// only a certificate from the cluster CA whose SAN covers the host, which
 	// a wildcard or shared-SAN certificate held by anyone on the path to that
 	// address also satisfies. Nil disables pinning; the host always sets it.
@@ -668,12 +667,6 @@ func (c *Config) Validate() error {
 	}
 	if c.MaxStreamsPerConnection < 1 {
 		return ErrInvalidMaxStreamsPerConnection
-	}
-	// 0-RTT requires mTLS because 0-RTT data is replayable. Without
-	// mutual authentication, an attacker could replay captured 0-RTT
-	// packets to execute unauthorized operations.
-	if c.Enable0RTT && c.MTLSConfig == nil {
-		return ErrInsecure0RTT
 	}
 	return validateMTLSConfig(c.MTLSConfig)
 }

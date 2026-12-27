@@ -114,12 +114,7 @@ func (cr *ComparisonReport) renderTerminal(w *strings.Builder) {
 	fmt.Fprintln(w)
 
 	for _, sc := range cr.Scenarios {
-		label := ScenarioLabels[sc.Scenario]
-		if label == "" {
-			label = sc.Scenario
-		}
-
-		fmt.Fprintf(w, "  Scenario: %s\n", label)
+		fmt.Fprintf(w, "  Scenario: %s\n", ScenarioLabel(sc.Scenario))
 		fmt.Fprintln(w, thinSep)
 
 		// Header row.
@@ -145,21 +140,17 @@ func (cr *ComparisonReport) renderTerminal(w *strings.Builder) {
 				FormatDurationNs(r.Latency.P99Ns),
 				FormatDurationNs(r.Latency.P999Ns),
 				FormatDurationNs(r.Latency.MeanNs))
+			if n := r.FailedOps(); n > 0 {
+				fmt.Fprintf(w, "  %-20s %d failed operations: not in the percentiles, their time is in Ops/sec\n", "", n)
+			}
 		}
 
 		// Winner row (only shown when 2+ systems have results for this scenario).
-		if sc.ThroughputWinner != "" || sc.LatencyWinner != "" {
+		if sc.ThroughputWinner != "" || sc.ThroughputTie || sc.LatencyWinner != "" || sc.LatencyTie {
 			fmt.Fprintln(w, thinSep)
-			throughputWinner := sc.ThroughputWinner
-			if throughputWinner == "" {
-				throughputWinner = "N/A"
-			}
-			latencyWinner := sc.LatencyWinner
-			if latencyWinner == "" {
-				latencyWinner = "N/A"
-			}
-			fmt.Fprintf(w, "  %-20s %15s %48s\n",
-				"WINNER", "T: "+throughputWinner, "L: "+latencyWinner)
+			fmt.Fprintf(w, "  %-20s %15s %48s\n", "WINNER",
+				"T: "+winnerLabel(sc.ThroughputWinner, sc.ThroughputTie),
+				"L: "+winnerLabel(sc.LatencyWinner, sc.LatencyTie))
 
 			// Speedup ratios.
 			for _, sys := range cr.Systems {
@@ -173,6 +164,19 @@ func (cr *ComparisonReport) renderTerminal(w *strings.Builder) {
 	}
 
 	fmt.Fprintln(w, sep)
+}
+
+// winnerLabel is what the WINNER row shows for one metric: the winner, "tie"
+// for a shared best, or "N/A" when no system has a value.
+func winnerLabel(winner string, tied bool) string {
+	switch {
+	case tied:
+		return "tie"
+	case winner == "":
+		return "N/A"
+	default:
+		return winner
+	}
 }
 
 // FormatOps formats an ops/sec value for display.
