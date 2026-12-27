@@ -180,8 +180,9 @@ func (e *Engine) BeginPause(node *Node) {
 // PauseNode does. It returns nil at once if the node is no longer paused,
 // resumed by ResumeNode while it waited. For a failed node it returns nil at
 // once. Otherwise a ctx already done on entry returns ctx.Err(), however
-// settled the pause is. If the node stops while it waits it returns
-// ErrStopped.
+// settled the pause is. It returns ErrStopped if it sees the node stop
+// before the pause settles; a node that stops and settles during the wait for
+// the step-worker iteration gets nil.
 func (e *Engine) AwaitPause(ctx context.Context, node *Node) error {
 	if node.IsFailed() {
 		return nil
