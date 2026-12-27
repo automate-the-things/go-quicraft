@@ -14,7 +14,11 @@
 
 package shamir
 
-import "testing"
+import (
+	"errors"
+	"strings"
+	"testing"
+)
 
 // TestCombine_BoundsPayloadAndShareCount pins the memory/CPU bound on the
 // combine path. Shares arriving at a recovery ceremony cannot be authenticated
@@ -42,7 +46,11 @@ func TestCombine_BoundsPayloadAndShareCount(t *testing.T) {
 	for i := range tooManyValues {
 		tooManyValues[i] = []byte("AQE=")
 	}
-	if _, err := CombineBytes(tooManyValues, 2); err == nil {
-		t.Fatal("CombineBytes accepted more than maxShares shares")
+	// The values are malformed too, so only the reason shows that the count was
+	// checked before any share was decoded.
+	_, err := CombineBytes(tooManyValues, 2)
+	var combineErr *CombineError
+	if !errors.As(err, &combineErr) || !strings.Contains(combineErr.Reason, "too many shares") {
+		t.Fatalf("CombineBytes with more than maxShares shares = %v, want a CombineError for too many shares", err)
 	}
 }
