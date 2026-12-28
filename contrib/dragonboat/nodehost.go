@@ -76,7 +76,8 @@ var DefaultSnapshotOption SnapshotOption
 // ---------------------------------------------------------------------------
 
 // INodeUser provides direct access to a shard's replica for proposals
-// and read index requests, bypassing the NodeHost routing layer.
+// and read index requests. It calls the NodeHost's own Propose and
+// ReadIndex for that shard.
 type INodeUser interface {
 	// ShardID returns the shard identifier this node user belongs to.
 	ShardID() uint64
@@ -530,7 +531,7 @@ func (nh *NodeHost) Close() {
 }
 
 // NodeHostConfig returns the dragonboat-compatible configuration used to
-// create this NodeHost.
+// create this NodeHost, with a port-0 RaftAddress resolved to the bound port.
 func (nh *NodeHost) NodeHostConfig() dbConfig.NodeHostConfig {
 	return nh.config
 }
@@ -1864,8 +1865,8 @@ func (nh *NodeHost) GetNodeHostInfo(opt NodeHostInfoOption) *NodeHostInfo {
 	return info
 }
 
-// HasNodeInfo returns true if the LogDB contains data for the given
-// shard/replica pair.
+// HasNodeInfo returns true if the LogDB holds a bootstrap record for the
+// given shard/replica pair. It returns false once the NodeHost is closed.
 func (nh *NodeHost) HasNodeInfo(shardID, replicaID uint64) bool {
 	return nh.host.HasNodeInfo(shardID, replicaID)
 }

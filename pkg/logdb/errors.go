@@ -23,7 +23,8 @@ import (
 // zero-alloc returns and use with errors.Is().
 var (
 	// ErrNoState is returned by ReadState when no persisted hard state
-	// or membership exists for the requested node.
+	// exists for the requested node, even if a snapshot with a membership
+	// does.
 	ErrNoState = errors.New("logdb: no saved state")
 
 	// ErrNoSnapshot is returned by GetSnapshot when no snapshot metadata
@@ -58,8 +59,9 @@ var (
 	// GetRange, Term and Compact, for an index it has compacted away.
 	ErrCompacted = errors.New("logdb: entry compacted")
 
-	// ErrUnavailable is returned when requested log entries are beyond
-	// the available range (index exceeds last known entry).
+	// ErrUnavailable is returned when requested log entries are not held:
+	// they are beyond the last known entry, the node has no entries, or
+	// the requested range holds none.
 	ErrUnavailable = errors.New("logdb: entry unavailable")
 
 	// ErrSnapshotOutOfDate is returned by SaveSnapshot when a snapshot is
@@ -75,7 +77,8 @@ var (
 	// detected: SetRange sees new entries that are not contiguous with the
 	// existing range, EntryRange finds an entry count that does not match
 	// the first..last index span, or IterateEntries finds that the stored
-	// range does not begin at the requested index. A gap indicates a bug in
+	// range does not begin at the requested index or misses an entry inside
+	// it. A gap indicates a bug in
 	// the entry persistence pipeline or on-disk corruption; it must never
 	// be served as a silently shortened result (Log Matching violation).
 	ErrLogGapDetected = errors.New("logdb: gap detected in log entries")

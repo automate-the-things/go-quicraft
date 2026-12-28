@@ -17,14 +17,6 @@ func mustEncodePutIfAbsent(t *testing.T, key, value []byte) []byte {
 	return cmd
 }
 
-// stores exercises both state-machine implementations through one test body.
-//
-// ConcurrentStore is not a variant of MemoryStore — it decodes in a separate
-// validation pass and applies under per-bucket locks — so an opcode can be
-// handled correctly by one and rejected by the other. That is exactly what
-// happened while adding this op: the concurrent store's opcode whitelist was
-// missed, and every conditional write there would have been answered
-// ResultInvalidCommand.
 // applier is the narrow surface these tests need. The two stores satisfy
 // different snapshot interfaces, and snapshots are irrelevant here.
 type applier interface {
@@ -32,6 +24,12 @@ type applier interface {
 	Lookup(ctx context.Context, query interface{}) (interface{}, error)
 }
 
+// stores returns an empty store of each kind by name, so that one test body
+// runs against both state-machine implementations.
+//
+// Both decode with decodeEntry and apply with applyCommand, but
+// ConcurrentStore also routes each command to a bucket and applies under
+// per-bucket locks.
 func stores(t *testing.T) map[string]applier {
 	t.Helper()
 	return map[string]applier{
@@ -126,8 +124,8 @@ func TestPutIfAbsent_OneWinnerInASingleBatch(t *testing.T) {
 	}
 }
 
-// TestPutIfAbsent_DoesNotDisturbOtherKeys guards the bucket routing in the
-// concurrent store: a conditional write must lock and inspect only its own key.
+// TestPutIfAbsent_DoesNotDisturbOtherKeys checks that a conditional write
+// decides on its own key only: three absent keys in one batch are all stored.
 func TestPutIfAbsent_DoesNotDisturbOtherKeys(t *testing.T) {
 	for name, store := range stores(t) {
 		t.Run(name, func(t *testing.T) {

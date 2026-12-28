@@ -205,7 +205,9 @@ func (r *LatencyRecorder) Mean() time.Duration {
 	return total / time.Duration(n)
 }
 
-// Stats returns a LatencyStats snapshot from the recorded observations.
+// Stats returns LatencyStats computed from the recorded observations. Each
+// field is read under its own lock, so with concurrent Record or Reset calls
+// the fields can cover different sets of observations.
 func (r *LatencyRecorder) Stats() LatencyStats {
 	count := r.Count()
 	if count == 0 {

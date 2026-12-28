@@ -675,6 +675,61 @@ func testShardConfig(shardID, replicaID uint64) config.Config {
 	return c
 }
 
+// steadyElectionRTT is an election timeout, in ticks, far longer than any test
+// runs: ten minutes at the shortest tick, one millisecond.
+const steadyElectionRTT = 600_000
+
+// testSteadyShardConfig is testShardConfig for a shard whose leader must keep
+// its role after it loses its quorum. A leader steps down when it hears no
+// quorum for an election timeout, so the timeout is steadyElectionRTT. An
+// election by timeout is as far away: use electSteadyLeader.
+func testSteadyShardConfig(shardID, replicaID uint64) config.Config {
+	c := testShardConfig(shardID, replicaID)
+	c.ElectionRTT = steadyElectionRTT
+	return c
+}
+
+// electSteadyLeader makes the shard's only voter campaign at once and waits as
+// waitForLeader does.
+func electSteadyLeader(t *testing.T, h *Host, shardID uint64) {
+	t.Helper()
+	if !campaignUntilLeader(h, shardID, 10*time.Second) {
+		t.Fatalf("shard %d did not elect its only voter", shardID)
+	}
+	waitForLeader(t, h, shardID)
+}
+
+// campaignUntilLeader makes h's replica of the shard campaign without waiting
+// for its election timeout, and reports whether it led within wait. The
+// replica has then applied the first entry of its own term, so everything in
+// its log before that too: on a restart, the membership it had. It repeats
+// the request, because a replica that has not caught up on its committed
+// configuration refuses to campaign.
+func campaignUntilLeader(h *Host, shardID uint64, wait time.Duration) bool {
+	var next time.Time
+	return waitUntil(wait, func() bool {
+		node := h.engine.GetNode(shardID)
+		if node == nil || node.Peer() == nil {
+			return false
+		}
+		if node.Peer().IsLeader() {
+			return node.LastAppliedTerm() == node.Peer().Term()
+		}
+		// Paced, so the requests do not fill the replica's inbox.
+		if time.Now().Before(next) {
+			return false
+		}
+		next = time.Now().Add(20 * time.Millisecond)
+		// The replica drops a request that names no term.
+		if h.engine.DeliverLocalTo(node, proto.Message{
+			Type: proto.TimeoutNow, ShardID: shardID, Term: node.Peer().Term(),
+		}) {
+			h.engine.NotifyWork(shardID)
+		}
+		return false
+	})
+}
+
 // testIdentity is the node identity a unit test commits for replicaID: the
 // well-formed "spki:" + 64-hex shape, distinct per replica, and unrelated to
 // any real keypair. A host with a transport refuses to admit a member without
@@ -7798,16 +7853,15 @@ func TestSyncRequestAddNode_Success(t *testing.T) {
 	defer h.Close()
 
 	members := map[uint64]string{1: "127.0.0.1:5000"}
-	scfg := testShardConfig(1, 1)
-	// Disable CheckQuorum: adding an unreachable node to a single-node cluster
-	// raises quorum to 2 but only 1 node is active, so CheckQuorum would
-	// step down the leader before the config change completes.
-	scfg.CheckQuorum = config.BoolPtr(false)
+	// Adding an unreachable node to a single-node cluster raises quorum to 2
+	// but only 1 node is active, so with a short election timeout the leader
+	// would step down before the config change completes.
+	scfg := testSteadyShardConfig(1, 1)
 	if err := h.StartShard(members, false, testCreateFunc, scfg); err != nil {
 		t.Fatalf("StartShard failed: %v", err)
 	}
 
-	waitForLeader(t, h, 1)
+	electSteadyLeader(t, h, 1)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -12626,20 +12680,18 @@ func TestSyncRequestUpdateWitnessPolicy_EndToEnd(t *testing.T) {
 	h := newTestHost(t)
 
 	members := map[uint64]string{1: "127.0.0.1:5000"}
-	scfg := testShardConfig(1, 1)
 	// The witness this test adds (127.0.0.1:6000) never runs, so once it
 	// is a member the voting set {1, witness 10} has quorum 2 with only one
-	// voter answering: with CheckQuorum on, the leader correctly steps down
-	// one CheckQuorum window (a few ms at test ticks) after the add, and
-	// the policy-tightening step below would race that step-down and see
-	// ErrNotLeader instead of the policy rejection it asserts (#1103).
-	// This test is about the witness policy, not CheckQuorum, so turn it
-	// off; the raft package tests the new-voter grace window itself.
-	scfg.CheckQuorum = config.BoolPtr(false)
+	// voter answering: the leader correctly steps down one CheckQuorum window
+	// after the add. At the default election timeout that is a few ms at test
+	// ticks, and the policy-tightening step below would race the step-down and
+	// see ErrNotLeader instead of the policy rejection it asserts (#1103).
+	// The raft package tests the new-voter grace window itself.
+	scfg := testSteadyShardConfig(1, 1)
 	if err := h.StartShard(members, false, testCreateFunc, scfg); err != nil {
 		t.Fatalf("StartShard failed: %v", err)
 	}
-	waitForLeader(t, h, 1)
+	electSteadyLeader(t, h, 1)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

@@ -43,6 +43,7 @@ func runDiskGateArgs(t *testing.T, r *diskGateRepo, args ...string) (stdout, std
 // 2 for a call it cannot serve, which is no verdict on the layouts, and 1 for
 // a discriminator --values cannot evaluate.
 func TestDiskGateUsageRefusals(t *testing.T) {
+	t.Parallel()
 	r := newDiskGateRepo(t)
 	if _, stderr, code := runDiskGateArgs(t, r, diskGateBaseline, "1.0.0"); code != 0 {
 		t.Fatalf("the gate refuses the valid call the cases vary: exit %d\n%s", code, stderr)

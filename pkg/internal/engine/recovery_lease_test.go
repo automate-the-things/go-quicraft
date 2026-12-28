@@ -83,7 +83,8 @@ func newLeaseFenceFixture(t *testing.T) (*snapshotPool, *Node, *closeDetectingSn
 // TestSnapshotRecovery_UnloadWaitsForTheRestore: UnloadNode's write-lease
 // fence must not pass while RecoverFromSnapshot is running, or the host closes
 // the state machine the restore is still writing. The recovery holds the lease
-// from before the recovering gate is raised until it has settled.
+// from before the recovering gate is raised until RecoverFromSnapshot has
+// returned.
 func TestSnapshotRecovery_UnloadWaitsForTheRestore(t *testing.T) {
 	pool, node, ss, cb := newLeaseFenceFixture(t)
 	// Registered after the fixture's cleanup, so it runs first: a failed
@@ -233,9 +234,9 @@ func (c *goexitRejectCallback) OnSnapshotRejected(shardID, replicaID uint64, err
 
 // TestSnapshotPool_DrainOnStopSurvivesGoexitingCallbacks: the pool's
 // shutdown drain releases every request still queued and reports each one
-// rejected, and the report runs user code. A Goexit there ended the drain
-// after the first request and left the rest holding their shard's snapshot
-// slot for good.
+// rejected, and the report runs user code. A Goexit there must not end the
+// drain after the first request and leave the rest holding their shard's
+// snapshot slot for good.
 func TestSnapshotPool_DrainOnStopSurvivesGoexitingCallbacks(t *testing.T) {
 	_, restore := captureLogOutput(t)
 	t.Cleanup(restore)

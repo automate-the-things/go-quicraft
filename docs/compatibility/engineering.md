@@ -77,7 +77,7 @@ the fixed region plus six 4-byte map counts. Every map is written
 unconditionally.
 
 An unset session policy is distinguishable from one that disables expiry:
-`MaxTotalSessions` can never be zero in a committed policy (`config.Validate`
+`MaxTotalSessions` can never be zero in a committed policy (`Config.Validate`
 rejects it), so it is the "policy recorded" marker (`SessionPolicy.IsSet`), and
 an expiry threshold of zero keeps its meaning of expiry disabled.
 

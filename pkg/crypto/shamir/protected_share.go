@@ -103,9 +103,10 @@ func lockSized(a enclave.Allocator, n int) (enclave.ByteAccess, error) {
 // release destroys an enclave on a cleanup path whose outcome is already
 // decided, and deliberately drops go-enclave's report of a refused release.
 //
-// Every caller is either a scratch buffer of a call that has produced its
-// result, or a partial result being torn down on the way to returning the
-// error that caused the teardown. Neither can do anything useful with a second
+// Every caller is ProtectedShare.Destroy, which returns nothing, or releases a
+// scratch buffer of a call that has produced its result, or a partial result
+// being torn down on the way to returning the
+// error that caused the teardown. The last two can do nothing useful with a second
 // error: replacing the result would discard material the caller owns, and
 // replacing the error would hide the failure that matters. Dropping the report
 // changes nothing about the material; what that material's state is after a
@@ -227,8 +228,8 @@ var maxProtectedValueBytes = base64.StdEncoding.EncodedLen(rawShareOverhead + Ma
 // all, which is the only comparison the budget exists to make. Every locked
 // allocation this package prices goes through here.
 //
-// It returns 0 for n <= 0, matching LockedSize, and every caller below has
-// already bounded n to a positive value.
+// It returns 0 for n <= 0, matching LockedSize. Only elementLockedBytes can
+// pass such an n, for an empty share value, which is refused before it is locked.
 //
 // It does NOT pass LockedSize's other zero through. LockedSize also reports 0
 // for a positive n too large to map at all, and a budget is the one place that
@@ -299,7 +300,8 @@ func lockedBytes(n int) int {
 // # Why 512 pages
 //
 // Page-rounded, a share set costs at least one page per share. Summing
-// REQUESTED bytes instead under-counts a 255-share split by ~680x, so a cap
+// REQUESTED bytes instead under-counts a 255-share split of a one-byte secret
+// by ~680x, so a cap
 // stated that way looks generous while admitting sets that lock far more than
 // it names.
 //
@@ -410,7 +412,7 @@ func splitLockedBytes(secretLen, threshold, total int) int {
 //
 //   - Every ProtectedShare that is created must be Destroyed, INCLUDING ones
 //     produced by json.Unmarshal. An abandoned share holds an mlock'd,
-//     guard-paged allocation for the life of the process.
+//     guard-paged allocation until enclave.WipeAll runs or the process ends.
 //   - Locked memory is a finite kernel resource (RLIMIT_MEMLOCK), and each
 //     share is one locked allocation. A ceremony holding the full 255 shares
 //     holds 255 of them. Destroy as shares are consumed rather than at the end
@@ -422,13 +424,15 @@ func splitLockedBytes(secretLen, threshold, total int) int {
 // NewProtectedShare and WithValue is what makes "share material never becomes a
 // string" an invariant of the type rather than a convention.
 type ProtectedShare struct {
-	// Index is the share's 1-based position, equal to the x-coordinate
-	// embedded in the value.
+	// Index is the share's 1-based position. In a share SplitProtected returns
+	// it equals the x-coordinate embedded in the value; NewProtectedShare and
+	// the JSON decoders do not check that, and CombineProtected uses the
+	// embedded one.
 	Index int
 	// Threshold is the M of the M-of-N scheme. It is UNAUTHENTICATED
 	// caller-supplied metadata: CombineProtected takes
-	// the threshold from shares[0], so a relabelled share set reconstructs
-	// garbage rather than returning an error.
+	// the threshold from shares[0], so a share set relabelled with a lower
+	// threshold can reconstruct garbage rather than return an error.
 	Threshold int
 	// Total is the N of the M-of-N scheme. Unauthenticated, like Threshold.
 	Total int
@@ -524,8 +528,8 @@ func newProtectedShare(a enclave.Allocator, index, threshold, total int, value [
 	}
 	// Bound the value BEFORE it is allocated, not after it is decoded.
 	//
-	// On the string path an oversized share costs an ordinary heap allocation
-	// and parseRawShare rejects it during CombineProtected. Here the allocation is
+	// In CombineBytes an oversized share costs an ordinary heap allocation
+	// and parseRawShare rejects it. Here the allocation is
 	// mlock'd memory: a finite PROCESS-WIDE resource (RLIMIT_MEMLOCK), so what
 	// one caller takes is denied to every other, and the next to reach the
 	// ceiling is refused with ErrLockedMemoryUnavailable. UnmarshalJSON constructs from
@@ -585,8 +589,8 @@ func newProtectedShare(a enclave.Allocator, index, threshold, total int, value [
 // buffers.
 //
 // The secret argument itself is the caller's: pass a slice that is already
-// protected memory (an enclave.ByteAccess's Bytes, say) to keep the material
-// protected end to end. This function neither copies nor wipes it.
+// protected memory (the view an enclave.ByteAccess lends in WithBytes, say) to
+// keep the material protected end to end. This function neither copies nor wipes it.
 //
 // Every returned share must be Destroyed. Each is one mlock'd allocation
 // against a PROCESS-WIDE RLIMIT_MEMLOCK, so a ceremony splitting into the full
@@ -809,8 +813,9 @@ func evalProtectedShares(a enclave.Allocator, secret []byte, threshold, total in
 // constructor already bounded, so page rounding costs at most two pages of
 // slack in total and nothing multiplies by the share count. Per-share rounding
 // summed 255 times, the under-count that matters on the split path, cannot
-// arise here. The shares themselves were locked by whoever built them, against
-// MaxShareSetBytes on that path.
+// arise here. The shares themselves were locked by whoever built them:
+// SplitProtected and UnmarshalShareSet hold the set to MaxShareSetBytes,
+// separate NewProtectedShare calls do not.
 //
 // Only the x-coordinates and the Lagrange basis derived from them live on the
 // ordinary heap: a share's x-coordinate is its published index, not secret (see
@@ -1044,7 +1049,8 @@ func (s *ProtectedShare) WithValue(fn func([]byte) error) error {
 // Destroy that races a WithValue waits for its callback to return.
 //
 // A ProtectedShare that is not destroyed holds an mlock'd, guard-paged
-// allocation for the life of the process; nothing reclaims it, because the
+// allocation until enclave.WipeAll runs or the process ends; the collector does
+// not reclaim it, because the
 // wipe is the whole point and a finalizer that ran at the collector's
 // convenience would not be one.
 //
@@ -1072,11 +1078,8 @@ func (s *ProtectedShare) Validate() error {
 	if s.value == nil {
 		return &ValidationError{Field: "value", Reason: "cannot be empty"}
 	}
-	// Through the borrow like every other read of the value. A bare
-	// len(s.value.Bytes()) could not actually fault — it inspects the slice
-	// header rather than the protected pages — but "no read of a share's value
-	// outside a borrow" is only a useful rule if it is mechanical, and an
-	// exception here is one a later change would copy without the reasoning.
+	// Through the borrow like every other read of the value: ByteAccess lends
+	// its bytes in no other way.
 	empty := false
 	if err := s.WithValue(func(v []byte) error {
 		empty = len(v) == 0
@@ -1321,14 +1324,14 @@ func shareSetLockedBytes(raw []json.RawMessage) int {
 // admits.
 //
 // The value is read out as a RAW token, so its length is the length of the
-// literal NewProtectedShare will be handed, escapes and all; the enclave is
+// literal newProtectedShare will be handed, escapes and all; the enclave is
 // built over exactly those bytes, which makes this an equality rather than a
 // bound. The copy the decode makes is share material and is wiped here.
 //
 // An element that does not decode as a share object is priced at its whole
 // length, which is an upper bound on any value inside it. Nothing is admitted on
 // the strength of that estimate that would not also be admitted on a correct
-// one, and UnmarshalJSON reports the real error a moment later.
+// one, and decodeProtectedShare reports the real error a moment later.
 func elementLockedBytes(elem json.RawMessage) int {
 	var aux struct {
 		Value rawShareValue `json:"value"`
@@ -1337,8 +1340,8 @@ func elementLockedBytes(elem json.RawMessage) int {
 	if err := json.Unmarshal(elem, &aux); err != nil || len(aux.Value) < 2 {
 		return lockedBytes(len(elem))
 	}
-	// Less the two quotes: UnmarshalJSON passes aux.Value[1:len-1] to
-	// NewProtectedShare, and that slice is what becomes the enclave.
+	// Less the two quotes: shareObject.decode passes aux.Value[1:len-1] to
+	// newProtectedShare, and that slice is what becomes the enclave.
 	return lockedBytes(len(aux.Value) - 2)
 }
 

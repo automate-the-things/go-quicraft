@@ -27,6 +27,12 @@ import (
 
 const (
 	witnessPolicyShard = uint64(837)
+
+	// witnessPolicyRTTMs gives the shard a one second election timeout: 100 ms
+	// ticks times the default ElectionRTT of 10. With a much shorter one a
+	// scheduling delay deposes the leader between a change's proposal and its
+	// answer: the caller is told "not leader" for a change that commits, and
+	// proposing it again is refused.
 	witnessPolicyRTTMs = uint64(100)
 )
 
@@ -275,6 +281,9 @@ func TestWitnessPolicy_UpdateReplicatesSurvivesRestartAndRefusesAViolatedPolicy(
 		return h.SyncRequestUpdateWitnessPolicy(ctx, witnessPolicyShard,
 			config.WitnessConfig{MaxWitnesses: 2, RequireFullReplicaMajority: config.BoolPtr(true)}, stale)
 	})
+	if stale == 0 && err == nil {
+		t.Fatal("(d) the leader never reported a non-zero configChangeIndex, so no stale index was tried")
+	}
 	if stale == 0 {
 		t.Fatalf("(d) %v", err)
 	}
