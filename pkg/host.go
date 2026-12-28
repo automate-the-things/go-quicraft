@@ -1966,7 +1966,7 @@ type nodeState struct {
 	// proposal of this incarnation registered before its change applied. The
 	// proposal whose record is in the map owns the registry entry; the records
 	// it displaced hang off it (see speculativeAddress.displaced). A record goes
-	// with its rollback; all of a replica's go with the apply of a change of
+	// with its rollback, or with its entry if that is in the log; all of a replica's go with the apply of a change of
 	// that replica and with the teardown of the shard. Guarded by lifecycleMu.
 	speculativeAddrs map[uint64]*speculativeAddress
 	// speculativeCount is len(speculativeAddrs), written under lifecycleMu.
@@ -2084,8 +2084,8 @@ type pendingProposal struct {
 	// deadline sweep). It is NOT run on the applied path: an applied entry
 	// committed, so any speculative side effect it owns is now legitimate.
 	// Used by requestConfigChange to undo its speculative address
-	// pre-registration for an entry that was appended but never committed
-	// (leader deposed, log truncated). Nil for ordinary proposals.
+	// pre-registration, unless the entry is still in this replica's log
+	// (rollbackPreRegisteredAddress). Nil for ordinary proposals.
 	onFailure func()
 
 	// node is the engine node the proposal was registered on, and enqueuedAt
@@ -6777,8 +6777,9 @@ func (h *Host) registerStartedShard(ns *nodeState, shardID uint64, members map[u
 // back if the proposal fails or the entry leaves the log uncommitted.
 type speculativeAddress struct {
 	addr string
-	// proposed is set when a proposal of this host registered the address. The
-	// record of an entry from another host is not.
+	// proposed is set while a proposal of this host holds the address. It is not
+	// set for an entry from another host, and no longer for the entry of a
+	// proposal that failed.
 	proposed bool
 	// prior is the address the registry held before any speculative one, valid
 	// when hadPrior is set. It is never itself speculative: a proposal that
@@ -6789,9 +6790,10 @@ type speculativeAddress struct {
 	// prior was read, empty when it was no member.
 	committed string
 	// displaced is the record this one took the entry over from, nil if none
-	// is left or if that record's address was the committed one. Only records whose proposal has not failed are linked: a
-	// rollback unlinks its own, so the list is no longer than the number of
-	// unfinished proposals for the replica and one logged entry.
+	// is left or if that record's address was the committed one. Only the
+	// records of unfinished proposals and of the logged entry are linked: a
+	// rollback unlinks its own unless its entry is still in the log, so the
+	// list is no longer than the number of those proposals and one.
 	displaced *speculativeAddress
 }
 
@@ -6956,22 +6958,34 @@ func (ns *nodeState) unlinkAddressLocked(replicaID uint64, rec *speculativeAddre
 // address when ns is stopped, because the teardown removes the speculative
 // ones, or when rec no longer owns the entry: a later proposal took it over, or
 // a change of the replica applied. It may run more than once.
+//
+// While the entry of the proposal is in the log and not committed, its change
+// can still commit: the address stays, and rec is from then on the record of
+// that entry alone, as for an entry from another host
+// (releaseLoggedAddressLocked, settleSpeculativeAddress).
 func (h *Host) rollbackPreRegisteredAddress(ns *nodeState, peer *raft.Peer, replicaID uint64, rec *speculativeAddress) {
 	ns.lifecycleMu.Lock()
 	defer ns.lifecycleMu.Unlock()
 	if ns.stopped.Load() {
 		return
 	}
+	logged := ns.loggedAddrs[replicaID] == rec
+	// The membership is published at the commit, before the entry leaves
+	// pendingAddrs, so an entry at or below its index can no longer be replaced.
+	if logged && ns.pendingAddrs[replicaID].Index > peer.GetMembership().ConfigChangeID {
+		rec.proposed = false
+		ns.setAddressOwnerLocked(replicaID, ns.addressOwnerLocked(replicaID))
+		return
+	}
 	h.takeBackAddressLocked(ns, peer, replicaID, rec)
-	if ns.loggedAddrs[replicaID] == rec {
-		// The proposal failed with its entry still in the log. The address is
-		// taken back all the same, and registered again if the entry applies.
+	if logged {
 		delete(ns.loggedAddrs, replicaID)
 		ns.loggedCount.Store(int64(len(ns.loggedAddrs)))
 	}
 }
 
-// takeBackAddressLocked is rollbackPreRegisteredAddress for a caller that holds
+// takeBackAddressLocked is rollbackPreRegisteredAddress for a record whose entry
+// is not in the log, has committed, or is leaving the log. The caller holds
 // lifecycleMu and has found ns not stopped.
 func (h *Host) takeBackAddressLocked(ns *nodeState, peer *raft.Peer, replicaID uint64, rec *speculativeAddress) {
 	if ns.addressOwnerLocked(replicaID) != rec {
@@ -14707,9 +14721,10 @@ func (h *Host) requestConfigChange(ctx context.Context, shardID uint64, cc proto
 	// to never receive entries when no subsequent proposals create new log
 	// entries to trigger resends.
 	//
-	// A proposal that fails takes the address back: a stale mapping for a
-	// change that never applied could misdirect later traffic. An add can
-	// target a replica that already has a live entry (observer -> voter
+	// A proposal that fails takes the address back, unless its entry is still in
+	// this replica's log; then the address goes when the entry does. A
+	// stale mapping for a change that never applied could misdirect later
+	// traffic. An add can target a replica that already has a live entry (observer -> voter
 	// promotion), so the rollback restores the prior address instead of
 	// deleting the entry of a replica that is still replicated to, which that
 	// replica could not heal by itself.
