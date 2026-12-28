@@ -655,20 +655,26 @@ func TestAcked_RepairMarksTheOtherShardsAtTheirEnd(t *testing.T) {
 	}
 }
 
-// unreadableFS fails every read of the file at path.
+// unreadableFS fails every read of the file at path, once it was opened for
+// reading scans times.
 type unreadableFS struct {
 	FS
-	path string
+	path  string
+	scans int
 }
 
 type unreadableFile struct{ File }
 
 var errAckedRead = errors.New("injected segment read failure")
 
-func (f unreadableFS) Open(name string) (File, error) {
+func (f *unreadableFS) Open(name string) (File, error) {
 	file, err := f.FS.Open(name)
 	if err != nil || name != f.path {
 		return file, err
+	}
+	if f.scans > 0 {
+		f.scans--
+		return file, nil
 	}
 	return unreadableFile{file}, nil
 }
@@ -678,14 +684,16 @@ func (unreadableFile) ReadAt([]byte, int64) (int, error) { return 0, errAckedRea
 // TestAcked_RepairOfADirectoryWithoutMarks repairs a shard of an rc.2 directory
 // whose own newest segment is damaged: corrupt under acknowledged records, or
 // unreadable above the corrupt one. Neither may stop the repair, and the next
-// open holds that shard alone.
+// open holds that shard alone. The newest segment is read by the scan of the
+// segment to cut and by nothing else: a repair that also reads the shard for its
+// mark fails here.
 func TestAcked_RepairOfADirectoryWithoutMarks(t *testing.T) {
 	for name, tc := range map[string]struct {
-		corrupt    int // index of the corrupt segment, from the newest
-		unreadable bool
+		corrupt int // index of the corrupt segment, from the newest
+		scans   int // reads of the newest segment the repair may do
 	}{
-		"newest segment corrupt":                {corrupt: 0},
-		"newest segment unreadable above a cut": {corrupt: 1, unreadable: true},
+		"newest segment corrupt":                {corrupt: 0, scans: 1},
+		"newest segment unreadable above a cut": {corrupt: 1, scans: 0},
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -719,10 +727,7 @@ func TestAcked_RepairOfADirectoryWithoutMarks(t *testing.T) {
 				t.Fatalf("Open = %v, want *SegmentCorruptionError for %s", err, damaged)
 			}
 
-			repairOpts := opts
-			if tc.unreadable {
-				repairOpts = append(repairOpts, WithFS(unreadableFS{FS: DefaultFS(), path: segs[len(segs)-1]}))
-			}
+			repairOpts := append(opts, WithFS(&unreadableFS{FS: DefaultFS(), path: segs[len(segs)-1], scans: tc.scans}))
 			target := RepairTarget{ShardIndex: ce.ShardIndex, SegmentID: ce.SegmentID, TruncateAt: ce.CleanEnd}
 			if _, err := Repair(dir, target, repairOpts...); err != nil {
 				t.Fatalf("Repair: %v", err)
