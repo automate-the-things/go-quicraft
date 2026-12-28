@@ -25,6 +25,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -373,6 +374,15 @@ type closeGatedFloorDB struct {
 	logdb.LogDB
 	entered chan struct{}
 	begun   <-chan struct{}
+	// failSnapshotReads makes GetSnapshot return errImportTransient.
+	failSnapshotReads atomic.Bool
+}
+
+func (d *closeGatedFloorDB) GetSnapshot(shardID, replicaID uint64) (logdb.Snapshot, error) {
+	if d.failSnapshotReads.Load() {
+		return logdb.Snapshot{}, errImportTransient
+	}
+	return d.LogDB.GetSnapshot(shardID, replicaID)
 }
 
 func (d *closeGatedFloorDB) RemoveEntriesTo(uint64, uint64, uint64) error {
@@ -428,6 +438,7 @@ func TestHostClose_ImportErrorAfterCloseBeganIsKept(t *testing.T) {
 // floor advance, so a complete import records its snapshot and then fails.
 type closeImportHost struct {
 	host    *Host
+	db      *closeGatedFloorDB
 	shardID uint64
 	logs    *lockedLogBuffer
 }
@@ -451,7 +462,7 @@ func newCloseImportHost(t *testing.T) *closeImportHost {
 	}); err != nil {
 		t.Fatalf("SaveBootstrap: %v", err)
 	}
-	return &closeImportHost{host: h, shardID: shardID, logs: logs}
+	return &closeImportHost{host: h, db: db, shardID: shardID, logs: logs}
 }
 
 // record imports artifact, which is recorded and fails at the log floor.
@@ -467,6 +478,13 @@ func (c *closeImportHost) record(t *testing.T, artifact []byte) {
 // returns once it does: the import's result and the reader's release.
 func (c *closeImportHost) startHeld(ctx context.Context, t *testing.T, artifact []byte) (<-chan error, func()) {
 	t.Helper()
+	return c.startHeldReader(ctx, t, artifact, func(r io.Reader) io.Reader { return r })
+}
+
+// startHeldReader is startHeld with the blocking reader passed through wrap.
+func (c *closeImportHost) startHeldReader(ctx context.Context, t *testing.T, artifact []byte,
+	wrap func(io.Reader) io.Reader) (<-chan error, func()) {
+	t.Helper()
 	releaseC := make(chan struct{})
 	release := sync.OnceFunc(func() { close(releaseC) })
 	t.Cleanup(release)
@@ -477,7 +495,7 @@ func (c *closeImportHost) startHeld(ctx context.Context, t *testing.T, artifact 
 		release: releaseC,
 	}
 	result := make(chan error, 1)
-	go func() { result <- c.host.ImportSnapshot(ctx, c.shardID, r) }()
+	go func() { result <- c.host.ImportSnapshot(ctx, c.shardID, wrap(r)) }()
 	awaitSignal(t, r.reached, "the import did not read half its artifact")
 	return result, release
 }
@@ -659,5 +677,146 @@ func TestImportSnapshot_CancelledRetrySaysRepeat(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "repeat the import with the same artifact") {
 		t.Fatalf("ImportSnapshot = %q, want it to say the import must be repeated", err)
+	}
+}
+
+// contextErrReader returns ctx.Err() itself from a Read that ends after ctx
+// has, as a reader over a request body does.
+type contextErrReader struct {
+	io.Reader
+	ctx context.Context
+}
+
+func (r *contextErrReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	if ctxErr := r.ctx.Err(); ctxErr != nil {
+		return 0, ctxErr
+	}
+	return n, err
+}
+
+// TestImportSnapshot_ReaderReturnsCallerContextError: when the reader returns
+// the raw error of the caller's ended context, the import's error matches the
+// quicraft sentinel too, with and without a Close running, and the retry of a
+// recorded import still says that it must be repeated.
+func TestImportSnapshot_ReaderReturnsCallerContextError(t *testing.T) {
+	const repeat = "repeat the import with the same artifact"
+	for _, end := range []struct {
+		name                  string
+		cause, want, unwanted error
+	}{
+		{"cancel", context.Canceled, ErrCanceled, ErrTimeout},
+		{"deadline", context.DeadlineExceeded, ErrTimeout, ErrCanceled},
+	} {
+		for _, closing := range []bool{false, true} {
+			for _, recorded := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/closing=%v/recorded=%v", end.name, closing, recorded), func(t *testing.T) {
+					c := newCloseImportHost(t)
+					artifact := closeWaitsArtifact(t)
+					if recorded {
+						c.record(t, artifact)
+					}
+					ctx, endCaller := context.WithCancel(context.Background())
+					if errors.Is(end.cause, context.DeadlineExceeded) {
+						e := &expiringContext{Context: context.Background(), expired: make(chan struct{})}
+						ctx, endCaller = e, sync.OnceFunc(func() { close(e.expired) })
+					}
+					t.Cleanup(endCaller)
+					importErr, release := c.startHeldReader(ctx, t, artifact, func(r io.Reader) io.Reader {
+						return &contextErrReader{Reader: r, ctx: ctx}
+					})
+					closeErr := make(chan error, 1)
+					if closing {
+						go func() { closeErr <- c.host.Close() }()
+						if err := waitForGoroutineIn(closeWaitsDeadline, "(*Host).awaitCloseWaiters"); err != nil {
+							t.Fatalf("Close did not wait for the running import: %v", err)
+						}
+					}
+					endCaller()
+					release()
+
+					err := awaitCloseResult(t, importErr, "ImportSnapshot")
+					if !errors.Is(err, end.want) || !errors.Is(err, end.cause) || errors.Is(err, end.unwanted) {
+						t.Errorf("ImportSnapshot = %v, want it to match %v and %v and not %v",
+							err, end.want, end.cause, end.unwanted)
+					}
+					if got := errors.Is(err, ErrClosed); got != closing {
+						t.Errorf("ImportSnapshot = %v: matches ErrClosed = %v, want %v", err, got, closing)
+					}
+					if got := err != nil && strings.Contains(err.Error(), repeat); got != recorded {
+						t.Errorf("ImportSnapshot = %v: says %q = %v, want %v", err, repeat, got, recorded)
+					}
+					if closing {
+						if err := awaitCloseResult(t, closeErr, "Close"); err != nil {
+							t.Fatalf("Close = %v", err)
+						}
+					}
+				})
+			}
+		}
+	}
+}
+
+// TestHostClose_ImportWaitingForLockSaysRepeat: an import that ends while it
+// waits for the shard's import lock says that it must be repeated when its
+// snapshot is already recorded. One that is not recorded, or whose record
+// cannot be read, returns the plain error.
+func TestHostClose_ImportWaitingForLockSaysRepeat(t *testing.T) {
+	const repeat = "repeat the import with the same artifact"
+	for _, tc := range []struct {
+		name                          string
+		recorded, unreadable, closing bool
+		wantRepeat                    bool
+	}{
+		{name: "recorded, close", recorded: true, closing: true, wantRepeat: true},
+		{name: "recorded, caller cancels", recorded: true, wantRepeat: true},
+		{name: "not recorded, close", closing: true},
+		{name: "record unreadable, close", recorded: true, unreadable: true, closing: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newCloseImportHost(t)
+			artifact := closeWaitsArtifact(t)
+			if tc.recorded {
+				c.record(t, artifact)
+			}
+			heldErr, release := c.startHeld(context.Background(), t, artifact)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			waitingErr := make(chan error, 1)
+			go func() { waitingErr <- c.host.ImportSnapshot(ctx, c.shardID, bytes.NewReader(artifact)) }()
+			waitForShardLockRefs(t, &c.host.importLocks, c.shardID, 2)
+			c.db.failSnapshotReads.Store(tc.unreadable)
+
+			want := ErrCanceled
+			closeErr := make(chan error, 1)
+			if tc.closing {
+				want = ErrClosed
+				go func() { closeErr <- c.host.Close() }()
+			} else {
+				cancel()
+			}
+			err := awaitCloseResult(t, waitingErr, "the waiting ImportSnapshot")
+			if !errors.Is(err, want) || errors.Is(err, ErrCanceled) == tc.closing {
+				t.Errorf("the waiting ImportSnapshot = %v, want only %v", err, want)
+			}
+			if got := err != nil && strings.Contains(err.Error(), repeat); got != tc.wantRepeat {
+				t.Errorf("the waiting ImportSnapshot = %v: says %q = %v, want %v", err, repeat, got, tc.wantRepeat)
+			}
+
+			if !tc.closing {
+				go func() { closeErr <- c.host.Close() }()
+				if err := waitForGoroutineIn(closeWaitsDeadline, "(*Host).awaitCloseWaiters"); err != nil {
+					t.Fatalf("Close did not wait for the import that holds the lock: %v", err)
+				}
+			}
+			release()
+			if err := awaitCloseResult(t, heldErr, "the ImportSnapshot that holds the lock"); !errors.Is(err, ErrClosed) {
+				t.Errorf("the ImportSnapshot that holds the lock = %v, want ErrClosed", err)
+			}
+			if err := awaitCloseResult(t, closeErr, "Close"); err != nil {
+				t.Fatalf("Close = %v", err)
+			}
+		})
 	}
 }

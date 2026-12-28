@@ -10769,6 +10769,11 @@ func (h *Host) resolveImportDataDir(shardID, replicaID uint64, iopts importOptio
 //
 // Close cancels a running import and waits for it: an import whose reader does
 // not return from Read holds Close, which logs a warning.
+//
+// When ctx or Close ends the retry of an import whose snapshot is already
+// recorded, the error says to repeat the import with the same artifact. An
+// import that ends before it has read the artifact's header cannot say so,
+// because the artifact is not known yet.
 func (h *Host) ImportSnapshot(ctx context.Context, shardID uint64, r io.Reader, opts ...ImportOption) error {
 	// Admitted as RemoveData is, so Close waits for the import before it
 	// closes the LogDB and releases NodeHostDir. Close cancels the import's
@@ -10795,16 +10800,25 @@ func (h *Host) ImportSnapshot(ctx context.Context, shardID uint64, r io.Reader, 
 	if err == nil {
 		return nil
 	}
+	// A reader may return the raw error of the caller's context, which matches
+	// neither ErrCanceled nor ErrTimeout.
+	callerErr := callerCtx.Err()
+	unmapped := lacksContextSentinel(err, callerErr)
 	// Close has begun when closeStartC is closed, whether or not the watcher
 	// above has cancelled ctx yet.
 	select {
 	case <-h.closeStartC:
 	default:
+		if unmapped && errors.Is(err, callerErr) {
+			return mapContextError(err)
+		}
 		return err
 	}
-	callerErr := callerCtx.Err()
 	cancelled := errors.Is(err, ErrCanceled) || errors.Is(err, context.Canceled) || errors.Is(err, ErrClosed)
 	if !cancelled || (callerErr != nil && errors.Is(err, callerErr)) {
+		if unmapped {
+			return errors.Join(ErrClosed, err, mapContextError(callerErr))
+		}
 		return errors.Join(ErrClosed, err)
 	}
 	// Close's cancel ended the import. It is reported as ErrClosed, not as a
@@ -10819,6 +10833,16 @@ func (h *Host) ImportSnapshot(ctx context.Context, shardID uint64, r io.Reader, 
 		return &importRecordedError{Err: closedErr}
 	}
 	return closedErr
+}
+
+// lacksContextSentinel reports whether ctxErr, the error of an ended context,
+// maps to ErrCanceled or ErrTimeout and err does not match that sentinel. It is
+// false when ctxErr is nil.
+func lacksContextSentinel(err, ctxErr error) bool {
+	if errors.Is(ctxErr, context.DeadlineExceeded) {
+		return !errors.Is(err, ErrTimeout)
+	}
+	return errors.Is(ctxErr, context.Canceled) && !errors.Is(err, ErrCanceled)
 }
 
 // importRecordedError is returned when the retry of an import whose snapshot
@@ -10884,17 +10908,18 @@ func (h *Host) importSnapshot(ctx context.Context, shardID uint64, r io.Reader, 
 	// the shard's recorded snapshot and its on-disk tree, and both are resolved
 	// from the artifact's index, so a second concurrent import of the same
 	// index would otherwise interleave with this one's checks.
-	release, err := h.lockStoppedShardForImport(ctx, shardID, replicaID)
-	if err != nil {
-		return err
-	}
-	defer release()
-
+	//
 	// Term is floored at 1 (the minimum valid term) so the Raft engine never
 	// treats the imported snapshot as uninitialized. It is computed here, once,
-	// because the retry check below, the staged snapshot.meta and the LogDB
+	// because the retry checks below, the staged snapshot.meta and the LogDB
 	// record must all describe this snapshot identically.
 	term := max(header.Term, 1)
+	release, err := h.lockStoppedShardForImport(ctx, shardID, replicaID)
+	if err != nil {
+		return h.markRecordedImport(err, shardID, replicaID, header.Index, term,
+			header.OnDiskIndex, recoveredMembership)
+	}
+	defer release()
 
 	// A new member list restarts one replica, which holds nothing past the
 	// snapshot. Asked before the recorded retry below, so a retry is held to
@@ -11471,6 +11496,24 @@ func (h *Host) importAwaitsLogFloor(shardID, replicaID, index, term, onDiskIndex
 	return existing.Filepath, pending, nil
 }
 
+// markRecordedImport returns err, the reason an import ended before it held the
+// shard's import lock, as an importRecordedError when a context or Close ended
+// it and the LogDB already holds its snapshot with the log floor advance
+// pending. Any other err, and any err when that comparison fails, is returned
+// unchanged.
+func (h *Host) markRecordedImport(err error, shardID, replicaID, index, term, onDiskIndex uint64,
+	membership proto.Membership) error {
+	if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, ErrClosed) {
+		return err
+	}
+	_, pending, readErr := h.importAwaitsLogFloor(shardID, replicaID, index, term, onDiskIndex,
+		protoMembershipToLogDB(membership))
+	if readErr != nil || pending == nil {
+		return err
+	}
+	return &importRecordedError{Err: err}
+}
+
 // logdbMembershipEqual reports whether a and b describe the same membership.
 // A nil map equals an empty one, since a LogDB round-trip may yield either.
 func logdbMembershipEqual(a, b logdb.Membership) bool {
@@ -11536,7 +11579,9 @@ func (h *Host) completeRecordedImport(ctx context.Context, shardID, replicaID, i
 		shardID: shardID,
 	}
 	if _, err := io.Copy(io.Discard, src); err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
+		// Any context error, not ctx's own alone: once Close has cancelled
+		// ctx, the reader may still return the caller's passed deadline.
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return true, &importRecordedError{Err: err}
 		}
 		return true, err
