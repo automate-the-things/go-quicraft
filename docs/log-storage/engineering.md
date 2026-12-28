@@ -325,13 +325,24 @@ below it was flushed and may have been acknowledged. Flag 1 says `Repair` set it
   and no readable mark is held with `LogHoldCauseLostAcknowledged`. A directory
   without it (written by rc.2) gets a mark per shard directory with segments,
   at the end of the last record recovery read (an empty last segment does not
-  count), and `ACKMARKS` is published last, like `WALFORMAT`. A new shard
-  directory gets its flushed mark before its first segment.
-- **`Repair`** writes any missing marks first, each at the readable end of its
-  shard's log and after a flush of the segment it names, then `ACKMARKS`. Then
+  count), and `ACKMARKS` is published last, like `WALFORMAT`. The segment a mark
+  names is flushed before the mark: a killed process may have left its end in
+  the page cache. A new shard directory gets its flushed mark before its first
+  segment.
+- **A shard directory that lost every segment** but kept a mark past offset zero
+  is reported at Error level, and nothing is held: only the segments name its
+  replicas. Each of them starts with an empty log. If the `ACKED` file is gone
+  too, the directory looks like a new one and nothing is reported.
+- **`Repair`** first writes any missing marks of the other shards, each at the
+  readable end of its shard's log and after a flush of the segment it names. Then
   it leaves the mark of the shard it cuts ahead of the cut, flagged, and
-  flushed. The next `Open` holds every replica of that shard with
+  flushed, and publishes `ACKMARKS` if it was missing. It does not read the log
+  of that shard for its mark, so a second damaged segment there does not stop
+  the repair. The next `Open` holds every replica of that shard with
   `LogHoldCauseRepair`.
+- **The offset has 32 bits**, which always hold it: a segment has at most
+  2^32 - 1 bytes (`maxSegmentFileSize`), and `Open` refuses a larger
+  `MaxFileSize`.
 - **Without flushes** (`WithNoSync`) the mark is not flushed either. It still
   never leads what was written, but the holds are no more durable than any other
   record.
