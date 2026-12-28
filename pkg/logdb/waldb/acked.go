@@ -472,6 +472,10 @@ func publishAckMarks(fsys FS, dir string, noSync bool) error {
 
 // settleAcked is one shard's check at Open. marksPresent says the WAL keeps
 // marks, so a missing one was lost.
+//
+// A shard directory that lost every segment is reported and holds nothing: only
+// the segments name its replicas. Each of them starts with an empty log, which
+// is a cause of its own (logdb.LogHoldCauseEmptyDirectory).
 func (s *walShard) settleAcked(marksPresent bool, retired func(nodeKey) bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -481,7 +485,17 @@ func (s *walShard) settleAcked(marksPresent bool, retired func(nodeKey) bool) er
 	af := a.found
 	if len(a.ends) == 0 {
 		// No log to compare: a new shard directory, or one the first segment
-		// never reached. The mark is written before the first segment.
+		// never reached. The mark is written before the first segment. A mark
+		// past offset zero counted records, so here every segment is gone, and
+		// with them the names of the replicas to hold. The operator is told.
+		if af.valid && af.mark.off > 0 {
+			slog.Error("waldb: the WAL shard directory lost every segment, with records it acknowledged; "+
+				"the replicas it kept are unknown and none is held",
+				"dir", s.dir,
+				"mark_segment", af.mark.seg,
+				"mark_offset", af.mark.off,
+			)
+		}
 		if af.valid {
 			if err := s.openAckedFile(af); err != nil {
 				return err
@@ -532,6 +546,13 @@ func (s *walShard) settleAcked(marksPresent bool, retired func(nodeKey) bool) er
 	pos := a.recoveredEnd()
 	if s.activeSegment != nil && s.activeSegment.genStart > 0 {
 		pos = ackedMark{seg: s.activeSegmentID, off: s.activeSegment.genStart}
+	} else if pos.off > 0 && !s.opts.noSync {
+		// A killed process may have left the end replay read in the page cache.
+		// recover flushes the highest segment only, and with an empty one there
+		// pos lies in a lower one. The mark must not outlive the bytes it counts.
+		if err := s.syncSegmentFile(pos.seg); err != nil {
+			return err
+		}
 	}
 	if af.valid {
 		if err := s.openAckedFile(af); err != nil {
@@ -601,24 +622,27 @@ func (s *walShard) holdEveryReplica(cause uint64, retired func(nodeKey) bool) er
 }
 
 // markRepairedShard is Repair's part: it leaves the repaired shard's mark
-// ahead of the log it is about to cut, flagged as a repair, and flushed. A
-// directory without ACKMARKS first gets a mark at the readable end of every
-// shard directory with segments: once ACKMARKS is published the next open
-// trusts the marks, so a missing one would look lost and an empty one would
-// hide a loss.
+// ahead of the log it is about to cut, flagged as a repair, and flushed. In a
+// directory without ACKMARKS every other shard directory with segments gets a
+// mark at its readable end, and ACKMARKS is published last: from then on the
+// next open trusts the marks, so a missing one would look lost and an empty one
+// would hide a loss. The log of the repaired shard is not read for its mark: it
+// is damaged, and a segment that cannot be read must not stop its repair.
 func markRepairedShard(o dbOptions, dir string, shardIdx int, segID uint64, cleanEnd int64) error {
 	fsys := o.fs
+	present := true
 	if _, err := fsys.Stat(filepath.Join(dir, ackMarksFilename)); err != nil {
 		if !errors.Is(err, fs.ErrNotExist) {
 			return err
 		}
+		present = false
 		for i := 0; i < DefaultShardCount; i++ {
+			if i == shardIdx {
+				continue
+			}
 			if err := ensureUpgradeMark(repairShard(o, filepath.Join(dir, shardDirName(i)), i)); err != nil {
 				return err
 			}
-		}
-		if err := publishAckMarks(fsys, dir, false); err != nil {
-			return err
 		}
 	}
 
@@ -627,6 +651,9 @@ func markRepairedShard(o dbOptions, dir string, shardIdx int, segID uint64, clea
 	if err != nil {
 		return err
 	}
+	// cleanEnd+1 always fits, so min never puts the mark at the cut and hides the
+	// loss: the damage starts inside the file, and a segment has at most
+	// maxSegmentFileSize bytes (see the assertion below).
 	m := ackedMark{seg: segID, off: uint32(min(cleanEnd+1, math.MaxUint32)), flags: ackedFlagRepaired}
 	if af.valid && m.before(af.mark) {
 		m = ackedMark{seg: af.mark.seg, off: af.mark.off, flags: ackedFlagRepaired}
@@ -638,8 +665,14 @@ func markRepairedShard(o dbOptions, dir string, shardIdx int, segID uint64, clea
 	if err := f.Close(); err != nil {
 		return &AckedMarkError{Dir: shardDir, Err: err}
 	}
-	return nil
+	if present {
+		return nil
+	}
+	return publishAckMarks(fsys, dir, false)
 }
+
+// A mark's offset has 32 bits: this fails to compile if a segment can be larger.
+const _ = uint32(maxSegmentFileSize)
 
 // ensureUpgradeMark writes a mark at the readable end of the log, the one an
 // upgrading Open would write (recoveredEnd), for a shard directory that has
