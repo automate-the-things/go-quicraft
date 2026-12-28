@@ -182,8 +182,9 @@ func TestPauseShard_LeaderWithNoVoterSendsNoHeartbeat(t *testing.T) {
 	c := newFilteredCluster(t, func(_ int, eng engineDeliverer) engineDeliverer {
 		return &heartbeatTap{engineDeliverer: eng, beats: &beats}
 	}, func(cfg *config.Config) {
-		// A leader no voter answers would otherwise step down by itself.
-		cfg.CheckQuorum = config.BoolPtr(false)
+		// A leader no voter answers steps down after one election timeout:
+		// 300 ticks (3 s) leave time to pause it before that.
+		cfg.ElectionRTT = 300
 	})
 	leaderID, term := c.agreedLeader(transferWait)
 	h := c.hosts[leaderID-1]
@@ -201,6 +202,14 @@ func TestPauseShard_LeaderWithNoVoterSendsNoHeartbeat(t *testing.T) {
 		t.Fatalf("replica %d is a transfer target, want no reachable voter", target)
 	}
 
+	// Without a transfer target PauseShard waits one election timeout, as long
+	// as the leader takes to step down. A short ctx ends that wait early and
+	// still leaves the shard pausing; the second call waits for the pause.
+	short, cancelShort := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancelShort()
+	if err := h.PauseShard(short, transferShard); err != nil && !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("PauseShard with a short ctx: %v", err)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), transferWait)
 	defer cancel()
 	if err := h.PauseShard(ctx, transferShard); err != nil {
@@ -472,13 +481,11 @@ func TestPauseShard_RaftLeadsAheadOfTheView(t *testing.T) {
 func TestPauseShard_LeaderHandsToTheVoterStillRunning(t *testing.T) {
 	c := newFilteredCluster(t, func(_ int, eng engineDeliverer) engineDeliverer { return eng },
 		func(cfg *config.Config) {
-			// The CheckQuorum round is what clears a voter's activity.
-			// Without it the paused follower stays marked active for as long
-			// as the test needs.
-			cfg.CheckQuorum = config.BoolPtr(false)
-			// One election timeout is all a transfer gets: 2 s here, so the
-			// hand-off also completes on a busy machine.
-			cfg.ElectionRTT = 200
+			// One election timeout is all a transfer gets, and one passes
+			// between two CheckQuorum rounds, which clear a voter's
+			// activity: 3 s here, so the hand-off also completes on a busy
+			// machine and few pauses meet a round.
+			cfg.ElectionRTT = 300
 		})
 	leaderID, term := c.agreedLeader(transferWait)
 	awaitSyncReadServed(t, c.hosts[leaderID-1], "leader before the pauses")
@@ -507,8 +514,18 @@ func TestPauseShard_LeaderHandsToTheVoterStillRunning(t *testing.T) {
 	if err := c.hosts[paused-1].PauseShard(ctx, transferShard); err != nil {
 		t.Fatalf("PauseShard on follower %d: %v", paused, err)
 	}
-	if !caughtUp() {
-		t.Fatalf("leader %d no longer sees both followers caught up and active: %+v", leaderID, leaderNode.ReplicaProgress())
+	// A CheckQuorum round that met the pause has cleared the paused
+	// follower's activity: resume it and pause it again.
+	for !caughtUp() {
+		if err := c.hosts[paused-1].ResumeShard(ctx, transferShard); err != nil {
+			t.Fatalf("ResumeShard on follower %d: %v", paused, err)
+		}
+		if !waitUntil(transferWait, caughtUp) {
+			t.Fatalf("leader %d never saw both followers caught up and active again: %+v", leaderID, leaderNode.ReplicaProgress())
+		}
+		if err := c.hosts[paused-1].PauseShard(ctx, transferShard); err != nil {
+			t.Fatalf("PauseShard on follower %d: %v", paused, err)
+		}
 	}
 	if err := c.hosts[leaderID-1].PauseShard(ctx, transferShard); err != nil {
 		t.Fatalf("PauseShard on leader %d: %v", leaderID, err)

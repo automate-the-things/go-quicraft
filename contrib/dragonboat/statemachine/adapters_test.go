@@ -1112,8 +1112,8 @@ type extendedDiskCounterSM struct {
 
 // TestAdapters_NALookupQuery checks that every adapter answers a
 // nalookup.Query with IExtended.NALookup when the state machine implements
-// it, with ErrNotImplemented when it does not, and leaves a []byte query to
-// Lookup.
+// it, with ErrNotImplemented when it does not, and leaves a query of another
+// type to Lookup.
 func TestAdapters_NALookupQuery(t *testing.T) {
 	lookupErr := errors.New("na lookup failed")
 	type lookuper interface {

@@ -37,8 +37,8 @@ var gitFixtureSettings = [...][2]string{
 // push to a local path: git removes GIT_CONFIG_COUNT from the environment of
 // the receive-pack it starts there, so a bare repository that is pushed to
 // needs the settings in its own configuration file (initBareGitFixture).
-// Every git command of a test repository in this package runs with an
-// environment built by it.
+// Every helper of this package that commits or pushes in a test repository
+// runs git with an environment built by it.
 func gitFixtureEnv(env []string) []string {
 	settings := append(gitFixtureSettings[:], [2]string{"core.excludesFile", os.DevNull})
 	n := 0
@@ -73,8 +73,8 @@ func initBareGitFixture(git func(dir string, args ...string) string, repo string
 	}
 }
 
-// gitIsolatedEnv is the process environment with no global or system git
-// configuration, plus gitFixtureSettings.
+// gitIsolatedEnv is the process environment without gitRepositoryVars and with
+// no global or system git configuration, plus the settings gitFixtureEnv adds.
 func gitIsolatedEnv() []string {
 	var env []string
 	for _, kv := range os.Environ() {
@@ -220,8 +220,8 @@ func TestPushToBareFixtureStartsNoMaintenance(t *testing.T) {
 	}
 }
 
-// TestGitFixturesRunNoBackgroundMaintenance: every helper of this package
-// that creates a git repository runs git with gitFixtureSettings (#1202),
+// TestGitFixturesRunNoBackgroundMaintenance: each helper named below that
+// creates a git repository runs git with gitFixtureSettings (#1202),
 // and gitFixtureEnv keeps configuration pairs its input already carries.
 func TestGitFixturesRunNoBackgroundMaintenance(t *testing.T) {
 	t.Parallel()
