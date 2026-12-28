@@ -273,7 +273,7 @@ func newReleaseFixture(t *testing.T, withRemote bool) *releaseFixture {
 	f.git("-c", "commit.gpgsign=false", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "fixture")
 	if withRemote {
 		f.remote = filepath.Join(t.TempDir(), "remote.git")
-		f.gitIn(filepath.Dir(f.remote), "init", "-q", "--bare", f.remote)
+		initBareGitFixture(f.gitIn, f.remote)
 		// Named explicitly and passed below, so these tests do not depend on
 		// whatever RELEASE_REMOTE defaults to, which can change.
 		f.git("remote", "add", fixtureRemote, f.remote)
@@ -563,7 +563,7 @@ func TestReleaseRefusesBeforeMutatingAnything(t *testing.T) {
 func TestReleaseRemoteDefaultsToDev(t *testing.T) {
 	f := newReleaseFixture(t, false)
 	remote := filepath.Join(t.TempDir(), "remote.git")
-	f.gitIn(filepath.Dir(remote), "init", "-q", "--bare", remote)
+	initBareGitFixture(f.gitIn, remote)
 	// EXACTLY ONE remote, named dev. No RELEASE_REMOTE override below.
 	f.git("remote", "add", "dev", remote)
 
@@ -1081,7 +1081,7 @@ func TestReleaseVerifiesWhatTheRemoteHolds(t *testing.T) {
 			t.Parallel()
 			f := newReleaseFixture(t, true)
 			decoy := filepath.Join(t.TempDir(), "decoy.git")
-			f.gitIn(filepath.Dir(decoy), "init", "-q", "--bare", decoy)
+			initBareGitFixture(f.gitIn, decoy)
 			helper := signingHelper(t, key, maintainer, "", "DECOY="+decoy+"\n"+tc.onPush+"\nexit 0")
 			out, err := f.cutRelease("RELEASE_GIT="+helper+" go-quicraft",
 				"RELEASE_ALLOWED_SIGNERS="+writeSigners(t, maintainer+" "+pub))

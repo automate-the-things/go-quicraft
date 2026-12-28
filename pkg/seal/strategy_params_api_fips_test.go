@@ -69,9 +69,9 @@ func TestFIPSBuildKeepsWithParamsConstructor(t *testing.T) {
 // claim about cross-build availability is only worth making if a FIPS build
 // fails to compile when it stops being true.
 //
-// The in-package test of this constructor cannot make that assertion. It runs in
-// the normal binary, toggles GOFIPS140, and accepts either FIPS error — so it
-// would still pass if a later refactor put //go:build fips on the constructor and
+// The in-package test of this constructor does not make that assertion in a normal
+// build. There it toggles GOFIPS140 and accepts either FIPS error — so it
+// would still pass if a later refactor put //go:build !fips on the constructor and
 // removed the symbol from FIPS builds entirely. That would break every consumer
 // that merely MENTIONS the call, including one whose use is already guarded by
 // its own runtime FIPS check.

@@ -72,7 +72,7 @@ func TestIntegration_DB_GetNoOPSession(t *testing.T) {
 }
 
 // TestIntegration_DB_ProposeSession verifies the async ProposeSession
-// pattern that uses ProposeSession to register/unregister a session
+// pattern that uses ProposeSession to unregister a registered session
 // and waits on ResultC for completion.
 func TestIntegration_DB_ProposeSession(t *testing.T) {
 	cluster := newDBTestCluster(t, 3)
@@ -99,7 +99,8 @@ func TestIntegration_DB_ProposeSession(t *testing.T) {
 	t.Logf("session registered: ClientID=%d", session.ClientID())
 
 	// Use ProposeSession (async) to close the session. In the adapter,
-	// ProposeSession delegates to CloseSession. Per dragonboat semantics
+	// ProposeSession delegates to CloseSession for a session prepared for
+	// unregistration. Per dragonboat semantics
 	// the caller must prepare the session for the unregister operation
 	// first; a live in-use session is rejected with ErrInvalidSession.
 	session.PrepareForUnregister()
@@ -175,7 +176,7 @@ func TestIntegration_DB_DoubleCloseSession_Rejected(t *testing.T) {
 // TestIntegration_DB_OnDiskStateMachine_RejectsTrackedSession verifies
 // that on-disk state machines only support NoOP sessions. Attempting to
 // register a tracked session via SyncGetSession on a shard backed by an
-// IOnDiskStateMachine must return an error (ErrRejected or similar),
+// IOnDiskStateMachine must return ErrRejected,
 // because on-disk SMs manage their own persistence and do not support
 // the at-most-once delivery semantics of tracked sessions.
 func TestIntegration_DB_OnDiskStateMachine_RejectsTrackedSession(t *testing.T) {

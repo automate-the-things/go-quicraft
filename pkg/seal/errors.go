@@ -92,7 +92,7 @@ var (
 	// the ChaCha20-Poly1305 family.
 	//
 	// It exists because the underlying implementations do not return an error
-	// there — crypto/cipher and x/crypto both PANIC — so without this check an
+	// there — crypto/cipher and x/crypto both panic — so without this check an
 	// over-long frame would crash the embedding process from inside the cipher.
 	// A library must not kill its host over an input it can reject.
 	ErrPlaintextTooLarge = errors.New("quicraft/seal: plaintext exceeds the algorithm's maximum message size")
@@ -104,7 +104,7 @@ var (
 	// independent random-nonce sequences under one epoch DEK — the exact
 	// condition the NIST SP 800-38D invocation cap exists to bound.
 	//
-	// It is TERMINAL for the barrier instance and deliberately not recoverable
+	// It is terminal for the barrier instance and deliberately not recoverable
 	// in-process: which loader should own the blob is an operator decision, and
 	// a barrier that re-claimed it automatically would produce two instances
 	// taking turns stealing it back. Decryption is unaffected — a superseded
@@ -185,7 +185,7 @@ var (
 	// restore the genuine sealed state; wipe and reseal only a blob in a format
 	// this build does not read.
 	//
-	// Only the root-key CIPHERTEXT is covered by the wrapping AEAD; Epoch,
+	// Only the root-key ciphertext is covered by the wrapping AEAD; Epoch,
 	// KnownEpochs, Salt, HKDFVersion, Algorithm and Strategy sit beside it in
 	// plaintext. The MAC is what binds them to the key they describe, so a
 	// mismatch means the state was edited by something that does not hold the
@@ -195,7 +195,7 @@ var (
 
 	// ErrSealedEpochRollback is returned by SetSealedRootKey when the blob's
 	// Epoch is below BarrierConfig.MinEpoch. Authentication cannot detect the
-	// REPLAY of an older, genuinely authenticated blob; only a floor the
+	// replay of an older, genuinely authenticated blob; only a floor the
 	// embedder derives from data the attacker would have to roll back in the
 	// same step can. After a replayed blob, Unseal (default counter, with a
 	// StatePersister) rotates to the next epoch, whose DEK is re-derived from
@@ -203,7 +203,7 @@ var (
 	// with an empty nonce tracker.
 	ErrSealedEpochRollback = errors.New("quicraft/seal: sealed root key epoch is below the configured rollback floor")
 
-	// ErrLiveReloadKeyChange is returned by SetSealedRootKey on an UNSEALED
+	// ErrLiveReloadKeyChange is returned by SetSealedRootKey on an unsealed
 	// barrier when the loaded root key does not verify the blob's StateMAC (the
 	// error then also matches the cause, e.g. ErrSealedStateUnauthenticated), or
 	// when the blob changes what derives the active data key (Epoch,
@@ -223,7 +223,7 @@ var (
 
 	// ErrInvocationBudgetUnknown is logged (not returned) when a restart cannot
 	// establish how much of the current epoch's NIST SP 800-38D invocation
-	// budget has already been spent AND cannot rotate to a fresh epoch. It is
+	// budget has already been spent and cannot rotate to a fresh epoch. It is
 	// defined so tests and embedders can name the condition; the barrier's
 	// observable behaviour is that Encrypt fails with
 	// ErrInvocationLimitExceeded until the epoch is rotated.
@@ -298,12 +298,12 @@ var (
 			"(delegated encryptor does not implement AADSymmetricEncrypter, or no-encryption mode is selected)")
 
 	// ErrAADProbeRoundTrip reports that a delegated encryptor claiming
-	// AADSymmetricEncrypter could not even round-trip a probe under the SAME
+	// AADSymmetricEncrypter could not even round-trip a probe under the same
 	// aad — it is broken, not merely unbinding.
 	ErrAADProbeRoundTrip = errors.New("quicraft/seal: AAD probe did not round-trip under the same AAD")
 
 	// ErrAADProbeNotBound reports that a delegated encryptor claiming
-	// AADSymmetricEncrypter DECRYPTED a probe under a different aad than it was
+	// AADSymmetricEncrypter decrypted a probe under a different aad than it was
 	// sealed with: the aad argument is accepted and dropped, so the positional
 	// binding the interface promises does not exist.
 	ErrAADProbeNotBound = errors.New(
@@ -436,13 +436,13 @@ func (e *SupersededError) Unwrap() error { return ErrBarrierSuperseded }
 // configured with.
 //
 // It exists because the algorithm is not a preference but part of the key
-// derivation: it is an HKDFV2 domain separator AND the cipher Decrypt selects
+// derivation: it is an HKDFV2 domain separator and the cipher Decrypt selects
 // by epoch (never from the ciphertext header's algID). Loading a blob under the
 // wrong algorithm therefore produces a different DEK, or the same DEK used as a
 // key for a different primitive, and every read fails with the deliberately
 // generic ErrDecryptionFailed — indistinguishable from tampering.
 //
-// The message names BOTH algorithms so the operator can pin the right one
+// The message names both algorithms so the operator can pin the right one
 // explicitly via BarrierConfig.Algorithm rather than guessing (the usual cause
 // is a restore onto a host whose CPU makes SelectOptimalAlgorithm choose
 // differently; see its documentation).
