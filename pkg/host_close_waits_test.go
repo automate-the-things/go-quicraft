@@ -79,6 +79,18 @@ func awaitCloseResult(t *testing.T, c <-chan error, what string) error {
 	}
 }
 
+// awaitLogged waits for logs to contain want.
+func awaitLogged(t *testing.T, logs *lockedLogBuffer, want string) {
+	t.Helper()
+	deadline := time.Now().Add(closeWaitsDeadline)
+	for !strings.Contains(logs.String(), want) {
+		if time.Now().After(deadline) {
+			t.Fatalf("no WARN %q within %v; logs:\n%s", want, closeWaitsDeadline, logs.String())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 // TestHostClose_CloseWaitsForRunningStopShard: a Close that begins while a
 // StopShard is still in its state machine's Close does not return before that
 // Close has, and joins its error into its own result.
@@ -299,14 +311,7 @@ func TestHostClose_WarnsOnHeldSnapshotSend(t *testing.T) {
 	closeErr := make(chan error, 1)
 	go func() { closeErr <- h.Close() }()
 	const want = "host close still waiting for snapshot sends"
-	deadline := time.Now().Add(closeWaitsDeadline)
-	for !strings.Contains(logs.String(), want) {
-		if time.Now().After(deadline) {
-			t.Fatalf("no WARN %q within %v of a Close held by a snapshot send; logs:\n%s",
-				want, closeWaitsDeadline, logs.String())
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	awaitLogged(t, logs, want)
 	select {
 	case err := <-closeErr:
 		t.Fatalf("Close returned %v while a snapshot send was still running", err)
@@ -416,5 +421,243 @@ func TestHostClose_ImportErrorAfterCloseBeganIsKept(t *testing.T) {
 	}
 	if err := awaitCloseResult(t, closeErr, "Close"); err != nil {
 		t.Fatalf("Close = %v", err)
+	}
+}
+
+// closeImportHost is a stopped shard on a host whose log store fails every log
+// floor advance, so a complete import records its snapshot and then fails.
+type closeImportHost struct {
+	host    *Host
+	shardID uint64
+	logs    *lockedLogBuffer
+}
+
+func newCloseImportHost(t *testing.T) *closeImportHost {
+	t.Helper()
+	const shardID, replicaID uint64 = 7, 3
+	begun := make(chan struct{})
+	close(begun)
+	store := memdb.New()
+	db := &closeGatedFloorDB{LogDB: store, entered: make(chan struct{}), begun: begun}
+	logs := &lockedLogBuffer{}
+	logger := slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	h, err := NewHost(testHostConfig(t), WithLogDB(db), WithoutTransport(), WithoutEncryption(), WithLogger(logger))
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+	if err := store.SaveBootstrap(shardID, replicaID, logdb.Bootstrap{
+		Addresses: map[uint64]string{replicaID: "127.0.0.1:5000"},
+	}); err != nil {
+		t.Fatalf("SaveBootstrap: %v", err)
+	}
+	return &closeImportHost{host: h, shardID: shardID, logs: logs}
+}
+
+// record imports artifact, which is recorded and fails at the log floor.
+func (c *closeImportHost) record(t *testing.T, artifact []byte) {
+	t.Helper()
+	err := c.host.ImportSnapshot(context.Background(), c.shardID, bytes.NewReader(artifact))
+	if !errors.Is(err, errImportTransient) {
+		t.Fatalf("first ImportSnapshot = %v, want the log store's error", err)
+	}
+}
+
+// startHeld imports artifact under ctx with a reader that blocks half way, and
+// returns once it does: the import's result and the reader's release.
+func (c *closeImportHost) startHeld(ctx context.Context, t *testing.T, artifact []byte) (<-chan error, func()) {
+	t.Helper()
+	releaseC := make(chan struct{})
+	release := sync.OnceFunc(func() { close(releaseC) })
+	t.Cleanup(release)
+	r := &halfBlockingReader{
+		data:    artifact,
+		half:    len(artifact) / 2,
+		reached: make(chan struct{}),
+		release: releaseC,
+	}
+	result := make(chan error, 1)
+	go func() { result <- c.host.ImportSnapshot(ctx, c.shardID, r) }()
+	awaitSignal(t, r.reached, "the import did not read half its artifact")
+	return result, release
+}
+
+// closeWaitsArtifact is an artifact whose header is well within its first half.
+func closeWaitsArtifact(t *testing.T) []byte {
+	t.Helper()
+	return buildSnapshotArtifact(t, 900, 5, 0, proto.Membership{},
+		snapshotEnvelope(bytes.Repeat([]byte("CLOSE-WAITS"), 1<<15)))
+}
+
+// TestHostClose_WarnsOnHeldImport: a Close held by an import whose reader does
+// not return logs one WARN naming the import, and returns once the reader has.
+func TestHostClose_WarnsOnHeldImport(t *testing.T) {
+	c := newCloseImportHost(t)
+	importErr, release := c.startHeld(context.Background(), t, closeWaitsArtifact(t))
+
+	closeErr := make(chan error, 1)
+	go func() { closeErr <- c.host.Close() }()
+	const want = "host close still waiting for running snapshot imports"
+	awaitLogged(t, c.logs, want)
+	select {
+	case err := <-closeErr:
+		t.Fatalf("Close returned %v while the import was still running", err)
+	default:
+	}
+	release()
+	if err := awaitCloseResult(t, closeErr, "Close"); err != nil {
+		t.Fatalf("Close = %v", err)
+	}
+	if err := awaitCloseResult(t, importErr, "ImportSnapshot"); !errors.Is(err, ErrClosed) {
+		t.Fatalf("ImportSnapshot = %v, want ErrClosed", err)
+	}
+	if n := strings.Count(c.logs.String(), "host close still waiting"); n != 1 {
+		t.Fatalf("%d WARNs for held waits, want only the one for the import; logs:\n%s", n, c.logs.String())
+	}
+}
+
+// TestHostClose_WarnsOnHeldRemovalAndStop: the waits for a running data
+// removal and a running stop each log one WARN that names what is held.
+func TestHostClose_WarnsOnHeldRemovalAndStop(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		wg   func(*Host) *sync.WaitGroup
+		want string
+	}{
+		{"removal", func(h *Host) *sync.WaitGroup { return &h.removeDataWG }, "running data removals"},
+		{"stop", func(h *Host) *sync.WaitGroup { return &h.stopWG }, "running shard stops"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newCloseImportHost(t)
+			wg := tc.wg(c.host)
+			if !c.host.admitCloseWaiter(wg) {
+				t.Fatal("the held call was not admitted")
+			}
+			done := sync.OnceFunc(wg.Done)
+			t.Cleanup(done)
+
+			closeErr := make(chan error, 1)
+			go func() { closeErr <- c.host.Close() }()
+			awaitLogged(t, c.logs, "host close still waiting for "+tc.want)
+			done()
+			if err := awaitCloseResult(t, closeErr, "Close"); err != nil {
+				t.Fatalf("Close = %v", err)
+			}
+			if n := strings.Count(c.logs.String(), "host close still waiting"); n != 1 {
+				t.Fatalf("%d WARNs for held waits, want one; logs:\n%s", n, c.logs.String())
+			}
+		})
+	}
+}
+
+// expiringContext is a context whose deadline passes when expired is closed.
+type expiringContext struct {
+	context.Context
+	expired chan struct{}
+}
+
+func (c *expiringContext) Done() <-chan struct{} { return c.expired }
+
+func (c *expiringContext) Err() error {
+	select {
+	case <-c.expired:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+
+// TestHostClose_InterruptedImportSaysWhoEndedIt: an import Close interrupts
+// returns ErrClosed. The end of the caller's own context during Close stays
+// visible beside it, and Close's own cancel is never reported as the caller's.
+// The retry of a recorded import also says that it must be repeated.
+func TestHostClose_InterruptedImportSaysWhoEndedIt(t *testing.T) {
+	const repeat = "repeat the import with the same artifact"
+	for _, recorded := range []bool{false, true} {
+		for _, tc := range []struct {
+			name         string
+			callerCtx    func() (context.Context, func())
+			want, refuse []error
+		}{
+			{
+				"close only",
+				func() (context.Context, func()) { return context.Background(), func() {} },
+				nil,
+				[]error{ErrCanceled, context.Canceled, ErrTimeout},
+			},
+			{
+				"caller cancels",
+				func() (context.Context, func()) { return context.WithCancel(context.Background()) },
+				[]error{ErrCanceled, context.Canceled},
+				[]error{ErrTimeout},
+			},
+			{
+				"caller deadline passes",
+				func() (context.Context, func()) {
+					c := &expiringContext{Context: context.Background(), expired: make(chan struct{})}
+					return c, sync.OnceFunc(func() { close(c.expired) })
+				},
+				[]error{ErrTimeout, context.DeadlineExceeded},
+				[]error{ErrCanceled},
+			},
+		} {
+			t.Run(fmt.Sprintf("%s/recorded=%v", tc.name, recorded), func(t *testing.T) {
+				c := newCloseImportHost(t)
+				artifact := closeWaitsArtifact(t)
+				if recorded {
+					c.record(t, artifact)
+				}
+				ctx, endCaller := tc.callerCtx()
+				t.Cleanup(endCaller)
+				importErr, release := c.startHeld(ctx, t, artifact)
+
+				closeErr := make(chan error, 1)
+				go func() { closeErr <- c.host.Close() }()
+				if err := waitForGoroutineIn(closeWaitsDeadline, "(*Host).awaitCloseWaiters"); err != nil {
+					t.Fatalf("Close did not wait for the running import: %v", err)
+				}
+				endCaller()
+				release()
+
+				err := awaitCloseResult(t, importErr, "ImportSnapshot")
+				for _, want := range append([]error{ErrClosed}, tc.want...) {
+					if !errors.Is(err, want) {
+						t.Errorf("ImportSnapshot = %v, want it to match %v", err, want)
+					}
+				}
+				for _, refuse := range tc.refuse {
+					if errors.Is(err, refuse) {
+						t.Errorf("ImportSnapshot = %v, must not match %v", err, refuse)
+					}
+				}
+				if got := strings.Contains(err.Error(), repeat); got != recorded {
+					t.Errorf("ImportSnapshot = %q: says %q = %v, want %v", err, repeat, got, recorded)
+				}
+				if err := awaitCloseResult(t, closeErr, "Close"); err != nil {
+					t.Fatalf("Close = %v", err)
+				}
+			})
+		}
+	}
+}
+
+// TestImportSnapshot_CancelledRetrySaysRepeat: a caller who cancels the retry
+// of a recorded import, with no Close running, gets its own cancel and is told
+// to repeat the import.
+func TestImportSnapshot_CancelledRetrySaysRepeat(t *testing.T) {
+	c := newCloseImportHost(t)
+	artifact := closeWaitsArtifact(t)
+	c.record(t, artifact)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	importErr, release := c.startHeld(ctx, t, artifact)
+	cancel()
+	release()
+	err := awaitCloseResult(t, importErr, "ImportSnapshot")
+	if !errors.Is(err, ErrCanceled) || !errors.Is(err, context.Canceled) || errors.Is(err, ErrClosed) {
+		t.Fatalf("ImportSnapshot = %v, want the caller's cancel only", err)
+	}
+	if !strings.Contains(err.Error(), "repeat the import with the same artifact") {
+		t.Fatalf("ImportSnapshot = %q, want it to say the import must be repeated", err)
 	}
 }
