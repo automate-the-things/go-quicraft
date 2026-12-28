@@ -18,6 +18,7 @@ package seal
 
 import (
 	"context"
+	"crypto/fips140"
 	"errors"
 	"fmt"
 	"os"
@@ -70,7 +71,8 @@ var fipsModeTests = []fipsModeTest{
 
 // TestFIPSModeBranchesInChildProcess runs fipsModeTests in a child process with
 // the FIPS 140-3 module switched on. The module is chosen when a process
-// starts, so the ordinary run cannot reach those branches itself.
+// starts, so the ordinary run cannot reach those branches itself. A parent that
+// already runs with the module on passes its own mode to the child.
 func TestFIPSModeBranchesInChildProcess(t *testing.T) {
 	// No skip in FIPS mode: FIPSEnabled is also true when only GOFIPS140 is set
 	// and the module is off. The child cannot start another child, because its
@@ -91,15 +93,52 @@ func TestFIPSModeBranchesInChildProcess(t *testing.T) {
 	// file to overwrite.
 	cmd := exec.CommandContext(ctx, os.Args[0],
 		"-test.run=^("+strings.Join(names, "|")+")$", "-test.v", "-test.count=1")
-	godebug := "fips140=on"
-	if inherited := os.Getenv("GODEBUG"); inherited != "" {
-		godebug = inherited + "," + godebug // the last value of a setting wins
-	}
-	cmd.Env = append(os.Environ(), "GODEBUG="+godebug)
+	cmd.Env = append(os.Environ(),
+		"GODEBUG="+fipsChildGODEBUG(os.Getenv("GODEBUG"), fips140.Enabled()))
 
 	out, err := cmd.CombinedOutput()
 	if err := checkFIPSModeChild(string(out), err, fipsModeTests); err != nil {
 		t.Fatalf("seal tests in FIPS mode: %v\nchild output:\n%s", err, out)
+	}
+}
+
+// fipsChildGODEBUG returns the GODEBUG value of the child process, given the
+// inherited value and whether the FIPS 140-3 module is active in this process.
+// An active module keeps the inherited value: the child is the same binary, so
+// it starts in the same mode, and fips140=only is not weakened to fips140=on.
+func fipsChildGODEBUG(inherited string, active bool) string {
+	switch {
+	case active:
+		return inherited
+	case inherited == "":
+		return "fips140=on"
+	default:
+		return inherited + ",fips140=on" // the last value of a setting wins
+	}
+}
+
+// TestFIPSChildGODEBUG checks that the child gets the module switched on, and
+// that a mode the parent already runs in is kept.
+func TestFIPSChildGODEBUG(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		inherited string
+		active    bool
+		want      string
+	}{
+		{"empty, inactive", "", false, "fips140=on"},
+		{"other setting, inactive", "madvdontneed=1", false, "madvdontneed=1,fips140=on"},
+		{"off, inactive", "fips140=off", false, "fips140=off,fips140=on"},
+		{"empty, active by build default", "", true, ""},
+		{"other setting, active by build default", "madvdontneed=1", true, "madvdontneed=1"},
+		{"on, active", "fips140=on", true, "fips140=on"},
+		{"only, active", "fips140=only", true, "fips140=only"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := fipsChildGODEBUG(tc.inherited, tc.active); got != tc.want {
+				t.Fatalf("fipsChildGODEBUG(%q, %t) = %q, want %q", tc.inherited, tc.active, got, tc.want)
+			}
+		})
 	}
 }
 
