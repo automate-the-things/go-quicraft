@@ -6843,6 +6843,12 @@ type speculativeAddress struct {
 	// set for an entry from another host, and no longer for the entry of a
 	// proposal that failed.
 	proposed bool
+	// replaced is set while the entry of a proposal of this host no longer gives
+	// the replica its address, because another entry does. No rollback returns
+	// to a replaced record: holdLoggedAddressLocked clears replaced when the
+	// entry gives the address again. The owner of the registry entry and the
+	// records in loggedAddrs are never replaced.
+	replaced bool
 	// prior is the address the registry held before any speculative one, valid
 	// when hadPrior is set. It is never itself speculative: a proposal that
 	// takes the entry over from an uncommitted one inherits that one's prior.
@@ -6855,8 +6861,19 @@ type speculativeAddress struct {
 	// is left or if that record's address was the committed one. Only the
 	// records of unfinished proposals and of the logged entry are linked: a
 	// rollback unlinks its own unless its entry is still in the log, so the
-	// list is no longer than the number of those proposals and one.
+	// list is no longer than the number of those proposals and one. A replaced
+	// record can be in the list; heir passes over it.
 	displaced *speculativeAddress
+}
+
+// heir returns the record that owns the registry entry when rec gives it up:
+// the last one rec displaced that is not replaced, nil if there is none.
+func (rec *speculativeAddress) heir() *speculativeAddress {
+	next := rec.displaced
+	for next != nil && next.replaced {
+		next = next.displaced
+	}
+	return next
 }
 
 // preRegisterAddress registers cc's address before cc commits and records the
@@ -6949,16 +6966,21 @@ func (h *Host) followPendingAddresses(ns *nodeState, addrs map[uint64]raft.Pendi
 }
 
 // holdLoggedAddressLocked makes the log entry that now gives replicaID addr the
-// holder of a record, in place of the entry that held one before. The caller
-// holds lifecycleMu and peerAdmitMu.
+// holder of a record, in place of the entry that held one before. If that entry
+// was the one of a proposal of this host, the record of the proposal no longer
+// gives an address back: it is marked replaced, or dropped if it owns the
+// registry entry. The caller holds lifecycleMu and peerAdmitMu.
 func (h *Host) holdLoggedAddressLocked(ns *nodeState, replicaID uint64, addr string) {
 	last := ns.loggedAddrs[replicaID]
 	owner := ns.addressOwnerLocked(replicaID)
 	// The entry of a proposal of this host uses the proposal's record. The
-	// oldest one matches, because proposals reach the log in their order.
+	// oldest one matches, because proposals reach the log in their order. A
+	// replaced one had its entry in the log before, so it matches only if no
+	// other does.
 	var rec *speculativeAddress
 	for r := owner; r != nil; r = r.displaced {
-		if r.addr == addr && (r == owner || (r.proposed && r != last)) {
+		if r.addr == addr && (r == owner || (r.proposed && r != last)) &&
+			(rec == nil || rec.replaced || !r.replaced) {
 			rec = r
 		}
 	}
@@ -6970,13 +6992,22 @@ func (h *Host) holdLoggedAddressLocked(ns *nodeState, replicaID uint64, addr str
 		ns.loggedAddrs = make(map[uint64]*speculativeAddress)
 	}
 	ns.loggedAddrs[replicaID] = rec
-	if last == nil || last == rec || last.proposed {
+	rec.replaced = false
+	if last == nil || last == rec {
 		return
 	}
 	if ns.addressOwnerLocked(replicaID) == last {
-		// rec is a proposal that last displaced, and its entry came later.
-		h.registry.CompareAndRegister(ns.shardID, replicaID, last.addr, last.displaced.addr)
-		ns.setAddressOwnerLocked(replicaID, last.displaced)
+		// rec is a proposal that last displaced, and its entry now gives the
+		// address. It is not replaced, so last has an heir.
+		next := last.heir()
+		h.registry.CompareAndRegister(ns.shardID, replicaID, last.addr, next.addr)
+		ns.setAddressOwnerLocked(replicaID, next)
+		return
+	}
+	if last.proposed {
+		// Linked until the proposal ends, so that its entry finds the record in
+		// its place if it returns to the log.
+		last.replaced = true
 		return
 	}
 	ns.unlinkAddressLocked(replicaID, last)
@@ -7014,7 +7045,8 @@ func (ns *nodeState) unlinkAddressLocked(replicaID uint64, rec *speculativeAddre
 
 // rollbackPreRegisteredAddress takes back the address rec registered for
 // replicaID. When rec displaced the address of a proposal that has not failed,
-// that proposal gets the entry back, because its change can still commit;
+// that proposal gets the entry back, because its change can still commit,
+// unless another entry replaced its own in the log (speculativeAddress.replaced);
 // otherwise the address from before the proposals returns. An entry that
 // already holds the committed address keeps it in either case. It changes no
 // address when ns is stopped, because the teardown removes the speculative
@@ -7061,10 +7093,11 @@ func (h *Host) takeBackAddressLocked(ns *nodeState, peer *raft.Peer, replicaID u
 	// change applies, so a committed member is seen here ahead of ns.nodes.
 	member, isMember := peer.MemberBinding(replicaID)
 	logged := ns.loggedAddrs[replicaID]
+	next := rec.heir()
 	switch {
 	case !isMember && peer.IsRemoved(replicaID):
 		h.registry.CompareAndRemove(ns.shardID, replicaID, rec.addr)
-	case logged != nil && logged != rec && (rec.displaced == nil ||
+	case logged != nil && logged != rec && (next == nil ||
 		(isMember && (member.Address != rec.committed || member.Address == rec.addr))):
 		// None of the cases below may take the entry from an add that is still
 		// in the log and can commit.
@@ -7080,9 +7113,9 @@ func (h *Host) takeBackAddressLocked(ns *nodeState, peer *raft.Peer, replicaID u
 	case isMember && member.Address == rec.addr:
 		// The entry holds the committed address, which a committed change of
 		// role leaves equal to rec.committed: it stays.
-	case rec.displaced != nil:
-		h.registry.CompareAndRegister(ns.shardID, replicaID, rec.addr, rec.displaced.addr)
-		ns.setAddressOwnerLocked(replicaID, rec.displaced)
+	case next != nil:
+		h.registry.CompareAndRegister(ns.shardID, replicaID, rec.addr, next.addr)
+		ns.setAddressOwnerLocked(replicaID, next)
 		return
 	case isMember && !rec.hadPrior:
 		h.registry.CompareAndRegister(ns.shardID, replicaID, rec.addr, member.Address)
