@@ -57,8 +57,8 @@ func TestStepWorker_PreVoteLeavesNodeWhileCommitPending(t *testing.T) {
 	// sustained write load.
 	node.commitPending.Store(true)
 
-	// Only tick() runs: this is the sole path a campaign can reach the wire
-	// from while commitPending is set.
+	// Only tick() runs, so its inline flush is the sole path a campaign can
+	// reach the wire from in this test.
 	for range 400 {
 		sw.tick()
 		if countMessages(sender, proto.RequestPreVote) > 0 {
@@ -89,8 +89,8 @@ func countMessages(s *testSender, msgType uint64) int {
 
 // gatedApplier is an Applier that can be held inside Apply, which is what
 // keeps a node's commitPending flag set: the flag is raised when an update
-// enters the commit pipeline and cleared only once the state machine has
-// applied it.
+// enters the commit pipeline and, when the update carries committed entries,
+// cleared only once the state machine has applied them.
 type gatedApplier struct {
 	mu      sync.Mutex
 	blocked bool
@@ -141,7 +141,7 @@ var _ Applier = (*gatedApplier)(nil)
 // them are the free-order ones. The leader is then killed.
 //
 // A completed pre-vote round is directly observable: becomeCandidate is the
-// only thing that raises a follower's term, and PreVote gates it on a quorum
+// only thing that starts a new term, and PreVote gates it on a quorum
 // of grants. So a surviving replica reaching a higher term proves both
 // directions travelled under commitPending — the RequestPreVote out of the
 // campaigner and the RequestPreVoteResp back from a quorum of responders.

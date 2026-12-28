@@ -32,7 +32,7 @@ import (
 //
 //   - BenchmarkEncodeRecord*: the framing alone, with no I/O to hide it in.
 //   - BenchmarkSegmentWriteHardState: one 48-byte record into the block buffer,
-//     the shape a HardState-only SaveNodeState produces.
+//     one byte short of what a HardState-only SaveNodeState writes.
 //   - BenchmarkSaveNodeState / BenchmarkSaveStateBatch: end to end through the
 //     shard, including the fdatasync the writer actually pays.
 //
@@ -93,13 +93,13 @@ func benchEncodeRecord(b *testing.B, payloadLen int) {
 	b.SetBytes(int64(recordHeaderSize + payloadLen))
 }
 
-// BenchmarkEncodeRecordHardState frames the smallest record the WAL writes: a
-// HardState payload of 48 bytes, where a four-byte header field is the largest
-// relative overhead the change can have.
+// BenchmarkEncodeRecordHardState frames a small record: the 48 bytes of a
+// HardState without its payload type byte, where a four-byte header field is a
+// large relative overhead.
 func BenchmarkEncodeRecordHardState(b *testing.B) { benchEncodeRecord(b, 48) }
 
-// BenchmarkEncodeRecordEntryBatch frames an entry-bearing batch record, the
-// other end of the size range the write path sees.
+// BenchmarkEncodeRecordEntryBatch frames a 1408-byte payload, the size of a
+// record that holds a few small entries.
 func BenchmarkEncodeRecordEntryBatch(b *testing.B) { benchEncodeRecord(b, 1408) }
 
 // discardFile accepts block flushes and drops them. The segment write path is
