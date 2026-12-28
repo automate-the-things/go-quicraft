@@ -278,8 +278,9 @@ A peer must not be able to make this process allocate by asserting a size.
 The transport calls code it does not own at these points: a `slog` handler, an
 `EventListener` callback (including the revocation `OnCertRevoked`
 notification), a `MetricsCollector`, the host's identity resolver and refusal
-callbacks, and the `PeerVerifier` hook, which runs
-during connection setup on a contained goroutine. None of it runs between a state change
+callbacks, the `PeerVerifier` hook, which runs
+during connection setup on a contained goroutine, and the `AdmissionCheck`,
+which runs on a contained goroutine before an inbound connection exists. None of it runs between a state change
 and the cleanup that settles it, because a panic or `runtime.Goexit` there would
 skip that cleanup and leave a slot taken, a dead connection pooled or a lock
 held. Structural work finishes first. Diagnostics on a path that still has work
