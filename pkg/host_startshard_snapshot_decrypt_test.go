@@ -21,7 +21,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -239,8 +238,9 @@ func snapshotEnvelope(payload []byte) []byte {
 }
 
 // assertNoDecryptScratch fails if the snapshot directory holds anything other
-// than the canonical snapshot.dat and its snapshot.meta. The decrypt scratch,
-// created in the parent directory, must be removed on every path.
+// than the canonical snapshot.dat and its snapshot.meta, or if its parent, the
+// replica's own directory where the decrypt scratch file is created, holds a
+// scratch file: it must be removed on every path.
 func assertNoDecryptScratch(t *testing.T, dir string) {
 	t.Helper()
 	entries, err := os.ReadDir(dir)
@@ -250,6 +250,16 @@ func assertNoDecryptScratch(t *testing.T, dir string) {
 	for _, e := range entries {
 		if e.Name() != "snapshot.dat" && e.Name() != "snapshot.meta" {
 			t.Errorf("stray file %q left in snapshot directory", e.Name())
+		}
+	}
+	parent := filepath.Dir(dir)
+	siblings, err := os.ReadDir(parent)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	for _, e := range siblings {
+		if engine.IsSnapshotScratchTemp(e.Name()) {
+			t.Errorf("scratch file %q left in the replica's directory %s", e.Name(), parent)
 		}
 	}
 }
@@ -678,15 +688,7 @@ func TestStartShard_LocalSnapshotRecovery_CorruptCiphertextFailsStart(t *testing
 			if memSM.recoverCalled.Load() {
 				t.Fatal("RecoverFromSnapshot was called with undecryptable data")
 			}
-			entries, err := os.ReadDir(dir)
-			if err != nil {
-				t.Fatalf("ReadDir: %v", err)
-			}
-			for _, e := range entries {
-				if strings.HasPrefix(e.Name(), ".decrypt-") {
-					t.Errorf("decrypt scratch file %q left behind after a failed decrypt", e.Name())
-				}
-			}
+			assertNoDecryptScratch(t, dir)
 		})
 	}
 }

@@ -125,11 +125,16 @@ func contractMTLSHost(t *testing.T, files testpki.Files, addr string) *NodeHost 
 	return nh
 }
 
+// contractSteadyID is the replica contractCluster.leader makes the leader.
+const contractSteadyID = 1
+
 // newContractCluster starts a three-replica shard whose leader keeps its
-// office however slow the machine is. Without CheckQuorum a leader cut off
-// from its followers does not step down, so a test may stop them and take
-// any time over its next step. With PreVote, and an election timeout of at
-// least a second, a follower that is short of CPU does not depose it.
+// office however slow the machine is. A leader cut off from its followers
+// steps down after its own election timeout, and replica contractSteadyID
+// has one of a minute, longer than any test here runs: once it leads, a test
+// may stop the followers and take its time over the next step. With PreVote,
+// and an election timeout of at least a second, a follower that is short of
+// CPU does not depose it.
 func newContractCluster(ctx context.Context, t *testing.T) *contractCluster {
 	t.Helper()
 	ca := testpki.NewCA(t)
@@ -148,11 +153,15 @@ func newContractCluster(ctx context.Context, t *testing.T) *contractCluster {
 	}
 	for id, nh := range c.hosts {
 		rec := c.sms[id]
+		electionRTT := uint64(50)
+		if id == contractSteadyID {
+			electionRTT = 3000
+		}
 		if err := nh.StartReplica(members, false, func(uint64, uint64) sm.IStateMachine { return rec }, config.Config{
 			ShardID:          contractShardID,
 			ReplicaID:        id,
 			MemberIdentities: identities,
-			ElectionRTT:      50,
+			ElectionRTT:      electionRTT,
 			HeartbeatRTT:     1,
 			PreVote:          true,
 		}); err != nil {
@@ -169,9 +178,11 @@ func newContractCluster(ctx context.Context, t *testing.T) *contractCluster {
 	return c
 }
 
-// leader waits for a leader that every replica agrees on.
+// leader waits until every replica agrees that contractSteadyID leads, and
+// returns it. Another replica that is elected first is asked to hand over.
 func (c *contractCluster) leader(ctx context.Context, t *testing.T) uint64 {
 	t.Helper()
+	var transferErr error
 	for {
 		var agreed uint64
 		ok := true
@@ -183,13 +194,16 @@ func (c *contractCluster) leader(ctx context.Context, t *testing.T) uint64 {
 			}
 			agreed = id
 		}
-		if ok && agreed != 0 {
+		if ok && agreed == contractSteadyID {
 			return agreed
+		}
+		if ok && agreed != 0 {
+			transferErr = c.hosts[agreed].RequestLeaderTransfer(contractShardID, contractSteadyID)
 		}
 		select {
 		case <-ctx.Done():
-			t.Fatal("no leader agreed by every replica before the deadline")
-		case <-time.After(10 * time.Millisecond):
+			t.Fatalf("replica %d is not the agreed leader before the deadline: last transfer error: %v", contractSteadyID, transferErr)
+		case <-time.After(50 * time.Millisecond):
 		}
 	}
 }

@@ -827,16 +827,16 @@ func TestImportSnapshot_PostPublishFailuresRollBackThePublish(t *testing.T) {
 //
 // A half-complete canonical directory is not a cosmetic problem. latestSnapshotDir
 // recovers the highest-numbered directory, and the DEK purge-floor scan reads
-// snapshot.meta from each directory it enumerates and treats a missing file
-// beside an artifact as an unknown epoch — so an artifact published without its
-// metadata blocks every DEK purge.
+// snapshot.meta from each directory it enumerates. It treats an artifact with no
+// snapshot.meta as sealed at an unknown epoch, so an artifact published without
+// its metadata blocks every DEK purge for as long as it stays.
 //
 // The sweep refuses to pass vacuously: it must reach the point where the
 // directory IS published, otherwise every case is trivially satisfied by an
 // absent directory.
 func TestImportSnapshot_CrashAtEveryStepLeavesAConsistentTree(t *testing.T) {
 	const shardID, replicaID uint64 = 5, 3
-	const index uint64 = 42
+	const index, term uint64 = 42, 5
 	payload := []byte("crash-matrix-artifact")
 
 	published := 0
@@ -869,7 +869,7 @@ func TestImportSnapshot_CrashAtEveryStepLeavesAConsistentTree(t *testing.T) {
 			return errCrashed
 		})
 
-		artifact := buildSnapshotArtifact(t, index, 5, 0, proto.Membership{},
+		artifact := buildSnapshotArtifact(t, index, term, 0, proto.Membership{},
 			snapshotEnvelope(payload))
 		importErr := h.ImportSnapshot(context.Background(), shardID, bytes.NewReader(artifact))
 
@@ -882,12 +882,26 @@ func TestImportSnapshot_CrashAtEveryStepLeavesAConsistentTree(t *testing.T) {
 				data, ok := cfs.durableBytes(path)
 				if !ok {
 					t.Fatalf("crash at step %d (import err %v): %s is published but %s did "+
-						"not survive; recovery picks the highest-numbered directory and the "+
-						"purge-floor scan reads a MISSING snapshot.meta as 'imposes no floor'",
+						"not survive; recovery picks the highest-numbered directory, and an "+
+						"artifact with no snapshot.meta makes the purge-floor scan refuse every "+
+						"DEK purge",
 						step, importErr, snapDir, path)
 				}
-				if len(data) == 0 {
-					t.Fatalf("crash at step %d: %s survived empty", step, path)
+				if name == "snapshot.dat" {
+					// Without encryption the import stores the payload as it is.
+					if want := snapshotEnvelope(payload); !bytes.Equal(data, want) {
+						t.Fatalf("crash at step %d: %s survived with content %q, want the "+
+							"imported payload %q", step, path, data, want)
+					}
+					continue
+				}
+				meta, metaErr := engine.ParseSnapshotMeta(data)
+				if metaErr != nil {
+					t.Fatalf("crash at step %d: %s survived but does not parse: %v", step, path, metaErr)
+				}
+				if meta.Index != index || meta.Term != term {
+					t.Fatalf("crash at step %d: %s records (index %d, term %d), want (%d, %d)",
+						step, path, meta.Index, meta.Term, index, term)
 				}
 			}
 		}

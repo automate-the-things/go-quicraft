@@ -103,6 +103,7 @@ type simReplica struct {
 	restarts    int64
 	view        simReplicaView
 	viewStale   bool
+	logConfig   simConfig // the fold of the whole log, refreshed with view
 	// durableCommit is the highest commit index the store has ever persisted,
 	// across crashes and restarts. Every entry through it is committed, and
 	// the store must keep holding it whatever recovery makes of it.
@@ -794,6 +795,9 @@ func (s *clusterSim) observe() error {
 			r.view = v
 			r.viewStale = false
 		}
+		if err := r.logConfig.check(r); err != nil {
+			return err
+		}
 		views = append(views, r.view)
 	}
 	return s.history.observe(views)
@@ -825,7 +829,77 @@ func viewOf(r *simReplica) (simReplicaView, error) {
 	for i := range entries {
 		v.Log[i] = simEntryOf(entries[i])
 	}
+	r.logConfig, err = simConfigOf(r.store.membership.Addresses, entries)
+	if err != nil {
+		return v, fmt.Errorf("replica %d: %w", r.id, err)
+	}
 	return v, nil
+}
+
+// simConfig is the configuration a whole log defines: the voters, the removed
+// IDs and the index of the last change in force.
+type simConfig struct {
+	voters  map[uint64]string
+	removed map[uint64]bool
+	last    uint64
+}
+
+// simConfigOf folds a log that starts at index 1 over base. It is written
+// apart from the code under test and knows the changes the simulation makes.
+func simConfigOf(base map[uint64]string, entries []proto.Entry) (simConfig, error) {
+	c := simConfig{voters: maps(base), removed: map[uint64]bool{}}
+	for i := range entries {
+		e := &entries[i]
+		switch e.Type {
+		case proto.EntryInitialMembership:
+			var m proto.Membership
+			if _, err := m.UnmarshalFrom(e.Cmd); err != nil {
+				return c, fmt.Errorf("founding entry %d: %w", e.Index, err)
+			}
+			c = simConfig{voters: maps(m.Addresses), removed: map[uint64]bool{}, last: m.ConfigChangeID}
+		case proto.EntryConfigChange:
+			var cc proto.ConfigChange
+			if _, err := cc.UnmarshalFrom(e.Cmd); err != nil {
+				return c, fmt.Errorf("config entry %d: %w", e.Index, err)
+			}
+			_, voter := c.voters[cc.ReplicaID]
+			switch {
+			case cc.Type == proto.AddNode && !c.removed[cc.ReplicaID]:
+				c.voters[cc.ReplicaID] = cc.Address
+				c.last = e.Index
+			case cc.Type == proto.RemoveNode && voter && len(c.voters) > 1:
+				delete(c.voters, cc.ReplicaID)
+				c.removed[cc.ReplicaID] = true
+				c.last = e.Index
+			case cc.Type != proto.AddNode && cc.Type != proto.RemoveNode:
+				return c, fmt.Errorf("config entry %d: unexpected change type %d", e.Index, cc.Type)
+			}
+		}
+	}
+	return c, nil
+}
+
+// check compares the latest configuration a replica keeps with the fold of
+// its whole log.
+func (c simConfig) check(r *simReplica) error {
+	m, err := r.peer.latest.current()
+	if err != nil {
+		return fmt.Errorf("replica %d: latest configuration: %w", r.id, err)
+	}
+	same := len(m.addresses) == len(c.voters) && len(m.removed) == len(c.removed) &&
+		m.configChangeID == c.last
+	for id, addr := range c.voters {
+		same = same && m.addresses[id] == addr
+	}
+	for id := range c.removed {
+		same = same && m.removed[id]
+	}
+	if !same {
+		return fmt.Errorf("replica %d: latest configuration %v (removed %v, change %d), "+
+			"but its log folds to %v (removed %v, change %d)",
+			r.id, m.addresses, m.removed, m.configChangeID, c.voters, c.removed, c.last)
+	}
+	return nil
 }
 
 // durableViewOf is a replica's durable store as a view: the log it holds and

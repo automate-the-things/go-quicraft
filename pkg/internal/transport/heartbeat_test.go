@@ -15,8 +15,10 @@
 package transport
 
 import (
+	"bytes"
 	"encoding/binary"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -402,8 +404,10 @@ func BenchmarkHeartbeatFastPath_Serialize(b *testing.B) {
 
 	binary.LittleEndian.PutUint64(hbPrefix[0:], proto.WireVersion)
 	binary.LittleEndian.PutUint64(hbPrefix[8:], 42) // DeploymentID
-	binary.LittleEndian.PutUint32(hbPrefix[16:], uint32(len(addr)))
-	copy(hbPrefix[20:], addr)
+	binary.LittleEndian.PutUint64(hbPrefix[16:], 7) // SourceEpoch
+	binary.LittleEndian.PutUint64(hbPrefix[24:], proto.WireVersion)
+	binary.LittleEndian.PutUint32(hbPrefix[32:], uint32(len(addr)))
+	copy(hbPrefix[heartbeatBatchFixedPrefix:], addr)
 
 	msg := proto.Message{
 		Type:    proto.Heartbeat,
@@ -418,10 +422,7 @@ func BenchmarkHeartbeatFastPath_Serialize(b *testing.B) {
 	frameSize := FrameHeaderSize + payloadSize
 	buf := make([]byte, frameSize)
 
-	b.ResetTimer()
-	b.ReportAllocs()
-
-	for b.Loop() {
+	serialize := func() {
 		// Frame header
 		buf[0] = MagicByte0
 		buf[1] = MagicByte1
@@ -440,6 +441,36 @@ func BenchmarkHeartbeatFastPath_Serialize(b *testing.B) {
 
 		// Message
 		msg.MarshalTo(buf[offset:])
+	}
+
+	// The bytes measured are those of the general encoder for the same batch.
+	batch := proto.MessageBatch{
+		BinVer:        proto.WireVersion,
+		DeploymentID:  42,
+		SourceEpoch:   7,
+		MaxBinVer:     proto.WireVersion,
+		SourceAddress: addr,
+		Requests:      []proto.Message{msg},
+	}
+	payload := make([]byte, batch.Size())
+	n, err := batch.MarshalTo(payload)
+	if err != nil {
+		b.Fatalf("MarshalTo failed: %v", err)
+	}
+	want := make([]byte, FrameHeaderSize+n)
+	if _, err := MarshalFrame(want, payload[:n], FlagNone); err != nil {
+		b.Fatalf("MarshalFrame failed: %v", err)
+	}
+	serialize()
+	if !bytes.Equal(buf, want) {
+		b.Fatalf("fast path frame differs from the encoder's:\n got %x\nwant %x", buf, want)
+	}
+
+	b.ResetTimer()
+	b.ReportAllocs()
+
+	for b.Loop() {
+		serialize()
 	}
 }
 
@@ -487,7 +518,21 @@ func BenchmarkHeartbeatSlowPath_Serialize(b *testing.B) {
 }
 
 func TestSendHeartbeatBatch_WriteDeadlineErrorEvicts(t *testing.T) {
-	t1, t2, _, handler2, cleanup := transportPair(t, 42)
+	rec := &dropRecorder{}
+	handler2 := newTestHandler()
+	t1, t2, cleanup := transportPairWith(t, 42, newTestHandler(), handler2,
+		func(c *Config) { c.Metrics = rec })
+	defer cleanup()
+
+	// Once expire is set, the deadline the send path has put on the stream has
+	// passed when it writes. Installed before the first send, whose worker
+	// reads the hook.
+	var expire atomic.Bool
+	t1.frameWriteHook = func() {
+		if expire.Load() {
+			extendWriteDeadlines(t, t1, -time.Second)
+		}
+	}
 
 	// Establish the heartbeat stream.
 	t1.Send([]proto.Message{
@@ -500,12 +545,13 @@ func TestSendHeartbeatBatch_WriteDeadlineErrorEvicts(t *testing.T) {
 		t.Fatalf("expected 1 connection, got %d", initialConns)
 	}
 
-	// Stop t2 to break the connection, then wait for t1 to see it. Stop
-	// announces itself on the connection it accepted, so this is a poll on the
-	// real condition rather than a fixed guess.
-	t2Addr := t2.Addr().String()
-	t2.Stop()
-	waitConnDown(t, t1, t2Addr, 10*time.Second)
+	// The connection is healthy: only the write deadline can fail the send.
+	target := t2.Addr().String()
+	conn := t1.pooledConnForTest(target)
+	if conn == nil || conn.Context().Err() != nil {
+		t.Fatal("no live connection pooled after a delivered heartbeat")
+	}
+	expire.Store(true)
 
 	// Send another heartbeat. Its worker finds the connection dead and evicts it.
 	t1.Send([]proto.Message{
@@ -513,13 +559,19 @@ func TestSendHeartbeatBatch_WriteDeadlineErrorEvicts(t *testing.T) {
 	})
 
 	// Wait for the eviction itself, which is what this test is named for. Send
-	// is asynchronous — the per-target worker is what discovers the dead stream
+	// is asynchronous — the per-target worker is what meets the deadline
 	// — so the assertion is that the connection is eventually dropped from the
 	// pool, not merely that Send did not block. The old fixed sleep here
 	// asserted nothing at all: the test fell straight into cleanup.
 	pollUntil(t, 10*time.Second, 2*time.Millisecond,
-		"the failed write never evicted the dead connection from the pool",
+		"the failed write never evicted the connection from the pool",
 		func() bool { return t1.ConnectionCount() == 0 })
-
-	cleanup()
+	pollUntil(t, 10*time.Second, 2*time.Millisecond, "the heartbeat was not dropped as a failed write",
+		func() bool { _, ok := rec.firstDropWithReason(dropReasonWriteFailed); return ok })
+	if n := t1.pooledStreamsForTest(target); n != 0 {
+		t.Fatalf("%d streams still pooled on the evicted connection, want 0", n)
+	}
+	if conn.Context().Err() == nil {
+		t.Fatal("the evicted connection was left open")
+	}
 }

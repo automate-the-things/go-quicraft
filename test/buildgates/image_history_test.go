@@ -36,7 +36,8 @@ var (
 
 // imageHistoryProblems returns, for each step of job that runs
 // scripts/ci-image-history.sh, the variables its `if:` or `run:` reads that
-// no earlier step of the job writes to GITHUB_ENV and no env: block sets.
+// no earlier step of the job writes to GITHUB_ENV and no env: block of the
+// workflow, the job or an earlier step sets.
 // A guard on such a variable is always false, so the check never runs.
 func imageHistoryProblems(job, workflowEnv string) []string {
 	declared := map[string]bool{}
@@ -227,8 +228,8 @@ type suiteStep struct {
 
 // integrationSuiteProblems reports how an integration job's steps could run
 // the suite on an image the image-history check has not passed: no step
-// before the check builds a missing image, the check is skipped on some
-// condition other than a hosted runner (or has no id to key on), or the
+// before the check builds a missing image, the check's if: names IT_LEASE
+// (or the check has no id to key on), the suite runs before the check, or the
 // suite step does not require the check's success off hosted runners.
 func integrationSuiteProblems(steps []suiteStep) []string {
 	var probs []string

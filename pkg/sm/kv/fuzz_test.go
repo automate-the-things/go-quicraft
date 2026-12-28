@@ -82,8 +82,8 @@ func FuzzDecodeCommand(f *testing.F) {
 			return
 		}
 		if err != nil {
-			// The encoder refuses a shape the decoder accepts (an
-			// oversized value): there is no canonical encoding to check.
+			// Not reached: the encoders refuse only a key over
+			// MaxKeyLength, and a decoded key is never longer.
 			return
 		}
 		got, err := DecodeCommand(enc)

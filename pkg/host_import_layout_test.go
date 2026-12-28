@@ -151,11 +151,10 @@ func TestImportSnapshot_ReachesDEKPurgeFloorAndGC(t *testing.T) {
 	}
 }
 
-// TestImportSnapshot_WritesEpochMetadata pins the other half of the same
-// failure: the purge-floor scan reads the epoch from snapshot.meta. A record
-// naming the wrong epoch puts the floor in the wrong place even when the path
-// is correct, and a MISSING record beside an artifact leaves its epoch unknown,
-// which blocks every purge.
+// TestImportSnapshot_WritesEpochMetadata pins the metadata the purge-floor scan
+// reads the epoch from. An artifact with no snapshot.meta beside it is treated
+// as sealed at an unknown epoch, so an import that writes no metadata does not
+// lose its DEK: it blocks every DEK purge for as long as the artifact stays.
 func TestImportSnapshot_WritesEpochMetadata(t *testing.T) {
 	const shardID, replicaID uint64 = 8, 1
 
@@ -204,8 +203,9 @@ func readSnapshotMetaFields(t *testing.T, dir string) (epoch, index, term uint64
 	t.Helper()
 	data, err := os.ReadFile(filepath.Join(dir, "snapshot.meta"))
 	if err != nil {
-		t.Fatalf("snapshot.meta unreadable in %s: %v (the purge-floor scan reads "+
-			"a missing file as \"imposes no floor\")", dir, err)
+		t.Fatalf("snapshot.meta unreadable in %s: %v (the purge-floor scan treats an "+
+			"artifact with no snapshot.meta as sealed at an unknown epoch and "+
+			"refuses every DEK purge)", dir, err)
 	}
 	meta, parseErr := engine.ParseSnapshotMeta(data)
 	if parseErr != nil {

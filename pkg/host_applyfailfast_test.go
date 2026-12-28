@@ -75,6 +75,8 @@ type poisonApplySM struct {
 	panicOnPoison bool
 
 	poisonApplies atomic.Int64
+	// applies counts every entry offered to Update, the poison included.
+	applies atomic.Int64
 	// holdPoison, when non-nil, parks Update on the poison entry until it is
 	// closed. poisonHeld, when non-nil, is closed the moment Update parks, so
 	// the test knows the entry is committed and the apply is in flight.
@@ -84,6 +86,7 @@ type poisonApplySM struct {
 
 func (p *poisonApplySM) Update(_ context.Context, entries []sm.Entry, results []sm.Result) error {
 	for i := range entries {
+		p.applies.Add(1)
 		if bytes.Equal(entries[i].Cmd, poisonCmd) {
 			p.poisonApplies.Add(1)
 			// A test that needs a read PENDING ACROSS the halt parks the
@@ -250,13 +253,16 @@ func TestApplyFailureFailsTheShardWithoutRetrying(t *testing.T) {
 // Without a gate the proposal is still accepted, registered in the pending map
 // and delivered to an inbox nothing drains, so it is answered only when the
 // sweeper reclaims it at its deadline: every call after the failure blocks for
-// its full timeout and presents as a slow shard rather than a dead one.
+// its full timeout and presents as a slow shard rather than a dead one. The
+// latch is read on admission and again after registration, and the failed node's
+// proposal queue is closed, so the test pins the refusal and not one check.
 //
 // Two things make this non-vacuous. The deadline is generous relative to the
 // assertion — the call must return in a small fraction of it, so a regression
 // that reinstates the wait fails on elapsed time rather than passing slowly.
-// And the state machine's counter must not move, which distinguishes "refused
-// before proposing" from "proposed, applied, and refused again".
+// And the state machine's count of every entry offered must not move, which
+// distinguishes "refused before proposing" from "proposed, applied, and refused
+// again".
 func TestProposalsAfterTheLatchAreRefusedImmediately(t *testing.T) {
 	cfg := testHostConfig(t)
 	failed := make(chan config.ShardFailedInfo, 4)
@@ -295,7 +301,7 @@ func TestProposalsAfterTheLatchAreRefusedImmediately(t *testing.T) {
 		t.Fatal("OnShardFailed never fired: the shard did not latch")
 	}
 
-	applied := machine.poisonApplies.Load()
+	applied := machine.applies.Load()
 
 	// A perfectly ordinary command, one the state machine would accept. On a
 	// latched shard it must be refused by identity, not by timeout.
@@ -307,6 +313,12 @@ func TestProposalsAfterTheLatchAreRefusedImmediately(t *testing.T) {
 	_, err = h.SyncPropose(ctx, 1, []byte("ordinary-command"))
 	elapsed := time.Since(start)
 
+	// First, so that a proposal that did reach apply is reported as that and
+	// not only as the wrong error.
+	if got := machine.applies.Load(); got != applied {
+		t.Fatalf("the state machine was offered %d entries in all, was %d at the latch: "+
+			"a refused proposal must never reach apply", got, applied)
+	}
 	if !errors.Is(err, ErrShardFailed) {
 		t.Fatalf("SyncPropose on a latched shard = %v (%T), want ErrShardFailed", err, err)
 	}
@@ -321,10 +333,6 @@ func TestProposalsAfterTheLatchAreRefusedImmediately(t *testing.T) {
 		t.Fatalf("SyncPropose on a latched shard took %v of a %v budget; a refusal "+
 			"should be immediate, so this call is still being queued and swept",
 			elapsed, budget)
-	}
-	if got := machine.poisonApplies.Load(); got != applied {
-		t.Fatalf("the state machine saw %d poison applies after the latch, was %d: "+
-			"a refused proposal must never reach apply", got, applied)
 	}
 
 	// Temporary must stay false: retrying a latched shard spins forever.
@@ -1354,10 +1362,12 @@ func TestAppliedProposalsAreAnsweredWhateverTheCollectorDoes(t *testing.T) {
 				if outstanding := rsA.outstanding.Load(); outstanding != 0 {
 					t.Fatalf("rsA.outstanding = %d, want exactly 0", outstanding)
 				}
-				// B was claimed together with A, and OnApplied's recovery
-				// answers it with an error.
+				// B was claimed with A before the collector ran, on the
+				// ordinary path as on the membership path, so OnApplied's
+				// recovery is what answers it.
 				if _, pending := ns.pendingProposals.Load(keyB); pending {
-					return
+					t.Fatal("proposal B is still pending; OnApplied must claim and " +
+						"answer every proposal of the batch")
 				}
 				select {
 				case res := <-rsB.ResultC():
@@ -1367,6 +1377,9 @@ func TestAppliedProposalsAreAnsweredWhateverTheCollectorDoes(t *testing.T) {
 					}
 				default:
 					t.Fatal("proposal B was claimed but never completed")
+				}
+				if outstanding := rsB.outstanding.Load(); outstanding != 0 {
+					t.Fatalf("rsB.outstanding = %d, want exactly 0", outstanding)
 				}
 			})
 		}

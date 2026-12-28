@@ -457,7 +457,7 @@ The full field tables, with defaults, are in
   and, with `MaxRetainedEpochs` at 0, never purging an old epoch's DEK. With a
   barrier configured, the WAL is still encrypted.
 - `CheckQuorum`, `PreVote` and `OrderedConfigChange` are `*bool`; nil means
-  enabled.
+  enabled. `CheckQuorum` cannot be disabled: validation refuses `false`.
 - `Config.Witness` and the four session limits are bootstrap seeds. The live
   values are replicated state in `proto.Membership`.
 - `MaxResponsesPerSession` bounds cached responses per session, not sessions.
