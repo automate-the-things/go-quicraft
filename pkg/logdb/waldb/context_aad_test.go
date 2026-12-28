@@ -36,7 +36,7 @@ const (
 )
 
 // openAADTestDB opens an encrypted WAL with the small test geometry. noSync is
-// left ON (fsync enabled is the default) so the recovery paths under test see
+// left OFF (fsync enabled is the default) so the recovery paths under test see
 // real durable bytes.
 func openAADTestDB(t *testing.T, dir string, barrier WALBarrier) *DB {
 	t.Helper()
@@ -117,7 +117,7 @@ func requireReopenRejects(t *testing.T, dir string, barrier WALBarrier, what str
 
 // --- context layout ---
 
-// TestWALRecordContextLayout pins the exact on-the-wire context bytes. The
+// TestWALRecordContextLayout pins the exact context bytes. The
 // layout is a security contract shared by the encrypt and decrypt sides and by
 // any future reader, so it is asserted literally rather than by round-trip.
 func TestWALRecordContextLayout(t *testing.T) {
@@ -557,8 +557,8 @@ func BenchmarkDBSaveStateEncrypted(b *testing.B) {
 
 // newSealableTestBarrier returns an initialized software barrier together with
 // the strategy it was initialized under, so the caller can seal and unseal it.
-// newTestBarrier closes its strategy at cleanup, which makes it unusable for a
-// later Unseal.
+// newTestBarrier does not return its strategy, so its caller cannot unseal the
+// barrier again.
 func newSealableTestBarrier(t *testing.T) (*seal.Barrier, seal.SealingStrategy) {
 	t.Helper()
 	_ = seal.AllowWeakKDFParams()

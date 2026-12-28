@@ -157,6 +157,7 @@ func TestReleaseAlphaRefuses(t *testing.T) {
 // with REL_UPGRADE_GATE=1 set, it still publishes to the fixture remote and
 // does not ask for the upgrade gate's record of a tested commit.
 func TestReleaseIgnoresAnInheritedUpgradeGate(t *testing.T) {
+	t.Parallel()
 	const maintainer = "release@example.invalid"
 	const version = "v0.9.5"
 	key, pub := newSigningKey(t)
@@ -317,9 +318,9 @@ func TestReleaseRefusesAnUnreadableTreeState(t *testing.T) {
 	}
 }
 
-// TestReleaseVersionIsOneWholeLine pins that every release target judges the
+// TestReleaseVersionIsOneWholeLine pins that release and release-candidate judge the
 // whole VERSION value (#1465): a value with a line break, or with text around
-// a valid version, is refused, though one of its lines is of the target's
+// a valid version, is refused, even when one of its lines is of the target's
 // form.
 func TestReleaseVersionIsOneWholeLine(t *testing.T) {
 	t.Parallel()
@@ -369,6 +370,7 @@ const releaseRecordState = `{ stat -c '%i %y' "$checkout/.git/quicraft-release-v
 // the checked commit as the first wrote it; the first must then publish and
 // remove its lock.
 func TestReleaseRefusesASecondInvocation(t *testing.T) {
+	t.Parallel()
 	const maintainer = "release@example.invalid"
 	const version = "v0.9.5-rc.2"
 	key, pub := newSigningKey(t)
@@ -492,6 +494,7 @@ func TestReleaseReportsALockItCannotCreate(t *testing.T) {
 // the change from git status; the committed selector must be the one that
 // runs.
 func TestReleaseUpgradeGateRunsTheCommittedSelector(t *testing.T) {
+	t.Parallel()
 	const maintainer = "release@example.invalid"
 	const version = "v0.9.5-rc.2"
 	key, pub := newSigningKey(t)

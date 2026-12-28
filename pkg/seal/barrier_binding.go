@@ -58,12 +58,14 @@ const (
 	ContextBindingBarrier
 
 	// ContextBindingDelegated means a delegated (hardware/KMS) encryptor owns
-	// the sealing AND implements AADSymmetricEncrypter, so the caller's context
+	// the sealing, implements AADSymmetricEncrypter AND passed the setup probe
+	// (see verifyAADBinding), so the caller's context
 	// is authenticated end to end by that encryptor.
 	ContextBindingDelegated
 
 	// ContextBindingUnsupported means a delegated encryptor owns the sealing but
-	// implements only SymmetricEncrypter, which carries no AAD. The data IS
+	// implements only SymmetricEncrypter, which carries no AAD, or implements
+	// AADSymmetricEncrypter and failed the setup probe. The data IS
 	// encrypted, but nothing binds a frame to its position: same-epoch frames
 	// can be reordered or spliced undetected by an at-rest attacker with write
 	// access. The *Context methods refuse a non-empty context with
@@ -256,7 +258,8 @@ func (b *Barrier) ContextBinding() ContextBinding {
 //
 // It is true for the software path (the barrier's own AEAD folds the context
 // into the AAD) and for a delegated encryptor that implements
-// AADSymmetricEncrypter. It is false for a delegated encryptor that does not,
+// AADSymmetricEncrypter and passed the setup probe. It is false for any other
+// delegated encryptor,
 // false in no-encryption mode where there is no AEAD at all, and false for a
 // barrier that is not unsealed — where the capability does not exist yet.
 //
@@ -288,7 +291,7 @@ func (b *Barrier) ContextBindingResolved() bool {
 
 // IsPlaintextMode reports whether the barrier performs no encryption at all
 // (StrategyNone). It distinguishes the two ways SupportsContextAAD can be
-// false: in plaintext mode no binding is MEANINGFUL, while in
+// false on an unsealed barrier: in plaintext mode no binding is MEANINGFUL, while in
 // ContextBindingUnsupported mode the data is encrypted and a binding is
 // MISSING. Operators need that difference; IsHardwareMode is true for both.
 func (b *Barrier) IsPlaintextMode() bool {
@@ -315,8 +318,8 @@ func (b *Barrier) checkContextAADPolicy(binding ContextBinding) error {
 }
 
 // delegatedEncrypt seals plaintext through the installed delegated encryptor,
-// carrying the caller's context when — and ONLY when — that encryptor declares
-// it authenticates AAD by implementing AADSymmetricEncrypter. Caller must hold
+// carrying the caller's context when — and ONLY when — the resolved binding is
+// ContextBindingDelegated (see aadEncryptorLocked). Caller must hold
 // at least b.mu.RLock() and must have checked b.hwEncryptor != nil.
 //
 // The aad bytes are built with aadForEpoch, the SAME helper the software path
@@ -365,7 +368,7 @@ func (b *Barrier) aadEncryptorLocked() (AADSymmetricEncrypter, bool) {
 // context. epoch is the epoch whose AAD the frame was sealed with: the current
 // epoch for the header-implicit methods, or the caller's explicitly named epoch
 // for DecryptForEpochContext. Delegated mode cannot rotate (Rotate returns
-// ErrHardwareMode), so the current epoch is stable for the barrier's lifetime
+// ErrHardwareMode), so the current epoch is stable while the barrier stays unsealed
 // and the implicit form matches what the encrypt side used.
 //
 // Mirrors delegatedEncrypt exactly: an empty context takes the plain Decrypt

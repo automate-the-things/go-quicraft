@@ -783,7 +783,7 @@ func TestApplyWorker_ApplyError_PendingProposalsFailedImmediately(t *testing.T) 
 	node := NewNode(nil, rsmSM, nil, cfg, nil, "", nil)
 	// Seed the applied frontier so the batch below continues at
 	// lastApplied+1; otherwise the apply gap check rejects it before
-	// SM.Apply is ever called and this test would pass vacuously.
+	// SM.Apply is ever called.
 	node.SeedLastApplied(9, 1)
 
 	node.commitPending.Store(true)
@@ -898,7 +898,7 @@ func TestApplyWorker_ApplyError_NilCallbackDoesNotPanic(t *testing.T) {
 	node := NewNode(nil, rsmSM, nil, cfg, nil, "", nil)
 	// Seed the applied frontier so the batch below continues at
 	// lastApplied+1; otherwise the apply gap check rejects it before
-	// SM.Apply is ever called and this test would pass vacuously.
+	// SM.Apply is ever called.
 	node.SeedLastApplied(2, 1)
 
 	node.commitPending.Store(true)

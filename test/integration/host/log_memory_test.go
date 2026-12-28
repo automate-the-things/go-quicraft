@@ -38,8 +38,9 @@ import (
 )
 
 // These tests prove on running hosts that a host with a log memory limit
-// passes it only by proposals already admitted, and accepts writes again
-// once the cause ends (#1464). Each sets its limits explicitly; the default
+// passes it only by proposals already admitted or, on a follower, by entries
+// replicated to it, and accepts writes again once the cause ends (#1464).
+// Each sets its limits explicitly; the default
 // limits are not what they test.
 //
 // The bound is checked against the HOST limit (HostConfig.MaxTotalInMemLogSize)
@@ -495,7 +496,7 @@ func lmWaitTick(t *testing.T, guard <-chan time.Time, what string) {
 }
 
 // TestLogMemory_LargeProposalsFollowerDown writes sixteen times the host
-// limit through a leader whose one follower is down, and checks that the
+// limit through a leader with one of its two followers down, and checks that the
 // leader's stored log passes the limit only by proposals already admitted,
 // that writes keep resuming, that the heap stays bounded, and that the
 // follower catches up by snapshot when it comes back. The leader is sampled
@@ -807,8 +808,8 @@ func TestLogMemory_HeldSnapshotRefusesThenResumes(t *testing.T) {
 }
 
 // TestLogMemory_SnapshotsFailingThenRecovering fills a single replica while
-// every snapshot save fails, checks that it refuses proposals and stays under
-// its limit through three failed saves, that it still refuses while the first
+// every snapshot save fails, checks that it refuses proposals and stays within
+// one entry of its limit through three failed saves, that it still refuses while the first
 // good save is held, and that a proposal is accepted once a save has returned
 // without error, within two saves of the failure ending.
 func TestLogMemory_SnapshotsFailingThenRecovering(t *testing.T) {
@@ -818,7 +819,7 @@ func TestLogMemory_SnapshotsFailingThenRecovering(t *testing.T) {
 	)
 	c, _ := newLogMemoryCluster(t, []lmSpec{{hostLimit: limit, noSync: true}})
 	// The gate holds the first save that does not fail, so no save can
-	// complete between a count read and the proposal it is checked against.
+	// complete before the refusal during that save has been checked.
 	gate := make(chan struct{})
 	var gateOnce sync.Once
 	openGate := func() { gateOnce.Do(func() { close(gate) }) }

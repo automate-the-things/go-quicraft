@@ -22,7 +22,7 @@ import (
 // TestSegment_Write_RecordTooLarge is a regression test: a single record
 // whose framed size exceeds the segment size limit must fail with the permanent
 // ErrRecordTooLarge (so the caller splits it), NOT ErrSegmentFull — which would
-// make writeRecord rotate to a fresh segment and retry forever, exhausting the
+// make writeRecord rotate to a fresh segment on every attempt, exhausting the
 // SaveState retry budget and failing the node.
 func TestSegment_Write_RecordTooLarge(t *testing.T) {
 	dir := t.TempDir()

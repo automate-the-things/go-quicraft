@@ -49,8 +49,9 @@ type Config struct {
 	// ShardID is the globally unique identifier for the Raft shard.
 	ShardID uint64
 
-	// CheckQuorum enables the leader to step down when it cannot reach
-	// a quorum within an election timeout.
+	// CheckQuorum has no effect. It is kept for source compatibility: a
+	// leader that cannot reach a quorum within an election timeout always
+	// steps down, whatever this field says.
 	CheckQuorum bool
 
 	// PreVote enables the pre-vote protocol extension to prevent
@@ -208,7 +209,8 @@ func warnAutoCompactionsNotDisablable() {
 // ToQuicraft converts the dragonboat-compatible Config to a quicraft
 // config.Config. Boolean fields that dragonboat treats as plain bool
 // are converted to *bool pointers so that user-specified values are
-// respected rather than treated as zero-value defaults.
+// respected rather than treated as zero-value defaults. CheckQuorum is the
+// exception: the shard always runs with it on.
 func (c Config) ToQuicraft() qcConfig.Config {
 	observer := c.IsNonVoting || c.IsObserver
 
@@ -290,7 +292,7 @@ func (c Config) ToQuicraft() qcConfig.Config {
 		Witness: qcConfig.WitnessConfig{
 			RequireFullReplicaMajority: qcConfig.BoolPtr(false),
 		},
-		CheckQuorum:             qcConfig.BoolPtr(c.CheckQuorum),
+		CheckQuorum:             qcConfig.BoolPtr(true),
 		PreVote:                 qcConfig.BoolPtr(c.PreVote),
 		ElectionRTT:             c.ElectionRTT,
 		HeartbeatRTT:            c.HeartbeatRTT,

@@ -59,7 +59,7 @@ type Snapshot struct {
 	// as a config.CompressionType value widened to uint64 (this package
 	// cannot import config — config imports it).
 	//
-	// It is a property of what the WRITER did, not of the reader's own
+	// It is a property of what the writer did, not of the reader's own
 	// configuration, so a recovery must take it from the artifact's record.
 	// Without the field on this type, every snapshot record built by
 	// converting a proto.Snapshot recorded NoCompression whatever the data
@@ -161,7 +161,7 @@ func (s *Snapshot) UnmarshalFrom(buf []byte) (int, error) {
 // IsEmpty returns true if the snapshot has no meaningful content
 // (zero Index and zero Term).
 //
-// The log POSITION is the whole test, and that is a deliberate semantic the rest
+// The log position is the whole test, and that is a deliberate semantic the rest
 // of the engine depends on: a snapshot is identified by the (Index, Term) it
 // covers, and one that covers nothing is not a snapshot regardless of what else
 // happens to be filled in. Message.MarshalTo uses it as the presence flag for

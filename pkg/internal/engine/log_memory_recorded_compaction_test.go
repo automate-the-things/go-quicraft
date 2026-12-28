@@ -242,6 +242,40 @@ func TestKeptSuffix_ExactFitReadsNoFurtherBatch(t *testing.T) {
 	}
 }
 
+// singleReadLogDB records the index of every read of exactly one entry.
+type singleReadLogDB struct {
+	*byteLogDB
+	singles []uint64
+}
+
+func (db *singleReadLogDB) IterateEntries(entries []logdb.Entry, size uint64, shardID, replicaID, low, high, maxSize uint64) ([]logdb.Entry, uint64, error) {
+	if high-low == 1 {
+		db.singles = append(db.singles, low)
+	}
+	return db.byteLogDB.IterateEntries(entries, size, shardID, replicaID, low, high, maxSize)
+}
+
+// TestKeptSuffix_ExactFitInShortBatchReadsNoFurtherEntry: when the newest
+// entries of a batch that was cut short use the budget up exactly, the large
+// entry below them is not read on its own.
+func TestKeptSuffix_ExactFitInShortBatchReadsNoFurtherEntry(t *testing.T) {
+	const small, large, newest = 100, 100_000, 10
+	inner := newByteLogDB()
+	lens := append(uniformLens(keptSuffixBatch, large), uniformLens(newest, small)...)
+	inner.setEntries(7, 1, lens)
+	ldb := &singleReadLogDB{byteLogDB: inner}
+	p := newSnapshotPool(1, ldb, nil, nil, nil, make(chan struct{}), nil)
+	req := snapshotRequest{shardID: 7, replicaID: 1}
+	end := uint64(len(lens)) + 1
+	n, ok := p.keptSuffixByBytes(req, 1, end, newest*testEntryBytes(small))
+	if !ok || n != newest {
+		t.Fatalf("kept (%d, %v), want (%d, true)", n, ok, newest)
+	}
+	if len(ldb.singles) != newest {
+		t.Fatalf("single-entry reads at %v, want the %d entries from %d on only", ldb.singles, newest, end-newest)
+	}
+}
+
 // TestKeptSuffix_CrossesBatchBoundary checks a kept suffix longer than one
 // batch: the count goes on into the older batch and stops at the budget.
 func TestKeptSuffix_CrossesBatchBoundary(t *testing.T) {

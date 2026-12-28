@@ -144,19 +144,42 @@ func TestWitnessReplica_KeepsQuorumWithoutApplyingAndTheWitnessLimitHolds(t *tes
 		}
 		t.Fatalf("proposal %q never committed: %v", tag, lastErr)
 	}
+	// addWitness returns the shard's answer to the add. A leader that has not
+	// committed an entry of its term, and a replica that lost the leadership
+	// after leader() picked it, refuse correctly without judging the add: the
+	// read fails with ErrReadIndexNotReady or ErrNotLeader, the add with
+	// ErrNotLeader, ErrRejected or ErrStaleConfigChange. Only these are tried
+	// again; any other error, the witness policy's among them, is the answer.
+	//
+	// An add that failed after its hand-off to raft may still commit, so every
+	// attempt reads the membership first: a replica that is in it was added.
+	// The add is bound to the ConfigChangeID of that read, so a leader refuses
+	// the repeat while the first add is pending (ErrRejected) and when it has
+	// committed since the read (ErrStaleConfigChange).
 	addWitness := func(replicaID uint64, addr, identity string) error {
 		t.Helper()
-		h := nodes[leader()].host
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		m, err := h.SyncGetShardMembership(ctx, witnessReplicaShard)
-		if err != nil {
-			return err
-		}
-		// A transport host refuses an add that commits no identity, so the
-		// identity-carrying form of SyncRequestAddWitness is the one to use.
-		return h.SyncRequestAddWitnessWithIdentity(ctx, witnessReplicaShard,
-			replicaID, addr, identity, m.ConfigChangeID)
+		var lastErr error
+		waitUntil(20*time.Second, func() bool {
+			h := nodes[leader()].host
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			m, err := h.SyncGetShardMembership(ctx, witnessReplicaShard)
+			if err != nil {
+				lastErr = err
+				return !errors.Is(err, ErrReadIndexNotReady) && !errors.Is(err, ErrNotLeader)
+			}
+			if _, added := m.Witnesses[replicaID]; added {
+				lastErr = nil
+				return true
+			}
+			// A transport host refuses an add that commits no identity, so the
+			// identity-carrying form of SyncRequestAddWitness is the one to use.
+			lastErr = h.SyncRequestAddWitnessWithIdentity(ctx, witnessReplicaShard,
+				replicaID, addr, identity, m.ConfigChangeID, WithBoundConfigChangeIndex())
+			return !MaybeApplied(lastErr) && !errors.Is(lastErr, ErrNotLeader) &&
+				!errors.Is(lastErr, ErrRejected) && !errors.Is(lastErr, ErrStaleConfigChange)
+		})
+		return lastErr
 	}
 
 	propose("before-witness")
@@ -350,7 +373,6 @@ func startRoleMismatchedReplica(t *testing.T) (*observerCluster, *observerNode, 
 	n := c.nodes[observerID-1]
 	addReplica4AsWitness(t, c, n)
 	scfg := testShardConfig(observerShard, observerID)
-	scfg.CheckQuorum = config.BoolPtr(false)
 	scfg.MemberIdentities = c.voterIdentities()
 	if err := n.host.StartShard(nil, true, kv.NewMemoryCreateFunc(), scfg); err != nil {
 		t.Fatalf("replica 4 StartShard(join=true): %v", err)
@@ -829,7 +851,6 @@ func TestLocalReads_RoleMismatchDuringLookupRefused(t *testing.T) {
 		return &lookupGateSM{entered: &entered, release: release}
 	}
 	scfg := testShardConfig(observerShard, observerID)
-	scfg.CheckQuorum = config.BoolPtr(false)
 	scfg.MemberIdentities = c.voterIdentities()
 	if err := n.host.StartShard(nil, true, create, scfg); err != nil {
 		t.Fatalf("replica 4 StartShard(join=true): %v", err)
@@ -1002,7 +1023,6 @@ func (r *roleSubstitute) toWitness() bool {
 func TestLocalReads_RoleMismatchOfSubstituteRefused(t *testing.T) {
 	h := newTestHost(t)
 	scfg := testShardConfig(1, 1)
-	scfg.CheckQuorum = config.BoolPtr(false)
 	if err := h.StartShard(map[uint64]string{1: "127.0.0.1:5000"}, false, testCreateFunc, scfg); err != nil {
 		t.Fatalf("StartShard: %v", err)
 	}
