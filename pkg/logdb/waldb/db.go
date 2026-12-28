@@ -1428,6 +1428,45 @@ func (db *DB) refuseRetired(key nodeKey) error {
 // record's context-AAD, so it must be the shard's permanent identity (the same
 // index that names its directory), never a per-open ordinal.
 func openWALShard(idx int, dir string, opts dbOptions, barrier WALBarrier, metrics LogDBMetrics) (*walShard, error) {
+	s, err := newWALShard(idx, dir, opts, barrier, metrics)
+	if err != nil {
+		return nil, err
+	}
+
+	// If the directory exists, recover any existing data. ONLY ErrNotExist may
+	// be read as absence: EACCES, EIO, ENOTDIR, ELOOP or a stale handle leave
+	// the directory (and its segments) in place, so treating them as absence
+	// would skip recovery, leave nextSegmentID at 0, and let the first write
+	// recreate 000000.log with O_TRUNC — erasing the node's term, vote and
+	// entries. Fail the open instead.
+	if _, err := s.fs.Stat(dir); err == nil {
+		if err := s.recover(); err != nil {
+			return nil, err
+		}
+		// Create active segment only if we recovered existing data,
+		// so writes to recovered nodes can proceed immediately.
+		if len(s.knownSegments) > 0 {
+			if err := s.ensureActiveSegment(); err != nil {
+				return nil, err
+			}
+			// Remember what this open created, so a failure in a LATER shard
+			// can unlink it instead of leaving an empty segment behind. See
+			// closeAfterFailedOpen.
+			s.openCreatedSegment = s.activeSegmentID
+			s.openCreatedSegmentValid = true
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return nil, &DBOpenError{Dir: dir, Err: err}
+	}
+	// If directory doesn't exist, shard is lazy -- directory and segment
+	// will be created on first write via ensureActiveSegment.
+
+	return s, nil
+}
+
+// newWALShard builds the in-memory shard openWALShard and the read-only read
+// (ReadClosedReplica) replay segments into. It touches no file.
+func newWALShard(idx int, dir string, opts dbOptions, barrier WALBarrier, metrics LogDBMetrics) (*walShard, error) {
 	s := &walShard{
 		fs:            opts.fs,
 		dir:           dir,
@@ -1470,34 +1509,6 @@ func openWALShard(idx int, dir string, opts dbOptions, barrier WALBarrier, metri
 		}
 	}
 
-	// If the directory exists, recover any existing data. ONLY ErrNotExist may
-	// be read as absence: EACCES, EIO, ENOTDIR, ELOOP or a stale handle leave
-	// the directory (and its segments) in place, so treating them as absence
-	// would skip recovery, leave nextSegmentID at 0, and let the first write
-	// recreate 000000.log with O_TRUNC — erasing the node's term, vote and
-	// entries. Fail the open instead.
-	if _, err := s.fs.Stat(dir); err == nil {
-		if err := s.recover(); err != nil {
-			return nil, err
-		}
-		// Create active segment only if we recovered existing data,
-		// so writes to recovered nodes can proceed immediately.
-		if len(s.knownSegments) > 0 {
-			if err := s.ensureActiveSegment(); err != nil {
-				return nil, err
-			}
-			// Remember what this open created, so a failure in a LATER shard
-			// can unlink it instead of leaving an empty segment behind. See
-			// closeAfterFailedOpen.
-			s.openCreatedSegment = s.activeSegmentID
-			s.openCreatedSegmentValid = true
-		}
-	} else if !errors.Is(err, fs.ErrNotExist) {
-		return nil, &DBOpenError{Dir: dir, Err: err}
-	}
-	// If directory doesn't exist, shard is lazy -- directory and segment
-	// will be created on first write via ensureActiveSegment.
-
 	return s, nil
 }
 
@@ -1520,6 +1531,44 @@ func (s *walShard) corruptionError(segID uint64, cleanEnd int64, sentinel error)
 		"reason", sentinel.Error(),
 	)
 	return err
+}
+
+// recoveryRefusal returns the sentinel recovery refuses a segment with when
+// its replay ended in err, or nil when the damage is a legal torn tail or err
+// is no corruption verdict. final says the segment is the highest-numbered one.
+func recoveryRefusal(err error, final bool) error {
+	switch {
+	case errors.Is(err, errRecordSequenceRegression):
+		// Bytes above the damage that this writer cannot have produced.
+		// Checked first: it is not a claim about which of this node's
+		// records were lost, so it must not be reported as one.
+		return ErrRecordSequenceRegression
+	case !final && isCorruptionVerdict(err):
+		// A segment that is NOT the highest-numbered one was fdatasynced in
+		// full before any higher one was created (rotateSegment), so
+		// damage anywhere in it is under acknowledged data by
+		// construction, whatever the survivors above it say. Named as
+		// such ahead of the evidence-based verdicts: the rotation's
+		// closing sync mark makes those read "acknowledged" too, and the
+		// structural statement is the one an operator can act on.
+		return ErrNonFinalSegmentCorruption
+	case errors.Is(err, errMidSegmentCorruption):
+		// Corruption below records that a completed fdatasync already
+		// acknowledged is never an interrupted write, not even in the final
+		// segment. Handled before the truncation path of recover so the
+		// "highest-numbered segment" test cannot license destroying data
+		// that provably reached the medium.
+		return ErrMidSegmentCorruption
+	case errors.Is(err, errAcknowledgedDataLost):
+		// Corruption that begins BELOW the acknowledged end the surviving
+		// records name. The survivors are a single unsynced generation —
+		// the shape of an interrupted write — but their generation start
+		// proves the fdatasync that opened it acknowledged bytes inside the
+		// damage. Same posture as the mid-segment case, its own name.
+		return ErrAcknowledgedDataLost
+	default:
+		return nil
+	}
 }
 
 // recover scans the shard directory for existing segment files and replays
@@ -1582,41 +1631,9 @@ func (s *walShard) recover() error {
 		highest = segID
 		cleanEnd, err := s.replaySegment(segID)
 		if err != nil {
-			// Bytes above the damage that this writer cannot have produced.
-			// Checked first: it is not a claim about which of this node's
-			// records were lost, so it must not be reported as one.
-			if errors.Is(err, errRecordSequenceRegression) {
+			if refusal := recoveryRefusal(err, i == len(segIDs)-1); refusal != nil {
 				return &RecoveryError{SegmentID: segID, Err: s.corruptionError(
-					segID, cleanEnd, ErrRecordSequenceRegression)}
-			}
-			// A segment that is NOT the highest-numbered one was fdatasynced in
-			// full before any higher one was created (rotateSegment), so
-			// damage anywhere in it is under acknowledged data by
-			// construction, whatever the survivors above it say. Named as
-			// such ahead of the evidence-based verdicts: the rotation's
-			// closing sync mark makes those read "acknowledged" too, and the
-			// structural statement is the one an operator can act on.
-			if i != len(segIDs)-1 && isCorruptionVerdict(err) {
-				return &RecoveryError{SegmentID: segID, Err: s.corruptionError(
-					segID, cleanEnd, ErrNonFinalSegmentCorruption)}
-			}
-			// Corruption below records that a completed fdatasync already
-			// acknowledged is never an interrupted write, not even in the final
-			// segment. Handled before the truncation path below so the
-			// "highest-numbered segment" test cannot license destroying data
-			// that provably reached the medium.
-			if errors.Is(err, errMidSegmentCorruption) {
-				return &RecoveryError{SegmentID: segID, Err: s.corruptionError(
-					segID, cleanEnd, ErrMidSegmentCorruption)}
-			}
-			// Corruption that begins BELOW the acknowledged end the surviving
-			// records name. The survivors are a single unsynced generation —
-			// the shape of an interrupted write — but their generation start
-			// proves the fdatasync that opened it acknowledged bytes inside the
-			// damage. Same posture as the mid-segment case, its own name.
-			if errors.Is(err, errAcknowledgedDataLost) {
-				return &RecoveryError{SegmentID: segID, Err: s.corruptionError(
-					segID, cleanEnd, ErrAcknowledgedDataLost)}
+					segID, cleanEnd, refusal)}
 			}
 			if errors.Is(err, errRecoveryTruncated) {
 				// Prefix-truncation is correct ONLY for a torn tail, which can
