@@ -17,15 +17,19 @@ package quicraft
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -421,16 +425,8 @@ func TestLostExport_OnDiskStateMachine(t *testing.T) {
 func requireNoLostArtifact(t *testing.T, cfg LostExportConfig) {
 	t.Helper()
 	if left := readTree(t, filepath.Dir(cfg.Artifact)); len(left) != 0 {
-		t.Fatalf("the failed export left %v", slicesOfKeys(left))
+		t.Fatalf("the failed export left %v", slices.Collect(maps.Keys(left)))
 	}
-}
-
-func slicesOfKeys(m map[string]string) []string {
-	var keys []string
-	for k := range m {
-		keys = append(keys, k)
-	}
-	return keys
 }
 
 // requireLostRefusal checks that cfg is refused, and refused again in a run
@@ -651,6 +647,189 @@ func TestLostExport_FailedBuildLeavesNoArtifact(t *testing.T) {
 		t.Fatalf("ExportLostReplica = %v, want the state machine's error", err)
 	}
 	requireNoLostArtifact(t, cfg)
+}
+
+// lostFSEvent is a write, a sync or a directory sync of an export.
+type lostFSEvent struct{ op, name string }
+
+// lostExportFS records what an export does to the files in dir, and fails the
+// event with the number failAt, counted from 1.
+type lostExportFS struct {
+	osSnapshotFS
+	dir    string
+	events []lostFSEvent
+	failAt int
+	// onEvent runs before each event.
+	onEvent func(n int)
+}
+
+var errLostFS = errors.New("injected failure")
+
+func (l *lostExportFS) event(op, path string) error {
+	name := "."
+	if path != l.dir {
+		name = filepath.Base(path)
+	}
+	l.events = append(l.events, lostFSEvent{op, name})
+	if l.onEvent != nil {
+		l.onEvent(len(l.events))
+	}
+	if len(l.events) == l.failAt {
+		return errLostFS
+	}
+	return nil
+}
+
+func (l *lostExportFS) wrap(f snapshotFile, err error) (snapshotFile, error) {
+	if err != nil || (f.Name() != l.dir && filepath.Dir(f.Name()) != l.dir) {
+		return f, err
+	}
+	return &lostExportFile{snapshotFile: f, fsys: l}, nil
+}
+
+func (l *lostExportFS) OpenFile(name string, flag int, perm fs.FileMode) (snapshotFile, error) {
+	return l.wrap(l.osSnapshotFS.OpenFile(name, flag, perm))
+}
+
+func (l *lostExportFS) Open(name string) (snapshotFile, error) {
+	return l.wrap(l.osSnapshotFS.Open(name))
+}
+
+type lostExportFile struct {
+	snapshotFile
+	fsys *lostExportFS
+}
+
+func (f *lostExportFile) Write(p []byte) (int, error) {
+	if err := f.fsys.event("write", f.Name()); err != nil {
+		return 0, err
+	}
+	return f.snapshotFile.Write(p)
+}
+
+func (f *lostExportFile) Sync() error {
+	if err := f.fsys.event("sync", f.Name()); err != nil {
+		return err
+	}
+	return f.snapshotFile.Sync()
+}
+
+// No usable artifact exists without its record: the record and its name are
+// durable before the trailer is written, and a failure at any step leaves
+// neither file.
+func TestLostExport_RecordIsDurableBeforeTheTrailer(t *testing.T) {
+	dir := commitAboveLogStore(t, spaceCmd)
+	cfg := lostTestConfig(t, dir)
+	artifact := filepath.Base(cfg.Artifact)
+	want := []lostFSEvent{
+		{"write", artifact}, {"sync", artifact},
+		{"write", DataLossAdmissionFile}, {"sync", DataLossAdmissionFile}, {"sync", "."},
+		{"write", artifact}, {"sync", artifact}, {"sync", "."},
+	}
+	const trailerWrite = 6
+	fsys := &lostExportFS{dir: filepath.Dir(cfg.Artifact)}
+	fsys.onEvent = func(n int) {
+		if n != trailerWrite {
+			return
+		}
+		if rec := readLostRecord(t, cfg); rec.AdmittedBy != cfg.AdmittedBy {
+			t.Errorf("before the trailer the record is %+v", rec)
+		}
+		f, err := os.Open(cfg.Artifact)
+		if err != nil {
+			t.Errorf("open the artifact: %v", err)
+			return
+		}
+		defer f.Close()
+		_, raw, err := readSnapshotArtifactHeader(f)
+		if err != nil {
+			t.Errorf("read the artifact header: %v", err)
+			return
+		}
+		if _, err := io.Copy(io.Discard, newArtifactPayloadReader(raw, f)); err == nil {
+			t.Error("the artifact is complete before its trailer is written")
+		}
+	}
+	if _, err := exportLostReplica(context.Background(), cfg, fsys); err != nil {
+		t.Fatalf("export: %v", err)
+	}
+	if !slices.Equal(fsys.events, want) {
+		t.Fatalf("the export did\n%v, want\n%v", fsys.events, want)
+	}
+	requireLostArtifact(t, cfg.Artifact, 9)
+
+	for i := range want {
+		cfg := lostTestConfig(t, dir)
+		fsys := &lostExportFS{dir: filepath.Dir(cfg.Artifact), failAt: i + 1}
+		rec, err := exportLostReplica(context.Background(), cfg, fsys)
+		if !errors.Is(err, errLostFS) || rec != (DataLossAdmission{}) {
+			t.Fatalf("failure at %v: record %+v, error %v", want[i], rec, err)
+		}
+		requireNoLostArtifact(t, cfg)
+	}
+}
+
+func readLostRecord(t *testing.T, cfg LostExportConfig) DataLossAdmission {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(filepath.Dir(cfg.Artifact), DataLossAdmissionFile))
+	if err != nil {
+		t.Errorf("read the record: %v", err)
+	}
+	var rec DataLossAdmission
+	if err := json.Unmarshal(data, &rec); err != nil {
+		t.Errorf("decode the record %q: %v", data, err)
+	}
+	return rec
+}
+
+// The file, the returned record and the log say the same: who, why, which
+// replica, what is in the export and which file it is.
+func TestLostExport_RecordNamesWhoAndWhy(t *testing.T) {
+	cfg := lostTestConfig(t, commitAboveLogStore(t, spaceCmd))
+	records := make(chan slog.Record, 16)
+	cfg.Logger = slog.New(recordingLogHandler{records: records})
+	rec := mustExportLost(t, cfg)
+
+	data, err := os.ReadFile(cfg.Artifact)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(data)
+	want := DataLossAdmission{
+		AdmittedBy: cfg.AdmittedBy, Reason: cfg.Reason, Time: rec.Time,
+		DeploymentID: 7, ShardID: lostTestShard, ReplicaID: lostTestReplica,
+		Cause: DataLossCommitAboveLog, Index: 9, Term: lostTestTerm, CommitIndex: 12,
+		ArtifactSHA256: hex.EncodeToString(sum[:]),
+	}
+	if !reflect.DeepEqual(rec, want) {
+		t.Fatalf("returned %+v, want %+v", rec, want)
+	}
+	if got := readLostRecord(t, cfg); !reflect.DeepEqual(got, want) {
+		t.Fatalf("the file holds %+v, want %+v", got, want)
+	}
+	if len(records) != 1 {
+		t.Fatalf("%d log records, want 1", len(records))
+	}
+	logged := <-records
+	attrs := map[string]string{}
+	logged.Attrs(func(a slog.Attr) bool { attrs[a.Key] = a.Value.String(); return true })
+	if logged.Level != slog.LevelError || attrs["admitted_by"] != want.AdmittedBy ||
+		attrs["reason"] != want.Reason || attrs["artifact_sha256"] != want.ArtifactSHA256 {
+		t.Fatalf("logged at %v with %v", logged.Level, attrs)
+	}
+
+	// The record of one export is never replaced by another's.
+	cfg.Artifact += "-2"
+	cfg.WorkDir = filepath.Join(t.TempDir(), "work")
+	if _, err := ExportLostReplica(context.Background(), cfg); !errors.Is(err, fs.ErrExist) {
+		t.Fatalf("a second export beside the record: %v, want fs.ErrExist", err)
+	}
+	if got := readLostRecord(t, cfg); !reflect.DeepEqual(got, want) {
+		t.Fatalf("the second export changed the record to %+v", got)
+	}
+	if _, err := os.Stat(cfg.Artifact); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("the second artifact: %v, want none", err)
+	}
 }
 
 // An operator compares several lost stores by the facts alone.

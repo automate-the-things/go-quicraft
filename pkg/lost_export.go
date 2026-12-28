@@ -19,6 +19,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -43,6 +44,10 @@ import (
 // a time, so a compressed log is never held in memory in full.
 const lostExportApplyPart = 64
 
+// DataLossAdmissionFile is the name of the file beside the artifact that holds
+// the DataLossAdmission as JSON.
+const DataLossAdmissionFile = "data-loss-admission.json"
+
 // LostExportConfig names the lost replica ExportLostReplica reads, where it
 // builds the state and who admits the loss.
 type LostExportConfig struct {
@@ -62,9 +67,10 @@ type LostExportConfig struct {
 	SnapshotBarrier Barrier
 
 	// Artifact is the file the export is written to. It must not exist, and
-	// its directory must exist and lie outside WALDir. Empty means a run that
-	// writes nothing and returns the facts only; the fields below are then
-	// not used.
+	// its directory must exist, lie outside WALDir and hold no
+	// DataLossAdmissionFile, so each export has a directory of its own. Empty
+	// means a run that writes nothing and returns the facts only; the fields
+	// below are then not used.
 	Artifact string
 	// CreateStateMachine is the factory the application passes to StartShard.
 	CreateStateMachine sm.CreateFunc
@@ -157,15 +163,19 @@ type DataLossAdmission struct {
 //
 // The export goes from the replica's snapshot, entry by entry, to the last
 // entry that is readable and has no missing index before it. That is where
-// waldb.Repair would cut, so the result is the same before and after a repair.
-// The replica's store and snapshot are only read. Entries above the saved
+// waldb.Repair would cut, so the export needs no repair. Run it before one: a
+// repaired store may no longer show its loss, and is then refused. The replica's store and snapshot are only read. Entries above the saved
 // commit index are included, because a leader elected with this log would
 // commit them.
 //
 // The result can therefore lack writes the shard had acknowledged, which were
 // behind the damage or only on other replicas, and it can hold a write that
 // was never acknowledged. The caller admits both with AdmittedBy and Reason.
-// The returned DataLossAdmission records the admission; it is logged at ERROR.
+// The returned DataLossAdmission records the admission. It is also logged at
+// ERROR and written to DataLossAdmissionFile beside the artifact, and that file
+// is durable before the artifact is complete. Put the record in the
+// application's own audit log too. A crash during the call can leave both files
+// behind; ImportSnapshot refuses such an artifact. Remove both and run again.
 //
 // A run with an empty Artifact writes nothing and returns the facts of the
 // record. With several lost stores, run it on each, then export the one with
@@ -472,6 +482,11 @@ func lostEntry(e logdb.Entry) proto.Entry {
 // with the artifact's hash. When it fails, it removes the files it created.
 func writeLostExport(ctx context.Context, cfg LostExportConfig, fsys snapshotFS,
 	src lostReplica, rec *DataLossAdmission) (err error) {
+	// Found here, a record of another export costs no build of the state.
+	recordPath := filepath.Join(filepath.Dir(cfg.Artifact), DataLossAdmissionFile)
+	if _, err := fsys.Stat(recordPath); err == nil {
+		return fmt.Errorf("quicraft: %s belongs to another export: %w", recordPath, fs.ErrExist)
+	}
 	if err := prepareLostWorkDir(fsys, cfg.WorkDir); err != nil {
 		return err
 	}
@@ -489,14 +504,20 @@ func writeLostExport(ctx context.Context, cfg LostExportConfig, fsys snapshotFS,
 	if err != nil {
 		return fmt.Errorf("quicraft: create the artifact: %w", err)
 	}
-	open := true
+	open, recorded := true, false
 	defer func() {
 		if open {
 			err = errors.Join(err, f.Close())
 		}
-		if err != nil {
-			err = errors.Join(err, fsys.Remove(cfg.Artifact))
+		if err == nil {
+			return
 		}
+		// The record goes last: an artifact that cannot be removed keeps it.
+		removeErr := fsys.Remove(cfg.Artifact)
+		if removeErr == nil && recorded {
+			removeErr = fsys.Remove(recordPath)
+		}
+		err = errors.Join(err, removeErr)
 	}()
 
 	digest := sha256.New()
@@ -513,10 +534,18 @@ func writeLostExport(ctx context.Context, cfg LostExportConfig, fsys snapshotFS,
 	}
 
 	// ImportSnapshot refuses an artifact without its trailer, so the trailer
-	// is what makes the export usable. It is written last.
+	// is what makes the export usable. It is written last, after the record
+	// is durable: no usable export exists without its admission.
 	trailer := pw.trailer()
 	digest.Write(trailer)
 	rec.ArtifactSHA256 = hex.EncodeToString(digest.Sum(nil))
+	if err := f.Sync(); err != nil {
+		return fmt.Errorf("quicraft: sync the artifact: %w", err)
+	}
+	if err := writeDataLossAdmission(fsys, recordPath, *rec); err != nil {
+		return fmt.Errorf("quicraft: write the record of the admission: %w", err)
+	}
+	recorded = true
 	if _, err := f.Write(trailer); err != nil {
 		return fmt.Errorf("quicraft: write the artifact: %w", err)
 	}
@@ -528,6 +557,32 @@ func writeLostExport(ctx context.Context, cfg LostExportConfig, fsys snapshotFS,
 		return fmt.Errorf("quicraft: close the artifact: %w", err)
 	}
 	return syncDir(fsys, filepath.Dir(cfg.Artifact))
+}
+
+// writeDataLossAdmission writes rec to a new file at path. The file and its
+// name are durable when it returns without an error, and it leaves no file
+// when it returns one.
+func writeDataLossAdmission(fsys snapshotFS, path string, rec DataLossAdmission) error {
+	data, err := json.MarshalIndent(rec, "", "  ")
+	if err != nil {
+		return err
+	}
+	f, err := fsys.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(append(data, '\n'))
+	if err == nil {
+		err = f.Sync()
+	}
+	err = errors.Join(err, f.Close())
+	if err == nil {
+		err = syncDir(fsys, filepath.Dir(path))
+	}
+	if err != nil {
+		return errors.Join(err, fsys.Remove(path))
+	}
+	return nil
 }
 
 // prepareLostWorkDir creates the working directory. One with content is
