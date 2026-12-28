@@ -28,8 +28,9 @@ import (
 // segments above the gap must not be deleted.
 func TestRepair_MissingSegmentRefused(t *testing.T) {
 	const (
-		shardID = uint64(1)
-		missing = uint64(1)
+		shardID    = uint64(1)
+		shardIndex = int(shardID % DefaultShardCount)
+		missing    = uint64(1)
 	)
 	ctx := context.Background()
 	dir := t.TempDir()
@@ -48,20 +49,21 @@ func TestRepair_MissingSegmentRefused(t *testing.T) {
 		}
 	}
 	missingPath := segmentPath(db, shardID, missing)
-	abovePath := segmentPath(db, shardID, missing+1)
 	if err := db.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
 	if err := os.Remove(missingPath); err != nil {
 		t.Fatalf("remove the middle segment: %v", err)
 	}
-	if _, err := os.Stat(abovePath); err != nil {
+	// Repair reports fs.ErrNotExist for a wrong directory too, so the segment
+	// above must be in the one the target names.
+	if _, err := os.Stat(walSegmentPath(dir, shardIndex, missing+1)); err != nil {
 		t.Fatalf("fixture: no segment above the missing one: %v", err)
 	}
 
 	before := snapshotWALDir(ctx, t, defaultFS(), dir)
 	res, err := Repair(dir, RepairTarget{
-		ShardIndex: int(shardID % DefaultShardCount),
+		ShardIndex: shardIndex,
 		SegmentID:  missing,
 	}, opts...)
 	var recErr *RecoveryError
@@ -106,6 +108,8 @@ func TestRepair_ReportsExactCounts(t *testing.T) {
 	if payload < 0 {
 		t.Fatalf("fixture: record %d is not in one piece in the segment", damaged)
 	}
+	// The clean end is where the damaged record starts. This assumes the record
+	// is one whole chunk, its payload right behind its only header.
 	cleanEnd := int64(payload - recordHeaderSize)
 	flipByteAt(t, path, int64(payload+recSize/2))
 

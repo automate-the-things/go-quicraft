@@ -27,7 +27,8 @@ import (
 
 // dataDirChangedError is returned by StartShard when the replica's bootstrap
 // record states a different DataDir from the Config's or, for a replica with
-// no bootstrap record, its snapshot record lies under a different one. The replica's
+// no bootstrap record, its pending removal intent or its snapshot record lies
+// under a different one. The replica's
 // snapshots, and the LogDB records naming them, are under the recorded
 // DataDir: a start under another one would recover them from the old tree
 // while recording the new one, and a later RemoveData or ImportSnapshot,
@@ -38,8 +39,8 @@ type dataDirChangedError struct {
 	// ReplicaID is the replica whose start was refused.
 	ReplicaID uint64
 	// Recorded is the DataDir the replica's bootstrap record states or,
-	// for a replica with no bootstrap record, the DataDir its snapshot
-	// record's path lies under ("" for the NodeHostDir layout).
+	// for a replica with no bootstrap record, the DataDir its pending
+	// removal intent's or snapshot record's path lies under ("" for the NodeHostDir layout).
 	Recorded string
 	// Requested is the DataDir of the Config passed to StartShard.
 	Requested string
@@ -59,8 +60,12 @@ func (e *dataDirChangedError) Is(target error) bool {
 
 // refuseDataDirChange returns *dataDirChangedError when the replica's
 // bootstrap record states a DataDir other than dataDir or, with no bootstrap
-// record, its snapshot record lies under another DataDir, and a LogDB error
-// when that cannot be determined. It runs before StartShard recovers or
+// record, its pending removal intent or snapshot record lies under another
+// DataDir. It returns *SnapshotOutsideDataDirError when the bootstrap record
+// states dataDir but the snapshot record lies outside its tree, or when a
+// snapshot record in no replica layout lies outside the shard's tree, and a
+// LogDB error or *removeDataError (an unreadable intent) when the recorded
+// tree cannot be determined. It runs before StartShard recovers or
 // writes anything, so the bootstrap record keeps stating the tree the
 // replica's snapshots are in.
 func (h *Host) refuseDataDirChange(shardID, replicaID uint64, dataDir string) error {
@@ -284,7 +289,8 @@ const removeDataIntentDir = "remove-data"
 // removeDataIntentPath returns the removal intent file of the replica:
 // <NodeHostDir>/remove-data/shard-<S>-replica-<R>.
 //
-// The intent is a host-local file RemoveData alone writes and reads, holding
+// The intent is a host-local file RemoveData alone writes (StartShard,
+// ImportSnapshot and RelocateReplica read it too), holding
 // nothing but the replica's snapshot directory path. It is not part of any
 // versioned format (no LogDB record, snapshot artifact or wire message
 // changes) and carries no version of its own.

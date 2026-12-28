@@ -131,7 +131,7 @@ you want every line in one place.
 | `quicraft_raft_elections_total` rising steadily | Heartbeats delayed past the election timeout. The counter counts rounds of vote requests a replica sent: a pre-vote round and a vote round each count one, and a single-voter shard sends none. Check [`../quic-transport/user.md`](../quic-transport/user.md) and [`../log-storage/user.md`](../log-storage/user.md) before concluding a node failed. |
 | `quicraft_logdb_fsync_latency_seconds` p99 | Separates a slow disk from a slow pipeline. |
 | `quicraft_transport_messages_dropped_total{reason="queue_full"}` | A peer that cannot keep up. |
-| `quicraft_raft_proposals_dropped_total` | Back-pressure reaching clients. |
+| `quicraft_raft_proposals_dropped_total` | Back-pressure reaching clients: a proposal or a config change refused because the shard's proposal queue was full. A refusal by a memory limit (`MaxInMemLogSize`, `MaxTotalInMemLogSize`) is not counted; it only reaches the caller, as `ErrBusy` or `ErrSystemBusy`. |
 | ERROR log "sealed root key was claimed by another loader" | Two processes on one data directory; this barrier may no longer encrypt. |
 | `HealthStatus.DiagnosticsDropped` rising | Your `slog` handler is blocking or far slower than the process logs, so library log lines are being discarded. Fix the handler; the engine itself is not stalled by it. |
 | ERROR log "worker panic recovered, restarting" | An engine worker ended by panic or `Goexit` and was restarted after 100 ms. If committed work was lost with it, the shard halts and `OnShardFailed` reports it. Otherwise the shards keep running and only this line, with its stack, records the panic: alert on the line itself. |
