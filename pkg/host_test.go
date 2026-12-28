@@ -675,6 +675,61 @@ func testShardConfig(shardID, replicaID uint64) config.Config {
 	return c
 }
 
+// steadyElectionRTT is an election timeout, in ticks, far longer than any test
+// runs: ten minutes at the shortest tick, one millisecond.
+const steadyElectionRTT = 600_000
+
+// testSteadyShardConfig is testShardConfig for a shard whose leader must keep
+// its role after it loses its quorum. A leader steps down when it hears no
+// quorum for an election timeout, so the timeout is steadyElectionRTT. An
+// election by timeout is as far away: use electSteadyLeader.
+func testSteadyShardConfig(shardID, replicaID uint64) config.Config {
+	c := testShardConfig(shardID, replicaID)
+	c.ElectionRTT = steadyElectionRTT
+	return c
+}
+
+// electSteadyLeader makes the shard's only voter campaign at once and waits as
+// waitForLeader does.
+func electSteadyLeader(t *testing.T, h *Host, shardID uint64) {
+	t.Helper()
+	if !campaignUntilLeader(h, shardID, 10*time.Second) {
+		t.Fatalf("shard %d did not elect its only voter", shardID)
+	}
+	waitForLeader(t, h, shardID)
+}
+
+// campaignUntilLeader makes h's replica of the shard campaign without waiting
+// for its election timeout, and reports whether it led within wait. The
+// replica has then applied the first entry of its own term, so everything in
+// its log before that too: on a restart, the membership it had. It repeats
+// the request, because a replica that has not caught up on its committed
+// configuration refuses to campaign.
+func campaignUntilLeader(h *Host, shardID uint64, wait time.Duration) bool {
+	var next time.Time
+	return waitUntil(wait, func() bool {
+		node := h.engine.GetNode(shardID)
+		if node == nil || node.Peer() == nil {
+			return false
+		}
+		if node.Peer().IsLeader() {
+			return node.LastAppliedTerm() == node.Peer().Term()
+		}
+		// Paced, so the requests do not fill the replica's inbox.
+		if time.Now().Before(next) {
+			return false
+		}
+		next = time.Now().Add(20 * time.Millisecond)
+		// The replica drops a request that names no term.
+		if h.engine.DeliverLocalTo(node, proto.Message{
+			Type: proto.TimeoutNow, ShardID: shardID, Term: node.Peer().Term(),
+		}) {
+			h.engine.NotifyWork(shardID)
+		}
+		return false
+	})
+}
+
 // testIdentity is the node identity a unit test commits for replicaID: the
 // well-formed "spki:" + 64-hex shape, distinct per replica, and unrelated to
 // any real keypair. A host with a transport refuses to admit a member without
@@ -2684,22 +2739,6 @@ func TestEmergencySeal_AlreadySealed(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// updateNodeLeader
-// ---------------------------------------------------------------------------
-
-func TestUpdateNodeLeader_NonExistentShard(t *testing.T) {
-	cfg := testHostConfig(t)
-	h, err := NewHost(cfg, WithMemoryLogDB(), WithoutTransport(), WithoutEncryption())
-	if err != nil {
-		t.Fatalf("NewHost failed: %v", err)
-	}
-	defer h.Close()
-
-	// Should not panic.
-	h.updateNodeLeader(999, 1, 1)
-}
-
-// ---------------------------------------------------------------------------
 // nodeState lastApplied / health via direct field access
 // ---------------------------------------------------------------------------
 
@@ -4198,7 +4237,7 @@ func TestHostEngineCallback_OnLeaderUpdated_SetsLeaderState(t *testing.T) {
 
 	// Directly call OnLeaderUpdated to verify leader state update.
 	cb := &hostEngineCallback{h: h}
-	cb.OnLeaderUpdated(1, 1, 5)
+	cb.OnLeaderUpdated(testLoadNode(h, 1).peer, 1, 1, 5)
 
 	ns := testLoadNode(h, 1)
 
@@ -4223,7 +4262,7 @@ func TestHostEngineCallback_OnLeaderUpdated_NonexistentShard(t *testing.T) {
 
 	// Should not panic for non-existent shard.
 	cb := &hostEngineCallback{h: h}
-	cb.OnLeaderUpdated(999, 1, 5)
+	cb.OnLeaderUpdated(nil, 999, 1, 5)
 }
 
 func TestHostEngineCallback_OnLeaderUpdated_FailsPendingOnLeadershipLoss(t *testing.T) {
@@ -4250,7 +4289,7 @@ func TestHostEngineCallback_OnLeaderUpdated_FailsPendingOnLeadershipLoss(t *test
 
 	// Simulate leadership loss (leader changed to replica 2, we are replica 1).
 	cb := &hostEngineCallback{h: h}
-	cb.OnLeaderUpdated(1, 2, 10)
+	cb.OnLeaderUpdated(ns.peer, 1, 2, 10)
 
 	// The pending proposal should be completed with NotLeaderError.
 	result, err := rs.Result()
@@ -4298,7 +4337,7 @@ func TestHostEngineCallback_OnLeaderUpdated_KeepsPendingOnSelfLeader(t *testing.
 
 	// Simulate leader update where we ARE the leader (replica 1).
 	cb := &hostEngineCallback{h: h}
-	cb.OnLeaderUpdated(1, 1, 10)
+	cb.OnLeaderUpdated(ns.peer, 1, 1, 10)
 
 	// Pending proposals should NOT be failed.
 	pendingCount := 0
@@ -4764,10 +4803,9 @@ func TestOnReadyToRead_BatchAliasesResolvedWhenApplied(t *testing.T) {
 // if OnReadyToRead fires for a batchKey that has no aliases (because
 // OnReadIndexBatched was never called or the batchKey was deleted),
 // only the batchKey is completed. A subsequent OnReadIndexBatched for the
-// already-removed batch key must then FAIL the alias reads: aliases
-// are reachable only through the batch entry, so leaving them pending
-// would block deadline-less callers forever. This defensive path backs up
-// the fixed ordering (OnReadIndexBatched before Handle(ReadIndex)).
+// already-removed batch key puts the first alias in the batch key's place:
+// the step worker submits the batch key to raft after that call, so the
+// submission's confirmation reaches every alias.
 func TestOnReadyToRead_BatchAliasOrphanedWithoutRegistration(t *testing.T) {
 	cfg := testHostConfig(t)
 	h, err := NewHost(cfg, WithMemoryLogDB(), WithoutTransport(), WithoutEncryption())
@@ -4815,27 +4853,36 @@ func TestOnReadyToRead_BatchAliasOrphanedWithoutRegistration(t *testing.T) {
 		t.Errorf("batchKey result.Value = %d, want 10", result.Value)
 	}
 
-	// Now call OnReadIndexBatched. The batchKey is already gone, so the
-	// aliases can never be confirmed — they must be failed and removed
-	// rather than left to orphan.
+	// Now call OnReadIndexBatched. The batchKey is already gone, but both
+	// step worker paths submit it to raft after this call, so its
+	// confirmation still comes: the first alias takes the batch key's place
+	// and the other attaches to it, instead of ending at once.
 	cb.OnReadIndexBatched(1, 400, []uint64{401, 402})
-
-	ns.pendingReadsMu.Lock()
-	_, has401 := ns.pendingReads[401]
-	_, has402 := ns.pendingReads[402]
-	ns.pendingReadsMu.Unlock()
-	if has401 || has402 {
-		t.Error("aliases attached to a removed batch key must be failed and removed, not orphaned")
-	}
 	for i, rs := range []*RequestState{rsAlias1, rsAlias2} {
 		select {
 		case aliasResult := <-rs.ResultC():
-			if !errors.Is(aliasResult.Err, ErrTimeout) {
-				t.Errorf("alias %d result.Err = %v, want ErrTimeout", i, aliasResult.Err)
+			t.Fatalf("alias %d ended before the batch was answered: %v", i, aliasResult.Err)
+		default:
+		}
+	}
+
+	// The submission's confirmation completes both aliases.
+	cb.OnReadyToRead(1, []proto.ReadyToRead{{Key: 400, Index: 20}})
+	for i, rs := range []*RequestState{rsAlias1, rsAlias2} {
+		select {
+		case aliasResult := <-rs.ResultC():
+			if aliasResult.Err != nil || aliasResult.Value != 20 {
+				t.Errorf("alias %d result = %+v, want read index 20", i, aliasResult)
 			}
 		default:
-			t.Errorf("alias %d was not completed", i)
+			t.Errorf("alias %d was not completed by the batch's confirmation", i)
 		}
+	}
+	ns.pendingReadsMu.Lock()
+	remaining := len(ns.pendingReads)
+	ns.pendingReadsMu.Unlock()
+	if remaining != 0 {
+		t.Errorf("pendingReads has %d entries, want 0", remaining)
 	}
 
 	rsBatch.Release()
@@ -4871,7 +4918,7 @@ func TestOnLeaderUpdated_FailsPendingReads(t *testing.T) {
 
 	// Simulate leadership loss: leader changed to replica 2 (we are replica 1).
 	cb := &hostEngineCallback{h: h}
-	cb.OnLeaderUpdated(1, 2, 10)
+	cb.OnLeaderUpdated(ns.peer, 1, 2, 10)
 
 	// Both pending reads should be completed with NotLeaderError.
 	result1, err := rs1.Result()
@@ -4929,7 +4976,7 @@ func TestOnLeaderUpdated_KeepsPendingReadsOnSelfLeader(t *testing.T) {
 
 	// Simulate leader update where we ARE the leader (replica 1).
 	cb := &hostEngineCallback{h: h}
-	cb.OnLeaderUpdated(1, 1, 10)
+	cb.OnLeaderUpdated(ns.peer, 1, 1, 10)
 
 	// Pending reads should NOT be failed.
 	ns.pendingReadsMu.Lock()
@@ -5560,7 +5607,7 @@ func TestOnLeaderUpdated_LeavesPendingSnapshotsAlone(t *testing.T) {
 
 	// Simulate leadership loss (leader changed to replica 2, we are replica 1).
 	cb := &hostEngineCallback{h: h}
-	cb.OnLeaderUpdated(1, 2, 10)
+	cb.OnLeaderUpdated(ns.peer, 1, 2, 10)
 
 	select {
 	case result := <-rs.ResultC():
@@ -7814,16 +7861,15 @@ func TestSyncRequestAddNode_Success(t *testing.T) {
 	defer h.Close()
 
 	members := map[uint64]string{1: "127.0.0.1:5000"}
-	scfg := testShardConfig(1, 1)
-	// Disable CheckQuorum: adding an unreachable node to a single-node cluster
-	// raises quorum to 2 but only 1 node is active, so CheckQuorum would
-	// step down the leader before the config change completes.
-	scfg.CheckQuorum = config.BoolPtr(false)
+	// Adding an unreachable node to a single-node cluster raises quorum to 2
+	// but only 1 node is active, so with a short election timeout the leader
+	// would step down before the config change completes.
+	scfg := testSteadyShardConfig(1, 1)
 	if err := h.StartShard(members, false, testCreateFunc, scfg); err != nil {
 		t.Fatalf("StartShard failed: %v", err)
 	}
 
-	waitForLeader(t, h, 1)
+	electSteadyLeader(t, h, 1)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -10547,7 +10593,7 @@ func TestOnLeaderUpdated_FollowerLeaderChangeFailsForwardedProposals(t *testing.
 
 	// Simulate leader change: old leader=2, new leader=3.
 	cb := &hostEngineCallback{h: h}
-	cb.OnLeaderUpdated(1, 3, 5)
+	cb.OnLeaderUpdated(nil, 1, 3, 5)
 
 	// Both pending proposal and read should be completed with NotLeaderError.
 	select {
@@ -10600,7 +10646,7 @@ func TestOnLeaderUpdated_FollowerLeaderlessThenNewLeaderFailsProposals(t *testin
 	// The dying leader is observed as "no leader" first.
 	ns.leaderID.Store(2)
 	ns.isLeader.Store(false)
-	cb.OnLeaderUpdated(1, 0, 5)
+	cb.OnLeaderUpdated(nil, 1, 0, 5)
 	if got := ns.leaderID.Load(); got != 0 {
 		t.Fatalf("leaderID = %d after leader loss, want 0", got)
 	}
@@ -10611,7 +10657,7 @@ func TestOnLeaderUpdated_FollowerLeaderlessThenNewLeaderFailsProposals(t *testin
 	h.addPendingOp()
 
 	// A new leader is elected. prevLeaderID is 0 at this point.
-	cb.OnLeaderUpdated(1, 3, 6)
+	cb.OnLeaderUpdated(nil, 1, 3, 6)
 
 	select {
 	case result := <-rs.ResultC():
@@ -10649,7 +10695,7 @@ func TestOnLeaderUpdated_BecomingLeaderKeepsPendingProposals(t *testing.T) {
 	h.addPendingOp()
 
 	// This replica (1) wins the election.
-	cb.OnLeaderUpdated(1, 1, 7)
+	cb.OnLeaderUpdated(nil, 1, 1, 7)
 
 	select {
 	case result := <-rs.ResultC():
@@ -10681,7 +10727,7 @@ func TestOnLeaderUpdated_FollowerSameLeaderReelectedDoesNotFail(t *testing.T) {
 
 	// Same leader re-elected with a new term.
 	cb := &hostEngineCallback{h: h}
-	cb.OnLeaderUpdated(1, 2, 6)
+	cb.OnLeaderUpdated(nil, 1, 2, 6)
 
 	// Proposal should NOT be failed (same leader).
 	select {
@@ -10723,7 +10769,7 @@ func TestOnLeaderUpdated_FollowerNoPreviousLeaderFailsStrandedProposals(t *testi
 	h.addPendingOp()
 
 	cb := &hostEngineCallback{h: h}
-	cb.OnLeaderUpdated(1, 2, 5)
+	cb.OnLeaderUpdated(nil, 1, 2, 5)
 
 	select {
 	case result := <-rs.ResultC():
@@ -10763,7 +10809,8 @@ func TestHostEngineCallback_OnCampaignLaunched_WithListener(t *testing.T) {
 	defer h.Close()
 
 	cb := &hostEngineCallback{h: h}
-	cb.OnCampaignLaunched(7, 3, 42)
+	addTestNodeState(h, 7, 3)
+	cb.OnCampaignLaunched(nil, 7, 3, 42)
 
 	if !called.Load() {
 		t.Fatal("expected OnCampaignLaunched listener to be called")
@@ -10790,9 +10837,10 @@ func TestHostEngineCallback_OnCampaignLaunched_NilListener(t *testing.T) {
 	}
 	defer h.Close()
 
+	addTestNodeState(h, 1, 1)
 	cb := &hostEngineCallback{h: h}
 	// Should not panic with nil EventListener.
-	cb.OnCampaignLaunched(1, 1, 1)
+	cb.OnCampaignLaunched(nil, 1, 1, 1)
 }
 
 func TestHostEngineCallback_OnCampaignLaunched_NilCallback(t *testing.T) {
@@ -10806,9 +10854,10 @@ func TestHostEngineCallback_OnCampaignLaunched_NilCallback(t *testing.T) {
 	}
 	defer h.Close()
 
+	addTestNodeState(h, 1, 1)
 	cb := &hostEngineCallback{h: h}
 	// Should not panic with nil callback function.
-	cb.OnCampaignLaunched(1, 1, 1)
+	cb.OnCampaignLaunched(nil, 1, 1, 1)
 }
 
 // ---------------------------------------------------------------------------
@@ -12639,20 +12688,18 @@ func TestSyncRequestUpdateWitnessPolicy_EndToEnd(t *testing.T) {
 	h := newTestHost(t)
 
 	members := map[uint64]string{1: "127.0.0.1:5000"}
-	scfg := testShardConfig(1, 1)
 	// The witness this test adds (127.0.0.1:6000) never runs, so once it
 	// is a member the voting set {1, witness 10} has quorum 2 with only one
-	// voter answering: with CheckQuorum on, the leader correctly steps down
-	// one CheckQuorum window (a few ms at test ticks) after the add, and
-	// the policy-tightening step below would race that step-down and see
-	// ErrNotLeader instead of the policy rejection it asserts (#1103).
-	// This test is about the witness policy, not CheckQuorum, so turn it
-	// off; the raft package tests the new-voter grace window itself.
-	scfg.CheckQuorum = config.BoolPtr(false)
+	// voter answering: the leader correctly steps down one CheckQuorum window
+	// after the add. At the default election timeout that is a few ms at test
+	// ticks, and the policy-tightening step below would race the step-down and
+	// see ErrNotLeader instead of the policy rejection it asserts (#1103).
+	// The raft package tests the new-voter grace window itself.
+	scfg := testSteadyShardConfig(1, 1)
 	if err := h.StartShard(members, false, testCreateFunc, scfg); err != nil {
 		t.Fatalf("StartShard failed: %v", err)
 	}
-	waitForLeader(t, h, 1)
+	electSteadyLeader(t, h, 1)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -15308,10 +15355,18 @@ func TestOnReadIndexBatched_AppendMultipleAliases(t *testing.T) {
 func TestOnReadIndexBatched_MissingBatchKeyNoOp(t *testing.T) {
 	h := newTestHost(t)
 	addTestNodeState(h, 1, 1)
+	ns := testLoadNode(h, 1)
 
 	cb := &hostEngineCallback{h: h}
-	// Batch key doesn't exist in pending reads -- should not panic.
+	// Neither the batch key nor any alias is pending: nothing takes the
+	// batch key's place and nothing is added to the map.
 	cb.OnReadIndexBatched(1, 999, []uint64{1, 2})
+	ns.pendingReadsMu.Lock()
+	n := len(ns.pendingReads)
+	ns.pendingReadsMu.Unlock()
+	if n != 0 {
+		t.Errorf("pendingReads has %d entries, want 0", n)
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -15633,16 +15688,8 @@ func TestHostEngineCallback_OnReadIndexFailed_BadNodeStateType(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// Coverage: updateNodeLeader type assertion failure and normal paths
+// Coverage: updateNodeLeader
 // ---------------------------------------------------------------------------
-
-func TestUpdateNodeLeader_BadNodeStateType(t *testing.T) {
-	h := newTestHost(t)
-	h.nodes.Store(uint64(99), []byte("bogus"))
-
-	// Should not panic.
-	h.updateNodeLeader(99, 1, 5)
-}
 
 func TestUpdateNodeLeader_NotLeader(t *testing.T) {
 	h := newTestHost(t)
@@ -15898,7 +15945,7 @@ func TestOnLeaderUpdated_LostLeadership(t *testing.T) {
 
 	cb := &hostEngineCallback{h: h}
 	// Leader changed to replica 99 (not us).
-	cb.OnLeaderUpdated(1, 99, 5)
+	cb.OnLeaderUpdated(nil, 1, 99, 5)
 
 	// Verify the proposal was completed with NotLeaderError.
 	select {
@@ -15981,7 +16028,7 @@ func TestOnLeaderUpdated_BadNodeStateType(t *testing.T) {
 	h.nodes.Store(uint64(99), 42)
 
 	cb := &hostEngineCallback{h: h}
-	cb.OnLeaderUpdated(99, 1, 5)
+	cb.OnLeaderUpdated(nil, 99, 1, 5)
 }
 
 // ---------------------------------------------------------------------------
@@ -16007,7 +16054,7 @@ func TestOnLeaderUpdated_FollowerDetectsLeaderChange(t *testing.T) {
 
 	cb := &hostEngineCallback{h: h}
 	// Leader changed from 5 to 99. This should fail forwarded proposals.
-	cb.OnLeaderUpdated(1, 99, 5)
+	cb.OnLeaderUpdated(nil, 1, 99, 5)
 
 	select {
 	case result := <-rs.ResultC():
@@ -16044,7 +16091,7 @@ func TestOnLeaderUpdated_BecameLeaderLogsAndFiresEvent(t *testing.T) {
 	ns.leaderID.Store(0) // no previous leader
 
 	cb := &hostEngineCallback{h: h}
-	cb.OnLeaderUpdated(1, 1, 3) // we become leader
+	cb.OnLeaderUpdated(nil, 1, 1, 3) // we become leader
 
 	if !eventFired.Load() {
 		t.Error("expected OnLeaderUpdated event to fire")
@@ -16078,7 +16125,7 @@ func TestOnLeaderUpdated_LostLeadershipFiresEvent(t *testing.T) {
 	ns.leaderID.Store(1)
 
 	cb := &hostEngineCallback{h: h}
-	cb.OnLeaderUpdated(1, 99, 5) // lost leadership
+	cb.OnLeaderUpdated(nil, 1, 99, 5) // lost leadership
 
 	if !lostFired.Load() {
 		t.Error("expected OnLeaderLost event to fire")

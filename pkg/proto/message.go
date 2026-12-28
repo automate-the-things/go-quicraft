@@ -21,8 +21,9 @@ package proto
 // it. The zero value is therefore OriginRemote, so a message decoded from
 // the network — or recycled through the message pool — is untrusted by
 // construction and no peer can forge a local origin. Only in-process
-// injectors stamp OriginLocal, and they do it through the delivery API
-// (Node.DeliverLocal / Engine.DeliverLocal) rather than by hand.
+// injectors stamp OriginLocal: the delivery API (Node.DeliverLocal /
+// Engine.DeliverLocal), and the engine's step worker and raft.Peer on the
+// messages they build themselves.
 type MessageOrigin uint8
 
 const (
@@ -87,7 +88,8 @@ type Message struct {
 	Hint uint64
 	// Snapshot carries snapshot metadata for InstallSnapshot messages.
 	Snapshot Snapshot
-	// Entries carries log entries for Replicate messages.
+	// Entries carries log entries for Replicate messages, proposals for
+	// Propose, and the entries of LeaderExec and LeaderExecResp.
 	Entries []Entry
 	// Origin records whether this message was injected by the local process
 	// or decoded from the wire. It never crosses the wire; see MessageOrigin.

@@ -112,8 +112,8 @@ func TestInternalSentinelAliasesAreDistinct(t *testing.T) {
 	}
 }
 
-// TestInternalErrorTypeAliasesMatchThroughWrapping proves every public error
-// type re-exported from an internal package IS the internal type: errors.As
+// TestInternalErrorTypeAliasesMatchThroughWrapping proves the public error
+// types its checks match ARE the internal types they re-export: errors.As
 // into the public type recovers the fields of the value the internal package
 // builds, through the wrapping each channel applies, and the typed error still
 // matches the sentinel its Is method names.

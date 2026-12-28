@@ -42,8 +42,8 @@
 //   - LoseUnsyncedData makes a firing Sync/SyncMetadata DISCARD everything
 //     written since the last successful sync before reporting the error, which
 //     is what the kernel does to the dirty pages of a failed fsync (fsyncgate:
-//     the pages are dropped, not retried). Nothing else can distinguish a WAL
-//     that fsyncs before acknowledging from one that does not.
+//     the pages are dropped, not retried). The default mode cannot distinguish
+//     a WAL that fsyncs before acknowledging from one that does not.
 //
 // # Injection budget
 //
@@ -142,7 +142,8 @@ type InjectedError struct {
 	// injection fired.
 	OpCount int64
 
-	// Err is the error that was supplied to New or Reset.
+	// Err is the error that was supplied to New or Reset, or ErrCrashed for
+	// an operation after Crash.
 	Err error
 }
 
@@ -172,13 +173,14 @@ func (e *UnknownOpError) Error() string {
 	return fmt.Sprintf("errfs: %q is not a known operation name; use the errfs.Op* constants", e.Name)
 }
 
-// LossReplayError reports that the LoseUnsyncedData mode could not restore the
-// pre-sync image of a file. The modelled fault did not happen, so the test that
-// armed it must fail rather than proceed against a filesystem in a state no
-// kernel produces.
+// LossReplayError reports that the LoseUnsyncedData mode or Crash could not
+// restore the last synced image of a file. The modelled fault did not happen,
+// so the test that armed it must fail rather than proceed against a filesystem
+// in a state no kernel produces.
 type LossReplayError struct {
 	// Stage names the step that failed: "stat", "restore", "truncate" or
-	// "sync".
+	// "sync" from LoseUnsyncedData; "remove", "capture", "open", "restore",
+	// "truncate", "sync" or "close", followed by the file's path, from Crash.
 	Stage string
 
 	// Err is the underlying failure.
@@ -354,9 +356,11 @@ func (efs *ErrorFS) ShortWrite(n int) *ErrorFS {
 }
 
 // LoseUnsyncedData makes a firing Sync or SyncMetadata discard every byte
-// written to that file since its last successful sync — restoring the
-// overwritten ranges and truncating away the appended tail — before reporting
-// the error. Returns the ErrorFS for chaining.
+// written through that file handle since its last successful sync — restoring
+// the overwritten ranges and truncating away the appended tail — before
+// reporting the error. Only writes made while a fault of this mode can still
+// fire (injectAt above 0, Times budget not spent) are discarded. Returns the
+// ErrorFS for chaining.
 //
 // This is what a failed fsync actually costs: the kernel drops the dirty pages
 // rather than retrying them, so the data is gone and only the bytes an EARLIER
@@ -372,10 +376,11 @@ func (efs *ErrorFS) LoseUnsyncedData() *ErrorFS {
 	return efs
 }
 
-// Reset atomically reconfigures the injection point and clears both the
-// operation counter and the fire budget. The ops filter, fault mode and
-// Times budget are preserved, so a single ErrorFS can be reused across
-// multiple test sub-cases without re-configuring them.
+// Reset reconfigures the injection point, then clears the operation counter
+// and the count of fired faults, in separate steps: an operation running
+// concurrently can see the new point with the old counts. The ops filter,
+// fault mode and Times budget are preserved, so a single ErrorFS can be reused
+// across multiple test sub-cases without re-configuring them.
 func (efs *ErrorFS) Reset(injectAt int64, err error) {
 	next := efs.spec.Load().clone()
 	next.at = injectAt
@@ -385,8 +390,8 @@ func (efs *ErrorFS) Reset(injectAt int64, err error) {
 	efs.fires.Store(0)
 }
 
-// Count returns the total number of operations executed through this ErrorFS
-// and any file it has produced.
+// Count returns the number of operations executed through this ErrorFS and
+// any file it has produced since New or the last Reset.
 func (efs *ErrorFS) Count() int64 {
 	return efs.counter.Load()
 }
@@ -726,8 +731,9 @@ func (ef *ErrorFile) sync(op string, doSync func() error) error {
 }
 
 // preAllocate implements the pre-allocation capability for the wrappers whose
-// delegate has it. The count is taken BEFORE the delegate is consulted so the
-// operation number a sweep computes does not depend on the delegate's type.
+// delegate has it. The count is taken BEFORE the delegate is called, so a
+// firing fault pre-allocates nothing. A file whose delegate lacks the
+// capability has no PreAllocate and counts no such operation.
 func (ef *ErrorFile) preAllocate(size int64) error {
 	defer ef.efs.gate()()
 	if f := ef.efs.tick(OpPreAllocate); f != nil {
@@ -744,7 +750,8 @@ func (ef *ErrorFile) syncMetadata() error {
 	return ef.sync(OpSyncMetadata, ms.SyncMetadata)
 }
 
-// markDurable records the post-sync size and drops the undo journal.
+// markDurable drops the undo journal and the recorded durable size; the next
+// recordUndo reads the size again.
 func (ef *ErrorFile) markDurable() {
 	if !ef.efs.tracksLoss() {
 		return

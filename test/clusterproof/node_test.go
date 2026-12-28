@@ -91,6 +91,15 @@ func hostConfig(addr, walDir, nhDir string, rtt uint64, mtls *config.MTLSConfig)
 	}
 }
 
+// TestClusterproof_HostConfigSyncsWAL: a replica that does not sync its WAL
+// may lose an acknowledged write on a kill, and the harness would then judge
+// a setting no durable deployment runs.
+func TestClusterproof_HostConfigSyncsWAL(t *testing.T) {
+	if hostConfig("127.0.0.1:0", t.TempDir(), t.TempDir(), 1, nil).NoSyncWAL {
+		t.Fatal("the harness runs its replicas with NoSyncWAL, want every WAL write synced")
+	}
+}
+
 // shardConfig is the shard's configuration on every replica.
 func shardConfig(replicaID uint64, ids map[uint64]string) config.Config {
 	c := config.Config{
@@ -242,8 +251,9 @@ func TestClusterproof_Node(t *testing.T) {
 //	GET  /all          a linearizable read of the whole state, as JSON
 //	GET  /snap         this process's snapshot record (snapStatus), as JSON
 //
-// Any error is a 503 with the error text; the harness never counts one as an
-// acknowledgement. A put whose result is another entry's ends the process
+// A put or read that fails is a 503 with the error text, and an answer of the
+// wrong type or one that cannot be encoded a 500; the harness never counts one
+// as an acknowledgement. A put whose result is another entry's ends the process
 // (putHandler).
 func nodeHandler(h *quicraft.Host) http.Handler {
 	mux := http.NewServeMux()

@@ -31,11 +31,11 @@ import (
 )
 
 // ---------------------------------------------------------------------------
-// Two real hosts on QUIC, each on a wire window. On one window they elect
+// Real hosts on QUIC, each on a wire window. On one window they elect
 // and replicate. When one host emulates a build whose window excludes the
 // other's, neither side's traffic is admitted, no leader is elected, and the
-// Raft layer refuses the peer's messages with a *WireVersionMismatchError
-// naming both versions.
+// transport refuses the peer's traffic, which the host records as a
+// *WireVersionMismatchError naming both versions.
 // ---------------------------------------------------------------------------
 
 // farBuildWire is a build two wire versions ahead: its window shares no
@@ -155,8 +155,13 @@ func TestWireWindow_SameWindowElectsAndReplicates(t *testing.T) {
 		c.propose("same-window-" + strconv.Itoa(i))
 	}
 	for i, n := range c.nodes {
+		// The engine's leader callback updates this view, which can be a moment
+		// after the entry is replicated.
 		info, err := n.host.ShardInfo(wwShard)
-		if err != nil || info.LeaderID == 0 {
+		if !waitUntil(10*time.Second, func() bool {
+			info, err = n.host.ShardInfo(wwShard)
+			return err == nil && info.LeaderID != 0
+		}) {
 			t.Fatalf("host %d knows no leader after replicating (info %+v, err %v)", i+1, info, err)
 		}
 	}

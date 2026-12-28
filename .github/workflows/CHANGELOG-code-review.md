@@ -9,6 +9,41 @@ workflow. The workflow's own header keeps only the current version and what a
 reader needs to act. The text of each entry is as it was in the header.
 
 ```text
+# v5.24.0 (2026-12-26):
+# A SCOPED ROUND KEEPS ITS BASE. The verdict's marker carries base=<sha> and
+# base_ref=<branch>. A second round is scoped only when the earlier verdict
+# was against the same base branch and its base commit is an ancestor of
+# today's; a marker without them, a retargeted pull request or a rewritten
+# base is a full round, with a notice that says which. A P0 blocks wherever it
+# is, in a scoped round too: only P1 to P3 outside the fix
+# diff are follow-up. Both routes block on the same set, vars.REVIEW_BLOCKING.
+# A SLOW NETWORK. The API reads ask for a compressed answer (a 2.5 MB tree
+# listing is 0.46 MB) and may take 300 s each, but not run below 1000 B/s for
+# 45 s; the jobs `scope` and `gate` have 25 minutes for 10, and the two steps
+# that list the change's files 15 for 3. The review job has 87 minutes for 75, so
+# the longer steps take nothing from the review's own 66.
+# code-review-claude.yml v1.3.9: the same base rule and blocking set, and a
+# scoped round's diff holds only the paths the pull request itself changes, so
+# a binary that a merge of the base brought in no longer stops Claude.
+# Tests: code-review-v5240-tests.py, code-review-v5220-tests.py.
+# v5.23.1 (rollout defect, 2026-12-26): the post step reads its count of codex
+# passes in two lines, no longer as `A && B || C`. The shellcheck of
+# another repository's Lint job reports that form as SC2015 and failed
+# (0.11.0 does not report it). No behavior change: a count that is missing or
+# not a number still fails the step (code-review-v5211-tests.py). A repository
+# on v5.23.0 whose lint passes need not copy this alone.
+# v5.23.0 (2026-12-26): CODEX_REVIEW=off. While the
+# Codex login is dead, each head still made a `codex` job that no runner
+# took. With the repository or organization variable CODEX_REVIEW at exactly
+# `off`, the probe job says codex_runner=absent at once, with no read of the
+# API: the route is claude, no `codex` job is made, on a docs-only head
+# either, and `Code Review (codex)` is the gate, as on every head with no
+# codex runner (v5.19.0). The gate's rules are unchanged: it passes only on
+# an allowlisted approval of the head or a change that needs no review.
+# Unset, or any other value: as v5.22.0. Not covered: a probe job that fails
+# itself leaves the route unset and still makes a codex job (it fails
+# closed). Jobs queued before the variable is set stay queued.
+# Tests: code-review-v5230-tests.py.
 # v5.22.0 (owner ruling 2105): A SECOND ROUND IS SCOPED. Round one is the
 # full review and lists every finding; one fix answers the list. When the
 # reviewer's latest verdict on another head of the pull request lists a

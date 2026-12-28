@@ -1254,7 +1254,9 @@ func (w *commitWorker) retireBatchSlot() {
 // executePiggyback sends free messages, persists the commit index (hard state only, no entries), sends ordered responses and forwards entries to apply; false means shutdown.
 func (w *commitWorker) executePiggyback(node *Node, piggyback proto.Update) bool {
 	// Split messages: free-order may go immediately (they do not depend on
-	// commit-index durability); ordered responses go AFTER the commit index
+	// commit-index durability; raft.IsFreeOrder, the rule of every raft
+	// split, so a leader's log-memory refusal does not wait for this save
+	// or share its failure); ordered responses go AFTER the commit index
 	// is durable. Reuse pre-allocated buffers.
 	//
 	// The ordered half is empty by construction whenever the peer still holds

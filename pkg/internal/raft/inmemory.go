@@ -103,9 +103,12 @@ type inMemory struct {
 	// and the size of the live slots (len(entries) * entrySlotBytes), so
 	// after each apply the array holds fewer applied command bytes than the
 	// larger of the two. The copy is paid for by the commands it lets go
-	// of: applying N entries costs O(N) copied slots, not one copy of the
-	// whole log per apply. The old array goes when the last handed-out
-	// slice is dropped.
+	// of: the slot bytes it moves never exceed the command bytes it
+	// releases, so these copies are bounded by the command bytes of the log,
+	// not one copy of the whole log per apply. resizeIfNeeded also copies by
+	// the number of dropped slots; that copy moves at most half as many
+	// slots as were dropped since the last one. The old array goes when the
+	// last handed-out slice is dropped.
 	wastedCmdBytes uint64
 	// rl is the per-shard in-memory rate limiter. Nil when rate limiting
 	// is disabled (MaxInMemLogSize == 0).

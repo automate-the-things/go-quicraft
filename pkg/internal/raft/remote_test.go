@@ -415,8 +415,7 @@ func TestIsPausedTableDriven(t *testing.T) {
 		expected bool
 	}{
 		{"replicate_full", remoteReplicate, true, true},
-		// An invalid state is paused, not a panic; the remote is retried
-		// on the next heartbeat cycle.
+		// An invalid state is paused, not a panic.
 		{"invalid_state", remoteState(99), false, true},
 	}
 	for _, tt := range tests {
@@ -437,8 +436,8 @@ func TestIsPausedTableDriven(t *testing.T) {
 	}
 }
 
-// TestTickSnapshotWaitNotArmed verifies the countdown is inert while the
-// transfer is in flight and outside snapshot state.
+// TestTickSnapshotWaitNotArmed verifies the countdown is inert in
+// snapshot state while none is armed, and outside snapshot state.
 func TestTickSnapshotWaitNotArmed(t *testing.T) {
 	r := newRemote(5, 5)
 	r.state = remoteSnapshot

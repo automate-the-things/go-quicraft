@@ -31,10 +31,9 @@ import (
 // it: because the default CompactionOverhead (5000) dwarfs a freshly restored
 // node's entry count, the running snapshotter's compaction never fires to clean
 // it up. The shard would then append post-restore writes, and on the next
-// restart log recovery would rebuild the entry index as {1, ...tail} whose span
-// exceeds the entry count — reported as ErrLogGapDetected — and host init would
-// fail closed. The restored node would be unrecoverable without wiping and
-// restoring again.
+// restart log recovery would find the entries {1, ...tail}, whose span exceeds
+// the entry count — reported as ErrLogGapDetected — and StartShard would have
+// to repair the log by removing the prefix the snapshot covers.
 //
 // ImportSnapshot must therefore advance the compaction floor to the imported
 // snapshot index, exactly as a normal InstallSnapshot does, removing every entry
@@ -72,7 +71,7 @@ func TestImportSnapshot_RemovesEntriesAtOrBelowSnapshotIndex(t *testing.T) {
 
 	// End-to-end guard: a post-restore write must leave a CONTIGUOUS log. With
 	// the orphan still present the log is {1, 11}, which EntryRange reports as
-	// ErrLogGapDetected — precisely the failure that wedges the next restart.
+	// ErrLogGapDetected — the hole the next StartShard would have to repair.
 	if err := f.db.SaveState([]logdb.Update{{
 		ShardID:   f.shardID,
 		ReplicaID: f.replicaID,

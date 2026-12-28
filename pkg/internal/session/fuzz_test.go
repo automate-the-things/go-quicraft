@@ -19,6 +19,7 @@ package session
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"math"
 	"testing"
 
@@ -26,11 +27,11 @@ import (
 	"github.com/jeremyhahn/go-quicraft/pkg/sm"
 )
 
-// FuzzManagerMarshalRoundTrip verifies that marshal/unmarshal produces
-// identical state for any combination of fuzzed client IDs, series IDs,
-// and result values. The test registers sessions, records results, marshals
-// the manager, unmarshals into a fresh manager, then verifies all sessions
-// and cached responses are preserved exactly.
+// FuzzManagerMarshalRoundTrip verifies that marshal/unmarshal preserves
+// a session and its response for any combination of fuzzed client IDs, series
+// IDs, and result values. The test registers one session, records one result,
+// marshals the manager, unmarshals into a fresh manager, then verifies the
+// session is registered and its cached response is preserved exactly.
 func FuzzManagerMarshalRoundTrip(f *testing.F) {
 	// Corpus seeds: varying session/response combinations.
 	f.Add(uint64(1), uint64(100), uint64(42), uint64(0), []byte{})
@@ -54,8 +55,8 @@ func FuzzManagerMarshalRoundTrip(f *testing.F) {
 			seriesID = 1
 		}
 
-		// Ensure respondedTo is less than seriesID so the response is
-		// retained in the cache and not immediately evicted.
+		// Ensure respondedTo is less than seriesID so CheckDuplicate answers
+		// from the cache and not with ErrResponseEvicted.
 		if respondedTo >= seriesID {
 			respondedTo = seriesID - 1
 		}
@@ -114,10 +115,9 @@ func FuzzManagerMarshalRoundTrip(f *testing.F) {
 			t.Fatalf("result data mismatch: want %x, got %x", result.Data, cachedResult.Data)
 		}
 
-		// Double round-trip: marshal the restored manager (without any
-		// intervening CheckDuplicate that would update lastActiveIndex)
-		// and verify the output bytes are identical to the first marshal.
-		// This confirms deterministic serialization.
+		// Double round-trip: marshal the restored manager. The
+		// CheckDuplicate above advanced its lastActiveIndex, so these bytes
+		// differ from the first marshal; they are the reference for the third.
 		var buf2 bytes.Buffer
 		if err := restored.MarshalTo(&buf2); err != nil {
 			t.Fatalf("second MarshalTo: %v", err)
@@ -140,8 +140,8 @@ func FuzzManagerMarshalRoundTrip(f *testing.F) {
 }
 
 // FuzzManagerUnmarshalCrash feeds arbitrary bytes to UnmarshalFrom to
-// verify that the deserializer never panics. All malformed input must
-// produce an error, not a crash.
+// verify that the deserializer never panics: malformed input must produce an
+// error, not a crash. Input it accepts must marshal to a stable form.
 func FuzzManagerUnmarshalCrash(f *testing.F) {
 	// Corpus seed: empty input.
 	f.Add([]byte{})
@@ -153,13 +153,16 @@ func FuzzManagerUnmarshalCrash(f *testing.F) {
 	f.Add([]byte{0x00, 0x00, 0x00, 0x00})
 
 	// Corpus seed: one session with valid structure.
-	f.Add(buildMinimalManagerBytes(1, 0))
+	f.Add(buildManagerSeed(f, 1, 0))
 
 	// Corpus seed: one session with one response.
-	f.Add(buildMinimalManagerBytes(1, 1))
+	f.Add(buildManagerSeed(f, 1, 1))
+
+	// Corpus seed: two sessions with three responses each, two of them with data.
+	f.Add(buildManagerSeed(f, 2, 3))
 
 	// Corpus seed: session count at configured limit.
-	f.Add(buildMinimalManagerBytes(64, 0))
+	f.Add(buildManagerSeed(f, fuzzMaxSessions, 0))
 
 	// Corpus seed: session count exceeding limit (triggers BoundsError).
 	{
@@ -170,27 +173,44 @@ func FuzzManagerUnmarshalCrash(f *testing.F) {
 
 	// Corpus seed: response data length set to a huge value.
 	{
-		b := buildMinimalManagerBytes(1, 1)
-		// Overwrite the dataLen field (last 4 bytes before lastActiveIndex)
-		// with a value exceeding maxResponseDataSize.
-		if len(b) >= 12 {
-			binary.LittleEndian.PutUint32(b[len(b)-12:len(b)-8], math.MaxUint32)
+		b := buildManagerSeed(f, 1, 1)
+		// The response has no data, so its dataLen field is the last 4 bytes
+		// before lastActiveIndex. Set it above maxResponseDataSize.
+		binary.LittleEndian.PutUint32(b[len(b)-12:len(b)-8], math.MaxUint32)
+		var bounds *BoundsError
+		err := newFuzzManager().UnmarshalFrom(bytes.NewReader(b))
+		if !errors.As(err, &bounds) || bounds.Field != "responseDataLen" {
+			f.Fatalf("seed with an over-limit data length = %v, want a BoundsError for responseDataLen", err)
 		}
 		f.Add(b)
 	}
 
 	f.Fuzz(func(t *testing.T, data []byte) {
-		mgr := NewManager(256, 128, 0)
+		mgr := newFuzzManager()
 		// Must not panic. Errors are expected for malformed input.
-		_ = mgr.UnmarshalFrom(bytes.NewReader(data))
+		if err := mgr.UnmarshalFrom(bytes.NewReader(data)); err != nil {
+			return
+		}
+		// What was accepted marshals to a form that a second round trip
+		// leaves as it is. The input itself may differ from that form: it
+		// may hold trailing bytes, or sessions out of order or repeated.
+		first := marshalFuzzManager(t, mgr)
+		again := newFuzzManager()
+		if err := again.UnmarshalFrom(bytes.NewReader(first)); err != nil {
+			t.Fatalf("UnmarshalFrom of a marshalled table: %v", err)
+		}
+		if second := marshalFuzzManager(t, again); !bytes.Equal(first, second) {
+			t.Fatalf("the second round trip changed the table:\nfirst  %x\nsecond %x", first, second)
+		}
 	})
 }
 
 // FuzzSessionSentinelBoundary fuzzes SeriesID values near the sentinel
 // boundaries (SessionSeriesIDForRegister = MaxUint64-1 and
-// SessionSeriesIDForUnregister = MaxUint64) to verify that no valid
-// recorded result uses a sentinel series ID, and that values near the
-// boundary do not produce incorrect duplicate detection behavior.
+// SessionSeriesIDForUnregister = MaxUint64) to verify that the manager
+// records, detects and marshals a result under a sentinel series ID like any
+// other, and that values near the boundary do not produce incorrect duplicate
+// detection behavior.
 func FuzzSessionSentinelBoundary(f *testing.F) {
 	// Boundary seeds around the sentinel values. SeriesID 0 is excluded
 	// because respondedTo starts at 0, and CheckDuplicate treats
@@ -229,8 +249,8 @@ func FuzzSessionSentinelBoundary(f *testing.F) {
 		result := sm.Result{Value: seriesID}
 		err := mgr.RecordResult(clientID, seriesID, 0, logIndex+1, result)
 		if err != nil {
-			// Some series IDs may legitimately fail (e.g., overflow).
-			// The key property is no panic.
+			// No series ID makes RecordResult fail here: the client is
+			// registered and its cache is empty. An error is not reported.
 			return
 		}
 
@@ -284,10 +304,11 @@ func FuzzSessionSentinelBoundary(f *testing.F) {
 	})
 }
 
-// FuzzCheckDuplicateConsistency verifies that once a result is recorded,
-// CheckDuplicate consistently reports it as a duplicate for any subsequent
-// check. The fuzzer varies seriesIDs and respondedTo values to exercise
-// eviction logic and boundary conditions.
+// FuzzCheckDuplicateConsistency verifies that once a result is recorded with
+// respondedTo below its series ID, CheckDuplicate reports it as a duplicate on
+// two checks in a row, and otherwise never reports it as one. The
+// fuzzer varies seriesIDs and respondedTo values to exercise eviction logic
+// and boundary conditions.
 func FuzzCheckDuplicateConsistency(f *testing.F) {
 	f.Add(uint64(1), uint64(0), uint64(100))
 	f.Add(uint64(0), uint64(0), uint64(0))
@@ -317,31 +338,27 @@ func FuzzCheckDuplicateConsistency(f *testing.F) {
 		result := sm.Result{Value: resultValue}
 		err := mgr.RecordResult(clientID, seriesID, respondedTo, logIndex+1, result)
 		if err != nil {
-			// RecordResult may fail due to response limit. The key
-			// property is consistency: if it succeeds, later checks
-			// must detect the duplicate.
+			// RecordResult has no reason to fail here: the client is
+			// registered and its cache is empty. An error is not reported.
 			return
 		}
 
-		// If respondedTo >= seriesID, the entry was evicted immediately
-		// during RecordResult's evictUpTo call. CheckDuplicate should
-		// return ErrResponseEvicted in this case.
+		// If respondedTo >= seriesID, the series is already acknowledged.
+		// RecordResult evicts before it stores, so the response is in the
+		// cache, but CheckDuplicate should return ErrResponseEvicted.
 		if respondedTo >= seriesID {
 			_, isDup, err := mgr.CheckDuplicate(clientID, seriesID, logIndex+2)
 			if err == ErrResponseEvicted {
-				// Correct: the response was evicted because
-				// respondedTo advanced past seriesID.
+				// Correct: CheckDuplicate compares seriesID with
+				// respondedTo before it looks in the cache.
 				return
 			}
 			if err != nil {
 				t.Fatalf("CheckDuplicate(%d) after eviction: unexpected error: %v", seriesID, err)
 			}
-			// If no error and not duplicate, the eviction removed the
-			// cached response. This is acceptable behavior: respondedTo
-			// advanced past seriesID, so the response was legitimately
-			// cleaned up. CheckDuplicate may return (zero, false, nil)
-			// if respondedTo was later lowered (not possible in this
-			// test), or ErrResponseEvicted.
+			// CheckDuplicate does not get here: respondedTo is never
+			// lowered, so it returns ErrResponseEvicted. Of the answers
+			// without an error, only a duplicate is reported as a failure.
 			if isDup {
 				t.Fatalf("CheckDuplicate(%d): found duplicate after respondedTo=%d >= seriesID",
 					seriesID, respondedTo)
@@ -378,48 +395,50 @@ func FuzzCheckDuplicateConsistency(f *testing.F) {
 	})
 }
 
-// buildMinimalManagerBytes constructs a valid serialized Manager state
-// with the given number of sessions, each having numResponses responses.
-// Used as corpus seeds for FuzzManagerUnmarshalCrash.
-func buildMinimalManagerBytes(numSessions, numResponses uint32) []byte {
+// fuzzMaxSessions and fuzzMaxResponses are the limits of the managers
+// FuzzManagerUnmarshalCrash uses.
+const (
+	fuzzMaxSessions  = 256
+	fuzzMaxResponses = 128
+)
+
+func newFuzzManager() *Manager {
+	return NewManager(fuzzMaxSessions, fuzzMaxResponses, 0)
+}
+
+// marshalFuzzManager returns what MarshalTo writes for mgr.
+func marshalFuzzManager(tb testing.TB, mgr *Manager) []byte {
+	tb.Helper()
 	var buf bytes.Buffer
-	var tmp [8]byte
-
-	// Session count.
-	binary.LittleEndian.PutUint32(tmp[:4], numSessions)
-	buf.Write(tmp[:4])
-
-	for i := uint32(0); i < numSessions; i++ {
-		// clientID
-		binary.LittleEndian.PutUint64(tmp[:8], uint64(i+1))
-		buf.Write(tmp[:8])
-
-		// respondedTo
-		binary.LittleEndian.PutUint64(tmp[:8], 0)
-		buf.Write(tmp[:8])
-
-		// numResponses
-		binary.LittleEndian.PutUint32(tmp[:4], numResponses)
-		buf.Write(tmp[:4])
-
-		for j := uint32(0); j < numResponses; j++ {
-			// seriesID
-			binary.LittleEndian.PutUint64(tmp[:8], uint64(j+1))
-			buf.Write(tmp[:8])
-
-			// result value
-			binary.LittleEndian.PutUint64(tmp[:8], uint64(j*10))
-			buf.Write(tmp[:8])
-
-			// data length (0 = no data)
-			binary.LittleEndian.PutUint32(tmp[:4], 0)
-			buf.Write(tmp[:4])
-		}
-
-		// lastActiveIndex
-		binary.LittleEndian.PutUint64(tmp[:8], 5)
-		buf.Write(tmp[:8])
+	if err := mgr.MarshalTo(&buf); err != nil {
+		tb.Fatalf("MarshalTo: %v", err)
 	}
-
 	return buf.Bytes()
+}
+
+// buildManagerSeed returns the marshalled form of a manager with the given
+// number of sessions, each holding numResponses responses; the first response
+// of a session has no data. It fails if UnmarshalFrom refuses the bytes.
+func buildManagerSeed(tb testing.TB, numSessions, numResponses uint64) []byte {
+	tb.Helper()
+	mgr := newFuzzManager()
+	index := uint64(0)
+	for client := uint64(1); client <= numSessions; client++ {
+		index++
+		if err := mgr.Register(client, client+1000, index); err != nil {
+			tb.Fatalf("Register(%d): %v", client, err)
+		}
+		for series := uint64(1); series <= numResponses; series++ {
+			index++
+			result := sm.Result{Value: series * 10, Data: bytes.Repeat([]byte{0xd7}, int(series-1))}
+			if err := mgr.RecordResult(client, series, 0, index, result); err != nil {
+				tb.Fatalf("RecordResult(%d, %d): %v", client, series, err)
+			}
+		}
+	}
+	seed := marshalFuzzManager(tb, mgr)
+	if err := newFuzzManager().UnmarshalFrom(bytes.NewReader(seed)); err != nil {
+		tb.Fatalf("UnmarshalFrom refuses a marshalled seed: %v", err)
+	}
+	return seed
 }

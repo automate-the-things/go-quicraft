@@ -164,7 +164,7 @@ func TestUnseal_MultiEpochRederivation(t *testing.T) {
 // TestSoftwareStrategy_UseAfterCloseReturnsTypedError is the regression
 // test for the nil-passphrase panic: Close() nils the passphrase enclave,
 // and a subsequent seal/unseal must fail with ErrStrategyClosed instead of
-// panicking on a nil *ProtectedKey dereference.
+// panicking on a nil passphrase dereference.
 func TestSoftwareStrategy_UseAfterCloseReturnsTypedError(t *testing.T) {
 	s := testStrategy(t)
 
@@ -732,12 +732,11 @@ func TestBarrier_ContextBinding_UnresolvedBeforeUnseal(t *testing.T) {
 
 // --- SetSealedRootKey structural bounds ---
 
-// TestSetSealedRootKey_BoundsKnownEpochs is the DoS regression: KnownEpochs is
-// plaintext, unauthenticated metadata, and Unseal derives one HKDF DEK, one
-// AEAD and one mlock'd enclave PER ENTRY. An attacker with write access to the
-// persisted blob — the same attacker the sealing strategies already defend
-// against — could rewrite it to millions of epochs and hang or OOM the node on
-// every start, with no passphrase required.
+// TestSetSealedRootKey_BoundsKnownEpochs pins the bound on KnownEpochs: it is
+// plaintext metadata, and Unseal derives one HKDF DEK, one AEAD and one mlock'd
+// enclave PER ENTRY. A sealed barrier cannot check the StateMAC that covers it
+// before Unseal has the root key, so SetSealedRootKey refuses an oversized or
+// inconsistent set by its shape alone.
 func TestSetSealedRootKey_BoundsKnownEpochs(t *testing.T) {
 	src, _ := testInitializedBarrier(t)
 	base := src.SealedRootKeyData()
@@ -773,7 +772,7 @@ func TestSetSealedRootKey_BoundsKnownEpochs(t *testing.T) {
 		},
 		{
 			// The forged shape from the report: a small current epoch padded
-			// with millions of derivations. Rejected on size before a single
+			// with thousands of derivations. Rejected on size before a single
 			// DEK is derived.
 			name:        "inflated set on epoch 1",
 			epoch:       1,

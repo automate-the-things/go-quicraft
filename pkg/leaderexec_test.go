@@ -517,8 +517,8 @@ func TestExecuteOnLeader_ReplyFromAnEarlierTermIsRejected(t *testing.T) {
 	c.wantRuns(map[uint64][]uint64{5: {1}, 6: {3}})
 }
 
-// TestExecuteOnLeader_RefusalFromAnEarlierTermIsRetried: as above, for every
-// refusal. A handler failure, a missing handler, a busy leader or a "not
+// TestExecuteOnLeader_RefusalFromAnEarlierTermIsRetried: as above, for
+// refusals. A handler failure, a missing handler, a busy leader or a "not
 // leader" from a term the caller's view has already moved past is the answer
 // of a deposed leader. It is discarded, not returned, and the request is
 // retried under the new term.
@@ -548,15 +548,71 @@ func TestExecuteOnLeader_RefusalFromAnEarlierTermIsRetried(t *testing.T) {
 	}
 }
 
+// expiringCtx is a caller's context with a deadline whose end the test
+// decides. ExecuteOnLeader answers a context that has already ended with the
+// context's error alone, and rightly: that call waited for nothing. A short
+// timeout started before the call gives that answer whenever the calling
+// goroutine is scheduled late, so a test about a wait the deadline ends must
+// end the context itself, once the call is known to have come that far. The
+// deadline it reports is far off; without one the call adds its own bound.
+type expiringCtx struct {
+	deadline time.Time
+	done     chan struct{}
+	asked    chan struct{} // closed once Done has been asked for
+	askOnce  sync.Once
+}
+
+func newExpiringCtx() *expiringCtx {
+	return &expiringCtx{
+		deadline: time.Now().Add(time.Hour),
+		done:     make(chan struct{}),
+		asked:    make(chan struct{}),
+	}
+}
+
+func (c *expiringCtx) Deadline() (time.Time, bool) { return c.deadline, true }
+func (c *expiringCtx) Value(any) any               { return nil }
+
+func (c *expiringCtx) Done() <-chan struct{} {
+	c.askOnce.Do(func() { close(c.asked) })
+	return c.done
+}
+
+func (c *expiringCtx) Err() error {
+	select {
+	case <-c.done:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+
+// expire ends the context as its deadline would. Call it once.
+func (c *expiringCtx) expire() { close(c.done) }
+
+// awaitWait returns once the call made with c has asked for Done, which
+// ExecuteOnLeader does only to wait.
+func (c *expiringCtx) awaitWait(t *testing.T) {
+	t.Helper()
+	select {
+	case <-c.asked:
+	case <-time.After(10 * time.Second):
+		t.Fatal("ExecuteOnLeader never waited on its context")
+	}
+}
+
 // TestExecuteOnLeader_NoLeader: with no leader known, the request waits for
 // one and reports ErrNoLeader when its context ends first.
 func TestExecuteOnLeader_NoLeader(t *testing.T) {
 	c := newExecCluster(t)
 	c.serve(nil)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-	defer cancel()
-	err := c.result(c.execute(ctx, 2, "req")).err
+	// With no leader known the first wait is the wait for one.
+	ctx := newExpiringCtx()
+	res := c.execute(ctx, 2, "req")
+	ctx.awaitWait(t)
+	ctx.expire()
+	err := c.result(res).err
 
 	var unavailable *LeaderUnavailableError
 	if !errors.As(err, &unavailable) || unavailable.ShardID != execShard {
@@ -581,11 +637,13 @@ func TestExecuteOnLeader_LeadershipChanged(t *testing.T) {
 	c.view(2, 1, 5)
 	c.view(1, 3, 6)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-	defer cancel()
+	ctx := newExpiringCtx()
 	res := c.execute(ctx, 2, "req")
 	c.deliver(c.expect(proto.LeaderExec, 2, 1, 5))
 	c.deliver(c.expect(proto.LeaderExecResp, 1, 2, 5))
+	// The refusal is in the call's hands and wins over the context's end, so
+	// what the context ends is the wait for the view to move.
+	ctx.expire()
 
 	err := c.result(res).err
 	var unavailable *LeaderUnavailableError
@@ -603,10 +661,10 @@ func TestExecuteOnLeader_DeadlineWithAnAttemptInFlight(t *testing.T) {
 	c.serve(nil)
 	c.elect(1, 5, 1, 2, 3)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-	defer cancel()
+	ctx := newExpiringCtx()
 	res := c.execute(ctx, 2, "req")
 	c.expect(proto.LeaderExec, 2, 1, 5) // lost
+	ctx.expire()
 
 	err := c.result(res).err
 	var unavailable *LeaderUnavailableError
@@ -797,8 +855,9 @@ func TestExecuteOnLeader_PausedOrSealedLeaderRefuses(t *testing.T) {
 	}
 }
 
-// TestExecuteOnLeader_Preflight covers the checks made before anything is
-// sent or executed.
+// TestExecuteOnLeader_Preflight: an ended context, an unknown shard, an
+// oversized request, and a draining or closed host are refused before anything
+// is sent or executed.
 func TestExecuteOnLeader_Preflight(t *testing.T) {
 	c := newExecCluster(t)
 	c.serve(nil)
@@ -1595,6 +1654,136 @@ func TestLeaderExecRouter_CloseWaitsForRemoteExecutions(t *testing.T) {
 	c.wantRuns(map[uint64][]uint64{5: {1}, 6: {3}})
 }
 
+// TestLeaderExecRouter_CloseHandlerErrClosedIsHandlerFailure: Host.Close
+// refuses host calls before it ends handler contexts, so a handler can fail
+// with ErrClosed, or return it after its context ended, while its replica
+// still leads. Only a handler that returns its context's error is answered as
+// deposed; this one is a handler failure, and the remote caller gets a
+// *LeaderHandlerError from the leader that ran it.
+func TestLeaderExecRouter_CloseHandlerErrClosedIsHandlerFailure(t *testing.T) {
+	c := newExecCluster(t)
+	started := make(chan struct{}, 1)
+	err := c.hosts[1].RegisterLeaderHandler(execShard, func(ctx context.Context, term uint64, req []byte) ([]byte, error) {
+		started <- struct{}{}
+		<-ctx.Done()
+		return nil, ErrClosed
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.elect(1, 5, 1, 2, 3)
+
+	res := c.execute(context.Background(), 2, "req")
+	c.deliver(c.expect(proto.LeaderExec, 2, 1, 5))
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the leader's handler never started")
+	}
+
+	c.hosts[1].leaderExec.close()
+	answer := c.expect(proto.LeaderExecResp, 1, 2, 5)
+	if answer.LogIndex == leaderExecDeposed {
+		t.Fatal("a handler that returned ErrClosed was answered as deposed, want a handler failure")
+	}
+	c.deliver(answer)
+	err = c.result(res).err
+	var failed *LeaderHandlerError
+	if !errors.As(err, &failed) || failed.LeaderID != 1 || failed.Term != 5 || failed.Message != ErrClosed.Error() {
+		t.Fatalf("err = %#v, want *LeaderHandlerError from replica 1 term 5 with %q", err, ErrClosed.Error())
+	}
+}
+
+// TestExecuteOnLeader_LocalHandlerErrClosedOnCloseIsHandlerFailure: Host.Close
+// sets the closed flag before it ends handler contexts, so a handler running
+// for a caller on the leader itself can fail with the ErrClosed of a host call
+// while its replica still leads. The caller gets a *LeaderHandlerError, as a
+// remote caller does.
+func TestExecuteOnLeader_LocalHandlerErrClosedOnCloseIsHandlerFailure(t *testing.T) {
+	c := newExecCluster(t)
+	h := c.hosts[1]
+	started, closing := make(chan struct{}), make(chan struct{})
+	err := h.RegisterLeaderHandler(execShard, func(ctx context.Context, _ uint64, _ []byte) ([]byte, error) {
+		close(started)
+		<-closing
+		if ctx.Err() != nil {
+			t.Errorf("the handler's context ended before the router closed: %v", ctx.Err())
+		}
+		_, callErr := h.ExecuteOnLeader(ctx, execShard, nil)
+		return nil, callErr
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.elect(1, 5, 1)
+
+	res := c.execute(context.Background(), 1, "req")
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the handler never started")
+	}
+	h.closed.Store(true)
+	close(closing)
+
+	err = c.result(res).err
+	var failed *LeaderHandlerError
+	if !errors.As(err, &failed) || failed.LeaderID != 1 || failed.Term != 5 || failed.Message != ErrClosed.Error() {
+		t.Fatalf("err = %#v, want *LeaderHandlerError from replica 1 term 5 with %q", err, ErrClosed.Error())
+	}
+}
+
+// TestExecuteOnLeader_LocalCallerWaitingAtCloseIsErrStopped: a caller on the
+// leader itself whose handler has not returned when the router closes gets
+// ErrStopped, whatever the handler returns later, and close waits for that
+// handler.
+func TestExecuteOnLeader_LocalCallerWaitingAtCloseIsErrStopped(t *testing.T) {
+	c := newExecCluster(t)
+	h := c.hosts[1]
+	started, release := make(chan struct{}), make(chan struct{})
+	err := h.RegisterLeaderHandler(execShard, func(context.Context, uint64, []byte) ([]byte, error) {
+		close(started)
+		<-release
+		return nil, ErrClosed
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.elect(1, 5, 1)
+
+	res := c.execute(context.Background(), 1, "req")
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the handler never started")
+	}
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		h.leaderExec.close()
+	}()
+	got := func() execResult {
+		// The handler is released also when the caller never returns, so the
+		// cluster's cleanup does not wait for it.
+		defer close(release)
+		got := c.result(res)
+		select {
+		case <-closed:
+			t.Error("close returned while the handler was still running")
+		default:
+		}
+		return got
+	}()
+	if !errors.Is(got.err, ErrStopped) {
+		t.Fatalf("err = %v, want ErrStopped", got.err)
+	}
+	select {
+	case <-closed:
+	case <-time.After(10 * time.Second):
+		t.Fatal("close did not return after the handler did")
+	}
+}
+
 // TestLeaderExecRouter_CloseIsNilSafeAndIdempotent, and refuses new work.
 func TestLeaderExecRouter_CloseIsNilSafeAndIdempotent(t *testing.T) {
 	var none *leaderExecRouter
@@ -2252,5 +2441,86 @@ func TestExecuteOnLeader_PausedReplicaCallerWaitsForResume(t *testing.T) {
 	}
 	if n := runs.Load(); n != 2 {
 		t.Fatalf("handler ran %d times, want 2: once before the pause, once after ResumeShard", n)
+	}
+}
+
+// TestExecuteOnLeader_PausedReplicaCallerWithoutResume: a caller on a
+// paused leader whose handler ran, with its answer withheld by the pause,
+// gets a *LeaderUnavailableError when its ctx ends without a ResumeShard,
+// though the handler ran once, under the term the view still names.
+func TestExecuteOnLeader_PausedReplicaCallerWithoutResume(t *testing.T) {
+	// Not newPauseTestHost: its waitForLeader sets the view's term to 0.
+	h, err := NewHost(testHostConfig(t), WithMemoryLogDB(), WithoutTransport(), WithoutEncryption())
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	t.Cleanup(func() { h.Close() })
+	if err := h.StartShard(map[uint64]string{1: "127.0.0.1:5000"}, false, testCreateFunc, testShardConfig(1, 1)); err != nil {
+		t.Fatalf("StartShard: %v", err)
+	}
+	ns, err := h.getNode(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(time.Millisecond) {
+		if _, term, isLeader, ready := ns.leaderTermReady(); isLeader && ready && term > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the single voter's view never became the ready leader")
+		}
+	}
+	gate := make(chan struct{})
+	started := make(chan uint64, 4)
+	var runs atomic.Int32
+	err = h.RegisterLeaderHandler(1, func(ctx context.Context, term uint64, req []byte) ([]byte, error) {
+		runs.Add(1)
+		started <- term
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		return fmt.Appendf(nil, "%d", term), nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	execCtx, cancelExec := context.WithTimeout(ctx, 3*time.Second)
+	defer cancelExec()
+	res := make(chan execResult, 1)
+	go func() {
+		reply, err := h.ExecuteOnLeader(execCtx, 1, []byte("req"))
+		res <- execResult{reply, err}
+	}()
+	var ran uint64
+	select {
+	case ran = <-started:
+	case r := <-res:
+		t.Fatalf("ExecuteOnLeader returned (%q, %v) before its handler ran", r.reply, r.err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("handler never started")
+	}
+
+	if err := h.PauseShard(ctx, 1); err != nil {
+		t.Fatalf("PauseShard: %v", err)
+	}
+	close(gate)
+	select {
+	case r := <-res:
+		var unavailable *LeaderUnavailableError
+		if !errors.As(r.err, &unavailable) {
+			t.Fatalf("ExecuteOnLeader on the paused replica = (%q, %v), want *LeaderUnavailableError", r.reply, r.err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("ExecuteOnLeader did not return when its ctx ended")
+	}
+	if n := runs.Load(); n != 1 {
+		t.Fatalf("handler ran %d times, want once", n)
+	}
+	if _, term, _, _ := ns.leaderTermReady(); term != ran {
+		t.Fatalf("the view names term %d, want the term %d the handler ran under", term, ran)
 	}
 }

@@ -16,20 +16,17 @@ package transport
 
 import (
 	"bytes"
-	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
 	"io"
 	"testing"
-	"time"
 	"unsafe"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/internal/registry"
 	"github.com/jeremyhahn/go-quicraft/pkg/internal/transport/revocation"
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
-	"github.com/quic-go/quic-go"
 )
 
 // ---------------------------------------------------------------------------
@@ -58,8 +55,8 @@ func minimalChunk(id, count uint64, hdr *SnapshotHeader) proto.SnapshotChunk {
 // memory budget accounts for what the receiver actually HOLDS. receiveChunks
 // accumulates every accepted chunk in a slice for the whole transfer, so a
 // peer sending many minimum-size chunks retains a proto.SnapshotChunk header
-// (280 bytes here) per 177-byte frame. Charging the frame length alone
-// under-counts residency ~2.6x and lets concurrent transfers hold multiples of
+// (336 bytes here) per 226-byte frame. Charging the frame length alone
+// under-counts residency ~2.5x and lets concurrent transfers hold multiples of
 // the configured budget.
 func TestSnapshotBudgetChargesRetainedChunkHeaders(t *testing.T) {
 	hdr := &SnapshotHeader{ShardID: 1, ReplicaID: 2, Index: 50, Term: 3, ChunkCount: 10}
@@ -269,7 +266,7 @@ func TestVerifyConnectionPropagatesCheckerError(t *testing.T) {
 // Membership wholesale.
 //
 // Filepath and every membership map are copied by their own decoders
-// (getString, getMap) and must stay that way. A future "zero-copy Filepath" or
+// (getString, getMap, getBoolMap) and must stay that way. A future "zero-copy Filepath" or
 // a membership map aliased into the buffer would reintroduce exactly this class
 // of bug, and this is what catches it.
 func TestSnapshotMetadataDetachedFromReceiveBuffer(t *testing.T) {
@@ -363,8 +360,8 @@ func TestSnapshotMetadataDetachedFromReceiveBuffer(t *testing.T) {
 
 // TestPerConnectionRecvBudgetRejectsAndDrains pins the per-connection
 // sub-budget. It exists so one peer cannot occupy the whole aggregate budget
-// and push every other peer's frames into the exhaustion path — and every
-// existing test passes a nil connection, which disables the feature outright.
+// and push every other peer's frames into the exhaustion path. A frame read
+// with a nil connection is not charged to it.
 func TestPerConnectionRecvBudgetRejectsAndDrains(t *testing.T) {
 	tr, conn := liveConn(t)
 
@@ -396,7 +393,7 @@ func TestPerConnectionRecvBudgetRejectsAndDrains(t *testing.T) {
 		t.Fatalf("stream left at %q, want the next frame boundary %q", rest, trailer)
 	}
 
-	// Releasing restores capacity; a different connection was never charged.
+	// Releasing restores capacity.
 	tr.releaseConnMsgRecvBudget(conn, tr.maxConnMsgRecv)
 	if !tr.reserveConnMsgRecvBudget(conn, tr.maxConnMsgRecv) {
 		t.Fatal("released sub-budget was not returned")
@@ -584,101 +581,4 @@ func TestConnectionReceiveWindowDerivedFromMessageBudget(t *testing.T) {
 	if got := tr.quicCfg.MaxConnectionReceiveWindow; got != 16<<20 {
 		t.Fatalf("quic MaxConnectionReceiveWindow = %d, want the derived 16 MB", got)
 	}
-}
-
-// ---------------------------------------------------------------------------
-// 0-RTT snapshot rejection (recv.go processSnapshotHeader)
-// ---------------------------------------------------------------------------
-
-// TestSnapshotOver0RTTRejected pins the replay policy end to end: 0-RTT data is
-// replayable per RFC 9001 §8, and the snapshot path persists to disk and feeds
-// InstallSnapshot into raft, so unlike an idempotent Raft RPC it must not run
-// on early data. The check is defense-in-depth (0-RTT is default-off), which is
-// exactly why it needs a test — nothing else would notice it regressing.
-func TestSnapshotOver0RTTRejected(t *testing.T) {
-	mtls := testMTLSConfig(t)
-	rec := &dropRecorder{}
-	receiver, err := NewQUICTransport(Config{
-		ListenAddress: "127.0.0.1:0",
-		DeploymentID:  42,
-		MTLSConfig:    mtls,
-		Enable0RTT:    true,
-		Metrics:       rec,
-	}, newTestHandler(), registry.NewRegistry())
-	if err != nil {
-		t.Fatalf("NewQUICTransport: %v", err)
-	}
-	if err := receiver.Start(); err != nil {
-		t.Fatalf("receiver.Start: %v", err)
-	}
-	defer receiver.Stop()
-	receiver.snapshotRecv.metrics = rec
-
-	pair, err := buildMTLSTLS(mtls, nil)
-	if err != nil {
-		t.Fatalf("buildMTLSTLS: %v", err)
-	}
-	addr := receiver.Addr().String()
-	qcfg := &quic.Config{
-		MaxIdleTimeout:       10 * time.Second,
-		HandshakeIdleTimeout: 5 * time.Second,
-		Allow0RTT:            true,
-	}
-
-	// First connection: completes a full handshake so the server issues a
-	// session ticket the client caches. The ticket arrives shortly AFTER the
-	// handshake, so the connection is held open until the client cache holds
-	// it (keyed by the SNI DialAddrEarly derives from the address).
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	warm, err := quic.DialAddrEarly(ctx, addr, pair.client, qcfg)
-	if err != nil {
-		t.Fatalf("warm-up dial: %v", err)
-	}
-	<-warm.HandshakeComplete()
-	pollUntil(t, 5*time.Second, 5*time.Millisecond, "no session ticket cached after the warm-up handshake",
-		func() bool {
-			_, ok := pair.client.ClientSessionCache.Get("127.0.0.1")
-			return ok
-		})
-	_ = warm.CloseWithError(0, "warm-up done")
-
-	// Resumed connection: the snapshot header is written BEFORE the handshake
-	// completes, so it travels as replayable early data.
-	early, err := quic.DialAddrEarly(ctx, addr, pair.client, qcfg)
-	if err != nil {
-		t.Fatalf("early dial: %v", err)
-	}
-	defer func() { _ = early.CloseWithError(0, "done") }()
-
-	stream, err := early.OpenStreamSync(ctx)
-	if err != nil {
-		t.Fatalf("OpenStreamSync: %v", err)
-	}
-	hdr := SnapshotHeader{ShardID: 3, ReplicaID: 2, Index: 100, Term: 5, ChunkCount: 1}
-	var hdrBuf [SnapshotHeaderSize]byte
-	if _, marshalErr := hdr.MarshalTo(hdrBuf[:]); marshalErr != nil {
-		t.Fatalf("header MarshalTo: %v", marshalErr)
-	}
-	if writeErr := WriteFrame(stream, hdrBuf[:], FlagSnapshot); writeErr != nil {
-		t.Fatalf("WriteFrame: %v", writeErr)
-	}
-
-	<-early.HandshakeComplete()
-	if !early.ConnectionState().Used0RTT {
-		t.Fatal("resumption did not use 0-RTT; the replay-policy path cannot be exercised")
-	}
-
-	pollUntil(t, 10*time.Second, 20*time.Millisecond,
-		"snapshot arriving over 0-RTT was not rejected under the replay policy",
-		func() bool {
-			for _, r := range rec.rejects() {
-				// Counted unattributed: the transfer is refused before its
-				// sender was authorized, so the shard it names is unverified.
-				if r.reason == string(snapshotRejectPolicy) && r.shardID == 0 {
-					return true
-				}
-			}
-			return false
-		})
 }

@@ -29,7 +29,8 @@ import (
 // It is converted to quicraft's HostConfig via ToQuicraft().
 type NodeHostConfig struct {
 	// NodeHostID is the user-specified unique identity for this NodeHost
-	// instance. When empty, the system generates one automatically.
+	// instance. When empty, the ID stored in NodeHostDir is used; if there
+	// is none, one is generated and stored there.
 	NodeHostID string
 
 	// DeploymentID is the cluster identity token that prevents
@@ -69,15 +70,15 @@ type NodeHostConfig struct {
 	// Used only when MutualTLS is true.
 	KeyFile string
 
-	// EnableMetrics enables Prometheus metrics collection. This field
-	// is accepted for dragonboat API compatibility but metrics in
-	// quicraft are always available via the metrics package.
+	// EnableMetrics is accepted for dragonboat API compatibility and
+	// ignored. For metrics, pass a quicraft.MetricsCollector to
+	// NewNodeHostWithOptions with quicraft.WithMetrics.
 	EnableMetrics bool
 
 	// MaxSendQueueSize is the maximum outbound message queue size.
-	// NOT supported by quicraft: accepted for dragonboat API
-	// compatibility only and ignored by ToQuicraft. Quicraft sizes its
-	// transport send queues internally.
+	// Accepted for dragonboat API compatibility only and ignored by
+	// ToQuicraft, which leaves quicraft's HostConfig.MaxSendQueueSize at
+	// its default.
 	MaxSendQueueSize uint64
 
 	// MaxReceiveQueueSize is the maximum inbound message queue size.
@@ -86,7 +87,12 @@ type NodeHostConfig struct {
 	// transport receive queues internally.
 	MaxReceiveQueueSize uint64
 
-	// NotifyCommit enables WAL-durable early notification.
+	// NotifyCommit enables an early notification for each proposal, before its
+	// apply result. An early result whose Committed() is true means the entry
+	// is saved in the write-ahead log of the replica that took the proposal
+	// (the leader, for a proposal made on the leader), not that it is saved on
+	// a quorum. The proposal can still fail afterwards; the apply result
+	// reports that.
 	NotifyCommit bool
 
 	// DefaultNodeRegistryEnabled enables dragonboat's gossip-based
@@ -289,33 +295,35 @@ func GetDefaultExpertConfig() ExpertConfig {
 	}
 }
 
-// GetDefaultLogDBConfig returns the default LogDBConfig.
+// GetDefaultLogDBConfig returns the default LogDBConfig. It and the four
+// sized functions below are kept for dragonboat API compatibility: all
+// return the same value, and quicraft ignores Shards.
 func GetDefaultLogDBConfig() LogDBConfig {
 	return LogDBConfig{Shards: 16}
 }
 
-// GetTinyMemLogDBConfig returns a LogDBConfig suitable for tiny memory
-// environments.
+// GetTinyMemLogDBConfig is kept for dragonboat API compatibility and
+// returns GetDefaultLogDBConfig().
 func GetTinyMemLogDBConfig() LogDBConfig {
-	return LogDBConfig{Shards: 16}
+	return GetDefaultLogDBConfig()
 }
 
-// GetSmallMemLogDBConfig returns a LogDBConfig suitable for small memory
-// environments.
+// GetSmallMemLogDBConfig is kept for dragonboat API compatibility and
+// returns GetDefaultLogDBConfig().
 func GetSmallMemLogDBConfig() LogDBConfig {
-	return LogDBConfig{Shards: 16}
+	return GetDefaultLogDBConfig()
 }
 
-// GetMediumMemLogDBConfig returns a LogDBConfig suitable for medium
-// memory environments.
+// GetMediumMemLogDBConfig is kept for dragonboat API compatibility and
+// returns GetDefaultLogDBConfig().
 func GetMediumMemLogDBConfig() LogDBConfig {
-	return LogDBConfig{Shards: 16}
+	return GetDefaultLogDBConfig()
 }
 
-// GetLargeMemLogDBConfig returns a LogDBConfig suitable for large memory
-// environments.
+// GetLargeMemLogDBConfig is kept for dragonboat API compatibility and
+// returns GetDefaultLogDBConfig().
 func GetLargeMemLogDBConfig() LogDBConfig {
-	return LogDBConfig{Shards: 16}
+	return GetDefaultLogDBConfig()
 }
 
 // IsEmpty returns true when all EngineConfig worker shard counts are zero.
@@ -415,7 +423,8 @@ func (c NodeHostConfig) ToQuicraft() (qcConfig.HostConfig, error) {
 
 	// Map Expert.Engine fields to quicraft worker counts. ExecShards
 	// maps to NumWorkers (general engine parallelism) and ApplyShards
-	// maps to MaxApplyWorkers (per-shard apply concurrency).
+	// maps to MaxApplyWorkers (Update calls one apply worker runs at once,
+	// each for a different shard).
 	if c.Expert.Engine.ExecShards > 0 {
 		hc.NumWorkers = c.Expert.Engine.ExecShards
 	}

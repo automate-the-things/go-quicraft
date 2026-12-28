@@ -101,8 +101,9 @@ func closeReadersRaceCheckEntries(ctx context.Context, shardID uint64, got []log
 	return nil
 }
 
-// closeReadersRaceReaders returns one reader per DB read path, each checking
-// its result against what closeReadersRaceOpen saved.
+// closeReadersRaceReaders returns the DB calls that race Close: read paths,
+// each checking its result against what closeReadersRaceOpen saved, and a no-op
+// RemoveEntriesTo.
 func closeReadersRaceReaders(ctx context.Context, db *DB) []closeReadersRaceReader {
 	_ = ctx
 	return []closeReadersRaceReader{

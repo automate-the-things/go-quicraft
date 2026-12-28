@@ -96,6 +96,28 @@ func (r *leaderEventRecorder) since(lost, campaign int) ([]config.EventShardInfo
 		append([]config.EventShardInfo(nil), r.campaign[campaign:]...)
 }
 
+// updates returns how many OnLeaderUpdated events have been recorded so far.
+func (r *leaderEventRecorder) updates() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.updated)
+}
+
+// reignsEnded returns how often, after the first from OnLeaderUpdated
+// events, an update that names replica self as leader was followed by one
+// that does not: the changes OnLeaderLost is documented to fire for.
+func (r *leaderEventRecorder) reignsEnded(from int, self uint64) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	ended := 0
+	for i := max(from, 1); i < len(r.updated); i++ {
+		if r.updated[i-1].LeaderID == self && r.updated[i].LeaderID != self {
+			ended++
+		}
+	}
+	return ended
+}
+
 // leaderEventsCluster is three Hosts over mTLS, Host i running replica i+1
 // of leaderEventsShard, each with its own event recorder.
 type leaderEventsCluster struct {
@@ -370,12 +392,79 @@ func (c *leaderEventsCluster) tryLastUpdate(ctx context.Context, leaderID, term 
 	return pollLastUpdate(ctx, 5*time.Millisecond, c.lastUpdates(), leaderID, term)
 }
 
+// proposeOnLeader commits cmd through the leader every Host agreed on at
+// term, and returns the leader and term it was committed under.
+//
+// Under load a follower can time out after the transfer was adopted. The
+// election it starts deposes the leader, which then correctly refuses the
+// proposal, or fails it once raft has it. So a failure that a
+// leadership change can explain is judged against the leadership: when the agreed leader
+// or term has changed, cmd is proposed again on the leader every Host agrees
+// on now, at most attempts times in all. A leader that still leads at the
+// same term has no reason to refuse, and that fails the test, as does any
+// other error.
+//
+// A proposal that failed after it was submitted may still commit, so cmd can
+// be applied twice. cmd must be a put: the key-value store ends in the same
+// state either way.
+func (c *leaderEventsCluster) proposeOnLeader(ctx context.Context, t *testing.T, attempts int, leaderID, term uint64, cmd []byte) (uint64, uint64) {
+	t.Helper()
+	et := c.electionTimeout()
+	for attempt := 1; ; attempt++ {
+		pctx, cancel := context.WithTimeout(ctx, 10*et)
+		_, err := c.hosts[leaderID-1].SyncPropose(pctx, leaderEventsShard, cmd)
+		cancel()
+		if err == nil {
+			return leaderID, term
+		}
+		if !isTransferProposalError(err) || attempt == attempts {
+			t.Fatalf("SyncPropose on leader %d term %d (attempt %d of %d): %v", leaderID, term, attempt, attempts, err)
+		}
+		newLeader, newTerm := c.leaderAfterRefusal(ctx, t, leaderID, term, err)
+		t.Logf("SyncPropose on leader %d term %d: %v; proposing again on leader %d term %d", leaderID, term, err, newLeader, newTerm)
+		leaderID, term = newLeader, newTerm
+	}
+}
+
+// leaderAfterRefusal returns the leader and term that replaced leaderID at
+// term, once every Host agrees on them and every recorder has seen them. It
+// fails the test when leaderID still leads at term: the refusal was then wrong.
+func (c *leaderEventsCluster) leaderAfterRefusal(ctx context.Context, t *testing.T, leaderID, term uint64, refusal error) (uint64, uint64) {
+	t.Helper()
+	et := c.electionTimeout()
+	// Raft can refuse before the Hosts' view of the leader follows, so the
+	// view has one election timeout to change before it is judged.
+	gctx, cancel := context.WithTimeout(ctx, et)
+	newLeader, newTerm, ok := c.tryAgreedLeader(gctx, func(id, tm uint64) bool { return id != leaderID || tm != term })
+	cancel()
+	for {
+		if !ok {
+			newLeader, newTerm = c.agreedLeader(ctx, t, func(_, _ uint64) bool { return true })
+		}
+		if newLeader == leaderID && newTerm == term {
+			t.Fatalf("SyncPropose on leader %d term %d, which still leads: %v", leaderID, term, refusal)
+		}
+		actx, acancel := context.WithTimeout(ctx, 20*et)
+		adopted, err := c.tryLastUpdate(actx, newLeader, newTerm)
+		acancel()
+		if err != nil {
+			t.Fatalf("adopting leader %d term %d: %v", newLeader, newTerm, err)
+		}
+		if adopted {
+			return newLeader, newTerm
+		}
+		// Leadership moved on again: agree afresh.
+		ok = false
+	}
+}
+
 // leaderTransferRetry requests a leader transfer and waits for the replicas
 // to agree on its outcome, retrying a superseded or unagreed attempt (a
 // request refused with ErrNotLeader is superseded). Every
 // wait it makes is bounded by wait (the request by requestWait), never by
 // the caller's whole context alone, so one attempt whose replicas keep
-// disagreeing costs at most requestWait+2*wait and the retries still run.
+// disagreeing costs at most requestWait+2*wait from its request on and the
+// retries still run.
 type leaderTransferRetry struct {
 	attempts    int
 	hosts       uint64
@@ -505,9 +594,10 @@ func TestLeaderChangeEvents_TransferFiresDocumentedEvents(t *testing.T) {
 	c := newLeaderEventsCluster(t)
 	et := c.electionTimeout()
 	// Each transfer attempt may wait 10 election timeouts for the request
-	// and 20 for each of its two agreement waits (see leaderTransferRetry);
-	// -race on a loaded runner stretches all three, so the budget scales
-	// with the election timeout and covers every attempt's bounds.
+	// and 20 for each of the two agreement waits after it (see
+	// leaderTransferRetry); -race on a loaded runner stretches all three, so
+	// the budget scales with the election timeout and covers these three
+	// bounds of every attempt, not a retry's agreement and adoption waits.
 	const attempts = 5
 	ctx, cancel := context.WithTimeout(context.Background(), max(60*time.Second, attempts*60*et))
 	defer cancel()
@@ -519,6 +609,7 @@ func TestLeaderChangeEvents_TransferFiresDocumentedEvents(t *testing.T) {
 
 	baseLost := make([]int, len(c.recs))
 	baseCampaign := make([]int, len(c.recs))
+	baseUpdated := make([]int, len(c.recs))
 	// (b) Transfer to the follower after L. Under -race load a heartbeat
 	// can arrive late enough that a replica times out while the transfer
 	// is in flight: the election it starts supersedes the transfer and may
@@ -537,6 +628,7 @@ func TestLeaderChangeEvents_TransferFiresDocumentedEvents(t *testing.T) {
 		begin: func() {
 			for i, rec := range c.recs {
 				baseLost[i], baseCampaign[i] = rec.counts()
+				baseUpdated[i] = rec.updates()
 			}
 		},
 		adopt:    c.tryLastUpdate,
@@ -565,16 +657,28 @@ func TestLeaderChangeEvents_TransferFiresDocumentedEvents(t *testing.T) {
 		return false, fmt.Sprintf("campaigns since transfer %+v", campaigns)
 	})
 
-	// (d) A proposal after the transfer commits.
+	// (d) A proposal after the transfer commits. An election under load may
+	// depose the target first; see proposeOnLeader.
 	cmd, err := kv.EncodePut([]byte("after-transfer"), []byte("v"))
 	if err != nil {
 		t.Fatalf("EncodePut: %v", err)
 	}
-	pctx, pcancel := context.WithTimeout(ctx, 10*et)
-	_, err = c.hosts[target-1].SyncPropose(pctx, leaderEventsShard, cmd)
-	pcancel()
-	if err != nil {
-		t.Fatalf("SyncPropose on new leader %d: %v", target, err)
+	lastLeader, lastTerm := c.proposeOnLeader(ctx, t, attempts, target, newTerm, cmd)
+
+	// The transfer costs L its leadership once, and no other Host. Only when
+	// an election superseded the transfer before the commit does a Host owe
+	// one OnLeaderLost for each time its own updates say it stopped leading.
+	// Those are awaited, so that none reaches the idle check below.
+	wantLost := make([]int, len(c.recs))
+	wantLost[leaderID-1] = 1
+	if lastLeader != target || lastTerm != newTerm {
+		for i, rec := range c.recs {
+			wantLost[i] = rec.reignsEnded(baseUpdated[i], uint64(i+1))
+			awaitLeaderEvents(ctx, t, fmt.Sprintf("Host %d never fired OnLeaderLost for every lost leadership", i+1), func() (bool, string) {
+				lost, _ := rec.counts()
+				return lost-baseLost[i] >= wantLost[i], fmt.Sprintf("%d OnLeaderLost, want %d", lost-baseLost[i], wantLost[i])
+			})
+		}
 	}
 
 	// (d) The cluster stays idle for two election timeouts: no further
@@ -604,29 +708,26 @@ func TestLeaderChangeEvents_TransferFiresDocumentedEvents(t *testing.T) {
 	icancel()
 
 	// (b) L's Host fired OnLeaderLost exactly once for the change, with its
-	// own replica ID; (c) no other Host fired OnLeaderLost.
+	// own replica ID; (c) no other Host fired OnLeaderLost. wantLost adds
+	// the elections that superseded the transfer, if any.
 	for i, rec := range c.recs {
 		lost, _ := rec.since(baseLost[i], baseCampaign[i])
-		if uint64(i+1) == leaderID {
-			if len(lost) != 1 {
-				t.Errorf("old leader Host %d: %d OnLeaderLost events %+v, want exactly 1", i+1, len(lost), lost)
-				continue
-			}
-			if lost[0].ReplicaID != leaderID {
-				t.Errorf("old leader Host %d: OnLeaderLost reports replica %d, want %d", i+1, lost[0].ReplicaID, leaderID)
-			}
-			continue
+		if len(lost) != wantLost[i] {
+			t.Errorf("Host %d (old leader %d): %d OnLeaderLost events %+v, want exactly %d", i+1, leaderID, len(lost), lost, wantLost[i])
 		}
-		if len(lost) != 0 {
-			t.Errorf("Host %d was not the leader but fired OnLeaderLost %+v", i+1, lost)
+		for _, e := range lost {
+			if e.ReplicaID != uint64(i+1) {
+				t.Errorf("Host %d: OnLeaderLost reports replica %d, want %d", i+1, e.ReplicaID, i+1)
+			}
 		}
 	}
 
-	// The leader is still F at the transfer's term on every Host.
-	if id, tm := c.agreedLeader(ctx, t, func(_, _ uint64) bool { return true }); id != target || tm != newTerm {
-		t.Errorf("after idle: leader %d term %d, want %d term %d", id, tm, target, newTerm)
+	// The leader that committed the proposal still leads at its term on
+	// every Host: F at the transfer's term unless an election superseded it.
+	if id, tm := c.agreedLeader(ctx, t, func(_, _ uint64) bool { return true }); id != lastLeader || tm != lastTerm {
+		t.Errorf("after idle: leader %d term %d, want %d term %d", id, tm, lastLeader, lastTerm)
 	}
-	t.Logf("leader %d term %d -> leader %d term %d", leaderID, fromTerm, target, newTerm)
+	t.Logf("leader %d term %d -> leader %d term %d (committed under leader %d term %d)", leaderID, fromTerm, target, newTerm, lastLeader, lastTerm)
 }
 
 // fakeTransferCluster is a three-replica view the retry loop polls: while
@@ -637,7 +738,7 @@ type fakeTransferCluster struct {
 	leader uint64
 	term   uint64
 	// disagree is read under mu; while it reports true replicas 2 and 3 name
-	// another leader than replica 1, so the replicas never agree. Tests drive it by expired, never by wall-clock time.
+	// another leader than replica 1, so the replicas never agree. Tests drive it by requests and expired, never by wall-clock time.
 	disagree func() bool
 	requests int
 	// begins counts the retry loop's begin calls: one per attempt that
@@ -865,7 +966,7 @@ func TestLeaderTransferRetry_LeadershipChangeDuringAdoptionReagrees(t *testing.T
 	// The first request (1 -> 2) is superseded by replica 3 winning term 3.
 	f := &fakeTransferCluster{leader: 1, term: 2, seenLeader: 1, seenTerm: 2, winner: map[int]uint64{1: 3}}
 	// While the retry adopts leader 3 at term 3, replica 1 wins term 4
-	// before any recorder saw leader 3: the recorders never name 3 at 3.
+	// before any recorder is read: no read names 3 at 3.
 	f.onAdopt = func(leader, term uint64) {
 		f.mu.Lock()
 		defer f.mu.Unlock()

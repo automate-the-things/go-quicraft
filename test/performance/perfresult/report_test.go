@@ -16,8 +16,10 @@ package perfresult
 
 import (
 	"bytes"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestPrintTerminalEmptyReport(t *testing.T) {
@@ -114,6 +116,70 @@ func TestPrintTerminalSpeedupRow(t *testing.T) {
 
 	if !strings.Contains(output, "speedup") {
 		t.Fatalf("expected 'speedup' in output for 3x difference, got:\n%s", output)
+	}
+}
+
+// TestPrintTerminalTie: a shared best is a tie, not missing data, and the
+// systems that share it are still measured against the slowest one.
+func TestPrintTerminalTie(t *testing.T) {
+	type sample struct {
+		ops int
+		p99 time.Duration
+	}
+	for _, tc := range []struct {
+		name                   string
+		quicraft, etcd, dragon sample
+		winner                 []string // the fields of the WINNER row
+		speedups               []string
+	}{
+		{
+			name:     "both metrics",
+			quicraft: sample{3000, time.Millisecond}, etcd: sample{3000, time.Millisecond}, dragon: sample{1000, 2 * time.Millisecond},
+			winner:   []string{"WINNER", "T:", "tie", "L:", "tie"},
+			speedups: []string{"quicraft 3.00x speedup", "etcd 3.00x speedup"},
+		},
+		{
+			name:     "latency only",
+			quicraft: sample{3000, time.Millisecond}, etcd: sample{2000, time.Millisecond}, dragon: sample{1000, 2 * time.Millisecond},
+			winner:   []string{"WINNER", "T:", "quicraft", "L:", "tie"},
+			speedups: []string{"quicraft 3.00x speedup", "etcd 2.00x speedup"},
+		},
+		{
+			name:     "throughput with no latency data",
+			quicraft: sample{3000, 0}, etcd: sample{3000, 0}, dragon: sample{1000, 0},
+			winner:   []string{"WINNER", "T:", "tie", "L:", "N/A"},
+			speedups: []string{"quicraft 3.00x speedup", "etcd 3.00x speedup"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ct := NewComparisonTable()
+			for system, v := range map[string]sample{"quicraft": tc.quicraft, "etcd": tc.etcd, "dragonboat": tc.dragon} {
+				rec := NewLatencyRecorder(1)
+				rec.Record(v.p99)
+				suite := NewBenchmarkSuite(system, "1.0.0")
+				suite.AddResult(ScenarioProposeSEQWAL, v.ops, time.Second, rec)
+				ct.Add(suite)
+			}
+			var buf bytes.Buffer
+			if err := ct.Compare().PrintTerminal(&buf); err != nil {
+				t.Fatalf("PrintTerminal: %v", err)
+			}
+			var winner, speedups []string
+			for line := range strings.Lines(buf.String()) {
+				switch fields := strings.Fields(line); {
+				case strings.Contains(line, "WINNER"):
+					winner = fields
+				case strings.Contains(line, "speedup"):
+					speedups = append(speedups, strings.Join(fields, " "))
+				}
+			}
+			if !slices.Equal(winner, tc.winner) {
+				t.Errorf("the winner row is %q, want %q", winner, tc.winner)
+			}
+			if !slices.Equal(speedups, tc.speedups) {
+				t.Errorf("the speedup rows are %q, want %q", speedups, tc.speedups)
+			}
+		})
 	}
 }
 

@@ -12,7 +12,7 @@ import (
 
 // sessionCallHold starts shard 1 on h with its apply goroutine parked, so no
 // entry proposed later can apply. setup runs before the hold. It returns the
-// function that ends the hold.
+// key of the held proposal and the function that ends the hold.
 func sessionCallHold(ctx context.Context, t *testing.T, h *Host, setup func()) (heldKey uint64, release func()) {
 	t.Helper()
 	machine := newHeldCountingSM(t)
@@ -76,7 +76,8 @@ func cancelSessionCallAfterHandOff(t *testing.T, h *Host, heldKey uint64, call f
 
 // TestSessionCalls_CancelledAfterHandOffReportMaybeApplied checks that a call
 // waiting for a session entry reports MaybeApplied when its caller gives up
-// after the entry was handed to Raft, and that the entry does take effect.
+// after the entry was handed to Raft, and that the entry does take effect
+// (for NewSession, only that the shard applies a later proposal).
 func TestSessionCalls_CancelledAfterHandOffReportMaybeApplied(t *testing.T) {
 	const clientID uint64 = 0x1202
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)

@@ -27,11 +27,10 @@ import (
 // purgeOldEpochs. hostMessageHandler.HandleSnapshot creates
 // Node.SnapshotSaveDir(index) for every snapshot it receives and reclaimed
 // none of them; Host.ImportSnapshot publishes a directory and never GC'd it.
-// A shard configured with SnapshotEntries == 0 — supported, documented, and the
-// out-of-the-box state since the field has no default — never runs saveSnapshot
-// at all, so a follower that repeatedly falls behind the leader's compaction
-// floor and catches up via InstallSnapshot accumulates one full state-machine
-// image per catch-up, forever.
+// A shard configured with SnapshotEntries == config.SnapshotsDisabled runs
+// saveSnapshot only for a requested snapshot, so without this call a follower
+// that repeatedly falls behind the leader's compaction floor and catches up via
+// InstallSnapshot accumulates one full state-machine image per catch-up, forever.
 //
 // The host-wide consequence is worse than disk: snapshotFloorScan.addNode folds
 // EVERY retained directory of EVERY loaded node into the minimum and

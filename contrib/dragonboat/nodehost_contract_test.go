@@ -125,11 +125,16 @@ func contractMTLSHost(t *testing.T, files testpki.Files, addr string) *NodeHost 
 	return nh
 }
 
+// contractSteadyID is the replica contractCluster.leader makes the leader.
+const contractSteadyID = 1
+
 // newContractCluster starts a three-replica shard whose leader keeps its
-// office however slow the machine is. Without CheckQuorum a leader cut off
-// from its followers does not step down, so a test may stop them and take
-// any time over its next step. With PreVote, and an election timeout of at
-// least a second, a follower that is short of CPU does not depose it.
+// office however slow the machine is. A leader cut off from its followers
+// steps down after its own election timeout, and replica contractSteadyID
+// has one of a minute, longer than any test here runs: once it leads, a test
+// may stop the followers and take its time over the next step. With PreVote,
+// and an election timeout of at least a second, a follower that is short of
+// CPU does not depose it.
 func newContractCluster(ctx context.Context, t *testing.T) *contractCluster {
 	t.Helper()
 	ca := testpki.NewCA(t)
@@ -148,11 +153,15 @@ func newContractCluster(ctx context.Context, t *testing.T) *contractCluster {
 	}
 	for id, nh := range c.hosts {
 		rec := c.sms[id]
+		electionRTT := uint64(50)
+		if id == contractSteadyID {
+			electionRTT = 3000
+		}
 		if err := nh.StartReplica(members, false, func(uint64, uint64) sm.IStateMachine { return rec }, config.Config{
 			ShardID:          contractShardID,
 			ReplicaID:        id,
 			MemberIdentities: identities,
-			ElectionRTT:      50,
+			ElectionRTT:      electionRTT,
 			HeartbeatRTT:     1,
 			PreVote:          true,
 		}); err != nil {
@@ -169,9 +178,11 @@ func newContractCluster(ctx context.Context, t *testing.T) *contractCluster {
 	return c
 }
 
-// leader waits for a leader that every replica agrees on.
+// leader waits until every replica agrees that contractSteadyID leads, and
+// returns it. Another replica that is elected first is asked to hand over.
 func (c *contractCluster) leader(ctx context.Context, t *testing.T) uint64 {
 	t.Helper()
+	var transferErr error
 	for {
 		var agreed uint64
 		ok := true
@@ -183,13 +194,16 @@ func (c *contractCluster) leader(ctx context.Context, t *testing.T) uint64 {
 			}
 			agreed = id
 		}
-		if ok && agreed != 0 {
+		if ok && agreed == contractSteadyID {
 			return agreed
+		}
+		if ok && agreed != 0 {
+			transferErr = c.hosts[agreed].RequestLeaderTransfer(contractShardID, contractSteadyID)
 		}
 		select {
 		case <-ctx.Done():
-			t.Fatal("no leader agreed by every replica before the deadline")
-		case <-time.After(10 * time.Millisecond):
+			t.Fatalf("replica %d is not the agreed leader before the deadline: last transfer error: %v", contractSteadyID, transferErr)
+		case <-time.After(50 * time.Millisecond):
 		}
 	}
 }
@@ -698,23 +712,21 @@ func TestContract_SyncGetSessionRefusedIsRejected(t *testing.T) {
 	}
 }
 
-// slowCloseSM is a state machine whose Close takes a second, so its
-// replica stays stopping for that long after StopShard returns.
-type slowCloseSM struct{ recordingSM }
-
-func (m *slowCloseSM) Close() error {
-	time.Sleep(time.Second)
-	return nil
-}
-
 // TestContract_SyncRemoveDataWaitsForStop checks SyncRemoveData against
 // dragonboat: a deadline is required, a running replica is refused with
 // ErrShardNotStopped, and a replica still stopping is waited for until
-// the removal succeeds.
+// the removal succeeds. StopShard returns only after the state machine's
+// Close, so the replica is still stopping while Close is held.
 func TestContract_SyncRemoveDataWaitsForStop(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), contractTimeout)
 	defer cancel()
-	nh := newSingleContractHost(ctx, t, func(uint64, uint64) sm.IStateMachine { return &slowCloseSM{} })
+	entered, release := make(chan struct{}), make(chan struct{})
+	nh := newSingleContractHost(ctx, t, func(uint64, uint64) sm.IStateMachine {
+		return &adapterBlockedCloseSM{entered: entered, release: release}
+	})
+	releaseClose := sync.OnceFunc(func() { close(release) })
+	// Runs before the host's own cleanup, which waits for this Close.
+	t.Cleanup(releaseClose)
 
 	if err := nh.SyncRemoveData(context.Background(), contractShardID, 1); !errors.Is(err, ErrDeadlineNotSet) {
 		t.Fatalf("SyncRemoveData without a deadline = %v, want ErrDeadlineNotSet", err)
@@ -722,10 +734,35 @@ func TestContract_SyncRemoveDataWaitsForStop(t *testing.T) {
 	if err := nh.SyncRemoveData(ctx, contractShardID, 1); !errors.Is(err, ErrShardNotStopped) {
 		t.Fatalf("SyncRemoveData on a running replica = %v, want ErrShardNotStopped", err)
 	}
-	if err := nh.StopShard(contractShardID); err != nil {
-		t.Fatalf("StopShard: %v", err)
+
+	stopped := make(chan error, 1)
+	go func() { stopped <- nh.StopShard(contractShardID) }()
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("StopShard did not call the state machine's Close")
 	}
-	if err := nh.SyncRemoveData(ctx, contractShardID, 1); err != nil {
-		t.Fatalf("SyncRemoveData while the replica stops = %v, want nil", err)
+	removed := make(chan error, 1)
+	go func() { removed <- nh.SyncRemoveData(ctx, contractShardID, 1) }()
+	// Long enough for several retries.
+	select {
+	case err := <-removed:
+		t.Fatalf("SyncRemoveData returned %v while the replica was still stopping", err)
+	case <-time.After(20 * removeDataRetryInterval):
+	}
+
+	releaseClose()
+	for _, call := range []struct {
+		name string
+		errC <-chan error
+	}{{"StopShard", stopped}, {"SyncRemoveData", removed}} {
+		select {
+		case err := <-call.errC:
+			if err != nil {
+				t.Errorf("%s after the state machine closed = %v, want nil", call.name, err)
+			}
+		case <-time.After(contractTimeout):
+			t.Errorf("%s did not return after the state machine closed", call.name)
+		}
 	}
 }

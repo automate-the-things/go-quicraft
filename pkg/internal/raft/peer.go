@@ -71,6 +71,10 @@ type Peer struct {
 	// worker goroutine.
 	membership *membership
 
+	// latest is the latest configuration in the log, committed or not, kept
+	// beside membership. No decision reads it. See latest_config.go.
+	latest *latestConfig
+
 	// membershipSnap is an atomic pointer to an immutable snapshot of
 	// the membership. It is published after every mutation to membership
 	// and read lock-free by the transport recv goroutine (IsMember) and
@@ -351,7 +355,10 @@ func NewPeer(cfg config.Config, logReader LogReader, globalRL *server.RateLimite
 	// (zero for the bootstrap entry, so the fold starts at index 1). Never
 	// above the commit index. Entries above the base are folded by the commit
 	// path, SetProcessedIndex and the campaign gates (advanceConfigFold).
+	p.latest = &latestConfig{p: p}
+	r.log.latest = p.latest
 	p.rebaseConfigFold(p.membership, configFoldBase(ms, logReader, r.log.committed))
+	p.latest.catchUp()
 
 	// Install the resolver the campaign gates consult. A bare raft (the
 	// adversarial harness, the state-machine unit tests) has no Peer, so no
@@ -1297,6 +1304,8 @@ func (p *Peer) SetWireWindow(w proto.WireWindow) error {
 	p.wire = w
 	p.membership.wire = p.wireWindow()
 	p.r.wire = p.membership.wire
+	// An entry outside the previous window can be usable in this one.
+	p.latest.rebuild()
 	if v := p.membership.wireVersion; v != 0 && !p.membership.wire.Accepts(v) {
 		return proto.ErrUnsupportedVersion
 	}
@@ -2111,13 +2120,12 @@ func (p *Peer) Commit(update proto.Update) error {
 	if p.configFault != nil {
 		return p.configFault
 	}
-	// Register durable state with the LogReader FIRST. These are the only
-	// fallible steps in Commit; running them before any marker advances
-	// keeps an error fully RE-DELIVERABLE — the processed marker has not
-	// moved, so entriesToApply() will offer the same batch again. If they
-	// ran after appliedTo, a failure here would strand committed entries
-	// that can never be re-emitted (the state machine would silently miss
-	// a range while the shard kept serving reads).
+	// Register durable state with the LogReader FIRST. Only a failure in
+	// these steps leaves the update RE-DELIVERABLE: the processed marker
+	// has not moved, so entriesToApply() will offer the same batch again.
+	// If they ran after appliedTo, a failure here would strand committed
+	// entries that can never be re-emitted (the state machine would
+	// silently miss a range while the shard kept serving reads).
 	if !update.Snapshot.IsEmpty() {
 		// Without this the LogReader keeps its initial empty range and
 		// subsequent Append calls for entries after the snapshot index
@@ -2136,9 +2144,9 @@ func (p *Peer) Commit(update proto.Update) error {
 		}
 	}
 
-	// Advance the processed marker before commitUpdate, which asserts
-	// that LastApplied <= processed. Everything from here on is
-	// infallible, so the update is guaranteed to reach the apply stage.
+	// Advance the processed marker before commitUpdate, which asserts that
+	// LastApplied <= processed. From here on only processConfigChanges can
+	// fail, and that failure is terminal for the shard.
 	configChanged := false
 	if len(update.CommittedEntries) > 0 {
 		lastProcessed := update.CommittedEntries[len(update.CommittedEntries)-1].Index

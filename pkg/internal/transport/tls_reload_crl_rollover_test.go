@@ -97,7 +97,7 @@ func TestReloadMTLS_CADropKeepsIssuerOfConfiguredCRL(t *testing.T) {
 	}
 
 	// The last old-CA session ends; the sweep after it releases every
-	// retained issuer no live session needs.
+	// retained issuer no live session and no loaded CRL needs.
 	d.tr.removeAndCloseConnection(d.conn.RemoteAddr().String(), "test")
 	d.tr.revokeCheckConnections()
 

@@ -127,14 +127,12 @@ func TestStartShard_RejectsWitnessOrObserverInMembers(t *testing.T) {
 //	join=false, self omitted -> SelfNotInMembersError
 //	join=true                -> nil, but the shard is marked JOINING
 //
-// and join=true was therefore the only form that worked. The joining marker is
-// cleared in exactly ONE place, the InstallSnapshot adopt branch; a caught-up
-// witness receives Replicate and never InstallSnapshot, so the marker was
-// PERMANENT for the process lifetime. That is not a cosmetic flag:
-// Node.IsMember then answers true for EVERY replica ID, which disables
-// per-shard message authorization and the handler's SourceAddress binding, and
-// Peer.Tick returns early, so the replica runs with no election timer and no
-// CheckQuorum. The gate against a misconfiguration was producing a worse one.
+// and join=true was therefore the only form that worked. While the shard runs,
+// the host's joining marker is cleared only by an accepted InstallSnapshot; a
+// caught-up witness receives Replicate and never InstallSnapshot, so
+// IsShardJoining keeps reporting an established replica as joining until the
+// shard is stopped. The raft peer's own joining flag is separate: it ends as
+// soon as the recovered membership lists the replica beside another member.
 //
 // The assertions are on those CONSEQUENCES, not merely on the returned error.
 func TestStartShard_NonVotingRestartWithRecoveredMembership(t *testing.T) {
@@ -212,8 +210,8 @@ func TestStartShard_NonVotingRestartWithRecoveredMembership(t *testing.T) {
 					"receives, so it would never clear")
 			}
 
-			// Consequence 2: per-shard message authorization must be ON. A
-			// joining peer answers IsMember true for every replica ID.
+			// Consequence 2: per-shard message authorization must be ON:
+			// IsMember answers from the recovered membership.
 			node := h.engine.GetNode(shardID)
 			if node == nil {
 				t.Fatal("engine node missing after the restart")
@@ -254,14 +252,14 @@ func TestStartShard_NonVotingRestartWithRecoveredMembership(t *testing.T) {
 // ONLY alongside a snapshot record — memdb.applyUpdate sets nd.membership
 // solely inside the u.Snapshot.Index > 0 branch, and waldb sources the
 // membership ReadState reports from the latest snapshot record. A replica with
-// a hard state and log entries but no snapshot therefore recovers NO membership
+// a hard state and log entries but no snapshot therefore has NO membership record
 // and was indistinguishable from a bootstrap, so the refusal fired on exactly
 // the replicas it was written to exempt:
 //
 //	join=false, self listed  -> NonVotingRoleInMembersError
 //	join=false, self omitted -> SelfNotInMembersError
-//	join=true,  self omitted -> nil, but the shard is marked JOINING — the
-//	                            permanent marker the gate exists to avoid
+//	join=true,  self omitted -> nil, but the shard is marked JOINING until
+//	                            a snapshot is installed or the shard stops
 //
 // This is not an exotic state. A witness stores no entry payloads and a young
 // shard may never reach SnapshotEntries at all, so "running, caught up, never
@@ -269,22 +267,21 @@ func TestStartShard_NonVotingRestartWithRecoveredMembership(t *testing.T) {
 // therefore PERSISTED STATE (snapshot record, hard state, or log entries), not
 // membership.
 //
-// # What the seeded membership does, and what repairs it
+// # Where the membership comes from
 //
-// This is the ONLY start form in which the caller's members map is both seeded
-// AND contains a replica the shard has since made non-voting. join=false forces
-// the operator to list SELF (SelfNotInMembersError otherwise), and the seed
-// writes every listed replica into proto.Membership.Addresses — the FULL VOTER
-// set. So the replica comes up a voter in its own membership, and so does every
-// other witness/observer the operator listed.
+// join=false forces the operator to list SELF (SelfNotInMembersError
+// otherwise), but the map does not become the membership: StartShard
+// reconstructs that from the EntryInitialMembership at index 1. Only when that
+// entry is not available does it seed the map, which writes every listed
+// replica into proto.Membership.Addresses — the FULL VOTER set.
 //
-// The repair is the committed AddWitness / AddNonVoting entry, still in the log
-// because config changes are compacted only behind a snapshot. The fixture
-// below therefore carries that entry, and the assertions are on the resulting
-// MEMBERSHIP — the roles and the ConfigChangeID — because that is what the
-// defect corrupted:
+// The role comes from the committed AddWitness / AddNonVoting entry, still in
+// the log because config changes are compacted only behind a snapshot. The
+// fixture below therefore carries both entries, and the assertions are on the
+// resulting MEMBERSHIP — the roles and the ConfigChangeID — because that is
+// what a seeded map corrupts:
 //
-//   - OBSERVER: silent and DURABLE. checkSelfRole compares only the WITNESS
+//   - OBSERVER: silent and DURABLE. checkSelfRole latches only on the WITNESS
 //     bit, so an observer seeded as a voter raises nothing at all. The replica
 //     runs a full state machine, reaches SnapshotEntries, and saveSnapshot
 //     persists the WRONG membership into LogDB; compaction then removes the
@@ -337,9 +334,8 @@ func TestStartShard_NonVotingRestartWithoutASnapshot(t *testing.T) {
 			// Entry 1 is the shard's founding configuration, which
 			// config-in-log commits before any other entry; entry 2 is the
 			// COMMITTED config change that gave this replica its non-voting
-			// role. Without entry 2 the fixture cannot exercise the repair the
-			// seeded membership depends on, and the subtest would pass over a
-			// membership nobody looked at.
+			// role. Without entry 2 the replica has no role in the membership
+			// the restart rebuilds.
 			if bsErr := db.SaveBootstrap(shardID, replicaID, logdb.Bootstrap{
 				Addresses: map[uint64]string{1: voterAddr},
 			}); bsErr != nil {
@@ -387,7 +383,8 @@ func TestStartShard_NonVotingRestartWithoutASnapshot(t *testing.T) {
 			defer func() { _ = h.StopShard(shardID) }()
 
 			// The consequence, not the error code: join=true was the only form
-			// that returned nil before, and it set a marker nothing clears.
+			// that returned nil before, and it set a marker that only an
+			// installed snapshot or a stop clears.
 			if h.IsShardJoining(shardID) {
 				t.Error("the restarted replica is marked joining; the marker is cleared " +
 					"only by an InstallSnapshot adopt, which a caught-up replica never " +
