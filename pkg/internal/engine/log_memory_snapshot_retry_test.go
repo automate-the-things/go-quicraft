@@ -85,7 +85,7 @@ func TestByteSnapshot_RemovalFailureRetriedWithNoNewApply(t *testing.T) {
 
 // A restarted on-disk state machine has its applied index seeded, but no
 // snapshot at it. Its stored log at the trigger still gets the snapshot that
-// frees it, from the shard trigger and from the host trigger.
+// frees it from the shard trigger, and a snapshot request from the host trigger.
 func TestByteTrigger_RestartedOnDiskStateWithNoSnapshot(t *testing.T) {
 	const trigger = 20_000
 	newRestarted := func(t *testing.T, p *snapshotPool) *Node {

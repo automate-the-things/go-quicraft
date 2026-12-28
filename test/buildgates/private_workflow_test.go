@@ -27,8 +27,8 @@ import (
 // .gitattributes export-ignores it, and fails t when rel is absent for any
 // other reason.
 //
-// The private forge and release workflow (the auto-merge workflow and the
-// release trust anchor) is export-ignored: it stays in the
+// The private forge and release workflow (the red-main revert and code-review
+// workflows and the release trust anchor) is export-ignored: it stays in the
 // private repository and is left out of every published export
 // (docs/release/public-releasability.md). A gate that reads one of those files
 // checks private machinery, so a published export has nothing for it to check,
@@ -74,8 +74,8 @@ func exportIgnoresExactly(t *testing.T, rel string) bool {
 }
 
 // TestPrivateWorkflowFilesAreExportIgnored keeps requirePrivateWorkflowFile
-// honest in the private repository: every file it may skip on is present here
-// AND export-ignored, so the skip can only ever fire in a published export.
+// honest: every file it may skip on is export-ignored, so a gate that reads
+// one skips in a published export instead of failing.
 func TestPrivateWorkflowFilesAreExportIgnored(t *testing.T) {
 	for _, rel := range []string{".release-allowed-signers"} {
 		if !exportIgnoresExactly(t, rel) {

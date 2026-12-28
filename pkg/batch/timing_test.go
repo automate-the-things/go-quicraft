@@ -14,9 +14,10 @@
 
 package batch
 
-// The branches here are otherwise reached only when a caller's context, Close
-// and the flush loop happen to interleave in one particular order. Each test
-// fixes that order instead of waiting for the scheduler to produce it.
+// The branches the AwaitResult and CallerGoneBeforePropose tests cover are
+// otherwise reached only when a caller's context, Close and the flush loop
+// happen to interleave in one particular order. Each of those tests fixes that
+// order instead of waiting for the scheduler to produce it.
 
 import (
 	"bytes"

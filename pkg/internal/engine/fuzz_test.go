@@ -23,7 +23,7 @@ import (
 )
 
 // snapshotMetaFuzzSeeds are the records the snapshot_meta tests use: a full
-// current record, a zero record, and the truncated and foreign shapes the
+// current record, a mostly zero record, and the truncated and foreign shapes the
 // parser must refuse.
 func snapshotMetaFuzzSeeds() [][]byte {
 	full := MarshalSnapshotMeta(SnapshotMeta{

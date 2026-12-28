@@ -318,9 +318,9 @@ func TestReleaseRefusesAnUnreadableTreeState(t *testing.T) {
 	}
 }
 
-// TestReleaseVersionIsOneWholeLine pins that every release target judges the
+// TestReleaseVersionIsOneWholeLine pins that release and release-candidate judge the
 // whole VERSION value (#1465): a value with a line break, or with text around
-// a valid version, is refused, though one of its lines is of the target's
+// a valid version, is refused, even when one of its lines is of the target's
 // form.
 func TestReleaseVersionIsOneWholeLine(t *testing.T) {
 	t.Parallel()

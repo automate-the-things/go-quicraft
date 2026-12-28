@@ -95,8 +95,8 @@ func TestE2E_SnapshotCatchUp_NewNode(t *testing.T) {
 	}
 	t.Logf("new node (replicaID=4) caught up with all 50 entries via snapshot")
 
-	// Propose 10 more entries and verify the new node receives them
-	// through normal log replication (post-snapshot).
+	// Propose 10 more entries and verify the new node receives them too,
+	// after its snapshot catch-up.
 	moreExpected := proposeNEntries(t, cluster, trackers, 1, 10, "post-snap")
 	t.Logf("proposed 10 additional entries after node join")
 

@@ -912,8 +912,8 @@ func TestDecodesPrevious(t *testing.T) {
 	// internalShadowsExternal is a test of the internal package with the
 	// name of the external package's decoding test and a passing subtest
 	// "old": both are compiled into one test binary, the internal one runs
-	// first, so it is reported as TestDecodesPrevious/old and the decoding
-	// one as TestDecodesPrevious#01/old.
+	// first, so its subtest is reported as TestDecodesPrevious/old and the
+	// decoding one as TestDecodesPrevious/old#01.
 	internalShadowsExternal = `package proto
 
 import "testing"
@@ -1048,8 +1048,8 @@ const (
 )
 
 // diskGateRepo is a throwaway git repository holding a copy of the disk gate
-// script, one fixture committed and tagged at diskGateBaseline, and a HEAD
-// commit on top.
+// script, with one fixture committed and tagged at diskGateBaseline. A case
+// commits its HEAD on top.
 type diskGateRepo struct {
 	t   *testing.T
 	dir string

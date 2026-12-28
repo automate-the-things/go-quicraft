@@ -35,8 +35,8 @@ func TestSessionValidity_NeverPreparedRefusesProposal(t *testing.T) {
 }
 
 // TestSessionValidity_RespondedToBound checks that RespondedTo equal to
-// SeriesID keeps the session valid and RespondedTo past SeriesID makes it
-// invalid.
+// SeriesID or past it makes the session invalid for a proposal, and that
+// RespondedTo below SeriesID keeps it valid.
 func TestSessionValidity_RespondedToBound(t *testing.T) {
 	s := NewSession(10, &testRNG{val: 500})
 	s.PrepareForPropose()

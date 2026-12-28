@@ -160,7 +160,7 @@ type InvocationCounter interface {
 
 // AEADProvider creates cipher.AEAD instances for a given algorithm and key.
 // The default SoftwareAEADProvider dispatches to the standard Go crypto
-// library. Consumers may inject hardware-backed implementations (e.g.,
+// library and golang.org/x/crypto. Consumers may inject hardware-backed implementations (e.g.,
 // go-xkms) via BarrierConfig.AEADProvider.
 //
 // TWO NONCE CONVENTIONS ARE SUPPORTED, and the returned AEAD declares which one
@@ -255,10 +255,10 @@ type SymmetricEncrypter interface {
 // that DecryptWithAAD fails when a different aad is supplied at decrypt time.
 //
 // DO NOT implement this interface on an encryptor that merely ACCEPTS an aad
-// argument and drops it. Advertising a binding that does not exist is strictly
-// worse than not advertising one: the barrier reports SupportsContextAAD, every
-// caller stops suppressing its context, RequireContextAAD passes at startup, and
-// the deployment believes it has splice/reorder protection it does not have. An
+// argument and drops it. The barrier probes the promise at Initialize and
+// Unseal, and an encryptor that fails the probe is treated as one without this
+// interface: SupportsContextAAD is false, a non-empty context is refused with
+// ErrHardwareMode, and RequireContextAAD refuses the setup. An
 // encryptor that cannot bind AAD must implement only SymmetricEncrypter, which
 // makes the barrier refuse non-empty contexts with ErrHardwareMode.
 type AADSymmetricEncrypter interface {

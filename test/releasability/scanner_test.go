@@ -36,10 +36,10 @@ const (
 	// classLabHost is a hostname belonging to the development fleet.
 	classLabHost class = "lab-host"
 
-	// classOwnerPath is a filesystem path that exists only on the owner's machine or network mount.
+	// classOwnerPath is a filesystem path under the lab's network mount.
 	classOwnerPath class = "owner-path"
 
-	// classOwnerAccount is the owner's account name outside a path.
+	// classOwnerAccount is the owner's account name, in a home path or on its own.
 	classOwnerAccount class = "owner-account"
 
 	// classInternalIdentity is an identity of the private development
@@ -155,7 +155,7 @@ var patterns = []pattern{
 	},
 	{
 		// Last on purpose: a match inside a span an earlier rule already
-		// reported (the account inside an owner path) is not reported twice.
+		// reported (the account inside an agent principal) is not reported twice.
 		class:    classOwnerAccount,
 		expr:     regexp.MustCompile(`(?i)\bjhahn\b`), // lab-string-ok: the account name this rule exists to find
 		needle:   "jhahn",                             // lab-string-ok: the account name this rule exists to find
@@ -189,7 +189,7 @@ func mayContainLabValue(content []byte) bool {
 	return false
 }
 
-// finding is one line that must change before this tree can be published.
+// finding is one matched value that must change before this tree can be published.
 type finding struct {
 	path     string // slash-separated, relative to the scan root
 	line     int    // 1-based, so the report is clickable
@@ -343,7 +343,7 @@ func scanContent(name string, content []byte, accepted map[class]bool) []finding
 }
 
 // within reports whether span lies inside a span already reported on its line,
-// so one value is reported once, by the most specific rule.
+// so a match inside an earlier rule's match is not reported again.
 func within(span []int, reported [][]int) bool {
 	for _, r := range reported {
 		if span[0] >= r[0] && span[1] <= r[1] {
@@ -395,8 +395,8 @@ func report(findings []finding) string {
 }
 
 // listError is returned when the published-file enumeration fails. The gate
-// reads the git index because that is the ship manifest, so a tree with no
-// index -- an extracted archive, a module cache entry -- cannot be gated, and
+// reads the git index because that is the ship manifest, so a tree outside a
+// git repository -- an extracted archive, a module cache entry -- cannot be gated, and
 // says so rather than reporting a clean tree.
 type listError struct {
 	root   string

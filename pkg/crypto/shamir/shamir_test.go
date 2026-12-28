@@ -333,9 +333,9 @@ func (zeroReader) Read(p []byte) (int, error) {
 
 // TestWipe asserts the shared wipe helper zeroes its argument. wipe delegates
 // to go-enclave's Wipe, whose zeroing is resistant to dead-store
-// elimination; every secret-derived scratch buffer in this package — including
-// the per-share raw buffer SplitBytes builds before base64-encoding it — goes
-// through it.
+// elimination; every secret-derived scratch buffer this package keeps on the
+// ordinary heap — including the per-share raw buffer SplitBytes builds before
+// base64-encoding it — goes through it.
 func TestWipe(t *testing.T) {
 	b := []byte{1, 2, 3, 4, 5}
 	wipe(b)
@@ -414,7 +414,7 @@ func TestSplitBytes_RoundTripsThroughCombineBytes(t *testing.T) {
 }
 
 // TestSplitBytes_RejectsInvalidParameters keeps the parameter contract
-// pinned for each invalid shape.
+// pinned for each invalid threshold and total and for an empty secret.
 func TestSplitBytes_RejectsInvalidParameters(t *testing.T) {
 	for _, tc := range []struct {
 		name      string

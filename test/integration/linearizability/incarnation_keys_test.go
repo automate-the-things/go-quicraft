@@ -167,8 +167,8 @@ func TestRestart_ProposalKeysDoNotCollideAcrossIncarnations(t *testing.T) {
 		stop      = make(chan struct{}) // closed to stop the proposers early
 	)
 	// A restarted follower refuses proposals until it knows the leader; it
-	// learns that from the leader's first AppendEntries, which the parked
-	// apply does not delay. Every proposer retries the honest refusals; an
+	// learns that from the leader's first AppendEntries or heartbeat, which
+	// the parked apply does not delay. Every proposer retries the honest refusals; an
 	// accepted proposal then sits pending -- the follower cannot apply it
 	// while parked -- so once all of them are in flight at once, all of
 	// them were registered during the replay. The gate is released then.

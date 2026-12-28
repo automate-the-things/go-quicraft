@@ -415,7 +415,7 @@ type raft struct {
 	// and commit-time config change application.
 	//
 	// The raft struct's remotes/observers/witnesses maps deliberately exclude
-	// self (quorum() adds the +1), so membership of self cannot be derived
+	// self (votingMembers adds it), so membership of self cannot be derived
 	// from them the way dragonboat's selfRemoved() derives it from r.remotes.
 	// This flag is that missing information.
 	//
@@ -843,9 +843,9 @@ func (r *raft) initRemotes(membership proto.Membership) {
 // local repair, only a different answer from those gates, which is why a
 // committed promotion takes effect in place. Deriving the role is also what
 // keeps it safe. startElection gates campaigning on r.isObserver while
-// quorum() and countVotes() size the voting set from the replicated membership
-// plus an unconditional +1 for self, so a replica the configuration lists as an
-// observer but that believes itself a voter computes quorumOf(V+1) over a real
+// votingMembers counts self unless it is an observer or not listed at all, so
+// a replica the configuration lists as an observer but that believes itself
+// a voter computes quorumOf(V+1) over a real
 // voting set of V, counts its own vote, and can win — two of them in the same
 // term. Taking the role from the configuration closes that by construction, and
 // it is the only guard: a voter grants its vote whatever role its own
@@ -2018,8 +2018,8 @@ func (r *raft) startElection() {
 		r.leaderID = noLeader
 		return
 	}
-	// A non-voting observer never campaigns: it is not in the voting set its
-	// own quorum() would count it in (see checkSelfRole). Same stale-leaderID
+	// A non-voting observer never campaigns: it is not in the voting set
+	// (votingMembers), so it has no vote to open a round with. Same stale-leaderID
 	// hazard as the pre-fold branch: an observer still answers RequestVote.
 	if r.isObserver {
 		r.leaderID = noLeader
@@ -2411,7 +2411,7 @@ func (r *raft) countVotes() (granted, rejected int) {
 			rejected++
 		}
 	}
-	if !r.selfRemoved {
+	if _, self := r.votingMembers(); self {
 		tally(r.replicaID)
 	}
 	for id := range r.remotes {
@@ -2431,7 +2431,8 @@ func (r *raft) countVotes() (granted, rejected int) {
 // election is decided. Returns true if a transition occurred.
 func (r *raft) checkElectionResult() bool {
 	result := r.tallyVotes()
-	q := quorum(r.remotes, r.witnesses)
+	n, _ := r.votingMembers()
+	q := quorumOf(n)
 	granted, _ := r.countVotes()
 	switch result {
 	case voteWon:
@@ -2497,8 +2498,11 @@ func (r *raft) checkElectionResult() bool {
 // configuration, so a mid-election membership change can never produce a
 // win on fewer votes than that configuration requires.
 func (r *raft) tallyVotes() voteResult {
-	q := quorum(r.remotes, r.witnesses)
-	totalVoters := numVotingMembers(r.remotes, r.witnesses)
+	totalVoters, _ := r.votingMembers()
+	if totalVoters == 0 {
+		return votePending // nobody to win or lose the round
+	}
+	q := quorumOf(totalVoters)
 	granted, rejected := r.countVotes()
 
 	if granted >= q {
@@ -2980,6 +2984,7 @@ func (r *raft) refuseBoundConfigChanges(entries []proto.Entry, rest error) ([]pr
 // tombstones, empty address, last-voter) live in membership.validate, which
 // validateProposedConfigChange prefers whenever a Peer installed it.
 func (r *raft) validateConfigChangePolicy(cc proto.ConfigChange) error {
+	votingCount, _ := r.votingMembers()
 	// The voting-member cap must be enforced HERE for every net-new voting
 	// member. This is the last gate before the entry enters the log on a
 	// follower-forwarded Propose, which bypasses the Host API's
@@ -2992,7 +2997,7 @@ func (r *raft) validateConfigChangePolicy(cc proto.ConfigChange) error {
 		_, isRemote := r.remotes[cc.ReplicaID]
 		_, isWitness := r.witnesses[cc.ReplicaID]
 		if !isRemote && !isWitness && cc.ReplicaID != r.replicaID {
-			if len(r.remotes)+len(r.witnesses)+1 >= maxVotingMembers {
+			if votingCount >= maxVotingMembers {
 				return ErrTooManyVotingMembers
 			}
 		}
@@ -3008,8 +3013,8 @@ func (r *raft) validateConfigChangePolicy(cc proto.ConfigChange) error {
 			return ErrTooManyWitnesses
 		}
 		if cc.RequireFullReplicaMajority && len(r.witnesses) > 0 {
-			fullReplicas := len(r.remotes) + 1 // + self
-			if fullReplicas < quorumOf(fullReplicas+len(r.witnesses)) {
+			fullReplicas := votingCount - len(r.witnesses)
+			if fullReplicas < quorumOf(votingCount) {
 				return ErrBreaksFullReplicaMajority
 			}
 		}
@@ -3024,7 +3029,7 @@ func (r *raft) validateConfigChangePolicy(cc proto.ConfigChange) error {
 			return ErrTooManyWitnesses
 		}
 		if r.requireFullReplicaMajority {
-			fullReplicas := len(r.remotes) + 1 // + self
+			fullReplicas := votingCount - len(r.witnesses)
 			if fullReplicas < quorumOf(fullReplicas+int(newWitnessCount)) {
 				return ErrBreaksFullReplicaMajority
 			}
@@ -3038,7 +3043,7 @@ func (r *raft) validateConfigChangePolicy(cc proto.ConfigChange) error {
 			// Removing a witness or observer never worsens the ratio.
 			return nil
 		}
-		fullReplicas := len(r.remotes) // + self - removed member
+		fullReplicas := votingCount - len(r.witnesses) - 1 // - removed member
 		if fullReplicas < quorumOf(fullReplicas+len(r.witnesses)) {
 			return ErrBreaksFullReplicaMajority
 		}
@@ -3821,6 +3826,10 @@ func (r *raft) handleAppendResp(msg proto.Message) error {
 // tryCommit attempts to advance the commit index based on quorum
 // replication. Uses a pre-allocated sort buffer.
 func (r *raft) tryCommit() bool {
+	n, self := r.votingMembers()
+	if n == 0 {
+		return false // no voting member, no majority
+	}
 	r.matched = r.matched[:0]
 	// The leader's own match is its DURABLE index (inmem.savedTo), not
 	// lastIndex(). lastIndex() includes entries that exist only in memory
@@ -3829,18 +3838,21 @@ func (r *raft) tryCommit() bool {
 	// contribution is not crash-safe — a power failure before the fsync
 	// then loses a committed entry. Commits blocked only on local
 	// durability are re-evaluated at the persistence edge in Peer.Commit.
-	r.matched = append(r.matched, r.log.inmem.savedTo)
+	// A leader the configuration does not list contributes no match.
+	if self {
+		r.matched = append(r.matched, r.log.inmem.savedTo)
+	}
 	for _, rm := range r.remotes {
 		r.matched = append(r.matched, rm.match)
 	}
 	// Witness matches (tracked via metadata-only Replicate acks) count toward
-	// the unified quorum; see util.go quorum() for the safety rationale.
+	// the unified quorum; see util.go quorumOf for the safety rationale.
 	for _, wm := range r.witnesses {
 		r.matched = append(r.matched, wm.match)
 	}
 	slices.Sort(r.matched)
-	q := quorum(r.remotes, r.witnesses)
-	mci := r.matched[len(r.matched)-q]
+	// n matches were appended, so n-quorumOf(n) is in range for every n >= 1.
+	mci := r.matched[n-quorumOf(n)]
 	oldCommit := r.log.committed
 	advanced := r.log.tryCommit(mci, r.term)
 	if advanced {
@@ -4883,15 +4895,18 @@ func (r *raft) hasValidLease() bool {
 	if !r.leaseRead || r.state != leader || r.remoteLastAck == nil || r.leaseDuration <= 0 {
 		return false
 	}
-	q := quorum(r.remotes, r.witnesses)
-	count := 1 // count self
+	n, self := r.votingMembers()
+	count := 0
+	if self {
+		count++
+	}
 	now := r.now()
 	for _, sent := range r.remoteLastAck {
 		if elapsed := now.Sub(sent); elapsed >= 0 && elapsed < r.leaseDuration {
 			count++
 		}
 	}
-	return count >= q
+	return count >= quorumOf(n)
 }
 
 // setTickInterval derives leaseDuration from the real duration of one tick:
@@ -5192,7 +5207,8 @@ func (r *raft) handleLeaderReadIndex(msg proto.Message) error {
 	// a heartbeat round-trip.
 	// The lease is evaluated once: it reads the clock, and the log line
 	// below would otherwise read it again on every fast-path read.
-	singleVoter := numVotingMembers(r.remotes, r.witnesses) == 1
+	n, self := r.votingMembers()
+	singleVoter := self && n == 1
 	leaseValid := !singleVoter && r.hasValidLease()
 	if singleVoter || leaseValid {
 		slog.Debug("read index fast path",
@@ -5237,17 +5253,16 @@ func (r *raft) handleLeaderReadIndex(msg proto.Message) error {
 	}
 
 	// Pre-set leader's self-ack at creation time. This avoids a redundant
-	// map lookup + bitwise OR on every checkReadIndexQuorum call. The
-	// leader always acks its own ReadIndex.
-	selfBitPos := r.replicaToBit[r.replicaID]
-	selfMask := uint64(1) << selfBitPos
+	// map lookup + bitwise OR on every checkReadIndexQuorum call. A leader
+	// the configuration does not list has no bit and acks nothing.
+	selfMask, selfAcks := r.selfReadIndexAck()
 	r.pendingReadIndex = append(r.pendingReadIndex, readIndexStatus{
 		key:      msg.Hint,
 		index:    r.log.committed,
 		from:     msg.From,
 		ctx:      r.readIndexCtx,
 		ackBits:  selfMask,
-		ackCount: 1,
+		ackCount: selfAcks,
 	})
 
 	slog.Debug("read index queued for heartbeat confirmation",
@@ -5420,8 +5435,9 @@ func (r *raft) checkReadIndexQuorum() {
 	// members (remotes + witnesses + self). Since witnesses vote in elections,
 	// the leadership confirmation quorum must overlap with every possible
 	// election-winning coalition to prevent stale reads after leadership change.
-	// Use the unified quorum (remotes + witnesses + leader) for linearizability.
-	q := quorum(r.remotes, r.witnesses)
+	// Use the unified quorum (votingMembers) for linearizability.
+	votingCount, _ := r.votingMembers()
+	q := quorumOf(votingCount)
 
 	// Compact resolved entries by overwriting with unresolved ones.
 	// Self-ack is pre-set at creation time in handleLeaderReadIndex,
@@ -5935,7 +5951,11 @@ func (r *raft) resetElectionTimeout() {
 // hasQuorumActive checks if a quorum of remotes (and witnesses) have
 // been active recently.
 func (r *raft) hasQuorumActive() bool {
-	activeCount := 1 // count self
+	n, self := r.votingMembers()
+	activeCount := 0
+	if self {
+		activeCount++
+	}
 	for _, rm := range r.remotes {
 		if rm.isActive() {
 			activeCount++
@@ -5946,13 +5966,17 @@ func (r *raft) hasQuorumActive() bool {
 			activeCount++
 		}
 	}
-	return activeCount >= quorum(r.remotes, r.witnesses)
+	return activeCount >= quorumOf(n)
 }
 
 // logQuorumStatus logs the current quorum health status. Called
 // periodically by the leader to provide visibility into cluster health.
 func (r *raft) logQuorumStatus() {
-	activeCount := 1 // count self
+	n, self := r.votingMembers()
+	activeCount := 0
+	if self {
+		activeCount++
+	}
 	for _, rm := range r.remotes {
 		if rm.isActive() {
 			activeCount++
@@ -5963,7 +5987,7 @@ func (r *raft) logQuorumStatus() {
 			activeCount++
 		}
 	}
-	q := quorum(r.remotes, r.witnesses)
+	q := quorumOf(n)
 	slog.Debug("quorum status",
 		"shard", r.shardID,
 		"replica", r.replicaID,
@@ -6035,14 +6059,16 @@ func (r *raft) invalidateLease() {
 }
 
 // votingBitCount returns how many ReadIndex ackBits positions this replica's
-// CURRENT voting set occupies: every remote, every witness, and self while it
-// holds a voting bit (see selfHoldsVotingBit).
+// CURRENT voting set needs: every remote, every witness, and one for self
+// unless it is an observer. It is a bound, not a majority: a replica the
+// configuration does not list keeps its position here, as votingBitsFor
+// counts it, although it holds no bit (selfHoldsVotingBit).
 // It is the exact quantity rebuildReplicaToBit is bounded by, factored out so
 // that the places which can GROW that set check the same number the place which
 // consumes it does.
 func (r *raft) votingBitCount() int {
 	n := len(r.remotes) + len(r.witnesses)
-	if r.selfHoldsVotingBit() {
+	if !r.isObserver {
 		n++
 	}
 	return n
@@ -6052,10 +6078,23 @@ func (r *raft) votingBitCount() int {
 // An observer holds no vote: it never leads, so it never collects ReadIndex
 // acks, and nothing ever acks into a bit of its own. Seating it anyway would
 // make an observer of a full 64-voter shard count 65 positions and fail a
-// shard whose voting set fits the word. Every other replica keeps bit 0, as
-// before: a leader always holds a vote, since setObserver steps a leader down.
+// shard whose voting set fits the word. Nor does a replica the configuration
+// does not list: the ReadIndex count (votingMembers) leaves it out, so its
+// acknowledgement must not be in the bits. A listed voter or witness holds
+// bit 0.
 func (r *raft) selfHoldsVotingBit() bool {
-	return !r.isObserver
+	_, self := r.votingMembers()
+	return self
+}
+
+// selfReadIndexAck returns this replica's own acknowledgement of a read: its
+// bit and a count of one, or neither when it holds no bit.
+func (r *raft) selfReadIndexAck() (mask uint64, acks int) {
+	pos, seated := r.replicaToBit[r.replicaID]
+	if !seated {
+		return 0, 0
+	}
+	return uint64(1) << pos, 1
 }
 
 // rebuildReplicaToBit constructs the replicaToBit mapping from the current
@@ -6132,14 +6171,9 @@ func (r *raft) rebuildReplicaToBit() error {
 	// Dropping recorded acks is safe: the pending heartbeat round keeps
 	// re-confirming and the entries simply take one more response each.
 	// Self is bit 0 while it holds a voting bit, matching the creation-time
-	// self-ack; a replica without one (an observer, which never leads) has no
-	// self-ack to keep.
-	var selfMask uint64
-	var selfAcks int
-	if pos, seated := r.replicaToBit[r.replicaID]; seated {
-		selfMask = uint64(1) << pos
-		selfAcks = 1
-	}
+	// self-ack; a replica without one (an observer, which never leads, or a
+	// leader the configuration does not list) has no self-ack to keep.
+	selfMask, selfAcks := r.selfReadIndexAck()
 	for i := range r.pendingReadIndex {
 		r.pendingReadIndex[i].ackBits = selfMask
 		r.pendingReadIndex[i].ackCount = selfAcks

@@ -950,7 +950,7 @@ func (b *Barrier) Unseal(ctx context.Context, strategy SealingStrategy, creds Cr
 		//
 		// In memory only: nothing has checked the loaded blob yet. The new time
 		// reaches storage with the claim or with a counted failure, and an
-		// Unseal that ends in neither writes nothing.
+		// Unseal refused before the claim with no failure counted writes nothing.
 		if elapsed < 0 {
 			b.lastFailedAt = b.timeNow()
 		} else if elapsed < b.backoffDelay() {
@@ -2420,11 +2420,15 @@ func (b *Barrier) reportVerifiedEpochLocked(epoch uint64) error {
 		return nil
 	}
 	if err := hook(epoch); err != nil {
+		// The one place that formats err: its text method may write to it, so the
+		// logging goroutine gets the text.
+		wrapped := fmt.Errorf("quicraft/seal: rotated to epoch %d, but the verified epoch hook failed: %w", epoch, err)
+		text := wrapped.Error()
 		supervise.LogContained(func() {
 			slog.Error("key rotated but the verified epoch hook failed; the embedder's epoch record is behind",
-				"epoch", epoch, "error", err)
+				"epoch", epoch, "error", text)
 		})
-		return fmt.Errorf("quicraft/seal: rotated to epoch %d, but the verified epoch hook failed: %w", epoch, err)
+		return wrapped
 	}
 	return nil
 }
@@ -2441,9 +2445,10 @@ func (b *Barrier) reportEpochDuringPanicLocked(epoch uint64) {
 			return
 		}
 		if value := recover(); value != nil {
+			text := diagnosticText(value)
 			supervise.LogContained(func() {
 				slog.Error("key rotated but the verified epoch hook panicked; the embedder's epoch record is behind",
-					"epoch", epoch, "panic", value)
+					"epoch", epoch, "panic", text)
 			})
 		}
 	}()
@@ -2453,7 +2458,9 @@ func (b *Barrier) reportEpochDuringPanicLocked(epoch uint64) {
 
 // rotateLocked is Rotate's body. It is factored out because Unseal must also be
 // able to rotate — see resolveInvocationBudget — while already holding b.mu.
-// The caller must hold the exclusive write lock.
+// Its records go through supervise.LogContained: the log handler is the
+// embedder's code, and under the lock its panic or its use of the barrier must
+// not reach the caller. The caller must hold the exclusive write lock.
 func (b *Barrier) rotateLocked(ctx context.Context) (uint64, error) {
 	if b.state != barrierUnsealed {
 		return 0, ErrBarrierSealed
@@ -2568,8 +2575,11 @@ func (b *Barrier) rotateLocked(ctx context.Context) (uint64, error) {
 	}
 	if perr := persist(cloneSealedRootKey(candidate)); perr != nil {
 		releaseSealed(dekPK, "rotated DEK")
-		slog.Error("key rotation aborted: sealed state not persisted; previous epoch remains active",
-			"from_epoch", oldEpoch, "to_epoch", newEpoch, "error", perr)
+		reason := diagnosticText(perr)
+		supervise.LogContained(func() {
+			slog.Error("key rotation aborted: sealed state not persisted; previous epoch remains active",
+				"from_epoch", oldEpoch, "to_epoch", newEpoch, "error", reason)
+		})
 		return 0, &StatePersistError{Op: "rotate", Epoch: newEpoch, Err: perr}
 	}
 
@@ -2606,19 +2616,41 @@ func (b *Barrier) rotateLocked(ctx context.Context) (uint64, error) {
 	// caller does not retry into yet another rotation.
 	if b.invocations != nil {
 		if rerr := b.invocations.Reset(); rerr != nil {
-			slog.Warn("key rotated but invocation counter reset failed; new key will re-rotate earlier (fail-safe)",
-				"from_epoch", oldEpoch, "to_epoch", newEpoch, "tracker", "invocation", "op", "reset", "error", rerr)
+			reason := diagnosticText(rerr)
+			supervise.LogContained(func() {
+				slog.Warn("key rotated but invocation counter reset failed; new key will re-rotate earlier (fail-safe)",
+					"from_epoch", oldEpoch, "to_epoch", newEpoch, "tracker", "invocation", "op", "reset", "error", reason)
+			})
 		}
 	}
 	if b.nonceTracker != nil {
 		if cerr := b.nonceTracker.Clear(); cerr != nil {
-			slog.Warn("key rotated but nonce tracker clear failed; stale nonces may be conservatively rejected (fail-safe)",
-				"from_epoch", oldEpoch, "to_epoch", newEpoch, "tracker", "nonce", "op", "clear", "error", cerr)
+			reason := diagnosticText(cerr)
+			supervise.LogContained(func() {
+				slog.Warn("key rotated but nonce tracker clear failed; stale nonces may be conservatively rejected (fail-safe)",
+					"from_epoch", oldEpoch, "to_epoch", newEpoch, "tracker", "nonce", "op", "clear", "error", reason)
+			})
 		}
 	}
 
-	slog.Info("key rotated", "from_epoch", oldEpoch, "to_epoch", newEpoch, "algorithm", b.config.Algorithm.String())
+	algorithm := b.config.Algorithm.String()
+	supervise.LogContained(func() {
+		slog.Info("key rotated", "from_epoch", oldEpoch, "to_epoch", newEpoch, "algorithm", algorithm)
+	})
 	return newEpoch, nil
+}
+
+// diagnosticText returns the text of v, an error or a recovered panic value of
+// the embedder's code, for a record that supervise.LogContained writes later: v
+// may change when it is formatted, so only the goroutine that got it formats it.
+// A text method that panics does not reach the caller.
+func diagnosticText(v any) (text string) {
+	defer func() {
+		if recover() != nil {
+			text = fmt.Sprintf("%T, whose text method panicked", v)
+		}
+	}()
+	return fmt.Sprint(v)
 }
 
 // raiseVerifiedEpochFloorLocked raises verifiedEpochFloor to epoch, an epoch a
@@ -3717,8 +3749,10 @@ func (b *Barrier) SetSealedRootKey(sealed *SealedRootKey) error {
 
 	// Restore brute-force backoff state from persistence. Zero values
 	// (from v1 sealed keys without these fields) result in no backoff,
-	// preserving backward compatibility.
+	// preserving backward compatibility. A blob without a failure time clears
+	// the one held from an earlier attempt, or the next claim would store it.
 	b.failedAttempts = sealed.FailedAttempts
+	b.lastFailedAt = time.Time{}
 	if sealed.LastFailedUnixNano > 0 {
 		b.lastFailedAt = time.Unix(0, sealed.LastFailedUnixNano)
 	}
