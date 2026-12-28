@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"math"
 	"os"
 	"path/filepath"
@@ -207,7 +208,6 @@ func TestAcked_LostEndHolds(t *testing.T) {
 	}
 }
 
-// ackedWorkloadHold is the hold the workload saves and clears.
 // ackedCrashOpen opens dir on cfs with the block and file size of the crash
 // tests.
 func ackedCrashOpen(cfs *crashFS, dir string) (*DB, error) {
@@ -302,6 +302,7 @@ func TestAcked_InterruptedHoldsKeepTheLostSegment(t *testing.T) {
 	}
 }
 
+// ackedWorkloadHold is the hold the workload saves and clears.
 var ackedWorkloadHold = logdb.LogHold{Index: 9, Term: 1, Cause: logdb.LogHoldCauseCommitAboveLog}
 
 // ackedWorkload runs every write path that moves the mark: batches on two WAL
@@ -654,6 +655,224 @@ func TestAcked_RepairMarksTheOtherShardsAtTheirEnd(t *testing.T) {
 	}
 }
 
+// unreadableFS fails every read of the file at path.
+type unreadableFS struct {
+	FS
+	path string
+}
+
+type unreadableFile struct{ File }
+
+var errAckedRead = errors.New("injected segment read failure")
+
+func (f unreadableFS) Open(name string) (File, error) {
+	file, err := f.FS.Open(name)
+	if err != nil || name != f.path {
+		return file, err
+	}
+	return unreadableFile{file}, nil
+}
+
+func (unreadableFile) ReadAt([]byte, int64) (int, error) { return 0, errAckedRead }
+
+// TestAcked_RepairOfADirectoryWithoutMarks repairs a shard of an rc.2 directory
+// whose own newest segment is damaged: corrupt under acknowledged records, or
+// unreadable above the corrupt one. Neither may stop the repair, and the next
+// open holds that shard alone.
+func TestAcked_RepairOfADirectoryWithoutMarks(t *testing.T) {
+	for name, tc := range map[string]struct {
+		corrupt    int // index of the corrupt segment, from the newest
+		unreadable bool
+	}{
+		"newest segment corrupt":                {corrupt: 0},
+		"newest segment unreadable above a cut": {corrupt: 1, unreadable: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			db := openAckedDB(t, dir, WithMaxFileSize(16*1024))
+			shard := db.getShard(1)
+			next := uint64(1)
+			for ; shard.activeSegmentID < 3; next++ {
+				saveAckedBatch(t, db, []uint64{1, 2, 17}, next, 1)
+			}
+			for range 4 {
+				saveAckedBatch(t, db, []uint64{1, 2, 17}, next, 1)
+				next++
+			}
+			closeLogHoldDB(t, db)
+			ackedRemoveMarks(t, DefaultFS(), dir)
+
+			segs := segmentPaths(t, DefaultFS(), ackedShardDir(dir))
+			damaged := segs[len(segs)-1-tc.corrupt]
+			raw, err := os.ReadFile(damaged)
+			if err != nil {
+				t.Fatal(err)
+			}
+			copy(raw[200:], bytes.Repeat([]byte{0xff}, 16))
+			if err := os.WriteFile(damaged, raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			opts := []Option{WithBlockSize(ackedBlockSize), WithMaxFileSize(16 * 1024)}
+			_, err = Open(dir, opts...)
+			var ce *SegmentCorruptionError
+			if !errors.As(err, &ce) || ce.ShardIndex != ackedWALShard || segmentFilename(ce.SegmentID) != filepath.Base(damaged) {
+				t.Fatalf("Open = %v, want *SegmentCorruptionError for %s", err, damaged)
+			}
+
+			repairOpts := opts
+			if tc.unreadable {
+				repairOpts = append(repairOpts, WithFS(unreadableFS{FS: DefaultFS(), path: segs[len(segs)-1]}))
+			}
+			target := RepairTarget{ShardIndex: ce.ShardIndex, SegmentID: ce.SegmentID, TruncateAt: ce.CleanEnd}
+			if _, err := Repair(dir, target, repairOpts...); err != nil {
+				t.Fatalf("Repair: %v", err)
+			}
+			if _, err := os.Stat(filepath.Join(dir, ackMarksFilename)); err != nil {
+				t.Fatalf("%s not published by the repair: %v", ackMarksFilename, err)
+			}
+
+			db = openAckedDB(t, dir, WithMaxFileSize(16*1024))
+			defer closeLogHoldDB(t, db)
+			wantShardHeld(t, db, logdb.LogHoldCauseRepair, true)
+		})
+	}
+}
+
+// TestAcked_UpgradeFlushesTheBytesTheMarkCounts upgrades a directory whose
+// last process was killed with bytes in the page cache only, and cuts the power
+// right after. The mark counts those bytes, so they must be flushed before it:
+// nothing acknowledged was lost and nothing may be held. With an empty segment
+// above them, recovery's own flush does not reach them.
+func TestAcked_UpgradeFlushesTheBytesTheMarkCounts(t *testing.T) {
+	for _, empty := range []bool{false, true} {
+		t.Run(fmt.Sprintf("empty segment above=%v", empty), func(t *testing.T) {
+			const root = "/mnt/acked-upgrade-tail"
+			dir := filepath.Join(root, "wal")
+			shardDir := ackedShardDir(dir)
+			cfs := newCrashFS(root)
+			db, err := ackedCrashOpen(cfs, dir)
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			saveAckedBatch(t, db, []uint64{1, 2, 17}, 1, 4)
+			shard := db.getShard(1)
+			last, flushed := shard.activeSegmentID, shard.activeSegment.genStart
+			// The process is killed here: db is never closed, and the sync mark
+			// it wrote after its last flush was never flushed itself.
+			ackedRemoveMarks(t, cfs, dir)
+			if empty {
+				f, err := cfs.OpenFile(filepath.Join(shardDir, segmentFilename(last+1)), os.O_CREATE|os.O_RDWR, 0o600)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := errors.Join(f.Sync(), f.Close(), syncDirFS(cfs, shardDir)); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			if _, err := ackedCrashOpen(cfs, dir); err != nil {
+				t.Fatalf("upgrade: %v", err)
+			}
+			if af := readAcked(t, cfs, shardDir); !af.valid || af.mark.seg != last || af.mark.off <= flushed {
+				t.Fatalf("mark %+v does not count the unflushed bytes past %d in segment %d; the test proves nothing",
+					af, flushed, last)
+			}
+			cfs.Crash()
+
+			if db, err = ackedCrashOpen(cfs, dir); err != nil {
+				t.Fatalf("open after the power loss: %v", err)
+			}
+			defer closeLogHoldDB(t, db)
+			if err := wantNoHolds(t, db); err != nil {
+				t.Fatalf("false hold: %v", err)
+			}
+		})
+	}
+}
+
+// TestAcked_UpgradeFlushFailureFailsOpen: when the bytes the first mark counts
+// cannot be flushed, the upgrade fails and publishes nothing.
+func TestAcked_UpgradeFlushFailureFailsOpen(t *testing.T) {
+	dir := t.TempDir()
+	db := openAckedDB(t, dir)
+	saveAckedBatch(t, db, []uint64{1}, 1, 4)
+	last := db.getShard(1).activeSegmentID
+	closeLogHoldDB(t, db)
+	ackedRemoveMarks(t, DefaultFS(), dir)
+	// recover flushes the empty segment above, settleAcked the one below it.
+	empty := filepath.Join(ackedShardDir(dir), segmentFilename(last+1))
+	if err := os.WriteFile(empty, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sfs := &syncFailFS{FS: DefaultFS(), only: segmentFilename(last)}
+	sfs.armed.Store(true)
+	bad, err := Open(dir, WithFS(sfs), WithBlockSize(ackedBlockSize), WithMaxFileSize(ackedMaxFile))
+	if err == nil {
+		_ = bad.Close()
+	}
+	if !errors.Is(err, errAckedSync) {
+		t.Fatalf("Open = %v, want the flush failure", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, ackMarksFilename)); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("%s after the failed upgrade: %v, want it absent", ackMarksFilename, err)
+	}
+	if af := readAcked(t, DefaultFS(), ackedShardDir(dir)); af.valid {
+		t.Fatalf("mark %+v written for bytes that were not flushed", af)
+	}
+}
+
+// TestAcked_EveryLostSegmentIsReported removes every segment of a shard
+// directory and keeps its mark. No replica is known there, so nothing can be
+// held, and Open says so at Error level. A new shard directory, whose mark is
+// at offset zero, is no loss.
+func TestAcked_EveryLostSegmentIsReported(t *testing.T) {
+	const report = "lost every segment"
+	dir := t.TempDir()
+	db := openAckedDB(t, dir)
+	saveAckedBatch(t, db, []uint64{1, 2, 17}, 1, 4)
+	closeLogHoldDB(t, db)
+	mark := readAcked(t, DefaultFS(), ackedShardDir(dir)).mark
+	removeAll := func() {
+		t.Helper()
+		for _, seg := range segmentPaths(t, DefaultFS(), ackedShardDir(dir)) {
+			if err := os.Remove(seg); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	reopen := func() string {
+		t.Helper()
+		var out bytes.Buffer
+		prev := slog.Default()
+		slog.SetDefault(slog.New(slog.NewTextHandler(&out, &slog.HandlerOptions{Level: slog.LevelError})))
+		defer slog.SetDefault(prev)
+		db := openAckedDB(t, dir)
+		defer closeLogHoldDB(t, db)
+		wantShardHeld(t, db, 0, false)
+		return out.String()
+	}
+
+	removeAll()
+	out := reopen()
+	for _, want := range []string{report, ackedShardDir(dir), fmt.Sprintf("mark_offset=%d", mark.off)} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("Open reported %q, want %q in it", out, want)
+		}
+	}
+
+	f, _, err := createAckedFile(DefaultFS(), ackedShardDir(dir), ackedMark{seg: mark.seg}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	removeAll()
+	if out := reopen(); strings.Contains(out, report) {
+		t.Fatalf("a mark at offset zero was reported as a loss: %q", out)
+	}
+}
+
 // TestAcked_InterruptedUpgradeNeverHolds cuts the power before every
 // filesystem operation of the Open that upgrades an rc.2 directory. The next
 // Open must finish the upgrade and hold nothing.
@@ -990,10 +1209,12 @@ func TestAcked_MarkWriteFailureAtStartupFailsOpen(t *testing.T) {
 	saveAckedBatch(t, db, []uint64{2}, 5, 1)
 }
 
-// syncFailFS fails every fsync of a segment while armed.
+// syncFailFS fails every fsync of a segment while armed, or of the segment
+// named only when that is set.
 type syncFailFS struct {
 	FS
 	armed atomic.Bool
+	only  string
 }
 
 type syncFailFile struct {
@@ -1013,14 +1234,12 @@ func (f *syncFailFS) OpenFile(name string, flag int, perm fs.FileMode) (File, er
 }
 
 func (f *syncFailFile) Sync() error {
-	if f.fs.armed.Load() && strings.HasSuffix(f.path, ".log") {
+	if f.fs.armed.Load() && strings.HasSuffix(f.path, ".log") && strings.HasSuffix(f.path, f.fs.only) {
 		return errAckedSync
 	}
 	return f.File.Sync()
 }
 
-// TestAcked_FailedBatchLeavesTheMark: a batch whose flush fails is never
-// acknowledged, so its mark is never written.
 // countFS counts the writes and flushes made through each file it opens.
 type countFS struct {
 	FS
@@ -1097,6 +1316,8 @@ func TestAcked_AppendBatchAddsNoFlush(t *testing.T) {
 	}
 }
 
+// TestAcked_FailedBatchLeavesTheMark: a batch whose flush fails is never
+// acknowledged, so its mark is never written.
 func TestAcked_FailedBatchLeavesTheMark(t *testing.T) {
 	dir := t.TempDir()
 	sfs := &syncFailFS{FS: DefaultFS()}
