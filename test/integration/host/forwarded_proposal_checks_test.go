@@ -69,8 +69,9 @@ func TestForwardedProposal_PayloadLimit(t *testing.T) {
 		return err == nil && known && id != 1
 	})
 
-	// Compressible on purpose: the payload is above the leader's limit both
-	// before and after Snappy, so the outcome does not hinge on compression.
+	// Compressible on purpose: the payload is above the leader's limit
+	// before Snappy and below it after, so the outcome shows that the limit
+	// applies to the uncompressed payload.
 	big := applyorder.EncodeKVPut("forwarded-big", strings.Repeat("a", 2*smallLimit))
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	//quicraft:direct-propose replica 1 is chosen as the forwarding follower above

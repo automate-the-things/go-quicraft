@@ -61,8 +61,8 @@ var (
 	makefilePath = filepath.Join("..", "..", "Makefile")
 
 	// The FIPS job runs in ci.yml's full tier (#293; ci-template v1.67): the
-	// merge queue, a push to main, a schedule run, a dispatch on main and a
-	// pull request labelled ci:full. CI Gate checks it as `full`.
+	// merge queue, a push to main, a schedule run, a dispatch on main or
+	// ci/deps-bump and a pull request labelled ci:full. CI Gate checks it as `full`.
 	fipsWorkflow = filepath.Join("..", "..", ".github", "workflows", "ci.yml")
 
 	// fipsModePattern captures the GODEBUG=fips140 mode as a WHOLE WORD. The
@@ -119,7 +119,7 @@ func readRepoFile(t *testing.T, path string) string {
 }
 
 // makeRecipe returns the recipe lines of a Makefile target: every line after
-// `name:` that begins with a tab, comments dropped. It fails if the target is
+// `name:` that begins with a tab, comments and @echo lines dropped. It fails if the target is
 // absent, so a renamed target fails here instead of vacuously passing.
 func makeRecipe(t *testing.T, makefile, name string) []string {
 	t.Helper()

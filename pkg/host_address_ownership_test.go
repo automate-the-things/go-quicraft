@@ -11,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jeremyhahn/go-quicraft/pkg/config"
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 	"github.com/jeremyhahn/go-quicraft/pkg/sm"
 )
@@ -105,15 +104,14 @@ func restartSingleVoterShard(t *testing.T, h *Host) {
 		t.Errorf("StopShard: %v", err)
 		return
 	}
-	scfg := testShardConfig(1, 1)
-	scfg.CheckQuorum = config.BoolPtr(false)
+	scfg := testSteadyShardConfig(1, 1)
 	if err := h.StartShard(map[uint64]string{1: "127.0.0.1:5000"}, false, testCreateFunc, scfg); err != nil {
 		t.Errorf("StartShard on the kept log: %v", err)
 		return
 	}
 	// The leader refuses a membership change until it has committed an entry of
 	// its new term, so being elected is not enough for the callers.
-	if !waitUntil(addressOwnerWait, func() bool {
+	if !campaignUntilLeader(h, 1, addressOwnerWait) || !waitUntil(addressOwnerWait, func() bool {
 		leader, _, ready, err := h.ShardReadReady(1)
 		return err == nil && ready && leader == 1
 	}) {
@@ -408,13 +406,12 @@ func startGatedShard(t *testing.T) (h *Host, gate *updateGateSM, open func()) {
 	open = sync.OnceFunc(func() { close(gate.release) })
 	h = newTestHost(t)
 	t.Cleanup(open)
-	scfg := testShardConfig(1, 1)
-	scfg.CheckQuorum = config.BoolPtr(false)
+	scfg := testSteadyShardConfig(1, 1)
 	if err := h.StartShard(map[uint64]string{1: "127.0.0.1:5000"}, false,
 		func(_, _ uint64) interface{} { return gate }, scfg); err != nil {
 		t.Fatalf("StartShard: %v", err)
 	}
-	waitForLeader(t, h, 1)
+	electSteadyLeader(t, h, 1)
 	return h, gate, open
 }
 
@@ -517,14 +514,13 @@ func TestAddressOwner_RemovalReleasesConnectionAfterRollback(t *testing.T) {
 	gate := &updateGateSM{entered: make(chan struct{}, 8), release: make(chan struct{})}
 	open := sync.OnceFunc(func() { close(gate.release) })
 	t.Cleanup(open)
-	scfg := testShardConfig(1, 1)
-	scfg.CheckQuorum = config.BoolPtr(false)
+	scfg := testSteadyShardConfig(1, 1)
 	scfg.MemberIdentities = map[uint64]string{1: c.ids[1]}
 	if err := h.StartShard(map[uint64]string{1: c.nodes[0].addr}, false,
 		func(_, _ uint64) interface{} { return gate }, scfg); err != nil {
 		t.Fatalf("StartShard: %v", err)
 	}
-	waitForLeader(t, h, 1)
+	electSteadyLeader(t, h, 1)
 	ns := testLoadNode(h, 1)
 	ctx, cancel := context.WithTimeout(context.Background(), 4*addressOwnerWait)
 	defer cancel()

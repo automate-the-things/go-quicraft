@@ -324,6 +324,25 @@ func TestAPICheckGate(t *testing.T) {
 		}
 	})
 
+	// A version that honours no approval still refuses a leftover one.
+	for _, tc := range []struct{ base, version string }{
+		{"v1.0.0-rc.1", "1.0.0"},
+		{"v1.1.0-rc.1", "1.1.1-rc.1"},
+		{"v1.0.0", "1.0.1"},
+		{"v1.0.0-rc.1", "2.0.0"},
+	} {
+		t.Run("leftover approval with VERSION "+tc.version+" against "+tc.base+" fails", func(t *testing.T) {
+			t.Parallel()
+			r := newAPIGateRepo(t, tc.base)
+			r.write("VERSION", tc.version+"\n")
+			r.write("scripts/api-approved.txt", tc.base+" example.com/apigate - Planted: removed\n")
+			code, out := r.run(apidiff)
+			if code != 1 || !strings.Contains(out, "\nexample.com/apigate - Planted: removed\n") || !strings.Contains(out, "not reported") {
+				t.Fatalf("exit %d, want 1 naming the leftover approval:\n%s", code, out)
+			}
+		})
+	}
+
 	t.Run("unlistable base fails closed", func(t *testing.T) {
 		t.Parallel()
 		r := newAPIGateRepo(t, "v1.0.0")
@@ -340,7 +359,8 @@ func TestAPICheckGate(t *testing.T) {
 	})
 
 	// The first stable version is v1.1.0: every pre-release up to v1.1.0
-	// honours an approval, and no final version or later pre-release does.
+	// honours an approval against a base that is one too, and no final version
+	// or later pre-release does.
 	for _, tc := range []struct {
 		base, version string
 		honoured      bool

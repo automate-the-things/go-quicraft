@@ -392,7 +392,8 @@ func runEvidence(t *testing.T, stubs evidenceStubs) (evidenceJob, error) {
 
 // TestCandidateEvidenceRun pins what makes a job pass and what fails it: a
 // verdict other than Ok, a case with no verdict, a suite that skipped, checked
-// nothing, failed or hung each fail the job, with the command to replay.
+// nothing, failed or hung each fail the job. A suite that failed in a round is
+// named with the command to replay it.
 func TestCandidateEvidenceRun(t *testing.T) {
 	t.Parallel()
 	t.Run("passes", func(t *testing.T) {
@@ -556,6 +557,7 @@ func TestCandidateEvidenceSuitesExist(t *testing.T) {
 // missing, doubled, unreadable or failed job, repeated seeds, another commit,
 // too few hours or a suite that never ran says fail.
 func TestCandidateEvidenceRecordFails(t *testing.T) {
+	t.Parallel()
 	const commit = "0123456789012345678901234567890123456789"
 	for _, tc := range []struct {
 		name   string

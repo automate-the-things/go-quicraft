@@ -68,6 +68,13 @@ json.dump(r, open(path, "w"))
 '''
 DOCKER = '#!/bin/sh\necho "docker $*" >> "$STUB_DIR/calls"\n[ -z "$DOCKER_FAIL" ]\n'
 
+# git_fixture_test.go's gitFixtureSettings: a push can start a detached
+# maintenance run on the receiving side, which goes on writing below the
+# directory while it is removed. The environment does not reach that side, so
+# they go into the bare repository's own configuration file.
+GIT_FIXTURE_SETTINGS = (("gc.auto", "0"), ("gc.autoDetach", "false"),
+                        ("maintenance.auto", "false"), ("receive.autogc", "false"))
+
 failures = []
 
 
@@ -90,6 +97,8 @@ class Repo:
                     "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com",
                     "RELEASE_MODULES": "sdk/go", "RELEASE_IMAGES": "ghcr.io/o/r/x"}
         subprocess.run(["git", "init", "-q", "--bare", "-b", "main", self.bare], check=True, env=self.env)
+        for key, value in GIT_FIXTURE_SETTINGS:
+            subprocess.run(["git", "config", "--file", os.path.join(self.bare, "config"), key, value], check=True, env=self.env)
         subprocess.run(["git", "init", "-q", "-b", "main", self.work], check=True, env=self.env)
         self.git("remote", "add", "origin", self.bare)
         with open(os.path.join(self.work, "VERSION"), "w") as f:

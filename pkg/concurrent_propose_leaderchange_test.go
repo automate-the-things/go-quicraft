@@ -35,7 +35,7 @@ import (
 //   - maybe: the leader's apply is held at a gate and proposals queue
 //     behind it (a host whose apply is held replicates no new entries);
 //     both followers are stopped, the leader steps down on CheckQuorum,
-//     and cancelling the held calls fails them MaybeApplied.
+//     and that leader loss fails the held calls MaybeApplied.
 //
 // The cluster is then drained and checked with the same bounds as the
 // workload test: the gate key, whose apply was reached, is applied exactly
@@ -45,7 +45,8 @@ import (
 // Leadership can also move on its own on a loaded host. The acked proposals
 // find the leader again; once the single gate key has been proposed it cannot
 // be proposed again, so a leader lost before its apply is held ends that run,
-// checked with the same bounds, and a new cluster starts over.
+// checked with the same bounds (the gate key exactly once if its apply was
+// reached, at most once if not), and a new cluster starts over.
 func TestConcurrentPropose_LeaderChangeHitsEveryOutcomeClass(t *testing.T) {
 	const attempts = 5
 	for range attempts {
@@ -156,6 +157,15 @@ func concurrentProposeOutcomeRun(t *testing.T) bool {
 			t.Errorf("SyncPropose(%s): %v", key, err)
 		}
 		concurrentProposeVerify(ctx, t, c, out, []string{concurrentProposeGateKey})
+		// The select takes either branch when the apply was reached and the
+		// call has also failed, so the branch does not say whether the gate
+		// key was committed. The verify restarted every host with the gate
+		// open, so no apply from before the restart can still reach it.
+		select {
+		case <-c.gate.reached:
+			concurrentProposeGateKeyAppliedOnce(t, c)
+		default:
+		}
 		for i, h := range c.hosts {
 			if err := h.Close(); err != nil {
 				t.Errorf("Close[%d]: %v", i, err)
@@ -229,13 +239,21 @@ func concurrentProposeOutcomeRun(t *testing.T) bool {
 	}
 
 	concurrentProposeVerify(ctx, t, c, out, heldKeys)
-	// The gate key reached the old leader's apply, so it was committed.
+	concurrentProposeGateKeyAppliedOnce(t, c)
+	return true
+}
+
+// concurrentProposeGateKeyAppliedOnce fails the test unless every replica
+// applied the gate key exactly once. It holds only for a run whose gate was
+// reached: the key was then in the leader's apply, so it was committed. Call
+// it after concurrentProposeVerify, once the replicas have converged.
+func concurrentProposeGateKeyAppliedOnce(t *testing.T, c *concurrentProposeCluster) {
+	t.Helper()
 	for id := uint64(1); id <= 3; id++ {
 		if n := c.machine(id).snapshot()[concurrentProposeGateKey]; n != 1 {
 			t.Errorf("replica %d applied committed gate key %d times, want 1", id, n)
 		}
 	}
-	return true
 }
 
 // concurrentProposeVerify drains the cluster and checks every recorded
@@ -315,8 +333,7 @@ func concurrentProposeProbeReachedStoppedLeader(t *testing.T, c *concurrentPropo
 // TestConcurrentPropose_ProposalToStoppedFormerLeader is the regression for
 // a proposal forwarded to a leader that is gone by the time the replicas are
 // compared (#928 review, finding 1). No test hook delays a single forwarded
-// message (the only hook is testHookTryRecycle, pkg/requeststate.go; HostOptions
-// inject no transport), so the leader's host is stopped instead: a follower
+// message, so the leader's host is stopped instead: a follower
 // that still names it forwards the proposals to it, the survivors elect a new
 // leader, and the drain's restart brings the stopped host back from its WAL.
 // Each orphaned proposal is then applied at most once, the same number of

@@ -10,6 +10,6 @@
   previous build still connects: it is offered no ticket, and the tickets it
   issues are not kept. Two members still on the previous build go on resuming
   sessions with each other until one of them is upgraded; no operator step is
-  needed. With no resumed session there is no early data, so
-  `TransportConfig.Enable0RTT` has no effect; it is still accepted. The row `member-connection-close`
+  needed. With no resumed session there is no early data, and
+  `TransportConfig.Enable0RTT` is removed. The row `member-connection-close`
   is shipped.

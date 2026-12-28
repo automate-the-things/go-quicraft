@@ -45,8 +45,8 @@ func TestSwapBuffer_BufferReuse(t *testing.T) {
 		t.Fatalf("first swap: expected 5 items, got %d", len(first))
 	}
 
-	// Second cycle: populate and swap. The write buffer should reuse
-	// the backing array from the first swap's result.
+	// Second cycle: populate and swap. The first swap allocated this write
+	// buffer; the second makes the first result's backing array the next one.
 	for i := range 3 {
 		sb.Add(i + 100)
 	}
@@ -60,7 +60,7 @@ func TestSwapBuffer_BufferReuse(t *testing.T) {
 		}
 	}
 
-	// Third cycle: verify data integrity after multiple reuses.
+	// Third cycle: verify data integrity in the reused backing array.
 	sb.Add(999)
 	third := sb.Swap()
 	if len(third) != 1 || third[0] != 999 {

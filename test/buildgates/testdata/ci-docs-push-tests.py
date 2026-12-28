@@ -46,6 +46,13 @@ PATTERN = re.search(r"^  DOCS_ONLY_PATTERN: '(.*)'$", CI, re.M).group(1)
 TESTED = re.search(r"^  DOCS_TESTED_PATTERN: '(.*)'$", CI, re.M).group(1)
 HEAD_ENV, DIFF = step(CI, "Is every changed file docs or markdown?")
 
+# git_fixture_test.go's gitFixtureSettings: a push can start a detached
+# maintenance run on the receiving side, which goes on writing below the
+# directory while it is removed. The environment does not reach that side, so
+# they go into the bare repository's own configuration file.
+GIT_FIXTURE_SETTINGS = (("gc.auto", "0"), ("gc.autoDetach", "false"),
+                        ("maintenance.auto", "false"), ("receive.autogc", "false"))
+
 # ---- D: the diff step ----------------------------------------------------------
 with tempfile.TemporaryDirectory() as root:
     env = {"PATH": os.environ["PATH"], "HOME": root, "GIT_CONFIG_NOSYSTEM": "1",
@@ -57,6 +64,8 @@ with tempfile.TemporaryDirectory() as root:
         return subprocess.run(["git", *a], cwd=cwd, env=env, check=True, capture_output=True, text=True).stdout.strip()
 
     subprocess.run(["git", "init", "-q", "--bare", "-b", "main", bare], check=True, env=env)
+    for key, value in GIT_FIXTURE_SETTINGS:
+        subprocess.run(["git", "config", "--file", os.path.join(bare, "config"), key, value], check=True, env=env)
     subprocess.run(["git", "init", "-q", "-b", "main", work], check=True, env=env)
     git("remote", "add", "origin", bare)
     git("config", "uploadpack.allowAnySHA1InWant", "true", cwd=bare)

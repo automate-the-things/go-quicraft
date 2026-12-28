@@ -36,7 +36,10 @@ func (d *dropTypeDeliverer) DeliverMessage(shardID uint64, msg proto.Message) bo
 }
 
 // newDropTypeCluster is a filteredCluster with a dropTypeDeliverer in front of
-// every host's engine, armed with dropType before any shard starts.
+// every host's engine, armed with dropType before any shard starts. The shard's
+// election timeout is closeHandoffElectionRTT, one second: its tests need a
+// leader that stays, and with the default of 100ms a stall of a loaded machine
+// elects another one.
 func newDropTypeCluster(t *testing.T, dropType uint64) (*transferCluster, []*dropTypeDeliverer) {
 	t.Helper()
 	drops := make([]*dropTypeDeliverer, 3)
@@ -44,8 +47,52 @@ func newDropTypeCluster(t *testing.T, dropType uint64) (*transferCluster, []*dro
 		drops[i] = &dropTypeDeliverer{engineDeliverer: eng}
 		drops[i].dropType.Store(dropType)
 		return drops[i]
-	}, nil)
+	}, func(scfg *config.Config) { scfg.ElectionRTT = closeHandoffElectionRTT })
 	return c, drops
+}
+
+// leadershipMoved reports whether any replica's Raft names another leader or
+// term than the given pair. It asks Raft and not the host's view: the view is
+// updated after Raft has refused the reads of a lost leadership, so right after
+// such a refusal it can still name the old leader.
+func (c *transferCluster) leadershipMoved(leaderID, term uint64) bool {
+	for _, h := range c.hosts {
+		if id, tm := h.engine.GetNode(transferShard).LeaderAndTerm(); id != leaderID || tm != term {
+			return true
+		}
+	}
+	return false
+}
+
+// readWithLeaderUnmoved does a SyncRead on the host reader picks for the agreed
+// leader and returns its duration and error. A read during which the leader or
+// the term changed says nothing about a leader that stays, so it is repeated,
+// for up to transferWait. Every other read is returned, whatever its error: an
+// ErrNotLeader from a replica that all still name as leader in the same term is
+// a wrong answer. So is a served read, with or without a change.
+func (c *transferCluster) readWithLeaderUnmoved(reader func(leaderID uint64) *Host, ttl time.Duration) (time.Duration, error) {
+	c.t.Helper()
+	for deadline := time.Now().Add(transferWait); ; {
+		leaderID, term := c.agreedLeader(transferWait)
+		ctx, cancel := context.WithTimeout(context.Background(), ttl)
+		start := time.Now()
+		_, err := reader(leaderID).SyncRead(ctx, transferShard, []byte("absent"))
+		took := time.Since(start)
+		cancel()
+		if readServed(err) || !c.leadershipMoved(leaderID, term) {
+			return took, err
+		}
+		if time.Now().After(deadline) {
+			c.t.Fatalf("the leader changed during every read for %v, last error: %v", transferWait, err)
+		}
+	}
+}
+
+// readServed reports whether err is the outcome of a served read: an answer
+// about the key, present or not.
+func readServed(err error) bool {
+	var absent *kv.KeyNotFoundError
+	return err == nil || errors.As(err, &absent)
 }
 
 // handlerGate is a PeerVerifier that accepts every peer, but only once it is
@@ -131,9 +178,7 @@ func awaitSyncReadServed(t *testing.T, h *Host, what string) {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
 		_, err = h.SyncRead(ctx, transferShard, []byte("absent"))
-		// An answer about the key, present or not, is a served read.
-		var absent *kv.KeyNotFoundError
-		return err == nil || errors.As(err, &absent)
+		return readServed(err)
 	}) {
 		t.Fatalf("%s: SyncRead was never served, last error: %v", what, err)
 	}
@@ -145,18 +190,13 @@ func awaitSyncReadServed(t *testing.T, h *Host, what string) {
 // same reads are served.
 func TestHost_SyncRead_NewLeaderNotReady_PublicError(t *testing.T) {
 	c, drops := newDropTypeCluster(t, proto.Replicate)
-	leaderID, _ := c.agreedLeader(transferWait)
-	readers := map[string]*Host{
-		"leader":   c.hosts[leaderID-1],
-		"follower": c.hosts[leaderID%3],
+	readers := map[string]func(leaderID uint64) *Host{
+		"leader":   func(leaderID uint64) *Host { return c.hosts[leaderID-1] },
+		"follower": func(leaderID uint64) *Host { return c.hosts[leaderID%3] },
 	}
 	const readTTL = 3 * time.Second
-	for name, h := range readers {
-		ctx, cancel := context.WithTimeout(context.Background(), readTTL)
-		start := time.Now()
-		_, err := h.SyncRead(ctx, transferShard, []byte("absent"))
-		took := time.Since(start)
-		cancel()
+	for name, reader := range readers {
+		took, err := c.readWithLeaderUnmoved(reader, readTTL)
 		if !errors.Is(err, ErrReadIndexNotReady) {
 			t.Errorf("SyncRead on the %s before a commit in the term: err = %v, want ErrReadIndexNotReady", name, err)
 			continue
@@ -171,8 +211,9 @@ func TestHost_SyncRead_NewLeaderNotReady_PublicError(t *testing.T) {
 	for _, d := range drops {
 		d.dropType.Store(notDropping)
 	}
-	for name, h := range readers {
-		awaitSyncReadServed(t, h, name+" after replication resumed")
+	leaderID, _ := c.agreedLeader(transferWait)
+	for name, reader := range readers {
+		awaitSyncReadServed(t, reader(leaderID), name+" after replication resumed")
 	}
 }
 

@@ -37,9 +37,6 @@ import (
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 )
 
-// newEngineNodeWithMembership creates an engine.Node with a real raft.Peer
-// whose membership includes the specified voters. This enables per-shard
-// authorization tests where IsMember returns accurate results.
 // newEngineNodeWithFullMembership builds a node from a complete proto.Membership
 // so tests can seed Removed tombstones as well as voters.
 func newEngineNodeWithFullMembership(t *testing.T, shardID, replicaID uint64, ms proto.Membership) *engine.Node {
@@ -58,6 +55,9 @@ func newEngineNodeWithFullMembership(t *testing.T, shardID, replicaID uint64, ms
 	return engine.NewNode(peer, nil, lr, cfg, nil, t.TempDir(), nil)
 }
 
+// newEngineNodeWithMembership creates an engine.Node with a real raft.Peer
+// whose membership includes the specified voters. This enables per-shard
+// authorization tests where IsMember returns accurate results.
 func newEngineNodeWithMembership(t *testing.T, shardID, replicaID uint64, voters map[uint64]string) *engine.Node {
 	t.Helper()
 	ldb := memdb.New()
@@ -202,12 +202,12 @@ const (
 // snap.Membership, so a chunk with an EMPTY Membership is a shape no sender
 // produces. Delivering one is not inert — HandleSnapshot forwards it to raft as
 // the InstallSnapshot's Snapshot.Membership, raft.Peer.Handle adopts it
-// wholesale on the restore path (p.membership = newMembership(ss.Membership)),
+// wholesale when raft accepts the snapshot (rebaseConfigFold),
 // and the sender the fixture authorized is then a replica the committed
 // configuration does not name. Every later receive from it is refused
-// unknown_member. That adoption happens on the engine worker, ASYNCHRONOUSLY to
-// the HandleSnapshot that queued it, so a test that delivers an empty
-// membership and then authorizes anything else is a race, not a failure.
+// unknown_member. That adoption happens on the engine worker, and
+// HandleSnapshot waits for raft's verdict on it, so it is in place when an
+// accepted receive returns.
 // snapshot_durability_test.go's recvFixture carries the same guard.
 func snapshotPathMembership(localReplicaID, fromReplicaID uint64) proto.Membership {
 	addrs := map[uint64]string{
@@ -240,11 +240,6 @@ func authorizeSnapshotPath(t *testing.T, eng *engine.Engine, h *Host, shardID, l
 	h.registry.Register(shardID, fromReplicaID, fromAddr)
 }
 
-// TestHostMessageHandler_HandleSnapshot_ShardNotLoaded verifies that a
-// snapshot for a shard that is not loaded locally is rejected (fail
-// closed): without a loaded node there is no membership to authorize the
-// sender against, and persisting the snapshot would poison a later
-// StartShard.
 // TestHostMessageHandler_HandleSnapshot_SenderIdentityNotBound verifies
 // that a snapshot whose claimed From identity is not covered by the
 // sending connection's verified TLS certificate is rejected, even when
@@ -282,7 +277,8 @@ func TestHostMessageHandler_HandleSnapshot_SenderIdentityNotBound(t *testing.T) 
 		{ShardID: 1, ReplicaID: 1, From: 2, Index: 100, Term: 5, ChunkID: 0, ChunkCount: 1, Data: []byte("x")},
 	}
 
-	// Certificate does not cover the claimed sender's address.
+	// The connection presents no node identity, so it is not the one the
+	// membership binds to the claimed sender.
 	denyAll := transport.PeerAuth{AuthorizesAddress: func(string) bool { return false }}
 	err := handler.HandleSnapshot(chunks, denyAll)
 	var authErr *UnauthorizedMessageError
@@ -290,7 +286,7 @@ func TestHostMessageHandler_HandleSnapshot_SenderIdentityNotBound(t *testing.T) 
 		t.Fatalf("expected UnauthorizedMessageError for unbound identity, got %T: %v", err, err)
 	}
 
-	// A nil senderAuthorized callback must also be treated as unauthorized.
+	// The zero PeerAuth must also be treated as unauthorized.
 	err = handler.HandleSnapshot(chunks, transport.PeerAuth{})
 	if !errors.As(err, &authErr) {
 		t.Fatalf("expected UnauthorizedMessageError for nil callback, got %T: %v", err, err)
@@ -646,7 +642,6 @@ func TestBuildTransportConfig_MapsAllFields(t *testing.T) {
 		ListenAddress: "0.0.0.0:4001",
 		DeploymentID:  42,
 		TransportConfig: config.TransportConfig{
-			Enable0RTT:                    true,
 			StreamPoolSize:                32,
 			MaxStreamPoolSize:             512,
 			MaxSnapshotReceiveRate:        100 * 1024 * 1024,
@@ -666,9 +661,6 @@ func TestBuildTransportConfig_MapsAllFields(t *testing.T) {
 	}
 	if tc.DeploymentID != 42 {
 		t.Fatalf("DeploymentID: got %d, want %d", tc.DeploymentID, 42)
-	}
-	if tc.Enable0RTT != true {
-		t.Fatal("Enable0RTT: got false, want true")
 	}
 	if tc.StreamPoolSize != 32 {
 		t.Fatalf("StreamPoolSize: got %d, want %d", tc.StreamPoolSize, 32)
@@ -754,8 +746,8 @@ func TestWriteReceivedSnapshotMetadata(t *testing.T) {
 		t.Error("receivedAt should be non-zero")
 	}
 	// The epoch field is what the DEK purge-floor scan reads; a record that
-	// does not carry it is unevaluable and lets the artifact's DEK be purged
-	// only after suppressing every other purge under the same barrier.
+	// does not carry it is unevaluable and suppresses every purge under the
+	// same barrier.
 	if !meta.EpochRecorded {
 		t.Error("record does not carry the epoch field")
 	}
@@ -1020,7 +1012,7 @@ func TestHostMessageHandler_HandleMessage_SourceAddressLearning(t *testing.T) {
 
 // TestHostMessageHandler_HandleMessage_UnauthorizedSourceNotLearned is the
 // regression test: when the batch SourceAddress is NOT bound to the sender's
-// certificate (senderAuthorized returns false, or is nil), the handler must not
+// certificate (AuthorizesAddress returns false, or is nil), the handler must not
 // learn it into the return-path registry — otherwise a peer could teach the
 // registry an address its certificate does not cover and hijack another
 // replica's return path.
@@ -1097,8 +1089,8 @@ func TestHostMessageHandler_HandleMessage_NoLearnForUnloadedShard(t *testing.T) 
 	h := &Host{cfg: cfg, registry: reg}
 	handler := &hostMessageHandler{engine: eng, host: h}
 
-	// Shard 7 is NOT loaded; the message is still delivered (bootstrap
-	// path) but no address is learned for it.
+	// Shard 7 is NOT loaded; the message is dropped without an error and no
+	// address is learned for it.
 	batch := proto.MessageBatch{
 		SourceAddress: "10.0.0.9:9000",
 		Requests: []proto.Message{
@@ -1162,8 +1154,7 @@ func TestHostMessageHandler_HandleMessage_NoLearnForNonMember(t *testing.T) {
 
 // TestHostMessageHandler_HandleSnapshot_MkdirError verifies that when
 // os.MkdirAll fails (e.g., a file blocks the directory path), the handler
-// returns a SnapshotReceiveError with op="mkdir" and the partial directory
-// is cleaned up.
+// returns a SnapshotReceiveError with op="mkdir".
 func TestHostMessageHandler_HandleSnapshot_MkdirError(t *testing.T) {
 	nodeHostDir := t.TempDir()
 
@@ -1224,8 +1215,8 @@ func TestHostMessageHandler_HandleSnapshot_MkdirError(t *testing.T) {
 }
 
 // TestHostMessageHandler_HandleSnapshot_MetadataWriteError verifies that
-// when writeReceivedSnapshotMetadata fails (e.g., a directory blocks the
-// metadata file path), HandleSnapshot returns a SnapshotReceiveError with
+// when writeReceivedSnapshotMetadata fails (here an injected write
+// failure), HandleSnapshot returns a SnapshotReceiveError with
 // op="metadata" and cleans up the snapshot directory.
 func TestHostMessageHandler_HandleSnapshot_MetadataWriteError(t *testing.T) {
 	nodeHostDir := t.TempDir()
@@ -1500,7 +1491,7 @@ func TestHostMessageHandler_HandleSnapshot_NoEngineDelivery(t *testing.T) {
 		host:   h,
 	}
 
-	// Shard 99 is NOT loaded in the engine, so DeliverMessage returns false.
+	// Shard 99 is NOT loaded in the engine, so the sender cannot be authorized.
 	chunks := []proto.SnapshotChunk{
 		{
 			ShardID:    99,
@@ -1573,7 +1564,7 @@ func assertValidateError(t *testing.T, err error) {
 
 // TestHandleSnapshot_RejectsMissingMiddleChunk verifies a chunk set whose
 // count is correct but contains a duplicate filling another slot (so a
-// middle ChunkID is absent) is rejected as a gap.
+// middle ChunkID is absent) is rejected.
 func TestHandleSnapshot_RejectsMissingMiddleChunk(t *testing.T) {
 	handler, _ := newSnapshotHandler(t)
 
@@ -1817,8 +1808,8 @@ func authorizationRigJoining(t *testing.T, ms proto.Membership) (*engine.Engine,
 }
 
 // recordingDeliverWrapper wraps a real engineDeliverer, synchronously
-// recording every message DeliverMessage accepts before delegating to the
-// wrapped implementation.
+// recording every message the wrapped implementation's DeliverMessage
+// accepts.
 //
 // authorizationRig's eng.Start() runs a real background worker that
 // concurrently drains the same inbox queue a test would otherwise have to
@@ -2110,7 +2101,7 @@ func TestHostMessageHandler_NonMemberCannotRepointAnEstablishedAddress(t *testin
 	})
 	handler.host.registry.Register(1, 2, "127.0.0.1:5002")
 
-	// Replica 42 is not in the configuration and claims to be replica 2.
+	// The sender claims to be replica 2, from an address not registered for it.
 	batch := proto.MessageBatch{
 		SourceAddress: "127.0.0.1:6666",
 		Requests: []proto.Message{

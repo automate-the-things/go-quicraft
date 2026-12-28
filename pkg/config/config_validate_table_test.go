@@ -219,7 +219,7 @@ func TestConfig_Validate_Table(t *testing.T) {
 		},
 		{name: "LeaseRead with CheckQuorum", mutate: func(c *Config) { c.LeaseRead = true }},
 		{name: "LeaseRead at ElectionRTT five", mutate: func(c *Config) { c.LeaseRead, c.HeartbeatRTT, c.ElectionRTT = true, 1, 5 }},
-		{name: "CheckQuorum off without LeaseRead", mutate: func(c *Config) { c.CheckQuorum = BoolPtr(false) }},
+		{name: "CheckQuorum off without LeaseRead", mutate: func(c *Config) { c.CheckQuorum = BoolPtr(false) }, reject: true, field: "CheckQuorum"},
 		{name: "MaxClockDrift negative", mutate: func(c *Config) { c.MaxClockDrift = -0.01 }, reject: true, field: "MaxClockDrift"},
 		{name: "MaxClockDrift below min", mutate: func(c *Config) { c.MaxClockDrift = MaxClockDriftMin / 2 }, reject: true, field: "MaxClockDrift"},
 		{name: "MaxClockDrift above max", mutate: func(c *Config) { c.MaxClockDrift = math.Nextafter(MaxClockDriftMax, 1) }, reject: true, field: "MaxClockDrift"},

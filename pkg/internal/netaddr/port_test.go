@@ -49,8 +49,8 @@ func TestCanonical_IPv6AndServiceNames(t *testing.T) {
 	if got, want := Canonical("[::1]:05001"), Canonical("[::1]:5001"); got != want {
 		t.Errorf("IPv6 port normalisation: %q != %q", got, want)
 	}
-	// A service name is not a pure function of the string, so it is left as
-	// written (trimmed and lower-cased) rather than resolved.
+	// Resolving a service name is not a pure function of the string, so the
+	// name is only trimmed and lower-cased.
 	if got := Canonical("node-b:HTTPS"); got != "node-b:https" {
 		t.Errorf("Canonical(%q) = %q, want %q", "node-b:HTTPS", got, "node-b:https")
 	}
