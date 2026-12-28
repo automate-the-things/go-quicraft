@@ -823,6 +823,103 @@ func TestRotateLogsTheLoggedValue(t *testing.T) {
 	}
 }
 
+// refusingSealed is a sealed key whose releases fail after they are done: its
+// own, and that of every buffer it is opened into.
+type refusingSealed struct{ enclave.Sealed }
+
+var errReleaseRefused = errors.New("release refused")
+
+func (r refusingSealed) Open(ctx context.Context) (enclave.ByteAccess, error) {
+	buf, err := r.Sealed.Open(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return refusingBuffer{buf}, nil
+}
+
+func (r refusingSealed) Destroy() error {
+	return errors.Join(errReleaseRefused, r.Sealed.Destroy())
+}
+
+type refusingBuffer struct{ enclave.ByteAccess }
+
+func (r refusingBuffer) Destroy() error {
+	return errors.Join(errReleaseRefused, r.ByteAccess.Destroy())
+}
+
+// TestReleaseWarningCannotChangeHowARotationEnds pins that the warning about a
+// refused release of the root key reaches the log handler without the barrier's
+// lock and off the caller's goroutine: a handler that reads the barrier does not
+// block Rotate, and one that panics does not replace the panic of a tracker.
+func TestReleaseWarningCannotChangeHowARotationEnds(t *testing.T) {
+	for _, handler := range []string{"panics", "reads the epoch"} {
+		t.Run("handler "+handler, func(t *testing.T) {
+			s := testStrategy(t)
+			t.Cleanup(func() { _ = s.Close() })
+			b := MustNewBarrier((&reloadStore{}).config())
+			if err := b.Initialize(context.Background(), s, Credentials{}); err != nil {
+				t.Fatalf("Initialize: %v", err)
+			}
+			b.rootKey = refusingSealed{b.rootKey}
+			want := rotateOutcome{epoch: 2}
+			if handler == "panics" {
+				b.invocations = panickingCounter{b.invocations}
+				want = rotateOutcome{panicked: "counter reset"}
+			}
+
+			// Buffered past the one record each case logs.
+			epochs := make(chan uint64, 4)
+			out := rotateWithHandler(t, b, slog.LevelWarn, func(slog.Record) {
+				if handler == "panics" {
+					epochs <- 0
+					panic("log handler")
+				}
+				epochs <- b.CurrentEpoch()
+			})
+			if out != want {
+				t.Fatalf("Rotate = %+v, want %+v", out, want)
+			}
+			if len(epochs) != 1 {
+				t.Fatalf("the log handler saw %d WARN record(s), want 1", len(epochs))
+			}
+			if got := <-epochs; handler != "panics" && got != 2 {
+				t.Fatalf("the log handler read epoch %d, want 2", got)
+			}
+		})
+	}
+}
+
+// TestReleaseSealedWarnsOffTheCaller pins the same for a sealed key, which an
+// aborted rotation releases under the lock: the release is done when the call
+// returns, and the panic of the log handler stays out of it.
+func TestReleaseSealedWarnsOffTheCaller(t *testing.T) {
+	sealed, err := enclave.NewSealed(context.Background(), []byte("a data key of thirty-two bytes!!"))
+	if err != nil {
+		t.Fatalf("NewSealed: %v", err)
+	}
+	warned := make(chan string, 4)
+	h := levelHandler{Handler: slog.Default().Handler(), level: slog.LevelWarn, onRecord: func(r slog.Record) {
+		warned <- r.Message
+		panic("log handler")
+	}}
+	out := callWithHandler(t, h, func() (uint64, error) {
+		releaseSealed(refusingSealed{sealed}, "test key")
+		if sealed.IsAlive() {
+			return 0, errors.New("the key is alive after its release")
+		}
+		return 0, nil
+	})
+	if out != (rotateOutcome{}) {
+		t.Fatalf("releaseSealed ended with %+v, want a plain return", out)
+	}
+	if len(warned) != 1 {
+		t.Fatalf("the log handler saw %d WARN record(s), want 1", len(warned))
+	}
+	if got := <-warned; got != "quicraft/seal: sealed key release failed" {
+		t.Fatalf("logged %q, want the failed release", got)
+	}
+}
+
 type failingOpenSealed struct {
 	enclave.Sealed
 	opens *int
