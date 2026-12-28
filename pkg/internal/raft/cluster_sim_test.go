@@ -867,7 +867,7 @@ const (
 // They come from a scan of the seeds from 1 upward for those that break the
 // same invariant in both modes. A change of the schedule, in the simulation or
 // in what a Peer accepts, asks for a new choice.
-var simKnownSeeds = []int64{1376, 4405, 5160, 6990, 8121, 1021, 98, 149, 384, 447, 519}
+var simKnownSeeds = []int64{1376, 4405, 5160, 6990, 8121, 1021, 98, 962, 384, 447, 1265}
 
 // simTwoLeaderSeeds are the known seeds that break election safety with the
 // stale configuration gate removed.
@@ -875,7 +875,7 @@ var simTwoLeaderSeeds = simKnownSeeds[:5]
 
 // simFormerSeeds are earlier known seeds that no longer break an invariant
 // without the gate; they still run with the gate in place.
-var simFormerSeeds = []int64{1348, 2817, 3020, 3575, 363}
+var simFormerSeeds = []int64{1348, 2817, 3020, 3575, 363, 149, 519}
 
 // Flags of TestClusterSim_Replay, the one entry point that replays any seed in
 // any mode (simReplayCommand prints it on every failure).
