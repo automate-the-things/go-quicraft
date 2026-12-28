@@ -69,14 +69,13 @@ func startWorkerShard(t *testing.T, kind workerAddKind) *Host {
 		return startSingleVoterShard(t)
 	}
 	h := newTestHost(t)
-	scfg := testShardConfig(1, 1)
-	scfg.CheckQuorum = config.BoolPtr(false)
+	scfg := testSteadyShardConfig(1, 1)
 	scfg.Witness = config.WitnessConfig{RequireFullReplicaMajority: config.BoolPtr(false)}
 	members := map[uint64]string{1: "127.0.0.1:5000"}
 	if err := h.StartShard(members, false, testCreateFunc, scfg); err != nil {
 		t.Fatalf("StartShard failed: %v", err)
 	}
-	waitForLeader(t, h, 1)
+	electSteadyLeader(t, h, 1)
 	return h
 }
 

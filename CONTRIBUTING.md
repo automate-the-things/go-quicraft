@@ -70,6 +70,7 @@ fetch them first (`git fetch --tags`).
 | `make security` | gosec, govulncheck, `go mod verify`, Trivy |
 | `make coverage` | Coverage over `./...`, the total and every package under `pkg/` enforced against `COVER_MIN` (91%) |
 | `make coverage-<pkg>` | One package, against the same floor. `make coverage-packages` is an alias of `make coverage` |
+| `make coverage-report` | Prints the per-function coverage of the last `make coverage` and writes `build/coverage/total.html`; runs no tests |
 | `make ci` | `fmt`, `no-mutants`, `check-tool-versions`, `vet`, `lint`, `lint-gates`, `security`, `build`, `test` |
 | `make ci-full` | `ci` plus every nested module, built, vetted and tested natively and built and vetted for five other platforms, the integration, netfault, errfs, mixed-wire-version, fuzz-seed and fuzz-mutation suites, and the FIPS checks |
 | `make integration-test` | Multi-node integration suite in Docker |
@@ -79,6 +80,7 @@ fetch them first (`git fetch --tags`).
 | `make ci-fuzz-seeds` | Every fuzz target against its seed corpus |
 | `make fuzz-all` | Run the fuzzers |
 | `make build-fips` / `make verify-fips` | FIPS 140-3 compile check, and the FIPS boundary under `GODEBUG=fips140=only` |
+| `make bench` | Benchmarks for every package, one after another |
 | `make bench-<pkg>` | Benchmarks for one package |
 | `make bench-compare` | Interleaved comparison of the working tree with `origin/main`, with benchstat |
 | `make bench-baseline` | Store a baseline of the working tree, or of the revision `BASELINE_REF` names |

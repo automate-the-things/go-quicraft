@@ -373,7 +373,6 @@ func startRoleMismatchedReplica(t *testing.T) (*observerCluster, *observerNode, 
 	n := c.nodes[observerID-1]
 	addReplica4AsWitness(t, c, n)
 	scfg := testShardConfig(observerShard, observerID)
-	scfg.CheckQuorum = config.BoolPtr(false)
 	scfg.MemberIdentities = c.voterIdentities()
 	if err := n.host.StartShard(nil, true, kv.NewMemoryCreateFunc(), scfg); err != nil {
 		t.Fatalf("replica 4 StartShard(join=true): %v", err)
@@ -852,7 +851,6 @@ func TestLocalReads_RoleMismatchDuringLookupRefused(t *testing.T) {
 		return &lookupGateSM{entered: &entered, release: release}
 	}
 	scfg := testShardConfig(observerShard, observerID)
-	scfg.CheckQuorum = config.BoolPtr(false)
 	scfg.MemberIdentities = c.voterIdentities()
 	if err := n.host.StartShard(nil, true, create, scfg); err != nil {
 		t.Fatalf("replica 4 StartShard(join=true): %v", err)
@@ -1025,7 +1023,6 @@ func (r *roleSubstitute) toWitness() bool {
 func TestLocalReads_RoleMismatchOfSubstituteRefused(t *testing.T) {
 	h := newTestHost(t)
 	scfg := testShardConfig(1, 1)
-	scfg.CheckQuorum = config.BoolPtr(false)
 	if err := h.StartShard(map[uint64]string{1: "127.0.0.1:5000"}, false, testCreateFunc, scfg); err != nil {
 		t.Fatalf("StartShard: %v", err)
 	}

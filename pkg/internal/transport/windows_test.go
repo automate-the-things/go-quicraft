@@ -319,7 +319,7 @@ func TestSnapshotStreamRefusal_ReleasesItsSlotOnce(t *testing.T) {
 			// refusable marks a stream the receiver may refuse. The receiver
 			// decides on the frame header alone and cancels the stream at
 			// once, so its STOP_SENDING can land between the header's two
-			// writes (WriteFrame writes the frame header, then the payload)
+			// writes (writeFrameAt writes the frame header, then the payload)
 			// and fail the second one. That cancel is the refusal itself, not
 			// a test failure; any other write error still is.
 			openSnapshot := func(refusable bool) *quic.Stream {
