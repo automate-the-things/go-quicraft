@@ -72,15 +72,14 @@ var fipsModeTests = []fipsModeTest{
 // the FIPS 140-3 module switched on. The module is chosen when a process
 // starts, so the ordinary run cannot reach those branches itself.
 func TestFIPSModeBranchesInChildProcess(t *testing.T) {
-	if FIPSEnabled() {
-		t.Skip("this process is in FIPS mode: the tests take those branches directly")
-	}
-
+	// No skip in FIPS mode: FIPSEnabled is also true when only GOFIPS140 is set
+	// and the module is off. The child cannot start another child, because its
+	// anchored -test.run list does not name this test.
 	ctx := t.Context()
 	if deadline, ok := t.Deadline(); ok {
 		// Stop the child early enough to report its output.
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithDeadline(ctx, deadline.Add(-5*time.Second))
+		ctx, cancel = context.WithDeadline(ctx, deadline.Add(-childStopMargin(time.Until(deadline))))
 		defer cancel()
 	}
 
@@ -101,6 +100,34 @@ func TestFIPSModeBranchesInChildProcess(t *testing.T) {
 	out, err := cmd.CombinedOutput()
 	if err := checkFIPSModeChild(string(out), err, fipsModeTests); err != nil {
 		t.Fatalf("seal tests in FIPS mode: %v\nchild output:\n%s", err, out)
+	}
+}
+
+// childStopMargin returns how long before the parent's deadline the child is
+// stopped, given the time left until that deadline: a tenth of it, at most 5
+// seconds, so that a short -timeout still leaves the child most of its time.
+func childStopMargin(left time.Duration) time.Duration {
+	return max(0, min(5*time.Second, left/10))
+}
+
+// TestChildStopMargin checks the margin for long, short and used-up deadlines.
+func TestChildStopMargin(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		left, want time.Duration
+	}{
+		{"long", 10 * time.Minute, 5 * time.Second},
+		{"limit", 50 * time.Second, 5 * time.Second},
+		{"under 50 seconds", 20 * time.Second, 2 * time.Second},
+		{"very short", time.Second, 100 * time.Millisecond},
+		{"zero", 0, 0},
+		{"past the deadline", -time.Minute, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := childStopMargin(tc.left); got != tc.want {
+				t.Fatalf("childStopMargin(%v) = %v, want %v", tc.left, got, tc.want)
+			}
+		})
 	}
 }
 
