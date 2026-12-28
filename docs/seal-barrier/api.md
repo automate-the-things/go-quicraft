@@ -114,7 +114,9 @@ func (b *Barrier) Unseal(ctx context.Context, strategy SealingStrategy, creds Cr
 **`Unseal` writes**: it claims the blob (a `LoadGeneration` one above both the
 blob's and the highest this barrier has held) before the barrier will encrypt,
 and usually rotates. Both need a `StatePersister`. A counted failed attempt also
-writes its backoff counters through the persister. `SetSealedRootKey` writes only
+writes its backoff counters through the persister, and keeps the claim when the
+loaded blob is the claimed state from before it. An `Unseal` refused before the
+claim without a counted failure writes nothing. `SetSealedRootKey` writes only
 on an unsealed barrier, and only for a verified blob below the barrier's claim:
 it persists the blob with the claimed generation before it adopts it. A
 superseded barrier refuses that blob and writes nothing.
