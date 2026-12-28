@@ -17,6 +17,8 @@ package engine
 import (
 	"bytes"
 	"context"
+	"crypto/hkdf"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -4367,11 +4369,36 @@ func TestSnapshotPool_SaveSnapshot_ChaChaBarrierIsEncrypted(t *testing.T) {
 	if bytes.Contains(sealed, canary) {
 		t.Fatalf("%s holds the state machine in the clear under a ChaCha20-Poly1305 barrier", snapshotDataFile)
 	}
-	epoch := barrier.CurrentEpoch()
-	// A sealed frame starts with the epoch and the cipher's identifier.
-	frame := append(binary.BigEndian.AppendUint64(nil, epoch), byte(seal.AlgChaCha20Poly1305))
-	if !bytes.Contains(sealed, frame) {
-		t.Fatalf("%s (%d bytes) holds no frame with the ChaCha20-Poly1305 header % x", snapshotDataFile, len(sealed), frame)
+	want := append(append(append([]byte{}, canary...), filler...), canary...)
+
+	// Every frame is opened without the barrier, so a barrier that names
+	// ChaCha20-Poly1305 and seals with another cipher does not pass.
+	state := barrier.SealedRootKeyData()
+	epoch := state.Epoch
+	key := chachaEpochKey(t, strategy, state, cfg.DeploymentID)
+	frames := sealedSnapshotFrames(t, sealed)
+	if len(frames) != 3 {
+		t.Fatalf("%s (%d bytes) holds %d frames, want 3 for %d bytes of state", snapshotDataFile, len(sealed), len(frames), len(want))
+	}
+	var opened []byte
+	for i, frame := range frames {
+		// The frame is bound to its snapshot, its ordinal and whether it is the last.
+		position := []byte("QRSNAP1")
+		for _, field := range []uint64{shardID, replicaID, index, uint64(i)} {
+			position = binary.BigEndian.AppendUint64(position, field)
+		}
+		last := byte(0)
+		if i == len(frames)-1 {
+			last = 1
+		}
+		plain, err := openChaChaFrame(key, epoch, frame, append(position, last))
+		if err != nil {
+			t.Fatalf("frame %d of %s: %v", i, snapshotDataFile, err)
+		}
+		opened = append(opened, plain...)
+	}
+	if !bytes.Equal(opened, want) {
+		t.Fatalf("the frames hold %d bytes that differ from the %d bytes the state machine wrote", len(opened), len(want))
 	}
 
 	plainPath, err := p.decryptSnapshotToScratch(filepath.Dir(dataPath), dataPath, shardID, replicaID, index, epoch, barrier)
@@ -4383,10 +4410,50 @@ func TestSnapshotPool_SaveSnapshot_ChaChaBarrierIsEncrypted(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read the decrypted snapshot: %v", err)
 	}
-	want := append(append(append([]byte{}, canary...), filler...), canary...)
 	if !bytes.Equal(got, want) {
 		t.Fatalf("the decrypted snapshot is %d bytes and differs from the %d bytes the state machine wrote", len(got), len(want))
 	}
+}
+
+// chachaEpochKey derives the key of the sealed state's epoch from the root key,
+// without the barrier: HKDF-SHA256 over the salt, with the fixed prefix, the
+// deployment number, the epoch, the algorithm and the key length as info.
+func chachaEpochKey(t *testing.T, strategy seal.SealingStrategy, sealed *seal.SealedRootKey, deploymentID uint64) []byte {
+	t.Helper()
+	rootKey, err := strategy.UnsealRootKey(context.Background(), sealed, seal.Credentials{})
+	if err != nil {
+		t.Fatalf("UnsealRootKey: %v", err)
+	}
+	const keySize = 32
+	info := []byte("quicraft/barrier/v1/")
+	info = binary.BigEndian.AppendUint64(info, deploymentID)
+	info = binary.BigEndian.AppendUint64(info, sealed.Epoch)
+	info = append(info, byte(seal.AlgChaCha20Poly1305), keySize)
+	key, err := hkdf.Key(sha256.New, rootKey, sealed.Salt, string(info), keySize)
+	if err != nil {
+		t.Fatalf("hkdf.Key: %v", err)
+	}
+	return key
+}
+
+// sealedSnapshotFrames splits a snapshot file into its sealed frames, each
+// stored behind its length in four little-endian bytes.
+func sealedSnapshotFrames(t *testing.T, raw []byte) [][]byte {
+	t.Helper()
+	var frames [][]byte
+	for len(raw) > 0 {
+		if len(raw) < 4 {
+			t.Fatalf("%d bytes follow frame %d, too few for a length", len(raw), len(frames))
+		}
+		size := uint64(binary.LittleEndian.Uint32(raw))
+		raw = raw[4:]
+		if size > uint64(len(raw)) {
+			t.Fatalf("frame %d claims %d bytes and %d are left", len(frames), size, len(raw))
+		}
+		frames = append(frames, raw[:size])
+		raw = raw[size:]
+	}
+	return frames
 }
 
 // TestSnapshotPool_MaxSnapshotSize_MeasuresPostCompressionNotCiphertext pins
