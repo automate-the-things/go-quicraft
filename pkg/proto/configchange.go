@@ -94,8 +94,12 @@ type ConfigChange struct {
 	// leader's membership validator refuses the change unless the current
 	// config change ID is still 0. A non-zero ConfigChangeID is always bound
 	// and needs no marker. The marker is set by the Host's bound option and
-	// carried to the leader by the proposal key; the leader sets it again on
-	// the decoded change before the validator reads it.
+	// kept, under the proposal key, in the memory of the replica that proposes
+	// the change; it does not reach another replica. That replica, as leader,
+	// sets it again on the decoded change before the validator reads it. If it
+	// stops leading before it processes the entry, it refuses the change with
+	// raft.ErrBoundConfigChangeNotLeader (an ErrStaleConfigChange) and the
+	// caller must read the membership again and retry on the new leader.
 	MustMatchConfigChangeID bool
 }
 

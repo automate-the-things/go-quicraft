@@ -50,8 +50,9 @@ func (e *SnapshotDestinationError) Unwrap() error { return e.Err }
 // SnapshotCommittedNotDurableError reports a snapshot re-encryption whose
 // destination is COMMITTED but not yet DURABLE: the rename succeeded, so
 // dstPath already holds the migrated artifact sealed at Epoch, and what
-// failed is writing its snapshot.meta or the directory fsync that makes the
-// rename survive a crash.
+// failed is stamping its snapshot.meta again (which opens and reads the
+// published file) or the directory fsync that makes the rename survive a
+// crash.
 //
 // It exists because the (epoch, error) pair ReencryptSnapshotFile returns is
 // unenforceable on its own. Every caller writes `if err != nil { return 0, err
@@ -75,7 +76,8 @@ type SnapshotCommittedNotDurableError struct {
 	// plaintext destination. It is the value ReencryptSnapshotFile would have
 	// returned on success.
 	Epoch uint64
-	// Err is the underlying snapshot.meta write or directory fsync failure.
+	// Err is the underlying failure: any failure to stamp snapshot.meta again,
+	// an open or read of the published file included, or to fsync the directory.
 	Err error
 }
 
@@ -157,8 +159,9 @@ func ReencryptSnapshotFile(srcPath, dstPath string, shardID, replicaID, index ui
 // on any failure before the rename the temp file is removed and
 // srcPath/dstPath are left untouched.
 //
-// The ONE failure that does NOT leave dstPath untouched is a snapshot.meta
-// write or directory-fsync failure AFTER the rename: dstPath already holds the new artifact, so the
+// The ONE failure that does NOT leave dstPath untouched is a failure AFTER the
+// rename, to stamp snapshot.meta again (an open or read of dstPath included) or
+// to fsync the directory: dstPath already holds the new artifact, so the
 // error is returned together with the real epoch (committed, not yet durable).
 // A caller that receives a non-zero epoch alongside an error must record that
 // epoch — dropping it lets the next DEK purge orphan the artifact's key — and

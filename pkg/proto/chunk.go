@@ -61,7 +61,8 @@ type SnapshotChunk struct {
 	DeploymentID uint64
 	// BinVer is the transport wire format version. The transport stamps
 	// the version it sends the stream at; receivers require it to be in
-	// their WireWindow (see UnmarshalFromWindow).
+	// their WireWindow (see UnmarshalFromWindow). The default window refuses
+	// an unstamped chunk (BinVer 0); a window with a zero Previous accepts it.
 	BinVer uint64
 	// Epoch is the barrier encryption epoch used when the snapshot was
 	// saved. Zero indicates no encryption (plaintext snapshot). The
@@ -125,7 +126,7 @@ func (sc *SnapshotChunk) MarshalTo(buf []byte) (int, error) {
 		return 0, ErrChunkSizeMismatch
 	}
 	// NOTE: BinVer is deliberately NOT validated here. An unstamped chunk
-	// (BinVer 0) is refused on the read side, and
+	// (BinVer 0) is refused on the read side by the default window, and
 	// refusing it at marshal would be the stricter choice — but
 	// TestSnapshotChunkValidatesBinVer marshals exactly such a chunk in order
 	// to exercise the READER's version gate, and both production producers
@@ -249,8 +250,8 @@ func (sc *SnapshotChunk) UnmarshalFromWindow(buf []byte, w WireWindow) (int, err
 	// would buy nothing and would have to carry a decode path per version for
 	// a format nothing persists.
 	//
-	// BinVer is a required field: the transport stamps it on every chunk,
-	// and an unstamped chunk (BinVer 0) is refused.
+	// The transport stamps BinVer on every chunk. The default window refuses
+	// an unstamped chunk (BinVer 0); a window with a zero Previous accepts it.
 	if !w.Accepts(sc.BinVer) {
 		return 0, ErrUnsupportedVersion
 	}
