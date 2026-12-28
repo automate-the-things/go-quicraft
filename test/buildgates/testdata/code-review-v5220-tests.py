@@ -47,6 +47,7 @@ FAILS = []
 V = r"v5\.(2[2-9]|[3-9][0-9])\.[0-9]+"
 CV = r"v1\.(3\.([7-9]|[1-9][0-9])|([4-9]|[1-9][0-9])\.[0-9]+)"
 U = "reviewer-app[bot]"
+B40 = "b" * 40
 H1, H2, GONE = "1" * 40, "2" * 40, "9" * 40
 
 
@@ -185,7 +186,7 @@ def main():
         # ---- A: the scope ------------------------------------------------------
         one = item("P1", "a blocker", "a.go:7", "line one\n  line two")
         two = item("P2", "a nit", "b.go:3")
-        rc1 = review(1, "CHANGES_REQUESTED", codex_body(H1, 1, [one, two]))
+        rc1 = review(1, "CHANGES_REQUESTED", codex_body(H1, 1, [one, two], extra=f" base={B40} base_ref=main"))
         s = scope([rc1])
         check(s is not None and s["head"] == H1 and s["round"] == 1 and s["findings"] == [one.rstrip(), two.rstrip()],
               f"A1 an earlier verdict with findings on another head: scoped, its findings verbatim ({s})")
@@ -252,7 +253,7 @@ def main():
             work.mkdir()
             (work / "deps.ok").write_text(""), (work / "deps.missing").write_text("")
             if scope_head:
-                (work / "scope.json").write_text(json.dumps({"head": scope_head, "round": 1, "findings": list(findings)}))
+                (work / "scope.json").write_text(json.dumps({"head": scope_head, "round": 1, "base": base, "base_ref": "main", "findings": list(findings)}))
             h = f"""set -euo pipefail
 WORK=$1; EVENT_SHA=$2; base=$3; base_ref=main; PR_NUM=7; GITHUB_REPOSITORY=o/r; DEPS=/deps; notcode=''
 REVIEW_LARGE_FILES={nfiles_large}; EFFORT=medium; REVIEW_PROMPT=$4; pr='{{"title": "T", "body": "B"}}'
@@ -262,7 +263,7 @@ as_codex() {{ "$@"; }}
 {r_scope}
 printf '%s' "$files" > "$WORK/files.out"; printf '%s' "$scoped" > "$WORK/scoped.var"; printf '%s' "$mark" > "$WORK/mark"
 """
-            rc, o = bash(h, [work, head, base, prompt_file], cwd=repo)
+            rc, o = bash(h, [work, head, base, prompt_file], {"BASE_SHA": base, "BASE_REF": "main"}, cwd=repo)
             rd = lambda f: (work / f).read_text() if (work / f).exists() else None
             return {"rc": rc, "log": o, "files": rd("files.out"), "scoped": rd("scoped.var"), "prompt": rd("prompt.md") or "", "mark": rd("mark")}
 
@@ -310,7 +311,7 @@ echo APPLIED
 {p_body}
 echo "EVENT=$event"
 """
-            env = {"EVENT_SHA": head, "MODEL": "gpt-test", "EFFORT": "high", "RUN_URL": "https://example.invalid/run", "PATCH_ID": "c" * 40, "HUNK_CTX": "d" * 40,
+            env = {"EVENT_SHA": head, "BASE_SHA": base, "BASE_REF": "main", "MODEL": "gpt-test", "EFFORT": "high", "RUN_URL": "https://example.invalid/run", "PATCH_ID": "c" * 40, "HUNK_CTX": "d" * 40,
                    "ROUND": "2", "LIMIT": "5", "OWNER_RESUME": "label" if resume else "", "OWNER_RESUME_ID": "44", "TIER": "default", "TIER_RULE": "a rule",
                    "REVIEW_BLOCKING": blocking}
             rc, o = bash(h, [work, scoped or "", fix], env)
@@ -321,22 +322,22 @@ echo "EVENT=$event"
         fixed = "EARLIER 1: FIXED\nEARLIER 2: FIXED\nAll good."
         r = decide(doc(fixed))
         check(r["rc"] == 0 and r["event"] == "APPROVED", f"C1 every earlier finding fixed, nothing new: APPROVED ({r['rc']} {r['log'][-300:]})")
-        check(r["body"].startswith(f"<!-- codex-review:verdict head={head} patch={'c' * 40} ctx={'d' * 40} round=2 scoped={prev} -->\n"),
-              f"M1 the marker carries the round as before and scoped=<the earlier head> ({r['body'][:200]!r})")
+        check(r["body"].startswith(f"<!-- codex-review:verdict head={head} patch={'c' * 40} ctx={'d' * 40} round=2 base={base} base_ref=main scoped={prev} -->\n"),
+              f"M1 the marker carries the round as before, the base and scoped=<the earlier head> ({r['body'][:200]!r})")
         check(f"Scoped round (owner ruling 2105): the 2 earlier findings of `{prev}`" in r["body"]
               and "### Earlier findings\n\n1. fixed: P1 a blocker (`a.go:7`)\n2. fixed: P2 a nit (`b.go:3`)\n" in r["body"] and "No findings.\n" in r["body"],
               f"M2 the review says the round was scoped and lists each earlier finding's state ({r['body']!r})")
         check("## Follow-up" not in r["body"], "M3 no follow-up section when nothing is out of scope")
 
-        out_p0 = finding("P0", "an old hole", "c.go", 9, "outside the fix")
-        r = decide(doc(fixed, [out_p0]))
+        out_p1 = finding("P1", "an old hole", "c.go", 9, "outside the fix")
+        r = decide(doc(fixed, [out_p1]))
         b = r["body"]
         check(r["rc"] == 0 and r["event"] == "APPROVED" and r["kept"]["findings"] == [],
-              f"C2 a P0 in a file the fix diff does not change is follow-up: the verdict is APPROVED ({r['event']} {r['log'][-300:]})")
+              f"C2 a P1 in a file the fix diff does not change is follow-up: the verdict is APPROVED ({r['event']} {r['log'][-300:]})")
         check("\n## Follow-up (not blocking)\n" in b and b.index("## Follow-up (not blocking)") > b.index("No findings.")
-              and "- an old hole (`c.go:9`), noted as P0\n\n  outside the fix\n" in b and "**P0**" not in b,
+              and "- an old hole (`c.go:9`), noted as P1\n\n  outside the fix\n" in b and "**P1**" not in b,
               f"C3 ... listed under the follow-up heading, after the verdict's own text, not as a finding ({b!r})")
-        u = decide(doc(fixed, [out_p0]), scoped=None)
+        u = decide(doc(fixed, [out_p1]), scoped=None)
         check(u["event"] == "REQUEST_CHANGES" and "scoped=" not in u["body"] and "Follow-up" not in u["body"] and "Earlier findings" not in u["body"],
               f"C4 the same answer on a full round requests changes, so C2 tests the scope ({u['event']})")
 
@@ -365,35 +366,35 @@ echo "EVENT=$event"
         r = decide(doc(fixed, [finding("P2", "minor, in the fix", "a.go", 4), finding("P1", "[earlier 9] no such number", "c.go", 1)]))
         check(r["event"] == "APPROVED" and "- **P2** minor, in the fix" in r["body"] and "- [earlier 9] no such number (`c.go:1`), noted as P1" in r["body"],
               f"C13 a P2 in the fix diff is advisory; a number no earlier finding has is no earlier finding ({r['event']})")
-        r = decide(doc(fixed, [out_p0]), unread="a.go")
+        r = decide(doc(fixed, [out_p1]), unread="a.go")
         check(r["rc"] == 7 and r["event"] is None and "review incomplete: 1 changed files still unread" in r["log"],
               f"C14 a fix-diff file left unread and nothing blocking: no verdict, as before ({r['rc']} {r['log'][-200:]})")
-        r = decide(doc(fixed, [out_p0]), fix="")
+        r = decide(doc(fixed, [out_p1]), fix="")
         check(r["event"] == "APPROVED" and "## Follow-up (not blocking)" in r["body"], "C15 a fix that changes no code file: the earlier findings alone decide")
         r = decide(doc("EARLIER 1: FIXED", [finding("P2", "[earlier 2] the nit", "b.go", 3)]), blocking="P0 P1 P2")
         check(r["event"] == "REQUEST_CHANGES", f"C16 REVIEW_BLOCKING is the blocking set of a scoped round too ({r['event']})")
         r = decide(doc(fixed), resume=True)
-        check(f" round=2 resume=44 scoped={prev} -->" in r["body"].split("\n", 1)[0], "M4 scoped= follows round= and resume=")
-        check(re.match(r"<!-- codex-review:verdict head=[0-9a-f]{40} patch=[0-9a-f]{40} ctx=[0-9a-f]{40} round=2 -->\n## Codex review: Request changes\n", u["body"]) is not None,
-              "M5 a full round's marker is as before")
+        check(f" round=2 resume=44 base={base} base_ref=main scoped={prev} -->" in r["body"].split("\n", 1)[0], "M4 base= and scoped= follow round= and resume=")
+        check(re.match(r"<!-- codex-review:verdict head=[0-9a-f]{40} patch=[0-9a-f]{40} ctx=[0-9a-f]{40} round=2 base=[0-9a-f]{40} base_ref=main -->\n## Codex review: Request changes\n", u["body"]) is not None,
+              "M5 a full round's marker carries the base and no scoped=")
 
         # ---- N: the next round reads a scoped verdict ---------------------------
-        r = decide(doc("EARLIER 1: NOT FIXED - no\nEARLIER 2: FIXED", [finding("P1", "[earlier 1] a blocker", "a.go", 7), out_p0, finding("P1", "new in the fix", "a.go", 2)]))
+        r = decide(doc("EARLIER 1: NOT FIXED - no\nEARLIER 2: FIXED", [finding("P1", "[earlier 1] a blocker", "a.go", 7), out_p1, finding("P1", "new in the fix", "a.go", 2)]))
         s = scope([rc1, review(2, "CHANGES_REQUESTED", r["body"], commit=head)], head=head2)
         check(s is not None and s["head"] == head and s["round"] == 2 and len(s["findings"]) == 2
               and all(f.startswith("- **P1** ") for f in s["findings"]) and "an old hole" not in json.dumps(s),
               f"N1 round three is scoped to round two's open findings: no follow-up, no earlier-findings line ({s})")
-        check("noted as P0" in r["body"] and "1. not fixed: P1 a blocker" in r["body"] and factory_blocking(r["body"]) == ["P1", "P1"],
-              f"N3 the factory's reader (verdicts.py) counts the two open findings as blocking, not the follow-up P0 or the earlier-findings list ({factory_blocking(r['body'])})")
-        r = decide(doc(fixed, [out_p0]))
-        check(factory_blocking(r["body"]) == [], "N4 ... and none in a scoped approval whose only finding is a follow-up P0")
+        check("noted as P1" in r["body"] and "1. not fixed: P1 a blocker" in r["body"] and factory_blocking(r["body"]) == ["P1", "P1"],
+              f"N3 the factory's reader (verdicts.py) counts the two open findings as blocking, not the follow-up P1 or the earlier-findings list ({factory_blocking(r['body'])})")
+        r = decide(doc(fixed, [out_p1]))
+        check(factory_blocking(r["body"]) == [], "N4 ... and none in a scoped approval whose only finding is a follow-up P1")
         check(scope([rc1, review(2, "APPROVED", r["body"], commit=head)], head=head2) is None,
               "N2 after a scoped approval whose only finding was follow-up, the next round is full")
 
         # ---- K: the Claude route -------------------------------------------------
         cls = CLAUDE.read_text()
         wait = step(job(cls, "wait"), "Wait for the Codex verdict or its unavailable marker")
-        k_scope = dedent(once(r"\n(          scope=null\n          if sj=\$\(jq -er '\.REVIEW_SCOPE_JQ'.*?\n          echo \"scope=\$scope\" >> \"\$GITHUB_OUTPUT\"\n)", wait,
+        k_scope = dedent(once(r"\n(          scope=null\n          scope_base\(\) \{.*?\n          if sj=\$\(jq -er '\.REVIEW_SCOPE_JQ'.*?\n          echo \"scope=\$scope\" >> \"\$GITHUB_OUTPUT\"\n)", wait,
                               "the wait job's scope lines"))
 
         def wait_scope(reviews, compare, env_json=None):
@@ -405,7 +406,7 @@ echo "EVENT=$event"
             (w / "cmp.json").write_text(json.dumps(compare) if compare is not None else "")
             (w / "out").write_text("")
             h = f"""set -euo pipefail
-W=$1; rv=$(cat "$W/rv.json"); round=2
+W=$1; rv=$(cat "$W/rv.json"); round=2 base_sha={"b" * 40} base_ref=main
 gha() {{ echo "$1" >> "$W/calls"; [ -s "$W/cmp.json" ] || return 1; cat "$W/cmp.json"; }}
 unavailable() {{ echo "UNAVAILABLE: $1"; exit 7; }}
 {k_scope}"""
@@ -423,7 +424,7 @@ unavailable() {{ echo "UNAVAILABLE: $1"; exit 7; }}
                   f"K3 ... the earlier head {name}: a full round and a notice ({rc} {o})")
         rc, o, sc, calls = wait_scope([rc1], {"status": "ahead", "behind_by": 0}, env_json={})
         check(rc == 0 and sc is None and calls == "", "K4 ... a default branch whose code-review.yml has no REVIEW_SCOPE_JQ: a full round")
-        big = review(1, "CHANGES_REQUESTED", codex_body(H1, 1, [item("P1", "big", body="x" * 50000)]))
+        big = review(1, "CHANGES_REQUESTED", codex_body(H1, 1, [item("P1", "big", body="x" * 50000)], extra=f" base={B40} base_ref=main"))
         rc, o, sc, _ = wait_scope([big], {"status": "ahead", "behind_by": 0})
         check(rc == 0 and sc is None and "too long for Claude's prompt" in o, "K5 ... findings too long for the prompt: a full round and a notice")
 
@@ -456,9 +457,9 @@ unavailable() {{ echo "UNAVAILABLE: $1"; exit 7; }}
               and e == f"1. {one.rstrip()}\n\n2. {two.rstrip()}\n\n",
               f"K7 ... its prompt names the earlier head, has the review record it and gives the findings numbered and verbatim ({e!r})")
         check('"## Follow-up (not blocking)"' in p and "It never changes the verdict" in p and '"<n>. not fixed: <why>"' in p
-              and "VERDICT: APPROVE   (every earlier finding is fixed and the fix diff has no P0 or P1)" in p and "never for a follow-up" in p
+              and "VERDICT: APPROVE   (every earlier P0 or P1 is fixed, the fix diff has no P0 or P1, and you saw no P0)" in p and "never for another follow-up" in p
               and "you read the whole change" not in p,
-              "K8 ... each finding is answered, the rest is follow-up, and the verdict is for an unfixed finding or a P0 or P1 of the fix diff only")
+              "K8 ... each finding is answered, the rest is follow-up, and the verdict is for an unfixed finding, a P0 or P1 of the fix diff or a P0 anywhere")
         for name, v in (("no scope", None), ("a null scope", "null"), ("an empty scope", "")):
             rc, o, out, p, diff, nonce = fetch_run(v)
             check(rc == 0 and diff == whole and "SCOPED" not in p and "EARLIER" not in p and "Follow-up" not in p

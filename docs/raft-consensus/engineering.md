@@ -2,7 +2,7 @@
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg/internal/raft`,
 > `pkg/internal/engine`, `pkg/internal/queue`, `pkg/internal/server`,
-> `pkg/internal/invariant` · Last verified: 2026-12-23
+> `pkg/internal/invariant` · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 > Go blocks are excerpts: abridged from the source they describe, they do not
 > compile on their own.
@@ -893,7 +893,7 @@ whose tail is behind the current term.
 ```go
 // Single quorum over the full voting set (remotes + witnesses + self),
 // used for BOTH elections and commit advancement.
-func quorum(remotes, witnesses) int {
+func quorum(remotes, witnesses map[uint64]*remote) int {
     return (len(remotes) + len(witnesses) + 1) / 2 + 1
 }
 ```
@@ -1227,8 +1227,9 @@ only**. When a snapshot is being restored:
    `recovering`, in which the log's processed marker already sits at the
    snapshot index while the state machine does not, and extracting there would
    hand the apply worker a gapped batch (`ErrApplyGap`). Client work (proposals and
-   ReadIndex) stays queued, which lets the queues apply their own backpressure
-   (`ErrSystemBusy`).
+   ReadIndex) stays queued, which lets the queues apply their own backpressure:
+   a full proposal queue refuses a proposal with `ErrDropped`, and a full read
+   queue refuses a ReadIndex with `ErrSystemBusy`.
 3. The apply worker parks before touching the state machine, and the commit
    worker skips piggyback extraction (handing the apply worker a batch would
    park it holding `commitPending`).
@@ -2011,11 +2012,13 @@ front-truncation. `resizeIfNeeded()` drops an empty buffer. Otherwise it copies
 the live entries into a new array when the commands of the truncated entries
 add up to at least 64 KiB and to at least the size of the live slots it copies,
 so after each apply the array holds fewer bytes of applied commands than the
-larger of the two, and applying N entries copies O(N) slots in all. The old
-slots are not cleared, because slices already handed out may still read them;
+larger of the two, and the slot bytes such a copy moves never exceed the
+command bytes it releases: over a log of large commands the copies together
+are bounded by its command bytes, not by its entry count. The old slots are not cleared, because slices already handed out may still read them;
 the old array is freed with the last such slice. Apart from commands, the copy
 waits until the truncated prefix is at least 512 entries and at least twice the
-live count. The new array has at least 128 slots and keeps
+live count, so such a copy moves at most half the slots dropped since the
+last one. The new array has at least 128 slots and keeps
 `minEntrySliceFreeSize` (64) free.
 
 ### Term resolution
@@ -2138,10 +2141,9 @@ broadcast inside the current granule reuses its round and keeps the round's
 first send time, which can only date an ack early. An ack naming round 0, a
 round never issued, or one that has left the window renews nothing.
 
-CheckQuorum should be enabled (it is a `*bool` whose nil zero value means
-enabled, so this holds unless explicitly disabled with `config.BoolPtr(false)`)
-so the leader periodically re-verifies quorum and `resetLeaseAcks` forces the
-lease to be re-earned.
+CheckQuorum is always on (`Config.Validate` refuses `false`), so the leader
+periodically re-verifies quorum and `resetLeaseAcks` forces the lease to be
+re-earned.
 
 The lease is invalidated at every point the clock regime or the role changes:
 `becomeFollower`, `exitQuiesce`, quiesce entry, `handleLeaderTransfer`, and the
@@ -2305,6 +2307,7 @@ the hot path returns them with no allocation. Selected errors:
 | `ErrGappedEntryBatch`          | Append batch is not index-contiguous                              |
 | `ErrTransferInProgress`        | Proposal or ReadIndex rejected during leader transfer             |
 | `ErrPendingConfigChange`       | Second config change proposed before the first commits            |
+| `ErrConfigChangeLeaderNotReady` | Config change proposed before the leader commits an entry of its term |
 | `ErrReadIndexNotReady`         | Leader has not committed an entry in the current term             |
 | `ErrReadIndexOverloaded`       | Pending-read or read-state cap reached                            |
 | `ErrReadIndexContextNotIssued` | HeartbeatResp echoed a context this leader never issued           |
@@ -2723,7 +2726,7 @@ When the LogDB record says `Epoch > 0`:
 - If no barrier is available or the barrier is sealed, the attempt is rejected with `ErrSnapshotEncryptedBarrierUnavailable` and re-driven. Falling through would hand raw ciphertext to `RecoverFromSnapshot`.
 - Otherwise the artifact is decrypted to a scratch file in the replica's snapshot directory that is unlinked before plaintext is written to it, and recovery reads that, leaving the canonical `snapshot.dat` untouched. Decrypting in place is not crash-safe: a failure or crash after the rewrite would leave plaintext on disk while LogDB still records `Epoch > 0`, so every later recovery would re-attempt decryption on plaintext and fail, permanently losing an otherwise valid snapshot.
 
-**Compression**: When `config.SnapshotCompressionType == config.Snappy`, the data passes through `snappy.NewBufferedWriter` on save and `DecompressingSnapshotReader` on recover. The state machine is unaware of compression.
+**Compression**: When `Config.SnapshotCompressionType == config.Snappy`, the data passes through `snappy.NewBufferedWriter` on save and `DecompressingSnapshotReader` on recover. The state machine is unaware of compression.
 
 **Encryption**: When a `SnapshotBarrier` is configured, the state machine's output is sealed as it is written. Frame format: `[ChunkLen:4 LE | EncryptedChunk]`..., one frame per 64 KiB of plaintext, each with the barrier's epoch, nonce and tag. Every frame is bound to its shard, replica, snapshot index, sequence number and whether it is the last, so frames cannot be reordered, moved or cut off. `DecryptForEpoch()` supports key rotation: old snapshots are decrypted with their epoch's DEK even after rotation.
 
@@ -2809,7 +2812,7 @@ PER-SHARD GOROUTINE:
 Step worker re-processes shard (inner loop)
 ```
 
-**Error paths**: every one goes through `failShard`, which trips the latch first, then fails the caller's own batch of proposals with its specific error (OnProposalFailed), then, once per shard, reports (handleError, OnShardFailed, with which the host fails every other pending proposal with `ErrShardFailed` wrapped as maybe-applied, and every pending read with the bare sentinel). Once a path wins the latch its reports are made from a deferred call, each isolated from the other, so a panic in the batch or in one report cannot suppress them; the panic is re-raised afterwards for the worker's recovery. Latch first, because failing a proposal wakes its caller, and a retry admitted before the latch would wait on a shard that never answers. The latch also closes the node's proposal queue (as `Node.Stop` does), so nothing still queued is handed to raft afterwards and a queued proposal's fate is final when the host drains it: taken from the queue means handed off (maybe-applied), never taken means definite. Each report is its own deferred call, so a `runtime.Goexit` in one, which `recover` cannot see, still lets the other run. Every long-lived goroutine that runs user code or callbacks — the apply, commit and step worker loops, each per-shard apply goroutine, the snapshot pool workers, the listener dispatcher, and the host's key-rotation loop, as well as the transport's accept loop, connection cleanup and send-queue workers — runs under `supervise.Supervise` (`pkg/internal/supervise`, the standard-library-only package the engine, transport and host share), which restarts it on a fresh goroutine, after the panic-restart delay and with the same wait-group accounting, when a `runtime.Goexit` ends it. Each one's own recovery treats a run that neither returned nor panicked as such an exit (`supervise.ClassifyExit`, value `supervise.ErrGoexit`) and settles it as a panic: a per-shard apply fails the shard, and a snapshot recovery fails the shard too, since whether its restore began is unknown. The host's pending sweep runs no user code and is not supervised.
+**Error paths**: every one goes through `failShard`, which trips the latch first, then fails the caller's own batch of proposals with its specific error (OnProposalFailed), then, once per shard, reports (handleError, OnShardFailed, with which the host fails every other pending proposal with `ErrShardFailed` wrapped as maybe-applied, and every pending read with the bare sentinel). Once a path wins the latch its reports are made from a deferred call, each isolated from the other, so a panic in the batch or in one report cannot suppress them; the panic is re-raised afterwards for the worker's recovery. Latch first, because failing a proposal wakes its caller, and a retry admitted before the latch would wait on a shard that never answers. The latch also closes the node's proposal queue (as `Node.Stop` does), so nothing still queued is handed to raft afterwards and a queued proposal's fate is final when the host drains it: taken from the queue means handed off (maybe-applied), never taken means definite. Each report is its own deferred call, so a `runtime.Goexit` in one, which `recover` cannot see, still lets the other run. Every long-lived goroutine that runs user code or callbacks — the apply, commit and step worker loops, each per-shard apply goroutine, the snapshot pool workers, the listener dispatcher, and the host's key-rotation and pending-sweep loops, as well as the transport's accept loop, connection cleanup and send-queue workers — runs under `supervise.Supervise` (`pkg/internal/supervise`, the standard-library-only package the engine, transport and host share), which restarts it on a fresh goroutine, after the panic-restart delay and with the same wait-group accounting, when a `runtime.Goexit` ends it. Each one's own recovery treats a run that neither returned nor panicked as such an exit (`supervise.ClassifyExit`, value `supervise.ErrGoexit`) and settles it as a panic: a per-shard apply fails the shard, and a snapshot recovery fails the shard too, since whether its restore began is unknown.
 - SaveState exhausts retries OR shutdown cancels mid-backoff: `failBatchSaveState` fails the shard with SaveStateError, then clears commitPending
 - Peer.Commit fails (log gap): `failCommit` fails the shard with CommitError, then clears commitPending
 - DecompressEntries fails: fail-fast. `failApply` fails the shard with ApplyError; lastApplied NOT advanced; step worker skips shard until it is reloaded
@@ -2839,7 +2842,7 @@ An error from `Peer.Handle` on an incoming message is logged at WARN and has no 
 
 Sentinels: `ErrShardFailed` (shard taken offline; `SMPanicError` matches it via `errors.Is`. `ApplyError`, `SaveStateError` and `CommitError` also set `node.failed` but are distinct typed errors), `ErrStopped` (stopped), `ErrSnapshotCorrupt` (corrupt frame).
 
-Two different things reach a caller as the public `ErrShardFailed`. The proposal that was in flight when the latch tripped is completed with the error that tripped it: `SMPanicError` matches `ErrShardFailed`, while a *returned* `SM.Apply` error produces an `ApplyError`, which carries no `Is` method and reaches the caller wrapping the state machine's own error: the more specific answer. Its entry is committed and a reload replays it, so the error is wrapped in `*MaybeAppliedError` too, as is every failure delivered to a proposal after it was handed to raft (`OnProposalFailed`); a batch raft refused before appending it is reported through `OnProposalRejected` and stays definite. Every other proposal pending when the latch tripped is failed by the host's `OnShardFailed` with `ErrShardFailed` wrapped in `*MaybeAppliedError`: it reached raft and may already be committed (a recovery keeps the protocol running while it withholds applies), and a reload replays and applies it, so `MaybeApplied` reports true while `errors.Is(err, ErrShardFailed)` still holds. A pending read gets the bare sentinel, since it appended nothing. Every request that arrives AFTER the latch, whatever tripped it, is refused with the bare sentinel at the gate, since it never reached raft: `Propose` (and the session and config-change paths), `ReadIndex` (so `SyncRead`/`SyncReadBuf`) and `FollowerRead` all check `Node.IsFailed` first, and the registering paths check it again after registering, so a request racing the halt's drain rolls itself back. All failures latch identically; only the error the in-flight request sees differs.
+Two different things reach a caller as the public `ErrShardFailed`. The proposal that was in flight when the latch tripped is completed with the error that tripped it: `SMPanicError` matches `ErrShardFailed`, while a *returned* `SM.Apply` error produces an `ApplyError`, which carries no `Is` method and reaches the caller wrapping the state machine's own error: the more specific answer. Its entry is committed and a reload replays it, so the error is wrapped in `*MaybeAppliedError` too, as is every failure delivered to a proposal after it was handed to raft (`OnProposalFailed`); a batch raft refused before appending it is reported through `OnProposalRejected` and stays definite. Every other proposal handed to raft and pending when the latch tripped is failed by the host's `OnShardFailed` with `ErrShardFailed` wrapped in `*MaybeAppliedError`: it reached raft and may already be committed (a recovery keeps the protocol running while it withholds applies), and a reload replays and applies it, so `MaybeApplied` reports true while `errors.Is(err, ErrShardFailed)` still holds. A proposal still in the proposal queue gets the bare sentinel, since it never reached raft, and so does a pending read, since it appended nothing. Every request that arrives AFTER the latch, whatever tripped it, is refused with the bare sentinel at the gate, since it never reached raft: `Propose` (and the session and config-change paths), `ReadIndex` (so `SyncRead`/`SyncReadBuf`) and `FollowerRead` all check `Node.IsFailed` first, and the registering paths check it again after registering, so a request racing the halt's drain rolls itself back. All failures latch identically; only the error the in-flight request sees differs.
 
 ### Interfaces
 
@@ -2920,7 +2923,7 @@ duration, so one number retunes a cluster for its network.
 |---|---|---|
 | `ElectionRTT` | 10 | election timeout, in RTT multiples; at least 5 and at least twice `HeartbeatRTT` |
 | `HeartbeatRTT` | 1 | heartbeat interval, in RTT multiples |
-| `CheckQuorum` | `*bool`, nil = **enabled** | the leader steps down when quorum becomes unavailable |
+| `CheckQuorum` | `*bool`, nil = **on** | the leader steps down when quorum becomes unavailable. Always on: `false` is refused with `*config.ValidationError` |
 | `PreVote` | `*bool`, nil = **enabled** | the pre-vote extension, which stops a partitioned node disrupting a healthy term |
 | `OrderedConfigChange` | `*bool`, nil = **enabled** | no effect: membership changes are always serialised; `false` is accepted and logged |
 | `LeaseRead` | `false` | lease-based linearizable reads (PhD §6.4). Requires `CheckQuorum` (`ErrLeaseReadRequiresCheckQuorum`). |
@@ -2933,8 +2936,8 @@ duration, so one number retunes a cluster for its network.
 
 The three `*bool` fields are pointers so the **zero value means "unset, use the
 default"** rather than "off". A plain `bool` would have made every hand-built
-`Config` silently disable `CheckQuorum` and `PreVote`. Use `config.BoolPtr(false)`
-to disable deliberately.
+`Config` silently disable `PreVote`. Use `config.BoolPtr(false)` to disable
+`PreVote` deliberately; `CheckQuorum` cannot be disabled.
 
 Per host, on `config.HostConfig`:
 

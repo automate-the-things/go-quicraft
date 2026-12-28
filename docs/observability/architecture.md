@@ -3,7 +3,7 @@
 > **Status: NORMATIVE** · Scope: go-quicraft metrics, logging and event
 > notifications: `pkg/metrics.go`, `pkg/metrics_safe.go`,
 > `pkg/metrics_prometheus.go`, `config.MetricsConfig`, `config.LogConfig`,
-> `config.EventListener` · Last verified: 2026-12-23
+> `config.EventListener` · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 ## The problem
@@ -155,10 +155,11 @@ notification is logged at WARN and re-published on the next tick, so neither is
 ever lost; any other refused notification is dropped and
 logged at ERROR with the shard and event.
 
-The remaining callbacks run inline on the goroutine that produced the event and
-must not block: connection events and the other snapshot-transfer events
+The remaining callbacks run inline, synchronously with the operation that
+produced the event, and must not block: connection events and the other snapshot-transfer events
 (`OnSnapshotReceived`, `OnSnapshotSendStarted`, `OnSnapshotSent`,
-`OnSnapshotSendAborted`) on transport goroutines, `OnLogDBDiskWarning` on the WAL
+`OnSnapshotSendAborted`) on a helper goroutine the transport waits for,
+`OnLogDBDiskWarning` on the WAL
 write path, `OnLogDBDiskFull` on the WAL write path or on the goroutine calling
 a propose method or `ImportSnapshot` (whichever disk check trips first),
 `OnMembershipChanged` on the apply path, and `OnNodeReady`, `OnNodeUnloaded`,

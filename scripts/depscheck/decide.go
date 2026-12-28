@@ -24,7 +24,7 @@ type finding struct {
 	// Released is when Latest was released; zero when unknown.
 	Released time.Time
 	// Untouched is set, under -base, when the change leaves this line's
-	// path and version as they were at the merge base: a lag behind latest
+	// path and version as they were at the -base commit: a lag behind latest
 	// is then reported, not failed.
 	Untouched bool
 }

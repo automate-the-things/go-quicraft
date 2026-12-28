@@ -45,6 +45,7 @@ var fileReadCalls = map[string]bool{
 // pattern (docs/observability/, say) makes this test name the test file and
 // the target it reads.
 func TestDocsTestedPatternCoversTestReadTargets(t *testing.T) {
+	t.Parallel()
 	wfEnv, _ := docsOnlyStep(t)
 	docsOnly := regexp.MustCompile(wfEnv["DOCS_ONLY_PATTERN"])
 	tested := regexp.MustCompile(wfEnv["DOCS_TESTED_PATTERN"])

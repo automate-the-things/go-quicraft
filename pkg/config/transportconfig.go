@@ -19,6 +19,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"math"
+	"net"
 	"time"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
@@ -131,6 +132,34 @@ type RevocationConfig struct {
 	// during a TLS handshake. The serial number is passed as a lowercase
 	// hex string. May be nil.
 	OnCertRevoked func(serial string)
+}
+
+// AdmissionCheck decides which addresses may start a TLS handshake with this
+// host. It is an address filter and no authentication: a sender can write any
+// source address, and the transport does not validate the address before it
+// asks. Every admitted connection still passes mTLS and every later check.
+type AdmissionCheck interface {
+	// AdmitConnection is asked about a new inbound connection before its TLS
+	// handshake starts. Nil lets the handshake start; an error refuses the
+	// connection with the QUIC error CONNECTION_REFUSED and no handshake. The
+	// error's text is not sent and not logged. A panic or runtime.Goexit
+	// refuses the connection too, and is logged at a limited rate. It is not
+	// asked about connections this host dials.
+	//
+	// remote is the address the packet came from, a *net.UDPAddr. A member
+	// dials from the UDP socket it listens on, so without address translation
+	// in between it is that member's listen address.
+	//
+	// The transport makes one call at a time and accepts no other new
+	// connection until it returns; the packets of new connections wait in a
+	// bounded queue and are dropped when it is full. Stopping the transport
+	// waits for it too. So it must return fast and do no I/O. Established
+	// connections do not wait for it. It can be called before NewHost has
+	// returned, and more than once for one attempt to connect: a refusal is
+	// not remembered, and each further packet that would start the connection
+	// is asked about again. A value shared by several hosts must be safe for
+	// concurrent use.
+	AdmitConnection(remote net.Addr) error
 }
 
 // TransportConfig exposes transport-layer tuning parameters. All fields
@@ -264,17 +293,6 @@ type TransportConfig struct {
 	// maximum and reports no error.
 	UDPSendBufSize int
 
-	// Enable0RTT has no effect. Early data needs a resumed TLS session, and
-	// no session is resumed between members (members keep no session cache
-	// and issue no session tickets), so no connection carries early data
-	// whatever the value. Every reconnect is a full handshake.
-	//
-	// The option is still accepted, and setting it still requires MTLSConfig
-	// (the transport refuses to start without it). The receive path still
-	// refuses any message frame or snapshot that arrives as early data.
-	// Default: false.
-	Enable0RTT bool
-
 	// DisableCompression disables Snappy compression on the transport
 	// wire. By default, non-heartbeat messages are Snappy-compressed
 	// when the compressed payload is smaller than the original. Set
@@ -282,6 +300,15 @@ type TransportConfig struct {
 	// overhead without bandwidth savings, or when comparing against
 	// systems that do not compress transport messages.
 	DisableCompression bool
+
+	// AdmissionCheck, when set, is asked for every new inbound connection
+	// before its TLS handshake starts; an error refuses the connection with
+	// no handshake. See AdmissionCheck for the contract. Nil, the default,
+	// admits every address to the handshake. Set a pointer, or another
+	// comparable type: comparing two TransportConfig values with == panics
+	// when both hold the same non-comparable type here. It has no effect
+	// when the transport is disabled.
+	AdmissionCheck AdmissionCheck
 
 	// TransportDisabled indicates that the transport layer is not used.
 	// When true, MTLSConfig validation is skipped because no QUIC
