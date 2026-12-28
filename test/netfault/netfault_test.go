@@ -29,12 +29,13 @@ import (
 	"time"
 )
 
-// reset returns the injector to its pristine state. Every test starts from it,
-// because the state is process-global by design.
+// reset removes every injected fault and clears the fault counters and the held
+// count; the records kept over the life of the process stay. Every test that
+// uses the process-global state starts from it.
 func reset(t *testing.T) {
 	t.Helper()
 	Heal()
-	// Release the copies an earlier test decided and left on no timer.
+	// Drop the held copies an earlier test decided and never released.
 	held.Store(0)
 	t.Cleanup(Heal)
 }
@@ -649,7 +650,7 @@ func TestPartitionedCountsOnlyCutDrops(t *testing.T) {
 }
 
 // TestHeldCopiesOutliveHeal checks that a copy Decide delays is pending until
-// its timer is reported settled, through a Heal, so a caller can wait for the
+// it is released, through a Heal, so a caller can wait for the
 // network to drain.
 func TestHeldCopiesOutliveHeal(t *testing.T) {
 	reset(t)
@@ -1024,10 +1025,9 @@ func TestSnapshotReceptionOrderedAgainstRejoin(t *testing.T) {
 	}
 }
 
-// TestCutWaitsForAStartingSnapshotStream holds a stream start mid-step and
-// checks that a cut cannot be published until it finishes: the start's check
-// and its identity are one step against cut changes, so a mark taken after the
-// cut returns covers every stream that started without seeing it.
+// TestCutWaitsForAStartingSnapshotStream holds the publication of a cut open
+// and checks that a stream start waits for it and is then refused: a start
+// that runs into a cut change sees the cut and takes no identity.
 func TestCutWaitsForAStartingSnapshotStream(t *testing.T) {
 	reset(t)
 	// Stand in for a cut being published: every cut change holds snapMu

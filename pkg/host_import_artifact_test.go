@@ -155,8 +155,8 @@ func TestImportSnapshot_RejectsMalformedArtifactHeader(t *testing.T) {
 }
 
 // cancelAfterHeaderReader hands out the artifact bytes and cancels the import
-// context the moment the fixed header has been consumed, so the cancellation
-// lands deterministically between header parsing and the first disk write.
+// context the moment the fixed header has been consumed, so the context has
+// always ended when the header is parsed and before the first disk write.
 type cancelAfterHeaderReader struct {
 	data   []byte
 	offset int
@@ -201,8 +201,8 @@ func TestImportSnapshot_CanceledAfterHeaderLeavesNoState(t *testing.T) {
 func TestImportSnapshot_DirectoryCreationFailure(t *testing.T) {
 	f := newImportFixture(t)
 
-	// Occupy the snapshots root with a regular file so MkdirAll cannot
-	// create the shard/replica/snapshot path beneath it.
+	// Occupy the snapshots root with a regular file so the
+	// shard/replica/snapshot path cannot be created beneath it.
 	if err := os.WriteFile(f.snapshots, []byte("not a directory"), 0o600); err != nil {
 		t.Fatalf("write blocking file: %v", err)
 	}
@@ -220,7 +220,7 @@ func TestImportSnapshot_DirectoryCreationFailure(t *testing.T) {
 	}
 }
 
-// failAfterHeaderReader delivers the header and then fails, modelling a
+// failAfterHeaderReader delivers the fixed header and then fails, modelling a
 // truncated or aborted artifact stream (a broken pipe from the peer supplying
 // the export).
 type failAfterHeaderReader struct {
@@ -258,7 +258,7 @@ func TestImportSnapshot_StreamFailureRemovesPartialArtifact(t *testing.T) {
 		t.Fatalf("ImportSnapshot error = %v, want the stream error", err)
 	}
 
-	// The whole snapshot-<seq> directory must be gone, not just its contents.
+	// The whole snapshot-<index> directory must be gone, not just its contents.
 	snapDir := filepath.Join(f.snapshots, "shard-5", "replica-3")
 	if entries, readErr := os.ReadDir(snapDir); readErr == nil && len(entries) > 0 {
 		t.Fatalf("partial import left %d entries under %s", len(entries), snapDir)

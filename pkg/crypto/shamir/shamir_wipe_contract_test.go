@@ -104,7 +104,8 @@ func TestRawShareValue_WipesTheHeldBufferBeforeTakingTheNext(t *testing.T) {
 }
 
 // TestShareObject_DecodeWipesTheValueOnEveryPath reads the value buffer after
-// decode returned, for a share that is built and for each way to refuse one.
+// decode returned, for a share that is built and for one refused by the JSON
+// decoder, by the header check or by the value check.
 func TestShareObject_DecodeWipesTheValueOnEveryPath(t *testing.T) {
 	value := wipeContractValue(1, 40)
 	for _, tt := range []struct {

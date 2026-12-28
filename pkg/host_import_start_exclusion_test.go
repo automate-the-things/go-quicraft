@@ -26,10 +26,10 @@ import (
 )
 
 // These pin the mutual exclusion between ImportSnapshot and StartShard. An
-// import checked that the shard was stopped BEFORE taking the shard's import
-// lock, and StartShard only TRIED that lock for its staging sweep and carried
-// on without it — so a start could build a live node from the old log while an
-// import recorded a snapshot and compacted that log underneath it.
+// import checks that the shard is stopped again once it holds the shard's import
+// lock, and StartShard TRIES that lock and is refused without it — so no start
+// can build a live node from the old log while an import records a snapshot and
+// compacts that log underneath it.
 
 // TestStartShard_RefusedWhileAnImportIsInProgress: the start holds the import
 // lock for its whole length, so while an import holds it the start is refused
@@ -74,8 +74,8 @@ func TestStartShard_ConcurrentDuplicateIsNotReady(t *testing.T) {
 
 // TestStartShard_DuplicateOfAPublishedButUnfinishedStartIsNotReady: the
 // first start publishes its node before its bootstrap save, and a failed save
-// withdraws it. A second start in that window found the node and was told
-// ErrShardAlreadyExists — a caller reading that as "running" would never
+// withdraws it. A second start in that window finds the node, but must not be
+// told ErrShardAlreadyExists — a caller reading that as "running" would never
 // retry, and the shard would stay stopped. While the first start holds its
 // claim, the answer is the transient ErrShardNotReady.
 func TestStartShard_DuplicateOfAPublishedButUnfinishedStartIsNotReady(t *testing.T) {
@@ -100,10 +100,9 @@ func TestStartShard_DuplicateOfAPublishedButUnfinishedStartIsNotReady(t *testing
 }
 
 // TestImportSnapshot_RefusesAShardWithSeveralReplicas: the replica an import
-// writes under was "the first" LogDB record for the shard, and ListNodeInfo is
-// built from a map — so a shard restarted under a new replica without removing
-// the old one's data imported under either, at random, and the locked
-// re-check then failed at random too. The ambiguity is refused, every time.
+// writes under is the one the LogDB lists for the shard, in no fixed order — so
+// for a shard restarted under a new replica without removing the old one's data
+// it could be either. The ambiguity is refused, every time.
 func TestImportSnapshot_RefusesAShardWithSeveralReplicas(t *testing.T) {
 	f := newImportFixture(t)
 	f.logdb.mu.Lock()

@@ -63,7 +63,7 @@ var hostedOnlyWorkflows = []string{"ci.yml", "release.yml", "release-gates.yml",
 // regression a mutation puts back.
 // The image jobs and CI Gate read the runs-on JSON that preflight's runner
 // selection step writes, hostedRunner unless it picks the self-hosted pool.
-// The preflight step `Runner labels (ruling 633)` checks what each can pick.
+// The preflight step `Runner labels` checks what each can pick.
 const (
 	preflightRunsOn = `${{ vars.CI_RUNNER_POOL == 'balanced' && (github.server_url == 'https://github.com' && github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.CI_MAIN_RUNNER_LABEL && vars.CI_MAIN_RUNNER_LABEL_DOCKER && 'ubuntu-latest' || github.server_url == 'https://github.com' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || github.event_name == 'merge_group') && fromJSON(vars.CI_PREFLIGHT_RUNS_ON || '["self-hosted","linux","x64","bigdisk"]') || 'ubuntu-latest') || 'ubuntu-latest' }}`
 	dockerRunsOn    = `${{ github.server_url == 'https://github.com' && fromJSON(needs.preflight.outputs.runner_docker) || 'bigdisk' }}`
@@ -160,8 +160,6 @@ func waiverProblem(comment string, credentialOK bool) string {
 	return ""
 }
 
-// namesReleaseLabel reports whether a runs-on value names the release
-// runner, as a plain label or a quoted label in an expression.
 // runnerProblems lists every job of the workflow file (its base name) whose
 // runs-on breaks the hosted-first rule, given the workflow's text.
 func runnerProblems(file string, body []byte) []string {

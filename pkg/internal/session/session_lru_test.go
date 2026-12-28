@@ -21,7 +21,7 @@ import (
 )
 
 // ---------------------------------------------------------------------------
-// Session LRU: eviction order by lastActiveIndex (deterministic via clientID sort)
+// Session LRU: expiry by lastActiveIndex (removed in clientID order)
 // ---------------------------------------------------------------------------
 
 func TestSessionLRU_EvictionOrder(t *testing.T) {
