@@ -18,9 +18,11 @@ type logPosition struct{ index, term uint64 }
 // only replica 1 runs. The test sends it the appends of a leader, so it decides
 // which entries are in the log of replica 1 and how far they are committed.
 type scriptedLeader struct {
-	t    *testing.T
-	h    *Host
-	ns   *nodeState
+	t  *testing.T
+	h  *Host
+	ns *nodeState
+	// from is the replica the test plays, and term that of its last append.
+	from uint64
 	term uint64
 	last logPosition
 	// committed is the last commit index the test sent.
@@ -37,7 +39,7 @@ func scriptedMembers() map[uint64]string {
 func startScriptedFollower(t *testing.T) *scriptedLeader {
 	t.Helper()
 	h := newTestHost(t)
-	l := &scriptedLeader{t: t, h: h, last: logPosition{index: 1, term: 1}, committed: 1}
+	l := &scriptedLeader{t: t, h: h, from: 2, last: logPosition{index: 1, term: 1}, committed: 1}
 	l.start()
 	return l
 }
@@ -66,7 +68,7 @@ func (l *scriptedLeader) appendAt(prev logPosition, commit uint64, changes ...pr
 	l.t.Helper()
 	l.term += 1000
 	msg := proto.Message{
-		Type: proto.Replicate, From: 2, To: 1, ShardID: 1, Term: l.term,
+		Type: proto.Replicate, From: l.from, To: 1, ShardID: 1, Term: l.term,
 		LogIndex: prev.index, LogTerm: prev.term, Commit: commit,
 	}
 	l.last = prev
@@ -333,15 +335,16 @@ func TestAppendedConfigChange_RestartKeepsAMemberAddress(t *testing.T) {
 	l.waitAddress(3, scriptedMembers()[3], "after the entry was replaced")
 }
 
-// TestAppendedConfigChange_SharesTheRecordOfItsProposal lets a proposal of this
-// host reach the log and then fail. The proposal and its entry must be one
-// owner, so the address goes when the proposal fails.
-func TestAppendedConfigChange_SharesTheRecordOfItsProposal(t *testing.T) {
+// startWithLoggedProposal starts replica 1 as the leader of a shard whose other
+// voter, replica 3, does not run, and requests an add of replica 2 there. It
+// returns with the entry of the add in the log and on disk, last. The add cannot
+// commit until the test takes the place of replica 3.
+func startWithLoggedProposal(t *testing.T) *scriptedLeader {
+	t.Helper()
 	h := startSingleVoterShard(t)
-	ns := testLoadNode(h, 1)
+	l := &scriptedLeader{t: t, h: h, ns: testLoadNode(h, 1), from: 3}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*addressOwnerWait)
-	defer cancel()
-	// A second voter that does not run: nothing commits from here on.
+	t.Cleanup(cancel)
 	if err := h.SyncRequestAddNode(ctx, 1, 3, "127.0.0.1:6404", 0); err != nil {
 		t.Fatalf("SyncRequestAddNode: %v", err)
 	}
@@ -349,23 +352,77 @@ func TestAppendedConfigChange_SharesTheRecordOfItsProposal(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RequestAddObserver: %v", err)
 	}
-	defer pending.Release()
-	if !waitUntil(addressOwnerWait, func() bool { return ns.loggedCount.Load() == 1 }) {
+	t.Cleanup(pending.Release)
+	if !waitUntil(addressOwnerWait, func() bool { return l.ns.loggedCount.Load() == 1 }) {
 		t.Fatal("the entry of the add was never followed")
 	}
 	requireAddress(t, h, 2, appendedAddr, "with the add in the log")
-	requireSpeculativeRecords(t, ns, 1)
-	ns.lifecycleMu.Lock()
-	shared := ns.loggedAddrs[2] == ns.speculativeAddrs[2]
-	ns.lifecycleMu.Unlock()
-	if !shared {
+	l.ns.lifecycleMu.Lock()
+	index := l.ns.pendingAddrs[2].Index
+	l.ns.lifecycleMu.Unlock()
+	l.last = l.savedAt(index)
+	l.committed = index - 1
+	return l
+}
+
+// savedAt waits until the entry at index is on disk and returns its position.
+func (l *scriptedLeader) savedAt(index uint64) logPosition {
+	l.t.Helper()
+	pos := logPosition{index: index}
+	if !waitUntil(addressOwnerWait, func() bool {
+		saved, _, err := l.h.logdb.IterateEntries(nil, 0, 1, 1, index, index+1, 1<<20)
+		if err != nil || len(saved) != 1 {
+			return false
+		}
+		pos.term = saved[0].Term
+		return true
+	}) {
+		l.t.Fatalf("entry %d was never saved", index)
+	}
+	return pos
+}
+
+// TestAppendedConfigChange_SharesTheRecordOfItsProposal lets a proposal of this
+// host reach the log. The proposal and its entry must be one owner.
+func TestAppendedConfigChange_SharesTheRecordOfItsProposal(t *testing.T) {
+	l := startWithLoggedProposal(t)
+	requireSpeculativeRecords(t, l.ns, 1)
+	l.ns.lifecycleMu.Lock()
+	defer l.ns.lifecycleMu.Unlock()
+	if l.ns.loggedAddrs[2] != l.ns.speculativeAddrs[2] {
 		t.Error("the add and its log entry have a record each, want one")
 	}
+}
 
-	h.sweepPendingProposals(ns, time.Now().Add(time.Hour))
-	requireAddress(t, h, 2, "", "after the add failed")
-	requireSpeculativeRecords(t, ns, 0)
-	requireNoLoggedAddress(t, ns)
+// TestAppendedConfigChange_OutlivesItsProposal lets a request of this host fail
+// with its entry in the log. The entry can still commit, so the address stays
+// until the entry is replaced, and for good when it commits.
+func TestAppendedConfigChange_OutlivesItsProposal(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		end  func(t *testing.T, l *scriptedLeader)
+	}{
+		{"the entry is replaced", func(_ *testing.T, l *scriptedLeader) {
+			l.truncateAfter(l.savedAt(l.last.index - 1))
+			l.waitAddress(2, "", "after the add was replaced")
+		}},
+		{"the entry commits", func(t *testing.T, l *scriptedLeader) {
+			before := l.ns.configChangeIndex.Load()
+			l.commit()
+			waitAddApplied(t, l.ns, before, 2, appendedAddr, addressOwnerWait)
+			requireAddress(t, l.h, 2, appendedAddr, "after the add committed")
+			requireNoLoggedAddress(t, l.ns)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l := startWithLoggedProposal(t)
+			l.h.sweepPendingProposals(l.ns, time.Now().Add(time.Hour))
+			requireAddress(t, l.h, 2, appendedAddr, "after the request failed")
+			requireSpeculativeRecords(t, l.ns, 0)
+			tc.end(t, l)
+			requireSpeculativeRecords(t, l.ns, 0)
+		})
+	}
 }
 
 // TestFollowPendingAddresses_WithProposals mixes the entries of another host
@@ -410,6 +467,21 @@ func TestFollowPendingAddresses_WithProposals(t *testing.T) {
 			h.rollbackPreRegisteredAddress(ns, ns.peer, 2, rec)
 			requireAddress(t, h, 2, earlierAddr, "after the proposal failed")
 			h.followPendingAddresses(ns, nil)
+		}},
+		{"the proposal fails before its own entry goes", func(t *testing.T, h *Host, ns *nodeState) {
+			rec := propose(t, h, ns, earlierAddr)
+			h.followPendingAddresses(ns, view(100, earlierAddr))
+			later := propose(t, h, ns, laterAddr)
+			// Twice: a failed delivery can run the rollback a second time.
+			h.rollbackPreRegisteredAddress(ns, ns.peer, 2, rec)
+			h.rollbackPreRegisteredAddress(ns, ns.peer, 2, rec)
+			requireAddress(t, h, 2, laterAddr, "with a later proposal")
+			h.rollbackPreRegisteredAddress(ns, ns.peer, 2, later)
+			requireAddress(t, h, 2, earlierAddr, "after both proposals failed")
+			requireSpeculativeRecords(t, ns, 0)
+			h.followPendingAddresses(ns, nil)
+			requireAddress(t, h, 2, "", "after the entry left the log")
+			h.rollbackPreRegisteredAddress(ns, ns.peer, 2, rec)
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
