@@ -598,6 +598,38 @@ func TestFollowPendingAddresses_WithProposals(t *testing.T) {
 	}
 }
 
+// TestFollowPendingAddresses_ReplacedProposalOfMember replaces the entry of a
+// proposal that moves a committed member, and then the entry in its place. The
+// committed address must return, not that of the proposal.
+func TestFollowPendingAddresses_ReplacedProposalOfMember(t *testing.T) {
+	h := startSingleVoterShard(t)
+	ns := testLoadNode(h, 1)
+	ctx, cancel := context.WithTimeout(context.Background(), addressOwnerWait)
+	defer cancel()
+	before := ns.configChangeIndex.Load()
+	add, err := h.RequestAddObserver(ctx, 1, 2, earlierAddr, 0)
+	if err != nil {
+		t.Fatalf("RequestAddObserver: %v", err)
+	}
+	defer add.Release()
+	waitAddApplied(t, ns, before, 2, earlierAddr, addressOwnerWait)
+
+	rec, err := h.preRegisterAddress(ns, ns.peer, addOf(proto.AddNode, 2, appendedAddr))
+	if err != nil {
+		t.Fatalf("preRegisterAddress: %v", err)
+	}
+	for _, addr := range []string{appendedAddr, laterAddr} {
+		h.followPendingAddresses(ns, map[uint64]raft.PendingAddress{2: {Address: addr, Index: 100}})
+		requireAddress(t, h, 2, addr, "with its entry in the log")
+	}
+	h.followPendingAddresses(ns, nil)
+	requireAddress(t, h, 2, earlierAddr, "with neither entry in the log")
+	h.rollbackPreRegisteredAddress(ns, ns.peer, 2, rec)
+	requireAddress(t, h, 2, earlierAddr, "after the proposal failed")
+	requireSpeculativeRecords(t, ns, 0)
+	requireNoLoggedAddress(t, ns)
+}
+
 // TestReassertLoggedAddress covers an entry that reaches the log between the
 // settling of an earlier commit and the registration of its address.
 func TestReassertLoggedAddress(t *testing.T) {
