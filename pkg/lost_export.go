@@ -175,7 +175,8 @@ type DataLossAdmission struct {
 // ERROR and written to DataLossAdmissionFile beside the artifact, and that file
 // is durable before the artifact is complete. Put the record in the
 // application's own audit log too. A crash during the call can leave both files
-// behind; ImportSnapshot refuses such an artifact. Remove both and run again.
+// behind; ImportSnapshot refuses an artifact that is not complete. Remove both
+// and run again.
 //
 // A run with an empty Artifact writes nothing and returns the facts of the
 // record. With several lost stores, run it on each, then export the one with

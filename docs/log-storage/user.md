@@ -294,8 +294,19 @@ it back as a new replica, with a new replica ID, on empty storage; see
 [Replace a replica whose storage is lost](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost).
 The new replica catches up from its peers and loses nothing they hold.
 
-**No peers: authorized repair.** Copy the data directory first; repair cannot
-be undone. Then, with the node stopped:
+**No peers: export the lost replica first.** When no other voter of a shard is
+healthy, this store is the source. With the node stopped, call
+`quicraft.ExportLostReplica` for each such shard of the damaged log shard, then
+import each export under a new replica ID
+([Export a lost replica](../snapshots/user.md#export-a-lost-replica)). It reads
+the same clean prefix a repair keeps, changes nothing, and records who admitted
+the loss. Do it before a repair: a repaired store may no longer show its loss, and
+the export then refuses it.
+
+**Authorized repair** makes the directory open again for the shards of the other
+log shards. It gives back no replica of the cut log shard: these are lost. Do not
+start them again; remove them and bring each back under a new replica ID. Copy the
+data directory first; repair cannot be undone. Then, with the node stopped:
 
 ```go
 var corrupt *waldb.SegmentCorruptionError
