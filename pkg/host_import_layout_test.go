@@ -154,7 +154,8 @@ func TestImportSnapshot_ReachesDEKPurgeFloorAndGC(t *testing.T) {
 // TestImportSnapshot_WritesEpochMetadata pins the metadata the purge-floor scan
 // reads the epoch from. An artifact with no snapshot.meta beside it is treated
 // as sealed at an unknown epoch, so an import that writes no metadata does not
-// lose its DEK: it blocks every DEK purge for as long as the artifact stays.
+// lose its DEK: it blocks the DEK purges of the barrier its shard uses, while
+// the shard is loaded and the artifact stays.
 func TestImportSnapshot_WritesEpochMetadata(t *testing.T) {
 	const shardID, replicaID uint64 = 8, 1
 
@@ -205,7 +206,7 @@ func readSnapshotMetaFields(t *testing.T, dir string) (epoch, index, term uint64
 	if err != nil {
 		t.Fatalf("snapshot.meta unreadable in %s: %v (the purge-floor scan treats an "+
 			"artifact with no snapshot.meta as sealed at an unknown epoch and "+
-			"refuses every DEK purge)", dir, err)
+			"refuses the DEK purges of the shard's barrier)", dir, err)
 	}
 	meta, parseErr := engine.ParseSnapshotMeta(data)
 	if parseErr != nil {

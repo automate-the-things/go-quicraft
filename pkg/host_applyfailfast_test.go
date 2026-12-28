@@ -75,7 +75,8 @@ type poisonApplySM struct {
 	panicOnPoison bool
 
 	poisonApplies atomic.Int64
-	// applies counts every entry offered to Update, the poison included.
+	// applies counts every entry offered to Update: the poison and those
+	// behind it in its batch included.
 	applies atomic.Int64
 	// holdPoison, when non-nil, parks Update on the poison entry until it is
 	// closed. poisonHeld, when non-nil, is closed the moment Update parks, so
@@ -85,8 +86,8 @@ type poisonApplySM struct {
 }
 
 func (p *poisonApplySM) Update(_ context.Context, entries []sm.Entry, results []sm.Result) error {
+	p.applies.Add(int64(len(entries)))
 	for i := range entries {
-		p.applies.Add(1)
 		if bytes.Equal(entries[i].Cmd, poisonCmd) {
 			p.poisonApplies.Add(1)
 			// A test that needs a read PENDING ACROSS the halt parks the
