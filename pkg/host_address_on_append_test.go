@@ -3,8 +3,11 @@
 package quicraft
 
 import (
+	"context"
 	"testing"
+	"time"
 
+	"github.com/jeremyhahn/go-quicraft/pkg/internal/raft"
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 )
 
@@ -122,6 +125,21 @@ func (l *scriptedLeader) waitMarker(n uint64) {
 		return ok && identity == testIdentity(n)
 	}) {
 		l.t.Fatalf("the log never held the marker entry %d", n)
+	}
+}
+
+// stop stops replica 1 once its last entry is on disk, so that a restart
+// recovers it.
+func (l *scriptedLeader) stop() {
+	l.t.Helper()
+	if !waitUntil(addressOwnerWait, func() bool {
+		saved, _, err := l.h.logdb.IterateEntries(nil, 0, 1, 1, l.last.index, l.last.index+1, 1<<20)
+		return err == nil && len(saved) == 1 && saved[0].Term == l.last.term
+	}) {
+		l.t.Fatalf("entry %d was never saved", l.last.index)
+	}
+	if err := l.h.StopShard(1); err != nil {
+		l.t.Fatalf("StopShard: %v", err)
 	}
 }
 
@@ -243,4 +261,192 @@ func TestAppendedRemoval_KeepsTheAddressUntilCommit(t *testing.T) {
 	requireAddress(t, l.h, 4, earlierAddr, "with its removal in the log")
 	l.commit()
 	l.waitAddress(4, "", "after its removal committed")
+}
+
+// TestAppendedConfigChange_EarlierEntryCommits commits the first of two adds of
+// a member. The address of the second must stay, and the committed one must
+// return when the second is replaced.
+func TestAppendedConfigChange_EarlierEntryCommits(t *testing.T) {
+	l := startScriptedFollower(t)
+	first := l.append(addOf(proto.AddNonVoting, 4, earlierAddr))
+	second := l.append(addOf(proto.AddNode, 4, laterAddr))
+	l.waitAddress(4, laterAddr, "with two adds in the log")
+	l.appendAt(second, first.index)
+	if !waitUntil(addressOwnerWait, func() bool { return l.ns.configChangeIndex.Load() >= first.index }) {
+		t.Fatal("the first add never applied")
+	}
+	requireAddress(t, l.h, 4, laterAddr, "after the first add applied")
+	l.truncateAfter(first)
+	l.waitAddress(4, earlierAddr, "after the second add was replaced")
+}
+
+// TestAppendedConfigChange_RefusedAtApply commits an add that the configuration
+// refuses, because an observer cannot become a witness. The registry must end as
+// the apply step leaves it, with no record of the entry.
+func TestAppendedConfigChange_RefusedAtApply(t *testing.T) {
+	l := startScriptedFollower(t)
+	l.addCommitted(proto.AddNonVoting, 4, earlierAddr)
+	before := l.ns.configChangeIndex.Load()
+	l.append(addOf(proto.AddWitness, 4, appendedAddr))
+	l.waitAddress(4, appendedAddr, "with the refused add in the log")
+	l.commit()
+	waitAddApplied(t, l.ns, before, 4, appendedAddr, addressOwnerWait)
+	requireAddress(t, l.h, 4, appendedAddr, "after the apply step")
+	if member, ok := l.ns.peer.MemberBinding(4); !ok || member.Address != earlierAddr {
+		t.Fatalf("fixture: the configuration has %+v, %v for replica 4, want the refused add ignored", member, ok)
+	}
+	requireNoLoggedAddress(t, l.ns)
+}
+
+// TestAppendedConfigChange_StopAndRestart stops the shard with an add in the
+// uncommitted part of its log. Nothing may stay in the registry, and the address
+// must be back after a restart, before any leader has sent a message.
+func TestAppendedConfigChange_StopAndRestart(t *testing.T) {
+	l := startScriptedFollower(t)
+	start := l.last
+	l.append(addOf(proto.AddNode, 4, appendedAddr))
+	l.waitAddress(4, appendedAddr, "with its add in the log")
+
+	l.stop()
+	for replica := uint64(1); replica <= 4; replica++ {
+		requireAddress(t, l.h, replica, "", "after the stop")
+	}
+
+	l.start()
+	requireAddress(t, l.h, 4, appendedAddr, "after the restart")
+	l.truncateAfter(start)
+	l.waitAddress(4, "", "after its add was replaced")
+}
+
+// TestAppendedConfigChange_RestartKeepsAMemberAddress restarts with an entry in
+// the uncommitted part of the log that moves replica 3, a member StartShard is
+// given with its earlier address.
+func TestAppendedConfigChange_RestartKeepsAMemberAddress(t *testing.T) {
+	l := startScriptedFollower(t)
+	start := l.last
+	l.append(addOf(proto.AddNode, 3, appendedAddr))
+	l.waitAddress(3, appendedAddr, "with its new address in the log")
+	l.stop()
+	l.start()
+	requireAddress(t, l.h, 3, appendedAddr, "after the restart")
+	l.truncateAfter(start)
+	l.waitAddress(3, scriptedMembers()[3], "after the entry was replaced")
+}
+
+// TestAppendedConfigChange_SharesTheRecordOfItsProposal lets a proposal of this
+// host reach the log and then fail. The proposal and its entry must be one
+// owner, so the address goes when the proposal fails.
+func TestAppendedConfigChange_SharesTheRecordOfItsProposal(t *testing.T) {
+	h := startSingleVoterShard(t)
+	ns := testLoadNode(h, 1)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*addressOwnerWait)
+	defer cancel()
+	// A second voter that does not run: nothing commits from here on.
+	if err := h.SyncRequestAddNode(ctx, 1, 3, "127.0.0.1:6404", 0); err != nil {
+		t.Fatalf("SyncRequestAddNode: %v", err)
+	}
+	pending, err := h.RequestAddObserver(ctx, 1, 2, appendedAddr, 0)
+	if err != nil {
+		t.Fatalf("RequestAddObserver: %v", err)
+	}
+	defer pending.Release()
+	if !waitUntil(addressOwnerWait, func() bool { return ns.loggedCount.Load() == 1 }) {
+		t.Fatal("the entry of the add was never followed")
+	}
+	requireAddress(t, h, 2, appendedAddr, "with the add in the log")
+	requireSpeculativeRecords(t, ns, 1)
+	ns.lifecycleMu.Lock()
+	shared := ns.loggedAddrs[2] == ns.speculativeAddrs[2]
+	ns.lifecycleMu.Unlock()
+	if !shared {
+		t.Error("the add and its log entry have a record each, want one")
+	}
+
+	h.sweepPendingProposals(ns, time.Now().Add(time.Hour))
+	requireAddress(t, h, 2, "", "after the add failed")
+	requireSpeculativeRecords(t, ns, 0)
+	requireNoLoggedAddress(t, ns)
+}
+
+// TestFollowPendingAddresses_WithProposals mixes the entries of another host
+// with proposals of this one, in the orders a leader change can give.
+func TestFollowPendingAddresses_WithProposals(t *testing.T) {
+	view := func(index uint64, addr string) map[uint64]raft.PendingAddress {
+		return map[uint64]raft.PendingAddress{2: {Address: addr, Index: index}}
+	}
+	propose := func(t *testing.T, h *Host, ns *nodeState, addr string) *speculativeAddress {
+		t.Helper()
+		rec, err := h.preRegisterAddress(ns, ns.peer, addOf(proto.AddNonVoting, 2, addr))
+		if err != nil {
+			t.Fatalf("preRegisterAddress: %v", err)
+		}
+		return rec
+	}
+	for _, tc := range []struct {
+		name string
+		run  func(t *testing.T, h *Host, ns *nodeState)
+	}{
+		{"the proposal reaches the log after another entry", func(t *testing.T, h *Host, ns *nodeState) {
+			rec := propose(t, h, ns, earlierAddr)
+			h.followPendingAddresses(ns, view(100, laterAddr))
+			requireAddress(t, h, 2, laterAddr, "with the other entry in the log")
+			h.followPendingAddresses(ns, view(101, earlierAddr))
+			requireAddress(t, h, 2, earlierAddr, "with the entry of the proposal in the log")
+			requireSpeculativeRecords(t, ns, 1)
+			h.rollbackPreRegisteredAddress(ns, ns.peer, 2, rec)
+		}},
+		{"the entry goes before the proposal fails", func(t *testing.T, h *Host, ns *nodeState) {
+			h.followPendingAddresses(ns, view(100, earlierAddr))
+			rec := propose(t, h, ns, laterAddr)
+			requireSpeculativeRecords(t, ns, 2)
+			h.followPendingAddresses(ns, nil)
+			requireAddress(t, h, 2, laterAddr, "after the entry left the log")
+			requireSpeculativeRecords(t, ns, 1)
+			h.rollbackPreRegisteredAddress(ns, ns.peer, 2, rec)
+		}},
+		{"the proposal fails before the entry goes", func(t *testing.T, h *Host, ns *nodeState) {
+			h.followPendingAddresses(ns, view(100, earlierAddr))
+			rec := propose(t, h, ns, laterAddr)
+			h.rollbackPreRegisteredAddress(ns, ns.peer, 2, rec)
+			requireAddress(t, h, 2, earlierAddr, "after the proposal failed")
+			h.followPendingAddresses(ns, nil)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := startSingleVoterShard(t)
+			ns := testLoadNode(h, 1)
+			tc.run(t, h, ns)
+			h.followPendingAddresses(ns, nil)
+			requireAddress(t, h, 2, "", "at the end")
+			requireSpeculativeRecords(t, ns, 0)
+			requireNoLoggedAddress(t, ns)
+		})
+	}
+}
+
+// TestReassertLoggedAddress covers an entry that reaches the log between the
+// settling of an earlier commit and the registration of its address.
+func TestReassertLoggedAddress(t *testing.T) {
+	h := startSingleVoterShard(t)
+	ns := testLoadNode(h, 1)
+	if ns.settleSpeculativeAddress(2, 100, earlierAddr) {
+		t.Fatal("an entry above 100 is reported with an empty log")
+	}
+	h.followPendingAddresses(ns, map[uint64]raft.PendingAddress{2: {Address: laterAddr, Index: 101}})
+	h.publishCommittedAddress(1, 2, earlierAddr)
+	h.reassertLoggedAddress(ns, 2, 100, earlierAddr)
+	requireAddress(t, h, 2, laterAddr, "after the earlier address was published")
+	h.followPendingAddresses(ns, nil)
+	requireAddress(t, h, 2, earlierAddr, "after the later entry left the log")
+	requireNoLoggedAddress(t, ns)
+}
+
+// requireNoLoggedAddress checks that no log entry holds an address record.
+func requireNoLoggedAddress(t *testing.T, ns *nodeState) {
+	t.Helper()
+	ns.lifecycleMu.Lock()
+	defer ns.lifecycleMu.Unlock()
+	if len(ns.loggedAddrs) != 0 || ns.loggedCount.Load() != 0 {
+		t.Errorf("%d logged addresses and count %d, want none", len(ns.loggedAddrs), ns.loggedCount.Load())
+	}
 }
