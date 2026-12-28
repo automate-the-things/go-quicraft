@@ -73,8 +73,9 @@ func TestResolveImportMembership_DefaultsToTheArtifact(t *testing.T) {
 
 // TestResolveImportMembership_ReconstitutesAfterQuorumLoss is the disaster the
 // option exists for: a five-voter shard has lost three nodes permanently, so no
-// configuration change can ever commit and the shard cannot repair itself. The
-// two survivors import with a membership naming only themselves.
+// configuration change can ever commit and the shard cannot repair itself. It
+// covers the resolution alone, given a list of the two survivors:
+// ImportSnapshot itself refuses a list naming more than the importing replica.
 func TestResolveImportMembership_ReconstitutesAfterQuorumLoss(t *testing.T) {
 	artifact := artifactMembership()
 	survivors := map[uint64]string{
@@ -127,7 +128,7 @@ func TestResolveImportMembership_ReconstitutesAfterQuorumLoss(t *testing.T) {
 	}
 }
 
-// TestResolveImportMembership_RefusesUnusableOverrides covers every way an
+// TestResolveImportMembership_RefusesUnusableOverrides covers ways an
 // operator can get the map wrong. Each of these is a plausible typo in a
 // disaster-recovery runbook, and none is detectable after the fact: the shard
 // simply comes up missing writes it once acknowledged, or unable to participate

@@ -1,7 +1,7 @@
 # Shamir primitive: engineering contract
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg/crypto/shamir`, plus the
-> share-custody interfaces in `pkg/seal` · Last verified: 2026-12-23
+> share-custody interfaces in `pkg/seal` · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 Import paths:
@@ -231,9 +231,11 @@ passphrase is that key's protection, not a lesser secret, so accepting it in a
 plain `[]byte` would protect the wrong half. `Credentials.Secret` is a
 `enclave.Sealed` for every strategy method.
 
-Every root-key method derives straight from the credential's sealed passphrase
-rather than building a temporary inner strategy from a plain slice, so a
-FIPS-unapproved KDF is refused at `DeriveKey`.
+Every root-key method of a deferred strategy derives straight from the
+credential's sealed passphrase rather than building a temporary inner strategy
+from a plain slice. A strategy built with a passphrase uses its own sealed copy
+and ignores the credential. The constructors that can return an error refuse a
+FIPS-unapproved KDF; `DeriveKey` refuses it again.
 
 The `Barrier` calls the `[]byte` root-key pair, never the protected one, so in
 `Barrier.Unseal` the root key passes through the heap slice `UnsealRootKey`
@@ -263,7 +265,9 @@ what reconstruction uses, so a share string is self-contained. No function
 compares the two: a share whose `Index` was changed still combines, under its `x`.
 
 `parseRawShare` is the single copy of these rules, shared by every
-reconstruction path, so they can never diverge on which shares they accept.
+reconstruction path. The base64 text before it is not judged alike:
+`CombineBytes` ignores carriage returns and line feeds in a value, and a
+`ProtectedShare` refuses them. Trim a value read from a file first.
 
 ## 3. Invariants
 
@@ -444,7 +448,8 @@ unauthenticated caller-supplied metadata.
 - All four are concrete pointer types; match with `errors.As`.
 - `UnmarshalShareSet` returns a document that is not a JSON array as
   `encoding/json`'s own error, unwrapped and outside the four; the bounds and the
-  per-element checks run only once the array has decoded.
+  per-element checks run only once the array has decoded. The JSON `null` decodes
+  as an empty set and is a `*ValidationError`.
 - `WithValue` on a nil or destroyed share returns `enclave.ErrEnclaveDestroyed`,
   and so does `CombineProtected` when another goroutine destroys a share while it
   is being decoded. A share already destroyed when the call starts is a
@@ -527,6 +532,10 @@ Unit tests: `make test-crypto` (runs `./pkg/crypto/...`). Fuzz targets:
 | `protected_freeze_linux_test.go` | share values and reconstructed secrets are read-only after return |
 | `protected_share_race_test.go` | concurrent `WithValue`/`Destroy` |
 | `protected_borrow_test.go` | a borrow ends with its callback; split and combine release every scratch they borrow |
+| `protected_share_contract_test.go` | a refused freeze tears down a split, a share destroyed between the combine passes, a refused decode keeps the receiver's previous share |
+| `shamir_wipe_contract_test.go` | wiping of the coefficient scratch and of decoded share values; null, missing and repeated `"value"` members |
+| `base64_newline_test.go` | line breaks in a share value: `CombineBytes` ignores them, `NewProtectedShare` refuses them |
+| `split_fresh_randomness_test.go` | every split draws its own coefficients |
 | `combine_split_rejects_test.go` | a share too short for its header, mismatched payload lengths, a failed randomness read |
 | `fuzz_test.go` | the JSON decoders, `CombineBytes` and split/combine under arbitrary input |
 | `example_test.go`, `example_docs_test.go` | the compiled examples: bytes split, protected split, set decode, protected combine |

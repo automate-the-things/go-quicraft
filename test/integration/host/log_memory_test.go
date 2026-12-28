@@ -33,12 +33,14 @@ import (
 	quicraft "github.com/jeremyhahn/go-quicraft/pkg"
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
 	"github.com/jeremyhahn/go-quicraft/pkg/sm"
+	"github.com/jeremyhahn/go-quicraft/test/applyorder"
 	"github.com/jeremyhahn/go-quicraft/test/testpki"
 )
 
 // These tests prove on running hosts that a host with a log memory limit
-// passes it only by proposals already admitted, and accepts writes again
-// once the cause ends (#1464). Each sets its limits explicitly; the default
+// passes it only by proposals already admitted or, on a follower, by entries
+// replicated to it, and accepts writes again once the cause ends (#1464).
+// Each sets its limits explicitly; the default
 // limits are not what they test.
 //
 // The bound is checked against the HOST limit (HostConfig.MaxTotalInMemLogSize)
@@ -73,7 +75,7 @@ func lmValue(i int) string {
 
 // lmCmd is the command that writes lmValue(i).
 func lmCmd(i int) []byte {
-	return encodeKVPut(lmKey, lmValue(i))
+	return applyorder.EncodeKVPut(lmKey, lmValue(i))
 }
 
 // lmEntryBytes is what the log counts for one entry holding cmd.
@@ -147,7 +149,7 @@ type lmSpec struct {
 // leader helpers work on it. The cluster closes at cleanup.
 func newLogMemoryCluster(t *testing.T, specs []lmSpec) (*testCluster, []*lmNode) {
 	t.Helper()
-	assertApplyOrder(t)
+	applyorder.Assert(t)
 	ca := testpki.NewCA(t)
 	leaves := ca.Leaves(t, len(specs))
 	nodes := make([]*lmNode, len(specs))
@@ -379,7 +381,7 @@ type lmRecorderSM struct {
 // Update records the entries and applies them as kvStateMachine does. It
 // records first, so a write counted in LastApplied is already recorded.
 func (s *lmRecorderSM) Update(ctx context.Context, entries []sm.Entry, results []sm.Result) error {
-	prefix := encodeKVPut(lmKey, "v")
+	prefix := applyorder.EncodeKVPut(lmKey, "v")
 	s.mu.Lock()
 	for _, e := range entries {
 		rest, ok := bytes.CutPrefix(e.Cmd, prefix)
@@ -494,7 +496,7 @@ func lmWaitTick(t *testing.T, guard <-chan time.Time, what string) {
 }
 
 // TestLogMemory_LargeProposalsFollowerDown writes sixteen times the host
-// limit through a leader whose one follower is down, and checks that the
+// limit through a leader with one of its two followers down, and checks that the
 // leader's stored log passes the limit only by proposals already admitted,
 // that writes keep resuming, that the heap stays bounded, and that the
 // follower catches up by snapshot when it comes back. The leader is sampled
@@ -503,6 +505,8 @@ func lmWaitTick(t *testing.T, guard <-chan time.Time, what string) {
 // the first one at or below the limit. The test fails when it checked too few
 // samples, or none while the log was past half the limit. It does not require
 // a refusal: snapshots may keep the log below the limit here.
+// TestLogMemory_HeldSnapshotRefusesThenResumes requires one, and that writes
+// resume after it.
 func TestLogMemory_LargeProposalsFollowerDown(t *testing.T) {
 	const (
 		shardID   = 1
@@ -683,9 +687,129 @@ func TestLogMemory_LargeProposalsFollowerDown(t *testing.T) {
 		func() string { return fmt.Sprintf("LogMemory=%d", lmLogMemory(c, follower, shardID)) })
 }
 
+// lmHeldSaveSM is kvStateMachine as a concurrent state machine whose saves
+// wait on a gate. Applies go on while a save is held, so the log keeps
+// growing behind it; a regular state machine's applies wait for the save, and
+// the replica then appends nothing more.
+type lmHeldSaveSM struct {
+	*kvStateMachine
+
+	gate <-chan struct{}
+	// begun and saved count the saves entered and those that returned
+	// without error.
+	begun atomic.Int64
+	saved atomic.Int64
+}
+
+// PrepareSnapshot captures the state as the bytes SaveSnapshot writes.
+func (s *lmHeldSaveSM) PrepareSnapshot() (interface{}, error) {
+	return s.SnapshotBytes()
+}
+
+// SaveSnapshot waits on the gate and writes what PrepareSnapshot captured.
+func (s *lmHeldSaveSM) SaveSnapshot(_ context.Context, snapshotCtx interface{}, w io.Writer, stopper <-chan struct{}) error {
+	s.begun.Add(1)
+	select {
+	case <-s.gate:
+	case <-stopper:
+		return errors.New("logmemory test: held snapshot stopped")
+	}
+	state, ok := snapshotCtx.([]byte)
+	if !ok {
+		return fmt.Errorf("logmemory test: snapshot context is %T, want []byte", snapshotCtx)
+	}
+	if _, err := w.Write(state); err != nil {
+		return err
+	}
+	s.saved.Add(1)
+	return nil
+}
+
+var _ sm.ConcurrentStateMachine = (*lmHeldSaveSM)(nil)
+
+// TestLogMemory_HeldSnapshotRefusesThenResumes checks on a cluster of three
+// with snapshots on that a leader refuses writes at its host limit while the
+// snapshot that would free its log is held, and that writes resume once the
+// snapshot is released. Every replica's saves wait on one gate, so a change
+// of leader does not let a save through. After the release it writes the
+// limit's worth of bytes again, which fits only when snapshots free the log.
+func TestLogMemory_HeldSnapshotRefusesThenResumes(t *testing.T) {
+	const (
+		shardID = 1
+		limit   = 2 << 20
+	)
+	spec := lmSpec{hostLimit: limit, noSync: true}
+	c, nodes := newLogMemoryCluster(t, []lmSpec{spec, spec, spec})
+	gate := make(chan struct{})
+	var gateOnce sync.Once
+	openGate := func() { gateOnce.Do(func() { close(gate) }) }
+	// Cleanups run last-in first-out: the gate opens before the hosts close.
+	t.Cleanup(openGate)
+	machines := make([]*lmHeldSaveSM, len(nodes))
+	for i := range nodes {
+		machine := &lmHeldSaveSM{kvStateMachine: newKVStateMachine(), gate: gate}
+		machines[i] = machine
+		create := func(_, _ uint64) interface{} { return machine }
+		lmStartShard(t, c, i, create, testShardConfig(shardID, uint64(i+1)))
+	}
+	c.waitForClusterLeader(shardID, lmGuard)
+
+	guard := time.NewTimer(lmGuard)
+	defer guard.Stop()
+	var lastErr error
+	next, refused := 0, -1
+	for refused < 0 {
+		idx := c.findLeader(shardID)
+		if idx >= 0 {
+			// Read before the proposal, so a refusal counts only when the
+			// save had begun, and only when the stored bytes alone pass the
+			// limit: with every save held, nothing but the release ends it.
+			held := machines[idx].begun.Load() > 0 && lmLogMemory(c, idx, shardID) > limit
+			lastErr = lmProposeWithin(lmHost(c, idx), shardID, lmCmd(next), lmGuard)
+			if lastErr == nil {
+				next++
+				if next*lmValueSize > 4*limit {
+					t.Fatalf("no ErrSystemBusy after %d writes of %d bytes, four times the %d byte host limit (LogMemory %d)",
+						next, lmValueSize, uint64(limit), lmLogMemory(c, idx, shardID))
+				}
+				continue
+			}
+			if held && errors.Is(lastErr, quicraft.ErrSystemBusy) {
+				refused = idx
+				continue
+			}
+		}
+		lmWaitTick(t, guard.C, fmt.Sprintf("no lasting refusal with a save held after %d writes (last error %v)\n%s",
+			next, lastErr, shardStateDump(c, shardID)))
+	}
+	for i, m := range machines {
+		if saved := m.saved.Load(); saved != 0 {
+			t.Fatalf("node[%d]: %d saves returned while the gate was closed, want 0", i, saved)
+		}
+	}
+	t.Logf("leader node[%d] refused after %d writes, holding %d log bytes against a %d byte limit with its save held",
+		refused, next, lmLogMemory(c, refused, shardID), uint64(limit))
+
+	openGate()
+	resume := time.NewTimer(lmGuard)
+	defer resume.Stop()
+	for last := next + limit/lmValueSize; next < last; {
+		idx := c.findLeader(shardID)
+		if idx >= 0 {
+			lastErr = lmProposeWithin(lmHost(c, idx), shardID, lmCmd(next), lmGuard)
+			if lastErr == nil {
+				next++
+				continue
+			}
+		}
+		lmWaitTick(t, resume.C, fmt.Sprintf("write %d is not admitted after the snapshot was released (last error %v)\n%s",
+			next, lastErr, shardStateDump(c, shardID)))
+	}
+}
+
 // TestLogMemory_SnapshotsFailingThenRecovering fills a single replica while
-// every snapshot save fails, checks that it refuses proposals and stays under
-// its limit through three failed saves, that it still refuses while the first
+// every snapshot save fails, checks that it refuses proposals and stays within
+// one entry of its limit through three failed saves, that it still refuses while the first
 // good save is held, and that a proposal is accepted once a save has returned
 // without error, within two saves of the failure ending.
 func TestLogMemory_SnapshotsFailingThenRecovering(t *testing.T) {
@@ -695,7 +819,7 @@ func TestLogMemory_SnapshotsFailingThenRecovering(t *testing.T) {
 	)
 	c, _ := newLogMemoryCluster(t, []lmSpec{{hostLimit: limit, noSync: true}})
 	// The gate holds the first save that does not fail, so no save can
-	// complete between a count read and the proposal it is checked against.
+	// complete before the refusal during that save has been checked.
 	gate := make(chan struct{})
 	var gateOnce sync.Once
 	openGate := func() { gateOnce.Do(func() { close(gate) }) }

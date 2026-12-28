@@ -2733,6 +2733,67 @@ func TestSnapshotPerPeerMemoryCapAppliesEndToEnd(t *testing.T) {
 	}
 }
 
+// TestSnapshotReceiveMemoryFloorCoversLargestChunk pins the config floor on
+// MaxSnapshotReceiveMemory to the receiver's own charge for the largest legal
+// chunk: a budget config.Validate accepts must never be one that refuses such
+// a chunk on every attempt.
+func TestSnapshotReceiveMemoryFloorCoversLargestChunk(t *testing.T) {
+	tc := config.TransportConfig{}
+	tc.SetDefaults()
+	tc.MaxSnapshotReceiveMemory = maxSnapshotChunkResidentBytes - 1
+	err := tc.Validate()
+	if err == nil || !strings.Contains(err.Error(), "TransportConfig.MaxSnapshotReceiveMemory") {
+		t.Fatalf("Validate() with MaxSnapshotReceiveMemory one byte below the "+
+			"largest chunk charge (%d) = %v, want an error naming the field",
+			maxSnapshotChunkResidentBytes, err)
+	}
+}
+
+// TestSnapshotPerPeerReceiveMemoryRejectionNamesSetting checks that a peer
+// sending more than its share, while the host-wide budget still has room, is
+// refused with a detail naming the setting to raise and the share, and that
+// the host-wide refusal names the setting as well.
+func TestSnapshotPerPeerReceiveMemoryRejectionNamesSetting(t *testing.T) {
+	sr := newSnapshotReceiver(4, 1<<30, 0, 0, newTestHandler())
+	share := sr.maxPerPeerMemory
+	if share != 512<<20 {
+		t.Fatalf("per-peer share = %d, want 512 MiB at the defaults", share)
+	}
+	if rej := sr.reserveChunkMemory("peer-a", share); rej != nil {
+		t.Fatalf("a charge of exactly the share was refused: %q", rej.detail)
+	}
+	rej := sr.reserveChunkMemory("peer-a", 1)
+	if rej == nil {
+		t.Fatal("a peer was allowed past its share of the receive budget")
+	}
+	if sr.AvailableMemory() <= 0 {
+		t.Fatal("fixture: the host-wide budget is exhausted, so this is not a per-peer refusal")
+	}
+	for _, want := range []string{"per-peer", "MaxSnapshotReceiveMemory", "share", "ceil(n/2)/n"} {
+		if !strings.Contains(rej.detail, want) {
+			t.Fatalf("per-peer rejection %q does not name %q", rej.detail, want)
+		}
+	}
+	if rej.budget != share {
+		t.Fatalf("per-peer rejection budget = %d, want the share %d", rej.budget, share)
+	}
+
+	// A second peer takes the rest; a third finds the host-wide budget empty.
+	if r := sr.reserveChunkMemory("peer-b", share); r != nil {
+		t.Fatalf("second peer's share was refused: %q", r.detail)
+	}
+	rej = sr.reserveChunkMemory("peer-c", 1)
+	if rej == nil {
+		t.Fatal("a charge past the host-wide budget was admitted")
+	}
+	if strings.Contains(rej.detail, "per-peer") ||
+		!strings.Contains(rej.detail, "MaxSnapshotReceiveMemory") {
+		t.Fatalf("host-wide rejection %q does not name MaxSnapshotReceiveMemory", rej.detail)
+	}
+	sr.releaseChunkMemory("peer-a", share)
+	sr.releaseChunkMemory("peer-b", share)
+}
+
 // TestSnapshotReceiverRejectionDispatched verifies a receiver-side rejection
 // reaches OnSnapshotRejected through the listener dispatcher the host installs,
 // not inline on the receive goroutine. The listener blocks until released: run

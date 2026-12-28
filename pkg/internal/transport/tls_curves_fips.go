@@ -45,7 +45,7 @@ import "crypto/tls"
 // absence-not-refusal shape pkg/seal uses for Argon2id and ChaCha20.
 //
 // P-256 and P-384 are offered after the hybrid rather than instead of it:
-// P-256 is the classical group this list shares with the standard build
+// they are the classical groups this list shares with the standard build
 // (tls_curves_nofips.go), so a FIPS node still handshakes with a standard
 // peer that offers no hybrid.
 func handshakeCurves() []tls.CurveID {

@@ -39,9 +39,9 @@ RFC changes nothing this code implements:
   "ECDHE", the TLS 1.3 reference moves from RFC 8446 to RFC 9846 (so
   "Section 4.2.8.2" becomes "Section 4.3.8.2"), and some commas.
 
-The pin is not moved here. Re-pinning the reference from the draft to RFC 10024
-(`docs/references/`, its README index and the `ROADMAP.md` standards-watch
-line) is a separate documentation change.
+The pin was not moved in this pass. It has been moved since:
+[docs/references/README.md](../references/README.md) lists RFC 10024 and marks
+the draft superseded.
 
 ## Fuzz corpora
 

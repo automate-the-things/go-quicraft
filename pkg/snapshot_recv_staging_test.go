@@ -74,8 +74,8 @@ func recvStageDirs(f *recvFixture, index uint64) []string {
 // complete artifact the receive had not created.
 //
 // The receive uses the discipline ImportSnapshot uses: stage in a directory
-// this receive created, publish with one rename, and never remove a directory
-// it merely found.
+// this receive created, publish with one rename, and on a failure remove only
+// what this receive created.
 func TestSnapshotReceive_FailedTransferDoesNotDestroyTheExistingArtifact(t *testing.T) {
 	f := newRecvFixture(t, createTestBarrier(t))
 	const index, term = uint64(1700), uint64(4)
@@ -208,15 +208,14 @@ func TestSnapshotReceive_RefusesToPublishOverTheRecordedSnapshot(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 // TestRecoverLogReader_CarriesTheArtifactDescription pins that the snapshot
-// StartShard hands the raft LogReader carries the DURABLE record's full
-// description of the artifact.
+// StartShard hands the raft LogReader carries the DURABLE record's
+// Compression, OnDiskIndex and Epoch, and the artifact's size.
 //
 // The LogReader's copy is what the SEND path reads when this replica becomes
-// leader and ships the snapshot on (forEachSnapshotChunk reads snap.OnDiskIndex
-// and snap.Epoch straight out of it), and it is what the commit pipeline
-// converts back into a LogDB record on the receiving side. A field dropped in
-// this one literal is therefore a field the FOLLOWER records wrong: a snappy
-// artifact announced as uncompressed is fed to its state machine as garbage.
+// leader and ships the snapshot on: snap.Epoch decides whether the artifact is
+// decrypted first, and snap.OnDiskIndex goes into every chunk, so dropped in
+// this one literal it is a field the FOLLOWER records wrong. No chunk carries
+// the Compression: the receiver classifies it from the bytes.
 func TestRecoverLogReader_CarriesTheArtifactDescription(t *testing.T) {
 	const shardID, replicaID = uint64(41), uint64(1)
 

@@ -501,10 +501,10 @@ func TestSnapshotReceive_FailurePropagation(t *testing.T) {
 		{name: "write_fails", op: opWrite, match: "snapshot.dat", wants: "write"},
 		{name: "data_fsync_fails", op: opSync, match: "snapshot.dat", wants: "sync"},
 		// The receive encrypts INLINE, so the artifact is written exactly once:
-		// there is no plaintext file to re-encrypt, no scratch sibling, and no
-		// rename. The failure modes the two-step write had (a failed re-encrypt
-		// rename, a failed scratch fsync) are covered by write_fails and
-		// data_fsync_fails above, which are now the encrypting write itself.
+		// there is no plaintext file to re-encrypt, no re-encrypt scratch file,
+		// and no rename of one. The failure modes the two-step write had (a
+		// failed re-encrypt rename, a failed scratch fsync) are covered by
+		// write_fails and data_fsync_fails above, which are now the encrypting write itself.
 		{name: "metadata_write_fails", op: opWrite, match: "snapshot.meta", wants: "metadata"},
 		{name: "metadata_fsync_fails", op: opSync, match: "snapshot.meta", wants: "metadata"},
 		// The publishing rename is the step that makes the canonical name
@@ -760,10 +760,11 @@ func (d *flakyGetSnapshotDB) GetSnapshot(shardID, replicaID uint64) (logdb.Snaps
 
 // TestSnapshotReceive_CleanupDoesNotDestroyCommittedSnapshot asserts that a
 // receive which does NOT commit never deletes a snapshot directory LogDB
-// already durably references. The cleanup path removes the whole snapshot
-// directory, and the directory name is a pure function of the snapshot index,
-// so any second receive of an index already recorded in LogDB is aimed at
-// committed state.
+// already durably references. The published directory name is a pure
+// function of the snapshot index, so a second receive of an index already
+// recorded in LogDB names committed state. A receive is staged in a directory of
+// its own, and its cleanup removes that one, or a published directory only when
+// no LogDB record may name it.
 func TestSnapshotReceive_CleanupDoesNotDestroyCommittedSnapshot(t *testing.T) {
 	payload := []byte("committed-snapshot-content-that-must-survive")
 	const index, term = uint64(2100), uint64(6)
@@ -803,9 +804,10 @@ func TestSnapshotReceive_CleanupDoesNotDestroyCommittedSnapshot(t *testing.T) {
 			t.Fatalf("GetSnapshot: %v", err)
 		}
 
-		// The dedup guard is the only thing keeping a re-delivery away from
-		// the committed directory, and it is skipped when the LogDB read
-		// fails. Make the ensuing re-receive fail so the cleanup path runs.
+		// The dedup guard needs the LogDB record, so a failed LogDB read
+		// refuses the re-delivery before anything is staged. The injected
+		// snapshot.meta fsync failure is reached only by a receive that goes
+		// on past that read.
 		f.host.logdb = &flakyGetSnapshotDB{LogDB: f.ldb}
 		f.fs.failOnce(opSync, "snapshot.meta", errInjected)
 		if err := f.handler.HandleSnapshot(f.chunks(index, term, payload), authorizeAllSenders); err == nil {

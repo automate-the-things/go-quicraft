@@ -244,7 +244,7 @@ func (b *purgeCountingBarrier) PurgeEpochsBefore(ctx context.Context, minEpoch u
 
 // TestRotateBarrierKey_RotationAtMaxEpochWithFullEpochSetRunsNoPurge pins the host side
 // of the refusal order: a real barrier at the largest epoch that also tracks
-// MaxKnownEpochs epochs refuses rotation with ErrInvalidSealedEpoch, so the
+// MaxKnownEpochs epochs refuses rotation with ErrEpochExhausted, so the
 // host must not take the ErrKnownEpochsExhausted path that purges epochs and
 // retries. No purge runs, nothing is persisted and every epoch is kept.
 func TestRotateBarrierKey_RotationAtMaxEpochWithFullEpochSetRunsNoPurge(t *testing.T) {
@@ -292,7 +292,7 @@ func TestRotateBarrierKey_RotationAtMaxEpochWithFullEpochSetRunsNoPurge(t *testi
 	if got := rb.SealedRootKeyData().KnownEpochs; !slices.Equal(got, known) {
 		t.Fatalf("known epochs changed: %d before, %d after", len(known), len(got))
 	}
-	if !strings.Contains(logs.String(), "ErrInvalidSealedEpoch") && !strings.Contains(logs.String(), "cannot rotate past epoch") {
+	if !strings.Contains(logs.String(), "cannot rotate past epoch") {
 		t.Fatalf("the host did not report the refusal; logs:\n%s", logs.String())
 	}
 }

@@ -46,8 +46,8 @@ func TestConfig_ToQuicraft_DefaultValues(t *testing.T) {
 	if qc.CheckQuorum == nil {
 		t.Fatal("CheckQuorum should not be nil")
 	}
-	if *qc.CheckQuorum {
-		t.Error("CheckQuorum: default dragonboat Config has CheckQuorum=false, expected BoolPtr(false)")
+	if !*qc.CheckQuorum {
+		t.Error("CheckQuorum: got BoolPtr(false) from the default dragonboat Config, want BoolPtr(true): the check is always on")
 	}
 	if qc.PreVote == nil {
 		t.Fatal("PreVote should not be nil")
@@ -277,6 +277,35 @@ func TestConfig_ToQuicraft_UnsetCompactionOverheadSmallSnapshotEntries(t *testin
 	}
 	if qc.CompactionOverhead != 999 {
 		t.Errorf("CompactionOverhead: got %d, want 999 (SnapshotEntries-1)", qc.CompactionOverhead)
+	}
+	qc.SetDefaults()
+	if err := qc.Validate(); err != nil {
+		t.Errorf("quicraft Validate failed after SetDefaults: %v", err)
+	}
+}
+
+func TestConfig_ToQuicraft_DisableAutoCompactionsSnapshotEntriesOne(t *testing.T) {
+	// The overhead is derived from the interval, so the interval must be
+	// raised to quicraft's minimum first: an overhead derived from 1 is 0,
+	// which SetDefaults replaces with a value above the interval.
+	c := Config{
+		ShardID:                1,
+		ReplicaID:              1,
+		ElectionRTT:            10,
+		HeartbeatRTT:           1,
+		SnapshotEntries:        1,
+		DisableAutoCompactions: true,
+	}
+	if err := c.Validate(); err != nil {
+		t.Fatalf("shim Validate failed: %v", err)
+	}
+
+	qc := c.ToQuicraft()
+	if qc.SnapshotEntries != 2 {
+		t.Errorf("SnapshotEntries: got %d, want 2", qc.SnapshotEntries)
+	}
+	if qc.CompactionOverhead != 1 {
+		t.Errorf("CompactionOverhead: got %d, want 1", qc.CompactionOverhead)
 	}
 	qc.SetDefaults()
 	if err := qc.Validate(); err != nil {

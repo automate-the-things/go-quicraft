@@ -30,6 +30,7 @@ import (
 	"github.com/quic-go/quic-go"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
+	"github.com/jeremyhahn/go-quicraft/test/applyorder"
 	"github.com/jeremyhahn/go-quicraft/test/testpki"
 )
 
@@ -72,7 +73,7 @@ func TestHostAPI_CARollover_ThreeNode(t *testing.T) {
 				return
 			default:
 			}
-			cmd := encodeKVPut(fmt.Sprintf("rollover-%05d", i), "v")
+			cmd := applyorder.EncodeKVPut(fmt.Sprintf("rollover-%05d", i), "v")
 			if _, err := tryProposeToLeader(cluster, shardID, cmd, defaultTimeout); err != nil {
 				failures.Add(1)
 				lastErr.Store(err.Error())

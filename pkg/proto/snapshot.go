@@ -27,10 +27,12 @@ package proto
 // payload to stream. The state machine kind is a property of the local process,
 // not of the snapshot.
 //
-// The format carries no checksum. Snapshot integrity rests on TLS in transit
-// and barrier AEAD at rest, so a shard configured with a plaintext barrier
-// (seal.None) has no at-rest integrity check on its snapshot artifacts: silent
-// bit rot or a truncated artifact is recovered into the state machine.
+// This format carries no checksum. TLS protects it in transit. At rest, the
+// snapshot.meta beside the data file records its length and xxhash64, and both
+// are checked before the data is recovered, sent, exported or imported, so bit
+// rot or truncation is refused under any barrier. The hash is not
+// cryptographic: only the barrier's AEAD detects a hostile change, so a
+// plaintext barrier (seal.None) does not.
 type Snapshot struct {
 	// ShardID identifies the Raft shard this snapshot belongs to.
 	ShardID uint64
@@ -57,7 +59,7 @@ type Snapshot struct {
 	// as a config.CompressionType value widened to uint64 (this package
 	// cannot import config — config imports it).
 	//
-	// It is a property of what the WRITER did, not of the reader's own
+	// It is a property of what the writer did, not of the reader's own
 	// configuration, so a recovery must take it from the artifact's record.
 	// Without the field on this type, every snapshot record built by
 	// converting a proto.Snapshot recorded NoCompression whatever the data
@@ -159,7 +161,7 @@ func (s *Snapshot) UnmarshalFrom(buf []byte) (int, error) {
 // IsEmpty returns true if the snapshot has no meaningful content
 // (zero Index and zero Term).
 //
-// The log POSITION is the whole test, and that is a deliberate semantic the rest
+// The log position is the whole test, and that is a deliberate semantic the rest
 // of the engine depends on: a snapshot is identified by the (Index, Term) it
 // covers, and one that covers nothing is not a snapshot regardless of what else
 // happens to be filled in. Message.MarshalTo uses it as the presence flag for

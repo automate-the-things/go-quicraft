@@ -29,7 +29,8 @@ func (e *EnvNotCapturedError) Error() string {
 		" (run capture-env.sh on the target, or make perf-remote which does it for you)"
 }
 
-// EnvParseError reports an env.json that exists but cannot be read as one.
+// EnvParseError reports an env.json, or a stored result file, that exists but
+// cannot be parsed as one.
 type EnvParseError struct {
 	Path   string
 	Detail string
@@ -90,7 +91,8 @@ func (e *ProtectedFileError) Error() string {
 		" is hand-written and the generator never owns it"
 }
 
-// UnknownSystemError reports a system name that is not a benchmark system.
+// UnknownSystemError reports a profile directory that Open cannot take a
+// profile name from; System holds that directory.
 type UnknownSystemError struct {
 	System string
 }
