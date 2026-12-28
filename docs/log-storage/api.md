@@ -250,7 +250,7 @@ func Open(dir string, opts ...Option) (*DB, error)
 | `WithMaxFileSize(n)` | segment rotation threshold, at most 4 GiB − 1 (`ErrInvalidMaxFileSize` above, or at 0 or less) and at least two blocks (`ErrSegmentTooSmallForEntry` below) | 64 MiB. Safe to change on a populated directory: recovery never reads it, so it only moves future rotations. |
 | `WithNoSync(true)` | skip every fsync and every directory sync | off. Tests and container benchmarks only. Nothing in such a segment is ever acknowledged, so recovery is always free to truncate it. |
 | `WithBarrier(b WALBarrier)` | at-rest encryption | none. The barrier must be initialized and unsealed before `Open`; a sealed one fails with `ErrBarrierContextUnresolved`. |
-| `WithMetrics(m LogDBMetrics)` | `SaveState` write latency, fsync latency (not the sync at a segment rotation), compaction latency, and record bytes written (after encryption, without block framing) | nil, which skips collection |
+| `WithMetrics(m LogDBMetrics)` | `SaveState` write latency, fsync latency (also of the sync and the close at a segment rotation, and of each segment close at `Close`), compaction latency, and record bytes written (after encryption, without block framing) | nil, which skips collection |
 | `WithFS(fs FS)` | filesystem abstraction | `DefaultFS()`. The fault-injection seam. An `FS` that also implements `DirLocker` (as `DefaultFS()` does) is used to lock the directory; one that does not opens unlocked, so a wrapper around the real filesystem should forward `LockDir`. |
 | `WithDiskMonitorOpts(maxBytes, ...DiskMonitorOption)` | disk-usage ceiling | none |
 
@@ -333,7 +333,11 @@ never runs one on its own. Recovery itself truncates only an interrupted write,
 which was never acknowledged; it never discards acknowledged data.
 A repair that fails after it has started deleting
 segments still returns, beside the error, a `RepairResult` whose
-`SegmentsDeleted` lists the segments already removed or emptied.
+`SegmentsDeleted` lists the segments already removed or emptied, and a failed
+`Sync` or `Close` after the cut still reports the bytes cut in
+`BytesDiscarded`. After any error of the removal step, a `*DirSyncError` or a
+`*RecoveryError`, the listed removals are not proven durable and may not
+survive a crash: run the repair again before the node is started.
 
 ### Re-encrypt a WAL
 
@@ -354,7 +358,12 @@ wrapping `fsutil.ErrDirLocked`).
 Either barrier may be nil for a plaintext side. `opts` apply to both sides, so
 pass the options the node normally opens its WAL with. This is the supported
 path for a sealing-strategy change; changing it in place across a restart is
-not.
+not. After a run that failed part way, delete the partial destination before
+you try again: the next run refuses it as not empty. Delete it only if you
+know that it was absent or empty before the run that failed. A run refused
+with `Op` `"dest-not-empty"` or with `fsutil.ErrDirLocked` wrote nothing
+there. After either, and after any other `"open-dest"` error, check what that
+directory holds before you delete anything.
 
 Snapshot data files are not in the WAL. `snapFn` must re-encrypt each node's
 file and return its new epoch; when either barrier is set and a node has a

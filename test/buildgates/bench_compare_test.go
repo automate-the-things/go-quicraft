@@ -106,6 +106,7 @@ func newBenchCompareTree(t *testing.T, fakeGo string) (dir, bin string, env []st
 }
 
 func TestBenchCompare_UntrackedFileIsDirty(t *testing.T) {
+	t.Parallel()
 	requireTools(t, "bash", "git")
 	realGit, err := exec.LookPath("git")
 	if err != nil {

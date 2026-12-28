@@ -28,7 +28,7 @@ import (
 	quicraft "github.com/jeremyhahn/go-quicraft/pkg"
 )
 
-// TestIntegration_DB_LeaderCrashDuringSnapshot verifies the remaining nodes elect a leader and keep committed data when the leader stops mid-snapshot.
+// TestIntegration_DB_LeaderCrashDuringSnapshot verifies the remaining nodes elect a leader and keep committed data when the leader stops right after a snapshot request returns.
 func TestIntegration_DB_LeaderCrashDuringSnapshot(t *testing.T) {
 	cluster := newDBTestCluster(t, 3)
 	defer cluster.close()
@@ -51,7 +51,8 @@ func TestIntegration_DB_LeaderCrashDuringSnapshot(t *testing.T) {
 	verifyAllData(t, cluster, trackers, 1, preData)
 	t.Logf("25 pre-crash entries verified on all nodes")
 
-	// Request a snapshot on the leader and immediately crash it.
+	// Request a snapshot on the leader and wait for the request to return;
+	// the leader is stopped right after.
 	leaderHost := cluster.hosts[leaderIdx]
 	var snapshotRequested bool
 	for attempt := range 5 {

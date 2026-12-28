@@ -15,6 +15,8 @@
 // Package durable holds the integration test of the durable-by-default row
 // (#1303, #1309): with the default HostConfig and the default write mode a
 // write is acknowledged only after a quorum of voting members has fsynced it
-// to the WAL. The tests carry the integration build tag; run them with
+// to the WAL. It also holds the test of the opt-in writemode.WALDurable, which
+// acknowledges a write once the leader's own WAL has persisted it. The tests
+// carry the integration build tag; run them with
 // `make integration-test-durable-by-default`.
 package durable

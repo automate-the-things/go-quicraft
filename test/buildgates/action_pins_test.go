@@ -520,6 +520,7 @@ func tagGuardGit(t *testing.T, dir string, env []string, args ...string) string 
 // ("directory not empty"). The remote and the work tree must have every
 // background gc/maintenance path switched off.
 func TestTagMovementGuardRemoteHasNoBackgroundGC(t *testing.T) {
+	t.Parallel()
 	_, remote, env := newTagGuardRepos(t)
 	get := func(key string) string {
 		t.Helper()

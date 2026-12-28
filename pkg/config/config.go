@@ -355,10 +355,9 @@ type Config struct {
 	// set it explicitly.
 	RequireMemberIdentities bool
 
-	// CheckQuorum enables the leader to step down if it cannot reach a
-	// quorum within an election timeout. Defaults to true when nil.
-	// Set to BoolPtr(false) to explicitly disable for benchmarking
-	// or compatibility testing. Disabling is UNSAFE for production.
+	// CheckQuorum makes the leader step down if it cannot reach a quorum
+	// within an election timeout. It is always on: leave the field nil.
+	// BoolPtr(true) is accepted, and Validate refuses BoolPtr(false).
 	CheckQuorum *bool
 
 	// PreVote enables the pre-vote protocol extension to prevent disruptive
@@ -685,13 +684,12 @@ type Config struct {
 // SetDefaults fills zero-valued fields with their documented defaults.
 //
 // CheckQuorum, PreVote, and OrderedConfigChange default to true when nil.
-// The first two keep a shard available: without CheckQuorum a leader that
-// loses its quorum does not step down (and Validate refuses LeaseRead), and
-// without PreVote partitioned nodes can cause disruptive elections.
-// Explicitly setting these to BoolPtr(false) is respected but will emit a
-// warning during Validate(). OrderedConfigChange is the exception:
-// membership changes are always serialised, so BoolPtr(false) is accepted
-// and warned about but has no effect (see the field).
+// An explicit BoolPtr(false) is kept, and Validate decides about it:
+// CheckQuorum is refused, because a leader that loses its quorum must step
+// down. PreVote is accepted with a warning, because without it partitioned
+// nodes can cause disruptive elections. OrderedConfigChange is accepted with
+// a warning and has no effect: membership changes are always serialised (see
+// the field).
 func (c *Config) SetDefaults() {
 	// Safety-critical defaults: only apply when user has not explicitly set.
 	if c.CheckQuorum == nil {
@@ -978,8 +976,13 @@ func (c *Config) validateCompression() error {
 }
 
 func (c *Config) validateLeaseRead() error {
+	// Before the check of CheckQuorum itself, so LeaseRead keeps its own error.
 	if c.LeaseRead && !c.GetCheckQuorum() {
 		return &LeaseReadRequiresCheckQuorumError{}
+	}
+	if !c.GetCheckQuorum() {
+		return newValidationError("CheckQuorum",
+			"must not be false: a leader without a quorum must step down (leave it nil)")
 	}
 	if c.LeaseRead && c.ElectionRTT < 5 {
 		return newValidationError("ElectionRTT",
@@ -994,12 +997,10 @@ func (c *Config) validateLeaseRead() error {
 	return nil
 }
 
-// warnDisabledSafetyFlags emits warnings when safety booleans are explicitly
-// disabled. These are not rejected to support benchmarking and compatibility testing.
+// warnDisabledSafetyFlags emits a warning when PreVote or OrderedConfigChange
+// is explicitly disabled. These are not rejected to support benchmarking and
+// compatibility testing. CheckQuorum is refused before this runs.
 func (c *Config) warnDisabledSafetyFlags() {
-	if c.CheckQuorum != nil && !*c.CheckQuorum {
-		slog.Warn("CheckQuorum disabled: leader will not step down on quorum loss")
-	}
 	if c.PreVote != nil && !*c.PreVote {
 		slog.Warn("PreVote disabled: partitioned nodes may cause disruptive elections")
 	}

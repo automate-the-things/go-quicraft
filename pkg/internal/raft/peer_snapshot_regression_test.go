@@ -29,7 +29,7 @@ import (
 // InstallSnapshot ever reaches raft: the transport streams a snapshot as
 // chunks and the receiving host rebuilds this message itself once the
 // artifact is persisted and verified (hostMessageHandler.HandleSnapshot ->
-// deliverSnapshotControl -> Engine.DeliverLocal). A test that built it
+// deliverWithRetry -> Engine.DeliverLocalTo). A test that built it
 // without the stamp would be modelling a message the system cannot produce.
 func installSnapshotMsg(ss proto.Snapshot) proto.Message {
 	return proto.Message{
@@ -59,7 +59,7 @@ func localInstallSnapshotMsg(ss proto.Snapshot) proto.Message {
 // GetUpdate once, so a restore (snapshot A), the leader's follow-up entries,
 // and a newer snapshot (snapshot B) can all be stepped before the engine ever
 // sees snapshot A. Snapshot B then matches the log at its index, and the
-// matching-log branch fast-forwards committed AND processed past snapshot A —
+// matching-log branch would fast-forward committed AND processed past snapshot A —
 // while inmem still holds snapshot A, because the pending snapshot is cleared
 // only by the engine's persistence ack (commitUpdate -> savedSnapshot).
 //
@@ -158,12 +158,12 @@ func TestPeer_InstallSnapshot_PendingSnapshotIsNeverSuperseded(t *testing.T) {
 // committed index) never overwrites the local membership, even when an
 // unrelated snapshot is still pending persistence.
 //
-// Peer.Handle adopts the snapshot's membership unconditionally when the log
-// was restored, because a restore fast-forwards the processed marker past the
-// config changes the snapshot subsumes. Deriving "restored" from a merely
-// non-nil pending snapshot makes a REJECTED retransmission of an older
-// snapshot inherit the newer snapshot's restore and roll the membership (and
-// the raft remotes derived from it) backwards.
+// Peer.Handle adopts the snapshot's membership only when the message advanced
+// the committed index, because such an install fast-forwards the processed
+// marker past the config changes the snapshot subsumes. Taking a merely
+// non-nil pending snapshot as the sign would make a REJECTED retransmission of
+// an older snapshot inherit the newer snapshot's restore and roll the
+// membership (and the raft remotes derived from it) backwards.
 func TestPeer_InstallSnapshot_RejectedSnapshotKeepsMembership(t *testing.T) {
 	cfg := testConfig()
 	cfg.PreVote = config.BoolPtr(false)
@@ -228,9 +228,9 @@ func TestPeer_InstallSnapshot_RejectedSnapshotKeepsMembership(t *testing.T) {
 // nil. If Peer.Handle gated membership adoption on `err == nil` alone, a
 // stale-term InstallSnapshot — one raft refused to act on — would still
 // rewrite the membership: the set quorum() is computed over, replaced with no
-// term check, no log proof and no committed entry behind it. The only guard
-// left would be the ConfigChangeID carried in the message itself, which the
-// sender chooses.
+// term check, no log proof and no committed entry behind it. The
+// ConfigChangeID carried in the message itself is no guard: adoption does not
+// compare it, and the sender chooses it.
 //
 // Any authenticated member of the shard could then hand a peer an arbitrary
 // configuration — for example one in which it is the sole voter.
@@ -245,8 +245,8 @@ func TestPeer_InstallSnapshot_StaleTermDoesNotRewriteMembership(t *testing.T) {
 	}
 
 	// A deposed leader (or any shard member) at term 3 sends a snapshot
-	// carrying a configuration of its choosing, with a ConfigChangeID high
-	// enough to beat the strictly-newer test.
+	// carrying a configuration of its choosing, with a ConfigChangeID far
+	// above the local one.
 	forged := proto.Snapshot{
 		Index: 50,
 		Term:  3,
@@ -280,8 +280,9 @@ func TestPeer_InstallSnapshot_StaleTermDoesNotRewriteMembership(t *testing.T) {
 // The LOCAL snapshot-receive path builds its InstallSnapshot exactly as
 // hostMessageHandler.HandleSnapshot does — no term at all — and injects it
 // through the local delivery API. That message must still install its
-// membership: it is the ONLY thing that can repair a joining node's
-// incomplete membership (the bootstrap confState is not in the log).
+// membership: once the leader has compacted its log, it is the ONLY thing that
+// can repair a joining node's incomplete membership (the bootstrap entry is no
+// longer there to replicate).
 func TestPeer_InstallSnapshot_LocalInjectionAdoptsMembership(t *testing.T) {
 	cfg := testConfig()
 	cfg.PreVote = config.BoolPtr(false)
@@ -371,10 +372,10 @@ func TestPeer_InstallSnapshot_WireDeliveredIsRefused(t *testing.T) {
 	}
 }
 
-// Joining-node variant. A joining node adopts membership UNCONDITIONALLY
-// (its own ConfigChangeID equals the snapshot's, so the strictly-newer test
-// cannot protect it), which makes it the softest target for the forgery. Its
-// adoption must be gated on the delivery path just the same.
+// Joining-node variant. A joining node holds only an incomplete configuration
+// and waits for a snapshot to bring it the rest, which makes it the softest
+// target for the forgery. Its adoption must be gated on the delivery path just
+// the same.
 func TestPeer_InstallSnapshot_JoiningNodeRefusesWireDelivery(t *testing.T) {
 	cfg := testConfig()
 	cfg.PreVote = config.BoolPtr(false)
@@ -420,14 +421,14 @@ func TestPeer_InstallSnapshot_JoiningNodeRefusesWireDelivery(t *testing.T) {
 
 // TestPeer_InstallSnapshot_RejectedSnapshotDoesNotRedefineMembership pins the
 // gate on raft's snapshot REJECTION path. handleSnapshot refuses a snapshot at
-// or below the committed index and returns nil, so a nil error from step never
-// meant the snapshot was installed. Membership was adopted anyway.
+// or below the committed index and returns nil, so a nil error from step does
+// not mean the snapshot was installed, and must not adopt its membership.
 //
 // A rejected snapshot's configuration is by definition older than what this
 // replica has already committed, so adopting it rolls the voting set backwards.
 func TestPeer_InstallSnapshot_RejectedSnapshotDoesNotRedefineMembership(t *testing.T) {
-	// The joining path is the sharp one: it deliberately bypasses the
-	// ConfigChangeID staleness test, so it adopted EVERY rejected
+	// The joining replica is the sharp one: adoption compares no
+	// ConfigChangeID, so without the gate it would take EVERY rejected
 	// retransmission — including configurations that do not name this replica.
 	t.Run("joining replica", func(t *testing.T) {
 		p := newTestPeerWithLog(t, testConfigWithID(1, 6), contiguousEntries(10),
@@ -467,7 +468,7 @@ func TestPeer_InstallSnapshot_RejectedSnapshotDoesNotRedefineMembership(t *testi
 		}
 	})
 
-	// The non-joining path was reachable too, through a rejected snapshot
+	// An established replica must refuse too, even a rejected snapshot
 	// carrying a ConfigChangeID higher than the local one.
 	t.Run("established replica", func(t *testing.T) {
 		p := newTestPeerWithLog(t, testConfigWithID(1, 1), contiguousEntries(10),
@@ -505,9 +506,10 @@ func TestPeer_InstallSnapshot_RejectedSnapshotDoesNotRedefineMembership(t *testi
 // second way raft.step returns nil without installing a snapshot: stepLeader has
 // NO InstallSnapshot case at all, so on a leader the message is silently
 // dropped. The wire-origin and stale-term gates both pass for a locally injected
-// snapshot above the committed index, so the adopt branch ran on a snapshot raft
-// never touched -- letting a leader compute quorum over a configuration no
-// committed entry ever established, and one that need not even contain itself.
+// snapshot above the committed index, so on those alone the adopt branch would
+// run on a snapshot raft never touched -- letting a leader compute quorum over a
+// configuration no committed entry ever established, and one that need not even
+// contain itself.
 //
 // The gate is a POSITIVE test that raft took the snapshot (the committed index
 // advanced), which covers this and the rejection path together.

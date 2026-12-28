@@ -1,6 +1,6 @@
 # go-quicraft roadmap
 
-> **Status: REFERENCE** · Scope: the order in which the SPEC features are built · Last verified: 2026-12-26
+> **Status: REFERENCE** · Scope: the order in which the SPEC features are built · Last verified: 2026-12-27
 
 Every line names the [SPEC](docs/SPEC.md) feature it belongs to. The features
 across Complete, Now, Next, Later and Future are exactly the SPEC feature table.
@@ -20,9 +20,10 @@ model or client of its own ([SPEC](docs/SPEC.md#boundaries)).
 - [`v1.0.0 release candidate`](../../milestone/4): open, the current milestone.
   Two of its seven rows are shipped. What must be true for the candidate, and
   the evidence: [release/engineering.md](docs/release/engineering.md).
-- `v1.0.0 bar`: waits on a public release of go-enclave and on
-  go-trusted-platform ([SPEC](docs/SPEC.md#release-criteria)).
-- `Dev complete` and `Working fundamentally`: closed.
+- `v1.1.0`, the first stable version, has no milestone yet: it waits on a public
+  release of go-enclave and on go-trusted-platform
+  ([SPEC](docs/SPEC.md#release-criteria)).
+- `Dev complete`, `Working fundamentally` and `v1.0.0 bar`: closed.
 
 ## Complete
 
@@ -34,7 +35,7 @@ model or client of its own ([SPEC](docs/SPEC.md#boundaries)).
 - **membership-changes** — replicas, observers and witnesses; identity-bound members since 0.3.0-alpha — [0.1.0-alpha](CHANGELOG.md), [0.3.0-alpha](../../releases/tag/v0.3.0-alpha) — done
 - **campaign-config-current** — a replica never campaigns with a voting set older than the membership changes its log proves committed — [#1459](../../issues/1459) — done
 - **quic-transport** — QUIC-only transport with mutual TLS — [0.1.0-alpha](CHANGELOG.md) — done
-- **0-rtt-policy** — 0-RTT off by default; early-data frames and snapshots refused on receive — [0.13.1-alpha](../../releases/tag/v0.13.1-alpha) — done
+- **0-rtt-policy** — early data (0-RTT) is not available: no setting enables it, no session is resumed, and a node neither sends nor accepts it — [0.13.1-alpha](../../releases/tag/v0.13.1-alpha) — done
 - **peer-verification-hook** — a host-supplied hook proves and checks every transport peer over the TLS exporter before any Raft message is accepted — [#1712](../../issues/1712) — done
 - **member-connection-close** — a host closes one member's live connections without removing it; early data and session resumption are not available between members — [#1734](../../issues/1734) — done
 - **fips-builds** — `-tags fips` at rest, and the QUIC transport inside the approved-only gate — [0.7.0-alpha](../../releases/tag/v0.7.0-alpha), [0.11.0-alpha](../../releases/tag/v0.11.0-alpha) — done
@@ -64,7 +65,7 @@ model or client of its own ([SPEC](docs/SPEC.md#boundaries)).
 
 The open rows of the `v1.0.0 release candidate` milestone, in order:
 
-- **lost-log-replica** — a replica that restarts without acknowledged entries never helps elect a leader that lacks committed entries — [#1463](../../issues/1463) — open
+- **lost-log-replica** — a replica that restarts with less than it had acknowledged takes no part in the shard under its replica ID; a new replica with a new ID replaces it — [#1463](../../issues/1463) — open
 - **log-memory-bounds** — a byte limit, on by default, on Raft log and send-queue memory; reaching it refuses proposals with `ErrSystemBusy` — [#1464](../../issues/1464) — open
 - **rolling-upgrade-proof** — the two-build upgrade test gates transport, wire-type and version-switch changes and each release candidate — [#1465](../../issues/1465) — open
 - **consensus-fault-evidence** — linearizability checked against live replicas under network faults, membership changes, snapshot recovery and transfer — [#1466](../../issues/1466) — open
@@ -78,9 +79,12 @@ Also open, outside that milestone:
 
 Open work on shipped rows:
 
-- `raft-consensus`, `membership-changes`, `campaign-config-current` — membership changes follow thesis section 4.1 with its author's correction: a leader's own entry first, votes by term and log, a configuration in effect on append — [#2041](../../issues/2041) — open; two of its slices wait for slices of `lost-log-replica`
+- `raft-consensus`, `membership-changes`, `campaign-config-current` — membership changes follow thesis section 4.1 with its author's correction: votes by term and log, a configuration in effect on append — [#2041](../../issues/2041) — open; two of its slices wait for slices of `lost-log-replica`
 - `log-storage` — each new segment names the segment before it and where that one ended — [#1463](../../issues/1463) — open; slice `segment-link` of `lost-log-replica`'s plan
+- `quic-transport`, `seal-barrier` — TLS, QUIC, certificate and revocation checks and the barrier follow the current text of each pinned standard; the references index names its updates and errata — [#2042](../../issues/2042) — open
 - `seal-barrier` — the program is told the new epoch after every finished key rotation — [#1659](../../issues/1659) — open
+- `shard-pause` — a snapshot recovery refused only because the barrier is sealed is not counted as a failed attempt — [#2020](../../issues/2020) — open
+- `release` — alphas keep their `v1.0.N-alpha` numbers when a candidate is tagged — [#1720](../../issues/1720) — open
 
 ## Next
 
@@ -88,8 +92,9 @@ No SPEC feature is next.
 
 ## Later
 
-- **pq-peer-auth** — the peer-verification exchange gains a second proof version for a hook whose proof is an RFC 9261 exported authenticator; additive, nothing released changes — [#1944](../../issues/1944) — blocked: go-truststrap `exported-authenticator`
-- **seal-algorithm-parameters** — the barrier records the algorithm and the costs of every construction and reads them back; key rotation can move data to another cipher; an earlier candidate's data directory opens unchanged — [#2028](../../issues/2028) — open
+- **pre-handshake-admission** — a host's admission check asked for every inbound connection before the TLS handshake; consumer go-quicbaas, through go-qrdb — [#2087](../../issues/2087) — open
+- **pq-peer-auth** — the peer-verification exchange gains a second proof version for a hook whose proof is an RFC 9261 exported authenticator; additive, nothing released changes — [#1944](../../issues/1944) — open
+- **seal-algorithm-parameters** — the barrier records the algorithm and the costs of every construction and reads them back; key rotation can move data to another cipher; an earlier candidate's data directory opens unchanged — [#2028](../../issues/2028), [plan](docs/plans/2028.md) — open
 
 Work on a planned row starts only after its plan is on `main` and accepted.
 
@@ -99,6 +104,6 @@ No SPEC feature is future.
 
 ## Dependencies
 
-- Up: go-enclave. [`go.mod`](go.mod) requires v0.13.19-alpha; v1.1.0 needs a public release of it.
+- Up: go-enclave. [`go.mod`](go.mod) requires v0.13.24-alpha; v1.1.0 needs a public release of it.
 - Down: go-qrdb. Its `go.mod` is the source of truth for the go-quicraft version it uses.
 - Standards watch: draft-irtf-cfrg-xchacha, pinned at -03 (`AlgXChaCha20Poly1305`) — [pkg/seal](pkg/seal); copy in [docs/references/](docs/references/README.md)

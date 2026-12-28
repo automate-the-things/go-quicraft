@@ -26,7 +26,8 @@ type advisory struct {
 }
 
 // govulncheck is the vulnScanner that runs govulncheck at module level:
-// every vulnerable version in the build list counts, reachable or not.
+// every vulnerable version in the build list counts, reachable or not. A
+// module that holds only tool directives gets a package scan: see scanArgs.
 type govulncheck struct {
 	path   string
 	goPath string
