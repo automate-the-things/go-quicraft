@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -72,6 +73,15 @@ var (
 	plannedLimits = limits{host: hostLimit, shard: shardLimit, queue: queueLimit}
 	noLimits      = limits{host: config.NoLimit, shard: config.NoLimit, queue: config.NoLimit}
 )
+
+// quiet keeps the output to the results: the library reports every connection
+// and every failed save.
+var quiet = config.LogConfig{Level: config.LogLevelError}
+
+func TestMain(m *testing.M) {
+	config.SetDefaultLogger(quiet)
+	os.Exit(m.Run())
+}
 
 // errInjectedSave is what a SaveSnapshot returns while saves are failing.
 var errInjectedSave = errors.New("logmemory benchmark: snapshot save failed on purpose")
@@ -222,7 +232,7 @@ func openHost(b *testing.B, leaf *config.MTLSConfig, lim limits) *benchHost {
 		MaxTotalInMemLogSize: lim.host,
 		MaxSendQueueSize:     lim.queue,
 		TransportConfig:      config.TransportConfig{MTLSConfig: leaf},
-		LogConfig:            config.LogConfig{Level: config.LogLevelError},
+		LogConfig:            quiet,
 	}, quicraft.WithoutEncryption(), quicraft.WithMetrics(log))
 	if err != nil {
 		b.Fatalf("NewHost: %v", err)

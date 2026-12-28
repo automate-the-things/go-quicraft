@@ -234,9 +234,10 @@ TMPDIR=/path/on/a/real/disk make bench-log-memory
 
 It is not part of `make bench`, and no pull request gate runs it: each benchmark
 fills 1 GiB of log on every host. The run with no limit keeps at least 3 GiB of
-log in memory. Leave 16 GiB free on the disk under `TMPDIR`: the WAL is synced
-there as in production, so a `tmpfs` gives write rates that mean nothing. The
-data is deleted at the end. The target stops after 60 minutes.
+log in memory. The data takes up to about 4 GiB of disk under `TMPDIR`, so leave
+8 GiB free there. The WAL is synced as in production, so a `tmpfs` gives write
+rates that mean nothing. The data of each run is deleted when it ends. The
+target stops after 60 minutes.
 
 **`BenchmarkLogMemory_ThousandShards`** writes 3 GiB in 64 KiB commands to 1,000
 shards on one host, with 128 proposals in flight and the default
