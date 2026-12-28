@@ -432,8 +432,8 @@ its term nor its vote (PhD 4.2.3, p. 42; `dropHighTermVote` and `leaderActive`).
 A RequestVote with the transfer hint (`Hint == From`) at exactly `r.term + 1` is
 not held off by a working leader. The replica moves to the new term and grants
 the vote if the candidate's log is up to date and the `LeaseRead` rules above
-allow it. The candidate sets the hint itself, in the campaign it starts when the
-leader's `TimeoutNow` reaches it (`handleTimeoutNow`, `campaign`).
+allow it. The leader's `TimeoutNow` starts that campaign (`handleTimeoutNow`,
+`campaign`).
 
 A granted PreVote response echoes `msg.Term` (the prospective term) so the
 pre-candidate counts it at the term it is campaigning for. A REJECTED PreVote
