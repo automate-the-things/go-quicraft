@@ -200,18 +200,32 @@ func TestSegment_ZeroTailIsNotAHole(t *testing.T) {
 	if err != nil {
 		t.Fatalf("createSegment: %v", err)
 	}
-	// Record sizes chosen so blocks end with < recordHeaderSize+1 free
-	// bytes from time to time, exercising padAndFlushBlock padding, and
-	// the final block has a long preallocated zero tail (no Close).
+	// The first records take 77 bytes each with their header, so 53 of them
+	// leave recordHeaderSize bytes of a block free: the longest padding
+	// padAndFlushBlock writes. The later sizes vary, so records also split
+	// across blocks. The final block has a long preallocated zero tail (no
+	// Close).
+	const paddedRecords = 3 * 53
 	var want [][]byte
+	padded := 0
 	for i := 0; i < 300; i++ {
-		p := bytes.Repeat([]byte{byte(i%250 + 1)}, 90+i%17)
+		size := 77 - recordHeaderSize
+		if i >= paddedRecords {
+			size = 90 + i%17
+		}
+		if free := blockSize - seg.blockOffset; free > 0 && free < recordHeaderSize+1 {
+			padded++
+		}
+		p := bytes.Repeat([]byte{byte(i%250 + 1)}, size)
 		if _, err := seg.Write(p); err != nil {
 			t.Fatalf("Write: %v", err)
 		}
 		cp := make([]byte, len(p))
 		copy(cp, p)
 		want = append(want, cp)
+	}
+	if padded == 0 {
+		t.Fatal("fixture: no block was padded")
 	}
 	if err := seg.Sync(); err != nil { // durable, but no Close (crash)
 		t.Fatalf("Sync: %v", err)
@@ -532,9 +546,9 @@ func TestSegment_ZeroHoleUnderAcknowledgedDataIsNotTruncatable(t *testing.T) {
 	if !rs.ackedDataAfterCorruption {
 		t.Fatalf("ackedDataAfterCorruption is false for a hole at offset %d whose "+
 			"surviving records span %d completed fdatasyncs: recovery will read this "+
-			"as an interrupted write, truncate the segment to %d bytes and delete "+
-			"every segment above it, destroying %d acknowledged records and rolling "+
-			"the commit index backwards — with Open returning nil",
+			"as an interrupted write and truncate the segment to %d bytes, "+
+			"destroying %d acknowledged records and rolling the commit index "+
+			"backwards — with Open returning nil",
 			holeBlock*blockSize, records, cleanEnd, records-len(got))
 	}
 	if rs.sequenceRegression {

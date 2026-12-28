@@ -663,23 +663,11 @@ func TestWALCrashTornTailRepairedAcrossRestarts(t *testing.T) {
 
 	// Three durable batches guarantee the WAL holds a block that follows a
 	// complete record, which is what crashTearSegment needs to tear.
-	runCrashChildProcess(t, walDir, ackPath, "", 3, 120*time.Millisecond)
+	ack := runCrashChildProcess(t, walDir, ackPath, "", 3, 120*time.Millisecond)
 
 	tornShard := crashShardIDs[0]
 	shardDir := crashShardDir(walDir, tornShard)
 	segPath, cleanEnd := crashTearSegment(t, shardDir)
-
-	// Segments above the torn one are unreachable after the repair and must be
-	// deleted; an intact orphan replays its stale hard state on the next
-	// restart. Recovery's replacement active segment gets an ID above every
-	// observed one, so it can never be mistaken for a surviving orphan.
-	tornID, _ := parseSegmentFilename(filepath.Base(segPath))
-	orphans := make(map[uint64]bool)
-	for _, segID := range crashSegmentIDs(t, shardDir) {
-		if segID > tornID {
-			orphans[segID] = true
-		}
-	}
 
 	db, err := crashOpenDB(walDir, nil)
 	if err != nil {
@@ -689,13 +677,9 @@ func TestWALCrashTornTailRepairedAcrossRestarts(t *testing.T) {
 		t.Fatalf("torn segment is %d bytes after recovery, want %d (corrupt tail not repaired)",
 			size, cleanEnd)
 	}
-	for _, segID := range crashSegmentIDs(t, shardDir) {
-		if orphans[segID] {
-			t.Fatalf("orphan segment %d survived the truncation recovery", segID)
-		}
-	}
 
-	// The torn shard keeps a prefix; the untouched shards keep everything.
+	// The torn shard keeps a prefix; the untouched shards keep everything that
+	// was acknowledged.
 	survived := make(map[uint64]uint64, len(crashShardIDs))
 	for _, shardID := range crashShardIDs {
 		first, span, err := db.EntryRange(shardID, crashReplicaID)
@@ -709,6 +693,10 @@ func TestWALCrashTornTailRepairedAcrossRestarts(t *testing.T) {
 			t.Fatalf("shard %d: first index %d, want 1 (prefix loss)", shardID, first)
 		}
 		last := first + span - 1
+		if shardID != tornShard && last < ack.index {
+			t.Fatalf("shard %d: untouched, but recovered through index %d of %d acknowledged",
+				shardID, last, ack.index)
+		}
 		entries, _, err := db.IterateEntries(nil, 0, shardID, crashReplicaID, first, last+1, 0)
 		if err != nil {
 			t.Fatalf("shard %d: IterateEntries after torn tail: %v", shardID, err)
