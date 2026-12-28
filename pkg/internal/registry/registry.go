@@ -40,12 +40,13 @@ type NodeInfo struct {
 
 // Registry maps (shardID, replicaID) pairs to network addresses. It is
 // safe for concurrent use. The registry is created by Host and passed
-// to Transport at construction time. Updated by the engine when
-// membership changes.
+// to Transport at construction time. Updated by Host when a shard starts,
+// stops or changes membership, and by its message handler when it learns a
+// sender's address.
 //
 // Resolve is lock-free via sync.Map. Register and Remove take the
-// slower sync.Map Store/Delete path, which is acceptable since they
-// only occur during membership changes (rare after startup).
+// slower sync.Map Swap/LoadAndDelete path, which is acceptable since they
+// are rare after startup.
 type Registry struct {
 	addresses sync.Map // NodeInfo -> string
 	count     atomic.Int64
@@ -60,7 +61,7 @@ func NewRegistry() *Registry {
 // pair. Returns a *NodeNotFoundError if the node is not registered.
 //
 // Resolve is lock-free: it uses sync.Map.Load which requires no mutex
-// acquisition, only an atomic pointer read from the read-only map.
+// acquisition.
 func (r *Registry) Resolve(shardID, replicaID uint64) (string, error) {
 	key := NodeInfo{ShardID: shardID, ReplicaID: replicaID}
 	val, ok := r.addresses.Load(key)

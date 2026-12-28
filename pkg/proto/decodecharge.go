@@ -19,7 +19,7 @@ import "math"
 // DecodeCharge returns the heap a receiver must reserve to admit and decode n
 // bytes of frame: n times MaxDecodeMemoryFactor.
 //
-// The wire length alone is the one number a decode is guaranteed NOT to be
+// The wire length alone is the one number a decode is guaranteed not to be
 // bounded by, so a receive budget charged in wire bytes describes bytes read
 // rather than bytes held. Charging the factor makes such a budget bound decoded
 // heap.

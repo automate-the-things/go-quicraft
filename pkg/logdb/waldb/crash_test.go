@@ -77,9 +77,9 @@ const (
 
 	crashReplicaID = uint64(1)
 
-	// crashBlockSize and crashMaxFileSize are deliberately tiny: entries are
-	// larger than one block (so records split into First/Middle/Last chunks
-	// across separate write(2) calls) and segments rotate every two or three
+	// crashBlockSize and crashMaxFileSize are deliberately tiny: most batches
+	// are larger than one block (so records split into First/Middle/Last chunks
+	// across separate write(2) calls) and segments rotate every two to four
 	// writes, putting rotation inside the kill window.
 	crashBlockSize   = 1024
 	crashMaxFileSize = 8 * 1024
@@ -533,7 +533,7 @@ func crashTearPoint(t *testing.T, data []byte) int64 {
 	return best
 }
 
-// crashTearSegment tears one block of the final segment, deleting higher incomplete segments first, and returns its path and the offset recovery must truncate to.
+// crashTearSegment tears one block of the final segment, deleting the higher segments that have no tear point first, and returns its path and the offset recovery must truncate to.
 func crashTearSegment(t *testing.T, shardDir string) (string, int64) {
 	t.Helper()
 	segIDs := crashSegmentIDs(t, shardDir) // highest first
@@ -776,7 +776,7 @@ func TestWALCrashTornTailRepairedAcrossRestarts(t *testing.T) {
 }
 
 // runCrashChildProcess spawns the writer child, SIGKILLs it delay after its
-// first durable ack, and returns the last promise the child made. The kill is
+// ack file holds minAcks durable acks, and returns the last promise the child made. The kill is
 // unconditional: no graceful stop, no Close, no flush of whatever the writer
 // had buffered.
 func runCrashChildProcess(t *testing.T, walDir, ackPath, sealPath string, minAcks int, delay time.Duration) crashAck {

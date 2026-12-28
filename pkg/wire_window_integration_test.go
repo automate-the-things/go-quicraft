@@ -155,8 +155,13 @@ func TestWireWindow_SameWindowElectsAndReplicates(t *testing.T) {
 		c.propose("same-window-" + strconv.Itoa(i))
 	}
 	for i, n := range c.nodes {
+		// The engine's leader callback updates this view, which can be a moment
+		// after the entry is replicated.
 		info, err := n.host.ShardInfo(wwShard)
-		if err != nil || info.LeaderID == 0 {
+		if !waitUntil(10*time.Second, func() bool {
+			info, err = n.host.ShardInfo(wwShard)
+			return err == nil && info.LeaderID != 0
+		}) {
 			t.Fatalf("host %d knows no leader after replicating (info %+v, err %v)", i+1, info, err)
 		}
 	}

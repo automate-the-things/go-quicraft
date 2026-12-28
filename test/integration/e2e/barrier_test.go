@@ -24,14 +24,14 @@ import (
 	"github.com/jeremyhahn/go-quicraft/test/proposer"
 )
 
-// barrierSnapshotConfig is the shard config every barrier test uses.
+// barrierSnapshotConfig is the shard config every barrier test in this file
+// uses.
 //
-// SnapshotEntries has to be set explicitly: it has NO default (declared in
-// pkg/config/config.go and never assigned in SetDefaults), so a shard started
-// with testShardConfig keeps SnapshotEntries == 0, never takes a snapshot, and
-// therefore never asks the barrier to encrypt anything. Every barrier test that
-// starts a shard without this is asserting on an at-rest pipeline that was
-// never run.
+// SnapshotEntries has to be set explicitly: SetDefaults gives a shard started
+// with testShardConfig config.DefaultSnapshotEntries (100000), far more entries
+// than these tests write, so it takes no automatic snapshot and never asks the
+// barrier to encrypt one. An at-rest snapshot assertion on such a shard has
+// nothing to check on a node where the test requests no snapshot itself.
 func barrierSnapshotConfig(shardID, replicaID uint64) config.Config {
 	return testShardConfigWithSnapshot(shardID, replicaID, 15, 5)
 }
@@ -94,9 +94,9 @@ func assertBarrierSealedEverything(t *testing.T, cluster *barrierTestCluster, ca
 // where it lands on disk.
 //
 // The at-rest half is the reason this test exists. Asserting only
-// IsSealed() == false — an in-memory flag no production path touches — on a
-// shard whose SnapshotEntries is 0 takes no snapshot and never asks the
-// barrier to encrypt a byte, so a total plaintext downgrade would pass. It
+// IsSealed() == false — an in-memory flag that says nothing about what was
+// written — on a shard that takes no snapshot never runs the snapshot encrypt
+// path, so snapshots stored in plaintext would pass. It
 // takes a real snapshot and asserts both that each node's own barrier sealed
 // frames and that the plaintext canary is absent from the artifact.
 func TestE2E_Barrier_ProposeAndRead(t *testing.T) {
@@ -107,8 +107,8 @@ func TestE2E_Barrier_ProposeAndRead(t *testing.T) {
 	leaderIdx := cluster.waitForClusterLeader(1, leaderElectionTimeout)
 	t.Logf("leader elected at node[%d]", leaderIdx)
 
-	// Warmup entry required after election (PhD 6.4) to commit a
-	// no-op at the current term before reads can be linearized.
+	// Reads can be linearized only once the leader has committed an
+	// entry of its current term (PhD 6.4); the warmup write waits for that.
 	proposeAndWait(t, cluster.testCluster, trackers, 1, "warmup", "ok")
 	waitForReplication(t, cluster.testCluster, trackers, 1, "warmup", "ok", defaultTimeout)
 
@@ -199,7 +199,7 @@ func TestE2E_Barrier_FiveNode(t *testing.T) {
 	leaderIdx := cluster.waitForClusterLeader(1, leaderElectionTimeout)
 	t.Logf("5-node barrier cluster leader at node[%d]", leaderIdx)
 
-	// Warmup entry required after election (PhD 6.4).
+	// Warm up: one write replicated to every node before the workload.
 	proposeAndWait(t, cluster.testCluster, trackers, 1, "warmup", "ok")
 	waitForReplication(t, cluster.testCluster, trackers, 1, "warmup", "ok", defaultTimeout)
 
