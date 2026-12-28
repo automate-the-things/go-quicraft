@@ -450,7 +450,7 @@ func TestEngine_RequestSnapshot_DuplicateRejected(t *testing.T) {
 	defer e.Stop()
 
 	// The dedup this test asserts holds only WHILE the first request is in
-	// flight: the pool worker deletes the in-flight marker as its last act.
+	// flight: the pool worker releases the in-flight marker when it finishes.
 	// With a nil snapshotter the worker rejects the request immediately, so on
 	// a loaded host it could finish before the second call and the second
 	// request would legitimately be accepted — the flake. Park the worker
@@ -534,23 +534,9 @@ func TestEngine_RequestSnapshotRecovery_Success(t *testing.T) {
 // step-worker panic recovery and clearBatchCommitPending
 // ---------------------------------------------------------------------------
 
-// The two tests that lived here, TestEngine_DrainCommitC and
-// TestEngine_DrainCommitC_NotifiesWorkSignal, asserted that a step-worker panic
-// DRAINS commitC and clears commitPending on every item it wins.
-//
-// That behaviour was the defect, not the contract. commitC is the channel the
-// LIVE commit worker consumes, and it holds up to CommitCBufferSize (64) items
-// belonging to OTHER shards, so a single panic on one shard permanently failed
-// up to 64 unrelated healthy shards — and which ones was a race against the
-// consumer. Engine.drainCommitC is gone; see the rationale on the recovery in
-// runStepWorkerOnce for why the slot-reuse hazard it claimed to prevent is
-// unreachable.
-//
-// These tests are deleted rather than inverted because an inverted version must
-// drive a REAL panic through runStepWorkerOnce to mean anything, and asserting
-// on a hand-rolled stand-in is how a test ends up proving only itself. The
-// behavioural replacement — an unrelated shard's queued item survives a genuine
-// step-worker panic — belongs with the recovery change.
+// A step-worker panic leaves the items queued in commitC to the commit worker;
+// TestEngine_RunStepWorkerOnce_PanicLeavesQueuedItemsToCommitWorker covers it,
+// and stepWorker.recoverAbnormalExit holds the rationale.
 
 func TestCommitWorker_ClearBatchCommitPending(t *testing.T) {
 	t.Run("clears commitPending for the batch only", func(t *testing.T) {
@@ -595,7 +581,7 @@ func TestCommitWorker_ClearBatchCommitPending(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// Double stop safety
+// RequestSnapshotRecovery duplicate rejection
 // ---------------------------------------------------------------------------
 
 func TestEngine_RequestSnapshotRecovery_DuplicateRejected(t *testing.T) {
@@ -740,7 +726,8 @@ func TestEngine_RunStepWorkerOnce_PanicPath(t *testing.T) {
 
 // TestEngine_RunCommitWorkerLoop_PanicAndShutdown verifies that
 // runCommitWorkerLoop handles the panic->stopC->exit sequence:
-// the worker panics, the loop checks stopC and exits cleanly.
+// the worker panics, the loop sees stopC closed, runs the worker's stop path
+// and exits cleanly.
 func TestEngine_RunCommitWorkerLoop_PanicAndShutdown(t *testing.T) {
 	_, restore := captureLogOutput(t)
 	defer restore()
@@ -1353,7 +1340,7 @@ func TestEngine_RunCommitWorkerOnce_PanicDrainsAndClearsBatch(t *testing.T) {
 	}
 	// A commit-worker panic must not FAIL the batch's shards. The batch's
 	// entries were never persisted, but nothing was extracted past stable
-	// storage either — the restarted worker re-derives them.
+	// storage either — the step worker's next update hands them out again.
 	if node.IsFailed() || stale.IsFailed() {
 		t.Fatal("a commit worker panic must unwedge its batch's shards, not fail them")
 	}

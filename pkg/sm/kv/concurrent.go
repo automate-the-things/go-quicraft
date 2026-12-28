@@ -73,7 +73,7 @@ func bucketIndex(key []byte) uint32 {
 
 // Update applies committed entries.
 //
-// The entries are committed Raft log entries: they MUST be applied
+// The entries are committed Raft log entries: they must be applied
 // deterministically on every replica, so a payload that fails to decode
 // produces the reserved sm.ResultInvalidCommand result for that entry
 // rather than an Update error (the engine treats an Update error as
@@ -81,7 +81,7 @@ func bucketIndex(key []byte) uint32 {
 //
 // All entries are decoded before any mutation, and the write locks of every
 // affected bucket are held together for the whole apply pass, so the batch
-// is all-or-nothing AND concurrent Lookups never observe a partially
+// is all-or-nothing and concurrent Lookups never observe a partially
 // applied batch. Buckets are locked in ascending index order -- the same
 // order used by Lookup(ListQuery) and PrepareSnapshot -- so lock
 // acquisition cannot deadlock.
@@ -188,7 +188,7 @@ func (cs *ConcurrentStore) BytesLookup(key []byte) ([]byte, error) {
 
 // BytesLookupInto implements sm.NALookupInto. It copies the value for key
 // into dst, growing it via append if necessary, and returns the populated
-// sub-slice. The caller owns the returned slice and MUST NOT retain dst
+// sub-slice. The caller owns the returned slice and must not retain dst
 // across a subsequent call that may use the same backing array.
 func (cs *ConcurrentStore) BytesLookupInto(key, dst []byte) ([]byte, error) {
 	idx := bucketIndex(key)
@@ -207,7 +207,7 @@ func (cs *ConcurrentStore) BytesLookupInto(key, dst []byte) ([]byte, error) {
 }
 
 // GetHash computes a deterministic xxhash64 hash of all key-value pairs
-// across all buckets. The read locks of EVERY bucket are held together for
+// across all buckets. The read locks of every bucket are held together for
 // the whole computation so the hash reflects a state that actually existed
 // atomically — releasing and re-acquiring per key would let a concurrent
 // Update interleave, producing a hash of a state no replica ever held and
@@ -281,7 +281,7 @@ func (cs *ConcurrentStore) SaveSnapshot(_ context.Context, snapshotCtx interface
 
 // RecoverFromSnapshot restores state from the reader, replacing all data.
 //
-// The entire stream is read and validated into local staging maps BEFORE
+// The entire stream is read and validated into local staging maps before
 // any live bucket is touched: a truncated or corrupt stream must return an
 // error while leaving the existing state fully intact. Only after a clean
 // full parse are the bucket write locks taken and the staged maps swapped

@@ -1380,7 +1380,7 @@ func (h *harness) reader(n int) {
 }
 
 // readAfterStep commits a fresh write through replica r and requires a
-// linearizable read of it on every replica to return it.
+// linearizable read of it on every running replica to return it.
 func (h *harness) readAfterStep(r *replica, step string) (k, v string) {
 	h.t.Helper()
 	k, v = fmt.Sprintf("step-%d", h.seq.Add(1)), strings.ReplaceAll(step, " ", "_")

@@ -31,9 +31,9 @@ const maxErrorRate = 0.20
 //
 // Go's benchmark runner invokes every benchmark first with b.N=1, and only
 // launches the larger calibrated runs if that invocation returns without
-// failing. At b.N=1 the sequential loops make ONE operation and the concurrent
-// helpers make eight (one per goroutine), so a single transient refusal is a
-// 100% or 12.5% error rate -- and a rate-based floor would call b.Fatal on the
+// failing. At b.N=1 the sequential loops and etcd's concurrent helpers make ONE
+// operation and the other concurrent helpers make eight (one per goroutine), so
+// a single transient refusal is a 100% or 12.5% error rate -- and a rate-based floor would call b.Fatal on the
 // calibration probe and abort the whole benchmark before it measured anything.
 //
 // A rate is not meaningful over a handful of attempts anyway. Below this many,
@@ -43,7 +43,7 @@ const maxErrorRate = 0.20
 const minFloorSample = 100
 
 // RequireFloor fails the benchmark unless enough of its operations completed
-// for the recorded latencies to mean anything. Every engine's harness calls it
+// for the recorded latencies to mean anything. Every Go harness calls it
 // after each loop that counts failures and continues, so the three Go
 // harnesses end a run on the same rule.
 //
@@ -129,11 +129,11 @@ type TolerantLoop struct {
 	Calls map[string]bool
 	// Recorded reports whether every statement list (a block, or the body of
 	// a case or select clause) that directly holds a counter statement
-	// ("errored++" or "errCount.Add(...)") also directly holds a call of a
-	// method named RecordError, so each counted failure reaches the result's
-	// recorder. A counter anywhere else, such as in a condition or an assignment,
-	// makes Recorded false. The scan does not check order, early exits between
-	// the two, or how many counters share one RecordError.
+	// ("errored++" or "errCount.Add(...)") also directly holds at least as many
+	// calls of a method named RecordError as counter statements, so each counted
+	// failure reaches the result's recorder. A counter anywhere else, such as in
+	// a condition or an assignment, makes Recorded false. The scan does not check
+	// order or early exits between the two.
 	Recorded bool
 }
 
@@ -174,20 +174,19 @@ func isRecordStmt(st ast.Stmt) bool {
 }
 
 // recordedCounts returns the number of counter statements that are direct
-// members of list, or 0 when list holds no RecordError call.
+// members of list and have a RecordError statement of their own in it: no more
+// than there are RecordError statements in list.
 func recordedCounts(list []ast.Stmt) int {
-	var counts int
-	var records bool
+	var counts, records int
 	for _, st := range list {
 		if isCounterStmt(st) {
 			counts++
 		}
-		records = records || isRecordStmt(st)
+		if isRecordStmt(st) {
+			records++
+		}
 	}
-	if !records {
-		return 0
-	}
-	return counts
+	return min(counts, records)
 }
 
 // TolerantLoops parses a harness source file and returns every function that

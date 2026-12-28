@@ -1,7 +1,7 @@
 # Multi-Group Host — Usage
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg` — deploying, configuring,
-> monitoring and operating a `Host` · Last verified: 2026-11-12
+> monitoring and operating a `Host` · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 > Go blocks are fragments: they compile against the public API once `host`,
 > `ctx`, `shardID` and the other variables they name are in scope.
@@ -241,7 +241,8 @@ err = host.SyncRequestAddNodeWithIdentity(ctx, shardID, 4,
 ```
 
 Pass 0 instead of `ConfigChangeID` to skip the check. One change is in flight
-per shard at a time.
+per shard at a time. A second one, or one made before the leader has committed an
+entry of its own term, gets `ErrRejected`: retry it.
 
 | Task | Call |
 |---|---|
@@ -283,7 +284,7 @@ again.
 1. Remove it from the shard and wait for the change to commit.
 2. Stop it on its host with `host.StopShard(shardID)`, then call
    `host.RemoveData(shardID, replicaID)`. A running shard is refused with
-   `*ShardNotStoppedError`, one still unloading with `ErrShardNotReady`: retry.
+   `*ShardNotStoppedError`, one still starting or unloading with `ErrShardNotReady`: retry.
 3. If the shard uses an on-disk `sm.DiskStateMachine`, delete the state machine's
    own files. `RemoveData` does not: it removes the replica's log, snapshots and
    metadata. Every replica ID of the shard on this host gets the same directory in
@@ -380,7 +381,7 @@ operations idempotent. `ProposeWithSession` accepts a `NoOPSession` on no shard
 (`ErrInvalidSession`).
 
 `LeaseRead: true` lets the leader answer linearizable reads without a heartbeat
-round while its lease holds. It needs `CheckQuorum` (on by default) and clocks
+round while its lease holds. It needs `CheckQuorum` (always on) and clocks
 whose rates differ by no more than `MaxClockDrift` (default 1%). Configure `ElectionRTT`, `RTTMillisecond` and
 `LeaseRead` alike on every replica for lease reads to be fast: a follower that
 promises a shorter vote window backs no lease, which is still safe, and reads
@@ -575,7 +576,8 @@ per bucket plus two, so per-shard labels multiply quickly:
 | default (`PerShardMetrics: false`) | 2 | about 20,000 |
 | `PerShardMetrics: true` | 116 | about 1,160,000 |
 
-Each distinct proposal drop reason a shard reports adds one more. A million
+Each distinct `reason` a drop or security counter records for a shard adds one
+more, at most 25. A million
 series from one host can destabilize a shared Prometheus for every
 tenant on it. Turn per-shard labels on for small deployments or while chasing one
 shard's latency:
@@ -671,7 +673,8 @@ leaderless shard, watch for the `not-ready` [health](#health) status.
 A freshly elected leader cannot serve linearizable reads until it has committed
 an entry of its own term, and `ReadIndex` returns `ErrReadIndexNotReady` until
 then. Wait for `OnLeaderReady` instead of retrying: it fires on every replica
-except a witness (the leader, followers and observers), once that commit is
+except a witness (the leader, followers and observers) or one whose configured
+witness role disagrees with the membership, once that commit is
 known there, and from
 then on reads issued on that replica are not refused for that reason. The next
 `OnLeaderUpdated` ends it — including the same leader re-elected at a higher
@@ -973,7 +976,7 @@ limit, so a state machine that blocks in `Update` blocks shutdown.
 | `ErrDropped` from `Propose` | the shard's proposal queue is full; back off and retry |
 | `ErrDiskFull` | usage of the WAL's filesystem reached 90% of `MaxWALDiskSize` (the WAL itself refuses writes at 95%); free space or raise the limit |
 | `ErrShardFailed` | the state machine returned an error or panicked, or a log write failed (disk fault, or the 95% disk limit); read the cause in `OnShardFailed`. The shard is offline until restarted or recovered from a snapshot |
-| `Close` does not return | a state machine `Update` is blocked |
+| `Close` does not return | a state machine `Update` or `Close` is blocked, or the reader given to `ImportSnapshot` is blocked in `Read` |
 | `ShardHealth` JSON fails to decode | an unknown value is rejected, not read as `healthy` |
 
 ## FIPS builds

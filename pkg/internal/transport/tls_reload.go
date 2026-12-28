@@ -48,9 +48,9 @@ func (t *QUICTransport) listenerTLS() *tls.Config {
 
 // ReloadMTLS replaces this node's certificate, key and CA pool without a
 // restart. The new material is validated exactly as NewQUICTransport
-// validates it at start — presence, leaf parse and key match, a non-empty CA
-// pool, and the CA bundle's issuers when revocation checking is enabled — and
-// in addition:
+// validates it at start — presence, leaf parse, key match of a PEM pair, a
+// non-empty CA pool, and the CA bundle's issuers when revocation checking is
+// enabled — and in addition:
 //
 //   - the leaf must carry the same public key as the one in force, because
 //     the node identity peers committed is the SHA-256 of that key

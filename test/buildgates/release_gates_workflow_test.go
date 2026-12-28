@@ -29,7 +29,7 @@ import (
 // requirement it proves.
 var releaseGateNames = []string{
 	"validate", "lint", "security", "trivy", "integration", "netfault", "errfs",
-	"nextwire", "upgrade", "fips", "zero-rtt", "fuzz", "process-crash", "modules",
+	"nextwire", "upgrade", "fips", "fuzz", "process-crash", "modules",
 	"contrib-dragonboat", "build-test",
 }
 

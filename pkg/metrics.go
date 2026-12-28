@@ -111,7 +111,7 @@ type TransportMetrics interface {
 	// recovery that could not be queued after the snapshot was recorded. A duplicate or declined snapshot is
 	// not counted, and a read cut short by a stop counts as "shutdown". reason comes from a closed set
 	// defined by the transport: "shutdown", "concurrency_limit",
-	// "memory_budget", "liveness", "malformed", "io_error", "policy",
+	// "memory_budget", "liveness", "malformed", "io_error",
 	// "unauthorized", "not_accepting".
 	// Implementations must treat it as a metric label and must not derive
 	// new label values from it. shardID is 0 for a transfer rejected before

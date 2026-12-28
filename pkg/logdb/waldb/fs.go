@@ -51,7 +51,7 @@ type File interface {
 // Sync deliberately omits metadata. On Linux Sync is fdatasync, chosen for the
 // data path where only the written bytes and the file size must reach disk.
 //
-// A DIRECTORY sync has the opposite requirement: what must become durable is
+// A directory sync has the opposite requirement: what must become durable is
 // precisely the metadata — the dirent creates, deletes and renames. fdatasync
 // is specified to skip metadata not needed to retrieve the file's data, and a
 // dirent removal frequently does not change the directory's size, so on XFS the
@@ -98,7 +98,7 @@ type DirLocker interface {
 // code uses osFS which delegates to the os package. Test code can provide
 // alternative implementations for error injection and fault simulation.
 //
-// Rename is REQUIRED, not optional: the WAL format marker is published by
+// Rename is required, not optional: the WAL format marker is published by
 // writing a temporary file, fsyncing it and renaming it into place, which is
 // the only construction under which a reader can never observe a
 // partially-written marker. Making it an optional interface with an in-place
@@ -216,7 +216,7 @@ func (o *osFile) Sync() error {
 	return fdatasync(o.f)
 }
 
-// SyncMetadata flushes data AND metadata with a full fsync. It implements
+// SyncMetadata flushes data and metadata with a full fsync. It implements
 // FileMetadataSyncer and is what directory syncs use, because the dirent
 // changes they exist to make durable are exactly the metadata Sync omits.
 func (o *osFile) SyncMetadata() error {

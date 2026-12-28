@@ -201,6 +201,7 @@ func TestImageTags_FollowTheContentTheyHash(t *testing.T) {
 // looking tag that no source change moves. Only the targets that use the tag
 // may stop.
 func TestImageTags_FailedListingFails(t *testing.T) {
+	t.Parallel()
 	requireTools(t, "make", "git")
 	for _, tc := range []struct {
 		name   string

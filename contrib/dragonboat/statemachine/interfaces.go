@@ -17,7 +17,8 @@ package statemachine
 import "io"
 
 // IStateMachine is the dragonboat-compatible interface for regular in-memory
-// state machines. All operations are serialized by the framework. Update
+// state machines. Update never runs alongside another method; Lookup calls
+// may run alongside each other and alongside SaveSnapshot. Update
 // processes a single entry and returns its result.
 type IStateMachine interface {
 	// Update applies a single committed entry and returns its result.
@@ -102,14 +103,15 @@ type IOnDiskStateMachine interface {
 }
 
 // IHash is an optional interface that state machines can implement to
-// provide a hash of their current state for consistency verification.
+// provide a hash of their current state. The adapter does not call it.
 type IHash interface {
 	// GetHash returns a hash of the current state machine state.
 	GetHash() (uint64, error)
 }
 
 // IExtended is an optional interface that state machines can implement to
-// support linearizable reads without going through Raft consensus.
+// support NodeHost.NAReadLocalNode, which calls NALookup on the local state
+// after a completed ReadIndex.
 type IExtended interface {
 	// NALookup performs a read that does not require agreement from the
 	// Raft cluster.

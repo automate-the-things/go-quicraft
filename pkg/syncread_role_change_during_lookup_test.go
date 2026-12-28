@@ -11,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jeremyhahn/go-quicraft/pkg/config"
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 	"github.com/jeremyhahn/go-quicraft/pkg/sm"
 )
@@ -74,7 +73,6 @@ func newRoleChangeFixture(t *testing.T, pooled bool) *roleChangeFixture {
 		return &lookupGateSM{entered: &f.entered, release: gate}
 	}
 	scfg := testShardConfig(observerShard, observerID)
-	scfg.CheckQuorum = config.BoolPtr(false)
 	scfg.MemberIdentities = c.voterIdentities()
 	if err := f.n.host.StartShard(nil, true, create, scfg); err != nil {
 		t.Fatalf("replica 4 StartShard(join=true): %v", err)

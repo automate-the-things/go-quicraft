@@ -35,9 +35,8 @@ const cutOff = 2
 
 // newMemberCloseCluster starts a three-host shard with the shared-key hook
 // on every host, moves leadership to replica 1 so the host that is cut off
-// is a follower, and waits until hosts 0 and 1 hold a connection in each
-// direction, so the counts between them are settled before a test reads
-// them.
+// is a follower, and waits until the Verify counts stop changing, so the
+// counts between hosts 0 and 1 are settled before a test reads them.
 func newMemberCloseCluster(t *testing.T) (*testCluster, []*smTracker, []*sharedKeyVerifier, []*atomic.Int32) {
 	t.Helper()
 	_, key, err := ed25519.GenerateKey(rand.Reader)

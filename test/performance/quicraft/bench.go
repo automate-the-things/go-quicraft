@@ -32,7 +32,7 @@ import (
 )
 
 const (
-	// quicraftShardID is the shard ID used for single-node benchmarks.
+	// quicraftShardID is the shard ID used for single-node and cluster benchmarks.
 	quicraftShardID uint64 = 1
 
 	// quicraftReplicaID is the replica ID used for single-node benchmarks.
@@ -411,7 +411,8 @@ func BenchQuicRaftElectionCluster(b *testing.B, numNodes int, rec *perfresult.La
 
 // BenchQuicRaftProposeCluster benchmarks sequential SyncPropose throughput
 // on a multi-node cluster with real QUIC transport. Per-iteration errors
-// are logged and counted rather than fatal, matching the concurrent variant.
+// are logged and counted rather than fatal; benchutil.RequireFloor fails the
+// benchmark when too many operations failed.
 func BenchQuicRaftProposeCluster(b *testing.B, cluster *BenchCluster, rec *perfresult.LatencyRecorder) {
 	b.Helper()
 
@@ -446,8 +447,9 @@ func BenchQuicRaftProposeCluster(b *testing.B, cluster *BenchCluster, rec *perfr
 }
 
 // BenchQuicRaftConcurrentProposeFixedCluster benchmarks concurrent proposals
-// with a fixed number of goroutines on a multi-node cluster. Per-goroutine
-// errors are logged with node context and counted rather than fatal.
+// with a fixed number of goroutines on a multi-node cluster. Proposal
+// errors are counted, not logged, and are not fatal; benchutil.RequireFloor
+// fails the benchmark when too many operations failed.
 func BenchQuicRaftConcurrentProposeFixedCluster(b *testing.B, cluster *BenchCluster, numGoroutines int, rec *perfresult.LatencyRecorder) {
 	b.Helper()
 

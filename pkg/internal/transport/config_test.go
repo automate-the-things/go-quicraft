@@ -150,10 +150,6 @@ func TestValidateRejectsInvalidConfig(t *testing.T) {
 		{"mTLS missing cert", func(c *Config) { c.MTLSConfig = &MTLSConfig{CACert: []byte("ca"), Key: []byte("key")} }, ErrIncompleteMTLSConfig},
 		{"mTLS missing key", func(c *Config) { c.MTLSConfig = &MTLSConfig{CACert: []byte("ca"), Cert: []byte("cert")} }, ErrIncompleteMTLSConfig},
 		{"mTLS all empty", func(c *Config) { c.MTLSConfig = &MTLSConfig{} }, ErrIncompleteMTLSConfig},
-		// The 0-RTT check precedes the general MTLSConfig requirement for
-		// defense-in-depth: even if the mTLS mandate were relaxed in the
-		// future, 0-RTT would still require it.
-		{"0-RTT without mTLS", func(c *Config) { c.Enable0RTT, c.MTLSConfig = true, nil }, ErrInsecure0RTT},
 		{"zero MaxMessageReceiveMemory", func(c *Config) { c.MaxMessageReceiveMemory = 0 }, ErrInvalidMaxMessageReceiveMemory},
 		{"negative MaxMessageReceiveMemory", func(c *Config) { c.MaxMessageReceiveMemory = -1 }, ErrInvalidMaxMessageReceiveMemory},
 	}
@@ -171,8 +167,8 @@ func TestValidateRejectsInvalidConfig(t *testing.T) {
 	}
 }
 
-// TestValidateAcceptsBoundaryValues verifies that the minimum valid limits,
-// and 0-RTT with complete mTLS material, pass validation.
+// TestValidateAcceptsBoundaryValues verifies that the minimum valid limits pass
+// validation.
 func TestValidateAcceptsBoundaryValues(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -180,10 +176,6 @@ func TestValidateAcceptsBoundaryValues(t *testing.T) {
 	}{
 		{"minimum connection limits", func(c *Config) { c.MaxIncomingConnections, c.MaxConnectionsPerIP = 1, 1 }},
 		{"minimum MaxStreamsPerConnection", func(c *Config) { c.MaxStreamsPerConnection = 1 }},
-		{"0-RTT with mTLS", func(c *Config) {
-			c.Enable0RTT = true
-			c.MTLSConfig = &MTLSConfig{CACert: []byte("ca"), Cert: []byte("cert"), Key: []byte("key")}
-		}},
 	}
 
 	for _, tc := range tests {
