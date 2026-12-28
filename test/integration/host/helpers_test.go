@@ -39,6 +39,7 @@ import (
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
 	"github.com/jeremyhahn/go-quicraft/pkg/sm"
 	"github.com/jeremyhahn/go-quicraft/test/electionbudget"
+	"github.com/jeremyhahn/go-quicraft/test/leaderwait"
 	"github.com/jeremyhahn/go-quicraft/test/membership"
 	"github.com/jeremyhahn/go-quicraft/test/proposer"
 	"github.com/jeremyhahn/go-quicraft/test/testpki"
@@ -825,22 +826,7 @@ func (c *testCluster) waitForClusterLeader(shardID uint64, timeout time.Duration
 // waitForLeader polls until the host for the shard elects a leader.
 func waitForLeader(t *testing.T, h *quicraft.Host, shardID uint64, timeout time.Duration) {
 	t.Helper()
-	ticker := time.NewTicker(5 * time.Millisecond)
-	defer ticker.Stop()
-	deadline := time.NewTimer(timeout)
-	defer deadline.Stop()
-	for {
-		leaderID, known, err := h.LeaderID(shardID)
-		if err == nil && known && leaderID > 0 {
-			return
-		}
-		select {
-		case <-deadline.C:
-			t.Fatalf("timed out after %v waiting for leader on shard %d", timeout, shardID)
-			return
-		case <-ticker.C:
-		}
-	}
+	leaderwait.ForLeader(t, h, shardID, timeout)
 }
 
 // waitForCondition polls until the predicate returns true or the timeout

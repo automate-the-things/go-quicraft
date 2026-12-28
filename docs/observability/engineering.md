@@ -115,8 +115,9 @@ with `waldb.WithMetrics`.
   - `IncUnauthorizedMessageDropped`: `removed_replica`, `removed_identity`,
     `misrouted`, `unknown_member`, `identity_mismatch`, `missing_identity`.
     `address_mismatch` and `shared_address` are retired and not reallocated.
-- **`LogMemoryMetrics` is optional.** `NewHost` calls `SetLogMemorySource` once
-  when the LogDB implements `logdb.LogMemoryReporter`.
+- **`LogMemoryMetrics` is optional.** `NewHost` calls `SetLogMemorySource`
+  when the LogDB implements `logdb.LogMemoryReporter`, and closing that host
+  calls it again with nil.
   `PrometheusMetricsCollector` implements it and `SampledMetricsCollector`
   forwards it. The first host on a collector owns the gauge until it closes; a
   later host on the same collector installs nothing and logs that once, so use
@@ -135,7 +136,7 @@ with `waldb.WithMetrics`.
   the choice. Every other method, counters included, forwards every call. A
   `sampleRate` of 0 becomes 100.
 - **Listener delivery is split.** Leader, campaign, shard-failure, snapshot
-  save/recover and compaction notifications are dispatched on one goroutine
+  save/recover/reject and compaction notifications are dispatched on one goroutine
   holding no engine lock; the rest run inline. See
   [`architecture.md`](architecture.md#two-callback-classes). There is no
   ordering guarantee between the two classes.
@@ -195,7 +196,8 @@ not a `HostConfig` field. The mode is reported as
 `NewHost` builds its logger from `LogConfig` unless `WithLogger` supplies one.
 `NewLogger` writes to stderr through `slog.NewTextHandler` or
 `slog.NewJSONHandler`. `SetDefaultLogger` installs that logger as the `slog`
-default. The host's own messages go to the host logger; lower layers (engine,
+default. The host's own messages and those of the state machine adapter
+(`pkg/internal/rsm`) go to the host logger; lower layers (engine,
 transport, WAL, seal) log through `slog.Default()`.
 
 ### `config.EventListener` (`HostConfig.EventListener`)
@@ -282,6 +284,19 @@ otherwise the series is a host-level aggregate.
 | `quicraft_security_unauthorized_snapshots_dropped_total` | counter | `shard_id` |
 | `quicraft_metrics_per_shard_enabled` | gauge | none |
 
+Three histograms are easy to misread:
+
+- `quicraft_raft_commit_latency_seconds` runs from the step worker's hand-off
+  to the end of the commit worker's save of its batch to the log store, retries
+  included; how durable that save is depends on the log store. Every replica
+  observes it, followers included. It does not cover proposal queueing or the
+  wait for a quorum; `quicraft_raft_proposal_latency_seconds` covers the whole proposal.
+- `quicraft_raft_apply_latency_seconds` is the time spent in the state
+  machine's apply calls. It does not cover the wait in the apply queue.
+- `quicraft_raft_commit_batch_size` is the number of shard updates in one
+  commit-worker save, one per shard with work. It is not a number of log
+  entries.
+
 The `_detailed_` counters are registered but stay at zero unless
 `PrometheusMetricsCollector.EnablePerMessageMetrics` is set to `true` after
 construction. They are a debugging surface: expensive, and not for a standing
@@ -309,8 +324,8 @@ operator sees of it is:
   (`json:"diagnostics_dropped"`), returned by `Host.HealthCheck`. It is
   process-wide, as the default handler is, so every `Host` in a process reports
   the same value; it does not affect `Status`. A count that keeps rising means
-  the default handler is blocking or far slower than the process logs. It is
-  not a Prometheus metric: no `quicraft_*` series reports it, so an embedder
+  the default handler, or the logger a host was given, is blocking or far slower
+  than the process logs. It is not a Prometheus metric: no `quicraft_*` series reports it, so an embedder
   that wants one reads it from `HealthCheck`.
 - **A record can therefore be late or lost, never blocking.** Library lines on
   the contained path are emitted by the worker, not the producing goroutine, so
@@ -321,10 +336,13 @@ operator sees of it is:
   step workers, each shard's apply goroutine, the snapshot pool workers and
   listener dispatcher, the key-rotation and pending-sweep loops, the
   transport's send-queue workers, connection cleanup and accept loop, and the
-  diagnostics worker itself) on a fresh goroutine after
-  `supervise.RestartDelay` (100 ms), and not at all once its stop channel has
-  closed. A Goexit is reported as `supervise.ErrGoexit` and treated exactly as
-  a panic.
+  diagnostics worker itself). After a panic a worker recovers and continues on
+  its own goroutine; after a Goexit `supervise.Supervise` starts a fresh one. A
+  worker loop waits `supervise.RestartDelay` (100 ms) first, and does not
+  restart once its stop channel has closed. Recovery of a single item (one
+  shard apply, one listener call, one diagnostic) does not wait. A Goexit in an
+  engine worker is reported as `supervise.ErrGoexit` and settled exactly as a
+  panic; one in a listener or a log handler is not logged.
 
 Log events a recovery emits (all ERROR, all through the contained queue). All
 carry the recovered value as `panic`, formatted with `fmt.Sprint`, except
@@ -334,15 +352,19 @@ carry the recovered value as `panic`, formatted with `fmt.Sprint`, except
 | Message | Source | Extra attributes |
 |---|---|---|
 | `apply worker panic recovered, restarting`, `commit worker ...`, `step worker ...` | engine worker recovery | `worker_id`, `stack`, `error` (a `*WorkerPanicError`) |
-| `snapshot worker panic recovered` | snapshot pool | |
-| `state machine panic recovered` | per-shard apply | |
-| `event listener panic recovered` | listener dispatcher | |
-| `OnSnapshotRejected callback panicked`, `OnSnapshotRequestCompleted callback panicked` | snapshot pool | |
-| `snapshot recovery panicked after the state machine restore began` | snapshot pool | |
-| `step worker panicked inside a snapshot install; failed the shard`, `answering dropped snapshot installs panicked` | step worker | |
-| `shard failure report panicked while a failed batch was panicking` | node | |
+| `snapshot worker panic recovered` | snapshot pool | `shard_id`, `replica_id`, `save`, `completed`, `released`, `stack` |
+| `state machine panic recovered` | per-shard apply | `shard`, `replica`, `stack` |
+| `event listener panic recovered` | listener dispatcher | `stack` |
+| `OnSnapshotRejected callback panicked`, `OnSnapshotRequestCompleted callback panicked` | snapshot pool | `shard_id`, `replica_id` |
+| `snapshot recovery panicked after the state machine restore began` | snapshot pool | `shard_id`, `replica_id`, `stack` |
+| `step worker panicked inside a snapshot install; failed the shard` | step worker | `shard_id`, `replica_id`, `snapshot_index`, `error` |
+| `answering dropped snapshot installs panicked` | step worker | `shard_id` |
+| `shard failure report panicked while a failed batch was panicking` | node | `shard`, `replica` |
 | `quicraft: panic recovered in MetricsCollector; metric discarded, consensus unaffected` | `safeMetricsCollector`, at the 1st, 2nd, 4th, 8th, ... panic | `op`, `recovered_panics`, `stack` |
-| `key rotation loop panic recovered, restarting`, `pending sweep loop panic recovered, restarting` | host | |
+| `key rotation loop panic recovered, restarting`, `pending sweep loop panic recovered, restarting` | host | `stack`, `error` |
+| `panic recovered in doSendSnapshot` | host | `shard`, `from`, `to`, `stack` |
+| `panic in snapshot rejection notification` | host | `shard`, `from`, `to` |
+| `panic recovered completing a membership-changing batch; claimed proposals already completed and released` | host | `shard_id`, `stack` |
 | `shard halted: failure latch tripped, refusing reads and proposals until the shard is reloaded` | host | `shard_id`, `replica_id`, `error` |
 | `user code ended a resilient run; resuming it` | shutdown/cleanup paths, on a panic or a `runtime.Goexit` | `panic` (the panic value, or `ErrGoexit`) |
 
@@ -351,9 +373,12 @@ typed cause in `ShardFailedInfo.Err` (`WorkerPanicError`, `SMPanicError` and
 the others listed in [`api.md`](api.md#receive-notifications)); the log line is
 the diagnostic, the callback is the signal to act on.
 
-The transport, the revocation checker and the snapshot receiver emit their
-diagnostics (accept errors, QUIC close failures, CRL/OCSP reload warnings,
-connection and snapshot-stream lifecycle lines) through the same queue. Their
-messages are catalogued in [`../quic-transport/engineering.md`](../quic-transport/engineering.md).
+The transport, the revocation checker and the snapshot receiver emit most of
+their diagnostics (accept errors, QUIC close failures, CRL/OCSP reload warnings,
+connection and snapshot-stream lifecycle lines) through the same queue.
+Send-path lines, dial lines and the lines about closing a removed peer's
+connection are logged directly on the calling goroutine, so keep the default
+handler fast. Their messages are catalogued in
+[`../quic-transport/engineering.md`](../quic-transport/engineering.md).
 Write-ahead-log events are in
 [`../log-storage/engineering.md`](../log-storage/engineering.md#observability).

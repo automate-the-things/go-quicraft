@@ -348,11 +348,13 @@ func (h *Host) UnregisterLeaderHandler(shardID uint64) {
 //     term at most), so a handler must be idempotent across a leader change.
 //
 // It waits, within ctx, for a leader to be known and for leadership to
-// settle. A ctx without a deadline is bounded to five minutes over the whole
-// call, as a proposal or a read is; a deadline of the caller's own is kept,
-// however long. When ctx or that bound ends first it returns a
-// *LeaderUnavailableError whose cause is ErrNoLeader or ErrLeadershipChanged;
-// when ctx ends while an
+// settle. The goroutine that runs OnLeaderUpdated and the other dispatched
+// notifications (see config.EventListener) delivers that change, so do not
+// call it from one of those callbacks; start another goroutine. A ctx without
+// a deadline is bounded to five minutes over the whole call, as a proposal or
+// a read is; a deadline of the caller's own is kept, however long. When ctx or
+// that bound ends first it returns a *LeaderUnavailableError whose
+// cause is ErrNoLeader or ErrLeadershipChanged; when ctx ends while an
 // attempt is in flight to a leader the view still names, ErrTimeout or
 // ErrCanceled. A failing handler, one that returns an error, panics or ends
 // its goroutine with runtime.Goexit, is reported as a *LeaderHandlerError, a
@@ -361,9 +363,8 @@ func (h *Host) UnregisterLeaderHandler(shardID uint64) {
 // leader whose shard is paused or sealed as ErrShardPaused or
 // ErrBarrierSealed, as this replica's own are: the leader giving one of these
 // did not run the request, though an attempt under an earlier term may have.
-// The
-// request is held to the shard's proposal payload limit (EntryTooLargeError),
-// and so is the reply. ErrStopped means the shard or the host stopped while
+// The request is held to the shard's proposal payload limit
+// (EntryTooLargeError), and so is the reply. ErrStopped means the shard or the host stopped while
 // the request waited, and ErrShardFailed that this replica's failure latch
 // tripped. A leader whose shard stops or fails refuses or withholds as a
 // deposed one does, so a caller elsewhere retries on the next leader.
@@ -646,9 +647,24 @@ func (h *Host) awaitAttempt(ctx context.Context, ns *nodeState, leaderID, term u
 
 // forwardToLeader sends one LeaderExec to leaderID and waits for its answer
 // (awaitAttempt). The attempt is sent ONCE. A late answer, for an attempt
-// abandoned when the view moved, finds no call registered and is dropped.
+// abandoned when the view moved, finds no call registered and is dropped. With
+// no time left in ctx nothing is sent, and the mapped context error is returned.
 func (h *Host) forwardToLeader(ctx context.Context, ns *nodeState, leaderID, term uint64,
 	request []byte, changed <-chan struct{}) (leaderExecOutcome, <-chan struct{}, error) {
+
+	// Nothing is sent once the time is up: a budget of 0 on the wire means the
+	// caller gave none, and the leader would run the request under its default.
+	if err := ctx.Err(); err != nil {
+		return leaderExecOutcome{}, changed, mapContextError(err)
+	}
+	var budget uint64
+	if deadline, ok := ctx.Deadline(); ok {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return leaderExecOutcome{}, changed, mapContextError(context.DeadlineExceeded)
+		}
+		budget = uint64(remaining)
+	}
 
 	r := h.leaderExec
 	call := &leaderExecCall{
@@ -660,12 +676,6 @@ func (h *Host) forwardToLeader(ctx context.Context, ns *nodeState, leaderID, ter
 	id := r.register(call)
 	defer r.calls.CompareAndDelete(id, call)
 
-	var budget uint64
-	if deadline, ok := ctx.Deadline(); ok {
-		if remaining := time.Until(deadline); remaining > 0 {
-			budget = uint64(remaining)
-		}
-	}
 	h.sender.Send([]proto.Message{{
 		Type:     proto.LeaderExec,
 		ShardID:  ns.shardID,

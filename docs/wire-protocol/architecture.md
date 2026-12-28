@@ -8,11 +8,14 @@
 A Raft implementation serializes the same handful of types on two very different
 paths: onto the network, where both ends are live processes and a mismatch costs
 one rejected connection, and onto disk, where the bytes outlive the binary that
-wrote them and are replayed forever. Those paths need one format and two version
-namespaces, and the difference between them is easy to get wrong in a way that
-strands a released cluster.
+wrote them and are replayed forever. The two paths have separate layouts and
+separate version namespaces, and the difference is easy to get wrong in a way
+that strands a released cluster.
 
-`pkg/proto` is that one format.
+`pkg/proto` is the network format. The WAL writes its own records
+([log storage](../log-storage/engineering.md#record-layouts)). Proto bytes reach
+disk only inside another record: a `ConfigChange` or the initial `Membership` as
+an `Entry.Cmd`, and the `Membership` in an exported snapshot's header.
 
 ## The shape chosen: fixed-layout hand-written codecs
 
@@ -22,14 +25,17 @@ the standard library.
 - Every `uint64` is 8 bytes little-endian; every `uint32` is 4 bytes
   little-endian; every `bool` is a `uint64` 0 or 1.
 - Fixed-header types have statically known field offsets: `Entry` 68 bytes,
-  `Message` 88, `MessageBatch` 24.
+  `Message` 88, `MessageBatch` 32.
 - Variable-length fields carry a 4-byte length prefix.
 - Maps are written with keys sorted ascending, so identical membership
   configurations produce identical bytes.
 - `Entry.Cmd`, `SnapshotChunk.Data` and `SnapshotFile.Metadata` **alias** the
   source buffer after decode.
-- Every bound is validated **before** allocation, on both the read and the write
-  side, so no type in this package can emit bytes its own decoder refuses.
+- Every limit except `MaxBatchSize` is validated **before** the allocation it
+  bounds; `MaxBatchSize` is checked after each decoded message. The same limits
+  are applied on the **write** side, with two exceptions the encoder leaves to
+  its caller: the `BinVer` window (`MessageBatch`, `SnapshotChunk`) and
+  `MaxBatchSize` (`MessageBatch`).
 
 ### Rejected: protobuf
 
@@ -120,34 +126,38 @@ unreadable while both stamp the same version.** Mixing them, over the wire or
 over a data directory one of them wrote, is unsupported, and the failure is a
 decode error, not a version mismatch that names itself.
 
-Every format writes its version and refuses any value it does not read, for two
-reasons:
+`MessageBatch`, `SnapshotChunk` and `Membership` write their version and refuse
+any value they do not read. `Entry`, `State` and `ConfigChange` carry none, so
+their layout cannot change in band: on the network the enclosing batch's version
+covers them, but a `ConfigChange` stored as an `Entry.Cmd` has no version of its
+own. There are two reasons for a version:
 
 1. **It is what makes a bump possible at all.** A format with no
    discriminator cannot be superseded in band: a section with no version byte
    is byte-indistinguishable from one whose first field happens to start with
    the same value.
-2. **It turns a version skew into a clean refusal instead of a misparse.** The
-   wrong bytes are rejected at the gate rather than interpreted at the wrong
-   offsets.
+2. **It turns a version skew into a clean refusal instead of a misparse.**
+   `MessageBatch` and `Membership` carry the version first, so the wrong bytes
+   are rejected at the gate. `SnapshotChunk` carries `BinVer` after its
+   variable-length fields, so a skew in an earlier field can surface as another
+   decode error first.
 
 ## Data flow
 
 ```
-   Proposal            Replication                Persistence
-   ────────            ───────────                ───────────
+   Proposal            Replication                Network
+   ────────            ───────────                ───────
  Entry.MarshalTo ──▶ Message ──▶ MessageBatch ──▶ QUIC frame
-        │                                          (transport/)
-        │
-        └────────────────────────────────────────▶ WAL record
-                                                   (logdb/waldb)
-                                                        │
-   Snapshot ──▶ SnapshotChunk ──▶ QUIC frame            │
-   SnapshotFile                                    snapshot.dat
+                                                   (transport/)
+
+   Snapshot ──▶ SnapshotChunk ──▶ QUIC frame
 ```
 
+`Entry.Cmd` bytes are stored unchanged inside waldb's own entry record.
+
 Nothing in this package touches a socket or a file. It converts between structs
-and `[]byte`; the transport and the WAL own the bytes on either side. That is
+and `[]byte`; the transport owns the bytes on the network side, and
+`pkg/logdb/waldb` has its own codec. That is
 what makes the **buffer ownership rules** in
 [`engineering.md`](engineering.md#buffer-ownership-rules) the load-bearing part
 of the contract rather than an optimization note: a decoded `Entry.Cmd` points
@@ -161,7 +171,8 @@ network, and the peer is authenticated by mTLS but its payload is not
 trustworthy: a compromised or buggy peer is exactly the case the bounds exist
 for.
 
-- Limits are checked **before** allocation, never after. A crafted count that
+- Every limit except `MaxBatchSize` is checked **before** the allocation it
+  bounds. A crafted count that
   would drive a proportional `make()` is refused first.
 - Counts are cross-checked against the bytes actually remaining, so a short
   buffer claiming a large count cannot size a map.
@@ -182,7 +193,8 @@ for.
 - **`pkg/proto`** owns every serializable type and its codec, and depends on
   nothing in this repository.
 - **`pkg/internal/transport`** frames `MessageBatch` and `SnapshotChunk` and
-  owns the frame header byte that mirrors `WireVersion`.
+  owns the frame header, whose version byte covers the frame layout and moves
+  separately from `proto.WireVersion`.
 - **`pkg/logdb`** defines its **own** storage-layer types (`Entry`, `State`,
   `Membership`, `Snapshot`, `Bootstrap`, `Update`) rather than reusing these,
   deliberately, to keep serialization and persistence separable.

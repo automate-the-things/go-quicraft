@@ -62,14 +62,14 @@ func newStartedTransport(t *testing.T, mtls *MTLSConfig, reg *registry.Registry,
 	return tr
 }
 
-// ipCount returns the accept loop's per-IP admission count for ip.
+// ipCountForTest returns the accept loop's per-IP admission count for ip.
 func (t *QUICTransport) ipCountForTest(ip string) int {
 	t.acceptIPs.mu.Lock()
 	defer t.acceptIPs.mu.Unlock()
 	return t.acceptIPs.counts[ip]
 }
 
-// pooledConn returns the pooled outbound connection to target, or nil.
+// pooledConnForTest returns the pooled outbound connection to target, or nil.
 func (t *QUICTransport) pooledConnForTest(target string) *quic.Conn {
 	t.connMu.RLock()
 	defer t.connMu.RUnlock()

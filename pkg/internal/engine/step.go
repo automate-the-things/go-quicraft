@@ -345,22 +345,6 @@ func (w *stepWorker) tickNodes() {
 	}
 }
 
-// tickNodeLocked advances one node's Raft clock and publishes its markers with
-// node.raftMu held for the whole call, returning whether Tick launched a
-// pre-vote campaign (and at which term) so the caller can report it.
-//
-// The lock covers exactly Tick, the commitPending free-order drain/send, and
-// the two publications — nothing else. It is a separate method so the unlock
-// can be deferred: a panic anywhere in this region (Peer.Tick stepping a
-// corrupt log, a metrics collector called from sendMessages) would otherwise
-// leak node.raftMu permanently, and the step worker's panic handler restarts
-// the worker straight back into a Lock() that can never be taken — wedging
-// every shard this worker owns plus Host.Close, which joins the same worker.
-//
-// The campaign report and the leadership publish deliberately stay in the
-// caller, OUTSIDE this method: both run arbitrary user listener code, and the
-// commit worker's Lock() for every shard this worker owns would queue behind
-// it for however long that code takes.
 // stepInboxBeforeTick steps the messages already in node's inbox before the
 // tick runs, so no tick-driven timeout — CheckQuorum above all — is evaluated
 // while a reply that has already arrived sits unprocessed. Ticking first made
@@ -400,6 +384,22 @@ func (w *stepWorker) stepInboxBeforeTick(shardID uint64, node *Node) {
 	w.drainAndHandleInbox(shardID, node, node.IsRecovering())
 }
 
+// tickNodeLocked advances one node's Raft clock and publishes its markers with
+// node.raftMu held for the whole call, returning whether Tick launched a
+// pre-vote campaign (and at which term) so the caller can report it.
+//
+// The lock covers exactly Tick, the commitPending free-order drain/send, and
+// the two publications — nothing else. It is a separate method so the unlock
+// can be deferred: a panic anywhere in this region (Peer.Tick stepping a
+// corrupt log, a metrics collector called from sendMessages) would otherwise
+// leak node.raftMu permanently, and the step worker's panic handler restarts
+// the worker straight back into a Lock() that can never be taken — wedging
+// every shard this worker owns plus Host.Close, which joins the same worker.
+//
+// The campaign report and the leadership publish deliberately stay in the
+// caller, OUTSIDE this method: both run arbitrary user listener code, and the
+// commit worker's Lock() for every shard this worker owns would queue behind
+// it for however long that code takes.
 func (w *stepWorker) tickNodeLocked(node *Node) (campaignTerm uint64, campaignLaunched bool) {
 	node.raftMu.Lock()
 	defer node.raftMu.Unlock()
@@ -442,11 +442,11 @@ func (w *stepWorker) tickNodeLocked(node *Node) (campaignTerm uint64, campaignLa
 // proposals and transport messages), this iterates ALL nodes because
 // tick() can produce internal state changes (elections, heartbeats)
 // that are invisible to the WorkSignal. Shards with commitPending=true
-// skip inbox drain, HasUpdate, and GetUpdate to avoid extracting a
-// second update while the previous one is still being committed/applied.
-// Note: tick() runs for all nodes (including commitPending ones) to
-// maintain leader heartbeat liveness; only the full processReady work is
-// deferred. A sealHeld node is neither ticked nor has its inbox stepped.
+// skip HasUpdate and GetUpdate to avoid extracting a second update while
+// the previous one is still being committed/applied; their inbox, proposals
+// and reads are drained by processCommitPendingInbox instead. Note: tick()
+// runs for commitPending nodes too, to maintain leader heartbeat liveness. A
+// sealHeld node is neither ticked nor has its inbox stepped.
 func (w *stepWorker) processReady() {
 	// Swap the ready set to clear it. We iterate all loaded nodes
 	// below rather than just the notified ones, because tick-driven
@@ -513,18 +513,19 @@ func (w *stepWorker) processReady() {
 			continue
 		}
 		// Drain proposals from the MPSC queue and transport messages from
-		// the channel, then route them through the Raft peer before
+		// the inbox queue, then route them through the Raft peer before
 		// checking for updates. Proposals are separated into proposalQ
 		// (written by Host.Propose goroutines) and transport messages
-		// remain in inboxC (written by transport delivery goroutines).
+		// remain in inboxQ (written by transport delivery goroutines).
 		if node.peer != nil {
 			// Client work — proposals and ReadIndex requests — stays queued
 			// while a recovery owns the state machine. Neither can produce a
 			// result before the gate clears (the apply pipeline is stopped and
 			// lastApplied does not move), so accepting them buys nothing;
 			// leaving them queued lets the queues apply their own backpressure
-			// (ErrSystemBusy), which is the honest answer from a replica that
-			// cannot serve them yet. Raft protocol traffic below is a different
+			// when they fill (ErrDropped for a proposal, ErrSystemBusy for a
+			// read), which is the honest answer from a replica that cannot
+			// serve them yet. Raft protocol traffic below is a different
 			// matter and MUST keep flowing.
 			if !node.IsRecovering() {
 				w.drainAndHandleProposals(shardID, node)
@@ -1214,7 +1215,9 @@ func (w *stepWorker) drainAndHandleReadIndex(shardID uint64, node *Node) {
 // a listener that reacts to a leadership change by stopping the shard would
 // re-enter nodesMu.Lock() on this very goroutine. The (leader, term) pair is
 // captured here, so what the listener eventually sees is the state at detection
-// time, not a later re-read.
+// time, not a later re-read. So is the raft peer, which names the start of the
+// replica the notification is about: the shard can be stopped and started again
+// before the dispatcher delivers it (see Callback).
 func (w *stepWorker) publishLeaderChange(shardID uint64, node *Node) {
 	if w.callback == nil || node.peer == nil {
 		return
@@ -1222,7 +1225,7 @@ func (w *stepWorker) publishLeaderChange(shardID uint64, node *Node) {
 	// One consistent triple: the readiness published below belongs to exactly
 	// the (leader, term) pair published first.
 	currentLeader, term, readReady := node.peer.LeaderTermReady()
-	if !w.publishLeaderUpdate(shardID, currentLeader, term) {
+	if !w.publishLeaderUpdate(shardID, node, currentLeader, term) {
 		return
 	}
 	if readReady {
@@ -1234,7 +1237,7 @@ func (w *stepWorker) publishLeaderChange(shardID uint64, node *Node) {
 // differs from the last published pair, and reports whether the published pair
 // now IS (currentLeader, term) — which is what publishLeaderReady requires, so
 // readiness is never announced for a pair the listener has not been told of.
-func (w *stepWorker) publishLeaderUpdate(shardID, currentLeader, term uint64) bool {
+func (w *stepWorker) publishLeaderUpdate(shardID uint64, node *Node, currentLeader, term uint64) bool {
 	// Compare the (leader, term) PAIR: a same-leader re-election at a higher
 	// term (leader unchanged, term advanced) is a real leadership event that
 	// keying on the leader ID alone would silently swallow.
@@ -1259,8 +1262,9 @@ func (w *stepWorker) publishLeaderUpdate(shardID, currentLeader, term uint64) bo
 	// (queue full) re-publish on the next tick instead of losing the event.
 	// This is why the queue-full policy for leadership is retry, not drop.
 	cb := w.callback
+	peer := node.peer
 	if !w.listeners.dispatch(func() {
-		cb.OnLeaderUpdated(shardID, currentLeader, term)
+		cb.OnLeaderUpdated(peer, shardID, currentLeader, term)
 	}) {
 		slog.Warn("leader update notification deferred: listener queue full",
 			"shard_id", shardID,
@@ -1289,8 +1293,9 @@ func (w *stepWorker) publishLeaderReady(shardID uint64, node *Node, leaderID, te
 	}
 	cb := w.callback
 	replicaID := node.replicaID
+	peer := node.peer
 	if !w.listeners.dispatch(func() {
-		cb.OnLeaderReady(shardID, replicaID, leaderID, term)
+		cb.OnLeaderReady(peer, shardID, replicaID, leaderID, term)
 	}) {
 		slog.Warn("leader ready notification deferred: listener queue full",
 			"shard_id", shardID,
@@ -1375,8 +1380,9 @@ func (w *stepWorker) fireCampaign(shardID uint64, node *Node, term uint64) {
 	}
 	cb := w.callback
 	replicaID := node.ReplicaID()
+	peer := node.peer
 	if !w.listeners.dispatch(func() {
-		cb.OnCampaignLaunched(shardID, replicaID, term)
+		cb.OnCampaignLaunched(peer, shardID, replicaID, term)
 	}) {
 		slog.Error("campaign notification dropped: listener queue full",
 			"shard_id", shardID,
@@ -1558,9 +1564,10 @@ func (w *stepWorker) processCommitPendingInbox(shardID uint64, node *Node) {
 	// comes through here. Draining anyway defeated the documented backpressure
 	// entirely — neither a proposal nor a read can produce a result before the
 	// gate clears (the apply pipeline is stopped and lastApplied does not move),
-	// so accepting them buys nothing and denies the queues the chance to answer
-	// ErrSystemBusy, which is the honest reply from a replica that cannot serve
-	// them yet. Raft protocol traffic (the inbox) MUST keep flowing regardless.
+	// so accepting them buys nothing and denies the queues the chance to refuse
+	// when full (ErrDropped for a proposal, ErrSystemBusy for a read), which is
+	// the honest reply from a replica that cannot serve them yet. Raft
+	// protocol traffic (the inbox) MUST keep flowing regardless.
 	if !node.IsRecovering() {
 		w.commitProposeBuf, w.commitProposeBatch = node.DrainProposalBatch(w.commitProposeBuf)
 		w.readKeyBuf = node.DrainReadIndex(w.readKeyBuf)

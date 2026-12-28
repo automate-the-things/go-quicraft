@@ -31,8 +31,11 @@ Operations that look like they belong here are the embedding application's:
 hash, appliedIndex, ok, err := host.StateMachineHash(shardID)
 ```
 
-Compare across replicas at the same `appliedIndex`. A mismatch means a
-non-deterministic `Update`, which has no other symptom until a restart replays
-the log differently. `ok` is false when your state machine does not implement
+Compare across replicas at the same `appliedIndex`, while no proposals are in
+flight: the index is read before the hash, so an entry applied between the two
+gives a false mismatch. A mismatch that repeats on an idle shard means a
+non-deterministic `Update` or a `GetHash` that depends on iteration order. The
+other symptoms are reads that differ by replica, and a restart that replays the
+log to a different answer. `ok` is false when your state machine does not implement
 `sm.Hasher`; with a wrong method signature you get `ok == false`, not a compile
 error.

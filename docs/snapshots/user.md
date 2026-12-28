@@ -30,13 +30,20 @@ Zero does not disable snapshotting; it selects the default. To turn automatic
 snapshots off:
 
 ```go
-cfg.SnapshotEntries = config.SnapshotsDisabled
+cfg.SnapshotEntries = config.SnapshotsDisabled // no snapshot by entry count
+cfg.SnapshotLogBytes = config.NoLimit          // no snapshot by log size
 ```
 
+Set both. When `MaxInMemLogSize` is set, `SnapshotLogBytes` defaults to half of
+it and still triggers snapshots. With `config.NoLimit`, the shard is also left
+out when the host asks shards for snapshots to stay under
+`MaxTotalInMemLogSize`.
+
 That costs more than "no snapshots": the log never compacts, snapshot
-directories are never reclaimed, old encryption keys can never be purged, and
-the at-rest barrier is never used. If you turn them off, calling
-`RequestSnapshot` is your job.
+directories are never reclaimed, and old encryption keys can never be purged.
+With the default log store, a per-shard barrier (`WithShardBarriers`) is never
+used, because it covers only snapshots; a host-wide barrier still encrypts the
+log. If you turn them off, calling `RequestSnapshot` is your job.
 
 Snapshotting more often shortens recovery and compacts the log sooner, at the
 cost of writing a full image more often. Snapshotting less often does the
@@ -53,10 +60,16 @@ index, err := host.SyncRequestSnapshot(ctx, shardID, quicraft.DefaultSnapshotOpt
 `ExampleHost_SyncRequestSnapshot` in `pkg/example_snapshot_test.go` runs this
 and checks that the returned index is non-zero.
 
+If nothing has been applied since the last recorded snapshot, the call succeeds
+with index 0: nothing is written, no event fires, and the last snapshot is still
+current.
+
 `RequestSnapshot` is the asynchronous form and returns a `*RequestState`. Only
 one snapshot per shard runs at a time; a second request gets
-`ErrSnapshotInProgress`. A request issued after the previous one has returned
-is always admitted.
+`ErrSnapshotInProgress`. When a request has completed, the shard accepts the
+next one. A call that returned early because its context ended does not stop the
+save: a new request gets `ErrSnapshotInProgress` until that save finishes.
+`ErrBusy` means that the host's snapshot queue is full; try again later.
 
 To keep a different amount of log for this one snapshot:
 
@@ -76,11 +89,18 @@ opt := quicraft.SnapshotOption{ExportPath: "/var/backups/shard-1"} // absolute
 index, err := host.SyncRequestSnapshot(ctx, shardID, opt)
 ```
 
+This directory holds `snapshot.dat` and `snapshot.meta`. `ImportSnapshot` cannot
+read it: for a backup you can restore, use the stream form below.
+
 The directory is created if needed, and the snapshot is also written to the
 normal snapshot directory, so log compaction still happens. Leave `Exported`
 alone; it follows from `ExportPath`. `ExampleSnapshotOption_exportPath` in
 `pkg/example_snapshot_test.go` runs this into a directory that does not exist
 yet and checks that the snapshot file is written there.
+
+If nothing has been applied since the last recorded snapshot, this form fails
+with `*SnapshotFailedError` and writes no files. The last snapshot is still
+valid: export it with `ExportSnapshot`.
 
 To a stream, from the latest snapshot:
 
@@ -92,6 +112,15 @@ The stream is a header, the plaintext snapshot data, and a trailer with the
 data's length and a hash covering header and data. The trailer is written last
 and only when the export succeeds, so the output of a failed export can never be
 imported. On any error, discard what `w` received anyway.
+
+The replica must have a snapshot: `ExportSnapshot` returns `ErrSnapshotNotFound`
+before the first one. Call `SyncRequestSnapshot` first when you need a current
+backup.
+
+`ImportSnapshot` accepts at most 4 GiB of snapshot data, whatever the shard's
+`MaxSnapshotSize` is, and refuses a larger artifact with
+`*SnapshotTooLargeError`. The export does not warn you. If your snapshots can
+exceed 4 GiB, do not rely on export and import as your only backup.
 
 ## Import a snapshot
 
@@ -112,8 +141,8 @@ steps on every replica:
    quorum runs before the import.
 3. Stop the shard on this host with `StopShard`. A running shard refuses the
    import with `ErrInvalidOperation`.
-4. Import the artifact. Name the shard's `Config.DataDir`, or `""` if it has
-   none:
+4. Import the artifact that `ExportSnapshot` wrote. Name the shard's
+   `Config.DataDir`, or `""` if it has none:
 
    ```go
    err := host.ImportSnapshot(ctx, shardID, r,
@@ -179,7 +208,8 @@ The options:
   new replica IDs. Never import with this option on a second host: each
   would run as a separate shard under the same shard ID. A list that names more
   than the importing replica, or a replica whose log goes past the snapshot, is
-  refused with `*ImportMembershipUnsafeError`. Without the option the artifact's
+  refused with `*ImportMembershipUnsafeError`. 1.0.0-rc.2 has neither refusal and
+  accepts both, so check them yourself there. Without the option the artifact's
   own member list is kept, which is what a restore of every replica needs.
 
 The refusals are the safety net:
@@ -188,15 +218,18 @@ The refusals are the safety net:
 |---|---|
 | `ErrShardNotFound` | this host has no record of the replica; do steps 2 and 3 first |
 | `ErrInvalidOperation` | the shard is running on this host, this host holds data for more than one of its replicas, or a `RemoveData` is pending |
-| `*ImportSnapshotDirExistsError` | the destination already exists; it will not overwrite it |
+| `*ImportSnapshotDirExistsError` | a directory for this snapshot index already exists, and an import never overwrites one. It is not the snapshot this replica has recorded: move it out of the shard's snapshot tree, then import again |
 | `*ImportSnapshotOutOfDateError` | the snapshot is not newer than the one this replica holds; it will not move you backwards. If an import failed after it recorded the snapshot, retry with the same artifact and options: the retry completes that import and is not refused |
 | `*ImportDataDirMismatchError` | `WithImportDataDir` names a directory that is not this replica's |
 | `*ImportLayoutUnknownError` | the replica's record does not say where its data lives; pass `WithImportDataDir` |
 | `*ImportMembershipInvalidError` | the membership or identities cannot be used |
-| `*ImportMembershipUnsafeError` | `WithImportMembership` names more than the importing replica, or the replica's log goes past the snapshot |
-| `*ImportWireVersionError` | the shard's committed wire version is outside the versions this host speaks |
+| `*ImportMembershipUnsafeError` | (not in 1.0.0-rc.2) `WithImportMembership` names more than the importing replica, or the replica's log goes past the snapshot |
+| `*ImportWireVersionError` | (not in 1.0.0-rc.2) the shard's committed wire version is outside the versions this host speaks |
 | `*ReplicaRetiredError` | this replica ID was retired by `RemoveData`; use a new one |
-| `*SnapshotArtifactError` | the artifact is malformed, truncated, damaged or has no trailer. Nothing was adopted. A damaged payload also matches `ErrSnapshotCorrupt`. |
+| `*SnapshotArtifactError` | the artifact is malformed, truncated, damaged or has no trailer. Nothing was adopted. A damaged payload also matches `ErrSnapshotCorrupt`. Also returned for a snapshot whose term is too close to the largest term. |
+| `*SnapshotTooLargeError` | the artifact holds more than 4 GiB of data |
+| `ErrSnapshotBarrierSealed`, `ErrShardBarrierUnresolved` | the shard's barrier is sealed or was not supplied; unseal or supply it and import again |
+| `ErrDiskFull` | the host is out of disk space; free some and import again |
 
 If you find yourself wanting to work around one of these, stop and check which
 replica you are operating on.
@@ -217,6 +250,10 @@ names it and matches `fs.ErrExist`, before anything is written: re-key into a
 fresh directory. A `snapshot.meta` already in that directory (a copy of the
 source's) is fine; it is replaced whole, by rename, with one that describes the
 re-encrypted data.
+
+Name the destination file `snapshot.dat`. With another name, or when the source
+has no `snapshot.meta`, the source is not checked against its record, no
+`snapshot.meta` is written, and an existing destination file is replaced.
 
 `shardID`, `replicaID` and `index` must be the identity the snapshot was sealed
 under. They are part of what each frame authenticates, and there is no weaker
@@ -257,9 +294,10 @@ epoch, fileSize, err := quicraft.ReencryptSnapshotFileSized(srcPath, dstPath,
 if err != nil {
     var cnd *quicraft.SnapshotCommittedNotDurableError
     if errors.As(err, &cnd) {
-        // The rename succeeded: dstPath holds the migrated snapshot at
-        // cnd.Epoch with length fileSize, and only the directory sync
-        // failed. Record both, then check the destination again.
+        // The new snapshot.dat is at dstPath, sealed at cnd.Epoch with
+        // length fileSize, but its snapshot.meta or the directory sync
+        // failed. Record both to keep the key, then re-key again into a
+        // fresh directory before using it.
         recordSnapshot(cnd.Epoch, fileSize)
     }
     return err
@@ -273,7 +311,7 @@ key purge could then orphan the snapshot's key.
 ## Tune snapshot transfer
 
 ```go
-tc.MaxSnapshotReceiveRate = 256 << 20      // bytes per second
+tc.MaxSnapshotReceiveRate = 256 << 20      // bytes per second, for each transfer
 tc.MaxConcurrentSnapshotReceives = 4
 tc.MaxSnapshotReceiveMemory = 1 << 30      // bytes
 ```
@@ -281,6 +319,15 @@ tc.MaxSnapshotReceiveMemory = 1 << 30      // bytes
 A recovering follower uses whatever bandwidth you allow. Snapshot transfers run
 outside the stream pool, so they do not block ordinary replication, but they do
 compete for the link.
+
+A whole snapshot is held in memory while it is received, and one sending host
+may use only part of `MaxSnapshotReceiveMemory`: half of it with the default of
+4 concurrent receives. With the defaults, a snapshot larger than about 512 MiB
+is refused every time, and the follower that needs it cannot catch up. Keep the
+default concurrency and set `MaxSnapshotReceiveMemory` on every host to more
+than twice the size of your largest snapshot, and make sure the host has that
+memory. The refusal is counted in the rejected-transfers metric with the reason
+`memory_budget`.
 
 ## Watch the right things
 
@@ -304,8 +351,12 @@ encryption, or with a different barrier.
 **`*SnapshotTooLargeError`**: the state machine's output exceeds
 `MaxSnapshotSize` (4 GiB by default), measured after compression and before
 encryption, so the limit means the same with or without a barrier. Either your
-state really is that large, in which case raise the limit and consider a
-`DiskStateMachine`, or `SaveSnapshot` writes more than it needs.
+state really is that large, in which case raise the limit, raise
+`MaxSnapshotReceiveMemory` with it (see
+[Tune snapshot transfer](#tune-snapshot-transfer)), and consider a
+`DiskStateMachine`; or `SaveSnapshot` writes more than it needs. An import
+returns it for an artifact with more than 4 GiB of data, and raising the limit
+does not change that.
 
 **`ErrSnapshotCorrupt` at recovery or start**: the snapshot data does not match
 its recorded length and hash, or its metadata is missing or unreadable, so
@@ -346,7 +397,8 @@ paths, so a leak is a defect worth reporting.
 `CompactionOverhead` so more log survives compaction, or snapshot less often.
 
 **Snapshots stopped after setting `SnapshotEntries = 0`**: they did not stop;
-zero selected the default. Use `config.SnapshotsDisabled`.
+zero selected the default. Use the two settings in
+[Set the cadence](#set-the-cadence).
 
 **A snapshot save stalls the cluster**: it should not. Snapshot work runs on its
 own pool of workers, separate from consensus. If consensus stalls during a save,

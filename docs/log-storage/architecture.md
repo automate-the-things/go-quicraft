@@ -26,7 +26,7 @@ every read served from memory.
      WALFORMAT                              block size + format version
      RETIRED                                retired-replica registry (once a replica is removed)
      shard-0/  000000.log 000001.log ...    own active segment, index, mutex
-               COMPACTED                    compaction floors (once a segment is reclaimed)
+               COMPACTED                    compaction floors (once a compaction follows a raised floor)
      shard-1/  ...
      ...
      shard-15/                              shardID % DefaultShardCount
@@ -42,9 +42,10 @@ every read served from memory.
 - **Fixed binary encoding**, little-endian, no serialization dependency. The one
   exception is the positional context-AAD of an encrypted record, which is
   big-endian.
-- **Lazy initialization.** Shard directories and segment files are created on
-  first write, not at `Open`, so a node using three shards does not create
-  sixteen directories.
+- **Lazy initialization.** A shard directory and its first segment are created on
+  the first write, not at `Open`, so a node using three log shards does not
+  create sixteen directories. In a log shard that already has segments, `Open`
+  starts a new one.
 - **Fail closed.** Anything recovery cannot prove safe stops the open rather
   than being skipped or guessed at.
 - **One writer.** `Open` takes an exclusive lock on the directory, and a second
@@ -104,7 +105,9 @@ mismatch. A recovery that truncates on CRC mismatch alone silently discards
 acknowledged entries, which is the one failure Raft cannot tolerate. Any chunk
 that survives above the damage names the acknowledged end exactly: damage at or
 above it is an interrupted write, damage below it fails the open with
-`ErrAcknowledgedDataLost`.
+`ErrMidSegmentCorruption` or `ErrAcknowledgedDataLost`. Any damage in a segment
+that is not the last fails it with `ErrNonFinalSegmentCorruption`, because such
+a segment was synced in full before the next one was created.
 
 After each completed `fdatasync`, `Sync` appends a header-only **sync mark**
 chunk. Without it, the last generation of a segment has nothing above it to
@@ -163,8 +166,10 @@ filesystem, and the only external dependency is the `FS` seam.
 `memdb` is not a toy. It keeps per-node read-write locks, an atomic closed flag,
 the same compaction floor, the same retirement rules and the same error
 contract, because a test harness that behaves differently from production hides
-races instead of exposing them. It provides no durability, and that is the whole
-difference. The `Host` selects it with `WithMemoryLogDB()`.
+races instead of exposing them. It differs in two ways that matter: it provides
+no durability, and it has none of `waldb`'s size and disk limits
+(`ErrCmdTooLarge`, `ErrRecordTooLarge`, `ErrMembershipTooLarge`, `ErrDiskFull`).
+The `Host` selects it with `WithMemoryLogDB()`.
 
 ## Trust boundaries
 
@@ -229,7 +234,9 @@ difference. The `Host` selects it with `WithMemoryLogDB()`.
 - **No automatic repair.** `Repair` takes an explicit target and offset, and
   refuses a segment that is not corrupt (`ErrRepairNoCorruption`) or an offset
   that is not the clean-prefix end (`ErrRepairOffsetMismatch`). Recovery never
-  repairs on its own, because a repair discards data.
+  runs it, because a repair discards data. Recovery itself truncates only an
+  interrupted write, which was never acknowledged; it never discards
+  acknowledged data.
 - **No re-encryption in place.** `Reencrypt` writes to a new directory. Changing
   the sealing strategy across a restart while the WAL holds records is not a
   supported migration.

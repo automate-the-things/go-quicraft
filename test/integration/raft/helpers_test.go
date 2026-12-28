@@ -38,6 +38,7 @@ import (
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
 	"github.com/jeremyhahn/go-quicraft/pkg/sm"
 	"github.com/jeremyhahn/go-quicraft/test/electionbudget"
+	"github.com/jeremyhahn/go-quicraft/test/leaderwait"
 	"github.com/jeremyhahn/go-quicraft/test/proposer"
 )
 
@@ -450,11 +451,7 @@ func testHostConfig(t *testing.T, listenAddr string, mtls *config.MTLSConfig) co
 		AllowZeroDeploymentID: false,
 		NumWorkers:            1,
 		MaxApplyWorkers:       1,
-		// The WAL still writes every record through the real segment code;
-		// only the fdatasync is skipped. Raft persists term and vote before a
-		// RequestVote or vote grant leaves the node, so once every sync on the
-		// shared disk takes longer than the 0.5-1s election timeout no
-		// election can finish and the shard stays leaderless (#362, #360).
+		// For the reason testHostConfig in test/integration/host gives.
 		// Every host here gets fresh directories and none is reopened, so
 		// durability across a restart is not what this suite checks.
 		NoSyncWAL: true,
@@ -517,22 +514,7 @@ func (t *smTracker) Get(shardID, replicaID uint64) *kvStateMachine {
 // For single-node clusters, self-election happens within a few RTT ticks.
 func waitForLeader(t *testing.T, h *quicraft.Host, shardID uint64, timeout time.Duration) {
 	t.Helper()
-	ticker := time.NewTicker(5 * time.Millisecond)
-	defer ticker.Stop()
-	deadline := time.NewTimer(timeout)
-	defer deadline.Stop()
-	for {
-		leaderID, known, err := h.LeaderID(shardID)
-		if err == nil && known && leaderID > 0 {
-			return
-		}
-		select {
-		case <-deadline.C:
-			t.Fatalf("timed out after %v waiting for leader on shard %d", timeout, shardID)
-			return
-		case <-ticker.C:
-		}
-	}
+	leaderwait.ForLeader(t, h, shardID, timeout)
 }
 
 // waitForCondition polls until the predicate returns true or the timeout

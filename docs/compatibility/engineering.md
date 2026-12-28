@@ -191,7 +191,9 @@ be replaced. No code path of the host writes a hold yet; only a caller of
 `logdb.LogHoldStore` does. The same build refuses `0x10` the same way;
 `Host.RelocateReplica` writes one for each replica it relocates.
 
-Every fatal error names the remedy: restore from a snapshot, or [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost).
+The remedy for every fatal error is the same: restore from a snapshot, or [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost).
+The corruption and `WALFORMAT` errors say so; the unknown-payload-type,
+truncated-record and unsupported-version errors do not.
 After an upgrade across a boundary the
 [notes by release](user.md#upgrade-notes-by-release) mark as a wipe, the
 remedy is the whole-cluster wipe and restore of the
@@ -259,13 +261,16 @@ trailer is refused; export it again with a current build.
 ### Sealed root key
 
 `seal.SealedRootKey` carries `Version`, `KDFVersion`, `HKDFVersion` and
-`Algorithm`, so a blob unseals correctly after a FIPS-mode change or on a host
-whose CPU would auto-select a different AEAD. A zero value means the field was
-not written, and the blob loads under the barrier's configured setting, except
-`HKDFVersion`: `SetSealedRootKey` rejects a blob whose `HKDFVersion` is not the
-current `HKDFV2` (`ErrUnsupportedHKDFVersion`; the value 1 is retired and 0 is
-refused), and one whose `Algorithm` disagrees with the barrier configuration
-(`*AlgorithmMismatchError`).
+`Algorithm`. `Algorithm` records the AEAD the data was encrypted with. On a host
+whose CPU would auto-select a different one, `SetSealedRootKey` refuses the blob
+with `*AlgorithmMismatchError`; set `BarrierConfig.Algorithm` to the recorded
+value. A zero `Algorithm` means the field was not written, and the blob loads
+under the barrier's configured algorithm. `SetSealedRootKey` rejects a blob whose
+`HKDFVersion` is not the current `HKDFV2` (`ErrUnsupportedHKDFVersion`; the value
+1 is retired and 0 is refused). The built-in software strategy neither sets nor
+reads `Version` and `KDFVersion`. It keeps its KDF version in `Metadata[0]`
+(below), so a blob unseals after a FIPS-mode change when the recorded KDF is
+allowed in the new mode.
 
 The software strategy names itself in `SealedRootKey.Strategy` and refuses a
 blob whose field is empty or names another strategy with `ErrStrategyMismatch`.
@@ -342,20 +347,27 @@ batch against the host's `proto.WireWindow` after `authorizeInbound`: a
 previous, drops every message of the batch before the inbox, the raft step,
 elections and the leader-exec router. The refusal is a
 `*WireVersionMismatchError` (`pkg/errors.go`; `ShardID`, `From`, `PeerBinVer`,
-`PeerMaxBinVer`, `Local`) that matches `proto.ErrUnsupportedVersion`. It is
-logged once per `(shard, sender)` per change of the peer's values, and
-cleared when the peer is back inside the window. A zero `BinVer` (an
-in-process batch) is not checked. Consumers read the window through
+`PeerMaxBinVer`, `HasPeerMaxBinVer`, `Local`) that matches
+`proto.ErrUnsupportedVersion`. It is logged once per `(shard, sender)` per
+change of the peer's values, and cleared when the peer is back inside the
+window. A zero `BinVer` (an in-process batch) is not checked. A frame or
+batch the transport refuses before it is parsed is recorded with the same
+type, with `Source` (and, for a frame, `Frame` and the frame versions) in
+place of the shard and sender. It is logged once per remote address per
+change of the peer's versions; the host remembers a bounded number of
+addresses, so a forgotten one can be logged again. Consumers read the window through
 `proto.DefaultWireWindow()` (compile time) or `Host.WireWindow()`.
 
 From v1.0.0-rc.1, every release that changes the layout of a type reachable
 from `MessageBatch` or `SnapshotChunk` bumps `proto.WireVersion` and sets
 `PreviousWireVersion` to the old value. `TestWireLayoutGolden`
 (`pkg/proto/wire_layout_test.go`) takes the fingerprint from the encoded
-bytes, not by reflection: the SHA-256 of the `MarshalTo` output of one
-`MessageBatch` and one `SnapshotChunk` fixture that set every serialized field
-of every type they carry to a distinct non-zero value (`Message.Origin`, which
-never crosses the wire, stays zero), so a change to field order, width or
+bytes, not by reflection: the SHA-256 over the name, the encoded length and the
+`MarshalTo` output of three fixtures. One `MessageBatch` and one `SnapshotChunk`
+together set every serialized field of every type they carry to a distinct
+non-zero value (`Message.Origin`, which never crosses the wire, stays zero). One
+partial `Message` has `Reject` and `HasSnapshot` flags that differ. So a change
+to field order, width or
 offset moves it. It is recorded in `pkg/proto/testdata/wire_layout.golden`
 with a `derivation` line; regenerate it with
 `go test ./pkg/proto/ -run TestWireLayoutGolden -update`.
@@ -393,10 +405,11 @@ of `frame.bin` or `snapshot-header.bin` pass only when `WireVersion` in
 that `WireVersion` is higher and only the frame-version byte differs. A
 version that is not an integer literal on both sides fails a changed frame.
 The `release` and
-`release-candidate` targets run it against the newest non-alpha `v*` tag. When
-the release remote has none, they skip it only for a tree without
-`pkg/proto/testdata/wire_layout.golden`; a tree that holds that file has a wire
-layout to protect, and they refuse until the baseline tag is pushed.
+`release-candidate` targets run it against the newest non-alpha `v*` tag the
+release remote advertises. With no such tag they skip it only for a tree without
+`pkg/proto/testdata/wire_layout.golden`; this tree holds that file, so it has a
+wire layout to protect, and they refuse until the baseline tag is pushed. An
+unreachable remote refuses too.
 
 ### Member-version knowledge
 
@@ -453,7 +466,9 @@ at the build's current version sends the current pair. A batch mixing shards
 takes the lowest effective version among them, and a snapshot stream fixes
 its version when it starts, so a switch mid-transfer cannot split it. A message
 type new in the release is sent only on a switched shard, so a release that adds
-one bumps `proto.WireVersion` even when no layout changes.
+one bumps `proto.WireVersion` even when no layout changes. The peer-proof frame
+is the exception: it belongs to a connection, not a shard, and always carries
+the build's current transport version.
 
 ### A v1.0 node meeting the next version
 
@@ -537,8 +552,9 @@ the owning package's `testdata/golden/`.
 
 ### Regenerating a fixture
 
-Each owning package's `golden_test.go` holds one fixed input per layout: fixed
-IDs, keys, nonces, salts and timestamps, and no wall clock or randomness. Every
+Each owning package's `golden_test.go` holds one fixed input per layout (the log
+hold record's is in `log_hold_test.go`): fixed IDs, keys, nonces, salts and
+timestamps, and no wall clock or randomness. Every
 map in a waldb input holds at most one entry, because the bootstrap and
 membership-section encoders walk Go maps in iteration order. Each test checks
 both directions: encoding the input reproduces the fixture byte for byte, and
@@ -600,7 +616,9 @@ reports fails the gate, so the list cannot outlive its change.
 
 A removed public package is an incompatible change, and a new one is a
 compatible change. `test/buildgates/api_check_test.go` runs the gate on a
-temporary module with a planted removal and proves each row of the table.
+temporary module with a planted removal and proves the major 0 and major 1 rows
+with the bases `v0.23.0-alpha` and `v1.0.0`. The row with no reachable tag and a
+release-candidate base have no test.
 
 ## Identities and session policy across a restart
 
@@ -656,7 +674,7 @@ records a policy for it.
 | `pkg/logdb/waldb/format_test.go`, `durability_seq_test.go` | the `WALFORMAT` marker's round trip, malformed and zeroed markers, publish-by-rename, and `walFormatVersion` pinned at 1 (`TestWALFormatVersionIsPinnedAtOne`) |
 | `pkg/logdb/waldb/legacy_04x_format_test.go`, `gap_hardening_test.go`, `db_test.go` | retired and unknown payload-type bytes fail replay with `ErrUnknownPayloadType` |
 | `pkg/logdb/waldb/retired_test.go` | the `RETIRED` registry is 16 bytes per replica and a malformed one is refused |
-| `pkg/proto`, `pkg/internal/transport`, `pkg/logdb/waldb`, `pkg/internal/engine`, `pkg/seal`, `pkg`: `golden_test.go` (`golden_artifact_test.go` in `pkg`) | every layout in [Pinned layouts](#pinned-layouts-and-their-golden-fixtures) decodes from its fixture field for field and re-encodes to it byte for byte |
+| `pkg/proto`, `pkg/internal/transport`, `pkg/logdb/waldb`, `pkg/internal/engine`, `pkg/seal`, `pkg`: `golden_test.go` (`golden_artifact_test.go` in `pkg`, and `log_hold_test.go` in `waldb` for the log hold record) | every layout in [Pinned layouts](#pinned-layouts-and-their-golden-fixtures) decodes from its fixture field for field and re-encodes to it byte for byte |
 | `test/buildgates/api_check_test.go` | the exported-API gate fails on a planted removal when the base has major 1 or higher, and passes for a new major or a base of major 0 |
 
 A layout change updates the golden encodings in the same commit; a golden
