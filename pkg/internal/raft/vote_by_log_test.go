@@ -165,7 +165,7 @@ func TestVote_ActiveLeaderHoldsOffACandidateOutsideTheConfiguration(t *testing.T
 					t.Fatalf("term %d, leader %d, vote %d, want 5, 1 and none", r.term, r.leaderID, r.vote)
 				}
 			}
-			timeout := int(newOutsideVoter(t, ms).electionTimeout)
+			timeout := newOutsideVoter(t, ms).electionTimeout
 
 			for _, ticks := range []int{0, timeout - 1} {
 				r := follower(t, ticks)
