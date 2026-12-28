@@ -17,7 +17,13 @@ The thesis is followed together with its author's corrections. Each correction h
 its own row below the thesis. Those files are summaries that link to the original,
 because the originals are mailing list posts and repository pages. Where a
 correction and the thesis differ, the correction applies. A row marked "statement"
-is the author's comment, not a correction, and changes no rule.
+is the author's comment, not a correction, and changes no rule. The code differs
+from the thesis on two rules: a membership change
+[takes effect on commit](../membership-changes/engineering.md#a-config-change-takes-effect-on-commit),
+not on append, and a voter
+[refuses a candidate](../raft-consensus/engineering.md#vote-granting-handlevoterequest)
+that its committed configuration does not list as a voter
+([#2041](../../../../issues/2041) tracks both).
 
 | File | Standard (title, revision) | Implementing package | Pinned draft revision |
 |---|---|---|---|

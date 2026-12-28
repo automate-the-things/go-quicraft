@@ -149,8 +149,7 @@ func TestIntegration_DB_RateLimitCanBeTriggered(t *testing.T) {
 			rs.Release()
 		default:
 			// Result not ready yet -- that's expected for async proposals.
-			// Release will happen when the result is eventually consumed or
-			// the host shuts down.
+			// Release cancels the request without waiting for its result.
 			rs.Release()
 		}
 		if gotBusy {

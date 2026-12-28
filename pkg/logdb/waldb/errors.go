@@ -131,8 +131,9 @@ var (
 	ErrSegmentTooSmallForEntry = errors.New(
 		"waldb: max file size must span at least two blocks")
 
-	// ErrDiskFull is returned when the WAL directory has reached or
-	// exceeded the configured maximum disk usage threshold.
+	// ErrDiskFull is returned when the usage of the filesystem that holds
+	// the WAL directory has reached or exceeded the configured maximum disk
+	// usage threshold.
 	ErrDiskFull = errors.New("waldb: disk full")
 
 	// ErrCmdTooLarge is returned when a single entry's Cmd exceeds maxCmdLen.
@@ -144,7 +145,8 @@ var (
 
 	// ErrMembershipTooLarge is returned when a snapshot's membership maps or a
 	// bootstrap's address map declare more than maxMembershipMapEntries
-	// entries. Replay rejects such a record as corruption and fails the whole
+	// entries, or when a bootstrap's DataDir or a relocation's DataDir or
+	// snapshot path is longer than maxBootstrapDataDirLen bytes. Replay rejects such a record as corruption and fails the whole
 	// recovery, so the write path must refuse it: a record that is durable but
 	// unreadable makes the node permanently unopenable. Same symmetry rule as
 	// ErrCmdTooLarge.
@@ -154,8 +156,8 @@ var (
 	// batch record that ends mid-entry. The batch was written as a single
 	// CRC-protected record, so a mid-record decode failure is corruption
 	// that CRC did not explain; skipping the remainder would leave a hole
-	// in the replayed log that reads would serve as a silently shortened
-	// range (Log Matching violation), so recovery fails instead.
+	// in the replayed log or silently shorten it (Log Matching violation),
+	// so recovery fails instead.
 	ErrTruncatedEntryRecord = errors.New("waldb: entry batch record truncated mid-entry")
 
 	// ErrTruncatedStateRecord is returned when WAL replay finds a hard-state
@@ -178,16 +180,17 @@ var (
 	ErrTruncatedBootstrapRecord = errors.New("waldb: bootstrap record malformed")
 
 	// ErrTruncatedRelocateRecord is returned when WAL replay cannot parse a
-	// relocation record: a short header, a length past the record end, or
-	// trailing bytes. Fatal: the record already passed its chunk CRC, so a
+	// relocation record: a short header, an unknown flag bit, a snapshot
+	// index of 0 with a snapshot path or without the bootstrap flag, a length
+	// past the record end, or trailing bytes. Fatal: the record already passed its chunk CRC, so a
 	// parse failure is corruption or a format skew, and skipping it would
 	// start the replica from the directory it was moved away from.
 	ErrTruncatedRelocateRecord = errors.New("waldb: relocation record malformed")
 
 	// ErrRelocateRecordUnresolved is returned by Open when a relocation
-	// record of a replica that is not retired finds, at the end of replay,
-	// neither the bootstrap record nor the snapshot record it changed, and no
-	// later records replace them. The recorded directory is then unknown, so
+	// record of a replica that is not retired lacks, at the end of replay,
+	// the bootstrap record or the snapshot record it changed, and no later
+	// record of the same kind replaces the missing one. The recorded directory is then unknown, so
 	// the log is not opened.
 	ErrRelocateRecordUnresolved = errors.New(
 		"waldb: relocation record names a bootstrap or snapshot record the log no longer holds")
@@ -195,7 +198,7 @@ var (
 	// ErrTruncatedCompactionRecord is returned when WAL replay finds a
 	// compaction marker whose length does not match the fixed on-disk layout.
 	// Fatal: a lost marker resets compactedTo to 0, so reads below the true
-	// floor return empty instead of ErrCompacted.
+	// floor return ErrLogGapDetected or ErrUnavailable instead of ErrCompacted.
 	ErrTruncatedCompactionRecord = errors.New("waldb: compaction record malformed")
 
 	// ErrUnknownPayloadType is returned when WAL replay finds a record whose
@@ -208,7 +211,8 @@ var (
 	ErrUnknownPayloadType = errors.New("waldb: unknown WAL record payload type")
 
 	// ErrDBPoisoned is returned by every write operation after an fsync
-	// failure has fail-stopped the database. Once fdatasync fails, the
+	// failure or a failed rollback has fail-stopped the database, and by
+	// Open when such a failure stops it during the open. Once fdatasync fails, the
 	// kernel may mark dirty pages clean without persisting them
 	// (fsyncgate), so retrying writes has undefined durability semantics
 	// and ghost records could surface at recovery. The only safe path is
@@ -319,9 +323,9 @@ func (e *DirSyncError) Unwrap() error {
 	return e.Err
 }
 
-// SegmentDiscardError is returned when discarding unflushed block buffer
-// data from a segment fails. This occurs during partial batch write
-// rollback when a truncate or seek operation fails.
+// SegmentDiscardError is returned when discarding the data of a failed write
+// from a segment fails. This occurs during rollback when opening, truncating,
+// fsyncing, reading back or removing a segment file fails.
 type SegmentDiscardError struct {
 	SegmentID uint64
 	Err       error
@@ -381,8 +385,8 @@ func (e *DiskUsageError) Unwrap() error {
 	return e.Err
 }
 
-// WriteBootstrapBatchModeError is returned when writeBootstrap is called in
-// batchMode. Bootstrap writes must use non-batch mode (with inline fsync) to
+// WriteBootstrapBatchModeError is returned when writeBootstrap or
+// writeRelocate is called in batchMode. Both writes must use non-batch mode (with inline fsync) to
 // ensure the in-memory update is safe. This error indicates a programming
 // mistake in the call path.
 type WriteBootstrapBatchModeError struct{}

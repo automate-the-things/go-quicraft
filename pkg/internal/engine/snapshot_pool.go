@@ -4307,6 +4307,10 @@ func (p *snapshotPool) keptSuffixByBytes(req snapshotRequest, low, high, budget 
 		// Cut short: the batch holds more than the budget still free, so the
 		// first entry that does not fit is in it.
 		for i := high; i > lo; i-- {
+			if kept >= budget {
+				// No entry fits any more: do not copy one only to drop it.
+				return n, true
+			}
 			one, _, err := p.logdb.IterateEntries(buf[:0], 0, req.shardID, req.replicaID, i-1, i, 0)
 			if err != nil || len(one) != 1 {
 				return 0, false
