@@ -10771,8 +10771,9 @@ func (h *Host) resolveImportDataDir(shardID, replicaID uint64, iopts importOptio
 // not return from Read holds Close, which logs a warning.
 //
 // When ctx or Close ends the retry of an import whose snapshot is already
-// recorded, the error says to repeat the import with the same artifact. An
-// import that ends before it has read the artifact's header cannot say so,
+// recorded, the error says to repeat the import with the same artifact. It says
+// so too, and matches the read error, when the import could not read whether
+// its snapshot is recorded. An import that ends before it has read the artifact's header cannot say so,
 // because the artifact is not known yet.
 func (h *Host) ImportSnapshot(ctx context.Context, shardID uint64, r io.Reader, opts ...ImportOption) error {
 	// Admitted as RemoveData is, so Close waits for the import before it
@@ -10832,6 +10833,10 @@ func (h *Host) ImportSnapshot(ctx context.Context, shardID uint64, r io.Reader, 
 	if errors.As(err, &recorded) {
 		return &importRecordedError{Err: closedErr}
 	}
+	var unknown *importRecordUnknownError
+	if errors.As(err, &unknown) {
+		return &importRecordUnknownError{Err: closedErr, ReadErr: unknown.ReadErr}
+	}
 	return closedErr
 }
 
@@ -10861,6 +10866,27 @@ func (e *importRecordedError) Error() string {
 
 // Unwrap returns the cause.
 func (e *importRecordedError) Unwrap() error { return e.Err }
+
+// importRecordUnknownError is returned when an import ends with its context
+// while it waits for the shard's import lock, and reading whether its snapshot
+// is already recorded with the log floor advance pending failed. The caller
+// must repeat the import, because a recorded one still has to be completed.
+// Err is the context's error, or ErrClosed when Host.Close ended the import;
+// ReadErr is the read's error.
+type importRecordUnknownError struct {
+	Err     error
+	ReadErr error
+}
+
+// Error returns both causes and what the caller must do.
+func (e *importRecordUnknownError) Error() string {
+	return "quicraft: it is not known whether the imported snapshot is already recorded " +
+		"with its import not complete; repeat the import with the same artifact: " +
+		e.Err.Error() + "; reading the snapshot record: " + e.ReadErr.Error()
+}
+
+// Unwrap returns both causes.
+func (e *importRecordUnknownError) Unwrap() []error { return []error{e.Err, e.ReadErr} }
 
 // importSnapshot is ImportSnapshot once the call is admitted.
 func (h *Host) importSnapshot(ctx context.Context, shardID uint64, r io.Reader, opts ...ImportOption) error {
@@ -11499,8 +11525,9 @@ func (h *Host) importAwaitsLogFloor(shardID, replicaID, index, term, onDiskIndex
 // markRecordedImport returns err, the reason an import ended before it held the
 // shard's import lock, as an importRecordedError when a context or Close ended
 // it and the LogDB already holds its snapshot with the log floor advance
-// pending. Any other err, and any err when that comparison fails, is returned
-// unchanged.
+// pending. When reading that fails, it returns err and the read error as an
+// importRecordUnknownError. Any other err, and the err of an import whose
+// snapshot is not recorded that way, is returned unchanged.
 func (h *Host) markRecordedImport(err error, shardID, replicaID, index, term, onDiskIndex uint64,
 	membership proto.Membership) error {
 	if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, ErrClosed) {
@@ -11508,7 +11535,10 @@ func (h *Host) markRecordedImport(err error, shardID, replicaID, index, term, on
 	}
 	_, pending, readErr := h.importAwaitsLogFloor(shardID, replicaID, index, term, onDiskIndex,
 		protoMembershipToLogDB(membership))
-	if readErr != nil || pending == nil {
+	if readErr != nil {
+		return &importRecordUnknownError{Err: err, ReadErr: readErr}
+	}
+	if pending == nil {
 		return err
 	}
 	return &importRecordedError{Err: err}

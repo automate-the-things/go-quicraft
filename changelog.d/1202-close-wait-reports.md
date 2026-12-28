@@ -14,6 +14,8 @@
   own error.
 - host: an `ImportSnapshot` that ends while it waits for another import of its
   shard now says that it must be repeated when its snapshot is already recorded.
+  When the host cannot read whether it is, the error says that this is not
+  known and that the import must be repeated, and it matches the read error too.
 - host: a membership change bound to the index `ShardMembership` just returned
   is no longer refused with `StaleConfigChangeError` when the host's own copy of
   the index is not raised yet. An index that is older or too high is still
