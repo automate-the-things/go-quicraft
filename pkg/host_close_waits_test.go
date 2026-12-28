@@ -23,8 +23,11 @@ import (
 	"io/fs"
 	"log/slog"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -88,6 +91,31 @@ func awaitLogged(t *testing.T, logs *lockedLogBuffer, want string) {
 			t.Fatalf("no WARN %q within %v; logs:\n%s", want, closeWaitsDeadline, logs.String())
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// importCloseWatcherFrame is the frame of the goroutine of ImportSnapshot that
+// cancels the import once Close begins.
+const importCloseWatcherFrame = ".(*Host).ImportSnapshot.func1("
+
+// awaitImportsCancelledByClose waits until Close waits for the running imports
+// and its cancel has reached each of them. Close begins before that cancel
+// does, so an import released in between can still run to its end.
+func awaitImportsCancelledByClose(t *testing.T) {
+	t.Helper()
+	if err := waitForGoroutineIn(closeWaitsDeadline, "(*Host).awaitCloseWaiters"); err != nil {
+		t.Fatalf("Close did not wait for the running import: %v", err)
+	}
+	buf := make([]byte, 1<<20)
+	if !waitUntil(closeWaitsDeadline, func() bool {
+		n := runtime.Stack(buf, true)
+		if n == len(buf) {
+			buf = make([]byte, 2*len(buf)) // truncated: look again
+			return false
+		}
+		return !strings.Contains(string(buf[:n]), importCloseWatcherFrame)
+	}) {
+		t.Fatalf("the cancel of Close did not reach the running import within %v", closeWaitsDeadline)
 	}
 }
 
@@ -255,9 +283,7 @@ func TestHostClose_CloseWaitsForRunningImport(t *testing.T) {
 
 	closeErr := make(chan error, 1)
 	go func() { closeErr <- f.host.Close() }()
-	if err := waitForGoroutineIn(closeWaitsDeadline, "(*Host).awaitCloseWaiters"); err != nil {
-		t.Fatalf("Close did not wait for the running import: %v", err)
-	}
+	awaitImportsCancelledByClose(t)
 	releaseOnce.Do(func() { close(release) })
 	if err := awaitCloseResult(t, closeErr, "Close"); err != nil {
 		t.Fatalf("Close = %v", err)
@@ -373,6 +399,15 @@ type closeGatedFloorDB struct {
 	logdb.LogDB
 	entered chan struct{}
 	begun   <-chan struct{}
+	// failSnapshotReads makes GetSnapshot return errImportTransient.
+	failSnapshotReads atomic.Bool
+}
+
+func (d *closeGatedFloorDB) GetSnapshot(shardID, replicaID uint64) (logdb.Snapshot, error) {
+	if d.failSnapshotReads.Load() {
+		return logdb.Snapshot{}, errImportTransient
+	}
+	return d.LogDB.GetSnapshot(shardID, replicaID)
 }
 
 func (d *closeGatedFloorDB) RemoveEntriesTo(uint64, uint64, uint64) error {
@@ -428,6 +463,7 @@ func TestHostClose_ImportErrorAfterCloseBeganIsKept(t *testing.T) {
 // floor advance, so a complete import records its snapshot and then fails.
 type closeImportHost struct {
 	host    *Host
+	db      *closeGatedFloorDB
 	shardID uint64
 	logs    *lockedLogBuffer
 }
@@ -451,7 +487,7 @@ func newCloseImportHost(t *testing.T) *closeImportHost {
 	}); err != nil {
 		t.Fatalf("SaveBootstrap: %v", err)
 	}
-	return &closeImportHost{host: h, shardID: shardID, logs: logs}
+	return &closeImportHost{host: h, db: db, shardID: shardID, logs: logs}
 }
 
 // record imports artifact, which is recorded and fails at the log floor.
@@ -467,6 +503,13 @@ func (c *closeImportHost) record(t *testing.T, artifact []byte) {
 // returns once it does: the import's result and the reader's release.
 func (c *closeImportHost) startHeld(ctx context.Context, t *testing.T, artifact []byte) (<-chan error, func()) {
 	t.Helper()
+	return c.startHeldReader(ctx, t, artifact, func(r io.Reader) io.Reader { return r })
+}
+
+// startHeldReader is startHeld with the blocking reader passed through wrap.
+func (c *closeImportHost) startHeldReader(ctx context.Context, t *testing.T, artifact []byte,
+	wrap func(io.Reader) io.Reader) (<-chan error, func()) {
+	t.Helper()
 	releaseC := make(chan struct{})
 	release := sync.OnceFunc(func() { close(releaseC) })
 	t.Cleanup(release)
@@ -477,8 +520,11 @@ func (c *closeImportHost) startHeld(ctx context.Context, t *testing.T, artifact 
 		release: releaseC,
 	}
 	result := make(chan error, 1)
-	go func() { result <- c.host.ImportSnapshot(ctx, c.shardID, r) }()
+	go func() { result <- c.host.ImportSnapshot(ctx, c.shardID, wrap(r)) }()
 	awaitSignal(t, r.reached, "the import did not read half its artifact")
+	if err := waitForGoroutineIn(closeWaitsDeadline, importCloseWatcherFrame); err != nil {
+		t.Fatalf("the held import does not watch for Close: %v", err)
+	}
 	return result, release
 }
 
@@ -613,9 +659,7 @@ func TestHostClose_InterruptedImportSaysWhoEndedIt(t *testing.T) {
 
 				closeErr := make(chan error, 1)
 				go func() { closeErr <- c.host.Close() }()
-				if err := waitForGoroutineIn(closeWaitsDeadline, "(*Host).awaitCloseWaiters"); err != nil {
-					t.Fatalf("Close did not wait for the running import: %v", err)
-				}
+				awaitImportsCancelledByClose(t)
 				endCaller()
 				release()
 
@@ -659,5 +703,157 @@ func TestImportSnapshot_CancelledRetrySaysRepeat(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "repeat the import with the same artifact") {
 		t.Fatalf("ImportSnapshot = %q, want it to say the import must be repeated", err)
+	}
+}
+
+// contextErrReader returns ctx.Err() itself from a Read that ends after ctx
+// has, as a reader over a request body does.
+type contextErrReader struct {
+	io.Reader
+	ctx context.Context
+}
+
+func (r *contextErrReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	if ctxErr := r.ctx.Err(); ctxErr != nil {
+		return 0, ctxErr
+	}
+	return n, err
+}
+
+// TestImportSnapshot_ReaderReturnsCallerContextError: when the reader returns
+// the raw error of the caller's ended context, the import's error matches the
+// quicraft sentinel too, with and without a Close running, and the retry of a
+// recorded import still says that it must be repeated.
+func TestImportSnapshot_ReaderReturnsCallerContextError(t *testing.T) {
+	const repeat = "repeat the import with the same artifact"
+	for _, end := range []struct {
+		name                  string
+		cause, want, unwanted error
+	}{
+		{"cancel", context.Canceled, ErrCanceled, ErrTimeout},
+		{"deadline", context.DeadlineExceeded, ErrTimeout, ErrCanceled},
+	} {
+		for _, closing := range []bool{false, true} {
+			for _, recorded := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/closing=%v/recorded=%v", end.name, closing, recorded), func(t *testing.T) {
+					c := newCloseImportHost(t)
+					artifact := closeWaitsArtifact(t)
+					if recorded {
+						c.record(t, artifact)
+					}
+					ctx, endCaller := context.WithCancel(context.Background())
+					if errors.Is(end.cause, context.DeadlineExceeded) {
+						e := &expiringContext{Context: context.Background(), expired: make(chan struct{})}
+						ctx, endCaller = e, sync.OnceFunc(func() { close(e.expired) })
+					}
+					t.Cleanup(endCaller)
+					importErr, release := c.startHeldReader(ctx, t, artifact, func(r io.Reader) io.Reader {
+						return &contextErrReader{Reader: r, ctx: ctx}
+					})
+					closeErr := make(chan error, 1)
+					if closing {
+						go func() { closeErr <- c.host.Close() }()
+						awaitImportsCancelledByClose(t)
+					}
+					endCaller()
+					release()
+
+					err := awaitCloseResult(t, importErr, "ImportSnapshot")
+					if !errors.Is(err, end.want) || !errors.Is(err, end.cause) || errors.Is(err, end.unwanted) {
+						t.Errorf("ImportSnapshot = %v, want it to match %v and %v and not %v",
+							err, end.want, end.cause, end.unwanted)
+					}
+					if got := errors.Is(err, ErrClosed); got != closing {
+						t.Errorf("ImportSnapshot = %v: matches ErrClosed = %v, want %v", err, got, closing)
+					}
+					if got := err != nil && strings.Contains(err.Error(), repeat); got != recorded {
+						t.Errorf("ImportSnapshot = %v: says %q = %v, want %v", err, repeat, got, recorded)
+					}
+					if closing {
+						if err := awaitCloseResult(t, closeErr, "Close"); err != nil {
+							t.Fatalf("Close = %v", err)
+						}
+					}
+				})
+			}
+		}
+	}
+}
+
+// TestHostClose_ImportWaitingForLockSaysRepeat: an import that ends while it
+// waits for the shard's import lock says that it must be repeated when its
+// snapshot is already recorded. When the record cannot be read, it says that
+// this is not known and that the import must be repeated, and its error matches
+// the read error too. One that is not recorded returns the plain error.
+func TestHostClose_ImportWaitingForLockSaysRepeat(t *testing.T) {
+	const (
+		repeat   = "repeat the import with the same artifact"
+		recorded = "the imported snapshot is already recorded but"
+		unknown  = "it is not known whether the imported snapshot is already recorded"
+	)
+	for _, tc := range []struct {
+		name                          string
+		recorded, unreadable, closing bool
+		// says lists which of the texts above the error must contain; it must
+		// contain none of the others.
+		says []string
+	}{
+		{name: "recorded, close", recorded: true, closing: true, says: []string{repeat, recorded}},
+		{name: "recorded, caller cancels", recorded: true, says: []string{repeat, recorded}},
+		{name: "not recorded, close", closing: true},
+		{name: "not recorded, caller cancels"},
+		{name: "record unreadable, close", recorded: true, unreadable: true, closing: true, says: []string{repeat, unknown}},
+		{name: "record unreadable, caller cancels", recorded: true, unreadable: true, says: []string{repeat, unknown}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newCloseImportHost(t)
+			artifact := closeWaitsArtifact(t)
+			if tc.recorded {
+				c.record(t, artifact)
+			}
+			heldErr, release := c.startHeld(context.Background(), t, artifact)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			waitingErr := make(chan error, 1)
+			go func() { waitingErr <- c.host.ImportSnapshot(ctx, c.shardID, bytes.NewReader(artifact)) }()
+			waitForShardLockRefs(t, &c.host.importLocks, c.shardID, 2)
+			c.db.failSnapshotReads.Store(tc.unreadable)
+
+			want := ErrCanceled
+			closeErr := make(chan error, 1)
+			if tc.closing {
+				want = ErrClosed
+				go func() { closeErr <- c.host.Close() }()
+			} else {
+				cancel()
+			}
+			err := awaitCloseResult(t, waitingErr, "the waiting ImportSnapshot")
+			if !errors.Is(err, want) || errors.Is(err, ErrCanceled) == tc.closing || errors.Is(err, ErrTimeout) {
+				t.Errorf("the waiting ImportSnapshot = %v, want only %v", err, want)
+			}
+			if got := errors.Is(err, errImportTransient); got != tc.unreadable {
+				t.Errorf("the waiting ImportSnapshot = %v: matches the read error = %v, want %v", err, got, tc.unreadable)
+			}
+			for _, text := range []string{repeat, recorded, unknown} {
+				wantText := slices.Contains(tc.says, text)
+				if got := err != nil && strings.Contains(err.Error(), text); got != wantText {
+					t.Errorf("the waiting ImportSnapshot = %v: says %q = %v, want %v", err, text, got, wantText)
+				}
+			}
+
+			if !tc.closing {
+				go func() { closeErr <- c.host.Close() }()
+			}
+			awaitImportsCancelledByClose(t)
+			release()
+			if err := awaitCloseResult(t, heldErr, "the ImportSnapshot that holds the lock"); !errors.Is(err, ErrClosed) {
+				t.Errorf("the ImportSnapshot that holds the lock = %v, want ErrClosed", err)
+			}
+			if err := awaitCloseResult(t, closeErr, "Close"); err != nil {
+				t.Fatalf("Close = %v", err)
+			}
+		})
 	}
 }

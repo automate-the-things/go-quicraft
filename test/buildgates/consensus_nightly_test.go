@@ -1143,6 +1143,14 @@ func TestConsensusNightly_Lengths_FailOnChangedCopies(t *testing.T) {
 			replaceInRuns(wf, `FUZZ_TIME="$FUZZ_TIME"`, `FUZZ_TIME=328s`)
 			setJob(wf, "fuzz", func(j *nightlyJob) { j.Env["FUZZ_TIME"] = "327.5s" })
 		}},
+		// The environment is good here: only the check of the value the
+		// command passes to make reports these two.
+		{`job fuzz: FUZZ_TIME "327.5s" is not whole seconds or minutes`, func(wf *nightlyWorkflow) {
+			replaceInRuns(wf, `FUZZ_TIME="$FUZZ_TIME"`, `FUZZ_TIME=327.5s`)
+		}},
+		{`job fuzz: FUZZ_TIME "5m28s" is not whole seconds or minutes`, func(wf *nightlyWorkflow) {
+			replaceInRuns(wf, `FUZZ_TIME="$FUZZ_TIME"`, `FUZZ_TIME=5m28s`)
+		}},
 		// The command's own FUZZ_TIME= is what make uses, whatever the
 		// environment says.
 		{"FUZZ_TIME 3m0s x", func(wf *nightlyWorkflow) {

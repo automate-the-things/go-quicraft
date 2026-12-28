@@ -448,10 +448,14 @@ type Config struct {
 	// a tighter user-facing limit while keeping MaxEntrySize at the
 	// transport default.
 	//
-	// MaxEntrySize is a propose-time limit only: the apply path bounds
-	// decompression by proto.MaxEntrySize, the same on every replica, so a
-	// replica configured smaller than the leader still applies every
-	// committed entry. It may not exceed proto.MaxEntrySize (8 MB); Validate
+	// The same effective limit bounds the requests and the replies of
+	// ExecuteOnLeader, and the leader applies its own to a proposal or a
+	// request that another replica sends it.
+	//
+	// The apply path does not use MaxEntrySize: it bounds decompression by
+	// proto.MaxEntrySize, the same on every replica, so a replica
+	// configured smaller than the leader still applies every committed
+	// entry. It may not exceed proto.MaxEntrySize (8 MB); Validate
 	// rejects larger values with *MaxEntrySizeExceededError.
 	//
 	// Default: 8 MB.
@@ -941,8 +945,9 @@ func (c *Config) validateSizeLimits() error {
 	if c.MaxEntrySize == 0 {
 		return newValidationError("MaxEntrySize", "must be > 0")
 	}
-	// MaxEntrySize bounds proposals only; proto.MaxEntrySize bounds
-	// apply-path decompression, the same on every replica. A value above
+	// MaxEntrySize bounds proposals and the requests and replies of
+	// ExecuteOnLeader, not the apply path: proto.MaxEntrySize bounds
+	// decompression there, the same on every replica. A value above
 	// the protocol maximum would admit proposals no replica can carry.
 	if c.MaxEntrySize > uint64(proto.MaxEntrySize) {
 		return &MaxEntrySizeExceededError{

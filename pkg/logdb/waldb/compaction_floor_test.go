@@ -156,7 +156,6 @@ func tearBlockFrom(t *testing.T, path string, off int64, blockSize int64) {
 	}
 }
 
-// BenchmarkDBAppendEntries measures the single-entry append path.
 // renameFailFS fails every Rename onto the COMPACTED file: a crash at the
 // floor publication, before its rename lands.
 type renameFailFS struct {
@@ -400,8 +399,8 @@ func TestCompactionFloors_MalformedFileRefusesOpen(t *testing.T) {
 	}
 }
 
-// TestCompactionFloors_Codec round-trips the file image and rejects every
-// malformed shape.
+// TestCompactionFloors_Codec round-trips the file image and rejects a
+// short image, a wrong magic, a truncated entry and a wrong count.
 func TestCompactionFloors_Codec(t *testing.T) {
 	floors := map[nodeKey]uint64{{2, 1}: 7, {1, 3}: 1 << 40, {1, 1}: 0}
 	buf := marshalCompactionFloors(floors)
