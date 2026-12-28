@@ -178,13 +178,14 @@ func (d *heartbeatTap) DeliverMessage(shardID uint64, msg proto.Message) bool {
 // A paused leader with no reachable voter to hand to keeps the leadership and
 // stops heartbeating.
 func TestPauseShard_LeaderWithNoVoterSendsNoHeartbeat(t *testing.T) {
+	// A leader no voter answers steps down after one election timeout:
+	// 300 ticks (3 s) leave time to pause it before that.
+	const electionRTT = 300
 	var beats [4]atomic.Uint64
 	c := newFilteredCluster(t, func(_ int, eng engineDeliverer) engineDeliverer {
 		return &heartbeatTap{engineDeliverer: eng, beats: &beats}
 	}, func(cfg *config.Config) {
-		// A leader no voter answers steps down after one election timeout:
-		// 300 ticks (3 s) leave time to pause it before that.
-		cfg.ElectionRTT = 300
+		cfg.ElectionRTT = electionRTT
 	})
 	leaderID, term := c.agreedLeader(transferWait)
 	h := c.hosts[leaderID-1]
@@ -220,9 +221,10 @@ func TestPauseShard_LeaderWithNoVoterSendsNoHeartbeat(t *testing.T) {
 	}
 
 	// Heartbeats already on the wire may still arrive, so the silence is
-	// measured from the last one received.
+	// measured from the last one received. It lasts two election timeouts of
+	// this cluster; c.electionTimeout() is that of the default configuration.
 	last, since := beats[leaderID].Load(), time.Now()
-	quiet := 2 * c.electionTimeout()
+	const quiet = 2 * electionRTT * transferRTTMillis * time.Millisecond
 	if !waitUntil(transferWait, func() bool {
 		if n := beats[leaderID].Load(); n != last {
 			last, since = n, time.Now()
