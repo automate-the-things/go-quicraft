@@ -686,6 +686,19 @@ func TestUnsealedBarrierBindsRecordsPositionally(t *testing.T) {
 			t.Fatalf("record %d opens with NO context: it was written unbound, so an "+
 				"at-rest attacker can reorder or splice it undetected", i)
 		}
+		for _, other := range []struct {
+			name                 string
+			shardIdx, segID, seq uint64
+		}{
+			{"ordinal", shardIdx, 0, uint64(i) + 1},
+			{"segment", shardIdx, 1, uint64(i)},
+			{"shard", shardIdx + 1, 0, uint64(i)},
+		} {
+			wrong := walRecordContext(ctxBuf[:], other.shardIdx, other.segID, other.seq)
+			if _, err := barrier.DecryptWithContext(nil, rec, wrong); err == nil {
+				t.Errorf("record %d opens under another %s", i, other.name)
+			}
+		}
 	}
 }
 

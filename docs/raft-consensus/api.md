@@ -267,7 +267,7 @@ four that change behavior rather than performance:
 
 | Field | Default | Note |
 |---|---|---|
-| `CheckQuorum` | `*bool`, nil = enabled | the leader steps down without quorum |
+| `CheckQuorum` | `*bool`, nil = on | the leader steps down without quorum. Always on: `false` is refused with `*config.ValidationError` |
 | `PreVote` | `*bool`, nil = enabled | stops a partitioned node disrupting a healthy term |
 | `LeaseRead` | `false` | requires `CheckQuorum` (`config.ErrLeaseReadRequiresCheckQuorum`) |
 | `MaxClockDrift` | `0` = 1% | the clock-RATE difference between replicas the lease tolerates, as a fraction; the leader shortens its lease by it. Non-zero must be in `[config.MaxClockDriftMin, config.MaxClockDriftMax]` = `[1e-6, 0.5]`, else `*config.ValidationError` |

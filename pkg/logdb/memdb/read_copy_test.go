@@ -23,7 +23,7 @@ import (
 )
 
 // readCopyFullMembership returns a membership with every one of the six maps
-// filled, so a reader that hands back any one of them aliased is caught.
+// filled, so a test can write into any one of them.
 func readCopyFullMembership() logdb.Membership {
 	return logdb.Membership{
 		Addresses:         map[uint64]string{1: "a1"},

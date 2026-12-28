@@ -89,8 +89,8 @@ func countRequests(h *testHandler) int {
 }
 
 // waitConnDown blocks until tr's cached connection to target reports itself
-// torn down. The signal is the connection's own context, not the size of
-// tr.conns: quic-go cancels the context on close, but the map entry survives
+// torn down, or tr caches none. The signal is the connection's own context,
+// not the size of tr.conns: quic-go cancels the context on close, but the map entry survives
 // until a later send or the cleanup sweep evicts it, so polling for an empty
 // pool waits for a different event that may never happen within the test.
 //
@@ -132,8 +132,8 @@ func waitForChan(t *testing.T, ch <-chan struct{}, timeout time.Duration, msg st
 // A cold Send passes through three bounds the transport applies to ITSELF:
 // the dial (dialTimeout, covering the QUIC handshake), the stream open
 // (streamOpenTimeout) and the frame write (sendWriteDeadline). The moment any
-// of them expires the batch is DROPPED, by contract — "Raft retransmission
-// will resend it" — so no wait, however long, delivers that particular Send.
+// of them expires the batch is DROPPED, by contract — Raft retransmits it —
+// so no wait, however long, delivers that particular Send.
 // The bound is their sum, read from the transport's own constants rather than
 // restated, so it follows a change to any of them.
 //

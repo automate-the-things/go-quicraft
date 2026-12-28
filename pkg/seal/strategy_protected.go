@@ -56,7 +56,8 @@ import (
 //
 // The Barrier still calls SealingStrategy.SealRootKey and UnsealRootKey. It
 // needs the raw key bytes for HKDF epoch-DEK derivation and for the sealed-state
-// HMAC, holds them in a locked enclave for the whole of Initialize and Unseal,
+// HMAC, holds them in a locked enclave for the whole of Initialize and, once
+// the slice UnsealRootKey returned is copied there and wiped, the rest of Unseal,
 // and then seals them into an enclave.Sealed for the barrier's
 // lifetime. Switching the barrier itself onto the protected PAIR is a further
 // change and is deliberately not made here: the enclave it holds is filled in

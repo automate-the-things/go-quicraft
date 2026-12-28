@@ -225,8 +225,8 @@ func TestCRLReload(t *testing.T) {
 	}
 }
 
-// TestCRLReloadMissingFile verifies that a missing CRL file is logged
-// but does not return an error (allows partial loads).
+// TestCRLReloadMissingFile verifies that a missing CRL file fails the
+// reload with a *CRLReadError naming its path.
 func TestCRLReloadMissingFile(t *testing.T) {
 	checker := NewChecker(Config{
 		CRLPaths: []string{"/nonexistent/crl.pem"},
@@ -515,7 +515,7 @@ func TestAddRevokedSerial_SurvivesCRLReload(t *testing.T) {
 	leaf := ca.issueLeaf(t, 4242)
 	checker.AddRevokedSerial(leaf.SerialNumber.Text(16))
 
-	// A changed CRL file forces a real reload, not a hash-skip.
+	// The changed CRL file replaces the CRL-derived set on reload.
 	if err := os.WriteFile(crlPath, ca.createCRL(t, 7), 0o600); err != nil {
 		t.Fatalf("rewrite CRL: %v", err)
 	}
@@ -592,8 +592,8 @@ func TestIsRevokedCRLMode(t *testing.T) {
 	}
 }
 
-// TestIsRevokedModeAnyFallback verifies that ModeAny checks CRL first,
-// then falls back to OCSP when configured.
+// TestIsRevokedModeAnyFallback verifies that ModeAny without an OCSP
+// responder reports a serial the CRL lists as revoked.
 func TestIsRevokedModeAnyFallback(t *testing.T) {
 	ca := newTestCA(t)
 	dir := t.TempDir()
@@ -645,7 +645,7 @@ func TestEnforcedRevocationStrictMode(t *testing.T) {
 	}
 }
 
-// TestSoftFailAllowsUnknown verifies that soft-fail mode (default)
+// TestSoftFailAllowsUnknown verifies that soft-fail mode (opt-in)
 // allows connections when OCSP is unreachable.
 func TestSoftFailAllowsUnknown(t *testing.T) {
 	ca := newTestCA(t)
@@ -903,14 +903,14 @@ func TestOCSPNegativeCacheStillFailsClosedUnderEnforcement(t *testing.T) {
 // The cache-hit fast path in checkOCSPRaw normally returns the definitive entry
 // before any query, so the dangerous overwrite can only occur under a race
 // where the query was already in flight when a definitive verdict was cached.
-// We exercise the write guard deterministically by invoking the failing query
-// path while a definitive entry is present, asserting the guard preserves it.
+// The test fails a query while a definitive entry is present, then applies its
+// own copy of checkOCSPRaw's write guard and asserts the entry is preserved.
 func TestOCSPDefinitiveRevokedNotMaskedByLaterUnavailable(t *testing.T) {
 	ca := newTestCA(t)
 	leaf := ca.issueLeaf(t, 5151)
 
 	// A responder that always fails, so any actual query is treated as
-	// "unavailable" and drives the negative-cache write path.
+	// "unavailable".
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		http.Error(w, "responder down", http.StatusInternalServerError)
 	}))
@@ -934,9 +934,8 @@ func TestOCSPDefinitiveRevokedNotMaskedByLaterUnavailable(t *testing.T) {
 	}
 	checker.ocspMu.Unlock()
 
-	// Drive the failing query path directly. queryOCSP fails (responder down),
-	// so checkOCSPRaw reaches the negative-cache write. The guard must refuse
-	// to overwrite the unexpired definitive entry.
+	// Drive the failing query directly. queryOCSP fails (responder down) and
+	// does not write the cache itself.
 	if _, _, err := checker.queryOCSP(leaf, ca.cert); err == nil {
 		t.Fatal("responder is down; queryOCSP should fail")
 	}
@@ -1181,8 +1180,8 @@ func TestConcurrentIsRevoked(t *testing.T) {
 // Callback tests
 // ---------------------------------------------------------------------------
 
-// TestOnCertRevokedCallback verifies that the OnCertRevoked callback
-// is invoked when accessed via OnCertRevoked.
+// TestOnCertRevokedCallback verifies that OnCertRevoked returns the
+// configured callback.
 func TestOnCertRevokedCallback(t *testing.T) {
 	var called atomic.Bool
 	var gotSerial atomic.Value
@@ -1397,8 +1396,7 @@ func TestCRLExpiredNextUpdateFailsClosed(t *testing.T) {
 		t.Fatalf("enforcement must fail closed on expired CRL, got %v", err)
 	}
 
-	// A fresh CRL within its window loads fine (skew allowance covers a
-	// just-issued CRL).
+	// A fresh CRL within its window loads fine.
 	fresh := ca.createCRLWithWindow(t, time.Now().Add(-time.Minute), time.Now().Add(time.Hour), 77)
 	if err := os.WriteFile(path, fresh, 0o600); err != nil {
 		t.Fatalf("WriteFile: %v", err)
