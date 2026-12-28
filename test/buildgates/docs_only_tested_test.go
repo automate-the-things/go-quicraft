@@ -119,6 +119,7 @@ func TestDocsOnlyExcludesMarkdownTestsRead(t *testing.T) {
 		{[]string{"docs/observability/metrics.md"}, "false"},
 		{[]string{"docs/observability/engineering.md"}, "false"},
 		{[]string{"docs/multi-group-host/api.md"}, "false"},
+		{[]string{"docs/quic-transport/engineering.md"}, "false"},
 		{[]string{"contrib/dragonboat/README.md"}, "false"},
 		{[]string{"docs/guide.md", "contrib/dragonboat/README.md"}, "false"},
 		{[]string{"pkg/host.go"}, "false"},

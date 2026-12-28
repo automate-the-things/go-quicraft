@@ -1217,7 +1217,7 @@ env:
   # in a repo that embeds or generates from docs/ (go:embed, OpenAPI, protos).
   DOCS_ONLY_PATTERN: '(\.md$|^docs/)'
   # LOCAL (#1250): markdown a _test.go reads is not docs-only (pkg/metrics_documented_test.go, contrib/dragonboat/readme_table_test.go).
-  DOCS_TESTED_PATTERN: '(^docs/observability/|^docs/multi-group-host/api\.md$|^docs/threat-model\.md$|^contrib/dragonboat/README\.md$)'
+  DOCS_TESTED_PATTERN: '(^docs/observability/|^docs/multi-group-host/api\.md$|^docs/quic-transport/engineering\.md$|^docs/threat-model\.md$|^contrib/dragonboat/README\.md$)'
   # v1.86.0 (ruling 1926: ONE template update with every optimisation):
   # scoped pull-request CI. Everything below acts on a pull_request run under
   # the merge queue (CI_MERGE_QUEUE `true`) only; the merge_group run, a push
@@ -1256,7 +1256,7 @@ env:
   # change selects every package, beyond the always-all set: files a test
   # reads at run time outside its own package (fixtures, schema, config).
   # LOCAL (go-quicraft): DOCS_TESTED_PATTERN's markdown, which tests read.
-  CI_AFFECTED_ALL_PATTERN: '(^docs/observability/|^docs/multi-group-host/api\.md$|^docs/threat-model\.md$|^contrib/dragonboat/README\.md$)'
+  CI_AFFECTED_ALL_PATTERN: '(^docs/observability/|^docs/multi-group-host/api\.md$|^docs/quic-transport/engineering\.md$|^docs/threat-model\.md$|^contrib/dragonboat/README\.md$)'
   # CI_IT_SHARDS: `shard=regex` lines; a shard runs on a scoped PR when a
   # selected package's directory matches its regex (list the service's
   # packages AND the shard's own test package directories; a test package
@@ -1288,7 +1288,7 @@ env:
   # rest of docs/, changelog.d/, assets/ and the root *.md files, which no
   # code job reads (the releasability test, which reads every tracked file,
   # runs in the lint job on such a PR). A new top-level code path is added here.
-  CODE_PATTERN: '^(\.|LICENSE$|Makefile$|VERSION$|build/|contrib/|go\.(mod|sum)$|pkg/|scripts/|test/|tools/|docs/observability/|docs/multi-group-host/api\.md$|docs/threat-model\.md$)|\.(go|mod|sum|c|h|s|proto|sh|mk)$|(^|/)(Makefile|Dockerfile[^/]*)$'
+  CODE_PATTERN: '^(\.|LICENSE$|Makefile$|VERSION$|build/|contrib/|go\.(mod|sum)$|pkg/|scripts/|test/|tools/|docs/observability/|docs/multi-group-host/api\.md$|docs/quic-transport/engineering\.md$|docs/threat-model\.md$)|\.(go|mod|sum|c|h|s|proto|sh|mk)$|(^|/)(Makefile|Dockerfile[^/]*)$'
   CLUSTERPROOF_PATTERN: '^(pkg/internal/raft/|pkg/logdb/|pkg/internal/transport/|pkg/proto/|pkg/wireswitch|test/clusterproof/|test/upgrade/)'
   # LOCAL (#1465): a PR runs the mixed-version test (make ci-nextwire) only
   # when a changed file matches: the transport, the wire protocol, the wire
