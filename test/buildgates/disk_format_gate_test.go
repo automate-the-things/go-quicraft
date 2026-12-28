@@ -1162,6 +1162,7 @@ func (r *diskGateRepo) change(keep bool, test string) {
 }
 
 func TestDiskFormatGate_FailsOnUnreadableChange(t *testing.T) {
+	t.Parallel()
 	const version = "1.0.0-rc.3"
 	for _, tc := range []struct {
 		name     string
@@ -1187,6 +1188,7 @@ func TestDiskFormatGate_FailsOnUnreadableChange(t *testing.T) {
 		{"reader that rejects the kept copy fails", true, true, readsKept, rejectsOldCodec, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			r := newDiskGateRepo(t)
 			if tc.codec != "" {
 				r.write("pkg/proto/codec.go", tc.codec)
@@ -1210,6 +1212,7 @@ func TestDiskFormatGate_FailsOnUnreadableChange(t *testing.T) {
 	}
 
 	t.Run("kept copy with other bytes fails", func(t *testing.T) {
+		t.Parallel()
 		r := newDiskGateRepo(t)
 		r.bump()
 		r.write(diskGateFixture, "new bytes\x00\x02")
@@ -1222,6 +1225,7 @@ func TestDiskFormatGate_FailsOnUnreadableChange(t *testing.T) {
 	})
 
 	t.Run("removed fixture without a kept copy fails", func(t *testing.T) {
+		t.Parallel()
 		r := newDiskGateRepo(t)
 		r.bump()
 		r.git("rm", "-q", diskGateFixture)
@@ -1232,6 +1236,7 @@ func TestDiskFormatGate_FailsOnUnreadableChange(t *testing.T) {
 	})
 
 	t.Run("changed fixture kept and decoded without a version bump fails", func(t *testing.T) {
+		t.Parallel()
 		r := newDiskGateRepo(t)
 		r.write(diskGateFixture, "new bytes\x00\x02")
 		r.write(diskGateKept, "old bytes\x00\x01")
@@ -1247,6 +1252,7 @@ func TestDiskFormatGate_FailsOnUnreadableChange(t *testing.T) {
 	})
 
 	t.Run("missing tag is refused", func(t *testing.T) {
+		t.Parallel()
 		r := newDiskGateRepo(t)
 		r.git("tag", "-d", diskGateBaseline)
 		if out, err := r.gate(version); err == nil {
@@ -1260,8 +1266,10 @@ func TestDiskFormatGate_FailsOnUnreadableChange(t *testing.T) {
 // with a version bump and its old bytes kept and decoded, and fails without
 // the bump; against an earlier tag a layout changed in place passes.
 func TestDiskFormatGate_VersionedFromRC2(t *testing.T) {
+	t.Parallel()
 	for _, version := range []string{"1.0.0", "v1.0.0", "1.1.0", "1.0.1-rc.1", "2.0.0-rc.1", "1.0.0-rc.3"} {
 		t.Run(version, func(t *testing.T) {
+			t.Parallel()
 			r := newDiskGateRepo(t)
 			r.change(true, readsKept)
 			if out, err := r.gate(version); err != nil {
@@ -1280,6 +1288,7 @@ func TestDiskFormatGate_VersionedFromRC2(t *testing.T) {
 	}
 
 	t.Run("unchanged tree passes", func(t *testing.T) {
+		t.Parallel()
 		r := newDiskGateRepo(t)
 		r.commit("no layout change")
 		if out, err := r.gate("1.0.0"); err != nil {
@@ -1288,6 +1297,7 @@ func TestDiskFormatGate_VersionedFromRC2(t *testing.T) {
 	})
 
 	t.Run("version defaults to VERSION", func(t *testing.T) {
+		t.Parallel()
 		for _, tc := range []struct {
 			name     string
 			bump     bool
@@ -1316,6 +1326,7 @@ func TestDiskFormatGate_VersionedFromRC2(t *testing.T) {
 	})
 
 	t.Run("malformed release version is refused", func(t *testing.T) {
+		t.Parallel()
 		r := newDiskGateRepo(t)
 		r.commit("no layout change")
 		if out, err := r.gate("1.0"); err == nil {
@@ -1327,6 +1338,7 @@ func TestDiskFormatGate_VersionedFromRC2(t *testing.T) {
 	// changed in place against it, with nothing kept, passes.
 	for _, tag := range []string{"v1.0.0-rc.1", "v0.24.0-alpha", "v1.0.0-beta.1"} {
 		t.Run("in place since "+tag, func(t *testing.T) {
+			t.Parallel()
 			r := newDiskGateRepo(t)
 			r.git("-c", "tag.gpgsign=false", "tag", tag, diskGateBaseline)
 			r.write(diskGateFixture, "new bytes\x00\x02")
@@ -1351,12 +1363,14 @@ func TestDiskFormatGate_VersionedFromRC2(t *testing.T) {
 // gate compares the discriminator's value; otherwise it names the layout as
 // new since the tag.
 func TestDiskFormatGate_NamesLayoutsWithoutBaselineFixture(t *testing.T) {
+	t.Parallel()
 	const (
 		recordState = "pkg/logdb/waldb/testdata/golden/record-state.bin"
 		hostID      = "pkg/testdata/golden/host-identity.bin"
 		movedState  = "package waldb\n\nconst (\n\tpayloadTypeState byte = 0x0e\n\tpayloadTypeEntries byte = 0x0b\n)\n"
 	)
 	t.Run("layout the tag wrote is compared by its discriminator", func(t *testing.T) {
+		t.Parallel()
 		r := newDiskGateRepo(t)
 		r.commit("no layout change")
 		out, err := r.gate("1.0.0-rc.3")
@@ -1368,6 +1382,7 @@ func TestDiskFormatGate_NamesLayoutsWithoutBaselineFixture(t *testing.T) {
 		}
 	})
 	t.Run("layout new since the tag is named", func(t *testing.T) {
+		t.Parallel()
 		r := newDiskGateRepo(t)
 		r.commit("no layout change")
 		out, err := r.gate("1.0.0-rc.3")
@@ -1379,6 +1394,7 @@ func TestDiskFormatGate_NamesLayoutsWithoutBaselineFixture(t *testing.T) {
 		}
 	})
 	t.Run("moved discriminator of a layout the tag wrote without a fixture fails", func(t *testing.T) {
+		t.Parallel()
 		r := newDiskGateRepo(t)
 		r.write(diskGateDiscriminator, movedState)
 		r.commit("move the state payload type")
@@ -1391,6 +1407,7 @@ func TestDiskFormatGate_NamesLayoutsWithoutBaselineFixture(t *testing.T) {
 		}
 	})
 	t.Run("moved discriminator since a tag before rc.2 is reported and passes", func(t *testing.T) {
+		t.Parallel()
 		r := newDiskGateRepo(t)
 		r.git("-c", "tag.gpgsign=false", "tag", "v1.0.0-rc.1", diskGateBaseline)
 		r.write(diskGateDiscriminator, movedState)
@@ -1515,6 +1532,7 @@ func TestDecodesPrevious(t *testing.T) {
 // test that reads the kept file and decodes other bytes, or feeds them to
 // another package's function of the reader's name, is refused.
 func TestDiskFormatGate_KeptBytesReachTheReader(t *testing.T) {
+	t.Parallel()
 	const version = "1.0.0-rc.3"
 	for _, tc := range []struct {
 		name     string
@@ -1530,6 +1548,7 @@ func TestDiskFormatGate_KeptBytesReachTheReader(t *testing.T) {
 			map[string]string{"pkg/proto/codec.go": methodCodec}, methodReadsKept, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			r := newDiskGateRepo(t)
 			for rel, content := range tc.files {
 				r.write(rel, content)
@@ -1556,6 +1575,7 @@ func TestDiskFormatGate_KeptBytesReachTheReader(t *testing.T) {
 // and not of its source text: a comment or a change of numeric form is no
 // bump, and a value moved behind an unchanged alias is one.
 func TestDiskFormatGate_ComparesEvaluatedDiscriminators(t *testing.T) {
+	t.Parallel()
 	const version = "1.0.0-rc.3"
 	const head = "package waldb\n\nconst (\n\tpayloadTypeState byte = 0x0d\n"
 	for _, tc := range []struct {
@@ -1576,6 +1596,7 @@ func TestDiskFormatGate_ComparesEvaluatedDiscriminators(t *testing.T) {
 		{"string holding // changed is a bump", "\tpayloadTypeEntries = \"QR//A\"\n", "\tpayloadTypeEntries = \"QR//B\"\n", "s:QR//A", "s:QR//B", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			r := newDiskGateRepo(t)
 			r.write(diskGateDiscriminator, head+tc.tagDecl+")\n")
 			r.commit("declare the discriminator")
@@ -1628,6 +1649,7 @@ func TestDiskFormatGate_ComparesEvaluatedDiscriminators(t *testing.T) {
 		"\tpayloadTypeEntries byte = 0x0b + 1\n",
 	} {
 		t.Run("unevaluable discriminator fails: "+strings.TrimSpace(decl), func(t *testing.T) {
+			t.Parallel()
 			r := newDiskGateRepo(t)
 			r.write(diskGateDiscriminator, head+decl+")\n")
 			r.write(diskGateFixture, "new bytes\x00\x02")
@@ -1651,6 +1673,7 @@ func TestDiskFormatGate_ComparesEvaluatedDiscriminators(t *testing.T) {
 // at the tag stays kept, unchanged, and decoded by a passing test, whether or
 // not the current fixture changed.
 func TestDiskFormatGate_RetainedOlderRecords(t *testing.T) {
+	t.Parallel()
 	const (
 		prev    = "v1.0.0-rc.3"
 		version = "1.0.0-rc.4"
@@ -1665,6 +1688,7 @@ func TestDiskFormatGate_RetainedOlderRecords(t *testing.T) {
 	}
 
 	t.Run("retained record still read passes", func(t *testing.T) {
+		t.Parallel()
 		r := released(t)
 		r.commit("no layout change")
 		if out, err := r.gateAt(prev, version); err != nil {
@@ -1672,6 +1696,7 @@ func TestDiskFormatGate_RetainedOlderRecords(t *testing.T) {
 		}
 	})
 	t.Run("retained record read through the shared fixture loader passes", func(t *testing.T) {
+		t.Parallel()
 		r := released(t)
 		r.write("pkg/internal/golden/golden.go", readFile(t, filepath.Join(repoRoot, "pkg/internal/golden/golden.go")))
 		r.write("pkg/proto/golden_previous_test.go", goldenLoaderReadsKept)
@@ -1681,6 +1706,7 @@ func TestDiskFormatGate_RetainedOlderRecords(t *testing.T) {
 		}
 	})
 	t.Run("retained record read in a subtest of a file importing testing under an alias passes", func(t *testing.T) {
+		t.Parallel()
 		r := released(t)
 		r.write("pkg/proto/golden_previous_test.go", aliasedTestingReadsKept)
 		r.commit("import testing under an alias")
@@ -1689,6 +1715,7 @@ func TestDiskFormatGate_RetainedOlderRecords(t *testing.T) {
 		}
 	})
 	t.Run("retained record read in a test handing t to a resolved local method passes", func(t *testing.T) {
+		t.Parallel()
 		r := released(t)
 		r.write("pkg/proto/golden_previous_test.go", localMethodReadsKept)
 		r.commit("check the decoded bytes through a local method")
@@ -1697,6 +1724,7 @@ func TestDiskFormatGate_RetainedOlderRecords(t *testing.T) {
 		}
 	})
 	t.Run("retained record read in a leaf test with an inline t.Cleanup callback passes", func(t *testing.T) {
+		t.Parallel()
 		r := released(t)
 		r.write("pkg/proto/golden_previous_test.go", cleanupReadsKept)
 		r.commit("report a cleanup error through t")
@@ -1738,6 +1766,7 @@ func TestDiskFormatGate_RetainedOlderRecords(t *testing.T) {
 			map[string]string{"pkg/proto/extharness/extharness.go": extHarness, "pkg/proto/holder_variant_test.go": helperVariant}, buildVariantReadsKept},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			r := released(t)
 			r.write("pkg/internal/golden/golden.go", goldenSrc)
 			for rel, content := range tc.files {
@@ -1810,6 +1839,7 @@ func TestDiskFormatGate_RetainedOlderRecords(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			r := released(t)
 			tc.drop(r)
 			r.commit("drop the older layout")

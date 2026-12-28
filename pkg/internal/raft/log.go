@@ -142,8 +142,9 @@ type raftLog struct {
 	// It is exact, not a bound like confChangeIndex: maintained by
 	// noteConfigChanges as entries enter the log, trimmed by dropPendingAbove
 	// when a conflicting append truncates them, cleared by restore, and seeded
-	// from the recovered UNCOMMITTED tail by newRaftLog. Keyed by index rather
-	// than by replica so that truncating a later entry for a replica leaves an
+	// by seedPendingAdds on the first PublishPendingConfig, from the recovered
+	// committed-but-unfolded stretch (up to pendingSeedBudget) and the
+	// uncommitted tail. Keyed by index rather than by replica so that truncating a later entry for a replica leaves an
 	// earlier surviving entry for the same replica in force; the reader takes
 	// the highest surviving index per replica above the applied configuration.
 	//
@@ -162,6 +163,10 @@ type raftLog struct {
 	// pendingSeeded records that seedPendingAdds has classified the recovered
 	// log once; see PublishPendingConfig.
 	pendingSeeded bool
+
+	// latest is the latest configuration in this log, kept by Peer; nil on a
+	// raft without one. append reports every entry to it.
+	latest *latestConfig
 
 	// recoveryClamp records the clamp newRaftLog applied to a recovered
 	// commit index ahead of the log; zero when none was applied.
@@ -241,11 +246,14 @@ type pendingView struct {
 // A payload that does not decode is skipped here and refused where it matters:
 // the propose-time gate never appends one, and the apply path faults the shard
 // on it. Recording nothing for it is the safe direction.
-func (l *raftLog) noteConfigChanges(entries []proto.Entry) {
+//
+// It reports whether the batch holds a config-carrying entry.
+func (l *raftLog) noteConfigChanges(entries []proto.Entry) (found bool) {
 	for i := range entries {
 		e := &entries[i]
 		switch e.Type & proto.EntryTypeMask {
 		case proto.EntryConfigChange:
+			found = true
 			if e.Index > l.confChangeIndex {
 				l.confChangeIndex = e.Index
 			}
@@ -262,6 +270,7 @@ func (l *raftLog) noteConfigChanges(entries []proto.Entry) {
 				l.recordPendingRemoval(cc.ReplicaID, e.Index)
 			}
 		case proto.EntryInitialMembership:
+			found = true
 			if e.Index > l.confChangeIndex {
 				l.confChangeIndex = e.Index
 			}
@@ -289,6 +298,7 @@ func (l *raftLog) noteConfigChanges(entries []proto.Entry) {
 			}
 		}
 	}
+	return found
 }
 
 // recordPendingAdd records that the entry at index admits replicaID with
@@ -411,8 +421,8 @@ func (l *raftLog) clearPendingAdds() {
 }
 
 // pendingSeedBudget bounds the bytes seedPendingAdds reads from the COMMITTED
-// tail at construction. The read blocks StartShard, and a shard that never
-// snapshots has a committed tail that is its whole log; reading all of it on
+// tail on the first PublishPendingConfig. The read blocks StartShard, and a
+// shard that never snapshots has a committed tail that is its whole log; reading all of it on
 // every restart is the StartShard-latency regression
 // reconstructShardMembership was rewritten to avoid. Within the budget the
 // restart gate is exactly as wide as it was before the restart; past it the
@@ -421,8 +431,8 @@ func (l *raftLog) clearPendingAdds() {
 var pendingSeedBudget uint64 = 64 << 20
 
 // seedPendingAdds classifies the recovered log above the FOLDED configuration
-// once, at construction, so the receive gate admits after the restart what it
-// admitted before it: every config change this replica holds that the
+// once, on the first PublishPendingConfig, so the receive gate admits after
+// the restart what it admitted before it: every config change this replica holds that the
 // configuration it applied does not yet reflect.
 //
 // Two stretches of the log qualify. The uncommitted tail (committed,
@@ -479,9 +489,7 @@ func (l *raftLog) seedPendingAdds(applied uint64, logger *slog.Logger) {
 			break
 		}
 		l.noteConfigChanges(entries)
-		for i := range entries {
-			read += uint64(entries[i].Size())
-		}
+		read += getEntrySliceInMemSize(entries)
 		next = entries[len(entries)-1].Index + 1
 	}
 	// The uncommitted tail, whole.
@@ -695,12 +703,8 @@ func (l *raftLog) lastTerm() (uint64, bool) {
 // term returns the term at the given index. Checks in-memory first,
 // then falls back to LogDB.
 //
-// Errors from the LogDB layer (logdb.ErrCompacted, logdb.ErrUnavailable)
-// are translated to raft-package sentinels so that all callers within the
-// raft package see a single, consistent error type. Without this
-// translation, getConflictIndex and tryCommit fail to recognize compacted
-// entries from the real LogReader and produce false conflicts or missed
-// commits.
+// Errors from the LogDB layer (logdb.ErrCompacted, logdb.ErrUnavailable) are
+// returned unchanged; callers match them with errors.Is.
 //
 // The LogDB fallback is bounded ABOVE by lastIndex(), because the LogReader is
 // not authoritative there and lags in the unsafe direction. A conflicting
@@ -1019,8 +1023,9 @@ func (l *raftLog) append(entries []proto.Entry) uint64 {
 	// Every path that puts an entry into the log runs through here (leader
 	// propose, follower append via tryAppend, the leadership no-op), so this
 	// is the one place that has to notice a config change.
-	l.noteConfigChanges(entries)
+	hasConfig := l.noteConfigChanges(entries)
 	l.inmem.merge(entries)
+	l.latest.appended(entries, hasConfig)
 	return l.lastIndex()
 }
 

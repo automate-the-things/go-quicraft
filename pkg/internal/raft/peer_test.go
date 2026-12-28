@@ -5181,7 +5181,26 @@ func TestPeer_PublishMembership_LatchesRoleFirst(t *testing.T) {
 		Addresses:      map[uint64]string{1: "a1", 2: "a2", 3: "a3"},
 		Witnesses:      map[uint64]string{4: "a4"},
 	})
+	// Between the two stores the latch is already set and the new
+	// membership is not yet readable.
+	var seamCalls int
+	var seamMismatch, seamListed bool
+	p.beforePublish = func() {
+		seamCalls++
+		seamMismatch = p.RoleMismatch()
+		_, seamListed = p.GetMembership().Witnesses[4]
+	}
 	p.publishMembership()
+	p.beforePublish = nil
+	if seamCalls != 1 {
+		t.Fatalf("beforePublish ran %d times, want 1", seamCalls)
+	}
+	if !seamMismatch {
+		t.Fatal("RoleMismatch() = false before the membership listing the replica as a witness is stored")
+	}
+	if seamListed {
+		t.Fatal("the membership listing the replica as a witness is readable before the role latch is set")
+	}
 	if _, ok := p.GetMembership().Witnesses[4]; !ok {
 		t.Fatal("fixture: the published membership does not list replica 4 as a witness")
 	}

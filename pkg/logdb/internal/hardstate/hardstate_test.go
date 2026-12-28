@@ -118,3 +118,20 @@ func TestMerge(t *testing.T) {
 		})
 	}
 }
+
+func TestRefuseShard_NamesShardAndKeepsError(t *testing.T) {
+	cause := &RegressionError{ShardID: 3, ReplicaID: 1}
+	err := RefuseShard(7, cause)
+
+	var refused interface{ RefusedShard() uint64 }
+	if !errors.As(err, &refused) || refused.RefusedShard() != 7 {
+		t.Fatalf("RefuseShard(7) = %v, want an error that names shard 7", err)
+	}
+	var re *RegressionError
+	if !errors.Is(err, ErrHardStateRegression) || !errors.As(err, &re) || re != cause {
+		t.Fatalf("RefuseShard hides the error it was given: %v", err)
+	}
+	if err.Error() != cause.Error() {
+		t.Fatalf("Error() = %q, want the given error's message %q", err.Error(), cause.Error())
+	}
+}

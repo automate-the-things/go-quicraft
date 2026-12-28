@@ -334,17 +334,36 @@ func TestRaftLog_Entries_WithSizeLimit(t *testing.T) {
 		{Index: 2, Term: 1, Cmd: make([]byte, 100)},
 		{Index: 3, Term: 1, Cmd: make([]byte, 100)},
 	}
-	l := newTestRaftLog(entries)
-
-	// Size of one entry: entryHeaderSize + 100 = 168 bytes.
-	// Request maxSize that fits ~2 entries.
-	result, err := l.entries(1, 4, 300)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	// Should return at most 2 entries since third would exceed maxSize.
-	if len(result) > 2 {
-		t.Fatalf("expected at most 2 entries with size limit, got %d", len(result))
+	// One entry is entryHeaderSize + 100 = 168 bytes, so a limit of 300 has
+	// room for entry 1 and not for entry 2, wherever the entries are held.
+	split := newTestRaftLog(entries[2:])
+	split.logdb = newTestLogReader(entries[:2], proto.State{})
+	split.inmem.markerIndex = 3
+	for _, tc := range []struct {
+		name string
+		log  *raftLog
+	}{
+		{"all in memory", newTestRaftLog(entries)},
+		{"1 and 2 in the reader, 3 in memory", split},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Without a limit the range is complete, so it is the limit that
+			// cuts the result below.
+			all, err := tc.log.entries(1, 4, 0)
+			if err != nil {
+				t.Fatalf("entries(1, 4, no limit): %v", err)
+			}
+			if len(all) != 3 {
+				t.Fatalf("entries(1, 4, no limit) returned %d entries, want 3", len(all))
+			}
+			result, err := tc.log.entries(1, 4, 300)
+			if err != nil {
+				t.Fatalf("entries(1, 4, 300): %v", err)
+			}
+			if len(result) != 1 || result[0].Index != 1 {
+				t.Fatalf("entries(1, 4, 300) returned %d entries, want exactly entry 1: %+v", len(result), result)
+			}
+		})
 	}
 }
 

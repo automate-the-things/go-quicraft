@@ -931,3 +931,63 @@ func TestCrashBetweenStateAndSnapshotOfOneUpdate(t *testing.T) {
 		t.Fatalf("EntryRange = (%d, %d, %v), want (1, 3, nil)", first, n, err)
 	}
 }
+
+// TestRemoveEntriesToZeroOnUnknownNodeWritesNothing checks that a floor of 0
+// for a node the store holds nothing for writes no record and creates no
+// node, as in memdb: the log does not grow, the shard records no floor for
+// the node, and ListNodeInfo lists nothing, before and after a restart. A floor above 0 for the same node does write,
+// so the size comparison can see a record.
+func TestRemoveEntriesToZeroOnUnknownNodeWritesNothing(t *testing.T) {
+	dir := t.TempDir()
+	total := func() int64 {
+		var n int64
+		for _, sz := range segmentSizes(t, dir) {
+			n += sz
+		}
+		return n
+	}
+	db, err := Open(dir, WithNoSync(true))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	before := total()
+	if err := db.RemoveEntriesTo(1, 1, 0); err != nil {
+		t.Fatalf("RemoveEntriesTo(0): %v", err)
+	}
+	if after := total(); after != before {
+		t.Fatalf("log size %d after a floor of 0 on an unknown node, want %d", after, before)
+	}
+	shard := db.getShard(1)
+	shard.mu.Lock()
+	_, floored := shard.compactedTo[nodeKey{ShardID: 1, ReplicaID: 1}]
+	shard.mu.Unlock()
+	if floored {
+		t.Fatal("compactedTo has a key for the node after a floor of 0, want none")
+	}
+	nodes, err := db.ListNodeInfo()
+	if err != nil {
+		t.Fatalf("ListNodeInfo: %v", err)
+	}
+	if len(nodes) != 0 {
+		t.Fatalf("ListNodeInfo = %v after a floor of 0, want none", nodes)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	db, err = Open(dir, WithNoSync(true))
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer db.Close()
+	if nodes, err := db.ListNodeInfo(); err != nil || len(nodes) != 0 {
+		t.Fatalf("ListNodeInfo after restart = %v, %v, want none", nodes, err)
+	}
+	before = total()
+	if err := db.RemoveEntriesTo(1, 1, 5); err != nil {
+		t.Fatalf("RemoveEntriesTo(5): %v", err)
+	}
+	if after := total(); after <= before {
+		t.Fatalf("fixture: log size %d after a floor of 5, want above %d", after, before)
+	}
+}

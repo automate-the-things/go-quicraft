@@ -27,9 +27,9 @@ import (
 // hashSnapshotData returns the xxhash64 and byte length of the snapshot data
 // file at path, as written — after compression and after encryption.
 //
-// Hashing the FINAL bytes is what lets one recorded value be verified by all
-// three consumers (recovery, the streamed receive path, ImportSnapshot)
-// without any of them holding a key. It is deliberately NOT a cryptographic
+// Hashing the FINAL bytes is what lets one recorded value be verified by every
+// consumer (recovery, compaction, relocation, and the send, export and
+// re-encrypt paths) without any of them holding a key. It is deliberately NOT a cryptographic
 // hash: the threat it addresses is bit rot, a remapped sector or a truncated
 // restore, not an adversary who can rewrite the artifact — an attacker with
 // write access to the data file can rewrite snapshot.meta beside it. Integrity
@@ -117,10 +117,10 @@ func readSnapshotMetaFile(dir string) (SnapshotMeta, error) {
 // VerifySnapshotArtifact checks the snapshot data file at dataPath against the
 // integrity fields recorded in the snapshot.meta inside dir.
 //
-// Exported because the check has three consumers and only one of them lives in
-// this package: the runtime recovery path (snapshotPool.recoverSnapshot), the
-// startup recovery path (Host.StartShard) and the operator import path
-// (Host.ImportSnapshot). Wiring some and not others reproduces the state the
+// Exported because some of its consumers live outside this package: the startup
+// recovery path (Host.StartShard) and Host.RelocateReplica. Inside it, the
+// runtime recovery path (snapshotPool.recoverSnapshot) and a compaction against
+// a recorded snapshot (snapshotPool.compactAgainstRecorded) use it. Wiring some and not others reproduces the state the
 // removed Checksum field was in — an integrity control that reads as present
 // and verifies nothing.
 //
@@ -270,12 +270,11 @@ func VerifySnapshotFileSize(dataPath string, recorded uint64) error {
 // together. A missing or unusable snapshot.meta fails the recovery (see
 // VerifySnapshotArtifact) rather than skipping the hash.
 //
-// The size is checked only when the record NAMES a directory. The recovery's
-// discovery fallback picks the newest directory on disk, which may be a
-// different index, and rec.FileSize describes the file in the RECORDED
-// directory — not that one. The meta check applies to that fallback all the
-// same: a published "snapshot-<index>" directory is only ever produced by a
-// rename of a stage whose snapshot.meta is already written and fsynced.
+// The size is checked only when the record NAMES a directory. For a record
+// without a path, recovery finds the directory by the recorded index
+// (recordedSnapshotDir) and relies on the meta check alone: a published
+// "snapshot-<index>" directory is only ever produced by a rename of a stage
+// whose snapshot.meta is already written and fsynced.
 func verifyRecoveryArtifact(snapshotDir, dataPath string, rec logdb.Snapshot) error {
 	if err := VerifySnapshotArtifact(snapshotDir, dataPath); err != nil {
 		return err
@@ -286,8 +285,9 @@ func verifyRecoveryArtifact(snapshotDir, dataPath string, rec logdb.Snapshot) er
 	return VerifySnapshotFileSize(dataPath, rec.FileSize)
 }
 
-// stampSnapshotHash is the hash writeSnapshotMetadata and the decrypted
-// export stamp the integrity fields with. The verifiers call hashSnapshotData
+// stampSnapshotHash is the hash writeSnapshotMetadata,
+// writeLeasedSnapshotMetadata and the decrypted export stamp the integrity
+// fields with. The verifiers call hashSnapshotData
 // directly, so a test can fail the stamp without also failing the check that
 // later reads it.
 //

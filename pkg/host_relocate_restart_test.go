@@ -175,11 +175,48 @@ func relocateRestartSnapshot(ctx context.Context, t *testing.T, h *Host, dirB st
 	return want
 }
 
+// relocateRestartReplica is a stopped replica that was relocated from dirA to
+// its copy dirB and has not started since. Its host is closed.
+type relocateRestartReplica struct {
+	dirs       relocateDirs
+	dirA, dirB string
+	want       []string       // every value written
+	before     logdb.Snapshot // the snapshot record before the relocation
+	unseal     func()         // readies the barrier for the next open
+}
+
+// newRelocateRestartReplica seeds a replica on dirA and relocates it. The
+// relocation and the first start are in different opens: a start records its
+// own directory, so only a reopen before it depends on the stored relocation.
+func newRelocateRestartReplica(ctx context.Context, t *testing.T, encrypted bool) relocateRestartReplica {
+	t.Helper()
+	root, d := newRelocateDirs(t)
+	// Closing a host seals its barrier.
+	unseal := func() {}
+	if encrypted {
+		barrier, strategy := newRekeyRunbookBarrier(ctx, t, "relocate-restart")
+		d.barrier = barrier
+		unseal = func() { unsealRekeyRunbookBarrier(ctx, t, barrier, strategy) }
+	}
+	r := relocateRestartReplica{
+		dirs: d, dirA: filepath.Join(root, "a"), dirB: filepath.Join(root, "b"), unseal: unseal,
+	}
+	r.want = seedRelocateReplica(t, d, r.dirA, true)
+	unseal()
+	copyTree(t, r.dirA, r.dirB)
+	h := newRelocateHost(t, d)
+	defer unseal()
+	defer mustCloseHost(t, h)
+	r.before = relocateRestartMove(t, h, r.dirA, r.dirB)
+	return r
+}
+
 // TestRelocateRestart_OldDirectoryUnchanged proves that nothing is written to
 // the old directory: the relocation, the first start and a later snapshot of
 // the relocated replica add, remove or change no file there. It does not show
-// whether the old directory is read; TestRelocateRestart_RunsWithoutOldDirectory
-// does.
+// whether the old directory is read: TestRelocateRestart_OldDirectoryNotOpened
+// proves, on Linux, that the first start opens no file there, and
+// TestRelocateRestart_RunsWithoutOldDirectory that the content is not used.
 func TestRelocateRestart_OldDirectoryUnchanged(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -225,29 +262,8 @@ func TestRelocateRestart_RunsWithoutOldDirectory(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 			defer cancel()
-			root, d := newRelocateDirs(t)
-			// Closing a host seals its barrier.
-			unseal := func() {}
-			if encrypted {
-				barrier, strategy := newRekeyRunbookBarrier(ctx, t, "relocate-restart")
-				d.barrier = barrier
-				unseal = func() { unsealRekeyRunbookBarrier(ctx, t, barrier, strategy) }
-			}
-			dirA, dirB := filepath.Join(root, "a"), filepath.Join(root, "b")
-			want := seedRelocateReplica(t, d, dirA, true)
-			unseal()
-			copyTree(t, dirA, dirB)
-
-			// The relocation and the first start are in different opens: a
-			// start records its own directory, so only a reopen before it
-			// depends on the stored relocation.
-			var before logdb.Snapshot
-			func() {
-				h := newRelocateHost(t, d)
-				defer mustCloseHost(t, h)
-				before = relocateRestartMove(t, h, dirA, dirB)
-			}()
-			unseal()
+			r := newRelocateRestartReplica(ctx, t, encrypted)
+			d, dirA, dirB, want, before, unseal := r.dirs, r.dirA, r.dirB, r.want, r.before, r.unseal
 			// The relocation needs the original snapshot to compare the copy
 			// with; the start after it does not. An intact original would hide
 			// a start that reads it.

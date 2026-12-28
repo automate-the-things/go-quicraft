@@ -353,8 +353,9 @@ const (
 	// soakTakesIntegrationImage is soak's, which follows integration too.
 	soakTakesIntegrationImage = " && !" + cancelFunc + ` && needs.preflight.result == 'success' && needs.integration.result == 'success' && needs.integration-image.result == 'success'`
 	// toolchainIf is the toolchain job's condition (CI Gate reads it `once`):
-	// github.com, the guard's run, a registry miss and hosted image jobs.
-	toolchainIf = `github.server_url == 'https://github.com' && ` + guardRun + ` && needs.preflight.outputs.toolchain_hit == 'false' && !contains(needs.preflight.outputs.runner_docker, 'self-hosted')`
+	// github.com, the guard's run, a registry miss, hosted image jobs and no
+	// docs-only push to main.
+	toolchainIf = `github.server_url == 'https://github.com' && ` + guardRun + ` && needs.preflight.outputs.toolchain_hit == 'false' && needs.preflight.outputs.docs_push != 'true' && !contains(needs.preflight.outputs.runner_docker, 'self-hosted')`
 )
 
 const imageProvenPrefix = `!cancelled() && (needs.image.result == 'success' || (needs.image.result == 'skipped' && contains(needs.preflight.outputs.mq_skip, ',image,'))) && `
@@ -438,7 +439,7 @@ func TestCIGateTiersMatchTheJobs(t *testing.T) {
 	}
 	// LOCAL (#1302): the chaos harness is a required, path-scoped suite.
 	// LOCAL (CI wave 1): it is a step of toolchain-suites, checked as
-	// `suites`, with errfs, zero-rtt and modules; none of the four old jobs
+	// `suites`, with errfs and modules; none of the four old jobs
 	// is left.
 	if tiers["toolchain-suites"] != "suites" {
 		t.Errorf("%s checks toolchain-suites as %q; want suites (CI wave 1)", gateJobName, tiers["toolchain-suites"])
@@ -520,7 +521,7 @@ func TestCIGateTiersMatchTheJobs(t *testing.T) {
 			}
 			cpStep := strings.Replace(cp, pathSuitesSelection, "needs.preflight.outputs.clusterproof == 'true'", 1)
 			nwStep := "(" + full + ") || (" + strings.Replace(cp, pathSuitesSelection, "needs.preflight.outputs.nextwire == 'true'", 1) + ")"
-			for id, half := range map[string]string{"errfs": full, "zero-rtt": full, "modules": full, "clusterproof": cpStep, "nextwire": nwStep} {
+			for id, half := range map[string]string{"errfs": full, "modules": full, "clusterproof": cpStep, "nextwire": nwStep} {
 				want := "        id: " + id + "\n        if: ${{ !cancelled() && env.TOOLCHAIN_IMAGE != '' && " + half + " }}\n"
 				if !strings.Contains(job, want) {
 					t.Errorf("job %q has no %s step under its old job's condition; want:\n%s", j, id, want)

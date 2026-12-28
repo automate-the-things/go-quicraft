@@ -52,15 +52,16 @@ const (
 // for development, testing, and deployments without hardware-backed key
 // protection.
 //
-// The KDF version is auto-selected via DefaultKDFVersion() (which checks
-// GOFIPS140) and stored in SealedRootKey.Metadata[0] so that Unseal can
-// always derive the correct wrapping key regardless of the current FIPS mode.
+// NewSoftwareStrategy and NewDeferredSoftwareStrategy auto-select the KDF
+// version via DefaultKDFVersion() (which checks FIPSEnabled); the other
+// constructors fix it. It is stored in SealedRootKey.Metadata[0] so that Unseal
+// derives with the KDF the key was sealed under. In FIPS mode an Argon2id blob
+// is refused.
 // Sealed data without that metadata, or naming an unknown KDF, is refused.
 //
 // When deferPassphrase is true, the passphrase is not bound at construction
-// time. Instead, SealRootKey and UnsealRootKey extract the passphrase from
-// the Credentials.Secret field at call time, creating a temporary inner
-// strategy for each operation. This mode is useful when the passphrase is
+// time. Instead, every seal and unseal method opens the caller's
+// Credentials.Secret at call time. This mode is useful when the passphrase is
 // not known until seal/unseal time (e.g., derived from user credentials).
 type SoftwareStrategy struct {
 	// passphrase is an atomic.Pointer so that Close (which drops the
@@ -83,7 +84,8 @@ type SoftwareStrategy struct {
 }
 
 // NewSoftwareStrategy creates a SoftwareStrategy that auto-selects the KDF
-// based on FIPS mode: PBKDF2-SHA256 when GOFIPS140 is set, Argon2id otherwise.
+// based on FIPS mode: PBKDF2-SHA256 when FIPSEnabled reports true or the build
+// has the fips tag, Argon2id otherwise.
 // Default parameters are used for the selected algorithm.
 //
 // ctx bounds sealing a copy of the passphrase into protected memory, the one
@@ -244,7 +246,6 @@ func NewDeferredSoftwareStrategyWithParams(version KDFVersion, params KDFParams)
 	}, nil
 }
 
-// newSoftwareStrategy is the shared constructor for all SoftwareStrategy variants.
 // minRecommendedPassphraseLen is the length below which a passphrase is
 // reported as weak. 12 bytes is the NIST SP 800-63B minimum for a memorized
 // secret with no composition rules.
@@ -268,6 +269,8 @@ func warnIfPassphraseWeak(length int) {
 	)
 }
 
+// newSoftwareStrategy is the shared constructor of every strategy that binds its
+// passphrase at construction.
 func newSoftwareStrategy(ctx context.Context, passphrase []byte, version KDFVersion, params KDFParams) (*SoftwareStrategy, error) {
 	if len(passphrase) == 0 {
 		return nil, ErrInvalidPassphrase
@@ -358,8 +361,9 @@ func (s *SoftwareStrategy) KDFVersion() KDFVersion { return s.kdfVersion }
 func (s *SoftwareStrategy) KDFParams() KDFParams { return s.kdfParams }
 
 // DeferredPassphrase reports whether this strategy binds its passphrase at
-// Seal/Unseal time (true, NewDeferredSoftwareStrategy) or at construction
-// (false, every other constructor).
+// Seal/Unseal time (true, NewDeferredSoftwareStrategy and
+// NewDeferredSoftwareStrategyWithParams) or at construction (false, every other
+// constructor).
 //
 // The two modes have OPPOSITE credential semantics, which is why the
 // distinction is exported rather than inferred. A BOUND strategy ignores the
@@ -391,7 +395,8 @@ func (s *SoftwareStrategy) BarrierEncryptor(_ context.Context, _ []byte) (Symmet
 // self-contained unsealing.
 //
 // The KDF version is stored in SealedRootKey.Metadata[0] so that UnsealRootKey
-// can always use the correct algorithm regardless of the current FIPS mode.
+// uses the algorithm the key was sealed under. In FIPS mode UnsealRootKey refuses
+// an Argon2id blob.
 //
 // When deferPassphrase is false (default), creds is unused; the passphrase is
 // the one bound at construction. When deferPassphrase is true, the passphrase is
@@ -435,10 +440,10 @@ func (s *SoftwareStrategy) sealRootKeyWith(ctx context.Context, passphrase encla
 }
 
 // sealedFromCipher wraps rootKey under the prepared AEAD and assembles the
-// persisted blob. It is the half of sealRootKeyBound that touches key material,
+// persisted blob. It is the half of sealRootKeyWith that touches key material,
 // split out so that the protected path can run exactly this and nothing else
-// inside its enclave borrow — the KDF above it opens a second enclave, which a
-// borrow may not do (see wrappingCipher).
+// inside its enclave borrow — the KDF above it runs before the borrow, which
+// keeps the borrow short (see wrappingCipher).
 //
 // Ciphertext layout: [KDFSalt | Nonce | EncryptedRootKey | Tag]. The KDF salt is
 // stored inside the ciphertext so that UnsealRootKey is self-contained and does
@@ -673,9 +678,9 @@ func wrappingCipher(ctx context.Context, passphrase enclave.Sealed, salt []byte,
 //
 // Consequences a consumer can observe, named here so none is a surprise:
 //
-//   - A deferred strategy with a FIPS-unapproved KDF is refused at DeriveKey,
-//     on the seal or unseal call, rather than at construction. All four
-//     root-key methods agree on this.
+//   - NewDeferredSoftwareStrategyWithParams refuses a FIPS-unapproved KDF at
+//     construction. DeriveKey checks again on every seal and unseal call, which
+//     is what refuses an Argon2id blob. All four root-key methods agree on this.
 //   - The deferred path draws its KDF salt from THIS strategy's randReader.
 //     Nothing in production sets randReader; the default is crypto/rand.Reader
 //     on every constructor.
@@ -716,10 +721,10 @@ func (s *SoftwareStrategy) resolvePassphrase(creds Credentials, wrap func(error)
 // byte-compatible with SealRootKey's and opens with either unseal method.
 //
 // The order of operations is the point of this function. The KDF runs FIRST,
-// outside any borrow, because it opens the passphrase enclave; only the AEAD
+// outside the root-key borrow, so the borrow stays short; only the AEAD
 // Seal — which touches no protected memory but the root key itself — runs
-// inside the borrow. The key is therefore never copied out of its enclave, and
-// the borrow cannot deadlock against a process-wide purge. See wrappingCipher.
+// inside the borrow. The key is therefore never copied out of its enclave.
+// See wrappingCipher.
 func (s *SoftwareStrategy) SealRootKeyProtected(ctx context.Context, rootKey enclave.ByteAccess, creds Credentials) (*SealedRootKey, error) {
 	passphrase, err := s.resolvePassphrase(creds, sealStrategyError)
 	if err != nil {
@@ -772,9 +777,8 @@ func (s *SoftwareStrategy) SealRootKeyProtected(ctx context.Context, rootKey enc
 // That length comes from an unauthenticated blob, so it is REFUSED unless it is
 // exactly the root-key size — before anything is locked. See below.
 //
-// The allocation happens BEFORE the borrow, because allocating locked memory is
-// a process-wide purge-exclusive operation that a borrow may not nest (see
-// wrappingCipher), and the KDF runs before that for the same reason.
+// The KDF runs first, then the allocation, then the borrow, so only the AEAD
+// Open runs inside the borrow (see wrappingCipher).
 func (s *SoftwareStrategy) UnsealRootKeyProtected(ctx context.Context, sealed *SealedRootKey, creds Credentials) (enclave.ByteAccess, error) {
 	passphrase, err := s.resolvePassphrase(creds, unsealStrategyError)
 	if err != nil {

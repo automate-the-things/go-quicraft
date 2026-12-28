@@ -622,38 +622,57 @@ func TestInMemory_AppliedLogTo_RetainedCommandBytesBounded(t *testing.T) {
 
 // TestInMemory_AppliedLogTo_CopiesGrowLinearly applies a long log of
 // commands one entry at a time and counts the copies of the live entries:
-// their number, and the slots they move, grow with the log's length and not
-// with its square. Copying the whole log whenever an applied entry carried a
-// command made one copy per apply, about total*total/2 slots in all.
+// the slot bytes they move never exceed the command bytes the applies
+// released, plus at most half a slot per entry for copies made by count,
+// so they grow with the log's length and not with its square. Copying the
+// whole log whenever an applied entry carried a command made one copy per
+// apply, about total*total/2 slots in all. With 64 KiB commands every apply
+// reaches minWastedCmdBytes on its own, so only the live-slot condition
+// keeps that case from copying the whole log per apply.
 func TestInMemory_AppliedLogTo_CopiesGrowLinearly(t *testing.T) {
-	const total, cmdLen = 1 << 14, 64
-	im := newInMemory(0)
-	entries := makeEntries(1, total+1, 1)
-	for i := range entries {
-		entries[i].Cmd = make([]byte, cmdLen)
-	}
-	im.merge(entries)
-	im.savedLogTo(total, 1)
+	for _, tc := range []struct {
+		name          string
+		total, cmdLen int
+	}{
+		{name: "64 B commands", total: 1 << 14, cmdLen: 64},
+		{name: "64 KiB commands", total: 1 << 13, cmdLen: 64 << 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			total, cmdLen := tc.total, tc.cmdLen
+			im := newInMemory(0)
+			entries := makeEntries(1, uint64(total)+1, 1)
+			// One shared buffer: only the commands' lengths matter here.
+			cmd := make([]byte, cmdLen)
+			for i := range entries {
+				entries[i].Cmd = cmd
+			}
+			im.merge(entries)
+			im.savedLogTo(uint64(total), 1)
 
-	resizes, copied := 0, 0
-	for i := uint64(1); i < total; i++ {
-		next := &im.entries[1]
-		im.appliedLogTo(i)
-		if &im.entries[0] != next {
-			resizes++
-			copied += len(im.entries)
-		}
-	}
-	// A copy by command bytes needs minWastedCmdBytes of applied commands
-	// and moves no more slots than those bytes pay for; a copy by count
-	// needs entrySliceSize dropped slots and moves at most half of them.
-	maxResizes := total*cmdLen/minWastedCmdBytes + total/entrySliceSize + 1
-	maxCopied := total*cmdLen/int(entrySlotBytes) + total
-	if resizes > maxResizes {
-		t.Fatalf("%d copies of the live entries over %d applies, want at most %d", resizes, total, maxResizes)
-	}
-	if copied > maxCopied {
-		t.Fatalf("the copies moved %d slots over %d applies, want at most %d", copied, total, maxCopied)
+			resizes, copied := 0, 0
+			for i := uint64(1); i < uint64(total); i++ {
+				next := &im.entries[1]
+				im.appliedLogTo(i)
+				if &im.entries[0] != next {
+					resizes++
+					copied += len(im.entries)
+				}
+			}
+			// A copy by command bytes needs minWastedCmdBytes of applied
+			// commands and moves no more slot bytes than those commands
+			// released; a copy by count needs entrySliceSize dropped slots and
+			// moves at most half of them.
+			maxResizes := total*cmdLen/minWastedCmdBytes + total/entrySliceSize + 1
+			if resizes > maxResizes {
+				t.Fatalf("%d copies of the live entries over %d applies, want at most %d", resizes, total, maxResizes)
+			}
+			copiedBytes := uint64(copied) * entrySlotBytes
+			maxBytes := uint64(total)*uint64(cmdLen) + uint64(total)*entrySlotBytes/2
+			if copiedBytes > maxBytes {
+				t.Fatalf("the copies moved %d slot bytes over %d applies releasing %d command bytes, want at most %d",
+					copiedBytes, total, total*cmdLen, maxBytes)
+			}
+		})
 	}
 }
 

@@ -42,8 +42,9 @@ const (
 	// format in this repository it was PINNED at 1 until v1.0.0-rc.1: a layout
 	// change was made in place and every peer was rebuilt. From v1.0.0-rc.1 it
 	// bumps with every frame layout change, as the transport version does.
-	// Receivers accept it or PreviousWireVersion, a closed set; see
-	// ValidateFrameHeader and docs/compatibility/architecture.md.
+	// Receivers accept the closed set {WireVersion, PreviousWireVersion}, the
+	// rolling-upgrade window; see ValidateFrameHeaderWindow and
+	// docs/compatibility/architecture.md.
 	WireVersion byte = 0x01
 
 	// PreviousWireVersion is the previous MINOR's frame version, the second
@@ -64,8 +65,8 @@ const (
 	maxPoolBufSize = 256 * 1024
 
 	// batchFramingReserve is headroom reserved inside a frame for the
-	// MessageBatch header (BinVer, DeploymentID, SourceEpoch, SourceAddress,
-	// request count) and the per-message framing that sits on top of the raw
+	// MessageBatch header (BinVer, DeploymentID, SourceEpoch, MaxBinVer,
+	// SourceAddress, request count) and the per-message framing that sits on top of the raw
 	// entry payload bytes a replication batch is sized against.
 	batchFramingReserve = 64 * 1024
 )
@@ -74,8 +75,8 @@ const (
 // replication batch may carry and still fit in one transport frame.
 //
 // A message above this bound cannot be framed and is DROPPED by the send path:
-// raft does not advance the follower's next index, so it rebuilds the identical
-// oversized message on every replicate cycle and the follower can never catch
+// the follower's match index does not advance, so raft falls back to it, rebuilds
+// the identical oversized message each time and the follower can never catch
 // up (no backoff, no batch-size reduction, and no snapshot fallback because the
 // entries are still present). Configuration that sizes replication batches —
 // raft's maxReplicationPayload, i.e. Config.MaxApplyEntrySize — MUST be clamped
@@ -101,8 +102,8 @@ const (
 // Send-side framing admission control.
 //
 // A frame the peer will not accept is worse than no frame at all: the peer's
-// decoder rejects it and resets the stream, the sender reads that reset as a
-// generic write failure, and retrying the identical batch reproduces it
+// decoder rejects it and resets the stream, the sender drops the batch and
+// replaces the stream, and retrying the identical batch reproduces it
 // forever. The sender must therefore decide BEFORE writing whether a batch can
 // be carried, splitting what can be split and dropping (not retrying, and
 // never at the cost of the connection) what cannot.
@@ -187,6 +188,16 @@ const (
 	FlagCompressed FrameFlags = 0x01
 )
 
+// putFrameHeader writes the frame header for a payload of length bytes into the
+// first FrameHeaderSize bytes of dst, which must be at least that long.
+func putFrameHeader(dst []byte, length uint32, flags FrameFlags, ver byte) {
+	dst[0] = MagicByte0
+	dst[1] = MagicByte1
+	dst[2] = ver
+	dst[3] = byte(flags)
+	binary.BigEndian.PutUint32(dst[4:8], length)
+}
+
 // WriteFrame writes a complete frame (header + payload) to w. The payload
 // must not exceed MaxFrameSize. Returns ErrPayloadTooLarge if the payload
 // is oversized.
@@ -200,11 +211,7 @@ func writeFrameAt(w io.Writer, payload []byte, flags FrameFlags, ver byte) error
 		return ErrPayloadTooLarge
 	}
 	var header [FrameHeaderSize]byte
-	header[0] = MagicByte0
-	header[1] = MagicByte1
-	header[2] = ver
-	header[3] = byte(flags)
-	binary.BigEndian.PutUint32(header[4:8], uint32(len(payload)))
+	putFrameHeader(header[:], uint32(len(payload)), flags, ver)
 	if _, err := w.Write(header[:]); err != nil {
 		return err
 	}
@@ -239,7 +246,7 @@ func readFrameHeaderWindow(r io.Reader, w WireWindow) (length uint32, flags Fram
 
 // ValidateFrameHeader validates the 8-byte frame header in buf. Checks
 // magic bytes, wire version, flag bits (only FlagCompressed and FlagSnapshot
-// are defined), and payload length. Returns the appropriate typed error on
+// are accepted), and payload length. Returns the appropriate typed error on
 // failure.
 func ValidateFrameHeader(buf []byte) error {
 	return ValidateFrameHeaderWindow(buf, DefaultWireWindow())
@@ -296,11 +303,7 @@ func marshalFrameAt(buf []byte, payload []byte, flags FrameFlags, ver byte) (int
 	if len(buf) < total {
 		return 0, ErrBufferTooSmall
 	}
-	buf[0] = MagicByte0
-	buf[1] = MagicByte1
-	buf[2] = ver
-	buf[3] = byte(flags)
-	binary.BigEndian.PutUint32(buf[4:8], uint32(len(payload)))
+	putFrameHeader(buf, uint32(len(payload)), flags, ver)
 	copy(buf[FrameHeaderSize:], payload)
 	return total, nil
 }

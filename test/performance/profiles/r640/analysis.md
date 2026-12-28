@@ -34,9 +34,9 @@ untouched.
 
 ## What was preserved here, and from where
 
-The four documents below come from the files named here. Their tables, dates and
-machine descriptions are the originals. Links and commands are updated to
-targets that exist.
+The four documents below come from the files named here. Their measured numbers,
+dates and machine descriptions are the originals. Links, commands and
+descriptions of the configuration are corrected.
 
 | Section | Original path |
 |---|---|
@@ -463,12 +463,12 @@ Totals: QuicRaft 26 scenarios, Dragonboat 18, etcd 16, OpenRaft 16.
 tree has since moved to v3.7.0, whose pointer-valued `raftpb` types
 change the etcd harness's own allocation profile, so the etcd column here is
 not directly comparable to a fresh run without re-measuring (see
-`etcd/README.md`, "Baseline version"). `dragonboat/go.mod` pins
+`etcd/README.md`, "What is compared"). `dragonboat/go.mod` pins
 `github.com/jeremyhahn/dragonboat/v4 v4.0.1`, which is a **fork** of upstream
 `lni/dragonboat`, not upstream itself; it exists because the benchmark needs a
 Dragonboat that compiles against PebbleDB v1.1.5. `openraft/Cargo.toml` requests
-`0.9` and `Cargo.lock` resolves it to `0.9.21`, though the emitted suite
-hardcodes the version string `v0.9`.
+`0.9` and `Cargo.lock` resolved it to `0.9.21` for this dataset; it resolves
+to `0.9.26` now. The emitted suite hardcodes the version string `v0.9`.
 
 ## Architecture
 
@@ -598,7 +598,7 @@ The following scenarios were only measured for QuicRaft (etcd does not expose eq
 | Benchtime | 30s | 30s |
 | TLS | TLS 1.3, mutual auth | TLS 1.3, mutual auth |
 | Topology | In-process, localhost | In-process, localhost |
-| Election RTT | 10 ticks | 10 ticks |
+| Election RTT | 10 ticks | 50 ticks (3N), 100 ticks (5N) |
 | Heartbeat RTT | 1 tick | 1 tick |
 | RTT | 1ms | 1ms |
 | Payload | 128 bytes | 128 bytes |
@@ -612,7 +612,7 @@ The following scenarios were only measured for QuicRaft (etcd does not expose eq
 |--------|----------|--------------|
 | **Type** | Engine (batteries-included) | Library (bring your own transport/storage) |
 | **Transport** | QUIC with built-in mTLS | User-provided (benchmark uses TCP+TLS) |
-| **WAL** | waldb (16-shard, parallel fsync) | User-provided (benchmark uses bbolt) |
+| **WAL** | waldb (16-shard, parallel fsync) | User-provided (benchmark appends to one file, one fsync per `Ready`) |
 | **State Machine** | Pluggable (in-memory and on-disk) | User-implemented |
 | **Multi-Group** | 10K+ shards per host | No (single group per instance) |
 | **Read Path** | ReadIndex + LeaseRead | User-implemented ReadIndex |
@@ -769,9 +769,9 @@ The following scenarios were only measured for QuicRaft (Dragonboat does not exp
 
 ### Key Differences
 
-**Transport**: QuicRaft uses QUIC with always-on mTLS. Dragonboat uses TCP with optional TLS that must be configured separately. QUIC provides 0-RTT connection establishment and multiplexed streams over a single UDP socket.
+**Transport**: QuicRaft uses QUIC with always-on mTLS. Dragonboat uses TCP with optional TLS that must be configured separately. QUIC provides multiplexed streams over a single UDP socket.
 
-**WAL Architecture**: QuicRaft's waldb distributes entries across 16 shards with parallel fsync, which benefits concurrent write workloads. Dragonboat runs its default LogDB, Pebble sharded across instances; the harness sets no `Expert.LogDBFactory`.
+**WAL Architecture**: QuicRaft's waldb distributes entries across 16 shards with parallel fsync, which benefits concurrent write workloads. Dragonboat ran its default LogDB, Pebble sharded across instances; the harness of this dataset set no `Expert.LogDBFactory`.
 
 **Read Path**: QuicRaft supports both ReadIndex (quorum-confirmed) and LeaseRead (leader-lease-based, no network round-trip). Dragonboat supports ReadIndex only.
 <!-- END-PRESERVED test/performance/dragonboat.md -->
@@ -887,10 +887,10 @@ The following scenarios were only measured for QuicRaft (OpenRaft does not expos
 | Benchtime | 30s | 30s |
 | Payload | 128 bytes | 128 bytes |
 | Concurrent Goroutines | 8 | 8 |
-| TLS | Yes | Yes |
-| Election RTT | 10 ticks | 10 ticks |
-| Heartbeat RTT | 1 tick | 1 tick |
-| RTT | 1ms | 1ms |
+| TLS | Yes | No (no-op network) |
+| Election RTT | 10 ticks | 150-300 ms |
+| Heartbeat RTT | 1 tick | 50 ms |
+| RTT | 1ms | n/a |
 
 ### Multi-Node (3N/5N)
 
@@ -899,9 +899,9 @@ The following scenarios were only measured for QuicRaft (OpenRaft does not expos
 | Benchtime | 30s | 30s |
 | TLS | TLS 1.3, mutual auth | TLS 1.3, mutual auth |
 | Topology | In-process, localhost | In-process, localhost |
-| Election RTT | 10 ticks | 10 ticks |
-| Heartbeat RTT | 1 tick | 1 tick |
-| RTT | 1ms | 1ms |
+| Election RTT | 10 ticks | 150-300 ms |
+| Heartbeat RTT | 1 tick | 50 ms |
+| RTT | 1ms | n/a |
 | Payload | 128 bytes | 128 bytes |
 | Concurrent Goroutines | 8 | 8 |
 
@@ -922,7 +922,7 @@ The following scenarios were only measured for QuicRaft (OpenRaft does not expos
 
 **Engine vs Library**: QuicRaft is a complete engine. OpenRaft is a library that requires implementing transport, storage, and read protocols. The benchmark provides a 16-shard WAL and persistent TCP+TLS transport with bincode serialization for architectural parity.
 
-**Transport**: QuicRaft uses QUIC with native stream multiplexing and 0-RTT resumption. OpenRaft's benchmark uses persistent TCP+TLS connections with bincode serialization (one connection per peer, reused across RPCs). QUIC's multiplexing gives QuicRaft an advantage under concurrent load.
+**Transport**: QuicRaft uses QUIC with native stream multiplexing; members resume no TLS session, so no connection carries 0-RTT data. OpenRaft's benchmark uses persistent TCP+TLS connections with bincode serialization (one connection per peer, reused across RPCs). QUIC's multiplexing gives QuicRaft an advantage under concurrent load.
 
 **Language Runtime**: Go's garbage collector introduces occasional pause jitter. Rust has deterministic memory management with no GC. This primarily affects tail latency (P99+) rather than median throughput.
 

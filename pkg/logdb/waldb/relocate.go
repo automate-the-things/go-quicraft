@@ -49,6 +49,9 @@ const maxRelocatePathLen = maxBootstrapDataDirLen
 // RelocateError is returned by RelocateNode when it refuses a relocation. It
 // names the node and wraps the reason, which errors.Is matches
 // (logdb.ErrNoBootstrap, logdb.ErrRelocateSnapshotPath, ErrMembershipTooLarge).
+// A closed or poisoned database and a retired replica are refused with their
+// own errors, not wrapped in it. Open returns it, inside a DBOpenError, for
+// ErrRelocateRecordUnresolved.
 type RelocateError struct {
 	// ShardID is the shard of the replica whose relocation failed.
 	ShardID uint64
@@ -85,6 +88,8 @@ func (db *DB) RelocateNode(shardID, replicaID uint64, dataDir, snapshotPath stri
 
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
+	// Metrics are reported once the write is committed or rolled back.
+	defer shard.observePendingMetrics()
 	if err := db.writeGateLocked(); err != nil {
 		return err
 	}

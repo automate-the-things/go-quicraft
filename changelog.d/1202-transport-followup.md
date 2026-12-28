@@ -12,3 +12,5 @@
 - transport: when a send's retry on a fresh connection finds a stream pooled
   on a connection that has just left the pool, it replaces that stream instead
   of failing the send as `identity_mismatch` (#1202).
+- transport: a send that finds a pooled stream whose connection leaves the pool
+  at that moment is no longer refused as `identity_mismatch` (#1202).

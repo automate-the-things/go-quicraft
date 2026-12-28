@@ -14,6 +14,7 @@
 
 // Package fsutil makes directory changes durable: it fsyncs a directory, and
 // creates a directory tree so that every directory it adds survives a crash.
+// It also locks a directory against a second opener.
 //
 // A file that has been fsynced is only reachable after a crash if the entry
 // naming it in its parent directory is durable too, and that entry is the
@@ -23,8 +24,13 @@
 // creates the tree itself and publishes into it before syncing records
 // DeepestExistingAncestor first, then calls SyncDirChain afterwards.
 //
-// Every operation has a With form that takes the filesystem calls as
+// Each of these operations has a With form that takes the filesystem calls as
 // parameters. A caller that routes its file I/O through its own filesystem
 // abstraction, for fault injection or crash modelling, passes that
 // abstraction in and gets the same walk without copying it.
+//
+// LockDir takes the exclusive lock on a directory, through a lock file inside
+// it, and returns the DirLock that holds it until Close. A directory that
+// another process, or another open in this one, already holds is refused at
+// once with ErrDirLocked. The lock has no With form.
 package fsutil

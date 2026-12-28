@@ -25,12 +25,12 @@ import (
 // TestStep_RefusesTermInTheReservedCeiling covers a remotely reachable term
 // REGRESSION.
 //
-// Term is a plain uint64 on the wire with nothing bounding it, and step()
-// adopts a higher term verbatim. A peer naming a term at the top of the range
-// therefore drives this replica to it, and becomeCandidate's r.term++ then
-// wraps to 0 on the next campaign. A replica whose term went backwards can
-// vote a second time in a term it has already voted in, which is an Election
-// Safety violation reachable from one message.
+// Term is a plain uint64 on the wire with nothing bounding it, so step()
+// refuses a remote term at or above maxAdoptableTerm. Were it adopted, a peer
+// naming a term at the top of the range would drive this replica to it, and an
+// unguarded r.term++ in becomeCandidate would wrap to 0 on the next campaign.
+// A replica whose term went backwards can vote a second time in a term it has
+// already voted in, which is an Election Safety violation.
 func TestStep_RefusesTermInTheReservedCeiling(t *testing.T) {
 	for _, msgType := range []uint64{
 		proto.Heartbeat, proto.Replicate, proto.RequestVote, proto.TimeoutNow,

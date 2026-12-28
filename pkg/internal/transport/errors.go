@@ -80,11 +80,6 @@ var (
 	// receives a payload larger than MaxFrameSize.
 	ErrPayloadTooLarge = errors.New("transport: payload too large")
 
-	// ErrInsecure0RTT is returned when Enable0RTT is true but MTLSConfig
-	// is nil. QUIC 0-RTT data is replayable and must only be used with
-	// mutual TLS authentication to prevent unauthenticated replay attacks.
-	ErrInsecure0RTT = errors.New("transport: 0-RTT requires mTLS (MTLSConfig must be set)")
-
 	// ErrMTLSConfigRequired is returned when MTLSConfig is nil. QUIC
 	// transport requires mutual TLS authentication for all connections.
 	// Self-signed and unauthenticated modes are not supported.
@@ -96,7 +91,7 @@ var (
 
 	// ErrPromiscuousPeerCertificate is the sentinel for
 	// PromiscuousPeerCertificateError, for errors.Is() matching. It is the
-	// RECEIVE-side counterpart of ErrSharedPeerCertificate: an inbound peer
+	// receive-side counterpart of ErrSharedPeerCertificate: an inbound peer
 	// whose certificate also covers this node's host holds a certificate that
 	// authorizes it to speak for every member, so the connection is refused.
 	ErrPromiscuousPeerCertificate = errors.New("transport: peer certificate covers this node's address")
@@ -104,7 +99,7 @@ var (
 	// ErrNoLocalCertificate is returned when an operation needs this node's own
 	// leaf certificate and it is unavailable. NewQUICTransport rejects an
 	// unparsable leaf, so this only guards against a future construction path
-	// that forgets to populate it — failing CLOSED rather than skipping a
+	// that forgets to populate it — failing closed rather than skipping a
 	// security precondition.
 	ErrNoLocalCertificate = errors.New("transport: local leaf certificate unavailable")
 
@@ -169,11 +164,11 @@ const (
 	// reapIdleInboundConns.
 	QUICErrInboundIdle quic.ApplicationErrorCode = 0x7
 
-	// QUICErrPeerRemoved is sent to the INBOUND half of a peer whose removal
+	// QUICErrPeerRemoved is sent to the inbound half of a peer whose removal
 	// from membership this node has committed. See closeInboundFromPeer.
 	QUICErrPeerRemoved quic.ApplicationErrorCode = 0x8
 
-	// QUICErrDialIdentity closes an OUTBOUND connection whose peer presents a
+	// QUICErrDialIdentity closes an outbound connection whose peer presents a
 	// node identity membership does not bind to any replica routed to the
 	// dialed address or is not a send's destination. See getConnection.
 	QUICErrDialIdentity quic.ApplicationErrorCode = 0x9
@@ -193,7 +188,7 @@ const (
 )
 
 // closeReasonRedacted is the CONNECTION_CLOSE reason phrase used for every
-// close whose cause is an AUTHORIZATION verdict on the peer itself:
+// close whose cause is an authorization verdict on the peer itself:
 // revocation, certificate policy, membership removal.
 //
 // The reason phrase is transmitted verbatim to the peer — quic-go's
@@ -203,12 +198,12 @@ const (
 // verdicts did. A prose phrase is the readable form of the verdict; a peer
 // probing for which of its certificates the cluster still accepts got the
 // answer written out for it. Every one of these closes logs its precise reason
-// LOCALLY, which is where an operator diagnosing the cluster reads it.
+// locally, which is where an operator diagnosing the cluster reads it.
 //
 // It is deliberately empty rather than a generic sentence: any phrase is
 // something that can drift back into a description of the verdict, and it adds
 // nothing the numeric application error code does not already carry. The code
-// IS still distinct per verdict (QUICErrRevoked / QUICErrPromiscuousCert /
+// is still distinct per verdict (QUICErrRevoked / QUICErrPromiscuousCert /
 // QUICErrPeerRemoved) — that is the protocol contract, and collapsing it would
 // cost the peer the ability to tell a policy close from a resource limit — so
 // this narrows the disclosure to its coarsest form rather than removing it.
@@ -232,7 +227,7 @@ const (
 	QUICStreamErrReceiverGone quic.StreamErrorCode = 0x1
 
 	// QUICStreamErrFrameRejected is sent via CancelRead when the receiver
-	// abandons an inbound stream because a FRAME on it was unacceptable
+	// abandons an inbound stream because a frame on it was unacceptable
 	// (bad magic, wrong wire version, foreign deployment, undecodable or
 	// over-limit batch) rather than because the receiver or the connection
 	// is gone.
@@ -473,8 +468,9 @@ const (
 	// PeerVerificationRefusedByPeer means the peer closed the connection with
 	// QUICErrPeerProof.
 	PeerVerificationRefusedByPeer
-	// PeerVerificationZeroRTT means the connection used 0-RTT.
-	PeerVerificationZeroRTT
+	// The value 8 is reserved: it named a removed reason, and the reasons after
+	// it keep their numbers.
+	_
 	// PeerVerificationNoBinding means the connection's TLS state gives no
 	// exporter value or no verified peer chain.
 	PeerVerificationNoBinding
@@ -497,8 +493,6 @@ func (r PeerVerificationReason) String() string {
 		return "timed out"
 	case PeerVerificationRefusedByPeer:
 		return "refused by the peer"
-	case PeerVerificationZeroRTT:
-		return "connection used 0-RTT"
 	case PeerVerificationNoBinding:
 		return "no exporter value or verified chain"
 	default:
@@ -721,7 +715,7 @@ func (e *MaxMessageReceiveMemoryTooSmallError) Is(target error) bool {
 }
 
 // ErrFrameDrainIncomplete is returned when a dropped frame's body could not be
-// fully discarded. Unlike the budget error it is NOT retryable: the stream is
+// fully discarded. Unlike the budget error it is not retryable: the stream is
 // desynchronised mid-frame, so the next "header" would be parsed out of
 // undelivered payload. The caller must tear the stream down.
 var ErrFrameDrainIncomplete = errors.New("transport: frame body drain incomplete; stream desynchronised")
@@ -897,7 +891,7 @@ func (e *SnapshotChunkCountError) Is(target error) bool {
 }
 
 // SharedPeerCertificateError reports that this node's own leaf certificate also
-// covers one or more OTHER member addresses of the cluster.
+// covers one or more other member addresses of the cluster.
 //
 // Every in-band authorization decision the transport makes — clearing a spoofed
 // SourceAddress, permitting a peerEpoch mutation and the eviction of a live
@@ -911,7 +905,7 @@ func (e *SnapshotChunkCountError) Is(target error) bool {
 type SharedPeerCertificateError struct {
 	// SelfAddress is this node's own advertised Raft address.
 	SelfAddress string
-	// CoveredPeers are the OTHER members' hosts this node's certificate also
+	// CoveredPeers are the other members' hosts this node's certificate also
 	// covers, sorted for a deterministic message.
 	CoveredPeers []string
 }
@@ -962,7 +956,7 @@ func (e *MTLSReloadError) Unwrap() error {
 // SubjectPublicKeyInfo, and peers count this node's quorum-bearing messages
 // only under the identity they committed for it, so a reload that changed it
 // would lock this node out of every shard it serves. Renewing or re-issuing
-// the certificate on the SAME keypair keeps the identity; a new keypair goes
+// the certificate on the same keypair keeps the identity; a new keypair goes
 // through a membership change that commits the new identity.
 type NodeIdentityChangedError struct {
 	// Current is the identity of the leaf in force.
@@ -982,12 +976,12 @@ func (e *NodeIdentityChangedError) Is(target error) bool {
 	return target == ErrNodeIdentityChanged
 }
 
-// PromiscuousPeerCertificateError reports that an INBOUND peer's verified leaf
-// certificate also covers THIS node's own host.
+// PromiscuousPeerCertificateError reports that an inbound peer's verified leaf
+// certificate also covers this node's own host.
 //
 // It is the mirror image of SharedPeerCertificateError and the enforcing half
 // of the same precondition. SharedPeerCertificateError is raised by the local
-// node about its OWN certificate at startup and at config-change time — a
+// node about its own certificate at startup and at config-change time — a
 // misconfiguration detector an attacker simply declines to run. This one is
 // raised on the receive path about a certificate the peer actually presented,
 // which is why it, and not the startup check, is what stops a wildcard-cert

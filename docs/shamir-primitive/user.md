@@ -107,7 +107,12 @@ for _, s := range shares {
 }
 ```
 
-Recovering is the mirror image:
+To recover, collect the shares again. `UnmarshalShareSet` takes a JSON array of
+share objects, `[{"index":1,"threshold":3,"total":5,"value":"..."}]`, which is
+what marshalling the `ProtectedShare` values produces. The example above
+delivers only the raw value. If that is what custodians return, rebuild each
+share with `shamir.NewProtectedShare(index, threshold, total, value)`, with the
+threshold and total from your own records, or pass the values to `CombineBytes`.
 
 ```go
 // Shares that arrived from outside the process: bounded decode, never
@@ -168,9 +173,9 @@ for i, v := range values {
 }
 ```
 
-Choosing M and N is your decision. The library enforces two constraints:
-`threshold >= 2` (a 1-of-N "split" is just the secret, N times), and both values
-`<= 255`.
+Choosing M and N is your decision. The library requires
+`2 <= threshold <= total <= 255` (a 1-of-N "split" is just the secret, N times)
+and a secret of 1 to 65,536 bytes.
 
 ## Collect wipeable buffers and recover
 

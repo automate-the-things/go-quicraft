@@ -32,11 +32,13 @@ type observerNode struct {
 
 func observerHostConfig(n *observerNode) config.HostConfig {
 	return config.HostConfig{
-		WALDir:         n.walDir,
-		NodeHostDir:    n.nodeHostDir,
-		RaftAddress:    n.addr,
-		ListenAddress:  n.addr,
-		RTTMillisecond: 5,
+		WALDir:        n.walDir,
+		NodeHostDir:   n.nodeHostDir,
+		RaftAddress:   n.addr,
+		ListenAddress: n.addr,
+		// An election timeout of 200 ms or more: with less, a candidate on a
+		// loaded machine starts again before its votes come back.
+		RTTMillisecond: 20,
 		DeploymentID:   1,
 		NoSyncWAL:      true,
 		TransportConfig: config.TransportConfig{
@@ -93,14 +95,23 @@ func (c *observerCluster) voterIdentities() map[uint64]string {
 // startVoters bootstraps replicas 1-3 as the shard's voting set.
 func (c *observerCluster) startVoters() {
 	c.t.Helper()
+	c.startVotersSteady(0)
+}
+
+// startVotersSteady is startVoters with replica steady (0 for none) on
+// steadyElectionRTT: once it leads, by a leadership transfer from one of the
+// others, it does not step down when they stop.
+func (c *observerCluster) startVotersSteady(steady uint64) {
+	c.t.Helper()
 	members := make(map[uint64]string, 3)
 	for id := uint64(1); id <= 3; id++ {
 		members[id] = c.nodes[id-1].addr
 	}
 	for id := uint64(1); id <= 3; id++ {
 		scfg := testShardConfig(observerShard, id)
-		// The negative phase needs a leader that cannot step down.
-		scfg.CheckQuorum = config.BoolPtr(false)
+		if id == steady {
+			scfg.ElectionRTT = steadyElectionRTT
+		}
 		scfg.MemberIdentities = c.voterIdentities()
 		if err := c.host(id).StartShard(members, false, kv.NewMemoryCreateFunc(), scfg); err != nil {
 			c.t.Fatalf("StartShard[%d]: %v", id, err)
@@ -120,6 +131,27 @@ func (c *observerCluster) leader() uint64 {
 		}
 	}
 	return 0
+}
+
+// transferTo makes voter id the leader, asking whichever voter leads for a
+// transfer until id reports itself leader.
+func (c *observerCluster) transferTo(id uint64) {
+	c.t.Helper()
+	var lastErr error
+	var next time.Time
+	if !waitUntil(20*time.Second, func() bool {
+		from := c.leader()
+		if from == 0 || from == id || time.Now().Before(next) {
+			return from == id
+		}
+		next = time.Now().Add(100 * time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		lastErr = c.host(from).RequestLeaderTransfer(ctx, observerShard, id)
+		return false
+	}) {
+		c.t.Fatalf("voter %d never became the leader: last transfer error: %v", id, lastErr)
+	}
 }
 
 // put commits key=value through whichever voter leads, retrying across an
@@ -210,8 +242,6 @@ func (c *observerCluster) admitObserver(ctx context.Context, t *testing.T) {
 	}
 	scfg := testShardConfig(observerShard, observerID)
 	scfg.IsObserver = true
-	// The negative phase needs a leader that cannot step down.
-	scfg.CheckQuorum = config.BoolPtr(false)
 	scfg.MemberIdentities = c.voterIdentities()
 	if err := obs.StartShard(nil, true, kv.NewMemoryCreateFunc(), scfg); err != nil {
 		t.Fatalf("observer StartShard(join=true): %v", err)
@@ -219,8 +249,10 @@ func (c *observerCluster) admitObserver(ctx context.Context, t *testing.T) {
 }
 
 func TestObserverReplica_ReceivesEveryEntryAndNeverCountsTowardQuorum(t *testing.T) {
+	// The voter that keeps its role after the other two stop.
+	const survivor uint64 = 1
 	c := newObserverCluster(t)
-	c.startVoters()
+	c.startVotersSteady(survivor)
 	c.put("before", "the-observer")
 
 	c.admitObserver(t.Context(), t)
@@ -283,21 +315,16 @@ func TestObserverReplica_ReceivesEveryEntryAndNeverCountsTowardQuorum(t *testing
 	if len(m.Nodes) != 3 {
 		t.Fatalf("Membership.Nodes = %v, want the three voters", m.Nodes)
 	}
-	c.assertObserverNeverLeads(200 * time.Millisecond)
+	c.assertObserverNeverLeads(800 * time.Millisecond)
 
 	// Stop two voters. One voter and one observer are no quorum: no proposal
 	// commits, through the surviving voter or the observer, and the observer
 	// never takes leadership.
-	// The survivor is the current leader, so the lone voter keeps its role and
-	// only the commit rule can stop a proposal: if the observer's
-	// acknowledgements counted, leader plus observer would commit.
-	var survivor uint64
-	if !waitUntil(20*time.Second, func() bool {
-		survivor = c.leader()
-		return survivor != 0
-	}) {
-		t.Fatal("no leader before stopping two voters")
-	}
+	// The survivor is made the leader first, and its election timeout is far
+	// longer than the test, so the lone voter keeps its role and only the
+	// commit rule can stop a proposal: if the observer's acknowledgements
+	// counted, leader plus observer would commit.
+	c.transferTo(survivor)
 	before, err := c.host(survivor).ShardInfo(observerShard)
 	if err != nil {
 		t.Fatalf("survivor ShardInfo before the stop: %v", err)

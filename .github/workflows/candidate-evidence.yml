@@ -1,0 +1,169 @@
+# Candidate evidence (docs/plans/1466.md slice 5, #1466): the long fault run a
+# release candidate must pass before `make release` cuts its stable version.
+#
+# Started by hand on the candidate's tag, and by nothing else:
+#
+#   gh workflow run candidate-evidence.yml --ref vX.Y.Z-rc.N
+#
+#   - check: refuses a ref that is not a tag vX.Y.Z-rc.N before a long job
+#     starts, and a second attempt of the whole run.
+#   - evidence: `make candidate-evidence` as 12 jobs of 5 hours, 60
+#     machine-hours, each on seeds of its own.
+#   - record: joins the jobs' results into the record, <tag>.md. The run
+#     publishes and pushes nothing: a person commits the record as
+#     docs/testing/rc-evidence/<tag>.md.
+#
+# "Re-run failed jobs" repeats a job that was lost without a result. It cannot
+# repair a failed job: every attempt uploads under its own name, and two
+# results of one job number fail the record.
+# test/buildgates/candidate_evidence_workflow_test.go checks this file.
+
+name: Candidate evidence
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # Must match ci.yml's pin.
+  GO_VERSION: "1.27.5"
+  GOWORK: "off"
+
+jobs:
+  check:
+    name: The ref is a candidate's tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      commit: ${{ steps.tag.outputs.commit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # "Re-run failed jobs" leaves this job out, since it passed. An attempt
+      # that repeats it repeats every job, passed or failed: start a new run.
+      - name: Require a tag vX.Y.Z-rc.N and a first attempt
+        id: tag
+        env:
+          REF: ${{ github.ref }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          if ! [[ $REF =~ ^refs/tags/(v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-rc\.[1-9][0-9]{0,8})$ ]]; then
+            echo "::error::$REF is not the tag of a release candidate, vX.Y.Z-rc.N"
+            exit 1
+          fi
+          tag=${BASH_REMATCH[1]}
+          if [ "$RUN_ATTEMPT" != 1 ]; then
+            echo "::error::a run is not repeated as a whole: start a new one on $tag"
+            exit 1
+          fi
+          commit=$(git rev-parse HEAD)
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
+  evidence:
+    name: Fault run, job ${{ matrix.job }} of 12
+    needs: check
+    runs-on: ubuntu-latest
+    # What a job can take, by the limits of scripts/candidate-evidence.py:
+    #   - A round after the first starts no suite and no fuzz target once
+    #     EVIDENCE_SECONDS have passed. The last one started ends within
+    #     --suite-timeout, 2400s; the simulation ends with its current seed,
+    #     180s. So 18000 + 2400 = 20400s, 340 minutes.
+    #   - The first round always runs whole: at most 2400 (faults) + 2160
+    #     (build and fixed seeds) + 780 (--sim-seconds and one seed) + 2400
+    #     (netfault) + 3 * 2400 (fuzzing) = 14940s, inside the 18000.
+    # The run step gets 345 minutes and the job 355, which leaves 10 for
+    # checkout, setup and the upload, under the hosted limit of 360.
+    timeout-minutes: 355
+    strategy:
+      # A failed job does not stop the others: their seeds are evidence too.
+      fail-fast: false
+      matrix:
+        job: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    env:
+      EVIDENCE_SECONDS: "18000"
+      EVIDENCE_JOB: ${{ matrix.job }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ needs.check.outputs.commit }}
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+
+      - name: make candidate-evidence
+        timeout-minutes: 345
+        env:
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          # Twenty million seeds a run, one million a job (SEED_SPAN in the
+          # script): no two jobs and no two runs share one. The seeds' readers
+          # take a signed 64-bit integer, which holds run ids up to 4.6e11.
+          EVIDENCE_SEED=$(( RUN_ID * 20000000 + EVIDENCE_JOB * 1000000 + 1 ))
+          echo "==> job $EVIDENCE_JOB, seeds from $EVIDENCE_SEED"
+          make candidate-evidence EVIDENCE_SECONDS="$EVIDENCE_SECONDS" EVIDENCE_JOB="$EVIDENCE_JOB" EVIDENCE_SEED="$EVIDENCE_SEED" EVIDENCE_OUT="$RUNNER_TEMP/candidate-evidence"
+
+      - name: Upload the job's result and logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: candidate-evidence-job-${{ matrix.job }}-attempt-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/candidate-evidence/job-*.json
+            ${{ runner.temp }}/candidate-evidence/*.log
+          if-no-files-found: error
+          retention-days: 90
+
+  # Runs whatever the jobs did; only a refused ref leaves nothing to join.
+  record:
+    name: Join the record
+    needs: [check, evidence]
+    if: ${{ always() && needs.check.outputs.tag != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ needs.check.outputs.commit }}
+
+      # Every attempt's artifacts, each in a directory of its own name.
+      - name: Download the jobs' results
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: candidate-evidence-job-*
+          path: ${{ runner.temp }}/jobs
+          merge-multiple: false
+
+      - name: Join the jobs into the record
+        env:
+          TAG: ${{ needs.check.outputs.tag }}
+          COMMIT: ${{ needs.check.outputs.commit }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/jobs" "$RUNNER_TEMP/record"
+          record="$RUNNER_TEMP/record/$TAG.md"
+          # A failing record is written, shown and uploaded too.
+          rc=0
+          python3 scripts/candidate-evidence.py record --tag "$TAG" --commit "$COMMIT" --jobs 12 --jobs-dir "$RUNNER_TEMP/jobs" --run-url "$RUN_URL" --out "$record" || rc=$?
+          cat "$record" >> "$GITHUB_STEP_SUMMARY"
+          exit "$rc"
+
+      - name: Upload the record
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: candidate-evidence-record-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/record/
+          if-no-files-found: error
+          retention-days: 90

@@ -267,7 +267,7 @@ var (
 	ErrSystemBusy error = &BusyError{message: "quicraft: system busy, global rate limit exceeded"}
 
 	// ErrDecompressionBomb is returned when a decompressed payload
-	// exceeds the configured maximum size, preventing zip-bomb attacks. A
+	// exceeds proto.MaxEntrySize, preventing zip-bomb attacks. A
 	// committed entry that declares such an expansion fails its batch: the
 	// batch's proposals receive this sentinel and config.ShardFailedInfo.Err is
 	// a *ApplyError wrapping it. It is the raft package's own sentinel, so
@@ -721,8 +721,6 @@ const (
 	// PeerVerificationRefusedByPeer: the peer closed the connection because
 	// it refused this node's proof.
 	PeerVerificationRefusedByPeer = transport.PeerVerificationRefusedByPeer
-	// PeerVerificationZeroRTT: the connection used 0-RTT.
-	PeerVerificationZeroRTT = transport.PeerVerificationZeroRTT
 	// PeerVerificationNoBinding: the connection's TLS state gave no exporter
 	// value or no verified peer chain.
 	PeerVerificationNoBinding = transport.PeerVerificationNoBinding
@@ -818,10 +816,11 @@ var (
 // ErrShardFailed; Err is the more specific answer.
 type ApplyError = engine.ApplyError
 
-// SMPanicError reports a state machine that panicked while applying a batch.
-// Value is the recovered panic value and Stack the goroutine stack. The shard
-// is failed: it is config.ShardFailedInfo.Err and matches ErrShardFailed. The
-// batch's proposals receive ErrShardFailed itself.
+// SMPanicError reports a state machine that panicked while applying a batch
+// or during snapshot recovery. Value is the recovered panic value and Stack
+// the goroutine stack. The shard is failed: it is config.ShardFailedInfo.Err
+// and matches ErrShardFailed. The proposals of a batch whose apply panicked
+// receive it wrapped in *MaybeAppliedError, not ErrShardFailed itself.
 type SMPanicError = engine.SMPanicError
 
 // SnapshotSavePanicError reports a state machine whose SaveSnapshot panicked.

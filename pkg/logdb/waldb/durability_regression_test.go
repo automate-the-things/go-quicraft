@@ -953,8 +953,10 @@ func TestCompact_DirSyncFailureKeepsEpochFloor(t *testing.T) {
 	ffs.syncErr = errors.New("simulated EIO on directory fsync")
 	ffs.mu.Unlock()
 
-	if err := db.Compact(nodeA, 1); err != nil {
-		t.Fatalf("Compact: %v", err)
+	// A flush that failed is fail-stop: no later flush could prove the
+	// unlinks durable.
+	if err := db.Compact(nodeA, 1); !errors.Is(err, ErrDBPoisoned) {
+		t.Fatalf("Compact = %v, want ErrDBPoisoned", err)
 	}
 
 	epoch, err := db.MinLiveEpoch()
@@ -964,6 +966,61 @@ func TestCompact_DirSyncFailureKeepsEpochFloor(t *testing.T) {
 	if epoch != 1 {
 		t.Fatalf("MinLiveEpoch after unproven deletion = %d, want 1 "+
 			"(the floor must not rise on a deletion a crash can undo)", epoch)
+	}
+}
+
+// TestCompact_RetriedDirSyncRaisesEpochFloor: a compaction whose directory
+// cannot be opened after its unlinks keeps the epoch floor, and the next
+// compaction, which unlinks nothing but makes those unlinks durable, raises
+// it. Without the recompute on the retried sync the floor stays pinned to
+// the reclaimed epoch until some later pass happens to unlink a segment.
+func TestCompact_RetriedDirSyncRaisesEpochFloor(t *testing.T) {
+	barrier := newTestBarrier(t)
+	ffs := &unlinkDirFailFS{FS: defaultFS()}
+	db, err := Open(t.TempDir(),
+		WithFS(ffs),
+		WithBlockSize(1024),
+		WithMaxFileSize(64*1024),
+		WithBarrier(barrier),
+	)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer db.Close()
+
+	const nodeA, nodeB = uint64(1), uint64(17)
+	if err := db.SaveEntries(nodeA, 1, makeEntries(1, 10, 1)); err != nil {
+		t.Fatalf("SaveEntries A: %v", err)
+	}
+	rotateShard(t, db, nodeA)
+	if _, err := barrier.Rotate(context.Background()); err != nil {
+		t.Fatalf("barrier.Rotate: %v", err)
+	}
+	if err := db.SaveEntries(nodeB, 1, makeEntries(1, 5, 1)); err != nil {
+		t.Fatalf("SaveEntries B: %v", err)
+	}
+	if err := db.SaveEntries(nodeA, 1, makeEntries(11, 1, 1)); err != nil {
+		t.Fatalf("SaveEntries A at epoch 2: %v", err)
+	}
+	if err := db.RemoveEntriesTo(nodeA, 1, 10); err != nil {
+		t.Fatalf("RemoveEntriesTo: %v", err)
+	}
+
+	ffs.arm(db.getShard(nodeA).dir)
+	err = db.Compact(nodeA, 1)
+	ffs.arm("")
+	if err == nil || errors.Is(err, ErrDBPoisoned) {
+		t.Fatalf("Compact with an unopenable directory = %v, want a non-poisoning error", err)
+	}
+	if epoch, err := db.MinLiveEpoch(); err != nil || epoch != 1 {
+		t.Fatalf("MinLiveEpoch after an unproven deletion = %d, %v; want 1, nil", epoch, err)
+	}
+
+	if err := db.Compact(nodeA, 1); err != nil {
+		t.Fatalf("Compact retrying the directory sync: %v", err)
+	}
+	if epoch, err := db.MinLiveEpoch(); err != nil || epoch != 2 {
+		t.Fatalf("MinLiveEpoch after the retried directory sync = %d, %v; want 2, nil", epoch, err)
 	}
 }
 
@@ -1006,8 +1063,13 @@ func TestRemoveNodeData_DirSyncFailureKeepsEpochFloor(t *testing.T) {
 	ffs.syncErr = errors.New("simulated EIO on directory fsync")
 	ffs.mu.Unlock()
 
+	// The removal itself is durable in the registry; the failed flush of the
+	// reclaim behind it is fail-stop.
 	if err := db.RemoveNodeData(nodeA, 1); err != nil {
 		t.Fatalf("RemoveNodeData: %v", err)
+	}
+	if !db.poisoned.Load() {
+		t.Fatal("a failed directory flush after the reclaim left the DB writable")
 	}
 
 	epoch, err := db.MinLiveEpoch()

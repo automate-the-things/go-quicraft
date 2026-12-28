@@ -360,10 +360,10 @@ type raft struct {
 	// (drainFreeOrderMessages). Reset when msgs is handed out whole.
 	orderedHeld int
 
-	// Read index state. readIndexCtx is pre-incremented before use so
-	// the first ReadIndex ctx is 1, reserving ctx=0 for regular heartbeats
-	// (broadcastHeartbeat). This prevents regular heartbeat responses from
-	// falsely satisfying ReadIndex quorum checks.
+	// Read index state. readIndexCtx is pre-incremented before use so the
+	// first ReadIndex ctx is 1: ctx=0 marks a heartbeat sent with no read
+	// pending (broadcastHeartbeat), so a response to one never counts
+	// toward a read's quorum.
 	readStates       []proto.ReadyToRead
 	pendingReadIndex []readIndexStatus
 	readIndexCtx     uint64
@@ -2597,7 +2597,8 @@ var proposableEntryTypes = map[uint64]struct{}{
 
 // RefusedEntry is one entry of a proposal batch the leader refused alone,
 // with the reason: ErrReservedEntryType, ErrEntryTooLarge,
-// ErrPendingConfigChange or the membership change's validation error.
+// ErrPendingConfigChange, ErrConfigChangeLeaderNotReady or the membership
+// change's validation error.
 type RefusedEntry struct {
 	Entry proto.Entry
 	// Pos is the entry's position in the proposed batch.
@@ -2757,8 +2758,13 @@ func (r *raft) handleLeaderPropose(msg proto.Message) error {
 	// A membership change is refused the same way. Per PhD thesis 4.1 one
 	// change is in flight at a time: a change while one is pending, or a
 	// second change in the batch, is refused with ErrPendingConfigChange, and
-	// a change that fails membership validation with its own error. The
-	// Host API pre-validates on the node the client contacted, but a
+	// a change that fails membership validation with its own error. By the
+	// author's correction to the thesis, a leader that has not committed an
+	// entry of its own term refuses every change too, with
+	// ErrConfigChangeLeaderNotReady: an unfinished change of an earlier term
+	// could otherwise still commit beside its own, and two disjoint majorities
+	// could decide. Once that entry is committed, no server without it can win
+	// an election. The Host API pre-validates on the node the client contacted, but a
 	// follower-forwarded Propose reaches this leader with no validation at
 	// all, and a differently-configured contact node may have validated
 	// against a laxer policy. This is the last gate before the change enters
@@ -2775,15 +2781,10 @@ func (r *raft) handleLeaderPropose(msg proto.Message) error {
 	for i := range msg.Entries {
 		err := r.proposedEntryError(&msg.Entries[i])
 		if err == nil && msg.Entries[i].Type == proto.EntryConfigChange {
-			switch {
-			case r.pendingConfigChange || foundCC:
-				err = ErrPendingConfigChange
-			default:
-				var logRefusal func()
-				logRefusal, err = r.validateProposedConfigChange(msg.Entries[i].Key, msg.Entries[i].Cmd)
-				if logRefusal != nil {
-					refusalLogs = append(refusalLogs, logRefusal)
-				}
+			var logRefusal func()
+			logRefusal, err = r.judgeProposedConfigChange(&msg.Entries[i], foundCC)
+			if logRefusal != nil {
+				refusalLogs = append(refusalLogs, logRefusal)
 			}
 			if err == nil {
 				foundCC = true
@@ -2861,6 +2862,20 @@ func (r *raft) handleLeaderPropose(msg proto.Message) error {
 	return nil
 }
 
+// judgeProposedConfigChange returns why the leader refuses the config change e,
+// nil if it accepts it: a change is unfinished or already accepted from this
+// batch (inBatch), the leader has not committed an entry of its term, or the
+// change itself is invalid. See validateProposedConfigChange for logRefusal.
+func (r *raft) judgeProposedConfigChange(e *proto.Entry, inBatch bool) (logRefusal func(), err error) {
+	if r.pendingConfigChange || inBatch {
+		return nil, ErrPendingConfigChange
+	}
+	if !r.hasCommittedEntryAtCurrentTerm() {
+		return nil, ErrConfigChangeLeaderNotReady
+	}
+	return r.validateProposedConfigChange(e.Key, e.Cmd)
+}
+
 // validateProposedConfigChange is the leader's propose-time gate for one
 // EntryConfigChange payload. It decodes the payload and hands it to the full
 // committed-membership validator when a Peer installed one, falling back to the
@@ -2924,8 +2939,10 @@ func (r *raft) validateProposedConfigChange(key uint64, cmd []byte) (logRefusal 
 // a Propose carrying a config change bound on this replica
 // (BindConfigChange). The binding is in-memory and the encoded entry carries
 // ConfigChangeID 0, so forwarding it would let the leader admit it as an
-// unbound change, perhaps after another membership change committed. The
-// whole batch is refused, nothing is forwarded, and the binding is consumed.
+// unbound change, perhaps after another membership change committed. Only
+// that entry is refused and its binding consumed; the other entries of the
+// batch are forwarded to the leader, or refused with NotLeaderError when no
+// leader is known.
 // It matches ErrStaleConfigChange with errors.Is: the caller re-reads the
 // membership and retries, against the current leader.
 var ErrBoundConfigChangeNotLeader = fmt.Errorf("%w: bound config change proposed on a replica that is not the leader", ErrStaleConfigChange)
@@ -4146,8 +4163,9 @@ func (r *raft) handleHeartbeatResp(msg proto.Message) error {
 	// pending ReadIndex requests with ctx <= the response ctx. This is safe
 	// because ctx is monotonically increasing within a term: a heartbeat
 	// response confirming leadership at ctx X also confirms leadership at
-	// all earlier ctx values. Regular heartbeats use ctx=0 and ReadIndex
-	// entries have ctx >= 1, so <= 0 never matches any ReadIndex entry.
+	// all earlier ctx values. A heartbeat sent with no read pending carries
+	// ctx=0 and ReadIndex entries have ctx >= 1, so <= 0 never matches any
+	// ReadIndex entry.
 	//
 	// That reasoning holds only for a context this leader ISSUED. r.readIndexCtx
 	// is the highest one ever assigned in this tenure — becomeLeader zeroes it,
@@ -4853,7 +4871,8 @@ func (r *raft) tickLimiter() {
 // hasCommittedEntryAtCurrentTerm returns true if the leader has committed
 // at least one entry from its current term. Per PhD thesis 6.4, a new
 // leader must commit its no-op entry before serving ReadIndex requests,
-// otherwise the committed index may not reflect the true commit state.
+// otherwise the committed index may not reflect the true commit state. A
+// membership change waits for the same entry (see handleLeaderPropose).
 func (r *raft) hasCommittedEntryAtCurrentTerm() bool {
 	t, err := r.log.term(r.log.committed)
 	if err != nil {
@@ -5247,9 +5266,9 @@ func (r *raft) handleLeaderReadIndex(msg proto.Message) error {
 		return ErrReadIndexOverloaded
 	}
 
-	// Pre-increment so the first ReadIndex ctx is 1, reserving
-	// ctx=0 for regular heartbeats (broadcastHeartbeat). This prevents
-	// regular heartbeat responses from falsely satisfying ReadIndex quorum.
+	// Pre-increment so the first ReadIndex ctx is 1: ctx=0 marks a
+	// heartbeat sent with no read pending (broadcastHeartbeat), so a
+	// response to one never counts toward a read's quorum.
 	r.readIndexCtx++
 	if r.readIndexCtx == 0 {
 		r.readIndexCtx = 1
@@ -6188,8 +6207,8 @@ func (r *raft) rebuildReplicaToBit() error {
 		r.pendingReadIndex[i].ackCount = selfAcks
 	}
 	// Arm a fresh confirmation heartbeat round: responses to the previous
-	// round may have all arrived already (and were just discarded), and
-	// regular heartbeats carry ctx=0 which never confirms ReadIndex.
+	// round may have all arrived already (and were just discarded), and the
+	// next periodic heartbeat may be a whole heartbeat interval away.
 	if len(r.pendingReadIndex) > 0 {
 		r.readIndexBroadcastPending = true
 	}
