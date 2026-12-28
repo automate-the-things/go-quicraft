@@ -35,9 +35,10 @@ import (
 // recovered configuration still names every member, and the receive-side gate
 // simply falls back to the committed ADDRESS — which is the check a wildcard or
 // shared-SAN certificate defeats, and the reason the identity binding exists.
-// So every test here asserts the DISTINGUISHING observable: that a promiscuous
-// certificate is still refused after recovery. A test that asserted only "the
-// membership came back" would pass against the dropped field.
+// So TestSnapshotRecoveryKeepsTheQuorumGateBoundToIdentities asserts the
+// DISTINGUISHING observable: that a promiscuous certificate is still refused
+// after recovery. A test that asserted only "the membership came back" would
+// pass against the dropped field.
 // ---------------------------------------------------------------------------
 
 // identityProtoMembership is a committed configuration carrying identities
@@ -194,9 +195,10 @@ func TestMembershipConvertersPreserveAbsentIdentities(t *testing.T) {
 // backend through the strongest round-trip it supports, and returns the
 // membership a restarting replica would rebuild its configuration from.
 //
-// It walks the real path in both directions: protoMembershipToLogDB is what
-// engine/snapshot_pool uses when a replica snapshots itself, and
-// logdbMembershipToProto is what host.recoverLogReader uses on the way back.
+// protoMembershipToLogDB is what Host.ImportSnapshot uses for the snapshot
+// record it writes (a replica that snapshots itself goes through the engine
+// package's own function of that name), and logdbMembershipToProto is what
+// host.recoverLogReader uses on the way back.
 func recoveredMembership(t *testing.T, ldb logdb.LogDB, reopen func() logdb.LogDB,
 	ms proto.Membership) proto.Membership {
 	t.Helper()

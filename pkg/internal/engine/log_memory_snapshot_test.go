@@ -395,7 +395,7 @@ func TestCompaction_OverheadBoundedByBytes(t *testing.T) {
 	}
 }
 
-// When the host's stored bytes pass half its limit, the shard with the most
+// When the host's stored bytes reach half its limit, the shard with the most
 // stored bytes is asked for a snapshot first, though no shard is at its own
 // trigger. Below half the limit, or with no host limit, nothing is asked.
 func TestSnapshot_HostPressureAsksLargestShardFirst(t *testing.T) {

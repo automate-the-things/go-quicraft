@@ -12,7 +12,7 @@ import (
 )
 
 // TestClusterproof_CheckerDownWindowCarryover: a write and a read begun in
-// one outage and answered in the next count in neither, and the next outage
+// one outage and answered in the next do not count in the next, which
 // still needs operations of its own.
 func TestClusterproof_CheckerDownWindowCarryover(t *testing.T) {
 	h := &harness{t: t}
@@ -165,7 +165,7 @@ func TestClusterproof_CheckerRecoveryDeadline(t *testing.T) {
 	})
 
 	// One replica's probe takes 40s; the others need two of 15s each. One
-	// after another they would take 70s.
+	// after another they would take 100s.
 	run("slow_probe_in_time", func(t *testing.T, h *harness) {
 		var probes [replicas]atomic.Int32
 		probe := func(i int) (snapStatus, error) {

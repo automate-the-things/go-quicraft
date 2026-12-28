@@ -104,7 +104,7 @@ func (r *recordingCollector) RegisterShard(uint64)   { r.note("RegisterShard") }
 func (r *recordingCollector) UnregisterShard(uint64) { r.note("UnregisterShard") }
 
 // TestSafeMetricsCollector_ForwardsEveryMethod pins that each of the 25
-// forwarding methods reaches its OWN inner method.
+// MetricsCollector methods reaches its OWN inner method.
 //
 // The wrapper is 25 near-identical hand-written bodies, which is exactly the
 // shape a copy-paste error survives in: forwarding ObserveCommitLatency to

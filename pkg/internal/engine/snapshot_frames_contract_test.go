@@ -68,7 +68,7 @@ func TestSealSnapshotFrames_SourceErrorReleasesPins(t *testing.T) {
 }
 
 // TestSealSnapshotFrames_SealErrorReleasesPins is the same contract for a
-// failure inside the frame writer, surfacing through Close.
+// failure inside the frame writer, surfacing through Write.
 func TestSealSnapshotFrames_SealErrorReleasesPins(t *testing.T) {
 	barrier := newPinCountBarrier(&failAfterNBarrier{testBarrier: newTestBarrier(7), failAfter: 1})
 	epoch, pins, err := SealSnapshotFrames(barrier, 2, 1, 42,

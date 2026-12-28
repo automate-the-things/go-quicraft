@@ -35,7 +35,7 @@ func TestRequestState_SnapshotGCDuringPending(t *testing.T) {
 	// Complete after release should be a no-op.
 	rs.complete(RequestResult{Value: 42})
 
-	// Channel should not have a result since release drained it.
+	// The channel has no result: complete delivers nothing after Release.
 	select {
 	case result := <-rs.completedC:
 		t.Errorf("unexpected result after release+complete: %+v", result)
@@ -46,8 +46,8 @@ func TestRequestState_SnapshotGCDuringPending(t *testing.T) {
 
 // TestRequestState_PoolRecycleFullLifecycle verifies a full
 // create-complete-release-recycle-create-complete-release cycle on one
-// object. The pinned pool hands the same object back, so every field
-// newRequestState resets is observed on a genuinely recycled object: a
+// object. The pinned pool hands the same object back, so the key, deadline,
+// flags, outstanding count and channels are checked on a recycled object: a
 // plain sync.Pool may return a fresh one, and drops Puts under -race.
 func TestRequestState_PoolRecycleFullLifecycle(t *testing.T) {
 	pool, storage := pinnedStatePool()

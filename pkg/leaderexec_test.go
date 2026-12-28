@@ -517,8 +517,8 @@ func TestExecuteOnLeader_ReplyFromAnEarlierTermIsRejected(t *testing.T) {
 	c.wantRuns(map[uint64][]uint64{5: {1}, 6: {3}})
 }
 
-// TestExecuteOnLeader_RefusalFromAnEarlierTermIsRetried: as above, for every
-// refusal. A handler failure, a missing handler, a busy leader or a "not
+// TestExecuteOnLeader_RefusalFromAnEarlierTermIsRetried: as above, for
+// refusals. A handler failure, a missing handler, a busy leader or a "not
 // leader" from a term the caller's view has already moved past is the answer
 // of a deposed leader. It is discarded, not returned, and the request is
 // retried under the new term.
@@ -855,8 +855,9 @@ func TestExecuteOnLeader_PausedOrSealedLeaderRefuses(t *testing.T) {
 	}
 }
 
-// TestExecuteOnLeader_Preflight covers the checks made before anything is
-// sent or executed.
+// TestExecuteOnLeader_Preflight: an ended context, an unknown shard, an
+// oversized request, and a draining or closed host are refused before anything
+// is sent or executed.
 func TestExecuteOnLeader_Preflight(t *testing.T) {
 	c := newExecCluster(t)
 	c.serve(nil)

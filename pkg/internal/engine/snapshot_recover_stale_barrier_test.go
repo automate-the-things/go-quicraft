@@ -36,7 +36,7 @@ import (
 // line, unwrapped. The barrier changes nothing about the refusal, which is why
 // the engine's stale-recovery decline covers it; the host's handling of the
 // decline lives in hostEngineCallback.OnSnapshotCompleted (see
-// TestOnSnapshotCompleted_DeclinedStaleRecoveryIsNotAShardFailure).
+// TestOnSnapshotCompleted_DeclinedStaleRecoveryIsNotReportedAsRecovered).
 //
 // The positive control in the second half is what makes the first half mean
 // anything: the very same artifact, offered to a state machine that is
@@ -112,10 +112,10 @@ func TestSnapshotPool_StaleRecovery_BarrierArtifact_DeclinedBeforeDecrypt(t *tes
 
 	// ---------------------------------------------------------------------
 	// The stale offer: a replica already past the snapshot is asked to recover
-	// from it. This is the shape a leader's InstallSnapshot takes after a
-	// rejection walk-down drives remote.next below the follower's real
-	// progress -- raft rejects the snapshot itself, but the host queues the
-	// state-machine recovery on DELIVERY, so the pool still sees the request.
+	// from it. The host queues a recovery for an InstallSnapshot raft adopted,
+	// or for a repeated receive of a snapshot already recorded and ahead of the
+	// applied index; the applied index can pass the snapshot before the pool
+	// serves the request.
 	// ---------------------------------------------------------------------
 	const appliedAhead = snapshotIndex + 50
 	recoverSM := newSnapshotTestSnapshotter(0)
@@ -161,8 +161,8 @@ func TestSnapshotPool_StaleRecovery_BarrierArtifact_DeclinedBeforeDecrypt(t *tes
 	}
 
 	// Declining must not have decrypted anything. The canonical artifact is
-	// still ciphertext, and no plaintext scratch sibling was left behind --
-	// the refusal happens before the decrypt step, not after it.
+	// still ciphertext, and no plaintext file was left beside it -- the
+	// refusal happens before the decrypt step, not after it.
 	after, err := os.ReadFile(dataPath)
 	if err != nil {
 		t.Fatalf("re-read snapshot artifact: %v", err)
@@ -199,9 +199,9 @@ func TestSnapshotPool_StaleRecovery_BarrierArtifact_DeclinedBeforeDecrypt(t *tes
 }
 
 // assertNoPlaintextScratch fails if any file in dir other than the canonical
-// data file holds the snapshot's plaintext. The recovery path decrypts to a
-// throwaway SIBLING file, so a decrypt that ran despite the refusal leaves its
-// evidence next to the artifact.
+// data file holds the snapshot's plaintext. The recovery path decrypts to an
+// unlinked scratch file in the replica's snapshot directory, which has no name
+// in dir.
 func assertNoPlaintextScratch(t *testing.T, dir string, plaintext []byte) {
 	t.Helper()
 	entries, err := os.ReadDir(dir)
