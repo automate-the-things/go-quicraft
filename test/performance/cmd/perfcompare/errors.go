@@ -21,7 +21,7 @@ import (
 )
 
 // SystemsFailedError reports that one or more requested benchmark systems
-// produced no results. It exists so a run that drops an engine from the
+// produced no results, or results that could not be saved. It exists so a run that drops an engine from the
 // comparison cannot also exit zero.
 type SystemsFailedError struct {
 	Requested []string
@@ -106,8 +106,8 @@ func (e *MissingResultsError) Error() string {
 	return sb.String()
 }
 
-// DockerRunError reports a failed benchmark container together with the lines
-// of its output that explain why. Attaching the whole captured stdout would bury
+// DockerRunError reports a failed benchmark container, or one whose console log
+// could not be written, together with the lines of its output that explain why. Attaching the whole captured stdout would bury
 // them in hundreds of lines of benchmark rows in which the two lines
 // that mattered were invisible; "docker run failed: exit status 1" on its own
 // says nothing at all.
@@ -143,7 +143,8 @@ func (e *DockerRunError) Error() string {
 	return sb.String()
 }
 
-// Unwrap exposes the underlying exec error.
+// Unwrap exposes the underlying error: the exec error, the console log's error,
+// or both joined.
 func (e *DockerRunError) Unwrap() error { return e.Err }
 
 // maxDiagnosticLines caps the extracted diagnostic so a pathological run cannot

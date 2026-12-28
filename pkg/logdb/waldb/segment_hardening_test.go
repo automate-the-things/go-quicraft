@@ -334,7 +334,7 @@ func TestSegment_FlushWritesOnlyNewBytes(t *testing.T) {
 	}
 
 	// With the watermark, the bytes written are the bytes stored (plus block
-	// padding). Without it the same workload wrote orders of magnitude more.
+	// padding). Without it every flush writes the open block again from its start.
 	logicalSize := int(seg.Size())
 	if total > logicalSize+blockSize {
 		t.Fatalf("wrote %d bytes to persist a %d-byte segment (%.1fx amplification)",
@@ -355,7 +355,7 @@ func TestSegment_FlushWritesOnlyNewBytes(t *testing.T) {
 
 // TestSegment_DiscardPendingResetsFlushWatermark verifies a rollback rewinds
 // the flush watermark with the offsets. If it did not, the next flush would
-// either skip bytes the rollback restored (leaving a hole the recovery scanner
+// either skip bytes written after the rollback (leaving a hole the recovery scanner
 // stops at) or re-write durable ones.
 func TestSegment_DiscardPendingResetsFlushWatermark(t *testing.T) {
 	dir := t.TempDir()
@@ -509,7 +509,7 @@ func writeHoleFixture(t *testing.T, dir string, id uint64, blockSize, records, h
 // reach the same verdict. If it returned on the spot, with
 // ackedDataAfterCorruption and sequenceRegression both left false,
 // replaySegment would report an ordinary torn tail, recovery would truncate the
-// file to the clean prefix and delete every segment above it, and acknowledged
+// file to the clean prefix, and acknowledged
 // committed entries would be destroyed while Open returned nil.
 //
 // A crash cannot produce this layout. Writes are strictly ascending in file

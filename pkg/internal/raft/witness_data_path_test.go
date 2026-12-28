@@ -200,7 +200,6 @@ func TestWitnessDataPath_RestartSeedRepairedByCommittedConfigChange(t *testing.T
 	payload := []byte("full-entry-payload")
 
 	cfg := raftTestCfgPreVote(1, 1, false)
-	cfg.CheckQuorum = config.BoolPtr(false)
 
 	lr := newTestLogReader(nil, proto.State{})
 	// The restart seed: replica 4 is a WITNESS, but the members map the

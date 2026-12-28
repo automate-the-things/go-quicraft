@@ -17,8 +17,8 @@
 // Real network partitions, as opposed to the process kills the rest of the
 // suite calls partitions.
 //
-// Every other "partition" test in this package calls stopNode, which is a
-// process kill. A killed node holds no leadership belief, answers nothing, and
+// The "partition" tests built without quicraft_netfault call stopNode, which is
+// a process kill. A killed node holds no leadership belief, answers nothing, and
 // returns with cold in-memory state. It cannot be a LIVE leader that a quorum
 // has moved on without — which is the single most dangerous configuration in
 // Raft and the one these tests exist to construct.
@@ -108,8 +108,8 @@ func (c *testCluster) partition(groupA, groupB []int) {
 	c.t.Logf("partitioned %v | %v", groupA, groupB)
 }
 
-// healNetwork removes every injected fault. Registered with t.Cleanup by
-// requireFaultInjection, because the injector state is process-global and a
+// healNetwork removes every injected fault. requireFaultInjection registers
+// the same netfault.Heal with t.Cleanup, because the injector state is process-global and a
 // partition left standing leaks into the next test.
 func (c *testCluster) healNetwork() {
 	netfault.Heal()
@@ -140,10 +140,10 @@ func requireFaultInjection(t *testing.T, wantAtLeast int) {
 // cluster that is entirely alive and will reconverge into split-brain when the
 // partition heals.
 //
-// n=4 is chosen deliberately. It is the smallest size where n/2 and n/2+1 give
-// different answers for an even split, so the mutation is visible here and
-// nowhere else. Killing nodes cannot express this at all: stopping 2 of 4
-// leaves 2 alive that legitimately cannot form a quorum for a different reason.
+// n=4 is chosen deliberately. An even split leaves each side exactly n/2
+// replicas, which satisfies a quorum of n/2 but not one of n/2+1, so the
+// mutation is visible on both sides. Killing nodes cannot express this at all:
+// stopping 2 of 4 leaves only one side alive.
 func TestNetPartition_TwoOfFourCannotElect(t *testing.T) {
 	cluster := newTestCluster(t, 4)
 	defer cluster.close()
@@ -246,7 +246,7 @@ func TestNetPartition_DeposedLeaderStaysAliveAndCannotCommit(t *testing.T) {
 	t.Logf("majority elected node[%d]", newLeader)
 
 	// The isolated old leader must not be able to commit. It may still report
-	// itself leader for up to an election timeout; committing is the violation.
+	// itself leader for up to two election timeouts; committing is the violation.
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	//quicraft:direct-propose the isolated deposed leader IS the subject: it must not commit
 	_, err := cluster.hosts[oldLeader].SyncPropose(ctx, 1,

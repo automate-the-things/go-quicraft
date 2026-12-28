@@ -13,9 +13,10 @@ import (
 
 // TestPreviousCandidate: previous-candidate.sh names the release
 // release-gates.yml's upgrade gate and make release-candidate start from: the
-// newest vX.Y.Z, vX.Y.Z-rc.N or vX.Y.Z-alpha tag below the released tag in
+// newest vX.Y.Z or vX.Y.Z-rc.N tag, never an alpha, below the released tag in
 // semver order (never text order) at another commit, and fails when there
-// is none (#1512). A tag not made yet is placed by its <commit> argument.
+// is none (#1512). An alpha, or a target at or before v1.0.0-rc.2, has no base
+// line and passes. A tag not made yet is placed by its <commit> argument.
 func TestPreviousCandidate(t *testing.T) {
 	// A setting the caller's environment passes to git must not reach the
 	// fixture's git or the selector: every case below runs with one set.
@@ -40,7 +41,7 @@ func TestPreviousCandidate(t *testing.T) {
 	git("init", "-q")
 	// Each group of tags is at one commit, in this order; the last commit
 	// is untagged. Text order differs from version order: rc.10 sorts
-	// before rc.9, -alpha before -rc.N and v1.1.0 before v1.1.0-rc.9.
+	// before rc.9 and v1.1.0 before v1.1.0-rc.9.
 	for _, tags := range [][]string{
 		{"v0.9.0-rc.1"},
 		{"v0.9.0"},

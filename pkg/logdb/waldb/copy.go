@@ -32,9 +32,9 @@ func copySnapshot(ss logdb.Snapshot) logdb.Snapshot {
 }
 
 // copyMembership returns a deep copy of m: every map is cloned so the stored
-// membership never aliases the caller's. A nil map stays nil, so a round-trip
-// does not manufacture empty maps where the caller had none — which the
-// encoders distinguish.
+// membership never aliases the caller's. A nil map stays nil, so a copy
+// does not manufacture empty maps where the caller had none. The record
+// encoders do not keep the difference: replay returns empty maps.
 //
 // Identities and RemovedIdentities are cloned like the rest, and dropping
 // either would be worse than an aliasing bug: they are the authorization state

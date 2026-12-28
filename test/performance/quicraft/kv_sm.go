@@ -36,15 +36,17 @@ const (
 	opGet byte = 0x02
 )
 
-// proposalBytes is the total wire size of every proposed KV command. It is
-// fixed at 128 bytes and shared by all benchmarked engines (QuicRaft,
-// Dragonboat, etcd, OpenRaft) so each Raft log entry carries an identical
-// payload, keeping the comparison apples-to-apples.
+// proposalBytes is the total wire size of every measured KV command; the
+// setup warmup proposes smaller ones. It is fixed at 128 bytes and shared by
+// all benchmarked engines (QuicRaft, Dragonboat, etcd, OpenRaft) so each
+// measured Raft log entry carries a payload of the same size, keeping the
+// comparison apples-to-apples.
 const proposalBytes = 128
 
 // makeKVCmd builds a Put command whose total wire size is exactly
 // proposalBytes by padding the value to fill the space remaining after the
-// 3-byte header and the key.
+// 3-byte header and the key. A key longer than proposalBytes-3 gets an empty
+// value and makes the command larger.
 func makeKVCmd(key []byte) []byte {
 	valLen := proposalBytes - 3 - len(key)
 	if valLen < 0 {
@@ -125,9 +127,10 @@ func (s *quicraftKVSM) Update(_ context.Context, entries []qsm.Entry, results []
 	return nil
 }
 
-// BytesLookup implements sm.NALookup for zero-allocation reads.
-// The RSM adapter detects this interface and routes stale reads through
-// the fast path, avoiding the Lookup fallback and interface{} boxing.
+// BytesLookup implements sm.NALookup. It returns the stored slice, not a copy.
+// The RSM adapter detects this interface and routes linearizable and stale
+// reads with a []byte key through it, avoiding the Lookup fallback; SyncRead
+// and StaleRead still return the value as an interface{}.
 func (s *quicraftKVSM) BytesLookup(key []byte) ([]byte, error) {
 	s.mu.RLock()
 	v := s.data[string(key)]
@@ -215,7 +218,7 @@ func (s *quicraftKVSM) RecoverFromSnapshot(_ context.Context, r io.Reader, _ <-c
 	return nil
 }
 
-// Close releases resources.
+// Close does nothing; the state machine holds only memory.
 func (s *quicraftKVSM) Close(_ context.Context) error {
 	return nil
 }
