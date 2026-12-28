@@ -931,6 +931,20 @@ encrypted but no barrier is configured or it is sealed; the export fails rather
 than emitting ciphertext), `ErrShardBarrierUnresolved`, `ErrCanceled` /
 `ErrTimeout` when `ctx` ends, plus barrier decryption, file and `w` errors.
 
+#### ExportLostReplica
+
+```go
+func ExportLostReplica(ctx context.Context, cfg LostExportConfig) (DataLossAdmission, error)
+```
+
+A package function for a shard without a healthy voter. It reads the store of a
+stopped, lost replica, starts nothing, and writes an artifact `ImportSnapshot`
+takes under a new replica ID. The artifact ends at the last entry the store proves,
+so it can lack acknowledged writes. A replica that must not be exported is refused
+with `*LostExportError`. The fields, the record of the admission and every error
+are in [Snapshots](../snapshots/api.md#export-a-lost-replica); the steps are in its
+[user guide](../snapshots/user.md#export-a-lost-replica).
+
 #### ImportSnapshot
 
 ```go
@@ -1032,6 +1046,9 @@ of the lost shard, do not remove its data yet: its log may hold the last copy of
 a committed write. Remove it only at step 6 of the runbook, after the artifact is
 shown to cover every survivor's stored log and the restored data has been read
 back.
+
+When no survivor is healthy, there is nothing to export from a running shard. Make
+the artifact with [ExportLostReplica](#exportlostreplica) instead of step 1.
 
 Follow every step of the full
 [quorum-loss runbook](engineering.md#runbook-recovering-a-shard-that-has-lost-quorum):
@@ -2418,6 +2435,7 @@ Each type below implements `error`; those with an `Err` field implement
 | `ImportSnapshotOutOfDateError` | `ShardID`, `ReplicaID`, `Index`, `Recorded` | matches `logdb.ErrSnapshotOutOfDate` |
 | `ImportMembershipInvalidError` | `ShardID`, `ReplicaID`, `Reason` | see [ImportSnapshot](#importsnapshot) |
 | `ImportMembershipUnsafeError` | `ShardID`, `ReplicaID`, `Reason` | `WithImportMembership` named more replicas than the importing one, or the replica's log goes past the snapshot. Nothing is written. Matches `ErrImportMembershipUnsafe`; see [ImportSnapshot](#importsnapshot) |
+| `LostExportError` | `ShardID`, `ReplicaID`, `Refusal`, `Err` | `ExportLostReplica` refused the replica and left no artifact. Matches the cause in `Err`, such as `ErrDirLocked`; see [ExportLostReplica](#exportlostreplica) |
 | `ImportWireVersionError` | `ShardID`, `ReplicaID`, `WireVersion`, `Local` | The artifact's membership commits a wire version outside `Local`, this host's `WireWindow`. Nothing is written. Matches `proto.ErrUnsupportedVersion` |
 | `WireVersionMismatchError` | `ShardID`, `From`, `PeerBinVer`, `PeerMaxBinVer`, `HasPeerMaxBinVer`, `Local`, `Source`, `Frame`, `PeerFrameVersion`, `LocalFrameCurrent`, `LocalFramePrevious` | A peer's wire versions are outside `Local`, this host's `WireWindow`, so its batches are dropped until it comes back inside. Logged at WARN; no `Host` method returns it. `HasPeerMaxBinVer` is false when the batch was too short to carry `PeerMaxBinVer`. When the transport refused the traffic, `Source` is the peer's address and `ShardID` and `From` are 0; `Frame` is true when the frame header's version was refused, and only then are the last three fields set. Matches `proto.ErrUnsupportedVersion` |
 | `NextWireWindowOutsideTestError` | none | `NewHost` with `WithNextWireWindow` outside a test binary |
