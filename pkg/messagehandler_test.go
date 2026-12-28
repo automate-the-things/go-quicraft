@@ -646,7 +646,6 @@ func TestBuildTransportConfig_MapsAllFields(t *testing.T) {
 		ListenAddress: "0.0.0.0:4001",
 		DeploymentID:  42,
 		TransportConfig: config.TransportConfig{
-			Enable0RTT:                    true,
 			StreamPoolSize:                32,
 			MaxStreamPoolSize:             512,
 			MaxSnapshotReceiveRate:        100 * 1024 * 1024,
@@ -666,9 +665,6 @@ func TestBuildTransportConfig_MapsAllFields(t *testing.T) {
 	}
 	if tc.DeploymentID != 42 {
 		t.Fatalf("DeploymentID: got %d, want %d", tc.DeploymentID, 42)
-	}
-	if tc.Enable0RTT != true {
-		t.Fatal("Enable0RTT: got false, want true")
 	}
 	if tc.StreamPoolSize != 32 {
 		t.Fatalf("StreamPoolSize: got %d, want %d", tc.StreamPoolSize, 32)

@@ -24,6 +24,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jeremyhahn/go-quicraft/test/applyorder"
 	"github.com/jeremyhahn/go-quicraft/test/electionbudget"
 )
 
@@ -91,7 +92,7 @@ func waitForUnanimousLeader(t *testing.T, c *testCluster, shardID uint64, timeou
 // TestIntegration_LeaderStaysLeaderUnderSustainedLoad asserts that a healthy
 // leader is not superseded while it is doing its job.
 //
-// Nothing in this suite covered the negative: that no election happens. An
+// This is the suite's test of the negative: that no election happens. An
 // election is not free — every replica stops serving for the duration, every
 // in-flight proposal is refused or delayed, and the new leader has to commit a
 // no-op before it can answer a read. A cluster that re-elects under its own
@@ -99,10 +100,10 @@ func waitForUnanimousLeader(t *testing.T, c *testCluster, shardID uint64, timeou
 // test that only ever waits for "a" leader to exist.
 //
 // The assertion is on the TERM, not just the leader ID. Term is the only
-// direct evidence that no election was attempted: a shard can churn through
+// direct evidence that no election was held: a shard can churn through
 // elections and come back to the same replica, which a leader-ID-only check
 // reads as stability. Every node is sampled, not just the leader, because a
-// follower whose election timer fires bumps the term everywhere it can reach.
+// follower that campaigns bumps the term everywhere it can reach.
 //
 // The write floor at the end is what stops this from passing vacuously: with
 // no traffic at all, a leader trivially remains leader, and this test would be
@@ -125,8 +126,6 @@ func TestIntegration_LeaderStaysLeaderUnderSustainedLoad(t *testing.T) {
 	t.Run("Control_ClosedLeaderAdvancesTerm", testClosedLeaderAdvancesTerm)
 }
 
-// settledShard is a three-node shard whose every node names the same leader
-// in the same term, after an entry committed in that term.
 // worstRecordedFreeze is the longest a running goroutine of this suite has
 // been seen frozen by the host's scheduler: per-send and per-receive
 // timestamps on a 24-core box at load ~200 recorded freezes of 0.37s to 1.6s,
@@ -193,6 +192,8 @@ func startStableShard(c *testCluster, shardID uint64) []*smTracker {
 	return trackers
 }
 
+// settledShard is a three-node shard whose every node names the same leader
+// in the same term, after an entry committed.
 type settledShard struct {
 	cluster  *testCluster
 	trackers []*smTracker
@@ -236,7 +237,8 @@ func settleShard(t *testing.T, shardID uint64) settledShard {
 type leadershipWatch struct {
 	samples int
 	// forgotten is a node naming no leader at the baseline term: its election
-	// timer fired and it is a pre-candidate.
+	// timer fired and it is a pre-candidate, or it led and stepped down
+	// without a quorum.
 	forgotten *leaderView
 	// termAdvanced is a node at a term other than the baseline: a replica
 	// campaigned. termAdvancedAt is when, from the start of the watch.
@@ -295,8 +297,8 @@ func testLeaderHoldsTermUnderLoad(t *testing.T) {
 		numWriters = 4
 		// writesPerWriterSecond is the write floor's rate, deliberately well
 		// under the measured one: 5/4 committed writes per writer-second,
-		// where the linearizability suite records 5-19 per client-second
-		// against this configuration. A run that stalled entirely cannot
+		// where the linearizability suite records 5.5-25.8 per client-second
+		// on its own harness. A run that stalled entirely cannot
 		// clear it; a healthy one clears it by four times or more.
 		writesPerWriterSecondNum, writesPerWriterSecondDen = 5, 4
 	)
@@ -324,7 +326,7 @@ func testLeaderHoldsTermUnderLoad(t *testing.T) {
 				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 				//quicraft:direct-propose pinned to the baseline leader on purpose: the term assertion is the subject
 				_, err := s.cluster.hosts[s.leaderIdx].SyncPropose(ctx, shardID,
-					encodeKVPut(fmt.Sprintf("load-%d-%d", writer, n), "v"))
+					applyorder.EncodeKVPut(fmt.Sprintf("load-%d-%d", writer, n), "v"))
 				cancel()
 				if err == nil {
 					committed.Add(1)
@@ -370,16 +372,17 @@ func testLeaderHoldsTermUnderLoad(t *testing.T) {
 }
 
 // testClosedLeaderAdvancesTerm is the control for testLeaderHoldsTermUnderLoad:
-// the same watch, with the leader's host closed partway through the window. A
-// closed leader sends nothing, so the survivors' election timers fire and one
-// of them campaigns; the watch must report that term change, and if it never
+// the same watch, with the leader's host closed partway through the window.
+// Close hands leadership to another voter, which campaigns in a new term; if
+// the hand-off does not finish, the survivors' election timers fire and one
+// of them campaigns. The watch must report that term change, and if it never
 // does, the load subtest's "no term change" proves nothing.
 func testClosedLeaderAdvancesTerm(t *testing.T) {
 	const (
 		shardID    = uint64(1)
 		closeAfter = time.Second
 	)
-	// After the close, the survivors need up to one randomised election
+	// If Close's hand-off does not finish, the survivors need up to one randomised election
 	// timeout to stop expecting the leader (stableElectionRound bounds it)
 	// and one more round for the election that advances the term.
 	controlWindow := closeAfter + 2*stableElectionRound
@@ -507,8 +510,8 @@ func TestIntegration_LeadershipTransfer_MovesLeadershipToTheChosenReplica(t *tes
 // still reports IsLeader after stepping down will be selected as leader by
 // every client, dashboard and test helper that asks it; if it also still
 // accepts leader-only operations, it is issuing decisions for a term that
-// belongs to someone else. The suite had no assertion anywhere that leadership
-// is ever RELINQUISHED — only that it is acquired.
+// belongs to someone else. This is the suite's test that leadership is
+// RELINQUISHED, not only acquired.
 //
 // The stepped-down replica must remain a fully working follower: it knows who
 // leads now, it holds the data, and it refuses only the operations that require

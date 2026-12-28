@@ -2,7 +2,7 @@
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg/internal/transport`,
 > `pkg/internal/transport/revocation`, `pkg/internal/registry`,
-> `pkg/internal/netaddr` · Last verified: 2026-12-23
+> `pkg/internal/netaddr` · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 ## The problem
@@ -23,9 +23,8 @@ QUIC 1.0 (RFC 9000) gives:
 
 - **Multiplexed streams**, so one stalled shard does not head-of-line-block
   the others. This is the reason for the choice; the rest is a bonus.
-- **Built-in TLS 1.3.** Members resume no TLS session, so there is no 0-RTT:
-  `Enable0RTT` is still accepted, and still requires `MTLSConfig`, but has no
-  effect.
+- **Built-in TLS 1.3.** Early data (0-RTT) is not available: members resume no
+  TLS session, and no setting enables it.
 - **Stream 0 reserved for heartbeats**, pre-opened per connection and reused
   across ticks. Heartbeats also ride a separate priority channel that the
   peer's one send worker drains ahead of data and again after every data frame
@@ -251,7 +250,8 @@ between members (no tickets, no client session cache), so every handshake is
 checked, a reconnect included; a reconnect costs one certificate flight and one
 handshake signature per side. Live connections are re-checked on the 30 s
 cleanup tick, so a certificate revoked after admission loses its session
-within one tick.
+within one tick of the checker learning of it: at the next CRL reload, or when
+a cached OCSP answer expires.
 
 ### Memory is budgeted before it is committed
 
@@ -278,8 +278,9 @@ A peer must not be able to make this process allocate by asserting a size.
 The transport calls code it does not own at these points: a `slog` handler, an
 `EventListener` callback (including the revocation `OnCertRevoked`
 notification), a `MetricsCollector`, the host's identity resolver and refusal
-callbacks, and the `PeerVerifier` hook, which runs
-during connection setup on a contained goroutine. None of it runs between a state change
+callbacks, the `PeerVerifier` hook, which runs
+during connection setup on a contained goroutine, and the `AdmissionCheck`,
+which runs on a contained goroutine before an inbound connection exists. None of it runs between a state change
 and the cleanup that settles it, because a panic or `runtime.Goexit` there would
 skip that cleanup and leave a slot taken, a dead connection pooled or a lock
 held. Structural work finishes first. Diagnostics on a path that still has work
@@ -416,7 +417,8 @@ unexported `crypto/tls.aeadAESGCMTLS13`. Three consequences:
   [golang/go#79219](https://github.com/golang/go/issues/79219) and the pending
   `NewGCMForQUIC` constructor; when the standard library exports one, the
   linkname goes away. A toolchain bump is something to re-measure this gate
-  against, which `make verify-fips` does on every nightly run.
+  against, which `make verify-fips` does in the merge queue and on a weekly
+  schedule.
 
 go-quicraft requires `quic-go` v0.67.0. The dispatch, the linkname and the `go`
 directive above are that version's.

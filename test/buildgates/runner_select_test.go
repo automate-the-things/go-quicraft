@@ -20,5 +20,6 @@ import "testing"
 const runnerSelectTests = "testdata/runner-select-tests.py"
 
 func TestRunnerSelectStepPicksPool(t *testing.T) {
+	t.Parallel()
 	runTemplateTests(t, runnerSelectTests)
 }

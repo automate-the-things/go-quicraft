@@ -20,11 +20,14 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+
+	"github.com/jeremyhahn/go-quicraft/test/applyorder"
 )
 
 // stressWrite is one key/value pair whose proposal COMMITTED AND APPLIED on
-// the leader. Only these are asserted on afterwards: a proposal that was
-// merely accepted into the pipeline proves nothing about replication.
+// the replica it was submitted to. Only these are asserted on afterwards: a
+// proposal that was merely accepted into the pipeline proves nothing about
+// replication.
 type stressWrite struct {
 	key   string
 	value string
@@ -32,7 +35,8 @@ type stressWrite struct {
 
 // TestStress_MultiNode_ConcurrentProposals verifies that concurrent
 // proposals from multiple goroutines to a multi-node cluster leader
-// are all replicated without loss.
+// commit, at least 90% of them, and that every committed one is
+// replicated without loss.
 //
 // Two things make this test non-vacuous. First, the success floor is
 // proportional to the configured workload rather than "at least one": a run
@@ -75,17 +79,16 @@ func TestStress_MultiNode_ConcurrentProposals(t *testing.T) {
 
 				// tryProposeToLeader waits for the apply result, so a bare
 				// accepted-but-never-committed proposal is not counted as a
-				// success. It also re-resolves the leader per attempt: pinning
-				// the index sampled before the goroutines started sent every
-				// write to a deposed replica after any re-election, which
-				// failed the 90% floor below on a cluster that was never
-				// faulted.
+				// success. It also re-resolves the leader per attempt and
+				// retries a not-leader rejection until defaultTimeout, so a
+				// re-election does not by itself count against the 90% floor
+				// below.
 				//
 				// Recorded, not t.Fatal'd: this runs off the test goroutine,
 				// where t.Fatal only calls runtime.Goexit on this goroutine and
 				// lets the test continue with partial results. Failures are
 				// reported by the test goroutine after wg.Wait below.
-				_, propErr := tryProposeToLeader(cluster, 1, encodeKVPut(key, value), defaultTimeout)
+				_, propErr := tryProposeToLeader(cluster, 1, applyorder.EncodeKVPut(key, value), defaultTimeout)
 				if propErr != nil {
 					mu.Lock()
 					failures = append(failures, fmt.Sprintf("%s: propose: %v", key, propErr))
@@ -142,7 +145,8 @@ func TestStress_MultiNode_ConcurrentProposals(t *testing.T) {
 			},
 		)
 
-		// Re-assert individually so a divergence names the offending key.
+		// The wait above fails on a missing or different value without naming
+		// the key. This names a key that is lost or changed after the wait.
 		for _, w := range committedWrites {
 			assertSMHasExact(t, nodeSM, fmt.Sprintf("node[%d]", i), w.key, w.value)
 		}

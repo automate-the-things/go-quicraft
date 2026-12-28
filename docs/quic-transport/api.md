@@ -64,8 +64,8 @@ Zero-valued fields take the defaults below (`SetDefaults`).
 | `MaxDecompressedSize` | `uint32` | 16 MB | Snappy decompression ceiling; must equal the transport's frame size, any other value is rejected |
 | `SendBatchMaxSize` | `int` | 64 KB | initial capacity of pooled send buffers; it does not cap a batch |
 | `UDPRecvBufSize` / `UDPSendBufSize` | `int` | 7 MB each | socket buffers. Zero takes the default. A negative value skips go-quicraft's own `setsockopt`, but `quic-go` still tries to raise a smaller buffer to 7 MiB, so these settings are useful only to ask for more. |
-| `Enable0RTT` | `bool` | false | No effect: early data needs a resumed TLS session and members resume none. Still accepted, and still requires `MTLSConfig`; the receive path still refuses message frames and snapshots that arrive over 0-RTT. |
 | `DisableCompression` | `bool` | false | turn off Snappy for message frames (benchmarking) |
+| `AdmissionCheck` | `AdmissionCheck` | nil | asked for every new inbound connection before its TLS handshake; an error refuses it. See [Admission check](#admission-check) |
 | `TransportDisabled` | `bool` | false | set by `WithoutTransport()`; skips mTLS validation and does not build the transport |
 
 ### `MTLSConfig`
@@ -188,6 +188,46 @@ does not stop the host. `ErrNoCRLForIssuer` reads `revocation: no loaded CRL is
 signed by the certificate's issuer; revocation status unknown`; `ErrCRLStale`
 reads `revocation: no fresh CRL loaded; revocation status unknown`.
 
+### Admission check
+
+`TransportConfig.AdmissionCheck` sets the host's one admission check. It
+decides which addresses may start a TLS handshake with this host.
+
+```go
+type AdmissionCheck interface {
+	AdmitConnection(remote net.Addr) error
+}
+```
+
+The transport asks it for every new inbound connection, before any TLS work. A
+nil error lets the handshake start. An error refuses the connection: the dialer
+gets the QUIC error `CONNECTION_REFUSED`, and the error's text is neither sent
+nor logged. A check that panics or calls `runtime.Goexit` refuses the
+connection too, and the transport logs at most one such line every 10 seconds.
+Connections this host dials are not asked about. Without a check, every address
+gets a handshake.
+
+- **It is a filter, not authentication.** `remote` is the source address of a
+  UDP packet, which the transport does not validate first and a sender can
+  forge. Every admitted connection still passes mTLS, identity binding and the
+  connection limits.
+- **`remote` is a `*net.UDPAddr`.** A member dials from the UDP socket it
+  listens on, so without address translation in between it is that member's
+  listen address.
+- **It must return fast and do no I/O.** The transport makes one call at a time
+  and accepts no other new connection until it returns. Packets of new
+  connections wait in a bounded queue and are dropped when it is full.
+  Established connections do not wait, but closing the host does.
+- **It can be asked more than once for one attempt.** A refusal is not
+  remembered, so each further packet that would start the connection is asked
+  about again. The first call can come before `NewHost` has returned. A value
+  shared by several hosts must be safe for concurrent use.
+- **Use a pointer or another comparable type**, so that `TransportConfig`
+  values can still be compared with `==`.
+
+It has no effect on a host without a transport. See
+[the usage guide](user.md#task-refuse-connections-before-the-handshake).
+
 ### Peer verification
 
 `quicraft.WithPeerVerifier(v quicraft.PeerVerifier) quicraft.HostOption` sets
@@ -266,7 +306,7 @@ snapshot being sent to it is aborted and sent again. See
 | `EventListener.OnConnectionFailed` | an outbound dial failed after its address resolved, including TLS refusals, a peer presenting the wrong identity and a peer the peer-verification exchange refused; or, with a nil `Err`, the 30-second sweep found an established outbound connection dead. An address that does not resolve gives no event. A loss that a send notices first is followed by a re-dial without this event |
 | `quicraft.ErrInvalidNodeIdentity` | `Host.CloseMemberConnections` was given a string that is not `"spki:"` and 64 hex digits |
 | `quicraft.ErrNilPeerVerifier`, `quicraft.ErrPeerVerifierWithoutTransport` | `NewHost` was given `WithPeerVerifier(nil)`, or the option on a host without a transport |
-| `EventListener.OnPeerVerificationFailed` (`ConnectionInfo.Err` is a `*quicraft.PeerVerificationError`, matching `quicraft.ErrPeerVerification`) | the peer-verification exchange refused a peer, inbound or outbound; `Reason` names the step (`PeerVerificationNoProof`, `PeerVerificationHookRefused`, `PeerVerificationProveFailed`, `PeerVerificationProofTooLarge`, `PeerVerificationUnknownVersion`, `PeerVerificationTimedOut`, `PeerVerificationRefusedByPeer`, `PeerVerificationZeroRTT`, `PeerVerificationNoBinding`) and `Err` the cause, the hook's own error included. The connection is closed with application code `0xA`, and none of the peer's Raft messages is processed. |
+| `EventListener.OnPeerVerificationFailed` (`ConnectionInfo.Err` is a `*quicraft.PeerVerificationError`, matching `quicraft.ErrPeerVerification`) | the peer-verification exchange refused a peer, inbound or outbound; `Reason` names the step (`PeerVerificationNoProof`, `PeerVerificationHookRefused`, `PeerVerificationProveFailed`, `PeerVerificationProofTooLarge`, `PeerVerificationUnknownVersion`, `PeerVerificationTimedOut`, `PeerVerificationRefusedByPeer`, `PeerVerificationNoBinding`) and `Err` the cause, the hook's own error included. The connection is closed with application code `0xA`, and none of the peer's Raft messages is processed. |
 
 Host-level errors and the full vocabulary are in
 [`../multi-group-host/api.md`](../multi-group-host/api.md).

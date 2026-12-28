@@ -92,6 +92,8 @@ func TestShardHealth_Values(t *testing.T) {
 		{ShardLagging, 2},
 		{ShardUnloaded, 3},
 		{ShardError, 4},
+		{ShardRecovering, 5},
+		{ShardSnapshotting, 6},
 	}
 
 	for _, tc := range tests {

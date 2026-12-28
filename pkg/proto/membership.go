@@ -354,13 +354,14 @@ func (m *Membership) Size() int {
 // not accept back.
 //
 // A limit enforced on READ only would let MarshalTo produce bytes UnmarshalFrom
-// refuses — and for Membership that is reachable through a legal API call with a DURABLE consequence, not merely an
+// refuses — and for Membership that would have a DURABLE consequence, not merely an
 // asymmetry in a codec. Host.StartShard copies the caller's members map
-// straight into Addresses, raft.BuildInitialMembershipEntry marshals it
-// unchecked, and the result is committed as the EntryInitialMembership at log
-// index 1. The next start decodes that entry, getMap refuses the oversized
-// value, and the error propagates: StartShard aborts permanently, on data the
-// shard itself wrote. "Durable but unreadable" is the failure
+// straight into Addresses, raft.BuildInitialMembershipEntry marshals it,
+// and the result is committed as the EntryInitialMembership at log
+// index 1. Were an oversized value written there, the next start would decode
+// that entry, getMap would refuse it, and StartShard would abort permanently,
+// on data the shard itself wrote. StartShard checks the map first as well.
+// "Durable but unreadable" is the failure
 // waldb.checkMembershipSize already exists to prevent on its own layout; this
 // is the same rule on this one.
 //
@@ -442,7 +443,8 @@ func (m *Membership) MarshalTo(buf []byte) (int, error) {
 // membershipFormatVersion, the read set's one member in v1.0) if the version
 // byte is outside the read set, ErrBufferTooSmall on
 // truncated input, ErrTooManyMembershipEntries if any map count exceeds the
-// limit, or ErrAddressTooLong if any address string exceeds MaxAddressLength.
+// limit, ErrDuplicateMapKey if a map repeats a replica ID, or
+// ErrAddressTooLong if any address or identity string exceeds MaxAddressLength.
 //
 // It is ALL OR NOTHING. Decoding runs into a local value and the receiver is
 // assigned only on success, so a failure at any point leaves m exactly as it

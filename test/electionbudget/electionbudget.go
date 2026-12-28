@@ -109,12 +109,13 @@ const FailoverRounds = 20
 // LeaderElection is the budget for a freshly started shard to produce its
 // FIRST leader. See ColdStartRounds for the derivation.
 //
-// It is a SETUP budget and nothing else. Every one of its call sites waits on
+// It is a SETUP budget. Most of its call sites wait on
 // a shard started moments earlier, before the test's subject is reached, so a
-// test that exhausts it has asserted nothing at all, so the budget must be
+// test that exhausts it there has asserted nothing at all, so the budget must be
 // right rather than merely wide. A wait for a SUBSEQUENT
 // leader, after one has been stopped or partitioned away, is a different
-// question and takes Failover.
+// question and has its own budget, Failover; the raft suite, which derives no
+// Failover budget, bounds those waits with this one too.
 //
 // It is LARGER than Failover even though the names suggest the opposite. A
 // cold start is the HARDER of the two

@@ -36,12 +36,14 @@ const (
 // repairCrashFS is the crash file system as one process sees it: once power
 // is cut (cut), every later call fails, because the process that was running
 // the repair is gone with the power. It can also fail one file's Truncate,
-// Sync or Remove, to drive the repair's error paths.
+// Sync, Close or Remove, to drive the repair's error paths. A failed Close is
+// only that of a handle that cut the file and synced the cut.
 type repairCrashFS struct {
 	*crashFS
 	dead       atomic.Bool
 	failTrunc  map[string]error
 	failSync   map[string]error
+	failClose  map[string]error
 	failRemove map[string]error
 	failStat   map[string]error
 }
@@ -51,6 +53,7 @@ func newRepairCrashFS(cfs *crashFS) *repairCrashFS {
 		crashFS:    cfs,
 		failTrunc:  make(map[string]error),
 		failSync:   make(map[string]error),
+		failClose:  make(map[string]error),
 		failRemove: make(map[string]error),
 		failStat:   make(map[string]error),
 	}
@@ -63,6 +66,18 @@ func (r *repairCrashFS) cut() {
 	r.Crash()
 }
 
+// wrap gives f the failures set for name.
+func (r *repairCrashFS) wrap(name string, f File) File {
+	path := filepath.Clean(name)
+	return &repairCrashFile{
+		File:     f,
+		fs:       r,
+		truncErr: r.failTrunc[path],
+		syncErr:  r.failSync[path],
+		closeErr: r.failClose[path],
+	}
+}
+
 func (r *repairCrashFS) OpenFile(name string, flag int, perm fs.FileMode) (File, error) {
 	if r.dead.Load() {
 		return nil, errCrashedFS
@@ -71,8 +86,7 @@ func (r *repairCrashFS) OpenFile(name string, flag int, perm fs.FileMode) (File,
 	if err != nil {
 		return nil, err
 	}
-	path := filepath.Clean(name)
-	return &repairCrashFile{File: f, fs: r, truncErr: r.failTrunc[path], syncErr: r.failSync[path]}, nil
+	return r.wrap(name, f), nil
 }
 
 func (r *repairCrashFS) Open(name string) (File, error) {
@@ -83,8 +97,7 @@ func (r *repairCrashFS) Open(name string) (File, error) {
 	if err != nil {
 		return nil, err
 	}
-	path := filepath.Clean(name)
-	return &repairCrashFile{File: f, fs: r, truncErr: r.failTrunc[path], syncErr: r.failSync[path]}, nil
+	return r.wrap(name, f), nil
 }
 
 func (r *repairCrashFS) MkdirAll(path string, perm fs.FileMode) error {
@@ -133,6 +146,10 @@ type repairCrashFile struct {
 	fs       *repairCrashFS
 	truncErr error
 	syncErr  error
+	closeErr error
+	// cut is set by a Truncate that worked, cutSynced by a Sync after it.
+	cut       bool
+	cutSynced bool
 }
 
 func (f *repairCrashFile) Truncate(size int64) error {
@@ -142,7 +159,11 @@ func (f *repairCrashFile) Truncate(size int64) error {
 	if f.truncErr != nil {
 		return f.truncErr
 	}
-	return f.File.Truncate(size)
+	if err := f.File.Truncate(size); err != nil {
+		return err
+	}
+	f.cut = true
+	return nil
 }
 
 func (f *repairCrashFile) Sync() error {
@@ -152,7 +173,21 @@ func (f *repairCrashFile) Sync() error {
 	if f.syncErr != nil {
 		return f.syncErr
 	}
-	return f.File.Sync()
+	if err := f.File.Sync(); err != nil {
+		return err
+	}
+	f.cutSynced = f.cut
+	return nil
+}
+
+func (f *repairCrashFile) Close() error {
+	if err := f.File.Close(); err != nil {
+		return err
+	}
+	if f.cutSynced {
+		return f.closeErr
+	}
+	return nil
 }
 
 // loadIntoCrashFS copies the tree at root into a new crash file system with
@@ -348,6 +383,9 @@ func TestRepair_CrashPoints(t *testing.T) {
 		at   func(c *repairCrashCase, op crashOp, path string) bool
 		// after checks the post-crash image before the repair is re-run.
 		after func(t *testing.T, c *repairCrashCase, cfs *crashFS)
+		// persisted, when set, names the segments whose removal reached the
+		// disk before the crash although the directory was never synced.
+		persisted func(c *repairCrashCase) []uint64
 	}
 	points := []point{
 		{
@@ -383,10 +421,20 @@ func TestRepair_CrashPoints(t *testing.T) {
 		},
 	}
 	for k := 1; k < repairCrashOrphans; k++ {
+		// at is the index in c.orphans of the removal the crash interrupts;
+		// the removals before it persist, the rest come back.
+		at := func(c *repairCrashCase) int { return len(c.orphans) - repairCrashOrphans + k }
 		points = append(points, point{
 			name: "with some of the segments above deleted",
 			at: func(c *repairCrashCase, op crashOp, path string) bool {
-				return op == crashOpRemove && path == c.orphanPath(c.orphans[len(c.orphans)-repairCrashOrphans+k])
+				return op == crashOpRemove && path == c.orphanPath(c.orphans[at(c)])
+			},
+			persisted: func(c *repairCrashCase) []uint64 { return c.orphans[:at(c)] },
+			after: func(t *testing.T, c *repairCrashCase, cfs *crashFS) {
+				want := c.orphans[at(c):]
+				if left := c.survivingOrphans(cfs); !slices.Equal(left, want) {
+					t.Fatalf("after the crash segments %v survive, want exactly %v", left, want)
+				}
 			},
 		})
 	}
@@ -400,6 +448,13 @@ func TestRepair_CrashPoints(t *testing.T) {
 			cfs.setHook(func(op crashOp, path string) {
 				if !fired.Load() && p.at(c, op, path) {
 					fired.Store(true)
+					if p.persisted != nil {
+						cfs.mu.Lock()
+						for _, id := range p.persisted(c) {
+							delete(cfs.tombs, c.orphanPath(id))
+						}
+						cfs.mu.Unlock()
+					}
 					rfs.cut()
 				}
 			})
@@ -461,8 +516,182 @@ func TestRepair_SyncFailureAfterTheCutIsReported(t *testing.T) {
 	if !slices.Equal(res.SegmentsDeleted, c.orphans) {
 		t.Fatalf("failed Repair reported deleted segments %v, want %v", res.SegmentsDeleted, c.orphans)
 	}
+	if want := int64(len(c.original) - len(c.repaired)); res.BytesDiscarded != want {
+		t.Fatalf("failed Repair reported %d bytes discarded, want the %d bytes it cut", res.BytesDiscarded, want)
+	}
 	delete(rfs.failSync, c.segPath)
 	c.finish(t, cfs)
+}
+
+// TestRepair_CloseFailureAfterTheCutIsReported fails the close of the named
+// segment after it was cut and synced: the repair reports that failure beside
+// the exact number of bytes it cut and the segments it removed.
+func TestRepair_CloseFailureAfterTheCutIsReported(t *testing.T) {
+	c := newRepairCrashCase(t)
+	cfs := loadIntoCrashFS(t, c.dir)
+	rfs := newRepairCrashFS(cfs)
+	closeErr := errors.New("simulated EIO closing the cut segment")
+	rfs.failClose[c.segPath] = closeErr
+
+	res, err := Repair(c.dir, c.target, c.opts(rfs)...)
+	var recErr *RecoveryError
+	if !errors.Is(err, closeErr) || !errors.As(err, &recErr) || recErr.SegmentID != c.target.SegmentID {
+		t.Fatalf("Repair = %v, want a *RecoveryError for segment %d with the injected close failure",
+			err, c.target.SegmentID)
+	}
+	if want := int64(len(c.original) - len(c.repaired)); res.BytesDiscarded != want {
+		t.Fatalf("failed Repair reported %d bytes discarded, want the %d bytes it cut", res.BytesDiscarded, want)
+	}
+	if !slices.Equal(res.SegmentsDeleted, c.orphans) {
+		t.Fatalf("failed Repair reported deleted segments %v, want %v", res.SegmentsDeleted, c.orphans)
+	}
+	c.finish(t, cfs)
+}
+
+// TestRepair_RerunSyncsTheDirectoryWithNoSegmentAbove covers a Repair whose
+// directory fsync after the removals failed: the re-run finds no segment above
+// and must still make those removals durable before its cut, or a crash brings
+// them back above a cut segment.
+func TestRepair_RerunSyncsTheDirectoryWithNoSegmentAbove(t *testing.T) {
+	// firstRun leaves the segments above removed but their removal not
+	// durable: the directory fsync after the removals fails.
+	firstRun := func(t *testing.T) (*repairCrashCase, *crashFS, *repairCrashFS) {
+		t.Helper()
+		c := newRepairCrashCase(t)
+		cfs := loadIntoCrashFS(t, c.dir)
+		rfs := newRepairCrashFS(cfs)
+		injected := errors.New("simulated EIO on the directory fsync")
+		rfs.failSync[c.shardDir] = injected
+		if _, err := Repair(c.dir, c.target, c.opts(rfs)...); !errors.Is(err, injected) {
+			t.Fatalf("Repair = %v, want the injected failure", err)
+		}
+		delete(rfs.failSync, c.shardDir)
+		return c, cfs, rfs
+	}
+	t.Run("a crash at its first directory sync", func(t *testing.T) {
+		c, cfs, rfs := firstRun(t)
+		var fired atomic.Bool
+		cfs.setHook(func(op crashOp, path string) {
+			if !fired.Load() && op == crashOpDirSync && path == c.shardDir {
+				fired.Store(true)
+				rfs.cut()
+			}
+		})
+		_, err := Repair(c.dir, c.target, c.opts(rfs)...)
+		cfs.setHook(nil)
+		if !fired.Load() {
+			t.Fatalf("the second Repair never synced the shard directory (Repair = %v)", err)
+		}
+		if err == nil {
+			t.Fatal("Repair reported success across a power cut")
+		}
+		c.checkNoReadmission(t, cfs)
+		c.finish(t, cfs)
+	})
+	t.Run("a finished run", func(t *testing.T) {
+		c, cfs, rfs := firstRun(t)
+		res, err := Repair(c.dir, c.target, c.opts(rfs)...)
+		if err != nil {
+			t.Fatalf("second Repair: %v", err)
+		}
+		if len(res.SegmentsDeleted) != 0 {
+			t.Fatalf("second Repair deleted %v, want none: the first removed them all", res.SegmentsDeleted)
+		}
+		cfs.Crash()
+		c.checkNoReadmission(t, cfs)
+	})
+}
+
+// TestRecover_TornTailSyncsTheDirectoryBeforeTheCut covers recovery on open
+// cutting a torn tail with no segment above it while removals of segments
+// above are not yet durable: the directory fsync must come before the cut, so
+// a power cut right after the cut is synced finds none of them back.
+func TestRecover_TornTailSyncsTheDirectoryBeforeTheCut(t *testing.T) {
+	const shardID = uint64(1)
+	opts := func(fsys FS) []Option {
+		return []Option{WithFS(fsys), WithBlockSize(crashBlockSize), WithMaxFileSize(repairCrashMaxFile)}
+	}
+	dir := t.TempDir()
+	db, err := Open(dir, WithBlockSize(crashBlockSize), WithMaxFileSize(repairCrashMaxFile))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	writeMultiBlockSegment(t, db, shardID)
+	shardDir := filepath.Clean(filepath.Dir(segmentPath(db, shardID, 0)))
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	segPath, _ := crashTearSegment(t, shardDir)
+	segPath = filepath.Clean(segPath)
+	tornID, ok := parseSegmentFilename(filepath.Base(segPath))
+	if !ok {
+		t.Fatalf("torn segment %s has no segment name", segPath)
+	}
+	removed := make([]string, 0, repairCrashOrphans)
+	for i := range repairCrashOrphans {
+		id := tornID + 5 + uint64(i)
+		writeSegmentRecords(t, shardDir, id, crashBlockSize, 4, 100)
+		removed = append(removed, filepath.Join(shardDir, segmentFilename(id)))
+	}
+
+	cfs := loadIntoCrashFS(t, dir)
+	// The segments above are removed, but the directory is never synced.
+	for _, p := range removed {
+		if err := cfs.Remove(p); err != nil {
+			t.Fatalf("removing %s: %v", p, err)
+		}
+	}
+	rfs := newRepairCrashFS(cfs)
+
+	// A failed directory fsync refuses the open with the tail uncut.
+	before := append([]byte(nil), cfs.nodes[segPath].live...)
+	injected := errors.New("simulated EIO on the directory fsync")
+	rfs.failSync[shardDir] = injected
+	db, err = Open(dir, opts(rfs)...)
+	if err == nil {
+		_ = db.Close()
+	}
+	// The error itself is the *DirSyncError, not one wrapped in another type.
+	dirErr, ok := err.(*DirSyncError)
+	if !ok || dirErr.Dir != shardDir || !errors.Is(err, injected) {
+		t.Fatalf("Open = %v (%T), want a *DirSyncError for %s with the injected failure", err, err, shardDir)
+	}
+	if !bytes.Equal(cfs.nodes[segPath].live, before) {
+		t.Fatal("the torn tail was cut although the directory fsync failed")
+	}
+	delete(rfs.failSync, shardDir)
+
+	var synced, fired atomic.Bool
+	cfs.setHook(func(op crashOp, path string) {
+		if op == crashOpSync && path == segPath {
+			synced.Store(true)
+			return
+		}
+		if synced.Load() && !fired.Load() {
+			fired.Store(true)
+			rfs.cut()
+		}
+	})
+	db, err = Open(dir, opts(rfs)...)
+	cfs.setHook(nil)
+	if err == nil {
+		_ = db.Close()
+	}
+	if !fired.Load() {
+		t.Fatalf("recovery never synced the cut segment (Open = %v)", err)
+	}
+	for _, p := range removed {
+		if _, ok := cfs.nodes[p]; ok {
+			t.Fatalf("removed segment %s is back after the crash", filepath.Base(p))
+		}
+	}
+	db, err = Open(dir, opts(cfs)...)
+	if err != nil {
+		t.Fatalf("Open after the crash: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close after the crash: %v", err)
+	}
 }
 
 // TestRepair_EmptiesASegmentItCannotRemove fails the removal of a segment
@@ -549,6 +778,49 @@ func TestRepair_DiscardFailureReportsSegmentsRemovedSoFar(t *testing.T) {
 		want := c.orphans[:len(c.orphans)-1]
 		if !slices.Equal(res.SegmentsDeleted, want) {
 			t.Fatalf("failed Repair reported deleted segments %v, want %v", res.SegmentsDeleted, want)
+		}
+	})
+	t.Run("a segment emptied whose sync fails", func(t *testing.T) {
+		c := newRepairCrashCase(t)
+		cfs := loadIntoCrashFS(t, c.dir)
+		rfs := newRepairCrashFS(cfs)
+		emptied := c.orphans[0]
+		rfs.failRemove[c.orphanPath(emptied)] = errors.New("simulated EIO removing the segment")
+		injected := errors.New("simulated EIO syncing the emptied segment")
+		rfs.failSync[c.orphanPath(emptied)] = injected
+
+		res, err := Repair(c.dir, c.target, c.opts(rfs)...)
+		if !errors.Is(err, injected) {
+			t.Fatalf("Repair = %v, want the injected failure", err)
+		}
+		if n, ok := cfs.nodes[c.orphanPath(emptied)]; !ok || len(n.live) != 0 {
+			t.Fatalf("segment %d was not emptied: the test would prove nothing", emptied)
+		}
+		if !slices.Equal(res.SegmentsDeleted, []uint64{emptied}) {
+			t.Fatalf("failed Repair reported deleted segments %v, want [%d]", res.SegmentsDeleted, emptied)
+		}
+	})
+	t.Run("a segment emptied whose close fails", func(t *testing.T) {
+		c := newRepairCrashCase(t)
+		cfs := loadIntoCrashFS(t, c.dir)
+		rfs := newRepairCrashFS(cfs)
+		emptied := c.orphans[1]
+		rfs.failRemove[c.orphanPath(emptied)] = errors.New("simulated EIO removing the segment")
+		injected := errors.New("simulated EIO closing the emptied segment")
+		rfs.failClose[c.orphanPath(emptied)] = injected
+
+		res, err := Repair(c.dir, c.target, c.opts(rfs)...)
+		if !errors.Is(err, injected) {
+			t.Fatalf("Repair = %v, want the injected failure", err)
+		}
+		if n, ok := cfs.nodes[c.orphanPath(emptied)]; !ok || len(n.live) != 0 {
+			t.Fatalf("segment %d was not emptied: the test would prove nothing", emptied)
+		}
+		if want := c.orphans[:2]; !slices.Equal(res.SegmentsDeleted, want) {
+			t.Fatalf("failed Repair reported deleted segments %v, want %v", res.SegmentsDeleted, want)
+		}
+		if res.BytesDiscarded != 0 || !bytes.Equal(cfs.nodes[c.segPath].live, c.original) {
+			t.Fatalf("the named segment was cut (%d bytes reported) although the discard failed", res.BytesDiscarded)
 		}
 	})
 	t.Run("removed segments that cannot be looked at", func(t *testing.T) {
@@ -708,9 +980,8 @@ func TestOpen_AfterRepairDirectorySyncFailureIsDurable(t *testing.T) {
 		if err == nil {
 			_ = db.Close()
 		}
-		var recErr *RecoveryError
-		if !errors.Is(err, injected) || !errors.As(err, &recErr) {
-			t.Errorf("Open = %v, want a RecoveryError with the injected failure", err)
+		if _, ok := err.(*DirSyncError); !ok || !errors.Is(err, injected) {
+			t.Errorf("Open = %v (%T), want a *DirSyncError with the injected failure", err, err)
 		}
 		if !bytes.Equal(cfs.nodes[c.segPath].live, c.original) {
 			t.Error("the named segment was cut although the directory fsync failed")

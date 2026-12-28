@@ -20,6 +20,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
+	"path/filepath"
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -28,6 +31,8 @@ import (
 	quicraft "github.com/jeremyhahn/go-quicraft/pkg"
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
 	"github.com/jeremyhahn/go-quicraft/pkg/seal"
+	"github.com/jeremyhahn/go-quicraft/test/applyorder"
+	"github.com/jeremyhahn/go-quicraft/test/membership"
 	"github.com/jeremyhahn/go-quicraft/test/proposer"
 )
 
@@ -93,7 +98,7 @@ func pausedRefusals(t *testing.T, host *quicraft.Host, role string, peer uint64)
 		}{name, err})
 	}
 	//quicraft:direct-propose the paused replica itself is the subject: it must refuse
-	_, err := host.SyncPropose(ctx, 1, encodeKVPut("paused", "x"))
+	_, err := host.SyncPropose(ctx, 1, applyorder.EncodeKVPut("paused", "x"))
 	add("SyncPropose", err)
 	//quicraft:direct-read the paused replica itself is the subject: it must refuse
 	_, err = host.SyncRead(ctx, 1, encodeKVGet("warmup"))
@@ -188,7 +193,7 @@ func runPausedReplica(t *testing.T, sc pauseScenario) {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
 		//quicraft:direct-propose the paused replica itself is the subject: its proposal spans the pause
-		rs, err := host.Propose(ctx, 1, encodeKVPut("in-flight", "v"))
+		rs, err := host.Propose(ctx, 1, applyorder.EncodeKVPut("in-flight", "v"))
 		if err != nil {
 			t.Fatalf("Propose on the %s before the pause: %v", role, err)
 		}
@@ -233,7 +238,7 @@ func runPausedReplica(t *testing.T, sc pauseScenario) {
 				// the cluster must still commit once a new leader is elected.
 				key := fmt.Sprintf("load-%04d", i)
 				if _, err := proposer.Try(proposer.Pinned(cluster.hosts[healthy]), 1,
-					encodeKVPut(key, "v"), 500*time.Millisecond); err == nil {
+					applyorder.EncodeKVPut(key, "v"), 500*time.Millisecond); err == nil {
 					committed.Add(1)
 					lastLoadKey.Store(key)
 				}
@@ -305,7 +310,7 @@ func runPausedReplica(t *testing.T, sc pauseScenario) {
 	}
 
 	// Everything committed while paused reaches the resumed replica, in log
-	// order (assertApplyOrder, armed by the cluster, checks every apply).
+	// order (applyorder.Assert, armed by the cluster, checks every apply).
 	if key, ok := lastLoadKey.Load().(string); ok {
 		waitForReplication(t, cluster.testCluster, trackers, 1, key, "v", defaultTimeout)
 	}
@@ -330,7 +335,7 @@ func runPausedReplica(t *testing.T, sc pauseScenario) {
 	proposeAndWait(t, cluster.testCluster, trackers, 1, "after-resume", "ok")
 	waitForReplication(t, cluster.testCluster, trackers, 1, "after-resume", "ok", defaultTimeout)
 	if _, err := proposer.TryWith(proposer.Pinned(host), 1,
-		encodeKVPut("via-resumed", "ok"), defaultTimeout, quicraft.Temporary); err != nil {
+		applyorder.EncodeKVPut("via-resumed", "ok"), defaultTimeout, quicraft.Temporary); err != nil {
 		t.Fatalf("propose through the resumed %s: %v", role, err)
 	}
 	waitForReplication(t, cluster.testCluster, trackers, 1, "via-resumed", "ok", defaultTimeout)
@@ -372,7 +377,7 @@ func TestE2E_PausedFollower_SnapshotRecoveryAfterResume(t *testing.T) {
 	// follower, so it can only catch up from a snapshot.
 	for i := range 120 {
 		if _, err := proposer.TryWith(proposer.Pinned(cluster.hosts[leader]), 1,
-			encodeKVPut(fmt.Sprintf("snap-%03d", i), "v"), defaultTimeout, quicraft.Temporary); err != nil {
+			applyorder.EncodeKVPut(fmt.Sprintf("snap-%03d", i), "v"), defaultTimeout, quicraft.Temporary); err != nil {
 			t.Fatalf("propose snap-%03d: %v", i, err)
 		}
 	}
@@ -402,6 +407,131 @@ func TestE2E_PausedFollower_SnapshotRecoveryAfterResume(t *testing.T) {
 	waitForReplication(t, cluster.testCluster, trackers, 1, "snap-119", "v", defaultTimeout)
 	assertCaughtUpViaSnapshot(t, trackers[target], 1, uint64(target+1), defaultTimeout)
 	assertNoEngineFailure(t, "after the resume")
+}
+
+// pausedStores is what one replica keeps of shard 1: its log's index range,
+// its membership, and every file and directory of its snapshot store.
+type pausedStores struct {
+	log        quicraft.LogRange
+	membership *quicraft.Membership
+	snapshots  map[string]string // relative path -> size and modification time
+}
+
+func readPausedStores(t *testing.T, cluster *testCluster, idx int) pausedStores {
+	t.Helper()
+	var st pausedStores
+	var err error
+	if st.log, err = cluster.hosts[idx].LogRange(1); err != nil {
+		t.Fatalf("node[%d] LogRange: %v", idx, err)
+	}
+	if st.membership, err = cluster.hosts[idx].ShardMembership(1); err != nil {
+		t.Fatalf("node[%d] ShardMembership: %v", idx, err)
+	}
+	st.snapshots = make(map[string]string)
+	dir := filepath.Join(cluster.nodeHostDir(idx), "snapshots", "shard-1")
+	err = filepath.WalkDir(dir, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			// A running replica removes snapshots it no longer needs.
+			if path != dir && errors.Is(walkErr, fs.ErrNotExist) {
+				return nil
+			}
+			return walkErr
+		}
+		info, err := d.Info()
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(dir, path)
+		st.snapshots[rel] = fmt.Sprintf("%d bytes, modified %v", info.Size(), info.ModTime())
+		return err
+	})
+	if err != nil {
+		t.Fatalf("node[%d] listing %s: %v", idx, dir, err)
+	}
+	return st
+}
+
+// While the shard commits, snapshots, compacts and changes its membership, a
+// paused replica's log, membership and snapshot store stay as they were at the
+// pause. The leader's three all move in the same time, and the replica's own
+// do after the resume, so the comparison sees a change where there is one.
+func TestE2E_PausedReplica_StoresUnchanged(t *testing.T) {
+	cluster := newBarrierTestCluster(t, 3)
+	defer cluster.close()
+
+	trackers := cluster.startShardWithConfig(1, func(shardID, replicaID uint64) config.Config {
+		return testShardConfigWithSnapshot(shardID, replicaID, 20, 5)
+	})
+	cluster.waitForClusterLeader(1, leaderElectionTimeout)
+	propose := func(prefix string, n int) {
+		t.Helper()
+		for i := range n {
+			if _, err := proposer.TryWith(cluster.leaderHost, 1,
+				applyorder.EncodeKVPut(fmt.Sprintf("%s-%03d", prefix, i), "v"), defaultTimeout, quicraft.Temporary); err != nil {
+				t.Fatalf("propose %s-%03d: %v", prefix, i, err)
+			}
+		}
+	}
+	propose("before", 40)
+	waitForReplication(t, cluster.testCluster, trackers, 1, "before-039", "v", defaultTimeout)
+
+	target := cluster.findFollower(1)
+	if target < 0 {
+		t.Fatal("no follower to pause")
+	}
+	assertSnapshotTaken(t, cluster.testCluster, target)
+	host := cluster.hosts[target]
+	ctx, cancel := context.WithTimeout(context.Background(), 2*membershipTimeout)
+	defer cancel()
+	if err := host.PauseShard(ctx, 1); err != nil {
+		t.Fatalf("PauseShard: %v", err)
+	}
+	leader := cluster.waitForClusterLeader(1, leaderElectionTimeout)
+	atPause := readPausedStores(t, cluster.testCluster, target)
+	leaderAtPause := readPausedStores(t, cluster.testCluster, leader)
+
+	propose("during", 120)
+	// An observer that never starts: it changes the membership and no quorum.
+	joiner, err := quicraft.NewHost(testHostConfig(t, kernelAddr, cluster.ca.Leaf(t)), quicraft.WithoutEncryption())
+	if err != nil {
+		t.Fatalf("NewHost for the observer: %v", err)
+	}
+	defer joiner.Close()
+	membership.AddObserver(t, cluster.leaderHost, 1, 4, joiner.RaftAddress(), joiner.NodeIdentity(), membershipTimeout)
+	moved := func(idx int, from pausedStores) func() bool {
+		return func() bool {
+			now := readPausedStores(t, cluster.testCluster, idx)
+			return now.log.FirstIndex > from.log.FirstIndex && now.log.LastIndex > from.log.LastIndex &&
+				len(now.membership.Observers) == 1 && !reflect.DeepEqual(now.snapshots, from.snapshots)
+		}
+	}
+	waitForCondition(t, membershipTimeout, "the leader's log, membership and snapshot store all move during the pause",
+		moved(leader, leaderAtPause))
+	// The pause is held for a set time: the assertion is that nothing happens.
+	time.Sleep(pauseHold)
+
+	atEnd := readPausedStores(t, cluster.testCluster, target)
+	if atEnd.log != atPause.log {
+		t.Errorf("paused replica's log range = %+v, was %+v at the pause", atEnd.log, atPause.log)
+	}
+	if !reflect.DeepEqual(atEnd.membership, atPause.membership) {
+		t.Errorf("paused replica's membership = %+v, was %+v at the pause", *atEnd.membership, *atPause.membership)
+	}
+	if !reflect.DeepEqual(atEnd.snapshots, atPause.snapshots) {
+		t.Errorf("paused replica's snapshot store = %v, was %v at the pause", atEnd.snapshots, atPause.snapshots)
+	}
+
+	// The waits since the pause may have used up the first context.
+	resumeCtx, resumeCancel := context.WithTimeout(context.Background(), membershipTimeout)
+	defer resumeCancel()
+	if err := host.ResumeShard(resumeCtx, 1); err != nil {
+		t.Fatalf("ResumeShard: %v", err)
+	}
+	waitForCondition(t, membershipTimeout, "the resumed replica's log, membership and snapshot store all move",
+		moved(target, atPause))
 }
 
 // Every shard of these hosts runs on the one step, commit and apply worker

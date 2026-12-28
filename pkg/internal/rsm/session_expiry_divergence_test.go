@@ -37,10 +37,10 @@ import (
 // path treated as replicated.
 //
 // The threshold is now part of the shard's replicated membership
-// (proto.SessionPolicy), so the two replicas below still differ in their LOCAL
-// configuration — the disagreement a mixed-version cluster or an edited config
-// file produces — and must nevertheless apply identically, because both read
-// the value the shard committed.
+// (proto.SessionPolicy). A replica whose LOCAL configuration differs from it —
+// the disagreement a mixed-version cluster or an edited config file produces —
+// is refused with ErrSessionPolicyMismatch, and the two replicas below, both
+// configured with the value the shard committed, must apply identically.
 //
 // The two subtests cover both directions. It is not enough that the replicas
 // agree: they must agree on the SHARD's behaviour, so each subtest also pins
@@ -73,8 +73,8 @@ func TestSessionExpiry_ReplicatedThresholdGovernsBothReplicas(t *testing.T) {
 	}
 
 	// refused asserts that a replica whose LOCAL expiry disagrees with the
-	// shard's committed policy is not built at all: it would expire sessions
-	// at log indexes its peers do not.
+	// shard's committed policy is not built at all: it would not expire
+	// the same sessions at the same log indexes as its peers.
 	refused := func(t *testing.T, localExpiry uint64, replicated proto.SessionPolicy) {
 		t.Helper()
 		createFn := sm.NewCreateFunc(func(shardID, replicaID uint64) sm.StateMachine {
@@ -232,7 +232,7 @@ func TestSessionExpiry_ReplicatedThresholdGovernsBothReplicas(t *testing.T) {
 // TestSessionPolicy_LocalUsedOnlyWhileShardHasNone pins the fallback that keeps
 // a shard bootstrapped before the policy was replicated working.
 //
-// A v3 membership carries no session policy, and a join=true replica has no
+// A membership can record no session policy, and a join=true replica has no
 // membership at all until it replicates one. Both yield a policy whose IsSet
 // reports false, and only then may local configuration drive apply. The second
 // half is the part that matters: once a policy arrives, the state machine must
@@ -249,7 +249,7 @@ func TestSessionPolicy_LocalUsedOnlyWhileShardHasNone(t *testing.T) {
 	}
 	// newJoiner builds a replica whose shard policy is published later — as a
 	// joiner's peer publishes it when the shard's initial membership
-	// replicates — and returns a setter for it.
+	// replicates — and returns a pointer the test publishes it through.
 	newJoiner := func(t *testing.T) (*StateMachine, *proto.SessionPolicy) {
 		t.Helper()
 		kv := newTestKV()

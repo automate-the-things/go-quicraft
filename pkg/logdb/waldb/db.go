@@ -247,7 +247,8 @@ const maxCiphertextExpansion = 8 + 1 + 24 + 16
 type LogDBMetrics interface {
 	// ObserveWriteLatency records the duration of one write.
 	ObserveWriteLatency(d time.Duration)
-	// ObserveFsyncLatency records the duration of one fsync.
+	// ObserveFsyncLatency records the duration of one segment fsync, or of
+	// one segment close, which fsyncs: at a rotation or at Close.
 	ObserveFsyncLatency(d time.Duration)
 	// ObserveCompactionLatency records the duration of one compaction.
 	ObserveCompactionLatency(d time.Duration)
@@ -1658,26 +1659,23 @@ func (s *walShard) recover() error {
 				//
 				// NOTE: reaching here means i == len(segIDs)-1 (the non-final
 				// check above returned otherwise), so segIDs[i+1:] is always
-				// EMPTY and this discard is a no-op today. It is kept because the
+				// EMPTY and this discard removes nothing today; its directory
+				// fsync is still needed (below). It is kept because the
 				// prefix rule and the discard are separate invariants: whatever
 				// set of segments recovery decides is unreachable must be gone
 				// before the low segment is cut, and encoding that here means a
 				// future relaxation of the non-final rule cannot silently skip
 				// it. Repair, which shares this code, does pass a non-empty set.
-				orphans := segIDs[i+1:]
-				if _, dErr := s.discardSegmentsAbove(orphans); dErr != nil {
+				// Even with the set empty the discard fsyncs the directory
+				// before the cut, so removals an earlier run left undurable
+				// cannot come back above the cut segment after a crash.
+				// A failed directory fsync is returned as its *DirSyncError, as
+				// Repair does: it is a fault of the directory, not of segID,
+				// which is still uncut.
+				if _, dErr := s.discardSegmentsAbove(segIDs[i+1:]); dErr != nil {
 					return dErr
 				}
-				// With nothing to discard, discardSegmentsAbove returns without
-				// an fsync. An earlier repair may have unlinked higher segments
-				// and then failed to fsync the directory, so it is fsynced here
-				// before the cut.
-				if len(orphans) == 0 {
-					if sErr := syncDirFS(s.fs, s.dir); sErr != nil {
-						return &RecoveryError{SegmentID: segID, Err: sErr}
-					}
-				}
-				if tErr := s.truncateCorruptSegment(segID, cleanEnd); tErr != nil {
+				if _, tErr := s.truncateCorruptSegment(segID, cleanEnd); tErr != nil {
 					return &RecoveryError{SegmentID: segID, Err: tErr}
 				}
 				// The cut changes no directory entry and is made durable by the
@@ -1903,9 +1901,6 @@ func (s *walShard) reconcileCompactionFloors() error {
 // Phase-3 commit point, after a successful durable write, so a rolled-back
 // batch never reached the point of setting a pin in the first place.
 func (s *walShard) discardSegmentsAbove(orphans []uint64) ([]uint64, error) {
-	if len(orphans) == 0 {
-		return nil, nil
-	}
 	discarded := make([]uint64, 0, len(orphans))
 	for _, segID := range orphans {
 		delete(s.knownSegments, segID)
@@ -1919,6 +1914,10 @@ func (s *walShard) discardSegmentsAbove(orphans []uint64) ([]uint64, error) {
 		slog.Warn("waldb: failed to delete orphaned segment after truncation recovery; truncating to zero length",
 			"dir", s.dir, "segment", segID, "error", err)
 		if tErr := s.truncateOrphanToZero(name); tErr != nil {
+			var emptied *orphanEmptiedError
+			if errors.As(tErr, &emptied) {
+				discarded = append(discarded, segID)
+			}
 			return discarded, &RecoveryError{SegmentID: segID, Err: tErr}
 		}
 		discarded = append(discarded, segID)
@@ -1930,6 +1929,11 @@ func (s *walShard) discardSegmentsAbove(orphans []uint64) ([]uint64, error) {
 	// the operator had discarded, which is the term/vote regression (a node
 	// voting twice in one term) that the directory fsync exists to prevent.
 	// Reporting it lets both callers stop.
+	//
+	// The fsync runs also when there is no segment to discard. Removals made
+	// earlier but never made durable — a Repair whose directory fsync failed —
+	// are invisible to ReadDir and so absent from orphans, yet a crash brings
+	// them back; the caller's cut must not reach the disk before they do.
 	if err := syncDirFS(s.fs, s.dir); err != nil {
 		slog.Error("waldb: could not make the discard of orphaned WAL segments "+
 			"durable; their deletion may not survive a crash",
@@ -1948,31 +1952,33 @@ func (s *walShard) discardSegmentsAbove(orphans []uint64) ([]uint64, error) {
 // a fresh, higher-numbered segment. The truncated end therefore need not be
 // block-aligned — ReadAll strides the block grid from offset 0 and clamps its
 // final read to the file size.
-func (s *walShard) truncateCorruptSegment(segID uint64, cleanEnd int64) error {
+func (s *walShard) truncateCorruptSegment(segID uint64, cleanEnd int64) (cut bool, err error) {
 	name := filepath.Join(s.dir, segmentFilename(segID))
 	f, err := s.fs.OpenFile(name, os.O_RDWR, 0600)
 	if err != nil {
-		return err
+		return false, err
 	}
 	fi, err := f.Stat()
 	if err != nil {
 		_ = f.Close()
-		return err
+		return false, err
 	}
 	if fi.Size() <= cleanEnd {
-		return f.Close()
+		return false, f.Close()
 	}
 	if tErr := f.Truncate(cleanEnd); tErr != nil {
 		_ = f.Close()
-		return tErr
+		return false, tErr
 	}
+	// From here on the tail is cut in the live file even when the error below
+	// says it is not yet proven durable, so the caller reports it as cut.
 	if sErr := f.Sync(); sErr != nil {
 		_ = f.Close()
-		return sErr
+		return true, sErr
 	}
 	slog.Warn("waldb: truncated corrupt WAL segment to its recovered clean prefix",
 		"dir", s.dir, "segment", segID, "clean_end", cleanEnd, "previous_size", fi.Size())
-	return f.Close()
+	return true, f.Close()
 }
 
 // truncateOrphanToZero empties an orphaned segment file that could not be
@@ -1989,10 +1995,22 @@ func (s *walShard) truncateOrphanToZero(name string) error {
 	}
 	if sErr := f.Sync(); sErr != nil {
 		_ = f.Close()
-		return sErr
+		return &orphanEmptiedError{err: sErr}
 	}
-	return f.Close()
+	if cErr := f.Close(); cErr != nil {
+		return &orphanEmptiedError{err: cErr}
+	}
+	return nil
 }
+
+// orphanEmptiedError is a Sync or Close failure of truncateOrphanToZero after
+// the cut to zero succeeded: the orphan is empty in the live file, though not
+// proven durable, so discardSegmentsAbove still lists it beside the error.
+type orphanEmptiedError struct{ err error }
+
+func (e *orphanEmptiedError) Error() string { return e.err.Error() }
+
+func (e *orphanEmptiedError) Unwrap() error { return e.err }
 
 // replaySegment opens a segment file read-only, reads all records, and
 // replays them to rebuild in-memory state. It returns the clean-prefix end
