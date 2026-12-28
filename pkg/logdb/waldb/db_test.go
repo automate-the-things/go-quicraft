@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -188,24 +189,32 @@ func TestDefaultShardCountIsSixteen(t *testing.T) {
 		t.Fatalf("Open: %v", err)
 	}
 	defer func() { _ = db.Close() }()
+	// Each directory gets two shards, and shard-5 a third one. The number in a
+	// marker has a fixed width, so no marker is a part of another.
+	sampled := []uint64{37}
 	for shardID := uint64(0); shardID < 32; shardID++ {
-		if err := db.SaveEntries(shardID, 1, makeEntries(1, 1, 1)); err != nil {
+		sampled = append(sampled, shardID)
+	}
+	marker := func(shardID uint64) string { return fmt.Sprintf("LAYOUT-MARKER-OF-SHARD-%03d", shardID) }
+	for _, shardID := range sampled {
+		entry := logdb.Entry{Index: 1, Term: 1, Cmd: []byte(marker(shardID))}
+		if err := db.SaveEntries(shardID, 1, []logdb.Entry{entry}); err != nil {
 			t.Fatalf("SaveEntries(shard %d): %v", shardID, err)
 		}
 	}
-	const marker = "LAYOUT-MARKER-OF-SHARD-37"
-	if err := db.SaveEntries(37, 1, []logdb.Entry{{Index: 1, Term: 1, Cmd: []byte(marker)}}); err != nil {
-		t.Fatalf("SaveEntries(shard 37): %v", err)
+	readAll := func(when string) {
+		t.Helper()
+		for _, shardID := range sampled {
+			got, err := db.GetEntries(shardID, 1, 1, 2, 0)
+			if err != nil {
+				t.Fatalf("GetEntries(shard %d) %s: %v", shardID, when, err)
+			}
+			if len(got) != 1 || string(got[0].Cmd) != marker(shardID) {
+				t.Fatalf("GetEntries(shard %d) %s = %+v, want the entry saved for it", shardID, when, got)
+			}
+		}
 	}
-	// Reads find a shard's directory by a rule of their own; it has to agree
-	// with the one the write used.
-	got, err := db.GetEntries(37, 1, 1, 2, 0)
-	if err != nil {
-		t.Fatalf("GetEntries(shard 37): %v", err)
-	}
-	if len(got) != 1 || string(got[0].Cmd) != marker {
-		t.Fatalf("GetEntries(shard 37) = %+v, want the entry just saved", got)
-	}
+	readAll("before the close")
 	if err := db.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
@@ -234,25 +243,38 @@ func TestDefaultShardCountIsSixteen(t *testing.T) {
 		t.Errorf("the data directory holds %d directories, want 16", found)
 	}
 
-	// Every segment is read, so the marker is shown to be in shard-5 and in
-	// no other directory.
-	segments, err := filepath.Glob(filepath.Join(dir, "shard-*", segmentFilename(0)))
+	// Every file is read for every marker, so an entry is shown to be in its
+	// own directory and in no other.
+	files, err := filepath.Glob(filepath.Join(dir, "shard-*", "*"))
 	if err != nil {
 		t.Fatalf("Glob: %v", err)
 	}
-	var holders []string
-	for _, path := range segments {
+	holders := map[uint64][]string{}
+	for _, path := range files {
 		raw, err := os.ReadFile(path)
 		if err != nil {
 			t.Fatalf("ReadFile: %v", err)
 		}
-		if bytes.Contains(raw, []byte(marker)) {
-			holders = append(holders, filepath.Base(filepath.Dir(path)))
+		for _, shardID := range sampled {
+			if bytes.Contains(raw, []byte(marker(shardID))) {
+				holders[shardID] = append(holders[shardID], filepath.Base(filepath.Dir(path)))
+			}
 		}
 	}
-	if len(holders) != 1 || holders[0] != "shard-5" {
-		t.Fatalf("the entry of shard 37 is in %v of %d segments, want only shard-5", holders, len(segments))
+	for _, shardID := range sampled {
+		wantDir := fmt.Sprintf("shard-%d", shardID%16)
+		if got := holders[shardID]; len(got) != 1 || got[0] != wantDir {
+			t.Errorf("the entry of shard %d is in %v, want only %s", shardID, got, wantDir)
+		}
 	}
+
+	// GetEntries always answers from memory. The read from disk is the replay
+	// of the reopen, which fills that memory from each shard's directory.
+	db, err = Open(dir, WithNoSync(true), WithBlockSize(1024), WithMaxFileSize(64*1024))
+	if err != nil {
+		t.Fatalf("Open after the close: %v", err)
+	}
+	readAll("after the reopen")
 }
 
 // TestGetEntriesNonExistentNode verifies GetEntries returns empty for
