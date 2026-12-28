@@ -608,14 +608,20 @@ func (e *lazyError) Error() string {
 }
 
 // TestHookFailureIsFormattedByTheCaller pins that the error, or the contained
-// panic value, of the verified epoch hook is turned into text once, on the
-// goroutine that called Rotate: the log handler gets a string, so it cannot race
-// with the caller's own use of the value.
+// panic value, of the verified epoch hook is turned into text by one goroutine.
+// The caller of Rotate gets the error, so the log handler gets its type as a
+// string and cannot race with the caller's use of it. Nobody else gets the panic
+// value, so the log handler gets the value itself.
 func TestHookFailureIsFormattedByTheCaller(t *testing.T) {
 	for _, hookPanics := range []bool{false, true} {
-		name, key := "hook fails", "error"
+		name, key := "hook fails", "error_type"
+		want := struct {
+			kind slog.Kind
+			text string
+		}{slog.KindString, "*seal.lazyError"}
 		if hookPanics {
 			name, key = "tracker and hook panic", "panic"
+			want.kind, want.text = slog.KindAny, "epoch record is not writable"
 		}
 		t.Run(name, func(t *testing.T) {
 			s := testStrategy(t)
@@ -660,8 +666,8 @@ func TestHookFailureIsFormattedByTheCaller(t *testing.T) {
 			if len(records) != 1 {
 				t.Fatalf("the log handler saw %d record(s) with %q, want 1", len(records), key)
 			}
-			if got := <-records; got.kind != slog.KindString || !strings.Contains(got.text, "epoch record is not writable") {
-				t.Fatalf("logged %q = %+v, want a string with the hook's text", key, got)
+			if got := <-records; got.kind != want.kind || got.text != want.text {
+				t.Fatalf("logged %q = %+v, want %+v", key, got, want)
 			}
 			if errHook.calls != 1 {
 				t.Fatalf("the hook's value was formatted %d time(s), want 1", errHook.calls)
@@ -776,6 +782,43 @@ func TestRotateFormatsNoValueUnderTheLock(t *testing.T) {
 				t.Fatalf("the error's text is %q, want %q", out.text, want)
 			}
 			recordWith(t, logs, c.message)
+		})
+	}
+}
+
+// redactedError keeps its text out of a log that resolves slog.LogValuer.
+type redactedError struct{}
+
+func (*redactedError) Error() string        { return "the sealed text" }
+func (*redactedError) LogValue() slog.Value { return slog.StringValue("the text for logs") }
+
+// TestRotateLogsTheLoggedValue pins what the records of Rotate say about a value
+// of the embedder's code. A value that only the record gets is logged as itself,
+// so the form it asks for in LogValue is kept. A value the caller of Rotate gets
+// as well is named by its type alone: two goroutines must not format it at once.
+func TestRotateLogsTheLoggedValue(t *testing.T) {
+	for _, c := range rotationFailures {
+		t.Run(c.name, func(t *testing.T) {
+			s := testStrategy(t)
+			t.Cleanup(func() { _ = s.Close() })
+			b := MustNewBarrier((&reloadStore{}).config())
+			if err := b.Initialize(context.Background(), s, Credentials{}); err != nil {
+				t.Fatalf("Initialize: %v", err)
+			}
+			value := &redactedError{}
+			c.arm(b, value)
+
+			_, logs := rotateWithLogs(t, b)
+			if strings.Contains(logs, value.Error()) {
+				t.Fatalf("the text the value keeps out of logs was logged:\n%s", logs)
+			}
+			want := "the text for logs"
+			if c.shared {
+				want = "error_type=*seal.redactedError"
+			}
+			if line := recordWith(t, logs, c.message); !strings.Contains(line, want) {
+				t.Fatalf("record %q does not contain %q", line, want)
+			}
 		})
 	}
 }
