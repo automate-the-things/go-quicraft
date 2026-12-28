@@ -406,8 +406,8 @@ minutes.
 Gated, every known seed must commit entries and a membership change, and its
 gate must meet a campaign whose log proves a config change committed above
 the watermark `NewPeer` armed; a gate that refused every campaign fails there.
-The earlier known seeds 1348, 2817, 3020, 3575 and 363 run there too; they no
-longer break an invariant without the gate. A change of the schedule, in the
+The former known seeds 1348, 2817, 3020, 3575, 363, 149 and 519 run there too;
+they no longer break an invariant without the gate. A change of the schedule, in the
 simulation or in what a `Peer` accepts, asks for a new choice of seeds.
 The negative control is `prefix`, where every known seed must break an
 invariant within 4000 steps:
@@ -417,14 +417,14 @@ invariant within 4000 steps:
 | 1376 | 2956 | election safety: replicas 1 and 3 both led term 8 |
 | 4405 | 861 | election safety: replicas 4 and 3 both led term 4 |
 | 5160 | 1172 | election safety: replicas 1 and 3 both led term 6 |
-| 6990 | 1885 | election safety: replicas 3 and 1 both led term 6 |
+| 6990 | 1907 | election safety: replicas 3 and 7 both led term 6 |
 | 8121 | 1333 | election safety: replicas 4 and 2 both led term 5 |
-| 1021 | 785 | committed entries durable: leader 4 of term 3 lacks committed index 22 |
-| 98 | 2579 | committed entries durable: leader 2 of term 8 lacks committed index 48 |
-| 149 | 1873 | committed entries durable: leader 3 of term 8 lacks committed index 30 |
-| 384 | 1015 | committed entries durable: leader 2 of term 5 lacks committed index 27 |
-| 447 | 3432 | committed entries durable: leader 3 of term 8 lacks committed index 67 |
-| 519 | 3231 | committed entries durable: leader 4 of term 7 lacks committed index 61 |
+| 1021 | 785 | committed entries durable: leader 4 of term 3 holds {Term:3 Type:0 Cmd:} at committed index 22, committed as {Term:2 Type:0 Cmd:seed1021-cmd20} |
+| 98 | 2579 | committed entries durable: leader 2 of term 8 holds {Term:8 Type:0 Cmd:} at committed index 48, committed as {Term:6 Type:0 Cmd:seed98-cmd56} |
+| 962 | 3023 | committed entries durable: leader 4 of term 9 holds {Term:9 Type:0 Cmd:} at committed index 82, committed as {Term:8 Type:0 Cmd:} |
+| 384 | 1015 | committed entries durable: leader 2 of term 5 holds {Term:5 Type:0 Cmd:} at committed index 27, committed as {Term:4 Type:0 Cmd:seed384-cmd26} |
+| 447 | 3432 | committed entries durable: leader 3 of term 8 holds {Term:8 Type:0 Cmd:} at committed index 67, committed as {Term:7 Type:0 Cmd:seed447-cmd63} |
+| 1265 | 2160 | committed entries durable: leader 2 of term 6 holds {Term:6 Type:0 Cmd:} at committed index 28, committed as {Term:5 Type:0 Cmd:seed1265-cmd28} |
 
 ### Release candidate evidence
 
