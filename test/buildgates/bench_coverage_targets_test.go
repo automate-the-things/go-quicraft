@@ -87,9 +87,65 @@ func benchPackageTargets(t *testing.T) []string {
 	return targets
 }
 
+// goTestValueFlags are the `go test` flags whose value may be the next argument.
+// The value of a flag missing here counts as a package, so the test fails and
+// does not hide a package.
+var goTestValueFlags = []string{
+	"bench", "benchtime", "blockprofile", "count", "covermode", "coverpkg", "coverprofile", "cpu", "cpuprofile",
+	"exec", "gcflags", "ldflags", "memprofile", "mod", "mutexprofile", "o", "outputdir", "p", "parallel", "run",
+	"skip", "tags", "timeout", "trace", "vet",
+}
+
+// goTestPackages returns the package arguments of a recorded `go test` run: what
+// is left after `test`, the flags and the flags' values.
+func goTestPackages(run string) []string {
+	args := strings.Fields(run)
+	if len(args) == 0 || args[0] != "test" {
+		return nil
+	}
+	var pkgs []string
+	for i := 1; i < len(args); i++ {
+		if !strings.HasPrefix(args[i], "-") {
+			pkgs = append(pkgs, args[i])
+			continue
+		}
+		// `-bench=.` holds its value and is not in the list; `-bench .` is.
+		if slices.Contains(goTestValueFlags, strings.TrimLeft(args[i], "-")) {
+			i++
+		}
+	}
+	return pkgs
+}
+
+// TestBenchGoTestPackages checks that goTestPackages finds every package of a run
+// and takes no flag value for one.
+func TestBenchGoTestPackages(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		run  string
+		want []string
+	}{
+		{name: "one package", run: "test -run=^$ -bench=. -benchmem ./pkg/a/", want: []string{"./pkg/a/"}},
+		{name: "second package after", run: "test -bench=. -benchmem ./pkg/a/ ./pkg/b/", want: []string{"./pkg/a/", "./pkg/b/"}},
+		{name: "second package before", run: "test -bench=. -benchmem ./pkg/b/ ./pkg/a/", want: []string{"./pkg/b/", "./pkg/a/"}},
+		{name: "no package", run: "test -run=^$ -bench=. -benchmem"},
+		{name: "separate flag values", run: "test -run ^$ --bench . -benchmem -count 1 ./pkg/a/", want: []string{"./pkg/a/"}},
+		{name: "flag after the package", run: "test -bench=. ./pkg/a/ -benchmem", want: []string{"./pkg/a/"}},
+		{name: "separate flag value at the end", run: "test -bench ."},
+		{name: "not a test run", run: "build ./pkg/a/"},
+		{name: "empty run"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := goTestPackages(tc.run); !slices.Equal(got, tc.want) {
+				t.Errorf("goTestPackages(%q) = %q, want %q", tc.run, got, tc.want)
+			}
+		})
+	}
+}
+
 // benchRunsByTarget runs each target by itself and returns the go arguments of its
 // one benchmark. Those arguments identify the target, because no two targets may
-// have the same, and they name the package the target is called after.
+// have the same, and their only package is the one the target is called after.
 func benchRunsByTarget(t *testing.T, targets []string) map[string]string {
 	t.Helper()
 	makefile := readRepoFile(t, makefilePath)
@@ -107,8 +163,8 @@ func benchRunsByTarget(t *testing.T, targets []string) map[string]string {
 		if other, taken := targetOf[run]; taken {
 			t.Errorf("%s and %s both run %q, so one package is measured twice", other, target, run)
 		}
-		if variable, pkg := benchTargetPackage(makefile, target); pkg == "" || !strings.HasSuffix(run, " "+pkg) {
-			t.Errorf("make %s runs %q, want the package of %s, %q", target, run, variable, pkg)
+		if variable, pkg := benchTargetPackage(makefile, target); pkg == "" || !slices.Equal(goTestPackages(run), []string{pkg}) {
+			t.Errorf("make %s runs %q, want only the package of %s, %q", target, run, variable, pkg)
 		}
 		runOf[target], targetOf[run] = run, target
 	}
