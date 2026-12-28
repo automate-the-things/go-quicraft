@@ -23,6 +23,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -89,6 +90,31 @@ func awaitLogged(t *testing.T, logs *lockedLogBuffer, want string) {
 			t.Fatalf("no WARN %q within %v; logs:\n%s", want, closeWaitsDeadline, logs.String())
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// importCloseWatcherFrame is the frame of the goroutine of ImportSnapshot that
+// cancels the import once Close begins.
+const importCloseWatcherFrame = ".(*Host).ImportSnapshot.func1("
+
+// awaitImportsCancelledByClose waits until Close waits for the running imports
+// and its cancel has reached each of them. Close begins before that cancel
+// does, so an import released in between can still run to its end.
+func awaitImportsCancelledByClose(t *testing.T) {
+	t.Helper()
+	if err := waitForGoroutineIn(closeWaitsDeadline, "(*Host).awaitCloseWaiters"); err != nil {
+		t.Fatalf("Close did not wait for the running import: %v", err)
+	}
+	buf := make([]byte, 1<<20)
+	if !waitUntil(closeWaitsDeadline, func() bool {
+		n := runtime.Stack(buf, true)
+		if n == len(buf) {
+			buf = make([]byte, 2*len(buf)) // truncated: look again
+			return false
+		}
+		return !strings.Contains(string(buf[:n]), importCloseWatcherFrame)
+	}) {
+		t.Fatalf("the cancel of Close did not reach the running import within %v", closeWaitsDeadline)
 	}
 }
 
@@ -256,9 +282,7 @@ func TestHostClose_CloseWaitsForRunningImport(t *testing.T) {
 
 	closeErr := make(chan error, 1)
 	go func() { closeErr <- f.host.Close() }()
-	if err := waitForGoroutineIn(closeWaitsDeadline, "(*Host).awaitCloseWaiters"); err != nil {
-		t.Fatalf("Close did not wait for the running import: %v", err)
-	}
+	awaitImportsCancelledByClose(t)
 	releaseOnce.Do(func() { close(release) })
 	if err := awaitCloseResult(t, closeErr, "Close"); err != nil {
 		t.Fatalf("Close = %v", err)
@@ -497,6 +521,9 @@ func (c *closeImportHost) startHeldReader(ctx context.Context, t *testing.T, art
 	result := make(chan error, 1)
 	go func() { result <- c.host.ImportSnapshot(ctx, c.shardID, wrap(r)) }()
 	awaitSignal(t, r.reached, "the import did not read half its artifact")
+	if err := waitForGoroutineIn(closeWaitsDeadline, importCloseWatcherFrame); err != nil {
+		t.Fatalf("the held import does not watch for Close: %v", err)
+	}
 	return result, release
 }
 
@@ -631,9 +658,7 @@ func TestHostClose_InterruptedImportSaysWhoEndedIt(t *testing.T) {
 
 				closeErr := make(chan error, 1)
 				go func() { closeErr <- c.host.Close() }()
-				if err := waitForGoroutineIn(closeWaitsDeadline, "(*Host).awaitCloseWaiters"); err != nil {
-					t.Fatalf("Close did not wait for the running import: %v", err)
-				}
+				awaitImportsCancelledByClose(t)
 				endCaller()
 				release()
 
@@ -728,9 +753,7 @@ func TestImportSnapshot_ReaderReturnsCallerContextError(t *testing.T) {
 					closeErr := make(chan error, 1)
 					if closing {
 						go func() { closeErr <- c.host.Close() }()
-						if err := waitForGoroutineIn(closeWaitsDeadline, "(*Host).awaitCloseWaiters"); err != nil {
-							t.Fatalf("Close did not wait for the running import: %v", err)
-						}
+						awaitImportsCancelledByClose(t)
 					}
 					endCaller()
 					release()
@@ -806,10 +829,8 @@ func TestHostClose_ImportWaitingForLockSaysRepeat(t *testing.T) {
 
 			if !tc.closing {
 				go func() { closeErr <- c.host.Close() }()
-				if err := waitForGoroutineIn(closeWaitsDeadline, "(*Host).awaitCloseWaiters"); err != nil {
-					t.Fatalf("Close did not wait for the import that holds the lock: %v", err)
-				}
 			}
+			awaitImportsCancelledByClose(t)
 			release()
 			if err := awaitCloseResult(t, heldErr, "the ImportSnapshot that holds the lock"); !errors.Is(err, ErrClosed) {
 				t.Errorf("the ImportSnapshot that holds the lock = %v, want ErrClosed", err)
