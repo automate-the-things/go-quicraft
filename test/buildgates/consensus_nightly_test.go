@@ -998,6 +998,13 @@ func nightlyLengthProblems(wf *nightlyWorkflow, fuzzTargets int) []string {
 			}
 			fuzzed = true
 			env := envOf(wf, j, st)
+			// The step checks its environment's FUZZ_TIME before it fuzzes,
+			// whatever the command passes to make.
+			stepTime := env["FUZZ_TIME"]
+			stepTimeOK := wholeFuzzTime.MatchString(stepTime)
+			if !stepTimeOK {
+				problems = append(problems, fmt.Sprintf("job %s: the step's FUZZ_TIME %q is not whole seconds or minutes", name, stepTime))
+			}
 			calls := 0
 			for _, l := range scriptLines(st.Run) {
 				_, code := shellWords(l)
@@ -1011,6 +1018,9 @@ func nightlyLengthProblems(wf *nightlyWorkflow, fuzzTargets int) []string {
 				if unresolved != nil {
 					problems = append(problems, fmt.Sprintf("job %s: %v", name, unresolved))
 					continue
+				}
+				if !stepTimeOK && raw == stepTime {
+					continue // reported above
 				}
 				per, err := time.ParseDuration(raw)
 				if err != nil {
@@ -1126,6 +1136,12 @@ func TestConsensusNightly_Lengths_FailOnChangedCopies(t *testing.T) {
 		}},
 		{`FUZZ_TIME "5m28s" is not whole seconds or minutes`, func(wf *nightlyWorkflow) {
 			setJob(wf, "fuzz", func(j *nightlyJob) { j.Env["FUZZ_TIME"] = "5m28s" })
+		}},
+		// The step stops on its environment's value also when the command
+		// passes make a good one of its own.
+		{`the step's FUZZ_TIME "327.5s" is not whole seconds or minutes`, func(wf *nightlyWorkflow) {
+			replaceInRuns(wf, `FUZZ_TIME="$FUZZ_TIME"`, `FUZZ_TIME=328s`)
+			setJob(wf, "fuzz", func(j *nightlyJob) { j.Env["FUZZ_TIME"] = "327.5s" })
 		}},
 		// The command's own FUZZ_TIME= is what make uses, whatever the
 		// environment says.
