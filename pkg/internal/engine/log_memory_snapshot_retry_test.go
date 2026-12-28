@@ -85,7 +85,7 @@ func TestByteSnapshot_RemovalFailureRetriedWithNoNewApply(t *testing.T) {
 
 // A restarted on-disk state machine has its applied index seeded, but no
 // snapshot at it. Its stored log at the trigger still gets the snapshot that
-// frees it from the shard trigger, and a snapshot request from the host trigger.
+// frees it, from the shard trigger and from the host trigger.
 func TestByteTrigger_RestartedOnDiskStateWithNoSnapshot(t *testing.T) {
 	const trigger = 20_000
 	newRestarted := func(t *testing.T, p *snapshotPool) *Node {
@@ -113,19 +113,21 @@ func TestByteTrigger_RestartedOnDiskStateWithNoSnapshot(t *testing.T) {
 	})
 
 	t.Run("host trigger", func(t *testing.T) {
-		stopC := make(chan struct{})
-		defer close(stopC)
 		ldb := newByteLogDB()
 		ldb.setEntries(7, 1, uniformLens(60, 1000))
-		p := newSnapshotPool(1, ldb, nil, nil, nil, stopC, nil)
+		p, _ := newByteRetryPool(t, ldb)
 		node := newRestarted(t, p)
 		p.nodes = func() []*Node { return []*Node{node} }
-		p.hostLogBytesLimit = 2 * ldb.storedBytes(7)
+		hostTrigger := ldb.storedBytes(7)
+		p.hostLogBytesLimit = 2 * hostTrigger
 		if !p.maybeSnapshotForHost() {
 			t.Fatal("restarted shard with no snapshot not asked by the host trigger")
 		}
-		if req, ok := takeRequest(p); !ok || req.node != node {
-			t.Fatal("no request queued for the restarted shard")
+		if res := awaitSnapshotResult(t, p, "save"); res.err != nil || res.index != 60 {
+			t.Fatalf("save = (%d, %v), want (60, nil)", res.index, res.err)
+		}
+		if got := ldb.storedBytes(7); got >= hostTrigger {
+			t.Fatalf("stored bytes %d after the save, want below the host's trigger %d", got, hostTrigger)
 		}
 	})
 }
