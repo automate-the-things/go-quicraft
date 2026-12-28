@@ -54,7 +54,6 @@ model or client of its own ([SPEC](docs/SPEC.md#boundaries)).
 - **clusterproof-harness** — three replicas as separate processes, killed at random under load, lose no acknowledged write — [#1301](../../issues/1301) — done
 - **clusterproof-ci** — CI runs that harness on `main` and on the pull requests that touch what it covers — [#1302](../../issues/1302) — done
 - **durable-by-default** — with the defaults a write is acknowledged only after a quorum has fsynced it — [#1303](../../issues/1303) — done
-- **release** — the public-releasability gate, the release recipe and automatic `-alpha` pre-releases — [0.16.0-alpha](../../releases/tag/v0.16.0-alpha), [#1720](../../issues/1720) — done
 - **v1.0.0-hardening** — review fixes on the multi-group host and the Dragonboat compatibility layer — [#1150](../../issues/1150) — done
 
 ## Now
@@ -66,6 +65,7 @@ The open rows of the `v1.0.0 release candidate` milestone, in order:
 - **rolling-upgrade-proof** — the two-build upgrade test gates transport, wire-type and version-switch changes and each release candidate — [#1465](../../issues/1465) — open
 - **consensus-fault-evidence** — linearizability checked against live replicas under network faults, membership changes, snapshot recovery and transfer — [#1466](../../issues/1466) — open
 - **relocate-replica** — a stopped replica continues under another data directory with the same replica ID, identity and membership; it adds a log record type, so it lands before the formats freeze — [#1706](../../issues/1706) — open
+- **release** — the releasability gate and automatic `-alpha` pre-releases are on main; left: a candidate is signed in a job of its own ([#1961](../../issues/1961)), and alphas keep their `v1.0.N-alpha` numbers when a candidate is tagged — [#1720](../../issues/1720) — open
 - **multi-group-host** — a failed shard reports no leader and no follower progress, as a paused one does — [#2019](../../issues/2019) — open
 - **raft-consensus** — the saved mark of the in-memory log never falls behind its first entry — [#1964](../../issues/1964) — open
 - **seal-barrier** — the review points left on the verified-epoch hook and the log records of a key rotation — [#1659](../../issues/1659) — open
@@ -82,7 +82,6 @@ Further open work on rows named above:
 - `raft-consensus`, `membership-changes`, `campaign-config-current` — membership changes follow thesis section 4.1 with its author's correction: votes by term and log, a configuration in effect on append — [#2041](../../issues/2041) — open; two of its slices wait for slices of `lost-log-replica`
 - `log-storage` — each new segment names the segment before it and where that one ended — [#1463](../../issues/1463) — open; slice `segment-link` of `lost-log-replica`'s plan
 - `quic-transport`, `seal-barrier` — TLS, QUIC, certificate and revocation checks and the barrier follow the current text of each pinned standard; the references index names its updates and errata — [#2042](../../issues/2042) — open
-- `release` — alphas keep their `v1.0.N-alpha` numbers when a candidate is tagged — [#1720](../../issues/1720) — open
 
 ## Next
 
