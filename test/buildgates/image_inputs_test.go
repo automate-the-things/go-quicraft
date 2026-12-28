@@ -343,19 +343,20 @@ func runTreeGit(t *testing.T, dir string, args ...string) {
 }
 
 // runItImage runs `make it-image` in dir, apart from the caller's repository
-// and image variables.
-func runItImage(t *testing.T, dir string) (stdout, stderr string, err error) {
+// and image variables. Each of args is a variable on make's command line.
+func runItImage(t *testing.T, dir string, args ...string) (stdout, stderr string, err error) {
 	t.Helper()
 	env := childMakeEnv(gitIsolatedEnv(), "IT_IMAGE", "IT_TAG", "IT_INPUTS")
-	return runChildMake(t, dir, append(env, "GIT_CEILING_DIRECTORIES="+filepath.Dir(dir)), "it-image")
+	return runChildMake(t, dir, append(env, "GIT_CEILING_DIRECTORIES="+filepath.Dir(dir)), append(args, "it-image")...)
 }
 
 var itImageLine = regexp.MustCompile(`^go-quicraft-ci-it:[0-9a-f]{16}\n$`)
 
-// itImage returns the image name `make it-image` prints in dir.
-func itImage(t *testing.T, dir string) string {
+// itImage returns the image name `make it-image` prints in dir, with args on
+// make's command line.
+func itImage(t *testing.T, dir string, args ...string) string {
 	t.Helper()
-	out, errOut, err := runItImage(t, dir)
+	out, errOut, err := runItImage(t, dir, args...)
 	if err != nil {
 		t.Fatalf("make it-image failed: %v\n%s%s", err, out, errOut)
 	}
@@ -476,6 +477,44 @@ func TestIntegrationTagFollowsWhatDockerCopies(t *testing.T) {
 				t.Fatalf("%s: tag changed = %v, want %v (before %safter %s)", tc.file, changed, tc.changes, before, after)
 			}
 		})
+	}
+}
+
+// TestIntegrationTagIgnoresTheTestFilter: IT_SKIP chooses the tests of the
+// WAL-sync pass and no file of the image, so a filter on make's command line,
+// as ci.yml gives one, neither changes the tag nor hides a copied file from it.
+func TestIntegrationTagIgnoresTheTestFilter(t *testing.T) {
+	t.Parallel()
+	for _, filter := range []string{"IT_SKIP=test/t", "IT_SKIP="} {
+		t.Run(filter, func(t *testing.T) {
+			t.Parallel()
+			dir := itTagTree(t)
+			writeTreeFile(t, dir, "test/performance/bench.go", "package bench\n")
+			before := itImage(t, dir)
+			filtered := itImage(t, dir, filter)
+			if filtered != before {
+				t.Errorf("%s changes the tag: got %swant %s", filter, filtered, before)
+			}
+			writeTreeFile(t, dir, "test/t/t_test.go", "package changed\n")
+			if after := itImage(t, dir, filter); after == filtered {
+				t.Errorf("with %s an edit of test/t/t_test.go keeps the tag %s", filter, filtered)
+			}
+		})
+	}
+}
+
+// TestIntegrationTagExclusionIsNoTestFilter: the WAL-sync pass skips no test
+// unless IT_SKIP asks for it, and one from the environment counts.
+func TestIntegrationTagExclusionIsNoTestFilter(t *testing.T) {
+	t.Parallel()
+	requireTools(t, "make")
+	env := childMakeEnv(os.Environ(), "IT_RUN", "IT_SKIP")
+	if got := makeWords(t, repoRoot, "IT_WALSYNC_FILTER", env); len(got) != 0 {
+		t.Errorf("IT_WALSYNC_FILTER is %q by default, want it empty", got)
+	}
+	want := []string{"-skip", "TestSlow"}
+	if got := makeWords(t, repoRoot, "IT_WALSYNC_FILTER", append(env, "IT_SKIP=TestSlow")); !slices.Equal(got, want) {
+		t.Errorf("IT_WALSYNC_FILTER is %q with IT_SKIP=TestSlow in the environment, want %q", got, want)
 	}
 }
 

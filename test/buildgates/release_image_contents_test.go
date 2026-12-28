@@ -320,6 +320,29 @@ func TestReleaseImageSBOMNamesSources(t *testing.T) {
 	})
 
 	const (
+		// The end of the entry of make in the inventory, from its licence on.
+		makePurl    = "      ],\n      \"purl\": \"pkg:apk/alpine/make@"
+		makeLicence = "            \"id\": \"GPL-3.0-or-later\"\n          }\n        }\n" + makePurl
+	)
+	t.Run("GPL licence in one record only", func(t *testing.T) {
+		t.Parallel()
+		// make is under the GPL in the package database alone, mpfr4 in the
+		// inventory alone, and the AGPL of musl does not count.
+		inv := replaceOnce(t, inventory, makeLicence, strings.Replace(makeLicence, "GPL-3.0-or-later", "MIT", 1))
+		pkgs := replaceOnce(t, packages, "L:LGPL-3.0-or-later\n", "L:MPL-2.0\n")
+		pkgs = replaceOnce(t, pkgs, "L:MIT\n", "L:AGPL-3.0-or-later\n")
+		printed, written, err := nameImageSources(t, inv, pkgs, serveApkIndexes(t, recordedOrigins()))
+		if err != nil {
+			t.Fatalf("name the sources: %v\n%s", err, printed)
+		}
+		if got, _ := takeSources(t, written); !reflect.DeepEqual(got, want) {
+			t.Errorf("source addresses:\n got %v\nwant %v", got, want)
+		}
+	})
+
+	const (
+		licences  = "      \"licenses\": [\n        {\n          \"license\": {\n"
+		readline  = "P:readline\nV:8.3.3-r1\nA:x86_64\nL:GPL-3.0-or-later\no:readline\nc:5504df8c8b316d71b6c1aa4eae2d6f9665326536\n\n"
 		xzCommit  = "c:5504df8c8b316d71b6c1aa4eae2d6f9665326536\n"
 		srcName   = "\"name\": \"aquasecurity:trivy:SrcName\",\n          \"value\": "
 		linterRef = `"pkg:golang/` + linter + `@v2.15.0"`
@@ -346,6 +369,10 @@ func TestReleaseImageSBOMNamesSources(t *testing.T) {
 		{name: "component without a source package", inventory: [2]string{srcName + `"mpfr4"`, srcName + `""`}, want: []string{"mpfr4", "SrcName"}},
 		{name: "GPL component of no package and no program", inventory: [2]string{`"name": "github.com/BurntSushi/toml",`, `"name": "github.com/BurntSushi/toml", "licenses": [{"expression": "MIT OR GPL-3.0-only"}],`}, want: []string{"github.com/BurntSushi/toml", "source address"}},
 		{name: "licence entry without a licence", inventory: [2]string{`"id": "MIT"`, `"url": "MIT"`}, want: []string{"musl", "licence"}},
+		{name: "GPL package without a licence in the inventory", inventory: [2]string{licences + makeLicence, strings.TrimPrefix(makePurl, "      ],\n")}, want: []string{"make", "licence", "inventory"}},
+		{name: "package without a licence in the database", packages: [2]string{"L:MIT\n", ""}, want: []string{"musl", "licence", "package database"}},
+		{name: "package with an empty licence in the database", packages: [2]string{"L:MIT\n", "L:\n"}, want: []string{"musl", "licence", "package database"}},
+		{name: "GPL package the inventory does not list", packages: [2]string{packages, readline + packages}, want: []string{"readline", "source address"}},
 		{name: "source address already there", inventory: [2]string{`"name": "make",`, `"name": "make", "externalReferences": [{"type": "source-distribution", "url": "https://example.test/"}],`}, want: []string{"make", "already"}},
 		{name: "program without a main module", inventory: [2]string{"\"dependsOn\": [\n        " + linterRef + "\n      ]", `"dependsOn": []`}, want: []string{"usr/local/bin/golangci-lint", "main module"}},
 		{name: "program of no released version", inventory: [2]string{`"version": "v2.15.0"`, `"version": "(devel)"`}, want: []string{linter, "(devel)"}},
