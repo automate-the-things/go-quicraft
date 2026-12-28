@@ -93,7 +93,7 @@ func (e *AdapterUpdateError) Unwrap() error {
 }
 
 // AdapterLookupError wraps an error returned by the inner state machine's
-// Lookup method.
+// Lookup or NALookup method.
 type AdapterLookupError struct {
 	Cause error
 }

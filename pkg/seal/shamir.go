@@ -107,7 +107,8 @@ type ShamirConfig struct {
 	TotalShares int `json:"total_shares"`
 
 	// QuorumTTL is the maximum duration to wait for all shares to arrive.
-	// Defaults to DefaultQuorumTTL if zero.
+	// Nothing in this module reads it or replaces a zero value; an embedder
+	// that wants DefaultQuorumTTL for zero applies it itself.
 	QuorumTTL time.Duration `json:"quorum_ttl,omitempty"`
 }
 
