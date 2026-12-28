@@ -30,9 +30,9 @@ import (
 // acquires the lock once per drain cycle regardless of item count.
 //
 // The maxLen parameter provides backpressure: Add returns false when the
-// write buffer has reached capacity, signaling the caller to apply
-// backpressure (e.g., return ErrSystemBusy). Unlike SwapBuffer, this
-// queue is bounded to prevent unbounded memory growth under load.
+// items would take the write buffer past it, signaling the caller to apply
+// backpressure (e.g., return ErrSystemBusy). Unlike SwapBuffer, where a
+// maxLen of 0 means no limit, this queue is always bounded.
 type EntryQueue[T any] struct {
 	mu       sync.Mutex
 	writeBuf []T
@@ -68,8 +68,8 @@ func NewEntryQueue[T any](initCap, maxLen int) *EntryQueue[T] {
 }
 
 // Add appends items to the write buffer. Returns true if the items were
-// accepted, false if the queue is at capacity (len >= maxLen). When
-// false is returned, no items are added.
+// accepted, false if they would take the write buffer past maxLen or the
+// queue is closed. When false is returned, no items are added.
 //
 // Safe for concurrent use by multiple producer goroutines.
 func (q *EntryQueue[T]) Add(items []T) bool {
@@ -149,8 +149,8 @@ func (q *EntryQueue[T]) CloseAndDrop() {
 }
 
 // AddOne appends a single item to the write buffer. Returns true if the
-// item was accepted, false if the queue is at capacity. This avoids the
-// overhead of slice creation for single-item producers (e.g., transport
+// item was accepted, false if the queue is at capacity or closed.
+// This avoids the overhead of slice creation for single-item producers (e.g., transport
 // message delivery).
 //
 // Safe for concurrent use by multiple producer goroutines.

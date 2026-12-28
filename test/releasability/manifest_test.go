@@ -210,7 +210,8 @@ func publishedFiles(ctx context.Context, root string) ([]string, error) {
 }
 
 // statIndex stats the git index from this process, so that go test's result
-// cache keys on it. The manifest is read by git in a subprocess, which the
+// cache keys on it when it lies under the module root (the index of a linked
+// worktree does not). The manifest is read by git in a subprocess, which the
 // cache cannot see: without this, staging a new file — whose contents the
 // previous run never opened — leaves a plain `go test` reporting a cached pass
 // over a tree that now leaks. A missing index (a repository with nothing

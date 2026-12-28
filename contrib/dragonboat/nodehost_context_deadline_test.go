@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -122,11 +123,13 @@ func TestNodeHost_SyncCallsContextDeadline(t *testing.T) {
 }
 
 // detachedLookupSM is a state machine whose Lookup and NALookup panic with
-// panicWith when it is set, and otherwise wait for release to close and
-// then record the query bytes they see on seen (without blocking).
+// panicWith when it is set, and otherwise count themselves in entered, wait
+// for release to close and then record the query bytes they see on seen
+// (without blocking).
 type detachedLookupSM struct {
 	testStateMachine
 	panicWith interface{}
+	entered   atomic.Int64
 	release   chan struct{}
 	seen      chan string
 }
@@ -142,6 +145,7 @@ func (sm *detachedLookupSM) Lookup(query interface{}) (interface{}, error) {
 	if sm.panicWith != nil {
 		panic(sm.panicWith)
 	}
+	sm.entered.Add(1)
 	<-sm.release
 	b, _ := query.([]byte)
 	sm.record(b)
@@ -152,6 +156,7 @@ func (sm *detachedLookupSM) NALookup(key []byte) ([]byte, error) {
 	if sm.panicWith != nil {
 		panic(sm.panicWith)
 	}
+	sm.entered.Add(1)
 	<-sm.release
 	sm.record(key)
 	return nil, nil
@@ -238,6 +243,18 @@ func TestNodeHost_SyncCallsContextDeadline_DetachedLookupsAreBounded(t *testing.
 	for i := 0; i < maxDetachedLookups; i++ {
 		if _, err := nh.ReadLocalNode(completedReadIndex(t, nh, 1), nil); !errors.Is(err, ErrTimeout) {
 			t.Fatalf("lookup %d: err = %v, want ErrTimeout", i, err)
+		}
+	}
+	// On a busy machine the deadline can pass before a lookup reaches the
+	// state machine. Such a lookup returns and gives its slot back, so read
+	// on until maxDetachedLookups of them are held inside the state machine.
+	fillBy := time.Now().Add(30 * time.Second)
+	for sm.entered.Load() < maxDetachedLookups {
+		if time.Now().After(fillBy) {
+			t.Fatalf("%d lookups reached the state machine within 30s, want %d", sm.entered.Load(), maxDetachedLookups)
+		}
+		if _, err := nh.ReadLocalNode(completedReadIndex(t, nh, 1), nil); !errors.Is(err, ErrTimeout) && !errors.Is(err, ErrSystemBusy) {
+			t.Fatalf("lookup while filling the bound: err = %v, want ErrTimeout or ErrSystemBusy", err)
 		}
 	}
 	if _, err := nh.ReadLocalNode(completedReadIndex(t, nh, 1), nil); !errors.Is(err, ErrSystemBusy) {

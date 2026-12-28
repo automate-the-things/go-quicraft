@@ -36,7 +36,8 @@ type Entry struct {
 	// UnmarshalFrom refuse a value that sets any of them (see
 	// entryTypeReservedMask).
 	Type uint64
-	// Key is the client request key for deduplication.
+	// Key is the proposal key that matches the applied entry to the request
+	// waiting for it. Deduplication uses ClientID and SeriesID.
 	Key uint64
 	// ClientID is the session client ID.
 	ClientID uint64

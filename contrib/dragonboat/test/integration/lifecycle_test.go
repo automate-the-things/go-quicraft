@@ -202,7 +202,7 @@ func TestIntegration_DB_NodeHostID_IsStatic(t *testing.T) {
 	t.Logf("NodeHost ID is stable: %s", id1)
 }
 
-// TestIntegration_DB_StopShard verifies StopShard stops a running shard
+// TestIntegration_DB_StopShard_And_StopReplica verifies StopShard stops a running shard
 // and StopReplica stops a specific replica.
 func TestIntegration_DB_StopShard_And_StopReplica(t *testing.T) {
 	pki := dbTestPKIFor(t)

@@ -59,8 +59,9 @@ type remoteHost struct {
 	env                 []string
 }
 
-// newRemoteHost makes a host whose PATH holds the named tools of this machine
-// and the fake go, curl and ssh-keyscan.
+// newRemoteHost makes a host whose PATH holds sh, the named tools of this machine
+// and the fake curl and ssh-keyscan. The fake go is in the host's
+// $HOME/sdk/go<version>/bin, which the recipes put on PATH.
 func newRemoteHost(t *testing.T, tools ...string) remoteHost {
 	t.Helper()
 	requireTools(t, append([]string{"make", "git", "sh"}, tools...)...)
@@ -132,9 +133,9 @@ func TestRemoteSync_SendsTheDevcontainer(t *testing.T) {
 }
 
 // TestRemoteSync_HandsOverTheFilterAndTheTag checks the rsync arguments and the
-// remote make line without a real rsync, which the CI image does not hold.
-// Which files a filter lets through, only TestRemoteSync_SendsTheDevcontainer
-// proves, with the real one.
+// remote make line without a real rsync.
+// Which files a filter lets through, TestRemoteSync_SendsTheDevcontainer and
+// TestRemoteSyncSendsBuildDocker prove, with the real one.
 func TestRemoteSync_HandsOverTheFilterAndTheTag(t *testing.T) {
 	const sum = "0123abcd"
 	for _, tc := range []struct {

@@ -3,7 +3,7 @@
 
 set -eu
 
-cd "$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+cd "$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
 root=$(pwd)
 
 GOWORK=off
@@ -113,8 +113,9 @@ cd "$root"
 # scripts/api-approved.txt lets that one
 # change pass against that one base. A final version and a pre-release of a
 # later version honour no entry.
-# An entry for this base that apidiff does not report fails, even
-# when nothing is reported, so the list never outlives the change it names.
+# An entry for this base that apidiff does not report fails, whatever VERSION
+# is and even when nothing is reported, so the list never outlives the change
+# it names.
 # Only the tracked list is read, so an approval is always a reviewed change
 # to the tree, never a setting of the environment the check runs in.
 approved=scripts/api-approved.txt
@@ -138,16 +139,19 @@ if before_first_stable "$version" && before_first_stable "${base#v}"; then
 	approvals_apply=1
 fi
 awk '/^- /{print pkg " " $0; next} {pkg=$0}' "$report" | sort -u >"$tmp/changes"
-: >"$tmp/allowed"
-if [ "$approvals_apply" -eq 1 ]; then
-	if [ -f "$approved" ]; then
-		awk -v b="$base" '$1 == b {sub(/^[^ ]+ /, ""); print}' "$approved" | sort -u >"$tmp/allowed"
-	fi
-elif [ "$incompatible" -ne 0 ] && [ -f "$approved" ] && [ -s "$approved" ]; then
-	echo "api-check: VERSION $version and the base $base are not both pre-releases of a version up to v1.1.0, so $approved is not honoured"
+: >"$tmp/listed"
+if [ -f "$approved" ]; then
+	awk -v b="$base" '$1 == b {sub(/^[^ ]+ /, ""); print}' "$approved" | sort -u >"$tmp/listed"
 fi
-comm -23 "$tmp/changes" "$tmp/allowed" >"$tmp/unapproved"
-comm -13 "$tmp/changes" "$tmp/allowed" >"$tmp/stale"
+if [ "$approvals_apply" -eq 1 ]; then
+	comm -23 "$tmp/changes" "$tmp/listed" >"$tmp/unapproved"
+else
+	cp "$tmp/changes" "$tmp/unapproved"
+	if [ "$incompatible" -ne 0 ] && [ -s "$approved" ]; then
+		echo "api-check: VERSION $version and the base $base are not both pre-releases of a version up to v1.1.0, so $approved is not honoured"
+	fi
+fi
+comm -13 "$tmp/changes" "$tmp/listed" >"$tmp/stale"
 if [ -s "$tmp/stale" ]; then
 	echo "api-check: FAIL: $approved approves changes against $base that are not reported; remove them:" >&2
 	cat "$tmp/stale" >&2

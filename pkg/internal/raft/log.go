@@ -164,6 +164,10 @@ type raftLog struct {
 	// log once; see PublishPendingConfig.
 	pendingSeeded bool
 
+	// latest is the latest configuration in this log, kept by Peer; nil on a
+	// raft without one. append reports every entry to it.
+	latest *latestConfig
+
 	// recoveryClamp records the clamp newRaftLog applied to a recovered
 	// commit index ahead of the log; zero when none was applied.
 	// Applied() is the only trustworthy test for a clamp: a field-wise
@@ -242,11 +246,14 @@ type pendingView struct {
 // A payload that does not decode is skipped here and refused where it matters:
 // the propose-time gate never appends one, and the apply path faults the shard
 // on it. Recording nothing for it is the safe direction.
-func (l *raftLog) noteConfigChanges(entries []proto.Entry) {
+//
+// It reports whether the batch holds a config-carrying entry.
+func (l *raftLog) noteConfigChanges(entries []proto.Entry) (found bool) {
 	for i := range entries {
 		e := &entries[i]
 		switch e.Type & proto.EntryTypeMask {
 		case proto.EntryConfigChange:
+			found = true
 			if e.Index > l.confChangeIndex {
 				l.confChangeIndex = e.Index
 			}
@@ -263,6 +270,7 @@ func (l *raftLog) noteConfigChanges(entries []proto.Entry) {
 				l.recordPendingRemoval(cc.ReplicaID, e.Index)
 			}
 		case proto.EntryInitialMembership:
+			found = true
 			if e.Index > l.confChangeIndex {
 				l.confChangeIndex = e.Index
 			}
@@ -290,6 +298,7 @@ func (l *raftLog) noteConfigChanges(entries []proto.Entry) {
 			}
 		}
 	}
+	return found
 }
 
 // recordPendingAdd records that the entry at index admits replicaID with
@@ -1014,8 +1023,9 @@ func (l *raftLog) append(entries []proto.Entry) uint64 {
 	// Every path that puts an entry into the log runs through here (leader
 	// propose, follower append via tryAppend, the leadership no-op), so this
 	// is the one place that has to notice a config change.
-	l.noteConfigChanges(entries)
+	hasConfig := l.noteConfigChanges(entries)
 	l.inmem.merge(entries)
+	l.latest.appended(entries, hasConfig)
 	return l.lastIndex()
 }
 

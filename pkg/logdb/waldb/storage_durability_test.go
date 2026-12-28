@@ -476,7 +476,7 @@ func TestSaveSnapshot_RollsBackPartialRecord(t *testing.T) {
 // TestSaveSnapshot_RollsBackPartialRecord.
 //
 // SaveBootstrap was the ONE standalone writer with no checkpoint at all —
-// SaveSnapshot, RemoveEntriesTo and RemoveNodeData all take one. A record that
+// SaveSnapshot and RemoveEntriesTo both take one. A record that
 // failed midway therefore left its already-flushed blocks in the segment while
 // the caller was told the write failed, and nothing ever removed them. The next
 // successful write appends directly on top, so what recovery finds is a torn
@@ -619,8 +619,8 @@ func TestSaveSnapshot_RejectsZeroIndex(t *testing.T) {
 // which had no test of any kind: deleting its removal, and deleting the
 // emptiness guard that protects it, both left the whole suite green.
 //
-// Every Open creates a fresh active segment for each shard whose directory
-// already exists. When a LATER shard then fails the open, the segments the
+// Every Open creates a fresh active segment for each shard that already holds
+// a segment. When a LATER shard then fails the open, the segments the
 // earlier shards just created are brand-new empty files nobody will ever read.
 // Working through a fail-closed condition means opening repeatedly, so without
 // the cleanup each attempt leaves one dead file per shard behind — and those
