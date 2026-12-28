@@ -410,15 +410,22 @@ type Barrier struct {
 // Detected canary corruption is returned by Destroy as an error, not a panic
 // (go-enclave's Destroy never panics), and is logged here like any other
 // refused release.
+//
+// The release is done when this returns; the warning goes through
+// supervise.LogContained. Callers hold the barrier's lock, and some are deferred
+// while a panic unwinds: a log handler that uses the barrier must not block
+// them, and one that panics must not replace that panic.
 func releaseEnclave(e enclave.ByteAccess, what string) {
 	if e == nil {
 		return
 	}
 	if err := e.Destroy(); err != nil {
-		slog.Warn("quicraft/seal: locked memory release was refused or ran without a wipe",
-			"enclave", what,
-			"error", err,
-		)
+		supervise.LogContained(func() {
+			slog.Warn("quicraft/seal: locked memory release was refused or ran without a wipe",
+				"enclave", what,
+				"error", err,
+			)
+		})
 	}
 }
 
@@ -444,10 +451,12 @@ func releaseSealed(s enclave.Sealed, what string) {
 		return
 	}
 	if err := s.Destroy(); err != nil {
-		slog.Warn("quicraft/seal: sealed key release failed",
-			"enclave", what,
-			"error", err,
-		)
+		supervise.LogContained(func() {
+			slog.Warn("quicraft/seal: sealed key release failed",
+				"enclave", what,
+				"error", err,
+			)
+		})
 	}
 }
 
