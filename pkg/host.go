@@ -14970,6 +14970,7 @@ func buildTransportConfig(hc config.HostConfig) transport.Config {
 		MTLSConfig:                mtls,
 		RevocationConfig:          revCfg,
 		EventListener:             hc.EventListener,
+		AdmissionCheck:            tc.AdmissionCheck,
 	}
 	cfg.SetDefaults()
 	return cfg
