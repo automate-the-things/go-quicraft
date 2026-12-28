@@ -32,11 +32,11 @@ import (
 //   - the startup fold (SetProcessedIndex) refuses every campaign and returns
 //     the error, and Host.StartShard aborts on it.
 //
-// Without the returned error the third would fail OPEN. Refusing to campaign is
-// a LIVENESS answer to a SAFETY fact: the replica would come up on a
-// configuration it knows is unreconstructable and then serve reads and ack the
-// leader from it. The error beside the clamped index is what lets
-// Host.StartShard reach the same verdict as the other two.
+// The fold also stores the fault on the peer, so a caller that ignored the
+// error would still see the shard fail: HasUpdate reports work, GetUpdate
+// returns the fault and the engine fails the shard on it. The error beside the
+// clamped index is what lets Host.StartShard refuse the replica earlier, before
+// it is published.
 // ---------------------------------------------------------------------------
 
 // corruptTailFixture builds a replica whose committed log holds an

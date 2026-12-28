@@ -38,7 +38,8 @@ func (e *KeyNotFoundError) Error() string {
 
 // InvalidCommandError is returned when a command cannot be decoded, when
 // Lookup gets a query type it does not support, and when
-// ConcurrentStore.SaveSnapshot gets a context PrepareSnapshot did not return.
+// ConcurrentStore.SaveSnapshot gets a context of another type than the one
+// PrepareSnapshot returns.
 type InvalidCommandError struct {
 	Reason string
 }

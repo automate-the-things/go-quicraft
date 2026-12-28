@@ -52,8 +52,11 @@ func (e *CombineError) Error() string {
 // is never reported as this type: NewProtectedShare returns
 // [github.com/jeremyhahn/go-enclave.ErrSourceReadOnly] itself, with the value left as it was.
 //
-// It is also the actionable one for an operator: it says the host, container or
-// allocator budget is out of locked memory, not that the input was wrong.
+// It does not say that the input was wrong. The host, container or allocator
+// budget being out of locked memory is one cause. Another is an allocator whose
+// memory lacks a capability the call needs
+// ([github.com/jeremyhahn/go-enclave.CapabilityError]), where no higher limit
+// helps. Op and the wrapped Err tell them apart.
 type ProtectedMemoryError struct {
 	// Op names the operation that was refused, for diagnosis.
 	Op string

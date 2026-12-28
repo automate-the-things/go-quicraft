@@ -124,7 +124,8 @@ func (s *NoneStrategy) SealRootKeyProtected(ctx context.Context, rootKey enclave
 // UnsealRootKey returns an empty []byte because the barrier's no-encryption
 // branch wants a length-zero key it can carry through the same code path, and
 // there is no such thing as a protected buffer holding nothing — go-enclave
-// refuses a zero-length allocation with ErrEmptyEnclave, and an enclave that
+// refuses empty material with ErrEmptyEnclave and a zero size with
+// ErrInvalidSize, and an enclave that
 // "held" an empty key would be a protected wrapper around a fiction.
 //
 // So the honest answer to "give me the root key, protected" in no-encryption

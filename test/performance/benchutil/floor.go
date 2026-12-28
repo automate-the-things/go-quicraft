@@ -33,8 +33,9 @@ const maxErrorRate = 0.20
 // launches the larger calibrated runs if that invocation returns without
 // failing. At b.N=1 the sequential loops and etcd's concurrent helpers make ONE
 // operation and the other concurrent helpers make eight (one per goroutine), so
-// a single transient refusal is a 100% or 12.5% error rate -- and a rate-based floor would call b.Fatal on the
-// calibration probe and abort the whole benchmark before it measured anything.
+// two transient refusals of eight are a 25% error rate -- and a rate-based
+// floor would call b.Fatal on the calibration probe and abort the whole
+// benchmark before it measured anything.
 //
 // A rate is not meaningful over a handful of attempts anyway. Below this many,
 // the floor applies only the zero-completions check (a probe that could not

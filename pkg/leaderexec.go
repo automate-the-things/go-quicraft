@@ -36,10 +36,15 @@ import (
 // term is the leadership term the request is executed under: the handler
 // runs only while this replica leads the shard in that term and the leader
 // has committed an entry of it, so every entry committed in an earlier term
-// is committed here too (its apply may still be in flight). ctx ends with the
-// caller's deadline (five minutes from the call when the caller gives none;
-// at most five minutes for a request forwarded from another replica),
-// or when the host closes; a handler must honour it.
+// is committed here too (its apply may still be in flight).
+//
+// ctx ends when the host that runs the handler closes; a handler must honour
+// it. For a call made on the leader it also ends with the caller's ctx, or
+// five minutes from the call when that has no deadline. For a request
+// forwarded from another replica it does not follow the caller's ctx: the
+// caller sends the time it has left, and the leader starts a new timeout of
+// that length, at most five minutes, when it receives the request. The
+// handler can so run on after the caller gave up.
 //
 // An error is returned to the caller as a *LeaderHandlerError carrying its
 // text. Handlers for different requests run concurrently.

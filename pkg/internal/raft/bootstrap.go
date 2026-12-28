@@ -121,7 +121,7 @@ func initialMembershipFromEntry(e proto.Entry) (proto.Membership, error) {
 // A committed config-carrying entry whose payload does not decode is fatal, for
 // both entry types: the return is ErrCorruptConfigEntry joined with the decoder's
 // own error, so errors.Is finds the sentinel and the cause alike. This is the
-// same decision the runtime commit path makes (peer.applyMembershipEntry), and
+// same decision the runtime commit path makes (Peer.applyConfigEntry), and
 // the two must agree: the bytes are committed replicated state that every other
 // replica can read, so skipping one here reconstructs a membership that differs
 // from the rest of the shard — a replica computing quorum over its own voting
@@ -156,7 +156,7 @@ func ReconstructMembership(entries []proto.Entry) (proto.Membership, error) {
 			// BootstrapMembershipIndex. Adopting one anywhere else would
 			// replace the whole membership and roll the voting set back to the
 			// founding members — a configuration no live replica shares. The
-			// runtime commit path refuses it (peer.applyMembershipEntry); make
+			// runtime commit path refuses it (Peer.applyConfigEntry); make
 			// recovery reach the identical decision so the two cannot diverge.
 			// Today's sole caller pre-checks, but the guard must not depend on
 			// a caller-side invariant asserted in another file.

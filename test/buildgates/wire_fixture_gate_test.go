@@ -58,8 +58,8 @@ func TestWireFixtureGate_ListMatchesPinnedLayouts(t *testing.T) {
 }
 
 // TestWireFixtureGate_ScriptTests runs scripts/check-wire-version-tests.sh,
-// the cases of the wire gate: the fingerprint golden and the transport
-// frames, each changed, unchanged, bumped, new and removed.
+// the cases of the wire gate: the fingerprint golden, the transport frames
+// and the accepted wire types.
 func TestWireFixtureGate_ScriptTests(t *testing.T) {
 	t.Parallel()
 	// The caller's git configuration must not reach the script's fixture

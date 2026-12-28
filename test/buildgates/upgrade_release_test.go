@@ -55,8 +55,8 @@ type releaseWorkflow struct {
 	Jobs     map[string]releaseJob `yaml:"jobs"`
 }
 
-// bashShell reports whether a shell: value runs a step under bash -e
-// -o pipefail: unset (the runner's bash default) or bash, nothing else, so a
+// bashShell reports whether a shell: value runs a step under bash -e: unset
+// (the runner's default) or bash (which adds -o pipefail), nothing else, so a
 // failing command fails the step (#1537).
 func bashShell(shell string) bool {
 	return shell == "" || shell == "bash"

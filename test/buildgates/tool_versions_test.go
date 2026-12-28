@@ -31,13 +31,13 @@ import (
 //
 // GOLANGCI_VERSION in scripts/tool-pins.sh, which the Makefile includes, is
 // the single source of truth. The devcontainer Dockerfile sources that file,
-// but the workflows under .github cannot read a make variable and each carry
-// a literal pin. The pins once drifted to THREE
+// but .github/workflows/release-gates.yml cannot read a make variable and
+// carries literal pins. The pins once drifted to THREE
 // versions at once, which is worse than having no analyser: each one gates on a
 // different rule set while reporting that it passed the same gate.
 //
 // `make check-tool-versions` enforces the agreement. Its recipe is shell built
-// on `git grep`, and this package deliberately runs no git, so these tests do
+// on `git grep`, and these tests do
 // not execute the recipe -- they perform the SAME discovery in Go, over the
 // same roots, using the regexes lifted out of the recipe itself. Two
 // consequences worth being explicit about:
@@ -54,7 +54,7 @@ import (
 // ---------------------------------------------------------------------------
 
 // pinSearchRoots are the paths the recipe searches. They are asserted against
-// the recipe text rather than trusted, so a root added to or dropped from the
+// the recipe text rather than trusted, so a root dropped from the
 // recipe fails here instead of quietly narrowing what is checked.
 var pinSearchRoots = []string{".github", "build/docker/devcontainer", "Makefile"}
 
@@ -97,7 +97,7 @@ func checkPins(found []string, want string) error {
 }
 
 // checkToolVersionsRecipe returns the body of the check-tool-versions target,
-// which is every line from the target through the first blank line.
+// which is every line from the target up to the first blank line.
 func checkToolVersionsRecipe(t *testing.T) string {
 	t.Helper()
 
@@ -178,7 +178,7 @@ func recipeRegexes(t *testing.T) (pin, version *regexp.Regexp) {
 // the devcontainer image.
 const toolPinFile = "scripts/tool-pins.sh"
 
-// declaredGolangciVersion returns GOLANGCI_VERSION from the tool pin file.
+// golangciAssignment matches the GOLANGCI_VERSION line of the tool pin file.
 var golangciAssignment = regexp.MustCompile(`(?m)^GOLANGCI_VERSION\s*:?=\s*(\S+)`)
 
 func declaredGolangciVersion(t *testing.T) string {
@@ -274,8 +274,9 @@ func writePinFixture(t *testing.T, files map[string]string) string {
 	return base
 }
 
-// dockerfilePin and workflowPin reproduce the two textual forms the repository
-// actually uses, so a discovery pattern that stopped recognising either one
+// dockerfilePin and workflowPin are a literal `go install` pin as a Dockerfile
+// and a workflow would write it, so a discovery pattern that stopped
+// recognising either one
 // fails the fixture cases instead of silently checking nothing.
 const (
 	dockerfilePin = "RUN go install github.com/golangci/golangci-lint/v2/cmd/" +
@@ -354,9 +355,8 @@ func TestPinCheckPassesWhenEveryPinAgrees(t *testing.T) {
 	}
 }
 
-// TestCheckToolVersionsIsWiredIntoCI pins the gate to the pipeline. A gate
-// nothing runs is the same as no gate, and `ci` is the target both the local
-// inner loop and .github/workflows use.
+// TestCheckToolVersionsIsWiredIntoCI pins the gate to the Makefile's `ci`
+// target. A gate nothing runs is the same as no gate.
 func TestCheckToolVersionsIsWiredIntoCI(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join(repoRoot, "Makefile"))
 	if err != nil {

@@ -198,10 +198,11 @@ func newWALWriter(dir string) (*walWriter, error) {
 
 // persistReady writes both entries and hard state to the WAL in a single
 // write+fsync cycle: entries first, then the hard state, then one
-// (*os.File).Sync, which is fsync(2) on Linux. Every event loop with a WAL
-// calls it before it applies or acknowledges anything from the same Ready, so
-// no write is acknowledged before it is durable. A cluster follower also sends
-// only after it; a cluster leader sends in parallel with it.
+// (*os.File).Sync, which is fsync(2) on Linux. An event loop with a WAL calls
+// it only for a Ready that has new entries or a non-empty hard state, and then
+// before it applies or acknowledges anything from that Ready, so no write is
+// acknowledged before it is durable. A cluster follower also sends only after
+// it; a cluster leader sends in parallel with it.
 func (w *walWriter) persistReady(entries []*raftpb.Entry, hs *raftpb.HardState) error {
 	// Write entries without fsyncing.
 	for i := range entries {

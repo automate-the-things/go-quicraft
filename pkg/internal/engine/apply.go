@@ -954,7 +954,7 @@ func appliedPrefix(a Applier, entries []proto.Entry) int {
 // snappy.Decode has already allocated the declared decoded length, so a
 // crafted header of a few bytes claiming gigabytes would be allocated first and
 // rejected second. snappy.DecodedLen reads that declared length from the
-// frame header without allocating. maxSize <= 0 disables the limit, matching
+// snappy length header without allocating. maxSize <= 0 disables the limit, matching
 // raft.DecompressEntry.
 func checkDecompressedSize(entries []proto.Entry, maxSize int) error {
 	if maxSize <= 0 {
@@ -980,8 +980,8 @@ func checkDecompressedSize(entries []proto.Entry, maxSize int) error {
 // fewer than one entry. Resident are the prefix's payloads once decoded and
 // the uncompressed commands of the rest of entries, which are held whether or
 // not they are in the part. A compressed entry counts its declared decoded
-// length, read from the frame header without decoding; any other entry counts
-// its payload length. limit <= 0 returns every entry. Payloads of parts
+// length, read from the snappy length header without decoding; any other entry
+// counts its payload length. limit <= 0 returns every entry. Payloads of parts
 // already applied are not counted: the caller releases them, and so must the
 // Applier (rsm.StateMachine clears its scratch entries after each Update).
 func decodedPart(entries []proto.Entry, limit int) ([]proto.Entry, error) {

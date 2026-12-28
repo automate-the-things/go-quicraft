@@ -40,8 +40,8 @@ func (c *capturingEngineDeliverer) DeliverMessage(shardID uint64, msg proto.Mess
 	return c.engineDeliverer.DeliverMessage(shardID, msg)
 }
 
-// DeliverLocal captures the IN-PROCESS injection path, which is the one the
-// snapshot receive path uses for InstallSnapshot (deliverSnapshotControl).
+// DeliverLocal captures the IN-PROCESS injection path by shard ID, which is the
+// one deliverSnapshotControl uses for a SnapshotStatus.
 func (c *capturingEngineDeliverer) DeliverLocal(shardID uint64, msg proto.Message) bool {
 	c.mu.Lock()
 	c.delivered = append(c.delivered, msg)

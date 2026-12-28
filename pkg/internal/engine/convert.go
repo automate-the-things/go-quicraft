@@ -105,8 +105,9 @@ func protoMembershipToLogDB(m *proto.Membership) logdb.Membership {
 	}
 	// Identities is the write side of the snapshot-metadata round-trip: this
 	// is the conversion a replica's own snapshot save goes through, so
-	// dropping it here leaves nothing for recovery to read back and the
-	// reloaded configuration silently authorizes by address alone. See
+	// dropping it here leaves nothing for recovery to read back, and under
+	// the reloaded configuration the receive gate refuses every member
+	// (committedSenderBinding in pkg/messagehandler.go). See
 	// logdb.Membership.Identities.
 	if len(m.Identities) > 0 {
 		result.Identities = make(map[uint64]string, len(m.Identities))
