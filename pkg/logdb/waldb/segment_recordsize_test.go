@@ -37,7 +37,8 @@ func TestSegment_Write_RecordTooLarge(t *testing.T) {
 
 	// A record larger than the whole segment can never fit, even fresh.
 	big := make([]byte, maxFileSize+1)
-	if _, err := seg.Write(big); !errors.Is(err, ErrRecordTooLarge) {
+	_, err = seg.Write(big)
+	if !errors.Is(err, ErrRecordTooLarge) {
 		t.Fatalf("Write(oversized) = %v, want ErrRecordTooLarge", err)
 	}
 	if errors.Is(err, ErrSegmentFull) {

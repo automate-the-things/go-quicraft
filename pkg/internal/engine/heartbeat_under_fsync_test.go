@@ -190,9 +190,10 @@ func TestStepWorker_LeaderHeartbeatsDuringWALStall(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("ApplySnapshot: %v", err)
 	}
-	// The followers played by the test answer no heartbeat, so CheckQuorum
-	// would end the leadership whatever the WAL does.
-	cfg := config.Config{ShardID: shardID, ReplicaID: self, HeartbeatRTT: 1, CheckQuorum: config.BoolPtr(false)}
+	// The test plays the followers and answers every heartbeat, so CheckQuorum
+	// keeps the leadership. The election timeout of 2 s, which is also the
+	// time between two CheckQuorum rounds, leaves room for a busy machine.
+	cfg := config.Config{ShardID: shardID, ReplicaID: self, ElectionRTT: 200, HeartbeatRTT: 1}
 	cfg.SetDefaults()
 	peer, err := raft.NewPeer(cfg, lr, nil)
 	if err != nil {
@@ -217,26 +218,34 @@ func TestStepWorker_LeaderHeartbeatsDuringWALStall(t *testing.T) {
 		}
 	})
 
-	// Every vote the replica asks for is granted, until it leads.
+	// answer plays the followers for every message sent since its last call:
+	// it grants each vote and answers each heartbeat.
 	answered := 0
-	waitFor(t, deadline, time.Millisecond, "the replica was not elected by the votes of its followers", func() bool {
+	answer := func() {
+		t.Helper()
 		msgs := sender.sentMessages()
 		for _, m := range msgs[answered:] {
-			grant := proto.Message{ShardID: shardID, From: m.To, To: self, Term: m.Term}
+			resp := proto.Message{ShardID: shardID, From: m.To, To: self, Term: m.Term}
 			switch m.Type {
 			case proto.RequestPreVote:
-				grant.Type = proto.RequestPreVoteResp
+				resp.Type = proto.RequestPreVoteResp
 			case proto.RequestVote:
-				grant.Type = proto.RequestVoteResp
+				resp.Type = proto.RequestVoteResp
+			case proto.Heartbeat:
+				resp.Type = proto.HeartbeatResp
+				resp.Hint = m.Hint
 			default:
 				continue
 			}
-			if !e.DeliverMessage(shardID, grant) {
-				t.Fatalf("candidate refused %s", proto.MessageTypeName(grant.Type))
+			if !e.DeliverMessage(shardID, resp) {
+				t.Fatalf("the replica refused %s", proto.MessageTypeName(resp.Type))
 			}
 			e.NotifyWork(shardID)
 		}
 		answered = len(msgs)
+	}
+	waitFor(t, deadline, time.Millisecond, "the replica was not elected by the votes of its followers", func() bool {
+		answer()
 		leaderID, _ := node.LeaderAndTerm()
 		return leaderID == self
 	})
@@ -247,6 +256,7 @@ func TestStepWorker_LeaderHeartbeatsDuringWALStall(t *testing.T) {
 		t.Helper()
 		start := sender.sentCount()
 		waitFor(t, deadline, time.Millisecond, fmt.Sprintf("the leader did not send %d heartbeats to each follower %s", wantBeats, when), func() bool {
+			answer()
 			beats := make(map[uint64]int, len(followers))
 			for _, m := range sender.sentMessages()[start:] {
 				if m.Type == proto.Heartbeat {
@@ -268,11 +278,15 @@ func TestStepWorker_LeaderHeartbeatsDuringWALStall(t *testing.T) {
 		t.Fatal("the leader refused the proposal")
 	}
 	e.NotifyWork(shardID)
-	select {
-	case <-ldb.entered:
-	case <-time.After(deadline):
-		t.Fatal("the leader never started the WAL write of its entry")
-	}
+	waitFor(t, deadline, time.Millisecond, "the leader never started the WAL write of its entry", func() bool {
+		answer()
+		select {
+		case <-ldb.entered:
+			return true
+		default:
+			return false
+		}
+	})
 	awaitBeats("while its WAL write was held")
 	if !node.DiagState().CommitPending {
 		t.Fatal("the leader has no commit pending, so its WAL write was not held")

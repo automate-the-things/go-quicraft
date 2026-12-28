@@ -29,7 +29,9 @@ const (
 	// ResultSessionExpired is the reserved Result.Value set by the RSM
 	// when a session-managed entry references an unregistered clientID.
 	// This happens after session expiry or snapshot restore that did not
-	// include the session. The host translates this into ErrSessionExpired
+	// include the session. It is also set when the cached response of an
+	// already completed series was discarded, and when the session's
+	// response cache is full. The host translates this into ErrSessionExpired
 	// on the RequestResult so the client can distinguish it from a
 	// legitimate zero-value result (Raft PhD Figure 6.1, step 3).
 	ResultSessionExpired uint64 = 1<<64 - 3 // math.MaxUint64 - 2

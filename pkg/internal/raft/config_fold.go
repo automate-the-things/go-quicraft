@@ -72,6 +72,7 @@ func (p *Peer) rebaseConfigFold(m *membership, index uint64) {
 	p.membership = m
 	p.configFoldedThrough = index
 	p.view = nil
+	p.latest.rebase(index)
 	p.publishMembership()
 	p.configFoldedPub.Store(index)
 }
@@ -130,6 +131,7 @@ func (p *Peer) advanceConfigFold(to uint64, batch []proto.Entry) (bool, error) {
 		complete = false
 		p.storeConfigFault(fault)
 	}
+	p.latest.foldedThrough(p.configFoldedThrough)
 	if changed {
 		p.publishMembership()
 		if err := p.syncRaftRemotes(); err != nil && fault == nil {
@@ -221,6 +223,9 @@ func (p *Peer) configFoldTarget() uint64 {
 // the shard without a commit.
 func (p *Peer) resolveStaleStartupConfig() bool {
 	p.campaignAwaitsBatch = false
+	// The timeout is when a tail that could not be read is tried again. The
+	// campaign does not depend on the result.
+	p.latest.catchUp()
 	if p.configFault != nil {
 		p.log().Error("configuration fault: refusing to campaign on a voting set "+
 			"this replica cannot reconstruct",
