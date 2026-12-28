@@ -75,7 +75,7 @@ suites.
 
 `consensus-nightly.yml` runs daily at 02:35 UTC: fresh simulated-cluster seeds
 for 30 minutes, `make ci-netfault`, `make ci-fault-linearizability`, each raft,
-session and engine fuzz target alone for `FUZZ_TIME=360s`, and 50 cycles of
+session and engine fuzz target alone for `FUZZ_TIME=328s`, and 50 cycles of
 `make test-clusterproof` on a fresh seed. A failure opens or updates one issue,
 with the commands that replay the failing seeds.
 `nightly.yml` holds the dependency and vulnerability scans; it runs no test
@@ -301,7 +301,7 @@ being trusted.
 
 | Workflow | Starts | Targets | Budget per target |
 |---|---|---|---|
-| `consensus-nightly.yml` | daily | every raft, session and engine target, one at a time (`fuzz-one`) | 360s |
+| `consensus-nightly.yml` | daily | every raft, session and engine target, one at a time (`fuzz-one`) | 328s |
 | `fuzz.yml` | by hand | the thirteen packages in the table above | a calibrated execution count, or the `execs` input |
 | `batch.yml`, `fuzz` job | by hand, `jobs` set to `all` or `fuzz` | every target, over 8 shards | the `fuzztime` input, default 20m |
 
