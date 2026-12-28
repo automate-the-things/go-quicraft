@@ -10773,8 +10773,8 @@ func (h *Host) resolveImportDataDir(shardID, replicaID uint64, iopts importOptio
 // When ctx or Close ends the retry of an import whose snapshot is already
 // recorded, the error says to repeat the import with the same artifact. It says
 // so too, and matches the read error, when the import could not read whether
-// its snapshot is recorded. An import that ends before it has read the artifact's header cannot say so,
-// because the artifact is not known yet.
+// its snapshot is recorded. An import that ends before it has read the
+// artifact's header cannot say so, because the artifact is not known yet.
 func (h *Host) ImportSnapshot(ctx context.Context, shardID uint64, r io.Reader, opts ...ImportOption) error {
 	// Admitted as RemoveData is, so Close waits for the import before it
 	// closes the LogDB and releases NodeHostDir. Close cancels the import's
