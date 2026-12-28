@@ -279,14 +279,14 @@ def sign(output):
 
 def apk_entries(text, origin):
     """Yield the entries of an apk package database or index as dictionaries
-    of their first P, V, A, o and c lines."""
+    of their first P, V, A, L, o and c lines."""
     found = False
     for block in text.split("\n\n"):
         entry = {}
         for line in filter(None, block.split("\n")):
             if line[1:2] != ":":
                 raise ValueError(f"{origin}: malformed line {line[:80]!r}")
-            if line[0] in "PVAoc":
+            if line[0] in "PVALoc":
                 entry.setdefault(line[0], line[2:])
         if not entry:
             continue
@@ -305,6 +305,8 @@ def installed_packages(text):
     for entry in apk_entries(text, "package database"):
         if entry["P"] in packages:
             raise ValueError(f"{entry['P']}: twice in the package database")
+        if not entry.get("L", "").strip():
+            raise ValueError(f"{entry['P']}: the package database gives no licence")
         packages[entry["P"]] = entry
     arches = {entry.get("A", "") for entry in packages.values()} - {"noarch"}
     if len(arches) != 1 or not re.fullmatch(r"[a-z0-9_]+", min(arches)):
@@ -356,15 +358,20 @@ def trivy_property(item, name):
     return values[0] if len(values) == 1 and isinstance(values[0], str) else ""
 
 
+def names_gpl(text):
+    """Say whether a licence text names the GPL or the LGPL. AGPL is neither."""
+    return re.search(r"(?<![A-Za-z0-9])L?GPL", text) is not None
+
+
 def is_gpl(item):
-    """Say whether a component has a GPL or LGPL licence. AGPL is not one."""
+    """Say whether the inventory gives a component a GPL or LGPL licence."""
     found = False
     for entry in item.get("licenses", []):
         licence = entry.get("license", {})
         text = entry.get("expression") or licence.get("id") or licence.get("name")
         if not isinstance(text, str) or not text:
             raise ValueError(f"{item['name']}: a licence entry names no licence")
-        found = found or re.search(r"(?<![A-Za-z0-9])L?GPL", text) is not None
+        found = found or names_gpl(text)
     return found
 
 
@@ -415,7 +422,9 @@ def main_module(program, items, dependencies):
 
 def name_sources(bom, packages, arch, repositories):
     """Add to an image inventory the source address of every GPL and LGPL
-    Alpine package and of the main module of every Go program."""
+    Alpine package and of the main module of every Go program. An Alpine
+    package is under the GPL or LGPL when the inventory or the package database
+    says so; one that has no licence in one of the two is refused."""
     components = bom["components"]
     items = {item["bom-ref"]: item for item in components}
     if len(items) != len(components):
@@ -423,6 +432,7 @@ def name_sources(bom, packages, arch, repositories):
     dependencies = {entry["ref"]: entry.get("dependsOn", []) for entry in bom["dependencies"]}
     origins = package_repositories(repositories, arch)
     addresses = {}
+    addressed = set()
     for item in sorted(components, key=lambda item: item["name"]):
         if item.get("components"):
             raise ValueError(f"{item['name']}: holds components of its own")
@@ -431,8 +441,11 @@ def name_sources(bom, packages, arch, repositories):
         gpl = is_gpl(item)
         if trivy_property(item, "PkgType") == "alpine":
             address = aports_address(item, packages, origins)
-            if gpl:
+            if not item.get("licenses"):
+                raise ValueError(f"{item['name']}: the inventory gives no licence")
+            if gpl or names_gpl(packages[item["name"]]["L"]):
                 addresses[item["bom-ref"]] = address
+                addressed.add(item["name"])
         elif item.get("type") == "application" and trivy_property(item, "Type") == "gobinary":
             # The programs of the Go distribution are no module of the proxy.
             # Their source is in the Go release the image names, under a BSD
@@ -443,6 +456,10 @@ def name_sources(bom, packages, arch, repositories):
     for ref, item in items.items():
         if is_gpl(item) and ref not in addresses:
             raise ValueError(f"{item['name']}: has a GPL or LGPL licence and no source address")
+    for name, entry in packages.items():
+        if names_gpl(entry["L"]) and name not in addressed:
+            raise ValueError(f"{name}: has a GPL or LGPL licence in the package database "
+                             "and no source address in the inventory")
     for ref, address in addresses.items():
         items[ref].setdefault("externalReferences", []).append(
             {"type": SOURCE_REFERENCE, "url": address})

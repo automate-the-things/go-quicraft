@@ -2,8 +2,10 @@
 
 - release: `toolchain.cdx.json` and `integration.cdx.json` name the address of
   the source of every GPL and LGPL program in the container images, at its
-  exact version. A program without one stops the release before the images are
-  pushed (#1721).
+  exact version. The scanner's inventory and the package database of the image
+  both decide which Alpine packages these are. A program without an address, or
+  an Alpine package that has no licence in one of the two, stops the release
+  before the images are pushed (#1721).
 
 ### Changed
 
