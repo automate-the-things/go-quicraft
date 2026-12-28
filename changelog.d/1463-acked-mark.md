@@ -8,6 +8,7 @@
   any point of a write, a compaction or a node removal never causes a hold, and
   an interrupted recovery repeats the holds it had not written. The first `Open`
   or `Repair` of an rc.2 directory writes each missing mark at the end of that
-  shard's readable log, which by itself holds nothing. With `WithNoSync(true)`
-  the marks are not flushed. Going back to rc.2 and forward again is not
-  supported once `ACKMARKS` exists. (#1463)
+  shard's readable log, which by itself holds nothing. A shard directory that
+  lost every segment but kept its mark is reported at Error level. With
+  `WithNoSync(true)` the marks are not flushed. Going back to rc.2 and forward
+  again is not supported once `ACKMARKS` exists. (#1463)
