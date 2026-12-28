@@ -123,8 +123,8 @@ func TestIntegration_DB_StaleRead_Uninitialized(t *testing.T) {
 	t.Logf("StaleRead on uninitialized shard returned expected error: %v", staleErr)
 }
 
-// TestIntegration_DB_InvalidContextDeadline_AllSyncMethods verifies that every
-// Sync* method on NodeHost rejects a context that has no deadline set. Each
+// TestIntegration_DB_InvalidContextDeadline_AllSyncMethods verifies that the
+// Sync* methods called below reject a context that has no deadline set. Each
 // method must return ErrDeadlineNotSet.
 func TestIntegration_DB_InvalidContextDeadline_AllSyncMethods(t *testing.T) {
 	cluster := newDBTestCluster(t, 3)
@@ -133,7 +133,7 @@ func TestIntegration_DB_InvalidContextDeadline_AllSyncMethods(t *testing.T) {
 	trackers := cluster.startShard(1)
 	leaderIdx := cluster.waitForClusterLeader(1, leaderElectionTimeout)
 
-	// Warmup entry required after election (PhD 6.4).
+	// Warmup entry: its commit is an entry of the leader's own term (PhD 6.4).
 	proposeAndWait(t, cluster, trackers, 1, "warmup", "ok")
 
 	leaderHost := cluster.hosts[leaderIdx]
@@ -255,7 +255,7 @@ func TestIntegration_DB_InvalidContextDeadline_AllSyncMethods(t *testing.T) {
 	})
 }
 
-// TestIntegration_DB_InvalidAddressIsRejected verifies that SyncRequestAddReplica
+// TestIntegration_DB_InvalidAddressIsRejected verifies that SyncRequestAddReplicaWithIdentity
 // returns ErrInvalidAddress when given a target address that lacks a port (e.g., "a1").
 func TestIntegration_DB_InvalidAddressIsRejected(t *testing.T) {
 	cluster := newDBTestCluster(t, 3)
@@ -264,7 +264,7 @@ func TestIntegration_DB_InvalidAddressIsRejected(t *testing.T) {
 	trackers := cluster.startShard(1)
 	leaderIdx := cluster.waitForClusterLeader(1, leaderElectionTimeout)
 
-	// Warmup entry required after election (PhD 6.4).
+	// Warmup entry: its commit is an entry of the leader's own term (PhD 6.4).
 	proposeAndWait(t, cluster, trackers, 1, "warmup", "ok")
 
 	leaderHost := cluster.hosts[leaderIdx]

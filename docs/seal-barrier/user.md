@@ -679,8 +679,8 @@ be re-encrypted under a new AES-GCM barrier.
 
 ## Run without encryption
 
-`NewNoneStrategy()` gives you `StrategyNone`: the identity encrypter, which
-preserves the 8-byte epoch prefix so downstream readers stay well-formed but
+`NewNoneStrategy()` gives you `StrategyNone`: a pass-through encrypter, which
+adds an 8-byte zero epoch prefix so downstream readers stay well-formed but
 encrypts nothing. Snapshot artifacts are then protected only by their recorded
 length and xxhash64, and WAL records only by CRC32: both detect accidental
 corruption, not tampering.
@@ -735,6 +735,33 @@ process must own a sealed blob at a time; the fence detects the violation but is
 `Host` already holds an exclusive lock on its `NodeHostDir` and `WALDir`
 (`ErrDirLocked`), which covers a blob persisted inside them; a blob persisted
 anywhere else needs its own exclusive lock or a compare-and-swap persister.
+
+**`*StatePersistError` with `Op` `"claim"` from `Unseal`**: your
+`StatePersister` returned an error while `Unseal` claimed the blob, and the
+barrier stays sealed. The persister may still have stored the blob. Call
+`Unseal` again on the same barrier once storage works; do not load the blob
+again with `SetSealedRootKey` first. If this barrier was unsealed before in
+the same process, the stored claim then looks like a second process and the
+barrier answers `ErrBarrierSuperseded`; restart the process in that case.
+The retry writes the same epoch and generation again. When the store kept the
+first write, the retry works only with a persister that accepts a repeated
+write. If yours is a compare-and-swap persister and it refuses the retry, the
+store may hold your first write, or another process may have written the blob:
+
+1. Confirm that no other process owns the blob. If one does, stop it first.
+2. `Seal` the old barrier if it is unsealed, and stop using it.
+3. Restart the process, or build a new `Barrier`, and load the current blob from
+   the store with `SetSealedRootKey`. The persister must compare against that
+   blob.
+4. Call `Unseal` on the new barrier.
+
+**`*StatePersistError` with `Op` `"claim"` from `SetSealedRootKey`**: you loaded
+a blob into an unsealed barrier, and your `StatePersister` returned an error for
+it. The barrier stays unsealed with the state it had, so do not call `Unseal`:
+it returns `ErrBarrierUnsealed`. Once storage works, call `SetSealedRootKey`
+again with the blob you meant to load. This retry also writes the same epoch and
+generation again; if a compare-and-swap persister refuses it, follow the steps
+above.
 
 **`ErrLiveReloadKeyChange`**: you called `SetSealedRootKey` on an unsealed
 barrier with a blob that its loaded root key does not verify, or with one that

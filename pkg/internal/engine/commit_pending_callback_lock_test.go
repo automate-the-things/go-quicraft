@@ -67,12 +67,11 @@ func (c *raftMuProbeCallback) OnProposalRejected(shardID uint64, entries []proto
 // TestProcessCommitPendingInbox_CallbacksRunOutsideRaftMu is the regression test
 // for engine callbacks invoked under node.raftMu.
 //
-// processCommitPendingInbox already hoists publishLeaderChange out of the lock,
-// with the rationale written forty lines above the offending calls: running a
-// host callback under raftMu "stalls the commit worker's node.raftMu.Lock() for
+// processCommitPendingInbox calls publishLeaderChange outside the lock, because
+// running a host callback under raftMu "stalls the commit worker's node.raftMu.Lock() for
 // every shard that worker owns, for however long the user's listener takes".
-// Three callbacks were nonetheless invoked INSIDE the two critical sections —
-// OnReadIndexBatched, OnReadIndexFailed and OnProposalFailed — and the last of
+// Three more callbacks must run outside the two critical sections —
+// OnReadIndexBatched, OnReadIndexFailed and OnProposalRejected — and the last of
 // those is hot rather than exotic: peer.Handle(Propose) on a leaderless follower
 // returns NotLeaderError, which is exactly what drives it.
 //
@@ -160,7 +159,8 @@ var _ Callback = (*raftMuProbeCallback)(nil)
 // turning every two-phase proposal back into a full extra pipeline cycle. A
 // repeated warning is not something an operator can alert on, so the condition
 // is counted; the log record is rate-limited because the call site runs on every
-// commit cycle while the condition does not change between them.
+// commit cycle that commits no entries while the condition does not change
+// between them.
 func TestNotePiggybackFailure_CountsAndRateLimits(t *testing.T) {
 	// captureLogOutput filters at ERROR; the degradation record is a WARN, so
 	// this test installs its own handler.

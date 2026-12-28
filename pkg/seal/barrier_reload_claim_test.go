@@ -15,13 +15,18 @@
 package seal
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"maps"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/jeremyhahn/go-enclave"
+
+	"github.com/jeremyhahn/go-quicraft/pkg/internal/supervise"
 )
 
 // reloadStore is the persisted sealed state of one deployment. It keeps its
@@ -217,6 +222,58 @@ func TestLiveReloadCarriesTheClaimWithoutAPersister(t *testing.T) {
 	}
 }
 
+// TestSupersededBarrierPersistsNoClaim pins that a barrier another loader has
+// replaced refuses a live reload that would carry its own claim: the shared
+// store keeps the other loader's state and the barrier is unchanged, with and
+// without a StatePersister.
+func TestSupersededBarrierPersistsNoClaim(t *testing.T) {
+	ctx := context.Background()
+	s := testStrategy(t)
+	t.Cleanup(func() { _ = s.Close() })
+	store := &reloadStore{}
+	first, older, newer := store.twoClaims(t, s)
+
+	second := MustNewBarrier(store.config())
+	if err := second.SetSealedRootKey(cloneSealedRootKey(store.stored)); err != nil {
+		t.Fatalf("second barrier SetSealedRootKey: %v", err)
+	}
+	if err := second.Unseal(ctx, s, Credentials{}); err != nil {
+		t.Fatalf("second barrier Unseal: %v", err)
+	}
+	held := cloneSealedRootKey(store.stored)
+	if held.LoadGeneration <= newer.LoadGeneration {
+		t.Fatalf("fixture: second claim %d is not above the first %d", held.LoadGeneration, newer.LoadGeneration)
+	}
+
+	for _, persists := range []bool{true, false} {
+		if !persists {
+			first.config.StatePersister = nil
+		}
+		// A blob above the claim supersedes the barrier, each time it is loaded.
+		if err := first.SetSealedRootKey(cloneSealedRootKey(held)); !errors.Is(err, ErrBarrierSuperseded) {
+			t.Fatalf("persister=%v: SetSealedRootKey(second barrier's claim) = %v, want ErrBarrierSuperseded", persists, err)
+		}
+		before, writes := viewForReload(first), store.writes
+
+		err := first.SetSealedRootKey(cloneSealedRootKey(older))
+		var superseded *SupersededError
+		if !errors.Is(err, ErrBarrierSuperseded) || !errors.As(err, &superseded) {
+			t.Fatalf("persister=%v: SetSealedRootKey(older) on a superseded barrier = %v, want *SupersededError", persists, err)
+		}
+		if superseded.Observed != held.LoadGeneration || superseded.Claimed != newer.LoadGeneration {
+			t.Fatalf("persister=%v: SupersededError = %+v, want observed %d and claimed %d",
+				persists, *superseded, held.LoadGeneration, newer.LoadGeneration)
+		}
+		if store.writes != writes || !reflect.DeepEqual(store.stored, held) {
+			t.Fatalf("persister=%v: the superseded barrier wrote %d time(s); stored %+v, want %+v",
+				persists, store.writes-writes, store.stored, held)
+		}
+		if after := viewForReload(first); !reflect.DeepEqual(after, before) {
+			t.Fatalf("persister=%v: a refused reload changed the barrier:\nbefore %+v\nafter  %+v", persists, before, after)
+		}
+	}
+}
+
 // TestUnsealClaimsAboveTheHighestGenerationSeen pins that an Unseal after a
 // sealed reload of an older blob claims above the generation this barrier
 // already held, not only above the one the blob names.
@@ -305,6 +362,134 @@ func TestRotateRaisesTheFloorWithTheEpoch(t *testing.T) {
 	}
 }
 
+// errorHandler is a slog handler that runs onError for every ERROR record.
+type errorHandler struct {
+	slog.Handler
+	onError func()
+}
+
+func (errorHandler) Enabled(context.Context, slog.Level) bool { return true }
+
+func (h errorHandler) Handle(_ context.Context, r slog.Record) error {
+	if r.Level == slog.LevelError {
+		h.onError()
+	}
+	return nil
+}
+
+// rotateOutcome is how a Rotate call ended for its caller.
+type rotateOutcome struct {
+	epoch    uint64
+	err      error
+	panicked any
+}
+
+// rotateWithHandler calls b.Rotate with onError as the process's handler of
+// ERROR records and returns how the call ended, once every contained diagnostic
+// it submitted has been handled. It fails the test when either does not end.
+func rotateWithHandler(t *testing.T, b *Barrier, onError func()) rotateOutcome {
+	t.Helper()
+	prev := slog.Default()
+	slog.SetDefault(slog.New(errorHandler{Handler: prev.Handler(), onError: onError}))
+	defer slog.SetDefault(prev)
+
+	ended := make(chan rotateOutcome, 1)
+	go func() {
+		var out rotateOutcome
+		defer func() {
+			out.panicked = recover()
+			ended <- out
+		}()
+		out.epoch, out.err = b.Rotate(context.Background())
+	}()
+	const wait = 10 * time.Second
+	var out rotateOutcome
+	select {
+	case out = <-ended:
+	case <-time.After(wait):
+		t.Fatal("Rotate did not end while the log handler ran")
+	}
+	drained := make(chan struct{})
+	supervise.LogContained(func() { close(drained) })
+	select {
+	case <-drained:
+	case <-time.After(wait):
+		t.Fatal("the contained diagnostics were not handled")
+	}
+	return out
+}
+
+// TestLogHandlerCannotChangeHowARotationEnds pins that the diagnostic of a
+// failed verified epoch hook reaches the log handler without its panic, or its
+// use of the barrier, reaching the caller of Rotate: after a tracker panic the
+// caller gets that panic, otherwise the new epoch with the hook's error, and the
+// barrier is usable in both cases.
+func TestLogHandlerCannotChangeHowARotationEnds(t *testing.T) {
+	errHook := errors.New("epoch record is not writable")
+	hooks := map[string]func(uint64) error{
+		"hook fails":  func(uint64) error { return errHook },
+		"hook panics": func(uint64) error { panic("hook panic") },
+	}
+	for _, c := range []struct {
+		hook         string
+		trackerPanic bool
+	}{{"hook fails", true}, {"hook panics", true}, {"hook fails", false}} {
+		for _, handler := range []string{"panics", "reads the epoch"} {
+			name := c.hook + "/handler " + handler
+			if c.trackerPanic {
+				name = "tracker panics/" + name
+			}
+			t.Run(name, func(t *testing.T) {
+				s := testStrategy(t)
+				t.Cleanup(func() { _ = s.Close() })
+				cfg := (&reloadStore{}).config()
+				cfg.VerifiedEpochHook = hooks[c.hook]
+				b := MustNewBarrier(cfg)
+				if err := b.Initialize(context.Background(), s, Credentials{}); err != nil {
+					t.Fatalf("Initialize: %v", err)
+				}
+				if c.trackerPanic {
+					b.invocations = panickingCounter{b.invocations}
+				}
+
+				// Buffered past the one record each case logs.
+				epochs := make(chan uint64, 4)
+				out := rotateWithHandler(t, b, func() {
+					if handler == "panics" {
+						epochs <- 0
+						panic("log handler")
+					}
+					epochs <- b.CurrentEpoch()
+				})
+				if c.trackerPanic {
+					if out.panicked != "counter reset" {
+						t.Fatalf("Rotate panicked with %v, want the tracker's panic", out.panicked)
+					}
+				} else if out.panicked != nil || out.epoch != 2 || !errors.Is(out.err, errHook) {
+					t.Fatalf("Rotate = %+v, want epoch 2 with the hook's error", out)
+				}
+				if len(epochs) != 1 {
+					t.Fatalf("the log handler saw %d ERROR record(s), want 1", len(epochs))
+				}
+				if got := <-epochs; handler != "panics" && got != 2 {
+					t.Fatalf("the log handler read epoch %d, want 2", got)
+				}
+
+				ct, err := b.Encrypt(nil, []byte("usable"))
+				if err != nil {
+					t.Fatalf("Encrypt after the rotation: %v", err)
+				}
+				if pt, err := b.Decrypt(nil, ct); err != nil || string(pt) != "usable" {
+					t.Fatalf("Decrypt after the rotation = %q, %v", pt, err)
+				}
+				if err := b.Seal(); err != nil {
+					t.Fatalf("Seal after the rotation: %v", err)
+				}
+			})
+		}
+	}
+}
+
 // failingOpenSealed is a root key that cannot be opened; it counts the tries.
 type failingOpenSealed struct {
 	enclave.Sealed
@@ -318,9 +503,10 @@ func (f failingOpenSealed) Open(context.Context) (enclave.ByteAccess, error) {
 }
 
 // TestLiveReloadJudgesAMissingTagWithoutTheRootKey pins that a blob without a
-// StateMAC is refused before the root key is opened and leaves the barrier as
-// it was, whatever generation it names, while a tagged blob naming a higher
-// generation still supersedes a barrier that cannot open its key.
+// StateMAC, or with one of another length than the MAC has, is refused before
+// the root key is opened and leaves the barrier as it was, whatever generation
+// it names, while a tagged blob naming a higher generation still supersedes a
+// barrier that cannot open its key.
 func TestLiveReloadJudgesAMissingTagWithoutTheRootKey(t *testing.T) {
 	s := testStrategy(t)
 	t.Cleanup(func() { _ = s.Close() })
@@ -336,7 +522,13 @@ func TestLiveReloadJudgesAMissingTagWithoutTheRootKey(t *testing.T) {
 	higher := cloneSealedRootKey(current)
 	higher.LoadGeneration++
 	for name, blob := range map[string]*SealedRootKey{"same generation": current, "higher generation": higher} {
-		for tag, mac := range map[string][]byte{"nil": nil, "empty": {}} {
+		for tag, mac := range map[string][]byte{
+			"nil":     nil,
+			"empty":   {},
+			"1-byte":  blob.StateMAC[:1],
+			"31-byte": blob.StateMAC[:31],
+			"33-byte": append(bytes.Clone(blob.StateMAC), 0),
+		} {
 			untagged := cloneSealedRootKey(blob)
 			untagged.StateMAC = mac
 			err := b.SetSealedRootKey(untagged)
@@ -344,7 +536,7 @@ func TestLiveReloadJudgesAMissingTagWithoutTheRootKey(t *testing.T) {
 				t.Fatalf("%s, %s tag: SetSealedRootKey = %v, want ErrLiveReloadKeyChange and ErrSealedStateUnauthenticated", name, tag, err)
 			}
 			if errors.Is(err, openErr) || errors.Is(err, ErrBarrierSuperseded) {
-				t.Fatalf("%s, %s tag: SetSealedRootKey = %v, want the missing tag alone", name, tag, err)
+				t.Fatalf("%s, %s tag: SetSealedRootKey = %v, want the refused tag alone", name, tag, err)
 			}
 			if after := viewForReload(b); !reflect.DeepEqual(after, before) {
 				t.Fatalf("%s, %s tag: a refused reload changed the barrier:\nbefore %+v\nafter  %+v", name, tag, before, after)
@@ -352,7 +544,7 @@ func TestLiveReloadJudgesAMissingTagWithoutTheRootKey(t *testing.T) {
 		}
 	}
 	if opens != 0 {
-		t.Fatalf("the root key was opened %d time(s) for a blob without a tag, want 0", opens)
+		t.Fatalf("the root key was opened %d time(s) for a blob without a usable tag, want 0", opens)
 	}
 
 	if err := b.SetSealedRootKey(higher); !errors.Is(err, ErrBarrierSuperseded) || !errors.Is(err, openErr) {
@@ -360,6 +552,46 @@ func TestLiveReloadJudgesAMissingTagWithoutTheRootKey(t *testing.T) {
 	}
 	if !b.IsSuperseded() {
 		t.Fatal("a tagged higher generation did not supersede a barrier that cannot open its root key")
+	}
+}
+
+// TestUnsealRefusesATagOfAnotherLength pins that Unseal refuses a blob whose
+// StateMAC is missing or of another length than the MAC has, and logs the
+// length it found.
+func TestUnsealRefusesATagOfAnotherLength(t *testing.T) {
+	s := testStrategy(t)
+	t.Cleanup(func() { _ = s.Close() })
+	_, _, current := (&reloadStore{}).twoClaims(t, s)
+
+	for _, size := range []int{0, 1, 31, 33} {
+		store := &reloadStore{}
+		b := MustNewBarrier(store.config())
+		blob := cloneSealedRootKey(current)
+		blob.StateMAC = append(blob.StateMAC, 0)[:size]
+		if err := b.SetSealedRootKey(blob); err != nil {
+			t.Fatalf("%d-byte tag: SetSealedRootKey on a sealed barrier: %v", size, err)
+		}
+		h := captureLogs(t)
+		if err := b.Unseal(context.Background(), s, Credentials{}); !errors.Is(err, ErrSealedStateUnauthenticated) {
+			t.Fatalf("%d-byte tag: Unseal = %v, want ErrSealedStateUnauthenticated", size, err)
+		}
+		if !b.IsSealed() || store.writes != 0 {
+			t.Fatalf("%d-byte tag: sealed = %v after %d write(s), want a sealed barrier and none", size, b.IsSealed(), store.writes)
+		}
+		logged := int64(-1)
+		h.mu.Lock()
+		for _, r := range h.records {
+			r.Attrs(func(a slog.Attr) bool {
+				if a.Key == "mac_length" {
+					logged = a.Value.Int64()
+				}
+				return true
+			})
+		}
+		h.mu.Unlock()
+		if logged != int64(size) {
+			t.Fatalf("%d-byte tag: the refusal logged mac_length %d", size, logged)
+		}
 	}
 }
 
