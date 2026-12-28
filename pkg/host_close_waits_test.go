@@ -24,6 +24,7 @@ import (
 	"log/slog"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -782,19 +783,28 @@ func TestImportSnapshot_ReaderReturnsCallerContextError(t *testing.T) {
 
 // TestHostClose_ImportWaitingForLockSaysRepeat: an import that ends while it
 // waits for the shard's import lock says that it must be repeated when its
-// snapshot is already recorded. One that is not recorded, or whose record
-// cannot be read, returns the plain error.
+// snapshot is already recorded. When the record cannot be read, it says that
+// this is not known and that the import must be repeated, and its error matches
+// the read error too. One that is not recorded returns the plain error.
 func TestHostClose_ImportWaitingForLockSaysRepeat(t *testing.T) {
-	const repeat = "repeat the import with the same artifact"
+	const (
+		repeat   = "repeat the import with the same artifact"
+		recorded = "the imported snapshot is already recorded but"
+		unknown  = "it is not known whether the imported snapshot is already recorded"
+	)
 	for _, tc := range []struct {
 		name                          string
 		recorded, unreadable, closing bool
-		wantRepeat                    bool
+		// says lists which of the texts above the error must contain; it must
+		// contain none of the others.
+		says []string
 	}{
-		{name: "recorded, close", recorded: true, closing: true, wantRepeat: true},
-		{name: "recorded, caller cancels", recorded: true, wantRepeat: true},
+		{name: "recorded, close", recorded: true, closing: true, says: []string{repeat, recorded}},
+		{name: "recorded, caller cancels", recorded: true, says: []string{repeat, recorded}},
 		{name: "not recorded, close", closing: true},
-		{name: "record unreadable, close", recorded: true, unreadable: true, closing: true},
+		{name: "not recorded, caller cancels"},
+		{name: "record unreadable, close", recorded: true, unreadable: true, closing: true, says: []string{repeat, unknown}},
+		{name: "record unreadable, caller cancels", recorded: true, unreadable: true, says: []string{repeat, unknown}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := newCloseImportHost(t)
@@ -820,11 +830,17 @@ func TestHostClose_ImportWaitingForLockSaysRepeat(t *testing.T) {
 				cancel()
 			}
 			err := awaitCloseResult(t, waitingErr, "the waiting ImportSnapshot")
-			if !errors.Is(err, want) || errors.Is(err, ErrCanceled) == tc.closing {
+			if !errors.Is(err, want) || errors.Is(err, ErrCanceled) == tc.closing || errors.Is(err, ErrTimeout) {
 				t.Errorf("the waiting ImportSnapshot = %v, want only %v", err, want)
 			}
-			if got := err != nil && strings.Contains(err.Error(), repeat); got != tc.wantRepeat {
-				t.Errorf("the waiting ImportSnapshot = %v: says %q = %v, want %v", err, repeat, got, tc.wantRepeat)
+			if got := errors.Is(err, errImportTransient); got != tc.unreadable {
+				t.Errorf("the waiting ImportSnapshot = %v: matches the read error = %v, want %v", err, got, tc.unreadable)
+			}
+			for _, text := range []string{repeat, recorded, unknown} {
+				wantText := slices.Contains(tc.says, text)
+				if got := err != nil && strings.Contains(err.Error(), text); got != wantText {
+					t.Errorf("the waiting ImportSnapshot = %v: says %q = %v, want %v", err, text, got, wantText)
+				}
 			}
 
 			if !tc.closing {
