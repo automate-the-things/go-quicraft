@@ -956,10 +956,10 @@ func WithImportMemberIdentities(identities map[uint64]string) ImportOption
 ```
 
 Imports an artifact produced by `ExportSnapshot` or `ExportLostReplica`. The
-shard must be stopped on this host. The header gives the original `Index`, `Term`, `OnDiskIndex` and
-`Membership`; the data is written as `snapshot.dat` in this host's at-rest form;
-and the snapshot is recorded in LogDB so the next `StartShard` recovers that
-same snapshot.
+shard must be stopped on this host. The header gives the original `Index`,
+`Term`, `OnDiskIndex` and `Membership`; the data is written as `snapshot.dat` in
+this host's at-rest form; and the snapshot is recorded in LogDB so the next
+`StartShard` recovers that same snapshot.
 
 The data is checked against the trailer's length and xxhash64 as it streams.
 A mismatch, an early end of stream or a missing trailer fails the import before
