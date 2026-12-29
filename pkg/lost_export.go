@@ -143,12 +143,15 @@ type DataLossAdmission struct {
 	Term  uint64 `json:"term"`
 	// SnapshotIndex is the index of the replica's snapshot, 0 without one.
 	SnapshotIndex uint64 `json:"snapshot_index"`
-	// CommitIndex is the commit index the store had saved. Above Index, the
-	// entries between the two were committed and are not in the export. Below
-	// Index, the entries between may never have been committed.
+	// CommitIndex is the last saved commit index the store can still read.
+	// Above Index, the entries between the two were committed and are not in
+	// the export. Below Index, the entries between may never have been
+	// committed. With Damage it can be lower than the one that was saved, or
+	// 0: it then does not show that nothing committed was lost.
 	CommitIndex uint64 `json:"commit_index"`
 	// Damage is where the log's damage begins, nil when the log reads to its
-	// end.
+	// end. It is also set for a last write that a crash interrupted; its
+	// Reason is then empty, and that alone is no loss.
 	Damage *DataLossDamage `json:"damage,omitempty"`
 
 	// ArtifactSHA256 is the hash of the complete artifact file in hex, empty
@@ -164,9 +167,9 @@ type DataLossAdmission struct {
 // The export goes from the replica's snapshot, entry by entry, to the last
 // entry that is readable and has no missing index before it. That is where
 // waldb.Repair would cut, so the export needs no repair. Run it before one: a
-// repaired store may no longer show its loss, and is then refused. The replica's store and snapshot are only read. Entries above the saved
-// commit index are included, because a leader elected with this log would
-// commit them.
+// repaired store may no longer show its loss, and is then refused. The
+// replica's store and snapshot are only read. Entries above the saved commit
+// index are included, because a leader elected with this log would commit them.
 //
 // The result can therefore lack writes the shard had acknowledged, which were
 // behind the damage or only on other replicas, and it can hold a write that

@@ -955,8 +955,8 @@ func WithImportMembership(members map[uint64]string) ImportOption
 func WithImportMemberIdentities(identities map[uint64]string) ImportOption
 ```
 
-Imports an artifact produced by `ExportSnapshot`. The shard must be stopped on
-this host. The header gives the original `Index`, `Term`, `OnDiskIndex` and
+Imports an artifact produced by `ExportSnapshot` or `ExportLostReplica`. The
+shard must be stopped on this host. The header gives the original `Index`, `Term`, `OnDiskIndex` and
 `Membership`; the data is written as `snapshot.dat` in this host's at-rest form;
 and the snapshot is recorded in LogDB so the next `StartShard` recovers that
 same snapshot.
