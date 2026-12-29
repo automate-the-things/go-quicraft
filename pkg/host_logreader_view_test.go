@@ -56,7 +56,7 @@ func startLogReaderViewShard(t *testing.T) *Host {
 }
 
 // logReaderViewMatches reports whether the reader agrees with LogRange and
-// LeaderIDAndTerm at one instant, and describes any disagreement.
+// LeaderIDAndTerm, each read in turn, and describes any disagreement.
 func logReaderViewMatches(h *Host, r ReadonlyLogReader) (bool, string) {
 	lr, err := h.LogRange(1)
 	if err != nil {

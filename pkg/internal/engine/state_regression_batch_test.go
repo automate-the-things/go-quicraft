@@ -12,8 +12,8 @@ import (
 // TestStateRegression_OneShardFailsAlone submits one batch of two shards in
 // which the store refuses shard 1's hard state because it goes back. Shard 1
 // fails alone with nothing of its update written; shard 2's update persists
-// and its node carries on: it sends what it owes, applies the entry and
-// takes another update. Nothing of shard 1 is sent. The refusal is not
+// and its node carries on: it sends what it owes, forwards the entry to
+// apply and takes another update. Nothing of shard 1 is sent. The refusal is not
 // retried.
 func TestStateRegression_OneShardFailsAlone(t *testing.T) {
 	db, err := waldb.Open(t.TempDir(), waldb.WithNoSync(true))

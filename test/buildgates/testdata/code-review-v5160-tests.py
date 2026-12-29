@@ -569,6 +569,8 @@ def v5210_undo(k, v):
     if k == "env CONFIG_ONLY_*":
         return v.replace("|permissions|statuses|write-all|", "|permissions|write-all|", 1)
     v = "".join(l for l in v.splitlines(True) if not l.lstrip().startswith("#"))
+    if k.endswith("the config-only reader"):  # v5.24.0: compressed answers, and 300 s with a stall limit for 60
+        v = v.replace("curl -sS --compressed ", "curl -sS ").replace("-m 300 -Y 1000 -y 45 ", "--max-time 60 ")
     if k.endswith("the no-review exits"):
         v = re.sub(r"(?ms)^  if \[ -z \"\$config\" \] && \[ \"\$FORGE\" = github \]; then\n    ci=\$\(get .*?\n  fi\n", "", v, count=1)
         v = v.replace("All $n changed files are not code (ruling 2029: CI and build files, generated files and documents): "

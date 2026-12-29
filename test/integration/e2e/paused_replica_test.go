@@ -31,6 +31,7 @@ import (
 	quicraft "github.com/jeremyhahn/go-quicraft/pkg"
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
 	"github.com/jeremyhahn/go-quicraft/pkg/seal"
+	"github.com/jeremyhahn/go-quicraft/test/applyorder"
 	"github.com/jeremyhahn/go-quicraft/test/membership"
 	"github.com/jeremyhahn/go-quicraft/test/proposer"
 )
@@ -97,7 +98,7 @@ func pausedRefusals(t *testing.T, host *quicraft.Host, role string, peer uint64)
 		}{name, err})
 	}
 	//quicraft:direct-propose the paused replica itself is the subject: it must refuse
-	_, err := host.SyncPropose(ctx, 1, encodeKVPut("paused", "x"))
+	_, err := host.SyncPropose(ctx, 1, applyorder.EncodeKVPut("paused", "x"))
 	add("SyncPropose", err)
 	//quicraft:direct-read the paused replica itself is the subject: it must refuse
 	_, err = host.SyncRead(ctx, 1, encodeKVGet("warmup"))
@@ -192,7 +193,7 @@ func runPausedReplica(t *testing.T, sc pauseScenario) {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
 		//quicraft:direct-propose the paused replica itself is the subject: its proposal spans the pause
-		rs, err := host.Propose(ctx, 1, encodeKVPut("in-flight", "v"))
+		rs, err := host.Propose(ctx, 1, applyorder.EncodeKVPut("in-flight", "v"))
 		if err != nil {
 			t.Fatalf("Propose on the %s before the pause: %v", role, err)
 		}
@@ -237,7 +238,7 @@ func runPausedReplica(t *testing.T, sc pauseScenario) {
 				// the cluster must still commit once a new leader is elected.
 				key := fmt.Sprintf("load-%04d", i)
 				if _, err := proposer.Try(proposer.Pinned(cluster.hosts[healthy]), 1,
-					encodeKVPut(key, "v"), 500*time.Millisecond); err == nil {
+					applyorder.EncodeKVPut(key, "v"), 500*time.Millisecond); err == nil {
 					committed.Add(1)
 					lastLoadKey.Store(key)
 				}
@@ -309,7 +310,7 @@ func runPausedReplica(t *testing.T, sc pauseScenario) {
 	}
 
 	// Everything committed while paused reaches the resumed replica, in log
-	// order (assertApplyOrder, armed by the cluster, checks every apply).
+	// order (applyorder.Assert, armed by the cluster, checks every apply).
 	if key, ok := lastLoadKey.Load().(string); ok {
 		waitForReplication(t, cluster.testCluster, trackers, 1, key, "v", defaultTimeout)
 	}
@@ -334,7 +335,7 @@ func runPausedReplica(t *testing.T, sc pauseScenario) {
 	proposeAndWait(t, cluster.testCluster, trackers, 1, "after-resume", "ok")
 	waitForReplication(t, cluster.testCluster, trackers, 1, "after-resume", "ok", defaultTimeout)
 	if _, err := proposer.TryWith(proposer.Pinned(host), 1,
-		encodeKVPut("via-resumed", "ok"), defaultTimeout, quicraft.Temporary); err != nil {
+		applyorder.EncodeKVPut("via-resumed", "ok"), defaultTimeout, quicraft.Temporary); err != nil {
 		t.Fatalf("propose through the resumed %s: %v", role, err)
 	}
 	waitForReplication(t, cluster.testCluster, trackers, 1, "via-resumed", "ok", defaultTimeout)
@@ -376,7 +377,7 @@ func TestE2E_PausedFollower_SnapshotRecoveryAfterResume(t *testing.T) {
 	// follower, so it can only catch up from a snapshot.
 	for i := range 120 {
 		if _, err := proposer.TryWith(proposer.Pinned(cluster.hosts[leader]), 1,
-			encodeKVPut(fmt.Sprintf("snap-%03d", i), "v"), defaultTimeout, quicraft.Temporary); err != nil {
+			applyorder.EncodeKVPut(fmt.Sprintf("snap-%03d", i), "v"), defaultTimeout, quicraft.Temporary); err != nil {
 			t.Fatalf("propose snap-%03d: %v", i, err)
 		}
 	}
@@ -469,7 +470,7 @@ func TestE2E_PausedReplica_StoresUnchanged(t *testing.T) {
 		t.Helper()
 		for i := range n {
 			if _, err := proposer.TryWith(cluster.leaderHost, 1,
-				encodeKVPut(fmt.Sprintf("%s-%03d", prefix, i), "v"), defaultTimeout, quicraft.Temporary); err != nil {
+				applyorder.EncodeKVPut(fmt.Sprintf("%s-%03d", prefix, i), "v"), defaultTimeout, quicraft.Temporary); err != nil {
 				t.Fatalf("propose %s-%03d: %v", prefix, i, err)
 			}
 		}
@@ -523,7 +524,10 @@ func TestE2E_PausedReplica_StoresUnchanged(t *testing.T) {
 		t.Errorf("paused replica's snapshot store = %v, was %v at the pause", atEnd.snapshots, atPause.snapshots)
 	}
 
-	if err := host.ResumeShard(ctx, 1); err != nil {
+	// The waits since the pause may have used up the first context.
+	resumeCtx, resumeCancel := context.WithTimeout(context.Background(), membershipTimeout)
+	defer resumeCancel()
+	if err := host.ResumeShard(resumeCtx, 1); err != nil {
 		t.Fatalf("ResumeShard: %v", err)
 	}
 	waitForCondition(t, membershipTimeout, "the resumed replica's log, membership and snapshot store all move",

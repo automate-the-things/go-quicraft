@@ -47,9 +47,6 @@ func listenWithCurves(tb testing.TB, clientCurves, serverCurves []tls.CurveID) *
 	serverCfg.CurvePreferences = serverCurves
 	clientCfg := pair.client.Clone()
 	clientCfg.CurvePreferences = clientCurves
-	// No session cache: every dial is a full handshake, which is the one
-	// that carries a key share.
-	clientCfg.ClientSessionCache = nil
 
 	ln, err := quic.ListenAddr("127.0.0.1:0", serverCfg, &quic.Config{
 		HandshakeIdleTimeout: handshakeDeadline,

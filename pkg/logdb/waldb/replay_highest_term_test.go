@@ -358,8 +358,73 @@ func TestReplayVoteStableAcrossCompaction(t *testing.T) {
 // earlier shard wrote its merged state (persistMergedStates): that write
 // took a seal pin on epoch 1, and the cleanup the failed open runs on every
 // shard (closeAfterFailedOpen) must release it, or the barrier can never
-// purge epoch 1 while the process lives.
+// purge epoch 1 while the process lives. A relocation record on shard 2
+// whose bootstrap record is gone is what makes the open fail.
 func TestFailedOpenReleasesMergedStatePins(t *testing.T) {
+	const brokenShard = uint64(2)
+	ctx := context.Background()
+	barrier := newTestBarrier(t)
+	dir := t.TempDir()
+	opts := []Option{WithBlockSize(1024), WithMaxFileSize(64 * 1024), WithBarrier(barrier)}
+	db, err := Open(dir, opts...)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	writeRawStateRecord(t, db, 1, 1, logdb.State{Term: 5, Vote: 2, Commit: 4})
+	writeRawStateRecord(t, db, 1, 1, logdb.State{Term: 3, Vote: 1, Commit: 6})
+	if err := db.SaveBootstrap(brokenShard, 1, goldenWALBootstrap()); err != nil {
+		t.Fatalf("SaveBootstrap: %v", err)
+	}
+	bootSeg := db.getShard(brokenShard).activeSegmentID
+	rotateShard(t, db, brokenShard)
+	if err := db.RelocateNode(brokenShard, 1, "/new", ""); err != nil {
+		t.Fatalf("RelocateNode: %v", err)
+	}
+	rotateShard(t, db, brokenShard)
+	bootPath := segmentPath(db, brokenShard, bootSeg)
+	mergedDir := db.getShard(1).dir
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := os.Remove(bootPath); err != nil {
+		t.Fatalf("remove bootstrap segment: %v", err)
+	}
+	before, err := os.ReadDir(mergedDir)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+
+	if db, err = Open(dir, opts...); !errors.Is(err, ErrRelocateRecordUnresolved) {
+		if err == nil {
+			_ = db.Close()
+		}
+		t.Fatalf("Open with an unresolved relocation = %v, want ErrRelocateRecordUnresolved", err)
+	}
+	// A failed open unlinks the segment it created unless a record was
+	// written to it, so the extra file is the merged state of shard 1.
+	after, err := os.ReadDir(mergedDir)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	if len(after) != len(before)+1 {
+		t.Fatalf("fixture: shard 1 has %d files after the refused open, want %d: the merged state was not written",
+			len(after), len(before)+1)
+	}
+
+	if epoch, err := barrier.Rotate(ctx); err != nil || epoch != 2 {
+		t.Fatalf("barrier.Rotate = %d, %v; want epoch 2", epoch, err)
+	}
+	if n, err := barrier.PurgeEpochsBefore(ctx, 2); err != nil || n != 1 {
+		t.Fatalf("PurgeEpochsBefore(2) after the failed open = %d, %v; want 1: the pin leaked", n, err)
+	}
+}
+
+// TestReplayMergedStatePinsEpochUntilClose is the control of
+// TestFailedOpenReleasesMergedStatePins: it shows that the merged state an
+// open writes does hold a seal pin on epoch 1. The merged state is the only
+// record the second open writes, so while the shard is open that pin alone
+// keeps the purge off epoch 1, and the close releases it.
+func TestReplayMergedStatePinsEpochUntilClose(t *testing.T) {
 	ctx := context.Background()
 	barrier := newTestBarrier(t)
 	dir := t.TempDir()
@@ -374,27 +439,20 @@ func TestFailedOpenReleasesMergedStatePins(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 
-	db, err = Open(dir, opts...)
-	if err != nil {
-		t.Fatalf("reopen: %v", err)
+	if db, err = Open(dir, opts...); err != nil {
+		t.Fatalf("second Open: %v", err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
-	shard := db.getShard(1)
-	shard.dataMu.RLock()
-	_, pinned := shard.pinnedEpochs[1]
-	shard.dataMu.RUnlock()
-	if !pinned {
-		t.Fatal("fixture: the merged state the open wrote holds no seal pin on epoch 1")
+	if epoch, err := barrier.Rotate(ctx); err != nil || epoch != 2 {
+		t.Fatalf("barrier.Rotate = %d, %v; want epoch 2", epoch, err)
 	}
-	rotateBarrierTo(t, db, 2)
 	if n, err := barrier.PurgeEpochsBefore(ctx, 2); err != nil || n != 0 {
-		t.Fatalf("PurgeEpochsBefore(2) before the cleanup = %d, %v; want 0 while the pin is held", n, err)
+		t.Fatalf("PurgeEpochsBefore(2) while the shard is open = %d, %v; want 0: the merged state holds no pin", n, err)
 	}
-	// What openShards does when a later shard fails.
-	for i := range db.shards {
-		db.shards[i].closeAfterFailedOpen()
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
 	}
 	if n, err := barrier.PurgeEpochsBefore(ctx, 2); err != nil || n != 1 {
-		t.Fatalf("PurgeEpochsBefore(2) after the failed-open cleanup = %d, %v; want 1: the pin leaked", n, err)
+		t.Fatalf("PurgeEpochsBefore(2) after the close = %d, %v; want 1: the pin leaked", n, err)
 	}
 }

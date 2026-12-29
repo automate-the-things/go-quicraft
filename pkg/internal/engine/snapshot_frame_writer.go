@@ -27,7 +27,7 @@ import (
 // record an artifact that can never be read back.
 var ErrSnapshotFrameTooLong = errors.New("engine: sealed snapshot frame exceeds the frame length limit")
 
-// snapshotFrameWriter seals a snapshot into barrier frames AS IT IS WRITTEN.
+// snapshotFrameWriter seals a snapshot into barrier frames as it is written.
 //
 // # Why a writer and not another loop
 //
@@ -43,7 +43,7 @@ var ErrSnapshotFrameTooLong = errors.New("engine: sealed snapshot frame exceeds 
 // # The terminal frame
 //
 // Exactly one frame is sealed as the last (SnapshotAAD's Final flag), which is
-// what lets the reader detect tail truncation. A full chunk is therefore NOT
+// what lets the reader detect tail truncation. A full chunk is therefore not
 // emitted the moment it fills: it is held until more plaintext arrives, which
 // proves it is not the last, or until Close, which proves it is. Close always
 // emits a terminal frame, so every sealed artifact has one and a reader can
@@ -54,8 +54,8 @@ var ErrSnapshotFrameTooLong = errors.New("engine: sealed snapshot frame exceeds 
 //
 // The local save path cannot use a write-then-encrypt form without leaving a
 // window. Writing the state machine to the canonical snapshot.dat in the
-// clear, fsyncing it, and encrypting in place afterwards leaves a COMPLETE
-// PLAINTEXT STATE MACHINE durable between the plaintext fsync and the rename,
+// clear, fsyncing it, and encrypting in place afterwards leaves a complete
+// plaintext state machine durable between the plaintext fsync and the rename,
 // under the name every consumer, backup and operator reads — hundreds of
 // milliseconds under load, and permanent if the process is killed in the
 // window, because the directory is then left with no snapshot.meta and the
@@ -67,7 +67,7 @@ var ErrSnapshotFrameTooLong = errors.New("engine: sealed snapshot frame exceeds 
 // # Ordering with compression
 //
 // The caller chains state machine -> snappy -> snapshotFrameWriter -> file.
-// Compression happens BEFORE sealing, because ciphertext does not compress.
+// Compression happens before sealing, because ciphertext does not compress.
 //
 // # Not safe for concurrent use
 //
@@ -96,7 +96,7 @@ type snapshotFrameWriter struct {
 
 // newSnapshotFrameWriter returns a writer that seals into dst under barrier.
 //
-// barrier MUST NOT be nil: a nil barrier is the configured plaintext
+// barrier must not be nil: a nil barrier is the configured plaintext
 // deployment, and the caller writes to the file directly in that case rather
 // than routing through a sealing writer that has nothing to seal with.
 func newSnapshotFrameWriter(
@@ -143,7 +143,7 @@ func (w *snapshotFrameWriter) Write(p []byte) (int, error) {
 }
 
 // Close emits the terminal frame: whatever plaintext is held, which may be a
-// full chunk, a partial one, or nothing. It does NOT close dst: the caller
+// full chunk, a partial one, or nothing. It does not close dst: the caller
 // owns the file and still has to fsync it.
 //
 // Close is idempotent so a deferred Close after an explicit one is harmless.
@@ -162,7 +162,7 @@ func (w *snapshotFrameWriter) Close() error {
 // artifact's terminal frame.
 //
 // On any failure it releases every epoch pinned so far and latches the error,
-// so a caller that keeps writing gets the FIRST failure rather than a later,
+// so a caller that keeps writing gets the first failure rather than a later,
 // less informative one — and so the pins cannot be leaked by a caller that
 // abandons the writer on error.
 func (w *snapshotFrameWriter) emit(final bool) error {
@@ -215,7 +215,7 @@ func (w *snapshotFrameWriter) fail(err error) error {
 // artifact's recorded epoch is durable.
 func (w *snapshotFrameWriter) ReleasePins() { w.pins.releaseAll() }
 
-// MinEpoch is the LOWEST epoch any frame was sealed under, which is the value
+// MinEpoch is the lowest epoch any frame was sealed under, which is the value
 // the artifact records.
 //
 // A rotation can land between frames, so an artifact can span epochs E and

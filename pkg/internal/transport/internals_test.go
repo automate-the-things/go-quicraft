@@ -18,17 +18,19 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/golang/snappy"
+	"github.com/jeremyhahn/go-quicraft/pkg/config"
 	"github.com/jeremyhahn/go-quicraft/pkg/internal/registry"
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 	"github.com/quic-go/quic-go"
 )
 
-// snappyEncode is a test helper that wraps snappy.Encode.
 // messageCount is the number of messages h has received, over all batches.
 func (h *testHandler) messageCount() int {
 	n := 0
@@ -52,6 +54,7 @@ func waitForDrops(t *testing.T, rec *dropRecorder, want int) {
 		func() bool { return len(rec.drops()) >= want })
 }
 
+// snappyEncode is a test helper that wraps snappy.Encode.
 func snappyEncode(dst, src []byte) []byte {
 	return snappy.Encode(dst, src)
 }
@@ -64,8 +67,8 @@ func TestIsConnectionClosedWithTransportError(t *testing.T) {
 	}
 }
 
-// TestSendToFailedConnection verifies that send drops messages when the
-// connection cannot be established, without blocking.
+// TestSendToFailedConnection verifies that Send returns without blocking when
+// the connection cannot be established.
 func TestSendToFailedConnection(t *testing.T) {
 	handler := newTestHandler()
 	reg := registry.NewRegistry()
@@ -87,14 +90,14 @@ func TestSendToFailedConnection(t *testing.T) {
 	// Register a target that will fail to connect (port 1 is typically unusable).
 	reg.Register(1, 2, "127.0.0.1:1")
 
-	// Send should not block; it should silently drop the message.
+	// Send should not block: it only queues the message.
 	start := time.Now()
 	tr.Send([]proto.Message{
 		{Type: proto.Replicate, ShardID: 1, From: 1, To: 2, Term: 1},
 	})
 	elapsed := time.Since(start)
 
-	// Should complete within the dial timeout (5s) plus some buffer.
+	// Send does not dial; the bound is well above what queueing takes.
 	if elapsed > 10*time.Second {
 		t.Fatalf("Send took too long: %v", elapsed)
 	}
@@ -311,7 +314,7 @@ func TestBuildMTLSTLSPairForConfig(t *testing.T) {
 	}
 }
 
-// TestDialConnectionResolveFailure verifies that dialConnection handles
+// TestDialConnectionResolveFailure verifies that dialAndPool handles
 // address resolution failure correctly.
 func TestDialConnectionResolveFailure(t *testing.T) {
 	handler := newTestHandler()
@@ -404,28 +407,43 @@ func TestSendVoteMessages(t *testing.T) {
 // receiver rejects chunks when memory budget is exhausted.
 func TestSnapshotReceiverMemoryBudgetExhaustion(t *testing.T) {
 	handler := newTestHandler()
-	// Very small memory budget (10 bytes) to trigger exhaustion.
-	sr := newSnapshotReceiver(4, 10, 0, 0, handler)
+	const budget = 10
+	sr := newSnapshotReceiver(4, budget, 0, 0, handler)
 
 	if sr.AvailableMemory() != 10 {
 		t.Fatalf("expected 10 bytes memory budget, got %d", sr.AvailableMemory())
 	}
 
-	// The receiveChunks method reads from a QUIC stream. Since we can't
-	// easily mock quic.Stream, we verify the budget accounting directly.
-	// Subtract more than available.
-	remaining := sr.memoryBudget.Add(-20)
-	if remaining >= 0 {
-		t.Fatal("expected negative remaining budget")
+	// Two reservations take the whole budget between them.
+	for _, n := range []int64{6, 4} {
+		if refused := sr.reserveChunkMemory("", n); refused != nil {
+			t.Fatalf("reservation of %d bytes within the budget refused: %s", n, refused.detail)
+		}
 	}
+	if got := sr.AvailableMemory(); got != 0 {
+		t.Fatalf("expected the budget used up, got %d bytes left", got)
+	}
+
+	// One byte more is refused, names the budget it hit, and charges nothing.
+	refused := sr.reserveChunkMemory("", 1)
+	if refused == nil {
+		t.Fatal("reservation over the budget was accepted")
+	}
+	if refused.budget != budget {
+		t.Fatalf("refusal names a budget of %d bytes, want %d", refused.budget, budget)
+	}
+	if got := sr.AvailableMemory(); got != 0 {
+		t.Fatalf("expected the refused reservation taken back, got %d bytes left", got)
+	}
+
 	// Restore.
-	sr.memoryBudget.Add(20)
+	sr.releaseChunkMemory("", budget)
 	if sr.AvailableMemory() != 10 {
 		t.Fatalf("expected restored budget, got %d", sr.AvailableMemory())
 	}
 }
 
-// TestSnapshotReceiverRateLimitZero verifies that zero rate means no rate limiting.
+// TestSnapshotReceiverRateLimitZero verifies that a zero rate is stored as zero.
 func TestSnapshotReceiverRateLimitZero(t *testing.T) {
 	handler := newTestHandler()
 	sr := newSnapshotReceiver(4, 1<<30, 0, 0, handler)
@@ -439,13 +457,40 @@ func TestSnapshotReceiverRateLimitZero(t *testing.T) {
 // TestHandleSnapshotStreamSmallHeaderLen verifies that handleSnapshotStream
 // rejects headers smaller than SnapshotHeaderSize.
 func TestHandleSnapshotStreamSmallHeaderLen(t *testing.T) {
-	// We test this by sending a snapshot with a crafted frame. But since
-	// handleSnapshotStream requires a real *quic.Stream, we test the
-	// condition indirectly via a full snapshot round-trip.
-	t1, _, _, handler2, cleanup := transportPair(t, 42)
+	handler2 := newTestHandler()
+	rejected := newRejectionLog()
+	t1, t2, cleanup := transportPairWith(t, 42, newTestHandler(), handler2, func(c *Config) {
+		c.Metrics = rejected.metrics
+		c.EventListener = rejected.listener()
+	})
 	defer cleanup()
 
-	// A normal single-chunk snapshot should work fine.
+	// A snapshot frame one byte shorter than a header, on a stream of its own.
+	conn, err := t1.dialForTest(t2.Addr().String())
+	if err != nil {
+		t.Fatalf("dial failed: %v", err)
+	}
+	stream, err := conn.OpenStream()
+	if err != nil {
+		t.Fatalf("OpenStream failed: %v", err)
+	}
+	// The frame header alone is enough for the receiver to refuse the stream, so
+	// its cancel can arrive before the payload is written. That is the refusal
+	// this test waits for; any other write error is a failure.
+	if err := WriteFrame(stream, make([]byte, SnapshotHeaderSize-1), FlagSnapshot); err != nil {
+		var streamErr *quic.StreamError
+		if !errors.As(err, &streamErr) || !streamErr.Remote || streamErr.ErrorCode != QUICStreamErrReceiverGone {
+			t.Fatalf("WriteFrame failed: %v", err)
+		}
+	}
+	pollUntil(t, 10*time.Second, 5*time.Millisecond, "the short header was not refused",
+		func() bool { return len(rejected.metrics.rejects()) > 0 })
+	rejected.assertHeaderTooShort(t)
+	if snaps := handler2.getSnapshots(); len(snaps) != 0 {
+		t.Fatalf("expected no snapshot from a refused header, got %d", len(snaps))
+	}
+
+	// A normal single-chunk snapshot on the same connection still arrives.
 	chunks := []proto.SnapshotChunk{
 		{
 			BinVer:     proto.WireVersion,
@@ -523,8 +568,8 @@ func TestStartWithInvalidUDPAddress(t *testing.T) {
 	}
 }
 
-// TestSendBatchMarshalFrameCapReuse verifies the capacity reuse path in
-// sendBatch where the buffer from the pool has sufficient capacity.
+// TestSendBatchMarshalFrameCapReuse sends messages that fit the pooled
+// send buffer and verifies that at least one batch arrives.
 func TestSendBatchMarshalFrameCapReuse(t *testing.T) {
 	t1, _, _, handler2, cleanup := transportPair(t, 42)
 	defer cleanup()
@@ -601,7 +646,7 @@ func TestSnapshotMultiChunkWithRateLimiting(t *testing.T) {
 	reg2 := registry.NewRegistry()
 	mtls := testMTLSConfig(t)
 
-	// Use a rate-limited receiver.
+	// t1 is the sender; its receive rate is the default.
 	t1, err := NewQUICTransport(Config{
 		ListenAddress: ":0",
 		DeploymentID:  42,
@@ -746,15 +791,15 @@ func TestSendWithSnapshotField(t *testing.T) {
 	}
 }
 
-// TestGetStreamConcurrentDoubleCheck verifies the double-check path in
-// getStream when two goroutines race to create the same stream.
+// TestGetStreamConcurrentDoubleCheck verifies that a second getStream for
+// the same target and shard returns the cached stream.
 func TestGetStreamConcurrentDoubleCheck(t *testing.T) {
 	t1, t2, _, _, cleanup := transportPair(t, 42)
 	defer cleanup()
 
 	target := t2.Addr().String()
 
-	// First, create a stream so the double-check path is exercised.
+	// First, create a stream so the second call finds it cached.
 	s1, err := t1.getStream(target, 5, false, "")
 	if err != nil {
 		t.Fatalf("first getStream failed: %v", err)
@@ -767,6 +812,68 @@ func TestGetStreamConcurrentDoubleCheck(t *testing.T) {
 	}
 	if s1 != s2 {
 		t.Fatal("expected same cached stream")
+	}
+}
+
+// sentFrame is one frame as its receiver reads it off the wire.
+type sentFrame struct {
+	streamID quic.StreamID
+	flags    FrameFlags
+	payload  []byte
+}
+
+// captureFrames starts a bare QUIC listener that accepts one connection from
+// src, and returns its address and the frames read on that connection.
+func captureFrames(t *testing.T, src *QUICTransport) (string, <-chan sentFrame) {
+	t.Helper()
+	ln, err := quic.ListenAddr("127.0.0.1:0", src.listenerTLS(), &quic.Config{HandshakeIdleTimeout: 3 * time.Second})
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	frames := make(chan sentFrame, 16)
+	readFrames := func(conn *quic.Conn, str *quic.Stream) {
+		for {
+			length, flags, err := ReadFrameHeader(str)
+			if err != nil {
+				return
+			}
+			payload := make([]byte, length)
+			if _, err := io.ReadFull(str, payload); err != nil {
+				return
+			}
+			select {
+			case frames <- sentFrame{streamID: str.StreamID(), flags: flags, payload: payload}:
+			case <-conn.Context().Done():
+				return
+			}
+		}
+	}
+	go func() {
+		conn, err := ln.Accept(context.Background())
+		if err != nil {
+			return
+		}
+		for {
+			str, err := conn.AcceptStream(context.Background())
+			if err != nil {
+				return
+			}
+			go readFrames(conn, str)
+		}
+	}()
+	return ln.Addr().String(), frames
+}
+
+// nextSentFrame returns the next captured frame.
+func nextSentFrame(t *testing.T, frames <-chan sentFrame) sentFrame {
+	t.Helper()
+	select {
+	case f := <-frames:
+		return f
+	case <-time.After(10 * time.Second):
+		t.Fatal("no frame arrived")
+		return sentFrame{}
 	}
 }
 
@@ -791,6 +898,35 @@ func TestSendBatchWithHeartbeatDetection(t *testing.T) {
 	}
 	if batches[0].Requests[0].Type != proto.Heartbeat {
 		t.Fatalf("expected Heartbeat, got %d", batches[0].Requests[0].Type)
+	}
+
+	// The stream a heartbeat travels on is the one pooled at index 0; a data
+	// message of the same shard takes another.
+	target, frames := captureFrames(t, t1)
+	for _, tc := range []struct {
+		name  string
+		msg   proto.Message
+		index uint64
+	}{
+		{"heartbeat", proto.Message{Type: proto.Heartbeat, ShardID: 1, From: 1, To: 2, Term: 3}, 0},
+		{"data", proto.Message{Type: proto.Replicate, ShardID: 1, From: 1, To: 2, Term: 3}, t1.streamIndexFor(1, false)},
+	} {
+		t1.sendBatch(target, []proto.Message{tc.msg})
+		sent := nextSentFrame(t, frames)
+		shard := &t1.streamShards[tc.index&(streamShardCount-1)]
+		shard.mu.RLock()
+		pooled := shard.streams[streamKey{target: target, idx: tc.index}]
+		shard.mu.RUnlock()
+		if pooled == nil {
+			t.Fatalf("%s: no stream pooled at index %d", tc.name, tc.index)
+		}
+		if sent.streamID != pooled.StreamID() {
+			t.Fatalf("%s: batch went out on stream %d, want stream %d of index %d",
+				tc.name, sent.streamID, pooled.StreamID(), tc.index)
+		}
+	}
+	if t1.streamIndexFor(1, false) == 0 {
+		t.Fatal("data messages share stream index 0 with heartbeats")
 	}
 }
 
@@ -835,13 +971,13 @@ func TestSendSnapshotWithLargePayload(t *testing.T) {
 	}
 }
 
-// TestSendBatchBufCapRealloc verifies the buf capacity < needed reallocation
-// path in sendBatch.
+// TestSendBatchBufCapRealloc verifies that a message with three 1 KB entries
+// arrives with all of them. It fits the default pooled send buffer.
 func TestSendBatchBufCapRealloc(t *testing.T) {
 	t1, _, _, handler2, cleanup := transportPair(t, 42)
 	defer cleanup()
 
-	// Create a message with large entries to force buf reallocation.
+	// Create a message with three 1 KB entries.
 	bigData := make([]byte, 1024)
 	for i := range bigData {
 		bigData[i] = byte(i % 256)
@@ -894,34 +1030,6 @@ func TestAcceptLoopStopDuringAccept(t *testing.T) {
 
 	// Stop immediately. The acceptLoop should exit cleanly.
 	tr.Stop()
-}
-
-// TestEnable0RTTConfig verifies the 0-RTT configuration is passed through
-// when mTLS is configured (0-RTT requires mTLS for replay protection).
-func TestEnable0RTTConfig(t *testing.T) {
-	handler := newTestHandler()
-	reg := registry.NewRegistry()
-	caCertPEM, _, certPEM, keyPEM := generateTestCertPair(t)
-
-	cfg := Config{
-		ListenAddress: ":0",
-		DeploymentID:  42,
-		Enable0RTT:    true,
-		MTLSConfig: &MTLSConfig{
-			CACert: caCertPEM,
-			Cert:   certPEM,
-			Key:    keyPEM,
-		},
-	}
-
-	tr, err := NewQUICTransport(cfg, handler, reg)
-	if err != nil {
-		t.Fatalf("NewQUICTransport failed: %v", err)
-	}
-
-	if !tr.quicCfg.Allow0RTT {
-		t.Fatal("expected Allow0RTT=true")
-	}
 }
 
 // errReader is a test reader that returns an error after reading n bytes.
@@ -1075,10 +1183,19 @@ func TestProcessSnapshotHeaderTooSmall(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewQUICTransport failed: %v", err)
 	}
+	rejected := recordRejections(tr.snapshotRecv)
 
-	// headerLen < SnapshotHeaderSize should return immediately.
-	tr.processSnapshotHeader(nil, bytes.NewReader(nil), SnapshotHeaderSize-1)
-	// Should not panic.
+	// The declared length alone is refused: nothing is read.
+	reader := bytes.NewReader(make([]byte, SnapshotHeaderSize))
+	tr.processSnapshotHeader(nil, reader, SnapshotHeaderSize-1)
+
+	rejected.assertHeaderTooShort(t)
+	if reader.Len() != SnapshotHeaderSize {
+		t.Fatalf("read %d bytes of a refused header, want none", SnapshotHeaderSize-reader.Len())
+	}
+	if snaps := handler.getSnapshots(); len(snaps) != 0 {
+		t.Fatalf("expected no snapshot from a refused header, got %d", len(snaps))
+	}
 }
 
 // TestProcessSnapshotHeaderReadError tests ReadFull error during header read.
@@ -1098,7 +1215,7 @@ func TestProcessSnapshotHeaderReadError(t *testing.T) {
 
 	// Provide less than SnapshotHeaderSize bytes.
 	reader := &errReader{
-		data: make([]byte, 5), // less than SnapshotHeaderSize (48)
+		data: make([]byte, 5), // less than SnapshotHeaderSize (56)
 		err:  io.ErrUnexpectedEOF,
 	}
 	tr.processSnapshotHeader(nil, reader, SnapshotHeaderSize)
@@ -1192,6 +1309,7 @@ func TestProcessSnapshotHeaderChunkCountTooLarge(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewQUICTransport failed: %v", err)
 	}
+	rejected := recordRejections(tr.snapshotRecv)
 
 	// Create a header with ChunkCount > defaultMaxSnapshotChunkCount.
 	hdr := SnapshotHeader{
@@ -1206,7 +1324,22 @@ func TestProcessSnapshotHeaderChunkCountTooLarge(t *testing.T) {
 
 	reader := bytes.NewReader(hdrBuf[:])
 	tr.processSnapshotHeader(nil, reader, SnapshotHeaderSize)
-	// Should return early without processing chunks.
+
+	info := rejected.only(t, 0, snapshotRejectMalformed)
+	if info.ShardID != hdr.ShardID || info.ReplicaID != hdr.ReplicaID || info.Index != hdr.Index {
+		t.Fatalf("rejection names shard %d replica %d index %d, want those of the header",
+			info.ShardID, info.ReplicaID, info.Index)
+	}
+	var countErr *SnapshotChunkCountError
+	if !errors.As(info.Err, &countErr) {
+		t.Fatalf("rejection error = %v, want a SnapshotChunkCountError", info.Err)
+	}
+	if countErr.Declared != hdr.ChunkCount || countErr.Max >= hdr.ChunkCount {
+		t.Fatalf("rejection error = %+v, want %d declared over a lower maximum", *countErr, hdr.ChunkCount)
+	}
+	if snaps := handler.getSnapshots(); len(snaps) != 0 {
+		t.Fatalf("expected no snapshot from a refused header, got %d", len(snaps))
+	}
 }
 
 // TestHandleMessageFrameTooManyMessages tests the message count limit path.
@@ -1224,11 +1357,19 @@ func TestHandleMessageFrameTooManyMessages(t *testing.T) {
 		t.Fatalf("NewQUICTransport failed: %v", err)
 	}
 
-	// Create a batch with more messages than proto.MaxMessagesPerBatch.
-	// We can't easily create 10001 real messages in the wire format,
-	// but we can verify the limit exists.
 	if proto.MaxMessagesPerBatch != 10000 {
 		t.Fatalf("expected proto.MaxMessagesPerBatch=10000, got %d", proto.MaxMessagesPerBatch)
+	}
+
+	// A batch that declares one message over the limit is refused and never
+	// reaches the handler.
+	over := overLimitMessageCountPayload(t, "")
+	err = tr.handleMessageFrame(nil, bytes.NewReader(over), uint32(len(over)), FlagNone)
+	if !errors.Is(err, proto.ErrTooManyMessages) {
+		t.Fatalf("handleMessageFrame over the limit = %v, want ErrTooManyMessages", err)
+	}
+	if batches := handler.getBatches(); len(batches) != 0 {
+		t.Fatalf("handler received %d batches from a refused frame, want 0", len(batches))
 	}
 
 	// Create a valid batch with correct deployment ID and 1 message
@@ -1345,6 +1486,76 @@ func buildChunkFrames(t *testing.T, chunks []proto.SnapshotChunk) []byte {
 	return buf.Bytes()
 }
 
+// rejectionLog records what a transfer refused by a snapshot receiver
+// reports: the reason counted and the event fired.
+type rejectionLog struct {
+	metrics *dropRecorder
+
+	mu     sync.Mutex
+	events []config.SnapshotInfo
+}
+
+func newRejectionLog() *rejectionLog {
+	return &rejectionLog{metrics: &dropRecorder{}}
+}
+
+// listener returns an event listener that adds each refusal to the log.
+func (l *rejectionLog) listener() *config.EventListener {
+	return &config.EventListener{OnSnapshotRejected: func(info config.SnapshotInfo) {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		l.events = append(l.events, info)
+	}}
+}
+
+// recordRejections makes sr report its refusals to the returned log.
+func recordRejections(sr *snapshotReceiver) *rejectionLog {
+	l := newRejectionLog()
+	sr.metrics = l.metrics
+	sr.listener = l.listener()
+	return l
+}
+
+// only returns the one refusal reported, and fails the test unless it was
+// counted once, for shardID and with the reason want.
+func (l *rejectionLog) only(t *testing.T, shardID uint64, want snapshotRejectReason) config.SnapshotInfo {
+	t.Helper()
+	if got := l.metrics.rejects(); len(got) != 1 || got[0].shardID != shardID || got[0].reason != string(want) {
+		t.Fatalf("counted rejections = %+v, want one for shard %d with reason %q", got, shardID, want)
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.events) != 1 {
+		t.Fatalf("fired %d rejection events, want 1", len(l.events))
+	}
+	return l.events[0]
+}
+
+// assertHeaderTooShort checks that the one refusal is that of a header
+// declared one byte below the minimum.
+func (l *rejectionLog) assertHeaderTooShort(t *testing.T) {
+	t.Helper()
+	info := l.only(t, 0, snapshotRejectMalformed)
+	var lengthErr *SnapshotHeaderLengthError
+	if !errors.As(info.Err, &lengthErr) {
+		t.Fatalf("rejection error = %v, want a SnapshotHeaderLengthError", info.Err)
+	}
+	if lengthErr.Declared != SnapshotHeaderSize-1 || lengthErr.Min != SnapshotHeaderSize {
+		t.Fatalf("rejection error = %+v, want %d declared and a minimum of %d",
+			*lengthErr, SnapshotHeaderSize-1, SnapshotHeaderSize)
+	}
+}
+
+// assertIncomplete checks that the one refusal, of a transfer to shard 1, is
+// the discard of an incomplete transfer. It alone carries no error: a refused
+// chunk and a failed read both name theirs.
+func (l *rejectionLog) assertIncomplete(t *testing.T, want snapshotRejectReason) {
+	t.Helper()
+	if info := l.only(t, 1, want); info.Err != nil {
+		t.Fatalf("rejection error = %v, want none: the transfer was refused, not incomplete", info.Err)
+	}
+}
+
 // TestReceiveChunksHappyPath verifies successful chunk reception via mock reader.
 func TestReceiveChunksHappyPath(t *testing.T) {
 	handler := newTestHandler()
@@ -1357,7 +1568,7 @@ func TestReceiveChunksHappyPath(t *testing.T) {
 	data := buildChunkFrames(t, chunks)
 
 	reader := &testChunkReader{data: data}
-	// The header must match the chunks' ShardID/Index/Epoch: receiveChunks
+	// The header must match the chunks' ShardID/Index/Epoch/From/ReplicaID: receiveChunks
 	// rejects chunks that diverge from the stream header.
 	hdr := &SnapshotHeader{ShardID: 1, ReplicaID: 2, ChunkCount: 2}
 	stopC := make(chan struct{})
@@ -1428,6 +1639,7 @@ func TestReceiveChunksSetReadDeadlineError(t *testing.T) {
 func TestReceiveChunksReadFrameHeaderEOF(t *testing.T) {
 	handler := newTestHandler()
 	sr := newSnapshotReceiver(4, 1<<30, 0, 0, handler)
+	rejected := recordRejections(sr)
 
 	// Create only 1 chunk but claim 2 in the header.
 	chunks := []proto.SnapshotChunk{
@@ -1436,7 +1648,7 @@ func TestReceiveChunksReadFrameHeaderEOF(t *testing.T) {
 	data := buildChunkFrames(t, chunks)
 
 	reader := &testChunkReader{data: data, readErr: io.EOF}
-	hdr := &SnapshotHeader{ChunkCount: 2} // Expect 2 but only 1 available.
+	hdr := &SnapshotHeader{ShardID: 1, ReplicaID: 2, ChunkCount: 2} // Expect 2 but only 1 available.
 	stopC := make(chan struct{})
 
 	sr.receiveChunks(reader, hdr, "", PeerAuth{}, stopC)
@@ -1446,6 +1658,7 @@ func TestReceiveChunksReadFrameHeaderEOF(t *testing.T) {
 	if len(snaps) != 0 {
 		t.Fatalf("expected 0 snapshots for truncated transfer, got %d", len(snaps))
 	}
+	rejected.assertIncomplete(t, snapshotRejectIO)
 }
 
 // TestReceiveChunksReadFrameHeaderNonEOFError verifies the non-EOF
@@ -1478,6 +1691,7 @@ func TestReceiveChunksReadFrameHeaderNonEOFError(t *testing.T) {
 func TestReceiveChunksZeroLengthChunk(t *testing.T) {
 	handler := newTestHandler()
 	sr := newSnapshotReceiver(4, 1<<30, 0, 0, handler)
+	rejected := recordRejections(sr)
 
 	// Build: zero-length frame + normal chunk.
 	var buf bytes.Buffer
@@ -1495,7 +1709,7 @@ func TestReceiveChunksZeroLengthChunk(t *testing.T) {
 	WriteFrame(&buf, payload[:n], FlagNone)
 
 	reader := &testChunkReader{data: buf.Bytes()}
-	hdr := &SnapshotHeader{ChunkCount: 2}
+	hdr := &SnapshotHeader{ShardID: 1, ReplicaID: 2, ChunkCount: 2}
 	stopC := make(chan struct{})
 
 	sr.receiveChunks(reader, hdr, "", PeerAuth{}, stopC)
@@ -1505,6 +1719,10 @@ func TestReceiveChunksZeroLengthChunk(t *testing.T) {
 	if len(snaps) != 0 {
 		t.Fatalf("expected 0 snapshots for incomplete transfer, got %d", len(snaps))
 	}
+	if reader.pos != len(reader.data) {
+		t.Fatalf("read %d of %d bytes, want the chunk after the zero-length frame read too", reader.pos, len(reader.data))
+	}
+	rejected.assertIncomplete(t, snapshotRejectIO)
 }
 
 // TestReceiveChunksMemoryBudgetExceeded verifies the memory budget
@@ -1545,12 +1763,12 @@ func TestReceiveChunksReadFullError(t *testing.T) {
 	sr := newSnapshotReceiver(4, 1<<30, 0, 0, handler)
 
 	// Build a valid frame header claiming 100 bytes payload, but only
-	// provide the header (no payload data).
+	// provide the header and the first 10 payload bytes.
 	var buf bytes.Buffer
 	WriteFrame(&buf, make([]byte, 100), FlagNone) // Valid frame
 	frameData := buf.Bytes()
 
-	// Only provide the header part, not the full payload.
+	// Provide the header and part of the payload.
 	reader := &testChunkReader{
 		data:    frameData[:FrameHeaderSize+10], // header + only 10 of 100 bytes
 		readErr: io.ErrUnexpectedEOF,
@@ -1598,6 +1816,7 @@ func TestReceiveChunksRateLimitWithStop(t *testing.T) {
 	handler := newTestHandler()
 	// Very slow rate to ensure rate limit kicks in: 1 byte/sec.
 	sr := newSnapshotReceiver(4, 1<<30, 1, 0, handler)
+	rejected := recordRejections(sr)
 
 	chunks := []proto.SnapshotChunk{
 		{BinVer: proto.WireVersion, ShardID: 1, ReplicaID: 2, ChunkID: 0, ChunkCount: 2, ChunkSize: 100, Data: make([]byte, 100)},
@@ -1608,8 +1827,9 @@ func TestReceiveChunksRateLimitWithStop(t *testing.T) {
 	// The first chunk read, the receiver waits out its 1 B/s rate (capped at
 	// 5s) before the second.
 	firstRead := make(chan struct{})
-	reader := &testChunkReader{data: data, mark: len(buildChunkFrames(t, chunks[:1])), reached: firstRead}
-	hdr := &SnapshotHeader{ChunkCount: 2}
+	firstLen := len(buildChunkFrames(t, chunks[:1]))
+	reader := &testChunkReader{data: data, mark: firstLen, reached: firstRead}
+	hdr := &SnapshotHeader{ShardID: 1, ReplicaID: 2, ChunkCount: 2}
 	stopC := make(chan struct{})
 
 	done := make(chan struct{})
@@ -1618,11 +1838,26 @@ func TestReceiveChunksRateLimitWithStop(t *testing.T) {
 		sr.receiveChunks(reader, hdr, "", PeerAuth{}, stopC)
 	}()
 
-	// Close stopC once the first chunk is read, to interrupt rate limiting.
+	// Without the rate limit the second chunk, already available, is read at
+	// once and the transfer completes. Give it the time to do so, then close
+	// stopC to interrupt the wait.
 	waitForChan(t, firstRead, 5*time.Second, "the first chunk was not read")
+	select {
+	case <-done:
+		t.Fatal("receiveChunks returned without waiting out the rate limit")
+	case <-time.After(100 * time.Millisecond):
+	}
 	close(stopC)
 
 	waitForChan(t, done, 2*time.Second, "receiveChunks did not exit on stop during the rate-limit wait")
+
+	if reader.pos != firstLen {
+		t.Fatalf("read %d bytes, want only the first chunk (%d)", reader.pos, firstLen)
+	}
+	if snaps := handler.getSnapshots(); len(snaps) != 0 {
+		t.Fatalf("expected 0 snapshots for a stopped transfer, got %d", len(snaps))
+	}
+	rejected.assertIncomplete(t, snapshotRejectShutdown)
 }
 
 // TestReceiveChunksEmptyChunkCount verifies behavior with ChunkCount=0.
@@ -1652,21 +1887,56 @@ func TestStopPooledStreamsClosedOnShutdown(t *testing.T) {
 	target := t2.Addr().String()
 
 	// Create multiple streams.
+	pooled := make(map[string]*quic.Stream)
 	for shardID := uint64(1); shardID <= 5; shardID++ {
-		_, err := t1.getStream(target, shardID, false, "")
+		s, err := t1.getStream(target, shardID, false, "")
 		if err != nil {
 			t.Fatalf("getStream(%d) failed: %v", shardID, err)
 		}
+		pooled[fmt.Sprintf("shard %d", shardID)] = s
 	}
 
 	// Also create a heartbeat stream.
-	_, err := t1.getStream(target, 1, true, "")
+	hb, err := t1.getStream(target, 1, true, "")
 	if err != nil {
 		t.Fatalf("getStream(heartbeat) failed: %v", err)
 	}
+	pooled["heartbeat"] = hb
+
+	// Stop closes t1's own connections too, which ends the streams on them
+	// whatever it does with the pool. Pool one more on a connection of t2,
+	// which stays up, so that only the close of the stream can end it.
+	otherTarget, _ := captureFrames(t, t2)
+	otherConn, err := t2.dialForTest(otherTarget)
+	if err != nil {
+		t.Fatalf("dial failed: %v", err)
+	}
+	other, err := otherConn.OpenStream()
+	if err != nil {
+		t.Fatalf("OpenStream failed: %v", err)
+	}
+	pooled["on a live connection"] = other
+	shard := &t1.streamShards[0]
+	shard.mu.Lock()
+	shard.put(streamKey{target: otherTarget, idx: 0}, other, otherConn)
+	shard.mu.Unlock()
 
 	// Stop should close all streams without panic.
 	t1.Stop()
+
+	if err := otherConn.Context().Err(); err != nil {
+		t.Fatalf("t2's connection ended with t1: %v", err)
+	}
+	for name, s := range pooled {
+		if _, err := s.Write([]byte{0}); err == nil {
+			t.Errorf("stream %s still accepts a write after Stop", name)
+		}
+	}
+	for _, target := range []string{target, otherTarget} {
+		if n := t1.pooledStreamsForTest(target); n != 0 {
+			t.Errorf("%d streams to %s still pooled after Stop, want 0", n, target)
+		}
+	}
 }
 
 // TestHandleMessageFrame_CompressedPayload verifies that a Snappy-compressed
@@ -1812,10 +2082,8 @@ func TestHandleMessageFrame_CompressedExceedsMaxDecompressedSize(t *testing.T) {
 }
 
 // TestHandleMessageFrame_CompressedBoundaryCondition verifies that the
-// decompression size check correctly handles boundary conditions.
-// This test ensures the fix for potential integer overflow on 32-bit systems
-// where the comparison `declaredLen > int(MaxDecompressedSize)` is used
-// instead of `uint32(declaredLen) > MaxDecompressedSize`.
+// decompression size check accepts a payload of exactly MaxDecompressedSize
+// and rejects one that is a byte larger.
 func TestHandleMessageFrame_CompressedBoundaryCondition(t *testing.T) {
 	handler := newTestHandler()
 	reg := registry.NewRegistry()
@@ -1951,6 +2219,13 @@ func TestSendBatch_DisableCompression(t *testing.T) {
 		if !bytes.Equal(msg.Entries[0].Cmd, largeCmd) {
 			t.Fatal("Cmd payload mismatch with compression enabled")
 		}
+
+		target, frames := captureFrames(t, t1)
+		t1.sendBatch(target, batches[0].Requests)
+		sent := nextSentFrame(t, frames)
+		if sent.flags != FlagCompressed || len(sent.payload) >= len(largeCmd) {
+			t.Fatalf("frame sent with flags %#x and %d bytes, want it compressed", sent.flags, len(sent.payload))
+		}
 	})
 
 	t.Run("compression_disabled", func(t *testing.T) {
@@ -2014,6 +2289,13 @@ func TestSendBatch_DisableCompression(t *testing.T) {
 		}
 		if !bytes.Equal(msg.Entries[0].Cmd, largeCmd) {
 			t.Fatal("Cmd payload mismatch with compression disabled")
+		}
+
+		target, frames := captureFrames(t, t1)
+		t1.sendBatch(target, batches[0].Requests)
+		sent := nextSentFrame(t, frames)
+		if sent.flags != FlagNone || !bytes.Contains(sent.payload, largeCmd) {
+			t.Fatalf("frame sent with flags %#x and %d bytes, want the entry uncompressed", sent.flags, len(sent.payload))
 		}
 	})
 }

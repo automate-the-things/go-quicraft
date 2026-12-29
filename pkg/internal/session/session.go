@@ -19,8 +19,8 @@ import (
 )
 
 // clientSession tracks the deduplication state for a single client.
-// It stores the highest completed series ID and a cache of recent
-// results for duplicate detection.
+// It stores the highest series ID the client has acknowledged and a cache
+// of the results after it for duplicate detection.
 //
 // Activity is tracked by log index rather than wall-clock time to
 // ensure deterministic expiry across all replicas. All replicas
@@ -41,7 +41,7 @@ type clientSession struct {
 	// previous incarnation whose at-most-once state is gone; see
 	// Manager.CheckDuplicate.
 	registeredIndex uint64
-	respondedTo     uint64               // highest completed series
+	respondedTo     uint64               // highest acknowledged series
 	responses       map[uint64]sm.Result // seriesID -> cached result
 	lastActiveIndex uint64               // log index of last activity
 }
@@ -85,8 +85,8 @@ func (s *clientSession) touchIndex(index uint64) {
 }
 
 // evictUpTo removes all cached responses with seriesID <= respondedTo.
-// This is called when the client advances respondedTo, indicating that
-// all responses up to that point have been received.
+// RecordResult calls it on every call for a registered client; respondedTo
+// is the series up to which the client has received all responses.
 func (s *clientSession) evictUpTo(respondedTo uint64) {
 	for sid := range s.responses {
 		if sid <= respondedTo {

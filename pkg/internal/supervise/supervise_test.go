@@ -28,7 +28,7 @@ import (
 )
 
 // hostileHandler is a slog handler — user-configurable through slog.SetDefault
-// — that runs act on every record: a panic or runtime.Goexit.
+// — that runs act on every record: a panic, runtime.Goexit or a block.
 type hostileHandler struct{ act func() }
 
 func (h hostileHandler) Enabled(context.Context, slog.Level) bool { return true }
@@ -54,7 +54,7 @@ var hostileExits = map[string]func(){
 	"Goexit": runtime.Goexit,
 }
 
-// await fails the test unless c closes within five seconds.
+// await fails the test unless c closes or delivers a value within five seconds.
 func await(t *testing.T, c <-chan struct{}, what string) {
 	t.Helper()
 	select {
@@ -86,7 +86,7 @@ func TestClassifyExit(t *testing.T) {
 }
 
 // TestSupervise_RestartsAfterGoexit: a loop ended by runtime.Goexit is run
-// again on a fresh goroutine, and wg counts it throughout.
+// again on a fresh goroutine, and wg is released once it returns normally.
 func TestSupervise_RestartsAfterGoexit(t *testing.T) {
 	var wg sync.WaitGroup
 	stopC := make(chan struct{})

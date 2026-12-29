@@ -1134,7 +1134,7 @@ func TestManager_RespondedToMonotonicallyAdvances(t *testing.T) {
 		t.Fatalf("Register = %v", err)
 	}
 
-	// Record series 1, advance respondedTo to 0.
+	// Record series 1, respondedTo stays 0.
 	if err := m.RecordResult(1, 1, 0, 101, sm.Result{Value: 10}); err != nil {
 		t.Fatalf("RecordResult(1) = %v", err)
 	}

@@ -264,7 +264,7 @@ func TestSubmit_AfterClose(t *testing.T) {
 }
 
 // enteredBlockingProposer blocks every SyncPropose until unblock is closed and
-// announces the first entry, so a test can wait for the flush goroutine to be
+// announces the first entry, so a test can wait for the shard's flush worker to be
 // provably parked instead of guessing at a duration.
 type enteredBlockingProposer struct {
 	unblock chan struct{}
@@ -278,7 +278,7 @@ func (b *enteredBlockingProposer) SyncPropose(_ context.Context, _ uint64, _ []b
 	return nil
 }
 
-// TestSubmit_QueueFull pins backpressure: once the queue is at capacity, Submit
+// TestSubmit_QueueFull pins backpressure: once a shard's budget of QueueSize is used up, Submit
 // must report QueueFullError IMMEDIATELY rather than blocking a caller behind a
 // flush that is going nowhere.
 //
@@ -290,8 +290,9 @@ func (b *enteredBlockingProposer) SyncPropose(_ context.Context, _ uint64, _ []b
 //
 // The condition is now constructed deterministically: MaxBatchSize 1 sends the
 // first proposal straight into a flush that blocks in the proposer, which parks
-// the single flush goroutine so nothing drains the queue; the next QueueSize
-// submissions fill it exactly; and the one after that must be rejected.
+// shard 1's flush worker so none of its proposals gets a result; the next
+// QueueSize-1 submissions fill the shard's budget exactly; and the one after
+// that must be rejected.
 func TestSubmit_QueueFull(t *testing.T) {
 	t.Parallel()
 
@@ -304,8 +305,8 @@ func TestSubmit_QueueFull(t *testing.T) {
 
 	agg, err := NewAggregator(blocking,
 		WithConfig(Config{
-			// One proposal per flush, so the very first submission parks the
-			// flush goroutine inside the proposer.
+			// One proposal per flush, so the very first submission parks
+			// shard 1's worker inside the proposer.
 			MaxBatchSize: 1,
 			// Long enough that the timer plays no part.
 			FlushInterval:  time.Hour,
@@ -602,8 +603,8 @@ func TestClose_FlushesRemaining(t *testing.T) {
 	}
 }
 
-// countingProposer records how many distinct commands it received across
-// all batches and always succeeds. It is used to confirm that a proposal
+// countingProposer records how many commands it received across all
+// batches and succeeds for every batch that decodes. It is used to confirm that a proposal
 // reported as failed (ClosedError) was not in fact flushed to Raft.
 type countingProposer struct {
 	mu       sync.Mutex

@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
+	"github.com/jeremyhahn/go-quicraft/test/applyorder"
 )
 
 // snapshotLoadShardConfig creates a per-shard config with very aggressive
@@ -57,7 +58,7 @@ func TestHostAPI_SnapshotUnderLoad_ConcurrentWriters(t *testing.T) {
 	t.Logf("leader elected at node[%d] with SnapshotEntries=50, CompactionOverhead=10", leaderIdx)
 
 	// Warmup write to establish a committed entry at the current term.
-	proposeToLeader(t, cluster, shardID, encodeKVPut("warmup", "ok"), defaultTimeout)
+	proposeToLeader(t, cluster, shardID, applyorder.EncodeKVPut("warmup", "ok"), defaultTimeout)
 
 	const (
 		numWriters       = 4
@@ -98,7 +99,7 @@ func TestHostAPI_SnapshotUnderLoad_ConcurrentWriters(t *testing.T) {
 					defer retryTicker.Stop()
 					defer retryDeadlineTimer.Stop()
 					for {
-						_, wErr := tryProposeToLeader(cluster, shardID, encodeKVPut(key, value), defaultTimeout)
+						_, wErr := tryProposeToLeader(cluster, shardID, applyorder.EncodeKVPut(key, value), defaultTimeout)
 						if wErr == nil {
 							successCount.Add(1)
 							pairsCh <- kvPair{key: key, val: value}
@@ -206,9 +207,9 @@ func TestHostAPI_SnapshotUnderLoad_ConcurrentWriters(t *testing.T) {
 // index that covers the entries written.
 //
 // The test exercises:
-// - Snapshot triggering threshold enforcement
+// - Automatic snapshots on every node
 // - Manual snapshot request after automatic snapshots
-// - LastApplied advancement consistency across nodes
+// - LastApplied of at least the number of entries written on every node
 func TestHostAPI_SnapshotUnderLoad_VerifySnapshotOccurred(t *testing.T) {
 	cluster := newTestCluster(t, 3)
 	t.Cleanup(func() { cluster.close() })
@@ -249,7 +250,7 @@ func TestHostAPI_SnapshotUnderLoad_VerifySnapshotOccurred(t *testing.T) {
 	expected["snap-marker"] = "ok"
 
 	// Request an explicit snapshot to prove the snapshot machinery works.
-	// This also confirms that the SM can serialize its state correctly
+	// This also confirms that the SM can serialize its state without an error
 	// after being modified by many entries and compactions. requestSnapshotIndex
 	// waits for the snapshot to COMPLETE — the request only being accepted
 	// proves nothing, because the save runs asynchronously.
@@ -263,9 +264,8 @@ func TestHostAPI_SnapshotUnderLoad_VerifySnapshotOccurred(t *testing.T) {
 	assertSnapshotArtifact(t, cluster.nodeHostDirs[leaderIdx], snapIndex, defaultTimeout)
 	t.Logf("explicit snapshot on leader node[%d] completed at index %d", leaderIdx, snapIndex)
 
-	// Verify LastApplied is reasonable on all nodes. After 200 user entries
-	// plus config entries and session entries, LastApplied should be
-	// well above 200.
+	// Verify LastApplied is reasonable on all nodes. After 200 user entries,
+	// LastApplied must be at least 200.
 	for i := range cluster.hosts {
 		if cluster.stopped[i].Load() {
 			continue

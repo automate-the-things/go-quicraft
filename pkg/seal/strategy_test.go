@@ -374,7 +374,7 @@ func TestSoftwareStrategy_SealRandSaltFails(t *testing.T) {
 	}
 	defer s.Close()
 
-	// Inject a failing reader: fail immediately so argon2 salt generation fails.
+	// Inject a failing reader: fail immediately so KDF salt generation fails.
 	s.randReader = &strategyErrReader{remaining: 0}
 
 	rootKey := make([]byte, 32)

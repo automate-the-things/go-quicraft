@@ -1,7 +1,7 @@
 # Snapshots — Engineering Contract
 
 > **Status: NORMATIVE** · Scope: go-quicraft snapshot creation, streaming,
-> import/export and re-encryption · Last verified: 2026-12-23
+> import/export and re-encryption · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 Design rationale, the frame format, the AAD layout and the scope fence are in
@@ -191,7 +191,7 @@ workers, so a large save or recovery cannot stall step, commit or apply.
 | `ErrSnapshotEncryptedBarrierUnavailable` | an encrypted artifact and no barrier able to open it | yes |
 | `ErrSnapshotCorrupt` | a frame or the file fails verification against `snapshot.meta`, or the record cannot vouch for the file | yes |
 | `ErrSnapshotSizeMismatch` | the data file's size differs from the size LogDB recorded, or a transfer's size differs from the one it declared | yes |
-| `ErrAborted` | the shard's membership does not match the index being saved yet; a retry takes the snapshot | n/a |
+| `ErrAborted` | the shard's membership does not match the index being saved yet; a retry takes the snapshot. Also when `StopShard` stopped the shard before the save completed | n/a |
 | `ErrSnapshotInProgress` | a snapshot is already running for this shard | n/a |
 | `*SnapshotFailedError` | the save failed | yes |
 | `*SnapshotTooLargeError` | the state machine's output exceeds `MaxSnapshotSize`, measured after compression and before sealing; or an import artifact holds more than 4 GiB of data, whatever `MaxSnapshotSize` is | yes |
@@ -237,10 +237,10 @@ Per shard, on `config.Config`:
 
 | Field | Default | Meaning |
 |---|---|---|
-| `SnapshotEntries` | 100000 | applied entries between automatic snapshots. Zero selects the default; `config.SnapshotsDisabled` turns this trigger off. |
+| `SnapshotEntries` | 100000 | applied entries between automatic snapshots. Zero selects the default; `config.SnapshotsDisabled` turns this trigger off; `SnapshotLogBytes` (default half of `MaxInMemLogSize` when that is set) and `MaxTotalInMemLogSize` still trigger snapshots. Manual-only needs `SnapshotsDisabled` plus `SnapshotLogBytes = config.NoLimit`. |
 | `CompactionOverhead` | 5000 | entries kept below the snapshot when the log is compacted, or fewer when their bytes pass the byte bound (below) |
 | `SnapshotLogBytes` | half `MaxInMemLogSize` | stored log bytes at which a snapshot is asked for, on apply and on every tick. 0 with no shard limit, or `config.NoLimit`, turns it off. |
-| `MaxSnapshotSize` | 4 GiB | measured on the state machine's output after compression and before sealing, not on the framed ciphertext. An import does not use it: its limit is fixed at 4 GiB |
+| `MaxSnapshotSize` | 4 GiB | measured on the state machine's output after compression and before sealing, not on the framed ciphertext. An import does not use it: its limit is fixed at 4 GiB. A received snapshot must also fit one sending host's share of `MaxSnapshotReceiveMemory` |
 | `SnapshotCompressionType` | `config.NoCompression` | `NoCompression` (0) or `Snappy` (1) |
 
 Per host, on `config.TransportConfig`:
@@ -249,9 +249,11 @@ Per host, on `config.TransportConfig`:
 |---|---|---|
 | `MaxSnapshotReceiveRate` | 256 MiB/s | inbound bandwidth limit of each transfer |
 | `MaxConcurrentSnapshotReceives` | 4 | concurrent inbound transfers |
-| `MaxSnapshotReceiveMemory` | 1 GiB | total receive buffer pool. One sending host may use only its share: half, at the default concurrency |
+| `MaxSnapshotReceiveMemory` | 1 GiB | total receive buffer pool; a transfer is held in memory. One sending host gets ceil(n/2) of the n receive slots and the same share of this pool. Validate refuses a value above 0 but below one chunk (`proto.MaxSnapshotChunkDataLen` plus 64 KiB) |
 
-With the defaults, a snapshot over about 512 MiB is therefore refused. The
+With the defaults that share is 512 MiB, and a larger snapshot is refused on
+every attempt. Size the pool at more than n/ceil(n/2) (about 2) times the
+largest snapshot. The
 per-peer limits are in
 [the transport engineering doc](../quic-transport/engineering.md#snapshot-receive).
 
@@ -322,7 +324,7 @@ previous pair survives whole across the export and backup directories until the
 new one is complete. The next successful export into the directory removes any
 leftover backup or temp file and fsyncs the directory.
 
-Snapshot metadata is also persisted through `logdb.SaveSnapshot`, which sets the
+Snapshot metadata is also persisted through `LogDB.SaveSnapshot`, which sets the
 log compaction floor. The membership inside that record carries the WAL's own
 `membershipSectionVersion`, separate from `proto.WireVersion`; see
 [the log-storage engineering doc](../log-storage/engineering.md#record-layouts).
@@ -381,7 +383,8 @@ Watch three things:
   snapshotting will not compact its log, and its old DEKs can never be purged.
   Track it from the `OnSnapshotCreated` event. `IncSnapshot` counts the same
   saves: one that had nothing new to capture wrote no snapshot and is not
-  counted.
+  counted. The count can rise without an event when the shard is being unloaded
+  as the save completes.
 - **Rejected transfers** by reason.
 - **Any `ErrSnapshotCorrupt`**, which means a damaged or truncated artifact, not
   a transient error.
@@ -442,10 +445,11 @@ lease, and its recovery never touches the state machine.
 A save holds no lease while it streams, so `UnloadNode` does not wait for a
 snapshot save to finish. That is deliberate. A save only reads the state
 machine, and it can stream for a long time after its capture point, so it should
-not hold up a shard stop. It takes the node's write lease only briefly, for
-three steps: creating its `.save-*` stage, writing `snapshot.meta`, and the
-rename that publishes it. A node that has stopped refuses the lease and the save
-returns `ErrStopped`, so once `UnloadNode` returns no save can create a stage or
+not hold up a shard stop. It takes the node's write lease briefly for
+two steps, creating its `.save-*` stage and writing `snapshot.meta`, and then
+from the rename that publishes it until the LogDB record, snapshot GC, log
+compaction and key purge after it are done. A node that has stopped refuses
+the lease and the save returns `ErrStopped`, so once `UnloadNode` returns no save can create a stage or
 publish a snapshot. The data file, and the temporary decrypted copy an
 `ExportPath` save makes, are written inside the existing stage without a lease,
 so a running save can still write there until it ends. The state machine adapter

@@ -72,9 +72,10 @@ func newSessionFromInner(inner *quicraft.Session, shardID uint64) *Session {
 // secure random source is used. The generated client ID is guaranteed to be
 // non-zero.
 //
-// The session is NOT yet registered. The caller must register it through
-// NodeHost.SyncGetSession or by proposing a session registration before
-// using it for normal proposals.
+// The session is NOT yet registered. Before using it for normal proposals,
+// the caller must register it: call PrepareForRegister, then
+// NodeHost.ProposeSession. NodeHost.SyncGetSession does not take a session;
+// it creates, registers and returns its own.
 func NewSession(shardID uint64, rng Source) *Session {
 	clientID := generateClientID(rng)
 	return newSessionFromInner(quicraft.NewSession(shardID, clientID), shardID)
@@ -120,8 +121,8 @@ var fallbackClientIDCounter atomic.Uint64
 // NewNoOPSession returns a no-op session that bypasses at-most-once
 // deduplication. Use for idempotent operations that do not require
 // exactly-once delivery guarantees. The rng parameter is accepted for
-// dragonboat v4 API compatibility but is not used, as quicraft generates
-// client IDs internally.
+// dragonboat v4 API compatibility but is not used: a no-op session has the
+// fixed client ID 0.
 func NewNoOPSession(shardID uint64, rng Source) *Session {
 	_ = rng // accepted for dragonboat v4 API compatibility
 	return newSessionFromInner(quicraft.NewNoOPSession(shardID), shardID)
@@ -152,8 +153,8 @@ func (s *Session) ClientID() uint64 {
 	return s.inner.Load().ClientID()
 }
 
-// SeriesID returns the current series ID. Each proposal increments this
-// value to ensure uniqueness within the session.
+// SeriesID returns the current series ID. A proposal does not
+// change it; ProposalCompleted advances it.
 func (s *Session) SeriesID() uint64 {
 	return s.inner.Load().SeriesID()
 }
@@ -206,12 +207,14 @@ func (s *Session) ValidForProposal(shardID uint64) bool {
 // ValidForSessionOp returns true if the session is valid for session
 // operations (registration/unregistration) on the specified shard. This
 // enforces:
-//   - ShardID must match
+//   - ShardID must match, both the public field and the shard the session
+//     was made for: the registration goes to the latter, so a session whose
+//     field was changed names two shards and is refused
 //   - ClientID must not be 0 (not a no-op session)
 //   - SeriesID must be exactly SeriesIDForRegister or SeriesIDForUnregister
 func (s *Session) ValidForSessionOp(shardID uint64) bool {
 	inner := s.inner.Load()
-	if s.ShardID != shardID || inner.IsNoOPSession() {
+	if s.ShardID != shardID || inner.ShardID() != shardID || inner.IsNoOPSession() {
 		return false
 	}
 	sid := inner.SeriesID()

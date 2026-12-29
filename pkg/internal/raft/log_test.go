@@ -125,7 +125,7 @@ func (lr *testLogReader) ApplySnapshot(ss proto.Snapshot) error {
 	lr.snapshot = ss
 	lr.markerIndex = ss.Index
 	lr.markerTerm = ss.Term
-	// Clear entries below snapshot.
+	// Clear entries at or below the snapshot index.
 	var kept []proto.Entry
 	for _, e := range lr.entries {
 		if e.Index > ss.Index {
@@ -164,7 +164,8 @@ func (lr *testLogReader) Compact(index uint64) error {
 
 // testLogDB is a minimal LogReader implementation for testing specific
 // term/getRange behaviors. Only the methods set via function fields are
-// active; all other methods return zero values or nil errors.
+// active; an unset Term or GetRange returns logdb.ErrUnavailable and all other
+// methods return zero values or nil errors.
 //
 // A stub that answers Term or GetRange for an index MUST also declare a range
 // covering it via indexRangeFn. raftLog.term bounds its LogDB fallback by
@@ -287,9 +288,9 @@ func TestRaftLog_Term_InvalidIndex(t *testing.T) {
 	entries := makeEntries(1, 4, 1)
 	l := newTestRaftLog(entries)
 
-	// For an index beyond lastIndex the in-memory log reports a miss and the
-	// LogDB reports logdb.ErrUnavailable, so term() must surface that error rather
-	// than hand back a zero term a caller could mistake for a real one.
+	// For an index beyond lastIndex the in-memory log reports a miss and term()
+	// returns logdb.ErrUnavailable without asking the LogDB, rather than hand
+	// back a zero term a caller could mistake for a real one.
 	term, err := l.term(10)
 	if !errors.Is(err, logdb.ErrUnavailable) {
 		t.Fatalf("term(10) error = %v, want %v", err, logdb.ErrUnavailable)
@@ -334,17 +335,36 @@ func TestRaftLog_Entries_WithSizeLimit(t *testing.T) {
 		{Index: 2, Term: 1, Cmd: make([]byte, 100)},
 		{Index: 3, Term: 1, Cmd: make([]byte, 100)},
 	}
-	l := newTestRaftLog(entries)
-
-	// Size of one entry: entryHeaderSize + 100 = 168 bytes.
-	// Request maxSize that fits ~2 entries.
-	result, err := l.entries(1, 4, 300)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	// Should return at most 2 entries since third would exceed maxSize.
-	if len(result) > 2 {
-		t.Fatalf("expected at most 2 entries with size limit, got %d", len(result))
+	// One entry is entryHeaderSize + 100 = 168 bytes, so a limit of 300 has
+	// room for entry 1 and not for entry 2, wherever the entries are held.
+	split := newTestRaftLog(entries[2:])
+	split.logdb = newTestLogReader(entries[:2], proto.State{})
+	split.inmem.markerIndex = 3
+	for _, tc := range []struct {
+		name string
+		log  *raftLog
+	}{
+		{"all in memory", newTestRaftLog(entries)},
+		{"1 and 2 in the reader, 3 in memory", split},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Without a limit the range is complete, so it is the limit that
+			// cuts the result below.
+			all, err := tc.log.entries(1, 4, 0)
+			if err != nil {
+				t.Fatalf("entries(1, 4, no limit): %v", err)
+			}
+			if len(all) != 3 {
+				t.Fatalf("entries(1, 4, no limit) returned %d entries, want 3", len(all))
+			}
+			result, err := tc.log.entries(1, 4, 300)
+			if err != nil {
+				t.Fatalf("entries(1, 4, 300): %v", err)
+			}
+			if len(result) != 1 || result[0].Index != 1 {
+				t.Fatalf("entries(1, 4, 300) returned %d entries, want exactly entry 1: %+v", len(result), result)
+			}
+		})
 	}
 }
 
@@ -879,7 +899,7 @@ func TestRaftLog_NewRaftLog_InitializesFromState(t *testing.T) {
 	if l.committed != 5 {
 		t.Fatalf("expected committed 5, got %d", l.committed)
 	}
-	// processed is set to the snapshot index (0 when no snapshot),
+	// processed is set to the snapshot index (firstIndex-1 when no snapshot),
 	// not the commit index. This ensures entries are re-applied on
 	// restart for in-memory SMs.
 	if l.processed != 0 {
@@ -932,10 +952,11 @@ func TestRaftLog_NewRaftLog_SnapshotWithoutTail_ClampsToSnapshot(t *testing.T) {
 // a lower bound on committed no matter what HardState survived.
 //
 // Without the clamp UP, restoring from a snapshot whose HardState.Commit was
-// lost or lagging comes up with processed (= snapshot index) ABOVE committed.
+// lost or lagging comes up with committed, and processed (never above
+// committed), BELOW the snapshot index.
 // commitUpdate asserts LastApplied <= committed and LastApplied <= processed,
-// so the very first commit cycle trips the invariant and takes the commit
-// worker — and with it the shard — down.
+// so a commit cycle that reports the snapshot index as applied trips the
+// invariant and takes the commit worker — and with it the shard — down.
 func TestRaftLog_NewRaftLog_ClampsUpToSnapshotIndex(t *testing.T) {
 	// HardState lags the snapshot: Commit=3, snapshot at 7.
 	logdb := newTestLogReader(nil, proto.State{Term: 2, Commit: 3})
@@ -1184,9 +1205,9 @@ func TestRaftLog_ErrorsAreLogDBSentinels(t *testing.T) {
 	}
 }
 
-// TestRaftLog_GetConflictIndex_LogDBCompactedSkipped verifies the full
-// bug-fix path: getConflictIndex receives logdb.ErrCompacted from the
-// real LogDB layer (via term()), and the compacted entry is correctly
+// TestRaftLog_GetConflictIndex_LogDBCompactedSkipped verifies that when
+// getConflictIndex receives logdb.ErrCompacted from the LogReader
+// (via term()), the compacted entry is
 // skipped instead of treated as a false conflict.
 func TestRaftLog_GetConflictIndex_LogDBCompactedSkipped(t *testing.T) {
 	db := &testLogDB{
@@ -1232,8 +1253,8 @@ func TestRaftLog_GetConflictIndex_LogDBCompactedSkipped(t *testing.T) {
 }
 
 // TestRaftLog_TryCommit_LogDBCompacted verifies that tryCommit correctly
-// handles logdb.ErrCompacted from the underlying LogReader after
-// translation (sets term to 0, returns false for term mismatch).
+// handles logdb.ErrCompacted from the underlying LogReader
+// (sets term to 0, returns false for term mismatch).
 func TestRaftLog_TryCommit_LogDBCompacted(t *testing.T) {
 	db := &testLogDB{
 		termFn: func(index uint64) (uint64, error) {
@@ -1250,7 +1271,7 @@ func TestRaftLog_TryCommit_LogDBCompacted(t *testing.T) {
 		inmem:     newInMemory(0),
 		committed: 0,
 	}
-	// tryCommit should see logdb.ErrCompacted (translated), set t=0,
+	// tryCommit should see logdb.ErrCompacted, set t=0,
 	// fail the t==term check, and return false.
 	ok := l.tryCommit(5, 1)
 	if ok {
@@ -1282,8 +1303,8 @@ func BenchmarkRaftLogAppend(b *testing.B) {
 }
 
 // BenchmarkRaftLogEntries measures the cost of reading a range of entries
-// from a pre-populated raftLog. This exercises the inmem + logdb lookup
-// path used during replication and apply.
+// from a pre-populated raftLog. Every entry is in memory, so this exercises
+// the inmem path used during replication and apply and never reads the LogDB.
 func BenchmarkRaftLogEntries(b *testing.B) {
 	b.ReportAllocs()
 	entries := makeEntries(1, 1001, 1)
@@ -1407,7 +1428,7 @@ func TestRaftLog_BinarySearch_MatchesLinearScan(t *testing.T) {
 	}
 	l := newTestRaftLog(entries)
 
-	// linearFirstIndexOfTerm is a reference O(N) implementation.
+	// linearFirst is a reference O(N) implementation.
 	linearFirst := func(targetTerm uint64) uint64 {
 		for _, e := range entries {
 			if e.Term == targetTerm {
@@ -1416,7 +1437,7 @@ func TestRaftLog_BinarySearch_MatchesLinearScan(t *testing.T) {
 		}
 		return 0
 	}
-	// linearLastIndexOfTerm is a reference O(N) implementation.
+	// linearLast is a reference O(N) implementation.
 	linearLast := func(targetTerm uint64) uint64 {
 		var result uint64
 		for _, e := range entries {

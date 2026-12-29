@@ -91,8 +91,8 @@ func TestDiagnosePartitions_IsolatesTheOffendingKey(t *testing.T) {
 	}
 }
 
-// TestDiagnosePartitions_CleanHistory records the measured claim the harness
-// now relies on: a legal history decides quickly and blames nobody.
+// TestDiagnosePartitions_CleanHistory checks what the harness relies on: a
+// legal history has every partition decided and blames nobody.
 func TestDiagnosePartitions_CleanHistory(t *testing.T) {
 	events := synthHistory([]string{"key-0", "key-1"}, 40, "")
 

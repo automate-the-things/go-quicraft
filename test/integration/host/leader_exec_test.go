@@ -21,6 +21,8 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+
+	"github.com/jeremyhahn/go-quicraft/test/applyorder"
 )
 
 // execShard is the one shard every test in this file starts.
@@ -162,7 +164,8 @@ func TestIntegration_LeaderExec_AppendsNoLogEntry(t *testing.T) {
 	proposeAndWait(t, cluster, trackers, execShard, "warmup", "ok")
 
 	// A leader elected in the middle appends an entry of its own, which says
-	// nothing about the request: such a round is measured again.
+	// nothing about the request: such a round is measured again. So is a round
+	// whose control proposal fails, since that proposal may still be appended.
 	const rounds = 5
 	for round := range rounds {
 		before := awaitExecLogPosition(t, cluster)
@@ -175,7 +178,20 @@ func TestIntegration_LeaderExec_AppendsNoLogEntry(t *testing.T) {
 			t.Fatalf("ExecuteOnLeader on follower node[%d]: %v", followerIdx, err)
 		}
 		after := awaitExecLogPosition(t, cluster)
-		proposeAndWait(t, cluster, trackers, execShard, fmt.Sprintf("control-%d", round), "ok")
+		leaderIdx := cluster.waitForClusterLeader(execShard, failoverTimeout)
+		proposeCtx, proposeCancel := context.WithTimeout(context.Background(), defaultTimeout)
+		//quicraft:direct-propose one attempt: a retry could append a second entry
+		rs, err := cluster.hosts[leaderIdx].Propose(proposeCtx, execShard, applyorder.EncodeKVPut(fmt.Sprintf("control-%d", round), "ok"))
+		if err == nil {
+			// Propose returns before the entry is in any log.
+			_, err = rs.Wait(proposeCtx)
+			rs.Release()
+		}
+		proposeCancel()
+		if err != nil {
+			t.Logf("round %d: control proposal: %v, measuring again", round, err)
+			continue
+		}
 		control := awaitExecLogPosition(t, cluster)
 		if control.term != before.term {
 			t.Logf("round %d: term moved from %d to %d, measuring again", round, before.term, control.term)
@@ -195,7 +211,7 @@ func TestIntegration_LeaderExec_AppendsNoLogEntry(t *testing.T) {
 		}
 		return
 	}
-	t.Fatalf("the term moved in each of %d rounds, so none was measured", rounds)
+	t.Fatalf("the term moved or the control proposal failed in each of %d rounds, so none was measured", rounds)
 }
 
 // TestIntegration_LeaderExec_LeaderChangeMidRequestIsRetried: the leader is

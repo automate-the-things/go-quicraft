@@ -72,6 +72,7 @@ func (p *Peer) rebaseConfigFold(m *membership, index uint64) {
 	p.membership = m
 	p.configFoldedThrough = index
 	p.view = nil
+	p.latest.rebase(index)
 	p.publishMembership()
 	p.configFoldedPub.Store(index)
 }
@@ -130,6 +131,7 @@ func (p *Peer) advanceConfigFold(to uint64, batch []proto.Entry) (bool, error) {
 		complete = false
 		p.storeConfigFault(fault)
 	}
+	p.latest.foldedThrough(p.configFoldedThrough)
 	if changed {
 		p.publishMembership()
 		if err := p.syncRaftRemotes(); err != nil && fault == nil {
@@ -184,6 +186,21 @@ func (p *Peer) configFoldEntries(low, to uint64, batch []proto.Entry) ([]proto.E
 	return entries, true
 }
 
+// configFoldTarget is the index every fold path outside Commit folds to (the
+// heartbeat retry, the requested Tick, the campaign resolver). While a batch
+// is in flight (commitInFlight: handed out, not yet through Commit or
+// discarded) it is log.processed, the last index handed to Commit and
+// finished there: the batch is folded by its own Commit, and folding it here
+// first would move the marker past what the apply path has been given. With
+// nothing in flight no entry above processed has been handed out, so it is
+// the commit index.
+func (p *Peer) configFoldTarget() uint64 {
+	if p.commitInFlight {
+		return p.r.log.processed
+	}
+	return p.r.log.committed
+}
+
 // resolveStaleStartupConfig is the campaign gate's configuration check, called
 // from startElection and handleTimeoutNow and nowhere else. It reports whether
 // this replica may campaign at this timeout:
@@ -204,23 +221,11 @@ func (p *Peer) configFoldEntries(low, to uint64, batch []proto.Entry) ([]proto.E
 // Each step that fails refuses this campaign only; the caller tries again at
 // the next timeout. A fault found on the way is stored, so the engine fails
 // the shard without a commit.
-// configFoldTarget is the index every fold path outside Commit folds to (the
-// heartbeat retry, the requested Tick, the campaign resolver). While a batch
-// is in flight (commitInFlight: handed out, not yet through Commit or
-// discarded) it is log.processed, the last index handed to Commit and
-// finished there: the batch is folded by its own Commit, and folding it here
-// first would move the marker past what the apply path has been given. With
-// nothing in flight no entry above processed has been handed out, so it is
-// the commit index.
-func (p *Peer) configFoldTarget() uint64 {
-	if p.commitInFlight {
-		return p.r.log.processed
-	}
-	return p.r.log.committed
-}
-
 func (p *Peer) resolveStaleStartupConfig() bool {
 	p.campaignAwaitsBatch = false
+	// The timeout is when a tail that could not be read is tried again. The
+	// campaign does not depend on the result.
+	p.latest.catchUp()
 	if p.configFault != nil {
 		p.log().Error("configuration fault: refusing to campaign on a voting set "+
 			"this replica cannot reconstruct",

@@ -26,8 +26,8 @@ import (
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb/internal/hardstate"
 )
 
-// The golden WAL inputs. Every map holds at most one entry: the bootstrap
-// and membership encoders walk Go maps in iteration order, so a second entry
+// The golden WAL inputs. Every bootstrap and membership map holds at most one
+// entry: their encoders walk Go maps in iteration order, so a second entry
 // would make the fixture depend on the runtime's map seed rather than on the
 // layout.
 var goldenKey = nodeKey{ShardID: 1, ReplicaID: 1}
@@ -128,8 +128,8 @@ func replayGolden(t *testing.T, name string) *walShard {
 
 // TestReplayHardStateKeepsHighestTerm pins the replay merge: state records
 // whose history goes back still open, and replay keeps the highest term
-// with the vote stored in that term, and the highest commit, whatever order
-// the records come in.
+// with the vote stored in that term, whatever order the records come in, and
+// the commit of the last record.
 func TestReplayHardStateKeepsHighestTerm(t *testing.T) {
 	high := logdb.State{Term: 5, Vote: 2, Commit: 4}
 	low := logdb.State{Term: 3, Vote: 1, Commit: 2}

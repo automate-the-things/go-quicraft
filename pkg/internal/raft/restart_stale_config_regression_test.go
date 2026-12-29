@@ -35,7 +35,7 @@ import (
 //
 // Host.StartShard reaches this state on the most ordinary restart there is: an
 // in-memory state machine on a shard that has never snapshotted. It calls
-// peer.SetProcessedIndex — the only other place the tail is folded — only when
+// peer.SetProcessedIndex — the only call there that folds the tail — only when
 // recoveredIndex > 0, which requires either a durable on-disk marker or a
 // recovered snapshot record. Neither exists here, so nothing folds the tail
 // before the first Tick.

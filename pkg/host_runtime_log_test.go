@@ -140,9 +140,10 @@ func wantTypeAssertion(t *testing.T, r slog.Record) {
 	}
 }
 
-// TestHostRuntimeLog_NodeStateTypeAssertions pins that the ERROR every engine
-// callback and host method logs on a malformed nodes-map value reaches the
-// Host's logger with its shard and its TypeAssertionError.
+// TestHostRuntimeLog_NodeStateTypeAssertions pins that the ERROR each engine
+// callback and host method below logs on a malformed nodes-map value reaches the
+// Host's logger with its TypeAssertionError, and with its shard where the case
+// names one.
 func TestHostRuntimeLog_NodeStateTypeAssertions(t *testing.T) {
 	logs := &hostLogs{}
 	h := newLoggedTestHost(t, logs)
@@ -163,9 +164,9 @@ func TestHostRuntimeLog_NodeStateTypeAssertions(t *testing.T) {
 		{"OnReadIndexBatched: nodeState type assertion failed", 1,
 			func() { cb.OnReadIndexBatched(1, 1, []uint64{2}) }},
 		{"OnLeaderUpdated: nodeState type assertion failed", 1,
-			func() { cb.OnLeaderUpdated(1, 1, 1) }},
+			func() { cb.OnLeaderUpdated(nil, 1, 1, 1) }},
 		{"OnLeaderReady: nodeState type assertion failed", 1,
-			func() { cb.OnLeaderReady(1, 1, 1, 1) }},
+			func() { cb.OnLeaderReady(nil, 1, 1, 1, 1) }},
 		{"OnSnapshotCompleted: nodeState type assertion failed", 1,
 			func() { cb.OnSnapshotCompleted(1, 100, engine.SnapshotSave, nil) }},
 		{"OnSnapshotRequestCompleted: nodeState type assertion failed", 1,
@@ -178,8 +179,6 @@ func TestHostRuntimeLog_NodeStateTypeAssertions(t *testing.T) {
 			func() { cb.OnReadIndexFailed(1, []uint64{1}, errors.New("failed")) }},
 		{"OnShardFailed: nodeState type assertion failed", 1,
 			func() { cb.OnShardFailed(1, errors.New("halted")) }},
-		{"updateNodeLeader: nodeState type assertion failed", 1,
-			func() { h.updateNodeLeader(1, 1, 1) }},
 		{"RemoveData: nodeState type assertion failed", 1,
 			func() { _ = h.RemoveData(1, 1) }},
 		{"NodeHostInfo: nodes map value type assertion failed", 0,

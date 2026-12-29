@@ -224,11 +224,11 @@ func TestSyncProposeWithSession_ReleaseWithoutCompletedAdmitsNext(t *testing.T) 
 	rs2.Release()
 }
 
-// TestRequestState_ConcurrentReleaseElectsOneReleaser pins the ordering in
-// Release: the object is pinned before the releaser is elected, so of two
-// Releases that have both pinned, exactly one ends the session reservation
-// and recycles the object, and the loser touches nothing. (A second call is
-// outside Release's contract; this exercises the pin under the race
+// TestRequestState_ConcurrentReleaseElectsOneReleaser pins the election in
+// Release: of two concurrent Releases, the one that sets the released flag
+// ends the session reservation and drops the caller's reference, which
+// recycles the object, and the loser touches nothing else. (A second call is
+// outside Release's contract; this exercises the election under the race
 // detector, not a guarantee for callers that break it — see Release.)
 func TestRequestState_ConcurrentReleaseElectsOneReleaser(t *testing.T) {
 	pool := NewRequestStatePool()
@@ -313,9 +313,9 @@ func TestSession_BeginCurrentProposal_RechecksTheSeries(t *testing.T) {
 	// Completion advances the series and releases the reservation.
 	s.ProposalCompleted()
 
-	// Model the race: a claim of the OLD series that succeeded because the
-	// completion had already released it. beginCurrentProposal must not be
-	// fooled by the stale read it started from.
+	// A claim of the OLD series succeeds, because the completion has already
+	// released it. After that claim ends, beginCurrentProposal must take the
+	// new series. The race itself is left to the contention part below.
 	if !s.beginProposal(first) {
 		t.Fatal("fixture: the stale series could not be claimed")
 	}
