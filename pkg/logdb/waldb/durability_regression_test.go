@@ -1101,7 +1101,7 @@ func TestRemoveNodeData_DirSyncFailureKeepsEpochFloor(t *testing.T) {
 //
 // The order is observed at the one point the two steps can be told apart: a
 // truncation of the checkpoint segment that cannot even open the file. The
-// higher segments must already be gone.
+// higher segments must already be gone or emptied.
 func TestRollback_DeletesHigherSegmentsBeforeCuttingTheCheckpoint(t *testing.T) {
 	dir := t.TempDir()
 	ffs := &faultFS{FS: defaultFS()}

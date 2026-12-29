@@ -31,9 +31,9 @@ import (
 // a re-duplicated body that later grew a guard on one side only would leave
 // every one of those tests green.
 //
-// The tests below assert the AGREEMENT directly, over every branch either
-// function has, and they cover the one branch neither had a test for at all:
-// the already-cancelled context.
+// The tests below assert the AGREEMENT directly, over the success path and
+// these refusals: shard not found, closed host, shard not ready, and a context
+// already canceled or past its deadline.
 // ---------------------------------------------------------------------------
 
 // staleReadCase is one input both read entry points must answer identically.
@@ -114,7 +114,7 @@ var staleReadDelegationCases = []staleReadCase{
 		wantErr: ErrShardNotReady,
 	},
 	{
-		// Uncovered before this test on BOTH functions. The shard is live and
+		// The shard is live and
 		// its state machine echoes the query, so a guard that stopped honouring
 		// an already-cancelled context returns ("echo-me", nil) here and the
 		// case fails on a wrong value rather than passing quietly.
@@ -143,7 +143,7 @@ var staleReadDelegationCases = []staleReadCase{
 	},
 }
 
-// TestStaleReadAndQueryLocalNodeAgree runs every branch through BOTH entry
+// TestStaleReadAndQueryLocalNodeAgree runs every case through BOTH entry
 // points and requires the same answer from each, then requires that answer to
 // be the expected one.
 //

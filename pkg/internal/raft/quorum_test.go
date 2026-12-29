@@ -85,11 +85,34 @@ func TestNumVotingMembers_CountsSelfAndWitnessesOnly(t *testing.T) {
 	remotes := map[uint64]*remote{2: {}, 3: {}}
 	witnesses := map[uint64]*remote{4: {}}
 
-	if got := numVotingMembers(remotes, witnesses); got != 4 {
-		t.Fatalf("numVotingMembers(2 voters, 1 witness) = %d, want 4 "+
-			"(2 remotes + 1 witness + self)", got)
+	r := &raft{remotes: remotes, witnesses: witnesses, observers: map[uint64]*remote{5: {}}}
+	if got, self := r.votingMembers(); got != 4 || !self {
+		t.Fatalf("votingMembers(2 voters, 1 witness, 1 observer) = %d, %v, want 4, true "+
+			"(2 remotes + 1 witness + self)", got, self)
 	}
-	if got := numVotingMembers(nil, nil); got != 1 {
-		t.Fatalf("numVotingMembers(none, none) = %d, want 1 (self)", got)
+	if got, self := (&raft{}).votingMembers(); got != 1 || !self {
+		t.Fatalf("votingMembers(none, none) = %d, %v, want 1, true (self)", got, self)
 	}
+}
+
+// TestVotingMembers_LeavesOutAReplicaNotListedAsVoter pins the other half: a
+// replica the configuration does not list, or lists as an observer, is neither
+// counted nor reported as a voting member.
+func TestVotingMembers_LeavesOutAReplicaNotListedAsVoter(t *testing.T) {
+	remotes := map[uint64]*remote{2: {}, 3: {}}
+	witnesses := map[uint64]*remote{4: {}}
+	for name, r := range map[string]*raft{
+		"not listed": {remotes: remotes, witnesses: witnesses, selfRemoved: true},
+		"observer":   {remotes: remotes, witnesses: witnesses, isObserver: true},
+	} {
+		if got, self := r.votingMembers(); got != 3 || self {
+			t.Errorf("%s: votingMembers = %d, %v, want 3, false", name, got, self)
+		}
+	}
+}
+
+// quorum is the majority of the given voters and witnesses plus this replica,
+// for tests of replicas the configuration lists.
+func quorum(remotes, witnesses map[uint64]*remote) int {
+	return quorumOf(len(remotes) + len(witnesses) + 1)
 }

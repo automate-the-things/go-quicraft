@@ -28,7 +28,7 @@ import (
 var errProviderRefused = errors.New("test: AEAD provider refused")
 
 // recordingAEADProvider is an AEADProvider that records every call, delegates
-// to SoftwareAEADProvider, and can be told to fail or panic on later calls.
+// to SoftwareAEADProvider, and can be told to fail or panic on the next call.
 type recordingAEADProvider struct {
 	mu       sync.Mutex
 	calls    int

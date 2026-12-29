@@ -91,8 +91,9 @@ func parseDepsCheckCall(t *testing.T, args []string) depsCheckCall {
 }
 
 // TestDepsCheckRecipe_PassesEveryArgument proves the recipe, not the tool:
-// without -vuln, the base commit or one of the modules, scripts/depscheck
-// passes on what it was not asked to look at.
+// without -vuln or one of the modules, scripts/depscheck passes on what it was
+// not asked to look at, and without the base commit it fails on a lag the
+// change did not touch.
 func TestDepsCheckRecipe_PassesEveryArgument(t *testing.T) {
 	if _, err := exec.LookPath("make"); err != nil {
 		t.Skipf("make is not on PATH: %v", err)

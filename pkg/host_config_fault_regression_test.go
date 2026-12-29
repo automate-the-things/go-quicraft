@@ -32,15 +32,15 @@ import (
 // Runtime and recovery must agree on failing CLOSED
 //
 // A committed config-carrying entry this binary cannot DECODE is replicated
-// state every peer can read and this replica cannot. Recovery has always
-// treated it as fatal (ReconstructMembership -> StartShard aborts) and the
-// commit pipeline now does too (processConfigChanges -> failCommit). The Host's
+// state every peer can read and this replica cannot. Recovery treats it as
+// fatal (ReconstructMembership -> StartShard aborts) and so does the commit
+// pipeline (processConfigChanges -> failCommit). The Host's
 // ROUTING MIRROR of the same fold — applyMembershipRouting and
 // registerBootstrapAddresses, which decode the identical entries a second time
-// to update ns.nodes and the transport registry — logged an ERROR and carried
-// on.
+// to update ns.nodes and the transport registry — fails the shard as well
+// (failShardOnCorruptConfig).
 //
-// Carrying on is wrong even though the commit path means nothing undecodable
+// Carrying on would be wrong even though the commit path means nothing undecodable
 // should reach here: if one does, the invariant the two paths share has been
 // broken, and the result is a replica whose routing table silently disagrees
 // with the membership raft is computing quorum over, while it keeps acking the

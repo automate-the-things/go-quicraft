@@ -64,7 +64,7 @@ func stepScript(t *testing.T, name string) string {
 }
 
 // fakeGh answers the gh api calls the steps make from the bare repository
-// $FAKE_ORIGIN. FAKE_MOVE_ON names the call (compare, graphql or delete)
+// $FAKE_ORIGIN. FAKE_MOVE_ON names the call (compare, graphql, pulls or delete)
 // just before which the branch moves to FAKE_MOVE_TO, as a maintainer's
 // push would.
 const fakeGh = `#!/usr/bin/env bash
@@ -206,8 +206,9 @@ func newForge(t *testing.T) *forge {
 	return f
 }
 
-// testGitEnv is the environment of every git command of a test repository in
-// this package: no global or system configuration, and gitFixtureSettings.
+// testGitEnv is the environment of every git command the tests themselves run
+// on a test repository (TestGitBase's gitBase runs git in the process's own):
+// no global or system configuration, and gitFixtureSettings.
 func testGitEnv() []string {
 	var env []string
 	for _, kv := range os.Environ() {
@@ -283,8 +284,8 @@ var gitFixtureSettings = [...][2]string{
 // after any pairs env already carries. An inherited GIT_CONFIG_PARAMETERS,
 // which a caller's `git -c` exports and which git reads after those pairs, is
 // dropped, so it cannot override them. Being environment, the settings also
-// reach every git a script under test runs. Every git command of a test
-// repository in this package runs with an environment built by it.
+// reach every git a script under test runs. Every git command the tests
+// themselves run on a test repository has an environment built by it.
 func gitFixtureEnv(env []string) []string {
 	n := 0
 	out := make([]string, 0, len(env)+1+2*len(gitFixtureSettings))

@@ -338,7 +338,7 @@ func TestSessionError_Unwrap_ReturnsInner(t *testing.T) {
 }
 
 // TestMaybeApplied pins the distinction Temporary() cannot make: whether a
-// failed request had already reached the raft log.
+// failed request had already been handed to raft.
 //
 // Temporary answers "is a retry reasonable?"; MaybeApplied answers "did it
 // happen?". Conflating them is what made the library's own documented retry

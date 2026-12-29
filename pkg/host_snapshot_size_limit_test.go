@@ -40,8 +40,8 @@ import (
 // command it has applied, in apply order.
 const sizeLimitDigestQuery = "digest"
 
-// sizeLimitOverhead is the compaction overhead both snapshot requests in
-// the size-limit test use: small enough that each snapshot is eligible to
+// sizeLimitOverhead is the compaction overhead snapshot requests (a) and
+// (b) of the size-limit test use: small enough that each snapshot is eligible to
 // compact the log.
 const sizeLimitOverhead = 10
 
@@ -153,7 +153,7 @@ func (r *sizeLimitRecorder) createdIndices() []uint64 {
 }
 
 // TestSnapshotSizeLimit_OversizedSnapshotFailsAndShardKeepsServing pins the
-// documented MaxSnapshotSize contract (docs/snapshots/user.md "Size limit"):
+// documented MaxSnapshotSize contract (docs/snapshots/user.md "Troubleshooting"):
 // a snapshot whose output exceeds the limit is discarded with
 // *SnapshotTooLargeError, the log and the previous snapshot stay in place,
 // the shard is not failed and keeps serving, and a later snapshot under the
@@ -217,7 +217,7 @@ func TestSnapshotSizeLimit_OversizedSnapshotFailsAndShardKeepsServing(t *testing
 		}
 	}
 
-	// Both snapshot requests use a small compaction overhead, so each is
+	// Requests (a) and (b) use a small compaction overhead, so each is
 	// eligible to compact the log: S1 establishes a compaction point, and
 	// a refused snapshot that wrongly reached compaction would move it.
 	snapOpt := SnapshotOption{OverrideCompactionOverhead: true, CompactionOverhead: sizeLimitOverhead}

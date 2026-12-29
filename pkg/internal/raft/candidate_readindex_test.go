@@ -156,7 +156,7 @@ func TestStepCandidate_ReadIndexRefusalMatchesPropose(t *testing.T) {
 	}
 }
 
-// The step functions are the read hot path. These pin the per-call cost of the
+// The step functions are the read hot path. These measure the per-call cost of the
 // candidate dispatch for the two client request types, with the follower's
 // leaderless refusal as the reference point; an extra case in a switch over a
 // small constant set must not move them.

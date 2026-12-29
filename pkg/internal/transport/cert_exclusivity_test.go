@@ -106,11 +106,10 @@ func leafOf(t *testing.T, mtls *MTLSConfig) *x509.Certificate {
 }
 
 // TestInboundAuthorizedFor_WildcardCertCoversEveryPeer characterises the ACTUAL
-// strength boundary of the in-band authorization gate, which the existing tests
-// do not: they only ever present a certificate that does NOT cover the claimed
-// address (TestEvictStaleOutboundOnRecv_UnauthorizedAddressIgnored uses a
-// TEST-NET-1 host), so they prove the gate rejects what it obviously must while
-// saying nothing about what it accepts.
+// strength boundary of the in-band authorization gate: what it accepts.
+// TestEvictStaleOutboundOnRecv_UnauthorizedAddressIgnored presents a certificate
+// that does NOT cover the claimed address (a TEST-NET-1 host), so it proves only
+// that the gate rejects what it obviously must.
 //
 // inboundAuthorizedFor asks only whether the claimed host is PRESENT in the
 // sender's certificate. Under one wildcard certificate the answer is yes for
@@ -302,16 +301,18 @@ func TestVerifyCertificateExclusivity_Table(t *testing.T) {
 			wantFail: false,
 		},
 
-		// The SKIP used a raw, case-sensitive string compare while the
-		// MATCH used x509.VerifyHostname, which lower-cases names, tolerates
-		// the trailing-dot FQDN form and canonicalises IP literals. Every row
-		// below is a legitimate deployment that the mismatch REJECTED at
-		// startup, with no configuration override available.
+		// The MATCH uses x509.VerifyHostname, which lower-cases names,
+		// tolerates the trailing-dot FQDN form and canonicalises IP literals.
+		// The SKIP must treat the same spellings as one host: a raw,
+		// case-sensitive string compare would REJECT the rows below that
+		// respell this node's own host at startup, with no configuration
+		// override available.
 		{
 			name: "co-located peer written in a different case",
 			leaf: perNode,
 			self: "node-a.raft.test:5000",
-			// VerifyHostname matches this against the SAN; the skip did not.
+			// VerifyHostname matches this against the SAN; a raw compare in
+			// the skip would not.
 			peers:    []string{"NODE-A.RAFT.TEST:5001"},
 			wantFail: false,
 		},
@@ -472,13 +473,13 @@ func TestEvictStaleOutboundOnRecv_EvictionBudget(t *testing.T) {
 		t.Fatalf("dialConnection(inbound) failed: %v", dialErr)
 	}
 
-	// A distinct live outbound per attempt: eviction closes the cached
-	// connection, and a dead outbound takes the unconditional-eviction path
+	// A distinct live outbound per attempt: eviction unpools the cached
+	// connection and closes it after staleOutboundDrainGrace, and a dead outbound takes the unconditional-eviction path
 	// rather than the budgeted one.
 	attempts := evictionBudget + 1
 	cached := make([]*quic.Conn, 0, attempts)
 	for i := 0; i < attempts; i++ {
-		// dialConnection reuses a live cached entry, so drop it first to force
+		// dialForTest reuses a live cached entry, so drop it first to force
 		// a genuinely new connection object.
 		t1.connMu.Lock()
 		delete(t1.conns, target)
@@ -587,11 +588,11 @@ func TestAllowEviction_BudgetIsPerPeerAddress(t *testing.T) {
 // a check on what ARRIVES can refuse it, and this is that check.
 //
 // What makes the case concrete: the peer presents a *.raft.example.com
-// certificate, which covers this node's own host. A certificate that covers
-// THIS member covers every member, so its holder can satisfy the
-// committed-address binding for any replica of any shard and have forged
-// quorum-bearing responses counted. The connection is refused before it can
-// open a single stream.
+// certificate, which covers this node's own host. That overlap is the condition
+// for the refusal: a certificate that names two members lets its holder satisfy
+// the address binding of every host it covers. (Sender authorization is by node
+// identity and does not depend on the address.) The connection is refused
+// before it can open a single stream.
 func TestPeerCertificateExclusivity_RefusesWildcardPeer(t *testing.T) {
 	wildcard := leafOf(t, sharedSANMTLSConfig(t, "*.raft.example.com"))
 	perNode := leafOf(t, sharedSANMTLSConfig(t, "node-b.raft.example.com"))
@@ -795,9 +796,10 @@ func TestPeerCertificateExclusivity_InertOnWildcardBind(t *testing.T) {
 }
 
 // TestReportPromiscuousCertCoverage_FiresOnlyWhenInert pins the trigger for the
-// operator warning: it must fire exactly when the refusal cannot ask its
-// question, and stay silent otherwise — a warning on every healthy node is a
-// warning nobody reads.
+// operator warning: unnameableCertSelfHost on the host the started transport
+// resolved must be true exactly when the refusal cannot ask its question — a
+// warning on every healthy node is a warning nobody reads. The log line itself
+// is not checked.
 func TestReportPromiscuousCertCoverage_FiresOnlyWhenInert(t *testing.T) {
 	tests := []struct {
 		name             string

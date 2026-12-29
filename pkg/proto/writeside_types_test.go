@@ -23,14 +23,13 @@ import (
 // The type fields, and the one field a message can lose in silence
 //
 // writeside_limits_test.go covers the LENGTH limits each encoder must mirror.
-// These are the remaining asymmetries: the two enum ranges the decoders check
-// and the encoders did not, the reserved bits of Entry.Type that neither end
-// checked, and the embedded Snapshot that Message.MarshalTo discarded without
-// saying so.
+// These are the remaining checks: the two enum ranges and the reserved bits of
+// Entry.Type, which both ends refuse, and the embedded Snapshot that has content
+// but no log position, which Message.MarshalTo refuses.
 //
-// The write-side map limits themselves (ErrAddressTooLong,
-// ErrTooManyMembershipEntries) are pinned on Membership in
-// writeside_limits_test.go, which reaches the same checkWritableMap/putMap/getMap
+// The write-side map limits themselves are pinned on Membership
+// (ErrAddressTooLong in membership_test.go, ErrTooManyMembershipEntries in
+// writeside_limits_test.go), which reaches the same checkWritableMap/putMap/getMap
 // helpers on the durable path.
 // ---------------------------------------------------------------------------
 
@@ -112,7 +111,7 @@ func TestMessageMarshalRefusesTypesUnmarshalRefuses(t *testing.T) {
 		}
 	}
 
-	// Boundary control: the highest legal type round-trips.
+	// Control: a legal type round-trips.
 	m := Message{Type: RateLimit, From: 1, To: 2}
 	buf := make([]byte, m.Size())
 	n, err := m.MarshalTo(buf)
