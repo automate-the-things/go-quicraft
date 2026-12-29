@@ -42,8 +42,8 @@ type plainStrategy struct {
 	lastUnsealed []byte
 	// onBarrierEncryptor, when set, runs at the start of BarrierEncryptor.
 	//
-	// It is the only observation point INSIDE unsealWithRootKey that a test can
-	// reach without a new production seam, and it is what lets a test pin the
+	// It is the earliest observation point INSIDE unsealWithRootKey that a test
+	// can reach without a new production seam, and it is what lets a test pin the
 	// ORDER of the heap-key wipe rather than only its end state. See
 	// TestUnseal_HeapKeyIsWipedBeforeTheRestOfUnsealRuns.
 	onBarrierEncryptor func()
@@ -134,15 +134,15 @@ func TestBarrier_WorksWithAPlainSealingStrategy(t *testing.T) {
 	}
 }
 
-// TestUnseal_WipesTheStrategysHeapKey pins the one place the root key still
-// reaches the ordinary heap, and how briefly.
+// TestUnseal_WipesTheStrategysHeapKey pins that the root key the strategy
+// returns on the ordinary heap is wiped once Unseal has returned.
 //
 // SealingStrategy.UnsealRootKey returns a plain []byte, so on the unseal path
 // the key does exist outside protected memory. What the barrier controls is
 // the WINDOW: the slice is copied into locked pages
 // and wiped immediately, instead of staying live across MAC verification,
 // encryptor resolution, the load-generation claim and one DEK derivation per
-// known epoch — nine hand-written wipes' worth of error paths.
+// known epoch.
 //
 // The strategy retains the exact slice header it returned, so this asserts on
 // the same backing array the barrier was handed.
@@ -271,26 +271,20 @@ func TestUnseal_LockedMemoryRefusalStillWipesTheHeapKey(t *testing.T) {
 // the one above.
 //
 // A wipe of the strategy's heap key placed only INSIDE the borrow that copies
-// it into locked memory is skipped on one path: Memory.WithBytes returns
-// ErrEnclaveDestroyed BEFORE it calls fn when the enclave is nil or wiped, so
-// fn never runs and the full plaintext root key stays on the ordinary Go heap —
-// swappable, core-dumpable, alive until the collector reclaims it. The deferred
-// wipe is the floor that covers it.
+// it into locked memory is skipped whenever the borrow's fn never runs: Unseal
+// returns ErrEnclaveDestroyed before the borrow when the enclave is nil, and
+// WithBytes returns it BEFORE calling fn when the enclave is destroyed. The full
+// plaintext root key would then stay on the ordinary Go heap — swappable,
+// core-dumpable, alive until the collector reclaims it. The deferred wipe is the
+// floor that covers both.
 //
-// A (nil, nil) allocator is the shape that reaches it. The default lockRootKey
-// is enclave.NewMemorySized, which cannot return one, so this is not
-// reachable in production — but lockRootKey is an injectable field, and the
-// comment at the borrow says the redesign exists precisely so "an error path
-// added later cannot forget one". An allocator whose refusal is a nil enclave
-// rather than an error is such a path.
+// This test takes the nil path, with a (nil, nil) allocator. The default
+// lockRootKey is enclave.NewMemorySized, which does not return that shape, but
+// lockRootKey is an injectable field. The destroyed-enclave path is reachable in
+// production, when enclave.WipeAll runs while Unseal is in flight.
 //
-// Verified by mutation: moving the wipe back inside the borrow —
-// deleting `defer enclave.Wipe(heapKey)` and restoring the four hand-written
-// calls — fails here with
-//
-//	barrier_borrow_test.go:319: byte 0 of the strategy's heap key = 0xa after
-//	Unseal returned through a short-circuited borrow: the plaintext root key was
-//	left readable on the ordinary heap
+// Without `defer enclave.Wipe(heapKey)` in Unseal this test fails: no other wipe
+// runs on the nil path.
 func TestUnseal_ShortCircuitedBorrowStillWipesTheHeapKey(t *testing.T) {
 	s := newPlainStrategy(t)
 	defer s.Close()
@@ -306,9 +300,9 @@ func TestUnseal_ShortCircuitedBorrowStillWipesTheHeapKey(t *testing.T) {
 		t.Fatalf("SetSealedRootKey: %v", err)
 	}
 	// A refusal spelled as a nil enclave and a nil error. It is not a shape the
-	// default allocator produces; it is the shape the borrow's own early return
-	// is written to handle, and the point is that handling it must not skip the
-	// wipe.
+	// default allocator produces; it is the shape Unseal's own nil check before
+	// the borrow is written to handle, and the point is that handling it must not
+	// skip the wipe.
 	b2.lockRootKey = func(int) (enclave.ByteAccess, error) { return nil, nil }
 
 	err := b2.Unseal(context.Background(), s, Credentials{})
@@ -353,13 +347,8 @@ func TestUnseal_ShortCircuitedBorrowStillWipesTheHeapKey(t *testing.T) {
 // statement than the end-state assertion, and it is the one that dies when the
 // eager wipe does.
 //
-// Verified by mutation: deleting the eager enclave.Wipe(heapKey)
-// from inside the borrow leaves TestUnseal_WipesTheStrategysHeapKey PASSING and
-// fails only here, with
-//
-//	barrier_borrow_test.go:425: byte 0 of the strategy's heap key = 0x8f when
-//	unsealWithRootKey called back into the strategy: the eager wipe inside the
-//	borrow is gone and only the deferred backstop is left
+// Deleting the eager enclave.Wipe(heapKey) from inside the borrow leaves
+// TestUnseal_WipesTheStrategysHeapKey PASSING and fails only here.
 func TestUnseal_HeapKeyIsWipedBeforeTheRestOfUnsealRuns(t *testing.T) {
 	s := newPlainStrategy(t)
 	defer s.Close()
@@ -388,8 +377,8 @@ func TestUnseal_HeapKeyIsWipedBeforeTheRestOfUnsealRuns(t *testing.T) {
 	}
 	s.onBarrierEncryptor = nil
 
-	// Without this the test would pass vacuously if the callback stopped being
-	// reached — which is exactly how the end-state test lost its teeth.
+	// Without this a callback that stopped being reached would show up only as a
+	// wrong snapshot length below.
 	if !observed {
 		t.Fatal("BarrierEncryptor was never called, so nothing was observed")
 	}

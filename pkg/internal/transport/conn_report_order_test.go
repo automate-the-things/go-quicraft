@@ -125,6 +125,12 @@ func TestGetConnection_ConsecutiveDialsReportInOrder(t *testing.T) {
 	}
 	target := silent.LocalAddr().String()
 
+	// Both dials run under one limit, fixed when the transport starts. A short
+	// one would end the first dial sooner, but the second must complete a full
+	// mTLS handshake within it, also on a loaded machine: hence the production
+	// default. Every wait for a dial's outcome is well above that limit.
+	const outcomeWait = 3 * dialTimeout
+
 	mtls := testMTLSConfig(t)
 	failedEntered := make(chan struct{}, 1)
 	release := make(chan struct{})
@@ -133,7 +139,7 @@ func TestGetConnection_ConsecutiveDialsReportInOrder(t *testing.T) {
 		ListenAddress: "127.0.0.1:0",
 		DeploymentID:  42,
 		MTLSConfig:    mtls,
-		DialTimeout:   300 * time.Millisecond,
+		DialTimeout:   dialTimeout,
 		EventListener: &config.EventListener{
 			OnConnectionFailed: func(config.ConnectionInfo) {
 				select {
@@ -172,7 +178,7 @@ func TestGetConnection_ConsecutiveDialsReportInOrder(t *testing.T) {
 	}()
 	select {
 	case <-failedEntered:
-	case <-time.After(10 * time.Second):
+	case <-time.After(outcomeWait):
 		t.Fatal("the first dial's OnConnectionFailed was never delivered")
 	}
 
@@ -215,12 +221,12 @@ func TestGetConnection_ConsecutiveDialsReportInOrder(t *testing.T) {
 		if err != nil {
 			t.Fatalf("the second dial failed: %v", err)
 		}
-	case <-time.After(10 * time.Second):
+	case <-time.After(outcomeWait):
 		t.Fatal("the second dial never returned")
 	}
 	select {
 	case <-established:
-	case <-time.After(5 * time.Second):
+	case <-time.After(outcomeWait):
 		t.Fatal("the second dial's OnConnectionEstablished was never delivered")
 	}
 }

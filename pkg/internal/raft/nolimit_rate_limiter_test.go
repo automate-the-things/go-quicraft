@@ -23,8 +23,8 @@ import (
 
 // TestNewRaft_NoLimitAllocatesNoRateLimiter pins that newRaft treats
 // config.NoLimit as "never limit": no in-memory rate limiter is allocated,
-// neither on the raft nor on its in-memory log, and a leader accepts an entry
-// larger than any finite in-memory limit a shard would be given.
+// neither on the raft nor on its in-memory log, and a leader accepts a 1 MiB
+// entry.
 //
 // Without the NoLimit guard in newRaft, NoLimit (math.MaxUint64) passes the
 // "> 0" test and a limiter is built for it, so the shard pays limiter
@@ -42,7 +42,7 @@ func TestNewRaft_NoLimitAllocatesNoRateLimiter(t *testing.T) {
 	r.drainMessages()
 	before := r.log.lastIndex()
 
-	const entrySize = 1 << 20 // 1 MiB, above any finite in-memory limit a test or default sets
+	const entrySize = 1 << 20 // 1 MiB
 	if err := r.step(proto.Message{
 		Type:    proto.Propose,
 		Origin:  proto.OriginLocal,

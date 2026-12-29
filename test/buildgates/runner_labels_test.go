@@ -200,8 +200,8 @@ func workflowJSON(t *testing.T, path string) string {
 }
 
 // TestTemplateHarnessJobRequiresPython3 pins ci.yml's template-harness job:
-// ci-template v1.78's job on a hosted ubuntu-latest runner with
-// CI_REQUIRE_PYTHON3=1, running every python3 wrapper through
+// ci-template v1.78's job on a hosted ubuntu-latest runner, or on the light
+// pool when one is named (v1.90.0), with CI_REQUIRE_PYTHON3=1, running every python3 wrapper through
 // TEMPLATE_HARNESS_TEST, so the scripts never pass CI on a skip; CI Gate needs
 // it and checks it as code.
 func TestTemplateHarnessJobRequiresPython3(t *testing.T) {
@@ -215,7 +215,7 @@ func TestTemplateHarnessJobRequiresPython3(t *testing.T) {
 		t.Fatalf("%s has no template-harness job (ci-template v1.78)", ciWorkflowPath)
 	}
 	for _, want := range []string{
-		"\n    runs-on: ${{ github.server_url == 'https://github.com' && 'ubuntu-latest' || 'batch' }}",
+		"\n    runs-on: ${{ " + lightRunsOn + "github.server_url == 'https://github.com' && 'ubuntu-latest' || 'batch' }}",
 		"\n      CI_REQUIRE_PYTHON3: '1'\n",
 		`eval "go test -count=1 -v ${TEMPLATE_HARNESS_TEST}"`,
 	} {

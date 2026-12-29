@@ -44,18 +44,44 @@ func TestIntegration_DB_QuorumLoss_ProposalFails(t *testing.T) {
 	proposeAndWait(t, cluster, trackers, 1, "pre-quorum-loss", "healthy")
 	t.Logf("pre-quorum-loss proposal succeeded")
 
-	// Identify the two follower nodes and stop them.
-	followersStopped := 0
-	for i := range cluster.hosts {
-		if cluster.stopped[i].Load() || i == leaderIdx {
-			continue
-		}
-		cluster.stopNode(i)
-		followersStopped++
-		t.Logf("stopped follower node[%d]", i)
+	// Stop one follower. An election since leaderIdx was read can have moved
+	// the leadership, so this may be the leader itself; the two survivors still
+	// hold a quorum either way.
+	firstStopped := (leaderIdx + 1) % len(cluster.hosts)
+	cluster.stopNode(firstStopped)
+	t.Logf("stopped node[%d]", firstStopped)
+
+	// The incumbent is the leader the two survivors agree on now, not the one
+	// read before the warmup: a node that was already a follower would pass the
+	// step-down check below at once.
+	survivors := cluster.liveNodes()
+	if len(survivors) != 2 {
+		t.Fatalf("live nodes after the first stop = %v, want 2", survivors)
 	}
-	if followersStopped != 2 {
-		t.Fatalf("expected to stop 2 followers, stopped %d", followersStopped)
+	waitForCondition(t, failoverTimeout, "both survivors name one of them as the leader", func() bool {
+		leaderIdx = cluster.findLeader(1)
+		if leaderIdx < 0 {
+			return false
+		}
+		for _, i := range survivors {
+			leaderID, _, valid, err := cluster.hosts[i].GetLeaderID(1)
+			if err != nil || !valid || leaderID != uint64(leaderIdx+1) {
+				return false
+			}
+		}
+		return true
+	})
+	t.Logf("incumbent leader is node[%d]", leaderIdx)
+
+	// Stop the incumbent's remaining follower: the quorum is lost.
+	for _, i := range survivors {
+		if i != leaderIdx {
+			cluster.stopNode(i)
+			t.Logf("stopped follower node[%d]", i)
+		}
+	}
+	if live := cluster.liveNodes(); len(live) != 1 || live[0] != leaderIdx {
+		t.Fatalf("live nodes after the second stop = %v, want only the incumbent node[%d]", live, leaderIdx)
 	}
 
 	// Attempt a proposal with a short timeout. Without quorum, this must fail
@@ -75,6 +101,14 @@ func TestIntegration_DB_QuorumLoss_ProposalFails(t *testing.T) {
 		t.Fatal("SyncPropose should fail when quorum is lost, but it succeeded")
 	}
 	t.Logf("SyncPropose correctly failed under quorum loss: %v", err)
+
+	// A leader that never steps down fails the proposal by timeout too. With
+	// CheckQuorum the incumbent must stop reporting itself as the leader.
+	incumbentID := uint64(leaderIdx + 1)
+	waitForCondition(t, leaderElectionTimeout, "incumbent steps down after quorum loss", func() bool {
+		leaderID, _, valid, idErr := leaderHost.GetLeaderID(1)
+		return idErr == nil && (!valid || leaderID != incumbentID)
+	})
 
 	// Also verify SyncRead fails without quorum (linearizable read requires
 	// leader confirmation which depends on quorum).

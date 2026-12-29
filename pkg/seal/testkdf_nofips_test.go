@@ -74,6 +74,12 @@ func assertDefaultKDFVersionOutsideFIPS(t *testing.T) {
 // assertArgon2idBaseline pins what this build does with Argon2id when FIPS is
 // NOT requested: it derives normally, because the deriver is compiled in. When
 // the process is in FIPS mode from the start, the baseline is the refusal.
+//
+// It asks FIPSEnabled, the policy DeriveKey follows, because its caller has not
+// touched GOFIPS140 yet and an inherited value counts. assertChaChaOutsideFIPS
+// runs with GOFIPS140 cleared and asks fips140.Enabled: only an active module
+// excuses it, and a FIPSEnabled that misreads the empty value fails there
+// instead of skipping the test.
 func assertArgon2idBaseline(t *testing.T, pass, salt []byte) {
 	t.Helper()
 	if FIPSEnabled() {

@@ -335,7 +335,8 @@ derivation, then the `StateMAC` re-stamp. Neither borrow spans the sealing of
 the new DEK, which may block on a provider, and no view of the key outlives its
 borrow. Cleanup paths destroy a `Sealed` through one helper that logs a
 failed `Destroy` at WARN rather than discarding it; go-enclave documents that
-error as always nil today.
+error as always nil today. The destruction is synchronous; the warning, like that
+of a refused `ByteAccess` release, is logged on another goroutine, best effort.
 
 Check order in `rotateLocked`: sealed → superseded → hardware → nil sealed data
 → no persister → epoch already `math.MaxUint64`, which has no successor
@@ -503,8 +504,8 @@ them, so the backoff does not bind someone who can edit the blob.
 Backoff is measured against the wall clock, so a backward clock step could
 otherwise lock a node out permanently; `Unseal` treats negative elapsed time as
 satisfying the delay and re-anchors `lastFailedAt` to now. The new time is held
-in memory and stored with the claim or with a counted failure, so an `Unseal`
-that ends in neither writes nothing.
+in memory and stored with the claim or with a counted failure. An `Unseal`
+refused before the claim with no failure counted writes nothing.
 
 Four things deliberately do not count as a failed attempt: a `StateMAC`
 verification failure, a superseded barrier, in no-encryption mode the empty
@@ -862,9 +863,13 @@ raises its `MinEpoch` record after `Initialize`.
    `PurgeEpochsBefore` never call it, and neither does the rotation `Unseal`
    makes at a restart. When the counter or nonce tracker panics after the epoch
    is committed, `Rotate` still makes the one call and the panic then continues
-   unchanged; an error or panic of the hook is only logged in that case. These
-   records are logged on another goroutine, so a log handler that panics or uses
-   the barrier cannot change how `Rotate` ends.
+   unchanged; an error or panic of the hook is only logged in that case. The
+   records of `Rotate` are logged on another goroutine, so a log handler that
+   panics or uses the barrier cannot change how `Rotate` ends. They are best
+   effort: a record that finds the queue full is dropped and counted in
+   `HealthStatus.DiagnosticsDropped`. A record names an error that `Rotate` also
+   returns by its type only (`error_type`); any other error or panic value is
+   logged as itself, so its `slog.LogValuer` applies.
 2. The epoch is verified: the rotation started from an epoch that `Initialize`
    set or whose `StateMAC` was checked. On an unsealed barrier
    `SetSealedRootKey` therefore checks the blob's `StateMAC` under the loaded
