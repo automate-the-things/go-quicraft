@@ -166,61 +166,60 @@ func TestHeartbeatWrittenOnStreamZeroOnly(t *testing.T) {
 	}
 }
 
-// resumedConnState makes a full handshake with a transport whose Enable0RTT is
-// as given, then resumes that session with a client that offers 0-RTT, and
-// returns the state of the resumed connection.
-func resumedConnState(t *testing.T, mtls *MTLSConfig, enable0RTT bool) quic.ConnectionState {
-	t.Helper()
-	receiver := newPeerNode(t, mtls, nil, func(c *Config) { c.Enable0RTT = enable0RTT })
-	pair, err := buildMTLSTLS(mtls, nil)
-	if err != nil {
-		t.Fatalf("buildMTLSTLS: %v", err)
-	}
+// TestEarlyData_OfferedWithTicketGetsFullHandshake: a client that offers a
+// session ticket and early data to a node gets a full handshake and neither
+// of the two. The ticket comes from a stand-in that shares the node's
+// certificate and ticket keys, so the node could open it; the same client
+// resumes with early data on the stand-in, which shows that it offers both.
+func TestEarlyData_OfferedWithTicketGetsFullHandshake(t *testing.T) {
+	node := newPeerNode(t, testMTLSConfig(t), nil)
+	pair := node.tr.currentTLS()
+	pair.server.SetSessionTicketKeys([][32]byte{{1}})
 	qcfg := &quic.Config{MaxIdleTimeout: 10 * time.Second, HandshakeIdleTimeout: 5 * time.Second, Allow0RTT: true}
+	standIn, err := quic.ListenAddrEarly("127.0.0.1:0", ticketServer(pair.server), qcfg)
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer func() { _ = standIn.Close() }()
+
 	ctx, cancel := context.WithTimeout(context.Background(), peerProofTestDeadline)
 	defer cancel()
-	dial := func(what string) *quic.Conn {
-		conn, err := quic.DialAddrEarly(ctx, receiver.addr(), pair.client, qcfg)
+	client, cache := cachingClient(pair.client)
+	dial := func(what, addr string) *quic.Conn {
+		t.Helper()
+		conn, err := quic.DialAddrEarly(ctx, addr, client, qcfg)
 		if err != nil {
-			t.Fatalf("Enable0RTT=%t: %s dial: %v", enable0RTT, what, err)
+			t.Fatalf("%s: dial: %v", what, err)
 		}
+		t.Cleanup(func() { _ = conn.CloseWithError(0, "done") })
 		select {
 		case <-conn.HandshakeComplete():
 		case <-ctx.Done():
-			t.Fatalf("Enable0RTT=%t: the %s handshake did not complete", enable0RTT, what)
+			t.Fatalf("%s: the handshake did not complete", what)
 		}
 		return conn
 	}
 
-	first := dial("first")
-	pollUntil(t, peerProofTestDeadline, 5*time.Millisecond, "no session ticket was cached after the first handshake",
-		func() bool {
-			_, ok := pair.client.ClientSessionCache.Get("127.0.0.1")
-			return ok
-		})
-	_ = first.CloseWithError(0, "first done")
-
-	resumed := dial("resumed")
-	defer func() { _ = resumed.CloseWithError(0, "done") }()
-	return resumed.ConnectionState()
-}
-
-// TestEnable0RTTOff_ResumedConnectionUsesNoEarlyData: with Enable0RTT off, a
-// client that resumes a session and offers 0-RTT gets a resumed 1-RTT
-// connection. The same client against a transport with it on uses 0-RTT, which
-// shows that the client does offer it.
-func TestEnable0RTTOff_ResumedConnectionUsesNoEarlyData(t *testing.T) {
-	mtls := testMTLSConfig(t)
-	on := resumedConnState(t, mtls, true)
-	if !on.TLS.DidResume || !on.Used0RTT {
-		t.Fatalf("Enable0RTT=true: resumed=%t used0RTT=%t, want both: the client does not offer 0-RTT",
-			on.TLS.DidResume, on.Used0RTT)
+	dial("first dial of the stand-in", standIn.Addr().String())
+	select {
+	case <-cache.put:
+	case <-ctx.Done():
+		t.Fatal("control: the stand-in sent no session ticket")
 	}
-	off := resumedConnState(t, mtls, false)
-	if !off.TLS.DidResume {
-		t.Fatal("Enable0RTT=false: the second connection did not resume, so 0-RTT was never possible")
+	control := dial("second dial of the stand-in", standIn.Addr().String()).ConnectionState()
+	if !control.TLS.DidResume || !control.Used0RTT {
+		t.Fatalf("control: resumed=%t used0RTT=%t, want both: the client does not offer them",
+			control.TLS.DidResume, control.Used0RTT)
 	}
-	if off.Used0RTT {
-		t.Fatal("Enable0RTT=false: the resumed connection used 0-RTT")
+
+	if _, ok := cache.Get("127.0.0.1"); !ok {
+		t.Fatal("the client holds no ticket to offer to the node")
+	}
+	got := dial("dial of the node", node.addr()).ConnectionState()
+	if got.TLS.DidResume {
+		t.Error("the node resumed the TLS session")
+	}
+	if got.Used0RTT {
+		t.Error("the node accepted early data")
 	}
 }
