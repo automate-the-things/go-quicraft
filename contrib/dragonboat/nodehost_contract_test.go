@@ -574,10 +574,11 @@ func awaitResult(t *testing.T, what string, rs *RequestState) RequestResult {
 
 // TestContract_StopShardEndsRequests: through the public calls, a config
 // change, a session close, a session registration, a proposal and
-// a snapshot in flight when StopShard stops their shard. Dragonboat
-// reports the first five as RequestTerminated, and its Sync calls return
-// ErrShardClosed; a snapshot request keeps RequestAborted, which there
-// also means retry.
+// a snapshot issued before StopShard stops their shard. All are in flight
+// at the stop but the registration, which runs in its own goroutine and may
+// not have reached the shard yet. Dragonboat reports the first four as
+// RequestTerminated, and its Sync calls return ErrShardClosed; a snapshot
+// request keeps RequestAborted, which there also means retry.
 func TestContract_StopShardEndsRequests(t *testing.T) {
 	type pending struct {
 		what string

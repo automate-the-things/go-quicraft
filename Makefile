@@ -1303,8 +1303,8 @@ $(COVER_DIR):
 # package list fails or is empty: `go test` without a package would test only the
 # current directory.
 #
-# verify-fips allows a package 1800s: test/buildgates needs 390 to 440 s on a
-# hosted runner and went past 900 s on a busy self-hosted one.
+# verify-fips allows a package 2700s: ./pkg needs about 5 minutes on a hosted
+# runner and went past 1800 s on a busy self-hosted one.
 # ============================================================================
 
 # The one package tree outside the approved-only gate.
@@ -1323,11 +1323,11 @@ verify-fips:
 	pkgs=$$($(FIPS_GOENV) $(GO) list -tags fips ./...) && \
 		pkgs=$$(printf '%s\n' "$$pkgs" | grep -v '^$(FIPS_EXCLUDED)') && test -n "$$pkgs" || \
 		{ echo "verify-fips: go list failed or left no package to test" >&2; exit 1; }; \
-	$(FIPS_GOENV) GOFIPS140=$(FIPS_MODULE) GODEBUG=fips140=only $(GO) test -tags fips -timeout=1800s $$pkgs
+	$(FIPS_GOENV) GOFIPS140=$(FIPS_MODULE) GODEBUG=fips140=only $(GO) test -tags fips -timeout=2700s $$pkgs
 	pkgs=$$($(GO) list -tags fips ./...) && \
 		pkgs=$$(printf '%s\n' "$$pkgs" | grep -v '^$(FIPS_EXCLUDED)') && test -n "$$pkgs" || \
 		{ echo "verify-fips: go list failed or left no package to test" >&2; exit 1; }; \
-	GOFIPS140=latest GODEBUG=fips140=only $(GO) test -tags fips -timeout=1800s $$pkgs
+	GOFIPS140=latest GODEBUG=fips140=only $(GO) test -tags fips -timeout=2700s $$pkgs
 
 .PHONY: verify-fips-exempt
 verify-fips-exempt:
@@ -1668,8 +1668,10 @@ lint-gates:
 
 # Compares the exported API of every public package (root module and
 # contrib/dragonboat) with the last release or candidate tag, using apidiff pinned by the
-# root go.mod's tool directive. Before v1.0.0 incompatible changes are
-# printed and pass; from v1.0.0 one fails unless VERSION is a new major. See
+# root go.mod's tool directive. While VERSION and that tag are both pre-releases
+# of a version up to v1.1.0, the first stable version, incompatible changes are
+# printed and pass. Otherwise one fails, unless VERSION is a new major or
+# scripts/api-approved.txt approves the change against that tag. See
 # scripts/api-check.sh and docs/compatibility/engineering.md.
 .PHONY: api-check
 api-check:
@@ -2025,16 +2027,19 @@ TOOLCHAIN_IMAGE = go-quicraft-toolchain:$(TOOLCHAIN_TAG)
 # Alpine package index checksum CI reads with scripts/apk-index-sum.sh, joins
 # the hash, so a new Alpine package release is a new tag and a rebuild. Unset,
 # as on a workstation that has not read it, it hashes as empty.
-# Under pkg and test every tracked file counts, and every untracked one that
-# .dockerignore does not exclude, whether git ignores it or not: Docker copies
-# it. A tracked file deleted from the working tree is left out, which changes
-# the tag. A symlink counts as a link, by its path and its link text and never
-# by what it points to: Docker copies the link, so one to a directory or to
-# nothing has a tag too. A missing file or directory of IT_INPUTS, a listing
-# git cannot give (no .git, as in the tree remote-% ships, or no git) and a
-# regular file that cannot be hashed each fail the target.
+# Under pkg and test, but for IT_INPUTS_SKIP, every tracked file counts, and every
+# untracked one that .dockerignore does not exclude, whether git ignores it or
+# not: Docker copies it. A tracked file deleted from the working tree is left
+# out, which changes the tag. A symlink counts as a link, by its path and its
+# link text and never by what it points to: Docker copies the link, so one to a
+# directory or to nothing has a tag too. A missing file or directory of
+# IT_INPUTS, a listing git cannot give (no .git, as in the tree remote-% ships,
+# or no git) and a regular file that cannot be hashed each fail the target.
 IT_INPUTS = $(DEVCONTAINER_DIR)/Dockerfile $(TOOL_PINS) go.mod go.sum $(GOTESTSUM_MODULE) pkg test
 IT_DIRS   = pkg test
+# The one directory of them that no stage copies: the benchmarks, which no
+# suite of the image uses. IT_SKIP is another thing: the test filter below.
+IT_INPUTS_SKIP = test/performance
 # Docker anchors a .dockerignore pattern at the context root, and git one
 # without a slash at any depth, so each is handed to git with a leading slash;
 # without its trailing slash it excludes a file too, as in Docker. Git cannot
@@ -2055,7 +2060,7 @@ IT_TAG_HASH = \
 			(*) p="$${p\#/}"; set -- "$$@" "--exclude=/$${p%/}" ;; \
 		esac; \
 	done < .dockerignore || exit 1; \
-	files="$$(git -c core.quotePath=false ls-files -co "$$@" -- $(IT_INPUTS))" && [ -n "$$files" ] || \
+	files="$$(git -c core.quotePath=false ls-files -co "$$@" -- $(IT_INPUTS) ':(exclude)$(IT_INPUTS_SKIP)')" && [ -n "$$files" ] || \
 		{ echo "IT_TAG: git cannot list the files of $(IT_DIRS)" >&2; exit 1; }; \
 	files="$$(printf '%s\n' "$$files" | LC_ALL=C sort -u)" || exit 1; \
 	files="$$(printf '%s\n' "$$files" | while IFS= read -r f; do \

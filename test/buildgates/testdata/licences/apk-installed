@@ -1,0 +1,115 @@
+C:Q1ubqhYMW2Z+LZyyQCCZknhvXStOk=
+P:gmp
+V:6.3.0-r4
+A:x86_64
+S:220074
+I:423880
+T:free library for arbitrary precision arithmetic
+U:https://gmplib.org/
+L:LGPL-3.0-or-later OR GPL-2.0-or-later
+o:gmp
+t:1767883750
+c:206e7b39f7884d62a174aba4d33a42454518c1c2
+D:so:libc.musl-x86_64.so.1
+p:so:libgmp.so.10=10.5.0
+r:gmp5
+F:usr/lib
+R:libgmp.so.10
+a:0:0:777
+Z:Q1JEuHp66sH4SOjEjeY3tQX8+Ki5g=
+
+C:Q16u7esOU7FzmPmdhm1ULM2FUDXoc=
+P:make
+V:4.4.1-r4
+A:x86_64
+S:116285
+I:227881
+T:GNU make utility to maintain groups of programs
+U:https://www.gnu.org/software/make
+L:GPL-3.0-or-later
+o:make
+t:1769151900
+c:9368161bd37f74fb11747ba79197f8480aaca7dc
+D:so:libc.musl-x86_64.so.1
+p:cmd:gmake=4.4.1-r4 cmd:make=4.4.1-r4
+F:usr/bin
+R:gmake
+a:0:0:777
+Z:Q1WCHrJ9e3HJB4AA2jGlplTJfkAbk=
+
+C:Q1WQj5oBtPWCI27xE1p9BXYXu0KnI=
+P:mpfr4
+V:4.2.2-r0
+A:x86_64
+S:313348
+I:677184
+T:multiple-precision floating-point library
+U:https://www.mpfr.org/
+L:LGPL-3.0-or-later
+o:mpfr4
+t:1749584851
+c:011955c827a3e7545ea82225e1f20c6a06617c7a
+D:so:libc.musl-x86_64.so.1 so:libgmp.so.10
+p:mpfr=4.2.2-r0 so:libmpfr.so.6=6.2.2
+r:mpfr
+F:usr/lib
+R:libmpfr.so.6
+a:0:0:777
+Z:Q1xg3ohamRB6x+AJ31LL0dO89yFYo=
+
+C:Q1dw6DBNlY3O2Y12mX356Podtcoy8=
+P:musl
+V:1.2.6-r3
+A:x86_64
+S:415466
+I:670312
+T:the musl c library (libc) implementation
+U:https://musl.libc.org/
+L:MIT
+o:musl
+t:1792597816
+c:8f79d39391b46d6dbf1800fb68b8212a21d5ee2e
+p:so:libc.musl-x86_64.so.1=1
+F:lib
+R:ld-musl-x86_64.so.1
+a:0:0:755
+Z:Q1mG1U+9KUIDZpX0Wc2jiiAJmrsVw=
+
+C:Q1eawPXjflOWZxC31Z3i9wgugkAYw=
+P:shellcheck
+V:0.11.0-r1
+A:x86_64
+S:3990064
+I:18799656
+T:a static analysis tool for shell scripts
+U:https://github.com/koalaman/shellcheck
+L:GPL-3.0-or-later
+o:shellcheck
+t:1778372153
+c:576fd168c132a9a4b5ff2c3c2c288af447d4d3f7
+D:so:libc.musl-x86_64.so.1 so:libffi.so.8 so:libgmp.so.10
+p:cmd:shellcheck=0.11.0-r1
+F:usr/bin
+R:shellcheck
+a:0:0:755
+Z:Q1Br8OUQGALsT2rPFgbz0+VP2jYgQ=
+
+C:Q1btLXdWB46JxnAGpZblb8wdCnwOg=
+P:xz-libs
+V:5.8.5-r0
+A:x86_64
+S:120375
+I:235384
+T:Library and CLI tools for XZ and LZMA compressed files (libraries)
+U:https://tukaani.org/xz/
+L:GPL-2.0-or-later AND 0BSD AND Public-Domain AND LGPL-2.1-or-later
+o:xz
+t:1796456540
+c:5504df8c8b316d71b6c1aa4eae2d6f9665326536
+D:so:libc.musl-x86_64.so.1
+p:so:liblzma.so.5=5.8.5
+F:usr/lib
+R:liblzma.so.5
+a:0:0:777
+Z:Q1V9ptFC3k2iCpeFxOVoHWvscXsAQ=
+
