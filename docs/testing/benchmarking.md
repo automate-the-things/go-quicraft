@@ -256,9 +256,12 @@ accepted, so a run that fails still gives all its numbers, on the line it logs.
 `Limits` also fails when the peak passes 1 GiB by more than the proposals in
 flight and 4 KiB for each shard, the room for the entries Raft adds itself. When
 writes are refused, the log line gives the time, the bytes written and the log
-bytes held at the first refusal. The host asks one shard per tick for a snapshot
-once half its limit is used, so with many small shards the log is freed at the
-rate of the tick, whatever the write rate.
+bytes held at the first refusal. Once half its limit is used, the host asks shards for
+a snapshot on every tick, the largest first, until those asked bring it below
+half. It asks no more than the snapshot pool has room for. The pool has one
+worker for every two of `NumWorkers` (by default the number of CPUs), so with
+many small shards the rate at which the log is freed depends on the tick and on
+the number of CPUs.
 
 **`BenchmarkLogMemory_FollowerDownSnapshotsFailing`** starts three hosts with the
 three sizes and 16 shards, stops one host, makes every snapshot save fail and

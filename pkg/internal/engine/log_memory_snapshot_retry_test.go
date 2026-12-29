@@ -159,9 +159,8 @@ func TestCompactionOverhead_LargeSuffixBoundedByRealBytes(t *testing.T) {
 
 // With a host limit and no shard limit, a host-triggered snapshot frees
 // enough of the largest shard's log to bring the host below its trigger,
-// whatever CompactionOverhead keeps; and a host-triggered save that leaves the
-// host above it backs the shard off, though the shard has no trigger of its
-// own.
+// whatever CompactionOverhead keeps; and a host-triggered save that frees
+// nothing backs the shard off, though the shard has no trigger of its own.
 func TestHostPressure_NoShardLimit(t *testing.T) {
 	t.Run("compaction frees the host", func(t *testing.T) {
 		ldb := newByteLogDB()
