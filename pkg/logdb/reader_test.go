@@ -16,6 +16,7 @@ package logdb
 
 import (
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 
@@ -439,21 +440,16 @@ func TestLogReaderSetRangeOldEntriesIgnored(t *testing.T) {
 	lastBefore := lr.lastIndex()
 	lr.mu.RUnlock()
 
-	// Set range that ends before our first index: should be ignored.
-	// After SetRange(1,10), markerIndex=0, firstIndex=1.
-	// This is all already covered, so it should be a no-op or handled.
+	// After SetRange(1,10), markerIndex=0, firstIndex=1. The new range starts
+	// at firstIndex, so SetRange overwrites from there and does not ignore it.
 	mustSetRange(t, lr, 1, 3) // entries [1..3], all already covered
 
 	lr.mu.RLock()
 	lastAfter := lr.lastIndex()
 	lr.mu.RUnlock()
 
-	// The range should not shrink -- but SetRange with overlap could truncate.
-	// Looking at the logic: offset = 1-0 = 1, lr.length (11) > offset (1),
-	// so lr.length = 1 + 3 = 4. This would actually shrink the range.
-	// This matches dragonboat behavior where SetRange can truncate.
-	// The design says "extends or replaces the tail of the existing range."
-	// So lastAfter should be 3.
+	// SetRange with overlap truncates: offset = 1-0 = 1, lr.length (11) >
+	// offset (1), so lr.length = 1 + 3 = 4 and lastAfter is 3.
 	if lastAfter != 3 {
 		t.Errorf("lastIndex = %d, want 3 (SetRange replaces tail), was %d before",
 			lastAfter, lastBefore)
@@ -1049,6 +1045,22 @@ func TestLogReaderConcurrentReaders(t *testing.T) {
 	wg.Wait()
 }
 
+// checkEntryRange returns an error unless entries holds exactly the indices
+// [low, high) in order, each with the term termOf gives for its index.
+func checkEntryRange(entries []proto.Entry, low, high uint64, termOf func(uint64) uint64) error {
+	if uint64(len(entries)) != high-low {
+		return fmt.Errorf("range [%d, %d) returned %d entries", low, high, len(entries))
+	}
+	for i := range entries {
+		want := low + uint64(i)
+		if entries[i].Index != want || entries[i].Term != termOf(want) {
+			return fmt.Errorf("range [%d, %d) position %d: index %d term %d, want index %d term %d",
+				low, high, i, entries[i].Index, entries[i].Term, want, termOf(want))
+		}
+	}
+	return nil
+}
+
 func TestLogReaderConcurrentReadersAndWriter(t *testing.T) {
 	db := newMemLogDB()
 	const shardID, replicaID uint64 = 1, 1
@@ -1060,12 +1072,14 @@ func TestLogReaderConcurrentReadersAndWriter(t *testing.T) {
 	mustSetRange(t, lr, 1, 50)
 
 	var wg sync.WaitGroup
+	start := make(chan struct{}) // closed once every goroutine exists, so they overlap
 
 	// Writer goroutine: extends the range.
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		for i := uint64(51); i <= 150; i++ {
+		<-start
+		for i := uint64(51); i <= 1050; i++ {
 			newEntries := makeEntries(i, 1, 2)
 			db.addEntries(shardID, replicaID, newEntries)
 			// t.Fatal must not be called off the test goroutine.
@@ -1077,13 +1091,21 @@ func TestLogReaderConcurrentReadersAndWriter(t *testing.T) {
 		}
 	}()
 
+	termOf := func(index uint64) uint64 {
+		if index <= 50 {
+			return 1
+		}
+		return 2
+	}
+
 	// Multiple reader goroutines.
 	const readers = 5
 	for i := 0; i < readers; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for j := 0; j < 200; j++ {
+			<-start
+			for j := uint64(0); j < 200; j++ {
 				// These should not panic or return unexpected errors.
 				// Term at markerIndex (0) is always valid.
 				_, err := lr.Term(0)
@@ -1092,11 +1114,31 @@ func TestLogReaderConcurrentReadersAndWriter(t *testing.T) {
 					return
 				}
 
+				// The range only grows, so every index it reports stays readable.
+				first, last := lr.IndexRange()
+				idx := first + j%(last-first+1)
+				term, err := lr.Term(idx)
+				if err != nil || term != termOf(idx) {
+					t.Errorf("concurrent Term(%d) = %d, %v, want %d, nil", idx, term, err, termOf(idx))
+					return
+				}
+				low := last - 20
+				entries, err := lr.GetRangeCopy(low, last+1, 0)
+				if err != nil {
+					t.Errorf("concurrent GetRangeCopy(%d, %d) error: %v", low, last+1, err)
+					return
+				}
+				if err := checkEntryRange(entries, low, last+1, termOf); err != nil {
+					t.Errorf("concurrent GetRangeCopy: %v", err)
+					return
+				}
+
 				lr.NodeState()
 			}
 		}()
 	}
 
+	close(start)
 	wg.Wait()
 }
 
@@ -1105,11 +1147,15 @@ func TestLogReaderConcurrentCompactAndRead(t *testing.T) {
 	const shardID, replicaID uint64 = 1, 1
 	lr := NewLogReader(shardID, replicaID, db)
 
-	dbEntries := makeEntries(1, 100, 5)
+	dbEntries := makeEntries(1, 1000, 5)
 	db.addEntries(shardID, replicaID, dbEntries)
-	mustSetRange(t, lr, 1, 100)
+	mustSetRange(t, lr, 1, 1000)
 
 	var wg sync.WaitGroup
+
+	const neverCompacted uint64 = 901 // the compactor stops at 900
+	start := make(chan struct{})      // closed once every goroutine exists, so they overlap
+	termOf := func(uint64) uint64 { return 5 }
 
 	// Reader goroutines: read Term and handle compaction gracefully.
 	// Because compaction runs concurrently, any index may become
@@ -1120,6 +1166,7 @@ func TestLogReaderConcurrentCompactAndRead(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			<-start
 			for j := 0; j < 100; j++ {
 				lr.mu.RLock()
 				idx := lr.markerIndex
@@ -1129,6 +1176,36 @@ func TestLogReaderConcurrentCompactAndRead(t *testing.T) {
 					t.Errorf("concurrent Term(%d) unexpected error: %v", idx, err)
 					return
 				}
+
+				// Stored entries: the first may be compacted before it is read,
+				// those above the last compaction point never are.
+				first, _ := lr.IndexRange()
+				for _, low := range []uint64{first, neverCompacted} {
+					high := low + 10
+					mayCompact := low < neverCompacted
+					term, err := lr.Term(low)
+					if err != nil {
+						if !mayCompact || !errors.Is(err, ErrCompacted) {
+							t.Errorf("concurrent Term(%d) unexpected error: %v", low, err)
+							return
+						}
+					} else if term != 5 {
+						t.Errorf("concurrent Term(%d) = %d, want 5", low, term)
+						return
+					}
+					entries, err := lr.GetRangeCopy(low, high, 0)
+					if err != nil {
+						if !mayCompact || !errors.Is(err, ErrCompacted) {
+							t.Errorf("concurrent GetRangeCopy(%d, %d) unexpected error: %v", low, high, err)
+							return
+						}
+						continue
+					}
+					if err := checkEntryRange(entries, low, high, termOf); err != nil {
+						t.Errorf("concurrent GetRangeCopy: %v", err)
+						return
+					}
+				}
 			}
 		}()
 	}
@@ -1137,10 +1214,12 @@ func TestLogReaderConcurrentCompactAndRead(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		for i := uint64(1); i <= 90; i += 10 {
+		<-start
+		for i := uint64(1); i < neverCompacted; i++ {
 			err := lr.Compact(i)
 			if err != nil {
-				// May get ErrCompacted if another compact already advanced.
+				// This is the only compactor and i only grows, so no error is
+				// expected; ErrCompacted is tolerated.
 				if !errors.Is(err, ErrCompacted) {
 					t.Errorf("Compact(%d) error: %v", i, err)
 					return
@@ -1149,6 +1228,7 @@ func TestLogReaderConcurrentCompactAndRead(t *testing.T) {
 		}
 	}()
 
+	close(start)
 	wg.Wait()
 }
 
@@ -1326,8 +1406,6 @@ func TestLogReaderTermAtSnapshotBoundary(t *testing.T) {
 		t.Errorf("Term(51) error = %v, want ErrUnavailable", err)
 	}
 }
-
-// --- Interface satisfaction test ---
 
 // --- Append with contiguous entries test ---
 
@@ -1613,7 +1691,7 @@ func TestLogReaderTermWhenLogDBReturnsEmpty(t *testing.T) {
 	// This simulates a scenario where LogDB has no matching entries.
 	mustSetRange(t, lr, 1, 5)
 
-	// Term(3) will call getRangeLocked which calls IterateEntries,
+	// Term(3) will call getRangeLockedInto which calls IterateEntries,
 	// which returns an empty slice (no entries in LogDB).
 	term, err := lr.Term(3)
 	if !errors.Is(err, ErrUnavailable) {
@@ -1882,7 +1960,7 @@ func TestLogReaderTermBufWithRealLogDB(t *testing.T) {
 	// Create LogReader with a real mock LogDB. Append entries via Append()
 	// (which populates termBuf) but do NOT add entries to the LogDB directly.
 	// Term() should return the term from termBuf, proving the cache takes
-	// priority over LogDB (which would return 0 since it has no entries).
+	// priority over LogDB (which has no entries, so Term would fail).
 	db := newMemLogDB()
 	lr := NewLogReader(1, 1, db)
 
@@ -1890,8 +1968,8 @@ func TestLogReaderTermBufWithRealLogDB(t *testing.T) {
 	mustAppend(t, lr, entries)
 
 	// LogDB has no entries for this shard/replica. Without the termBuf,
-	// Term() would fall through to getRangeLocked -> IterateEntries which
-	// would return an empty slice, yielding term 0.
+	// Term() would fall through to getRangeLockedInto -> IterateEntries and
+	// return ErrUnavailable.
 	for _, e := range entries {
 		term, err := lr.Term(e.Index)
 		if err != nil {
@@ -2454,7 +2532,7 @@ func TestTermRingBufferWraparound(t *testing.T) {
 	}
 
 	// Append 3 more, causing wraparound: head advances 3 times.
-	// Final state: [5, 6, 7] with head wrapped.
+	// Final state: indices 4-7, with slots [5, 6, 7, 4] and head at slot 3.
 	rb.append(5, 50)
 	rb.append(6, 60)
 	rb.append(7, 70)
@@ -2598,7 +2676,8 @@ func TestLogReaderSnapshotAfterCreateSnapshot(t *testing.T) {
 	db := newMemLogDB()
 	lr := NewLogReader(1, 1, db)
 
-	// First populate some state so CreateSnapshot accepts the snapshot.
+	// CreateSnapshot does not need this state; the snapshot's membership
+	// replaces the one set here.
 	lr.SetState(proto.State{Commit: 10})
 	lr.SetMembership(proto.Membership{ConfigChangeID: 1})
 
@@ -2749,7 +2828,7 @@ func TestLogReaderTruncatingAppendPurgesEntryCache(t *testing.T) {
 }
 
 // TestTermRingBufferTrimFrom exercises trimFrom directly across the
-// below-range, mid-range, above-range and empty-buffer cases.
+// first-index, mid-range, above-range and empty-buffer cases.
 func TestTermRingBufferTrimFrom(t *testing.T) {
 	r := newTermRingBuffer(16)
 	for i := uint64(1); i <= 8; i++ {
@@ -2772,7 +2851,7 @@ func TestTermRingBufferTrimFrom(t *testing.T) {
 		t.Errorf("lookup(4) = (%d, %v), want (40, true)", term, ok)
 	}
 
-	r.trimFrom(1) // Below range: removes everything.
+	r.trimFrom(1) // First index: removes everything.
 	if r.len() != 0 {
 		t.Fatalf("len after trimFrom(1) = %d, want 0", r.len())
 	}
@@ -3007,7 +3086,7 @@ func TestLogReaderRangeBoundariesAreExact(t *testing.T) {
 		// low == high is an empty but well-formed range; low > high is inverted.
 		// Without the guard `high - low` underflows, the cap rewrites high to
 		// low+maxEntries, and the reader asks the backend for a range of
-		// billions of entries starting in the middle of the log.
+		// maxEntries (about 35,000) entries starting in the middle of the log.
 		if _, err := lr.GetRange(14, 13, 0); !errors.Is(err, ErrUnavailable) {
 			t.Fatalf("GetRange(14,13) = %v, want ErrUnavailable", err)
 		}

@@ -160,14 +160,15 @@ import (
 const ephemeralRangeFile = "/proc/sys/net/ipv4/ip_local_port_range"
 
 // defaultEphemeralLo and defaultEphemeralHi are the Linux defaults, used when
-// the sysctl cannot be read.
+// the sysctl cannot be read or parsed.
 const (
 	defaultEphemeralLo = 32768
 	defaultEphemeralHi = 60999
 )
 
 // inFlightRetain is how many of the most recent reservations stay pinned when
-// the window is recycled.
+// the window is recycled; a window narrower than twice this keeps half its
+// width instead.
 //
 // A caller may hold a reservation for a moment before binding it — a five-node
 // cluster reserves five addresses, then constructs five hosts — and those must
@@ -202,9 +203,10 @@ var state struct {
 }
 
 // ReserveUDP returns a loopback address ("127.0.0.1:port") that no other caller
-// in this process has been given, that no live listener currently holds, and
-// that the kernel will not assign to anything on its own. The caller is
-// expected to bind it shortly afterwards.
+// in this process has recently been given, that no live listener currently
+// holds, and that the kernel will not assign to anything on its own. The caller
+// is expected to bind it shortly afterwards: once the window is used up, all but
+// the most recent reservations (see inFlightRetain) may be handed out again.
 //
 // The socket used to prove the port bindable is not kept open, because the
 // engines these tests drive bind by address and cannot inherit a descriptor.
@@ -223,7 +225,8 @@ func ReserveUDP() (string, error) {
 //
 // This engine speaks QUIC and reserves UDP; the TCP form exists for the
 // comparison harnesses in test/performance, whose baselines (etcd/raft,
-// Dragonboat) are TCP and which hit the identical EADDRINUSE class.
+// Dragonboat) are TCP and which hit the identical EADDRINUSE class, and for the
+// HTTP listeners of the replicas test/clusterproof and test/upgrade start.
 func ReserveTCP() (string, error) {
 	return reserve("tcp")
 }
@@ -236,7 +239,7 @@ func ReserveTCP() (string, error) {
 // 40000/udp could safely be issued to two callers. They are not: one window,
 // one taken set, one cursor. Sharing is strictly MORE conservative than the
 // kernel requires, costs nothing a test can observe — the window is thousands
-// of ports wide and a process reserves tens — and it is what keeps the recycle
+// of ports wide on a stock Linux and is recycled — and it is what keeps the recycle
 // policy and the PID start offset single. Two sets would be two policies to
 // keep in step, which is the defect this package was folded together to end.
 func reserve(network string) (string, error) {
@@ -286,9 +289,9 @@ func MustReserveTCP(fatalf func(format string, args ...any)) string {
 }
 
 // scanWindow walks the whole window once, starting where the last reservation
-// left off, and returns the first port that is neither already handed out nor
-// held by a listener in this or any other process on network. The caller must
-// hold state.mu.
+// left off, and returns the first port that is neither already handed out, nor
+// claimed by another process, nor held by a listener in this or any other
+// process on network. The caller must hold state.mu.
 func scanWindow(network string) (string, bool) {
 	span := state.hi - state.lo + 1
 	if span <= 0 {

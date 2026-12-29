@@ -37,7 +37,7 @@ import (
 // ---------------------------------------------------------------------------
 
 // errImportTransient models the transient failure a disaster-recovery restore
-// hits: a LogDB write error, a failed directory fsync, a cancelled request.
+// hits: a LogDB write error, a failed marker removal or directory fsync.
 var errImportTransient = errors.New("import test: transient failure")
 
 // flakySaveSnapshotDB fails the first n SaveSnapshot calls and then behaves
@@ -658,8 +658,8 @@ func TestImportSnapshot_CleanupFailureAfterDurableFloorSucceeds(t *testing.T) {
 
 // TestImportSnapshot_RetryWithChangedLayoutIsRefused retries an import whose
 // floor advance failed with layout options that contradict the recorded
-// snapshot directory. The retry must be refused exactly as a fresh import
-// with those options is, and must not advance the floor.
+// snapshot directory, or that leave the layout unknown. The retry must be
+// refused with the typed error naming which, and must not advance the floor.
 func TestImportSnapshot_RetryWithChangedLayoutIsRefused(t *testing.T) {
 	const index uint64 = 900
 	artifact := buildSnapshotArtifact(t, index, 5, 0, proto.Membership{},
@@ -827,16 +827,17 @@ func TestImportSnapshot_PostPublishFailuresRollBackThePublish(t *testing.T) {
 //
 // A half-complete canonical directory is not a cosmetic problem. latestSnapshotDir
 // recovers the highest-numbered directory, and the DEK purge-floor scan reads
-// snapshot.meta from each directory it enumerates and treats a missing file as
-// "imposes no floor" — so an artifact published without its metadata loses the
-// DEK it needs at the next PurgeEpochsBefore.
+// snapshot.meta from each directory it enumerates. It treats an artifact with no
+// snapshot.meta as sealed at an unknown epoch, so an artifact published without
+// its metadata blocks the DEK purges of the barrier its shard uses, while the
+// shard is loaded and the artifact stays.
 //
 // The sweep refuses to pass vacuously: it must reach the point where the
 // directory IS published, otherwise every case is trivially satisfied by an
 // absent directory.
 func TestImportSnapshot_CrashAtEveryStepLeavesAConsistentTree(t *testing.T) {
 	const shardID, replicaID uint64 = 5, 3
-	const index uint64 = 42
+	const index, term uint64 = 42, 5
 	payload := []byte("crash-matrix-artifact")
 
 	published := 0
@@ -869,7 +870,7 @@ func TestImportSnapshot_CrashAtEveryStepLeavesAConsistentTree(t *testing.T) {
 			return errCrashed
 		})
 
-		artifact := buildSnapshotArtifact(t, index, 5, 0, proto.Membership{},
+		artifact := buildSnapshotArtifact(t, index, term, 0, proto.Membership{},
 			snapshotEnvelope(payload))
 		importErr := h.ImportSnapshot(context.Background(), shardID, bytes.NewReader(artifact))
 
@@ -882,12 +883,26 @@ func TestImportSnapshot_CrashAtEveryStepLeavesAConsistentTree(t *testing.T) {
 				data, ok := cfs.durableBytes(path)
 				if !ok {
 					t.Fatalf("crash at step %d (import err %v): %s is published but %s did "+
-						"not survive; recovery picks the highest-numbered directory and the "+
-						"purge-floor scan reads a MISSING snapshot.meta as 'imposes no floor'",
+						"not survive; recovery picks the highest-numbered directory, and an "+
+						"artifact with no snapshot.meta makes the purge-floor scan refuse the "+
+						"DEK purges of the shard's barrier",
 						step, importErr, snapDir, path)
 				}
-				if len(data) == 0 {
-					t.Fatalf("crash at step %d: %s survived empty", step, path)
+				if name == "snapshot.dat" {
+					// Without encryption the import stores the payload as it is.
+					if want := snapshotEnvelope(payload); !bytes.Equal(data, want) {
+						t.Fatalf("crash at step %d: %s survived with content %q, want the "+
+							"imported payload %q", step, path, data, want)
+					}
+					continue
+				}
+				meta, metaErr := engine.ParseSnapshotMeta(data)
+				if metaErr != nil {
+					t.Fatalf("crash at step %d: %s survived but does not parse: %v", step, path, metaErr)
+				}
+				if meta.Index != index || meta.Term != term {
+					t.Fatalf("crash at step %d: %s records (index %d, term %d), want (%d, %d)",
+						step, path, meta.Index, meta.Term, index, term)
 				}
 			}
 		}

@@ -23,9 +23,10 @@ import (
 
 // NoneStrategy disables barrier encryption: SealRootKey records a marker
 // SealedRootKey with no ciphertext, UnsealRootKey returns an empty key, and
-// BarrierEncryptor returns an identity SymmetricEncrypter that passes bytes
-// through unchanged. Operators select this strategy explicitly via
-// --barrier-strategy=none; it is never auto-selected.
+// BarrierEncryptor returns a pass-through SymmetricEncrypter that encrypts
+// nothing and prepends an 8-byte zero epoch. The embedder selects this
+// strategy explicitly by passing it to the barrier; nothing in this module
+// selects it automatically.
 //
 // Use cases: development, integration testing, and deployments where the
 // underlying storage already provides at-rest encryption (OS full-disk

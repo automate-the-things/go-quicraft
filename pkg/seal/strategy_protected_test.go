@@ -92,7 +92,7 @@ func TestSoftwareStrategy_ProtectedSealUnsealRoundTrip(t *testing.T) {
 	assertEnclaveHolds(t, recovered, want)
 }
 
-// The protected pair and the string-typed pair must produce and consume the
+// The protected pair and the byte-slice pair must produce and consume the
 // same blob. If they did not, adopting the protected path would silently orphan
 // every sealed root key already on disk, and a consumer could not migrate one
 // call site at a time.
@@ -182,8 +182,8 @@ func TestSoftwareStrategy_ProtectedUnsealKeyIsDestroyable(t *testing.T) {
 
 // The plaintext length is a function of a blob nobody has authenticated yet, and
 // the enclave allocation is sized from it, so an oversized blob is a remote way
-// to drain a process-wide resource unless the length is refused BEFORE anything
-// is locked.
+// to drain a process-wide resource unless the length is refused BEFORE that
+// memory is locked.
 //
 // The ORDERING is what this test pins, not merely the refusal: the payload here
 // is zeroes, so a check placed after the decrypt would report
@@ -265,7 +265,7 @@ func TestSoftwareStrategy_SealRootKeyProtectedErrors(t *testing.T) {
 			t.Fatalf("Close: %v", err)
 		}
 		rootKey, _ := protectedRootKey(t)
-		// Reported BEFORE the size check, matching the string-typed path: a
+		// Reported BEFORE the size check, matching the byte-slice path: a
 		// closed strategy cannot seal anything, whatever it is handed.
 		if _, err := s.SealRootKeyProtected(ctx, rootKey, Credentials{}); !errors.Is(err, ErrStrategyClosed) {
 			t.Fatalf("SealRootKeyProtected on a closed strategy = %v, want ErrStrategyClosed", err)
@@ -349,10 +349,9 @@ func TestSoftwareStrategy_UnsealRootKeyProtectedErrors(t *testing.T) {
 	})
 }
 
-// The deferred strategy takes its passphrase at call time, and both protected
-// methods must route through the same temporary inner strategy the string-typed
-// pair uses — including refusing empty credentials rather than deriving from
-// nothing.
+// The deferred strategy takes its passphrase at call time: both protected
+// methods open the caller's credential directly, as the byte-slice pair does,
+// and refuse empty credentials rather than deriving from nothing.
 func TestDeferredSoftwareStrategy_ProtectedPathUsesCallTimeCredentials(t *testing.T) {
 	ctx := context.Background()
 	s := NewDeferredSoftwareStrategy()
@@ -384,7 +383,7 @@ func TestDeferredSoftwareStrategy_ProtectedPathUsesCallTimeCredentials(t *testin
 	assertEnclaveHolds(t, recovered, want)
 
 	// The credentials are the CALLER's: many calls, one enclave.Sealed, released
-	// by the caller's own Clear and never by the strategy.
+	// by the caller's own Destroy and never by the strategy.
 	again, err := s.UnsealRootKeyProtected(ctx, sealed, creds)
 	if err != nil {
 		t.Fatalf("second UnsealRootKeyProtected: %v", err)
@@ -410,7 +409,7 @@ func TestDeferredSoftwareStrategy_ProtectedPathUsesCallTimeCredentials(t *testin
 }
 
 // NoneStrategy seals nothing and therefore has nothing to hand back protected.
-// The asymmetry with its string-typed sibling — which returns an empty slice —
+// The asymmetry with its byte-slice sibling — which returns an empty slice —
 // is deliberate and is the interesting half of this type's conformance.
 func TestNoneStrategy_ProtectedPair(t *testing.T) {
 	ctx := context.Background()

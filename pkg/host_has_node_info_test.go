@@ -5,7 +5,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jeremyhahn/go-quicraft/pkg/config"
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb/memdb"
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb/waldb"
@@ -208,7 +207,6 @@ func TestHost_HasNodeInfo_JoinedReplicaWithoutRecordUntilStart(t *testing.T) {
 				hasNodeInfoPair{1, 1, false})
 
 			scfg := testShardConfig(1, 1)
-			scfg.CheckQuorum = config.BoolPtr(false)
 			if err := h.StartShard(nil, true, testCreateFunc, scfg); err != nil {
 				t.Fatalf("StartShard(join=true): %v", err)
 			}

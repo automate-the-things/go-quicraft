@@ -267,7 +267,7 @@ var (
 	ErrSystemBusy error = &BusyError{message: "quicraft: system busy, global rate limit exceeded"}
 
 	// ErrDecompressionBomb is returned when a decompressed payload
-	// exceeds the configured maximum size, preventing zip-bomb attacks. A
+	// exceeds proto.MaxEntrySize, preventing zip-bomb attacks. A
 	// committed entry that declares such an expansion fails its batch: the
 	// batch's proposals receive this sentinel and config.ShardFailedInfo.Err is
 	// a *ApplyError wrapping it. It is the raft package's own sentinel, so
@@ -721,8 +721,6 @@ const (
 	// PeerVerificationRefusedByPeer: the peer closed the connection because
 	// it refused this node's proof.
 	PeerVerificationRefusedByPeer = transport.PeerVerificationRefusedByPeer
-	// PeerVerificationZeroRTT: the connection used 0-RTT.
-	PeerVerificationZeroRTT = transport.PeerVerificationZeroRTT
 	// PeerVerificationNoBinding: the connection's TLS state gave no exporter
 	// value or no verified peer chain.
 	PeerVerificationNoBinding = transport.PeerVerificationNoBinding

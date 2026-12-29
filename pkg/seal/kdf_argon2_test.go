@@ -19,6 +19,7 @@ package seal
 import (
 	"bytes"
 	"crypto/rand"
+	"errors"
 	"testing"
 )
 
@@ -26,6 +27,8 @@ import (
 // build has no Argon2id deriver compiled in at all (see kdf_argon2.go), so
 // there is nothing here for it to exercise — the FIPS build's claim about
 // Argon2id is that it is ABSENT, which assertArgon2idBaseline pins instead.
+// When this build runs in FIPS mode the deriver is present but refused, and the
+// tests that derive with it expect ErrKDFNotFIPSApproved.
 
 func TestDeriveKey_CrossVersionDifferentResults(t *testing.T) {
 	passphrase := []byte("cross-version-test")
@@ -48,14 +51,21 @@ func TestDeriveKey_CrossVersionDifferentResults(t *testing.T) {
 		SaltLen:    32,
 	}
 
-	keyArgon2, err := DeriveKey(passphrase, salt, KDFArgon2id, argon2Params)
-	if err != nil {
-		t.Fatalf("DeriveKey(Argon2id) failed: %v", err)
-	}
-
 	keyPBKDF2, err := DeriveKey(passphrase, salt, KDFPbkdf2SHA256, pbkdf2Params)
 	if err != nil {
 		t.Fatalf("DeriveKey(PBKDF2) failed: %v", err)
+	}
+
+	keyArgon2, err := DeriveKey(passphrase, salt, KDFArgon2id, argon2Params)
+	if FIPSEnabled() {
+		// There is no second key to compare with: the refusal is the contract.
+		if !errors.Is(err, ErrKDFNotFIPSApproved) {
+			t.Fatalf("DeriveKey(Argon2id) in FIPS mode = %v, want ErrKDFNotFIPSApproved", err)
+		}
+		return
+	}
+	if err != nil {
+		t.Fatalf("DeriveKey(Argon2id) failed: %v", err)
 	}
 
 	if bytes.Equal(keyArgon2, keyPBKDF2) {
@@ -79,6 +89,15 @@ func TestDeriveKey_Argon2id_CustomKeyLen(t *testing.T) {
 	}
 
 	key, err := DeriveKey(passphrase, salt, KDFArgon2id, params)
+	if FIPSEnabled() {
+		if !errors.Is(err, ErrKDFNotFIPSApproved) {
+			t.Fatalf("DeriveKey(Argon2id) in FIPS mode = %v, want ErrKDFNotFIPSApproved", err)
+		}
+		// The approved KDF honours the custom length.
+		params = testKDFParams()
+		params.KeyLen = 64
+		key, err = DeriveKey(passphrase, salt, testKDFVersion, params)
+	}
 	if err != nil {
 		t.Fatalf("DeriveKey with custom KeyLen failed: %v", err)
 	}

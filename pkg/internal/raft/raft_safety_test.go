@@ -379,6 +379,7 @@ func TestSafety_DuelingCandidatesWithPreVote(t *testing.T) {
 func TestSafety_SinglePendingConfigChange(t *testing.T) {
 	r := newTestRaftPreVoteDisabled(1)
 	electLeader(r)
+	commitOwnTermEntry(t, r)
 	r.drainMessages()
 
 	// First config change should succeed.
@@ -452,7 +453,7 @@ func TestSafety_ConfigChangeRecoveryAfterRestart(t *testing.T) {
 			Cmd:  testConfigChangeCmd(6),
 		}},
 	})
-	if !errors.Is(err, ErrPendingConfigChange) {
+	if !refusedAsPending(err) {
 		t.Fatalf("expected ErrPendingConfigChange, got: %v", err)
 	}
 }

@@ -411,8 +411,8 @@ func TestMessageBatchUnmarshalFromBatchSizeBoundary(t *testing.T) {
 	// collectively approach MaxBatchSize (64MB).
 	//
 	// Strategy: use 8 messages, each with one 7MB entry = 56MB total
-	// payload. With wire overhead this stays under 64MB. Then add one
-	// more message to push it over.
+	// payload. With wire overhead this stays under 64MB. Then use two
+	// more messages to push it over.
 	const cmdSize = 7 * 1024 * 1024 // 7MB per entry, under MaxEntrySize (8MB)
 	const safeCount = 8             // 8 * ~7MB = ~56MB < 64MB
 

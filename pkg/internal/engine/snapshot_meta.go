@@ -71,11 +71,10 @@ const maxSnapshotMetaFileLen = snapshotMetaHeaderSize + maxSnapshotMetaBodyLen
 //
 // # Evolution rule
 //
-// snapshotMetaVersion is pinned at its current value until the first stable
-// v1 release, like every format version in this repository. Until then a
-// layout change is made IN PLACE, with every writer and reader updated in
-// lockstep and development data directories wiped rather than migrated; the
-// version is not incremented to record pre-release churn.
+// From v1.0.0-rc.2 the layout never changes in place, like every persisted
+// format in this repository: a layout change bumps snapshotMetaVersion, and the
+// new build reads both the old and the new number (see the package comment of
+// pkg/proto, constants.go).
 //
 // A version outside the read set is refused before any field is read. Within
 // the read set the reader is driven by the recorded body length: a field
@@ -193,8 +192,8 @@ type SnapshotMeta struct {
 	// Raft invariant intact.
 	//
 	// Hashing the FINAL bytes (rather than the pre-encryption ones) is what
-	// makes one value verifiable by all three consumers — recovery, the
-	// streamed receive path and ImportSnapshot — without any of them needing a
+	// makes one value verifiable by every consumer — recovery, relocation and
+	// the send and export paths — without any of them needing a
 	// key.
 	DataLen  uint64
 	DataHash uint64
@@ -241,7 +240,8 @@ func MarshalSnapshotMeta(m SnapshotMeta) []byte {
 
 // ParseSnapshotMeta decodes a snapshot.meta image.
 //
-// It accepts a record carrying the magic whose declared body holds at least the
+// It accepts a record carrying the magic and a body version in the read set
+// (acceptsSnapshotMetaVersion), whose declared body holds at least the
 // identity fields (see the evolution rule: fields are read by body length).
 // Anything else, a record without the magic included, is rejected with
 // ErrSnapshotMetaCorrupt rather than parsed positionally: reading foreign bytes

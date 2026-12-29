@@ -151,7 +151,11 @@ type MetricsConfig struct {
 // dedicated dispatcher goroutine that holds no engine lock, so a listener may
 // call any Host API from them except Close, including the synchronous
 // StopShard. Close waits for the dispatcher, so a listener that calls it waits
-// for itself. They are
+// for itself. So does a listener that waits for a later notification, which
+// the same goroutine must deliver: Host.ExecuteOnLeader called from
+// OnLeaderUpdated with LeaderID 0 waits for the next OnLeaderUpdated, and
+// returns only when its context ends or the shard or host stops. Move work
+// that waits for a later notification to another goroutine. They are
 // delivered FIFO by that one goroutine and are therefore ordered per shard.
 // The queue is bounded and never blocks the producer: a refused leader change
 // or readiness is re-published on the next tick, and any other refused
@@ -168,6 +172,11 @@ type MetricsConfig struct {
 // OnNodeDeleted, OnProposalDropped, OnReadIndexDropped and
 // OnNodeHostShuttingDown on the goroutine calling the Host method that caused
 // them. There is no ordering guarantee between the two classes.
+//
+// OnNodeUnloaded runs inside the StopShard or StopReplica that Close waits
+// for, so it must not call Close: the stop and Close would wait for each
+// other. The same holds for OnNodeDeleted, which runs inside the RemoveData
+// that Close waits for, for a state machine's Close and for an import's reader.
 type EventListener struct {
 	// Raft events
 
@@ -193,7 +202,11 @@ type EventListener struct {
 	// a new leader, no leader, or the same leader re-elected at a higher term,
 	// which OnLeaderLost does not report — and with OnShardFailed or the
 	// replica being unloaded. Witnesses cannot serve reads and never receive
-	// it. Host.ShardReadReady answers the same question synchronously.
+	// it, and neither does a replica while its configured witness role
+	// disagrees with the membership. A disagreement that starts after the
+	// announcement also ends readiness, and no event reports it: ReadIndex and
+	// Host.ShardReadReady then return ErrInvalidOperation. Host.ShardReadReady
+	// answers the same question synchronously.
 	OnLeaderReady func(info LeaderInfo)
 	// OnCampaignLaunched fires when this replica starts an election.
 	OnCampaignLaunched func(info EventShardInfo)
@@ -229,7 +242,9 @@ type EventListener struct {
 	// OnConnectionEstablished fires when an outbound connection to a peer
 	// is established.
 	OnConnectionEstablished func(info ConnectionInfo)
-	// OnConnectionFailed fires for every failed dial to a peer. For an
+	// OnConnectionFailed fires for every dial to a peer that fails after the
+	// address was resolved; an address that is malformed, does not resolve or
+	// names no host (":5000") fires no event. For an
 	// established connection it fires only when the periodic connection
 	// sweep finds it closed: a loss that a send notices first is followed by
 	// a re-dial without this event.
@@ -389,7 +404,8 @@ type HostConfig struct {
 
 	// NumWorkers is the number of step/commit/apply workers. 0 means
 	// auto-detect via runtime.NumCPU(). Snapshot workers use
-	// NumWorkers/2 (minimum 2).
+	// NumWorkers/2 (minimum 2). Validate refuses a value above 4096, far
+	// above any real core count, because the engine starts that many workers.
 	NumWorkers uint64
 
 	// MaxApplyWorkers is the maximum number of state machine Update calls
@@ -407,7 +423,8 @@ type HostConfig struct {
 	// ShutdownTimeout is the maximum time to wait for graceful shutdown.
 	// Default: 30s.
 	//
-	// It bounds Drain ONLY. Host.Close additionally waits, with NO timeout,
+	// It bounds Drain and, in Host.Close, the leadership hand-off and the
+	// drain together. Host.Close additionally waits, with NO timeout,
 	// for every in-flight SM.Apply to return: the apply worker's shutdown
 	// joins its per-shard goroutines, and one parked inside a user state
 	// machine's Apply never returns. A state machine that blocks in Apply
@@ -417,6 +434,14 @@ type HostConfig struct {
 	// while an apply goroutine still touches state the caller is about to free
 	// — so this is a documented limit rather than a bug to configure around.
 	// The shards still applying at shutdown are logged before the wait begins.
+	//
+	// Close also waits, with no timeout, for every snapshot send still
+	// running when the engine has stopped (each ends when it completes or a
+	// chunk deadline passes; Close logs a WARN when the wait passes 2s), for
+	// a StopShard or StopReplica still closing its state machine, and for an
+	// ImportSnapshot it cancelled whose reader is still blocked in Read.
+	// Each send's deadline is per chunk, so a large send that keeps making
+	// progress holds Close for the whole transfer.
 	ShutdownTimeout time.Duration
 
 	// MaxWALDiskSize is a disk ceiling in bytes for the filesystem holding
@@ -442,7 +467,10 @@ type HostConfig struct {
 
 	// MaxTotalInMemLogSize is the maximum total in-memory log size across
 	// all shards. When exceeded, the global rate limiter rejects new
-	// proposals with ErrSystemBusy. Zero selects
+	// proposals with ErrSystemBusy. Passing half of it requests a snapshot
+	// of the shard holding the most log memory among those that do not set
+	// Config.SnapshotLogBytes = NoLimit, whatever their SnapshotEntries.
+	// Zero selects
 	// DefaultMaxTotalInMemLogSize, which is currently 0 (disabled). Assign
 	// NoLimit for no limit.
 	MaxTotalInMemLogSize uint64
@@ -468,9 +496,10 @@ type HostConfig struct {
 	NotifyCommit bool
 
 	// HostID is the unique host identifier. When empty, it is loaded from
-	// NodeHostDir/host.id, or, when that file cannot be read (absent,
-	// unreadable or malformed), generated as 16 random bytes hex-encoded (32
-	// characters) and written there, replacing any existing file.
+	// NodeHostDir/host.id, or, when that file does not exist, generated as 16
+	// random bytes hex-encoded (32 characters) and written there. A file that
+	// is unreadable or malformed is refused with *HostInitError and never
+	// overwritten.
 	HostID string
 
 	// EventListener holds per-type event callbacks. Nil means no events
@@ -492,9 +521,14 @@ type HostConfig struct {
 	// MaxRetainedEpochs is the maximum number of old encryption key
 	// epochs to retain after rotation. Epochs older than
 	// currentEpoch - MaxRetainedEpochs are purged from memory.
-	// Zero means a rotation purges nothing: only a snapshot save of a shard
-	// that uses the WithBarrier barrier purges epochs, those it no longer
-	// needs. When every shard has a barrier of its own, none is purged.
+	// An epoch that retained log records or a replica's latest recorded
+	// snapshot still need is never purged; the older snapshots of a replica
+	// that is not running are not counted.
+	// Zero means a rotation purges nothing. A snapshot save still purges,
+	// whatever this setting, the epochs that no retained data needs from the
+	// barrier of the shard that saved: the WithBarrier barrier, or the
+	// shard's own barrier when it has one. So with zero, and a barrier of
+	// its own for every shard, the WithBarrier barrier keeps all its epochs.
 	// Default: 0.
 	MaxRetainedEpochs uint64
 
@@ -530,6 +564,13 @@ func (hc *HostConfig) SetDefaults() {
 	hc.LogConfig.SetDefaults()
 }
 
+// maxNumWorkers is the largest NumWorkers Validate accepts. The engine starts
+// that many step, commit and apply workers, so an unbounded value (a typo or
+// an unchecked conversion) would start millions of goroutines and their
+// queues. 4096 is far above the core count of any real machine, so no
+// deployment that sizes workers to its cores reaches it.
+const maxNumWorkers = 4096
+
 // Validate checks all host configuration constraints. Returns a
 // *ValidationError describing the first violated rule, or nil
 // if the configuration is valid.
@@ -561,6 +602,9 @@ func (hc *HostConfig) Validate() error {
 	}
 	if hc.NumWorkers == 0 {
 		return newValidationError("NumWorkers", "must be > 0")
+	}
+	if hc.NumWorkers > maxNumWorkers {
+		return newValidationError("NumWorkers", "must be <= 4096")
 	}
 	if hc.MaxApplyWorkers < 1 {
 		return newValidationError("MaxApplyWorkers", "must be >= 1")

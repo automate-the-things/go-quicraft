@@ -203,6 +203,11 @@ func TestHandleSnapshot_StoppingShardStagesNothing(t *testing.T) {
 	if errors.As(err, &unauthorized) || !errors.Is(err, ErrShardNotReady) {
 		t.Fatalf("HandleSnapshot = %v, want ErrShardNotReady and not an authorization failure", err)
 	}
+	// Later steps return ErrShardNotReady too; admission stages nothing.
+	var refused *SnapshotReceiveError
+	if !errors.As(err, &refused) || refused.Op != "admit" {
+		t.Fatalf("HandleSnapshot = %v, want the refusal of the admission step", err)
+	}
 	if _, statErr := os.Stat(marker); statErr != nil {
 		t.Fatalf("the retained artifact was reclaimed by a receive on a stopping shard: %v", statErr)
 	}

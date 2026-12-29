@@ -655,10 +655,9 @@ func (c *slotProbeCallback) OnSnapshotCompleted(shardID uint64, index uint64, op
 }
 
 // TestHandleRequest_CompletionFiresBeforeSlotsAreReleased pins the ordering
-// that closes the misattribution window: the completion callback resolves
-// pending requests for a shard WITHOUT matching them to a specific request, so
-// releasing the in-flight/snapshotting slots first would let a request
-// registered microseconds later be completed with this snapshot's result.
+// of the completion callback and the release: releasing the
+// in-flight/snapshotting slots first would let a later snapshot of the shard be
+// admitted, run and reported ahead of this one.
 func TestHandleRequest_CompletionFiresBeforeSlotsAreReleased(t *testing.T) {
 	f := newResaveFixture(t, 90)
 	probe := &slotProbeCallback{pool: f.pool, node: f.node, shardID: f.req.shardID}

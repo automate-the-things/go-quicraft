@@ -6,8 +6,9 @@
 > `ctx`, `shardID` and the other variables they name are in scope.
 
 This page covers adding, removing and re-roling replicas in a shard that
-already exists. Forming the shard in the first place is `StartShard`; see
-[`../multi-group-host/user.md`](../multi-group-host/user.md).
+already exists. A shard is founded with one server, and all the others are added
+as described here; see
+[Form a multi-node shard](../multi-group-host/user.md#form-a-multi-node-shard).
 
 ## Before you start
 
@@ -76,6 +77,15 @@ err := newHost.StartShard(nil, true, createFn, cfg)
 Add first, then start. A node started with `join = true` before the cluster
 knows about it has nobody to catch up from.
 
+**Growing a shard that has one voter** is how every shard of several nodes comes
+about: the add commits at once and the quorum
+becomes 2, so the shard commits nothing, not even a removal, until the new voter
+runs with the identity you committed and is reachable. When the shard has one
+voter, or cannot spare one, add the node as an observer, wait for its `Match`,
+then promote it, as in
+[Replace a replica](#replace-a-replica-learner-first-then-promote). An observer
+that was added with a wrong value can still be removed.
+
 The identity is required whenever the host has a transport. `RequestAddNode`
 without one returns `ErrMemberIdentityRequired`, and a joiner started without
 an anchor is refused. A member is authorized by its committed identity and by
@@ -100,14 +110,14 @@ Choose by what you want:
 
 - An **observer** is a read replica or a warm standby. It costs a full copy of
   the log.
-- A **witness** is a tiebreaker. It stores no log, so it is cheap to run, and it
+- A **witness** is a tiebreaker. It stores no log data, so it is cheap to run, and it
   lets a two-node cluster elect. Proposing to a witness or reading from one
   returns `ErrInvalidOperation`.
 
 Start the new replica with `join = true`, as for a voter, with `IsObserver` or
-`IsWitness` set in its own `Config` (never both). Do not list it in a founding
-member map: that map seeds the voting set, and `StartShard` refuses with
-`*NonVotingRoleInMembersError`.
+`IsWitness` set in its own `Config` (never both). The founding member map names
+the founder and nobody else: it seeds the voting set, and `StartShard` refuses an
+observer or a witness that is listed in it with `*NonVotingRoleInMembersError`.
 
 ## Promote an observer to a voter
 
@@ -154,6 +164,24 @@ in step 2 still works, since the observer is promoted in place and catches up
 as a voter, but until it has caught up it counts toward every quorum without
 holding the log.
 
+**On the same host.** A host has one key for all its shards, and removing a
+replica bans that key in the shard, so the steps above need another host or a new
+key. Planned (#1463): a
+replace call, `RequestReplaceNode` or its waiting form `SyncRequestReplaceNode`,
+for a replica that lost its storage on a host that stays. It takes
+the lost replica ID and a new one, adds the new ID as an observer under the same
+key and address, catches it up, promotes it and removes the lost ID without
+banning the key. If it gives up, or is interrupted, make the same call again.
+
+| | Remove | Replace (planned) |
+|---|---|---|
+| Use it when | the member is not wanted any more | the machine is wanted and its replica lost its storage |
+| The old replica ID | never used again | never used again |
+| The key | banned in this shard, under every replica ID | stays the key of the new replica ID |
+
+Give both calls to the same permission in your application. go-quicraft checks
+none. To shut a machine out, use Remove, never Replace.
+
 The voting set is capped at 64, counting voters, witnesses and self, because
 acknowledgements are tracked in a 64-bit word.
 
@@ -194,8 +222,12 @@ if _, removed := m.Removed[replicaID]; !removed {
     return errors.Join(errors.New("removal not committed; keep the replica"), removeErr)
 }
 
-// 3. On that node: stop the shard, then delete its data.
-if err := removedHost.StopShard(shardID); err != nil {
+// 3. On that node: stop the replica, then delete its data. ErrShardNotFound:
+//    already stopped, perhaps by an earlier attempt. ErrReplicaNotFound: the
+//    host now runs another replica of the shard, which is left running.
+err = removedHost.StopReplica(shardID, replicaID)
+if err != nil && !errors.Is(err, quicraft.ErrShardNotFound) &&
+    !errors.Is(err, quicraft.ErrReplicaNotFound) {
     return err
 }
 if err := removedHost.RemoveData(shardID, replicaID); err != nil {
@@ -213,6 +245,9 @@ change may have committed, or may still commit. Read the membership again with
 `SyncGetShardMembership`. Until `Removed` names the replica, leave it running
 and keep its data.
 
+If you are interrupted during step 3, run it again once `Removed` names the
+replica: a replica that is already stopped does not prevent `RemoveData`.
+
 Step 3 does not reach consensus. It acts on the local copy, and `RemoveData`
 deletes it. `*ShardNotStoppedError` catches deleting before stopping. Right
 after a stop, `RemoveData` can still return `*ShardNotStoppedError` or
@@ -224,7 +259,7 @@ member.
 `RemoveData` also retires the replica ID on that host: `StartShard` refuses it
 from then on with `*ReplicaRetiredError`, because the deleted data held the
 replica's term, vote and lease vote window. To bring the machine back, rejoin
-it under a new replica ID.
+it under a new replica ID and a new key: the removal banned the old one.
 
 ## Change the witness policy
 
@@ -263,8 +298,11 @@ this read on a running single-node shard.
 **`*StaleConfigChangeError`**: another change landed between your read and
 your write. Re-read `ConfigChangeID` and retry.
 
-**`ErrRejected` on a config change**: an earlier change is still uncommitted.
-Retry once it commits.
+**`ErrRejected` on a config change**: an earlier change is still uncommitted, or
+the leader was just elected and has not committed an entry of its term. Nothing
+entered the log. Retry once the earlier change commits, or once the leader is
+ready: `EventListener.OnLeaderReady` is called then, and `Host.ShardReadReady`
+answers the same question at any time.
 
 **An error for which `quicraft.MaybeApplied(err)` is true** (a timeout, a
 leader change, the shard stopping while the change was pending): the change
@@ -297,17 +335,25 @@ witness and is also listed in the founding member map. Start it with
 replica this shard removed. The ban is on the keypair, under any replica ID,
 and is permanent; `Membership.RemovedIdentities` lists every banned identity.
 Give the node a new keypair. Reusing its address under a new replica ID is
-fine.
+fine. The planned replace call lifts no ban: it is made instead of the removal, not
+after it.
 
-**`*CorruptConfigEntryError` or `*BootstrapEntryMissingError` at startup**: the
-log's own membership record at index 1 is unreadable or absent. The shard
-refuses to start, because a replica that cannot prove its configuration must
-not guess one.
+**`ErrCorruptConfigEntry` or `*BootstrapEntryMissingError` at startup**: a
+membership record in the replica's own log is unreadable, or the one at index 1
+is absent. The shard refuses to start, because a replica that cannot prove its
+configuration must not guess one. On a running shard an unreadable committed
+membership record fails the shard: `OnShardFailed` reports a
+`*CorruptConfigEntryError`, or a `*CommitError` that matches
+`ErrCorruptConfigEntry`.
 
-**An observer restarted at a new address and the leader cannot find it**: there
-is no self-advertisement. The leader learns addresses only from committed
-config changes, so a replica that moves needs an operator-issued change. Use a
-stable advertised `RaftAddress`.
+**An observer or a witness restarted at a new address and the leader cannot find
+it**: a member's new address is learned from its first message, if its
+connection presents the committed identity and its certificate covers the
+address. A voter sends one when it campaigns. A restarted observer or witness
+knows no leader and does not campaign, so it has nothing to send. Adding it
+again does not help (`ErrNodeAlreadyExists`): start it at its committed address,
+or replace it under a new replica ID and a new keypair. The committed address
+stays the old one in every case, so use a stable advertised `RaftAddress`.
 
 **Nothing evicts a node that is down.** That is deliberate: an automatic
 eviction during a partition is how a cluster loses quorum permanently.

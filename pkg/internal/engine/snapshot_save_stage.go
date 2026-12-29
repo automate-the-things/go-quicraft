@@ -61,8 +61,8 @@ func openLeasedSaveStage(node *Node, stageParent string) (stageDir string, f *os
 	return openSaveStage(stageParent)
 }
 
-// writeLeasedSnapshotMetadata runs writeSnapshotMetadata under a brief,
-// non-blocking write lease on node, released by defer so no exit from the
+// writeLeasedSnapshotMetadata hashes snapshot.dat without a lease, then runs
+// writeSnapshotMetaFile under a brief, non-blocking write lease on node, released by defer so no exit from the
 // write can leak it. A node that has stopped is refused the lease, and the
 // result is ErrStopped with nothing written.
 func writeLeasedSnapshotMetadata(node *Node, dir string, index, term, shardID, replicaID, epoch uint64,

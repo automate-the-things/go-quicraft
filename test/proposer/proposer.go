@@ -46,8 +46,9 @@
 //
 // A linearizable read is bound to the leader exactly as a proposal is. SyncRead
 // is a ReadIndex followed by a local lookup, and handleFollowerReadIndex
-// forwards a ReadIndex whenever the follower knows the leader and refuses it
-// with the same "not leader ... leader unknown" when it does not. A pending
+// forwards a ReadIndex when the follower knows the leader and has seen an entry
+// of the current term commit, and refuses it with the same
+// "not leader ... leader unknown" when it knows no leader. A pending
 // read on a leader that loses the shard is failed the same way a pending
 // proposal is. So a read that pins a leaderHost binding fails on the same
 // election a pinned proposal fails on, and the same loop serves both: Read /
@@ -57,7 +58,8 @@
 // What they retry differs from a proposal in exactly one error. A read has a
 // refusal a proposal never sees: a leader elected a moment ago refuses ReadIndex
 // with ErrReadIndexNotReady until it has committed an entry of its own term
-// (Raft PhD 6.4), and the resolver names it the instant it wins, before that
+// (Raft PhD 6.4), as a follower does until it has seen one commit, and the
+// resolver names the new leader the instant it wins, before that
 // commit. Between attempts the loop waits and re-resolves, and both clear this
 // refusal: the wait lets the new leader commit its no-op within a heartbeat,
 // and if it is superseded instead, the re-resolve finds its successor. So the
@@ -122,8 +124,9 @@ func Pinned(h *quicraft.Host) Resolver {
 // quicraft.Temporary satisfies it directly, and so does IsNotLeaderRejection.
 type Retryable func(error) bool
 
-// retryInterval is how long Try waits before re-resolving after a not-leader
-// rejection. An election completes in roughly one election timeout, so polling
+// retryInterval is the period of the ticker that paces the retry loops: after a
+// retryable error a loop waits for the next tick, at most this long, before it
+// re-resolves. An election completes in roughly one election timeout, so polling
 // faster than this only burns CPU.
 const retryInterval = 20 * time.Millisecond
 
@@ -254,8 +257,9 @@ func drive[T any](
 	defer expiry.Stop()
 
 	// Reported if the deadline passes without a target ever being resolved,
-	// which is itself a not-leader condition. A Pinned resolver never returns
-	// nil, so a pinned caller can only ever see an error an attempt produced.
+	// which is itself a not-leader condition, or if timeout is too short to
+	// start a first attempt (see minAttempt). A Pinned resolver does not return
+	// nil, so a pinned caller sees it without an attempt only in the second case.
 	lastErr := quicraft.ErrNotLeader
 
 	for {
@@ -478,8 +482,9 @@ func IsNotLeaderRejection(err error) bool {
 }
 
 // readRefusal is the Retryable of the re-resolving read loops, TryRead and
-// TryReadIndex: the not-leader rejection, or ErrReadIndexNotReady from a leader
-// that has not yet committed in its term. The package doc says why a read
+// TryReadIndex: the not-leader rejection, or ErrReadIndexNotReady from a replica
+// that has not yet seen an entry of the current term commit. The package doc
+// says why a read
 // retries the second and a proposal has no use for it.
 //
 // Still NARROW, and narrower than quicraft.Temporary: a timeout or a busy

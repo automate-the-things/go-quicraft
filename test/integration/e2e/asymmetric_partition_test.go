@@ -31,8 +31,8 @@ import (
 // or partial, unlike symmetric partitions where a node is completely
 // isolated from all peers equally.
 //
-// Since the E2E test infrastructure operates with real QUIC transport on
-// loopback and does not support per-link network filtering, asymmetric
+// These tests run real QUIC transport on loopback without the per-link
+// fault injector, which needs the quicraft_netfault tag, so asymmetric
 // partitions are simulated by selectively stopping nodes to create the
 // desired reachability topology. The Raft protocol's behavior under
 // these topologies (leader isolation from minority vs majority, follower
@@ -211,8 +211,9 @@ func TestE2E_AsymmetricPartition_LeaderIsolatedFromMinority(t *testing.T) {
 
 // TestE2E_AsymmetricPartition_LeaderIsolatedFromMajority verifies that
 // when the leader is isolated from the majority of the cluster, the
-// majority elects a new leader, the new leader serves proposals, and
-// after healing the old leader rejoins as a follower with advanced term.
+// majority elects a new leader at a higher term, the new leader serves
+// proposals, and after healing the replicas that replace the stopped nodes
+// reach at least that term. The old leader itself is never restarted.
 //
 // Topology (5-node cluster, quorum=3):
 //
@@ -342,8 +343,7 @@ func TestE2E_AsymmetricPartition_LeaderIsolatedFromMajority(t *testing.T) {
 	t.Logf("majority partition committed %d entries under new leader", len(expected))
 
 	// Heal partition: remove stopped nodes from membership and add
-	// replacements. This simulates the old leader stepping down and
-	// rejoining as a follower (via replacement).
+	// replacements, each a new replica ID on a new host.
 	stoppedNodes := []int{oldLeaderIdx, additionalPartitionIdx}
 
 	for idx, stoppedIdx := range stoppedNodes {
@@ -625,8 +625,8 @@ func TestE2E_AsymmetricPartition_FollowerIsolated_SnapshotCatchup(t *testing.T) 
 	cluster.stopNode(isolatedIdx)
 
 	// Write enough entries to trigger multiple snapshot cycles.
-	// With SnapshotEntries=5, we need more than 5 entries to trigger
-	// compaction. Write 20 entries to ensure the log is compacted
+	// With SnapshotEntries=5, every 5 applied entries trigger a
+	// snapshot. Write 20 entries to ensure the log is compacted
 	// well past the isolated follower's last known index.
 	activeLeaderIdx := cluster.waitForClusterLeader(shardID, failoverTimeout)
 	t.Logf("active leader during isolation: node[%d]", activeLeaderIdx)
@@ -647,7 +647,7 @@ func TestE2E_AsymmetricPartition_FollowerIsolated_SnapshotCatchup(t *testing.T) 
 
 	// Wait for the entries to be applied on the leader. Since
 	// proposeAndWait blocks until SM apply, LastApplied should
-	// already be past initApplied+20.
+	// already be at least initApplied+20.
 	waitForCondition(t, 10*time.Second,
 		"entries applied on leader after isolation writes",
 		func() bool {

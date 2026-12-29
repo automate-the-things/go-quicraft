@@ -109,7 +109,8 @@ func TestEntryMetadataConstant(t *testing.T) {
 }
 
 // TestIsFreeOrderMessage verifies that only Replicate, Ping, Heartbeat,
-// and Quiesce are classified as free-order messages per Raft PhD thesis
+// Quiesce, RequestPreVote and RequestPreVoteResp are classified as
+// free-order messages per Raft PhD thesis
 // section 10.2.1. Free-order messages may be sent before the
 // corresponding state is persisted to stable storage.
 func TestIsFreeOrderMessage(t *testing.T) {
@@ -123,7 +124,8 @@ func TestIsFreeOrderMessage(t *testing.T) {
 		{"Ping", Ping, true},
 		{"Heartbeat", Heartbeat, true},
 		{"Quiesce", Quiesce, true},
-		// Ordered messages: MUST wait for WAL persist.
+		// Ordered messages: MUST wait for WAL persist, except the two
+		// pre-vote types below, which are free-order.
 		{"LocalTick", LocalTick, false},
 		{"Election", Election, false},
 		{"LeaderHeartbeat", LeaderHeartbeat, false},

@@ -1,4 +1,8 @@
-# signatures-template: v2 (ci-template v1.81) — the commit signature gate.
+# signatures-template: v2.3 (ci-template v1.87.0) — the commit signature gate.
+#
+# v2.3 (2026-12-26): a push to main that changes documentation
+# only starts no run. The pull request run (pull_request_target) still checks
+# every pull request, a documentation one included.
 #
 # v2 (2026-12-04, Tenant Agent order 12:40Z, ci-template v1.81):
 # cancel-in-progress is false on a push to main, so a push run is never
@@ -44,6 +48,10 @@ on:
     types: [opened, synchronize, reopened, edited, ready_for_review]
   push:
     branches: [main]
+    # A push that changes documentation only starts no run
+    # (2026-12-26). The same rule as ci.yml's DOCS_ONLY_PATTERN;
+    # testdata/ci-docs-push-tests.py compares the two.
+    paths-ignore: ['**.md', 'docs/**']
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
@@ -84,7 +92,7 @@ jobs:
           isrev() { ! zero "$1" && git cat-file -e "$1^{commit}" 2>/dev/null; }
           ASF="${RUNNER_TEMP:-/tmp}/allowed_signers"
           if [ "$EVENT" = pull_request_target ]; then
-            [ -n "$BASE_SHA" ] && [ -n "$HEAD_SHA" ] && [ -n "$PR" ] || { echo "FAIL a pull_request_target run without its base, head or number"; exit 1; }
+            if [ -z "$BASE_SHA" ] || [ -z "$HEAD_SHA" ] || [ -z "$PR" ]; then echo "FAIL a pull_request_target run without its base, head or number"; exit 1; fi
             REG="$BASE_SHA"
             # The pull request's commits, as objects only: nothing is checked
             # out or run. refs/pull/N/head carries fork heads too.
@@ -112,13 +120,13 @@ jobs:
           else
             echo "FAIL no .github/allowed_signers at the base ${REG:0:12}"; exit 1
           fi
-          if [ "$EVENT" = pull_request_target ]; then RANGE="$BASE_SHA..$HEAD_SHA"
-          elif isrev "$BEFORE"; then RANGE="$BEFORE..$HEAD_SHA"
-          else RANGE="$HEAD_SHA -1"; fi
-          # shellcheck disable=SC2086 # RANGE is one or two words on purpose
-          COMMITS=$(git rev-list --reverse $RANGE) || { echo "FAIL cannot list the range $RANGE"; exit 1; }
+          # RANGE is an array: the rev-list arguments, one word or two.
+          if [ "$EVENT" = pull_request_target ]; then RANGE=("$BASE_SHA..$HEAD_SHA")
+          elif isrev "$BEFORE"; then RANGE=("$BEFORE..$HEAD_SHA")
+          else RANGE=("$HEAD_SHA" -1); fi
+          COMMITS=$(git rev-list --reverse "${RANGE[@]}") || { echo "FAIL cannot list the range ${RANGE[*]}"; exit 1; }
           N=$(printf '%s\n' "$COMMITS" | grep -c . || true)
-          echo "checking $N commit(s) in $RANGE"
+          echo "checking $N commit(s) in ${RANGE[*]}"
           reg_principals=$(awk '!/^[[:space:]]*(#|$)/ {print $1}' "$ASF")
           shown() { # print an email only when it is public: a registry principal or a GitHub noreply
             if printf '%s\n' "$reg_principals" | grep -qxF -- "$1" || printf '%s' "$1" | grep -qE '@users\.noreply\.github\.com$|^noreply@github\.com$'; then

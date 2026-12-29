@@ -38,7 +38,7 @@ type NodeInfo struct {
 // portable across implementations: the same maxSize admits the same entries
 // regardless of the backing store.
 //
-// It MUST track waldb.entryRecordHeaderSize exactly. The two are separate
+// It must track waldb.entryRecordHeaderSize exactly. The two are separate
 // constants only because this package cannot import that one, so a layout
 // change has to move both: the WAL charges what it actually writes, and a
 // budget computed from a stale value here admits a different set of entries
@@ -91,7 +91,7 @@ type LogDB interface {
 	// stale snapshots in an Update are silently ignored.
 	//
 	// An Update whose first entry sits at or below the node's compaction
-	// floor is REFUSED with ErrEntriesBelowCompactionFloor, and the whole
+	// floor is refused with ErrEntriesBelowCompactionFloor, and the whole
 	// batch is rejected without storing any of it. Those indexes are already
 	// deleted, so honouring the write would replace the live suffix above the
 	// floor with entries nothing can serve; see the sentinel's documentation.
@@ -115,7 +115,7 @@ type LogDB interface {
 	//     maxSize. maxSize of 0 means unlimited. When the entries slice
 	//     passed in is empty, at least one entry is returned when any is
 	//     available, even if it alone exceeds maxSize; otherwise iteration
-	//     stops BEFORE the entry that would push the cumulative size past
+	//     stops before the entry that would push the cumulative size past
 	//     maxSize, so a non-empty slice whose size has used the budget gets
 	//     nothing appended and no error.
 	//   - low >= high returns (entries, size, nil) without touching store
@@ -135,7 +135,7 @@ type LogDB interface {
 	// matters more, because what a caller would be writing through into is the
 	// live log this replica serves to its followers and replays to itself on
 	// restart. See CopyEntryCmd. (The rule covers the entries a successful call
-	// APPENDS; on an error return the whole result must be discarded.)
+	// appends; on an error return the whole result must be discarded.)
 	IterateEntries(entries []Entry, size uint64, shardID uint64, replicaID uint64,
 		low uint64, high uint64, maxSize uint64) ([]Entry, uint64, error)
 
@@ -149,7 +149,7 @@ type LogDB interface {
 	// Used during recovery to initialize the LogReader's tracked range
 	// without loading all entries into memory.
 	//
-	// The returned length is the CONTIGUOUS span lastIndex-firstIndex+1.
+	// The returned length is the contiguous span lastIndex-firstIndex+1.
 	// Implementations must verify that the stored entry count matches that
 	// span and return ErrLogGapDetected on a mismatch: reporting a bare
 	// count over a holed range would make the caller compute a short
@@ -196,7 +196,7 @@ type LogDB interface {
 	// ErrClosed.
 	GetSnapshot(shardID uint64, replicaID uint64) (Snapshot, error)
 
-	// RemoveNodeData removes all data for the given node and RETIRES the
+	// RemoveNodeData removes all data for the given node and retires the
 	// (shardID, replicaID) pair: NodeRemoved reports it from then on, across
 	// restarts. Raft never lets a removed replica ID return — its term and
 	// vote are gone, so it could vote twice in one term — and the host refuses
@@ -269,13 +269,13 @@ type EpochAwareLogDB interface {
 // PerBarrierEpochAwareLogDB is an optional interface for LogDB
 // implementations that route different Raft shards to different at-rest
 // barriers (per-tenant WAL encryption). It exposes the minimum live WAL
-// epoch restricted to the records encrypted under a SINGLE barrier, so the
+// epoch restricted to the records encrypted under a single barrier, so the
 // snapshot pool can compute an independent DEK-purge floor per barrier:
 // purging barrier B's old DEKs must use min(B's snapshots, B's WAL records)
 // and must never be lowered or raised by another barrier's records.
 //
 // The barrier argument is an opaque handle (the same barrier value the caller
-// installed, typically a *seal.Barrier). Its dynamic value is NOT guaranteed
+// installed, typically a *seal.Barrier). Its dynamic value is not guaranteed
 // to be comparable, so implementations must never compare it with == or use
 // it as a map key: either panics when the value holds a slice, map or func.
 // Implementations match it with SameBarrier, the one identity rule: identity
@@ -293,12 +293,12 @@ type PerBarrierEpochAwareLogDB interface {
 	// MinLiveEpochForBarrier returns the minimum barrier encryption epoch
 	// across all live WAL records encrypted under the given barrier handle.
 	//
-	// The three return values form a fail-safe contract that callers MUST
+	// The three return values form a fail-safe contract that callers must
 	// honor before purging any DEK:
 	//
-	//   - known == false: this LogDB does NOT own / cannot attribute the
+	//   - known == false: this LogDB does not own / cannot attribute the
 	//     barrier (it stores no records under it, or cannot prove which of its
-	//     records belong to it). The epoch is meaningless and callers MUST NOT
+	//     records belong to it). The epoch is meaningless and callers must not
 	//     purge. This is the critical distinction from a true non-constraint:
 	//     an "unknown barrier" is indistinguishable from "zero live records"
 	//     in a two-value signature, and treating it as the latter over-purges.
@@ -311,22 +311,22 @@ type PerBarrierEpochAwareLogDB interface {
 	//     purged.
 	//
 	// The returned error is non-nil only when the value cannot be determined
-	// (e.g. the store is closed); callers MUST treat any error as fail-safe
+	// (e.g. the store is closed); callers must treat any error as fail-safe
 	// (do not purge), exactly like known == false.
 	MinLiveEpochForBarrier(barrier any) (epoch uint64, known bool, err error)
 }
 
 // BarrierShardEnumerator is an optional interface a per-barrier LogDB may
-// implement to report the COMPLETE, stable set of Raft shards whose records are
+// implement to report the complete, stable set of Raft shards whose records are
 // encrypted under a given barrier. The snapshot pool uses it to verify that its
 // per-barrier retained-snapshot scan covers every shard mapped to the barrier:
 // a shard that maps to the barrier but is not currently loaded in the engine
 // cannot have its retained snapshots scanned, so its (possibly older) snapshot
 // epochs would be silently dropped from the purge floor — over-purging the
-// SHARED barrier's DEKs and losing the data those snapshots still need to
+// shared barrier's DEKs and losing the data those snapshots still need to
 // decrypt. When a mapped shard is absent the pool fails safe (no purge).
 //
-// known is true ONLY when the barrier's shard set is a fixed, fully enumerable
+// known is true only when the barrier's shard set is a fixed, fully enumerable
 // set (e.g. a registered dedicated per-tenant barrier). It is false for a
 // barrier whose shard membership is open-ended (such as a shared/system barrier
 // that is the fallback for every non-dedicated shard) and for any barrier the
@@ -350,29 +350,28 @@ type BarrierShardEnumerator interface {
 // the user command inside it -- can be read off the machine's storage.
 //
 // It exists because "does this LogDB implement the per-barrier interfaces" is
-// NOT the same question as "is this LogDB encrypted". waldb.DB implements
+// not the same question as "is this LogDB encrypted". waldb.DB implements
 // PerBarrierEpochAwareLogDB whether or not it was opened WithBarrier, so a type
 // assertion accepts a store that writes every command to disk in cleartext. The
-// three states below are the smallest set that separates the two facts a caller
-// must not conflate: reaching durable storage at all, and being sealed once
-// there.
+// states below separate the two facts a caller must not conflate: reaching
+// durable storage at all, and being sealed once there.
 type AtRestProtection uint8
 
 const (
-	// AtRestUnprotected means records reach durable storage in cleartext, OR
-	// the implementation cannot prove they do not. It is the ZERO VALUE
+	// AtRestUnprotected means records reach durable storage in cleartext, or
+	// the implementation cannot prove they do not. It is the zero value
 	// deliberately: an implementation that says nothing must be read as
 	// unprotected, never as safe.
 	AtRestUnprotected AtRestProtection = iota
 
-	// AtRestNonDurable means this LogDB writes NOTHING to durable storage --
+	// AtRestNonDurable means this LogDB writes nothing to durable storage --
 	// every record lives in process memory and is lost on exit. There is no
 	// at-rest artifact to encrypt, so the at-rest guarantee holds vacuously.
 	AtRestNonDurable
 
 	// AtRestBarrierEncrypted means every record this LogDB writes to durable
 	// storage is encrypted under an at-rest barrier. It says nothing about
-	// WHICH barrier; that question belongs to
+	// which barrier; that question belongs to
 	// PerBarrierEpochAwareLogDB.MinLiveEpochForBarrier, which answers it by
 	// barrier identity.
 	AtRestBarrierEncrypted
@@ -383,12 +382,12 @@ const (
 	//
 	//   - a dedicated route, under the per-shard barrier that shard resolves
 	//     to (MinLiveEpochForBarrier answers known == true for it); or
-	//   - ONE host-wide route, written through a single barrier that may be in
+	//   - one host-wide route, written through a single barrier that may be in
 	//     plaintext mode, or through no barrier at all.
 	//
-	// It does NOT say any record is encrypted. It says the host-wide route is
+	// It does not say any record is encrypted. It says the host-wide route is
 	// the only place a cleartext record can be, so a host judges that route
-	// against the posture IT declared: under WithBarrier the route must write
+	// against the posture it declared: under WithBarrier the route must write
 	// through that very barrier (checked by identity), exactly as the default
 	// WAL does; under WithoutEncryption a plaintext route is what was declared;
 	// with neither there is nothing to accept it against, and it is refused.
@@ -420,7 +419,7 @@ func (p AtRestProtection) String() string {
 // how the records it holds are protected at rest. Hosts that require at-rest
 // encryption consult it before accepting a caller-supplied LogDB.
 //
-// The declaration is a CONTRACT ASSERTION, not a cryptographic proof: a host
+// The declaration is a contract assertion, not a cryptographic proof: a host
 // cannot verify another package's storage layer, so the only thing it can do is
 // require the implementation to state the guarantee and refuse the ones that do
 // not. That is why the missing-implementation case and the zero value both mean

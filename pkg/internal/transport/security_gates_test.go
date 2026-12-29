@@ -69,13 +69,8 @@ func (h *identityCapturingHandler) awaitIdentity(t *testing.T, d time.Duration) 
 // sender gate rests on.
 //
 // PeerAuth.Identity is what IsRemovedIdentity and the committed-sender check
-// consult; it is the fix for the msg.From quorum-forgery defect. Yet no test
-// asserted it was wired: all 41 PeerAuth references in this package's tests
-// are either `_ PeerAuth` in a handler signature or a literal `PeerAuth{}`
-// argument, so changing the construction site to `Identity: ""` left the suite
-// green. On a shard with committed identities that regression fails loudly, but
-// on an address-only shard it fails SILENTLY OPEN — a removed replica's
-// tombstone simply stops being enforced.
+// consult. The test sends a batch over a live mTLS connection and requires the
+// handler to receive the identity in the sender's certificate.
 //
 // The batch below carries an in-band From naming a DIFFERENT replica, so the
 // test also pins that the identity is taken from the connection rather than
@@ -111,13 +106,12 @@ func TestInboundPeerAuthCarriesConnectionIdentity(t *testing.T) {
 
 // TestListenerRefusesUnauthenticatedClients pins mandatory mTLS end to end.
 //
-// The existing coverage asserts on the struct FIELDS of the *tls.Config that
-// buildMTLSTLS returns — that ClientAuth is RequireAndVerifyClientCert, that
-// RootCAs is non-nil. That proves the config was built; it says nothing about
-// the config Start actually hands to Listen. Setting
-// serverTLS.ClientAuth = tls.NoClientCert at that call left every test in the
-// package passing, and no test anywhere dialled a live listener with a client
-// that genuinely lacks the property.
+// Asserting on the struct FIELDS of the *tls.Config that buildMTLSTLS returns
+// proves the config was built; it says nothing about the config Start actually
+// hands to Listen. This test dials a live listener with clients that lack a
+// required property and observes that none of their batches is delivered. It
+// does not isolate the check that stopped them: these clients trust another CA
+// than the listener's, so they can refuse the listener themselves.
 //
 // NOTE on the QUIC subtlety this test is built around: under TLS 1.3 the
 // CLIENT finishes its handshake before the server has verified the client
@@ -260,7 +254,7 @@ func peerVisibleCloseError(t *testing.T, conn *quic.Conn, timeout time.Duration)
 //
 // The phrase travels verbatim — quic-go's PackApplicationClose copies
 // ErrorMessage straight onto the wire, and only TLS-alert (crypto) closes have
-// their reason stripped — so "peer certificate revoked" was the readable answer
+// their reason stripped — so "peer certificate revoked" would be the readable answer
 // to a question the peer should have to work for. The precise verdict is still
 // logged locally at each close site; only the wire copy is removed.
 //

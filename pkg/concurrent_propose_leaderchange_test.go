@@ -21,6 +21,8 @@ import (
 	"sort"
 	"testing"
 	"time"
+
+	"github.com/jeremyhahn/go-quicraft/pkg/internal/engine"
 )
 
 // TestConcurrentPropose_LeaderChangeHitsEveryOutcomeClass forces each
@@ -33,13 +35,32 @@ import (
 //   - maybe: the leader's apply is held at a gate and proposals queue
 //     behind it (a host whose apply is held replicates no new entries);
 //     both followers are stopped, the leader steps down on CheckQuorum,
-//     and cancelling the held calls fails them MaybeApplied.
+//     and that leader loss fails the held calls MaybeApplied.
 //
 // The cluster is then drained and checked with the same bounds as the
 // workload test: the gate key, whose apply was reached, is applied exactly
 // once on every replica, and every other held proposal at most once, the
 // same number of times on every replica.
+//
+// Leadership can also move on its own on a loaded host. The acked proposals
+// find the leader again; once the single gate key has been proposed it cannot
+// be proposed again, so a leader lost before its apply is held ends that run,
+// checked with the same bounds (the gate key exactly once if its apply was
+// reached, at most once if not), and a new cluster starts over.
 func TestConcurrentPropose_LeaderChangeHitsEveryOutcomeClass(t *testing.T) {
+	const attempts = 5
+	for range attempts {
+		if concurrentProposeOutcomeRun(t) {
+			return
+		}
+	}
+	t.Fatalf("no leader kept its term until its apply was held, in %d clusters", attempts)
+}
+
+// concurrentProposeOutcomeRun is one run of
+// TestConcurrentPropose_LeaderChangeHitsEveryOutcomeClass on its own cluster.
+// It returns false when the leader lost its term before its apply was held.
+func concurrentProposeOutcomeRun(t *testing.T) bool {
 	c := newConcurrentProposeCluster(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -52,26 +73,38 @@ func TestConcurrentPropose_LeaderChangeHitsEveryOutcomeClass(t *testing.T) {
 	}
 	c.startShard(t, 1)
 	c.startShard(t, 2)
+	// The first leader can still lose its term just after the election. A
+	// proposal that fails for that reason is recorded (a may-commit key is
+	// checked later like any other), and the next attempt resolves the leader
+	// again and uses a fresh key.
+	const ackedWant, ackedAttempts = 4, 12
+	for attempt := 0; len(out.acked) < ackedWant; attempt++ {
+		if attempt == ackedAttempts {
+			t.Fatalf("%d of %d proposals were acknowledged in %d attempts", len(out.acked), ackedWant, ackedAttempts)
+		}
+		key := fmt.Sprintf("acked-%02d", attempt)
+		_, err := c.waitLeader(t).SyncPropose(ctx, concurrentProposeShard, []byte(key))
+		out.record(key, err)
+		if err != nil {
+			if !errors.Is(err, ErrNotLeader) {
+				t.Fatalf("SyncPropose(%s) at the leader: %v", key, err)
+			}
+			t.Logf("SyncPropose(%s) raced a leader change: %v", key, err)
+		}
+	}
+
+	// The gate holds the LEADER's apply, so the leader is read after the last
+	// acknowledgement. A host whose apply is held keeps heartbeating but
+	// replicates no new entry and never gets a TimeoutNow out, so neither an
+	// election nor a transfer moves leadership; losing the quorum does. The
+	// held calls wait at the old leader and can only learn that their outcome
+	// is unknown.
 	leader := c.waitLeader(t)
 	info, err := leader.ShardInfo(concurrentProposeShard)
 	if err != nil {
 		t.Fatalf("ShardInfo: %v", err)
 	}
 	leaderID := info.ReplicaID
-	// The gate holds the LEADER's apply. A host whose apply is held keeps
-	// heartbeating but replicates no new entry and never gets a TimeoutNow
-	// out, so neither an election nor a transfer moves leadership; losing
-	// the quorum does. The held calls wait at the old leader and can only
-	// learn that their outcome is unknown.
-	proposer := leader
-
-	for i := range 4 {
-		key := fmt.Sprintf("acked-%02d", i)
-		_, err := leader.SyncPropose(ctx, concurrentProposeShard, []byte(key))
-		if out.record(key, err); err != nil {
-			t.Fatalf("SyncPropose(%s) at a stable leader: %v", key, err)
-		}
-	}
 
 	const held = 8
 	heldCtx, cancelHeld := context.WithCancel(ctx)
@@ -82,7 +115,7 @@ func TestConcurrentPropose_LeaderChangeHitsEveryOutcomeClass(t *testing.T) {
 	// runs in the background. This is SyncPropose split at its submission:
 	// a refusal at Propose is recorded at once, as SyncPropose returns it.
 	propose := func(key string) {
-		rs, err := proposer.Propose(heldCtx, concurrentProposeShard, []byte(key))
+		rs, err := leader.Propose(heldCtx, concurrentProposeShard, []byte(key))
 		if err != nil {
 			results <- concurrentProposeResult{key, err}
 			return
@@ -95,10 +128,50 @@ func TestConcurrentPropose_LeaderChangeHitsEveryOutcomeClass(t *testing.T) {
 	}
 	c.gate.arm(leaderID)
 	propose(concurrentProposeGateKey)
+	lost := false
 	select {
 	case <-c.gate.reached:
+		info, err := leader.ShardInfo(concurrentProposeShard)
+		if err != nil {
+			t.Fatalf("ShardInfo: %v", err)
+		}
+		if !info.IsLeader {
+			lost = true
+			c.gate.open()
+			r := <-results
+			out.record(r.key, r.err)
+		}
+	case r := <-results:
+		// Nothing has opened the gate, so the call can only have failed.
+		if !errors.Is(r.err, ErrNotLeader) {
+			t.Fatalf("gated proposal at replica %d returned %v before its apply was held", leaderID, r.err)
+		}
+		lost = true
+		out.record(r.key, r.err)
 	case <-ctx.Done():
 		t.Fatalf("replica %d never reached the gated apply", leaderID)
+	}
+	if lost {
+		t.Logf("replica %d lost its term before its apply was held; starting over with a new cluster", leaderID)
+		for key, err := range out.failed {
+			t.Errorf("SyncPropose(%s): %v", key, err)
+		}
+		concurrentProposeVerify(ctx, t, c, out, []string{concurrentProposeGateKey})
+		// The select takes either branch when the apply was reached and the
+		// call has also failed, so the branch does not say whether the gate
+		// key was committed. The verify restarted every host with the gate
+		// open, so no apply from before the restart can still reach it.
+		select {
+		case <-c.gate.reached:
+			concurrentProposeGateKeyAppliedOnce(t, c)
+		default:
+		}
+		for i, h := range c.hosts {
+			if err := h.Close(); err != nil {
+				t.Errorf("Close[%d]: %v", i, err)
+			}
+		}
+		return false
 	}
 	heldKeys := []string{concurrentProposeGateKey}
 	for i := range held {
@@ -152,22 +225,47 @@ func TestConcurrentPropose_LeaderChangeHitsEveryOutcomeClass(t *testing.T) {
 	for key, err := range out.failed {
 		t.Errorf("SyncPropose(%s): %v", key, err)
 	}
-	if len(out.acked) == 0 || len(out.maybe) == 0 || len(out.refused) == 0 {
-		t.Fatalf("outcome classes hit: acked=%d maybe=%d refused=%d, want every class at least once",
-			len(out.acked), len(out.maybe), len(out.refused))
+	// Only the held proposals count for the maybe class: one of the acked
+	// attempts can land there too when it races a leader change.
+	heldMaybe := 0
+	for _, key := range heldKeys {
+		if _, ok := out.maybe[key]; ok {
+			heldMaybe++
+		}
+	}
+	if len(out.acked) == 0 || heldMaybe == 0 || len(out.refused) == 0 {
+		t.Fatalf("outcome classes hit: acked=%d held maybe=%d refused=%d, want every class at least once",
+			len(out.acked), heldMaybe, len(out.refused))
 	}
 
-	barrierKey, barriers, want := concurrentProposeDrain(ctx, t, c, out)
-	concurrentProposeCheckPreRestart(t, c, out)
-	at, hashes := concurrentProposeConverge(ctx, t, c.hosts, want)
-	concurrentProposeCheck(t, c, out, barrierKey, barriers)
-	concurrentProposeSameCount(t, c, heldKeys)
-	// The gate key reached the old leader's apply, so it was committed.
+	concurrentProposeVerify(ctx, t, c, out, heldKeys)
+	concurrentProposeGateKeyAppliedOnce(t, c)
+	return true
+}
+
+// concurrentProposeGateKeyAppliedOnce fails the test unless every replica
+// applied the gate key exactly once. It holds only for a run whose gate was
+// reached: the key was then in the leader's apply, so it was committed. Call
+// it after concurrentProposeVerify, once the replicas have converged.
+func concurrentProposeGateKeyAppliedOnce(t *testing.T, c *concurrentProposeCluster) {
+	t.Helper()
 	for id := uint64(1); id <= 3; id++ {
 		if n := c.machine(id).snapshot()[concurrentProposeGateKey]; n != 1 {
 			t.Errorf("replica %d applied committed gate key %d times, want 1", id, n)
 		}
 	}
+}
+
+// concurrentProposeVerify drains the cluster and checks every recorded
+// outcome against what the replicas applied: each class within its bound,
+// keys the same number of times on every replica, and equal state hashes.
+func concurrentProposeVerify(ctx context.Context, t *testing.T, c *concurrentProposeCluster, out *proposeOutcomes, keys []string) {
+	t.Helper()
+	barrierKey, barriers, want := concurrentProposeDrain(ctx, t, c, out)
+	concurrentProposeCheckPreRestart(t, c, out)
+	at, hashes := concurrentProposeConverge(ctx, t, c.hosts, want)
+	concurrentProposeCheck(t, c, out, barrierKey, barriers)
+	concurrentProposeSameCount(t, c, keys)
 	if hashes[0] != hashes[1] || hashes[0] != hashes[2] {
 		t.Fatalf("replica state hashes differ at index %d: %v", at, hashes)
 	}
@@ -235,8 +333,7 @@ func concurrentProposeProbeReachedStoppedLeader(t *testing.T, c *concurrentPropo
 // TestConcurrentPropose_ProposalToStoppedFormerLeader is the regression for
 // a proposal forwarded to a leader that is gone by the time the replicas are
 // compared (#928 review, finding 1). No test hook delays a single forwarded
-// message (the only hook is testHookTryRecycle, pkg/requeststate.go; HostOptions
-// inject no transport), so the leader's host is stopped instead: a follower
+// message, so the leader's host is stopped instead: a follower
 // that still names it forwards the proposals to it, the survivors elect a new
 // leader, and the drain's restart brings the stopped host back from its WAL.
 // Each orphaned proposal is then applied at most once, the same number of
@@ -258,10 +355,14 @@ func TestConcurrentPropose_ProposalToStoppedFormerLeader(t *testing.T) {
 		leader   *Host
 		leaderID uint64
 		proposer *Host
+		other    *Host
+		otherID  uint64
+		pns      *nodeState
+		pnode    *engine.Node
 	)
 	for attempt := 0; ; attempt++ {
 		if attempt == 5 {
-			t.Fatal("no proposal through a follower was acknowledged in 5 attempts")
+			t.Fatal("no proposal through a follower was acknowledged, with the proposer frozen naming its leader, in 5 attempts")
 		}
 		leader = c.waitLeader(t)
 		info, err := leader.ShardInfo(concurrentProposeShard)
@@ -294,42 +395,56 @@ func TestConcurrentPropose_ProposalToStoppedFormerLeader(t *testing.T) {
 		key := fmt.Sprintf("acked-%02d", attempt)
 		_, err = proposer.SyncPropose(ctx, concurrentProposeShard, []byte(key))
 		out.record(key, err)
-		if err == nil {
+		if err != nil {
+			if !MaybeApplied(err) && !errors.Is(err, ErrNotLeader) {
+				t.Fatalf("SyncPropose(%s) through a follower: %v", key, err)
+			}
+			t.Logf("SyncPropose(%s) through a follower raced a leader change: %v", key, err)
+			continue
+		}
+
+		// The election is held behind a gate until a probe handoff is recorded.
+		// The third replica is paused, so it neither campaigns nor votes and no
+		// survivor can win a quorum. The proposer's engine node is paused, so its
+		// raft clock is frozen as a follower of the leader while the probes
+		// queue; the host still admits them, and a resumed follower keeps the
+		// leader it knew (raft.Peer.RejoinAfterPause). Neither the leader's
+		// shutdown nor scheduling can then elect a replacement before a probe is
+		// forwarded to the stopped leader.
+		//
+		// The leader can still change between the acknowledgement and the
+		// pause; the attempt then resumes both replicas and resolves the
+		// leader again.
+		otherID = 6 - leaderID - follower
+		other = c.hosts[otherID-1]
+		if err := other.PauseShard(ctx, concurrentProposeShard); err != nil {
+			t.Fatalf("PauseShard(replica %d): %v", otherID, err)
+		}
+		pns, err = proposer.getNode(concurrentProposeShard)
+		if err != nil {
+			t.Fatalf("getNode: %v", err)
+		}
+		pnode = proposer.engine.GetNode(concurrentProposeShard)
+		if pnode == nil {
+			t.Fatal("the proposer has no engine node")
+		}
+		proposer.engine.BeginPause(pnode)
+		if err := proposer.engine.AwaitPause(ctx, pnode); err != nil {
+			t.Fatalf("AwaitPause: %v", err)
+		}
+		// The view and the proposer's Raft must both name the leader: a
+		// resumed follower forwards through its Raft's leader.
+		got := pns.leaderID.Load()
+		raftLeader, _ := pnode.LeaderAndTerm()
+		if got == leaderID && raftLeader == leaderID {
 			break
 		}
-		if !MaybeApplied(err) && !errors.Is(err, ErrNotLeader) {
-			t.Fatalf("SyncPropose(%s) through a follower: %v", key, err)
+		t.Logf("the proposer named leader %d (view) and %d (Raft), not %d, when its clock froze; resuming and resolving the leader again",
+			got, raftLeader, leaderID)
+		proposer.engine.ResumeNode(pnode)
+		if err := other.ResumeShard(ctx, concurrentProposeShard); err != nil {
+			t.Fatalf("ResumeShard(replica %d): %v", otherID, err)
 		}
-		t.Logf("SyncPropose(%s) through a follower raced a leader change: %v", key, err)
-	}
-
-	// The election is held behind a gate until a probe handoff is recorded.
-	// The third replica is paused, so it neither campaigns nor votes and no
-	// survivor can win a quorum. The proposer's engine node is paused, so its
-	// raft clock is frozen as a follower of the leader while the probes
-	// queue; the host still admits them, and a resumed follower keeps the
-	// leader it knew (raft.Peer.RejoinAfterPause). Neither the leader's
-	// shutdown nor scheduling can then elect a replacement before a probe is
-	// forwarded to the stopped leader.
-	otherID := 6 - leaderID - (leaderID%3 + 1)
-	other := c.hosts[otherID-1]
-	if err := other.PauseShard(ctx, concurrentProposeShard); err != nil {
-		t.Fatalf("PauseShard(replica %d): %v", otherID, err)
-	}
-	pns, err := proposer.getNode(concurrentProposeShard)
-	if err != nil {
-		t.Fatalf("getNode: %v", err)
-	}
-	pnode := proposer.engine.GetNode(concurrentProposeShard)
-	if pnode == nil {
-		t.Fatal("the proposer has no engine node")
-	}
-	proposer.engine.BeginPause(pnode)
-	if err := proposer.engine.AwaitPause(ctx, pnode); err != nil {
-		t.Fatalf("AwaitPause: %v", err)
-	}
-	if got := pns.leaderID.Load(); got != leaderID {
-		t.Fatalf("the proposer named leader %d, not %d, when its clock froze", got, leaderID)
 	}
 	const orphans = 8
 	// The probes' context stays alive until a leader-change result arrives:
@@ -430,13 +545,6 @@ func TestConcurrentPropose_ProposalToStoppedFormerLeader(t *testing.T) {
 		t.Errorf("SyncPropose(%s): %v", key, err)
 	}
 
-	barrierKey, barriers, want := concurrentProposeDrain(ctx, t, c, out)
-	concurrentProposeCheckPreRestart(t, c, out)
-	at, hashes := concurrentProposeConverge(ctx, t, c.hosts, want)
-	concurrentProposeCheck(t, c, out, barrierKey, barriers)
-	concurrentProposeSameCount(t, c, keys)
+	concurrentProposeVerify(ctx, t, c, out, keys)
 	concurrentProposeProbeReachedStoppedLeader(t, c, out, keys, leaderID)
-	if hashes[0] != hashes[1] || hashes[0] != hashes[2] {
-		t.Fatalf("replica state hashes differ at index %d: %v", at, hashes)
-	}
 }

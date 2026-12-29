@@ -24,7 +24,8 @@ import (
 // TestIntegration_DB_QueryRaftLog verifies that QueryRaftLog returns
 // committed Raft log entries via the async RequestState pattern. After
 // proposing entries, the test queries a range of log indices and verifies
-// the entries have correct Index and Cmd fields.
+// the entries have non-zero, increasing Index fields that match the
+// reported range.
 func TestIntegration_DB_QueryRaftLog(t *testing.T) {
 	cluster := newDBTestCluster(t, 3)
 	defer cluster.close()

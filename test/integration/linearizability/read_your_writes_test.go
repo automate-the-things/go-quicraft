@@ -30,17 +30,19 @@ import (
 
 // staleRead is one read-your-writes violation with everything needed to
 // attribute it: which host served the read, what read index the leader
-// confirmed, what the serving state machine had applied when the read was
-// released to Lookup, and where the value it returned came from.
+// confirmed, what the serving state machine had applied just before the read
+// was released to Lookup, and where the value it returned came from. It also
+// records a false acknowledgement, which has no read: readIndex, smApplied and
+// hostApplied are then zero.
 type staleRead struct {
 	client, host int
 	replica      uint64
 	key          string
 	wrote        uint64 // index of the client's own acknowledged put
 	readIndex    uint64 // the index the leader confirmed for this read
-	smApplied    uint64 // the serving SM's applied marker when the read completed
-	hostApplied  uint64 // the host's applied marker (ShardInfo) at the same moment
-	observed     uint64 // index of the write that produced the value returned
+	smApplied    uint64 // the serving SM's applied marker just before the Lookup
+	hostApplied  uint64 // the host's applied marker (ShardInfo), sampled right after smApplied
+	observed     uint64 // index of the write that produced the value returned; in a false acknowledgement, the leader's applied marker before the put
 	value        string
 	leader       int
 }
@@ -105,7 +107,7 @@ func TestSoak_RollingRestart_ReadYourWrites(t *testing.T) {
 
 	// pickHost returns the host a read or write goes to and its index. An
 	// even client goes leader-first, the soak's choice, falling back to the
-	// live host after `turn` in rotation. An odd client is PINNED to one host
+	// first live host from `turn` on in rotation. An odd client is PINNED to one host
 	// and keeps knocking while it is down or restarting: a restarted replica
 	// replays its whole log before it is caught up, and the proposals it
 	// accepts during that replay are the ones a previous incarnation's keys
@@ -158,8 +160,8 @@ func TestSoak_RollingRestart_ReadYourWrites(t *testing.T) {
 					continue
 				}
 
-				// Write. The leader's applied marker BEFORE the write begins
-				// bounds every entry that existed then: an acknowledgement
+				// Write. Every index up to the leader's applied marker BEFORE
+				// the write begins already holds an entry: an acknowledgement
 				// carrying an index at or below it is another entry's result
 				// handed to this caller -- a false acknowledgement --
 				// and is recorded as such, since the value's provenance alone
@@ -204,7 +206,7 @@ func TestSoak_RollingRestart_ReadYourWrites(t *testing.T) {
 				lastWrote = wrote
 
 				// Read, taken apart the way SyncRead does it so the markers can be
-				// sampled at the exact moment the read is released to Lookup.
+				// sampled just before the read is released to Lookup.
 				host, hostIdx = pickHost(clientID, turn)
 				if host == nil {
 					continue

@@ -301,9 +301,8 @@ func TestModuleDownloadRunsWithoutCredentials(t *testing.T) {
 // ---------------------------------------------------------------------------
 // .devcontainer/.env is the single place credentials live.
 //
-// The compose services take the build secret from it and carry the same four
-// variables at run time, so `go` inside a container rewrites
-// github.com/jeremyhahn/* to the forge for anything it fetches later. The
+// The Makefile passes it to the image builds as the gomodauth BuildKit secret;
+// the compose services carry no credentials. The
 // committed .env.example documents the format; its values must be
 // placeholders and its lines must read identically to sh (the build secret is
 // sourced), to compose and to `docker run --env-file` (which takes quotes

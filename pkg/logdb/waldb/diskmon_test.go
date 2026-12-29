@@ -25,7 +25,7 @@ import (
 )
 
 // mockDiskUsage returns a DiskUsageFunc that reports a controllable
-// usage value. The returned atomic pointer allows tests to change the
+// usage value. The atomic pointer it is given allows tests to change the
 // reported usage between calls.
 func mockDiskUsage(usedBytes *atomic.Uint64) DiskUsageFunc {
 	return func(dir string) (uint64, error) {
