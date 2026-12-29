@@ -25,10 +25,36 @@ import (
 
 	dragonboat "github.com/jeremyhahn/go-quicraft/contrib/dragonboat"
 	dbConfig "github.com/jeremyhahn/go-quicraft/contrib/dragonboat/config"
-	quicraft "github.com/jeremyhahn/go-quicraft/pkg"
 )
 
-// TestIntegration_DB_LeaderCrashDuringSnapshot verifies the remaining nodes elect a leader and keep committed data when the leader stops right after a snapshot request returns.
+// snapshotShard1 requests a snapshot of shard 1 on nh and returns the index of
+// the completed snapshot. It asks again, for defaultTimeout at most, while
+// another snapshot holds the shard's slot or every snapshot worker is busy.
+// Any other error is final, and so is the last one when the time is up.
+func snapshotShard1(t *testing.T, nh *dragonboat.NodeHost) (uint64, error) {
+	t.Helper()
+
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+	defer cancel()
+	retry := time.NewTicker(100 * time.Millisecond)
+	defer retry.Stop()
+	for {
+		index, err := nh.SyncRequestSnapshot(ctx, 1, dragonboat.DefaultSnapshotOption)
+		if !errors.Is(err, dragonboat.ErrSnapshotInProgress) && !errors.Is(err, dragonboat.ErrSystemBusy) {
+			return index, err
+		}
+		t.Logf("snapshot request has to wait: %v", err)
+		select {
+		case <-ctx.Done():
+			return 0, err
+		case <-retry.C:
+		}
+	}
+}
+
+// TestIntegration_DB_LeaderCrashDuringSnapshot verifies the remaining nodes
+// elect a leader and keep committed data when the leader stops right after it
+// completed a requested snapshot.
 func TestIntegration_DB_LeaderCrashDuringSnapshot(t *testing.T) {
 	cluster := newDBTestCluster(t, 3)
 	defer cluster.close()
@@ -51,41 +77,28 @@ func TestIntegration_DB_LeaderCrashDuringSnapshot(t *testing.T) {
 	verifyAllData(t, cluster, trackers, 1, preData)
 	t.Logf("25 pre-crash entries verified on all nodes")
 
-	// Request a snapshot on the leader and wait for the request to return;
-	// the leader is stopped right after. If the leadership moves in between,
-	// the request goes to the new leader before that one is stopped.
-	requestSnapshot := func(idx int) {
-		leaderHost := cluster.hosts[idx]
-		var snapshotRequested bool
-		for attempt := range 5 {
-			snapCtx, snapCancel := context.WithTimeout(context.Background(), 2*time.Second)
-			_, snapErr := leaderHost.SyncRequestSnapshot(snapCtx, 1, dragonboat.DefaultSnapshotOption)
-			snapCancel()
-			if snapErr == nil {
-				snapshotRequested = true
-				break
-			}
-			if errors.Is(snapErr, quicraft.ErrSnapshotInProgress) {
-				t.Logf("snapshot in progress, retrying (attempt %d/5)", attempt+1)
-				retryTimer := time.NewTimer(500 * time.Millisecond)
-				<-retryTimer.C
-				retryTimer.Stop()
-				continue
-			}
-			// Snapshot may fail for transient reasons; proceed with the crash
-			// regardless since the test is about crash recovery.
-			t.Logf("snapshot request returned error (attempt %d): %v", attempt+1, snapErr)
-			break
-		}
-		if snapshotRequested {
-			t.Logf("snapshot requested on leader node[%d]", idx)
-		} else {
-			t.Logf("snapshot request did not succeed; proceeding with leader crash anyway")
-		}
+	// Snapshot the leader and stop it once the snapshot is complete. If the
+	// leadership moves in between, stopLeader comes back with the next leader,
+	// so the outcome is kept by node and checked for the one that stopped.
+	type snapshotOutcome struct {
+		index uint64
+		err   error
 	}
-
-	// Stop/close the leader host right after the request to simulate a crash.
+	snapshots := make(map[int]snapshotOutcome)
+	requestSnapshot := func(idx int) {
+		index, err := snapshotShard1(t, cluster.hosts[idx])
+		if errors.Is(err, dragonboat.ErrRejected) && snapshots[idx].index != 0 {
+			t.Logf("node[%d] has applied nothing since its snapshot at index %d", idx, snapshots[idx].index)
+			return
+		}
+		snapshots[idx] = snapshotOutcome{index, err}
+		t.Logf("snapshot request on leader node[%d]: index %d, error %v", idx, index, err)
+	}
 	oldLeaderIdx, oldTerm := stopLeader(t, cluster, snapshotCfg, requestSnapshot)
+	if got := snapshots[oldLeaderIdx]; got.err != nil || got.index == 0 {
+		t.Fatalf("node[%d] stopped as the leader of term %d without a completed snapshot: index %d, error %v",
+			oldLeaderIdx, oldTerm, got.index, got.err)
+	}
 
 	// Wait for a new leader to be elected among the surviving nodes.
 	newLeaderIdx := waitForSuccessor(t, cluster, oldLeaderIdx, oldTerm)
