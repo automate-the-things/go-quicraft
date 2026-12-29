@@ -782,7 +782,6 @@ func TestHookErrorThatPanicsKeepsTheRotation(t *testing.T) {
 	}
 }
 
-// failingOpenSealed is a root key that cannot be opened; it counts the tries.
 // rotationFailures are the ways a value of the embedder's code reaches a log
 // record of Rotate. arm makes the barrier meet value there.
 var rotationFailures = []struct {
@@ -1113,6 +1112,7 @@ func TestReleaseSealedWarnsOffTheCaller(t *testing.T) {
 	}
 }
 
+// failingOpenSealed is a root key that cannot be opened; it counts the tries.
 type failingOpenSealed struct {
 	enclave.Sealed
 	opens *int

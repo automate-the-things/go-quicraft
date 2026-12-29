@@ -992,9 +992,10 @@ func writeRecord(write func()) {
 
 // recordLocked takes a log record of a method that holds the lock. write must
 // read no state of the barrier but b.config, which nothing changes after
-// NewBarrier: it runs later and without the lock, on the calling goroutine once runLocked released the lock, or through
-// supervise.LogContained in a method that does not use runLocked. The records of
-// one call keep their order. The caller must hold b.mu (write lock).
+// NewBarrier: it runs later and without the lock, on the calling goroutine once
+// runLocked released the lock, or through supervise.LogContained in a method that
+// does not use runLocked. The records of one call keep their order. The caller
+// must hold b.mu (write lock).
 func (b *Barrier) recordLocked(write func()) {
 	if b.holdRecords {
 		b.heldRecords = append(b.heldRecords, write)
