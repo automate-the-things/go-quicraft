@@ -1000,10 +1000,6 @@ func requireSession(session *dbClient.Session) error {
 // ErrRejected, the same outcome dragonboat gives for a session a shard
 // will not honor.
 //
-// The comparison is against the UNCONVERTED quicraft ShardInfo, so it uses
-// quicraft's numbering (proto.OnDiskStateMachine == 2), not the
-// dragonboat-numbered statemachine.OnDiskStateMachine (== 3).
-//
 // A failed shard lookup is returned, translated: without the shard's state
 // machine type the rule cannot be checked, and it is the same error the
 // caller's proposal would have met, reported before any work starts, as
@@ -1016,7 +1012,16 @@ func (nh *NodeHost) requireNoOPSessionOnDisk(session *dbClient.Session) error {
 	if err != nil {
 		return translateError(err)
 	}
-	if info.StateMachineType == proto.OnDiskStateMachine {
+	return checkSessionOnDisk(session, info)
+}
+
+// checkSessionOnDisk is the rule of requireNoOPSessionOnDisk for a caller that
+// already has the shard's info. The comparison is against the UNCONVERTED
+// quicraft ShardInfo, so it uses quicraft's numbering
+// (proto.OnDiskStateMachine == 2), not the dragonboat-numbered
+// statemachine.OnDiskStateMachine (== 3).
+func checkSessionOnDisk(session *dbClient.Session, info *quicraft.ShardInfo) error {
+	if info.StateMachineType == proto.OnDiskStateMachine && !session.IsNoOPSession() {
 		return ErrRejected
 	}
 	return nil
@@ -1116,11 +1121,14 @@ func (nh *NodeHost) ProposeSession(session *dbClient.Session, timeout time.Durat
 	}
 
 	// Surface shard lookup failures synchronously, matching dragonboat's
-	// getShard check before the proposal is started.
-	if _, err := nh.host.ShardInfo(session.ShardID); err != nil {
+	// getShard check before the proposal is started. The on-disk rule uses
+	// the same answer: a second lookup could meet a stop that came after the
+	// first, and fail a call whose shard was found.
+	info, err := nh.host.ShardInfo(session.ShardID)
+	if err != nil {
 		return nil, translateError(err)
 	}
-	if err := nh.requireNoOPSessionOnDisk(session); err != nil {
+	if err := checkSessionOnDisk(session, info); err != nil {
 		return nil, err
 	}
 
@@ -1128,24 +1136,7 @@ func (nh *NodeHost) ProposeSession(session *dbClient.Session, timeout time.Durat
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 
 	if inner.SeriesID() == quicraft.SeriesIDForRegister {
-		// Register the caller's session through Raft, preserving its
-		// original client ID. RegisterSession honors ctx, which Release
-		// cancels, so the goroutine cannot outlive the caller's interest.
-		return newAsyncOpRequestState(cancel, func() RequestResult {
-			registered, err := nh.host.RegisterSession(ctx, inner)
-			if err != nil {
-				return nh.registrationFailure(inner.ShardID(), err)
-			}
-			// Atomically swap the inner quicraft session pointer so
-			// concurrent readers never observe a partially written
-			// struct. ShardID is invariant (same shard), so only the
-			// inner pointer needs updating.
-			session.SwapInner(registered)
-			return RequestResult{
-				inner: quicraft.RequestResult{Value: session.ClientID()},
-				code:  RequestCompleted,
-			}
-		}), nil
+		return nh.registerAsync(ctx, cancel, session, nh.host.RegisterSession), nil
 	}
 
 	// Close/unregister the session.
@@ -1155,6 +1146,35 @@ func (nh *NodeHost) ProposeSession(session *dbClient.Session, timeout time.Durat
 		return nil, translateError(err)
 	}
 	return wrapShardRequestState(rs, session.ShardID, cancel, nh.config.NotifyCommit), nil
+}
+
+// registerAsync registers the caller's session through Raft in a goroutine of
+// its own, preserving its original client ID, and delivers the outcome through
+// the returned RequestState. register is Host.RegisterSession; a test passes
+// its own to order a stop inside the registration. It must honor ctx, which
+// Release cancels, so the goroutine cannot outlive the caller's interest.
+func (nh *NodeHost) registerAsync(
+	ctx context.Context,
+	cancel context.CancelFunc,
+	session *dbClient.Session,
+	register func(context.Context, *quicraft.Session) (*quicraft.Session, error),
+) *RequestState {
+	inner := session.Inner()
+	return newAsyncOpRequestState(cancel, func() RequestResult {
+		registered, err := register(ctx, inner)
+		if err != nil {
+			return nh.registrationFailure(inner.ShardID(), err)
+		}
+		// Atomically swap the inner quicraft session pointer so
+		// concurrent readers never observe a partially written
+		// struct. ShardID is invariant (same shard), so only the
+		// inner pointer needs updating.
+		session.SwapInner(registered)
+		return RequestResult{
+			inner: quicraft.RequestResult{Value: session.ClientID()},
+			code:  RequestCompleted,
+		}
+	})
 }
 
 // registrationFailure is the result of a session registration on shardID that
