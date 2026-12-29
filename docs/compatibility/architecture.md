@@ -304,7 +304,10 @@ under the rules of questions 2 to 5.
 1. **How does a break ship?** As a MAJOR under a new `/vN` module path, and
    every layer of the walk changes its imports. A format bump that keeps the
    read window of question 2 and the upgrade window of question 3 is not a break
-   and ships as MINOR; one that drops either window is MAJOR. *Why:* the
+   and ships as MINOR; one that drops either window is MAJOR. One exception: a
+   security fix may break a public surface within a MAJOR, only when no
+   compatible fix exists. The project owner approves each case, and the release
+   notes name the break, the reason and what to use instead. *Why:* the
    [Go modules reference](https://go.dev/ref/mod) requires packages with one
    import path to stay backward compatible, and a `/vN` suffix from v2.
 2. **How many prior layouts does a release read?** Exactly one prior MINOR: a
@@ -352,7 +355,10 @@ under the rules of questions 2 to 5.
    chunk or segment framing changes. *Why:* a record change bumping the framing
    version would put every record type behind one switch.
 8. **Which event starts this policy?** The `v1.1.0` tag. A plain `vX.Y.Z` is
-   always production; every `-rc.N` and `-alpha` before it is a pre-release.
+   always production; every `-rc.N` and `-alpha` before it is a pre-release. A
+   release candidate may still change or break the exported Go API; between
+   candidates the disk and wire formats follow
+   [Format versioning](#format-versioning).
 
 ## Node identities are mandatory
 
