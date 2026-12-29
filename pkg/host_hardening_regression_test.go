@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
+	"github.com/jeremyhahn/go-quicraft/pkg/internal/engine"
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
 )
 
@@ -70,16 +71,26 @@ func TestRequestConfigChange_RollbackRestoresPriorAddress(t *testing.T) {
 	// and the rollback under test never runs.
 	seedCtx, seedCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer seedCancel()
+	//
+	// Replica 3 joins as an observer first, while an add still commits, and is
+	// replicated to under its own address from then on.
+	if err := h.SyncRequestAddObserver(seedCtx, shardID, observerID, observerAddr, 0); err != nil {
+		t.Fatalf("SyncRequestAddObserver: %v", err)
+	}
 	addAbsentVoter(seedCtx, t, h, shardID, 2, "127.0.0.1:7001")
 
-	// The observer is already replicating under its own address.
-	h.registry.Register(shardID, observerID, observerAddr)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	// The observer acknowledges everything that is committed, so the leader
+	// finds it caught up and appends its promotion. That entry cannot commit:
+	// it needs both voters, replica 2 does not exist, and the acknowledgement
+	// of an observer does not count towards the quorum.
+	standInReplica(t, h, shardID, observerID)
+	ctx, cancel := context.WithTimeout(context.Background(), addVoterWait)
 	defer cancel()
-	rs, err := h.RequestAddNode(ctx, shardID, observerID, promotedAddr, 0)
-	if err != nil {
-		t.Fatalf("RequestAddNode: %v", err)
+	node := h.engine.GetNode(shardID)
+	rs := requestPromotionInLog(ctx, t, h, node, observerID, promotedAddr)
+	_, last := node.LogReader().IndexRange()
+	if committed := node.CommittedIndex(); committed >= last {
+		t.Fatalf("the promotion at index %d is committed (index %d)", last, committed)
 	}
 
 	// Guard the premise: the entry must still be uncommitted, or the
@@ -112,6 +123,36 @@ func TestRequestConfigChange_RollbackRestoresPriorAddress(t *testing.T) {
 	}
 	if got != observerAddr {
 		t.Fatalf("address after rollback = %q, want the prior %q", got, observerAddr)
+	}
+}
+
+// requestPromotionInLog asks for the promotion of replicaID, an observer of
+// node's shard, to a voter at addr and returns the request once its entry is
+// the last one in the log.
+func requestPromotionInLog(ctx context.Context, t *testing.T, h *Host, node *engine.Node, replicaID uint64, addr string) *RequestState {
+	t.Helper()
+	for {
+		rs, err := h.RequestAddNode(ctx, node.ShardID(), replicaID, addr, 0)
+		if err != nil {
+			t.Fatalf("RequestAddNode: %v", err)
+		}
+		for ended := false; !ended; {
+			_, last := node.LogReader().IndexRange()
+			entries, err := node.LogReader().GetRangeCopy(last, last+1, 1<<20)
+			if err == nil && len(entries) == 1 && entries[0].Key == rs.key {
+				return rs
+			}
+			select {
+			case res := <-rs.ResultC():
+				// The ticks of a loaded machine can outrun the stand-in.
+				if !errors.Is(res.Err, ErrCatchUp) {
+					t.Fatalf("the promotion ended before it was in the log: %v", res.Err)
+				}
+				ended = true
+			case <-time.After(time.Millisecond):
+			}
+		}
+		rs.Release()
 	}
 }
 
