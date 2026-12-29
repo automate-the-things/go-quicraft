@@ -275,7 +275,9 @@ vote history was removed with its data.
 ## Recover a damaged segment
 
 On open, the store cuts off an interrupted write at the end of the last
-segment. Nothing in such a write was ever acknowledged. It never discards
+segment. Nothing in such a write was ever acknowledged. It syncs the directory
+first; if that fails, the open fails with a `*waldb.DirSyncError` and nothing is
+cut. Fix the disk fault and open again. The store never discards
 acknowledged data on its own: when it finds damage it cannot explain as an
 interrupted write, it refuses to open and says why:
 
@@ -330,7 +332,10 @@ Two consequences to plan for:
   `logdb.ErrLogGapDetected`, and applies nothing. Restore that replica from a
   backup, or from an exported snapshot ([snapshots](../snapshots/user.md)) whose
   index is at or above the index the log is compacted to; otherwise replace it
-  with a new replica. An exported snapshot below that index is imported without
+  with a new replica. The error reports only a lower bound of that index (the
+  snapshot index + 1); to read the exact index, open the stopped node's WAL with
+  `waldb.Open` and call `(*waldb.DB).CompactedTo(shardID, replicaID)` before you
+  choose the snapshot to import. An exported snapshot below that index is imported without
   an error, but the next start is refused again. The import refuses to overwrite
   a snapshot directory it did not create, so remove the directory a lost
   snapshot record named before importing a snapshot at the same index.

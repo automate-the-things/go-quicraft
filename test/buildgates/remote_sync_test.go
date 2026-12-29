@@ -33,21 +33,17 @@ bin=$HOME/go/bin/${name%%@*}
 mkdir -p "$HOME/go/bin" && : >"$bin" && chmod +x "$bin"
 `
 
-// remoteFakeCurl writes an install script to the -o file or stdout. The script
-// puts trivy into the directory after -b. FAKE_FAIL names the step that fails:
-// the download or the script it delivers.
+// remoteFakeCurl fails when FAKE_FAIL is download.
 const remoteFakeCurl = `#!/bin/sh
 [ "$FAKE_FAIL" != download ] || exit 22
-out=/dev/stdout
-while [ $# -gt 0 ]; do
-	[ "$1" != -o ] || out=$2
-	shift
-done
-if [ "$FAKE_FAIL" = installer ]; then
-	echo 'exit 1'
-else
-	echo 'mkdir -p "$2" && : >"$2/trivy" && chmod +x "$2/trivy"'
-fi >"$out"
+`
+
+// remoteFakeTrivyInstall stands in for scripts/install-trivy.sh. FAKE_FAIL
+// names the step that fails: the download or the install after it.
+const remoteFakeTrivyInstall = `set -e
+curl
+[ "$FAKE_FAIL" != installer ]
+mkdir -p "$1" && : >"$1/trivy" && chmod +x "$1/trivy"
 `
 
 // remoteFakeRsync records its arguments, one per line, and sends nothing.
@@ -63,8 +59,9 @@ type remoteHost struct {
 	env                 []string
 }
 
-// newRemoteHost makes a host whose PATH holds the named tools of this machine
-// and the fake go, curl and ssh-keyscan.
+// newRemoteHost makes a host whose PATH holds sh, the named tools of this machine
+// and the fake curl and ssh-keyscan. The fake go is in the host's
+// $HOME/sdk/go<version>/bin, which the recipes put on PATH.
 func newRemoteHost(t *testing.T, tools ...string) remoteHost {
 	t.Helper()
 	requireTools(t, append([]string{"make", "git", "sh"}, tools...)...)
@@ -136,9 +133,9 @@ func TestRemoteSync_SendsTheDevcontainer(t *testing.T) {
 }
 
 // TestRemoteSync_HandsOverTheFilterAndTheTag checks the rsync arguments and the
-// remote make line without a real rsync, which the CI image does not hold.
-// Which files a filter lets through, only TestRemoteSync_SendsTheDevcontainer
-// proves, with the real one.
+// remote make line without a real rsync.
+// Which files a filter lets through, TestRemoteSync_SendsTheDevcontainer and
+// TestRemoteSyncSendsBuildDocker prove, with the real one.
 func TestRemoteSync_HandsOverTheFilterAndTheTag(t *testing.T) {
 	const sum = "0123abcd"
 	for _, tc := range []struct {
@@ -244,8 +241,9 @@ func TestRemoteTools_FailedInstallFails(t *testing.T) {
 		{"trivy installer", "installer"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			h := newRemoteHost(t, "mktemp", "rm", "mkdir", "chmod", "sort")
+			h := newRemoteHost(t, "bash", "mktemp", "rm", "mkdir", "chmod", "sort")
 			dir := newImageTagTree(t)
+			writeFile(t, filepath.Join(dir, "scripts", "install-trivy.sh"), remoteFakeTrivyInstall, 0o755)
 			stdout, stderr, err := imageTagExec(t, dir, append(h.env, "FAKE_FAIL="+tc.fail),
 				"make", "--no-print-directory", "remote-tools",
 				"REMOTE_HOST=host.example", "REMOTE_USER=", "FORGE_SSH_HOST=")

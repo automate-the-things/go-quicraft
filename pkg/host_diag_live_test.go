@@ -31,8 +31,8 @@ import (
 const diagLiveWait = 10 * time.Second
 
 // holdableSM is a state machine whose Update and SaveSnapshot can each be held
-// on a channel. A hold is armed by setting the flag; the held call signals on
-// entered and blocks until release is closed.
+// on a channel. A hold is armed by setting the flag; the held call closes
+// updateIn or saveIn and blocks until release is called.
 type holdableSM struct {
 	mockStateMachine
 

@@ -69,7 +69,7 @@ const concurrentProposeGateKey = "gate"
 
 // applyGate blocks one replica's apply of concurrentProposeGateKey until it
 // is opened. Held at the leader, it keeps every later proposal on that
-// leader committed but not completed, which is the window a leadership
+// leader appended but not replicated, which is the window a leadership
 // change turns into MaybeApplied failures.
 type applyGate struct {
 	replica     atomic.Uint64
@@ -493,10 +493,6 @@ func concurrentProposeDrain(ctx context.Context, t *testing.T, c *concurrentProp
 	return concurrentProposeBarrier(ctx, t, c.hosts)
 }
 
-// concurrentProposeCheck asserts each replica applied every key within its
-// class's bound (see proposeOutcomes), the acknowledged barrier exactly once,
-// every other barrier attempt at most once, and nothing else, and that
-// every replica holds the same count for every key.
 // concurrentProposeCheckPreRestart asserts on the counts the workload's own
 // state machines held when restart closed the hosts: every acknowledged key
 // applied exactly once on each live replica (on a replica closed
@@ -541,6 +537,10 @@ func concurrentProposeCheckPreRestart(t *testing.T, c *concurrentProposeCluster,
 	}
 }
 
+// concurrentProposeCheck asserts each replica applied every key within its
+// class's bound (see proposeOutcomes), the acknowledged barrier exactly once,
+// every other barrier attempt at most once, and nothing else, and that
+// every replica holds the same count for every key.
 func concurrentProposeCheck(t *testing.T, c *concurrentProposeCluster, out *proposeOutcomes, barrierKey string, barriers map[string]struct{}) {
 	t.Helper()
 	c.mu.Lock()

@@ -206,13 +206,13 @@ func (p *ctxBoundProposer) SyncPropose(ctx context.Context, _ uint64, _ []byte) 
 	return ctx.Err()
 }
 
-// TestFlush_AllCallersCanceledSkipsPropose pins that pickContext has no
-// context.Background() fallback. When every proposal context is already
+// TestFlush_AllCallersCanceledSkipsPropose pins that a batch with no live
+// caller is not proposed. When every proposal context is already
 // cancelled — which is what mass caller cancellation under quorum loss looks
 // like — proposing the batch on context.Background() would mean nothing can
-// cancel it, so SyncPropose would block forever ON THE SINGLE FLUSH GOROUTINE:
-// no later batch flushes, the queue fills to QueueSize, every subsequent Submit
-// returns QueueFullError, and Close hangs on wg.Wait.
+// cancel it, so SyncPropose would block forever ON THE SHARD'S FLUSH WORKER:
+// no later batch of the shard is proposed, its budget fills to QueueSize, every
+// subsequent Submit to it returns QueueFullError, and Close hangs on wg.Wait.
 func TestFlush_AllCallersCanceledSkipsPropose(t *testing.T) {
 	p := &ctxBoundProposer{entered: make(chan struct{})}
 	// An hour-long flush interval keeps the background loop's timer out of the
@@ -269,7 +269,7 @@ func TestFlush_AllCallersCanceledSkipsPropose(t *testing.T) {
 		}
 	}
 
-	// Close must still return: the flush goroutine was never wedged.
+	// Close must still return: the shard's flush worker was never wedged.
 	closed := make(chan error, 1)
 	go func() { closed <- agg.Close() }()
 	select {
@@ -284,7 +284,7 @@ func TestFlush_AllCallersCanceledSkipsPropose(t *testing.T) {
 
 // TestFlush_DeadlinelessCallerContextIsBounded pins the other half of the fix.
 // A caller that submits with a context carrying no deadline (context.Background
-// is the common case) must not be able to park the single flush goroutine
+// is the common case) must not be able to park the shard's flush worker
 // indefinitely: the aggregator supplies ProposeTimeout as the ceiling.
 func TestFlush_DeadlinelessCallerContextIsBounded(t *testing.T) {
 	p := &ctxBoundProposer{entered: make(chan struct{})}

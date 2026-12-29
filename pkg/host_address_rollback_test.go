@@ -9,7 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jeremyhahn/go-quicraft/pkg/config"
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 )
 
@@ -316,7 +315,6 @@ func TestRequestConfigChange_PreRegister_RestartKeepsCommittedAddress(t *testing
 				t.Fatalf("StopShard: %v", err)
 			}
 			scfg := testShardConfig(1, 1)
-			scfg.CheckQuorum = config.BoolPtr(false)
 			if err := h.StartShard(map[uint64]string{1: "127.0.0.1:5000"}, false, testCreateFunc, scfg); err != nil {
 				t.Fatalf("StartShard on the kept log: %v", err)
 			}

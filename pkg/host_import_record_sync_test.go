@@ -220,7 +220,7 @@ func newRecordSyncFixture(t *testing.T, drop bool) *recordSyncFixture {
 	return f
 }
 
-// openRecordSyncHost opens a new host over the fixture's directories on a
+// openHost opens a new host over the fixture's directories on a
 // healthy WAL store.
 func (f *recordSyncFixture) openHost(t *testing.T) *Host {
 	t.Helper()

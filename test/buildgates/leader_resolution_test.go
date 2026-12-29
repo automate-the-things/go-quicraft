@@ -81,11 +81,11 @@ type integrationRoot struct {
 //
 // Only the multi-replica integration trees. Neither module's root-package unit
 // tests are here, and neither should be: every shard in
-// contrib/dragonboat/nodehost_test.go and nodehost_defects_test.go is a
+// contrib/dragonboat/nodehost_test.go is a
 // single-voter configuration (map[uint64]Target{replicaID: nh.RaftAddress()}),
 // where the addressed host is the only replica that can lead and there is no
 // successor for a proposal to be redirected to. The class this gate exists to
-// catch cannot occur there, and marking 41 such calls would be noise that
+// catch cannot occur there, and marking such calls would be noise that
 // devalues the marker everywhere it does matter.
 var integrationRoots = []integrationRoot{
 	// The parent module's integration suites (e2e, host, linearizability, raft).
@@ -97,7 +97,9 @@ var integrationRoots = []integrationRoot{
 	{dir: filepath.Join("..", "..", "contrib", "dragonboat", "test", "integration"), minFiles: 20},
 }
 
-// proposalCalls are the methods that submit an entry to Raft. Both must reach
+// proposalCalls are the methods that submit an entry to Raft without a client
+// session; the session forms (ProposeWithSession, SyncProposeWithSession,
+// ProposeSession) are not in the set. Both must reach
 // the shard's CURRENT leader, and neither forwards when the addressed replica
 // has lost leadership without yet learning its successor.
 var proposalCalls = map[string]bool{
@@ -130,8 +132,8 @@ var configChangeCalls = map[string]bool{
 	"RequestAddWitness":                  true,
 	"RequestAddWitnessWithIdentity":      true,
 	"SyncRequestAddWitness":              true,
-	// dragonboat.NodeHost (contrib/dragonboat/nodehost.go). RequestAddWitness
-	// and SyncRequestAddWitness are spelled the same in both modules.
+	// dragonboat.NodeHost (contrib/dragonboat/nodehost.go). The four
+	// AddWitness forms are spelled the same in both modules.
 	"RequestAddReplica":                   true,
 	"RequestAddReplicaWithIdentity":       true,
 	"SyncRequestAddReplica":               true,
@@ -163,8 +165,7 @@ var configChangeCalls = map[string]bool{
 // replica's own applied state and need no leader at all. A test that calls one
 // has already chosen a specific replica — that IS the subject — so requiring a
 // marker on every such site would be noise that devalues the marker where it
-// matters. There are nine of them across the two trees and not one is the
-// class.
+// matters.
 //
 // SyncReadBuf is leader-bound and belongs here by the same reasoning as
 // SyncRead. There is currently no SyncReadBuf call in either integration tree
@@ -200,10 +201,10 @@ type directCallScan struct {
 // scanDirectCalls parses every _test.go under integrationRoots and reports each
 // call to one of calls that is not excused by marker, plus every bare marker.
 //
-// It is the one implementation behind both gates in this file. The marker
+// It is the one implementation behind every gate in this file. The marker
 // resolution — a marker excuses its own line (a trailing comment) and the first
-// non-comment line below its comment block (the statement the block documents)
-// — and the per-root file floor live here so the two rules cannot drift.
+// line below it that holds no comment (the statement the block documents)
+// — and the per-root file floor live here so the rules cannot drift.
 func scanDirectCalls(t *testing.T, marker string, calls map[string]bool) directCallScan {
 	t.Helper()
 
@@ -270,9 +271,8 @@ func scanDirectCalls(t *testing.T, marker string, calls map[string]bool) directC
 					if ident, ok := sel.X.(*ast.Ident); ok && pkgs[ident.Name] {
 						return true
 					}
-					// A call spanning several lines carries its marker above
-					// the statement, so check the statement's first line as
-					// well as the selector's.
+					// The line checked is the one the call expression starts
+					// on, which is also where its selector starts.
 					line := fset.Position(call.Pos()).Line
 					if excused[line] || excused[fset.Position(sel.Pos()).Line] {
 						return true
@@ -295,7 +295,7 @@ func scanDirectCalls(t *testing.T, marker string, calls map[string]bool) directC
 		// A gate over an empty set passes for the wrong reason. If a tree
 		// moves and this stops finding files, that must fail rather than go
 		// quietly green. Counted PER ROOT: a total would let the parent
-		// module's 34 files cover for a contrib tree that had vanished.
+		// module's files cover for a contrib tree that had vanished.
 		if scanned < root.minFiles {
 			t.Fatalf("scanned only %d test files under %s, expected at least %d: "+
 				"the tree moved and this gate is now checking almost nothing",
@@ -340,8 +340,7 @@ func repoRelative(path string) (string, error) {
 //
 // The residual hole is a local variable that shadows an imported package name
 // AND is a Host: `proposer := cluster.hosts[i]; proposer.SyncRead(...)` would
-// slip through. Nothing in either tree does that, go vet's shadow analysis
-// would not love it, and the alternative — full type resolution — means
+// slip through. Nothing in either tree does that, and the alternative — full type resolution — means
 // loading both modules' packages, which is what this gate exists to avoid (see
 // integrationRoots on why it parses rather than compiles).
 func importedPackageNames(file *ast.File) map[string]bool {
@@ -392,8 +391,8 @@ func excusedLines(fset *token.FileSet, file *ast.File, marker string) (excused m
 			}
 			// The marker's own line, for a trailing comment.
 			excused[line] = true
-			// And the first line below the comment block that is not itself
-			// a comment: the statement the block documents.
+			// And the first line below the marker that holds no comment:
+			// the statement the block documents.
 			l := line + 1
 			for commentLine[l] {
 				l++
@@ -463,8 +462,7 @@ func formatDirectCalls(calls []directCall) string {
 // If the call is deliberate — the test is ABOUT the replica it addresses, such
 // as a deposed incumbent that must NOT commit, or a follower whose forwarding
 // is the assertion — put directProposeMarker and a reason on the line above.
-// That is a real category and roughly a sixth of the propose sites in this
-// suite are in it; the marker is how the judgement gets recorded next to the
+// That is a real category; the marker is how the judgement gets recorded next to the
 // code instead of in a commit message nobody will find.
 func TestIntegrationProposalsResolveTheLeader(t *testing.T) {
 	scan := scanDirectCalls(t, directProposeMarker, proposalCalls)
@@ -510,8 +508,8 @@ func TestIntegrationProposalsResolveTheLeader(t *testing.T) {
 // The alternative was to leave a gate red on main until every follow-up lands,
 // which is the same information with CI switched off for everyone in between.
 //
-// The type and the machinery below it are shared by every gate in this file
-// for the same reason the scanner is: a second copy of a ratchet is a second
+// The type and the machinery below it are shared by the config-change and read
+// gates for the same reason the scanner is: a second copy of a ratchet is a second
 // place for the rule to drift.
 type pendingSite struct {
 	file  string
@@ -522,8 +520,8 @@ type pendingSite struct {
 }
 
 // pendingConfigChangeSites is TestIntegrationConfigChangesAreIdempotent's
-// deferred table. It is expected to shrink to nothing; see pendingSite for why
-// each entry exists and how it leaves.
+// deferred table. It is empty; see pendingSite for why
+// an entry exists and how it leaves.
 var pendingConfigChangeSites = []pendingSite{
 	// Empty: every site is either routed through its suite's idempotent
 	// helper or marked with its reason. The type and the ratchet stay so the
@@ -600,8 +598,8 @@ var pendingReadSites = []pendingSite{}
 //
 // # The deferred table
 //
-// pendingConfigChangeSites lists the sites this gate found when installed that
-// sat in files owned by in-flight pull requests. They are reported, not fatal,
+// pendingConfigChangeSites, now empty, lists sites whose fix is deferred to a
+// tracking issue. They are reported, not fatal,
 // and the table is a ratchet: an entry that stops matching fails the gate, so
 // the fix for a tracked site includes deleting its entry.
 func TestIntegrationConfigChangesAreIdempotent(t *testing.T) {
@@ -721,8 +719,7 @@ func pendingSiteFor(c directCall, table []pendingSite, seen []int) int {
 // is the assertion, a follower whose forwarding is what is under test, the
 // target of a leadership transfer whose own lease is the point, a shard that
 // does not exist — keep the direct call and put directReadMarker and a reason
-// on the line above. That is a real category: twenty of the sites across the
-// two trees are in it.
+// on the line above. That is a real category in both trees.
 func TestIntegrationReadsResolveTheLeader(t *testing.T) {
 	scan := scanDirectCalls(t, directReadMarker, linearizableReadCalls)
 	reportBareMarkers(t, directReadMarker, scan.bare)

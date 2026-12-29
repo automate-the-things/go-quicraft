@@ -105,7 +105,7 @@ func TestRecovering_ClearedAfterRecoveryCompletes(t *testing.T) {
 		t.Fatal("expected work signal to be notified after recovery")
 	}
 
-	// The completion callback fires after the result is published.
+	// The completion callback fires before the result is published.
 	waitFor(t, 5*time.Second, time.Millisecond, "timed out waiting for snapshot completion callback", func() bool {
 		return cb.snapshotCallCount.Load() != 0
 	})
@@ -197,12 +197,12 @@ func TestRecovering_EntriesAppliedAfterRecovery(t *testing.T) {
 // TestRecovering_StepWorkerSuppressesOnlyCommittedEntries pins the
 // recovering contract: the step worker keeps the node in the Raft protocol
 // (it still drains the inbox, produces updates, and persists hard state so
-// ordered responses can be sent) and suppresses EXACTLY ONE thing — the
-// extraction of committed entries, the only part of an update that reaches
-// the state machine the snapshot pool is replacing.
+// ordered responses can be sent) and suppresses one part of an update — the
+// extraction of committed entries, the only part that reaches the state
+// machine the snapshot pool is replacing.
 //
 // Skipping the node entirely would make it invisible to consensus for the
-// whole unbounded duration of user RecoverFromSnapshot code: two replicas
+// whole unbounded duration of user RecoverFromSnapshot code: three replicas
 // recovering at once would dissolve a five-replica shard's quorum with every
 // node still up.
 func TestRecovering_StepWorkerSuppressesOnlyCommittedEntries(t *testing.T) {
@@ -302,10 +302,10 @@ func TestRecovering_StepWorkerSuppressesOnlyCommittedEntries(t *testing.T) {
 }
 
 // TestRecovering_FlagOnlySetsForRecoveryNotSave verifies that the
-// recovering flag is ONLY set for recovery requests (save=false),
-// not for save requests (save=true). Snapshot save does not conflict
-// with the apply pipeline because it reads from the SM under
-// commitPending protection, whereas recovery replaces SM state.
+// recovering flag is not left set by a save request (save=true). Only
+// recovery requests (save=false) raise it, because recovery replaces SM
+// state; a save holds off applies with the separate saving flag, and only
+// while it captures that state.
 func TestRecovering_FlagOnlySetsForRecoveryNotSave(t *testing.T) {
 	stopC := make(chan struct{})
 	ws := NewWorkSignal(1)
@@ -338,7 +338,7 @@ func TestRecovering_FlagOnlySetsForRecoveryNotSave(t *testing.T) {
 	// pass before the worker picked the request up: it starts false.
 	awaitSnapshotResult(t, p, "save")
 
-	// The recovering flag should NEVER have been set for a save request.
+	// The recovering flag must not be set once the save request is done.
 	if node.IsRecovering() {
 		t.Fatal("recovering flag should not be set for snapshot save requests")
 	}

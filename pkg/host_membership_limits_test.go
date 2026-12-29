@@ -93,13 +93,12 @@ func TestStartShard_RejectsAnIdentityTheFormatCannotCarry(t *testing.T) {
 
 // TestStartShard_AcceptsTheLongestLegalAddressAndIdentity is the boundary
 // control, and it is what stops the two tests above from passing on a check
-// that refuses everything. A value at exactly the limit must still bootstrap,
-// which means it must also survive the index-1 round trip.
+// that refuses everything. An identity at exactly the limit must still
+// bootstrap, which means the index-1 entry that carries it must be written.
 func TestStartShard_AcceptsTheLongestLegalAddressAndIdentity(t *testing.T) {
 	h := newTestHost(t)
 
-	// The address must remain resolvable by the transport-free test host, so it
-	// is padded with a trailing DNS-legal label rather than being pure filler.
+	// The address is an ordinary short one; only the identity is at the limit.
 	addr := "127.0.0.1:5000"
 	scfg := testShardConfig(1, 1)
 	scfg.MemberIdentities = map[uint64]string{

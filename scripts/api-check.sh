@@ -3,7 +3,7 @@
 
 set -eu
 
-cd "$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+cd "$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
 root=$(pwd)
 
 GOWORK=off
@@ -107,35 +107,41 @@ done
 
 cd "$root"
 
-# An approved change: during the first pre-release cycle of a major, while
-# VERSION is MAJOR.0.0-pre and the base a pre-release of that same MAJOR.0.0,
-# a line "<base> <package> <apidiff line>" in the tracked list
-# scripts/api-approved.txt lets that one
-# change pass against that one base. A stable base or a final release honours
-# no entry. An entry for this base that apidiff does not report fails, even
-# when nothing is reported, so the list never outlives the change it names.
+# The exported API is stable from v1.1.0, the first stable version. While
+# VERSION and the base are both pre-releases of a version up to v1.1.0, every
+# incompatible change is printed and passes. In every other case one fails,
+# unless VERSION is a new major or the change is approved.
+# An approved change is a line "<base> <package> <apidiff line>" in the tracked
+# list scripts/api-approved.txt: it lets that one change pass against that one
+# base.
+# An entry for this base that apidiff does not report fails, whatever VERSION
+# is and even when nothing is reported, so the list never outlives the change
+# it names.
 # Only the tracked list is read, so an approval is always a reviewed change
 # to the tree, never a setting of the environment the check runs in.
 approved=scripts/api-approved.txt
-initial_prerelease=0
-case $version in
-"$base_major.0.0-"*)
-	case ${base#v} in
-	"$base_major.0.0-"*) initial_prerelease=1 ;;
+
+# before_first_stable succeeds when $1 is a pre-release of 0.x.y, 1.0.x or
+# 1.1.0.
+before_first_stable() {
+	core=${1%%-*}
+	case $1 in
+	"$core-"?*) ;;
+	*) return 1 ;;
 	esac
-	;;
-esac
+	case $core in
+	*[!0-9.]* | *.*.*.*) return 1 ;;
+	0.*.* | 1.0.* | 1.1.0) return 0 ;;
+	esac
+	return 1
+}
 awk '/^- /{print pkg " " $0; next} {pkg=$0}' "$report" | sort -u >"$tmp/changes"
-: >"$tmp/allowed"
-if [ "$initial_prerelease" -eq 1 ]; then
-	if [ -f "$approved" ]; then
-		awk -v b="$base" '$1 == b {sub(/^[^ ]+ /, ""); print}' "$approved" | sort -u >"$tmp/allowed"
-	fi
-elif [ "$incompatible" -ne 0 ] && [ -f "$approved" ] && [ -s "$approved" ]; then
-	echo "api-check: VERSION $version against $base is not in the first pre-release cycle of a major, so $approved is not honoured"
+: >"$tmp/listed"
+if [ -f "$approved" ]; then
+	awk -v b="$base" '$1 == b {sub(/^[^ ]+ /, ""); print}' "$approved" | sort -u >"$tmp/listed"
 fi
-comm -23 "$tmp/changes" "$tmp/allowed" >"$tmp/unapproved"
-comm -13 "$tmp/changes" "$tmp/allowed" >"$tmp/stale"
+comm -23 "$tmp/changes" "$tmp/listed" >"$tmp/unapproved"
+comm -13 "$tmp/changes" "$tmp/listed" >"$tmp/stale"
 if [ -s "$tmp/stale" ]; then
 	echo "api-check: FAIL: $approved approves changes against $base that are not reported; remove them:" >&2
 	cat "$tmp/stale" >&2
@@ -157,11 +163,15 @@ if [ "$new_major" -gt "$base_major" ]; then
 	echo "api-check: VERSION $version is a new major over $base, so these are permitted"
 	exit 0
 fi
+if before_first_stable "$version" && before_first_stable "${base#v}"; then
+	echo "api-check: VERSION $version and the base $base are both pre-releases of a version up to v1.1.0, so these are reported and do not fail"
+	exit 0
+fi
 if [ ! -s "$tmp/unapproved" ]; then
 	echo "api-check: every incompatible change since $base is approved in $approved"
 	exit 0
 fi
 echo "api-check: not approved:"
 cat "$tmp/unapproved"
-echo "api-check: FAIL: an incompatible change after v1.0.0 needs a new major; VERSION is $version and the base is $base" >&2
+echo "api-check: FAIL: an incompatible change needs a new major or an approval in $approved; VERSION is $version and the base is $base" >&2
 exit 1

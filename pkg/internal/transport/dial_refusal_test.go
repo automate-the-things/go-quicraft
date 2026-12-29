@@ -25,10 +25,11 @@ import (
 	"github.com/jeremyhahn/go-quicraft/pkg/internal/registry"
 )
 
-// These pin the lifetime of remembered dial refusals. A refusal was removed
-// only when the same (target, identity) was looked up again after its
-// cooldown: nothing swept the rest, and CloseTarget left them behind, so a
-// long-lived transport held one for every refused pair it had ever seen.
+// These pin the lifetime of remembered dial refusals. A refusal is removed when
+// the same (target, identity) is looked up again after its cooldown, when the
+// connection-cleanup tick sweeps it past its cooldown, and when CloseTarget
+// forgets the address, so a long-lived transport does not hold one for every
+// refused pair it has ever seen.
 
 // TestCloseTarget_ClearsDialRefusals: CloseTarget forgets the address's
 // remembered refusals, so the next send to it dials instead of returning a

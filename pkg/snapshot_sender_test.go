@@ -32,7 +32,7 @@ import (
 )
 
 // collectSnapshotChunks is a test helper that collects all snapshot chunks
-// into a slice. Production code uses forEachSnapshotChunk directly to avoid
+// into a slice. Production code uses streamSnapshotChunks directly to avoid
 // holding all chunk data in memory simultaneously.
 func collectSnapshotChunks(msg proto.Message) ([]proto.SnapshotChunk, error) {
 	snap := &msg.Snapshot
@@ -513,14 +513,14 @@ func TestSnapshotSendError_Format(t *testing.T) {
 	}
 }
 
-// TestDecryptSnapshotForSend_RoundTrip verifies that doSendSnapshot decrypts
-// an encrypted snapshot file before sending, producing plaintext chunks that
-// a receiver with a different barrier key can read without decryption.
+// TestDecryptSnapshotForSend_RoundTrip verifies that decryptSnapshotForSend
+// decrypts an encrypted snapshot file into the plaintext it was sealed from and
+// returns the plaintext size.
 func TestDecryptSnapshotForSend_RoundTrip(t *testing.T) {
 	tmpDir := t.TempDir()
 
 	// Create a barrier and encrypt a snapshot file using the same frame
-	// format as snapshot_pool.encryptSnapshotFile: [4-byte LE len][data]...
+	// format as engine.SealSnapshotFrames: [4-byte LE len][data]...
 	b := createTestBarrier(t)
 
 	plaintext := []byte("snapshot data for decryptSnapshotForSend test")
@@ -654,9 +654,8 @@ func TestSendSnapshot_SurvivesItsDirectoryBeingRemoved(t *testing.T) {
 // TestSendSnapshot_WitnessInAnEncryptedClusterIsMetadataOnly drives the real
 // SendSnapshot — its goroutine, its source handling, its panic recovery — with
 // a witness's snapshot: no data file, but the encrypted cluster's epoch on the
-// record. It must not reach the decrypt with no source, which would create a
-// scratch file in the process's working directory and panic on a nil read,
-// leaking that descriptor on every send the leader retried. It is metadata only, sent as
+// record. It must not reach the decrypt with no source, which refuses the send
+// every time the leader tries it. It is metadata only, sent as
 // its single empty chunk at epoch 0; nothing is opened or created.
 func TestSendSnapshot_WitnessInAnEncryptedClusterIsMetadataOnly(t *testing.T) {
 	b := createTestBarrier(t)
@@ -690,8 +689,9 @@ func TestSendSnapshot_WitnessInAnEncryptedClusterIsMetadataOnly(t *testing.T) {
 	}
 }
 
-// createTestBarrier creates a real seal.Barrier initialized with fast
-// Argon2id parameters for testing. A no-op StatePersister is wired in
+// createTestBarrier creates a real seal.Barrier initialized with the
+// weak key-derivation parameters of newTestSealStrategy. A no-op
+// StatePersister is wired in
 // because Rotate and PurgeEpochsBefore fail closed with ErrNoStatePersister
 // without one: an unpersisted rotation would lose the new epoch key on
 // restart, so the barrier refuses it.

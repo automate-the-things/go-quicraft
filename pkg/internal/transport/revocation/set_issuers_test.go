@@ -98,8 +98,9 @@ func TestSetIssuers_RetainsDroppedIssuerForEstablishedOnly(t *testing.T) {
 	c.PruneRetainedIssuers(nil) // nothing retained: a no-op
 }
 
-// TestSetIssuers_ConcurrentWithLookups runs reloads against issuer lookups;
-// under -race it proves the swap is a single atomic store.
+// TestSetIssuers_ConcurrentWithLookups runs reloads against issuer lookups: a
+// lookup always finds the issuer present in every set, and under -race the
+// swap is shown not to race with it.
 func TestSetIssuers_ConcurrentWithLookups(t *testing.T) {
 	a := newTestCA(t)
 	b := newTestCA(t)

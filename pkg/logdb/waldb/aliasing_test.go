@@ -115,8 +115,9 @@ func TestGetSnapshot_DoesNotAliasStoredMaps(t *testing.T) {
 }
 
 // TestCopyMembership_PreservesNilMaps pins that copying does not manufacture
-// empty maps where the caller had none. The encoders distinguish nil from
-// empty, so a round-trip that invented maps would change the persisted bytes.
+// empty maps where the caller had none. The encoder writes nil and
+// empty alike, as a zero count; the difference is visible only to GetSnapshot
+// and ReadState callers.
 func TestCopyMembership_PreservesNilMaps(t *testing.T) {
 	got := copyMembership(logdb.Membership{ConfigChangeID: 3})
 	if got.Addresses != nil || got.Observers != nil || got.Witnesses != nil ||

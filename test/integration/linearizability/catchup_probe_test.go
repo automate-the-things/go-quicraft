@@ -77,7 +77,7 @@ func TestRestartedReplicaResumesReplication(t *testing.T) {
 		downtime      = 2 * time.Second
 		backlogBudget = 20 * time.Second
 		// Well above the sub-second catch-up a healthy leader achieves, and
-		// below the soak's own 20s budget for the same condition.
+		// below the soak's own budget (failoverTimeout) for the same condition.
 		catchUpBudget = 15 * time.Second
 		// Cycles in which the leader and its term held from the stop to the
 		// end of the catch-up. A cycle with a leader change proves nothing:

@@ -21,7 +21,7 @@ import (
 	"time"
 )
 
-// contractRunTimeout bounds every wait of the contract tests.
+// contractRunTimeout bounds the wait of contractRunTogether.
 const contractRunTimeout = 60 * time.Second
 
 // contractRunTogether runs fn(0) to fn(n-1) on n goroutines released at the

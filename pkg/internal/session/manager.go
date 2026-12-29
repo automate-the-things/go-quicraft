@@ -28,8 +28,8 @@ import (
 
 // Manager tracks client sessions for a single shard, providing
 // at-most-once delivery semantics through duplicate detection.
-// The Manager is not safe for concurrent use; the caller (the apply
-// worker) is responsible for serialization.
+// The Manager is not safe for concurrent use; the caller
+// (rsm.StateMachine) is responsible for serialization.
 type Manager struct {
 	sessions     map[uint64]*clientSession
 	maxTotal     uint64 // maximum total sessions per shard
@@ -45,7 +45,7 @@ type Manager struct {
 	// ownerID -> number of live sessions registered under it. It is DERIVED
 	// state, reconstructible from sessions alone, and exists only so Register
 	// is O(1) instead of a scan of the whole table on every registration — the
-	// apply path runs this per committed entry.
+	// apply path runs this per committed register entry.
 	//
 	// Being derived, it has exactly one correctness requirement: every mutation
 	// of sessions must move it in step. Register adds, Unregister and
@@ -105,7 +105,7 @@ func NewManager(maxTotal, maxResponses, maxPerOwner uint64) *Manager {
 // Existing sessions are left alone. Lowering maxTotal below the current count
 // therefore does not evict anyone; it stops further registrations, which is
 // the same rule Register already applies to a table that filled up. Callers
-// must invoke this from the apply goroutine, like every other Manager method.
+// must serialize this with every other Manager method.
 func (m *Manager) SetLimits(maxTotal, maxResponses, maxPerOwner uint64) {
 	if maxTotal != 0 {
 		m.maxTotal = maxTotal
@@ -204,13 +204,15 @@ func (m *Manager) IsRegistered(clientID uint64) bool {
 
 // CheckDuplicate checks whether a proposal from the given client with
 // the given series ID has already been applied. The index parameter is
-// the log index of the entry being checked, used to update the session's
-// activity marker for deterministic expiry.
+// the log index of the entry being checked. It is compared with the index
+// that registered the session and, when a cached response is returned,
+// advances the session's activity marker for deterministic expiry.
 //
 // Returns:
 //   - (cached result, true, nil) if the entry is a duplicate with a cached response.
 //   - (zero Result, false, nil) if the entry is new and should be applied.
-//   - (zero Result, false, ErrSessionNotFound) if the client is not registered.
+//   - (zero Result, false, ErrSessionNotFound) if the client is not registered,
+//     or if index is below the index that registered its current session.
 //   - (zero Result, false, ErrResponseEvicted) if the seriesID was already
 //     completed and the cached response was evicted (seriesID <= respondedTo).
 //     Re-applying this entry would violate at-most-once semantics. Per Raft

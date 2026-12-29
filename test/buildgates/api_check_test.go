@@ -141,15 +141,19 @@ func buildAPIDiff(t *testing.T) string {
 }
 
 // TestAPICheckGate proves the exported-API gate's whole policy on a planted
-// removal: it fails after v1.0.0, passes for a new major, and before v1.0.0
-// prints the change without failing.
+// removal: between pre-releases up to v1.1.0, the first stable version, and
+// against a base of major 0, it prints the change and passes. In every other
+// case the removal fails, unless VERSION is a new major or the removal is
+// approved against its own base.
 func TestAPICheckGate(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("builds apidiff and runs the gate on a temporary module")
 	}
 	apidiff := buildAPIDiff(t)
 
 	t.Run("compatible change passes", func(t *testing.T) {
+		t.Parallel()
 		r := newAPIGateRepo(t, "v1.0.0")
 		r.write("apigate.go", apiGateSource+"\n// Added is new.\nfunc Added() {}\n")
 		code, out := r.run(apidiff)
@@ -159,6 +163,7 @@ func TestAPICheckGate(t *testing.T) {
 	})
 
 	t.Run("removal after v1 fails", func(t *testing.T) {
+		t.Parallel()
 		r := newAPIGateRepo(t, "v1.0.0")
 		r.removePlanted("1.1.0")
 		code, out := r.run(apidiff)
@@ -168,6 +173,7 @@ func TestAPICheckGate(t *testing.T) {
 	})
 
 	t.Run("removal in a new major passes", func(t *testing.T) {
+		t.Parallel()
 		r := newAPIGateRepo(t, "v1.0.0")
 		r.removePlanted("2.0.0")
 		code, out := r.run(apidiff)
@@ -177,6 +183,7 @@ func TestAPICheckGate(t *testing.T) {
 	})
 
 	t.Run("removal before v1 is reported and passes", func(t *testing.T) {
+		t.Parallel()
 		r := newAPIGateRepo(t, "v0.23.0-alpha")
 		r.removePlanted("0.24.0-alpha")
 		code, out := r.run(apidiff)
@@ -186,6 +193,7 @@ func TestAPICheckGate(t *testing.T) {
 	})
 
 	t.Run("removed package after v1 fails", func(t *testing.T) {
+		t.Parallel()
 		r := newAPIGateRepo(t, "v1.0.0")
 		r.write("sub/sub.go", "package sub\n\nfunc S() {}\n")
 		r.git("add", "sub/sub.go")
@@ -202,11 +210,13 @@ func TestAPICheckGate(t *testing.T) {
 
 	const approvePlanted = "v1.0.0-rc.1 example.com/apigate - Planted: removed\n"
 	const approveKept = "v1.0.0-rc.1 example.com/apigate - Kept: removed\n"
+	const approvePlantedStable = "v1.1.0 example.com/apigate - Planted: removed\n"
 
-	t.Run("approved removal in a pre-release passes", func(t *testing.T) {
-		r := newAPIGateRepo(t, "v1.0.0-rc.1")
-		r.removePlanted("1.0.0-rc.2")
-		r.write("scripts/api-approved.txt", "# comment\n"+approvePlanted)
+	t.Run("approved removal after the first stable version passes", func(t *testing.T) {
+		t.Parallel()
+		r := newAPIGateRepo(t, "v1.1.0")
+		r.removePlanted("1.1.1")
+		r.write("scripts/api-approved.txt", "# comment\n"+approvePlantedStable)
 		code, out := r.run(apidiff)
 		if code != 0 || !strings.Contains(out, "is approved in") {
 			t.Fatalf("exit %d, want 0 with the removal approved:\n%s", code, out)
@@ -216,12 +226,18 @@ func TestAPICheckGate(t *testing.T) {
 	// An automatic alpha tagged after the candidate already holds the removal,
 	// so taking it as the base would report nothing.
 	t.Run("a later alpha is not the base", func(t *testing.T) {
+		t.Parallel()
 		r := newAPIGateRepo(t, "v1.0.0-rc.1")
 		r.removePlanted("1.0.0-rc.1")
 		r.git("commit", "-q", "-a", "-m", "removal")
 		r.git("tag", "v1.0.1-alpha")
 		code, out := r.run(apidiff)
-		if code != 1 || !strings.Contains(out, "since v1.0.0-rc.1:") || !strings.Contains(out, "Planted: removed") {
+		if code != 0 || !strings.Contains(out, "since v1.0.0-rc.1:") || !strings.Contains(out, "Planted: removed") {
+			t.Fatalf("exit %d, want 0 naming the removal since the candidate:\n%s", code, out)
+		}
+		r.write("VERSION", "1.1.0\n")
+		code, out = r.run(apidiff)
+		if code != 1 || !strings.Contains(out, "since v1.0.0-rc.1:") || !strings.Contains(out, "not approved") {
 			t.Fatalf("exit %d, want 1 naming the removal since the candidate:\n%s", code, out)
 		}
 		r.write("scripts/api-approved.txt", approvePlanted)
@@ -232,6 +248,7 @@ func TestAPICheckGate(t *testing.T) {
 	})
 
 	t.Run("an alpha is the base when there is no other tag", func(t *testing.T) {
+		t.Parallel()
 		r := newAPIGateRepo(t, "v1.0.1-alpha")
 		r.removePlanted("1.0.1")
 		code, out := r.run(apidiff)
@@ -240,20 +257,22 @@ func TestAPICheckGate(t *testing.T) {
 		}
 	})
 
-	t.Run("approval is not honoured by a final release", func(t *testing.T) {
+	t.Run("approval is honoured by a final release", func(t *testing.T) {
+		t.Parallel()
 		r := newAPIGateRepo(t, "v1.0.0-rc.1")
 		r.removePlanted("1.0.0")
 		r.write("scripts/api-approved.txt", approvePlanted)
 		code, out := r.run(apidiff)
-		if code != 1 || !strings.Contains(out, "not honoured") || !strings.Contains(out, "not approved") {
-			t.Fatalf("exit %d, want 1 with the approval ignored:\n%s", code, out)
+		if code != 0 || !strings.Contains(out, "is approved in") {
+			t.Fatalf("exit %d, want 0 with the removal approved:\n%s", code, out)
 		}
 	})
 
 	t.Run("approval for another base does not apply", func(t *testing.T) {
-		r := newAPIGateRepo(t, "v1.0.0-rc.1")
-		r.removePlanted("1.0.0-rc.2")
-		r.write("scripts/api-approved.txt", "v1.0.0-rc.0 example.com/apigate - Planted: removed\n")
+		t.Parallel()
+		r := newAPIGateRepo(t, "v1.1.0")
+		r.removePlanted("1.1.1")
+		r.write("scripts/api-approved.txt", "v1.1.0-rc.1 example.com/apigate - Planted: removed\n")
 		code, out := r.run(apidiff)
 		if code != 1 || !strings.Contains(out, "not approved") {
 			t.Fatalf("exit %d, want 1 with the removal not approved:\n%s", code, out)
@@ -263,14 +282,15 @@ func TestAPICheckGate(t *testing.T) {
 	// The approval list is the tracked file alone: a list named by the
 	// environment approves nothing.
 	t.Run("approval list from the environment is ignored", func(t *testing.T) {
-		r := newAPIGateRepo(t, "v1.0.0-rc.1")
-		r.removePlanted("1.0.0-rc.2")
-		r.write("elsewhere/approved.txt", approvePlanted)
+		t.Parallel()
+		r := newAPIGateRepo(t, "v1.1.0")
+		r.removePlanted("1.1.1")
+		r.write("elsewhere/approved.txt", approvePlantedStable)
 		code, out := r.run(apidiff, "API_APPROVED="+filepath.Join(r.dir, "elsewhere", "approved.txt"))
 		if code != 1 || !strings.Contains(out, "not approved") {
 			t.Fatalf("exit %d, want 1 with the removal not approved:\n%s", code, out)
 		}
-		r.write("scripts/api-approved.txt", approvePlanted)
+		r.write("scripts/api-approved.txt", approvePlantedStable)
 		r.write("elsewhere/approved.txt", "")
 		code, out = r.run(apidiff, "API_APPROVED="+filepath.Join(r.dir, "elsewhere", "approved.txt"))
 		if code != 0 || !strings.Contains(out, "is approved in scripts/api-approved.txt") {
@@ -279,6 +299,7 @@ func TestAPICheckGate(t *testing.T) {
 	})
 
 	t.Run("unreported approval fails", func(t *testing.T) {
+		t.Parallel()
 		r := newAPIGateRepo(t, "v1.0.0-rc.1")
 		r.removePlanted("1.0.0-rc.2")
 		r.write("scripts/api-approved.txt", approvePlanted+approveKept)
@@ -288,17 +309,19 @@ func TestAPICheckGate(t *testing.T) {
 		}
 	})
 
-	t.Run("approval against a stable base does not apply", func(t *testing.T) {
+	t.Run("approval against a stable base applies to a pre-release", func(t *testing.T) {
+		t.Parallel()
 		r := newAPIGateRepo(t, "v1.0.0")
 		r.removePlanted("1.1.0-rc.1")
 		r.write("scripts/api-approved.txt", "v1.0.0 example.com/apigate - Planted: removed\n")
 		code, out := r.run(apidiff)
-		if code != 1 || !strings.Contains(out, "not honoured") || !strings.Contains(out, "not approved") {
-			t.Fatalf("exit %d, want 1 with the approval ignored after a stable base:\n%s", code, out)
+		if code != 0 || !strings.Contains(out, "is approved in") {
+			t.Fatalf("exit %d, want 0 with the removal approved against a stable base:\n%s", code, out)
 		}
 	})
 
 	t.Run("approval with nothing reported fails", func(t *testing.T) {
+		t.Parallel()
 		r := newAPIGateRepo(t, "v1.0.0-rc.1")
 		r.write("VERSION", "1.0.0-rc.2\n")
 		r.write("scripts/api-approved.txt", approvePlanted)
@@ -308,17 +331,92 @@ func TestAPICheckGate(t *testing.T) {
 		}
 	})
 
-	t.Run("unlistable base fails closed", func(t *testing.T) {
-		r := newAPIGateRepo(t, "v1.0.0")
-		r.write("go.mod", apiGateModule+"\nbogus directive\n")
-		r.git("add", "go.mod")
-		r.git("commit", "-q", "-m", "unparsable go.mod")
-		r.git("tag", "-f", "v1.0.0")
-		r.write("go.mod", apiGateModule)
-		r.write("VERSION", "1.0.1\n")
-		code, out := r.run(apidiff)
-		if code != 2 || !strings.Contains(out, "cannot list") {
-			t.Fatalf("exit %d, want 2 reporting the unlistable module:\n%s", code, out)
-		}
-	})
+	// A leftover approval is refused whatever VERSION is.
+	for _, tc := range []struct{ base, version string }{
+		{"v1.1.0-rc.1", "1.1.0-rc.2"},
+		{"v1.1.0", "1.1.1"},
+		{"v1.0.0-rc.1", "1.0.0"},
+		{"v1.1.0-rc.1", "1.1.1-rc.1"},
+		{"v1.0.0", "1.0.1"},
+		{"v1.0.0-rc.1", "2.0.0"},
+	} {
+		t.Run("leftover approval with VERSION "+tc.version+" against "+tc.base+" fails", func(t *testing.T) {
+			t.Parallel()
+			r := newAPIGateRepo(t, tc.base)
+			r.write("VERSION", tc.version+"\n")
+			r.write("scripts/api-approved.txt", tc.base+" example.com/apigate - Planted: removed\n")
+			code, out := r.run(apidiff)
+			if code != 1 || !strings.Contains(out, "\nexample.com/apigate - Planted: removed\n") || !strings.Contains(out, "not reported") {
+				t.Fatalf("exit %d, want 1 naming the leftover approval:\n%s", code, out)
+			}
+		})
+	}
+
+	// A check that could not run fails on both sides of the first stable
+	// version.
+	for _, tc := range []struct{ base, version string }{
+		{"v1.0.0", "1.0.1"},
+		{"v1.1.0-rc.1", "1.1.0-rc.2"},
+	} {
+		t.Run("unlistable base "+tc.base+" fails closed", func(t *testing.T) {
+			t.Parallel()
+			r := newAPIGateRepo(t, tc.base)
+			r.write("go.mod", apiGateModule+"\nbogus directive\n")
+			r.git("add", "go.mod")
+			r.git("commit", "-q", "-m", "unparsable go.mod")
+			r.git("tag", "-f", tc.base)
+			r.write("go.mod", apiGateModule)
+			r.write("VERSION", tc.version+"\n")
+			code, out := r.run(apidiff)
+			if code != 2 || !strings.Contains(out, "cannot list") {
+				t.Fatalf("exit %d, want 2 reporting the unlistable module:\n%s", code, out)
+			}
+		})
+	}
+
+	// The first stable version is v1.1.0: a removal is only reported while
+	// VERSION and the base are both pre-releases up to v1.1.0. In every other
+	// case it needs an approval against that base.
+	for _, tc := range []struct {
+		base, version string
+		reported      bool
+	}{
+		{"v1.0.0-rc.2", "1.1.0-rc.1", true},
+		{"v1.1.0-rc.1", "1.1.0-rc.2", true},
+		{"v1.0.0-rc.2", "1.0.7-alpha", true},
+		{"v1.1.0-rc.1", "1.1.0", false},
+		{"v1.1.0-rc.1", "1.1.0+build-1", false},
+		{"v1.1.0-rc.1", "1.1.1-rc.1", false},
+		{"v1.1.0-rc.1", "1.2.0-rc.1", false},
+		{"v1.1.0-rc.1", "1.10.0-rc.1", false},
+		{"v1.1.0", "1.1.0-rc.2", false},
+		{"v1.1.0", "1.1.1", false},
+		{"v1.2.0-rc.1", "1.1.0-rc.2", false},
+	} {
+		t.Run("removal with VERSION "+tc.version+" against "+tc.base, func(t *testing.T) {
+			t.Parallel()
+			planted := tc.base + " example.com/apigate - Planted: removed\n"
+			wantCode, wantText, wantApproved := 1, "not approved", "is approved in"
+			if tc.reported {
+				wantCode, wantText, wantApproved = 0, "reported and do not fail", "reported and do not fail"
+			}
+			r := newAPIGateRepo(t, tc.base)
+			r.removePlanted(tc.version)
+			code, out := r.run(apidiff)
+			if code != wantCode || !strings.Contains(out, "\n- Planted: removed\n") || !strings.Contains(out, wantText) {
+				t.Fatalf("no approval: exit %d, want %d printing the removal and %q:\n%s", code, wantCode, wantText, out)
+			}
+			r.write("scripts/api-approved.txt", planted)
+			code, out = r.run(apidiff)
+			if code != 0 || !strings.Contains(out, "\n- Planted: removed\n") || !strings.Contains(out, wantApproved) {
+				t.Fatalf("approval: exit %d, want 0 printing the removal and %q:\n%s", code, wantApproved, out)
+			}
+			stale := planted + tc.base + " example.com/apigate - Kept: removed\n"
+			r.write("scripts/api-approved.txt", stale)
+			code, out = r.run(apidiff)
+			if code != 1 || !strings.Contains(out, "Kept: removed") || !strings.Contains(out, "not reported") {
+				t.Fatalf("stale approval: exit %d, want 1 naming it:\n%s", code, out)
+			}
+		})
+	}
 }

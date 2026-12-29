@@ -23,14 +23,15 @@ import (
 // ---------------------------------------------------------------------------
 // Every limit must be enforced on WRITE as well as on READ
 //
-// They were read-only, so MarshalTo emitted values UnmarshalFrom refuses. For a
+// Read-only limits would let MarshalTo emit values UnmarshalFrom refuses. For a
 // transport-only type that is an asymmetry; for Membership and ConfigChange it
-// is a DURABILITY bug, because both are committed to the raft log:
+// would be a DURABILITY bug, because both are committed to the raft log:
 //
 //   - Membership is the Cmd of the EntryInitialMembership at log index 1.
-//     Host.StartShard copies the caller's members map into it unchecked, so an
-//     over-length address bootstrapped the shard successfully and then made
-//     every subsequent start fail: reconstructShardMembership decodes that
+//     Host.StartShard checks the caller's members map against the same limits
+//     before it copies it. With neither check an over-length address would
+//     bootstrap the shard successfully and then make every subsequent start fail:
+//     reconstructShardMembership decodes that
 //     entry, getMap refuses the value, and the error propagates out of
 //     StartShard. Permanently, on data the shard itself wrote.
 //   - ConfigChange is the Cmd of an EntryConfigChange. An unreadable one is a
@@ -113,8 +114,8 @@ func TestMembershipMarshalAcceptsTheLimitExactly(t *testing.T) {
 }
 
 // TestConfigChangeMarshalRefusesOversizedIdentity covers the trailing identity
-// field, whose bound is the only one on this type that a caller reaches through
-// the Host API (RequestAddNodeWithIdentity).
+// field, whose value a caller supplies through the Host API
+// (RequestAddNodeWithIdentity).
 func TestConfigChangeMarshalRefusesOversizedIdentity(t *testing.T) {
 	cc := ConfigChange{
 		Type:         AddNode,
@@ -143,9 +144,9 @@ func TestConfigChangeMarshalRefusesOversizedIdentity(t *testing.T) {
 	}
 }
 
-// TestMarshalRefusesWhatUnmarshalRefuses sweeps the remaining five limits the
-// reproduction listed, so no type is left able to emit what this package cannot
-// parse.
+// TestMarshalRefusesWhatUnmarshalRefuses sweeps five more limits that MarshalTo
+// shares with UnmarshalFrom, one each on Entry, Message, MessageBatch,
+// SnapshotFile and Snapshot.
 func TestMarshalRefusesWhatUnmarshalRefuses(t *testing.T) {
 	t.Run("Entry.Cmd over MaxEntrySize", func(t *testing.T) {
 		e := Entry{Index: 1, Term: 1, Type: EntryNormal, Cmd: make([]byte, MaxEntrySize+1)}
@@ -209,7 +210,7 @@ func TestMarshalRefusesWhatUnmarshalRefuses(t *testing.T) {
 // Decoding into a local and assigning the receiver only on success is what
 // removes the whole class.
 //
-// Latent today, because all three call sites abandon the value on error. That
+// Latent today, because every call site abandons the value on error. That
 // is exactly why it needs a test: the invariant is a property of the
 // decoder, and nothing else would notice if a future refactor moved it back
 // into the callers.

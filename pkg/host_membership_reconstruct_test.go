@@ -32,7 +32,8 @@ import (
 // builds a Membership from the caller's members map, which carries VOTER
 // ADDRESSES AND NOTHING ELSE — no witnesses, no observers, no Removed
 // tombstones, no committed identities, and neither the replicated witness
-// policy nor the replicated session policy. Every one of those is state the
+// policy nor the replicated session policy. The seed takes the identities and
+// both policies from this node's own Config. Every one of those is state the
 // shard agreed on and this replica must not unilaterally revise, so each field
 // is asserted individually below rather than through a whole-struct compare
 // that would silently accept a new field it does not know about.

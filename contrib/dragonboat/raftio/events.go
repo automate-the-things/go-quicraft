@@ -71,7 +71,8 @@ func GetNodeInfo(shardID, replicaID uint64) NodeInfo {
 // leader changes.
 type IRaftEventListener interface {
 	// LeaderUpdated is called when the known leader or term of a shard
-	// replica changes.
+	// replica changes. A term change with no leader known before or after
+	// it is not reported.
 	LeaderUpdated(info LeaderInfo)
 }
 

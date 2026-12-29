@@ -57,7 +57,7 @@ func NewWorkSignal(numWorkers int) *WorkSignal {
 //
 // The Load fast path avoids the Swap write barrier under contention
 // when multiple goroutines notify the same worker concurrently. This
-// is safe because the step worker iterates ALL nodes in processReady(),
+// is safe because the step worker iterates all nodes in processReady(),
 // not just the ready set, so no work is missed by the early return.
 //
 // Safe for concurrent use by multiple goroutines.

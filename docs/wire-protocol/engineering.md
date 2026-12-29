@@ -1,6 +1,6 @@
 # Wire Protocol — Engineering Contract
 
-> **Status: NORMATIVE** · Scope: go-quicraft `pkg/proto` · Last verified: 2026-12-23
+> **Status: NORMATIVE** · Scope: go-quicraft `pkg/proto` · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 Import path: `github.com/jeremyhahn/go-quicraft/pkg/proto`
@@ -564,7 +564,7 @@ caller sets it.
 
 `Reset` drops a `Requests` slice whose capacity exceeds
 `maxRetainedRequests` (256), and resets each retained message in turn so
-`Message.maxRetainedEntries` is actually applied. Truncating `Requests`
+`maxRetainedEntries` is actually applied. Truncating `Requests`
 alone would leave the backing array holding messages whose `Entries` slices
 are still live.
 
@@ -785,7 +785,7 @@ invariant intact.
 does not limit sessions; the per-principal session cap is
 `MaxSessionsPerOwner`, a different field with a different failure mode.
 
-`MaxTotalSessions` is the policy-present discriminator: `config.Validate`
+`MaxTotalSessions` is the policy-present discriminator: `Config.Validate`
 rejects a zero value and `SetDefaults` fills it, so every seeded policy
 carries a non-zero cap. That is what lets `SessionExpiryEntries == 0` keep
 its own meaning (expiry explicitly disabled cluster-wide) instead of
@@ -905,7 +905,7 @@ for identical configurations, `putMap` and `putBoolMap` sort keys ascending
 using `sort.Slice` before writing:
 
 ```go
-func sortedKeys(m map[uint64]string) []uint64 {
+func sortedKeys[V any](m map[uint64]V) []uint64 {
     keys := make([]uint64, 0, len(m))
     for k := range m { keys = append(keys, k) }
     sort.Slice(keys, func(i, j int) bool { return keys[i] < keys[j] })
@@ -1087,8 +1087,8 @@ wire**: it is passed by reference within the same process. It aggregates:
 - `ReadyToRead` -- confirmed read index requests
 - `ReadOnly` -- flag for engine to bypass commit/apply pipeline
 
-The `ReadOnly` flag is set by `Peer.GetUpdate` when the update contains
-only `ReadyToRead` states with no entries, state changes, or snapshots.
+The `ReadOnly` flag is set by `Peer.GetUpdate` when the update has no
+entries, state change, or snapshot; it may carry `ReadyToRead` and `Messages`.
 The step worker bypasses the commit/apply pipeline for read-only updates.
 
 `Update` also holds an unexported `committedEntriesPooled *[]Entry`. When
@@ -1186,7 +1186,7 @@ it checks the destination buffer size **first**, so a short buffer reports
 `ErrBufferTooSmall` ahead of any field bound. It deliberately does **not**
 validate `BinVer`: the reader's version gate has to be exercisable by a test
 that marshals an unstamped chunk, and both production producers
-(`emptySnapshotChunk`, `forEachSnapshotChunk`) already stamp `WireVersion`.
+(`emptySnapshotChunk`, `forEachSnapshotChunk`) already stamp `PreviousWireVersion`.
 The transport then overwrites `BinVer` and `DeploymentID` on every chunk with
 the values of the stream it is sent on.
 
@@ -1357,7 +1357,10 @@ values (not `fmt.Errorf`):
 Raft also returns `ErrLogIndexOutOfRange` and `ErrTermOutOfRange` for persisted
 state that is out of range, `ErrLogIndexOutOfRange` for a proposed or
 replicated batch that would pass `MaxLogIndex`, and `ErrTermOutOfRange` for a
-replicated entry whose term is 0 or above the leader's.
+replicated entry whose term is 0 or above the leader's. A replica that wins an
+election with its log already at `MaxLogIndex` cannot append the empty entry of
+its new term: it logs `ErrLogIndexOutOfRange` and stays a follower. A snapshot
+import also returns `ErrTermOutOfRange` for a term of `MaxTerm - 2^20` or above.
 
 Two errors are typed rather than sentinel, and each matches a sentinel under
 `errors.Is`:
@@ -1474,8 +1477,7 @@ data from a buffer already reused by the next receive.
 owns. The interface forbids an implementation from returning a `Cmd` that
 aliases its own storage (see `logdb.CopyEntryCmd`), because a write through it
 would corrupt the log the replica serves to followers and replays on restart.
-The Raft protocol layer copies Cmd data into outbound Message
-entries via `MarshalTo`.
+The transport copies Cmd data into the outbound frame via `MarshalTo`.
 
 ### State machine boundary
 
@@ -1597,7 +1599,8 @@ to describe them.
 
 **The rule: bump `WireVersion` whenever any type reachable from
 `MessageBatch` or `SnapshotChunk` changes layout, including the embedded
-persisted ones.** The transport number is the supremum of every layout
+persisted ones, and whenever the set of message, entry or config-change types
+changes.** The transport number is the supremum of every layout
 version on the wire, never a number that only tracks the transport-only
 fields. A compile-time constant assertion in `membership.go` enforces
 `WireVersion >= membershipFormatVersion`, so the `Membership` half of that is
@@ -1685,20 +1688,22 @@ Targets: `make test-proto`, `make bench-proto`, `make ci-fuzz-seeds`,
 
 | File | Pins |
 |---|---|
-| `encoding_test.go` | the scalar, string, bytes and map primitives, including the `math.MaxInt32` guard |
+| `encoding_test.go` | the scalar, string, bytes and map primitives |
 | `allocbounds_test.go` | that limits are checked **before** allocation |
 | `amplification_test.go` | `TestDecodeMemoryAmplification` builds the densest frames the format admits and fails if any exceeds `MaxDecodeMemoryFactor`. The measured worst case is 5.2x; a decoder that clamps its map size hint can exceed the bound. |
-| `partial_decode_test.go` | truncated buffers at every field boundary |
-| `session_owner_layout_test.go` | the 68-byte `Entry` header offsets, `OwnerID` included |
+| `partial_decode_test.go` | that a failed `ConfigChange` decode, cut at any byte, leaves the receiver unchanged |
+| `session_owner_layout_test.go` | the 68-byte `Entry` header and 65-byte `Membership` fixed sizes, and the round trip of `OwnerID` and the session policy |
 | `hardening_regression_test.go` | the hardening findings, kept as regressions |
 | `pool_test.go` | `GetEntrySlice` / `PutEntrySlice` reuse |
-| `constants_test.go` | the exported limits and the name/value helpers |
+| `constants_test.go` | the name helpers and the free-order predicates |
 | `golden_test.go` | the encoded bytes of each layout against `testdata/golden/` |
 | `wire_layout_test.go` | the transport layout fingerprint and the `WireVersion` it was recorded at |
+| `wire_types_test.go` | the accepted message, entry and config-change types and their names against `testdata/wire_types.golden` |
+| `codec_contract_test.go` | values at the exact limits, and that a failed `Membership` decode leaves the receiver unchanged |
 | `wireversion_test.go`, `wirewindow_test.go` | both version namespaces, their accepted sets and the window rules |
 | `bounds_test.go` | `Snapshot.CheckBounds` |
 | `validation_gates_test.go` | the refusal of a chunk whose `ChunkSize` disagrees with its data |
-| `writeside_chunk_test.go`, `writeside_limits_test.go`, `writeside_types_test.go` | that the encoders refuse the sizes and types the decoders refuse |
+| `writeside_chunk_test.go`, `writeside_limits_test.go`, `writeside_types_test.go` | that the encoders refuse the sizes and types the decoders refuse, and the `math.MaxInt32` length guard |
 | `message_origin_test.go` | that `Origin` never reaches the wire and decodes as `OriginRemote` |
 | `leaderexec_test.go` | the `LeaderExec` and `LeaderExecResp` round trip |
 | `snapshotfile_contract_test.go` | the `SnapshotFile` bounds and its `Metadata` aliasing |
@@ -1726,7 +1731,8 @@ and take a `[]byte`; a malformed frame is constructed directly.
 
 **Fixtures**: the fuzz corpora are the fixtures, and they are checked in so a
 crash found once stays a regression test. The byte layouts are also pinned by
-`testdata/golden/*.bin` and `testdata/wire_layout.golden`.
+`testdata/golden/*.bin` and `testdata/wire_layout.golden`, and the accepted
+types by `testdata/wire_types.golden`.
 
 ## Observability
 
