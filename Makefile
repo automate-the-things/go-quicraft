@@ -1668,8 +1668,10 @@ lint-gates:
 
 # Compares the exported API of every public package (root module and
 # contrib/dragonboat) with the last release or candidate tag, using apidiff pinned by the
-# root go.mod's tool directive. Before v1.0.0 incompatible changes are
-# printed and pass; from v1.0.0 one fails unless VERSION is a new major. See
+# root go.mod's tool directive. While VERSION and that tag are both pre-releases
+# of a version up to v1.1.0, the first stable version, incompatible changes are
+# printed and pass. Otherwise one fails, unless VERSION is a new major or
+# scripts/api-approved.txt approves the change against that tag. See
 # scripts/api-check.sh and docs/compatibility/engineering.md.
 .PHONY: api-check
 api-check:
