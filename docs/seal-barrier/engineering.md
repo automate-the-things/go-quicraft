@@ -1014,7 +1014,10 @@ Delegated mode logs `barrier initialized (hardware mode)` and
 the write lock is released, in order, before they return. `Rotate` and `Reset`
 write theirs on another goroutine, in order and best effort; so do the three
 calls above when embedder code panics in them. In all of them the handler may use
-the barrier, and its panic does not reach the caller.
+the barrier, and its panic does not reach the caller. The exceptions are the two
+errors about the AAD support of a delegated encryptor (the failed probe, and
+`RequireContextAAD` on a barrier that cannot bind): `Unseal` writes them with the
+lock held, as `Initialize` and `Seal` write their setup and lifecycle records.
 
 How a record of these calls holds an error:
 

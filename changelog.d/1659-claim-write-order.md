@@ -30,7 +30,9 @@
 - `Barrier.Unseal`, `PurgeEpochsBefore` and `SetSealedRootKey` write their log
   records after the lock is released, in order, before they return. A log handler
   may use the barrier, and its panic does not reach the caller. When the call
-  itself panics, its records are written on another goroutine. (#1659)
+  itself panics, its records are written on another goroutine. The two errors
+  about the AAD support of a delegated encryptor are still written while the lock
+  is held. (#1659)
 - All records of `Barrier.Reset` are written on another goroutine, in order.
   (#1659)
 - The records of a claim or a purge that was not persisted, of a failed restart
