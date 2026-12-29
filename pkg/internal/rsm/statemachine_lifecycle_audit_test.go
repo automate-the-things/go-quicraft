@@ -68,13 +68,6 @@ func (kv *closeWatchingKV) Close(ctx context.Context) error {
 	return kv.testKV.Close(ctx)
 }
 
-// TestAudit_RLockContext_ParkedReaderSeesCloseNotStaleState checks the
-// Close interaction of rlockContext: Close takes the guard's write side
-// directly and never signals readWait, so a context-aware reader parked
-// behind it must be woken by its poll, and once Close has released the guard
-// it must return ErrClosed rather than run against the closed state machine.
-// Close gets the guard only after the poll has woken the reader twice.
-// Both read entry points are covered.
 // waitForReaderWakeups returns once the one reader registered in readWait has
 // been woken from its wait rounds times.
 //
@@ -104,6 +97,13 @@ func waitForReaderWakeups(t *testing.T, q *readWaitQueue, rounds int) {
 	}
 }
 
+// TestAudit_RLockContext_ParkedReaderSeesCloseNotStaleState checks the
+// Close interaction of rlockContext: Close takes the guard's write side
+// directly and never signals readWait, so a context-aware reader parked
+// behind it must be woken by its poll, and once Close has released the guard
+// it must return ErrClosed rather than run against the closed state machine.
+// Close gets the guard only after the poll has woken the reader twice.
+// Both read entry points are covered.
 func TestAudit_RLockContext_ParkedReaderSeesCloseNotStaleState(t *testing.T) {
 	for _, tc := range []struct {
 		name string
