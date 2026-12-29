@@ -39,8 +39,8 @@ func checkFreshSplits(t *testing.T, secret []byte, first, second [][]byte) {
 }
 
 // TestSplit_UsesFreshRandomnessEachTime checks the package's own random
-// source: two splits of one secret share nothing. It replaces no reader, and
-// is not parallel because other tests do.
+// source: two splits of one secret give a different value at every index.
+// It replaces no reader, and is not parallel because other tests do.
 func TestSplit_UsesFreshRandomnessEachTime(t *testing.T) {
 	const threshold, total = 2, 3
 	secret := []byte("0123456789abcdef0123456789ABCDEF")

@@ -32,8 +32,7 @@ import (
 //	raft.handleTimeoutNow        the selfRemoved bar on the transfer path,
 //	                             which bypasses startElection entirely
 //
-// Every multi-node membership test removes a FOLLOWER, so the leader case was
-// exercised only by the single-Peer path. The failure it guards is a two-leader
+// The failure it guards is a two-leader
 // term: a removed replica's remotes are rebuilt from the surviving
 // configuration, so it computes quorum over a voting set it is not in, counts
 // its own vote, and can declare itself leader for a term the real configuration
@@ -145,8 +144,8 @@ func TestPeer_LeaderSelfRemoval_CannotWinASubsequentElection(t *testing.T) {
 			len(votes))
 	}
 
-	// 3. Vote grants from every surviving member, at the term a campaign would
-	//    have used. Nothing may promote a replica that never legitimately
+	// 3. Vote grants from every surviving member, at the replica's current
+	//    term. Nothing may promote a replica that never legitimately
 	//    became a candidate.
 	for _, from := range []uint64{2, 3} {
 		mustHandle(t, p, proto.Message{

@@ -2,7 +2,7 @@
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg/internal/transport`,
 > `pkg/internal/transport/revocation`, `pkg/internal/registry`,
-> `pkg/internal/netaddr` · Last verified: 2026-10-13
+> `pkg/internal/netaddr` · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 ## The problem
@@ -23,8 +23,8 @@ QUIC 1.0 (RFC 9000) gives:
 
 - **Multiplexed streams**, so one stalled shard does not head-of-line-block
   the others. This is the reason for the choice; the rest is a bonus.
-- **Built-in TLS 1.3.** 0-RTT is available and off by default, because 0-RTT
-  data is replayable.
+- **Built-in TLS 1.3.** Early data (0-RTT) is not available: members resume no
+  TLS session, and no setting enables it.
 - **Stream 0 reserved for heartbeats**, pre-opened per connection and reused
   across ticks. Heartbeats also ride a separate priority channel that the
   peer's one send worker drains ahead of data and again after every data frame
@@ -225,8 +225,8 @@ the wire. The contract is in
 
 ### Revocation fails closed
 
-CRL files hot-reload on SHA-256 content change, polled every `CheckInterval`
-(60s). OCSP goes through `OCSPResponderURL` with a 4096-entry cache and a TTL of
+CRL files are read and verified again at every `CheckInterval` (60s); the
+SHA-256 content hash only decides whether `CRL reloaded` is logged. OCSP goes through `OCSPResponderURL` with a 4096-entry cache and a TTL of
 `OCSPCacheSeconds` (300). `Mode` is `"crl"`, `"ocsp"`, `"both"` or `"any"`
 (the default).
 
@@ -245,10 +245,13 @@ Without that, a revoked node, which still holds its own CA-issued certificate,
 could answer its own OCSP query "good" from a position on the path to the
 responder.
 
-The check is installed as `VerifyConnection`, not `VerifyPeerCertificate`, so
-resumed sessions are checked too. Live connections are re-checked on the 30 s
+The check is installed as `VerifyConnection` and no TLS session is resumed
+between members (no tickets, no client session cache), so every handshake is
+checked, a reconnect included; a reconnect costs one certificate flight and one
+handshake signature per side. Live connections are re-checked on the 30 s
 cleanup tick, so a certificate revoked after admission loses its session
-within one tick.
+within one tick of the checker learning of it: at the next CRL reload, or when
+a cached OCSP answer expires.
 
 ### Memory is budgeted before it is committed
 
@@ -263,7 +266,10 @@ A peer must not be able to make this process allocate by asserting a size.
   same unit, and never below one maximum-size frame.
 - `MaxSnapshotReceiveMemory` (1 GB), `MaxConcurrentSnapshotReceives` (4) and
   `MaxSnapshotReceiveRate` (256 MB/s) bound snapshot receives independently,
-  with per-peer sub-limits.
+  with per-peer sub-limits: a transfer is held in memory, and one peer gets
+  ceil(n/2) of the n slots and the same share of the memory (512 MiB at the
+  defaults), so a larger snapshot is refused on every attempt. The rate paces each transfer separately, so the
+  host-wide ceiling is the rate times `MaxConcurrentSnapshotReceives`.
 - `MaxIncomingConnections` (256), `MaxConnectionsPerIP` (16) and
   `MaxStreamsPerConnection` (256) bound the connection surface.
 - `StreamReadIdleTimeout` (30s) bounds how long a read waits at a clean frame
@@ -271,9 +277,12 @@ A peer must not be able to make this process allocate by asserting a size.
 
 ### Embedder code runs after the transport has settled
 
-The transport calls code it does not own in three places: a `slog` handler, an
+The transport calls code it does not own at these points: a `slog` handler, an
 `EventListener` callback (including the revocation `OnCertRevoked`
-notification), and a `MetricsCollector`. None of it runs between a state change
+notification), a `MetricsCollector`, the host's identity resolver and refusal
+callbacks, the `PeerVerifier` hook, which runs
+during connection setup on a contained goroutine, and the `AdmissionCheck`,
+which runs on a contained goroutine before an inbound connection exists. None of it runs between a state change
 and the cleanup that settles it, because a panic or `runtime.Goexit` there would
 skip that cleanup and leave a slot taken, a dead connection pooled or a lock
 held. Structural work finishes first. Diagnostics on a path that still has work
@@ -375,6 +384,9 @@ is the one package tree `make verify-fips` does not judge, and what covers it
 instead. It is not a waiver for that tree's cryptography: `make
 verify-fips-exempt` runs it under `GODEBUG=fips140=on`, so everything on the
 revocation path other than the one primitive below is still proven approved.
+Both targets run twice: once under the Go Cryptographic Module v1.26.0
+(`GOFIPS140=v1.26.0`, NIST certificate 5581) and once under `latest`, the
+toolchain's own module source.
 
 The QUIC transport itself is inside the approved-only gate.
 
@@ -407,7 +419,8 @@ unexported `crypto/tls.aeadAESGCMTLS13`. Three consequences:
   [golang/go#79219](https://github.com/golang/go/issues/79219) and the pending
   `NewGCMForQUIC` constructor; when the standard library exports one, the
   linkname goes away. A toolchain bump is something to re-measure this gate
-  against, which `make verify-fips` does on every nightly run.
+  against, which `make verify-fips` does in the merge queue and on a weekly
+  schedule.
 
 go-quicraft requires `quic-go` v0.67.0. The dispatch, the linkname and the `go`
 directive above are that version's.
@@ -477,7 +490,9 @@ Four things, all checkable:
    The tag is for the seal layer: Argon2id and ChaCha20-Poly1305 are compiled
    out rather than refused at runtime. It is also the only combination
    `make verify-fips` exercises.
-3. Run with `GOFIPS140=latest GODEBUG=fips140=only`.
+3. Build with `GOFIPS140=v1.26.0`, the certified module version, and run with
+   `GODEBUG=fips140=only`. `GOFIPS140=latest` is tested the same way, but it
+   links the toolchain's own module source, not the certified version.
 4. Configure revocation `Mode: "crl"` with at least one CRL path, so the OCSP
    CertID is never computed.
 
@@ -503,8 +518,8 @@ anyone's word:
    one package tree, by a deny-list keyed on a single Makefile variable
    (`FIPS_EXCLUDED`), and `test/buildgates/fips_gate_test.go` fails if that
    list grows, if the tree it names is widened to the whole transport, if the
-   mode is weakened from `only`, or if the excluded tree stops being run by
-   `make verify-fips-exempt`.
+   mode is weakened from `only`, if either module run is dropped, or if the
+   excluded tree stops being run by `make verify-fips-exempt`.
 2. **The excluded tree is still gated**, one notch lower, at
    `GODEBUG=fips140=on`. `on` loads the validated module, so it proves
    everything on the revocation path apart from the cited hash is approved.

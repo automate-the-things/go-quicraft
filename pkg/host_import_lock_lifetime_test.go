@@ -22,10 +22,9 @@ import (
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 )
 
-// These pin the lifetime of the per-shard import lock records. A record was
-// installed on the first StartShard, ImportSnapshot or RemoveData of a shard
-// ID and never removed, so a long-lived host held one for every shard ID it
-// had ever seen — including starts that failed.
+// These pin the lifetime of the per-shard import lock records. A record exists
+// only while its lock is held or waited on, so a long-lived host does not hold
+// one for every shard ID it has ever seen — including starts that failed.
 
 // importLockCount reports how many per-shard import lock records the host
 // holds.
@@ -33,10 +32,10 @@ func importLockCount(h *Host) int {
 	return h.importLocks.count()
 }
 
-// TestImportLocks_ShardChurnLeavesNoRecords drives every operation that takes
-// the import lock — a start, a stop, RemoveData, a start refused because the
-// replica is retired — across many shard IDs, and requires the host to hold
-// no lock record once they have all returned.
+// TestImportLocks_ShardChurnLeavesNoRecords drives a shard's life — a start,
+// a stop, RemoveData, a start refused because the replica is retired; all but
+// the stop take the import lock — across many shard IDs, and requires the host
+// to hold no lock record once they have all returned.
 func TestImportLocks_ShardChurnLeavesNoRecords(t *testing.T) {
 	h, err := NewHost(testHostConfig(t), WithMemoryLogDB(), WithoutTransport(), WithoutEncryption())
 	if err != nil {
@@ -76,7 +75,7 @@ func TestImportLocks_FailedImportLeavesNoRecord(t *testing.T) {
 	payload := []byte("payload")
 	artifact := buildSnapshotArtifact(t, 42, 1, 0, proto.Membership{}, payload)
 	// Deliver the header and membership, which are read before the lock, and
-	// fail inside the payload, which is read under it.
+	// fail inside the trailer after the payload, both read under it.
 	r := &failAtReader{data: artifact, limit: len(artifact) - len(payload)}
 	err := f.host.ImportSnapshot(context.Background(), f.shardID, r, WithImportDataDir(""))
 	if !errors.Is(err, errTestArtifactStream) {

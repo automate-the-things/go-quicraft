@@ -94,7 +94,7 @@ func TestCampaignGate_TimeoutNowWaitsForBatchOfApplicationEntries(t *testing.T) 
 
 // TestCampaignGate_DeferredTimeoutNowRevalidatedAfterDiscard: the batch is
 // discarded, and by then another leader has taken a higher term. The deferred
-// TimeoutNow is checked again against the sender and the term and refused.
+// TimeoutNow is stepped again and dropped, its term being the lower one.
 func TestCampaignGate_DeferredTimeoutNowRevalidatedAfterDiscard(t *testing.T) {
 	quietLogs(t)
 	p, lr := foldBehindPeer(t)
@@ -123,8 +123,8 @@ func TestCampaignGate_DeferredTimeoutNowRevalidatedAfterDiscard(t *testing.T) {
 }
 
 // restartedPeerWithBatchAt4 restarts replica 1 at term 1 with no leader known:
-// the config change at 2 leaves the startup config stale, the entries through
-// 4 are committed and processed stands at 3, so the batch ending at 4 is
+// the entries through 4, a config change at 2 among them, are committed, and
+// processed and the fold marker stand at 3, so the batch ending at 4 is
 // handed out on the first GetUpdate.
 func restartedPeerWithBatchAt4(t *testing.T) *Peer {
 	t.Helper()
@@ -301,9 +301,9 @@ func TestCampaignGate_TimeoutNowFromNonLeaderOrOtherTermNotDeferred(t *testing.T
 	t.Run("another term with no leader known", func(t *testing.T) {
 		p := restartedPeerWithBatchAt4(t)
 		inFlightBatchAt4(t, p)
-		// raft moves to a higher term before the campaign gate, so the gate's
-		// refusal for a message of another term is fed to deferTimeoutNow
-		// directly.
+		// With no leader known, raft refuses a TimeoutNow of a higher term
+		// before the campaign gate, so the gate's refusal for a message of
+		// another term is fed to deferTimeoutNow directly.
 		msg := transferTimeoutNow()
 		msg.Term = 2
 		if err := p.deferTimeoutNow(msg, ErrStaleConfigCannotCampaign); err == nil {

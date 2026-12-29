@@ -222,7 +222,7 @@ func assertInspectionAgree(t *testing.T, label string, s inspectionSample) {
 // TestHost_InspectionAgree checks that LogRange, LogReader (GetRange and
 // NodeState), DiagRaftState, LeaderIDAndTerm, ShardReadReady and
 // StateMachineHash report the same state of one quiescent replica, and that
-// they all move by exactly the number of entries proposed.
+// their indexes all move by exactly the number of entries proposed.
 func TestHost_InspectionAgree(t *testing.T) {
 	const shardID = 1
 	const proposals = 25

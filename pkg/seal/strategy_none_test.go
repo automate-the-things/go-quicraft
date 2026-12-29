@@ -91,6 +91,15 @@ func TestNoneStrategy_BarrierEncryptor_RoundTrip(t *testing.T) {
 		t.Fatalf("Decrypt returned %q, want %q", recovered, plaintext)
 	}
 
+	// Decrypt must not alias the input either. Mutating the ciphertext after
+	// Decrypt must not change the recovered plaintext.
+	for i := range ciphertext {
+		ciphertext[i] ^= 0xFF
+	}
+	if !bytes.Equal(recovered, plaintext) {
+		t.Fatal("Decrypt aliased the input buffer; mutating ciphertext changed the recovered plaintext")
+	}
+
 	// Decrypt must reject a ciphertext shorter than the epoch header.
 	if _, err := enc.Decrypt([]byte{1, 2, 3}); err == nil {
 		t.Fatal("Decrypt of too-short ciphertext should error")

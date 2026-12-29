@@ -110,7 +110,8 @@ var kdfFloorChecks = map[KDFVersion]func(KDFParams) bool{
 // test-only bypass. Exposed (unexported) so the floor can be unit-tested
 // without flipping the package-wide bypass.
 //
-// An unregistered version reports false: it has no floor because it has no
+// An unregistered version is held only to the KeyLen floor: it has no
+// work-factor floor because it has no
 // deriver, and DeriveKey has already refused it with ErrKDFUnsupportedVersion
 // before the floor is consulted.
 func kdfParamsBelowFloor(version KDFVersion, params KDFParams) bool {
@@ -129,7 +130,9 @@ type KDFParams struct {
 	// KeyLen is the desired derived key length in bytes.
 	KeyLen uint32
 
-	// SaltLen is the desired random salt length in bytes (for generation only).
+	// SaltLen is the desired random salt length in bytes. Nothing in this
+	// package reads it: SoftwareStrategy always generates a 32-byte salt, and
+	// DeriveKey uses the salt it is given.
 	SaltLen uint32
 
 	// Argon2id-specific parameters.

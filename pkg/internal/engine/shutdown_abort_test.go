@@ -146,9 +146,9 @@ func TestCommitWorker_SaveStateRetryCancelledOnShutdown(t *testing.T) {
 }
 
 // TestCommitWorker_RetryWaitCompletesWithoutShutdown is the counterpart: with
-// stopC open the backoff elapses and retryWait reports "not cancelled", so the
-// retry budget is actually spent before the batch is failed. Without this the
-// cancelled=true assertion above could pass for the wrong reason.
+// stopC open the backoff elapses and retryWait reports "not cancelled", and
+// with stopC closed it reports "cancelled". Without this the abort asserted
+// above could pass for the wrong reason.
 func TestCommitWorker_RetryWaitCompletesWithoutShutdown(t *testing.T) {
 	rig := newCommitTestRig(16)
 	if cancelled := rig.cw.retryWait(0); cancelled {
@@ -201,7 +201,7 @@ func TestCommitWorker_ApplyHandoffAbortedOnShutdown(t *testing.T) {
 	default:
 	}
 
-	// The item must have been returned to the pool in a reset state.
+	// An item taken from the pool must be in a reset state.
 	pooled, ok := rig.applyPool.Get().(*applyItem)
 	if !ok {
 		t.Fatal("apply pool did not yield an *applyItem")

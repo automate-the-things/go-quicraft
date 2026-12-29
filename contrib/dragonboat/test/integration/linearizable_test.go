@@ -31,12 +31,11 @@ import (
 
 // TestIntegration_DB_LinearizableRead_ImmediateAfterPropose proves that
 // SyncRead returns freshly proposed data without an explicit replication
-// wait. A broken implementation that serves stale reads from local state
-// without performing the ReadIndex protocol would fail this test because
-// the state machine may not yet have applied the entry at the time of
-// the read call. The ReadIndex protocol forces the read to observe the
-// committed entry by confirming leadership and waiting for the local
-// state machine to catch up to the commit index.
+// wait. The read goes to the replica that accepted the proposal, which has
+// applied the entry by the time SyncPropose returns, so a read of local
+// state alone would return the value too. The ReadIndex protocol forces the
+// read to observe the committed entry by confirming leadership and waiting
+// for the local state machine to catch up to the commit index.
 //
 // Reference: Raft Section 8 (linearizable reads via ReadIndex).
 func TestIntegration_DB_LinearizableRead_ImmediateAfterPropose(t *testing.T) {
@@ -49,16 +48,16 @@ func TestIntegration_DB_LinearizableRead_ImmediateAfterPropose(t *testing.T) {
 	leaderIdx := cluster.waitForClusterLeader(shardID, leaderElectionTimeout)
 	t.Logf("leader elected at node[%d]", leaderIdx)
 
-	// Warmup entry required after election (PhD 6.4).
+	// Warmup entry: its commit is an entry of the leader's own term (PhD 6.4).
 	proposeAndWait(t, cluster, trackers, shardID, "warmup", "ok")
 
 	// Propose a key-value pair through SyncPropose on the leader. SyncPropose
-	// returns once the entry is committed (majority replicated), but the local
-	// state machine application is asynchronous and may lag behind.
+	// returns once the entry is committed (majority replicated) and the accepting
+	// replica has applied it; the other replicas may lag behind.
 	//
-	// The read below must hit the replica that ACCEPTED this entry -- that is the
-	// node whose state machine may lag -- so it is taken from the proposal rather
-	// than from leaderIdx, which was read before the warmup above.
+	// The read below must hit the replica that ACCEPTED this entry, so it is taken
+	// from the proposal rather than from leaderIdx, which was read before the
+	// warmup above.
 	session := dbClient.NewNoOPSession(shardID, nil)
 	cmd := encodeKVPut("lin-key", "lin-value")
 	leaderHost := cluster.proposeToLeader(t, session, cmd, defaultTimeout).Host
@@ -66,14 +65,13 @@ func TestIntegration_DB_LinearizableRead_ImmediateAfterPropose(t *testing.T) {
 	// IMMEDIATELY call SyncRead on the SAME leader without calling
 	// waitForReplication. If the implementation correctly uses the ReadIndex
 	// protocol, SyncRead will wait until the local state machine has applied
-	// up to the read index before executing the lookup. A broken
-	// implementation that reads directly from local state would return empty.
+	// up to the read index before executing the lookup.
 	readCtx, readCancel := context.WithTimeout(context.Background(), defaultTimeout)
 	defer readCancel()
 
 	//quicraft:direct-read the replica that ACCEPTED the entry is the subject: reading
-	// immediately from that same host is what proves ReadIndex waits for
-	// the local state machine instead of returning empty
+	// immediately from that same host must return the value that
+	// SyncPropose has just reported as applied
 	result, err := leaderHost.SyncRead(readCtx, shardID, encodeKVGet("lin-key"))
 	if err != nil {
 		t.Fatalf("SyncRead immediately after propose failed: %v", err)
@@ -115,7 +113,7 @@ func TestIntegration_DB_LinearizableRead_FollowerWithoutExplicitWait(t *testing.
 	leaderIdx := cluster.waitForClusterLeader(shardID, leaderElectionTimeout)
 	t.Logf("leader elected at node[%d]", leaderIdx)
 
-	// Warmup entry required after election (PhD 6.4).
+	// Warmup entry: its commit is an entry of the leader's own term (PhD 6.4).
 	proposeAndWait(t, cluster, trackers, shardID, "warmup", "ok")
 
 	// Find a follower node.
@@ -206,8 +204,8 @@ func TestIntegration_DB_LinearizableRead_FollowerWithoutExplicitWait(t *testing.
 // After stopping the old leader and electing a new one, we issue a SyncRead
 // WITHOUT proposing any warmup/no-op entry manually. If the implementation
 // correctly commits a no-op at term start, the read succeeds. If it does
-// not, the read times out because the leader cannot confirm its commit
-// index.
+// not, every read is refused because the leader has committed no entry of
+// its own term.
 func TestIntegration_DB_LinearizableRead_AfterLeaderFailover_NoManualWarmup(t *testing.T) {
 	cluster := newDBTestCluster(t, 3)
 	defer cluster.close()
@@ -218,7 +216,7 @@ func TestIntegration_DB_LinearizableRead_AfterLeaderFailover_NoManualWarmup(t *t
 	leaderIdx := cluster.waitForClusterLeader(shardID, leaderElectionTimeout)
 	t.Logf("initial leader at node[%d]", leaderIdx)
 
-	// Warmup entry for the first term so the leader can serve reads.
+	// Warmup entry for the first term.
 	proposeAndWait(t, cluster, trackers, shardID, "warmup", "ok")
 
 	// Propose entries and wait for full replication so all nodes have the data.
@@ -227,12 +225,10 @@ func TestIntegration_DB_LinearizableRead_AfterLeaderFailover_NoManualWarmup(t *t
 	t.Logf("pre-failover entry proposed and replicated")
 
 	// Stop the leader to force a new election.
-	oldLeaderIdx := leaderIdx
-	cluster.stopNode(oldLeaderIdx)
-	t.Logf("stopped leader node[%d]", oldLeaderIdx)
+	oldLeaderIdx, oldTerm := stopLeader(t, cluster, dbTestShardConfig, nil)
 
 	// Wait for a new leader to be elected.
-	newLeaderIdx := cluster.waitForClusterLeader(shardID, failoverTimeout)
+	newLeaderIdx := waitForSuccessor(t, cluster, oldLeaderIdx, oldTerm)
 	if newLeaderIdx == oldLeaderIdx {
 		t.Fatal("new leader must not be the stopped node")
 	}
@@ -253,7 +249,7 @@ func TestIntegration_DB_LinearizableRead_AfterLeaderFailover_NoManualWarmup(t *t
 	// no-op arrives as "quicraft: shard not ready". Matching the untranslated
 	// string made the retry loop unreachable: the test passed only when the
 	// FIRST SyncRead won the race with the no-op's replication round and
-	// failed outright otherwise, ~1.5s into a 30s budget it never spent. That
+	// failed outright otherwise, ~1.5s into a 20s budget it never spent. That
 	// is what made this suite load-sensitive.
 	//
 	// IsTempError keeps the assertion intact. If the no-op genuinely never
@@ -328,7 +324,7 @@ func TestIntegration_DB_LinearizableRead_ConcurrentWritesAndReads(t *testing.T) 
 	leaderIdx := cluster.waitForClusterLeader(shardID, leaderElectionTimeout)
 	t.Logf("leader elected at node[%d]", leaderIdx)
 
-	// Warmup entry required after election (PhD 6.4).
+	// Warmup entry: its commit is an entry of the leader's own term (PhD 6.4).
 	proposeAndWait(t, cluster, trackers, shardID, "warmup", "ok")
 
 	// Seed the initial value so reads never see an empty string.

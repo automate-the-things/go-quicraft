@@ -25,6 +25,7 @@ import (
 
 	quicraft "github.com/jeremyhahn/go-quicraft/pkg"
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
+	"github.com/jeremyhahn/go-quicraft/test/applyorder"
 	"github.com/jeremyhahn/go-quicraft/test/testpki"
 )
 
@@ -153,7 +154,7 @@ type readyCluster struct {
 
 func newReadyCluster(t *testing.T, n int) *readyCluster {
 	t.Helper()
-	assertApplyOrder(t)
+	applyorder.Assert(t)
 	c := &readyCluster{
 		t:     t,
 		ca:    testpki.NewCA(t),

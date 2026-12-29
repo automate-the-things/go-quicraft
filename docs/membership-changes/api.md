@@ -1,6 +1,6 @@
 # Membership changes: API
 
-> **Status: NORMATIVE** · Scope: go-quicraft membership · Last verified: 2026-12-23
+> **Status: NORMATIVE** · Scope: go-quicraft membership · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 > Go blocks are excerpts: declarations quoted from the package, and fragments
 > that compile against the public API once `host`, `ctx`, `shardID` and the
@@ -92,7 +92,8 @@ tracks, observers and witnesses included, and `ReplicaProgress.Role` is one of
 `ReplicaRoleVoter`, `ReplicaRoleObserver` or `ReplicaRoleWitness`. An embedder
 replacing a replica by learner-then-promote waits for the observer's `Match` to
 reach the leader's index before the promoting `AddNode`. `Replicas` is empty on
-a follower and for the first call on a shard; the full type is in
+a follower, on a paused replica, on one held on a log write the sealed barrier
+refused, and for the first call on a shard; the full type is in
 [`../multi-group-host/api.md`](../multi-group-host/api.md#replicaprogress).
 `Host.DiagRemotes` renders the same state as text with a `role=` field.
 
@@ -177,8 +178,12 @@ it, then remove its data.
 - `RemoveData` on a running replica returns `*ShardNotStoppedError`, and so
   does one called before the stopped state machine's `Close` has returned.
   While the replica is still stopping, or a start holds the shard, it returns
-  `ErrShardNotReady`; while an import does, `ErrImportInProgress`. Wait for the
+  `ErrShardNotReady`; while an import, a `RelocateReplica` or another
+  `RemoveData` does, `ErrImportInProgress`. Wait for the
   stop to finish and call it again.
+- `RemoveData` returns an error matching `ErrInvalidOperation`, and changes
+  nothing, when the replica's snapshot record lies in another directory than its
+  bootstrap record selects.
 - A removal that fails part-way has recorded its intent durably. Call
   `RemoveData` again to finish it.
 - `RemoveData` retires the replica ID on this host. From then on `StartShard`
@@ -201,8 +206,9 @@ returns once the request is queued, before leadership has moved: poll
 `Host.LeaderID` until it names the target. Naming the current leader is a no-op
 that succeeds. A target that is 0, removed, an observer or a witness is refused
 with `*InvalidMemberError`, and one the shard does not know with
-`*ReplicaNotFoundError`. It also returns `*NotLeaderError` and
-`ErrShardPaused`.
+`*ReplicaNotFoundError`. It also returns `*NotLeaderError`, `ErrShardFailed`
+(whatever the target), `ErrShardPaused`, `ErrShardNotReady`, `ErrSystemBusy`, `ErrShardNotFound`, `ErrClosed`, and
+`ErrCanceled` or `ErrTimeout` when `ctx` has ended.
 
 ### Errors
 
@@ -221,8 +227,9 @@ arrive either way, because the leader checks the index again.
 
 | Error | Meaning |
 |---|---|
-| `*StaleConfigChangeError` (`ErrStaleConfigChange`) | the `configChangeIndex` did not match; another change landed first. Re-read `Membership.ConfigChangeID` and retry. |
-| `ErrRejected` | another config change is still uncommitted. Retry once it commits. |
+| `*StaleConfigChangeError` (`ErrStaleConfigChange`) | the `configChangeIndex` did not match; another change landed first. Re-read `Membership.ConfigChangeID` and retry. An add bound at index 0 that reaches Raft after this replica lost the leadership matches `ErrStaleConfigChange` only, not the type. |
+| `ErrRejected` | another config change is still uncommitted, or the leader has not committed an entry of its term yet. Retry once the change commits, or after `OnLeaderReady`. |
+| `ErrTransferInProgress` | a leadership transfer is running. It is temporary; retry. |
 | `ErrMemberIdentityRequired` | an add without a node identity on a host with a transport |
 | `ErrRemovedMemberIdentity` | the add binds an identity this shard has removed, under any replica ID; see `Membership.RemovedIdentities` |
 | `ErrDuplicateMemberAddress` | the add names a new replica at an address another active member holds |
@@ -241,7 +248,8 @@ arrive either way, because the leader checks the index again.
 | `*ShardNotStoppedError` | a local data operation on a running replica |
 | `*EmptyMembersError`, `*SelfNotInMembersError`, `*InvalidMemberError` | `StartShard` was given an unusable founding member map |
 | `*NonVotingRoleInMembersError` (`ErrNonVotingRoleInMembers`) | `StartShard`, on a first start, for a replica configured as observer or witness that is also listed in the founding member map |
-| `*CorruptConfigEntryError`, `*BootstrapEntryMissingError` | the log's own membership record is unreadable or absent; the shard cannot start |
+| `ErrCorruptConfigEntry`, `*BootstrapEntryMissingError` | inside a `*HostInitError` from `StartShard`: a membership record in the replica's own log is unreadable or absent; the shard cannot start |
+| `*CorruptConfigEntryError`, or a `*CommitError` that matches `ErrCorruptConfigEntry` | on a running shard, through `OnShardFailed`: a committed membership record is unreadable; the shard has failed |
 | `*UnauthorizedMessageError` | an inbound snapshot transfer from a sender not authorized for the shard. Ordinary Raft messages from such a sender are dropped and counted, not returned. |
 
 ### Wire types

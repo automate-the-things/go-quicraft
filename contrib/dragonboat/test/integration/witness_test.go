@@ -23,7 +23,7 @@ import (
 )
 
 // TestIntegration_DB_SyncRequestAddWitness verifies that a witness
-// replica can be added to the cluster via SyncRequestAddWitness.
+// replica can be added to the cluster via SyncRequestAddWitnessWithIdentity.
 // Witnesses participate in voting but do not maintain a full log.
 // Matches dragonboat's TestSyncRequestAddWitness.
 func TestIntegration_DB_SyncRequestAddWitness(t *testing.T) {
@@ -44,8 +44,9 @@ func TestIntegration_DB_SyncRequestAddWitness(t *testing.T) {
 		t.Fatalf("expected 0 witnesses initially, got %d", len(membership.Witnesses))
 	}
 
-	// Add witness replica 30 at a dummy address, through the current leader,
-	// and confirmed by a linearizable read showing it as a WITNESS at that
+	// Add witness replica 30 at a dummy address, through the current leader.
+	// An attempt that fails after it may have been submitted counts as landed
+	// only when a linearizable read shows replica 30 as a WITNESS at that
 	// address -- a voter or a non-voting member at the same ID is a conflict.
 	cluster.addWitnessToLeader(t, 1, 30, "127.10.0.1:59990", dbIdentityFor(30), membership.ConfigChangeID, membershipTimeout)
 
@@ -58,7 +59,7 @@ func TestIntegration_DB_SyncRequestAddWitness(t *testing.T) {
 }
 
 // TestIntegration_DB_RequestAddWitness_Async verifies the async
-// RequestAddWitness variant that returns a RequestState with a
+// RequestAddWitnessWithIdentity variant that returns a RequestState with a
 // ResultC channel for completion notification.
 func TestIntegration_DB_RequestAddWitness_Async(t *testing.T) {
 	cluster := newDBTestCluster(t, 3)

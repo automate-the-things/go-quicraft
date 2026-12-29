@@ -94,8 +94,8 @@ type Membership struct {
 
 	// Identities maps replicaID to the stable node identity the shard has
 	// COMMITTED for it — the value that node reports from Host.NodeIdentity.
-	// It is the key every peer authorizes that replica's quorum-bearing
-	// messages with, in place of its address.
+	// It is the key every peer authorizes that replica's messages with, in
+	// place of its address.
 	//
 	// On a shard bootstrapped by this build behind a transport it is COMPLETE:
 	// admission requires an identity for every member

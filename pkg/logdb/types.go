@@ -118,7 +118,9 @@ type Membership struct {
 	// non-voting observer replicas.
 	Observers map[uint64]string
 	// Witnesses maps replica IDs to their network addresses for
-	// witness replicas that only vote but do not store log entries.
+	// witness replicas, which vote and store only the index and term of
+	// ordinary log entries. They keep the commands of configuration
+	// changes and of the initial membership.
 	Witnesses map[uint64]string
 	// Removed tracks replica IDs that have been removed from the cluster.
 	Removed map[uint64]bool
@@ -154,7 +156,7 @@ type Membership struct {
 	// removing it. Certificate revocation is the only remaining control at that
 	// point, and it is opt-in.
 	//
-	// Its key set is a strict subset of Removed's: an entry appears only when a
+	// Its key set is a subset of Removed's: an entry appears only when a
 	// removal commits for a member that had a committed identity. A backend
 	// that persists Removed and drops this map is therefore internally
 	// inconsistent, not merely lossy.
@@ -226,7 +228,7 @@ type Bootstrap struct {
 
 // LogHold is a replica's durable log hold: the replica must not vote or
 // campaign until its durable log reaches Index. It is a record of its own,
-// apart from the hard state, written with LogDB.SaveLogHold.
+// apart from the hard state, written with LogHoldStore.SaveLogHold.
 type LogHold struct {
 	// Index is the log index the replica must reach. It is never 0 in a
 	// stored hold; math.MaxUint64 means the replica is held and the index is

@@ -79,9 +79,11 @@ varies between runs).
    reads answered while the replica was down. Every fourth cycle instead
    waits until all three replicas have saved a snapshot and compacted their
    logs, SIGKILLs all three at once, keeps them down for the cycle's time,
-   restarts them, requires each to recover from a snapshot and the cluster
-   to acknowledge a new write within 60 s. The checker
-   then reads the ack log back from disk and, after that, reads each
+   restarts them and allows 60 s, counted from the first restart, for the
+   whole recovery: every replica must serve a linearizable read and report a
+   recovery from a snapshot, and the cluster must acknowledge a write called
+   after the restart. If any of these is missing, the run fails and the error
+   names it. The checker then reads the ack log back from disk and, after that, reads each
    replica's state through `GET /all`. That read is linearizable, so an
    answer that lacks an acknowledged write or holds another value for it
    is a stale read and fails at once; only an unavailable read (transport
@@ -102,19 +104,23 @@ with `-clusterproof.readers=0`, twice: the baseline must pass, and
 `-clusterproof.ack-before-commit` must fail on missing acknowledgements.
 
 CI also runs `make test-clusterproof` in the toolchain image, as a step of the
-`toolchain-suites` job ("Toolchain suites [errfs, 0-RTT, modules, cluster
-proof, toolchain image]"). The step runs on every push to main, in the merge
-queue, on the weekly schedule and on a manual run on main. On a pull request
+`toolchain-suites` job ("Toolchain suites [errfs, modules, cluster
+proof, toolchain image]"). The step runs in the merge queue, on the weekly
+schedule, on a manual run on `main` or `ci/deps-bump`, and on a push to main,
+unless the push is docs-only or its commit already has a green merge queue run. On a pull request
 that is not a draft it runs with the `ci:full` label, or when a changed file
 matches `CLUSTERPROOF_PATTERN` in `ci.yml`: `pkg/internal/raft/`,
 `pkg/logdb/`, `pkg/internal/transport/`, `pkg/proto/`, `pkg/wireswitch*`,
 `test/clusterproof/` or `test/upgrade/`. CI Gate requires the job; it accepts a
-skip only on a docs-only pull request, or when no changed file selects the
-job. A failed run uploads the harness log, with its seed and reproduce line, as
+skip only on a docs-only change, on a push whose commit already has a green
+merge queue run, or when no changed file selects the job. A failed run uploads the harness log, with its seed and reproduce line, as
 the `clusterproof-log` artifact.
 
-`release.yml` does not run the harness. `make integration-test-clusterproof-ci`
-runs the `test/buildgates` tests that pin this wiring, then the harness.
+Every release runs the harness too: the process-crash gate of
+`release-gates.yml`, which `release.yml` and `release-on-push.yml` call, runs
+`make test-clusterproof` on the commit being released.
+`make integration-test-clusterproof-ci` runs the `test/buildgates` tests that
+pin this wiring, then the harness.
 
 ## Negative check
 

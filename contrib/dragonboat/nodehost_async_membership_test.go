@@ -170,8 +170,8 @@ func TestAsyncMembership_OrderedStaleConfigChangeID(t *testing.T) {
 	}
 	waitAsyncMembershipReadable(t, nh, shardID, replicaID)
 
-	// A ConfigChangeID of 0 skips the check, so take a non-zero one: the
-	// ID after a first change, made stale by a second change.
+	// Take a non-zero stale ConfigChangeID: the ID after a first change,
+	// made stale by a second change.
 	var stale uint64
 	for _, replicaID := range []uint64{2, 3} {
 		cur := asyncMembership(t, nh, shardID).ConfigChangeID

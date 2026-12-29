@@ -68,7 +68,7 @@ func TestGFInv(t *testing.T) {
 	}
 }
 
-// TestGFDiv verifies (a*b)/b == a for non-zero b.
+// TestGFDiv verifies (a*b)/b == a for every a and six non-zero values of b.
 func TestGFDiv(t *testing.T) {
 	for a := 0; a < 256; a++ {
 		for _, b := range []byte{1, 2, 3, 0x53, 0xCA, 0xFF} {

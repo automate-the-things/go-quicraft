@@ -26,11 +26,11 @@ import (
 	"github.com/jeremyhahn/go-enclave"
 )
 
-// fuzzSecret is the secret the share-set tests split.
+// fuzzSecret is the secret the fuzz seeds are built from.
 var fuzzSecret = []byte("root key material, 3-of-5")
 
 // shareJSONFuzzSeeds returns one share and one share set produced by
-// SplitProtected, plus the malformed documents the unmarshal tests refuse.
+// SplitProtected, plus hand-written documents, well formed and malformed.
 func shareJSONFuzzSeeds(f *testing.F) (single, sets [][]byte) {
 	f.Helper()
 	shares, err := SplitProtected(fuzzSecret, 3, 5)
@@ -209,7 +209,7 @@ func FuzzUnmarshalShareSetWith(f *testing.F) {
 
 // FuzzCombineBytes feeds arbitrary share values to CombineBytes, which
 // decodes each through parseRawShare. It must never panic, and a secret it
-// returns is as long as the shares' payload.
+// returns is no longer than the first share value can encode.
 func FuzzCombineBytes(f *testing.F) {
 	values, err := SplitBytes(fuzzSecret, 2, 3)
 	if err != nil {
@@ -234,8 +234,8 @@ func FuzzCombineBytes(f *testing.F) {
 }
 
 // FuzzSplitCombine splits an arbitrary secret and requires every subset of at
-// least threshold shares the fuzzer picks to reconstruct it, through both the
-// plain and the protected paths.
+// least threshold shares the fuzzer picks to reconstruct it, through the plain
+// path and, for small sets, the protected one.
 func FuzzSplitCombine(f *testing.F) {
 	f.Add(fuzzSecret, uint8(3), uint8(5), uint64(0))
 	f.Add([]byte{0}, uint8(2), uint8(2), uint64(1))

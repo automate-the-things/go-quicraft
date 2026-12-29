@@ -185,4 +185,9 @@ func TestClusterproof_CheckerReadersZero(t *testing.T) {
 	if strings.Contains(out, "no linearizable read") {
 		t.Fatalf("readers=0 negative injection failed on the reads assertion\n%s", tail(out))
 	}
+	for _, want := range []string{"clusterproof seed=1301", "reproduce: make test-clusterproof"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("the failure does not print %q\n%s", want, tail(out))
+		}
+	}
 }

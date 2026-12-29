@@ -2765,6 +2765,7 @@ func TestRaft_LeaderProposeEnforcesWitnessPolicy(t *testing.T) {
 		// witness makes quorum 4 > full 3.
 		r := newWitnessClusterRaft(t, 2)
 		electLeaderOnWitnessVotes(t, r, 4, 5)
+		commitOwnTermEntry(t, r)
 		lastBefore := r.log.lastIndex()
 		err := propose(r, marshalCC(t, proto.ConfigChange{
 			Type: proto.AddWitness, ReplicaID: 9, Address: "w",
@@ -2783,6 +2784,7 @@ func TestRaft_LeaderProposeEnforcesWitnessPolicy(t *testing.T) {
 	t.Run("full replica removal breaking majority rejected", func(t *testing.T) {
 		r := newWitnessClusterRaft(t, 2)
 		electLeaderOnWitnessVotes(t, r, 4, 5)
+		commitOwnTermEntry(t, r)
 		err := propose(r, marshalCC(t, proto.ConfigChange{
 			Type: proto.RemoveNode, ReplicaID: 3,
 		}))
@@ -2794,6 +2796,7 @@ func TestRaft_LeaderProposeEnforcesWitnessPolicy(t *testing.T) {
 	t.Run("witness removal always allowed", func(t *testing.T) {
 		r := newWitnessClusterRaft(t, 2)
 		electLeaderOnWitnessVotes(t, r, 4, 5)
+		commitOwnTermEntry(t, r)
 		if err := propose(r, marshalCC(t, proto.ConfigChange{
 			Type: proto.RemoveNode, ReplicaID: 4,
 		})); err != nil {
@@ -2814,6 +2817,7 @@ func TestRaft_LeaderProposeEnforcesWitnessPolicy(t *testing.T) {
 			t.Fatalf("newRaft: %v", err)
 		}
 		electLeader(r)
+		commitOwnTermEntry(t, r)
 		r.drainMessages()
 		if err := propose(r, marshalCC(t, proto.ConfigChange{
 			Type: proto.AddWitness, ReplicaID: 9, Address: "w",
@@ -2847,7 +2851,7 @@ func TestRaft_LeaderProposeEnforcesWitnessPolicy(t *testing.T) {
 		if r.state != leader {
 			t.Fatalf("expected leader, got %s", r.state)
 		}
-		r.drainMessages()
+		commitOwnTermEntry(t, r)
 		if err := propose(r, marshalCC(t, proto.ConfigChange{
 			Type: proto.AddWitness, ReplicaID: 9, Address: "w",
 		})); err != nil {
@@ -5450,6 +5454,7 @@ func TestRaft_PendingConfigChange_BlocksSecondConfigChange(t *testing.T) {
 	// rejected with ErrPendingConfigChange per PhD thesis 4.1.
 	r := newTestRaftPreVoteDisabled(1)
 	electLeader(r)
+	commitOwnTermEntry(t, r)
 	r.drainMessages()
 
 	// First config change entry.
@@ -5485,6 +5490,7 @@ func TestRaft_BecomeLeader_ScansUncommittedConfigChange(t *testing.T) {
 	// leader) and set pendingConfigChange to block duplicate proposals.
 	r := newTestRaftPreVoteDisabled(1)
 	electLeader(r)
+	commitOwnTermEntry(t, r)
 	r.drainMessages()
 
 	// Propose a config change as leader.
@@ -5546,7 +5552,7 @@ func TestRaft_BecomeLeader_ScansUncommittedConfigChange(t *testing.T) {
 			{Type: proto.EntryConfigChange, Cmd: testConfigChangeCmd(12)},
 		},
 	})
-	if !errors.Is(err, ErrPendingConfigChange) {
+	if !refusedAsPending(err) {
 		t.Fatalf("expected ErrPendingConfigChange for duplicate config change, got %v", err)
 	}
 }
@@ -5600,7 +5606,8 @@ func TestRaft_BecomeLeader_NoUncommittedConfigChange_AllowsProposal(t *testing.T
 		t.Fatal("pendingConfigChange should be false when no uncommitted config change exists")
 	}
 
-	// A config change proposal must succeed.
+	// A config change proposal must succeed once the no-op is committed.
+	commitOwnTermEntry(t, r)
 	err = r.step(proto.Message{
 		Type: proto.Propose, Origin: proto.OriginLocal,
 		Entries: []proto.Entry{
@@ -11574,6 +11581,7 @@ func TestRaft_Figure8_PreviousTermEntryNotCommittedDirectly(t *testing.T) {
 func TestRaft_HandleLeaderPropose_ConfigChangeWithTypeMask(t *testing.T) {
 	r := newTestRaftPreVoteDisabled(1)
 	electLeader(r)
+	commitOwnTermEntry(t, r)
 	r.drainMessages()
 
 	// Propose a config change entry with the compression flag set. The bits
@@ -11761,6 +11769,7 @@ func TestRaft_LeaderTransfer_ObserverReturnsNotVoter(t *testing.T) {
 func TestRaft_BatchConfigChange_DoesNotStickPendingFlag(t *testing.T) {
 	r := newTestRaftPreVoteDisabled(1)
 	electLeader(r)
+	commitOwnTermEntry(t, r)
 	r.drainMessages()
 
 	// A refused-only membership change must not arm the flag.
@@ -11810,6 +11819,7 @@ func TestRaft_BatchConfigChange_DoesNotStickPendingFlag(t *testing.T) {
 func TestRaft_BatchConfigChange_SubsequentSingleSucceeds(t *testing.T) {
 	r := newTestRaftPreVoteDisabled(1)
 	electLeader(r)
+	commitOwnTermEntry(t, r)
 	r.drainMessages()
 
 	last := r.log.lastIndex()

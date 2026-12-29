@@ -160,8 +160,8 @@ func TestNodeHost_GetShardInfo_MatchesHostForEveryKind(t *testing.T) {
 
 // TestNodeHost_GetShardInfo_NotLoadedReturnsFalse checks that a shard not
 // loaded here, whether stopped by StopShard or never started, gives
-// found=false, a nil ShardInfo and ErrShardNotFound (the error that
-// TestNodeHost_GetShardInfo_InvalidShard also requires).
+// found=false, a nil ShardInfo and ErrShardNotFound
+// (TestNodeHost_GetShardInfo_InvalidShard accepts any error there).
 func TestNodeHost_GetShardInfo_NotLoadedReturnsFalse(t *testing.T) {
 	nh := newTestNodeHost(t)
 

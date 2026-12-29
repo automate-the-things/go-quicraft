@@ -1,12 +1,13 @@
 # Log Storage — CLI
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg/logdb`, `pkg/logdb/waldb`,
-> `pkg/logdb/memdb` · Last verified: 2026-12-23
+> `pkg/logdb/memdb` · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 **No CLI surface.** go-quicraft is a library and ships no binaries: there is no
-`cmd/` directory, and `make build` runs `go build ./...`. This feature is used
-through the Go API in [api.md](api.md).
+top-level `cmd/` directory, and `make build` runs `go build ./...` and then the
+same build in the FIPS variant. This feature is used through the Go API in
+[api.md](api.md).
 
 Two operations look like they should be commands and deliberately are not:
 
@@ -31,5 +32,5 @@ restore and recovery are Go calls your program makes:
 | `make test-waldb` | `go test ./pkg/logdb/waldb/...` |
 | `make test-logdb` | `go test ./pkg/logdb/...` |
 | `make bench-waldb` | the `waldb` benchmarks |
-| `make fuzz-waldb` | the `waldb` fuzz targets (chunk, entry, state and bootstrap codecs, the address and removed maps, segment replay) |
+| `make fuzz-waldb` | the `waldb` fuzz targets (chunk, entry, state and bootstrap codecs, the address and removed maps, record and segment replay, the `WALFORMAT`, `COMPACTED` and `RETIRED` files) |
 | `make ci-errfs` | the `test/errfs` fault-injection suite |

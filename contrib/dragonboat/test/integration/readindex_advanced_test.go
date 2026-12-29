@@ -23,8 +23,8 @@ import (
 
 // TestIntegration_DB_SyncRead_AfterLeaderChange verifies that linearizable
 // reads return correct data after a leader change. Per Raft Section 8, a new
-// leader must commit a no-op entry before serving reads to ensure its log is
-// up to date. This test verifies that both old (pre-failover) and new
+// leader must commit a no-op entry before serving reads to know which
+// entries are committed. This test verifies that both old (pre-failover) and new
 // (post-failover) entries are readable after a leader change.
 func TestIntegration_DB_SyncRead_AfterLeaderChange(t *testing.T) {
 	cluster := newDBTestCluster(t, 3)
@@ -47,25 +47,23 @@ func TestIntegration_DB_SyncRead_AfterLeaderChange(t *testing.T) {
 	t.Logf("pre-failover entries proposed and replicated")
 
 	// Stop the leader to force a new election.
-	oldLeaderIdx := leaderIdx
-	cluster.stopNode(oldLeaderIdx)
-	t.Logf("stopped leader node[%d]", oldLeaderIdx)
+	oldLeaderIdx, oldTerm := stopLeader(t, cluster, dbTestShardConfig, nil)
 
 	// Wait for new leader election.
-	newLeaderIdx := cluster.waitForClusterLeader(1, failoverTimeout)
+	newLeaderIdx := waitForSuccessor(t, cluster, oldLeaderIdx, oldTerm)
 	if newLeaderIdx == oldLeaderIdx {
 		t.Fatal("new leader must not be the stopped node")
 	}
 	t.Logf("new leader at node[%d]", newLeaderIdx)
 
-	// Warmup after new election (no-op commit per Section 8).
+	// Warmup after new election (a committed entry of the new term).
 	proposeAndWait(t, cluster, trackers, 1, "post-warmup", "ok")
 
 	// Propose a new entry via the new leader.
 	proposeAndWait(t, cluster, trackers, 1, "post-leader-change", "new-value")
 	t.Logf("post-failover entry proposed")
 
-	// Verify linearizable reads of the pre-failover entries. What is under test
+	// Verify linearizable reads of the pre- and post-failover entries. What is under test
 	// is that the DATA survived the leadership change, not which replica serves
 	// it -- and with one node stopped the surviving two can elect again, so
 	// newLeaderIdx is a snapshot and each read re-resolves.
@@ -98,7 +96,7 @@ func TestIntegration_DB_SyncRead_AfterLeaderChange(t *testing.T) {
 		defer cancel4()
 
 		//quicraft:direct-read the FOLLOWER is the subject: its forwarding after the leader change
-		// is what is asserted, not the value
+		// and the value it returns are what is asserted
 		followerResult, followerErr := followerHost.SyncRead(ctx4, 1, encodeKVGet("post-leader-change"))
 		if followerErr != nil {
 			t.Fatalf("SyncRead from follower after leader change failed: %v", followerErr)

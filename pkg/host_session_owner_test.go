@@ -23,7 +23,7 @@ import (
 
 // requireOwnerCapRefusal asserts err is the documented per-owner cap refusal:
 // a *SessionError wrapping ErrInvalidOperation (docs/client-sessions/api.md,
-// "Register a session").
+// "Obtain a session").
 func requireOwnerCapRefusal(t *testing.T, what string, s *Session, err error) {
 	t.Helper()
 	if err == nil {

@@ -116,10 +116,10 @@ func epochFromDroppedReturn(cfs *crashFS, srcPath, dstPath string,
 }
 
 // TestReencryptSnapshotFile_CrashFSSourceMetaRestamped re-encrypts a source
-// snapshot whose snapshot.data AND snapshot.meta live only in the injected
+// snapshot whose snapshot.dat AND snapshot.meta live only in the injected
 // snapshotFS. The source check must read the record through that filesystem:
-// read through os it is missing, the check fails closed, and no fault test can
-// reach the restamp the commit path performs.
+// read through os it is missing, and a missing record skips both the check and
+// the restamp the commit path performs.
 func TestReencryptSnapshotFile_CrashFSSourceMetaRestamped(t *testing.T) {
 	srcBarrier := createTestBarrier(t)
 	dstBarrier := createTestBarrier(t)
@@ -217,11 +217,12 @@ func (f closeFailFile) Close() error {
 	return f.err
 }
 
-// TestReencryptSnapshotFile_RestampFaults drives every failure on the
+// TestReencryptSnapshotFile_RestampFaults drives failures on the
 // snapshot.meta restamp path through crashFS. A failure before the data
 // rename returns epoch 0 and leaves no destination; a failure after it
 // returns the committed epoch, inside a *SnapshotCommittedNotDurableError as
-// well, with the migrated data live; and since the directory fsync never
+// well, with the migrated data live unless the failure is a crash; and since
+// the directory fsync never
 // completed, neither the data nor the restamped meta survives a crash.
 func TestReencryptSnapshotFile_RestampFaults(t *testing.T) {
 	cases := []struct {
