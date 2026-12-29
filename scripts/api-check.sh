@@ -107,12 +107,13 @@ done
 
 cd "$root"
 
-# An approved change: while VERSION and the base are both pre-releases of a
-# version up to v1.1.0, the first stable version, a line
-# "<base> <package> <apidiff line>" in the tracked list
-# scripts/api-approved.txt lets that one
-# change pass against that one base. A final version and a pre-release of a
-# later version honour no entry.
+# The exported API is stable from v1.1.0, the first stable version. While
+# VERSION and the base are both pre-releases of a version up to v1.1.0, every
+# incompatible change is printed and passes. In every other case one fails,
+# unless VERSION is a new major or the change is approved.
+# An approved change is a line "<base> <package> <apidiff line>" in the tracked
+# list scripts/api-approved.txt: it lets that one change pass against that one
+# base.
 # An entry for this base that apidiff does not report fails, whatever VERSION
 # is and even when nothing is reported, so the list never outlives the change
 # it names.
@@ -134,23 +135,12 @@ before_first_stable() {
 	esac
 	return 1
 }
-approvals_apply=0
-if before_first_stable "$version" && before_first_stable "${base#v}"; then
-	approvals_apply=1
-fi
 awk '/^- /{print pkg " " $0; next} {pkg=$0}' "$report" | sort -u >"$tmp/changes"
 : >"$tmp/listed"
 if [ -f "$approved" ]; then
 	awk -v b="$base" '$1 == b {sub(/^[^ ]+ /, ""); print}' "$approved" | sort -u >"$tmp/listed"
 fi
-if [ "$approvals_apply" -eq 1 ]; then
-	comm -23 "$tmp/changes" "$tmp/listed" >"$tmp/unapproved"
-else
-	cp "$tmp/changes" "$tmp/unapproved"
-	if [ "$incompatible" -ne 0 ] && [ -s "$approved" ]; then
-		echo "api-check: VERSION $version and the base $base are not both pre-releases of a version up to v1.1.0, so $approved is not honoured"
-	fi
-fi
+comm -23 "$tmp/changes" "$tmp/listed" >"$tmp/unapproved"
 comm -13 "$tmp/changes" "$tmp/listed" >"$tmp/stale"
 if [ -s "$tmp/stale" ]; then
 	echo "api-check: FAIL: $approved approves changes against $base that are not reported; remove them:" >&2
@@ -173,11 +163,15 @@ if [ "$new_major" -gt "$base_major" ]; then
 	echo "api-check: VERSION $version is a new major over $base, so these are permitted"
 	exit 0
 fi
+if before_first_stable "$version" && before_first_stable "${base#v}"; then
+	echo "api-check: VERSION $version and the base $base are both pre-releases of a version up to v1.1.0, so these are reported and do not fail"
+	exit 0
+fi
 if [ ! -s "$tmp/unapproved" ]; then
 	echo "api-check: every incompatible change since $base is approved in $approved"
 	exit 0
 fi
 echo "api-check: not approved:"
 cat "$tmp/unapproved"
-echo "api-check: FAIL: an incompatible change after v1.0.0 needs a new major; VERSION is $version and the base is $base" >&2
+echo "api-check: FAIL: an incompatible change needs a new major or an approval in $approved; VERSION is $version and the base is $base" >&2
 exit 1

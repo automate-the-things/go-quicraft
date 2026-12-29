@@ -981,7 +981,9 @@ env:
   UNIT_SHARDS: 4
   # The per-package -timeout of the -race unit run. Go's default (10m) is
   # sized for a large runner; a 4-core hosted runner is slower.
-  COVER_TIMEOUT: 30m
+  # LOCAL (#1202): 45m, not 30m: ./pkg went past 30 minutes on a busy
+  # self-hosted runner. The job's 60 minutes leave room for its other steps.
+  COVER_TIMEOUT: 45m
   # CUSTOMIZE: the number of integration shards; the integration job's matrix
   # lists 0..IT_SHARDS-1 (`make it-shard-packages`). Three, so the two
   # heaviest packages after e2e (linearizability, host) run on separate
