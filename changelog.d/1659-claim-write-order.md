@@ -11,7 +11,16 @@
   a tracker is passed on. A log handler that panics or uses the barrier cannot
   change what `Rotate` returns, replace a panic it passes on, or block it. A hook
   that panics after a normal rotation gives no record: `Rotate` passes its panic
-  on. (#1659)
+  on. These records are best effort: one that finds the queue for log records full
+  is dropped and counted in `HealthStatus.DiagnosticsDropped`. (#1659)
+- `Rotate` calls no `Error` method of a tracker, the `StatePersister` or the
+  `VerifiedEpochHook` while it holds the barrier's lock, so such a method may read
+  the barrier. An error `Rotate` returns is named in its record by type, under
+  `error_type`; an error or panic value it does not return is logged as itself,
+  so a `slog.LogValuer` keeps its redaction. (#1659)
+- The warning about a refused release of a key is written on another goroutine
+  too, by every operation of the barrier, with the same limit. A log handler
+  cannot block the release or replace a panic with its own. (#1659)
 - Loading a blob without a failure time clears the time of an earlier failed
   `Unseal`, so the next claim does not store it. (#1659)
 - The documentation of `SupersededError.Observed` states both of its meanings:
