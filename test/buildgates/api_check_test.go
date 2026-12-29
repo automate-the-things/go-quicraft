@@ -397,6 +397,66 @@ func TestAPICheckGate(t *testing.T) {
 			}
 		})
 	}
+	// The bytes of VERSION count, not the text a shell variable keeps of them.
+	for _, tc := range []struct {
+		name, body string
+		want       int
+	}{
+		{"no newline at the end", "1.0.0-rc.3", 0},
+		{"one newline at the end", "1.0.0-rc.3\n", 0},
+		{"an extra blank line", "1.0.0-rc.3\n\n", 2},
+		{"a NUL byte inside", "1.0\x00.0-rc.3\n", 2},
+		{"a NUL byte at the end", "1.0.0-rc.3\x00", 2},
+		{"a NUL byte after the newline", "1.0.0-rc.3\n\x00", 2},
+	} {
+		t.Run("VERSION with "+tc.name, func(t *testing.T) {
+			t.Parallel()
+			r := newAPIGateRepo(t, "v1.0.0-rc.2")
+			r.write("VERSION", tc.body)
+			wantTagged, wantUntagged := "compatible with v1.0.0-rc.2", "no release tag"
+			if tc.want != 0 {
+				wantTagged = "VERSION is not one line"
+				wantUntagged = wantTagged
+			}
+			code, out := r.run(apidiff)
+			if code != tc.want || !strings.Contains(out, wantTagged) {
+				t.Fatalf("exit %d, want %d with %q:\n%s", code, tc.want, wantTagged, out)
+			}
+			r.git("tag", "-d", "v1.0.0-rc.2")
+			code, out = r.run(apidiff)
+			if code != tc.want || !strings.Contains(out, wantUntagged) {
+				t.Fatalf("no tag: exit %d, want %d with %q:\n%s", code, tc.want, wantUntagged, out)
+			}
+		})
+	}
+
+	// Only a tag is a base. git also looks for refs/tags/NAME below
+	// refs/heads, so a branch can carry even the full name of a tag.
+	for _, branch := range []string{"v1.0.0-rc.1", "refs/tags/v1.0.0-rc.1"} {
+		t.Run("base that is only the branch "+branch+" cannot run", func(t *testing.T) {
+			t.Parallel()
+			r := newAPIGateRepo(t, "v1.0.0-rc.2")
+			r.git("update-ref", "refs/heads/"+branch, "HEAD")
+			code, out := r.run(apidiff, "API_BASE=v1.0.0-rc.1")
+			if code != 2 || !strings.Contains(out, "base v1.0.0-rc.1 is not a tag") {
+				t.Fatalf("exit %d, want 2 naming the base:\n%s", code, out)
+			}
+		})
+	}
+	t.Run("a tag is compared and not the branch of the same name", func(t *testing.T) {
+		t.Parallel()
+		r := newAPIGateRepo(t, "v1.1.0")
+		r.removePlanted("1.1.1")
+		r.git("commit", "-q", "-a", "-m", "removal")
+		r.git("branch", "v1.1.0")
+		for _, env := range [][]string{nil, {"API_BASE=v1.1.0"}} {
+			code, out := r.run(apidiff, env...)
+			if code != 1 || !strings.Contains(out, "Planted: removed") {
+				t.Fatalf("env %v: exit %d, want 1 naming the removal since the tag:\n%s", env, code, out)
+			}
+		}
+	})
+
 	for _, base := range []string{"v1", "v1.0", "v1.0.-rc.1", "v1.0.0.0-rc.1", "v1.0.x-rc.1", "v1.1.0-", "v0.1"} {
 		t.Run("malformed base "+base+" cannot run", func(t *testing.T) {
 			t.Parallel()
