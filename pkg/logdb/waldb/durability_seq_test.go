@@ -847,7 +847,9 @@ func TestSegment_ExhaustedDurabilitySequenceRotates(t *testing.T) {
 // TestSegment_GenerationStartAdvancesOnlyOnCompletedSync pins the writer half
 // of the exact interrupted-write discriminator: the generation start
 // is the acknowledged end at the moment a Sync completed, every chunk written
-// afterwards carries it, and a rollback does not rewind it.
+// afterwards carries it, and a rollback that cuts below it sets it back to the
+// end of the last acknowledged record that is kept. The durability sequence
+// beside it is never rewound.
 func TestSegment_GenerationStartAdvancesOnlyOnCompletedSync(t *testing.T) {
 	dir := t.TempDir()
 	const blockSize = 1024
@@ -880,6 +882,7 @@ func TestSegment_GenerationStartAdvancesOnlyOnCompletedSync(t *testing.T) {
 	}
 
 	// The next chunk carries the new start; the earlier ones carry 0.
+	cleanFile, cleanBlock, cleanCount := seg.fileOffset, seg.blockOffset, seg.RecordCount()
 	if _, err := seg.Write(payload); err != nil {
 		t.Fatalf("Write after Sync: %v", err)
 	}
@@ -913,13 +916,23 @@ func TestSegment_GenerationStartAdvancesOnlyOnCompletedSync(t *testing.T) {
 		t.Fatalf("chunk types = %v, want %v", types, want)
 	}
 
-	// Rollback must NOT rewind it, for the same reason durabilitySeq is not.
-	before := seg.genStart
-	if err := seg.DiscardPending(0, 0, 0); err != nil {
-		t.Fatalf("DiscardPending: %v", err)
+	// A rollback over the second Sync alone returns to the first one's start,
+	// and one to an empty segment to 0: the start names a position in the file.
+	// durabilitySeq stays, for a completed Sync is a fact about the medium.
+	seq := seg.durabilitySeq
+	if err := seg.DiscardPending(cleanFile, cleanBlock, cleanCount); err != nil {
+		t.Fatalf("DiscardPending over the second Sync: %v", err)
 	}
-	if seg.genStart != before {
-		t.Fatalf("generation start was rewound %d -> %d by a rollback", before, seg.genStart)
+	if seg.genStart != wantStart || seg.durabilitySeq != seq {
+		t.Fatalf("after a rollback over one Sync: generation start %d, sequence %d, want %d and %d",
+			seg.genStart, seg.durabilitySeq, wantStart, seq)
+	}
+	if err := seg.DiscardPending(0, 0, 0); err != nil {
+		t.Fatalf("DiscardPending to an empty segment: %v", err)
+	}
+	if seg.genStart != 0 || seg.durabilitySeq != seq {
+		t.Fatalf("after a rollback to an empty segment: generation start %d, sequence %d, want 0 and %d",
+			seg.genStart, seg.durabilitySeq, seq)
 	}
 }
 
