@@ -374,7 +374,7 @@ meet the per-package coverage floor. `GO_TEST_PKGS=./pkg/seal` narrows `test`,
 | `trivy-image`, `nancy`, `security-sarif` | opt-in scans outside `ci` |
 | `integration-test-sbom` | the release SBOM tests, then the release SBOM generator on the checkout |
 | `deps-check` | every module's direct dependencies: fails when a newer release is at least 7 days old, or when a version in use has a known vulnerability |
-| `deps-bump` | moves every requirement `deps-check` fails to its latest version |
+| `deps-bump` | moves each outdated requirement `deps-check` fails to its latest version, and any other vulnerable requirement to the highest fixed version its advisories name, or leaves it when an earlier upgrade already moved it to that version or past it. One advisory without a published fix stops the vulnerability upgrade of its module, so run `deps-check` again afterwards for what remains |
 
 ### Docker
 

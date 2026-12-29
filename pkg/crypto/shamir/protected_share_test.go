@@ -62,8 +62,8 @@ func TestSplitProtected_RoundTrip(t *testing.T) {
 		}
 	}
 
-	// Any threshold-sized subset reconstructs, and no subset copies the
-	// secret out of protected memory.
+	// Any threshold-sized subset reconstructs, and the reconstructed
+	// secret is gone once its buffer is destroyed.
 	for _, subset := range [][]int{{0, 1, 2}, {1, 3, 4}, {0, 2, 4}, {0, 1, 2, 3, 4}} {
 		picked := make([]*ProtectedShare, 0, len(subset))
 		for _, i := range subset {
@@ -583,7 +583,7 @@ func TestCombineProtected_Invalid(t *testing.T) {
 func TestCombineProtected_WireFormatRulesAreShared(t *testing.T) {
 	// CombineProtected decodes natively into protected memory, but the
 	// wire-format rules it enforces are still parseRawShare's — the same copy
-	// combine and CombineBytes use. A foreign version byte is the cheapest
+	// CombineBytes uses. A foreign version byte is the cheapest
 	// observable proof.
 	foreign := base64.StdEncoding.EncodeToString([]byte{shareFormatVersion + 1, 0x01, 0x33})
 	first, err := NewProtectedShare(1, 2, 2, []byte(foreign))
@@ -663,9 +663,10 @@ func TestIsStandardBase64(t *testing.T) {
 		}
 		// The grammar this enforces must be exactly the one the decoder
 		// accepts: a value it admits must decode, and one it rejects must not
-		// be silently accepted anywhere downstream. (The empty string is the
-		// one deliberate divergence — it decodes to nothing, and an empty
-		// share value is rejected as empty before this check runs.)
+		// be silently accepted anywhere downstream. (Two divergences
+		// are deliberate. The empty string decodes to nothing, and an empty
+		// share value is rejected as empty before this check runs. Line breaks
+		// are skipped by the decoder and refused here.)
 		if tt.value != "" {
 			_, err := base64.StdEncoding.DecodeString(tt.value)
 			if decodes := err == nil; decodes != tt.want {
@@ -798,7 +799,7 @@ func TestSplitProtected_RandomnessFailure(t *testing.T) {
 // A value made of arbitrarily many legal base64 characters is syntactically
 // perfect, so the alphabet check passes it: only the length bound stands
 // between an unauthenticated submission and an mlock'd allocation of the
-// submitter's choosing. That matters more here than on the string path —
+// submitter's choosing. That matters more here than on the CombineBytes path —
 // RLIMIT_MEMLOCK is a finite PROCESS-WIDE resource, so what the submission takes
 // is denied to every other caller — and parseRawShare's MaxSecretBytes check is far too
 // late, since it only sees the payload after CombineProtected has already
@@ -881,7 +882,7 @@ func TestNewProtectedShare_AcceptsMaxSizeValue(t *testing.T) {
 	}
 }
 
-// marshalShareSet renders a share set as the JSON array a custody caller would
+// shareSetJSON renders a share set as the JSON array a custody caller would
 // submit, without going through the shares themselves — the oversized cases
 // below have to build documents no legitimate share set could produce.
 func shareSetJSON(values []string) []byte {
@@ -1117,7 +1118,7 @@ func TestCombineProtected_ReusedBufferDoesNotLeakBetweenShares(t *testing.T) {
 
 // TestSplitProtected_RefusesUnlockableCombinations covers the cross product the
 // per-dimension bounds miss: a secret size and a share count that are each
-// legal on their own and multiply into a footprint no host can lock. The check
+// legal on their own and multiply into a footprint past MaxShareSetBytes. The check
 // is arithmetic and runs before the first allocation, so this test proves the
 // rejection without depending on the host's RLIMIT_MEMLOCK — nothing is
 // allocated on the way to the error.
@@ -1129,9 +1130,10 @@ func TestSplitProtected_RefusesUnlockableCombinations(t *testing.T) {
 	}{
 		// ~16 MiB of coefficients plus ~22 MiB of share values.
 		{"max secret split every way", MaxSecretBytes, maxShares, maxShares},
-		// The coefficients alone are over budget: 64 KiB x 19.
+		// Coefficients and values together: 64 KiB x 19 plus ~85 KiB x 20.
 		{"max secret, modest threshold", MaxSecretBytes, 20, 20},
-		// The values alone are over budget: 255 x ~5.5 KiB.
+		// 255 values of ~5.5 KiB take two 4 KiB pages each, 510 of the 512;
+		// the coefficients and scratch pass the budget.
 		{"payload-sized secret, full ceremony", 4 << 10, 2, maxShares},
 	}
 	for _, tt := range tests {
@@ -1199,8 +1201,8 @@ func TestSplitProtected_AcceptsRealCeremonies(t *testing.T) {
 // split of a 32-byte root key — fail everywhere else. It costs 259 pages at
 // 4 KiB and 258 at 16 KiB and 64 KiB, because the coefficients then fit one
 // page: 4,227,072 bytes at 16 KiB and 16,908,288 at 64 KiB, both refused by
-// a 2 MiB cap. RHEL and CentOS Stream arm64 ship 64 KiB pages, and CI is
-// amd64-only, so no gate would see it.
+// a 2 MiB cap. RHEL and CentOS Stream arm64 ship 64 KiB pages, and CI runs
+// the tests on amd64 only, so no gate would see it.
 //
 // The test does not need a big-page host, because larger pages never cost the
 // same split more pages, so the page count at 4 KiB is the highest. It takes the

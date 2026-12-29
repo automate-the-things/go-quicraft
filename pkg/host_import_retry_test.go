@@ -37,7 +37,7 @@ import (
 // ---------------------------------------------------------------------------
 
 // errImportTransient models the transient failure a disaster-recovery restore
-// hits: a LogDB write error, a failed directory fsync, a cancelled request.
+// hits: a LogDB write error, a failed marker removal or directory fsync.
 var errImportTransient = errors.New("import test: transient failure")
 
 // flakySaveSnapshotDB fails the first n SaveSnapshot calls and then behaves
@@ -658,8 +658,8 @@ func TestImportSnapshot_CleanupFailureAfterDurableFloorSucceeds(t *testing.T) {
 
 // TestImportSnapshot_RetryWithChangedLayoutIsRefused retries an import whose
 // floor advance failed with layout options that contradict the recorded
-// snapshot directory. The retry must be refused exactly as a fresh import
-// with those options is, and must not advance the floor.
+// snapshot directory, or that leave the layout unknown. The retry must be
+// refused with the typed error naming which, and must not advance the floor.
 func TestImportSnapshot_RetryWithChangedLayoutIsRefused(t *testing.T) {
 	const index uint64 = 900
 	artifact := buildSnapshotArtifact(t, index, 5, 0, proto.Membership{},
@@ -829,7 +829,8 @@ func TestImportSnapshot_PostPublishFailuresRollBackThePublish(t *testing.T) {
 // recovers the highest-numbered directory, and the DEK purge-floor scan reads
 // snapshot.meta from each directory it enumerates. It treats an artifact with no
 // snapshot.meta as sealed at an unknown epoch, so an artifact published without
-// its metadata blocks every DEK purge for as long as it stays.
+// its metadata blocks the DEK purges of the barrier its shard uses, while the
+// shard is loaded and the artifact stays.
 //
 // The sweep refuses to pass vacuously: it must reach the point where the
 // directory IS published, otherwise every case is trivially satisfied by an
@@ -883,8 +884,8 @@ func TestImportSnapshot_CrashAtEveryStepLeavesAConsistentTree(t *testing.T) {
 				if !ok {
 					t.Fatalf("crash at step %d (import err %v): %s is published but %s did "+
 						"not survive; recovery picks the highest-numbered directory, and an "+
-						"artifact with no snapshot.meta makes the purge-floor scan refuse every "+
-						"DEK purge",
+						"artifact with no snapshot.meta makes the purge-floor scan refuse the "+
+						"DEK purges of the shard's barrier",
 						step, importErr, snapDir, path)
 				}
 				if name == "snapshot.dat" {

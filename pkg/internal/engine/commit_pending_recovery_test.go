@@ -156,7 +156,7 @@ func TestProcessReady_RecoveringLeavesClientWorkQueued(t *testing.T) {
 	if got := peerLastIndex(node); got != logBefore {
 		t.Fatalf("raft log grew from %d to %d during a recovery: the proposal was "+
 			"appended while the apply pipeline is stopped, so it cannot complete, "+
-			"and it was taken off the queue that would otherwise answer ErrSystemBusy",
+			"and it was taken off the queue that would otherwise answer ErrDropped",
 			logBefore, got)
 	}
 

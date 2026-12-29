@@ -25,11 +25,13 @@ import (
 	"github.com/jeremyhahn/go-enclave"
 )
 
-// The tests in this file drive the ...With variants against REAL go-enclave
-// allocators sized to refuse. That is the point: a budget is a
-// refusal this package can be shown to surface without any seam, because an
-// allocator's budget is local to the test that built it — unlike RLIMIT_MEMLOCK,
-// which every test in the binary shares.
+// The OnePageBudget and BeyondBudget tests in this file drive the ...With
+// variants against real go-enclave allocators sized to refuse. That is the
+// point: a budget is a refusal this package can be shown to surface without any
+// seam, because an allocator's budget is local to the test that built it —
+// unlike RLIMIT_MEMLOCK, which every test in the binary shares. The other tests
+// cover a nil allocator, a budget that suffices, input refused before any
+// allocation, and the error a lock refusal is reported as.
 
 // pageBytes is one page as the allocator charges it.
 func pageBytes() int64 { return enclave.LockedSize(1) }

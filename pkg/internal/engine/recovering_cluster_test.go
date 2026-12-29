@@ -306,8 +306,9 @@ func copyAddresses(members map[uint64]string) map[uint64]string {
 	return out
 }
 
-// waitForLeader polls until exactly one live replica reports itself leader
-// and returns its replica ID. skip lists replicas that must be ignored
+// waitForLeader polls until a replica not in skip reports itself leader and
+// returns its replica ID, or returns 0 once timeout has passed.
+// skip lists replicas that must be ignored
 // (e.g. a killed leader that still believes it leads its old term).
 func (c *testCluster) waitForLeader(t *testing.T, timeout time.Duration, skip ...uint64) uint64 {
 	t.Helper()
@@ -332,7 +333,7 @@ func (c *testCluster) waitForLeader(t *testing.T, timeout time.Duration, skip ..
 
 // TestRecovering_ClusterElectsLeaderWhileReplicasRecover is a
 // regression test. Two of five replicas are held in snapshot recovery (the
-// recovering gate raised exactly as snapshotPool.handleRequest raises it
+// recovering gate raised exactly as snapshotPool.runRecovery raises it
 // around RecoverFromSnapshot) and the leader is then killed, together with
 // one healthy follower — two failures in a five-replica shard, which is
 // precisely its tolerable failure budget, so a new leader MUST be electable.

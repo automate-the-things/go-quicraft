@@ -16,7 +16,7 @@
 
 // Package errfs_test exercises WAL I/O error injection scenarios using
 // ErrorFS. Each test opens a waldb.DB with an ErrorFS delegate, injects a
-// failure at a precise operation number, and then verifies that:
+// failure at a precise operation number, and then verifies one or more of:
 //
 //   - The error is correctly surfaced to the caller (no swallowing, no panic).
 //   - The DB can be re-opened against the same directory using the real FS.
@@ -82,8 +82,8 @@ const walBlockSize = 1024
 
 // largeCmdSize is the Cmd payload for entries that must overflow the block
 // buffer during segment.Write. A Cmd of this size causes padAndFlushBlock to
-// be called, triggering File.Write inline during SaveEntries — independent of
-// whether sync is enabled. With blockSize=1024 and recordHeaderSize=7, a Cmd
+// be called, triggering File.WriteAt inline during SaveEntries — independent of
+// whether sync is enabled. With blockSize=1024 and recordHeaderSize=15, a Cmd
 // of 1088 bytes spans at least two blocks.
 const largeCmdSize = walBlockSize + 64
 
@@ -110,7 +110,7 @@ func testEntry(index, term uint64) logdb.Entry {
 }
 
 // testEntryLarge builds a logdb.Entry whose Cmd exceeds walBlockSize, forcing
-// padAndFlushBlock → File.Write during segment.Write.
+// padAndFlushBlock → File.WriteAt during segment.Write.
 func testEntryLarge(index, term uint64) logdb.Entry {
 	cmd := make([]byte, largeCmdSize)
 	for i := range cmd {
@@ -199,7 +199,8 @@ func assertEntryAbsent(t *testing.T, db *waldb.DB, shardID, replicaID, index uin
 	}
 }
 
-// copyDir creates a recursive copy of src into dst, preserving file mode bits.
+// copyDir creates a recursive copy of src into dst, with directories created
+// 0755 and files 0600 whatever their mode in src.
 // Used to snapshot a baseline DB directory so each sweep iteration starts from
 // an identical state.
 func copyDir(src, dst string) error {
@@ -223,7 +224,8 @@ func copyDir(src, dst string) error {
 	})
 }
 
-// walWriteOps are the operations a WAL record write actually issues. Naming
+// walWriteOps are the operations that write WAL bytes: a record write issues
+// WriteAt, and the marker files beside the segments are written with Write. Naming
 // them is what turns a sweep into a test of the write path rather than a test
 // that SOMETHING under the filesystem can fail.
 var walWriteOps = []string{errfs.OpWriteAt, errfs.OpWrite}
@@ -518,7 +520,7 @@ func TestErrorFS_LogDB_SuccessfulReOpenAfterFailure(t *testing.T) {
 		_ = db.SaveEntries(shardID, replicaID, []logdb.Entry{testEntryLarge(6, 2)})
 		lenientClose(t, db)
 
-		// After each injection, verify the original dir is still recoverable.
+		// After each injection, verify the injected copy is still recoverable.
 		check := openDB(t, iterDir)
 		checkState, stateErr := check.GetState(shardID, replicaID)
 		mustClose(t, check)
@@ -581,7 +583,7 @@ func TestErrorFS_WAL_OpenFileFailure(t *testing.T) {
 	opsAfterWrite := passthrough.Count()
 	mustClose(t, probeDB)
 
-	// Sweep across write ops and verify all errors wrap the injected error.
+	// Sweep across the open and write ops and verify all errors wrap the injected error.
 	foundError := false
 	for target := int64(1); target <= opsAfterWrite; target++ {
 		injectDir := t.TempDir()
@@ -673,7 +675,7 @@ func TestErrorFS_Reset_ClearsState(t *testing.T) {
 	}
 
 	// Phase 3: re-arm and verify a second injection fires. We sweep injectAt
-	// until SaveEntries fails, demonstrating that Reset allows the same
+	// until Open or SaveEntries fails, demonstrating that Reset allows the same
 	// ErrorFS instance to be re-used as a new injection point.
 	var secondFired bool
 	for target := int64(1); target <= maxSweepOps; target++ {
@@ -826,7 +828,8 @@ func assertEntriesPresentWithCmd(t *testing.T, db *waldb.DB, shardID, replicaID,
 // --- TestErrorFS_WAL_TypedErrorWrappers_Recovery ---
 
 // TestErrorFS_WAL_TypedErrorWrappers_Recovery verifies that Open-time errors
-// surface as typed WAL error wrappers (DBOpenError, RecoveryError) and that
+// surface as typed WAL error wrappers (DBOpenError, RecoveryError,
+// SegmentCreateError) and that
 // the InjectedError is accessible via errors.As anywhere in the chain.
 func TestErrorFS_WAL_TypedErrorWrappers_Recovery(t *testing.T) {
 	const (
@@ -1125,7 +1128,7 @@ func TestErrorFS_WAL_Compaction_ReadDirFailure(t *testing.T) {
 	}
 
 	// Open with the injection DISARMED and arm it afterwards. Open reads every
-	// shard directory, so a fault armed from op 1 fires there and the test
+	// existing shard directory, so a fault armed from op 1 fires there and the test
 	// returns before Compact — "passing" without ever reaching the garbage
 	// collector it names.
 	efs := errfs.New(waldb.DefaultFS(), 0, errInjectedIO).OnlyOps(errfs.OpReadDir)
@@ -1168,8 +1171,9 @@ func TestErrorFS_WAL_Compaction_ReadDirFailure(t *testing.T) {
 // --- TestErrorFS_WAL_MkdirAllFailure ---
 
 // TestErrorFS_WAL_MkdirAllFailure verifies that a MkdirAll failure during
-// lazy shard initialization surfaces as a DBOpenError. The DB uses lazy
-// directory creation: MkdirAll is called on first write, not during Open.
+// lazy shard initialization surfaces as a DBOpenError. The DB creates shard
+// directories lazily: on a new WAL, Open calls MkdirAll for the root only, and
+// the first write to a shard calls it for the shard's directory.
 func TestErrorFS_WAL_MkdirAllFailure(t *testing.T) {
 	const (
 		shardID   = uint64(27)
@@ -1183,15 +1187,15 @@ func TestErrorFS_WAL_MkdirAllFailure(t *testing.T) {
 
 	injectDir := t.TempDir()
 
-	// Open should succeed because no MkdirAll is called for an empty dir
-	// (shards are initialized lazily).
+	// Open calls MkdirAll on the WAL root even when the root exists, so the
+	// fault fires there and Open fails.
 	db, openErr := waldb.Open(injectDir,
 		waldb.WithFS(efs),
 		waldb.WithBlockSize(walBlockSize),
 		waldb.WithMaxFileSize(64*1024),
 	)
 	if openErr != nil {
-		// If MkdirAll fires during Open (some pre-existing path), verify chain.
+		// MkdirAll fired during Open (on the WAL root): verify chain.
 		if !errors.Is(openErr, errInjectedIO) {
 			t.Fatalf("Open error does not wrap injected: %v", openErr)
 		}
@@ -1291,8 +1295,8 @@ func TestErrorFS_WAL_StatFailureDuringReplay(t *testing.T) {
 		mustClose(t, db)
 
 		// Open survived this target. That is NOT a reason to stop: the open
-		// path stats several different things — the WAL root, the format
-		// marker, each shard directory — and only some of them are load-bearing.
+		// path stats several different things — the WAL root, each shard
+		// directory — and only some of them are load-bearing.
 		// Breaking the moment an injection fired without failing the open
 		// would give up at whichever tolerated stat came first and never reach
 		// the ones this test is about — and with fsync enabled, which changes
@@ -1307,8 +1311,9 @@ func TestErrorFS_WAL_StatFailureDuringReplay(t *testing.T) {
 	}
 
 	// Open stats the WAL root and each shard directory to decide whether it
-	// exists, and mistaking an unreadable directory for an absent one is how a
-	// populated WAL gets stamped with the wrong format. The failure must
+	// exists, and mistaking an unreadable shard directory for an absent one
+	// skips its recovery and lets the first write recreate its first segment,
+	// erasing what it held. The failure must
 	// therefore reach the caller from at least one target in the sweep; a
 	// sweep that finds none means those stats are being swallowed, which is
 	// the defect this test exists to catch and not an acceptable outcome to

@@ -666,6 +666,9 @@ var (
 	fuzzFuncDecl       = regexp.MustCompile(`(?m)^func Fuzz\w*\(`)
 	// shellRef is a value that is one shell variable: $NAME or ${NAME}.
 	shellRef = regexp.MustCompile(`^\$\{?(\w+)\}?$`)
+	// wholeFuzzTime is a FUZZ_TIME the workflow's fuzz step accepts: whole
+	// seconds or whole minutes. It stops on any other duration.
+	wholeFuzzTime = regexp.MustCompile(`^[0-9]+[sm]$`)
 )
 
 // fuzzedPackages returns the packages nightlyFuzzMakeTargets fuzz, each from
@@ -995,6 +998,13 @@ func nightlyLengthProblems(wf *nightlyWorkflow, fuzzTargets int) []string {
 			}
 			fuzzed = true
 			env := envOf(wf, j, st)
+			// The step checks its environment's FUZZ_TIME before it fuzzes,
+			// whatever the command passes to make.
+			stepTime := env["FUZZ_TIME"]
+			stepTimeOK := wholeFuzzTime.MatchString(stepTime)
+			if !stepTimeOK {
+				problems = append(problems, fmt.Sprintf("job %s: the step's FUZZ_TIME %q is not whole seconds or minutes", name, stepTime))
+			}
 			calls := 0
 			for _, l := range scriptLines(st.Run) {
 				_, code := shellWords(l)
@@ -1009,9 +1019,16 @@ func nightlyLengthProblems(wf *nightlyWorkflow, fuzzTargets int) []string {
 					problems = append(problems, fmt.Sprintf("job %s: %v", name, unresolved))
 					continue
 				}
+				if !stepTimeOK && raw == stepTime {
+					continue // reported above
+				}
 				per, err := time.ParseDuration(raw)
 				if err != nil {
 					problems = append(problems, fmt.Sprintf("job %s: FUZZ_TIME %q is not a duration", name, raw))
+					continue
+				}
+				if !wholeFuzzTime.MatchString(raw) {
+					problems = append(problems, fmt.Sprintf("job %s: FUZZ_TIME %q is not whole seconds or minutes", name, raw))
 					continue
 				}
 				total := per * time.Duration(fuzzTargets)
@@ -1111,6 +1128,28 @@ func TestConsensusNightly_Lengths_FailOnChangedCopies(t *testing.T) {
 		}},
 		{"of fuzzing, want 1h0m0s", func(wf *nightlyWorkflow) {
 			setJob(wf, "fuzz", func(j *nightlyJob) { j.Env["FUZZ_TIME"] = "180s" })
+		}},
+		// The fuzz step stops on a fraction or on mixed units before it
+		// fuzzes; both values are within the budget.
+		{`FUZZ_TIME "327.5s" is not whole seconds or minutes`, func(wf *nightlyWorkflow) {
+			setJob(wf, "fuzz", func(j *nightlyJob) { j.Env["FUZZ_TIME"] = "327.5s" })
+		}},
+		{`FUZZ_TIME "5m28s" is not whole seconds or minutes`, func(wf *nightlyWorkflow) {
+			setJob(wf, "fuzz", func(j *nightlyJob) { j.Env["FUZZ_TIME"] = "5m28s" })
+		}},
+		// The step stops on its environment's value also when the command
+		// passes make a good one of its own.
+		{`the step's FUZZ_TIME "327.5s" is not whole seconds or minutes`, func(wf *nightlyWorkflow) {
+			replaceInRuns(wf, `FUZZ_TIME="$FUZZ_TIME"`, `FUZZ_TIME=328s`)
+			setJob(wf, "fuzz", func(j *nightlyJob) { j.Env["FUZZ_TIME"] = "327.5s" })
+		}},
+		// The environment is good here: only the check of the value the
+		// command passes to make reports these two.
+		{`job fuzz: FUZZ_TIME "327.5s" is not whole seconds or minutes`, func(wf *nightlyWorkflow) {
+			replaceInRuns(wf, `FUZZ_TIME="$FUZZ_TIME"`, `FUZZ_TIME=327.5s`)
+		}},
+		{`job fuzz: FUZZ_TIME "5m28s" is not whole seconds or minutes`, func(wf *nightlyWorkflow) {
+			replaceInRuns(wf, `FUZZ_TIME="$FUZZ_TIME"`, `FUZZ_TIME=5m28s`)
 		}},
 		// The command's own FUZZ_TIME= is what make uses, whatever the
 		// environment says.

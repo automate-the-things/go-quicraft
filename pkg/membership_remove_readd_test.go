@@ -224,9 +224,9 @@ func TestRemoveReadd_RemovedReplicaStopsServingAndItsIDCannotBeAddedBack(t *test
 	if len(m.Nodes) != 2 {
 		t.Fatalf("membership has %d voters after the removal, want 2: %v", len(m.Nodes), m.Nodes)
 	}
-	// The linearizable read applied everything up to the removal on the
-	// leader that accepted it; the removed replica may apply at most that
-	// far.
+	// The remove returns only after the replica that accepted it has applied
+	// it, so that replica's LastApplied covers the removal; the removed
+	// replica may apply at most that far.
 	removalApplied := c.mustLastApplied(accepter)
 
 	for i := range 3 {
