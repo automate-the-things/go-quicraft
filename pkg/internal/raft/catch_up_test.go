@@ -506,3 +506,41 @@ func TestCatchUp_EndsWithoutPromotion(t *testing.T) {
 		}
 	})
 }
+
+// TestCatchUp_UnwindingStepWorkerReports: the step worker unwinds while it
+// appends a promotion that BeforePromote has registered. The caller waits for
+// Ended alone by then, so it is told once that the entry decides, and the
+// catch-up does not end a second time when the worker runs again.
+func TestCatchUp_UnwindingStepWorkerReports(t *testing.T) {
+	f := newCatchUpFixture(t)
+	validate := f.p.r.validateConfigChange
+	f.p.r.validateConfigChange = func(cc proto.ConfigChange) error {
+		if f.promoted > 0 {
+			panic("the append unwinds")
+		}
+		return validate(cc)
+	}
+	f.start()
+	f.tick()
+	unwound := false
+	for n := 0; n < 2*catchUpRounds && !unwound; n++ {
+		func() {
+			defer func() { unwound = recover() != nil }()
+			f.round()
+		}()
+	}
+	if !unwound {
+		t.Fatal("the append of the promotion did not unwind")
+	}
+	if f.promoted != 1 || f.appended != 1 || f.ended != 0 {
+		t.Fatalf("promoted=%d appended=%d ended=%d (%v), want one promotion whose entry decides",
+			f.promoted, f.appended, f.ended, f.err)
+	}
+
+	f.p.r.validateConfigChange = validate
+	f.tick()
+	if f.promoted != 1 || f.appended != 1 || f.ended != 0 || len(f.p.r.catchUps) != 0 {
+		t.Fatalf("after the next tick promoted=%d appended=%d ended=%d running=%d, want no second end",
+			f.promoted, f.appended, f.ended, len(f.p.r.catchUps))
+	}
+}
