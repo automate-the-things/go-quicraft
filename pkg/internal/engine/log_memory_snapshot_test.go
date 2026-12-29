@@ -2,6 +2,7 @@ package engine
 
 import (
 	"errors"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -428,6 +429,131 @@ func TestSnapshot_HostPressureAsksLargestShardFirst(t *testing.T) {
 	if !ok || req.shardID != 2 || !req.byteTriggered {
 		t.Fatalf("request for shard %d (queued %v), want a byte-triggered request for shard 2", req.shardID, ok)
 	}
+}
+
+// newHostPressurePool returns an unstarted pool with the given workers, over
+// one shard for each entry of bytes (shard ID to stored bytes).
+func newHostPressurePool(t *testing.T, workers int, bytes map[uint64]uint64) (*snapshotPool, *byteLogDB, map[uint64]*Node) {
+	t.Helper()
+	stopC := make(chan struct{})
+	t.Cleanup(func() { close(stopC) })
+	ldb := newByteLogDB()
+	p := newSnapshotPool(workers, ldb, nil, nil, nil, stopC, nil)
+	nodes := make(map[uint64]*Node, len(bytes))
+	var list []*Node
+	for id, n := range bytes {
+		node := NewNode(nil, nil, nil, config.Config{ShardID: id, ReplicaID: 1}, nil, "", nil)
+		node.lastApplied.Store(5)
+		ldb.setBytes(id, n)
+		nodes[id] = node
+		list = append(list, node)
+	}
+	p.nodes = func() []*Node { return list }
+	return p, ldb, nodes
+}
+
+// takeHostRequests empties the unstarted pool's queue and returns the shards
+// asked, in order. Their saves stay in flight.
+func takeHostRequests(t *testing.T, p *snapshotPool) []uint64 {
+	t.Helper()
+	var shards []uint64
+	for {
+		req, ok := takeRequest(p)
+		if !ok {
+			return shards
+		}
+		if !req.save || !req.byteTriggered || !req.hostTriggered {
+			t.Fatalf("request %+v, want a host-triggered save", req)
+		}
+		shards = append(shards, req.shardID)
+	}
+}
+
+// One call of the host trigger asks several shards, the largest first: as many
+// as bring the host below half its limit, and no more than the snapshot pool
+// has room for. Below half the limit it asks none.
+func TestHostPressure_AsksSeveralShardsPerTick(t *testing.T) {
+	t.Run("largest first until the host is below half", func(t *testing.T) {
+		p, ldb, nodes := newHostPressurePool(t, 8, map[uint64]uint64{
+			1: 100, 2: 600, 3: 300, 4: 500, 5: 200, 6: 400, 7: 1000,
+		})
+		nodes[7].cfg.SnapshotLogBytes = config.NoLimit // the largest, but passed over
+		p.hostLogBytesLimit = 5000                     // half is 2500; the host holds 3100
+		if !p.maybeSnapshotForHost() {
+			t.Fatal("no snapshot requested above half the host limit")
+		}
+		// 3100 - 600 is still half the limit, so a second shard is asked.
+		if got, want := takeHostRequests(t, p), []uint64{2, 4}; !slices.Equal(got, want) {
+			t.Fatalf("asked shards %v, want %v", got, want)
+		}
+
+		// The saves that still run bring the host below half once they end.
+		if p.maybeSnapshotForHost() {
+			t.Fatalf("asked shards %v while the running saves free enough", takeHostRequests(t, p))
+		}
+
+		// From three quarters of the limit on they do not count: a save that
+		// hangs must not keep the other shards from freeing the host.
+		ldb.setBytes(1, 800)
+		if !p.maybeSnapshotForHost() {
+			t.Fatal("running saves keep the host from asking at three quarters of its limit")
+		}
+		if got, want := takeHostRequests(t, p), []uint64{1, 6, 3}; !slices.Equal(got, want) {
+			t.Fatalf("asked shards %v, want %v", got, want)
+		}
+	})
+
+	t.Run("room left for other requests", func(t *testing.T) {
+		bytes := make(map[uint64]uint64)
+		for id := uint64(1); id <= 10; id++ {
+			bytes[id] = id * 100
+		}
+		p, _, nodes := newHostPressurePool(t, 8, bytes)
+		p.hostLogBytesLimit = 2 // every shard would have to be asked
+		if !p.maybeSnapshotForHost() {
+			t.Fatal("no snapshot requested above half the host limit")
+		}
+		if p.maybeSnapshotForHost() {
+			t.Fatal("asked again with the host's share of the queue in use")
+		}
+		if err := p.requestRecovery(1, 1, nodes[1]); err != nil {
+			t.Fatalf("recovery refused after the host asked: %v", err)
+		}
+		if err := p.requestSnapshot(snapshotRequest{shardID: 2, replicaID: 1, node: nodes[2], save: true}); err != nil {
+			t.Fatalf("requested snapshot refused after the host asked: %v", err)
+		}
+		var got []uint64
+		for range 6 {
+			req, _ := takeRequest(p)
+			got = append(got, req.shardID)
+		}
+		if want := []uint64{10, 9, 8, 7, 6, 5}; !slices.Equal(got, want) {
+			t.Fatalf("asked shards %v, want %v", got, want)
+		}
+	})
+
+	t.Run("smallest pool keeps a slot free", func(t *testing.T) {
+		p, _, nodes := newHostPressurePool(t, 2, map[uint64]uint64{1: 100, 2: 200, 3: 300})
+		p.hostLogBytesLimit = 2
+		if !p.maybeSnapshotForHost() {
+			t.Fatal("no snapshot requested above half the host limit")
+		}
+		if err := p.requestRecovery(1, 1, nodes[1]); err != nil {
+			t.Fatalf("recovery refused after the host asked: %v", err)
+		}
+	})
+
+	t.Run("nothing below half", func(t *testing.T) {
+		p, _, _ := newHostPressurePool(t, 8, map[uint64]uint64{1: 100, 2: 200, 3: 300})
+		p.hostLogBytesLimit = 1202 // half is 601; the host holds 600
+		if allocs := testing.AllocsPerRun(10, func() {
+			if p.maybeSnapshotForHost() {
+				t.Fatal("snapshot requested below half the host limit")
+			}
+		}); allocs != 0 {
+			t.Fatalf("%v allocations per call below half the host limit, want none", allocs)
+		}
+	})
 }
 
 // NewEngine gives the snapshot pool the host's log limit, so the host check
