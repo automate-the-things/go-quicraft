@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -34,6 +35,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/golang/snappy"
+
+	"github.com/jeremyhahn/go-quicraft/pkg/config"
 	"github.com/jeremyhahn/go-quicraft/pkg/internal/raft"
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb/waldb"
@@ -172,9 +176,9 @@ func mustExportLost(t *testing.T, cfg LostExportConfig) DataLossAdmission {
 	return rec
 }
 
-// readLostArtifact checks the artifact's trailer and returns its header and
-// the state in it.
-func readLostArtifact(t *testing.T, path string) (snapshotArtifactHeader, map[string]string) {
+// readLostPayload checks the artifact's trailer and returns its header and
+// its payload: the session table, then the state.
+func readLostPayload(t *testing.T, path string) (snapshotArtifactHeader, []byte) {
 	t.Helper()
 	f, err := os.Open(path)
 	if err != nil {
@@ -189,6 +193,14 @@ func readLostArtifact(t *testing.T, path string) (snapshotArtifactHeader, map[st
 	if err != nil {
 		t.Fatalf("read the artifact payload: %v", err)
 	}
+	return hdr, payload
+}
+
+// readLostArtifact returns the header of an artifact without sessions and the
+// state in it.
+func readLostArtifact(t *testing.T, path string) (snapshotArtifactHeader, map[string]string) {
+	t.Helper()
+	hdr, payload := readLostPayload(t, path)
 	user, ok := bytes.CutPrefix(payload, snapshotEnvelope(nil))
 	if !ok {
 		t.Fatalf("the payload does not start with an empty session table: % x", payload[:4])
@@ -337,6 +349,74 @@ func TestLostExport_LogAloneAndSnapshotAlone(t *testing.T) {
 			t.Fatalf("record %+v", rec)
 		}
 		requireLostArtifact(t, cfg.Artifact, 5)
+	})
+	t.Run("compressed snapshot", func(t *testing.T) {
+		snap := lostTestSnapshot(t, 5)
+		plain, err := os.ReadFile(filepath.Join(snap.Filepath, "snapshot.dat"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var packed bytes.Buffer
+		w := snappy.NewBufferedWriter(&packed)
+		if _, err := w.Write(plain); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		writeRecordedSnapshot(t, snap.Filepath, packed.Bytes())
+		snap.Compression, snap.FileSize = config.Snappy, uint64(packed.Len())
+		cfg := lostTestConfig(t, writeLostStore(t, func(db *waldb.DB) error {
+			return saveLost(db, snap, lostTestLog(t, 6, 9, spaceCmd), 12)
+		}))
+		mustExportLost(t, cfg)
+		requireLostArtifact(t, cfg.Artifact, 9)
+	})
+}
+
+// A hold names the cause even when the commit index shows no loss, and also
+// when the log is damaged: it was recorded before the damage was found.
+func TestLostExport_CauseOfTheHold(t *testing.T) {
+	for cause, want := range map[uint64]DataLossCause{
+		logdb.LogHoldCauseCommitAboveLog:   DataLossCommitAboveLog,
+		logdb.LogHoldCauseLostAcknowledged: DataLossAcknowledgedEntries,
+		logdb.LogHoldCauseRepair:           DataLossRepair,
+		logdb.LogHoldCauseEmptyDirectory:   DataLossEmptyDirectory,
+	} {
+		t.Run(string(want), func(t *testing.T) {
+			cfg := lostTestConfig(t, writeLostStore(t, func(db *waldb.DB) error {
+				return errors.Join(saveLost(db, logdb.Snapshot{}, lostTestLog(t, 1, 9, spaceCmd), 9),
+					db.SaveLogHold(lostTestShard, lostTestReplica,
+						logdb.LogHold{Index: 20, Term: lostTestTerm, Cause: cause}))
+			}))
+			cfg.Artifact = ""
+			if rec := mustExportLost(t, cfg); rec.Cause != want || rec.Index != 9 || rec.Damage != nil {
+				t.Fatalf("record %+v, want the cause %q at index 9 and no damage", rec, want)
+			}
+		})
+	}
+	t.Run("with damage", func(t *testing.T) {
+		log := lostTestLog(t, 1, 9, spaceCmd)
+		var segment string
+		var mark int64
+		dir := t.TempDir()
+		changeLostStore(t, dir, func(db *waldb.DB) error {
+			if err := errors.Join(saveLost(db, logdb.Snapshot{}, log[:6], 6),
+				db.SaveLogHold(lostTestShard, lostTestReplica, logdb.LogHold{
+					Index: 20, Term: lostTestTerm, Cause: logdb.LogHoldCauseEmptyDirectory})); err != nil {
+				return err
+			}
+			segment, mark = repairCompactedMark(t, dir)
+			return errors.Join(saveLost(db, logdb.Snapshot{}, log[6:7], 0),
+				saveLost(db, logdb.Snapshot{}, log[7:], 0))
+		})
+		damageAt(t, segment, mark+8)
+		cfg := lostTestConfig(t, dir)
+		cfg.Artifact = ""
+		rec := mustExportLost(t, cfg)
+		if rec.Cause != DataLossEmptyDirectory || rec.Index != 6 || rec.Damage == nil || rec.Damage.Reason == "" {
+			t.Fatalf("record %+v (damage %+v), want the hold's cause and the damage above index 6", rec, rec.Damage)
+		}
 	})
 }
 
@@ -551,6 +631,11 @@ func TestLostExport_Refusals(t *testing.T) {
 			}},
 		{name: "missing barrier", want: LostExportBarrier,
 			setup: func(t *testing.T, cfg *LostExportConfig) { encrypted(t, cfg) }},
+		{name: "barrier with another key", want: LostExportBarrier,
+			setup: func(t *testing.T, cfg *LostExportConfig) {
+				encrypted(t, cfg)
+				cfg.Barrier = createTestBarrier(t)
+			}},
 		{name: "witness", want: LostExportWitness,
 			setup: func(t *testing.T, cfg *LostExportConfig) {
 				store(logdb.Snapshot{Index: 5, Term: lostTestTerm, Membership: logdb.Membership{
@@ -649,6 +734,63 @@ func TestLostExport_FailedBuildLeavesNoArtifact(t *testing.T) {
 	requireNoLostArtifact(t, cfg)
 }
 
+// endingLostSM ends the export's context in its first Update.
+type endingLostSM struct {
+	autoSnapSM
+	end     context.CancelFunc
+	updates int
+}
+
+func (m *endingLostSM) Update(ctx context.Context, entries []sm.Entry, results []sm.Result) error {
+	m.updates++
+	m.end()
+	return m.autoSnapSM.Update(ctx, entries, results)
+}
+
+// lostEndedContext reports err once its context has ended, so a deadline
+// passes at a known point of the build.
+type lostEndedContext struct {
+	context.Context
+	err error
+}
+
+func (c lostEndedContext) Err() error {
+	if c.Context.Err() == nil {
+		return nil
+	}
+	return c.err
+}
+
+func TestLostExport_ContextEndsDuringTheBuild(t *testing.T) {
+	const entries = 2 * lostExportApplyPart
+	dir := writeLostStore(t, func(db *waldb.DB) error {
+		return saveLost(db, logdb.Snapshot{}, lostTestLog(t, 1, entries, spaceCmd), entries+1)
+	})
+	for _, tc := range []struct {
+		name      string
+		err, want error
+	}{
+		{"cancelled", context.Canceled, ErrCanceled},
+		{"deadline", context.DeadlineExceeded, ErrTimeout},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			cfg := lostTestConfig(t, dir)
+			machine := &endingLostSM{end: cancel}
+			cfg.CreateStateMachine = func(uint64, uint64) interface{} { return machine }
+			rec, err := ExportLostReplica(lostEndedContext{ctx, tc.err}, cfg)
+			if !errors.Is(err, tc.want) || rec != (DataLossAdmission{}) {
+				t.Fatalf("ExportLostReplica = %+v, %v, want no record and %v", rec, err, tc.want)
+			}
+			if machine.updates != 1 {
+				t.Fatalf("%d updates, want none after the context ended in the first", machine.updates)
+			}
+			requireNoLostArtifact(t, cfg)
+		})
+	}
+}
+
 // lostFSEvent is a write, a sync or a directory sync of an export.
 type lostFSEvent struct{ op, name string }
 
@@ -661,9 +803,21 @@ type lostExportFS struct {
 	failAt int
 	// onEvent runs before each event.
 	onEvent func(n int)
+	// keep is the path of a file that cannot be removed.
+	keep string
 }
 
-var errLostFS = errors.New("injected failure")
+var (
+	errLostFS     = errors.New("injected failure")
+	errLostRemove = errors.New("injected failure to remove")
+)
+
+func (l *lostExportFS) Remove(name string) error {
+	if name == l.keep {
+		return errLostRemove
+	}
+	return l.osSnapshotFS.Remove(name)
+}
 
 func (l *lostExportFS) event(op, path string) error {
 	name := "."
@@ -767,6 +921,24 @@ func TestLostExport_RecordIsDurableBeforeTheTrailer(t *testing.T) {
 		}
 		requireNoLostArtifact(t, cfg)
 	}
+
+	// An artifact that is complete and cannot be removed keeps its record.
+	cfg = lostTestConfig(t, dir)
+	fsys = &lostExportFS{dir: filepath.Dir(cfg.Artifact), failAt: len(want), keep: cfg.Artifact}
+	_, err := exportLostReplica(context.Background(), cfg, fsys)
+	if !errors.Is(err, errLostFS) || !errors.Is(err, errLostRemove) {
+		t.Fatalf("export = %v, want the failed sync and the failed removal", err)
+	}
+	requireLostArtifact(t, cfg.Artifact, 9)
+	data, err := os.ReadFile(cfg.Artifact)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(data)
+	if rec := readLostRecord(t, cfg); rec.AdmittedBy != cfg.AdmittedBy ||
+		rec.ArtifactSHA256 != hex.EncodeToString(sum[:]) {
+		t.Fatalf("the artifact that is left has the record %+v", rec)
+	}
 }
 
 func readLostRecord(t *testing.T, cfg LostExportConfig) DataLossAdmission {
@@ -855,6 +1027,94 @@ func TestLostExport_FactsWithoutAnArtifact(t *testing.T) {
 	}
 }
 
+// importLost imports the artifact of cfg on a new host, under a new replica ID
+// as the only member, and starts the shard.
+func importLost(ctx context.Context, t *testing.T, cfg LostExportConfig) *Host {
+	t.Helper()
+	newReplica := cfg.ReplicaID + 10
+	alone := map[uint64]string{newReplica: "127.0.0.1:5000"}
+	h, err := newDirLockTestHost(t, t.TempDir(), t.TempDir(), 1)
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	t.Cleanup(func() { mustCloseHost(t, h) })
+	start := func() {
+		t.Helper()
+		create := func(uint64, uint64) interface{} { return &autoSnapSM{} }
+		if err := h.StartShard(alone, false, create, testShardConfig(cfg.ShardID, newReplica)); err != nil {
+			t.Fatalf("StartShard: %v", err)
+		}
+		waitForLeader(t, h, cfg.ShardID)
+	}
+	start()
+	if err := h.StopShard(cfg.ShardID); err != nil {
+		t.Fatalf("StopShard: %v", err)
+	}
+	f, err := os.Open(cfg.Artifact)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := h.ImportSnapshot(ctx, cfg.ShardID, f, WithImportMembership(alone)); err != nil {
+		t.Fatalf("ImportSnapshot: %v", err)
+	}
+	start()
+	return h
+}
+
+// A client that repeats a proposal after the import gets the first answer: the
+// export carries the shard's sessions and what each of them has done.
+func TestLostExport_KeepsClientSessions(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	const client, owner = uint64(42), uint64(77)
+	log := append(lostTestLog(t, 1, 1, spaceCmd),
+		logdb.Entry{Index: 2, Term: lostTestTerm, ClientID: client, OwnerID: owner, SeriesID: SeriesIDForRegister},
+		logdb.Entry{Index: 3, Term: lostTestTerm, ClientID: client, SeriesID: 1, Cmd: []byte("a first")},
+		logdb.Entry{Index: 4, Term: lostTestTerm, ClientID: client, SeriesID: 2, RespondedTo: 1, Cmd: []byte("b first")})
+	cfg := lostTestConfig(t, writeLostStore(t, func(db *waldb.DB) error {
+		return saveLost(db, logdb.Snapshot{}, log, 5)
+	}))
+	mustExportLost(t, cfg)
+
+	// One session: client, owner, registered at 2, answered up to 1; one
+	// response: series 2, value 4, no data; last active at 4.
+	table := binary.LittleEndian.AppendUint32(nil, 1)
+	for _, v := range []uint64{client, owner, 2, 1} {
+		table = binary.LittleEndian.AppendUint64(table, v)
+	}
+	table = binary.LittleEndian.AppendUint32(table, 1)
+	table = binary.LittleEndian.AppendUint64(table, 2)
+	table = binary.LittleEndian.AppendUint64(table, 4)
+	table = binary.LittleEndian.AppendUint32(table, 0)
+	table = binary.LittleEndian.AppendUint64(table, 4)
+	if _, payload := readLostPayload(t, cfg.Artifact); !bytes.HasPrefix(payload, table) {
+		t.Fatalf("the payload starts with\n% x, want the session table\n% x",
+			payload[:min(len(payload), len(table))], table)
+	}
+
+	h := importLost(ctx, t, cfg)
+	session := NewSessionWithOwner(cfg.ShardID, client, owner)
+	session.PrepareForPropose()
+	session.ProposalCompleted() // series 1
+	// The command differs only to show in the state if it were applied: the
+	// series is what makes this the proposal at index 4.
+	result, err := h.SyncProposeWithSession(ctx, session, []byte("b again"))
+	if err != nil {
+		t.Fatalf("repeat the proposal: %v", err)
+	}
+	if result.Value != 4 {
+		t.Fatalf("the repeated proposal got the value %d, want the first answer 4", result.Value)
+	}
+	got, err := h.SyncRead(ctx, cfg.ShardID, nil)
+	if err != nil {
+		t.Fatalf("SyncRead: %v", err)
+	}
+	if want := map[string]string{"a": "first", "b": "first"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("the restored shard holds %v, want %v", got, want)
+	}
+}
+
 // The whole way back: a host's only replica is lost, its store is exported,
 // and another host serves the data under a new replica ID and takes writes.
 func TestLostExport_ImportsUnderANewReplicaID(t *testing.T) {
@@ -880,34 +1140,7 @@ func TestLostExport_ImportsUnderANewReplicaID(t *testing.T) {
 		t.Fatalf("record %+v: the export needs a snapshot and entries above it", rec)
 	}
 
-	const newReplica = autoSnapReplicaID + 10
-	alone := map[uint64]string{newReplica: "127.0.0.1:5000"}
-	h, err := newDirLockTestHost(t, t.TempDir(), t.TempDir(), 1)
-	if err != nil {
-		t.Fatalf("NewHost: %v", err)
-	}
-	defer mustCloseHost(t, h)
-	start := func() {
-		t.Helper()
-		create := func(uint64, uint64) interface{} { return &autoSnapSM{} }
-		if err := h.StartShard(alone, false, create, testShardConfig(autoSnapShardID, newReplica)); err != nil {
-			t.Fatalf("StartShard: %v", err)
-		}
-		waitForLeader(t, h, autoSnapShardID)
-	}
-	start()
-	if err := h.StopShard(autoSnapShardID); err != nil {
-		t.Fatalf("StopShard: %v", err)
-	}
-	f, err := os.Open(cfg.Artifact)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer f.Close()
-	if err := h.ImportSnapshot(ctx, autoSnapShardID, f, WithImportMembership(alone)); err != nil {
-		t.Fatalf("ImportSnapshot: %v", err)
-	}
-	start()
+	h := importLost(ctx, t, cfg)
 	proposeAutoSnap(ctx, t, h, 20, 21)
 	got, err := h.SyncRead(ctx, autoSnapShardID, nil)
 	if err != nil {

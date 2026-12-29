@@ -284,6 +284,44 @@ func TestReadOnly_RefusesADirectoryThatIsNoStore(t *testing.T) {
 	}
 }
 
+// The read refuses a replica whose directory Open could not know either: its
+// relocation record changed a bootstrap record the log no longer holds.
+func TestReadOnly_RefusesAnUnresolvedRelocation(t *testing.T) {
+	dir := t.TempDir()
+	db := openRelocateDB(t, dir)
+	if err := db.SaveBootstrap(relocShard, relocReplica, goldenWALBootstrap()); err != nil {
+		t.Fatalf("SaveBootstrap: %v", err)
+	}
+	bootstrap := segmentPath(db, relocShard, db.getShard(relocShard).activeSegmentID)
+	rotateShard(t, db, relocShard)
+	if err := db.RelocateNode(relocShard, relocReplica, "/new", ""); err != nil {
+		t.Fatalf("RelocateNode: %v", err)
+	}
+	if err := db.SaveEntries(relocShard, relocReplica+1, makeEntries(1, 3, 1)); err != nil {
+		t.Fatalf("SaveEntries: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := os.Remove(bootstrap); err != nil {
+		t.Fatalf("remove the bootstrap segment: %v", err)
+	}
+	r, err := ReadClosedReplica(dir, relocShard, relocReplica)
+	var relocateErr *RelocateError
+	if !errors.Is(err, ErrRelocateRecordUnresolved) || !errors.As(err, &relocateErr) ||
+		relocateErr.ShardID != relocShard || relocateErr.ReplicaID != relocReplica {
+		t.Fatalf("ReadClosedReplica = %v, want ErrRelocateRecordUnresolved naming the replica", err)
+	}
+	if !reflect.DeepEqual(r, ClosedReplica{}) {
+		t.Fatalf("a refused read returned %+v", r)
+	}
+	// Another replica of the WAL shard is not affected.
+	other, err := ReadClosedReplica(dir, relocShard, relocReplica+1)
+	if err != nil || len(other.Entries) != 3 {
+		t.Fatalf("the other replica: %d entries, %v; want 3", len(other.Entries), err)
+	}
+}
+
 func TestReadOnly_ReturnsEveryRecordOfTheReplica(t *testing.T) {
 	db := openTestDB(t)
 	must := func(err error) {
