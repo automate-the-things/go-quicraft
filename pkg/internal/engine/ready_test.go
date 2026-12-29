@@ -153,7 +153,8 @@ func BenchmarkReadyMap_SwapEmpty(b *testing.B) {
 	}
 }
 
-// BenchmarkReadyMap_SwapWithData measures Swap() with some data present.
+// BenchmarkReadyMap_SwapWithData measures 100 Set() calls followed by a
+// Swap().
 func BenchmarkReadyMap_SwapWithData(b *testing.B) {
 	rm := NewReadyMap()
 	// Pre-populate with some shards.
@@ -162,7 +163,7 @@ func BenchmarkReadyMap_SwapWithData(b *testing.B) {
 	}
 	b.ResetTimer()
 	for range b.N {
-		// Re-add data for next iteration.
+		// Add the data this iteration's Swap() returns.
 		for i := range 100 {
 			rm.Set(uint64(i))
 		}
