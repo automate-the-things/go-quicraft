@@ -19,11 +19,15 @@ package integration_test
 import (
 	"context"
 	"fmt"
+	"maps"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	dragonboat "github.com/jeremyhahn/go-quicraft/contrib/dragonboat"
 	dbClient "github.com/jeremyhahn/go-quicraft/contrib/dragonboat/client"
+	dbConfig "github.com/jeremyhahn/go-quicraft/contrib/dragonboat/config"
 )
 
 // raftView is what one node reports about shard 1.
@@ -80,6 +84,142 @@ func pollUntil(timeout time.Duration, done func() bool) bool {
 		}
 	}
 	return true
+}
+
+// nodeViews holds one raftView for each live node, by node index.
+type nodeViews map[int]raftView
+
+// viewLiveNodes reads the raftView of every live node.
+func viewLiveNodes(cluster *dbTestCluster) nodeViews {
+	views := make(nodeViews)
+	for _, idx := range cluster.liveNodes() {
+		views[idx] = viewShard1(cluster.hosts[idx])
+	}
+	return views
+}
+
+// agreedLeader returns the index and term of the leader that every node names
+// in one term, and false when they do not agree on one.
+func (vs nodeViews) agreedLeader() (idx int, term uint64, ok bool) {
+	for i, v := range vs {
+		if v.leaderID == uint64(i+1) {
+			idx, term, ok = i, v.term, true
+			break
+		}
+	}
+	for _, v := range vs {
+		ok = ok && v.reports(uint64(idx+1), term)
+	}
+	return idx, term, ok
+}
+
+func (vs nodeViews) String() string {
+	parts := make([]string, 0, len(vs))
+	for _, idx := range slices.Sorted(maps.Keys(vs)) {
+		parts = append(parts, fmt.Sprintf("node[%d] reports %v", idx, vs[idx]))
+	}
+	return strings.Join(parts, ", ")
+}
+
+// stopLeaderAttempts bounds how often stopLeader starts again because an
+// election came in between.
+const stopLeaderAttempts = 5
+
+// stopLeader stops the node that leads shard 1 and returns its index and the
+// term it led in. beforeStop, if not nil, runs on the leader first. cfgFn is
+// the configuration the shard was started with.
+//
+// The leader is the one every live node names in one term, looked at again
+// after beforeStop. Its replica stops first, and the survivors' raft terms are
+// read right after that. Survivors still in the leader's term have voted for
+// nobody in a newer one, so no other leader was elected before the stop. If a
+// survivor has moved on, the election can have come before the stop: the
+// replica starts again with its log, and the new leader is the next candidate.
+//
+// One case stays open: a leader that lost contact with its quorum and gave up
+// its role between the last look and the stop, while no survivor had voted
+// yet. It was still the last leader of its term, and the shard has to elect
+// another one in a newer term either way.
+func stopLeader(t *testing.T, cluster *dbTestCluster, cfgFn func(shardID, replicaID uint64) dbConfig.Config, beforeStop func(leaderIdx int)) (int, uint64) {
+	t.Helper()
+
+	retryReason := "no earlier attempt"
+	for range stopLeaderAttempts {
+		var views nodeViews
+		var idx int
+		var term uint64
+		if !pollUntil(failoverTimeout, func() bool {
+			var ok bool
+			views = viewLiveNodes(cluster)
+			idx, term, ok = views.agreedLeader()
+			return ok
+		}) {
+			t.Fatalf("timed out after %v waiting for a leader that all live nodes name in one term: %v; last attempt: %s",
+				failoverTimeout, views, retryReason)
+		}
+
+		if beforeStop != nil {
+			beforeStop(idx)
+			views = viewLiveNodes(cluster)
+			if nowIdx, nowTerm, ok := views.agreedLeader(); !ok || nowIdx != idx || nowTerm != term {
+				retryReason = fmt.Sprintf("node[%d] no longer led in term %d just before the stop: %v", idx, term, views)
+				t.Logf("trying again: %s", retryReason)
+				continue
+			}
+		}
+
+		if err := cluster.hosts[idx].StopShard(1); err != nil {
+			t.Fatalf("StopShard on leader node[%d] in term %d failed: %v; last view: %v", idx, term, err, views)
+		}
+		views = viewLiveNodes(cluster)
+		delete(views, idx)
+		moved := false
+		for _, v := range views {
+			moved = moved || v.err != nil || v.raftTerm != term
+		}
+		if !moved {
+			cluster.stopNode(idx)
+			t.Logf("stopped node[%d], the leader of term %d; at the stop %v", idx, term, views)
+			return idx, term
+		}
+
+		retryReason = fmt.Sprintf("an election came in around the stop of node[%d], the leader of term %d: %v", idx, term, views)
+		t.Logf("trying again: %s", retryReason)
+		createFn, tracker := dbKVCreateFunc()
+		cfg := cfgFn(1, uint64(idx+1))
+		cfg.MemberIdentities = cluster.identities()
+		if err := cluster.hosts[idx].StartReplica(nil, true, createFn, cfg); err != nil {
+			t.Fatalf("restart of the replica on node[%d] after term %d failed: %v; last attempt: %s", idx, term, err, retryReason)
+		}
+		// The tests hold this same slice, so they see the new state machine.
+		cluster.trackers[idx] = tracker
+	}
+	t.Fatalf("no node led at its stop in %d attempts; last attempt: %s", stopLeaderAttempts, retryReason)
+	return -1, 0
+}
+
+// waitForSuccessor waits until a live node leads shard 1 in a term above the
+// one that stoppedIdx led in, and returns its index.
+func waitForSuccessor(t *testing.T, cluster *dbTestCluster, stoppedIdx int, term uint64) int {
+	t.Helper()
+
+	successor := -1
+	var views nodeViews
+	if !pollUntil(failoverTimeout, func() bool {
+		views = viewLiveNodes(cluster)
+		for idx, v := range views {
+			if v.term > term && v.reports(uint64(idx+1), v.term) {
+				successor = idx
+				return true
+			}
+		}
+		return false
+	}) {
+		t.Fatalf("timed out after %v waiting for a leader in a term above %d, the term of the stopped node[%d]; last view: %v",
+			failoverTimeout, term, stoppedIdx, views)
+	}
+	t.Logf("node[%d] succeeded node[%d], the leader of term %d: %v", successor, stoppedIdx, term, views[successor])
+	return successor
 }
 
 // loseQuorum proposes on the incumbent, whose last follower has just stopped,
