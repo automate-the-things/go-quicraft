@@ -34,6 +34,11 @@ func TestWrapRequestState_FailureBeforeCommit(t *testing.T) {
 	p := newAddVoterPair(ctx, t, true)
 	p.startJoiner(t)
 	p.addJoiner(ctx, t)
+	nh := p.leader
+	// A leader refuses reads until it has committed an entry of its term.
+	if _, err := nh.SyncPropose(ctx, nh.GetNoOPSession(contractShardID), []byte("committed")); err != nil {
+		t.Fatalf("SyncPropose: %v", err)
+	}
 	// Replica 2 is a voter that stops: from here on there is no quorum.
 	if err := p.joiner.StopShard(contractShardID); err != nil {
 		t.Fatalf("StopShard on replica 2: %v", err)
@@ -41,7 +46,7 @@ func TestWrapRequestState_FailureBeforeCommit(t *testing.T) {
 
 	readCtx, cancelRead := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancelRead()
-	inner, err := p.leader.host.ReadIndex(readCtx, contractShardID)
+	inner, err := nh.host.ReadIndex(readCtx, contractShardID)
 	if err != nil {
 		t.Fatalf("ReadIndex: %v", err)
 	}

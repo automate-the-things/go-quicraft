@@ -33,7 +33,7 @@ type snapshotFrameDecrypter interface {
 // goes through it, so the two sides cannot drift apart.
 //
 // Frames are read strictly sequentially from offset 0, so a frame's ordinal
-// is the count of frames before it. Whether a frame is the TERMINAL one is
+// is the count of frames before it. Whether a frame is the terminal one is
 // decided by reading one frame ahead: the frame after which src is exhausted
 // is authenticated as terminal, every other as not. So an artifact whose tail
 // was dropped fails authentication on the frame it now ends with, which was

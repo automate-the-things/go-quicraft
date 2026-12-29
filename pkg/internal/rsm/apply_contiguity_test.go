@@ -32,10 +32,10 @@ const maxBridgedEntries = 1 << 21
 // applyContiguous applies entries the way the engine's apply worker does: against a
 // CONTIGUOUS committed log.
 //
-// A raft log has no holes, so entries[0].Index is always lastApplied+1 in
-// production and Apply rejects anything else (see the contiguity guard in
-// Apply). Tests, though, routinely jump the index to make a session look idle
-// for hundreds of entries without writing hundreds of entries, and that jump is
+// A raft log has no holes, so entries[0].Index is never above lastApplied+1 in
+// production and Apply rejects a batch that starts higher (see the contiguity
+// guard in Apply). Tests, though, routinely jump the index to make a session
+// look idle for hundreds of entries without writing hundreds of entries, and that jump is
 // not the condition the guard exists to catch. applyContiguous closes the gap the same
 // way the log would: with the empty EntryNormal entries raft commits between
 // two user commands, which the classification loop skips, which reach no user

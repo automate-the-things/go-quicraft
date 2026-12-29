@@ -217,7 +217,7 @@ func exceedsMaxBatchSize(offset int) bool {
 //
 // Each retained message is reset in turn: truncating Requests alone leaves the
 // backing array holding Message values whose Entries slices are still live, so
-// Message.maxRetainedEntries would never be applied and a pooled batch could
+// maxRetainedEntries would never be applied and a pooled batch could
 // pin len(Requests) * cap(Entries) * sizeof(Entry) bytes for the process
 // lifetime.
 func (mb *MessageBatch) Reset() {

@@ -33,8 +33,8 @@ func (recordingMetrics) ObserveFsyncLatency(time.Duration)      {}
 func (recordingMetrics) ObserveCompactionLatency(time.Duration) {}
 func (recordingMetrics) IncWriteBytes(int64)                    {}
 
-// TestErrorTypes_MessageNamesItsFields pins that each typed error renders the
-// fields an operator needs to locate the fault, and unwraps where it wraps.
+// TestErrorTypes_MessageNamesItsFields pins that the message of each typed error
+// contains the values its case lists.
 func TestErrorTypes_MessageNamesItsFields(t *testing.T) {
 	cause := errors.New("underlying cause")
 	tests := []struct {
@@ -134,7 +134,7 @@ func TestWriteMarkerTemp_RoundTripAndNoSync(t *testing.T) {
 }
 
 // TestTruncateOrphanToZero verifies an orphan segment is emptied, and that an
-// open or truncate failure is returned rather than swallowed.
+// open failure is returned rather than swallowed.
 func TestTruncateOrphanToZero(t *testing.T) {
 	s := &walShard{fs: defaultFS()}
 	name := filepath.Join(t.TempDir(), "orphan")

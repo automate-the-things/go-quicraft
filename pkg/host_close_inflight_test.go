@@ -22,13 +22,11 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"github.com/jeremyhahn/go-quicraft/pkg/config"
 )
 
 // TestHostClose_CloseInflight_LostQuorum is #796: Close must end every
 // request pending on a shard that has lost quorum. The shard is a
-// single-node leader (CheckQuorum off, so it never steps down) that adds an
+// single-node leader (steady, so it does not step down here) that adds an
 // unreachable voter: from then on quorum is two and nothing commits or
 // confirms, so every Propose, SyncPropose and SyncRead stays pending until
 // Close. Close must return within 5s, every caller must see ErrClosed (or
@@ -55,12 +53,11 @@ func TestHostClose_CloseInflight_LostQuorum(t *testing.T) {
 			_ = h.Close()
 		}
 	}()
-	scfg := testShardConfig(1, 1)
-	scfg.CheckQuorum = config.BoolPtr(false)
+	scfg := testSteadyShardConfig(1, 1)
 	if err := h.StartShard(map[uint64]string{1: "127.0.0.1:5000"}, false, testCreateFunc, scfg); err != nil {
 		t.Fatalf("StartShard: %v", err)
 	}
-	waitForLeader(t, h, 1)
+	electSteadyLeader(t, h, 1)
 
 	// Lose quorum: the add commits under the one-voter configuration, after
 	// which the unreachable replica 2 is needed for every commit and read.

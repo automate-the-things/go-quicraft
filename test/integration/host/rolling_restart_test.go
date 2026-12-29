@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
+	"github.com/jeremyhahn/go-quicraft/test/applyorder"
 )
 
 // TestHostAPI_RollingRestart_LeaderFirst verifies the rolling restart
@@ -32,9 +33,9 @@ func TestHostAPI_RollingRestart_LeaderFirst(t *testing.T) {
 
 	const shardID uint64 = 1
 
-	// Use snapshot-enabled config so in-memory SMs can recover state
-	// after restart. Without snapshots, raft considers all committed
-	// entries as already processed and won't replay them to a fresh SM.
+	// Use snapshot-enabled config so a restarted in-memory SM recovers from
+	// its snapshot and replays only the log after it. Without snapshots,
+	// raft replays the whole log to a fresh SM.
 	shardCfgFn := func(sid, rid uint64) config.Config {
 		return testShardConfigWithSnapshot(sid, rid, 10, 5)
 	}
@@ -65,11 +66,9 @@ func TestHostAPI_RollingRestart_LeaderFirst(t *testing.T) {
 		newLeaderIdx := cluster.waitForClusterLeader(shardID, failoverTimeout)
 		t.Logf("leader is node[%d] after restarting node[%d]", newLeaderIdx, nodeIdx)
 
-		// Confirm writes work after each restart. Use cluster.trackers
-		// (not the local trackers variable) because restartNode replaces
-		// cluster.trackers[idx] with a fresh smTracker for each restarted
-		// node. The original trackers slice still points to pre-restart
-		// state machines that are closed and will never receive new entries.
+		// Confirm writes work after each restart. restartNode
+		// replaces cluster.trackers[idx] with a fresh smTracker for each
+		// restarted node.
 		key := fmt.Sprintf("lf-restart-%d", nodeIdx)
 		value := fmt.Sprintf("lf-val-%d", nodeIdx)
 		proposeAndWait(t, cluster, cluster.trackers, shardID, key, value)
@@ -86,8 +85,8 @@ func TestHostAPI_RollingRestart_LeaderFirst(t *testing.T) {
 	t.Logf("leader-first rolling restart complete: all %d entries verified", len(expected))
 }
 
-// TestHostAPI_RollingRestart_WritesDuringRestart verifies that concurrent
-// writes submitted while a node is being restarted are not lost. The
+// TestHostAPI_RollingRestart_WritesDuringRestart verifies that
+// writes submitted while a follower is stopped reach it after its restart. The
 // remaining 2 nodes maintain quorum and accept proposals while the third
 // node is down.
 func TestHostAPI_RollingRestart_WritesDuringRestart(t *testing.T) {
@@ -96,9 +95,9 @@ func TestHostAPI_RollingRestart_WritesDuringRestart(t *testing.T) {
 
 	const shardID uint64 = 1
 
-	// Use snapshot-enabled config so in-memory SMs can recover state
-	// after restart. Without snapshots, raft considers all committed
-	// entries as already processed and won't replay them to a fresh SM.
+	// Use snapshot-enabled config so a restarted in-memory SM recovers from
+	// its snapshot and replays only the log after it. Without snapshots,
+	// raft replays the whole log to a fresh SM.
 	shardCfgFn := func(sid, rid uint64) config.Config {
 		return testShardConfigWithSnapshot(sid, rid, 10, 5)
 	}
@@ -126,7 +125,7 @@ func TestHostAPI_RollingRestart_WritesDuringRestart(t *testing.T) {
 	for i := range 10 {
 		key := fmt.Sprintf("during-down-%03d", i)
 		value := fmt.Sprintf("val-during-%03d", i)
-		proposeToLeader(t, cluster, shardID, encodeKVPut(key, value), defaultTimeout)
+		proposeToLeader(t, cluster, shardID, applyorder.EncodeKVPut(key, value), defaultTimeout)
 		expected[key] = value
 	}
 	t.Logf("proposed 10 entries while node[%d] was down", followerIdx)

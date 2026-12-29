@@ -38,6 +38,7 @@ import (
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
 	"github.com/jeremyhahn/go-quicraft/pkg/seal"
 	"github.com/jeremyhahn/go-quicraft/pkg/sm"
+	"github.com/jeremyhahn/go-quicraft/test/applyorder"
 	"github.com/jeremyhahn/go-quicraft/test/electionbudget"
 	"github.com/jeremyhahn/go-quicraft/test/membership"
 	"github.com/jeremyhahn/go-quicraft/test/proposer"
@@ -151,82 +152,13 @@ const coldStartElectionRounds = electionbudget.ColdStartRounds
 
 // Wire format: [op:1][keyLen:2 BigEndian][key][value]
 const (
-	opPut byte = 1
+	opPut      = applyorder.OpPut
 	opGet byte = 2
 )
-
-// encodeKVPut encodes a put command for the kvStateMachine.
-func encodeKVPut(key, value string) []byte {
-	keyBytes := []byte(key)
-	valBytes := []byte(value)
-	buf := make([]byte, 1+2+len(keyBytes)+len(valBytes))
-	buf[0] = opPut
-	binary.BigEndian.PutUint16(buf[1:3], uint16(len(keyBytes)))
-	copy(buf[3:3+len(keyBytes)], keyBytes)
-	copy(buf[3+len(keyBytes):], valBytes)
-	return buf
-}
 
 // encodeKVGet encodes a get query key for kvStateMachine.Lookup.
 func encodeKVGet(key string) []byte {
 	return []byte(key)
-}
-
-// ---------------------------------------------------------------------------
-// Apply-Order Violations
-// ---------------------------------------------------------------------------
-
-// applyOrderViolations collects apply-order invariant breaches observed by any
-// kvStateMachine in the package. The state machines are driven by engine
-// goroutines that have no *testing.T, so a breach is parked here and surfaced
-// by the t.Cleanup that assertApplyOrder installs. Integration tests in this
-// package never run in parallel, so one package-level sink is unambiguous.
-var applyOrderViolations struct {
-	mu      sync.Mutex
-	list    []string
-	armedBy *testing.T
-}
-
-// recordApplyViolation parks an apply-order breach for the running test.
-func recordApplyViolation(format string, args ...interface{}) {
-	msg := fmt.Sprintf(format, args...)
-	applyOrderViolations.mu.Lock()
-	applyOrderViolations.list = append(applyOrderViolations.list, msg)
-	applyOrderViolations.mu.Unlock()
-}
-
-// assertApplyOrder arms the violation sink for t and installs a t.Cleanup that
-// fails the test if any state machine observed a duplicate, backward or
-// replayed apply while the test was running. It is idempotent: arming the
-// same test twice must not discard breaches already recorded for it.
-func assertApplyOrder(t *testing.T) {
-	t.Helper()
-
-	applyOrderViolations.mu.Lock()
-	if applyOrderViolations.armedBy == t {
-		applyOrderViolations.mu.Unlock()
-		return
-	}
-	applyOrderViolations.armedBy = t
-	applyOrderViolations.list = nil
-	applyOrderViolations.mu.Unlock()
-
-	t.Cleanup(func() {
-		applyOrderViolations.mu.Lock()
-		found := applyOrderViolations.list
-		applyOrderViolations.list = nil
-		applyOrderViolations.armedBy = nil
-		applyOrderViolations.mu.Unlock()
-		if len(found) == 0 {
-			return
-		}
-		shown := found
-		if len(shown) > 20 {
-			shown = shown[:20]
-		}
-		t.Errorf("state machine apply-order violations (%d total):\n  %s",
-			len(found), strings.Join(shown, "\n  "))
-	})
 }
 
 // ---------------------------------------------------------------------------
@@ -405,7 +337,7 @@ func (kv *kvStateMachine) RecoverCount() uint64 {
 func (kv *kvStateMachine) checkIndexLocked(index uint64) {
 	switch {
 	case index <= kv.prevIndex:
-		recordApplyViolation(
+		applyorder.Record(
 			"kvStateMachine: applied index did not advance: entry index %d applied after %d (duplicate, reordered or replayed apply)",
 			index, kv.prevIndex)
 	case index > kv.prevIndex+1:
@@ -539,7 +471,7 @@ func (kv *kvStateMachine) RecoverFromSnapshot(_ context.Context, r io.Reader, st
 	}
 	snapshotIndex := binary.BigEndian.Uint64(indexBuf)
 	if snapshotIndex < kv.prevIndex {
-		recordApplyViolation(
+		applyorder.Record(
 			"kvStateMachine: snapshot rolled the state machine backward: recovered at index %d, already applied through %d",
 			snapshotIndex, kv.prevIndex)
 	}
@@ -709,7 +641,7 @@ func testHostConfig(t *testing.T, listenAddr string, mtls *config.MTLSConfig) co
 // pin tests can check both modes in one run.
 func harnessHostConfig(t *testing.T, listenAddr string, mtls *config.MTLSConfig, walSync bool) config.HostConfig {
 	t.Helper()
-	assertApplyOrder(t)
+	applyorder.Assert(t)
 	armEngineFailureDetector(t)
 	return config.HostConfig{
 		// OnShardFailed is the engine's only outward report that a shard is
@@ -1478,7 +1410,7 @@ func waitForReplication(t *testing.T, cluster *testCluster, trackers []*smTracke
 func proposeAndWait(t *testing.T, cluster *testCluster, trackers []*smTracker, shardID uint64, key, value string) {
 	t.Helper()
 
-	cmd := encodeKVPut(key, value)
+	cmd := applyorder.EncodeKVPut(key, value)
 	retryTicker := time.NewTicker(50 * time.Millisecond)
 	defer retryTicker.Stop()
 	overallDeadline := time.NewTimer(defaultTimeout)
@@ -1790,7 +1722,7 @@ func syncDeleteNode(t *testing.T, cluster *testCluster, shardID, replicaID uint6
 // in practice here), so a retry may apply the command twice; every command this
 // helper carries is a last-write-wins KV put.
 func proposeUntilCommitted(cluster *testCluster, shardID uint64, key, value string, timeout time.Duration) error {
-	_, err := proposer.TryWith(cluster.leaderHost, shardID, encodeKVPut(key, value),
+	_, err := proposer.TryWith(cluster.leaderHost, shardID, applyorder.EncodeKVPut(key, value),
 		timeout, quicraft.Temporary)
 	if err != nil {
 		// Not "never committed within <timeout>": that phrasing is true only

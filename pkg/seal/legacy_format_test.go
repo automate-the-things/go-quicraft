@@ -66,7 +66,7 @@ func mustHex(t *testing.T, s string) []byte {
 
 // TestLegacyFormat_UnsealRootKey proves that a root key sealed by the
 // pre-migration wrapping path still unseals. This is the migration's load-bearing
-// claim: SoftwareStrategy.SealRootKey is what every consumer's barrier is
+// claim: SoftwareStrategy.SealRootKey is what every passphrase-sealed barrier is
 // bootstrapped from, so a blob that stopped opening would lock a deployment out
 // of all of its data at once.
 func TestLegacyFormat_UnsealRootKey(t *testing.T) {
@@ -96,8 +96,8 @@ func TestLegacyFormat_UnsealRootKey(t *testing.T) {
 
 // TestLegacyFormat_UnsealRootKeyRejectsTamper guards against the compatibility
 // claim above being satisfied by an AEAD that stopped authenticating. A single
-// flipped bit anywhere in the legacy blob — salt, nonce, ciphertext or tag —
-// must still fail.
+// flipped bit in the salt, the nonce, the ciphertext or the tag of the legacy
+// blob must still fail.
 func TestLegacyFormat_UnsealRootKeyRejectsTamper(t *testing.T) {
 	golden := mustHex(t, legacySealedRootKeyHex)
 	offsets := map[string]int{

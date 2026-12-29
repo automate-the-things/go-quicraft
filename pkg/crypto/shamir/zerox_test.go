@@ -23,9 +23,8 @@ import (
 // TestCombineRejectsZeroXCoordinate pins the rule that makes reconstruction's
 // output un-choosable.
 //
-// Deleting the x == 0 branch from parseRawShare left the whole package suite
-// green — the duplicate-x and format-version guards beside it are both tested,
-// only this one was not.
+// It is the package's only test of the x == 0 branch in parseRawShare; the
+// duplicate-x and format-version guards beside it have tests of their own.
 //
 // Why it matters: reconstruction evaluates the Lagrange basis at x = 0. For a
 // share whose own x-coordinate IS 0, the basis coefficient is

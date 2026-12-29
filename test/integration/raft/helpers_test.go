@@ -37,6 +37,7 @@ import (
 	quicraft "github.com/jeremyhahn/go-quicraft/pkg"
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
 	"github.com/jeremyhahn/go-quicraft/pkg/sm"
+	"github.com/jeremyhahn/go-quicraft/test/applyorder"
 	"github.com/jeremyhahn/go-quicraft/test/electionbudget"
 	"github.com/jeremyhahn/go-quicraft/test/leaderwait"
 	"github.com/jeremyhahn/go-quicraft/test/proposer"
@@ -46,90 +47,21 @@ import (
 // Test State Machine: KV Store
 // ---------------------------------------------------------------------------
 
-// kvCommand is the wire format for a key-value command. The first byte is
+// The operation types of a key-value command. The first byte of a command is
 // the operation type, followed by a 2-byte key length, the key bytes, and
 // optionally the value bytes (for put operations).
 const (
-	opPut byte = 1
+	opPut      = applyorder.OpPut
 	opGet byte = 2
 )
-
-// encodeKVPut encodes a put command for the kvStateMachine.
-func encodeKVPut(key, value string) []byte {
-	keyBytes := []byte(key)
-	valBytes := []byte(value)
-	buf := make([]byte, 1+2+len(keyBytes)+len(valBytes))
-	buf[0] = opPut
-	binary.BigEndian.PutUint16(buf[1:3], uint16(len(keyBytes)))
-	copy(buf[3:3+len(keyBytes)], keyBytes)
-	copy(buf[3+len(keyBytes):], valBytes)
-	return buf
-}
-
-// ---------------------------------------------------------------------------
-// Apply-Order Violations
-// ---------------------------------------------------------------------------
-
-// applyOrderViolations collects apply-order invariant breaches observed by any
-// kvStateMachine in the package. The state machines are driven by engine
-// goroutines that have no *testing.T, so a breach is parked here and surfaced
-// by the t.Cleanup that assertApplyOrder installs. Integration tests in this
-// package never run in parallel, so one package-level sink is unambiguous.
-var applyOrderViolations struct {
-	mu      sync.Mutex
-	list    []string
-	armedBy *testing.T
-}
-
-// recordApplyViolation parks an apply-order breach for the running test.
-func recordApplyViolation(format string, args ...interface{}) {
-	msg := fmt.Sprintf(format, args...)
-	applyOrderViolations.mu.Lock()
-	applyOrderViolations.list = append(applyOrderViolations.list, msg)
-	applyOrderViolations.mu.Unlock()
-}
-
-// assertApplyOrder arms the violation sink for t and installs a t.Cleanup that
-// fails the test if any state machine observed a duplicate, backward or
-// replayed apply while the test was running. It is idempotent: arming the
-// same test twice must not discard breaches already recorded for it.
-func assertApplyOrder(t *testing.T) {
-	t.Helper()
-
-	applyOrderViolations.mu.Lock()
-	if applyOrderViolations.armedBy == t {
-		applyOrderViolations.mu.Unlock()
-		return
-	}
-	applyOrderViolations.armedBy = t
-	applyOrderViolations.list = nil
-	applyOrderViolations.mu.Unlock()
-
-	t.Cleanup(func() {
-		applyOrderViolations.mu.Lock()
-		found := applyOrderViolations.list
-		applyOrderViolations.list = nil
-		applyOrderViolations.armedBy = nil
-		applyOrderViolations.mu.Unlock()
-		if len(found) == 0 {
-			return
-		}
-		shown := found
-		if len(shown) > 20 {
-			shown = shown[:20]
-		}
-		t.Errorf("state machine apply-order violations (%d total):\n  %s",
-			len(found), strings.Join(shown, "\n  "))
-	})
-}
 
 // ---------------------------------------------------------------------------
 // KV State Machine
 // ---------------------------------------------------------------------------
 
 // kvStateMachine is a simple in-memory key-value store that implements
-// StateMachine for integration testing. It supports put and get
-// operations and full snapshot save/recover.
+// StateMachine for integration testing. It supports put commands, lookups
+// by key and full snapshot save/recover.
 type kvStateMachine struct {
 	mu   sync.RWMutex
 	data map[string]string
@@ -145,7 +77,7 @@ type kvStateMachine struct {
 func (kv *kvStateMachine) checkIndexLocked(index uint64) {
 	switch {
 	case index <= kv.prevIndex:
-		recordApplyViolation(
+		applyorder.Record(
 			"kvStateMachine: applied index did not advance: entry index %d applied after %d (duplicate, reordered or replayed apply)",
 			index, kv.prevIndex)
 	case index > kv.prevIndex+1:
@@ -231,7 +163,7 @@ func (kv *kvStateMachine) SaveSnapshot(_ context.Context, w io.Writer, stopper <
 		return err
 	}
 
-	// Format: [applied:uint64][count:uint32][key_len:uint16][key][val_len:uint32][val]...
+	// Format: [applied:uint64][count:uint32]([key_len:uint16][val_len:uint32][key][val])...
 	countBuf := make([]byte, 4)
 	binary.BigEndian.PutUint32(countBuf, uint32(len(kv.data)))
 	if _, err := w.Write(countBuf); err != nil {
@@ -278,7 +210,7 @@ func (kv *kvStateMachine) RecoverFromSnapshot(_ context.Context, r io.Reader, st
 	}
 	snapshotIndex := binary.BigEndian.Uint64(indexBuf)
 	if snapshotIndex < kv.prevIndex {
-		recordApplyViolation(
+		applyorder.Record(
 			"kvStateMachine: snapshot rolled the state machine backward: recovered at index %d, already applied through %d",
 			snapshotIndex, kv.prevIndex)
 	}
@@ -369,12 +301,12 @@ func (kv *kvStateMachine) SnapshotBytes() ([]byte, error) {
 var _ sm.StateMachine = (*kvStateMachine)(nil)
 
 // ---------------------------------------------------------------------------
-// Counter State Machine (for stress tests)
+// Counter State Machine
 // ---------------------------------------------------------------------------
 
 // counterStateMachine is a simple counter that increments for every
-// applied entry. Used for stress tests where we only care about
-// counting applied entries, not their content.
+// applied entry, whatever its content. No test in this suite starts a
+// shard with it.
 type counterStateMachine struct {
 	mu      sync.Mutex
 	count   atomic.Int64
@@ -390,7 +322,7 @@ func (c *counterStateMachine) Update(_ context.Context, entries []sm.Entry, resu
 	defer c.mu.Unlock()
 	for i, entry := range entries {
 		if entry.Index <= c.prevIndex {
-			recordApplyViolation(
+			applyorder.Record(
 				"counterStateMachine: applied index did not advance: entry index %d applied after %d (duplicate, reordered or replayed apply)",
 				entry.Index, c.prevIndex)
 		}
@@ -440,7 +372,7 @@ var _ sm.StateMachine = (*counterStateMachine)(nil)
 // Each call gets unique temp directories via t.TempDir().
 func testHostConfig(t *testing.T, listenAddr string, mtls *config.MTLSConfig) config.HostConfig {
 	t.Helper()
-	assertApplyOrder(t)
+	applyorder.Assert(t)
 	return config.HostConfig{
 		WALDir:                t.TempDir(),
 		NodeHostDir:           t.TempDir(),
@@ -510,8 +442,8 @@ func (t *smTracker) Get(shardID, replicaID uint64) *kvStateMachine {
 // Wait helpers
 // ---------------------------------------------------------------------------
 
-// waitForLeader polls until the engine node for the shard elects a leader.
-// For single-node clusters, self-election happens within a few RTT ticks.
+// waitForLeader polls until h knows the leader of the shard. A single-node
+// cluster elects itself once its randomised election timer fires.
 func waitForLeader(t *testing.T, h *quicraft.Host, shardID uint64, timeout time.Duration) {
 	t.Helper()
 	leaderwait.ForLeader(t, h, shardID, timeout)
@@ -555,16 +487,16 @@ func waitForCondition(t *testing.T, timeout time.Duration, desc string, predicat
 // budget is supposed to describe. A literal cannot follow a config change and
 // gives no signal when it stops matching; a derivation cannot drift at all.
 //
-// The derivation is the one contrib/dragonboat and test/integration/e2e use,
-// mirrored on purpose: the suites
-// keep separate copies because each owns its own helpers and its own config
-// builders; the shape is shared, the constants are not.
+// The derivation is test/electionbudget's, which contrib/dragonboat and the
+// other integration suites use too. Each suite keeps its own constants and its
+// own pin test, because each owns its own config builders.
 // ---------------------------------------------------------------------------
 
 // defaultTimeout is the standard budget for a single Raft operation that is
 // NOT an election: a proposal round trip, a lookup, a membership query. It is
-// deliberately not expressed in election rounds, because none of its callers
-// is waiting for an election.
+// deliberately not expressed in election rounds, because its callers address a
+// shard that has already elected a leader; a requested leadership transfer is
+// bounded by it too.
 const defaultTimeout = 10 * time.Second
 
 // testRTTMillisecond is the Raft tick interval, in milliseconds, that
@@ -596,9 +528,9 @@ var (
 
 // pollInterval is the cadence of every retry loop in this file that waits on
 // something outside its own goroutine. It is one constant, and a ticker rather
-// than a sleep, because the suite does not use time.Sleep and because a single
+// than a sleep, because a single
 // cadence is one thing to change when a runner turns out to be slower than
-// this. waitForLeader, waitForApplied and waitForCondition keep their own
+// this. waitForLeader and waitForCondition keep their own
 // tighter cadences: they poll cheap in-process state, not a network round trip
 // or a directory walk.
 const pollInterval = 20 * time.Millisecond
@@ -692,7 +624,7 @@ func assertSMHasExact(t *testing.T, machine *kvStateMachine, label, key, want st
 func proposeCommitted(t *testing.T, h *quicraft.Host, shardID uint64, key, value string, timeout time.Duration) {
 	t.Helper()
 	start := time.Now()
-	_, err := proposer.TryWith(proposer.Pinned(h), shardID, encodeKVPut(key, value),
+	_, err := proposer.TryWith(proposer.Pinned(h), shardID, applyorder.EncodeKVPut(key, value),
 		timeout, quicraft.Temporary)
 	if err == nil {
 		return

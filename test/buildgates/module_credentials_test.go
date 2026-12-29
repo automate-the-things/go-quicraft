@@ -25,16 +25,17 @@ import (
 )
 
 // moduleCredentialFile is the one place a workstation keeps the Gitea module
-// credentials the benchmark image builds need. It is a token on disk,
+// credentials the devcontainer and benchmark image builds use. It is a token on disk,
 // so every path that copies the working tree somewhere has to leave it behind.
 const moduleCredentialFile = ".devcontainer/.env"
 
-// TestTheCredentialFileLeavesTheTreeByNoRoute pins the three copies together.
-// .gitignore keeps the token out of git; that is the obvious one and the only
-// one that was written first. Six Dockerfiles `COPY . .` the whole context, so
+// TestTheCredentialFileLeavesTheTreeByNoRoute pins the git and rsync routes.
+// .gitignore keeps the token out of git. Three benchmark Dockerfiles COPY the
+// whole context, so
 // .dockerignore is what keeps the token out of the builder layer that precedes
 // the secret mount -- the mount is pointless if the COPY before it already
-// carried the file. And run-remote.sh rsyncs the tree to the bench host, where
+// carried the file; TestTheCredentialFileIsInEveryDockerIgnore checks that
+// route. And run-remote.sh rsyncs the tree to the bench host, where
 // rsync does not read .gitignore and --delete leaves excluded paths alone, so
 // staging must both exclude the file and remove any copy an earlier staging
 // left.
@@ -71,13 +72,13 @@ func containsLine(body, want string) bool {
 	return false
 }
 
-// devImageIgnoreFile is the per-Dockerfile ignore file BuildKit reads in place
-// of the root .dockerignore for the dev image. It differs from the root file
-// by exactly one entry, .git/: the dev image runs `make ci`, and the
-// releasability gate inside it reads the git index.
+// devImageIgnoreFile is the per-Dockerfile ignore file BuildKit would read in
+// place of the root .dockerignore for the devcontainer images. The file does
+// not exist; one that is added must repeat every root entry except .git/.
 const devImageIgnoreFile = "build/docker/devcontainer/Dockerfile.dockerignore"
 
-// gitMetadataEntry is the one root .dockerignore entry the dev image omits.
+// gitMetadataEntry is the one root .dockerignore entry devImageIgnoreFile may
+// omit.
 const gitMetadataEntry = ".git/"
 
 // ignoreEntries returns the patterns of a .dockerignore-format file: every
@@ -95,7 +96,7 @@ func ignoreEntries(body string) []string {
 }
 
 // TestTheDevImageIgnoreFileRepeatsTheRootList stops the two ignore files from
-// drifting. BuildKit uses the per-Dockerfile file INSTEAD of the root one, so
+// drifting. BuildKit uses a per-Dockerfile file INSTEAD of the root one, so
 // an entry added only at the root -- a new credential, a private workflow
 // file -- would silently enter the dev image.
 func TestTheDevImageIgnoreFileRepeatsTheRootList(t *testing.T) {

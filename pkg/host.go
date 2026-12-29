@@ -1981,9 +1981,14 @@ type nodeState struct {
 	// The apply path reads it first, so that with no proposal in flight it
 	// never waits for a RegisterShard that holds lifecycleMu.
 	speculativeCount atomic.Int64
-	requestPool      *sync.Pool
-	stopped          atomic.Bool
-	rsm              *rsm.StateMachine // for local reads (Lookup)
+	// metricsRegistering is set while registerShardMetrics runs, from before
+	// it reads stopped. Host.Close, which sets stopped first, reads it to
+	// leave the shard to its start instead of waiting for lifecycleMu: the
+	// collector's RegisterShard may itself have called Close.
+	metricsRegistering atomic.Bool
+	requestPool        *sync.Pool
+	stopped            atomic.Bool
+	rsm                *rsm.StateMachine // for local reads (Lookup)
 
 	// peer is the shard's raft peer, set before the nodeState is published
 	// and never changed. The role checks read it (see Host.roleMismatch):
@@ -2532,7 +2537,8 @@ func (c *hostEngineCallback) OnApplied(shardID uint64, entries []proto.Entry, re
 // completeAppliedReads raises ns's applied index to newLastApplied and
 // completes every confirmed pending read the resulting index satisfies, both
 // under pendingReadsMu (see OnApplied for why the store and the scan share
-// the lock). The applied index only rises, never falls (#1600): a
+// the lock). On a replica whose witness role disagrees with the membership it
+// ends every pending read with ErrInvalidOperation instead. The applied index only rises, never falls (#1600): a
 // compare-and-swap loop stores newLastApplied only when it is above the
 // current value, so the apply that follows a snapshot recovery below the
 // current index leaves it unchanged, and the reads are completed against the
@@ -2557,10 +2563,13 @@ func (c *hostEngineCallback) completeAppliedReads(ns *nodeState, shardID, newLas
 		}
 		// A replica the membership now lists as a witness answers no read,
 		// including one confirmed before the change: a direct ReadIndex
-		// caller looks up on its own after this completion.
+		// caller looks up on its own after this completion. The refusal is
+		// set before the config entry reaches this scan, and a read
+		// registered after the scan needs no check in ReadIndex: raft
+		// refuses it, which arrives through OnReadIndexFailed.
 		mismatch := c.h.roleMismatch(ns)
 		for key, pr := range ns.pendingReads {
-			if pr.confirmed && applied >= pr.readIndex {
+			if mismatch || (pr.confirmed && applied >= pr.readIndex) {
 				// Read before the release, after which rs may be recycled.
 				createdAt := pr.rs.createdAt
 				if mismatch {
@@ -2799,7 +2808,9 @@ func (c *hostEngineCallback) OnReadyToRead(shardID uint64, readyToRead []proto.R
 // confirmReadyReads applies the ReadIndex confirmations in readyToRead to
 // ns's pending reads under pendingReadsMu, completing each read whose index
 // the state machine has already applied, and returns the completed reads'
-// latencies appended to latencies. It runs no user code, and the lock is
+// latencies appended to latencies. On a replica whose witness role disagrees
+// with the membership each confirmed read ends with ErrInvalidOperation,
+// applied or not. It runs no user code, and the lock is
 // released by defer.
 func (c *hostEngineCallback) confirmReadyReads(ns *nodeState, readyToRead []proto.ReadyToRead, latencies []time.Duration) []time.Duration {
 	ns.pendingReadsMu.Lock()
@@ -2836,7 +2847,7 @@ func (c *hostEngineCallback) confirmReadyReads(ns *nodeState, readyToRead []prot
 		}
 		pr.readIndex = rtr.Index
 		pr.confirmed = true
-		if lastApplied >= rtr.Index {
+		if mismatch || lastApplied >= rtr.Index {
 			complete(rtr.Key, pr, rtr.Index)
 			// Complete all alias keys that share this batch's ReadIndex.
 			for _, aliasKey := range pr.aliases {
@@ -2859,8 +2870,8 @@ func (c *hostEngineCallback) confirmReadyReads(ns *nodeState, readyToRead []prot
 }
 
 // OnReadIndexBatched registers alias keys that should complete when the
-// batchKey's ReadIndex is confirmed. This is called by the step worker
-// BEFORE submitting the ReadIndex to raft, ensuring aliases are in place
+// batchKey's ReadIndex is confirmed. This is called by the step worker,
+// on both of its read paths, BEFORE submitting the ReadIndex to raft, ensuring aliases are in place
 // before the raft layer can produce a readState. The batchKey is the
 // first key in the batch (used as the raft ReadIndex hint), and
 // aliasKeys are the remaining keys that piggyback on the same heartbeat
@@ -2884,22 +2895,35 @@ func (c *hostEngineCallback) OnReadIndexBatched(shardID uint64, batchKey uint64,
 	ns.pendingReadsMu.Lock()
 	batchPR, ok := ns.pendingReads[batchKey]
 	if !ok {
-		// The batch key was already removed (expired by the sweep or failed
-		// by a close/leadership sweep) before the aliases could attach.
-		// Alias reads are reachable ONLY through the batch entry — the raft
-		// confirmation arrives keyed by batchKey — so without it they could
-		// never complete. Fail them now instead of leaving deadline-less
-		// callers blocked forever.
-		for _, aliasKey := range aliasKeys {
-			aliasPR, aliasOK := ns.pendingReads[aliasKey]
-			if !aliasOK {
-				continue
+		// The batch key's read left the map before its aliases were
+		// attached.
+		if c.h.roleMismatch(ns) {
+			// The membership gives this replica another witness role: it
+			// serves no read, and no confirmation may arrive for one, so
+			// the aliases end here, as the batch key's read did.
+			for _, aliasKey := range aliasKeys {
+				aliasPR, aliasOK := ns.pendingReads[aliasKey]
+				if !aliasOK {
+					continue
+				}
+				aliasPR.rs.complete(RequestResult{Err: ErrInvalidOperation})
+				delete(ns.pendingReads, aliasKey)
+				aliasPR.rs.releaseRef()
+				c.h.completePendingOp()
 			}
-			aliasPR.rs.complete(RequestResult{Err: ErrTimeout})
-			delete(ns.pendingReads, aliasKey)
-			aliasPR.rs.releaseRef()
-			c.h.completePendingOp()
+			ns.pendingReadsMu.Unlock()
+			return
 		}
+		// A sweep expired it, or a leader change or Close failed it
+		// while it was still queued. Both callers (stepWorker's processReady
+		// and commitPending paths) submit batchKey to raft after this call,
+		// so its confirmation, or OnReadIndexFailed for a refused
+		// submission, still comes keyed by batchKey; the alias reads are
+		// reachable only through an entry under that key, so the first one
+		// that still waits takes it (see promoteAlias). A batch key is
+		// submitted once, after this call, so its confirmation cannot have
+		// been delivered already.
+		promoteAlias(ns, batchKey, aliasKeys, time.Now())
 		ns.pendingReadsMu.Unlock()
 		return
 	}
@@ -3043,8 +3067,11 @@ func (c *hostEngineCallback) OnLeaderUpdated(peer *raft.Peer, shardID, leaderID,
 // for ShardReadReady and fires the OnLeaderReady listener. It runs on the
 // listener dispatcher behind the OnLeaderUpdated that announced the same pair,
 // so the mirror is set only after that update stored the pair. A witness
-// cannot serve reads, so it is neither marked nor announced. A notice of
-// another start of the replica is dropped, as in OnLeaderUpdated.
+// cannot serve reads, so it is neither marked nor announced. A replica whose
+// configured witness role disagrees with the membership is marked but not
+// announced: the mark only mirrors the engine's pair, and ShardReadReady checks
+// the role itself when it is called. A notice of another start of the replica is
+// dropped, as in OnLeaderUpdated.
 func (c *hostEngineCallback) OnLeaderReady(peer *raft.Peer, shardID, replicaID, leaderID, term uint64) {
 	v, exists := c.h.nodes.Load(shardID)
 	if !exists {
@@ -3071,7 +3098,7 @@ func (c *hostEngineCallback) OnLeaderReady(peer *raft.Peer, shardID, replicaID, 
 		c.h.wireSwitchWG.Add(1)
 		go c.h.retryWireSwitch(ns, term)
 	}
-	if el := c.h.cfg.EventListener; el != nil && el.OnLeaderReady != nil {
+	if el := c.h.cfg.EventListener; el != nil && el.OnLeaderReady != nil && !c.h.roleMismatch(ns) {
 		el.OnLeaderReady(config.LeaderInfo{
 			ShardID:   shardID,
 			ReplicaID: replicaID,
@@ -3602,6 +3629,11 @@ func (c *hostEngineCallback) OnReadIndexFailed(shardID uint64, keys []uint64, er
 	apiErr := c.h.translateProposalError(ns, err)
 
 	ns.pendingReadsMu.Lock()
+	// A replica whose witness role disagrees with the membership refuses the
+	// read whatever the submission failed with, as in failPendingReads.
+	if c.h.roleMismatch(ns) {
+		apiErr = ErrInvalidOperation
+	}
 	// fail completes key's read with apiErr and returns its batch aliases,
 	// read before the release recycles the RequestState.
 	fail := func(key uint64) []uint64 {
@@ -3656,7 +3688,9 @@ func (c *hostEngineCallback) OnReadIndexFailed(shardID uint64, keys []uint64, er
 // applies them. Its outcome is unknown, so the error reports MaybeApplied true
 // — an unsessioned caller must not retry it blindly — while still matching
 // ErrShardFailed. A read appends nothing, and a request refused at admission
-// never reached raft; both get the bare ErrShardFailed.
+// never reached raft; both get the bare ErrShardFailed. On a replica whose
+// witness role disagrees with the membership the read gets ErrInvalidOperation
+// instead (failPendingReads).
 func (c *hostEngineCallback) OnShardFailed(shardID uint64, err error) {
 	v, exists := c.h.nodes.Load(shardID)
 	if !exists {
@@ -3750,13 +3784,15 @@ func (h *Host) translateProposalError(ns *nodeState, err error) error {
 	}
 	if errors.Is(err, raft.ErrPendingConfigChange) {
 		// A config change proposed while another is still uncommitted, or
-		// two batched into one Propose (PhD 4.1 permits only one in flight).
+		// two batched into one Propose (PhD 4.1 permits only one in flight),
+		// or one proposed before the leader has committed an entry of its term
+		// (the thesis author's correction; OnLeaderReady reports that commit).
 		// Without this the internal error escapes verbatim, and since it
 		// lives in an internal package no caller can match it with
 		// errors.Is — every consumer falls through to its own catch-all and
 		// reports a retryable rejection as a fatal error. It IS retryable:
 		// nothing entered the log, so re-proposing once the pending change
-		// commits succeeds.
+		// commits, or the leader is ready, succeeds.
 		return ErrRejected
 	}
 	var stale *raft.StaleConfigChangeError
@@ -5093,6 +5129,31 @@ func (h *Host) detachLogMemorySource() {
 		}
 		logMemoryOwners.mu.Unlock()
 	}
+}
+
+// unregisterStoppedShardMetrics unregisters each node in stopped, which Close
+// claimed, from the metrics collector (unregisterShardMetrics). The collector
+// is embedder code running inside Close's stopOnce, so the calls run isolated,
+// as in detachLogMemorySource: one that panics or calls runtime.Goexit ends
+// only itself, and the shards after it are still unregistered.
+//
+// A node whose start is in registerShardMetrics is left to that start, which
+// finds the node stopped, there or in StartShard's check after the engine load,
+// and calls unregisterMetricsAfterClose; registerShardMetrics calls it when the
+// collector ends the start's goroutine. Close must not wait for the start: the
+// collector's RegisterShard, which runs under ns.lifecycleMu, may be what
+// called Close.
+func (h *Host) unregisterStoppedShardMetrics(stopped []*nodeState) {
+	if h.metrics == nil {
+		return
+	}
+	supervise.RunEach(len(stopped), func(i int) {
+		ns := stopped[i]
+		if ns.metricsRegistering.Load() {
+			return
+		}
+		h.unregisterShardMetrics(ns, ns.shardID)
+	})
 }
 
 // copyIdentityMap returns a deep copy of a replicaID -> node identity map,
@@ -6585,8 +6646,9 @@ func (h *Host) StartShard(members map[uint64]string, join bool, create sm.Create
 	// registered here. On the stopped path the claimant owns the shard: the
 	// check above saw stopped false, so its UnloadNode runs after LoadNode
 	// and the engine load needs no undo. The metrics registered above are
-	// unregistered by StopShard's teardown, but not by Close, so this start
-	// does it when the host closed.
+	// unregistered by StopShard's teardown or by Close; this start does it
+	// too when the host closed, for a Close that found it still registering.
+	// The second call does nothing.
 	if !h.registerStartedShard(ns, cfg.ShardID, effectiveNodes) {
 		h.unregisterMetricsAfterClose(ns, cfg.ShardID)
 		h.logStartAborted(cfg.ShardID, cfg.ReplicaID)
@@ -6670,9 +6732,25 @@ func (h *Host) logStartAborted(shardID, replicaID uint64) {
 // teardownShard's barrier forever. The lock is not ns.nodesMu, because
 // RegisterShard may call ShardInfo, which takes that one.
 func (h *Host) registerShardMetrics(ns *nodeState, shardID uint64) bool {
+	returned := false
+	// Runs last, with the lock released and metricsRegistering cleared. When
+	// RegisterShard ends this goroutine, StartShard does not get to undo the
+	// registration for a Close that left it to this start; a Close that has
+	// not looked yet finds metricsRegistering clear and does it itself.
+	defer func() {
+		if !returned {
+			h.unregisterMetricsAfterClose(ns, shardID)
+		}
+	}()
 	ns.lifecycleMu.Lock()
 	defer ns.lifecycleMu.Unlock()
+	// Set before stopped is read: Close sets stopped before it reads this, so
+	// either the check below sees the claim, or Close sees the registration
+	// and leaves the shard to this start.
+	ns.metricsRegistering.Store(true)
+	defer ns.metricsRegistering.Store(false)
 	if ns.stopped.Load() {
+		returned = true
 		return false
 	}
 	if h.metrics != nil {
@@ -6681,6 +6759,7 @@ func (h *Host) registerShardMetrics(ns *nodeState, shardID uint64) bool {
 		ns.metricsRegistered = true
 		h.metrics.RegisterShard(shardID)
 	}
+	returned = true
 	// Read again: a StopShard or Close can claim the shard while the
 	// collector runs, and the engine must not load a shard it claimed.
 	return !ns.stopped.Load()
@@ -6702,9 +6781,16 @@ func (h *Host) unregisterShardMetrics(ns *nodeState, shardID uint64) {
 }
 
 // unregisterMetricsAfterClose unregisters the metrics of a start that found
-// its shard claimed by Host.Close, whose sweep does not unregister. A shard
+// its shard claimed by Host.Close, which does not unregister a shard it finds
+// in registerShardMetrics. After a Close that did, it does nothing. A shard
 // claimed by StopShard is left to teardownShard, which unregisters after it
 // has unloaded the node.
+//
+// While the host is open it does nothing, also for a start that a collector's
+// Goexit ended with no claim on the shard: the shard stays in h.nodes and
+// registered, and the StopShard or Close that claims it later unregisters it.
+// A Close that sets closed after the check here finds metricsRegistering
+// clear, so it unregisters the shard itself.
 func (h *Host) unregisterMetricsAfterClose(ns *nodeState, shardID uint64) {
 	if h.closed.Load() {
 		h.unregisterShardMetrics(ns, shardID)
@@ -7060,12 +7146,19 @@ func (h *Host) recordStopCloseErr(err error) {
 // machine Close errors of the stops among them. Close calls it after the
 // engine has stopped: the listener dispatcher has then run out, so a stop
 // called from a dispatched listener has already returned and no call waits
-// for itself.
+// for itself. Each wait held past closeWaitWarnAfter is reported once.
 func (h *Host) awaitCloseWaiters() error {
-	h.removeDataWG.Wait()
-	h.stopWG.Wait()
-	h.importWG.Wait()
-	h.voterAddWG.Wait()
+	h.waitWarnSlow(h.removeDataWG.Wait, "host close still waiting for running data removals; "+
+		"ShutdownTimeout does not bound this wait")
+	h.waitWarnSlow(h.stopWG.Wait, "host close still waiting for running shard stops; "+
+		"each ends when its state machine's Close returns, and "+
+		"ShutdownTimeout does not bound this wait")
+	h.waitWarnSlow(h.importWG.Wait, "host close still waiting for running snapshot imports; "+
+		"each was cancelled and ends when its reader's Read returns, and "+
+		"ShutdownTimeout does not bound this wait")
+	h.waitWarnSlow(h.voterAddWG.Wait, "host close still waiting for running voter adds; "+
+		"each was cancelled and ends when its catch-up is withdrawn, and "+
+		"ShutdownTimeout does not bound this wait")
 	h.stopCloseErrMu.Lock()
 	defer h.stopCloseErrMu.Unlock()
 	return h.stopCloseErr
@@ -7103,7 +7196,8 @@ func (h *Host) waitWarnSlow(wait func(), msg string) {
 // activeNodes negative.
 //
 // pendingErr is the error delivered to the shard's still-pending proposals,
-// reads, and snapshots.
+// reads, and snapshots. On a replica whose witness role disagrees with the
+// membership the reads get ErrInvalidOperation instead.
 //
 // It returns the USER STATE MACHINE's Close error and nothing else. Every other
 // step here is unconditional cleanup whose failure has a local remedy; the
@@ -7222,8 +7316,9 @@ func (h *Host) SyncPropose(ctx context.Context, shardID uint64, cmd []byte) (sm.
 	return sm.Result{Value: result.Value, Data: result.Data}, nil
 }
 
-// syncReadLookupHook, when set, runs after SyncRead or SyncReadBuf has its
-// read index applied and before it takes the state machine's read guard.
+// syncReadLookupHook, when set, runs after SyncRead, SyncReadBuf or
+// SyncGetShardMembership has its read index applied and before it reads the
+// state machine or the membership.
 // Tests set it to hold an Update across the lookup stage; it is nil in
 // production, costing one atomic load per read.
 var syncReadLookupHook atomic.Pointer[func()]
@@ -7276,49 +7371,29 @@ func runStartClaimHook() {
 // has expired. Use StaleRead to read a replica's applied state without a
 // quorum.
 func (h *Host) SyncRead(ctx context.Context, shardID uint64, query interface{}) (interface{}, error) {
-	// Step 1: Get a confirmed read index via ReadIndex.
-	rs, err := h.ReadIndex(ctx, shardID)
+	// Step 1: Get a confirmed read index via ReadIndex. ns is the node the
+	// read is registered on; the lookup below queries that node and no
+	// other (see readIndexNode).
+	rs, ns, _, err := h.readIndexNode(ctx, shardID)
 	if err != nil {
 		return nil, err
 	}
 	defer rs.Release()
 
 	// Step 2: Wait for the SM to catch up to the read index.
-	// Try a non-blocking receive first to catch immediately available
-	// results (common for single-node ReadIndex via ReadOnly bypass).
-	resultC := rs.ResultC()
-	select {
-	case result := <-resultC:
-		if result.Err != nil {
-			return nil, withDeadlineCause(ctx, result.Err)
-		}
-		goto lookup
-	default:
+	if err := awaitRead(ctx, rs); err != nil {
+		return nil, err
 	}
-	// Result not immediately available. Block on the channel.
-	select {
-	case result := <-resultC:
-		if result.Err != nil {
-			return nil, withDeadlineCause(ctx, result.Err)
-		}
-	case <-ctx.Done():
-		return nil, mapContextError(ctx.Err())
-	}
-lookup:
 
-	// Re-check context after the goto label. The non-blocking receive
-	// path above jumps here without passing through the ctx.Done()
-	// select case, so the context may have been canceled in between.
+	// Re-check context: a result that was already waiting wins over an
+	// ended context in awaitRead, but the lookup itself must not run for a
+	// caller that has given up.
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return nil, mapContextError(ctxErr)
 	}
 	runSyncReadLookupHook()
 
 	// Step 3: Execute the query on the caught-up state machine.
-	ns, err := h.getNode(shardID)
-	if err != nil {
-		return nil, err
-	}
 	// Bail if the shard is stopping/stopped: its state machine may be closing
 	// (Host.Close sets stopped before closing the SM). This avoids issuing a
 	// Lookup against a state machine that is being torn down.
@@ -7345,6 +7420,20 @@ lookup:
 	return result, nil
 }
 
+// awaitRead waits for the read index rs to be confirmed and applied, or for
+// ctx to end. A result already delivered when ctx ends wins over it.
+func awaitRead(ctx context.Context, rs *RequestState) error {
+	select {
+	case result := <-rs.ResultC():
+		return withDeadlineCause(ctx, result.Err)
+	case <-ctx.Done():
+		if result, ok := rs.pollResult(); ok {
+			return withDeadlineCause(ctx, result.Err)
+		}
+		return mapContextError(ctx.Err())
+	}
+}
+
 // SyncReadBuf is the pooled-buffer variant of SyncRead for []byte key queries.
 // It performs a linearizable read and returns the result in a buffer acquired
 // from an internal pool. The caller MUST call release() when done with result,
@@ -7363,39 +7452,22 @@ lookup:
 //	defer release()
 //	// use result before returning
 func (h *Host) SyncReadBuf(ctx context.Context, shardID uint64, key []byte) (result []byte, release func(), err error) {
-	rs, readErr := h.ReadIndex(ctx, shardID)
+	rs, ns, _, readErr := h.readIndexNode(ctx, shardID)
 	if readErr != nil {
 		return nil, nopHostRelease, readErr
 	}
 	defer rs.Release()
 
-	resultC := rs.ResultC()
-	select {
-	case r := <-resultC:
-		if r.Err != nil {
-			return nil, nopHostRelease, withDeadlineCause(ctx, r.Err)
-		}
-		goto lookup
-	default:
+	if waitErr := awaitRead(ctx, rs); waitErr != nil {
+		return nil, nopHostRelease, waitErr
 	}
-	select {
-	case r := <-resultC:
-		if r.Err != nil {
-			return nil, nopHostRelease, withDeadlineCause(ctx, r.Err)
-		}
-	case <-ctx.Done():
-		return nil, nopHostRelease, mapContextError(ctx.Err())
-	}
-lookup:
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return nil, nopHostRelease, mapContextError(ctxErr)
 	}
 	runSyncReadLookupHook()
-	ns, nsErr := h.getNode(shardID)
-	if nsErr != nil {
-		return nil, nopHostRelease, nsErr
-	}
-	// Shard is stopping/stopped: its state machine may be closing.
+	// The lookup queries the node the read index was confirmed on (see
+	// readIndexNode). Shard is stopping/stopped: its state machine may be
+	// closing.
 	if ns.stopped.Load() {
 		return nil, nopHostRelease, ErrClosed
 	}
@@ -8020,45 +8092,60 @@ func (h *Host) registerPendingProposal(ns *nodeState, engNode *engine.Node, key 
 // refusal reason does not travel back. Retry after a short backoff.
 // A forwarded ReadIndex or its response that is lost in transit is not
 // answered by anything; that wait is bounded only by ctx.
+//
+// On a replica whose witness role disagrees with the membership the read ends
+// with ErrInvalidOperation, also when a leadership change, a shard failure, a
+// stop or a host close ends it first.
 func (h *Host) ReadIndex(ctx context.Context, shardID uint64) (*RequestState, error) {
+	rs, _, _, err := h.readIndexNode(ctx, shardID)
+	return rs, err
+}
+
+// readIndexNode is ReadIndex that also returns the node state and engine
+// node the read was registered on. SyncRead, SyncReadBuf and
+// SyncGetShardMembership answer from that same node: a lookup that took the
+// shard a second time after the read index was confirmed could reach a
+// replica restarted in between, whose state machine has not yet applied the
+// confirmed index, and answer from older state.
+func (h *Host) readIndexNode(ctx context.Context, shardID uint64) (*RequestState, *nodeState, *engine.Node, error) {
 	// See Propose: an already-done context must not submit work, or the
 	// outcome is a coin flip between the result and the cancellation.
 	if err := ctx.Err(); err != nil {
-		return nil, mapContextError(err)
+		return nil, nil, nil, mapContextError(err)
 	}
 	if h.closed.Load() {
-		return nil, ErrClosed
+		return nil, nil, nil, ErrClosed
 	}
 	if h.draining.Load() {
-		return nil, ErrDraining
+		return nil, nil, nil, ErrDraining
 	}
 
 	ns, err := h.getNode(shardID)
 	if err != nil {
-		return nil, err
+		return nil, nil, nil, err
 	}
 
 	// Witnesses vote but don't store log data; they cannot serve reads.
 	if ns.cfg.IsWitness {
-		return nil, ErrInvalidOperation
+		return nil, nil, nil, ErrInvalidOperation
 	}
 
 	// Refused while paused (see Host.PauseShard).
 	if ns.paused.Load() {
-		return nil, ErrShardPaused
+		return nil, nil, nil, ErrShardPaused
 	}
 	// A sealed replica serves no linearizable read: the barrier that sealed
 	// is the one its log is written under, so it can neither persist nor
 	// prove the state the read would be answered from (see
 	// nodeState.barrierSealed). SyncRead and SyncReadBuf come through here.
 	if ns.barrierSealed() {
-		return nil, ErrBarrierSealed
+		return nil, nil, nil, ErrBarrierSealed
 	}
 
 	// Verify the engine node and Peer exist.
 	engNode := h.engine.GetNode(shardID)
 	if engNode == nil || engNode.Peer() == nil {
-		return nil, ErrShardNotReady
+		return nil, nil, nil, ErrShardNotReady
 	}
 
 	// Refuse a read against a halted shard, exactly as the propose path does.
@@ -8076,7 +8163,7 @@ func (h *Host) ReadIndex(ctx context.Context, shardID uint64) (*RequestState, er
 	// ErrShardFailed is a refusal, not a retry hint: it is deliberately not in
 	// temporaryErrors, because the shard stays failed until reloaded.
 	if engNode.IsFailed() {
-		return nil, ErrShardFailed
+		return nil, nil, nil, ErrShardFailed
 	}
 
 	// Generate a unique key for correlating this read request through
@@ -8093,7 +8180,7 @@ func (h *Host) ReadIndex(ctx context.Context, shardID uint64) (*RequestState, er
 	// registered.
 	if err := h.admitPendingOp(); err != nil {
 		rs.Release()
-		return nil, err
+		return nil, nil, nil, err
 	}
 
 	// Register the pending read BEFORE delivering the message to avoid
@@ -8138,9 +8225,9 @@ func (h *Host) ReadIndex(ctx context.Context, shardID uint64) (*RequestState, er
 		// won; a drain that beat us drops only its own.
 		rs.Release()
 		if engNode.IsFailed() {
-			return nil, ErrShardFailed
+			return nil, nil, nil, ErrShardFailed
 		}
-		return nil, ErrClosed
+		return nil, nil, nil, ErrClosed
 	}
 
 	// Deliver the ReadIndex key to the MPSC ReadIndex queue. The step
@@ -8175,13 +8262,13 @@ func (h *Host) ReadIndex(ctx context.Context, shardID uint64) (*RequestState, er
 				ReplicaID: ns.replicaID,
 			})
 		}
-		return nil, ErrSystemBusy
+		return nil, nil, nil, ErrSystemBusy
 	}
 
 	// Wake the step worker so it processes the ReadIndex queue.
 	h.engine.NotifyWork(shardID)
 
-	return rs, nil
+	return rs, ns, engNode, nil
 }
 
 // QueryLocalNode reads this replica's state machine via SM.Lookup, bypassing
@@ -8800,8 +8887,9 @@ func (h *Host) NoOPSession(shardID uint64) *Session {
 //
 // The context must carry a deadline or timeout to bound the read.
 func (h *Host) SyncGetShardMembership(ctx context.Context, shardID uint64) (*Membership, error) {
-	// Step 1: Linearizable fence via ReadIndex.
-	rs, err := h.ReadIndex(ctx, shardID)
+	// Step 1: Linearizable fence via ReadIndex. The membership is read from
+	// the node the read index was confirmed on (see readIndexNode).
+	rs, ns, engNode, err := h.readIndexNode(ctx, shardID)
 	if err != nil {
 		return nil, err
 	}
@@ -8809,19 +8897,20 @@ func (h *Host) SyncGetShardMembership(ctx context.Context, shardID uint64) (*Mem
 
 	// Step 2: Wait for the SM to catch up to the confirmed read index,
 	// respecting context cancellation and deadlines.
-	select {
-	case result := <-rs.ResultC():
-		if result.Err != nil {
-			return nil, withDeadlineCause(ctx, result.Err)
-		}
-	case <-ctx.Done():
-		return nil, mapContextError(ctx.Err())
+	if err := awaitRead(ctx, rs); err != nil {
+		return nil, err
 	}
 
-	// Step 3: Read membership from the Raft peer. GetMembership returns a
-	// deep copy (all maps are copied), so this is safe outside the step
-	// worker goroutine.
-	return h.getMembershipFromPeer(shardID)
+	runSyncReadLookupHook()
+
+	// Step 3: Read membership from that node's Raft peer. GetMembership
+	// returns a deep copy (all maps are copied), so this is safe outside the
+	// step worker goroutine. A node stopped since gives the error a stopped
+	// shard gives, never a later incarnation's membership.
+	if ns.stopped.Load() {
+		return nil, ErrClosed
+	}
+	return nodeMembership(engNode)
 }
 
 // ShardMembership returns the current membership of a shard from local
@@ -8840,11 +8929,17 @@ func (h *Host) ShardMembership(shardID uint64) (*Membership, error) {
 // GetMembership method returns deep copies of all maps, so this is safe to
 // call from any goroutine.
 func (h *Host) getMembershipFromPeer(shardID uint64) (*Membership, error) {
-	engNode := h.engine.GetNode(shardID)
+	return nodeMembership(h.engine.GetNode(shardID))
+}
+
+// nodeMembership reads the committed membership from engNode's Raft peer. A
+// missing node or peer, ErrShardNotReady, is the only refusal here: whether
+// the shard is closed, sealed, paused or failed, or its replica a witness, is
+// checked by the callers that promise it (see readIndexNode).
+func nodeMembership(engNode *engine.Node) (*Membership, error) {
 	if engNode == nil || engNode.Peer() == nil {
 		return nil, ErrShardNotReady
 	}
-
 	pm := engNode.Peer().GetMembership()
 	return protoMembershipToPublic(&pm), nil
 }
@@ -10693,6 +10788,15 @@ func (h *Host) resolveImportDataDir(shardID, replicaID uint64, iopts importOptio
 //
 // Concurrent imports of one shard are serialised, so the checks above cannot be
 // interleaved with another import's writes.
+//
+// Close cancels a running import and waits for it: an import whose reader does
+// not return from Read holds Close, which logs a warning.
+//
+// When ctx or Close ends the retry of an import whose snapshot is already
+// recorded, the error says to repeat the import with the same artifact. It says
+// so too, and matches the read error, when the import could not read whether
+// its snapshot is recorded. An import that ends before it has read the
+// artifact's header cannot say so, because the artifact is not known yet.
 func (h *Host) ImportSnapshot(ctx context.Context, shardID uint64, r io.Reader, opts ...ImportOption) error {
 	// Admitted as RemoveData is, so Close waits for the import before it
 	// closes the LogDB and releases NodeHostDir. Close cancels the import's
@@ -10700,11 +10804,13 @@ func (h *Host) ImportSnapshot(ctx context.Context, shardID uint64, r io.Reader, 
 	// ErrClosed. Any other error is joined with ErrClosed, not replaced: once
 	// the snapshot is recorded the import does not roll back, and its error
 	// (a failed log floor advance, say) is what tells the caller to repeat it.
+	// The error of the caller's own ended context stays visible the same way.
 	if !h.admitCloseWaiter(&h.importWG) {
 		return ErrClosed
 	}
 	defer h.importWG.Done()
-	ctx, cancel := context.WithCancelCause(ctx)
+	callerCtx := ctx
+	ctx, cancel := context.WithCancelCause(callerCtx)
 	defer cancel(nil)
 	go func() {
 		select {
@@ -10717,18 +10823,92 @@ func (h *Host) ImportSnapshot(ctx context.Context, shardID uint64, r io.Reader, 
 	if err == nil {
 		return nil
 	}
+	// A reader may return the raw error of the caller's context, which matches
+	// neither ErrCanceled nor ErrTimeout.
+	callerErr := callerCtx.Err()
+	unmapped := lacksContextSentinel(err, callerErr)
 	// Close has begun when closeStartC is closed, whether or not the watcher
 	// above has cancelled ctx yet.
 	select {
 	case <-h.closeStartC:
 	default:
+		if unmapped && errors.Is(err, callerErr) {
+			return mapContextError(err)
+		}
 		return err
 	}
-	if errors.Is(err, ErrCanceled) || errors.Is(err, context.Canceled) || errors.Is(err, ErrClosed) {
-		return ErrClosed
+	cancelled := errors.Is(err, ErrCanceled) || errors.Is(err, context.Canceled) || errors.Is(err, ErrClosed)
+	if !cancelled || (callerErr != nil && errors.Is(err, callerErr)) {
+		if unmapped {
+			return errors.Join(ErrClosed, err, mapContextError(callerErr))
+		}
+		return errors.Join(ErrClosed, err)
 	}
-	return errors.Join(ErrClosed, err)
+	// Close's cancel ended the import. It is reported as ErrClosed, not as a
+	// cancel the caller made, with the caller's own context error if that
+	// context ended too.
+	closedErr := ErrClosed
+	if callerErr != nil {
+		closedErr = errors.Join(ErrClosed, mapContextError(callerErr))
+	}
+	var recorded *importRecordedError
+	if errors.As(err, &recorded) {
+		return &importRecordedError{Err: closedErr}
+	}
+	var unknown *importRecordUnknownError
+	if errors.As(err, &unknown) {
+		return &importRecordUnknownError{Err: closedErr, ReadErr: unknown.ReadErr}
+	}
+	return closedErr
 }
+
+// lacksContextSentinel reports whether ctxErr, the error of an ended context,
+// maps to ErrCanceled or ErrTimeout and err does not match that sentinel. It is
+// false when ctxErr is nil.
+func lacksContextSentinel(err, ctxErr error) bool {
+	if errors.Is(ctxErr, context.DeadlineExceeded) {
+		return !errors.Is(err, ErrTimeout)
+	}
+	return errors.Is(ctxErr, context.Canceled) && !errors.Is(err, ErrCanceled)
+}
+
+// importRecordedError is returned when the retry of an import whose snapshot
+// is already recorded ends with its context, before the log floor advanced.
+// Nothing is rolled back, so the caller must repeat the import. Err is the
+// context's error, or ErrClosed when Host.Close ended the retry.
+type importRecordedError struct {
+	Err error
+}
+
+// Error returns the cause and what the caller must do.
+func (e *importRecordedError) Error() string {
+	return "quicraft: the imported snapshot is already recorded but its import is not complete; " +
+		"repeat the import with the same artifact: " + e.Err.Error()
+}
+
+// Unwrap returns the cause.
+func (e *importRecordedError) Unwrap() error { return e.Err }
+
+// importRecordUnknownError is returned when an import ends with its context
+// while it waits for the shard's import lock, and reading whether its snapshot
+// is already recorded with the log floor advance pending failed. The caller
+// must repeat the import, because a recorded one still has to be completed.
+// Err is the context's error, or ErrClosed when Host.Close ended the import;
+// ReadErr is the read's error.
+type importRecordUnknownError struct {
+	Err     error
+	ReadErr error
+}
+
+// Error returns both causes and what the caller must do.
+func (e *importRecordUnknownError) Error() string {
+	return "quicraft: it is not known whether the imported snapshot is already recorded " +
+		"with its import not complete; repeat the import with the same artifact: " +
+		e.Err.Error() + "; reading the snapshot record: " + e.ReadErr.Error()
+}
+
+// Unwrap returns both causes.
+func (e *importRecordUnknownError) Unwrap() []error { return []error{e.Err, e.ReadErr} }
 
 // importSnapshot is ImportSnapshot once the call is admitted.
 func (h *Host) importSnapshot(ctx context.Context, shardID uint64, r io.Reader, opts ...ImportOption) error {
@@ -10776,17 +10956,18 @@ func (h *Host) importSnapshot(ctx context.Context, shardID uint64, r io.Reader, 
 	// the shard's recorded snapshot and its on-disk tree, and both are resolved
 	// from the artifact's index, so a second concurrent import of the same
 	// index would otherwise interleave with this one's checks.
-	release, err := h.lockStoppedShardForImport(ctx, shardID, replicaID)
-	if err != nil {
-		return err
-	}
-	defer release()
-
+	//
 	// Term is floored at 1 (the minimum valid term) so the Raft engine never
 	// treats the imported snapshot as uninitialized. It is computed here, once,
-	// because the retry check below, the staged snapshot.meta and the LogDB
+	// because the retry checks below, the staged snapshot.meta and the LogDB
 	// record must all describe this snapshot identically.
 	term := max(header.Term, 1)
+	release, err := h.lockStoppedShardForImport(ctx, shardID, replicaID)
+	if err != nil {
+		return h.markRecordedImport(err, shardID, replicaID, header.Index, term,
+			header.OnDiskIndex, recoveredMembership)
+	}
+	defer release()
 
 	// A new member list restarts one replica, which holds nothing past the
 	// snapshot. Asked before the recorded retry below, so a retry is held to
@@ -11363,6 +11544,28 @@ func (h *Host) importAwaitsLogFloor(shardID, replicaID, index, term, onDiskIndex
 	return existing.Filepath, pending, nil
 }
 
+// markRecordedImport returns err, the reason an import ended before it held the
+// shard's import lock, as an importRecordedError when a context or Close ended
+// it and the LogDB already holds its snapshot with the log floor advance
+// pending. When reading that fails, it returns err and the read error as an
+// importRecordUnknownError. Any other err, and the err of an import whose
+// snapshot is not recorded that way, is returned unchanged.
+func (h *Host) markRecordedImport(err error, shardID, replicaID, index, term, onDiskIndex uint64,
+	membership proto.Membership) error {
+	if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, ErrClosed) {
+		return err
+	}
+	_, pending, readErr := h.importAwaitsLogFloor(shardID, replicaID, index, term, onDiskIndex,
+		protoMembershipToLogDB(membership))
+	if readErr != nil {
+		return &importRecordUnknownError{Err: err, ReadErr: readErr}
+	}
+	if pending == nil {
+		return err
+	}
+	return &importRecordedError{Err: err}
+}
+
 // logdbMembershipEqual reports whether a and b describe the same membership.
 // A nil map equals an empty one, since a LogDB round-trip may yield either.
 func logdbMembershipEqual(a, b logdb.Membership) bool {
@@ -11428,10 +11631,15 @@ func (h *Host) completeRecordedImport(ctx context.Context, shardID, replicaID, i
 		shardID: shardID,
 	}
 	if _, err := io.Copy(io.Discard, src); err != nil {
+		// Any context error, not ctx's own alone: once Close has cancelled
+		// ctx, the reader may still return the caller's passed deadline.
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return true, &importRecordedError{Err: err}
+		}
 		return true, err
 	}
 	if err := ctx.Err(); err != nil {
-		return true, mapContextError(err)
+		return true, &importRecordedError{Err: mapContextError(err)}
 	}
 	// A verified stream proves only that it is A sound artifact. It is the
 	// retry of THE recorded one only if its trailer — the length and hash
@@ -12099,6 +12307,10 @@ func (h *Host) DiagRemotes(shardID uint64) (RemotesDiag, error) {
 // clean shutdown before any of it had happened, and reported it to precisely
 // the caller most likely to act on it: the deferred Close in a supervisor that
 // races the explicit one in the shutdown path.
+//
+// Close waits without a time limit for the data removals, shard stops and
+// snapshot imports already running: an ImportSnapshot whose reader does not
+// return from Read holds Close, and Close logs a warning.
 func (h *Host) Close() error {
 	// Only the first caller fires the event; the CAS is what elects it. The
 	// closed flag also fails new work fast, so it is set before any of the
@@ -12287,6 +12499,14 @@ func (h *Host) Close() error {
 			// The state machine has closed: RemoveData may now proceed.
 			h.closingShards.CompareAndDelete(ns.shardID, ns)
 		}
+
+		// Unregister the shards this Close stopped from the metrics
+		// collector, now that engine and transport have stopped and nothing
+		// records for them any more. A shard still in its metrics
+		// registration is left to its start. A shard stopped before was unregistered
+		// by its own teardown and is not in stoppedNodes, so no shard is
+		// unregistered twice.
+		h.unregisterStoppedShardMetrics(stoppedNodes)
 
 		// Join every admitted RemoveData, StopShard, StopReplica and
 		// ImportSnapshot before the LogDB they write is closed and
@@ -12600,7 +12820,8 @@ func (h *Host) failPendingRequests(ns *nodeState, err error) {
 //
 // A proposal gets err reported as maybe-applied (failClaimedProposal): it was
 // registered, so it has been or will be handed to raft. A read gets err as
-// given: it appends nothing that could commit.
+// given, since it appends nothing that could commit, or ErrInvalidOperation on
+// a replica whose witness role disagrees with the membership.
 //
 // Saving a snapshot is a purely LOCAL operation: it reads this replica's own
 // state machine and writes this replica's own disk, and it proceeds regardless
@@ -12674,9 +12895,15 @@ func (h *Host) failPendingProposals(ns *nodeState, err error, onlyHandedOff bool
 }
 
 // failPendingReads completes every pending read of ns with err, as given: a
-// read appends nothing that could commit, so it is never maybe-applied.
+// read appends nothing that could commit, so it is never maybe-applied. On a
+// replica whose witness role disagrees with the membership every read ends
+// with ErrInvalidOperation instead, as in completeAppliedReads and
+// sweepPendingReads, so the result does not depend on which of them runs first.
 func (h *Host) failPendingReads(ns *nodeState, err error) {
 	ns.pendingReadsMu.Lock()
+	if h.roleMismatch(ns) {
+		err = ErrInvalidOperation
+	}
 	for k, pr := range ns.pendingReads {
 		pr.rs.complete(RequestResult{Err: err})
 		delete(ns.pendingReads, k)
@@ -12804,6 +13031,12 @@ func endedBy(ctx context.Context, err error) bool {
 // DEKs when MaxRetainedEpochs is configured. Extracted from keyRotationLoop
 // to avoid duplication between scheduled and threshold-triggered rotations.
 //
+// Rotate returns a nonzero epoch together with an error when the rotation is
+// finished and persisted but seal.BarrierConfig.VerifiedEpochHook failed. The
+// epoch, not the error, therefore tells a finished rotation from a refused one:
+// a finished one is never repeated, whatever its error matches, and it purges
+// as a rotation without an error does.
+//
 // A rotation or purge cut short by ctx — the loop's lifetime context, cancelled
 // when the host closes — is logged at DEBUG: nothing was persisted and the
 // current epoch stays active. Any other failure keeps its normal level even
@@ -12813,7 +13046,7 @@ func (h *Host) rotateBarrierKey(ctx context.Context) {
 		return
 	}
 	newEpoch, err := h.barrier.Rotate(ctx)
-	if err != nil && errors.Is(err, seal.ErrKnownEpochsExhausted) {
+	if newEpoch == 0 && errors.Is(err, seal.ErrKnownEpochsExhausted) {
 		// A host restarted with a full known-epoch set refuses every
 		// rotation, and the retention purge below only runs after a
 		// successful one, so the set would never shrink. Purge under the
@@ -12826,6 +13059,17 @@ func (h *Host) rotateBarrierKey(ctx context.Context) {
 		if h.purgeRetainedEpochs(ctx, h.barrier.CurrentEpoch()) > 0 {
 			newEpoch, err = h.barrier.Rotate(ctx)
 		}
+	}
+	if err != nil && newEpoch != 0 {
+		// The new epoch is durable and active; only the embedder's hook
+		// failed. This comes before the check for an ended context: a hook
+		// error that matches it does not undo the rotation.
+		h.logger.Error("key rotated but the verified epoch hook failed: "+
+			"the embedder's epoch record is behind until the next rotation",
+			"epoch", newEpoch,
+			"error", err)
+		h.purgeRetainedEpochs(ctx, newEpoch)
+		return
 	}
 	if err != nil && endedBy(ctx, err) {
 		// The host is closing and cancelled the rotation. Nothing was
@@ -13021,7 +13265,9 @@ func (h *Host) pendingSweepLoopOnce(interval time.Duration) (panicked bool) {
 // sweepExpiredPending iterates all loaded node states and completes
 // pending proposals, reads, and snapshots whose RS deadline has passed.
 // Each expired entry is completed with ErrTimeout and removed from its
-// pending map. The method is safe to call concurrently with proposal
+// pending map. On a replica whose witness role disagrees with the membership
+// every pending read ends with ErrInvalidOperation instead, expired or not
+// (see sweepPendingReads). The method is safe to call concurrently with proposal
 // registration and completion; it acquires the per-map mutex for each
 // scan. RequestState.complete uses CAS, so racing with other completion
 // paths is a harmless no-op.
@@ -13081,20 +13327,32 @@ func (h *Host) sweepPendingProposals(ns *nodeState, now time.Time) {
 	})
 }
 
-// sweepPendingReads expires read requests whose deadline has passed.
+// sweepPendingReads expires read requests whose deadline has passed, and all
+// of them on a replica the membership gives another witness role.
 //
-// When an expired entry is a batch key with coalesced aliases, its
-// UNCONFIRMED aliases are expired with it: an unconfirmed alias is
-// reachable ONLY through the batch key's pendingRead (OnReadyToRead
-// looks up the batch key and walks pr.aliases), so once the batch entry
-// is removed a deadline-less alias could never complete and its
-// RequestState would never return to the pool. Confirmed aliases are
-// left in place — confirmation (which happens for the batch key and all
-// aliases atomically under pendingReadsMu) makes each alias
-// independently completable by the OnApplied read scan.
+// An expired read's caller gets ErrTimeout, and its entry and pending
+// operation are released. When the read is the key of a batch that is not
+// confirmed yet, an alias that still waits takes its place under the key
+// (promoteAlias), because the batch's confirmation or failure arrives under
+// it. The batch then holds one entry per read that still waits and none for
+// the expired one. An alias whose own deadline has passed is expired by its
+// own entry. Confirmed aliases need no batch key: each carries its readIndex
+// and OnApplied completes it.
+//
+// On a replica whose witness role disagrees with the membership every read
+// ends with ErrInvalidOperation, whatever its deadline: such a replica serves
+// none of them, and no further apply or confirmation may arrive to say so.
 func (h *Host) sweepPendingReads(ns *nodeState, now time.Time) {
 	ns.pendingReadsMu.Lock()
+	mismatch := h.roleMismatch(ns)
 	for key, pr := range ns.pendingReads {
+		if mismatch {
+			pr.rs.complete(RequestResult{Err: ErrInvalidOperation})
+			delete(ns.pendingReads, key)
+			pr.rs.releaseRef()
+			h.completePendingOp()
+			continue
+		}
 		deadline := pr.rs.Deadline()
 		if deadline.IsZero() || now.Before(deadline) {
 			continue
@@ -13103,18 +13361,36 @@ func (h *Host) sweepPendingReads(ns *nodeState, now time.Time) {
 		delete(ns.pendingReads, key)
 		pr.rs.releaseRef()
 		h.completePendingOp()
-		for _, aliasKey := range pr.aliases {
-			aliasPR, ok := ns.pendingReads[aliasKey]
-			if !ok || aliasPR.confirmed {
-				continue
-			}
-			aliasPR.rs.complete(RequestResult{Err: ErrTimeout})
-			delete(ns.pendingReads, aliasKey)
-			aliasPR.rs.releaseRef()
-			h.completePendingOp()
+		if !pr.confirmed {
+			// The range may still produce the entry added here; its
+			// deadline has not passed, so it is then skipped.
+			promoteAlias(ns, key, pr.aliases, now)
 		}
 	}
 	ns.pendingReadsMu.Unlock()
+}
+
+// promoteAlias moves the first read of aliases that still waits (pending,
+// unconfirmed, with no deadline or one after now) under batchKey, which has
+// no entry, and attaches the aliases after it. The confirmation or failure of
+// the batch, which arrives keyed by batchKey, then reaches all of them. An
+// alias it passes over has ended or is about to be ended by the sweep. When
+// no alias waits nothing is added. ns.pendingReadsMu must be held.
+func promoteAlias(ns *nodeState, batchKey uint64, aliases []uint64, now time.Time) {
+	for n, aliasKey := range aliases {
+		pr, ok := ns.pendingReads[aliasKey]
+		if !ok || pr.confirmed {
+			continue
+		}
+		if d := pr.rs.Deadline(); !d.IsZero() && !now.Before(d) {
+			continue
+		}
+		delete(ns.pendingReads, aliasKey)
+		ns.pendingReads[batchKey] = pr
+		// Copied: OnReadIndexBatched passes the step worker's reused buffer.
+		pr.aliases = append(pr.aliases, aliases[n+1:]...)
+		return
+	}
 }
 
 // sweepPendingSnapshots expires snapshot requests whose deadline has passed.
@@ -13527,6 +13803,12 @@ func (h *Host) ReloadMTLS(mtls *config.MTLSConfig) error {
 // The same applies to RequestAddObserver, RequestAddWitness and their
 // WithIdentity and Sync forms.
 //
+// A leader accepts one membership change at a time, and none before it has
+// committed an entry of its own term. Until then the request completes with
+// ErrRejected and nothing entered the log: try again once the earlier change
+// commits, or after OnLeaderReady (see ShardReadReady). This holds for every
+// membership call, removals and witness-policy updates included.
+//
 // It commits NO node identity for the replica. On a host with a transport that
 // is refused with ErrMemberIdentityRequired unless the configuration already
 // holds an identity for the replica (a role change), because a member is
@@ -13658,7 +13940,8 @@ func awaitConfigChange(ctx context.Context, rs *RequestState, err error) error {
 
 // RequestRemoveNode requests removing a replica from a shard via Raft
 // config change. The configChangeIndex should be obtained from
-// SyncGetShardMembership().ConfigChangeID.
+// SyncGetShardMembership().ConfigChangeID. A leader that is not ready refuses
+// it with ErrRejected, as RequestAddNode describes.
 func (h *Host) RequestRemoveNode(ctx context.Context, shardID, replicaID uint64, configChangeIndex uint64) (*RequestState, error) {
 	return h.requestConfigChange(ctx, shardID, proto.ConfigChange{
 		ConfigChangeID: configChangeIndex,
@@ -13797,7 +14080,8 @@ func (h *Host) RequestAddWitnessWithIdentity(ctx context.Context, shardID, repli
 // membership: tightening a policy the shard already violates is rejected
 // with ErrTooManyWitnesses or ErrBreaksFullReplicaMajority — reshape the
 // membership first, then tighten. configChangeIndex carries the usual
-// staleness guard (0 to skip).
+// staleness guard (0 to skip). A leader that is not ready refuses the change
+// with ErrRejected, as RequestAddNode describes.
 func (h *Host) RequestUpdateWitnessPolicy(ctx context.Context, shardID uint64, policy config.WitnessConfig, configChangeIndex uint64) (*RequestState, error) {
 	if policy.MaxWitnesses < 0 {
 		return nil, &HostInitError{
@@ -13835,7 +14119,13 @@ func (h *Host) SyncRequestSnapshot(ctx context.Context, shardID uint64, opt Snap
 		return 0, err
 	}
 	defer rs.Release()
+	return awaitSnapshot(ctx, rs)
+}
 
+// awaitSnapshot waits for the snapshot request rs to complete, or for ctx to
+// end, and returns the snapshot index. A result already delivered when ctx
+// ends wins over it.
+func awaitSnapshot(ctx context.Context, rs *RequestState) (uint64, error) {
 	select {
 	case result := <-rs.ResultC():
 		if result.Err != nil {
@@ -13843,6 +14133,13 @@ func (h *Host) SyncRequestSnapshot(ctx context.Context, shardID uint64, opt Snap
 		}
 		return result.Value, nil
 	case <-ctx.Done():
+		// A result that already waits beats the ended context.
+		if result, ok := rs.pollResult(); ok {
+			if result.Err != nil {
+				return 0, withDeadlineCause(ctx, result.Err)
+			}
+			return result.Value, nil
+		}
 		return 0, mapContextError(ctx.Err())
 	}
 }
@@ -14332,10 +14629,16 @@ func (h *Host) requestConfigChange(ctx context.Context, shardID uint64, cc proto
 	}
 
 	// Validate ConfigChangeID staleness. When the caller provides a non-zero
-	// configChangeIndex (obtained from SyncGetShardMembership), verify it
-	// matches the shard's current configuration version. This prevents
+	// configChangeIndex (obtained from SyncGetShardMembership), verify it is
+	// not older than the shard's configuration version. This prevents
 	// stale config changes from being proposed when two clients race to
 	// modify the membership (PhD thesis Section 4.1).
+	//
+	// Only an OLDER index is refused here: ns.configChangeIndex is raised after
+	// the membership is published, so a caller that read the newest membership
+	// can hold a higher index that is current. ValidateConfigChange below
+	// compares the index exactly with the published membership and refuses one
+	// that is too high.
 	//
 	// This is an EARLY check only. The atomic load of configChangeIndex is not
 	// linearizable with the Raft log: a change that commits after this load
@@ -14348,7 +14651,7 @@ func (h *Host) requestConfigChange(ctx context.Context, shardID uint64, cc proto
 	// not encoded, so it is bound to the proposal key on the Peer below.
 	if configChangeIndex != 0 || cc.MustMatchConfigChangeID {
 		current := ns.configChangeIndex.Load()
-		if configChangeIndex != current {
+		if configChangeIndex < current {
 			return nil, &StaleConfigChangeError{
 				ShardID:  shardID,
 				Expected: current,
@@ -14538,6 +14841,12 @@ func (h *Host) requestConfigChange(ctx context.Context, shardID uint64, cc proto
 		pp.onFailure()
 		if refusal := closedQueueRefusal(engNode); refusal != nil {
 			return nil, refusal
+		}
+		// A full proposal queue refused the change: counted as a dropped
+		// proposal, the condition IncProposalDropped counts. The error stays
+		// the one the config-change methods document.
+		if h.metrics != nil {
+			h.metrics.IncProposalDropped(shardID)
 		}
 		return nil, ErrSystemBusy
 	}
@@ -15177,7 +15486,6 @@ func buildTransportConfig(hc config.HostConfig) transport.Config {
 		ListenAddress:             hc.ListenAddress,
 		AdvertiseAddress:          hc.RaftAddress,
 		DeploymentID:              hc.DeploymentID,
-		Enable0RTT:                tc.Enable0RTT,
 		StreamPoolSize:            tc.StreamPoolSize,
 		MaxStreamPoolSize:         tc.MaxStreamPoolSize,
 		MaxSnapshotReceiveRate:    tc.MaxSnapshotReceiveRate,
@@ -15197,6 +15505,7 @@ func buildTransportConfig(hc config.HostConfig) transport.Config {
 		MTLSConfig:                mtls,
 		RevocationConfig:          revCfg,
 		EventListener:             hc.EventListener,
+		AdmissionCheck:            tc.AdmissionCheck,
 	}
 	cfg.SetDefaults()
 	return cfg

@@ -31,7 +31,7 @@ func currentPeerEpoch(t *QUICTransport, target string) (uint64, bool) {
 	return rec.epoch, true
 }
 
-// TestEvictStaleOutboundOnRecv_LateFrameFromDeadIncarnationDoesNotEvict: a peer's incarnation history is one-way; a replaced epoch is never current again and evicts nothing.
+// TestEvictStaleOutboundOnRecv_LateFrameFromDeadIncarnationDoesNotEvict: a peer's incarnation history is one-way; an epoch among the last supersededEpochRing replaced does not become current again and evicts nothing.
 func TestEvictStaleOutboundOnRecv_LateFrameFromDeadIncarnationDoesNotEvict(t *testing.T) {
 	t1, t2, _, _, cleanup := transportPair(t, 42)
 	defer cleanup()
@@ -104,12 +104,12 @@ func TestEvictStaleOutboundOnRecv_LateFrameFromDeadIncarnationDoesNotEvict(t *te
 // TestReapPeerIncarnations_ForgetsDepartedPeersOnly covers the lifetime of the
 // incarnation map.
 //
-// The record must survive a teardown, because the re-dial that follows is
-// stamped from it: dropping it there stamps the fresh outbound "unknown" and
-// the next batch evicts it again. That constraint removed the map's only two
-// reapers, leaving a per-process leak — a replica removed from membership kept
-// its entry for the lifetime of the host, and repeated membership churn grew
-// the map without bound.
+// The record must survive a teardown that a re-dial follows, because the
+// re-dial is stamped from it: dropping it there stamps the fresh outbound
+// "unknown" and the next batch evicts it again. Only CloseTarget, for a peer
+// removed from membership, drops it at once. Without a reaper, every other
+// address ever heard from would keep its entry for the lifetime of the
+// transport.
 //
 // Reaping on an idle window satisfies both: an address that is neither
 // connected nor talking is genuinely gone, while anything connected or recently
@@ -131,7 +131,7 @@ func TestReapPeerIncarnations_ForgetsDepartedPeersOnly(t *testing.T) {
 	}
 
 	// Two peers with no cached outbound: one heard from recently, one long
-	// departed (a replica removed from membership).
+	// departed.
 	const recent = "127.0.0.1:59001"
 	const departed = "127.0.0.1:59002"
 	now := time.Now()
@@ -144,8 +144,8 @@ func TestReapPeerIncarnations_ForgetsDepartedPeersOnly(t *testing.T) {
 	t1.peerEpochMu.Unlock()
 
 	// Driven through the periodic sweep rather than the reaper directly: the
-	// leak was caused by removing the only two call sites, so the sweep
-	// actually invoking a reaper is half of what must be asserted.
+	// sweep is the reaper's only call site, so the sweep actually invoking it
+	// is half of what must be asserted.
 	t1.cleanStaleConnections()
 
 	if _, ok := currentPeerEpoch(t1, departed); ok {
@@ -165,7 +165,7 @@ func TestReapPeerIncarnations_ForgetsDepartedPeersOnly(t *testing.T) {
 }
 
 // TestKnownPeerEpoch_DialRefreshesRetention guards the reaper against forgetting
-// a peer this node dials but never receives from. Dialing is contact: a target
+// a peer this node dials but no longer receives from. Dialing is contact: a target
 // being connected to is not a departed replica.
 func TestKnownPeerEpoch_DialRefreshesRetention(t *testing.T) {
 	t1, t2, _, _, cleanup := transportPair(t, 42)

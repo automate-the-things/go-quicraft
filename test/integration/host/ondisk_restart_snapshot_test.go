@@ -36,7 +36,7 @@ import (
 // appliedIndexDiskSM is an on-disk state machine that durably records the
 // index of the last entry its Update saw, the way a database-backed state
 // machine stores its applied index beside its data. Open reports that index,
-// so it is exactly what Host.StartShard recovers to.
+// and Host.StartShard recovers to it unless the replica's snapshot is ahead.
 //
 // Entries the host applies without calling Update (the leader's no-op,
 // config changes, session register/unregister) never reach this record,
@@ -296,7 +296,7 @@ func (c *diskRestartCluster) requireRestarted(t *testing.T, errs []error, snapId
 	c.propose(t, 1)
 }
 
-// TestOnDiskSM_RestartAfterSnapshotPastAppliedIndex verifies a replica restarts from a snapshot one index past its state machine's applied index.
+// TestOnDiskSM_RestartAfterSnapshotPastAppliedIndex verifies a replica restarts from a snapshot past its state machine's applied index.
 func TestOnDiskSM_RestartAfterSnapshotPastAppliedIndex(t *testing.T) {
 	c := newDiskRestartCluster(t)
 

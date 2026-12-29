@@ -103,6 +103,7 @@ type simReplica struct {
 	restarts    int64
 	view        simReplicaView
 	viewStale   bool
+	logConfig   simConfig // the fold of the whole log, refreshed with view
 	// durableCommit is the highest commit index the store has ever persisted,
 	// across crashes and restarts. Every entry through it is committed, and
 	// the store must keep holding it whatever recovery makes of it.
@@ -794,6 +795,9 @@ func (s *clusterSim) observe() error {
 			r.view = v
 			r.viewStale = false
 		}
+		if err := r.logConfig.check(r); err != nil {
+			return err
+		}
 		views = append(views, r.view)
 	}
 	return s.history.observe(views)
@@ -825,7 +829,95 @@ func viewOf(r *simReplica) (simReplicaView, error) {
 	for i := range entries {
 		v.Log[i] = simEntryOf(entries[i])
 	}
+	r.logConfig, err = simConfigOf(r.store.membership.Addresses, entries)
+	if err != nil {
+		return v, fmt.Errorf("replica %d: %w", r.id, err)
+	}
 	return v, nil
+}
+
+// simConfig is the configuration a whole log defines: the voters, the
+// observers, the removed IDs and the index of the last change in force.
+type simConfig struct {
+	voters    map[uint64]string
+	observers map[uint64]string
+	removed   map[uint64]bool
+	last      uint64
+}
+
+// simConfigOf folds a log that starts at index 1 over base. It is written
+// apart from the code under test and knows the changes the simulation makes.
+func simConfigOf(base map[uint64]string, entries []proto.Entry) (simConfig, error) {
+	c := simConfig{voters: maps(base), observers: map[uint64]string{}, removed: map[uint64]bool{}}
+	for i := range entries {
+		e := &entries[i]
+		switch e.Type {
+		case proto.EntryInitialMembership:
+			var m proto.Membership
+			if _, err := m.UnmarshalFrom(e.Cmd); err != nil {
+				return c, fmt.Errorf("founding entry %d: %w", e.Index, err)
+			}
+			c = simConfig{
+				voters:    maps(m.Addresses),
+				observers: maps(m.Observers),
+				removed:   map[uint64]bool{},
+				last:      m.ConfigChangeID,
+			}
+		case proto.EntryConfigChange:
+			var cc proto.ConfigChange
+			if _, err := cc.UnmarshalFrom(e.Cmd); err != nil {
+				return c, fmt.Errorf("config entry %d: %w", e.Index, err)
+			}
+			_, voter := c.voters[cc.ReplicaID]
+			_, observer := c.observers[cc.ReplicaID]
+			switch {
+			case cc.Type == proto.AddNode && !c.removed[cc.ReplicaID]:
+				delete(c.observers, cc.ReplicaID)
+				c.voters[cc.ReplicaID] = cc.Address
+				c.last = e.Index
+			case cc.Type == proto.AddNonVoting && !c.removed[cc.ReplicaID]:
+				delete(c.voters, cc.ReplicaID)
+				c.observers[cc.ReplicaID] = cc.Address
+				c.last = e.Index
+			case cc.Type == proto.RemoveNode && (observer || voter && len(c.voters) > 1):
+				delete(c.voters, cc.ReplicaID)
+				delete(c.observers, cc.ReplicaID)
+				c.removed[cc.ReplicaID] = true
+				c.last = e.Index
+			case cc.Type != proto.AddNode && cc.Type != proto.AddNonVoting && cc.Type != proto.RemoveNode:
+				return c, fmt.Errorf("config entry %d: unexpected change type %d", e.Index, cc.Type)
+			}
+		}
+	}
+	return c, nil
+}
+
+// check compares the latest configuration a replica keeps with the fold of
+// its whole log.
+func (c simConfig) check(r *simReplica) error {
+	m, err := r.peer.latest.current()
+	if err != nil {
+		return fmt.Errorf("replica %d: latest configuration: %w", r.id, err)
+	}
+	same := len(m.addresses) == len(c.voters) && len(m.observers) == len(c.observers) &&
+		len(m.removed) == len(c.removed) &&
+		m.configChangeID == c.last
+	for id, addr := range c.voters {
+		same = same && m.addresses[id] == addr
+	}
+	for id, addr := range c.observers {
+		same = same && m.observers[id] == addr
+	}
+	for id := range c.removed {
+		same = same && m.removed[id]
+	}
+	if !same {
+		return fmt.Errorf("replica %d: latest configuration %v (observers %v, removed %v, change %d), "+
+			"but its log folds to %v (observers %v, removed %v, change %d)",
+			r.id, m.addresses, m.observers, m.removed, m.configChangeID,
+			c.voters, c.observers, c.removed, c.last)
+	}
+	return nil
 }
 
 // durableViewOf is a replica's durable store as a view: the log it holds and
@@ -863,11 +955,19 @@ const (
 // #1459: it breaks an invariant both with the stale configuration gate removed
 // and with the gate as it was before the fix (TestClusterSim_KnownSeeds*
 // below). The first five break election safety with the gate removed.
-var simKnownSeeds = []int64{1348, 1376, 2817, 3020, 3575, 363, 1021}
+//
+// They come from a scan of the seeds from 1 upward for those that break the
+// same invariant in both modes. A change of the schedule, in the simulation or
+// in what a Peer accepts, asks for a new choice.
+var simKnownSeeds = []int64{1376, 4405, 5160, 6990, 8121, 1021, 98, 962, 384, 447, 1265}
 
 // simTwoLeaderSeeds are the known seeds that break election safety with the
 // stale configuration gate removed.
 var simTwoLeaderSeeds = simKnownSeeds[:5]
+
+// simFormerSeeds are earlier known seeds that no longer break an invariant
+// without the gate; they still run with the gate in place.
+var simFormerSeeds = []int64{1348, 2817, 3020, 3575, 363, 149, 519}
 
 // Flags of TestClusterSim_Replay, the one entry point that replays any seed in
 // any mode (simReplayCommand prints it on every failure).
@@ -933,7 +1033,8 @@ func TestClusterSim_RandomSchedules(t *testing.T) {
 	}
 }
 
-// TestClusterSim_KnownSeeds runs the regression seeds with the gate in place.
+// TestClusterSim_KnownSeeds runs the regression seeds, the former ones too,
+// with the gate in place.
 // Running clean is not enough: a gate that refused every campaign would leave
 // the cluster on its bootstrap configuration and break nothing. Each seed must
 // commit entries and a membership change, and its gate must meet the
@@ -941,7 +1042,7 @@ func TestClusterSim_RandomSchedules(t *testing.T) {
 // proves a config change committed above the watermark NewPeer armed.
 func TestClusterSim_KnownSeeds(t *testing.T) {
 	quietLogs(t)
-	for _, seed := range simKnownSeeds {
+	for _, seed := range slices.Concat(simKnownSeeds, simFormerSeeds) {
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
 			s, err := runSim(t, seed, simOptions{steps: simSteps})
 			if err != nil {
