@@ -132,7 +132,7 @@ missing index before it. Entries above the saved commit index are included.
 |---|---|
 | Request | the lost replica, the barriers of its store, and, for an artifact, where to write it, the state machine factory, an empty directory to build in, and who admits the loss and why |
 | Response | the `DataLossAdmission`. With `Artifact` empty it has the facts only, nothing is written, and the fields below `Artifact` are not used |
-| Errors | `*LostExportError` for a replica that must not be exported. `ErrInvalidConfig`: no factory, no `WorkDir` or one that is not empty, `WorkDir` or `Artifact` inside `WALDir`, or a state machine that opened existing data. `ErrInvalidSMType`. `fs.ErrExist`: the artifact or a `DataLossAdmissionFile` is already there. `waldb.ErrNotWALDirectory`. `ErrCanceled` / `ErrTimeout`. After any error no artifact is left |
+| Errors | `*LostExportError` for a replica that must not be exported. `ErrInvalidConfig`: no factory, no `WorkDir` or one that is not empty, `WorkDir` or `Artifact` inside `WALDir`, or a state machine that opened existing data. `ErrInvalidSMType`. `fs.ErrExist`: the artifact or a `DataLossAdmissionFile` is already there. `waldb.ErrNotWALDirectory`. `ErrCanceled` / `ErrTimeout`. Also the errors of the state machine, the store and the files. After an error no artifact is left, unless removing it failed too: the error then says so, and a complete artifact keeps its `DataLossAdmissionFile` |
 | Permission | none in this library; the caller authenticates `AdmittedBy` |
 
 `DataLossAdmission` is the content of `DataLossAdmissionFile`, as JSON:
@@ -145,8 +145,8 @@ missing index before it. Entries above the saved commit index are included.
 | `Cause` | `cause` | how the store shows the loss: `DataLossCommitAboveLog` (`commit above the log`), `DataLossAcknowledgedEntries` (`lost acknowledged entries`), `DataLossRepair` (`repair`) or `DataLossEmptyDirectory` (`empty directory`) |
 | `Index`, `Term` | `index`, `term` | the last entry in the export |
 | `SnapshotIndex` | `snapshot_index` | the replica's snapshot, 0 without one |
-| `CommitIndex` | `commit_index` | the commit index the store had saved |
-| `Damage` | `damage` | where the log's damage begins (`WALShard`, `SegmentID`, `Offset`, `Reason`); absent when the log reads to its end |
+| `CommitIndex` | `commit_index` | the last saved commit index the store can still read; with `Damage` it can be lower than the one that was saved, or 0 |
+| `Damage` | `damage`, with `wal_shard`, `segment_id`, `offset`, `reason` | where the log's damage begins (`WALShard`, `SegmentID`, `Offset`, `Reason`); absent when the log reads to its end. Also set for a last write that a crash interrupted: `Reason` is then empty and `reason` absent, and this alone is no loss |
 | `ArtifactSHA256` | `artifact_sha256` | the hash of the whole artifact file, in hex |
 
 The file and its name are durable before the artifact gets its trailer, and an

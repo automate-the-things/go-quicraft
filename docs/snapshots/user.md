@@ -152,7 +152,9 @@ part. The person who admits this is named in the call.
 
    Choose the store with the highest `Term` and, among equal terms, the highest
    `Index`. A `CommitIndex` above `Index` counts committed entries that this store
-   has lost.
+   has lost. With `Damage`, a `CommitIndex` that is not above `Index` does not
+   show that nothing committed was lost: a higher one may have been saved behind
+   the damage.
 3. Export that one, with the factory you pass to `StartShard`:
 
    ```go
@@ -196,7 +198,7 @@ Each refusal is a `*LostExportError` and leaves no artifact:
 | `LostExportDirInUse` | a host has the directory open (`ErrDirLocked`); stop it |
 | `LostExportNoLoss` | the store shows no loss. After a repair that proves nothing: use the copy made before it. Otherwise start the replica as usual, and if the shard has lost its majority but this replica is sound, follow the [quorum-loss runbook](../multi-group-host/engineering.md#runbook-recovering-a-shard-that-has-lost-quorum) |
 | `LostExportNothingStored` | the store holds neither a snapshot nor a log entry of this replica; check the IDs, or use another store |
-| `LostExportGap` | entries are missing right above the snapshot, or at the start of the log; use another store or a backup |
+| `LostExportGap` | entries are missing right above the snapshot, or at the start of the log, or the log is older than the snapshot; use another store or a backup |
 | `LostExportSnapshotDamaged` | the snapshot file is missing or fails its recorded size or hash; use another store or a backup |
 | `LostExportBarrier` | the barrier is missing, sealed or has another key |
 | `LostExportWitness` | a witness holds no application data; use a voter's or an observer's store |
@@ -204,8 +206,9 @@ Each refusal is a `*LostExportError` and leaves no artifact:
 | `LostExportNotAdmitted` | `AdmittedBy` or `Reason` is empty |
 
 If the call ends with an error, it removes what it wrote beside the artifact. A
-crash can leave both files. The import refuses an artifact that is not complete;
-remove both files, empty `WorkDir` and run the call again.
+crash can leave both files; remove them. The import refuses an artifact that is
+not complete. The call never empties `WorkDir`: after any error, and not only
+after a crash, empty it before you run the call again.
 
 ## Import a snapshot
 
