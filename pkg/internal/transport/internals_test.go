@@ -474,8 +474,14 @@ func TestHandleSnapshotStreamSmallHeaderLen(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenStream failed: %v", err)
 	}
+	// The frame header alone is enough for the receiver to refuse the stream, so
+	// its cancel can arrive before the payload is written. That is the refusal
+	// this test waits for; any other write error is a failure.
 	if err := WriteFrame(stream, make([]byte, SnapshotHeaderSize-1), FlagSnapshot); err != nil {
-		t.Fatalf("WriteFrame failed: %v", err)
+		var streamErr *quic.StreamError
+		if !errors.As(err, &streamErr) || !streamErr.Remote || streamErr.ErrorCode != QUICStreamErrReceiverGone {
+			t.Fatalf("WriteFrame failed: %v", err)
+		}
 	}
 	pollUntil(t, 10*time.Second, 5*time.Millisecond, "the short header was not refused",
 		func() bool { return len(rejected.metrics.rejects()) > 0 })
