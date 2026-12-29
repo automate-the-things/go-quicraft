@@ -153,7 +153,7 @@ func TestNodeHost_IdentityAdd(t *testing.T) {
 	})
 
 	t.Run("voter added with identity", func(t *testing.T) {
-		p := newAddVoterPair(ctx, t, false)
+		p := newAddVoterPair(ctx, t)
 		p.startJoiner(t)
 		p.addJoiner(ctx, t)
 		m, qm := identityAddMembership(ctx, t, p.leader, contractShardID)

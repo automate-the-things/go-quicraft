@@ -2253,7 +2253,7 @@ func TestNodeHost_NewNodeHostWithOptions_Success(t *testing.T) {
 func TestNodeHost_RequestAddReplica_Success(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), contractTimeout)
 	defer cancel()
-	p := newAddVoterPair(ctx, t, false)
+	p := newAddVoterPair(ctx, t)
 	p.startJoiner(t)
 
 	m, err := p.leader.SyncGetShardMembership(ctx, contractShardID)

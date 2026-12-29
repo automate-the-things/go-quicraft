@@ -25,9 +25,11 @@ type addVoterPair struct {
 }
 
 // newAddVoterPair starts both NodeHosts and the shard on the first one, and
-// waits until replica 1 leads it. The shard runs without CheckQuorum, so its
-// leader keeps its office when a test stops the second voter.
-func newAddVoterPair(ctx context.Context, t *testing.T, notifyCommit bool) *addVoterPair {
+// waits until replica 1 leads it and takes a membership change, which a leader
+// refuses before it has committed an entry of its term. CheckQuorum is always
+// on, so the leader steps down one election timeout after a test stops the
+// second voter.
+func newAddVoterPair(ctx context.Context, t *testing.T) *addVoterPair {
 	t.Helper()
 	ca := testpki.NewCA(t)
 	host := func() *NodeHost {
@@ -39,7 +41,6 @@ func newAddVoterPair(ctx context.Context, t *testing.T, notifyCommit bool) *addV
 			RaftAddress:    addr,
 			ListenAddress:  addr,
 			RTTMillisecond: 20,
-			NotifyCommit:   notifyCommit,
 			MutualTLS:      true,
 			CAFile:         files.CAFile,
 			CertFile:       files.CertFile,
@@ -54,13 +55,13 @@ func newAddVoterPair(ctx context.Context, t *testing.T, notifyCommit bool) *addV
 	p := &addVoterPair{leader: host(), joiner: host()}
 	p.start(t, p.leader, 1, map[uint64]Target{1: p.leader.RaftAddress()})
 	for {
-		id, _, valid, err := p.leader.GetLeaderID(contractShardID)
-		if err == nil && valid && id == 1 {
+		id, _, ready, err := p.leader.host.ShardReadReady(contractShardID)
+		if err == nil && ready && id == 1 {
 			return p
 		}
 		select {
 		case <-ctx.Done():
-			t.Fatalf("replica 1 does not lead its shard: leader %d, valid %v, error %v", id, valid, err)
+			t.Fatalf("replica 1 is no leader that takes a membership change: leader %d, ready %v, error %v", id, ready, err)
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
@@ -110,7 +111,7 @@ func (p *addVoterPair) addJoiner(ctx context.Context, t *testing.T) {
 func TestNodeHost_AddReplicaWaitsForThePromotion(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), contractTimeout)
 	defer cancel()
-	p := newAddVoterPair(ctx, t, false)
+	p := newAddVoterPair(ctx, t)
 
 	rs, err := p.leader.RequestAddReplicaWithIdentity(contractShardID, 2,
 		p.joiner.RaftAddress(), p.joiner.NodeIdentity(), 0, contractTimeout)
