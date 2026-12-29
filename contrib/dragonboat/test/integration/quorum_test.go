@@ -234,8 +234,14 @@ func waitForSuccessor(t *testing.T, cluster *dbTestCluster, stoppedIdx int, term
 // still leads in term at the cut committed the entry in term. The error of the
 // proposal after the cut would not do instead: a proposal that still waits in
 // the queue at its deadline fails with the same error as an appended one.
-func commitBeforeCut(incumbent *dragonboat.NodeHost) error {
-	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+//
+// The proposal ends after defaultTimeout, or at the caller's deadline if that
+// comes first.
+func commitBeforeCut(incumbent *dragonboat.NodeHost, deadline time.Time) error {
+	if own := time.Now().Add(defaultTimeout); own.Before(deadline) {
+		deadline = own
+	}
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
 	defer cancel()
 	//quicraft:direct-propose the INCUMBENT of this attempt is the subject: an entry
 	// that another leader commits says nothing about the incumbent's term. The
@@ -376,13 +382,16 @@ func TestIntegration_DB_QuorumLoss_ProposalFails(t *testing.T) {
 		t.Logf("incumbent leader is node[%d] in term %d", leaderIdx, term)
 
 		leaderHost = cluster.hosts[leaderIdx]
-		if err := commitBeforeCut(leaderHost); err != nil {
+		if err := commitBeforeCut(leaderHost, deadline); err != nil {
 			retryReason = fmt.Sprintf("node[%d] did not commit an entry in term %d before the cut: %v", leaderIdx, term, err)
 			t.Logf("trying again: %s", retryReason)
 			if time.Now().After(deadline) {
 				t.Fatalf("no leader led when its quorum was cut within %v; last attempt: %s", failoverTimeout, retryReason)
 			}
 			continue
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no leader led when its quorum was cut within %v; last attempt: %s", failoverTimeout, retryReason)
 		}
 
 		// Stop the incumbent's remaining follower: the quorum is lost. Only its

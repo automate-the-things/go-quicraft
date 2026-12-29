@@ -17,6 +17,7 @@
 package integration_test
 
 import (
+	"sync"
 	"testing"
 	"time"
 
@@ -82,12 +83,13 @@ func TestIntegration_DB_ProposeSurvivesLeaderLoss(t *testing.T) {
 	// The time without a leader counts against the proposal's own budget, so it
 	// gets more than the election alone needs.
 	const budgetMargin = defaultTimeout
-	started := make(chan struct{})
+	lookedUp := make(chan struct{})
+	var reportOnce sync.Once
+	cluster.onNoLeader = func() { reportOnce.Do(func() { close(lookedUp) }) }
 	outcomes := make(chan outcome, 1)
 	go func() {
 		defer close(outcomes)
 		session := dbClient.NewNoOPSession(1, nil)
-		close(started)
 		proposal, err := cluster.tryProposeToLeader(session, encodeKVPut("post-loss", "committed"), failoverTimeout+budgetMargin)
 		outcomes <- outcome{proposal, err}
 	}()
@@ -97,11 +99,24 @@ func TestIntegration_DB_ProposeSurvivesLeaderLoss(t *testing.T) {
 		}
 	}()
 
-	// A call that resolves the leader only once has returned by now.
-	<-started
+	// The second survivor stays away until the call has looked for a leader and
+	// found none. Without that report the first lookup could come after the
+	// election, and a call that resolves the leader only once would pass.
+	failReturned := func(got outcome) {
+		t.Helper()
+		t.Fatalf("the proposal returned while the shard had no leader: node index %d, error %v", got.proposal.Index, got.err)
+	}
+	select {
+	case <-lookedUp:
+	case got := <-outcomes:
+		failReturned(got)
+	case <-time.After(defaultTimeout):
+		t.Fatalf("the proposal reported no lookup without a leader within %v", defaultTimeout)
+	}
+	// A call that gives up after that lookup returns in this time.
 	select {
 	case got := <-outcomes:
-		t.Fatalf("the proposal returned while the shard had no leader: node index %d, error %v", got.proposal.Index, got.err)
+		failReturned(got)
 	case <-time.After(10 * leaderRetryInterval):
 	}
 	requireNoLeader("while the proposal waits")
