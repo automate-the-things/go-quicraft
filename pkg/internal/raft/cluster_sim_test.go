@@ -836,18 +836,19 @@ func viewOf(r *simReplica) (simReplicaView, error) {
 	return v, nil
 }
 
-// simConfig is the configuration a whole log defines: the voters, the removed
-// IDs and the index of the last change in force.
+// simConfig is the configuration a whole log defines: the voters, the
+// observers, the removed IDs and the index of the last change in force.
 type simConfig struct {
-	voters  map[uint64]string
-	removed map[uint64]bool
-	last    uint64
+	voters    map[uint64]string
+	observers map[uint64]string
+	removed   map[uint64]bool
+	last      uint64
 }
 
 // simConfigOf folds a log that starts at index 1 over base. It is written
 // apart from the code under test and knows the changes the simulation makes.
 func simConfigOf(base map[uint64]string, entries []proto.Entry) (simConfig, error) {
-	c := simConfig{voters: maps(base), removed: map[uint64]bool{}}
+	c := simConfig{voters: maps(base), observers: map[uint64]string{}, removed: map[uint64]bool{}}
 	for i := range entries {
 		e := &entries[i]
 		switch e.Type {
@@ -856,22 +857,34 @@ func simConfigOf(base map[uint64]string, entries []proto.Entry) (simConfig, erro
 			if _, err := m.UnmarshalFrom(e.Cmd); err != nil {
 				return c, fmt.Errorf("founding entry %d: %w", e.Index, err)
 			}
-			c = simConfig{voters: maps(m.Addresses), removed: map[uint64]bool{}, last: m.ConfigChangeID}
+			c = simConfig{
+				voters:    maps(m.Addresses),
+				observers: maps(m.Observers),
+				removed:   map[uint64]bool{},
+				last:      m.ConfigChangeID,
+			}
 		case proto.EntryConfigChange:
 			var cc proto.ConfigChange
 			if _, err := cc.UnmarshalFrom(e.Cmd); err != nil {
 				return c, fmt.Errorf("config entry %d: %w", e.Index, err)
 			}
 			_, voter := c.voters[cc.ReplicaID]
+			_, observer := c.observers[cc.ReplicaID]
 			switch {
 			case cc.Type == proto.AddNode && !c.removed[cc.ReplicaID]:
+				delete(c.observers, cc.ReplicaID)
 				c.voters[cc.ReplicaID] = cc.Address
 				c.last = e.Index
-			case cc.Type == proto.RemoveNode && voter && len(c.voters) > 1:
+			case cc.Type == proto.AddNonVoting && !c.removed[cc.ReplicaID]:
 				delete(c.voters, cc.ReplicaID)
+				c.observers[cc.ReplicaID] = cc.Address
+				c.last = e.Index
+			case cc.Type == proto.RemoveNode && (observer || voter && len(c.voters) > 1):
+				delete(c.voters, cc.ReplicaID)
+				delete(c.observers, cc.ReplicaID)
 				c.removed[cc.ReplicaID] = true
 				c.last = e.Index
-			case cc.Type != proto.AddNode && cc.Type != proto.RemoveNode:
+			case cc.Type != proto.AddNode && cc.Type != proto.AddNonVoting && cc.Type != proto.RemoveNode:
 				return c, fmt.Errorf("config entry %d: unexpected change type %d", e.Index, cc.Type)
 			}
 		}
@@ -886,18 +899,23 @@ func (c simConfig) check(r *simReplica) error {
 	if err != nil {
 		return fmt.Errorf("replica %d: latest configuration: %w", r.id, err)
 	}
-	same := len(m.addresses) == len(c.voters) && len(m.removed) == len(c.removed) &&
+	same := len(m.addresses) == len(c.voters) && len(m.observers) == len(c.observers) &&
+		len(m.removed) == len(c.removed) &&
 		m.configChangeID == c.last
 	for id, addr := range c.voters {
 		same = same && m.addresses[id] == addr
+	}
+	for id, addr := range c.observers {
+		same = same && m.observers[id] == addr
 	}
 	for id := range c.removed {
 		same = same && m.removed[id]
 	}
 	if !same {
-		return fmt.Errorf("replica %d: latest configuration %v (removed %v, change %d), "+
-			"but its log folds to %v (removed %v, change %d)",
-			r.id, m.addresses, m.removed, m.configChangeID, c.voters, c.removed, c.last)
+		return fmt.Errorf("replica %d: latest configuration %v (observers %v, removed %v, change %d), "+
+			"but its log folds to %v (observers %v, removed %v, change %d)",
+			r.id, m.addresses, m.observers, m.removed, m.configChangeID,
+			c.voters, c.observers, c.removed, c.last)
 	}
 	return nil
 }
@@ -941,7 +959,7 @@ const (
 // They come from a scan of the seeds from 1 upward for those that break the
 // same invariant in both modes. A change of the schedule, in the simulation or
 // in what a Peer accepts, asks for a new choice.
-var simKnownSeeds = []int64{1376, 4405, 5160, 6990, 8121, 1021, 98, 149, 384, 447, 519}
+var simKnownSeeds = []int64{1376, 4405, 5160, 6990, 8121, 1021, 98, 962, 384, 447, 1265}
 
 // simTwoLeaderSeeds are the known seeds that break election safety with the
 // stale configuration gate removed.
@@ -949,7 +967,7 @@ var simTwoLeaderSeeds = simKnownSeeds[:5]
 
 // simFormerSeeds are earlier known seeds that no longer break an invariant
 // without the gate; they still run with the gate in place.
-var simFormerSeeds = []int64{1348, 2817, 3020, 3575, 363}
+var simFormerSeeds = []int64{1348, 2817, 3020, 3575, 363, 149, 519}
 
 // Flags of TestClusterSim_Replay, the one entry point that replays any seed in
 // any mode (simReplayCommand prints it on every failure).

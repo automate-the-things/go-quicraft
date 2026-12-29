@@ -372,7 +372,7 @@ traffic of its own.
 
 ### Vote granting (`handleVoteRequest`)
 
-Four gates run before the grant decision.
+Two gates run before the grant decision.
 
 1. **Log up-to-date** (Paper 5.4.1): the candidate's last log entry must have a
    higher term, or the same term with an equal-or-higher index.
@@ -389,24 +389,7 @@ Four gates run before the grant decision.
    about at most once per 10 seconds. Failing open here (fabricating term 0)
    would grant to a candidate missing entries this replica has committed.
 
-2. **Candidate is in the configuration**: a vote is never granted to a replica
-   this configuration does not contain. The receive path also
-   admits senders the committed configuration does not name yet (Section 9), so
-   refusing the VOTE is what stops a replica that is not part of this shard from winning
-   a term. The test is skipped while `membershipKnown()` is false or while this
-   replica is `joining`, because an incomplete configuration is not evidence of
-   non-membership and denying from that state would strand a healthy shard.
-   hashicorp/raft applies the same test under the same guard.
-
-3. **Candidate is not a non-voting observer**: gate 2 is "known in any role",
-   which is right for witnesses and wrong for observers. Without this, an
-   observer that believed itself a voter would collect grants from real voters,
-   count its own vote, and could be elected. This is the independent second
-   half of `checkSelfRole`'s derived observer role: it holds even if the
-   candidate's own view of its role is stale or wrong, because every voter
-   enforces it.
-
-4. **Vote availability**:
+2. **Vote availability**:
    - Real vote: `logOK && (vote == msg.From || (vote == noNode && noCompetingLeader))`,
      where `noCompetingLeader` is `leaderID == noLeader || msg.Hint == msg.From`.
      The known-leader clause is not optional (etcd/raft `canVote`, Paper 5.2,
@@ -435,6 +418,16 @@ Four gates run before the grant decision.
    hold-down: a transfer-hinted request at the term after the promise's, which
    only the promisee's transfer can produce (`transferReleasesPromise`). The
    refusal takes the ordinary rejection path.
+
+The candidate's place in this replica's configuration is not a gate. A replica
+that has not received a change does not list the server the change adds, or
+still lists it as an observer, and the shard may need its vote for that server
+(PhD 4.1, p. 36). The candidate's own configuration counts the votes: it says
+which replies count and how many are needed. A candidate that is not a voter
+does not campaign (`checkSelfRole`), and one that campaigns all the same cannot
+unseat a working leader: a replica that heard from its leader within the minimum
+election timeout changes neither its term nor its vote (PhD 4.2.3, p. 42;
+`dropHighTermVote` and `leaderActive`).
 
 A granted PreVote response echoes `msg.Term` (the prospective term) so the
 pre-candidate counts it at the term it is campaigning for. A REJECTED PreVote

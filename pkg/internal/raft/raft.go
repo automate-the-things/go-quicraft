@@ -847,9 +847,9 @@ func (r *raft) initRemotes(membership proto.Membership) {
 // a replica the configuration lists as an observer but that believes itself
 // a voter computes quorumOf(V+1) over a real
 // voting set of V, counts its own vote, and can win — two of them in the same
-// term. Taking the role from the configuration closes that by construction,
-// and every voter's refusal to grant a listed observer a vote
-// (handleVoteRequest) stays as the independent second half. config.IsObserver
+// term. Taking the role from the configuration closes that by construction, and
+// it is the only guard: a voter grants its vote whatever role its own
+// configuration gives the candidate (handleVoteRequest). config.IsObserver
 // is therefore only the INITIAL hint, consulted while the configuration does
 // not mention this replica; etcd likewise makes the learner role a property of
 // the ConfState rather than of local configuration.
@@ -2229,48 +2229,10 @@ func (r *raft) handleVoteRequest(msg proto.Message) error {
 		r.recordUnreadableLogVoteDenial(msg.From)
 	}
 
-	// Never vote for a replica outside our known configuration, unless we are joining or know no configuration.
-	if !r.joining && r.membershipKnown() && !r.isKnownMember(msg.From) {
-		slog.Warn("vote denied: candidate is not in the current configuration",
-			"shard", r.shardID,
-			"replica", r.replicaID,
-			"candidate", msg.From,
-			"term", r.term,
-			"msg_term", msg.Term,
-			"pre_vote", isPreVote,
-		)
-		r.send(proto.Message{Type: respType, To: msg.From, Reject: true})
-		return nil
-	}
-
-	// A candidate the configuration lists as NON-VOTING must never be granted a
-	// vote. The membership test above is deliberately "known in any role"
-	// (isKnownMember consults remotes, observers AND witnesses), which is right
-	// for witnesses — they vote — and wrong for observers, which by definition
-	// do not. Without this, an observer whose LOCAL config says IsObserver=false
-	// campaigns, collects grants from real voters, counts its own vote, and can
-	// be elected; two of them can be elected in the same term because each sizes
-	// its quorum as quorumOf(V+1) over a real voting set of V.
-	//
-	// checkSelfRole latches that disagreement on the observer itself, and this
-	// is the independent second half: it holds even if the observer's own latch
-	// is bypassed, because it is enforced by every voter rather than by the
-	// candidate. Denying a vote can only ever cost liveness, never safety —
-	// the same argument the configuration test above rests on.
-	if !r.joining && r.membershipKnown() {
-		if _, nonVoting := r.observers[msg.From]; nonVoting {
-			slog.Warn("vote denied: candidate is a non-voting observer in the current configuration",
-				"shard", r.shardID,
-				"replica", r.replicaID,
-				"candidate", msg.From,
-				"term", r.term,
-				"msg_term", msg.Term,
-				"pre_vote", isPreVote,
-			)
-			r.send(proto.Message{Type: respType, To: msg.From, Reject: true})
-			return nil
-		}
-	}
+	// The candidate's place in this replica's configuration is not consulted: a
+	// server that has not received a change yet must still vote for a candidate
+	// that needs it (thesis 4.1, p. 36). The candidate's configuration counts
+	// the votes, and checkSelfRole keeps an observer from campaigning.
 
 	// Check if we can grant the vote.
 	var canVote bool
@@ -5946,30 +5908,6 @@ func (r *raft) drainReleasable(heartbeatRespFree, replicateFree bool) []proto.Me
 		return nil
 	}
 	return r.freeMsgBuf
-}
-
-// membershipKnown reports whether this replica knows a configuration at all.
-//
-// It cannot be answered from the remotes/observers/witnesses maps alone: those
-// deliberately EXCLUDE self, so a single-replica shard has all three empty while
-// its configuration is perfectly well known. Self-membership carries the rest of
-// the answer, which is what selfRemoved tracks.
-//
-// False means this replica holds no configuration whatsoever — a joiner that has
-// not yet received the bootstrap entry. Callers that gate on the configuration
-// must skip their check in that state rather than treat "I know nothing" as "you
-// are not a member".
-func (r *raft) membershipKnown() bool {
-	if !r.selfRemoved {
-		return true
-	}
-	return len(r.remotes)+len(r.observers)+len(r.witnesses) > 0
-}
-
-// isKnownMember reports whether id is this replica or appears in the current
-// configuration in any role.
-func (r *raft) isKnownMember(id uint64) bool {
-	return id == r.replicaID || r.getRemote(id) != nil
 }
 
 // getRemote returns the remote tracker for a peer. Checks remotes first,
