@@ -246,6 +246,43 @@ func nameImageSources(t *testing.T, inventory, packages, repositories string) (p
 	return string(raw), readFile(t, target), nil
 }
 
+// withoutComponent returns an inventory without the component of that name
+// and without every mention of it in the dependencies.
+func withoutComponent(t *testing.T, inventory, name string) string {
+	t.Helper()
+	var bom map[string]any
+	if err := json.Unmarshal([]byte(inventory), &bom); err != nil {
+		t.Fatal(err)
+	}
+	var ref any
+	components := bom["components"].([]any)
+	kept := slices.DeleteFunc(slices.Clone(components), func(c any) bool {
+		component := c.(map[string]any)
+		if component["name"] != name {
+			return false
+		}
+		ref = component["bom-ref"]
+		return true
+	})
+	if len(kept) != len(components)-1 {
+		t.Fatalf("the recorded inventory holds %s %d times, want once", name, len(components)-len(kept))
+	}
+	bom["components"] = kept
+	dependencies := slices.DeleteFunc(bom["dependencies"].([]any), func(d any) bool {
+		return d.(map[string]any)["ref"] == ref
+	})
+	for _, d := range dependencies {
+		dependency := d.(map[string]any)
+		dependency["dependsOn"] = slices.DeleteFunc(dependency["dependsOn"].([]any), func(on any) bool { return on == ref })
+	}
+	bom["dependencies"] = dependencies
+	changed, err := json.Marshal(bom)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(changed)
+}
+
 // takeSources removes the source addresses from an inventory and returns them
 // by component name, with the rest of the document.
 func takeSources(t *testing.T, inventory string) (sources map[string][]string, rest map[string]any) {
@@ -372,7 +409,8 @@ func TestReleaseImageSBOMNamesSources(t *testing.T) {
 		{name: "GPL package without a licence in the inventory", inventory: [2]string{licences + makeLicence, strings.TrimPrefix(makePurl, "      ],\n")}, want: []string{"make", "licence", "inventory"}},
 		{name: "package without a licence in the database", packages: [2]string{"L:MIT\n", ""}, want: []string{"musl", "licence", "package database"}},
 		{name: "package with an empty licence in the database", packages: [2]string{"L:MIT\n", "L:\n"}, want: []string{"musl", "licence", "package database"}},
-		{name: "GPL package the inventory does not list", packages: [2]string{packages, readline + packages}, want: []string{"readline", "source address"}},
+		{name: "GPL package the inventory does not list", packages: [2]string{packages, readline + packages}, want: []string{"readline", "not in the inventory"}},
+		{name: "package under another licence the inventory does not list", inventory: [2]string{inventory, withoutComponent(t, inventory, "musl")}, want: []string{"musl", "not in the inventory"}},
 		{name: "source address already there", inventory: [2]string{`"name": "make",`, `"name": "make", "externalReferences": [{"type": "source-distribution", "url": "https://example.test/"}],`}, want: []string{"make", "already"}},
 		{name: "program without a main module", inventory: [2]string{"\"dependsOn\": [\n        " + linterRef + "\n      ]", `"dependsOn": []`}, want: []string{"usr/local/bin/golangci-lint", "main module"}},
 		{name: "program of no released version", inventory: [2]string{`"version": "v2.15.0"`, `"version": "(devel)"`}, want: []string{linter, "(devel)"}},
