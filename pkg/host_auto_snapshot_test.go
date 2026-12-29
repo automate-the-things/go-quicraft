@@ -24,6 +24,19 @@ const (
 	autoSnapOverhead  uint64 = 5
 )
 
+// autoSnapWaitBound is how long the polling helpers wait for a condition. It
+// guards against a snapshot that never comes, or never completes, hanging the
+// test, not against a slow one: a loaded host can hold a save in its
+// persistence and compaction for many seconds, so the bound is far above that.
+// A passing run does not pay for it, since the helpers return once the
+// condition holds.
+const autoSnapWaitBound = 2 * time.Minute
+
+// autoSnapTestTimeout bounds the context of each test here. It is above
+// autoSnapWaitBound, so the bound ends a stuck wait and names it, and below
+// go test's default 10 minute package limit.
+const autoSnapTestTimeout = 5 * time.Minute
+
 // autoSnapSM is a key/value state machine that counts SaveSnapshot calls and
 // records the applied index each one captured. Every command is "key=value".
 type autoSnapSM struct {
@@ -114,18 +127,31 @@ func autoSnapShardConfig(snapshotEntries uint64) config.Config {
 	return c
 }
 
+// closeAutoSnapHostAtEnd closes h when the test ends, a t.Fatalf in a helper
+// included: a host left running logs into the default logger that a later test
+// replaces. A host the test has closed itself is not closed again.
+func closeAutoSnapHostAtEnd(t *testing.T, h *Host) {
+	t.Helper()
+	t.Cleanup(func() {
+		if !h.closed.Load() {
+			mustCloseHost(t, h)
+		}
+	})
+}
+
 // startAutoSnapHost starts a Host with an on-disk WAL in walDir and nodeDir
-// and one shard whose state machine is sm.
+// and one shard whose state machine is sm. The host is closed when the test
+// ends, unless the test closes it first.
 func startAutoSnapHost(t *testing.T, walDir, nodeDir string, s *autoSnapSM, snapshotEntries uint64) *Host {
 	t.Helper()
 	h, err := newDirLockTestHost(t, walDir, nodeDir, 1)
 	if err != nil {
 		t.Fatalf("NewHost: %v", err)
 	}
+	closeAutoSnapHostAtEnd(t, h)
 	create := func(_, _ uint64) interface{} { return s }
 	if err := h.StartShard(map[uint64]string{autoSnapReplicaID: "127.0.0.1:5000"}, false,
 		create, autoSnapShardConfig(snapshotEntries)); err != nil {
-		mustCloseHost(t, h)
 		t.Fatalf("StartShard: %v", err)
 	}
 	waitForLeader(t, h, autoSnapShardID)
@@ -146,7 +172,7 @@ func proposeAutoSnap(ctx context.Context, t *testing.T, h *Host, from, to int) {
 // waitAutoSnap polls cond until it holds or the bounded wait ends.
 func waitAutoSnap(ctx context.Context, t *testing.T, what string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(autoSnapWaitBound)
 	for !cond() {
 		if time.Now().After(deadline) || ctx.Err() != nil {
 			t.Fatalf("timed out waiting for %s", what)
@@ -175,7 +201,7 @@ func settleAutoSnap(ctx context.Context, t *testing.T, h *Host, s *autoSnapSM, m
 	if node == nil {
 		t.Fatalf("shard %d has no engine node", autoSnapShardID)
 	}
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(autoSnapWaitBound)
 	for {
 		saves := s.saveIndices()
 		if len(saves) >= minSaves &&
@@ -197,11 +223,10 @@ func settleAutoSnap(ctx context.Context, t *testing.T, h *Host, s *autoSnapSM, m
 // SnapshotEntries applied entries take no snapshot; SnapshotEntries more take
 // one on their own, with no RequestSnapshot call.
 func TestAutoSnapshot_TriggersAtSnapshotEntries(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), autoSnapTestTimeout)
 	defer cancel()
 	s := &autoSnapSM{}
 	h := startAutoSnapHost(t, t.TempDir(), t.TempDir(), s, autoSnapEntries)
-	defer mustCloseHost(t, h)
 
 	// SnapshotEntries counts applied entries, and the bootstrap and leader
 	// entries are applied entries too, so drive the applied index itself to
@@ -252,7 +277,7 @@ func TestAutoSnapshot_TriggersAtSnapshotEntries(t *testing.T) {
 // required, and a restarted Host recovers every value.
 func TestAutoSnapshot_CadenceCompactionAndRecovery(t *testing.T) {
 	const proposals = 100
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), autoSnapTestTimeout)
 	defer cancel()
 	walDir, nodeDir := t.TempDir(), t.TempDir()
 	s := &autoSnapSM{}
@@ -265,7 +290,6 @@ func TestAutoSnapshot_CadenceCompactionAndRecovery(t *testing.T) {
 	// later batch, so without settling the cadence depends on save latency.
 	node := h.engine.GetNode(autoSnapShardID)
 	if node == nil {
-		mustCloseHost(t, h)
 		t.Fatalf("shard %d has no engine node", autoSnapShardID)
 	}
 	var saves []uint64
@@ -282,13 +306,11 @@ func TestAutoSnapshot_CadenceCompactionAndRecovery(t *testing.T) {
 	applied := s.lastApplied()
 	want := int(applied / autoSnapEntries)
 	if len(saves) != want {
-		mustCloseHost(t, h)
 		t.Fatalf("applied index %d with SnapshotEntries %d took %d snapshots %v, want %d",
 			applied, autoSnapEntries, len(saves), saves, want)
 	}
 	for i := 1; i < len(saves); i++ {
 		if saves[i]-saves[i-1] != autoSnapEntries {
-			mustCloseHost(t, h)
 			t.Fatalf("snapshots %v are %d applied entries apart, want SnapshotEntries %d",
 				saves, saves[i]-saves[i-1], autoSnapEntries)
 		}
@@ -308,16 +330,15 @@ func TestAutoSnapshot_CadenceCompactionAndRecovery(t *testing.T) {
 	t.Logf("applied %d, snapshots %v, log range [%d, %d]", applied, saves,
 		lr.FirstIndex, lr.LastIndex)
 	if lr.FirstIndex > compactTo+1 {
-		mustCloseHost(t, h)
 		t.Fatalf("LogRange first index %d after a snapshot at %d: the log keeps fewer "+
 			"than CompactionOverhead %d entries below the snapshot", lr.FirstIndex, latest,
 			autoSnapOverhead)
 	}
+	// The restart opens the same directories, so the first host closes here.
 	mustCloseHost(t, h)
 
 	r := &autoSnapSM{}
 	h = startAutoSnapHost(t, walDir, nodeDir, r, autoSnapEntries)
-	defer mustCloseHost(t, h)
 	var got interface{}
 	var err error
 	for {
@@ -346,11 +367,10 @@ func TestAutoSnapshot_CadenceCompactionAndRecovery(t *testing.T) {
 // no snapshot on its own, and SyncRequestSnapshot still takes one.
 func TestAutoSnapshot_DisabledNeverSnapshots(t *testing.T) {
 	const proposals = 100
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), autoSnapTestTimeout)
 	defer cancel()
 	s := &autoSnapSM{}
 	h := startAutoSnapHost(t, t.TempDir(), t.TempDir(), s, config.SnapshotsDisabled)
-	defer mustCloseHost(t, h)
 
 	proposeAutoSnap(ctx, t, h, 0, proposals)
 	time.Sleep(200 * time.Millisecond)
@@ -372,17 +392,17 @@ func TestAutoSnapshot_DisabledNeverSnapshots(t *testing.T) {
 }
 
 // startAutoSnapHostWithConfig is startAutoSnapHost with a caller-built shard
-// config.
+// config and directories of its own.
 func startAutoSnapHostWithConfig(t *testing.T, s *autoSnapSM, cfg config.Config) *Host {
 	t.Helper()
 	h, err := newDirLockTestHost(t, t.TempDir(), t.TempDir(), 1)
 	if err != nil {
 		t.Fatalf("NewHost: %v", err)
 	}
+	closeAutoSnapHostAtEnd(t, h)
 	create := func(_, _ uint64) interface{} { return s }
 	if err := h.StartShard(map[uint64]string{autoSnapReplicaID: "127.0.0.1:5000"}, false,
 		create, cfg); err != nil {
-		mustCloseHost(t, h)
 		t.Fatalf("StartShard: %v", err)
 	}
 	waitForLeader(t, h, autoSnapShardID)
@@ -412,13 +432,12 @@ func proposeAutoSnapLarge(ctx context.Context, t *testing.T, h *Host, i int) {
 // With MaxInMemLogSize set, SnapshotLogBytes defaults to half of it and still
 // requests a snapshot.
 func TestAutoSnapshot_DisabledStillSnapshotsByLogBytes(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), autoSnapTestTimeout)
 	defer cancel()
 	s := &autoSnapSM{}
 	cfg := autoSnapShardConfig(config.SnapshotsDisabled)
 	cfg.MaxInMemLogSize = autoSnapLogBytesLimit
 	h := startAutoSnapHostWithConfig(t, s, cfg)
-	defer mustCloseHost(t, h)
 
 	// The same proposals as the NoLimit test below, so that test's "none" is
 	// past the byte trigger.
@@ -435,14 +454,13 @@ func TestAutoSnapshot_DisabledStillSnapshotsByLogBytes(t *testing.T) {
 // NoLimit takes no snapshot on its own, even past the byte trigger the
 // previous test reaches.
 func TestAutoSnapshot_DisabledAndLogBytesNoLimitNeverSnapshots(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), autoSnapTestTimeout)
 	defer cancel()
 	s := &autoSnapSM{}
 	cfg := autoSnapShardConfig(config.SnapshotsDisabled)
 	cfg.MaxInMemLogSize = autoSnapLogBytesLimit
 	cfg.SnapshotLogBytes = config.NoLimit
 	h := startAutoSnapHostWithConfig(t, s, cfg)
-	defer mustCloseHost(t, h)
 
 	// About 1.3 times the default byte trigger of half the limit, and below
 	// the limit itself, where the rate limiter would refuse proposals: no
@@ -461,7 +479,7 @@ func TestAutoSnapshot_DisabledAndLogBytesNoLimitNeverSnapshots(t *testing.T) {
 // WithMemoryLogDB keeps in memory: only the Raft log and vote. A snapshot
 // taken on such a host is still written to disk as snapshot.dat.
 func TestAutoSnapshot_MemoryLogDBStillWritesSnapshotFiles(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), autoSnapTestTimeout)
 	defer cancel()
 	nodeDir := t.TempDir()
 	hc := testHostConfig(t)
@@ -470,7 +488,7 @@ func TestAutoSnapshot_MemoryLogDBStillWritesSnapshotFiles(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewHost: %v", err)
 	}
-	defer mustCloseHost(t, h)
+	closeAutoSnapHostAtEnd(t, h)
 	s := &autoSnapSM{}
 	create := func(_, _ uint64) interface{} { return s }
 	if err := h.StartShard(map[uint64]string{autoSnapReplicaID: "127.0.0.1:5000"}, false,
