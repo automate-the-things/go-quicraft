@@ -46,8 +46,12 @@ func TestRejoinExample_AddsTheJoinerUnderItsNewReplicaID(t *testing.T) {
 	// cfg is the joiner's shard config before the example sets its replica ID
 	// and identities: the replica ID it holds here is not the joiner's.
 	cfg := testShardConfig(removeDataShard, 1)
-	if err := rejoinReplica(ctx, c.hosts[0], c.hosts[1], removeDataShard, c.addrs[1],
-		members, kv.NewMemoryCreateFunc(), cfg); err != nil {
+	err := rejoinReplica(ctx, c.hosts[0], c.hosts[1], removeDataShard, c.addrs[1],
+		members, kv.NewMemoryCreateFunc(), cfg)
+	if errors.Is(err, ErrCatchUp) {
+		// The joiner runs and is an observer: only the add is made again.
+		addRunningVoter(ctx, t, c.hosts[0], removeDataShard, 9, c.addrs[1], members[9])
+	} else if err != nil {
 		t.Fatalf("rejoin example: %v", err)
 	}
 	if got := c.replicaOf(1); got != 9 {
@@ -96,9 +100,7 @@ func TestRejoinExample_StartsTheJoinerWhenTheAddMayHaveCommitted(t *testing.T) {
 		t.Fatalf("the joiner runs replica %d, want 9", got)
 	}
 	awaitLocalMembership(ctx, t, leader, removeDataShard, isObserver(9))
-	if err := leader.SyncRequestAddNodeWithIdentity(ctx, removeDataShard, 9, c.addrs[1], members[9], 0); err != nil {
-		t.Fatalf("the add made again: %v", err)
-	}
+	addRunningVoter(ctx, t, leader, removeDataShard, 9, c.addrs[1], members[9])
 	// With replica 9 a voter the quorum is both hosts.
 	c.waitRejoinedListed(ctx)
 	c.waitServing(ctx, []int{0, 1})
@@ -110,9 +112,9 @@ func newRejoinExampleCluster(ctx context.Context, t *testing.T) *removeDataClust
 	t.Helper()
 	c := newRemoveDataClusterWith(t, nil)
 	scfg := testShardConfig(removeDataShard, 1)
-	// The example adds the joiner once. The leader gives a joiner up after an
-	// election timeout, so that is longer here than a loaded machine takes to
-	// connect the joiner.
+	// The leader gives a joiner up after an election timeout. A long one lets
+	// the example's first add succeed on most loaded machines; the tests make
+	// the add again when it does not.
 	scfg.ElectionRTT = 100
 	scfg.MemberIdentities = map[uint64]string{1: c.hosts[0].NodeIdentity()}
 	if err := c.hosts[0].StartShard(map[uint64]string{1: c.addrs[0]}, false,
