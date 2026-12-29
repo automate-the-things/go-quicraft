@@ -82,12 +82,38 @@ func TestRequestState_Release_WaitsForBridgeGoroutines(t *testing.T) {
 		rs.Release()
 	}
 
-	// Release waits for its bridges, so the goroutine count is back at
-	// the baseline the moment the loop finishes; no grace sleep needed.
-	after := runtime.NumGoroutine()
-	if after > baseline+5 {
-		t.Errorf("goroutines after Release = %d, baseline = %d: Release returned before bridge goroutines exited",
-			after, baseline)
+	// Every bridge ends. The runtime still counts a goroutine for a moment
+	// after its deferred wg.Done let Release return, so the count gets time
+	// to come back to the baseline.
+	deadline := time.Now().Add(30 * time.Second)
+	for runtime.NumGoroutine() > baseline+5 {
+		if time.Now().After(deadline) {
+			t.Fatalf("goroutines after Release = %d, baseline = %d: bridge goroutines did not exit",
+				runtime.NumGoroutine(), baseline)
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// Release waits for wg, where each bridge is registered: while the test
+	// holds one more count, Release has signaled its bridges but not returned.
+	rs := WrapRequestState(pool.Get().(*quicraft.RequestState), false)
+	rs.wg.Add(1)
+	returned := make(chan struct{})
+	go func() {
+		defer close(returned)
+		rs.Release()
+	}()
+	<-rs.doneC
+	select {
+	case <-returned:
+		t.Error("Release returned while a goroutine was still registered on wg")
+	case <-time.After(100 * time.Millisecond):
+	}
+	rs.wg.Done()
+	select {
+	case <-returned:
+	case <-time.After(30 * time.Second):
+		t.Fatal("Release did not return after the last goroutine was done")
 	}
 }
 
