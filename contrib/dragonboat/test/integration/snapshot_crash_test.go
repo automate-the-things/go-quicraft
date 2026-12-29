@@ -52,59 +52,43 @@ func TestIntegration_DB_LeaderCrashDuringSnapshot(t *testing.T) {
 	t.Logf("25 pre-crash entries verified on all nodes")
 
 	// Request a snapshot on the leader and wait for the request to return;
-	// the leader is stopped right after.
-	leaderHost := cluster.hosts[leaderIdx]
-	var snapshotRequested bool
-	for attempt := range 5 {
-		snapCtx, snapCancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_, snapErr := leaderHost.SyncRequestSnapshot(snapCtx, 1, dragonboat.DefaultSnapshotOption)
-		snapCancel()
-		if snapErr == nil {
-			snapshotRequested = true
+	// the leader is stopped right after. If the leadership moves in between,
+	// the request goes to the new leader before that one is stopped.
+	requestSnapshot := func(idx int) {
+		leaderHost := cluster.hosts[idx]
+		var snapshotRequested bool
+		for attempt := range 5 {
+			snapCtx, snapCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_, snapErr := leaderHost.SyncRequestSnapshot(snapCtx, 1, dragonboat.DefaultSnapshotOption)
+			snapCancel()
+			if snapErr == nil {
+				snapshotRequested = true
+				break
+			}
+			if errors.Is(snapErr, quicraft.ErrSnapshotInProgress) {
+				t.Logf("snapshot in progress, retrying (attempt %d/5)", attempt+1)
+				retryTimer := time.NewTimer(500 * time.Millisecond)
+				<-retryTimer.C
+				retryTimer.Stop()
+				continue
+			}
+			// Snapshot may fail for transient reasons; proceed with the crash
+			// regardless since the test is about crash recovery.
+			t.Logf("snapshot request returned error (attempt %d): %v", attempt+1, snapErr)
 			break
 		}
-		if errors.Is(snapErr, quicraft.ErrSnapshotInProgress) {
-			t.Logf("snapshot in progress, retrying (attempt %d/5)", attempt+1)
-			retryTimer := time.NewTimer(500 * time.Millisecond)
-			<-retryTimer.C
-			retryTimer.Stop()
-			continue
+		if snapshotRequested {
+			t.Logf("snapshot requested on leader node[%d]", idx)
+		} else {
+			t.Logf("snapshot request did not succeed; proceeding with leader crash anyway")
 		}
-		// Snapshot may fail for transient reasons; proceed with the crash
-		// regardless since the test is about crash recovery.
-		t.Logf("snapshot request returned error (attempt %d): %v", attempt+1, snapErr)
-		break
-	}
-	if snapshotRequested {
-		t.Logf("snapshot requested on leader node[%d]", leaderIdx)
-	} else {
-		t.Logf("snapshot request did not succeed; proceeding with leader crash anyway")
 	}
 
-	// Immediately stop/close the leader host to simulate a crash.
-	cluster.stopNode(leaderIdx)
-	t.Logf("leader node[%d] stopped (simulating crash)", leaderIdx)
+	// Stop/close the leader host right after the request to simulate a crash.
+	oldLeaderIdx, oldTerm := stopLeader(t, cluster, snapshotCfg, requestSnapshot)
 
 	// Wait for a new leader to be elected among the surviving nodes.
-	newLeaderIdx := -1
-	waitForCondition(t, failoverTimeout, "new leader elected after crash", func() bool {
-		for i, nh := range cluster.hosts {
-			if cluster.stopped[i].Load() {
-				continue
-			}
-			leaderID, _, valid, err := nh.GetLeaderID(1)
-			if err != nil || !valid || leaderID == 0 {
-				continue
-			}
-			// Verify this surviving node IS the leader.
-			replicaID := uint64(i + 1)
-			if leaderID == replicaID {
-				newLeaderIdx = i
-				return true
-			}
-		}
-		return false
-	})
+	newLeaderIdx := waitForSuccessor(t, cluster, oldLeaderIdx, oldTerm)
 	t.Logf("new leader elected at node[%d]", newLeaderIdx)
 
 	// Verify all pre-crash data is intact on the surviving nodes.

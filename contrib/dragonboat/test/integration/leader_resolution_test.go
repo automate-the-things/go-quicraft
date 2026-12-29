@@ -45,7 +45,7 @@ func TestIntegration_DB_ProposeSurvivesLeaderLoss(t *testing.T) {
 	defer cluster.close()
 
 	trackers := cluster.startShard(1)
-	leaderIdx := cluster.waitForClusterLeader(1, leaderElectionTimeout)
+	cluster.waitForClusterLeader(1, leaderElectionTimeout)
 
 	// Warmup entry: its commit is an entry of the leader's own term (PhD 6.4).
 	proposeAndWait(t, cluster, trackers, 1, "warmup", "ok")
@@ -54,7 +54,7 @@ func TestIntegration_DB_ProposeSurvivesLeaderLoss(t *testing.T) {
 	// Stop the incumbent and propose at once, WITHOUT waiting for a successor.
 	// Every live replica is now a follower whose leader has gone, and will
 	// refuse the proposal until the election completes.
-	cluster.stopNode(leaderIdx)
+	leaderIdx, term := stopLeader(t, cluster, dbTestShardConfig, nil)
 	t.Logf("stopped incumbent node[%d]; proposing without waiting for a successor", leaderIdx)
 
 	session := dbClient.NewNoOPSession(1, nil)
@@ -66,6 +66,10 @@ func TestIntegration_DB_ProposeSurvivesLeaderLoss(t *testing.T) {
 		t.Fatalf("result.Value = %d, want %d", proposal.Result.Value, len("committed"))
 	}
 	t.Logf("entry committed on the successor, node[%d]", proposal.Index)
+
+	// The proof that an election was needed comes after the proposal, so that
+	// it does not close the window under test.
+	waitForSuccessor(t, cluster, leaderIdx, term)
 
 	// And it must be a real commit, visible on every surviving replica.
 	waitForReplication(t, cluster, trackers, 1, "post-loss", "committed", failoverTimeout)
