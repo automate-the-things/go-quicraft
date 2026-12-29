@@ -431,22 +431,28 @@ func TestAddNode_StaleConfigChangeIndexAddsNothing(t *testing.T) {
 	requireRole(t, h, isVoter(2), "after the add")
 }
 
+// leadsReady reports whether replica 1 leads shard 1 on h and has committed an
+// entry of its term. The leader refuses every membership change before that, so
+// being elected is not enough for a test that asks for one.
+func leadsReady(h *Host) bool {
+	leader, _, ready, err := h.ShardReadReady(1)
+	return err == nil && ready && leader == 1
+}
+
 // startLoneVoter starts shard 1 with one voter on a host without a transport.
 // Its election timeout is long, so a server that does not answer is waited for.
+// A leader steps down that long after a second voter stops answering, so a test
+// that needs it for longer keeps the stand-in of that voter running.
 func startLoneVoter(t *testing.T) *Host {
 	t.Helper()
 	h := newTestHost(t)
 	scfg := testShardConfig(1, 1)
-	scfg.CheckQuorum = config.BoolPtr(false)
 	scfg.ElectionRTT, scfg.HeartbeatRTT = 1000, 100
 	if err := h.StartShard(map[uint64]string{1: "127.0.0.1:5000"}, false, testCreateFunc, scfg); err != nil {
 		t.Fatalf("StartShard: %v", err)
 	}
-	if !waitUntil(addVoterWait, func() bool {
-		info, err := h.ShardInfo(1)
-		return err == nil && info.IsLeader
-	}) {
-		t.Fatal("the shard elected no leader")
+	if !waitUntil(addVoterWait, func() bool { return leadsReady(h) }) {
+		t.Fatal("the shard has no leader that takes a membership change")
 	}
 	return h
 }

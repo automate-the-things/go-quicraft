@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jeremyhahn/go-quicraft/pkg/config"
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 	"github.com/jeremyhahn/go-quicraft/pkg/sm"
 )
@@ -87,9 +88,10 @@ func (r *waitingRollback) waitClaimed(t *testing.T) {
 }
 
 // holdRollbacks makes each of the next n address rollbacks, in the order they
-// start, wait for its proceed. Later ones run through. The test ends the
-// proposals they belong to before it returns.
-func holdRollbacks(t *testing.T, n int) []*waitingRollback {
+// start, wait for its proceed. Later ones run through. They belong to calls on
+// h that add a voter, and the test cancels the context of those calls before it
+// returns.
+func holdRollbacks(t *testing.T, h *Host, n int) []*waitingRollback {
 	t.Helper()
 	held := make([]*waitingRollback, n)
 	gates := make([]chan struct{}, n)
@@ -109,6 +111,9 @@ func holdRollbacks(t *testing.T, n int) []*waitingRollback {
 		for _, r := range held {
 			r.proceed()
 		}
+		// A test that failed can leave a call behind that has yet to read the
+		// hook. Its context is canceled, so it ends.
+		h.voterAddWG.Wait()
 		testHookBeforePreRegisterRollback = nil
 	})
 	return held
@@ -142,24 +147,20 @@ func requireAddress(t *testing.T, h *Host, replica uint64, want, when string) {
 	}
 }
 
-// restartSingleVoterShard stops shard 1 and starts it again on its kept log.
-func restartSingleVoterShard(t *testing.T, h *Host) {
+// restartSingleVoterShard stops shard 1 and starts it again with scfg on its
+// kept log.
+func restartSingleVoterShard(t *testing.T, h *Host, scfg config.Config) {
 	t.Helper()
 	if err := h.StopShard(1); err != nil {
 		t.Errorf("StopShard: %v", err)
 		return
 	}
-	scfg := testSteadyShardConfig(1, 1)
 	if err := h.StartShard(map[uint64]string{1: "127.0.0.1:5000"}, false, testCreateFunc, scfg); err != nil {
 		t.Errorf("StartShard on the kept log: %v", err)
 		return
 	}
-	// The leader refuses a membership change until it has committed an entry of
-	// its new term, so being elected is not enough for the callers.
-	if !campaignUntilLeader(h, 1, addressOwnerWait) || !waitUntil(addressOwnerWait, func() bool {
-		leader, _, ready, err := h.ShardReadReady(1)
-		return err == nil && ready && leader == 1
-	}) {
+	if !campaignUntilLeader(h, 1, addressOwnerWait) ||
+		!waitUntil(addressOwnerWait, func() bool { return leadsReady(h) }) {
 		t.Errorf("the restarted shard was not a ready leader within %v", addressOwnerWait)
 	}
 }
@@ -207,7 +208,7 @@ func TestAddressOwner_LateRollbackLeavesRestartedShard(t *testing.T) {
 		var held *heldRollback
 		beforeNextDelivery(t, func() {
 			held = sweepAndHoldRollback(t, h, ns)
-			restartSingleVoterShard(t, h)
+			restartSingleVoterShard(t, h, testSteadyShardConfig(1, 1))
 			if err := h.SyncRequestAddObserver(ctx, 1, 2, addr, 0); err != nil {
 				t.Errorf("SyncRequestAddObserver on the restarted shard: %v", err)
 			}
@@ -233,15 +234,18 @@ func TestAddressOwner_LateRollbackLeavesRestartedShard(t *testing.T) {
 		}
 
 		// Replica 2 does not run, so neither promotion gets into the log: the
-		// stop ends the first, and the leader gives up on the second. Each
-		// waits with its rollback until its turn.
-		held := holdRollbacks(t, 2)
+		// stop ends the first, and the leader gives up on the second. It does
+		// so after one election timeout, which is minutes in the first shard,
+		// so that only the stop can end the first promotion, and a few
+		// milliseconds in the restarted one. Each waits with its rollback
+		// until its turn.
+		held := holdRollbacks(t, h, 2)
 		first, err := h.RequestAddNode(ctx, 1, 2, promoted, 0)
 		if err != nil {
 			t.Fatalf("RequestAddNode: %v", err)
 		}
 		defer first.Release()
-		restartSingleVoterShard(t, h)
+		restartSingleVoterShard(t, h, testShardConfig(1, 1))
 		held[0].waitClaimed(t)
 		requireAddress(t, h, 2, committed, "after the restart")
 
@@ -254,6 +258,9 @@ func TestAddressOwner_LateRollbackLeavesRestartedShard(t *testing.T) {
 		if _, err := first.Result(); err == nil {
 			t.Error("the promotion on the stopped incarnation succeeded, want an error")
 		}
+		// The leader may have given up on the second promotion by now. Its
+		// address is still there: the rollback that takes it back waits for
+		// held[1], and the call ends only after that rollback.
 		requireAddress(t, h, 2, promoted, "after the late rollback")
 		held[1].proceed()
 		if _, err := second.Result(); !errors.Is(err, ErrCatchUp) {
@@ -584,7 +591,7 @@ func TestAddressOwner_RemovalReleasesConnectionAfterRollback(t *testing.T) {
 	}
 
 	// Replica 2 does not run, so the promotion cannot get into the log.
-	held := holdRollbacks(t, 1)
+	held := holdRollbacks(t, h, 1)
 	promotion, err := h.RequestAddNodeWithIdentity(ctx, 1, 2, addr, identity, 0)
 	if err != nil {
 		t.Fatalf("RequestAddNodeWithIdentity: %v", err)
