@@ -13,8 +13,9 @@
 // limitations under the License.
 
 // Package logmemory measures the planned sizes of the log memory limits on
-// running hosts (#1464). It holds benchmarks only: each fills 1 GiB of log on
-// a host, so `make bench-log-memory` runs them and no test target does.
+// running hosts (#1464). Each benchmark fills 1 GiB of log on a host, so
+// `make bench-log-memory` runs them and no test target does. The one test checks
+// how the benchmarks count snapshot saves.
 package logmemory
 
 import (
@@ -24,6 +25,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"runtime"
 	"sync"
@@ -86,20 +88,26 @@ func TestMain(m *testing.M) {
 // errInjectedSave is what a SaveSnapshot returns while saves are failing.
 var errInjectedSave = errors.New("logmemory benchmark: snapshot save failed on purpose")
 
-// saveControl counts the snapshot saves of every shard on one host, and makes
-// them fail while fail is set. All fields are read and changed under mu.
+// saveControl counts the snapshot saves on one host, in total and for each
+// shard, and makes them fail while fail is set. All fields are read and changed
+// under mu.
 type saveControl struct {
-	mu    sync.Mutex
-	fail  bool
-	calls int
-	saved int
+	mu      sync.Mutex
+	fail    bool
+	calls   int
+	byShard map[uint64]int // the part of calls that each shard began
+	saved   int
 }
 
-// begin counts a save and returns the error it has to end with, if any.
-func (c *saveControl) begin() error {
+// begin counts a save of shard and returns the error it has to end with, if any.
+func (c *saveControl) begin(shard uint64) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.calls++
+	if c.byShard == nil {
+		c.byShard = make(map[uint64]int)
+	}
+	c.byShard[shard]++
 	if c.fail {
 		return errInjectedSave
 	}
@@ -113,12 +121,25 @@ func (c *saveControl) done() {
 	c.saved++
 }
 
-// setFail sets the flag and returns the number of saves begun before that.
-func (c *saveControl) setFail(fail bool) int {
+// setFail sets the flag and returns the saves each shard began before that.
+func (c *saveControl) setFail(fail bool) map[uint64]int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.fail = fail
-	return c.calls
+	return maps.Clone(c.byShard)
+}
+
+// begunSince returns the saves begun after setFail returned before: the most
+// that one shard began, and those of the whole host.
+func (c *saveControl) begunSince(before map[uint64]int) (busiest, host int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for shard, calls := range c.byShard {
+		n := calls - before[shard]
+		busiest = max(busiest, n)
+		host += n
+	}
+	return busiest, host
 }
 
 // counts returns the saves begun and those that wrote their snapshot.
@@ -130,7 +151,33 @@ func (c *saveControl) counts() (calls, saved int) {
 
 // lastValueSM is a state machine that holds the last command only, so the
 // memory a host uses is its log, and a snapshot is one value.
+// TestSaveControl_CountsSavesOfEachShard checks the counts the follower-down
+// benchmark judges: saves begun before the failure ended are left out, and the
+// saves of several shards are not added up into one shard's.
+func TestSaveControl_CountsSavesOfEachShard(t *testing.T) {
+	c := &saveControl{}
+	c.setFail(true)
+	for _, shard := range []uint64{1, 1, 1, 2} {
+		if err := c.begin(shard); !errors.Is(err, errInjectedSave) {
+			t.Fatalf("begin(%d) while saves fail = %v, want %v", shard, err, errInjectedSave)
+		}
+	}
+	before := c.setFail(false)
+	if busiest, host := c.begunSince(before); busiest != 0 || host != 0 {
+		t.Fatalf("begunSince with no new save = %d, %d, want 0, 0", busiest, host)
+	}
+	for _, shard := range []uint64{1, 2, 2, 3} {
+		if err := c.begin(shard); err != nil {
+			t.Fatalf("begin(%d) after saves stopped failing = %v", shard, err)
+		}
+	}
+	if busiest, host := c.begunSince(before); busiest != 2 || host != 4 {
+		t.Fatalf("begunSince = %d, %d, want 2 by one shard and 4 by the host", busiest, host)
+	}
+}
+
 type lastValueSM struct {
+	shard uint64
 	saves *saveControl
 	last  []byte
 }
@@ -152,7 +199,7 @@ func (s *lastValueSM) Lookup(context.Context, interface{}) (interface{}, error) 
 }
 
 func (s *lastValueSM) SaveSnapshot(_ context.Context, w io.Writer, _ <-chan struct{}) error {
-	if err := s.saves.begin(); err != nil {
+	if err := s.saves.begin(s.shard); err != nil {
 		return err
 	}
 	if _, err := w.Write(s.last); err != nil {
@@ -262,7 +309,7 @@ func (h *benchHost) startShard(b *testing.B, shardID, replicaID uint64, members,
 		MemberIdentities: identities,
 	}
 	cfg.SetDefaults()
-	create := func(_, _ uint64) interface{} { return &lastValueSM{saves: h.saves} }
+	create := func(shard, _ uint64) interface{} { return &lastValueSM{shard: shard, saves: h.saves} }
 	if err := h.StartShard(members, false, create, cfg); err != nil {
 		b.Fatalf("StartShard shard=%d replica=%d: %v", shardID, replicaID, err)
 	}
@@ -461,8 +508,9 @@ const (
 	// failedSaves is how many saves must fail on the full leader, with
 	// writes still refused, before the cause ends.
 	failedSaves = 3
-	// maxResumeSaves is how many saves may begin after the cause ended
-	// before a write must be accepted.
+	// maxResumeSaves is how many saves one shard may begin after the cause
+	// ended before a write must be accepted. Each shard waits for its own next
+	// retry, so the saves of the whole host are not limited.
 	maxResumeSaves = 2
 )
 
@@ -549,7 +597,8 @@ func (c *downCluster) fill(b *testing.B) int64 {
 // fails. It fails unless the leader refuses proposals at the host limit and
 // goes on refusing them while saves fail, no host passes the limit by more
 // than the proposals already admitted and Raft's own entries, and a write is
-// accepted within two saves of the end of the failure.
+// accepted before any shard of its host began more than two saves after the end
+// of the failure.
 func BenchmarkLogMemory_FollowerDownSnapshotsFailing(b *testing.B) {
 	for range b.N {
 		b.StopTimer()
@@ -630,25 +679,26 @@ func runFollowerDown(b *testing.B) {
 		}
 	}
 
+	atEnd := make(map[*benchHost]map[uint64]int, len(c.live))
 	for _, h := range c.live {
-		before[h] = h.saves.setFail(false)
+		atEnd[h] = h.saves.setFail(false)
 	}
 	ended := time.Now()
-	resumeSaves := 0
+	var shardSaves, hostSaves int
 	waitFor(b, "a write is accepted after saves stopped failing", func() bool {
 		h := c.leader(probe)
 		if h == nil {
 			return false
 		}
-		calls, _ := h.saves.counts()
+		busiest, total := h.saves.begunSince(atEnd[h])
 		on, accepted, busy := c.try(probe, cmd)
 		if on != h {
 			return false
 		}
-		resumeSaves = calls - before[h]
-		if (accepted || busy) && resumeSaves > maxResumeSaves {
-			b.Fatalf("%d saves began after saves stopped failing before a write was accepted, want at most %d (accepted now: %t, %d log bytes held)",
-				resumeSaves, maxResumeSaves, accepted, h.log.read())
+		shardSaves, hostSaves = busiest, total
+		if (accepted || busy) && shardSaves > maxResumeSaves {
+			b.Fatalf("one shard began %d saves after saves stopped failing before a write was accepted, want at most %d (%d saves on the host in %.2fs, accepted now: %t, %d log bytes held)",
+				shardSaves, maxResumeSaves, hostSaves, time.Since(ended).Seconds(), accepted, h.log.read())
 		}
 		return accepted
 	})
@@ -660,9 +710,10 @@ func runFollowerDown(b *testing.B) {
 	b.ReportMetric(rate(written, filled), "MiB/s")
 	b.ReportMetric(float64(peak)/mib, "peak-log-MiB")
 	b.ReportMetric(resumed.Seconds(), "s-to-resume")
-	b.ReportMetric(float64(resumeSaves), "saves-to-resume")
-	b.Logf("%d shards on 3 hosts, one stopped: refused after %d MiB in %.1fs (%.1f MiB/s), peak of the log bytes %.1f MiB, %d proposals with no known result; writes resumed %.2fs and %d saves after saves stopped failing",
-		downShards, written/mib, filled.Seconds(), rate(written, filled), float64(peak)/mib, c.unresolved.Load(), resumed.Seconds(), resumeSaves)
+	b.ReportMetric(float64(shardSaves), "shard-saves-to-resume")
+	b.ReportMetric(float64(hostSaves), "host-saves-to-resume")
+	b.Logf("%d shards on 3 hosts, one stopped: refused after %d MiB in %.1fs (%.1f MiB/s), peak of the log bytes %.1f MiB, %d proposals with no known result; the first write was accepted %.2fs after saves stopped failing, with at most %d saves begun by one shard and %d by the host",
+		downShards, written/mib, filled.Seconds(), rate(written, filled), float64(peak)/mib, c.unresolved.Load(), resumed.Seconds(), shardSaves, hostSaves)
 
 	// A host counts the entries the other leader admitted too, but every
 	// acknowledged entry is on both, so what one holds beyond the other is in
