@@ -364,6 +364,34 @@ func Drive(
 	readMembership func(context.Context) (*quicraft.Membership, error),
 	confirm Confirm,
 ) error {
+	return drive(desc, budget, attempt, readMembership, confirm, IsRetryable)
+}
+
+// DriveVoterAdd is Drive for the add of a voter. It also makes the call again
+// when the leader gave up on a server that did not catch up in time
+// (quicraft.ErrCatchUp): the server is an observer then, and the next call goes
+// on from there.
+func DriveVoterAdd(
+	desc string,
+	budget time.Duration,
+	attempt func(context.Context) error,
+	readMembership func(context.Context) (*quicraft.Membership, error),
+	confirm Confirm,
+) error {
+	return drive(desc, budget, attempt, readMembership, confirm, func(err error) bool {
+		return IsRetryable(err) || errors.Is(err, quicraft.ErrCatchUp)
+	})
+}
+
+// drive is Drive with the errors after which it asks again.
+func drive(
+	desc string,
+	budget time.Duration,
+	attempt func(context.Context) error,
+	readMembership func(context.Context) (*quicraft.Membership, error),
+	confirm Confirm,
+	retryable func(error) bool,
+) error {
 	deadline := time.Now().Add(budget)
 	var lastErr error
 	submitted := false
@@ -400,7 +428,7 @@ func Drive(
 			}
 		}
 
-		if !IsRetryable(err) && (!submitted || seen) {
+		if !retryable(err) && (!submitted || seen) {
 			return &FailedError{Desc: desc, Err: err}
 		}
 		lastErr = err
@@ -495,7 +523,7 @@ func TryAddNode(resolve proposer.Resolver, shardID, replicaID uint64, addr, iden
 		return h.SyncRequestAddNodeWithIdentity(ctx, shardID, replicaID, addr, identity, 0) //quicraft:direct-config-change the single attempt Drive is built from
 	})
 	desc := fmt.Sprintf("SyncRequestAddNodeWithIdentity(replica=%d, addr=%s)", replicaID, addr)
-	return Drive(desc, budget, attempt, read, PromoteNodeLanded(replicaID, addr))
+	return DriveVoterAdd(desc, budget, attempt, read, PromoteNodeLanded(replicaID, addr))
 }
 
 // TryAddObserver adds replicaID as a non-voting observer at addr, committing
@@ -522,7 +550,7 @@ func TryPromoteNode(resolve proposer.Resolver, shardID, replicaID uint64, addr, 
 		return h.SyncRequestAddNodeWithIdentity(ctx, shardID, replicaID, addr, identity, 0) //quicraft:direct-config-change the single attempt Drive is built from
 	})
 	desc := fmt.Sprintf("SyncRequestAddNodeWithIdentity(promote replica=%d, addr=%s)", replicaID, addr)
-	return Drive(desc, budget, attempt, read, PromoteNodeLanded(replicaID, addr))
+	return DriveVoterAdd(desc, budget, attempt, read, PromoteNodeLanded(replicaID, addr))
 }
 
 // TryDeleteNode removes replicaID through whichever replica leads shardID at
