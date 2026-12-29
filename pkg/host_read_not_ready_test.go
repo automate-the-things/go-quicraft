@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/x509"
 	"errors"
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -40,40 +41,19 @@ func (d *dropTypeDeliverer) DeliverMessage(shardID uint64, msg proto.Message) bo
 	return d.engineDeliverer.DeliverMessage(shardID, msg)
 }
 
-// steadyElectionRTT is the ElectionRTT of the filtered clusters, and
-// steadyElectionTimeout the same in wall-clock time: one second, long enough
-// that a loaded machine does not start an election in the middle of a check.
-const (
-	steadyElectionRTT     = 100
-	steadyElectionTimeout = steadyElectionRTT * transferRTTMillis * time.Millisecond
-)
+// filteredElectionTimeout is the election timeout steadyElections sets, in
+// wall-clock time.
+const filteredElectionTimeout = closeHandoffElectionRTT * transferRTTMillis * time.Millisecond
 
-func steadyElections(cfg *config.Config) { cfg.ElectionRTT = steadyElectionRTT }
-
-// filterGate is a peer verifier that accepts every peer once installed is
-// closed. A host's transport runs before NewHost returns, so a test replaces
-// msgHandler.engine while the receive path could already read it. Every
-// connection passes Verify before the host reads a message from it, so
-// closing installed after the last write orders that write before every read.
-type filterGate struct{ installed chan struct{} }
-
-func newFilterGate() *filterGate { return &filterGate{installed: make(chan struct{})} }
-
-func (g *filterGate) Prove(context.Context, []byte) ([]byte, error) {
-	return []byte("filter gate"), nil
-}
-
-func (g *filterGate) Verify(ctx context.Context, _ []*x509.Certificate, _, _ []byte) error {
-	select {
-	case <-g.installed:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
+// steadyElections sets an election timeout of one second, long enough that a
+// loaded machine does not start an election in the middle of a check.
+func steadyElections(cfg *config.Config) { cfg.ElectionRTT = closeHandoffElectionRTT }
 
 // newDropTypeCluster is a filteredCluster with a dropTypeDeliverer in front of
-// every host's engine, armed with dropType before any shard starts.
+// every host's engine, armed with dropType before any shard starts. The shard's
+// election timeout is closeHandoffElectionRTT, one second: its tests need a
+// leader that stays, and with the default of 100ms a stall of a loaded machine
+// elects another one.
 func newDropTypeCluster(t *testing.T, dropType uint64) (*transferCluster, []*dropTypeDeliverer) {
 	t.Helper()
 	drops := make([]*dropTypeDeliverer, 3)
@@ -85,6 +65,74 @@ func newDropTypeCluster(t *testing.T, dropType uint64) (*transferCluster, []*dro
 	return c, drops
 }
 
+// leadershipMoved reports whether any replica's Raft names another leader or
+// term than the given pair. It asks Raft and not the host's view: the view is
+// updated after Raft has refused the reads of a lost leadership, so right after
+// such a refusal it can still name the old leader.
+func (c *transferCluster) leadershipMoved(leaderID, term uint64) bool {
+	for _, h := range c.hosts {
+		if id, tm := h.engine.GetNode(transferShard).LeaderAndTerm(); id != leaderID || tm != term {
+			return true
+		}
+	}
+	return false
+}
+
+// readWithLeaderUnmoved does a SyncRead on the host reader picks for the agreed
+// leader and returns its duration and error. A read during which the leader or
+// the term changed says nothing about a leader that stays, so it is repeated,
+// for up to transferWait. Every other read is returned, whatever its error: an
+// ErrNotLeader from a replica that all still name as leader in the same term is
+// a wrong answer. So is a served read, with or without a change.
+func (c *transferCluster) readWithLeaderUnmoved(reader func(leaderID uint64) *Host, ttl time.Duration) (time.Duration, error) {
+	c.t.Helper()
+	for deadline := time.Now().Add(transferWait); ; {
+		leaderID, term := c.agreedLeader(transferWait)
+		ctx, cancel := context.WithTimeout(context.Background(), ttl)
+		start := time.Now()
+		_, err := reader(leaderID).SyncRead(ctx, transferShard, []byte("absent"))
+		took := time.Since(start)
+		cancel()
+		if readServed(err) || !c.leadershipMoved(leaderID, term) {
+			return took, err
+		}
+		if time.Now().After(deadline) {
+			c.t.Fatalf("the leader changed during every read for %v, last error: %v", transferWait, err)
+		}
+	}
+}
+
+// readServed reports whether err is the outcome of a served read: an answer
+// about the key, present or not.
+func readServed(err error) bool {
+	var absent *kv.KeyNotFoundError
+	return err == nil || errors.As(err, &absent)
+}
+
+// handlerGate is a PeerVerifier that accepts every peer, but only once it is
+// closed. A transport runs the verifier on a connection before it reads the
+// first message from it, so a write to a host's message handler made before
+// the close happens before every read of the handler by a receive goroutine.
+// Every host of a cluster needs one: a peer without a verifier sends no proof.
+type handlerGate chan struct{}
+
+func (g handlerGate) wait(ctx context.Context) error {
+	select {
+	case <-g:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("the message handlers were not in place in time: %w", ctx.Err())
+	}
+}
+
+func (g handlerGate) Prove(ctx context.Context, _ []byte) ([]byte, error) {
+	return []byte("in place"), g.wait(ctx)
+}
+
+func (g handlerGate) Verify(ctx context.Context, _ []*x509.Certificate, _, _ []byte) error {
+	return g.wait(ctx)
+}
+
 // newFilteredCluster is newTransferCluster with every host's inbound Raft
 // messages delivered to filter's result instead of the host's engine, and
 // each shard's configuration passed through configure when it is not nil.
@@ -92,7 +140,6 @@ func newFilteredCluster(t *testing.T, filter func(i int, eng engineDeliverer) en
 	configure func(*config.Config)) *transferCluster {
 	t.Helper()
 	leaves := testpki.NewCA(t).Leaves(t, 3)
-	gate := newFilterGate()
 	c := &transferCluster{t: t}
 	t.Cleanup(func() {
 		for _, h := range c.hosts {
@@ -101,6 +148,7 @@ func newFilteredCluster(t *testing.T, filter func(i int, eng engineDeliverer) en
 	})
 	members := make(map[uint64]string, 3)
 	ids := make(map[uint64]string, 3)
+	gate := make(handlerGate)
 	for i := range 3 {
 		h, err := NewHost(config.HostConfig{
 			WALDir:          t.TempDir(),
@@ -118,9 +166,11 @@ func newFilteredCluster(t *testing.T, filter func(i int, eng engineDeliverer) en
 		c.hosts = append(c.hosts, h)
 		members[uint64(i+1)] = h.RaftAddress()
 		ids[uint64(i+1)] = h.NodeIdentity()
+		// The gate is still shut, so no receive goroutine has got as far as
+		// reading the handler's engine.
 		h.msgHandler.engine = filter(i, h.msgHandler.engine)
 	}
-	close(gate.installed)
+	close(gate)
 	for i, h := range c.hosts {
 		scfg := testShardConfig(transferShard, uint64(i+1))
 		scfg.MemberIdentities = ids
@@ -142,9 +192,7 @@ func awaitSyncReadServed(t *testing.T, h *Host, what string) {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
 		_, err = h.SyncRead(ctx, transferShard, []byte("absent"))
-		// An answer about the key, present or not, is a served read.
-		var absent *kv.KeyNotFoundError
-		return err == nil || errors.As(err, &absent)
+		return readServed(err)
 	}) {
 		t.Fatalf("%s: SyncRead was never served, last error: %v", what, err)
 	}
@@ -158,18 +206,13 @@ func awaitSyncReadServed(t *testing.T, h *Host, what string) {
 // follower's caller sees as the same error.
 func TestHost_SyncRead_NewLeaderNotReady_PublicError(t *testing.T) {
 	c, drops := newDropTypeCluster(t, proto.Replicate)
-	leaderID, _ := c.agreedLeader(transferWait)
-	readers := map[string]*Host{
-		"leader":   c.hosts[leaderID-1],
-		"follower": c.hosts[leaderID%3],
+	readers := map[string]func(leaderID uint64) *Host{
+		"leader":   func(leaderID uint64) *Host { return c.hosts[leaderID-1] },
+		"follower": func(leaderID uint64) *Host { return c.hosts[leaderID%3] },
 	}
 	const readTTL = 3 * time.Second
-	for name, h := range readers {
-		ctx, cancel := context.WithTimeout(context.Background(), readTTL)
-		start := time.Now()
-		_, err := h.SyncRead(ctx, transferShard, []byte("absent"))
-		took := time.Since(start)
-		cancel()
+	for name, reader := range readers {
+		took, err := c.readWithLeaderUnmoved(reader, readTTL)
 		if !errors.Is(err, ErrReadIndexNotReady) {
 			t.Errorf("SyncRead on the %s before a commit in the term: err = %v, want ErrReadIndexNotReady", name, err)
 			continue
@@ -187,8 +230,9 @@ func TestHost_SyncRead_NewLeaderNotReady_PublicError(t *testing.T) {
 		}
 		d.dropType.Store(notDropping)
 	}
-	for name, h := range readers {
-		awaitSyncReadServed(t, h, name+" after replication resumed")
+	leaderID, _ := c.agreedLeader(transferWait)
+	for name, reader := range readers {
+		awaitSyncReadServed(t, reader(leaderID), name+" after replication resumed")
 	}
 
 	assertForwardedReadRefused(t, c, drops)
@@ -223,7 +267,7 @@ func assertForwardedReadRefused(t *testing.T, c *transferCluster, drops []*dropT
 		if err = c.hosts[leaderID-1].RequestLeaderTransfer(ctx, transferShard, target); err != nil {
 			return false
 		}
-		if !waitUntil(steadyElectionTimeout, func() bool { return drops[target-1].dropped.Load() != lost }) {
+		if !waitUntil(filteredElectionTimeout, func() bool { return drops[target-1].dropped.Load() != lost }) {
 			err = errors.New("no TimeoutNow reached the transfer target")
 			return false
 		}

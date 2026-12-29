@@ -422,11 +422,19 @@ type chunkMemoryRejection struct {
 func (sr *snapshotReceiver) reserveChunkMemory(peerKey string, n int64) *chunkMemoryRejection {
 	if remaining := sr.memoryBudget.Add(-n); remaining < 0 {
 		sr.memoryBudget.Add(n)
-		return &chunkMemoryRejection{detail: "receive memory budget exhausted", budget: sr.maxMemory}
+		return &chunkMemoryRejection{
+			detail: "receive memory budget exhausted: raise TransportConfig.MaxSnapshotReceiveMemory",
+			budget: sr.maxMemory,
+		}
 	}
 	if !sr.reservePeerMemory(peerKey, n) {
 		sr.memoryBudget.Add(n)
-		return &chunkMemoryRejection{detail: "per-peer receive memory budget exhausted", budget: sr.maxPerPeerMemory}
+		return &chunkMemoryRejection{
+			detail: "per-peer receive memory budget exhausted: one peer may use only " +
+				"its share, ceil(n/2)/n of TransportConfig.MaxSnapshotReceiveMemory for " +
+				"n = MaxConcurrentSnapshotReceives; raise MaxSnapshotReceiveMemory",
+			budget: sr.maxPerPeerMemory,
+		}
 	}
 	return nil
 }
@@ -535,9 +543,10 @@ func cancelSnapshotReadOnStop(stream *quic.Stream, stopC <-chan struct{}) func()
 // receiveSnapshot processes a snapshot stream. It enforces the concurrency
 // semaphore, registers the epoch for in-flight protection, and delegates
 // to receiveChunks for the actual I/O. The epoch is the snapshot header's
-// Epoch field, the barrier epoch the snapshot was saved under. When the
-// epoch is 0 (no encryption) or no tracker is set, in-flight tracking is
-// skipped.
+// Epoch field, the barrier epoch of the streamed bytes, which every current
+// sender sets to 0: it streams plaintext inside TLS, and the receiver encrypts
+// under its own barrier and records its own epoch (see HandleSnapshot). When
+// the epoch is 0 or no tracker is set, in-flight tracking is skipped.
 func (sr *snapshotReceiver) receiveSnapshot(stream *quic.Stream, hdr *SnapshotHeader, peerKey string, peer PeerAuth, stopC <-chan struct{}) {
 	// Atomically register this receive operation. TryAdd returns false
 	// if Stop() has already initiated shutdown, preventing the race

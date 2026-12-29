@@ -2,7 +2,7 @@
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg/session.go`,
 > `pkg/internal/session`, and the session fields of `pkg/proto` ·
-> Last verified: 2026-12-23
+> Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 Client sessions give at-most-once proposal delivery by tracking
@@ -46,8 +46,9 @@ the same with owner 0):
 
 `RegisterSession(ctx, session)` does steps 1 and 3-6 for a caller-built session,
 keeping its client ID. A zero client ID, or `sm.ResultSessionExpired`, returns
-`*SessionError` wrapping `ErrInvalidSession`. On a witness every registration
-returns `ErrInvalidOperation` and nothing is proposed.
+`*SessionError` wrapping `ErrInvalidSession`. On a witness replica, or on one
+the membership lists as a witness, every registration returns
+`ErrInvalidOperation` and nothing is proposed.
 
 A proposal that is already cancelled when submitted is refused before an entry
 is built. One cancelled while it waits can still be applied: the error reports
@@ -56,7 +57,7 @@ is built. One cancelled while it waits can still be applied: the error reports
 ### Proposals
 
 `ProposeWithSession(ctx, session, cmd)` checks, in order: a context already
-done (`ErrCanceled`/`ErrTimeout`), closed host, draining, nil session, shard, witness (`ErrInvalidOperation`), disk state
+done (`ErrCanceled`/`ErrTimeout`), closed host, draining, nil session, shard, witness or listed as one (`ErrInvalidOperation`), disk state
 machine, `ValidForProposal` (`ErrInvalidSession`), disk full, paused shard
 (`ErrShardPaused`), sealed barrier (`ErrBarrierSealed`), entry size, known leader. It then reserves the session's series and proposes
 `Entry{Cmd, ClientID, SeriesID, RespondedTo}`.
@@ -98,9 +99,10 @@ reservation (the series number, 0 when idle):
 
 `CloseSession(ctx, shardID, session)` refuses a disk state machine shard, a nil
 session (`ErrInvalidOperation`) and a session failing `ValidForSessionOp`
-(no-op or wrong shard: `ErrInvalidSession`). It then sets the series to
-`SeriesIDForUnregister` and proposes, returning the `RequestState`. Every
-replica removes the session, its cached responses and its owner slot.
+(no-op or wrong shard: `ErrInvalidSession`). On a witness replica, or on one
+the membership lists as a witness, it returns `ErrInvalidOperation` and leaves
+the session as it was. Otherwise it sets the series to `SeriesIDForUnregister`
+and proposes, returning the `RequestState`. Every replica removes the session, its cached responses and its owner slot.
 
 ## Sentinels and entry detection
 

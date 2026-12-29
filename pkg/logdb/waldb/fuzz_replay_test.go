@@ -39,8 +39,9 @@ import (
 // membership maps inside a snapshot record. Every target but
 // FuzzReplayMapBounds is seeded from committed golden fixtures of the current
 // format and the same bytes cut one short. The other seeds are:
-//   - FuzzReplayRecord: each golden record with one trailing byte, an empty
-//     record, a record of an unknown type, and an entry batch of many node keys.
+//   - FuzzReplayRecord: each golden record with one trailing byte, a relocation
+//     record with an unknown flag bit, an empty record, a record of an unknown
+//     type, and an entry batch of many node keys.
 //   - FuzzParseCompactionFloors and FuzzParseRetiredRegistry: the fixture with
 //     a changed checksum, and an empty file.
 //   - FuzzReadWALFormat: the fixture with one trailing byte, with a block size
@@ -139,6 +140,7 @@ var replayErrors = []error{
 	ErrUnsupportedMembershipVersion,
 	ErrTruncatedBootstrapRecord,
 	ErrTruncatedCompactionRecord,
+	ErrTruncatedRelocateRecord,
 	errMalformedLogHoldRecord,
 	ErrUnknownPayloadType,
 }
@@ -153,9 +155,13 @@ func FuzzReplayRecord(f *testing.F) {
 	for _, name := range []string{
 		"record-entries.bin", "record-state.bin", "record-snapshot.bin",
 		"record-bootstrap.bin", "record-compact.bin", "record-log-hold.bin",
+		"record-relocate.bin",
 	} {
 		addSeedVariants(f, golden.Load(f, name))
 	}
+	unknownFlag := slices.Clone(golden.Load(f, "record-relocate.bin"))
+	unknownFlag[1+24] |= relocateFlagBootstrap << 1 // the flags byte follows the type and three uint64s
+	f.Add(unknownFlag)
 	f.Add([]byte{})
 	f.Add([]byte{0xFF})
 	f.Add(distinctKeyBatch(256))

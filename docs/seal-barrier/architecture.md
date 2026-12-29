@@ -238,8 +238,9 @@ deployments you are in:
 
 `(nil, nil)` is correct and intended, not an unimplemented stub.
 `SoftwareStrategy` returns it. `NoneStrategy` does not: it returns a non-nil
-identity encryptor, and a strategy with the ID `StrategyNone` that returns nil
-is refused by `Unseal` with `ErrNoBarrierEncryptor`.
+pass-through encryptor, which adds an 8-byte zero epoch prefix and encrypts
+nothing, and a strategy with the ID `StrategyNone` that returns nil is refused
+by `Unseal` with `ErrNoBarrierEncryptor`.
 
 Delegation is total. A non-nil encryptor bypasses epoch DEK derivation, the
 `[epoch][algID]` header, the nonce-reuse tracker, the SP 800-38D invocation
@@ -333,31 +334,33 @@ A MAC cannot detect replay: an attacker with write access can restore an older,
 genuinely-MACed copy. Only state the attacker cannot roll back in the same step
 catches that, and the barrier holds none; the embedder does.
 `BarrierConfig.MinEpoch` is that floor, and the effective floor is
-`max(MinEpoch, b.epoch)`. Set it to the barrier's current epoch, read from a
+`max(MinEpoch, verified)`, where `verified` is the highest epoch a root key has
+verified in this process: the one `Initialize` set, one whose `StateMAC` was
+checked, or one a finished rotation installed. An epoch loaded into a sealed
+barrier and not yet checked does not raise it. Set `MinEpoch` to the barrier's
+current epoch, read from a
 record the attacker cannot roll back in the same step as the sealed blob, and
 raise that record durably and only ever upward, never lower it: `CurrentEpoch`
-after `Initialize` of a fresh barrier is its first value, and after every
-rotation the value `Rotate` returns is the epoch to raise it to, but only from
-a `Rotate` whose starting epoch was established independently of the blob: by
-`Initialize`, or by an `Unseal` of the state in hand with no
-`SetSealedRootKey` since. `SetSealedRootKey` on an unsealed barrier (a live
-reload) adopts the blob's epoch without verifying its `StateMAC`, which only
-`Unseal` checks, and a `Rotate` from that epoch, the host's scheduled or
-threshold rotation included, persists its successor with a valid MAC, so
-raising the record from that return value can make the genuine recovery blob
-unloadable. That value is
-not a trusted floor: `rotateLocked` takes `b.epoch + 1` and derives its DEK
+after `Initialize` of a fresh barrier is its first value, and after that it is
+raised only from `BarrierConfig.VerifiedEpochHook`, to which the barrier reports
+the new epoch of every finished rotation, the host's own included. The hook
+reports nothing after an `Unseal`, the rotation `Unseal` makes at a restart
+included ([contract](engineering.md#5-persistence)). Every rotation starts from
+a verified epoch: an unsealed barrier takes no blob its loaded root key does not
+verify, and refuses it with `ErrLiveReloadKeyChange`. The reported epoch is
+still not a trusted floor: `rotateLocked` takes `b.epoch + 1` and derives its DEK
 from the loaded blob's root key and salt, so after a replayed blob unseals,
 `Rotate` can name an epoch whose key the node already used, and raising the
 record does not detect or undo a replay at or above the floor. A replayed
 blob at or above `MinEpoch` authenticates and unseals, so the epoch read after
 `Unseal`, including the successor its restart rotation installs, can derive
 from that blob: after `Unseal` it must not raise the record beyond what it
-already holds. Known limit (tracked in #1659): the barrier cannot tell an
+already holds. Known limit: the barrier cannot tell an
 honest restart from a replay at or above the floor, so after a restart the
 floor stays where the record holds it until the next `Rotate`; and the
-`StatePersister` can be handed an epoch that unseal has not verified, so it
-must not raise the record from what it receives. Do not derive it from the epochs live WAL
+`StatePersister` is handed the stored blob's unverified epoch when a failed
+unseal is counted, so it must not raise the record from what it receives. Do not
+derive the record from the epochs live WAL
 segments or retained snapshots reference, such as the engine's global
 safe-purge floor: that is the value for `PurgeEpochsBefore`, it lags the current
 epoch, and every replayed sealed state at or above it is accepted.
@@ -365,9 +368,11 @@ epoch, and every replayed sealed state at or above it is accepted.
 ### The load-generation fence: detecting a competing claim
 
 `LoadGeneration` counts how many times a blob has been claimed. `Initialize`
-stamps 1; every `Unseal` that can persist writes `LoadGeneration+1` before the
-barrier will encrypt. A barrier later handed a blob naming a higher generation
-marks itself permanently superseded and refuses `Encrypt`, `Rotate`,
+stamps 1; every `Unseal` that can persist writes a generation one above both the
+blob's and the highest this barrier has held, before the barrier will encrypt. A
+live reload of a verified blob below the claim is persisted with the claimed
+generation before it is adopted. A barrier later handed a blob naming a higher
+generation marks itself permanently superseded and refuses `Encrypt`, `Rotate`,
 `PurgeEpochsBefore` and `Reset`; `Decrypt` is unaffected, and it cannot launder
 the state by sealing and unsealing again. The winner's state is deliberately not
 adopted: picking up the winner's epoch would make this instance a second writer

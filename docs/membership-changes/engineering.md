@@ -3,7 +3,7 @@
 > **Status: NORMATIVE** · Scope: go-quicraft membership: `pkg/membership.go`,
 > the `Host` replica methods, `proto.ConfigChange`, `proto.Membership`,
 > `config.WitnessConfig`, and the membership half of `pkg/internal/raft` ·
-> Last verified: 2026-12-23
+> Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 > Go blocks are excerpts: abridged from the source they describe, they do not
 > compile on their own.
@@ -57,7 +57,19 @@ is uncommitted returns `ErrPendingConfigChange`, which the Host reports as
 `quicraft.ErrRejected` (retryable: nothing entered the log). This prevents two
 overlapping config change entries, which could produce two disjoint majorities.
 
-The authoritative test is `raftLog.confChangeIndex > raftLog.processed`
+A leader also refuses every config change until it has committed an entry of its
+own term (`hasCommittedEntryAtCurrentTerm`), the author's correction to PhD 4.1.
+An unfinished change of an earlier term may be on servers this leader has not
+heard from; once an entry of its term is committed, no server without that entry
+can win an election and finish the old change. The no-op a leader appends when
+it is elected is that entry, so the wait is one round of replication. The
+condition covers every `EntryConfigChange`, local or forwarded, including the
+witness policy and the leader's own wire-version switch, which it proposes again
+later. The refusal is `ErrConfigChangeLeaderNotReady`, which wraps
+`ErrPendingConfigChange`, so the Host reports `quicraft.ErrRejected` for it too.
+Both refusals are per entry: the rest of the batch is appended.
+
+For an earlier change that is unfinished, the authoritative test is `raftLog.confChangeIndex > raftLog.processed`
 (`hasConfigChangeToApply`), and `r.pendingConfigChange` is a cached view of it
 that `handleLeaderPropose` re-derives UNCONDITIONALLY on every proposal. A
 guarded form (`if r.pendingConfigChange`) could only relax the flag, never
@@ -135,15 +147,16 @@ membership and the marker, and nothing else does:
 
 | Method | Called from | Effect |
 |---|---|---|
-| `advanceConfigFold(to, batch)` | `processConfigChanges` (commit), `SetProcessedIndex` (start), `resolveStaleStartupConfig` (campaign), `retryConfigFold` (tick) | The only method that moves the marker forward. It starts at marker + 1, takes entries from the committed batch where the batch holds them and reads the rest from the log, and stops at the first entry it cannot get. `to` is cut to the commit index |
+| `advanceConfigFold(to, batch)` | `processConfigChanges` (commit), `SetProcessedIndex` (start), `resolveStaleStartupConfig` (campaign), `retryConfigFold` (a tick after a refused snapshot save, a heartbeat after a failed read) | The only method that moves the marker forward. It starts at marker + 1, takes entries from the committed batch where the batch holds them and reads the rest from the log, and stops at the first entry it cannot get. `to` is cut to the commit index |
 | `rebaseConfigFold(membership, index)` | `NewPeer`, an adopted snapshot | Replaces both, and drops a campaign view |
 
 - Entries at or below the marker are skipped, so every config entry is offered
   to the membership once. The bootstrap entry at index 1 is folded once.
 - A gap is not an answer. A read error, an empty read, a "compacted" read and
   an entry returned out of order all stop the fold with the marker below the
-  gap. No error is raised: the next tick, commit batch or campaign reads the
-  gap again. `SetProcessedIndex` records an unread gap in `UnfoldedConfig`.
+  gap. No error is raised: the next commit batch or campaign reads the
+  gap again, and so does a heartbeat after a failed read, or the next tick after
+  a snapshot save was refused because the fold is behind. `SetProcessedIndex` records an unread gap in `UnfoldedConfig`.
 - **The base at start** is the snapshot's index when the recovered membership
   is the snapshot's, otherwise the membership's `ConfigChangeID` (0 for the
   bootstrap membership, so the fold starts at index 1). It is never above the
@@ -314,8 +327,8 @@ replica restarted after its promotion committed, from a base that still lists it
 as an observer, folds the committed tail when its election timer fires and then
 campaigns as a voter. A replica seeded as a voter from the `StartShard` members
 map (see Convergent Apply below) is likewise brought back to observer by
-that fold before it can campaign, and every voter independently refuses to grant
-a vote to a candidate it lists as an observer.
+that fold before it can campaign. That is the only guard: a voter does not look
+at the candidate's role when it votes.
 
 **Demotion** (a voter listed as an observer) cannot be asked of a live voter
 (`validateAddNonVoting` refuses an existing member), but a snapshot, or a

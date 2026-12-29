@@ -43,7 +43,8 @@ BENCH_FILTER="${BENCH_FILTER:-.}"
 BENCH_ROUNDS="${BENCH_ROUNDS:-8}"
 
 # Fixed iteration count. MUST end in 'x'. A duration (e.g. "1s") is rejected:
-# see the header comment, point 4.
+# it lets the two sides run different iteration counts, so the samples would
+# not be comparable.
 BENCH_ITERS="${BENCH_ITERS:-100000x}"
 
 # Per-invocation test binary timeout.

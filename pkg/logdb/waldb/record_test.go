@@ -178,7 +178,7 @@ func TestDecodeBadTypeInRecord(t *testing.T) {
 	buf[6] = 0
 	copy(buf[recordHeaderSize:], data)
 
-	// Compute CRC over [type][data].
+	// Compute CRC over [type][durability sequence][generation start][data].
 	crc := crc32Checksum(buf[6 : recordHeaderSize+len(data)])
 	binary.LittleEndian.PutUint32(buf[0:4], crc)
 	binary.LittleEndian.PutUint16(buf[4:6], uint16(len(data)))
@@ -245,14 +245,13 @@ func crc32Checksum(data []byte) uint32 {
 // The other ErrCorruptedRecord tests reach it through the FRAMING checks — a
 // buffer shorter than a header, and a length field pointing past the buffer —
 // which are reached before the checksum is ever computed. Neither exercises the
-// CRC comparison, so the whole reason the checksum exists had no unit-level
-// test at all: replacing the comparison with `computed != computed` would have
-// left this file green.
+// CRC comparison: replacing it with `computed != computed` would leave both of
+// them green.
 //
 // Every byte of the checksummed region is flipped in turn, so the test also
 // pins WHAT the CRC covers. The header's own length and CRC fields sit outside
 // it (a flip there is caught by the framing checks or by the comparison itself),
-// but type, durability sequence and payload must every one of them be inside:
+// but type, durability sequence, generation start and payload must every one of them be inside:
 // a durability sequence outside the covered region could be flipped to move a
 // record into another generation, which is exactly the evidence recovery uses
 // to decide whether truncating destroys acknowledged data.
@@ -267,7 +266,7 @@ func TestDecodeRecord_CRCMismatch(t *testing.T) {
 		t.Fatalf("fixture: the intact record does not decode: %v", err)
 	}
 
-	// buf[6:] is [Type][DurSeq][Data] — the region the checksum covers.
+	// buf[6:] is [Type][DurSeq][GenStart][Data] — the region the checksum covers.
 	for i := 6; i < n; i++ {
 		corrupt := make([]byte, n)
 		copy(corrupt, buf[:n])
@@ -312,7 +311,7 @@ func TestRecordDurabilitySequenceOnDisk(t *testing.T) {
 		t.Fatalf("encodeRecord: %v", err)
 	}
 
-	// [CRC32:4][Length:2][Type:1][DurSeq:4][Data:N], little-endian.
+	// [CRC32:4][Length:2][Type:1][DurSeq:4][GenStart:4][Data:N], little-endian.
 	if got := buf[7:11]; !bytes.Equal(got, []byte{0x0D, 0x0C, 0x0B, 0x0A}) {
 		t.Fatalf("durability sequence on disk = %x at buf[7:11], want 0d0c0b0a "+
 			"(0x%08X little-endian at offset 7)", got, durSeq)

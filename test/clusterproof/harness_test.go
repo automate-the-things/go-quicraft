@@ -62,7 +62,7 @@ const (
 	// answered operations while one replica is down, and a cycle's
 	// convergence on the acknowledged writes.
 	serveWait = 60 * time.Second
-	// downMin and downJitter set how long a killed replica stays down.
+	// downMin and downJitter set the least time a killed replica stays down.
 	downMin    = 300 * time.Millisecond
 	downJitter = 1200 * time.Millisecond
 	// allKillEvery: every allKillEvery-th cycle SIGKILLs all replicas at
@@ -92,7 +92,7 @@ type replica struct {
 type proc struct {
 	cmd    *exec.Cmd
 	exited chan struct{} // closed once cmd.Wait has returned
-	// killed is set before the harness sends SIGKILL (h.kill, or the test
+	// killed is set before the harness sends SIGKILL (sigkill, or the test
 	// context's cancel at the end); only an exit by that signal is expected.
 	killed atomic.Bool
 	err    error // cmd.Wait's result, set before exited is closed
@@ -638,7 +638,14 @@ func (h *harness) recoverAll(limit time.Duration, restart func(i int), probe fun
 			// A new probe would be late. An outstanding one may have
 			// answered in time without its answer being read yet.
 			wg.Wait()
-		} else {
+		}
+		// The finished answers are recorded before the replicas to probe are
+		// chosen: a replica whose probe failed since the last poll is then
+		// probed again in this poll, not one poll later.
+		for n := len(answers); n > 0; n-- {
+			record(<-answers)
+		}
+		if !now.After(deadline) {
 			for i := range recs {
 				if recovered[i] || probing[i] {
 					continue
@@ -649,9 +656,6 @@ func (h *harness) recoverAll(limit time.Duration, restart func(i int), probe fun
 					answers <- answer{i: i, rec: rec, err: err, at: time.Now()}
 				})
 			}
-		}
-		for n := len(answers); n > 0; n-- {
-			record(<-answers)
 		}
 		_, _, wrote := win.counts()
 		acked := !wrote.IsZero() && !wrote.After(deadline)
@@ -779,9 +783,10 @@ func (h *harness) reader(n int) {
 	}
 }
 
-// converge waits until every replica's linearizable state holds every write
-// in the durable ack log, and fails naming the lost writes if one does not
-// within serveWait. With equal set, it also waits until the replicas'
+// converge checks that every replica's linearizable state holds every write
+// in the durable ack log. It fails at once, naming the lost writes, on an
+// answered read that lacks one, and after serveWait when a replica answered no
+// read. With equal set, it also waits until the replicas'
 // states are identical (the clients must be stopped for that).
 func (h *harness) converge(what string, equal bool) int {
 	h.t.Helper()

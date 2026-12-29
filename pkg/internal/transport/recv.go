@@ -270,20 +270,20 @@ func (t *QUICTransport) acceptLoopIteration(sem chan struct{}, ipTracker *ipConn
 	}
 	ipHeld = true
 
-	// Refuse a peer whose certificate ALSO covers this node's host, before the
+	// Refuse a peer whose certificate also covers this node's host, before the
 	// connection is allowed to occupy a global slot or open a single stream.
 	//
 	// This is the one exclusivity check an attacker cannot decline to run: the
-	// two in Host (StartShard, requestConfigChange) inspect the LOCAL node's own
+	// two in Host (StartShard, requestConfigChange) inspect the local node's own
 	// certificate against operator-supplied addresses, so they detect a
 	// misconfigured deployment but never see a malicious joiner. See
 	// refuseInboundPromiscuousCert for why "covers me" is the right question and
 	// why it is answered once per connection rather than per message.
 	//
 	// The handshake has completed by the time Accept returns, so the peer
-	// certificate is verified and present here, and this runs on RESUMED
-	// sessions too — Accept yields every inbound connection regardless of
-	// whether its TLS session was resumed.
+	// certificate is verified and present here. Every inbound connection is a
+	// full handshake (no TLS session is resumed between members), and Accept
+	// yields each one, so this runs on every connection.
 	refuse := t.refuseInboundPromiscuousCert
 	if t.inboundRefusalForTest != nil {
 		refuse = t.inboundRefusalForTest
@@ -311,7 +311,7 @@ func (t *QUICTransport) acceptLoopIteration(sem chan struct{}, ipTracker *ipConn
 		return
 	}
 
-	// Publish SYNCHRONOUSLY, on this goroutine, before the handler is
+	// Publish synchronously, on this goroutine, before the handler is
 	// launched. Publishing inside handleConnection would leave every
 	// admitted connection invisible for as long as its goroutine took to
 	// be scheduled — and stop()'s inbound sweep walks exactly that map. A
@@ -351,7 +351,7 @@ func (t *QUICTransport) acceptLoopIteration(sem chan struct{}, ipTracker *ipConn
 // goroutines to MaxStreamsPerConnection, preventing resource exhaustion from
 // peers opening excessive streams.
 //
-// activity is HANDED IN by acceptLoopIteration rather than created here, and
+// activity is handed in by acceptLoopIteration rather than created here, and
 // that is a guarantee, not a convenience: publication into inboundConns has to
 // happen on the accept loop's own goroutine for stop()'s join of that loop to
 // mean anything (see QUICTransport.acceptWG). Publishing here instead left every
@@ -362,7 +362,7 @@ func (t *QUICTransport) handleConnection(conn *quic.Conn, activity *inboundConnS
 	// Drop the per-connection caches when this inbound connection's handler
 	// returns, so they do not grow unbounded across connection churn.
 	//
-	// Deferred FIRST so it runs LAST: streamWG below must be waited on before
+	// Deferred first so it runs last: streamWG below must be waited on before
 	// the delete. handleConnection returns as soon as AcceptStream errors,
 	// while handleStream goroutines may still be in flight; one of them calling
 	// inboundAuthorizedForCached after the delete would LoadOrStore a fresh
@@ -370,7 +370,7 @@ func (t *QUICTransport) handleConnection(conn *quic.Conn, activity *inboundConnS
 	// pinning the *quic.Conn and its buffers.
 	defer t.forgetInboundConnState(conn)
 
-	// Register this connection against its PEER's receive budget. The budget
+	// Register this connection against its peer's receive budget. The budget
 	// is shared by every connection one peer holds, so the entry is refcounted
 	// and removed by forgetInboundConnState when the last one goes away.
 	// Acquiring here — after the handshake, so the verified leaf is available
@@ -492,13 +492,13 @@ func (t *QUICTransport) handleStream(inboundConn *quic.Conn, stream *quic.Stream
 	// connection) from "this receiver is gone" (the connection is suspect).
 	cancelCode := QUICStreamErrReceiverGone
 	defer func() {
-		// stream.Close only closes the SEND direction in quic-go; the receive
+		// stream.Close only closes the send direction in quic-go; the receive
 		// direction would otherwise stay open after handleStream abandons the
 		// stream. The peer's sender caches streams, so it would keep writing
 		// into a stream nobody drains: up to MaxStreamReceiveWindow of messages
 		// silently black-holed while sendBatch reports success, and the
 		// abandoned stream permanently holds one of the peer's stream credits
-		// (enough of these exhaust MaxIncomingStreams, after which ALL sends
+		// (enough of these exhaust MaxIncomingStreams, after which all sends
 		// from that peer silently fail). CancelRead sends STOP_SENDING so the
 		// peer's next Write fails fast — its write-failure path evicts the
 		// connection and re-dials — and the stream credit is released.
@@ -582,42 +582,14 @@ func (t *QUICTransport) handleStream(inboundConn *quic.Conn, stream *quic.Stream
 			return
 		}
 
-		// 0-RTT early data is REPLAYABLE by definition (RFC 9001 §8): an
-		// on-path attacker who captured a 0-RTT flight can re-inject it
-		// arbitrarily many times. The SNAPSHOT branch above already refuses it
-		// (processSnapshotHeader, with its own rejection accounting); a
-		// MessageBatch is no more replay-safe just because raft happens to be
-		// idempotent for most message types — that is a property of another
-		// package which this one neither enforces nor can check.
-		//
-		// Checked here rather than at the top of handleStream so the snapshot
-		// path keeps producing its own, more specific rejection. Used0RTT is a
-		// connection property, so this is a cheap repeated read, not a new
-		// handshake decision.
-		//
-		// 0-RTT is default-off, and this node never SENDS early data
-		// (dialAndPool uses Dial, not DialEarly), so enabling it today buys
-		// latency only for non-quicraft clients — all risk, no benefit.
-		if inboundConn != nil && inboundConn.ConnectionState().Used0RTT {
-			cnt := t.zeroRTTRefusals.Add(1)
-			if LogSampled(&t.lastZeroRTTLog, protocolViolationLogInterval) {
-				slog.Warn("message frame refused: arrived over 0-RTT early "+
-					"data, which is replayable",
-					"remote", remoteAddrOf(inboundConn),
-					"total", cnt,
-				)
-			}
-			return
-		}
-
 		if err := t.handleMessageFrame(inboundConn, stream, length, flags); err != nil {
-			// Receive-budget exhaustion is TRANSIENT and must not tear the
+			// Receive-budget exhaustion is transient and must not tear the
 			// stream down: handleMessageFrame has already drained the frame
 			// body, so the stream sits at a clean frame boundary. Returning
 			// here would CancelRead+Close it, and the peer's cached stream
 			// would then fail its next write, evicting the whole connection —
 			// one peer filling the budget would cascade into cluster-wide
-			// connection churn for every OTHER peer sharing it.
+			// connection churn for every other peer sharing it.
 			if errors.Is(err, ErrMessageRecvMemoryBudgetExceeded) {
 				continue
 			}
@@ -875,7 +847,7 @@ func isTimeoutErr(err error) bool {
 
 // readFrameHeaderResilient reads one frame header, distinguishing a benign idle
 // gap from a real failure. The header is first awaited under idleTimeout: if
-// the deadline fires before ANY byte of the next frame arrives and the
+// the deadline fires before any byte of the next frame arrives and the
 // connection is still alive, it returns errStreamIdle so the caller keeps the
 // (idle) stream open. Once a frame has begun arriving, the remaining header
 // bytes are read under activeTimeout, so a half-delivered frame cannot stall
@@ -978,7 +950,7 @@ func (t *QUICTransport) handleMessageFrame(inboundConn *quic.Conn, stream io.Rea
 	}
 
 	// Reserve the frame's decode charge (proto.DecodeCharge of its declared
-	// length) against the per-peer and aggregate message-receive budgets BEFORE
+	// length) against the per-peer and aggregate message-receive budgets before
 	// allocating the buffer. The buffer is allocated before the body is read
 	// (io.ReadFull below), so without an aggregate cap an authenticated peer
 	// could open up to MaxStreamsPerConnection streams that each declare
@@ -989,11 +961,11 @@ func (t *QUICTransport) handleMessageFrame(inboundConn *quic.Conn, stream io.Rea
 	//
 	// The per-peer sub-budget is taken first and both are charged in the same
 	// unit, so one peer can never hold more of the aggregate than its cap. A
-	// frame refused by either holds NOTHING while its body drains: a refused
+	// frame refused by either holds nothing while its body drains: a refused
 	// frame that kept an aggregate reservation through the drain would let one
 	// peer that withholds its bodies hold the aggregate regardless of its cap.
 	//
-	// Exhaustion is TRANSIENT, so the frame body is drained and the stream is
+	// Exhaustion is transient, so the frame body is drained and the stream is
 	// left at a clean boundary for the caller to continue on (see
 	// handleStream): tearing the stream down would punish every peer sharing
 	// the aggregate budget for one peer's burst.
@@ -1055,8 +1027,8 @@ func (t *QUICTransport) handleMessageFrame(inboundConn *quic.Conn, stream io.Rea
 			t.putRecvBuf(buf)
 			return ErrDecompressedSizeLimitExceeded
 		}
-		// The reservation above covers only the COMPRESSED frame length, but the
-		// decode below allocates the declared DECOMPRESSED length. Snappy achieves
+		// The reservation above covers only the compressed frame length, but the
+		// decode below allocates the declared decompressed length. Snappy achieves
 		// >1000:1 ratios, so without charging the difference an authenticated peer
 		// could pin up to MaxDecompressedSize per in-flight frame while only the
 		// tiny compressed length counts against MaxMessageReceiveMemory, defeating
@@ -1182,7 +1154,7 @@ func (t *QUICTransport) handleMessageFrame(inboundConn *quic.Conn, stream io.Rea
 
 	// Bind the claimed SourceAddress to the inbound connection's authenticated
 	// peer certificate. SourceAddress and SourceEpoch travel in-band in the
-	// batch header, which mTLS does NOT bind to the sending peer's identity, so
+	// batch header, which mTLS does not bind to the sending peer's identity, so
 	// a peer could otherwise inject an address its certificate does not cover —
 	// poisoning the engine's (shardID,replicaID)->address registry and the
 	// epoch-based outbound eviction. If the claimed address is not authorized by
@@ -1229,7 +1201,7 @@ func (t *QUICTransport) handleMessageFrame(inboundConn *quic.Conn, stream io.Rea
 	// buffer was handed to another frame. This reduces N allocations to 1 per
 	// frame, cutting GC pressure on the receive hot path.
 	//
-	// Cmd is now the ONLY such alias on a decoded Message. Snapshot.Checksum was
+	// Cmd is now the only such alias on a decoded Message. Snapshot.Checksum was
 	// the other one, and it was detached here at the cost of an allocation and
 	// two copies per frame for a field nothing ever computed or verified; it was
 	// removed from the wire format in an earlier pre-release layout.
@@ -1278,7 +1250,7 @@ func (t *QUICTransport) handleMessageFrame(inboundConn *quic.Conn, stream io.Rea
 		}
 	}
 	// Bind the batch's in-band claims to the connection that carried them: the
-	// peer's authenticated NODE IDENTITY (which msg.From is checked against
+	// peer's authenticated node identity (which msg.From is checked against
 	// wherever committed membership records one) and the certificate's address
 	// coverage (the fallback binding, and what gates learning a return-path
 	// address). Both are read from the inbound connection, never from the batch.
@@ -1384,17 +1356,6 @@ func (t *QUICTransport) processSnapshotHeader(inboundConn *quic.Conn, r io.Reade
 		return
 	}
 
-	// Reject snapshots delivered over a 0-RTT (early-data) connection.
-	// 0-RTT data is replayable per RFC 9001 §8: an attacker who captured
-	// a snapshot flight could replay it to re-inject stale state. The
-	// snapshot path persists to disk and feeds InstallSnapshot into raft,
-	// so unlike idempotent Raft RPCs it must not run on replayable early
-	// data. (0-RTT is default-off; this is defense-in-depth when enabled.)
-	if inboundConn != nil && inboundConn.ConnectionState().Used0RTT {
-		t.snapshotRecv.rejectSnapshotStream(snapshotRejectPolicy, "received over 0-RTT (replayable early data)", &hdr, nil)
-		return
-	}
-
 	// For actual QUIC streams, delegate to the snapshot receiver. The
 	// authorization closure binds the snapshot's in-band sender identity
 	// to the inbound connection's verified peer certificate — the same
@@ -1426,10 +1387,10 @@ func remoteAddrOf(conn *quic.Conn) string {
 // snapshotFairnessKey returns the identity a peer's concurrent snapshot
 // receives are accounted against.
 //
-// It must be something the peer CANNOT VARY, because it is the only thing
+// It must be something the peer cannot vary, because it is the only thing
 // standing between one host and the entire host-global snapshot budget. The
 // previous key was conn.RemoteAddr().String(), which includes the client-chosen
-// SOURCE PORT: one authenticated host simply opened MaxConnectionsPerIP (16 by
+// source port: one authenticated host simply opened MaxConnectionsPerIP (16 by
 // default) connections, presented 16 distinct keys, and became entitled to
 // 16 * maxPerPeer slots against a host-global budget of only
 // MaxConcurrentSnapshotRecv (4). Holding all four while trickling bytes made
@@ -1444,7 +1405,7 @@ func remoteAddrOf(conn *quic.Conn) string {
 // while additionally surviving NAT, multi-homing and address changes: a peer
 // that reconnects from a second interface is still one peer, and two replicas
 // behind one NAT are still two peers. The SPKI rather than the whole
-// certificate so a routine certificate RENEWAL on the same keypair does not
+// certificate so a routine certificate renewal on the same keypair does not
 // silently reset the peer's accounting mid-transfer.
 //
 // The peer IP is the fallback for a connection with no verified leaf. Mandatory
@@ -1464,7 +1425,7 @@ func snapshotFairnessKey(conn *quic.Conn) string {
 	return "ip:" + extractIP(conn.RemoteAddr())
 }
 
-// peerNodeIdentity returns the authenticated NODE IDENTITY of a connection's
+// peerNodeIdentity returns the authenticated node identity of a connection's
 // peer, or "" when the connection presents no verified leaf.
 //
 // It is the same value NodeIdentityFromCertificate derives, and it is what the
@@ -1475,19 +1436,19 @@ func snapshotFairnessKey(conn *quic.Conn) string {
 // handshake, and nothing in the message body can influence it.
 //
 // The SPKI rather than the whole certificate, and rather than the serial or the
-// fingerprint, so a routine certificate RENEWAL on the same keypair keeps the
+// fingerprint, so a routine certificate renewal on the same keypair keeps the
 // same identity. An identity that changed on every renewal would have to be
 // re-committed through a config change on every renewal, which for a
 // short-lived cluster PKI is a config change per node per rotation period — an
 // operational burden that guarantees the strict mode gets turned off.
 //
-// It is deliberately NOT a SAN URI of the form quicraft://<deployment>/<id>,
+// It is deliberately not a SAN URI of the form quicraft://<deployment>/<id>,
 // which would bind the replica ID directly and be a stronger statement. Four
 // downstream products issue these certificates; requiring a new SAN would make
 // this control undeployable until every one of them shipped a PKI change, and
 // an undeployed control is worth nothing. The SPKI needs no issuance change at
 // all — it is a property every certificate already has. What it costs is that
-// the certificate does not SAY which replica it is, so the replica ID -> SPKI
+// the certificate does not say which replica it is, so the replica ID -> SPKI
 // mapping has to be established out of band, through the operator-supplied
 // identity on the config-change path. See Host.RequestAddNodeWithIdentity.
 func peerNodeIdentity(conn *quic.Conn) string {
@@ -1519,7 +1480,7 @@ func NodeIdentityFromCertificate(leaf *x509.Certificate) string {
 	return "spki:" + hex.EncodeToString(sum[:])
 }
 
-// LocalNodeIdentity returns this node's OWN node identity, derived from the
+// LocalNodeIdentity returns this node's own node identity, derived from the
 // leaf certificate it presents to peers. It is what an operator collects from
 // each node and hands to the config-change API so the shard can commit it.
 //
@@ -1540,7 +1501,7 @@ func (t *QUICTransport) LocalNodeIdentity() string {
 // buffer without allocating the declared size.
 //
 // It returns the bytes drained and a non-nil error when fewer than length
-// bytes were consumed. The caller MUST NOT continue reading the stream in that
+// bytes were consumed. The caller must not continue reading the stream in that
 // case: the next read would start mid-frame and every subsequent header would
 // be parsed from payload bytes.
 func (t *QUICTransport) discardFrameBody(r io.Reader, length uint32) (int64, error) {
@@ -1572,7 +1533,7 @@ func (t *QUICTransport) dropFrame(r io.Reader, length uint32, transient error) e
 
 // reserveMsgRecvBudget atomically reserves n bytes against the aggregate
 // message-receive memory budget. It returns true on success; on failure it
-// reserves nothing (restoring the budget) and returns false. Callers MUST pair
+// reserves nothing (restoring the budget) and returns false. Callers must pair
 // a successful reservation with releaseMsgRecvBudget(n).
 func (t *QUICTransport) reserveMsgRecvBudget(n int64) bool {
 	if t.msgRecvBudget.Add(-n) < 0 {

@@ -45,7 +45,9 @@ func unsupportedLookupResult(v interface{}) error {
 	return &UnsupportedLookupResultError{Got: fmt.Sprintf("%T", v)}
 }
 
-// InvalidCacheConfigError is returned when CacheConfig validation fails.
+// InvalidCacheConfigError is returned when CacheConfig.ExtractKV is nil, and
+// by CachedDiskStateMachine.GetHash when the inner state machine does not
+// implement Hasher. An invalid MaxEntries returns CacheMaxEntriesError.
 type InvalidCacheConfigError struct {
 	Reason string
 }

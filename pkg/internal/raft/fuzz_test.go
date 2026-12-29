@@ -103,6 +103,20 @@ func FuzzConfigFold(f *testing.F) {
 	})
 }
 
+// FuzzLatestConfig drives one follower through random config-change
+// sequences, tail replacements, unreadable log windows, election timeouts,
+// restarts and snapshots, and checks after every step that its latest
+// configuration is the fold of its whole log.
+func FuzzLatestConfig(f *testing.F) {
+	quietLogs(f)
+	for _, seed := range latestConfigSeeds() {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		runLatestConfigSequence(t, data)
+	})
+}
+
 // FuzzConfigFoldInFlight fuzzes the fold case of FuzzConfigFold with a
 // heartbeat of the leader stepped between every GetUpdate and its Commit (see
 // runFoldInFlightSequence), and asserts that the heartbeat never folds past the

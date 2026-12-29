@@ -16,6 +16,9 @@ package buildgates
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
 	"os"
 	"os/exec"
 	"path"
@@ -377,8 +380,10 @@ func requireNoItImage(t *testing.T, dir, cause string) {
 // image, from the working tree only and from the index too: Docker's COPY
 // would fail on it, so there is no image for a tag to name.
 func TestIntegrationTagFailsOnAMissingInput(t *testing.T) {
+	t.Parallel()
 	for _, in := range makeWords(t, repoRoot, "IT_INPUTS", os.Environ()) {
 		t.Run(in, func(t *testing.T) {
+			t.Parallel()
 			cause := in + " is missing"
 			if in == "scripts/tool-pins.sh" {
 				cause = in // the Makefile includes it, so make itself stops first
@@ -394,19 +399,15 @@ func TestIntegrationTagFailsOnAMissingInput(t *testing.T) {
 }
 
 // TestIntegrationTagFailsOnAFailedListingOrHash breaks one step of the tag at
-// a time, in a tree whose required files are all present.
+// a time, in a tree that holds every path IT_INPUTS names.
 func TestIntegrationTagFailsOnAFailedListingOrHash(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, cause string
 		breakTree   func(t *testing.T, dir string)
 	}{
 		{"unreadable index", "IT_TAG: git cannot list", func(t *testing.T, dir string) {
 			writeTreeFile(t, dir, ".git/index", "not an index")
-		}},
-		{"dangling symlink", "IT_TAG: a listed file cannot be hashed", func(t *testing.T, dir string) {
-			if err := os.Symlink("nowhere", filepath.Join(dir, "pkg", "a", "aa.go")); err != nil {
-				t.Fatal(err)
-			}
 		}},
 		{"name git quotes", "IT_TAG: a listed file cannot be hashed", func(t *testing.T, dir string) {
 			writeTreeFile(t, dir, "pkg/a/tab\there.go", "package a\n")
@@ -427,10 +428,11 @@ func TestIntegrationTagFailsOnAFailedListingOrHash(t *testing.T) {
 	}
 }
 
-// TestIntegrationTagFollowsWhatDockerCopies adds, changes or deletes one file
-// under pkg or test: the tag changes when Docker's copy does, by .dockerignore
+// TestIntegrationTagFollowsWhatDockerCopies adds, changes or deletes one file,
+// in every case but the last under pkg or test: the tag changes when Docker's copy does, by .dockerignore
 // and not by .gitignore, and stays when it does not.
 func TestIntegrationTagFollowsWhatDockerCopies(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, file string
 		remove     bool
@@ -449,6 +451,7 @@ func TestIntegrationTagFollowsWhatDockerCopies(t *testing.T) {
 		{name: "file no stage copies", file: "scripts/unused.sh"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			dir := itTagTree(t)
 			before := itImage(t, dir)
 			if tc.remove {
@@ -461,6 +464,95 @@ func TestIntegrationTagFollowsWhatDockerCopies(t *testing.T) {
 				t.Fatalf("%s: tag changed = %v, want %v (before %safter %s)", tc.file, changed, tc.changes, before, after)
 			}
 		})
+	}
+}
+
+// symlinkTreePath makes the slash path f under dir a symlink with the given
+// link text, in place of what was there.
+func symlinkTreePath(t *testing.T, dir, f, text string) {
+	t.Helper()
+	p := filepath.Join(dir, filepath.FromSlash(f))
+	if err := os.RemoveAll(p); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(text, p); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestIntegrationTagSeesASymlinkAsASymlink: Docker copies a link under pkg or
+// test as a link, so the tag follows its text and not its target's bytes.
+func TestIntegrationTagSeesASymlinkAsASymlink(t *testing.T) {
+	t.Parallel()
+	const link = "pkg/a/link.go"
+	for _, tc := range []struct {
+		name, text string
+		change     func(t *testing.T, dir string)
+		changes    bool
+	}{
+		{"replaced by a regular file of the same bytes", "a.go", func(t *testing.T, dir string) {
+			removeTreePath(t, dir, link)
+			writeTreeFile(t, dir, link, "package a\n")
+		}, true},
+		{"link text changed, target bytes equal", "a.go", func(t *testing.T, dir string) {
+			symlinkTreePath(t, dir, link, "b.go")
+		}, true},
+		{"link to a directory, text changed", "../a", func(t *testing.T, dir string) {
+			symlinkTreePath(t, dir, link, "../../pkg")
+		}, true},
+		{"dangling link, text changed", "nowhere", func(t *testing.T, dir string) {
+			symlinkTreePath(t, dir, link, "nowhere-else")
+		}, true},
+		{"file outside the inputs that a link names changed", "../../scripts/unused.sh", func(t *testing.T, dir string) {
+			writeTreeFile(t, dir, "scripts/unused.sh", "changed\n")
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dir := itTagTree(t)
+			without := itImage(t, dir)
+			symlinkTreePath(t, dir, link, tc.text)
+			before := itImage(t, dir)
+			if before == without {
+				t.Fatalf("a new link %s -> %s keeps the tag %s", link, tc.text, before)
+			}
+			tc.change(t, dir)
+			after := itImage(t, dir)
+			if changed := after != before; changed != tc.changes {
+				t.Fatalf("tag changed = %v, want %v (before %safter %s)", changed, tc.changes, before, after)
+			}
+		})
+	}
+}
+
+// TestIntegrationTagWithoutSymlinksIsTheHashOfTheSums computes the tag of a
+// tree without a symlink here: the build arguments, then the line sha256sum
+// prints for each listed file in byte order. A held image keeps its name as
+// long as this holds.
+func TestIntegrationTagWithoutSymlinksIsTheHashOfTheSums(t *testing.T) {
+	dir := itTagTree(t)
+	files := []string{"pkg/a/a.go", "pkg/a/b.go", "test/t/t_test.go"}
+	for _, in := range makeWords(t, repoRoot, "IT_INPUTS", os.Environ()) {
+		if in != "pkg" && in != "test" {
+			files = append(files, in)
+		}
+	}
+	slices.Sort(files)
+	args := []string{"GO_IMAGE=example.com/go:1", "APK_INDEX_SUM=abc"}
+	sum := sha256.New()
+	fmt.Fprintf(sum, "%s\n%s\n", args[0], args[1])
+	for _, f := range files {
+		fmt.Fprintf(sum, "%x  %s\n", sha256.Sum256([]byte(readFile(t, filepath.Join(dir, filepath.FromSlash(f))))), f)
+	}
+	want := fmt.Sprintf("go-quicraft-ci-it:%.16s\n", hex.EncodeToString(sum.Sum(nil)))
+
+	env := childMakeEnv(gitIsolatedEnv(), "IT_IMAGE", "IT_INPUTS")
+	got, errOut, err := runChildMake(t, dir, env, append(args, "it-image")...)
+	if err != nil {
+		t.Fatalf("make it-image failed: %v\n%s%s", err, got, errOut)
+	}
+	if got != want {
+		t.Fatalf("make it-image printed %swant %sfor the files %v", got, want, files)
 	}
 }
 

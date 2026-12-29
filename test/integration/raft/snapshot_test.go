@@ -32,9 +32,10 @@ import (
 // to "the nodes replicated some keys", which plain log replay satisfies
 // equally and which no snapshot code path is needed for.
 //
-// Automatic snapshots cannot interfere: Config.SnapshotEntries has no default
-// (SetDefaults never assigns it) and testShardConfig leaves it at 0, so the
-// only snapshot in this test is the one requested below.
+// Automatic snapshots cannot interfere: testShardConfig does not set
+// Config.SnapshotEntries, and SetDefaults makes it DefaultSnapshotEntries, far
+// more entries than this test writes, so the only snapshot in this
+// test is the one requested below.
 func TestIntegration_Snapshot_MultiNode_ConsistentState(t *testing.T) {
 	cluster := newTestCluster(t, 3)
 	defer cluster.close()

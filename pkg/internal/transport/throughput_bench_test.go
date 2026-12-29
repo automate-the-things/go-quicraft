@@ -28,7 +28,8 @@ import (
 
 // End-to-end transport throughput.
 //
-// Every other benchmark in this package measures serialization in isolation.
+// The other benchmarks in this package measure single steps: serialization,
+// send admission, the handshake, the stream lookup.
 // This one pushes real replication-shaped traffic through a live pair of QUIC
 // endpoints over loopback (mTLS, the production frame/marshal/stream path) and
 // reports sustained MB/s via b.SetBytes, so a change to the QUIC flow-control
@@ -93,10 +94,10 @@ const (
 	// the measured region.
 	benchWarmupFrames = 16
 
-	// benchStreamPoolSize must exceed the highest concurrency level by more
-	// than one: getStream maps shardID to (shardID % (StreamPoolSize-1)) + 1,
-	// so two shards sharing a stream index would interleave frames from
-	// concurrent writers on one stream and corrupt the wire.
+	// benchStreamPoolSize must exceed the highest concurrency level:
+	// getStream maps shardID to (shardID % (StreamPoolSize-1)) + 1, and two
+	// shards sharing a stream index would take turns writing to one stream,
+	// so fewer streams than the sub-benchmark names would carry the load.
 	benchStreamPoolSize = 32
 
 	// benchDeploymentID is arbitrary; both endpoints must agree.
@@ -241,8 +242,9 @@ func benchmarkThroughput(b *testing.B, incomingConns int, wantWindow uint64, str
 	// burst pushes framesPerStream frames down each of the concurrent streams.
 	// Each goroutine uses a distinct shard ID, which getStream maps to a
 	// distinct stream on the single connection. sendBatch blocks in
-	// stream.Write when QUIC flow control is exhausted, so this applies
-	// backpressure rather than dropping, which is what makes the transfer
+	// stream.Write when QUIC flow control is exhausted, and drops the frame
+	// only when that lasts sendWriteDeadline, so this applies
+	// backpressure, which is what makes the transfer
 	// measurable end to end.
 	burst := func(framesPerStream int) {
 		var wg sync.WaitGroup

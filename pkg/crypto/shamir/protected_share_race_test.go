@@ -29,7 +29,7 @@ import (
 // ceremony actually reaches it: a ceremony tearing shares down while a reader
 // is still walking them is a realistic shape, not a contrived one.
 //
-// Meaningful under -race; `make test-race` covers this package.
+// Meaningful under -race; `make test-crypto` covers this package.
 
 // protectedTestShare builds one share to exercise.
 func protectedTestShare(t *testing.T) *ProtectedShare {
@@ -144,7 +144,7 @@ func TestProtectedShare_WithValueNilReceiver(t *testing.T) {
 }
 
 // TestCombineProtected_RacesShareDestroy covers the reconstruction hazard:
-// CombineProtected is the one path in this package that reads share values on
+// CombineProtected is a path in this package that reads share values on
 // the caller's behalf, so if it read them through the bare alias rather than
 // the teardown-safe WithValue, a ceremony cancelled or timed out while
 // reconstruction is mid-decode could unmap the source under it. A caller
@@ -156,7 +156,7 @@ func TestProtectedShare_WithValueNilReceiver(t *testing.T) {
 // iteration is deliberately not asserted: whether reconstruction wins the race
 // or reports a destroyed share is timing, and both are correct. What must never
 // happen is a crash or a torn read, which is what running this under -race with
-// teardown landing at every point in the decode is checking.
+// teardown landing at arbitrary points in the decode is checking.
 func TestCombineProtected_RacesShareDestroy(t *testing.T) {
 	const iterations = 200
 
@@ -206,8 +206,8 @@ func TestCombineProtected_RacesShareDestroy(t *testing.T) {
 // Destroy takes the write lock — and go-enclave tests it deterministically.
 // Re-implementing an observation hook here to re-test it would be
 // instrumenting a dependency through its consumer. The behavioural coverage
-// needs no hook: TestProtectedShare_WithValueExcludesDestroy and
-// TestProtectedShare_WithValueDestroyRace run the same collision under -race.
+// needs no hook: TestProtectedShare_WithValueExcludesDestroy runs the same
+// collision under -race.
 
 // TestProtectedShare_MarshalJSONRacesDestroy covers the MarshalJSON alias
 // lifetime. Capturing the view out of the WithValue callback and then appending
@@ -216,7 +216,7 @@ func TestCombineProtected_RacesShareDestroy(t *testing.T) {
 // CombineProtected's, one call site further on, and unreachable by any
 // caller-side discipline because MarshalJSON obtains the slice itself.
 //
-// THIS PROBE IS PROBABILISTIC, AND UNLIKE THE HOLD-OFF PROBES ABOVE IT CANNOT
+// THIS PROBE IS PROBABILISTIC, AND UNLIKE A HOLD-OFF PROBE IT CANNOT
 // BE MADE DETERMINISTIC. The deterministic construction works by having the
 // callback itself signal when the borrow is held; MarshalJSON runs no
 // caller-supplied code inside its borrow, so there is no hook, and any
@@ -226,9 +226,9 @@ func TestCombineProtected_RacesShareDestroy(t *testing.T) {
 // convenient.
 //
 // So the window is widened instead, by the only lever the API offers: share
-// SIZE. The value is the base64 of the largest secret this suite can split
-// without straining RLIMIT_MEMLOCK, which makes the vulnerable `append` a
-// ~44 KB copy rather than a ~44 byte one — roughly a thousandfold more time
+// SIZE. The value is the base64 of a 32 KiB secret's share, which makes the
+// vulnerable `append` a ~44 KB copy rather than the ~48 byte one of a 32-byte
+// secret — roughly a thousandfold more time
 // spent holding the alias.
 //
 // MEASURED catch rate against that captured-view mutation, recorded so a

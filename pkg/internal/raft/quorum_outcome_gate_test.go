@@ -196,13 +196,11 @@ func TestRaft_DropHighTermVote_ForgedTransferCannotUnseatALiveLeader(t *testing.
 // One address may name only one member
 // ---------------------------------------------------------------------------
 
-// TestValidateConfigChange_RejectsDuplicateMemberAddress is quorum forgery with
-// no forged message and no certificate abuse at all: add a SECOND replica ID at
-// an address an existing member already holds and the single host behind it
-// legitimately authenticates as both. It then sends ReplicateResp{From: 2} and
-// ReplicateResp{From: 4}, both pass every inbound check, both advance a remote
-// match index, and tryCommit counts them as two independent replicas. The same
-// host also casts two votes.
+// TestValidateConfigChange_RejectsDuplicateMemberAddress pins that a SECOND
+// replica ID at an address an existing member already holds is refused, in any
+// role. The two would share one endpoint, and a check that matches a sender on
+// its address alone would let the single host behind it speak as both: two match
+// indices that tryCommit counts as independent replicas, and two votes.
 func TestValidateConfigChange_RejectsDuplicateMemberAddress(t *testing.T) {
 	const sharedAddr = "10.0.0.5:5001"
 	base := proto.Membership{Addresses: map[uint64]string{
@@ -247,11 +245,11 @@ func TestValidateConfigChange_AllowsADepartedReplicasAddress(t *testing.T) {
 	}
 }
 
-// TestMemberAddress_ReportsASharedAddressAsNonExclusive covers the receive-side
-// fail-closed for a configuration that is ALREADY in the duplicate state —
-// seeded through StartShard before that validation existed, or restored from an
-// older snapshot's membership. Validation refuses to create it; the sender
-// binding must not assume validation ran.
+// TestMemberAddress_ReportsASharedAddressAsNonExclusive covers what
+// MemberBinding reports for a configuration that is ALREADY in the duplicate
+// state — seeded through StartShard before that validation existed, or restored
+// from an older snapshot's membership. Validation refuses to create it;
+// MemberBinding must not assume validation ran.
 func TestMemberAddress_ReportsASharedAddressAsNonExclusive(t *testing.T) {
 	const sharedAddr, ownAddr = "10.0.0.5:5001", "10.0.0.1:5001"
 	p := newTestPeer(t, testConfig(), proto.State{}, proto.Membership{

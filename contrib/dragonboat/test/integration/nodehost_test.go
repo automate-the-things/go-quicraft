@@ -114,15 +114,10 @@ func TestIntegration_DB_LeaderFailover(t *testing.T) {
 			t.Logf("%d pre-failover entries verified on %d nodes", tc.pre, tc.nodes)
 
 			// Kill the leader.
-			oldLeaderIdx := cluster.findLeader(1)
-			if oldLeaderIdx < 0 {
-				t.Fatal("no leader found before failover")
-			}
-			t.Logf("stopping leader node[%d]", oldLeaderIdx)
-			cluster.stopNode(oldLeaderIdx)
+			oldLeaderIdx, oldTerm := stopLeader(t, cluster, dbTestShardConfig, nil)
 
 			// Wait for new leader election.
-			newLeaderIdx := cluster.waitForClusterLeader(1, failoverTimeout)
+			newLeaderIdx := waitForSuccessor(t, cluster, oldLeaderIdx, oldTerm)
 			if newLeaderIdx == oldLeaderIdx {
 				t.Fatal("new leader must not be the stopped node")
 			}

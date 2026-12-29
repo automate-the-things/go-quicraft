@@ -104,19 +104,21 @@ with `-clusterproof.readers=0`, twice: the baseline must pass, and
 `-clusterproof.ack-before-commit` must fail on missing acknowledgements.
 
 CI also runs `make test-clusterproof` in the toolchain image, as a step of the
-`toolchain-suites` job ("Toolchain suites [errfs, 0-RTT, modules, cluster
-proof, toolchain image]"). The step runs on every push to main, in the merge
-queue, on the weekly schedule and on a manual run on main. On a pull request
+`toolchain-suites` job ("Toolchain suites [errfs, modules, cluster
+proof, toolchain image]"). The step runs in the merge queue, on the weekly
+schedule, on a manual run on `main` or `ci/deps-bump`, and on a push to main,
+unless the push is docs-only or its commit already has a green merge queue run. On a pull request
 that is not a draft it runs with the `ci:full` label, or when a changed file
 matches `CLUSTERPROOF_PATTERN` in `ci.yml`: `pkg/internal/raft/`,
 `pkg/logdb/`, `pkg/internal/transport/`, `pkg/proto/`, `pkg/wireswitch*`,
 `test/clusterproof/` or `test/upgrade/`. CI Gate requires the job; it accepts a
-skip only on a docs-only pull request, or when no changed file selects the
-job. A failed run uploads the harness log, with its seed and reproduce line, as
+skip only on a docs-only change, on a push whose commit already has a green
+merge queue run, or when no changed file selects the job. A failed run uploads the harness log, with its seed and reproduce line, as
 the `clusterproof-log` artifact.
 
-`release.yml` runs the harness too: its process-crash gate runs
-`make test-clusterproof` on the release tag.
+Every release runs the harness too: the process-crash gate of
+`release-gates.yml`, which `release.yml` and `release-on-push.yml` call, runs
+`make test-clusterproof` on the commit being released.
 `make integration-test-clusterproof-ci` runs the `test/buildgates` tests that
 pin this wiring, then the harness.
 

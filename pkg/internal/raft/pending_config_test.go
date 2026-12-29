@@ -36,7 +36,7 @@ func addNodeEntry(t *testing.T, index, term, replicaID uint64, identity string) 
 // TestPendingConfig_FollowsTheLog pins the pending configuration:
 // an identity-bearing add enters it when the entry is appended, leaves it when
 // a conflicting append truncates the entry, is cleared by a snapshot restore,
-// and is ignored by the reader once the applied configuration has moved past
+// and is dropped by the next publish once the applied configuration has reached
 // its index.
 func TestPendingConfig_FollowsTheLog(t *testing.T) {
 	cfg := testConfig()
@@ -91,7 +91,7 @@ func TestPendingConfig_FollowsTheLog(t *testing.T) {
 	}
 
 	// A later entry for a replica that is truncated leaves an earlier
-	// surviving entry for the same replica in force: entry 3 promotes 7 and
+	// surviving entry for the same replica in force: entry 3 adds 7 again and
 	// is cut, entry 2 still admits it.
 	l.append([]proto.Entry{addNodeEntry(t, 3, 2, 7, "spki:7")})
 	if _, ok, _, err := l.tryAppend(2, 2, []proto.Entry{{Index: 3, Term: 3, Type: proto.EntryNormal}}); err != nil || !ok {
@@ -102,9 +102,9 @@ func TestPendingConfig_FollowsTheLog(t *testing.T) {
 		t.Fatalf("pending identity for 7 after its later entry was cut = (%q, %v), want the surviving entry's", got, ok)
 	}
 
-	// Applied: once the committed configuration has moved past the entry's
-	// index the reader ignores it (the committed binding takes over), and the
-	// publisher forgets it, so the map is bounded by the pending window.
+	// Applied: once the applied configuration has reached the entry's index the
+	// next publish drops it from the view (the committed binding takes over)
+	// and from the log's map, so the map is bounded by the pending window.
 	p.membership.configChangeID = 2
 	p.PublishPendingConfig()
 	if _, ok := p.PendingMemberIdentity(7); ok {
@@ -168,8 +168,8 @@ func TestPendingConfig_SeededFromTheRecoveredUncommittedTail(t *testing.T) {
 }
 
 // TestPendingConfig_SeedBudgetLeavesTheCommittedRemainderToTheReplay pins the
-// budget: a committed tail past pendingSeedBudget is not read at
-// construction — StartShard would block on the whole log of a shard that
+// budget: a committed tail past pendingSeedBudget is not read by the first
+// publish — StartShard would block on the whole log of a shard that
 // never snapshots — while the uncommitted tail above it is still seeded.
 func TestPendingConfig_SeedBudgetLeavesTheCommittedRemainderToTheReplay(t *testing.T) {
 	saved := pendingSeedBudget
@@ -196,8 +196,8 @@ func TestPendingConfig_SeedBudgetLeavesTheCommittedRemainderToTheReplay(t *testi
 
 // TestPendingConfig_InitialMembershipEntryAdmitsItsMembers pins that a
 // replicated bootstrap entry — what a joiner started with a partial
-// configuration receives from the leader — admits every identity it names
-// until it is applied.
+// configuration receives from the leader — admits the identity of every member
+// an active role holds until it is applied.
 func TestPendingConfig_InitialMembershipEntryAdmitsItsMembers(t *testing.T) {
 	cfg := testConfig()
 	p := newTestPeer(t, cfg, proto.State{Term: 1}, proto.Membership{})

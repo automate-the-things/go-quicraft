@@ -48,9 +48,10 @@ func (s *failingRecoverSnapshotter) RecoverFromSnapshot(context.Context, io.Read
 // follower's real committed index, which is how the leader stops sending it —
 // the protocol resolves this by itself.
 //
-// The host, however, queues state-machine recovery on DELIVERY of the
-// InstallSnapshot rather than on raft ACCEPTING it, so the pool still receives a
-// recovery request for a snapshot raft has already discarded.
+// The host queues state-machine recovery for an InstallSnapshot raft ADOPTED, or
+// for a repeated receive of a snapshot already recorded and ahead of the applied
+// index. The applied index can pass the snapshot before the pool serves the
+// request, so the pool can still receive a recovery request for a stale snapshot.
 //
 // # What must happen
 //

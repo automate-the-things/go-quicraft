@@ -18,7 +18,8 @@ package seal
 
 // knownAlgorithms enumerates every SymmetricAlgorithm a FIPS build registers.
 // The ChaCha20 family is absent because algorithm_chacha.go is not compiled
-// here; that absence is asserted directly by unregisteredAlgorithms.
+// here; TestUnregisteredAlgorithmsAreRefused asserts that absence over
+// unregisteredAlgorithms.
 var knownAlgorithms = []algorithmCase{
 	{alg: AlgAES128GCM, name: "AES-128-GCM", keySize: 16, nonceSize: 12, maxPlaintext: maxPlaintextGCM, moduleNonce: true},
 	{alg: AlgAES192GCM, name: "AES-192-GCM", keySize: 24, nonceSize: 12, maxPlaintext: maxPlaintextGCM, moduleNonce: true},

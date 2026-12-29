@@ -24,7 +24,7 @@ import (
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
 )
 
-// TestE2E_Barrier_ReplaceNode replaces a follower of a 3-node encrypted cluster with a node on a new barrier, which catches up and keeps accepting proposals.
+// TestE2E_Barrier_ReplaceNode replaces a follower of a 3-node encrypted cluster with a node on a new barrier; the node catches up and the cluster keeps accepting proposals.
 func TestE2E_Barrier_ReplaceNode(t *testing.T) {
 	cluster := newBarrierTestCluster(t, 3)
 	defer cluster.close()

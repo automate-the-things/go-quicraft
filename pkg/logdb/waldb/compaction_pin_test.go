@@ -23,9 +23,9 @@ import (
 // TestRemoveEntriesTo_PinsCompactionMarkerSegment is a regression test. A
 // compaction marker is not tracked by any entry index, so its segment must be
 // pinned in metaSegments (at runtime AND restored on recovery) — otherwise GC
-// can reclaim the segment once its entries are compacted away, and compactedTo
-// resets to 0 on the next restart (GetEntries then returns empty instead of
-// ErrCompacted for compacted indices).
+// can reclaim the segment once its entries are compacted away, and the
+// COMPACTED file is then the only copy of the floor that makes GetEntries
+// return ErrCompacted for compacted indices after a restart.
 func TestRemoveEntriesTo_PinsCompactionMarkerSegment(t *testing.T) {
 	dir := t.TempDir()
 	open := func() *DB {
@@ -137,8 +137,9 @@ func TestCompactionMarkerSurvivesGarbageCollection(t *testing.T) {
 // TestRecovery_RederivesLostCompactionFloorUnderSnapshot pins the repair for a
 // compaction floor lost to a torn WAL block.
 //
-// The floor lives only in a marker record while its effect — the segment holding
-// the compacted entries being unlinked — is irreversible. Lose the marker and
+// The floor lives in a marker record and in the COMPACTED file, while its effect
+// — the segment holding the compacted entries being unlinked — is irreversible.
+// Lose both copies and
 // replay comes back with floor 0 over a log whose prefix is physically gone. That
 // state FAILS OPEN: a missing PREFIX keeps span == count, so EntryRange accepts
 // it and the node starts, but reads below the real floor then return

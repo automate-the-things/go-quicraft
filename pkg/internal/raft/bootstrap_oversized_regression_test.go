@@ -74,8 +74,8 @@ func TestBuildInitialMembershipEntry_TheRoundTripIsWhatBreaks(t *testing.T) {
 	ms := oversizedBootstrapMembership()
 
 	// The bytes a read-only-checking encoder would emit, assembled by hand
-	// because the encoder refuses to produce them. Size() and the map layout
-	// are the encoder's own, so this is byte-for-byte what such an encoder
+	// because the encoder refuses to produce them. The size and the map layout
+	// match the encoder's, so this is byte-for-byte what such an encoder
 	// would commit at index 1.
 	entry := proto.Entry{
 		Index: BootstrapMembershipIndex,
@@ -128,7 +128,7 @@ func TestBuildInitialMembershipEntry_LegalMembershipStillRoundTrips(t *testing.T
 }
 
 // encodeMembershipUnchecked writes the current Membership layout for a value
-// whose only maps are Addresses, with the per-value length bound BYPASSED. It
+// whose only set fields are ConfigChangeID and Addresses, with the per-value length bound BYPASSED. It
 // reproduces exactly what proto.Membership.MarshalTo emitted before the
 // write-side limits were added, which is the only way to obtain these bytes now.
 //
@@ -136,15 +136,16 @@ func TestBuildInitialMembershipEntry_LegalMembershipStillRoundTrips(t *testing.T
 //
 //	[Version:1][ConfigChangeID:8][MaxWitnesses:8][RequireFullReplicaMajority:8]
 //	[SessionExpiryEntries:8][MaxTotalSessions:8][MaxResponsesPerSession:8]
+//	[MaxSessionsPerOwner:8][WireVersion:8]
 //	[Addresses][Observers][Witnesses][Removed][Identities][RemovedIdentities]
 //
 // with each map encoded as [count:4] followed by [key:8][len:4][value] per entry
 // in ascending key order.
 //
 // The version byte must be the one proto writes, not a hard-coded historical
-// number: the decoder gates on EXACT equality, so a stale value here would make
-// the assertion below pass for the wrong reason — ErrUnsupportedVersion instead
-// of the ErrAddressTooLong this test is about.
+// number: the decoder gates on EXACT equality, so a stale value here would be
+// refused with ErrUnsupportedVersion instead of the ErrAddressTooLong this test
+// is about.
 func encodeMembershipUnchecked(ms proto.Membership) []byte {
 	const membershipVersionByte = 1
 	const fixedSize = 1 + 3*8 + 4*8 + 8 // 65: header, session policy, WireVersion

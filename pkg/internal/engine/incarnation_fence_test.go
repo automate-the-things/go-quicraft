@@ -287,8 +287,8 @@ func TestCommitWorker_AdmitDropsStoppedIncarnation(t *testing.T) {
 
 // TestStepWorker_AnswerDroppedInstalls pins that a local install dropped by a
 // recovered step-worker panic is answered rather than left waiting. It also
-// pins that the recovery never reads the peer on a poisoned reading and fails a
-// node whose install step was interrupted.
+// pins that the recovery never takes a poisoned pre-step reading for adoption
+// and fails a node whose install step was interrupted.
 // A recovered step-worker panic loses the rest of the drained inbox batch, and
 // a local install in it has a receive waiting on its verdict; unanswered, that
 // receive would wait until the shard stopped, holding a transport receive slot
@@ -447,7 +447,7 @@ func TestNode_WriteLeaseFencesUnload(t *testing.T) {
 // TestSnapshotPool_StoppedNodeRecoveryIsAbandoned: a recovery queued on the
 // incarnation that adopted an install can find that node stopped. Its failure
 // is the unload, not a failed restore, and reporting it the way a failed
-// restore is reported — Fail, OnShardFailed, OnSnapshotCompleted, all resolved
+// restore is reported — OnShardFailed, OnSnapshotCompleted, both resolved
 // by shard ID — would land on the incarnation that replaced it.
 func TestSnapshotPool_StoppedNodeRecoveryIsAbandoned(t *testing.T) {
 	var wg sync.WaitGroup
@@ -700,9 +700,10 @@ func (s *blockingCapture) SaveSnapshotGated(ctx context.Context, w io.Writer, st
 	return s.snapshotTestSnapshotter.SaveSnapshotGated(ctx, w, stopper, afterCapture)
 }
 
-// TestSnapshotPool_SaveIsFencedByUnload: a local save stages its artifact and
-// publishes it onto the canonical snapshot-<index> directory — shared with a
-// snapshot receive at the same index — under the node's write lease. The
+// TestSnapshotPool_SaveIsFencedByUnload: a local save stages its artifact
+// without the node's write lease, and takes the lease to publish it onto the
+// canonical snapshot-<index> directory — shared with a snapshot receive at the
+// same index. The
 // unload must not wait for the capture (user code: a state machine ignoring
 // the stopper, or waiting on its own shard, would hang StopShard), and a save
 // whose node stopped publishes, records and leaves nothing.
@@ -1101,7 +1102,7 @@ func TestSnapshotPool_RecoveryReportIsFencedByUnload(t *testing.T) {
 // TestNode_TryAcquireWriteLeaseNeverWaitsBehindAnUnload: the step worker's
 // panic recovery takes the lease, and a step worker owns a whole partition of
 // shards. An unload already waiting for a long-running holder (a snapshot
-// save) must make it refuse at once rather than queue behind that holder.
+// recovery) must make it refuse at once rather than queue behind that holder.
 func TestNode_TryAcquireWriteLeaseNeverWaitsBehindAnUnload(t *testing.T) {
 	node := newFenceTestNode(1)
 	if !node.AcquireWriteLease() { // the long-running holder
