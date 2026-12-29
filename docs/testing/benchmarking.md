@@ -267,22 +267,26 @@ the number of CPUs.
 three sizes and 16 shards, stops one host, makes every snapshot save fail and
 writes until the log is full. Then the saves work again. It fails unless the
 leader refuses with `ErrSystemBusy` at the limit, goes on refusing through three
-more failed saves, and accepts a write within two saves of the end of the
-failure. The peak has the same bound as above.
+more failed saves, and accepts a write before any one shard has begun more than
+two saves after the end of the failure. The limit is for each shard because each
+shard waits for its own next retry; the host asks several shards at once, so the
+saves of the whole host are reported and not limited. The peak has the same bound
+as above.
 
 | Number | Meaning |
 |---|---|
 | `MiB/s` | Command bytes acknowledged per second until the first refusal at the limit |
 | `peak-log-MiB` | The largest total of log bytes either live host reported |
 | `s-to-resume` | Seconds from the end of the failure to the first accepted write. Most of it is the wait before the next retry, which doubles from 1 second to 1 minute |
-| `saves-to-resume` | Saves begun on the leader's host in that time |
+| `shard-saves-to-resume` | The most saves one shard of the leader's host began in that time. More than two fail the benchmark |
+| `host-saves-to-resume` | Saves all shards of that host began in that time |
 
 ### Results
 
 The measurement is open: no run on a quiet machine is recorded yet. A row is
 added only from such a run, with the default `RTTMillisecond`.
 
-| Machine | Commit | Sizes (host / shard / queue) | `NoLimit` MiB/s | `Limits` MiB/s | Snapshots | Peak MiB | Refused writes | Follower down: s and saves to resume |
+| Machine | Commit | Sizes (host / shard / queue) | `NoLimit` MiB/s | `Limits` MiB/s | Snapshots | Peak MiB | Refused writes | Follower down: s, shard saves and host saves to resume |
 |---|---|---|---|---|---|---|---|---|
 | open | open | 1 GiB / 256 MiB / 64 MiB | open | open | open | open | open | open |
 
