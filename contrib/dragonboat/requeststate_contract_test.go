@@ -29,19 +29,21 @@ import (
 func TestWrapRequestState_FailureBeforeCommit(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), contractTimeout)
 	defer cancel()
-	// The leader of the pair keeps leading when it loses its quorum, so it
-	// accepts a read it can never confirm.
-	p := newAddVoterPair(ctx, t, true)
-	p.startJoiner(t)
-	p.addJoiner(ctx, t)
-	nh := p.leader
+	c := newContractCluster(ctx, t)
+	leaderID := c.leader(ctx, t)
+	nh := c.hosts[leaderID]
 	// A leader refuses reads until it has committed an entry of its term.
 	if _, err := nh.SyncPropose(ctx, nh.GetNoOPSession(contractShardID), []byte("committed")); err != nil {
 		t.Fatalf("SyncPropose: %v", err)
 	}
-	// Replica 2 is a voter that stops: from here on there is no quorum.
-	if err := p.joiner.StopShard(contractShardID); err != nil {
-		t.Fatalf("StopShard on replica 2: %v", err)
+	// From here on there is no quorum. The leader keeps leading for longer
+	// than the test runs, so it accepts a read it can never confirm.
+	for id, h := range c.hosts {
+		if id != leaderID {
+			if err := h.StopShard(contractShardID); err != nil {
+				t.Fatalf("StopShard on replica %d: %v", id, err)
+			}
+		}
 	}
 
 	readCtx, cancelRead := context.WithTimeout(context.Background(), 200*time.Millisecond)
