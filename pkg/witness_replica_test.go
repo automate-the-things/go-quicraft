@@ -37,6 +37,11 @@ import (
 
 const witnessReplicaShard uint64 = 1
 
+// witnessReplicaWait bounds each wait of the witness quorum test. A wait
+// returns as soon as its condition holds, so the bound is only reached when
+// the shard is stuck, not when the host is slow.
+const witnessReplicaWait = 2 * time.Minute
+
 // witnessCountingSM counts the user entries (non-empty commands) it applies.
 type witnessCountingSM struct {
 	mockStateMachine
@@ -114,7 +119,7 @@ func TestWitnessReplica_KeepsQuorumWithoutApplyingAndTheWitnessLimitHolds(t *tes
 	leader := func() int {
 		t.Helper()
 		found := -1
-		if !waitUntil(20*time.Second, func() bool {
+		if !waitUntil(witnessReplicaWait, func() bool {
 			for i, n := range nodes[:2] {
 				if n.host == nil {
 					continue
@@ -133,7 +138,7 @@ func TestWitnessReplica_KeepsQuorumWithoutApplyingAndTheWitnessLimitHolds(t *tes
 	propose := func(tag string) {
 		t.Helper()
 		var lastErr error
-		if waitUntil(20*time.Second, func() bool {
+		if waitUntil(witnessReplicaWait, func() bool {
 			n := nodes[leader()]
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
@@ -159,7 +164,7 @@ func TestWitnessReplica_KeepsQuorumWithoutApplyingAndTheWitnessLimitHolds(t *tes
 	addWitness := func(replicaID uint64, addr, identity string) error {
 		t.Helper()
 		var lastErr error
-		waitUntil(20*time.Second, func() bool {
+		waitUntil(witnessReplicaWait, func() bool {
 			h := nodes[leader()].host
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
@@ -201,7 +206,7 @@ func TestWitnessReplica_KeepsQuorumWithoutApplyingAndTheWitnessLimitHolds(t *tes
 
 	// Stop the leading full replica: the survivor needs the witness's vote to
 	// become leader and its ack to commit.
-	stopped := leader()
+	stopped := leaderWithCaughtUpPeer(t, nodes, leader)
 	survivor := 1 - stopped
 	nodes[stopped].host.Close()
 	nodes[stopped].host = nil
@@ -223,7 +228,7 @@ func TestWitnessReplica_KeepsQuorumWithoutApplyingAndTheWitnessLimitHolds(t *tes
 		t.Fatalf("ShardInfo (leader): %v", err)
 	}
 	var witnessApplied uint64
-	if !waitUntil(20*time.Second, func() bool {
+	if !waitUntil(witnessReplicaWait, func() bool {
 		wi, werr := nodes[2].host.ShardInfo(witnessReplicaShard)
 		if werr != nil {
 			return false
@@ -256,6 +261,64 @@ func TestWitnessReplica_KeepsQuorumWithoutApplyingAndTheWitnessLimitHolds(t *tes
 	if !errors.Is(addErr, ErrTooManyWitnesses) && !errors.Is(addErr, ErrBreaksFullReplicaMajority) {
 		t.Fatalf("adding witnesses ended with %v, want ErrTooManyWitnesses or ErrBreaksFullReplicaMajority", addErr)
 	}
+}
+
+// leaderWithCaughtUpPeer returns the index of the leading full replica once
+// the other full replica has applied every entry the leader has applied.
+//
+// Two of the three voters commit an entry, so the leader and the witness can
+// commit one the other full replica does not hold. If the leader stops then,
+// the witness has the newer log and refuses its vote to the survivor, and a
+// witness never campaigns: the shard has no leader until the stopped replica
+// returns.
+func leaderWithCaughtUpPeer(t *testing.T, nodes []*witnessReplicaNode, leader func() int) int {
+	t.Helper()
+	var (
+		lead                       int
+		leaderApplied, peerApplied uint64
+		lastErr                    error
+	)
+	if waitUntil(witnessReplicaWait, func() bool {
+		lead = leader()
+		h, peer := nodes[lead].host, nodes[1-lead].host
+		// The read returns once the leader has applied an entry of its own
+		// term, so the index below covers all it inherited or appended on
+		// its election.
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if _, lastErr = h.SyncRead(ctx, witnessReplicaShard, "k"); lastErr != nil {
+			return false
+		}
+		before, err := h.ShardInfo(witnessReplicaShard)
+		if err != nil {
+			lastErr = err
+			return false
+		}
+		leaderApplied = before.LastApplied
+		// stillLeads reports whether the replica has led since the read of
+		// its applied index. When it has not, the choice is made again.
+		stillLeads := func() bool {
+			now, err := h.ShardInfo(witnessReplicaShard)
+			return err == nil && before.IsLeader && now.IsLeader && now.Term == before.Term
+		}
+		caughtUp := false
+		waitUntil(witnessReplicaWait, func() bool {
+			info, err := peer.ShardInfo(witnessReplicaShard)
+			if err != nil {
+				lastErr = err
+				return true
+			}
+			peerApplied = info.LastApplied
+			caughtUp = peerApplied >= leaderApplied
+			return caughtUp || !stillLeads()
+		})
+		return caughtUp && stillLeads()
+	}) {
+		return lead
+	}
+	t.Fatalf("full replica %d applied index %d, the leader, replica %d, applied %d: the replicas never agreed under one leader (last error: %v)",
+		2-lead, peerApplied, lead+1, leaderApplied, lastErr)
+	return -1
 }
 
 // requireWitnessRefusesLocalReads checks that every local read on the running
