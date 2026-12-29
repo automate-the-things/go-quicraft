@@ -1172,6 +1172,10 @@ func registerSessionResult(err error) RequestResult {
 		// error says it may have been applied: dragonboat reports a request
 		// its shard's stop ended as RequestTerminated.
 		r.code = RequestTerminated
+	case errors.Is(err, quicraft.ErrShardNotFound):
+		// ProposeSession found the shard before it started the registration,
+		// so the shard stopped before the registration reached it.
+		r.code = RequestTerminated
 	}
 	return r
 }
