@@ -131,9 +131,8 @@ const (
 	// maxDurabilitySeq is the largest durability sequence a chunk can carry.
 	// segment.CanFit refuses to write past it so the counter can never wrap and
 	// present an OLD generation as the newest one, which would invert the proof
-	// above. Reaching it takes 2^32 fdatasyncs into a single segment, roughly
-	// three orders of magnitude more than the record count any legal segment
-	// size admits, so the guard is a proof obligation rather than a live path.
+	// above. Reaching it takes 2^32 fdatasyncs into a single segment, more
+	// than ten times the record count the largest legal segment admits, so the guard is a proof obligation rather than a live path.
 	maxDurabilitySeq = uint32(1<<32 - 1)
 )
 

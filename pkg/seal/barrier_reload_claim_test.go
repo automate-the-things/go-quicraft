@@ -18,12 +18,18 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"log"
 	"log/slog"
 	"maps"
 	"reflect"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/jeremyhahn/go-enclave"
+
+	"github.com/jeremyhahn/go-quicraft/pkg/internal/supervise"
 )
 
 // reloadStore is the persisted sealed state of one deployment. It keeps its
@@ -359,7 +365,561 @@ func TestRotateRaisesTheFloorWithTheEpoch(t *testing.T) {
 	}
 }
 
+// levelHandler is a slog handler that runs onRecord for every record of level.
+type levelHandler struct {
+	slog.Handler
+	level    slog.Level
+	onRecord func(slog.Record)
+}
+
+func (levelHandler) Enabled(context.Context, slog.Level) bool { return true }
+
+func (h levelHandler) Handle(_ context.Context, r slog.Record) error {
+	if r.Level == h.level {
+		h.onRecord(r)
+	}
+	return nil
+}
+
+// rotateOutcome is how a Rotate call ended for its caller. text is err's text,
+// which the caller asks for as soon as it has err.
+type rotateOutcome struct {
+	epoch    uint64
+	err      error
+	text     string
+	panicked any
+}
+
+// rotateWithHandler calls b.Rotate with onRecord as the process's handler of
+// the records of level and returns how the call ended, once every contained
+// diagnostic it submitted has been handled. It fails the test when either does
+// not end.
+func rotateWithHandler(t *testing.T, b *Barrier, level slog.Level, onRecord func(slog.Record)) rotateOutcome {
+	t.Helper()
+	h := levelHandler{Handler: slog.Default().Handler(), level: level, onRecord: onRecord}
+	return callWithHandler(t, h, func() (uint64, error) { return b.Rotate(context.Background()) })
+}
+
+// rotateWithLogs calls b.Rotate and returns how the call ended and the text of
+// every record that was logged meanwhile.
+func rotateWithLogs(t *testing.T, b *Barrier) (rotateOutcome, string) {
+	t.Helper()
+	var logs bytes.Buffer
+	h := slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})
+	out := callWithHandler(t, h, func() (uint64, error) { return b.Rotate(context.Background()) })
+	return out, logs.String()
+}
+
+// callWithHandler runs call on its own goroutine with h as the process's log
+// handler. It returns as rotateWithHandler does.
+func callWithHandler(t *testing.T, h slog.Handler, call func() (uint64, error)) rotateOutcome {
+	t.Helper()
+	prev := slog.Default()
+	// SetDefault also points the log package at the new handler, and setting the
+	// previous logger again does not undo that.
+	output, flags := log.Writer(), log.Flags()
+	defer func() {
+		log.SetOutput(output)
+		log.SetFlags(flags)
+	}()
+	slog.SetDefault(slog.New(h))
+	defer slog.SetDefault(prev)
+
+	ended := make(chan rotateOutcome, 1)
+	go func() {
+		var out rotateOutcome
+		defer func() {
+			out.panicked = recover()
+			ended <- out
+		}()
+		if out.epoch, out.err = call(); out.err != nil {
+			out.text = out.err.Error()
+		}
+	}()
+	const wait = 10 * time.Second
+	var out rotateOutcome
+	select {
+	case out = <-ended:
+	case <-time.After(wait):
+		t.Fatal("the call did not end while the log handler ran")
+	}
+	drained := make(chan struct{})
+	supervise.LogContained(func() { close(drained) })
+	select {
+	case <-drained:
+	case <-time.After(wait):
+		t.Fatal("the contained diagnostics were not handled")
+	}
+	return out
+}
+
+// TestLogHandlerCannotChangeHowARotationEnds pins that the diagnostic of a
+// failed verified epoch hook reaches the log handler without its panic, or its
+// use of the barrier, reaching the caller of Rotate: after a tracker panic the
+// caller gets that panic, otherwise the new epoch with the hook's error, and the
+// barrier is usable in both cases.
+func TestLogHandlerCannotChangeHowARotationEnds(t *testing.T) {
+	errHook := errors.New("epoch record is not writable")
+	hooks := map[string]func(uint64) error{
+		"hook fails":  func(uint64) error { return errHook },
+		"hook panics": func(uint64) error { panic("hook panic") },
+	}
+	for _, c := range []struct {
+		hook         string
+		trackerPanic bool
+	}{{"hook fails", true}, {"hook panics", true}, {"hook fails", false}} {
+		for _, handler := range []string{"panics", "reads the epoch"} {
+			name := c.hook + "/handler " + handler
+			if c.trackerPanic {
+				name = "tracker panics/" + name
+			}
+			t.Run(name, func(t *testing.T) {
+				s := testStrategy(t)
+				t.Cleanup(func() { _ = s.Close() })
+				cfg := (&reloadStore{}).config()
+				cfg.VerifiedEpochHook = hooks[c.hook]
+				b := MustNewBarrier(cfg)
+				if err := b.Initialize(context.Background(), s, Credentials{}); err != nil {
+					t.Fatalf("Initialize: %v", err)
+				}
+				if c.trackerPanic {
+					b.invocations = panickingCounter{b.invocations}
+				}
+
+				// Buffered past the one record each case logs.
+				epochs := make(chan uint64, 4)
+				out := rotateWithHandler(t, b, slog.LevelError, func(slog.Record) {
+					if handler == "panics" {
+						epochs <- 0
+						panic("log handler")
+					}
+					epochs <- b.CurrentEpoch()
+				})
+				if c.trackerPanic {
+					if out.panicked != "counter reset" {
+						t.Fatalf("Rotate panicked with %v, want the tracker's panic", out.panicked)
+					}
+				} else if out.panicked != nil || out.epoch != 2 || !errors.Is(out.err, errHook) {
+					t.Fatalf("Rotate = %+v, want epoch 2 with the hook's error", out)
+				}
+				if len(epochs) != 1 {
+					t.Fatalf("the log handler saw %d ERROR record(s), want 1", len(epochs))
+				}
+				if got := <-epochs; handler != "panics" && got != 2 {
+					t.Fatalf("the log handler read epoch %d, want 2", got)
+				}
+
+				ct, err := b.Encrypt(nil, []byte("usable"))
+				if err != nil {
+					t.Fatalf("Encrypt after the rotation: %v", err)
+				}
+				if pt, err := b.Decrypt(nil, ct); err != nil || string(pt) != "usable" {
+					t.Fatalf("Decrypt after the rotation = %q, %v", pt, err)
+				}
+				if err := b.Seal(); err != nil {
+					t.Fatalf("Seal after the rotation: %v", err)
+				}
+			})
+		}
+	}
+}
+
+// TestLogHandlerCannotBlockOrFailARotation pins that the records Rotate itself
+// logs run without the barrier's lock and off the caller's goroutine: a handler
+// that reads the barrier does not block the rotation, and one that panics does
+// not replace its result. The verified epoch hook hears a finished rotation once
+// and an aborted one never.
+func TestLogHandlerCannotBlockOrFailARotation(t *testing.T) {
+	errTracker := errors.New("tracker unavailable")
+	errPersist := errors.New("disk full")
+	for _, c := range []struct {
+		name  string
+		level slog.Level
+		arm   func(*Barrier)
+		err   error
+	}{
+		{"key rotated", slog.LevelInfo, func(*Barrier) {}, nil},
+		{"counter reset failed", slog.LevelWarn, func(b *Barrier) {
+			b.invocations = &mockInvocationCounter{resetErr: errTracker}
+		}, nil},
+		{"tracker clear failed", slog.LevelWarn, func(b *Barrier) {
+			b.nonceTracker = &mockNonceTracker{clearErr: errTracker}
+		}, nil},
+		{"state not persisted", slog.LevelError, func(b *Barrier) {
+			b.config.StatePersister = func(*SealedRootKey) error { return errPersist }
+		}, errPersist},
+	} {
+		for _, handler := range []string{"panics", "reads the epoch"} {
+			t.Run(c.name+"/handler "+handler, func(t *testing.T) {
+				s := testStrategy(t)
+				t.Cleanup(func() { _ = s.Close() })
+				var hooked []uint64
+				cfg := (&reloadStore{}).config()
+				cfg.VerifiedEpochHook = func(epoch uint64) error {
+					hooked = append(hooked, epoch)
+					return nil
+				}
+				b := MustNewBarrier(cfg)
+				if err := b.Initialize(context.Background(), s, Credentials{}); err != nil {
+					t.Fatalf("Initialize: %v", err)
+				}
+				c.arm(b)
+				wantEpoch, wantCurrent, wantHooked := uint64(2), uint64(2), []uint64{2}
+				if c.err != nil {
+					wantEpoch, wantCurrent, wantHooked = 0, 1, nil
+				}
+
+				// Buffered past the one record each case logs at its level.
+				epochs := make(chan uint64, 4)
+				out := rotateWithHandler(t, b, c.level, func(slog.Record) {
+					if handler == "panics" {
+						epochs <- 0
+						panic("log handler")
+					}
+					epochs <- b.CurrentEpoch()
+				})
+				if out.panicked != nil || out.epoch != wantEpoch || !errors.Is(out.err, c.err) {
+					t.Fatalf("Rotate = %+v, want epoch %d with error %v", out, wantEpoch, c.err)
+				}
+				if !reflect.DeepEqual(hooked, wantHooked) {
+					t.Fatalf("the verified epoch hook heard %v, want %v", hooked, wantHooked)
+				}
+				if len(epochs) != 1 {
+					t.Fatalf("the log handler saw %d %v record(s), want 1", len(epochs), c.level)
+				}
+				if got := <-epochs; handler != "panics" && got != wantCurrent {
+					t.Fatalf("the log handler read epoch %d, want %d", got, wantCurrent)
+				}
+			})
+		}
+	}
+}
+
+// lazyError builds its text when it is asked for it and counts how often.
+type lazyError struct {
+	text  string
+	calls int
+}
+
+func (e *lazyError) Error() string {
+	e.calls++
+	e.text = "epoch record is not writable"
+	return e.text
+}
+
+// TestHookFailureIsFormattedByTheCaller pins that the error, or the contained
+// panic value, of the verified epoch hook is turned into text by one goroutine.
+// The caller of Rotate gets the error, so the log handler gets its type as a
+// string and cannot race with the caller's use of it. Nobody else gets the panic
+// value, so the log handler gets the value itself.
+func TestHookFailureIsFormattedByTheCaller(t *testing.T) {
+	for _, hookPanics := range []bool{false, true} {
+		name, key := "hook fails", "error_type"
+		want := struct {
+			kind slog.Kind
+			text string
+		}{slog.KindString, "*seal.lazyError"}
+		if hookPanics {
+			name, key = "tracker and hook panic", "panic"
+			want.kind, want.text = slog.KindAny, "epoch record is not writable"
+		}
+		t.Run(name, func(t *testing.T) {
+			s := testStrategy(t)
+			t.Cleanup(func() { _ = s.Close() })
+			errHook := &lazyError{}
+			cfg := (&reloadStore{}).config()
+			cfg.VerifiedEpochHook = func(uint64) error {
+				if hookPanics {
+					panic(errHook)
+				}
+				return errHook
+			}
+			b := MustNewBarrier(cfg)
+			if err := b.Initialize(context.Background(), s, Credentials{}); err != nil {
+				t.Fatalf("Initialize: %v", err)
+			}
+			if hookPanics {
+				b.invocations = panickingCounter{b.invocations}
+			}
+
+			type logged struct {
+				kind slog.Kind
+				text string
+			}
+			// Buffered past the one record each case logs.
+			records := make(chan logged, 4)
+			out := rotateWithHandler(t, b, slog.LevelError, func(r slog.Record) {
+				r.Attrs(func(a slog.Attr) bool {
+					if a.Key == key {
+						records <- logged{a.Value.Kind(), a.Value.String()}
+					}
+					return true
+				})
+			})
+			if hookPanics {
+				if out.panicked != "counter reset" {
+					t.Fatalf("Rotate panicked with %v, want the tracker's panic", out.panicked)
+				}
+			} else if out.panicked != nil || out.epoch != 2 || !errors.Is(out.err, errHook) {
+				t.Fatalf("Rotate = %+v, want epoch 2 with the hook's error", out)
+			}
+			if len(records) != 1 {
+				t.Fatalf("the log handler saw %d record(s) with %q, want 1", len(records), key)
+			}
+			if got := <-records; got.kind != want.kind || got.text != want.text {
+				t.Fatalf("logged %q = %+v, want %+v", key, got, want)
+			}
+			if errHook.calls != 1 {
+				t.Fatalf("the hook's value was formatted %d time(s), want 1", errHook.calls)
+			}
+		})
+	}
+}
+
 // failingOpenSealed is a root key that cannot be opened; it counts the tries.
+// rotationFailures are the ways a value of the embedder's code reaches a log
+// record of Rotate. arm makes the barrier meet value there.
+var rotationFailures = []struct {
+	name    string
+	message string
+	arm     func(b *Barrier, value error)
+	// shared reports that the caller of Rotate gets the value too.
+	shared bool
+	// epoch is what Rotate returns; panics that it passes a tracker's panic on.
+	epoch  uint64
+	panics bool
+}{
+	{
+		name: "counter reset fails", message: "invocation counter reset failed", epoch: 2,
+		arm: func(b *Barrier, value error) { b.invocations = &mockInvocationCounter{resetErr: value} },
+	},
+	{
+		name: "tracker clear fails", message: "nonce tracker clear failed", epoch: 2,
+		arm: func(b *Barrier, value error) { b.nonceTracker = &mockNonceTracker{clearErr: value} },
+	},
+	{
+		name: "state not persisted", message: "sealed state not persisted", shared: true,
+		arm: func(b *Barrier, value error) {
+			b.config.StatePersister = func(*SealedRootKey) error { return value }
+		},
+	},
+	{
+		name: "hook fails", message: "verified epoch hook failed", shared: true, epoch: 2,
+		arm: func(b *Barrier, value error) {
+			b.config.VerifiedEpochHook = func(uint64) error { return value }
+		},
+	},
+	{
+		name: "tracker panics and hook fails", message: "verified epoch hook failed", panics: true,
+		arm: func(b *Barrier, value error) {
+			b.invocations = panickingCounter{b.invocations}
+			b.config.VerifiedEpochHook = func(uint64) error { return value }
+		},
+	},
+	{
+		name: "tracker and hook panic", message: "verified epoch hook panicked", panics: true,
+		arm: func(b *Barrier, value error) {
+			b.invocations = panickingCounter{b.invocations}
+			b.config.VerifiedEpochHook = func(uint64) error { panic(value) }
+		},
+	},
+}
+
+// recordWith returns the one line of logs that contains message.
+func recordWith(t *testing.T, logs, message string) string {
+	t.Helper()
+	var found []string
+	for line := range strings.Lines(logs) {
+		if strings.Contains(line, message) {
+			found = append(found, line)
+		}
+	}
+	if len(found) != 1 {
+		t.Fatalf("%d record(s) say %q, want 1; logs:\n%s", len(found), message, logs)
+	}
+	return found[0]
+}
+
+// epochReadingError reads the barrier when it is asked for its text.
+type epochReadingError struct{ b *Barrier }
+
+func (e *epochReadingError) Error() string {
+	return fmt.Sprintf("failed at epoch %d", e.b.CurrentEpoch())
+}
+
+// TestRotateFormatsNoValueUnderTheLock pins that Rotate asks no error and no
+// panic value of the embedder's code for its text while it holds the barrier's
+// lock: a text method that reads the barrier would wait for ever. The caller
+// still finds the error it is due, with the text it always had.
+func TestRotateFormatsNoValueUnderTheLock(t *testing.T) {
+	for _, c := range rotationFailures {
+		t.Run(c.name, func(t *testing.T) {
+			s := testStrategy(t)
+			t.Cleanup(func() { _ = s.Close() })
+			b := MustNewBarrier((&reloadStore{}).config())
+			if err := b.Initialize(context.Background(), s, Credentials{}); err != nil {
+				t.Fatalf("Initialize: %v", err)
+			}
+			value := &epochReadingError{b}
+			c.arm(b, value)
+
+			out, logs := rotateWithLogs(t, b)
+			if c.panics != (out.panicked == "counter reset") || (!c.panics && out.panicked != nil) || out.epoch != c.epoch {
+				t.Fatalf("Rotate = %+v, want epoch %d and the tracker's panic: %v", out, c.epoch, c.panics)
+			}
+			var got *epochReadingError
+			if c.shared != (errors.Is(out.err, value) && errors.As(out.err, &got)) || (!c.shared && out.err != nil) {
+				t.Fatalf("Rotate returned error %v, want the embedder's error in it: %v", out.err, c.shared)
+			}
+			want := ""
+			switch {
+			case c.shared && c.epoch == 0:
+				want = "quicraft/seal: rotate aborted, sealed state for epoch 2 not persisted: failed at epoch 1"
+			case c.shared:
+				want = "quicraft/seal: rotated to epoch 2, but the verified epoch hook failed: failed at epoch 2"
+			}
+			if out.text != want {
+				t.Fatalf("the error's text is %q, want %q", out.text, want)
+			}
+			recordWith(t, logs, c.message)
+		})
+	}
+}
+
+// redactedError keeps its text out of a log that resolves slog.LogValuer.
+type redactedError struct{}
+
+func (*redactedError) Error() string        { return "the sealed text" }
+func (*redactedError) LogValue() slog.Value { return slog.StringValue("the text for logs") }
+
+// TestRotateLogsTheLoggedValue pins what the records of Rotate say about a value
+// of the embedder's code. A value that only the record gets is logged as itself,
+// so the form it asks for in LogValue is kept. A value the caller of Rotate gets
+// as well is named by its type alone: two goroutines must not format it at once.
+func TestRotateLogsTheLoggedValue(t *testing.T) {
+	for _, c := range rotationFailures {
+		t.Run(c.name, func(t *testing.T) {
+			s := testStrategy(t)
+			t.Cleanup(func() { _ = s.Close() })
+			b := MustNewBarrier((&reloadStore{}).config())
+			if err := b.Initialize(context.Background(), s, Credentials{}); err != nil {
+				t.Fatalf("Initialize: %v", err)
+			}
+			value := &redactedError{}
+			c.arm(b, value)
+
+			_, logs := rotateWithLogs(t, b)
+			if strings.Contains(logs, value.Error()) {
+				t.Fatalf("the text the value keeps out of logs was logged:\n%s", logs)
+			}
+			want := "the text for logs"
+			if c.shared {
+				want = "error_type=*seal.redactedError"
+			}
+			if line := recordWith(t, logs, c.message); !strings.Contains(line, want) {
+				t.Fatalf("record %q does not contain %q", line, want)
+			}
+		})
+	}
+}
+
+// refusingSealed is a sealed key whose releases fail after they are done: its
+// own, and that of every buffer it is opened into.
+type refusingSealed struct{ enclave.Sealed }
+
+var errReleaseRefused = errors.New("release refused")
+
+func (r refusingSealed) Open(ctx context.Context) (enclave.ByteAccess, error) {
+	buf, err := r.Sealed.Open(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return refusingBuffer{buf}, nil
+}
+
+func (r refusingSealed) Destroy() error {
+	return errors.Join(errReleaseRefused, r.Sealed.Destroy())
+}
+
+type refusingBuffer struct{ enclave.ByteAccess }
+
+func (r refusingBuffer) Destroy() error {
+	return errors.Join(errReleaseRefused, r.ByteAccess.Destroy())
+}
+
+// TestReleaseWarningCannotChangeHowARotationEnds pins that the warning about a
+// refused release of the root key reaches the log handler without the barrier's
+// lock and off the caller's goroutine: a handler that reads the barrier does not
+// block Rotate, and one that panics does not replace the panic of a tracker.
+func TestReleaseWarningCannotChangeHowARotationEnds(t *testing.T) {
+	for _, handler := range []string{"panics", "reads the epoch"} {
+		t.Run("handler "+handler, func(t *testing.T) {
+			s := testStrategy(t)
+			t.Cleanup(func() { _ = s.Close() })
+			b := MustNewBarrier((&reloadStore{}).config())
+			if err := b.Initialize(context.Background(), s, Credentials{}); err != nil {
+				t.Fatalf("Initialize: %v", err)
+			}
+			b.rootKey = refusingSealed{b.rootKey}
+			want := rotateOutcome{epoch: 2}
+			if handler == "panics" {
+				b.invocations = panickingCounter{b.invocations}
+				want = rotateOutcome{panicked: "counter reset"}
+			}
+
+			// Buffered past the one record each case logs.
+			epochs := make(chan uint64, 4)
+			out := rotateWithHandler(t, b, slog.LevelWarn, func(slog.Record) {
+				if handler == "panics" {
+					epochs <- 0
+					panic("log handler")
+				}
+				epochs <- b.CurrentEpoch()
+			})
+			if out != want {
+				t.Fatalf("Rotate = %+v, want %+v", out, want)
+			}
+			if len(epochs) != 1 {
+				t.Fatalf("the log handler saw %d WARN record(s), want 1", len(epochs))
+			}
+			if got := <-epochs; handler != "panics" && got != 2 {
+				t.Fatalf("the log handler read epoch %d, want 2", got)
+			}
+		})
+	}
+}
+
+// TestReleaseSealedWarnsOffTheCaller pins the same for a sealed key, which an
+// aborted rotation releases under the lock: the release is done when the call
+// returns, and the panic of the log handler stays out of it.
+func TestReleaseSealedWarnsOffTheCaller(t *testing.T) {
+	sealed, err := enclave.NewSealed(context.Background(), []byte("a data key of thirty-two bytes!!"))
+	if err != nil {
+		t.Fatalf("NewSealed: %v", err)
+	}
+	warned := make(chan string, 4)
+	h := levelHandler{Handler: slog.Default().Handler(), level: slog.LevelWarn, onRecord: func(r slog.Record) {
+		warned <- r.Message
+		panic("log handler")
+	}}
+	out := callWithHandler(t, h, func() (uint64, error) {
+		releaseSealed(refusingSealed{sealed}, "test key")
+		if sealed.IsAlive() {
+			return 0, errors.New("the key is alive after its release")
+		}
+		return 0, nil
+	})
+	if out != (rotateOutcome{}) {
+		t.Fatalf("releaseSealed ended with %+v, want a plain return", out)
+	}
+	if len(warned) != 1 {
+		t.Fatalf("the log handler saw %d WARN record(s), want 1", len(warned))
+	}
+	if got := <-warned; got != "quicraft/seal: sealed key release failed" {
+		t.Fatalf("logged %q, want the failed release", got)
+	}
+}
+
 type failingOpenSealed struct {
 	enclave.Sealed
 	opens *int

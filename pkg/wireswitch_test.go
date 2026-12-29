@@ -53,7 +53,7 @@ func TestMembersAdvertise(t *testing.T) {
 
 // TestWireSwitchDisabledOnSingleVersionWindow pins that a build whose window
 // holds one version — every build until the next wire version exists —
-// neither records advertisements nor proposes.
+// leaves the wire-version switch disabled.
 func TestWireSwitchDisabledOnSingleVersionWindow(t *testing.T) {
 	h := &Host{}
 	h.wire.Proto = proto.DefaultWireWindow()
@@ -109,8 +109,8 @@ func TestWireSwitch_SingleMemberShardSwitches(t *testing.T) {
 	}
 }
 
-// withWireSwitchFault refuses each wire-version switch proposal with the
-// error fault returns, before it reaches the shard.
+// withWireSwitchFault refuses each wire-version switch proposal for which
+// fault returns an error with that error, before it reaches the shard.
 func withWireSwitchFault(fault func() error) HostOption {
 	return func(o *hostOptions) {
 		o.wireSwitchFault = fault

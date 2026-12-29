@@ -26,8 +26,9 @@ import (
 
 // The sentinel group pins production values: losing the "logdb: " prefix, or
 // aliasing two sentinels so errors.Is cannot tell them apart, both fail here.
-// That distinction is load-bearing — raft falls back to InstallSnapshot on
-// ErrCompacted and retries on ErrUnavailable.
+// That distinction is load-bearing — a follower rejects an append whose
+// previous entry is ErrCompacted, and drops one unanswered when an entry inside
+// its log is ErrUnavailable.
 
 func TestErrorMessagesContainPrefix(t *testing.T) {
 	sentinels := []struct {

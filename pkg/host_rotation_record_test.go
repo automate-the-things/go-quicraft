@@ -81,8 +81,8 @@ func TestHostRotation_WrapperRecordsEveryHostEpoch(t *testing.T) {
 
 // TestHostRotation_WrapperRecordFailureIsReported pins what the guide says
 // about a record write that fails: the barrier has already rotated, and the
-// error the wrapper returns reaches the host, which logs it at Error and skips
-// the retention purge for that rotation.
+// error the wrapper returns reaches the host, which logs it at Error and does
+// not log the rotation as completed.
 func TestHostRotation_WrapperRecordFailureIsReported(t *testing.T) {
 	ctx := context.Background()
 	inner := newLiveRotationBarrier(ctx, t, &liveSealedStore{}, nil)

@@ -359,7 +359,8 @@ func TestAPICheckGate(t *testing.T) {
 	})
 
 	// The first stable version is v1.1.0: every pre-release up to v1.1.0
-	// honours an approval, and no final version or later pre-release does.
+	// honours an approval against a base that is one too, and no final version
+	// or later pre-release does.
 	for _, tc := range []struct {
 		base, version string
 		honoured      bool

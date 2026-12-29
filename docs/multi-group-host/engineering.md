@@ -1065,11 +1065,16 @@ Apply dispatcher -> per-shard goroutine (ordered per shard)
 
 Who may call a shard's `Peer` follows `commitPending`. While no commit is
 pending (the flag is clear), the step worker owns the `Peer` alone and calls it
-without a lock, except for `Tick`, which always takes `raftMu`. While a commit
-is pending, the step and commit workers share it, and every call that can
-overlap holds the per-shard `raftMu`; the step worker extracts no further
-`Update` until the commit or apply worker that finishes the cycle clears the
-flag. The few accessors that read published atomics (leader, term, membership)
+without a lock, except for `Tick`, which always takes `raftMu`. One exception is
+the resume of a paused shard: `Engine.ResumeNode`, called by `Host.ResumeShard`
+on the caller's goroutine, moves the `Peer` back to follower
+(`Peer.RejoinAfterPause`) whether or not a commit is pending. It holds the write
+lock of the step worker's `nodesMu`, which every step iteration holds for
+reading, and the shard's `raftMu`, which keeps the commit worker out. While a
+commit is pending, the step and commit workers share the `Peer`, and every call
+that can overlap holds the per-shard `raftMu`; the step worker extracts no
+further `Update` until the commit or apply worker that finishes the cycle clears
+the flag. The few accessors that read published atomics (leader, term, membership)
 need neither.
 
 A full `commitC` (in memory mode, a full `applyC`) does not block the step
@@ -1361,7 +1366,8 @@ default is a trap:
 | `HostConfig.MaxRetainedEpochs` | 0 (no purge after a rotation) | see [seal-barrier](../seal-barrier/user.md) |
 | `Config.SnapshotEntries` | 100000 | zero selects the default; use `config.SnapshotsDisabled`, and for manual snapshots only also set `Config.SnapshotLogBytes` to `config.NoLimit` |
 | `Config.SessionExpiryEntries` | 100000 | zero selects the default; use `config.SessionExpiryDisabled` |
-| `Config.CheckQuorum`, `PreVote` | nil = enabled | use `config.BoolPtr(false)` to disable; each logs a warning |
+| `Config.CheckQuorum` | nil = on | always on; `config.BoolPtr(false)` is refused |
+| `Config.PreVote` | nil = enabled | use `config.BoolPtr(false)` to disable; it logs a warning |
 | `Config.OrderedConfigChange` | nil = enabled | no effect: membership changes are always serialised; `config.BoolPtr(false)` is accepted and logs a warning |
 | `Config.MaxResponsesPerSession` | 128 | bounds cached responses per session, not sessions |
 | `Config.LeaseRead` | false | requires `CheckQuorum` (`ErrLeaseReadRequiresCheckQuorum`) |

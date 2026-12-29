@@ -27,8 +27,8 @@ import (
 // TestApply_SessionEntryAndCloseInSameBatch is the reproduction of the
 // client-triggerable shard kill: ProposeWithSession immediately followed by
 // CloseSession drains both proposals into one Propose, one CommittedEntries
-// batch and one Apply. The close removes the session before the post-Update
-// RecordResult pass reaches the earlier entry.
+// batch and one Apply. The earlier entry is applied and its result
+// recorded before the close removes the session.
 func TestApply_SessionEntryAndCloseInSameBatch(t *testing.T) {
 	kv := newTestKV()
 	rsm, err := NewStateMachine(1, 1, func(_, _ uint64) interface{} {
@@ -223,8 +223,8 @@ func TestApply_CloseThenReRegisterSameClientInSameBatch(t *testing.T) {
 }
 
 // TestApply_InBatchDuplicateWithCloseInSameBatch verifies at-most-once is
-// preserved when the batch also closes the session: the duplicate is mirrored
-// from the first occurrence, never re-applied.
+// preserved when the batch also closes the session: the duplicate is answered
+// from the session's cached response, never re-applied.
 func TestApply_InBatchDuplicateWithCloseInSameBatch(t *testing.T) {
 	cs := newCountingSM()
 	rsm, err := NewStateMachine(1, 1, func(_, _ uint64) interface{} {
@@ -258,9 +258,10 @@ func TestApply_InBatchDuplicateWithCloseInSameBatch(t *testing.T) {
 
 // TestApply_SessionExpiryCannotDropSessionMidBatch pins the ordering that
 // keeps deterministic session expiry out of the mid-batch removal class:
-// expiry runs after the RecordResult pass, so an entry in the batch always
-// records against a live session. The entry's response must be cached even
-// when the batch's last index expires the session immediately afterwards.
+// a checkpoint's expiry runs after the entries at or below it are applied and
+// their results recorded, so an entry in the batch always records against a
+// live session. The scan at the batch's last index leaves the active session
+// and its cached response in place.
 func TestApply_SessionExpiryCannotDropSessionMidBatch(t *testing.T) {
 	cs := newCountingSM()
 	rsm, err := NewStateMachine(1, 1, func(_, _ uint64) interface{} {
@@ -274,8 +275,8 @@ func TestApply_SessionExpiryCannotDropSessionMidBatch(t *testing.T) {
 	if err := rsm.Sessions().Register(10, 0, 450); err != nil {
 		t.Fatalf("Register(10) = %v", err)
 	}
-	// Client 20 is idle far behind the batch's last index and is expired by
-	// the end-of-batch scan; client 10 is active within the threshold.
+	// Client 20 is idle and is expired at checkpoint 200, before client 10's
+	// entry; client 10 is active within the threshold at checkpoint 500.
 	if err := rsm.Sessions().Register(20, 0, 1); err != nil {
 		t.Fatalf("Register(20) = %v", err)
 	}

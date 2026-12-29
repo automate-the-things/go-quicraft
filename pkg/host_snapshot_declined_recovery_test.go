@@ -51,9 +51,10 @@ func (r *shardFailedRecorder) reports() []config.ShardFailedInfo {
 // the OnShardFailed contract for snapshot completions: a failed completion
 // never fires OnShardFailed from here, whatever the error.
 //
-// OnShardFailed reports a tripped failure latch, once. The only snapshot
-// outcome that trips it — a failed RecoverFromSnapshot — is reported by the
-// latch itself (engine.Node.Fail in the snapshot pool, pinned by the engine's
+// OnShardFailed reports a tripped failure latch, once. The snapshot
+// outcomes that trip it — a restore that began and did not complete, and a
+// rejected recovery whose attempts ran out — are reported where the latch trips
+// (failShard in the engine, pinned for a failed restore by the engine's
 // TestHandleRequest_PostRestoreErrorLatches), so a report here
 // counts the same failure twice. A failed save does not latch at all; that
 // path is pinned end to end by TestSnapshotSaveFailure_DoesNotReportShardFailed.

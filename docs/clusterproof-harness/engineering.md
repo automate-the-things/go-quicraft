@@ -106,8 +106,8 @@ with `-clusterproof.readers=0`, twice: the baseline must pass, and
 CI also runs `make test-clusterproof` in the toolchain image, as a step of the
 `toolchain-suites` job ("Toolchain suites [errfs, modules, cluster
 proof, toolchain image]"). The step runs in the merge queue, on the weekly
-schedule, on a manual run on main, and on a push to main, unless the push is
-docs-only or its commit already has a green merge queue run. On a pull request
+schedule, on a manual run on `main` or `ci/deps-bump`, and on a push to main,
+unless the push is docs-only or its commit already has a green merge queue run. On a pull request
 that is not a draft it runs with the `ci:full` label, or when a changed file
 matches `CLUSTERPROOF_PATTERN` in `ci.yml`: `pkg/internal/raft/`,
 `pkg/logdb/`, `pkg/internal/transport/`, `pkg/proto/`, `pkg/wireswitch*`,

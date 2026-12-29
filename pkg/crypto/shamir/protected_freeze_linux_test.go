@@ -24,7 +24,7 @@ import (
 
 // The two sites that fill a sized enclave and then FREEZE it in place.
 //
-// Memory.Freeze mprotects the region the material was written into, so
+// The enclave's Freeze mprotects the region the material was written into, so
 // there is one region and no locked-to-locked copy into a second, from-bytes
 // enclave.
 //
@@ -40,9 +40,9 @@ import (
 // TestSplitProtected_ShareValuesAreFrozen is a mutation target.
 //
 // Verified by mutation: deleting the `freeze(value)` call in
-// SplitProtected fails here with
+// evalProtectedShares fails here with
 //
-//	protected_freeze_linux_test.go:66: share 1's value is mapped "rw-p": it was
+//	protected_freeze_linux_test.go:73: share 1's value is mapped "rw-p": it was
 //	handed back WRITABLE, so a stray write corrupts the share instead of faulting
 func TestSplitProtected_ShareValuesAreFrozen(t *testing.T) {
 	shares, err := SplitProtected([]byte("a-secret-worth-splitting-32-byte"), 2, 3)
@@ -79,9 +79,9 @@ func TestSplitProtected_ShareValuesAreFrozen(t *testing.T) {
 // TestCombineProtected_ReconstructedSecretIsFrozen is the other mutation target.
 //
 // Verified by mutation: deleting the `freeze(secret)` call in
-// CombineProtected fails here with
+// combineProtected fails here with
 //
-//	protected_freeze_linux_test.go:106: the reconstructed secret is mapped "rw-p":
+//	protected_freeze_linux_test.go:115: the reconstructed secret is mapped "rw-p":
 //	CombineProtected returned a WRITABLE region, so a stray write corrupts the
 //	recovered key instead of faulting
 func TestCombineProtected_ReconstructedSecretIsFrozen(t *testing.T) {
