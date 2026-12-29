@@ -1245,14 +1245,14 @@ func TestStopShard_SnapshotWrapperKeepsAborted(t *testing.T) {
 // code for a refused session, not the generic RequestAborted.
 func TestTranslateResultCode_RegisterSessionRefused(t *testing.T) {
 	refused := &quicraft.SessionError{ClientID: 7, Op: "register", Err: quicraft.ErrInvalidOperation}
-	if got := registerSessionResult(refused).code; got != RequestRejected {
+	if got := registerSessionResult(refused, nil).code; got != RequestRejected {
 		t.Fatalf("refused registration: got %v, want RequestRejected", got)
 	}
-	if got := registerSessionResult(quicraft.ErrTimeout).code; got != RequestTimeout {
+	if got := registerSessionResult(quicraft.ErrTimeout, nil).code; got != RequestTimeout {
 		t.Fatalf("registration timeout: got %v, want RequestTimeout", got)
 	}
 	other := &quicraft.SessionError{ClientID: 7, Op: "close", Err: quicraft.ErrInvalidOperation}
-	if got := registerSessionResult(other).code; got == RequestRejected {
+	if got := registerSessionResult(other, nil).code; got == RequestRejected {
 		t.Fatalf("a close error is not a refused registration: got %v", got)
 	}
 }
@@ -1275,12 +1275,64 @@ func TestRegisterSessionResult_ShardStoppedBeforeRegistration(t *testing.T) {
 	if !errors.Is(err, quicraft.ErrShardNotFound) {
 		t.Fatalf("RegisterSession on a stopped shard: %v, want ErrShardNotFound", err)
 	}
-	if r := registerSessionResult(err); !r.Terminated() {
+	if r := registerSessionResult(err, nil); !r.Terminated() {
 		t.Fatalf("registration on a stopped shard: got %v, want RequestTerminated", r.code)
 	}
 	// Only a registration reads the error this way.
 	if got := translateResultCode(err); got != RequestAborted {
 		t.Fatalf("translateResultCode(ErrShardNotFound) = %v, want RequestAborted", got)
+	}
+}
+
+// ErrShardNotReady is RequestTerminated only when the second lookup says that
+// the shard or the host stopped; the lookup changes no other error's code.
+func TestRegisterSessionResult_NotReadyFollowsLookup(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		err, lookupErr error
+		want           RequestResultCode
+	}{
+		{"not ready, shard runs", quicraft.ErrShardNotReady, nil, RequestDropped},
+		{"not ready, shard stopped", quicraft.ErrShardNotReady, quicraft.ErrShardNotFound, RequestTerminated},
+		{"not ready, host closed", quicraft.ErrShardNotReady, quicraft.ErrClosed, RequestTerminated},
+		{"not ready, lookup failed otherwise", quicraft.ErrShardNotReady, quicraft.ErrTimeout, RequestDropped},
+		{"no leader, shard stopped", quicraft.ErrNotLeader, quicraft.ErrShardNotFound, RequestDropped},
+		{"timeout, host closed", quicraft.ErrTimeout, quicraft.ErrClosed, RequestTimeout},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := registerSessionResult(tc.err, tc.lookupErr).code; got != tc.want {
+				t.Fatalf("registerSessionResult(%v, %v) = %v, want %v", tc.err, tc.lookupErr, got, tc.want)
+			}
+		})
+	}
+}
+
+// A registration the host answered with ErrShardNotReady is RequestDropped
+// while its shard runs, and RequestTerminated once the shard stopped or the
+// host closed. The stop that removes the engine's node between the
+// registration's two lookups cannot be ordered from here, so the test passes
+// the error in and lets a real host answer the second lookup.
+func TestRegisterSessionResult_NotReadyOnRealHost(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		stop func(nh *NodeHost) error
+	}{
+		{"StopShard", func(nh *NodeHost) error { return nh.StopShard(1) }},
+		{"Close", func(nh *NodeHost) error { nh.Close(); return nil }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			nh := newTestNodeHost(t)
+			startTestShard(t, nh, 1, 1)
+			if r := nh.registrationFailure(1, quicraft.ErrShardNotReady); !r.Dropped() {
+				t.Fatalf("on a running shard: got %v, want RequestDropped", r.code)
+			}
+			if err := tc.stop(nh); err != nil {
+				t.Fatalf("%s: %v", tc.name, err)
+			}
+			if r := nh.registrationFailure(1, quicraft.ErrShardNotReady); !r.Terminated() {
+				t.Fatalf("after %s: got %v, want RequestTerminated", tc.name, r.code)
+			}
+		})
 	}
 }
 
