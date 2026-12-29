@@ -149,8 +149,6 @@ func (c *saveControl) counts() (calls, saved int) {
 	return c.calls, c.saved
 }
 
-// lastValueSM is a state machine that holds the last command only, so the
-// memory a host uses is its log, and a snapshot is one value.
 // TestSaveControl_CountsSavesOfEachShard checks the counts the follower-down
 // benchmark judges: saves begun before the failure ended are left out, and the
 // saves of several shards are not added up into one shard's.
@@ -176,6 +174,8 @@ func TestSaveControl_CountsSavesOfEachShard(t *testing.T) {
 	}
 }
 
+// lastValueSM is a state machine that holds the last command only, so the
+// memory a host uses is its log, and a snapshot is one value.
 type lastValueSM struct {
 	shard uint64
 	saves *saveControl
