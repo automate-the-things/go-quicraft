@@ -749,10 +749,13 @@ Procedure:
    `SyncGetShardMembership` on the leader, with a new context, until it answers.
    If `Nodes` lists the joiner, the add is done. If not, repeat the same add,
    with the same replica ID, address and identity: it goes on from an observer.
-   `ErrNodeAlreadyExists` then means that the joiner is a voter, so read the
-   membership again. `ErrCatchUp` means that the joiner did not catch
-   up: check that it runs and is reachable first. Do not add another replica
-   until `Nodes` lists this one.
+   `ErrNodeAlreadyExists` does not prove that the joiner is a voter: an observer
+   that joined with another identity and a witness get it too. Read the
+   membership again and check the joiner's role, address and identity. It is done
+   only when `Nodes` lists the replica ID at the joiner's address and
+   `Identities` has the joiner's identity for it. `ErrCatchUp` means that the
+   joiner did not catch up: check that it runs and is reachable first. Do not add
+   another replica until `Nodes` lists this one.
 
    Open each closed host again with `NewHost` before `SyncRemoveData`, which a
    closed host refuses with `ErrClosed`. If step 2.1 used a network block, lift
