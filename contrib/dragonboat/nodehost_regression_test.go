@@ -1257,6 +1257,33 @@ func TestTranslateResultCode_RegisterSessionRefused(t *testing.T) {
 	}
 }
 
+// A session registration that reaches its shard only after the shard stopped
+// is reported as RequestTerminated, like one the stop finds in flight.
+// ProposeSession registers in a goroutine of its own, after it has found the
+// shard; the test makes the goroutine's two calls once StopShard returned.
+func TestRegisterSessionResult_ShardStoppedBeforeRegistration(t *testing.T) {
+	nh := newTestNodeHost(t)
+	startTestShard(t, nh, 1, 1)
+	session := dbClient.NewSession(1, nil)
+	session.PrepareForRegister()
+	if err := nh.StopShard(1); err != nil {
+		t.Fatalf("StopShard: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err := nh.host.RegisterSession(ctx, session.Inner())
+	if !errors.Is(err, quicraft.ErrShardNotFound) {
+		t.Fatalf("RegisterSession on a stopped shard: %v, want ErrShardNotFound", err)
+	}
+	if r := registerSessionResult(err); !r.Terminated() {
+		t.Fatalf("registration on a stopped shard: got %v, want RequestTerminated", r.code)
+	}
+	// Only a registration reads the error this way.
+	if got := translateResultCode(err); got != RequestAborted {
+		t.Fatalf("translateResultCode(ErrShardNotFound) = %v, want RequestAborted", got)
+	}
+}
+
 // startUnreadyReplica starts replica 1 of a three-member shard on nh with
 // WaitReady set. The other two members never start, so no leader appears.
 func startUnreadyReplica(nh *NodeHost, shardID uint64) error {
