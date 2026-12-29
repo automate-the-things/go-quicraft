@@ -418,3 +418,41 @@ func TestFailedOpenReleasesMergedStatePins(t *testing.T) {
 		t.Fatalf("PurgeEpochsBefore(2) after the failed open = %d, %v; want 1: the pin leaked", n, err)
 	}
 }
+
+// TestReplayMergedStatePinsEpochUntilClose is the control of
+// TestFailedOpenReleasesMergedStatePins: it shows that the merged state an
+// open writes does hold a seal pin on epoch 1. The merged state is the only
+// record the second open writes, so while the shard is open that pin alone
+// keeps the purge off epoch 1, and the close releases it.
+func TestReplayMergedStatePinsEpochUntilClose(t *testing.T) {
+	ctx := context.Background()
+	barrier := newTestBarrier(t)
+	dir := t.TempDir()
+	opts := []Option{WithBlockSize(1024), WithMaxFileSize(64 * 1024), WithBarrier(barrier)}
+	db, err := Open(dir, opts...)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	writeRawStateRecord(t, db, 1, 1, logdb.State{Term: 5, Vote: 2, Commit: 4})
+	writeRawStateRecord(t, db, 1, 1, logdb.State{Term: 3, Vote: 1, Commit: 6})
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	if db, err = Open(dir, opts...); err != nil {
+		t.Fatalf("second Open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if epoch, err := barrier.Rotate(ctx); err != nil || epoch != 2 {
+		t.Fatalf("barrier.Rotate = %d, %v; want epoch 2", epoch, err)
+	}
+	if n, err := barrier.PurgeEpochsBefore(ctx, 2); err != nil || n != 0 {
+		t.Fatalf("PurgeEpochsBefore(2) while the shard is open = %d, %v; want 0: the merged state holds no pin", n, err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if n, err := barrier.PurgeEpochsBefore(ctx, 2); err != nil || n != 1 {
+		t.Fatalf("PurgeEpochsBefore(2) after the close = %d, %v; want 1: the pin leaked", n, err)
+	}
+}
