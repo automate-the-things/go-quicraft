@@ -624,9 +624,12 @@ func (b *Barrier) Config() BarrierConfig { return b.config }
 // to the uninitialized state to roll back an initialization the caller could
 // not complete.
 func (b *Barrier) Initialize(ctx context.Context, strategy SealingStrategy, creds Credentials) error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	return b.runLocked(func() error { return b.initializeLocked(ctx, strategy, creds) })
+}
 
+// initializeLocked is the body of Initialize. The caller must hold b.mu (write
+// lock).
+func (b *Barrier) initializeLocked(ctx context.Context, strategy SealingStrategy, creds Credentials) error {
 	if b.state != barrierUninitialized {
 		return ErrBarrierAlreadyInit
 	}
@@ -734,7 +737,7 @@ func (b *Barrier) initializeWithRootKey(ctx context.Context, strategy SealingStr
 	// Resolve the context-binding capability BEFORE any state transition, so a
 	// deployment that requires positional binding is refused at setup rather
 	// than on its first context-bearing write.
-	binding := contextBindingFor(hwEnc, strategy.ID() == StrategyNone, b.randReader)
+	binding := b.contextBindingFor(hwEnc, strategy.ID() == StrategyNone)
 	if err := b.checkContextAADPolicy(binding); err != nil {
 		return err
 	}
@@ -777,8 +780,10 @@ func (b *Barrier) initializeWithRootKey(ctx context.Context, strategy SealingStr
 		b.state = barrierUnsealed
 		b.setUnsealed(true)
 		b.firstBoot = true
-		b.logDelegatedMode("initialize", binding)
-		slog.Info("barrier initialized (hardware mode)", "epoch", initialEpoch, "context_binding", binding.String())
+		b.recordDelegatedModeLocked("initialize", binding)
+		b.recordLocked(func() {
+			slog.Info("barrier initialized (hardware mode)", "epoch", initialEpoch, "context_binding", binding.String())
+		})
 		return nil
 	}
 
@@ -828,7 +833,8 @@ func (b *Barrier) initializeWithRootKey(ctx context.Context, strategy SealingStr
 	// advances or another blob is loaded over it.
 	b.firstBoot = true
 
-	slog.Info("barrier initialized", "epoch", initialEpoch, "algorithm", b.config.Algorithm.String())
+	algorithm := b.config.Algorithm.String()
+	b.recordLocked(func() { slog.Info("barrier initialized", "epoch", initialEpoch, "algorithm", algorithm) })
 	return nil
 }
 
@@ -1122,7 +1128,7 @@ func (b *Barrier) unsealLocked(ctx context.Context, strategy SealingStrategy, cr
 		}
 		// No-encryption mode can never satisfy a demand for authenticated
 		// positional binding: there is no AEAD to bind anything to.
-		binding := contextBindingFor(hwEnc, true, b.randReader)
+		binding := b.contextBindingFor(hwEnc, true)
 		if err := b.checkContextAADPolicy(binding); err != nil {
 			return err
 		}
@@ -1231,7 +1237,7 @@ func (b *Barrier) unsealWithRootKey(ctx context.Context, strategy SealingStrateg
 
 	// Resolve the context-binding capability BEFORE any state transition; a
 	// deployment that requires positional binding must be refused at setup.
-	binding := contextBindingFor(hwEnc, false, b.randReader)
+	binding := b.contextBindingFor(hwEnc, false)
 	if err := b.checkContextAADPolicy(binding); err != nil {
 		return err
 	}
@@ -1595,9 +1601,11 @@ func (b *Barrier) resolveInvocationBudget(ctx context.Context) {
 // ErrBarrierSealed storms, or Host.EmergencySeal(), which deliberately does
 // not.
 func (b *Barrier) seal() error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	return b.runLocked(b.sealLocked)
+}
 
+// sealLocked is the body of seal. The caller must hold b.mu (write lock).
+func (b *Barrier) sealLocked() error {
 	if b.state != barrierUnsealed {
 		return ErrBarrierSealed
 	}
@@ -1640,7 +1648,7 @@ func (b *Barrier) seal() error {
 	b.state = barrierSealed
 	b.setUnsealed(false)
 
-	slog.Info("barrier sealed")
+	b.recordLocked(func() { slog.Info("barrier sealed") })
 	return nil
 }
 
