@@ -27,12 +27,11 @@
   gives the type of the error instead of its text. An `Error` method that panics
   does not change how the call ends. A `StatePersistError` built elsewhere formats
   its cause at every call, as before. (#1659)
-- `Barrier.Unseal`, `PurgeEpochsBefore` and `SetSealedRootKey` write their log
-  records after the lock is released, in order, before they return. A log handler
-  may use the barrier, and its panic does not reach the caller. When the call
-  itself panics, its records are written on another goroutine. The two errors
-  about the AAD support of a delegated encryptor are still written while the lock
-  is held. (#1659)
+- `Barrier.Initialize`, `Unseal`, `Seal`, `PurgeEpochsBefore` and
+  `SetSealedRootKey` write their log records after the lock is released, in
+  order, before they return. A log handler may use the barrier, and its panic
+  does not reach the caller. When the call itself panics, its records are written
+  on another goroutine. (#1659)
 - All records of `Barrier.Reset` are written on another goroutine, in order.
   (#1659)
 - The records of a claim or a purge that was not persisted, of a failed restart
@@ -41,7 +40,9 @@
   epochs is full also holds their number, under `known_epochs`. (#1659)
 - The records of a backoff state that was not persisted (`error`) and of a barrier
   superseded by another loader (`open_error`) hold the text of the error, or its
-  `slog.LogValuer` form when it has one. (#1659)
+  `slog.LogValuer` form when it has one. The record of a delegated encryptor that
+  fails the AAD probe (`error`) holds the text of the probe's error, with that
+  form in place of its cause. (#1659)
 - The warning about a refused release of a key is written on another goroutine
   too, by every operation of the barrier, with the same limit. It holds the error
   itself, under `error`. A log handler cannot block the release or replace a panic

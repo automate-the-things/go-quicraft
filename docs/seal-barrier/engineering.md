@@ -1010,21 +1010,18 @@ Delegated mode logs `barrier initialized (hardware mode)` and
 
 `Decrypt` failures are returned, not logged.
 
-`Unseal`, `PurgeEpochsBefore` and `SetSealedRootKey` write their records after
-the write lock is released, in order, before they return. `Rotate` and `Reset`
-write theirs on another goroutine, in order and best effort; so do the three
-calls above when embedder code panics in them. In all of them the handler may use
-the barrier, and its panic does not reach the caller. The exceptions are the two
-errors about the AAD support of a delegated encryptor (the failed probe, and
-`RequireContextAAD` on a barrier that cannot bind): `Unseal` writes them with the
-lock held, as `Initialize` and `Seal` write their setup and lifecycle records.
+`Initialize`, `Unseal`, `Seal`, `PurgeEpochsBefore` and `SetSealedRootKey` write
+their records after the write lock is released, in order, before they return.
+`Rotate` and `Reset` write theirs on another goroutine, in order and best effort;
+so do the five calls above when embedder code panics in them. In all of them the
+handler may use the barrier, and its panic does not reach the caller.
 
 How a record of these calls holds an error:
 
 | Field | Records |
 |---|---|
 | `error_type`, the type alone | key rotation aborted; epoch purge aborted; load-generation claim not persisted (`Unseal` and live reload); the rotation `Unseal` forced failed; invocation counter reset or nonce tracker clear failed (`Rotate` and `Reset`); the verified epoch hook failed |
-| `error`, the text, or the `slog.LogValuer` form of an error that has one | unseal backoff state was not persisted |
+| `error`, the text, or the `slog.LogValuer` form of an error that has one | unseal backoff state was not persisted; delegated encryptor does not authenticate the AAD (the probe's error, with that form in place of its cause) |
 | `open_error`, the same form | sealed root key was claimed by another loader |
 | `error`, the error itself | locked memory release was refused or ran without a wipe; sealed key release failed; the verified epoch hook failed while the panic of a tracker is passed on |
 | `panic`, the value itself | the verified epoch hook panicked while the panic of a tracker is passed on |
