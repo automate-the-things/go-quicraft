@@ -22,8 +22,8 @@ import (
 
 // TestBarrier_ContextAADRoundTrip verifies that the additive context-AAD API
 // binds a caller context into the AEAD AAD alongside the epoch: a matching
-// context authenticates, a mismatched context fails closed, and an epoch-only
-// ciphertext still decrypts with a nil context (backward compatibility).
+// context authenticates, and a mismatched context, a nil context and a plain
+// Decrypt all fail closed.
 func TestBarrier_ContextAADRoundTrip(t *testing.T) {
 	b, _ := testInitializedBarrier(t)
 
@@ -100,7 +100,8 @@ func TestBarrier_ContextAADNilIsEpochOnly(t *testing.T) {
 }
 
 // TestBarrier_ContextAADEpochVariants exercises the epoch-returning and
-// epoch-pinned context variants used by the WAL and snapshot call sites.
+// epoch-pinned context variants. The WAL and snapshot call sites use the pinned
+// one.
 func TestBarrier_ContextAADEpochVariants(t *testing.T) {
 	b, _ := testInitializedBarrier(t)
 

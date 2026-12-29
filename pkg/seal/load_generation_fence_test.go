@@ -333,8 +333,7 @@ func TestSingleWriterUnaffectedByFence(t *testing.T) {
 // guard. LoadGeneration is carried through a JSON encode/decode, through
 // cloneSealedRootKey (which copies field by field and silently drops anything
 // not listed), and through the rotate and purge persists — a field that
-// vanishes in any one of those compiles cleanly and disables the fence without
-// a single test failing anywhere else.
+// vanishes in any one of those still compiles cleanly.
 func TestLoadGenerationSurvivesPersistenceRoundTrip(t *testing.T) {
 	captureLogs(t)
 	store := bootstrapFenced(t, 105)

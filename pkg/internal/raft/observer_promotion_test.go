@@ -198,7 +198,7 @@ func TestPromotion_JoinerKeepsTheHintUntilListed(t *testing.T) {
 // TestPromotion_VoterAddedAsObserverBecomesOne: a joiner started as a voter
 // that the leader added as an observer. The role follows the membership, so it is an ordinary observer — not
 // latched, still able to serve reads — rather than a replica that refuses
-// reads and makes its host exit.
+// reads.
 func TestPromotion_VoterAddedAsObserverBecomesOne(t *testing.T) {
 	quietLogs(t)
 	cfg := testConfigWithID(1, 4)
@@ -365,9 +365,9 @@ func TestPromotion_LeaseReadPromiseIsRecordedBeforeAnyAck(t *testing.T) {
 // TestPromotion_RestartedPromotedObserverFoldsTailBeforeCampaign: a replica
 // restarted after its promotion committed, from a base (snapshot) that still
 // lists it as an observer, must fold the committed tail when its election
-// timer fires — and then campaign as the voter it is. The observer test used
-// to run BEFORE the fold, so such a replica refused every campaign until the
-// commit pipeline happened to replay the tail.
+// timer fires — and then campaign as the voter it is. startElection
+// tests the observer role only AFTER the fold: before it, such a replica would
+// refuse every campaign until the commit pipeline replayed the tail.
 func TestPromotion_RestartedPromotedObserverFoldsTailBeforeCampaign(t *testing.T) {
 	quietLogs(t)
 	bootstrap, err := BuildInitialMembershipEntry(proto.Membership{

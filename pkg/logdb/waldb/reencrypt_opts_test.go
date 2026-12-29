@@ -242,7 +242,7 @@ func TestReencrypt_CloseDestErrorDoesNotMaskMigrationError(t *testing.T) {
 
 	seedWAL(t, srcDir, 4)
 
-	// A source-side barrier with no snapshot hook fails the migration itself
+	// A destination-side barrier with no snapshot hook fails the migration itself
 	// (fail-closed on snapshot re-encryption), while the destination Close
 	// fault is armed at the same time.
 	db, err := waldb.Open(srcDir)

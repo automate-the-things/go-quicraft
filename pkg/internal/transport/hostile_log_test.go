@@ -25,6 +25,7 @@ import (
 
 	"github.com/jeremyhahn/go-quicraft/pkg/internal/registry"
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
+	"github.com/quic-go/quic-go"
 )
 
 // ---------------------------------------------------------------------------
@@ -182,9 +183,9 @@ func TestConnectionCleanup_SurvivesHostileRecoveryLog(t *testing.T) {
 }
 
 // TestAcceptLoop_SurvivesAbnormalExits: the accept loop keeps admitting (and
-// refusing) connections after its own log handler — run inline for the
-// per-IP limit warning — panics, with the recovery's handler panicking or
-// exiting in turn, or calls runtime.Goexit.
+// refusing) connections after the log handler of its per-IP limit warning,
+// which runs on the diagnostics worker, panics or calls runtime.Goexit. The
+// recovery of the loop itself is TestAcceptLoop_RecoversCallbackPanic's.
 func TestAcceptLoop_SurvivesAbnormalExits(t *testing.T) {
 	type exitCase struct {
 		prefix string
@@ -195,10 +196,10 @@ func TestAcceptLoop_SurvivesAbnormalExits(t *testing.T) {
 		recoveredRecord = "panic recovered in acceptLoop"
 	)
 	cases := map[string]exitCase{
-		// The warning's handler panics; the iteration's recovery logs, and its
-		// handler panics too (the empty prefix selects anyOfHandler).
+		// The handler panics on the warning, and on a recovery record should
+		// one follow (the empty prefix selects anyOfHandler).
 		"limit panic/log panic": {"", func() { panic("slog handler panicked") }},
-		// The warning's handler calls runtime.Goexit inside the accept loop.
+		// The warning's handler calls runtime.Goexit.
 		"limit Goexit": {limitRecord, runtime.Goexit},
 	}
 	for name, c := range cases {
@@ -250,8 +251,8 @@ func TestAcceptLoop_SurvivesAbnormalExits(t *testing.T) {
 
 			var limited *atomic.Int32
 			if c.prefix == "" {
-				// Both records exit: the warning (inline in the loop) and the
-				// recovery's own diagnostic.
+				// Both records exit: the warning and the recovery's own
+				// diagnostic.
 				limited = new(atomic.Int32)
 				prev := slog.Default()
 				slog.SetDefault(slog.New(anyOfHandler{
@@ -269,6 +270,59 @@ func TestAcceptLoop_SurvivesAbnormalExits(t *testing.T) {
 			awaitCount(t, limited, 1, "the second connection was never refused")
 			send(newSender())
 			awaitCount(t, limited, 2, "the accept loop did not admit (or refuse) another connection after its handler exited")
+		})
+	}
+}
+
+// TestAcceptLoop_RecoversCallbackPanic: a panic in the admission check, which
+// runs on the accept loop itself, is recovered whatever the recovery's log
+// handler does. The connection being admitted is closed and its address's only
+// slot given back, so the next one is admitted.
+func TestAcceptLoop_RecoversCallbackPanic(t *testing.T) {
+	for exitName, exit := range hostileLogExits {
+		t.Run("log "+exitName, func(t *testing.T) {
+			mtls := testMTLSConfig(t)
+			received := newTestHandler()
+			receiver, err := NewQUICTransport(Config{
+				ListenAddress:       "127.0.0.1:0",
+				DeploymentID:        42,
+				MTLSConfig:          mtls,
+				MaxConnectionsPerIP: 1,
+				DialTimeout:         testDialTimeout,
+			}, received, registry.NewRegistry())
+			if err != nil {
+				t.Fatalf("NewQUICTransport(receiver): %v", err)
+			}
+			var checks atomic.Int32
+			receiver.inboundRefusalForTest = func(*quic.Conn) error {
+				if checks.Add(1) == 1 {
+					panic("admission check panicked")
+				}
+				return nil
+			}
+			recovered := installHostileRecords(t, "panic recovered in acceptLoop", exit)
+			if err := receiver.Start(); err != nil {
+				t.Fatalf("receiver.Start: %v", err)
+			}
+			defer func() { _ = receiver.Stop() }()
+			addr := receiver.Addr().String()
+
+			first := newStartedTransport(t, mtls, registry.NewRegistry(), newTestHandler())
+			conn, err := first.getConnection(addr, "")
+			if err != nil {
+				t.Fatalf("getConnection: %v", err)
+			}
+			wantRemoteClose(t, conn, QUICErrConnLimitReached, "connection limit reached")
+			awaitCount(t, recovered, 1, "the accept loop's panic was never recovered")
+
+			reg := registry.NewRegistry()
+			reg.Register(1, 2, addr)
+			second := newStartedTransport(t, mtls, reg, newTestHandler())
+			second.Send([]proto.Message{{Type: proto.Replicate, ShardID: 1, From: 1, To: 2, Term: 1}})
+			received.waitBatch(t, 10*time.Second)
+			if got := checks.Load(); got != 2 {
+				t.Fatalf("the admission check ran %d times, want once per connection (2)", got)
+			}
 		})
 	}
 }

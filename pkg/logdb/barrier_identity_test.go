@@ -23,7 +23,8 @@ type otherPointerBarrier struct{ id int }
 // nestedBarrier has the address of its first field.
 type nestedBarrier struct{ first pointerBarrier }
 
-// sliceBarrier is not comparable: == on two of them panics.
+// sliceBarrier is not comparable: == on two interface values that hold one
+// panics.
 type sliceBarrier struct{ labels []string }
 
 func TestSameBarrier(t *testing.T) {

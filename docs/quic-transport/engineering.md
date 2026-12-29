@@ -59,6 +59,7 @@ Source files:
 | `quic.go`             | `QUICTransport` struct, Start/Stop, Send, send queues, SendSnapshot |
 | `conn.go`             | Connection pool, dial, stream pool, peer incarnations, certificate exclusivity |
 | `recv.go`             | Accept loop, stream dispatch, message-frame decode, peer identity |
+| `admission.go`        | The admission check, asked before the TLS handshake of an inbound connection |
 | `heartbeat.go`        | Pre-serialized heartbeat fast path                          |
 | `frame.go`            | Frame wire format, send-side framing admission (`sendableGroup`) |
 | `flags.go`            | `FlagSnapshot` and `FlagPeerProof`, the frame flags defined outside `frame.go` |
@@ -795,7 +796,8 @@ Source: `pkg/internal/transport/recv.go`
 
 ```
 QUIC Listener
-    |
+    |-- admitConnection(remote), if an AdmissionCheck is set   // refused: CONNECTION_REFUSED, no TLS
+    |-- TLS handshake
     v
 startAcceptLoop()
     |-- sem = make(chan struct{}, MaxIncomingConnections)   // once, kept across restarts
@@ -861,6 +863,16 @@ only then does the host route them to the leader-exec handler instead of the
 raft engine. A frame whose sender fails binding is dropped with the usual
 reason (`missing_identity`, `unknown_member`, `identity_mismatch` and so on)
 before it reaches either.
+
+**Admission check.** With `Config.AdmissionCheck` set, `Start` installs
+`admitConnection` as `quic.Transport.ConnContext`; without one the callback
+stays nil. quic-go calls it on its one server goroutine, before it creates the
+connection, so a refused address costs no TLS work and no connection state, and
+a slow check delays every other new connection. The check runs on a helper
+goroutine while that goroutine waits, so a panic or `runtime.Goexit` in it
+refuses the one connection and cannot end the listener. The refused dialer sees
+a `*quic.TransportError` with `CONNECTION_REFUSED`, which is a plain dial
+failure and not a remembered refusal: its next send dials again.
 
 **Connection limits.** `acceptLoop` enforces `MaxIncomingConnections` (default
 256) via a semaphore and `MaxConnectionsPerIP` (default 16) via an
@@ -1163,6 +1175,10 @@ The `snapshotReceiver` enforces host-wide limits:
   accepted chunk for the whole transfer. Charging the frame length alone
   under-counts residency by roughly 2.6x for minimum-size chunks and lets
   concurrent transfers hold multiples of the configured budget.
+  `TransportConfig.Validate` refuses a value above 0 but below
+  `proto.MaxSnapshotChunkDataLen` plus 64 KiB, the memory one largest chunk
+  needs; 0 selects the default. Both budget rejections name
+  `MaxSnapshotReceiveMemory`, and the per-peer one names the share.
 - **MaxSnapshotReceiveRate** (default 256 MB/s): the receive loop paces chunk
   reads by sleeping proportional to each chunk's size (`rateLimitChunkSleep`).
   This one is not host-wide: it paces each transfer separately, so the
@@ -1177,7 +1193,10 @@ quorum:
 - `maxPerPeerMemory`, derived from the global budget in the same proportion
   (`perPeerSnapshotMemory`), floored so one maximum-size legal chunk always
   fits and clamped to the global budget. Without it a peer entitled to two of
-  four slots could still charge the *whole* budget against either one.
+  four slots could still charge the *whole* budget against either one. At the
+  defaults the share is 512 MiB: a larger snapshot is refused on every
+  attempt, so size the budget at more than n/ceil(n/2) (about 2) times the
+  largest snapshot.
 
 Both are keyed on `snapshotFairnessKey`, derived from the peer's authenticated
 certificate rather than from anything the peer picks per connection. Keying a
@@ -1793,6 +1812,7 @@ is dropped at Debug level and counted as `unresolved_target`.
 | `UDPRecvBufSize`                | int           | 7 MB           | `SO_RCVBUF`; 0 takes the default, a negative value skips the `setsockopt`, but `quic-go` still tries to raise a smaller buffer to 7 MiB |
 | `UDPSendBufSize`                | int           | 7 MB           | `SO_SNDBUF`; 0 takes the default, a negative value skips the `setsockopt`, but `quic-go` still tries to raise a smaller buffer to 7 MiB |
 | `DisableCompression`            | bool          | false          | Disable Snappy compression           |
+| `AdmissionCheck`                | interface     | nil            | Asked for every new inbound connection before its TLS handshake; an error refuses it |
 | `TransportDisabled`             | bool          | false          | Skip mTLS validation and skip building the transport (same effect as `WithoutTransport()`) |
 
 The internal `transport.Config` adds fields the public struct does not

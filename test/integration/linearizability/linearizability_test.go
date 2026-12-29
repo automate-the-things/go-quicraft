@@ -135,7 +135,7 @@ func partitionByKey(history []porcupine.Event) [][]porcupine.Event {
 // The specification is deliberately NONDETERMINISTIC: an indeterminate write
 // has two legal successor states — applied and not applied — and porcupine's
 // power set construction explores both. A deterministic model would have to
-// pick one, and either choice turns a real lost write into a pass.
+// pick one, and either choice rejects a legal history.
 func kvModel() porcupine.Model {
 	nm := kvSpec()
 	nm.PartitionEvent = partitionByKey
@@ -326,7 +326,8 @@ func requireServedSince(t *testing.T, r *opRecorder, mark int64, phase string) {
 }
 
 // begin registers a call and returns its record. Every begin MUST be followed
-// by exactly one finish or indeterminate.
+// by a finish or an indeterminate. An operation retried under one record takes
+// an indeterminate per failed attempt; the last call decides its outcome.
 func (r *opRecorder) begin(clientID int, input kvInput) *opRecord {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -411,9 +412,10 @@ func (r *opRecorder) stats() (total, determinate, writes, reads int) {
 // linearize its effect anywhere at or after the call.
 //
 // The unknown return is emitted rather than left out because porcupine
-// (v1.1.0) requires every call to have a matching return: makeLinkedEntries
+// (v1.3.1) requires every call to have a matching return: makeLinkedEntries
 // resolves a call's match from a map keyed by Id and checkSingle assumes
-// len(history)/2 pairs, so a genuinely unmatched CallEvent panics the checker.
+// len(history)/2 pairs and takes an entry without a match for a return, so a
+// genuinely unmatched CallEvent makes the verdict meaningless.
 // A trailing Unknown return is the same thing semantically and is exactly the
 // encoding porcupine's own Jepsen :info fixtures use.
 func (r *opRecorder) events() []porcupine.Event {
@@ -485,8 +487,8 @@ func (r *opRecorder) report() (violations []string, census map[string]int) {
 // Typed Errors
 // ---------------------------------------------------------------------------
 
-// LinearizabilityViolationError is returned when porcupine detects a
-// linearizability violation in the recorded operation history.
+// LinearizabilityViolationError describes a check of the recorded operation
+// history that porcupine did not decide Ok: Illegal or Unknown.
 type LinearizabilityViolationError struct {
 	Result        porcupine.CheckResult
 	NumOps        int
@@ -588,10 +590,10 @@ func floorFor(numClients int, active time.Duration) opsFloor {
 // Linearizability Check Helper
 // ---------------------------------------------------------------------------
 
-// logPartitionCensus reports the per-key shape porcupine actually searches:
-// the widest partition, the deepest concentration of indeterminate operations,
-// and how many partitions there are. These are the only three numbers that
-// explain a checker timeout.
+// logPartitionCensus reports the per-key shape of a history: how many
+// partitions there are, and the operation and indeterminate counts of the five
+// with the most indeterminate operations. checkLinearizability passes it the
+// recorded history, before pruneHistory.
 func logPartitionCensus(t *testing.T, events []porcupine.Event) {
 	t.Helper()
 
@@ -641,7 +643,7 @@ func logPartitionCensus(t *testing.T, events []porcupine.Event) {
 const perPartitionCheckTimeout = 60 * time.Second
 
 // diagnosePartitions re-checks every key independently and reports the ones
-// that did not come back Ok, with the operations porcupine could not place.
+// that did not come back Ok, each with its whole history.
 //
 // A whole-history Unknown says only that the search ran out of budget; it does
 // not say on which key, and it does not distinguish "expensive but legal" from
@@ -738,7 +740,9 @@ func pruneHistory(events []porcupine.Event) (pruned []porcupine.Event, puts, get
 
 // pruneNeverReadIndeterminatePuts drops every indeterminate PUT whose value no
 // determinate GET in the same partition ever returned. It is an EXACT
-// reduction: the pruned history is linearizable iff the original is.
+// reduction for a key that takes no append: the pruned history is linearizable
+// iff the original is. No workload puts and appends to one key; an append
+// returns the accumulated value, which can show a put that no get returned.
 //
 //   - If the original has a linearization, each such put is either not applied
 //     or applied and overwritten before any get (otherwise some get would have
@@ -1081,7 +1085,7 @@ func clientWorker(
 		default:
 		}
 
-		// See minOpInterval: the history is bounded by op count, not by how
+		// See minOpInterval: the history is bounded by the pacing, not by how
 		// fast the host is.
 		if wait := time.Until(nextOp); wait > 0 {
 			pause(wait, done)
@@ -1606,8 +1610,8 @@ func TestLinearizability_3Node_LeaderFailover(t *testing.T) {
 // invariant on an EVEN-sized shard. Even N is where an off-by-one in the
 // quorum computation shows up: quorumOf(4) must be 3, and a quorum of 2 would
 // let two candidates each collect a "majority" and lead the same term. The
-// leader/term guard samples every host on every poll and fails immediately if
-// that ever happens, including while the killed leader is rejoining.
+// leader/term guard samples every host on every poll and marks the test failed
+// if it sees that, including while the killed leader is rejoining.
 //
 // # What this test does NOT cover, and where that lives
 //
@@ -1670,8 +1674,8 @@ func TestLinearizability_4Node_ElectionSafety(t *testing.T) {
 	t.Logf("new leader elected: node[%d]", newLeaderIdx)
 	elected := recorder.mark()
 
-	// Restart the old leader restartAfter later. It comes back believing it
-	// led its old term; the guard keeps watching it as it rejoins.
+	// Restart the old leader restartAfter later. It comes back as a follower
+	// with the state in its WAL; the guard keeps watching it as it rejoins.
 	restartTimer := time.NewTimer(restartAfter)
 	<-restartTimer.C
 	restartTimer.Stop()
@@ -1789,7 +1793,7 @@ func TestLinearizability_5Node_MinorityDown(t *testing.T) {
 		stoppedCount++
 	}
 
-	// Confirm leader is still alive with degraded quorum.
+	// Confirm the shard has a leader with two nodes down.
 	cluster.waitForClusterLeader(shardID, failoverTimeout)
 
 	wait()
@@ -1897,11 +1901,11 @@ func TestLinearizability_3Node_FollowerRestart(t *testing.T) {
 }
 
 // TestLinearizability_5Node_RollingRestart simulates a rolling deployment by
-// stopping and restarting follower nodes one at a time. At no point is more
-// than one node down, so the 5-node cluster always maintains a 4-node
-// majority quorum. Each restarted node recovers from its WAL and catches
-// up while clients continue issuing operations. The full operation history
-// must be linearizable.
+// stopping and restarting three follower nodes one at a time. At no point is
+// more than one node down, so the 5-node cluster always keeps 4 nodes, one
+// more than its majority quorum. Each restarted node recovers from its WAL
+// and catches up while clients continue issuing operations. The full operation
+// history must be linearizable.
 func TestLinearizability_5Node_RollingRestart(t *testing.T) {
 	const (
 		numNodes   = 5
@@ -1956,8 +1960,8 @@ func TestLinearizability_5Node_RollingRestart(t *testing.T) {
 // TestLinearizability_3Node_SnapshotDuringLoad verifies that automatic
 // snapshots and log compaction do not violate linearizability. With
 // SnapshotEntries set very low (50), multiple snapshots fire during the
-// test, exercising the snapshot creation, log truncation, and recovery
-// code paths under concurrent client load.
+// test, exercising the snapshot creation and log truncation code paths
+// under concurrent client load.
 func TestLinearizability_3Node_SnapshotDuringLoad(t *testing.T) {
 	const (
 		numNodes   = 3
@@ -2067,8 +2071,8 @@ func TestLinearizability_3Node_LeaderRestart(t *testing.T) {
 // TestLinearizability_5Node_MembershipAddRemove verifies that dynamic
 // membership changes (adding and removing nodes) do not violate
 // linearizability. A 6th node is added to a running 5-node cluster, then
-// a follower is removed. Raft joint consensus ensures safety during
-// configuration transitions while clients continuously read and write.
+// a follower is removed, while clients continuously read and write. Membership
+// changes one member at a time, so the old and new quorums always overlap.
 func TestLinearizability_5Node_MembershipAddRemove(t *testing.T) {
 	const (
 		numNodes   = 5
@@ -2105,7 +2109,7 @@ func TestLinearizability_5Node_MembershipAddRemove(t *testing.T) {
 	waitForCatchUpUntil(t, cluster, shardID, newIdx, clientsEnd)
 	t.Logf("node[%d] has joined and caught up", newIdx)
 
-	// At 8s, remove a follower (not the leader, not the newly added node).
+	// 5s after the catch-up, remove a follower (not the leader, not the newly added node).
 	removeNodeTimer := time.NewTimer(5 * time.Second)
 	<-removeNodeTimer.C
 	removeNodeTimer.Stop()
@@ -2151,7 +2155,7 @@ func TestLinearizability_5Node_MembershipAddRemove(t *testing.T) {
 // proposals produce a linearizable history under a NON-IDEMPOTENT workload.
 // Sessions provide at-most-once delivery, so a duplicate apply must be
 // impossible; the append workload makes such a duplicate observable, and
-// every eighth operation is deliberately re-proposed under the same series ID
+// every eighth append is deliberately re-proposed under the same series ID
 // to check that the engine hands back the cached response instead of applying
 // the entry a second time.
 func TestLinearizability_3Node_SessionProposal(t *testing.T) {
@@ -2240,8 +2244,9 @@ func TestLinearizability_3Node_LeaseRead(t *testing.T) {
 
 // TestLinearizability_5Node_HighThroughput is a sustained high-throughput
 // stress test with 16 concurrent clients on a 5-node cluster. The longer
-// duration and higher client count exercise internal batching, pipeline
-// buffering, and rate limiting paths that shorter tests may not trigger.
+// duration and higher client count exercise internal batching and pipeline
+// buffering paths that shorter tests may not trigger. No rate limiter is
+// configured.
 func TestLinearizability_5Node_HighThroughput(t *testing.T) {
 	const (
 		numNodes   = 5

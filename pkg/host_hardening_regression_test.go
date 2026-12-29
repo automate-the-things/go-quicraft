@@ -51,17 +51,16 @@ func TestRequestConfigChange_RollbackRestoresPriorAddress(t *testing.T) {
 	const observerAddr = "127.0.0.1:7002"
 	const promotedAddr = "127.0.0.1:7099"
 
-	// CheckQuorum off: this node is deliberately left as the only live
-	// member of a two-voter shard below, and must stay leader for the
-	// duration rather than stepping down on lost quorum.
-	scfg := testShardConfig(shardID, localReplicaID)
-	scfg.CheckQuorum = config.BoolPtr(false)
+	// This node is deliberately left as the only live member of a two-voter
+	// shard below, and must stay leader for the duration rather than stepping
+	// down on lost quorum.
+	scfg := testSteadyShardConfig(shardID, localReplicaID)
 
 	if err := h.StartShard(map[uint64]string{localReplicaID: "127.0.0.1:5000"},
 		false, testCreateFunc, scfg); err != nil {
 		t.Fatalf("StartShard: %v", err)
 	}
-	waitForLeader(t, h, shardID)
+	electSteadyLeader(t, h, shardID)
 
 	// Commit a second voter so quorum becomes 2. This entry commits under
 	// the OLD single-voter config, but from here on nothing else can commit:
@@ -128,16 +127,15 @@ func TestRequestConfigChange_RollbackRemovesFirstTimeAdd(t *testing.T) {
 	const shardID, localReplicaID, newReplicaID = uint64(1), uint64(1), uint64(3)
 	const newAddr = "127.0.0.1:7003"
 
-	// CheckQuorum=false: the single live voter must keep the lease for the
-	// test's duration rather than stepping down on lost quorum.
-	scfg := testShardConfig(shardID, localReplicaID)
-	scfg.CheckQuorum = config.BoolPtr(false)
+	// The single live voter must stay leader for the test's duration rather
+	// than stepping down on lost quorum.
+	scfg := testSteadyShardConfig(shardID, localReplicaID)
 
 	if err := h.StartShard(map[uint64]string{localReplicaID: "127.0.0.1:5000"},
 		false, testCreateFunc, scfg); err != nil {
 		t.Fatalf("StartShard: %v", err)
 	}
-	waitForLeader(t, h, shardID)
+	electSteadyLeader(t, h, shardID)
 
 	// Commit a second voter so quorum becomes 2. This entry commits under
 	// the OLD single-voter config, but from here on nothing else can commit:
@@ -316,7 +314,9 @@ func TestShardHealth_DerivesLiveState(t *testing.T) {
 	}
 	ns := testLoadNode(h, shardID)
 
-	// No leader known yet.
+	// No leader known. The store waits for the shard's own election, whose
+	// report would otherwise overwrite it.
+	waitForLeaderReport(t, h, shardID)
 	ns.leaderID.Store(0)
 	if got := h.buildShardInfo(ns).Health; got != ShardNoLeader {
 		t.Errorf("health with no leader = %v, want ShardNoLeader", got)

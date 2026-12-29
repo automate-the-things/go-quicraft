@@ -174,8 +174,8 @@ func TestImportSnapshot_StaleRetryLeavesTheLiveSnapshotIntact(t *testing.T) {
 			}
 
 			// The retry: SAME index, a longer and completely different payload.
-			// Length matters — a shorter rewrite is invisible to a length-only
-			// check, and a longer one proves the file was truncated first.
+			// Length matters — a same-length rewrite is invisible to a
+			// length-only check, and a longer one is not.
 			retryErr := f.importArtifact(t, 900,
 				[]byte("A-COMPLETELY-DIFFERENT-AND-MUCH-LONGER-REPLACEMENT-PAYLOAD"))
 			if retryErr == nil {
@@ -199,12 +199,10 @@ func TestImportSnapshot_StaleRetryLeavesTheLiveSnapshotIntact(t *testing.T) {
 // TestImportSnapshot_RefusesAPreExistingDestinationDirectory covers the other
 // half of the same hazard, the one the staleness check alone cannot catch: a
 // directory at the artifact's index that the LogDB does NOT reference (an
-// import whose LogDB write was lost, or a retained snapshot older than the
-// recorded one). The import must refuse and leave it alone.
+// import whose LogDB write was lost). The import must refuse and leave it alone.
 //
 // Handing discardImportDir this canonical path would let a FAILED import at a
-// colliding index remove the pre-existing snapshot outright while LogDB still
-// pointed at it.
+// colliding index remove the pre-existing snapshot outright.
 func TestImportSnapshot_RefusesAPreExistingDestinationDirectory(t *testing.T) {
 	f := newLiveImportFixture(t, false)
 
@@ -260,8 +258,8 @@ func TestImportSnapshot_FailureMidStreamDiscardsOnlyItsOwnStaging(t *testing.T) 
 	}
 	before := f.capture(t)
 
-	// An artifact at a HIGHER index — every check passes — whose body dies
-	// mid-copy.
+	// An artifact at a HIGHER index — every check passes — whose stream dies
+	// inside the trailer, after the whole payload.
 	artifact := buildSnapshotArtifact(t, 1200, 6, 0, proto.Membership{},
 		snapshotEnvelope([]byte("this payload is never fully delivered")))
 	wantErr := errors.New("import test: reader failed mid-stream")
@@ -330,8 +328,8 @@ func TestImportSnapshot_ConcurrentImportsOfTheSameIndex(t *testing.T) {
 
 // TestImportSnapshot_RejectsIndexZero pins that index 0 is refused. It means "no snapshot",
 // and as a directory name snapshot-00000000000000000000 sorts FIRST: the
-// restore would be the first thing snapshot GC destroys and would never be the
-// one latestSnapshotDir recovers.
+// restore would be the first in snapshot GC's removal window, and never the one
+// latestSnapshotDir returns while another directory exists.
 func TestImportSnapshot_RejectsIndexZero(t *testing.T) {
 	f := newLiveImportFixture(t, false)
 
@@ -351,15 +349,14 @@ func TestImportSnapshot_RejectsIndexZero(t *testing.T) {
 
 // TestMockLogDB_RejectsStaleSnapshotSave is the mock-fidelity guard.
 //
-// mockLogDB stored every snapshot unconditionally while memdb.MemDB and
-// waldb.DB both refuse a save that does not advance the recorded index. Every
-// ImportSnapshot test in this package runs against the mock, so that one
-// divergence made the entire import suite blind to what production storage
-// actually does on a retried or index-colliding artifact — and the data
-// destruction that behaviour exposed was invisible.
+// memdb.MemDB and waldb.DB both refuse a save that does not advance the
+// recorded index. Many ImportSnapshot tests in this package run against the
+// mock, so a mock that stored every snapshot unconditionally would make them
+// blind to what production storage actually does on a retried or
+// index-colliding artifact.
 //
-// The mock is compared against a REAL LogDB rather than against a hard-coded
-// expectation, so the two cannot drift apart again.
+// The mock and memdb run the same cases and are held to the same expectation,
+// so the two cannot drift apart on them.
 func TestMockLogDB_RejectsStaleSnapshotSave(t *testing.T) {
 	cases := []struct {
 		name string
@@ -397,8 +394,8 @@ func TestMockLogDB_RejectsStaleSnapshotSave(t *testing.T) {
 }
 
 // assertNoImportStagingDirs fails if an import staging directory survived. A
-// leaked one is a full copy of the state machine kept forever beside the
-// snapshot tree.
+// leaked one is a copy of the state machine kept beside the snapshot tree until
+// the shard's next start sweeps it.
 func assertNoImportStagingDirs(t *testing.T, dir string) {
 	t.Helper()
 	entries, err := os.ReadDir(dir)

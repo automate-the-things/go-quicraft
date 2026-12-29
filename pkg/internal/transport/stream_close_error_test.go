@@ -135,9 +135,9 @@ type frameArrival struct {
 // on every stream of every connection and reports each one, numbering the
 // connections in the order they were accepted, from 1.
 //
-// stallAt stops the reads: the next frame whose header arrives after it is
-// set is read only up to stallAt bytes of its payload, reported on stalled,
-// and then left unread until its connection ends.
+// stallAt stops the reads: the next frame longer than stallAt bytes whose
+// header arrives after it is set is read only up to stallAt bytes of its
+// payload, reported on stalled, and then left unread until its connection ends.
 type rawFrameListener struct {
 	ln       *quic.Listener
 	arrivals chan frameArrival
