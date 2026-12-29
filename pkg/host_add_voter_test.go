@@ -266,12 +266,16 @@ type panicOnceHandler struct {
 	slog.Handler
 	message string
 	fired   *atomic.Bool
+	hold    func() // called before the panic, unless nil
 }
 
 func (h panicOnceHandler) Enabled(context.Context, slog.Level) bool { return true }
 
 func (h panicOnceHandler) Handle(_ context.Context, r slog.Record) error {
 	if r.Message == h.message && h.fired.CompareAndSwap(false, true) {
+		if h.hold != nil {
+			h.hold()
+		}
 		panic("the log handler panics")
 	}
 	return nil
@@ -313,6 +317,64 @@ func TestAddNode_StepWorkerUnwindsAfterThePromotion(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatal("Close still waits for the add")
+	}
+}
+
+// TestAddNode_StepWorkerUnwindsAsTheHostCloses makes the same panic come when
+// Host.Close is about to stop the engine. The step worker is not started again,
+// so no later tick reports the end of the catch-up: only the unwinding does.
+func TestAddNode_StepWorkerUnwindsAsTheHostCloses(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), addVoterWait)
+	defer cancel()
+	var fired atomic.Bool
+	reached, release := make(chan struct{}), make(chan struct{})
+	installDefaultLogger(t, panicOnceHandler{
+		Handler: slog.DiscardHandler,
+		message: "new server caught up, promoting it to a voter",
+		fired:   &fired,
+		hold: func() {
+			close(reached)
+			<-release
+		},
+	})
+	h := startLoneVoter(t)
+	standInReplica(t, h, 1, 2)
+	rs, err := h.RequestAddNode(ctx, 1, 2, "127.0.0.1:6002", 0)
+	if err != nil {
+		close(release)
+		t.Fatalf("RequestAddNode: %v", err)
+	}
+	defer rs.Release()
+	select {
+	case <-reached:
+	case <-ctx.Done():
+		close(release)
+		t.Fatal("the promotion was not logged")
+	}
+
+	closed := make(chan error, 1)
+	go func() { closed <- h.Close() }()
+	// Close stops the engine right after the sweeper, well within the delay
+	// before a step worker is started again.
+	select {
+	case <-h.sweepDone:
+		close(release)
+	case <-ctx.Done():
+		close(release)
+		t.Fatal("Close did not get as far as the engine")
+	}
+	select {
+	case err := <-closed:
+		// The held step worker outlasts the drain.
+		if err != nil && !errors.Is(err, ErrShutdownTimeout) {
+			t.Fatalf("Close: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("Close still waits for the add")
+	}
+	// The entry is in the log, so a refusal must not be a definite one.
+	if err := resultOf(ctx, t, rs); err != nil && !MaybeApplied(err) {
+		t.Fatalf("the add = %v, want success or an error that may be applied", err)
 	}
 }
 

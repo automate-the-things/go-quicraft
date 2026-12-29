@@ -65,10 +65,11 @@ type CatchUp struct {
 	// Ended receives nil when the promotion is in the log, where the outcome
 	// of the entry with Key is the outcome of the call. It also receives nil
 	// when the step worker unwinds after a BeforePromote that returned true:
-	// the entry may be in the log. Otherwise nothing was appended and it receives the reason: a NotLeaderError,
-	// ErrCatchUpTooSlow, ErrCatchUpNoProgress, the membership's refusal of the
-	// change, or the leader's refusal of the entry, which follows a
-	// BeforePromote that returned true.
+	// the entry may be in the log. Otherwise nothing was appended and it
+	// receives the reason: a NotLeaderError, ErrCatchUpTooSlow,
+	// ErrCatchUpNoProgress, the membership's refusal of the change, or the
+	// leader's refusal of the entry, which follows a BeforePromote that
+	// returned true.
 	Ended func(err error)
 }
 
