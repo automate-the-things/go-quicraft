@@ -42,8 +42,7 @@ import (
 
 // testMTLSConfig returns a valid MTLSConfig for use in tests. It generates
 // an ephemeral CA and leaf certificate signed by that CA. The certs are
-// cached per test via t.Helper() but regenerated for each test to avoid
-// cross-test contamination.
+// generated anew on every call, which avoids cross-test contamination.
 func testMTLSConfig(t testing.TB) *MTLSConfig {
 	t.Helper()
 	caCertPEM, _, certPEM, keyPEM := generateTestCertPair(t)
@@ -168,12 +167,6 @@ func transportPair(t testing.TB, deploymentID uint64) (
 	return t1, t2, handler1, handler2, cleanup
 }
 
-// transportPairWith is the general form of transportPair: it accepts the two
-// MessageHandler implementations and optional Config mutators applied to BOTH
-// endpoints before construction, so callers that need custom handlers or
-// non-default transport tuning (benchmarks, in particular) reuse the same
-// loopback + mTLS + registry setup instead of building their own.
-// Returns (sender, receiver, cleanup).
 // testDialTimeout is the dial budget the transport pair fixture runs with.
 // Production's 5s is a liveness budget backed by Raft retransmission; a test
 // that dials directly has no retransmission, so a handshake slowed past 5s by
@@ -191,6 +184,12 @@ const testDialTimeout = 60 * time.Second
 // use it; a test that dials a live peer never should.
 func withProductionDialBudget(c *Config) { c.DialTimeout = dialTimeout }
 
+// transportPairWith is the general form of transportPair: it accepts the two
+// MessageHandler implementations and optional Config mutators applied to BOTH
+// endpoints before construction, so callers that need custom handlers or
+// non-default transport tuning (benchmarks, in particular) reuse the same
+// loopback + mTLS + registry setup instead of building their own.
+// Returns (sender, receiver, cleanup).
 func transportPairWith(
 	t testing.TB,
 	deploymentID uint64,
@@ -473,8 +472,8 @@ func TestHeartbeatUsesStreamZero(t *testing.T) {
 	}
 }
 
-// TestStreamPoolDifferentShards verifies that messages for different shards
-// may use different stream indices.
+// TestStreamPoolDifferentShards verifies that messages for two different
+// shards to the same target are delivered.
 func TestStreamPoolDifferentShards(t *testing.T) {
 	t1, _, _, handler2, cleanup := transportPair(t, 42)
 	defer cleanup()
@@ -1117,7 +1116,7 @@ func TestQUICTransport_ReconnectAfterFailure(t *testing.T) {
 		t.Fatalf("NewQUICTransport(2b) failed: %v", err)
 	}
 	if err := t2b.Start(); err != nil {
-		// The address may still be in TIME_WAIT. In that case, the test
+		// The address may still be in use. In that case, the test
 		// still validates that the send path handles errors gracefully.
 		t.Logf("t2b.Start on same address failed (TIME_WAIT expected): %v", err)
 		t.Log("reconnection test: verified send path handles connection errors gracefully")
@@ -1163,7 +1162,7 @@ func TestQUICTransport_ReconnectAfterFailure(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// SetEpochTracker tests (line 334 - currently 0% coverage)
+// SetEpochTracker tests
 // ---------------------------------------------------------------------------
 
 // TestSetEpochTracker_NilTracker verifies that SetEpochTracker can accept nil
@@ -1229,7 +1228,7 @@ func TestSetEpochTracker_BeforeStart(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// Addr tests (line 414 - currently 0% coverage)
+// Addr tests
 // ---------------------------------------------------------------------------
 
 // TestAddr_ReturnsValidAddressAfterStart verifies that Addr returns
@@ -1270,7 +1269,7 @@ func TestAddr_ReturnsValidAddressAfterStart(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// SendQueueCount tests (line 877 - currently 0% coverage)
+// SendQueueCount tests
 // ---------------------------------------------------------------------------
 
 // TestSendQueueCount_ThreadSafe verifies that SendQueueCount can be called
@@ -1310,11 +1309,11 @@ func TestSendQueueCount_ThreadSafe(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// getOrCreateSendQueue error path tests (line 470 - 71.4% coverage)
+// getOrCreateSendQueue error path tests
 // ---------------------------------------------------------------------------
 
 // TestGetOrCreateSendQueue_StoppedDuringSlowPath verifies that getOrCreateSendQueue
-// returns nil when the transport is stopped during the slow path (line 485-487).
+// returns nil when the transport has already been stopped.
 func TestGetOrCreateSendQueue_StoppedDuringSlowPath(t *testing.T) {
 	handler := newTestHandler()
 	reg := registry.NewRegistry()
@@ -1350,7 +1349,7 @@ func TestGetOrCreateSendQueue_StoppedDuringSlowPath(t *testing.T) {
 
 // TestGetOrCreateSendQueue_ConcurrentCreation verifies that concurrent calls
 // to getOrCreateSendQueue for the same target result in only one queue being
-// created (exercises the double-check pattern at lines 489-494).
+// created (exercises the double-check pattern).
 func TestGetOrCreateSendQueue_ConcurrentCreation(t *testing.T) {
 	handler := newTestHandler()
 	reg := registry.NewRegistry()
@@ -1404,11 +1403,11 @@ func TestGetOrCreateSendQueue_ConcurrentCreation(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// sendQueueWorker error path tests (line 515 - 73.9% coverage)
+// sendQueueWorker error path tests
 // ---------------------------------------------------------------------------
 
 // TestSendQueueWorker_BatchDrain verifies the batching behavior where
-// multiple messages are drained from the channel (lines 549-557).
+// multiple messages are drained from the channel.
 func TestSendQueueWorker_BatchDrain(t *testing.T) {
 	t1, _, _, handler2, cleanup := transportPair(t, 42)
 	defer cleanup()
@@ -1433,11 +1432,11 @@ func TestSendQueueWorker_BatchDrain(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// sendBatch error path tests (line 588 - 75.4% coverage)
+// sendBatch error path tests
 // ---------------------------------------------------------------------------
 
 // TestSendBatch_EmptyMessages verifies behavior when sendBatch is called
-// with an empty message slice (exercises line 614-616).
+// with an empty message slice.
 func TestSendBatch_EmptyMessages(t *testing.T) {
 	t1, t2, _, _, cleanup := transportPair(t, 42)
 	defer cleanup()
@@ -1450,7 +1449,7 @@ func TestSendBatch_EmptyMessages(t *testing.T) {
 }
 
 // TestSendBatch_WriteError verifies that sendBatch handles stream.Write
-// errors gracefully and evicts the connection (lines 690-700).
+// errors gracefully and evicts the connection.
 func TestSendBatch_WriteError(t *testing.T) {
 	t1, t2, _, handler2, cleanup := transportPair(t, 42)
 
@@ -1477,8 +1476,8 @@ func TestSendBatch_WriteError(t *testing.T) {
 	cleanup()
 }
 
-// TestSendBatch_SnappyPoolReuse verifies that the snappyEncPool is correctly
-// reused across multiple sends (lines 630-645).
+// TestSendBatch_SnappyPoolReuse verifies that compressible messages
+// sent one after another, each encoded in a snappyEncPool buffer, all arrive.
 func TestSendBatch_SnappyPoolReuse(t *testing.T) {
 	t1, _, _, handler2, cleanup := transportPair(t, 42)
 	defer cleanup()
@@ -1584,17 +1583,7 @@ func TestSendQueueWorkerOnce_HeartbeatBatchDrain(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// sendBatch error paths (quic.go:736 - 68.9% coverage)
-// ---------------------------------------------------------------------------
-
-// TestSendBatch_CompressionIncompressibleData verifies that incompressible
-// data is sent uncompressed (Snappy output larger than input).
-
-// TestSendSnapshot_StoppedTransport verifies that SendSnapshot returns
-// ErrStreamClosed when the transport is stopped.
-
-// ---------------------------------------------------------------------------
-// SendSnapshotStreaming (quic.go:1053 - 0% coverage)
+// SendSnapshotStreaming
 // ---------------------------------------------------------------------------
 
 // TestSendSnapshotStreaming_StoppedTransport verifies that
@@ -1685,13 +1674,6 @@ func TestSendSnapshotStreaming_ConnectionFailure(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// ipConnTracker concurrency (recv.go:70-132)
-// ---------------------------------------------------------------------------
-
-// TestIPConnTracker_ConcurrentAcquireRelease verifies that concurrent
-// tryAcquire and release calls are race-free.
-
 // TestLocalAddr_AfterStart verifies that localAddr returns the resolved
 // address after Start.
 
@@ -1721,13 +1703,8 @@ func TestLocalAddr_AfterStart(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// Send edge cases (quic.go:481-541)
+// Send edge cases
 // ---------------------------------------------------------------------------
-
-// TestSend_StoppedTransportIsNoop verifies that Send does nothing when
-// the transport is stopped.
-
-// TestSend_EmptySlice verifies that Send with an empty slice is a no-op.
 
 // TestSend_HeartbeatQueueFull verifies that dropping heartbeat messages
 // when the heartbeat channel is full does not panic.
@@ -2270,7 +2247,7 @@ func TestNetFaultTracker_IdentitiesFollowTheirMessagesAcrossFrames(t *testing.T)
 		msgs[i] = proto.Message{
 			Type: proto.Replicate, ShardID: 1, From: 1, To: 2, Term: 1,
 			LogIndex: uint64(i + 1), LogTerm: 1,
-			// 5MB each: two fit a frame, three do not.
+			// 5MB each: any two fit a frame.
 			Entries: compressibleEntriesOfSize(t, 5, 1024*1024, uint64(10*i+1)),
 		}
 	}
@@ -2944,8 +2921,8 @@ func TestNetFaultObserver_ReportsEachReceivedMessage(t *testing.T) {
 	}
 }
 
-// TestNetFaultKey_IdentifiesContent checks that the key a message is matched
-// by at the receiver depends on what the wire carries and on nothing else.
+// TestNetFaultKey_IdentifiesContent checks that the key the tracker pairs a
+// queued message with its identity by depends on what the wire carries and on nothing else.
 func TestNetFaultKey_IdentifiesContent(t *testing.T) {
 	base := proto.Message{
 		Type: proto.Replicate, ShardID: 1, From: 1, To: 2, Term: 3, LogTerm: 2, LogIndex: 7, Commit: 6,
@@ -3105,7 +3082,7 @@ func TestNetFaultTracker_PairsIdentitiesThroughTheQueue(t *testing.T) {
 }
 
 // TestNetFaultCarry_NormalBuildLeavesTheBatch checks that a frame carries an
-// identity carrier only in an integration build, and that the size bound for
+// identity carrier only in a quicraft_netfault build, and that the size bound for
 // a carrier covers every carrier of that many messages.
 func TestNetFaultCarry_NormalBuildLeavesTheBatch(t *testing.T) {
 	tr := &QUICTransport{netFault: newNetFaultTracker()}
@@ -4228,7 +4205,7 @@ func TestNetFaultSnapshotReception_RejoinDuringRateLimitSleep(t *testing.T) {
 
 // TestNetFaultStandIns_NormalBuild checks that a normal build's stand-ins for
 // the injector decide nothing: no drop, the zero action, no stream identity.
-// In an integration build they forward to the injector, which its own
+// In a quicraft_netfault build they forward to the injector, which its own
 // package tests.
 func TestNetFaultStandIns_NormalBuild(t *testing.T) {
 	if netFaultEnabled {
@@ -4253,20 +4230,6 @@ func TestNetFaultStandIns_NormalBuild(t *testing.T) {
 		t.Fatalf("the stand-in gave (%v, %v), write run %v, for a chunk; want it cleared and written", ok, err, ran)
 	}
 }
-
-// ---------------------------------------------------------------------------
-// Stop edge cases (quic.go:384)
-// ---------------------------------------------------------------------------
-
-// TestStop_DoubleStopIsNoop verifies that calling Stop twice does not panic.
-
-// ---------------------------------------------------------------------------
-// sendHeartbeatBatch write deadline error path (heartbeat.go:114-118)
-// ---------------------------------------------------------------------------
-
-// TestSendHeartbeatBatch_WriteDeadlineError verifies that the heartbeat
-// fast path handles SetWriteDeadline errors gracefully by closing the
-// connection and evicting streams.
 
 func TestSend_DeepCopyEntries(t *testing.T) {
 	t1, _, _, handler2, cleanup := transportPair(t, 42)
@@ -4303,13 +4266,6 @@ func TestSend_DeepCopyEntries(t *testing.T) {
 		t.Fatalf("expected 'original-command', got %q (deep copy failed)", receivedCmd)
 	}
 }
-
-// ---------------------------------------------------------------------------
-// handleMessageFrame with handler error (recv.go:529)
-// ---------------------------------------------------------------------------
-
-// TestHandleMessageFrame_HandlerError verifies that handleMessageFrame
-// propagates errors from the handler.
 
 func TestSendSnapshotStreaming_RoundTrip(t *testing.T) {
 	t1, _, _, handler2, cleanup := transportPair(t, 42)
@@ -4446,9 +4402,6 @@ func TestSendSnapshotStreaming_WithEventListener(t *testing.T) {
 	}
 }
 
-// TestSendSnapshotStreaming_WithMetrics verifies the metrics recording
-// path for streaming snapshot sends.
-
 // TestSendSnapshotStreaming_ProducerError verifies that an error from
 // the producer function is propagated correctly.
 
@@ -4487,36 +4440,7 @@ func TestSendSnapshotStreaming_ProducerError(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// sendQueueWorker panic restart (quic.go:599 - 62.5% coverage)
-// ---------------------------------------------------------------------------
-
-// TestSendQueueWorker_PanicRestart verifies that the sendQueueWorker
-// for-loop restarts after a panic in sendQueueWorkerOnce and checks
-// stopC before restarting.
-
-// ---------------------------------------------------------------------------
-// SendSnapshot with event listener (quic.go:888)
-// ---------------------------------------------------------------------------
-
-// TestSendSnapshot_WithEventListener verifies that snapshot lifecycle
-// events are fired during SendSnapshot.
-
-// ---------------------------------------------------------------------------
-// sendBatch with metrics (quic.go:859-873)
-// ---------------------------------------------------------------------------
-
-// TestSendBatch_WithMetricsAndDebugLog verifies the sendBatch metrics
-// recording and debug logging paths with a successful write.
-
-// ---------------------------------------------------------------------------
-// handleMessageFrame bulk Cmd copy (recv.go:474-493)
-// ---------------------------------------------------------------------------
-
-// TestHandleMessageFrame_BulkCmdCopy verifies that entry Cmd slices are
-// detached from the receive buffer via the bulk copy optimization.
-
-// ---------------------------------------------------------------------------
-// Start with UDPRecvBufSize/UDPSendBufSize (quic.go:303-314)
+// Start with UDPRecvBufSize/UDPSendBufSize
 // ---------------------------------------------------------------------------
 
 // TestStart_WithUDPBufferSizes verifies that Start exercises the
@@ -4544,15 +4468,6 @@ func TestStart_WithUDPBufferSizes(t *testing.T) {
 		t.Fatal("expected non-nil address after Start")
 	}
 }
-
-// ---------------------------------------------------------------------------
-// acceptLoopIteration global connection limit rejection (recv.go:194-215)
-// ---------------------------------------------------------------------------
-
-// TestAcceptLoopIteration_GlobalConnectionLimitReached verifies that when
-// the global connection semaphore is full, additional incoming connections
-// are rejected with QUICErrConnLimitReached. This exercises the default
-// case in acceptLoopIteration at recv.go:206-215.
 
 func TestStop_WithActiveConnectionsAndStreams(t *testing.T) {
 	t1, t2, _, handler2, cleanup := transportPair(t, 42)
@@ -4593,15 +4508,11 @@ func TestStop_WithActiveConnectionsAndStreams(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// sendQueueWorkerOnce blocking select data channel path (quic.go:701-719)
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// sendQueueWorkerOnce blocking hbCh select (quic.go:680-691)
+// sendQueueWorkerOnce blocking hbCh select
 // ---------------------------------------------------------------------------
 
 // TestSendQueueWorkerOnce_BlockingHBChannelDrain verifies that heartbeats
-// on the blocking select (hbCh case at quic.go:680) are properly drained
+// on the blocking select (hbCh case) are properly drained
 // and batched.
 
 func TestSendQueueWorkerOnce_BlockingHBChannelDrain(t *testing.T) {
@@ -4630,14 +4541,6 @@ func TestSendQueueWorkerOnce_BlockingHBChannelDrain(t *testing.T) {
 			return total >= 8
 		})
 }
-
-// ---------------------------------------------------------------------------
-// handleMessageFrame decompression mismatch (recv.go:384-389)
-// ---------------------------------------------------------------------------
-
-// TestHandleMessageFrame_DecompressionMismatch verifies that
-// ErrDecompressionMismatch is returned when the decompressed size
-// does not match the declared size.
 
 func TestSend_BackpressureLogging(t *testing.T) {
 	handler := newTestHandler()
@@ -4669,17 +4572,6 @@ func TestSend_BackpressureLogging(t *testing.T) {
 	// The test verifies the backpressure path is exercised without panic.
 }
 
-// ---------------------------------------------------------------------------
-// handleMessageFrame metrics on receive path (recv.go:519-527)
-// ---------------------------------------------------------------------------
-
-// TestHandleMessageFrame_ReceiveMetrics verifies that the receive metrics
-// recording path is exercised when Metrics is configured.
-
-// ---------------------------------------------------------------------------
-// Stop with revocationChecker (quic.go:393-395)
-// ---------------------------------------------------------------------------
-
 // TestStop_WithListenerCloseError exercises the listener close path
 // during Stop with active connections.
 
@@ -4700,14 +4592,6 @@ func TestStop_WithListenerCloseError(t *testing.T) {
 	_ = t1.Stop()
 	_ = t2.Stop()
 }
-
-// ---------------------------------------------------------------------------
-// sendBatch direct call with dead stream (quic.go:838-857)
-// ---------------------------------------------------------------------------
-
-// TestSendBatch_DirectCallWriteDeadlineError verifies that sendBatch
-// handles SetWriteDeadline errors by directly calling sendBatch on a
-// transport with a cached but dead stream.
 
 func TestSendSnapshotStreaming_ProducerErrorWithEventListener(t *testing.T) {
 	handler1 := newTestHandler()
@@ -4812,7 +4696,7 @@ func TestSendSnapshotStreaming_ProducerErrorWithEventListener(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// SendSnapshot with event listeners (quic.go:966-977)
+// SendSnapshot with event listeners
 // ---------------------------------------------------------------------------
 
 // TestSendSnapshot_WithEventListeners verifies that OnSnapshotSendStarted
@@ -4911,7 +4795,6 @@ func TestSendSnapshot_WithEventListeners(t *testing.T) {
 
 // ---------------------------------------------------------------------------
 // SendSnapshotStreaming with event listener: OnSnapshotSendStarted + success
-// (quic.go:1112-1114, 1159-1177)
 // ---------------------------------------------------------------------------
 
 // TestSendSnapshotStreaming_SuccessWithEventListeners verifies that the
@@ -5029,45 +4912,6 @@ func TestSendSnapshotStreaming_SuccessWithEventListeners(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// receiveChunks with HandleSnapshot error (snapshot_recv.go:276-282)
-// ---------------------------------------------------------------------------
-
-// TestReceiveChunks_HandleSnapshotError verifies that when HandleSnapshot
-// returns an error, it is logged but does not cause a panic.
-
-// ---------------------------------------------------------------------------
-// getOrCreateSendQueue stopped during slow path (quic.go:562-564)
-// ---------------------------------------------------------------------------
-
-// TestGetOrCreateSendQueue_StoppedAfterFastPathMiss verifies that
-// getOrCreateSendQueue returns nil when the transport is stopped
-// after the RLock fast path miss but before the write lock acquisition.
-
-// ---------------------------------------------------------------------------
-// getOrCreateSendQueue slow path double-check (quic.go:567-571)
-// ---------------------------------------------------------------------------
-
-// TestGetOrCreateSendQueue_SlowPathDoubleCheck verifies that the slow
-// path double-check in getOrCreateSendQueue returns an existing queue
-// found after acquiring the write lock.
-
-// ---------------------------------------------------------------------------
-// handleMessageFrame decompression mismatch (recv.go:384-390)
-// ---------------------------------------------------------------------------
-
-// TestHandleMessageFrame_DecompressionMismatchExact exercises the exact
-// decompression mismatch path where DecodedLen succeeds but the actual
-// decoded output length differs from the declared length. This is achieved
-// by crafting a valid snappy stream with a mismatched length header.
-
-// ---------------------------------------------------------------------------
-// handleStream stopped check (recv.go:309-311)
-// ---------------------------------------------------------------------------
-
-// TestHandleStream_StoppedTransportReturns verifies that handleStream
-// returns immediately when the transport is stopped.
-
 func TestStop_WithPreClosedConnectionsAndStreams(t *testing.T) {
 	mtls := testMTLSConfig(t)
 	handler1 := newTestHandler()
@@ -5127,7 +4971,7 @@ func TestStop_WithPreClosedConnectionsAndStreams(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// Send queue backpressure path (quic.go:530-538)
+// Send queue backpressure path
 // ---------------------------------------------------------------------------
 
 // fillSendQueue offers messages into sq's data channel until the channel
@@ -5172,14 +5016,6 @@ func requireQueueFullDrop(t *testing.T, tr *QUICTransport, rec *dropRecorder, sh
 	}
 	t.Fatalf("Send never took the queue-full backpressure path in %d sends", sends)
 }
-
-// ---------------------------------------------------------------------------
-// handleMessageFrame with debug timing (recv.go:346-348)
-// ---------------------------------------------------------------------------
-
-// TestHandleMessageFrame_WithDebugLogTiming exercises the debug log timing
-// path in handleMessageFrame by sending a valid uncompressed batch.
-// The debug log branch at recv.go:346-348 requires slog debug level.
 
 func TestSendSnapshot_OpenStreamSyncError(t *testing.T) {
 	mtls := testMTLSConfig(t)
@@ -5245,7 +5081,7 @@ func TestSendSnapshot_OpenStreamSyncError(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// SendSnapshotStreaming OpenStreamSync error (quic.go:1081-1084)
+// SendSnapshotStreaming OpenStreamSync error
 // ---------------------------------------------------------------------------
 
 // TestSendSnapshotStreaming_OpenStreamSyncError exercises the
@@ -5318,15 +5154,6 @@ func TestSendSnapshotStreaming_OpenStreamSyncError(t *testing.T) {
 		t.Fatal("expected error from SendSnapshotStreaming after connection closed")
 	}
 }
-
-// ---------------------------------------------------------------------------
-// sendBatch write deadline and write error paths (quic.go:839-857)
-// ---------------------------------------------------------------------------
-
-// TestSendBatch_WriteErrorEvictsConnection exercises the stream write
-// error path in sendBatch by sending to a transport that has been stopped.
-// After getStream succeeds, the remote connection is closed, causing the
-// Write to fail and trigger connection removal + stream eviction.
 
 func TestSendSnapshot_ChunkWriteErrorTriggersAbort(t *testing.T) {
 	mtls := testMTLSConfig(t)
@@ -5417,7 +5244,7 @@ func TestSendSnapshot_ChunkWriteErrorTriggersAbort(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// SendSnapshotStreaming chunk write error (quic.go:1141-1148)
+// SendSnapshotStreaming chunk write error
 // ---------------------------------------------------------------------------
 
 // TestSendSnapshotStreaming_ChunkWriteError exercises the streaming
@@ -5510,11 +5337,7 @@ func TestSendSnapshotStreaming_ChunkWriteError(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// ShutdownAndWait with timer path (shutdown_tracker.go:101-103)
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// SendSnapshot OpenStreamSync error via shutdown cancel (quic.go:922-924)
+// SendSnapshot OpenStreamSync error via shutdown cancel
 // ---------------------------------------------------------------------------
 
 // TestSendSnapshot_OpenStreamSyncErrorViaShutdownCancel exercises the
@@ -5589,7 +5412,6 @@ func TestSendSnapshot_OpenStreamSyncErrorViaShutdownCancel(t *testing.T) {
 
 // ---------------------------------------------------------------------------
 // SendSnapshotStreaming OpenStreamSync error via shutdown cancel
-// (quic.go:1082-1084)
 // ---------------------------------------------------------------------------
 
 // TestSendSnapshotStreaming_OpenStreamSyncErrorViaShutdown exercises the
@@ -5666,14 +5488,6 @@ func TestSendSnapshotStreaming_OpenStreamSyncErrorViaShutdown(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// ShutdownAndWait with timer path (shutdown_tracker.go:101-103)
-// ---------------------------------------------------------------------------
-
-// TestShutdownTracker_ShutdownAndWaitWithInFlight exercises the
-// ShutdownAndWait timeout path by having an in-flight operation
-// that completes after the shutdown signal is set.
-
 func TestGetOrCreateSendQueue_StoppedWhileWaitingForWriteLock(t *testing.T) {
 	handler := newTestHandler()
 	reg := registry.NewRegistry()
@@ -5720,7 +5534,7 @@ func TestGetOrCreateSendQueue_StoppedWhileWaitingForWriteLock(t *testing.T) {
 	tr.stopped.Store(true)
 
 	// Release the lock. The goroutine will acquire it, see stopped=true
-	// at line 562, and return nil.
+	// and return nil.
 	tr.sendQueuesMu.Unlock()
 
 	// Wait for result.
@@ -5736,15 +5550,6 @@ func TestGetOrCreateSendQueue_StoppedWhileWaitingForWriteLock(t *testing.T) {
 	// Wait for Stop to complete.
 	waitForChan(t, stopDone, 5*time.Second, "Stop did not complete within timeout")
 }
-
-// ---------------------------------------------------------------------------
-// sendBatch write error via connection close (quic.go:848-857)
-// ---------------------------------------------------------------------------
-
-// TestSendBatch_DirectWriteErrorViaConnectionClose exercises the stream
-// write error path by getting a stream, then closing the underlying
-// connection before calling sendBatch. The cached stream has a stale
-// connection, causing the write to fail.
 
 func TestGetOrCreateSendQueue_DoubleCheckHitViaBarrier(t *testing.T) {
 	handler := newTestHandler()
@@ -5839,7 +5644,7 @@ func TestSend_BackpressureLoggingOverflow(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// snappyEncPool bootstrap + cap (quic.go NewQUICTransport / sendBatch)
+// snappyEncPool bootstrap (quic.go NewQUICTransport)
 // ---------------------------------------------------------------------------
 
 // TestSnappyEncPool_Bootstraps verifies that the Snappy encode pool has a
@@ -5905,9 +5710,9 @@ func poolRoundTrips(put func(), observe func() bool) bool {
 // transport goroutines still serving connections started by earlier tests. A
 // bare bytes.Buffer there is a data race, and the detector caught it in CI:
 // a snapshot receiver's rejectSnapshot write against this test's String()
-// read. The other two tests in this package that redirect the default logger
-// (adversarial_test.go, failpath_test.go) send it to io.Discard, which is
-// already safe; this is the one that needed to keep the output.
+// read. A test that does not read the output (adversarial_test.go,
+// failpath_test.go) redirects the default logger to io.Discard, which is
+// already safe; this type is for a test that keeps the output.
 type syncBuffer struct {
 	mu  sync.Mutex
 	buf bytes.Buffer

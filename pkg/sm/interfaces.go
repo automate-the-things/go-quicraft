@@ -204,8 +204,8 @@ type Hasher interface {
 }
 
 // NALookup provides zero-allocation byte-slice lookup for hot paths.
-// When implemented, the RSM adapter uses this instead of Lookup to
-// avoid heap allocation from interface{} boxing.
+// When implemented, the RSM adapter uses this instead of Lookup for a
+// []byte query, to avoid heap allocation from interface{} boxing.
 type NALookup interface {
 	// BytesLookup returns the value stored under key.
 	BytesLookup(key []byte) ([]byte, error)

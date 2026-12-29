@@ -1287,8 +1287,8 @@ func TestCachedDiskStateMachine_DeclinedConditionalWriteNotCached(t *testing.T) 
 			"so the cache reports a value the store never held", got, "first")
 	}
 
-	// The inner SM must agree — proving the read above came from a source that
-	// matches the store, not from a cache that happened to be empty.
+	// The inner SM must agree: the store kept the first value. The read above
+	// missed the cache, because Update dropped the key and did not refill it.
 	direct, err := inner.Lookup(ctx, "k")
 	if err != nil {
 		t.Fatalf("inner Lookup: %v", err)

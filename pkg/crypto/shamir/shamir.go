@@ -236,8 +236,7 @@ func parseRawShare(raw []byte, i int, seenX map[byte]struct{}, secretLen int) (b
 // interpolateSecretInto reconstructs the secret via GF(2^8) Lagrange
 // interpolation at x=0 from the public x-coordinates and the per-share
 // y-payloads, writing it into dst — which is len(secret) bytes and may be
-// memory-protected storage, so the protected reconstruction path never
-// materializes the secret anywhere else. The basis coefficients depend only on
+// memory-protected storage. The basis coefficients depend only on
 // the public x-coordinates and are computed once; secret-dependent y bytes flow
 // only through constant-time gfMul.
 //
@@ -354,14 +353,15 @@ func CombineBytes(values [][]byte, threshold int) ([]byte, error) {
 //
 // It is a one-line adapter and stays one deliberately: the package-local name is
 // what every scratch buffer here is wiped through, so the primitive behind it
-// can move without touching forty call sites.
+// can move without touching the call sites.
 func wipe(b []byte) {
 	enclave.Wipe(b)
 }
 
 // VerifyShare checks if a share is valid and consistent with other shares.
-// A nil share — or a nil element of otherShares — is reported as a validation
-// error naming its position, never dereferenced (see CombineProtected).
+// A nil share is reported as a validation error, and a nil element of
+// otherShares as one naming its position, never dereferenced (see
+// CombineProtected).
 func VerifyShare(share *ProtectedShare, otherShares []*ProtectedShare) error {
 	if err := share.Validate(); err != nil {
 		return err

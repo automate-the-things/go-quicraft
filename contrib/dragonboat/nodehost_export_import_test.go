@@ -65,8 +65,8 @@ func importNoPanic(t *testing.T, nh *NodeHost, shardID uint64, artifact []byte) 
 }
 
 // TestNodeHost_ExportImport_FreshNodeHostSameState exports a snapshot from
-// NodeHost A and imports it into a fresh NodeHost B, whose shard then starts
-// with A's state. It also covers the documented refusals: re-importing an
+// NodeHost A and imports it into a second NodeHost B, whose shard ran empty
+// before and then starts with A's state. It also covers the documented refusals: re-importing an
 // index already recorded, importing into a running shard, and a truncated
 // artifact.
 func TestNodeHost_ExportImport_FreshNodeHostSameState(t *testing.T) {
@@ -98,7 +98,7 @@ func TestNodeHost_ExportImport_FreshNodeHostSameState(t *testing.T) {
 	}
 
 	// (b) A stopped: re-importing its own snapshot's index is refused as
-	// documented (or accepted), never a panic.
+	// documented, never a panic.
 	stopShard(t, a, exportImportShard, replicaID)
 	if err := importNoPanic(t, a, exportImportShard, artifact); err == nil {
 		t.Fatal("ImportSnapshot into A's own recorded index = nil, want " +

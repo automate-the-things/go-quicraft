@@ -139,7 +139,7 @@ func TestUpdate_ReleaseCommittedEntries_ReturnsPooledSlice(t *testing.T) {
 		t.Fatal("committedEntriesPooled should be nil after release")
 	}
 
-	// Verify the pool returned the slice by getting a new one.
+	// A slice taken from the pool after the release is empty.
 	sp := GetEntrySlice()
 	defer PutEntrySlice(sp)
 	if len(*sp) != 0 {

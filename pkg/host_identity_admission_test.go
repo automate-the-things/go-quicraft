@@ -91,9 +91,9 @@ func TestStartShard_TransportHostRequiresFounderIdentities(t *testing.T) {
 // commit: one identity bound to two members (one keypair, two votes —
 // the forgery identities exist to defeat, and the shape a later add refuses),
 // and an identity for a replica the members map does not hold. The second is
-// not refused — it is the operator anchor, and a restarted replica that missed
-// an AddNode is vouched for exactly this way — but it must not be written into
-// the bootstrap entry for a replica no role holds.
+// not refused — it is the operator anchor, and a replica restarted after it
+// missed an AddNode is told of the added one exactly this way — but it must not
+// be written into the bootstrap entry for a replica no role holds.
 func TestStartShard_RefusesDuplicateIdentitiesAndKeepsAnchorEntriesOutOfBootstrap(t *testing.T) {
 	cfg := sanHostConfig(t, "node-a.raft.test:5000", "node-a.raft.test")
 	h, err := NewHost(cfg, WithMemoryLogDB(), WithoutEncryption())
@@ -479,7 +479,14 @@ func TestStartShard_RestartHeldToRecoveredIdentities(t *testing.T) {
 		t.Fatalf("restart with a members map the identities do not cover = %v, want nil: "+
 			"the map is ignored on a restart and must not be held to the bootstrap rule", err)
 	}
-	waitForLeader(t, restarted, 1)
+	// The recovered entries satisfy waitForLeader before the new term's entry
+	// is committed, and the leader refuses the changes below until then.
+	if !waitUntil(mustSucceedLimit, func() bool {
+		leader, _, ready, readyErr := restarted.ShardReadReady(1)
+		return readyErr == nil && ready && leader == 1
+	}) {
+		t.Fatal("the restarted replica never became a ready leader")
+	}
 	// Commit a removal so the recovered configuration carries a tombstoned
 	// identity, then restart with the founding map still naming it.
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

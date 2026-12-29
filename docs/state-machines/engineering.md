@@ -1,7 +1,7 @@
 # State Machines — Engineering Contract
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg/sm`, `pkg/sm/kv`,
-> `pkg/internal/rsm` · Last verified: 2026-12-23
+> `pkg/internal/rsm` · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 - `github.com/jeremyhahn/go-quicraft/pkg/sm`: the interfaces you implement, the
@@ -240,7 +240,9 @@ The `results` slice is reused between calls. Write every element.
 `Host.SyncRead`, `FollowerRead`, `QueryLocalNode` and `StaleRead` all call the
 adapter's `Lookup` on the caller's goroutine. `StaleRead` and `QueryLocalNode`
 skip the ReadIndex protocol and return whatever the local replica has applied;
-`SyncRead` and `FollowerRead` confirm consistency first.
+`SyncRead` confirms consistency through ReadIndex first, and `FollowerRead`
+waits, without a quorum round-trip, until the local replica has applied through
+the committed index it knows.
 
 What the tier-0 exclusion costs: a local read waits behind an in-flight apply,
 which during follower catch-up can carry up to 64 MiB of entries
@@ -276,9 +278,10 @@ Surfaced by `Host.StateMachineHash(shardID) (hash, appliedIndex uint64, ok bool,
 - `StateMachineHash` reads the applied index first and the hash second, and
   nothing stops an apply in between. The hash can then cover a newer state than
   `appliedIndex` says, so two healthy replicas can report the same
-  `appliedIndex` with different hashes. Compare replicas at the same
-  `appliedIndex`, while no proposals are in flight on the shard, and repeat a
-  mismatch on a quiet shard before you treat it as a divergence.
+  `appliedIndex` with different hashes. That no proposal is in flight
+  does not rule this out: a follower can apply a write after it was
+  acknowledged. Pause writes, wait until every compared replica has applied
+  through the same final committed index, and only then read the hashes.
 
 ### `NALookup`
 
@@ -354,8 +357,8 @@ func NewCachedDiskStateMachine(inner DiskStateMachine, cfg CacheConfig) (*Cached
 - Affected keys are invalidated before the inner `Update` and repopulated after,
   so a racing `Lookup` gets a miss, not a stale hit. An `Update` error leaves
   them invalidated.
-- The cache is cleared on `Close` and on an `Open` or `RecoverFromSnapshot` that
-  succeeds. Values are
+- The cache is cleared on `Close`, on an `Open` that succeeds, and before every
+  `RecoverFromSnapshot`, whether or not the recovery succeeds. Values are
   copied on the way in and out.
 - `GetHash` delegates to the inner store, or returns `*InvalidCacheConfigError`
   if it does not implement `Hasher`.
@@ -765,8 +768,9 @@ touching no state. Pass two applies with handlers that cannot fail. No error can
 occur after the first mutation, so `Update` is all-or-nothing without a
 rollback. Put and PutIfAbsent copy the value before storing.
 
-`MemoryStore` dispatches through a map of `opHandlerFunc`, so adding an opcode
-does not touch the loop.
+Both stores decode with `decodeEntry` and apply with `applyCommand`, a switch on
+the opcode in `pkg/sm/kv/store.go`, so adding an opcode does not touch either
+loop.
 
 ### `ConcurrentStore` locking
 
@@ -837,7 +841,7 @@ change how a state machine is driven:
 | `MaxEntrySize` | 8 MiB | cap on one proposal payload, checked when it is proposed. Apply bounds decompression by `proto.MaxEntrySize` on every replica, not by this field; `Validate` rejects values above `proto.MaxEntrySize` (8 MiB) |
 | `MaxProposalPayloadSize` | `proto.MaxEntrySize` | user-facing propose limit; the effective limit is `min(MaxProposalPayloadSize, MaxEntrySize)` |
 | `MaxApplyEntrySize` | `config.MaxReplicationPayloadBytes` (16,711,672) | bounds one outbound replication message. Despite the name it does not bound an `Update` call; `Validate` refuses larger values. |
-| `SnapshotEntries` | 100000 | applied entries between automatic snapshots. Zero selects the default; `config.SnapshotsDisabled` turns this trigger off. When the byte triggers (`SnapshotLogBytes`, `HostConfig.MaxTotalInMemLogSize`) are off as well, the replica saves no snapshot on its own, and the clean-up that follows such a save does not run either: snapshot-directory GC, epoch purging and at-rest re-encryption. A requested snapshot, one received from the leader and a rotation the host performs still clean up. |
+| `SnapshotEntries` | 100000 | applied entries between automatic snapshots. Zero selects the default; `config.SnapshotsDisabled` turns this trigger off. When the byte triggers (`SnapshotLogBytes`, `HostConfig.MaxTotalInMemLogSize`) are off as well, the replica saves no snapshot on its own, and the clean-up that follows such a save does not run either: snapshot-directory GC and epoch purging. A requested snapshot, one received from the leader and a rotation the host performs still clean up. |
 | `CompactionOverhead` | 5000 | entries kept after compaction; `SnapshotEntries` must exceed it. With `MaxInMemLogSize` set, fewer are kept when they would hold more than a quarter of it. |
 | `MaxSnapshotSize` | 4 GiB | maximum snapshot file size |
 
@@ -880,9 +884,11 @@ These live in the internal package to avoid an import cycle with `pkg`.
   itself (`Value`, `Stack`), which matches `ErrShardFailed`. In a batch split at
   64 MiB, proposals in parts already applied keep their results. Every other
   proposal pending on the shard fails with `ErrShardFailed`.
-- Those entries are committed and a reload replays them, so each of those
+- The failed batch's entries are committed and a reload replays them, and a
+  pending proposal already handed to Raft may still commit, so each of those
   failures is wrapped in `*MaybeAppliedError` and `MaybeApplied(err)` is true.
-  Pending reads get the bare error. Requests arriving after the shard has
+  A proposal still in the shard's proposal queue never reached Raft and gets the
+  bare `ErrShardFailed`. Pending reads get the bare error. Requests arriving after the shard has
   failed are refused with the bare `ErrShardFailed`.
 - A panic in `RecoverFromSnapshot` on a running shard is recovered by the
   snapshot worker and fails the shard with an `*SMPanicError`.
@@ -961,7 +967,7 @@ entry. The adapter logs at WARN when it answers a session-managed proposal
 | cross-replica divergence | `Host.StateMachineHash(shardID)`, which needs `sm.Hasher` |
 | last applied index | `Host.ShardInfo` (`ShardInfo.LastApplied`) |
 
-`StateMachineHash` is the one worth a periodic check, on a quiet shard: divergence from a
+`StateMachineHash` is the one worth a periodic check, with writes paused: divergence from a
 non-deterministic `Update` has no other symptom until a restart replays the log
 differently.
 

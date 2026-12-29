@@ -43,12 +43,11 @@ import (
 )
 
 // tlsTransportState holds TLS transport resources created for the etcd/raft
-// election benchmark. This simulates the production TLS transport overhead
-// that etcd has in real deployments (gRPC with TLS), making the comparison
-// with QuicRaft's mandatory QUIC/mTLS transport apples-to-apples.
+// single-node election benchmarks. It is created before each election is timed
+// and closed after, so none of its cost is in the recorded latency.
 //
-// The TLS setup matches QuicRaft's self-signed certificate generation:
-// ECDSA P-256 key, self-signed X.509 cert, TLS 1.3, listener + accept loop.
+// The TLS setup is an ECDSA P-256 key, a self-signed X.509 cert, TLS 1.3, and
+// a listener whose accept loop closes every connection.
 type tlsTransportState struct {
 	listener net.Listener
 	stopCh   chan struct{}
@@ -56,11 +55,10 @@ type tlsTransportState struct {
 }
 
 // setupTLSTransport generates a self-signed ECDSA P-256 certificate and
-// starts a TLS listener with an accept loop. This matches the transport
-// initialization overhead in QuicRaft's NewQUICTransport:
+// starts a TLS listener with an accept loop:
 //   - ECDSA P-256 key generation
 //   - Self-signed X.509 certificate creation
-//   - TLS listener binding (TCP, matching QUIC's UDP bind)
+//   - TLS listener binding (TCP)
 //   - Background accept loop goroutine
 func setupTLSTransport() (*tlsTransportState, error) {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), crand.Reader)
@@ -200,9 +198,10 @@ func newWALWriter(dir string) (*walWriter, error) {
 
 // persistReady writes both entries and hard state to the WAL in a single
 // write+fsync cycle: entries first, then the hard state, then one
-// (*os.File).Sync, which is fsync(2) on Linux. Every event loop calls it
-// before it sends, applies or acknowledges anything from the same Ready, so
-// no write is acknowledged before it is durable.
+// (*os.File).Sync, which is fsync(2) on Linux. Every event loop with a WAL
+// calls it before it applies or acknowledges anything from the same Ready, so
+// no write is acknowledged before it is durable. A cluster follower also sends
+// only after it; a cluster leader sends in parallel with it.
 func (w *walWriter) persistReady(entries []*raftpb.Entry, hs *raftpb.HardState) error {
 	// Write entries without fsyncing.
 	for i := range entries {
@@ -241,7 +240,7 @@ func (w *walWriter) persistReady(entries []*raftpb.Entry, hs *raftpb.HardState) 
 	return nil
 }
 
-// close flushes and closes the underlying file.
+// close closes the underlying file; it does not sync it.
 func (w *walWriter) close() error {
 	return w.f.Close()
 }
@@ -394,7 +393,8 @@ func newRequest(key []byte) (uint64, []byte) {
 }
 
 // proposeAndWait proposes cmd, built by newRequest with id, on node and blocks
-// until that entry has been persisted, committed and applied on node. A
+// until that entry has been committed and applied on node, and before that
+// persisted if the node has a WAL. A
 // rejected proposal returns raft's error; an accepted proposal whose entry
 // does not apply within proposalApplyTimeout returns errApplyTimeout.
 func proposeAndWait(node raft.Node, w *waiters, id uint64, cmd []byte) error {
@@ -776,8 +776,8 @@ func (tn *etcdRaftTestNode) stop() error {
 
 // benchEtcdRaftPropose runs sequential proposals through etcd/raft,
 // recording per-operation latency. Each proposal is timed from the
-// Propose call until its own entry has been persisted, committed and
-// applied through the state machine.
+// Propose call until its own entry has been persisted (WAL mode only),
+// committed and applied through the state machine.
 func benchEtcdRaftPropose(b *testing.B, tn *etcdRaftTestNode, payloadSize int, rec *perfresult.LatencyRecorder) {
 	b.Helper()
 
@@ -803,8 +803,8 @@ func benchEtcdRaftPropose(b *testing.B, tn *etcdRaftTestNode, payloadSize int, r
 // benchEtcdRaftConcurrentPropose runs concurrent proposals from multiple
 // goroutines, recording aggregate latency. Each goroutine proposes under its
 // own key (key-%d, by writer index) and waits for its own entry to be fully
-// applied (WAL persist + commit + state machine) before recording the
-// latency sample.
+// applied (WAL persist in WAL mode + commit + state machine) before
+// recording the latency sample.
 func benchEtcdRaftConcurrentPropose(b *testing.B, tn *etcdRaftTestNode, payloadSize int, numGoroutines int, rec *perfresult.LatencyRecorder) {
 	b.Helper()
 
@@ -968,9 +968,9 @@ func benchEtcdRaftElection(b *testing.B, rec *perfresult.LatencyRecorder) {
 }
 
 // benchEtcdRaftCommitLatency measures per-proposal commit latency
-// (propose to its own entry applied through WAL + state machine). This is
-// equivalent to QuicRaft's SyncPropose latency which includes WAL
-// persistence, raft commit, and state machine application.
+// (propose to its own entry applied through the state machine). This is
+// equivalent to QuicRaft's SyncPropose latency, which includes raft commit,
+// state machine application and, in WAL mode, WAL persistence.
 func benchEtcdRaftCommitLatency(b *testing.B, tn *etcdRaftTestNode, payloadSize int, rec *perfresult.LatencyRecorder) {
 	b.Helper()
 
@@ -1020,8 +1020,7 @@ func benchEtcdRaftCommitLatency(b *testing.B, tn *etcdRaftTestNode, payloadSize 
 // of nodes (storage, WAL files) outside the timer, then times only starting
 // every node and waiting until a leader is known, then stops the nodes.
 // Each round uses new raft ids so traffic left over from the previous round
-// is dropped by the transport instead of reaching the new nodes, the way
-// Dragonboat gives each round its own shard ID.
+// is dropped by the transport instead of reaching the new nodes.
 func benchEtcdRaftElectionCluster(b *testing.B, numNodes int, rec *perfresult.LatencyRecorder) {
 	b.Helper()
 

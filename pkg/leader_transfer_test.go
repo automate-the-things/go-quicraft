@@ -132,7 +132,8 @@ func newTransferClusterWith(t *testing.T, listener func(i int) *config.EventList
 	return c
 }
 
-// electionTimeout is the shard's election timeout in wall-clock time.
+// electionTimeout is the election timeout at the default ElectionRTT in
+// wall-clock time; it ignores an ElectionRTT given to newTransferClusterWith.
 func (c *transferCluster) electionTimeout() time.Duration {
 	scfg := testShardConfig(transferShard, 1)
 	return time.Duration(scfg.ElectionRTT) * transferRTTMillis * time.Millisecond
@@ -750,8 +751,8 @@ func newRaftAheadOfViewCluster(t *testing.T) (*transferCluster, int) {
 		case term != yTerm:
 			yTerm, yLeadSince = term, time.Now()
 		case time.Since(yLeadSince) > c.electionTimeout():
-			// y leads, but x's listener has not seen it within an election
-			// timeout: the event naming y came before the hold was armed.
+			// y leads, but x's listener has not seen it within
+			// c.electionTimeout: the event naming y came before the hold was armed.
 			// Move leadership away so that a new event names y.
 			_ = c.hosts[y-1].RequestLeaderTransfer(ctxY, transferShard, uint64(z))
 		}
@@ -783,8 +784,8 @@ func newRaftAheadOfViewCluster(t *testing.T) (*transferCluster, int) {
 	return c, x
 }
 
-// awaitHandedOver waits until replica x's Raft no longer leads and the other
-// replicas agree on another leader.
+// awaitHandedOver fails the test at once if replica x's Raft still leads, then
+// waits until the other replicas agree on another leader.
 func (c *transferCluster) awaitHandedOver(x int) {
 	c.t.Helper()
 	if id, _ := c.hosts[x-1].engine.GetNode(transferShard).LeaderAndTerm(); id == uint64(x) {

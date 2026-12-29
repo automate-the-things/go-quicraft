@@ -108,7 +108,8 @@ var ErrInvalidSnapshotOption = &SnapshotOptionError{
 	Reason: "invalid snapshot option",
 }
 
-// Is reports whether target matches the sentinel ErrInvalidSnapshotOption.
+// Is reports whether target is a *SnapshotOptionError, as the sentinel
+// ErrInvalidSnapshotOption is.
 func (e *SnapshotOptionError) Is(target error) bool {
 	_, ok := target.(*SnapshotOptionError)
 	return ok

@@ -20,26 +20,20 @@ import (
 	"testing"
 )
 
-// TestCheckDuplicate_RejectsEntryFromAPreviousIncarnation pins at-most-once
-// across session expiry and re-registration under the SAME clientID.
+// TestCheckDuplicate_RejectsEntryFromAPreviousIncarnation pins that a session
+// registered again under the SAME clientID refuses an entry from before its
+// registration.
 //
 // Host.RegisterSession accepts a caller-supplied clientID — that is the
-// documented way a client survives its own restart with a stable ID. So this
-// sequence is reachable:
+// documented way a client survives its own restart with a stable ID. So one
+// clientID can have several incarnations in one log. Each starts with
+// respondedTo 0 and an empty response cache, so by those two alone an entry of
+// a previous incarnation looks brand new.
 //
-//  1. Client X proposes (X, series 7). The entry is appended but not committed.
-//  2. The leader changes; the client times out and stops. The entry survives
-//     in the log of the replicas that received it.
-//  3. X is idle past SessionExpiryEntries and its session expires — the same
-//     way on every replica, deterministically.
-//  4. X restarts and re-registers under the SAME persisted clientID. The new
-//     incarnation has respondedTo 0 and an empty response cache.
-//  5. The old entry finally commits under a later leader.
-//
-// At step 5 the stale entry looked brand new — series 7 > respondedTo 0, no
-// cached result — and was applied a SECOND time, on every replica, with no
-// error raised anywhere. The incarnation floor closes it: an entry below the
-// index that created the current incarnation belongs to a previous one.
+// The incarnation floor refuses it: an entry below the index that created the
+// current incarnation belongs to a previous one. It is a guard only: entries
+// apply in index order, so an entry applied after the re-registration has a
+// higher index, and the floor does not refuse it.
 func TestCheckDuplicate_RejectsEntryFromAPreviousIncarnation(t *testing.T) {
 	m := NewManager(10, 10, 0)
 
@@ -47,7 +41,7 @@ func TestCheckDuplicate_RejectsEntryFromAPreviousIncarnation(t *testing.T) {
 	if err := m.Register(1, 0, 10); err != nil {
 		t.Fatalf("Register (first incarnation): %v", err)
 	}
-	// It expires and is re-registered at a much later index.
+	// The session is removed and re-registered at a much later index.
 	if err := m.Unregister(1); err != nil {
 		t.Fatalf("Unregister: %v", err)
 	}
@@ -55,7 +49,7 @@ func TestCheckDuplicate_RejectsEntryFromAPreviousIncarnation(t *testing.T) {
 		t.Fatalf("Register (second incarnation): %v", err)
 	}
 
-	// The stale entry from the FIRST incarnation finally commits.
+	// The entry of the FIRST incarnation is below the second registration.
 	_, isDup, err := m.CheckDuplicate(1, 7, 20)
 	if !errors.Is(err, ErrSessionNotFound) {
 		t.Fatalf("CheckDuplicate for an entry from a previous incarnation "+
@@ -73,7 +67,7 @@ func TestCheckDuplicate_RejectsEntryFromAPreviousIncarnation(t *testing.T) {
 
 // TestRegisteredIndex_SurvivesASnapshot pins that the floor is part of the
 // replicated state. If it did not survive marshalling, it would vanish on
-// exactly the restart-then-stale-commit path it exists to close.
+// every recovery from a snapshot.
 func TestRegisteredIndex_SurvivesASnapshot(t *testing.T) {
 	m := NewManager(10, 10, 0)
 	if err := m.Register(1, 0, 5000); err != nil {

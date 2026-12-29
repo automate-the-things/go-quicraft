@@ -54,8 +54,8 @@ func TestStartElection_UnreadableLastTermDoesNotBurnTerm(t *testing.T) {
 
 // unreadableLastTermReplica builds a follower whose lastIndex resolves to an
 // index whose term cannot be read: the in-memory marker sits above it and the
-// test LogDB has nothing. It is the same fault the two startElection tests above
-// use, factored out so the TimeoutNow entry point is exercised against the
+// test LogDB has nothing. It is the same fault the startElection test above
+// uses, factored out so the TimeoutNow entry point is exercised against the
 // identical condition rather than an approximation of it.
 func unreadableLastTermReplica(t *testing.T) *raft {
 	t.Helper()
@@ -74,10 +74,10 @@ func unreadableLastTermReplica(t *testing.T) *raft {
 
 // TestTimeoutNow_UnreadableLastTermDoesNotBurnTerm is the same defect as
 // TestStartElection_UnreadableLastTermDoesNotBurnTerm, at the OTHER campaign
-// entry point. startElection got the guard; handleTimeoutNow did not, and it
-// reaches becomeCandidate by a path that never passes through startElection.
+// entry point. handleTimeoutNow carries its own guard, because it reaches
+// becomeCandidate by a path that never passes through startElection.
 //
-// The cost is not hypothetical. becomeCandidate increments the term, then
+// Without that guard, becomeCandidate increments the term, then
 // campaign() refuses to build the vote request (LogTerm 0 is rejected by every
 // peer holding a non-empty log) and returns having sent nothing. The replica is
 // left at T+1 with no election in progress, and because send() stamps r.term on
@@ -96,8 +96,9 @@ func TestTimeoutNow_UnreadableLastTermDoesNotBurnTerm(t *testing.T) {
 
 	// The observable damage is asserted BEFORE the error value. A test that
 	// leads with the sentinel proves only that some branch returned it; these
-	// four assertions are the property itself, and each one fails on its own
-	// when the guard is removed.
+	// four assertions are the property itself. Without the guard the term, the
+	// state and the leader ID change; the RequestVote count is 0 either way,
+	// because campaign() refuses an unreadable last term too.
 	if r.term != termBefore {
 		t.Fatalf("term = %d, want %d: TimeoutNow burned a term on an election that "+
 			"could not send a single vote request, and send() stamps that term onto "+

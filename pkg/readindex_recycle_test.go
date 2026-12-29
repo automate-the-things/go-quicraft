@@ -19,6 +19,10 @@ import (
 // then return that live object to the pool: the pool would hand it to a
 // third request while the second one's pendingReads entry still points at
 // it, and that entry would complete the wrong request.
+//
+// While the caller holds the request, releaseRef starts no recycle check, so
+// the release and the reuse then run after releaseRef returns; the hook runs
+// them inside the check only if releaseRef starts one.
 func TestPendingReadNeverCompletesRecycledRequestState(t *testing.T) {
 	first := newRequestState(NewRequestStatePool(), 1, time.Time{}, true)
 	first.acquireRef() // the pendingReads entry

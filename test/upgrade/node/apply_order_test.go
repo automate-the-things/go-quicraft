@@ -54,7 +54,7 @@ func TestUpdate_SameIndexTwiceFails(t *testing.T) {
 }
 
 // TestUpdate_IndexMustRiseWithinABatch: a batch whose indices repeat is
-// refused at the repeated entry.
+// refused.
 func TestUpdate_IndexMustRiseWithinABatch(t *testing.T) {
 	s := newKV(shardID, 1)
 	if err := update(t, s, putEntry(1, "a", "1"), putEntry(1, "b", "2")); err == nil {

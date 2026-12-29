@@ -46,8 +46,8 @@ func TestConfig_ToQuicraft_DefaultValues(t *testing.T) {
 	if qc.CheckQuorum == nil {
 		t.Fatal("CheckQuorum should not be nil")
 	}
-	if *qc.CheckQuorum {
-		t.Error("CheckQuorum: default dragonboat Config has CheckQuorum=false, expected BoolPtr(false)")
+	if !*qc.CheckQuorum {
+		t.Error("CheckQuorum: got BoolPtr(false) from the default dragonboat Config, want BoolPtr(true): the check is always on")
 	}
 	if qc.PreVote == nil {
 		t.Fatal("PreVote should not be nil")

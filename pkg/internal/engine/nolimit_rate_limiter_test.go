@@ -26,7 +26,7 @@ import (
 // TestNewEngine_NoLimitAllocatesNoGlobalRateLimiter pins that NewEngine treats
 // config.NoLimit as "never limit": no global (cross-shard) in-memory rate
 // limiter is allocated, and a shard wired to the engine's limiter, as the host
-// wires it, accepts an entry larger than any finite in-memory limit.
+// wires it, accepts a 1 MiB entry and does not report itself rate limited.
 //
 // Without the NoLimit guard in NewEngine, NoLimit (math.MaxUint64) passes the
 // "> 0" test and a host-wide limiter is built for a limit that can never bind,
@@ -61,7 +61,7 @@ func TestNewEngine_NoLimitAllocatesNoGlobalRateLimiter(t *testing.T) {
 	t.Cleanup(func() { e.UnloadNode(shardID) })
 
 	driveToLeader(t, peer, 1, 2)
-	const entrySize = 1 << 20 // 1 MiB, above any finite in-memory limit a test or default sets
+	const entrySize = 1 << 20 // 1 MiB
 	idx, err := peer.Propose([]proto.Entry{{Term: peer.Term(), Key: 1, Cmd: make([]byte, entrySize)}})
 	if err != nil {
 		t.Fatalf("Propose of a %d-byte entry under NoLimit: %v", entrySize, err)

@@ -809,12 +809,13 @@ func TestConfigChangeGate_ConservativeArmingReleasesOnApply(t *testing.T) {
 			}},
 		}
 	}
-	if err := r.step(ccMsg()); !errors.Is(err, ErrPendingConfigChange) {
+	if err := r.step(ccMsg()); !refusedAsPending(err) {
 		t.Fatalf("config change accepted over an unclassified tail: %v", err)
 	}
 
 	// Apply the recovered tail: nothing in it was a config change, and the
 	// gate must now open.
+	commitOwnTermEntry(t, r)
 	r.log.appliedTo(r.log.committed)
 	if r.hasConfigChangeToApply() {
 		t.Fatal("the gate stayed armed after the recovered tail was applied")
@@ -956,7 +957,7 @@ func TestConfigChangeGate_ArmedByCommittedButUnappliedChange(t *testing.T) {
 			Cmd:  marshalConfigChange(t, next),
 		}},
 	})
-	if !errors.Is(err, ErrPendingConfigChange) {
+	if !refusedAsPending(err) {
 		t.Fatalf("second config change accepted (err = %v) while the first "+
 			"had not been applied to membership: the leader computes commit "+
 			"quorum over the OLD voting set while the log's newest "+
@@ -981,6 +982,7 @@ func TestConfigChangeGate_ReleasedOnceChangeIsApplied(t *testing.T) {
 		t.Fatal("becomeLeader armed pendingConfigChange over a fully " +
 			"applied log")
 	}
+	commitOwnTermEntry(t, r)
 
 	next := proto.ConfigChange{Type: proto.AddNode, ReplicaID: 5, Address: "a5"}
 	err := r.step(proto.Message{
@@ -1453,8 +1455,8 @@ func observerMismatchMembership() proto.Membership {
 //
 // A replica the configuration lists as a non-voting observer, but which was
 // started with IsObserver=false, must not campaign. If startElection gated on
-// the LOCAL flag, voters would grant it a vote because handleVoteRequest's
-// configuration test is isKnownMember, and an unconditional +1 for self in
+// the LOCAL flag, voters would grant it a vote because handleVoteRequest goes
+// by the term and the log alone, and an unconditional +1 for self in
 // numVotingMembers would size quorum over V+1 while the real voting set was V
 // and count its own vote toward it. Two such replicas could each collect a
 // "majority" from disjoint halves of the real voting set and both be elected
@@ -1509,14 +1511,14 @@ func TestObserverRole_ListedObserverCannotCampaignWhateverItsConfig(t *testing.T
 	}
 }
 
-// TestObserverCandidate_IsDeniedAVote is the independent second half of the
-// fix, enforced by every VOTER rather than by the miscounting candidate.
+// TestObserverCandidate_IsGrantedAVote is the voter's side: a voter that lists
+// the candidate as a non-voting observer still votes for it.
 //
-// handleVoteRequest's configuration test is isKnownMember, which is true for
-// observers because getRemote searches r.observers. That is correct for
-// witnesses — they vote — and wrong for observers, which by definition do not.
-// This holds even when the candidate's own role latch is bypassed.
-func TestObserverCandidate_IsDeniedAVote(t *testing.T) {
+// The voter may not have received the change that promotes the candidate, so its
+// configuration is no reason to refuse (thesis 4.1, p. 36). What keeps a real
+// observer from being elected is its own role: it does not campaign
+// (TestObserverRole_ListedObserverCannotCampaignWhateverItsConfig).
+func TestObserverCandidate_IsGrantedAVote(t *testing.T) {
 	// This replica (2) is a real voter; replica 1 is a non-voting observer.
 	cfg := raftTestCfgPreVote(1, 2, false)
 	lr := newTestLogReader(nil, proto.State{})
@@ -1541,14 +1543,13 @@ func TestObserverCandidate_IsDeniedAVote(t *testing.T) {
 	if len(r.msgs) != 1 {
 		t.Fatalf("expected exactly one vote response, got %d", len(r.msgs))
 	}
-	if !r.msgs[0].Reject {
-		t.Fatal("a voter GRANTED a vote to a candidate the configuration " +
-			"lists as a non-voting observer: two such candidates can each " +
-			"collect a majority from disjoint halves of the real voting set " +
-			"and both be elected in the same term")
+	if r.msgs[0].Type != proto.RequestVoteResp || r.msgs[0].Reject {
+		t.Fatalf("a voter refused a candidate its configuration lists as a "+
+			"non-voting observer: a promoted server whose promotion this "+
+			"voter has not received could not be elected (response %+v)", r.msgs[0])
 	}
-	if r.vote == 1 {
-		t.Fatal("the voter recorded its durable vote for a non-voting " +
-			"observer, consuming this term's vote")
+	if r.vote != 1 {
+		t.Fatalf("the voter granted its vote and recorded vote=%d, want 1: "+
+			"it could vote twice in this term", r.vote)
 	}
 }

@@ -40,7 +40,7 @@ var errApplyDispatcherPanic = errors.New(
 
 // errApplyItemDiscarded marks a committed batch the dispatcher dropped without
 // applying it: the shard was unloaded, its per-shard channel was closed
-// underneath the dispatcher, or the engine is shutting down. The batch's
+// underneath the dispatcher, or its apply goroutine has exited. The batch's
 // proposals are completed with it so callers observe a terminal result instead
 // of blocking until their context deadline.
 var errApplyItemDiscarded = errors.New(
@@ -201,7 +201,7 @@ type applyWorker struct {
 }
 
 // maxDecodedApplyBatchSize is the default decodedBatchLimit. It is at least
-// proto.MaxEntrySize, so a part always holds at least one whole entry.
+// proto.MaxEntrySize, so one entry alone never exceeds it.
 const maxDecodedApplyBatchSize = 64 * 1024 * 1024 // 64MB
 
 // newApplyWorker creates an apply worker with the given concurrency limit.
@@ -559,9 +559,9 @@ func (w *applyWorker) discardItem(item *applyItem) {
 	if node != nil {
 		node.commitPending.Store(false)
 		// Deliberately does NOT notify the step worker, unlike the normal
-		// apply completion and abandonBatchTail. All three callers here are
+		// apply completion and abandonBatchTail. Every caller here is
 		// terminal for the shard -- it has been unloaded, its channel is
-		// closed, or the host is shutting down -- so waking it buys nothing
+		// closed, or its apply goroutine has exited -- so waking it buys nothing
 		// and only adds a spurious wakeup on a path that is already tearing
 		// down. Clearing commitPending is what matters: it stops the node
 		// being wedged mid-pipeline if it is ever reloaded.
@@ -622,7 +622,7 @@ func (w *applyWorker) runShardApply(ch <-chan *applyItem) {
 			// Recover from panics in user state machine code (Apply,
 			// decompression, etc). A panicking SM must not crash the
 			// entire host process. The shard is marked as failed via
-			// the circuit breaker so it becomes unavailable, but all
+			// the failure latch so it becomes unavailable, but all
 			// other shards continue operating normally. A runtime.Goexit,
 			// which recover cannot see, leaves the batch's outcome just as
 			// unknown and is settled the same way: the body below did not
@@ -786,7 +786,7 @@ func (w *applyWorker) runShardApply(ch <-chan *applyItem) {
 				// its peers, violating Raft's state-machine safety property.
 				// Instead, fail pending proposals, mark the shard failed
 				// (lastApplied is NOT advanced), and take it offline until
-				// reload/snapshot recovery — mirroring the SM-panic recovery
+				// it is reloaded — mirroring the SM-panic recovery
 				// path above.
 				maxDecompressSize := int(proto.MaxEntrySize)
 				if err := checkDecompressedSize(entries, maxDecompressSize); err != nil {
@@ -856,7 +856,7 @@ func (w *applyWorker) runShardApply(ch <-chan *applyItem) {
 						w.failApply(node, entries, err)
 						return
 					}
-					// Notify callback before resetting circuit breaker state.
+					// Notify callback before advancing lastApplied.
 					// This allows the Host to complete pending proposals with
 					// the apply results before any other state changes.
 					if w.callback != nil {
@@ -952,7 +952,7 @@ func appliedPrefix(a Applier, entries []proto.Entry) int {
 // checkDecompressedSize rejects decompression bombs BEFORE any output buffer
 // is allocated. raft.DecompressEntry enforces the limit only after
 // snappy.Decode has already allocated the declared decoded length, so a
-// crafted 4-byte header claiming gigabytes would be allocated first and
+// crafted header of a few bytes claiming gigabytes would be allocated first and
 // rejected second. snappy.DecodedLen reads that declared length from the
 // frame header without allocating. maxSize <= 0 disables the limit, matching
 // raft.DecompressEntry.
@@ -1020,7 +1020,7 @@ func decodedPart(entries []proto.Entry, limit int) ([]proto.Entry, error) {
 // deliberately NOT advanced: advancing it while skipping the batch would
 // diverge this state machine from its peers, breaking Raft's
 // state-machine safety property. The shard stays offline until it is
-// reloaded or recovered from a snapshot.
+// reloaded.
 func (w *applyWorker) failApply(node *Node, entries []proto.Entry, err error) {
 	applyErr := &ApplyError{
 		ShardID:   node.shardID,

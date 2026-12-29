@@ -14,9 +14,10 @@
 
 // Adversarial coverage for the message-frame RECEIVE path.
 //
-// The fuzzing this package already had (fuzz_test.go) covers frame header
-// round-trips and header validation. It never drives handleMessageFrame,
-// which is where a frame stops being bytes and becomes a batch the engine
+// FuzzMessageFrameDecode (fuzz_test.go) drives the same harness and seeds,
+// but only under the quicraft_fuzz build tag. The tests here drive
+// handleMessageFrame in an untagged run. It is where a frame stops being
+// bytes and becomes a batch the engine
 // hands to raft: decompression, batch decode, the ShardID / DeploymentID /
 // message-count gates, and the zero-copy detach that has to run before the
 // pooled receive buffer is recycled.
@@ -58,8 +59,9 @@ import (
 // to. A batch naming any other deployment must be refused.
 const adversarialDeploymentID uint64 = 42
 
-// quietTransportLogs silences the receive path's slog output. Every refused
-// frame logs a warning, which at fuzz throughput dominates the runtime.
+// quietTransportLogs silences the receive path's slog output. A frame dropped
+// over the receive budget or for a zero ShardID logs a sampled warning, and so
+// does a batch whose spoofed source address was cleared before delivery.
 func quietTransportLogs(tb testing.TB) {
 	tb.Helper()
 	prev := slog.Default()
@@ -183,15 +185,12 @@ func runMessageFrameCase(tb testing.TB, tr *QUICTransport, handler *testHandler,
 }
 
 // assertNoBufferAliasing pins the zero-copy detach: Entry.Cmd aliases the
-// POOLED receive buffer after unmarshal, and the buffer is recycled as soon as
-// the frame is dispatched. A surviving alias is read by the step worker after
+// POOLED receive buffer after unmarshal, and the buffer is recycled before
+// the batch is handed to the handler. A surviving alias is read by the step worker after
 // the buffer has been handed to another frame, so the raft layer sees another
 // peer's bytes as its own entry payload.
 //
-// Entry.Cmd is the only such alias on a decoded Message. Snapshot.Checksum was
-// the other one and was covered here too; it left the wire format in an
-// earlier pre-release layout (never computed, never verified — see the
-// proto.Snapshot type doc), so there is no field left to alias. Every other reference field on a
+// Entry.Cmd is the only such alias on a decoded Message. Every reference field on a
 // decoded Snapshot — Filepath and the membership maps — is copied by its own
 // decoder and never aliased the pool at all.
 //
@@ -342,8 +341,8 @@ func adversarialFrameSeeds(tb testing.TB) []frameSeed {
 	badVer.BinVer = proto.WireVersion + 1
 	add("wrong-binver", badVer)
 
-	// A many-message batch, exercising the per-message loops and the count
-	// gate.
+	// A many-message batch, exercising the per-message loops. It is within
+	// MaxMessagesPerBatch, so the count gate admits it.
 	many := make([]proto.Message, 64)
 	for i := range many {
 		many[i] = proto.Message{
@@ -374,8 +373,9 @@ func adversarialFrameSeeds(tb testing.TB) []frameSeed {
 		frameSeed{name: "empty", payload: nil, flags: FlagNone},
 		frameSeed{name: "garbage", payload: bytes.Repeat([]byte{0xFF}, 128), flags: FlagNone},
 		frameSeed{name: "garbage-compressed", payload: bytes.Repeat([]byte{0xFF}, 128), flags: FlagCompressed},
-		// A snappy stream declaring a huge decompressed length: the
-		// decompression-bomb gate.
+		// A snappy stream that expands to 1 MiB, far beyond its wire size
+		// but under MaxDecompressedSize: the decompression-bomb gate admits
+		// it.
 		frameSeed{name: "snappy-bomb", payload: snappy.Encode(nil, make([]byte, 1<<20)), flags: FlagCompressed},
 	)
 
@@ -383,8 +383,8 @@ func adversarialFrameSeeds(tb testing.TB) []frameSeed {
 }
 
 // TestAdversarialMessageFrameSeeds replays the frame seed corpus through the
-// receive path. This is what makes the fuzz target meaningful in CI: without
-// -fuzz, `go test` runs exactly these inputs.
+// receive path. The fuzz target is behind the quicraft_fuzz build tag; this
+// test runs the same seeds in an untagged `go test`.
 func TestAdversarialMessageFrameSeeds(t *testing.T) {
 	quietTransportLogs(t)
 	for _, seed := range adversarialFrameSeeds(t) {
@@ -399,8 +399,8 @@ func TestAdversarialMessageFrameSeeds(t *testing.T) {
 }
 
 // TestAdversarialMessageFrameSweep mutates the structured seeds the way a
-// fuzzer would -- bit flips, byte splices, truncations and length lies -- and
-// pushes every result through the receive path. It is the deterministic
+// fuzzer would -- bit flips, byte splices, truncations, trailing extensions
+// and compression-flag flips -- and pushes every result through the receive path. It is the deterministic
 // stand-in for -fuzz that runs on every commit.
 func TestAdversarialMessageFrameSweep(t *testing.T) {
 	quietTransportLogs(t)

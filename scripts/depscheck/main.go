@@ -1,6 +1,6 @@
 // Command depscheck is `make deps-check`, the CI standard's latest-version
 // stage (handbook ci-standard.md §1, devops.md §9), and `make deps-bump`,
-// the bump the daily deps-bump workflow lands.
+// the bump the bump job of .github/workflows/scans.yml runs.
 //
 // Usage:
 //
@@ -9,19 +9,21 @@
 //
 // Without -base the full gate applies: a direct dependency behind its
 // latest version, with no go.mod reason comment and a latest release older
-// than 7 days, fails. With -base <commit> (CI passes the merge base on a
-// pull request and the previous tip on a push) that lag fails only for a
+// than 7 days, fails. With -base <commit> that lag fails only for a
 // line the change adds or whose version it changes; a lag the change did
-// not touch is reported, not failed. -vuln also runs govulncheck at module
-// level and fails any version it reports vulnerable of a module go.mod
+// not touch is reported, not failed. -vuln also runs govulncheck, at module
+// level except for a module that holds only tool directives (see scanArgs),
+// and fails any version it reports vulnerable of a module go.mod
 // requires, touched or not; a finding on the standard library, the
-// toolchain or a module with no require line is reported, not failed. -bump moves every failing lag to latest with `go get`, runs
-// `go mod tidy`, prints what moved and exits 0; the caller then re-runs
-// the check.
+// toolchain or a module with no require line is reported, not failed. -bump
+// moves every failing require to latest and every vulnerable requirement
+// to its fixed version with `go get`, runs `go mod tidy`, prints what moved
+// and any replace that needs a hand edit, and exits 0 unless a step failed;
+// the caller then re-runs the check. It is refused with -base or -vuln.
 //
-// Exit status: 0 pass, 1 an undocumented lag, 2 a lookup, git or
-// govulncheck failure (GOPROXY=off among them: an offline check never
-// passes silently), 3 the report could not be written, 4 a vulnerable
+// Exit status: 0 pass, 1 an undocumented lag, 2 a usage error, an unreadable
+// go.mod or a lookup, go command, git or govulncheck failure (GOPROXY=off
+// among them: an offline check never passes silently), 3 the report could not be written, 4 a vulnerable
 // version of a required module.
 package main
 
@@ -216,9 +218,9 @@ func report(findings []finding, vulns []vulnFinding, stdout, stderr io.Writer) i
 	return code
 }
 
-// writeReport writes one line per finding and the verdict, and returns the
-// verdict's exit code: a lookup failure first, then a vulnerability, then
-// an undocumented lag.
+// writeReport writes one line per finding, none for a dependency at its
+// latest version, and the verdict, and returns the verdict's exit code: a
+// lookup failure first, then a vulnerability, then an undocumented lag.
 func writeReport(findings []finding, vulns []vulnFinding, out, errOut *reportWriter) int {
 	lookups, undocumented := 0, 0
 	for i := range findings {

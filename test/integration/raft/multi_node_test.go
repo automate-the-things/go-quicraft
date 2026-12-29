@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/jeremyhahn/go-quicraft/pkg"
+	"github.com/jeremyhahn/go-quicraft/test/applyorder"
 	"github.com/jeremyhahn/go-quicraft/test/proposer"
 	"github.com/jeremyhahn/go-quicraft/test/testpki"
 )
@@ -45,7 +46,7 @@ type testCluster struct {
 	t            *testing.T
 }
 
-// newTestCluster creates a 3-node cluster with real QUIC transport.
+// newTestCluster creates a numNodes-node cluster with real QUIC transport.
 // Each host gets a unique listen address on the loopback interface.
 // The cluster is not started (no shards); call startShard to begin.
 func newTestCluster(t *testing.T, numNodes int) *testCluster {
@@ -123,7 +124,7 @@ func (c *testCluster) close() {
 }
 
 // findLeader returns the index of the node that is the current leader
-// for the given shard, or -1 if no leader is known.
+// for the given shard, or -1 if no node reports itself leader.
 func (c *testCluster) findLeader(shardID uint64) int {
 	for i, h := range c.hosts {
 		info, err := h.ShardInfo(shardID)
@@ -328,7 +329,7 @@ func TestMultiNode_ProposeToFollower(t *testing.T) {
 	// Bound for the StaleRead assertion at the end; the WRITE below goes
 	// through the current leader rather than this cached host.
 	leaderHost := cluster.hosts[leaderIdx]
-	proposeToLeader(t, cluster, 1, encodeKVPut("warmup", "init"), defaultTimeout)
+	proposeToLeader(t, cluster, 1, applyorder.EncodeKVPut("warmup", "init"), defaultTimeout)
 
 	// Wait until the follower knows who the leader is.
 	waitForLeader(t, cluster.hosts[followerIdx], 1, leaderElectionTimeout)
@@ -338,7 +339,7 @@ func TestMultiNode_ProposeToFollower(t *testing.T) {
 	// its cached host: routing it to the leader would test nothing.
 	followerHost := cluster.hosts[followerIdx]
 	//quicraft:direct-propose the follower is the subject: this asserts leader forwarding
-	rs, err := followerHost.Propose(ctx, 1, encodeKVPut("follower-forwarded", "value"))
+	rs, err := followerHost.Propose(ctx, 1, applyorder.EncodeKVPut("follower-forwarded", "value"))
 	if err != nil {
 		t.Fatalf("Propose via follower failed: %v", err)
 	}
@@ -361,8 +362,8 @@ func TestMultiNode_ProposeToFollower(t *testing.T) {
 
 // TestMultiNode_LeaderFailover verifies that when the leader is stopped,
 // a new leader is elected from the remaining nodes, in a 3-node and a
-// 5-node cluster. This exercises the
-// Raft election timeout, candidate promotion, and vote exchange over
+// 5-node cluster. This exercises
+// Host.Close's leadership hand-off, candidate promotion, and vote exchange over
 // QUIC transport.
 //
 // It also verifies LEADER COMPLETENESS: every entry committed under the old
@@ -397,8 +398,8 @@ func testLeaderFailover(t *testing.T, nodes int) {
 	}
 
 	// Write initial data via the first leader, awaiting apply on each so the
-	// entries are known-committed before the leader is killed. Values embed
-	// the old leader's identity and term so a value that survives is
+	// entries are known-committed before the leader is closed. The numbered
+	// values embed the old leader's identity and term so a value that survives is
 	// provably the one written pre-failover.
 	preFailover := make(map[string]string, 6)
 	preFailover["before-failover"] = "original"
@@ -565,15 +566,16 @@ func testSessionOnLeader(t *testing.T, nodes int) {
 // work on the leader in a multi-node cluster.
 //
 // RequestSnapshot is ASYNCHRONOUS: the returned RequestState resolves only
-// when the snapshot has been saved, so a test that releases it without
+// when the request has finished, so a test that releases it without
 // reading the result waits for nothing and would pass even if no snapshot
 // were ever taken. This test reads the result, requires a non-zero snapshot
 // index covering the applied state, requires the durable snapshot.dat
 // artifact on disk, and requires a second snapshot to ADVANCE past the first.
 //
-// Note that automatic snapshots never fire here: Config.SnapshotEntries has
-// no default (SetDefaults leaves it 0) and testShardConfig does not set it,
-// so every snapshot in this package is the one explicitly requested below.
+// Note that automatic snapshots never fire here: testShardConfig does
+// not set Config.SnapshotEntries, and SetDefaults makes it
+// DefaultSnapshotEntries, far more entries than this test writes, so both
+// snapshots in this test are the ones explicitly requested below.
 func TestMultiNode_RequestSnapshot_OnLeader(t *testing.T) {
 	cluster := newTestCluster(t, 3)
 	defer cluster.close()
@@ -611,7 +613,7 @@ func TestMultiNode_RequestSnapshot_OnLeader(t *testing.T) {
 }
 
 // TestMultiNode_GetNodeHostInfo verifies that each node in the cluster
-// returns accurate shard information from NodeHostInfo.
+// lists its one shard and its own Raft address in NodeHostInfo.
 func TestMultiNode_GetNodeHostInfo(t *testing.T) {
 	cluster := newTestCluster(t, 3)
 	defer cluster.close()
@@ -632,28 +634,3 @@ func TestMultiNode_GetNodeHostInfo(t *testing.T) {
 		}
 	}
 }
-
-// ---------------------------------------------------------------------------
-// Multi-Node NodeHostInfo
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// Multi-Node Multiple Shards
-// ---------------------------------------------------------------------------
-
-// ===========================================================================
-// 5-Node Cluster Tests
-// ===========================================================================
-//
-// These tests exercise the Raft protocol with a 5-node cluster to verify
-// correctness at the larger quorum size (majority = 3). A 5-node cluster
-// tolerates up to 2 node failures while maintaining quorum.
-// ===========================================================================
-
-// ---------------------------------------------------------------------------
-// 5-Node Failover
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// 5-Node Session Management
-// ---------------------------------------------------------------------------

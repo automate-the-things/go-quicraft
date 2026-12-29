@@ -50,7 +50,7 @@ type shutdownTracker struct {
 
 // TryAdd attempts to register a new in-flight operation. It returns true
 // if the operation was registered successfully, or false if shutdown has
-// been initiated. When TryAdd returns true, the caller MUST call Done
+// been initiated. When TryAdd returns true, the caller must call Done
 // when the operation completes.
 func (s *shutdownTracker) TryAdd() bool {
 	for {
@@ -74,7 +74,7 @@ func (s *shutdownTracker) Done() {
 	if count == 0 && newVal&shutdownBit != 0 {
 		// Last operation completed after shutdown. The done channel
 		// is guaranteed to be non-nil here because ShutdownAndWait
-		// publishes it via atomic store BEFORE setting the shutdown
+		// publishes it via atomic store before setting the shutdown
 		// bit (CAS). The CAS in ShutdownAndWait happens-before the
 		// Load in this Add(-1) that observed the shutdown bit.
 		ch := s.done.Load()
@@ -89,7 +89,7 @@ func (s *shutdownTracker) Done() {
 // operations complete. After ShutdownAndWait returns, all future TryAdd
 // calls return false. ShutdownAndWait must be called at most once.
 func (s *shutdownTracker) ShutdownAndWait() {
-	// Allocate and publish the done channel BEFORE setting the shutdown
+	// Allocate and publish the done channel before setting the shutdown
 	// bit. This ensures any Done() call that observes the shutdown bit
 	// also sees a valid done channel via the atomic load.
 	ch := make(chan struct{}, 1)

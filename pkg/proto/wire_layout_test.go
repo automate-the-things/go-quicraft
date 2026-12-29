@@ -28,7 +28,9 @@ import (
 	"testing"
 )
 
-// updateWireLayout rewrites testdata/wire_layout.golden from this build.
+// updateWireLayout makes TestWireLayoutGolden rewrite
+// testdata/wire_layout.golden, and TestWireTypesGolden rewrite
+// testdata/wire_types.golden, from this build.
 var updateWireLayout = flag.Bool("update", false, "rewrite testdata/wire_layout.golden from the current wire layout")
 
 const wireLayoutGolden = "testdata/wire_layout.golden"
@@ -45,8 +47,10 @@ type wireFixture struct {
 // wireFingerprintFixtures returns one MessageBatch and one SnapshotChunk that
 // together set every serialized field of every type the wire carries
 // (Message, Entry, Snapshot, Membership with its maps and session policy,
-// SnapshotFile) to a distinct non-zero value. Message.Origin stays zero: it
-// never crosses the wire. TestWireFingerprintFixturesComplete enforces this.
+// SnapshotFile) to a non-zero value, distinct except that every boolean
+// encodes as 1. Message.Origin stays zero: it never crosses the wire.
+// TestWireFingerprintFixturesComplete enforces this. The third fixture,
+// wireFlagsFixture, is a partial Message.
 func wireFingerprintFixtures() []wireFixture {
 	membership := func(base uint64) Membership {
 		return Membership{
@@ -212,6 +216,7 @@ func TestWireFingerprintFixturesComplete(t *testing.T) {
 	}
 	// Every encoded leaf, whatever its kind, holds a value no other leaf
 	// holds, so a swap of any two encoder offsets moves the fingerprint.
+	// Map keys are not compared: two maps of one Membership share some.
 	// Version fields get no exemption: they carry synthetic values. A true
 	// boolean encodes as the integer 1, so it is compared with the
 	// integers; two booleans may share that encoding only when they sit in

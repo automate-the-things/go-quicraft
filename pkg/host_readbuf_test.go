@@ -38,7 +38,7 @@ var errTestKeyNotFound = errors.New("test sm: key not found")
 var errTestLookupFailed = errors.New("test sm: lookup failed")
 
 // bufLookupSM implements sm.NALookupInto so the pooled read fast path
-// (rsm.NALookupBuf -> supported=true) is exercised end to end. It copies the
+// (rsm.NALookupBufContext -> supported=true) is exercised end to end. It copies the
 // value into the caller-supplied buffer as the NALookupInto contract requires.
 type bufLookupSM struct {
 	mockStateMachine
@@ -108,8 +108,8 @@ func startReadBufShard(t *testing.T, create sm.CreateFunc) *Host {
 // TestSyncReadBuf_PooledPathReturnsCopy verifies the linearizable pooled read:
 // the value reaches the caller intact, the buffer is a COPY (mutating it must
 // not corrupt state machine state, which is the NALookupInto contract), and
-// the release func returned alongside it frees the state machine read guard so
-// the shard can subsequently stop.
+// the read leaves no state machine read guard held, so the shard can
+// subsequently stop.
 func TestSyncReadBuf_PooledPathReturnsCopy(t *testing.T) {
 	want := []byte("pooled-value")
 	backing := &bufLookupSM{values: map[string][]byte{"k": want}}
@@ -140,8 +140,7 @@ func TestSyncReadBuf_PooledPathReturnsCopy(t *testing.T) {
 		t.Fatalf("state machine value corrupted by caller write: %q", backing.values["k"])
 	}
 
-	// The second read proves the SM value survived and that release() handed
-	// the pooled buffer back rather than leaving it checked out.
+	// The second read proves the SM value survived.
 	buf2, release2, err := h.SyncReadBuf(ctx, 1, []byte("k"))
 	if err != nil {
 		t.Fatalf("second SyncReadBuf: %v", err)
@@ -151,8 +150,8 @@ func TestSyncReadBuf_PooledPathReturnsCopy(t *testing.T) {
 	}
 	release2()
 
-	// release() must also have dropped the rsm read guard; if it did not,
-	// StopShard would block forever closing the state machine.
+	// Neither read may still hold the rsm read guard; if one did, StopShard
+	// would block closing the state machine.
 	stopped := make(chan error, 1)
 	go func() { stopped <- h.StopShard(1) }()
 	select {
@@ -165,7 +164,7 @@ func TestSyncReadBuf_PooledPathReturnsCopy(t *testing.T) {
 	}
 }
 
-// TestSyncReadBuf_LookupOutcomes covers every lookup branch of a linearizable
+// TestSyncReadBuf_LookupOutcomes covers these outcomes of a linearizable
 // buffered read on a running shard: an error from the state machine's
 // BytesLookupInto reaches the caller unwrapped (errors.Is must classify it);
 // a state machine with no byte-slice lookup goes through Lookup, whose []byte
@@ -349,7 +348,7 @@ func TestStaleReadBuf_PooledPathReturnsCopy(t *testing.T) {
 	}
 }
 
-// TestStaleReadBuf_LookupOutcomes covers every lookup branch of a stale
+// TestStaleReadBuf_LookupOutcomes covers these outcomes of a stale
 // buffered read: the state machine's error identity survives the pooled
 // path, and a state machine with no byte-slice lookup goes through Lookup,
 // whose []byte result is returned directly, whose non-[]byte result is
@@ -415,8 +414,9 @@ func TestStaleReadBuf_LookupOutcomes(t *testing.T) {
 	}
 }
 
-// TestStaleReadBuf_Rejections covers every guard StaleReadBuf applies before
-// touching the state machine.
+// TestStaleReadBuf_Rejections covers four guards StaleReadBuf applies before
+// touching the state machine: shard not found, host closed, shard stopped and
+// state machine not ready.
 func TestStaleReadBuf_Rejections(t *testing.T) {
 	t.Run("shard not found", func(t *testing.T) {
 		h := newTestHost(t)
