@@ -468,8 +468,13 @@ func TestArtifactPayloadReader(t *testing.T) {
 	t.Run("source_error_after_payload", func(t *testing.T) {
 		errSource := errors.New("test: source failed")
 		payload := bytes.Repeat([]byte("0123456789abcde\n"), 100<<10/16)
+		const cut = 50 << 10
+		encoded := encode(payload)
+		if len(encoded) <= cut {
+			t.Fatalf("the encoded payload is %d bytes, want more than the %d this test keeps", len(encoded), cut)
+		}
 		r := newArtifactPayloadReader(testArtifactHeader, io.MultiReader(
-			bytes.NewReader(encode(payload)[:50<<10]), iotest.ErrReader(errSource)))
+			bytes.NewReader(encoded[:cut]), iotest.ErrReader(errSource)))
 		// io.ReadAll reports io.EOF as nil, so this also refuses a cut
 		// artifact that reads as a complete one.
 		got, err := io.ReadAll(r)

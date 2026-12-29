@@ -2658,13 +2658,13 @@ Source: `pkg/config/hostconfig.go`.
 | `DeploymentID` | `uint64` | required, non-zero | cluster identity token. Not cryptographic; use a separate CA per cluster for cryptographic isolation |
 | `AllowZeroDeploymentID` | `bool` | `false` | permits `DeploymentID == 0`, for development and tests |
 | `HostID` | `string` | `""` | when empty, the ID in `NodeHostDir/host.id` is used; if that file is absent, a random 128-bit hex ID is generated and published there; an unreadable or malformed file fails `NewHost` with `*HostInitError` |
-| `NumWorkers` | `uint64` | `runtime.NumCPU()` | workers per tier |
+| `NumWorkers` | `uint64` | `runtime.NumCPU()` | workers per tier; Validate refuses a value above 4096, since each worker is a goroutine per tier with its own queues and shard partition |
 | `MaxApplyWorkers` | `int` | `runtime.NumCPU()` | state machine `Update` calls one apply worker runs at once, across its shards; the host-wide bound is `NumWorkers * MaxApplyWorkers`, and one shard's updates always run one at a time |
 | `CommitCBufferSize` | `int` | `64` | commit channel buffer per worker |
 | `ShutdownTimeout` | `time.Duration` | `30s` | bounds `Drain`, and the leadership hand-off and drain inside `Close`; see below |
 | `MaxWALDiskSize` | `uint64` | `0` (unlimited) | disk ceiling in bytes, compared with the used space of the whole filesystem that holds `WALDir`, not with the WAL's own size; see `OnLogDBDiskWarning` and `OnLogDBDiskFull` under [Event listener](#event-listener) |
 | `NoSyncWAL` | `bool` | `false` | skip WAL `fdatasync`; testing only: outside a test binary `Validate` refuses it with `ErrNoSyncWALOutsideTest`; in one it logs a warning |
-| `MaxTotalInMemLogSize` | `uint64` | `0` (disabled) | global rate limiter threshold in bytes; `config.NoLimit` sets no limit |
+| `MaxTotalInMemLogSize` | `uint64` | `0` (disabled) | global rate limiter threshold in bytes; `config.NoLimit` sets no limit. When the shards together hold half of it, the shard holding the most log memory is asked for a snapshot, whatever its `SnapshotEntries`, unless it sets `SnapshotLogBytes = config.NoLimit` |
 | `MaxSendQueueSize` | `uint64` | `0` (no limit) | maximum bytes of Raft messages queued for one peer. A message that would pass it is dropped and counted as `queue_full`, and Raft sends it again. An empty queue always takes one message. Heartbeats have their own queue and are not counted. `config.NoLimit` also sets no limit |
 | `NotifyCommit` | `bool` | `false` | enables `RequestState.CommittedC()` |
 | `EventListener` | `*EventListener` | `nil` | event callbacks; nil costs nothing |
@@ -2703,7 +2703,7 @@ Source: `pkg/config/config.go`.
 | `Witness` | `WitnessConfig` | zero value | seeds the replicated witness policy at bootstrap |
 | `MemberIdentities` | `map[uint64]string` | `nil` | founders: every member's identity, identical on each. Joiners: the anchor. Entries beyond the members map are operator trust for the receive gate. Required behind a transport |
 | `RequireMemberIdentities` | `bool` | set by the Host | true on every shard behind a transport: admission refuses an identity-less member. Validate-only; a committed entry is never refused on apply |
-| `CheckQuorum` | `*bool` | nil = on | leader steps down on quorum loss. Disabling is unsafe and logged |
+| `CheckQuorum` | `*bool` | nil = on | leader steps down on quorum loss. Always on: `false` is refused with `*ValidationError` |
 | `PreVote` | `*bool` | nil = on | pre-vote extension. Disabling is unsafe and logged |
 | `OrderedConfigChange` | `*bool` | nil = on | no effect: membership changes are always serialised (one at a time). `false` is accepted and logged |
 | `ElectionRTT` | `uint64` | `10` | election timeout in `RTTMillisecond` multiples; at least 5 and at least `2 * HeartbeatRTT` |
@@ -2715,7 +2715,7 @@ Source: `pkg/config/config.go`.
 | `MaxProposalPayloadSize` | `uint64` | `8 MiB` | user-facing proposal cap; may not exceed `proto.MaxEntrySize` |
 | `MaxEntrySize` | `uint64` | `8 MiB` | entry cap checked when an entry is proposed; may not exceed `proto.MaxEntrySize`, which is what bounds decompression on apply on every replica |
 | `MaxApplyEntrySize` | `uint64` | `16711672` | entry bytes one outbound replication message carries; may not exceed `config.MaxReplicationPayloadBytes`, the most a frame can carry. Despite the name it does not bound an `SM.Update` batch, which a fixed internal 64 MiB limit governs |
-| `MaxSnapshotSize` | `uint64` | `4 GiB` | maximum size of a snapshot this replica saves, after compression and before encryption |
+| `MaxSnapshotSize` | `uint64` | `4 GiB` | maximum size of a snapshot this replica saves, after compression and before encryption. A received snapshot is held in memory and must also fit one sending host's share of `MaxSnapshotReceiveMemory` (512 MiB at the defaults), or it is refused on every attempt |
 | `MaxResponsesPerSession` | `uint64` | `128` | cached responses per session. Bootstrap seed; replicated |
 | `MaxTotalSessions` | `uint64` | `16384` | shard-wide session cap. Bootstrap seed; replicated |
 | `MaxSessionsPerOwner` | `uint64` | `128` | per-owner session cap; `config.SessionsPerOwnerUnlimited` removes it. Bootstrap seed; replicated |
@@ -2819,7 +2819,7 @@ Source: `pkg/config/transportconfig.go`. Behaviour is documented in
 | `StreamReadIdleTimeout` | `time.Duration` | `30s` | how long a read waits for the next frame before it checks the connection again; an idle stream on a live connection stays open |
 | `MaxSnapshotReceiveRate` | `int64` | `256 MiB/s` | bandwidth limit of each inbound snapshot transfer; transfers running at once (at most `MaxConcurrentSnapshotReceives`) each get the full rate; floor `MinMaxSnapshotReceiveRate` (64 KiB/s) |
 | `MaxConcurrentSnapshotReceives` | `int` | `4` | concurrent inbound snapshots |
-| `MaxSnapshotReceiveMemory` | `int64` | `1 GiB` | total snapshot receive buffer |
+| `MaxSnapshotReceiveMemory` | `int64` | `1 GiB` | total snapshot receive buffer; a transfer is held in memory. One sending host gets ceil(n/2) of the n = `MaxConcurrentSnapshotReceives` slots and the same share of this budget (512 MiB at the defaults); a larger snapshot is refused on every attempt. Set it to more than n/ceil(n/2) (about 2) times your largest snapshot. Validate refuses a value above 0 but below one chunk (`proto.MaxSnapshotChunkDataLen` plus 64 KiB); `0` selects the default |
 | `MaxMessageReceiveMemory` | `int64` | `512 MiB` (derived) | total inbound message-frame heap budget; zero derives `MessageReceiveBudgetFrames` maximum-size frame charges (128 MiB each), and an explicit value below one charge fails validation. One peer may hold at most a quarter of the budget, and never less than one maximum-size frame |
 | `MessageReceiveBudgetFrames` | `int` | `4` | maximum-size frames the derived `MaxMessageReceiveMemory` default admits; ignored when the budget is set |
 | `MaxDecompressedSize` | `uint32` | `16 MiB` | must equal `DefaultMaxDecompressedSize` (the frame size); any other value fails validation |
@@ -2909,7 +2909,7 @@ for the ones a caller may want to match:
 | `*SessionExpiryEntriesTooSmallError` | `Configured`, `Minimum` | `SessionExpiryEntries` is non-zero and below 100 |
 | `*KeyRotationIntervalTooSmallError` | `Configured`, `Minimum` | `KeyRotationInterval` is non-zero and below 1s |
 | `*MaxMessageReceiveMemoryTooSmallError` | `Configured`, `Minimum` | an explicit `TransportConfig.MaxMessageReceiveMemory` cannot hold one maximum-size frame |
-| `*LeaseReadRequiresCheckQuorumError` (`ErrLeaseReadRequiresCheckQuorum`) | none | `LeaseRead` with `CheckQuorum` disabled |
+| `*LeaseReadRequiresCheckQuorumError` (`ErrLeaseReadRequiresCheckQuorum`) | none | `LeaseRead` with `CheckQuorum` set to `false` |
 | `*MTLSConfigRequiredError` (`ErrMTLSConfigRequired`) | none | transport enabled with no `MTLSConfig` |
 | `*NoSyncWALOutsideTestError` (`ErrNoSyncWALOutsideTest`) | none | `NoSyncWAL` outside a test binary |
 

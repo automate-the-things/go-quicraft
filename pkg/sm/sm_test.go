@@ -355,6 +355,6 @@ var (
 	_ DiskStateMachine       = (*testOnDiskStateMachine)(nil)
 )
 
-// TestInterfaces_ContextFirstParameter verifies at compile time that all
-// interface methods accept context.Context as the first parameter. The test
-// implementations above would fail to compile if the signatures differed.
+// The assertions above also pin context.Context as the first parameter of every
+// method of the three interfaces except PrepareSnapshot and Sync, which take
+// no parameters.

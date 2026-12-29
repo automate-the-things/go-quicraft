@@ -19,6 +19,7 @@ package seal
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"testing"
 )
@@ -140,7 +141,7 @@ func TestBarrier_CallerNonceRejectsMismatchedAlgID(t *testing.T) {
 	}
 	// 24-byte nonce class against a 12-byte cipher.
 	frame[epochSize] = byte(AlgXChaCha20Poly1305)
-	if _, err := b.Decrypt(nil, frame); err == nil {
-		t.Fatal("Decrypt accepted a frame whose algID names a different nonce width")
+	if _, err := b.Decrypt(nil, frame); !errors.Is(err, ErrDecryptionFailed) {
+		t.Fatalf("Decrypt of a frame whose algID names a different nonce width = %v, want ErrDecryptionFailed", err)
 	}
 }

@@ -34,8 +34,8 @@ type metricsCounts struct {
 }
 
 // countingMetrics is a LogDBMetrics sink that counts calls per method and
-// sums the bytes reported. It is safe for concurrent use: SaveState fsyncs
-// several WAL shards in parallel.
+// sums the bytes reported. It is safe for concurrent use: writers of
+// different WAL shards can report at the same time.
 type countingMetrics struct {
 	mu sync.Mutex
 	c  metricsCounts

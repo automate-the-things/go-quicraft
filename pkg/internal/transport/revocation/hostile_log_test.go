@@ -25,11 +25,11 @@ import (
 	"time"
 )
 
-// A slog handler is user code (slog.SetDefault). The checker logged inside its
-// critical windows — a failed reload before marking the set stale, a changed
-// CRL before committing the new set, the initial load's failure before
-// starting the reload loop — so a handler that panicked or called
-// runtime.Goexit left revocation fail-open or frozen.
+// A slog handler is user code (slog.SetDefault). The checker logs only after
+// its critical steps — a failed read once the set is marked stale, a changed
+// CRL once the new set is committed, the initial load's failure once the
+// reload loop is started — so a handler that panics or calls runtime.Goexit
+// does not leave revocation fail-open or frozen.
 
 // exitingRecordHandler runs exit on every record whose message starts with
 // prefix and discards everything else.

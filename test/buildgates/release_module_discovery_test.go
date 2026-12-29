@@ -26,7 +26,7 @@ import (
 
 // releaseModuleStep is the release-gates.yml step that builds and vets every
 // module it discovers. A module with no Go packages (the gotestsum tools
-// module) makes `go build ./...` exit 1 there, so its discovery must skip
+// module) makes `go vet ./...` exit 1 there, so its discovery must skip
 // the same directories as the Makefile's MODULE_DIRS.
 const releaseModuleStep = "Build and vet every module in the tree"
 

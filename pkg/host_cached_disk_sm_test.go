@@ -53,7 +53,7 @@ func cachedKVCmd(op byte, key, value string) []byte {
 }
 
 // parseCachedKVCmd splits a command into opcode, key and value. ok is false
-// for an empty or malformed command (the leader's no-op among them).
+// for an empty or malformed command.
 func parseCachedKVCmd(cmd []byte) (op byte, key string, value []byte, ok bool) {
 	if len(cmd) < 2 {
 		return 0, "", nil, false
@@ -344,8 +344,8 @@ func TestHost_CachedDiskSM(t *testing.T) {
 	want("(c) SyncRead once after declined put-if-absent", syncRead("once"), "first")
 	want("(c) StaleRead once after declined put-if-absent", staleRead("once"), "first")
 
-	// (d) A returned value is the caller's own copy: changing it does not
-	// change the next read, from the cache or from the store.
+	// (d) A value read from the cache is the caller's own copy: changing it
+	// does not change the next read. (f) covers a read the store answers.
 	for _, read := range []struct {
 		name string
 		fn   func(string) []byte
@@ -381,6 +381,28 @@ func TestHost_CachedDiskSM(t *testing.T) {
 	want("(e) SyncRead once after restart", syncRead("once"), "first")
 	if v := syncRead("gone"); v != nil {
 		t.Fatalf("(e) SyncRead gone after restart = %q, want missing", v)
+	}
+
+	// (f) A value read from the store is the caller's own copy too. The
+	// wrapper hands on what the wrapped Lookup returns, so here the copy is
+	// cachedKVDiskSM's; what the wrapper guarantees is that a miss does not
+	// put the slice the caller holds into the cache. No key was written since
+	// the restart, so every read is a miss.
+	hitsF, missesF := cached().CacheStats()
+	for _, read := range []struct {
+		name string
+		fn   func(string) []byte
+	}{{"SyncRead", syncRead}, {"StaleRead", staleRead}} {
+		got := read.fn("alpha")
+		want("(f) "+read.name+" alpha from the store", got, "two")
+		for i := range got {
+			got[i] = 'X'
+		}
+		want("(f) "+read.name+" alpha from the store after the caller changed its copy", read.fn("alpha"), "two")
+	}
+	if hits, misses := cached().CacheStats(); hits != hitsF || misses < missesF+4 {
+		t.Fatalf("(f) cache stats = %d hits, %d misses, want %d hits and >= %d misses: "+
+			"the reads did not all reach the store", hits, misses, hitsF, missesF+4)
 	}
 
 	// Writes after the restart are cached again.

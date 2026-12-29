@@ -55,8 +55,8 @@ func minimalChunk(id, count uint64, hdr *SnapshotHeader) proto.SnapshotChunk {
 // memory budget accounts for what the receiver actually HOLDS. receiveChunks
 // accumulates every accepted chunk in a slice for the whole transfer, so a
 // peer sending many minimum-size chunks retains a proto.SnapshotChunk header
-// (280 bytes here) per 177-byte frame. Charging the frame length alone
-// under-counts residency ~2.6x and lets concurrent transfers hold multiples of
+// (336 bytes here) per 226-byte frame. Charging the frame length alone
+// under-counts residency ~2.5x and lets concurrent transfers hold multiples of
 // the configured budget.
 func TestSnapshotBudgetChargesRetainedChunkHeaders(t *testing.T) {
 	hdr := &SnapshotHeader{ShardID: 1, ReplicaID: 2, Index: 50, Term: 3, ChunkCount: 10}
@@ -266,7 +266,7 @@ func TestVerifyConnectionPropagatesCheckerError(t *testing.T) {
 // Membership wholesale.
 //
 // Filepath and every membership map are copied by their own decoders
-// (getString, getMap) and must stay that way. A future "zero-copy Filepath" or
+// (getString, getMap, getBoolMap) and must stay that way. A future "zero-copy Filepath" or
 // a membership map aliased into the buffer would reintroduce exactly this class
 // of bug, and this is what catches it.
 func TestSnapshotMetadataDetachedFromReceiveBuffer(t *testing.T) {
@@ -360,8 +360,8 @@ func TestSnapshotMetadataDetachedFromReceiveBuffer(t *testing.T) {
 
 // TestPerConnectionRecvBudgetRejectsAndDrains pins the per-connection
 // sub-budget. It exists so one peer cannot occupy the whole aggregate budget
-// and push every other peer's frames into the exhaustion path — and every
-// existing test passes a nil connection, which disables the feature outright.
+// and push every other peer's frames into the exhaustion path. A frame read
+// with a nil connection is not charged to it.
 func TestPerConnectionRecvBudgetRejectsAndDrains(t *testing.T) {
 	tr, conn := liveConn(t)
 
@@ -393,7 +393,7 @@ func TestPerConnectionRecvBudgetRejectsAndDrains(t *testing.T) {
 		t.Fatalf("stream left at %q, want the next frame boundary %q", rest, trailer)
 	}
 
-	// Releasing restores capacity; a different connection was never charged.
+	// Releasing restores capacity.
 	tr.releaseConnMsgRecvBudget(conn, tr.maxConnMsgRecv)
 	if !tr.reserveConnMsgRecvBudget(conn, tr.maxConnMsgRecv) {
 		t.Fatal("released sub-budget was not returned")

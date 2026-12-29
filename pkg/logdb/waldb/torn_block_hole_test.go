@@ -174,7 +174,7 @@ func TestSegment_ZeroPaddingBoundaryIsExact(t *testing.T) {
 // hole is reached, so the recovered prefix is the same either way. What changes
 // is whether the repair removes the damage or blesses it.
 //
-// With last-wins, a wholly-zero block LOWER in the file overwrites the earlier
+// With last-wins, a wholly-zero block LATER in the file overwrites the earlier
 // hole, and the segment is cut ABOVE the first zero run. That run is then a
 // permanent interior hole in a file recovery has just declared repaired: the
 // shard appends above it, and the NEXT recovery finds zeros with data above

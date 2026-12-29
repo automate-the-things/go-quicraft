@@ -399,7 +399,7 @@ func TestIntegrationTagFailsOnAMissingInput(t *testing.T) {
 }
 
 // TestIntegrationTagFailsOnAFailedListingOrHash breaks one step of the tag at
-// a time, in a tree whose required files are all present.
+// a time, in a tree that holds every path IT_INPUTS names.
 func TestIntegrationTagFailsOnAFailedListingOrHash(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -428,8 +428,8 @@ func TestIntegrationTagFailsOnAFailedListingOrHash(t *testing.T) {
 	}
 }
 
-// TestIntegrationTagFollowsWhatDockerCopies adds, changes or deletes one file
-// under pkg or test: the tag changes when Docker's copy does, by .dockerignore
+// TestIntegrationTagFollowsWhatDockerCopies adds, changes or deletes one file,
+// in every case but the last under pkg or test: the tag changes when Docker's copy does, by .dockerignore
 // and not by .gitignore, and stays when it does not.
 func TestIntegrationTagFollowsWhatDockerCopies(t *testing.T) {
 	t.Parallel()

@@ -29,14 +29,15 @@ import (
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 )
 
-// The snapshot receive path creates one directory per InstallSnapshot and, until
-// it called engine.GCSnapshotDirs, reclaimed none of them: gcSnapshotDirs had a
-// single caller, the engine's own saveSnapshot, and a shard configured with
-// SnapshotEntries == 0 — a supported setting with NO default, so the
-// out-of-the-box state — never runs saveSnapshot at all.
+// The snapshot receive path creates one directory per InstallSnapshot and
+// reclaims the superseded ones with engine.GCSnapshotDirs. The engine's own
+// saveSnapshot reclaims them too, but a shard configured with
+// SnapshotEntries == config.SnapshotsDisabled runs saveSnapshot only when a
+// snapshot is requested.
 //
-// A follower that repeatedly falls behind the leader's compaction floor
-// therefore accumulated one full state-machine image per catch-up, forever. The
+// Without the receive path's own call, a follower that repeatedly falls behind
+// the leader's compaction floor would accumulate one full state-machine image
+// per catch-up, forever. The
 // disk cost is the visible half; the other half is that snapshotFloorScan folds
 // EVERY retained directory of EVERY loaded node into the host-wide DEK purge
 // floor, so one such shard's stale directories stop a co-hosted shard from ever

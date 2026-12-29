@@ -31,10 +31,10 @@ import (
 
 // ---------------------------------------------------------------------------
 // FileSize integrity: a snapshot record's FileSize must describe the file at
-// its Filepath. A zero FileSize beside a non-empty Filepath is what makes a
-// later leader stream a metadata-only (EMPTY) snapshot, which the receiving
-// follower recovers from and then marks every index <= snapshotIndex applied:
-// silent, permanent state loss.
+// its Filepath. The send of a plaintext artifact compares the two and fails
+// with ErrSnapshotSizeMismatch when they differ, so a zero FileSize beside a
+// non-empty file leaves a later leader unable to serve that snapshot to a
+// follower.
 // ---------------------------------------------------------------------------
 
 // onDiskSnapshotSize returns the size of snapshot.dat inside a snapshot
@@ -104,9 +104,9 @@ func TestHandleSnapshot_PersistsOnDiskFileSize(t *testing.T) {
 // install from the persisted record. (Under the two-phase receive a record
 // exists only once raft adopted the snapshot, so the first receive here is a
 // successful one.) A record with FileSize 0 beside a non-empty file would yield
-// a LogReader snapshot ({Filepath: set, FileSize: 0}) that makes this node
-// stream a single metadata-only chunk once it becomes leader, erasing the
-// receiving follower's state.
+// a LogReader snapshot ({Filepath: set, FileSize: 0}) that does not describe
+// its file, and the send of a plaintext artifact fails on that once this node
+// becomes leader.
 func TestHandleSnapshot_DedupReDeliveryCannotSendEmptySnapshot(t *testing.T) {
 	eng, h, _ := newRoutingHandlerFixture(t)
 	h.barrier = createTestBarrier(t)

@@ -28,8 +28,8 @@ import (
 // records which paths were flushed, how, and in what order.
 //
 // It exists because "the WAL flushed before it acknowledged" and "the WAL
-// flushed the DIRECTORY with the call that carries metadata" are the two
-// durability facts nothing else in this package can observe. crashFS models
+// flushed the DIRECTORY with the call that carries metadata" are two durability
+// facts neither crashFS nor an error-injection double observes. crashFS models
 // the consequences of a missing flush but is entirely in memory, and the
 // error-injection doubles can only intercept a call that FAILS — a flush that
 // was never issued produces no failing call to intercept.
@@ -143,7 +143,7 @@ func (f *syncAccountingFS) metaSyncCount(path string) int {
 	return f.metaSync[path]
 }
 
-// metaSyncFollowedRename reports whether path was metadata-synced after a rename onto renamed, and whether the rename happened.
+// metaSyncFollowedRename reports whether dir was metadata-synced after a rename onto renamed, and whether the rename happened.
 func (f *syncAccountingFS) metaSyncFollowedRename(dir, renamed string) (renamed_ bool, synced bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

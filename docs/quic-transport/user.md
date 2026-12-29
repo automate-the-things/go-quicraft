@@ -154,8 +154,9 @@ binary, have them present before the process starts and keep them present.
 it admits peers whose status cannot be determined, so a revoked node can keep
 connecting by making the responder look unreachable.
 
-CRLs hot-reload on content change, so replacing the file is enough; no restart
-and no signal. Live connections are re-checked every 30 seconds, so a revoked
+CRL files are read and verified again at every `CheckInterval` (60s), so
+replacing the file is enough; no restart and no signal. The content hash only
+decides whether `CRL reloaded` is logged. Live connections are re-checked every 30 seconds, so a revoked
 peer loses its existing sessions too.
 
 ## Task: size the limits
@@ -226,8 +227,8 @@ The transport's internals are not exported. You see it through the
 - **`OnConnectionFailed`** fires when a dial fails after its address resolved,
   TLS refusals included, and, with a nil `Err`, when the 30-second sweep finds
   an established outbound connection dead; a loss that a send notices first is
-  followed by a re-dial without this event. A peer name that does not resolve
-  delivers no event: a dropped message batch shows as `IncMessagesDropped` with
+  followed by a re-dial without this event. A peer name that does not resolve,
+  or a target without a host such as `":5000"`, delivers no event: a dropped message batch shows as `IncMessagesDropped` with
   `stream_unavailable` and a DEBUG log line, and a snapshot that cannot be sent
   shows as the WARN log line `snapshot send failed`.
 - **`OnPeerVerificationFailed`** (not in 1.0.0-rc.2) fires for every peer the
@@ -240,6 +241,53 @@ The transport's internals are not exported. You see it through the
   host is stopping. Such a connection is still not admitted, but it is not
   logged or counted as a protocol violation; a dial that ends this way is
   reported to `OnConnectionFailed` only. See the next task.
+
+## Task: refuse connections before the handshake
+
+**Not in 1.0.0-rc.2.** Builds of `main` after it have this setting.
+
+A TLS handshake costs CPU even when the peer has no valid certificate. To spend
+none on addresses that have no business with the host, set an admission check:
+
+```go
+// memberAddrs admits the addresses it holds.
+type memberAddrs struct {
+	allowed atomic.Pointer[map[string]bool] // "ip:port" of each peer
+}
+
+func (m *memberAddrs) AdmitConnection(remote net.Addr) error {
+	if (*m.allowed.Load())[remote.String()] {
+		return nil
+	}
+	return errNotAMember // your error
+}
+
+check := &memberAddrs{}
+check.allowed.Store(&peers) // before NewHost: the check can be asked at once
+cfg.TransportConfig.AdmissionCheck = check
+```
+
+Things to plan for:
+
+- **It is a filter on top of mTLS, not a replacement.** The source address of a
+  UDP packet can be forged. The check only decides who may try the handshake.
+- **Match what this host sees.** A peer's address is the UDP address it listens
+  on, unless address translation changes it on the way; then compare the IP
+  only, or the translated address.
+- **Answer from memory.** New connections are checked one at a time, so a check
+  that does a DNS lookup or a network call holds up every other peer that is
+  connecting.
+- **It covers one direction.** This host still dials a peer it refuses. A
+  member the check refuses by mistake cannot send this host votes or
+  acknowledgments, so a wrong list can cost a shard its quorum.
+- **A refusal is not final.** A refused member dials again at its next send, so
+  once the check admits it, it connects and catches up without a restart. Its
+  host reports each refused dial to `OnConnectionFailed`.
+- **Live connections are not checked again.** To drop a peer that is already
+  connected, change the answer first, then close its connections
+  ([Task: cut one member off](#task-cut-one-member-off)).
+
+The contract is in the API guide: [Admission check](api.md#admission-check).
 
 ## Task: verify every peer with a hook
 
@@ -548,7 +596,11 @@ one peer at once can still be packed into one frame of up to 16 MiB.
 `MaxSnapshotReceiveMemory` bound. Snapshot transfers use their own streams
 outside the stream pool, so they do not block replication, but they use the
 bandwidth you allow them. The rate applies to each transfer, so the total is
-the rate times `MaxConcurrentSnapshotReceives`: 1 GB/s by default.
+the rate times `MaxConcurrentSnapshotReceives`: 1 GB/s by default. A transfer
+is held in memory, and one sending host gets ceil(n/2) of the n receive slots
+and the same share of `MaxSnapshotReceiveMemory` (512 MiB by default); a larger
+snapshot is refused on every attempt. Set `MaxSnapshotReceiveMemory` to more
+than about twice your largest snapshot.
 
 **The process panics inside the QUIC library under `GODEBUG=fips140=only`.**
 Your `quic-go` is older than v0.60.0. go-quicraft requires v0.67.0, so this

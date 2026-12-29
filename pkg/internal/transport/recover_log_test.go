@@ -19,8 +19,8 @@ import (
 	"time"
 )
 
-// TestLogRecovered_HostileHandler: logRecovered, the diagnostic every
-// transport recovery emits (handleConnection's among them), returns to its
+// TestLogRecovered_HostileHandler: logRecovered, the diagnostic the
+// transport's goroutine recoveries emit (handleConnection's among them), returns to its
 // caller whatever the slog handler does, and the record still reaches it.
 func TestLogRecovered_HostileHandler(t *testing.T) {
 	for exitName, exit := range hostileLogExits {

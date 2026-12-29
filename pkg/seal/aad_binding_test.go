@@ -19,12 +19,11 @@ import "testing"
 // TestEpochAAD_IsActuallyInTheAAD fails if and only if the epoch stops being
 // folded into the AEAD's additional authenticated data.
 //
-// The four existing tests named after this property could not detect its
-// removal: deleting the epoch from aadForEpoch left the entire pkg/seal suite
-// green. Cross-epoch splicing is ALREADY prevented by key separation — a frame
+// The splice tests named after this property cannot detect its removal.
+// Cross-epoch splicing is ALREADY prevented by key separation — a frame
 // sealed under DEK_3 will not open under DEK_5 whatever the AAD is — so a test
 // that observes ErrDecryptionFailed cannot tell "the AAD bound the epoch" from
-// "the key was different". The two tests that call epochAAD directly keep
+// "the key was different". The test that calls epochAAD directly keeps
 // passing while nothing on the data path calls it.
 //
 // This test attacks the AAD directly instead: it opens the ciphertext with the
@@ -72,9 +71,8 @@ func TestEpochAAD_IsActuallyInTheAAD(t *testing.T) {
 // TestBarrier_EncryptNoncesAreFreshAndRandom asserts the FIRST line of defence
 // — the nonce bytes themselves — with the tracker OFF.
 //
-// Forcing the nonce to a constant fails 11 tests today, but every one of them
-// fails via ErrNonceReuse from InMemoryNonceTracker: the suite catches a broken
-// nonce only through the second-line detector, never through an assertion about
+// With the tracker on, a repeated nonce surfaces as ErrNonceReuse from
+// InMemoryNonceTracker: that is the second-line detector, not an assertion about
 // the generator. NonceTracking is a documented, supported opt-out
 // (BarrierConfig.NonceTracking), and the configuration guidance steers
 // high-throughput deployments toward disabling it — so in exactly those
@@ -118,9 +116,10 @@ func TestBarrier_EncryptNoncesAreFreshAndRandom(t *testing.T) {
 		}
 	}
 
-	// A constant, zeroed or otherwise degenerate nonce leaves these stuck.
-	// Over 2048 random draws the chance of a genuine source failing either is
-	// about 2^-2048.
+	// A generator that never sets or never clears one of the eight bit
+	// positions (a zeroed nonce, for one) leaves these stuck. Over the bytes of
+	// 2048 random draws the chance of a genuine source failing either is
+	// below 2^-2048.
 	if ored != 0xff || anded != 0x00 {
 		t.Fatalf("nonce bytes are not varying across 2048 draws: OR=%02x "+
 			"AND=%02x — the generator is degenerate", ored, anded)

@@ -345,8 +345,8 @@ func TestScanReadsASymlinkTarget(t *testing.T) {
 	}
 }
 
-// TestScanReportsAValueOnceByItsMostSpecificRule pins the span dedupe: the
-// account name inside an owner path is one leak, reported as the path.
+// TestScanReportsAValueOnceByItsMostSpecificRule checks that a path
+// under the lab mount and an account name after it are reported once each.
 func TestScanReportsAValueOnceByItsMostSpecificRule(t *testing.T) {
 	root, files := writeTree(t, map[string]string{"docs/a.md": "cd " + plantedHome + "/sources, ask " + plantedAccount + "\n"})
 	findings, err := scan(root, files, nil)
@@ -450,8 +450,8 @@ func TestErrorsNameTheirSubjectAndUnwrap(t *testing.T) {
 }
 
 // TestPatternsEveryNeedleIsImpliedByItsExpr pins the sieve's invariant: a
-// pattern whose needle its own matches do not contain would be skipped for
-// every file, and the gate would pass while seeing nothing.
+// pattern whose needle its own matches do not contain would be skipped in
+// every file that holds no other needle, and the gate would pass over them.
 func TestPatternsEveryNeedleIsImpliedByItsExpr(t *testing.T) {
 	samples := map[string][]string{
 		`\b198\.51\.100\.\d{1,3}\b`:                        {plantedAddress + ":3001", "at " + plantedAddress},

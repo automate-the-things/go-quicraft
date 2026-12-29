@@ -137,8 +137,9 @@ import (
 
 // WireVersion is the TRANSPORT wire format version. It is written as the first
 // 8 bytes of MessageBatch and into SnapshotChunk.BinVer. Receivers check it
-// against their WireWindow before decoding the rest; a version outside it is
-// reported as ErrUnsupportedVersion.
+// against their WireWindow, for a MessageBatch before decoding the rest and
+// for a SnapshotChunk where the field stands, after the Membership; a version
+// outside it is reported as ErrUnsupportedVersion.
 //
 // It was pinned at 1 for the pre-release period, and the pin ends at
 // v1.0.0-rc.1, under the format versioning rule in
@@ -258,7 +259,7 @@ const MaxBatchSize uint64 = 64 * 1024 * 1024 // 64MB
 const MaxDecodeMemoryFactor = 8
 
 // MaxTerm is the exclusive upper bound on a Raft term this library adopts from
-// a peer, admits into a snapshot, or opens from persisted state; MaxLogIndex is
+// a peer or admits into a snapshot; MaxLogIndex is
 // the same bound for a log index. Nothing bounds either in the wire encoding —
 // both are plain uint64 fields — and the protocol does arithmetic on both:
 // becomeCandidate increments the term, and a restored snapshot's index is the
@@ -274,8 +275,9 @@ const MaxDecodeMemoryFactor = 8
 // term at or above MaxTerm; snapshot admission (the transport's chunk
 // validation, raft's InstallSnapshot handler and both LogDB SaveSnapshot and
 // SaveState implementations) refuses a snapshot whose Index or Term is out of
-// range via Snapshot.CheckBounds; and a leader refuses proposals once its log
-// has reached MaxLogIndex. InstallSnapshot is delivered process-locally after
+// range via Snapshot.CheckBounds; and raft refuses a proposed or replicated
+// batch that would carry the log past MaxLogIndex.
+// InstallSnapshot is delivered process-locally after
 // the artifact is on disk, so it never passes raft.step's wire gate — which is
 // why the snapshot bound is enforced on its own path rather than inherited.
 //
@@ -333,10 +335,10 @@ const MaxMessagesPerBatch = 10000
 // UnmarshalFrom, which returns ErrTooManyMessages beyond it.
 //
 // Exported for the same reason as MaxMessagesPerBatch: raft sizes a
-// Replicate message against Config.MaxApplyEntrySize (a BYTE bound), so
-// with small entries it can build a message no peer will accept. Every
-// producer of multi-entry messages must also bound the entry COUNT by
-// this value.
+// Replicate message against Config.MaxApplyEntrySize (a BYTE bound), which
+// with small entries admits more than any peer will accept, so raft also
+// cuts the message at this value. Every producer of multi-entry messages
+// must bound the entry COUNT by it.
 const MaxEntriesPerMessage = 10000
 
 // MaxMembershipEntries is the maximum number of entries allowed in a single
@@ -347,8 +349,8 @@ const MaxEntriesPerMessage = 10000
 // it is a property of the format, not of the decoder, and callers that build a
 // membership have to bound themselves by it. Host.StartShard in particular takes
 // the members map straight from the operator into Membership.Addresses and
-// commits it at log index 1, so a caller that exceeds this writes a bootstrap
-// entry no binary can read back.
+// commits it at log index 1, so it refuses a map that exceeds this with an
+// InvalidMemberError before anything is persisted.
 const MaxMembershipEntries = 10000
 
 // Entry type constants identify the kind of log entry. The lower 4 bits
@@ -549,8 +551,9 @@ func IsFreeOrderMessage(msgType uint64) bool {
 		msgType == RequestPreVote || msgType == RequestPreVoteResp
 }
 
-// IsFreeOrder is IsFreeOrderMessage for a message rather than a type, and it
-// is the predicate every free-order/ordered split applies. It adds the one
+// IsFreeOrder is IsFreeOrderMessage for a message rather than a type. Every
+// free-order/ordered split applies it through raft.IsFreeOrder, which also
+// frees a leader's log-memory refusal (a RateLimit). It adds one
 // case the type alone cannot decide: a ReadIndexResp with Reject set. A
 // leader's refusal of a forwarded read names no index and depends on no
 // state the leader persists (Raft PhD 6.4 refuses the read precisely because
@@ -573,8 +576,8 @@ func IsFreeOrderMessage(msgType uint64) bool {
 // the same term again and send a different entry at the same index and term,
 // which breaks Log Matching. Every drain in the engine, and every split but
 // one, asks the raft package (Peer.FreeOrder, Peer.DrainFreeOrderMessages),
-// which applies this predicate plus that rule. executePiggyback
-// (engine/commit.go) splits a piggyback update with IsFreeOrder alone; that
+// which applies raft.IsFreeOrder plus that rule. executePiggyback
+// (engine/commit.go) splits a piggyback update with raft.IsFreeOrder alone; that
 // is safe because GetPiggybackUpdate has already withheld every Replicate of
 // a term not yet durable, so none reaches that split.
 func IsFreeOrder(m *Message) bool {

@@ -428,16 +428,8 @@ func TestConfig_Validate_MaxApplyEntrySize(t *testing.T) {
 }
 
 func TestConfig_Validate_SafetyBooleans_AllowedFalse(t *testing.T) {
-	// Safety booleans default to true via SetDefaults() but explicit false
-	// is allowed. Validate() warns but does not reject.
-	t.Run("CheckQuorum false passes validation", func(t *testing.T) {
-		c := validConfig()
-		c.CheckQuorum = BoolPtr(false)
-		if err := c.Validate(); err != nil {
-			t.Errorf("Validate should not reject CheckQuorum=false: %v", err)
-		}
-	})
-
+	// These safety booleans default to true via SetDefaults() but explicit
+	// false is allowed. Validate() warns but does not reject.
 	t.Run("PreVote false passes validation", func(t *testing.T) {
 		c := validConfig()
 		c.PreVote = BoolPtr(false)
@@ -453,6 +445,37 @@ func TestConfig_Validate_SafetyBooleans_AllowedFalse(t *testing.T) {
 			t.Errorf("Validate should not reject OrderedConfigChange=false: %v", err)
 		}
 	})
+}
+
+// TestValidate_CheckQuorumOffRefused checks that a shard cannot be configured
+// without the majority check, that nil and true pass, and that LeaseRead with
+// the check off keeps its own error.
+func TestValidate_CheckQuorumOffRefused(t *testing.T) {
+	for _, on := range []*bool{nil, BoolPtr(true)} {
+		c := validConfig()
+		c.CheckQuorum = on
+		if err := c.Validate(); err != nil {
+			t.Errorf("Validate() with the check on = %v, want nil", err)
+		}
+	}
+
+	c := validConfig()
+	c.CheckQuorum = BoolPtr(false)
+	err := c.Validate()
+	var invalid *ValidationError
+	if !errors.As(err, &invalid) {
+		t.Fatalf("Validate() with CheckQuorum=false = %T %v, want *ValidationError", err, err)
+	}
+	if invalid.Field != "CheckQuorum" {
+		t.Errorf("Field = %q, want CheckQuorum", invalid.Field)
+	}
+
+	c.LeaseRead = true
+	err = c.Validate()
+	var lease *LeaseReadRequiresCheckQuorumError
+	if !errors.As(err, &lease) {
+		t.Errorf("Validate() with LeaseRead and CheckQuorum=false = %T %v, want *LeaseReadRequiresCheckQuorumError", err, err)
+	}
 }
 
 func TestConfig_SetDefaults_SafetyBooleans(t *testing.T) {

@@ -118,11 +118,11 @@ func TestRemoveNode_TombstoneLookupIsByIdentityNotByClaimedID(t *testing.T) {
 	}
 }
 
-// TestRemoveNode_IdentitylessMemberRecordsNoTombstone pins the address-only
-// RESIDUAL as a property rather than a comment. A member with no committed
+// TestRemoveNode_IdentitylessMemberRecordsNoTombstone pins the RESIDUAL for
+// such a member as a property rather than a comment. A member with no committed
 // identity leaves no tombstone identity behind, because there is nothing to
-// retain — so on such a shard the removal deny-list remains what it always was,
-// a check on the claimed msg.From, and no replicated fact can close it.
+// retain — so for that replica the removal deny-list is a check on the claimed
+// msg.From alone.
 func TestRemoveNode_IdentitylessMemberRecordsNoTombstone(t *testing.T) {
 	m := identityMembership()
 	// Replica 3 was never given an identity.
@@ -143,10 +143,10 @@ func TestRemoveNode_IdentitylessMemberRecordsNoTombstone(t *testing.T) {
 }
 
 // TestRemoveNode_IsUnconditionalAndDeterministic pins the apply-path rule. The
-// handlers do NOT re-validate committed changes, because refusing an entry the
-// rest of the shard applied makes replicas diverge. The tombstone record must
-// therefore be a pure function of (membership, entry) — the same on every
-// replica, and the same on a replay.
+// handlers do NOT check the identity rules again on a committed change, because
+// refusing an entry the rest of the shard applied makes replicas diverge. The
+// tombstone record must therefore be a pure function of (membership, entry) — the
+// same on every replica, and the same on a replay.
 func TestRemoveNode_IsUnconditionalAndDeterministic(t *testing.T) {
 	cc := proto.ConfigChange{Type: proto.RemoveNode, ReplicaID: 1}
 

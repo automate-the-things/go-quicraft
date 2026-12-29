@@ -25,8 +25,8 @@ import (
 )
 
 // ---------------------------------------------------------------------------
-// External snapshot files must fail the snapshot loudly instead of
-// being silently discarded (which would be unrecoverable data loss).
+// External snapshot files fail the snapshot with an error: quicraft cannot
+// restore them, so discarding them silently would lose data.
 // ---------------------------------------------------------------------------
 
 // fileAddingSM is an IStateMachine whose SaveSnapshot registers an
@@ -95,8 +95,7 @@ func TestSnapshotFileCollection_RecordsFiles(t *testing.T) {
 
 // ---------------------------------------------------------------------------
 // Update result slices whose length differs from the entry batch
-// must be rejected with a typed error instead of panicking (longer) or
-// silently zero-filling trailing proposals (shorter).
+// is rejected with a typed error, whether it is longer or shorter.
 // ---------------------------------------------------------------------------
 
 // wrongLengthConcurrentSM returns an Update slice of a caller-chosen length.
@@ -153,8 +152,8 @@ func TestConcurrentAdapter_Update_LongerResultSliceRejected(t *testing.T) {
 	a := &concurrentAdapter{inner: &wrongLengthConcurrentSM{returned: 5}}
 	entries := []qcSM.Entry{{Index: 1}, {Index: 2}}
 	results := make([]qcSM.Result, len(entries))
-	// Under the previous behavior this panicked inside the apply
-	// goroutine when indexing results beyond its length.
+	// A result slice longer than the entries is refused with the result
+	// length error before it is indexed.
 	err := a.Update(context.Background(), entries, results)
 	assertResultLengthError(t, err, 2, 5)
 }

@@ -14,8 +14,8 @@ import (
 
 // The gate job of code-review.yml must stay closed while a twin run (same
 // head, same run-name) has its `Codex review` job queued or in progress,
-// even when an older APPROVED verdict stands on the head: adding an effort
-// or model label to an approved head requests a fresh review, and a title
+// even when an older APPROVED verdict stands on the head: adding the
+// code-review label to an approved head requests a fresh review, and a title
 // edit or unrelated label that starts another run while that review is
 // pending must not pass on the old verdict. These tests run the gate's own
 // shell (fail(), the twin read through its live-base guard, and the verdict
@@ -75,8 +75,9 @@ func workflowEnv(t *testing.T, lines []string, name string) string {
 	return ""
 }
 
-// sliceFrom returns lines[i:] up to and including the first line (after i)
-// for which end returns true, with the leading indent of lines[i] removed.
+// sliceFrom returns lines[i:] up to the first line (after i) for which end
+// returns true, that line included only when inclusive is set, with the
+// leading indent of lines[i] removed. It returns false when no line ends it.
 func sliceFrom(lines []string, i int, end func(string) bool, inclusive bool) (string, bool) {
 	l := lines[i]
 	indent := l[:len(l)-len(strings.TrimLeft(l, " "))]

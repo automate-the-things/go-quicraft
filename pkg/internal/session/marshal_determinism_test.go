@@ -24,27 +24,21 @@ import (
 )
 
 // The session table is snapshot payload. Two replicas holding the same session
-// state must encode it to the SAME bytes, because the encoded snapshot is what
-// a third replica installs and what the snapshot integrity digest is taken
-// over: an encoding that depends on Go's randomized map iteration makes two
-// honest replicas disagree about a byte-for-byte identical logical state, and
-// the disagreement surfaces as a snapshot that fails to verify rather than as
-// anything that points back here.
+// state must encode it to the SAME bytes: an encoding that depends on Go's
+// randomized map iteration makes two honest replicas write different bytes for
+// an identical logical state. No snapshot check reports that, because the hash
+// recorded with a snapshot covers that replica's own file.
 //
 // MarshalTo therefore sorts twice — the client IDs in MarshalTo and the series
-// IDs in marshalSession — and NEITHER sort was covered. Both could be deleted
-// with the whole repository's tests still passing (verified by deleting each in
-// turn and running ./pkg/internal/session/... and ./pkg/internal/rsm/... at
-// -count=3). The existing round-trip coverage could not see it: the fuzz
-// round-trip registers exactly ONE session with exactly ONE cached response, and
-// a one-element map has only one iteration order.
+// IDs in marshalSession. A round trip of ONE session with ONE cached response,
+// as in FuzzManagerMarshalRoundTrip, cannot see a missing sort: a one-element
+// map has only one iteration order.
 //
-// These constants are sized so the gate cannot pass by luck. Go randomizes both
-// the starting bucket and the offset within it on every range over a map, so an
-// unsorted encoding of a 24-entry map reproduces a given order with probability
-// well under 1/24 per marshal; requiring 12 independent marshals to agree makes
-// a false pass impossible in practice while a sorted encoding passes with
-// certainty.
+// These constants are sized so the gate cannot pass by luck. Go randomizes the
+// starting point of every range over a map, so an unsorted encoding of a
+// 24-entry map reproduces a given order only with a small probability per
+// marshal; requiring 12 marshals of each of two managers to agree makes a false
+// pass impossible in practice while a sorted encoding passes with certainty.
 const (
 	determinismSessions = 24
 	determinismSeries   = 24
@@ -59,7 +53,7 @@ const (
 func buildDeterminismManager(t *testing.T, sessionOrder, seriesOrder []uint64) *Manager {
 	t.Helper()
 
-	// maxResponses exceeds determinismSeries so nothing is evicted.
+	// maxResponses exceeds determinismSeries so nothing is refused.
 	m := NewManager(determinismSessions*2, determinismSeries*2, 0)
 	for _, c := range sessionOrder {
 		clientID := c + 1
@@ -183,7 +177,7 @@ func TestMarshalTo_SessionOrderIsSortedByClientID(t *testing.T) {
 // decodeMarshalOrder reads a MarshalTo payload and returns the client IDs in
 // the order they appear, plus each session's series IDs in the order they
 // appear. It deliberately re-implements the read rather than calling
-// UnmarshalFrom: UnmarshalFrom decodes into maps, which is exactly the
+// UnmarshalFrom: UnmarshalFrom decodes into maps, which lose exactly the
 // information this test needs preserved.
 func decodeMarshalOrder(t *testing.T, data []byte) (clientIDs []uint64, seriesPerSession [][]uint64) {
 	t.Helper()

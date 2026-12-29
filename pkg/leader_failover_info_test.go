@@ -144,8 +144,8 @@ func (c *failoverCluster) views(idx []int) string {
 // TestLeaderFailover_LeaderIDAndShardInfoReportTheNewLeader stops the
 // leader's Host and requires every survivor's LeaderIDAndTerm and ShardInfo
 // to agree on one new leader at a higher term within 10 election timeouts,
-// with no survivor ever reporting the stopped replica at a term above the
-// one it led in.
+// with no poll of a survivor showing the stopped replica as leader at a term
+// above the one it led in.
 func TestLeaderFailover_LeaderIDAndShardInfoReportTheNewLeader(t *testing.T) {
 	c := newFailoverCluster(t)
 	all := []int{0, 1, 2}
