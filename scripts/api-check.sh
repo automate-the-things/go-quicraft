@@ -19,6 +19,25 @@ fail() {
 command -v go >/dev/null 2>&1 || fail "no go toolchain on PATH; refusing to report a pass"
 command -v git >/dev/null 2>&1 || fail "no git on PATH; refusing to report a pass"
 
+# check_version fails unless $2, the value of $1, is a semantic version without
+# its leading v. The rules below read a version by its text, so a malformed one
+# must not reach them. The case also refuses a newline, which grep cannot see.
+check_version() {
+	n='(0|[1-9][0-9]*)'
+	pre='(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
+	id='[0-9A-Za-z-]+'
+	case $2 in
+	*[!0-9A-Za-z.+-]*) ;;
+	*) printf '%s\n' "$2" | LC_ALL=C grep -Eq "^$n\\.$n\\.$n(-$pre(\\.$pre)*)?(\\+$id(\\.$id)*)?\$" && return 0 ;;
+	esac
+	fail "$1 is not MAJOR.MINOR.PATCH with an optional pre-release or build part"
+}
+
+[ -f VERSION ] || fail "no VERSION file"
+version=$(cat VERSION)
+version=${version#v}
+check_version "VERSION '$version'" "$version"
+
 base=${API_BASE:-}
 if [ -z "$base" ]; then
 	# v1.0.N-alpha tags are cut automatically from main, so one of them already
@@ -34,22 +53,11 @@ if [ -z "$base" ]; then
 	exit 0
 fi
 git rev-parse -q --verify "$base^{commit}" >/dev/null 2>&1 || fail "base $base is not a commit"
+check_version "base '$base'" "${base#v}"
 
-[ -f VERSION ] || fail "no VERSION file"
-version=$(tr -d ' \t\r\n' <VERSION)
-version=${version#v}
-
-# major prints the MAJOR of a vMAJOR.MINOR.PATCH[-pre] string.
-major() {
-	m=${1#v}
-	m=${m%%.*}
-	case $m in
-	'' | *[!0-9]*) fail "cannot read a major version from '$1'" ;;
-	esac
-	echo "$m"
-}
-base_major=$(major "$base")
-new_major=$(major "$version")
+base_major=${base#v}
+base_major=${base_major%%.*}
+new_major=${version%%.*}
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT INT TERM
@@ -130,7 +138,7 @@ before_first_stable() {
 	*) return 1 ;;
 	esac
 	case $core in
-	*[!0-9.]* | *.*.*.*) return 1 ;;
+	*+*) return 1 ;;
 	0.*.* | 1.0.* | 1.1.0) return 0 ;;
 	esac
 	return 1

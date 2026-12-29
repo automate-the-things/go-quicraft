@@ -613,7 +613,10 @@ directory. Nothing is installed on the host.
 The exported API is stable from v1.1.0, the first stable version. A pre-release
 up to v1.1.0 is one of 1.0.x or of 1.1.0 itself. The gate fails as soon as either
 side is past that: `1.1.0` against `v1.1.0-rc.1`, and `1.1.1` or `1.1.1-rc.1`
-against `v1.1.0`. A comparison that could not run exits 2 in every row.
+against `v1.1.0`. A comparison that could not run exits 2 in every row, and so
+does a `VERSION` or a base that is not `MAJOR.MINOR.PATCH` with an optional
+pre-release or build part, whether or not the API changed. A base may start with
+`v`; one that is not a version tag, such as a commit, is refused.
 
 An approval is for a security fix that has no compatible form and that the
 project owner approved. It is one line of `scripts/api-approved.txt`:
@@ -627,7 +630,9 @@ compatible change. `test/buildgates/api_check_test.go` runs the gate on a
 temporary module with a planted removal and proves the major 0 row with the base
 `v0.23.0-alpha`, the new major with `v1.0.0`, and the last two rows with
 candidate and stable versions on both sides of v1.1.0, with and without an
-approval. The row with no reachable tag has no test.
+approval. It also proves the row with no reachable tag, the refusal of a
+malformed version, and that an approval for one of two removals leaves the other
+one blocked.
 
 ## Identities and session policy across a restart
 
