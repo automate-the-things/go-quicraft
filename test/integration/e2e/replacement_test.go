@@ -87,8 +87,8 @@ func TestE2E_ReplaceFollower_ThreeNode(t *testing.T) {
 			continue
 		}
 		replicaID := uint64(i + 1)
-		// The replacement node's replicaID does not follow the i+1
-		// convention; use the tracker directly for the replacement.
+		// trackers was captured before the replacement was added and has no
+		// entry for it; use its own tracker directly.
 		if i == result.idx {
 			waitForNodeData(t, result.tracker, shardID, replacementReplicaID, allExpected, membershipTimeout)
 			continue

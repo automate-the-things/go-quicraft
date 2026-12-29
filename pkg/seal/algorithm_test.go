@@ -39,9 +39,9 @@ func randKey(t *testing.T, size int) []byte {
 
 // ----- TestSymmetricAlgorithm_Accessors -------------------------------------
 
-// TestSymmetricAlgorithm_Accessors checks every registry-backed accessor of each
-// registered algorithm. The unregistered side of the same accessors is asserted
-// by TestUnregisteredAlgorithmsAreRefused.
+// TestSymmetricAlgorithm_Accessors checks Valid, KeySize, NonceSize and String of
+// each registered algorithm. The unregistered side of the same accessors is
+// asserted by TestUnregisteredAlgorithmsAreRefused.
 func TestSymmetricAlgorithm_Accessors(t *testing.T) {
 	for _, tc := range knownAlgorithms {
 		t.Run(tc.name, func(t *testing.T) {
@@ -164,8 +164,6 @@ func TestUnregisteredAlgorithmsAreRefused(t *testing.T) {
 	}
 }
 
-// ----- TestHasAESNI ----------------------------------------------------------
-
 // ----- TestSelectOptimalAlgorithm --------------------------------------------
 
 func TestSelectOptimalAlgorithm(t *testing.T) {
@@ -177,7 +175,8 @@ func TestSelectOptimalAlgorithm(t *testing.T) {
 	})
 
 	t.Run("non-hardware backed returns AES256GCM or ChaCha20Poly1305", func(t *testing.T) {
-		// On CPUs with AES-NI, AES256GCM is preferred; on others, ChaCha20-Poly1305.
+		// On CPUs with AES-NI and in FIPS mode or a fips build, AES256GCM is
+		// preferred; otherwise, ChaCha20-Poly1305.
 		got := SelectOptimalAlgorithm(false)
 		if got != AlgAES256GCM && got != AlgChaCha20Poly1305 {
 			t.Fatalf("SelectOptimalAlgorithm(false) = %s, want AES-256-GCM or ChaCha20-Poly1305", got)
@@ -202,7 +201,7 @@ func TestNewAESGCM_InvalidKeyWrapsCipherError(t *testing.T) {
 	}
 }
 
-// ----- TestAlgorithmRoundtrip ------------------------------------------------
+// ----- TestAlgorithmRoundtrip_TamperingFails ---------------------------------
 
 // TestAlgorithmRoundtrip_TamperingFails verifies, for every registered
 // algorithm, that the authentication tag rejects both a flipped ciphertext

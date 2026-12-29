@@ -130,8 +130,8 @@ const (
 	// production mileage rather than an invention.
 	DefaultSnapshotEntries uint64 = 100000
 
-	// SnapshotsDisabled turns automatic snapshotting off. Assign it to
-	// Config.SnapshotEntries; leaving that field zero now selects
+	// SnapshotsDisabled turns the entry-count snapshot trigger off. Assign it
+	// to Config.SnapshotEntries; leaving that field zero now selects
 	// DefaultSnapshotEntries instead, for the same reason zero no longer
 	// disables session expiry — an unset field cannot mean both "I did not
 	// choose" and "never do this".
@@ -140,6 +140,11 @@ const (
 	// and accepting the three consequences named above until you do. It needs
 	// no special case: the apply path's trigger is a >= comparison against a
 	// threshold no applied index can reach.
+	//
+	// It does not turn off the byte triggers: Config.SnapshotLogBytes, which
+	// defaults to half of Config.MaxInMemLogSize when that is set, and
+	// HostConfig.MaxTotalInMemLogSize still request snapshots. Manual-only
+	// snapshots need SnapshotsDisabled and SnapshotLogBytes = NoLimit.
 	SnapshotsDisabled uint64 = math.MaxUint64
 
 	// NoLimit removes a log memory limit. Assign it to
@@ -378,8 +383,12 @@ type Config struct {
 	// SnapshotEntries is the number of applied entries between automatic
 	// snapshots. Must be greater than CompactionOverhead.
 	//
-	// Assign SnapshotsDisabled for manual-only snapshotting via
-	// Host.RequestSnapshot. Zero does NOT disable it — SetDefaults reads an
+	// Assign SnapshotsDisabled to turn this trigger off. That alone is not
+	// manual-only snapshotting: SnapshotLogBytes, which defaults to half of
+	// MaxInMemLogSize when that is set, and HostConfig.MaxTotalInMemLogSize
+	// still request snapshots. Manual-only snapshotting via
+	// Host.RequestSnapshot needs SnapshotsDisabled and SnapshotLogBytes =
+	// NoLimit. Zero does NOT disable it — SetDefaults reads an
 	// unset field as "I did not choose" and substitutes
 	// DefaultSnapshotEntries, because never compacting the log is not a
 	// default any practical Raft deployment can live with, and it additionally
@@ -439,10 +448,14 @@ type Config struct {
 	// a tighter user-facing limit while keeping MaxEntrySize at the
 	// transport default.
 	//
-	// MaxEntrySize is a propose-time limit only: the apply path bounds
-	// decompression by proto.MaxEntrySize, the same on every replica, so a
-	// replica configured smaller than the leader still applies every
-	// committed entry. It may not exceed proto.MaxEntrySize (8 MB); Validate
+	// The same effective limit bounds the requests and the replies of
+	// ExecuteOnLeader, and the leader applies its own to a proposal or a
+	// request that another replica sends it.
+	//
+	// The apply path does not use MaxEntrySize: it bounds decompression by
+	// proto.MaxEntrySize, the same on every replica, so a replica
+	// configured smaller than the leader still applies every committed
+	// entry. It may not exceed proto.MaxEntrySize (8 MB); Validate
 	// rejects larger values with *MaxEntrySizeExceededError.
 	//
 	// Default: 8 MB.
@@ -466,6 +479,16 @@ type Config struct {
 	MaxApplyEntrySize uint64
 
 	// MaxSnapshotSize is the maximum snapshot file size in bytes.
+	//
+	// A receiver holds every chunk of an inbound snapshot in memory until the
+	// transfer ends, and one peer may use only its share of
+	// TransportConfig.MaxSnapshotReceiveMemory: ceil(n/2)/n of it for n =
+	// MaxConcurrentSnapshotReceives, 512 MiB at the defaults. A shard can save
+	// a snapshot larger than that share, and the receiver then refuses it on
+	// every attempt, so a follower that needs it never catches up. Keep this
+	// limit below that share, or raise MaxSnapshotReceiveMemory on every
+	// host to more than this limit times n/ceil(n/2).
+	//
 	// Default: 4 GB.
 	MaxSnapshotSize uint64
 
@@ -716,7 +739,8 @@ func (c *Config) SetDefaults() {
 	// grows without bound, restart replay grows with it, and in this
 	// implementation the snapshot-directory GC, the epoch purge floor and the
 	// at-rest barrier all advance ONLY inside saveSnapshot. Operators who
-	// genuinely want manual-only snapshotting say so with SnapshotsDisabled.
+	// genuinely want manual-only snapshotting say so with SnapshotsDisabled
+	// and SnapshotLogBytes = NoLimit.
 	if c.SnapshotEntries == 0 {
 		c.SnapshotEntries = DefaultSnapshotEntries
 	}
@@ -921,8 +945,9 @@ func (c *Config) validateSizeLimits() error {
 	if c.MaxEntrySize == 0 {
 		return newValidationError("MaxEntrySize", "must be > 0")
 	}
-	// MaxEntrySize bounds proposals only; proto.MaxEntrySize bounds
-	// apply-path decompression, the same on every replica. A value above
+	// MaxEntrySize bounds proposals and the requests and replies of
+	// ExecuteOnLeader, not the apply path: proto.MaxEntrySize bounds
+	// decompression there, the same on every replica. A value above
 	// the protocol maximum would admit proposals no replica can carry.
 	if c.MaxEntrySize > uint64(proto.MaxEntrySize) {
 		return &MaxEntrySizeExceededError{

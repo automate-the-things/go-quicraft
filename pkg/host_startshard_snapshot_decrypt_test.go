@@ -147,8 +147,9 @@ func (v snapshotVariant) writeSnapshotArtifact(t *testing.T, dir string, barrier
 }
 
 // seedLocalSnapshot writes a snapshot.dat holding the given user payload into a
-// fresh directory in the replica's snapshot tree under nodeHostDir and records the matching LogDB snapshot record, exactly as
-// saveSnapshot would for the variant (epoch recorded only when encrypted).
+// fresh directory in the replica's snapshot tree under nodeHostDir and records the matching LogDB snapshot record, as
+// saveSnapshot would for the variant (epoch recorded only when encrypted) but
+// with no FileSize, so recovery skips the recorded-size check.
 // It returns the snapshot directory.
 func seedLocalSnapshot(t *testing.T, nodeHostDir string, db *mockLogDB, v snapshotVariant, barrier Barrier,
 	shardID, replicaID, index, term uint64, payload []byte) string {
@@ -330,10 +331,10 @@ func (fs createTempSpyFS) CreateTemp(dir, pattern string) (snapshotFile, error) 
 
 // TestStartShard_LocalSnapshotRecovery_ScratchStaysInTheReplicaTree: a record
 // may name a snapshot directory outside the replica's tree (the fixture's
-// is a bare temp directory). The recovery's plaintext scratch must still be
+// is inside it). The recovery's plaintext scratch must always be
 // created in the replica's own snapshot directory, which the stale-scratch
-// sweep covers: beside an external artifact, a copy a crash orphans is
-// reclaimed by nothing once the record moves on.
+// sweep covers: beside an external artifact, the empty name a crash before the
+// unlink leaves is reclaimed by nothing once the record moves on.
 func TestStartShard_LocalSnapshotRecovery_ScratchStaysInTheReplicaTree(t *testing.T) {
 	v := snapshotVariant{name: "encrypted_uncompressed", encrypted: true}
 	barrier := createTestBarrier(t)
@@ -657,7 +658,7 @@ func TestStartShard_LocalSnapshotRecovery_CorruptCiphertextFailsStart(t *testing
 			if err != nil {
 				t.Fatalf("ReadFile: %v", err)
 			}
-			// Flip a bit inside the first frame's ciphertext body so AEAD fails.
+			// Invert the file's last byte, in the last frame, so AEAD fails.
 			raw[len(raw)-1] ^= 0xFF
 			if wErr := os.WriteFile(dataPath, raw, 0o600); wErr != nil {
 				t.Fatalf("WriteFile: %v", wErr)

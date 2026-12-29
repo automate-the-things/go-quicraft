@@ -76,6 +76,14 @@ func TestIntegration_DB_QuorumLoss_ProposalFails(t *testing.T) {
 	}
 	t.Logf("SyncPropose correctly failed under quorum loss: %v", err)
 
+	// A leader that never steps down fails the proposal by timeout too. With
+	// CheckQuorum the incumbent must stop reporting itself as the leader.
+	incumbentID := uint64(leaderIdx + 1)
+	waitForCondition(t, leaderElectionTimeout, "incumbent steps down after quorum loss", func() bool {
+		leaderID, _, valid, idErr := leaderHost.GetLeaderID(1)
+		return idErr == nil && (!valid || leaderID != incumbentID)
+	})
+
 	// Also verify SyncRead fails without quorum (linearizable read requires
 	// leader confirmation which depends on quorum).
 	readCtx, readCancel := context.WithTimeout(context.Background(), 2*time.Second)

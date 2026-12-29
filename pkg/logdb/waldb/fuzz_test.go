@@ -65,8 +65,9 @@ func buildRecordRaw(recordType byte, payload []byte) []byte {
 }
 
 // FuzzRecordRoundTrip verifies that encode followed by decode is an identity
-// operation for all valid record types and arbitrary payloads. The fuzzer
-// generates the payload bytes; the test iterates over all chunk types.
+// operation for the chunk types that carry data and arbitrary payloads. The
+// fuzzer generates the payload bytes; the test iterates over Full, First,
+// Middle and Last.
 func FuzzRecordRoundTrip(f *testing.F) {
 	// Seed: empty payload.
 	f.Add([]byte{})
@@ -74,7 +75,7 @@ func FuzzRecordRoundTrip(f *testing.F) {
 	f.Add([]byte("hello"))
 	// Seed: single byte.
 	f.Add([]byte{0x00})
-	// Seed: payload at maximum 2-byte length boundary minus one.
+	// Seed: payload at the largest length that fits in one byte.
 	f.Add(make([]byte, 255))
 	// Seed: payload that fills a typical WAL block.
 	f.Add(make([]byte, 32*1024-recordHeaderSize))
@@ -304,7 +305,7 @@ func FuzzSegmentReplayCrash(f *testing.F) {
 	badBlock := make([]byte, 4096)
 	copy(badBlock, badRec)
 	f.Add(badBlock, 4096)
-	// Seed: random-looking header with truncated payload.
+	// Seed: header with a wrong CRC over a 500-byte zero payload.
 	truncBlock := make([]byte, 4096)
 	truncBlock[0] = 0xDE
 	truncBlock[1] = 0xAD
@@ -424,7 +425,7 @@ func FuzzStateRecordRoundTrip(f *testing.F) {
 
 	f.Fuzz(func(t *testing.T, shardID, replicaID, term, vote, commit uint64) {
 		// Build state payload: [payloadType:1][ShardID:8][ReplicaID:8]
-		// [Term:8][Vote:8][Commit:8]
+		// [Term:8][Vote:8][Commit:8][VoteWindow:8], the last left zero.
 		payload := make([]byte, 1+stateRecordSize)
 		payload[0] = payloadTypeState
 		binary.LittleEndian.PutUint64(payload[1:], shardID)

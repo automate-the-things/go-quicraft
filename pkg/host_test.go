@@ -1000,6 +1000,25 @@ func waitForLeader(t *testing.T, h *Host, shardID uint64) {
 	t.Fatalf("timed out waiting for shard %d to elect leader", shardID)
 }
 
+// waitForLeaderReport waits until the host has handled the engine's report of
+// the shard's own first election. A test that stores a leader value by hand in
+// a live single-member shard calls it before the store, because a report that
+// arrives later overwrites the value. waitForLeader is not enough for that: it
+// asks the raft peer, and the report travels behind the peer's change on the
+// listener dispatcher. The dispatcher marks the view read-ready only after the
+// leader report of the same term, and nothing else sets that mark, so once it
+// is seen no report of this election is outstanding.
+func waitForLeaderReport(t *testing.T, h *Host, shardID uint64) {
+	t.Helper()
+	ns := testLoadNode(h, shardID)
+	if !waitUntil(mustSucceedLimit, func() bool {
+		_, _, isLeader, readReady := ns.leaderTermReady()
+		return isLeader && readReady
+	}) {
+		t.Fatalf("shard %d: the report of its first election did not arrive within %v", shardID, mustSucceedLimit)
+	}
+}
+
 // waitForApplied waits until the Host's applied mirror for the shard
 // (nodeState.lastApplied) has reached index, and fails the test if it does
 // not within the timeout. It exists because a returned Sync* proposal does
@@ -2206,6 +2225,7 @@ func TestGetLeaderID_WithLeader(t *testing.T) {
 	members := map[uint64]string{1: "127.0.0.1:5000"}
 	scfg := testShardConfig(1, 1)
 	h.StartShard(members, false, testCreateFunc, scfg)
+	waitForLeaderReport(t, h, 1)
 	h.updateNodeLeader(1, 2, 3)
 
 	leaderID, ok, err := h.LeaderID(1)
@@ -2287,6 +2307,7 @@ func TestGetLeaderIDAndTerm_ConsistentValues(t *testing.T) {
 	members := map[uint64]string{1: "127.0.0.1:5000"}
 	scfg := testShardConfig(1, 1)
 	h.StartShard(members, false, testCreateFunc, scfg)
+	waitForLeaderReport(t, h, 1)
 	h.updateNodeLeader(1, 2, 42)
 
 	leaderID, term, valid, err := h.LeaderIDAndTerm(1)
@@ -4231,7 +4252,9 @@ func TestHostEngineCallback_OnLeaderUpdated_SetsLeaderState(t *testing.T) {
 	}
 	defer h.Close()
 
-	members := map[uint64]string{1: "127.0.0.1:5000"}
+	// The second member does not exist, so the shard cannot elect itself: the
+	// only leader report is the one this test makes, and it is a first one.
+	members := map[uint64]string{1: "127.0.0.1:5000", 2: "127.0.0.1:5001"}
 	scfg := testShardConfig(1, 1)
 	h.StartShard(members, false, testCreateFunc, scfg)
 
@@ -4324,7 +4347,9 @@ func TestHostEngineCallback_OnLeaderUpdated_KeepsPendingOnSelfLeader(t *testing.
 	}
 	defer h.Close()
 
-	members := map[uint64]string{1: "127.0.0.1:5000"}
+	// The second member does not exist, so the shard cannot elect itself: the
+	// only leader report is the one this test makes, and it is a first one.
+	members := map[uint64]string{1: "127.0.0.1:5000", 2: "127.0.0.1:5001"}
 	scfg := testShardConfig(1, 1)
 	h.StartShard(members, false, testCreateFunc, scfg)
 
@@ -4961,7 +4986,9 @@ func TestOnLeaderUpdated_KeepsPendingReadsOnSelfLeader(t *testing.T) {
 	}
 	defer h.Close()
 
-	members := map[uint64]string{1: "127.0.0.1:5000"}
+	// The second member does not exist, so the shard cannot elect itself: the
+	// only leader report is the one this test makes, and it is a first one.
+	members := map[uint64]string{1: "127.0.0.1:5000", 2: "127.0.0.1:5001"}
 	scfg := testShardConfig(1, 1)
 	h.StartShard(members, false, testCreateFunc, scfg)
 
@@ -12104,6 +12131,7 @@ func TestTranslateProposalError_NotLeader(t *testing.T) {
 		t.Fatalf("StartShard failed: %v", err)
 	}
 
+	waitForLeaderReport(t, h, 1)
 	ns := testLoadNode(h, 1)
 
 	// The leader this replica knows about, and the address it would redirect
@@ -13724,6 +13752,7 @@ func TestProposeSession_NoLeaderReturnsNotLeaderError(t *testing.T) {
 		t.Fatalf("StartShard failed: %v", err)
 	}
 
+	waitForLeaderReport(t, h, 1)
 	// Force no-leader state before proposeSession.
 	v, _ := h.nodes.Load(uint64(1))
 	ns := v.(*nodeState)
@@ -14200,6 +14229,7 @@ func TestTranslateProposalError_NotLeaderError(t *testing.T) {
 		t.Fatalf("StartShard failed: %v", err)
 	}
 
+	waitForLeaderReport(t, h, 1)
 	v, _ := h.nodes.Load(uint64(1))
 	ns := v.(*nodeState)
 
@@ -14252,6 +14282,7 @@ func TestTranslateProposalError_NotLeaderError_NoLeader(t *testing.T) {
 		t.Fatalf("StartShard failed: %v", err)
 	}
 
+	waitForLeaderReport(t, h, 1)
 	v, _ := h.nodes.Load(uint64(1))
 	ns := v.(*nodeState)
 

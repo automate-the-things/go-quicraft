@@ -21,7 +21,7 @@ import (
 )
 
 // proposeTinyEntries appends n zero-payload entries through the leader in one
-// proposal. Each is 60 wire bytes, so thousands of them stay far below
+// proposal. Each is 68 wire bytes, so thousands of them stay far below
 // maxReplicationPayload — the byte bound cannot bound their count.
 func proposeTinyEntries(t *testing.T, r *raft, n int) {
 	t.Helper()
@@ -37,10 +37,11 @@ func proposeTinyEntries(t *testing.T, r *raft, n int) {
 
 // TestSendAppendBoundsEntryCount is the producer half of the transport dial
 // storm: maxReplicationPayload (Config.MaxApplyEntrySize) bounds a Replicate
-// message in BYTES only, so a follower catching up on small entries drew a
-// message with hundreds of thousands of them. Every peer's decoder rejects a
-// message above proto.MaxEntriesPerMessage and resets the stream it arrived
-// on, so the follower could never be fed the entries it was missing.
+// message in BYTES only, so for a follower catching up on small entries that
+// bound alone allows a message with hundreds of thousands of them. Every
+// peer's decoder rejects a message above proto.MaxEntriesPerMessage and resets the
+// stream it arrived on, so the follower would never be fed the entries it is
+// missing.
 func TestSendAppendBoundsEntryCount(t *testing.T) {
 	r := newTestRaftPreVoteDisabled(1)
 	electLeader(r)
@@ -51,7 +52,7 @@ func TestSendAppendBoundsEntryCount(t *testing.T) {
 	const extra = 50
 	proposeTinyEntries(t, r, proto.MaxEntriesPerMessage+extra)
 
-	// Follower 2 is far behind: it has only the bootstrap entry.
+	// Follower 2 is far behind: it has only entry 1, the leader's no-op.
 	rm := r.remotes[2]
 	rm.becomeReplicate()
 	rm.match = 1

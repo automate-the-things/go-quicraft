@@ -13,10 +13,12 @@ import (
 
 // TestPreviousCandidate: previous-candidate.sh names the release
 // release-gates.yml's upgrade gate and make release-candidate start from: the
-// newest vX.Y.Z or vX.Y.Z-rc.N tag, never an alpha, below the released tag in
-// semver order (never text order) at another commit, and fails when there
-// is none (#1512). An alpha, or a target at or before v1.0.0-rc.2, has no base
-// line and passes. A tag not made yet is placed by its <commit> argument.
+// newest vX.Y.Z or vX.Y.Z-rc.N tag from v1.0.0-rc.2 on, never an alpha, below
+// the released tag in semver order (never text order) at another commit
+// (#1512). Tags before v1.0.0-rc.2 are passed over, and a candidate or final
+// after v1.0.0-rc.2 that has no such tag fails. An alpha, or a target at or
+// before v1.0.0-rc.2, has no base line and passes. A tag not made yet is
+// placed by its <commit> argument.
 func TestPreviousCandidate(t *testing.T) {
 	// A setting the caller's environment passes to git must not reach the
 	// fixture's git or the selector: every case below runs with one set.

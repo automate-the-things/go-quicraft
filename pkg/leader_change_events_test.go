@@ -463,7 +463,8 @@ func (c *leaderEventsCluster) leaderAfterRefusal(ctx context.Context, t *testing
 // request refused with ErrNotLeader is superseded). Every
 // wait it makes is bounded by wait (the request by requestWait), never by
 // the caller's whole context alone, so one attempt whose replicas keep
-// disagreeing costs at most requestWait+2*wait and the retries still run.
+// disagreeing costs at most requestWait+2*wait from its request on and the
+// retries still run.
 type leaderTransferRetry struct {
 	attempts    int
 	hosts       uint64
@@ -593,9 +594,10 @@ func TestLeaderChangeEvents_TransferFiresDocumentedEvents(t *testing.T) {
 	c := newLeaderEventsCluster(t)
 	et := c.electionTimeout()
 	// Each transfer attempt may wait 10 election timeouts for the request
-	// and 20 for each of its two agreement waits (see leaderTransferRetry);
-	// -race on a loaded runner stretches all three, so the budget scales
-	// with the election timeout and covers every attempt's bounds.
+	// and 20 for each of the two agreement waits after it (see
+	// leaderTransferRetry); -race on a loaded runner stretches all three, so
+	// the budget scales with the election timeout and covers these three
+	// bounds of every attempt, not a retry's agreement and adoption waits.
 	const attempts = 5
 	ctx, cancel := context.WithTimeout(context.Background(), max(60*time.Second, attempts*60*et))
 	defer cancel()
@@ -736,7 +738,7 @@ type fakeTransferCluster struct {
 	leader uint64
 	term   uint64
 	// disagree is read under mu; while it reports true replicas 2 and 3 name
-	// another leader than replica 1, so the replicas never agree. Tests drive it by expired, never by wall-clock time.
+	// another leader than replica 1, so the replicas never agree. Tests drive it by requests and expired, never by wall-clock time.
 	disagree func() bool
 	requests int
 	// begins counts the retry loop's begin calls: one per attempt that
@@ -964,7 +966,7 @@ func TestLeaderTransferRetry_LeadershipChangeDuringAdoptionReagrees(t *testing.T
 	// The first request (1 -> 2) is superseded by replica 3 winning term 3.
 	f := &fakeTransferCluster{leader: 1, term: 2, seenLeader: 1, seenTerm: 2, winner: map[int]uint64{1: 3}}
 	// While the retry adopts leader 3 at term 3, replica 1 wins term 4
-	// before any recorder saw leader 3: the recorders never name 3 at 3.
+	// before any recorder is read: no read names 3 at 3.
 	f.onAdopt = func(leader, term uint64) {
 		f.mu.Lock()
 		defer f.mu.Unlock()

@@ -132,14 +132,14 @@ func TestAcceptLoopRestartsAfterPanic(t *testing.T) {
 
 // TestHandleStreamPanicRecovery verifies that the panic recovery in
 // handleStream is wired correctly by confirming the transport survives
-// handler errors and continues accepting new connections. The panic
+// a handler panic and continues handling messages. The panic
 // recovery wraps the entire handleStream body, so any panic (in message
 // handling, decompression, etc.) would be caught.
 func TestHandleStreamPanicRecovery(t *testing.T) {
 	// Use a panicking handler on the receive side. When the first
 	// message arrives, HandleMessage panics. The panic recovery in
-	// handleStream catches it. Then verify the accept loop is still
-	// functional by using a second sender with a working handler.
+	// handleStream catches it. Then verify the receiver still handles
+	// messages: a later send from the same sender reaches the handler again.
 	panicHandler := &panicOnHandleHandler{panicked: make(chan struct{}, 1)}
 	reg1 := registry.NewRegistry()
 
@@ -314,8 +314,7 @@ func TestSendQueueWorkerRestartsAfterPanicAndResumesDelivery(t *testing.T) {
 }
 
 // TestConnectionCleanupRestartsAfterPanic verifies that the connectionCleanup
-// outer loop exits cleanly when stopC is closed, proving the restart loop
-// structure is correct.
+// outer loop exits cleanly when stopC is closed. No sweep panics here.
 func TestConnectionCleanupRestartsAfterPanic(t *testing.T) {
 	handler := newTestHandler()
 	reg := registry.NewRegistry()
@@ -396,8 +395,9 @@ func TestSendQueueWorkerExitsCleanlyOnStopSignal(t *testing.T) {
 }
 
 // panicOnHandleHandler is a MessageHandler that panics when HandleMessage
-// is called. Used to verify panic recovery on the receive path.
-// A non-nil panicked receives a signal, when it has room, before each panic.
+// or HandleSnapshot is called. Used to verify panic recovery on the receive path.
+// A non-nil panicked receives a signal, when it has room, before each
+// HandleMessage panic.
 type panicOnHandleHandler struct {
 	panicked chan struct{}
 }

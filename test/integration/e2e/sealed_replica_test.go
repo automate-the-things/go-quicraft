@@ -30,9 +30,10 @@ import (
 	"github.com/jeremyhahn/go-quicraft/test/proposer"
 )
 
-// sealedHold is how long one replica's barrier stays sealed: hundreds of Raft
-// ticks, and longer than go-qrdb's 3 s keepalive, so a sealed host that let a
-// keepalive through to its log would have done so several times over.
+// sealedHold is how long one replica's barrier stays sealed: 80 Raft
+// ticks at the harness's default 50 ms, and longer than go-qrdb's 3 s
+// keepalive, so a sealed host that let a keepalive through to its log would
+// have done so at least once.
 const sealedHold = 4 * time.Second
 
 // TestE2E_SealedFollower_IdleCluster seals a follower clients propose to, then unseals it and checks the shard serves through it again.
@@ -48,15 +49,15 @@ func TestE2E_SealedLeader_IdleCluster(t *testing.T) {
 // TestE2E_SealedFollower_ClusterUnderLoad seals a follower while the rest of
 // the cluster keeps committing, so the sealed replica must persist entries the
 // leader replicates to it. The admit check refuses client work only; Raft's
-// own writes still reach the WAL, and while #296's latch decision is open a
-// failed write there halts the replica.
+// own writes still reach the WAL, where the sealed barrier refuses them: the
+// shard is held until the unseal and the write is then retried.
 func TestE2E_SealedFollower_ClusterUnderLoad(t *testing.T) {
 	runSealedReplica(t, false, true)
 }
 
 // TestE2E_SealedLeader_ClusterUnderLoad is the same with the leader sealed:
 // proposals forwarded to it by the other replicas are Raft messages, not
-// client calls on the sealed host, so they reach its log.
+// client calls on the sealed host, so they reach its WAL, which refuses them.
 func TestE2E_SealedLeader_ClusterUnderLoad(t *testing.T) {
 	runSealedReplica(t, true, true)
 }

@@ -39,8 +39,8 @@ const (
 )
 
 // crossProcessReservations is how many ports each child reserves. It stays
-// within inFlightRetain, so every claim a child makes is still held when the
-// parent compares the two sets.
+// within inFlightRetain, so every claim a child makes is still held when both
+// children have finished reserving.
 const crossProcessReservations = 500
 
 // TestReserveUDPNeverRepeatsAPortAcrossProcesses runs two reservers that share
@@ -214,7 +214,7 @@ func (c *reserverChild) read(stdout io.Reader) {
 }
 
 // await waits for the child to reach a step, failing with its output if it
-// exits or stalls first.
+// exits first, and without it if the step takes over a minute.
 func (c *reserverChild) await(t *testing.T, step chan struct{}, name string) {
 	t.Helper()
 	select {

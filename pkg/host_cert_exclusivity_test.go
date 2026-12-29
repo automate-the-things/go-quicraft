@@ -175,15 +175,14 @@ func TestStartShard_ColocatedReplicasNotRejected(t *testing.T) {
 	}
 }
 
-// The grow-by-join flow never evaluated the precondition at all.
+// StartShard's check alone does not cover the grow-by-join flow.
 //
 // StartShard checks the INITIAL members map. A cluster grown by join starts
 // its seed node with members={self} — the peer list is empty after
 // self-filtering, so the check returns nil — and every joiner with members={},
 // which returns nil on the len()==0 guard. Under a wildcard certificate the
-// deployment the check exists to refuse therefore comes up entirely clean, and
-// the addresses that DO arrive later, through RequestAddNode, were never
-// looked at.
+// deployment the check exists to refuse therefore starts entirely clean, and
+// RequestAddNode has to check the addresses that arrive later.
 func TestRequestAddNode_RejectsCertificateCoveringTheNewPeer(t *testing.T) {
 	cfg := sanHostConfig(t, "node-a.raft.test:5000", "*.raft.test")
 
@@ -323,8 +322,8 @@ func TestStartShard_RejectsDuplicateMemberAddress(t *testing.T) {
 	}
 }
 
-// TestStartShard_RejectsSpellingVariantDuplicateAddress closes the residual the
-// literal string compare left in the seeding path.
+// TestStartShard_RejectsSpellingVariantDuplicateAddress covers the duplicate a
+// literal string compare would miss in the seeding path.
 //
 // "node-b.raft.test:5000" and "NODE-B.RAFT.TEST:5000" are two distinct strings
 // and one endpoint: a dial reaches the same host, and a certificate check
@@ -357,7 +356,7 @@ func TestStartShard_RejectsSpellingVariantDuplicateAddress(t *testing.T) {
 }
 
 // TestHostNodeIdentity_ReportsThisNodesOwnIdentity pins the operator-facing end
-// of the migration: the value a node reports must be the value its PEERS will
+// of the identity binding: the value a node reports must be the value its PEERS will
 // see on its connections and therefore the value they must commit. If the two
 // were derived differently, committing what a node reports would produce a
 // permanent identity_mismatch on every message it sends.

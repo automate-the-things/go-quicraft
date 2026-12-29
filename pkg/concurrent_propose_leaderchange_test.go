@@ -35,7 +35,7 @@ import (
 //   - maybe: the leader's apply is held at a gate and proposals queue
 //     behind it (a host whose apply is held replicates no new entries);
 //     both followers are stopped, the leader steps down on CheckQuorum,
-//     and cancelling the held calls fails them MaybeApplied.
+//     and that leader loss fails the held calls MaybeApplied.
 //
 // The cluster is then drained and checked with the same bounds as the
 // workload test: the gate key, whose apply was reached, is applied exactly
@@ -333,8 +333,7 @@ func concurrentProposeProbeReachedStoppedLeader(t *testing.T, c *concurrentPropo
 // TestConcurrentPropose_ProposalToStoppedFormerLeader is the regression for
 // a proposal forwarded to a leader that is gone by the time the replicas are
 // compared (#928 review, finding 1). No test hook delays a single forwarded
-// message (the only hook is testHookTryRecycle, pkg/requeststate.go; HostOptions
-// inject no transport), so the leader's host is stopped instead: a follower
+// message, so the leader's host is stopped instead: a follower
 // that still names it forwards the proposals to it, the survivors elect a new
 // leader, and the drain's restart brings the stopped host back from its WAL.
 // Each orphaned proposal is then applied at most once, the same number of

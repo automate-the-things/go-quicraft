@@ -119,7 +119,8 @@ type Membership struct {
 	Observers map[uint64]string
 	// Witnesses maps replica IDs to their network addresses for
 	// witness replicas, which vote and store only the index and term of
-	// log entries, not their commands.
+	// ordinary log entries. They keep the commands of configuration
+	// changes and of the initial membership.
 	Witnesses map[uint64]string
 	// Removed tracks replica IDs that have been removed from the cluster.
 	Removed map[uint64]bool

@@ -38,9 +38,9 @@ import (
 // InstallSnapshot deferred during commitPending comes back stamped remote,
 // raft.step refuses it with ErrWireLocalMessage, and the deferred-snapshot
 // buffer has already dropped it because redelivery "succeeded". The snapshot
-// install is silently lost and the follower never catches up. It is silent
-// because the message was accepted by the queue; only the raft layer three
-// frames away sees the refusal, and it returns an error nobody is waiting on.
+// install is lost and the follower never catches up. The queue accepted the
+// message, so only the raft layer three frames away sees the refusal: the step
+// worker logs it, and signals no install verdict for a remote-stamped message.
 //
 // The message that matters is process-local by construction: the snapshot
 // RECEIVE path builds it after verifying and persisting the artifact, and
