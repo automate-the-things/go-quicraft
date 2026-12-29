@@ -991,8 +991,8 @@ func writeRecord(write func()) {
 }
 
 // recordLocked takes a log record of a method that holds the lock. write must
-// read no state of the barrier: it runs later and without the lock, on the
-// calling goroutine once runLocked released the lock, or through
+// read no state of the barrier but b.config, which nothing changes after
+// NewBarrier: it runs later and without the lock, on the calling goroutine once runLocked released the lock, or through
 // supervise.LogContained in a method that does not use runLocked. The records of
 // one call keep their order. The caller must hold b.mu (write lock).
 func (b *Barrier) recordLocked(write func()) {
@@ -2561,6 +2561,19 @@ func (b *Barrier) errorText(err error) (text string) {
 	return fmt.Sprintf("%v", err)
 }
 
+// loggedError returns what a log record holds for err: the text errorText builds,
+// or err itself when it has a logged form of its own (slog.LogValuer). The caller
+// must not hold the barrier's lock.
+func (b *Barrier) loggedError(err error) any {
+	if err == nil {
+		return nil
+	}
+	if _, ok := err.(slog.LogValuer); ok {
+		return err
+	}
+	return b.errorText(err)
+}
+
 // finishPersistError builds the text of err when err is a *StatePersistError the
 // running method made, and returns err. The caller must not hold b.mu. The type
 // assertion is deliberate: errors.As could call a method of a foreign error, and
@@ -3603,7 +3616,7 @@ func (b *Barrier) supersedeLocked(sealed *SealedRootKey, authenticated bool, ope
 			"epoch", epoch,
 			"deployment_id", b.config.DeploymentID,
 			"authenticated", authenticated,
-			"open_error", openErr,
+			"open_error", b.loggedError(openErr),
 			"remedy", "stop one of the two processes holding this sealed state; which instance "+
 				"should own it is an operator decision and is never resolved automatically",
 		)
@@ -4116,16 +4129,11 @@ func (b *Barrier) persistBackoffState() {
 		state.FailedAttempts, state.LastFailedUnixNano = failedAttempts, lastFailed
 	}
 	if err := persist(state); err != nil {
-		// Nobody else gets err, so the record holds its text, built when the lock
-		// is released. An error with a logged form of its own is logged as that.
+		// Nobody else gets err, so the record holds its text.
 		b.recordLocked(func() {
-			var cause any = err
-			if _, ok := err.(slog.LogValuer); !ok {
-				cause = b.errorText(err)
-			}
 			slog.Warn("quicraft/seal: unseal backoff state was not persisted; it resets on restart",
 				"failed_attempts", failedAttempts,
-				"error", cause,
+				"error", b.loggedError(err),
 			)
 		})
 	}
