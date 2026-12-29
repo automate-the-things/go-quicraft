@@ -335,7 +335,8 @@ derivation, then the `StateMAC` re-stamp. Neither borrow spans the sealing of
 the new DEK, which may block on a provider, and no view of the key outlives its
 borrow. Cleanup paths destroy a `Sealed` through one helper that logs a
 failed `Destroy` at WARN rather than discarding it; go-enclave documents that
-error as always nil today.
+error as always nil today. The destruction is synchronous; the warning, like that
+of a refused `ByteAccess` release, is logged on another goroutine, best effort.
 
 Check order in `rotateLocked`: sealed → superseded → hardware → nil sealed data
 → no persister → epoch already `math.MaxUint64`, which has no successor
@@ -502,7 +503,9 @@ them, so the backoff does not bind someone who can edit the blob.
 
 Backoff is measured against the wall clock, so a backward clock step could
 otherwise lock a node out permanently; `Unseal` treats negative elapsed time as
-satisfying the delay and re-anchors `lastFailedAt` to now.
+satisfying the delay and re-anchors `lastFailedAt` to now. The new time is held
+in memory and stored with the claim or with a counted failure. An `Unseal`
+refused before the claim with no failure counted writes nothing.
 
 Four things deliberately do not count as a failed attempt: a `StateMAC`
 verification failure, a superseded barrier, in no-encryption mode the empty
@@ -572,7 +575,7 @@ The primary defence is the KDF's cost, not the backoff.
 |---|---|
 | `*KeyDerivationError` | `Epoch`, `Err` |
 | `*StatePersistError` | `Op` (`"rotate"`/`"purge"`/`"claim"`), `Epoch`, `Err` |
-| `*SupersededError` | `Observed`, `Claimed`; unwraps to `ErrBarrierSuperseded` |
+| `*SupersededError` | `Observed` (the generation of the blob just presented or, on a barrier superseded before the call, the highest one an earlier call presented), `Claimed`; unwraps to `ErrBarrierSuperseded` |
 | `*AlgorithmMismatchError` | `Sealed`, `Configured` |
 | `*AADBindingProbeError` | `Stage`, `Err`; logged, never returned by the barrier |
 | `*TrackerError` | `Tracker`, `Op`, `Err`; for injected trackers. The barrier never returns one: a failed reset or clear is logged at WARN |
@@ -844,8 +847,9 @@ type SealedRootKey struct {
 
 Called by: `Rotate` (always), `PurgeEpochsBefore` (only when something would
 actually be purged), `Unseal` (to claim the blob, again if it rotates, and
-whenever the backoff state changes: a counted failure, the reset on the next
-success, or a backward clock step that re-anchors the time of the last failure). Not called by `Initialize` or `Reset`: the embedder persists
+whenever the backoff state changes: a counted failure or the reset on the next
+success), and `SetSealedRootKey` on an unsealed barrier (to carry the claim into
+a verified blob below it). Not called by `Initialize` or `Reset`: the embedder persists
 `SealedRootKeyData()` itself at bootstrap, and removes it itself after a
 `Reset`.
 
@@ -859,7 +863,13 @@ raises its `MinEpoch` record after `Initialize`.
    `PurgeEpochsBefore` never call it, and neither does the rotation `Unseal`
    makes at a restart. When the counter or nonce tracker panics after the epoch
    is committed, `Rotate` still makes the one call and the panic then continues
-   unchanged; an error or panic of the hook is only logged in that case.
+   unchanged; an error or panic of the hook is only logged in that case. The
+   records of `Rotate` are logged on another goroutine, so a log handler that
+   panics or uses the barrier cannot change how `Rotate` ends. They are best
+   effort: a record that finds the queue full is dropped and counted in
+   `HealthStatus.DiagnosticsDropped`. A record names an error that `Rotate` also
+   returns by its type only (`error_type`); any other error or panic value is
+   logged as itself, so its `slog.LogValuer` applies.
 2. The epoch is verified: the rotation started from an epoch that `Initialize`
    set or whose `StateMAC` was checked. On an unsealed barrier
    `SetSealedRootKey` therefore checks the blob's `StateMAC` under the loaded
@@ -875,6 +885,8 @@ raises its `MinEpoch` record after `Initialize`.
 `StatePersister` keeps its job, the count of failed unseals included. Every
 epoch the barrier puts into the state it hands over is a verified one; a write
 that only counts a failed unseal carries the epoch of the stored blob unchanged.
+That write keeps the barrier's claim: when the loaded blob is the claimed state
+from before the claim, the claimed state is written with the new counters.
 
 A rotation at epoch `math.MaxUint64` is refused with `ErrEpochExhausted`, and
 `ErrInvalidSealedEpoch` names only the epoch of a loaded blob.
@@ -951,7 +963,7 @@ Targets: `make test-seal` (`./pkg/seal/...`), `make bench-seal`, `make fuzz-seal
 | `barrier_reset_test.go` | `Reset`: first-boot only, superseded and in-flight refusals, an unrelated key afterwards |
 | `barrier_context_aad_test.go` | positional binding: right context opens, wrong context fails |
 | `barrier_hardware_aad_test.go`, `aad_binding_test.go` | context binding through a delegated encryptor; the epoch is in the AAD |
-| `aad_probe_stages_test.go` | each stage of the `verifyAADBinding` probe |
+| `aad_probe_stages_test.go`, `barrier_hardening_test.go` | each stage of the `verifyAADBinding` probe |
 | `load_generation_fence_test.go` | claim, supersession, permanence, refusal of a version-1 tag |
 | `barrier_stamp_state_mac_test.go` | MAC coverage |
 | `barrier_bounds_regression_test.go` | unbalanced in-flight releases, a zero known epoch, plaintext and ciphertext size limits |

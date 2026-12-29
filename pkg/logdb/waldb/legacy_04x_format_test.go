@@ -89,8 +89,9 @@ func newReplayShard() *walShard {
 //
 // The snapshot record carried the same unallocated change: 0.5.x grew the
 // membership section's session policy tail from three fields to four without
-// moving payloadTypeSnapshot, so a 0.4.x record's RemovedIdentities map begins
-// eight bytes before the current decoder looks for it. Before the payload type
+// moving payloadTypeSnapshot, and the tail now has five, so a 0.4.x record's
+// RemovedIdentities map begins sixteen bytes before the current decoder looks
+// for it. Before the payload type
 // was allocated this fixture reached replaySnapshot and came back
 // ErrTruncatedSnapshotRecord — a corruption diagnosis, sending an operator to
 // look for a damaged disk when the answer is a wiped data directory.
@@ -401,11 +402,11 @@ func TestEntryAndSnapshotRoundTripAcrossReopen(t *testing.T) {
 }
 
 // TestPayloadTypesAreThePublishedBytes pins each live payload type to the
-// literal byte 0.5.1-alpha wrote, which is the half TestPayloadTypesAreDistinct
+// literal byte it has on disk, which is the half TestPayloadTypesAreDistinct
 // cannot cover.
 //
 // Distinctness only refuses a constant pointed back at a RETIRED byte. Moving
-// one onto a fresh unallocated byte — 0x0d, say — keeps every constant distinct,
+// one onto a fresh unallocated byte — 0x11, say — keeps every constant distinct,
 // keeps writer and reader agreeing with each other, and passes
 // TestEntryRecordIsWrittenWithCurrentPayloadType, because that test looks the
 // record up BY the constant. What it breaks is the thing no in-process test
@@ -422,7 +423,7 @@ func TestPayloadTypesAreThePublishedBytes(t *testing.T) {
 		want byte
 	}{
 		// 0x02 was the 40-byte state record; the record gained VoteWindow and
-		// moved to 0x0d, retired below. WALs written before are refused with
+		// moved to 0x0d, retired above. WALs written before are refused with
 		// ErrUnknownPayloadType and re-synced from peers (pre-v1 rule).
 		{"payloadTypeState", payloadTypeState, 0x0d},
 		{"payloadTypeBootstrap", payloadTypeBootstrap, 0x04},

@@ -43,13 +43,14 @@ func TestIntegration_DB_ConcurrentStateMachine(t *testing.T) {
 
 	// Wait for warmup to replicate to all concurrent SMs.
 	for i := range cluster.hosts {
-		if cluster.stopped[i].Load() || concTrackers[i] == nil {
-			continue
+		if stopped := cluster.stopped[i].Load(); stopped || concTrackers[i] == nil {
+			t.Fatalf("node[%d]: stopped=%t, has tracker=%t; every replica must be running and checked",
+				i, stopped, concTrackers[i] != nil)
 		}
 		replicaID := uint64(i + 1)
 		sm := concTrackers[i].Get(1, replicaID)
 		if sm == nil {
-			continue
+			t.Fatalf("node[%d]: no concurrent state machine was created for shard 1 replica %d", i, replicaID)
 		}
 		waitForCondition(t, defaultTimeout, fmt.Sprintf("node[%d] warmup", i), func() bool {
 			val, ok := sm.Get("warmup")
@@ -70,13 +71,14 @@ func TestIntegration_DB_ConcurrentStateMachine(t *testing.T) {
 
 	// Verify all entries replicated to all nodes' concurrent SMs.
 	for i := range cluster.hosts {
-		if cluster.stopped[i].Load() || concTrackers[i] == nil {
-			continue
+		if stopped := cluster.stopped[i].Load(); stopped || concTrackers[i] == nil {
+			t.Fatalf("node[%d]: stopped=%t, has tracker=%t; every replica must be running and checked",
+				i, stopped, concTrackers[i] != nil)
 		}
 		replicaID := uint64(i + 1)
 		sm := concTrackers[i].Get(1, replicaID)
 		if sm == nil {
-			continue
+			t.Fatalf("node[%d]: no concurrent state machine was created for shard 1 replica %d", i, replicaID)
 		}
 		for key, val := range expected {
 			waitForCondition(t, defaultTimeout, fmt.Sprintf("node[%d] key=%q", i, key), func() bool {
@@ -123,13 +125,14 @@ func TestIntegration_DB_OnDiskStateMachine(t *testing.T) {
 
 	// Wait for warmup to replicate to all on-disk SMs.
 	for i := range cluster.hosts {
-		if cluster.stopped[i].Load() || diskTrackers[i] == nil {
-			continue
+		if stopped := cluster.stopped[i].Load(); stopped || diskTrackers[i] == nil {
+			t.Fatalf("node[%d]: stopped=%t, has tracker=%t; every replica must be running and checked",
+				i, stopped, diskTrackers[i] != nil)
 		}
 		replicaID := uint64(i + 1)
 		sm := diskTrackers[i].Get(1, replicaID)
 		if sm == nil {
-			continue
+			t.Fatalf("node[%d]: no on-disk state machine was created for shard 1 replica %d", i, replicaID)
 		}
 		waitForCondition(t, defaultTimeout, fmt.Sprintf("node[%d] warmup", i), func() bool {
 			val, ok := sm.Get("warmup")
@@ -150,13 +153,14 @@ func TestIntegration_DB_OnDiskStateMachine(t *testing.T) {
 
 	// Verify all entries replicated to all nodes' on-disk SMs.
 	for i := range cluster.hosts {
-		if cluster.stopped[i].Load() || diskTrackers[i] == nil {
-			continue
+		if stopped := cluster.stopped[i].Load(); stopped || diskTrackers[i] == nil {
+			t.Fatalf("node[%d]: stopped=%t, has tracker=%t; every replica must be running and checked",
+				i, stopped, diskTrackers[i] != nil)
 		}
 		replicaID := uint64(i + 1)
 		sm := diskTrackers[i].Get(1, replicaID)
 		if sm == nil {
-			continue
+			t.Fatalf("node[%d]: no on-disk state machine was created for shard 1 replica %d", i, replicaID)
 		}
 		for key, val := range expected {
 			waitForCondition(t, defaultTimeout, fmt.Sprintf("node[%d] key=%q", i, key), func() bool {

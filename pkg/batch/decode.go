@@ -58,8 +58,9 @@ func EncodeBatch(cmds [][]byte) ([]byte, error) {
 }
 
 // DecodeBatch splits a batch payload into individual commands.
-// Returns a DecodeError if the data is malformed (truncated length prefix
-// or command data extending beyond the payload boundary).
+// Returns a DecodeError if the data is malformed (truncated length prefix,
+// a length above math.MaxInt32, or command data extending beyond the
+// payload boundary).
 //
 // An empty or nil input returns a nil slice with no error.
 func DecodeBatch(data []byte) ([][]byte, error) {

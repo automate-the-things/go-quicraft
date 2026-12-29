@@ -1008,6 +1008,10 @@ type dbTestCluster struct {
 	stopped  []atomic.Bool
 	pki      *dbTestPKI
 	t        *testing.T
+
+	// onNoLeader, if not nil, runs after each leaderHost lookup that found no
+	// leader. Set it before the goroutines that look up start; it must not block.
+	onNoLeader func()
 }
 
 // identities is Config.MemberIdentities for a shard whose replica i+1 is
@@ -1369,6 +1373,9 @@ const minLeaderAttempt = 200 * time.Millisecond
 func (c *dbTestCluster) leaderHost(shardID uint64) (*dragonboat.NodeHost, int) {
 	idx := c.findLeader(shardID)
 	if idx < 0 {
+		if c.onNoLeader != nil {
+			c.onNoLeader()
+		}
 		return nil, -1
 	}
 	c.hostsMu.RLock()

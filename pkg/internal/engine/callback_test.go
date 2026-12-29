@@ -16,6 +16,7 @@ package engine
 
 import (
 	"errors"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -34,6 +35,7 @@ type testCallback struct {
 	mu                  sync.Mutex
 	shardFailedCalls    []shardFailedCall
 	shardFailedCount    atomic.Int64
+	failureOrder        []string // OnProposalFailed and OnShardFailed, in call order; guarded by mu
 	appliedCalls        []appliedCall
 	committedCalls      []committedCall
 	leaderCalls         []leaderCall
@@ -319,6 +321,7 @@ func (c *testCallback) OnProposalFailed(shardID uint64, entries []proto.Entry, e
 		entries: entriesCopy,
 		err:     err,
 	})
+	c.failureOrder = append(c.failureOrder, "OnProposalFailed")
 	c.mu.Unlock()
 }
 
@@ -352,7 +355,16 @@ func (c *testCallback) OnShardFailed(shardID uint64, err error) {
 	c.shardFailedCount.Add(1)
 	c.mu.Lock()
 	c.shardFailedCalls = append(c.shardFailedCalls, shardFailedCall{shardID: shardID, err: err})
+	c.failureOrder = append(c.failureOrder, "OnShardFailed")
 	c.mu.Unlock()
+}
+
+// getFailureOrder returns the names of the OnProposalFailed and OnShardFailed
+// calls in the one order they were delivered.
+func (c *testCallback) getFailureOrder() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.failureOrder)
 }
 
 func (c *testCallback) getShardFailedCalls() []shardFailedCall {
@@ -874,6 +886,10 @@ func TestApplyWorker_ApplyError_PendingProposalsFailedImmediately(t *testing.T) 
 	}
 	if cb.shardFailedCount.Load() != 1 {
 		t.Errorf("OnShardFailed fired %d times for one halt, want 1", cb.shardFailedCount.Load())
+	}
+	wantOrder := []string{"OnProposalFailed", "OnShardFailed"}
+	if got := cb.getFailureOrder(); !slices.Equal(got, wantOrder) {
+		t.Errorf("failure callbacks ran in order %v, want %v", got, wantOrder)
 	}
 }
 

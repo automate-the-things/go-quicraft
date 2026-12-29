@@ -225,12 +225,10 @@ func TestIntegration_DB_LinearizableRead_AfterLeaderFailover_NoManualWarmup(t *t
 	t.Logf("pre-failover entry proposed and replicated")
 
 	// Stop the leader to force a new election.
-	oldLeaderIdx := leaderIdx
-	cluster.stopNode(oldLeaderIdx)
-	t.Logf("stopped leader node[%d]", oldLeaderIdx)
+	oldLeaderIdx, oldTerm := stopLeader(t, cluster, dbTestShardConfig, nil)
 
 	// Wait for a new leader to be elected.
-	newLeaderIdx := cluster.waitForClusterLeader(shardID, failoverTimeout)
+	newLeaderIdx := waitForSuccessor(t, cluster, oldLeaderIdx, oldTerm)
 	if newLeaderIdx == oldLeaderIdx {
 		t.Fatal("new leader must not be the stopped node")
 	}

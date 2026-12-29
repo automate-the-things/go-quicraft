@@ -124,7 +124,7 @@ func (e *iterateErrorLogDB) IterateEntries(entries []logdb.Entry, size, shardID,
 // read error during config-in-log reconstruction ABORTS StartShard rather than
 // silently returning "no bootstrap found" and letting the caller re-seed
 // membership from its local members map. ErrCompacted/ErrUnavailable are benign
-// scan boundaries; anything else (a corrupt/gapped read) must fail closed, like
+// (the entry is not available); anything else (a corrupt/gapped read) must fail closed, like
 // every other step in recoverLogReader.
 func TestReconstructShardMembership_FailsClosedOnReadError(t *testing.T) {
 	ldb := &iterateErrorLogDB{err: logdb.ErrLogGapDetected}
@@ -202,10 +202,10 @@ func TestConfigInLog_BootstrapWritesInitialMembershipEntry(t *testing.T) {
 // restarting with a DELIBERATELY WRONG members map and asserting the recovered
 // membership matches the log, not the map.
 //
-// Before config-in-log, StartShard re-seeded membership from its members
-// argument on every start, so a caller that passed a different map on restart
-// would have silently changed the shard's membership. Now the map is ignored on
-// restart (nothingRecovered is false) and the index-1 entry is authoritative.
+// Seeding membership from the members argument on every start would let a
+// caller that passes a different map on restart silently change the shard's
+// membership. The map is ignored on restart (reconstruction from the log clears
+// nothingRecovered) and the index-1 entry is authoritative.
 func TestConfigInLog_MembershipReconstructsFromLogOnRestart(t *testing.T) {
 	const shardID, replicaID uint64 = 71, 1
 	const trueAddr = "127.0.0.1:6101"

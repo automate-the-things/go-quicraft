@@ -30,16 +30,17 @@ var (
 	// do not match the expected 0x51 0x43 ("QC").
 	ErrInvalidMagic = errors.New("transport: invalid magic bytes")
 
-	// ErrUnsupportedVersion is returned when the wire version in the
-	// frame header exceeds the supported WireVersion.
+	// ErrUnsupportedVersion is returned when the version in the frame
+	// header is not a member of the local frame window.
 	ErrUnsupportedVersion = errors.New("transport: unsupported wire version")
 
 	// ErrFrameTooLarge is returned when the frame payload length exceeds
 	// MaxFrameSize (16MB).
 	ErrFrameTooLarge = errors.New("transport: frame exceeds max size")
 
-	// ErrUnknownFrameFlags is returned when a frame header sets a flag bit
-	// outside the defined set (FlagCompressed, FlagSnapshot). The body of
+	// ErrUnknownFrameFlags is returned when a frame header on a message or
+	// snapshot stream sets a flag bit other than FlagCompressed and
+	// FlagSnapshot, FlagPeerProof included. The body of
 	// such a frame would be parsed under a meaning the sender did not
 	// intend, so the frame is refused rather than misread.
 	ErrUnknownFrameFlags = errors.New("transport: frame header sets undefined flag bits")
@@ -48,8 +49,8 @@ var (
 	// refused by the peer-verification exchange (peerproof.go).
 	ErrPeerVerification = errors.New("transport: peer verification failed")
 
-	// ErrPeerIdentityMismatch is returned when the peer certificate SAN
-	// does not match the expected node address from the registry.
+	// ErrPeerIdentityMismatch is returned when an inbound message batch
+	// carries a DeploymentID other than the configured one.
 	ErrPeerIdentityMismatch = errors.New("transport: peer identity mismatch")
 
 	// ErrSnapshotNotAccepting marks a MessageHandler.AuthorizeSnapshot
@@ -68,8 +69,8 @@ var (
 	// length differs from the declared length in the Snappy header.
 	ErrDecompressionMismatch = errors.New("transport: decompression length mismatch")
 
-	// ErrStreamClosed is returned when an operation is attempted on a
-	// stream that has been closed.
+	// ErrStreamClosed is returned when a send or dial finds the transport
+	// stopped or stopping, or its stream's connection no longer pooled.
 	ErrStreamClosed = errors.New("transport: stream closed")
 
 	// ErrBufferTooSmall is returned when a buffer is too small to hold
@@ -92,8 +93,8 @@ var (
 	// ErrPromiscuousPeerCertificate is the sentinel for
 	// PromiscuousPeerCertificateError, for errors.Is() matching. It is the
 	// receive-side counterpart of ErrSharedPeerCertificate: an inbound peer
-	// whose certificate also covers this node's host holds a certificate that
-	// authorizes it to speak for every member, so the connection is refused.
+	// whose certificate also covers this node's host holds a certificate taken
+	// to cover every member's address, so the connection is refused.
 	ErrPromiscuousPeerCertificate = errors.New("transport: peer certificate covers this node's address")
 
 	// ErrNoLocalCertificate is returned when an operation needs this node's own
@@ -116,7 +117,8 @@ var (
 	ErrInvalidMaxStreamsPerConnection = errors.New("transport: max streams per connection must be >= 1")
 
 	// ErrCACertificateParse is returned when the CA certificate PEM cannot
-	// be decoded or parsed. Used as a sentinel for errors.Is() matching
+	// be decoded or parsed, or holds no certificate usable as an issuer.
+	// Used as a sentinel for errors.Is() matching
 	// against CACertificateParseError.
 	ErrCACertificateParse = errors.New("transport: CA certificate parse failed")
 
@@ -134,10 +136,13 @@ var (
 // Using named constants instead of raw 0 values makes CloseWithError
 // calls self-documenting and enables protocol-level error diagnosis.
 const (
-	// QUICErrShutdown indicates a graceful transport shutdown.
+	// QUICErrShutdown indicates a graceful transport shutdown. It also closes
+	// an outbound that predates the peer's incarnation, and a connection that
+	// ended during peer verification without a verdict on the peer.
 	QUICErrShutdown quic.ApplicationErrorCode = 0x1
 
 	// QUICErrConnLimitReached indicates the global connection limit was reached.
+	// It is also the code when admission exits abnormally before any verdict.
 	QUICErrConnLimitReached quic.ApplicationErrorCode = 0x2
 
 	// QUICErrIPLimitReached indicates the per-IP connection limit was reached.
@@ -189,7 +194,8 @@ const (
 
 // closeReasonRedacted is the CONNECTION_CLOSE reason phrase used for every
 // close whose cause is an authorization verdict on the peer itself:
-// revocation, certificate policy, membership removal.
+// revocation, certificate policy, membership removal, dial identity, peer
+// proof. CloseMember and the idle reclaim of an inbound connection use it too.
 //
 // The reason phrase is transmitted verbatim to the peer — quic-go's
 // PackApplicationClose copies ErrorMessage straight onto the wire, and only
@@ -245,7 +251,8 @@ const (
 	// QUICStreamErrShutdown is sent via CancelWrite when the transport is
 	// stopping while a snapshot chunk write is in flight. The RESET_STREAM
 	// unblocks a Write that would otherwise hold Stop() hostage for up to
-	// snapshotChunkWriteDeadline per chunk.
+	// snapshotChunkWriteDeadline per chunk. It is also sent via CancelRead to
+	// unblock an inbound snapshot read when the transport stops.
 	QUICStreamErrShutdown quic.StreamErrorCode = 0x2
 )
 
@@ -284,8 +291,9 @@ var (
 	ErrChunkFilepathTraversal = errors.New("transport: snapshot chunk filepath contains path traversal")
 
 	// ErrChunkHeaderMismatch is returned when a snapshot chunk's identity
-	// fields (ShardID, Index, or Epoch) do not match the stream header that
-	// was used for epoch pinning and resource accounting. Accepting such a
+	// fields (ShardID, Index, Epoch, From, or ReplicaID) do not match the
+	// stream header that was used for authorization, epoch pinning and
+	// resource accounting. Accepting such a
 	// chunk could persist snapshot data under a barrier epoch that was
 	// never pinned, letting a concurrent epoch purge strand an
 	// undecryptable snapshot.
@@ -373,11 +381,13 @@ func (e *ChunkFilepathTraversalError) Is(target error) bool {
 }
 
 // ChunkHeaderMismatchError is returned when a deserialized snapshot chunk's
-// ShardID, Index, or Epoch differs from the stream's snapshot header. The
-// header is the authority for epoch pinning, so every chunk must match it
+// ShardID, Index, Epoch, From, or ReplicaID differs from the stream's snapshot
+// header. The header is the authority for authorization and epoch
+// pinning, so every chunk must match it
 // before any chunk data is retained.
 type ChunkHeaderMismatchError struct {
-	// Field names the mismatching chunk field ("shard_id", "index", "epoch").
+	// Field names the mismatching chunk field ("shard_id", "index", "epoch",
+	// "from", "replica_id").
 	Field string
 	// ChunkID identifies the offending chunk within the transfer.
 	ChunkID uint64
@@ -404,9 +414,12 @@ func (e *ChunkHeaderMismatchError) Is(target error) bool {
 // hardcoded "localhost" ServerName, masking misconfiguration; we reject it.
 var ErrEmptyDialHost = errors.New("transport: dial target has empty host")
 
-// DialError is returned when a connection dial fails due to an invalid
-// target address. It wraps the underlying parse error and includes the
-// target address for diagnostic context.
+// DialError is returned when a connection to a target is not made or not
+// usable: an empty target host (ErrEmptyDialHost), a *DialIdentityError, a
+// *PeerVerificationError, or a connection lost or closed during the peer
+// proof. It wraps that cause and includes the target address. A target that
+// net.ResolveUDPAddr refuses, such as one without a port, is returned as the
+// resolver's own error, not as a DialError.
 type DialError struct {
 	Target string
 	Err    error
@@ -415,13 +428,16 @@ type DialError struct {
 // DialIdentityError reports a connection refused because the peer's verified
 // node identity is not one membership binds to a replica routed to the dialed
 // address, or not the replica a snapshot send was for (Config.ReplicaIdentity).
-// Presented is empty when the peer offered no verified leaf.
+// Presented is empty when the peer offered no verified leaf, when the send had
+// no bound destination identity, and when the cached stream belongs to a
+// connection to another peer.
 type DialIdentityError struct {
 	Presented string
 }
 
-// FrameVersionError is ValidateFrameHeaderWindow's refusal of a frame whose
-// version byte is not a member of the local frame window. It names the
+// FrameVersionError is the refusal, by ValidateFrameHeaderWindow and by the
+// peer-proof frame reader, of a frame whose version byte is not a member of
+// the local frame window. It names the
 // version found and the window it was read against.
 //
 // errors.Is(err, ErrUnsupportedVersion) is true.
@@ -450,7 +466,8 @@ type PeerVerificationReason uint8
 const (
 	// PeerVerificationNoProof means the peer sent no peer-proof frame, another
 	// frame first, an empty proof or a malformed frame, or the stream ended
-	// before the proof did.
+	// before the proof did. It is also the reason when the proof stream cannot
+	// be opened, accepted, read, written or closed.
 	PeerVerificationNoProof PeerVerificationReason = iota + 1
 	// PeerVerificationHookRefused means this node's hook refused the peer's proof.
 	PeerVerificationHookRefused
@@ -550,15 +567,16 @@ func (e *DialError) Unwrap() error {
 }
 
 // CACertificateParseError is returned when the CA certificate PEM provided
-// in MTLSConfig.CACert cannot be decoded or the DER block cannot be parsed
-// as an X.509 certificate. This is a fail-fast error at startup when
+// in MTLSConfig.CACert cannot be decoded, a DER block cannot be parsed as an
+// X.509 certificate, or no certificate in it can act as an issuer. This is a
+// fail-fast error at startup, and a refusal in ReloadMTLS, when
 // RevocationConfig is non-nil, because OCSP/CRL checking requires a valid
 // issuer certificate.
 type CACertificateParseError struct {
-	// Reason describes the failure mode (e.g., "PEM decode returned nil block").
+	// Reason describes the failure mode (e.g., "PEM decode yielded no CERTIFICATE block").
 	Reason string
-	// Err is the underlying parse error, if any. Nil when the PEM block
-	// itself could not be decoded.
+	// Err is the underlying parse error, if any. Nil when no
+	// CERTIFICATE block was decoded or no certificate can act as an issuer.
 	Err error
 }
 
@@ -615,15 +633,17 @@ func (e *SnapshotChunkWriteTimeoutError) Unwrap() error {
 	return e.Err
 }
 
-// ErrInvalidShardID is the sentinel for InvalidShardIDError. Returned
-// when an inbound Raft message has ShardID == 0, which is never valid
-// for a real shard.
+// ErrInvalidShardID is the sentinel for InvalidShardIDError, which
+// describes an inbound Raft message with ShardID == 0, never valid for a
+// real shard.
 var ErrInvalidShardID = errors.New("transport: invalid shard ID (zero)")
 
-// InvalidShardIDError is returned when an inbound Raft message has a
-// zero ShardID. Zero is reserved and never assigned to real shards, so
+// InvalidShardIDError describes an inbound Raft message with a zero
+// ShardID. The transport's receive path does not return it.
+// Zero is reserved and never assigned to real shards, so
 // a message with ShardID == 0 indicates corruption or a malicious peer.
-// The message is logged and dropped rather than closing the connection.
+// The receive path counts and drops the whole batch, with a rate-limited log,
+// rather than closing the connection.
 type InvalidShardIDError struct {
 	From    uint64
 	MsgType uint64
@@ -684,13 +704,16 @@ func (e *WorkerPanicError) Error() string {
 }
 
 // ErrSnapshotMemoryBudgetExceeded is the sentinel for
-// SnapshotMemoryBudgetExceededError. Returned when a single snapshot
-// receive accumulates more chunk data than the configured memory budget.
+// SnapshotMemoryBudgetExceededError. Returned when a snapshot
+// receive's memory charge exceeds the configured memory budget, or a chunk does
+// not fit in what remains of the host-global or the per-peer budget.
 var ErrSnapshotMemoryBudgetExceeded = errors.New("transport: snapshot memory budget exceeded")
 
 // ErrMessageRecvMemoryBudgetExceeded is returned when an inbound message frame
-// would push total in-flight message-receive memory past MaxMessageReceiveMemory.
-// The offending stream is dropped; this bounds an OOM DoS where a peer opens many
+// would push total in-flight message-receive memory past MaxMessageReceiveMemory,
+// or one connection's share of it past the per-connection limit. The offending
+// frame is dropped and its stream kept; this
+// bounds an OOM DoS where a peer opens many
 // streams that each declare a large frame length and withhold the body.
 var ErrMessageRecvMemoryBudgetExceeded = errors.New("transport: message receive memory budget exceeded")
 
@@ -744,13 +767,14 @@ func (e *FrameDrainError) Unwrap() error {
 	return e.Err
 }
 
-// SnapshotMemoryBudgetExceededError is returned when the accumulated chunk
-// data for a single snapshot receive exceeds the configured memory budget.
+// SnapshotMemoryBudgetExceededError is returned when the memory charged for a
+// single snapshot receive exceeds the configured memory budget, or its next
+// chunk does not fit in what remains of the host-global or the per-peer budget.
 // This prevents a malicious or misconfigured peer from causing unbounded
 // memory growth on the receiver.
 type SnapshotMemoryBudgetExceededError struct {
-	Accumulated int64 // total bytes accumulated so far
-	Budget      int64 // configured maximum memory budget
+	Accumulated int64 // bytes charged to this receive, the refused chunk included
+	Budget      int64 // the budget that refused: host-global or per-peer
 }
 
 // Error returns a human-readable description of the budget violation.
@@ -769,7 +793,8 @@ func (e *SnapshotMemoryBudgetExceededError) Is(target error) bool {
 // Sentinels for inbound snapshot liveness and admission failures.
 var (
 	// ErrSnapshotTransferTimeout is returned when a single inbound snapshot
-	// transfer exceeds maxSnapshotTransferDuration.
+	// transfer exceeds the budget derived from its declared chunk count, which
+	// is at most maxSnapshotTransferDuration.
 	ErrSnapshotTransferTimeout = errors.New("transport: snapshot transfer exceeded maximum duration")
 
 	// ErrSnapshotProgressStalled is returned when an inbound snapshot
@@ -779,8 +804,8 @@ var (
 	ErrSnapshotProgressStalled = errors.New("transport: snapshot transfer below minimum throughput")
 
 	// ErrSnapshotZeroLengthFrameFlood is returned when an inbound snapshot
-	// stream emits more consecutive zero-length chunk frames than any
-	// legitimate sender produces (which is none).
+	// stream emits more than maxConsecutiveZeroLengthFrames consecutive
+	// zero-length chunk frames. A legitimate sender produces none.
 	ErrSnapshotZeroLengthFrameFlood = errors.New("transport: snapshot zero-length chunk frame flood")
 
 	// ErrSnapshotHeaderLength is returned when a snapshot stream declares a
@@ -788,7 +813,8 @@ var (
 	ErrSnapshotHeaderLength = errors.New("transport: snapshot header length out of range")
 
 	// ErrSnapshotChunkCount is returned when a snapshot header declares more
-	// chunks than the configured maximum.
+	// chunks than the receiver admits: the protocol ceiling, lowered to what
+	// the configured memory budget could hold.
 	ErrSnapshotChunkCount = errors.New("transport: snapshot chunk count exceeds maximum")
 )
 
@@ -893,15 +919,16 @@ func (e *SnapshotChunkCountError) Is(target error) bool {
 // SharedPeerCertificateError reports that this node's own leaf certificate also
 // covers one or more other member addresses of the cluster.
 //
-// Every in-band authorization decision the transport makes — clearing a spoofed
-// SourceAddress, permitting a peerEpoch mutation and the eviction of a live
-// outbound, and binding a snapshot sender to a shard member — reduces to
+// Every address-scoped in-band decision — clearing a spoofed SourceAddress,
+// permitting a peerEpoch mutation and the eviction of a live outbound, and
+// learning a member's route from a SourceAddress — reduces to
 // "is the claimed host present in the sender's verified certificate". A
 // certificate that covers other members' hosts (a wildcard SAN, or one shared
 // certificate carrying every node's SAN) makes that question answer yes for
-// every peer address, so any single compromised replica can speak for every
-// other node. Per-node SANs are a hard deployment precondition, and this error
-// is what enforces it at startup.
+// every peer address, so any single compromised replica can claim every
+// other node's address. Per-node SANs are a hard deployment precondition, and
+// this error is what enforces it at startup, at a config change and at a
+// certificate reload.
 type SharedPeerCertificateError struct {
 	// SelfAddress is this node's own advertised Raft address.
 	SelfAddress string
@@ -930,8 +957,10 @@ func (e *SharedPeerCertificateError) Is(target error) bool {
 // ErrIncompleteMTLSConfig (material missing), ErrInvalidCertKeyPair (the
 // leaf does not parse or its key does not match), ErrInvalidCACert (no
 // certificate in the CA bundle), a *CACertificateParseError (revocation is
-// enabled and the bundle holds no issuer), a *NodeIdentityChangedError, or a
-// *SharedPeerCertificateError — the same checks NewQUICTransport runs.
+// enabled and the bundle does not parse or holds no issuer),
+// ErrNoLocalCertificate (no leaf in force to compare with), a
+// *NodeIdentityChangedError, or a *SharedPeerCertificateError. The last three
+// are not checks NewQUICTransport runs.
 type MTLSReloadError struct {
 	Err error
 }
@@ -985,7 +1014,7 @@ func (e *NodeIdentityChangedError) Is(target error) bool {
 // misconfiguration detector an attacker simply declines to run. This one is
 // raised on the receive path about a certificate the peer actually presented,
 // which is why it, and not the startup check, is what stops a wildcard-cert
-// holder from asserting another member's replica ID.
+// holder from claiming another member's address.
 type PromiscuousPeerCertificateError struct {
 	// PeerAddress is the QUIC remote address the connection arrived from.
 	PeerAddress string

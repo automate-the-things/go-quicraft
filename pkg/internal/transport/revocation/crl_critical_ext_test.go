@@ -134,7 +134,8 @@ func TestCRLCriticalExtension_Refused(t *testing.T) {
 }
 
 // TestCRLCriticalExtension_NonCriticalLoads pins that the refusal is keyed
-// on criticality: the same unhandled extensions marked non-critical load.
+// on criticality: an unknown private extension marked non-critical, on the
+// CRL and on its entries, loads.
 func TestCRLCriticalExtension_NonCriticalLoads(t *testing.T) {
 	ca := newTestCA(t)
 	leaf := ca.issueLeaf(t, coverageLeafA)

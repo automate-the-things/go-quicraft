@@ -217,12 +217,24 @@ func TestSendFrame_WriteFailureOnPooledConnection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("getStream(data) failed: %v", err)
 	}
-	if _, err := t1.getStream(target, shardID, true, ""); err != nil {
-		t.Fatalf("getStream(heartbeat) failed: %v", err)
-	}
 	c1, ok := pooledConn(t1, target)
 	if !ok {
 		t.Fatal("C1 not pooled")
+	}
+	// Wait for the heartbeat stream the dial pre-opens on C1 to be pooled,
+	// rather than opening one alongside it: with the pre-open done, no
+	// goroutine is left to touch C1's heartbeat slot after the write fails,
+	// and the final count below sees only what the eviction left.
+	heartbeat := streamKey{target: target, idx: t1.streamIndexFor(shardID, true)}
+	hbDeadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, ok := pooledOn(t1, target, c1)[heartbeat]; ok {
+			break
+		}
+		if time.Now().After(hbDeadline) {
+			t.Fatal("the heartbeat stream pre-opened with C1 was never pooled")
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 	if n := len(pooledOn(t1, target, c1)); n < 2 {
 		t.Fatalf("%d streams pooled on C1, want at least 2", n)

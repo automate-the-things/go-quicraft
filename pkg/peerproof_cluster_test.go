@@ -51,7 +51,23 @@ func (v *clusterKeyVerifier) Verify(_ context.Context, _ []*x509.Certificate, bi
 	return nil
 }
 
-const ppShard uint64 = 1
+const (
+	ppShard uint64 = 1
+
+	// The shard's timing, in ticks of ppTickMillis. A leader steps down when
+	// it hears no quorum for one election timeout, 2 s here, so it keeps its
+	// role over a pause of about one second on a loaded machine. An election
+	// by timeout still starts within 4 s, twice the election timeout.
+	ppTickMillis   uint64 = 5
+	ppElectionRTT  uint64 = 400
+	ppHeartbeatRTT uint64 = 20
+
+	ppElectionTimeout = time.Duration(ppElectionRTT*ppTickMillis) * time.Millisecond
+
+	// ppDeadline bounds all the waits of the test together: 60 s, room for
+	// several elections.
+	ppDeadline = 30 * ppElectionTimeout
+)
 
 // TestPeerProof_ClusterWithHooksElectsAndReplicates starts three real hosts
 // on QUIC, each with the peer-verification hook on its transport, and shows
@@ -81,7 +97,7 @@ func TestPeerProof_ClusterWithHooksElectsAndReplicates(t *testing.T) {
 			NodeHostDir:     t.TempDir(),
 			RaftAddress:     "127.0.0.1:0",
 			ListenAddress:   "127.0.0.1:0",
-			RTTMillisecond:  5,
+			RTTMillisecond:  ppTickMillis,
 			DeploymentID:    1,
 			NoSyncWAL:       true,
 			TransportConfig: config.TransportConfig{MTLSConfig: leaves[i]},
@@ -97,15 +113,21 @@ func TestPeerProof_ClusterWithHooksElectsAndReplicates(t *testing.T) {
 	}
 	for i, h := range hosts {
 		scfg := testShardConfig(ppShard, uint64(i+1))
+		scfg.ElectionRTT = ppElectionRTT
+		scfg.HeartbeatRTT = ppHeartbeatRTT
 		scfg.MemberIdentities = ids
 		if err := h.StartShard(members, false, testCreateFunc, scfg); err != nil {
 			t.Fatalf("StartShard[%d]: %v", i, err)
 		}
 	}
 
+	deadline := time.Now().Add(ppDeadline)
+	waitCtx, cancelWait := context.WithDeadline(context.Background(), deadline)
+	defer cancelWait()
+
 	// Elect: one host leads and every host knows it.
 	var leader *Host
-	if !waitUntil(20*time.Second, func() bool {
+	if !waitUntil(time.Until(deadline), func() bool {
 		leader = nil
 		for _, h := range hosts {
 			info, err := h.ShardInfo(ppShard)
@@ -126,13 +148,13 @@ func TestPeerProof_ClusterWithHooksElectsAndReplicates(t *testing.T) {
 	for i := range 5 {
 		tag := "peer-proof-" + strconv.Itoa(i)
 		var lastErr error
-		if !waitUntil(20*time.Second, func() bool {
+		if !waitUntil(time.Until(deadline), func() bool {
 			for _, h := range hosts {
 				info, err := h.ShardInfo(ppShard)
 				if err != nil || !info.IsLeader {
 					continue
 				}
-				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				ctx, cancel := context.WithTimeout(waitCtx, 3*time.Second)
 				_, lastErr = h.SyncPropose(ctx, ppShard, []byte(tag))
 				cancel()
 				if lastErr == nil {
@@ -155,7 +177,7 @@ func TestPeerProof_ClusterWithHooksElectsAndReplicates(t *testing.T) {
 	}
 	for i, h := range hosts {
 		var got uint64
-		if !waitUntil(10*time.Second, func() bool {
+		if !waitUntil(time.Until(deadline), func() bool {
 			info, err := h.ShardInfo(ppShard)
 			if err != nil {
 				return false

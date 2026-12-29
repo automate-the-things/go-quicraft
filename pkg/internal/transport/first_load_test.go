@@ -205,7 +205,3 @@ func TestStart_PeerConnectingDuringFirstCRLLoadIsJudgedByIt(t *testing.T) {
 	default:
 	}
 }
-
-// openFIFOWriter opens the FIFO at path for writing, which returns once a
-// reader has opened it. It fails the test if Start returns first or the
-// reader never comes.

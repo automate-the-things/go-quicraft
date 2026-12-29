@@ -35,7 +35,7 @@ const handshakeDeadline = 30 * time.Second
 //
 // It runs over a loopback TCP listener rather than net.Pipe. A pipe is
 // synchronous and unbuffered, and when the two curve lists differ the server
-// answers with a HelloRetryRequest — an extra flight, alongside the TLS 1.3
+// can answer with a HelloRetryRequest — an extra flight, alongside the TLS 1.3
 // middlebox-compatibility ChangeCipherSpec records, that stops the exchange
 // being strictly alternating. On a pipe both ends then block in Write and the
 // test hangs; the kernel's socket buffers make the same exchange complete. The
@@ -122,15 +122,18 @@ func handshakeWithCurves(t *testing.T, clientCurves, serverCurves []tls.CurveID)
 //
 // A `-tags fips` build cannot offer X25519 and a standard build wants to, so
 // the two lists are not equal — and TLS 1.3 needs a NON-EMPTY INTERSECTION,
-// not equality. If either list were trimmed to a single group the intersection
-// would be empty and every cross-build handshake would fail with
-// `tls: no supported elliptic curves for ECDHE`, which would mean a cluster
+// not equality. If the lists shared no group every
+// cross-build handshake would fail with
+// `tls: no key exchanges supported by both client and server`,
+// which would mean a cluster
 // could only be converted to FIPS by stopping all of it at once.
 //
 // otherBuildCurves is the list the OTHER build offers, written literally
-// because one binary can only compile one of the two. It cannot drift
-// unnoticed: it is the same literal assertHandshakeCurves pins in that build's
-// file, so changing one list fails this repository's tests under the other tag.
+// because one binary can only compile one of the two. The FIPS
+// list cannot drift unnoticed: assertHandshakeCurves pins the same literal in
+// tls_curves_fips_test.go, so changing it fails the tests under the `fips` tag.
+// Of the standard list assertHandshakeCurves pins the first group and the
+// presence of SecP256r1MLKEM768 and P-256.
 func TestHandshakeCurves_InteroperateAcrossBuilds(t *testing.T) {
 	for _, tc := range []struct {
 		name           string

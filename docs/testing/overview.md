@@ -46,7 +46,7 @@ clusters; on a loaded machine they time out, so run them on an idle one.
 | Linearizability under faults | `integration quicraft_netfault` | `make ci-fault-linearizability` |
 | I/O fault injection | `quicraft_errfs` | `make errfs-waldb`, `make ci-errfs` |
 | Fuzz | `quicraft_fuzz` | `make fuzz-<pkg>`, `make ci-fuzz-seeds`, `make ci-fuzz-mutation` |
-| Benchmarks | none | `make bench-<pkg>` (smoke), `make bench-compare` (regression) |
+| Benchmarks | none | `make bench`, `make bench-<pkg>` (smoke), `make bench-compare` (regression) |
 | Cross-system performance | none | `make perf-*` |
 
 `GOTEST := go test -race -count=1 -v`, so every unit and coverage run has the
@@ -97,7 +97,8 @@ clusters, so the container contributes the pinned toolchain, not topology.
 
 `GOBENCH := go test -run=^$ -bench=. -benchmem`. The `bench-<pkg>` targets are
 single unreplicated runs and cannot detect a regression; spread on a loaded
-machine reaches 5x. Use `make bench-compare` for that. See
+machine reaches 5x. `make bench` runs all of them one after another, also under
+`make -j`. Use `make bench-compare` for that. See
 [Benchmark regression testing](benchmarking.md).
 
 `test/performance/` compares QuicRaft against dragonboat, etcd/raft and
@@ -265,7 +266,9 @@ point below the local floor, so a single package's flaky test (which
 contributes no coverage when it fails) does not also fail the coverage gate.
 
 Profiles land in `build/coverage/<label>.out`; open one with
-`go tool cover -html=build/coverage/<label>.out`. The fail-closed guards and the
+`go tool cover -html=build/coverage/<label>.out`. `make coverage-report` prints
+the per-function coverage of the last `make coverage` and writes
+`build/coverage/total.html`; it runs no tests and fails without a profile. The fail-closed guards and the
 `-coverpkg` decision are in
 [infrastructure.md](infrastructure.md#the-coverage-gate-fails-closed).
 
@@ -365,13 +368,13 @@ meet the per-package coverage floor. `GO_TEST_PKGS=./pkg/seal` narrows `test`,
 | `check-tool-versions` | `check-lint-toolchain`, then fails if a `golangci-lint` pin in `.github`, the devcontainer or the Makefile differs from `GOLANGCI_VERSION` |
 | `lint-gates` | `actionlint`, then `api-check` |
 | `actionlint` | the pinned actionlint, with `shellcheck`, over `.github/workflows/`; `code-review.yml` is checked without `shellcheck` |
-| `api-check` | the exported API of every public package (root module and `contrib/dragonboat`) against the last release or candidate tag (an `-alpha` tag only when there is neither; `API_BASE` overrides it) with the pinned `apidiff`; from v1.0.0 an incompatible change fails unless `VERSION` is a new major, or the change is approved and `VERSION` and the tag are pre-releases up to v1.1.0 ([compatibility/engineering.md](../compatibility/engineering.md#exported-api-gate)) |
+| `api-check` | the exported API of every public package (root module and `contrib/dragonboat`) against the last release or candidate tag (an `-alpha` tag only when there is neither; `API_BASE` overrides it) with the pinned `apidiff`; an incompatible change is printed and passes while `VERSION` and the tag are both pre-releases up to v1.1.0, the first stable version; otherwise it fails unless `VERSION` is a new major or the change is approved against that tag ([compatibility/engineering.md](../compatibility/engineering.md#exported-api-gate)) |
 | `no-mutants` | fails if `if false {`, `MUTANT` or `MUTATION` appears in non-test Go under `pkg/`, `test/`, `contrib/` |
 | `security` | `gosec`, `vuln` (govulncheck), `modverify` (`go mod verify`), `trivy` (filesystem scan) |
 | `trivy-image`, `nancy`, `security-sarif` | opt-in scans outside `ci` |
 | `integration-test-sbom` | the release SBOM tests, then the release SBOM generator on the checkout |
 | `deps-check` | every module's direct dependencies: fails when a newer release is at least 7 days old, or when a version in use has a known vulnerability |
-| `deps-bump` | moves every requirement `deps-check` fails to its latest version |
+| `deps-bump` | moves each outdated requirement `deps-check` fails to its latest version, and any other vulnerable requirement to the highest fixed version its advisories name, or leaves it when an earlier upgrade already moved it to that version or past it. One advisory without a published fix stops the vulnerability upgrade of its module, so run `deps-check` again afterwards for what remains |
 
 ### Docker
 

@@ -24,7 +24,7 @@ import (
 )
 
 // TestGCSnapshotDirs_RefusesToDeleteTheRecordedDirectory pins the guard
-// the save path has always had (now in publishStagedSave) and GC did not.
+// GC has, as the save path has (in publishStagedSave).
 //
 // GC selects victims by INDEX ORDER alone. Higher-indexed directories that are
 // unusable — partial receives left by a crash, for instance — therefore push

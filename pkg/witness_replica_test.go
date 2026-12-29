@@ -37,6 +37,11 @@ import (
 
 const witnessReplicaShard uint64 = 1
 
+// witnessReplicaWait bounds each wait of the witness quorum test. A wait
+// returns as soon as its condition holds, so the bound is only reached when
+// the shard is stuck, not when the host is slow.
+const witnessReplicaWait = 2 * time.Minute
+
 // witnessCountingSM counts the user entries (non-empty commands) it applies.
 type witnessCountingSM struct {
 	mockStateMachine
@@ -114,7 +119,7 @@ func TestWitnessReplica_KeepsQuorumWithoutApplyingAndTheWitnessLimitHolds(t *tes
 	leader := func() int {
 		t.Helper()
 		found := -1
-		if !waitUntil(20*time.Second, func() bool {
+		if !waitUntil(witnessReplicaWait, func() bool {
 			for i, n := range nodes[:2] {
 				if n.host == nil {
 					continue
@@ -133,7 +138,7 @@ func TestWitnessReplica_KeepsQuorumWithoutApplyingAndTheWitnessLimitHolds(t *tes
 	propose := func(tag string) {
 		t.Helper()
 		var lastErr error
-		if waitUntil(20*time.Second, func() bool {
+		if waitUntil(witnessReplicaWait, func() bool {
 			n := nodes[leader()]
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
@@ -159,7 +164,7 @@ func TestWitnessReplica_KeepsQuorumWithoutApplyingAndTheWitnessLimitHolds(t *tes
 	addWitness := func(replicaID uint64, addr, identity string) error {
 		t.Helper()
 		var lastErr error
-		waitUntil(20*time.Second, func() bool {
+		waitUntil(witnessReplicaWait, func() bool {
 			h := nodes[leader()].host
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
@@ -201,7 +206,7 @@ func TestWitnessReplica_KeepsQuorumWithoutApplyingAndTheWitnessLimitHolds(t *tes
 
 	// Stop the leading full replica: the survivor needs the witness's vote to
 	// become leader and its ack to commit.
-	stopped := leader()
+	stopped := leaderWithCaughtUpPeer(t, nodes, leader)
 	survivor := 1 - stopped
 	nodes[stopped].host.Close()
 	nodes[stopped].host = nil
@@ -223,7 +228,7 @@ func TestWitnessReplica_KeepsQuorumWithoutApplyingAndTheWitnessLimitHolds(t *tes
 		t.Fatalf("ShardInfo (leader): %v", err)
 	}
 	var witnessApplied uint64
-	if !waitUntil(20*time.Second, func() bool {
+	if !waitUntil(witnessReplicaWait, func() bool {
 		wi, werr := nodes[2].host.ShardInfo(witnessReplicaShard)
 		if werr != nil {
 			return false
@@ -256,6 +261,64 @@ func TestWitnessReplica_KeepsQuorumWithoutApplyingAndTheWitnessLimitHolds(t *tes
 	if !errors.Is(addErr, ErrTooManyWitnesses) && !errors.Is(addErr, ErrBreaksFullReplicaMajority) {
 		t.Fatalf("adding witnesses ended with %v, want ErrTooManyWitnesses or ErrBreaksFullReplicaMajority", addErr)
 	}
+}
+
+// leaderWithCaughtUpPeer returns the index of the leading full replica once
+// the other full replica has applied every entry the leader has applied.
+//
+// Two of the three voters commit an entry, so the leader and the witness can
+// commit one the other full replica does not hold. If the leader stops then,
+// the witness has the newer log and refuses its vote to the survivor, and a
+// witness never campaigns: the shard has no leader until the stopped replica
+// returns.
+func leaderWithCaughtUpPeer(t *testing.T, nodes []*witnessReplicaNode, leader func() int) int {
+	t.Helper()
+	var (
+		lead                       int
+		leaderApplied, peerApplied uint64
+		lastErr                    error
+	)
+	if waitUntil(witnessReplicaWait, func() bool {
+		lead = leader()
+		h, peer := nodes[lead].host, nodes[1-lead].host
+		// The read returns once the leader has applied an entry of its own
+		// term, so the index below covers all it inherited or appended on
+		// its election.
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if _, lastErr = h.SyncRead(ctx, witnessReplicaShard, "k"); lastErr != nil {
+			return false
+		}
+		before, err := h.ShardInfo(witnessReplicaShard)
+		if err != nil {
+			lastErr = err
+			return false
+		}
+		leaderApplied = before.LastApplied
+		// stillLeads reports whether the replica has led since the read of
+		// its applied index. When it has not, the choice is made again.
+		stillLeads := func() bool {
+			now, err := h.ShardInfo(witnessReplicaShard)
+			return err == nil && before.IsLeader && now.IsLeader && now.Term == before.Term
+		}
+		caughtUp := false
+		waitUntil(witnessReplicaWait, func() bool {
+			info, err := peer.ShardInfo(witnessReplicaShard)
+			if err != nil {
+				lastErr = err
+				return true
+			}
+			peerApplied = info.LastApplied
+			caughtUp = peerApplied >= leaderApplied
+			return caughtUp || !stillLeads()
+		})
+		return caughtUp && stillLeads()
+	}) {
+		return lead
+	}
+	t.Fatalf("full replica %d applied index %d, the leader, replica %d, applied %d: the replicas never agreed under one leader (last error: %v)",
+		2-lead, peerApplied, lead+1, leaderApplied, lastErr)
+	return -1
 }
 
 // requireWitnessRefusesLocalReads checks that every local read on the running
@@ -373,7 +436,6 @@ func startRoleMismatchedReplica(t *testing.T) (*observerCluster, *observerNode, 
 	n := c.nodes[observerID-1]
 	addReplica4AsWitness(t, c, n)
 	scfg := testShardConfig(observerShard, observerID)
-	scfg.CheckQuorum = config.BoolPtr(false)
 	scfg.MemberIdentities = c.voterIdentities()
 	if err := n.host.StartShard(nil, true, kv.NewMemoryCreateFunc(), scfg); err != nil {
 		t.Fatalf("replica 4 StartShard(join=true): %v", err)
@@ -852,7 +914,6 @@ func TestLocalReads_RoleMismatchDuringLookupRefused(t *testing.T) {
 		return &lookupGateSM{entered: &entered, release: release}
 	}
 	scfg := testShardConfig(observerShard, observerID)
-	scfg.CheckQuorum = config.BoolPtr(false)
 	scfg.MemberIdentities = c.voterIdentities()
 	if err := n.host.StartShard(nil, true, create, scfg); err != nil {
 		t.Fatalf("replica 4 StartShard(join=true): %v", err)
@@ -1020,12 +1081,13 @@ func (r *roleSubstitute) toWitness() bool {
 // the read paths against a node state whose Peer is in a mismatched role
 // (case a: the read is refused and the lookup never runs) or is moved into
 // one by the lookup itself (case b: the answer is dropped). SyncRead and
-// SyncReadBuf see the substitute only after their read index, through
-// syncReadLookupHook; StaleReadBuf and FollowerRead see it from the start.
+// SyncReadBuf register their read index on the substitute, and in case a its
+// Peer changes role only once that index is applied, in syncReadLookupHook, so
+// that the check before the lookup is the one that refuses them. StaleReadBuf
+// and FollowerRead find the Peer in the mismatched role from the start.
 func TestLocalReads_RoleMismatchOfSubstituteRefused(t *testing.T) {
 	h := newTestHost(t)
 	scfg := testShardConfig(1, 1)
-	scfg.CheckQuorum = config.BoolPtr(false)
 	if err := h.StartShard(map[uint64]string{1: "127.0.0.1:5000"}, false, testCreateFunc, scfg); err != nil {
 		t.Fatalf("StartShard: %v", err)
 	}
@@ -1089,16 +1151,14 @@ func TestLocalReads_RoleMismatchOfSubstituteRefused(t *testing.T) {
 				var latched atomic.Bool
 				if moved {
 					sub.sm.onLookup = func() { latched.Store(sub.toWitness()) }
-				} else if !sub.toWitness() {
-					t.Fatal("fixture: the substitute Peer did not latch the witness membership")
-				}
-				install := func() { h.nodes.Store(uint64(1), sub.ns) }
-				if rd.viaHook {
-					syncReadLookupHook.Store(&install)
+				} else if rd.viaHook {
+					toWitness := func() { latched.Store(sub.toWitness()) }
+					syncReadLookupHook.Store(&toWitness)
 					defer syncReadLookupHook.Store(nil)
 				} else {
-					install()
+					latched.Store(sub.toWitness())
 				}
+				h.nodes.Store(uint64(1), sub.ns)
 				defer restore()
 
 				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -1111,14 +1171,13 @@ func TestLocalReads_RoleMismatchOfSubstituteRefused(t *testing.T) {
 					t.Fatalf("%s returned %v with the refusal, want nil", name, v)
 				}
 				lookups := sub.sm.lookups.Load()
-				if moved {
-					if lookups == 0 {
-						t.Fatalf("%s never ran the lookup that moves the role", name)
-					}
-					if !latched.Load() {
-						t.Fatal("fixture: the lookup did not latch the witness membership")
-					}
-				} else if lookups != 0 {
+				if moved && lookups == 0 {
+					t.Fatalf("%s never ran the lookup that moves the role", name)
+				}
+				if !latched.Load() {
+					t.Fatal("fixture: the substitute Peer did not latch the witness membership")
+				}
+				if !moved && lookups != 0 {
 					t.Fatalf("%s ran %d lookups on a replica in a mismatched role, want 0", name, lookups)
 				}
 			})

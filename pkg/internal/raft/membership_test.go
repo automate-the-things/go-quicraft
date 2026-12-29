@@ -1087,8 +1087,8 @@ func TestLeaderRejectsConfigChangeWhileAnEarlierOneIsUnapplied(t *testing.T) {
 	}
 }
 
-// TestVoteDeniedToCandidateOutsideTheConfiguration checks a vote is refused to a candidate outside the configuration.
-func TestVoteDeniedToCandidateOutsideTheConfiguration(t *testing.T) {
+// TestVoteGrantedToCandidateOutsideTheConfiguration checks a vote is granted to a candidate outside the configuration.
+func TestVoteGrantedToCandidateOutsideTheConfiguration(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		voteType uint64
@@ -1118,10 +1118,10 @@ func TestVoteDeniedToCandidateOutsideTheConfiguration(t *testing.T) {
 					continue
 				}
 				replied = true
-				if !m.Reject {
-					t.Fatalf("granted a vote to replica 42, which this configuration "+
-						"does not contain in any role: an outsider that collects a "+
-						"quorum becomes the leader of a shard it is not part of "+
+				if m.Reject {
+					t.Fatalf("refused a vote to replica 42 because this configuration "+
+						"does not contain it: a voter that has not received the "+
+						"change that adds a server must still vote for it "+
 						"(membership=%v)", p.GetMembership().Addresses)
 				}
 			}
@@ -1133,13 +1133,11 @@ func TestVoteDeniedToCandidateOutsideTheConfiguration(t *testing.T) {
 	}
 }
 
-// TestVoteGrantedWhenTheConfigurationIsIncomplete is the liveness half. A
-// replica still joining holds a known-incomplete configuration -- it may name
-// only itself, having applied its own AddNode without yet holding the entry
-// naming the rest of the shard. Applying the guard in that state would make it
-// deny every real member and strand a shard whose quorum needs its vote. An
-// incomplete configuration is not evidence of non-membership.
-func TestVoteGrantedWhenTheConfigurationIsIncomplete(t *testing.T) {
+// TestVoteGrantedByAJoiningReplica checks the same for a replica still joining.
+// Its configuration is incomplete -- it may name only itself, having applied
+// its own AddNode without yet holding the entry naming the rest of the shard --
+// and a shard whose quorum needs its vote must still get it.
+func TestVoteGrantedByAJoiningReplica(t *testing.T) {
 	p := newTestPeer(t, testConfigWithID(1, 6), proto.State{Term: 5},
 		proto.Membership{Addresses: map[uint64]string{6: "self"}})
 	p.MarkJoining()
@@ -1155,12 +1153,20 @@ func TestVoteGrantedWhenTheConfigurationIsIncomplete(t *testing.T) {
 		t.Fatalf("Handle: %v", err)
 	}
 
+	var replied bool
 	for _, m := range p.DrainMessages() {
-		if m.Type == proto.RequestVoteResp && m.Reject {
+		if m.Type != proto.RequestVoteResp {
+			continue
+		}
+		replied = true
+		if m.Reject {
 			t.Fatal("a joining replica denied a vote to a real member because its " +
 				"own configuration is incomplete: the shard cannot elect a leader " +
 				"if its quorum needs this replica's vote")
 		}
+	}
+	if !replied {
+		t.Fatal("no vote response at all")
 	}
 }
 

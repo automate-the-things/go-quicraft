@@ -154,10 +154,10 @@ func waitQueueBytesZero(t *testing.T, sq *sendQueue) {
 	t.Fatalf("queue still counts %d bytes and holds %d messages", sq.bytes.Load(), len(sq.ch))
 }
 
-// TestSendQueue_ByteCountReturnsToZero checks that every way out of a
-// queue (sent or dropped by its worker, retired with its peer, closed by a
-// stopping transport) gives back the bytes its messages were counted for,
-// with producers racing the worker.
+// TestSendQueue_ByteCountReturnsToZero checks that a queue gives back the
+// bytes its messages were counted for when its worker takes and drops them,
+// with producers racing the worker and the queue then retired with its peer,
+// and when a stopping transport closes the queue.
 func TestSendQueue_ByteCountReturnsToZero(t *testing.T) {
 	m := bytesMsg(1, 2048)
 	size := uint64(m.Size())
@@ -196,8 +196,8 @@ func TestSendQueue_ByteCountReturnsToZero(t *testing.T) {
 		if err := tr.Stop(); err != nil {
 			t.Fatalf("Stop: %v", err)
 		}
-		// The worker of a stopped transport closes its queue on its first
-		// look at it.
+		// The worker of a stopped transport closes its queue; it may take
+		// and drop messages before it sees the stop.
 		tr.drainSendQueue(sendQueueBytesTarget, sq)
 		if got := sq.bytes.Load(); got != 0 || len(sq.ch) != 0 {
 			t.Fatalf("closed queue counts %d bytes and holds %d messages", got, len(sq.ch))

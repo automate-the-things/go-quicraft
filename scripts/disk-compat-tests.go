@@ -54,6 +54,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 func main() {
@@ -148,13 +149,14 @@ func compatTests(dir, kept string) ([]string, error) {
 }
 
 // isTestName reports whether name is a go test function name: Test followed
-// by nothing or by a character that is not a lower-case ASCII letter.
+// by nothing or by a rune that is not a lower-case letter ("Testé" is none).
 func isTestName(name string) bool {
 	rest, ok := strings.CutPrefix(name, "Test")
 	if !ok {
 		return false
 	}
-	return rest == "" || !(rest[0] >= 'a' && rest[0] <= 'z')
+	first, _ := utf8.DecodeRuneInString(rest)
+	return rest == "" || !unicode.IsLower(first)
 }
 
 // decodingTest is a test found to decode the kept bytes: chain holds the full
@@ -173,7 +175,8 @@ func (d decodingTest) full() string { return d.chain[len(d.chain)-1] }
 // function literal body. It fails when a '/'-separated part of the own name of
 // such a subtest that is or starts a decoding test ends like a "#NN" suffix:
 // "old#01/layout" is the name go test gives the child
-// "layout" of a repeated "old".
+// "layout" of a repeated "old". An empty name passes: only another empty name
+// or an explicit "#00" can take its "#00", and ambiguousName refuses both.
 func decodingTests(name string, above []string, body *ast.BlockStmt, kept string, rd readers, sc testScope) ([]decodingTest, error) {
 	chain := append(slices.Clip(above), name)
 	var names []decodingTest
@@ -204,7 +207,8 @@ func decodingTests(name string, above []string, body *ast.BlockStmt, kept string
 						walkErr = err
 						return false
 					}
-					if len(found) > 0 && slices.ContainsFunc(strings.Split(subtestName(sub), "/"), suffixed) {
+					// An empty name's own "#00" is no suffix of a repeated name.
+					if len(found) > 0 && sub != "" && slices.ContainsFunc(strings.Split(subtestName(sub), "/"), suffixed) {
 						walkErr = fmt.Errorf("%s, which reads %s, has a name part ending like the #NN suffix go test gives a repeated name: go test may report another subtest under that name", full, kept)
 						return false
 					}
@@ -1941,8 +1945,14 @@ func boundNames(fn ast.Node) map[string]bool {
 }
 
 // subtestName rewrites a t.Run name as package testing reports it: a space
-// becomes an underscore and a rune that is not printable is quoted.
+// becomes an underscore and a rune that is not printable is quoted. An empty
+// name is reported as "#00", the form an explicit "#00" beside it also has, so
+// the two count as one name. A second empty name, reported as "#01", counts as
+// a repeat of the first.
 func subtestName(s string) string {
+	if s == "" {
+		return "#00"
+	}
 	var b strings.Builder
 	for _, r := range s {
 		switch {
