@@ -129,10 +129,17 @@ type segment struct {
 	// began: the acknowledged end when the fdatasync that closed the previous
 	// generation returned (fileOffset+blockOffset at that moment), 0 for a
 	// fresh segment. It is stamped into every chunk alongside durabilitySeq
-	// and moves only in Sync, for the same reason durabilitySeq does — it
-	// records a fact about the medium, so DiscardPending must not rewind it.
+	// and moves forward only in Sync. Unlike durabilitySeq it names a position
+	// in the file, so DiscardPending sets it back when it cuts the bytes it
+	// counts: it is always the end of the last record the segment still holds
+	// from a completed Sync, and never lies past the write position.
 	// See record.go for what recovery does with it.
 	genStart uint32
+	// prevGenStart is genStart as it was before the last completed Sync moved
+	// it. A rollback cuts at most the one generation its batch closed, and
+	// DiscardPending returns to this one: the checkpoint itself is no
+	// substitute, for it lies past the sync mark.
+	prevGenStart uint32
 	// acknowledgedDataLost is set by ReadAll when the chunks surviving above
 	// a corruption carry a generation start ABOVE the corruption offset: the
 	// generation they belong to began past the damage, so the fdatasync that
@@ -151,10 +158,13 @@ type segment struct {
 	// destroy fsynced pages.
 	acknowledgedDataLost bool
 
-	// dataEnd is set by ReadAll: the end of the last chunk of the clean prefix
-	// that decoded, never the file size. Open compares it with the shard's
-	// acknowledged mark (see acked.go): a log whose readable end lies before
-	// the mark lost records this WAL acknowledged.
+	// dataEnd is set by ReadAll: the end of the last complete record of the
+	// clean prefix, never the file size. A sync mark or the first chunks of a
+	// record without its last one lie above it: neither was acknowledged, so
+	// losing them is no loss. Open compares it with the shard's acknowledged
+	// mark (see acked.go): a log whose readable end lies before the mark lost
+	// records this WAL acknowledged. In an undamaged segment it is never below
+	// a genStart, which is the end of the last record its Sync flushed.
 	dataEnd int64
 }
 
@@ -478,6 +488,7 @@ func (s *segment) Sync() error {
 	// Everything below this offset is now acknowledged; the next generation
 	// begins here. flushBlock above made blockOffset the flushed watermark, and
 	// CanFit keeps fileOffset+blockOffset within maxSegmentFileSize.
+	s.prevGenStart = s.genStart
 	s.genStart = uint32(s.fileOffset + int64(s.blockOffset))
 	return s.writeSyncMark()
 }
@@ -780,6 +791,7 @@ func (s *segment) ReadAll() ([][]byte, int64, error) {
 				prefixMaxSeq = durSeq
 			}
 
+			chunkEnd := offset + int64(pos) + int64(consumed)
 			switch recType {
 			case RecordFull:
 				// Complete record in a single chunk.
@@ -787,6 +799,7 @@ func (s *segment) ReadAll() ([][]byte, int64, error) {
 				copy(rec, data)
 				records = append(records, rec)
 				partial = nil
+				s.dataEnd = chunkEnd
 
 			case RecordFirst:
 				// Start of a multi-chunk record.
@@ -806,6 +819,7 @@ func (s *segment) ReadAll() ([][]byte, int64, error) {
 					copy(rec, partial)
 					records = append(records, rec)
 					partial = nil
+					s.dataEnd = chunkEnd
 				}
 
 			case RecordSyncMark:
@@ -816,7 +830,6 @@ func (s *segment) ReadAll() ([][]byte, int64, error) {
 				// between them — so partial is left alone.
 			}
 
-			s.dataEnd = offset + int64(pos) + int64(consumed)
 			pos += consumed
 		}
 
@@ -1062,6 +1075,10 @@ func (s *segment) Close() error {
 // make every record written after the first rolled-back batch decrypt against
 // the wrong context and fail authentication at the next recovery — silently
 // losing the whole segment tail.
+//
+// The generation start goes back with the offsets when a Sync inside the batch
+// moved it past the cut. Left there, it would move the shard's acknowledged
+// mark past the end of the log, and the next Open would hold a healthy shard.
 func (s *segment) DiscardPending(cleanFileOffset int64, cleanBlockOffset int, cleanRecordCount uint64) error {
 	if s.closed {
 		return ErrClosed
@@ -1120,6 +1137,10 @@ func (s *segment) DiscardPending(cleanFileOffset int64, cleanBlockOffset int, cl
 	// next flush must still write.
 	s.flushed = cleanBlockOffset
 	s.recordSeq.Store(cleanRecordCount)
+	if int64(s.genStart) > cleanEnd {
+		s.genStart = uint32(min(int64(s.prevGenStart), cleanEnd))
+		s.prevGenStart = s.genStart
+	}
 	// The checkpoint is a position the previous batch's Sync had already
 	// acknowledged (it is captured before a batch begins, above that Sync's
 	// mark), so nothing below it is waiting on a Sync; the rolled-back bytes

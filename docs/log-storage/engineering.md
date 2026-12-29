@@ -318,9 +318,11 @@ below it was flushed and may have been acknowledged. Flag 1 says `Repair` set it
   fill a new segment of that number up to the mark, and a start after an
   interruption would skip the holds not yet written.
 - **`Open` checks it before recovery cuts anything**, against the end of the
-  last readable record of each segment replay read (`segment.dataEnd`, not the
-  file size). If the log ends before the mark, every replica of that WAL shard
-  that is not retired gets a hold with an unknown target
+  last complete record of each segment replay read (`segment.dataEnd`, not the
+  file size; a sync mark or the first chunks of an interrupted record above it
+  do not count). If the log ends before the mark, every replica of that WAL
+  shard that is not retired, also one with only a compaction marker, gets a hold
+  with an unknown target
   (`logdb.LogHoldCauseLostAcknowledged`, or `LogHoldCauseRepair` for a flagged
   mark), each written and flushed; only then is the mark moved back to the
   log's end. A crash in between repeats the holds.
@@ -451,7 +453,10 @@ Rules that keep the proof valid:
   segment full, so the counter can never wrap and make an old generation look
   newest.
 - `DiscardPending` (rollback) does not rewind `DurSeq`: a completed sync is a
-  fact about the medium.
+  fact about the medium. `GenStart` is a position in the file, so a cut below it
+  sets it back to the end of the last acknowledged record that is kept, or to
+  zero in an emptied segment. Otherwise the next acknowledged mark would lie
+  past the end of the log.
 
 The cost is 8 bytes per chunk.
 
@@ -820,7 +825,8 @@ avoids quadratic write amplification when many small syncs fill one block.
 `fileOffset` moves only in `padAndFlushBlock`, by exactly one block, after the
 block is complete on disk. Recovery therefore always finds a chunk header at
 every multiple of `BlockSize`. `DiscardPending` rewinds the watermark, offsets
-and record ordinal to the checkpoint together.
+and record ordinal to the checkpoint together, and the generation start when it
+lies past the cut.
 
 Directory fsyncs:
 

@@ -597,6 +597,10 @@ func (s *walShard) holdEveryReplica(cause uint64, retired func(nodeKey) bool) er
 	for key := range s.holds {
 		seen[key] = true
 	}
+	// A replica may have a compaction marker and nothing else.
+	for key := range s.compactedTo {
+		seen[key] = true
+	}
 	keys := make([]nodeKey, 0, len(seen))
 	for key := range seen {
 		if retired == nil || !retired(key) {
@@ -711,8 +715,8 @@ func ensureUpgradeMark(s *walShard) error {
 		}
 	}
 	if m.off > 0 {
-		// A killed process may have left the last sync mark in the page
-		// cache. The mark must not outlive the bytes it counts.
+		// A killed process may have left its last records in the page cache.
+		// The mark must not outlive the bytes it counts.
 		if err := s.syncSegmentFile(m.seg); err != nil {
 			return err
 		}
