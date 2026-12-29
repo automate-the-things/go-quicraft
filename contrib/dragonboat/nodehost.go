@@ -1134,7 +1134,7 @@ func (nh *NodeHost) ProposeSession(session *dbClient.Session, timeout time.Durat
 		return newAsyncOpRequestState(cancel, func() RequestResult {
 			registered, err := nh.host.RegisterSession(ctx, inner)
 			if err != nil {
-				return registerSessionResult(err)
+				return nh.registrationFailure(inner.ShardID(), err)
 			}
 			// Atomically swap the inner quicraft session pointer so
 			// concurrent readers never observe a partially written
@@ -1157,12 +1157,27 @@ func (nh *NodeHost) ProposeSession(session *dbClient.Session, timeout time.Durat
 	return wrapShardRequestState(rs, session.ShardID, cancel, nh.config.NotifyCommit), nil
 }
 
-// registerSessionResult translates a failed session registration. The state
-// machine refusing the registration (it returned a value other than the
-// client ID) is a *quicraft.SessionError for op "register" wrapping
-// ErrInvalidOperation. Dragonboat reports a refused registration as
+// registrationFailure is the result of a session registration on shardID that
+// failed with err. ErrShardNotReady does not say why the engine has no node
+// for the shard, so the host is asked again. One question is enough: a stop
+// marks the shard stopped, and Close the host closed, before the engine's node
+// goes, and ShardInfo reads both marks. A shard started again since then
+// answers as a running one, and the registration stays RequestDropped.
+func (nh *NodeHost) registrationFailure(shardID uint64, err error) RequestResult {
+	var lookupErr error
+	if errors.Is(err, quicraft.ErrShardNotReady) {
+		_, lookupErr = nh.host.ShardInfo(shardID)
+	}
+	return registerSessionResult(err, lookupErr)
+}
+
+// registerSessionResult translates a failed session registration. lookupErr is
+// the host's answer for the shard after an ErrShardNotReady, nil while the
+// shard runs. The state machine refusing the registration (it returned a value
+// other than the client ID) is a *quicraft.SessionError for op "register"
+// wrapping ErrInvalidOperation. Dragonboat reports a refused registration as
 // Rejected(), not as the generic RequestAborted.
-func registerSessionResult(err error) RequestResult {
+func registerSessionResult(err, lookupErr error) RequestResult {
 	r := translateResult(quicraft.RequestResult{Err: err})
 	switch {
 	case registrationRefused(err):
@@ -1175,6 +1190,11 @@ func registerSessionResult(err error) RequestResult {
 	case errors.Is(err, quicraft.ErrShardNotFound):
 		// ProposeSession found the shard before it started the registration,
 		// so the shard stopped before the registration reached it.
+		r.code = RequestTerminated
+	case errors.Is(err, quicraft.ErrShardNotReady) &&
+		(errors.Is(lookupErr, quicraft.ErrShardNotFound) || errors.Is(lookupErr, quicraft.ErrClosed)):
+		// The stop removed the engine's node after the registration had found
+		// the shard.
 		r.code = RequestTerminated
 	}
 	return r
