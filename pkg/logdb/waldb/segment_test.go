@@ -891,6 +891,110 @@ func TestDiscardPendingWithMultiBlockRecord(t *testing.T) {
 	}
 }
 
+// TestDiscardPending_SetsTheGenerationStartBack rolls back a batch with and
+// without a completed Sync inside it. The generation start may not lie past
+// what is left, and the earlier acknowledged record keeps its own.
+func TestDiscardPending_SetsTheGenerationStartBack(t *testing.T) {
+	const blockSize = 512
+	kept := []byte("acknowledged before the batch")
+	for _, synced := range []bool{false, true} {
+		dir := t.TempDir()
+		seg, _, err := createSegment(defaultFS(), dir, 1, blockSize, 64*1024)
+		if err != nil {
+			t.Fatalf("createSegment: %v", err)
+		}
+		defer seg.Close()
+		writeSynced := func(rec []byte) {
+			t.Helper()
+			if _, err := seg.Write(rec); err != nil {
+				t.Fatalf("Write: %v", err)
+			}
+			if err := seg.Sync(); err != nil {
+				t.Fatalf("Sync: %v", err)
+			}
+		}
+		writeSynced(kept)
+		start := seg.genStart
+		if start == 0 {
+			t.Fatal("the Sync did not move the generation start")
+		}
+		cleanFile, cleanBlock, cleanCount := seg.fileOffset, seg.blockOffset, seg.RecordCount()
+
+		if _, err := seg.Write(make([]byte, 2*blockSize)); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		if synced {
+			if err := seg.Sync(); err != nil {
+				t.Fatalf("Sync: %v", err)
+			}
+		}
+		if err := seg.DiscardPending(cleanFile, cleanBlock, cleanCount); err != nil {
+			t.Fatalf("DiscardPending: %v", err)
+		}
+		if seg.genStart != start {
+			t.Fatalf("synced=%v: generation start = %d after the rollback, want %d of the record before it",
+				synced, seg.genStart, start)
+		}
+
+		// What is written next reads back behind the kept record.
+		next := []byte("written after the rollback")
+		writeSynced(next)
+		readSeg := openSegmentForTest(t, dir, 1, blockSize)
+		defer readSeg.Close()
+		records, _, err := readSeg.ReadAll()
+		if err != nil {
+			t.Fatalf("ReadAll: %v", err)
+		}
+		if len(records) != 2 || !bytes.Equal(records[0], kept) || !bytes.Equal(records[1], next) {
+			t.Fatalf("synced=%v: records after the rollback = %q", synced, records)
+		}
+
+		if err := seg.DiscardPending(0, 0, 0); err != nil {
+			t.Fatalf("DiscardPending to an empty segment: %v", err)
+		}
+		if seg.genStart != 0 {
+			t.Fatalf("synced=%v: generation start = %d in an empty segment, want 0", synced, seg.genStart)
+		}
+	}
+}
+
+// TestReadAll_DataEndReachesEveryGenerationStart writes records that end at
+// every distance from a block boundary, so padding falls before the sync mark,
+// before the next record and nowhere. The mark a Sync allows is its generation
+// start: the end ReadAll reports may not lie below it, and does not count the
+// sync mark above it.
+func TestReadAll_DataEndReachesEveryGenerationStart(t *testing.T) {
+	const blockSize = 64
+	for size := 1; size <= 2*blockSize; size++ {
+		dir := t.TempDir()
+		seg, _, err := createSegment(defaultFS(), dir, 1, blockSize, 64*1024)
+		if err != nil {
+			t.Fatalf("createSegment: %v", err)
+		}
+		for i := range 3 {
+			if _, err := seg.Write(bytes.Repeat([]byte{0xAB}, size)); err != nil {
+				t.Fatalf("Write: %v", err)
+			}
+			if err := seg.Sync(); err != nil {
+				t.Fatalf("Sync: %v", err)
+			}
+			readSeg := openSegmentForTest(t, dir, 1, blockSize)
+			records, _, err := readSeg.ReadAll()
+			_ = readSeg.f.Close() // opened read-only: the segment's own Close would truncate
+			if err != nil {
+				t.Fatalf("ReadAll: %v", err)
+			}
+			if len(records) != i+1 || readSeg.dataEnd != int64(seg.genStart) {
+				t.Fatalf("size %d after Sync %d: %d records ending at %d, want %d ending at the generation start %d",
+					size, i+1, len(records), readSeg.dataEnd, i+1, seg.genStart)
+			}
+		}
+		if err := seg.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	}
+}
+
 // BenchmarkSegmentSync benchmarks Sync() calls, measuring fdatasync overhead.
 func BenchmarkSegmentSync(b *testing.B) {
 	b.ReportAllocs()
