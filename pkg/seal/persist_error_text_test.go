@@ -197,8 +197,8 @@ var persistFailures = []struct {
 }
 
 // failPersist runs case i of persistFailures with a persister that returns
-// cause(b). It returns that error, how the call ended, and its log records.
-func failPersist(t *testing.T, i int, cause func(b *Barrier) error) (error, rotateOutcome, string) {
+// cause(b). It returns how the call ended, its log records, and that error.
+func failPersist(t *testing.T, i int, cause func(b *Barrier) error) (rotateOutcome, string, error) {
 	t.Helper()
 	c := persistFailures[i]
 	s := testStrategy(t)
@@ -213,7 +213,7 @@ func failPersist(t *testing.T, i int, cause func(b *Barrier) error) (error, rota
 	out := callWithHandler(t, slog.NewTextHandler(&logs, nil), func() (uint64, error) {
 		return 0, c.call(b, s, older)
 	})
-	return store.err, out, logs.String()
+	return out, logs.String(), store.err
 }
 
 // persistText is the text of the error of case i whose cause reads as cause.
@@ -229,7 +229,7 @@ func TestStatePersistErrorIsReadByManyGoroutines(t *testing.T) {
 	for i, c := range persistFailures {
 		t.Run(c.name, func(t *testing.T) {
 			lazy := &lazyError{}
-			_, out, _ := failPersist(t, i, func(*Barrier) error { return lazy })
+			out, _, _ := failPersist(t, i, func(*Barrier) error { return lazy })
 			var persistErr *StatePersistError
 			if out.panicked != nil || !errors.As(out.err, &persistErr) || !errors.Is(out.err, lazy) {
 				t.Fatalf("the call ended with %+v, want a *StatePersistError that wraps the persister's", out)
@@ -265,7 +265,7 @@ func TestStatePersistErrorIsReadByManyGoroutines(t *testing.T) {
 func TestStatePersistErrorCauseMayUseTheBarrier(t *testing.T) {
 	for i, c := range persistFailures {
 		t.Run(c.name, func(t *testing.T) {
-			cause, out, logs := failPersist(t, i, func(b *Barrier) error { return &epochReadingError{b} })
+			out, logs, cause := failPersist(t, i, func(b *Barrier) error { return &epochReadingError{b} })
 			if out.panicked != nil || !errors.Is(out.err, cause) {
 				t.Fatalf("the call ended with %+v, want the persister's error", out)
 			}
@@ -294,7 +294,7 @@ func TestStatePersistErrorWhoseCausePanics(t *testing.T) {
 	} {
 		for i, c := range persistFailures {
 			t.Run(p.name+"/"+c.name, func(t *testing.T) {
-				cause, out, _ := failPersist(t, i, func(*Barrier) error { return &panickingError{p.value} })
+				out, _, cause := failPersist(t, i, func(*Barrier) error { return &panickingError{p.value} })
 				if out.panicked != nil || !errors.Is(out.err, cause) {
 					t.Fatalf("the call panicked with %v or lost the persister's error", out.panicked)
 				}
