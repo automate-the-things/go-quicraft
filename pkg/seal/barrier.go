@@ -1114,9 +1114,9 @@ func (b *Barrier) unsealLocked(ctx context.Context, strategy SealingStrategy, cr
 		if hwErr != nil {
 			return hwErr
 		}
-		// Eager, because the defer does not fire until after the ten field
-		// assignments, the persister call and the two slog lines below — and
-		// slog handlers are the CONSUMER's code, which may do I/O. NoneStrategy
+		// Eager, because the defer does not fire until after the field
+		// assignments and the persister call below — and the StatePersister is
+		// the CONSUMER's code, which may do I/O. NoneStrategy
 		// returns an empty key so there is nothing here to erase, but this
 		// branch is gated on strategy.ID() precisely so a consumer's own
 		// no-encryption strategy can reach it, and that one's key is its own.
