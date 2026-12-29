@@ -1378,6 +1378,43 @@ func TestProposeSession_StopInsideRegistration(t *testing.T) {
 	}
 }
 
+// A shard that stops right after ProposeSession found it does not fail the
+// call: the call returns a request, and ResultC delivers RequestTerminated.
+// The lookup passed in asks the real host and stops the shard before it
+// returns the host's answer, so a second lookup before the registration would
+// meet the stopped shard and return ErrShardNotFound.
+func TestProposeSession_StopAfterLookup(t *testing.T) {
+	nh := newTestNodeHost(t)
+	startTestShard(t, nh, 1, 1)
+	session := dbClient.NewSession(1, nil)
+	session.PrepareForRegister()
+
+	rs, err := nh.proposeSession(session, 10*time.Second,
+		func(shardID uint64) (*quicraft.ShardInfo, error) {
+			info, err := nh.host.ShardInfo(shardID)
+			if err != nil {
+				return nil, err
+			}
+			if err := nh.StopShard(shardID); err != nil {
+				t.Errorf("StopShard: %v", err)
+			}
+			return info, nil
+		})
+	if err != nil {
+		t.Fatalf("proposeSession with a stop after the lookup: %v, want a request", err)
+	}
+	defer rs.Release()
+
+	select {
+	case r := <-rs.ResultC():
+		if !r.Terminated() {
+			t.Fatalf("ResultC delivered %v, want RequestTerminated", r.code)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("ResultC delivered no result")
+	}
+}
+
 // startUnreadyReplica starts replica 1 of a three-member shard on nh with
 // WaitReady set. The other two members never start, so no leader appears.
 func startUnreadyReplica(nh *NodeHost, shardID uint64) error {
