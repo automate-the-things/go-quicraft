@@ -17,6 +17,7 @@ package raft
 import (
 	"errors"
 	"log/slog"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -62,8 +63,9 @@ type CatchUp struct {
 	BeforePromote func() bool
 
 	// Ended receives nil when the promotion is in the log, where the outcome
-	// of the entry with Key is the outcome of the call. Otherwise nothing was
-	// appended and it receives the reason: a NotLeaderError,
+	// of the entry with Key is the outcome of the call. It also receives nil
+	// when the step worker unwinds after a BeforePromote that returned true:
+	// the entry may be in the log. Otherwise nothing was appended and it receives the reason: a NotLeaderError,
 	// ErrCatchUpTooSlow, ErrCatchUpNoProgress, the membership's refusal of the
 	// change, or the leader's refusal of the entry, which follows a
 	// BeforePromote that returned true.
@@ -90,6 +92,10 @@ type catchUp struct {
 	// server is from before the call, and no round ends.
 	answered bool
 	heard    bool
+
+	// over is set when Ended is called. A step worker that unwound afterwards
+	// finds the catch-up here again, and it must not end twice.
+	over bool
 
 	round  int    // the running round, counted from 1
 	target uint64 // the leader's last index when the round began
@@ -157,27 +163,33 @@ func (r *raft) noteCatchUpAnswer(id uint64) {
 
 // tickCatchUps advances every running catch-up and forgets those that ended.
 func (r *raft) tickCatchUps() {
-	if len(r.catchUps) == 0 {
+	// Removed one by one, so that the list is whole whenever a tick unwinds.
+	for i := 0; i < len(r.catchUps); {
+		if r.tickCatchUp(r.catchUps[i]) {
+			i++
+			continue
+		}
+		r.catchUps = slices.Delete(r.catchUps, i, i+1)
+	}
+}
+
+// end calls Ended with err, unless c has ended.
+func (c *catchUp) end(err error) {
+	if c.over {
 		return
 	}
-	running := r.catchUps[:0]
-	for _, c := range r.catchUps {
-		if r.tickCatchUp(c) {
-			running = append(running, c)
-		}
-	}
-	clear(r.catchUps[len(running):])
-	r.catchUps = running
+	c.over = true
+	c.Ended(err)
 }
 
 // tickCatchUp advances c by one tick and reports whether it goes on.
 func (r *raft) tickCatchUp(c *catchUp) bool {
-	if c.Abandoned() {
+	if c.over || c.Abandoned() {
 		return false
 	}
 	id := c.Change.ReplicaID
 	if r.state != leader || r.term != c.term {
-		c.Ended(&NotLeaderError{LeaderID: r.leaderID})
+		c.end(&NotLeaderError{LeaderID: r.leaderID})
 		return false
 	}
 	rm := r.observers[id]
@@ -188,7 +200,7 @@ func (r *raft) tickCatchUp(c *catchUp) bool {
 		if err == nil {
 			err = ErrNodeNotFound
 		}
-		c.Ended(err)
+		c.end(err)
 		return false
 	}
 
@@ -289,18 +301,21 @@ func (r *raft) noteCatchUpSnapshot(id, seq uint64) {
 func (r *raft) promoteCaughtUp(c *catchUp) {
 	cmd := make([]byte, c.Change.Size())
 	if _, err := c.Change.MarshalTo(cmd); err != nil {
-		c.Ended(err)
+		c.end(err)
 		return
 	}
 	// The entry does not carry MustMatchConfigChangeID, so the change itself is
 	// checked. This is the step worker: nothing commits before the append.
 	if err := r.checkConfigChange(c.Change); err != nil {
-		c.Ended(err)
+		c.end(err)
 		return
 	}
 	if !c.BeforePromote() {
 		return
 	}
+	// The caller now waits for the report alone. When the step worker unwinds
+	// first, the entry may be in the log, so its key decides the outcome.
+	defer c.end(nil)
 	err := r.step(proto.Message{
 		Type:    proto.Propose,
 		From:    r.replicaID,
@@ -312,20 +327,22 @@ func (r *raft) promoteCaughtUp(c *catchUp) {
 		err = refused.Refused[0].Err
 	}
 	if err != nil {
-		c.Ended(err)
+		c.end(err)
 		return
 	}
+	// Reported before the log line, whose handler is the application's.
+	c.end(nil)
 	slog.Info("new server caught up, promoting it to a voter",
 		"shard", r.shardID,
 		"replica", r.replicaID,
 		"new_replica", c.Change.ReplicaID,
 		"last_round_ticks", c.last,
 	)
-	c.Ended(nil)
 }
 
 // endCatchUp gives up on c's server, which stays an observer.
 func (r *raft) endCatchUp(c *catchUp, err error) {
+	c.end(err)
 	slog.Warn("giving up on a new server, it stays an observer",
 		"shard", r.shardID,
 		"replica", r.replicaID,
@@ -335,7 +352,6 @@ func (r *raft) endCatchUp(c *catchUp, err error) {
 		"last_index", r.log.lastIndex(),
 		"error", err,
 	)
-	c.Ended(err)
 }
 
 // checkConfigChange returns the membership's refusal of cc, nil when it would

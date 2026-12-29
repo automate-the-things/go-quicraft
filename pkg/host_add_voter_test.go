@@ -6,7 +6,9 @@ package quicraft
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -132,6 +134,23 @@ func (c *addVoterCluster) add(ctx context.Context, lead, i int) error {
 		c.addrs[i], c.hosts[i].NodeIdentity(), 0)
 }
 
+// untilCaughtUp makes add, a call that adds a voter, again for as long as the
+// leader gives up on the new server, which a loaded machine can hold up. The
+// call goes on from the observer, as the documentation says.
+func untilCaughtUp(ctx context.Context, add func() error) error {
+	for {
+		err := add()
+		if !errors.Is(err, ErrCatchUp) || ctx.Err() != nil {
+			return err
+		}
+	}
+}
+
+// addUntilCaughtUp is add for a test that is not about a catch-up that gives up.
+func (c *addVoterCluster) addUntilCaughtUp(ctx context.Context, lead, i int) error {
+	return untilCaughtUp(ctx, func() error { return c.add(ctx, lead, i) })
+}
+
 // requestAdd is add without the wait. It returns once the replica is an
 // observer.
 func (c *addVoterCluster) requestAdd(ctx context.Context, lead, i int) *RequestState {
@@ -241,6 +260,62 @@ func TestAddNode_NewServerIsNonVotingUntilCaughtUp(t *testing.T) {
 	}
 }
 
+// panicOnceHandler is an application's log handler that panics at the first
+// record with message and drops everything else.
+type panicOnceHandler struct {
+	slog.Handler
+	message string
+	fired   *atomic.Bool
+}
+
+func (h panicOnceHandler) Enabled(context.Context, slog.Level) bool { return true }
+
+func (h panicOnceHandler) Handle(_ context.Context, r slog.Record) error {
+	if r.Message == h.message && h.fired.CompareAndSwap(false, true) {
+		panic("the log handler panics")
+	}
+	return nil
+}
+
+// TestAddNode_StepWorkerUnwindsAfterThePromotion makes the application's log
+// handler panic once the promotion is registered and in the log. The request
+// ends, and so does Host.Close, which waits for the call.
+func TestAddNode_StepWorkerUnwindsAfterThePromotion(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), addVoterWait)
+	defer cancel()
+	var fired atomic.Bool
+	installDefaultLogger(t, panicOnceHandler{
+		Handler: slog.DiscardHandler,
+		message: "new server caught up, promoting it to a voter",
+		fired:   &fired,
+	})
+	h := startLoneVoter(t)
+	standInReplica(t, h, 1, 2)
+	rs, err := h.RequestAddNode(ctx, 1, 2, "127.0.0.1:6002", 0)
+	if err != nil {
+		t.Fatalf("RequestAddNode: %v", err)
+	}
+	defer rs.Release()
+	// The entry is in the log, so a refusal must not be a definite one.
+	if err := resultOf(ctx, t, rs); err != nil && !MaybeApplied(err) {
+		t.Fatalf("the add = %v, want success or an error that may be applied", err)
+	}
+	if !fired.Load() {
+		t.Fatal("the step worker did not unwind")
+	}
+
+	closed := make(chan error, 1)
+	go func() { closed <- h.Close() }()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("Close still waits for the add")
+	}
+}
+
 // TestAddNode_SingleVoterKeepsItsLeadWhileItAddsASecond adds a second voter to
 // a shard that takes writes. Its one voter leads the same term throughout.
 func TestAddNode_SingleVoterKeepsItsLeadWhileItAddsASecond(t *testing.T) {
@@ -255,7 +330,7 @@ func TestAddNode_SingleVoterKeepsItsLeadWhileItAddsASecond(t *testing.T) {
 	c.join(1)
 
 	added := make(chan error, 1)
-	go func() { added <- c.add(ctx, 0, 1) }()
+	go func() { added <- c.addUntilCaughtUp(ctx, 0, 1) }()
 	cmd, err := kv.EncodePut([]byte("key"), []byte("value"))
 	if err != nil {
 		t.Fatalf("EncodePut: %v", err)
@@ -303,7 +378,7 @@ func TestAddNode_LeaderRestartsDuringCatchUp(t *testing.T) {
 	c.waitApplied(ctx, 1, 0)
 	requireRole(t, c.hosts[0], isObserver(2), "after the restart of the leader")
 
-	if err := c.add(ctx, 0, 1); err != nil {
+	if err := c.addUntilCaughtUp(ctx, 0, 1); err != nil {
 		t.Fatalf("the second add: %v", err)
 	}
 	requireRole(t, c.hosts[0], isVoter(2), "after the second add")
@@ -361,8 +436,11 @@ func TestAddNode_SecondCallGoesOnFromTheObserver(t *testing.T) {
 
 	// The index of the join is current, so a second join would be the change
 	// it guards and would be refused as a duplicate.
-	err = c.hosts[0].SyncRequestAddNodeWithIdentity(ctx, removeDataShard, 2, c.addrs[1],
-		c.hosts[1].NodeIdentity(), joined.ConfigChangeID)
+	// A catch-up that gives up changes no configuration, so the index stays good.
+	err = untilCaughtUp(ctx, func() error {
+		return c.hosts[0].SyncRequestAddNodeWithIdentity(ctx, removeDataShard, 2, c.addrs[1],
+			c.hosts[1].NodeIdentity(), joined.ConfigChangeID)
+	})
 	if err != nil {
 		t.Fatalf("the second add: %v", err)
 	}
@@ -425,7 +503,20 @@ func TestAddNode_StaleConfigChangeIndexAddsNothing(t *testing.T) {
 		return m.ConfigChangeID == before.ConfigChangeID && sameRoles(m, before)
 	}, "after the refused add")
 
-	if err := addAt(before.ConfigChangeID); err != nil {
+	index := before.ConfigChangeID
+	if err := untilCaughtUp(ctx, func() error {
+		err := addAt(index)
+		if errors.Is(err, ErrCatchUp) {
+			// The join of the call moved the index on; the next call names the
+			// current one.
+			now, readErr := h.ShardMembership(removeDataShard)
+			if readErr != nil {
+				return readErr
+			}
+			index = now.ConfigChangeID
+		}
+		return err
+	}); err != nil {
 		t.Fatalf("the add at the current index: %v", err)
 	}
 	requireRole(t, h, isVoter(2), "after the add")
@@ -580,7 +671,7 @@ func TestAddNode_NewVoterVotesAtOnce(t *testing.T) {
 	c.startFounders(ctx, 2)
 	c.join(2)
 	lead := c.leaderCtx(ctx, []int{0, 1})
-	if err := c.add(ctx, lead, 2); err != nil {
+	if err := c.addUntilCaughtUp(ctx, lead, 2); err != nil {
 		t.Fatalf("the add of a third voter: %v", err)
 	}
 	// A membership change takes effect on a replica when it learns that the
