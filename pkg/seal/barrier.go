@@ -1452,11 +1452,16 @@ func (b *Barrier) resolveInvocationBudget(ctx context.Context) {
 			}
 			return
 		}
-		slog.Error("AEAD invocation count for the loaded epoch is unrecoverable and the rotation "+
-			"that would restore a provable budget failed; encryption is now refused",
-			"epoch", b.epoch,
-			"error", err,
-		)
+		// The lock is held: err is named by its type, for the reason rotateLocked
+		// gives.
+		epoch, errorType := b.epoch, fmt.Sprintf("%T", err)
+		supervise.LogContained(func() {
+			slog.Error("AEAD invocation count for the loaded epoch is unrecoverable and the rotation "+
+				"that would restore a provable budget failed; encryption is now refused",
+				"epoch", epoch,
+				"error_type", errorType,
+			)
+		})
 	}
 
 	b.invocations.Seed(limit)
@@ -1644,14 +1649,20 @@ func (b *Barrier) Reset() error {
 
 	if b.invocations != nil {
 		if err := b.invocations.Reset(); err != nil {
-			slog.Warn("barrier reset but invocation counter reset failed; the next key will re-rotate earlier (fail-safe)",
-				"tracker", "invocation", "op", "reset", "error", err)
+			errorType := fmt.Sprintf("%T", err)
+			supervise.LogContained(func() {
+				slog.Warn("barrier reset but invocation counter reset failed; the next key will re-rotate earlier (fail-safe)",
+					"tracker", "invocation", "op", "reset", "error_type", errorType)
+			})
 		}
 	}
 	if b.nonceTracker != nil {
 		if err := b.nonceTracker.Clear(); err != nil {
-			slog.Warn("barrier reset but nonce tracker clear failed; stale nonces may be conservatively rejected (fail-safe)",
-				"tracker", "nonce", "op", "clear", "error", err)
+			errorType := fmt.Sprintf("%T", err)
+			supervise.LogContained(func() {
+				slog.Warn("barrier reset but nonce tracker clear failed; stale nonces may be conservatively rejected (fail-safe)",
+					"tracker", "nonce", "op", "clear", "error_type", errorType)
+			})
 		}
 	}
 
@@ -2384,7 +2395,7 @@ func (b *Barrier) decryptLocked(dst, ciphertext []byte, aead cipher.AEAD, alg Sy
 // A panic before the commit reports nothing.
 //
 // Concurrency note: Encrypt/encryptLocked (and Decrypt) acquire b.mu.RLock, and
-// Rotate holds b.mu.Lock for its full duration. No encryption can therefore
+// Rotate holds b.mu.Lock until the hook has returned. No encryption can therefore
 // observe the window between the epoch commit (step 2) and the tracker reset
 // (step 3); both happen under the exclusive write lock before any reader runs.
 //
@@ -2397,6 +2408,18 @@ func (b *Barrier) decryptLocked(dst, ciphertext []byte, aead cipher.AEAD, alg Sy
 // between a successful persist and the commit would leave the durable blob
 // describing an epoch this barrier never adopted.
 func (b *Barrier) Rotate(ctx context.Context) (uint64, error) {
+	newEpoch, hookErr, err := b.rotateAndReport(ctx)
+	if hookErr != nil {
+		// Built here, where b.mu is released: the hook's error may read the barrier.
+		return newEpoch, newVerifiedEpochHookError(newEpoch, hookErr)
+	}
+	return newEpoch, err
+}
+
+// rotateAndReport is the part of Rotate that holds the barrier's lock. It
+// rotates and hands the new epoch to BarrierConfig.VerifiedEpochHook. hookErr is
+// the hook's own error, which it does not format; err is the rotation's.
+func (b *Barrier) rotateAndReport(ctx context.Context) (newEpoch uint64, hookErr, err error) {
 	b.mu.Lock()
 	// Deferred, so a panic in a tracker or the hook cannot leave the lock held.
 	defer b.mu.Unlock()
@@ -2410,18 +2433,18 @@ func (b *Barrier) Rotate(ctx context.Context) (uint64, error) {
 			b.reportEpochDuringPanicLocked(b.epoch)
 		}
 	}()
-	newEpoch, err := b.rotateLocked(ctx)
+	newEpoch, err = b.rotateLocked(ctx)
 	returned = true
 	if err != nil {
-		return newEpoch, err
+		return newEpoch, nil, err
 	}
-	return newEpoch, b.reportVerifiedEpochLocked(newEpoch)
+	return newEpoch, b.reportVerifiedEpochLocked(newEpoch), nil
 }
 
 // reportVerifiedEpochLocked hands a committed epoch to
-// BarrierConfig.VerifiedEpochHook, when one is set, and returns its error
-// wrapped. The caller gets that error, so the record names only its type: its
-// text method may write to it, and two goroutines must not call it at once. The
+// BarrierConfig.VerifiedEpochHook, when one is set, and returns its error. The
+// caller of Rotate gets that error, so the record names only its type: its text
+// method may write to it, and two goroutines must not call it at once. The
 // caller must hold the exclusive write lock.
 func (b *Barrier) reportVerifiedEpochLocked(epoch uint64) error {
 	hook := b.config.VerifiedEpochHook
@@ -2430,7 +2453,7 @@ func (b *Barrier) reportVerifiedEpochLocked(epoch uint64) error {
 	}
 	if err := hook(epoch); err != nil {
 		logVerifiedEpochHookError(epoch, "error_type", fmt.Sprintf("%T", err))
-		return &verifiedEpochHookError{epoch: epoch, err: err}
+		return err
 	}
 	return nil
 }
@@ -2446,17 +2469,31 @@ func logVerifiedEpochHookError(epoch uint64, key string, value any) {
 }
 
 // verifiedEpochHookError is the error of BarrierConfig.VerifiedEpochHook as
-// Rotate returns it. It builds its text when it is asked for it, not under the
-// barrier's lock: the text method of err may read the barrier.
+// Rotate returns it. Its text is fixed when it is built, so any number of
+// goroutines may read it at once, whatever the text method of err does.
 type verifiedEpochHookError struct {
-	epoch uint64
-	err   error
+	text string
+	err  error
+}
+
+// newVerifiedEpochHookError returns the error for a rotation to epoch whose hook
+// returned err. It calls the text method of err once, on the calling goroutine,
+// which must not hold the barrier's lock. The rotation stands whatever that
+// method does: when it panics, the text names the type of err instead.
+func newVerifiedEpochHookError(epoch uint64, err error) (e *verifiedEpochHookError) {
+	const failed = "quicraft/seal: rotated to epoch %d, but the verified epoch hook failed: "
+	e = &verifiedEpochHookError{text: fmt.Sprintf(failed+"%T", epoch, err), err: err}
+	// fmt puts a panic of the method into the text, but passes one on whose value
+	// panics as well when it is formatted.
+	defer func() { _ = recover() }()
+	e.text = fmt.Sprintf(failed+"%v", epoch, err)
+	return e
 }
 
 // Error returns the epoch the barrier rotated to and the text of the hook's
 // error.
 func (e *verifiedEpochHookError) Error() string {
-	return fmt.Sprintf("quicraft/seal: rotated to epoch %d, but the verified epoch hook failed: %v", e.epoch, e.err)
+	return e.text
 }
 
 // Unwrap returns the hook's error.
@@ -2499,10 +2536,9 @@ func (b *Barrier) reportEpochDuringPanicLocked(epoch uint64) {
 // Its records go through supervise.LogContained: the log handler is the
 // embedder's code, and under the lock its panic or its use of the barrier must
 // not reach the caller. So is the text method of an error: this method calls
-// none. An error only the record gets is logged as itself, and the log handler
-// formats it; one the caller gets as well is named by its type, because two
-// goroutines must not format it at once. The caller must hold the exclusive
-// write lock.
+// none, and its records name an error by its type. The embedder may use the same
+// value elsewhere, and two goroutines must not format it at once. The caller
+// must hold the exclusive write lock.
 func (b *Barrier) rotateLocked(ctx context.Context) (uint64, error) {
 	if b.state != barrierUnsealed {
 		return 0, ErrBarrierSealed
@@ -2658,17 +2694,19 @@ func (b *Barrier) rotateLocked(ctx context.Context) (uint64, error) {
 	// caller does not retry into yet another rotation.
 	if b.invocations != nil {
 		if rerr := b.invocations.Reset(); rerr != nil {
+			errorType := fmt.Sprintf("%T", rerr)
 			supervise.LogContained(func() {
 				slog.Warn("key rotated but invocation counter reset failed; new key will re-rotate earlier (fail-safe)",
-					"from_epoch", oldEpoch, "to_epoch", newEpoch, "tracker", "invocation", "op", "reset", "error", rerr)
+					"from_epoch", oldEpoch, "to_epoch", newEpoch, "tracker", "invocation", "op", "reset", "error_type", errorType)
 			})
 		}
 	}
 	if b.nonceTracker != nil {
 		if cerr := b.nonceTracker.Clear(); cerr != nil {
+			errorType := fmt.Sprintf("%T", cerr)
 			supervise.LogContained(func() {
 				slog.Warn("key rotated but nonce tracker clear failed; stale nonces may be conservatively rejected (fail-safe)",
-					"from_epoch", oldEpoch, "to_epoch", newEpoch, "tracker", "nonce", "op", "clear", "error", cerr)
+					"from_epoch", oldEpoch, "to_epoch", newEpoch, "tracker", "nonce", "op", "clear", "error_type", errorType)
 			})
 		}
 	}
