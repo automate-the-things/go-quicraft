@@ -130,6 +130,16 @@ func contractMTLSHost(t *testing.T, files testpki.Files, addr string) *NodeHost 
 // contractSteadyID is the replica contractCluster.leader makes the leader.
 const contractSteadyID = 1
 
+// contractStartupStep fails the test when the startup deadline of ctx passed
+// during step. NewNodeHost and StartReplica take no context, so a step that
+// overran is found when it returns.
+func contractStartupStep(ctx context.Context, t *testing.T, step string) {
+	t.Helper()
+	if err := ctx.Err(); err != nil {
+		t.Fatalf("cluster startup passed its deadline during %s: %v", step, err)
+	}
+}
+
 // newContractCluster starts a three-replica shard whose leader keeps its
 // office however slow the machine is. A leader cut off from its followers
 // steps down after its own election timeout, and replica contractSteadyID
@@ -152,6 +162,7 @@ func newContractCluster(ctx context.Context, t *testing.T) *contractCluster {
 		c.sms[id] = &recordingSM{}
 		members[id] = nh.RaftAddress()
 		identities[id] = nh.NodeIdentity()
+		contractStartupStep(ctx, t, fmt.Sprintf("the creation of NodeHost %d", id))
 	}
 	for id, nh := range c.hosts {
 		rec := c.sms[id]
@@ -176,6 +187,7 @@ func newContractCluster(ctx context.Context, t *testing.T) *contractCluster {
 				t.Errorf("StopShard on replica %d at the end of the test: %v", id, err)
 			}
 		})
+		contractStartupStep(ctx, t, fmt.Sprintf("StartReplica %d", id))
 	}
 	return c
 }
@@ -280,6 +292,9 @@ func TestContract_ProposeCopiesCommand(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Propose %d: %v", i, err)
 		}
+		// Whatever ends the test, also a failure before this result is
+		// awaited. Release may be called again after awaitResult.
+		t.Cleanup(rs.Release)
 		for j := range buf {
 			buf[j] = 0xFF
 		}
@@ -466,6 +481,9 @@ func TestContract_RequestSnapshotAsync(t *testing.T) {
 		t.Fatalf("repeat snapshot: result %v, want Rejected", r)
 	}
 	if rs, err := nh.RequestSnapshot(contractShardID, SnapshotOption{Exported: true}, contractTimeout); !errors.Is(err, ErrDirNotExist) || rs != nil {
+		if rs != nil {
+			rs.Release()
+		}
 		t.Fatalf("exported snapshot without a path: %v, %v, want a nil RequestState and ErrDirNotExist", rs, err)
 	}
 	if err := contractPropose(nh, []byte("y")); err != nil {
@@ -615,6 +633,7 @@ func TestContract_StopShardEndsRequests(t *testing.T) {
 			if err != nil {
 				t.Fatalf("%s: %v", what, err)
 			}
+			t.Cleanup(rs.Release)
 			async = append(async, pending{what, rs, want})
 		}
 		rs, err := nh.RequestAddNonVoting(contractShardID, 2, "localhost:9998", 0, contractTimeout)
@@ -695,6 +714,7 @@ func TestContract_StopShardEndsRead(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadIndex on the cut-off leader: %v", err)
 	}
+	defer rs.Release()
 	if err := nh.StopShard(contractShardID); err != nil {
 		t.Fatalf("StopShard on the leader: %v", err)
 	}
