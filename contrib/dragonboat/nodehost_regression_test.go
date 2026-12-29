@@ -1309,9 +1309,9 @@ func TestRegisterSessionResult_NotReadyFollowsLookup(t *testing.T) {
 
 // A registration the host answered with ErrShardNotReady is RequestDropped
 // while its shard runs, and RequestTerminated once the shard stopped or the
-// host closed. The stop that removes the engine's node between the
-// registration's two lookups cannot be ordered from here, so the test passes
-// the error in and lets a real host answer the second lookup.
+// host closed. The test passes the error in and lets a real host answer the
+// second lookup; TestProposeSession_StopInsideRegistration reads the result
+// from ResultC.
 func TestRegisterSessionResult_NotReadyOnRealHost(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -1331,6 +1331,48 @@ func TestRegisterSessionResult_NotReadyOnRealHost(t *testing.T) {
 			}
 			if r := nh.registrationFailure(1, quicraft.ErrShardNotReady); !r.Terminated() {
 				t.Fatalf("after %s: got %v, want RequestTerminated", tc.name, r.code)
+			}
+		})
+	}
+}
+
+// A shard that stops inside a registration, after ProposeSession found it,
+// delivers RequestTerminated through the RequestState; a shard that still runs
+// delivers RequestDropped. The test takes ProposeSession's register path with
+// a register function that stops the shard on the real host and then returns
+// the engine's ErrShardNotReady, so the order needs no sleep.
+func TestProposeSession_StopInsideRegistration(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		stop func(nh *NodeHost) error
+		want RequestResultCode
+	}{
+		{"StopShard", func(nh *NodeHost) error { return nh.StopShard(1) }, RequestTerminated},
+		{"shard runs", func(*NodeHost) error { return nil }, RequestDropped},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			nh := newTestNodeHost(t)
+			startTestShard(t, nh, 1, 1)
+			session := dbClient.NewSession(1, nil)
+			session.PrepareForRegister()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			rs := nh.registerAsync(ctx, cancel, session,
+				func(context.Context, *quicraft.Session) (*quicraft.Session, error) {
+					if err := tc.stop(nh); err != nil {
+						t.Errorf("%s: %v", tc.name, err)
+					}
+					return nil, quicraft.ErrShardNotReady
+				})
+			defer rs.Release()
+
+			select {
+			case r := <-rs.ResultC():
+				if r.code != tc.want {
+					t.Fatalf("ResultC delivered %v, want %v", r.code, tc.want)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("ResultC delivered no result")
 			}
 		})
 	}
