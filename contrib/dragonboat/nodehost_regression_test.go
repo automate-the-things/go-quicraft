@@ -1245,15 +1245,136 @@ func TestStopShard_SnapshotWrapperKeepsAborted(t *testing.T) {
 // code for a refused session, not the generic RequestAborted.
 func TestTranslateResultCode_RegisterSessionRefused(t *testing.T) {
 	refused := &quicraft.SessionError{ClientID: 7, Op: "register", Err: quicraft.ErrInvalidOperation}
-	if got := registerSessionResult(refused).code; got != RequestRejected {
+	if got := registerSessionResult(refused, nil).code; got != RequestRejected {
 		t.Fatalf("refused registration: got %v, want RequestRejected", got)
 	}
-	if got := registerSessionResult(quicraft.ErrTimeout).code; got != RequestTimeout {
+	if got := registerSessionResult(quicraft.ErrTimeout, nil).code; got != RequestTimeout {
 		t.Fatalf("registration timeout: got %v, want RequestTimeout", got)
 	}
 	other := &quicraft.SessionError{ClientID: 7, Op: "close", Err: quicraft.ErrInvalidOperation}
-	if got := registerSessionResult(other).code; got == RequestRejected {
+	if got := registerSessionResult(other, nil).code; got == RequestRejected {
 		t.Fatalf("a close error is not a refused registration: got %v", got)
+	}
+}
+
+// A session registration that reaches its shard only after the shard stopped
+// is reported as RequestTerminated, like one the stop finds in flight.
+// ProposeSession registers in a goroutine of its own, after it has found the
+// shard; the test makes the goroutine's two calls once StopShard returned.
+func TestRegisterSessionResult_ShardStoppedBeforeRegistration(t *testing.T) {
+	nh := newTestNodeHost(t)
+	startTestShard(t, nh, 1, 1)
+	session := dbClient.NewSession(1, nil)
+	session.PrepareForRegister()
+	if err := nh.StopShard(1); err != nil {
+		t.Fatalf("StopShard: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err := nh.host.RegisterSession(ctx, session.Inner())
+	if !errors.Is(err, quicraft.ErrShardNotFound) {
+		t.Fatalf("RegisterSession on a stopped shard: %v, want ErrShardNotFound", err)
+	}
+	if r := registerSessionResult(err, nil); !r.Terminated() {
+		t.Fatalf("registration on a stopped shard: got %v, want RequestTerminated", r.code)
+	}
+	// Only a registration reads the error this way.
+	if got := translateResultCode(err); got != RequestAborted {
+		t.Fatalf("translateResultCode(ErrShardNotFound) = %v, want RequestAborted", got)
+	}
+}
+
+// ErrShardNotReady is RequestTerminated only when the second lookup says that
+// the shard or the host stopped; the lookup changes no other error's code.
+func TestRegisterSessionResult_NotReadyFollowsLookup(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		err, lookupErr error
+		want           RequestResultCode
+	}{
+		{"not ready, shard runs", quicraft.ErrShardNotReady, nil, RequestDropped},
+		{"not ready, shard stopped", quicraft.ErrShardNotReady, quicraft.ErrShardNotFound, RequestTerminated},
+		{"not ready, host closed", quicraft.ErrShardNotReady, quicraft.ErrClosed, RequestTerminated},
+		{"not ready, lookup failed otherwise", quicraft.ErrShardNotReady, quicraft.ErrTimeout, RequestDropped},
+		{"no leader, shard stopped", quicraft.ErrNotLeader, quicraft.ErrShardNotFound, RequestDropped},
+		{"timeout, host closed", quicraft.ErrTimeout, quicraft.ErrClosed, RequestTimeout},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := registerSessionResult(tc.err, tc.lookupErr).code; got != tc.want {
+				t.Fatalf("registerSessionResult(%v, %v) = %v, want %v", tc.err, tc.lookupErr, got, tc.want)
+			}
+		})
+	}
+}
+
+// A registration the host answered with ErrShardNotReady is RequestDropped
+// while its shard runs, and RequestTerminated once the shard stopped or the
+// host closed. The test passes the error in and lets a real host answer the
+// second lookup; TestProposeSession_StopInsideRegistration reads the result
+// from ResultC.
+func TestRegisterSessionResult_NotReadyOnRealHost(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		stop func(nh *NodeHost) error
+	}{
+		{"StopShard", func(nh *NodeHost) error { return nh.StopShard(1) }},
+		{"Close", func(nh *NodeHost) error { nh.Close(); return nil }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			nh := newTestNodeHost(t)
+			startTestShard(t, nh, 1, 1)
+			if r := nh.registrationFailure(1, quicraft.ErrShardNotReady); !r.Dropped() {
+				t.Fatalf("on a running shard: got %v, want RequestDropped", r.code)
+			}
+			if err := tc.stop(nh); err != nil {
+				t.Fatalf("%s: %v", tc.name, err)
+			}
+			if r := nh.registrationFailure(1, quicraft.ErrShardNotReady); !r.Terminated() {
+				t.Fatalf("after %s: got %v, want RequestTerminated", tc.name, r.code)
+			}
+		})
+	}
+}
+
+// A shard that stops inside a registration, after ProposeSession found it,
+// delivers RequestTerminated through the RequestState; a shard that still runs
+// delivers RequestDropped. The test takes ProposeSession's register path with
+// a register function that stops the shard on the real host and then returns
+// the engine's ErrShardNotReady, so the order needs no sleep.
+func TestProposeSession_StopInsideRegistration(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		stop func(nh *NodeHost) error
+		want RequestResultCode
+	}{
+		{"StopShard", func(nh *NodeHost) error { return nh.StopShard(1) }, RequestTerminated},
+		{"shard runs", func(*NodeHost) error { return nil }, RequestDropped},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			nh := newTestNodeHost(t)
+			startTestShard(t, nh, 1, 1)
+			session := dbClient.NewSession(1, nil)
+			session.PrepareForRegister()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			rs := nh.registerAsync(ctx, cancel, session,
+				func(context.Context, *quicraft.Session) (*quicraft.Session, error) {
+					if err := tc.stop(nh); err != nil {
+						t.Errorf("%s: %v", tc.name, err)
+					}
+					return nil, quicraft.ErrShardNotReady
+				})
+			defer rs.Release()
+
+			select {
+			case r := <-rs.ResultC():
+				if r.code != tc.want {
+					t.Fatalf("ResultC delivered %v, want %v", r.code, tc.want)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("ResultC delivered no result")
+			}
+		})
 	}
 }
 
