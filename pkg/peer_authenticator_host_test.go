@@ -32,11 +32,6 @@ import (
 	"github.com/jeremyhahn/go-quicraft/test/testpki"
 )
 
-func init() {
-	hostOptionsNeutralToDurability["WithPeerAuthenticator"] =
-		"refuses unauthenticated peers; it does not change what a quorum persists"
-}
-
 // keyAuthenticator is a hook of the second peer-verification version with the
 // standard library only. A request is the role of its sender and a random
 // context. An authenticator is a signature, under a key every host shares,
