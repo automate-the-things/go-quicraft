@@ -23,7 +23,7 @@ import "crypto/tls"
 //
 // The list is a set: crypto/tls ignores its order and prefers groups by an
 // order of its own, in which both hybrids here come before every classical
-// group. The order below is for the reader.
+// group. The order below is the one docs/SPEC.md pq-key-exchange names.
 //
 // X25519MLKEM768 is the hybrid of RFC 10024
 // (pinned; docs/references/), X25519 combined with the FIPS 203 ML-KEM-768

@@ -226,16 +226,25 @@ func TestNoEmbeddedKVDependency(t *testing.T) {
 	}
 }
 
-// shamirShareUsersInEngine returns the non-test files of the host package
+// shamirImportersInEngine returns the non-test files of the host package
 // (directly in pkgDir), the engine's internal packages and the log store that
-// import the Shamir package or name the type of package seal that carries
-// shares.
-func shamirShareUsersInEngine(t *testing.T, pkgDir string) []string {
+// import the Shamir package.
+func shamirImportersInEngine(t *testing.T, pkgDir string) []string {
 	t.Helper()
 	found := mustLibraryImportersOf(t, pkgDir, false, shamirImportPath)
-	found = append(found, sealSharesUsersOf(t, pkgDir, false)...)
 	for _, dir := range []string{"internal", "logdb"} {
 		found = append(found, mustLibraryImportersOf(t, filepath.Join(pkgDir, dir), true, shamirImportPath)...)
+	}
+	return found
+}
+
+// shamirShareUsersInEngine returns the files of shamirImportersInEngine, and
+// those in the same directories that name the type of package seal that
+// carries shares.
+func shamirShareUsersInEngine(t *testing.T, pkgDir string) []string {
+	t.Helper()
+	found := append(shamirImportersInEngine(t, pkgDir), sealSharesUsersOf(t, pkgDir, false)...)
+	for _, dir := range []string{"internal", "logdb"} {
 		found = append(found, sealSharesUsersOf(t, filepath.Join(pkgDir, dir), true)...)
 	}
 	return found
