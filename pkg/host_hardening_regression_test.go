@@ -239,7 +239,9 @@ func TestShardHealth_DerivesLiveState(t *testing.T) {
 	}
 	ns := testLoadNode(h, shardID)
 
-	// No leader known yet.
+	// No leader known. The store waits for the shard's own election, whose
+	// report would otherwise overwrite it.
+	waitForLeaderReport(t, h, shardID)
 	ns.leaderID.Store(0)
 	if got := h.buildShardInfo(ns).Health; got != ShardNoLeader {
 		t.Errorf("health with no leader = %v, want ShardNoLeader", got)

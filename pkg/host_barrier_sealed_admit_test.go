@@ -22,8 +22,9 @@ type sealedAdmitCall struct {
 	call func(ctx context.Context) error
 }
 
-// sealedAdmitCalls lists every client entry point the sealed admit check
-// covers. session is a registered session on shard 1.
+// sealedAdmitCalls lists the client entry points the sealed admit check
+// covers, except QueryRaftLog, which queryraftlog_gate_test.go checks, and the
+// variants that share a listed call's check. session is a registered session on shard 1.
 func sealedAdmitCalls(h *Host, session *Session) []sealedAdmitCall {
 	return []sealedAdmitCall{
 		{"Propose", func(ctx context.Context) error {
@@ -90,8 +91,8 @@ func sealedAdmitCalls(h *Host, session *Session) []sealedAdmitCall {
 	}
 }
 
-// assertSealedAdmitRefusals seals the barrier, checks that every client entry
-// point refuses with ErrBarrierSealed, then unseals and checks that the shard
+// assertSealedAdmitRefusals seals the barrier, checks that every entry point
+// of sealedAdmitCalls refuses with ErrBarrierSealed, then unseals and checks that the shard
 // accepts work again: a proposal commits, a linearizable read is served, and
 // no entry point still reports the barrier sealed.
 func assertSealedAdmitRefusals(t *testing.T, h *Host, barrier *testHostBarrier) {
@@ -134,7 +135,7 @@ func assertSealedAdmitRefusals(t *testing.T, h *Host, barrier *testHostBarrier) 
 	}
 }
 
-// TestSealedHostBarrier_RefusesClientWork checks every client entry point returns ErrBarrierSealed while the host barrier is sealed, and serves once unsealed.
+// TestSealedHostBarrier_RefusesClientWork checks every entry point of sealedAdmitCalls returns ErrBarrierSealed while the host barrier is sealed, and serves once unsealed.
 func TestSealedHostBarrier_RefusesClientWork(t *testing.T) {
 	barrier := newTestHostBarrier(1)
 	h, err := NewHost(testHostConfig(t), WithMemoryLogDB(), WithoutTransport(), WithBarrier(barrier))

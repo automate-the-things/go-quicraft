@@ -387,7 +387,7 @@ func TestSoak_RollingRestartUnderLoad(t *testing.T) {
 			time.Since(catchStart).Round(time.Millisecond), recorder.completed())
 		rounds++
 
-		// Track the longest window with no committed operation. A stall
+		// Track the current window with no completed operation. A stall
 		// bounded by an election is CORRECT -- Raft cannot commit without a
 		// leader, so demanding progress in every single round would assert
 		// more than the protocol promises. What must not happen is a stall
@@ -496,7 +496,7 @@ func waitForCatchUp(t *testing.T, cluster *testCluster, shardID uint64, idx, lea
 			return self.LastApplied >= leader.LastApplied
 		}
 		if leader.LastApplied < baseline+minProgress {
-			// The cluster has not committed anything since the restart. Being
+			// The leader has not advanced by minProgress since the baseline. Being
 			// level with a stationary leader is not being caught up.
 			return false
 		}

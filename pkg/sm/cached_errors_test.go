@@ -23,8 +23,8 @@ import (
 // TestNewCachedDiskStateMachine_TypedErrors pins the typed errors documented
 // in docs/state-machines/api.md for NewCachedDiskStateMachine: a
 // *CacheMaxEntriesError carrying the rejected value when MaxEntries is not
-// positive, an *InvalidCacheConfigError with its Reason when ExtractKV is nil,
-// and the MaxEntries check taking precedence when both fields are bad.
+// positive, and an *InvalidCacheConfigError with its Reason when ExtractKV is
+// nil. It also pins that the MaxEntries check wins when both fields are bad.
 func TestNewCachedDiskStateMachine_TypedErrors(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -81,8 +81,8 @@ func TestNewCachedDiskStateMachine_TypedErrors(t *testing.T) {
 }
 
 // TestCachedDiskStateMachine_GetHashNonHasherTypedError pins that GetHash on
-// an inner store that does not implement Hasher returns hash 0 and an
-// *InvalidCacheConfigError, as docs/state-machines/api.md documents.
+// an inner store that does not implement Hasher returns the
+// *InvalidCacheConfigError docs/state-machines/api.md documents, and hash 0.
 func TestCachedDiskStateMachine_GetHashNonHasherTypedError(t *testing.T) {
 	inner := newTrackingDiskStateMachine()
 	if _, ok := any(inner).(Hasher); ok {

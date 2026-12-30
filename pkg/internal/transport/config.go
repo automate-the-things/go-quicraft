@@ -475,6 +475,12 @@ type Config struct {
 	// line. It must be bounded and non-blocking. Nil is a no-op.
 	OnPeerRefused func(remote string, err error)
 
+	// AdmissionCheck, when set, is asked for every new inbound connection
+	// before its TLS handshake starts; an error, a panic or a runtime.Goexit
+	// refuses the connection (see admission.go). Nil admits every address to
+	// the handshake.
+	AdmissionCheck config.AdmissionCheck
+
 	// EventListener holds optional event callbacks for connection and
 	// snapshot lifecycle events. May be nil.
 	EventListener *config.EventListener

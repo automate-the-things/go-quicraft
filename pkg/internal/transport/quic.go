@@ -529,6 +529,9 @@ type QUICTransport struct {
 	// lastIdentityMismatchLog rate-limits dropIdentityMismatch's warning.
 	lastIdentityMismatchLog atomic.Int64
 
+	// lastAdmissionCheckLog rate-limits runAdmissionCheck's error line.
+	lastAdmissionCheckLog atomic.Int64
+
 	// dialRefusals holds, per dialRefusalKey, the last dial refused by the
 	// identity pin (dialRefusal), so it is not re-dialed within
 	// dialRefusalCooldown. Expired entries are swept on the cleanup tick
@@ -786,6 +789,9 @@ func (t *QUICTransport) Start() error {
 
 	t.quicTr = &quic.Transport{
 		Conn: udpConn,
+	}
+	if t.cfg.AdmissionCheck != nil {
+		t.quicTr.ConnContext = t.admitConnection
 	}
 
 	// The revocation checker's first CRL load completes before the listener

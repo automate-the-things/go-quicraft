@@ -141,7 +141,7 @@ func TestFromString_RejectsAnAliasForAnUndescribedMode(t *testing.T) {
 }
 
 // TestMode_UnknownValueGuaranteesNothing pins the answer an out-of-range Mode
-// gives, which the Mode doc comment relies on and which nothing tested.
+// gives, which the Mode doc comment relies on.
 //
 // Mode is an open uint8, so this is the state a value decoded from
 // configuration or a wire field lands in when it does not name a real mode. All

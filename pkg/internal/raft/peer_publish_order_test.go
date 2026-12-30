@@ -80,7 +80,7 @@ func TestPeer_PublishMembershipOrder_RoleBeforeSnapshot(t *testing.T) {
 // TestPeer_PublishMembershipOrder_ConcurrentReader checks the order as a
 // concurrent reader sees it: while a membership listing the replica as a
 // witness is published, the refusal is set. The writer clears the refusal
-// only after it has published a voter membership again, as checkSelfRole
+// only after it has published a voter membership again, as syncRaftRemotes
 // does, so a reader that finds the same witness snapshot on both sides of a
 // clear flag has seen the snapshot published ahead of the refusal.
 func TestPeer_PublishMembershipOrder_ConcurrentReader(t *testing.T) {

@@ -24,7 +24,7 @@ import (
 )
 
 // This package is a witness for other packages' tests, so a defect in it is
-// invisible where it is used: a parser that reported the wrong mapping, or none,
+// invisible where it is used: a parser that reported no mapping
 // would make every freeze assertion SKIP and every one of them would still read
 // as a pass. These tests exist so that cannot happen quietly.
 
@@ -83,9 +83,9 @@ func TestProtectionOf_ReportsTheRealProtections(t *testing.T) {
 	}
 }
 
-// TestProtectionOf_RefusesWhatItCannotAnswer pins the two "cannot answer" paths
-// as ERRORS rather than as a permissive default. A version that returned the
-// zero Protection for an unknown address would report ReadOnly()==false, which a
+// TestProtectionOf_RefusesWhatItCannotAnswer pins that a nil and an empty slice
+// are ERRORS rather than a permissive default. A version that returned the
+// zero Protection for them would report ReadOnly()==false, which a
 // consumer reads as "this was not frozen" — a false failure that looks exactly
 // like a real one.
 func TestProtectionOf_RefusesWhatItCannotAnswer(t *testing.T) {
@@ -93,8 +93,8 @@ func TestProtectionOf_RefusesWhatItCannotAnswer(t *testing.T) {
 	if err == nil {
 		t.Fatal("an empty slice has no mapping to report; it must be an error")
 	}
-	// The refusal is its own error, distinguishable from a wrapped read or
-	// parse failure of the maps file.
+	// The refusal is its own error, distinguishable from a wrapped open or
+	// scan failure of the maps file.
 	if errors.Unwrap(err) != nil {
 		t.Fatalf("the empty-slice refusal wraps nothing; got %v", errors.Unwrap(err))
 	}

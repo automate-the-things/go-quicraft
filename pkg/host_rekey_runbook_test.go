@@ -138,7 +138,7 @@ func syncReadRetry(ctx context.Context, t *testing.T, h *Host, shardID uint64) [
 
 // copyTreeExceptSnapshotData copies every directory and regular file under
 // src to dst except snapshot data files, which the runbook re-encrypts with
-// ReencryptSnapshotFile instead of copying.
+// ReencryptSnapshotFileSized instead of copying.
 func copyTreeExceptSnapshotData(t *testing.T, src, dst string) {
 	t.Helper()
 	err := filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
@@ -167,8 +167,8 @@ func copyTreeExceptSnapshotData(t *testing.T, src, dst string) {
 	}
 }
 
-// assertReencryptLeftSource reports each file Reencrypt or
-// ReencryptSnapshotFile removed, changed or created in a source directory,
+// assertReencryptLeftSource reports each file ReencryptSized or
+// ReencryptSnapshotFileSized removed, changed or created in a source directory,
 // which the runbook requires them to leave untouched.
 func assertReencryptLeftSource(t *testing.T, name string, before, after map[string]string) {
 	t.Helper()
@@ -206,7 +206,7 @@ func rekeyRunbookSnapFn(nodeDir, newNode string, src, dst Barrier, calls *int) w
 // TestRekeyRunbook_NewBarrierServesOldBarrierRefuses runs the documented
 // root-key compromise runbook (docs/seal-barrier/user.md, "Respond to a key
 // compromise") against a real Host: data written under barrier A, copied
-// with waldb.Reencrypt and ReencryptSnapshotFile under barrier B, is served
+// with waldb.ReencryptSized and ReencryptSnapshotFileSized under barrier B, is served
 // by a Host on B and is unreadable under A, and the original directories are
 // left as they were.
 func TestRekeyRunbook_NewBarrierServesOldBarrierRefuses(t *testing.T) {

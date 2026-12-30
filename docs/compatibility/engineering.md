@@ -603,28 +603,39 @@ reachable. The base is read with
 `go.mod` pins with a `tool` directive and the script builds into a temporary
 directory. Nothing is installed on the host.
 
-| Base tag | An incompatible change |
-|---|---|
-| none reachable | nothing to compare; reported, passes |
-| major 0 | printed, passes |
-| major 1 or higher, a `v1.0.0-rc.N` tag included | fails, unless the major in `VERSION` is above the base's major, or the change is approved (below) |
+| Base tag | `VERSION` | An incompatible change |
+|---|---|---|
+| none reachable | any | nothing to compare; reported, passes |
+| major 0 | any | printed, passes |
+| a pre-release up to v1.1.0, such as `v1.1.0-rc.1` | a pre-release up to v1.1.0, such as `1.1.0-rc.2` | printed, passes |
+| any other combination | | fails, unless the major in `VERSION` is above the base's major, or the change is approved (below) |
 
-An approved change is one line of `scripts/api-approved.txt`:
-`<base tag> <package> <apidiff line>`, for a change the owner approved before
-v1.1.0, the first stable version (#1706 adds `LogDB.RelocateNode` against
-v1.0.0-rc.2). A line applies only against its own base tag and only while
-`VERSION` and that tag are both pre-releases of a version up to and including
-v1.1.0, such as `1.1.0-rc.1` against `v1.0.0-rc.2`. A final version honours
-none, nor does a pre-release of a later version such as `1.1.1-rc.1`, and the
-next tag retires the line. A line for the current base that apidiff no longer
-reports fails the gate, so the list cannot outlive its change.
+The exported API is stable from v1.1.0, the first stable version. A pre-release
+up to v1.1.0 is one of 1.0.x or of 1.1.0 itself. The gate fails as soon as either
+side is past that: `1.1.0` against `v1.1.0-rc.1`, and `1.1.1` or `1.1.1-rc.1`
+against `v1.1.0`. A comparison that could not run exits 2 in every row, and so
+does a `VERSION` or a base that is not `MAJOR.MINOR.PATCH` with an optional
+pre-release or build part, whether or not the API changed. The `VERSION` file is
+that one line: a NUL byte or a second newline in it also exits 2, and the newline
+at its end may be missing. The base is the exact name of a tag, with its `v`; a
+branch or a commit is refused with exit 2, and where a tag and a branch have the
+same name the tag is compared.
+
+An approval is for a security fix that has no compatible form and that the
+project owner approved. It is one line of `scripts/api-approved.txt`:
+`<base tag> <package> <apidiff line>`. A line applies only against its own base
+tag, so the next tag retires it. A line for the current base that apidiff does
+not report fails the gate, whatever `VERSION` is, so the list cannot outlive its
+change. The release notes name the break, the reason and what to use instead.
 
 A removed public package is an incompatible change, and a new one is a
 compatible change. `test/buildgates/api_check_test.go` runs the gate on a
-temporary module with a planted removal and proves the major 0 and major 1 rows
-with the bases `v0.23.0-alpha` and `v1.0.0`, and the rule for approved changes
-with candidate and stable versions up to and after v1.1.0. The row with no
-reachable tag has no test.
+temporary module with a planted removal and proves the major 0 row with the base
+`v0.23.0-alpha`, the new major with `v1.0.0`, and the last two rows with
+candidate and stable versions on both sides of v1.1.0, with and without an
+approval. It also proves the row with no reachable tag, the refusal of a
+malformed version, and that an approval for one of two removals leaves the other
+one blocked.
 
 ## Identities and session policy across a restart
 
@@ -681,7 +692,7 @@ records a policy for it.
 | `pkg/logdb/waldb/legacy_04x_format_test.go`, `gap_hardening_test.go`, `db_test.go` | retired and unknown payload-type bytes fail replay with `ErrUnknownPayloadType` |
 | `pkg/logdb/waldb/retired_test.go` | the `RETIRED` registry is 16 bytes per replica and a malformed one is refused |
 | `pkg/proto`, `pkg/internal/transport`, `pkg/logdb/waldb`, `pkg/internal/engine`, `pkg/seal`, `pkg`: `golden_test.go` (`golden_artifact_test.go` in `pkg`, and `log_hold_test.go` in `waldb` for the log hold record) | every layout in [Pinned layouts](#pinned-layouts-and-their-golden-fixtures) decodes from its fixture field for field and re-encodes to it byte for byte |
-| `test/buildgates/api_check_test.go` | the exported-API gate fails on a planted removal when the base has major 1 or higher, and passes for a new major or a base of major 0 |
+| `test/buildgates/api_check_test.go` | the exported-API gate prints a planted removal and passes while `VERSION` and the base are pre-releases up to v1.1.0, or when the base has major 0; otherwise fails on it, unless `VERSION` is a new major or the removal is approved against that base |
 
 A layout change updates the golden encodings in the same commit; a golden
 change with no layout change is a defect.

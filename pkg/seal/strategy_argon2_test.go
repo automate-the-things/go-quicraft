@@ -28,10 +28,21 @@ import (
 // deriver is not compiled into a FIPS build (kdf_argon2.go); the cross-KDF cases
 // additionally need two different KDFs to cross between. The constructor itself
 // exists in both builds — the FIPS-side contract is pinned by
-// strategy_params_api_fips_test.go.
+// strategy_params_api_fips_test.go. When this build runs in FIPS mode the
+// constructor refuses Argon2id with ErrKDFNotFIPSApproved, and each test expects
+// that and checks the part of its claim that the approved KDF can carry.
 
 func TestNewSoftwareStrategyWithParams_Valid(t *testing.T) {
 	s, err := NewSoftwareStrategyWithParams(context.Background(), []byte("test"), 1, 64*1024, 2)
+	if FIPSEnabled() {
+		if !errors.Is(err, ErrKDFNotFIPSApproved) {
+			t.Fatalf("NewSoftwareStrategyWithParams in FIPS mode = %v, want ErrKDFNotFIPSApproved", err)
+		}
+		if s != nil {
+			t.Fatal("a refused constructor returned a strategy")
+		}
+		return
+	}
 	if err != nil {
 		t.Fatalf("NewSoftwareStrategyWithParams returned unexpected error: %v", err)
 	}
@@ -56,6 +67,13 @@ func TestSoftwareStrategy_CrossKDFUnseal_FIPSMismatch(t *testing.T) {
 
 	// Seal with Argon2id (custom params: time=1, memory=64KB, threads=1).
 	argon2Strategy, err := NewSoftwareStrategyWithParams(context.Background(), passphrase, 1, 64*1024, 1)
+	if FIPSEnabled() {
+		if !errors.Is(err, ErrKDFNotFIPSApproved) {
+			t.Fatalf("NewSoftwareStrategyWithParams in FIPS mode = %v, want ErrKDFNotFIPSApproved", err)
+		}
+		assertArgon2idBlobRefusedUnderFIPS(t, passphrase, rootKey)
+		return
+	}
 	if err != nil {
 		t.Fatalf("NewSoftwareStrategyWithParams failed: %v", err)
 	}
@@ -87,11 +105,59 @@ func TestSoftwareStrategy_CrossKDFUnseal_FIPSMismatch(t *testing.T) {
 	}
 }
 
+// assertArgon2idBlobRefusedUnderFIPS checks that in FIPS mode a blob whose
+// metadata names Argon2id is refused because of its KDF. Argon2id cannot seal
+// one here, so the blob is sealed with the approved KDF and its metadata, which
+// is read before anything is decrypted, is changed to name Argon2id.
+func assertArgon2idBlobRefusedUnderFIPS(t *testing.T, passphrase, rootKey []byte) {
+	t.Helper()
+	s, err := newTestStrategy(passphrase)
+	if err != nil {
+		t.Fatalf("newTestStrategy: %v", err)
+	}
+	defer s.Close()
+
+	sealed, err := s.SealRootKey(context.Background(), rootKey, Credentials{})
+	if err != nil {
+		t.Fatalf("SealRootKey: %v", err)
+	}
+	sealed.Metadata = []byte{byte(KDFArgon2id)}
+
+	_, err = s.UnsealRootKey(context.Background(), sealed, Credentials{})
+	var unsealErr *UnsealError
+	if !errors.As(err, &unsealErr) {
+		t.Fatalf("expected *UnsealError, got %T: %v", err, err)
+	}
+	if !errors.Is(err, ErrKDFNotFIPSApproved) {
+		t.Fatalf("UnsealRootKey in FIPS mode = %v, want ErrKDFNotFIPSApproved", err)
+	}
+}
+
 func TestSoftwareStrategy_UnsealKDFVersionAndParams_CrossVersionDefaults(t *testing.T) {
 	t.Parallel()
 
 	// Create an Argon2id strategy but present PBKDF2 metadata.
 	s, err := NewSoftwareStrategyWithParams(context.Background(), []byte("test"), 1, 64*1024, 2)
+	if FIPSEnabled() {
+		if !errors.Is(err, ErrKDFNotFIPSApproved) {
+			t.Fatalf("NewSoftwareStrategyWithParams in FIPS mode = %v, want ErrKDFNotFIPSApproved", err)
+		}
+		// The opposite mismatch: a PBKDF2 strategy reads Argon2id metadata.
+		// Only the metadata is read here; nothing is derived.
+		approved, err := newTestStrategy([]byte("test"))
+		if err != nil {
+			t.Fatalf("newTestStrategy: %v", err)
+		}
+		defer approved.Close()
+		version, params, err := approved.unsealKDFVersionAndParams([]byte{byte(KDFArgon2id)})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if version != KDFArgon2id || params != DefaultKDFParams() {
+			t.Fatalf("got version %d with %+v, want KDFArgon2id with its default params", version, params)
+		}
+		return
+	}
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}

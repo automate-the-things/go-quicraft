@@ -38,6 +38,9 @@ import sys
 import tempfile
 import time
 
+# v5.24.1: a P1 blocks only when the set names it; this suite tests that set.
+os.environ["REVIEW_BLOCKING"] = "P0 P1"
+
 HERE = pathlib.Path(__file__).resolve().parent
 WORKFLOW = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else HERE.parent / "code-review.yml"
 FAILS = []

@@ -26,7 +26,8 @@ import (
 
 // errNodeHostSMErrorLookup and errNodeHostSMErrorUpdate are the sentinels
 // the failing state machines below return; the tests check that NodeHost
-// callers can still match them after the adapter and the host wrap them.
+// callers can still match them after the adapter wraps them and, for an
+// Update, the host wraps the adapter's error.
 var (
 	errNodeHostSMErrorLookup = errors.New("sm error test: lookup failed")
 	errNodeHostSMErrorUpdate = errors.New("sm error test: update failed")

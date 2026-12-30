@@ -225,8 +225,8 @@ the wire. The contract is in
 
 ### Revocation fails closed
 
-CRL files hot-reload on SHA-256 content change, polled every `CheckInterval`
-(60s). OCSP goes through `OCSPResponderURL` with a 4096-entry cache and a TTL of
+CRL files are read and verified again at every `CheckInterval` (60s); the
+SHA-256 content hash only decides whether `CRL reloaded` is logged. OCSP goes through `OCSPResponderURL` with a 4096-entry cache and a TTL of
 `OCSPCacheSeconds` (300). `Mode` is `"crl"`, `"ocsp"`, `"both"` or `"any"`
 (the default).
 
@@ -266,7 +266,9 @@ A peer must not be able to make this process allocate by asserting a size.
   same unit, and never below one maximum-size frame.
 - `MaxSnapshotReceiveMemory` (1 GB), `MaxConcurrentSnapshotReceives` (4) and
   `MaxSnapshotReceiveRate` (256 MB/s) bound snapshot receives independently,
-  with per-peer sub-limits. The rate paces each transfer separately, so the
+  with per-peer sub-limits: a transfer is held in memory, and one peer gets
+  ceil(n/2) of the n slots and the same share of the memory (512 MiB at the
+  defaults), so a larger snapshot is refused on every attempt. The rate paces each transfer separately, so the
   host-wide ceiling is the rate times `MaxConcurrentSnapshotReceives`.
 - `MaxIncomingConnections` (256), `MaxConnectionsPerIP` (16) and
   `MaxStreamsPerConnection` (256) bound the connection surface.
@@ -278,8 +280,9 @@ A peer must not be able to make this process allocate by asserting a size.
 The transport calls code it does not own at these points: a `slog` handler, an
 `EventListener` callback (including the revocation `OnCertRevoked`
 notification), a `MetricsCollector`, the host's identity resolver and refusal
-callbacks, and the `PeerVerifier` hook, which runs
-during connection setup on a contained goroutine. None of it runs between a state change
+callbacks, the `PeerVerifier` hook, which runs
+during connection setup on a contained goroutine, and the `AdmissionCheck`,
+which runs on a contained goroutine before an inbound connection exists. None of it runs between a state change
 and the cleanup that settles it, because a panic or `runtime.Goexit` there would
 skip that cleanup and leave a slot taken, a dead connection pooled or a lock
 held. Structural work finishes first. Diagnostics on a path that still has work

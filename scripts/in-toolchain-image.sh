@@ -176,7 +176,7 @@ args=(
   --init
   --cap-drop ALL
   --security-opt no-new-privileges:true
-  --pids-limit 4096
+  --pids-limit 16384
   --memory "$memory"
   --memory-swap "$memory"
   --ulimit memlock=67108864:67108864

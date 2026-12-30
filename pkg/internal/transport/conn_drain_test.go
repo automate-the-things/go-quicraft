@@ -288,7 +288,7 @@ func TestCloseTarget_ClosesDrainingOutboundAtOnce(t *testing.T) {
 }
 
 // The draining entry is the close obligation, so CloseTarget takes it and the
-// drain goroutine, when its grace expires, finds nothing to close: the
+// drain goroutine, woken by that close, finds nothing to close: the
 // connection's close cause stays CloseTarget's.
 func TestCloseTarget_DrainingOutboundClosedExactlyOnce(t *testing.T) {
 	t1, t2, _, _, cleanup := transportPair(t, 42)

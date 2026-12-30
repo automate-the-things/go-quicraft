@@ -323,9 +323,9 @@ func TestExtractIP(t *testing.T) {
 // acceptLoop uses cancellable shutdown context for Accept
 // ---------------------------------------------------------------------------
 
-// TestAcceptLoopShutdownContextCancellation verifies that stopping the
-// transport cancels the shutdown context, causing Accept to unblock
-// immediately rather than depending on listener.Close() side effects.
+// TestAcceptLoopShutdownContextCancellation verifies that Stop
+// returns within 10 seconds and leaves the shutdown context, the one the
+// accept loop passes to Accept, cancelled.
 func TestAcceptLoopShutdownContextCancellation(t *testing.T) {
 	handler := newTestHandler()
 	reg := registry.NewRegistry()
@@ -375,9 +375,9 @@ func TestAcceptLoopShutdownContextCancellation(t *testing.T) {
 // handleConnection uses conn.Context() for AcceptStream
 // ---------------------------------------------------------------------------
 
-// TestHandleConnectionExitsOnHalfOpenConnection verifies that
-// handleConnection does not block forever on a half-open connection.
-// With conn.Context(), AcceptStream unblocks when the connection dies.
+// TestHandleConnectionExitsOnHalfOpenConnection verifies that a
+// receiver keeps running after a sender with a live connection to it stops.
+// It does not observe the receiver's handleConnection return.
 func TestHandleConnectionExitsOnHalfOpenConnection(t *testing.T) {
 	handler := newTestHandler()
 	reg := registry.NewRegistry()
@@ -396,7 +396,7 @@ func TestHandleConnectionExitsOnHalfOpenConnection(t *testing.T) {
 	}
 	defer receiver.Stop()
 
-	// Create a sender, connect, then abruptly close.
+	// Create a sender, connect, then stop it.
 	sHandler := newTestHandler()
 	sReg := registry.NewRegistry()
 	sReg.Register(1, 1, receiver.Addr().String())
@@ -420,15 +420,14 @@ func TestHandleConnectionExitsOnHalfOpenConnection(t *testing.T) {
 	handler.waitBatch(t, 10*time.Second)
 
 	// Grab the sender's outbound connection before stopping so we can wait
-	// for its context to cancel (deterministic signal that the connection
-	// is dead on both sides).
+	// for its context to cancel (the connection is closed on the sender's
+	// side).
 	receiverAddr := receiver.Addr().String()
 	sender.connMu.RLock()
 	senderConn := sender.conns[receiverAddr]
 	sender.connMu.RUnlock()
 
-	// Abruptly stop sender. The receiver's handleConnection goroutine
-	// should detect the dead connection via conn.Context() and exit.
+	// Stop the sender, which closes its connection to the receiver.
 	sender.Stop()
 
 	// Wait for the connection context to be cancelled.
@@ -447,10 +446,10 @@ func TestHandleConnectionExitsOnHalfOpenConnection(t *testing.T) {
 // getRecvBuf returns undersized buffer to pool
 // ---------------------------------------------------------------------------
 
-// TestGetRecvBufReturnsUndersizedToPool verifies that when the pooled
-// buffer capacity is smaller than minCap, the original buffer is returned
-// to the pool before allocating a replacement. This prevents pool
-// depletion when large allocations are requested.
+// TestGetRecvBufReturnsUndersizedToPool verifies the length of the
+// buffers getRecvBuf returns around a request larger than the buffer put
+// back before it. Whether the undersized buffer went back to the pool is
+// not observed.
 func TestGetRecvBufReturnsUndersizedToPool(t *testing.T) {
 	handler := newTestHandler()
 	reg := registry.NewRegistry()
@@ -476,8 +475,7 @@ func TestGetRecvBufReturnsUndersizedToPool(t *testing.T) {
 	}
 	tr.putRecvBuf(large)
 
-	// Verify we can still get a small buffer from the pool (the one
-	// that was returned when it was too small).
+	// Verify we can still get a small buffer.
 	recovered := tr.getRecvBuf(50)
 	if recovered == nil {
 		t.Fatal("expected non-nil buffer from pool")
@@ -499,18 +497,6 @@ type testAddr struct {
 
 func (a *testAddr) Network() string { return "udp" }
 func (a *testAddr) String() string  { return a.addr }
-
-// TestHandleMessageFrame_ReadFullError verifies that handleMessageFrame
-// returns an error when io.ReadFull fails.
-
-// TestHandleMessageFrame_CompressedCorruptPayload verifies that a corrupt
-// compressed payload returns a FrameDecompressError.
-
-// TestHandleMessageFrame_CompressedValidPayload verifies that a valid
-// compressed payload is correctly decompressed and processed.
-
-// TestHandleMessageFrame_DeploymentIDMismatch verifies that a message
-// with a mismatched deployment ID is rejected.
 
 // TestHandleMessageFrame_ShardIDZero verifies that a message with ShardID=0
 // is dropped without returning an error (logged and silently rejected).
@@ -566,34 +552,12 @@ func TestHandleMessageFrame_ShardIDZero(t *testing.T) {
 	}
 }
 
-// TestHandleMessageFrame_InvalidUnmarshalPayload verifies that an
-// invalid payload that fails UnmarshalFrom returns an error.
-
-// TestHandleMessageFrame_CompressedDecompressedSizeExceeded verifies that
-// ErrDecompressedSizeLimitExceeded is returned when declared size exceeds limit.
-
 // ---------------------------------------------------------------------------
-// snappyDecPool usage (recv.go:47 - exercises pool get/put)
+// processSnapshotHeader edge cases
 // ---------------------------------------------------------------------------
 
-// TestSnappyDecPool_GetAndPut verifies the Snappy decode buffer pool
-// returns usable buffers and that get/put cycles do not corrupt state.
-
-// ---------------------------------------------------------------------------
-// processSnapshotHeader edge cases (recv.go:555)
-// ---------------------------------------------------------------------------
-
-// TestProcessSnapshotHeader_HeaderTooSmall verifies that a header length
-// smaller than SnapshotHeaderSize is silently rejected.
-
-// TestProcessSnapshotHeader_ReadHeaderError verifies that an EOF during
-// header read is handled gracefully.
-
-// TestProcessSnapshotHeader_ExtraHeaderBytes verifies that processSnapshotHeader
-// discards extra header bytes beyond SnapshotHeaderSize.
-
-// TestProcessSnapshotHeader_NonQUICReader verifies that a non-QUIC reader
-// results in the snapshot being dropped with a warning log.
+// TestProcessSnapshotHeader_NonQUICReader verifies that a snapshot
+// header read from a non-QUIC reader delivers no snapshot to the handler.
 
 func TestProcessSnapshotHeader_NonQUICReader(t *testing.T) {
 	handler := newTestHandler()
@@ -633,13 +597,6 @@ func TestProcessSnapshotHeader_NonQUICReader(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// SendSnapshot edge cases (quic.go:888 - 79.3% coverage)
-// ---------------------------------------------------------------------------
-
-// TestSendSnapshot_EmptyChunks verifies that SendSnapshot with empty chunks
-// returns nil immediately.
-
 func TestIPConnTracker_ConcurrentAcquireRelease(t *testing.T) {
 	tracker := newIPConnTracker(100)
 
@@ -658,12 +615,6 @@ func TestIPConnTracker_ConcurrentAcquireRelease(t *testing.T) {
 	}
 	wg.Wait()
 }
-
-// ---------------------------------------------------------------------------
-// evictStaleOutbound (conn.go:488-506)
-// ---------------------------------------------------------------------------
-
-// TestEvictStaleOutbound_EmptyTarget verifies that empty target is a no-op.
 
 func TestHandleMessageFrame_HandlerError(t *testing.T) {
 	handler := newTestHandler()
@@ -707,13 +658,6 @@ func TestHandleMessageFrame_HandlerError(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 }
-
-// ---------------------------------------------------------------------------
-// dialConnection edge cases (conn.go:85-139)
-// ---------------------------------------------------------------------------
-
-// TestDialConnection_InvalidTarget verifies that dialConnection returns
-// a DialError for an invalid target.
 
 func TestHandleMessageFrame_BulkCmdCopy(t *testing.T) {
 	handler := newTestHandler()
@@ -780,11 +724,12 @@ func TestHandleMessageFrame_BulkCmdCopy(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// handleMessageFrame heartbeat-only pooling (recv.go:509-541)
+// handleMessageFrame heartbeat-only batches
 // ---------------------------------------------------------------------------
 
-// TestHandleMessageFrame_HeartbeatOnlyBatchPooling verifies that heartbeat
-// batches without entries are pooled (recycled via batchPool).
+// TestHandleMessageFrame_HeartbeatOnlyBatchPooling verifies that
+// consecutive heartbeat batches without entries, which are recycled via
+// batchPool, are each delivered to the handler.
 
 func TestHandleMessageFrame_HeartbeatOnlyBatchPooling(t *testing.T) {
 	handler := newTestHandler()
@@ -833,7 +778,7 @@ func TestHandleMessageFrame_HeartbeatOnlyBatchPooling(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// handleMessageFrame TooManyMessages (recv.go:460-468)
+// handleMessageFrame TooManyMessages
 // ---------------------------------------------------------------------------
 
 // TestHandleMessageFrame_TooManyMessages verifies that a batch exceeding
@@ -872,29 +817,6 @@ func TestHandleMessageFrame_TooManyMessages(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// cleanStaleConnections with event listener (conn.go:428-429)
-// ---------------------------------------------------------------------------
-
-// TestCleanStaleConnections_WithEventListener verifies that
-// OnConnectionFailed is fired when a stale connection is cleaned up.
-
-// ---------------------------------------------------------------------------
-// evictStaleOutboundOnRecv inbound changed path (conn.go:554-577)
-// ---------------------------------------------------------------------------
-
-// TestEvictStaleOutboundOnRecv_PeerRestartDetected verifies that when
-// the inbound connection changes (peer restart), the stale outbound
-// connection is evicted.
-
-// ---------------------------------------------------------------------------
-// removeAndCloseConnection close error path (conn.go:202-207)
-// ---------------------------------------------------------------------------
-
-// TestRemoveAndCloseConnection_ConnectionAlreadyClosed verifies that
-// removeAndCloseConnection handles the case where the connection is
-// already closed (CloseWithError returns error).
-
 func TestHandleConnection_ConnectionContextCancelled(t *testing.T) {
 	t1, t2, _, handler2, cleanup := transportPair(t, 42)
 	defer cleanup()
@@ -914,13 +836,6 @@ func TestHandleConnection_ConnectionContextCancelled(t *testing.T) {
 		"expected 0 connections after removeAndCloseConnection",
 		func() bool { return t1.ConnectionCount() == 0 })
 }
-
-// ---------------------------------------------------------------------------
-// Send backpressure logging path (quic.go:531-538)
-// ---------------------------------------------------------------------------
-
-// TestSend_BackpressureLogging verifies that when the send queue is full,
-// messages are dropped and the backpressure code path is exercised.
 
 func TestHandleMessageFrame_ReceiveMetrics(t *testing.T) {
 	handler := newTestHandler()
@@ -972,11 +887,12 @@ func TestHandleMessageFrame_ReceiveMetrics(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// handleStream stopped check and read deadline (recv.go:308-316)
+// Send to a stopped transport
 // ---------------------------------------------------------------------------
 
-// TestHandleStream_StoppedTransportExitsEarly verifies that handleStream
-// exits early when the transport is stopped.
+// TestHandleStream_StoppedTransportExitsEarly verifies that stopping a
+// transport with an open data stream, and sending to it afterwards, does not
+// panic.
 
 func TestHandleStream_StoppedTransportExitsEarly(t *testing.T) {
 	t1, t2, _, handler2, cleanup := transportPair(t, 42)
@@ -988,8 +904,7 @@ func TestHandleStream_StoppedTransportExitsEarly(t *testing.T) {
 	})
 	handler2.waitBatch(t, 10*time.Second)
 
-	// Stop t2 while streams may be active. This exercises the
-	// stopped.Load() check in handleStream.
+	// Stop t2 while its data stream is open.
 	t2.Stop()
 
 	// Send another message to t2 (which is now stopped).
@@ -999,22 +914,6 @@ func TestHandleStream_StoppedTransportExitsEarly(t *testing.T) {
 		{Type: proto.Replicate, ShardID: 1, From: 1, To: 2, Term: 2},
 	})
 }
-
-// ---------------------------------------------------------------------------
-// evictStreamsForTarget close error path (conn.go:449)
-// ---------------------------------------------------------------------------
-
-// TestEvictStreamsForTarget_WithMultipleStreams verifies that all streams
-// for a target are evicted and closed, including error paths.
-
-// ---------------------------------------------------------------------------
-// getStream stale dedup in slow path (conn.go:288-341)
-// ---------------------------------------------------------------------------
-
-// TestGetStream_SlowPathStaleDedup verifies the slow path dedup scenario
-// where an existing stream is found in the shard but the backing connection
-// is dead. The stale stream is discarded and a fresh connection+stream is
-// established. This exercises conn.go:288-341.
 
 func TestHandleMessageFrame_CompressedMultiMessageWithEntries(t *testing.T) {
 	handler := newTestHandler()
@@ -1083,37 +982,6 @@ func TestHandleMessageFrame_CompressedMultiMessageWithEntries(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// sendBatch with buffer reallocation (quic.go:799-803)
-// ---------------------------------------------------------------------------
-
-// TestSendBatch_BufferReallocationForCompressedFrame verifies that when
-// the compressed payload exceeds the original buffer capacity, a new
-// buffer is allocated.
-
-// ---------------------------------------------------------------------------
-// sendBatch compression success with metrics path (quic.go:858-872)
-// ---------------------------------------------------------------------------
-
-// TestSendBatch_CompressedSuccessWithMetrics verifies the full success
-// path of sendBatch when compression reduces size, including the
-// metrics recording and debug logging after a successful write.
-
-// ---------------------------------------------------------------------------
-// handleConnection isConnectionClosed + StreamError paths (recv.go:249-256)
-// ---------------------------------------------------------------------------
-
-// TestHandleConnection_AcceptStreamErrorPaths verifies that connection
-// closure during AcceptStream causes handleConnection to exit, and
-// stream errors cause it to continue.
-
-// ---------------------------------------------------------------------------
-// sendBatch: pool get returns nil (quic.go:787-789)
-// ---------------------------------------------------------------------------
-
-// TestSendBatch_SnappyPoolReturnsNil verifies the path where the snappy
-// encode pool Get returns nil, causing a new buffer allocation.
-
 func TestHandleMessageFrame_CompressedUnmarshalError(t *testing.T) {
 	handler := newTestHandler()
 	reg := registry.NewRegistry()
@@ -1130,7 +998,7 @@ func TestHandleMessageFrame_CompressedUnmarshalError(t *testing.T) {
 	}
 	defer tr.Stop()
 
-	// Create valid snappy-compressed data that decodes to garbage protobuf.
+	// Create valid snappy-compressed data that decodes to an invalid batch.
 	garbage := bytes.Repeat([]byte{0xFF}, 50)
 	compressed := snappy.Encode(nil, garbage)
 
@@ -1140,14 +1008,6 @@ func TestHandleMessageFrame_CompressedUnmarshalError(t *testing.T) {
 		t.Fatal("expected error for compressed garbage protobuf")
 	}
 }
-
-// ---------------------------------------------------------------------------
-// handleMessageFrame with ShardID=0 on compressed path
-// (exercises compressed + ShardID validation combo)
-// ---------------------------------------------------------------------------
-
-// TestHandleMessageFrame_CompressedShardIDZero verifies that a compressed
-// batch with ShardID=0 is silently dropped after decompression.
 
 // ---------------------------------------------------------------------------
 // handleMessageFrame deployment mismatch on compressed path
@@ -1196,36 +1056,6 @@ func TestHandleMessageFrame_CompressedDeploymentMismatch(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// handleMessageFrame TooManyMessages on compressed path
-// ---------------------------------------------------------------------------
-
-// TestHandleMessageFrame_CompressedTooManyMessages verifies that a compressed
-// batch exceeding proto.MaxMessagesPerBatch is rejected.
-
-// ---------------------------------------------------------------------------
-// Send entry deep copy path (quic.go:496-507)
-// ---------------------------------------------------------------------------
-
-// TestSend_EntryDeepCopyVerification verifies that Send deep-copies
-// entries and their Cmd data, preventing aliasing with the caller's
-// buffers.
-
-// ---------------------------------------------------------------------------
-// handleConnection panic recovery (recv.go:225-231)
-// ---------------------------------------------------------------------------
-
-// TestHandleConnection_PanicRecovery verifies that handleConnection
-// recovers from panics without crashing.
-
-// ---------------------------------------------------------------------------
-// SendSnapshotStreaming with event listener: OnSnapshotSendAborted
-// (quic.go:1120-1122)
-// ---------------------------------------------------------------------------
-
-// TestSendSnapshotStreaming_ProducerErrorWithEventListener verifies that
-// OnSnapshotSendAborted is fired when the producer returns an error.
-
 func TestHandleMessageFrame_DecompressionMismatchExact(t *testing.T) {
 	handler := newTestHandler()
 	reg := registry.NewRegistry()
@@ -1245,7 +1075,7 @@ func TestHandleMessageFrame_DecompressionMismatchExact(t *testing.T) {
 	// Strategy: create two valid snappy-compressed blocks for different
 	// inputs, then splice the length varint from the larger one onto
 	// the body of the smaller one. DecodedLen will return the larger
-	// length, but Decode will produce the smaller output.
+	// length, but the body holds only the smaller output.
 	small := bytes.Repeat([]byte("A"), 50)
 	large := bytes.Repeat([]byte("B"), 100)
 
@@ -1277,43 +1107,6 @@ func TestHandleMessageFrame_DecompressionMismatchExact(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// receiveChunks memory budget exceeded per-receive (snapshot_recv.go:250-258)
-// ---------------------------------------------------------------------------
-
-// TestReceiveChunks_MemoryBudgetExceededPerReceive verifies that a single
-// snapshot receive is rejected when it accumulates more bytes than the
-// total memory budget, even if individual chunks pass the per-chunk check.
-
-// ---------------------------------------------------------------------------
-// dialConnection with OnConnectionFailed event (conn.go:108-110)
-// ---------------------------------------------------------------------------
-
-// TestDialConnection_OnConnectionFailedEvent verifies that dialConnection
-// fires OnConnectionFailed when the dial fails.
-
-// ---------------------------------------------------------------------------
-// receiveChunks with metrics (snapshot_recv.go:295-297)
-// ---------------------------------------------------------------------------
-
-// TestReceiveChunks_WithMetricsInstrumentation verifies that snapshot
-// receive metrics are recorded after successful processing.
-
-// ---------------------------------------------------------------------------
-// getStream fast-path with stale connection detection (conn.go:246-249)
-// ---------------------------------------------------------------------------
-
-// TestGetStream_FastPathDetectsDeadConnectionAndReconnects verifies that
-// getStream's fast path detects a dead connection backing a cached stream,
-// evicts it, and reconnects. This exercises conn.go:246-249.
-
-// ---------------------------------------------------------------------------
-// receiveChunks stop signal during iteration (snapshot_recv.go:183-187)
-// ---------------------------------------------------------------------------
-
-// TestReceiveChunks_StopSignalDuringIteration verifies that receiveChunks
-// exits when the stop channel is closed during chunk iteration.
-
 func TestHandleConnection_StreamErrorAfterNormalClose(t *testing.T) {
 	t1, t2, _, handler2, cleanup := transportPair(t, 42)
 	defer cleanup()
@@ -1332,29 +1125,12 @@ func TestHandleConnection_StreamErrorAfterNormalClose(t *testing.T) {
 	t1.connMu.RUnlock()
 	if conn != nil {
 		conn.CloseWithError(0, "force close for handleConnection test")
-		// Wait for the connection context to cancel — deterministic signal
-		// that AcceptStream on t2 will see the error.
+		// Wait for t1's connection context to cancel. t2's AcceptStream is
+		// not observed.
 		waitForChan(t, conn.Context().Done(), 5*time.Second,
 			"connection context not cancelled after CloseWithError")
 	}
 }
-
-// ---------------------------------------------------------------------------
-// SendSnapshot with event listener abort path (quic.go:974-976)
-// ---------------------------------------------------------------------------
-
-// TestSendSnapshot_AbortedWithEventListenerOnWriteError exercises the
-// OnSnapshotSendAborted event path by causing a snapshot send to fail
-// after the header is written but during chunk write.
-
-// TestSend_StoppedAfterQueueCreation verifies that Send returns
-// gracefully when the transport is stopped mid-iteration.
-
-// ---------------------------------------------------------------------------
-// getStream fast path eviction detection (conn.go:258-265)
-// ---------------------------------------------------------------------------
-
-// TestGetStream_FastPathEvictionBetweenReads: a stream evicted between the fast-path read and the liveness check sends getStream to the slow path.
 
 // ---------------------------------------------------------------------------
 // SourceAddress / certificate binding (recv.go handleMessageFrame, Bug A)
@@ -1963,6 +1739,8 @@ func TestPerConnectionMsgRecvBudgetBoundsOnePeer(t *testing.T) {
 	if t1.maxConnMsgRecv <= 0 {
 		t.Fatal("expected a positive per-connection receive ceiling")
 	}
+	// The reference handleConnection takes for an inbound connection.
+	t1.acquirePeerMsgBudgetRef(conn)
 	if !t1.reserveConnMsgRecvBudget(conn, t1.maxConnMsgRecv) {
 		t.Fatal("a reservation up to the per-connection ceiling should succeed")
 	}
@@ -1975,11 +1753,15 @@ func TestPerConnectionMsgRecvBudgetBoundsOnePeer(t *testing.T) {
 	}
 	t1.releaseConnMsgRecvBudget(conn, t1.maxConnMsgRecv)
 
-	// The per-connection accounting is dropped with the rest of the
-	// connection state so the map cannot grow across connection churn.
+	// The peer's budget entry is dropped with the state of its last
+	// connection so the map cannot grow across connection churn.
+	key := msgBudgetKey(conn)
+	if _, ok := t1.connMsgBudget.Load(key); !ok {
+		t.Fatal("no budget entry for the peer of a live connection")
+	}
 	t1.forgetInboundConnState(conn)
-	if _, ok := t1.connMsgBudget.Load(conn); ok {
-		t.Fatal("expected the per-connection budget entry to be removed")
+	if _, ok := t1.connMsgBudget.Load(key); ok {
+		t.Fatal("the peer's budget entry outlived its last connection")
 	}
 }
 
@@ -1996,7 +1778,7 @@ func TestPerConnectionMsgRecvBudgetBoundsOnePeer(t *testing.T) {
 // message bodies are omitted: UnmarshalFrom validates the count BEFORE it reads
 // a single message, and this asserts that ordering as much as the limit.
 //
-// Layout: [BinVer:8][DeploymentID:8][SourceEpoch:8][SourceAddress:len+data][count:4].
+// Layout: [BinVer:8][DeploymentID:8][SourceEpoch:8][MaxBinVer:8][SourceAddress:len+data][count:4].
 func overLimitMessageCountPayload(t *testing.T, sourceAddress string) []byte {
 	t.Helper()
 	mb := proto.MessageBatch{

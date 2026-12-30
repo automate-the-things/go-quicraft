@@ -29,7 +29,7 @@ import (
 	"github.com/jeremyhahn/go-quicraft/test/errfs"
 )
 
-// errHarness is the fault every test in this file injects.
+// errHarness is the fault every test in this file arms its ErrorFS with.
 var errHarness = errors.New("errfs_test: harness fault")
 
 // TestOnlyOpsRejectsUnknownOperation is the guard against the quietest failure
@@ -188,7 +188,7 @@ func TestSyncMetadataIsCountedApartFromSync(t *testing.T) {
 }
 
 // plainFS is a filesystem whose files carry no optional capability. Its
-// operations are never performed; only the type of what Open returns matters.
+// operations do nothing; only the type of what Open returns matters.
 type plainFS struct{}
 
 func (plainFS) OpenFile(string, int, fs.FileMode) (waldb.File, error) { return plainFile{}, nil }

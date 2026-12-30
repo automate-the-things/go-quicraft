@@ -33,15 +33,16 @@ import (
 // errors.New("<the same text>") keeps compiling, keeps reading correctly, and
 // silently stops matching every rejection the public API actually produces.
 //
-// Every assertion below is therefore paired with a NEGATIVE CONTROL — a
-// locally declared error carrying byte-identical message text — which must NOT
-// match. Without it these tests would pass against exactly the look-alike they
-// exist to refuse.
+// The aliases are therefore compared by value, and every end-to-end match in
+// TestMembershipRejectionsMatchTheExportedSentinels is paired with a NEGATIVE
+// CONTROL — a locally declared error carrying byte-identical message text —
+// which must NOT match.
 // ---------------------------------------------------------------------------
 
-// membershipAliases is the complete set of raft sentinels pkg/errors.go
-// re-exports for the membership-change API. Adding a re-export without adding
-// it here leaves it unguarded, which is the state all seven originals were in.
+// membershipAliases holds the raft sentinels pkg/errors.go re-exports for the
+// membership-change API, except ErrTooManyWitnesses, ErrBreaksFullReplicaMajority
+// and ErrRemoveLastFullReplica. A re-export that is not here is not guarded by
+// the identity test below.
 var membershipAliases = []struct {
 	name     string
 	exported error
@@ -65,9 +66,7 @@ var membershipAliases = []struct {
 //
 // This is the assertion that cannot be made from outside the module, and it is
 // the one that fails the instant an alias is rewritten as an independent
-// errors.New with the same wording. The look-alike built in each iteration is
-// constructed FROM the sentinel's own text, so it tracks any future rewording
-// and can never stop being a faithful impostor.
+// errors.New with the same wording.
 func TestMembershipAliasesAreTheRaftValues(t *testing.T) {
 	for _, a := range membershipAliases {
 		t.Run(a.name, func(t *testing.T) {
@@ -116,8 +115,8 @@ type aliasRejectionCase struct {
 
 // TestMembershipRejectionsMatchTheExportedSentinels drives each rejection it
 // can reach from a single-voter host through NewHost -> StartShard ->
-// RequestAddNode / RequestRemoveNode and matches the result with the PUBLIC
-// alias, never the internal sentinel.
+// RequestAddNode / RequestRemoveNode (or a WithIdentity variant) and matches
+// the result with the PUBLIC alias, never the internal sentinel.
 //
 // Three things make this non-vacuous:
 //

@@ -52,9 +52,6 @@ func envWithoutGit() []string {
 	return gitFixtureEnv(append(env, "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_NOSYSTEM=1"))
 }
 
-// TestBenchCompare_UntrackedFileIsDirty: `go test -c` compiles untracked source
-// and embeds or reads other files, so a baseline recorded with one present is
-// not the commit it names.
 // benchCompareExec runs one command in dir with env.
 func benchCompareExec(t *testing.T, dir string, env []string, name string, args ...string) (stdout, stderr string, err error) {
 	t.Helper()
@@ -105,6 +102,9 @@ func newBenchCompareTree(t *testing.T, fakeGo string) (dir, bin string, env []st
 	return dir, bin, env
 }
 
+// TestBenchCompare_UntrackedFileIsDirty: `go test -c` compiles untracked source
+// and embeds or reads other files, so a baseline recorded with one present is
+// not the commit it names.
 func TestBenchCompare_UntrackedFileIsDirty(t *testing.T) {
 	t.Parallel()
 	requireTools(t, "bash", "git")

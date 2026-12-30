@@ -244,14 +244,14 @@ encryption is on. See [the state-machine API](../state-machines/api.md).
 
 | Field | Owner | Default |
 |---|---|---|
-| `SnapshotEntries` | `config.Config` | 100000. Zero selects the default; `config.SnapshotsDisabled` turns the entry-count trigger off. |
+| `SnapshotEntries` | `config.Config` | 100000. Zero selects the default; `config.SnapshotsDisabled` turns the entry-count trigger off; `SnapshotLogBytes` and `MaxTotalInMemLogSize` still trigger snapshots. Manual-only snapshots need `SnapshotsDisabled` plus `SnapshotLogBytes = config.NoLimit`. |
 | `SnapshotLogBytes` | `config.Config` | half of `MaxInMemLogSize` when that is set, otherwise off. A snapshot is requested when the log kept for the shard reaches this size; `config.NoLimit` turns it off. |
 | `CompactionOverhead` | `config.Config` | 5000 |
-| `MaxSnapshotSize` | `config.Config` | 4 GiB |
+| `MaxSnapshotSize` | `config.Config` | 4 GiB. A received snapshot must also fit one sending host's share of `MaxSnapshotReceiveMemory` (512 MiB at the defaults), or it is refused on every attempt. |
 | `SnapshotCompressionType` | `config.Config` | `config.NoCompression` |
 | `MaxSnapshotReceiveRate` | `config.TransportConfig` | 256 MiB/s for each transfer; the total can reach this times `MaxConcurrentSnapshotReceives` |
 | `MaxConcurrentSnapshotReceives` | `config.TransportConfig` | 4 |
-| `MaxSnapshotReceiveMemory` | `config.TransportConfig` | 1 GiB, for all transfers together; one sending host may use half of it at the default concurrency, so a snapshot over about 512 MiB is refused |
+| `MaxSnapshotReceiveMemory` | `config.TransportConfig` | 1 GiB, for all transfers together. A transfer is held in memory; one sending host gets ceil(n/2) of the n = `MaxConcurrentSnapshotReceives` slots and the same share of this budget (512 MiB at the defaults), so a larger snapshot is refused on every attempt. Set it to more than n/ceil(n/2) (about 2) times your largest snapshot. Validate refuses a value above 0 but below one chunk (`proto.MaxSnapshotChunkDataLen` plus 64 KiB). |
 
 ## Versioning and deprecation
 

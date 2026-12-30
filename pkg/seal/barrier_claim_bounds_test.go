@@ -244,6 +244,44 @@ func failUnseal(t *testing.T, b *Barrier, store *reloadStore, blob *SealedRootKe
 	}
 }
 
+// TestCleanLoadClearsTheFailureTime pins that a blob without a failure time
+// clears the one this barrier holds from an earlier attempt: the claim of the
+// next Unseal carries no failure time, and no second write has to remove it.
+func TestCleanLoadClearsTheFailureTime(t *testing.T) {
+	s := testStrategy(t)
+	t.Cleanup(func() { _ = s.Close() })
+	store := &reloadStore{}
+	b, _, clean := store.twoClaims(t, s)
+	if err := b.Seal(); err != nil {
+		t.Fatalf("Seal: %v", err)
+	}
+	failUnseal(t, b, store, cloneSealedRootKey(clean))
+	if store.stored.LastFailedUnixNano == 0 || clean.LastFailedUnixNano != 0 {
+		t.Fatalf("fixture: failure time %d stored and %d in the clean blob, want one and none",
+			store.stored.LastFailedUnixNano, clean.LastFailedUnixNano)
+	}
+
+	type write struct {
+		Generation     uint64
+		FailedAttempts int64
+		LastFailed     int64
+	}
+	var writes []write
+	b.config.StatePersister = func(sealed *SealedRootKey) error {
+		writes = append(writes, write{sealed.LoadGeneration, sealed.FailedAttempts, sealed.LastFailedUnixNano})
+		return nil
+	}
+	if err := b.SetSealedRootKey(clean); err != nil {
+		t.Fatalf("SetSealedRootKey(clean): %v", err)
+	}
+	if err := b.Unseal(context.Background(), s, Credentials{}); err != nil {
+		t.Fatalf("Unseal: %v", err)
+	}
+	if want := []write{{clean.LoadGeneration + 1, 0, 0}}; !reflect.DeepEqual(writes, want) {
+		t.Fatalf("writes = %+v, want the claim alone, %+v", writes, want)
+	}
+}
+
 // TestCountedFailureKeepsTheClaim pins that the write of a counted failure
 // keeps the generation this barrier claimed when the loaded blob is the same
 // sealed state from before that claim: the stored state is the claimed one with

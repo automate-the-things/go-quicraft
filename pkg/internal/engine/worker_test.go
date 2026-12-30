@@ -753,9 +753,10 @@ func TestApplyWorker_SemaphoreLimitsConcurrency(t *testing.T) {
 		close(runDone)
 	}()
 
-	// Poll until all 4 items have been applied (each with 50ms delay,
-	// 2 concurrent batches so total ~100ms). slowTestSM increments
-	// maxConcurrent as a side effect of each apply.
+	// Poll until at least one item has been applied and no apply is running
+	// (each has a 50ms delay). slowTestSM raises maxConcurrent as a side
+	// effect of an apply; items not applied yet are applied during the
+	// shutdown below.
 	waitFor(t, 10*time.Second, 5*time.Millisecond,
 		"timed out waiting for all 4 slow applies to complete",
 		func() bool { return maxConcurrent.Load() >= 1 && concurrent.Load() == 0 })
@@ -770,19 +771,12 @@ func TestApplyWorker_SemaphoreLimitsConcurrency(t *testing.T) {
 		t.Fatalf("max concurrent = %d, expected <= 2", maxConcurrent.Load())
 	}
 
-	// All 4 should have been processed.
+	// At least one item must have been applied.
 	if maxConcurrent.Load() < 1 {
 		t.Fatal("expected at least 1 concurrent apply")
 	}
 }
 
-// TestApplyWorker_SuccessfulAppliesAdvance verifies the happy path: a
-// sequence of successful applies advances lastApplied and never marks the
-// shard failed.
-// TestApplyWorker_FailFastHaltsShard verifies that after a fail-fast apply
-// error, the shard is marked failed. A subsequent item delivered to the
-// per-shard goroutine is still drained from the channel (the goroutine
-// must not leak), but the shard remains failed.
 func TestCommitWorker_RunDrainsAndStops(t *testing.T) {
 	ldb := newTestLogDB()
 	commitC := make(chan *commitItem, 16)
@@ -1160,8 +1154,8 @@ func TestStepWorker_ProcessReady_CommitCBlocking_StopC(t *testing.T) {
 		close(done)
 	}()
 
-	// Wait until commitPending is set, meaning enqueueForCommit is
-	// blocking on commitC. Then close stopC to unblock it.
+	// Wait until commitPending is set, meaning enqueueForCommit has started
+	// and can only leave through stopC: nothing receives from commitC.
 	waitFor(t, 5*time.Second, time.Millisecond,
 		"timed out waiting for processReady to block on commitC send",
 		func() bool { return node.commitPending.Load() })
@@ -1802,14 +1796,15 @@ var _ Applier = (*testApplier)(nil)
 // --- Test Metrics ---
 
 // testRaftMetrics is a test implementation of RaftMetrics that records
-// all metric calls for verification. All fields are thread-safe.
+// all metric calls for verification. All fields are safe for concurrent use
+// except the slices in proposalBatchSizes, which are appended to unlocked.
 type testRaftMetrics struct {
 	proposalLatencies  sync.Map // shardID -> *atomic.Int64 (count)
 	commitLatencies    sync.Map // shardID -> *atomic.Int64 (count)
 	applyLatencies     sync.Map // shardID -> *atomic.Int64 (count)
 	lastCommitLatency  sync.Map // shardID -> *atomic.Int64 (last duration, ns)
 	lastApplyLatency   sync.Map // shardID -> *atomic.Int64 (last duration, ns)
-	proposalBatchSizes sync.Map // shardID -> []int
+	proposalBatchSizes sync.Map // shardID -> *[]int
 	commitBatchSizes   []int
 	commitBatchSizesMu sync.Mutex
 	proposalDrops      sync.Map // shardID -> *atomic.Int64
@@ -1922,7 +1917,7 @@ var _ RaftMetrics = (*testRaftMetrics)(nil)
 // TestCommitWorker_Metrics_BatchSize verifies that commit batch size is
 // reported to the metrics collector when processBatch is called.
 // Uses an error-returning LogDB so processBatch exits early via the
-// error path (after recording batch size) without hitting Commit.
+// error path (which records the batch size) without hitting Commit.
 func TestCommitWorker_Metrics_BatchSize(t *testing.T) {
 	ldb := newTestLogDB()
 	ldb.setSaveError(errors.New("disk failure"))
@@ -1940,8 +1935,8 @@ func TestCommitWorker_Metrics_BatchSize(t *testing.T) {
 	node := NewNode(nil, nil, nil, cfg, nil, "", nil)
 	node.commitPending.Store(true)
 
-	// Set up batch with 3 updates. processBatch records batch size
-	// before attempting SaveState, then exits early due to error.
+	// Set up batch with 3 updates. processBatch exits early when SaveState
+	// fails, and records the batch size once the batch has been failed.
 	cw.batch = append(cw.batch[:0],
 		proto.Update{ShardID: 1, ReplicaID: 1},
 		proto.Update{ShardID: 2, ReplicaID: 1},
@@ -2233,8 +2228,7 @@ func TestCommitWorker_SendsOrderedMessagesAfterSaveState(t *testing.T) {
 }
 
 // TestCommitWorker_OrderedMsgsNilSender verifies that when the sender
-// is nil (memory mode), ordered messages are silently skipped without
-// panic.
+// is nil, ordered messages are silently skipped without panic.
 func TestCommitWorker_OrderedMsgsNilSender(t *testing.T) {
 	ldb := newTestLogDB()
 	commitC := make(chan *commitItem, 16)
@@ -2287,8 +2281,8 @@ func TestCommitWorker_OrderedMsgsNilSender(t *testing.T) {
 }
 
 // TestCommitWorker_CaptureOrderedMsgs verifies that captureOrderedMsgs
-// correctly accumulates ordered messages from multiple commitItems for
-// the same shard.
+// keeps the ordered messages of each commitItem under its own shard and
+// adds no entry for an item without any, and that clearBatch clears them.
 func TestCommitWorker_CaptureOrderedMsgs(t *testing.T) {
 	ldb := newTestLogDB()
 	commitC := make(chan *commitItem, 16)
@@ -2935,7 +2929,7 @@ func setupPiggybackPeer(t *testing.T, shardID, replicaID uint64) (
 	return peer, lr, update, piggybackIndex
 }
 
-// TestCommitWorker_PiggybackHappyPath checks newly committable entries are forwarded to apply in the same cycle; the commit index is persisted with the next batch.
+// TestCommitWorker_PiggybackHappyPath checks newly committable entries are forwarded to apply in the same cycle, after a second SaveState has persisted the advanced commit index.
 func TestCommitWorker_PiggybackHappyPath(t *testing.T) {
 	ldb := newTestLogDB()
 	sender := newTestSender()
@@ -3143,7 +3137,7 @@ func TestCommitWorker_PiggybackPersistFailureReoffers(t *testing.T) {
 	}
 }
 
-// sequencingSender records Send calls for ordering verification.
+// sequencingSender passes each Send batch to onSend when it is set.
 type sequencingSender struct {
 	onSend func([]proto.Message)
 }
@@ -3290,7 +3284,7 @@ func TestApplyWorker_Dispatch_SkipsUnloadedShard(t *testing.T) {
 	}
 	item.node = node
 
-	// dispatch should skip the item silently.
+	// dispatch should skip the item (it logs a warning).
 	aw.dispatch(item)
 
 	// commitPending should be cleared.
@@ -3383,7 +3377,7 @@ func TestApplyWorker_Dispatch_Backpressure(t *testing.T) {
 
 	aw := newApplyWorker(0, applyC, applyPool, 4, &wg, nil, nil, NewWorkSignal(1), stopC, nil)
 
-	// Create a per-shard channel with capacity 1 by dispatching one item first.
+	// Build the node; its per-shard channel is created by the first dispatch.
 	goodSM := newTestSM()
 	rsmSM := newTestApplier(goodSM)
 	cfg := config.Config{ShardID: 1, ReplicaID: 1}
@@ -3397,7 +3391,7 @@ func TestApplyWorker_Dispatch_Backpressure(t *testing.T) {
 	}()
 
 	// Send enough items to fill the shard channel and trigger backpressure.
-	// defaultShardChanBuffer is typically small (e.g., 4-8).
+	// defaultShardChanBuffer is 64.
 	for i := 0; i < defaultShardChanBuffer+2; i++ {
 		node.commitPending.Store(true)
 		item := applyPool.Get().(*applyItem)
@@ -3704,8 +3698,8 @@ func TestStepWorker_DrainAndHandleInbox_HandleError(t *testing.T) {
 
 	tickPeerToLeader(peer)
 
-	// Deliver an invalid message that will cause peer.Handle to return
-	// an error (e.g., message with invalid term or from unknown node).
+	// Deliver a Replicate from an unknown replica at a far higher term.
+	// peer.Handle accepts it: the peer follows the sender at that term.
 	node.Deliver(proto.Message{
 		Type: proto.Replicate,
 		From: 999, // unknown replica
@@ -4623,7 +4617,8 @@ func TestCommitWorker_ProcessBatch_ApplyCStopC(t *testing.T) {
 
 	tickPeerToLeader(peer)
 
-	// Propose and get update to create committed entries.
+	// Propose and get an update with entries to save. None is committed yet:
+	// Peer.Commit in processBatch commits them once they are saved.
 	_, err := peer.Propose([]proto.Entry{{Cmd: []byte("test")}})
 	if err != nil {
 		t.Fatalf("propose failed: %v", err)

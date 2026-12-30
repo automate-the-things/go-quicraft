@@ -99,3 +99,45 @@ func TestRequestStateWait_WaitingResultBeatsEndedContext(t *testing.T) {
 		}
 	}
 }
+
+// TestAwaitSnapshot_WaitingResultBeatsEndedContext: the wait of
+// SyncRequestSnapshot reports a snapshot index or a failure already delivered
+// when the caller's context has ended, and the context's error only when no
+// result waits.
+func TestAwaitSnapshot_WaitingResultBeatsEndedContext(t *testing.T) {
+	pool := NewRequestStatePool()
+	expired, cancelExpired := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancelExpired()
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, ctxCase := range []struct {
+		name   string
+		ctx    context.Context
+		mapped error
+	}{{"expired", expired, ErrTimeout}, {"cancelled", cancelled, ErrCanceled}} {
+		for _, tc := range waitingResultCases {
+			t.Run(ctxCase.name+"/"+tc.name, func(t *testing.T) {
+				for i := 0; i < waitingResultRounds; i++ {
+					rs := newRequestState(pool, uint64(i+1), time.Time{}, false)
+					rs.complete(tc.result)
+					index, err := awaitSnapshot(ctxCase.ctx, rs)
+					checkWaitingResult(t, i, tc.result, RequestResult{Value: index}, err)
+					if tc.result.Err != nil && index != 0 {
+						t.Fatalf("round %d: index = %d with a failure, want 0", i, index)
+					}
+					rs.Release()
+				}
+			})
+		}
+		t.Run(ctxCase.name+"/no result", func(t *testing.T) {
+			for i := 0; i < waitingResultRounds; i++ {
+				rs := newRequestState(pool, uint64(i+1), time.Time{}, false)
+				index, err := awaitSnapshot(ctxCase.ctx, rs)
+				if index != 0 || !errors.Is(err, ctxCase.mapped) || !errors.Is(err, ctxCase.ctx.Err()) {
+					t.Fatalf("round %d: got (%d, %v), want index 0 and %v", i, index, err, ctxCase.mapped)
+				}
+				rs.Release()
+			}
+		})
+	}
+}
