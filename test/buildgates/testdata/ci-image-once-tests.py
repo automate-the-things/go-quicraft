@@ -162,11 +162,14 @@ class Host:
             f.write(text)
         os.chmod(p, mode)
 
+    # The stale limit is far above the beat: on a loaded host a heartbeat comes
+    # seconds late, and a live holder must not lose its lock to that. O5 sets a
+    # short one, because it tests the limit itself.
     def env(self, run="1", **kw):
         e = {"PATH": os.path.join(self.d, "bin") + ":" + os.environ.get("PATH", "/usr/bin:/bin"),
              "STUB_DIR": self.d, "TMPDIR": self.d, "CI_STACK_PREFIX": "repo-ci-", "GITHUB_RUN_ID": run,
              "GITHUB_RUN_ATTEMPT": "1", "RUNNER_ENVIRONMENT": "self-hosted", "GITHUB_EVENT_NAME": "merge_group",
-             "IMAGE_ONCE_POLL": "0.1", "IMAGE_ONCE_BEAT": "1", "IMAGE_ONCE_STALE": "3"}
+             "IMAGE_ONCE_POLL": "0.1", "IMAGE_ONCE_BEAT": "1", "IMAGE_ONCE_STALE": "60"}
         e.update(kw)
         return e
 
@@ -280,9 +283,10 @@ def o5(h):
     subprocess.run(["pkill", "-P", str(p.pid)], check=False)
     p.stdout.close()
     p.wait()
-    rc, out = h.run("build", "r:1", "build", "r:1", "sha256:b")
+    rc, out = h.run("build", "r:1", "build", "r:1", "sha256:b", IMAGE_ONCE_STALE="3")
     check(rc == 0 and "removing the build lock" in out, f"O5 a dead holder's lock stays: {rc} {out}")
-    res = finish([h.start("build", "r:2", "build", "r:2", "sha256:c", "9") for _ in range(2)])
+    res = finish([h.start("build", "r:2", "build", "r:2", "sha256:c", "16", IMAGE_ONCE_STALE="10")
+                  for _ in range(2)])
     check(all(rc == 0 and "removing" not in out for out, rc in res), f"O5 a live holder lost its lock: {res}")
     check(h.builds().count("start r:2") == 1, f"O5 the slow build ran twice: {h.builds()}")
 
