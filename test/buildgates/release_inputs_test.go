@@ -523,11 +523,17 @@ func TestReleaseRefusesBeforeMutatingAnything(t *testing.T) {
 			// imports an environment variable exactly like a command-line one,
 			// so without the $(origin ...) filter a bare make in a shell or CI
 			// job that exports VERSION would cut whatever it inherited.
-			out, err := f.makeEnv([]string{"VERSION=" + target.good}, target.name, "RELEASE_ALLOWED_SIGNERS="+signers)
+			release := holdCommandSlot()
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, "make", "-C", f.dir, target.name, "RELEASE_ALLOWED_SIGNERS="+signers)
+			cmd.Env = append(isolatedEnv(), "VERSION="+target.good)
+			out, err := cmd.CombinedOutput()
+			release() // before the fixture's git commands below take their own
 			if err == nil {
 				t.Fatalf("%s accepted an inherited VERSION:\n%s", target.name, out)
 			}
-			if !strings.Contains(out, "state the version explicitly") {
+			if !strings.Contains(string(out), "state the version explicitly") {
 				t.Errorf("an environment VERSION was treated as explicit; it must be command-line only.\n%s", out)
 			}
 
