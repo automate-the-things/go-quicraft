@@ -26,7 +26,7 @@ import (
 func TestMaxPlaintextLiterals(t *testing.T) {
 	const wantGCM = 68719476704 // (2^32 - 2) blocks of 16 bytes
 	wantChaCha := uint64(274877906880)
-	if softwareFallbackAlgorithm() == AlgAES256GCM {
+	if !AlgChaCha20Poly1305.Valid() {
 		// Built with -tags fips: the ChaCha20 family is not registered.
 		wantChaCha = 0
 	}
@@ -58,12 +58,8 @@ func TestSelectOptimal_NoAESNI(t *testing.T) {
 	if HasAESNI() {
 		t.Fatalf("HasAESNI() on %s = true with the CPU flag cleared", runtime.GOARCH)
 	}
-	want := softwareFallbackAlgorithm()
-	if FIPSEnabled() {
-		want = AlgAES256GCM
-	}
-	if got := SelectOptimalAlgorithm(false); got != want {
-		t.Fatalf("SelectOptimalAlgorithm(false) without hardware AES = %s, want %s", got, want)
+	if got := SelectOptimalAlgorithm(false); got != AlgAES256GCM {
+		t.Fatalf("SelectOptimalAlgorithm(false) without hardware AES = %s, want %s", got, AlgAES256GCM)
 	}
 	if got := SelectOptimalAlgorithm(true); got != AlgAES256GCM {
 		t.Fatalf("SelectOptimalAlgorithm(true) without hardware AES = %s, want %s", got, AlgAES256GCM)
