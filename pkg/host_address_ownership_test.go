@@ -257,8 +257,8 @@ func TestAddressOwner_LaterProposalOwnsAddress(t *testing.T) {
 
 // TestAddressOwner_RefusedAddKeepsPendingAddress keeps an add appended and
 // uncommitted while the leader refuses a second add of the same replica. The
-// pending add can still commit, so its address must stay registered until it
-// fails too.
+// pending add can still commit, so its address must stay registered, also when
+// its request fails with the entry still in the log.
 func TestAddressOwner_RefusedAddKeepsPendingAddress(t *testing.T) {
 	const pendingAddr = "127.0.0.1:6308"
 	for _, tc := range []struct{ name, addr string }{
@@ -289,7 +289,14 @@ func TestAddressOwner_RefusedAddKeepsPendingAddress(t *testing.T) {
 			}
 
 			h.sweepPendingProposals(ns, time.Now().Add(time.Hour))
-			requireAddress(t, h, 2, "", "after the pending add failed")
+			// Waits: the entry is followed on the step worker, maybe after the sweep.
+			if !waitUntil(addressOwnerWait, func() bool {
+				got, err := h.registry.Resolve(1, 2)
+				return err == nil && got == pendingAddr && ns.loggedCount.Load() == 1
+			}) {
+				t.Error("the entry of the failed request holds no address")
+			}
+			requireAddress(t, h, 2, pendingAddr, "after the request of the pending add failed")
 			requireSpeculativeRecords(t, ns, 0)
 		})
 	}

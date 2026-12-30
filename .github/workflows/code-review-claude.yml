@@ -1,5 +1,15 @@
-# code-review-claude-template: v1.3.9 -- Claude reviews a pull request when the review route chooses Claude, or while Codex is unavailable
+# code-review-claude-template: v1.3.12 -- Claude reviews a pull request when the review route chooses Claude, or while Codex is unavailable
 #
+# v1.3.12 (code-review.yml v5.25.0): from that version the hosted gate ends green
+# while a head only waits for its review, so a green run may be one that read no
+# approval. After a Claude approval the finish job re-runs the hosted
+# `Code Review (codex)` job of a green run too, and the job reads the head again.
+# v1.3.11 (code-review.yml v5.24.2): the model when the marker names none is
+# claude-opus-5-6.
+# v1.3.10 (code-review.yml v5.24.1): with vars.REVIEW_BLOCKING
+# unset, only a P0 requests changes; a P1 is listed in the approval, which then
+# carries the line <!-- codex-review:tracked p1=<n> --> as a Codex approval does,
+# so the factory files each P1 on the row issue.
 # v1.3.9 (code-review.yml v5.24.0): a scoped round needs the same base: the
 # earlier verdict's marker names its base commit and branch, and a marker
 # without them, another base branch, or a base commit that is no ancestor of
@@ -267,7 +277,7 @@ env:
   EVENT_SHA: ${{ inputs.head }}
   REVIEWER: ${{ vars.CODEX_REVIEWER }}
   # The model when the marker names none (v1.3.0: the route line's model replaces it).
-  CLAUDE_MODEL: claude-opus-5-5
+  CLAUDE_MODEL: claude-opus-5-6
 
 jobs:
   # API reads only, on a hosted runner: wait for this head's code-review.yml
@@ -770,9 +780,16 @@ jobs:
             printf -- '- Write the review in Markdown between a line holding exactly\n'
             printf -- '  <!-- claude-review:start %s --> and a line holding exactly\n' "$nonce"
             printf -- '  <!-- claude-review:end %s -->: findings with file, line and P0 to P3.\n' "$nonce"
+            # v1.3.10: the form the factory's parser reads (p1_findings), as code-review.yml writes it.
+            printf -- '- Each finding starts its own line in exactly this form: - **P1** <title> (%s<path>:<line>%s)\n' '`' '`'
+            printf -- '  with its own priority, P0 to P3; its text follows on lines indented by two spaces.\n'
+            printf -- '- When the verdict is APPROVE and at least one finding starts "- **P1** ", the line directly\n'
+            printf -- '  above the VERDICT line is exactly <!-- codex-review:tracked p1=<n> -->, with <n> the number\n'
+            printf -- '  of findings that start so. Without a P1, or with REQUEST_CHANGES, leave that line out.\n'
             printf -- '- The LAST line inside the marks is exactly one of\n'
             # v1.3.9: vars.REVIEW_BLOCKING, read as code-review.yml reads it, so both routes block on one set.
             bs=$(tr -s ' \t\r\n' '\n' <<<"${REVIEW_BLOCKING:-}" | grep -v '^$' | LC_ALL=C sort -u | paste -sd ' ' || true)
+            bs=${bs:-P0} # v1.3.10: unset, only a P0 blocks
             [[ $bs =~ ^P0(\ P[1-3])*$ ]] || bs='P0 P1'
             bs=${bs// / or }
             if [ -n "$scoped" ]; then
@@ -1057,7 +1074,18 @@ jobs:
           deadline=$(( $(date +%s) + RUN_WAIT ))
           while :; do
             case "$(jq -r '.status' <<<"$run"):$(jq -r '.conclusion // ""' <<<"$run")" in
-              completed:success) echo "Code Review run $id on $EVENT_SHA is green."; exit 0 ;;
+              completed:success)
+                # v1.3.12: green may mean "waits for a review" (code-review.yml v5.25.0): the hosted gate reads the head
+                # again. The job of that name on the codex runner is a review of its own and is left alone.
+                gate=$(gh_api GET "/actions/runs/$id/jobs?per_page=100" | jq -r '[.jobs[]? | select(.name == "Code Review (codex)"
+                    and .conclusion == "success" and ((.labels // []) | index("ubuntu-latest")))] | last | .id // "none"') ||
+                  report "Claude approved, but the jobs of the green Code Review run $id cannot be read: re-run its Code Review (codex) job by hand"
+                [ "$gate" != none ] || { echo "Code Review run $id on $EVENT_SHA is green, and no hosted gate ran in it."; exit 0; }
+                [[ $gate =~ ^[0-9]+$ ]] || report "Claude approved, but the jobs of the green Code Review run $id cannot be read: re-run its Code Review (codex) job by hand"
+                gh_api POST "/actions/jobs/$gate/rerun" >/dev/null ||
+                  report "Claude approved, but re-running the gate of the green Code Review run $id failed: re-run its Code Review (codex) job by hand"
+                echo "Claude approved $EVENT_SHA; re-ran the gate (job $gate) of the green Code Review run $id, which reads the approval."
+                exit 0 ;;
               completed:*) break ;;
             esac
             [ "$(date +%s)" -lt "$deadline" ] ||

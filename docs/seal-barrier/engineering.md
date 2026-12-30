@@ -335,7 +335,9 @@ derivation, then the `StateMAC` re-stamp. Neither borrow spans the sealing of
 the new DEK, which may block on a provider, and no view of the key outlives its
 borrow. Cleanup paths destroy a `Sealed` through one helper that logs a
 failed `Destroy` at WARN rather than discarding it; go-enclave documents that
-error as always nil today.
+error as always nil today. The destruction is synchronous; the warning, like that
+of a refused `ByteAccess` release, is logged on another goroutine, best effort,
+with the error itself under `error`.
 
 Check order in `rotateLocked`: sealed → superseded → hardware → nil sealed data
 → no persister → epoch already `math.MaxUint64`, which has no successor
@@ -573,7 +575,7 @@ The primary defence is the KDF's cost, not the backoff.
 | Type | Fields |
 |---|---|
 | `*KeyDerivationError` | `Epoch`, `Err` |
-| `*StatePersistError` | `Op` (`"rotate"`/`"purge"`/`"claim"`), `Epoch`, `Err` |
+| `*StatePersistError` | `Op` (`"rotate"`/`"purge"`/`"claim"`), `Epoch`, `Err`; a value the barrier returns holds its text, built once, so goroutines may share it |
 | `*SupersededError` | `Observed` (the generation of the blob just presented or, on a barrier superseded before the call, the highest one an earlier call presented), `Claimed`; unwraps to `ErrBarrierSuperseded` |
 | `*AlgorithmMismatchError` | `Sealed`, `Configured` |
 | `*AADBindingProbeError` | `Stage`, `Err`; logged, never returned by the barrier |
@@ -862,9 +864,13 @@ raises its `MinEpoch` record after `Initialize`.
    `PurgeEpochsBefore` never call it, and neither does the rotation `Unseal`
    makes at a restart. When the counter or nonce tracker panics after the epoch
    is committed, `Rotate` still makes the one call and the panic then continues
-   unchanged; an error or panic of the hook is only logged in that case. These
-   records are logged on another goroutine, so a log handler that panics or uses
-   the barrier cannot change how `Rotate` ends.
+   unchanged; an error or panic of the hook is only logged in that case. The
+   records of `Rotate` are logged on another goroutine, so a log handler that
+   panics or uses the barrier cannot change how `Rotate` ends. They are best
+   effort: a record that finds the queue full is dropped and counted in
+   `HealthStatus.DiagnosticsDropped`. Section 7 names the field each record
+   holds an error in. The text of the hook's error is built once, after the lock
+   is released.
 2. The epoch is verified: the rotation started from an epoch that `Initialize`
    set or whose `StateMAC` was checked. On an unsealed barrier
    `SetSealedRootKey` therefore checks the blob's `StateMAC` under the loaded
@@ -1004,12 +1010,34 @@ Delegated mode logs `barrier initialized (hardware mode)` and
 
 `Decrypt` failures are returned, not logged.
 
+`Unseal`, `PurgeEpochsBefore` and `SetSealedRootKey` write their records after
+the write lock is released, in order, before they return. `Rotate` and `Reset`
+write theirs on another goroutine, in order and best effort; so do the three
+calls above when embedder code panics in them. In all of them the handler may use
+the barrier, and its panic does not reach the caller. The exceptions are the two
+errors about the AAD support of a delegated encryptor (the failed probe, and
+`RequireContextAAD` on a barrier that cannot bind): `Unseal` writes them with the
+lock held, as `Initialize` and `Seal` write their setup and lifecycle records.
+
+How a record of these calls holds an error:
+
+| Field | Records |
+|---|---|
+| `error_type`, the type alone | key rotation aborted; epoch purge aborted; load-generation claim not persisted (`Unseal` and live reload); the rotation `Unseal` forced failed; invocation counter reset or nonce tracker clear failed (`Rotate` and `Reset`); the verified epoch hook failed |
+| `error`, the text, or the `slog.LogValuer` form of an error that has one | unseal backoff state was not persisted |
+| `open_error`, the same form | sealed root key was claimed by another loader |
+| `error`, the error itself | locked memory release was refused or ran without a wipe; sealed key release failed; the verified epoch hook failed while the panic of a tracker is passed on |
+| `panic`, the value itself | the verified epoch hook panicked while the panic of a tracker is passed on |
+
+The caller gets most of the errors named by type, with their text. The errors of
+a tracker, and of the rotation `Unseal` forced, are not returned.
+
 Worth alerting on rather than merely collecting:
 
 | Level | Event | Why |
 |---|---|---|
 | ERROR | sealed root key was claimed by another loader | two processes on one data directory; the barrier has stopped encrypting |
-| ERROR | AEAD invocation budget unrecoverable, encryption refused | no `StatePersister`, or the rotation `Unseal` forced failed (the persister returned an error, or the known-epoch set is full; a separate ERROR line carries the cause); the node is read-only until the epoch rotates |
+| ERROR | AEAD invocation budget unrecoverable, encryption refused | no `StatePersister`, or the rotation `Unseal` forced failed (the persister returned an error, or the known-epoch set is full; a separate ERROR line carries the type of the error, and `known_epochs` when the set is full); the node is read-only until the epoch rotates |
 | ERROR | the known-epoch set is approaching the load-time bound | logged by the rotation `Unseal` forces, not by `Rotate`: `PurgeEpochsBefore` is not being called, or the node is crash-looping; at the bound rotation stops and the node refuses to encrypt after its next restart |
 | ERROR | sealed root key load generation went BACKWARDS | the persisted state was rolled back; the barrier keeps running |
 | WARN | unseal backoff state was not persisted | the brute-force backoff resets on restart |

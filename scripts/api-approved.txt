@@ -1,10 +1,6 @@
-# Incompatible API changes approved before v1.1.0, the first stable version.
-# One per line: <base tag> <package> <apidiff line>. scripts/api-check.sh
-# honours a line only against its base tag and only while VERSION and that tag
-# are pre-releases of a version up to v1.1.0, and fails on a line apidiff no
-# longer reports.
-#
-# #1706 (owner-approved): RelocateReplica's LogDB support, record type 0x10.
-v1.0.0-rc.2 github.com/jeremyhahn/go-quicraft/pkg/logdb - LogDB.RelocateNode: added
-# #1734 (owner-approved): company ruling 2130; the early-data option had no effect.
-v1.0.0-rc.2 github.com/jeremyhahn/go-quicraft/pkg/config - TransportConfig.Enable0RTT: removed
+# Incompatible API changes approved from v1.1.0, the first stable version, on.
+# Only a security fix that has no compatible form is approved.
+# One per line: <base tag> <package> <apidiff line>, for example
+#   v1.1.0 example.com/module/pkg/config - HostConfig.Name: removed
+# scripts/api-check.sh honours a line only against its base tag, and fails on a
+# line for the current base that apidiff does not report.

@@ -160,8 +160,10 @@ ENV HOME=/tmp
 # stage as they run on a hosted runner (devcontainer_pyyaml_test.go). rsync
 # runs the remote-sync dry run of TestRemoteSyncSendsBuildDocker, which skips
 # without it.
-RUN set -eu; apk add --no-cache bash make git curl jq shellcheck \
-      coreutils grep sed gawk findutils diffutils tar xz openssh-keygen rsync \
+# Every package here is named with its caller in toolchainCallers
+# (release_image_contents_test.go); one that nothing calls stays out (#1721).
+RUN set -eu; apk add --no-cache bash make git jq shellcheck \
+      coreutils grep sed gawk findutils diffutils tar openssh-keygen rsync \
       python3 py3-yaml; \
     git config --system --add safe.directory '*'
 COPY --from=tools /out/ /usr/local/bin/
@@ -178,9 +180,27 @@ ARG APK_INDEX_SUM
 RUN apk upgrade --no-cache
 WORKDIR /src
 # The source only, by name, owned by root so the suite cannot rewrite it.
+# test/performance, the benchmarks, is left out: no suite here uses it (#1721).
+# A new directory of test needs a line of its own here;
+# TestIntegrationImageHoldsNoBenchmark fails without it.
 COPY --chown=root:root go.mod go.sum ./
 COPY --chown=root:root pkg ./pkg
-COPY --chown=root:root test ./test
+COPY --chown=root:root test/applyorder ./test/applyorder
+COPY --chown=root:root test/buildgates ./test/buildgates
+COPY --chown=root:root test/clusterproof ./test/clusterproof
+COPY --chown=root:root test/durable ./test/durable
+COPY --chown=root:root test/electionbudget ./test/electionbudget
+COPY --chown=root:root test/errfs ./test/errfs
+COPY --chown=root:root test/integration ./test/integration
+COPY --chown=root:root test/leaderwait ./test/leaderwait
+COPY --chown=root:root test/lockedmem ./test/lockedmem
+COPY --chown=root:root test/membership ./test/membership
+COPY --chown=root:root test/netfault ./test/netfault
+COPY --chown=root:root test/netport ./test/netport
+COPY --chown=root:root test/proposer ./test/proposer
+COPY --chown=root:root test/releasability ./test/releasability
+COPY --chown=root:root test/testpki ./test/testpki
+COPY --chown=root:root test/upgrade ./test/upgrade
 COPY --chown=root:root tools/gotestsum/go.mod tools/gotestsum/go.sum ./tools/gotestsum/
 # IT_CMD runs the suites under `go tool -modfile=tools/gotestsum/go.mod
 # gotestsum` (the tools module's tool directive): build it the same way here,

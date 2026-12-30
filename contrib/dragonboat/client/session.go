@@ -207,12 +207,14 @@ func (s *Session) ValidForProposal(shardID uint64) bool {
 // ValidForSessionOp returns true if the session is valid for session
 // operations (registration/unregistration) on the specified shard. This
 // enforces:
-//   - ShardID must match
+//   - ShardID must match, both the public field and the shard the session
+//     was made for: the registration goes to the latter, so a session whose
+//     field was changed names two shards and is refused
 //   - ClientID must not be 0 (not a no-op session)
 //   - SeriesID must be exactly SeriesIDForRegister or SeriesIDForUnregister
 func (s *Session) ValidForSessionOp(shardID uint64) bool {
 	inner := s.inner.Load()
-	if s.ShardID != shardID || inner.IsNoOPSession() {
+	if s.ShardID != shardID || inner.ShardID() != shardID || inner.IsNoOPSession() {
 		return false
 	}
 	sid := inner.SeriesID()
