@@ -126,9 +126,11 @@ run_case "encoding change with a lower version fails" 1 \
 
 # The transport fixtures. A side is described by words key=value: wire= and
 # proof= are the declarations of WireVersion in frame.go and PeerProofVersion
-# in peerproof.go (the right-hand side, spaces as _), frame=, snap= and pp=
-# the bytes of frame.bin, snapshot-header.bin and peer_proof_frame.bin as
-# comma-separated hex. A key left out leaves its file out.
+# in peerproof.go (the right-hand side, spaces as _), auth= the one of
+# PeerAuthenticatorVersion in peerauth.go, frame=, snap=, pp= and pa= the bytes
+# of frame.bin, snapshot-header.bin, peer_proof_frame.bin and
+# peer_authenticator_frame.bin as comma-separated hex. A key left out leaves its
+# file out.
 tdir=pkg/internal/transport
 # write_side <repo> <spec>
 write_side() {
@@ -141,9 +143,11 @@ write_side() {
 		case $key in
 		wire) printf 'package transport\n\nconst (\n\t// WireVersion is the frame version.\n\tWireVersion byte = %s\n\tPreviousWireVersion byte = WireVersion\n)\n' "${val//_/ }" >"$repo/$tdir/frame.go" ;;
 		proof) printf 'package transport\n\nconst (\n\tPeerProofVersion byte = %s\n)\n' "${val//_/ }" >"$repo/$tdir/peerproof.go" ;;
+		auth) printf 'package transport\n\nconst (\n\tPeerAuthenticatorVersion byte = %s\n)\n' "${val//_/ }" >"$repo/$tdir/peerauth.go" ;;
 		frame) printf "$(printf '\\x%s' ${val//,/ })" >"$repo/$tdir/testdata/golden/frame.bin" ;;
 		snap) printf "$(printf '\\x%s' ${val//,/ })" >"$repo/$tdir/testdata/golden/snapshot-header.bin" ;;
 		pp) printf "$(printf '\\x%s' ${val//,/ })" >"$repo/$tdir/testdata/golden/peer_proof_frame.bin" ;;
+		pa) printf "$(printf '\\x%s' ${val//,/ })" >"$repo/$tdir/testdata/golden/peer_authenticator_frame.bin" ;;
 		*) echo "write_side: unknown key $key" >&2; exit 2 ;;
 		esac
 	done
@@ -220,6 +224,43 @@ run_fixture_case "a fixture absent on both sides is no failure" 0 same '' \
 run_fixture_case "a frame failure and a layout failure are both named" 1 changed \
 	'frame\.bin: changed, but WireVersion in pkg/internal/transport/frame\.go is not higher \(v0\.0\.0-test: 1, HEAD: 1\)'$'\n'"$layout_failure" \
 	"$base" "$v1 frame=$fr2 snap=$sh pp=$pp"
+
+# The frame of the second peer-verification version goes by its own version,
+# not by the one of the first.
+pa=51,43,01,04,00,00,00,02,02,cc
+pa_v2=51,43,02,04,00,00,00,02,02,cc
+pa_body=51,43,01,04,00,00,00,02,02,cd
+pa_both=51,43,02,04,00,00,00,02,02,cd
+auth_base="$base auth=0x02 pa=$pa"
+
+run_fixture_case "an authenticator frame absent at the tag passes as new" 0 same \
+	'peer_authenticator_frame\.bin has no fixture at v0\.0\.0-test; its layout is new' \
+	"$base" "$auth_base"
+run_fixture_case "authenticator frame unchanged passes" 0 same \
+	'peer_authenticator_frame\.bin unchanged since v0\.0\.0-test' "$auth_base" "$auth_base"
+run_fixture_case "authenticator frame removed at HEAD fails" 1 same \
+	'peer_authenticator_frame\.bin: present at v0\.0\.0-test, removed at HEAD' \
+	"$auth_base" "$base auth=0x02"
+run_fixture_case "authenticator frame changed without a bump fails" 1 same \
+	'peer_authenticator_frame\.bin: changed, but PeerAuthenticatorVersion in pkg/internal/transport/peerauth\.go is not higher \(v0\.0\.0-test: 2, HEAD: 2\)' \
+	"$auth_base" "$base auth=0x02 pa=$pa_body"
+run_fixture_case "authenticator frame changed with only a proof bump fails" 1 same \
+	'peer_authenticator_frame\.bin: changed, but PeerAuthenticatorVersion' \
+	"$auth_base" "wire=0x01 proof=0x03 auth=0x02 frame=$fr snap=$sh pp=$pp pa=$pa_body"
+run_fixture_case "authenticator frame changed with an authenticator bump passes" 0 same \
+	'peer_authenticator_frame\.bin changed since v0\.0\.0-test with a version bump' \
+	"$auth_base" "$base auth=0x03 pa=$pa_body"
+run_fixture_case "proof frame changed with only an authenticator bump fails" 1 same \
+	'peer_proof_frame\.bin: changed, but PeerProofVersion' \
+	"$auth_base" "$v1 auth=0x03 frame=$fr snap=$sh pp=$pp_body pa=$pa"
+run_fixture_case "authenticator frame changed only in the frame-version byte with a frame bump passes" 0 same \
+	'peer_authenticator_frame\.bin changed since v0\.0\.0-test with a version bump' \
+	"$auth_base" "wire=0x02 proof=0x01 auth=0x02 frame=$fr_v2 snap=$sh pp=$pp_v2 pa=$pa_v2"
+run_fixture_case "authenticator frame changed only in the frame-version byte without a bump fails" 1 same \
+	'peer_authenticator_frame\.bin: changed, but WireVersion' "$auth_base" "$base auth=0x02 pa=$pa_v2"
+run_fixture_case "authenticator frame changed elsewhere with only a frame bump fails" 1 same \
+	'peer_authenticator_frame\.bin: bytes other than the frame-version byte changed' \
+	"$auth_base" "wire=0x02 proof=0x01 auth=0x02 frame=$fr_v2 snap=$sh pp=$pp_v2 pa=$pa_both"
 
 # The accepted wire types. A side is a types spec and a version: the spec is
 # the lines of wire_types.golden with | for a newline and ! for a | inside a
