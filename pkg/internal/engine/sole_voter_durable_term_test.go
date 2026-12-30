@@ -3,6 +3,7 @@
 package engine
 
 import (
+	"context"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -138,17 +139,25 @@ func TestEngine_SoleVoterSendsNoReplicateBeforeTermIsDurable(t *testing.T) {
 			t.Fatalf("DeliverMessage refused the observer's %s", what)
 		}
 		e.NotifyWork(1)
-		waitFor(t, 10*time.Second, time.Millisecond, "the observer's "+what+" was never stepped", node.inboxQ.Empty)
+		waitFor(t, 10*time.Second, time.Millisecond, "the observer's "+what+" was never taken", node.inboxQ.Empty)
+		// The worker empties the inbox before it takes raftMu to step what it
+		// took, so an empty inbox and a free raftMu do not prove the step. The
+		// iteration that emptied the inbox does: it ends after the step and
+		// after the sends that follow it.
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := e.stepWorkers[0].awaitIteration(ctx); err != nil {
+			t.Fatalf("the observer's %s was never stepped: %v", what, err)
+		}
 	}
-	// Each message is taken only after the step of the one before has ended:
-	// the step worker steps one shard's inbox at a time. The first resumes the
+	// Each message is stepped before the next is delivered, and the last
+	// before the save is released: stepped after the save, it would find the
+	// held probe gone and rightly resume it once more. The first resumes the
 	// probe; the others find it still waiting and must not queue a copy.
 	const heartbeatResps = 20
 	for i := 0; i < heartbeatResps; i++ {
 		stepInbox(fmt.Sprintf("HeartbeatResp %d", i))
 	}
-	node.raftMu.Lock()
-	node.raftMu.Unlock() //nolint:staticcheck // an empty critical section waits out the step
 	// Ticks keep running meanwhile; a Replicate of the unsaved term would be
 	// on the wire by now if anything released it early.
 	if got := replicatesOfTerm(sender.sentMessages(), term); len(got) != 0 {
