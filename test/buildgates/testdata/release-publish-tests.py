@@ -55,6 +55,7 @@ elif cmd == "create":
     r[tag] = {"draft": "--draft" in a, "pre": "--prerelease" in a,
               "notes": open(a[a.index("--notes-file") + 1]).read(), "assets": files, "tagged_first": bool(tagged),
               "name": a[a.index("--title") + 1]}
+    if os.environ.get("GH_MEANWHILE"): subprocess.run(["sh", "-ec", os.environ["GH_MEANWHILE"]], check=True)
 elif cmd == "edit":
     if a[3] == "--title": r[tag]["name"] = a[4]
     else:
@@ -478,7 +479,10 @@ def only_the_exact_form_is_a_candidate(r, n):
     for text in ("1.1-rc.1", "1.1.0.1-rc.1", "x-rc.1", "01.1.0-rc.1"):
         rc, out, o = version(text)
         check(rc != 0 and o == {} and "does not name an X.Y.Z version" in out, f"{n}: VERSION {text}: {out} {o}")
-    for text, want in (("1.2.0-beta-rcfix", "v1.2.0-alpha"), ("1.3.0-rc.0", "v1.3.0-alpha"), ("1.4.0-rc.1x", "v1.4.0-alpha"),
+    for text in ("9.0.0-rc!", "9.0.0-", "9.0.0-a..b", "9.0.0-a/b", "9.0.0+", "vv9.0.0", "9.0.0x"):
+        rc, out, o = version(text)
+        check(rc != 0 and o == {} and "does not name an X.Y.Z version" in out, f"{n}: VERSION {text}: {out} {o}")
+    for text, want in (("1.1.0+build.7", "v1.1.0-alpha"), ("1.1.1-beta.2+b-1", "v1.1.1-alpha"), ("1.2.0-beta-rcfix", "v1.2.0-alpha"), ("1.3.0-rc.0", "v1.3.0-alpha"), ("1.4.0-rc.1x", "v1.4.0-alpha"),
                        ("1.5.0-rc.1", "v1.0.10-alpha"), ("v1.5.0-rc.12", "v1.0.10-alpha")):
         rc, out, o = version(text)
         check(rc == 0 and o.get("tag") == want, f"{n}: VERSION {text}: {out} {o}")
@@ -492,6 +496,46 @@ def only_the_exact_form_is_a_candidate(r, n):
     tag(r, "v1.1.0-beta-rcfix", c)
     _, out, o = r.plan(c)
     check(o.get("tag") == "v1.2.1-alpha", f"{n}: a lower one keeps no alpha back: {out} {o}")
+
+
+def only_a_whole_stable_tag_names_a_release(r, n):
+    a = r.commit("first")
+    tag(r, "v1.0.9-alpha", a)
+    b = r.commit("second")
+    for name in ("v0.misc", "v0", "v1.0", "v01.0.0", "v0.9.0.1"):
+        tag(r, name, b)
+        rc, out, o = r.plan(b)
+        check(rc == 0 and o.get("tag") == "v1.0.10-alpha", f"{n}: {name} keeps no alpha back: {out} {o}")
+    tag(r, "v0.9.0", b)
+    rc, out, o = r.plan(b)
+    check(rc == 0 and o == {} and "v0.9.0" in out, f"{n}: a lower stable tag does: {out} {o}")
+
+
+def tagged_during_the_upload(r, n):
+    a = r.commit("first")
+    tag(r, "v1.0.9-alpha", a)
+    b = r.commit("second")
+    before = r.tags()
+    push = f"git push -q origin {b}:refs/tags/"
+    for name, want in (("v1.1.0-rc.1", "v1.1.0-rc.1, tagged while the gates ran"), ("v0.9.0", "v0.9.0, tagged while"),
+                       ("v1.2.0-alpha", "v1.2.0-alpha was tagged on")):
+        rc, out = r.publish("v1.0.10-alpha", b, GH_MEANWHILE=push + name)
+        check(rc != 0 and want in out, f"{n}: {name} pushed during the upload stops the alpha: {rc} {out}")
+        check(r.tags() == before | {name}, f"{n}: {name}: no tag is pushed: {r.tags()}")
+        check(r.releases() == {}, f"{n}: {name}: the draft is gone: {r.releases()}")
+        if failures:
+            return   # the release is out; the next round would only repeat that
+        r.git("fetch", "-q", "--tags", "origin")
+        r.git("push", "-q", "origin", ":refs/tags/" + name)
+        r.git("tag", "-d", name)
+    rc, out = r.publish("v1.0.10-alpha", b, GH_MEANWHILE=push + "v1.1.0-rc.1", GH_FAIL="delete")
+    check(rc != 0 and "could not be deleted" in out and r.tags() == before | {"v1.1.0-rc.1"},
+          f"{n}: a draft that cannot be deleted is named: {rc} {out}")
+    r.git("fetch", "-q", "--tags", "origin")
+    r.git("push", "-q", "origin", ":refs/tags/v1.1.0-rc.1")
+    r.git("tag", "-d", "v1.1.0-rc.1")
+    rc, out = r.publish("v1.0.10-alpha", b, GH_MEANWHILE=push + "v0.misc")
+    check(rc == 0 and r.releases().get("v1.0.10-alpha", {}).get("draft") is False, f"{n}: another tag stops nothing: {rc} {out}")
 
 
 def nested_tag_taken(r, n):
@@ -614,6 +658,7 @@ for fn in (green, docs_only_commits, failed_gate_uses_no_number, push_dies_then_
            draft_deleted_by_a_person, draft_deleted_then_upload_dies, draft_incomplete_or_stale, hand_tags,
            candidate_does_not_count, only_a_candidate, interrupted_below_a_candidate, docs_after_a_candidate,
            delayed_run_below_a_candidate, only_the_exact_form_is_a_candidate,
+           only_a_whole_stable_tag_names_a_release, tagged_during_the_upload,
            nested_tag_taken, nested_tag_moved, nested_tag_taken_meanwhile, divergent_tag, refusals, unreadable_tags):
     case(fn)
 
