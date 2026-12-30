@@ -2839,9 +2839,15 @@ check-next-alpha-version:
 		test "$$actual" = "$$1" || { echo "Expected $$1, got $$actual"; exit 1; }; \
 	}; \
 	check v0.0.1-alpha; \
+	git -C "$$work" -c tag.gpgSign=false tag v1.1.0-rc.1; \
+	check v0.0.1-alpha; \
+	git -C "$$work" -c tag.gpgSign=false tag v1.0.9-alpha; \
+	check v1.0.10-alpha; \
+	git -C "$$work" -c tag.gpgSign=false tag v1.1.0; \
+	check v1.1.1-alpha; \
 	git -C "$$work" -c tag.gpgSign=false tag v1.9.9; \
 	git -C "$$work" -c tag.gpgSign=false tag v1.10.9-rc.2; \
-	check v1.10.10-alpha; \
+	check v1.9.10-alpha; \
 	git -C "$$work" -c tag.gpgSign=false tag v1.10.10-alpha; \
 	check v1.10.11-alpha; \
 	git -C "$$work" -c tag.gpgSign=false tag v2.0.0; \
