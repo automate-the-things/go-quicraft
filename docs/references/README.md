@@ -37,6 +37,7 @@ that its committed configuration does not list as a voter
 | [rfc9000.txt](rfc9000.txt) | RFC 9000, *QUIC: A UDP-Based Multiplexed and Secure Transport*, May 2021 | [pkg/internal/transport](../../pkg/internal/transport) | — |
 | [rfc9001.txt](rfc9001.txt) | RFC 9001, *Using TLS to Secure QUIC*, May 2021 (0-RTT and its §9.2 replay rules) | [pkg/internal/transport](../../pkg/internal/transport) | — |
 | [rfc8446.txt](rfc8446.txt) | RFC 8446, *The Transport Layer Security (TLS) Protocol Version 1.3*, August 2018; superseded by RFC 9846 | [pkg/internal/transport](../../pkg/internal/transport) | — |
+| [rfc9261.txt](rfc9261.txt) | RFC 9261, *Exported Authenticators in TLS*, July 2022 (the exporter values of its §5.1) | [pkg/internal/transport](../../pkg/internal/transport) | — |
 | [rfc9846.txt](rfc9846.txt) | RFC 9846, *The Transport Layer Security (TLS) Protocol Version 1.3*, July 2026 | [pkg/internal/transport](../../pkg/internal/transport) | — |
 | [rfc7301.txt](rfc7301.txt) | RFC 7301, *Transport Layer Security (TLS) Application-Layer Protocol Negotiation Extension*, July 2014 (ALPN `quicraft`) | [pkg/internal/transport](../../pkg/internal/transport) | — |
 | [rfc7748.txt](rfc7748.txt) | RFC 7748, *Elliptic Curves for Security*, January 2016 (X25519, non-FIPS build) | [pkg/internal/transport](../../pkg/internal/transport) | — |
