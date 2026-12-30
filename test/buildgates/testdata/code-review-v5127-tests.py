@@ -284,7 +284,7 @@ def main():
           "S2 the gate's permissions give actions: write")
     names = re.findall(r"\n      - name: ([^\n]*)", gate)
     check(names == [STEP1, STEP2], f"S3 the handoff is the gate's second and last step ({names})")
-    check(re.search(r"(?:^|\n)        if: success\(\) && env\.FORGE == 'github'\n", s2_text) is not None,
+    check(re.search(r"(?:^|\n)        if: success\(\) && env\.FORGE == 'github'(?: && steps\.require\.outputs\.waiting != 'true')?\n", s2_text) is not None,
           "S4 the handoff runs only after a pass, only on GitHub")
     writes = re.findall(r"api (POST|PUT|PATCH|DELETE) \"([^\"]*)\"", s2)
     check(writes == [("POST", "/actions/jobs/$gate/rerun")], f"S5 the handoff's only write is the gate job re-run ({writes})")
