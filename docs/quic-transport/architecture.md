@@ -220,7 +220,17 @@ proof, a refused proof or a proof made for another connection is refused with
 `ErrPeerVerification` and close code `0xA`. The transport treats the proof as
 bytes and names no algorithm: what a proof attests (a post-quantum signature
 over the value, for instance) is the hook's. Without a hook nothing changes on
-the wire. The contract is in
+the wire.
+
+The exchange has a second version for a hook that answers a request of the peer,
+such as the exported authenticators of RFC 9261. Each side sends a request and
+then an authenticator for the peer's request, and the acceptor sends its
+authenticator only after the dialer's has passed. The transport sets the order,
+the size limits and the deadline, and refuses a peer as in the first version. A
+node runs one version, that of its hook, and refuses a peer that runs the other:
+there is no negotiation that an attacker could steer to the weaker one.
+
+The contract is in
 [`engineering.md`](engineering.md#peer-verification).
 
 ### Revocation fails closed
@@ -280,7 +290,7 @@ A peer must not be able to make this process allocate by asserting a size.
 The transport calls code it does not own at these points: a `slog` handler, an
 `EventListener` callback (including the revocation `OnCertRevoked`
 notification), a `MetricsCollector`, the host's identity resolver and refusal
-callbacks, the `PeerVerifier` hook, which runs
+callbacks, the peer hook (`PeerVerifier` or `PeerAuthenticator`), which runs
 during connection setup on a contained goroutine, and the `AdmissionCheck`,
 which runs on a contained goroutine before an inbound connection exists. None of it runs between a state change
 and the cleanup that settles it, because a panic or `runtime.Goexit` there would
