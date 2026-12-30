@@ -50,8 +50,9 @@ func runTemplateTests(t *testing.T, script string, env ...string) {
 	}
 	// -B: a script that imports a file beside it (ci_data.py) leaves no
 	// __pycache__ in the checkout.
+	defer holdCommandSlot()()
 	cmd := exec.CommandContext(t.Context(), py, "-I", "-B", script)
-	cmd.Env = append(os.Environ(), env...)
+	cmd.Env = append(os.Environ(), append(env, "TMPDIR="+t.TempDir())...)
 	out, err := cmd.CombinedOutput()
 	if err != nil || !strings.Contains(string(out), "ALL PASS") {
 		t.Fatalf("%s: err %v, want exit 0 and ALL PASS; output:\n%s", script, err, out)
@@ -157,18 +158,23 @@ func TestRunnerTemplateScripts(t *testing.T) {
 	ciJSON := workflowJSON(t, ci)
 	for _, c := range cases {
 		t.Run(c[0], func(t *testing.T) {
-			// Every script works only in temporary directories of its own
-			// (tempfile), reads the checkout without writing to it, binds no
-			// fixed port (code-review-v5200's socket is in its temporary
-			// directory) and has no deadline near its run time, so the
-			// scripts run in parallel with each other (#1202) and with the
-			// package's other tests (#2048).
+			// Every script works only below its TMPDIR, reads the checkout
+			// without writing to it, binds no fixed port (code-review-v5200's
+			// socket is in its temporary directory) and has no deadline near
+			// its run time, so the scripts run in parallel with each other
+			// (#1202) and with the package's other tests (#2048). TMPDIR is a
+			// directory of the script's own because code-review-v5200 also
+			// writes files with fixed names directly in it: with a shared
+			// /tmp, two runs of this package on one host read each other's
+			// (#2375).
 			t.Parallel()
+			tmp := t.TempDir()
 			// -B: ci-v185-tests.py and ci-v186-tests.py import ci_data.py; no
 			// __pycache__ is left in the checkout.
 			args := append([]string{"-I", "-B"}, c...)
+			defer holdCommandSlot()()
 			cmd := exec.CommandContext(t.Context(), py, args...)
-			cmd.Env = gitFixtureEnv(append(os.Environ(), "CI_WORKFLOW_JSON="+ciJSON))
+			cmd.Env = gitFixtureEnv(append(os.Environ(), "CI_WORKFLOW_JSON="+ciJSON, "TMPDIR="+tmp))
 			out, err := cmd.CombinedOutput()
 			if err != nil {
 				t.Fatalf("%s: err %v, want exit 0; output:\n%s", c[0], err, out)
