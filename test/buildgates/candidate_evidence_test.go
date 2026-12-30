@@ -23,12 +23,24 @@ const (
 // runs the real evidence gate. It also returns the public half of the key.
 func newEvidenceFixture(t *testing.T, withRemote bool) (f *releaseFixture, pub string) {
 	t.Helper()
-	key, pub := newSigningKey(t)
-	f = newReleaseFixture(t, withRemote)
+	requireTools(t, "ssh-keygen")
+	f = copyFixture(t, fixtureKind{remote: withRemote, evidence: true})
+	fields := strings.Fields(readFile(t, filepath.Join(filepath.Dir(f.dir), fixtureKey+".pub")))
+	return f, fields[0] + " " + fields[1]
+}
+
+// addEvidenceGate makes f, the release fixture built in root, the fixture
+// newEvidenceFixture copies. The signing key is part of it, so a copy signs
+// with a file of its own.
+func addEvidenceGate(t *testing.T, f *releaseFixture, root string) {
+	t.Helper()
+	made, _ := newSigningKey(t)
+	key := filepath.Join(root, fixtureKey)
+	writeFile(t, key, readFile(t, made), 0o600)
+	writeFile(t, key+".pub", readFile(t, made+".pub"), 0o644)
 	f.signWith(evidenceMaintainer, key, true, true)
 	writeFile(t, filepath.Join(f.dir, evidenceGateScript), readFile(t, filepath.Join(repoRoot, evidenceGateScript)), 0o755)
 	f.git("commit", "-qam", "the real evidence gate")
-	return f, pub
 }
 
 // evidenceRecord writes the record of a passing run of tag at commit, as

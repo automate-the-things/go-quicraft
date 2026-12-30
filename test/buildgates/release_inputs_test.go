@@ -16,6 +16,7 @@ package buildgates
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -60,6 +61,9 @@ var injectableInputs = []string{
 // repository. Deliberately not "origin" or "dev": a test that borrows the
 // repo's real remote name breaks the day that name changes.
 const fixtureRemote = "fixture-remote"
+
+// fixtureGitLimit is how long one git command of a release fixture may take.
+const fixtureGitLimit = 30 * time.Second
 
 // makeTargets are the places a payload can fire: the three release targets, an
 // unrelated target, and a target that does
@@ -234,9 +238,17 @@ func (f *releaseFixture) pushMain() {
 // The fixture does not copy .release-allowed-signers. Each test names the
 // signers file it means, which keeps these tests independent of the private
 // trust anchor and runnable in a published export.
+//
+// The fixture is a copy of one that is built once (copyFixture).
 func newReleaseFixture(t *testing.T, withRemote bool) *releaseFixture {
 	t.Helper()
-	f := &releaseFixture{t: t, dir: t.TempDir()}
+	return copyFixture(t, fixtureKind{remote: withRemote})
+}
+
+// buildReleaseFixture builds the fixture newReleaseFixture copies, in root.
+func buildReleaseFixture(t *testing.T, root string, withRemote bool) *releaseFixture {
+	t.Helper()
+	f := fixtureAt(t, root, "", withRemote)
 	// The Makefile includes the tool pin file, so it comes along.
 	// contrib/dragonboat/go.mod comes along because the release commit pins
 	// its requirement of the parent. Once a non-alpha release tag exists the
@@ -274,7 +286,6 @@ func newReleaseFixture(t *testing.T, withRemote bool) *releaseFixture {
 	f.git("-c", "commit.gpgsign=false", "-c", "user.name=t", "-c", "user.email=t@t", "add", ".")
 	f.git("-c", "commit.gpgsign=false", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "fixture")
 	if withRemote {
-		f.remote = filepath.Join(t.TempDir(), "remote.git")
 		initBareGitFixture(f.gitIn, f.remote)
 		// Named explicitly and passed below, so these tests do not depend on
 		// whatever RELEASE_REMOTE defaults to, which can change.
@@ -325,13 +336,17 @@ func (f *releaseFixture) git(args ...string) string {
 // CI workspace).
 func (f *releaseFixture) gitIn(dir string, args ...string) string {
 	f.t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), fixtureGitLimit)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
 	cmd.Env = isolatedEnv()
 	out, err := cmd.CombinedOutput()
 	if err != nil {
+		// At the limit exec kills git, and err is only "signal: killed".
+		if ctx.Err() != nil {
+			f.t.Fatalf("git %v was killed at this helper's limit of %s: %v\n%s", args, fixtureGitLimit, err, out)
+		}
 		f.t.Fatalf("git %v: %v\n%s", args, err, out)
 	}
 	return string(out)
@@ -388,12 +403,13 @@ func (f *releaseFixture) requireNothingPublished() {
 // RELEASE_GIT's default carries in their own git config.
 func (f *releaseFixture) signWith(email, key string, signCommits, signTags bool) {
 	f.t.Helper()
-	f.git("config", "user.name", "Release Maintainer")
-	f.git("config", "user.email", email)
-	f.git("config", "gpg.format", "ssh")
-	f.git("config", "user.signingkey", key)
-	f.git("config", "commit.gpgsign", strconv.FormatBool(signCommits))
-	f.git("config", "tag.gpgsign", strconv.FormatBool(signTags))
+	// Written to the file, not with six git config commands (#2375). A Go
+	// quoted string is a git configuration string for these values, which hold
+	// no control or non-ASCII characters; the last value of a key counts.
+	appendFile(f.t, filepath.Join(f.dir, ".git", "config"), fmt.Sprintf(
+		"[user]\n\tname = Release Maintainer\n\temail = %q\n\tsigningkey = %q\n"+
+			"[gpg]\n\tformat = ssh\n[commit]\n\tgpgsign = %t\n[tag]\n\tgpgsign = %t\n",
+		email, key, signCommits, signTags))
 }
 
 // newSigningKey generates an unencrypted ed25519 key in a fresh directory and
