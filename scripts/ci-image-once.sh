@@ -1,5 +1,15 @@
 #!/usr/bin/env bash
-# ci-image-once.sh v2 (ci-template v1.91.1): `record`, and a tag two jobs set
+# ci-image-once.sh v3 (ci-template v1.91.2): a run uses a tag of its own.
+# With CI_IMAGE_RUN_TAG=1 in the workflow's environment every command works on
+# the run tag <image>-r<run id>-<attempt>. The shared tag <image>, which every
+# run on the host names alike, is then a cache and nothing else: it is read
+# once, by image id, and set only under the build lock, and no job takes it
+# off its image. Under v2 a run that dropped or moved the shared tag took it
+# from the jobs of another run that were about to start a container by it, and
+# a run holding the lock could find another run's image under the tag and
+# record it as its own build. Without the variable, and on a GitHub-hosted
+# runner, run tag and shared tag are one name and v2's behaviour stays.
+# v2 (ci-template v1.91.1): `record`, and a tag two jobs set
 # at the same moment. Docker replaces a tag by deleting it and creating it
 # again, so of two `docker tag` calls for one tag one can fail with
 # "AlreadyExists". v1 took that for "this run has no such image" and built an
@@ -12,30 +22,44 @@
 # so each of its jobs built the image itself: N test jobs on one host ran N
 # builds of one tag side by side, each unpacking its own copy of every layer.
 #
+#   ci-image-once.sh tag <image>
+#       Prints the name this run's jobs use for <image>: the run tag, or
+#       <image> itself where there is none. The caller hands it to `make`
+#       (TOOLCHAIN_IMAGE=, IT_IMAGE=) and to `docker`. Every other command
+#       takes either name.
 #   ci-image-once.sh build [--own] <image> [--] <command> [args]
-#       Runs the command, which must leave <image> in the daemon, unless this
-#       run already built <image> on this host. Jobs that ask for the same
+#       Runs the command, which must leave the run tag in the daemon, unless
+#       this run already has <image> on this host. Jobs that ask for the same
 #       image at the same time wait for the one build and then use it. The
 #       last failure of a build is the job's own exit status; after
 #       IMAGE_ONCE_TRIES (2) failed builds in one run on one host the jobs
-#       still waiting fail at once and name the image. --own: in a main or
-#       merge_group run (CI_CACHE_CLASS, else the event) the tag is taken off
-#       an image another run left before the command runs, because
-#       `make docker-build-toolchain` builds nothing while the tag is held.
+#       still waiting fail at once and name the image. With run tags the trust
+#       class (CI_CACHE_CLASS, else the event) decides whether the image under
+#       the shared tag will do: a pull request's run takes it, a main or
+#       merge_group run builds. --own matters without run tags only: in a main
+#       or merge_group run the tag is taken off an image another run left
+#       before the command runs, because `make docker-build-toolchain` builds
+#       nothing while the tag is held.
 #   ci-image-once.sh built <image>
-#       Exits 0 when this run built <image> on this host, and points the tag
+#       Exits 0 when this run has <image> on this host, and points the run tag
 #       at that very image id again; exits 1 otherwise. It never builds.
+#   ci-image-once.sh take <image>
+#       Makes the image under the shared tag this run's <image>; exits 1 when
+#       there is none. The caller decides whether it trusts that image.
 #   ci-image-once.sh record <image> <id>
-#       v2: records <id>, which `ci-image-cache.sh pull` took from main's
+#       Records <id>, which `ci-image-cache.sh pull` took from main's
 #       published build, as this run's <image> on this host. From then on
-#       `built` and `build` answer as if the run had built it, so no job of
-#       the run takes the tag off it or builds it again.
+#       `built` and `build` answer as if the run had built it. The first
+#       record of a run on a host stands.
+#   ci-image-once.sh share <image> <id>
+#       Sets the shared tag to <id> when the build lock is free; otherwise the
+#       lock's holder sets it, and nothing is done here.
 #   ci-image-once.sh drop <image>
-#       Takes the tag off its image, also when a container uses the image
+#       Takes the run tag off its image, also when a container uses the image
 #       (`docker image rm` refuses that). The image itself stays.
 #
-# On a GitHub-hosted runner `build` only runs the command and `built` exits 1:
-# the host is the job's own.
+# On a GitHub-hosted runner `build` only runs the command, and `built`, `take`,
+# `record` and `share` exit 1: the host is the job's own.
 #
 # Trust: the record of a build is a created, never-started container
 # <prefix>built-<run id>-<attempt>-<key>, made from the image id the build
@@ -46,19 +70,24 @@
 # image while the run needs it; the reaper removes it by age like any other
 # stale container (reap-stale-ci-stacks.sh).
 #
+# Use: with run tags the record, and one container <prefix>used-... for each
+# job that asked for the image, carry the label ci.run-image=<run tag>. The
+# reaper removes a run tag when no container carries its label any more, so
+# the tag stays for as long as a job that asked for it may still run.
+#
 # Lock: a created container <prefix>build-lock-<key>, one per image tag. Its
 # holder renews <lock>-beat every IMAGE_ONCE_BEAT (30) seconds, so a build may
 # take as long as the job allows; a lock whose holder has been silent for
 # IMAGE_ONCE_STALE (300) seconds is removed by its id. The job's own timeout
 # bounds the wait, IMAGE_ONCE_WAIT (5400 s) at the latest.
 #
-# Environment: CI_STACK_PREFIX (default <repository>-ci-), GITHUB_RUN_ID,
-# GITHUB_RUN_ATTEMPT, RUNNER_ENVIRONMENT.
+# Environment: CI_IMAGE_RUN_TAG (1: run tags), CI_STACK_PREFIX (default <repository>-ci-), GITHUB_RUN_ID,
+# GITHUB_RUN_ATTEMPT, GITHUB_EVENT_NAME, CI_CACHE_CLASS, RUNNER_ENVIRONMENT.
 set -euo pipefail
 
 die() { echo "::error::ci-image-once: $*" >&2; exit 1; }
 
-usage='usage: ci-image-once.sh build [--own] <image> [--] <command> [args] | built <image> | record <image> <id> | drop <image>'
+usage='usage: ci-image-once.sh tag <image> | build [--own] <image> [--] <command> [args] | built <image> | take <image> | record <image> <id> | share <image> <id> | drop <image>'
 cmd=${1:-}
 [ $# -eq 0 ] || shift
 own=''
@@ -69,21 +98,36 @@ shift
 [ "${1:-}" != -- ] || shift
 case $cmd in
   build) [ $# -gt 0 ] || die "$usage" ;;
-  built | drop) ;;
-  record) [ $# -eq 1 ] || die "$usage" ;;
+  tag | built | take | drop) ;;
+  record | share) [ $# -eq 1 ] || die "$usage" ;;
   *) die "$usage" ;;
 esac
 
-if [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ] && [ "$cmd" != drop ]; then
+run="${GITHUB_RUN_ID:-0}-${GITHUB_RUN_ATTEMPT:-1}"
+hosted=''
+[ "${RUNNER_ENVIRONMENT:-}" != github-hosted ] || hosted=1
+runtag=''
+[ -n "$hosted" ] || [ "${CI_IMAGE_RUN_TAG:-}" != 1 ] || runtag=1
+# image: the name this run uses. shared: the name every run on the host uses.
+shared=$image
+if [ -n "$runtag" ]; then
+  shared=${image%"-r$run"}
+  image="$shared-r$run"
+fi
+
+if [ "$cmd" = tag ]; then
+  printf '%s\n' "$image"
+  exit 0
+fi
+if [ -n "$hosted" ] && [ "$cmd" != drop ]; then
   [ "$cmd" = build ] || exit 1
   exec "$@"
 fi
-if [ -n "$own" ]; then
-  case ${CI_CACHE_CLASS:-${GITHUB_EVENT_NAME:-}} in
-    main | mq | push | schedule | merge_group) ;;
-    *) own='' ;;
-  esac
-fi
+# strict: this run takes no image another run left under the shared tag.
+strict=''
+case ${CI_CACHE_CLASS:-${GITHUB_EVENT_NAME:-}} in
+  main | mq | push | schedule | merge_group) strict=1 ;;
+esac
 
 beat=${IMAGE_ONCE_BEAT:-30}
 stale=${IMAGE_ONCE_STALE:-300}
@@ -91,14 +135,15 @@ wait_max=${IMAGE_ONCE_WAIT:-5400}
 tries=${IMAGE_ONCE_TRIES:-2}
 repo=${GITHUB_REPOSITORY:-local}
 prefix=${CI_STACK_PREFIX:-${repo##*/}-ci-}
-key=$(printf '%s' "$image" | sha256sum | cut -c1-16)
-run="${GITHUB_RUN_ID:-0}-${GITHUB_RUN_ATTEMPT:-1}"
+key=$(printf '%s' "$shared" | sha256sum | cut -c1-16)
 record="${prefix}built-$run-$key"
 failed="${prefix}buildfailed-$run-$key"
 lock="${prefix}build-lock-$key"
 base="${prefix}image-lock:base"   # the empty image of ci.yml's image lock
 lock_id=''
 beat_pid=''
+label=()
+[ -z "$runtag" ] || label=(--label "ci.run-image=$image")
 
 empty_image() {
   docker image inspect "$base" >/dev/null 2>&1 \
@@ -120,25 +165,69 @@ age() {
   echo $(($(date +%s) - t))
 }
 
-# retag <id>: the tag names <id> after it. Another job may set or remove the
+# retag <id> <tag>: the tag names <id> after it. Another job may set or remove the
 # same tag at that moment, which makes `docker tag` fail: look and try again.
 retag() {
   local n
   for n in 1 2 3 4 5; do
-    [ "$(docker image inspect -f '{{.Id}}' "$image" 2>/dev/null || true)" != "$1" ] || return 0
-    if docker tag "$1" "$image" >/dev/null 2>&1; then return 0; fi
+    [ "$(docker image inspect -f '{{.Id}}' "$2" 2>/dev/null || true)" != "$1" ] || return 0
+    if docker tag "$1" "$2" >/dev/null 2>&1; then return 0; fi
     [ "$n" -eq 5 ] || sleep "${IMAGE_ONCE_RETRY:-1}"
   done
   return 1
 }
 
-# built: this run's record names an image id the daemon holds; the tag is
-# pointed at it again when another job moved or removed it.
+# write_record <id>: fails when this run already has a record of the image.
+write_record() {
+  docker create --pull never --name "$record" ${label[@]+"${label[@]}"} "$1" true >/dev/null 2>&1
+}
+
+# built: this run's record names an image id the daemon holds; the run's tag
+# is pointed at it again when another job moved or removed it. Where
+# the record is gone, or a job was stopped before it wrote one, it is written
+# from the run tag, which only this run sets, or from a container that carries
+# the tag's label.
 built() {
-  local id
-  id=$(docker inspect -f '{{.Image}}' "$record" 2>/dev/null) || return 1
+  local id other
+  id=$(docker inspect -f '{{.Image}}' "$record" 2>/dev/null) || id=''
+  if [ -z "$id" ] && [ -n "$runtag" ]; then
+    id=$(docker image inspect -f '{{.Id}}' "$image" 2>/dev/null) || id=''
+    if [ -z "$id" ]; then
+      other=$(docker ps -aq --filter "label=ci.run-image=$image" 2>/dev/null | sed -n 1p) || other=''
+      [ -z "$other" ] || id=$(docker inspect -f '{{.Image}}' "$other" 2>/dev/null) || id=''
+    fi
+    if [ -n "$id" ] && ! write_record "$id"; then
+      # Another job wrote the record at this moment: that one stands.
+      id=$(docker inspect -f '{{.Image}}' "$record" 2>/dev/null) || id=''
+    fi
+  fi
   [ -n "$id" ] || return 1
-  retag "$id"
+  retag "$id" "$image"
+}
+
+# take: the image under the shared tag becomes this run's. The tag is read
+# once: what it names afterwards does not matter.
+take() {
+  local id
+  [ -n "$runtag" ] || return 1
+  id=$(docker image inspect -f '{{.Id}}' "$shared" 2>/dev/null) || return 1
+  [ -n "$id" ] || return 1
+  write_record "$id" || true
+  built
+}
+
+# ready: this run has the image, or may take the shared one.
+ready() {
+  if built; then return 0; fi
+  [ -z "$strict" ] && take
+}
+
+# hold: this job's own mark that the run tag is in use.
+hold() {
+  [ -n "$runtag" ] || return 0
+  docker create --pull never --name "${prefix}used-$run-$key-$(date +%s)-$$-$RANDOM" \
+    "${label[@]}" "$image" true >/dev/null 2>&1 \
+    || echo "::warning title=image-once::no mark that this job uses $image" >&2
 }
 
 # drop: the tag moves to the empty image, which has a second name, and goes.
@@ -192,14 +281,35 @@ give_up_after_tries() {
 
 if [ "$cmd" = built ]; then
   built || exit 1
+  hold
   echo "ci-image-once: this run already has $image on this host"
   exit 0
 fi
 
+if [ "$cmd" = take ]; then
+  take || exit 1
+  hold
+  echo "ci-image-once: this run uses the $shared this host holds, as $image"
+  exit 0
+fi
+
 if [ "$cmd" = record ]; then
-  docker create --pull never --name "$record" "$1" true >/dev/null 2>&1 \
+  write_record "$1" \
     || docker inspect -f '{{.Id}}' "$record" >/dev/null 2>&1 \
     || die "no record of $image ($1)"
+  if [ -n "$runtag" ]; then
+    built || die "the run's tag $image could not be set to $1"
+    hold
+  fi
+  exit 0
+fi
+
+if [ "$cmd" = share ]; then
+  [ -n "$runtag" ] || exit 0
+  trap release EXIT
+  trap 'exit 143' TERM INT HUP
+  lock_id=$(mark "$lock") || { lock_id=''; exit 0; }
+  retag "$1" "$shared" || echo "::warning title=image-once::the shared tag $shared could not be set to $1" >&2
   exit 0
 fi
 
@@ -215,7 +325,8 @@ said=''
 quiet=''   # the lock id seen without a sign of life, and when
 quiet_at=0
 while :; do
-  if built; then
+  if ready; then
+    hold
     echo "ci-image-once: this run already has $image on this host; no second build"
     exit 0
   fi
@@ -253,23 +364,37 @@ heartbeat "$$" </dev/null >/dev/null 2>&1 &
 beat_pid=$!
 
 # The build that held the lock before may have been this run's.
-if built; then
+if ready; then
+  hold
   echo "ci-image-once: this run already has $image on this host; no second build"
   exit 0
 fi
 # It may also have failed after this job counted and before it took the lock.
 give_up_after_tries
-if [ -n "$own" ]; then
+# The command builds nothing while its tag is held. A run tag is not held here
+# (`built` would have taken it); without run tags it may be another run's.
+if [ -z "$runtag" ] && [ -n "$own" ] && [ -n "$strict" ]; then
   drop || die "the tag $image is held by another run's image and could not be taken off it"
 fi
 rc=0
 "$@" || rc=$?
 if [ "$rc" -eq 0 ]; then
   id=$(docker image inspect -f '{{.Id}}' "$image" 2>/dev/null) \
-    || die "the build ended without an error, but the daemon holds no $image"
-  docker rm "$record" >/dev/null 2>&1 || true
-  docker create --pull never --name "$record" "$id" true >/dev/null 2>&1 \
-    || echo "::warning title=image-once::no record of $image; the run's next job on this host builds it again"
+    || die "the build ended without an error, but the daemon holds no $image${runtag:+; the make target must build the tag its command line names (TOOLCHAIN_IMAGE=, IT_IMAGE=)}"
+  if [ -n "$runtag" ]; then
+    # A job of this run that pulled main's build meanwhile has written the
+    # record; then that image is the run's, and the tag goes back to it.
+    write_record "$id" || true
+    built || { sleep "${IMAGE_ONCE_RETRY:-1}"; built; } \
+      || die "no record of $image ($id); the run's other jobs on this host could not use it"
+    hold
+    retag "$id" "$shared" \
+      || echo "::warning title=image-once::the shared tag $shared could not be set to $id" >&2
+  else
+    docker rm "$record" >/dev/null 2>&1 || true
+    write_record "$id" \
+      || echo "::warning title=image-once::no record of $image; the run's next job on this host builds it again"
+  fi
   echo "ci-image-once: built $image ($id) for this run's jobs on this host"
   exit 0
 fi
