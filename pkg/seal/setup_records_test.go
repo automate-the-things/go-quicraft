@@ -237,7 +237,15 @@ func TestSetupRecords(t *testing.T) {
 				}
 
 				h := &setupHandler{b: b, panics: handler == "panics"}
-				out := callWithHandler(t, h, func() (uint64, error) { return 0, c.call(b, s) })
+				atReturn := 0
+				out := callWithHandlerAt(t, h, func() (uint64, error) { return 0, c.call(b, s) }, func() {
+					h.mu.Lock()
+					defer h.mu.Unlock()
+					atReturn = len(h.records)
+				})
+				if atReturn != len(c.records) {
+					t.Errorf("%d record(s) were written when the call returned, want %d", atReturn, len(c.records))
+				}
 				if out.panicked != nil || !errors.Is(out.err, c.want) {
 					t.Fatalf("the call ended with %+v, want error %v", out, c.want)
 				}
@@ -261,7 +269,7 @@ func TestSetupRecords(t *testing.T) {
 }
 
 // TestSetupRecordsHoldTheProbeError pins how the record of a failed probe holds
-// an error of the encryptor: its text is built when the lock is released, the
+// an error of the encryptor: it is formatted when the lock is released, the
 // logged form of an error that has one stands for its text, and a text method
 // that panics loses no record.
 func TestSetupRecordsHoldTheProbeError(t *testing.T) {
@@ -288,6 +296,55 @@ func TestSetupRecordsHoldTheProbeError(t *testing.T) {
 			want := probeRecord((&AADBindingProbeError{Stage: "encrypt", Err: errors.New(c.want)}).Error())
 			if len(h.records) != 3 || h.records[0] != want {
 				t.Fatalf("the records are\n%s\nwant 3, the first being\n%s", strings.Join(h.records, "\n"), want)
+			}
+		})
+	}
+}
+
+// TestReplaceAttrRecognisesTheProbeError pins that the log handler gets the
+// error of a failed probe with its type and finds the encryptor's error in it by
+// type, also when that one has a logged form of its own. No method of the
+// encryptor's error runs when the handler replaces the attribute.
+func TestReplaceAttrRecognisesTheProbeError(t *testing.T) {
+	plain, logged := &typedError{}, &loggedTypedError{}
+	for _, c := range []struct {
+		name  string
+		cause error
+		// found reports whether err holds cause, looked up by type.
+		found func(err error) bool
+		calls *int
+	}{
+		{"plain", plain, func(err error) bool {
+			var e *typedError
+			return errors.As(err, &e) && e == plain
+		}, &plain.calls},
+		{"logged form", logged, func(err error) bool {
+			var e *loggedTypedError
+			return errors.As(err, &e) && e == logged
+		}, &logged.calls},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			b := MustNewBarrier(DefaultBarrierConfig(1))
+			enc := newFaultyAADEncryptor(context.Background(), t)
+			enc.encryptErr = c.cause
+			var logs bytes.Buffer
+			h := slog.NewTextHandler(&logs, &slog.HandlerOptions{ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
+				if err, ok := a.Value.Any().(*AADBindingProbeError); ok && err.Stage == "encrypt" && c.found(err) {
+					a.Value = slog.StringValue("recognised")
+				}
+				return a
+			}})
+			out := callWithHandler(t, h, func() (uint64, error) {
+				return 0, b.Initialize(context.Background(), &hwStrategy{hwEnc: enc}, Credentials{})
+			})
+			if out != (rotateOutcome{}) {
+				t.Fatalf("Initialize ended with %+v, want a plain return", out)
+			}
+			if line := recordWith(t, logs.String(), "does not authenticate the AAD"); !strings.Contains(line, " error=recognised") {
+				t.Fatalf("record %q does not hold the replaced error", line)
+			}
+			if *c.calls != 0 {
+				t.Fatalf("a method of the encryptor's error ran %d time(s), want none", *c.calls)
 			}
 		})
 	}
