@@ -381,10 +381,11 @@ for name in BUILD_STEP_JOBS:
     with tempfile.TemporaryDirectory() as d:
         repo = sandbox(d)
         # ci.yml v1.91.0: a pool job builds through ci-image-once.sh, which
-        # ci-image-once-tests.py tests; here it only runs its command.
+        # ci-image-once-tests.py tests; here it only runs its command, and
+        # names the run's image as make does (`tag`, v1.91.2).
         once = os.path.join(repo, "scripts", "ci-image-once.sh")
         with open(once, "w") as f:
-            f.write('#!/bin/sh\necho "ONCE $*" >> "$STUB_DIR/log"\nwhile [ "$1" != "--" ]; do shift; done\nshift\nexec "$@"\n')
+            f.write('#!/bin/sh\necho "ONCE $*" >> "$STUB_DIR/log"\n[ "$1" != tag ] || { echo "$2"; exit 0; }\nwhile [ "$1" != "--" ]; do shift; done\nshift\nexec "$@"\n')
         os.chmod(once, 0o755)
         env = {"PATH": os.path.join(d, "bin") + os.pathsep + os.environ.get("PATH", "/usr/bin:/bin"), "STUB_DIR": d,
                "RUNNER_TEMP": d, "GITHUB_ENV": os.path.join(d, "env"), "HANDED_OVER": "toolchain-image-1",
