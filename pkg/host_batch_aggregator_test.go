@@ -207,6 +207,28 @@ func TestBatchAggregator_SubmitNoCopyAppliedUnchanged(t *testing.T) {
 	}
 }
 
+// TestBatchAggregator_RetryOfSameCommandAppliesTwice: the aggregator proposes
+// without a client session, so it is at-least-once. A caller that submits the
+// same bytes again after a success gets a second application, not the first
+// one's answer.
+func TestBatchAggregator_RetryOfSameCommandAppliesTwice(t *testing.T) {
+	h, machine := newBatchAggregatorHost(t)
+	agg := newBatchAggregator(t, h)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	for submit := 1; submit <= 2; submit++ {
+		if err := agg.Submit(ctx, batchAggregatorShard, []byte("x")); err != nil {
+			t.Fatalf("Submit %d: %v", submit, err)
+		}
+		entries, applied := machine.counts()
+		if applied["x"] != submit || entries != submit {
+			t.Fatalf("after submit %d the command was applied %d times in %d entries, want %d in %d",
+				submit, applied["x"], entries, submit, submit)
+		}
+	}
+}
+
 // TestBatchAggregator_CancelledSubmitNeverApplied: a Submit whose context is
 // already cancelled returns an error matching context.Canceled, and its
 // command is never applied, while a later live Submit still is.

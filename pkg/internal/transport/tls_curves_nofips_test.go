@@ -56,3 +56,29 @@ func assertHandshakeCurves(t *testing.T, role string, curves []tls.CurveID) {
 		}
 	}
 }
+
+// TestHandshakeCurvesExactOrderNoFIPS pins the standard build's whole list
+// and its order: a group added, dropped or moved changes what two nodes
+// negotiate, which the presence checks above do not see.
+func TestHandshakeCurvesExactOrderNoFIPS(t *testing.T) {
+	want := []tls.CurveID{
+		tls.X25519MLKEM768,
+		tls.SecP256r1MLKEM768,
+		tls.X25519,
+		tls.CurveP256,
+		tls.CurveP384,
+	}
+	if got := handshakeCurves(); !slices.Equal(got, want) {
+		t.Fatalf("handshakeCurves() = %v, want exactly %v in this order", got, want)
+	}
+	pair, err := buildMTLSTLS(testMTLSConfig(t), nil)
+	if err != nil {
+		t.Fatalf("buildMTLSTLS: %v", err)
+	}
+	if got := pair.client.CurvePreferences; !slices.Equal(got, want) {
+		t.Fatalf("dialer CurvePreferences = %v, want exactly %v in this order", got, want)
+	}
+	if got := pair.server.CurvePreferences; !slices.Equal(got, want) {
+		t.Fatalf("listener CurvePreferences = %v, want exactly %v in this order", got, want)
+	}
+}
