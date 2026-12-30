@@ -195,10 +195,9 @@ breached, so they are listed here:
   unknowable. This is the single configuration
   omission with the widest blast radius; see
   [docs/seal-barrier/user.md](docs/seal-barrier/user.md).
-- Pin `BarrierConfig.Algorithm` to an explicit value. The default is derived
-  from the local CPU, and the algorithm is both an HKDF domain separator and
-  the cipher `Decrypt` selects by epoch, so data that outlives one host needs a
-  cluster-wide choice.
+- Leave `BarrierConfig.Algorithm` unset unless you need a particular cipher. A
+  new barrier then uses AES-256-GCM and a loaded one the algorithm its sealed
+  root key records. Set it to load a sealed root key that records none.
 - Set `BarrierConfig.RequireContextAAD` if you require positional AEAD
   binding; it fails at startup rather than at the first write.
 - Set `BarrierConfig.MinEpoch` to the barrier's current epoch, read from a
@@ -214,7 +213,7 @@ breached, so they are listed here:
   together with the new epoch, and the record stays behind until you write that
   epoch or a later rotation reports a higher one.
   An unsealed barrier that encrypts takes no blob its loaded root key does not
-  verify, nor one that changes the epoch, salt or HKDF version:
+  verify, nor one that changes the epoch, salt, HKDF version or algorithm:
   `SetSealedRootKey` refuses it (`ErrLiveReloadKeyChange`, or
   `ErrSealedEpochRollback` for an older epoch). To load another blob, quiesce the shards the barrier serves, `Seal` it, then
   `SetSealedRootKey` and `Unseal`, and resume the shards only once that
@@ -235,7 +234,7 @@ breached, so they are listed here:
   cannot detect replay of an older authentic copy.
 - Set `BarrierConfig.RequireFIPS` if you require the FIPS 140-3 module.
   `FIPSEnabled()` is environment-derived, so without this flag a binary built
-  without the module fails open onto Argon2id and possibly ChaCha20-Poly1305.
+  without the module fails open onto Argon2id and accepts ChaCha20-Poly1305.
 - Leave `NonceTracking` unset (a nil `*bool` defaults to enabled) unless you
   have a specific reason. Tracking covers a bounded prefix of each epoch, not
   the whole of it.

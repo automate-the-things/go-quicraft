@@ -38,8 +38,7 @@ with its own state machine, log and membership. It provides:
 - a fixed-layout binary wire format (no protobuf)
 - a sharded WAL: 16 directory shards selected by `shardID % 16`, each with its
   own segment files, index and mutex
-- AEAD encryption at rest (AES-256-GCM or ChaCha20-Poly1305), chosen by
-  hardware detection
+- AEAD encryption at rest (AES-256-GCM by default, or another configured AEAD)
 - session-based at-most-once proposal delivery
 - three state machine tiers: in-memory, concurrent, on-disk
 
@@ -538,11 +537,11 @@ host's key-rotation loop rotates only the `WithBarrier` barrier, and
 
 Algorithm selection:
 
-- x86-64 with AES-NI, or ARM64 with crypto extensions: AES-256-GCM
-- otherwise ChaCha20-Poly1305, except in a `-tags fips` build, which does not
-  compile ChaCha20 in at all and uses AES-256-GCM
+- new data: AES-256-GCM on every machine
+- existing data: the algorithm its sealed root key records
+- `BarrierConfig.Algorithm` sets another one for new data; a `-tags fips` build
+  does not compile the ChaCha20 family in
   ([FIPS builds](../seal-barrier/engineering.md#fips-runtime-mode-vs-build-tag))
-- override with `BarrierConfig.Algorithm`
 
 Design:
 

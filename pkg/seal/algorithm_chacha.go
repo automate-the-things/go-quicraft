@@ -53,8 +53,3 @@ func init() {
 		newAEAD:      chacha20poly1305.NewX,
 	}
 }
-
-// softwareFallbackAlgorithm returns the algorithm SelectOptimalAlgorithm picks
-// for a software-only path on a CPU without AES-NI, where ChaCha20 is both
-// constant-time and considerably faster than a table-driven AES.
-func softwareFallbackAlgorithm() SymmetricAlgorithm { return AlgChaCha20Poly1305 }

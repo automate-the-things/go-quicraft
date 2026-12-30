@@ -461,10 +461,9 @@ func (e *SupersededError) Unwrap() error { return ErrBarrierSuperseded }
 // key for a different primitive, and every read fails with the deliberately
 // generic ErrDecryptionFailed — indistinguishable from tampering.
 //
-// The message names both algorithms so the operator can pin the right one
-// explicitly via BarrierConfig.Algorithm rather than guessing (the usual cause
-// is a restore onto a host whose CPU makes SelectOptimalAlgorithm choose
-// differently; see its documentation).
+// The message names both algorithms so the operator can set
+// BarrierConfig.Algorithm to the right one rather than guess. A barrier with no
+// configured algorithm follows the sealed root key and never returns it.
 type AlgorithmMismatchError struct {
 	// Sealed is the algorithm recorded in the persisted sealed root key.
 	Sealed SymmetricAlgorithm

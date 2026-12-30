@@ -37,9 +37,9 @@ const (
 //     software-strategy constructors) refuse Argon2id with
 //     ErrKDFNotFIPSApproved — including the explicitly-Argon2id constructor
 //     NewSoftwareStrategyWithParams. See kdf.go.
-//   - Cipher: SelectOptimalAlgorithm returns AES-256-GCM unconditionally, and
-//     BarrierConfig.Validate rejects the ChaCha20/XChaCha20 algorithms, which
-//     are not FIPS-approved.
+//   - Cipher: BarrierConfig.Validate and SetSealedRootKey reject the
+//     ChaCha20/XChaCha20 algorithms, which are not FIPS-approved. The default,
+//     AES-256-GCM, is approved.
 //
 // Detection is environmental, so a false return means either "FIPS was not
 // requested" or "FIPS was requested but this binary has no module" — and the

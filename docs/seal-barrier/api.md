@@ -107,7 +107,7 @@ func (b *Barrier) Unseal(ctx context.Context, strategy SealingStrategy, creds Cr
 |---|---|
 | Request | the persisted blob, then the strategy and credentials |
 | Response | Unsealed, with a DEK re-derived for every known epoch |
-| Errors (`SetSealedRootKey`) | `ErrNilSealedData`, `ErrInvalidSealedEpoch`, `ErrSealedEpochRollback`, `ErrInvalidSealedSalt`, `ErrTooManyKnownEpochs`, `ErrKnownEpochAboveCurrent`, `ErrInvalidSealedEpochs`, `ErrUnsupportedHKDFVersion`, `*AlgorithmMismatchError`, `ErrBarrierSuperseded`, `ErrLiveReloadKeyChange` (the barrier is unsealed, and its root key does not verify the blob or the blob changes the epoch, salt or HKDF version; a changed HKDF version also matches `ErrUnsupportedHKDFVersion`), `*StatePersistError{Op:"claim"}` (the barrier is unsealed, and the claim carried into a blob below it was not persisted), and a root-key open error. On an unsealed barrier `ErrBarrierSuperseded` also covers a blob below the claim of a barrier that is already superseded |
+| Errors (`SetSealedRootKey`) | `ErrNilSealedData`, `ErrInvalidSealedEpoch`, `ErrSealedEpochRollback`, `ErrInvalidSealedSalt`, `ErrTooManyKnownEpochs`, `ErrKnownEpochAboveCurrent`, `ErrInvalidSealedEpochs`, `ErrUnsupportedHKDFVersion`, `*AlgorithmMismatchError`, `ErrUnsupportedAlgorithm` and `ErrAlgorithmNotFIPSApproved` (no algorithm is configured, and the blob records none, or one this build or FIPS mode does not allow), `ErrBarrierSuperseded`, `ErrLiveReloadKeyChange` (the barrier is unsealed, and its root key does not verify the blob or the blob changes the epoch, salt, HKDF version or algorithm; a changed HKDF version also matches `ErrUnsupportedHKDFVersion`), `*StatePersistError{Op:"claim"}` (the barrier is unsealed, and the claim carried into a blob below it was not persisted), and a root-key open error. On an unsealed barrier `ErrBarrierSuperseded` also covers a blob below the claim of a barrier that is already superseded |
 | Errors (`Unseal`) | `ErrBarrierNotInit`, `ErrBarrierUnsealed`, `ErrBarrierSuperseded`, `ErrUnsealBackoff`, `ErrSealedStateUnauthenticated`, `ErrContextAADUnsupported`, `*UnsealError`, `*KeyDerivationError`, `ErrInvalidSealedKey` (a `StatePersister` is configured and the largest `LoadGeneration` has no successor to claim), `*StatePersistError{Op:"claim"}`, `ErrInvalidRootKeySize`, `ErrNoBarrierEncryptor`, `*Error{Strategy:"unseal"}`, `ctx.Err()`, and errors from the strategy or the `AEADProvider` |
 | Permission | the credential |
 
@@ -425,7 +425,8 @@ exactly two values.
 ### Algorithms and helpers
 
 ```go
-func SelectOptimalAlgorithm(isHardwareBacked bool) SymmetricAlgorithm
+func SelectOptimalAlgorithm(isHardwareBacked bool) SymmetricAlgorithm // always AlgAES256GCM
+func SymmetricAlgorithmByName(name string) (SymmetricAlgorithm, error) // exact name; ErrUnsupportedAlgorithm
 func HasAESNI() bool
 func FIPSEnabled() bool
 func DeriveKey(passphrase, salt []byte, version KDFVersion, params KDFParams) ([]byte, error)

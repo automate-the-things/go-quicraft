@@ -53,7 +53,7 @@ const (
 	AlgAES256GCM SymmetricAlgorithm = 0x03
 
 	// AlgChaCha20Poly1305 selects ChaCha20-Poly1305: 32-byte key, 12-byte nonce.
-	// Preferred on hardware without AES-NI acceleration.
+	// Faster than AES-GCM on hardware without AES acceleration.
 	//
 	// Not available in a FIPS build. ChaCha20-Poly1305 is not FIPS-approved, so
 	// the implementation lives in algorithm_chacha.go behind //go:build !fips and
@@ -269,41 +269,22 @@ func HasAESNI() bool {
 	}
 }
 
-// SelectOptimalAlgorithm returns the best symmetric algorithm for the current
-// execution environment. Hardware-backed operations always prefer AES-256-GCM
-// because the hardware token provides its own acceleration. Software-only paths
-// use AES-256-GCM on CPUs with AES-NI, and fall back to ChaCha20-Poly1305 on
-// CPUs without hardware AES acceleration where ChaCha20 is constant-time and
-// significantly faster.
-//
-// Warning — do not use this to pick the data-path algorithm of any deployment
-// whose data outlives the host that wrote it. The choice depends on the local
-// CPU (AES-NI present or masked by the hypervisor), and the algorithm is both an
-// HKDFV2 domain separator and the cipher Decrypt selects by epoch: restore the
-// same sealed root key or data directory onto a host that chooses differently
-// and every read fails with the generic ErrDecryptionFailed.
-// Pin BarrierConfig.Algorithm explicitly for anything persistent, and for a
-// mixed-generation cluster pin the same value on every node.
-// SealedRootKey.Algorithm records the choice so a later mismatch is refused at
-// load (AlgorithmMismatchError) instead of surfacing as unreadable data; it
-// cannot help a blob written before that field existed. This function remains
-// appropriate for ephemeral, single-host uses (a transport or session cipher).
-//
-// Under FIPS 140 mode the data-path cipher must be FIPS-approved:
-// AES-256-GCM is returned unconditionally, even on CPUs without AES-NI.
-// ChaCha20-Poly1305 is not an approved algorithm, and a "FIPS"
-// deployment silently selecting it on non-AES-NI hardware would violate
-// the deployment's compliance claim.
-//
-// That is the runtime guard, and it is retained. A binary built with -tags fips
-// additionally has no ChaCha20 to select: softwareFallbackAlgorithm returns
-// AES-256-GCM there, because the ChaCha20 implementation is not compiled in.
-func SelectOptimalAlgorithm(isHardwareBacked bool) SymmetricAlgorithm {
-	if FIPSEnabled() {
-		return AlgAES256GCM
+// SelectOptimalAlgorithm returns the default algorithm, AES-256-GCM. It is the
+// same on every machine and in every build, and depends neither on the CPU nor
+// on the argument, which is ignored: the algorithm belongs to the data, which
+// may be moved to another host.
+func SelectOptimalAlgorithm(_ bool) SymmetricAlgorithm {
+	return AlgAES256GCM
+}
+
+// SymmetricAlgorithmByName returns the algorithm whose String is name, for
+// settings that hold names. The name is matched exactly, case included. A name
+// this build does not have is refused with ErrUnsupportedAlgorithm.
+func SymmetricAlgorithmByName(name string) (SymmetricAlgorithm, error) {
+	for alg, p := range algorithmRegistry {
+		if p.name == name {
+			return alg, nil
+		}
 	}
-	if isHardwareBacked || HasAESNI() {
-		return AlgAES256GCM
-	}
-	return softwareFallbackAlgorithm()
+	return 0, ErrUnsupportedAlgorithm
 }
