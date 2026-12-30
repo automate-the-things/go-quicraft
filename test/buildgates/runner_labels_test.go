@@ -223,6 +223,39 @@ func TestSuiteTempDirNamesTheRefusedParents(t *testing.T) {
 	}
 }
 
+// TestSuiteTempDirNamesAnUnresolvableParent pins that a relative parent is
+// named, with the cause, when the working directory it depends on is gone. It
+// changes the working directory, so it is not parallel.
+func TestSuiteTempDirNamesAnUnresolvableParent(t *testing.T) {
+	cwd := filepath.Join(t.TempDir(), "removed")
+	if err := os.Mkdir(cwd, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(cwd)
+	t.Setenv("PWD", "") // os.Getwd must ask the system
+	if err := os.Remove(cwd); err != nil {
+		t.Fatal(err)
+	}
+	_, cause := filepath.Abs("relative-parent")
+	if cause == nil {
+		t.Fatal("a relative path is resolved in a removed working directory")
+	}
+
+	long := "/" + strings.Repeat("d", suiteTempParentMax)
+	dir, err := makeSuiteTempDir("relative-parent", long)
+	if err == nil {
+		t.Fatalf("made %s, want an error", dir)
+	}
+	for _, parent := range []string{"relative-parent", long} {
+		if !strings.Contains(err.Error(), parent) {
+			t.Errorf("the error does not name %s: %v", parent, err)
+		}
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the error does not wrap the cause %v: %v", cause, err)
+	}
+}
+
 // runTemplateTests runs one of the CI template's python test scripts, with env
 // added to the process environment, and fails unless it exits 0 and reports
 // ALL PASS.
