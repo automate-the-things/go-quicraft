@@ -424,6 +424,9 @@ func callWithHandler(t *testing.T, h slog.Handler, call func() (uint64, error)) 
 // before the contained diagnostics are waited for.
 func callWithHandlerAt(t *testing.T, h slog.Handler, call func() (uint64, error), atReturn func()) rotateOutcome {
 	t.Helper()
+	// A Rotate or Reset that prepared the barrier writes its records on another
+	// goroutine; h must not get them.
+	drainContained(t)
 	prev := slog.Default()
 	// SetDefault also points the log package at the new handler, and setting the
 	// previous logger again does not undo that.
@@ -448,21 +451,26 @@ func callWithHandlerAt(t *testing.T, h slog.Handler, call func() (uint64, error)
 			out.text = out.err.Error()
 		}
 	}()
-	const wait = 10 * time.Second
 	var out rotateOutcome
 	select {
 	case out = <-ended:
-	case <-time.After(wait):
+	case <-time.After(10 * time.Second):
 		t.Fatal("the call did not end while the log handler ran")
 	}
+	drainContained(t)
+	return out
+}
+
+// drainContained returns once every record queued so far is written.
+func drainContained(t *testing.T) {
+	t.Helper()
 	drained := make(chan struct{})
 	supervise.LogContained(func() { close(drained) })
 	select {
 	case <-drained:
-	case <-time.After(wait):
+	case <-time.After(10 * time.Second):
 		t.Fatal("the contained diagnostics were not handled")
 	}
-	return out
 }
 
 // TestLogHandlerCannotChangeHowARotationEnds pins that the diagnostic of a

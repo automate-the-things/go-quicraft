@@ -428,7 +428,7 @@ type Barrier struct {
 // supervise.LogContained. Some callers hold the barrier's lock, and some are
 // deferred while a panic unwinds: a log handler that uses the barrier must not
 // block them, and one that panics must not replace that panic. A method that
-// holds the write lock and may run in runLocked uses releaseEnclaveLocked.
+// holds the write lock and may run in runLocked uses releaseRootKeyLocked.
 func releaseEnclave(e enclave.ByteAccess, what string) {
 	if e == nil {
 		return
@@ -438,15 +438,15 @@ func releaseEnclave(e enclave.ByteAccess, what string) {
 	}
 }
 
-// releaseEnclaveLocked is releaseEnclave for a caller that holds b.mu (write
-// lock): the warning goes through recordLocked, so in a method that uses
+// releaseRootKeyLocked is releaseEnclave for the opened root key and a caller
+// that holds b.mu (write lock): the warning goes through recordLocked, so in a method that uses
 // runLocked it is a record of that call and keeps its place among the others.
-func (b *Barrier) releaseEnclaveLocked(e enclave.ByteAccess, what string) {
+func (b *Barrier) releaseRootKeyLocked(e enclave.ByteAccess) {
 	if e == nil {
 		return
 	}
 	if err := e.Destroy(); err != nil {
-		b.recordValueLocked(slog.LevelWarn, err, func(logged any) { warnEnclaveRelease(what, logged) })
+		b.recordValueLocked(slog.LevelWarn, err, func(logged any) { warnEnclaveRelease("root key", logged) })
 	}
 }
 
@@ -486,7 +486,7 @@ func releaseSealed(s enclave.Sealed, what string) {
 }
 
 // releaseSealedLocked is releaseSealed for a caller that holds b.mu (write
-// lock), as releaseEnclaveLocked is for releaseEnclave.
+// lock), as releaseRootKeyLocked is for releaseEnclave.
 func (b *Barrier) releaseSealedLocked(s enclave.Sealed, what string) {
 	if s == nil {
 		return
@@ -695,7 +695,7 @@ func (b *Barrier) initializeLocked(ctx context.Context, strategy SealingStrategy
 	if rootEnc == nil {
 		return &Error{Strategy: "initialize", Err: enclave.ErrEnclaveDestroyed}
 	}
-	defer b.releaseEnclaveLocked(rootEnc, "root key")
+	defer b.releaseRootKeyLocked(rootEnc)
 
 	// Everything that touches the root key runs inside the borrow, so a Destroy
 	// cannot unmap the pages underneath it. Nesting a second enclave operation in
@@ -1261,7 +1261,7 @@ func (b *Barrier) unsealLocked(ctx context.Context, strategy SealingStrategy, cr
 	if rootEnc == nil {
 		return &Error{Strategy: "unseal", Err: enclave.ErrEnclaveDestroyed}
 	}
-	defer b.releaseEnclaveLocked(rootEnc, "root key")
+	defer b.releaseRootKeyLocked(rootEnc)
 
 	return rootEnc.WithBytes(func(rootKey []byte) error {
 		copy(rootKey, heapKey)
@@ -2834,7 +2834,7 @@ func (b *Barrier) rotateLocked(ctx context.Context) (uint64, error) {
 	if err != nil {
 		return 0, err
 	}
-	defer b.releaseEnclaveLocked(rootBuf, "root key")
+	defer b.releaseRootKeyLocked(rootBuf)
 	// The root key is borrowed twice, each borrow scoped to the one call that
 	// reads it: the derivation here and the state MAC re-stamp in step 2. Neither
 	// borrow spans the sealing in step 1b, which may block on a provider.
@@ -3609,7 +3609,7 @@ func (b *Barrier) verifyLiveReloadLocked(s *SealedRootKey, op string) (checked b
 	if err != nil {
 		return false, err
 	}
-	defer b.releaseEnclaveLocked(rootBuf, "root key")
+	defer b.releaseRootKeyLocked(rootBuf)
 	// WithBytes returns ErrEnclaveDestroyed BEFORE it calls fn when the opened
 	// buffer is nil or wiped. That error comes from this barrier's own key,
 	// not from the blob, so the check is conclusive only once fn has run and
@@ -3733,7 +3733,7 @@ func (b *Barrier) restampStateMACFromEnclaveLocked(ctx context.Context, s *Seale
 	if err != nil {
 		return err
 	}
-	defer b.releaseEnclaveLocked(rootBuf, "root key")
+	defer b.releaseRootKeyLocked(rootBuf)
 	return rootBuf.WithBytes(func(root []byte) error {
 		return b.restampStateMACLocked(root, s)
 	})
