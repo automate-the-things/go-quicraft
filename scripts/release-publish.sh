@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# release-publish: v1.4. The version, the tag and the GitHub release of
+# release-publish: v1.5. The version, the tag and the GitHub release of
 # release-on-push.yml. Copy to scripts/release-publish.sh (chmod +x).
 #
 #   release-publish.sh finish            publish the draft of a run that died
@@ -40,8 +40,9 @@
 # A release candidate tag (vX.Y.Z-rc.N) does not move the count:
 # the alphas stay in the line below the next stable version. "The highest
 # tag" is everywhere here the highest one that is not a candidate, and a VERSION
-# that names a candidate is no floor. A commit that a candidate or a stable tag
-# names gets no alpha.
+# that names a candidate is no floor. Only that exact form is a candidate; any
+# other suffix counts by its X.Y.Z. A commit that a candidate or a stable tag
+# names or contains gets no alpha, also when its green run ends after the tag.
 #
 # Environment:
 #   HEAD_SHA         finish, plan: the commit whose CI run on main was green
@@ -55,6 +56,8 @@ set -euo pipefail
 shopt -s inherit_errexit
 
 NUM='(0|[1-9][0-9]*)'
+# release-candidate.mk's form, without the v. [.] and not \., which awk -v would unescape.
+CANDIDATE="${NUM}[.]${NUM}[.]${NUM}-rc[.][1-9][0-9]*"
 SUBJECT='release-on-push:'
 DOCS_ONLY_PATTERN='(\.md$|^docs/)'   # as in ci.yml
 read -r -a MODULES <<<"${RELEASE_MODULES:-}"
@@ -64,7 +67,7 @@ fail() { echo "::error::$*" >&2; exit 1; }
 
 # Every root tag but the release candidates, the highest first.
 counted_tags() { # [git tag options]
-  git -c versionsort.suffix=- tag --list 'v*' --sort=-v:refname "$@" | awk '!/-rc/'
+  git -c versionsort.suffix=- tag --list 'v*' --sort=-v:refname "$@" | awk -v rc="^v$CANDIDATE\$" '$0 !~ rc'
 }
 
 highest_tag() {
@@ -73,9 +76,9 @@ highest_tag() {
   printf '%s' "${all%%$'\n'*}"
 }
 
-# The candidate or stable tag that names this commit, or nothing.
+# A candidate or stable tag that names or contains this commit, or nothing.
 named_release() { # commit
-  git tag --list 'v*' --points-at "$1" | awk '/^v[0-9]/ && (/-rc/ || !/-/) && !n++'
+  git tag --list 'v*' --contains "$1" | awk -v rc="^v$CANDIDATE\$" '/^v[0-9]/ && ($0 ~ rc || !/-/) && !n++'
 }
 
 # The next version: the highest tag with PATCH + 1, or VERSION when that is
@@ -91,7 +94,7 @@ next_tag() {
   fi
   [ -f VERSION ] || fail "this commit has no VERSION file"
   floor=$(tr -d '[:space:]' < VERSION)
-  if [[ $floor == *-rc* ]]; then
+  if [[ $floor =~ ^v?$CANDIDATE$ ]]; then
     [ -n "$next" ] || fail "VERSION names the release candidate $floor and no alpha or stable tag exists: there is no number to count from"
     printf 'v%s-alpha' "$next"; return
   fi
@@ -250,15 +253,13 @@ plan() {
     fi
   fi
   named=$(named_release "$HEAD_SHA")
-  if [ -n "$named" ]; then echo "$HEAD_SHA already is $named: nothing to release"; return; fi
+  if [ -n "$named" ]; then echo "$HEAD_SHA is contained in $named: nothing to release"; return; fi
   sha=$HEAD_SHA
   if docs_only "$HEAD_SHA"; then
     sha=$(tested_code "$HEAD_SHA" "${at:-}")
     if [ -z "$sha" ]; then
       echo "$HEAD_SHA changes documentation only, and no green code commit waits: nothing to release"; return
     fi
-    named=$(named_release "$sha")
-    if [ -n "$named" ]; then echo "$sha already is $named: nothing to release"; return; fi
     echo "$HEAD_SHA changes documentation only; $sha is the newest green commit with code"
   fi
   tag=$(next_tag)
@@ -309,7 +310,7 @@ publish() {
       fi
     fi
     named=$(named_release "$sha")
-    [ -z "$named" ] || fail "$named was tagged on $sha while the gates ran: it gets no alpha"
+    [ -z "$named" ] || fail "$named, tagged while the gates ran, contains $sha: it gets no alpha"
     [ "$(next_tag)" = "$tag" ] || fail "$tag is no longer the next version: $(next_tag) is"
   elif [ "$have" -ne "$all" ] || ! own_tag "$tag"; then
     fail "$tag exists and this workflow did not make it whole: a person must look"

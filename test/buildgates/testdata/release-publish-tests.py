@@ -377,9 +377,9 @@ def candidate_does_not_count(r, n):
     b = r.commit("second")
     tag(r, "v1.1.0-rc.1", b)
     rc, out, o = r.plan(b)
-    check(rc == 0 and o == {} and "already is v1.1.0-rc.1" in out, f"{n}: a candidate's commit gets no alpha: {out} {o}")
+    check(rc == 0 and o == {} and "is contained in v1.1.0-rc.1" in out, f"{n}: a candidate's commit gets no alpha: {out} {o}")
     rc, out = r.publish("v1.0.10-alpha", b)
-    check(rc != 0 and "v1.1.0-rc.1 was tagged on" in out and r.releases() == {}, f"{n}: nor when it was tagged while the gates ran: {out}")
+    check(rc != 0 and "v1.1.0-rc.1, tagged while the gates ran" in out and r.releases() == {}, f"{n}: nor when it was tagged while the gates ran: {out}")
     c = r.commit("third")
     _, out, o = r.plan(c)
     check(o.get("tag") == "v1.0.10-alpha", f"{n}: the alphas stay below the candidate: {out} {o}")
@@ -440,10 +440,58 @@ def docs_after_a_candidate(r, n):
     tag(r, "v0.2.0-rc.2", d3)
     r.runs(**{"c" + d3: ["success"]})
     rc, out, o = r.plan(d4)
-    check(rc == 0 and o == {} and "already is v0.2.0-rc.2" in out, f"{n}: the tested commit is a candidate: {out} {o}")
+    check(rc == 0 and o == {}, f"{n}: the tested commit is a candidate: {out} {o}")
     r.runs(**{"c" + c: ["success"]})
     rc, out, o = r.plan(d4)
-    check(rc == 0 and o.get("tag") == "v0.1.1-alpha" and o.get("sha") == c, f"{n}: code since the candidate is released: {out} {o}")
+    check(rc == 0 and o == {}, f"{n}: the candidate contains the code: {out} {o}")
+    e = r.change("main.go")
+    d5 = r.change("docs/e.md")
+    r.runs(**{"c" + e: ["success"]})
+    rc, out, o = r.plan(d5)
+    check(rc == 0 and o.get("tag") == "v0.1.1-alpha" and o.get("sha") == e, f"{n}: code since the candidate is released: {out} {o}")
+
+
+def delayed_run_below_a_candidate(r, n):
+    a = r.commit("first")
+    tag(r, "v1.0.9-alpha", a)
+    b = r.commit("second")
+    _, out, o = r.plan(b)
+    check(o.get("tag") == "v1.0.10-alpha", f"{n}: before the candidate: {out} {o}")
+    c = r.commit("third")
+    tag(r, "v1.1.0-rc.1", c)
+    rc, out = r.publish("v1.0.10-alpha", b)
+    check(rc != 0 and "v1.1.0-rc.1, tagged while the gates ran" in out and r.releases() == {}, f"{n}: tagged on a later commit while the gates ran: {out}")
+    rc, out, o = r.plan(b)
+    check(rc == 0 and o == {} and "is contained in v1.1.0-rc.1" in out, f"{n}: a green run that ends late: {out} {o}")
+
+
+def only_the_exact_form_is_a_candidate(r, n):
+    a = r.commit("first")
+    tag(r, "v1.0.9-alpha", a)
+
+    def version(text):
+        with open(os.path.join(r.work, "VERSION"), "w") as f:
+            f.write(text + "\n")
+        r.git("add", "VERSION")
+        return r.plan(r.commit("VERSION " + text))
+
+    for text in ("1.1-rc.1", "1.1.0.1-rc.1", "x-rc.1", "01.1.0-rc.1"):
+        rc, out, o = version(text)
+        check(rc != 0 and o == {} and "does not name an X.Y.Z version" in out, f"{n}: VERSION {text}: {out} {o}")
+    for text, want in (("1.2.0-beta-rcfix", "v1.2.0-alpha"), ("1.3.0-rc.0", "v1.3.0-alpha"), ("1.4.0-rc.1x", "v1.4.0-alpha"),
+                       ("1.5.0-rc.1", "v1.0.10-alpha"), ("v1.5.0-rc.12", "v1.0.10-alpha")):
+        rc, out, o = version(text)
+        check(rc == 0 and o.get("tag") == want, f"{n}: VERSION {text}: {out} {o}")
+    b = r.commit("second")
+    tag(r, "v1.2.0-beta-rcfix", b)
+    _, out, o = r.plan(b)
+    check(o == {} and "already is v1.2.0-beta-rcfix" in out, f"{n}: such a tag counts: {out} {o}")
+    c = r.commit("third")
+    _, out, o = r.plan(c)
+    check(o.get("tag") == "v1.2.1-alpha", f"{n}: and gives the next number: {out} {o}")
+    tag(r, "v1.1.0-beta-rcfix", c)
+    _, out, o = r.plan(c)
+    check(o.get("tag") == "v1.2.1-alpha", f"{n}: a lower one keeps no alpha back: {out} {o}")
 
 
 def nested_tag_taken(r, n):
@@ -565,6 +613,7 @@ for fn in (green, docs_only_commits, failed_gate_uses_no_number, push_dies_then_
            older_draft_is_named, draft_of_the_same_number, another_commit_checked_out, version_without_patch, publish_rerun_keeps_the_draft,
            draft_deleted_by_a_person, draft_deleted_then_upload_dies, draft_incomplete_or_stale, hand_tags,
            candidate_does_not_count, only_a_candidate, interrupted_below_a_candidate, docs_after_a_candidate,
+           delayed_run_below_a_candidate, only_the_exact_form_is_a_candidate,
            nested_tag_taken, nested_tag_moved, nested_tag_taken_meanwhile, divergent_tag, refusals, unreadable_tags):
     case(fn)
 

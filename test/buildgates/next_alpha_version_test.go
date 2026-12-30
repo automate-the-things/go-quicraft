@@ -24,6 +24,7 @@ func TestNextAlphaVersionFollowsTheHighestTag(t *testing.T) {
 		{name: "only candidates", tags: []string{"v1.0.0-rc.2", "v1.1.0-rc.1"}, want: "v0.0.1-alpha"},
 		{name: "alpha below a candidate", tags: []string{"v1.0.9-alpha", "v1.1.0-rc.1"}, want: "v1.0.10-alpha"},
 		{name: "stable after its candidate", tags: []string{"v1.0.9-alpha", "v1.1.0-rc.1", "v1.1.0"}, want: "v1.1.1-alpha"},
+		{name: "suffix that only contains -rc", tags: []string{"v1.0.9-alpha", "v1.2.0-beta-rcfix"}, want: "v1.2.1-alpha"},
 		{name: "new major", tags: []string{"v1.9.9", "v1.10.9-rc.2", "v2.0.0"}, want: "v2.0.1-alpha"},
 		{name: "invalid highest tag", tags: []string{"v2.0.0", "v9.bad"}},
 	} {

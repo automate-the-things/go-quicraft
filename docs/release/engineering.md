@@ -117,7 +117,8 @@ tags a commit only after the release gates passed on it:
    `make next-alpha-version` prints the version after the highest tag by the
    same rule, without reading `VERSION`. A commit that the highest tag already
    contains gets none, so rerunning its CI run releases nothing. A commit that
-   a candidate or a stable tag names gets none either. A commit that
+   a candidate or a stable tag names or contains gets none either, also when its
+   CI run ends after that tag. A commit that
    changes only `.md` files and `docs/` gets none of its own: the job then looks
    for the newest commit with code since the highest tag and takes the first
    commit from there on that has a CI run on `main`, if that run is green.
