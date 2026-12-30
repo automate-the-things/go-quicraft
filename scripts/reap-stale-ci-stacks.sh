@@ -58,6 +58,10 @@
 # `{{.Metadata.LastTagTime.Unix}}` is a template error, the inspect line came
 # back without an id, and v3 and v4 then removed the tag whatever its age or
 # lease. An image the inspect gives no id for is now kept.
+# v9 (ci-template v1.93.1): the run tags under a registry name too,
+# <registry>/<owner>/<repository>-toolchain and <registry>/<owner>/<prefix>it.
+# A job that sets IMAGE_REGISTRY (ci-registry-login.sh) builds under that name,
+# and v8 listed the bare names only. Under a registry name only run tags go.
 # v8 (ci-template v1.91.2): the runs' own image tags too, <image>-r<run
 # id>-<attempt> (ci-image-once.sh v3), of the toolchain image
 # (<repository>-toolchain) and of the integration image. Such a tag goes when
@@ -251,15 +255,17 @@ fi
 is_run_tag() { [[ $1 =~ -r[0-9]+-[0-9]+$ ]]; }
 refs=
 if [ "${REAP_DRY_RUN:-0}" = 1 ] || image_lock; then
-  refs=$(dk images --filter "reference=${prefix}it" --format '{{.Repository}}:{{.Tag}}')
-  [ -z "$tc_repo" ] || refs+=" $(dk images --filter "reference=$tc_repo" --format '{{.Repository}}:{{.Tag}}')"
+  refs=$(dk images --filter "reference=${prefix}it" --filter "reference=*/*/${prefix}it" --format '{{.Repository}}:{{.Tag}}')
+  [ -z "$tc_repo" ] || refs+=" $(dk images --filter "reference=$tc_repo" --filter "reference=*/*/$tc_repo" --format '{{.Repository}}:{{.Tag}}')"
 else
   echo "keep  every ${prefix}it image (the image lock was not free within ${lock_wait}s)"
 fi
 for ref in $refs; do
-  case $ref in
-    "${prefix}it:"*) ;;
-    "$tc_repo:"*) is_run_tag "$ref" || continue ;;   # the shared toolchain tag is not this script's
+  name=${ref%:*}
+  case $name in
+    "${prefix}it") ;;
+    */"${prefix}it") is_run_tag "$ref" || continue ;;
+    "${tc_repo:-/}" | */"${tc_repo:-/}") is_run_tag "$ref" || continue ;;   # the shared toolchain tag is not this script's
     *) continue ;;
   esac
   in_budget || break

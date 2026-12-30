@@ -2821,7 +2821,7 @@ release-artifacts:
 next-alpha-version:
 	@set -eu; \
 	tags=$$(git -c versionsort.suffix=- tag --list 'v*' --sort=-v:refname); \
-	latest=$$(printf '%s\n' "$$tags" | awk '!/-rc/ && !n++'); \
+	latest=$$(printf '%s\n' "$$tags" | awk '!/^v(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)-rc[.][1-9][0-9]*$$/ && !n++'); \
 	latest=$${latest:-v0.0.0}; \
 	printf '%s\n' "$$latest" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$$' || { echo "Invalid highest tag: $$latest" >&2; exit 1; }; \
 	base=$${latest%%-*}; patch=$${base##*.}; next=$$((patch + 1)); \
