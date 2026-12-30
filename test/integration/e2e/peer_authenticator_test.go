@@ -227,8 +227,8 @@ func TestPeerAuthenticator_ClusterElectsAndReplicates(t *testing.T) {
 // TestPeerAuthenticator_Version1MemberStaysOut: a member that runs the first
 // version cannot join two members that run the second. Those two elect and
 // commit; the third learns no leader and applies none of their entries. Both
-// sides report the typed error. When one of the two stops, the other gets no
-// vote from the third, so the shard has no leader.
+// sides report the typed error. When one of the two stops, the other steps
+// down and gets no vote from the third, so the shard has no leader.
 func TestPeerAuthenticator_Version1MemberStaysOut(t *testing.T) {
 	_, key, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -289,15 +289,19 @@ func TestPeerAuthenticator_Version1MemberStaysOut(t *testing.T) {
 	}
 	wantOut()
 
-	stopped := cluster.waitForClusterLeader(1, leaderElectionTimeout)
-	cluster.stopNode(stopped)
+	// Stop the follower of the two: a leader that closes hands over first.
+	leader := cluster.waitForClusterLeader(1, leaderElectionTimeout)
+	cluster.stopNode(1 - leader)
+	waitForCondition(t, failoverTimeout, "the leader steps down without its only peer", func() bool {
+		return cluster.findLeader(1) < 0
+	})
 	tick := time.NewTicker(20 * time.Millisecond)
 	defer tick.Stop()
 	hold := time.NewTimer(5 * electionRound)
 	defer hold.Stop()
 	for {
-		if leader := cluster.findLeader(1); leader >= 0 {
-			t.Fatalf("host %d leads after host %d stopped: the outsider voted", leader, stopped)
+		if idx := cluster.findLeader(1); idx >= 0 {
+			t.Fatalf("host %d leads after host %d stopped: the outsider voted", idx, 1-leader)
 		}
 		select {
 		case <-hold.C:

@@ -110,6 +110,19 @@ var (
 	ErrPeerVerifierWithoutTransport = errors.New(
 		"quicraft: WithPeerVerifier cannot be combined with a disabled transport")
 
+	// ErrNilPeerAuthenticator is returned by NewHost when
+	// WithPeerAuthenticator is given a nil hook, which would run no
+	// peer-verification exchange.
+	ErrNilPeerAuthenticator = errors.New(
+		"quicraft: WithPeerAuthenticator was given a nil PeerAuthenticator")
+
+	// ErrPeerAuthenticatorWithoutTransport is returned by NewHost when
+	// WithPeerAuthenticator is combined with WithoutTransport (or
+	// TransportConfig.TransportDisabled): a host without a transport has no
+	// peer connection for the hook to check.
+	ErrPeerAuthenticatorWithoutTransport = errors.New(
+		"quicraft: WithPeerAuthenticator cannot be combined with a disabled transport")
+
 	// ErrBarrierPlaintextLogDB is returned by NewHost when WithBarrier is
 	// configured together with a caller-supplied LogDB that does not encrypt
 	// at rest. The host-wide barrier is wired only into the DEFAULT WAL, so a
@@ -683,6 +696,45 @@ type PeerVerifier = transport.PeerVerifier
 // may send, in bytes.
 const MaxPeerProofSize = transport.MaxPeerProofSize
 
+// PeerAuthenticator is the host's hook for the second version of the
+// peer-verification exchange, set with WithPeerAuthenticator. Begin is called
+// once per connection, on the accepting end when the dialer's request has
+// arrived, and returns the calls of that connection. It may run concurrently
+// for different connections. The hook must bind every authenticator to its
+// connection, through PeerConnection.TLS: the transport cannot check that. It
+// is an alias of the transport interface.
+type PeerAuthenticator = transport.PeerAuthenticator
+
+// PeerAuthentication is one connection's part of a PeerAuthenticator. Request
+// returns the request this end sends, Authenticate the authenticator that
+// answers the peer's request, and Verify checks the authenticator the peer
+// made for this end's request; a nil error accepts the peer. The calls of one
+// connection never overlap, and the exchange's context (the transport's
+// 5-second dial timeout) bounds all of them together. It is an alias of the
+// transport interface.
+type PeerAuthentication = transport.PeerAuthentication
+
+// PeerConnection is what PeerAuthenticator.Begin learns of a connection:
+// whether this end dialed it, and its TLS state, with this end's certificate,
+// the peer's verified chain and the exporter.
+type PeerConnection = transport.PeerConnection
+
+// The largest messages of the second version of the exchange, in bytes. A hook
+// that returns a longer one, and a peer that sends one, is refused.
+const (
+	// MaxPeerRequestSize bounds what PeerAuthentication.Request may return.
+	MaxPeerRequestSize = transport.MaxPeerRequestSize
+	// MaxPeerAuthenticatorSize bounds what PeerAuthentication.Authenticate
+	// may return.
+	MaxPeerAuthenticatorSize = transport.MaxPeerAuthenticatorSize
+)
+
+// ErrPeerHookConflict is returned by NewHost when WithPeerVerifier and
+// WithPeerAuthenticator are both given: a host runs one version of the
+// peer-verification exchange. It is the value the internal transport package
+// returns for the same conflict.
+var ErrPeerHookConflict = transport.ErrPeerHookConflict
+
 // ErrPeerVerification is matched by every *PeerVerificationError: a peer the
 // peer-verification exchange refused on one connection. It is the value the
 // internal transport package returns, so errors.Is matches through any
@@ -702,19 +754,24 @@ type PeerVerificationReason = transport.PeerVerificationReason
 // The reasons a *PeerVerificationError can carry.
 const (
 	// PeerVerificationNoProof: the peer sent no proof frame, another frame
-	// first, an empty proof or a malformed frame.
+	// first, an empty proof or a malformed frame. With a PeerAuthenticator a
+	// request or an authenticator is meant, here and below.
 	PeerVerificationNoProof = transport.PeerVerificationNoProof
-	// PeerVerificationHookRefused: this node's PeerVerifier.Verify refused
-	// the peer's proof.
+	// PeerVerificationHookRefused: this node's PeerVerifier.Verify or
+	// PeerAuthentication.Verify refused the peer's proof.
 	PeerVerificationHookRefused = transport.PeerVerificationHookRefused
 	// PeerVerificationProveFailed: this node's PeerVerifier.Prove returned an
-	// error, an empty proof or one longer than MaxPeerProofSize.
+	// error, an empty proof or one longer than MaxPeerProofSize; or Begin,
+	// Request or Authenticate of its PeerAuthenticator returned an error, an
+	// empty message or one over its limit.
 	PeerVerificationProveFailed = transport.PeerVerificationProveFailed
 	// PeerVerificationProofTooLarge: the peer's proof frame declares a proof
-	// longer than MaxPeerProofSize.
+	// longer than MaxPeerProofSize, or a request or an authenticator longer
+	// than MaxPeerRequestSize or MaxPeerAuthenticatorSize.
 	PeerVerificationProofTooLarge = transport.PeerVerificationProofTooLarge
-	// PeerVerificationUnknownVersion: the peer's proof carries a proof
-	// version this build does not know.
+	// PeerVerificationUnknownVersion: the peer's proof carries another version
+	// than the one of this node's hook: one end has a PeerVerifier and the
+	// other a PeerAuthenticator, or this build does not know the version.
 	PeerVerificationUnknownVersion = transport.PeerVerificationUnknownVersion
 	// PeerVerificationTimedOut: the exchange did not finish within its bound.
 	PeerVerificationTimedOut = transport.PeerVerificationTimedOut
@@ -722,7 +779,8 @@ const (
 	// it refused this node's proof.
 	PeerVerificationRefusedByPeer = transport.PeerVerificationRefusedByPeer
 	// PeerVerificationNoBinding: the connection's TLS state gave no exporter
-	// value or no verified peer chain.
+	// value or no verified peer chain or, with a PeerAuthenticator, named no
+	// local certificate.
 	PeerVerificationNoBinding = transport.PeerVerificationNoBinding
 )
 
