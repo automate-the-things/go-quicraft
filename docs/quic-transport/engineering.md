@@ -326,7 +326,7 @@ picks the one the transport runs (`verifyPeer`):
 | Version | Hook | What each end sends | File |
 |---|---|---|---|
 | `0x01` | `Config.PeerVerifier` (the host's `WithPeerVerifier`) | one proof over a TLS exporter value | `peerproof.go` |
-| `0x02` | `Config.PeerAuthenticator` | one request and one authenticator, such as those of RFC 9261 | `peerauth.go` |
+| `0x02` | `Config.PeerAuthenticator` (the host's `WithPeerAuthenticator`) | one request and one authenticator, such as those of RFC 9261 | `peerauth.go` |
 
 `Config.Validate` refuses a config with both hooks (`ErrPeerHookConflict`).
 
@@ -1865,10 +1865,10 @@ is dropped at Debug level and counted as `unresolved_target`.
 The internal `transport.Config` adds fields the public struct does not
 expose. The host supplies `ListenAddress`, `AdvertiseAddress` (its
 `RaftAddress`), `DeploymentID`, `EventListener` and `MaxSendQueueBytes` (its
-`MaxSendQueueSize`) from `HostConfig`; `Wire`, `PeerVerifier` and `Metrics` from
-its host options; and `ReplicaIdentity` and `OnWireVersionRefused` from its own
-wiring. `DialTimeout` is left at its 5 s default, and `OnPeerRefused` and
-`PeerAuthenticator` are left nil. `AdvertiseAddress` takes priority over the OS-reported
+`MaxSendQueueSize`) from `HostConfig`; `Wire`, `PeerVerifier`,
+`PeerAuthenticator` and `Metrics` from its host options; and `ReplicaIdentity`
+and `OnWireVersionRefused` from its own wiring. `DialTimeout` is left at its
+5 s default, and `OnPeerRefused` is left nil. `AdvertiseAddress` takes priority over the OS-reported
 socket address when stamping `MessageBatch.SourceAddress`, which is what lets a
 node behind NAT or in a container advertise a reachable external address rather
 than `0.0.0.0` or `[::]`.

@@ -291,12 +291,21 @@ The contract is in the API guide: [Admission check](api.md#admission-check).
 
 ## Task: verify every peer with a hook
 
-**Not in 1.0.0-rc.2.** Builds of `main` after it have this hook; 1.0.0-rc.2
-has no `WithPeerVerifier`, so the code below does not compile against it.
+**Not in 1.0.0-rc.2.** Builds of `main` after it have these hooks; 1.0.0-rc.2
+has no `WithPeerVerifier` and no `WithPeerAuthenticator`, so the code below
+does not compile against it.
 
 A host can require, on top of mTLS, that every peer proves something about
 the connection it is on: for example a post-quantum signature from the host's
-own PKI. Supply one hook when you build the host:
+own PKI. There are two kinds of hook, and a host takes one:
+
+- **`WithPeerVerifier`** when one message from each end is enough: a proof over
+  a value the transport hands you.
+- **`WithPeerAuthenticator`** when each end must first send a request that the
+  other answers, or when the hook derives its own values from the TLS session,
+  as the exported authenticators of RFC 9261 do.
+
+### With a `PeerVerifier`
 
 ```go
 host, err := quicraft.NewHost(cfg, quicraft.WithBarrier(b), quicraft.WithPeerVerifier(v))
@@ -311,12 +320,34 @@ to the side that made it refuses the peer: its connection is closed and none
 of its Raft messages is processed. The API guide names the error and the
 reasons: [Peer verification](api.md#peer-verification).
 
-Things to plan for:
+### With a `PeerAuthenticator`
 
-- **Every member needs the hook, from the start.** A host with a hook and a
-  host without one refuse each other in both directions, so a running cluster
-  cannot be converted by rolling restart: while the restarted nodes run the
-  hook and the others do not, the two groups cannot reach each other, and a
+```go
+host, err := quicraft.NewHost(cfg, quicraft.WithBarrier(b), quicraft.WithPeerAuthenticator(a))
+```
+
+`a` is a `quicraft.PeerAuthenticator`. On every connection each end calls
+`a.Begin` with its role and the TLS state of that connection, then uses what
+`Begin` returned: `Request` makes the request this end sends, `Authenticate`
+answers the peer's request, and `Verify` checks the peer's answer. A missing
+or refused answer refuses the peer in the same way as a missing or refused
+proof.
+
+The transport hands your bytes over and never reads them, so your hook must
+bind each authenticator to its connection. Make it cover the request it
+answers, an exporter value of the role that sends it, and the certificate that
+end presented; a request must carry a fresh random context and the role of its
+sender. Leave one out, and an authenticator from another connection, or your
+own one sent back to you, can pass.
+
+### What to plan for
+
+- **Every member runs the same version of the hook, from the start.** A host
+  with a hook and a host without one refuse each other in both directions, and
+  so do a host with a `PeerVerifier` and one with a `PeerAuthenticator`. A
+  running cluster therefore cannot be converted by rolling restart, neither to
+  a hook nor from one version to the other: while the restarted nodes run the
+  new hook and the others do not, the two groups cannot reach each other, and a
   three-replica shard cannot commit while its middle node restarts. Build a
   cluster that must not pause with the hook from the start, or convert it
   with every node stopped.
@@ -324,8 +355,11 @@ Things to plan for:
   5-second dial timeout: the handshake, the dialer's `Prove`, the acceptor's
   `Verify`, the acceptor's `Prove` and the dialer's `Verify` run one after
   another. A signer that takes more than about 2.5 seconds refuses every peer
-  (`PeerVerificationTimedOut`). A node that restarts makes one proof for each
-  peer in each direction at once, so measure the signer under that load.
+  (`PeerVerificationTimedOut`). With a `PeerAuthenticator` both ends' `Begin`,
+  `Request`, `Authenticate` and `Verify` share that same timeout, over two
+  round trips. A node that restarts makes one proof, or one request and one
+  authenticator, for each peer in each direction at once, so measure your hook
+  under that load.
 - **Checked once per connection.** A proof is not checked again while the
   connection lives. To cut a peer off later and keep it a member, make the
   hook refuse its identity, then close its connections (next task). To cut
@@ -337,8 +371,10 @@ Things to plan for:
   peer, the direction, the reason and the hook's own error. The peer is told
   only that it was refused.
 
-`NewHost` refuses a nil hook (`ErrNilPeerVerifier`) and a hook on a host
-without a transport (`ErrPeerVerifierWithoutTransport`).
+`NewHost` refuses a nil hook (`ErrNilPeerVerifier`,
+`ErrNilPeerAuthenticator`), both hooks together (`ErrPeerHookConflict`) and a
+hook on a host without a transport (`ErrPeerVerifierWithoutTransport`,
+`ErrPeerAuthenticatorWithoutTransport`).
 
 ## Task: cut one member off
 
@@ -355,7 +391,8 @@ registered when the call looked for connections of its kind (dialed or accepted)
 is not closed, but its `Verify` starts after that look, which can be before the
 call returns, and sees the new answer. In `Verify`,
 `quicraft.NodeIdentityFromCertificate(chain[0])` names the peer, in the form
-`Host.NodeIdentity()` reports. The call closes connections with that one
+`Host.NodeIdentity()` reports; a `PeerAuthenticator` reads the same leaf from
+`PeerConnection.TLS.VerifiedChains[0][0]`. The call closes connections with that one
 member only, in both directions, and only on the host it runs on; call it on
 every host to cut the member off from all of them. A string that is not an
 identity returns `ErrInvalidNodeIdentity`.

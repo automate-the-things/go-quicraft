@@ -62,5 +62,5 @@ Reading the table:
 | sbom | None: a release artefact, not cluster behaviour | Unit: the `TestReleaseSBOM` tests, run by `make integration-test-sbom`, which despite its name uses no `integration` tag. |
 | member-connection-close | `IT/e2e/member_close_test.go`: `TestCloseMemberConnections_OthersStayConnected`, `TestCloseMemberConnections_RefusedMemberCannotReconnect` | Unit: both directions close (`TestCloseMember_ClosesBothDirectionsOnly`) and the next connection is a full handshake (`TestCloseMember_ReconnectIsFullHandshake`). |
 | docs-match-main | None: a rule for the documentation | Unit, in part: exported identifiers have comments (`TestExportedIdentifiersHaveDocComments`), documented metrics exist (`TestMetricsDocumented_EveryMentionedNameIsRegistered`), format versions agree (`TestFormatVersioningDocsAgree`). |
-| pq-peer-auth | None: planned | Not covered: not built. |
+| pq-peer-auth | `IT/e2e/peer_authenticator_test.go`: `TestPeerAuthenticator_ClusterElectsAndReplicates`, `TestPeerAuthenticator_Version1MemberStaysOut` | Unit: an authenticator from another connection (`TestPeerAuth_FromAnotherConnectionRefused`) or from the other direction (`TestPeerAuth_FromTheOtherDirectionRefused`), and the two versions against each other (`TestPeerAuth_VersionsRefuseEachOther`). |
 | seal-algorithm-parameters | None: planned | Not covered: not built. |
