@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"math/rand/v2"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -156,6 +157,51 @@ func TestPauseTransferTarget_PicksHighestMatch(t *testing.T) {
 	}
 }
 
+// promptedLeader has one replica of a fresh cluster campaign at once and
+// returns the leader and term all hosts then agree on. An election by timeout
+// is counted in ticks, and the engine runs one tick per wake however long it
+// slept: where a CPU quota stalls the process in every period, the 300 to 600
+// ticks of an ElectionRTT of 300 take far longer than transferWait.
+func promptedLeader(c *transferCluster) (leaderID, term uint64) {
+	c.t.Helper()
+	campaignUntil(c, rand.IntN(len(c.hosts)), func() bool {
+		for _, h := range c.hosts {
+			if h.engine.GetNode(transferShard).Peer().IsLeader() {
+				return true
+			}
+		}
+		return false
+	})
+	return c.agreedLeader(transferWait)
+}
+
+// campaignUntil has the replica on host i campaign at once, again and again
+// until led returns true. Each request starts a new term, so a campaign gets a
+// second to collect its votes before the next one replaces it.
+func campaignUntil(c *transferCluster, i int, led func() bool) {
+	c.t.Helper()
+	h := c.hosts[i]
+	var next time.Time
+	if !waitUntil(transferWait, func() bool {
+		if led() {
+			return true
+		}
+		if time.Now().Before(next) {
+			return false
+		}
+		next = time.Now().Add(time.Second)
+		node := h.engine.GetNode(transferShard)
+		if h.engine.DeliverLocalTo(node, proto.Message{
+			Type: proto.TimeoutNow, ShardID: transferShard, Term: node.Peer().Term(),
+		}) {
+			h.engine.NotifyWork(transferShard)
+		}
+		return false
+	}) {
+		c.t.Fatalf("replica %d was asked to campaign for %v and nobody led as wanted", i+1, transferWait)
+	}
+}
+
 // heartbeatTap counts the heartbeats a host receives from each replica of a
 // three-replica shard and discards the answers followers send a leader, so no
 // leader ever sees a voter as reachable.
@@ -187,7 +233,7 @@ func TestPauseShard_LeaderWithNoVoterSendsNoHeartbeat(t *testing.T) {
 	}, func(cfg *config.Config) {
 		cfg.ElectionRTT = electionRTT
 	})
-	leaderID, term := c.agreedLeader(transferWait)
+	leaderID, term := promptedLeader(c)
 	h := c.hosts[leaderID-1]
 	engNode := h.engine.GetNode(transferShard)
 
@@ -233,8 +279,13 @@ func TestPauseShard_LeaderWithNoVoterSendsNoHeartbeat(t *testing.T) {
 	}) {
 		t.Fatalf("paused leader %d was never silent for %v: %d heartbeats received so far", leaderID, quiet, last)
 	}
-	// The same tap sees the heartbeats of the leader the others elect.
-	if !waitUntil(transferWait, func() bool {
+	// The same tap sees the heartbeats of the leader the others elect. They
+	// elect it by timeout, so the wait is counted in ticks: a randomized timeout
+	// is under 2*electionRTT of them, 6 s at the nominal rate. A process stalled
+	// in every 100 ms period of its CPU quota runs as few as one tick a period
+	// (15 a second were measured), so each tick is allowed 100 ms.
+	const electWait = 2 * electionRTT * 100 * time.Millisecond
+	if !waitUntil(electWait, func() bool {
 		for id := uint64(1); id <= 3; id++ {
 			if id != leaderID && beats[id].Load() != 0 {
 				return true
@@ -298,24 +349,48 @@ func TestPauseShard_RefusesEveryEntryPoint(t *testing.T) {
 }
 
 // A resumed shard serves once the host has handled the reports of the pause and
-// of the new election, however late they arrive. The first leader report of a
-// second shard holds the listener dispatcher here, and with it every report of
-// the resumed shard: its raft leads again while the host's view still shows the
-// leadership from before the pause.
+// of the new election, however late they arrive, and waitForLeaderReportAfter
+// waits for exactly that. Two held listener calls keep the host's view at the
+// two states the wait must refuse, one after the other:
+//
+//   - the leadership from before the pause, still marked read-ready, while the
+//     replica's raft leads again. The first leader report of shard 2 is held
+//     here, and with it every report of shard 1;
+//   - the new leadership before its read-ready mark. The host stores a leader
+//     report in the view, calls the listener, and handles the report that sets
+//     the mark only after the listener returns.
 func TestPauseShard_ResumeWithDelayedLeaderReports(t *testing.T) {
-	hold := newViewHold()
+	oldView, newView := newViewHold(), newViewHold()
+	onShard1, onShard2 := newView.listener(), oldView.listener()
 	hostCfg := testHostConfig(t)
-	hostCfg.EventListener = hold.listener()
+	hostCfg.EventListener = &config.EventListener{OnLeaderUpdated: func(info config.LeaderInfo) {
+		if info.ShardID == 1 {
+			onShard1.OnLeaderUpdated(info)
+			return
+		}
+		onShard2.OnLeaderUpdated(info)
+	}}
 	h, err := NewHost(hostCfg, WithMemoryLogDB(), WithoutTransport(), WithoutEncryption())
 	if err != nil {
 		t.Fatalf("NewHost: %v", err)
 	}
 	t.Cleanup(func() { h.Close() })
-	t.Cleanup(hold.free) // runs before Close, which must not wait on the held listener
+	t.Cleanup(func() { // runs before Close, which must not wait on a held listener
+		oldView.free()
+		newView.free()
+	})
 	start := func(shardID uint64) {
 		t.Helper()
 		if err := h.StartShard(map[uint64]string{1: "127.0.0.1:5000"}, false, testCreateFunc, testShardConfig(shardID, 1)); err != nil {
 			t.Fatalf("StartShard(%d): %v", shardID, err)
+		}
+	}
+	awaitHeld := func(v *viewHold, what string) {
+		t.Helper()
+		select {
+		case <-v.held:
+		case <-time.After(leaderReportLimit):
+			t.Fatalf("%s never reached the listener", what)
 		}
 	}
 	start(1)
@@ -329,13 +404,10 @@ func TestPauseShard_ResumeWithDelayedLeaderReports(t *testing.T) {
 	engNode := h.engine.GetNode(1)
 	_, term := engNode.LeaderAndTerm()
 
-	hold.want.Store(1)
+	oldView.want.Store(1)
+	newView.want.Store(1)
 	start(2)
-	select {
-	case <-hold.held:
-	case <-time.After(leaderReportLimit):
-		t.Fatal("the leader report of shard 2 never reached the listener")
-	}
+	awaitHeld(oldView, "the leader report of shard 2")
 	if err := h.ResumeShard(ctx, 1); err != nil {
 		t.Fatalf("ResumeShard: %v", err)
 	}
@@ -345,13 +417,65 @@ func TestPauseShard_ResumeWithDelayedLeaderReports(t *testing.T) {
 	}) {
 		t.Fatalf("the resumed replica did not lead again after term %d", term)
 	}
-	if _, viewTerm, isLeader, readReady := testLoadNode(h, 1).leaderTermReady(); viewTerm != term || !isLeader || !readReady {
-		t.Fatalf("view with the reports held = (term %d, isLeader %v, ready %v), want the read-ready leader of term %d",
-			viewTerm, isLeader, readReady, term)
+
+	// The wait runs on its own goroutine and sends each distinct view it
+	// refuses. The buffer holds more views than two leaderships can make.
+	type result struct {
+		view leaderView
+		ok   bool
+	}
+	refused, done := make(chan leaderView, 16), make(chan result, 1)
+	ns := testLoadNode(h, 1)
+	go func() {
+		var last leaderView
+		view, ok := awaitLeaderReportAfter(ns, term, mustSucceedLimit, func(v leaderView) {
+			if v == last {
+				return
+			}
+			last = v
+			select {
+			case refused <- v:
+			default:
+			}
+		})
+		done <- result{view, ok}
+	}()
+	awaitRefused := func(what string, match func(leaderView) bool) {
+		t.Helper()
+		limit := time.After(leaderReportLimit)
+		for {
+			select {
+			case v := <-refused:
+				if match(v) {
+					return
+				}
+			case r := <-done:
+				t.Fatalf("the wait for a leader after term %d ended (ok %v) with view %+v, want it to refuse %s",
+					term, r.ok, r.view, what)
+			case <-limit:
+				t.Fatalf("the wait never refused %s", what)
+			}
+		}
 	}
 
-	hold.free()
-	waitForLeaderReportAfter(t, h, 1, term)
+	awaitRefused("the read-ready view from before the pause", func(v leaderView) bool {
+		return v == leaderView{leaderID: 1, term: term, isLeader: true, readReady: true}
+	})
+	oldView.free()
+	awaitHeld(newView, "the leader report of the resumed shard")
+	awaitRefused("the new leader's view before it is read-ready", func(v leaderView) bool {
+		return v.leaderID == 1 && v.term > term && v.isLeader && !v.readReady
+	})
+	newView.free()
+
+	select {
+	case r := <-done:
+		if !r.ok {
+			t.Fatalf("the wait ended without a read-ready leader after term %d, last view %+v", term, r.view)
+		}
+	case <-time.After(leaderReportLimit):
+		t.Fatalf("the wait did not end within %v of the last report's release", leaderReportLimit)
+	}
 	if _, err := h.SyncPropose(ctx, 1, []byte("cmd")); err != nil {
 		t.Fatalf("SyncPropose after the delayed reports: %v", err)
 	}
@@ -533,9 +657,53 @@ func TestPauseShard_ResumeBehindPauseHonoursCtx(t *testing.T) {
 
 // TestPauseShard_RaftLeadsAheadOfTheView pauses a replica whose Raft leads
 // while its host's view does not yet, held so by a listener still running
-// for an earlier event: the pause hands leadership over all the same.
+// for an earlier event: the pause hands leadership over all the same. The
+// earlier event is the first leader report of a second shard on that host.
 func TestPauseShard_RaftLeadsAheadOfTheView(t *testing.T) {
-	c, x := newRaftAheadOfViewCluster(t)
+	const otherShard = transferShard + 1
+	hold := newViewHold()
+	onOther := hold.listener()
+	c := newTransferClusterWith(t, func(int) *config.EventListener {
+		return &config.EventListener{OnLeaderUpdated: func(info config.LeaderInfo) {
+			if info.ShardID == otherShard {
+				onOther.OnLeaderUpdated(info)
+			}
+		}}
+	}, raftAheadElectionRTT)
+	t.Cleanup(hold.free) // runs before Close, which must not wait on the held listener
+	leaderID, _ := promptedLeader(c)
+	x := 1 + int(leaderID)%3 // a follower
+	hx := c.hosts[x-1]
+
+	hold.want.Store(uint64(x))
+	scfg := testShardConfig(otherShard, uint64(x))
+	scfg.MemberIdentities = map[uint64]string{uint64(x): hx.NodeIdentity()}
+	if err := hx.StartShard(map[uint64]string{uint64(x): hx.RaftAddress()}, false, testCreateFunc, scfg); err != nil {
+		t.Fatalf("StartShard(%d): %v", otherShard, err)
+	}
+	select {
+	case <-hold.held:
+	case <-time.After(transferWait):
+		t.Fatalf("the leader report of shard %d never reached the listener", otherShard)
+	}
+	campaignUntil(c, x-1, func() bool {
+		id, _ := hx.engine.GetNode(transferShard).LeaderAndTerm()
+		return id == uint64(x)
+	})
+	ns, err := hx.getNode(transferShard)
+	if err != nil {
+		t.Fatalf("getNode: %v", err)
+	}
+	if ns.isLeader.Load() {
+		t.Fatalf("replica %d's view already says it leads", x)
+	}
+
+	// PauseShard gives the hand-off one election timeout of real time, 1 s in
+	// this cluster, and then pauses a replica that still leads. On a machine
+	// that stalled for most of every 100 ms the hand-off took 0.1 s to over 1 s,
+	// so this pause gets 10 s. The wait ends with the hand-off, and Raft's own
+	// timeouts stay as they are.
+	ns.cfg.ElectionRTT = 1000
 	ctx, cancel := context.WithTimeout(context.Background(), transferWait)
 	defer cancel()
 	if err := c.hosts[x-1].PauseShard(ctx, transferShard); err != nil {
@@ -557,7 +725,7 @@ func TestPauseShard_LeaderHandsToTheVoterStillRunning(t *testing.T) {
 			// machine and few pauses meet a round.
 			cfg.ElectionRTT = 300
 		})
-	leaderID, term := c.agreedLeader(transferWait)
+	leaderID, term := promptedLeader(c)
 	awaitSyncReadServed(t, c.hosts[leaderID-1], "leader before the pauses")
 	running, paused := leaderID%3+1, (leaderID+1)%3+1
 	if running > paused {

@@ -1034,16 +1034,36 @@ const leaderReportLimit = 5 * time.Second
 // once the later term is seen the report of the loss has been handled.
 func waitForLeaderReportAfter(t *testing.T, h *Host, shardID, term uint64) {
 	t.Helper()
-	ns := testLoadNode(h, shardID)
-	var leaderID, viewTerm uint64
-	var isLeader, readReady bool
-	if !waitUntil(leaderReportLimit, func() bool {
-		leaderID, viewTerm, isLeader, readReady = ns.leaderTermReady()
-		return isLeader && readReady && viewTerm > term
-	}) {
-		t.Fatalf("shard %d: no report of a read-ready leader after term %d within %v; last view: leader %d, term %d, is leader %v, read-ready %v",
-			shardID, term, leaderReportLimit, leaderID, viewTerm, isLeader, readReady)
+	last, ok := awaitLeaderReportAfter(testLoadNode(h, shardID), term, leaderReportLimit, nil)
+	if !ok {
+		t.Fatalf("shard %d: no report of a read-ready leader after term %d within %v; last view: %+v",
+			shardID, term, leaderReportLimit, last)
 	}
+}
+
+// leaderView is one consistent reading of a host's leadership view of a shard.
+type leaderView struct {
+	leaderID, term      uint64
+	isLeader, readReady bool
+}
+
+// awaitLeaderReportAfter is the wait of waitForLeaderReportAfter. It returns
+// the last view it read and whether that view ended the wait within limit.
+// refused, when not nil, is called on the caller's goroutine with every view
+// that does not end the wait.
+func awaitLeaderReportAfter(ns *nodeState, term uint64, limit time.Duration, refused func(leaderView)) (leaderView, bool) {
+	var v leaderView
+	ok := waitUntil(limit, func() bool {
+		v.leaderID, v.term, v.isLeader, v.readReady = ns.leaderTermReady()
+		if v.isLeader && v.readReady && v.term > term {
+			return true
+		}
+		if refused != nil {
+			refused(v)
+		}
+		return false
+	})
+	return v, ok
 }
 
 // waitForApplied waits until the Host's applied mirror for the shard
