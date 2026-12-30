@@ -164,16 +164,28 @@ func TestPauseTransferTarget_PicksHighestMatch(t *testing.T) {
 // ticks of an ElectionRTT of 300 take far longer than transferWait.
 func promptedLeader(c *transferCluster) (leaderID, term uint64) {
 	c.t.Helper()
-	h := c.hosts[rand.IntN(len(c.hosts))]
-	var next time.Time
-	if !waitUntil(transferWait, func() bool {
-		for _, other := range c.hosts {
-			if other.engine.GetNode(transferShard).Peer().IsLeader() {
+	campaignUntil(c, rand.IntN(len(c.hosts)), func() bool {
+		for _, h := range c.hosts {
+			if h.engine.GetNode(transferShard).Peer().IsLeader() {
 				return true
 			}
 		}
-		// Each request starts a new term, so a campaign gets a second to
-		// collect its votes before the next one replaces it.
+		return false
+	})
+	return c.agreedLeader(transferWait)
+}
+
+// campaignUntil has the replica on host i campaign at once, again and again
+// until led returns true. Each request starts a new term, so a campaign gets a
+// second to collect its votes before the next one replaces it.
+func campaignUntil(c *transferCluster, i int, led func() bool) {
+	c.t.Helper()
+	h := c.hosts[i]
+	var next time.Time
+	if !waitUntil(transferWait, func() bool {
+		if led() {
+			return true
+		}
 		if time.Now().Before(next) {
 			return false
 		}
@@ -186,9 +198,8 @@ func promptedLeader(c *transferCluster) (leaderID, term uint64) {
 		}
 		return false
 	}) {
-		c.t.Fatalf("no replica led within %v of the first request to campaign", transferWait)
+		c.t.Fatalf("replica %d was asked to campaign for %v and nobody led as wanted", i+1, transferWait)
 	}
-	return c.agreedLeader(transferWait)
 }
 
 // heartbeatTap counts the heartbeats a host receives from each replica of a
@@ -646,9 +657,53 @@ func TestPauseShard_ResumeBehindPauseHonoursCtx(t *testing.T) {
 
 // TestPauseShard_RaftLeadsAheadOfTheView pauses a replica whose Raft leads
 // while its host's view does not yet, held so by a listener still running
-// for an earlier event: the pause hands leadership over all the same.
+// for an earlier event: the pause hands leadership over all the same. The
+// earlier event is the first leader report of a second shard on that host.
 func TestPauseShard_RaftLeadsAheadOfTheView(t *testing.T) {
-	c, x := newRaftAheadOfViewCluster(t)
+	const otherShard = transferShard + 1
+	hold := newViewHold()
+	onOther := hold.listener()
+	c := newTransferClusterWith(t, func(int) *config.EventListener {
+		return &config.EventListener{OnLeaderUpdated: func(info config.LeaderInfo) {
+			if info.ShardID == otherShard {
+				onOther.OnLeaderUpdated(info)
+			}
+		}}
+	}, raftAheadElectionRTT)
+	t.Cleanup(hold.free) // runs before Close, which must not wait on the held listener
+	leaderID, _ := promptedLeader(c)
+	x := 1 + int(leaderID)%3 // a follower
+	hx := c.hosts[x-1]
+
+	hold.want.Store(uint64(x))
+	scfg := testShardConfig(otherShard, uint64(x))
+	scfg.MemberIdentities = map[uint64]string{uint64(x): hx.NodeIdentity()}
+	if err := hx.StartShard(map[uint64]string{uint64(x): hx.RaftAddress()}, false, testCreateFunc, scfg); err != nil {
+		t.Fatalf("StartShard(%d): %v", otherShard, err)
+	}
+	select {
+	case <-hold.held:
+	case <-time.After(transferWait):
+		t.Fatalf("the leader report of shard %d never reached the listener", otherShard)
+	}
+	campaignUntil(c, x-1, func() bool {
+		id, _ := hx.engine.GetNode(transferShard).LeaderAndTerm()
+		return id == uint64(x)
+	})
+	ns, err := hx.getNode(transferShard)
+	if err != nil {
+		t.Fatalf("getNode: %v", err)
+	}
+	if ns.isLeader.Load() {
+		t.Fatalf("replica %d's view already says it leads", x)
+	}
+
+	// PauseShard gives the hand-off one election timeout of real time, 1 s in
+	// this cluster, and then pauses a replica that still leads. On a machine
+	// that stalled for most of every 100 ms the hand-off took 0.1 s to over 1 s,
+	// so this pause gets 10 s. The wait ends with the hand-off, and Raft's own
+	// timeouts stay as they are.
+	ns.cfg.ElectionRTT = 1000
 	ctx, cancel := context.WithTimeout(context.Background(), transferWait)
 	defer cancel()
 	if err := c.hosts[x-1].PauseShard(ctx, transferShard); err != nil {
