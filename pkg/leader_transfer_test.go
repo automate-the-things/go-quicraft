@@ -704,7 +704,7 @@ func newRaftAheadOfViewCluster(t *testing.T) (*transferCluster, int) {
 		}
 	})
 
-	leaderID, _ := c.agreedLeader(transferWait)
+	leaderID, _ := promptedLeader(c)
 	x := 1 + int(leaderID)%3 // a follower
 	y := 1 + x%3             // the third replica
 	if uint64(y) == leaderID {
