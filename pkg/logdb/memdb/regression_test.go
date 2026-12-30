@@ -472,19 +472,6 @@ func TestSaveSnapshotRejectsIndexZero(t *testing.T) {
 	}
 }
 
-// TestRemoveNodeDataWaitsForAnInFlightBatch pins that a removal never splits a
-// SaveState batch. If a batch for replicas A and B were applied one update at
-// a time with nothing ordering it against RemoveNodeData, removing B between
-// the two would store A and then refuse B: SaveState would return an error for
-// a batch it had half applied, and a caller told the batch failed would retry
-// or abandon writes that were in fact kept. RemoveNodeData waits for every
-// in-flight write (removalMu), so the batch is applied whole and the
-// removal follows it.
-//
-// The window is HELD OPEN rather than raced for: the test holds B's node lock,
-// so the batch applies A and parks on B. The fixture asserts both the batch
-// and the removal really are blocked there, so a change that closed the
-// window some other way cannot make this vacuous.
 // waitForRemovalLock waits until cond holds, failing the test with what
 // after five seconds.
 func waitForRemovalLock(t *testing.T, what string, cond func() bool) {
@@ -517,6 +504,19 @@ func (m *MemDB) removalWriterQueued() bool {
 	return true
 }
 
+// TestRemoveNodeDataWaitsForAnInFlightBatch pins that a removal never splits a
+// SaveState batch. If a batch for replicas A and B were applied one update at
+// a time with nothing ordering it against RemoveNodeData, removing B between
+// the two would store A and then refuse B: SaveState would return an error for
+// a batch it had half applied, and a caller told the batch failed would retry
+// or abandon writes that were in fact kept. RemoveNodeData waits for every
+// in-flight write (removalMu), so the batch is applied whole and the
+// removal follows it.
+//
+// The window is HELD OPEN rather than raced for: the test holds B's node lock,
+// so the batch parks on B with nothing applied yet. The fixture asserts both
+// the batch and the removal really are blocked there, so a change that closed
+// the window some other way cannot make this vacuous.
 func TestRemoveNodeDataWaitsForAnInFlightBatch(t *testing.T) {
 	db := New()
 	b := db.getOrCreateNode(2, 1)

@@ -489,6 +489,74 @@ func TestNoResumption_ProductionClientIgnoresTickets(t *testing.T) {
 	}
 }
 
+// productionListen starts tr and returns the TLS and QUIC configurations
+// that Start hands to its listener. tr is stopped when the test ends.
+func productionListen(t *testing.T, tr *QUICTransport) (*tls.Config, *quic.Config) {
+	t.Helper()
+	var serverTLS *tls.Config
+	var conf *quic.Config
+	tr.listen = func(qt *quic.Transport, tc *tls.Config, qc *quic.Config) (*quic.Listener, error) {
+		serverTLS, conf = tc, qc
+		return qt.Listen(tc, qc)
+	}
+	if err := tr.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = tr.Stop() })
+	if serverTLS == nil || conf == nil {
+		t.Fatal("Start opened no listener with a TLS and a QUIC configuration")
+	}
+	return serverTLS, conf
+}
+
+// TestEarlyData_ListenerConfigLeavesItOff: the QUIC configuration that Start
+// hands to the production listener does not allow early data.
+func TestEarlyData_ListenerConfigLeavesItOff(t *testing.T) {
+	ca := newReloadCA(t, "ca")
+	tr := newReloadTransport(t, mtlsFor(t, ca, newReloadKey(t), 620, ca), nil)
+	if _, conf := productionListen(t, tr); conf.Allow0RTT {
+		t.Fatal("the production listener's QUIC configuration sets Allow0RTT")
+	}
+}
+
+// TestEarlyData_ListenerTakesNoneFromEarlyDialer: a client that keeps a
+// session cache and dials early gets a full handshake and no early data from
+// a listener with the production TLS and QUIC configurations, every time.
+// The control shows that the same dial does send early data to a listener
+// that issues tickets and allows it.
+func TestEarlyData_ListenerTakesNoneFromEarlyDialer(t *testing.T) {
+	ca := newReloadCA(t, "ca")
+	tr := newReloadTransport(t, mtlsFor(t, ca, newReloadKey(t), 630, ca), nil)
+	peer := peerPair(t, mtlsFor(t, ca, newReloadKey(t), 631, ca))
+	serverTLS, conf := productionListen(t, tr)
+
+	early := conf.Clone()
+	early.Allow0RTT = true
+	addr, states := listenEcho(t, ticketServer(peer.server), early)
+	cc, cache := cachingClient(peer.client)
+	echoDial(t, quic.DialAddrEarly, addr, cc, nil, states)
+	select {
+	case <-cache.put:
+	default:
+		t.Fatal("control: the stand-in server sent no session ticket")
+	}
+	c, srv := echoDial(t, quic.DialAddrEarly, addr, cc, nil, states)
+	if !c.Used0RTT || !srv.Used0RTT {
+		t.Fatalf("control: the early dial used no early data (client %v, server %v)", c.Used0RTT, srv.Used0RTT)
+	}
+
+	addr, states = listenEcho(t, serverTLS, conf)
+	cc, cache = cachingClient(peer.client)
+	for i := 1; i <= 3; i++ {
+		c, srv := echoDial(t, quic.DialAddrEarly, addr, cc, nil, states)
+		if c.Used0RTT || srv.Used0RTT {
+			t.Fatalf("dial %d: early data was used (client %v, server %v)", i, c.Used0RTT, srv.Used0RTT)
+		}
+		wantFullHandshake(t, fmt.Sprintf("dial %d", i), c, srv)
+	}
+	wantNoTicket(t, cache)
+}
+
 // TestReloadMTLS_NoResumptionBeforeOrAfterReload: a dialer that keeps a
 // session cache gets a full handshake from the production listener before
 // and after ReloadMTLS, so a session can never carry a chain or a leaf across

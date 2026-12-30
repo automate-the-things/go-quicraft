@@ -24,18 +24,16 @@ const (
 	autoSnapOverhead  uint64 = 5
 )
 
-// autoSnapWaitBound is how long the polling helpers wait for a condition. It
-// guards against a snapshot that never comes, or never completes, hanging the
-// test, not against a slow one: a loaded host can hold a save in its
-// persistence and compaction for many seconds, so the bound is far above that.
-// A passing run does not pay for it, since the helpers return once the
+// autoSnapWaitBound is how long the polling helpers wait for a condition, and
+// how long one call to the host may take. Each wait and each call gets the
+// whole bound, whatever the ones before it used; the first that reaches it
+// ends the test, well before go test's default 10 minute package limit. The
+// bound guards against a snapshot that never comes, or never completes,
+// hanging the test, not against a slow one: a loaded host can hold a save in
+// its persistence and compaction for many seconds, so the bound is far above
+// that. A passing run does not pay for it, since the helpers return once the
 // condition holds.
 const autoSnapWaitBound = 2 * time.Minute
-
-// autoSnapTestTimeout bounds the context of each test here. It is above
-// autoSnapWaitBound, so the bound ends a stuck wait and names it, and below
-// go test's default 10 minute package limit.
-const autoSnapTestTimeout = 5 * time.Minute
 
 // autoSnapSM is a key/value state machine that counts SaveSnapshot calls and
 // records the applied index each one captured. Every command is "key=value".
@@ -158,23 +156,31 @@ func startAutoSnapHost(t *testing.T, walDir, nodeDir string, s *autoSnapSM, snap
 	return h
 }
 
-// proposeAutoSnap proposes the keys [from, to) one at a time.
-func proposeAutoSnap(ctx context.Context, t *testing.T, h *Host, from, to int) {
+// proposeAutoSnapCmd proposes cmd, the test's proposal i, with a context of
+// its own.
+func proposeAutoSnapCmd(t *testing.T, h *Host, i int, cmd []byte) {
 	t.Helper()
-	for i := from; i < to; i++ {
-		cmd := []byte(fmt.Sprintf("key-%04d value-%04d", i, i))
-		if _, err := h.SyncPropose(ctx, autoSnapShardID, cmd); err != nil {
-			t.Fatalf("SyncPropose %d: %v", i, err)
-		}
+	ctx, cancel := context.WithTimeout(context.Background(), autoSnapWaitBound)
+	defer cancel()
+	if _, err := h.SyncPropose(ctx, autoSnapShardID, cmd); err != nil {
+		t.Fatalf("SyncPropose %d: %v", i, err)
 	}
 }
 
-// waitAutoSnap polls cond until it holds or the bounded wait ends.
-func waitAutoSnap(ctx context.Context, t *testing.T, what string, cond func() bool) {
+// proposeAutoSnap proposes the keys [from, to) one at a time.
+func proposeAutoSnap(t *testing.T, h *Host, from, to int) {
+	t.Helper()
+	for i := from; i < to; i++ {
+		proposeAutoSnapCmd(t, h, i, []byte(fmt.Sprintf("key-%04d value-%04d", i, i)))
+	}
+}
+
+// waitAutoSnap polls cond until it holds or autoSnapWaitBound has passed.
+func waitAutoSnap(t *testing.T, what string, cond func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(autoSnapWaitBound)
 	for !cond() {
-		if time.Now().After(deadline) || ctx.Err() != nil {
+		if time.Now().After(deadline) {
 			t.Fatalf("timed out waiting for %s", what)
 		}
 		time.Sleep(5 * time.Millisecond)
@@ -195,7 +201,7 @@ func waitAutoSnap(ctx context.Context, t *testing.T, what string, cond func() bo
 // The flag is probed by claiming it and clearing it at once. Callers settle
 // only while no proposal is in flight and the applied index is below the next
 // threshold, so no automatic trigger can be refused during the probe.
-func settleAutoSnap(ctx context.Context, t *testing.T, h *Host, s *autoSnapSM, minSaves int) []uint64 {
+func settleAutoSnap(t *testing.T, h *Host, s *autoSnapSM, minSaves int) []uint64 {
 	t.Helper()
 	node := h.engine.GetNode(autoSnapShardID)
 	if node == nil {
@@ -210,7 +216,7 @@ func settleAutoSnap(ctx context.Context, t *testing.T, h *Host, s *autoSnapSM, m
 			node.ClearSnapshotting()
 			return saves
 		}
-		if time.Now().After(deadline) || ctx.Err() != nil {
+		if time.Now().After(deadline) {
 			t.Fatalf("timed out waiting for %d completed snapshots: saves %v, last "+
 				"snapshot index %d, applied %d", minSaves, saves,
 				node.LastSnapshotIndex(), s.lastApplied())
@@ -223,8 +229,6 @@ func settleAutoSnap(ctx context.Context, t *testing.T, h *Host, s *autoSnapSM, m
 // SnapshotEntries applied entries take no snapshot; SnapshotEntries more take
 // one on their own, with no RequestSnapshot call.
 func TestAutoSnapshot_TriggersAtSnapshotEntries(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), autoSnapTestTimeout)
-	defer cancel()
 	s := &autoSnapSM{}
 	h := startAutoSnapHost(t, t.TempDir(), t.TempDir(), s, autoSnapEntries)
 
@@ -233,7 +237,7 @@ func TestAutoSnapshot_TriggersAtSnapshotEntries(t *testing.T) {
 	// one short of SnapshotEntries.
 	n := 0
 	for s.lastApplied() < autoSnapEntries-1 {
-		proposeAutoSnap(ctx, t, h, n, n+1)
+		proposeAutoSnap(t, h, n, n+1)
 		n++
 	}
 	if applied := s.lastApplied(); applied != autoSnapEntries-1 {
@@ -248,19 +252,19 @@ func TestAutoSnapshot_TriggersAtSnapshotEntries(t *testing.T) {
 
 	// One more applied entry reaches SnapshotEntries: a snapshot follows on
 	// its own, with no RequestSnapshot call.
-	proposeAutoSnap(ctx, t, h, n, n+1)
+	proposeAutoSnap(t, h, n, n+1)
 	n++
 	// Wait for the save to complete and release the in-flight flag before
 	// driving the next threshold: while it is held the apply path skips the
 	// trigger, and no later batch would retry it.
-	if saves := settleAutoSnap(ctx, t, h, s, 1); saves[0] != autoSnapEntries {
+	if saves := settleAutoSnap(t, h, s, 1); saves[0] != autoSnapEntries {
 		t.Fatalf("first automatic snapshot at applied index %d, want SnapshotEntries %d",
 			saves[0], autoSnapEntries)
 	}
 
 	// SnapshotEntries more applied entries take the next one.
-	proposeAutoSnap(ctx, t, h, n, n+int(autoSnapEntries))
-	saves := settleAutoSnap(ctx, t, h, s, 2)
+	proposeAutoSnap(t, h, n, n+int(autoSnapEntries))
+	saves := settleAutoSnap(t, h, s, 2)
 	t.Logf("%d proposals reached applied index %d; automatic snapshots at %v",
 		n-1, autoSnapEntries-1, saves)
 	// The first save was settled before these proposals, so nothing defers
@@ -277,8 +281,6 @@ func TestAutoSnapshot_TriggersAtSnapshotEntries(t *testing.T) {
 // required, and a restarted Host recovers every value.
 func TestAutoSnapshot_CadenceCompactionAndRecovery(t *testing.T) {
 	const proposals = 100
-	ctx, cancel := context.WithTimeout(context.Background(), autoSnapTestTimeout)
-	defer cancel()
 	walDir, nodeDir := t.TempDir(), t.TempDir()
 	s := &autoSnapSM{}
 	h := startAutoSnapHost(t, walDir, nodeDir, s, autoSnapEntries)
@@ -294,15 +296,15 @@ func TestAutoSnapshot_CadenceCompactionAndRecovery(t *testing.T) {
 	}
 	var saves []uint64
 	for i := 0; i < proposals; i++ {
-		proposeAutoSnap(ctx, t, h, i, i+1)
+		proposeAutoSnap(t, h, i, i+1)
 		if s.lastApplied()-node.LastSnapshotIndex() >= autoSnapEntries {
-			saves = settleAutoSnap(ctx, t, h, s, len(saves)+1)
+			saves = settleAutoSnap(t, h, s, len(saves)+1)
 		}
 	}
 	// Settle every save before reading the indices: a save still in flight
 	// has recorded its index but not yet compacted the log, and the latest
 	// index below is compared with LogRange.
-	saves = settleAutoSnap(ctx, t, h, s, len(saves))
+	saves = settleAutoSnap(t, h, s, len(saves))
 	applied := s.lastApplied()
 	want := int(applied / autoSnapEntries)
 	if len(saves) != want {
@@ -319,7 +321,7 @@ func TestAutoSnapshot_CadenceCompactionAndRecovery(t *testing.T) {
 	latest := saves[len(saves)-1]
 	compactTo := latest - autoSnapOverhead
 	var lr LogRange
-	waitAutoSnap(ctx, t, fmt.Sprintf("log compaction to %d", compactTo), func() bool {
+	waitAutoSnap(t, fmt.Sprintf("log compaction to %d", compactTo), func() bool {
 		var err error
 		lr, err = h.LogRange(autoSnapShardID)
 		if err != nil {
@@ -339,6 +341,8 @@ func TestAutoSnapshot_CadenceCompactionAndRecovery(t *testing.T) {
 
 	r := &autoSnapSM{}
 	h = startAutoSnapHost(t, walDir, nodeDir, r, autoSnapEntries)
+	ctx, cancel := context.WithTimeout(context.Background(), autoSnapWaitBound)
+	defer cancel()
 	var got interface{}
 	var err error
 	for {
@@ -367,17 +371,17 @@ func TestAutoSnapshot_CadenceCompactionAndRecovery(t *testing.T) {
 // no snapshot on its own, and SyncRequestSnapshot still takes one.
 func TestAutoSnapshot_DisabledNeverSnapshots(t *testing.T) {
 	const proposals = 100
-	ctx, cancel := context.WithTimeout(context.Background(), autoSnapTestTimeout)
-	defer cancel()
 	s := &autoSnapSM{}
 	h := startAutoSnapHost(t, t.TempDir(), t.TempDir(), s, config.SnapshotsDisabled)
 
-	proposeAutoSnap(ctx, t, h, 0, proposals)
+	proposeAutoSnap(t, h, 0, proposals)
 	time.Sleep(200 * time.Millisecond)
 	if saves := s.saveIndices(); len(saves) != 0 {
 		t.Fatalf("SnapshotsDisabled shard took %d snapshots %v on its own, want none",
 			len(saves), saves)
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), autoSnapWaitBound)
+	defer cancel()
 	index, err := h.SyncRequestSnapshot(ctx, autoSnapShardID, SnapshotOption{})
 	if err != nil {
 		t.Fatalf("SyncRequestSnapshot with SnapshotsDisabled: %v", err)
@@ -419,12 +423,9 @@ const autoSnapLogBytesProposals = 80
 
 // proposeAutoSnapLarge proposes one command of about 512 bytes, so the log
 // passes the byte trigger after a few dozen entries.
-func proposeAutoSnapLarge(ctx context.Context, t *testing.T, h *Host, i int) {
+func proposeAutoSnapLarge(t *testing.T, h *Host, i int) {
 	t.Helper()
-	cmd := []byte(fmt.Sprintf("key-%04d %s", i, strings.Repeat("v", 512)))
-	if _, err := h.SyncPropose(ctx, autoSnapShardID, cmd); err != nil {
-		t.Fatalf("SyncPropose %d: %v", i, err)
-	}
+	proposeAutoSnapCmd(t, h, i, []byte(fmt.Sprintf("key-%04d %s", i, strings.Repeat("v", 512))))
 }
 
 // TestAutoSnapshot_DisabledStillSnapshotsByLogBytes pins what the
@@ -432,8 +433,6 @@ func proposeAutoSnapLarge(ctx context.Context, t *testing.T, h *Host, i int) {
 // With MaxInMemLogSize set, SnapshotLogBytes defaults to half of it and still
 // requests a snapshot.
 func TestAutoSnapshot_DisabledStillSnapshotsByLogBytes(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), autoSnapTestTimeout)
-	defer cancel()
 	s := &autoSnapSM{}
 	cfg := autoSnapShardConfig(config.SnapshotsDisabled)
 	cfg.MaxInMemLogSize = autoSnapLogBytesLimit
@@ -442,9 +441,9 @@ func TestAutoSnapshot_DisabledStillSnapshotsByLogBytes(t *testing.T) {
 	// The same proposals as the NoLimit test below, so that test's "none" is
 	// past the byte trigger.
 	for i := 0; i < autoSnapLogBytesProposals; i++ {
-		proposeAutoSnapLarge(ctx, t, h, i)
+		proposeAutoSnapLarge(t, h, i)
 	}
-	waitAutoSnap(ctx, t, "a snapshot requested by SnapshotLogBytes", func() bool {
+	waitAutoSnap(t, "a snapshot requested by SnapshotLogBytes", func() bool {
 		return len(s.saveIndices()) > 0
 	})
 }
@@ -454,8 +453,6 @@ func TestAutoSnapshot_DisabledStillSnapshotsByLogBytes(t *testing.T) {
 // NoLimit takes no snapshot on its own, even past the byte trigger the
 // previous test reaches.
 func TestAutoSnapshot_DisabledAndLogBytesNoLimitNeverSnapshots(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), autoSnapTestTimeout)
-	defer cancel()
 	s := &autoSnapSM{}
 	cfg := autoSnapShardConfig(config.SnapshotsDisabled)
 	cfg.MaxInMemLogSize = autoSnapLogBytesLimit
@@ -466,7 +463,7 @@ func TestAutoSnapshot_DisabledAndLogBytesNoLimitNeverSnapshots(t *testing.T) {
 	// the limit itself, where the rate limiter would refuse proposals: no
 	// snapshot frees this log.
 	for i := 0; i < autoSnapLogBytesProposals; i++ {
-		proposeAutoSnapLarge(ctx, t, h, i)
+		proposeAutoSnapLarge(t, h, i)
 	}
 	time.Sleep(200 * time.Millisecond)
 	if saves := s.saveIndices(); len(saves) != 0 {
@@ -479,8 +476,6 @@ func TestAutoSnapshot_DisabledAndLogBytesNoLimitNeverSnapshots(t *testing.T) {
 // WithMemoryLogDB keeps in memory: only the Raft log and vote. A snapshot
 // taken on such a host is still written to disk as snapshot.dat.
 func TestAutoSnapshot_MemoryLogDBStillWritesSnapshotFiles(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), autoSnapTestTimeout)
-	defer cancel()
 	nodeDir := t.TempDir()
 	hc := testHostConfig(t)
 	hc.WALDir, hc.NodeHostDir, hc.DeploymentID = t.TempDir(), nodeDir, 1
@@ -497,8 +492,8 @@ func TestAutoSnapshot_MemoryLogDBStillWritesSnapshotFiles(t *testing.T) {
 	}
 	waitForLeader(t, h, autoSnapShardID)
 
-	proposeAutoSnap(ctx, t, h, 0, 40)
-	waitAutoSnap(ctx, t, "a snapshot.dat under NodeHostDir", func() bool {
+	proposeAutoSnap(t, h, 0, 40)
+	waitAutoSnap(t, "a snapshot.dat under NodeHostDir", func() bool {
 		found := false
 		_ = filepath.WalkDir(nodeDir, func(_ string, d fs.DirEntry, walkErr error) error {
 			if walkErr == nil && !d.IsDir() && d.Name() == "snapshot.dat" {
