@@ -251,9 +251,13 @@ func TestRemoveReadd_RemovedReplicaStopsServingAndItsIDCannotBeAddedBack(t *test
 	// Once both others applied this marker, it cannot win a vote without it; if
 	// it has the marker, it led it and stepped down on committing its removal.
 	via := c.propose("bound")
+	// The waits above have limits of their own and can outlast ctx, so the
+	// retries get a deadline that starts here.
+	markerCtx, markerCancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer markerCancel()
 	for via == removed {
-		if ctx.Err() != nil {
-			t.Fatalf("removed replica %d still completes proposals: %v", removed, ctx.Err())
+		if markerCtx.Err() != nil {
+			t.Fatalf("removed replica %d still completes proposals: %v", removed, markerCtx.Err())
 		}
 		via = c.propose("bound")
 	}
@@ -284,6 +288,10 @@ func TestRemoveReadd_RemovedReplicaStopsServingAndItsIDCannotBeAddedBack(t *test
 	}
 	c.checkRemovedNotPast(removed, bound, "while the survivors advanced")
 
+	// The waits since the removal can outlast ctx, and an ended context would
+	// hide ErrNodeRemoved behind a timeout: the re-add phase has its own.
+	readdCtx, readdCancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer readdCancel()
 	// The removed replica may still report itself as leader: ask a remaining
 	// one, and re-resolve the leader on a not-leader answer.
 	var err error
@@ -292,9 +300,9 @@ func TestRemoveReadd_RemovedReplicaStopsServingAndItsIDCannotBeAddedBack(t *test
 		id, lh = c.leader()
 		err = ErrNotLeader
 		if id != removed {
-			err = lh.SyncRequestAddNode(ctx, removeReaddShard, removed, c.addrs[removed], 0)
+			err = lh.SyncRequestAddNode(readdCtx, removeReaddShard, removed, c.addrs[removed], 0)
 		}
-		if !errors.Is(err, ErrNotLeader) || ctx.Err() != nil {
+		if !errors.Is(err, ErrNotLeader) || readdCtx.Err() != nil {
 			break
 		}
 		time.Sleep(50 * time.Millisecond)
@@ -303,7 +311,7 @@ func TestRemoveReadd_RemovedReplicaStopsServingAndItsIDCannotBeAddedBack(t *test
 		t.Fatalf("SyncRequestAddNode(%d) after its removal = %v, want ErrNodeRemoved", removed, err)
 	}
 
-	m = c.membership(ctx)
+	m = c.membership(readdCtx)
 	if _, ok := m.Nodes[removed]; ok {
 		t.Fatalf("refused add still put replica %d back in the membership: %v", removed, m.Nodes)
 	}
