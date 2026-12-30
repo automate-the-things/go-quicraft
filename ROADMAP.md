@@ -102,6 +102,6 @@ No SPEC feature is future.
 
 ## Dependencies
 
-- Up: go-enclave. [`go.mod`](go.mod) requires v0.13.41-alpha; v1.1.0 needs a public release of it.
+- Up: go-enclave. [`go.mod`](go.mod) requires v0.13.87-alpha; v1.1.0 needs a public release of it.
 - Down: go-qrdb. Its `go.mod` is the source of truth for the go-quicraft version it uses.
 - Standards watch: draft-irtf-cfrg-xchacha, pinned at -03 (`AlgXChaCha20Poly1305`) — [pkg/seal](pkg/seal); copy in [docs/references/](docs/references/README.md)

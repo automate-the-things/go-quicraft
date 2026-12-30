@@ -1,6 +1,11 @@
-# release-on-push: v1.1. One -alpha release per green push to main, tagged
+# release-on-push: v1.2. One -alpha release per green push to main, tagged
 # only after its release gates passed. scripts/release-publish.sh does the
 # planning and the publishing; failure-issue.yml reports a failed release.
+#
+# v1.2: the next alpha is PATCH + 1 on the highest tag that is not a release
+# candidate (release-publish.sh v1.5). With v1.0.9-alpha and v1.1.0-rc.1 it is
+# v1.0.10-alpha. A commit that a candidate or a stable tag names or contains
+# gets no alpha.
 #
 # v1.1 (2026-12-26): a push that changes documentation only gets no
 # release (release-publish.sh v1.3); plan reads the CI runs (actions: read).

@@ -111,15 +111,18 @@ tags a commit only after the release gates passed on it:
 1. **Plan.** `scripts/release-publish.sh` first finishes an interrupted
    release, if there is one. Then it chooses the version: the highest version
    tag with its patch number raised by one, or the version in `VERSION` when
-   that is higher, with the suffix `-alpha`. A commit that a release already
+   that is higher, with the suffix `-alpha`. A release candidate counts neither
+   as the highest tag nor as the version in `VERSION`: the alphas go on as
+   `v1.0.N-alpha` beside `v1.1.0-rc.N`, and as `v1.1.N-alpha` after `v1.1.0`.
+   `make next-alpha-version` prints the version after the highest tag by the
+   same rule, without reading `VERSION`. A commit that the highest tag already
    contains gets none, so rerunning its CI run releases nothing. A commit that
+   a candidate or a stable tag names or contains gets none either, also when its
+   CI run ends after that tag. A commit that
    changes only `.md` files and `docs/` gets none of its own: the job then looks
    for the newest commit with code since the highest tag and takes the first
    commit from there on that has a CI run on `main`, if that run is green.
-   Otherwise it releases nothing. Planned
-   ([#1720](../plans/1720.md), slice 4): a candidate counts neither as the highest
-   tag nor as the version in `VERSION`, so the alphas go on as `v1.0.N-alpha`
-   beside `v1.1.0-rc.N`, and as `v1.1.N-alpha` after `v1.1.0`.
+   Otherwise it releases nothing.
 2. **Gates.** `release-gates.yml` runs every release gate on that commit.
 3. **Build.** The job builds and scans the assets and the images, and pushes
    each image as `sha-<commit>`, not under the version. It hands on the

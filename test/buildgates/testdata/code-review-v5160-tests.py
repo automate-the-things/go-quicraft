@@ -571,6 +571,11 @@ def v5210_undo(k, v):
     v = "".join(l for l in v.splitlines(True) if not l.lstrip().startswith("#"))
     if k.endswith("the config-only reader"):  # v5.24.0: compressed answers, and 300 s with a stall limit for 60
         v = v.replace("curl -sS --compressed ", "curl -sS ").replace("-m 300 -Y 1000 -y 45 ", "--max-time 60 ")
+    if k.endswith("reads before the verdict"):  # v5.25.0: the hosted gate keeps a cancelled review job's reason for outstanding()
+        why = "this run's Codex review job was cancelled, so no earlier approval of $EVENT_SHA is reused (v5.12.12)"
+        v = v.replace("  cancelled)\n    cancelled=\"" + why + "\"\n"
+                      "    [ \"$FORGE\" = github ] && [ \"${GITHUB_JOB:-}\" = gate ] || fail \"$cancelled\" ;;\n",
+                      "  cancelled) fail \"" + why + "\" ;;\n")
     if k.endswith("the no-review exits"):
         v = re.sub(r"(?ms)^  if \[ -z \"\$config\" \] && \[ \"\$FORGE\" = github \]; then\n    ci=\$\(get .*?\n  fi\n", "", v, count=1)
         v = v.replace("All $n changed files are not code (ruling 2029: CI and build files, generated files and documents): "

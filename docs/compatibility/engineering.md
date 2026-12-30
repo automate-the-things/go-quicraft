@@ -619,8 +619,11 @@ up to v1.1.0 is one of 1.0.x or of 1.1.0 itself. The gate fails as soon as eithe
 side is past that: `1.1.0` against `v1.1.0-rc.1`, and `1.1.1` or `1.1.1-rc.1`
 against `v1.1.0`. A comparison that could not run exits 2 in every row, and so
 does a `VERSION` or a base that is not `MAJOR.MINOR.PATCH` with an optional
-pre-release or build part, whether or not the API changed. A base may start with
-`v`; one that is not a version tag, such as a commit, is refused.
+pre-release or build part, whether or not the API changed. The `VERSION` file is
+that one line: a NUL byte or a second newline in it also exits 2, and the newline
+at its end may be missing. The base is the exact name of a tag, with its `v`; a
+branch or a commit is refused with exit 2, and where a tag and a branch have the
+same name the tag is compared.
 
 An approval is for a security fix that has no compatible form and that the
 project owner approved. It is one line of `scripts/api-approved.txt`:
