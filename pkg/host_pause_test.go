@@ -281,18 +281,82 @@ func TestPauseShard_RefusesEveryEntryPoint(t *testing.T) {
 		t.Fatal("shard failed while paused")
 	}
 
+	_, term := h.engine.GetNode(1).LeaderAndTerm()
 	if err := h.ResumeShard(ctx, 1); err != nil {
 		t.Fatalf("ResumeShard: %v", err)
 	}
 	if shardPaused(t, h, 1) {
 		t.Fatal("ShardInfo reports the shard paused after ResumeShard")
 	}
-	waitForLeader(t, h, 1)
+	waitForLeaderReportAfter(t, h, 1, term)
 	if _, err := h.SyncPropose(ctx, 1, []byte("after-resume")); err != nil {
 		t.Fatalf("SyncPropose after resume: %v", err)
 	}
 	if _, err := h.SyncRead(ctx, 1, "q"); err != nil {
 		t.Fatalf("SyncRead after resume: %v", err)
+	}
+}
+
+// A resumed shard serves once the host has handled the reports of the pause and
+// of the new election, however late they arrive. The first leader report of a
+// second shard holds the listener dispatcher here, and with it every report of
+// the resumed shard: its raft leads again while the host's view still shows the
+// leadership from before the pause.
+func TestPauseShard_ResumeWithDelayedLeaderReports(t *testing.T) {
+	hold := newViewHold()
+	hostCfg := testHostConfig(t)
+	hostCfg.EventListener = hold.listener()
+	h, err := NewHost(hostCfg, WithMemoryLogDB(), WithoutTransport(), WithoutEncryption())
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	t.Cleanup(func() { h.Close() })
+	t.Cleanup(hold.free) // runs before Close, which must not wait on the held listener
+	start := func(shardID uint64) {
+		t.Helper()
+		if err := h.StartShard(map[uint64]string{1: "127.0.0.1:5000"}, false, testCreateFunc, testShardConfig(shardID, 1)); err != nil {
+			t.Fatalf("StartShard(%d): %v", shardID, err)
+		}
+	}
+	start(1)
+	waitForLeaderReport(t, h, 1)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if err := h.PauseShard(ctx, 1); err != nil {
+		t.Fatalf("PauseShard: %v", err)
+	}
+	engNode := h.engine.GetNode(1)
+	_, term := engNode.LeaderAndTerm()
+
+	hold.want.Store(1)
+	start(2)
+	select {
+	case <-hold.held:
+	case <-time.After(leaderReportLimit):
+		t.Fatal("the leader report of shard 2 never reached the listener")
+	}
+	if err := h.ResumeShard(ctx, 1); err != nil {
+		t.Fatalf("ResumeShard: %v", err)
+	}
+	if !waitUntil(leaderReportLimit, func() bool {
+		id, tm := engNode.LeaderAndTerm()
+		return id == 1 && tm > term
+	}) {
+		t.Fatalf("the resumed replica did not lead again after term %d", term)
+	}
+	if _, viewTerm, isLeader, readReady := testLoadNode(h, 1).leaderTermReady(); viewTerm != term || !isLeader || !readReady {
+		t.Fatalf("view with the reports held = (term %d, isLeader %v, ready %v), want the read-ready leader of term %d",
+			viewTerm, isLeader, readReady, term)
+	}
+
+	hold.free()
+	waitForLeaderReportAfter(t, h, 1, term)
+	if _, err := h.SyncPropose(ctx, 1, []byte("cmd")); err != nil {
+		t.Fatalf("SyncPropose after the delayed reports: %v", err)
+	}
+	if _, err := h.SyncRead(ctx, 1, "q"); err != nil {
+		t.Fatalf("SyncRead after the delayed reports: %v", err)
 	}
 }
 
@@ -316,12 +380,13 @@ func TestPauseShard_IdempotentAndUnknownShard(t *testing.T) {
 			t.Fatalf("PauseShard #%d: %v", i, err)
 		}
 	}
+	_, term := h.engine.GetNode(1).LeaderAndTerm()
 	for i := range 3 {
 		if err := h.ResumeShard(ctx, 1); err != nil {
 			t.Fatalf("ResumeShard #%d: %v", i, err)
 		}
 	}
-	waitForLeader(t, h, 1)
+	waitForLeaderReportAfter(t, h, 1, term)
 	if _, err := h.SyncPropose(ctx, 1, []byte("cmd")); err != nil {
 		t.Fatalf("SyncPropose after pause/resume cycles: %v", err)
 	}
@@ -347,10 +412,11 @@ func TestPauseShard_CtxExpiryLeavesShardPaused(t *testing.T) {
 	if err := h.PauseShard(ctx, 1); err != nil {
 		t.Fatalf("PauseShard retry: %v", err)
 	}
+	_, term := h.engine.GetNode(1).LeaderAndTerm()
 	if err := h.ResumeShard(ctx, 1); err != nil {
 		t.Fatalf("ResumeShard: %v", err)
 	}
-	waitForLeader(t, h, 1)
+	waitForLeaderReportAfter(t, h, 1, term)
 	if _, err := h.SyncPropose(ctx, 1, []byte("cmd")); err != nil {
 		t.Fatalf("SyncPropose after resume: %v", err)
 	}
@@ -405,6 +471,8 @@ func TestPauseShard_ResumeDuringTransferIsSerialized(t *testing.T) {
 	h := newPauseTestHost(t, 1)
 	ns, paused := startSlowPause(t, h, 1)
 	engNode := h.engine.GetNode(1)
+	// The replica has nobody to hand to, so it is paused in the term it leads now.
+	_, term := engNode.LeaderAndTerm()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -421,7 +489,7 @@ func TestPauseShard_ResumeDuringTransferIsSerialized(t *testing.T) {
 	if shardPaused(t, h, 1) {
 		t.Fatal("the resume that ran last left the shard paused")
 	}
-	waitForLeader(t, h, 1)
+	waitForLeaderReportAfter(t, h, 1, term)
 	if _, err := h.SyncPropose(ctx, 1, []byte("cmd")); err != nil {
 		t.Fatalf("SyncPropose after the serialized resume: %v", err)
 	}
