@@ -243,8 +243,8 @@ def older_draft_is_named(r, n):
     a = r.commit("first")
     r.publish("v0.1.0-alpha", a, DOCKER_FAIL="1")
     b = r.commit("second")
-    r.git("tag", "v0.2.0-rc.1", b)
-    r.git("push", "-q", "origin", "v0.2.0-rc.1")
+    r.git("tag", "v0.2.0", b)
+    r.git("push", "-q", "origin", "v0.2.0")
     c = r.commit("third")
     rc, out, o = r.finish(c)
     check(rc == 0 and o == "" and r.releases()["v0.1.0-alpha"]["draft"], f"{n}: finish looks at the highest tag only: {out}")
@@ -271,16 +271,14 @@ def draft_of_the_same_number(r, n):
     r.publish("v0.1.0-alpha", a, DOCKER_FAIL="1")
     entry = r.releases()["v0.1.0-alpha"]
     b = r.commit("second")
-    for older, newer in (("v0.2.0-alpha", "v0.2.0-rc.2"), ("v0.2.0-rc.2", "v0.2.0-rc.10"), ("v0.2.0-rc.10", "v0.2.0")):
-        r.git("tag", newer, b)
-        r.git("push", "-q", "origin", newer)
-        json.dump({older: dict(entry)}, open(path, "w"))
-        rc, out, o = r.plan(b)
-        check(rc == 0 and f"::warning::release {older} is still a draft and older than {newer}" in out, f"{n}: {older} is older than {newer}: {out}")
-        if newer != "v0.2.0":
-            json.dump({"v0.2.0": dict(entry)}, open(path, "w"))
+    for highest, older, newer in (("v0.2.0-alpha", (), ("v0.2.0-rc.2", "v0.2.0")), ("v0.2.0", ("v0.2.0-alpha", "v0.2.0-rc.10"), ("v0.2.1-rc.1",))):
+        r.git("tag", highest, b)
+        r.git("push", "-q", "origin", highest)
+        for draft in older + newer:
+            json.dump({draft: dict(entry)}, open(path, "w"))
             rc, out, o = r.plan(b)
-            check(rc == 0 and "::warning::" not in out, f"{n}: v0.2.0 is newer than {newer}: {out}")
+            named = f"::warning::release {draft} is still a draft and older than {highest}" in out
+            check(rc == 0 and named == (draft in older) and out.count("::warning::") == named, f"{n}: draft {draft} beside {highest}: {out}")
 
 
 def another_commit_checked_out(r, n):
@@ -353,8 +351,8 @@ def draft_incomplete_or_stale(r, n):
 
 def hand_tags(r, n):
     a = r.commit("first")
-    r.git("tag", "v0.3.0-rc.1", a)
-    r.git("push", "-q", "origin", "v0.3.0-rc.1")
+    r.git("tag", "v0.3.0-alpha", a)
+    r.git("push", "-q", "origin", "v0.3.0-alpha")
     rc, out, o = r.finish(a)
     check(rc == 0 and o == "", f"{n}: finish leaves a hand tag alone: {out}")
     rc, out, o = r.plan(a)
@@ -366,6 +364,86 @@ def hand_tags(r, n):
     r.git("push", "-q", "origin", "v0.3.1-alpha")
     rc, out = r.publish("v0.3.1-alpha", b)
     check(rc != 0 and r.releases() == {}, f"{n}: a hand tag taken meanwhile is not adopted: {out}")
+
+
+def tag(r, name, sha):
+    r.git("tag", name, sha)
+    r.git("push", "-q", "origin", name)
+
+
+def candidate_does_not_count(r, n):
+    a = r.commit("first")
+    tag(r, "v1.0.9-alpha", a)
+    b = r.commit("second")
+    tag(r, "v1.1.0-rc.1", b)
+    rc, out, o = r.plan(b)
+    check(rc == 0 and o == {} and "already is v1.1.0-rc.1" in out, f"{n}: a candidate's commit gets no alpha: {out} {o}")
+    rc, out = r.publish("v1.0.10-alpha", b)
+    check(rc != 0 and "v1.1.0-rc.1 was tagged on" in out and r.releases() == {}, f"{n}: nor when it was tagged while the gates ran: {out}")
+    c = r.commit("third")
+    _, out, o = r.plan(c)
+    check(o.get("tag") == "v1.0.10-alpha", f"{n}: the alphas stay below the candidate: {out} {o}")
+    rc, out = r.publish("v1.0.10-alpha", c)
+    notes = r.releases().get("v1.0.10-alpha", {}).get("notes", "")
+    check(rc == 0 and "- second" in notes and "- third" in notes and "- first" not in notes, f"{n}: notes since the last alpha: {notes!r} {out}")
+    with open(os.path.join(r.work, "VERSION"), "w") as f:
+        f.write("1.1.0-rc.1\n")
+    r.git("add", "VERSION")
+    d = r.commit("VERSION names the candidate")
+    _, out, o = r.plan(d)
+    check(o.get("tag") == "v1.0.11-alpha", f"{n}: a candidate in VERSION is no floor: {out} {o}")
+    tag(r, "v1.1.0", d)
+    rc, out, o = r.plan(d)
+    check(rc == 0 and o == {}, f"{n}: a stable tag's commit gets no alpha: {out} {o}")
+    e = r.commit("fifth")
+    _, out, o = r.plan(e)
+    check(o.get("tag") == "v1.1.1-alpha", f"{n}: a stable tag counts: {out} {o}")
+
+
+def only_a_candidate(r, n):
+    a = r.commit("first")
+    tag(r, "v0.2.0-rc.1", a)
+    b = r.commit("second")
+    _, out, o = r.plan(b)
+    check(o.get("tag") == "v0.1.0-alpha", f"{n}: VERSION is the floor: {out} {o}")
+    with open(os.path.join(r.work, "VERSION"), "w") as f:
+        f.write("0.2.0-rc.1\n")
+    r.git("add", "VERSION")
+    rc, out, o = r.plan(r.commit("third"))
+    check(rc != 0 and o == {} and "no number to count from" in out, f"{n}: no number is invented: {out} {o}")
+
+
+def interrupted_below_a_candidate(r, n):
+    a = r.commit("first")
+    r.publish("v0.1.0-alpha", a, DOCKER_FAIL="1")
+    b = r.commit("second")
+    tag(r, "v0.2.0-rc.1", b)
+    c = r.commit("third")
+    rc, out, o = r.finish(c)
+    check(rc == 0 and o == "finished=v0.1.0-alpha" and r.releases()["v0.1.0-alpha"]["draft"] is False, f"{n}: {out}")
+    _, out, o = r.plan(c)
+    check(o.get("tag") == "v0.1.1-alpha", f"{n}: then the next number: {out} {o}")
+
+
+def docs_after_a_candidate(r, n):
+    a = r.change("main.go")
+    r.publish("v0.1.0-alpha", a)
+    b = r.change("main.go")
+    tag(r, "v0.2.0-rc.1", b)
+    d1, d2 = r.change("docs/a.md"), r.change("docs/b.md")
+    for tested in (b, d1):
+        r.runs(**{"c" + tested: ["success"]})
+        rc, out, o = r.plan(d2)
+        check(rc == 0 and o == {}, f"{n}: the code is the candidate's: {out} {o}")
+    c = r.change("main.go")
+    d3, d4 = r.change("docs/c.md"), r.change("docs/d.md")
+    tag(r, "v0.2.0-rc.2", d3)
+    r.runs(**{"c" + d3: ["success"]})
+    rc, out, o = r.plan(d4)
+    check(rc == 0 and o == {} and "already is v0.2.0-rc.2" in out, f"{n}: the tested commit is a candidate: {out} {o}")
+    r.runs(**{"c" + c: ["success"]})
+    rc, out, o = r.plan(d4)
+    check(rc == 0 and o.get("tag") == "v0.1.1-alpha" and o.get("sha") == c, f"{n}: code since the candidate is released: {out} {o}")
 
 
 def nested_tag_taken(r, n):
@@ -440,8 +518,8 @@ def divergent_tag(r, n):
     r.commit("first")
     r.git("checkout", "-q", "-b", "side")
     r.git("commit", "-q", "--allow-empty", "-m", "side")
-    r.git("tag", "v0.2.0-rc.1")
-    r.git("push", "-q", "origin", "v0.2.0-rc.1")
+    r.git("tag", "v0.2.0-alpha")
+    r.git("push", "-q", "origin", "v0.2.0-alpha")
     r.git("checkout", "-q", "main")
     b = r.commit("second")
     rc, out, o = r.plan(b)
@@ -486,6 +564,7 @@ def docs_only_commits(r, n):
 for fn in (green, docs_only_commits, failed_gate_uses_no_number, push_dies_then_resumes, finish_lookup_fails_once,
            older_draft_is_named, draft_of_the_same_number, another_commit_checked_out, version_without_patch, publish_rerun_keeps_the_draft,
            draft_deleted_by_a_person, draft_deleted_then_upload_dies, draft_incomplete_or_stale, hand_tags,
+           candidate_does_not_count, only_a_candidate, interrupted_below_a_candidate, docs_after_a_candidate,
            nested_tag_taken, nested_tag_moved, nested_tag_taken_meanwhile, divergent_tag, refusals, unreadable_tags):
     case(fn)
 

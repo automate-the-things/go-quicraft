@@ -8,7 +8,8 @@ import (
 
 // TestNextAlphaVersionFollowsTheHighestTag runs the Makefile's own
 // next-alpha-version on repositories with known tags (#1202): the automatic
-// pre-release is the patch after the highest version tag, by version order.
+// pre-release is the patch after the highest version tag, by version order,
+// and a release candidate is not counted (#1720).
 func TestNextAlphaVersionFollowsTheHighestTag(t *testing.T) {
 	requireTools(t, "make", "git")
 	for _, tc := range []struct {
@@ -17,7 +18,12 @@ func TestNextAlphaVersionFollowsTheHighestTag(t *testing.T) {
 		want string // empty: the target must fail
 	}{
 		{name: "no tag", want: "v0.0.1-alpha"},
-		{name: "two-digit minor and a pre-release", tags: []string{"v1.9.9", "v1.10.9-rc.2"}, want: "v1.10.10-alpha"},
+		{name: "candidate with a two-digit minor", tags: []string{"v1.9.9", "v1.10.9-rc.2"}, want: "v1.9.10-alpha"},
+		{name: "two-digit patch", tags: []string{"v1.0.9-alpha", "v1.0.10-alpha"}, want: "v1.0.11-alpha"},
+		{name: "two-digit minor", tags: []string{"v1.9.9", "v1.10.9-alpha"}, want: "v1.10.10-alpha"},
+		{name: "only candidates", tags: []string{"v1.0.0-rc.2", "v1.1.0-rc.1"}, want: "v0.0.1-alpha"},
+		{name: "alpha below a candidate", tags: []string{"v1.0.9-alpha", "v1.1.0-rc.1"}, want: "v1.0.10-alpha"},
+		{name: "stable after its candidate", tags: []string{"v1.0.9-alpha", "v1.1.0-rc.1", "v1.1.0"}, want: "v1.1.1-alpha"},
 		{name: "new major", tags: []string{"v1.9.9", "v1.10.9-rc.2", "v2.0.0"}, want: "v2.0.1-alpha"},
 		{name: "invalid highest tag", tags: []string{"v2.0.0", "v9.bad"}},
 	} {
