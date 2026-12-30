@@ -40,8 +40,9 @@ func TestNextAlphaVersionFollowsTheHighestTag(t *testing.T) {
 				tagGuardGit(t, work, env, "-c", "tag.gpgSign=false", "tag", tag)
 			}
 
+			// LC_ALL=C: make translates the "Error 1" read below.
 			out, errOut, err := runChildMake(t, repoRoot,
-				append(childMakeEnv(gitIsolatedEnv()), "GIT_DIR="+filepath.Join(work, ".git"), "GIT_WORK_TREE="+work),
+				append(childMakeEnv(gitIsolatedEnv()), "LC_ALL=C", "GIT_DIR="+filepath.Join(work, ".git"), "GIT_WORK_TREE="+work),
 				"next-alpha-version")
 			if tc.want == "" {
 				if err == nil || out != "" {
