@@ -360,7 +360,7 @@ func TestRunnerTemplateScripts(t *testing.T) {
 		{"testdata/gomod-govulncheck-tests.py", ci},
 		{"testdata/template-harness-tests.py", ci},
 		{"testdata/toolchain-image-tests.py", ci},
-		{"testdata/ci-image-once-tests.py", ci},
+		{"testdata/ci-image-once-tests.py"},
 		{"testdata/ci-trigger-gate-name-tests.py", ci},
 		{"testdata/ci-v184-tests.py", ci},
 		{"testdata/ci-v185-tests.py", ci},

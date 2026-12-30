@@ -479,10 +479,11 @@ def only_the_exact_form_is_a_candidate(r, n):
     for text in ("1.1-rc.1", "1.1.0.1-rc.1", "x-rc.1", "01.1.0-rc.1"):
         rc, out, o = version(text)
         check(rc != 0 and o == {} and "does not name an X.Y.Z version" in out, f"{n}: VERSION {text}: {out} {o}")
-    for text in ("9.0.0-rc!", "9.0.0-", "9.0.0-a..b", "9.0.0-a/b", "9.0.0+", "vv9.0.0", "9.0.0x"):
+    for text in ("9.0.0-rc!", "9.0.0-", "9.0.0-a..b", "9.0.0-a/b", "9.0.0+", "vv9.0.0", "9.0.0x",
+                 "9.0.0\n4", "9.0.0\n\n4", "9.0.0 4", "9.0.\n0", "9.0.0-rc.\n1", "", " "):
         rc, out, o = version(text)
         check(rc != 0 and o == {} and "does not name an X.Y.Z version" in out, f"{n}: VERSION {text}: {out} {o}")
-    for text, want in (("1.1.0+build.7", "v1.1.0-alpha"), ("1.1.1-beta.2+b-1", "v1.1.1-alpha"), ("1.2.0-beta-rcfix", "v1.2.0-alpha"), ("1.3.0-rc.0", "v1.3.0-alpha"), ("1.4.0-rc.1x", "v1.4.0-alpha"),
+    for text, want in ((" 1.0.12 \r\n\n", "v1.0.12-alpha"), ("1.1.0+build.7", "v1.1.0-alpha"), ("1.1.1-beta.2+b-1", "v1.1.1-alpha"), ("1.2.0-beta-rcfix", "v1.2.0-alpha"), ("1.3.0-rc.0", "v1.3.0-alpha"), ("1.4.0-rc.1x", "v1.4.0-alpha"),
                        ("1.5.0-rc.1", "v1.0.10-alpha"), ("v1.5.0-rc.12", "v1.0.10-alpha")):
         rc, out, o = version(text)
         check(rc == 0 and o.get("tag") == want, f"{n}: VERSION {text}: {out} {o}")
