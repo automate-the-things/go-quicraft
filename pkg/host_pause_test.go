@@ -158,47 +158,232 @@ func TestPauseTransferTarget_PicksHighestMatch(t *testing.T) {
 }
 
 // promptedLeader has one replica of a fresh cluster campaign at once and
-// returns the leader and term all hosts then agree on. An election by timeout
+// returns the leader and term all hosts then agree on. While they do not agree
+// and no replica leads, it asks for a campaign again. An election by timeout
 // is counted in ticks, and the engine runs one tick per wake however long it
 // slept: where a CPU quota stalls the process in every period, the 300 to 600
 // ticks of an ElectionRTT of 300 take far longer than transferWait.
 func promptedLeader(c *transferCluster) (leaderID, term uint64) {
 	c.t.Helper()
-	campaignUntil(c, rand.IntN(len(c.hosts)), func() bool {
-		for _, h := range c.hosts {
-			if h.engine.GetNode(transferShard).Peer().IsLeader() {
-				return true
-			}
+	i := rand.IntN(len(c.hosts))
+	p := prompter{c: c}
+	if !waitUntil(transferWait, func() bool {
+		var ok bool
+		if leaderID, term, ok = c.agreed(); ok {
+			return true
 		}
+		// A leader the others are only slow to report keeps its term.
+		p.poll(i, true)
 		return false
-	})
-	return c.agreedLeader(transferWait)
+	}) {
+		c.t.Fatalf("replicas did not agree on a prompted leader in %v: the latest leader known is of term %d",
+			transferWait, p.ledTerm)
+	}
+	return leaderID, term
 }
 
 // campaignUntil has the replica on host i campaign at once, again and again
-// until led returns true. Each request starts a new term, so a campaign gets a
-// second to collect its votes before the next one replaces it.
-func campaignUntil(c *transferCluster, i int, led func() bool) {
+// until led returns true. ledTerm is the latest term the caller knows a leader
+// of, 0 for none. No log entry but the first one of each leader is expected,
+// so the callers must not propose.
+func campaignUntil(c *transferCluster, i int, ledTerm uint64, led func() bool) {
 	c.t.Helper()
-	h := c.hosts[i]
-	var next time.Time
+	p := prompter{c: c, ledTerm: ledTerm}
 	if !waitUntil(transferWait, func() bool {
 		if led() {
 			return true
 		}
-		if time.Now().Before(next) {
-			return false
-		}
-		next = time.Now().Add(time.Second)
-		node := h.engine.GetNode(transferShard)
-		if h.engine.DeliverLocalTo(node, proto.Message{
-			Type: proto.TimeoutNow, ShardID: transferShard, Term: node.Peer().Term(),
-		}) {
-			h.engine.NotifyWork(transferShard)
-		}
+		p.poll(i, false)
 		return false
 	}) {
-		c.t.Fatalf("replica %d was asked to campaign for %v and nobody led as wanted", i+1, transferWait)
+		c.t.Fatalf("replica %d did not bring about the wanted leader in %v: its log ends in term %d, the latest leader known is of term %d",
+			i+1, transferWait, c.lastLogTerm(i), p.ledTerm)
+	}
+}
+
+// prompter asks replicas of a cluster to campaign.
+type prompter struct {
+	c       *transferCluster
+	ledTerm uint64    // the latest term a leader is known of
+	next    time.Time // no request is made before this
+	turn    int       // how many hosts after the wanted one to ask next while nobody leads
+}
+
+// poll asks the replica on host i to campaign, unless keepLeader is set and a
+// replica leads. Each request starts a new term, so a campaign gets a second
+// to collect its votes before the next one replaces it.
+//
+// The replica is asked only once its log ends in the term of the latest leader
+// known to any host: a heartbeat can name that leader before its first entry
+// arrives, and voters that hold the entry take the higher term of a campaign
+// without it, refuse their vote and start their own election wait again. The
+// entry need not be committed: votes compare the ends of the logs, and a leader
+// that stepped down sends no commit update.
+//
+// While nobody leads, nobody sends a missing entry either, and voters that
+// still name the former leader ignore a candidate more than one term ahead of
+// them. The replicas are then asked in turn, from host i on, or from the next
+// one when i lacks the entry: one at the voters' term makes them all give up
+// the former leader, and the first with a log as new as its voters' wins.
+func (p *prompter) poll(i int, keepLeader bool) {
+	hosts := p.c.hosts
+	// Read before the leaders: a leader elected after them has a higher term,
+	// which makes the request below stale.
+	terms := make([]uint64, len(hosts))
+	for j, h := range hosts {
+		terms[j] = h.engine.GetNode(transferShard).Peer().Term()
+	}
+	var leadingTerm uint64 // the latest term a replica leads by its own Raft
+	for j, h := range hosts {
+		id, tm := h.engine.GetNode(transferShard).LeaderAndTerm()
+		if id == 0 {
+			continue
+		}
+		p.ledTerm = max(p.ledTerm, tm)
+		if id == uint64(j+1) {
+			leadingTerm = max(leadingTerm, tm)
+		}
+	}
+	leads := leadingTerm != 0 && leadingTerm == p.ledTerm
+	if (keepLeader && leads) || time.Now().Before(p.next) {
+		return
+	}
+	turn := 0
+	if !leads {
+		turn = p.turn % len(hosts)
+	}
+	if turn == 0 && p.c.lastLogTerm(i) < p.ledTerm {
+		if leads {
+			return // the leader sends the entry
+		}
+		turn = 1
+	}
+	p.turn = turn + 1
+	p.next = time.Now().Add(time.Second)
+	j := (i + turn) % len(hosts)
+	engine := hosts[j].engine
+	if engine.DeliverLocalTo(engine.GetNode(transferShard), proto.Message{
+		Type: proto.TimeoutNow, ShardID: transferShard, Term: terms[j],
+	}) {
+		engine.NotifyWork(transferShard)
+	}
+}
+
+// noElectionRTT is an ElectionRTT no replica reaches within transferWait: a
+// leader elected in that time was prompted.
+const noElectionRTT = 2 * uint64(transferWait/(transferRTTMillis*time.Millisecond))
+
+// firstTermFilter passes a host's inbound messages through edit while they are
+// of the first term a leader of the shard sent anything in. edit may change
+// the message, and reports whether to deliver it.
+type firstTermFilter struct {
+	engineDeliverer
+	first *atomic.Uint64
+	edit  func(msg *proto.Message) bool
+}
+
+func (d *firstTermFilter) DeliverMessage(shardID uint64, msg proto.Message) bool {
+	if msg.Type == proto.Heartbeat || msg.Type == proto.Replicate {
+		d.first.CompareAndSwap(0, msg.Term)
+		if msg.Term == d.first.Load() && !d.edit(&msg) {
+			return true
+		}
+	}
+	return d.engineDeliverer.DeliverMessage(shardID, msg)
+}
+
+// newPromptOnlyCluster is newFilteredCluster with firstTermFilters and no
+// election by timeout within transferWait.
+func newPromptOnlyCluster(t *testing.T, first *atomic.Uint64,
+	edit func(i int, eng engineDeliverer) func(msg *proto.Message) bool) *transferCluster {
+	t.Helper()
+	c := newFilteredCluster(t, func(i int, eng engineDeliverer) engineDeliverer {
+		return &firstTermFilter{engineDeliverer: eng, first: first, edit: edit(i, eng)}
+	}, func(cfg *config.Config) { cfg.ElectionRTT = noElectionRTT })
+	t.Cleanup(func() { // runs before Close, whose hand-off waits up to one election timeout
+		for _, h := range c.hosts {
+			h.skipCloseHandoff.Store(true)
+		}
+	})
+	return c
+}
+
+// deposeLeader tells the leader of term, on host eng, of a higher term: it steps
+// down, and no new leader follows.
+func deposeLeader(eng engineDeliverer, leaderID, from, term uint64) {
+	if eng.DeliverMessage(transferShard, proto.Message{
+		Type: proto.HeartbeatResp, From: from, To: leaderID, ShardID: transferShard, Term: term + 1,
+	}) {
+		eng.NotifyWork(transferShard)
+	}
+}
+
+// campaignUntil brings about its leader without an election by timeout after
+// the only leader stepped down, whether the replica holds that leader's first
+// entry without the commit update or does not hold the entry at all.
+func TestPauseShard_CampaignAfterLeaderSteppedDown(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// holdsEntry: the replica that is to campaign has the leader's entry.
+		holdsEntry bool
+	}{
+		{"commit update withheld", true},
+		{"first entry withheld", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var first atomic.Uint64
+			c := newPromptOnlyCluster(t, &first, func(i int, _ engineDeliverer) func(*proto.Message) bool {
+				return func(msg *proto.Message) bool {
+					msg.Commit = 0
+					return tc.holdsEntry || msg.Type != proto.Replicate || uint64(i+1) != msg.From%3+1
+				}
+			})
+			leaderID, term := promptedLeader(c)
+			x := leaderID%3 + 1 // the replica that is to campaign
+			holder := leaderID
+			if tc.holdsEntry {
+				holder = x
+			}
+			if !waitUntil(transferWait, func() bool { return c.lastLogTerm(int(holder-1)) == term }) {
+				t.Fatalf("the log of replica %d never ended in term %d", holder, term)
+			}
+			leader, node := c.hosts[leaderID-1].engine, c.hosts[x-1].engine.GetNode(transferShard)
+			deposeLeader(leader, leaderID, x, term)
+			if !waitUntil(transferWait, func() bool {
+				id, _ := leader.GetNode(transferShard).LeaderAndTerm()
+				return id == 0
+			}) {
+				t.Fatalf("leader %d did not step down from term %d", leaderID, term)
+			}
+			if _, tm, ready := node.Peer().LeaderTermReady(); tm != term || ready {
+				t.Fatalf("replica %d is at term %d, commit seen %v: want term %d without its commit", x, tm, ready, term)
+			}
+			if held := c.lastLogTerm(int(x-1)) == term; held != tc.holdsEntry {
+				t.Fatalf("replica %d holds the entry of term %d: %v, want %v", x, term, held, tc.holdsEntry)
+			}
+
+			campaignUntil(c, int(x-1), term, func() bool {
+				id, _ := node.LeaderAndTerm()
+				return id == x
+			})
+		})
+	}
+}
+
+// promptedLeader asks for another campaign when the first leader steps down
+// before any other replica has heard of it.
+func TestPauseShard_PromptedLeaderSteppedDownBeforeAgreement(t *testing.T) {
+	var first atomic.Uint64
+	engines := make([]engineDeliverer, 3)
+	c := newPromptOnlyCluster(t, &first, func(i int, eng engineDeliverer) func(*proto.Message) bool {
+		engines[i] = eng
+		return func(msg *proto.Message) bool {
+			deposeLeader(engines[msg.From-1], msg.From, uint64(i+1), msg.Term)
+			return false
+		}
+	})
+	if _, term := promptedLeader(c); term <= first.Load() {
+		t.Fatalf("the replicas agreed on a leader of term %d, want one after term %d", term, first.Load())
 	}
 }
 
@@ -676,7 +861,7 @@ func TestPauseShard_RaftLeadsAheadOfTheView(t *testing.T) {
 		}}
 	}, raftAheadElectionRTT)
 	t.Cleanup(hold.free) // runs before Close, which must not wait on the held listener
-	leaderID, _ := promptedLeader(c)
+	leaderID, term := promptedLeader(c)
 	x := 1 + int(leaderID)%3 // a follower
 	hx := c.hosts[x-1]
 
@@ -691,7 +876,7 @@ func TestPauseShard_RaftLeadsAheadOfTheView(t *testing.T) {
 	case <-time.After(transferWait):
 		t.Fatalf("the leader report of shard %d never reached the listener", otherShard)
 	}
-	campaignUntil(c, x-1, func() bool {
+	campaignUntil(c, x-1, term, func() bool {
 		id, _ := hx.engine.GetNode(transferShard).LeaderAndTerm()
 		return id == uint64(x)
 	})

@@ -31,8 +31,8 @@ func holdCommandSlot() (release func()) {
 }
 
 // A release fixture is a directory with these entries. Only .git/config of the
-// checkout names a path in it, so a copy is the same files with that path
-// replaced.
+// checkout names a path in it. The prepared fixture has those values taken out,
+// and each copy writes its own.
 const (
 	fixtureCheckout = "checkout"
 	fixtureBare     = "remote.git"
@@ -55,7 +55,7 @@ type fixtureFile struct {
 // with another copy: not the object store, the refs, the configuration or the
 // remote.
 type preparedFixture struct {
-	root    string // the directory it was built in, which .git/config names
+	kind    fixtureKind
 	release string
 	files   []fixtureFile // a directory comes before what it holds
 }
@@ -74,8 +74,14 @@ var preparedFixtures struct {
 // that test only, and the next call builds again.
 func copyFixture(t *testing.T, kind fixtureKind) *releaseFixture {
 	t.Helper()
-	p := prepareFixture(t, kind)
-	root := t.TempDir()
+	return prepareFixture(t, kind).copyTo(t, t.TempDir())
+}
+
+// copyTo writes a copy of p into root, an empty directory. It writes the paths
+// the copy's .git/config names from root and starts no git process.
+func (p *preparedFixture) copyTo(t *testing.T, root string) *releaseFixture {
+	t.Helper()
+	f := fixtureAt(t, root, p.release, p.kind.remote)
 	config := filepath.Join(fixtureCheckout, ".git", "config")
 	for _, file := range p.files {
 		path := filepath.Join(root, file.path)
@@ -87,11 +93,22 @@ func copyFixture(t *testing.T, kind fixtureKind) *releaseFixture {
 		}
 		data := file.data
 		if file.path == config {
-			data = strings.ReplaceAll(data, p.root, root)
+			if p.kind.remote {
+				data += "[remote " + gitConfigString(fixtureRemote) + "]\n\turl = " + gitConfigString(f.remote) + "\n"
+			}
+			if p.kind.evidence {
+				data += "[user]\n\tsigningkey = " + gitConfigString(filepath.Join(root, fixtureKey)) + "\n"
+			}
 		}
 		writeFile(t, path, data, file.mode.Perm())
 	}
-	return fixtureAt(t, root, p.release, kind.remote)
+	return f
+}
+
+// gitConfigString is s as a quoted value of a git configuration file. Only
+// these characters need an escape; git refuses the others Go's %q makes.
+func gitConfigString(s string) string {
+	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`).Replace(s) + `"`
 }
 
 // fixtureAt is the release fixture in root.
@@ -112,12 +129,29 @@ func prepareFixture(t *testing.T, kind fixtureKind) *preparedFixture {
 	if p := preparedFixtures.kinds[kind]; p != nil {
 		return p
 	}
-	root := t.TempDir()
+	p := buildPreparedFixture(t, kind, t.TempDir())
+	if preparedFixtures.kinds == nil {
+		preparedFixtures.kinds = map[fixtureKind]*preparedFixture{}
+	}
+	preparedFixtures.kinds[kind] = p
+	return p
+}
+
+// buildPreparedFixture builds the fixture of kind in root, an empty directory,
+// takes the values that name root out of its git configuration and reads it.
+func buildPreparedFixture(t *testing.T, kind fixtureKind, root string) *preparedFixture {
+	t.Helper()
 	f := buildReleaseFixture(t, root, kind.remote)
 	if kind.evidence {
 		addEvidenceGate(t, f, root)
 	}
-	p := &preparedFixture{root: root, release: f.release}
+	if kind.remote {
+		f.git("config", "--unset-all", "remote."+fixtureRemote+".url")
+	}
+	if kind.evidence {
+		f.git("config", "--unset-all", "user.signingkey")
+	}
+	p := &preparedFixture{kind: kind, release: f.release}
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil || path == root {
 			return err
@@ -140,11 +174,50 @@ func prepareFixture(t *testing.T, kind fixtureKind) *preparedFixture {
 	if err != nil {
 		t.Fatalf("read the prepared fixture: %v", err)
 	}
-	if preparedFixtures.kinds == nil {
-		preparedFixtures.kinds = map[fixtureKind]*preparedFixture{}
-	}
-	preparedFixtures.kinds[kind] = p
 	return p
+}
+
+// TestFixtureCopyNamesItsOwnPaths pins that a copy names its own remote and
+// signing key when both the prepared fixture and the copy are below a directory
+// whose name git escapes in its configuration, and that it works once the
+// prepared fixture is gone.
+func TestFixtureCopyNamesItsOwnPaths(t *testing.T) {
+	t.Parallel()
+	requireTools(t, "git", "ssh-keygen")
+	awkward := func(base string) string {
+		dir := filepath.Join(base, `a"quote\and é`)
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+	builtBelow := t.TempDir()
+	p := buildPreparedFixture(t, fixtureKind{remote: true, evidence: true}, awkward(builtBelow))
+	if err := os.RemoveAll(builtBelow); err != nil {
+		t.Fatal(err)
+	}
+	root := awkward(t.TempDir())
+	f := p.copyTo(t, root)
+
+	for name, want := range map[string]string{
+		"remote." + fixtureRemote + ".url": filepath.Join(root, fixtureBare),
+		"user.signingkey":                  filepath.Join(root, fixtureKey),
+	} {
+		if got := f.git("config", "--local", "--get-all", name); got != want+"\n" {
+			t.Errorf("%s of the copy is %q, want only %q", name, got, want)
+		}
+	}
+	// builtBelow holds nothing git escapes, so the raw text shows it.
+	for _, config := range []string{filepath.Join(f.dir, ".git", "config"), filepath.Join(f.remote, "config")} {
+		if got := readFile(t, config); strings.Contains(got, builtBelow) {
+			t.Errorf("%s names the prepared fixture below %s:\n%s", config, builtBelow, got)
+		}
+	}
+	f.git("commit", "-q", "--allow-empty", "-m", "signed in the copy")
+	f.git("push", "-q", fixtureRemote, "main")
+	if made := strings.TrimSpace(f.git("rev-parse", "HEAD")); !strings.Contains(f.remoteRefs(), made) {
+		t.Errorf("the push of %s did not reach the copy's own remote", made)
+	}
 }
 
 // TestFixtureCopiesAreIndependent pins that a copied release fixture is a

@@ -1198,16 +1198,16 @@ func TestAtRestProtection_ChaChaBarrierIsEncrypted(t *testing.T) {
 	cfg := testBarrierConfig(1)
 	cfg.Algorithm = seal.AlgChaCha20Poly1305
 	barrier, err := seal.NewBarrier(cfg)
-	if seal.FIPSEnabled() || !seal.AlgChaCha20Poly1305.Valid() {
+	if seal.FIPSEnabled() || !chachaCompiledIn {
 		if err == nil {
-			t.Fatal("NewBarrier accepted ChaCha20-Poly1305 in FIPS mode, want a refusal")
+			t.Fatal("NewBarrier accepted ChaCha20-Poly1305 in a FIPS build or process, want a refusal")
 		}
 		return
 	}
 	if err != nil {
 		t.Fatalf("NewBarrier: %v", err)
 	}
-	_ = seal.AllowWeakKDFParams()
+	t.Cleanup(seal.AllowWeakKDFParams())
 	strategy, err := newTestSealStrategy([]byte("test-passphrase"))
 	if err != nil {
 		t.Fatalf("newTestSealStrategy: %v", err)

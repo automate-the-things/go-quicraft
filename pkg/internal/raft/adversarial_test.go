@@ -45,6 +45,7 @@ import (
 	"log/slog"
 	"math"
 	mathrand "math/rand"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -1458,10 +1459,36 @@ func newStaleConfigFixture(t *testing.T) *staleConfigFixture {
 	return f
 }
 
+// requireFoldedBallot checks the first vote request of an election, before any
+// reply: every request queued is a msgType, the replica holds the folded
+// configuration, and the requests went to each of its other voters once.
+func (f *staleConfigFixture) requireFoldedBallot(t *testing.T, msgType uint64) {
+	t.Helper()
+	r := f.peer.r
+	if got := configFingerprint(r); got != f.foldedConfig {
+		t.Errorf("the replica asks for votes with %s, want %s", got, f.foldedConfig)
+	}
+	var to []uint64
+	for i := range r.msgs {
+		switch m := &r.msgs[i]; m.Type {
+		case msgType:
+			to = append(to, m.To)
+		case proto.RequestPreVote, proto.RequestVote:
+			t.Errorf("a %s is queued, want only %s", proto.MessageTypeName(m.Type), proto.MessageTypeName(msgType))
+		}
+	}
+	slices.Sort(to)
+	if want := []uint64{2, 3, 4}; !slices.Equal(to, want) {
+		t.Errorf("%s went to %v, want %v", proto.MessageTypeName(msgType), to, want)
+	}
+}
+
 // TestAdversarialStepSeeds_WithStaleConfigGate replays the corpus against a
 // replica that starts on a configuration older than its own committed log,
 // where two grants are a majority of what it holds and a minority of what is
-// committed. The invariants hold and it never leads on that minority.
+// committed. The invariants hold and it never leads on that minority. The
+// committed configuration is in place when an election asks for its first vote,
+// whether the election timeout or a leadership transfer starts it.
 func TestAdversarialStepSeeds_WithStaleConfigGate(t *testing.T) {
 	quietLogs(t)
 
@@ -1476,6 +1503,44 @@ func TestAdversarialStepSeeds_WithStaleConfigGate(t *testing.T) {
 			t.Fatalf("state %v on %d grants with %s, want a leader on 2 grants with %s",
 				f.peer.r.state, granted, configFingerprint(f.peer.r), f.staleConfig)
 		}
+	})
+
+	t.Run("first-request-after-timeout", func(t *testing.T) {
+		f := newStaleConfigFixture(t)
+		r := f.peer.r
+		// The randomized timeout is below twice the election timeout.
+		for i := 0; i < 2*r.electionTimeout && r.state == follower; i++ {
+			r.tickFunc(r)
+		}
+		if r.state != preCandidate {
+			t.Fatalf("the replica is %v after its election timeout, want preCandidate", r.state)
+		}
+		f.requireFoldedBallot(t, proto.RequestPreVote)
+	})
+
+	t.Run("first-request-after-transfer", func(t *testing.T) {
+		f := newStaleConfigFixture(t)
+		r := f.peer.r
+		msg := proto.Message{
+			Type: proto.Heartbeat, From: 2, To: r.replicaID,
+			ShardID: r.shardID, Term: r.term + 1, Origin: proto.OriginRemote,
+		}
+		if err := r.step(msg); err != nil {
+			t.Fatalf("step(Heartbeat): %v", err)
+		}
+		r.drainMessages()
+		if got := configFingerprint(r); r.state != follower || r.leaderID != 2 || got != f.staleConfig {
+			t.Fatalf("before the transfer: %v of leader %d with %s, want a follower of 2 with %s",
+				r.state, r.leaderID, got, f.staleConfig)
+		}
+		msg.Type = proto.TimeoutNow
+		if err := r.step(msg); err != nil {
+			t.Fatalf("step(TimeoutNow): %v", err)
+		}
+		if r.state != candidate {
+			t.Fatalf("the replica is %v after TimeoutNow, want candidate", r.state)
+		}
+		f.requireFoldedBallot(t, proto.RequestVote)
 	})
 
 	elected := 0

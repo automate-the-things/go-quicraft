@@ -33,17 +33,17 @@ const (
 	crossBuildCurve = tls.SecP256r1MLKEM768
 )
 
-// assertHandshakeCurves pins what the standard build's list must hold, in any
-// order, since crypto/tls ignores the order: X25519MLKEM768, the hybrid two
-// standard nodes land on; SecP256r1MLKEM768, because it is the hybrid a FIPS build offers;
-// P-256, because it is the classical group shared with a FIPS build
+// assertHandshakeCurves pins the standard build's list: X25519MLKEM768 FIRST,
+// the group docs/SPEC.md pq-key-exchange names first and two standard nodes
+// land on; SecP256r1MLKEM768 PRESENT, because it is the hybrid a FIPS build offers;
+// P-256 PRESENT, because it is the classical group shared with a FIPS build
 // and a cluster has to be convertible one node at a time.
 func assertHandshakeCurves(t *testing.T, role string, curves []tls.CurveID) {
 	t.Helper()
 
-	if !slices.Contains(curves, tls.X25519MLKEM768) {
-		t.Errorf("%s: curve list %v does not offer X25519MLKEM768, the post-quantum "+
-			"hybrid of a standard build (RFC 10024).", role, curves)
+	if curves[0] != tls.X25519MLKEM768 {
+		t.Errorf("%s: first curve is %v, want X25519MLKEM768. A standard build offers "+
+			"the post-quantum hybrid first (RFC 10024).", role, curves[0])
 	}
 
 	for _, need := range []tls.CurveID{tls.SecP256r1MLKEM768, tls.CurveP256} {
@@ -56,6 +56,34 @@ func assertHandshakeCurves(t *testing.T, role string, curves []tls.CurveID) {
 	}
 }
 
+// TestHandshakeCurvesExactOrderNoFIPS pins the standard build's whole list in
+// the order of docs/SPEC.md pq-key-exchange: a group added or dropped changes
+// what two nodes negotiate, which the presence checks above do not see.
+// crypto/tls ignores the order of the list;
+// TestHandshakeCurvesHybridsOfferedFirstNoFIPS checks the order on the wire.
+func TestHandshakeCurvesExactOrderNoFIPS(t *testing.T) {
+	want := []tls.CurveID{
+		tls.X25519MLKEM768,
+		tls.SecP256r1MLKEM768,
+		tls.X25519,
+		tls.CurveP256,
+		tls.CurveP384,
+	}
+	if got := handshakeCurves(); !slices.Equal(got, want) {
+		t.Fatalf("handshakeCurves() = %v, want exactly %v in this order", got, want)
+	}
+	pair, err := buildMTLSTLS(testMTLSConfig(t), nil)
+	if err != nil {
+		t.Fatalf("buildMTLSTLS: %v", err)
+	}
+	if got := pair.client.CurvePreferences; !slices.Equal(got, want) {
+		t.Fatalf("dialer CurvePreferences = %v, want exactly %v in this order", got, want)
+	}
+	if got := pair.server.CurvePreferences; !slices.Equal(got, want) {
+		t.Fatalf("listener CurvePreferences = %v, want exactly %v in this order", got, want)
+	}
+}
+
 // sameCurveSet reports whether a and b hold the same groups in any order.
 func sameCurveSet(a, b []tls.CurveID) bool {
 	a, b = slices.Clone(a), slices.Clone(b)
@@ -64,37 +92,9 @@ func sameCurveSet(a, b []tls.CurveID) bool {
 	return slices.Equal(a, b)
 }
 
-// TestHandshakeCurvesExactSetNoFIPS pins the standard build's whole set of
-// groups: one added or dropped changes what two nodes negotiate, which the
-// presence checks above do not see. The order is not compared, because
-// crypto/tls ignores it; TestHandshakeCurvesHybridsOfferedFirstNoFIPS checks
-// the order on the wire.
-func TestHandshakeCurvesExactSetNoFIPS(t *testing.T) {
-	want := []tls.CurveID{
-		tls.X25519MLKEM768,
-		tls.SecP256r1MLKEM768,
-		tls.X25519,
-		tls.CurveP256,
-		tls.CurveP384,
-	}
-	if got := handshakeCurves(); !sameCurveSet(got, want) {
-		t.Fatalf("handshakeCurves() = %v, want exactly the groups %v", got, want)
-	}
-	pair, err := buildMTLSTLS(testMTLSConfig(t), nil)
-	if err != nil {
-		t.Fatalf("buildMTLSTLS: %v", err)
-	}
-	if got := pair.client.CurvePreferences; !sameCurveSet(got, want) {
-		t.Fatalf("dialer CurvePreferences = %v, want exactly the groups %v", got, want)
-	}
-	if got := pair.server.CurvePreferences; !sameCurveSet(got, want) {
-		t.Fatalf("listener CurvePreferences = %v, want exactly the groups %v", got, want)
-	}
-}
-
 // TestHandshakeCurvesHybridsOfferedFirstNoFIPS reads the ClientHello a dialer
-// sends: it offers exactly the groups of handshakeCurves, both hybrids before
-// every classical group.
+// sends: it offers exactly the groups of handshakeCurves, X25519MLKEM768 and
+// then SecP256r1MLKEM768 before every classical group.
 func TestHandshakeCurvesHybridsOfferedFirstNoFIPS(t *testing.T) {
 	pair, err := buildMTLSTLS(testMTLSConfig(t), nil)
 	if err != nil {
@@ -122,7 +122,7 @@ func TestHandshakeCurvesHybridsOfferedFirstNoFIPS(t *testing.T) {
 		t.Fatalf("the ClientHello offers %v, want exactly the groups %v", offered, handshakeCurves())
 	}
 	hybrids := []tls.CurveID{tls.X25519MLKEM768, tls.SecP256r1MLKEM768}
-	if !sameCurveSet(offered[:len(hybrids)], hybrids) {
-		t.Errorf("the ClientHello offers %v, want the hybrids %v before every classical group", offered, hybrids)
+	if !slices.Equal(offered[:len(hybrids)], hybrids) {
+		t.Errorf("the ClientHello offers %v, want it to begin with the hybrids %v", offered, hybrids)
 	}
 }

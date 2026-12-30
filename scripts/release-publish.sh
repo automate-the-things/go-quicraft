@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# release-publish: v1.5. The version, the tag and the GitHub release of
+# release-publish: v1.6. The version, the tag and the GitHub release of
 # release-on-push.yml. Copy to scripts/release-publish.sh (chmod +x).
 #
 #   release-publish.sh finish            publish the draft of a run that died
@@ -37,12 +37,15 @@
 # next code commit, does it.
 # A tag without that subject (a hand tag, an older workflow's tag) is never
 # resumed; it only counts as the highest version.
-# A release candidate tag (vX.Y.Z-rc.N) does not move the count:
-# the alphas stay in the line below the next stable version. "The highest
+# A release candidate tag (vX.Y.Z-rc.N) does not move the count: the alphas stay in the line below the next stable version. "The highest
 # tag" is everywhere here the highest one that is not a candidate, and a VERSION
 # that names a candidate is no floor. Only that exact form is a candidate; any
 # other suffix counts by its X.Y.Z. A commit that a candidate or a stable tag
-# names or contains gets no alpha, also when its green run ends after the tag.
+# (exactly vX.Y.Z) names or contains gets no alpha, also when its green run ends
+# after the tag. `publish` reads the tags twice for this: before the draft and
+# again just before it tags. When the second reading refuses, it deletes the draft.
+# VERSION must be a whole version, X.Y.Z with an optional leading v, pre-release
+# and build part; anything else ends `plan` and `publish`.
 #
 # Environment:
 #   HEAD_SHA         finish, plan: the commit whose CI run on main was green
@@ -57,7 +60,9 @@ shopt -s inherit_errexit
 
 NUM='(0|[1-9][0-9]*)'
 # release-candidate.mk's form, without the v. [.] and not \., which awk -v would unescape.
-CANDIDATE="${NUM}[.]${NUM}[.]${NUM}-rc[.][1-9][0-9]*"
+STABLE="${NUM}[.]${NUM}[.]${NUM}"
+CANDIDATE="$STABLE-rc[.][1-9][0-9]*"
+IDS='[0-9A-Za-z-]+([.][0-9A-Za-z-]+)*'   # a pre-release or build part
 SUBJECT='release-on-push:'
 DOCS_ONLY_PATTERN='(\.md$|^docs/)'   # as in ci.yml
 read -r -a MODULES <<<"${RELEASE_MODULES:-}"
@@ -78,7 +83,7 @@ highest_tag() {
 
 # A candidate or stable tag that names or contains this commit, or nothing.
 named_release() { # commit
-  git tag --list 'v*' --contains "$1" | awk -v rc="^v$CANDIDATE\$" '/^v[0-9]/ && ($0 ~ rc || !/-/) && !n++'
+  git tag --list 'v*' --contains "$1" | awk -v rc="^v$CANDIDATE\$" -v stable="^v$STABLE\$" '($0 ~ rc || $0 ~ stable) && !n++'
 }
 
 # The next version: the highest tag with PATCH + 1, or VERSION when that is
@@ -98,8 +103,8 @@ next_tag() {
     [ -n "$next" ] || fail "VERSION names the release candidate $floor and no alpha or stable tag exists: there is no number to count from"
     printf 'v%s-alpha' "$next"; return
   fi
-  floor=${floor#v}; floor=${floor%%-*}
-  [[ $floor =~ ^$NUM\.$NUM\.$NUM$ ]] || fail "VERSION does not name an X.Y.Z version"
+  [[ $floor =~ ^v?($STABLE)(-$IDS)?([+]$IDS)?$ ]] || fail "VERSION does not name an X.Y.Z version"
+  floor=${BASH_REMATCH[1]}
   if [ -z "$next" ] || [ "$(printf '%s\n%s\n' "$next" "$floor" | sort -V | tail -n 1)" != "$next" ]; then
     next=$floor
   fi
@@ -115,6 +120,22 @@ tag_names() { # tag: the root tag and one per lockstep module
   local m
   printf '%s\n' "$1"
   for m in "${MODULES[@]}"; do printf '%s/%s\n' "$m" "$1"; done
+}
+
+# Ends the script unless $1 is still the number for commit $2.
+still_next() { # tag commit
+  local highest at named next
+  highest=$(highest_tag)
+  if [ -n "$highest" ]; then
+    at=$(git rev-parse --verify "refs/tags/$highest^{commit}")
+    if [ "$at" = "$2" ] || ! git merge-base --is-ancestor "$at" "$2"; then
+      fail "$highest was tagged on $at while the gates ran: $2 gets no version"
+    fi
+  fi
+  named=$(named_release "$2")
+  [ -z "$named" ] || fail "$named, tagged while the gates ran, contains $2: it gets no alpha"
+  next=$(next_tag)
+  [ "$next" = "$1" ] || fail "$1 is no longer the next version: $next is"
 }
 
 # none | <commit> on the remote; an unreadable remote ends the script.
@@ -281,7 +302,7 @@ notes() { # tag commit
 
 publish() {
   : "${RELEASE_TAG:?}" "${RELEASE_SHA:?}"
-  local tag=$RELEASE_TAG sha=$RELEASE_SHA dir=${1:?the assets directory} name got state have=0 all=0 highest at named
+  local tag=$RELEASE_TAG sha=$RELEASE_SHA dir=${1:?the assets directory} name got state have=0 all=0
   [ "$(git rev-parse HEAD)" = "$sha" ] || fail "the checkout is not $sha"
   on_main "$sha"
 
@@ -302,16 +323,7 @@ publish() {
     esac
   done < <(tag_names "$tag")
   if [ "$have" -eq 0 ]; then
-    highest=$(highest_tag)
-    if [ -n "$highest" ]; then
-      at=$(git rev-parse --verify "refs/tags/$highest^{commit}")
-      if [ "$at" = "$sha" ] || ! git merge-base --is-ancestor "$at" "$sha"; then
-        fail "$highest was tagged on $at while the gates ran: $sha gets no version"
-      fi
-    fi
-    named=$(named_release "$sha")
-    [ -z "$named" ] || fail "$named, tagged while the gates ran, contains $sha: it gets no alpha"
-    [ "$(next_tag)" = "$tag" ] || fail "$tag is no longer the next version: $(next_tag) is"
+    still_next "$tag" "$sha"
   elif [ "$have" -ne "$all" ] || ! own_tag "$tag"; then
     fail "$tag exists and this workflow did not make it whole: a person must look"
   fi
@@ -341,6 +353,13 @@ publish() {
   gh release edit "$tag" --title "$tag"
 
   if [ "$have" -eq 0 ]; then
+    # The upload took time: a candidate or a higher tag may have come since.
+    # An exit here leaves no tag, so the draft made above goes with it.
+    DROP_DRAFT=$tag
+    trap 'gh release delete "$DROP_DRAFT" --yes || echo "::warning::the draft of $DROP_DRAFT could not be deleted" >&2' EXIT
+    on_main "$sha"
+    still_next "$tag" "$sha"
+    trap - EXIT
     local refs=()
     while IFS= read -r name; do
       git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \

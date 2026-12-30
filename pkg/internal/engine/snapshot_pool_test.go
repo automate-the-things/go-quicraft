@@ -4323,9 +4323,9 @@ func TestSnapshotPool_SaveSnapshot_ChaChaBarrierIsEncrypted(t *testing.T) {
 	cfg.StatePersister = func(*seal.SealedRootKey) error { return nil }
 	cfg.Algorithm = seal.AlgChaCha20Poly1305
 	barrier, err := seal.NewBarrier(cfg)
-	if seal.FIPSEnabled() || !seal.AlgChaCha20Poly1305.Valid() {
+	if seal.FIPSEnabled() || !chachaCompiledIn {
 		if err == nil {
-			t.Fatal("NewBarrier accepted ChaCha20-Poly1305 in FIPS mode, want a refusal")
+			t.Fatal("NewBarrier accepted ChaCha20-Poly1305 in a FIPS build or process, want a refusal")
 		}
 		return
 	}

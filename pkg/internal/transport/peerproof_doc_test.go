@@ -20,6 +20,7 @@ import (
 	"go/parser"
 	"go/token"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -58,31 +59,64 @@ var peerProofCryptoImport = regexp.MustCompile(`(?i)(^|/)(crypto|circl|liboqs|pq
 
 // peerProofImportsAllowed are the crypto imports that name no signature or
 // key-exchange algorithm: the TLS state and the certificate chain the hook is
-// given, the random source of the transport's own send identifiers, and the
-// hash recv.go takes of a peer's public key.
-var peerProofImportsAllowed = []string{"crypto/tls", "crypto/x509", "crypto/rand", "crypto/sha256"}
+// given, and the random source of the transport's own send identifiers.
+var peerProofImportsAllowed = []string{"crypto/tls", "crypto/x509", "crypto/rand"}
 
-// peerProofHookNames are the identifiers a file that handles the hook uses:
-// the type and Config field, the transport's field, and the two sides of the
-// exchange.
-var peerProofHookNames = []string{"PeerVerifier", "peerVerifier", "verifyPeerOutbound", "verifyPeerInbound"}
+// peerProofScopedImport is a crypto import that one function of a file uses for
+// a purpose other than the proof.
+type peerProofScopedImport struct{ path, function string }
 
-// peerProofAlgorithmFaults returns what in file names an algorithm.
-func peerProofAlgorithmFaults(file *ast.File) []string {
+// peerProofImportsScoped holds, per file, the import that is allowed in the
+// named function alone. recv.go hashes a leaf certificate's public key into the
+// node identity; the proof is not involved.
+var peerProofImportsScoped = map[string]peerProofScopedImport{
+	"recv.go": {path: "crypto/sha256", function: "NodeIdentityFromCertificate"},
+}
+
+// usedOnlyInFunction reports whether no declaration of file other than the
+// named function uses the import. A renamed import does not qualify.
+func (s peerProofScopedImport) usedOnlyInFunction(file *ast.File, imp *ast.ImportSpec) bool {
+	if imp.Name != nil {
+		return false
+	}
+	name := path.Base(s.path)
+	only := true
+	for _, decl := range file.Decls {
+		if fn, ok := decl.(*ast.FuncDecl); ok && fn.Recv == nil && fn.Name.Name == s.function {
+			continue
+		}
+		ast.Inspect(decl, func(n ast.Node) bool {
+			if sel, ok := n.(*ast.SelectorExpr); ok {
+				if id, ok := sel.X.(*ast.Ident); ok && id.Name == name {
+					only = false
+				}
+			}
+			return only
+		})
+	}
+	return only
+}
+
+// peerProofAlgorithmFaults returns what in file names an algorithm. The import
+// scoped names is no fault while only its function uses it.
+func peerProofAlgorithmFaults(file *ast.File, scoped peerProofScopedImport) []string {
 	var faults []string
 	imports := map[*ast.BasicLit]bool{}
 	for _, imp := range file.Imports {
 		imports[imp.Path] = true
-		path, err := strconv.Unquote(imp.Path.Value)
+		pkg, err := strconv.Unquote(imp.Path.Value)
 		if err != nil {
 			faults = append(faults, "unreadable import "+imp.Path.Value)
 			continue
 		}
-		if slices.Contains(peerProofImportsAllowed, path) {
+		if slices.Contains(peerProofImportsAllowed, pkg) {
 			continue
 		}
-		if peerProofCryptoImport.MatchString(path) || peerProofAlgorithmName.MatchString(path) {
-			faults = append(faults, "import "+path)
+		if pkg == scoped.path && scoped.usedOnlyInFunction(file, imp) {
+			continue
+		}
+		if peerProofCryptoImport.MatchString(pkg) || peerProofAlgorithmName.MatchString(pkg) {
+			faults = append(faults, "import "+pkg)
 		}
 	}
 	ast.Inspect(file, func(n ast.Node) bool {
@@ -94,6 +128,10 @@ func peerProofAlgorithmFaults(file *ast.File) []string {
 	})
 	return faults
 }
+
+// peerProofHookNames are the identifiers a file handles the hook by: its type
+// and Config field, the transport's field, and the two sides of the exchange.
+var peerProofHookNames = []string{"PeerVerifier", "peerVerifier", "verifyPeerOutbound", "verifyPeerInbound"}
 
 // peerProofUsesHook reports whether file uses one of peerProofHookNames.
 func peerProofUsesHook(file *ast.File) bool {
@@ -109,11 +147,12 @@ func peerProofUsesHook(file *ast.File) bool {
 
 // TestPeerProof_NoAlgorithmInTransport: the transport carries proof bytes and
 // leaves the algorithm to the host. No file of the package that handles the
-// hook imports an algorithm or names one.
+// hook imports an algorithm or names one, apart from peerProofImportsScoped.
 func TestPeerProof_NoAlgorithmInTransport(t *testing.T) {
 	fset := token.NewFileSet()
 
 	// The check sees each kind of fault, and nothing in a clean file.
+	scoped := peerProofScopedImport{path: "crypto/sha256", function: "id"}
 	for _, c := range []struct {
 		src    string
 		faults int
@@ -125,56 +164,58 @@ func TestPeerProof_NoAlgorithmInTransport(t *testing.T) {
 		{"package p\nimport \"github.com/cloudflare/circl/sign\"\n", 1},
 		{"package p\nconst s = \"proof is ML-DSA-65\"\n", 1},
 		{"package p\nconst s = `RSA`\n", 1},
-		{"package p\nimport \"crypto/sha256\"\n", 0},
+		{"package p\nimport \"crypto/sha256\"\nfunc id() { sha256.New() }\n", 0},
+		{"package p\nimport \"crypto/sha256\"\nfunc id() {}\nfunc prove() { sha256.New() }\n", 1},
+		{"package p\nimport \"crypto/sha256\"\nfunc (t *T) id() { sha256.New() }\n", 1},
+		{"package p\nimport h \"crypto/sha256\"\nfunc id() {}\nfunc prove() { h.New() }\n", 1},
 	} {
 		file, err := parser.ParseFile(fset, "sample.go", c.src, 0)
 		if err != nil {
 			t.Fatalf("parse sample %q: %v", c.src, err)
 		}
-		if got := peerProofAlgorithmFaults(file); len(got) != c.faults {
+		if got := peerProofAlgorithmFaults(file, scoped); len(got) != c.faults {
 			t.Fatalf("sample %q: found %q, want %d faults", c.src, got, c.faults)
 		}
 	}
-
-	// A file is picked by any one of the hook's names, and not without one.
+	// A file is read when it handles the hook, also without naming its type.
 	for _, c := range []struct {
 		src  string
-		want bool
+		uses bool
 	}{
 		{"package p\nvar v PeerVerifier\n", true},
-		{"package p\nfunc f(t *T) bool { return t.peerVerifier != nil }\n", true},
-		{"package p\nfunc f() error { return verifyPeerOutbound() }\n", true},
-		{"package p\nfunc f() error { return verifyPeerInbound() }\n", true},
-		{"package p\n\n// f has no peerVerifier.\nfunc f() {}\n", false},
+		{"package p\nfunc (t *T) f() bool { return t.peerVerifier != nil }\n", true},
+		{"package p\nfunc f() { v := hook(); verifyPeerInbound(v) }\n", true},
+		{"package p\nfunc f() { v := hook(); verifyPeerOutbound(v) }\n", true},
+		{"package p\nfunc f() { v := hook(); use(v) }\n", false},
 	} {
-		file, err := parser.ParseFile(fset, "sample.go", c.src, parser.ParseComments)
+		file, err := parser.ParseFile(fset, "sample.go", c.src, 0)
 		if err != nil {
 			t.Fatalf("parse sample %q: %v", c.src, err)
 		}
-		if got := peerProofUsesHook(file); got != c.want {
-			t.Fatalf("sample %q: picked = %v, want %v", c.src, got, c.want)
+		if got := peerProofUsesHook(file); got != c.uses {
+			t.Fatalf("sample %q: handles the hook = %t, want %t", c.src, got, c.uses)
 		}
 	}
 
-	paths, err := filepath.Glob("*.go")
+	names, err := filepath.Glob("*.go")
 	if err != nil {
 		t.Fatalf("list the package files: %v", err)
 	}
 	var checked []string
-	for _, path := range paths {
-		if strings.HasSuffix(path, "_test.go") {
+	for _, name := range names {
+		if strings.HasSuffix(name, "_test.go") {
 			continue
 		}
-		file, err := parser.ParseFile(fset, path, nil, 0)
+		file, err := parser.ParseFile(fset, name, nil, 0)
 		if err != nil {
-			t.Fatalf("parse %s: %v", path, err)
+			t.Fatalf("parse %s: %v", name, err)
 		}
-		if path != "peerproof.go" && !peerProofUsesHook(file) {
+		if name != "peerproof.go" && !peerProofUsesHook(file) {
 			continue
 		}
-		checked = append(checked, path)
-		for _, fault := range peerProofAlgorithmFaults(file) {
-			t.Errorf("%s handles the peer-verification hook and names an algorithm: %s", path, fault)
+		checked = append(checked, name)
+		for _, fault := range peerProofAlgorithmFaults(file, peerProofImportsScoped[name]) {
+			t.Errorf("%s handles the peer-verification hook and names an algorithm: %s", name, fault)
 		}
 	}
 	for _, need := range []string{"peerproof.go", "config.go", "quic.go", "conn.go", "recv.go"} {
