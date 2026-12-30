@@ -15,7 +15,10 @@
 package revocation
 
 import (
+	"bytes"
 	"context"
+	"crypto/x509/pkix"
+	"encoding/asn1"
 	"errors"
 	"io"
 	"net/http"
@@ -23,6 +26,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"golang.org/x/crypto/ocsp"
 )
 
 // countingTransport counts the requests a checker sends and the response
@@ -195,5 +200,63 @@ func TestOCSPCacheExpiryRequeries(t *testing.T) {
 				t.Fatalf("sent %d requests, want 1", got)
 			}
 		})
+	}
+}
+
+// TestOCSPRequestIssuerKeyHash pins the CertID of the request the checker
+// sends: issuerKeyHash covers the contents of the issuer's subjectPublicKey
+// BIT STRING without its tag, length and unused-bits octet (RFC 6960 section
+// 4.1.1).
+func TestOCSPRequestIssuerKeyHash(t *testing.T) {
+	skipOCSPUnderFIPS(t, true)
+	ca := newTestCA(t)
+	leaf := ca.issueLeaf(t, 1703)
+
+	bodies := make(chan []byte, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read OCSP request: %v", err)
+		}
+		select {
+		case bodies <- body:
+		default:
+		}
+		http.Error(w, "no answer", http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+
+	checker := NewChecker(Config{
+		Mode:               ModeOCSP,
+		OCSPResponderURL:   server.URL,
+		OCSPTimeoutSeconds: 30,
+	}, ca.cert)
+	defer checker.Stop()
+	if _, err := checker.IsRevoked(leaf); !errors.Is(err, ErrOCSPUnavailable) {
+		t.Fatalf("IsRevoked error = %v, want ErrOCSPUnavailable", err)
+	}
+
+	var body []byte
+	select {
+	case body = <-bodies:
+	default:
+		t.Fatal("the responder never received a request")
+	}
+	req, err := ocsp.ParseRequest(body)
+	if err != nil {
+		t.Fatalf("parse OCSP request: %v", err)
+	}
+
+	var spki struct {
+		Algorithm        pkix.AlgorithmIdentifier
+		SubjectPublicKey asn1.BitString
+	}
+	if rest, err := asn1.Unmarshal(ca.cert.RawSubjectPublicKeyInfo, &spki); err != nil || len(rest) != 0 {
+		t.Fatalf("parse SubjectPublicKeyInfo: %v (%d trailing bytes)", err, len(rest))
+	}
+	h := req.HashAlgorithm.New()
+	h.Write(spki.SubjectPublicKey.Bytes)
+	if want := h.Sum(nil); !bytes.Equal(req.IssuerKeyHash, want) {
+		t.Fatalf("IssuerKeyHash = %x, want %x", req.IssuerKeyHash, want)
 	}
 }
