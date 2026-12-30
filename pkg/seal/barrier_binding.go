@@ -16,7 +16,6 @@ package seal
 
 import (
 	"bytes"
-	"errors"
 	"io"
 	"log/slog"
 
@@ -149,10 +148,10 @@ func (b *Barrier) contextBindingFor(enc SymmetricEncrypter, plaintext bool) Cont
 		return ContextBindingUnsupported
 	}
 	if err := verifyAADBinding(aadEnc, b.randReader); err != nil {
-		b.recordLocked(func() {
+		b.recordValueLocked(slog.LevelError, loggedProbeError(err), func(logged any) {
 			slog.Error("quicraft/seal: delegated encryptor declares seal.AADSymmetricEncrypter but does not "+
 				"authenticate the AAD; treating it as incapable of positional binding",
-				"error", b.loggedProbeError(err),
+				"error", logged,
 				"consequence", "caller context is refused with ErrHardwareMode instead of being silently dropped; "+
 					"RequireContextAAD will refuse this barrier",
 			)
@@ -162,18 +161,32 @@ func (b *Barrier) contextBindingFor(enc SymmetricEncrypter, plaintext bool) Cont
 	return ContextBindingDelegated
 }
 
-// loggedProbeError is loggedError for the result of verifyAADBinding, whose cause
-// may be an error of the encryptor. A cause with a logged form of its own
-// (slog.LogValuer) stands in the text as that form. The caller must not hold the
-// barrier's lock.
-func (b *Barrier) loggedProbeError(err error) any {
-	if e, ok := err.(*AADBindingProbeError); ok {
-		if cause, ok := e.Err.(slog.LogValuer); ok {
-			logged := slog.AnyValue(cause).Resolve().String()
-			err = &AADBindingProbeError{Stage: e.Stage, Err: errors.New(logged)}
+// loggedProbeError returns what a log record holds for err, the result of
+// verifyAADBinding: err itself, or, when its cause has a logged form of its own
+// (slog.LogValuer), the same *AADBindingProbeError with the cause in a
+// loggedCause. It calls no method of the cause.
+func loggedProbeError(err error) error {
+	if e, ok := err.(*AADBindingProbeError); ok && e != nil {
+		if _, ok := e.Err.(slog.LogValuer); ok {
+			return &AADBindingProbeError{Stage: e.Stage, Err: &loggedCause{err: e.Err}}
 		}
 	}
-	return b.loggedError(err)
+	return err
+}
+
+// loggedCause is a cause inside an error that a log record holds. slog resolves
+// the LogValue method of the outermost value only, so the text of a loggedCause
+// is that form of err. It unwraps to err, so errors.As finds err by its type.
+type loggedCause struct{ err error }
+
+// Error returns the logged form of the cause.
+func (e *loggedCause) Error() string {
+	return slog.AnyValue(e.err).Resolve().String()
+}
+
+// Unwrap returns the cause.
+func (e *loggedCause) Unwrap() error {
+	return e.err
 }
 
 // aadProbeSize is the byte length of the plaintext and of each AAD value used
