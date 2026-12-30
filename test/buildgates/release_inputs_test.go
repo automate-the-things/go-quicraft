@@ -406,13 +406,12 @@ func (f *releaseFixture) requireNothingPublished() {
 // RELEASE_GIT's default carries in their own git config.
 func (f *releaseFixture) signWith(email, key string, signCommits, signTags bool) {
 	f.t.Helper()
-	// Written to the file, not with six git config commands (#2375). A Go
-	// quoted string is a git configuration string for these values, which hold
-	// no control or non-ASCII characters; the last value of a key counts.
+	// Written to the file, not with six git config commands (#2375); the last
+	// value of a key counts.
 	appendFile(f.t, filepath.Join(f.dir, ".git", "config"), fmt.Sprintf(
-		"[user]\n\tname = Release Maintainer\n\temail = %q\n\tsigningkey = %q\n"+
+		"[user]\n\tname = Release Maintainer\n\temail = %s\n\tsigningkey = %s\n"+
 			"[gpg]\n\tformat = ssh\n[commit]\n\tgpgsign = %t\n[tag]\n\tgpgsign = %t\n",
-		email, key, signCommits, signTags))
+		gitConfigString(email), gitConfigString(key), signCommits, signTags))
 }
 
 // newSigningKey generates an unencrypted ed25519 key in a fresh directory and
@@ -424,9 +423,12 @@ func newSigningKey(t *testing.T) (key, pub string) {
 		t.Skipf("ssh-keygen not available: %v", err)
 	}
 	key = filepath.Join(t.TempDir(), "id_ed25519")
+	release := holdCommandSlot()
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	if out, err := exec.CommandContext(ctx, "ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "fixture", "-f", key).CombinedOutput(); err != nil {
+	out, err := exec.CommandContext(ctx, "ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "fixture", "-f", key).CombinedOutput()
+	release()
+	if err != nil {
 		t.Fatalf("ssh-keygen: %v\n%s", err, out)
 	}
 	fields := strings.Fields(readFile(t, key+".pub"))
