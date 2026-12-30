@@ -7,10 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Added
-
-- Peer verification (#1944): `WithPeerAuthenticator(PeerAuthenticator)` sets a hook for a second version of the exchange, in which each side sends a request and answers the request of the other, as the exported authenticators of RFC 9261 need. `Begin` gets the connection's role and TLS state (`PeerConnection`) and returns a `PeerAuthentication` with `Request`, `Authenticate` and `Verify`; a request is at most `MaxPeerRequestSize` and an authenticator at most `MaxPeerAuthenticatorSize` bytes, and go-quicraft reads neither. A host takes this hook or `WithPeerVerifier`: `NewHost` refuses both (`ErrPeerHookConflict`), a nil hook (`ErrNilPeerAuthenticator`) and a hook with a disabled transport (`ErrPeerAuthenticatorWithoutTransport`). Refusals are reported as for `WithPeerVerifier`. A host with one hook, a host with the other and a host with none refuse each other, so a running cluster cannot be converted by rolling restart (see `docs/quic-transport/user.md`). `WithPeerVerifier`, its frame and its labels are unchanged, and `WireVersion` does not move.
-
 ## [1.0.0-rc.2] - 2026-11-29
 
 ### Fixed
