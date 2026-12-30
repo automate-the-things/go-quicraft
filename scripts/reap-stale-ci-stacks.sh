@@ -83,6 +83,11 @@
 # whose inspect does not answer in time is kept, like a live one; an item the
 # budget leaves is the next job's reap. Either is a warning, never a failure.
 #
+# v7 (ci-template v1.91.1): a stale image lock that `docker rm` could not
+# remove was tried again without a pause, so REAP_LOCK_WAIT's 60 rounds ended
+# in 21 seconds, and docker's reason was never shown. A failed removal now
+# waits a second like any other round, and its reason is printed once.
+#
 # A failed removal is reported and skipped: the reaper never fails the job.
 # REAP_DRY_RUN=1 prints what would be removed and removes nothing.
 set -u
@@ -158,7 +163,7 @@ stale() {
 lock="${prefix}image-lock"
 lock_id=
 image_lock() {
-  local base="$lock:base" held at t i
+  local base="$lock:base" held at t i err said=
   for ((i = 0; i < lock_wait; i++)); do
     in_budget || return 1
     dk image inspect "$base" >/dev/null 2>&1 ||
@@ -167,9 +172,14 @@ image_lock() {
     lock_id=
     if read -r held at < <(dk inspect -f '{{.Id}} {{.Created}}' "$lock" 2>/dev/null) &&
       t=$(date -d "$at" +%s 2>/dev/null) && [ $(($(date +%s) - t)) -ge 600 ]; then
-      echo "lock  removing the stale $lock (created $at)"
-      dk rm "$held" >/dev/null 2>&1
-      continue
+      # v7: only a removal that worked goes round at once; a failed one says
+      # why, once, and waits like any other round.
+      if err=$(dk rm "$held" 2>&1 >/dev/null); then
+        echo "lock  removed the stale $lock (created $at)"
+        continue
+      fi
+      [ -n "$said" ] || echo "warn  the stale $lock (created $at) could not be removed: $err"
+      said=1
     fi
     sleep 1
   done

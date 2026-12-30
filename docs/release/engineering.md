@@ -287,7 +287,7 @@ inventory release images" of both release workflows. An Alpine package counts
 as GPL or LGPL when the scanner's inventory or the image's own package database
 (`/lib/apk/db/installed`) says so. A GPL or LGPL component that the command can
 give no address stops the release before the push, and so does an Alpine package
-without a licence in one of the two records.
+that is missing from one of the two records or has no licence there.
 
 ## C. On the candidate's own commit
 
