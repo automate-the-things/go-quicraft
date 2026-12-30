@@ -175,7 +175,10 @@ func TestEarlyData_OfferedWithTicketGetsFullHandshake(t *testing.T) {
 	node := newPeerNode(t, testMTLSConfig(t), nil)
 	pair := node.tr.currentTLS()
 	pair.server.SetSessionTicketKeys([][32]byte{{1}})
-	qcfg := &quic.Config{MaxIdleTimeout: 10 * time.Second, HandshakeIdleTimeout: 5 * time.Second, Allow0RTT: true}
+	// The stand-in announces the node's own limits: a server refuses early data
+	// when its limits are below those the client kept with the ticket.
+	qcfg := node.tr.quicCfg.Clone()
+	qcfg.Allow0RTT = true
 	standIn, err := quic.ListenAddrEarly("127.0.0.1:0", ticketServer(pair.server), qcfg)
 	if err != nil {
 		t.Fatalf("listen: %v", err)
