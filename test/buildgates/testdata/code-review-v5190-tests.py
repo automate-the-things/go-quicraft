@@ -118,7 +118,7 @@ for k in ("REVIEW_TIER", "REVIEW_LARGE_FILES"):
     m = re.search(rf"^  {k}: '(.*)'$", WF, re.M)
     if m:
         V520[k] = m.group(1).replace("''", "'")
-V520.update({"SCOPE_RESULT": "success", "GITHUB_REPOSITORY": "o/r", "CLAUDE_DEEP_MODEL": "claude-opus-5-5",
+V520.update({"SCOPE_RESULT": "success", "GITHUB_REPOSITORY": "o/r", "CLAUDE_DEEP_MODEL": "claude-opus-5-6",
              "SCOPE": json.dumps({"skip": "false", "code": "true", "row": "true", "trusted": "true", "deps": "false", "config": "false"})})
 check("W the probe, the guard, CODEX_ATTEMPT_JQ and the head approval's env are read",
       all([PROBE, GUARD, ATTEMPT_JQ, REPO_SH] + list(HEAD.values())))

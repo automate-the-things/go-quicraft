@@ -183,7 +183,7 @@ die() {{ echo "DIE: $*"; exit 7; }}
 {verdict}
 echo "EVENT=$event"
 """
-            return bash(harness, tmp)
+            return bash(harness, tmp, {"REVIEW_BLOCKING": "P0 P1"})  # v5.24.1: P1 blocks only when the set names it
 
         rc, out = decide(doc([finding("P1")], ["a.go"]), "a.go")
         check(rc == 0 and "EVENT=REQUEST_CHANGES" in out, f"V1 a real P1 with a file unread: REQUEST_CHANGES ({out})")

@@ -250,6 +250,9 @@ func runGateTwin(t *testing.T, s gateTwinScript, c gateTwinCase) (int, string) {
 		"REVIEW_RESULT=skipped",
 		"SCOPE_RESULT=success",
 		"REVIEW_SKIP=",
+		// v5.25.1: the gate sets this only when its own review job was cancelled;
+		// that job was skipped here.
+		"cancelled=",
 		// v5.16.0: the live PR the gate's holds read; approval_of takes its
 		// author, who is not the reviewer. v5.19.0 (B1): its changed_files
 		// counts the one stubbed /files entry, so the list is read in full.
