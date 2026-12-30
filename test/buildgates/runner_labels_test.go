@@ -56,16 +56,16 @@ const suiteTempShortParent = "/tmp"
 func makeSuiteTempDir(parents ...string) (string, error) {
 	var refused []error
 	for _, parent := range parents {
-		parent, err := filepath.Abs(parent)
+		abs, err := filepath.Abs(parent)
 		if err != nil {
-			refused = append(refused, err)
+			refused = append(refused, fmt.Errorf("make %q absolute: %w", parent, err))
 			continue
 		}
-		if len(parent) > suiteTempParentMax {
-			refused = append(refused, fmt.Errorf("%s is longer than %d bytes: no room for a socket path below it", parent, suiteTempParentMax))
+		if len(abs) > suiteTempParentMax {
+			refused = append(refused, fmt.Errorf("%s is longer than %d bytes: no room for a socket path below it", abs, suiteTempParentMax))
 			continue
 		}
-		dir, err := os.MkdirTemp(parent, "suite-")
+		dir, err := os.MkdirTemp(abs, "suite-")
 		if err == nil {
 			return dir, nil
 		}
