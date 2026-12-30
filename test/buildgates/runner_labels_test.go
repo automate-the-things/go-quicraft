@@ -56,16 +56,16 @@ const suiteTempShortParent = "/tmp"
 func makeSuiteTempDir(parents ...string) (string, error) {
 	var refused []error
 	for _, parent := range parents {
-		parent, err := filepath.Abs(parent)
+		abs, err := filepath.Abs(parent)
 		if err != nil {
-			refused = append(refused, err)
+			refused = append(refused, fmt.Errorf("make %q absolute: %w", parent, err))
 			continue
 		}
-		if len(parent) > suiteTempParentMax {
-			refused = append(refused, fmt.Errorf("%s is longer than %d bytes: no room for a socket path below it", parent, suiteTempParentMax))
+		if len(abs) > suiteTempParentMax {
+			refused = append(refused, fmt.Errorf("%s is longer than %d bytes: no room for a socket path below it", abs, suiteTempParentMax))
 			continue
 		}
-		dir, err := os.MkdirTemp(parent, "suite-")
+		dir, err := os.MkdirTemp(abs, "suite-")
 		if err == nil {
 			return dir, nil
 		}
@@ -220,6 +220,39 @@ func TestSuiteTempDirNamesTheRefusedParents(t *testing.T) {
 		if !strings.Contains(err.Error(), parent) {
 			t.Errorf("the error does not name %s: %v", parent, err)
 		}
+	}
+}
+
+// TestSuiteTempDirNamesAnUnresolvableParent pins that a relative parent is
+// named, with the cause, when the working directory it depends on is gone. It
+// changes the working directory, so it is not parallel.
+func TestSuiteTempDirNamesAnUnresolvableParent(t *testing.T) {
+	cwd := filepath.Join(t.TempDir(), "removed")
+	if err := os.Mkdir(cwd, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(cwd)
+	t.Setenv("PWD", "") // os.Getwd must ask the system
+	if err := os.Remove(cwd); err != nil {
+		t.Fatal(err)
+	}
+	_, cause := filepath.Abs("relative-parent")
+	if cause == nil {
+		t.Fatal("a relative path is resolved in a removed working directory")
+	}
+
+	long := "/" + strings.Repeat("d", suiteTempParentMax)
+	dir, err := makeSuiteTempDir("relative-parent", long)
+	if err == nil {
+		t.Fatalf("made %s, want an error", dir)
+	}
+	for _, parent := range []string{"relative-parent", long} {
+		if !strings.Contains(err.Error(), parent) {
+			t.Errorf("the error does not name %s: %v", parent, err)
+		}
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the error does not wrap the cause %v: %v", cause, err)
 	}
 }
 
