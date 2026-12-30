@@ -16,6 +16,9 @@ package buildgates
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -32,14 +35,48 @@ import (
 // with the step's own reader.
 const runnerLabelsTests = "testdata/runner-labels-tests.py"
 
+// suiteTempParentMax is the longest parent directory suiteTempDir uses. Linux
+// limits the path of a Unix socket to 107 bytes, and code-review-v5200-tests.py
+// binds s.sock in a tempfile.TemporaryDirectory() of its own below its TMPDIR.
+// That takes, after the parent:
+//
+//	/suite-4294967295  17 bytes, the longest name os.MkdirTemp makes here
+//	/tmpabcdefgh       12 bytes, Python's directory
+//	/s.sock             7 bytes
+const suiteTempParentMax = 107 - 17 - 12 - 7
+
+// suiteTempShortParent is the parent suiteTempDir uses when the inherited
+// temporary directory is too long or cannot be written to.
+const suiteTempShortParent = "/tmp"
+
+// makeSuiteTempDir makes a directory with a short name in the first of parents
+// that is short enough for a script's socket and can be written to. Its error
+// names every parent it refused.
+func makeSuiteTempDir(parents ...string) (string, error) {
+	var refused []error
+	for _, parent := range parents {
+		parent = filepath.Clean(parent)
+		if len(parent) > suiteTempParentMax {
+			refused = append(refused, fmt.Errorf("%s is longer than %d bytes: no room for a socket path below it", parent, suiteTempParentMax))
+			continue
+		}
+		dir, err := os.MkdirTemp(parent, "suite-")
+		if err == nil {
+			return dir, nil
+		}
+		refused = append(refused, err)
+	}
+	return "", errors.Join(refused...)
+}
+
 // suiteTempDir makes the TMPDIR of one template test script and removes it when
-// the test ends. t.TempDir puts the full test name in the path, and a script
-// binds a Unix socket below its TMPDIR, whose path Linux limits to 107 bytes.
+// the test ends. t.TempDir puts the full test name in the path, which leaves a
+// script too little room for the path of its Unix socket (suiteTempParentMax).
 func suiteTempDir(t *testing.T) string {
 	t.Helper()
-	dir, err := os.MkdirTemp("", "suite-")
+	dir, err := makeSuiteTempDir(os.TempDir(), suiteTempShortParent)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("no directory for the script's TMPDIR: %v", err)
 	}
 	t.Cleanup(func() {
 		if err := os.RemoveAll(dir); err != nil {
@@ -53,6 +90,10 @@ func suiteTempDir(t *testing.T) string {
 // without the test's name in it, and is gone when the test ends.
 func TestSuiteTempDir(t *testing.T) {
 	t.Parallel()
+	parent := filepath.Clean(os.TempDir())
+	if len(parent) > suiteTempParentMax {
+		parent = suiteTempShortParent
+	}
 	var a, b string
 	t.Run("made", func(t *testing.T) {
 		a, b = suiteTempDir(t), suiteTempDir(t)
@@ -60,8 +101,8 @@ func TestSuiteTempDir(t *testing.T) {
 			t.Errorf("two scripts share %s", a)
 		}
 		for _, dir := range []string{a, b} {
-			if name := filepath.Base(dir); filepath.Dir(dir) != filepath.Clean(os.TempDir()) || len(name) > 20 || strings.Contains(name, "Test") {
-				t.Errorf("TMPDIR %s is not a short name directly in %s", dir, os.TempDir())
+			if name := filepath.Base(dir); filepath.Dir(dir) != parent || len(name) > 20 || strings.Contains(name, "Test") {
+				t.Errorf("TMPDIR %s is not a short name directly in %s", dir, parent)
 			}
 			if info, err := os.Stat(dir); err != nil || !info.IsDir() {
 				t.Errorf("TMPDIR %s is no directory: %v", dir, err)
@@ -71,6 +112,83 @@ func TestSuiteTempDir(t *testing.T) {
 	for _, dir := range []string{a, b} {
 		if _, err := os.Stat(dir); !os.IsNotExist(err) {
 			t.Errorf("TMPDIR %s is left after the test: %v", dir, err)
+		}
+	}
+}
+
+// TestSuiteTempDirLeavesRoomForASocket sets inherited temporary directories of
+// several lengths and binds a socket where code-review-v5200-tests.py does. A
+// parent that leaves room is used; a longer one is replaced by the short one.
+func TestSuiteTempDirLeavesRoomForASocket(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		length    int // of the inherited TMPDIR
+		inherited bool
+	}{
+		{"short", 40, true},
+		{"longest that leaves room", suiteTempParentMax, true},
+		{"one byte too long", suiteTempParentMax + 1, false},
+		{"longer than a socket path", 150, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base, err := makeSuiteTempDir(suiteTempShortParent)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := os.RemoveAll(base); err != nil {
+					t.Error(err)
+				}
+			})
+			tmp := filepath.Join(base, strings.Repeat("d", tc.length-len(base)-1))
+			if err := os.Mkdir(tmp, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("TMPDIR", tmp)
+			parent := suiteTempShortParent
+			if tc.inherited {
+				parent = tmp
+			}
+
+			var dir string
+			t.Run("made", func(t *testing.T) {
+				dir = suiteTempDir(t)
+				if filepath.Dir(dir) != parent {
+					t.Errorf("TMPDIR %s is not directly in %s", dir, parent)
+				}
+				own := filepath.Join(dir, "tmpabcdefgh") // as long as Python's names
+				if err := os.Mkdir(own, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				var lc net.ListenConfig
+				l, err := lc.Listen(t.Context(), "unix", filepath.Join(own, "s.sock"))
+				if err != nil {
+					t.Fatalf("bind a script's socket: %v", err)
+				}
+				if err := l.Close(); err != nil {
+					t.Error(err)
+				}
+			})
+			if _, err := os.Stat(dir); !os.IsNotExist(err) {
+				t.Errorf("TMPDIR %s is left after the test: %v", dir, err)
+			}
+		})
+	}
+}
+
+// TestSuiteTempDirNamesTheRefusedParents pins that the helper reports each
+// parent it could not use when none is left.
+func TestSuiteTempDirNamesTheRefusedParents(t *testing.T) {
+	t.Parallel()
+	long := "/" + strings.Repeat("d", suiteTempParentMax)
+	const missing = "/nonexistent-suite-parent"
+	dir, err := makeSuiteTempDir(long, missing)
+	if err == nil {
+		t.Fatalf("made %s, want an error", dir)
+	}
+	for _, parent := range []string{long, missing} {
+		if !strings.Contains(err.Error(), parent) {
+			t.Errorf("the error does not name %s: %v", parent, err)
 		}
 	}
 }
