@@ -1019,6 +1019,53 @@ func waitForLeaderReport(t *testing.T, h *Host, shardID uint64) {
 	}
 }
 
+// leaderReportLimit bounds one wait for a leader report of a single-member
+// shard. Three such waits in a row fit inside the 20 s context of a pause test.
+const leaderReportLimit = 5 * time.Second
+
+// waitForLeaderReportAfter waits until the host has handled the engine's report
+// that its replica leads the shard, read-ready, in a term above term. A test
+// that resumes a paused single-member shard reads term from the paused replica
+// and calls it before it proposes or reads. waitForLeaderReport is not enough
+// there: until the report that the pause ended the leadership arrives, the view
+// still holds the leader and read-ready marks of the old term, and that report
+// fails every read and proposal then pending, however new. The resumed
+// replica leads again only in a later term, and the reports arrive in order, so
+// once the later term is seen the report of the loss has been handled.
+func waitForLeaderReportAfter(t *testing.T, h *Host, shardID, term uint64) {
+	t.Helper()
+	last, ok := awaitLeaderReportAfter(testLoadNode(h, shardID), term, leaderReportLimit, nil)
+	if !ok {
+		t.Fatalf("shard %d: no report of a read-ready leader after term %d within %v; last view: %+v",
+			shardID, term, leaderReportLimit, last)
+	}
+}
+
+// leaderView is one consistent reading of a host's leadership view of a shard.
+type leaderView struct {
+	leaderID, term      uint64
+	isLeader, readReady bool
+}
+
+// awaitLeaderReportAfter is the wait of waitForLeaderReportAfter. It returns
+// the last view it read and whether that view ended the wait within limit.
+// refused, when not nil, is called on the caller's goroutine with every view
+// that does not end the wait.
+func awaitLeaderReportAfter(ns *nodeState, term uint64, limit time.Duration, refused func(leaderView)) (leaderView, bool) {
+	var v leaderView
+	ok := waitUntil(limit, func() bool {
+		v.leaderID, v.term, v.isLeader, v.readReady = ns.leaderTermReady()
+		if v.isLeader && v.readReady && v.term > term {
+			return true
+		}
+		if refused != nil {
+			refused(v)
+		}
+		return false
+	})
+	return v, ok
+}
+
 // waitForApplied waits until the Host's applied mirror for the shard
 // (nodeState.lastApplied) has reached index, and fails the test if it does
 // not within the timeout. It exists because a returned Sync* proposal does

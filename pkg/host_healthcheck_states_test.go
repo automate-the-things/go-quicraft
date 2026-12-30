@@ -84,23 +84,18 @@ func TestHealthCheck_ReportsEveryCallerReachableState(t *testing.T) {
 		{
 			name: "resumed",
 			act: func(t *testing.T) {
+				_, term := h.engine.GetNode(1).LeaderAndTerm()
 				if err := h.ResumeShard(ctx, 1); err != nil {
 					t.Fatalf("ResumeShard: %v", err)
 				}
-				// The replica rejoins as a follower and elects itself again.
-				// A proposal that completes proves it leads, not just that a
-				// stale leader is still published.
-				for {
-					_, err := h.SyncPropose(ctx, 1, []byte("cmd"))
-					if err == nil {
-						break
-					}
-					if ctx.Err() != nil {
-						t.Fatalf("SyncPropose after resume: %v", err)
-					}
-					time.Sleep(5 * time.Millisecond)
+				// The replica rejoins as a follower and elects itself again in
+				// a later term. Until the host has handled that report, the
+				// report of the loss can still fail a proposal and change the
+				// view the checks below read.
+				waitForLeaderReportAfter(t, h, 1, term)
+				if _, err := h.SyncPropose(ctx, 1, []byte("cmd")); err != nil {
+					t.Fatalf("SyncPropose after resume: %v", err)
 				}
-				waitForLeader(t, h, 1)
 			},
 			wantStatus: "ok",
 			wantShards: map[uint64]*wantShard{

@@ -379,18 +379,26 @@ for name in BUILD_STEP_JOBS:
     script = step_script(job_block(name), "Build the toolchain image")
     check(script != "", f"T3 {name} has a Build the toolchain image step")
     with tempfile.TemporaryDirectory() as d:
-        sandbox(d)
+        repo = sandbox(d)
+        # ci.yml v1.91.0: a pool job builds through ci-image-once.sh, which
+        # ci-image-once-tests.py tests; here it only runs its command, and
+        # names the run's image as make does (`tag`, v1.91.2).
+        once = os.path.join(repo, "scripts", "ci-image-once.sh")
+        with open(once, "w") as f:
+            f.write('#!/bin/sh\necho "ONCE $*" >> "$STUB_DIR/log"\n[ "$1" != tag ] || { echo "$2"; exit 0; }\nwhile [ "$1" != "--" ]; do shift; done\nshift\nexec "$@"\n')
+        os.chmod(once, 0o755)
         env = {"PATH": os.path.join(d, "bin") + os.pathsep + os.environ.get("PATH", "/usr/bin:/bin"), "STUB_DIR": d,
                "RUNNER_TEMP": d, "GITHUB_ENV": os.path.join(d, "env"), "HANDED_OVER": "toolchain-image-1",
                "RUNNER_ENVIRONMENT": "github-hosted", "TC_LOCAL": "repo-toolchain:abc"}
-        r = subprocess.run(["bash", "-e", "-c", script], env=env, capture_output=True, text=True)
+        r = subprocess.run(["bash", "-e", "-c", script], env=env, cwd=repo, capture_output=True, text=True)
         log = open(os.path.join(d, "log")).read() if os.path.exists(os.path.join(d, "log")) else ""
         check(r.returncode != 0 and "BUILD" not in log and "no job builds a second copy" in r.stdout,
               f"T3 {name}: a hosted job that could not take the handed-over image fails and builds nothing")
         env["RUNNER_ENVIRONMENT"] = "self-hosted"
-        r = subprocess.run(["bash", "-e", "-c", script], env=env, capture_output=True, text=True)
+        r = subprocess.run(["bash", "-e", "-c", script], env=env, cwd=repo, capture_output=True, text=True)
         log = open(os.path.join(d, "log")).read() if os.path.exists(os.path.join(d, "log")) else ""
-        check(r.returncode == 0 and log.count("BUILD docker-build-toolchain") == 1,
+        check(r.returncode == 0 and log.count("BUILD docker-build-toolchain") == 1
+              and log.count("ONCE build ") == 1,
               f"T3 {name}: a pool job builds from its host's cache (ruling 862), once")
 if CACHE:   # v1.86.0: data script_paths (a recipe repository tests its recipes itself)
     rc, out, err, log = run_cache(["pull"], TAR_CONTENT="repo-toolchain:abc sha256:built\n", IMAGE_ID="sha256:built")
@@ -411,7 +419,7 @@ if CACHE:   # v1.86.0: data script_paths (a recipe repository tests its recipes 
     check(rc == 0 and urls and all("/manifests/abc-main" in u for u in urls) and not any("abc-pr-main" in u for u in urls),
           f"T4 with a toolchain-hash target, a class-suffixed local tag reads <hash>-main ({rc}, {urls})")
     rc, out, err, log = run_cache(["pull"], toolchain_hash_target=True, TC_LOCAL="repo-toolchain:abc-pr", STUB_HAVE="abc-main")
-    check(rc == 0 and any(l.startswith("docker tag ghcr.io/org/repo/toolchain@") and l.endswith(" repo-toolchain:abc-pr") for l in log),
+    check(rc == 0 and any(l == "docker tag sha256:pulled repo-toolchain:abc-pr" for l in log),
           f"T4 the pulled image takes the job's own local tag ({rc}, {log})")
     rc, out, err, log = run_cache(["resolve", "toolchain"], STUB_HAVE="abc-main")
     check(rc == 0 and any("/manifests/abc-main" in l for l in log), "T4 without the target, the local tag's tag plus -main")

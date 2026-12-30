@@ -1668,8 +1668,10 @@ lint-gates:
 
 # Compares the exported API of every public package (root module and
 # contrib/dragonboat) with the last release or candidate tag, using apidiff pinned by the
-# root go.mod's tool directive. Before v1.0.0 incompatible changes are
-# printed and pass; from v1.0.0 one fails unless VERSION is a new major. See
+# root go.mod's tool directive. While VERSION and that tag are both pre-releases
+# of a version up to v1.1.0, the first stable version, incompatible changes are
+# printed and pass. Otherwise one fails, unless VERSION is a new major or
+# scripts/api-approved.txt approves the change against that tag. See
 # scripts/api-check.sh and docs/compatibility/engineering.md.
 .PHONY: api-check
 api-check:
@@ -2025,16 +2027,19 @@ TOOLCHAIN_IMAGE = go-quicraft-toolchain:$(TOOLCHAIN_TAG)
 # Alpine package index checksum CI reads with scripts/apk-index-sum.sh, joins
 # the hash, so a new Alpine package release is a new tag and a rebuild. Unset,
 # as on a workstation that has not read it, it hashes as empty.
-# Under pkg and test every tracked file counts, and every untracked one that
-# .dockerignore does not exclude, whether git ignores it or not: Docker copies
-# it. A tracked file deleted from the working tree is left out, which changes
-# the tag. A symlink counts as a link, by its path and its link text and never
-# by what it points to: Docker copies the link, so one to a directory or to
-# nothing has a tag too. A missing file or directory of IT_INPUTS, a listing
-# git cannot give (no .git, as in the tree remote-% ships, or no git) and a
-# regular file that cannot be hashed each fail the target.
+# Under pkg and test, but for IT_INPUTS_SKIP, every tracked file counts, and every
+# untracked one that .dockerignore does not exclude, whether git ignores it or
+# not: Docker copies it. A tracked file deleted from the working tree is left
+# out, which changes the tag. A symlink counts as a link, by its path and its
+# link text and never by what it points to: Docker copies the link, so one to a
+# directory or to nothing has a tag too. A missing file or directory of
+# IT_INPUTS, a listing git cannot give (no .git, as in the tree remote-% ships,
+# or no git) and a regular file that cannot be hashed each fail the target.
 IT_INPUTS = $(DEVCONTAINER_DIR)/Dockerfile $(TOOL_PINS) go.mod go.sum $(GOTESTSUM_MODULE) pkg test
 IT_DIRS   = pkg test
+# The one directory of them that no stage copies: the benchmarks, which no
+# suite of the image uses. IT_SKIP is another thing: the test filter below.
+IT_INPUTS_SKIP = test/performance
 # Docker anchors a .dockerignore pattern at the context root, and git one
 # without a slash at any depth, so each is handed to git with a leading slash;
 # without its trailing slash it excludes a file too, as in Docker. Git cannot
@@ -2055,7 +2060,7 @@ IT_TAG_HASH = \
 			(*) p="$${p\#/}"; set -- "$$@" "--exclude=/$${p%/}" ;; \
 		esac; \
 	done < .dockerignore || exit 1; \
-	files="$$(git -c core.quotePath=false ls-files -co "$$@" -- $(IT_INPUTS))" && [ -n "$$files" ] || \
+	files="$$(git -c core.quotePath=false ls-files -co "$$@" -- $(IT_INPUTS) ':(exclude)$(IT_INPUTS_SKIP)')" && [ -n "$$files" ] || \
 		{ echo "IT_TAG: git cannot list the files of $(IT_DIRS)" >&2; exit 1; }; \
 	files="$$(printf '%s\n' "$$files" | LC_ALL=C sort -u)" || exit 1; \
 	files="$$(printf '%s\n' "$$files" | while IFS= read -r f; do \
@@ -2809,16 +2814,18 @@ release-artifacts:
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(GO) build -trimpath -buildmode=archive -o "$(BUILD_DIR)/release/go-quicraft-linux-arm64.a" ./pkg
 	cd "$(BUILD_DIR)/release" && sha256sum go-quicraft-linux-amd64.a go-quicraft-linux-arm64.a > SHA256SUMS
 
-# The alpha version after the highest tag. The selector is read-only. No
-# workflow calls it: scripts/release-publish.sh chooses an alpha's version.
+# The alpha version after the highest tag that is not a release candidate. The
+# selector is read-only. No workflow calls it: scripts/release-publish.sh
+# chooses an alpha's version, and also counts no candidate.
 .PHONY: next-alpha-version
 next-alpha-version:
 	@set -eu; \
 	tags=$$(git -c versionsort.suffix=- tag --list 'v*' --sort=-v:refname); \
-	latest=$$(printf '%s\n' "$$tags" | head -1); \
+	latest=$$(printf '%s\n' "$$tags" | awk '!/^v(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)-rc[.][1-9][0-9]*$$/ && !n++'); \
 	latest=$${latest:-v0.0.0}; \
-	printf '%s\n' "$$latest" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$$' || { echo "Invalid highest tag: $$latest" >&2; exit 1; }; \
-	base=$${latest%%-*}; patch=$${base##*.}; next=$$((patch + 1)); \
+	base=$${latest%%-*}; \
+	printf '%s\n' "$$base" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$$' || { echo "Invalid highest tag: $$latest" >&2; exit 1; }; \
+	patch=$${base##*.}; next=$$((patch + 1)); \
 	test "$$next" -gt "$$patch" || { echo "Patch overflow: $$latest" >&2; exit 1; }; \
 	printf '%s.%s-alpha\n' "$${base%.*}" "$$next"
 
@@ -2834,9 +2841,15 @@ check-next-alpha-version:
 		test "$$actual" = "$$1" || { echo "Expected $$1, got $$actual"; exit 1; }; \
 	}; \
 	check v0.0.1-alpha; \
+	git -C "$$work" -c tag.gpgSign=false tag v1.1.0-rc.1; \
+	check v0.0.1-alpha; \
+	git -C "$$work" -c tag.gpgSign=false tag v1.0.9-alpha; \
+	check v1.0.10-alpha; \
+	git -C "$$work" -c tag.gpgSign=false tag v1.1.0; \
+	check v1.1.1-alpha; \
 	git -C "$$work" -c tag.gpgSign=false tag v1.9.9; \
 	git -C "$$work" -c tag.gpgSign=false tag v1.10.9-rc.2; \
-	check v1.10.10-alpha; \
+	check v1.9.10-alpha; \
 	git -C "$$work" -c tag.gpgSign=false tag v1.10.10-alpha; \
 	check v1.10.11-alpha; \
 	git -C "$$work" -c tag.gpgSign=false tag v2.0.0; \
