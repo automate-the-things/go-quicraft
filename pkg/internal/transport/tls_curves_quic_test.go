@@ -15,12 +15,14 @@
 package transport
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"testing"
 	"time"
 
 	"github.com/quic-go/quic-go"
+	"golang.org/x/crypto/cryptobyte"
 )
 
 // curveListener is a QUIC listener whose server role offers its own curve
@@ -133,6 +135,88 @@ func TestHandshakeCurves_QUIC(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// clientKeyShares returns the key shares, by group, of the ClientHello a QUIC
+// handshake under cfg opens with.
+func clientKeyShares(t *testing.T, cfg *tls.Config) map[tls.CurveID][]byte {
+	t.Helper()
+	conn := tls.QUICClient(&tls.QUICConfig{TLSConfig: cfg})
+	defer func() { _ = conn.Close() }()
+	conn.SetTransportParameters(nil)
+	if err := conn.Start(t.Context()); err != nil {
+		t.Fatalf("start handshake: %v", err)
+	}
+	var hello []byte
+	for ev := conn.NextEvent(); ev.Kind != tls.QUICNoEvent; ev = conn.NextEvent() {
+		if ev.Kind == tls.QUICWriteData {
+			hello = append(hello, ev.Data...)
+		}
+	}
+
+	const extKeyShare = 51
+	in := cryptobyte.String(hello)
+	var body, session, suites, compression, extensions cryptobyte.String
+	if !in.Skip(1) || !in.ReadUint24LengthPrefixed(&body) ||
+		!body.Skip(2+32) || // legacy_version, random
+		!body.ReadUint8LengthPrefixed(&session) ||
+		!body.ReadUint16LengthPrefixed(&suites) ||
+		!body.ReadUint8LengthPrefixed(&compression) ||
+		!body.ReadUint16LengthPrefixed(&extensions) {
+		t.Fatalf("malformed ClientHello: %x", hello)
+	}
+	shares := make(map[tls.CurveID][]byte)
+	for !extensions.Empty() {
+		var id uint16
+		var data, list cryptobyte.String
+		if !extensions.ReadUint16(&id) || !extensions.ReadUint16LengthPrefixed(&data) {
+			t.Fatal("malformed ClientHello extension")
+		}
+		if id != extKeyShare {
+			continue
+		}
+		if !data.ReadUint16LengthPrefixed(&list) {
+			t.Fatal("malformed key_share extension")
+		}
+		for !list.Empty() {
+			var group uint16
+			var share cryptobyte.String
+			if !list.ReadUint16(&group) || !list.ReadUint16LengthPrefixed(&share) {
+				t.Fatal("malformed key share entry")
+			}
+			shares[tls.CurveID(group)] = share
+		}
+	}
+	return shares
+}
+
+// TestClientKeySharesFresh_QUIC checks that two connections of one client
+// configuration offer the same groups but never the same key share. The first
+// and the last 32 bytes are compared apart, so a hybrid share that renews only
+// one of its two halves fails too.
+func TestClientKeySharesFresh_QUIC(t *testing.T) {
+	pair, err := buildMTLSTLS(testMTLSConfig(t), nil)
+	if err != nil {
+		t.Fatalf("buildMTLSTLS: %v", err)
+	}
+	cfg := pair.client.Clone()
+	cfg.ServerName = "127.0.0.1" // quic-go fills it from the dialed address
+	first, second := clientKeyShares(t, cfg), clientKeyShares(t, cfg)
+	if len(first) == 0 || len(first) != len(second) {
+		t.Fatalf("the handshakes sent %d and %d key shares, want the same number and at least one",
+			len(first), len(second))
+	}
+	const part = 32
+	for group, a := range first {
+		b := second[group]
+		if len(a) < part || len(a) != len(b) {
+			t.Fatalf("%v: key shares of %d and %d bytes, want equal lengths of at least %d",
+				group, len(a), len(b), part)
+		}
+		if bytes.Equal(a[:part], b[:part]) || bytes.Equal(a[len(a)-part:], b[len(b)-part:]) {
+			t.Errorf("%v: two connections sent the same key share material", group)
+		}
 	}
 }
 

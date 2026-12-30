@@ -299,10 +299,10 @@ func verifyPeerOutbound(ctx context.Context, conn *quic.Conn, v PeerVerifier, w 
 // exchange on conn: it waits for the handshake, accepts the first stream,
 // reads the dialer's proof frame and has v check it with the dialer value,
 // and only then proves over the acceptor value and writes its own proof
-// frame, so a refused peer costs no proof. ctx bounds every wait, hook calls included. A non-nil error is a
-// *PeerVerificationError, or errPeerProofConnLost when the connection itself
-// ended during the exchange (peerProofConnLost); either way the caller reads
-// no other stream of conn.
+// frame, so a refused peer costs no proof. ctx bounds every wait, hook calls
+// included. A non-nil error is a *PeerVerificationError, or
+// errPeerProofConnLost when the connection itself ended during the exchange
+// (peerProofConnLost); either way the caller reads no other stream of conn.
 func verifyPeerInbound(ctx context.Context, conn *quic.Conn, v PeerVerifier, w WireWindow) error {
 	fail := func(reason PeerVerificationReason, err error) error {
 		reason = peerProofReason(ctx, conn, reason, err)

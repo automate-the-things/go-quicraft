@@ -18,6 +18,7 @@ package buildgates
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -34,12 +35,9 @@ const (
 	// `timeout $(ACTIONLINT_TIMEOUT)`: with shellcheck and without it.
 	actionlintRuns = 2
 
-	// actionlintDeadline bounds one `make actionlint` run in the test. It is
-	// longer than the recipe's bounded runs together (2 x 300 s, and a minute
-	// for make's own start), so the recipe's limit decides: a hang fails with
-	// the recipe's message, and a slow run on a loaded machine passes.
-	// TestActionlintDeadlineOutlastsTheRecipe ties it to the Makefile.
-	actionlintDeadline = 11 * time.Minute
+	// actionlintStart is the time kept for make's own start, on top of the
+	// recipe's bounded runs.
+	actionlintStart = time.Minute
 
 	// actionlintKillMargin is the time kept before go test's own -timeout,
 	// whose panic would leave make running: enough for the kill and WaitDelay.
@@ -62,8 +60,12 @@ func TestActionlintTargetFinishes(t *testing.T) {
 		}
 	}
 
+	limit, err := actionlintDeadline(actionlintMakeDefault(t), os.LookupEnv)
+	if err != nil {
+		t.Fatal(err)
+	}
 	start := time.Now()
-	deadline := start.Add(actionlintDeadline)
+	deadline := start.Add(limit)
 	if end, ok := t.Deadline(); ok && end.Add(-actionlintKillMargin).Before(deadline) {
 		deadline = end.Add(-actionlintKillMargin)
 	}
@@ -105,19 +107,79 @@ func TestActionlintTargetIsBounded(t *testing.T) {
 	}
 }
 
-// TestActionlintDeadlineOutlastsTheRecipe keeps actionlintDeadline above the
-// time the recipe allows itself. A shorter one ends a slow run that the recipe
-// still permits, and hides the recipe's message for a real hang.
-func TestActionlintDeadlineOutlastsTheRecipe(t *testing.T) {
-	value := makefileAssign(t, actionlintMakefile(t), "ACTIONLINT_TIMEOUT")
-	seconds, err := strconv.Atoi(value)
-	if err != nil {
-		t.Fatalf("ACTIONLINT_TIMEOUT defaults to %q, not a number of seconds: %v", value, err)
+// actionlintDeadline returns how long the test waits for one `make actionlint`:
+// the recipe's bounded runs together and actionlintStart. It is longer than the
+// recipe allows itself, so the recipe's limit decides: a hang fails with the
+// recipe's message, and a slow run on a loaded machine passes.
+//
+// The limit is the ACTIONLINT_TIMEOUT make uses: the environment's when it is
+// set, even to nothing, because the Makefile assigns it with ?=, and
+// makeDefault otherwise. Only a positive whole number of seconds is accepted.
+// The other forms timeout takes ("5m", "1.5") are refused, and so is 0, which
+// turns the recipe's limit off.
+func actionlintDeadline(makeDefault string, lookupEnv func(string) (string, bool)) (time.Duration, error) {
+	value, source := makeDefault, "the Makefile"
+	if v, ok := lookupEnv("ACTIONLINT_TIMEOUT"); ok {
+		value, source = v, "the environment"
 	}
-	if recipe := actionlintRuns * time.Duration(seconds) * time.Second; actionlintDeadline <= recipe {
-		t.Fatalf("actionlintDeadline is %v, but `make actionlint` may take %v (%d runs of ACTIONLINT_TIMEOUT=%ds); "+
-			"raise actionlintDeadline above that", actionlintDeadline, recipe, actionlintRuns, seconds)
+	// 31 bits keep the sum below within a time.Duration.
+	seconds, err := strconv.ParseUint(value, 10, 31)
+	if err != nil || seconds == 0 {
+		return 0, fmt.Errorf("ACTIONLINT_TIMEOUT is %q in %s, want a positive whole number of seconds without a unit", value, source)
 	}
+	return actionlintRuns*time.Duration(seconds)*time.Second + actionlintStart, nil
+}
+
+// TestActionlintDeadlineFollowsTheSetting checks that the deadline outlasts the
+// recipe's runs under the ACTIONLINT_TIMEOUT make uses, and that a value that
+// is no number of seconds is refused rather than replaced by a default.
+func TestActionlintDeadlineFollowsTheSetting(t *testing.T) {
+	unset := func(string) (string, bool) { return "", false }
+	set := func(value string) func(string) (string, bool) {
+		return func(name string) (string, bool) { return value, name == "ACTIONLINT_TIMEOUT" }
+	}
+	for _, tc := range []struct {
+		name        string
+		makeDefault string
+		lookupEnv   func(string) (string, bool)
+		want        time.Duration // 0: refused
+	}{
+		{"default", "300", unset, 11 * time.Minute},
+		{"larger override", "300", set("900"), 31 * time.Minute},
+		{"smaller override", "300", set("30"), 2 * time.Minute},
+		{"unit in the override", "300", set("5m"), 0},
+		{"word in the override", "300", set("soon"), 0},
+		{"empty override", "300", set(""), 0},
+		{"zero override", "300", set("0"), 0},
+		{"negative override", "300", set("-1"), 0},
+		{"override past a duration", "300", set("9223372036854775807"), 0},
+		{"unit in the default", "5m", unset, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := actionlintDeadline(tc.makeDefault, tc.lookupEnv)
+			if tc.want == 0 {
+				if err == nil || !strings.Contains(err.Error(), "ACTIONLINT_TIMEOUT") {
+					t.Fatalf("actionlintDeadline = %v, %v, want an error naming ACTIONLINT_TIMEOUT", got, err)
+				}
+				return
+			}
+			if err != nil || got != tc.want {
+				t.Fatalf("actionlintDeadline = %v, %v, want %v", got, err, tc.want)
+			}
+		})
+	}
+
+	t.Run("the Makefile's default", func(t *testing.T) {
+		if _, err := actionlintDeadline(actionlintMakeDefault(t), unset); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+// actionlintMakeDefault returns the ACTIONLINT_TIMEOUT the Makefile assigns.
+func actionlintMakeDefault(t *testing.T) string {
+	t.Helper()
+	return makefileAssign(t, actionlintMakefile(t), "ACTIONLINT_TIMEOUT")
 }
 
 // actionlintMakefile returns the text of the repository's Makefile.

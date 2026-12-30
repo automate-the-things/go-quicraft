@@ -22,6 +22,11 @@ import (
 	"github.com/jeremyhahn/go-quicraft/pkg/seal"
 )
 
+// chachaCompiledIn reports whether this build contains ChaCha20-Poly1305. It
+// comes from the build tag, not from the seal package, so a cipher missing from
+// that package's registry is a failure and not an expected refusal.
+const chachaCompiledIn = false
+
 // newTestSealStrategy returns a passphrase sealing strategy with a low-cost
 // KDF setting, below the production floor of 100,000 iterations. See the !fips
 // variant of this file: Argon2id is not compiled into a -tags fips build, so

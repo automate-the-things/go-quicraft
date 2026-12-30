@@ -120,7 +120,7 @@ func entriesOfSize(t *testing.T, n int, payload int, firstIndex uint64) []proto.
 // compressibleEntriesOfSize builds entries exactly as entriesOfSize does but
 // fills each command with zeros instead of random bytes.
 //
-// A batch only splits by size when its members total more than
+// A batch only splits by size when its header and members total more than
 // MaxFrameSize, so a test of that split has to build 16MB+ of messages — there
 // is no smaller shape that reaches the branch. What that costs on the wire is
 // a free choice, because sendableGroup sizes the group on the UNCOMPRESSED
