@@ -2823,8 +2823,9 @@ next-alpha-version:
 	tags=$$(git -c versionsort.suffix=- tag --list 'v*' --sort=-v:refname); \
 	latest=$$(printf '%s\n' "$$tags" | awk '!/^v(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)-rc[.][1-9][0-9]*$$/ && !n++'); \
 	latest=$${latest:-v0.0.0}; \
-	printf '%s\n' "$$latest" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$$' || { echo "Invalid highest tag: $$latest" >&2; exit 1; }; \
-	base=$${latest%%-*}; patch=$${base##*.}; next=$$((patch + 1)); \
+	base=$${latest%%-*}; \
+	printf '%s\n' "$$base" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$$' || { echo "Invalid highest tag: $$latest" >&2; exit 1; }; \
+	patch=$${base##*.}; next=$$((patch + 1)); \
 	test "$$next" -gt "$$patch" || { echo "Patch overflow: $$latest" >&2; exit 1; }; \
 	printf '%s.%s-alpha\n' "$${base%.*}" "$$next"
 

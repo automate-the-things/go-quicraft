@@ -15,7 +15,7 @@ func TestNextAlphaVersionFollowsTheHighestTag(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		tags []string
-		want string // empty: the target must fail
+		want string // empty: the target must refuse the last of tags
 	}{
 		{name: "no tag", want: "v0.0.1-alpha"},
 		{name: "candidate with a two-digit minor", tags: []string{"v1.9.9", "v1.10.9-rc.2"}, want: "v1.9.10-alpha"},
@@ -26,7 +26,11 @@ func TestNextAlphaVersionFollowsTheHighestTag(t *testing.T) {
 		{name: "stable after its candidate", tags: []string{"v1.0.9-alpha", "v1.1.0-rc.1", "v1.1.0"}, want: "v1.1.1-alpha"},
 		{name: "suffix that only contains -rc", tags: []string{"v1.0.9-alpha", "v1.2.0-beta-rcfix"}, want: "v1.2.1-alpha"},
 		{name: "new major", tags: []string{"v1.9.9", "v1.10.9-rc.2", "v2.0.0"}, want: "v2.0.1-alpha"},
+		{name: "candidate with build metadata", tags: []string{"v1.1.9", "v1.2.0-rc.1+build.7"}, want: "v1.2.1-alpha"},
+		{name: "exact candidate above build metadata", tags: []string{"v1.2.0-rc.1+build.7", "v1.3.0-rc.1"}, want: "v1.2.1-alpha"},
 		{name: "invalid highest tag", tags: []string{"v2.0.0", "v9.bad"}},
+		{name: "build metadata without a hyphen", tags: []string{"v1.1.9", "v1.2.0+build.7"}},
+		{name: "no patch number", tags: []string{"v1.1.9", "v1.2"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			work, _, env := newTagGuardRepos(t)
@@ -43,8 +47,11 @@ func TestNextAlphaVersionFollowsTheHighestTag(t *testing.T) {
 				if err == nil || out != "" {
 					t.Fatalf("make next-alpha-version printed %q (err %v), want a failure without a version", out, err)
 				}
-				if want := "Invalid highest tag: v9.bad"; !strings.Contains(errOut, want) {
-					t.Fatalf("make next-alpha-version failed without %q:\n%s", want, errOut)
+				// Error 1 is make's report of the recipe's own exit code.
+				for _, want := range []string{"Invalid highest tag: " + tc.tags[len(tc.tags)-1] + "\n", "Error 1\n"} {
+					if !strings.Contains(errOut, want) {
+						t.Fatalf("make next-alpha-version failed without %q:\n%s", want, errOut)
+					}
 				}
 				return
 			}
