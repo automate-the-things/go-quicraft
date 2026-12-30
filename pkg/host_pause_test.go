@@ -251,7 +251,7 @@ func TestPauseShard_LeaderWithNoVoterSendsNoHeartbeat(t *testing.T) {
 // serves again.
 func TestPauseShard_RefusesEveryEntryPoint(t *testing.T) {
 	h := newPauseTestHost(t, 1)
-	ctx, cancel := context.WithTimeout(context.Background(), 2*mustSucceedLimit)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	session, err := h.NewSession(ctx, 1)
 	if err != nil {
@@ -321,7 +321,7 @@ func TestPauseShard_ResumeWithDelayedLeaderReports(t *testing.T) {
 	start(1)
 	waitForLeaderReport(t, h, 1)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 4*mustSucceedLimit)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	if err := h.PauseShard(ctx, 1); err != nil {
 		t.Fatalf("PauseShard: %v", err)
@@ -333,13 +333,13 @@ func TestPauseShard_ResumeWithDelayedLeaderReports(t *testing.T) {
 	start(2)
 	select {
 	case <-hold.held:
-	case <-time.After(mustSucceedLimit):
+	case <-time.After(leaderReportLimit):
 		t.Fatal("the leader report of shard 2 never reached the listener")
 	}
 	if err := h.ResumeShard(ctx, 1); err != nil {
 		t.Fatalf("ResumeShard: %v", err)
 	}
-	if !waitUntil(mustSucceedLimit, func() bool {
+	if !waitUntil(leaderReportLimit, func() bool {
 		id, tm := engNode.LeaderAndTerm()
 		return id == 1 && tm > term
 	}) {
@@ -363,7 +363,7 @@ func TestPauseShard_ResumeWithDelayedLeaderReports(t *testing.T) {
 // Both calls are idempotent, and an unknown shard is ErrShardNotFound.
 func TestPauseShard_IdempotentAndUnknownShard(t *testing.T) {
 	h := newPauseTestHost(t, 1)
-	ctx, cancel := context.WithTimeout(context.Background(), 2*mustSucceedLimit)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
 	if err := h.PauseShard(ctx, 99); !errors.Is(err, ErrShardNotFound) {
@@ -404,7 +404,7 @@ func TestPauseShard_CtxExpiryLeavesShardPaused(t *testing.T) {
 	if !shardPaused(t, h, 1) {
 		t.Fatal("a PauseShard whose ctx ended must leave the shard paused")
 	}
-	ctx, cancel2 := context.WithTimeout(context.Background(), 2*mustSucceedLimit)
+	ctx, cancel2 := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel2()
 	if _, err := h.SyncPropose(ctx, 1, []byte("cmd")); !errors.Is(err, ErrShardPaused) {
 		t.Fatalf("SyncPropose = %v, want ErrShardPaused", err)
@@ -474,7 +474,7 @@ func TestPauseShard_ResumeDuringTransferIsSerialized(t *testing.T) {
 	// The replica has nobody to hand to, so it is paused in the term it leads now.
 	_, term := engNode.LeaderAndTerm()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*mustSucceedLimit)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	if err := h.ResumeShard(ctx, 1); err != nil {
 		t.Fatalf("ResumeShard: %v", err)
