@@ -50,6 +50,7 @@ func runTemplateTests(t *testing.T, script string, env ...string) {
 	}
 	// -B: a script that imports a file beside it (ci_data.py) leaves no
 	// __pycache__ in the checkout.
+	defer holdCommandSlot()()
 	cmd := exec.CommandContext(t.Context(), py, "-I", "-B", script)
 	cmd.Env = append(os.Environ(), env...)
 	out, err := cmd.CombinedOutput()
@@ -167,6 +168,7 @@ func TestRunnerTemplateScripts(t *testing.T) {
 			// -B: ci-v185-tests.py and ci-v186-tests.py import ci_data.py; no
 			// __pycache__ is left in the checkout.
 			args := append([]string{"-I", "-B"}, c...)
+			defer holdCommandSlot()()
 			cmd := exec.CommandContext(t.Context(), py, args...)
 			cmd.Env = gitFixtureEnv(append(os.Environ(), "CI_WORKFLOW_JSON="+ciJSON))
 			out, err := cmd.CombinedOutput()

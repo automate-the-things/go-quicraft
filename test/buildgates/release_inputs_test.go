@@ -77,6 +77,7 @@ var makeTargets = []string{"release-alpha", "release", "release-candidate", "bui
 // so this test can never reach a git write no matter what the guards do.
 func runMake(t *testing.T, target string, vars ...string) string {
 	t.Helper()
+	defer holdCommandSlot()()
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
@@ -336,6 +337,7 @@ func (f *releaseFixture) git(args ...string) string {
 // CI workspace).
 func (f *releaseFixture) gitIn(dir string, args ...string) string {
 	f.t.Helper()
+	defer holdCommandSlot()()
 	ctx, cancel := context.WithTimeout(context.Background(), fixtureGitLimit)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "git", args...)
@@ -356,6 +358,7 @@ func (f *releaseFixture) gitIn(dir string, args ...string) string {
 // output and exit error.
 func (f *releaseFixture) make(target string, vars ...string) (string, error) {
 	f.t.Helper()
+	defer holdCommandSlot()()
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "make", append([]string{"-C", f.dir, target}, vars...)...)
@@ -520,15 +523,11 @@ func TestReleaseRefusesBeforeMutatingAnything(t *testing.T) {
 			// imports an environment variable exactly like a command-line one,
 			// so without the $(origin ...) filter a bare make in a shell or CI
 			// job that exports VERSION would cut whatever it inherited.
-			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-			defer cancel()
-			cmd := exec.CommandContext(ctx, "make", "-C", f.dir, target.name, "RELEASE_ALLOWED_SIGNERS="+signers)
-			cmd.Env = append(isolatedEnv(), "VERSION="+target.good)
-			out, err := cmd.CombinedOutput()
+			out, err := f.makeEnv([]string{"VERSION=" + target.good}, target.name, "RELEASE_ALLOWED_SIGNERS="+signers)
 			if err == nil {
 				t.Fatalf("%s accepted an inherited VERSION:\n%s", target.name, out)
 			}
-			if !strings.Contains(string(out), "state the version explicitly") {
+			if !strings.Contains(out, "state the version explicitly") {
 				t.Errorf("an environment VERSION was treated as explicit; it must be command-line only.\n%s", out)
 			}
 

@@ -8,10 +8,27 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
 )
+
+// maxCommands bounds the commands of the release fixtures and the template
+// test scripts that run at once, whatever number of CPUs the runner reports:
+// a job can be told of far more CPUs than it gets, and go test runs one
+// parallel test for each (#2375).
+const maxCommands = 8
+
+var commandSlots = make(chan struct{}, min(maxCommands, runtime.GOMAXPROCS(0)))
+
+// holdCommandSlot waits for a slot and returns the function that gives it
+// back. Hold it for one command only, and take it before the command's time
+// limit starts, so that waiting does not count against the limit.
+func holdCommandSlot() (release func()) {
+	commandSlots <- struct{}{}
+	return func() { <-commandSlots }
+}
 
 // A release fixture is a directory with these entries. Only .git/config of the
 // checkout names a path in it, so a copy is the same files with that path

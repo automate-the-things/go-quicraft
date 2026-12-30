@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -43,10 +44,22 @@ func addEvidenceGate(t *testing.T, f *releaseFixture, root string) {
 	f.git("commit", "-qam", "the real evidence gate")
 }
 
-// evidenceRecord writes the record of a passing run of tag at commit, as
+// evidenceRecords holds what evidenceRecord returned, by tag and commit. The
+// copies of one prepared fixture have the same commit.
+var evidenceRecords struct {
+	sync.Mutex
+	made map[[2]string]string
+}
+
+// evidenceRecord returns the record of a passing run of tag at commit, as
 // candidate-evidence.py record writes it: 12 jobs of 5 hours each.
 func evidenceRecord(t *testing.T, tag, commit string) string {
 	t.Helper()
+	evidenceRecords.Lock()
+	defer evidenceRecords.Unlock()
+	if made, ok := evidenceRecords.made[[2]string{tag, commit}]; ok {
+		return made
+	}
 	dir := t.TempDir()
 	for job := 1; job <= 12; job++ {
 		raw, err := json.Marshal(map[string]any{
@@ -63,6 +76,10 @@ func evidenceRecord(t *testing.T, tag, commit string) string {
 	if err != nil {
 		t.Fatalf("record of 12 passing jobs: %v\n%s", err, out)
 	}
+	if evidenceRecords.made == nil {
+		evidenceRecords.made = map[[2]string]string{}
+	}
+	evidenceRecords.made[[2]string{tag, commit}] = out
 	return out
 }
 
@@ -71,6 +88,7 @@ func evidenceRecord(t *testing.T, tag, commit string) string {
 func joinRecord(t *testing.T, dir, tag, commit string) (string, error) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "record.md")
+	defer holdCommandSlot()()
 	cmd := exec.CommandContext(t.Context(), "python3", filepath.Join(repoRoot, evidenceRunScript), "record",
 		"--tag", tag, "--commit", commit, "--jobs", "12", "--jobs-dir", dir, "--run-url", "https://example.invalid/run", "--out", path)
 	out, err := cmd.CombinedOutput()
@@ -189,6 +207,7 @@ func TestReleaseNeedsCandidateEvidence(t *testing.T) {
 			if v == "" {
 				v = version
 			}
+			defer holdCommandSlot()()
 			cmd := exec.CommandContext(t.Context(), "bash", filepath.Join(f.dir, evidenceGateScript), v)
 			cmd.Dir, cmd.Env = f.dir, isolatedEnv()
 			out, err := cmd.CombinedOutput()
@@ -387,7 +406,9 @@ func runEvidence(t *testing.T, stubs evidenceStubs) (evidenceJob, error) {
 	cmd := exec.CommandContext(t.Context(), "python3", args...)
 	cmd.Dir = f.dir
 	cmd.Env = append(isolatedEnv(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	release := holdCommandSlot()
 	log, err := cmd.CombinedOutput()
+	release()
 	raw, readErr := os.ReadFile(filepath.Join(out, "job-3.json"))
 	if readErr != nil {
 		t.Fatalf("no job file: %v\n%s", err, log)
