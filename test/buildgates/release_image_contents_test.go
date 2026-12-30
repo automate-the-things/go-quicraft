@@ -19,6 +19,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/json"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -106,26 +107,36 @@ func TestToolchainImageInstallsOnlyCalledTools(t *testing.T) {
 	}
 }
 
+// integrationCopies returns the paths of the build context the integration
+// stage copies, each with its destination.
+func integrationCopies(t *testing.T) map[string]string {
+	t.Helper()
+	copies := map[string]string{}
+	for _, in := range dockerInstructions(readRepoFile(t, filepath.Join(repoRoot, toolchainDockerfile))) {
+		words := strings.Fields(in.args)
+		for _, src := range contextCopies([]dockerInstruction{in}, map[string]bool{"integration": true}) {
+			copies[src] = path.Clean(words[len(words)-1])
+		}
+	}
+	if len(copies) == 0 {
+		t.Fatalf("the integration stage of %s copies no path; the check proves nothing", toolchainDockerfile)
+	}
+	return copies
+}
+
 // TestIntegrationImageHoldsNoBenchmark keeps test/performance, which no
 // integration suite uses, out of the integration image, and every other
 // directory of test in it. Each has a COPY of its own: one COPY of several
 // directories would put their files into one.
 func TestIntegrationImageHoldsNoBenchmark(t *testing.T) {
 	const benchmark = "test/performance"
-	copies := map[string]string{} // context path to destination
-	for _, in := range dockerInstructions(readRepoFile(t, filepath.Join(repoRoot, toolchainDockerfile))) {
-		if in.stage != "integration" || in.op != "COPY" {
-			continue
+	copies := integrationCopies(t)
+	for src := range copies {
+		if strings.ContainsAny(src, "*?[") {
+			t.Errorf("the integration image copies the pattern %s; name each path", src)
 		}
-		words := strings.Fields(in.args)
-		for _, src := range contextCopies([]dockerInstruction{in}, map[string]bool{"integration": true}) {
-			copies[src] = path.Clean(words[len(words)-1])
-			if strings.ContainsAny(src, "*?[") {
-				t.Errorf("the integration image copies the pattern %s; name each path", src)
-			}
-			if src == "." || src == benchmark || strings.HasPrefix(benchmark, src+"/") || strings.HasPrefix(src, benchmark+"/") {
-				t.Errorf("the integration image copies %s, which takes %s along", src, benchmark)
-			}
+		if src == "." || src == benchmark || strings.HasPrefix(benchmark, src+"/") || strings.HasPrefix(src, benchmark+"/") {
+			t.Errorf("the integration image copies %s, which takes %s along", src, benchmark)
 		}
 	}
 	entries, err := os.ReadDir(filepath.Join(repoRoot, "test"))
@@ -145,6 +156,37 @@ func TestIntegrationImageHoldsNoBenchmark(t *testing.T) {
 	}
 	if !seen {
 		t.Fatalf("%s is not in the tree; the check proves nothing", benchmark)
+	}
+}
+
+// TestIntegrationImageHoldsNoInventory keeps files with the name of an
+// inventory out of the integration image. The image scanner reads such a file
+// as an inventory of the image it lies in, so the packages it lists count as
+// installed there, and the release stops at one that is not (#2369).
+func TestIntegrationImageHoldsNoInventory(t *testing.T) {
+	for src := range integrationCopies(t) {
+		files := 0
+		err := filepath.WalkDir(filepath.Join(repoRoot, filepath.FromSlash(src)), func(p string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if d.IsDir() {
+				return nil
+			}
+			files++
+			for _, suffix := range []string{".cdx", ".cdx.json", ".spdx", ".spdx.json"} {
+				if strings.HasSuffix(p, suffix) {
+					t.Errorf("the integration image holds %s, which the image scanner reads as an inventory of the image; give it a name that does not end in %s", p, suffix)
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("walk %s, which the integration image copies: %v", src, err)
+		}
+		if files == 0 {
+			t.Errorf("%s, which the integration image copies, holds no file; the check proves nothing", src)
+		}
 	}
 }
 
