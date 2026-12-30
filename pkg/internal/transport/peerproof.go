@@ -36,7 +36,6 @@ package transport
 // MessageBatch or SnapshotChunk.
 
 import (
-	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -199,16 +198,22 @@ func readPeerProofFrame(r io.Reader, w WireWindow) ([]byte, error) {
 	return readPeerFrame(r, w, PeerProofVersion, MaxPeerProofSize)
 }
 
+// peerFrameScratch is how many bytes of a peer-proof frame readPeerFrame reads
+// at a time.
+const peerFrameScratch = 1024
+
 // readPeerFrame reads one peer-proof frame from r and returns the message it
 // carries. The header must carry the magic bytes, a frame version w accepts,
 // FlagPeerProof alone and a length that fits a message of limit bytes; the
 // payload must start with version and carry at least one more byte. The
-// length is checked before the payload is read, and memory is taken as the
-// payload arrives, so a peer that only declares a length makes this end
-// allocate nothing for it.
+// length is checked before the payload is read, and memory is taken for the
+// bytes that arrived, never beyond that length, so a peer that only declares
+// a length makes this end allocate nothing for it.
 func readPeerFrame(r io.Reader, w WireWindow, version byte, limit uint32) ([]byte, error) {
-	var header [FrameHeaderSize]byte
-	if _, err := io.ReadFull(r, header[:]); err != nil {
+	// scratch takes the header and then each piece of the payload.
+	var scratch [peerFrameScratch]byte
+	header := scratch[:FrameHeaderSize]
+	if _, err := io.ReadFull(r, header); err != nil {
 		return nil, fmt.Errorf("%w: read peer proof frame header: %w", errPeerProofMissing, err)
 	}
 	if header[0] != MagicByte0 || header[1] != MagicByte1 {
@@ -230,14 +235,22 @@ func readPeerFrame(r io.Reader, w WireWindow, version byte, limit uint32) ([]byt
 		return nil, fmt.Errorf("%w: frame payload %d bytes, limit %d",
 			errPeerProofTooLarge, length, 1+uint64(limit))
 	}
-	var buf bytes.Buffer
-	if n, err := io.CopyN(&buf, r, int64(length)); err != nil {
-		if n > 0 && errors.Is(err, io.EOF) {
-			err = io.ErrUnexpectedEOF
+	var payload []byte
+	for size := int(length); len(payload) < size; {
+		piece := scratch[:min(len(scratch), size-len(payload))]
+		if _, err := io.ReadFull(r, piece); err != nil {
+			if len(payload) > 0 && errors.Is(err, io.EOF) {
+				err = io.ErrUnexpectedEOF
+			}
+			return nil, fmt.Errorf("%w: read peer proof frame payload: %w", errPeerProofMissing, err)
 		}
-		return nil, fmt.Errorf("%w: read peer proof frame payload: %w", errPeerProofMissing, err)
+		if need := len(payload) + len(piece); need > cap(payload) {
+			grown := make([]byte, len(payload), min(max(need, 2*cap(payload)), size))
+			copy(grown, payload)
+			payload = grown
+		}
+		payload = append(payload, piece...)
 	}
-	payload := buf.Bytes()
 	if payload[0] != version {
 		return nil, fmt.Errorf("%w: version %#02x, this end expects %#02x",
 			errPeerProofVersion, payload[0], version)
