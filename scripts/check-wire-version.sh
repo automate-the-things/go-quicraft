@@ -58,7 +58,10 @@
 #   - changed bytes of peer_proof_frame.bin: pass only when PeerProofVersion
 #     in pkg/internal/transport/peerproof.go is higher at HEAD, or when that
 #     WireVersion is higher and the frame-version byte (offset 2) is the only
-#     byte that differs.
+#     byte that differs;
+#   - changed bytes of peer_authenticator_frame.bin: the same rule with
+#     PeerAuthenticatorVersion in pkg/internal/transport/peerauth.go in place
+#     of PeerProofVersion.
 #
 # A version is read as an integer literal; one that cannot be read at either
 # side fails a changed fixture. The transport's WireVersion is the frame
@@ -75,11 +78,14 @@ transport_fixtures=(
 	"$transport_golden/frame.bin"
 	"$transport_golden/snapshot-header.bin"
 	"$transport_golden/peer_proof_frame.bin"
+	"$transport_golden/peer_authenticator_frame.bin"
 )
 frame_version_file=pkg/internal/transport/frame.go
 frame_version_id=WireVersion
 proof_version_file=pkg/internal/transport/peerproof.go
 proof_version_id=PeerProofVersion
+auth_version_file=pkg/internal/transport/peerauth.go
+auth_version_id=PeerAuthenticatorVersion
 
 if [ "${1:-}" = "--list" ] && [ $# -eq 1 ]; then
 	printf '%s\n' "${transport_fixtures[@]}"
@@ -411,8 +417,12 @@ for f in "${transport_fixtures[@]}"; do
 		continue
 	fi
 	case ${f##*/} in
-	peer_proof_frame.bin)
-		if ! why=$(raised "$f" "$proof_version_file" "$proof_version_id" 2>&1); then
+	peer_proof_frame.bin | peer_authenticator_frame.bin)
+		own_file=$proof_version_file own_id=$proof_version_id
+		if [ "${f##*/}" = peer_authenticator_frame.bin ]; then
+			own_file=$auth_version_file own_id=$auth_version_id
+		fi
+		if ! why=$(raised "$f" "$own_file" "$own_id" 2>&1); then
 			if only_frame_version_differs "$old_blob" "$new_blob"; then
 				if ! frame_why=$(raised "$f" "$frame_version_file" "$frame_version_id" 2>&1); then
 					printf '%s\n%s\n' "$why" "$frame_why" >&2
