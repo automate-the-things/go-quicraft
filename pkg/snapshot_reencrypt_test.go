@@ -455,12 +455,11 @@ type pinRecordingBarrier struct {
 	sawEncryptBeforePin bool
 }
 
-// EncryptWithEpochContext records whether a frame was ever encrypted BEFORE the
-// first in-flight epoch was pinned. A path that pins only AFTER its encrypt loop
-// (leaving the frames exposed to a concurrent rotate+purge mid-loop) trips this.
-// It wraps the CONTEXT form because that is the one the snapshot encrypt loops
-// call; the plain form would never be reached and the assertion would go
-// vacuous.
+// EncryptWithEpochContext records whether a frame was ever encrypted through
+// this form BEFORE the first in-flight epoch was pinned. A path that calls it and
+// pins only AFTER its encrypt loop (leaving the frames exposed to a concurrent
+// rotate+purge mid-loop) trips this. The snapshot encrypt loops call
+// EncryptWithEpochPinnedContext, so they never reach this form.
 func (p *pinRecordingBarrier) EncryptWithEpochContext(dst, plaintext, contextAAD []byte) ([]byte, uint64, error) {
 	p.mu.Lock()
 	if len(p.registered) == 0 {

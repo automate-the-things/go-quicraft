@@ -52,7 +52,7 @@ x-posture: &posture
     - ALL
   security_opt:
     - no-new-privileges:true
-  pids_limit: 4096
+  pids_limit: 16384
   mem_limit: 8g
   memswap_limit: 8g
   ulimits:

@@ -22,9 +22,9 @@ One change at a time, applied on commit, proved by the log.
   is the member set the log proves.
 - **One at a time** (PhD §4.1): a single addition or removal per change, so
   successive configurations always overlap and no two can both elect. A leader
-  accepts a change on three conditions: no earlier change is unfinished, the
-  change is the only one in its batch, and the leader has committed an entry of
-  its own term. The third is the author's correction to the thesis. Without it,
+  accepts a change on three conditions: no earlier change is unfinished, no
+  earlier change of the same batch was accepted, and the leader has committed an
+  entry of its own term. The third is the author's correction to the thesis. Without it,
   the changes of two leaders in a row could both start from the same
   configuration, and their majorities need not overlap.
 - **Applied on commit, not on append**, so a config change that is later

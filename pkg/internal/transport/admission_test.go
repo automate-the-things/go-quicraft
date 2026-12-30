@@ -15,6 +15,7 @@
 package transport
 
 import (
+	"context"
 	"crypto/tls"
 	"errors"
 	"net"
@@ -90,24 +91,22 @@ func requireRefusedDial(t *testing.T, from *QUICTransport, target string) {
 	}
 }
 
-// TestAdmission_RefusedAddressGetsNoHandshake: the server's TLS
-// configuration is never asked for a refused address, and is asked once the
-// same address is admitted.
-func TestAdmission_RefusedAddressGetsNoHandshake(t *testing.T) {
-	mtls := testMTLSConfig(t)
-	check := &testAdmission{}
-	check.refuse.Store(true)
+// startCountingServer starts a transport with check as its admission check.
+// The counter it returns goes up each time a TLS handshake on its listener
+// asks for the TLS configuration.
+func startCountingServer(t *testing.T, mtls *MTLSConfig, handler MessageHandler, check *testAdmission) (*QUICTransport, *atomic.Int32) {
+	t.Helper()
 	server, err := NewQUICTransport(Config{
 		ListenAddress:  "127.0.0.1:0",
 		DeploymentID:   42,
 		MTLSConfig:     mtls,
 		DialTimeout:    testDialTimeout,
 		AdmissionCheck: check,
-	}, newTestHandler(), registry.NewRegistry())
+	}, handler, registry.NewRegistry())
 	if err != nil {
 		t.Fatalf("NewQUICTransport: %v", err)
 	}
-	var handshakes atomic.Int32
+	handshakes := new(atomic.Int32)
 	server.listen = func(qt *quic.Transport, tlsConf *tls.Config, conf *quic.Config) (*quic.Listener, error) {
 		counted := tlsConf.Clone()
 		counted.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
@@ -123,6 +122,17 @@ func TestAdmission_RefusedAddressGetsNoHandshake(t *testing.T) {
 		t.Fatalf("Start: %v", err)
 	}
 	t.Cleanup(func() { _ = server.Stop() })
+	return server, handshakes
+}
+
+// TestAdmission_RefusedAddressGetsNoHandshake: the server's TLS
+// configuration is never asked for a refused address, and is asked once the
+// same address is admitted.
+func TestAdmission_RefusedAddressGetsNoHandshake(t *testing.T) {
+	mtls := testMTLSConfig(t)
+	check := &testAdmission{}
+	check.refuse.Store(true)
+	server, handshakes := startCountingServer(t, mtls, newTestHandler(), check)
 	client := newStartedTransport(t, mtls, registry.NewRegistry(), newTestHandler())
 
 	target := server.Addr().String()
@@ -140,6 +150,57 @@ func TestAdmission_RefusedAddressGetsNoHandshake(t *testing.T) {
 	}
 	if handshakes.Load() == 0 {
 		t.Fatal("the TLS configuration was not asked for an admitted address")
+	}
+}
+
+// TestAdmission_RefusalKeepsEstablishedConnection: refusing one client leaves
+// the connection another client already has to the same listener open, and
+// that client's next message arrives over it. The check refuses every address
+// by then, so a client that lost its connection could not dial a new one.
+func TestAdmission_RefusalKeepsEstablishedConnection(t *testing.T) {
+	mtls := testMTLSConfig(t)
+	check := &testAdmission{}
+	handler := newTestHandler()
+	server, handshakes := startCountingServer(t, mtls, handler, check)
+	target := server.Addr().String()
+
+	reg := registry.NewRegistry()
+	reg.Register(1, 2, target)
+	established := newStartedTransport(t, mtls, reg, newTestHandler())
+	refused := newStartedTransport(t, mtls, registry.NewRegistry(), newTestHandler())
+	exchange := func(term uint64) {
+		t.Helper()
+		established.Send([]proto.Message{{Type: proto.Replicate, ShardID: 1, From: 1, To: 2, Term: term}})
+		handler.waitBatch(t, admissionTestDeadline)
+		batches := handler.getBatches()
+		last := batches[len(batches)-1].Requests
+		if len(last) != 1 || last[0].Term != term {
+			t.Fatalf("the server received %+v, want the one message of term %d", last, term)
+		}
+	}
+
+	exchange(1)
+	conn := established.pooledConnForTest(target)
+	if conn == nil {
+		t.Fatal("the client holds no connection after its first message arrived")
+	}
+	before := handshakes.Load()
+	if before == 0 {
+		t.Fatal("the established connection's handshake was not counted")
+	}
+
+	check.refuse.Store(true)
+	requireRefusedDial(t, refused, target)
+
+	exchange(2)
+	if got := established.pooledConnForTest(target); got != conn {
+		t.Fatal("the client replaced its connection after another client was refused")
+	}
+	if err := conn.Context().Err(); err != nil {
+		t.Fatalf("the established connection ended: %v", context.Cause(conn.Context()))
+	}
+	if got := handshakes.Load(); got != before {
+		t.Fatalf("the listener ran %d handshakes, want the %d from before the refusal", got, before)
 	}
 }
 

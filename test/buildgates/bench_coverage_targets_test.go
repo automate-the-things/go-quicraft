@@ -46,30 +46,137 @@ func startedRuns(events []string) []string {
 	return runs
 }
 
-// benchPackageTargets returns the bench-<pkg> targets of the Makefile whose
-// recipe calls $(GOBENCH).
+// benchTargetPackage returns the value the Makefile gives the package variable a
+// bench-<pkg> target is named after: PKG_RAFT for bench-raft.
+func benchTargetPackage(makefile, target string) (variable, value string) {
+	name := strings.ToUpper(strings.TrimPrefix(target, "bench-"))
+	variable = "PKG_" + strings.ReplaceAll(name, "-", "_")
+	m := regexp.MustCompile(`(?m)^` + variable + `[ \t]*:=[ \t]*(\S+)`).FindStringSubmatch(makefile)
+	if m == nil {
+		return variable, ""
+	}
+	return variable, m[1]
+}
+
+// benchPackageTargets returns the bench-<pkg> targets of the Makefile: those
+// whose recipe calls $(GOBENCH), and those named after a package variable, so
+// that one that lost its benchmark is still in the list.
 func benchPackageTargets(t *testing.T) []string {
 	t.Helper()
+	makefile := readRepoFile(t, makefilePath)
 	rule := regexp.MustCompile(`^(bench-[A-Za-z0-9_-]+):([^=]|$)`)
 	var targets []string
 	current := ""
-	for line := range strings.SplitSeq(readRepoFile(t, makefilePath), "\n") {
+	for line := range strings.SplitSeq(makefile, "\n") {
 		if !strings.HasPrefix(line, "\t") {
 			current = ""
 			if m := rule.FindStringSubmatch(line); m != nil {
 				current = m[1]
 			}
+		}
+		if current == "" || slices.Contains(targets, current) {
 			continue
 		}
-		if current != "" && strings.Contains(line, "$(GOBENCH)") {
+		if _, pkg := benchTargetPackage(makefile, current); pkg != "" || strings.Contains(line, "$(GOBENCH)") {
 			targets = append(targets, current)
-			current = ""
 		}
 	}
 	if len(targets) < 2 {
 		t.Fatalf("the Makefile has the bench-<pkg> targets %q, want several", targets)
 	}
 	return targets
+}
+
+// goTestValueFlags are the `go test` flags whose value may be the next argument.
+// The value of a flag missing here counts as a package, so the test fails and
+// does not hide a package.
+var goTestValueFlags = []string{
+	"bench", "benchtime", "blockprofile", "count", "covermode", "coverpkg", "coverprofile", "cpu", "cpuprofile",
+	"exec", "gcflags", "ldflags", "memprofile", "mod", "mutexprofile", "o", "outputdir", "p", "parallel", "run",
+	"skip", "tags", "timeout", "trace", "vet",
+}
+
+// goTestPackages returns the package arguments of a recorded `go test` run: what
+// is left after `test`, the flags and the flags' values, up to `-args`, which
+// hands everything after it to the test binary.
+func goTestPackages(run string) []string {
+	args := strings.Fields(run)
+	if len(args) == 0 || args[0] != "test" {
+		return nil
+	}
+	var pkgs []string
+	for i := 1; i < len(args); i++ {
+		if !strings.HasPrefix(args[i], "-") {
+			pkgs = append(pkgs, args[i])
+			continue
+		}
+		if args[i] == "-args" || args[i] == "--args" {
+			break
+		}
+		// `-bench=.` holds its value and is not in the list; `-bench .` is.
+		if slices.Contains(goTestValueFlags, strings.TrimLeft(args[i], "-")) {
+			i++
+		}
+	}
+	return pkgs
+}
+
+// TestBenchGoTestPackages checks that goTestPackages finds every package of a run
+// and takes no flag value for one.
+func TestBenchGoTestPackages(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		run  string
+		want []string
+	}{
+		{name: "one package", run: "test -run=^$ -bench=. -benchmem ./pkg/a/", want: []string{"./pkg/a/"}},
+		{name: "second package after", run: "test -bench=. -benchmem ./pkg/a/ ./pkg/b/", want: []string{"./pkg/a/", "./pkg/b/"}},
+		{name: "second package before", run: "test -bench=. -benchmem ./pkg/b/ ./pkg/a/", want: []string{"./pkg/b/", "./pkg/a/"}},
+		{name: "no package", run: "test -run=^$ -bench=. -benchmem"},
+		{name: "separate flag values", run: "test -run ^$ --bench . -benchmem -count 1 ./pkg/a/", want: []string{"./pkg/a/"}},
+		{name: "flag after the package", run: "test -bench=. ./pkg/a/ -benchmem", want: []string{"./pkg/a/"}},
+		{name: "separate flag value at the end", run: "test -bench ."},
+		{name: "package only after -args", run: "test -bench=. -args ./pkg/a/"},
+		{name: "package before -args", run: "test -bench=. ./pkg/a/ -args ./pkg/b/", want: []string{"./pkg/a/"}},
+		{name: "package before --args", run: "test -bench=. ./pkg/a/ --args ./pkg/b/", want: []string{"./pkg/a/"}},
+		{name: "-args as a flag value", run: "test -run -args ./pkg/a/", want: []string{"./pkg/a/"}},
+		{name: "not a test run", run: "build ./pkg/a/"},
+		{name: "empty run"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := goTestPackages(tc.run); !slices.Equal(got, tc.want) {
+				t.Errorf("goTestPackages(%q) = %q, want %q", tc.run, got, tc.want)
+			}
+		})
+	}
+}
+
+// benchRunsByTarget runs each target by itself and returns the go arguments of its
+// one benchmark. Those arguments identify the target, because no two targets may
+// have the same, and their only package is the one the target is called after.
+func benchRunsByTarget(t *testing.T, targets []string) map[string]string {
+	t.Helper()
+	makefile := readRepoFile(t, makefilePath)
+	runOf, targetOf := map[string]string{}, map[string]string{}
+	for _, target := range targets {
+		events, out, err := makeWithRecordingGo(t, "0", "", target)
+		if err != nil {
+			t.Fatalf("make %s: %v\n%s", target, err, out)
+		}
+		runs := startedRuns(events)
+		if len(runs) != 1 || !strings.Contains(runs[0], " -bench=") {
+			t.Fatalf("make %s called go with %q, want exactly one benchmark", target, runs)
+		}
+		run := runs[0]
+		if other, taken := targetOf[run]; taken {
+			t.Errorf("%s and %s both run %q, so one package is measured twice", other, target, run)
+		}
+		if variable, pkg := benchTargetPackage(makefile, target); pkg == "" || !slices.Equal(goTestPackages(run), []string{pkg}) {
+			t.Errorf("make %s runs %q, want only the package of %s, %q", target, run, variable, pkg)
+		}
+		runOf[target], targetOf[run] = run, target
+	}
+	return runOf
 }
 
 // TestBenchTargetRunsEveryPackageOnceAndAlone runs `make -j8 bench` with a
@@ -81,25 +188,26 @@ func TestBenchTargetRunsEveryPackageOnceAndAlone(t *testing.T) {
 
 	t.Run("each package once and alone", func(t *testing.T) {
 		// The targets by themselves say which runs `bench` has to make.
-		events, out, err := makeWithRecordingGo(t, "0", "", targets...)
-		if err != nil {
-			t.Fatalf("make %s: %v\n%s", strings.Join(targets, " "), err, out)
-		}
-		want := startedRuns(events)
-		if len(want) != len(targets) {
-			t.Fatalf("the targets %q made %d runs, want one each:\n%s", targets, len(want), strings.Join(want, "\n"))
-		}
+		want := benchRunsByTarget(t, targets)
 
-		events, out, err = makeWithRecordingGo(t, "0.1", "", "-j8", "bench")
+		events, out, err := makeWithRecordingGo(t, "0.1", "", "-j8", "bench")
 		if err != nil {
 			t.Fatalf("make -j8 bench: %v\n%s", err, out)
 		}
 		got := startedRuns(events)
-		slices.Sort(got)
-		slices.Sort(want)
-		if !slices.Equal(got, want) {
-			t.Errorf("make -j8 bench ran\n%s\nwant each bench-<pkg> target once:\n%s",
-				strings.Join(got, "\n"), strings.Join(want, "\n"))
+		started := map[string]int{}
+		for _, run := range got {
+			started[run]++
+		}
+		for _, target := range targets {
+			if n := started[want[target]]; n != 1 {
+				t.Errorf("make -j8 bench ran %s %d times, want once (%q)", target, n, want[target])
+			}
+			delete(started, want[target])
+		}
+		if len(started) != 0 || len(got) != len(targets) {
+			t.Errorf("make -j8 bench made %d runs for %d targets; runs of no target: %v\n%s",
+				len(got), len(targets), started, strings.Join(got, "\n"))
 		}
 		for i, event := range events {
 			run, isStart := strings.CutPrefix(event, "start ")

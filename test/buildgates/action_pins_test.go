@@ -30,22 +30,6 @@ import (
 // workflowsDir holds the workflows this repo runs on both planes.
 var workflowsDir = filepath.Join(repoRoot, ".github", "workflows")
 
-// TestEveryActionIsPinnedToACommitSHA pins the supply chain.
-//
-// A tag is a ref, and whoever controls the action can move it. Release and
-// security jobs here hold write-scoped tokens and upload SARIF, so a moved tag
-// runs attacker code with those credentials. `aquasecurity/trivy-action@master`
-// was the sharpest case in this repo — not merely a mutable tag but a moving
-// BRANCH, re-resolved on every run.
-//
-// A 40-hex ref is the only form that cannot be repointed. The trailing
-// `# v<x>` comment is what keeps the pin readable and bumpable; it is not
-// checked here because a comment is documentation, not a control.
-//
-// NOTE for whoever bumps one: `git ls-remote --tags --refs` returns the TAG
-// OBJECT's sha for an ANNOTATED tag, which does not resolve as a pin and fails
-// at checkout. Take the `^{}` peeled line instead. That is not hypothetical —
-// `github/codeql-action@v3` is annotated and every other action here is not.
 // isWorkflowFile reports whether name is a file GitHub Actions loads.
 //
 // BOTH extensions, deliberately. Actions loads `.github/workflows/*.yaml` as
@@ -80,9 +64,9 @@ func collectUses(n *yaml.Node, out *[]string, depth int) {
 	// Merge keys (`<<: *defaults`) are the same mechanism pointing at a mapping,
 	// and following the alias covers them for free.
 	//
-	// depth bounds the walk. A self-referential alias is not expressible in a
-	// document yaml.v3 will parse, but a bound costs nothing and a stack
-	// overflow in a security gate is a bad way to find out otherwise.
+	// depth bounds the walk. yaml.v3 parses a self-referential alias
+	// (`a: &a [*a]`) into a node that contains itself, and without the bound
+	// the walk over it would overflow the stack.
 	if n == nil || depth > 100 {
 		return
 	}
@@ -159,6 +143,23 @@ func unpinnedRefs(t *testing.T, dir string) (bad []string, seen int) {
 	return bad, seen
 }
 
+// TestEveryActionIsPinnedToACommitSHA pins the supply chain.
+//
+// A tag is a ref, and whoever controls the action can move it. Release and
+// security jobs here hold write-scoped tokens and upload SARIF, so a moved tag
+// runs attacker code with those credentials. `aquasecurity/trivy-action@master`
+// was the sharpest case in this repo — not merely a mutable tag but a moving
+// BRANCH, re-resolved on every run.
+//
+// A 40-hex ref is the only form that cannot be repointed. The trailing
+// `# v<x>` comment is what keeps the pin readable and bumpable; it is not
+// checked here because a comment is documentation, not a control.
+//
+// NOTE for whoever bumps one: `git ls-remote --tags --refs` returns the TAG
+// OBJECT's sha for an ANNOTATED tag, which does not resolve as a pin and fails
+// at checkout. Take the `^{}` peeled line instead. That is not hypothetical —
+// the release tags of `github/codeql-action`, `aquasecurity/trivy-action` and
+// `softprops/action-gh-release` are annotated.
 func TestEveryActionIsPinnedToACommitSHA(t *testing.T) {
 	bad, seen := unpinnedRefs(t, workflowsDir)
 	if seen == 0 {
@@ -273,10 +274,10 @@ func TestThePinGateSeesEveryYAMLSpelling(t *testing.T) {
 
 // TestPublishRefusesATagThatMovedAfterValidation pins the release TOCTOU guard.
 //
-// `validate` and `release` are separate jobs on separate runners, each checking
-// the tag out independently. A tag force-moved between them passes every
-// self-consistency check either makes — tag and checkout agree, on the NEW
-// commit — so every gate validated a tree that is not the one published.
+// `validate` and `release` are separate jobs on separate runners. `release`
+// checks out the commit `validate` approved, but the release is created by tag
+// NAME. A tag force-moved between them leaves both checkouts on the approved
+// commit, so every gate validated a tree that is not the one published.
 //
 // The guard must also refuse an ABSENT approved commit. An empty guard is not a
 // passing guard, and empty is exactly what a renamed output produces.
@@ -309,11 +310,11 @@ func TestPublishRefusesATagThatMovedAfterValidation(t *testing.T) {
 	}
 
 	// THE GUARD MUST ASK THE REMOTE. Comparing this job's `git rev-parse HEAD`
-	// against the approved commit cannot detect anything: on a tag-push event
-	// actions/checkout checks out the SHA captured in the triggering event, so
-	// both jobs check out the same commit however the tag moves afterwards, and
-	// the comparison passes by construction. Only resolving what the tag points
-	// at NOW answers the question.
+	// against the approved commit cannot detect anything: `validate` approves
+	// the SHA captured in the triggering event and this job checks out that
+	// approved SHA, so both have the same commit however the tag moves
+	// afterwards, and the comparison passes by construction. Only resolving
+	// what the tag points at NOW answers the question.
 	if !strings.Contains(body, "git ls-remote --tags origin") {
 		t.Error("the tag-immutability guard never queries the remote. Comparing two " +
 			"checkouts of the same event SHA is a guard that cannot fail: actions/checkout " +
@@ -373,8 +374,9 @@ func TestTagGuardIsAdjacentToPublication(t *testing.T) {
 	}
 }
 
-// TestTagMovementGuardLogic exercises the guard's shell logic directly, against
-// a real repository, rather than asserting that certain lines exist.
+// TestTagMovementGuardLogic exercises the guard's tag resolution, repeated here
+// in Go, against a real repository, rather than asserting that certain lines
+// exist. It does not run the shell of release.yml.
 //
 // The previous version of this test only searched release.yml for the
 // comparison — and that comparison was inert, so the test passed over a guard
@@ -517,8 +519,8 @@ func tagGuardGit(t *testing.T, dir string, env []string, args ...string) string 
 // TestTagMovementGuardRemoteHasNoBackgroundGC pins the fix for a merge-queue
 // flake: receive-pack's detached auto gc kept writing into the bare remote's
 // objects/pack after the last push, and t.TempDir's RemoveAll lost the race
-// ("directory not empty"). The remote and the work tree must have every
-// background gc/maintenance path switched off.
+// ("directory not empty"). The remote must have every background
+// gc/maintenance path switched off.
 func TestTagMovementGuardRemoteHasNoBackgroundGC(t *testing.T) {
 	t.Parallel()
 	_, remote, env := newTagGuardRepos(t)

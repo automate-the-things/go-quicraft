@@ -60,7 +60,7 @@ func proposeAsync(ctx context.Context, h *quicraft.Host, session *quicraft.Sessi
 	return nil
 }
 
-// printKey reads key through the log and prints it as "key = value".
+// printKey reads key with a linearizable read and prints it as "key = value".
 func printKey(ctx context.Context, h *quicraft.Host, key string) error {
 	val, err := h.SyncRead(ctx, 1, []byte(key))
 	if err != nil {

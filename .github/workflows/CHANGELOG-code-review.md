@@ -9,6 +9,57 @@ workflow. The workflow's own header keeps only the current version and what a
 reader needs to act. The text of each entry is as it was in the header.
 
 ```text
+# v5.25.1 (lint repair 2026-12-30): `CR_WAITING` IS EXPORTED. cr_gate_trap reads it from a sourced file,
+# which shellcheck cannot see, so v5.25.0 brought two SC2034 findings and a
+# repository whose lint runs actionlint with shellcheck failed on it (first seen
+# in go-qrdb, `make lint-workflows`). The gate behaves as in v5.25.0.
+#
+# v5.25.0 (2026-12-29): A HEAD THAT ONLY WAITS FOR ITS
+# REVIEW DOES NOT END A HOSTED JOB RED. The gate job (`gate`, on a hosted runner)
+# ends 0 with the notice "WAITING FOR A REVIEW, this is not an approval" when
+# nobody has decided on the head: no review yet, a twin run reviews it, or this
+# run's Codex review job was cancelled. The merge stays blocked by the branch
+# rule, which needs an approving review of the last push; this check is no
+# approval and must not be read as one. A repository whose rule does not require
+# an approving review must not take this version.
+# Still red: changes requested, an approval by a reviewer who is not listed or by
+# the author, a sensitive path without its approval, needs-owner, the
+# rejected patch pushed again, a failed review job of this run, a failed or cancelled scope
+# job, an earlier approval beside a cancelled or live review, a guard skip that is
+# a refusal, and every read error. The codex job, the queue job and Gitea are
+# unchanged. Under REVIEW_GATE=status a waiting head keeps the status pending.
+# The gate needs norunner, so the re-run after a Claude approval reads the head
+# again; the hand-off to a newer twin is skipped while the gate waits.
+# A label that starts no round starts a run with the gate alone. Its gate waits,
+# and is green, also when the review job of another run of this head failed.
+# code-review-claude.yml v1.3.12, which this version needs, therefore re-runs the
+# hosted gate of a green run too when Claude approves the head.
+# Moved here for the size limit: `unreviewed` says why the head has no verdict of
+# the reviewer, from the live PR ($pr, read last by holds) and the reviews $1, in
+# this order: a claim (task:in-progress), a missing request label, a standing
+# same-patch rejection, this run's guard skip, else no review reported.
+# Tests: code-review-v5250-tests.py.
+#
+# v5.24.2 (2026-12-29): CLAUDE REVIEWS WITH OPUS 5.6. The default
+# model, the floor for a deep change (CLAUDE_DEEP_MODEL) and the fallback route
+# are claude-opus-5-6. No rule of the review changes. The review host must allow
+# the model before a repository takes this version. A model that REVIEW_ROUTES
+# names still wins over the default.
+# code-review-claude.yml v1.3.11: the same default.
+# Tests: the model names in code-review-claude-v134-tests.py and in
+# code-review-v5170, v5170p1, v5190 and v5200-tests.py.
+#
+# v5.24.1 (2026-12-27): ONLY A P0
+# REQUESTS CHANGES BY DEFAULT. With REVIEW_BLOCKING unset the set is `P0`, not
+# `P0 P1`: a round with no P0 posts APPROVED, lists its P1 findings in full and
+# carries the line <!-- codex-review:tracked p1=<n> -->. A set that names P1 is
+# still honored; a malformed one is still `P0 P1` (fail closed). A verdict
+# posted before the change stands until its head moves or it is dismissed.
+# code-review-claude.yml v1.3.10: the same default, and Claude is told to write
+# its findings in the form above and the same tracked line in an approval.
+# Tests: code-review-v5206-tests.py, code-review-v5220-tests.py (K11 to K13),
+# code-review-v5240-tests.py.
+#
 # v5.24.0 (2026-12-26):
 # A SCOPED ROUND KEEPS ITS BASE. The verdict's marker carries base=<sha> and
 # base_ref=<branch>. A second round is scoped only when the earlier verdict

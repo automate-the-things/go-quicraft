@@ -96,7 +96,7 @@ func TestPeerIdentityHolder(t *testing.T) {
 	t.Run("an add reusing a bound identity is refused", func(t *testing.T) {
 		p := newIdentityHolderPeer(t)
 		// The duplicate refusal is validate-only (validateMemberIdentity):
-		// the apply path never refuses a committed entry, so the propose-time
+		// the apply path does not check for it, so the propose-time
 		// gate is what keeps a second binding out of the log.
 		cc := proto.ConfigChange{Type: proto.AddNode, ReplicaID: 4, Address: "a4", NodeIdentity: "spki:one"}
 		if err := p.membership.validate(cc); !errors.Is(err, ErrDuplicateMemberIdentity) {

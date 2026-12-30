@@ -53,7 +53,7 @@ func cachedKVCmd(op byte, key, value string) []byte {
 }
 
 // parseCachedKVCmd splits a command into opcode, key and value. ok is false
-// for an empty or malformed command (the leader's no-op among them).
+// for an empty or malformed command.
 func parseCachedKVCmd(cmd []byte) (op byte, key string, value []byte, ok bool) {
 	if len(cmd) < 2 {
 		return 0, "", nil, false

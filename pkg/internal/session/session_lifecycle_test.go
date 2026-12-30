@@ -22,7 +22,7 @@ import (
 )
 
 // ===========================================================================
-// SaveAndRestore: full serialization round-trip with response history
+// Restore: a snapshot replaces the sessions the manager held
 // ===========================================================================
 
 // TestSession_RestoreReplacesExistingState verifies that UnmarshalFrom

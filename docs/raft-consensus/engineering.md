@@ -210,9 +210,9 @@ snapshot restore, commit-time config change).
 - **`isObserver`**: the replica's EFFECTIVE non-voting role, derived
   (`checkSelfRole` / `setObserver`) from the replicated membership whenever the
   membership names the replica; `Config.IsObserver` is only the initial hint for
-  a replica the membership does not yet mention. `quorum()` sizes the voting
-  set from the replicated membership plus an unconditional +1 for self, so a
-  replica the configuration lists as an observer that believed itself a voter
+  a replica the membership does not yet mention. `votingMembers` counts a
+  replica that is neither an observer nor `selfRemoved` as a voting member, so
+  a replica the configuration lists as an observer that believed itself a voter
   would compute `quorumOf(V+1)` over a real voting set of V, and two such
   replicas could be elected in the same term; taking the role from the
   configuration closes that by construction. It also makes promotion take
@@ -372,7 +372,7 @@ traffic of its own.
 
 ### Vote granting (`handleVoteRequest`)
 
-Four gates run before the grant decision.
+Two gates run before the grant decision.
 
 1. **Log up-to-date** (Paper 5.4.1): the candidate's last log entry must have a
    higher term, or the same term with an equal-or-higher index.
@@ -389,24 +389,7 @@ Four gates run before the grant decision.
    about at most once per 10 seconds. Failing open here (fabricating term 0)
    would grant to a candidate missing entries this replica has committed.
 
-2. **Candidate is in the configuration**: a vote is never granted to a replica
-   this configuration does not contain. The receive path also
-   admits senders the committed configuration does not name yet (Section 9), so
-   refusing the VOTE is what stops a replica that is not part of this shard from winning
-   a term. The test is skipped while `membershipKnown()` is false or while this
-   replica is `joining`, because an incomplete configuration is not evidence of
-   non-membership and denying from that state would strand a healthy shard.
-   hashicorp/raft applies the same test under the same guard.
-
-3. **Candidate is not a non-voting observer**: gate 2 is "known in any role",
-   which is right for witnesses and wrong for observers. Without this, an
-   observer that believed itself a voter would collect grants from real voters,
-   count its own vote, and could be elected. This is the independent second
-   half of `checkSelfRole`'s derived observer role: it holds even if the
-   candidate's own view of its role is stale or wrong, because every voter
-   enforces it.
-
-4. **Vote availability**:
+2. **Vote availability**:
    - Real vote: `logOK && (vote == msg.From || (vote == noNode && noCompetingLeader))`,
      where `noCompetingLeader` is `leaderID == noLeader || msg.Hint == msg.From`.
      The known-leader clause is not optional (etcd/raft `canVote`, Paper 5.2,
@@ -435,6 +418,16 @@ Four gates run before the grant decision.
    hold-down: a transfer-hinted request at the term after the promise's, which
    only the promisee's transfer can produce (`transferReleasesPromise`). The
    refusal takes the ordinary rejection path.
+
+The candidate's place in this replica's configuration is not a gate. A replica
+that has not received a change does not list the server the change adds, or
+still lists it as an observer, and the shard may need its vote for that server
+(PhD 4.1, p. 36). The candidate's own configuration counts the votes: it says
+which replies count and how many are needed. A candidate that is not a voter
+does not campaign (`checkSelfRole`), and one that campaigns all the same cannot
+unseat a working leader: a replica that heard from its leader within the minimum
+election timeout changes neither its term nor its vote (PhD 4.2.3, p. 42;
+`dropHighTermVote` and `leaderActive`).
 
 A granted PreVote response echoes `msg.Term` (the prospective term) so the
 pre-candidate counts it at the term it is campaigning for. A REJECTED PreVote
@@ -511,16 +504,23 @@ voting set. The election is decided early when `granted >= quorum` or
 `rejected > total - quorum`.
 
 ```go
-func quorum(remotes, witnesses map[uint64]*remote) int {
-    return quorumOf(numVotingMembers(remotes, witnesses))
+func (r *raft) votingMembers() (n int, self bool) {
+    n = len(r.remotes) + len(r.witnesses)
+    self = !r.selfRemoved && !r.isObserver
+    if self {
+        n++
+    }
+    return n, self
 }
 
 func quorumOf(n int) int { return n/2 + 1 }
-
-func numVotingMembers(remotes, witnesses map[uint64]*remote) int {
-    return len(remotes) + len(witnesses) + 1  // +1 for self
-}
 ```
+
+`votingMembers` is the one place that says how many voters and witnesses the
+configuration lists and whether this replica is one of them. Every majority is
+`quorumOf(n)`, and this replica's own vote, match or acknowledgement counts
+only when `self` is true. With no voting member listed there is no majority:
+nothing commits, no election round is won or lost, and no read is answered.
 
 Both the quorum and the tally are taken over the same configuration, so a
 mid-election membership change cannot produce a win on fewer votes than that
@@ -529,7 +529,7 @@ configuration requires:
 - `countVotes` ranges the configuration's voting set and looks each member up
   in `r.votes`, rather than ranging `r.votes` directly, so a grant from a
   replica no longer in the configuration is not counted. Self is tallied only
-  while `!selfRemoved`.
+  when `votingMembers` lists it.
 - `handleVoteResp` discards responses from replicas outside the voting set
   (`isVotingMember`).
 - `purgeDepartedVotes` drops vote records whenever the configuration is
@@ -538,7 +538,7 @@ configuration requires:
   countable.
 
 Both full replicas and witnesses vote in elections. This is the same unified
-`quorum` used for commit advancement (Section 6), for ReadIndex confirmation
+quorum used for commit advancement (Section 6), for ReadIndex confirmation
 (Section 8), for `hasQuorumActive`, and for the read lease (Section 15).
 
 ## 4. Log replication
@@ -847,12 +847,18 @@ Uses a pre-allocated sort buffer (`r.matched`) to find the median match:
 
 ```go
 func (r *raft) tryCommit() bool {
+    n, self := r.votingMembers()
+    if n == 0 {
+        return false  // no voting member, no majority
+    }
     r.matched = r.matched[:0]
     // The leader's own match is its DURABLE index, not lastIndex(): an
     // entry it has appended but not yet fsynced must not count toward the
     // commit quorum, or a leader crash could lose an entry it had already
-    // reported committed.
-    r.matched = append(r.matched, r.log.inmem.savedTo)
+    // reported committed. It counts only when the leader is listed.
+    if self {
+        r.matched = append(r.matched, r.log.inmem.savedTo)
+    }
     for _, rm := range r.remotes {
         r.matched = append(r.matched, rm.match)
     }
@@ -860,8 +866,7 @@ func (r *raft) tryCommit() bool {
         r.matched = append(r.matched, wm.match)       // witness metadata
     }                                                 // acks count too
     slices.Sort(r.matched)
-    q := quorum(r.remotes, r.witnesses)
-    mci := r.matched[len(r.matched)-q]
+    mci := r.matched[n-quorumOf(n)]
     return r.log.tryCommit(mci, r.term)
 }
 ```
@@ -891,17 +896,17 @@ whose tail is behind the current term.
 ### Unified quorum (election == commit)
 
 ```go
-// Single quorum over the full voting set (remotes + witnesses + self),
+// Single quorum over the voters and witnesses the configuration lists,
 // used for BOTH elections and commit advancement.
-func quorum(remotes, witnesses map[uint64]*remote) int {
-    return (len(remotes) + len(witnesses) + 1) / 2 + 1
-}
+n, self := r.votingMembers()
+q := quorumOf(n)
 ```
 
 Witnesses vote in elections, so they **must** also be counted toward the commit
 quorum. `tryCommit` includes each witness's `match` (tracked via the
 metadata-only Replicate acks of `sendWitnessAppend`) in the sorted match array
-alongside the full replicas and the leader's own durable index.
+alongside the full replicas and, when the leader is listed, its own durable
+index.
 
 **Why a unified quorum is required (safety).** If the commit quorum excluded
 witnesses (computing it over data nodes only) while the election quorum
@@ -1023,7 +1028,7 @@ buffer re-injects through `Node.redeliver`, which preserves whatever the
 message already carried.
 
 `Peer.Handle` repeats the origin check at the membership-adoption site, because
-that is the code that replaces the set `quorum()` is computed over. A wire
+that is the code that replaces the set every majority is computed over. A wire
 `InstallSnapshot` carries a full `Membership` and its own `ConfigChangeID`,
 both chosen by the sender, with no term, no log match and no committed entry
 behind them; adopting one lets any authenticated shard member redefine the
@@ -1406,12 +1411,14 @@ type readIndexStatus struct {
 ```
 
 A `rebuildReplicaToBit` re-bases every in-flight entry's `ackBits` to self-only
-and arms a fresh confirmation round. Their acks were recorded under the OLD
+(empty when this replica holds no bit) and arms a fresh confirmation round. Their acks were recorded under the OLD
 mapping, so a replica whose position moved could ack again into a fresh bit and
 be counted twice, letting a sub-quorum set satisfy the check.
 
-**ReadIndex quorum**: `checkReadIndexQuorum` uses the unified `quorum` (remotes
-+ witnesses + self). Witness heartbeat acks count toward confirmation;
+**ReadIndex quorum**: `checkReadIndexQuorum` uses the unified quorum over
+`votingMembers`. A leader holds an ack bit, and acknowledges its own read, only
+when the configuration lists it; the answer without a round is given only when
+the leader is itself the single voting member. Witness heartbeat acks count toward confirmation;
 `rebuildReplicaToBit` assigns witnesses ack bits and `handleHeartbeatResp`
 records their acks. Since witnesses vote in elections, the confirmation quorum
 must span the same voting set so it overlaps with every possible
@@ -2056,7 +2063,8 @@ valid lease exists.
 
 1. `Config.LeaseRead = true` (opt-in) and this replica is the leader with a
    non-nil `remoteLastAck`.
-2. A quorum of ALL voting members (remotes + witnesses + self) acked a
+2. A quorum of ALL voting members (`votingMembers`: remotes, witnesses, and
+   the leader itself, without an ack, only when the configuration lists it) acked a
    heartbeat round that the leader SENT less than `leaseDuration` ago by its
    monotonic clock. Witnesses vote, so the lease quorum must span the same set
    as the election quorum; otherwise a lease could be held by a coalition that
@@ -2249,7 +2257,7 @@ callers. Enable it with `Config.LeaseRead = true` and keep calling
 ```
 Host.ReadIndex(ctx, shardID)   (or Host.SyncRead)
   |
-  +-- handleLeaderReadIndex checks numVotingMembers == 1 || hasValidLease()
+  +-- handleLeaderReadIndex checks (self is the single voter) || hasValidLease()
   |     |
   |     +-- yes: resolve at the current committed index, no heartbeat round
   |     +-- no:  standard ReadIndex (heartbeat quorum confirmation)

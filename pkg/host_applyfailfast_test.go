@@ -70,12 +70,13 @@ type poisonApplySM struct {
 	// panicOnPoison selects HOW the state machine refuses the entry: false
 	// returns errPoisonedApply, true panics. The engine builds a different
 	// error for each (*engine.ApplyError and *engine.SMPanicError), and only
-	// one of them is remapped onto the public ErrShardFailed, so both halves
+	// one of them matches the public ErrShardFailed, so both halves
 	// are exercised.
 	panicOnPoison bool
 
 	poisonApplies atomic.Int64
-	// applies counts every entry offered to Update, the poison included.
+	// applies counts every entry offered to Update: the poison and those
+	// behind it in its batch included.
 	applies atomic.Int64
 	// holdPoison, when non-nil, parks Update on the poison entry until it is
 	// closed. poisonHeld, when non-nil, is closed the moment Update parks, so
@@ -85,13 +86,13 @@ type poisonApplySM struct {
 }
 
 func (p *poisonApplySM) Update(_ context.Context, entries []sm.Entry, results []sm.Result) error {
+	p.applies.Add(int64(len(entries)))
 	for i := range entries {
-		p.applies.Add(1)
 		if bytes.Equal(entries[i].Cmd, poisonCmd) {
 			p.poisonApplies.Add(1)
 			// A test that needs a read PENDING ACROSS the halt parks the
 			// poison apply here: the entry is committed (so a later read
-			// index lands past it) but not yet failed, and the read waits
+			// index lands at or past it) but not yet failed, and the read waits
 			// on lastApplied, which this entry will never advance.
 			if p.holdPoison != nil {
 				if p.poisonHeld != nil {
@@ -150,17 +151,16 @@ func TestApplyFailureFailsTheShardWithoutRetrying(t *testing.T) {
 	}{
 		{
 			// A returned error becomes *engine.ApplyError, which carries no Is
-			// method and is therefore NOT remapped: the caller receives the
-			// state machine's own error, wrapped.
+			// method and therefore does NOT match ErrShardFailed: the caller
+			// receives the state machine's own error, wrapped.
 			name:          "Update returns an error",
 			panicOnPoison: false,
 			wantErr:       errPoisonedApply,
 		},
 		{
 			// A panic becomes *engine.SMPanicError, whose Is method matches
-			// engine.ErrShardFailed; Host.translateProposalError maps that onto
-			// the public ErrShardFailed. This is the only path by which a caller
-			// outside the module sees the public sentinel.
+			// engine.ErrShardFailed, which the public ErrShardFailed is;
+			// Host.translateProposalError passes it through unchanged.
 			name:          "Update panics",
 			panicOnPoison: true,
 			wantErr:       ErrShardFailed,
@@ -352,17 +352,19 @@ func TestProposalsAfterTheLatchAreRefusedImmediately(t *testing.T) {
 // shard never applies again — so without the gate a SyncRead against a latched
 // shard would be accepted, confirmed by a leader that is still perfectly
 // healthy, and then wait for an apply that cannot come, returning at the
-// caller's deadline with ErrTimeout (5m6s under the default). That message
+// caller's deadline with ErrTimeout (without a deadline, after the default five
+// minutes plus up to one sweep interval). That message
 // points at consensus, the network or a lost leader; the cause is an Apply
 // that failed earlier, on a healthy key, on the same replica.
 //
-// Both tests assert on LATENCY and not only on the error, for the reason the
-// issue gives: a message-only assertion passes against the old behaviour right
+// The read tests assert on LATENCY and not only on the error: a message-only
+// assertion passes against the old behaviour right
 // up until the deadline expires. The budget-fraction bound is what fails
 // decisively if the read goes back to waiting out its deadline.
 
 // latchTheShard trips the failure latch on shard 1 through a poisoned
-// proposal and waits for the host to report it. Shared by the two read tests.
+// proposal and waits for the host to report it. Shared with
+// host_leader_ready_test.go.
 func latchTheShard(t *testing.T, h *Host, failed <-chan config.ShardFailedInfo) {
 	t.Helper()
 	trip, cancelTrip := context.WithTimeout(context.Background(), 10*time.Second)
@@ -478,7 +480,7 @@ func TestReadsAfterTheLatchAreRefusedImmediately(t *testing.T) {
 // before the poison committed, its read index already applied, returning nil
 // and proving nothing. So the state machine parks on the poison entry, the
 // test issues its read once the park is confirmed (the entry is committed, so
-// the read index lands past it and cannot be satisfied), and only then
+// the read index lands at or past it and cannot be satisfied), and only then
 // releases the apply to fail.
 func TestPendingReadsAreFailedWhenTheLatchTrips(t *testing.T) {
 	h, machine, failed := newLatchableHost(t)
@@ -496,8 +498,8 @@ func TestPendingReadsAreFailedWhenTheLatchTrips(t *testing.T) {
 		t.Fatal("the poison apply never parked; the proposal did not commit")
 	}
 
-	// Now the read: its read index is past the parked entry, so it can
-	// complete only when lastApplied advances past the poison — which it
+	// Now the read: its read index is at or past the parked entry, so it can
+	// complete only when lastApplied reaches the poison — which it
 	// never will.
 	readCtx, cancelRead := context.WithTimeout(context.Background(), budget)
 	defer cancelRead()
@@ -1397,8 +1399,8 @@ func (h exitingLogHandler) Handle(context.Context, slog.Record) error {
 func (h exitingLogHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
 func (h exitingLogHandler) WithGroup(string) slog.Handler      { return h }
 
-// TestShardHaltFailsPendingRequestsBeforeLogging: OnShardFailed logged the
-// halt before failing the shard's pending requests, so a slog handler that panicked or called runtime.Goexit stranded every one of them.
+// TestShardHaltFailsPendingRequestsBeforeLogging: OnShardFailed fails the
+// shard's pending requests before it logs the halt, so a slog handler that panics or calls runtime.Goexit strands none of them.
 // The requests are failed first; the diagnostic follows, contained.
 func TestShardHaltFailsPendingRequestsBeforeLogging(t *testing.T) {
 	for exitName, exit := range map[string]func(){

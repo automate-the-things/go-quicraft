@@ -26,7 +26,7 @@ import (
 // an Entry.Cmd and COMMITTED, so if MarshalTo emitted this payload, an
 // over-length operator-supplied address would produce a committed entry every
 // replica then faulted on
-// (peer.applyMembershipEntry -> ErrCorruptConfigEntry). The buffer for the read
+// (Peer.applyConfigEntry -> ErrCorruptConfigEntry). The buffer for the read
 // half is therefore built by hand rather than by marshaling, because the encoder
 // refuses to produce it — which is the point.
 func TestConfigChangeAddressTooLong(t *testing.T) {

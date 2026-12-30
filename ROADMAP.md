@@ -27,8 +27,6 @@ model or client of its own ([SPEC](docs/SPEC.md#boundaries)).
 
 ## Complete
 
-- **multi-group-host** — many Raft shards in one process, each with its own configuration — [0.1.0-alpha](CHANGELOG.md) — done
-- **raft-consensus** — election, replication, PreVote, CheckQuorum, leadership transfer; step, commit and apply workers — [0.1.0-alpha](CHANGELOG.md) — done
 - **lease-read** — linearizable reads without a heartbeat round while a lease is valid — [0.1.0-alpha](CHANGELOG.md) — done
 - **read-index-readiness** — a ReadIndex read a new leader cannot serve yet returns `ErrReadIndexNotReady` instead of waiting — [0.22.0-alpha](../../releases/tag/v0.22.0-alpha), [0.23.0-alpha](../../releases/tag/v0.23.0-alpha) — done
 - **heartbeat-under-fsync** — a follower answers a Heartbeat during an in-flight WAL fsync when its hard state and log are unchanged — [0.24.0-alpha](../../releases/tag/v0.24.0-alpha) — done
@@ -47,8 +45,6 @@ model or client of its own ([SPEC](docs/SPEC.md#boundaries)).
 - **client-sessions** — at-most-once proposal delivery — [0.1.0-alpha](CHANGELOG.md) — done
 - **write-batching** — `pkg/batch` and `pkg/writemode` — [CHANGELOG](CHANGELOG.md) — done
 - **execute-on-leader** — `Host.ExecuteOnLeader` — [0.21.0-rc.1](../../releases/tag/v0.21.0-rc.1) — done
-- **seal-barrier** — at-rest encryption, epoch rotation, sealed shards refuse with `ErrBarrierSealed` — [0.1.0-alpha](CHANGELOG.md), [0.21.0-rc.2](../../releases/tag/v0.21.0-rc.2) — done
-- **shard-pause** — `Host.PauseShard` and `Host.ResumeShard`, so an embedder can seal a loaded shard at runtime — [0.22.0-alpha](../../releases/tag/v0.22.0-alpha) — done
 - **shamir-primitive** — the GF(2^8) split/combine primitive; share values in protected memory — [0.4.0-alpha](../../releases/tag/v0.4.0-alpha), [0.7.0-alpha](../../releases/tag/v0.7.0-alpha) — done
 - **memory-enclave** — key material in go-enclave locked memory — [0.11.0-alpha](../../releases/tag/v0.11.0-alpha) — done
 - **observability** — metrics, logging and event notifications — [0.1.0-alpha](CHANGELOG.md) — done
@@ -58,7 +54,6 @@ model or client of its own ([SPEC](docs/SPEC.md#boundaries)).
 - **clusterproof-harness** — three replicas as separate processes, killed at random under load, lose no acknowledged write — [#1301](../../issues/1301) — done
 - **clusterproof-ci** — CI runs that harness on `main` and on the pull requests that touch what it covers — [#1302](../../issues/1302) — done
 - **durable-by-default** — with the defaults a write is acknowledged only after a quorum has fsynced it — [#1303](../../issues/1303) — done
-- **release** — the public-releasability gate, the release recipe and automatic `-alpha` pre-releases — [0.16.0-alpha](../../releases/tag/v0.16.0-alpha), [#1720](../../issues/1720) — done
 - **v1.0.0-hardening** — review fixes on the multi-group host and the Dragonboat compatibility layer — [#1150](../../issues/1150) — done
 
 ## Now
@@ -70,6 +65,11 @@ The open rows of the `v1.0.0 release candidate` milestone, in order:
 - **rolling-upgrade-proof** — the two-build upgrade test gates transport, wire-type and version-switch changes and each release candidate — [#1465](../../issues/1465) — open
 - **consensus-fault-evidence** — linearizability checked against live replicas under network faults, membership changes, snapshot recovery and transfer — [#1466](../../issues/1466) — open
 - **relocate-replica** — a stopped replica continues under another data directory with the same replica ID, identity and membership; it adds a log record type, so it lands before the formats freeze — [#1706](../../issues/1706) — open
+- **release** — the releasability gate and automatic `-alpha` pre-releases are on main; left: a candidate is signed in a job of its own ([#1961](../../issues/1961)), and alphas keep their `v1.0.N-alpha` numbers when a candidate is tagged — [#1720](../../issues/1720) — open
+- **multi-group-host** — a failed shard reports no leader and no follower progress, as a paused one does — [#2019](../../issues/2019) — open
+- **raft-consensus** — the saved mark of the in-memory log never falls behind its first entry — [#1964](../../issues/1964) — open
+- **seal-barrier** — the review points left on the verified-epoch hook and the log records of a key rotation — [#1659](../../issues/1659) — open
+- **shard-pause** — a snapshot recovery refused only because the barrier is sealed is not counted as a failed attempt — [#2020](../../issues/2020) — open
 
 Also open, outside that milestone:
 
@@ -77,14 +77,11 @@ Also open, outside that milestone:
 - **sbom** — a signed CycloneDX SBOM for each released artifact, and a licence check on every pull request — [#1721](../../issues/1721) — open
 - **docs-match-main** — the documentation describes what `main` does today — [#1740](../../issues/1740) — open
 
-Open work on shipped rows:
+Further open work on rows named above:
 
 - `raft-consensus`, `membership-changes`, `campaign-config-current` — membership changes follow thesis section 4.1 with its author's correction: votes by term and log, a configuration in effect on append — [#2041](../../issues/2041) — open; two of its slices wait for slices of `lost-log-replica`
 - `log-storage` — each new segment names the segment before it and where that one ended — [#1463](../../issues/1463) — open; slice `segment-link` of `lost-log-replica`'s plan
 - `quic-transport`, `seal-barrier` — TLS, QUIC, certificate and revocation checks and the barrier follow the current text of each pinned standard; the references index names its updates and errata — [#2042](../../issues/2042) — open
-- `seal-barrier` — the program is told the new epoch after every finished key rotation — [#1659](../../issues/1659) — open
-- `shard-pause` — a snapshot recovery refused only because the barrier is sealed is not counted as a failed attempt — [#2020](../../issues/2020) — open
-- `release` — alphas keep their `v1.0.N-alpha` numbers when a candidate is tagged — [#1720](../../issues/1720) — open
 
 ## Next
 
@@ -93,6 +90,7 @@ No SPEC feature is next.
 ## Later
 
 - **pre-handshake-admission** — a host's admission check asked for every inbound connection before the TLS handshake; consumer go-quicbaas, through go-qrdb — [#2087](../../issues/2087) — open
+- **member-admission** — an embedder's optional checks decide what a member may propose through another host and which members may lead; additive, nothing released changes; consumer go-qrdb — [#2360](../../issues/2360), [plan](docs/plans/2360.md) — open
 - **pq-peer-auth** — the peer-verification exchange gains a second proof version for a hook whose proof is an RFC 9261 exported authenticator; additive, nothing released changes — [#1944](../../issues/1944) — open
 - **seal-algorithm-parameters** — the barrier records the algorithm and the costs of every construction and reads them back; key rotation can move data to another cipher; an earlier candidate's data directory opens unchanged — [#2028](../../issues/2028), [plan](docs/plans/2028.md) — open
 
@@ -104,6 +102,6 @@ No SPEC feature is future.
 
 ## Dependencies
 
-- Up: go-enclave. [`go.mod`](go.mod) requires v0.13.24-alpha; v1.1.0 needs a public release of it.
+- Up: go-enclave. [`go.mod`](go.mod) requires v0.13.87-alpha; v1.1.0 needs a public release of it.
 - Down: go-qrdb. Its `go.mod` is the source of truth for the go-quicraft version it uses.
 - Standards watch: draft-irtf-cfrg-xchacha, pinned at -03 (`AlgXChaCha20Poly1305`) — [pkg/seal](pkg/seal); copy in [docs/references/](docs/references/README.md)

@@ -83,7 +83,7 @@ func TestMembershipAddressTooLong(t *testing.T) {
 			"committed at log index 1", err)
 	}
 
-	// Hand-built v5 section: the fixed region, then an Addresses map whose one
+	// Hand-built section: the fixed region, then an Addresses map whose one
 	// value is over the limit. Everything after it is unreachable, so it is
 	// omitted; the decoder must fail before it gets there.
 	raw := make([]byte, membershipFixedSize+4+8+4+len(longAddr))
@@ -146,8 +146,8 @@ func assertMembershipEqual(t *testing.T, want, got *Membership) {
 	assertBoolMapEqual(t, "Removed", want.Removed, got.Removed)
 	// The two authorization maps are compared here for the same reason the
 	// session policy is: a codec that drops either does not fail, it silently
-	// changes who this shard authorizes. Identities is the receive-side quorum
-	// gate's only input where it is present; RemovedIdentities is the half of
+	// changes who this shard authorizes. Identities is what the receive-side
+	// gate binds a member's sender ID to; RemovedIdentities is the half of
 	// the removal deny-list a removed replica cannot evade by renaming itself.
 	assertStringMapEqual(t, "Identities", want.Identities, got.Identities)
 	assertStringMapEqual(t, "RemovedIdentities", want.RemovedIdentities, got.RemovedIdentities)

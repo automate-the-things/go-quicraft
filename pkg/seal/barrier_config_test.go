@@ -50,7 +50,8 @@ func TestDefaultBarrierConfig(t *testing.T) {
 
 // TestDefaultBarrierConfig_DeploymentID verifies that the provided DeploymentID
 // is correctly passed through to the returned config.
-// TestBarrierConfig_Validate verifies that a valid config returns nil error.
+// TestBarrierConfig_Validate verifies that a valid config returns nil error,
+// and that in FIPS mode a registered ChaCha20 algorithm is refused instead.
 func TestBarrierConfig_Validate(t *testing.T) {
 	for _, tt := range knownAlgorithms {
 		t.Run(tt.name, func(t *testing.T) {
@@ -60,6 +61,13 @@ func TestBarrierConfig_Validate(t *testing.T) {
 				NonceTracking: BoolPtr(true),
 			}
 			err := cfg.Validate()
+			chacha := tt.alg == AlgChaCha20Poly1305 || tt.alg == AlgXChaCha20Poly1305
+			if chacha && FIPSEnabled() {
+				if !errors.Is(err, ErrAlgorithmNotFIPSApproved) {
+					t.Fatalf("Validate() in FIPS mode = %v, want ErrAlgorithmNotFIPSApproved", err)
+				}
+				return
+			}
 			if err != nil {
 				t.Fatalf("validate() failed for valid config: %v", err)
 			}

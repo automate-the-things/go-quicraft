@@ -34,11 +34,10 @@ import (
 // disk with nothing anywhere to say so. The counter is the observable a monitor
 // can alert on; the WARN is what an operator reading logs sees.
 // The failure is injected through sweepRemove rather than by chmod-ing the
-// directory. A chmod does not stop root, and the CI container runs the suite
-// as root, so the permission-based version of this test SKIPPED there — which
-// is precisely the environment the regression would ship from. The injected
-// error is the same EACCES a read-only mount produces, and the assertion is
-// unchanged: the sweeper must count and log what it could not reclaim.
+// directory. A chmod does not stop root, so a permission-based version of this
+// test would prove nothing where the suite runs as root. The injected
+// error is the EACCES a permissions or ownership change produces, and the
+// assertion is that the sweeper counts what it could not reclaim.
 func TestSweepStaleDecryptTmp_FailureIsReported(t *testing.T) {
 	dir := t.TempDir()
 	orphan := filepath.Join(dir, ".send-decrypt-abc.tmp")
@@ -75,9 +74,8 @@ func TestSweepStaleDecryptTmp_FailureIsReported(t *testing.T) {
 // operational state as a failed removal and must be reported the same way.
 // The unlistable path is a REGULAR FILE where a directory was expected, not a
 // chmod 000 directory. ENOTDIR is refused for root as well, so this exercises
-// the branch in every environment; the chmod version skipped under the CI
-// container's root user, leaving the reporting path unverified exactly where
-// it ships from. Operationally the two are the same class of fault — the sweep
+// the branch in every environment; a chmod version would not reach it where
+// the suite runs as root. Operationally the two are the same class of fault — the sweep
 // cannot look, so whether a plaintext copy is sitting there is unknown — and
 // the sweeper must report both the same way.
 func TestSweepStaleDecryptTmp_UnreadableDirectoryIsReported(t *testing.T) {
@@ -142,8 +140,8 @@ func TestRecoverSnapshot_SweepsEveryRetainedSnapshotDirectory(t *testing.T) {
 		t.Fatalf("write stale metadata: %v", err)
 	}
 
-	// The directory recovery WILL read from, with its own orphan so the
-	// single-directory sweep is exercised too.
+	// The directory recovery WILL read from, with its own orphan, which
+	// must be reclaimed too (the tree sweep covers this directory as well).
 	recoverDir := snapshotSaveDir(baseDir, shardID, replicaID, 100)
 	if err := os.MkdirAll(recoverDir, 0o750); err != nil {
 		t.Fatalf("mkdir recover dir: %v", err)

@@ -17,9 +17,9 @@ func TestStampSealedStateMACLetsAnEmbedderRewrapTheRootKey(t *testing.T) {
 	ctx := context.Background()
 	b, strategy := testInitializedBarrier(t)
 
-	// What an embedder's re-wrap produces: the previous metadata carried
-	// forward onto a blob whose ciphertext and strategy fields are new, and
-	// whose MAC is therefore absent.
+	// Stands in for an embedder's re-wrap: the previous metadata carried
+	// forward onto a blob whose MAC is absent. The ciphertext and strategy
+	// fields are the original ones here; a real re-wrap replaces them.
 	existing := b.SealedRootKeyData()
 	if existing == nil {
 		t.Fatal("an initialized barrier must expose its sealed state")
@@ -102,8 +102,8 @@ func TestStampSealedStateMACRejectsNil(t *testing.T) {
 }
 
 // TestStampSealedStateMACWithRootKeyStampsForALaterUnseal covers the import
-// case: a blob assembled and stamped with a key in hand, with no barrier
-// unsealed at the time, must authenticate when a barrier opens it later.
+// case: a blob stamped with a key in hand, by a function that is given no
+// barrier, must authenticate when a barrier opens it later.
 func TestStampSealedStateMACWithRootKeyStampsForALaterUnseal(t *testing.T) {
 	ctx := context.Background()
 	b, strategy := testInitializedBarrier(t)

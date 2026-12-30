@@ -71,7 +71,7 @@ func assertTransportHostServesShard(t *testing.T, h *Host) {
 }
 
 // TestNewHost_TransportEnabledWithBarrierAndMetrics exercises the default
-// production wiring that every other test in this package opts out of: a real
+// production wiring that most other tests in this package opt out of: a real
 // QUIC transport, a host-wide at-rest barrier, and a metrics collector. It
 // asserts the transport is created and started, and that a shard on this host
 // can elect, commit, and serve reads through the fully wired pipeline.

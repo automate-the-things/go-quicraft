@@ -37,10 +37,11 @@ import (
 // would land one level ABOVE the canonical tree, invisible to
 // listSnapshotDirs. Two consequences, both serious:
 //
-//  1. The DEK purge floor is computed by SCANNING snapshot directories, not
-//     from LogDB records. An invisible snapshot contributes no floor, so
+//  1. A LOADED shard's part of the DEK purge floor is computed by SCANNING
+//     its snapshot directories, not from its LogDB record. Once the shard
+//     runs, an invisible snapshot contributes no floor, so
 //     PurgeEpochsBefore legitimately drops the DEK the imported snapshot was
-//     re-encrypted under and StartShard then fails closed on an undecryptable
+//     encrypted under and the next StartShard fails closed on an undecryptable
 //     artifact — for a disaster-recovery restore, total loss.
 //  2. Snapshot GC never enumerates the directory, so every import leaks.
 //
@@ -79,8 +80,8 @@ func TestImportSnapshot_ReachesDEKPurgeFloorAndGC(t *testing.T) {
 			if tt.dataDir {
 				shardCfg.DataDir = t.TempDir()
 			}
-			// The shard was never started on this host, so there is no
-			// bootstrap record to discover the layout from: the caller has to
+			// The LogDB lists the replica but holds no bootstrap record
+			// for it to discover the layout from: the caller has to
 			// state it, and ImportSnapshot fails closed if it does not.
 			opts := []ImportOption{WithImportDataDir(shardCfg.DataDir)}
 
@@ -153,7 +154,8 @@ func TestImportSnapshot_ReachesDEKPurgeFloorAndGC(t *testing.T) {
 // TestImportSnapshot_WritesEpochMetadata pins the metadata the purge-floor scan
 // reads the epoch from. An artifact with no snapshot.meta beside it is treated
 // as sealed at an unknown epoch, so an import that writes no metadata does not
-// lose its DEK: it blocks every DEK purge for as long as the artifact stays.
+// lose its DEK: it blocks the DEK purges of the barrier its shard uses, while
+// the shard is loaded and the artifact stays.
 func TestImportSnapshot_WritesEpochMetadata(t *testing.T) {
 	const shardID, replicaID uint64 = 8, 1
 
@@ -204,7 +206,7 @@ func readSnapshotMetaFields(t *testing.T, dir string) (epoch, index, term uint64
 	if err != nil {
 		t.Fatalf("snapshot.meta unreadable in %s: %v (the purge-floor scan treats an "+
 			"artifact with no snapshot.meta as sealed at an unknown epoch and "+
-			"refuses every DEK purge)", dir, err)
+			"refuses the DEK purges of the shard's barrier)", dir, err)
 	}
 	meta, parseErr := engine.ParseSnapshotMeta(data)
 	if parseErr != nil {
@@ -220,17 +222,14 @@ func readSnapshotMetaFields(t *testing.T, dir string) (epoch, index, term uint64
 
 // The DataDir layout must be DISCOVERED, not declared.
 //
-// WithImportDataDir was documented as required whenever Config.DataDir is
-// non-empty, but nothing validated it and ImportSnapshot could not detect the
-// omission. Omitting it wrote the artifact under NodeHostDir while StartShard
-// pointed the shard's SnapshotDir at DataDir/shard-N, so listSnapshotDirs
-// never enumerated it: the artifact contributed no floor to the DEK purge and
-// the next PurgeEpochsBefore destroyed the key it needed. That is exactly the
-// bug TestImportSnapshot_ReachesDEKPurgeFloorAndGC covers, still live, behind
-// a silent caller opt-in.
+// An artifact written under NodeHostDir while StartShard points the shard's
+// SnapshotDir at DataDir/shard-N is never enumerated by listSnapshotDirs: it
+// contributes no floor to the DEK purge of the running shard, the failure
+// TestImportSnapshot_ReachesDEKPurgeFloorAndGC covers.
 //
-// StartShard now records Config.DataDir in the shard's LogDB bootstrap record,
-// so an import of a shard this host has started resolves the layout itself.
+// StartShard records Config.DataDir in the shard's LogDB bootstrap record, so
+// an import of a shard this host has started resolves the layout itself,
+// without WithImportDataDir.
 func TestImportSnapshot_DiscoversDataDirFromBootstrapRecord(t *testing.T) {
 	const shardID, replicaID uint64 = 41, 1
 	dataDir := t.TempDir()
@@ -394,8 +393,8 @@ func TestStartShard_BootstrapRecordStatesDataDir(t *testing.T) {
 	}
 }
 
-// A shard with NO bootstrap record (started with join=true, or restored onto a
-// host that has never run it) cannot have its layout discovered. The import
+// A shard the LogDB lists with NO bootstrap record (a replica that joined before
+// StartShard recorded joins) cannot have its layout discovered. The import
 // must fail closed rather than assume NodeHostDir: assuming wrongly is silent
 // and destroys the DEK.
 func TestImportSnapshot_FailsClosedWhenLayoutIsUnknown(t *testing.T) {

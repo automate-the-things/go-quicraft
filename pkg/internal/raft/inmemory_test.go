@@ -524,7 +524,7 @@ func TestInMemory_NewEntrySlice_LargeInput(t *testing.T) {
 
 // TestInMemory_AppliedLogTo_NoCompactionBelowThreshold verifies that applying
 // entries one-at-a-time does NOT trigger a reallocation when the wasted prefix
-// is below entrySliceSize and below the live entry count.
+// is below entrySliceSize and below twice the live entry count.
 func TestInMemory_AppliedLogTo_NoCompactionBelowThreshold(t *testing.T) {
 	im := newInMemory(0)
 	// Merge 1024 entries so the backing array is allocated once.
@@ -533,7 +533,7 @@ func TestInMemory_AppliedLogTo_NoCompactionBelowThreshold(t *testing.T) {
 
 	// Apply 100 entries one-at-a-time. wastedPrefix should accumulate
 	// but no compaction should occur because 100 < 512 (entrySliceSize)
-	// and 100 < 924 (remaining live entries).
+	// and 100 < 2*924 (twice the remaining live entries).
 	for i := uint64(1); i <= 100; i++ {
 		im.appliedLogTo(i)
 	}
@@ -546,7 +546,7 @@ func TestInMemory_AppliedLogTo_NoCompactionBelowThreshold(t *testing.T) {
 	}
 	// No reallocation occurred: the slice was resliced forward inside the
 	// ORIGINAL backing array, so its first element is the original array's
-	// 100th. A compaction would have copied the live entries into a fresh
+	// element at offset 100. A compaction would have copied the live entries into a fresh
 	// allocation and this identity would not hold.
 	if &im.entries[0] != &initial[100] {
 		t.Fatal("entries were reallocated; appliedLogTo compacted below the threshold")
@@ -761,8 +761,9 @@ func TestInMemory_AppliedLogTo_NoCompactWhenFewEntriesRemain(t *testing.T) {
 
 // TestAppliedLogToNoPathologicalResize verifies that the sequential
 // propose hot path (merge batch, apply one-at-a-time) does not trigger
-// resize on every single apply call. Compaction should only occur once
-// per entrySliceSize (512) accumulated waste, not on every apply.
+// resize on every single apply call. The waste should only be reset by a
+// compaction at entrySliceSize (512) or more dropped slots, or by the release
+// of a drained log, not on every apply.
 func TestAppliedLogToNoPathologicalResize(t *testing.T) {
 	im := newInMemory(0)
 
@@ -770,15 +771,18 @@ func TestAppliedLogToNoPathologicalResize(t *testing.T) {
 	total := uint64(entrySliceSize)
 	im.merge(makeEntries(1, total+1, 1))
 
-	// Track compaction events by monitoring wastedPrefix resets.
+	// Track compaction events by monitoring wastedPrefix resets. The release
+	// of a drained log resets it too and is counted.
 	compactions := 0
 	nextIndex := total + 1
 
-	// Run 3 full cycles of entrySliceSize applies. Each cycle:
-	// - Merge entrySliceSize entries (one batch)
-	// - Apply them one at a time
-	// Compaction should trigger exactly once per cycle (when
-	// wastedPrefix reaches entrySliceSize), not on every apply.
+	// Run 3 cycles that each merge entrySliceSize entries (one batch):
+	// - The first applies the seeded entries one at a time. The waste reaches
+	//   entrySliceSize but not twice the live entries, so nothing is compacted.
+	// - The second starts at the first entry of its own batch, so its first
+	//   apply also covers the batch before it and compacts; its last apply
+	//   drains the log.
+	// - The third starts past the last index and applies nothing.
 	for cycle := 0; cycle < 3; cycle++ {
 		im.merge(makeEntries(nextIndex, nextIndex+total, 1))
 
@@ -801,9 +805,9 @@ func TestAppliedLogToNoPathologicalResize(t *testing.T) {
 		nextIndex += total
 	}
 
-	// With entrySliceSize=512 and 3 cycles of 512 applies each (1536
-	// total applies), we expect at most a small number of compactions
-	// (roughly 1 per cycle), NOT 1536 compactions.
+	// With entrySliceSize=512 the first two cycles make 512 applies each
+	// (1024 total applies) and reset the waste twice. We allow a small
+	// number of resets, NOT one per apply.
 	if compactions > 6 {
 		t.Fatalf("expected at most 6 compactions over 1536 applies, got %d "+
 			"(pathological per-apply resize detected)", compactions)
@@ -818,7 +822,7 @@ func TestAppliedLogToNoPathologicalResize(t *testing.T) {
 func TestInMemory_WastedPrefix_ResetOnRestore(t *testing.T) {
 	im := newInMemory(0)
 	// Use 2000 entries and apply only 100 so wastedPrefix stays below both
-	// thresholds: 100 < 1900 (live) and 100 < 512 (entrySliceSize).
+	// thresholds: 100 < 2*1900 (twice live) and 100 < 512 (entrySliceSize).
 	im.merge(makeEntries(1, 2001, 1))
 	im.appliedLogTo(100)
 	if im.wastedPrefix == 0 {
@@ -916,8 +920,8 @@ func TestInMemory_Merge_AfterRestoreGap(t *testing.T) {
 }
 
 // TestInMemory_Merge_AfterRestoreGap_SavedToHigherThanNewEntries verifies
-// that the gap branch does not regress savedTo when it is already beyond
-// the new entries (should not happen in practice, but guards correctness).
+// that the gap branch resets savedTo when it is already beyond the new
+// entries (should not happen in practice, but guards correctness).
 func TestInMemory_Merge_AfterRestoreGap_SavedToHigherThanNewEntries(t *testing.T) {
 	im := newInMemory(0)
 	im.restore(proto.Snapshot{Index: 100, Term: 5})

@@ -31,11 +31,11 @@ import (
 )
 
 // ---------------------------------------------------------------------------
-// Two real hosts on QUIC, each on a wire window. On one window they elect
+// Real hosts on QUIC, each on a wire window. On one window they elect
 // and replicate. When one host emulates a build whose window excludes the
 // other's, neither side's traffic is admitted, no leader is elected, and the
-// Raft layer refuses the peer's messages with a *WireVersionMismatchError
-// naming both versions.
+// transport refuses the peer's traffic, which the host records as a
+// *WireVersionMismatchError naming both versions.
 // ---------------------------------------------------------------------------
 
 // farBuildWire is a build two wire versions ahead: its window shares no

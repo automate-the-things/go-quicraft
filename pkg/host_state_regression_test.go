@@ -224,9 +224,9 @@ func TestRecoverLogReader_StatFailureFailsClosed(t *testing.T) {
 
 // TestImportSnapshot_StatFailureFailsClosed asserts the same fail-closed rule
 // on the import path: a FileSize of 0 recorded for a directory that does hold a
-// real snapshot.dat makes this replica stream a metadata-only snapshot once it
-// becomes leader. The staging directory must be discarded so the operator can
-// retry the restore.
+// real snapshot.dat disagrees with the artifact, so this replica cannot send
+// the snapshot once it becomes leader. The staging directory must be discarded
+// so the operator can retry the restore.
 func TestImportSnapshot_StatFailureFailsClosed(t *testing.T) {
 	const shardID, replicaID uint64 = 7, 3
 	const index uint64 = 900

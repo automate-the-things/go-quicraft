@@ -79,8 +79,8 @@ const (
 	killChildWait = 2 * time.Minute
 
 	// killRestartElectionRTT is the cluster case's election timeout in RTTs
-	// (testRTTMillisecond each, so 6s). These hosts fsync the WAL, and the
-	// stalls recorded at testHostConfig (2.5-4.6s for one fdatasync on a
+	// (testRTTMillisecond each, so 6s at the default tick). These hosts fsync the WAL, and the
+	// stalls recorded at walSyncRTTMillisecond (2.5-4.6s for one fdatasync on a
 	// contended disk) must fit inside one election timeout or no candidate
 	// can persist its vote in time.
 	killRestartElectionRTT  = 120
@@ -166,7 +166,8 @@ func killChildDie(format string, args ...any) {
 // the child to freeze its ack record: a proposal that returns after the
 // freeze is never recorded as acknowledged, so the recorded ack set is
 // closed. The proposers keep submitting fresh keys after the freeze, so the
-// WAL stays busy until the SIGKILL.
+// WAL stays busy until the SIGKILL or, in batch mode, until killWALBarrier
+// holds a write.
 type killProposers struct {
 	mu     sync.Mutex
 	frozen bool
@@ -878,10 +879,6 @@ func singleReplicaSpec(t *testing.T, mode string) killChildSpec {
 	}
 }
 
-// verifySingleReplicaRestart reopens the killed child's directories in this
-// process and checks every acknowledged key reads back with its value, and
-// that every other key the state machine holds (a proposal in flight at the
-// kill) carries its own value.
 // killReadBack reads key linearizably from the restarted single replica,
 // retrying while the new leader has not yet committed an entry in its term
 // (ReadIndex is refused until then).
@@ -899,6 +896,10 @@ func killReadBack(h *quicraft.Host, key string) (interface{}, error) {
 	}
 }
 
+// verifySingleReplicaRestart reopens the killed child's directories in this
+// process and checks every acknowledged key reads back with its value, and
+// that every other key the state machine holds (a proposal in flight at the
+// kill) carries its own value.
 func verifySingleReplicaRestart(t *testing.T, spec killChildSpec, acked map[string]string) {
 	t.Helper()
 	if len(acked) == 0 {
@@ -1111,7 +1112,8 @@ func killLeaderID(c *testCluster) uint64 {
 }
 
 // killMoveLeaderToChild tries to move leadership to replica 3 (the child)
-// and reports the role it holds when it is killed.
+// and reports the role it was last seen in: "follower" if it does not lead
+// within the time limit.
 func killMoveLeaderToChild(t *testing.T, c *testCluster) string {
 	t.Helper()
 	const child = 3

@@ -23,11 +23,8 @@ import (
 // peer from advertising a ChunkSize header that disagrees with the payload it
 // actually sent.
 //
-// The guard had NO test anywhere in the repository — neutering it left the
-// whole package suite green — while the decoder's own comment states that
-// consumers must not trust the header for allocation or offset math. Twenty of
-// the twenty-five mutations run against this package were killed, which is why
-// this one stood out.
+// The check applies to a non-zero ChunkSize only: zero means unspecified, and
+// the length of Data is authoritative.
 func TestSnapshotChunkRejectsChunkSizeMismatch(t *testing.T) {
 	sc := SnapshotChunk{BinVer: WireVersion, ChunkSize: 4, Data: []byte("data")}
 	buf := make([]byte, sc.Size())
