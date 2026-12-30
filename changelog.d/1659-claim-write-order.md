@@ -22,9 +22,11 @@
 - The text of a `VerifiedEpochHook` error and of a `StatePersistError` that the
   barrier returns is built once, before the call returns and after the lock is
   released, so several goroutines may read the returned error at the same time. A
-  barrier builds one such text at a time. A call that waits longer than a second
-  for its turn, for example because an `Error` method rotates the same barrier,
-  gives the type of the error instead of its text. An `Error` method that panics
+  barrier builds one such text, or writes one log record that holds an error of
+  the embedder's code, at a time. A call that waits longer than a second for its
+  turn, for example because an `Error` method rotates the same barrier, gives the
+  type of the error instead: in place of its text, or in the record, which is
+  still written. An `Error` method that panics
   does not change how the call ends. A `StatePersistError` built elsewhere formats
   its cause at every call, as before. (#1659)
 - `Barrier.Initialize`, `Unseal`, `Seal`, `PurgeEpochsBefore` and
@@ -39,14 +41,21 @@
   `error_type`. The record of a restart rotation refused because the set of known
   epochs is full also holds their number, under `known_epochs`. (#1659)
 - The records of a backoff state that was not persisted (`error`) and of a barrier
-  superseded by another loader (`open_error`) hold the text of the error, or its
-  `slog.LogValuer` form when it has one. The record of a delegated encryptor that
-  fails the AAD probe (`error`) holds the text of the probe's error, with that
-  form in place of its cause. (#1659)
-- The warning about a refused release of a key is written on another goroutine
-  too, by every operation of the barrier, with the same limit. It holds the error
-  itself, under `error`. A log handler cannot block the release or replace a panic
-  with its own. (#1659)
+  superseded by another loader (`open_error`) hold the error itself, so a
+  `ReplaceAttr` function can recognise it by type. The record of a delegated
+  encryptor that fails the AAD probe (`error`) holds the `*AADBindingProbeError`;
+  a cause with a `slog.LogValuer` form shows that form there. No method of these
+  errors is called for a level that is not enabled. (#1659)
+- The warning about a refused release of a key holds the error itself, under
+  `error`. In `Initialize`, `Unseal`, `Seal`, `PurgeEpochsBefore` and
+  `SetSealedRootKey` it is a record of the call and keeps its place among the
+  others. Every other operation writes it on another goroutine, with the limit
+  that applies to the records of `Rotate`. A log handler cannot block the release
+  or replace a panic with its own. (#1659)
+- A nil `*StatePersistError` that an injected key returns as its error is passed
+  on to the caller unchanged. (#1659)
+- **BREAKING, API** (#1659): a `StatePersistError` literal without field names no
+  longer compiles. Name `Op`, `Epoch` and `Err`.
 - Loading a blob without a failure time clears the time of an earlier failed
   `Unseal`, so the next claim does not store it. (#1659)
 - The documentation of `SupersededError.Observed` states both of its meanings:
