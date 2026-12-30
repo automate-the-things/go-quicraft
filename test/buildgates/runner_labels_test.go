@@ -32,6 +32,49 @@ import (
 // with the step's own reader.
 const runnerLabelsTests = "testdata/runner-labels-tests.py"
 
+// suiteTempDir makes the TMPDIR of one template test script and removes it when
+// the test ends. t.TempDir puts the full test name in the path, and a script
+// binds a Unix socket below its TMPDIR, whose path Linux limits to 107 bytes.
+func suiteTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "suite-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(dir); err != nil {
+			t.Errorf("remove the script's TMPDIR: %v", err)
+		}
+	})
+	return dir
+}
+
+// TestSuiteTempDir pins that each script's TMPDIR is its own, has a short name
+// without the test's name in it, and is gone when the test ends.
+func TestSuiteTempDir(t *testing.T) {
+	t.Parallel()
+	var a, b string
+	t.Run("made", func(t *testing.T) {
+		a, b = suiteTempDir(t), suiteTempDir(t)
+		if a == b {
+			t.Errorf("two scripts share %s", a)
+		}
+		for _, dir := range []string{a, b} {
+			if name := filepath.Base(dir); filepath.Dir(dir) != filepath.Clean(os.TempDir()) || len(name) > 20 || strings.Contains(name, "Test") {
+				t.Errorf("TMPDIR %s is not a short name directly in %s", dir, os.TempDir())
+			}
+			if info, err := os.Stat(dir); err != nil || !info.IsDir() {
+				t.Errorf("TMPDIR %s is no directory: %v", dir, err)
+			}
+		}
+	})
+	for _, dir := range []string{a, b} {
+		if _, err := os.Stat(dir); !os.IsNotExist(err) {
+			t.Errorf("TMPDIR %s is left after the test: %v", dir, err)
+		}
+	}
+}
+
 // runTemplateTests runs one of the CI template's python test scripts, with env
 // added to the process environment, and fails unless it exits 0 and reports
 // ALL PASS.
@@ -52,7 +95,7 @@ func runTemplateTests(t *testing.T, script string, env ...string) {
 	// __pycache__ in the checkout.
 	defer holdCommandSlot()()
 	cmd := exec.CommandContext(t.Context(), py, "-I", "-B", script)
-	cmd.Env = append(os.Environ(), append(env, "TMPDIR="+t.TempDir())...)
+	cmd.Env = append(os.Environ(), append(env, "TMPDIR="+suiteTempDir(t))...)
 	out, err := cmd.CombinedOutput()
 	if err != nil || !strings.Contains(string(out), "ALL PASS") {
 		t.Fatalf("%s: err %v, want exit 0 and ALL PASS; output:\n%s", script, err, out)
@@ -168,7 +211,7 @@ func TestRunnerTemplateScripts(t *testing.T) {
 			// /tmp, two runs of this package on one host read each other's
 			// (#2375).
 			t.Parallel()
-			tmp := t.TempDir()
+			tmp := suiteTempDir(t)
 			// -B: ci-v185-tests.py and ci-v186-tests.py import ci_data.py; no
 			// __pycache__ is left in the checkout.
 			args := append([]string{"-I", "-B"}, c...)
