@@ -195,7 +195,7 @@ func TestIntegrationImageHoldsNoInventory(t *testing.T) {
 func recordedImage(t *testing.T) (inventory, packages string) {
 	t.Helper()
 	dir := filepath.Join("testdata", "licences")
-	return readFile(t, filepath.Join(dir, "image.cdx.json")), readFile(t, filepath.Join(dir, "apk-installed"))
+	return readFile(t, filepath.Join(dir, "image-inventory.json")), readFile(t, filepath.Join(dir, "apk-installed"))
 }
 
 // recordedOrigins are the source packages of recordedImage by the Alpine
