@@ -1019,6 +1019,10 @@ func waitForLeaderReport(t *testing.T, h *Host, shardID uint64) {
 	}
 }
 
+// leaderReportLimit bounds one wait for a leader report of a single-member
+// shard. Three such waits in a row fit inside the 20 s context of a pause test.
+const leaderReportLimit = 5 * time.Second
+
 // waitForLeaderReportAfter waits until the host has handled the engine's report
 // that its replica leads the shard, read-ready, in a term above term. A test
 // that resumes a paused single-member shard reads term from the paused replica
@@ -1033,12 +1037,12 @@ func waitForLeaderReportAfter(t *testing.T, h *Host, shardID, term uint64) {
 	ns := testLoadNode(h, shardID)
 	var leaderID, viewTerm uint64
 	var isLeader, readReady bool
-	if !waitUntil(mustSucceedLimit, func() bool {
+	if !waitUntil(leaderReportLimit, func() bool {
 		leaderID, viewTerm, isLeader, readReady = ns.leaderTermReady()
 		return isLeader && readReady && viewTerm > term
 	}) {
 		t.Fatalf("shard %d: no report of a read-ready leader after term %d within %v; last view: leader %d, term %d, is leader %v, read-ready %v",
-			shardID, term, mustSucceedLimit, leaderID, viewTerm, isLeader, readReady)
+			shardID, term, leaderReportLimit, leaderID, viewTerm, isLeader, readReady)
 	}
 }
 
