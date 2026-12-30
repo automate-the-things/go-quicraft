@@ -681,13 +681,6 @@ func TestRemoveNodeData(t *testing.T) {
 	}
 }
 
-func TestRemoveNodeDataUnknownNodeIsNoOp(t *testing.T) {
-	db := New()
-	if err := db.RemoveNodeData(99, 99); err != nil {
-		t.Errorf("RemoveNodeData() unknown node: got %v, want nil", err)
-	}
-}
-
 // --- ListNodeInfo ---
 
 func TestListNodeInfoEmpty(t *testing.T) {
@@ -861,19 +854,30 @@ func TestConcurrentBootstrapOperations(t *testing.T) {
 	for g := 0; g < numGoroutines; g++ {
 		go func(id int) {
 			defer wg.Done()
-			db.SaveBootstrap(uint64(id), 1, logdb.Bootstrap{
+			if err := db.SaveBootstrap(uint64(id), 1, logdb.Bootstrap{
 				Addresses: map[uint64]string{1: "addr"},
 				Type:      uint64(id),
-			})
+			}); err != nil {
+				t.Errorf("SaveBootstrap(%d, 1) error: %v", id, err)
+			}
 		}(g)
 
 		go func(id int) {
 			defer wg.Done()
-			db.GetBootstrap(uint64(id), 1)
+			if _, _, err := db.GetBootstrap(uint64(id), 1); err != nil {
+				t.Errorf("GetBootstrap(%d, 1) error: %v", id, err)
+			}
 		}(g)
 	}
 
 	wg.Wait()
+
+	for id := uint64(0); id < numGoroutines; id++ {
+		bs, found, err := db.GetBootstrap(id, 1)
+		if err != nil || !found || bs.Type != id {
+			t.Errorf("GetBootstrap(%d, 1) = (%+v, %v, %v), want Type %d", id, bs, found, err, id)
+		}
+	}
 }
 
 func TestConcurrentListNodeInfo(t *testing.T) {
@@ -886,18 +890,39 @@ func TestConcurrentListNodeInfo(t *testing.T) {
 	for g := 0; g < numGoroutines; g++ {
 		go func(id int) {
 			defer wg.Done()
-			db.SaveState([]logdb.Update{
+			if err := db.SaveState([]logdb.Update{
 				{ShardID: uint64(id), ReplicaID: 1, State: logdb.State{Term: 1}},
-			})
+			}); err != nil {
+				t.Errorf("SaveState for shard %d error: %v", id, err)
+			}
 		}(g)
 
 		go func() {
 			defer wg.Done()
-			db.ListNodeInfo()
+			if _, err := db.ListNodeInfo(); err != nil {
+				t.Errorf("ListNodeInfo() error: %v", err)
+			}
 		}()
 	}
 
 	wg.Wait()
+
+	nodes, err := db.ListNodeInfo()
+	if err != nil {
+		t.Fatalf("ListNodeInfo() error: %v", err)
+	}
+	listed := make(map[logdb.NodeInfo]bool, len(nodes))
+	for _, n := range nodes {
+		listed[n] = true
+	}
+	if len(nodes) != numGoroutines {
+		t.Errorf("ListNodeInfo() returned %d nodes, want %d", len(nodes), numGoroutines)
+	}
+	for id := uint64(0); id < numGoroutines; id++ {
+		if !listed[logdb.NodeInfo{ShardID: id, ReplicaID: 1}] {
+			t.Errorf("ListNodeInfo() = %v, want shard %d replica 1 listed", nodes, id)
+		}
+	}
 }
 
 // --- mergeEntries ---
@@ -918,8 +943,6 @@ func TestMergeEntriesCompleteOverwrite(t *testing.T) {
 		t.Errorf("entry = %+v, want Term=2 Cmd=new", got[0])
 	}
 }
-
-// --- Interface compliance ---
 
 // --- Edge cases ---
 

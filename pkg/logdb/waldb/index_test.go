@@ -19,15 +19,28 @@ import (
 	"testing"
 )
 
+// Lookup returns the entry with the given Raft log index, and whether the
+// index holds one. Only the tests look up a single entry.
+func (idx *index) Lookup(raftIndex uint64) (indexEntry, bool) {
+	found := idx.Range(raftIndex, raftIndex+1)
+	if len(found) != 1 {
+		return indexEntry{}, false
+	}
+	return found[0], true
+}
+
+// indexLen returns the entry count Bounds reports.
+func indexLen(idx *index) int {
+	_, _, count := idx.Bounds()
+	return count
+}
+
 // TestEmptyIndex checks every accessor of a new index, and that an empty
 // Append and a Compact leave it empty.
 func TestEmptyIndex(t *testing.T) {
 	idx := newIndex()
-	if idx.Len() != 0 {
-		t.Fatalf("Len: got %d, want 0", idx.Len())
-	}
-	if _, ok := idx.First(); ok {
-		t.Fatal("First: got ok=true on empty index, want false")
+	if first, last, count := idx.Bounds(); first != (indexEntry{}) || last != (indexEntry{}) || count != 0 {
+		t.Fatalf("Bounds on empty: got %+v, %+v, %d, want zero entries and 0", first, last, count)
 	}
 	if _, ok := idx.Last(); ok {
 		t.Fatal("Last: got ok=true on empty index, want false")
@@ -40,13 +53,13 @@ func TestEmptyIndex(t *testing.T) {
 	}
 	idx.Append()
 	idx.Compact(100)
-	if idx.Len() != 0 {
-		t.Fatalf("Len after empty Append and Compact: got %d, want 0", idx.Len())
+	if indexLen(idx) != 0 {
+		t.Fatalf("Len after empty Append and Compact: got %d, want 0", indexLen(idx))
 	}
 }
 
 // TestAppendMultipleEntries checks a batch Append followed by single Appends
-// grows the index in order, with First and Last at the ends.
+// grows the index in order, with the first and last entries at the ends.
 func TestAppendMultipleEntries(t *testing.T) {
 	idx := newIndex()
 	idx.Append(
@@ -54,20 +67,20 @@ func TestAppendMultipleEntries(t *testing.T) {
 		indexEntry{Index: 2, Term: 2},
 		indexEntry{Index: 3, Term: 3},
 	)
-	if idx.Len() != 3 {
-		t.Fatalf("Len after batch Append: got %d, want 3", idx.Len())
+	if indexLen(idx) != 3 {
+		t.Fatalf("Len after batch Append: got %d, want 3", indexLen(idx))
 	}
 	for i := uint64(4); i <= 10; i++ {
 		idx.Append(indexEntry{Index: i, Term: i, SegmentID: 0, Offset: int64(i * 64), Size: 64})
 	}
 
-	if idx.Len() != 10 {
-		t.Fatalf("Len: got %d, want 10", idx.Len())
+	if indexLen(idx) != 10 {
+		t.Fatalf("Len: got %d, want 10", indexLen(idx))
 	}
 
-	first, ok := idx.First()
-	if !ok || first.Index != 1 || first.Term != 1 {
-		t.Fatalf("First: got %+v, ok=%v, want Index=1 Term=1", first, ok)
+	first, _, _ := idx.Bounds()
+	if first.Index != 1 || first.Term != 1 {
+		t.Fatalf("Bounds first: got %+v, want Index=1 Term=1", first)
 	}
 	last, ok := idx.Last()
 	if !ok || last.Index != 10 || last.Term != 10 {
@@ -95,8 +108,8 @@ func TestAppendOverwriteTruncates(t *testing.T) {
 
 			idx.Append(indexEntry{Index: tc.at, Term: 2})
 
-			if idx.Len() != tc.wantLen {
-				t.Fatalf("Len after overwrite: got %d, want %d", idx.Len(), tc.wantLen)
+			if indexLen(idx) != tc.wantLen {
+				t.Fatalf("Len after overwrite: got %d, want %d", indexLen(idx), tc.wantLen)
 			}
 			e, ok := idx.Lookup(tc.at)
 			if !ok || e.Term != 2 {
@@ -116,8 +129,8 @@ func TestLookupExisting(t *testing.T) {
 	idx := newIndex()
 	idx.Append(indexEntry{Index: 10, Term: 3, SegmentID: 2, Offset: 100, Size: 50})
 
-	if idx.Len() != 1 {
-		t.Fatalf("Len: got %d, want 1", idx.Len())
+	if indexLen(idx) != 1 {
+		t.Fatalf("Len: got %d, want 1", indexLen(idx))
 	}
 	e, ok := idx.Lookup(10)
 	if !ok {
@@ -206,7 +219,7 @@ func TestRangeReturnsCopy(t *testing.T) {
 }
 
 // TestCompact checks Compact(upTo) drops every entry at or below upTo and
-// keeps the rest, with First and Last at the ends of what remains.
+// keeps the rest, with the first and last entries at the ends of what remains.
 func TestCompact(t *testing.T) {
 	tests := []struct {
 		name string
@@ -226,23 +239,23 @@ func TestCompact(t *testing.T) {
 			idx.Compact(tc.upTo)
 
 			lo := min(tc.upTo, 10) + 1 // first index that remains
-			if want := int(11 - lo); idx.Len() != want {
-				t.Fatalf("Len after Compact(%d): got %d, want %d", tc.upTo, idx.Len(), want)
+			if want := int(11 - lo); indexLen(idx) != want {
+				t.Fatalf("Len after Compact(%d): got %d, want %d", tc.upTo, indexLen(idx), want)
 			}
 			for i := uint64(1); i <= 10; i++ {
 				if _, ok := idx.Lookup(i); ok != (i >= lo) {
 					t.Fatalf("Lookup(%d) after Compact(%d): found=%v, want %v", i, tc.upTo, ok, i >= lo)
 				}
 			}
-			first, ok := idx.First()
+			first, _, _ := idx.Bounds()
 			if lo > 10 {
-				if ok {
-					t.Fatalf("First after full Compact: got %+v, want none", first)
+				if first != (indexEntry{}) {
+					t.Fatalf("Bounds first after full Compact: got %+v, want none", first)
 				}
 				return
 			}
-			if !ok || first.Index != lo {
-				t.Fatalf("First after Compact(%d): got %+v ok=%v, want Index=%d", tc.upTo, first, ok, lo)
+			if first.Index != lo {
+				t.Fatalf("Bounds first after Compact(%d): got %+v, want Index=%d", tc.upTo, first, lo)
 			}
 			if last, ok := idx.Last(); !ok || last.Index != 10 {
 				t.Fatalf("Last after Compact(%d): got %+v ok=%v, want Index=10", tc.upTo, last, ok)
@@ -262,8 +275,8 @@ func TestCompactThenAppend(t *testing.T) {
 	idx.Append(indexEntry{Index: 6, Term: 2})
 	idx.Append(indexEntry{Index: 7, Term: 2})
 
-	if idx.Len() != 4 { // 4,5,6,7
-		t.Fatalf("Len: got %d, want 4", idx.Len())
+	if indexLen(idx) != 4 { // 4,5,6,7
+		t.Fatalf("Len: got %d, want 4", indexLen(idx))
 	}
 
 	e, ok := idx.Lookup(6)
@@ -318,8 +331,8 @@ func TestConcurrentAppendAndLookup(t *testing.T) {
 	wg.Wait()
 
 	// All entries should be present after all writers finish.
-	if idx.Len() != count {
-		t.Fatalf("Len: got %d, want %d", idx.Len(), count)
+	if indexLen(idx) != count {
+		t.Fatalf("Len: got %d, want %d", indexLen(idx), count)
 	}
 }
 
@@ -359,7 +372,7 @@ func TestConcurrentRangeAndCompact(t *testing.T) {
 	// After compaction up to count/2, remaining entries should be from
 	// count/2+1 to count.
 	expected := count - count/2
-	if idx.Len() != expected {
-		t.Fatalf("Len after concurrent compact: got %d, want %d", idx.Len(), expected)
+	if indexLen(idx) != expected {
+		t.Fatalf("Len after concurrent compact: got %d, want %d", indexLen(idx), expected)
 	}
 }
