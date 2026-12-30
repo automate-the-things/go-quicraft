@@ -15,6 +15,7 @@ the interfaces an embedder's own types must satisfy are in [api.md](api.md).
 | 1 | `proto.WireVersion` | 1 | transport: `MessageBatch.BinVer`, `SnapshotChunk.BinVer` | closed set `{current, previous}`; sent at the shard's committed version |
 | 2 | `transport.WireVersion` (frame header byte 3) | `0x01` | transport frame header | closed set `{current, previous}`; sent paired with `BinVer` |
 | 2a | `transport.PeerProofVersion` (first payload byte of a `FlagPeerProof` frame) | `0x01` | the peer-verification frame and its two TLS exporter labels | exact match |
+| 2b | `transport.PeerAuthenticatorVersion` (first payload byte of a `FlagPeerProof` frame) | `0x02` | the frame of the second peer-verification version | exact match |
 | 3 | `Membership` section version byte (`membershipFormatVersion`) | 1 | persisted `proto.Membership` | closed set `{current, previous}` |
 | 3a | `waldb` `membershipSectionVersion` | 1 | the membership section inside WAL snapshot records | closed set `{current, previous}` |
 | 4 | `WALFORMAT` marker (`walFormatVersion`) | 1 | WAL chunk framing and block size | closed set `{current, previous}`, checked before any segment is read |
@@ -405,8 +406,10 @@ of `frame.bin` or `snapshot-header.bin` pass only when `WireVersion` in
 `pkg/internal/transport/frame.go` (the frame header's version, not
 `proto.WireVersion`) is higher at HEAD. Changed bytes of
 `peer_proof_frame.bin` pass only when `PeerProofVersion` is higher, or when
-that `WireVersion` is higher and only the frame-version byte differs. A
-version that is not an integer literal on both sides fails a changed frame.
+that `WireVersion` is higher and only the frame-version byte differs.
+`peer_authenticator_frame.bin` has the same rule with
+`PeerAuthenticatorVersion` in place of `PeerProofVersion`. A version that is
+not an integer literal on both sides fails a changed frame.
 The `release` and
 `release-candidate` targets run it against the newest non-alpha `v*` tag the
 release remote advertises. With no such tag they skip it only for a tree without
@@ -533,6 +536,7 @@ the owning package's `testdata/golden/`.
 | `proto.SnapshotChunk` | `(*SnapshotChunk).MarshalTo` | `(*SnapshotChunk).UnmarshalFrom` | `pkg/proto/testdata/golden/snapshotchunk.bin` |
 | transport frame header | `transport.MarshalFrame` | `transport.ReadFrameHeader` | `pkg/internal/transport/testdata/golden/frame.bin` |
 | peer-proof frame | `transport.writePeerProofFrame` | `transport.readPeerProofFrame` | `pkg/internal/transport/testdata/golden/peer_proof_frame.bin` |
+| peer-authenticator frame | `transport.writePeerFrame` | `transport.readPeerFrame` | `pkg/internal/transport/testdata/golden/peer_authenticator_frame.bin` |
 | snapshot stream header | `(*SnapshotHeader).MarshalTo` | `(*SnapshotHeader).UnmarshalFrom` | `pkg/internal/transport/testdata/golden/snapshot-header.bin` |
 | `WALFORMAT` marker | `writeWALFormat` | `readWALFormat` | `pkg/logdb/waldb/testdata/golden/walformat.bin` |
 | WAL log hold record (`0x0f`) | `(*walShard).writeLogHold` | `(*walShard).replayLogHold` | `pkg/logdb/waldb/testdata/golden/record-log-hold.bin` |
