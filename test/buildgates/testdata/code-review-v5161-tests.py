@@ -1,4 +1,4 @@
-"""Tests for code-review v5.16.1 (Tenant Agent order 13:34Z, 2026-12-05).
+"""Tests for code-review v5.16.1.
 
 Every fallback review refused that day was refused for size: the limits were
 written for a 64k-token context, while each of the model server's 8 slots now
@@ -106,11 +106,11 @@ def section_v(src):
     check(re.match(r"# code-review-template: v5\.(16\.([1-9]|\d\d+)|(1[7-9]|[2-9]\d)\.\d+) --", src) is not None,
           "V1 line 1 is v5.16.1 or later")
     head = src.split("\njobs:\n", 1)[0] + "\n" + CHANGELOG
-    check("\n# v5.16.1 (2026-12-05, Tenant Agent order 13:34Z)" in head and "code-review-v5161-tests.py" in head,
+    check("\n# v5.16.1 (2026-12-05)" in head and "code-review-v5161-tests.py" in head,
           "V2 the header has the v5.16.1 entry and names this suite")
 
 
-# v5.17.0 (owner order 12-05 (4)): the limits are the chunk sizes, no longer
+# v5.17.0: the limits are the chunk sizes, no longer
 # a refusal; fallback_fits is gone (code-review-v5170-tests.py N).
 V517 = False
 
@@ -190,8 +190,8 @@ def section_s(src):
     size = len(src.encode())
     check(size <= CEILING, f"S1 the workflow is {size} bytes, at most {CEILING}")
     # v5.20.0: the moved changelog is CHANGELOG-code-review.md, beside the workflow in the
-    # handbook and in a repository alike.
-    check("\n# v2, changed from v1 (the trusted-firmware pilot):" in CHANGELOG,
+    # template directory and in a repository alike.
+    check("\n# v2, changed from v1:" in CHANGELOG,
           "S2 CHANGELOG-code-review.md beside the workflow holds the moved changelog")
 
 

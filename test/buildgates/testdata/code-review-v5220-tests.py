@@ -1,6 +1,5 @@
 """code-review-v5220-tests.py -- the regression tests for code-review.yml
-v5.22.0 and code-review-claude.yml v1.3.7: a second round is scoped (owner
-ruling 2105).
+v5.22.0 and code-review-claude.yml v1.3.7: a second round is scoped.
 
 REVIEW_SCOPE_JQ, the guard's scope lines, the review step's scope decision,
 prompt and scope filter, and the post step's verdict and review body are read
@@ -492,7 +491,7 @@ unavailable() {{ echo "UNAVAILABLE: $1"; exit 7; }}
             return subprocess.run(["jq", "-n", "--arg", "re", suites, "--arg", "f", path, "$f | test($re)"], capture_output=True, text=True).stdout.strip()
         check(suite("software/templates/github-actions/testdata/code-review-v5220-tests.py") == "true"
               and suite(".github/workflows/testdata/code-review-v5220-tests.py") == "true", "S1 this suite is a template suite, so not code")
-        check(suite("testdata/code-review-v5221-tests.py") == "false", "S2 a suite name the template does not ship is still code")
+        check(suite("testdata/code-review-v5999-tests.py") == "false", "S2 a suite name the template does not ship is still code")
 
         # ---- W -------------------------------------------------------------------
         check(re.match(r"# code-review-template: " + V + " ", src) is not None, "W1 code-review.yml is v5.22.0 or later")

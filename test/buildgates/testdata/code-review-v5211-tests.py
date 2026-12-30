@@ -311,7 +311,7 @@ echo "EVENT=$event"
 
         # ---- W ---------------------------------------------------------------
         check(re.match(r"# code-review-template: v5\.(21\.([1-9]|[1-9][0-9])|(2[2-9]|[3-9][0-9])\.[0-9]+) ", src) is not None, "W1 code-review.yml is v5.21.1 or later")
-        check("INCOMPLETE IS NOT A FINDING (v5.12.15, v5.21.1" in codex and "while [ -n \"$unread\" ]; do" in codex,
+        check("INCOMPLETE IS NOT A FINDING" in codex and "while [ -n \"$unread\" ]; do" in codex,
               "W2 the continuation pass is a loop")
         check("after the continuation pass" not in src, "W3 no text says there is one continuation pass")
         cl = WORKFLOW.parent / "CHANGELOG-code-review.md"

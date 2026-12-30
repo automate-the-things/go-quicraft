@@ -71,14 +71,26 @@ GATE = SHARED[:-1] + "".join(f"\n|| github.event.label.name == '{h}'" for h in H
 
 
 def v5205(src):
-    """v5.20.5 (Tenant order): on GitHub the codex job runs only on a round or carry event."""
+    """v5.20.5: on GitHub the codex job runs only on a round or carry event."""
     m = re.search(r"^# code-review-template: v5\.(\d+)\.(\d+)\b", src, re.M)
     return m is not None and (int(m.group(1)), int(m.group(2))) >= (20, 5)
+
+
+def v5260(src):
+    """v5.26.0: on GitHub an open or a reopen runs the codex job too."""
+    m = re.search(r"^# code-review-template: v5\.(\d+)\.(\d+)\b", src, re.M)
+    return m is not None and (int(m.group(1)), int(m.group(2))) >= (22, 1)
 
 
 NOROUND = ("\n|| !(github.event.action == 'ready_for_review' || github.event.action == 'synchronize'"
            "\n|| (github.event.action == 'labeled' && github.event.label.name == 'code-review')"
            "\n|| (github.event.action == 'unlabeled' && github.event.label.name == 'needs-owner')))")
+
+
+def noround(src):
+    """NOROUND, with v5.26.0's open and reopen."""
+    push = "github.event.action == 'synchronize'"
+    return NOROUND.replace(push, push + "\n|| github.event.action == 'opened' || github.event.action == 'reopened'") if v5260(src) else NOROUND
 
 
 def fatal(msg):
@@ -413,7 +425,7 @@ def main():
         jobs.append((j, key(texts[j], "if"), needs))
     gate_name = key(texts["gate"], "name")
     print(f"     (workflow {WORKFLOW.name} at {version})")
-    # v5.12.11 (ruling 1079): scope runs on every non-draft event the gate
+    # v5.12.11: scope runs on every non-draft event the gate
     # runs on; the scope halves of S2, K and G1 are superseded by
     # code-review-v51211-tests.py and apply only below it.
     v51211 = version not in ("v5.12.9", "v5.12.10")
@@ -449,7 +461,7 @@ def main():
     # v5.20.0 (B2): and the Claude route, where the gate carries the required check.
     # v5.20.5: and, on GitHub, every event that is not a round or carry.
     if v5205(src):
-        hosted = hosted[:-1] + NOROUND
+        hosted = hosted[:-1] + noround(src)
     # v5.14.0: never on merge_group, ahead of the draft clause.
     mg = "github.event_name != 'merge_group'\n&& " if re.search(r"^# code-review-template: v5\.(1[4-9]|[2-9]\d)\.\d+\b", src, re.M) is not None else ""
     # v5.14.7 to v5.15.1: an `unlabeled` event ran the gate only when
@@ -505,9 +517,10 @@ def main():
     # P. The P1 scenario.
     r1 = context("opened", False, ("code-review", "task:ready"))
     ran1 = simulate(jobs, r1)
-    # v5.20.5: an opened event starts no round (v5.18.0), so the hosted scope and gate carry it.
-    check((ran1["scope"] and ran1["gate"] and not ran1["review"]) if v5205(src) else (ran1["review"] and ran1["gate"]),
-          "P1 R1 (opened) reviews and gates" + (" (v5.20.5: the hosted scope and gate)" if v5205(src) else ""))
+    # v5.20.5 to v5.22.0: an opened event ran no codex job, so the hosted scope and gate carried it.
+    hosted1 = v5205(src) and not v5260(src)
+    check((ran1["scope"] and ran1["gate"] and not ran1["review"]) if hosted1 else (ran1["review"] and ran1["gate"]),
+          "P1 R1 (opened) reviews and gates" + (" (v5.20.5: the hosted scope and gate)" if hosted1 else ""))
     # v5.15.2 (go-xkms PR #2518, Codex round 4 P1): R2 again as the removal of a
     # label other than needs-owner; the newest suite still carries the
     # required check, as for an unrelated `labeled` event.

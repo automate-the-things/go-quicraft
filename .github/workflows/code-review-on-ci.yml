@@ -1,44 +1,38 @@
-# code-review-on-ci-template: v1.1.3 -- re-run a pull request's Codex review when its CI completes green
+# code-review-on-ci-template: v1.1.5 -- re-run a pull request's Codex review when its CI completes green
 #
-# v1.0.0 (code-review.yml v5.17.0, owner ruling 1856: frontier calls once
-# per head on a green gate; B3): code-review.yml reads CI Gate once before a
-# Codex review and,
-# when it is not green, ends red with `[ci-gate]` in the guard's error and
-# spends nothing. This workflow starts that review when the gate turns
-# green, so no PR is left red with nothing to restart it:
+# code-review.yml reads CI Gate once before a Codex review and, when it is not
+# green, ends with `[ci-gate]` in the guard's error or notice and spends
+# nothing. This workflow starts that review when the gate turns green, so no
+# PR is left red with nothing to restart it:
 #
 #   - `on: workflow_run` of the CI workflow, completed with success. A
 #     workflow_run workflow always runs from the default branch, so a PR
 #     cannot change it.
 #   - It reads CI Gate on the head itself, and only the GitHub Actions
-#     app's check run counts (ci_gate_state, as code-review.yml's lib.sh):
-#     another App cannot post a green that starts a review.
-#   - For each open PR whose head is that commit, the newest Code Review
-#     run of that PR on that head (its run-name) that still has something
-#     to do, and in it the job holding the guard step. v1.1.0
-#     (code-review.yml v5.18.0): a later run that started no round (a
-#     label, a push event's twin) no longer hides the run that waited for
-#     CI Gate; the ten newest runs are read, newest first. It re-runs the failed jobs of that run only when the
-#     guard failed with `[ci-gate]` and the run has completed; it waits (at
-#     most RERUN_WAIT) while the run is still finishing, and leaves alone a
-#     run whose guard passed, has not run yet (it reads the gate itself),
-#     or failed for another reason. At most RERUN_MAX_ATTEMPT attempts.
+#     app's newest check run counts (ci_gate_state, as code-review.yml's
+#     lib.sh): another App cannot post a green that starts a review, and an
+#     older skipped or cancelled run does not hide a green re-run.
+#   - For each open PR whose head is that commit, it reads the ten newest Code
+#     Review runs of that PR on that head (their run-name), newest first, and
+#     takes the first that still has something to do, so a later run that
+#     started no round does not hide the run that waited for CI Gate. It
+#     re-runs the failed jobs of that run only when the guard failed with
+#     `[ci-gate]` and the run has completed; it waits (at most RERUN_WAIT)
+#     while the run is still finishing, and leaves alone a run whose guard
+#     passed, has not run yet (it reads the gate itself), or failed for
+#     another reason. At most RERUN_MAX_ATTEMPT attempts.
+#   - With REVIEW_GATE=status a guard that waited for CI Gate ends green with
+#     the notice `review-round outcome=<why>: [ci-gate] ...`; that run, once
+#     completed, is re-run whole (POST .../rerun), at most RERUN_MAX_ATTEMPT
+#     attempts.
 #
-# v1.1.1 (F8): the job token is read by curl from a header file
-# (mode 0600, removed on exit), never from its command line.
-#
-# v1.1.2 (code-review.yml v5.20.7): ci_gate_state reads only the newest
-# CI Gate check run on the head, so an older skipped or cancelled run
-# beside a green re-run no longer reads as failure.
-#
-# v1.1.3 (code-review.yml v5.21.0, REVIEW_GATE=status): a guard that waited
-# for CI Gate under the status gate ends green with the notice
-# `review-round outcome=<why>: [ci-gate] ...`; that run, once completed, is
-# re-run whole (POST .../rerun), at most RERUN_MAX_ATTEMPT attempts.
-#
-# No checkout and no repository code: API calls only, with the job token.
-# GitHub only (Gitea has no workflow_run; its guard does not gate on CI).
-# Tests: testdata/code-review-v5170p1-tests.py, code-review-v5207-tests.py.
+# No checkout and no repository code: API calls only, with the job token, which
+# curl reads from a header file (mode 0600, removed on exit), never from its
+# command line. GitHub only (Gitea has no workflow_run; its guard does not gate
+# on CI).
+# Tests: testdata/code-review-v5170p1-tests.py, code-review-v5207-tests.py,
+# code-review-v5260-tests.py.
+
 name: Code Review on CI
 
 on:
@@ -70,6 +64,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       API: ${{ github.api_url }}/repos/${{ github.repository }}
       GUARD_STEP: Check the container, the request, the head and any standing verdict
+      GATE_STEP: Require a Codex approval of the head, or a no-review change
       RERUN_WAIT: 1800
       RERUN_MAX_ATTEMPT: 5
       POLL: 30
@@ -91,12 +86,15 @@ jobs:
                    | max_by(.id) | if . == null then "none" elif .status != "completed" then "pending"
                      elif .conclusion == "success" then "success" else "failure" end'
           }
-          # decide job.json annotations.txt run.json -> done, wait, rerun or capped
+          # decide job.json annotations.txt run.json -> done, wait, rerun, rerun-all or capped
           decide() {
-            local js gs gc rs ra
+            local js gs gc rs ra step
             js=$(jq -r '.status // "none"' "$1")
-            gs=$(jq -r --arg g "$GUARD_STEP" '[.steps[]? | select(.name == $g)][0].status // "none"' "$1")
-            gc=$(jq -r --arg g "$GUARD_STEP" '[.steps[]? | select(.name == $g)][0].conclusion // "none"' "$1")
+            # The guard step, or the gate step of a job without one.
+            step=$(jq -c --arg g "$GUARD_STEP" --arg h "${GATE_STEP:-}" \
+              '([.steps[]? | select(.name == $g)] + [.steps[]? | select(.name == $h)])[0] // {}' "$1")
+            gs=$(jq -r '.status // "none"' <<<"$step")
+            gc=$(jq -r '.conclusion // "none"' <<<"$step")
             rs=$(jq -r '.status // "none"' "$3")
             ra=$(jq -r '.run_attempt // 1' "$3")
             if [ "$gs" = none ]; then
@@ -105,7 +103,9 @@ jobs:
               return 0
             fi
             [ "$gs" = completed ] || { echo wait; return 0; }
-            if [ "$gc" = success ] && grep -qE 'review-round outcome=[a-z-]+: \[ci-gate\]' "$2"; then
+            # The step is green, with the guard's notice (REVIEW_GATE=status) or the gate's `[ci-gate]` annotation:
+            # a gate that ends green under REVIEW_GATE=status, or one that failed after its guard passed.
+            if [ "$gc" = success ] && grep -qE '(review-round outcome=[a-z-]+|^Code Review \(codex\)): \[ci-gate\]' "$2"; then
               [ "$rs" = completed ] || { echo wait; return 0; }
               if [ "$ra" -ge "$RERUN_MAX_ATTEMPT" ]; then echo capped; else echo rerun-all; fi
               return 0
@@ -132,18 +132,24 @@ jobs:
                   | sort_by(.run_number) | reverse | .[:10]' > "$W/runs.json"
               n=$(jq -r 'length' "$W/runs.json")
               [ "$n" -gt 0 ] || { echo "PR #$pr: no Code Review run on $HEAD_SHA."; break; }
-              # v1.1.0: newest first, the first run that is not done.
+              # Newest first, the first run that is not done.
               d='done'; id=""
               for (( i = 0; i < n; i++ )); do
                 jq --argjson i "$i" '.[$i]' "$W/runs.json" > "$W/run.json"
                 id=$(jq -r '.id // empty' "$W/run.json")
                 [[ $id =~ ^[1-9][0-9]*$ ]] || die "bad run id '$id'"
                 gha "/actions/runs/$id/jobs?filter=latest&per_page=100" |
-                  jq --arg g "$GUARD_STEP" '[.jobs[]? | select(any(.steps[]?; .name == $g))][0] // {}' > "$W/job.json"
-                job=$(jq -r '.id // empty' "$W/job.json")
-                : > "$W/ann.txt"
-                [ -z "$job" ] || gha "/check-runs/$job/annotations?per_page=100" | jq -r '.[]?.message // empty' > "$W/ann.txt"
-                d=$(decide "$W/job.json" "$W/ann.txt" "$W/run.json")
+                  jq -c --arg g "$GUARD_STEP" --arg h "${GATE_STEP:-}" \
+                    '.jobs[]? | select(any(.steps[]?; .name == $g or .name == $h))' > "$W/jobs.jsonl"
+                # Every such job, the first that is not done.
+                while IFS= read -r j; do
+                  printf '%s\n' "$j" > "$W/job.json"
+                  job=$(jq -r '.id // empty' "$W/job.json")
+                  [[ $job =~ ^[1-9][0-9]*$ ]] || die "bad job id '$job'"
+                  gha "/check-runs/$job/annotations?per_page=100" | jq -r '.[]?.message // empty' > "$W/ann.txt"
+                  d=$(decide "$W/job.json" "$W/ann.txt" "$W/run.json")
+                  [ "$d" = 'done' ] || break
+                done < "$W/jobs.jsonl"
                 [ "$d" = 'done' ] || break
               done
               case "$d" in

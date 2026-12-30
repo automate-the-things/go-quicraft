@@ -1,11 +1,11 @@
 """code-review-v5147-tests.py -- the regression tests for code-review.yml
-v5.14.7 (ruling 443, owner-approved): a config-only change needs no Codex
+v5.14.7: a config-only change needs no Codex
 round, and removing `needs-owner` restarts the review.
 
   V. Version: line 1 is v5.14.7 or later, with its changelog entry; the
      file names no private address and no internal tracker.
   E. The defaults: CONFIG_LABEL is `ci`; CONFIG_APPROVERS is the owner, the
-     Tenant Agent's App and the Software department's App, exactly;
+     second approver's App and the maintainers' App, exactly;
      CONFIG_ONLY_PATHS covers `.github/` and changelog entries;
      CONFIG_ONLY_EXCLUDE keeps release, publish, deploy, signing and
      nightly workflows, composite actions, workflow scripts, the signer
@@ -73,7 +73,7 @@ _CL = WORKFLOW.parent / "CHANGELOG-code-review.md"
 CHANGELOG = _CL.read_text().split("```text\n", 1)[-1].rsplit("```", 1)[0] if _CL.is_file() else ""
 
 
-# v5.19.0 (Tenant review B1): the head approval's env, HEAD_APPROVAL_JQ and
+# v5.19.0 (B1): the head approval's env, HEAD_APPROVAL_JQ and
 # its inputs, read from the workflow; every approval_of reads it.
 def head_env(src):
     out = {}
@@ -103,7 +103,7 @@ def head_env(src):
 
 
 HEAD_ENV = head_env(WORKFLOW.read_text())
-# The Tenant as GitHub's review API names it: its App's bot account, by id.
+# The second approver as GitHub's review API names it: an App's bot account, by id.
 TENANT_USER = {"login": "automatethethings-agent[bot]", "id": int(HEAD_ENV["TENANT_APPROVER_ID"] or 0), "type": "Bot"}
 FAILS = []
 HEAD = "a" * 40
@@ -131,7 +131,7 @@ CODE_STEP = "Does the change touch code, and is it a SPEC row PR?"
 QUEUE_STEP = "Require an allowlisted approval of the queued PR's head"
 REQUIRED = "Code Review (codex)"
 UNL = "(github.event.action != 'unlabeled' || github.event.label.name == 'needs-owner')"
-READER = re.compile(r"\n( *)# v5\.14\.7 \(ruling 443\): THE CONFIG-ONLY READER,.*?\n\1# End of the config-only reader\.\n", re.S)
+READER = re.compile(r"\n( *)# (?:v5\.14\.7 [^\n]*?: )?THE CONFIG-ONLY READER,.*?\n\1# End of the config-only reader\.\n", re.S)
 
 
 def fatal(msg):
@@ -280,7 +280,7 @@ def labeled(actor, label="ci", event="labeled"):
 
 
 def review(login, state="APPROVED", commit=HEAD, rid=1, at="2026-12-02T02:00:00Z"):
-    # v5.19.0 (B1): the Tenant's reviews carry its App's bot account, matched by id.
+    # v5.19.0 (B1): the second approver's reviews carry its App's bot account, matched by id.
     user = dict(TENANT_USER) if login == TENANT_USER["login"] else {"login": login}
     # LOCAL (go-quicraft): every approval carries this change's review key.
     return {"id": rid, "user": user, "state": state, "commit_id": commit, "submitted_at": at, "body": f"read\n\n{MARKER}"}
@@ -386,7 +386,7 @@ def section_p(env):
         ("a workflow testdata file that mentions permissions (no content rule on testdata)",
          {"files": [f(".github/workflows/testdata/x-tests.py", "added", patch="+permissions = 1\n")]}, True),
         ("code-review.yml adding permissions (CONFIG_ONLY_KEEP, for the rollout)", {"files": kept_perm}, True),
-        # the content rules (InfoSec Y-4, Y-5, Y-6)
+        # the content rules (Y-4, Y-5, Y-6)
         ("Y-5 ci.yml adds a pull_request_target trigger", {"files": [f(".github/workflows/ci.yml", patch=hunk("  pull_request_target:"))]}, False),
         ("Y-5 ci.yml adds a push trigger", {"files": [f(".github/workflows/ci.yml", patch=hunk("  push:"))]}, False),
         ("Y-5 ci.yml changes an on: filter", {"files": [f(".github/workflows/ci.yml", patch=hunk("    branches: [main, dev]"))]}, False),
@@ -523,7 +523,7 @@ def section_c(src, env):
                   ["/pulls/7", 200, json.dumps(live_pr(**kw))]]
         return run_fake(code, routes, cenv)
     rc, out, reqs, o = run()
-    # v5.21.0 (ruling 2029): a rollout of workflow files is no code (code=false) and sensitive.
+    # v5.21.0: a rollout of workflow files is no code (code=false) and sensitive.
     check(rc == 0 and o.get("config") == "true" and o.get("code") == "false" and o.get("sensitive") == "true",
           f"C2 a config-only rollout: config=true, code=false, sensitive (rc={rc}, {o}, {tail(out, -300)})")
     for what, kw in (("ci added last by the lane App", {"events": [labeled(APP, "ci")]}),
@@ -547,7 +547,7 @@ def section_c(src, env):
 
 def section_n(src, env):
     """The trusted no-code exemption no longer passes workflow, release or excluded files.
-    v5.21.0 (ruling 2029): they are not code (no model reads them) and are sensitive: the gate needs an
+    v5.21.0: they are not code (no model reads them) and are sensitive: the gate needs an
     allowlisted approval of the head for them, never its own."""
     code = run_script(step(job(src, "scope"), CODE_STEP))
     cenv = dict(env, HEAD_REF="ci/x")
@@ -588,7 +588,7 @@ def section_n(src, env):
         check(rc == 0 and "config-only change, approved by" in out, f"N4 {name} gate: a workflow-only PR passes on the config-only approval (rc={rc})")
         rc, out, reqs, _ = run_fake(script, gate_routes(files=[f(".goreleaser.yaml")], events=[], reviews=[review(REVIEWER)], pr=nolabel),
                                     dict(genv, HEAD_REF="row/12-x"))
-        # v5.21.0 (second review, A): a file on REVIEWED_PATHS needs the Tenant App's approval of the head too.
+        # v5.21.0 (second review, A): a file on REVIEWED_PATHS needs the second approver's approval of the head too.
         check(rc == 3 and ".goreleaser.yaml" in out,
               f"N5 {name} gate: release configuration on a row PR does not pass on a Codex approval alone (rc={rc})")
         rc, out, reqs, _ = run_fake(script, gate_routes(files=[f(".goreleaser.yaml")], events=[],
@@ -701,8 +701,8 @@ def section_g(src, env):
                   f"G6 {name} gate: {what} only on the final live read: no config-only exemption (rc={rc}, {tail(out, -200)})")
         rc, out, reqs, _ = run_fake(script, gate_routes(reviews=[review(REVIEWER)], events=[labeled(APP, "ci")]),
                                     dict(genv, HEAD_REF="row/12-x"))
-        # v5.19.0 (Tenant review B1): the rollout's files are under .github/, a sensitive
-        # path, so a Codex approval alone no longer passes; with the Tenant's approval
+        # v5.19.0 (B1): the rollout's files are under .github/, a sensitive
+        # path, so a Codex approval alone no longer passes; with the second approver's approval
         # of the head beside it, it does (code-review-v5190-tests.py B1).
         check(rc == 3 and "config-only change" not in out and "sensitive path" in out,
               f"G4 {name} gate: not config-only, a Codex approval of a sensitive head alone: fails, naming the Tenant (rc={rc}, {tail(out, -200)})")
@@ -786,7 +786,7 @@ def section_u(src, v, ev):
                 # starts a review round.
                 where = f"{label} removed ({'fork' if fork else 'same repository'}, {'GitHub' if server == v.GH else 'Gitea'})"
                 if server == v.GH and not fork and v5205:
-                    # v5.20.5 (Tenant order): no codex job on an event that starts no
+                    # v5.20.5: no codex job on an event that starts no
                     # round or carry; the hosted gate alone carries the required check.
                     check(not ran["review"] and ran["gate"] and names["gate"] == REQUIRED,
                           f"U4 {where}: the hosted gate alone runs as {REQUIRED}, no codex job (v5.20.5) ({ran}, {names})")
@@ -820,7 +820,7 @@ def section_u(src, v, ev):
             check(rc == 0 and o.get("skip") == "reviewed" and "REVIEWS" not in out,
                   f"U5 needs-owner removed on a head Codex approved: the guard ends skip=reviewed, no new round ({rc}, {o})")
         else:
-            # v5.18.0 (owner order 12-06): a label removal starts no round.
+            # v5.18.0: a label removal starts no round.
             check(rc == 0 and o.get("skip") == "not-ready" and "REVIEWS" not in out,
                   f"U5 needs-owner removed on an unreviewed head: no round, skip=not-ready (v5.18.0) ({rc}, {o}, {tail(out, -200)})")
     # And the gate passes on that standing approval (no config-only, the review step ended skip=reviewed).

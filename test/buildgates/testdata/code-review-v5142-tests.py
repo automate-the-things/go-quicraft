@@ -59,7 +59,7 @@ CHANGELOG = _CL.read_text().split("```text\n", 1)[-1].rsplit("```", 1)[0] if _CL
 SRC = WORKFLOW.read_text()
 
 
-# v5.19.0 (Tenant review B1): the head approval's env, HEAD_APPROVAL_JQ and
+# v5.19.0 (B1): the head approval's env, HEAD_APPROVAL_JQ and
 # its inputs, read from the workflow; every approval_of reads it.
 def head_env(src):
     out = {}
@@ -89,7 +89,7 @@ def head_env(src):
 
 
 HEAD_ENV = head_env(SRC)
-# The Tenant as GitHub's review API names it: its App's bot account, by id.
+# The second approver as GitHub's review API names it: an App's bot account, by id.
 TENANT_USER = {"login": "automatethethings-agent[bot]", "id": int(HEAD_ENV["TENANT_APPROVER_ID"] or 0), "type": "Bot"}
 TOKEN = "<fake-token-0123456789>"
 REVIEWER = "codex-bot"
@@ -237,7 +237,7 @@ def section_j():
 
 # --- A --------------------------------------------------------------------
 
-READERS = re.compile(r"\n( *)# v5\.14\.2 \(P1-a and P1-b\): THE ATTEMPT AND LINEAGE READERS,.*?\n\1lineage\(\) \{.*?\n\1\}\n", re.S)
+READERS = re.compile(r"\n( *)# (?:v5\.14\.2 \(P1-a and P1-b\): )?THE ATTEMPT (?:AND LINEAGE )?READERS,.*?\n\1lineage\(\) \{.*?\n\1\}\n", re.S)
 
 
 def readers(text):

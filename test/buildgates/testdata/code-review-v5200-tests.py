@@ -1,7 +1,6 @@
-"""Tests for code-review v5.20.0 and code-review-claude.yml v1.3.0 (owner order
-12-09: labels and variables choose the review, with no workflow change), and
+"""Tests for code-review v5.20.0 and code-review-claude.yml v1.3.0 (labels and variables choose the review, with no workflow change), and
 v5.20.1 / v1.3.1 (the security re-review of #253, N1-N5), v5.20.2 / v1.3.2
-(ruling 1900: a pull request comment needs pull-requests: write), v5.20.5
+(a pull request comment needs pull-requests: write), v5.20.5
 (the codex job only on a round or carry event), and v1.3.3 (the two trust
 lists may come from repository variables; carried from #254).
 
@@ -306,7 +305,7 @@ check("R N4 a default account of token-4 is dropped", r.get("account") == "", st
 # N5: no `@` reaches a note.
 r = route(["model:@octocat"], by=MALLORY)
 check("R N5 a label's @ is defused in the notes", all("@" not in n for n in r.get("notes", [])), str(r))
-# Ruling 1900: opencode and the GPU route, only when allowed; the fallback marker routes to Codex.
+# opencode and the GPU route, only when allowed; the fallback marker routes to Codex.
 r = route(["review:opencode"], routes={"reviewers": ["codex", "claude"]})
 check("R opencode off the allowlist: no GPU job (ruling 1900)", r.get("gpu") is False and r.get("notes"), str(r))
 r = route(["review:opencode"], routes={"reviewers": ["codex", "opencode"]})
@@ -376,7 +375,7 @@ check("B4 when the route cannot be decided, the fallback honours REVIEW_DEFAULT=
       rc == 0 and o.get("reviewer") == "claude" and "could not be decided" in log, log[-300:] + str(o))
 rc, log, o, w = route_step(["review:claude"], [ev("review:claude", OWNER)], env={"REVIEW_ROUTE_JQ": "error(\"broken\")"})
 check("B4 ... and REVIEW_DEFAULT unset is codex", rc == 0 and o.get("reviewer") == "codex", str(o))
-# Ruling 1900: Claude's unedited fallback marker on this head, bound to its Claude run (v5.20.1, N3), routes it to Codex.
+# Claude's unedited fallback marker on this head, bound to its Claude run (v5.20.1, N3), routes it to Codex.
 
 
 def crun(repo="o/r", **k):
@@ -465,7 +464,7 @@ def marker(p):
 
 rc, log, p, notes = norunner(files=("cmd/main.go",))
 check("N the route to Claude: the selected marker, the dispatch, and the status comment",
-      rc == 3 and [c["p"] for c in p] == ["/issues/9/comments", "/actions/workflows/code-review-claude.yml/dispatches"]
+      rc == 0 and "WAITING FOR A REVIEW, this is not an approval" in log and [c["p"] for c in p] == ["/issues/9/comments", "/actions/workflows/code-review-claude.yml/dispatches"]
       and notes and "Claude reviews" in notes[-1], log + str(p))
 body = marker(p)
 check("N the marker and its route line (off a security path, the labels' choice stands)",
@@ -526,7 +525,7 @@ check("N v5.20.4 with both on older heads, the other approver's change request s
 rc, log, p, notes = norunner(reviews=[on(review(REV, "CHANGES_REQUESTED", i=1)), review(REV, "APPROVED", i=2)])
 check("N v5.20.4 the reviewer's approval of the moved head passes, nothing starts", rc == 0 and not p, log)
 check("N v5.20.4 the gates and the queue job keep the unfiltered reader",
-      WF.count("v5.20.4: $REVIEWER's change request on an older head is no bar here") == 1)
+      WF.count("# $REVIEWER's change request on an older head is no bar here") == 1)
 rc, log, p, notes = norunner(action="synchronize", label="")
 check("N a push starts the round (v5.21.0: no label is required)", [c["p"] for c in p][-1:] == ["/actions/workflows/code-review-claude.yml/dispatches"], log)
 rc, log, p, _ = norunner(reviewer="codex")
@@ -663,7 +662,7 @@ check("V N2 the route ignores an edited fallback marker and says so in review-st
       o.get("reviewer") == "claude" and b.startswith(NOTE) and "fallback comment 5 was edited" in b, log[-300:] + str(w))
 rc, log, p, notes = norunner(reviewer="codex", comments=[FBE | {"id": 3}], extra=crun("o/go-luks2"))
 check("V N2 norunner ignores an edited fallback marker (no wedge: Claude is dispatched) and says so",
-      rc == 3 and [c["p"] for c in p][-1:] == ["/actions/workflows/code-review-claude.yml/dispatches"]
+      rc == 0 and "WAITING FOR A REVIEW, this is not an approval" in log and [c["p"] for c in p][-1:] == ["/actions/workflows/code-review-claude.yml/dispatches"]
       and notes and "fallback comment 3 was edited" in notes[-1], log[-400:] + str(notes))
 o, log = wait([mk(), FBE | {"id": 2}], labels=("review:claude",), events=[ev("review:claude", OWNER)], extra=crun("o/go-luks2"))
 check("V N2 the wait job ignores an edited fallback marker (Claude reviews) and hands the note to the finish job",
@@ -693,7 +692,7 @@ rc, log, o, w = route_step(["review:claude"], [ev("review:claude", OWNER)], comm
 check("V N3 an unread run: no fallback is read, and the note says the comments are unread",
       o.get("reviewer") == "claude" and "unread" in (json.loads(w[-1]["d"])["body"] if w else ""), log[-300:] + str(w))
 rc, log, p, notes = norunner(reviewer="codex", comments=[FB | {"id": 3, "body": f"<!-- review-fallback head={SHA} to=codex -->\nx"}])
-check("V N3 norunner ignores an unbound fallback marker and says so", rc == 3 and notes and "names no Claude run" in notes[-1]
+check("V N3 norunner ignores an unbound fallback marker and says so", rc == 0 and "WAITING FOR A REVIEW, this is not an approval" in log and notes and "names no Claude run" in notes[-1]
       and [c["p"] for c in p][-1:] == ["/actions/workflows/code-review-claude.yml/dispatches"], log[-300:])
 o, log = wait([mk(), FB | {"id": 2}], labels=("review:claude",), events=[ev("review:claude", OWNER)], extra=crun("o/go-luks2", head_branch="feat"))
 check("V N3 the wait job ignores an unbound fallback marker", o.get("state") == "review" and "fallback comment 2" in o.get("notes", ""), str(o))
@@ -789,8 +788,11 @@ check("V N5 a named run for another head is not re-run", rc == 1 and not any("/r
 rc, log, w = finish({"WAIT_STATE": "unavailable", "WAIT_WHY": "vars.CLAUDE_REVIEW_SOCKET is not set", "CLAUDE_RESULT": "skipped", "CLAUDE_VERDICT": ""})
 check("V N5 a chosen Claude unavailable before the review falls back to Codex (not both out)",
       rc == 0 and [c["p"] for c in w if "/actions/runs/" in c["p"]] == ["/actions/runs/300/rerun"], log[-300:] + str(w))
-rc, log, w = finish({"WAIT_NOTES": "fallback comment 2 was edited after it was posted: ignored", "CLAUDE_VERDICT": "REQUEST_CHANGES"})
+rc, log, w = finish({"WAIT_NOTES": "fallback comment 2 was edited after it was posted: ignored", "CLAUDE_VERDICT": "REQUEST_CHANGES"},
+                    extra={"GET /actions/runs/400/jobs": [200, {"jobs": [{"id": 41, "name": "Code Review (codex)", "conclusion": "success", "labels": ["ubuntu-latest"]}]}]})
 st = [json.loads(c["d"])["body"] for c in w if c["d"] and json.loads(c["d"])["body"].startswith("<!-- review-status:claude -->")]
+check("V N2 a change request re-runs the gate that waited (#437), nothing else",
+      [c["p"] for c in w if "/actions/" in c["p"]] == ["/actions/jobs/41/rerun"], log[-300:] + str(w))
 check("V N2 the finish job says the ignored fallback markers in review-status:claude", rc == 0 and st and "was edited" in st[0], log[-300:] + str(w))
 o, log = wait([mk(run="300")], env={"CLAUDE_REVIEW_SOCKET": ""})
 check("V N5 the wait job hands the finish job the cause and the round's run on every state",
@@ -798,7 +800,7 @@ check("V N5 the wait job hands the finish job the cause and the round's run on e
 rc, log, p, _ = norunner(files=("cmd/main.go",))
 check("V N5 norunner's marker names the run that carried the round", f"reviewer=claude run=500 -->" in marker(p), marker(p))
 
-# ---- X: no silent failure (ruling 1900) -------------------------------------------------
+# ---- X: no silent failure -------------------------------------------------
 # Every way the Claude route ends without a review leaves the one status comment: norunner's fail() posts
 # <!-- review-status:claude -->, the wait job's stop/refuse/unavailable reach the finish job's note, report or
 # fallback comment, and the route's notes post <!-- review-status:route -->.
@@ -1017,8 +1019,9 @@ def e_jobs(ctx):
     return ran
 
 
-ROUND = [("ready_for_review", ""), ("synchronize", ""), ("labeled", "code-review"), ("unlabeled", "needs-owner")]
-OTHER = [("opened", ""), ("reopened", ""), ("labeled", "task:ready"), ("labeled", "effort:high"), ("labeled", "model:x"),
+# v5.26.0: an open and a reopen too.
+ROUND = [("opened", ""), ("reopened", ""), ("ready_for_review", ""), ("synchronize", ""), ("labeled", "code-review"), ("unlabeled", "needs-owner")]
+OTHER = [("labeled", "task:ready"), ("labeled", "effort:high"), ("labeled", "model:x"),
          ("labeled", "agent:opencode"), ("labeled", "ci:full"), ("labeled", "needs-owner"), ("unlabeled", "code-review"),
          ("unlabeled", "task:in-progress"), ("unlabeled", "ci:full")]
 for a, l in ROUND:
@@ -1064,7 +1067,7 @@ check("W the GPU review stays advisory: its job needs the route, and nothing rea
 check("W the runner job's one write scope is pull-requests: write, for the route step's notice (v5.20.2)",
       RUNNER.split("outputs:", 1)[0].count(": write") == 1 and "issues: write" not in RUNNER)
 size = len(WF.encode())
-# The handbook's template is held to 450,000 bytes so that a repository's local
+# The central template is held to 450,000 bytes so that a repository's local
 # lines fit under the 480,000-byte ceiling (workflow-size-tests.py). A
 # repository's copy already carries those lines, so it is held to the ceiling.
 if HANDBOOK:

@@ -1,5 +1,5 @@
 """code-review-v5130-tests.py -- the regression tests for code-review.yml
-v5.13.0 (Tenant Agent order 21:20Z, 2026-11-30: a review needs no hosted
+v5.13.0 (a review needs no hosted
 slot).
 
 On GitHub, for a head in this repository, the codex job carries the supersede
@@ -227,9 +227,15 @@ def v5205(src):
     return m is not None and (int(m.group(1)), int(m.group(2))) >= (20, 5)
 
 
-def round_or_carry(action, lab):
-    """v5.20.5 (Tenant order): the events that run the codex job on GitHub."""
-    return (action in ("ready_for_review", "synchronize") or (action, lab) == ("labeled", "code-review")
+def v5260(src):
+    """v5.26.0: on GitHub an open or a reopen runs the codex job too."""
+    m = re.search(r"^# code-review-template: v5\.(\d+)\.(\d+)\b", src, re.M)
+    return m is not None and (int(m.group(1)), int(m.group(2))) >= (22, 1)
+
+
+def round_or_carry(action, lab, opens=False):
+    """v5.20.5: the events that run the codex job on GitHub; opens: v5.26.0's open and reopen."""
+    return (action in ("ready_for_review", "synchronize") or (opens and action in ("opened", "reopened")) or (action, lab) == ("labeled", "code-review")
             or (action, lab) == ("unlabeled", "needs-owner"))
 
 
@@ -255,7 +261,7 @@ def layout_problems(ev, src):
                     bad.append(f"{tag}: {len(required)} jobs that run are named {REQUIRED} ({required})")
                 if fork and ran["review"]:
                     bad.append(f"{tag}: a fork head ran the codex job")
-                if server == GH and not fork and gated and not round_or_carry(action, lab):
+                if server == GH and not fork and gated and not round_or_carry(action, lab, v5260(src)):
                     # v5.20.5: no codex job; the hosted scope and gate carry it.
                     if required != ["gate"] or not ran["scope"] or ran["review"] or ran["supersede"]:
                         bad.append(f"{tag}: v5.20.5: not the hosted scope and gate alone (required={required}, ran={ran})")
@@ -311,7 +317,7 @@ def main():
     head = src.split("\njobs:\n", 1)[0]
     # v5.20.0: the entry is in CHANGELOG-code-review.md, beside the workflow.
     cl = workflow.parent / "CHANGELOG-code-review.md"
-    check("\n# v5.13.0 (2026-11-30, Tenant Agent order 21:20Z" in head + (cl.read_text() if cl.is_file() else ""), "V2 the header has the v5.13.0 entry")
+    check("\n# v5.13.0 (2026-11-30)" in head + (cl.read_text() if cl.is_file() else ""), "V2 the header has the v5.13.0 entry")
 
     # L
     bad, n = layout_problems(ev, src)
@@ -443,7 +449,7 @@ def main():
     gm = re.search(r"\n    concurrency:\n      group: >-\n((?:        [^\n]*\n)+)", review)
     gexpr = " ".join(l.strip() for l in gm.group(1).splitlines()) if gm else ""
     sha = "a" * 40
-    # v5.18.0 (owner order 12-06): on GitHub only ready_for_review and the code-review label request a
+    # v5.18.0: on GitHub only ready_for_review and the code-review label request a
     # round; every other event (an open, a push, a route label, any removal) is in the gate-codex group.
     for want, ctx in ((f"code-review-gate-codex-7-{sha}", context("opened", False, ())),
                       (f"code-review-gate-codex-7-{sha}", context("synchronize", False, ready)),
@@ -494,7 +500,7 @@ def main():
     hs = step_text(review, HANDOFF_STEP)
     m = re.search(r"gate=\$\(jq -r '(\[\.jobs\[\]\?.*?)' <<<\"\$jobs\"\)", hs, re.S)
     sel = m.group(1) if m else ""
-    m = re.search(r"# v5\.13\.0: a codex job before its gate step reads it itself\.\n\s*jq -e '(.*?)' >/dev/null", hs, re.S)
+    m = re.search(r"# (?:v5\.13\.0: a|A) codex job before its gate step reads it itself\.\n\s*jq -e '(.*?)' >/dev/null", hs, re.S)
     running = m.group(1) if m else ""
     check(bool(sel) and bool(running), "H0 the handoff's selectors are found")
     if sel:

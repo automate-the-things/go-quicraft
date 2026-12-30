@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""code-review.yml v5.20.6 tests (owner ruling 1993): the blocking set is a repository variable.
+"""code-review.yml v5.20.6 tests: the blocking set is a repository variable.
 
 REVIEW_BLOCKING (vars) names the priorities whose findings make the Codex verdict
 REQUEST_CHANGES, space-separated. Unset, it is "P0 P1". Any token outside P0..P3, or a
@@ -172,9 +172,9 @@ check("W blocking_set is called with the variable; the decision and the body use
       and POST.index("BLOCKING=$(") < POST.index('jq -e --arg b "$BLOCKING"') < POST.index('jq -r --arg e "$event"')
       and "env.BLOCKING" in BODY)
 check("W the fixed P0-or-P1 test is gone from the verdict", '.priority == "P0" or .priority == "P1"' not in WF)
-check("W the header documents vars.REVIEW_BLOCKING", "#   vars.REVIEW_BLOCKING      v5.20.6:" in WF)
+check("W the header documents vars.REVIEW_BLOCKING", re.search(r"(?m)^#   vars\.REVIEW_BLOCKING(?: +v5\.20\.6)?: the priorities that request changes", WF) is not None)
 check("W the changelog has the v5.20.6 entry, before v5.20.5",
-      "# v5.20.6 (owner ruling 1993)" in CHANGELOG and CHANGELOG.index("# v5.20.6 (owner ruling 1993)") < CHANGELOG.index("\n# v5.20.5 "))
+      "# v5.20.6 (2026-12-13)" in CHANGELOG and CHANGELOG.index("# v5.20.6 (2026-12-13)") < CHANGELOG.index("\n# v5.20.5 "))
 if HANDBOOK:
     root = HERE.parents[3]
     rd = (HERE.parent / "README.md").read_text()
