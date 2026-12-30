@@ -1,5 +1,41 @@
 #!/usr/bin/env bash
-# ci-image-cache.sh v13 (ci-template v1.91.2): with CI_IMAGE_RUN_TAG=1 on a
+# ci-image-cache.sh v16 (ci-template v1.93.1): with IMAGE_REF set and run tags
+# (CI_IMAGE_RUN_TAG=1) `pull` succeeds only with the image of that digest. A
+# pull request job no longer takes the shared tag then, and where this run
+# already uses another image on the host (its own build, made while the
+# registry did not answer) `pull` says so and exits 1. Before, it reported a
+# pull and left the job with the other image. The run's next job on the host
+# takes the image a job of the run pulled by that digest without asking the
+# registry again (ci-image-once.sh v4 `built <image> <digest>`).
+# v15 (ci-template v1.93.0): third-party
+# images come from one shared public namespace, by the pinned digest. A
+# repository lists its third-party pins in scripts/tool-pins.sh:
+#   THIRD_PARTY_IMAGES=GO_IMAGE,BUILDKIT_IMAGE      (comma-separated names)
+#   GO_IMAGE=golang:1.27.5-bookworm@sha256:<64 hex>  (upstream name:tag@digest)
+# The copy of <upstream>@<digest> is ghcr.io/<owner>/third-party/<path>, where
+# <path> is the upstream repository path without its registry and without
+# Docker Hub's library/ (golang, moby/buildkit, stefanberger/swtpm), tagged
+# <tag> and sha256-<hex> so every pinned digest keeps a tag.
+#   mirror                  main only (push, dispatch, schedule): copies each
+#                           pin's whole index that ghcr.io does not hold, with
+#                           `docker buildx imagetools create`, and fails unless
+#                           the copy's digest is the pin
+#   resolve third-party     read-only: prints one line, NAME=<copy>@<digest>
+#                           for every pin, for MAKEFLAGS; fails naming the
+#                           first pin with no copy. No upstream registry is
+#                           ever read at run time.
+#   pull third-party NAME   pulls NAME's copy by digest, or fails naming it
+# resolve and pull read anonymously, so a copy that is not yet public fails
+# there, naming the image, and never later inside a build.
+# v14: `pull` asks the registry up to 3 times
+# (CI_PULL_TRIES), 15 s apart (CI_PULL_RETRY_WAIT), each try ended after 300 s
+# (CI_PULL_TIMEOUT): 16 minutes at most, inside the shortest limit of a job
+# that pulls (20 minutes, ci-web.yml). The failures of all v11 rounds count
+# together, so a race for the tag does not start the tries again. The last
+# error of `docker pull` is printed without the registry token, a URL's query
+# or an IP address. An image the registry does not hold is a miss and is asked
+# for once.
+# v13 (ci-template v1.91.2): with CI_IMAGE_RUN_TAG=1 on a
 # pool runner `pull` leaves the image under the run's own tag
 # (ci-image-once.sh v3 `tag`). The shared tag, `make -s <family>-image`, is
 # read once and never taken off its image: before, a main or merge_group job
@@ -22,6 +58,8 @@
 # The tag goes, not the image, so running containers keep running; but another
 # run's job on that host that starts a container by this tag finds no image
 # until the new build ends (v9 did so only while no container used the image).
+# LOCAL: no workflow here calls the third-party commands of v15 yet:
+# scripts/tool-pins.sh has no THIRD_PARTY_IMAGES line.
 # LOCAL: v9 (a scan exception for the npm of web images) is not taken; this
 # repository has no such image, and every finding is refused as before.
 # ci-image-cache.sh v8 (ci-template v1.85.3): `save` runs
@@ -142,6 +180,46 @@ trust_class() {
   printf '%s' "$class"
 }
 
+# v14: the last line of what `docker pull` said, fit for a public log: the job
+# token, the query of a signed download URL and every IP address are removed.
+pull_error() {
+  local msg=$1
+  [ -z "${GHCR_TOKEN:-}" ] || msg=${msg//"$GHCR_TOKEN"/<token>}
+  printf '%s\n' "$msg" | tr -d '\r' \
+    | sed -E -e 's/\?[^[:space:]"]*/?<query>/g' \
+        -e 's/[0-9]{1,3}(\.[0-9]{1,3}){3}/<address>/g' \
+        -e 's/\[[0-9A-Fa-f]*:[0-9A-Fa-f:.]*(%[^]]*)?\]/<address>/g' \
+    | awk 'NF { l = $0 } END { print substr(l, 1, 500) }'
+}
+
+# v14: pull_image <reference>. Returns 0 once the daemon holds the image, 1
+# when the registry does not hold it (asked once) or when every try failed;
+# either way the reason is in the log. It reads the script-level cfg. The
+# failures of one run of this script count together (pull_fails), so v11's
+# rounds do not multiply the tries.
+pull_fails=0
+pull_image() {
+  local ref=$1 tries=${CI_PULL_TRIES:-3} wait=${CI_PULL_RETRY_WAIT:-15} limit=${CI_PULL_TIMEOUT:-300} rc raw err
+  while :; do
+    rc=0
+    raw=$(DOCKER_CONFIG=$cfg timeout -k 10 "$limit" docker pull -q "$ref" 2>&1 >/dev/null) || rc=$?
+    [ "$rc" -ne 0 ] || return 0
+    pull_fails=$((pull_fails + 1))
+    err=$(pull_error "$raw")
+    if grep -qiE 'manifest unknown|name unknown|manifest for .* not found|repository does not exist|: not found[[:space:]]*$' <<<"$raw"; then
+      echo "ci-image-cache: the registry does not hold $ref: $err"
+      return 1
+    fi
+    case $rc in 124 | 137) err="stopped after ${limit}s${err:+; $err}" ;; esac
+    if [ "$pull_fails" -ge "$tries" ]; then
+      echo "ci-image-cache: the pull of $ref failed $pull_fails times; the last error: ${err:-none (exit $rc)}"
+      return 1
+    fi
+    echo "ci-image-cache: the pull of $ref failed (attempt $pull_fails); trying again in ${wait}s"
+    sleep "$wait"
+  done
+}
+
 # v6: the github.com path, ghcr.io under the repository, for both image
 # families. It exits; the forge path below never runs on github.com.
 #
@@ -168,12 +246,20 @@ content_hash() {
 
 # The digest of ghcr.io/$path:$tag, read-only, with the job token on stdin.
 # Prints sha256:<64 hex> and returns 0, or prints nothing and returns 1.
+# v15: a third argument `public` reads with an anonymous token, whatever
+# GHCR_TOKEN holds: a third-party copy that answers is one every build step
+# can pull with no login.
 ghcr_digest() {
   local path=$1 tag=$2 tok digest
-  [ -n "${GHCR_TOKEN:-}" ] || return 1
-  tok=$(printf 'user = "x-access-token:%s"\n' "$GHCR_TOKEN" \
-    | curl -fsS --max-time 20 -K - "https://ghcr.io/token?scope=repository:$path:pull" 2>/dev/null \
-    | sed -n 's/.*"token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p') || tok=''
+  if [ "${3:-}" = public ]; then
+    tok=$(curl -fsS --max-time 20 "https://ghcr.io/token?scope=repository:$path:pull" 2>/dev/null \
+      | sed -n 's/.*"token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p') || tok=''
+  else
+    [ -n "${GHCR_TOKEN:-}" ] || return 1
+    tok=$(printf 'user = "x-access-token:%s"\n' "$GHCR_TOKEN" \
+      | curl -fsS --max-time 20 -K - "https://ghcr.io/token?scope=repository:$path:pull" 2>/dev/null \
+      | sed -n 's/.*"token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p') || tok=''
+  fi
   [ -n "$tok" ] || return 1
   digest=$(printf 'header = "Authorization: Bearer %s"\n' "$tok" \
     | curl -fsSI --max-time 20 -K - \
@@ -188,11 +274,116 @@ ghcr_digest() {
   printf '%s' "$digest"
 }
 
+# v15: the third-party pins. pins prints "NAME UPSTREAM PATH TAG DIGEST" for
+# each name in THIRD_PARTY_IMAGES, read from scripts/tool-pins.sh as text
+# (never sourced), or dies naming the line that is not a pin.
+PINS=scripts/tool-pins.sh
+pins() {
+  local list name val ref reg rpath tag digest owner
+  [ -f "$PINS" ] || die "$PINS does not exist; it lists the third-party pins"
+  list=$(sed -n 's/^THIRD_PARTY_IMAGES=["'\'']\{0,1\}\([A-Z0-9_,]*\)["'\'']\{0,1\}[[:space:]]*$/\1/p' "$PINS" | tail -n 1)
+  [ -n "$list" ] || die "$PINS has no THIRD_PARTY_IMAGES=<NAME>,<NAME> line"
+  owner=$(printf '%s' "${GITHUB_REPOSITORY%%/*}" | tr '[:upper:]' '[:lower:]')
+  for name in ${list//,/ }; do
+    val=$(sed -n "s/^$name=[\"']\{0,1\}\([^\"' ]*\)[\"']\{0,1\}[[:space:]]*\$/\1/p" "$PINS" | tail -n 1)
+    [[ $val =~ ^([a-z0-9._/:-]+):([A-Za-z0-9_][A-Za-z0-9_.-]{0,127})@(sha256:[0-9a-f]{64})$ ]] \
+      || die "$name in $PINS is '$val', not <name>:<tag>@sha256:<64 hex>"
+    ref=${BASH_REMATCH[1]} tag=${BASH_REMATCH[2]} digest=${BASH_REMATCH[3]}
+    reg=${ref%%/*}
+    if [ "$reg" != "$ref" ] && { [[ $reg == *.* ]] || [[ $reg == *:* ]] || [ "$reg" = localhost ]; }; then
+      rpath=${ref#*/}
+    else
+      reg=docker.io rpath=$ref
+    fi
+    rpath=${rpath#library/}
+    [ "$reg/${rpath%%/*}" != "ghcr.io/$owner" ] || die "$name is this organization's own image, not a third-party pin"
+    printf '%s %s %s %s %s\n' "$name" "$ref" "$owner/third-party/$rpath" "$tag" "$digest"
+  done
+}
+
+third_party() {
+  local cmd=$1 name up path tag digest got want line try out='' all
+  shift
+  [ -n "${GITHUB_REPOSITORY:-}" ] || die "GITHUB_REPOSITORY is not set"
+  if [ "$cmd" = mirror ]; then
+    case ${GITHUB_EVENT_NAME:-} in
+      push|workflow_dispatch|schedule) ;;
+      *) die "mirror runs on a push, a dispatch or a schedule on main only" ;;
+    esac
+    [ "${GITHUB_REF:-}" = refs/heads/main ] || die "mirror runs on main only"
+    [ -n "${GHCR_TOKEN:-}" ] || die "GHCR_TOKEN is not set (the mirror job passes the workflow GITHUB_TOKEN)"
+  fi
+  # Read once, here: a pin that is not one fails the command before any
+  # registry is read (a die inside a process substitution would not). The
+  # loops read the pins on fd 3, so nothing they run can take stdin's lines.
+  all=$(pins) || exit 1
+  case $cmd in
+    resolve)
+      while read -r name up path tag digest <&3; do
+        got=$(ghcr_digest "$path" "$digest" public) \
+          || die "$up:$tag@$digest has no public ghcr.io copy: run the mirror job on main (toolchain-image.yml); a new package is public once an organization owner changes its visibility"
+        out="$out${out:+ }$name=ghcr.io/$path:$tag@$digest"
+      done 3<<<"$all"
+      printf '%s\n' "$out"
+      exit 0
+      ;;
+    pull)
+      want=${1:-}
+      [ -n "$want" ] || die "usage: ci-image-cache.sh pull third-party <NAME>"
+      line=$(awk -v n="$want" '$1 == n' <<<"$all")
+      [ -n "$line" ] || die "$want is not in THIRD_PARTY_IMAGES in $PINS"
+      read -r name up path tag digest <<<"$line"
+      ghcr_digest "$path" "$digest" public >/dev/null \
+        || die "$up:$tag@$digest has no public ghcr.io copy: run the mirror job on main (toolchain-image.yml); a new package is public once an organization owner changes its visibility"
+      pull_image "ghcr.io/$path@$digest" || die "the pull of ghcr.io/$path@$digest failed"
+      echo "ci-image-cache: pulled ghcr.io/$path@$digest ($name)"
+      exit 0
+      ;;
+    mirror)
+      printf '%s' "$GHCR_TOKEN" | DOCKER_CONFIG=$cfg docker login ghcr.io -u x-access-token --password-stdin >/dev/null
+      while read -r name up path tag digest <&3; do
+        if got=$(ghcr_digest "$path" "$digest") && [ "$got" = "$digest" ]; then
+          echo "ci-image-cache: ghcr.io/$path holds $digest ($name); nothing to copy"
+          continue
+        fi
+        # The whole index, as the pin names it: one source and no platform
+        # or annotation, so the copy's digest is the pin's.
+        try=1
+        until DOCKER_CONFIG=$cfg docker buildx imagetools create \
+                --tag "ghcr.io/$path:$tag" --tag "ghcr.io/$path:${digest/:/-}" "$up:$tag@$digest" >/dev/null; do
+          [ "$try" -lt "${CI_PUBLISH_TRIES:-4}" ] \
+            || die "the copy of $up:$tag@$digest to ghcr.io/$path failed $try times; if the package ghcr.io/$path exists, an organization owner adds this repository with the Write role under the package's Manage Actions access"
+          echo "ci-image-cache: the copy of $up:$tag@$digest failed (attempt $try); retrying in ${CI_PUBLISH_WAIT:-30}s"
+          sleep "${CI_PUBLISH_WAIT:-30}"
+          try=$((try + 1))
+        done
+        # Checked by the digest's own tag: another repository may move <tag>.
+        got=$(ghcr_digest "$path" "${digest/:/-}") || got=none
+        [ "$got" = "$digest" ] || die "ghcr.io/$path:${digest/:/-} is $got after the copy, not the pinned $digest"
+        echo "ci-image-cache: copied $up:$tag@$digest to ghcr.io/$path ($name)"
+        echo "::notice title=third-party::ghcr.io/$path:$tag@$digest"
+      done 3<<<"$all"
+      exit 0
+      ;;
+  esac
+}
+
 ghcr() {
   # cfg is script-level: the EXIT trap reads it after this function unwinds
   # (v7; a local cfg ended every failure in `cfg: unbound variable`).
   local cmd=${1:-} fam=toolchain local_tag repo path hash tag ref digest want got try
   [ $# -gt 0 ] && shift
+  # v15: the third-party pins need no Makefile.
+  case $cmd:${1:-} in
+    mirror:*) cfg=$(mktemp -d)
+      trap 'rm -f "${cfg:-/nonexistent}/config.json"; rmdir "${cfg:-/nonexistent}" 2>/dev/null || true' EXIT
+      third_party mirror ;;
+    resolve:third-party) shift; third_party "$cmd" "$@" ;;
+    # An empty docker configuration: the pull is anonymous, as the check is.
+    pull:third-party) shift; cfg=$(mktemp -d)
+      trap 'rm -f "${cfg:-/nonexistent}/config.json"; rmdir "${cfg:-/nonexistent}" 2>/dev/null || true' EXIT
+      third_party "$cmd" "$@" ;;
+  esac
   case ${1:-} in toolchain|it) fam=$1; shift ;; esac
   local_tag=$(make -s "$fam-image") || die "make -s $fam-image failed"
   case $local_tag in
@@ -235,11 +426,20 @@ ghcr() {
       # them (v13) it stays. A `pr` job may use it.
       class=$(trust_class) || exit 1
       held=$(docker image inspect -f '{{.Id}}' "$local_tag" 2>/dev/null) || held=''
+      # v16: this run's image; with IMAGE_REF and run tags only when a job of
+      # the run pulled it by that very digest.
+      has_run_image() {
+        if [ -n "$runtag" ] && [ -n "${IMAGE_REF:-}" ]; then
+          scripts/ci-image-once.sh built "$local_tag" "${IMAGE_REF##*@}"
+        else
+          scripts/ci-image-once.sh built "$local_tag"
+        fi
+      }
       distrust() {
         # v11: another job of this run may have the image by now; then this
         # job takes it. Otherwise: what the tag names now, not what it named
         # before the lookup.
-        if [ -x scripts/ci-image-once.sh ] && scripts/ci-image-once.sh built "$local_tag"; then exit 0; fi
+        if [ -x scripts/ci-image-once.sh ] && has_run_image; then exit 0; fi
         held=$(docker image inspect -f '{{.Id}}' "$local_tag" 2>/dev/null) || held=''
         [ -n "$held" ] || return 0
         if [ -n "$runtag" ]; then
@@ -267,8 +467,14 @@ ghcr() {
         exit 0
       fi
       if [ -n "$runtag" ]; then
-        if [ "$class" = pr ] && [ -z "${IMAGE_REF:-}" ] && scripts/ci-image-once.sh built "$local_tag"; then exit 0; fi
-        if [ "$class" = pr ] && scripts/ci-image-once.sh take "$local_tag"; then exit 0; fi
+        if [ -n "${IMAGE_REF:-}" ]; then
+          case $IMAGE_REF in
+            "ghcr.io/$path@sha256:"*) if has_run_image; then exit 0; fi ;;
+          esac
+        elif [ "$class" = pr ]; then
+          if has_run_image; then exit 0; fi
+          if scripts/ci-image-once.sh take "$local_tag"; then exit 0; fi
+        fi
       elif [ -n "$held" ] && [ "$class" = pr ]; then
         echo "ci-image-cache: the daemon holds $local_tag; no pull (a pr job)"
         exit 0
@@ -302,17 +508,27 @@ ghcr() {
       # loses such a race starts again; the layers are already there.
       try=1
       while :; do
-        if ! DOCKER_CONFIG=$cfg docker pull -q "ghcr.io/$path@$digest" >/dev/null 2>&1; then
+        if ! pull_image "ghcr.io/$path@$digest"; then
           distrust
-          echo "ci-image-cache: the pull of ghcr.io/$path@$digest failed; the job builds $local_tag"
+          echo "ci-image-cache: no pulled image; the job builds $local_tag"
           exit 1
         fi
         got=$(docker image inspect -f '{{.Id}}' "ghcr.io/$path@$digest" 2>/dev/null) || got=''
         if [ -n "$runtag" ]; then
           # v13: the run's record and the run tag, then the shared tag.
-          if [ -n "$got" ] && scripts/ci-image-once.sh record "$local_tag" "$got"; then
+          rc=1
+          if [ -n "$got" ]; then
+            rc=0
+            scripts/ci-image-once.sh record "$local_tag" "$got" ${runtag:+${IMAGE_REF:+"$digest"}} || rc=$?
+          fi
+          if [ "$rc" -eq 0 ]; then
             scripts/ci-image-once.sh share "$local_tag" "$got" || true
             break
+          fi
+          if [ "$rc" -eq 3 ]; then
+            docker image rm "ghcr.io/$path@$digest" >/dev/null 2>&1 || true   # untags only
+            echo "ci-image-cache: this run's $local_tag$runtag on this host is not the image of $digest; no pulled image"
+            exit 1
           fi
         elif [ -n "$got" ]; then
           # The record first: from here on no job of this run takes the tag off.
@@ -399,7 +615,7 @@ ghcr() {
       exit 0
       ;;
     *)
-      die "usage: ci-image-cache.sh resolve|pull [toolchain|it] | save toolchain|it <file> | publish [toolchain|it] [make args]"
+      die "usage: ci-image-cache.sh resolve|pull [toolchain|it|third-party <NAME>] | save toolchain|it <file> | publish [toolchain|it] [make args] | mirror"
       ;;
   esac
 }
@@ -435,8 +651,8 @@ case ${1:-} in
       echo "ci-image-cache: the daemon holds $local_tag; no pull"
       exit 0
     fi
-    if ! DOCKER_CONFIG=$cfg docker pull -q "$remote" >/dev/null 2>&1; then
-      echo "ci-image-cache: $remote is not in the registry (or the pull failed); the job builds it"
+    if ! pull_image "$remote"; then
+      echo "ci-image-cache: no pulled image; the job builds $local_tag"
       exit 1
     fi
     digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$remote" 2>/dev/null || echo unknown)
