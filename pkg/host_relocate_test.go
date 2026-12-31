@@ -921,6 +921,127 @@ func assertRelocateRefused(t *testing.T, h *Host, dataDir string) {
 // the recorded DataDir "" and no snapshot ran in the host's NodeHostDir, so a
 // DataDir inside that directory, or one holding it, is refused: removing the
 // NodeHostDir later would remove the snapshots the replica takes there.
+// foldNameFS is a snapshot filesystem on which the names of one directory
+// entry, real and alias, reach one directory, as two spellings do on a
+// case-insensitive filesystem.
+type foldNameFS struct {
+	osSnapshotFS
+	parent, real, alias string
+}
+
+func (f foldNameFS) fold(name string) string {
+	alias := filepath.Join(f.parent, f.alias)
+	if name == alias || pathWithin(name, alias) {
+		return filepath.Join(f.parent, f.real) + name[len(alias):]
+	}
+	return name
+}
+
+func (f foldNameFS) Stat(name string) (fs.FileInfo, error) {
+	return f.osSnapshotFS.Stat(f.fold(name))
+}
+
+func (f foldNameFS) Open(name string) (snapshotFile, error) {
+	return f.osSnapshotFS.Open(f.fold(name))
+}
+
+// TestRelocate_SnapshotsDirBySecondNameRefused: a replica with the recorded
+// DataDir "" is not relocated to the snapshots directory of its NodeHostDir,
+// whatever name reaches that directory: nothing was copied, and removing the
+// NodeHostDir would remove the live data.
+func TestRelocate_SnapshotsDirBySecondNameRefused(t *testing.T) {
+	symlink := func(t *testing.T, target, name string) {
+		t.Helper()
+		if err := os.Symlink(target, name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		// arrange returns the second name of node/snapshots and the
+		// filesystem of the host.
+		arrange func(t *testing.T, root, node string) (string, snapshotFS)
+	}{
+		{"LinkToNodeHostDir", func(t *testing.T, root, node string) (string, snapshotFS) {
+			link := filepath.Join(root, "link")
+			symlink(t, node, link)
+			return filepath.Join(link, "snapshots"), osSnapshotFS{}
+		}},
+		{"LinkToSnapshotsDir", func(t *testing.T, root, node string) (string, snapshotFS) {
+			link := filepath.Join(root, "link")
+			symlink(t, filepath.Join(node, "snapshots"), link)
+			return link, osSnapshotFS{}
+		}},
+		{"SnapshotsDirIsALink", func(t *testing.T, root, node string) (string, snapshotFS) {
+			snapshots, disk := filepath.Join(node, "snapshots"), filepath.Join(root, "disk")
+			if err := os.Rename(snapshots, disk); err != nil {
+				t.Fatal(err)
+			}
+			symlink(t, disk, snapshots)
+			return disk, osSnapshotFS{}
+		}},
+		{"OtherCase", func(_ *testing.T, root, _ string) (string, snapshotFS) {
+			return filepath.Join(root, "Node", "snapshots"), foldNameFS{parent: root, real: "node", alias: "Node"}
+		}},
+	} {
+		for _, snapshot := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/snapshot=%t", tc.name, snapshot), func(t *testing.T) {
+				root, d := newRelocateDirs(t)
+				seedRelocateReplica(t, d, "", snapshot)
+				if err := os.MkdirAll(filepath.Join(d.node, "snapshots"), 0o750); err != nil {
+					t.Fatal(err)
+				}
+				second, fsys := tc.arrange(t, root, d.node)
+				h := newRelocateHost(t, d, withSnapshotFS(fsys))
+				defer mustCloseHost(t, h)
+				assertRelocateRefused(t, h, second)
+			})
+		}
+	}
+}
+
+// statFailPathFS fails Stat of one name with an error other than "does not
+// exist".
+type statFailPathFS struct {
+	osSnapshotFS
+	name string
+}
+
+func (f statFailPathFS) Stat(name string) (fs.FileInfo, error) {
+	if name == f.name {
+		return nil, errStatInjected
+	}
+	return f.osSnapshotFS.Stat(name)
+}
+
+// TestRelocate_DirectoryLookupFailureRefused: a directory whose identity
+// cannot be read may be the old one, so the call refuses.
+func TestRelocate_DirectoryLookupFailureRefused(t *testing.T) {
+	for _, name := range []string{"a", "x"} { // the old root; a parent of the new one
+		t.Run(name, func(t *testing.T) {
+			root, d := newRelocateDirs(t)
+			dirA, dirB := filepath.Join(root, "a"), filepath.Join(root, "x", "b")
+			seedRelocateReplica(t, d, dirA, false)
+			if err := os.MkdirAll(dirB, 0o750); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(dirA, 0o750); err != nil {
+				t.Fatal(err)
+			}
+			h := newRelocateHost(t, d, withSnapshotFS(statFailPathFS{name: filepath.Join(root, name)}))
+			defer mustCloseHost(t, h)
+			_, err := h.RelocateReplica(relocateShard, relocateReplica, dirB)
+			var re *RelocateReplicaError
+			if !errors.As(err, &re) || !errors.Is(err, errStatInjected) {
+				t.Errorf("RelocateReplica = %v, want *RelocateReplicaError wrapping the lookup failure", err)
+			}
+			if dataDir, _ := relocateRecords(t, h); dataDir != dirA {
+				t.Errorf("recorded DataDir after the refusal = %q, want %q", dataDir, dirA)
+			}
+		})
+	}
+}
+
 func TestRelocate_WithoutSnapshotNestedWithNodeHostDirRefused(t *testing.T) {
 	for _, tc := range []struct{ name, dataDir string }{
 		{"Inside", filepath.Join("above", "node", "tenant")},
