@@ -67,8 +67,9 @@ Cyclic Redundancy-Check Codes with 24 and 32 Parity Bits*, IEEE Transactions on
 Communications 41(6), 1993. That paper is not freely redistributable, so the
 copy here is RFC 7143, which specifies the same polynomial and cites the paper.
 
-RFC 9846 replaces RFC 8446 and keeps the TLS 1.3 wire version. go-quicraft meets
-the requirements it adds; the results below name each one.
+RFC 9846 replaces RFC 8446 and keeps the TLS 1.3 wire version. The results below
+say which of the requirements it adds apply to go-quicraft, and what shows that
+each of those is met.
 
 ## Updates and verified errata
 
@@ -104,15 +105,17 @@ RFC 10007 has no result here yet.
 
 | RFC | Requirement or erratum | Result |
 |---|---|---|
-| RFC 9846 | §4.3.8: no key share is used on two connections | applies, met: `TestClientKeySharesFresh_QUIC` |
-| RFC 9846 | §4.7.1: a client without resumption ignores tickets | applies, met: `TestNoResumption_ProductionClientIgnoresTickets` |
-| RFC 9846 | §5.5: keys change before the usage limit | applies, met by quic-go |
+| RFC 9846 | §4.3.8: a client uses no key share on two connections | applies, met: `TestClientKeySharesFresh_QUIC` |
+| RFC 9846 | §4.3.8: a server uses no key share on two connections | applies, met: `TestUpdatingRFCs_KeyShareReuse` |
+| RFC 9846 | §4.3.8: client and server permit a peer that reuses its share | applies, met: `TestUpdatingRFCs_KeyShareReuse` |
+| RFC 9846 | §4.7.1: a client without resumption ignores tickets | applies, met: `TestUpdatingRFCs_ProductionClientReceivesTicket` |
+| RFC 9846 | §5.5: keys change before the usage limit | does not apply: the limit counts TLS records, and QUIC protects packets in their place (RFC 9001 §5); see [packet limits](#packet-limits) |
 | RFC 9846 | §4.7.3: limit on the number of KeyUpdate messages | does not apply: QUIC forbids the message (RFC 9001 §6) |
 | RFC 9846 | §6.2: `general_error` | does not apply: the alert is optional, and go-quicraft chooses no alert |
 | RFC 9846 | 9040 | applies, met: `TestUpdatingRFCs_ClientHelloWithoutSupportedVersions` |
 | RFC 8446 | 5483, 5868, 8423, 8795 | apply, met by crypto/tls, crypto/ecdh and crypto/ecdsa |
 | RFC 8446 | 6123 | applies, met: `TestListenerRefusesUnauthenticatedClients` |
-| RFC 8446 | 7250 | applies, met: `TestNoResumption_ProductionClientIgnoresTickets` |
+| RFC 8446 | 7250 | applies, met: `TestUpdatingRFCs_ProductionClientReceivesTicket` |
 | RFC 8446 | 6142, 8799, 8803 | do not apply, no tickets or PSKs: `TestMTLSConfig_NoTicketsNoCache` |
 | RFC 8446 | 6146 | does not apply, no early data: `TestEarlyData_ListenerConfigLeavesItOff` |
 | RFC 8446 | 7303 | does not apply: QUIC does not close with `close_notify` |
@@ -122,7 +125,8 @@ RFC 10007 has no result here yet.
 | RFC 7748 | 4730, 7625 | do not apply: curve448 is not used; notation only |
 | RFC 5280 | RFC 6818 | does not apply: rules for the CA and scope notes |
 | RFC 5280 | RFC 8398, 9598 | do not apply: no email address is read from a certificate |
-| RFC 5280 | RFC 8399, 9549 | apply, met by crypto/x509: DNS names compare without regard to case |
+| RFC 5280 | RFC 8399, 9549: comparison of DNS names and of name constraints | apply, met: `TestUpdatingRFCs_InternationalizedNames`; see [internationalized names](#internationalized-names) |
+| RFC 5280 | RFC 8399, 9549: email addresses, domain components and display of names | do not apply: no email address or domain component is read from a certificate, and there is no user interface |
 | RFC 5280 | RFC 9608 §4: a `noRevAvail` leaf | applies, met: `TestCRLIssuerCoverage_NoRevAvailLeafCheckedAsAnyOther`; the RFC allows leaving the revocation check out, and go-quicraft keeps it |
 | RFC 5280 | RFC 9608 §3: `noRevAvail` together with a CA flag, a CRL location or an OCSP location makes a certificate invalid | applies, not met: the combination is not refused; a configured revocation check still runs |
 | RFC 5280 | RFC 9618 | applies, met by crypto/x509 |
@@ -136,3 +140,28 @@ RFC 10007 has no result here yet.
 | RFC 2104 | RFC 6151 | does not apply: MD5 is not used |
 | RFC 8018 | RFC 9579, 9879 | do not apply: PKCS #12 is not used |
 | RFC 8018 | 5808, 5809 | do not apply: text of the ASN.1 module |
+
+#### Packet limits
+
+RFC 9001 §6.6 limits the packets one key may protect and the packets that may
+fail authentication. This is what the source of quic-go does at the pinned
+version for the keys of 1-RTT packets; no test here shows it:
+
+- It starts a key update after 100 packets with the first key, and after 100,000
+  packets sent or received with each later one. The peer must have acknowledged a
+  packet of the current key first. The limit for AES-GCM is 2^23 packets.
+- It counts the packets that fail authentication over all these keys, and closes
+  the connection with AEAD_LIMIT_REACHED before the limit of the cipher suite:
+  2^52 for AES-GCM, 2^36 for ChaCha20-Poly1305.
+
+#### Internationalized names
+
+A certificate carries a host name with letters outside ASCII as A-labels
+(`xn--…`). The host of a peer address is compared as it is configured:
+
+- Names are compared whole and without regard to case, A-labels included. A name
+  constraint of a CA is compared label by label, also without regard to case.
+- A U-label (`bücher.example`) is not converted. It matches no certificate, and
+  the dial fails; configure the A-label.
+- Any other name outside ASCII is refused in the same way, and so is a
+  certificate that carries such a name without A-labels.
