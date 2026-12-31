@@ -1,7 +1,7 @@
 # Reference standards
 
 > **Status: REFERENCE** · Scope: every standard this library implements, its
-> pinned copy and the package that implements it · Last verified: 2026-12-27
+> pinned copy and the package that implements it · Last verified: 2026-12-31
 
 **Standards first:** where an industry standard such as an RFC exists,
 go-quicraft implements it precisely and designs nothing in its place. The
@@ -67,8 +67,8 @@ Cyclic Redundancy-Check Codes with 24 and 32 Parity Bits*, IEEE Transactions on
 Communications 41(6), 1993. That paper is not freely redistributable, so the
 copy here is RFC 7143, which specifies the same polynomial and cites the paper.
 
-RFC 9846 replaces RFC 8446 and keeps the TLS 1.3 wire version. Which of its
-requirements ask for more than go-quicraft does today is still open.
+RFC 9846 replaces RFC 8446 and keeps the TLS 1.3 wire version. go-quicraft meets
+the requirements it adds; the results below name each one.
 
 ## Updates and verified errata
 
@@ -76,7 +76,7 @@ A pinned RFC is read together with the RFCs that update it and with its verified
 technical errata. This table lists both, as the
 [RFC Editor](https://www.rfc-editor.org/) publishes them; an RFC that is not
 listed has neither. An updating RFC is named because it updates the pinned
-document; the table does not say that go-quicraft implements it.
+document; [Results](#results) says which of them apply to go-quicraft.
 
 | Pinned RFC | Updated by | Verified technical errata | What they concern |
 |---|---|---|---|
@@ -91,3 +91,46 @@ document; the table does not say that go-quicraft implements it.
 | [RFC 8439](https://www.rfc-editor.org/errata/rfc8439) | — | 5689, 5989, 6025, 7880 | 5689, 5989, 7880: block bounds and concatenation in the pseudocode; 6025: integer size for Poly1305 arithmetic |
 | [RFC 2104](https://www.rfc-editor.org/errata/rfc2104) | RFC 6151 | — | security considerations for MD5 and HMAC-MD5 |
 | [RFC 8018](https://www.rfc-editor.org/errata/rfc8018) | RFC 9579, 9879 | 5808, 5809 | RFC 9879 (which replaces 9579): PBMAC1 in PKCS #12; 5808, 5809: ASN.1 module syntax |
+
+### Results
+
+Each updating RFC and each erratum above was compared with the code: with
+go-quicraft, and with the Go standard library, quic-go and golang.org/x/crypto at
+the versions [go.mod](../../go.mod) pins. A result names the test that shows it. "By
+quic-go" and the like mean that the library alone decides the behaviour, so there
+is no test here.
+
+| RFC | Requirement or erratum | Result |
+|---|---|---|
+| RFC 9846 | §4.3.8: no key share is used on two connections | applies, met: `TestClientKeySharesFresh_QUIC` |
+| RFC 9846 | §4.7.1: a client without resumption ignores tickets | applies, met: `TestNoResumption_ProductionClientIgnoresTickets` |
+| RFC 9846 | §5.5: keys change before the usage limit | applies, met by quic-go |
+| RFC 9846 | §4.7.3: limit on the number of KeyUpdate messages | does not apply: QUIC forbids the message (RFC 9001 §6) |
+| RFC 9846 | §6.2: `general_error` | does not apply: the alert is optional, and go-quicraft chooses no alert |
+| RFC 9846 | 9040 | applies, met: `TestUpdatingRFCs_ClientHelloWithoutSupportedVersions` |
+| RFC 8446 | 5483, 5868, 8423, 8795 | apply, met by crypto/tls, crypto/ecdh and crypto/ecdsa |
+| RFC 8446 | 6123 | applies, met: `TestListenerRefusesUnauthenticatedClients` |
+| RFC 8446 | 7250 | applies, met: `TestNoResumption_ProductionClientIgnoresTickets` |
+| RFC 8446 | 6142, 8799, 8803 | do not apply, no tickets or PSKs: `TestMTLSConfig_NoTicketsNoCache` |
+| RFC 8446 | 6146 | does not apply, no early data: `TestEarlyData_ListenerConfigLeavesItOff` |
+| RFC 8446 | 7303 | does not apply: QUIC does not close with `close_notify` |
+| RFC 9000 | 6811, 7861, 8240, 9281 | apply, met by quic-go |
+| RFC 9000, RFC 9001 | 9274; 9272 | do not apply: wording only |
+| RFC 7301 | RFC 8447 | does not apply: rules for IANA registries |
+| RFC 7748 | 4730, 7625 | do not apply: curve448 is not used; notation only |
+| RFC 5280 | RFC 6818 | does not apply: rules for the CA and scope notes |
+| RFC 5280 | RFC 8398, 9598 | do not apply: no email address is read from a certificate |
+| RFC 5280 | RFC 8399, 9549 | apply, met by crypto/x509: DNS names compare without regard to case |
+| RFC 5280 | RFC 9608 §4: a `noRevAvail` leaf | applies, met: `TestCRLIssuerCoverage_NoRevAvailLeafCheckedAsAnyOther`; the RFC allows leaving the revocation check out, and go-quicraft keeps it |
+| RFC 5280 | RFC 9608 §3: `noRevAvail` together with a CA flag, a CRL location or an OCSP location makes a certificate invalid | applies, not met: the combination is not refused; a configured revocation check still runs |
+| RFC 5280 | RFC 9618 | applies, met by crypto/x509 |
+| RFC 5280 | RFC 9925 §4: an unsigned certificate is refused | applies, met: `TestUpdatingRFCs_LeafRefusedInHandshake` |
+| RFC 5280 | 9259 | applies, met: `TestUpdatingRFCs_LeafRefusedInHandshake` |
+| RFC 5280 | 5802, 5938, 6414, 7661 | do not apply: comments, wording and a definition |
+| RFC 6960 | RFC 8954, 9654 | do not apply: the nonce is optional and not sent; the age of a response is checked instead, `TestValidateOCSPFreshness` |
+| RFC 6960 | 6165, 6166, 6167 | do not apply: a responder is not chosen by its `KeyHash` |
+| RFC 6960 | 7961, 7962 | do not apply: text of the ASN.1 modules |
+| RFC 8439 | 5689, 5989, 6025, 7880 | do not apply: pseudocode and advice for an implementation; golang.org/x/crypto implements the cipher |
+| RFC 2104 | RFC 6151 | does not apply: MD5 is not used |
+| RFC 8018 | RFC 9579, 9879 | do not apply: PKCS #12 is not used |
+| RFC 8018 | 5808, 5809 | do not apply: text of the ASN.1 module |
