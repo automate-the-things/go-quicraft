@@ -1135,6 +1135,7 @@ func TestRelocate_OldRootAgainstNewDirectory(t *testing.T) {
 		{"SnapshotsBySecondName", "link/snapshots", refused, refused, refused, changed},
 		{"Inside", "above/old/inner", refused, refused, refused, refused},
 		{"InsideBySecondName", "link/inner", refused, refused, refused, refused},
+		{"LinkInsideBySecondName", "link/out", refused, refused, refused, refused},
 		{"ApartShardLinkedIntoOld", "shardlink", refused, refused, refused, refused},
 		{"Apart", "apart", changed, changed, changed, changed},
 		{"EmptyDataDir", "", changed, changed, unchanged, unchanged},
@@ -1162,7 +1163,11 @@ func TestRelocate_OldRootAgainstNewDirectory(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				for name, target := range map[string]string{"link": old, "shardlink/shard-1": filepath.Join(oldTree, "shard-1")} {
+				for name, target := range map[string]string{
+					"link":              old,
+					"above/old/out":     filepath.Join(root, "apart"),
+					"shardlink/shard-1": filepath.Join(oldTree, "shard-1"),
+				} {
 					if err := os.Symlink(target, filepath.Join(root, name)); err != nil {
 						t.Fatal(err)
 					}
