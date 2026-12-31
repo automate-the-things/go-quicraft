@@ -2625,9 +2625,11 @@ func (p *snapshotPool) recoverSnapshotIndex(req snapshotRequest) (index uint64, 
 		scratch, decryptErr := p.decryptSnapshotToAnonymousScratch(
 			node.ReplicaSnapshotDir(), dataPath, req.shardID, req.replicaID, artifactIndex, logdbSnap.Epoch, barrier)
 		if decryptErr != nil {
-			// A barrier sealed under the decryption fails it as well. Sealed
-			// and unsealed again by now is an ordinary rejection.
-			if barrier.IsSealed() {
+			// A barrier sealed under the decryption refuses it as well. The
+			// error decides, not the barrier's state by now: an unseal since
+			// does not turn the refusal into a fault, and a seal since does
+			// not turn a fault into a refusal.
+			if isSealedRefusal(decryptErr) {
 				return 0, sealedBarrierRefusal(req, decryptErr)
 			}
 			return 0, &SnapshotError{

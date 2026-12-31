@@ -20,6 +20,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/jeremyhahn/go-quicraft/pkg/seal"
 )
 
 // A runtime snapshot recovery rejected before the state machine restore began
@@ -202,6 +204,22 @@ func sealedBarrierRefusal(req snapshotRequest, cause error) error {
 		Save:      false,
 		Err:       &sealedRecoveryError{err: cause},
 	}
+}
+
+// isSealedRefusal reports that err is the barrier's sealed refusal and nothing
+// else: every cause in its Unwrap tree is seal.ErrBarrierSealed. An error that
+// joins the refusal with another fault is that fault.
+func isSealedRefusal(err error) bool {
+	causes := unwrapAll(err)
+	if len(causes) == 0 {
+		return errors.Is(err, seal.ErrBarrierSealed)
+	}
+	for _, cause := range causes {
+		if !isSealedRefusal(cause) {
+			return false
+		}
+	}
+	return true
 }
 
 // sealedWaitContinues reports whether the node's recovery is waiting for the
