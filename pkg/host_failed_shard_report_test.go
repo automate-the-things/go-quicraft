@@ -52,8 +52,7 @@ func poisonableLeader(t *testing.T) (c *transferCluster, x uint64, before *Shard
 	c = newStatusCluster(t, nil, func(_, replicaID uint64) interface{} {
 		return &targetedPoisonSM{replicaID: replicaID, target: target}
 	})
-	x, _ = c.agreedLeader(transferWait)
-	c.awaitLeaderReplicas(x)
+	x, _ = c.leaderWithReplicas()
 	h := c.hosts[x-1]
 	before, err := h.ShardInfo(transferShard)
 	if err != nil {
