@@ -43,6 +43,25 @@ func checkHeaderAlgorithm(t *testing.T, ct []byte, want SymmetricAlgorithm) {
 	}
 }
 
+// refusedInFIPSMode reports whether Validate refuses alg in the mode this test
+// runs in. Only the ChaCha20 family in FIPS mode may be refused, and only with
+// ErrAlgorithmNotFIPSApproved; anything else fails the test.
+func refusedInFIPSMode(t *testing.T, alg SymmetricAlgorithm) bool {
+	t.Helper()
+	named := BarrierConfig{Algorithm: alg, DeploymentID: 1}
+	err := named.Validate()
+	if !FIPSEnabled() || (alg != AlgChaCha20Poly1305 && alg != AlgXChaCha20Poly1305) {
+		if err != nil {
+			t.Fatalf("Validate refuses %s, which this mode allows: %v", alg, err)
+		}
+		return false
+	}
+	if !errors.Is(err, ErrAlgorithmNotFIPSApproved) {
+		t.Fatalf("Validate with %s in FIPS mode = %v, want ErrAlgorithmNotFIPSApproved", alg, err)
+	}
+	return true
+}
+
 // TestUnsetAlgorithm_NewBarrierUsesAES256GCM checks that a new barrier with no
 // configured algorithm records and uses AES-256-GCM.
 func TestUnsetAlgorithm_NewBarrierUsesAES256GCM(t *testing.T) {
@@ -85,9 +104,8 @@ func TestUnsetAlgorithm_FollowsTheSealedRootKey(t *testing.T) {
 	ctx := context.Background()
 	for _, tc := range knownAlgorithms {
 		t.Run(tc.name, func(t *testing.T) {
-			named := BarrierConfig{Algorithm: tc.alg, DeploymentID: 1}
-			if err := named.Validate(); err != nil {
-				t.Skipf("%s cannot be used in this mode: %v", tc.name, err)
+			if refusedInFIPSMode(t, tc.alg) {
+				return
 			}
 			plaintext := []byte("written before the restart")
 			blob, s, ct := sealedUnder(t, tc.alg, plaintext)
@@ -179,4 +197,214 @@ func TestUnsetAlgorithm_LiveReloadKeepsTheAlgorithm(t *testing.T) {
 	}
 	ct, _ := mustRoundTrip(t, b, []byte("after the refusal"))
 	checkHeaderAlgorithm(t, ct, AlgAES256GCM)
+}
+
+// TestUnsetAlgorithm_LiveReloadOfANoneMarkerKeepsTheAlgorithm checks that an
+// unsealed barrier refuses an authenticated blob that names the strategy none
+// and no algorithm: adopting the default would relabel its active cipher.
+func TestUnsetAlgorithm_LiveReloadOfANoneMarkerKeepsTheAlgorithm(t *testing.T) {
+	ctx := context.Background()
+	plaintext := []byte("written under AES-128-GCM")
+	blob, s, ct := sealedUnder(t, AlgAES128GCM, plaintext)
+	b := MustNewBarrier(testBarrierConfig(1))
+	if err := b.SetSealedRootKey(blob); err != nil {
+		t.Fatalf("SetSealedRootKey: %v", err)
+	}
+	if err := b.Unseal(ctx, s, Credentials{}); err != nil {
+		t.Fatalf("Unseal: %v", err)
+	}
+	changed := b.SealedRootKeyData()
+	changed.Strategy = StrategyNone
+	changed.Algorithm = 0
+	if err := b.StampSealedStateMAC(ctx, changed); err != nil {
+		t.Fatalf("StampSealedStateMAC: %v", err)
+	}
+	if err := b.SetSealedRootKey(changed); !errors.Is(err, ErrLiveReloadKeyChange) {
+		t.Fatalf("SetSealedRootKey on an unsealed barrier = %v, want ErrLiveReloadKeyChange", err)
+	}
+	if got := b.Algorithm(); got != AlgAES128GCM {
+		t.Fatalf("Algorithm after the refusal = %s, want %s", got, AlgAES128GCM)
+	}
+	mustDecrypt(t, b, ct, plaintext)
+}
+
+// TestUnsetAlgorithm_NoneMarkerLoads checks that the marker of the strategy
+// none, which names no algorithm, loads with none configured and leaves the
+// barrier with the default, also after another sealed root key was loaded.
+func TestUnsetAlgorithm_NoneMarkerLoads(t *testing.T) {
+	ctx := context.Background()
+	marker, err := NewNoneStrategy().SealRootKey(ctx, nil, Credentials{})
+	if err != nil {
+		t.Fatalf("SealRootKey: %v", err)
+	}
+	if marker.Algorithm != 0 {
+		t.Fatalf("the marker names %s, want no algorithm", marker.Algorithm)
+	}
+	other, _, _ := sealedUnder(t, AlgAES128GCM, []byte("data"))
+
+	for _, tc := range []struct {
+		name  string
+		first *SealedRootKey
+	}{
+		{"new barrier", nil},
+		{"after another sealed root key", other},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := MustNewBarrier(DefaultBarrierConfig(1))
+			if tc.first != nil {
+				if err := b.SetSealedRootKey(tc.first); err != nil {
+					t.Fatalf("first SetSealedRootKey: %v", err)
+				}
+			}
+			if err := b.SetSealedRootKey(marker); err != nil {
+				t.Fatalf("SetSealedRootKey: %v", err)
+			}
+			if got := b.Algorithm(); got != AlgAES256GCM {
+				t.Fatalf("Algorithm = %s, want %s", got, AlgAES256GCM)
+			}
+			if err := b.Unseal(ctx, NewNoneStrategy(), Credentials{}); err != nil {
+				t.Fatalf("Unseal: %v", err)
+			}
+			if !b.IsPlaintextMode() {
+				t.Fatal("the strategy none did not open in no-encryption mode")
+			}
+			mustRoundTrip(t, b, []byte("stored without encryption"))
+		})
+	}
+}
+
+// fieldBlindStrategy opens a sealed root key whatever its Strategy field says.
+type fieldBlindStrategy struct{ *SoftwareStrategy }
+
+func (f fieldBlindStrategy) UnsealRootKey(ctx context.Context, sealed *SealedRootKey, creds Credentials) ([]byte, error) {
+	restored := cloneSealedRootKey(sealed)
+	restored.Strategy = f.ID()
+	return f.SoftwareStrategy.UnsealRootKey(ctx, restored, creds)
+}
+
+// TestUnsetAlgorithm_StrategyChangedToNoneStaysSealed checks that a sealed root
+// key of another strategy whose Strategy field was changed to none, and whose
+// algorithm was removed, loads and opens nothing: the strategy refuses it, and
+// where one does not look at the field, the StateMAC does.
+func TestUnsetAlgorithm_StrategyChangedToNoneStaysSealed(t *testing.T) {
+	blob, s, ct := sealedUnder(t, AlgAES256GCM, []byte("data"))
+	changed := cloneSealedRootKey(blob)
+	changed.Strategy = StrategyNone
+	changed.Algorithm = 0
+
+	for _, tc := range []struct {
+		name     string
+		strategy SealingStrategy
+		want     error
+	}{
+		{"the strategy checks the field", s, ErrStrategyMismatch},
+		{"the strategy ignores the field", fieldBlindStrategy{s}, ErrSealedStateUnauthenticated},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := MustNewBarrier(testBarrierConfig(1))
+			if err := b.SetSealedRootKey(changed); err != nil {
+				t.Fatalf("SetSealedRootKey: %v", err)
+			}
+			if err := b.Unseal(context.Background(), tc.strategy, Credentials{}); !errors.Is(err, tc.want) {
+				t.Fatalf("Unseal = %v, want %v", err, tc.want)
+			}
+			if !b.IsSealed() || b.IsPlaintextMode() {
+				t.Fatalf("after the refusal: sealed = %t, plaintext mode = %t, want true, false",
+					b.IsSealed(), b.IsPlaintextMode())
+			}
+			if _, err := b.Encrypt(nil, []byte("x")); !errors.Is(err, ErrBarrierSealed) {
+				t.Fatalf("Encrypt = %v, want ErrBarrierSealed", err)
+			}
+			if _, err := b.Decrypt(nil, ct); !errors.Is(err, ErrBarrierSealed) {
+				t.Fatalf("Decrypt = %v, want ErrBarrierSealed", err)
+			}
+		})
+	}
+}
+
+// checkAlgorithm checks the AEAD a barrier reports as in force.
+func checkAlgorithm(t *testing.T, b *Barrier, when string, want SymmetricAlgorithm) {
+	t.Helper()
+	if got := b.Algorithm(); got != want {
+		t.Fatalf("Algorithm %s = %s, want %s", when, got, want)
+	}
+}
+
+// TestBarrier_Algorithm_IsTheAEADInForce checks Algorithm before a barrier has
+// a root key, after Initialize, after a load and across Seal and Unseal, for
+// every algorithm of the build.
+func TestBarrier_Algorithm_IsTheAEADInForce(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range knownAlgorithms {
+		t.Run(tc.name, func(t *testing.T) {
+			if refusedInFIPSMode(t, tc.alg) {
+				return
+			}
+			cfg := testBarrierConfig(1)
+			cfg.Algorithm = tc.alg
+			named := MustNewBarrier(cfg)
+			checkAlgorithm(t, named, "of a new barrier that names it", tc.alg)
+			s := testStrategy(t)
+			if err := named.Initialize(ctx, s, Credentials{}); err != nil {
+				t.Fatalf("Initialize: %v", err)
+			}
+			checkAlgorithm(t, named, "after Initialize", tc.alg)
+
+			b := MustNewBarrier(testBarrierConfig(1))
+			checkAlgorithm(t, b, "of a new barrier that names none", AlgAES256GCM)
+			if err := b.SetSealedRootKey(named.SealedRootKeyData()); err != nil {
+				t.Fatalf("SetSealedRootKey: %v", err)
+			}
+			checkAlgorithm(t, b, "after a load", tc.alg)
+			if err := b.Unseal(ctx, s, Credentials{}); err != nil {
+				t.Fatalf("Unseal: %v", err)
+			}
+			checkAlgorithm(t, b, "after Unseal", tc.alg)
+			ct, _ := mustRoundTrip(t, b, []byte("data"))
+			checkHeaderAlgorithm(t, ct, b.Algorithm())
+			if err := b.Seal(); err != nil {
+				t.Fatalf("Seal: %v", err)
+			}
+			checkAlgorithm(t, b, "after Seal", tc.alg)
+		})
+	}
+}
+
+// TestBarrier_Config_FillsNothingIn checks that an unset algorithm reads as
+// unset before and after Initialize and a load, that a set one reads as set, and
+// that a barrier made from the returned configuration follows the data too.
+func TestBarrier_Config_FillsNothingIn(t *testing.T) {
+	ctx := context.Background()
+	fresh, _ := testInitializedBarrier(t)
+	if got := fresh.Config().Algorithm; got != 0 {
+		t.Fatalf("Config().Algorithm after Initialize = %s, want unset", got)
+	}
+
+	plaintext := []byte("written under AES-128-GCM")
+	blob, s, ct := sealedUnder(t, AlgAES128GCM, plaintext)
+	b := MustNewBarrier(testBarrierConfig(1))
+	if got := b.Config().Algorithm; got != 0 {
+		t.Fatalf("Config().Algorithm of a new barrier = %s, want unset", got)
+	}
+	if err := b.SetSealedRootKey(blob); err != nil {
+		t.Fatalf("SetSealedRootKey: %v", err)
+	}
+	if got := b.Config().Algorithm; got != 0 {
+		t.Fatalf("Config().Algorithm after a load = %s, want unset", got)
+	}
+
+	again := MustNewBarrier(b.Config())
+	if err := again.SetSealedRootKey(blob); err != nil {
+		t.Fatalf("SetSealedRootKey on a barrier with the returned configuration: %v", err)
+	}
+	if err := again.Unseal(ctx, s, Credentials{}); err != nil {
+		t.Fatalf("Unseal: %v", err)
+	}
+	mustDecrypt(t, again, ct, plaintext)
+
+	cfg := testBarrierConfig(1)
+	cfg.Algorithm = AlgAES192GCM
+	if got := MustNewBarrier(cfg).Config().Algorithm; got != AlgAES192GCM {
+		t.Fatalf("Config().Algorithm of a barrier that names one = %s, want %s", got, AlgAES192GCM)
+	}
 }
