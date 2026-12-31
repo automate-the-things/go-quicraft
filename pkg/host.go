@@ -6839,6 +6839,9 @@ func (h *Host) registerStartedShard(ns *nodeState, shardID uint64, members map[u
 // back if the proposal fails or the entry leaves the log uncommitted.
 type speculativeAddress struct {
 	addr string
+	// key is the key of the proposal, by which its entry finds this record. It
+	// is zero in a record made for a log entry, which no other entry uses.
+	key uint64
 	// proposed is set while a proposal of this host holds the address. It is not
 	// set for an entry from another host, and no longer for the entry of a
 	// proposal that failed.
@@ -6846,7 +6849,7 @@ type speculativeAddress struct {
 	// replaced is set while the entry of a proposal of this host no longer gives
 	// the replica its address, because another entry does. No rollback returns
 	// to a replaced record: holdLoggedAddressLocked clears replaced when the
-	// entry gives the address again. The owner of the registry entry and the
+	// entry of the same proposal, found by its key, gives the address again. The owner of the registry entry and the
 	// records in loggedAddrs are never replaced.
 	replaced bool
 	// prior is the address the registry held before any speculative one, valid
@@ -6877,15 +6880,15 @@ func (rec *speculativeAddress) heir() *speculativeAddress {
 }
 
 // preRegisterAddress registers cc's address before cc commits and records the
-// caller as the owner of the registry entry. It registers nothing and returns
+// proposal with the given key as the owner of the registry entry. It registers nothing and returns
 // ErrShardNotFound when ns is stopped.
-func (h *Host) preRegisterAddress(ns *nodeState, peer *raft.Peer, cc proto.ConfigChange) (*speculativeAddress, error) {
+func (h *Host) preRegisterAddress(ns *nodeState, peer *raft.Peer, cc proto.ConfigChange, key uint64) (*speculativeAddress, error) {
 	ns.lifecycleMu.Lock()
 	defer ns.lifecycleMu.Unlock()
 	if ns.stopped.Load() {
 		return nil, ErrShardNotFound
 	}
-	rec := &speculativeAddress{addr: cc.Address, proposed: true}
+	rec := &speculativeAddress{addr: cc.Address, key: key, proposed: true}
 	h.takeAddressLocked(ns, peer, cc.ReplicaID, rec)
 	return rec, nil
 }
@@ -6954,7 +6957,7 @@ func (h *Host) followPendingAddresses(ns *nodeState, addrs map[uint64]raft.Pendi
 	ns.pendingAddrs = addrs
 	for replicaID, next := range addrs {
 		if before[replicaID] != next {
-			h.holdLoggedAddressLocked(ns, replicaID, next.Address)
+			h.holdLoggedAddressLocked(ns, replicaID, next)
 		}
 	}
 	for replicaID := range before {
@@ -6965,27 +6968,23 @@ func (h *Host) followPendingAddresses(ns *nodeState, addrs map[uint64]raft.Pendi
 	ns.loggedCount.Store(int64(len(ns.loggedAddrs)))
 }
 
-// holdLoggedAddressLocked makes the log entry that now gives replicaID addr the
-// holder of a record, in place of the entry that held one before. If that entry
-// was the one of a proposal of this host, the record of the proposal no longer
-// gives an address back: it is marked replaced, or dropped if it owns the
-// registry entry. The caller holds lifecycleMu and peerAdmitMu.
-func (h *Host) holdLoggedAddressLocked(ns *nodeState, replicaID uint64, addr string) {
+// holdLoggedAddressLocked makes next, the log entry that now gives replicaID its
+// address, the holder of a record, in place of the entry that held one before:
+// the record of the proposal of this host with the key of next, or else a new
+// one. If the entry before was the one of a proposal of this host, the record of
+// that proposal no longer gives an address back: it is marked replaced, or
+// dropped if it owns the registry entry. The caller holds lifecycleMu and
+// peerAdmitMu.
+func (h *Host) holdLoggedAddressLocked(ns *nodeState, replicaID uint64, next raft.PendingAddress) {
 	last := ns.loggedAddrs[replicaID]
-	owner := ns.addressOwnerLocked(replicaID)
-	// The entry of a proposal of this host uses the proposal's record. The
-	// oldest one matches, because proposals reach the log in their order. A
-	// replaced one had its entry in the log before, so it matches only if no
-	// other does.
-	var rec *speculativeAddress
-	for r := owner; r != nil; r = r.displaced {
-		if r.addr == addr && (r == owner || (r.proposed && r != last)) &&
-			(rec == nil || rec.replaced || !r.replaced) {
-			rec = r
-		}
+	// The address does not tell which proposal the entry is of: two can give the
+	// replica the same one. A key is of one proposal, and zero is of none.
+	rec := ns.addressOwnerLocked(replicaID)
+	for rec != nil && (!rec.proposed || rec.key != next.Key) {
+		rec = rec.displaced
 	}
 	if rec == nil {
-		rec = &speculativeAddress{addr: addr}
+		rec = &speculativeAddress{addr: next.Address}
 		h.takeAddressLocked(ns, ns.peer, replicaID, rec)
 	}
 	if ns.loggedAddrs == nil {
@@ -6999,9 +6998,9 @@ func (h *Host) holdLoggedAddressLocked(ns *nodeState, replicaID uint64, addr str
 	if ns.addressOwnerLocked(replicaID) == last {
 		// rec is a proposal that last displaced, and its entry now gives the
 		// address. It is not replaced, so last has an heir.
-		next := last.heir()
-		h.registry.CompareAndRegister(ns.shardID, replicaID, last.addr, next.addr)
-		ns.setAddressOwnerLocked(replicaID, next)
+		heir := last.heir()
+		h.registry.CompareAndRegister(ns.shardID, replicaID, last.addr, heir.addr)
+		ns.setAddressOwnerLocked(replicaID, heir)
 		return
 	}
 	if last.proposed {
@@ -7056,7 +7055,8 @@ func (ns *nodeState) unlinkAddressLocked(replicaID uint64, rec *speculativeAddre
 // While the entry of the proposal is in the log and not committed, its change
 // can still commit: the address stays, and rec is from then on the record of
 // that entry alone, as for an entry from another host
-// (releaseLoggedAddressLocked, settleSpeculativeAddress).
+// (releaseLoggedAddressLocked, settleSpeculativeAddress). If the entry leaves
+// the log and returns, it gets a new record.
 func (h *Host) rollbackPreRegisteredAddress(ns *nodeState, peer *raft.Peer, replicaID uint64, rec *speculativeAddress) {
 	ns.lifecycleMu.Lock()
 	defer ns.lifecycleMu.Unlock()
@@ -15009,13 +15009,17 @@ func (h *Host) requestConfigChange(ctx context.Context, shardID uint64, cc proto
 	// change is not committed: see preRegisterAddress and
 	// rollbackPreRegisteredAddress. No caller of the failure hook holds
 	// lifecycleMu or nodesMu.
+	//
+	// The key is made first: the record has it before the entry can reach the
+	// log, and the entry finds the record by it (holdLoggedAddressLocked).
+	proposalKey := nextRequestKey()
 	peer := engNode.Peer()
 	rollbackPreRegister := func() {}
 	if cc.Address != "" && (cc.Type == proto.AddNode || cc.Type == proto.AddNonVoting || cc.Type == proto.AddWitness) {
 		if hook := testHookBeforePreRegister; hook != nil {
 			hook(cc)
 		}
-		rec, regErr := h.preRegisterAddress(ns, peer, cc)
+		rec, regErr := h.preRegisterAddress(ns, peer, cc, proposalKey)
 		if regErr != nil {
 			return nil, regErr
 		}
@@ -15032,8 +15036,6 @@ func (h *Host) requestConfigChange(ctx context.Context, shardID uint64, cc proto
 		rollbackPreRegister()
 		return nil, &HostInitError{Field: "config_change_marshal", Err: marshalErr}
 	}
-
-	proposalKey := nextRequestKey()
 
 	deadline := pendingDeadline(ctx)
 	rs := newRequestState(ns.requestPool, proposalKey, deadline, h.metrics != nil)

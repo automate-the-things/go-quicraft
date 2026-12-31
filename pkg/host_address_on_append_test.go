@@ -454,15 +454,16 @@ func TestAppendedConfigChange_OutlivesItsProposal(t *testing.T) {
 func TestTruncatedConfigChange_ReplacedProposal(t *testing.T) {
 	// The loss of the leadership ends the request too, at a moment the test
 	// cannot choose, so the rollback of the request waits until endRequest.
-	replaced := func(t *testing.T) (l *scriptedLeader, prev logPosition, request *heldRollback) {
+	replaced := func(t *testing.T) (l *scriptedLeader, prev logPosition, key uint64, request *heldRollback) {
 		t.Helper()
 		l = startWithLoggedProposal(t)
+		_, key = l.savedEntry(l.last.index)
 		request = sweepAndHoldRollback(t, l.h, l.ns)
 		prev = l.savedAt(l.last.index - 1)
 		l.appendAt(prev, l.committed, addOf(proto.AddNonVoting, 2, laterAddr))
 		l.waitAddress(2, laterAddr, "after another add replaced the one of the request")
 		requireSpeculativeRecords(t, l.ns, 2)
-		return l, prev, request
+		return l, prev, key, request
 	}
 	endRequest := func(t *testing.T, l *scriptedLeader, request *heldRollback, want string) {
 		t.Helper()
@@ -471,14 +472,16 @@ func TestTruncatedConfigChange_ReplacedProposal(t *testing.T) {
 		requireSpeculativeRecords(t, l.ns, 0)
 	}
 	t.Run("the other entry is replaced too", func(t *testing.T) {
-		l, prev, request := replaced(t)
+		l, prev, _, request := replaced(t)
 		l.truncateAfter(prev)
 		l.waitAddress(2, "", "with neither add in the log")
 		endRequest(t, l, request, "")
 	})
 	t.Run("the entry returns", func(t *testing.T) {
-		l, prev, request := replaced(t)
+		l, prev, key, request := replaced(t)
+		l.key = key
 		l.appendAt(prev, l.committed, addOf(proto.AddNonVoting, 2, appendedAddr))
+		l.key = 0
 		l.waitAddress(2, appendedAddr, "with the add of the request in the log again")
 		requireSpeculativeRecords(t, l.ns, 1)
 		endRequest(t, l, request, appendedAddr)
@@ -519,12 +522,17 @@ func TestTruncatedConfigChange_ReplacedProposal(t *testing.T) {
 // TestFollowPendingAddresses_WithProposals mixes the entries of another host
 // with proposals of this one, in the orders a leader change can give.
 func TestFollowPendingAddresses_WithProposals(t *testing.T) {
+	// view is a log with the entry of another host, own one with the entry of a
+	// proposal of this host.
 	view := func(index uint64, addr string) map[uint64]raft.PendingAddress {
-		return map[uint64]raft.PendingAddress{2: {Address: addr, Index: index}}
+		return map[uint64]raft.PendingAddress{2: {Address: addr, Index: index, Key: 1}}
+	}
+	own := func(index uint64, rec *speculativeAddress) map[uint64]raft.PendingAddress {
+		return map[uint64]raft.PendingAddress{2: {Address: rec.addr, Index: index, Key: rec.key}}
 	}
 	propose := func(t *testing.T, h *Host, ns *nodeState, addr string) *speculativeAddress {
 		t.Helper()
-		rec, err := h.preRegisterAddress(ns, ns.peer, addOf(proto.AddNonVoting, 2, addr))
+		rec, err := h.preRegisterAddress(ns, ns.peer, addOf(proto.AddNonVoting, 2, addr), nextRequestKey())
 		if err != nil {
 			t.Fatalf("preRegisterAddress: %v", err)
 		}
@@ -538,7 +546,7 @@ func TestFollowPendingAddresses_WithProposals(t *testing.T) {
 			rec := propose(t, h, ns, earlierAddr)
 			h.followPendingAddresses(ns, view(100, laterAddr))
 			requireAddress(t, h, 2, laterAddr, "with the other entry in the log")
-			h.followPendingAddresses(ns, view(101, earlierAddr))
+			h.followPendingAddresses(ns, own(101, rec))
 			requireAddress(t, h, 2, earlierAddr, "with the entry of the proposal in the log")
 			requireSpeculativeRecords(t, ns, 1)
 			h.rollbackPreRegisteredAddress(ns, ns.peer, 2, rec)
@@ -561,7 +569,7 @@ func TestFollowPendingAddresses_WithProposals(t *testing.T) {
 		}},
 		{"the proposal fails before its own entry goes", func(t *testing.T, h *Host, ns *nodeState) {
 			rec := propose(t, h, ns, earlierAddr)
-			h.followPendingAddresses(ns, view(100, earlierAddr))
+			h.followPendingAddresses(ns, own(100, rec))
 			later := propose(t, h, ns, laterAddr)
 			// Twice: a failed delivery can run the rollback a second time.
 			h.rollbackPreRegisteredAddress(ns, ns.peer, 2, rec)
@@ -576,7 +584,7 @@ func TestFollowPendingAddresses_WithProposals(t *testing.T) {
 		}},
 		{"a later proposal fails after both entries went", func(t *testing.T, h *Host, ns *nodeState) {
 			rec := propose(t, h, ns, appendedAddr)
-			h.followPendingAddresses(ns, view(100, appendedAddr))
+			h.followPendingAddresses(ns, own(100, rec))
 			h.followPendingAddresses(ns, view(100, earlierAddr))
 			later := propose(t, h, ns, laterAddr)
 			requireSpeculativeRecords(t, ns, 3)
@@ -588,7 +596,7 @@ func TestFollowPendingAddresses_WithProposals(t *testing.T) {
 		}},
 		{"an unlogged proposal is below the entry that goes", func(t *testing.T, h *Host, ns *nodeState) {
 			rec := propose(t, h, ns, appendedAddr)
-			h.followPendingAddresses(ns, view(100, appendedAddr))
+			h.followPendingAddresses(ns, own(100, rec))
 			unlogged := propose(t, h, ns, laterAddr)
 			h.followPendingAddresses(ns, view(100, earlierAddr))
 			requireAddress(t, h, 2, earlierAddr, "with the other entry in the log")
@@ -601,10 +609,10 @@ func TestFollowPendingAddresses_WithProposals(t *testing.T) {
 		{"the later of two logged proposals is replaced", func(t *testing.T, h *Host, ns *nodeState) {
 			rec := propose(t, h, ns, earlierAddr)
 			later := propose(t, h, ns, laterAddr)
-			h.followPendingAddresses(ns, view(100, earlierAddr))
-			h.followPendingAddresses(ns, view(101, laterAddr))
+			h.followPendingAddresses(ns, own(100, rec))
+			h.followPendingAddresses(ns, own(101, later))
 			requireAddress(t, h, 2, laterAddr, "with both entries in the log")
-			h.followPendingAddresses(ns, view(100, earlierAddr))
+			h.followPendingAddresses(ns, own(100, rec))
 			requireAddress(t, h, 2, earlierAddr, "after the later entry left the log")
 			h.rollbackPreRegisteredAddress(ns, ns.peer, 2, later)
 			requireAddress(t, h, 2, earlierAddr, "after the later proposal failed")
@@ -614,10 +622,10 @@ func TestFollowPendingAddresses_WithProposals(t *testing.T) {
 		}},
 		{"a second proposal of the address reaches the log", func(t *testing.T, h *Host, ns *nodeState) {
 			rec := propose(t, h, ns, appendedAddr)
-			h.followPendingAddresses(ns, view(100, appendedAddr))
+			h.followPendingAddresses(ns, own(100, rec))
 			h.followPendingAddresses(ns, view(100, earlierAddr))
 			second := propose(t, h, ns, appendedAddr)
-			h.followPendingAddresses(ns, view(101, appendedAddr))
+			h.followPendingAddresses(ns, own(101, second))
 			requireAddress(t, h, 2, appendedAddr, "with the entry of the second proposal in the log")
 			h.followPendingAddresses(ns, nil)
 			requireAddress(t, h, 2, "", "after that entry left the log")
@@ -626,16 +634,47 @@ func TestFollowPendingAddresses_WithProposals(t *testing.T) {
 		}},
 		{"the entry of a replaced proposal returns below a later one", func(t *testing.T, h *Host, ns *nodeState) {
 			rec := propose(t, h, ns, appendedAddr)
-			h.followPendingAddresses(ns, view(100, appendedAddr))
+			h.followPendingAddresses(ns, own(100, rec))
 			h.followPendingAddresses(ns, view(100, earlierAddr))
 			later := propose(t, h, ns, laterAddr)
-			h.followPendingAddresses(ns, view(100, appendedAddr))
+			h.followPendingAddresses(ns, own(100, rec))
 			requireAddress(t, h, 2, laterAddr, "with a later proposal")
 			h.rollbackPreRegisteredAddress(ns, ns.peer, 2, later)
 			requireAddress(t, h, 2, appendedAddr, "after the later proposal failed")
 			h.followPendingAddresses(ns, nil)
 			requireAddress(t, h, 2, "", "after the entry left the log again")
 			h.rollbackPreRegisteredAddress(ns, ns.peer, 2, rec)
+		}},
+		{"the entry of a replaced proposal returns below a second one of the address", func(t *testing.T, h *Host, ns *nodeState) {
+			rec := propose(t, h, ns, appendedAddr)
+			h.followPendingAddresses(ns, own(100, rec))
+			h.followPendingAddresses(ns, view(100, earlierAddr))
+			second := propose(t, h, ns, appendedAddr)
+			h.followPendingAddresses(ns, own(100, rec))
+			requireAddress(t, h, 2, appendedAddr, "with the entry in the log again")
+			h.followPendingAddresses(ns, nil)
+			requireAddress(t, h, 2, appendedAddr, "with the second proposal not ended")
+			h.rollbackPreRegisteredAddress(ns, ns.peer, 2, second)
+			requireAddress(t, h, 2, "", "after the second proposal failed")
+			h.rollbackPreRegisteredAddress(ns, ns.peer, 2, rec)
+		}},
+		{"an entry of another host has the address of an unlogged proposal", func(t *testing.T, h *Host, ns *nodeState) {
+			rec := propose(t, h, ns, appendedAddr)
+			h.followPendingAddresses(ns, view(100, appendedAddr))
+			requireSpeculativeRecords(t, ns, 2)
+			h.followPendingAddresses(ns, nil)
+			requireAddress(t, h, 2, appendedAddr, "with the proposal not ended")
+			h.rollbackPreRegisteredAddress(ns, ns.peer, 2, rec)
+		}},
+		{"an entry of another host replaces that of a proposal at its index and address", func(t *testing.T, h *Host, ns *nodeState) {
+			rec := propose(t, h, ns, appendedAddr)
+			h.followPendingAddresses(ns, own(100, rec))
+			h.followPendingAddresses(ns, view(100, appendedAddr))
+			h.rollbackPreRegisteredAddress(ns, ns.peer, 2, rec)
+			requireAddress(t, h, 2, appendedAddr, "after the proposal failed")
+			requireSpeculativeRecords(t, ns, 0)
+			h.followPendingAddresses(ns, nil)
+			requireAddress(t, h, 2, "", "after the other entry left the log")
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -666,13 +705,16 @@ func TestFollowPendingAddresses_ReplacedProposalOfMember(t *testing.T) {
 	defer add.Release()
 	waitAddApplied(t, ns, before, 2, earlierAddr, addressOwnerWait)
 
-	rec, err := h.preRegisterAddress(ns, ns.peer, addOf(proto.AddNode, 2, appendedAddr))
+	rec, err := h.preRegisterAddress(ns, ns.peer, addOf(proto.AddNode, 2, appendedAddr), nextRequestKey())
 	if err != nil {
 		t.Fatalf("preRegisterAddress: %v", err)
 	}
-	for _, addr := range []string{appendedAddr, laterAddr} {
-		h.followPendingAddresses(ns, map[uint64]raft.PendingAddress{2: {Address: addr, Index: 100}})
-		requireAddress(t, h, 2, addr, "with its entry in the log")
+	for _, entry := range []raft.PendingAddress{
+		{Address: appendedAddr, Index: 100, Key: rec.key},
+		{Address: laterAddr, Index: 100, Key: 1},
+	} {
+		h.followPendingAddresses(ns, map[uint64]raft.PendingAddress{2: entry})
+		requireAddress(t, h, 2, entry.Address, "with its entry in the log")
 	}
 	h.followPendingAddresses(ns, nil)
 	requireAddress(t, h, 2, earlierAddr, "with neither entry in the log")
