@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# release-publish: v1.6. The version, the tag and the GitHub release of
+# release-publish: v1.7. The version, the tag and the GitHub release of
 # release-on-push.yml. Copy to scripts/release-publish.sh (chmod +x).
 #
 #   release-publish.sh finish            publish the draft of a run that died
@@ -98,7 +98,10 @@ next_tag() {
     next="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.$((BASH_REMATCH[3] + 1))"
   fi
   [ -f VERSION ] || fail "this commit has no VERSION file"
-  floor=$(tr -d '[:space:]' < VERSION)
+  # Space around the version goes; a second line stays and fails the form check.
+  floor=$(<VERSION)
+  floor=${floor#"${floor%%[![:space:]]*}"}
+  floor=${floor%"${floor##*[![:space:]]}"}
   if [[ $floor =~ ^v?$CANDIDATE$ ]]; then
     [ -n "$next" ] || fail "VERSION names the release candidate $floor and no alpha or stable tag exists: there is no number to count from"
     printf 'v%s-alpha' "$next"; return

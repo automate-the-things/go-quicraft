@@ -89,7 +89,7 @@ shares, err := shamir.SplitProtected(rootKey, 3, 5)
 if err != nil {
 	return err
 }
-// Destroy as each is consumed: locked memory is a finite kernel resource.
+// Destroy every share on return: locked memory is a finite kernel resource.
 defer func() {
 	for _, s := range shares {
 		s.Destroy()

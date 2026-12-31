@@ -83,8 +83,8 @@ func staleTailFixture(t *testing.T) (*Peer, *failingReadLogReader) {
 // It also pins the distinction the return value has to make. A window this
 // replica could not READ is not a window it can never read: the commit pipeline
 // or resolveStaleStartupConfig may cover it later, so the fold marker stays
-// below it and no error is reported. Only "these committed bytes will never
-// decode" is terminal
+// below it and no error is reported. Only a configuration fault is terminal, for
+// example an entry that does not decode
 // (TestSetProcessedIndex_ReportsACorruptCommittedConfigEntry); otherwise every
 // transient log-read failure at startup would refuse to start the shard.
 func TestSetProcessedIndex_UnfoldedWindowStillSuppressesTheCampaign(t *testing.T) {

@@ -1357,10 +1357,12 @@ func (t *QUICTransport) processSnapshotHeader(inboundConn *quic.Conn, r io.Reade
 	}
 
 	// For actual QUIC streams, delegate to the snapshot receiver. The
-	// authorization closure binds the snapshot's in-band sender identity
-	// to the inbound connection's verified peer certificate — the same
-	// mechanism used for MessageBatch.SourceAddress. A nil inboundConn
-	// yields "unauthorized" for every address (fail closed).
+	// handler binds the snapshot's in-band sender (hdr.From) to
+	// peer.Identity, the node identity of the inbound connection's verified
+	// certificate. AuthorizesAddress compares addresses with that
+	// certificate, as for MessageBatch.SourceAddress, and does not bind the
+	// sender. A nil inboundConn yields an empty identity and "unauthorized"
+	// for every address (fail closed).
 	if qStream, ok := r.(*quic.Stream); ok {
 		peer := PeerAuth{
 			Identity: peerNodeIdentity(inboundConn),

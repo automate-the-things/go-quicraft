@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# ci-image-once.sh v5: a runner host builds an image once per run, and never
-# builds one image tag twice at the same time.
+# ci-image-once.sh v6: a runner host builds an image once per pull request run,
+# and never builds one image tag twice at the same time. With run tags a job of
+# a main or merge_group run uses only an image it pulled or built itself.
 #
 # On a GitHub-hosted runner the run's one build is handed over as an artifact
 # (ci.yml). A pool runner takes no artifact over the WAN, so without this script
@@ -11,25 +12,36 @@
 # A run tag alone proves nothing: a build sets its tag before it checks the
 # image. A job takes the run's image only by a record, which a finished build or
 # a pull of this run made; a tag a stopped or failed build left is taken off.
-# Ships with ci-image-cache.sh v17 or later.
+# Ships with ci-image-cache.sh v18 or later.
+#
+# A record is a container, and whoever reaches the Docker daemon can make one.
+# With run tags a main or merge_group job (the trust classes `main` and `mq`)
+# therefore reads no record and no tag another job made. It has a name of its
+# own, <image>-j<random>-r<run id>-<attempt>, and keeps the id of the image it
+# built or pulled in its own directory, $RUNNER_TEMP/ci-image-once-<run
+# id>-<attempt>, which the runner empties for each job. So each such job builds
+# the image when it could not pull it, one after the other on a host, and a
+# later step of the job finds the job's own image. The legs of a matrix job
+# have the same job id, and still a name each.
 #
 # With CI_IMAGE_RUN_TAG=1 in the workflow's environment every command works on
-# the run tag <image>-r<run id>-<attempt>. The shared tag <image>, which every
-# run on the host names alike, is then a cache and nothing else: it is read
-# once, by image id, and set only under the build lock, and no job takes it
-# off its image: another run's jobs may be about to start a container by it, and
-# a run holding the lock could find another run's image under it. Without the
-# variable, and on a GitHub-hosted runner, run tag and shared tag are one name.
+# the run tag <image>-r<run id>-<attempt>, or on the job's own name above. The
+# shared tag <image>, which every run on the host names alike, is then a cache
+# and nothing else: it is read once, by image id, and set only under the build
+# lock, and no job takes it off its image: another run's jobs may be about to
+# start a container by it, and a run holding the lock could find another run's
+# image under it. Without the variable, and on a GitHub-hosted runner, run tag
+# and shared tag are one name.
 #
 # Two jobs may set one tag at the same moment. Docker replaces a tag by deleting
 # it and creating it again, so of two `docker tag` calls for one tag one can
 # fail with "AlreadyExists"; the tag is then read again and set again.
 #
 #   ci-image-once.sh tag <image>
-#       Prints the name this run's jobs use for <image>: the run tag, or
-#       <image> itself where there is none. The caller hands it to `make`
-#       (TOOLCHAIN_IMAGE=, IT_IMAGE=) and to `docker`. Every other command
-#       takes either name.
+#       Prints the name this job uses for <image>: the run tag, a main or
+#       merge_group job's own name, or <image> itself where there is none. The
+#       caller hands it to `make` (TOOLCHAIN_IMAGE=, IT_IMAGE=) and to
+#       `docker`. Every other command takes either name.
 #   ci-image-once.sh build [--own] <image> [--] <command> [args]
 #       Runs the command, which must leave the run tag in the daemon, unless
 #       this run already has <image> on this host. Jobs that ask for the same
@@ -38,19 +50,20 @@
 #       IMAGE_ONCE_TRIES (2) failed builds in one run on one host the jobs
 #       still waiting fail at once and name the image. With run tags the trust
 #       class (CI_CACHE_CLASS, else the event) decides whether the image under
-#       the shared tag will do: a pull request's run takes it, a main or
-#       merge_group run builds. --own matters without run tags only: in a main
-#       or merge_group run the tag is taken off an image another run left
-#       before the command runs, because `make docker-build-toolchain` builds
-#       nothing while the tag is held.
+#       the shared tag will do: a pull request's run takes it; each job of a
+#       main or merge_group run builds, once in the job. --own matters without
+#       run tags only: in a main or merge_group run the tag is taken off an
+#       image another run left before the command runs, because `make
+#       docker-build-toolchain` builds nothing while the tag is held.
 #   ci-image-once.sh built <image> [<digest>]
 #       Exits 0 when this run has <image> on this host, and points the run tag
 #       at that very image id again; exits 1 otherwise. It never builds. With
 #       <digest> (sha256:...) it exits 0 only when a job of this run recorded
-#       the run's image for that digest.
+#       the run's image for that digest. For a main or merge_group job with run
+#       tags "this run" is the job itself, here and below.
 #   ci-image-once.sh take <image>
 #       Makes the image under the shared tag this run's <image>; exits 1 when
-#       there is none. The caller decides whether it trusts that image.
+#       there is none, and always in a main or merge_group job.
 #   ci-image-once.sh record <image> <id> [<digest>]
 #       Records <id>, which `ci-image-cache.sh pull` took from main's
 #       published build, as this run's <image> on this host. From then on
@@ -58,7 +71,8 @@
 #       record of a run on a host stands. With <digest>, the digest <id> was
 #       pulled by, a first record of another image is no success: exit 3 in a
 #       pull request run. In a main or merge_group run <id> replaces it: main's
-#       published image goes before anything a record on this host names.
+#       published image goes before anything a record on this host names. With
+#       run tags such a job notes <id> for itself alone, in place of what it had.
 #   ci-image-once.sh share <image> <id>
 #       Sets the shared tag to <id> when the build lock is free; otherwise the
 #       lock's holder sets it, and nothing is done here.
@@ -74,14 +88,16 @@
 # left. It names the run and the attempt, so an image that another run left
 # under the tag, a pull request's for example, is never taken for this run's:
 # a main or merge_group job still refuses it (ci-image-cache.sh `pull`), and
-# `build` runs the command. The record also keeps `docker image rm` off the
+# `build` runs the command. Without run tags such a job does take the record of
+# its own run. The record also keeps `docker image rm` off the
 # image while the run needs it; the reaper removes it by age like any other
 # stale container (reap-stale-ci-stacks.sh).
 #
 # Use: with run tags the record, and one container <prefix>used-... for each
-# job that asked for the image, carry the label ci.run-image=<run tag>. The
-# reaper removes a run tag when no container carries its label any more, so
-# the tag stays for as long as a job that asked for it may still run.
+# job that asked for the image, carry the label ci.run-image=<tag>, the run tag
+# or the job's own name, which ends like a run tag. The reaper removes such a tag
+# when no container carries its label any more, so the tag stays for as long as a
+# job that asked for it may still run.
 #
 # Lock: a created container <prefix>build-lock-<key>, one per image tag. Its
 # holder renews <lock>-beat every IMAGE_ONCE_BEAT (30) seconds, so a build may
@@ -89,8 +105,9 @@
 # IMAGE_ONCE_STALE (300) seconds is removed by its id. The job's own timeout
 # bounds the wait, IMAGE_ONCE_WAIT (5400 s) at the latest.
 #
-# Environment: CI_IMAGE_RUN_TAG (1: run tags), CI_STACK_PREFIX (default <repository>-ci-), GITHUB_RUN_ID,
-# GITHUB_RUN_ATTEMPT, GITHUB_EVENT_NAME, CI_CACHE_CLASS, RUNNER_ENVIRONMENT.
+# Environment: CI_IMAGE_RUN_TAG (1: run tags), CI_STACK_PREFIX (default
+# <repository>-ci-), GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT, GITHUB_EVENT_NAME,
+# CI_CACHE_CLASS, RUNNER_ENVIRONMENT, RUNNER_TEMP (a main or merge_group job with run tags needs it).
 set -euo pipefail
 
 die() { echo "::error::ci-image-once: $*" >&2; exit 1; }
@@ -124,11 +141,41 @@ hosted=''
 [ "${RUNNER_ENVIRONMENT:-}" != github-hosted ] || hosted=1
 runtag=''
 [ -n "$hosted" ] || [ "${CI_IMAGE_RUN_TAG:-}" != 1 ] || runtag=1
-# image: the name this run uses. shared: the name every run on the host uses.
+# strict: this run takes no image another run left under the shared tag.
+strict=''
+case ${CI_CACHE_CLASS:-${GITHUB_EVENT_NAME:-}} in
+  main | mq | push | schedule | merge_group) strict=1 ;;
+esac
+
+# own_name: this job's random name, made once and the same in all its steps.
+own_dir=''
+own_name() {
+  local f=$own_dir/name name=''
+  if [ ! -s "$f" ]; then
+    (umask 077; mkdir -p "$own_dir") || return 1
+    od -An -N8 -tx1 /dev/urandom | tr -d ' \n' >"$f.$$" || return 1
+    ln "$f.$$" "$f" 2>/dev/null || true   # a name made meanwhile stands
+    rm -f "${f:?}.$$"
+  fi
+  read -r name <"$f" || [ -n "$name" ] || return 1
+  [[ $name =~ ^[0-9a-f]{16}$ ]] || return 1
+  printf '%s' "$name"
+}
+# job: set where this job trusts nothing but what it pulled or built itself.
+job=''
+if [ -n "$runtag" ] && [ -n "$strict" ]; then
+  [ -n "${RUNNER_TEMP:-}" ] || die "RUNNER_TEMP is not set; a main or merge_group job keeps the id of its own image there"
+  own_dir=$RUNNER_TEMP/ci-image-once-$run
+  job=$(own_name) || die "$own_dir holds no name for this job's images"
+fi
+# image: the name this run, or this job, uses. shared: the name every run on
+# the host uses.
 shared=$image
+whose=run
 if [ -n "$runtag" ]; then
   shared=${image%"-r$run"}
-  image="$shared-r$run"
+  [ -z "$job" ] || { shared=${shared%"-j$job"}; whose=job; }
+  image="$shared${job:+-j$job}-r$run"
 fi
 
 if [ "$cmd" = tag ]; then
@@ -139,11 +186,6 @@ if [ -n "$hosted" ] && [ "$cmd" != drop ]; then
   [ "$cmd" = build ] || exit 1
   exec "$@"
 fi
-# strict: this run takes no image another run left under the shared tag.
-strict=''
-case ${CI_CACHE_CLASS:-${GITHUB_EVENT_NAME:-}} in
-  main | mq | push | schedule | merge_group) strict=1 ;;
-esac
 
 beat=${IMAGE_ONCE_BEAT:-30}
 stale=${IMAGE_ONCE_STALE:-300}
@@ -195,8 +237,23 @@ retag() {
   return 1
 }
 
-# write_record <id>: fails when this run already has a record of the image.
+# own_id: the image this job built or pulled, from its own note.
+own_id() {
+  local id='' of=''
+  [ -f "$own_dir/$key" ] || return 1
+  read -r id of <"$own_dir/$key" || return 1
+  [ -n "$id" ] || return 1
+  [ -z "$digest" ] || [ "$of" = "$digest" ] || return 1
+  printf '%s' "$id"
+}
+
+# write_record <id>: fails when this run already has a record of the image. A
+# job with a name of its own notes the id instead, for itself.
 write_record() {
+  if [ -n "$job" ]; then
+    printf '%s %s\n' "$1" "$digest" >"$own_dir/$key.$$" && mv -f "$own_dir/$key.$$" "$own_dir/$key"
+    return
+  fi
   docker create --pull never --name "$record" ${label[@]+"${label[@]}"} "$1" true >/dev/null 2>&1
 }
 
@@ -206,6 +263,10 @@ write_record() {
 # a success. Never from the run tag: a build sets it before it is checked.
 built() {
   local id other
+  if [ -n "$job" ]; then
+    id=$(own_id) && docker image inspect "$id" >/dev/null 2>&1 && retag "$id" "$image"
+    return
+  fi
   id=$(docker inspect -f '{{.Image}}' "$record" 2>/dev/null) || id=''
   if [ -z "$id" ] && [ -n "$runtag" ]; then
     other=$(docker ps -aq --filter "name=^$used" 2>/dev/null | sed -n 1p) || other=''
@@ -227,7 +288,7 @@ built() {
 # once: what it names afterwards does not matter.
 take() {
   local id
-  [ -n "$runtag" ] || return 1
+  [ -n "$runtag" ] && [ -z "$job" ] || return 1
   id=$(docker image inspect -f '{{.Id}}' "$shared" 2>/dev/null) || return 1
   [ -n "$id" ] || return 1
   write_record "$id" || true
@@ -242,9 +303,11 @@ ready() {
 
 # hold: this job's own mark that the run tag is in use.
 hold() {
+  local of=$image
   [ -n "$runtag" ] || return 0
+  [ -z "$job" ] || of=$(own_id) || of=$image
   docker create --pull never --name "$used$(date +%s)-$$-$RANDOM" \
-    "${label[@]}" "$image" true >/dev/null 2>&1 \
+    "${label[@]}" "$of" true >/dev/null 2>&1 \
     || echo "::warning title=image-once::no mark that this job uses $image" >&2
 }
 
@@ -300,7 +363,7 @@ give_up_after_tries() {
 if [ "$cmd" = built ]; then
   built || exit 1
   hold
-  echo "ci-image-once: this run already has $image on this host"
+  echo "ci-image-once: this $whose already has $image on this host"
   exit 0
 fi
 
@@ -308,6 +371,13 @@ if [ "$cmd" = take ]; then
   take || exit 1
   hold
   echo "ci-image-once: this run uses the $shared this host holds, as $image"
+  exit 0
+fi
+
+if [ "$cmd" = record ] && [ -n "$job" ]; then
+  write_record "$1" || die "no note of $image ($1)"
+  built || die "this job's tag $image could not be set to $1"
+  hold
   exit 0
 fi
 
@@ -368,14 +438,14 @@ quiet_at=0
 while :; do
   if ready; then
     hold
-    echo "ci-image-once: this run already has $image on this host; no second build"
+    echo "ci-image-once: this $whose already has $image on this host; no second build"
     exit 0
   fi
   give_up_after_tries
   if lock_id=$(mark "$lock"); then break; fi
   lock_id=''
   if [ -z "$said" ]; then
-    echo "ci-image-once: another job on this host builds $image; waiting for it"
+    echo "ci-image-once: another job on this host builds $shared; waiting for it${job:+, then this job builds its own}"
     said=1
   fi
   # Stale: the lock is old and its sign of life is old or gone. A holder
@@ -396,7 +466,7 @@ while :; do
   else
     quiet=''
   fi
-  [ $((SECONDS - begin)) -lt "$wait_max" ] || die "waited ${wait_max}s for the build of $image on this host"
+  [ $((SECONDS - begin)) -lt "$wait_max" ] || die "waited ${wait_max}s for the build of $shared on this host"
   sleep "${IMAGE_ONCE_POLL:-3}"
 done
 
@@ -404,10 +474,11 @@ docker rm "$lock-beat" >/dev/null 2>&1 || true
 heartbeat "$$" </dev/null >/dev/null 2>&1 &
 beat_pid=$!
 
-# The build that held the lock before may have been this run's.
+# The build that held the lock before may have been this run's. A job with a name
+# of its own does not take it.
 if ready; then
   hold
-  echo "ci-image-once: this run already has $image on this host; no second build"
+  echo "ci-image-once: this $whose already has $image on this host; no second build"
   exit 0
 fi
 # It may also have failed after this job counted and before it took the lock.
@@ -420,7 +491,7 @@ if [ -n "$runtag" ]; then
   # A job that pulled main's build meanwhile set the tag again.
   if built; then
     hold
-    echo "ci-image-once: this run already has $image on this host; no second build"
+    echo "ci-image-once: this $whose already has $image on this host; no second build"
     exit 0
   fi
 elif [ -n "$own" ] && [ -n "$strict" ]; then
@@ -446,7 +517,7 @@ if [ "$rc" -eq 0 ]; then
     write_record "$id" \
       || echo "::warning title=image-once::no record of $image; the run's next job on this host builds it again"
   fi
-  echo "ci-image-once: built $image ($id) for this run's jobs on this host"
+  echo "ci-image-once: built $image ($id) for this $whose on this host"
   exit 0
 fi
 mark "$failed-$(($(failures) + 1))" >/dev/null || true

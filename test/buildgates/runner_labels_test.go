@@ -29,7 +29,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// runnerLabelsTests is the preflight step `Runner labels (ruling 633)`'s own
+// runnerLabelsTests is the preflight step `Runner labels`'s own
 // test, from the CI template: it reads the step's python out of ci.yml, runs
 // its permitted and forbidden cases, and reads every job's runs-on in ci.yml
 // with the step's own reader.
@@ -227,7 +227,11 @@ func TestSuiteTempDirNamesTheRefusedParents(t *testing.T) {
 // named, with the cause, when the working directory it depends on is gone. It
 // changes the working directory, so it is not parallel.
 func TestSuiteTempDirNamesAnUnresolvableParent(t *testing.T) {
-	cwd := filepath.Join(t.TempDir(), "removed")
+	// Absolute, as a relative TMPDIR makes t.TempDir relative too.
+	cwd, err := filepath.Abs(filepath.Join(t.TempDir(), "removed"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Mkdir(cwd, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -317,10 +321,10 @@ func TestPreflightHasNoRunnerTemplateTestsStep(t *testing.T) {
 	}
 }
 
-// TestRunnerTemplateScripts runs, with the arguments the removed preflight
-// Runner template tests step gave them, the template test scripts that have
-// no Go wrapper of their own (runner-labels, runner-select and row-job have
-// theirs). It skips where python3 is absent, unless CI_REQUIRE_PYTHON3=1 is
+// TestRunnerTemplateScripts runs the template test scripts listed in cases,
+// each with its arguments (runner-labels, runner-select and row-job have Go
+// wrappers of their own). It skips where python3 is absent,
+// unless CI_REQUIRE_PYTHON3=1 is
 // set: then a missing python3 fails the test (ci-template v1.78). ci.yml's
 // template-harness job sets it on a hosted runner, so CI never passes on a
 // skip.
@@ -354,13 +358,15 @@ func TestRunnerTemplateScripts(t *testing.T) {
 		{"testdata/code-review-v5230-tests.py", cr},
 		{"testdata/code-review-v5240-tests.py", cr},
 		{"testdata/code-review-v5250-tests.py", cr},
+		{"testdata/code-review-v5260-tests.py", cr},
+		{"testdata/code-review-v5262-tests.py", cr},
 		{"testdata/hold-tests.py"},
 		{"testdata/ci-gate-cancel-tests.py"},
 		{"testdata/main-proof-tests.py", ci},
 		{"testdata/gomod-govulncheck-tests.py", ci},
 		{"testdata/template-harness-tests.py", ci},
 		{"testdata/toolchain-image-tests.py", ci},
-		{"testdata/ci-image-once-tests.py", ci},
+		{"testdata/ci-image-once-tests.py"},
 		{"testdata/ci-trigger-gate-name-tests.py", ci},
 		{"testdata/ci-v184-tests.py", ci},
 		{"testdata/ci-v185-tests.py", ci},
@@ -433,7 +439,8 @@ func workflowJSON(t *testing.T, path string) string {
 
 // TestTemplateHarnessJobRequiresPython3 pins ci.yml's template-harness job:
 // ci-template v1.78's job on a hosted ubuntu-latest runner, or on the light
-// pool when one is named (v1.90.0), with CI_REQUIRE_PYTHON3=1, running every python3 wrapper through
+// pool when one is named (v1.90.0), with CI_REQUIRE_PYTHON3=1, running the
+// wrappers that skip without python3 through
 // TEMPLATE_HARNESS_TEST, so the scripts never pass CI on a skip; CI Gate needs
 // it and checks it as code.
 func TestTemplateHarnessJobRequiresPython3(t *testing.T) {

@@ -95,7 +95,11 @@ format. Every other text links here instead of restating it.
   `SnapshotChunk`, so it does not move `proto.WireVersion`. Its payload starts
   with a proof-version byte (`0x01`); a change to the frame or to one of its two
   TLS exporter labels is a new proof version, and a peer refuses a version it
-  does not know (`docs/quic-transport/engineering.md`, "Frame flags").
+  does not know (`docs/quic-transport/engineering.md`, "Frame flags"). The
+  second version of the exchange has its own version byte in the same frame
+  layout (`0x02`, `PeerAuthenticatorVersion`), for a request of up to 65,535
+  bytes and an authenticator of up to 262,144. The reader of each version
+  refuses the frames of the other.
 - **Disk formats were changed in place up to and including v1.0.0-rc.1.**
   Data directories written by v1.0.0-rc.1 or any earlier build are wiped, not
   upgraded. No later build promises to read them, and none refuses them for
