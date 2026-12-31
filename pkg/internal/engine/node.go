@@ -496,6 +496,17 @@ func (n *Node) SetNotifyCommit(enabled bool) {
 	n.notifyCommit = enabled
 }
 
+// SetNotifyPendingAddresses sets the callback that is told which addresses the
+// entries in this replica's log give to members the applied configuration does
+// not reflect yet; see raft.Peer.SetPendingAddressNotify. Optional. The Host
+// sets it before it loads the node into the engine; from then on it runs on the
+// shard's step or commit worker, whichever has the peer.
+func (n *Node) SetNotifyPendingAddresses(fn func(addrs map[uint64]raft.PendingAddress)) {
+	if n.peer != nil {
+		n.peer.SetPendingAddressNotify(fn)
+	}
+}
+
 // DeliverProposal adds proposal entries to the MPSC proposal queue.
 // Returns true if the entries were accepted, false if the queue is full or
 // closed (the node failed or stopped).

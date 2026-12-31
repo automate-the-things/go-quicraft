@@ -36,6 +36,7 @@ package transport
 // MessageBatch or SnapshotChunk.
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -100,11 +101,12 @@ var (
 	// frame, or one that carries no proof.
 	errPeerProofMissing = errors.New("transport: no peer proof")
 
-	// errPeerProofTooLarge refuses a proof longer than MaxPeerProofSize.
+	// errPeerProofTooLarge refuses a message longer than its limit:
+	// MaxPeerProofSize for a proof.
 	errPeerProofTooLarge = errors.New("transport: peer proof too large")
 
-	// errPeerProofVersion refuses a peer-proof frame whose proof version
-	// this build does not know.
+	// errPeerProofVersion refuses a peer-proof frame whose version is not
+	// the one the reader takes.
 	errPeerProofVersion = errors.New("transport: unknown peer proof version")
 )
 
@@ -158,39 +160,53 @@ func (b *peerProofBindings) forRole(dialer bool) (own, peer []byte) {
 	return a, d
 }
 
-// writePeerProofFrame writes one peer-proof frame carrying proof, in one
-// write, at the previous frame version of win: the version every member of
-// the window, and every build one version on either side of it, reads (see
-// WireWindow.sendVersions). An empty proof or one longer than
-// MaxPeerProofSize is refused and nothing is written.
+// writePeerProofFrame writes one frame of the first version carrying proof
+// (see writePeerFrame). An empty proof or one longer than MaxPeerProofSize is
+// refused and nothing is written.
 func writePeerProofFrame(w io.Writer, win WireWindow, proof []byte) error {
-	if len(proof) == 0 {
+	return writePeerFrame(w, win, PeerProofVersion, MaxPeerProofSize, proof)
+}
+
+// writePeerFrame writes one peer-proof frame carrying msg under version, the
+// first payload byte, in one write, at the previous frame version of win: the
+// version every member of the window, and every build one version on either
+// side of it, reads (see WireWindow.sendVersions). An empty msg or one longer
+// than limit is refused and nothing is written.
+func writePeerFrame(w io.Writer, win WireWindow, version byte, limit uint32, msg []byte) error {
+	if len(msg) == 0 {
 		return fmt.Errorf("%w: the proof to send is empty", errPeerProofMissing)
 	}
-	if len(proof) > MaxPeerProofSize {
-		return fmt.Errorf("%w: %d bytes, limit %d", errPeerProofTooLarge, len(proof), MaxPeerProofSize)
+	if uint64(len(msg)) > uint64(limit) {
+		return fmt.Errorf("%w: %d bytes, limit %d", errPeerProofTooLarge, len(msg), limit)
 	}
-	buf := make([]byte, FrameHeaderSize+1+len(proof))
+	buf := make([]byte, FrameHeaderSize+1+len(msg))
 	buf[0] = MagicByte0
 	buf[1] = MagicByte1
 	buf[2] = win.FramePrevious
 	buf[3] = byte(FlagPeerProof)
-	binary.BigEndian.PutUint32(buf[4:FrameHeaderSize], uint32(1+len(proof)))
-	buf[FrameHeaderSize] = PeerProofVersion
-	copy(buf[FrameHeaderSize+1:], proof)
+	binary.BigEndian.PutUint32(buf[4:FrameHeaderSize], uint32(1+len(msg)))
+	buf[FrameHeaderSize] = version
+	copy(buf[FrameHeaderSize+1:], msg)
 	if _, err := w.Write(buf); err != nil {
 		return fmt.Errorf("transport: write peer proof frame: %w", err)
 	}
 	return nil
 }
 
-// readPeerProofFrame reads one peer-proof frame from r and returns the
-// proof. The header must carry the magic bytes, a frame version w accepts,
-// FlagPeerProof alone and a length that fits a proof; the payload must
-// start with PeerProofVersion and carry at least one proof byte. The length
-// is checked before the payload is read, so a peer cannot make this end
-// allocate more than the largest proof frame.
+// readPeerProofFrame reads one frame of the first version from r and returns
+// the proof, at most MaxPeerProofSize bytes (see readPeerFrame).
 func readPeerProofFrame(r io.Reader, w WireWindow) ([]byte, error) {
+	return readPeerFrame(r, w, PeerProofVersion, MaxPeerProofSize)
+}
+
+// readPeerFrame reads one peer-proof frame from r and returns the message it
+// carries. The header must carry the magic bytes, a frame version w accepts,
+// FlagPeerProof alone and a length that fits a message of limit bytes; the
+// payload must start with version and carry at least one more byte. The
+// length is checked before the payload is read, and memory is taken as the
+// payload arrives, so a peer that only declares a length makes this end
+// allocate nothing for it.
+func readPeerFrame(r io.Reader, w WireWindow, version byte, limit uint32) ([]byte, error) {
 	var header [FrameHeaderSize]byte
 	if _, err := io.ReadFull(r, header[:]); err != nil {
 		return nil, fmt.Errorf("%w: read peer proof frame header: %w", errPeerProofMissing, err)
@@ -210,17 +226,21 @@ func readPeerProofFrame(r io.Reader, w WireWindow) ([]byte, error) {
 	if length == 0 {
 		return nil, fmt.Errorf("%w: peer proof frame has no payload", errPeerProofMissing)
 	}
-	if length > maxPeerProofPayload {
+	if length-1 > limit {
 		return nil, fmt.Errorf("%w: frame payload %d bytes, limit %d",
-			errPeerProofTooLarge, length, maxPeerProofPayload)
+			errPeerProofTooLarge, length, 1+uint64(limit))
 	}
-	payload := make([]byte, length)
-	if _, err := io.ReadFull(r, payload); err != nil {
+	var buf bytes.Buffer
+	if n, err := io.CopyN(&buf, r, int64(length)); err != nil {
+		if n > 0 && errors.Is(err, io.EOF) {
+			err = io.ErrUnexpectedEOF
+		}
 		return nil, fmt.Errorf("%w: read peer proof frame payload: %w", errPeerProofMissing, err)
 	}
-	if payload[0] != PeerProofVersion {
+	payload := buf.Bytes()
+	if payload[0] != version {
 		return nil, fmt.Errorf("%w: version %#02x, this build speaks %#02x",
-			errPeerProofVersion, payload[0], PeerProofVersion)
+			errPeerProofVersion, payload[0], version)
 	}
 	if len(payload) == 1 {
 		return nil, fmt.Errorf("%w: peer proof frame carries an empty proof", errPeerProofMissing)
@@ -299,10 +319,10 @@ func verifyPeerOutbound(ctx context.Context, conn *quic.Conn, v PeerVerifier, w 
 // exchange on conn: it waits for the handshake, accepts the first stream,
 // reads the dialer's proof frame and has v check it with the dialer value,
 // and only then proves over the acceptor value and writes its own proof
-// frame, so a refused peer costs no proof. ctx bounds every wait, hook calls included. A non-nil error is a
-// *PeerVerificationError, or errPeerProofConnLost when the connection itself
-// ended during the exchange (peerProofConnLost); either way the caller reads
-// no other stream of conn.
+// frame, so a refused peer costs no proof. ctx bounds every wait, hook calls
+// included. A non-nil error is a *PeerVerificationError, or
+// errPeerProofConnLost when the connection itself ended during the exchange
+// (peerProofConnLost); either way the caller reads no other stream of conn.
 func verifyPeerInbound(ctx context.Context, conn *quic.Conn, v PeerVerifier, w WireWindow) error {
 	fail := func(reason PeerVerificationReason, err error) error {
 		reason = peerProofReason(ctx, conn, reason, err)

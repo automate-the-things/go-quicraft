@@ -227,8 +227,8 @@ func TestUpgradeStageCarriesNoCredential(t *testing.T) {
 	}
 }
 
-// releaseNeeds is the part of release.yml TestReleasePublishNeedsUpgrade
-// reads: each job's needs (a name or a list) and its run steps.
+// releaseNeeds is the part of release.yml and release-gates.yml the upgrade
+// tests read: each job's needs (a name or a list), its if and its run steps.
 type releaseNeeds struct {
 	Jobs map[string]struct {
 		Needs yaml.Node `yaml:"needs"`
@@ -399,7 +399,7 @@ func runRCUpgradeStep(t *testing.T, script string, makeExit int) ([]byte, string
 // upgradeFailureProblem runs script, an upgrade step, for v1.9.5-rc.2 with a
 // make that fails test-upgrade (#1653). It returns "" when the step ran make
 // test-upgrade and exited nonzero, so a failed upgrade stops the release
-// job, which needs upgrade, from publishing; otherwise what went wrong.
+// job, which needs the gates job, from publishing; otherwise what went wrong.
 func upgradeFailureProblem(t *testing.T, script string) string {
 	t.Helper()
 	out, record, err := runRCUpgradeStep(t, script, 1)
@@ -418,7 +418,8 @@ func upgradeFailureProblem(t *testing.T, script string) string {
 
 // TestUpgradeStepFailsOnFailedUpgrade runs release-gates.yml's upgrade step under
 // bash with a make that fails test-upgrade: the step must exit nonzero, so
-// the upgrade job fails and the release job, which needs it, never publishes
+// the upgrade job fails and with it release.yml's gates job, and the release
+// job, which needs gates, never publishes
 // (#1653). The same check must refuse the step with its failure swallowed, so
 // it can fail.
 func TestUpgradeStepFailsOnFailedUpgrade(t *testing.T) {
@@ -613,7 +614,7 @@ func requireStepPassesAlpha(t *testing.T, script string) {
 }
 
 // requireStepPassesBeforeTheWipe runs release-gates.yml's upgrade step script for
-// v1.0.0-rc.2 and v1.0.0-rc.1 with the earlier candidates v1.0.0-rc.1 and
+// v1.0.0-rc.2 and v1.0.0-rc.1 with v1.0.0-rc.1 and the final
 // v0.9.4 tagged (#1512): a target at or before v1.0.0-rc.2 has no base line,
 // because data directories written before it are wiped, not upgraded
 // (docs/compatibility/architecture.md). The step must say so and succeed

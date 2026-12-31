@@ -289,24 +289,35 @@ interrupted write, it refuses to open and says why:
 - `ErrRecordSequenceRegression`: bytes this log cannot have written.
 
 **First choice: replace the replica.** Make sure the rest of the cluster holds
-a quorum, stop the node, remove each of its replicas from its shard, and add
-it back as a new replica, with a new replica ID, on empty storage; see
+a quorum, stop the node, and put a new replica, with a new replica ID, on empty
+storage, in the place of each of its replicas; see
 [Replace a replica whose storage is lost](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost).
 The new replica catches up from its peers and loses nothing they hold.
 
-**No peers: export the lost replica first.** When no other voter of a shard is
-healthy, this store is the source. With the node stopped, call
-`quicraft.ExportLostReplica` for each such shard of the damaged log shard, then
-import each export under a new replica ID
-([Export a lost replica](../snapshots/user.md#export-a-lost-replica)). It reads
-the same clean prefix a repair keeps, changes nothing, and records who admitted
-the loss. Do it before a repair: a repaired store may no longer show its loss, and
-the export then refuses it.
+**No peers: export the lost replica, then a new replica.** When no other voter of
+a shard is healthy, this store is the source. Every replica in the cut log shard
+has lost acknowledged entries, and none of them goes on under its old replica ID.
+The replicas of the other log shards are not touched.
+
+1. Stop the node and copy the data directory. Do this before a repair: a repaired
+   store may no longer show its loss, and the export then refuses it.
+2. For each shard whose replica was in the damaged log shard, call
+   `quicraft.ExportLostReplica`
+   ([Export a lost replica](../snapshots/user.md#export-a-lost-replica)). It reads
+   the same clean prefix a repair keeps, changes nothing, and records who admitted
+   the loss in `data-loss-admission.json` beside the export.
+3. Import each export under a new replica ID as the only member, as the
+   [quorum-loss runbook](../multi-group-host/engineering.md#runbook-recovering-a-shard-that-has-lost-quorum)
+   describes. Then add the other members again.
+4. Keep the copy of step 1 until the restored data has been read back.
 
 **Authorized repair** makes the directory open again for the shards of the other
 log shards. It gives back no replica of the cut log shard: these are lost. Do not
-start them again; remove them and bring each back under a new replica ID. Copy the
-data directory first; repair cannot be undone. Then, with the node stopped:
+start them again; remove them and bring each back under a new replica ID. Repair
+cannot be undone. Planned (#1463): the start of a replica in the cut log shard is
+refused.
+
+With the node stopped:
 
 ```go
 var corrupt *waldb.SegmentCorruptionError
@@ -340,10 +351,10 @@ Two consequences to plan for:
 - **A compacted group may need its snapshot back.** If the cut removed the record
   of the snapshot its log was compacted to, repairing again does not help.
   `StartShard` then fails with a `*quicraft.HostInitError` that wraps
-  `logdb.ErrLogGapDetected`, and applies nothing. Restore that replica from a
-  backup, or from an exported snapshot ([snapshots](../snapshots/user.md)) whose
-  index is at or above the index the log is compacted to; otherwise replace it
-  with a new replica. The error reports only a lower bound of that index (the
+  `logdb.ErrLogGapDetected`, and applies nothing. This store can give no export.
+  Restore the shard from an exported snapshot made earlier
+  ([snapshots](../snapshots/user.md)) whose index is at or above the index the
+  log is compacted to; with peers, replace the replica with a new one. The error reports only a lower bound of that index (the
   snapshot index + 1); to read the exact index, open the stopped node's WAL with
   `waldb.Open` and call `(*waldb.DB).CompactedTo(shardID, replicaID)` before you
   choose the snapshot to import. An exported snapshot below that index is imported without
@@ -425,8 +436,9 @@ each of the node's replicas under a new replica ID
 is reported instead of returning a shorter result, because a silently short read
 is a hole nobody downstream can see. `StartShard` also returns it, inside a
 `*quicraft.HostInitError`, when the log is compacted past the recorded snapshot
-or no snapshot is recorded for it, as a repair can leave it. Restore the replica
-from a backup or an exported snapshot, or replace it with a new replica.
+or no snapshot is recorded for it, as a repair can leave it. Replace the replica
+with a new one, or, with no peers, restore the shard from an exported snapshot
+made earlier ([Recover a damaged segment](#recover-a-damaged-segment)).
 
 **`ErrEntriesBelowCompactionFloor`**: a write tried to store entries the log has
 already compacted. The whole batch is refused, not trimmed.

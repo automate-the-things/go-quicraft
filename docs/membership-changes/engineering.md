@@ -327,8 +327,8 @@ replica restarted after its promotion committed, from a base that still lists it
 as an observer, folds the committed tail when its election timer fires and then
 campaigns as a voter. A replica seeded as a voter from the `StartShard` members
 map (see Convergent Apply below) is likewise brought back to observer by
-that fold before it can campaign, and every voter independently refuses to grant
-a vote to a candidate it lists as an observer.
+that fold before it can campaign. That is the only guard: a voter does not look
+at the candidate's role when it votes.
 
 **Demotion** (a voter listed as an observer) cannot be asked of a live voter
 (`validateAddNonVoting` refuses an existing member), but a snapshot, or a

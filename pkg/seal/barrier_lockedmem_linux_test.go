@@ -55,8 +55,8 @@ func vmLockedKB(t *testing.T) int {
 // TestInitializeAndUnseal_ReleaseTheirRootKeyEnclave is the mutation target for
 // the root-key borrow discipline.
 //
-// Initialize and Unseal each hold the root key in a locked enclave for the whole
-// of their body, and each releases it with a single deferred Destroy rather than
+// Initialize and Unseal each hold the root key in a locked enclave while they
+// work with it, and each releases it with a single deferred Destroy rather than
 // a hand-written wipe on every error path. A missing Destroy is invisible — it
 // leaks silently, and every functional assertion in this package still passes.
 //
@@ -119,8 +119,8 @@ func TestInitializeAndUnseal_ReleaseTheirRootKeyEnclave(t *testing.T) {
 
 	// Slack, not zero: this measures the whole process, and an unrelated
 	// allocation elsewhere in the test binary could add a page or two. A real
-	// leak is 60 cycles x 4 KiB = 240 KiB per dropped Destroy, two orders of
-	// magnitude above this.
+	// leak is 60 cycles x 4 KiB = 240 KiB per dropped Destroy, more than seven
+	// times this.
 	const slackKB = 32
 	if growth > slackKB {
 		t.Fatalf("locked memory grew %d kB across %d Initialize+Unseal cycles "+

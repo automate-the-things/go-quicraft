@@ -29,8 +29,8 @@ import (
 var errLockRefused = errors.New("mlock refused")
 
 // refuseProtectedMemory mimics go-enclave's failure contract exactly: it WIPES
-// the source before reporting the refusal. A stub that skipped the wipe would
-// make the test pass against an implementation that leaks the caller's bytes.
+// the source before reporting the refusal. The package relies on that wipe, so a
+// stub that skipped it would fail the tests that check the caller's bytes.
 func refuseProtectedMemory(data []byte) (enclave.ByteAccess, error) {
 	enclave.Wipe(data)
 	return nil, errLockRefused
@@ -145,8 +145,8 @@ func TestTestOnlyProtectedMemory_RestoresPrevious(t *testing.T) {
 }
 
 // TestSplitProtected_BudgetCountsEveryLiveRegion pins the arithmetic of
-// splitLockedBytes term by term, and pins that every region the seam hands out
-// is still alive when the split returns.
+// splitLockedBytes term by term, and pins that the share regions are still
+// alive when the split returns and the pre-loop ones are not.
 //
 // It does not claim a "true upper bound": this test counts REGIONS, and a budget
 // can count regions correctly while pricing them wrong by a factor of 680. That
@@ -215,11 +215,11 @@ func TestSplitProtected_BudgetCountsEveryLiveRegion(t *testing.T) {
 	// the seam would be invisible here, and its refusal path untestable.
 	//
 	// The three ARE transient — each is deferred-Destroy'd — and each is PRICED,
-	// as `coefficients + scratch` in splitLockedBytes.
+	// as one of the first three terms of splitLockedBytes.
 	//
 	// So the assertion is the SUM, not the count. Every byte the seam hands out
 	// is added up and compared against splitLockedBytes for the same dimensions:
-	// an allocation that is unpriced, priced twice, or priced at the wrong size
+	// an allocation that is unpriced, priced twice, or priced at the wrong page count
 	// breaks it, and a count alone breaks for none of those. (A headcount plus a
 	// comment naming the buffers would prove only that three of something were
 	// allocated — the names would live in the comment and nowhere else.)
@@ -260,7 +260,7 @@ func TestSplitProtected_BudgetCountsEveryLiveRegion(t *testing.T) {
 	// per-region rounding to the sizes the allocator was ACTUALLY asked for;
 	// the right side is the helper under test. Both round, neither shares the
 	// other's arithmetic, so agreement is a real check rather than a tautology:
-	// an allocation that is unpriced, double-priced, or priced at the wrong size
+	// an allocation that is unpriced, double-priced, or priced at the wrong page count
 	// still moves one side and not the other.
 	if want := splitLockedBytes(len(secret), 2, 3); handedSum != want {
 		t.Fatalf("the seam was asked for %d bytes but splitLockedBytes prices %d: "+
@@ -450,11 +450,12 @@ func TestSplitProtected_OverBudgetIsRefusedBeforeAllocating(t *testing.T) {
 // each a whole page. Pricing the SUM of the requested sizes and rounding once —
 // or not rounding at all — under-counts by nearly a page per share, which for a
 // 255-share set is the entire figure: a one-byte secret split 255 ways priced
-// that way comes to 1,536 bytes and locks 1,044,480.
+// that way comes to 1,532 bytes and locks 1,056,768 at the peak, of which
+// 1,044,480 stay locked for the share values.
 //
-// The at-rest column is what a caller holds after the split returns (the four
-// transient regions are destroyed on the way out), so it is exactly one page per
-// share and is what the measured witness in the _linux test compares against.
+// The at-rest column is what a caller holds after the split returns (the three
+// transient regions are destroyed on the way out), so it is the page-rounded
+// share values and is what the measured witness in the _linux test compares against.
 func TestSplitLockedBytes_PricesEveryRegionInPages(t *testing.T) {
 	// The skip guard reads the page size from the OS, NOT from lockedBytes:
 	// a guard phrased in terms of the helper under test skips itself the moment
@@ -476,7 +477,7 @@ func TestSplitLockedBytes_PricesEveryRegionInPages(t *testing.T) {
 		atRest                      int
 	}{
 		{
-			// Priced at 1,536 bytes by byte-summed accounting, which is 680x
+			// Priced at 1,532 bytes by byte-summed accounting, which is 680x
 			// under what the kernel charges.
 			name:      "255 shares of a one-byte secret",
 			secretLen: 1, threshold: 255, total: 255,
@@ -526,7 +527,7 @@ func TestSplitLockedBytes_PricesEveryRegionInPages(t *testing.T) {
 // A 3070-byte secret is the largest whose encoded share still fits one page.
 // One byte more and every one of the 255 values needs a second page, so the
 // footprint jumps by 255 pages at a stroke — from 1,835,008 to 2,879,488 — and
-// crosses the cap. Byte-summed accounting sees the same step as 1,279 bytes and
+// crosses the cap. Byte-summed accounting sees the same step as 1,275 bytes and
 // admits both, which is the whole byte-summing defect stated as a boundary.
 //
 // The refusal-allocates-nothing half lives in
@@ -578,7 +579,7 @@ func TestSplitProtected_AdmissionBoundaryIsPageRounded(t *testing.T) {
 //
 // The unit is the page; the OBJECT is the share's value, not its element. That
 // second half is what keeps this bound and splitLockedBytes' comparable, and
-// TestShareSet_RoundTripsAtTheAdmissionBoundary is where it is exercised
+// TestShareSet_RoundTripsWhateverTheSplitAdmits is where it is exercised
 // end to end.
 func TestUnmarshalShareSet_BoundIsPageRoundedPerShareValue(t *testing.T) {
 	// From the OS, not from lockedBytes — see the note in
@@ -637,7 +638,7 @@ func TestUnmarshalShareSet_BoundIsPageRoundedPerShareValue(t *testing.T) {
 	// And the mutation the bound has to survive: a set whose page-rounded cost
 	// is over the cap while its RAW length is under it. Each value is sized one
 	// token past two pages, so it costs three, and 171 of them are 2,101,248
-	// locked bytes against 1,409,040 raw — admitted by raw-length accounting,
+	// locked bytes against 1,409,724 raw — admitted by raw-length accounting,
 	// refused by page-rounded accounting.
 	//
 	// 171 rather than 255: pricing the VALUE leaves only the rounding slack to
@@ -688,16 +689,16 @@ func TestUnmarshalShareSet_BoundIsPageRoundedPerShareValue(t *testing.T) {
 //
 // # Why the sweep is shaped the way it is
 //
-// A split costs secretLen x threshold x total byte operations, and `CI / Test`
-// runs `go test -race -count=1 -timeout=900s -coverprofile=...`. Race and
+// A split costs secretLen x threshold x total byte operations, and CI's
+// unit jobs run `go test -race -count=1 -timeout=30m -coverprofile=...`. Race and
 // coverage instrumentation together are worth one to two orders of magnitude, so
 // the first cut of this sweep — every secret length against threshold=total as
-// well as threshold=2 — took ~40s bare and blew the 900s package budget in CI,
+// well as threshold=2 — took ~40s bare and blew a 900s package timeout in CI,
 // timing out inside a single (3068, 255, 255) split.
 //
 // The trim is chosen so it cannot cost a witness rather than to hit a number.
 // A HIGH threshold makes a split MORE expensive to admit, because
-// splitLockedBytes charges pageRound(secretLen*(threshold-1)) for the
+// splitLockedBytes charges lockedBytes(secretLen*(threshold-1)) for the
 // coefficients — so the combinations at risk of being admitted here and refused
 // on ingest are the LOW-threshold ones, and those are exactly what the expensive
 // half was not contributing. Checked rather than assumed: sweeping
@@ -714,9 +715,10 @@ func TestUnmarshalShareSet_BoundIsPageRoundedPerShareValue(t *testing.T) {
 // dominated by the number of enclaves it maps, not by the GF(256) arithmetic, so
 // dropping two of the seven totals halved the run without touching a witness:
 // measured under the CI invocation, this test went 152s -> 82s and the package
-// 285s -> ~204s against a 900s budget.
+// 285s -> ~204s.
 func TestShareSet_RoundTripsWhateverTheSplitAdmits(t *testing.T) {
-	// Sizes that bracket every page boundary an encoded share can land on,
+	// Sizes whose encoded share lands on each of the first four page
+	// boundaries, and just past the first two,
 	// including the exact multiples that produced the regression.
 	secretLens := []int{1, 32, 64, 3068, 3070, 3071, 6140, 6142, 6143, 9214, 12286}
 	totals := []int{2, 5, 129, 171, maxShares}
