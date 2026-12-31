@@ -1,5 +1,13 @@
 # ci-template: v1.91.2 — canonical CI for all first-party Go repos.
-# v1.94.0 (2026-12-31), taken alone: v1.92.0 to v1.93.1 are not in this copy.
+# v1.95.0 (2026-12-31), taken with v1.94.0: v1.92.0 to v1.93.1 are not in this
+# copy. CI_LIGHT_RUNNER moves the Preflight of a pull request alone, and only on
+# a run's first attempt. Row, Template Harness, Gitleaks, CI Gate and Queue sweep
+# have their runs-on from before v1.90.0 again, and a push to main is hosted. A
+# queued job never moves to another runner, so a run that finds no unit is
+# cancelled and re-run, and its re-run is hosted. No check is dropped.
+# testdata/runner-labels-tests.py L9, merge-queue-tests.py M7 and
+# template-harness-tests.py H0.
+# v1.94.0 (2026-12-31):
 # Every job of a merge_group run is hosted, ubuntu-latest, under every
 # CI_RUNNER_POOL value, so the self-hosted runners are left to pull requests
 # and pushes to main. The runner selection decides it before it reads anything
@@ -1132,15 +1140,16 @@ jobs:
     # v1.76: ubuntu-latest on every
     # event. The v1.65/v1.66 CI_RUNNER_POOL=balanced placement and the
     # CI_PREFLIGHT_RUNS_ON fallback described above are withdrawn here.
-    # v1.90.0: a light job (this one, Row, Template Harness, Gitleaks, CI Gate
-    # and Queue sweep) takes a self-hosted runner when CI_RUNNER_POOL is
-    # `balanced` and the repository variable CI_LIGHT_RUNNER names its pool
-    # label: `light`, `bigdisk` or `bigdisk-docker`. The runner must also carry
-    # `pr-tier`. Only a push to main and a pull request from this repository
-    # take it: a fork never does, nor a merge_group run (v1.94.0). Unset, or any
-    # other value: ubuntu-latest. The value picks from three literals, so it cannot add a
-    # label. The Runner labels step accepts this exact text in ci.yml alone.
-    runs-on: ${{ github.server_url == 'https://github.com' && vars.CI_RUNNER_POOL == 'balanced' && (github.event_name == 'push' && github.ref == 'refs/heads/main' || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON('["light","bigdisk","bigdisk-docker"]'), vars.CI_LIGHT_RUNNER) && fromJSON(format('["self-hosted","linux","x64","{0}","pr-tier"]', vars.CI_LIGHT_RUNNER)) || 'ubuntu-latest' }}   # v1.90.0: a light job
+    # v1.95.0: in a pull request from this repository, this job alone takes a
+    # self-hosted runner when CI_RUNNER_POOL is `balanced` and the repository
+    # variable CI_LIGHT_RUNNER names its pool label: `light`, `bigdisk` or
+    # `bigdisk-docker`. The runner must also carry `pr-tier`. A merge_group run,
+    # a push and a fork never take it. Unset, or any other value: ubuntu-latest.
+    # Only a run's first attempt takes it: a queued job never moves to another
+    # runner, so a run that finds no unit is cancelled and re-run, and its re-run
+    # is hosted. The value picks from three literals, so it cannot add a label.
+    # The Runner labels step accepts this exact text in ci.yml alone.
+    runs-on: ${{ github.server_url == 'https://github.com' && vars.CI_RUNNER_POOL == 'balanced' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.run_attempt == 1 && contains(fromJSON('["light","bigdisk","bigdisk-docker"]'), vars.CI_LIGHT_RUNNER) && fromJSON(format('["self-hosted","linux","x64","{0}","pr-tier"]', vars.CI_LIGHT_RUNNER)) || 'ubuntu-latest' }}   # v1.90.0: a light job
     # v1.26: a draft PR runs no CI; every job that needs this one skips with it.
     # v1.67: no job-level `if:`. A draft's run reaches the hold step, which
     # holds it (verdict `held`), so CI Gate reports it held, not failed.
@@ -2682,16 +2691,16 @@ jobs:
           PRE_SELS = PRE_SELS + tuple("bal-" + x for x in PRE_SELS)
 
 
-          # v1.90.0: the light jobs of
-          # ci.yml put exactly this in front of their old runs-on. It gives a
-          # self-hosted list only under `balanced`, on a push to main or
+          # v1.95.0: the preflight job of
+          # ci.yml puts exactly this in front of ubuntu-latest. It gives a
+          # self-hosted list only under `balanced`, on the first attempt of
           # a same-repository pull request, and only from the
           # three literals. The text is matched whole and taken off; what is
           # left is checked as before. One character more or less is not matched.
           LIGHT = (
               "github.server_url == 'https://github.com' && vars.CI_RUNNER_POOL == 'balanced' && "
-              "(github.event_name == 'push' && github.ref == 'refs/heads/main' || "
-              "github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && "
+              "github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && "
+              "github.run_attempt == 1 && "
               "contains(fromJSON('[\"light\",\"bigdisk\",\"bigdisk-docker\"]'), vars.CI_LIGHT_RUNNER) && "
               "fromJSON(format('[\"self-hosted\",\"linux\",\"x64\",\"{0}\",\"pr-tier\"]', vars.CI_LIGHT_RUNNER)) || ")
 
@@ -2895,10 +2904,10 @@ jobs:
                               elif key == "if":
                                   cond = body(lines, k, inline)
                           where = f"{path}:{job}"
-                          if ro is not None and path.replace("\\", "/").rsplit("/", 1)[-1] in SEL_FILES:
-                              ro = ro.replace(OPEN + " " + LIGHT, OPEN + " ", 1)  # v1.90.0
+                          if ro is not None and path.replace("\\", "/").rsplit("/", 1)[-1] in SEL_FILES and job == PRE_JOB:
+                              ro = ro.replace(OPEN + " " + LIGHT, OPEN + " ", 1)  # v1.95.0
                           if ro is not None and re.search(r"(?<![\w.])vars\.CI_LIGHT_RUNNER(?![\w-])", ro, re.I):
-                              bad.append(f"{where}: (c) reads CI_LIGHT_RUNNER in its runs-on outside the exact v1.90.0 text of ci.yml's light jobs")
+                              bad.append(f"{where}: (c) reads CI_LIGHT_RUNNER in its runs-on outside the exact text of ci.yml's preflight job")
                               continue
                           if ro is not None and not names_release(ro):
                               # v1.43: hosted first.
@@ -7453,7 +7462,7 @@ jobs:
   row:
     name: Row [one SPEC row per pull request]
     needs: [preflight]
-    runs-on: ${{ github.server_url == 'https://github.com' && vars.CI_RUNNER_POOL == 'balanced' && (github.event_name == 'push' && github.ref == 'refs/heads/main' || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON('["light","bigdisk","bigdisk-docker"]'), vars.CI_LIGHT_RUNNER) && fromJSON(format('["self-hosted","linux","x64","{0}","pr-tier"]', vars.CI_LIGHT_RUNNER)) || github.server_url == 'https://github.com' && fromJSON(needs.preflight.outputs.runner || '"ubuntu-latest"') || 'ci-gate' }}   # v1.90.0: a light job
+    runs-on: ${{ github.server_url == 'https://github.com' && fromJSON(needs.preflight.outputs.runner || '"ubuntu-latest"') || 'ci-gate' }}
     # v1.67: never on a held run (preflight's verdict `held`).
     if: ${{ github.event_name == 'pull_request' && !github.event.pull_request.draft && needs.preflight.outputs.verdict != 'held' }}
     timeout-minutes: 25       # v1.89.2: room for a slow checkout
@@ -7542,7 +7551,7 @@ jobs:
   template-harness:
     name: Template Harness [hosted, python3]
     needs: [preflight]
-    runs-on: ${{ github.server_url == 'https://github.com' && vars.CI_RUNNER_POOL == 'balanced' && (github.event_name == 'push' && github.ref == 'refs/heads/main' || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON('["light","bigdisk","bigdisk-docker"]'), vars.CI_LIGHT_RUNNER) && fromJSON(format('["self-hosted","linux","x64","{0}","pr-tier"]', vars.CI_LIGHT_RUNNER)) || github.server_url == 'https://github.com' && 'ubuntu-latest' || 'batch' }}   # v1.90.0: a light job, python3 on the runner
+    runs-on: ${{ github.server_url == 'https://github.com' && 'ubuntu-latest' || 'batch' }}   # python3 on the runner
     # v1.80: a merge_group run skips it when a green PR run of the same tree proved it.
     # v1.84.0: nor on a PR under the merge queue whose diff misses CODE_PATTERN.
     if: ${{ needs.preflight.outputs.verdict == 'run' && needs.preflight.outputs.docs_only != 'true' && needs.preflight.outputs.code_paths != 'false' && !contains(needs.preflight.outputs.mq_skip, ',template-harness,') }}
@@ -7630,7 +7639,7 @@ jobs:
   gitleaks:
     name: Gitleaks [pull request diff]
     needs: [preflight]
-    runs-on: ${{ github.server_url == 'https://github.com' && vars.CI_RUNNER_POOL == 'balanced' && (github.event_name == 'push' && github.ref == 'refs/heads/main' || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON('["light","bigdisk","bigdisk-docker"]'), vars.CI_LIGHT_RUNNER) && fromJSON(format('["self-hosted","linux","x64","{0}","pr-tier"]', vars.CI_LIGHT_RUNNER)) || github.server_url == 'https://github.com' && 'ubuntu-latest' || 'batch' }}   # v1.90.0: a light job
+    runs-on: ${{ github.server_url == 'https://github.com' && 'ubuntu-latest' || 'batch' }}
     if: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && !github.event.pull_request.draft && needs.preflight.outputs.verdict == 'run' && !contains(needs.preflight.outputs.mq_skip, ',gitleaks,') }}
     timeout-minutes: 25       # v1.90.0: as preflight; it was 10
     permissions:
@@ -7689,7 +7698,7 @@ jobs:
   # devops.md §8a: the alpha regime).
   ci-gate:
     name: CI Gate
-    runs-on: ${{ github.server_url == 'https://github.com' && vars.CI_RUNNER_POOL == 'balanced' && (github.event_name == 'push' && github.ref == 'refs/heads/main' || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON('["light","bigdisk","bigdisk-docker"]'), vars.CI_LIGHT_RUNNER) && fromJSON(format('["self-hosted","linux","x64","{0}","pr-tier"]', vars.CI_LIGHT_RUNNER)) || github.server_url == 'https://github.com' && fromJSON(needs.preflight.outputs.runner || '"ubuntu-latest"') || 'ci-gate' }}   # v1.90.0: a light job
+    runs-on: ${{ github.server_url == 'https://github.com' && fromJSON(needs.preflight.outputs.runner || '"ubuntu-latest"') || 'ci-gate' }}
     # v1.29.3: on a schedule run the schedule guard decides. `busy` skips the
     # gate, so `CI / CI Gate (schedule)` posts `skipped` (Gitea 1.27.1 posts a
     # skipped job as `skipped`, not `success`), never a green nightly. Every
@@ -7945,7 +7954,7 @@ jobs:
   # nothing out and runs no repository code. Not in CI Gate's needs.
   queue-sweep:
     name: Queue sweep [merge_group, v1.86.0]
-    runs-on: ${{ github.server_url == 'https://github.com' && vars.CI_RUNNER_POOL == 'balanced' && (github.event_name == 'push' && github.ref == 'refs/heads/main' || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON('["light","bigdisk","bigdisk-docker"]'), vars.CI_LIGHT_RUNNER) && fromJSON(format('["self-hosted","linux","x64","{0}","pr-tier"]', vars.CI_LIGHT_RUNNER)) || 'ubuntu-latest' }}   # v1.90.0: a light job, API calls only
+    runs-on: ubuntu-latest   # API calls only
     if: ${{ github.event_name == 'merge_group' && github.server_url == 'https://github.com' }}
     timeout-minutes: 5
     permissions:
