@@ -213,8 +213,12 @@ func (h *Host) sameDirectory(a, b string) (bool, error) {
 // recorded has a snapshot record and no bootstrap record: its snapshot path
 // moves alone. A loaded, stopping or closing replica is
 // refused, as are a retired one, a pending RemoveData, a running import, a
-// relative dataDir, a missing dataDir, and old and new trees or roots (the
-// DataDir, or with none the NodeHostDir) that lie one inside the other.
+// relative dataDir, a missing dataDir, old and new trees or roots (the
+// DataDir, or with none the NodeHostDir) that lie one inside the other, one
+// snapshot tree under two roots, and a new tree that links into an old root.
+// Directories are compared by name and on disk, so a symbolic link does not
+// hide one; a second name of the old root itself is accepted, and then there
+// is no old directory to remove.
 func (h *Host) RelocateReplica(shardID, replicaID uint64, dataDir string) (RelocateResult, error) {
 	h.admitMu.RLock()
 	if h.closed.Load() {
@@ -395,82 +399,107 @@ func (h *Host) planRelocate(shardID, replicaID uint64, dataDir string) (*relocat
 	return p, result, false, nil
 }
 
-// checkRelocateTrees refuses a new root that is missing or not a directory
-// and old and new trees or roots that nest.
-func (h *Host) checkRelocateTrees(p *relocatePlan, newRoot string) error {
+// checkRelocateTrees refuses a new root that is missing or not a directory,
+// and a new tree that would not outlive the removal of an old directory.
+// newSnapshotDir is where the recorded snapshot must lie in the new tree, ""
+// without one.
+func (h *Host) checkRelocateTrees(p *relocatePlan, newRoot, newSnapshotDir string) error {
 	if info, err := h.snapshotFsys().Stat(newRoot); err != nil {
 		return p.refuse("stat new directory", newRoot, err)
 	} else if !info.IsDir() {
 		return p.refuse("new directory is not a directory", newRoot, ErrInvalidOperation)
 	}
-	// The trees are the DataDirs the two replica directories lie in. Both
-	// sides are made absolute first: a relative NodeHostDir against an
-	// absolute DataDir is otherwise never nested. Text and identity on disk
-	// both count (directoryWithin): the caller may name the old directory
-	// through a symbolic link or, where case does not matter, in other case.
-	oldTree, newTree, err := absolutePair(
-		filepath.Dir(filepath.Dir(filepath.Dir(p.oldReplicaDir))),
-		filepath.Dir(filepath.Dir(filepath.Dir(p.newReplicaDir))))
-	if err != nil {
-		return p.refuse("absolute replica trees", p.newReplicaDir, ErrInvalidOperation)
+	// The trees are the DataDirs the two replica directories lie in.
+	newTree := filepath.Dir(filepath.Dir(filepath.Dir(p.newReplicaDir)))
+	oldTree := filepath.Dir(filepath.Dir(filepath.Dir(p.oldReplicaDir)))
+	if !p.hasBoot && p.dataDir != "" {
+		sameTree, err := h.oneDirectory(oldTree, newTree)
+		if err != nil {
+			return p.refuse("compare old and new trees", newTree, err)
+		}
+		if sameTree {
+			// One directory under two names, and no recorded DataDir the call
+			// could change: the old root would only be inferred from the tree,
+			// where snapshots/ gives its parent even if the replica ran with
+			// snapshots/ itself as its DataDir.
+			return nil
+		}
 	}
-	oldRoot, newAbs, err := absolutePair(p.oldRoot(), newRoot)
-	if err != nil {
-		return p.refuse("absolute directories", newRoot, ErrInvalidOperation)
+	live := []string{p.newReplicaDir}
+	if newSnapshotDir != "" {
+		live = append(live, filepath.Join(newSnapshotDir, "snapshot.dat"), filepath.Join(newSnapshotDir, "snapshot.meta"))
 	}
-	sameTree, err := h.oneDirectory(oldTree, newTree)
-	if err != nil {
-		return p.refuse("compare old and new trees", newTree, err)
+	if err := h.checkOldRoot(p, p.oldRoot(), oldTree, newRoot, newTree, live); err != nil || !p.hasBoot {
+		return err
 	}
-	if sameTree && !p.hasBoot {
-		// One directory under two names, and no recorded DataDir the call
-		// could change: the old root would only be inferred from the tree,
-		// where snapshots/ gives its parent even if the replica ran with
-		// snapshots/ itself as its DataDir.
-		return nil
-	}
+	// The DataDir of the bootstrap record ("" is this host's NodeHostDir) is an
+	// old directory too when the snapshot lies in another: the records of an
+	// earlier release can name two.
+	return h.checkOldRoot(p, relocateRoot(h.cfg.NodeHostDir, p.previousDataDir),
+		filepath.Dir(shardSnapshotBaseDir(h.cfg.NodeHostDir, p.previousDataDir, p.shardID)), newRoot, newTree, live)
+}
+
+// checkOldRoot refuses a move after which removing oldRoot, the directory
+// that holds the snapshot tree oldTree, would remove what the replica then
+// runs on: live, paths in newTree under newRoot. The caller removes oldRoot
+// whole once the replica has caught up. Paths are compared by text and on disk
+// (directoryWithin): the caller may name the old directory through a symbolic
+// link or, where case does not matter, in other case.
+func (h *Host) checkOldRoot(p *relocatePlan, oldRoot, oldTree, newRoot, newTree string, live []string) error {
 	if nested, err := h.directoriesNest(oldTree, newTree); err != nil {
 		return p.refuse("compare old and new trees", newTree, err)
 	} else if nested {
 		return p.refuse("old and new trees nest", newTree, ErrInvalidOperation)
 	}
-	// The original is removed whole once the replica has caught up, so the
-	// roots the caller copies between, a DataDir or else the NodeHostDir
-	// holding snapshots/, must not nest either.
-	if nested, err := h.directoriesNest(oldRoot, newAbs); err != nil {
+	if nested, err := h.directoriesNest(oldRoot, newRoot); err != nil {
 		return p.refuse("compare old and new directories", newRoot, err)
 	} else if nested {
 		return p.refuse("old and new directories nest", newRoot, ErrInvalidOperation)
 	}
 	// One root under two names is accepted: the records change their spelling
 	// of one directory, nothing was copied and there is no old directory to
-	// remove. One tree under two roots is not: between a NodeHostDir and its
-	// own snapshots/ as DataDir the data stays where it is, and removing the
-	// old root would remove it. The roots nest then, unless snapshots/ is a
-	// link or a mount of a directory elsewhere.
-	if sameTree {
-		sameRoot, err := h.oneDirectory(oldRoot, newAbs)
-		if err != nil {
-			return p.refuse("compare old and new directories", newRoot, err)
-		}
-		if !sameRoot {
-			return p.refuse("old and new directories hold one snapshot tree", newRoot, ErrInvalidOperation)
+	// remove.
+	if sameRoot, err := h.oneDirectory(oldRoot, newRoot); err != nil {
+		return p.refuse("compare old and new directories", newRoot, err)
+	} else if sameRoot {
+		return nil
+	}
+	// One tree under two roots is not: between a NodeHostDir and its own
+	// snapshots/ as DataDir the data stays where it is, and removing the old
+	// root would remove it. The roots nest then, unless snapshots/ is a link
+	// or a mount of a directory elsewhere.
+	if sameTree, err := h.oneDirectory(oldTree, newTree); err != nil {
+		return p.refuse("compare old and new trees", newTree, err)
+	} else if sameTree {
+		return p.refuse("old and new directories hold one snapshot tree", newRoot, ErrInvalidOperation)
+	}
+	// Roots that lie apart can still share data, through a link in the new
+	// tree that leads into the old root.
+	for _, path := range live {
+		if within, err := h.directoryWithin(path, oldRoot); err != nil {
+			return p.refuse("compare new tree and old directory", path, err)
+		} else if within {
+			return p.refuse("new tree leads into the old directory", path, ErrInvalidOperation)
 		}
 	}
 	return nil
 }
 
-// oneDirectory reports whether the absolute paths a and b name one directory,
-// by text (it may be gone) or on disk.
+// oneDirectory reports whether a and b name one directory, by text (it may be
+// gone) or on disk.
 func (h *Host) oneDirectory(a, b string) (bool, error) {
-	if a == b {
+	absA, absB, err := absolutePair(a, b)
+	if err != nil {
+		return false, err
+	}
+	if absA == absB {
 		return true, nil
 	}
-	return h.sameDirectory(a, b)
+	return h.sameDirectory(absA, absB)
 }
 
-// directoriesNest reports whether one of the absolute paths a and b lies
-// strictly inside the other.
+// directoriesNest reports whether one of a and b lies strictly inside the
+// other.
 func (h *Host) directoriesNest(a, b string) (bool, error) {
 	if within, err := h.directoryWithin(a, b); err != nil || within {
 		return within, err
@@ -478,7 +507,7 @@ func (h *Host) directoriesNest(a, b string) (bool, error) {
 	return h.directoryWithin(b, a)
 }
 
-// directoryWithin reports whether the absolute path inner lies strictly below
+// directoryWithin reports whether inner lies strictly below
 // outer, by text or on disk: whether a directory above inner is outer under
 // any name. The directories above inner are those of its text and those of
 // its text with the symbolic links resolved, since removing outer takes inner
@@ -488,6 +517,12 @@ func (h *Host) directoriesNest(a, b string) (bool, error) {
 // caller refuses rather than guesses. A mount of a directory inside outer
 // at another place is not recognised: nothing above the mount leads to outer.
 func (h *Host) directoryWithin(inner, outer string) (bool, error) {
+	// A relative NodeHostDir against an absolute DataDir is otherwise never
+	// nested.
+	inner, outer, err := absolutePair(inner, outer)
+	if err != nil {
+		return false, err
+	}
 	if pathWithin(inner, outer) {
 		return true, nil
 	}
@@ -570,10 +605,6 @@ func (p *relocatePlan) oldRoot() string {
 // one flushed record that changes both paths.
 func (h *Host) applyRelocate(p *relocatePlan, result RelocateResult) (RelocateResult, error) {
 	newRoot := relocateRoot(h.cfg.NodeHostDir, p.dataDir)
-	if err := h.checkRelocateTrees(p, newRoot); err != nil {
-		return RelocateResult{}, err
-	}
-
 	newSnapshotPath := ""
 	if p.hasSnapshot {
 		rel, err := filepath.Rel(p.oldReplicaDir, filepath.Clean(p.ss.Filepath))
@@ -581,6 +612,12 @@ func (h *Host) applyRelocate(p *relocatePlan, result RelocateResult) (RelocateRe
 			return RelocateResult{}, p.refuse("locate snapshot in new tree", p.ss.Filepath, err)
 		}
 		newSnapshotPath = filepath.Join(p.newReplicaDir, rel)
+	}
+	if err := h.checkRelocateTrees(p, newRoot, newSnapshotPath); err != nil {
+		return RelocateResult{}, err
+	}
+
+	if p.hasSnapshot {
 		if err := h.checkRelocatedSnapshot(p.shardID, p.replicaID, newSnapshotPath, newRoot, p.oldRoot(), p.ss); err != nil {
 			return RelocateResult{}, err
 		}
