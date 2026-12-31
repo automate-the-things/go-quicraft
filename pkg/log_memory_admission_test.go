@@ -28,6 +28,7 @@ import (
 
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
 	"github.com/jeremyhahn/go-quicraft/pkg/internal/transport"
+	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 )
 
@@ -372,15 +373,21 @@ func startHeldSaveShard(t *testing.T, h *Host, shardID, shardLimit uint64) *hold
 
 // fillBehindHeldSave proposes commands of size bytes to a shard of
 // startHeldSaveShard until one is refused while the save that is to free the
-// log is held. refused reports whether an error is the refusal the test wants;
-// any other error fails the test. A refusal before the save is held does not
-// count: an apply or an earlier save may still end it.
+// log is held and the bytes the store holds are over limit by themselves. It
+// returns those stored bytes. The shard must be the only one on its host, so
+// that they are its own. refused reports whether an error is the refusal the
+// test wants; any other error fails the test.
+//
+// An earlier refusal does not count. Before the save is held, an apply or an
+// earlier save may still end it. While the stored bytes are within the limit,
+// it is the unapplied copy of an entry that passes the limit, and the apply
+// that releases the copy ends it with nothing compacted.
 //
 // The proposals' results are not waited for, because applies wait behind the
 // held save. The shard then takes no further proposal from its queue either,
-// so size must be over half of a host limit: the one or two entries it still
-// takes have to pass the limit.
-func fillBehindHeldSave(t *testing.T, h *Host, machine *holdableSM, shardID uint64, size int, refused func(error) bool) {
+// so size must be over the limit: the one entry it is sure to take has to pass
+// the limit in the store alone.
+func fillBehindHeldSave(t *testing.T, h *Host, machine *holdableSM, shardID, limit uint64, size int, refused func(error) bool) uint64 {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -392,20 +399,47 @@ func fillBehindHeldSave(t *testing.T, h *Host, machine *holdableSM, shardID uint
 			held = true
 		default:
 		}
+		// Read before the proposal: while the save is held nothing removes
+		// stored bytes, so what is over the limit here still is when the
+		// proposal is checked.
+		stored := storedLogBytes(t, h)
 		rs, err := h.Propose(ctx, shardID, cmd)
 		switch {
 		case err == nil:
 			rs.Release()
 		case ctx.Err() != nil:
-			t.Fatalf("no proposal was refused behind a held save before the deadline (save held: %t)", held)
+			t.Fatalf("no proposal was refused for the stored bytes behind a held save before the deadline (save held: %t, stored %d, limit %d)",
+				held, stored, limit)
 		case !refused(err):
 			t.Fatalf("refusal = %v (%T), not the one of the limit under test", err, err)
-		case held:
-			return
+		case held && stored > limit:
+			return stored
 		}
 		// Several ticks, so that the limiter sees the entry long before the
 		// proposal queue could fill.
 		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// storedLogBytes returns the bytes the host's log store holds, the stored
+// share the limiters count.
+func storedLogBytes(t *testing.T, h *Host) uint64 {
+	t.Helper()
+	rep, ok := h.logdb.(logdb.LogMemoryReporter)
+	if !ok {
+		t.Fatalf("log store %T does not report its bytes", h.logdb)
+	}
+	return rep.TotalLogMemory()
+}
+
+// waitForStoredBelow waits until the host's log store holds fewer than before
+// bytes. On a single-replica shard only a compaction removes stored bytes.
+func waitForStoredBelow(t *testing.T, h *Host, before uint64) {
+	t.Helper()
+	const guard = 15 * time.Second
+	if !waitUntil(guard, func() bool { return storedLogBytes(t, h) < before }) {
+		t.Fatalf("the store holds %d bytes %v after the snapshot was released, had %d: compaction freed nothing",
+			storedLogBytes(t, h), guard, before)
 	}
 }
 
@@ -414,19 +448,24 @@ func fillBehindHeldSave(t *testing.T, h *Host, machine *holdableSM, shardID uint
 // held, and once the snapshot compacts the log it admits again.
 func TestShardLimit_OneByteAdmitsAgainAfterSnapshot(t *testing.T) {
 	h := newLogMemoryHost(t, 0, nil)
-	const shardID = 74
-	machine := startHeldSaveShard(t, h, shardID, 1)
-	fillBehindHeldSave(t, h, machine, shardID, 4096, func(err error) bool {
+	const (
+		shardID = 74
+		limit   = 1
+	)
+	machine := startHeldSaveShard(t, h, shardID, limit)
+	stored := fillBehindHeldSave(t, h, machine, shardID, limit, 4096, func(err error) bool {
 		var busy *BusyError
-		return errors.As(err, &busy) && busy.ShardID == shardID && busy.MaxSize == 1
+		return errors.As(err, &busy) && busy.ShardID == shardID && busy.MaxSize == limit
 	})
 	machine.release()
+	waitForStoredBelow(t, h, stored)
 	proposeUntilAdmitted(t, h, shardID, []byte("x"))
 }
 
 // TestHostLimit_AdmitsAgainAfterSnapshot checks that a host limit with no
 // shard limit, reached with far fewer entries than the compaction overhead,
-// is freed by the host-triggered snapshot.
+// is freed by the host-triggered snapshot: the stored bytes alone refuse a
+// proposal while the snapshot is held, and they fall once it is released.
 func TestHostLimit_AdmitsAgainAfterSnapshot(t *testing.T) {
 	const (
 		shardID = 75
@@ -434,10 +473,11 @@ func TestHostLimit_AdmitsAgainAfterSnapshot(t *testing.T) {
 	)
 	h := newLogMemoryHost(t, limit, nil)
 	machine := startHeldSaveShard(t, h, shardID, 0)
-	fillBehindHeldSave(t, h, machine, shardID, limit*5/8, func(err error) bool {
+	stored := fillBehindHeldSave(t, h, machine, shardID, limit, limit*5/4, func(err error) bool {
 		return errors.Is(err, ErrSystemBusy)
 	})
 	machine.release()
+	waitForStoredBelow(t, h, stored)
 	proposeUntilAdmitted(t, h, shardID, []byte("x"))
 }
 
