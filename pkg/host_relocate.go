@@ -403,17 +403,25 @@ func (h *Host) checkRelocateTrees(p *relocatePlan, newRoot string) error {
 	} else if !info.IsDir() {
 		return p.refuse("new directory is not a directory", newRoot, ErrInvalidOperation)
 	}
-	// The trees are the DataDirs the two replica directories lie in. Only
-	// text is compared: a second name for one directory is allowed, and the
-	// old tree may be gone. Both sides are made absolute first: a relative
-	// NodeHostDir against an absolute DataDir is otherwise never nested.
+	// The trees are the DataDirs the two replica directories lie in. Both
+	// sides are made absolute first: a relative NodeHostDir against an
+	// absolute DataDir is otherwise never nested. Text and identity on disk
+	// both count (directoryWithin): the caller may name the old directory
+	// through a symbolic link or, where case does not matter, in other case.
 	oldTree, newTree, err := absolutePair(
 		filepath.Dir(filepath.Dir(filepath.Dir(p.oldReplicaDir))),
 		filepath.Dir(filepath.Dir(filepath.Dir(p.newReplicaDir))))
 	if err != nil {
 		return p.refuse("absolute replica trees", p.newReplicaDir, ErrInvalidOperation)
 	}
-	sameTree := oldTree == newTree
+	oldRoot, newAbs, err := absolutePair(p.oldRoot(), newRoot)
+	if err != nil {
+		return p.refuse("absolute directories", newRoot, ErrInvalidOperation)
+	}
+	sameTree, err := h.oneDirectory(oldTree, newTree)
+	if err != nil {
+		return p.refuse("compare old and new trees", newTree, err)
+	}
 	if sameTree && !p.hasBoot {
 		// One directory under two names, and no recorded DataDir the call
 		// could change: the old root would only be inferred from the tree,
@@ -421,22 +429,92 @@ func (h *Host) checkRelocateTrees(p *relocatePlan, newRoot string) error {
 		// snapshots/ itself as its DataDir.
 		return nil
 	}
-	if pathWithin(oldTree, newTree) || pathWithin(newTree, oldTree) {
+	if nested, err := h.directoriesNest(oldTree, newTree); err != nil {
+		return p.refuse("compare old and new trees", newTree, err)
+	} else if nested {
 		return p.refuse("old and new trees nest", newTree, ErrInvalidOperation)
 	}
 	// The original is removed whole once the replica has caught up, so the
 	// roots the caller copies between, a DataDir or else the NodeHostDir
-	// holding snapshots/, must not nest either. That holds for one tree too:
-	// between a NodeHostDir and its own snapshots/ as DataDir the tree stays,
-	// and removing the old root would remove the live data.
-	oldAbs, newAbs, err := absolutePair(p.oldRoot(), newRoot)
-	if err != nil {
-		return p.refuse("absolute directories", newRoot, ErrInvalidOperation)
-	}
-	if pathWithin(oldAbs, newAbs) || pathWithin(newAbs, oldAbs) {
+	// holding snapshots/, must not nest either.
+	if nested, err := h.directoriesNest(oldRoot, newAbs); err != nil {
+		return p.refuse("compare old and new directories", newRoot, err)
+	} else if nested {
 		return p.refuse("old and new directories nest", newRoot, ErrInvalidOperation)
 	}
+	// One root under two names is accepted: the records change their spelling
+	// of one directory, nothing was copied and there is no old directory to
+	// remove. One tree under two roots is not: between a NodeHostDir and its
+	// own snapshots/ as DataDir the data stays where it is, and removing the
+	// old root would remove it. The roots nest then, unless snapshots/ is a
+	// link or a mount of a directory elsewhere.
+	if sameTree {
+		sameRoot, err := h.oneDirectory(oldRoot, newAbs)
+		if err != nil {
+			return p.refuse("compare old and new directories", newRoot, err)
+		}
+		if !sameRoot {
+			return p.refuse("old and new directories hold one snapshot tree", newRoot, ErrInvalidOperation)
+		}
+	}
 	return nil
+}
+
+// oneDirectory reports whether the absolute paths a and b name one directory,
+// by text (it may be gone) or on disk.
+func (h *Host) oneDirectory(a, b string) (bool, error) {
+	if a == b {
+		return true, nil
+	}
+	return h.sameDirectory(a, b)
+}
+
+// directoriesNest reports whether one of the absolute paths a and b lies
+// strictly inside the other.
+func (h *Host) directoriesNest(a, b string) (bool, error) {
+	if within, err := h.directoryWithin(a, b); err != nil || within {
+		return within, err
+	}
+	return h.directoryWithin(b, a)
+}
+
+// directoryWithin reports whether the absolute path inner lies strictly below
+// outer, by text or on disk: whether a directory above inner is outer under
+// any name. The directories above inner are those of its text and those of
+// its text with the symbolic links resolved, since removing outer takes inner
+// away through either. A directory that does not exist is passed over, so an
+// outer that is gone holds nothing and an inner not yet made is judged by the
+// directories that exist above it; any other lookup error is returned, so the
+// caller refuses rather than guesses. A mount of a directory inside outer
+// at another place is not recognised: nothing above the mount leads to outer.
+func (h *Host) directoryWithin(inner, outer string) (bool, error) {
+	if pathWithin(inner, outer) {
+		return true, nil
+	}
+	outerInfo, err := h.snapshotFsys().Stat(outer)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	// destinationClaimKey resolves the links of the part of a path that
+	// exists and keeps the rest.
+	for _, path := range []string{inner, destinationClaimKey(inner)} {
+		for dir := path; ; dir = filepath.Dir(dir) {
+			info, err := h.snapshotFsys().Stat(dir)
+			if err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return false, err
+			}
+			if err == nil && dir != path && os.SameFile(info, outerInfo) {
+				return true, nil
+			}
+			if dir == filepath.Dir(dir) {
+				break
+			}
+		}
+	}
+	return false, nil
 }
 
 // absolutePair returns a and b as absolute paths, so that pathWithin
