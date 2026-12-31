@@ -227,7 +227,11 @@ func TestSuiteTempDirNamesTheRefusedParents(t *testing.T) {
 // named, with the cause, when the working directory it depends on is gone. It
 // changes the working directory, so it is not parallel.
 func TestSuiteTempDirNamesAnUnresolvableParent(t *testing.T) {
-	cwd := filepath.Join(t.TempDir(), "removed")
+	// Absolute, as a relative TMPDIR makes t.TempDir relative too.
+	cwd, err := filepath.Abs(filepath.Join(t.TempDir(), "removed"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Mkdir(cwd, 0o700); err != nil {
 		t.Fatal(err)
 	}
