@@ -358,6 +358,8 @@ func TestRunnerTemplateScripts(t *testing.T) {
 		{"testdata/code-review-v5230-tests.py", cr},
 		{"testdata/code-review-v5240-tests.py", cr},
 		{"testdata/code-review-v5250-tests.py", cr},
+		{"testdata/code-review-v5260-tests.py", cr},
+		{"testdata/code-review-v5262-tests.py", cr},
 		{"testdata/hold-tests.py"},
 		{"testdata/ci-gate-cancel-tests.py"},
 		{"testdata/main-proof-tests.py", ci},
