@@ -108,10 +108,20 @@ func TestInboundPeerAuthCarriesConnectionIdentity(t *testing.T) {
 //
 // Asserting on the struct FIELDS of the *tls.Config that buildMTLSTLS returns
 // proves the config was built; it says nothing about the config Start actually
-// hands to Listen. This test dials a live listener with clients that lack a
-// required property and observes that none of their batches is delivered. It
-// does not isolate the check that stopped them: these clients trust another CA
-// than the listener's, so they can refuse the listener themselves.
+// hands to Listen. This test dials a live listener with clients built from the
+// listener's own MTLSConfig, so they accept the listener, and each case differs
+// from an admitted client in one property:
+//
+//   - no-client-cert presents no certificate. The handshake refuses it; were a
+//     certificate not required there, refuseInboundPromiscuousCert would still
+//     refuse the connection after Accept.
+//   - foreign-ca-leaf presents a leaf of another CA. Only the listener's chain
+//     verification refuses it.
+//   - wrong-alpn offers another protocol. The listener refuses it in the
+//     handshake.
+//   - tls12-only allows no version from TLS 1.3 on. The client's own TLS
+//     library refuses that before it sends anything, so this case does not test
+//     the listener.
 //
 // NOTE on the QUIC subtlety this test is built around: under TLS 1.3 the
 // CLIENT finishes its handshake before the server has verified the client
@@ -120,7 +130,8 @@ func TestInboundPeerAuthCarriesConnectionIdentity(t *testing.T) {
 func TestListenerRefusesUnauthenticatedClients(t *testing.T) {
 	mtls := testMTLSConfig(t)
 	h := newIdentityCapturingHandler()
-	recv, sender, cleanup := transportPairWith(t, 42, h, newTestHandler())
+	recv, sender, cleanup := transportPairWith(t, 42, h, newTestHandler(),
+		func(c *Config) { c.MTLSConfig = mtls })
 	defer cleanup()
 
 	good, err := buildMTLSTLS(mtls, nil)
@@ -135,8 +146,10 @@ func TestListenerRefusesUnauthenticatedClients(t *testing.T) {
 	noCert := good.client.Clone()
 	noCert.Certificates = nil
 
-	foreignLeaf := foreign.client.Clone()
-	foreignLeaf.RootCAs = good.client.RootCAs
+	// The two test CAs have the same subject, so the client finds this leaf
+	// acceptable to the listener's CA list and does present it.
+	foreignLeaf := good.client.Clone()
+	foreignLeaf.Certificates = foreign.client.Certificates
 
 	wrongALPN := good.client.Clone()
 	wrongALPN.NextProtos = []string{"h3"}
@@ -151,7 +164,15 @@ func TestListenerRefusesUnauthenticatedClients(t *testing.T) {
 	waitForCount(t, h, before+1, 5*time.Second, "the control peer was never admitted: every negative case "+
 		"below would then pass for the wrong reason")
 
+	// SECOND CONTROL: the unmodified client configuration is admitted over the
+	// same raw dial the negative cases use, so a fault in that dial or its frame
+	// cannot make them pass.
 	target := recv.Addr().String()
+	before = h.countIdentities()
+	dialAndWriteBestEffort(t, good.client.Clone(), target)
+	waitForCount(t, h, before+1, 5*time.Second, "the raw dial with the unmodified client configuration "+
+		"was never admitted: every negative case below would then pass for the wrong reason")
+
 	for name, cfg := range map[string]*tls.Config{
 		"no-client-cert":  noCert,
 		"foreign-ca-leaf": foreignLeaf,
@@ -175,7 +196,9 @@ func TestListenerRefusesUnauthenticatedClients(t *testing.T) {
 // dialAndWriteBestEffort attempts a QUIC dial with cfg and, if it connects,
 // writes one well-formed message frame. Every failure is expected for the
 // negative cases and is therefore not an assertion — the assertion is made on
-// the SERVER side by the caller.
+// the SERVER side by the caller. The connection stays open until the test ends:
+// closing it right after the write could discard the frame before the listener
+// reads it.
 func dialAndWriteBestEffort(t *testing.T, cfg *tls.Config, target string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -185,7 +208,7 @@ func dialAndWriteBestEffort(t *testing.T, cfg *tls.Config, target string) {
 	if err != nil {
 		return // refused at handshake: the desired outcome
 	}
-	defer func() { _ = conn.CloseWithError(0, "test") }()
+	t.Cleanup(func() { _ = conn.CloseWithError(0, "test") })
 
 	stream, err := conn.OpenStreamSync(ctx)
 	if err != nil {
