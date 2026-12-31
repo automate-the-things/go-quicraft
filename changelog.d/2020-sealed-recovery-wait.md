@@ -5,4 +5,6 @@
   had received an encrypted snapshot failed its shard when the barrier stayed
   sealed for a few seconds. The recovery is now retried without counting until
   the barrier is unsealed, with one log line and no `OnSnapshotRejected`. Every
-  other refusal still counts, and the fifth still fails the shard.
+  other refusal still counts, and the fifth still fails the shard. That includes
+  a full disk, and a snapshot file lost or damaged during the wait, while the
+  barrier is sealed.

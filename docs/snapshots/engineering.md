@@ -421,15 +421,29 @@ timer of its own, so a stopped or unloaded node simply stops being re-driven.
 
 A recovery refused only because the shard's barrier is sealed waits for the
 unseal instead. That covers a barrier found sealed before the decryption and one
-sealed in the middle of it, as long as it is still sealed when the decryption
-fails. The re-drive is armed again after the backoff of the current count, which
-the refusal neither raises nor clears, so earlier rejections still count after
-the unseal. The wait is logged once at WARN and fires no `OnSnapshotRejected`. A
-later seal begins a new wait and is logged again. While it waits, a re-drive
-checks the barrier before it reads the artifact, so the file is not hashed on
-every poll; the attempt after the unseal makes every check. The limit of five
-holds for every other refusal, including an encrypted snapshot with no barrier
-configured and an artifact that does not decrypt under an unsealed barrier.
+sealed in the middle of it. In the second case the decryption's own error
+decides: the recovery waits only when the barrier refused because it was sealed
+(`seal.ErrBarrierSealed`), also when it is unsealed again by then. Any other
+failure, such as a full disk, is an ordinary rejection even if the barrier is
+sealed at that moment.
+
+The re-drive is armed again after the backoff of the current count, which the
+refusal neither raises nor clears, so earlier rejections still count after the
+unseal. The wait is logged once at WARN and fires no `OnSnapshotRejected`. A
+later seal begins a new wait and is logged again.
+
+While it waits, a re-drive does not hash the artifact on every poll. It compares
+the snapshot record, and the size, modification time and identity of
+`snapshot.dat` and `snapshot.meta`, with those of the artifact it verified. If
+anything differs, or the last full verification is 10 minutes old
+(`sealedWaitVerifyInterval`), it makes the full checks again. A lost or damaged
+artifact is then rejected, reported and counted while the barrier is still
+sealed, and that rejection ends the wait. An artifact that passes goes on
+waiting. The attempt after the unseal makes every check.
+
+The limit of five holds for every other refusal, including an encrypted snapshot
+with no barrier configured and an artifact that does not decrypt under an
+unsealed barrier.
 
 The same re-drive keeps a received snapshot's recovery owed when it cannot be
 queued at once. A save in progress holds the node's snapshotting slot, an

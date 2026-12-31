@@ -455,7 +455,8 @@ host, err := quicraft.NewHost(cfg, quicraft.WithBarrier(barrier))
   rollback that did not complete) still fails the shard. A snapshot recovery
   that needs the sealed key waits the same way and runs after the unseal, with
   one log line and no `OnSnapshotRejected`. A recovery refused for any other
-  reason still fails the shard at the fifth attempt.
+  reason, also while the barrier is sealed, is reported and still fails the
+  shard at the fifth attempt.
 - **Planned seal.** To seal a running shard with no log, apply or snapshot work
   in flight, call `host.PauseShard(ctx, shardID)`, seal the barrier once it
   returns, unseal it, then call `host.ResumeShard(ctx, shardID)`. If other shards

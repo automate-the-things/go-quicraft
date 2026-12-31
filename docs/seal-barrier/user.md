@@ -354,7 +354,8 @@ log write was refused while sealed writes that update once and resumes, and its
 `ReadIndex`. A replica that received an encrypted snapshot while sealed applies
 nothing above it until the unseal, then restores it by itself. That wait uses up
 none of the five recovery attempts, which still limit every other refusal, such
-as a damaged snapshot. A shard halted by any other write fault (`ErrShardFailed`) still
+as a full disk or a snapshot file lost or damaged, also while the barrier is
+sealed. A shard halted by any other write fault (`ErrShardFailed`) still
 needs `StopShard` and then `StartShard`. That is not enough after the default
 write-ahead log fails an fsync: it then refuses every write with
 `ErrDBPoisoned` until the host is closed and a new one reopens the log.
