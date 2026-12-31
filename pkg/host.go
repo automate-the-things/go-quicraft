@@ -14507,6 +14507,12 @@ func (h *Host) loadNode(shardID uint64) (*nodeState, error) {
 	return ns, nil
 }
 
+// testHookBeforeShardHealth, when non-nil, is called by buildShardInfo after it
+// has read the shard's leadership, follower progress and failure latch, and
+// directly before it decides the reported health. Tests only; nil in
+// production.
+var testHookBeforeShardHealth func(shardID uint64)
+
 // buildShardInfo creates a ShardInfo snapshot from a nodeState.
 func (h *Host) buildShardInfo(ns *nodeState) *ShardInfo {
 	ns.nodesMu.RLock()
@@ -14552,6 +14558,9 @@ func (h *Host) buildShardInfo(ns *nodeState) *ShardInfo {
 	var logMemory uint64
 	if rep, ok := h.logdb.(logdb.LogMemoryReporter); ok {
 		logMemory = rep.LogMemory(ns.shardID, ns.replicaID)
+	}
+	if testHookBeforeShardHealth != nil {
+		testHookBeforeShardHealth(ns.shardID)
 	}
 
 	return &ShardInfo{

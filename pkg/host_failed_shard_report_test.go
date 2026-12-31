@@ -16,6 +16,7 @@ package quicraft
 
 import (
 	"context"
+	"fmt"
 	"maps"
 	"strings"
 	"sync/atomic"
@@ -42,11 +43,10 @@ func (m *targetedPoisonSM) Update(ctx context.Context, entries []sm.Entry, resul
 	return nil
 }
 
-// failLeader trips the failure latch of a leader that had published follower
-// progress. It returns the replica and its last ShardInfo before the failure.
-// ok is false when the replica lost its leadership before the latch tripped:
-// its frozen view then claims nothing, and the caller tries again.
-func failLeader(t *testing.T) (c *transferCluster, x uint64, before *ShardInfo, ok bool) {
+// poisonableLeader starts a cluster and waits for a leader x that publishes
+// follower progress. before is that leader's ShardInfo; poison fails its state
+// machine with a proposal and returns the proposal's error.
+func poisonableLeader(t *testing.T) (c *transferCluster, x uint64, before *ShardInfo, poison func() error) {
 	t.Helper()
 	target := &atomic.Uint64{}
 	c = newStatusCluster(t, nil, func(_, replicaID uint64) interface{} {
@@ -59,11 +59,24 @@ func failLeader(t *testing.T) (c *transferCluster, x uint64, before *ShardInfo, 
 	if err != nil {
 		t.Fatalf("ShardInfo before the failure: %v", err)
 	}
+	return c, x, before, func() error {
+		target.Store(x)
+		ctx, cancel := context.WithTimeout(context.Background(), transferProposeTTL)
+		defer cancel()
+		_, proposeErr := h.SyncPropose(ctx, transferShard, poisonCmd)
+		return proposeErr
+	}
+}
 
-	target.Store(x)
-	ctx, cancel := context.WithTimeout(context.Background(), transferProposeTTL)
-	defer cancel()
-	_, proposeErr := h.SyncPropose(ctx, transferShard, poisonCmd)
+// failLeader trips the failure latch of a leader that had published follower
+// progress. It returns the replica and its last ShardInfo before the failure.
+// ok is false when the replica lost its leadership before the latch tripped:
+// its frozen view then claims nothing, and the caller tries again.
+func failLeader(t *testing.T) (c *transferCluster, x uint64, before *ShardInfo, ok bool) {
+	t.Helper()
+	c, x, before, poison := poisonableLeader(t)
+	h := c.hosts[x-1]
+	proposeErr := poison()
 	if proposeErr == nil {
 		return c, x, before, false
 	}
@@ -79,6 +92,99 @@ func failLeader(t *testing.T) (c *transferCluster, x uint64, before *ShardInfo, 
 		t.Fatalf("leader %d never reported ShardError; proposal: %v", x, proposeErr)
 	}
 	return c, x, before, len(h.engine.GetNode(transferShard).ReplicaProgress()) > 0
+}
+
+// failDuringReport calls report on a leader that publishes follower progress
+// and trips its failure latch inside that call, directly before the report
+// decides the shard's health. It returns the replica and what was reported.
+// ok is false when the replica did not lead at that point or did not fail as
+// leader; the caller tries again.
+func failDuringReport(t *testing.T, report func(h *Host) (*ShardInfo, error)) (c *transferCluster, x uint64, got *ShardInfo, ok bool) {
+	t.Helper()
+	c, x, before, poison := poisonableLeader(t)
+	h := c.hosts[x-1]
+	ns, engNode := testLoadNode(h, transferShard), h.engine.GetNode(transferShard)
+	leads := func() bool {
+		_, term, isLeader := ns.leaderAndTerm()
+		return isLeader && term == before.Term
+	}
+
+	called := false
+	testHookBeforeShardHealth = func(uint64) {
+		testHookBeforeShardHealth = nil
+		called = true
+		if engNode.IsFailed() || !leads() || len(engNode.ReplicaProgress()) == 0 {
+			return
+		}
+		proposeErr := poison()
+		ok = waitUntil(transferWait, engNode.IsFailed)
+		if !ok && leads() {
+			t.Fatalf("leader %d never failed; proposal: %v", x, proposeErr)
+		}
+	}
+	defer func() { testHookBeforeShardHealth = nil }()
+	got, err := report(h)
+	if err != nil {
+		t.Fatalf("report: %v", err)
+	}
+	if !called {
+		t.Fatal("the report never reached the hook")
+	}
+	return c, x, got, ok
+}
+
+// TestShardInfo_FailureDuringReport trips a leader's failure latch while a
+// report on it is being built. The report describes the shard before the
+// failure or after it, never ShardError together with a leader or follower
+// progress; the next report shows the failed shard.
+func TestShardInfo_FailureDuringReport(t *testing.T) {
+	const attempts = 5
+	only := func(shards []ShardInfo) (*ShardInfo, error) {
+		if len(shards) != 1 {
+			return nil, fmt.Errorf("%d shards reported, want 1", len(shards))
+		}
+		return &shards[0], nil
+	}
+	for _, tc := range []struct {
+		name   string
+		report func(h *Host) (*ShardInfo, error)
+	}{
+		{"ShardInfo", func(h *Host) (*ShardInfo, error) { return h.ShardInfo(transferShard) }},
+		{"NodeHostInfo", func(h *Host) (*ShardInfo, error) {
+			return only(h.NodeHostInfo(NodeHostInfoOption{SkipLogInfo: true}).ShardInfoList)
+		}},
+		{"HealthCheck", func(h *Host) (*ShardInfo, error) { return only(h.HealthCheck().Shards) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				c   *transferCluster
+				x   uint64
+				got *ShardInfo
+				ok  bool
+			)
+			for range attempts {
+				if c, x, got, ok = failDuringReport(t, tc.report); ok {
+					break
+				}
+			}
+			if !ok {
+				t.Fatalf("no leader failed during a report in %d attempts", attempts)
+			}
+			if got.Health == ShardError && (got.LeaderID != 0 || got.IsLeader || len(got.Replicas) > 0) {
+				t.Errorf("Health = %v with LeaderID = %d, IsLeader = %v, %d Replicas; want no leadership",
+					got.Health, got.LeaderID, got.IsLeader, len(got.Replicas))
+			}
+
+			next, err := tc.report(c.hosts[x-1])
+			if err != nil {
+				t.Fatalf("report after the failure: %v", err)
+			}
+			if next.Health != ShardError {
+				t.Errorf("Health after the failure = %v, want %v", next.Health, ShardError)
+			}
+			c.assertLeadsNothing(x, "failed")
+		})
+	}
 }
 
 // TestShardInfo_FailedLeaderReportsNoLeadership fails the state machine of a
