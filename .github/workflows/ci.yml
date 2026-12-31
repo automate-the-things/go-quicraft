@@ -1,6 +1,13 @@
 # ci-template: v1.91.2 — canonical CI for all first-party Go repos.
-# v1.95.0 (2026-12-31), taken with v1.94.0: v1.92.0 to v1.93.1 are not in this
-# copy. CI_LIGHT_RUNNER moves the Preflight of a pull request alone, and only on
+# v1.92.0 (2026-12-06), taken after v1.95.0 (v1.93.0 and v1.93.1 are not in this copy): a
+# pull request of documentation alone (DOCS_ONLY_PATTERN, less
+# DOCS_ONLY_EXCLUDE) skips the Go steps of Lint, Lint Gates and Row, and CI Gate
+# reads those skips as passed. A push to main keeps its own rule,
+# DOCS_PUSH_PATTERN. A change of CI files alone needs no row (ROW_CI_BRANCHES,
+# ROW_CI_TITLE, ROW_CI_PATHS). The new preflight step `No Docker image cleanup in
+# job paths` refuses a prune in a workflow, a Makefile or a script; a line no CI
+# job runs may carry `# prune-ok: <reason>`. testdata/ci-v1920-tests.py.
+# v1.95.0 (2026-12-31), taken with v1.94.0. CI_LIGHT_RUNNER moves the Preflight of a pull request alone, and only on
 # a run's first attempt. Row, Template Harness, Gitleaks, CI Gate and Queue sweep
 # have their runs-on from before v1.90.0 again, and a push to main is hosted. A
 # queued job never moves to another runner, so a run that finds no unit is
@@ -91,7 +98,7 @@
 # testdata/runner-select-tests.py part P.
 # v1.87.0 (2026-12-26): a push to main whose diff from the
 # previous main commit (github.event.before) is documentation only, by
-# DOCS_ONLY_PATTERN and the same file list a pull request uses, runs only the
+# DOCS_PUSH_PATTERN and the same file list a pull request uses, runs only the
 # docs checks: preflight, Signatures, and Lint without the steps that need the toolchain
 # image. No toolchain image, build, test or integration job runs, and CI Gate
 # counts those skips as passed (output docs_push). LOCAL: a document a test
@@ -917,9 +924,14 @@ env:
   # suites and their data), the integration image and compose inputs
   # (build/docker/, scripts/, Makefile) and this workflow; docs-only changes miss it.
   INTEGRATION_PATTERN: '\.go$|(^|/)go\.(mod|sum)$|^pkg/|^test/|^Makefile$|^build/docker/|^scripts/|^\.github/workflows/ci\.yml$'
-  # v1.24: the files a docs-only PR may touch. CUSTOMIZE: narrow it
-  # in a repo that embeds or generates from docs/ (go:embed, OpenAPI, protos).
-  DOCS_ONLY_PATTERN: '(\.md$|^docs/)'
+  # v1.24, v1.92.0: a pull request is docs-only when every changed file matches
+  # DOCS_ONLY_PATTERN and none matches DOCS_ONLY_EXCLUDE. CUSTOMIZE: narrow it
+  # in a repo that embeds or generates from them (go:embed, OpenAPI, protos).
+  DOCS_ONLY_PATTERN: '\.(md|txt|png|jpe?g|gif|webp|avif|bmp|ico|tiff?)$'
+  # LOCAL: scripts/ and test/ hold text files that make api-check and the benchmark comparison read.
+  DOCS_ONLY_EXCLUDE: '^\.github/|(^|/)\.claude/|(^|/)testdata/|(^|/)(CLAUDE|CLAUDE\.local|AGENTS|SKILL)\.md$|(^|/)(CMakeLists|requirements)\.txt$|^scripts/|^test/'
+  # v1.92.0: the files of a docs-only push to main (v1.87.0's rule, unchanged).
+  DOCS_PUSH_PATTERN: '(\.md$|^docs/)'
   # LOCAL (#1250): markdown a _test.go reads is not docs-only (pkg/metrics_documented_test.go, contrib/dragonboat/readme_table_test.go).
   DOCS_TESTED_PATTERN: '(^docs/observability/|^docs/multi-group-host/api\.md$|^docs/quic-transport/engineering\.md$|^docs/threat-model\.md$|^contrib/dragonboat/README\.md$)'
   # v1.86.0 (ruling 1926: ONE template update with every optimisation):
@@ -1859,7 +1871,11 @@ jobs:
           if [ "$EVENT" = pull_request ] && [ "$CI_FULL_LABEL" != true ]; then
             if files=$(git diff --name-only --no-renames "$BASE...$HEAD") && [ -n "$files" ]; then
               # LOCAL (#1250): a changed file a test reads (DOCS_TESTED_PATTERN) keeps docs_only false.
-              if ! printf '%s\n' "$files" | grep -qvE "$DOCS_ONLY_PATTERN" &&
+              # v1.92.0: every file in DOCS_ONLY_PATTERN and none in DOCS_ONLY_EXCLUDE; only grep's "no line" (1) counts.
+              dp=0 dx=0
+              grep -qvE "$DOCS_ONLY_PATTERN" <<<"$files" || dp=$?
+              grep -qE "${DOCS_ONLY_EXCLUDE:-}" <<<"$files" || dx=$?
+              if [ "$dp" = 1 ] && [ "$dx" = 1 ] &&
                 ! printf '%s\n' "$files" | grep -qE "$DOCS_TESTED_PATTERN"; then
                 docs_only=true
               fi
@@ -1893,7 +1909,10 @@ jobs:
                timeout 120 git fetch -q --no-tags --depth=1 origin "$BEFORE" &&
                files=$(git diff --name-only --no-renames "$BEFORE" "$PUSH_SHA") && [ -n "$files" ]; then
               # LOCAL (#1250): a changed file a test reads (DOCS_TESTED_PATTERN) runs everything.
-              if ! printf '%s\n' "$files" | grep -qvE "$DOCS_ONLY_PATTERN" &&
+              # v1.92.0: a push keeps its own pattern; an empty one turns the rule off.
+              dp=0
+              [ -z "${DOCS_PUSH_PATTERN:-}" ] || grep -qvE "$DOCS_PUSH_PATTERN" <<<"$files" || dp=$?
+              if [ "$dp" = 1 ] &&
                 ! printf '%s\n' "$files" | grep -qE "$DOCS_TESTED_PATTERN"; then
                 docs_push=true docs_only=true lint_gates=false
                 printf '%s\n' "$files"
@@ -1932,7 +1951,11 @@ jobs:
           if [ "$EVENT" = pull_request ] && [ "$MERGE_QUEUE" = true ]; then
             if files=$(git diff --name-only --no-renames "$BASE...$HEAD") && [ -n "$files" ]; then
               if [ "$CI_FULL_LABEL" = true ]; then
-                if ! printf '%s\n' "$files" | grep -qvE "$DOCS_ONLY_PATTERN" &&
+                # v1.92.0: every file in DOCS_ONLY_PATTERN and none in DOCS_ONLY_EXCLUDE; only grep's "no line" (1) counts.
+                dp=0 dx=0
+                grep -qvE "$DOCS_ONLY_PATTERN" <<<"$files" || dp=$?
+                grep -qE "${DOCS_ONLY_EXCLUDE:-}" <<<"$files" || dx=$?
+                if [ "$dp" = 1 ] && [ "$dx" = 1 ] &&
                   ! printf '%s\n' "$files" | grep -qE "$DOCS_TESTED_PATTERN"; then
                   docs_only=true
                 fi
@@ -1970,7 +1993,10 @@ jobs:
                 [ "$rc" = 1 ] || { all=true; echo "component scope off: $f"; break; }
               fi
               rc=0; m "$DOCS_ONLY_PATTERN" "$f" || rc=$?
-              [ "$rc" != 0 ] || continue
+              if [ "$rc" = 0 ]; then   # v1.92.0: an excluded file is no documentation
+                rc=0; m "${DOCS_ONLY_EXCLUDE:-.}" "$f" || rc=$?
+                [ "$rc" != 1 ] || continue
+              fi
               hit=
               while IFS= read -r line; do
                 line=$(printf '%s' "$line" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')
@@ -3035,6 +3061,47 @@ jobs:
           fi
           echo "OK: no go-objstore import outside the storage seam"
 
+      - name: No Docker image cleanup in job paths
+        if: ${{ steps.guard.outputs.verdict != 'held' }}
+        run: |
+          python3 -I - <<'PY'
+          import glob, os, re, sys
+
+          PRUNE = re.compile(r"\bdocker\s+(?:(?:image|system|builder|buildx|container|volume|network)\s+)?prune\b", re.I)
+          OK_MARK = re.compile(r"#\s*prune-ok:\s*\S")
+          SKIP = {".git", "vendor", "node_modules"}
+          files = set(glob.glob(".github/workflows/*.yml") + glob.glob(".github/workflows/*.yaml"))
+          for root, dirs, names in os.walk("."):
+              dirs[:] = sorted(d for d in dirs if d not in SKIP)
+              top = os.path.relpath(root, ".").split(os.sep)[0]
+              for n in names:
+                  path = os.path.relpath(os.path.join(root, n), ".")
+                  if n in ("Makefile", "GNUmakefile") or n.endswith(".mk"):
+                      files.add(path)
+                  elif n.endswith(".sh") and top in ("scripts", "build", "ci", "test"):
+                      files.add(path)
+          hits = []
+          for f in sorted(files):
+              try:
+                  lines = open(f, encoding="utf-8", errors="replace").read().splitlines()
+              except OSError as e:
+                  hits.append(f"{f}: cannot be read ({e})")
+                  continue
+              for i, line in enumerate(lines, 1):
+                  if line.lstrip().startswith("#") or OK_MARK.search(line):
+                      continue
+                  if PRUNE.search(line):
+                      hits.append(f"{f}:{i}: {line.strip()[:160]}")
+          for h in hits:
+              print(f"::error::{h}")
+          if hits:
+              print(f"{len(hits)} prune line(s) for Docker in job paths: a prune on a shared "
+                    "runner host deletes every other job's pull lease. Remove only what the job created, by name; "
+                    "a local developer target no CI job calls may carry `# prune-ok: <reason>`.")
+              sys.exit(1)
+          print(f"OK: {len(files)} job-path file(s); no prune for Docker")
+          PY
+
       - name: Mask the LAN addresses
         if: ${{ steps.guard.outputs.verdict != 'held' && steps.guard.outputs.verdict == 'run' && github.server_url == 'https://github.com' }}   # v1.85.0
         run: scripts/ci-mask-lan.sh
@@ -3323,7 +3390,7 @@ jobs:
       # builds from its host's cache instead.
       - name: Download the run's toolchain image (v1.85.0)
         id: dl_toolchain
-        if: ${{ needs.toolchain.outputs.artifact != '' && runner.environment == 'github-hosted' }}
+        if: ${{ needs.toolchain.outputs.artifact != '' && runner.environment == 'github-hosted' && (needs.preflight.outputs.docs_only != 'true' || env.RELEASABILITY_TEST != '') }}   # v1.92.0
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         timeout-minutes: 10       # v1.86.2: a stalled download fails the step, not the job's ceiling
         continue-on-error: true   # v1.86.3: a failed try is retried once
@@ -3332,7 +3399,7 @@ jobs:
           path: ${{ runner.temp }}/handoff-toolchain
       - name: Download the run's toolchain image (v1.85.0), retried once (v1.86.3)
         id: dl_toolchain_retry
-        if: ${{ (needs.toolchain.outputs.artifact != '' && runner.environment == 'github-hosted') && steps.dl_toolchain.outcome != 'success' }}
+        if: ${{ (needs.toolchain.outputs.artifact != '' && runner.environment == 'github-hosted' && (needs.preflight.outputs.docs_only != 'true' || env.RELEASABILITY_TEST != '')) && steps.dl_toolchain.outcome != 'success' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         timeout-minutes: 10       # v1.86.2: a stalled download fails the step, not the job's ceiling
         continue-on-error: true   # v1.86.3: after a failed retry the job goes on to the registry pull
@@ -3340,7 +3407,7 @@ jobs:
           name: ${{ needs.toolchain.outputs.artifact }}
           path: ${{ runner.temp }}/handoff-toolchain
       - name: Record the download path (v1.86.3)
-        if: ${{ needs.toolchain.outputs.artifact != '' && runner.environment == 'github-hosted' }}
+        if: ${{ needs.toolchain.outputs.artifact != '' && runner.environment == 'github-hosted' && (needs.preflight.outputs.docs_only != 'true' || env.RELEASABILITY_TEST != '') }}   # v1.92.0
         env:
           WHAT: "Download the run's toolchain image (v1.85.0)"
           FIRST: ${{ steps.dl_toolchain.outcome }}
@@ -3357,7 +3424,7 @@ jobs:
       # later step that needs one (env.TOOLCHAIN_IMAGE) skips.
       - name: Pull the toolchain image from the registry cache
         id: tcache
-        if: ${{ needs.preflight.outputs.docs_push != 'true' }}   # v1.87.0
+        if: ${{ needs.preflight.outputs.docs_push != 'true' && (needs.preflight.outputs.docs_only != 'true' || env.RELEASABILITY_TEST != '') }}   # v1.87.0, v1.92.0
         env:
           GHCR_TOKEN: ${{ github.server_url == 'https://github.com' && secrets.GITHUB_TOKEN || '' }}   # v1.77: packages: read
           # v1.85.0: the digest preflight resolved once, or the run's one build
@@ -3379,7 +3446,7 @@ jobs:
       # v1.30: the toolchain image alone (`make docker-build-toolchain`,
       # devcontainer.md §6), which skips when the daemon holds its tag.
       - name: Build the toolchain image
-        if: ${{ needs.preflight.outputs.docs_push != 'true' && steps.tcache.outputs.hit != 'true' }}   # v1.77, v1.87.0
+        if: ${{ needs.preflight.outputs.docs_push != 'true' && steps.tcache.outputs.hit != 'true' && (needs.preflight.outputs.docs_only != 'true' || env.RELEASABILITY_TEST != '') }}   # v1.77, v1.87.0, v1.92.0
         env:
           HANDED_OVER: ${{ needs.preflight.outputs.toolchain_ref || needs.toolchain.outputs.artifact }}   # v1.85.0
         run: |
@@ -3472,7 +3539,7 @@ jobs:
       # main and the nightly test every package with the full tag set.
       - name: Affected packages (v1.86.0)
         id: affected
-        if: ${{ !cancelled() && env.TOOLCHAIN_IMAGE != '' && github.event_name == 'pull_request' }}
+        if: ${{ !cancelled() && env.TOOLCHAIN_IMAGE != '' && needs.preflight.outputs.docs_only != 'true' && github.event_name == 'pull_request' }}
         env:
           EVENT: ${{ github.event_name }}
           CI_MERGE_QUEUE: ${{ vars.CI_MERGE_QUEUE }}
@@ -3480,7 +3547,7 @@ jobs:
         run: python3 -I scripts/ci-affected.py select --event "$EVENT" --image "$TOOLCHAIN_IMAGE" --makefile-var GO_LINT_PKGS
 
       - name: make lint
-        if: ${{ !cancelled() && env.TOOLCHAIN_IMAGE != '' && steps.affected.outputs.scope != 'scoped' }}
+        if: ${{ !cancelled() && env.TOOLCHAIN_IMAGE != '' && needs.preflight.outputs.docs_only != 'true' && steps.affected.outputs.scope != 'scoped' }}
         # >>> CUSTOMIZE (go-quicraft)
         # make lint runs golangci-lint in every module; the nested modules'
         # dependencies are not in the image's module cache.
@@ -3502,7 +3569,7 @@ jobs:
       # every module directory), so the selector answers `full` and this
       # step does not run.
       - name: make lint (affected packages, v1.86.0)
-        if: ${{ !cancelled() && env.TOOLCHAIN_IMAGE != '' && steps.affected.outputs.scope == 'scoped' && steps.affected.outputs.pkgs != '' }}
+        if: ${{ !cancelled() && env.TOOLCHAIN_IMAGE != '' && needs.preflight.outputs.docs_only != 'true' && steps.affected.outputs.scope == 'scoped' && steps.affected.outputs.pkgs != '' }}
         env:
           IN_IMAGE_NETWORK: bridge   # LOCAL (go-quicraft): as make lint
           PKGS: ${{ steps.affected.outputs.pkgs }}
@@ -3513,7 +3580,7 @@ jobs:
       # embeds a file of a CI_COMPONENTS component would let a component-only
       # pull request skip the Go jobs that read it.
       - name: Component contract (v1.86.0)
-        if: ${{ !cancelled() && env.TOOLCHAIN_IMAGE != '' && env.CI_COMPONENTS != '' }}
+        if: ${{ !cancelled() && env.TOOLCHAIN_IMAGE != '' && needs.preflight.outputs.docs_only != 'true' && env.CI_COMPONENTS != '' }}
         run: python3 -I scripts/ci-affected.py contract --image "$TOOLCHAIN_IMAGE"
 
       # v1.26.1 (Tenant Agent m1128 (9)): a docs-only PR skips make coverage, so
@@ -3548,7 +3615,7 @@ jobs:
       # database, so the stage gets the network. The tag list takes commas
       # (devops.md §8).
       - name: govulncheck (go.mod or go.sum changed, v1.81)
-        if: ${{ !cancelled() && env.TOOLCHAIN_IMAGE != '' && github.event_name == 'pull_request' && needs.preflight.outputs.gomod == 'true' }}
+        if: ${{ !cancelled() && env.TOOLCHAIN_IMAGE != '' && needs.preflight.outputs.docs_only != 'true' && github.event_name == 'pull_request' && needs.preflight.outputs.gomod == 'true' }}
         env:
           IN_IMAGE_NETWORK: bridge
         run: |
@@ -4475,7 +4542,7 @@ jobs:
     # schedule guard's `run`. v1.30: only on `run` on every event, and on a PR
     # only when a changed file matches LINT_GATES_PATTERN (fix 3).
     # v1.80: a merge_group run skips it when a green PR run of the same tree proved it.
-    if: ${{ !cancelled() && needs.preflight.result == 'success' && contains(fromJSON('["success","skipped"]'), needs.toolchain.result) && !github.event.pull_request.draft && needs.preflight.outputs.verdict == 'run' && needs.preflight.outputs.lint_gates != 'false' && !contains(needs.preflight.outputs.mq_skip, ',lint-gates,') }}
+    if: ${{ !cancelled() && needs.preflight.result == 'success' && contains(fromJSON('["success","skipped"]'), needs.toolchain.result) && !github.event.pull_request.draft && needs.preflight.outputs.verdict == 'run' && needs.preflight.outputs.lint_gates != 'false' && needs.preflight.outputs.docs_only != 'true' && !contains(needs.preflight.outputs.mq_skip, ',lint-gates,') }}
     timeout-minutes: 90      # hosted runner: a cold toolchain image build, then the gates (6 h cap)
     env:
       CI_STACK_PREFIX: ${{ github.event.repository.name }}-ci-
@@ -7454,6 +7521,11 @@ jobs:
   # added passes; when they cannot be read, the event's labels are used with
   # a ::warning. pull_request has no `labeled` type (v1.25.4), so a label
   # takes effect on the next push or a rerun of this job.
+  # v1.92.0: a CI-only change passes too: a branch under ROW_CI_BRANCHES or a
+  # title starting ROW_CI_TITLE, with every changed path (renames included, read
+  # from the pulls files API) matching ROW_CI_PATHS. A failed read leaves the
+  # exemption off. The job skips on a docs-only pull request, and CI Gate reads
+  # that skip as passed.
   # LOCAL: a pull request dependabot[bot] opens is exempt (ROW_EXEMPT_AUTHORS):
   # a dependency bump names no SPEC row; the login comes from the event.
   # LOCAL: a successful lookup replaces the event's labels, so a label
@@ -7463,8 +7535,8 @@ jobs:
     name: Row [one SPEC row per pull request]
     needs: [preflight]
     runs-on: ${{ github.server_url == 'https://github.com' && fromJSON(needs.preflight.outputs.runner || '"ubuntu-latest"') || 'ci-gate' }}
-    # v1.67: never on a held run (preflight's verdict `held`).
-    if: ${{ github.event_name == 'pull_request' && !github.event.pull_request.draft && needs.preflight.outputs.verdict != 'held' }}
+    # v1.67: never on a held run (preflight's verdict `held`). v1.92.0: nor on a docs-only PR.
+    if: ${{ github.event_name == 'pull_request' && !github.event.pull_request.draft && needs.preflight.outputs.verdict != 'held' && needs.preflight.outputs.docs_only != 'true' }}
     timeout-minutes: 25       # v1.89.2: room for a slow checkout
     permissions:
       contents: read
@@ -7473,6 +7545,12 @@ jobs:
       ROW_EXEMPT_LABELS: 'ci main-fix std'   # space-separated; CUSTOMIZE only by Tenant Agent order
       ROW_EXEMPT_BRANCHES: 'merge-train/'    # space-separated branch prefixes
       ROW_EXEMPT_AUTHORS: 'dependabot[bot]'  # LOCAL: a dependency bump names no SPEC row; space-separated pull request author logins
+      # v1.92.0: a CI-only change. A branch under ROW_CI_BRANCHES, or a title
+      # starting ROW_CI_TITLE, passes when every changed path matches one of
+      # the space-separated regexes in ROW_CI_PATHS.
+      ROW_CI_BRANCHES: 'fix/ ci/'
+      ROW_CI_TITLE: 'ci:'
+      ROW_CI_PATHS: '^\.github/ ^test/ci/ ^test/buildgates/'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -7488,6 +7566,8 @@ jobs:
           EVENT_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
           LABELS_URL: ${{ github.api_url }}/repos/${{ github.repository }}/issues/${{ github.event.pull_request.number }}/labels?per_page=100
           JOB_TOKEN: ${{ github.token }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          FILES_URL: ${{ github.api_url }}/repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files?per_page=100
         run: |
           python3 -I - <<'PY'
           import json, os, re, subprocess, sys, urllib.request
@@ -7523,9 +7603,48 @@ jobs:
           if author and author in set(os.environ.get("ROW_EXEMPT_AUTHORS", "").split()):  # LOCAL
               print(f"Row: exempt author '{author}'; no row is required")  # LOCAL
               sys.exit(0)  # LOCAL
+          # v1.92.0: a CI-only change (ROW_CI_BRANCHES or ROW_CI_TITLE, every path in ROW_CI_PATHS).
+          title = os.environ.get("PR_TITLE", "")
+          ci_ti = os.environ.get("ROW_CI_TITLE", "")
+          ci_br = [p for p in os.environ.get("ROW_CI_BRANCHES", "").split() if head.startswith(p)]
+          if not head.startswith("row/") and (ci_br or (ci_ti and title.lower().startswith(ci_ti.lower()))):
+              what = f"branch prefix '{ci_br[0]}'" if ci_br else f"title prefix '{ci_ti}'"
+              pats = [re.compile(p) for p in os.environ.get("ROW_CI_PATHS", "").split()]
+              furl = os.environ.get("FILES_URL", "")
+              files, err = [], None
+              if not (furl and tok and pats):
+                  err = "no files URL, token or ROW_CI_PATHS"
+              else:
+                  for page in range(1, 31):
+                      try:
+                          req = urllib.request.Request(f"{furl}&page={page}", headers={"Authorization": "Bearer " + tok,
+                                                                                       "Accept": "application/vnd.github+json"})
+                          with urllib.request.urlopen(req, timeout=20) as r:
+                              got = json.load(r)
+                          for f in got:
+                              files.append(str(f["filename"]))
+                              if f.get("previous_filename"):
+                                  files.append(str(f["previous_filename"]))
+                      except Exception as e:
+                          err = type(e).__name__
+                          break
+                      if len(got) < 100:
+                          break
+                  else:
+                      err = "more than 3000 files"
+              if err is None and not files:
+                  err = "no changed files"
+              if err is not None:
+                  print(f"::warning::Row: {what}, but the changed files could not be read ({err}); the CI-only exemption does not apply")
+              else:
+                  outside = [f for f in files if not any(p.search(f) for p in pats)]
+                  if not outside:
+                      print(f"Row: CI-only change ({what}): all {len(files)} changed paths match ROW_CI_PATHS; no row is required")
+                      sys.exit(0)
+                  print(f"Row: {what}, but {len(outside)} changed path(s) are outside ROW_CI_PATHS, first {outside[0]}; the CI-only exemption does not apply")
           m = re.match(r"row/(\d+)-", head)
           if not m:
-              print(f"::error::Row: head branch '{head}' is not row/<n>-* and the pull request carries none of the labels {' '.join(sorted(exempt))}; {rule}")
+              print(f"::error::Row: head branch '{head}' is not row/<n>-*, the pull request carries none of the labels {' '.join(sorted(exempt))}, and it is not a CI-only change (ROW_CI_BRANCHES or ROW_CI_TITLE with every path in ROW_CI_PATHS); {rule}")
               sys.exit(1)
           if not re.fullmatch(r"[0-9a-f]{40}", base):
               print(f"::error::Row: no base commit to read ('{base}'); {rule}")
@@ -7859,7 +7978,7 @@ jobs:
                   echo "SKIP $1 (tree tested by pull_request run ${MQ_PROOF})"
                 elif [ "$3" = diff ] && [ "${DIFF_EVENT}" != true ]; then
                   echo "SKIP $1 (pull_request and merge_group only)"
-                elif [ "$3" = code ] && [ "${DOCS_ONLY}" = true ]; then
+                elif [ "${DOCS_ONLY}" = true ] && { [ "$3" = code ] || [ "$3" = scoped ] || [ "$3" = pull ]; }; then   # v1.92.0: never lint (pr) or gitleaks (diff)
                   echo "SKIP $1 (docs-only pull request)"
                 elif [ "$3" = code ] && [ "${PULL}" = true ] && [ "${CODE_SEL}" != true ]; then
                   echo "SKIP $1 (no changed file matches CODE_PATTERN; the merge queue runs it)"

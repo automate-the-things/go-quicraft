@@ -390,6 +390,7 @@ func TestRunnerTemplateScripts(t *testing.T) {
 		{"testdata/ci-v184-tests.py", ci},
 		{"testdata/ci-v185-tests.py", ci},
 		{"testdata/ci-v186-tests.py", ci},
+		{"testdata/ci-v1920-tests.py", ci},
 		{"testdata/ci-download-timeout-tests.py"},
 		{"testdata/ci-docs-push-tests.py"},
 		{"testdata/spec-roadmap-check-tests.py"},
