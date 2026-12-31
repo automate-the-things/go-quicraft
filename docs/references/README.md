@@ -94,11 +94,13 @@ document; [Results](#results) says which of them apply to go-quicraft.
 
 ### Results
 
-Each updating RFC and each erratum above was compared with the code: with
-go-quicraft, and with the Go standard library, quic-go and golang.org/x/crypto at
-the versions [go.mod](../../go.mod) pins. A result names the test that shows it. "By
-quic-go" and the like mean that the library alone decides the behaviour, so there
-is no test here.
+Except for RFC 10007, each updating RFC and each erratum above was compared with
+the code: with go-quicraft, and with the Go standard library, quic-go and
+golang.org/x/crypto at the versions [go.mod](../../go.mod) pins. A result names the
+test that shows it. "By quic-go" and the like mean that the library alone decides
+the behaviour, so there is no test here.
+
+RFC 10007 has no result here yet.
 
 | RFC | Requirement or erratum | Result |
 |---|---|---|
