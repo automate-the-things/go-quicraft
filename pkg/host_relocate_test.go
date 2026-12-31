@@ -1311,6 +1311,36 @@ func TestRelocate_NewTreeReachesIntoOldRootRefused(t *testing.T) {
 	}
 }
 
+// TestRelocate_ReplicaDirIsOldRootRefused: the new tree lies apart from the old
+// root, but its replica directory is a link to the old root itself, which holds
+// the recorded snapshot there too. Removing the old directory would remove the
+// replica's directory, so the call is refused and no record changes.
+func TestRelocate_ReplicaDirIsOldRootRefused(t *testing.T) {
+	for _, snapshot := range []bool{true, false} {
+		t.Run(fmt.Sprintf("snapshot=%t", snapshot), func(t *testing.T) {
+			root, d := newRelocateDirs(t)
+			dirA, dirB := filepath.Join(root, "a"), filepath.Join(root, "b")
+			seedRelocateReplica(t, d, dirA, snapshot)
+			h := newRelocateHost(t, d)
+			defer mustCloseHost(t, h)
+			if _, recorded := relocateRecords(t, h); snapshot {
+				copyTree(t, recorded, filepath.Join(dirA, filepath.Base(recorded)))
+			} else if err := os.MkdirAll(dirA, 0o750); err != nil {
+				t.Fatal(err)
+			}
+			replicaDir := engine.ReplicaSnapshotDir(
+				shardSnapshotBaseDir(d.node, dirB, relocateShard), relocateShard, relocateReplica)
+			if err := os.MkdirAll(filepath.Dir(replicaDir), 0o750); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(dirA, replicaDir); err != nil {
+				t.Fatal(err)
+			}
+			assertRelocateRefused(t, h, dirB)
+		})
+	}
+}
+
 func TestRelocate_LegacyNestedNodeHostDirsRefused(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
