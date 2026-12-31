@@ -79,13 +79,16 @@ const (
 	// writes it has failed, and its log is printed.
 	killChildWait = 2 * time.Minute
 
-	// killRestartElectionRTT is the cluster case's election timeout in RTTs
-	// (testRTTMillisecond each, so 6s at the default tick). These hosts fsync the WAL, and the
-	// stalls recorded at walSyncRTTMillisecond (2.5-4.6s for one fdatasync on a
-	// contended disk) must fit inside one election timeout or no candidate
-	// can persist its vote in time.
-	killRestartElectionRTT  = 120
-	killRestartHeartbeatRTT = 6
+	// killRestartElectionTimeout is the cluster case's shortest election
+	// timeout. It is a duration, not a tick count: the tick is 50ms or 500ms
+	// by harness mode, and killRestartTicks converts it. These hosts fsync
+	// the WAL in both modes, and the stalls recorded at walSyncRTTMillisecond
+	// (2.5-4.6s for one fdatasync on a contended disk) must fit inside one
+	// election timeout or no candidate can persist its vote in time.
+	killRestartElectionTimeout = 6 * time.Second
+	// killRestartHeartbeatInterval is the cluster case's heartbeat interval,
+	// rounded up to one tick where the tick is longer.
+	killRestartHeartbeatInterval = 300 * time.Millisecond
 )
 
 // killChildSpec is everything a child needs to open its host. The parent
@@ -380,13 +383,14 @@ func killHostConfig(t *testing.T, addr, walDir, nhDir string, mtls *config.MTLSC
 }
 
 // killRestartTicks is the cluster case's election timeout and heartbeat
-// interval in ticks of a harness mode.
-func killRestartTicks(_ bool) (election, heartbeat uint64) {
-	return killRestartElectionRTT, killRestartHeartbeatRTT
+// interval in ticks of a harness mode: 120 and 6 at 50ms, 12 and 1 at 500ms.
+func killRestartTicks(walSync bool) (election, heartbeat uint64) {
+	tick := time.Duration(harnessRTTMillisecond(walSync)) * time.Millisecond
+	return uint64(killRestartElectionTimeout / tick), uint64(max(1, killRestartHeartbeatInterval/tick))
 }
 
 // killRestartShardConfig is the cluster case's shard config: an election
-// timeout sized for real fdatasync (see killRestartElectionRTT).
+// timeout sized for real fdatasync (see killRestartElectionTimeout).
 func killRestartShardConfig(walSync bool, replicaID uint64, ids map[uint64]string) config.Config {
 	election, heartbeat := killRestartTicks(walSync)
 	c := config.Config{
