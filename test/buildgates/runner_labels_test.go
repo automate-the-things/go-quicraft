@@ -459,12 +459,9 @@ func workflowJSON(t *testing.T, path string) string {
 // TestTemplateHarnessJobRequiresPython3 pins ci.yml's template-harness job:
 // ci-template v1.78's job with CI_REQUIRE_PYTHON3=1, running the wrappers that
 // skip without python3 through TEMPLATE_HARNESS_TEST, so the scripts never pass
-// CI on a skip; CI Gate needs it and checks it as code. It takes the light pool
-// (v1.90.0) only under the condition of lightRunsOn: on github.com, with
-// CI_RUNNER_POOL=balanced and CI_LIGHT_RUNNER naming one of the three permitted
-// labels, for a push to main or a pull request from this repository. Otherwise,
-// in a merge_group run too, it falls back to the hosted ubuntu-latest runner on
-// github.com, and to `batch` anywhere else.
+// CI on a skip; CI Gate needs it and checks it as code. It never takes the light
+// pool (ci-template v1.95.0): it runs on the hosted ubuntu-latest runner on
+// github.com, and on `batch` anywhere else.
 func TestTemplateHarnessJobRequiresPython3(t *testing.T) {
 	raw, err := os.ReadFile(ciWorkflowPath)
 	if err != nil {
@@ -476,7 +473,7 @@ func TestTemplateHarnessJobRequiresPython3(t *testing.T) {
 		t.Fatalf("%s has no template-harness job (ci-template v1.78)", ciWorkflowPath)
 	}
 	for _, want := range []string{
-		"\n    runs-on: ${{ " + lightRunsOn + "github.server_url == 'https://github.com' && 'ubuntu-latest' || 'batch' }}",
+		"\n    runs-on: ${{ github.server_url == 'https://github.com' && 'ubuntu-latest' || 'batch' }}",
 		"\n      CI_REQUIRE_PYTHON3: '1'\n",
 		`eval "go test -count=1 -v ${TEMPLATE_HARNESS_TEST}"`,
 	} {
