@@ -22,11 +22,13 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
+	"github.com/jeremyhahn/go-quicraft/pkg/seal"
 )
 
 const (
@@ -322,24 +324,25 @@ func TestRecoveryRedrive_StopDuringSealedWait(t *testing.T) {
 }
 
 // sealOnDecryptBarrier is sealed by the decryption of a frame while arm is
-// set, so the decryption fails. With reopen it is unsealed again before that
-// failure is returned.
+// set, and refuses that frame as seal.Barrier does, with ErrBarrierSealed,
+// joined with fault when one is set. With reopen it is unsealed again before
+// the refusal is returned.
 type sealOnDecryptBarrier struct {
 	*testBarrier
 	arm    bool
 	reopen bool
+	fault  error
 }
 
 func (b *sealOnDecryptBarrier) DecryptWithContext(dst, ciphertext, contextAAD []byte) ([]byte, error) {
 	if !b.arm {
 		return b.testBarrier.DecryptWithContext(dst, ciphertext, contextAAD)
 	}
-	b.set(true)
-	plain, err := b.testBarrier.DecryptWithContext(dst, ciphertext, contextAAD)
-	if b.reopen {
-		b.set(false)
+	b.set(!b.reopen)
+	if b.fault != nil {
+		return nil, errors.Join(seal.ErrBarrierSealed, b.fault)
 	}
-	return plain, err
+	return nil, seal.ErrBarrierSealed
 }
 
 func (b *sealOnDecryptBarrier) set(sealed bool) {
@@ -348,10 +351,10 @@ func (b *sealOnDecryptBarrier) set(sealed bool) {
 	b.mu.Unlock()
 }
 
-// TestRecoveryRedrive_SealedDuringDecryptWaits: a barrier sealed in the middle
-// of the decryption makes the recovery wait like one sealed before it. One
-// that is unsealed again when the failure is examined is an ordinary
-// rejection.
+// TestRecoveryRedrive_SealedDuringDecryptWaits: a decryption refused by a
+// barrier sealed in the middle of it makes the recovery wait like a barrier
+// sealed before it, and costs no attempt whether the barrier is still sealed
+// or unsealed again when the refusal is examined.
 func TestRecoveryRedrive_SealedDuringDecryptWaits(t *testing.T) {
 	t.Run("still sealed", func(t *testing.T) {
 		inner := newTestBarrier(3)
@@ -379,10 +382,77 @@ func TestRecoveryRedrive_SealedDuringDecryptWaits(t *testing.T) {
 		barrier := &sealOnDecryptBarrier{testBarrier: inner, reopen: true}
 		f := newSealedRedriveFixture(t, inner, barrier, false)
 		barrier.arm = true
-		f.attempts(t, maxRecoveryAttempts-1)
-		f.requireWaiting(t, maxRecoveryAttempts-1, 0)
+		for i := 1; i <= 2*maxRecoveryAttempts; i++ {
+			f.attempt(t)
+			if barrier.IsSealed() {
+				t.Fatal("fixture: the barrier is still sealed after the refusal")
+			}
+			f.requireWaiting(t, 0, i)
+		}
+
+		barrier.arm = false
 		f.attempt(t)
-		f.requireExhausted(t, nil)
+		f.requireRecovered(t)
+	})
+}
+
+// sealingFullScratchFS is a full disk: the first write to a scratch file it
+// creates fails with ENOSPC, after onWrite has run.
+type sealingFullScratchFS struct {
+	osScratchFS
+	onWrite func()
+}
+
+func (fsys sealingFullScratchFS) CreateTemp(dir, pattern string) (SnapshotFile, error) {
+	f, err := fsys.osScratchFS.CreateTemp(dir, pattern)
+	if err != nil {
+		return nil, err
+	}
+	return &sealingFullScratchFile{SnapshotFile: f, onWrite: fsys.onWrite}, nil
+}
+
+type sealingFullScratchFile struct {
+	SnapshotFile
+	onWrite func()
+}
+
+func (f *sealingFullScratchFile) Write([]byte) (int, error) {
+	f.onWrite()
+	return 0, syscall.ENOSPC
+}
+
+// TestRecoveryRedrive_OtherFaultWhileSealedCounts: a fault that is not the
+// barrier's sealed refusal, or that comes joined with one, is reported and
+// counted although the barrier is sealed by the time it is examined, and the
+// last one fails the shard with that fault.
+func TestRecoveryRedrive_OtherFaultWhileSealedCounts(t *testing.T) {
+	run := func(t *testing.T, f *sealedRedriveFixture, barrier *sealOnDecryptBarrier, fault error) {
+		t.Helper()
+		for i := 1; i <= maxRecoveryAttempts; i++ {
+			barrier.set(false)
+			f.attempt(t)
+			if !barrier.IsSealed() {
+				t.Fatal("fixture: the barrier is not sealed after the fault")
+			}
+			if i < maxRecoveryAttempts {
+				f.requireWaiting(t, i, 0)
+			}
+		}
+		f.requireExhausted(t, fault)
+	}
+	t.Run("full disk", func(t *testing.T) {
+		inner := newTestBarrier(3)
+		barrier := &sealOnDecryptBarrier{testBarrier: inner}
+		f := newSealedRedriveFixture(t, inner, barrier, false)
+		f.pool.scratchFS = sealingFullScratchFS{onWrite: func() { barrier.set(true) }}
+		run(t, f, barrier, syscall.ENOSPC)
+	})
+	t.Run("joined with the refusal", func(t *testing.T) {
+		inner := newTestBarrier(3)
+		fault := errors.New("test: key store fault")
+		barrier := &sealOnDecryptBarrier{testBarrier: inner, arm: true, fault: fault}
+		f := newSealedRedriveFixture(t, inner, barrier, false)
+		run(t, f, barrier, fault)
 	})
 }
 
