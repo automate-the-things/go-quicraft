@@ -886,6 +886,91 @@ func TestRelocate_NodeHostDirAndItsSnapshotsDirRefused(t *testing.T) {
 	}
 }
 
+// relocateRecords returns the DataDir and the snapshot path the log records
+// for the relocation tests' replica ("" for a record that does not exist).
+func relocateRecords(t *testing.T, h *Host) (dataDir, snapshot string) {
+	t.Helper()
+	bs, _, err := h.logdb.GetBootstrap(relocateShard, relocateReplica)
+	if err != nil {
+		t.Fatalf("GetBootstrap: %v", err)
+	}
+	ss, err := h.logdb.GetSnapshot(relocateShard, relocateReplica)
+	if err != nil && !errors.Is(err, logdb.ErrNoSnapshot) {
+		t.Fatalf("GetSnapshot: %v", err)
+	}
+	return bs.DataDir, ss.Filepath
+}
+
+// assertRelocateRefused relocates the replica to dataDir and wants a refusal
+// matching ErrInvalidOperation that leaves both records as they were.
+func assertRelocateRefused(t *testing.T, h *Host, dataDir string) {
+	t.Helper()
+	wantDataDir, wantSnapshot := relocateRecords(t, h)
+	res, err := h.RelocateReplica(relocateShard, relocateReplica, dataDir)
+	var re *RelocateReplicaError
+	if !errors.As(err, &re) || !errors.Is(err, ErrInvalidOperation) {
+		t.Errorf("RelocateReplica from %q (snapshot %q) to %q = %+v, %v; want *RelocateReplicaError matching ErrInvalidOperation",
+			wantDataDir, wantSnapshot, dataDir, res, err)
+	}
+	if gotDataDir, gotSnapshot := relocateRecords(t, h); gotDataDir != wantDataDir || gotSnapshot != wantSnapshot {
+		t.Errorf("records after the refusal = %q, %q; want %q, %q", gotDataDir, gotSnapshot, wantDataDir, wantSnapshot)
+	}
+}
+
+// TestRelocate_WithoutSnapshotNestedWithNodeHostDirRefused: a replica with
+// the recorded DataDir "" and no snapshot ran in the host's NodeHostDir, so a
+// DataDir inside that directory, or one holding it, is refused: removing the
+// NodeHostDir later would remove the snapshots the replica takes there.
+func TestRelocate_WithoutSnapshotNestedWithNodeHostDirRefused(t *testing.T) {
+	for _, tc := range []struct{ name, dataDir string }{
+		{"Inside", filepath.Join("above", "node", "tenant")},
+		{"Above", "above"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			d := relocateDirs{wal: filepath.Join(root, "wal"), node: filepath.Join(root, "above", "node")}
+			seedRelocateReplica(t, d, "", false)
+			dataDir := filepath.Join(root, tc.dataDir)
+			if err := os.MkdirAll(dataDir, 0o750); err != nil {
+				t.Fatal(err)
+			}
+			h := newRelocateHost(t, d)
+			defer mustCloseHost(t, h)
+			assertRelocateRefused(t, h, dataDir)
+		})
+	}
+}
+
+// TestRelocate_EmptyDataDirWithoutSnapshotSyncsToFilesystemRoot: nothing
+// shows that the entries above a NodeHostDir are durable, so a move away from
+// it without a snapshot flushes every directory above the new one.
+func TestRelocate_EmptyDataDirWithoutSnapshotSyncsToFilesystemRoot(t *testing.T) {
+	root, d := newRelocateDirs(t)
+	seedRelocateReplica(t, d, "", false)
+	dirB := filepath.Join(root, "x", "b")
+	if err := os.MkdirAll(dirB, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	rfs := &syncRecordFS{}
+	h := newRelocateHost(t, d, withSnapshotFS(rfs))
+	defer mustCloseHost(t, h)
+	rfs.arm(0)
+	if res, err := h.RelocateReplica(relocateShard, relocateReplica, dirB); err != nil || !res.Changed {
+		t.Fatalf("RelocateReplica = %+v, %v; want changed", res, err)
+	}
+	rfs.mu.Lock()
+	synced := slices.Clone(rfs.synced)
+	rfs.mu.Unlock()
+	for dir := dirB; ; dir = filepath.Dir(dir) {
+		if !slices.Contains(synced, dir) {
+			t.Errorf("RelocateReplica did not sync %s; synced %v", dir, synced)
+		}
+		if dir == filepath.Dir(dir) {
+			break
+		}
+	}
+}
+
 // TestRelocate_LegacyNestedNodeHostDirsRefused (plan 1706, R6): a replica
 // recorded without a bootstrap and with DataDir "" has its snapshot under the
 // original NodeHostDir's snapshots/ tree. The old root is that NodeHostDir,
