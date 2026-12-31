@@ -474,8 +474,13 @@ func (h *Host) checkOldRoot(p *relocatePlan, oldRoot, oldTree, newRoot, newTree 
 		return p.refuse("old and new directories hold one snapshot tree", newRoot, ErrInvalidOperation)
 	}
 	// Roots that lie apart can still share data, through a link in the new
-	// tree that leads into the old root.
+	// tree that leads to the old root itself or into it.
 	for _, path := range live {
+		if same, err := h.oneDirectory(path, oldRoot); err != nil {
+			return p.refuse("compare new tree and old directory", path, err)
+		} else if same {
+			return p.refuse("new tree leads to the old directory", path, ErrInvalidOperation)
+		}
 		if within, err := h.directoryWithin(path, oldRoot); err != nil {
 			return p.refuse("compare new tree and old directory", path, err)
 		} else if within {
