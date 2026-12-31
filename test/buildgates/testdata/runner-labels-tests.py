@@ -441,7 +441,7 @@ _ns = {}
 exec(SCRIPT.split("\nfiles = sorted(", 1)[0], _ns)
 LIGHT = _ns["LIGHT"]
 OPEN = "${" + "{"
-LIGHT_JOBS = ("preflight", "row", "template-harness", "gitleaks", "ci-gate", "queue-sweep")
+LIGHT_JOBS = ("preflight",)   # v1.95.0: the other five are hosted again
 
 
 def rest(ro):
@@ -926,6 +926,8 @@ def light_ro(prefix, tail="'ubuntu-latest'"):
 
 case("L9 LIGHT before ubuntu-latest passes in ci.yml",
      {"ci.yml": wf(PR_ON, job(light_ro(LIGHT), name="preflight"))}, 0, ["OK:"])
+case("L9 LIGHT in another job of ci.yml fails",
+     {"ci.yml": wf(PR_ON, job(light_ro(LIGHT), name="lint"))}, 1, ["ci.yml:lint: (c) reads CI_LIGHT_RUNNER"])
 case("L9 LIGHT in another workflow fails",
      {"other.yml": wf(PR_ON, job(light_ro(LIGHT), name="preflight"))}, 1, ["other.yml:preflight: (c) reads CI_LIGHT_RUNNER"])
 SAME9 = " && github.event.pull_request.head.repo.full_name == github.repository"
@@ -933,7 +935,8 @@ for what, a, b in (("without the fork check", SAME9, ""),
                    ("without the balanced pool", "vars.CI_RUNNER_POOL == 'balanced' && ", ""),
                    ("without the list of labels", "contains(", "!contains("),
                    ("with another label in the list", '"light",', '"light","gpu",'),
-                   ("with a push of any branch", " && github.ref == 'refs/heads/main'", ""),
+                   ("on every attempt", "github.run_attempt == 1 && ", ""),
+                   ("on every event", "github.event_name == 'pull_request' && ", ""),
                    ("without the pr-tier label", ',"pr-tier"]', "]")):
     if LIGHT.count(a) != 1:
         fatal(f"L9: LIGHT holds {a!r} {LIGHT.count(a)} times")
@@ -941,16 +944,17 @@ for what, a, b in (("without the fork check", SAME9, ""),
          ["ci.yml:preflight: (c) reads CI_LIGHT_RUNNER"])
 case("L9 LIGHT twice fails", {"ci.yml": wf(PR_ON, job(light_ro(LIGHT + LIGHT), name="preflight"))}, 1, ["ci.yml:preflight:"])
 case("L9 LIGHT before a runs-on that sends a fork to a self-hosted unit fails (c) for that runs-on",
-     {"ci.yml": wf(PR_ON, job(light_ro(LIGHT, "fromJSON('[\"self-hosted\",\"linux\",\"x64\",\"bigdisk\"]')"), name="lint"))}, 1,
-     ["ci.yml:lint: (c)"])
+     {"ci.yml": wf(PR_ON, job(light_ro(LIGHT, "fromJSON('[\"self-hosted\",\"linux\",\"x64\",\"bigdisk\"]')"), name="preflight"))}, 1,
+     ["ci.yml:preflight: (c)"])
 
 
 # The value of LIGHT itself, by plain evaluation: the expression's operators
 # and the three functions it calls, over each event and each variable value.
-def light_value(ev, ref, head, pool, runner, server="https://github.com"):
+def light_value(ev, ref, head, pool, runner, server="https://github.com", attempt=1):
     import json
     env = {"github.server_url": server, "vars.CI_RUNNER_POOL": pool, "vars.CI_LIGHT_RUNNER": runner, "github.event_name": ev,
-           "github.ref": ref, "github.event.pull_request.head.repo.full_name": head or "", "github.repository": "o/r"}
+           "github.ref": ref, "github.event.pull_request.head.repo.full_name": head or "", "github.repository": "o/r",
+           "github.run_attempt": attempt}
     e = LIGHT[:-len(" || ")]
     parts = re.split(r"('[^']*')", e)
     for i, s in enumerate(parts):
@@ -963,7 +967,7 @@ def light_value(ev, ref, head, pool, runner, server="https://github.com"):
         "format": lambda f, *a: re.sub(r"\{(\d)\}", lambda m: a[int(m.group(1))], f)})
 
 
-OWN = {"push to main", "same-repository pull_request"}   # merge_group is hosted (v1.94.0)
+OWN = {"same-repository pull_request"}   # merge_group is hosted (v1.94.0), a push too (v1.95.0)
 BAD9 = []
 for label, ev, ref, head in L_EVENTS + (("a deleted fork's pull_request", "pull_request", "refs/pull/1/merge", None),
                                         ("workflow_run", "workflow_run", "refs/heads/main", None),
@@ -971,12 +975,13 @@ for label, ev, ref, head in L_EVENTS + (("a deleted fork's pull_request", "pull_
     for pool9 in ("", "hosted", "self-hosted", "balanced"):
         for runner in ("", "light", "bigdisk", "bigdisk-docker", "gpu", "ubuntu-latest", 'light","gpu', "LIGHT", "big"):
             for server in ("https://github.com", "https://forge.invalid"):
-                got = light_value(ev, ref, head, pool9, runner, server)
-                want = (["self-hosted", "linux", "x64", runner, "pr-tier"] if label in OWN and pool9 == "balanced"
-                        and runner in ("light", "bigdisk", "bigdisk-docker") and server == "https://github.com" else False)
-                if (got or False) != want:
-                    BAD9.append(f"{label}, {pool9!r}, {runner!r}, {server}: {got}, wanted {want}")
-check9("L9 LIGHT names an own unit for a push to main and a same-repository pull request alone, "
+                for attempt in (1, 2, 3):
+                    got = light_value(ev, ref, head, pool9, runner, server, attempt)
+                    want = (["self-hosted", "linux", "x64", runner, "pr-tier"] if label in OWN and pool9 == "balanced" and attempt == 1
+                            and runner in ("light", "bigdisk", "bigdisk-docker") and server == "https://github.com" else False)
+                    if (got or False) != want:
+                        BAD9.append(f"{label}, {pool9!r}, {runner!r}, {server}, attempt {attempt}: {got}, wanted {want}")
+check9("L9 LIGHT names an own unit for the first attempt of a same-repository pull request alone, "
        "with the pool balanced and one of three labels, and is false otherwise", not BAD9, "; ".join(BAD9[:6]))
 
 print(f"{'ALL PASS' if not FAILS else f'{FAILS} FAILED'}")

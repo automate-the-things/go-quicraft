@@ -29,10 +29,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 CI = os.path.join(HERE, "..", "..", "..", ".github", "workflows", "ci.yml")
 AUTOMERGE = os.path.join(HERE, "..", "..", "..", ".github", "workflows", "automerge.yml")
 failures = []
-# v1.90.0: the exact text before a light job's hosted runner.
+# v1.95.0: the exact text before preflight's hosted runner.
 LIGHT = ("github.server_url == 'https://github.com' && vars.CI_RUNNER_POOL == 'balanced' && "
-         "(github.event_name == 'push' && github.ref == 'refs/heads/main' || "
-         "github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && "
+         "github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && "
+         "github.run_attempt == 1 && "
          "contains(fromJSON('[\"light\",\"bigdisk\",\"bigdisk-docker\"]'), vars.CI_LIGHT_RUNNER) && "
          "fromJSON(format('[\"self-hosted\",\"linux\",\"x64\",\"{0}\",\"pr-tier\"]', vars.CI_LIGHT_RUNNER)) || ")
 QREF = "refs/heads/gh-readonly-queue/main/pr-{n}-{sha}"
