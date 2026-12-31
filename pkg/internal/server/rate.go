@@ -28,9 +28,12 @@ const DefaultReportInterval uint64 = 10
 // report interval: two intervals.
 const gcTick = 2 * DefaultReportInterval
 
-// ChangeTickThreshold is the minimum number of ticks between rate limit
-// state transitions, preventing thrashing when load oscillates around
-// the threshold.
+// ChangeTickThreshold is the number of ticks a rate limit state must
+// outlast before the next transition, preventing thrashing when load
+// oscillates around the threshold. The comparison is strict: a limiter that
+// became limited releases on the eleventh tick after that at the earliest,
+// whatever the report interval. RateLimited names the one exception, a shard
+// that holds nothing.
 const ChangeTickThreshold uint64 = 10
 
 // RateLimiter provides simple atomic size tracking with a hard limit.
@@ -165,7 +168,7 @@ type followerState struct {
 // Hysteresis prevents thrashing: the rate limiter becomes limited when
 // any tracked size exceeds 100% of maxSize, and becomes unlimited only
 // when all tracked sizes drop below 70% of maxSize. State transitions
-// are debounced by ChangeTickThreshold ticks. One exception: when every
+// are debounced: a state lasts more than ChangeTickThreshold ticks. One exception: when every
 // counted size is zero the limiter is unlimited at once, so a shard that
 // holds nothing always admits one entry, however large, and a small limit
 // cannot wedge it.
