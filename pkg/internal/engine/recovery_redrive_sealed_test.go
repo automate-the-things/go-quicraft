@@ -51,6 +51,7 @@ type sealedRedriveFixture struct {
 	ws      *WorkSignal
 	commitC chan *commitItem
 	logs    *logCapture
+	ldb     *snapshotTestLogDB
 }
 
 // newSealedRedriveFixture encrypts the snapshot under sealer and gives the
@@ -72,6 +73,7 @@ func newSealedRedriveFixture(t *testing.T, sealer *testBarrier, barrier Snapshot
 		ws:      NewWorkSignal(1),
 		commitC: make(chan *commitItem, 16),
 		logs:    logs,
+		ldb:     ldb,
 	}
 	stopC := make(chan struct{})
 	t.Cleanup(func() { close(stopC) })
@@ -189,6 +191,28 @@ func (f *sealedRedriveFixture) attempts(t *testing.T, n int) {
 	t.Helper()
 	for range n {
 		f.attempt(t)
+	}
+}
+
+// recorded returns the recorded snapshot and, with change, first alters it.
+func (f *sealedRedriveFixture) recorded(change func(rec *logdb.Snapshot)) logdb.Snapshot {
+	f.ldb.mu.Lock()
+	defer f.ldb.mu.Unlock()
+	rec := f.ldb.snapshots[1]
+	if change != nil {
+		change(&rec)
+		f.ldb.snapshots[1] = rec
+	}
+	return rec
+}
+
+// requireCause fails the test unless the last reported rejection carries want.
+func (f *sealedRedriveFixture) requireCause(t *testing.T, want error) {
+	t.Helper()
+	f.cb.mu.Lock()
+	defer f.cb.mu.Unlock()
+	if n := len(f.cb.rejectedCauses); n == 0 || !errors.Is(f.cb.rejectedCauses[n-1], want) {
+		t.Fatalf("reported causes = %v, want the last one to carry %v", f.cb.rejectedCauses, want)
 	}
 }
 
@@ -321,6 +345,147 @@ func TestRecoveryRedrive_StopDuringSealedWait(t *testing.T) {
 	if len(f.pool.requestC) != 0 || f.node.snapshotting.Load() {
 		t.Fatal("a stopped node's waiting recovery was queued")
 	}
+}
+
+// damagedSnapshotData returns the content of the artifact in dir with its last
+// byte changed.
+func damagedSnapshotData(t *testing.T, dir string) []byte {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(dir, snapshotDataFile))
+	if err != nil {
+		t.Fatalf("read the artifact: %v", err)
+	}
+	data[len(data)-1] ^= 0xFF
+	return data
+}
+
+// writeAt writes data to path and gives the file the modification time at.
+func writeAt(t *testing.T, path string, data []byte, at time.Time) {
+	t.Helper()
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+	if err := os.Chtimes(path, at, at); err != nil {
+		t.Fatalf("set the time of %s: %v", path, err)
+	}
+}
+
+// modTime returns the modification time of path.
+func modTime(t *testing.T, path string) time.Time {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat %s: %v", path, err)
+	}
+	return info.ModTime()
+}
+
+// TestRecoveryRedrive_ArtifactLostDuringSealedWait: an artifact that is lost
+// or changed while its recovery waits for the unseal is rejected, reported and
+// counted while the barrier is still sealed, and the last attempt fails the
+// shard with that cause.
+func TestRecoveryRedrive_ArtifactLostDuringSealedWait(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		damage func(t *testing.T, f *sealedRedriveFixture, dir string)
+		cause  error
+	}{
+		{"data removed", func(t *testing.T, _ *sealedRedriveFixture, dir string) {
+			if err := os.Remove(filepath.Join(dir, snapshotDataFile)); err != nil {
+				t.Fatal(err)
+			}
+		}, ErrSnapshotArtifactMissing},
+		{"data truncated", func(t *testing.T, _ *sealedRedriveFixture, dir string) {
+			path := filepath.Join(dir, snapshotDataFile)
+			at := modTime(t, path)
+			data := damagedSnapshotData(t, dir)
+			writeAt(t, path, data[:len(data)-1], at)
+		}, ErrSnapshotCorrupt},
+		{"data changed in place", func(t *testing.T, _ *sealedRedriveFixture, dir string) {
+			path := filepath.Join(dir, snapshotDataFile)
+			writeAt(t, path, damagedSnapshotData(t, dir), modTime(t, path).Add(time.Hour))
+		}, ErrSnapshotCorrupt},
+		{"data replaced by a file of the same size and time", func(t *testing.T, _ *sealedRedriveFixture, dir string) {
+			path := filepath.Join(dir, snapshotDataFile)
+			writeAt(t, path+".new", damagedSnapshotData(t, dir), modTime(t, path))
+			if err := os.Rename(path+".new", path); err != nil {
+				t.Fatal(err)
+			}
+		}, ErrSnapshotCorrupt},
+		{"metadata removed", func(t *testing.T, _ *sealedRedriveFixture, dir string) {
+			if err := os.Remove(filepath.Join(dir, snapshotMetadataFile)); err != nil {
+				t.Fatal(err)
+			}
+		}, ErrSnapshotCorrupt},
+		{"another artifact recorded", func(t *testing.T, f *sealedRedriveFixture, _ string) {
+			f.recorded(func(rec *logdb.Snapshot) { rec.Filepath = t.TempDir() })
+		}, ErrSnapshotArtifactMissing},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			barrier := newTestBarrier(3)
+			f := newSealedRedriveFixture(t, barrier, barrier, false)
+			f.setSealed(barrier, true)
+			f.attempts(t, 2*maxRecoveryAttempts)
+			f.requireWaiting(t, 0, 1)
+
+			tc.damage(t, f, f.recorded(nil).Filepath)
+			for i := 1; i < maxRecoveryAttempts; i++ {
+				f.attempt(t)
+				f.requireWaiting(t, i, 1)
+				f.requireCause(t, tc.cause)
+			}
+			f.attempt(t)
+			f.requireExhausted(t, tc.cause)
+		})
+	}
+}
+
+// TestRecoveryRedrive_RecordChangedDuringSealedWait: a snapshot record that
+// changes while the recovery waits has its artifact checked against the new
+// record, although the files are the same.
+func TestRecoveryRedrive_RecordChangedDuringSealedWait(t *testing.T) {
+	barrier := newTestBarrier(3)
+	f := newSealedRedriveFixture(t, barrier, barrier, false)
+	f.setSealed(barrier, true)
+	f.attempts(t, 2)
+	f.requireWaiting(t, 0, 1)
+
+	f.recorded(func(rec *logdb.Snapshot) { rec.FileSize = 1 })
+	f.attempt(t)
+	f.requireWaiting(t, 1, 1)
+	var mismatch *SnapshotSizeMismatchError
+	if !errors.As(f.cb.rejectedCauses[0], &mismatch) {
+		t.Fatalf("reported cause = %v, want *SnapshotSizeMismatchError", f.cb.rejectedCauses[0])
+	}
+}
+
+// TestRecoveryRedrive_ArtifactRestoredDuringSealedWait: a rejection ends the
+// wait and keeps its count; once the artifact is back the recovery waits
+// again, logged as a new wait, and runs after the unseal.
+func TestRecoveryRedrive_ArtifactRestoredDuringSealedWait(t *testing.T) {
+	barrier := newTestBarrier(3)
+	f := newSealedRedriveFixture(t, barrier, barrier, false)
+	f.setSealed(barrier, true)
+	f.attempts(t, 2)
+	path := filepath.Join(f.recorded(nil).Filepath, snapshotDataFile)
+	if err := os.Rename(path, path+".away"); err != nil {
+		t.Fatal(err)
+	}
+	f.attempts(t, 2)
+	f.requireWaiting(t, 2, 1)
+
+	if err := os.Rename(path+".away", path); err != nil {
+		t.Fatal(err)
+	}
+	f.attempts(t, 2*maxRecoveryAttempts)
+	f.requireWaiting(t, 2, 2)
+	if n := redriveContractRejected(f.node); n != 2 {
+		t.Fatalf("%d rejected attempts counted, want 2", n)
+	}
+
+	f.setSealed(barrier, false)
+	f.attempt(t)
+	f.requireRecovered(t)
 }
 
 // sealOnDecryptBarrier is sealed by the decryption of a frame while arm is
