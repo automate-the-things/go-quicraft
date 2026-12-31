@@ -24,6 +24,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -203,9 +204,12 @@ func (h *Host) sameDirectory(a, b string) (bool, error) {
 // holds the recorded snapshot with the checks a start makes and with the
 // same content as the original (ErrRelocateStale if not; ErrInvalidOperation
 // if the original is gone), waits for an epoch purge in progress, flushes
-// the copy and every new directory above it, and then writes one durable log record that
-// changes the recorded DataDir and snapshot path together. A crash leaves
-// either the old or the new directory recorded, never both.
+// the copy, every new directory above it and, where the new path passes
+// symbolic links, the directories that hold the links and those above their
+// targets, and then writes one durable log record that changes the recorded
+// DataDir and snapshot path together. A directory that cannot be flushed
+// refuses the call. A crash leaves either the old or the new directory
+// recorded, never both.
 //
 // The call is a no-op (Changed false) when the replica never started on
 // this host, or when the records already name dataDir and its tree, so it
@@ -215,10 +219,10 @@ func (h *Host) sameDirectory(a, b string) (bool, error) {
 // refused, as are a retired one, a pending RemoveData, a running import, a
 // relative dataDir, a missing dataDir, old and new trees or roots (the
 // DataDir, or with none the NodeHostDir) that lie one inside the other, one
-// snapshot tree under two roots, and a new tree that links to an old root, into
-// it or through it. Directories are compared by name and on disk, so a symbolic link does not
-// hide one; a second name of the old root itself is accepted, and then there
-// is no old directory to remove.
+// snapshot tree under two roots, and a new tree that links to an old root,
+// into it or through it. Directories are compared by name and on disk, so a
+// symbolic link does not hide one; a second name of the old root itself is
+// accepted, and then there is no old directory to remove.
 func (h *Host) RelocateReplica(shardID, replicaID uint64, dataDir string) (RelocateResult, error) {
 	h.admitMu.RLock()
 	if h.closed.Load() {
@@ -294,6 +298,17 @@ type relocatePlan struct {
 // refuse returns the RelocateReplicaError for the plan's replica.
 func (p *relocatePlan) refuse(op, path string, err error) error {
 	return &RelocateReplicaError{ShardID: p.shardID, ReplicaID: p.replicaID, Op: op, Path: path, Err: err}
+}
+
+// livePaths returns the paths the replica runs on after the switch: its new
+// replica directory and the files of its recorded snapshot in the new tree.
+// newSnapshotDir is where that snapshot lies there, "" without one.
+func (p *relocatePlan) livePaths(newSnapshotDir string) []string {
+	live := []string{p.newReplicaDir}
+	if newSnapshotDir != "" {
+		live = append(live, filepath.Join(newSnapshotDir, "snapshot.dat"), filepath.Join(newSnapshotDir, "snapshot.meta"))
+	}
+	return live
 }
 
 // checkRelocateArguments refuses a loaded or retired replica, a pending
@@ -425,10 +440,7 @@ func (h *Host) checkRelocateTrees(p *relocatePlan, newRoot, newSnapshotDir strin
 			return nil
 		}
 	}
-	live := []string{p.newReplicaDir}
-	if newSnapshotDir != "" {
-		live = append(live, filepath.Join(newSnapshotDir, "snapshot.dat"), filepath.Join(newSnapshotDir, "snapshot.meta"))
-	}
+	live := p.livePaths(newSnapshotDir)
 	if err := h.checkOldRoot(p, p.oldRoot(), oldTree, newRoot, newTree, live); err != nil || !p.hasBoot {
 		return err
 	}
@@ -730,6 +742,12 @@ func (h *Host) applyRelocate(p *relocatePlan, result RelocateResult) (RelocateRe
 		}
 	}
 
+	// The flushes above go by the text of the paths. Where a path passes a
+	// link, the entry of the link and the way to its target count too.
+	if dir, err := syncLinkedDirectories(h.snapshotFsys(), p.livePaths(newSnapshotPath)); err != nil {
+		return RelocateResult{}, p.refuse("sync directories of a linked path", dir, err)
+	}
+
 	// The switch: one record, flushed, changes both paths.
 	if err := h.logdb.RelocateNode(p.shardID, p.replicaID, p.dataDir, newSnapshotPath); err != nil {
 		return RelocateResult{}, err
@@ -825,11 +843,44 @@ func (h *Host) checkRelocatedSnapshot(shardID, replicaID uint64, snapshotDir, ro
 	return nil
 }
 
-// syncRelocateAncestors syncs every directory above root, deepest first, up
-// to and including the deepest one that also holds oldRoot, or up to the
-// filesystem root when oldRoot is "". The original tree the records name
-// exists durably before the call, so that shared directory's entry is durable
-// and the chain below it is complete. NodeHostDir is no such anchor: without
+// syncLinkedDirectories syncs the directories on the way to paths that a walk
+// by the text of the path misses or reaches only through a link: for each path
+// with a symbolic link, every directory lookupDirectories meets from the one
+// that holds the first link on, the last first and each once. They hold the
+// entry of every link and of every directory on the way to its target, up to
+// the filesystem root for an absolute target. None is left out because the old
+// path passes it too: nothing shows that the entry of a link in the old path
+// was ever flushed. The directories before the first link are those
+// syncRelocateAncestors handles. A path without links needs no sync here. It
+// returns the directory whose sync failed, or the path that could not be
+// followed.
+func syncLinkedDirectories(fsys snapshotFS, paths []string) (string, error) {
+	synced := make(map[string]bool)
+	for _, path := range paths {
+		_, linked, err := lookupDirectories(path)
+		if err != nil {
+			return path, err
+		}
+		for _, dir := range slices.Backward(linked) {
+			if synced[dir] {
+				continue
+			}
+			if err := syncDir(fsys, dir); err != nil {
+				return dir, err
+			}
+			synced[dir] = true
+		}
+	}
+	return "", nil
+}
+
+// syncRelocateAncestors syncs every directory above root by the text of its
+// path, deepest first, up to and including the deepest one that also holds
+// oldRoot, or up to the filesystem root when oldRoot is "". What it leaves out
+// are the directories above that shared one: the original tree the records
+// name exists durably before the call and is reached through the same entries.
+// That holds for plain directories only; from the first symbolic link of the
+// new path on, syncLinkedDirectories leaves nothing out. NodeHostDir is no such anchor: without
 // a DataDir the new root is a NodeHostDir copied just before the host opened.
 // It returns the directory whose sync failed.
 func syncRelocateAncestors(fsys snapshotFS, root, oldRoot string) (string, error) {
