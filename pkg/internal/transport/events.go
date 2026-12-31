@@ -24,9 +24,10 @@ import (
 
 // User code on the transport's own goroutines
 //
-// The transport runs user code at three kinds of point: a slog handler (any
-// log call), an EventListener callback or revocation notification, and a
-// MetricsCollector. None of it may stand between a state advance — a
+// The transport runs user code at four kinds of point: a slog handler (any
+// log call), an EventListener callback or revocation notification, a
+// MetricsCollector, and the peer-verification hook, which callPeerHook runs
+// on a goroutine of its own. None of it may stand between a state advance — a
 // connection accepted, a slot or budget taken, a connection found dead or
 // revoked, a stream released — and the cleanup or hand-off that settles it,
 // because a panic or runtime.Goexit there skips the settlement. The rule is

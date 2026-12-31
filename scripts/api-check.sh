@@ -3,7 +3,7 @@
 
 set -eu
 
-cd "$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+cd "$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
 root=$(pwd)
 
 GOWORK=off
@@ -19,6 +19,33 @@ fail() {
 command -v go >/dev/null 2>&1 || fail "no go toolchain on PATH; refusing to report a pass"
 command -v git >/dev/null 2>&1 || fail "no git on PATH; refusing to report a pass"
 
+# check_version fails unless $2, the value of $1, is a semantic version without
+# its leading v. The rules below read a version by its text, so a malformed one
+# must not reach them. The case also refuses a newline, which grep cannot see.
+check_version() {
+	n='(0|[1-9][0-9]*)'
+	pre='(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
+	id='[0-9A-Za-z-]+'
+	case $2 in
+	*[!0-9A-Za-z.+-]*) ;;
+	*) printf '%s\n' "$2" | LC_ALL=C grep -Eq "^$n\\.$n\\.$n(-$pre(\\.$pre)*)?(\\+$id(\\.$id)*)?\$" && return 0 ;;
+	esac
+	fail "$1 is not MAJOR.MINOR.PATCH with an optional pre-release or build part"
+}
+
+[ -f VERSION ] || fail "no VERSION file"
+version=$(cat VERSION) || fail "cannot read VERSION"
+version=${version#v}
+check_version "VERSION '$version'" "$version"
+# The substitution above drops NUL bytes and every newline at the end, so the
+# file itself is read for what is in it beside the version: one newline or
+# nothing.
+rest=$(LC_ALL=C tr -d '0-9A-Za-z.+-' <VERSION | od -An -v -tx1 | tr -d ' \n')
+case $rest in
+'' | 0a) ;;
+*) fail "VERSION is not one line: it holds a NUL byte or more than one newline" ;;
+esac
+
 base=${API_BASE:-}
 if [ -z "$base" ]; then
 	# v1.0.N-alpha tags are cut automatically from main, so one of them already
@@ -33,23 +60,16 @@ if [ -z "$base" ]; then
 	echo "api-check: no release tag (v*) is reachable from HEAD; there is no released API to compare against"
 	exit 0
 fi
-git rev-parse -q --verify "$base^{commit}" >/dev/null 2>&1 || fail "base $base is not a commit"
+check_version "base '$base'" "${base#v}"
+# Only a tag is a released API. show-ref takes the exact ref name, where
+# rev-parse would also find a branch.
+base_ref=refs/tags/$base
+git show-ref --verify --quiet "$base_ref" || fail "base $base is not a tag"
+git rev-parse -q --verify "$base_ref^{commit}" >/dev/null 2>&1 || fail "base $base is not the tag of a commit"
 
-[ -f VERSION ] || fail "no VERSION file"
-version=$(tr -d ' \t\r\n' <VERSION)
-version=${version#v}
-
-# major prints the MAJOR of a vMAJOR.MINOR.PATCH[-pre] string.
-major() {
-	m=${1#v}
-	m=${m%%.*}
-	case $m in
-	'' | *[!0-9]*) fail "cannot read a major version from '$1'" ;;
-	esac
-	echo "$m"
-}
-base_major=$(major "$base")
-new_major=$(major "$version")
+base_major=${base#v}
+base_major=${base_major%%.*}
+new_major=${version%%.*}
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT INT TERM
@@ -62,7 +82,7 @@ else
 fi
 
 mkdir "$tmp/base"
-git archive --format=tar "$base" | tar -x -C "$tmp/base" || fail "cannot extract $base"
+git archive --format=tar "$base_ref" | tar -x -C "$tmp/base" || fail "cannot extract $base"
 
 # public_packages lists the module's public packages, one import path a line.
 # It returns non-zero when go list fails. The explicit return is needed: set -e
@@ -107,35 +127,41 @@ done
 
 cd "$root"
 
-# An approved change: during the first pre-release cycle of a major, while
-# VERSION is MAJOR.0.0-pre and the base a pre-release of that same MAJOR.0.0,
-# a line "<base> <package> <apidiff line>" in the tracked list
-# scripts/api-approved.txt lets that one
-# change pass against that one base. A stable base or a final release honours
-# no entry. An entry for this base that apidiff does not report fails, even
-# when nothing is reported, so the list never outlives the change it names.
+# The exported API is stable from v1.1.0, the first stable version. While
+# VERSION and the base are both pre-releases of a version up to v1.1.0, every
+# incompatible change is printed and passes. In every other case one fails,
+# unless VERSION is a new major or the change is approved.
+# An approved change is a line "<base> <package> <apidiff line>" in the tracked
+# list scripts/api-approved.txt: it lets that one change pass against that one
+# base.
+# An entry for this base that apidiff does not report fails, whatever VERSION
+# is and even when nothing is reported, so the list never outlives the change
+# it names.
 # Only the tracked list is read, so an approval is always a reviewed change
 # to the tree, never a setting of the environment the check runs in.
 approved=scripts/api-approved.txt
-initial_prerelease=0
-case $version in
-"$base_major.0.0-"*)
-	case ${base#v} in
-	"$base_major.0.0-"*) initial_prerelease=1 ;;
+
+# before_first_stable succeeds when $1 is a pre-release of 0.x.y, 1.0.x or
+# 1.1.0.
+before_first_stable() {
+	core=${1%%-*}
+	case $1 in
+	"$core-"?*) ;;
+	*) return 1 ;;
 	esac
-	;;
-esac
+	case $core in
+	*+*) return 1 ;;
+	0.*.* | 1.0.* | 1.1.0) return 0 ;;
+	esac
+	return 1
+}
 awk '/^- /{print pkg " " $0; next} {pkg=$0}' "$report" | sort -u >"$tmp/changes"
-: >"$tmp/allowed"
-if [ "$initial_prerelease" -eq 1 ]; then
-	if [ -f "$approved" ]; then
-		awk -v b="$base" '$1 == b {sub(/^[^ ]+ /, ""); print}' "$approved" | sort -u >"$tmp/allowed"
-	fi
-elif [ "$incompatible" -ne 0 ] && [ -f "$approved" ] && [ -s "$approved" ]; then
-	echo "api-check: VERSION $version against $base is not in the first pre-release cycle of a major, so $approved is not honoured"
+: >"$tmp/listed"
+if [ -f "$approved" ]; then
+	awk -v b="$base" '$1 == b {sub(/^[^ ]+ /, ""); print}' "$approved" | sort -u >"$tmp/listed"
 fi
-comm -23 "$tmp/changes" "$tmp/allowed" >"$tmp/unapproved"
-comm -13 "$tmp/changes" "$tmp/allowed" >"$tmp/stale"
+comm -23 "$tmp/changes" "$tmp/listed" >"$tmp/unapproved"
+comm -13 "$tmp/changes" "$tmp/listed" >"$tmp/stale"
 if [ -s "$tmp/stale" ]; then
 	echo "api-check: FAIL: $approved approves changes against $base that are not reported; remove them:" >&2
 	cat "$tmp/stale" >&2
@@ -157,11 +183,15 @@ if [ "$new_major" -gt "$base_major" ]; then
 	echo "api-check: VERSION $version is a new major over $base, so these are permitted"
 	exit 0
 fi
+if before_first_stable "$version" && before_first_stable "${base#v}"; then
+	echo "api-check: VERSION $version and the base $base are both pre-releases of a version up to v1.1.0, so these are reported and do not fail"
+	exit 0
+fi
 if [ ! -s "$tmp/unapproved" ]; then
 	echo "api-check: every incompatible change since $base is approved in $approved"
 	exit 0
 fi
 echo "api-check: not approved:"
 cat "$tmp/unapproved"
-echo "api-check: FAIL: an incompatible change after v1.0.0 needs a new major; VERSION is $version and the base is $base" >&2
+echo "api-check: FAIL: an incompatible change needs a new major or an approval in $approved; VERSION is $version and the base is $base" >&2
 exit 1

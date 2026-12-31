@@ -125,7 +125,7 @@ func manyShardsCompare(ctx context.Context, shardID uint64, got, want []manyShar
 // manyShardsRecord reads a shard's applied sequence through a linearizable read.
 func manyShardsRecord(ctx context.Context, t *testing.T, h *Host, shardID uint64) []manyShardsApplied {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, mustSucceedLimit)
 	defer cancel()
 	// A leader known right after a restart may not have committed an entry
 	// in its term yet; its read index clears on its own, so retry the
@@ -176,14 +176,14 @@ func manyShardsStartAll(ctx context.Context, t *testing.T, h *Host, addr string)
 		}
 	}
 	for id := uint64(1); id <= manyShardsCount; id++ {
-		waitForLeader(t, h, id)
+		waitForReadyLeader(t, h, id)
 	}
 }
 
 // manyShardsPropose proposes cmd to a shard and returns what the shard must
 // record for it: the command at the index its result reports.
 func manyShardsPropose(ctx context.Context, h *Host, shardID uint64, cmd []byte) (manyShardsApplied, error) {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, mustSucceedLimit)
 	defer cancel()
 	res, err := h.SyncPropose(ctx, shardID, cmd)
 	if err != nil {
@@ -246,6 +246,8 @@ func newManyShardsHost(t *testing.T, cfg config.HostConfig) *Host {
 func TestHost_ManyShards_IsolatedStopAndRestart(t *testing.T) {
 	ctx := context.Background()
 	cfg := testHostConfig(t)
+	// (d) needs a clean Close of two hundred shards, not a fast one.
+	cfg.ShutdownTimeout = mustSucceedLimit
 	h := newManyShardsHost(t, cfg)
 	closed := false
 	t.Cleanup(func() {

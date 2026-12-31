@@ -110,8 +110,8 @@ func TestTypedErrorContracts(t *testing.T) {
 		},
 		{
 			name:   "dial error",
-			err:    &DialError{Target: "192.168.1.1:9999", Err: refused},
-			wants:  []string{"dial", "192.168.1.1:9999", "connection refused"},
+			err:    &DialError{Target: "192.0.2.1:9999", Err: refused},
+			wants:  []string{"dial", "192.0.2.1:9999", "connection refused"},
 			unwrap: refused,
 		},
 		{
@@ -163,7 +163,7 @@ func TestTypedErrorContracts(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 // TestSnapshotAbortErrors_SentinelIdentity pins the errors.Is contract for the
-// typed abort errors. Callers (and the receive-side rejection accounting)
+// typed abort errors. Callers
 // distinguish an abort reason by matching the sentinel, not by string: an
 // error whose Is does not report its own sentinel would be silently
 // misclassified, and one that matched a FOREIGN sentinel would send the caller

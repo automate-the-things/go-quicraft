@@ -721,8 +721,6 @@ const (
 	// PeerVerificationRefusedByPeer: the peer closed the connection because
 	// it refused this node's proof.
 	PeerVerificationRefusedByPeer = transport.PeerVerificationRefusedByPeer
-	// PeerVerificationZeroRTT: the connection used 0-RTT.
-	PeerVerificationZeroRTT = transport.PeerVerificationZeroRTT
 	// PeerVerificationNoBinding: the connection's TLS state gave no exporter
 	// value or no verified peer chain.
 	PeerVerificationNoBinding = transport.PeerVerificationNoBinding

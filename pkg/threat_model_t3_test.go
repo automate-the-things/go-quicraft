@@ -11,7 +11,7 @@ import (
 )
 
 // t3Posture is one at-rest posture of docs/threat-model.md T3 and what that
-// threat model says each storage path and each export path holds under it.
+// threat model says the write-ahead log and the stored snapshot hold under it.
 type t3Posture struct {
 	name string
 	opt  func(t *testing.T) HostOption

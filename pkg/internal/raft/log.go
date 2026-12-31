@@ -142,8 +142,9 @@ type raftLog struct {
 	// It is exact, not a bound like confChangeIndex: maintained by
 	// noteConfigChanges as entries enter the log, trimmed by dropPendingAbove
 	// when a conflicting append truncates them, cleared by restore, and seeded
-	// from the recovered UNCOMMITTED tail by newRaftLog. Keyed by index rather
-	// than by replica so that truncating a later entry for a replica leaves an
+	// by seedPendingAdds on the first PublishPendingConfig, from the recovered
+	// committed-but-unfolded stretch (up to pendingSeedBudget) and the
+	// uncommitted tail. Keyed by index rather than by replica so that truncating a later entry for a replica leaves an
 	// earlier surviving entry for the same replica in force; the reader takes
 	// the highest surviving index per replica above the applied configuration.
 	//
@@ -162,6 +163,10 @@ type raftLog struct {
 	// pendingSeeded records that seedPendingAdds has classified the recovered
 	// log once; see PublishPendingConfig.
 	pendingSeeded bool
+
+	// latest is the latest configuration in this log, kept by Peer; nil on a
+	// raft without one. append reports every entry to it.
+	latest *latestConfig
 
 	// recoveryClamp records the clamp newRaftLog applied to a recovered
 	// commit index ahead of the log; zero when none was applied.
@@ -209,7 +214,16 @@ func (c RecoveryClamp) EmptyLog() bool {
 type pendingAdd struct {
 	replicaID uint64
 	identity  string
-	remove    bool
+	// address is the network address the entry gives the replica. An add
+	// without an identity has one too; the receive gate ignores that add.
+	address string
+	remove  bool
+}
+
+// PendingAddress is the address the log entry at Index gives a replica.
+type PendingAddress struct {
+	Address string
+	Index   uint64
 }
 
 // pendingView is the pending configuration resolved above an applied
@@ -220,12 +234,15 @@ type pendingAdd struct {
 type pendingView struct {
 	adds    map[uint64]string
 	removed map[uint64]string
+	// addresses is, per replica, the address of its highest surviving add. A
+	// removal does not change it: an address goes when the removal commits.
+	addresses map[uint64]PendingAddress
 }
 
 // noteConfigChanges raises confChangeIndex to cover any config-carrying entry in
 // the batch — an incremental EntryConfigChange or the bootstrap
 // EntryInitialMembership, both of which define membership — and records in
-// pendingAdds every member such an entry admits with a node identity. The type
+// pendingAdds every member such an entry adds, with its identity and address. The type
 // mask is required: a compressed entry carries proto.EntryCompressFlag
 // alongside its base type.
 //
@@ -241,11 +258,14 @@ type pendingView struct {
 // A payload that does not decode is skipped here and refused where it matters:
 // the propose-time gate never appends one, and the apply path faults the shard
 // on it. Recording nothing for it is the safe direction.
-func (l *raftLog) noteConfigChanges(entries []proto.Entry) {
+//
+// It reports whether the batch holds a config-carrying entry.
+func (l *raftLog) noteConfigChanges(entries []proto.Entry) (found bool) {
 	for i := range entries {
 		e := &entries[i]
 		switch e.Type & proto.EntryTypeMask {
 		case proto.EntryConfigChange:
+			found = true
 			if e.Index > l.confChangeIndex {
 				l.confChangeIndex = e.Index
 			}
@@ -255,13 +275,12 @@ func (l *raftLog) noteConfigChanges(entries []proto.Entry) {
 			}
 			switch cc.Type {
 			case proto.AddNode, proto.AddNonVoting, proto.AddWitness:
-				if cc.NodeIdentity != "" {
-					l.recordPendingAdd(cc.ReplicaID, cc.NodeIdentity, e.Index)
-				}
+				l.recordPendingAdd(cc.ReplicaID, cc.NodeIdentity, cc.Address, e.Index)
 			case proto.RemoveNode:
 				l.recordPendingRemoval(cc.ReplicaID, e.Index)
 			}
 		case proto.EntryInitialMembership:
+			found = true
 			if e.Index > l.confChangeIndex {
 				l.confChangeIndex = e.Index
 			}
@@ -274,30 +293,26 @@ func (l *raftLog) noteConfigChanges(entries []proto.Entry) {
 			// entry could name an ID no role holds; recording it would
 			// authorize that keypair under an arbitrary replica ID until the
 			// entry applied.
-			for id, identity := range ms.Identities {
-				if identity == "" {
-					continue
+			for _, role := range []map[uint64]string{ms.Addresses, ms.Observers, ms.Witnesses} {
+				for id, address := range role {
+					l.recordPendingAdd(id, ms.Identities[id], address, e.Index)
 				}
-				if _, ok := ms.Addresses[id]; !ok {
-					if _, ok := ms.Observers[id]; !ok {
-						if _, ok := ms.Witnesses[id]; !ok {
-							continue
-						}
-					}
-				}
-				l.recordPendingAdd(id, identity, e.Index)
 			}
 		}
 	}
+	return found
 }
 
-// recordPendingAdd records that the entry at index admits replicaID with
-// identity.
-func (l *raftLog) recordPendingAdd(replicaID uint64, identity string, index uint64) {
+// recordPendingAdd records that the entry at index adds replicaID with identity
+// at address. An add with neither has nothing to publish.
+func (l *raftLog) recordPendingAdd(replicaID uint64, identity, address string, index uint64) {
+	if identity == "" && address == "" {
+		return
+	}
 	if l.pendingAdds == nil {
 		l.pendingAdds = make(map[uint64][]pendingAdd)
 	}
-	l.pendingAdds[index] = append(l.pendingAdds[index], pendingAdd{replicaID: replicaID, identity: identity})
+	l.pendingAdds[index] = append(l.pendingAdds[index], pendingAdd{replicaID: replicaID, identity: identity, address: address})
 	l.pendingVersion++
 }
 
@@ -385,6 +400,15 @@ func (l *raftLog) pendingIdentities(applied uint64) *pendingView {
 				view.removed[change.replicaID] = identity
 				continue
 			}
+			if change.address != "" {
+				if view.addresses == nil {
+					view.addresses = make(map[uint64]PendingAddress)
+				}
+				view.addresses[change.replicaID] = PendingAddress{Address: change.address, Index: at}
+			}
+			if change.identity == "" {
+				continue
+			}
 			if view.adds == nil {
 				view.adds = make(map[uint64]string)
 			}
@@ -394,7 +418,7 @@ func (l *raftLog) pendingIdentities(applied uint64) *pendingView {
 			}
 		}
 	}
-	if view.adds == nil && view.removed == nil {
+	if view.adds == nil && view.removed == nil && view.addresses == nil {
 		return nil
 	}
 	return view
@@ -411,8 +435,8 @@ func (l *raftLog) clearPendingAdds() {
 }
 
 // pendingSeedBudget bounds the bytes seedPendingAdds reads from the COMMITTED
-// tail at construction. The read blocks StartShard, and a shard that never
-// snapshots has a committed tail that is its whole log; reading all of it on
+// tail on the first PublishPendingConfig. The read blocks StartShard, and a
+// shard that never snapshots has a committed tail that is its whole log; reading all of it on
 // every restart is the StartShard-latency regression
 // reconstructShardMembership was rewritten to avoid. Within the budget the
 // restart gate is exactly as wide as it was before the restart; past it the
@@ -421,8 +445,8 @@ func (l *raftLog) clearPendingAdds() {
 var pendingSeedBudget uint64 = 64 << 20
 
 // seedPendingAdds classifies the recovered log above the FOLDED configuration
-// once, at construction, so the receive gate admits after the restart what it
-// admitted before it: every config change this replica holds that the
+// once, on the first PublishPendingConfig, so the receive gate admits after
+// the restart what it admitted before it: every config change this replica holds that the
 // configuration it applied does not yet reflect.
 //
 // Two stretches of the log qualify. The uncommitted tail (committed,
@@ -479,9 +503,7 @@ func (l *raftLog) seedPendingAdds(applied uint64, logger *slog.Logger) {
 			break
 		}
 		l.noteConfigChanges(entries)
-		for i := range entries {
-			read += uint64(entries[i].Size())
-		}
+		read += getEntrySliceInMemSize(entries)
 		next = entries[len(entries)-1].Index + 1
 	}
 	// The uncommitted tail, whole.
@@ -695,12 +717,8 @@ func (l *raftLog) lastTerm() (uint64, bool) {
 // term returns the term at the given index. Checks in-memory first,
 // then falls back to LogDB.
 //
-// Errors from the LogDB layer (logdb.ErrCompacted, logdb.ErrUnavailable)
-// are translated to raft-package sentinels so that all callers within the
-// raft package see a single, consistent error type. Without this
-// translation, getConflictIndex and tryCommit fail to recognize compacted
-// entries from the real LogReader and produce false conflicts or missed
-// commits.
+// Errors from the LogDB layer (logdb.ErrCompacted, logdb.ErrUnavailable) are
+// returned unchanged; callers match them with errors.Is.
 //
 // The LogDB fallback is bounded ABOVE by lastIndex(), because the LogReader is
 // not authoritative there and lags in the unsafe direction. A conflicting
@@ -1019,8 +1037,9 @@ func (l *raftLog) append(entries []proto.Entry) uint64 {
 	// Every path that puts an entry into the log runs through here (leader
 	// propose, follower append via tryAppend, the leadership no-op), so this
 	// is the one place that has to notice a config change.
-	l.noteConfigChanges(entries)
+	hasConfig := l.noteConfigChanges(entries)
 	l.inmem.merge(entries)
+	l.latest.appended(entries, hasConfig)
 	return l.lastIndex()
 }
 

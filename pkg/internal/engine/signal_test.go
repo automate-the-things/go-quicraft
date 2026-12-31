@@ -196,7 +196,7 @@ func BenchmarkWorkSignal_Notify(b *testing.B) {
 	const numWorkers = 8
 	ws := NewWorkSignal(numWorkers)
 
-	// Drain channels in background so Notify doesn't block.
+	// Drain channels in background so Notify also takes its send path.
 	done := make(chan struct{})
 	go func() {
 		defer close(done)

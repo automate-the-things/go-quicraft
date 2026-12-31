@@ -26,9 +26,17 @@ The only command-line surface this feature has:
 | `make test-seal` | `go test ./pkg/seal/...` | the unit suite |
 | `make bench-seal` | benchmarks in `./pkg/seal/...` | throughput of the data path |
 | `make fuzz-seal` | the four `FuzzBarrier*` targets | decode robustness, and that `Decrypt` stays non-discriminating |
-| `make build-fips` | `go build` (± `-tags fips`) under `GOFIPS140=v1.0.0` | only that the tree compiles. `./...` names many packages, so no binary is written, and `GOFIPS140` alone never runs a cryptographic operation. Not a compliance gate. |
-| `make verify-fips` | `GOFIPS140=latest GODEBUG=fips140=only go test -tags fips` over every package except `pkg/internal/transport/revocation/...` | everything inside the FIPS boundary, the QUIC transport included, runs under approved-only enforcement |
-| `make verify-fips-exempt` | `GOFIPS140=latest GODEBUG=fips140=on go test -tags fips` over exactly `pkg/internal/transport/revocation/...` | the excluded tree is still gated, at `on` rather than `only` |
+| `make build-fips` | `go build` (± `-tags fips`) under `GOFIPS140=v1.26.0`, then `latest` | only that the tree compiles. `./...` names many packages, so no binary is written, and `GOFIPS140` alone never runs a cryptographic operation. Not a compliance gate. |
+| `make verify-fips` | `GODEBUG=fips140=only go test -tags fips`, once with `GOFIPS140=v1.26.0` and once with `latest`, over every package except `pkg/internal/transport/revocation/...` | everything inside the FIPS boundary, the QUIC transport included, runs under approved-only enforcement |
+| `make verify-fips-exempt` | `GODEBUG=fips140=on go test -tags fips`, once with `GOFIPS140=v1.26.0` and once with `latest`, over exactly `pkg/internal/transport/revocation/...` | the excluded tree is still gated, at `on` rather than `only` |
+
+Built on the Go Cryptographic Module v1.26.0, NIST certificate 5581, run in its approved mode.
+That sentence describes the FIPS configuration these targets build and test. This library
+ships no FIPS artifact: the build settings of the application (`GOFIPS140`, `GODEBUG`)
+decide which module is linked and in which mode it runs.
+Sources: [NIST certificate 5581](https://csrc.nist.gov/projects/cryptographic-module-validation-program/certificate/5581)
+and the [Go FIPS 140-3 page](https://go.dev/doc/security/fips140), which names it as the
+certificate of module v1.26.0.
 
 Building a FIPS consumer:
 

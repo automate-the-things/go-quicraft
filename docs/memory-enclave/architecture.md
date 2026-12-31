@@ -1,6 +1,6 @@
 # Memory enclave: architecture
 
-> **Status: NORMATIVE** · Scope: go-quicraft's use of go-enclave protected memory · Last verified: 2026-12-23
+> **Status: NORMATIVE** · Scope: go-quicraft's use of go-enclave protected memory · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 ## The problem
@@ -55,7 +55,7 @@ locked memory.
 
 | Site | Type | Why |
 |---|---|---|
-| `Barrier.rootKey` | `Sealed` | opened on rotation, export, unseal and MAC restamp, not per frame |
+| `Barrier.rootKey` | `Sealed` | opened on rotation, export and MAC restamp, not per frame |
 | `Barrier.currentDEK`, `Barrier.deks[epoch]` | `Sealed` | never opened; encryption and decryption use the epoch's cached cipher |
 | `SoftwareStrategy.passphrase` | `Sealed` | read once per seal or unseal, held for the life of the strategy |
 | `seal.Credentials.Secret` | `Sealed` | the caller's passphrase, protected at the API boundary |

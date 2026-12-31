@@ -36,7 +36,8 @@ var (
 
 // imageHistoryProblems returns, for each step of job that runs
 // scripts/ci-image-history.sh, the variables its `if:` or `run:` reads that
-// no earlier step of the job writes to GITHUB_ENV and no env: block sets.
+// no earlier step of the job writes to GITHUB_ENV and no env: block of the
+// workflow, the job or an earlier step sets.
 // A guard on such a variable is always false, so the check never runs.
 func imageHistoryProblems(job, workflowEnv string) []string {
 	declared := map[string]bool{}
@@ -227,25 +228,29 @@ type suiteStep struct {
 
 // integrationSuiteProblems reports how an integration job's steps could run
 // the suite on an image the image-history check has not passed: no step
-// before the check builds a missing image, the check is skipped on some
-// condition other than a hosted runner (or has no id to key on), or the
-// suite step does not require the check's success off hosted runners.
+// before the check builds a missing image, the check's if: names a lease that
+// step does not record (or the check has no id to key on), the suite runs
+// before the check, the suite step does not require the check's success off
+// hosted runners, or the check reads the leased id and the suite does not run
+// that id.
 func integrationSuiteProblems(steps []suiteStep) []string {
 	var probs []string
 	check := -1
 	for i, s := range steps {
-		if strings.Contains(s.Run, "scripts/ci-image-history.sh") && strings.Contains(s.Run, "$IT_IMAGE") {
+		if strings.Contains(s.Run, "scripts/ci-image-history.sh") &&
+			(strings.Contains(s.Run, `"$IT_IMAGE"`) || strings.Contains(s.Run, `"$IT_LEASE_ID"`)) {
 			check = i
 			break
 		}
 	}
 	if check < 0 {
-		return []string{"no step runs scripts/ci-image-history.sh on $IT_IMAGE"}
+		return []string{"no step runs scripts/ci-image-history.sh on $IT_IMAGE or $IT_LEASE_ID"}
 	}
-	built := false
+	built, recorded := false, false
 	for _, s := range steps[:check] {
 		if strings.Contains(s.Run, "docker image inspect") && strings.Contains(s.Run, "make docker-build-it") {
 			built = true
+			recorded = strings.Contains(s.Run, `echo "IT_LEASE_ID=$id" >> "$GITHUB_ENV"`)
 		}
 	}
 	if !built {
@@ -256,7 +261,8 @@ func integrationSuiteProblems(steps []suiteStep) []string {
 	if c.ID == "" {
 		probs = append(probs, "the image-history check has no id for the suite to key on")
 	}
-	if strings.Contains(c.If, "IT_LEASE") {
+	byID := strings.Contains(c.Run, `"$IT_LEASE_ID"`)
+	if strings.Contains(c.If, "IT_LEASE") && (!byID || !recorded) {
 		probs = append(probs, "the image-history check is skipped when IT_LEASE is "+
 			"empty, so a missing image runs unchecked")
 	}
@@ -277,6 +283,12 @@ func integrationSuiteProblems(steps []suiteStep) []string {
 			!strings.Contains(cond, "runner.environment == 'github-hosted'") {
 			probs = append(probs, fmt.Sprintf("make integration-test's if: %q does not "+
 				"require the image-history check's success off hosted runners", cond))
+		}
+		run := steps[suite].Run
+		tag := strings.Index(run, `docker tag "$IT_LEASE_ID" "$IT_IMAGE"`)
+		if byID && (tag < 0 || tag > strings.Index(run, "make integration-test")) {
+			probs = append(probs, "make integration-test does not run the leased image "+
+				"the check read (docker tag \"$IT_LEASE_ID\" \"$IT_IMAGE\")")
 		}
 	}
 	return probs
@@ -314,6 +326,34 @@ func TestIntegrationSuiteRunsOnlyOnACheckedImage(t *testing.T) {
 	}
 	if p := integrationSuiteProblems(old); len(p) < 3 {
 		t.Errorf("the lease-keyed form was not fully reported: %v", p)
+	}
+
+	// The leased id: recorded by the step that builds a missing image, read
+	// by the check, and tagged as IT_IMAGE before the suite.
+	const lease = "docker image inspect \"$IT_IMAGE\" || make docker-build-it\n"
+	byID := func(leaseRun, suiteRun string) []suiteStep {
+		return []suiteStep{
+			{Name: "Lease the integration image", Run: leaseRun},
+			{Name: "Check", ID: "it-history", If: "${{ !cancelled() && env.IT_LEASE_ID != '' }}",
+				Run: "scripts/ci-image-history.sh \"$IT_LEASE_ID\""},
+			{Name: "make integration-test", Run: suiteRun,
+				If: "${{ success() && (runner.environment == 'github-hosted' || steps.it-history.outcome == 'success') }}"},
+		}
+	}
+	const record = "echo \"IT_LEASE_ID=$id\" >> \"$GITHUB_ENV\"\n"
+	const tag = "docker tag \"$IT_LEASE_ID\" \"$IT_IMAGE\"\n"
+	const suite = "make integration-test IT_IMAGE=\"$IT_IMAGE\"\n"
+	if p := integrationSuiteProblems(byID(lease+record, tag+suite)); len(p) != 0 {
+		t.Errorf("the form keyed on the leased id was reported: %v", p)
+	}
+	for name, steps := range map[string][]suiteStep{
+		"an id no step records":             byID(lease, tag+suite),
+		"a suite that does not tag the id":  byID(lease+record, suite),
+		"a suite that tags the id too late": byID(lease+record, suite+tag),
+	} {
+		if p := integrationSuiteProblems(steps); len(p) != 1 {
+			t.Errorf("%s: want one problem, got %v", name, p)
+		}
 	}
 }
 

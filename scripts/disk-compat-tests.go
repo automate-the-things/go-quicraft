@@ -37,8 +37,8 @@
 // of it, ends like the "#NN" suffix go test gives a repeated name (a parent's
 // generated suffix sits in the middle of a reported name). That the test checks the decoded
 // result is the test's own assertion, which a passing run proves it made.
-// Exit status 2 means the package could not be parsed or a decoding
-// subtest's name is ambiguous.
+// Exit status 2 means the arguments are wrong, the package could not be parsed
+// or a decoding test's name is ambiguous.
 package main
 
 import (
@@ -54,6 +54,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 func main() {
@@ -148,13 +149,14 @@ func compatTests(dir, kept string) ([]string, error) {
 }
 
 // isTestName reports whether name is a go test function name: Test followed
-// by nothing or by a character that is not a lower-case letter.
+// by nothing or by a rune that is not a lower-case letter ("Testé" is none).
 func isTestName(name string) bool {
 	rest, ok := strings.CutPrefix(name, "Test")
 	if !ok {
 		return false
 	}
-	return rest == "" || !(rest[0] >= 'a' && rest[0] <= 'z')
+	first, _ := utf8.DecodeRuneInString(rest)
+	return rest == "" || !unicode.IsLower(first)
 }
 
 // decodingTest is a test found to decode the kept bytes: chain holds the full
@@ -169,10 +171,12 @@ func (d decodingTest) full() string { return d.chain[len(d.chain)-1] }
 // decodingTests returns name, with above (the full names of the tests that
 // start it, outermost first) as its chain, when body, the body of the test or subtest
 // name, is a leaf that decodes kept itself (see the file comment), and the
-// decoding tests of every subtest body starts with a string literal name. It
-// fails when a '/'-separated part of such a subtest's own name ends like a
-// "#NN" suffix: "old#01/layout" is the name go test gives the child
-// "layout" of a repeated "old".
+// decoding tests of every subtest body starts with a string literal name and a
+// function literal body. It fails when a '/'-separated part of the own name of
+// such a subtest that is or starts a decoding test ends like a "#NN" suffix:
+// "old#01/layout" is the name go test gives the child
+// "layout" of a repeated "old". An empty name passes: only another empty name
+// or an explicit "#00" can take its "#00", and ambiguousName refuses both.
 func decodingTests(name string, above []string, body *ast.BlockStmt, kept string, rd readers, sc testScope) ([]decodingTest, error) {
 	chain := append(slices.Clip(above), name)
 	var names []decodingTest
@@ -203,7 +207,8 @@ func decodingTests(name string, above []string, body *ast.BlockStmt, kept string
 						walkErr = err
 						return false
 					}
-					if len(found) > 0 && slices.ContainsFunc(strings.Split(subtestName(sub), "/"), suffixed) {
+					// An empty name's own "#00" is no suffix of a repeated name.
+					if len(found) > 0 && sub != "" && slices.ContainsFunc(strings.Split(subtestName(sub), "/"), suffixed) {
 						walkErr = fmt.Errorf("%s, which reads %s, has a name part ending like the #NN suffix go test gives a repeated name: go test may report another subtest under that name", full, kept)
 						return false
 					}
@@ -386,8 +391,8 @@ func literalName(arg ast.Expr) (string, bool) {
 // as the same name, the one go test -v prints and the gate matches. A call
 // inside a loop or a function literal can run more than once, so it counts
 // twice. open lists the full names of the tests that start a subtest whose
-// name is not a string literal, or whose body is not a function literal: any
-// name under those can be reported at run time.
+// name is not a string literal, and of the subtests whose body is not a function
+// literal: any name under those can be reported at run time.
 //
 // The nesting is read from the source, so the test name is opened whenever
 // the source may not match the test a subtest runs under:
@@ -823,8 +828,8 @@ func testingImports(f *ast.File) testingPkg {
 	return tp
 }
 
-// isTestingT reports whether typ is *testing.T or testing.TB, the package
-// testing named as the file tp imports it.
+// isTestingT reports whether typ is testing.T, testing.TB or a pointer to
+// either, the package testing named as the file tp imports it.
 func isTestingT(typ ast.Expr, tp testingPkg) bool {
 	if star, ok := typ.(*ast.StarExpr); ok {
 		typ = star.X
@@ -896,7 +901,7 @@ func (fl tFlow) fieldHolders() map[string]bool {
 // handsT reports whether call can hand on a value that may hold a
 // *testing.T of the flow: an argument that may be one (see mayBeT), or a
 // receiver that may be one, or a called value that may be one (a stored
-// method value such as "f := h.Cleanup"). A call of a testing.TB method on
+// method value such as "f := h.Cleanup"). A call of a method of tbMethods on
 // a receiver proven to be a *testing.T (see onT) hands on only its
 // arguments that are not function literals: the method starts no subtest,
 // and the body of a literal (a t.Cleanup callback, or a literal called
@@ -929,7 +934,7 @@ func (fl tFlow) handsT(call *ast.CallExpr) bool {
 }
 
 // onT reports whether call selects a method of tbMethods on a receiver
-// proven to be a *testing.T: a name in aliases. The method
+// proven to be a *testing.T: a name in aliases, or a field tField accepts. The method
 // name alone proves nothing: a harness that holds a t may declare a Cleanup
 // or Helper of its own that starts a subtest.
 func (fl tFlow) onT(call *ast.CallExpr) bool {
@@ -971,8 +976,8 @@ var tbMethods = map[string]bool{
 // (a field, element, sub-range, dereference or type assertion), is a composite
 // literal or a call (a conversion, or a function that may return what it is
 // handed) with one in it, or is a function literal or any other expression
-// that names one. Only a literal, an operator's result, a name not in vals,
-// the result of a testing.TB method called on a proven *testing.T (see onT)
+// that names one. Only a literal, a binary operator's result, a name not in vals,
+// the result of a method of tbMethods called on a proven *testing.T (see onT)
 // and the result of a call fl.plain accepts are proven not to be.
 func (fl tFlow) mayBeT(e ast.Expr) bool {
 	switch e := e.(type) {
@@ -1026,7 +1031,7 @@ func namesT(n ast.Node, tVals map[string]bool) bool {
 
 // testingTAliases returns the names root binds that are proven to hold a
 // *testing.T: every binding of the name, in root and its
-// function literals, is a parameter of that type, a variable declared with
+// function literals, is a parameter or named result of that type, a variable declared with
 // that type, or the assignment of another such name ("tt := t", "var tt =
 // t", "tt = t"), to a fixed point. A name with any other binding (a
 // parameter or variable of another type, a range variable, a multi-value
@@ -1230,8 +1235,8 @@ func testingTValues(root ast.Node, tNames map[string]bool, tp testingPkg, plain 
 	return fl
 }
 
-// rootIdent returns the name e is a field, element, sub-range or dereference
-// of, or e itself when it is a name; nil otherwise.
+// rootIdent returns the name e is a field, element, sub-range, dereference or
+// unary operation of, or e itself when it is a name; nil otherwise.
 func rootIdent(e ast.Expr) *ast.Ident {
 	for {
 		switch x := e.(type) {
@@ -1262,8 +1267,8 @@ func rootIdent(e ast.Expr) *ast.Ident {
 // expression is read from (a field, element, sub-range, dereference, address
 // or type assertion of it), and those of the elements of a composite literal
 // and of the receiver and arguments of a call that is not proven plain (a
-// function may return what it is handed). A literal, an operator's result
-// and the result of a plain call or of a testing.TB method on a proven
+// function may return what it is handed). A literal, a binary operator's
+// result and the result of a plain call or of a method of tbMethods on a proven
 // *testing.T share none.
 func (fl tFlow) shareRoots(e ast.Expr) []string {
 	switch e := e.(type) {
@@ -1940,8 +1945,14 @@ func boundNames(fn ast.Node) map[string]bool {
 }
 
 // subtestName rewrites a t.Run name as package testing reports it: a space
-// becomes an underscore and a rune that is not printable is quoted.
+// becomes an underscore and a rune that is not printable is quoted. An empty
+// name is reported as "#00", the form an explicit "#00" beside it also has, so
+// the two count as one name. A second empty name, reported as "#01", counts as
+// a repeat of the first.
 func subtestName(s string) string {
+	if s == "" {
+		return "#00"
+	}
 	var b strings.Builder
 	for _, r := range s {
 		switch {
@@ -1957,7 +1968,7 @@ func subtestName(s string) string {
 	return b.String()
 }
 
-// tPtrField reports whether every declaration of the local struct type
+// tPtrField reports whether every declaration of the package's struct type
 // typeName declares field f as a *testing.T. A field so declared holds a
 // proven *testing.T or nil.
 func (d *pkgDecls) tPtrField(typeName, f string) bool {

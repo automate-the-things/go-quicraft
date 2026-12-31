@@ -100,9 +100,9 @@ def f(p, title="t", body="b"):
 
 # ---- B: the set in force -----------------------------------------------------------------------
 for value, want, warn in [
-    (None, "P0 P1", False),          # unset: nothing changes
-    ("", "P0 P1", False),            # blank, as GitHub gives an unset variable
-    ("   ", "P0 P1", False),
+    (None, "P0", False),             # unset: only a P0 blocks (v5.24.1)
+    ("", "P0", False),               # blank, as GitHub gives an unset variable
+    ("   ", "P0", False),
     ("P0", "P0", False),
     ("P0 P1", "P0 P1", False),
     ("P1  P0\tP1", "P0 P1", False),  # reordered, repeated, tabs
@@ -135,7 +135,8 @@ for bset, findings, want in [
 bad, _ = blocking("P7")
 check("D a bad value: a P1 still requests changes (fail closed)", decide(bad, [P1]) == "REQUEST_CHANGES")
 unset, _ = blocking(None)
-check("D unset: a P1 requests changes, as before v5.20.6", decide(unset, [P1]) == "REQUEST_CHANGES")
+check("D unset: a P1 is approved, a P0 requests changes (v5.24.1)",
+      decide(unset, [P1]) == "APPROVED" and decide(unset, [P0, P1]) == "REQUEST_CHANGES")
 
 # ---- M: the body -------------------------------------------------------------------------------
 def last(text):
@@ -143,7 +144,7 @@ def last(text):
 
 
 b = body("P0 P1", [P1, P2])
-check("M unset ('P0 P1'): the last line is unchanged", last(b) == "P0 and P1 request changes; P2 and P3 are advisory.", last(b))
+check("M 'P0 P1': the last line is unchanged", last(b) == "P0 and P1 request changes; P2 and P3 are advisory.", last(b))
 check("M 'P0 P1', a P1: Request changes, no tracked line", "## Codex review: Request changes" in b and "codex-review:tracked" not in b)
 b = body("P0", [P1, f("P1", "second", "line one\nline two"), P2])
 check("M 'P0': the last line", last(b) == "P0 requests changes; P1 is tracked as an issue and gates the row; P2 and P3 are advisory.", last(b))

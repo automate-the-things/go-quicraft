@@ -8,9 +8,10 @@ import (
 	"sync"
 )
 
-// bumpable reports whether -bump moves this finding: a require behind its
-// latest, with no reason comment, past the fresh window, looked up, used,
-// and not a fork onto another module path.
+// bumpable reports whether -bump acts on this finding: a require or replace
+// behind its latest, with no reason comment, past the fresh window, looked
+// up, used, and not a fork onto another module path. bumpModule moves the
+// require and prints the replace as a hand edit.
 func bumpable(f finding) bool {
 	d := f.Dep
 	return f.Lookup == nil && !f.Unused && f.Behind && !f.Fresh &&

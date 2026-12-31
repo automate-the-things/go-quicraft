@@ -45,8 +45,9 @@ const (
 
 	// DefaultProposeTimeout is the ceiling on one batch's SyncPropose. It is
 	// generous — a propose that has to wait out an election legitimately takes
-	// seconds — but finite: an unbounded propose stalls that shard's later
-	// batches and wedges Close (see proposeContext).
+	// seconds — but finite: an unbounded propose pins that shard's worker,
+	// holds up that shard's later batches and wedges Close, because the flush
+	// loop waits for every shard worker before it exits (see proposeContext).
 	DefaultProposeTimeout = 30 * time.Second
 
 	// DefaultMaxBatchBytes is the maximum encoded size of one flushed batch.
@@ -93,12 +94,13 @@ type proposal struct {
 // Config configures the batch aggregator.
 type Config struct {
 	// MaxBatchSize is the maximum number of proposals that can be
-	// accumulated before a flush is triggered.
+	// accumulated before a flush is triggered. The final drain in Close
+	// does not apply it: only MaxBatchBytes bounds those batches.
 	MaxBatchSize int
 
 	// MaxBatchBytes is the maximum ENCODED size of the accumulated batch. A
 	// proposal that would push the batch past it triggers a flush first, so
-	// the batch handed to the proposer never exceeds it and an oversized
+	// a batch of more than one proposal never exceeds it and an oversized
 	// proposal ends up alone in its own batch instead of poisoning the
 	// unrelated commands batched with it. See DefaultMaxBatchBytes.
 	//
@@ -111,13 +113,14 @@ type Config struct {
 	// FlushInterval is the maximum duration between batch flushes.
 	FlushInterval time.Duration
 
-	// QueueSize is the capacity of the proposal channel.
+	// QueueSize is the capacity of the proposal channel. It is also the
+	// maximum number of proposals one shard may have waiting for a result.
 	QueueSize int
 
 	// ProposeTimeout is the CEILING on a single batch's SyncPropose. A batch
 	// is proposed under min(latest live caller deadline, ProposeTimeout): the
-	// aggregator never proposes for longer than this, and never cuts a caller
-	// short of its own deadline. See proposeContext.
+	// aggregator never proposes for longer than this, and within that ceiling
+	// never cuts a caller short of its own deadline. See proposeContext.
 	ProposeTimeout time.Duration
 }
 
@@ -179,10 +182,10 @@ func WithRegistry(reg prometheus.Registerer) Option {
 // aggregatorMetrics holds all Prometheus metrics for the aggregator.
 //
 // Cardinality policy: the library targets 10K+ shards, so the per-shard
-// "shard" label is carried ONLY by the batchesTotal counter (2 series per
-// shard, needed for per-shard flush/failure attribution). The batchSize and
-// flushDuration histograms are deliberately unlabeled aggregates — with
-// their 11/14 buckets a shard label would multiply into hundreds of
+// "shard" label is carried ONLY by the batchesTotal counter (up to 3 series
+// per shard, one per status, needed for per-shard flush/failure
+// attribution). The batchSize and flushDuration histograms are deliberately
+// unlabeled aggregates — with their 11/14 buckets a shard label would multiply into hundreds of
 // thousands of time series from this component alone.
 type aggregatorMetrics struct {
 	batchesTotal     *prometheus.CounterVec
@@ -320,7 +323,9 @@ func NewAggregator(proposer Proposer, opts ...Option) (*Aggregator, error) {
 }
 
 // Submit enqueues a proposal for batching and blocks until the batch
-// containing this proposal is flushed or the context is canceled.
+// containing this proposal is flushed or the context is canceled. It reports
+// only success or failure: the state machine's per-command result is not
+// returned.
 //
 // OWNERSHIP: Submit COPIES data. The aggregator holds a proposal until its
 // batch flushes — up to FlushInterval later, plus the propose itself — and
@@ -334,7 +339,9 @@ func NewAggregator(proposer Proposer, opts ...Option) (*Aggregator, error) {
 //
 // Returns:
 //   - ClosedError if the aggregator has been closed
-//   - QueueFullError if the queue is at capacity
+//   - QueueFullError if the queue is at capacity, if the shard already has
+//     QueueSize proposals waiting for a result, or if all shards together
+//     have QueueSize+MaxBatchSize
 //   - FlushError wrapping context.Canceled or context.DeadlineExceeded if ctx
 //     is done (match with errors.Is)
 //   - FlushError if the batch flush fails
@@ -353,8 +360,8 @@ func (a *Aggregator) Submit(ctx context.Context, shardID uint64, data []byte) er
 //
 // OWNERSHIP: the caller PERMANENTLY transfers data to the aggregator. The
 // aggregator reads the slice at an unspecified later time — after Submit's
-// caller has returned, on the flush goroutine — and the caller must never
-// write to, reslice into, reuse, or return data to a pool, whatever
+// caller has returned, on the shard's flush worker — and the caller must
+// never write to, reslice into, reuse, or return data to a pool, whatever
 // SubmitNoCopy returned and however it returned. That includes the error
 // paths: a QueueFullError means the proposal was never enqueued, but a
 // context error means it WAS, and the batch it is in may still be encoded and
@@ -718,7 +725,7 @@ func (a *Aggregator) flushShard(shardID uint64, proposals []*proposal) {
 	if batchLen == 0 {
 		// Nobody is left to receive a result, and proposing anyway would
 		// replicate a batch whose outcome no one observes while occupying the
-		// flush goroutine for the whole propose.
+		// shard's flush worker for the whole propose.
 		a.metrics.batchesTotal.WithLabelValues(shardLabel, "failed").Inc()
 		return
 	}
@@ -845,8 +852,8 @@ func (a *Aggregator) proposeContext(proposals []*proposal) (context.Context, con
 	return ctx, cancel, true
 }
 
-// initMetrics creates and registers Prometheus metrics. Uses sync.Once
-// for safe re-registration when running multiple aggregators in tests.
+// initMetrics creates and registers Prometheus metrics, once per Aggregator.
+// Aggregators on the same registry share the collectors already registered.
 func (a *Aggregator) initMetrics() {
 	a.metricsOnce.Do(func() {
 		m := &aggregatorMetrics{

@@ -63,9 +63,9 @@ func TestStepWorker_Tick_StepsInboxBeforeCheckQuorum(t *testing.T) {
 			}
 			term := peer.Term()
 
-			// Several CheckQuorum windows (ElectionRTT ticks each). Every
-			// tick finds a fresh HeartbeatResp from both followers already
-			// in the inbox.
+			// Several CheckQuorum windows (ElectionRTT ticks each). Except
+			// in the lateReply cases, every tick finds a fresh HeartbeatResp
+			// from both followers already in the inbox.
 			window := int(cfg.ElectionRTT)
 			ticks := 4 * window
 			if tc.lateReply {

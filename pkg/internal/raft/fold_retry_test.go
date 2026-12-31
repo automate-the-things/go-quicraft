@@ -241,7 +241,7 @@ func wantFoldAt3(t *testing.T, p *Peer, when string) {
 }
 
 // commitBatchAt4 takes the next update, which must carry the batch ending at
-// 4, commits it and checks the change at 4 is folded by that Commit.
+// 4, commits it and checks the change at 4 is folded after that Commit.
 func commitBatchAt4(t *testing.T, p *Peer) {
 	t.Helper()
 	u, err := p.GetUpdate(true, 0)
@@ -263,9 +263,9 @@ func commitBatchAt4(t *testing.T, p *Peer) {
 }
 
 // TestFoldRetry_PiggybackDiscardedBeforeCommit: a piggyback batch the engine
-// drops before Commit takes it is released with DiscardCommitInFlight; the
-// fold stays at the delivered index and the batch, offered again, is folded
-// once by its own Commit.
+// drops before Commit takes it is released with DiscardCommitInFlight. The
+// fold stays at the delivered index until then; a requested Tick then folds to
+// the commit index, and the batch, offered again, goes through its Commit.
 func TestFoldRetry_PiggybackDiscardedBeforeCommit(t *testing.T) {
 	quietLogs(t)
 	p, lr := foldBehindPeer(t)
@@ -326,8 +326,7 @@ func TestFoldRetry_PiggybackDiscardedBeforeCommit(t *testing.T) {
 }
 
 // TestFoldRetry_RequestedTickBetweenDeliveryAndCommit: a requested Tick folds
-// no further than the index delivered to Commit, both before the batch is
-// handed out and while it is in flight.
+// no further than the index delivered to Commit while the batch is in flight.
 func TestFoldRetry_RequestedTickBetweenDeliveryAndCommit(t *testing.T) {
 	quietLogs(t)
 	p, lr := foldBehindPeer(t)
@@ -357,7 +356,7 @@ func TestFoldRetry_RequestedTickBetweenDeliveryAndCommit(t *testing.T) {
 }
 
 // TestFoldRetry_RequestedTickNothingInFlight: with nothing handed out, a
-// requested Tick folds to the commit index, as on main.
+// requested Tick folds to the commit index.
 func TestFoldRetry_RequestedTickNothingInFlight(t *testing.T) {
 	quietLogs(t)
 	p, lr := foldBehindPeer(t)
@@ -492,7 +491,8 @@ func foldInFlightSeeds() [][]byte {
 		{0, 0x16, 2, 2, 3, 1, 4, 0, 3, 0, 0, 0x05, 2, 1},
 		// The same with the reads failing while the batch is in flight.
 		{0, 0x16, 2, 2, 3, 1, 4, 0, 0, 0x05, 2, 1, 3, 0, 1, 3, 2, 2},
-		// Commits in steps, a snapshot, then more in flight.
+		// Commits in steps, with a snapshot at an index the follower has
+		// already committed between them, then more in flight.
 		{0, 0x16, 1, 1, 2, 3, 5, 0, 0, 0x26, 2, 2, 1, 0},
 	}
 }

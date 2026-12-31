@@ -103,9 +103,12 @@ type inMemory struct {
 	// and the size of the live slots (len(entries) * entrySlotBytes), so
 	// after each apply the array holds fewer applied command bytes than the
 	// larger of the two. The copy is paid for by the commands it lets go
-	// of: applying N entries costs O(N) copied slots, not one copy of the
-	// whole log per apply. The old array goes when the last handed-out
-	// slice is dropped.
+	// of: the slot bytes it moves never exceed the command bytes it
+	// releases, so these copies are bounded by the command bytes of the log,
+	// not one copy of the whole log per apply. resizeIfNeeded also copies by
+	// the number of dropped slots; that copy moves at most half as many
+	// slots as were dropped since the last one. The old array goes when the
+	// last handed-out slice is dropped.
 	wastedCmdBytes uint64
 	// rl is the per-shard in-memory rate limiter. Nil when rate limiting
 	// is disabled (MaxInMemLogSize == 0).
@@ -273,9 +276,13 @@ func (im *inMemory) term(index uint64) (uint64, bool) {
 }
 
 // entriesToSave returns entries that have not yet been persisted to LogDB.
-// These are entries with index > savedTo.
+// These are entries with index > savedTo. savedTo is never below the entry
+// before markerIndex: otherwise the offset would wrap and unsaved entries
+// would be withheld without an error.
 func (im *inMemory) entriesToSave() []proto.Entry {
 	idx := im.savedTo + 1
+	invariant.Assert(idx >= im.markerIndex,
+		"entriesToSave: saved index below the first in-memory entry")
 	offset := idx - im.markerIndex
 	if offset > uint64(len(im.entries)) {
 		return nil
@@ -356,6 +363,15 @@ func (im *inMemory) appliedLogTo(index uint64) {
 			im.rl.Decrease(sz)
 		}
 		im.subGlobalSize(sz)
+	}
+
+	// An applied entry is saved: by the update that handed it out for apply,
+	// by the one that followed a snapshot covering it, or before either. It is
+	// committed, so it is never replaced. savedLogTo records nothing when the
+	// last entry of the save was replaced meanwhile, so savedTo can still be
+	// below index here.
+	if im.savedTo < index {
+		im.savedTo = index
 	}
 
 	newMarkerIndex := index + 1

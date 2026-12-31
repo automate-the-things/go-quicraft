@@ -189,8 +189,8 @@ func FuzzFrameHeaderUnmarshalCrash(f *testing.F) {
 	})
 }
 
-// FuzzHeartbeatDetection feeds random bytes to isHeartbeatBatch and
-// isHeartbeatMessage. The functions must never panic and must return
+// FuzzHeartbeatDetection feeds random message types to
+// isHeartbeatMessage. The function must never panic and must return
 // consistent results: a message type that is detected as a heartbeat
 // on first call must also be detected on a second call with the same
 // input.

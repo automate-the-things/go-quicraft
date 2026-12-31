@@ -2,7 +2,7 @@
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg/internal/transport`,
 > `pkg/internal/transport/revocation`, `pkg/internal/registry`,
-> `pkg/internal/netaddr` · Last verified: 2026-12-23
+> `pkg/internal/netaddr` · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 These packages are internal: they are not importable from outside the
@@ -30,16 +30,17 @@ authenticated. The properties that made QUIC the right substrate:
   head-of-line block another shard's heartbeats. (Each node dials the other
   independently, so a healthy pair normally holds two connections, one in each
   direction.)
-- **Session resumption.** The client config keeps a 256-entry LRU session cache,
-  so a reconnect can resume the TLS session and skip the certificate exchange
-  and its signatures. It does not save a round trip: a full QUIC handshake
-  already takes one, and this node never sends 0-RTT data.
+- **No session resumption.** No TLS session is resumed between members: the
+  client keeps no session cache and the server issues no session tickets, so
+  every connection, a reconnect included, is a full handshake that verifies the
+  chain against the current pool and, when `RevocationConfig` is set, checks the
+  leaf for revocation. A
+  reconnect costs one certificate flight and one handshake signature per side;
+  TLS 1.3 resumption without early data saves no round trip.
 
-0-RTT exists as a config knob (`Enable0RTT`) but buys this library nothing and
-is off by default. 0-RTT data is replayable (RFC 9001 §8), the dial path uses
-`Dial` rather than `DialEarly` so this node never *sends* early data, and the
-receive path refuses any message frame or snapshot that arrived over 0-RTT.
-Turning it on only opens a replay surface for non-quicraft clients.
+Early data (0-RTT) is not available. It needs a resumed TLS session, and members
+resume none; no setting enables it, and the listener's `quic.Config` leaves
+`Allow0RTT` false. 0-RTT data is replayable (RFC 9001 §9.2).
 
 The transport is implemented in `pkg/internal/transport/` as a concrete
 `QUICTransport` type. There is no `Transport` interface: the `Host` holds
@@ -58,6 +59,7 @@ Source files:
 | `quic.go`             | `QUICTransport` struct, Start/Stop, Send, send queues, SendSnapshot |
 | `conn.go`             | Connection pool, dial, stream pool, peer incarnations, certificate exclusivity |
 | `recv.go`             | Accept loop, stream dispatch, message-frame decode, peer identity |
+| `admission.go`        | The admission check, asked before the TLS handshake of an inbound connection |
 | `heartbeat.go`        | Pre-serialized heartbeat fast path                          |
 | `frame.go`            | Frame wire format, send-side framing admission (`sendableGroup`) |
 | `flags.go`            | `FlagSnapshot` and `FlagPeerProof`, the frame flags defined outside `frame.go` |
@@ -303,7 +305,7 @@ the code stays distinct per verdict because that is the protocol contract.
 | `0x7` | `QUICErrInboundIdle` | Reclaimed after `inboundIdleRetention` with no frames |
 | `0x8` | `QUICErrPeerRemoved` | A committed membership change removed this peer; sent on its inbound connections only |
 | `0x9` | `QUICErrDialIdentity` | The peer did not present the identity bound to the destination: a fresh dial that failed the pin, or a pooled connection whose peer is no longer bound at the address (`replaceUnboundPeer`) |
-| `0xA` | `QUICErrPeerProof` | The peer-verification exchange refused the peer: no proof, a proof the hook refused, a late frame, or a connection that used 0-RTT (see [Peer verification](#peer-verification)) |
+| `0xA` | `QUICErrPeerProof` | The peer-verification exchange refused the peer: no proof, a proof the hook refused, or a late frame (see [Peer verification](#peer-verification)) |
 | `0xB` | `QUICErrMemberClosed` | `CloseMember` closed this member's connections; it stays a member and its next connection runs the handshake and peer proof again. The end that closes does not count a proof exchange it cut as a refusal; nor does a remote dialer whose exchange it ends: that is a lost connection (`errPeerProofConnLost`), a failed dial that is not remembered, so its next send dials at once. The dialer still records a refusal, and waits its 1 s `dialRefusalCooldown`, if its own hook refused or failed, or if its stream reported the close and the connection's context did not follow within `peerProofLostGrace` (100 ms). Only `0xA` is a refusal by the peer |
 
 Stream-level codes: `QUICStreamErrReceiverGone` (`0x1`) means this receiver has
@@ -339,8 +341,8 @@ unknown flag.
 - **Accept side.** `handleConnection` runs it on the connection's own
   goroutine, never on the accept loop, bounded by `DialTimeout`, before the
   stream loop: no stream reaches `handleStream` before the peer has passed. A
-  first stream that holds anything but a proof frame, a frame that does not
-  arrive in time, or a connection that used 0-RTT is refused.
+  first stream that holds anything but a proof frame, or a frame that does not
+  arrive in time, is refused.
 - **Bounds.** Every `Prove` and `Verify` call runs under the exchange's
   context; a hook that does not return is left on its own goroutine and the
   peer is refused (`PeerVerificationTimedOut`). One transport has at most 256
@@ -449,7 +451,7 @@ failure path would then tear down the healthy connection.
 
 | Owner state | Action |
 |-------------|--------|
-| Owner is the cached conn and alive | Return the stream (after re-checking it is still the cached entry) |
+| Owner is the cached conn and alive | Return the stream (after re-checking it is still the cached entry), unless the connection's certificate is not the member the send wants; the slow path then decides |
 | Owner is the cached conn and dead | Evict the connection and all its streams; redial |
 | Owner is some other conn, or none is cached | Evict just that stream; the slow path opens a fresh one on the current connection |
 
@@ -486,7 +488,6 @@ qcfg := &quic.Config{
     MaxStreamReceiveWindow:     maxStreamReceiveWindow,     // 8 MB
     MaxConnectionReceiveWindow: connectionReceiveWindow(
         cfg.MaxMessageReceiveMemory, cfg.MaxIncomingConnections), // derived
-    Allow0RTT: cfg.Enable0RTT,
 }
 ```
 
@@ -654,7 +655,7 @@ MaxFrameSize - FrameHeaderSize - batchFramingReserve
 ```
 
 Raft's `maxReplicationPayload` is `Config.MaxApplyEntrySize`, whose default is
-this constant (`config.DefaultMaxApplyEntrySize`), and `config.Validate` rejects
+this constant (`config.DefaultMaxApplyEntrySize`), and `Config.Validate` rejects
 any larger value with `*MaxApplyEntrySizeExceededError`. `pkg/config` carries a
 duplicate of the constant, and a compile-time assertion in `frame.go` fails the
 build if the duplicate is ever larger than the transport's bound. The duplicate
@@ -795,7 +796,8 @@ Source: `pkg/internal/transport/recv.go`
 
 ```
 QUIC Listener
-    |
+    |-- admitConnection(remote), if an AdmissionCheck is set   // refused: CONNECTION_REFUSED, no TLS
+    |-- TLS handshake
     v
 startAcceptLoop()
     |-- sem = make(chan struct{}, MaxIncomingConnections)   // once, kept across restarts
@@ -827,7 +829,6 @@ handleStream(...)
     |   |-- if flags & FlagSnapshot:
     |   |       handoffToSnapSem: release streamSem, non-blocking acquire snapSem
     |   |       handleSnapshotStream, return
-    |   |-- if conn.ConnectionState().Used0RTT: refuse (replayable), return
     |   |-- handleMessageFrame(conn, stream, length, flags)
     v
 handleMessageFrame(...)
@@ -862,6 +863,16 @@ only then does the host route them to the leader-exec handler instead of the
 raft engine. A frame whose sender fails binding is dropped with the usual
 reason (`missing_identity`, `unknown_member`, `identity_mismatch` and so on)
 before it reaches either.
+
+**Admission check.** With `Config.AdmissionCheck` set, `Start` installs
+`admitConnection` as `quic.Transport.ConnContext`; without one the callback
+stays nil. quic-go calls it on its one server goroutine, before it creates the
+connection, so a refused address costs no TLS work and no connection state, and
+a slow check delays every other new connection. The check runs on a helper
+goroutine while that goroutine waits, so a panic or `runtime.Goexit` in it
+refuses the one connection and cannot end the listener. The refused dialer sees
+a `*quic.TransportError` with `CONNECTION_REFUSED`, which is a plain dial
+failure and not a remembered refusal: its next send dials again.
 
 **Connection limits.** `acceptLoop` enforces `MaxIncomingConnections` (default
 256) via a semaphore and `MaxConnectionsPerIP` (default 16) via an
@@ -903,7 +914,7 @@ line there puts a write syscall on the raft receive path and serializes every
 other log call in the process behind it. Each is gated by `LogSampled` at
 `protocolViolationLogInterval` (10 s) and paired with an unconditional counter
 (`recvBudgetDrops`, `zeroShardDrops`, `spoofedSourceClears`,
-`snapshotStreamDrops`, `zeroRTTRefusals`, `peerFrameRejections`) so the sampled
+`snapshotStreamDrops`, `peerFrameRejections`) so the sampled
 line can carry the true total. The rate-limit stamps are per transport instance,
 not package-global: many transports run in one process during tests and
 in-process multi-node deployments.
@@ -982,7 +993,7 @@ What remains, and why it is safe: a log, metric or identity resolver on a path
 that drops messages (an unresolved target, a full queue, an unsendable
 message, an identity mismatch) holds nothing, so an abnormal exit there loses
 only messages that Raft retransmits. A log on a stream-teardown path
-(protocol violation, 0-RTT refusal, drain failure) runs while every stream
+(protocol violation, drain failure) runs while every stream
 resource is still owned by a defer.
 
 ### Stream isolation (data vs snapshot)
@@ -1164,6 +1175,10 @@ The `snapshotReceiver` enforces host-wide limits:
   accepted chunk for the whole transfer. Charging the frame length alone
   under-counts residency by roughly 2.6x for minimum-size chunks and lets
   concurrent transfers hold multiples of the configured budget.
+  `TransportConfig.Validate` refuses a value above 0 but below
+  `proto.MaxSnapshotChunkDataLen` plus 64 KiB, the memory one largest chunk
+  needs; 0 selects the default. Both budget rejections name
+  `MaxSnapshotReceiveMemory`, and the per-peer one names the share.
 - **MaxSnapshotReceiveRate** (default 256 MB/s): the receive loop paces chunk
   reads by sleeping proportional to each chunk's size (`rateLimitChunkSleep`).
   This one is not host-wide: it paces each transfer separately, so the
@@ -1178,7 +1193,10 @@ quorum:
 - `maxPerPeerMemory`, derived from the global budget in the same proportion
   (`perPeerSnapshotMemory`), floored so one maximum-size legal chunk always
   fits and clamped to the global budget. Without it a peer entitled to two of
-  four slots could still charge the *whole* budget against either one.
+  four slots could still charge the *whole* budget against either one. At the
+  defaults the share is 512 MiB: a larger snapshot is refused on every
+  attempt, so size the budget at more than n/ceil(n/2) (about 2) times the
+  largest snapshot.
 
 Both are keyed on `snapshotFairnessKey`, derived from the peer's authenticated
 certificate rather than from anything the peer picks per connection. Keying a
@@ -1191,7 +1209,7 @@ close that:
 
 | Bound | Value | Purpose |
 |-------|-------|---------|
-| `transferBudget` | derived, clamped to [`minSnapshotTransferDuration` 5 min, `maxSnapshotTransferDuration` 1 h] | Absolute deadline, scaled from the declared work at `snapshotTransferRateMultiple` (16) times the configured rate limit |
+| `transferBudget` | derived, clamped to [`minSnapshotTransferDuration` 5 min, `maxSnapshotTransferDuration` 1 h] | Absolute deadline: `snapshotProgressGracePeriod` plus `snapshotTransferRateMultiple` (16) times the time the declared chunks take at the configured rate limit |
 | `snapshotProgressGracePeriod` | 60 s | Grace before the throughput floor applies, absorbing stream setup and sender disk reads |
 | `minSnapshotReceiveBytesPerSec` | 1024 | Average throughput required past the grace period; far below any real link, it only evicts a peer trickling bytes to hold a slot |
 | `maxConsecutiveZeroLengthFrames` | 8 | A legitimate sender emits none, so a run of them is a peer burning the declared `ChunkCount` |
@@ -1223,16 +1241,13 @@ queued after the snapshot was recorded) is logged and counted as `io_error`,
 but does not fire `OnSnapshotRejected`: that event fires only for a transfer
 that did not complete. A handler that returns no error (a duplicate or a
 declined snapshot) is not counted. The reason comes from a closed label set (`shutdown`, `concurrency_limit`, `memory_budget`, `liveness`,
-`malformed`, `io_error`, `policy`, `unauthorized`, `not_accepting`). The set is
+`malformed`, `io_error`, `unauthorized`, `not_accepting`). The set is
 closed deliberately: the label
 feeds Prometheus, and a per-transfer string would create unbounded child series.
 A silent return would leave the sender waiting out its ack timeout with no local
 record of why the transfer never landed. A transfer that ends early (the peer
-closes the stream, or the transport stops) fires `OnSnapshotRejected` and logs a
-warning, but does not increment the counter.
-
-**0-RTT snapshots are refused** under the `policy` reason, for the same replay
-reason message frames are.
+closes the stream, or the transport stops) fires `OnSnapshotRejected`, logs a
+warning and increments the counter.
 
 **Rate-limit bounds:** A per-chunk sleep is capped at `maxRateLimitChunkSleep`
 (5 s) so a pathologically small configured rate cannot compute a multi-day sleep
@@ -1469,17 +1484,31 @@ at-rest side.
   intra-cluster handshake under `GODEBUG=fips140=on`. No cipher suites are configured explicitly; TLS 1.3
   suite selection is left to `crypto/tls`. FIPS-mode *cipher* selection is a
   sealing-layer concern; see [Encryption](../seal-barrier/architecture.md).
-- **Session resumption**: the client keeps a
-  `tls.NewLRUClientSessionCache(256)`, so a reconnect can skip the certificate
-  exchange; it does not save a round trip. Revocation still applies on
-  resumption, because the callback is
-  `VerifyConnection` (below). Resumption is scoped to one set of TLS
-  material. Each `buildMTLSTLS` call gets its own client cache, and its server
-  config seals tickets with its own keys through `WrapSession`/`UnwrapSession`.
-  Without those hooks, `crypto/tls` would take the ticket keys from the
-  listener's base config instead of the config `GetConfigForClient` returned,
-  and a ticket would resume across `ReloadMTLS` without its chain being
-  checked against the new pool (`TestReloadMTLS_TicketsResumeOnlyWithinOnePair`).
+- **No session resumption**: the client config has no `ClientSessionCache` and
+  the server config sets `SessionTicketsDisabled`, so no ticket is issued or
+  offered and every handshake is a full one. The listener clones the server
+  config and `GetConfigForClient` returns it, so every path that serves a
+  handshake, before and after `ReloadMTLS`, has tickets disabled
+  (`TestMTLSConfig_NoTicketsNoCache`). A session can therefore never carry a
+  chain the current pool did not verify: every handshake verifies the chain
+  against the current pool. When `RevocationConfig` is set, every handshake also
+  runs `VerifyConnection`, which refuses a leaf that the checker's current
+  verdict calls revoked. That verdict can lag the CA: a cached OCSP `good` is
+  used for up to `OCSPCacheSeconds` (five minutes by default), less if the
+  response's `NextUpdate` comes first, and a new CRL file counts from the next
+  `CheckInterval` reload. Without `RevocationConfig` no leaf is
+  revocation-checked. The cost is the
+  certificate flight, one chain verification and one handshake signature per
+  side per reconnect; connections are pooled and long-lived, so it is paid on
+  reconnects only (a leaf key in hardware pays one hardware signature per
+  reconnect per direction). Mixed builds: a dialer that still keeps a cache is
+  offered no ticket, and a member that dials an acceptor that still issues
+  tickets keeps none, so both get a full handshake
+  (`TestNoResumption_CacheKeepingClientGetsFullHandshake`,
+  `TestNoResumption_ProductionClientIgnoresTickets`,
+  `TestReloadMTLS_NoResumptionBeforeOrAfterReload`,
+  `TestCloseMember_ReconnectIsFullHandshake`). With no resumed session there is
+  no early data either (`TestEarlyData_ReconnectingNodeSendsNone`).
 - **Live reload**: the server config, client config and own leaf form one
   `tlsPair` in an `atomic.Pointer`. The listener is created once with
   `GetConfigForClient` returning the current pair's server config. Each dial
@@ -1521,9 +1550,9 @@ and a total handshake outage when revocation is enforced.
 
 **Certificate revocation.** When `RevocationConfig` is set, a `VerifyConnection`
 callback is installed on both the server and client `tls.Config`.
-`VerifyConnection` (rather than `VerifyPeerCertificate`) is used deliberately
-because it runs on **all** connections including resumed TLS sessions, so
-revocation is still enforced on session resumption.
+`VerifyConnection` runs on every handshake, and every handshake is a full one
+(no session is resumed between members), so every connection, a reconnect
+included, is revocation-checked.
 
 - **Empty peer-certificate sets fail closed.** `ErrNoPeerCertificate` is
   returned rather than nil. Mandatory mTLS makes this unreachable today, but
@@ -1574,7 +1603,8 @@ revocation is still enforced on session resumption.
   inbound and outbound leaf on the 30 s cleanup tick and closes any that is no
   longer admissible with `QUICErrRevoked`. A checker *error* is treated the same
   as revoked, matching the handshake posture. Post-revocation survival is
-  therefore bounded by one tick rather than by the process lifetime.
+  therefore bounded by one tick after the checker's verdict changes (which can
+  lag the CA, as above) rather than by the process lifetime.
   The verdict is logged locally and deliberately kept out of the
   CONNECTION_CLOSE reason phrase, which travels to the peer verbatim.
 
@@ -1628,8 +1658,8 @@ handed the local API, so a malicious joiner never runs it. The enforcing
 counterpart is on the receive path.
 
 **Inbound peers with a promiscuous certificate are refused at accept.**
-`refuseInboundPromiscuousCert` runs on every accepted connection, including
-resumed TLS sessions, since `Accept` yields every inbound connection regardless,
+`refuseInboundPromiscuousCert` runs on every accepted connection, since
+`Accept` yields every inbound connection,
 and closes it with `QUICErrPromiscuousCert` (`0x5`) when the peer's verified
 leaf **also covers this node's own host**. A certificate that covers this member
 covers every member, so its holder can satisfy the address binding for any
@@ -1781,8 +1811,8 @@ is dropped at Debug level and counted as `unresolved_target`.
 | `SendBatchMaxSize`              | int           | 64 KB          | Initial capacity of pooled send buffers; it does not cap a batch |
 | `UDPRecvBufSize`                | int           | 7 MB           | `SO_RCVBUF`; 0 takes the default, a negative value skips the `setsockopt`, but `quic-go` still tries to raise a smaller buffer to 7 MiB |
 | `UDPSendBufSize`                | int           | 7 MB           | `SO_SNDBUF`; 0 takes the default, a negative value skips the `setsockopt`, but `quic-go` still tries to raise a smaller buffer to 7 MiB |
-| `Enable0RTT`                    | bool          | false          | 0-RTT reconnection; replayable, and the receive path refuses 0-RTT frames anyway |
 | `DisableCompression`            | bool          | false          | Disable Snappy compression           |
+| `AdmissionCheck`                | interface     | nil            | Asked for every new inbound connection before its TLS handshake; an error refuses it |
 | `TransportDisabled`             | bool          | false          | Skip mTLS validation and skip building the transport (same effect as `WithoutTransport()`) |
 
 The internal `transport.Config` adds fields the public struct does not
@@ -1820,7 +1850,7 @@ label values from them creates unbounded Prometheus child series.
 
 | Counter | Reasons |
 |---------|---------|
-| `IncSnapshotsRejected` | `shutdown`, `concurrency_limit`, `memory_budget`, `liveness`, `malformed`, `io_error`, `policy`, `unauthorized`, `not_accepting` |
+| `IncSnapshotsRejected` | `shutdown`, `concurrency_limit`, `memory_budget`, `liveness`, `malformed`, `io_error`, `unauthorized`, `not_accepting` |
 | `IncMessagesDropped` | `unresolved_target`, `queue_full`, `stream_unavailable`, `write_failed`, `marshal_failed`, `protocol_violation`, `unsendable`, `peer_rejected`, `identity_mismatch` |
 
 `shardID` is 0 for `IncSnapshotsRejected` when the transfer was rejected before
@@ -1834,7 +1864,7 @@ Beyond the metrics interface, `QUICTransport` keeps unconditional atomic
 counters for the sampled diagnostics (`PeerFrameRejections()` and
 `PeerRefusals()` are exported;
 `recvBudgetDrops`, `zeroShardDrops`, `spoofedSourceClears`,
-`snapshotStreamDrops` and `zeroRTTRefusals` are reported inside the sampled log
+and `snapshotStreamDrops` are reported inside the sampled log
 lines), plus `ConnectionCount()`, `StreamCount()` and `SendQueueCount()`.
 
 ## Test strategy

@@ -175,9 +175,9 @@ func TestBoolMapSortedKeys(t *testing.T) {
 		1:   false,
 		50:  true,
 	}
-	keys := sortedBoolKeys(m)
+	keys := sortedKeys(m)
 	if len(keys) != 3 || keys[0] != 1 || keys[1] != 50 || keys[2] != 100 {
-		t.Fatalf("sortedBoolKeys: got %v, want [1, 50, 100]", keys)
+		t.Fatalf("sortedKeys: got %v, want [1, 50, 100]", keys)
 	}
 }
 

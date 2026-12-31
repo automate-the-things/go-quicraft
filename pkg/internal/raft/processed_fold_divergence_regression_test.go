@@ -23,23 +23,22 @@ import (
 
 // "the state machine applied it" is not "the membership folded it"
 //
-// SetProcessedIndex advanced p.r.log.processed UNCONDITIONALLY and then called
-// replayConfigChangesTo, DISCARDING the report of whether the fold reached the
-// end. The fold's lower bound was that same processed marker, so one unreadable
-// chunk produced a window that could never be revisited:
+// SetProcessedIndex advances p.r.log.processed whether or not the fold reaches
+// the end. If the fold's lower bound were that same processed marker, one
+// unreadable chunk would produce a window that could never be revisited:
 //
 //	SetProcessedIndex(31) -> processed = 31, fold of [1,31] fails at 20
-//	resolveStaleStartupConfig -> scans [processed+1, staleConfigThrough]
+//	resolveStaleStartupConfig -> scans [processed+1, committed]
 //	                          -> [32, 31] -> low > index -> "resolved"
-//	                          -> staleConfigThrough = 0, campaign allowed
+//	                          -> campaign allowed
 //
-// The replica then campaigns against the configuration its BASE described,
+// The replica would then campaign against the configuration its BASE described,
 // having skipped every config change in the window — soliciting votes from
 // replicas the shard removed, and computing quorum over the wrong denominator.
 //
-// The fix is to stop conflating the two facts: configFoldedThrough records what
-// the FOLD covered, and only a fold that really offered the entries to
-// applyMembershipEntry advances it.
+// So the two facts are kept apart: configFoldedThrough records what the FOLD
+// covered, and SetProcessedIndex advances it only over entries really offered to
+// applyConfigEntry.
 
 // staleTailFixture builds a replica that recovered with a 3-voter BASE while its
 // committed log says 4 voters: the bootstrap entry at index 1 names {1,2,3}, and
@@ -83,8 +82,9 @@ func staleTailFixture(t *testing.T) (*Peer, *failingReadLogReader) {
 //
 // It also pins the distinction the return value has to make. A window this
 // replica could not READ is not a window it can never read: the commit pipeline
-// or resolveStaleStartupConfig may cover it later, so it arms the watermark and
-// reports no error. Only "these committed bytes will never decode" is terminal
+// or resolveStaleStartupConfig may cover it later, so the fold marker stays
+// below it and no error is reported. Only "these committed bytes will never
+// decode" is terminal
 // (TestSetProcessedIndex_ReportsACorruptCommittedConfigEntry); otherwise every
 // transient log-read failure at startup would refuse to start the shard.
 func TestSetProcessedIndex_UnfoldedWindowStillSuppressesTheCampaign(t *testing.T) {
@@ -124,8 +124,8 @@ func TestSetProcessedIndex_UnfoldedWindowStillSuppressesTheCampaign(t *testing.T
 }
 
 // TestSetProcessedIndex_FoldedWindowStillAllowsTheCampaign is the POSITIVE
-// CONTROL. With a readable log the identical sequence must fold the tail, clear
-// the watermark, and campaign against the RESOLVED 4-voter set — otherwise the
+// CONTROL. With a readable log the identical sequence must fold the tail through
+// the commit index, and campaign against the RESOLVED 4-voter set — otherwise the
 // gate is just a permanent election block. It is also the positive control of
 // TestSetProcessedIndex_ReportsACorruptCommittedConfigEntry: a readable tail
 // reports no error and records no unfolded configuration, so that assertion is

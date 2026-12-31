@@ -57,7 +57,7 @@ GOTEST        := $(GO) test -race -count=1 -v
 GOTESTSUM_TOOL := tool -modfile=tools/gotestsum/go.mod gotestsum --format=testname
 GOTESTSUM     := $(GO) $(GOTESTSUM_TOOL)
 # The repo's build-tag set, space separated, as CI passes it to lint, build,
-# coverage, security and integration-test (handbook devcontainer.md §6). Empty:
+# coverage, security and integration-test. Empty:
 # no package of the default build is tag-gated; each tagged suite has its own
 # ci-* target. GO_TAGS_FLAG is the go tool's form, empty when the set is.
 GO_BUILD_TAGS ?=
@@ -65,15 +65,25 @@ space         := $(subst ,, )
 GO_TAGS_CSV    = $(subst $(space),$(comma),$(strip $(GO_BUILD_TAGS)))
 GO_TAGS_FLAG   = $(if $(strip $(GO_BUILD_TAGS)),-tags=$(GO_TAGS_CSV))
 # The packages a PR touches, space-separated patterns of the root module
-# (./pkg/proto/ ./pkg/internal/raft/...), as CI template v1.86.0 passes them.
+# (./pkg/proto/ ./pkg/internal/raft/...), as CI passes them.
 # test, coverage, coverage-shard, coverage-merge, shard-packages, lint and vet
 # run TEST_PKGS: those packages when set, every package (./...) when unset or
 # empty. Build, fuzz, netfault, bench and integration targets ignore it.
 GO_TEST_PKGS  ?=
 TEST_PKGS      = $(if $(strip $(GO_TEST_PKGS)),$(strip $(GO_TEST_PKGS)),./...)
 
-# GOFIPS140=v1.0.0 unpacks the frozen FIPS module into the module cache, which
-# the toolchain image bakes read-only with GOPROXY=off (devcontainer.md §4).
+# The certified Go Cryptographic Module version: NIST CMVP certificate 5581,
+# https://csrc.nist.gov/projects/cryptographic-module-validation-program/certificate/5581
+# The Makefile names a certified version only here. Every FIPS target builds or
+# tests under it and, except `build`, also under `latest` (the toolchain's own
+# module source). The FIPS build in release.yml repeats this version, and like
+# `build` it runs under the certified version only. Go 1.26.12, 1.27.5 and 1.28
+# ship it; test/buildgates/fips_gate_test.go holds every Go pin to one that does.
+FIPS_MODULE   := v1.26.0
+
+# GOFIPS140=$(FIPS_MODULE) unpacks the frozen module from GOROOT/lib/fips140
+# (no download) into the module cache, which the toolchain image bakes read-only
+# with GOPROXY=off.
 # Where the cache exists and is not writable, FIPS_GOENV serves it as a file
 # proxy into a writable one outside the module (./... would walk it), so the
 # snapshot builds offline; elsewhere it is empty and the go tool uses the cache
@@ -88,8 +98,8 @@ GOFMT         := gofmt
 # one `make install-lint` builds.
 GOLINT        := golangci-lint
 # Every pinned tool version: GOLANGCI_VERSION, ACTIONLINT_VERSION,
-# TRIVY_VERSION and the rest. One file, also read by the devcontainer image
-# (handbook devcontainer.md §2). Every literal golangci-lint pin in the CI
+# TRIVY_VERSION and the rest. One file, also read by the devcontainer image.
+# Every literal golangci-lint pin in the CI
 # workflows and devcontainer Dockerfiles must match GOLANGCI_VERSION
 # (check-tool-versions enforces this).
 TOOL_PINS     := scripts/tool-pins.sh
@@ -222,8 +232,8 @@ all: build test lint
 .PHONY: build
 build:
 	$(GO) build $(GO_TAGS_FLAG) ./...
-	@# The FIPS variant, so CI's build stage compiles both (ci-template v1.21).
-	$(FIPS_GOENV) GOFIPS140=v1.0.0 CGO_ENABLED=0 $(GO) build $(GO_TAGS_FLAG) ./...
+	@# The FIPS variant, so CI's build stage compiles both.
+	$(FIPS_GOENV) GOFIPS140=$(FIPS_MODULE) CGO_ENABLED=0 $(GO) build $(GO_TAGS_FLAG) ./...
 
 .PHONY: clean
 clean:
@@ -511,13 +521,30 @@ ci-netfault:
 # duplication, reordering and partitions between live replicas, with
 # membership churn, snapshot recovery and leadership transfer. Real-time
 # faults, so not in the pull-request gate: ci-netfault leaves this package to
-# this target. Replay a failure with QUICRAFT_FAULT_SEED=<logged seed>.
+# this target. Replay a failure with QUICRAFT_FAULT_SEED=<logged seed>. -v keeps
+# the seed and history lines of a passing run.
 FAULT_LIN_PKGS := $(INT_TEST_DIR)/linearizability/...
 
 .PHONY: ci-fault-linearizability
 ci-fault-linearizability:
 	$(GO) test -v -race -count=1 -tags='integration quicraft_netfault' -timeout=1800s -p 1 \
 		-run '^TestFaults_' $(FAULT_LIN_PKGS)
+
+# The long fault run of a release candidate (docs/plans/1466.md slice 5): the
+# consensus nightly's suites in rounds for EVIDENCE_SECONDS, from
+# EVIDENCE_SEED (default: the clock, printed in the result). It writes
+# $(EVIDENCE_OUT)/job-$(EVIDENCE_JOB).json. A candidate needs 12 jobs of
+# 5 hours on its tag, each with its own EVIDENCE_JOB and EVIDENCE_SEED;
+# scripts/candidate-evidence.py record joins them.
+EVIDENCE_SECONDS ?= 18000
+EVIDENCE_JOB ?= 1
+EVIDENCE_SEED ?= $(shell date +%s)000001
+EVIDENCE_OUT ?= $(BUILD_DIR)/candidate-evidence
+
+.PHONY: candidate-evidence
+candidate-evidence:
+	python3 scripts/candidate-evidence.py run --seconds "$(EVIDENCE_SECONDS)" --job "$(EVIDENCE_JOB)" \
+		--base-seed "$(EVIDENCE_SEED)" --out "$(EVIDENCE_OUT)"
 
 # ============================================================================
 # Benchmarks
@@ -570,6 +597,16 @@ bench-batch:
 .PHONY: bench-crypto
 bench-crypto:
 	$(GOBENCH) $(PKG_CRYPTO)
+
+# Every bench-<pkg> target, one after another also under `make -j`: packages
+# that share the machine would measure each other.
+.PHONY: bench
+bench: bench-proto bench-raft bench-waldb bench-engine bench-registry \
+	bench-seal bench-transport bench-quicraft bench-server bench-writemode \
+	bench-batch bench-crypto
+ifneq ($(filter bench,$(MAKECMDGOALS)),)
+.NOTPARALLEL:
+endif
 
 # ----------------------------------------------------------------------------
 # Regression-grade benchmarking (release gate)
@@ -821,7 +858,7 @@ errfs-waldb:
 	$(GOERRFS) $(ERRFS_PKGS)
 
 # CI parity: identical to the `make ci-errfs` step of the `toolchain-suites` job
-# in .github/workflows/ci.yml and the `errfs` gate in release.yml. -race stays on because the tests inject I/O
+# in .github/workflows/ci.yml and the `errfs` gate in release-gates.yml. -race stays on because the tests inject I/O
 # failures from concurrent goroutines.
 .PHONY: ci-errfs
 ci-errfs:
@@ -830,7 +867,7 @@ ci-errfs:
 # The mixed-version (rolling upgrade) test: three hosts on this build's wire
 # window restarted one at a time onto the next build's. CI runs it when a pull
 # request changes the transport, pkg/proto, pkg/wireswitch.go or the raft
-# package, and on the full tier; release.yml runs it as a gate (#1465).
+# package, and on the full tier; release-gates.yml runs it as a gate (#1465).
 .PHONY: ci-nextwire
 #
 # `go test` passes when -run matches nothing (a dropped tag, a renamed test),
@@ -1143,9 +1180,18 @@ it-shard-packages:
 
 # `coverage` also holds every package under pkg/ to COVER_MIN, from the profile
 # it writes, so no package hides under the total: CI's test stage is
-# `make coverage` (ci-template v1.21). coverage-packages is the old name.
+# `make coverage`. coverage-packages is the old name.
 .PHONY: coverage-packages
 coverage-packages: coverage
+
+# Prints the per-function coverage of the last `make coverage` and writes the
+# annotated source as HTML. It runs no tests.
+.PHONY: coverage-report
+coverage-report:
+	@[ -s $(COVER_DIR)/total.out ] || { echo "FAIL: $@: $(COVER_DIR)/total.out is missing or empty; run 'make coverage' first"; exit 1; }
+	@$(GO) tool cover -func=$(COVER_DIR)/total.out
+	@$(GO) tool cover -html=$(COVER_DIR)/total.out -o $(COVER_DIR)/total.html
+	@echo "HTML report: $(COVER_DIR)/total.html"
 
 .PHONY: coverage-proto
 coverage-proto: | $(COVER_DIR)
@@ -1234,6 +1280,9 @@ $(COVER_DIR):
 # FIPS
 #
 #
+# Every target below runs twice, under the certified module version
+# (FIPS_MODULE) and under `latest`; a failure of either run fails the target.
+#
 # build-fips compiles the tree under the Go Cryptographic Module with and
 # without the `fips` tag. It runs no crypto and makes no compliance claim.
 #
@@ -1250,7 +1299,12 @@ $(COVER_DIR):
 #
 # verify-fips excludes exactly the tree verify-fips-exempt runs, so a new
 # package is inside the approved-only gate by default
-# (test/buildgates/fips_gate_test.go enforces this).
+# (test/buildgates/fips_gate_test.go enforces this). Each run stops when the
+# package list fails or is empty: `go test` without a package would test only the
+# current directory.
+#
+# verify-fips allows a package 2700s: ./pkg needs about 5 minutes on a hosted
+# runner and went past 1800 s on a busy self-hosted one.
 # ============================================================================
 
 # The one package tree outside the approved-only gate.
@@ -1258,18 +1312,28 @@ FIPS_EXCLUDED := github.com/jeremyhahn/go-quicraft/pkg/internal/transport/revoca
 
 .PHONY: build-fips
 build-fips:
-	$(FIPS_GOENV) GOFIPS140=v1.0.0 CGO_ENABLED=0 $(GO) build -ldflags="$(LDFLAGS)" ./...
-	$(FIPS_GOENV) GOFIPS140=v1.0.0 CGO_ENABLED=0 $(GO) build -tags fips -ldflags="$(LDFLAGS)" ./...
+	$(FIPS_GOENV) GOFIPS140=$(FIPS_MODULE) CGO_ENABLED=0 $(GO) build -ldflags="$(LDFLAGS)" ./...
+	$(FIPS_GOENV) GOFIPS140=$(FIPS_MODULE) CGO_ENABLED=0 $(GO) build -tags fips -ldflags="$(LDFLAGS)" ./...
+	GOFIPS140=latest CGO_ENABLED=0 $(GO) build -ldflags="$(LDFLAGS)" ./...
+	GOFIPS140=latest CGO_ENABLED=0 $(GO) build -tags fips -ldflags="$(LDFLAGS)" ./...
 
 .PHONY: verify-fips
 verify-fips:
-	@echo "==> GODEBUG=fips140=only, -tags fips, excluding $(FIPS_EXCLUDED)/..."
-	GOFIPS140=latest GODEBUG=fips140=only $(GO) test -tags fips -timeout=900s \
-		$$($(GO) list -tags fips ./... | grep -v '^$(FIPS_EXCLUDED)')
+	@echo "==> GOFIPS140=$(FIPS_MODULE), then latest: GODEBUG=fips140=only, -tags fips, excluding $(FIPS_EXCLUDED)/..."
+	pkgs=$$($(FIPS_GOENV) $(GO) list -tags fips ./...) && \
+		pkgs=$$(printf '%s\n' "$$pkgs" | grep -v '^$(FIPS_EXCLUDED)') && test -n "$$pkgs" || \
+		{ echo "verify-fips: go list failed or left no package to test" >&2; exit 1; }; \
+	$(FIPS_GOENV) GOFIPS140=$(FIPS_MODULE) GODEBUG=fips140=only $(GO) test -tags fips -timeout=2700s $$pkgs
+	pkgs=$$($(GO) list -tags fips ./...) && \
+		pkgs=$$(printf '%s\n' "$$pkgs" | grep -v '^$(FIPS_EXCLUDED)') && test -n "$$pkgs" || \
+		{ echo "verify-fips: go list failed or left no package to test" >&2; exit 1; }; \
+	GOFIPS140=latest GODEBUG=fips140=only $(GO) test -tags fips -timeout=2700s $$pkgs
 
 .PHONY: verify-fips-exempt
 verify-fips-exempt:
-	@echo "==> GODEBUG=fips140=on, -tags fips, $(FIPS_EXCLUDED) (exempt from only; see above)"
+	@echo "==> GOFIPS140=$(FIPS_MODULE), then latest: GODEBUG=fips140=on, -tags fips, $(FIPS_EXCLUDED) (exempt from only; see above)"
+	$(FIPS_GOENV) GOFIPS140=$(FIPS_MODULE) GODEBUG=fips140=on $(GO) test -tags fips -timeout=900s \
+		$(FIPS_EXCLUDED)/...
 	GOFIPS140=latest GODEBUG=fips140=on $(GO) test -tags fips -timeout=900s \
 		$(FIPS_EXCLUDED)/...
 
@@ -1462,8 +1526,8 @@ remote-%: remote-sync
 # pins, so a stale binary already on PATH is replaced; trivy is installed only
 # when the host has none, so its version there is not checked. The first install
 # that fails fails the target, and the closing listing fails it when any tool is
-# still missing from PATH. trivy's install script is downloaded to a file before
-# it runs, because a pipe would hide a failed download.
+# still missing from PATH. trivy comes through scripts/install-trivy.sh, sent
+# over the connection, which checks the release archive's SHA-256.
 #
 # FORGE_SSH_HOST optionally names a private forge that the remote host's git
 # insteadOf rewrites module fetches to; its host key is seeded with github.com's.
@@ -1476,12 +1540,10 @@ remote-tools:
 	@$(REMOTE_SSH) '$(REMOTE_ENV_PATH) && \
 		go install golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION) && \
 		$(call GOSEC_INSTALL,go) && \
-		go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_VERSION) && \
-		{ command -v trivy >/dev/null || ( f="$$(mktemp)" && curl -sfL -o "$$f" \
-			https://raw.githubusercontent.com/aquasecurity/trivy/$(TRIVY_VERSION)/contrib/install.sh && \
-			sh "$$f" -b $$HOME/go/bin $(TRIVY_VERSION) >/dev/null; \
-			rc=$$?; rm -f "$$f"; exit $$rc ); } && \
-		echo "remote tools ready ($(GOLANGCI_VERSION))"'
+		go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_VERSION)'
+	@$(REMOTE_SSH) '$(REMOTE_ENV_PATH) && \
+		{ command -v trivy >/dev/null || bash -s -- "$$HOME/go/bin" $(TRIVY_VERSION); } && \
+		echo "remote tools ready ($(GOLANGCI_VERSION))"' < scripts/install-trivy.sh
 	@# Seed known_hosts so module fetches rewritten to ssh do not fail with
 	@# "Host key verification failed".
 	@$(REMOTE_SSH) 'mkdir -p $$HOME/.ssh && chmod 700 $$HOME/.ssh; \
@@ -1578,7 +1640,7 @@ ci-cross:
 # harness entry points under test/performance (the tag selects nothing in the
 # root), without which their helpers read as unused. Every module is attempted
 # even after a failure. gofmt and go vet run first, each also after an earlier
-# failure: this is CI's lint stage (ci-template v1.21). actionlint and
+# failure: this is CI's lint stage. actionlint and
 # api-check run in lint-gates.
 .PHONY: lint
 lint: check-lint-toolchain
@@ -1595,7 +1657,7 @@ lint: check-lint-toolchain
 
 # The repository's own gates: actionlint over the workflows and the API check
 # against the last release or candidate tag. CI runs this in the Lint Gates job beside the
-# image job's make lint (ci-template v1.27), so each gate runs once. Both are
+# image job's make lint, so each gate runs once. Both are
 # attempted even after a failure, as in lint.
 .PHONY: lint-gates
 lint-gates:
@@ -1606,8 +1668,10 @@ lint-gates:
 
 # Compares the exported API of every public package (root module and
 # contrib/dragonboat) with the last release or candidate tag, using apidiff pinned by the
-# root go.mod's tool directive. Before v1.0.0 incompatible changes are
-# printed and pass; from v1.0.0 one fails unless VERSION is a new major. See
+# root go.mod's tool directive. While VERSION and that tag are both pre-releases
+# of a version up to v1.1.0, the first stable version, incompatible changes are
+# printed and pass. Otherwise one fails, unless VERSION is a new major or
+# scripts/api-approved.txt approves the change against that tag. See
 # scripts/api-check.sh and docs/compatibility/engineering.md.
 .PHONY: api-check
 api-check:
@@ -1737,8 +1801,8 @@ modverify:
 # github.com/jeremyhahn/*. Not in the push or pull-request gate, since an
 # upstream release does not make a commit wrong: nightly.yml and scans.yml's
 # bump job run it. Needs a go toolchain, network and govulncheck (GOVULNCHECK).
-# deps-check and deps-bump: the shared depscheck v1.0.0 (handbook
-# templates/deps/depscheck, ruling 640) in scripts/depscheck. With
+# deps-check and deps-bump: the shared depscheck v1.0.0 in
+# scripts/depscheck. With
 # DEPS_CHECK_BASE a lag fails only on a go.mod line the change adds or bumps;
 # unset, every lag counts. -vuln fails a vulnerable version of a go.mod
 # requirement. deps-bump moves every failing requirement to latest; the daily
@@ -1754,8 +1818,8 @@ deps-bump:
 	$(GO) run ./scripts/depscheck -go $(GO) -bump $(DEPS_CHECK_MODULES)
 
 .PHONY: gosec
-# gosec alone, no network (handbook devops.md §4, §8). CI's lint job runs it
-# on the PR tier and `make security` on the full tier (ci-template v1.30):
+# gosec alone, no network. CI's lint job runs it
+# on the PR tier and `make security` on the full tier:
 # only test/performance (separate modules that never ship) is excluded.
 gosec:
 	$(GOSEC) $(GO_TAGS_FLAG) -exclude=$(GOSEC_EXCLUDE) -exclude-dir=test/performance -severity=medium -confidence=medium ./...
@@ -1776,7 +1840,7 @@ trivy: check-trivy
 	$(TRIVY) fs --scanners vuln,secret --severity CRITICAL,HIGH --exit-code 1 \
 		--skip-dirs .build-cache --skip-dirs test/performance --skip-dirs scripts/depscheck/testdata .
 
-# Scans the devcontainer integration image (handbook devops.md §8). CI's `image`
+# Scans the devcontainer integration image. CI's `image`
 # job runs the same scan on the image it builds at the commit under test.
 .PHONY: trivy-image
 trivy-image: check-trivy docker-build-it
@@ -1847,15 +1911,13 @@ install-govulncheck:
 	$(GO) install golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION)
 
 # Installs the pinned scanner into $(TOOLS_BIN), where every trivy target looks
-# first. The installer comes from the same tag and checks the release
-# checksum. The closing version check is what fails the target on a failed
-# download, since `curl | sh` exits 0 on an empty one and a binary from an
-# earlier install would otherwise answer.
+# first. The script checks the release archive's SHA-256 and installs on Linux
+# x86_64 and arm64 only. On another system it fails, and a trivy of the pinned
+# version on PATH serves the trivy targets. The closing check runs the installed
+# binary and compares its version.
 .PHONY: install-trivy
 install-trivy:
-	@mkdir -p $(TOOLS_BIN)
-	curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/$(TRIVY_VERSION)/contrib/install.sh \
-		| sh -s -- -b $(TOOLS_BIN) $(TRIVY_VERSION)
+	scripts/install-trivy.sh $(TOOLS_BIN) $(TRIVY_VERSION)
 	@v=$$($(TOOLS_BIN)/trivy --version 2>/dev/null); \
 	case "$$v" in \
 		*"Version: $(patsubst v%,%,$(TRIVY_VERSION))"*) echo "trivy $(TRIVY_VERSION) installed in $(TOOLS_BIN)" ;; \
@@ -1939,7 +2001,7 @@ REQUIRE_BUILDX = @docker buildx version >/dev/null 2>&1 || { \
 	echo "credentials as a BuildKit secret. Install the docker-buildx plugin."; \
 	exit 1; }
 
-# The devcontainer (handbook devcontainer.md): one Dockerfile whose toolchain
+# The devcontainer: one Dockerfile whose toolchain
 # stage runs every CI stage but integration, and whose integration stage runs
 # that, under the hardened compose service beside it.
 DEVCONTAINER_DIR     := build/docker/devcontainer
@@ -1957,24 +2019,27 @@ TOOLCHAIN_INPUTS = $(DEVCONTAINER_DIR)/Dockerfile $(TOOL_PINS) go.mod go.sum $(G
 TOOLCHAIN_TAG   = $(or $(shell cat $(TOOLCHAIN_INPUTS) >/dev/null 2>&1 && { echo 'GO_IMAGE=$(GO_IMAGE)'; cat $(TOOLCHAIN_INPUTS); } | sha256sum | cut -c1-16),$(error TOOLCHAIN_TAG: a file of $(TOOLCHAIN_INPUTS) is missing; the toolchain image tag hashes them all))
 TOOLCHAIN_IMAGE = go-quicraft-toolchain:$(TOOLCHAIN_TAG)
 # The integration image tag, hashed from everything the integration stage is
-# built from (handbook ci-standard.md §9): the GO_IMAGE build argument, the
+# built from: the GO_IMAGE build argument, the
 # Dockerfile and every path its stages COPY from the context, so a changed file
 # is a new tag and runs of one tree on one daemon share one image
 # (`make it-image`). Recursive: only the targets that use it pay for it.
-# ci-template v1.29 (ruling 220(5), devcontainer.md §6): APK_INDEX_SUM, the
+# APK_INDEX_SUM, the
 # Alpine package index checksum CI reads with scripts/apk-index-sum.sh, joins
 # the hash, so a new Alpine package release is a new tag and a rebuild. Unset,
 # as on a workstation that has not read it, it hashes as empty.
-# Under pkg and test every tracked file counts, and every untracked one that
-# .dockerignore does not exclude, whether git ignores it or not: Docker copies
-# it. A tracked file deleted from the working tree is left out, which changes
-# the tag. A symlink counts as a link, by its path and its link text and never
-# by what it points to: Docker copies the link, so one to a directory or to
-# nothing has a tag too. A missing file or directory of IT_INPUTS, a listing
-# git cannot give (no .git, as in the tree remote-% ships, or no git) and a
-# regular file that cannot be hashed each fail the target.
+# Under pkg and test, but for IT_INPUTS_SKIP, every tracked file counts, and every
+# untracked one that .dockerignore does not exclude, whether git ignores it or
+# not: Docker copies it. A tracked file deleted from the working tree is left
+# out, which changes the tag. A symlink counts as a link, by its path and its
+# link text and never by what it points to: Docker copies the link, so one to a
+# directory or to nothing has a tag too. A missing file or directory of
+# IT_INPUTS, a listing git cannot give (no .git, as in the tree remote-% ships,
+# or no git) and a regular file that cannot be hashed each fail the target.
 IT_INPUTS = $(DEVCONTAINER_DIR)/Dockerfile $(TOOL_PINS) go.mod go.sum $(GOTESTSUM_MODULE) pkg test
 IT_DIRS   = pkg test
+# The one directory of them that no stage copies: the benchmarks, which no
+# suite of the image uses. IT_SKIP is another thing: the test filter below.
+IT_INPUTS_SKIP = test/performance
 # Docker anchors a .dockerignore pattern at the context root, and git one
 # without a slash at any depth, so each is handed to git with a leading slash;
 # without its trailing slash it excludes a file too, as in Docker. Git cannot
@@ -1995,7 +2060,7 @@ IT_TAG_HASH = \
 			(*) p="$${p\#/}"; set -- "$$@" "--exclude=/$${p%/}" ;; \
 		esac; \
 	done < .dockerignore || exit 1; \
-	files="$$(git -c core.quotePath=false ls-files -co "$$@" -- $(IT_INPUTS))" && [ -n "$$files" ] || \
+	files="$$(git -c core.quotePath=false ls-files -co "$$@" -- $(IT_INPUTS) ':(exclude)$(IT_INPUTS_SKIP)')" && [ -n "$$files" ] || \
 		{ echo "IT_TAG: git cannot list the files of $(IT_DIRS)" >&2; exit 1; }; \
 	files="$$(printf '%s\n' "$$files" | LC_ALL=C sort -u)" || exit 1; \
 	files="$$(printf '%s\n' "$$files" | while IFS= read -r f; do \
@@ -2100,7 +2165,7 @@ integration-test-walsync: $(if $(strip $(IT_WALSYNC_LIN)$(IT_WALSYNC_E2E)),docke
 # replaces the public module proxy for the build-time fetches. It reaches the
 # build only as the BuildKit secret goproxy, read from the exported variable,
 # never as a build argument: BuildKit records a build argument in the history
-# of every RUN in its scope (handbook devcontainer.md §4), and the value never
+# of every RUN in its scope, and the value never
 # appears on the docker command line.
 export GO_BUILD_PROXY
 DEVCONTAINER_BUILD = docker buildx build$(if $(strip $(BUILDX_PER_JOB)), --builder "$$builder") --load $(DOCKER_SECRET_ARGS) \
@@ -2118,8 +2183,7 @@ DOCKER_MAKE_NETWORK ?= bridge
 .PHONY: docker-build
 docker-build: docker-build-toolchain docker-build-it
 
-# Built only when the daemon lacks the tag, as docker-build-it (handbook
-# devcontainer.md §6). Two jobs on one daemon can both miss the tag and race
+# Built only when the daemon lacks the tag, as docker-build-it. Two jobs on one daemon can both miss the tag and race
 # to build it; the loser's build fails with the tag already held, so a failed
 # build re-inspects and succeeds when the tag is now there.
 .PHONY: docker-build-toolchain
@@ -2139,9 +2203,9 @@ docker-build-toolchain:
 	fi
 
 # Built only when the daemon lacks the tag: the tag is the content, so a held
-# image is this tree's (handbook devcontainer.md §6).
+# image is this tree's.
 # APK_INDEX_SUM reaches the integration stage only, whose `apk upgrade` it
-# re-runs when the index moves (ci-template v1.29).
+# re-runs when the index moves.
 .PHONY: docker-build-it
 docker-build-it:
 	$(REQUIRE_BUILDX)
@@ -2259,6 +2323,7 @@ help:
 	@echo "  ci-errfs               Same suite, CI parity (no -v)"
 	@echo ""
 	@echo "Benchmarks (smoke test only - single run, noise-prone):"
+	@echo "  bench                  Run the benchmarks of every package, one after another"
 	@echo "  bench-<pkg>            Run benchmarks for a specific package"
 	@echo "    packages: proto, raft, waldb, seal, registry, engine, transport, quicraft,"
 	@echo "              server, writemode"
@@ -2297,6 +2362,7 @@ help:
 	@echo ""
 	@echo "Coverage (minimum $(COVER_MIN)%):"
 	@echo "  coverage               Run total coverage report"
+	@echo "  coverage-report        Print the last run's coverage, write build/coverage/total.html"
 	@echo "  coverage-<pkg>         Run coverage for a specific package"
 	@echo "    packages: proto, config, queue, invariant, logdb,"
 	@echo "              raft, waldb, seal, rsm, session,"
@@ -2315,11 +2381,12 @@ help:
 	@echo "  ci-cross               Build and vet every module for each of CROSS_PLATFORMS"
 	@echo ""
 	@echo "FIPS:"
-	@echo "  build-fips             Compile check: GOFIPS140=v1.0.0, untagged and -tags fips"
-	@echo "  verify-fips            Compliance check: run -tags fips under GODEBUG=fips140=only"
+	@echo "  build-fips             Compile check: GOFIPS140=$(FIPS_MODULE) and latest, untagged and -tags fips"
+	@echo "  verify-fips            Approved-only check: -tags fips under GODEBUG=fips140=only,"
+	@echo "                         once per module version (GOFIPS140=$(FIPS_MODULE) and latest)"
 	@echo "                         (covers the QUIC transport; excludes only"
 	@echo "                         pkg/internal/transport/revocation -- see the Makefile)"
-	@echo "  verify-fips-exempt     That excluded tree, -tags fips under GODEBUG=fips140=on"
+	@echo "  verify-fips-exempt     That excluded tree, same two runs under GODEBUG=fips140=on"
 	@echo "                         (OCSP CertID SHA-1; the exemption is documented)"
 	@echo ""
 	@echo "Linting:"
@@ -2366,8 +2433,8 @@ export GOWORK=off
 # ---------------------------------------------------------------------------
 # Release
 #
-# `make release-alpha VERSION=vX.Y.Z-alpha`, `make release-candidate
-# VERSION=vX.Y.Z-rc.N` or `make release VERSION=vX.Y.Z`.
+# `make release-candidate VERSION=vX.Y.Z-rc.N` or `make release VERSION=vX.Y.Z`.
+# No alpha is cut here: .github/workflows/release-on-push.yml publishes them.
 # The version is explicit; the recipe never guesses. Every git write goes
 # through RELEASE_GIT, the tag is annotated, only the release commit and its
 # tags are pushed (atomically, by object ID), any failing step aborts before
@@ -2420,9 +2487,9 @@ export GOWORK=off
 # $(shell ...) in a command-line value. $(origin ...) accepts VERSION only from
 # the command line, not from an inherited environment variable.
 #
-# release-body is shared by release-alpha (vX.Y.Z-alpha), release-candidate
-# (vX.Y.Z-rc.N) and release (vX.Y.Z); they differ only in REL_PATTERN /
-# REL_FORM, so every guard applies to all three.
+# release-body is shared by release-candidate (vX.Y.Z-rc.N) and release
+# (vX.Y.Z); every guard applies to both, and only release-candidate also sets
+# REL_UPGRADE_GATE.
 # release.yml publishes a tag with no alpha/beta/rc suffix as a full release.
 #
 # Before VERSION is written, the recipe fetches $$REL_REMOTE's main into
@@ -2459,6 +2526,41 @@ export GOWORK=off
 # re-derives the pinned go.mod from main to compare it with the release commit.
 release-contrib-pin = awk -v v="$$REL_VERSION" '$$1 == "require" && $$2 == "github.com/jeremyhahn/go-quicraft" && NF == 3 { $$3 = v; n++ } { print } END { exit n == 1 ? 0 : 1 }'
 
+# One release runs at a time in a clone (#1720). Two invocations share the
+# records in the git directory (quicraft-release-validated and
+# quicraft-release-upgrade-tested), so a second one could overwrite the first's
+# record between its check and its commit. release-lock, the first step of
+# release and release-candidate, takes the release lock: it
+# creates the directory quicraft-release.lock in the git directory (mkdir is
+# atomic) and writes into it a random value and the process ID of the make
+# running the release. A second invocation finds the directory and stops with
+# an error that names the lock; when the recorded make is not running, it says
+# the lock is stale and how to remove it, and never removes it itself. Every
+# later recipe line starts with release-lock-hold, which refuses unless the
+# lock still holds this invocation's value and, if the line fails, removes the
+# lock only while it is still this invocation's. A line that sets its own EXIT
+# trap calls release_unlock from it. release-unlock, the last step, removes
+# the lock after a release that succeeded. An interrupted release can leave a
+# stale lock behind; the next invocation reports it.
+release-lock-token = $(eval release-lock-token := $(shell od -An -N16 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n'))$(release-lock-token)
+release-lock-path = git rev-parse --path-format=absolute --git-path quicraft-release.lock
+release-lock = @lock="$$($(release-lock-path))" || { echo "ERROR: could not locate the release lock in the git directory. Nothing has been written."; exit 1; }; \
+	printf '%s\n' "$(release-lock-token)" | grep -Eq '^[0-9a-f]{32}$$' || { echo "ERROR: could not make the random value of the release lock. Nothing has been written."; exit 1; }; \
+	if ! err="$$(mkdir "$$lock" 2>&1)"; then \
+	  if [ ! -d "$$lock" ]; then echo "ERROR: could not create the release lock $$lock: $$err. Nothing has been written."; exit 1; fi; \
+	  owner="$$(cat "$$lock/owner" 2>/dev/null)"; pid="$${owner\#\#* }"; \
+	  if [ -n "$$owner" ] && kill -0 "$$pid" 2>/dev/null; then echo "ERROR: another release is running in this clone and holds the release lock $$lock (owner $$owner). One release runs at a time: wait for it to end. If it is not a release of this clone, the lock is stale: remove it with rm -rf '$$lock'. Nothing has been written."; \
+	  else echo "ERROR: the release lock $$lock is stale: the make that took it ($${owner:-no owner recorded}) is not running. One release runs at a time; if no release is running in this clone, remove the stale lock with rm -rf '$$lock' and run the release again. Nothing has been written."; fi; \
+	  exit 1; \
+	fi; \
+	printf '%s %s\n' "$(release-lock-token)" "$$PPID" > "$$lock/owner" || { rm -rf "$$lock"; echo "ERROR: could not write the release lock $$lock. Nothing has been written."; exit 1; }
+release-lock-hold = lock="$$($(release-lock-path))" || { echo "ERROR: could not locate the release lock in the git directory. Refusing to continue."; exit 1; }; \
+	release_held() { test "$$(cat "$$lock/owner" 2>/dev/null)" = "$(release-lock-token) $$PPID"; }; \
+	release_unlock() { ! release_held || rm -rf "$$lock"; }; \
+	release_held || { echo "ERROR: this release no longer holds the release lock $$lock: it was removed or another release took it. One release runs at a time; run it again from the start when no other release is running. Refusing to continue."; exit 1; }; \
+	trap 'rc=$$?; test $$rc -eq 0 || release_unlock' EXIT;
+release-unlock = @$(release-lock-hold) rm -rf "$$lock" || { echo "ERROR: could not remove the release lock $$lock after the release. Remove it with rm -rf '$$lock'."; exit 1; }
+
 # release-entry-checks are the read-only checks of the inputs every release
 # target makes first: the version is stated and of the target's form, the
 # branch is main, RELEASE_GIT runs, the allowed-signers file is readable and
@@ -2467,13 +2569,13 @@ release-contrib-pin = awk -v v="$$REL_VERSION" '$$1 == "require" && $$2 == "gith
 # leaving it in $$local_main; it is one shell line, so a recipe line can go on
 # after it.
 define release-entry-checks
-@test -n "$$REL_VERSION" || { echo "ERROR: state the version explicitly: make $$REL_TARGET VERSION=$$REL_FORM (release-versioning.md decides patch/minor/major -- the recipe refuses to guess)"; exit 1; }
-@test "$$(printf '%s\n' "$$REL_VERSION" | grep -c '')" = 1 && printf '%s' "$$REL_VERSION" | grep -Eq "$$REL_PATTERN" || { echo "ERROR: VERSION is not of the form $$REL_FORM (no leading zeroes, one line, nothing before or after it): $$REL_VERSION"; exit 1; }
-@test "$$(git rev-parse --abbrev-ref HEAD)" = main || { echo "ERROR: releases are cut from main; you are on $$(git rev-parse --abbrev-ref HEAD). 'push $$REL_REMOTE HEAD' would publish this branch."; exit 1; }
-@set -- $$REL_GIT; test $$# -gt 0 && command -v "$$1" >/dev/null 2>&1 || { echo 'ERROR: RELEASE_GIT does not name an executable command -- every git write in this recipe runs through it, and a bad command must fail before VERSION is written'; exit 1; }
-@test -f "$$REL_SIGNERS" && test -r "$$REL_SIGNERS" || { echo "ERROR: the allowed-signers file $$REL_SIGNERS is missing or unreadable. It is the trust anchor the release is verified against; set RELEASE_ALLOWED_SIGNERS to a git allowed-signers file listing your signing key. Nothing has been written."; exit 1; }
-@test -n "$$REL_REMOTE" || { echo 'ERROR: RELEASE_REMOTE is empty -- set it to the remote the release tag is pushed to'; exit 1; }
-@git remote get-url "$$REL_REMOTE" >/dev/null 2>&1 || { echo "ERROR: no git remote named $$REL_REMOTE. Set RELEASE_REMOTE to the remote the release tag is pushed to; the duplicate-tag check below cannot answer against a remote that does not resolve"; exit 1; }
+@$(release-lock-hold) test -n "$$REL_VERSION" || { echo "ERROR: state the version explicitly: make $$REL_TARGET VERSION=$$REL_FORM (release-versioning.md decides patch/minor/major -- the recipe refuses to guess)"; exit 1; }
+@$(release-lock-hold) test "$$(printf '%s\n' "$$REL_VERSION" | grep -c '')" = 1 && printf '%s' "$$REL_VERSION" | grep -Eq "$$REL_PATTERN" || { echo "ERROR: VERSION is not of the form $$REL_FORM (no leading zeroes, one line, nothing before or after it): $$REL_VERSION"; exit 1; }
+@$(release-lock-hold) test "$$(git rev-parse --abbrev-ref HEAD)" = main || { echo "ERROR: releases are cut from main; you are on $$(git rev-parse --abbrev-ref HEAD). 'push $$REL_REMOTE HEAD' would publish this branch."; exit 1; }
+@$(release-lock-hold) set -- $$REL_GIT; test $$# -gt 0 && command -v "$$1" >/dev/null 2>&1 || { echo 'ERROR: RELEASE_GIT does not name an executable command -- every git write in this recipe runs through it, and a bad command must fail before VERSION is written'; exit 1; }
+@$(release-lock-hold) test -f "$$REL_SIGNERS" && test -r "$$REL_SIGNERS" || { echo "ERROR: the allowed-signers file $$REL_SIGNERS is missing or unreadable. It is the trust anchor the release is verified against; set RELEASE_ALLOWED_SIGNERS to a git allowed-signers file listing your signing key. Nothing has been written."; exit 1; }
+@$(release-lock-hold) test -n "$$REL_REMOTE" || { echo 'ERROR: RELEASE_REMOTE is empty -- set it to the remote the release tag is pushed to'; exit 1; }
+@$(release-lock-hold) git remote get-url "$$REL_REMOTE" >/dev/null 2>&1 || { echo "ERROR: no git remote named $$REL_REMOTE. Set RELEASE_REMOTE to the remote the release tag is pushed to; the duplicate-tag check below cannot answer against a remote that does not resolve"; exit 1; }
 endef
 
 release-main-check = git -c fetch.pruneTags=false -c "remote.$$REL_REMOTE.pruneTags=false" fetch --quiet --no-tags --refmap= --no-prune --no-prune-tags "$$REL_REMOTE" refs/heads/main || { echo "ERROR: could not fetch main from $$REL_REMOTE to compare it with the local main. Refusing to continue: an unreachable remote is not a matching main. Nothing has been written."; exit 1; }; \
@@ -2491,34 +2593,33 @@ test "$$local_main" = "$$remote_main" || { echo "ERROR: the local main $$local_m
 # every check itself afterwards, because time passes while the gates run, and
 # in release and release-candidate (REL_ONE_COMMIT) it writes nothing unless
 # main is still the recorded commit: every gate and the release parent use
-# one checked commit. release-alpha runs no gate and no preflight, and reads
-# no record.
+# one checked commit.
 define release-preflight
-@validated_file="$$(git rev-parse --git-path quicraft-release-validated)" && rm -f "$$validated_file" || { echo "ERROR: could not clear the record of the checked main commit. Nothing has been written."; exit 1; }
+@$(release-lock-hold) validated_file="$$(git rev-parse --git-path quicraft-release-validated)" && rm -f "$$validated_file" || { echo "ERROR: could not clear the record of the checked main commit. Nothing has been written."; exit 1; }
 $(release-entry-checks)
-@st="$$(git status --porcelain)" || { echo 'ERROR: could not read the working tree state: git status failed. A state that cannot be read is not a clean tree, so the release gates do not run. Nothing has been written.'; exit 1; }; \
+@$(release-lock-hold) st="$$(git status --porcelain)" || { echo 'ERROR: could not read the working tree state: git status failed. A state that cannot be read is not a clean tree, so the release gates do not run. Nothing has been written.'; exit 1; }; \
 test -z "$$st" || { echo 'ERROR: working tree not clean. The release gates run scripts of the commit being released, so they run only on a clean main that the release remote holds. Nothing has been written.'; exit 1; }
-@validated_file="$$(git rev-parse --git-path quicraft-release-validated)" || { echo "ERROR: could not locate the record of the checked main commit. Nothing has been written."; exit 1; }; \
+@$(release-lock-hold) validated_file="$$(git rev-parse --git-path quicraft-release-validated)" || { echo "ERROR: could not locate the record of the checked main commit. Nothing has been written."; exit 1; }; \
 $(release-main-check); \
 printf '%s\n' "$$local_main" > "$$validated_file" || { echo "ERROR: could not record the checked main commit. Nothing has been written."; exit 1; }
 endef
 
 define release-body
 $(release-entry-checks)
-@! git rev-parse -q --verify "refs/tags/$$REL_VERSION" >/dev/null || { echo "ERROR: tag $$REL_VERSION already exists locally"; exit 1; }
-@rc=0; git ls-remote --exit-code --tags "$$REL_REMOTE" "refs/tags/$$REL_VERSION" >/dev/null 2>&1 || rc=$$?; \
+@$(release-lock-hold) ! git rev-parse -q --verify "refs/tags/$$REL_VERSION" >/dev/null || { echo "ERROR: tag $$REL_VERSION already exists locally"; exit 1; }
+@$(release-lock-hold) rc=0; git ls-remote --exit-code --tags "$$REL_REMOTE" "refs/tags/$$REL_VERSION" >/dev/null 2>&1 || rc=$$?; \
 case "$$rc" in \
   0) echo "ERROR: tag $$REL_VERSION already exists on $$REL_REMOTE (a local check alone would miss this and fail the push AFTER committing VERSION)"; exit 1 ;; \
   2) : ;; \
   *) echo "ERROR: could not reach $$REL_REMOTE to check whether tag $$REL_VERSION exists. Refusing to continue: an unreachable remote is not an absent tag"; exit 1 ;; \
 esac
-@st="$$(git status --porcelain)" || { echo 'ERROR: could not read the working tree state: git status failed. A state that cannot be read is not a clean tree. Nothing has been written.'; exit 1; }; \
+@$(release-lock-hold) st="$$(git status --porcelain)" || { echo 'ERROR: could not read the working tree state: git status failed. A state that cannot be read is not a clean tree. Nothing has been written.'; exit 1; }; \
 test -z "$$st" || { echo 'ERROR: working tree not clean'; exit 1; }
-@ver="## [$${REL_VERSION#v}]"; awk -v ver="$$ver" 'index($$0, ver) == 1 { f = 1 } END { exit f ? 0 : 1 }' CHANGELOG.md || { echo "ERROR: CHANGELOG.md has no \"$$ver\" section heading. Matched LITERALLY and anchored at the line start, at least as strictly as .github/workflows/release.yml matches it -- an unanchored prose mention does not count, and neither does a near-miss heading"; exit 1; }
-@$(release-contrib-pin) contrib/dragonboat/go.mod >/dev/null || { echo "ERROR: contrib/dragonboat/go.mod does not hold exactly one 'require github.com/jeremyhahn/go-quicraft <version>' line. The release commit pins it to $$REL_VERSION so the contrib/dragonboat/$$REL_VERSION tag is importable; nothing has been written."; exit 1; }
-@! git rev-parse -q --verify "refs/tags/contrib/dragonboat/$$REL_VERSION" >/dev/null || { echo "ERROR: tag contrib/dragonboat/$$REL_VERSION already exists locally"; exit 1; }
-@! git rev-parse -q --verify "refs/tags/test/performance/$$REL_VERSION" >/dev/null || { echo "ERROR: tag test/performance/$$REL_VERSION already exists locally"; exit 1; }
-@for t in "test/performance/$$REL_VERSION" "contrib/dragonboat/$$REL_VERSION"; do \
+@$(release-lock-hold) ver="## [$${REL_VERSION#v}]"; awk -v ver="$$ver" 'index($$0, ver) == 1 { f = 1 } END { exit f ? 0 : 1 }' CHANGELOG.md || { echo "ERROR: CHANGELOG.md has no \"$$ver\" section heading. Matched LITERALLY and anchored at the line start, at least as strictly as .github/workflows/release.yml matches it -- an unanchored prose mention does not count, and neither does a near-miss heading"; exit 1; }
+@$(release-lock-hold) $(release-contrib-pin) contrib/dragonboat/go.mod >/dev/null || { echo "ERROR: contrib/dragonboat/go.mod does not hold exactly one 'require github.com/jeremyhahn/go-quicraft <version>' line. The release commit pins it to $$REL_VERSION so the contrib/dragonboat/$$REL_VERSION tag is importable; nothing has been written."; exit 1; }
+@$(release-lock-hold) ! git rev-parse -q --verify "refs/tags/contrib/dragonboat/$$REL_VERSION" >/dev/null || { echo "ERROR: tag contrib/dragonboat/$$REL_VERSION already exists locally"; exit 1; }
+@$(release-lock-hold) ! git rev-parse -q --verify "refs/tags/test/performance/$$REL_VERSION" >/dev/null || { echo "ERROR: tag test/performance/$$REL_VERSION already exists locally"; exit 1; }
+@$(release-lock-hold) for t in "test/performance/$$REL_VERSION" "contrib/dragonboat/$$REL_VERSION"; do \
   rc=0; git ls-remote --exit-code --tags "$$REL_REMOTE" "refs/tags/$$t" >/dev/null 2>&1 || rc=$$?; \
   case "$$rc" in \
     0) echo "ERROR: tag $$t already exists on $$REL_REMOTE (the release would fail at the push AFTER committing VERSION and tagging $$REL_VERSION)"; exit 1 ;; \
@@ -2526,8 +2627,8 @@ test -z "$$st" || { echo 'ERROR: working tree not clean'; exit 1; }
     *) echo "ERROR: could not reach $$REL_REMOTE to check whether tag $$t exists. Refusing to continue: an unreachable remote is not an absent tag"; exit 1 ;; \
   esac; \
 done
-@$(release-main-check)
-@url="$$(git remote get-url "$$REL_REMOTE")" && base="$$(git rev-parse --verify -q 'refs/heads/main^{commit}')" || { echo "ERROR: could not resolve $$REL_REMOTE's URL or main before writing anything"; exit 1; }; \
+@$(release-lock-hold) $(release-main-check)
+@$(release-lock-hold) url="$$(git remote get-url "$$REL_REMOTE")" && base="$$(git rev-parse --verify -q 'refs/heads/main^{commit}')" || { echo "ERROR: could not resolve $$REL_REMOTE's URL or main before writing anything"; exit 1; }; \
 relgit() { printf '%s\n' "$$REL_GIT $$*"; $$REL_GIT "$$@"; }; \
 if [ -n "$$REL_ONE_COMMIT" ]; then validated="$$(cat "$$(git rev-parse --git-path quicraft-release-validated)" 2>/dev/null)"; test -n "$$validated" && test "$$base" = "$$validated" || { echo "ERROR: main $$base is not the commit release-preflight checked and the release gates ran on ($${validated:-none recorded}). Every gate and the release parent use one checked commit; run the release again from the start. Nothing has been written."; exit 1; }; fi; \
 if [ -n "$$REL_UPGRADE_GATE" ]; then tested="$$(cat "$$(git rev-parse --git-path quicraft-release-upgrade-tested)" 2>/dev/null)"; test -n "$$tested" && test "$$base" = "$$tested" || { echo "ERROR: main $$base is not the commit the upgrade gate tested ($${tested:-none recorded}). Refusing to publish a commit the upgrade test did not pass on. Nothing has been written."; exit 1; }; fi; \
@@ -2555,7 +2656,7 @@ for pair in "$$tag $$REL_VERSION" "$$ptag test/performance/$$REL_VERSION" "$$cta
   git cat-file tag "$$1" | awk -v o="object $$commit" -v n="tag $$2" 'NR == 1 { a = ($$0 == o) } NR == 2 { b = ($$0 == "type commit") } NR == 3 { c = ($$0 == n) } END { exit !(a && b && c) }' || { echo "ERROR: tag object $$1 does not point at the release commit $$commit under the name $$2. Nothing has been pushed. Reset with: $$reset"; exit 1; }; \
 done; \
 author="$$(git log -1 --format='%ae' "$$commit")"; \
-pinned="$$(mktemp)" || exit 1; trap 'rm -f "$$pinned"' EXIT; \
+pinned="$$(mktemp)" || exit 1; trap 'rc=$$?; rm -f "$$pinned"; test $$rc -eq 0 || release_unlock' EXIT; \
 awk -v who="$$author" '/^[[:space:]]*(#|$$)/ { next } { n = split($$1, p, ","); for (i = 1; i <= n; i++) if (p[i] == who) { print; next } }' "$$REL_SIGNERS" > "$$pinned" || exit 1; \
 test -s "$$pinned" || { echo "ERROR: the release commit's author <$$author> is not a principal in $$REL_SIGNERS. Nothing has been pushed. Reset with: $$reset"; exit 1; }; \
 verify() { git -c gpg.program=false -c gpg.openpgp.program=false -c gpg.x509.program=false -c gpg.ssh.allowedSignersFile="$$pinned" "$$@" >/dev/null 2>&1; }; \
@@ -2603,13 +2704,13 @@ endef
 # has a wire layout to protect), and is skipped only when that golden is
 # absent. An empty or unresolved $$REL_REMOTE is refused by release-preflight
 # before the gate runs.
-release-wire-gate = @if test -n "$$REL_REMOTE" && git remote get-url "$$REL_REMOTE" >/dev/null 2>&1; then \
+release-wire-gate = @$(release-lock-hold) if test -n "$$REL_REMOTE" && git remote get-url "$$REL_REMOTE" >/dev/null 2>&1; then \
 	validated="$$(cat "$$(git rev-parse --git-path quicraft-release-validated)" 2>/dev/null)"; \
 	test -n "$$validated" && test "$$(git rev-parse --abbrev-ref HEAD)" = main && test "$$(git rev-parse --verify -q 'refs/heads/main^{commit}')" = "$$validated" && test -z "$$(git status --porcelain)" || { echo "ERROR: the wire gate runs only the scripts of the main commit release-preflight checked against $$REL_REMOTE ($${validated:-none recorded}), on a clean main at that commit; main, the branch or the working tree is not that. Nothing has been written."; exit 1; }; \
 	git -c fetch.pruneTags=false -c "remote.$$REL_REMOTE.pruneTags=false" fetch --quiet --no-tags --refmap= --prune --no-prune-tags "$$REL_REMOTE" '+refs/tags/v*:refs/release-baseline/v*' || { echo "ERROR: could not fetch tags from $$REL_REMOTE to choose the wire version baseline. Refusing to continue: an unreachable remote is not an absent baseline. Nothing has been written."; exit 1; }; \
 	tag="$$(git for-each-ref --sort=-v:refname --format='%(refname:lstrip=2)' refs/release-baseline/ | grep -v -- '-alpha$$' | head -n 1)"; \
 	work="$$(mktemp -d)" || { echo "ERROR: could not make the wire gate's temporary directory. Nothing has been written."; exit 1; }; \
-	trap 'git worktree remove --force "$$work/tree" >/dev/null 2>&1; rm -rf "$$work"' EXIT; \
+	trap 'rc=$$?; git worktree remove --force "$$work/tree" >/dev/null 2>&1; rm -rf "$$work"; test $$rc -eq 0 || release_unlock' EXIT; \
 	git worktree add -q --detach "$$work/tree" "$$validated" || { echo "ERROR: could not make a worktree of the checked main commit $$validated. Nothing has been written."; exit 1; }; \
 	if [ -z "$$tag" ] && [ -e "$$work/tree/pkg/proto/testdata/wire_layout.golden" ]; then echo "ERROR: $$REL_REMOTE advertises no non-alpha v* release tag to use as the wire version baseline, but this tree holds pkg/proto/testdata/wire_layout.golden, so it has a wire layout to protect. Refusing to continue: push the baseline release tag to $$REL_REMOTE first. Nothing has been written."; exit 1; \
 	elif [ -z "$$tag" ]; then echo "check-wire-version: no non-alpha v* release tag yet; skipping the wire version gate"; \
@@ -2629,8 +2730,8 @@ release-wire-gate = @if test -n "$$REL_REMOTE" && git remote get-url "$$REL_REMO
 # or before v1.0.0-rc.2 has no base line (the disk formats' wipe boundary,
 # docs/compatibility/architecture.md): the selector says so, and the gate
 # records the commit and passes without the test. Any other $$REL_VERSION with
-# no base line, or a failing upgrade test, refuses. release.yml's upgrade job runs the same test again
-# before Publish. An empty or unresolved $$REL_REMOTE, or a $$REL_VERSION not
+# no base line, or a failing upgrade test, refuses. The upgrade job of release-gates.yml, which release.yml
+# calls, runs the same test again before Publish. An empty or unresolved $$REL_REMOTE, or a $$REL_VERSION not
 # of the target's form, is left to release-body, which refuses it.
 #
 # The test builds and runs the chosen release, so it is authenticated first,
@@ -2644,7 +2745,9 @@ release-wire-gate = @if test -n "$$REL_REMOTE" && git remote get-url "$$REL_REMO
 #
 # The gate runs only on a clean main at the commit release-preflight recorded
 # (quicraft-release-validated), the commit the wire gate ran on, and refuses
-# when main is another one or no record exists. It builds the new side from a
+# when main is another one or no record exists. The selector is read from that
+# commit (git show) into a private temporary file and run from there, never
+# from the checkout, which can change after the commit was recorded. It builds the new side from a
 # temporary git worktree of that commit, never the live checkout, so a branch change
 # in between does not change what is built; a trap removes the worktree on
 # every exit, a failure included. The sub-make runs there under env -i with a
@@ -2656,43 +2759,51 @@ release-wire-gate = @if test -n "$$REL_REMOTE" && git remote get-url "$$REL_REMO
 # tree changed while the test ran, and release-body (REL_UPGRADE_GATE) writes
 # the release commit only on top of that recorded commit, so the candidate
 # published is the commit the upgrade test passed on.
-release-upgrade-gate = @if test -n "$$REL_REMOTE" && git remote get-url "$$REL_REMOTE" >/dev/null 2>&1 && printf '%s\n' "$$REL_VERSION" | grep -Eq -- "$$REL_PATTERN"; then \
+release-upgrade-gate = @$(release-lock-hold) if test -n "$$REL_REMOTE" && git remote get-url "$$REL_REMOTE" >/dev/null 2>&1 && printf '%s\n' "$$REL_VERSION" | grep -Eq -- "$$REL_PATTERN"; then \
 	tested_file="$$(git rev-parse --git-path quicraft-release-upgrade-tested)" && rm -f "$$tested_file" || { echo "ERROR: could not clear the upgrade gate's record of the tested commit. Nothing has been written."; exit 1; }; \
 	test "$$(git rev-parse --abbrev-ref HEAD)" = main && test -z "$$(git status --porcelain)" || { echo "ERROR: the upgrade test runs on a clean main, the commit the release publishes; you are on $$(git rev-parse --abbrev-ref HEAD) or the working tree is not clean. Nothing has been written."; exit 1; }; \
 	validated="$$(cat "$$(git rev-parse --git-path quicraft-release-validated)" 2>/dev/null)"; tested="$$(git rev-parse --verify -q 'refs/heads/main^{commit}')"; \
 	test -n "$$validated" && test "$$tested" = "$$validated" || { echo "ERROR: the upgrade test runs only on the main commit release-preflight checked and the wire gate ran on ($${validated:-none recorded}); main is $${tested:-unresolved}. Refusing to continue. Nothing has been written."; exit 1; }; \
-	from="$$(PREVIOUS_CANDIDATE_TAGS=refs/release-baseline bash test/upgrade/previous-candidate.sh "$$REL_VERSION" HEAD)" || { echo "ERROR: could not choose the release to upgrade from: $$REL_REMOTE advertises no base line for $$REL_VERSION (a candidate or final from v1.0.0-rc.2 on, ordering below it, at a commit other than HEAD). Refusing to continue: the upgrade test never skips. Nothing has been written."; exit 1; }; \
-	if test -z "$$from"; then test "$$(git rev-parse --verify -q 'refs/heads/main^{commit}')" = "$$tested" || { echo "ERROR: main changed while the upgrade gate chose its base line: it is no longer the commit release-preflight checked ($$tested). Refusing to continue. Nothing has been written."; exit 1; }; echo "release-upgrade-gate: $$REL_VERSION has no base line, so there is no upgrade to test; recording main ($$tested)"; printf '%s\n' "$$tested" > "$$tested_file" || { echo "ERROR: could not record the tested commit. Nothing has been written."; exit 1; }; exit 0; fi; \
+	selector="$$(mktemp)" || { echo "ERROR: could not make a private file for the upgrade gate's selector. Nothing has been written."; exit 1; }; trap 'rc=$$?; rm -f "$$selector"; test $$rc -eq 0 || release_unlock' EXIT; \
+	git show "$$tested:test/upgrade/previous-candidate.sh" > "$$selector" || { echo "ERROR: could not read test/upgrade/previous-candidate.sh from the checked main commit $$tested. Nothing has been written."; exit 1; }; \
+	from="$$(PREVIOUS_CANDIDATE_TAGS=refs/release-baseline bash "$$selector" "$$REL_VERSION" HEAD)" || { echo "ERROR: could not choose the release to upgrade from: $$REL_REMOTE advertises no base line for $$REL_VERSION (a candidate or final from v1.0.0-rc.2 on, ordering below it, at a commit other than HEAD). Refusing to continue: the upgrade test never skips. Nothing has been written."; exit 1; }; \
+	if test -z "$$from"; then test "$$(git rev-parse --verify -q 'refs/heads/main^{commit}')" = "$$tested" || { echo "ERROR: main changed while the upgrade gate chose its base line: it is no longer the commit release-preflight checked ($$tested). Refusing to continue. Nothing has been written."; exit 1; }; echo "release-upgrade-gate: $$REL_VERSION has no base line, so there is no upgrade to test; recording main ($$tested)"; release_held || { echo "ERROR: this release lost the release lock $$lock while the upgrade gate ran. Refusing to record the tested commit. Nothing has been written."; exit 1; }; printf '%s\n' "$$tested" > "$$tested_file" || { echo "ERROR: could not record the tested commit. Nothing has been written."; exit 1; }; exit 0; fi; \
 	test -f "$$REL_SIGNERS" && test -r "$$REL_SIGNERS" || { echo "ERROR: could not authenticate the release to upgrade from, $$from: the allowed-signers file $$REL_SIGNERS is missing or unreadable. Refusing to build or run it. Nothing has been written."; exit 1; }; \
 	tagobj="$$(git rev-parse --verify -q "refs/release-baseline/$$from")" && test "$$(git cat-file -t "$$tagobj")" = tag || { echo "ERROR: could not authenticate the release to upgrade from, $$from: $$REL_REMOTE's tag is not an annotated tag object, so it carries no signature. Refusing to build or run it. Nothing has been written."; exit 1; }; \
 	git cat-file tag "$$tagobj" | awk -v n="tag $$from" 'NR == 2 { b = ($$0 == "type commit") } NR == 3 { c = ($$0 == n) } END { exit !(b && c) }' || { echo "ERROR: could not authenticate the release to upgrade from, $$from: the tag object $$tagobj is not a tag of a commit named $$from. Refusing to build or run it. Nothing has been written."; exit 1; }; \
 	tagger="$$(git for-each-ref --format='%(taggeremail)' "refs/release-baseline/$$from" | tr -d '<>')"; \
-	pinned="$$(mktemp)" || exit 1; trap 'rm -f "$$pinned"' EXIT; \
+	pinned="$$(mktemp)" || exit 1; trap 'rc=$$?; rm -f "$$selector" "$$pinned"; test $$rc -eq 0 || release_unlock' EXIT; \
 	awk -v who="$$tagger" '/^[[:space:]]*(\#|$$)/ { next } { n = split($$1, p, ","); for (i = 1; i <= n; i++) if (p[i] == who) { print; next } }' "$$REL_SIGNERS" > "$$pinned" || exit 1; \
 	test -n "$$tagger" && test -s "$$pinned" || { echo "ERROR: could not authenticate the release to upgrade from, $$from: its tagger <$$tagger> is not a principal in $$REL_SIGNERS. Refusing to build or run it. Nothing has been written."; exit 1; }; \
 	git -c gpg.program=false -c gpg.openpgp.program=false -c gpg.x509.program=false -c gpg.ssh.allowedSignersFile="$$pinned" verify-tag "$$tagobj" >/dev/null 2>&1 || { echo "ERROR: could not authenticate the release to upgrade from, $$from: its signature does not verify against a key $$REL_SIGNERS lists for <$$tagger>. Refusing to build or run it. Nothing has been written."; exit 1; }; \
 	fromcommit="$$(git rev-parse --verify -q "$$tagobj^{commit}")" || { echo "ERROR: could not authenticate the release to upgrade from, $$from: the verified tag does not peel to a commit. Nothing has been written."; exit 1; }; \
 	echo "release-upgrade-gate: upgrading from $$from ($$fromcommit, signed tag verified against $$REL_SIGNERS) to main ($$tested)"; \
 	work="$$(mktemp -d)" || { echo "ERROR: could not make the upgrade test's temporary directory. Nothing has been written."; exit 1; }; \
-	trap 'git worktree remove --force "$$work/tree" >/dev/null 2>&1; rm -rf "$$work"; rm -f "$$pinned"' EXIT; \
+	trap 'rc=$$?; git worktree remove --force "$$work/tree" >/dev/null 2>&1; rm -rf "$$work"; rm -f "$$selector" "$$pinned"; test $$rc -eq 0 || release_unlock' EXIT; \
 	mkdir "$$work/home" "$$work/tmp" && git worktree add -q --detach "$$work/tree" "$$tested" || { echo "ERROR: could not make a worktree of the tested commit $$tested. Nothing has been written."; exit 1; }; \
 	gocache="$$($(GO) env GOCACHE)" && gomodcache="$$($(GO) env GOMODCACHE)" || { echo "ERROR: could not read the Go cache locations. Nothing has been written."; exit 1; }; \
 	( cd "$$work/tree" && env -i PATH="$$PATH" HOME="$$work/home" TMPDIR="$$work/tmp" GOCACHE="$$gocache" GOMODCACHE="$$gomodcache" UPGRADE_FROM="$$fromcommit" $(MAKE) --no-print-directory test-upgrade ) || { echo "ERROR: the upgrade test from $$from failed. Refusing to continue. Nothing has been written."; exit 1; }; \
 	test "$$(git rev-parse --abbrev-ref HEAD)" = main && test "$$(git rev-parse --verify -q 'refs/heads/main^{commit}')" = "$$tested" && test -z "$$(git status --porcelain)" || { echo "ERROR: main, the branch or the working tree changed while the upgrade test ran: main is $$(git rev-parse --verify -q 'refs/heads/main^{commit}'), not the commit the upgrade gate tested ($$tested). Refusing to continue. Nothing has been written."; exit 1; }; \
+	release_held || { echo "ERROR: this release lost the release lock $$lock while the upgrade test ran. Refusing to record the tested commit. Nothing has been written."; exit 1; }; \
 	printf '%s\n' "$$tested" > "$$tested_file" || { echo "ERROR: could not record the tested commit. Nothing has been written."; exit 1; }; \
 	fi
 
-release-alpha: export override REL_VERSION := $(if $(filter command line,$(origin VERSION)),$(value VERSION),)
-release-alpha: export override REL_REMOTE  := $(value RELEASE_REMOTE)
-release-alpha: export override REL_GIT     := $(value RELEASE_GIT)
-release-alpha: export override REL_SIGNERS := $(value RELEASE_ALLOWED_SIGNERS)
-release-alpha: export override REL_TARGET  := release-alpha
-release-alpha: export override REL_FORM    := vX.Y.Z-alpha
-release-alpha: export override REL_PATTERN := ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-alpha$$
-release-alpha: export override REL_ONE_COMMIT :=
-release-alpha: export override REL_UPGRADE_GATE :=
+# release-evidence-gate runs scripts/check-rc-evidence.sh in release, after
+# release-wire-gate and before release-body: a stable version needs a passing
+# candidate run (make candidate-evidence) recorded for its newest candidate's
+# commit, and no change since but VERSION, the changelog and docs/. The
+# candidate is chosen among the release remote's tags as release-wire-gate
+# fetched them into refs/release-baseline/, never a local-only tag. An empty
+# or unresolved $$REL_REMOTE, or a $$REL_VERSION not of the target's form, is
+# left to release-body, which refuses it.
+release-evidence-gate = @if test -n "$$REL_REMOTE" && git remote get-url "$$REL_REMOTE" >/dev/null 2>&1 && printf '%s\n' "$$REL_VERSION" | grep -Eq -- "$$REL_PATTERN"; then \
+	bash scripts/check-rc-evidence.sh "$$REL_VERSION" refs/release-baseline || exit 1; \
+	fi
+
+# release-alpha cuts nothing and always refuses: release-on-push.yml publishes
+# every alpha, after its release gates passed (#1961).
 release-alpha:
-	$(release-body)
+	@echo "ERROR: no alpha is cut by hand. .github/workflows/release-on-push.yml publishes one for a green push to main, after the release gates pass. Use make release-candidate or make release for the other versions. Nothing has been written." >&2; exit 1
 
 # QuicRaft is a Go library. Publish its compiled package archive for each
 # supported Linux release architecture, and a checksum manifest.
@@ -2703,20 +2814,22 @@ release-artifacts:
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(GO) build -trimpath -buildmode=archive -o "$(BUILD_DIR)/release/go-quicraft-linux-arm64.a" ./pkg
 	cd "$(BUILD_DIR)/release" && sha256sum go-quicraft-linux-amd64.a go-quicraft-linux-arm64.a > SHA256SUMS
 
-# Green main pushes use the same vX.Y.Z-alpha form as release-alpha.
-# The selector is read-only; the workflow creates the tag on the CI commit.
+# The alpha version after the highest tag that is not a release candidate. The
+# selector is read-only. No workflow calls it: scripts/release-publish.sh
+# chooses an alpha's version, and also counts no candidate.
 .PHONY: next-alpha-version
 next-alpha-version:
 	@set -eu; \
 	tags=$$(git -c versionsort.suffix=- tag --list 'v*' --sort=-v:refname); \
-	latest=$$(printf '%s\n' "$$tags" | head -1); \
+	latest=$$(printf '%s\n' "$$tags" | awk '!/^v(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)-rc[.][1-9][0-9]*$$/ && !n++'); \
 	latest=$${latest:-v0.0.0}; \
-	printf '%s\n' "$$latest" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$$' || { echo "Invalid highest tag: $$latest" >&2; exit 1; }; \
-	base=$${latest%%-*}; patch=$${base##*.}; next=$$((patch + 1)); \
+	base=$${latest%%-*}; \
+	printf '%s\n' "$$base" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$$' || { echo "Invalid highest tag: $$latest" >&2; exit 1; }; \
+	patch=$${base##*.}; next=$$((patch + 1)); \
 	test "$$next" -gt "$$patch" || { echo "Patch overflow: $$latest" >&2; exit 1; }; \
 	printf '%s.%s-alpha\n' "$${base%.*}" "$$next"
 
-# Exercise the same version selector the green-main release workflow uses.
+# Exercise the next-alpha-version selector.
 .PHONY: check-next-alpha-version
 check-next-alpha-version:
 	@set -eu; \
@@ -2728,9 +2841,15 @@ check-next-alpha-version:
 		test "$$actual" = "$$1" || { echo "Expected $$1, got $$actual"; exit 1; }; \
 	}; \
 	check v0.0.1-alpha; \
+	git -C "$$work" -c tag.gpgSign=false tag v1.1.0-rc.1; \
+	check v0.0.1-alpha; \
+	git -C "$$work" -c tag.gpgSign=false tag v1.0.9-alpha; \
+	check v1.0.10-alpha; \
+	git -C "$$work" -c tag.gpgSign=false tag v1.1.0; \
+	check v1.1.1-alpha; \
 	git -C "$$work" -c tag.gpgSign=false tag v1.9.9; \
 	git -C "$$work" -c tag.gpgSign=false tag v1.10.9-rc.2; \
-	check v1.10.10-alpha; \
+	check v1.9.10-alpha; \
 	git -C "$$work" -c tag.gpgSign=false tag v1.10.10-alpha; \
 	check v1.10.11-alpha; \
 	git -C "$$work" -c tag.gpgSign=false tag v2.0.0; \
@@ -2747,12 +2866,15 @@ release: export override REL_PATTERN := ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[
 release: export override REL_ONE_COMMIT := 1
 release: export override REL_UPGRADE_GATE :=
 release:
+	$(release-lock)
 	$(release-preflight)
 	$(release-wire-gate)
+	$(release-evidence-gate)
 	$(release-body)
+	$(release-unlock)
 
-# release-candidate cuts a release candidate, vX.Y.Z-rc.N (release-versioning.md
-# §1a). N is a positive integer without leading zeroes. A candidate is never
+# release-candidate cuts a release candidate, vX.Y.Z-rc.N.
+# N is a positive integer without leading zeroes. A candidate is never
 # inferred: VERSION must be stated on the command line like every other release.
 # VERSION and the CHANGELOG heading carry the unprefixed form (X.Y.Z-rc.N).
 release-candidate: export override REL_VERSION := $(if $(filter command line,$(origin VERSION)),$(value VERSION),)
@@ -2765,10 +2887,12 @@ release-candidate: export override REL_PATTERN := ^v(0|[1-9][0-9]*)\.(0|[1-9][0-
 release-candidate: export override REL_UPGRADE_GATE := 1
 release-candidate: export override REL_ONE_COMMIT := 1
 release-candidate:
+	$(release-lock)
 	$(release-preflight)
 	$(release-wire-gate)
 	$(release-upgrade-gate)
 	$(release-body)
+	$(release-unlock)
 
 deps-latest:
 	@GOWORK=off sh -c ' \

@@ -17,11 +17,12 @@ package engine
 import "github.com/jeremyhahn/go-quicraft/pkg/proto"
 
 // MessageSender is the interface for sending Raft protocol messages to
-// remote peers. The engine calls Send after producing an Update in the
-// step worker, pipelining message delivery before persistence.
+// remote peers. The engine calls Send from the step worker after producing
+// an Update, before persistence, and from the commit worker after
+// persistence for the messages that must follow it.
 //
 // Implementations must be safe for concurrent use by multiple step
-// workers. Send must not block; it buffers messages into the transport
+// and commit workers. Send must not block; it buffers messages into the transport
 // send queue. Messages that cannot be delivered are silently dropped
 // (Raft handles retransmission via heartbeat/replicate cycles).
 type MessageSender interface {
@@ -49,7 +50,7 @@ type MessageSender interface {
 	// retried on transient failure — the message is one-shot, and
 	// losing it leaves the peer paused without a countdown armed.
 	//
-	// SendSnapshot is called from the step worker goroutine. The
+	// SendSnapshot is called from a step or commit worker goroutine. The
 	// implementation must not block; it should launch the transfer
 	// asynchronously and return immediately.
 	SendSnapshot(msg proto.Message)

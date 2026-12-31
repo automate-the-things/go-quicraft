@@ -42,7 +42,7 @@ sealed or uninitialised. The WAL resolves the capability once and writes every
 record against it, so it must tell "cannot bind" from "cannot say yet".
 `*seal.Barrier` implements it.
 
-### `seal.ContextBinding`'s zero value is `Unresolved`
+### `seal.ContextBinding`'s zero value is `ContextBindingUnresolved`
 
 | Constant | Value | Meaning |
 |---|---|---|
@@ -131,13 +131,13 @@ follows an upgrade across a wipe boundary, see the
 ## Versioning and deprecation
 
 - The exported Go API carries no compatibility promise between minor versions
-  before 1.0 ([architecture.md](architecture.md#stability-guarantee)). A
+  before 1.1.0 ([architecture.md](architecture.md#stability-guarantee)). A
   removal, a signature change, or a run-time behaviour change a caller can
   observe is listed in the CHANGELOG under BREAKING.
-- Before 1.0 there is no deprecation window: a deprecated alias lives at most
-  until the next minor version. From v1.0.0 a name is deprecated at least one
-  MINOR release before the MAJOR that removes it
-  ([architecture.md](architecture.md#from-v100)).
+- Before 1.1.0 there is no deprecation window: a deprecated alias lives at most
+  until the next minor version. From v1.1.0 a name is deprecated at least two
+  MINOR releases before the MAJOR that removes it
+  ([architecture.md](architecture.md#from-v110)).
 - Every format version constant follows the
   [format versioning rule](architecture.md#format-versioning).
   An embedder compares against `proto.WireVersion` and

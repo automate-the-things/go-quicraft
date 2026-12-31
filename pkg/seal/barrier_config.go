@@ -23,6 +23,11 @@ import "crypto/fips140"
 //
 // Contract:
 //
+//   - The Epoch it is handed is not always one a root key has verified: a
+//     failed Unseal writes its backoff counters through this persister with
+//     the epoch of the stored blob unchanged. Raise a MinEpoch floor record
+//     only from BarrierConfig.VerifiedEpochHook, never from a blob seen here.
+//
 //   - Returning nil MUST mean the blob is durable — it will be read back
 //     verbatim after a crash. The barrier activates the new epoch only after
 //     a nil return, so a premature nil re-introduces the data-loss window this
@@ -46,13 +51,17 @@ import "crypto/fips140"
 //     the exact duplicate-key condition the invocation cap exists to bound.
 //
 //     WHAT THE BARRIER NOW ENFORCES — the load-generation fence. This persister
-//     is the mechanism: every Unseal writes back SealedRootKey.LoadGeneration+1
-//     through it BEFORE the barrier will encrypt, so each load leaves a claim in
-//     the blob. A barrier later handed a blob whose generation is above its own
+//     is the mechanism: every Unseal writes back a SealedRootKey.LoadGeneration
+//     one above both the blob's and the highest this barrier has held, through
+//     it BEFORE the barrier will encrypt, so each load leaves a claim in the
+//     blob. SetSealedRootKey on an unsealed barrier writes a verified blob below
+//     the barrier's claim back with the claimed generation before it adopts it.
+//     A barrier later handed a blob whose generation is above its own
 //     claim knows another loader has taken the state and fails closed,
 //     permanently, with ErrBarrierSuperseded — Encrypt, Rotate and
 //     PurgeEpochsBefore all refuse, while Decrypt keeps working. The persister
-//     is therefore called once per Unseal even when nothing else changed.
+//     is therefore called at least once per Unseal even when nothing else
+//     changed.
 //
 //     WHAT IT DOES NOT DETECT. The fence is checked when state is LOADED
 //     (SetSealedRootKey) and enforced when state is WRITTEN or USED; the barrier
@@ -72,7 +81,9 @@ type StatePersister func(*SealedRootKey) error
 // BarrierConfig configures the algorithm-agile epoch barrier.
 type BarrierConfig struct {
 	// Algorithm selects the symmetric encryption algorithm used for barrier
-	// data encryption. Default: auto-selected via SelectOptimalAlgorithm().
+	// data encryption. REQUIRED: the zero value is not an algorithm and
+	// Validate refuses it with ErrUnsupportedAlgorithm. DefaultBarrierConfig
+	// sets it from SelectOptimalAlgorithm(false).
 	//
 	// PIN THIS EXPLICITLY for any deployment whose at-rest data outlives the
 	// host that wrote it. The default is derived from the local CPU, and the
@@ -132,7 +143,10 @@ type BarrierConfig struct {
 	// InvocationLimit is the max encrypt operations per key epoch.
 	// Default: 2^32 (NIST SP 800-38D for random 96-bit nonces).
 	// Set to 0 for default; -1 to disable. See NonceTracking: with tracking on,
-	// the epoch must rotate well before this limit or the tracker exhausts memory.
+	// the epoch must rotate well before this limit, or the default nonce
+	// tracker reaches its limit of entries and saturates: it then records no
+	// new nonce, so only a repeat of one it already holds is detected for the
+	// rest of the epoch.
 	InvocationLimit int64
 
 	// RotationThreshold is the percentage of InvocationLimit at which
@@ -234,7 +248,13 @@ type BarrierConfig struct {
 
 	// MinEpoch is a floor on the epoch a persisted SealedRootKey may name.
 	// SetSealedRootKey rejects a blob whose Epoch is below it with
-	// ErrSealedEpochRollback.
+	// ErrSealedEpochRollback. Within one process it also rejects an Epoch below the highest epoch a root key has
+	// verified (Initialize, an Unseal whose root key authenticated the blob's
+	// StateMAC — even one that then fails, say on its load-generation claim —
+	// a durable Rotate, or a reload the unsealed barrier's root key checked);
+	// an epoch adopted unchecked, by a reload into a sealed barrier, an Unseal
+	// that fails before the StateMAC check, or a no-encryption Unseal, does not
+	// raise that bound.
 	//
 	// The sealed blob's metadata is authenticated (SealedRootKey.StateMAC) but
 	// authentication cannot detect REPLAY: an attacker with write access to the
@@ -256,34 +276,28 @@ type BarrierConfig struct {
 	// cannot roll back in the same step (kept apart from the persisted state),
 	// and raise that record durably and only ever upward; never lower it.
 	// CurrentEpoch after Initialize of a fresh barrier is its first value, and
-	// after every rotation the value Rotate returns is the epoch to raise it
-	// to, but only from a Rotate whose starting epoch was established
-	// independently of the blob: by Initialize, or by an Unseal of the state in
-	// hand with no SetSealedRootKey since. SetSealedRootKey on an unsealed
-	// barrier (a live reload) adopts the blob's epoch without verifying its
-	// StateMAC, which only Unseal checks, and any Rotate before the next Seal,
-	// the host's scheduled or threshold rotation included, rotates from that
-	// epoch and restamps the state with a valid MAC that a later Unseal
-	// accepts, so an edited epoch can push the floor past the genuine state,
-	// which the next restart then refuses. Never load a blob into an unsealed
-	// barrier: quiesce the shards it serves, Seal it, then SetSealedRootKey and
-	// Unseal, and resume them, or raise the record again, only once that Unseal
-	// succeeds; one that fails leaves the barrier sealed.
+	// VerifiedEpochHook hands over every later one: the new epoch after each
+	// finished rotation, the host's scheduled and threshold rotations included.
+	// Raise the record from nothing else. An unsealed barrier refuses a blob its
+	// root key does not verify (ErrLiveReloadKeyChange), so a rotation never
+	// starts from an epoch nobody checked. To change the loaded state, quiesce
+	// the shards the barrier serves, Seal it, then SetSealedRootKey and Unseal,
+	// and resume them only once that Unseal succeeds; one that fails leaves the
+	// barrier sealed.
 	// Even so, that value is not a trusted floor: Rotate names the epoch after the
 	// one this barrier loaded and derives its key from the loaded blob's root
 	// key and salt, so after a replayed blob unseals, Rotate can name an epoch
 	// whose key this node already used. Raising the record does not detect or
-	// undo a replay at or above the floor (tracked in #1659). CurrentEpoch
+	// undo a replay at or above the floor. CurrentEpoch
 	// after Unseal must not raise the record beyond what it already holds: a
 	// replayed blob at or above MinEpoch authenticates and unseals, and the
 	// epoch Unseal then reports, including the successor its restart rotation
 	// installs, derives from that blob. Until the record is raised, the
-	// previous sealed state still passes the floor. Known limit (tracked in
-	// #1659): the barrier cannot tell an honest restart from a replay at or
-	// above the floor, so after a restart the floor stays where the record
-	// holds it until the next Rotate; and the StatePersister can be handed an
-	// epoch that Unseal has not verified, so it must not raise the record from
-	// what it receives.
+	// previous sealed state still passes the floor. Known limit: the barrier
+	// cannot tell an honest restart from a replay at or above the floor, so
+	// after a restart the floor stays where the record holds it until the next
+	// Rotate; and the StatePersister can be handed an epoch that Unseal has not
+	// verified, so it must not raise the record from what it receives.
 	// It is NOT the engine's global safe-purge floor / minimum live
 	// epoch: that is the OLDEST epoch retained data still needs, the value for
 	// PurgeEpochsBefore, and a floor that lags the current epoch accepts every
@@ -298,6 +312,30 @@ type BarrierConfig struct {
 	// neither substitutes for the other: the fence detects a competing claim,
 	// this floor refuses an older state.
 	MinEpoch uint64
+
+	// VerifiedEpochHook, when set, is called once after every finished rotation
+	// with the new epoch: the StatePersister has reported the new sealed state
+	// durable and the new epoch is active. That covers every Rotate, also one
+	// the host starts. It is the one source an embedder may raise its MinEpoch
+	// record from.
+	//
+	// Initialize, Unseal, SetSealedRootKey and PurgeEpochsBefore never call it,
+	// and neither does the rotation Unseal makes by itself after a restart: that
+	// one starts from the epoch in the stored blob, and authentication does not
+	// show that the blob is the newest one. A rotation that fails calls nothing.
+	//
+	// Every epoch it receives follows an epoch that Initialize set or whose
+	// StateMAC the loaded root key checked.
+	//
+	// Returning nil MUST mean that the embedder's record of the epoch is
+	// durable. An error does not undo the rotation, which stands: Rotate returns
+	// the new epoch together with an error that wraps this one. Do not call
+	// Rotate again for it; write the record for the returned epoch.
+	//
+	// The hook runs with the barrier's write lock HELD, so the epochs arrive in
+	// order. It MUST NOT call any method of the same Barrier or it will
+	// deadlock, and every read and write waits while it runs.
+	VerifiedEpochHook func(epoch uint64) error
 }
 
 // BoolPtr returns a pointer to the given bool value, for setting *bool config

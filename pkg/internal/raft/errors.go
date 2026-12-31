@@ -43,8 +43,9 @@ var (
 	// provide entropy for election jitter seeding.
 	ErrEntropyUnavailable = errors.New("raft: crypto/rand entropy unavailable")
 
-	// ErrRemoveLastVoter is returned when attempting to remove the
-	// last voting member from the cluster.
+	// ErrRemoveLastVoter is returned when attempting to remove a witness
+	// that is the last voting member. Removing the last full replica
+	// returns ErrRemoveLastFullReplica.
 	ErrRemoveLastVoter = errors.New("raft: cannot remove last voting member")
 
 	// ErrNodeAlreadyExists is returned when attempting to add a node
@@ -74,15 +75,26 @@ var (
 
 	// ErrReadIndexNotReady is returned when a ReadIndex request is
 	// received before the leader has committed an entry in its current
-	// term. Per PhD thesis 6.4, the leader must commit its no-op
-	// entry before serving linearizable reads.
+	// term, or by a follower that has not yet seen one commit. Per PhD
+	// thesis 6.4, the leader must commit its no-op entry before serving
+	// linearizable reads.
 	ErrReadIndexNotReady = errors.New("raft: read index not ready, leader has not committed entry in current term")
 
 	// ErrPendingConfigChange is returned when a config change is
 	// proposed while another config change entry is still pending
 	// (not yet committed). Per PhD thesis 4.1, config changes must
-	// be serialized.
+	// be serialized. A wire-version switch checked against a membership
+	// other than the current one is refused with an error that wraps it.
 	ErrPendingConfigChange = errors.New("raft: pending config change not yet committed")
+
+	// ErrConfigChangeLeaderNotReady is returned when a config change is
+	// proposed to a leader that has not committed an entry of its current
+	// term. A change of an earlier term may still be unfinished then, so the
+	// author's correction to the single-server change of PhD thesis 4.1
+	// forbids a new one. It wraps ErrPendingConfigChange: nothing entered the
+	// log, and the proposer tries again.
+	ErrConfigChangeLeaderNotReady = fmt.Errorf(
+		"%w: the leader has not committed an entry of its term", ErrPendingConfigChange)
 
 	// ErrDecompressionBomb is returned when a decompressed entry payload
 	// exceeds the configured maximum size, preventing zip-bomb attacks.
@@ -116,9 +128,10 @@ var (
 	ErrBreaksFullReplicaMajority = errors.New("raft: config change would leave full replicas unable to form a quorum (set WitnessConfig.RequireFullReplicaMajority=false to allow)")
 
 	// ErrReadIndexOverloaded is returned when the pendingReadIndex
-	// queue reaches maxPendingReadIndex capacity. This occurs when
+	// queue is at maxPendingReadIndex capacity, which occurs when
 	// heartbeat responses are lost or delayed under sustained
-	// ReadIndex load, preventing unbounded memory growth.
+	// ReadIndex load, or when the resolved or the refused reads not yet
+	// handed out are at maxReadStates. It prevents unbounded memory growth.
 	ErrReadIndexOverloaded = errors.New("raft: read index overloaded, too many pending requests awaiting quorum confirmation")
 
 	// ErrRemoveLastFullReplica is returned when attempting to remove
@@ -188,8 +201,10 @@ var (
 	// configuration and learns every later change by re-applying committed
 	// entries, so until that tail is folded the replica's voting set is a
 	// superseded one and any quorum computed over it is the wrong denominator.
-	// The condition is transient — the fold is retried on the next election
-	// timeout — and it only arises when the local log cannot be read.
+	// It arises when the local log cannot be read or a committed batch is still
+	// in flight, both transient (the fold is retried on the next election
+	// timeout), and when a committed config entry cannot be applied, which is a
+	// configuration fault and does not clear.
 	ErrStaleConfigCannotCampaign = errors.New("raft: configuration tail unresolved, cannot campaign on a stale voting set")
 
 	// ErrUnreadableLogCannotCampaign is returned when a TimeoutNow reaches a
@@ -263,10 +278,11 @@ var (
 
 	// ErrReadIndexRespNotFromLeader is returned when a ReadIndexResp arrives
 	// from a replica that is not this shard's current leader. The message is
-	// the wire form of a completed heartbeat-quorum round and its correlation
-	// key is a monotonic counter, so accepting one from anywhere else resolves
-	// a pending linearizable read at an index the sender chose, with no quorum
-	// behind it. A follower only ever forwards ReadIndex to r.leaderID, so a
+	// the wire form of a completed heartbeat-quorum round, and its correlation
+	// key (a random draw) names the read, not the sender, so accepting one from
+	// anywhere else would resolve the read it names at an index the sender
+	// chose, with no quorum behind it.
+	// A follower only ever forwards ReadIndex to r.leaderID, so a
 	// response from anyone else answers nothing this replica asked.
 	ErrReadIndexRespNotFromLeader = errors.New("raft: read index response from a replica that is not the leader")
 
@@ -334,7 +350,8 @@ var (
 
 	// ErrSnapshotLogUnreadable is returned when an InstallSnapshot above the
 	// commit index arrives and the term of this replica's log entry at the
-	// snapshot's index cannot be read. Without that term there is no proof the
+	// snapshot's index cannot be read while the log goes on above it.
+	// Without that term there is no proof the
 	// entry conflicts with the snapshot, and entries above it may already have
 	// been acknowledged, so the snapshot is refused: no acknowledgement is sent
 	// and nothing is recorded. The leader sends it again later.
@@ -365,7 +382,8 @@ var (
 	ErrReadIndexContextNotIssued = errors.New("raft: heartbeat response echoes a read index context this leader never issued")
 
 	// ErrConfigChangeUnmarshal is returned when a proposed EntryConfigChange
-	// carries a payload that does not decode. It is a REJECTION, never a
+	// carries a payload that does not decode, or that has bytes left over after
+	// the decoded change. It is a REJECTION, never a
 	// pass-through: an undecodable payload cannot be validated, so admitting it
 	// would put an entry into the log that no propose-time gate has judged,
 	// while the apply path deliberately never re-validates (a committed change
@@ -401,9 +419,9 @@ func (e *DecompressError) Unwrap() error {
 }
 
 // NotLeaderError is returned when a proposal or read index request is made
-// on a non-leader node. LeaderID and LeaderAddress (if known) allow the
-// caller to redirect the request to the current leader without an extra
-// round-trip.
+// on a non-leader node and is not forwarded. LeaderID (0 if unknown) allows
+// the caller to redirect the request to the current leader without an extra
+// round-trip. This package leaves LeaderAddress empty.
 type NotLeaderError struct {
 	LeaderID      uint64
 	LeaderAddress string

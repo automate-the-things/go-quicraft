@@ -23,7 +23,8 @@ import (
 	"testing"
 )
 
-// fuzzWorkflowPath is the nightly, which owns the calibration.
+// fuzzWorkflowPath is the fuzz workflow, dispatched by hand, which owns the
+// calibration.
 var fuzzWorkflowPath = filepath.Join(workflowsDir, "fuzz.yml")
 
 // pkgBudget matches a per-package budget line in either file:
@@ -69,16 +70,16 @@ func budgets(t *testing.T, path string) (pkgs, targets map[string]int) {
 // TestFuzzBudgetsAgreeBetweenTheNightlyAndTheReleaseGate stops the two tables
 // drifting apart.
 //
-// `fuzz.yml` owns the calibration — it is where the measurement method and the
+// `fuzz.yml` owns the calibration — it is where the measured rates and the
 // per-target reasoning are written down. The Makefile's `ci-fuzz-mutation`
-// carries the same numbers divided by FUZZ_MUT_DIVISOR, because the release
-// gate is a smoke gate rather than a search.
+// carries the same numbers and divides them by FUZZ_MUT_DIVISOR when it runs,
+// because the release gate is a smoke gate rather than a search.
 //
 // Two numbers in two files is a drift hazard, and the drift would be SILENT:
 // both gates would keep passing, one of them at a budget nobody chose. So the
 // derivation is asserted rather than trusted. Adding a package to one file and
 // not the other fails here, which is the case that would otherwise leave the
-// release gate refusing a package the nightly happily fuzzes — or worse,
+// release gate refusing a package fuzz.yml happily fuzzes — or worse,
 // fuzzing it at a budget calibrated for something else.
 func TestFuzzBudgetsAgreeBetweenTheNightlyAndTheReleaseGate(t *testing.T) {
 	nightlyPkgs, nightlyTargets := budgets(t, fuzzWorkflowPath)

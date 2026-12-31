@@ -140,8 +140,8 @@ func assertBootstrap(t *testing.T, db logdb.LogDB, shardID, replicaID uint64, wa
 func assertSnapshot(t *testing.T, db logdb.LogDB, shardID, replicaID uint64, want logdb.Snapshot) {
 	t.Helper()
 	got, err := db.GetSnapshot(shardID, replicaID)
-	// Replay turns empty membership maps into allocated ones, so the
-	// relocation's fields and the ones it must not touch are compared.
+	// Replay turns empty membership maps into allocated ones, so the fields
+	// are compared one by one; Membership and Compression are not compared.
 	if err != nil || got.Index != want.Index || got.Term != want.Term ||
 		got.Filepath != want.Filepath || got.FileSize != want.FileSize ||
 		got.OnDiskIndex != want.OnDiskIndex || got.Epoch != want.Epoch {

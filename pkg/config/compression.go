@@ -14,8 +14,8 @@
 
 // Package config provides configuration types for the QuicRaft Raft library.
 // It includes per-shard configuration (Config), per-host configuration
-// (HostConfig), and transport-layer tuning (TransportConfig). All
-// configuration types support SetDefaults for filling zero-valued fields
+// (HostConfig), and transport-layer tuning (TransportConfig). These
+// three types support SetDefaults for filling zero-valued fields
 // and Validate for cross-field validation.
 package config
 

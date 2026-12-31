@@ -188,8 +188,8 @@ func hashLenPrefixed(h *xxhash.Digest, key string, val []byte) error {
 	return nil
 }
 
-// SaveSnapshot serializes all key-value pairs to the writer in the format
-// writeSnapshot documents.
+// SaveSnapshot serializes all key-value pairs to the writer, in the format and
+// the key order that writeSnapshot documents.
 //
 // A deep copy of the data map is taken under a read lock so that
 // serialization proceeds without blocking concurrent Update calls.

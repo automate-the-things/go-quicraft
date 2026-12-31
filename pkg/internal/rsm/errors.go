@@ -25,16 +25,19 @@ var (
 	// that does not implement any known state machine interface.
 	ErrInvalidSMType = errors.New("rsm: invalid state machine type")
 
-	// ErrStopped is returned when an operation is interrupted because
-	// the stopper channel was closed.
+	// ErrStopped is returned by SaveSnapshot, SaveSnapshotGated and
+	// RecoverFromSnapshot when the stopper channel is already closed before
+	// they start. A stop during the save or the recovery returns whatever
+	// error the user state machine returns for it.
 	ErrStopped = errors.New("rsm: operation stopped")
 
-	// ErrClosed is returned by read operations (Lookup/NALookup/NALookupBuf)
-	// when the state machine has been closed.
+	// ErrClosed is returned by read operations (Lookup/NALookup/NALookupBuf/
+	// NALookupBufContext/GetHash), Apply, SaveSnapshot, SaveSnapshotGated and
+	// RecoverFromSnapshot when the state machine has been closed.
 	ErrClosed = errors.New("rsm: state machine is closed")
 
-	// ErrApplyGap is returned by Apply when the offered batch does not
-	// continue exactly where the previous one stopped. It mirrors the
+	// ErrApplyGap is returned by Apply when the offered batch starts above
+	// lastApplied+1; a batch that starts lower is accepted. It mirrors the
 	// engine-level ErrApplyGap one layer down and exists because the state
 	// machine keeps its OWN applied counter: a batch that starts above
 	// lastApplied+1 means either committed entries were dropped or the

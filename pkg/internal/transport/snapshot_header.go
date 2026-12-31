@@ -41,7 +41,7 @@ type SnapshotHeader struct {
 	// and records its own epoch in snapshot.meta and LogDB.
 	Epoch uint64
 	// From is the sending replica. The receiver authorizes it against the
-	// connection's verified identity BEFORE it takes a receive slot or any
+	// connection's verified identity before it takes a receive slot or any
 	// memory (MessageHandler.AuthorizeSnapshot), and every chunk must carry
 	// the same From and ReplicaID as the header.
 	From uint64

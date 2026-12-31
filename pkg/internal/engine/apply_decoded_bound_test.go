@@ -340,7 +340,7 @@ func TestApplyDecodedBound_LaterPartFails(t *testing.T) {
 				}
 			}
 			if tc.corrupt {
-				// A valid frame header declaring the decoded length, then a
+				// A valid length header declaring the decoded length, then a
 				// truncated body: the size checks pass, decoding fails.
 				enc := entries[partLen].Cmd
 				entries[partLen].Cmd = enc[:len(enc)/2]

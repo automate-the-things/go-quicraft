@@ -35,7 +35,7 @@ func TestRemoteSnapshotProbeStates(t *testing.T) {
 		setup     setup
 		offset    int // acknowledged index relative to the checked index; 3 = the last entry of the probe with entries
 		wantState remoteState
-		wantMatch int // relative to the checked index; the acknowledged index unless set otherwise
+		wantMatch int // relative to the checked index
 		wantSend  string
 	}{
 		{"snapshot ack below", inSnapshot, -1, remoteSnapshot, -1, none},

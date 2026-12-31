@@ -2,18 +2,16 @@ package seal
 
 import (
 	"context"
+	"errors"
 	"testing"
 )
 
-// TestLiveReloadEpochIsNotAnIndependentFloor pins the live-reload limit that
-// BarrierConfig.MinEpoch, SECURITY.md and docs/seal-barrier/user.md ("Set
-// MinEpoch") document: SetSealedRootKey on an unsealed barrier adopts the
-// blob's epoch without verifying its StateMAC (only Unseal verifies it), and
-// Rotate rotates from that epoch and restamps the state with a valid MAC. The
-// epoch Rotate returns after a live reload is therefore not established
-// independently of the blob, and raising a protected record from it can push
-// the floor past the genuine state.
-func TestLiveReloadEpochIsNotAnIndependentFloor(t *testing.T) {
+// TestLiveReloadRefusesAnUnverifiedEpoch pins the rule BarrierConfig.MinEpoch
+// and docs/seal-barrier/user.md ("Set MinEpoch") rely on: an unsealed barrier
+// takes no blob whose StateMAC its root key does not verify, so a Rotate after
+// the refused reload starts from the genuine epoch and the epoch it returns is
+// not one the blob named.
+func TestLiveReloadRefusesAnUnverifiedEpoch(t *testing.T) {
 	ctx := context.Background()
 	var persisted *SealedRootKey
 	cfg := DefaultBarrierConfig(1)
@@ -46,31 +44,31 @@ func TestLiveReloadEpochIsNotAnIndependentFloor(t *testing.T) {
 		t.Fatal("Unseal must refuse a blob whose epoch was edited without a MAC")
 	}
 
-	// Loaded into the unsealed barrier, it is adopted without that check.
-	if err := b.SetSealedRootKey(forged); err != nil {
-		t.Fatalf("SetSealedRootKey(forged) on an unsealed barrier: %v", err)
+	// Loaded into the unsealed barrier, it is refused by the same check.
+	if err := b.SetSealedRootKey(forged); !errors.Is(err, ErrLiveReloadKeyChange) {
+		t.Fatalf("SetSealedRootKey(forged) on an unsealed barrier = %v, want ErrLiveReloadKeyChange", err)
 	}
-	if got := b.CurrentEpoch(); got != genuine+jump {
-		t.Fatalf("epoch after live reload = %d, want %d (adopted unverified)", got, genuine+jump)
+	if got := b.CurrentEpoch(); got != genuine {
+		t.Fatalf("epoch after the refused live reload = %d, want %d", got, genuine)
 	}
 
-	// Rotate rotates from the unverified epoch and restamps the state.
+	// Rotate rotates from the genuine epoch.
 	next, err := b.Rotate(ctx)
 	if err != nil {
-		t.Fatalf("Rotate after live reload: %v", err)
+		t.Fatalf("Rotate after the refused live reload: %v", err)
 	}
-	if next != genuine+jump+1 {
-		t.Fatalf("Rotate after live reload = %d, want %d", next, genuine+jump+1)
+	if next != genuine+1 {
+		t.Fatalf("Rotate after the refused live reload = %d, want %d", next, genuine+1)
 	}
 	if persisted == nil || persisted.Epoch != next {
 		t.Fatalf("persisted state after Rotate does not name epoch %d", next)
 	}
 	restarted := MustNewBarrier(DefaultBarrierConfig(1))
 	if err := restarted.SetSealedRootKey(cloneSealedRootKey(persisted)); err != nil {
-		t.Fatalf("SetSealedRootKey(restamped): %v", err)
+		t.Fatalf("SetSealedRootKey(persisted): %v", err)
 	}
 	if err := restarted.Unseal(ctx, s, Credentials{}); err != nil {
-		t.Fatalf("Unseal(restamped) = %v; Rotate restamps the unverified epoch with a valid MAC", err)
+		t.Fatalf("Unseal(persisted): %v", err)
 	}
 }
 

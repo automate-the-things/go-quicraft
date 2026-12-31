@@ -30,7 +30,8 @@ import (
 const identityPrefix = "spki:"
 
 // FuzzEntryRoundTrip verifies that Entry marshal/unmarshal round-trips
-// preserve all fields for arbitrary valid inputs.
+// preserve every field except OwnerID, which it leaves zero and does not
+// compare.
 func FuzzEntryRoundTrip(f *testing.F) {
 	// Normal entry with payload.
 	f.Add(uint64(1), uint64(1), EntryNormal, uint64(0),
@@ -64,7 +65,7 @@ func FuzzEntryRoundTrip(f *testing.F) {
 		uint64(12345), SessionSeriesIDForUnregister, uint64(0), []byte{})
 
 	f.Fuzz(func(t *testing.T, term, index, typ, key, clientID, seriesID, respondedTo uint64, cmd []byte) {
-		// Clamp type to valid entry type range, preserving compress flag.
+		// Clamp type to 0..EntryMetadata, preserving compress flag.
 		baseType := typ & EntryTypeMask
 		if baseType > EntryMetadata {
 			baseType = baseType % (EntryMetadata + 1)
@@ -133,7 +134,7 @@ func FuzzEntryRoundTrip(f *testing.F) {
 }
 
 // FuzzMessageRoundTrip verifies that Message marshal/unmarshal round-trips
-// preserve all fields including embedded entries.
+// preserve the header fields and the Term, Index and Cmd of an embedded entry.
 func FuzzMessageRoundTrip(f *testing.F) {
 	f.Add(Replicate, uint64(1), uint64(2), uint64(100), uint64(1),
 		uint64(5), uint64(4), uint64(10), uint64(9), true, uint64(0),
@@ -269,9 +270,8 @@ func FuzzMessageBatchRoundTrip(f *testing.F) {
 	f.Fuzz(func(t *testing.T, _, deploymentID uint64, srcAddr string,
 		msgType, from, to uint64, entryCmd []byte) {
 
-		// The decoder accepts exactly the current wire version (no
-		// negotiation, no legacy decode path, and pinned at 1 pre-release),
-		// so only WireVersion round-trips.
+		// The decoder accepts only the versions of DefaultWireWindow, so
+		// the fuzzed version is ignored and WireVersion is used.
 		binVer := WireVersion
 		// Clamp message type to valid range.
 		if msgType > maxMessageType {
@@ -356,7 +356,8 @@ func FuzzMessageBatchRoundTrip(f *testing.F) {
 }
 
 // FuzzSnapshotRoundTrip verifies that Snapshot marshal/unmarshal round-trips
-// preserve all fields including embedded membership data.
+// preserve every field except Compression, which it leaves zero and does not
+// compare. Of the embedded membership it compares ConfigChangeID and Addresses.
 func FuzzSnapshotRoundTrip(f *testing.F) {
 	f.Add(uint64(100), uint64(1), uint64(500), uint64(10),
 		uint64(42), "/tmp/snap-001", uint64(1024),
@@ -530,7 +531,7 @@ func FuzzSnapshotUnmarshalCrash(f *testing.F) {
 }
 
 // FuzzConfigChangeRoundTrip verifies that ConfigChange marshal/unmarshal
-// round-trips preserve all fields.
+// round-trips preserve ConfigChangeID, Type, ReplicaID, Address and Initialize.
 func FuzzConfigChangeRoundTrip(f *testing.F) {
 	f.Add(uint64(1), AddNode, uint64(100), "127.0.0.1:9000", true)
 	f.Add(uint64(2), RemoveNode, uint64(200), "", false)
@@ -616,12 +617,8 @@ func FuzzMembershipRoundTrip(f *testing.F) {
 		//
 		// addrVal is clamped to leave room for the "spki:" prefix the identity
 		// shapes below build from it. Clamping it to exactly MaxAddressLength
-		// made "spki:"+addrVal five bytes too long, and Identities is bounded by
-		// MaxAddressLength on BOTH sides — so the harness was constructing a
-		// membership the decoder would refuse, and asserting the encoder emit
-		// it. That went unnoticed until MarshalTo grew the matching write-side
-		// bound; before that the encoder produced a frame its own decoder could
-		// not read, which is the durability bug the bound exists to prevent.
+		// would make "spki:"+addrVal five bytes too long: Identities is bounded
+		// by MaxAddressLength on BOTH sides, so MarshalTo would refuse it.
 		if len(addrVal) > MaxAddressLength-len(identityPrefix) {
 			addrVal = addrVal[:MaxAddressLength-len(identityPrefix)]
 		}
@@ -644,8 +641,8 @@ func FuzzMembershipRoundTrip(f *testing.F) {
 				Witnesses:                  map[uint64]string{witKey: witVal},
 				Removed:                    map[uint64]bool{removedKey: true},
 				// The authorization maps and the replicated session policy.
-				// No shape carried them, so the comparisons below could not
-				// observe a converter or codec that dropped either.
+				// Only this shape carries them, so the comparisons below can
+				// observe a codec that drops either.
 				Identities:             map[uint64]string{addrKey: identityPrefix + addrVal},
 				RemovedIdentities:      map[uint64]string{removedKey: identityPrefix + "removed"},
 				SessionExpiryEntries:   ccID,
@@ -672,8 +669,8 @@ func FuzzMembershipRoundTrip(f *testing.F) {
 }
 
 // checkMembershipRoundTrip asserts Size() == MarshalTo() == UnmarshalFrom()
-// and full field equality for one membership shape, and pins the version
-// byte at wire offset 0.
+// and field equality for one membership shape, and pins the version byte at
+// wire offset 0. MaxSessionsPerOwner and WireVersion are not compared.
 func checkMembershipRoundTrip(t *testing.T, m *Membership) {
 	t.Helper()
 
@@ -742,8 +739,7 @@ func checkMembershipRoundTrip(t *testing.T, m *Membership) {
 			}
 		}
 
-		// The AUTHORIZATION maps and the replicated session policy were
-		// neither populated by any shape nor compared here — 5 of 12 fields.
+		// The AUTHORIZATION maps and the replicated session policy.
 		// A regression dropping Identities or RemovedIdentities "revokes a
 		// revocation" (an ejected keypair is readmitted); one dropping the
 		// session policy makes a recovering replica expire sessions at log

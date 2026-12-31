@@ -169,7 +169,8 @@ func (e *Engine) PauseNode(ctx context.Context, node *Node) error {
 
 // BeginPause marks node paused and returns without waiting: from here on
 // the step worker skips it and no new log, apply or snapshot work of the
-// shard starts. A caller that serializes pause against ResumeNode holds its
+// shard starts, except from a step-worker iteration already in progress,
+// which AwaitPause waits for. A caller that serializes pause against ResumeNode holds its
 // lock across this call only, not across AwaitPause.
 func (e *Engine) BeginPause(node *Node) {
 	node.pause()
@@ -177,8 +178,10 @@ func (e *Engine) BeginPause(node *Node) {
 
 // AwaitPause waits until none of the paused node's work is in flight, as
 // PauseNode does. It returns nil at once if the node is no longer paused,
-// resumed by ResumeNode while it waited. A ctx already done on entry
-// returns ctx.Err(), however settled the pause is.
+// resumed by ResumeNode while it waited. For a failed node it returns nil at
+// once. Otherwise a ctx already done on entry returns ctx.Err(), however
+// settled the pause is. If the node stops while it waits it returns
+// ErrStopped.
 func (e *Engine) AwaitPause(ctx context.Context, node *Node) error {
 	if node.IsFailed() {
 		return nil

@@ -29,13 +29,15 @@ import (
 
 	quicraft "github.com/jeremyhahn/go-quicraft/pkg"
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
+	"github.com/jeremyhahn/go-quicraft/test/applyorder"
 )
 
 // ---------------------------------------------------------------------------
 // Typed Errors for LeaseRead Tests
 // ---------------------------------------------------------------------------
 
-// StaleReadError is returned when a read observes a value older than one already observed.
+// StaleReadError is returned when a read observes a value older than one already observed,
+// or no value for a key already committed.
 type StaleReadError struct {
 	ReaderID int
 	Key      string
@@ -112,7 +114,7 @@ func TestHostAPI_LeaseRead_MonotonicReadsAfterLeaderFailover(t *testing.T) {
 		key := fmt.Sprintf("failover-key-%03d", i)
 		value := fmt.Sprintf("failover-val-%03d", i)
 
-		proposeToLeader(t, cluster, shardID, encodeKVPut(key, value), defaultTimeout)
+		proposeToLeader(t, cluster, shardID, applyorder.EncodeKVPut(key, value), defaultTimeout)
 	}
 
 	// Wait for the last entry to replicate to all live nodes.
@@ -174,8 +176,8 @@ func TestHostAPI_LeaseRead_MonotonicReadsAfterLeaderFailover(t *testing.T) {
 		}
 		successCount++
 
-		// Once we have multiple successful reads returning the expected
-		// value, the lease is established and reads are stable.
+		// Stop after at least five successful reads, once one of them has
+		// returned the expected value.
 		if successCount >= 5 && lastObserved == lastVal {
 			break
 		}
@@ -192,7 +194,7 @@ func TestHostAPI_LeaseRead_MonotonicReadsAfterLeaderFailover(t *testing.T) {
 		successCount, retryCount, lastObserved)
 
 	// After stabilization, verify all entries are readable through
-	// the new leader.
+	// the current leader.
 	for i := range numEntries {
 		key := fmt.Sprintf("failover-key-%03d", i)
 		expectedVal := fmt.Sprintf("failover-val-%03d", i)
@@ -217,7 +219,7 @@ func TestHostAPI_LeaseRead_MonotonicReadsAfterLeaderFailover(t *testing.T) {
 // configured). The test runs for 5 seconds and then verifies:
 //   - All reads returned monotonically non-decreasing values per key.
 //   - No stale reads were observed across any reader goroutine.
-//   - After all writers complete, final reads match the last written values.
+//   - After all writers complete, final reads are at or past the last committed write.
 func TestHostAPI_LeaseRead_ConcurrentWritersAndReaders(t *testing.T) {
 	cluster := newTestCluster(t, 3)
 	t.Cleanup(func() { cluster.close() })
@@ -229,7 +231,7 @@ func TestHostAPI_LeaseRead_ConcurrentWritersAndReaders(t *testing.T) {
 	t.Logf("leader elected at node[%d] with LeaseRead enabled", leaderIdx)
 
 	// Warmup to establish committed entry in current term (PhD 6.4).
-	proposeToLeader(t, cluster, shardID, encodeKVPut("warmup", "ok"), defaultTimeout)
+	proposeToLeader(t, cluster, shardID, applyorder.EncodeKVPut("warmup", "ok"), defaultTimeout)
 
 	const (
 		numWriters  = 4
@@ -277,7 +279,7 @@ func TestHostAPI_LeaseRead_ConcurrentWritersAndReaders(t *testing.T) {
 				// The seq is per-writer and monotonically increasing.
 				value := fmt.Sprintf("%08d-%04d-%06d", workerID, keyIdx, seq)
 
-				_, wErr := tryProposeToLeader(cluster, shardID, encodeKVPut(key, value), defaultTimeout)
+				_, wErr := tryProposeToLeader(cluster, shardID, applyorder.EncodeKVPut(key, value), defaultTimeout)
 				if wErr != nil {
 					if isLeaseReadRetryable(wErr) {
 						retryTimer := time.NewTimer(10 * time.Millisecond)
@@ -292,8 +294,8 @@ func TestHostAPI_LeaseRead_ConcurrentWritersAndReaders(t *testing.T) {
 				totalWrites.Add(1)
 
 				// Update the max written tracker before publishing the key as
-				// written, so a reader that sees keyWritten also sees a
-				// maxWritten it can compare the read value against.
+				// written, so a reader that sees keyWritten also sees the
+				// maxWritten it reports when the read value is empty.
 				for {
 					cur := maxWritten[keyIdx].Load()
 					newVal := int64(seq)
@@ -330,8 +332,8 @@ func TestHostAPI_LeaseRead_ConcurrentWritersAndReaders(t *testing.T) {
 
 					result, rErr := tryReadFromLeader(cluster, shardID, key, 3*time.Second)
 					if rErr != nil {
-						// Retriable errors are expected during normal
-						// operation under load; skip and retry.
+						// Read errors are expected during normal operation
+						// under load; skip any of them and retry.
 						continue
 					}
 					val, valOK := result.(string)
@@ -489,7 +491,7 @@ func TestHostAPI_LeaseRead_ReadAfterLeaderTransfer(t *testing.T) {
 		key := fmt.Sprintf("transfer-key-%03d", i)
 		value := fmt.Sprintf("transfer-val-%03d", i)
 
-		proposeToLeader(t, cluster, shardID, encodeKVPut(key, value), defaultTimeout)
+		proposeToLeader(t, cluster, shardID, applyorder.EncodeKVPut(key, value), defaultTimeout)
 	}
 
 	// Wait for replication to all nodes.
@@ -501,7 +503,7 @@ func TestHostAPI_LeaseRead_ReadAfterLeaderTransfer(t *testing.T) {
 	// Write a final value that we will verify after transfer.
 	finalKey := "transfer-final"
 	finalVal := "final-value"
-	proposeToLeader(t, cluster, shardID, encodeKVPut(finalKey, finalVal), defaultTimeout)
+	proposeToLeader(t, cluster, shardID, applyorder.EncodeKVPut(finalKey, finalVal), defaultTimeout)
 	waitForReplication(t, cluster, trackers, shardID, finalKey, finalVal, defaultTimeout)
 
 	// Find a follower to transfer leadership to.

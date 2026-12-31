@@ -2,6 +2,7 @@ package buildgates
 
 import (
 	"context"
+	"fmt"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -21,6 +22,10 @@ func TestCoverageFloorJudgesEachPackage(t *testing.T) {
 		edge   = "example.com/m/pkg/edge/a.go:1.1,2.2 91 1\nexample.com/m/pkg/edge/a.go:3.1,4.2 9 0\n"
 		prefix = "example.com/m/pkg"
 	)
+	// parts is a package of 1000 statements of which n are covered.
+	parts := func(n int) string {
+		return fmt.Sprintf("example.com/m/pkg/parts/a.go:1.1,2.2 %d 1\nexample.com/m/pkg/parts/a.go:3.1,4.2 %d 0\n", n, 1000-n)
+	}
 	for _, tc := range []struct {
 		name    string
 		profile string
@@ -45,6 +50,25 @@ func TestCoverageFloorJudgesEachPackage(t *testing.T) {
 			min: "91", prefix: prefix, ok: true, want: "all 1 packages at or above 91%"},
 		{name: "package under the floor and the prefix", profile: mode + full + low, min: "91", prefix: prefix,
 			want: "example.com/m/pkg/low (below 91%)"},
+		{name: "minimum of one point", profile: mode + full, min: ".", want: "minimum '.' is not a number"},
+		{name: "minimum of two points", profile: mode + full, min: "..", want: "minimum '..' is not a number"},
+		{name: "minimum with two points", profile: mode + full, min: "1.2.3", want: "minimum '1.2.3' is not a number"},
+		{name: "whole minimum", profile: mode + parts(900), min: "90", ok: true, want: "all 1 packages at or above 90%"},
+		{name: "minimum with a fraction", profile: mode + parts(905), min: "90.5", ok: true,
+			want: "all 1 packages at or above 90.5%"},
+		{name: "package under the minimum's fraction", profile: mode + parts(904), min: "90.5", want: "(below 90.5%)"},
+		// awk reads 90. as 90 and .5 as 0.5, so both are numbers here too.
+		{name: "minimum that ends in a point", profile: mode + parts(900), min: "90.", ok: true,
+			want: "all 1 packages at or above 90.%"},
+		{name: "minimum that starts with a point", profile: mode + parts(4), min: ".5", want: "(below .5%)"},
+		{name: "package a tenth under the floor", profile: mode + parts(799), min: "80",
+			want: "79.9%  example.com/m/pkg/parts (below 80%)"},
+		{name: "block listed twice, covered the second time", min: "50", ok: true, want: "50.0%  example.com/m/pkg/twice",
+			profile: mode + "example.com/m/pkg/twice/a.go:1.1,2.2 50 0\nexample.com/m/pkg/twice/a.go:1.1,2.2 50 3\n" +
+				"example.com/m/pkg/twice/a.go:3.1,4.2 50 0\n"},
+		{name: "profile with only the mode line", profile: mode, min: "91", want: "no package under prefix"},
+		{name: "no package under the prefix", profile: mode + full, min: "91", prefix: "example.com/m/other",
+			want: "no package under prefix example.com/m/other"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			profile := filepath.Join(t.TempDir(), "cover.out")

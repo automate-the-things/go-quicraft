@@ -31,27 +31,21 @@ import (
 //	etcd/raft   Step:                     canVote includes
 //	                                      (m.Type == MsgPreVote && m.Term > r.Term)
 //
-// handleVoteRequest computes the pre-vote grant as `logOK && !leaderActive`
-// with NO term comparison at all. step() rejects msg.Term < r.term before it
-// gets here, so the hole is exactly msg.Term == r.term: a pre-candidate at term
-// T-1 prospecting for T is granted by a replica already AT term T which has
-// already cast its real vote for someone else in T.
+// handleVoteRequest computes the pre-vote grant as `logOK && !leaderActive &&
+// msg.Term > r.term`. step() rejects msg.Term < r.term before it gets here, so
+// the term comparison decides exactly msg.Term == r.term: without it a
+// pre-candidate at term T-1 prospecting for T would be granted by a replica
+// already AT term T which has already cast its real vote for someone else in T.
 //
-// It costs liveness, not safety — a pre-vote is not a vote, and the real
+// That would cost liveness, not safety — a pre-vote is not a vote, and the real
 // RequestVote that follows is still refused by the already-voted replica — but
 // the wasted round is precisely the disruption PreVote exists to prevent, and
-// it recurs every election timeout while the stale pre-candidate keeps
+// it would recur every election timeout while the stale pre-candidate keeps
 // prospecting for a term the cluster has moved past.
 
 // TestRaft_PreVote_NotGrantedForAnAlreadyDecidedTerm pins the rule. The
 // responder is at term 5 and has already voted for replica 2 there; a
 // pre-candidate prospecting for that same term 5 must be REJECTED.
-//
-// KNOWN RED. This test FAILS against handleVoteRequest as it stands and is the
-// acceptance criterion for the one-line fix — adding `&& msg.Term > r.term` to
-// the pre-vote branch's canVote. That fix has been verified against the whole
-// of ./pkg/internal/raft/, ./pkg/ and ./pkg/internal/engine/ with no other test
-// affected. It is not a flake: it fails deterministically, on every run.
 func TestRaft_PreVote_NotGrantedForAnAlreadyDecidedTerm(t *testing.T) {
 	r := newTestRaft(1)
 	r.term = 5

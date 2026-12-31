@@ -27,6 +27,15 @@ import (
 // for its leader.
 func newNotifyCommitTestHost(t *testing.T, notify bool) *Host {
 	t.Helper()
+	h := startNotifyCommitTestHost(t, notify)
+	waitForLeader(t, h, 1)
+	return h
+}
+
+// startNotifyCommitTestHost is newNotifyCommitTestHost without the wait for
+// the leader.
+func startNotifyCommitTestHost(t *testing.T, notify bool) *Host {
+	t.Helper()
 	cfg := testHostConfig(t)
 	cfg.NotifyCommit = notify
 	h, err := NewHost(cfg, WithoutTransport(), WithoutEncryption())
@@ -37,7 +46,6 @@ func newNotifyCommitTestHost(t *testing.T, notify bool) *Host {
 	if err := h.StartShard(map[uint64]string{1: "127.0.0.1:5000"}, false, testCreateFunc, testShardConfig(1, 1)); err != nil {
 		t.Fatalf("StartShard: %v", err)
 	}
-	waitForLeader(t, h, 1)
 	return h
 }
 
@@ -45,14 +53,20 @@ func newNotifyCommitTestHost(t *testing.T, notify bool) *Host {
 // on a result carrying an error.
 func awaitApply(t *testing.T, rs *RequestState, i int) RequestResult {
 	t.Helper()
+	return awaitApplyWithin(t, rs, i, 10*time.Second)
+}
+
+// awaitApplyWithin is awaitApply with the given limit.
+func awaitApplyWithin(t *testing.T, rs *RequestState, i int, limit time.Duration) RequestResult {
+	t.Helper()
 	select {
 	case r := <-rs.ApplyResultC():
 		if r.Err != nil {
 			t.Fatalf("proposal %d: apply result error: %v", i, r.Err)
 		}
 		return r
-	case <-time.After(10 * time.Second):
-		t.Fatalf("proposal %d: no apply result within 10s", i)
+	case <-time.After(limit):
+		t.Fatalf("proposal %d: no apply result within %v", i, limit)
 	}
 	return RequestResult{}
 }
@@ -62,11 +76,13 @@ func awaitApply(t *testing.T, rs *RequestState, i int) RequestResult {
 // time ApplyResultC delivers the apply result. ApplyResultC and ResultC are
 // the same channel, and both channels are nil after Release.
 func TestNotifyCommit_OnDeliversOneEarlyResultBeforeApply(t *testing.T) {
-	h := newNotifyCommitTestHost(t, true)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
+	h := startNotifyCommitTestHost(t, true)
+	waitForReadyLeader(t, h, 1)
 
 	for i := range 50 {
+		// Each proposal has its own limit, so slow ones do not use up the
+		// time of those after them.
+		ctx, cancel := context.WithTimeout(context.Background(), mustSucceedLimit)
 		rs, err := h.Propose(ctx, 1, fmt.Appendf(nil, "cmd-%d", i))
 		if err != nil {
 			t.Fatalf("Propose %d: %v", i, err)
@@ -79,7 +95,8 @@ func TestNotifyCommit_OnDeliversOneEarlyResultBeforeApply(t *testing.T) {
 			t.Fatalf("proposal %d: CommittedC() is nil before Release", i)
 		}
 
-		awaitApply(t, rs, i)
+		awaitApplyWithin(t, rs, i, mustSucceedLimit)
+		cancel()
 
 		// (b) The committed result is already there once the apply result
 		// has been delivered; (a) it carries Value 0, nil Data, nil Err.

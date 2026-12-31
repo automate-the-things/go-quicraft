@@ -12,8 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package server provides the in-memory Raft proposal rate limiter used to
-// apply backpressure when a follower's in-flight log grows too large.
+// Package server provides the Raft proposal rate limiters used to apply
+// backpressure when the log bytes that this replica holds, or that another
+// replica reports, grow too large.
 package server
 
 import "sync/atomic"
@@ -32,8 +33,7 @@ const gcTick = 2 * DefaultReportInterval
 // outlast before the next transition, preventing thrashing when load
 // oscillates around the threshold. The comparison is strict: a limiter that
 // became limited releases on the eleventh tick after that at the earliest,
-// whatever the report interval. RateLimited names the one exception, a shard
-// that holds nothing.
+// whatever the report interval. InMemRateLimiter names the two exceptions.
 const ChangeTickThreshold uint64 = 10
 
 // RateLimiter provides simple atomic size tracking with a hard limit.
@@ -149,7 +149,7 @@ func (r *RateLimiter) MaxSize() uint64 {
 
 // followerState tracks a follower's in-memory log size and the tick
 // at which the state was last updated. Used for leader-side follower
-// backpressure tracking.
+// backpressure tracking, and on a follower for the leader's refusal.
 type followerState struct {
 	tick         uint64
 	inMemLogSize uint64
@@ -159,19 +159,19 @@ type followerState struct {
 // hysteresis and follower feedback. The mutable state (limited,
 // tickLimited, followerSizes) is owned by the single raft state machine
 // goroutine and must only be mutated through RateLimited(), Tick(),
-// SetFollowerState(), and Reset().
+// SetFollowerState(), LimitNow(), and Reset().
 //
 // Client goroutines that need to check the rate-limited state must call
 // IsLimited(), which reads an atomic cache updated by the owning raft
-// goroutine each time RateLimited() is evaluated.
+// goroutine in RateLimited(), LimitNow(), and Reset().
 //
 // Hysteresis prevents thrashing: the rate limiter becomes limited when
 // any tracked size exceeds 100% of maxSize, and becomes unlimited only
 // when all tracked sizes drop below 70% of maxSize. State transitions
-// are debounced: a state lasts more than ChangeTickThreshold ticks. One exception: when every
-// counted size is zero the limiter is unlimited at once, so a shard that
-// holds nothing always admits one entry, however large, and a small limit
-// cannot wedge it.
+// are debounced: a state lasts more than ChangeTickThreshold ticks. Two
+// exceptions: LimitNow limits at once, and when every counted size is zero
+// the limiter is unlimited at once, so a shard that holds nothing always
+// admits one entry, however large, and a small limit cannot wedge it.
 //
 // The local size counts the shard's unapplied in-memory entries; the
 // held bytes add what the log store reports through SetStoredSource.
@@ -183,8 +183,8 @@ type InMemRateLimiter struct {
 	tickLimited    uint64
 	limited        bool
 	// cachedLimited is an atomic snapshot of the limited field, written
-	// by the single-writer raft goroutine in RateLimited() and read by
-	// concurrent client goroutines via IsLimited().
+	// by the single-writer raft goroutine in RateLimited(), LimitNow(), and
+	// Reset(), and read by concurrent client goroutines via IsLimited().
 	cachedLimited atomic.Bool
 }
 
@@ -251,15 +251,10 @@ func (r *InMemRateLimiter) MaxSize() uint64 {
 }
 
 // Tick advances the logical clock and garbage-collects stale follower
-// states. Called once per leader tick.
+// states. Called once per raft tick in every role.
 func (r *InMemRateLimiter) Tick() {
 	r.tick++
 	r.gc()
-}
-
-// GetTick returns the current logical tick.
-func (r *InMemRateLimiter) GetTick() uint64 {
-	return r.tick
 }
 
 // Reset clears all follower states and resets the rate limit state.
@@ -272,8 +267,9 @@ func (r *InMemRateLimiter) Reset() {
 	r.cachedLimited.Store(false)
 }
 
-// SetFollowerState records a follower's reported in-memory log size.
-// Called when the leader receives a RateLimit message from a follower.
+// SetFollowerState records the held bytes another replica reported.
+// Called when the leader receives a RateLimit message from a follower, and
+// when a follower receives one from its leader.
 func (r *InMemRateLimiter) SetFollowerState(replicaID, sz uint64) {
 	r.followerSizes[replicaID] = followerState{
 		tick:         r.tick,
@@ -331,8 +327,8 @@ func (r *InMemRateLimiter) RateLimited() bool {
 
 // IsLimited returns the cached rate-limited state. Safe for concurrent
 // access from multiple goroutines. The cached state is updated by
-// RateLimited() which must be called periodically by the owning
-// (single-writer) raft goroutine.
+// LimitNow(), Reset(), and RateLimited(), which must be called
+// periodically by the owning (single-writer) raft goroutine.
 func (r *InMemRateLimiter) IsLimited() bool {
 	return r.cachedLimited.Load()
 }

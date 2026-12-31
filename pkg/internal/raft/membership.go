@@ -250,9 +250,10 @@ func (s *membershipSnapshot) toProto() proto.Membership {
 }
 
 // membership tracks the current cluster membership configuration. It maintains
-// maps of voting members, observers, witnesses, and removed replicas. All
-// mutations go through the Apply method which validates and dispatches config
-// changes.
+// maps of voting members, observers, witnesses, and removed replicas. Config
+// changes go through apply, which dispatches to the handler for the type;
+// validate is the separate propose-time check, although the handlers still
+// refuse a few changes.
 //
 // The membership struct is owned by a single goroutine (the step worker) and
 // requires no synchronization. After each mutation, the caller must publish
@@ -970,13 +971,22 @@ func validateRemoveNode(m *membership, cc proto.ConfigChange) error {
 	// {3 full + 2 witnesses}) silently produces exactly the witness-heavy
 	// shape the policy exists to reject ({2 full + 2 witnesses}). The
 	// witnesses > 0 conjunct is clarity-only: with zero witnesses the
-	// arithmetic below can never fire (the last-full-replica check above
+	// check can never fire (the last-full-replica check above
 	// pre-empts fullReplicas == 0).
 	if m.requireFullReplicaMajority && len(m.witnesses) > 0 && m.isVoter(cc.ReplicaID) {
-		fullReplicas := len(m.addresses) - 1
-		if fullReplicas < quorumOf(fullReplicas+len(m.witnesses)) {
-			return ErrBreaksFullReplicaMajority
-		}
+		return checkFullReplicaMajority(len(m.addresses)-1, len(m.witnesses))
+	}
+	return nil
+}
+
+// checkFullReplicaMajority returns ErrBreaksFullReplicaMajority when the full
+// (data-bearing) replicas alone cannot form a quorum over the voting set. Both
+// counts are those after the change. It bounds membership shape only; it does
+// not constrain which nodes form any individual commit quorum (see the
+// config.WitnessConfig doc).
+func checkFullReplicaMajority(fullReplicas, witnesses int) error {
+	if fullReplicas < quorumOf(fullReplicas+witnesses) {
+		return ErrBreaksFullReplicaMajority
 	}
 	return nil
 }
@@ -1034,21 +1044,14 @@ func validateAddWitness(m *membership, cc proto.ConfigChange) error {
 		return ErrTooManyWitnesses
 	}
 	if m.requireFullReplicaMajority {
-		// After the add, the full (data-bearing) replicas alone must still be
-		// able to form a quorum over the voting set. This bounds membership
-		// shape only; it does not constrain which nodes form any individual
-		// commit quorum (see the config.WitnessConfig doc).
-		fullReplicas := len(m.addresses)
-		if fullReplicas < quorumOf(fullReplicas+newWitnessCount) {
-			return ErrBreaksFullReplicaMajority
-		}
+		return checkFullReplicaMajority(len(m.addresses), newWitnessCount)
 	}
 	return nil
 }
 
 // handleUpdateWitnessPolicy replaces the shard's replicated witness policy.
-// Like every handler it is unconditional: an already-committed policy change
-// must replay identically on every replica.
+// This handler is unconditional: an already-committed policy change must
+// replay identically on every replica.
 func handleUpdateWitnessPolicy(m *membership, cc proto.ConfigChange) error {
 	m.maxWitnesses = cc.MaxWitnesses
 	m.requireFullReplicaMajority = cc.RequireFullReplicaMajority
@@ -1068,10 +1071,7 @@ func validateUpdateWitnessPolicy(m *membership, cc proto.ConfigChange) error {
 		return ErrTooManyWitnesses
 	}
 	if cc.RequireFullReplicaMajority && len(m.witnesses) > 0 {
-		fullReplicas := len(m.addresses)
-		if fullReplicas < quorumOf(fullReplicas+len(m.witnesses)) {
-			return ErrBreaksFullReplicaMajority
-		}
+		return checkFullReplicaMajority(len(m.addresses), len(m.witnesses))
 	}
 	return nil
 }

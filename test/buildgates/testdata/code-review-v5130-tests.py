@@ -419,9 +419,13 @@ def main():
     lib = guard.split("cat > \"$WORK/lib.sh\" <<'LIB'", 1)[-1]
     check("JOB_BUDGET=$(( 75 * 60 ))\n" in lib and '[ "${FORGE:-}" != github ] || JOB_BUDGET=$(( JOB_BUDGET - 540 ))' in lib,
           "F11 on GitHub the review's budget leaves 540 s for the gate steps (3 + 6 minutes)")
-    check(int(re.search(r"timeout-minutes: (\d+)", step_text(review, GATE_STEP)).group(1))
-          + int(re.search(r"timeout-minutes: (\d+)", step_text(review, HANDOFF_STEP)).group(1)) == 9,
-          "F12 the gate steps' timeouts are the 540 s the budget keeps")
+    # v5.24.0: the gate steps' limits grew for a slow path to GitHub, and the
+    # job's limit grew with them, so the review's own 66 minutes stay whole.
+    gate_min = sum(int(re.search(r"timeout-minutes: (\d+)", step_text(review, s)).group(1))
+                   for s in (GATE_STEP, HANDOFF_STEP))
+    job_min = int(re.search(r"^    timeout-minutes: (\d+)$", review, re.M).group(1))
+    check(gate_min == 21 and job_min == 75 - 9 + gate_min,
+          "F12 the job's limit is the review's budget plus the gate steps' limits")
     check('if [[ ${JOB_START:-} =~ ^[0-9]+$ ]]; then echo "$JOB_START" > "$WORK/job-start"; fi' in guard,
           "F13 the guard's clock is the job's start on GitHub")
     clock = step_text(review, "Start the job's clock and a root-only directory for the API steps")

@@ -122,7 +122,7 @@ func requireSingleEvent(ctx context.Context, t *testing.T, log *mappingLog, list
 	}
 }
 
-// TestConvertEventListeners_SnapshotInfoFieldMapping checks (a): every
+// TestConvertEventListeners_SnapshotInfoFieldMapping checks that every
 // snapshot callback delivers a SnapshotInfo equal to the one given, with
 // each field distinct so a swapped field is caught.
 func TestConvertEventListeners_SnapshotInfoFieldMapping(t *testing.T) {
@@ -155,7 +155,9 @@ func TestConvertEventListeners_SnapshotInfoFieldMapping(t *testing.T) {
 	}
 }
 
-// TestConvertEventListeners_MembershipChangedFieldMapping checks (b).
+// TestConvertEventListeners_MembershipChangedFieldMapping checks that
+// OnMembershipChanged delivers the shard and replica IDs, each in its own
+// field, to the system listener.
 func TestConvertEventListeners_MembershipChangedFieldMapping(t *testing.T) {
 	ctx := context.Background()
 	el, log := newMappingListeners(ctx, t)
@@ -166,7 +168,7 @@ func TestConvertEventListeners_MembershipChangedFieldMapping(t *testing.T) {
 	requireSingleEvent(ctx, t, log, "sys", "MembershipChanged", NodeInfo{ShardID: 7, ReplicaID: 9})
 }
 
-// TestConvertEventListeners_ConnectionInfoFieldMapping checks (c): both
+// TestConvertEventListeners_ConnectionInfoFieldMapping checks that both
 // connection callbacks deliver the address with SnapshotConnection false.
 func TestConvertEventListeners_ConnectionInfoFieldMapping(t *testing.T) {
 	ctx := context.Background()
@@ -191,7 +193,7 @@ func TestConvertEventListeners_ConnectionInfoFieldMapping(t *testing.T) {
 	})
 }
 
-// TestConvertEventListeners_ListenerRoutingFieldMapping checks (d): with
+// TestConvertEventListeners_ListenerRoutingFieldMapping checks that, with
 // both listeners set, OnLeaderUpdated reaches only the raft listener and
 // OnNodeReady reaches only the system listener, each with every field.
 func TestConvertEventListeners_ListenerRoutingFieldMapping(t *testing.T) {

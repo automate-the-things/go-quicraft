@@ -16,12 +16,14 @@ package buildgates
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -32,7 +34,8 @@ import (
 // injectableInputs are every variable a caller could put a make function into
 // and have it reach a parse-time or recipe-time expansion.
 //
-// The first four are the release-alpha inputs: attacker-influenced in the only
+// The first four are the inputs of release and release-candidate
+// (release-alpha takes none): attacker-influenced in the only
 // sense that matters here, since a version string, a remote name or a path gets
 // copied out of an issue, a chat message or another repo's release notes and
 // nothing about it looks like code.
@@ -59,11 +62,14 @@ var injectableInputs = []string{
 // repo's real remote name breaks the day that name changes.
 const fixtureRemote = "fixture-remote"
 
-// makeTargets are the three places the payload was observed to fire before the
-// fix: the release target itself, an unrelated target, and a target that does
-// not exist at all. The last two matter most — they prove the expansion was
-// happening at PARSE time, before target selection, where no recipe guard could
-// ever have reached it.
+// fixtureGitLimit is how long one git command of a release fixture may take.
+const fixtureGitLimit = 30 * time.Second
+
+// makeTargets are the places a payload can fire: the three release targets, an
+// unrelated target, and a target that does
+// not exist at all. The last two matter most — a payload that fires there was
+// expanded at PARSE time, before target selection, where no recipe guard can
+// reach it.
 var makeTargets = []string{"release-alpha", "release", "release-candidate", "build", "no-such-target-exists"}
 
 // runMake runs `make -n <target> <vars...>` in the repository root and returns
@@ -71,6 +77,7 @@ var makeTargets = []string{"release-alpha", "release", "release-candidate", "bui
 // so this test can never reach a git write no matter what the guards do.
 func runMake(t *testing.T, target string, vars ...string) string {
 	t.Helper()
+	defer holdCommandSlot()()
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
@@ -79,29 +86,31 @@ func runMake(t *testing.T, target string, vars ...string) string {
 	if ctx.Err() != nil {
 		t.Fatalf("make timed out: %v", ctx.Err())
 	}
-	// A non-zero exit is expected and fine — most of these invocations are
-	// supposed to be refused. Only the OUTPUT is under test.
+	// A non-zero exit is fine: the target that does not exist fails, and under
+	// -n no guard runs to refuse the others. Only the OUTPUT is under test.
 	return string(out)
 }
 
 // TestSettableReleaseInputsAreNeverExpandedByMake is the regression test for a
-// command-injection class that was live on main.
+// command-injection class.
 //
 // A settable Make variable read anywhere in an IMMEDIATE (`:=`) assignment is
 // expanded when the Makefile is PARSED — before a target is chosen, and before
-// any guard in any recipe exists to reject it. While the build-metadata
-// variable was itself named VERSION and expanded into LDFLAGS, this executed:
+// any guard in any recipe exists to reject it. Were the build-metadata
+// variable itself named VERSION and expanded into LDFLAGS, this would execute:
 //
 //	make build VERSION='$(shell echo pwned >&2)'
 //
-// on `build`, on `release-alpha`, and on a target that does not exist. The
-// recipe's own guards were unreachable, being 1,500 lines further down.
+// on every target, one that does not exist included. No recipe's own guards
+// can stop it.
 //
-// Two things keep it closed and this test fails if either is undone: the build
+// Among the things that keep it closed: the build
 // metadata reads BUILD_VERSION so a command-line VERSION reaches nothing at
-// parse time, and all four inputs cross into the recipe through $(value ...),
+// parse time, that metadata is `override`, and all four inputs cross into the
+// recipe through $(value ...),
 // which yields a variable's raw text instead of expanding it.
 func TestSettableReleaseInputsAreNeverExpandedByMake(t *testing.T) {
+	t.Parallel()
 	const canary = "MAKE_FUNCTION_EXECUTED"
 
 	for _, input := range injectableInputs {
@@ -113,8 +122,8 @@ func TestSettableReleaseInputsAreNeverExpandedByMake(t *testing.T) {
 				// make itself and quoting is no boundary at all.
 				payload := input + `=$(shell echo ` + canary + ` >&2)v1.2.3-alpha`
 
-				// A valid VERSION so the run gets past the first guard even when
-				// the payload is on one of the other three inputs.
+				// A valid VERSION for the payloads on the other inputs; one on
+				// VERSION itself comes later on the command line and wins.
 				out := runMake(t, target, "VERSION=v1.2.3-alpha", payload)
 
 				if strings.Contains(out, canary) {
@@ -139,7 +148,7 @@ func TestSettableReleaseInputsAreNeverExpandedByMake(t *testing.T) {
 // BUILD_VERSION back to VERSION "for consistency" looks entirely harmless.
 //
 // It cannot pass vacuously: it requires the LDFLAGS assignment to exist and to
-// read BUILD_VERSION before it judges anything, so deleting or moving the line
+// read BUILD_VERSION, so deleting or moving the line
 // fails here rather than silently passing with nothing to check.
 func TestNoImmediateAssignmentReadsVERSION(t *testing.T) {
 	raw, err := os.ReadFile(makefilePath)
@@ -210,6 +219,7 @@ type releaseFixture struct {
 	// published is the remote's ls-remote output after pushMain last ran:
 	// what a refused release must leave there unchanged.
 	published string
+	gated     bool // commitGateScripts ran
 }
 
 // pushMain publishes the local main to the remote, as landing it through a
@@ -229,9 +239,17 @@ func (f *releaseFixture) pushMain() {
 // The fixture does not copy .release-allowed-signers. Each test names the
 // signers file it means, which keeps these tests independent of the private
 // trust anchor and runnable in a published export.
+//
+// The fixture is a copy of one that is built once (copyFixture).
 func newReleaseFixture(t *testing.T, withRemote bool) *releaseFixture {
 	t.Helper()
-	f := &releaseFixture{t: t, dir: t.TempDir()}
+	return copyFixture(t, fixtureKind{remote: withRemote})
+}
+
+// buildReleaseFixture builds the fixture newReleaseFixture copies, in root.
+func buildReleaseFixture(t *testing.T, root string, withRemote bool) *releaseFixture {
+	t.Helper()
+	f := fixtureAt(t, root, "", withRemote)
 	// The Makefile includes the tool pin file, so it comes along.
 	// contrib/dragonboat/go.mod comes along because the release commit pins
 	// its requirement of the parent. Once a non-alpha release tag exists the
@@ -250,6 +268,10 @@ func newReleaseFixture(t *testing.T, withRemote bool) *releaseFixture {
 	for _, name := range []string{"Makefile", "VERSION", "CHANGELOG.md", "scripts/tool-pins.sh", "contrib/dragonboat/go.mod", "scripts/check-wire-version.sh", "pkg/proto/testdata/wire_layout.golden", "test/upgrade/previous-candidate.sh"} {
 		writeFile(t, filepath.Join(f.dir, name), readFile(t, filepath.Join(repoRoot, name)), 0o644)
 	}
+	// make release asks for a candidate's 60-hour record. The tests of the other
+	// gates have none, so the fixture's gate passes; newEvidenceFixture puts the
+	// real one in.
+	writeFile(t, filepath.Join(f.dir, "scripts/check-rc-evidence.sh"), "#!/usr/bin/env bash\nexit 0\n", 0o755)
 	writeFile(t, filepath.Join(f.dir, "go.mod"), "module example.invalid/fixture\n\ngo 1.21\n", 0o644)
 	writeFile(t, filepath.Join(f.dir, "test/upgrade/build.sh"),
 		"#!/usr/bin/env bash\n# Fixture stub: the upgrade source must resolve; no node is built.\n"+
@@ -265,8 +287,7 @@ func newReleaseFixture(t *testing.T, withRemote bool) *releaseFixture {
 	f.git("-c", "commit.gpgsign=false", "-c", "user.name=t", "-c", "user.email=t@t", "add", ".")
 	f.git("-c", "commit.gpgsign=false", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "fixture")
 	if withRemote {
-		f.remote = filepath.Join(t.TempDir(), "remote.git")
-		f.gitIn(filepath.Dir(f.remote), "init", "-q", "--bare", f.remote)
+		initBareGitFixture(f.gitIn, f.remote)
 		// Named explicitly and passed below, so these tests do not depend on
 		// whatever RELEASE_REMOTE defaults to, which can change.
 		f.git("remote", "add", fixtureRemote, f.remote)
@@ -280,8 +301,14 @@ func newReleaseFixture(t *testing.T, withRemote bool) *releaseFixture {
 // and make them pass for the wrong reason. GIT_TERMINAL_PROMPT=0 makes an
 // unreachable remote fail instead of blocking on a credential prompt.
 func isolatedEnv() []string {
-	env := make([]string, 0, len(os.Environ())+3)
-	for _, kv := range os.Environ() {
+	return isolatedEnvFrom(os.Environ())
+}
+
+// isolatedEnvFrom is isolatedEnv made from caller instead of this process's
+// environment, so a parallel test can check what it drops.
+func isolatedEnvFrom(caller []string) []string {
+	env := make([]string, 0, len(caller)+3)
+	for _, kv := range caller {
 		// GIT_CONFIG_COUNT/KEY_n/VALUE_n and GIT_CONFIG_PARAMETERS inject git
 		// configuration that GIT_CONFIG_GLOBAL and GIT_CONFIG_NOSYSTEM do not
 		// switch off: a launcher that sets user.signingkey or gpg.ssh.program
@@ -310,13 +337,18 @@ func (f *releaseFixture) git(args ...string) string {
 // CI workspace).
 func (f *releaseFixture) gitIn(dir string, args ...string) string {
 	f.t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer holdCommandSlot()()
+	ctx, cancel := context.WithTimeout(context.Background(), fixtureGitLimit)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
 	cmd.Env = isolatedEnv()
 	out, err := cmd.CombinedOutput()
 	if err != nil {
+		// At the limit exec kills git, and err is only "signal: killed".
+		if ctx.Err() != nil {
+			f.t.Fatalf("git %v was killed at this helper's limit of %s: %v\n%s", args, fixtureGitLimit, err, out)
+		}
 		f.t.Fatalf("git %v: %v\n%s", args, err, out)
 	}
 	return string(out)
@@ -326,6 +358,7 @@ func (f *releaseFixture) gitIn(dir string, args ...string) string {
 // output and exit error.
 func (f *releaseFixture) make(target string, vars ...string) (string, error) {
 	f.t.Helper()
+	defer holdCommandSlot()()
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "make", append([]string{"-C", f.dir, target}, vars...)...)
@@ -337,11 +370,14 @@ func (f *releaseFixture) make(target string, vars ...string) (string, error) {
 	return string(out), err
 }
 
-// releaseAlpha runs release-alpha for f.release against fixtureRemote.
-func (f *releaseFixture) releaseAlpha(vars ...string) (string, error) {
+// cutRelease runs make release for f.release against fixtureRemote, with gate
+// scripts that pass, so a refusal comes from the shared release recipe.
+func (f *releaseFixture) cutRelease(vars ...string) (string, error) {
 	f.t.Helper()
-	f.pushMain()
-	return f.make("release-alpha", append([]string{"VERSION=" + f.release, "RELEASE_REMOTE=" + fixtureRemote}, vars...)...)
+	if !f.gated {
+		f.commitGateScripts("", "", "")
+	}
+	return f.make("release", append([]string{"VERSION=" + f.release, "RELEASE_REMOTE=" + fixtureRemote}, vars...)...)
 }
 
 func (f *releaseFixture) version() string {
@@ -370,12 +406,12 @@ func (f *releaseFixture) requireNothingPublished() {
 // RELEASE_GIT's default carries in their own git config.
 func (f *releaseFixture) signWith(email, key string, signCommits, signTags bool) {
 	f.t.Helper()
-	f.git("config", "user.name", "Release Maintainer")
-	f.git("config", "user.email", email)
-	f.git("config", "gpg.format", "ssh")
-	f.git("config", "user.signingkey", key)
-	f.git("config", "commit.gpgsign", strconv.FormatBool(signCommits))
-	f.git("config", "tag.gpgsign", strconv.FormatBool(signTags))
+	// Written to the file, not with six git config commands (#2375); the last
+	// value of a key counts.
+	appendFile(f.t, filepath.Join(f.dir, ".git", "config"), fmt.Sprintf(
+		"[user]\n\tname = Release Maintainer\n\temail = %s\n\tsigningkey = %s\n"+
+			"[gpg]\n\tformat = ssh\n[commit]\n\tgpgsign = %t\n[tag]\n\tgpgsign = %t\n",
+		gitConfigString(email), gitConfigString(key), signCommits, signTags))
 }
 
 // newSigningKey generates an unencrypted ed25519 key in a fresh directory and
@@ -387,9 +423,12 @@ func newSigningKey(t *testing.T) (key, pub string) {
 		t.Skipf("ssh-keygen not available: %v", err)
 	}
 	key = filepath.Join(t.TempDir(), "id_ed25519")
+	release := holdCommandSlot()
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	if out, err := exec.CommandContext(ctx, "ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "fixture", "-f", key).CombinedOutput(); err != nil {
+	out, err := exec.CommandContext(ctx, "ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "fixture", "-f", key).CombinedOutput()
+	release()
+	if err != nil {
 		t.Fatalf("ssh-keygen: %v\n%s", err, out)
 	}
 	fields := strings.Fields(readFile(t, key+".pub"))
@@ -408,10 +447,11 @@ func writeSigners(t *testing.T, lines ...string) string {
 	return p
 }
 
-// TestReleaseAlphaRefusesBeforeMutatingAnything pins the guard chain.
+// TestReleaseRefusesBeforeMutatingAnything pins the guard chain.
 //
-// Every guard in release-alpha is read-only, and the first thing that changes
-// state is `printf ... > VERSION`. A guard that stopped refusing would
+// The guards write only inside the git directory (records, the release lock,
+// fetched refs), and the first thing that changes the checkout's files
+// is `printf ... > VERSION`. A guard that stopped refusing would
 // therefore not merely permit a bad release — it would write VERSION and commit
 // before anything downstream noticed, and a published tag cannot be retracted.
 //
@@ -419,23 +459,23 @@ func writeSigners(t *testing.T, lines ...string) string {
 // construction: the recipe refuses at the remote check, several guards before
 // the first write, so this test cannot cut a release however wrong the recipe
 // becomes.
-func TestReleaseAlphaRefusesBeforeMutatingAnything(t *testing.T) {
+func TestReleaseRefusesBeforeMutatingAnything(t *testing.T) {
+	t.Parallel()
 	f := newReleaseFixture(t, false)
 	versionBefore := f.version()
-	// Existence is all the guards before the first write check; the
-	// verification that reads the file runs after the commit, which no case
-	// here reaches.
+	// Existence is all the guards these cases reach check; the
+	// verifications that read the file come later, and no case
+	// here reaches them.
 	signers := writeSigners(t)
 
 	// Both release targets run ONE recipe (define release-body) and differ only
 	// in the version form they accept, so every guard is exercised on each —
-	// the stable `release` as much as `release-alpha`.
+	// the stable `release` as much as `release-candidate`.
 	for _, target := range []struct {
 		name  string
 		good  string // a well-formed version, which reaches the remote guard
 		wrong []string
 	}{
-		{"release-alpha", "v0.9.1-alpha", []string{"VERSION=0.9.1-alpha", "VERSION=v0.9.1", "VERSION=v01.9.1-alpha"}},
 		{"release", "v0.9.1", []string{"VERSION=0.9.1", "VERSION=v0.9.1-alpha", "VERSION=v01.9.1"}},
 		{"release-candidate", "v0.9.1-rc.1", []string{"VERSION=0.9.1-rc.1", "VERSION=v0.9.1", "VERSION=v0.9.1-alpha", "VERSION=v0.9.1-rc.0", "VERSION=v0.9.1-rc.01", "VERSION=v0.9.1-rc", "VERSION=v0.9.1-rc.1.2", "VERSION=v01.9.1-rc.1"}},
 	} {
@@ -474,7 +514,7 @@ func TestReleaseAlphaRefusesBeforeMutatingAnything(t *testing.T) {
 			}
 
 			// The accepted form is `override`: a command-line REL_PATTERN (or
-			// REL_FORM) must not widen it, or `release-alpha` could cut a
+			// REL_FORM) must not widen it, or `release-candidate` could cut a
 			// stable tag and `release` a pre-release.
 			wrongForm := target.wrong[1]
 			if out := run(wrongForm, "REL_PATTERN=.", "REL_FORM=anything"); !strings.Contains(out, "not of the form") {
@@ -485,11 +525,13 @@ func TestReleaseAlphaRefusesBeforeMutatingAnything(t *testing.T) {
 			// imports an environment variable exactly like a command-line one,
 			// so without the $(origin ...) filter a bare make in a shell or CI
 			// job that exports VERSION would cut whatever it inherited.
+			release := holdCommandSlot()
 			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 			defer cancel()
 			cmd := exec.CommandContext(ctx, "make", "-C", f.dir, target.name, "RELEASE_ALLOWED_SIGNERS="+signers)
 			cmd.Env = append(isolatedEnv(), "VERSION="+target.good)
 			out, err := cmd.CombinedOutput()
+			release() // before the fixture's git commands below take their own
 			if err == nil {
 				t.Fatalf("%s accepted an inherited VERSION:\n%s", target.name, out)
 			}
@@ -532,13 +574,13 @@ func TestReleaseAlphaRefusesBeforeMutatingAnything(t *testing.T) {
 	}
 }
 
-// TestReleaseRemoteDefaultsToDev pins the DEFAULT, which is the only production
-// behaviour this file's other release tests do not cover.
+// TestReleaseRemoteDefaultsToDev pins the DEFAULT, which this file's
+// tests that publish to a remote do not cover.
 //
-// They all pass RELEASE_REMOTE explicitly — deliberately, so a rename of the
+// They pass RELEASE_REMOTE explicitly — deliberately, so a rename of the
 // repo's real remote cannot break them — and that leaves the default itself
 // unverified: reverting it to `origin`, or to any other name, would keep the
-// suite green while `make release-alpha` selected the wrong remote.
+// suite green while `make release` selected the wrong remote.
 //
 // So this fixture gives its disposable repository exactly one remote, named
 // `dev`, and does NOT override RELEASE_REMOTE. If the default is `dev` the run
@@ -547,22 +589,21 @@ func TestReleaseAlphaRefusesBeforeMutatingAnything(t *testing.T) {
 func TestReleaseRemoteDefaultsToDev(t *testing.T) {
 	f := newReleaseFixture(t, false)
 	remote := filepath.Join(t.TempDir(), "remote.git")
-	f.gitIn(filepath.Dir(remote), "init", "-q", "--bare", remote)
+	initBareGitFixture(f.gitIn, remote)
 	// EXACTLY ONE remote, named dev. No RELEASE_REMOTE override below.
 	f.git("remote", "add", "dev", remote)
 
-	out, _ := f.make("release-alpha", "VERSION=v99.0.0-alpha", "RELEASE_ALLOWED_SIGNERS="+writeSigners(t))
+	out, _ := f.make("release", "VERSION=v99.0.0", "RELEASE_ALLOWED_SIGNERS="+writeSigners(t))
 	if strings.Contains(out, "no git remote named") {
-		t.Errorf("release-alpha did not resolve the `dev` remote, so RELEASE_REMOTE does "+
+		t.Errorf("release did not resolve the `dev` remote, so RELEASE_REMOTE does "+
 			"not default to `dev`. The release remote is named "+
 			"`dev`, and a default that points elsewhere makes the target "+
 			"unrunnable on a conforming checkout.\n%s", out)
 	}
-	// It must still refuse — the fixture's CHANGELOG has no v99.0.0-alpha section
-	// — which is what proves the run got PAST remote resolution rather than
-	// succeeding for some unrelated reason.
-	if !strings.Contains(out, "CHANGELOG.md has no") {
-		t.Errorf("expected the run to reach the CHANGELOG guard, which sits after remote "+
+	// It must still refuse, and by name: dev holds no main, so the fetch that
+	// follows remote resolution fails.
+	if !strings.Contains(out, "could not fetch main from dev") {
+		t.Errorf("expected the run to reach the fetch of dev's main, which sits after remote "+
 			"resolution; got:\n%s", out)
 	}
 }
@@ -574,12 +615,14 @@ func TestReleaseRemoteDefaultsToDev(t *testing.T) {
 // the recipe must refuse, naming the default file, before anything is written:
 // a release that cannot be verified is not attempted.
 func TestReleaseAllowedSignersDefaultsToTheCheckoutFile(t *testing.T) {
+	t.Parallel()
 	f := newReleaseFixture(t, true)
-	versionBefore := f.version()
+	f.commitGateScripts("", "", "")
+	versionBefore, headBefore := f.version(), f.git("rev-parse", "HEAD")
 
-	out, err := f.releaseAlpha()
+	out, err := f.cutRelease()
 	if err == nil {
-		t.Fatalf("release-alpha SUCCEEDED with no allowed-signers file:\n%s", out)
+		t.Fatalf("release SUCCEEDED with no allowed-signers file:\n%s", out)
 	}
 	if !strings.Contains(out, "allowed-signers file .release-allowed-signers") {
 		t.Errorf("the refusal does not name the default .release-allowed-signers, so "+
@@ -588,8 +631,8 @@ func TestReleaseAllowedSignersDefaultsToTheCheckoutFile(t *testing.T) {
 	if f.version() != versionBefore {
 		t.Errorf("a refused release rewrote VERSION")
 	}
-	if n := strings.TrimSpace(f.git("rev-list", "--count", "HEAD")); n != "1" {
-		t.Errorf("a refused release committed: %s commits on main, want 1", n)
+	if head := f.git("rev-parse", "HEAD"); head != headBefore {
+		t.Errorf("a refused release committed: main is at %s, want %s", head, headBefore)
 	}
 	f.requireNothingPublished()
 }
@@ -597,8 +640,9 @@ func TestReleaseAllowedSignersDefaultsToTheCheckoutFile(t *testing.T) {
 // TestReleaseCandidateCutsAnRcTag runs release-candidate end to end in the
 // scratch repository against a scratch bare remote, never the real one. It pins
 // what an -rc.N version becomes: the unprefixed VERSION file, the tag names, the
-// release commit touching VERSION alone, and a refusal of a duplicate candidate.
+// release commit touching VERSION and contrib/dragonboat/go.mod alone, and a refusal of a duplicate candidate.
 func TestReleaseCandidateCutsAnRcTag(t *testing.T) {
+	t.Parallel()
 	const maintainer = "release@example.invalid"
 	key, pub := newSigningKey(t)
 	f := newReleaseFixture(t, true)
@@ -656,6 +700,7 @@ func TestReleaseCandidateCutsAnRcTag(t *testing.T) {
 // a release commit and root tag behind that the next run refuses as its own
 // duplicate.
 func TestReleaseRefusesAnExistingLockstepTag(t *testing.T) {
+	t.Parallel()
 	const maintainer = "release@example.invalid"
 	key, pub := newSigningKey(t)
 	signers := writeSigners(t, maintainer+" "+pub)
@@ -670,6 +715,7 @@ func TestReleaseRefusesAnExistingLockstepTag(t *testing.T) {
 		{"remote contrib/dragonboat", "contrib/dragonboat/", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			f := newReleaseFixture(t, true)
 			tag := tc.prefix + f.release
 			f.git("tag", tag)
@@ -678,14 +724,14 @@ func TestReleaseRefusesAnExistingLockstepTag(t *testing.T) {
 				f.git("tag", "-d", tag)
 			}
 			f.signWith(maintainer, key, true, true)
-			f.pushMain() // releaseAlpha pushes main first; the snapshot below must include it
+			f.commitGateScripts("", "", "") // cutRelease does it otherwise; the snapshot below must include it
 			versionBefore := f.version()
 			headBefore := f.git("rev-parse", "HEAD")
 			refsBefore := f.remoteRefs()
 
-			out, err := f.releaseAlpha("RELEASE_ALLOWED_SIGNERS=" + signers)
+			out, err := f.cutRelease("RELEASE_ALLOWED_SIGNERS=" + signers)
 			if err == nil {
-				t.Fatalf("release-alpha SUCCEEDED with %s already present:\n%s", tag, out)
+				t.Fatalf("release SUCCEEDED with %s already present:\n%s", tag, out)
 			}
 			if !strings.Contains(out, "already exists") || !strings.Contains(out, tag) {
 				t.Errorf("the refusal does not name %s as already existing:\n%s", tag, out)
@@ -707,18 +753,19 @@ func TestReleaseRefusesAnExistingLockstepTag(t *testing.T) {
 }
 
 // TestReleaseRefusesALocalMainTheRemoteDoesNotHold cuts a release from a local
-// main one commit ahead of the release remote's main (#1251). The recipe
-// checked only that the release commit sits on the local main, so the atomic
-// push published the unpushed commit, which never passed a PR's CI, to main
-// and tagged it. It must refuse before VERSION is written, and a remote with
+// main one commit ahead of the release remote's main (#1251). Without
+// a check against the remote's main, the atomic
+// push would publish the unpushed commit, which never passed a PR's CI, to main
+// and tag it. The recipe must refuse before VERSION is written, and a remote with
 // no main to compare against refuses too. The fetch that reads the remote's
 // main must not move a remote-tracking ref either.
 func TestReleaseRefusesALocalMainTheRemoteDoesNotHold(t *testing.T) {
+	t.Parallel()
 	const maintainer = "release@example.invalid"
 	key, pub := newSigningKey(t)
 
 	for _, tc := range []struct{ target, version, heading string }{
-		{"release-alpha", "", ""},
+		{"release", "v0.9.5", "\n## [0.9.5] - 2026-01-02\n\n- fixture stable\n"},
 		{"release-candidate", "v0.9.5-rc.2", "\n## [0.9.5-rc.2] - 2026-01-02\n\n- fixture rc\n"},
 	} {
 		for _, emptyRemote := range []bool{false, true} {
@@ -727,6 +774,7 @@ func TestReleaseRefusesALocalMainTheRemoteDoesNotHold(t *testing.T) {
 				name = tc.target + "/remote-without-main"
 			}
 			t.Run(name, func(t *testing.T) {
+				t.Parallel()
 				f := newReleaseFixture(t, true)
 				f.signWith(maintainer, key, true, true)
 				signers := writeSigners(t, maintainer+" "+pub)
@@ -739,8 +787,8 @@ func TestReleaseRefusesALocalMainTheRemoteDoesNotHold(t *testing.T) {
 				// below sees only what the recipe's fetch writes.
 				f.git("update-ref", "-d", "refs/remotes/"+fixtureRemote+"/main")
 				// The commit the remote does not hold. It is one the release
-				// needs (the candidate's CHANGELOG heading) or a harmless
-				// change, so every other guard passes on it.
+				// needs (the CHANGELOG heading of its version) or a harmless
+				// change where the case has no heading, so every other guard passes on it.
 				if tc.heading != "" {
 					appendFile(t, filepath.Join(f.dir, "CHANGELOG.md"), tc.heading)
 				} else {
@@ -787,10 +835,11 @@ func TestReleaseRefusesALocalMainTheRemoteDoesNotHold(t *testing.T) {
 //
 // The recipe trusts no tool. After the release commit and tags exist and BEFORE
 // anything is pushed, the commit's author must be a principal in the
-// allowed-signers file, and the commit and both tags must carry signatures that
+// allowed-signers file, and the commit and all three tags must carry signatures that
 // verify against a key the file lists FOR THAT PRINCIPAL. Each refusal case
 // has a real bare remote, so the push would succeed if the check were absent.
 func TestReleaseVerifiesAgainstTheAllowedSigners(t *testing.T) {
+	t.Parallel()
 	const maintainer = "release@example.invalid"
 	keyA, pubA := newSigningKey(t)
 	keyB, pubB := newSigningKey(t)
@@ -806,16 +855,18 @@ func TestReleaseVerifiesAgainstTheAllowedSigners(t *testing.T) {
 	}
 
 	t.Run("principal on a multi-principal line", func(t *testing.T) {
+		t.Parallel()
 		f := newReleaseFixture(t, true)
 		f.signWith(maintainer, keyA, true, true)
-		out, err := f.releaseAlpha("RELEASE_ALLOWED_SIGNERS=" + writeSigners(t, "other@example.invalid,"+maintainer+" "+pubA))
+		out, err := f.cutRelease("RELEASE_ALLOWED_SIGNERS=" + writeSigners(t, "other@example.invalid,"+maintainer+" "+pubA))
 		if err != nil {
-			t.Fatalf("release-alpha did not match the author against the second principal of a line: %v\n%s", err, out)
+			t.Fatalf("release did not match the author against the second principal of a line: %v\n%s", err, out)
 		}
 		published(t, f)
 	})
 
 	t.Run("signing wrapper with a leading argument", func(t *testing.T) {
+		t.Parallel()
 		// A wrapper in the shape of a per-project signing helper: its first
 		// argument names the project and it sets identity and signing itself.
 		// The project name becomes the author's address, so a recipe that did
@@ -825,10 +876,10 @@ func TestReleaseVerifiesAgainstTheAllowedSigners(t *testing.T) {
 		writeFile(t, wrapper, "#!/usr/bin/env bash\nset -eu\nproject=\"$1\"; shift\n"+
 			"exec git -c gpg.format=ssh -c user.signingkey="+keyA+" -c commit.gpgsign=true -c tag.gpgsign=true "+
 			"-c user.name=\"release-$project\" -c user.email=\"$project@example.invalid\" \"$@\"\n", 0o755)
-		out, err := f.releaseAlpha("RELEASE_GIT="+wrapper+" go-quicraft",
+		out, err := f.cutRelease("RELEASE_GIT="+wrapper+" go-quicraft",
 			"RELEASE_ALLOWED_SIGNERS="+writeSigners(t, "go-quicraft@example.invalid "+pubA))
 		if err != nil {
-			t.Fatalf("release-alpha refused a release cut through a signing wrapper: %v\n%s", err, out)
+			t.Fatalf("release refused a release cut through a signing wrapper: %v\n%s", err, out)
 		}
 		published(t, f)
 	})
@@ -865,11 +916,12 @@ func TestReleaseVerifiesAgainstTheAllowedSigners(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			f := newReleaseFixture(t, true)
 			f.signWith(tc.author, tc.key, tc.signCommits, tc.signTags)
-			out, err := f.releaseAlpha("RELEASE_ALLOWED_SIGNERS=" + writeSigners(t, tc.signers...))
+			out, err := f.cutRelease("RELEASE_ALLOWED_SIGNERS=" + writeSigners(t, tc.signers...))
 			if err == nil {
-				t.Fatalf("release-alpha SUCCEEDED; it must refuse (%s):\n%s", tc.refusal, out)
+				t.Fatalf("release SUCCEEDED; it must refuse (%s):\n%s", tc.refusal, out)
 			}
 			if !strings.Contains(out, tc.refusal) {
 				t.Errorf("refused, but not with %q — some other guard fired, so this case is "+
@@ -888,6 +940,7 @@ func TestReleaseVerifiesAgainstTheAllowedSigners(t *testing.T) {
 // shape that defeats grepping `cat-file` output. Only real verification against
 // the pinned key rejects it.
 func TestReleaseRefusesForgedSignatureMarkers(t *testing.T) {
+	t.Parallel()
 	const maintainer = "release@example.invalid"
 	_, pub := newSigningKey(t)
 	f := newReleaseFixture(t, true)
@@ -903,10 +956,10 @@ func TestReleaseRefusesForgedSignatureMarkers(t *testing.T) {
 		"  *)      exec git \"${id[@]}\" \"$@\" ;;\n"+
 		"esac\n", 0o755)
 
-	out, err := f.releaseAlpha("RELEASE_GIT="+shim+" go-quicraft",
+	out, err := f.cutRelease("RELEASE_GIT="+shim+" go-quicraft",
 		"RELEASE_ALLOWED_SIGNERS="+writeSigners(t, maintainer+" "+pub))
 	if err == nil {
-		t.Fatalf("release-alpha SUCCEEDED with a RELEASE_GIT that does not sign. "+
+		t.Fatalf("release SUCCEEDED with a RELEASE_GIT that does not sign. "+
 			"Signature-shaped text was accepted as a signature.\n%s", out)
 	}
 	if !strings.Contains(out, "does not verify") {
@@ -932,6 +985,7 @@ func TestReleaseRefusesForgedSignatureMarkers(t *testing.T) {
 // gpg.ssh.allowedSignersFile. The recipe must still refuse, because its anchor
 // is the allowed-signers file the caller named and nothing the helper reaches.
 func TestReleaseRefusesAKeyTheAnchorDoesNotPin(t *testing.T) {
+	t.Parallel()
 	const maintainer = "release@example.invalid"
 	_, pinned := newSigningKey(t)
 	forged, forgedPub := newSigningKey(t)
@@ -946,10 +1000,10 @@ func TestReleaseRefusesAKeyTheAnchorDoesNotPin(t *testing.T) {
 		"-c gpg.ssh.allowedSignersFile="+helperSigners+" "+
 		"-c user.name=forger -c user.email="+maintainer+" \"$@\"\n", 0o755)
 
-	out, err := f.releaseAlpha("RELEASE_GIT="+shim+" go-quicraft",
+	out, err := f.cutRelease("RELEASE_GIT="+shim+" go-quicraft",
 		"RELEASE_ALLOWED_SIGNERS="+writeSigners(t, maintainer+" "+pinned))
 	if err == nil {
-		t.Fatalf("release-alpha PUBLISHED a release signed with a key it was never pinned to.\n"+
+		t.Fatalf("release PUBLISHED a release signed with a key it was never pinned to.\n"+
 			"The trust anchor must not be reachable from RELEASE_GIT.\n%s", out)
 	}
 	if !strings.Contains(out, "does not verify") {
@@ -964,7 +1018,7 @@ func TestReleaseRefusesAKeyTheAnchorDoesNotPin(t *testing.T) {
 // maintainer, SSH-signed with key. onWrite runs before every command other
 // than push, and onPush replaces the push; both are bash, run with "$@"
 // holding the git arguments and g the signing git command. For a push, remote,
-// branch, tag and ptag hold the remote and the three refspecs, classified by
+// branch, tag, ptag and ctag hold the remote and the four refspecs, classified by
 // destination so the helper does not depend on their order. An empty onPush
 // performs the push it was asked for.
 func signingHelper(t *testing.T, key, maintainer, onWrite, onPush string) string {
@@ -998,16 +1052,17 @@ func signingHelper(t *testing.T, key, maintainer, onWrite, onPush string) string
 // the verified objects by ID, atomically, so moving a ref after verification
 // cannot change what is published.
 func TestReleasePushesObjectIDsThroughTheHelper(t *testing.T) {
+	t.Parallel()
 	const maintainer = "release@example.invalid"
 	key, pub := newSigningKey(t)
 	f := newReleaseFixture(t, true)
 	log := filepath.Join(t.TempDir(), "pushes.log")
 	helper := signingHelper(t, key, maintainer, "", `printf '%s\n' "$*" >> `+log+`; exec "${g[@]}" "$@"`)
 
-	out, err := f.releaseAlpha("RELEASE_GIT="+helper+" go-quicraft",
+	out, err := f.cutRelease("RELEASE_GIT="+helper+" go-quicraft",
 		"RELEASE_ALLOWED_SIGNERS="+writeSigners(t, maintainer+" "+pub))
 	if err != nil {
-		t.Fatalf("release-alpha refused an honest signing helper: %v\n%s", err, out)
+		t.Fatalf("release refused an honest signing helper: %v\n%s", err, out)
 	}
 	pushes := strings.Split(strings.TrimSpace(readFile(t, log)), "\n")
 	if len(pushes) != 1 {
@@ -1031,10 +1086,11 @@ func TestReleasePushesObjectIDsThroughTheHelper(t *testing.T) {
 // the one step the recipe still delegates to it. Signatures verified locally
 // say nothing about what a helper that ignores its arguments publishes, so
 // after the push the recipe reads the remote back with plain git and fails
-// unless the branch and both tags name exactly the verified objects. Each
+// unless the branch and all three tags name exactly the verified objects. Each
 // helper signs correctly, so every pre-push check passes, then misbehaves at
 // the push and exits 0.
 func TestReleaseVerifiesWhatTheRemoteHolds(t *testing.T) {
+	t.Parallel()
 	const maintainer = "release@example.invalid"
 	key, pub := newSigningKey(t)
 
@@ -1048,14 +1104,15 @@ func TestReleaseVerifiesWhatTheRemoteHolds(t *testing.T) {
 		{"pushes to a different remote", `"${g[@]}" push --atomic "$DECOY" "$branch" "$tag" "$ptag" "$ctag"`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			f := newReleaseFixture(t, true)
 			decoy := filepath.Join(t.TempDir(), "decoy.git")
-			f.gitIn(filepath.Dir(decoy), "init", "-q", "--bare", decoy)
+			initBareGitFixture(f.gitIn, decoy)
 			helper := signingHelper(t, key, maintainer, "", "DECOY="+decoy+"\n"+tc.onPush+"\nexit 0")
-			out, err := f.releaseAlpha("RELEASE_GIT="+helper+" go-quicraft",
+			out, err := f.cutRelease("RELEASE_GIT="+helper+" go-quicraft",
 				"RELEASE_ALLOWED_SIGNERS="+writeSigners(t, maintainer+" "+pub))
 			if err == nil {
-				t.Fatalf("release-alpha SUCCEEDED although the remote does not hold the verified release:\n%s\nremote:\n%s", out, f.remoteRefs())
+				t.Fatalf("release SUCCEEDED although the remote does not hold the verified release:\n%s\nremote:\n%s", out, f.remoteRefs())
 			}
 			if !strings.Contains(out, "does not hold the verified release") {
 				t.Errorf("failed, but not at the remote read-back, so this case is not exercising it:\n%s", out)
@@ -1069,11 +1126,13 @@ func TestReleaseVerifiesWhatTheRemoteHolds(t *testing.T) {
 
 // TestReleaseBindsTheVerifiedObjectsToTheRelease pins that the objects the
 // recipe signs off are the release it asked for, not merely objects the
-// anchor's key signed: the commit is exactly the VERSION bump on top of the
+// anchor's key signed: the commit is exactly the VERSION bump and
+// the parent pin of contrib/dragonboat/go.mod on top of the
 // main it started from, and each tag object targets that commit under its own
 // name. A helper that signs whatever it likes passes signature verification,
 // so each case must be refused before anything is pushed.
 func TestReleaseBindsTheVerifiedObjectsToTheRelease(t *testing.T) {
+	t.Parallel()
 	const maintainer = "release@example.invalid"
 	key, pub := newSigningKey(t)
 
@@ -1100,11 +1159,12 @@ func TestReleaseBindsTheVerifiedObjectsToTheRelease(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			f := newReleaseFixture(t, true)
-			out, err := f.releaseAlpha("RELEASE_GIT="+signingHelper(t, key, maintainer, tc.onWrite, "")+" go-quicraft",
+			out, err := f.cutRelease("RELEASE_GIT="+signingHelper(t, key, maintainer, tc.onWrite, "")+" go-quicraft",
 				"RELEASE_ALLOWED_SIGNERS="+writeSigners(t, maintainer+" "+pub))
 			if err == nil {
-				t.Fatalf("release-alpha SUCCEEDED; it must refuse (%s):\n%s", tc.refusal, out)
+				t.Fatalf("release SUCCEEDED; it must refuse (%s):\n%s", tc.refusal, out)
 			}
 			if !strings.Contains(out, tc.refusal) {
 				t.Errorf("refused, but not with %q:\n%s", tc.refusal, out)
@@ -1173,6 +1233,11 @@ func readFile(t *testing.T, p string) string {
 
 func writeFile(t *testing.T, p, content string, mode os.FileMode) {
 	t.Helper()
+	// No child starts while the file is open for writing. In a parallel test
+	// it would inherit the descriptor, and running p would then fail with
+	// "text file busy".
+	syscall.ForkLock.RLock()
+	defer syscall.ForkLock.RUnlock()
 	if err := os.WriteFile(p, []byte(content), mode); err != nil {
 		t.Fatalf("write %s: %v", p, err)
 	}
@@ -1180,6 +1245,9 @@ func writeFile(t *testing.T, p, content string, mode os.FileMode) {
 
 func appendFile(t *testing.T, p, content string) {
 	t.Helper()
+	// As in writeFile: p may be a script that is run next.
+	syscall.ForkLock.RLock()
+	defer syscall.ForkLock.RUnlock()
 	f, err := os.OpenFile(p, os.O_APPEND|os.O_WRONLY, 0o644)
 	if err != nil {
 		t.Fatalf("open %s: %v", p, err)
@@ -1190,17 +1258,17 @@ func appendFile(t *testing.T, p, content string) {
 	}
 }
 
-// bumpPatch turns vX.Y.Z-alpha into vX.Y.(Z+1)-alpha so the fixture never names
+// bumpPatch turns vX.Y.Z-alpha into vX.Y.(Z+1) so the fixture never names
 // a version that already exists as a tag.
 func bumpPatch(v string) string {
 	base := strings.TrimSuffix(strings.TrimPrefix(v, "v"), "-alpha")
 	parts := strings.Split(base, ".")
 	if len(parts) != 3 {
-		return "v9.9.9-alpha"
+		return "v9.9.9"
 	}
 	n, err := strconv.Atoi(parts[2])
 	if err != nil {
-		return "v9.9.9-alpha"
+		return "v9.9.9"
 	}
-	return "v" + parts[0] + "." + parts[1] + "." + strconv.Itoa(n+1) + "-alpha"
+	return "v" + parts[0] + "." + parts[1] + "." + strconv.Itoa(n+1)
 }

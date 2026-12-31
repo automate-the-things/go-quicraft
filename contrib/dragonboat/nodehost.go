@@ -76,7 +76,8 @@ var DefaultSnapshotOption SnapshotOption
 // ---------------------------------------------------------------------------
 
 // INodeUser provides direct access to a shard's replica for proposals
-// and read index requests, bypassing the NodeHost routing layer.
+// and read index requests. It calls the NodeHost's own Propose and
+// ReadIndex for that shard.
 type INodeUser interface {
 	// ShardID returns the shard identifier this node user belongs to.
 	ShardID() uint64
@@ -530,7 +531,7 @@ func (nh *NodeHost) Close() {
 }
 
 // NodeHostConfig returns the dragonboat-compatible configuration used to
-// create this NodeHost.
+// create this NodeHost, with a port-0 RaftAddress resolved to the bound port.
 func (nh *NodeHost) NodeHostConfig() dbConfig.NodeHostConfig {
 	return nh.config
 }
@@ -840,6 +841,9 @@ func (nh *NodeHost) SyncPropose(ctx context.Context, session *dbClient.Session, 
 	if err := checkContextDeadline(ctx); err != nil {
 		return dbSM.Result{}, err
 	}
+	if err := requireSession(session); err != nil {
+		return dbSM.Result{}, err
+	}
 	if err := nh.requireNoOPSessionOnDisk(session); err != nil {
 		return dbSM.Result{}, err
 	}
@@ -959,6 +963,9 @@ func (nh *NodeHost) SyncCloseSession(ctx context.Context, cs *dbClient.Session) 
 	if err := checkContextDeadline(ctx); err != nil {
 		return err
 	}
+	if err := requireSession(cs); err != nil {
+		return err
+	}
 
 	rs, err := nh.host.CloseSession(ctx, cs.ShardID, cs.Inner())
 	if err != nil {
@@ -976,6 +983,15 @@ func (nh *NodeHost) SyncCloseSession(ctx context.Context, cs *dbClient.Session) 
 	return validateCloseSessionResult(result.Value, cs.ClientID())
 }
 
+// requireSession refuses a session that holds nothing to propose with: a nil
+// pointer, or a zero client.Session that no constructor made.
+func requireSession(session *dbClient.Session) error {
+	if session == nil || session.Inner() == nil {
+		return ErrInvalidSession
+	}
+	return nil
+}
+
 // requireNoOPSessionOnDisk enforces dragonboat's rule that replicas backed
 // by an IOnDiskStateMachine must use a NoOP session: they manage their own
 // persistence and do not participate in session tracking. Dragonboat
@@ -984,23 +1000,28 @@ func (nh *NodeHost) SyncCloseSession(ctx context.Context, cs *dbClient.Session) 
 // ErrRejected, the same outcome dragonboat gives for a session a shard
 // will not honor.
 //
-// The comparison is against the UNCONVERTED quicraft ShardInfo, so it uses
-// quicraft's numbering (proto.OnDiskStateMachine == 2), not the
-// dragonboat-numbered statemachine.OnDiskStateMachine (== 3).
-//
 // A failed shard lookup is returned, translated: without the shard's state
 // machine type the rule cannot be checked, and it is the same error the
 // caller's proposal would have met, reported before any work starts, as
 // dragonboat's getShard check does.
 func (nh *NodeHost) requireNoOPSessionOnDisk(session *dbClient.Session) error {
-	if session == nil || session.IsNoOPSession() {
+	if session.IsNoOPSession() {
 		return nil
 	}
 	info, err := nh.host.ShardInfo(session.ShardID)
 	if err != nil {
 		return translateError(err)
 	}
-	if info.StateMachineType == proto.OnDiskStateMachine {
+	return checkSessionOnDisk(session, info)
+}
+
+// checkSessionOnDisk is the rule of requireNoOPSessionOnDisk for a caller that
+// already has the shard's info. The comparison is against the UNCONVERTED
+// quicraft ShardInfo, so it uses quicraft's numbering
+// (proto.OnDiskStateMachine == 2), not the dragonboat-numbered
+// statemachine.OnDiskStateMachine (== 3).
+func checkSessionOnDisk(session *dbClient.Session, info *quicraft.ShardInfo) error {
+	if info.StateMachineType == proto.OnDiskStateMachine && !session.IsNoOPSession() {
 		return ErrRejected
 	}
 	return nil
@@ -1033,6 +1054,9 @@ func validateCloseSessionResult(resultValue, clientID uint64) error {
 func (nh *NodeHost) Propose(session *dbClient.Session, cmd []byte, timeout time.Duration) (*RequestState, error) {
 	cmd = bytes.Clone(cmd)
 	if err := nh.checkTimeout(timeout); err != nil {
+		return nil, err
+	}
+	if err := requireSession(session); err != nil {
 		return nil, err
 	}
 	if err := nh.requireNoOPSessionOnDisk(session); err != nil {
@@ -1085,6 +1109,20 @@ func (nh *NodeHost) Propose(session *dbClient.Session, cmd []byte, timeout time.
 // dragonboat pattern) is an idempotent no-op, so the series never
 // regresses.
 func (nh *NodeHost) ProposeSession(session *dbClient.Session, timeout time.Duration) (*RequestState, error) {
+	return nh.proposeSession(session, timeout, nh.host.ShardInfo)
+}
+
+// proposeSession is ProposeSession with the shard lookup passed in. lookup is
+// Host.ShardInfo; a test passes its own to order a stop right after the
+// shard was found.
+func (nh *NodeHost) proposeSession(
+	session *dbClient.Session,
+	timeout time.Duration,
+	lookup func(shardID uint64) (*quicraft.ShardInfo, error),
+) (*RequestState, error) {
+	if err := requireSession(session); err != nil {
+		return nil, err
+	}
 	if !session.ValidForSessionOp(session.ShardID) {
 		return nil, ErrInvalidSession
 	}
@@ -1094,11 +1132,14 @@ func (nh *NodeHost) ProposeSession(session *dbClient.Session, timeout time.Durat
 	}
 
 	// Surface shard lookup failures synchronously, matching dragonboat's
-	// getShard check before the proposal is started.
-	if _, err := nh.host.ShardInfo(session.ShardID); err != nil {
+	// getShard check before the proposal is started. The on-disk rule uses
+	// the same answer: a second lookup could meet a stop that came after the
+	// first, and fail a call whose shard was found.
+	info, err := lookup(session.ShardID)
+	if err != nil {
 		return nil, translateError(err)
 	}
-	if err := nh.requireNoOPSessionOnDisk(session); err != nil {
+	if err := checkSessionOnDisk(session, info); err != nil {
 		return nil, err
 	}
 
@@ -1106,24 +1147,7 @@ func (nh *NodeHost) ProposeSession(session *dbClient.Session, timeout time.Durat
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 
 	if inner.SeriesID() == quicraft.SeriesIDForRegister {
-		// Register the caller's session through Raft, preserving its
-		// original client ID. RegisterSession honors ctx, which Release
-		// cancels, so the goroutine cannot outlive the caller's interest.
-		return newAsyncOpRequestState(cancel, func() RequestResult {
-			registered, err := nh.host.RegisterSession(ctx, inner)
-			if err != nil {
-				return registerSessionResult(err)
-			}
-			// Atomically swap the inner quicraft session pointer so
-			// concurrent readers never observe a partially written
-			// struct. ShardID is invariant (same shard), so only the
-			// inner pointer needs updating.
-			session.SwapInner(registered)
-			return RequestResult{
-				inner: quicraft.RequestResult{Value: session.ClientID()},
-				code:  RequestCompleted,
-			}
-		}), nil
+		return nh.registerAsync(ctx, cancel, session, nh.host.RegisterSession), nil
 	}
 
 	// Close/unregister the session.
@@ -1135,12 +1159,56 @@ func (nh *NodeHost) ProposeSession(session *dbClient.Session, timeout time.Durat
 	return wrapShardRequestState(rs, session.ShardID, cancel, nh.config.NotifyCommit), nil
 }
 
-// registerSessionResult translates a failed session registration. The state
-// machine refusing the registration (it returned a value other than the
-// client ID) is a *quicraft.SessionError for op "register" wrapping
-// ErrInvalidOperation. Dragonboat reports a refused registration as
+// registerAsync registers the caller's session through Raft in a goroutine of
+// its own, preserving its original client ID, and delivers the outcome through
+// the returned RequestState. register is Host.RegisterSession; a test passes
+// its own to order a stop inside the registration. It must honor ctx, which
+// Release cancels, so the goroutine cannot outlive the caller's interest.
+func (nh *NodeHost) registerAsync(
+	ctx context.Context,
+	cancel context.CancelFunc,
+	session *dbClient.Session,
+	register func(context.Context, *quicraft.Session) (*quicraft.Session, error),
+) *RequestState {
+	inner := session.Inner()
+	return newAsyncOpRequestState(cancel, func() RequestResult {
+		registered, err := register(ctx, inner)
+		if err != nil {
+			return nh.registrationFailure(inner.ShardID(), err)
+		}
+		// Atomically swap the inner quicraft session pointer so
+		// concurrent readers never observe a partially written
+		// struct. ShardID is invariant (same shard), so only the
+		// inner pointer needs updating.
+		session.SwapInner(registered)
+		return RequestResult{
+			inner: quicraft.RequestResult{Value: session.ClientID()},
+			code:  RequestCompleted,
+		}
+	})
+}
+
+// registrationFailure is the result of a session registration on shardID that
+// failed with err. ErrShardNotReady does not say why the engine has no node
+// for the shard, so the host is asked again. One question is enough: a stop
+// marks the shard stopped, and Close the host closed, before the engine's node
+// goes, and ShardInfo reads both marks. A shard started again since then
+// answers as a running one, and the registration stays RequestDropped.
+func (nh *NodeHost) registrationFailure(shardID uint64, err error) RequestResult {
+	var lookupErr error
+	if errors.Is(err, quicraft.ErrShardNotReady) {
+		_, lookupErr = nh.host.ShardInfo(shardID)
+	}
+	return registerSessionResult(err, lookupErr)
+}
+
+// registerSessionResult translates a failed session registration. lookupErr is
+// the host's answer for the shard after an ErrShardNotReady, nil while the
+// shard runs. The state machine refusing the registration (it returned a value
+// other than the client ID) is a *quicraft.SessionError for op "register"
+// wrapping ErrInvalidOperation. Dragonboat reports a refused registration as
 // Rejected(), not as the generic RequestAborted.
-func registerSessionResult(err error) RequestResult {
+func registerSessionResult(err, lookupErr error) RequestResult {
 	r := translateResult(quicraft.RequestResult{Err: err})
 	switch {
 	case registrationRefused(err):
@@ -1149,6 +1217,15 @@ func registerSessionResult(err error) RequestResult {
 		// The shard stopped with the registration in flight, also when the
 		// error says it may have been applied: dragonboat reports a request
 		// its shard's stop ended as RequestTerminated.
+		r.code = RequestTerminated
+	case errors.Is(err, quicraft.ErrShardNotFound):
+		// ProposeSession found the shard before it started the registration,
+		// so the shard stopped before the registration reached it.
+		r.code = RequestTerminated
+	case errors.Is(err, quicraft.ErrShardNotReady) &&
+		(errors.Is(lookupErr, quicraft.ErrShardNotFound) || errors.Is(lookupErr, quicraft.ErrClosed)):
+		// The stop removed the engine's node after the registration had found
+		// the shard.
 		r.code = RequestTerminated
 	}
 	return r
@@ -1843,8 +1920,8 @@ func (nh *NodeHost) GetNodeHostInfo(opt NodeHostInfoOption) *NodeHostInfo {
 	return info
 }
 
-// HasNodeInfo returns true if the LogDB contains data for the given
-// shard/replica pair.
+// HasNodeInfo returns true if the LogDB holds a bootstrap record for the
+// given shard/replica pair. It returns false once the NodeHost is closed.
 func (nh *NodeHost) HasNodeInfo(shardID, replicaID uint64) bool {
 	return nh.host.HasNodeInfo(shardID, replicaID)
 }

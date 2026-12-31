@@ -29,7 +29,7 @@ import (
 // what an acknowledged write guarantees, with the reason. Each one must have a
 // row in docs/durable-by-default/README.md.
 var hostOptionsWeakeningDurability = map[string]string{
-	"WithMemoryLogDB": "replaces the WAL with an in-memory store: nothing is written to disk",
+	"WithMemoryLogDB": "keeps the Raft log and vote in memory; snapshots, the host identity, the lock file and an on-disk SM's own files are still written",
 	"WithLogDB":       "replaces the WAL with a caller's store, whose own write guarantee applies and to which NoSyncWAL and its refusal do not",
 }
 

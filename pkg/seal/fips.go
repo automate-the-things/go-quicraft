@@ -31,17 +31,17 @@ const (
 // the explicit value "off" is honored as disabled rather than being
 // misread as enabled.
 //
-// When enabled, FIPS mode constrains BOTH the KDF and the data-path cipher:
+// When enabled, FIPS mode constrains both the KDF and the data-path cipher:
 //
 //   - KDF: DefaultKDFVersion selects PBKDF2-SHA256, and DeriveKey (plus the
-//     software-strategy constructors) REFUSE Argon2id with
+//     software-strategy constructors) refuse Argon2id with
 //     ErrKDFNotFIPSApproved — including the explicitly-Argon2id constructor
 //     NewSoftwareStrategyWithParams. See kdf.go.
 //   - Cipher: SelectOptimalAlgorithm returns AES-256-GCM unconditionally, and
 //     BarrierConfig.Validate rejects the ChaCha20/XChaCha20 algorithms, which
 //     are not FIPS-approved.
 //
-// Detection is ENVIRONMENTAL, so a false return means either "FIPS was not
+// Detection is environmental, so a false return means either "FIPS was not
 // requested" or "FIPS was requested but this binary has no module" — and the
 // second would otherwise fail open onto Argon2id and ChaCha20-Poly1305. A
 // deployment that requires FIPS must say so with BarrierConfig.RequireFIPS,
@@ -50,16 +50,16 @@ const (
 // here drives the KDF and cipher policy only, because setting GOFIPS140 at
 // run time does not put the module into approved mode.
 //
-// THIS FUNCTION IS THE RUNTIME POLICY, NOT THE STRONGEST FORM. Everything it
+// This function is the runtime policy, not the strongest form. Everything it
 // governs is a check standing between a caller and an algorithm that is still
 // compiled into the binary. A build with -tags fips removes the algorithms
 // instead: Argon2id (kdf_argon2.go) and the ChaCha20 family
 // (algorithm_chacha.go) are excluded from compilation, so neither this
 // detection nor any configuration can reach them, and the refusals become
-// ErrKDFUnsupportedVersion and ErrUnsupportedAlgorithm. The EXPORTED SURFACE
+// ErrKDFUnsupportedVersion and ErrUnsupportedAlgorithm. The exported surface
 // does not move with the tag — NewSoftwareStrategyWithParams still exists in a
 // FIPS build and still compiles at every call site; it simply cannot succeed,
-// because the deriver it names is not there. The AES-GCM data path is FIPS-approved in EVERY
+// because the deriver it names is not there. The AES-GCM data path is FIPS-approved in every
 // build — newAESGCM uses cipher.NewGCMWithRandomNonce unconditionally, because
 // a module-generated IV is required (SP 800-38D) and costs a non-FIPS
 // deployment nothing. See docs/seal-barrier/engineering.md ("FIPS: runtime mode

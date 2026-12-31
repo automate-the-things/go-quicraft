@@ -75,6 +75,33 @@ const (
 	busyLimitSlack       = 500 * time.Millisecond
 )
 
+// mustSucceedLimit bounds one step that must succeed and whose speed is not
+// what the test checks. It is long enough for a loaded host under the race
+// detector and costs nothing when the step succeeds.
+const mustSucceedLimit = 30 * time.Second
+
+// waitForReadyLeader is waitForLeader for a test that must hold on a loaded
+// host: it allows mustSucceedLimit for the election and for the apply of the
+// leader's first entries, and sleeps between checks instead of spinning.
+func waitForReadyLeader(t *testing.T, h *Host, shardID uint64) {
+	t.Helper()
+	if !waitUntil(mustSucceedLimit, func() bool {
+		node := h.engine.GetNode(shardID)
+		if node == nil || node.Peer() == nil || !node.Peer().IsLeader() {
+			return false
+		}
+		v, ok := h.nodes.Load(shardID)
+		if !ok {
+			return false
+		}
+		ns, ok := v.(*nodeState)
+		return ok && ns.lastApplied.Load() >= 2
+	}) {
+		t.Fatalf("shard %d has no ready leader after %v", shardID, mustSucceedLimit)
+	}
+	waitForLeader(t, h, shardID)
+}
+
 // busyLimitCmd builds a unique command of busyLimitPayload bytes.
 func busyLimitCmd(tag string, i int) []byte {
 	b := make([]byte, busyLimitPayload)
@@ -259,14 +286,14 @@ func TestBusyLimit_PerShardLastBatchReleased(t *testing.T) {
 	if err := h.StartShard(map[uint64]string{1: "127.0.0.1:5000"}, false, create, scfg); err != nil {
 		t.Fatalf("StartShard failed: %v", err)
 	}
-	waitForLeader(t, h, 1)
+	waitForReadyLeader(t, h, 1)
 
 	big := make([]byte, 2*busyLimitBytes)
 	copy(big, "big-")
 	for i := 4; i < len(big); i++ {
 		big[i] = 'y'
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), busyLimitCallTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), mustSucceedLimit)
 	_, err = h.SyncPropose(ctx, 1, big)
 	cancel()
 	if err != nil {
@@ -281,15 +308,15 @@ func TestBusyLimit_PerShardLastBatchReleased(t *testing.T) {
 		t.Fatal("shard 1 has no per-shard rate limiter")
 	}
 	rl := engNode.Peer().RateLimiter()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(mustSucceedLimit)
 	for rl.Get() != 0 {
 		if time.Now().After(deadline) {
-			t.Fatalf("in-memory log size %d bytes 5s after the last entry applied, want 0", rl.Get())
+			t.Fatalf("in-memory log size %d bytes %v after the last entry applied, want 0", rl.Get(), mustSucceedLimit)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	ctx, cancel = context.WithTimeout(context.Background(), busyLimitCallTimeout)
+	ctx, cancel = context.WithTimeout(context.Background(), mustSucceedLimit)
 	defer cancel()
 	for {
 		_, err = h.SyncPropose(ctx, 1, busyLimitCmd("after", 0))

@@ -77,8 +77,8 @@ func TestIsRevokedUnder_UnresolvedIssuerEnforcingFailsClosed(t *testing.T) {
 	}
 }
 
-// A stale or never-loaded CRL source keeps its own error when the issuer is
-// also unresolved: the source failure is reported, not the missing issuer.
+// A never-loaded CRL source keeps its own error when the issuer is also
+// unresolved: the source failure is reported, not the missing issuer.
 func TestIsRevokedUnder_UnresolvedIssuerStaleSourceReportsStale(t *testing.T) {
 	f := newNoIssuerFixture(t)
 	rootOnly := []*x509.Certificate{f.root.cert}
@@ -119,7 +119,7 @@ func TestIsRevokedUnder_UnresolvedIssuerSoftFailUnchanged(t *testing.T) {
 	}
 }
 
-// An issuer-agnostic or admin entry for the serial is a definite answer even
+// An AddRevokedSerial entry for the serial is a definite answer even
 // when the issuer is unresolved.
 func TestIsRevokedUnder_UnresolvedIssuerAgnosticEntryRevokes(t *testing.T) {
 	f := newNoIssuerFixture(t)
@@ -148,7 +148,7 @@ func TestIsRevokedUnder_ResolvedIssuerUnchanged(t *testing.T) {
 // A leaf from an intermediate the bundle does not list, whose AuthorityKeyId
 // names a listed root, matches that root only by key identifier: the root's
 // signature does not verify the leaf. An enforcing check must treat that as
-// an unresolved issuer, even with a fresh CRL loaded for the root.
+// an unresolved issuer.
 func TestIsRevokedUnder_AuthorityKeyIdOnlyMatchFailsClosed(t *testing.T) {
 	f := newNoIssuerFixture(t)
 	if len(f.root.cert.SubjectKeyId) == 0 {

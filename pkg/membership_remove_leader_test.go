@@ -36,7 +36,10 @@ import (
 
 const removeLeaderShard uint64 = 1
 
-const removeLeaderRTTMillis = 5
+// removeLeaderRTTMillis gives a 500 ms election timeout with the default
+// ElectionRTT. With a few milliseconds a scheduling delay on a loaded host is
+// longer than the timeout, and followers depose a healthy leader.
+const removeLeaderRTTMillis = 50
 
 type removeLeaderCluster struct {
 	t     *testing.T
@@ -200,7 +203,7 @@ func TestRemoveLeader_HandsOverAndLosesNoAcknowledgedWrite(t *testing.T) {
 	// 30 acknowledged puts through the current leader. Leadership may move
 	// while the transport settles; the leader to remove is chosen after.
 	const before = 30
-	pctx0, pcancel0 := context.WithTimeout(context.Background(), 20*time.Second)
+	pctx0, pcancel0 := context.WithTimeout(context.Background(), mustSucceedLimit)
 	for i := range before {
 		c.putOnLeader(pctx0, all, fmt.Sprintf("key-%02d", i), fmt.Sprintf("before-%02d", i))
 	}
@@ -227,7 +230,7 @@ func TestRemoveLeader_HandsOverAndLosesNoAcknowledgedWrite(t *testing.T) {
 	bound := 20 * c.electionTimeout()
 	// removalCommitBound is how long the removal may take, from submission,
 	// to commit and step the old leader down; it is generous for -race CI.
-	const removalCommitBound = 5 * time.Second
+	const removalCommitBound = mustSucceedLimit
 	// electionSchedulingSlack covers the watcher's polling interval, the
 	// ShardInfo calls between its observations and the old host's lag in
 	// publishing its cached IsLeader flag after Peer.Commit steps it down.
@@ -438,12 +441,12 @@ func TestRemoveLeader_HandsOverAndLosesNoAcknowledgedWrite(t *testing.T) {
 	// not-leader (or, for reads, read-index-not-ready) answer; any other
 	// error or a wrong value fails the test.
 	const after = 10
-	actx, acancel := context.WithTimeout(context.Background(), 20*time.Second)
+	actx, acancel := context.WithTimeout(context.Background(), mustSucceedLimit)
 	for i := range after {
 		c.putOnLeader(actx, survivors, fmt.Sprintf("after-%02d", i), fmt.Sprintf("after-%02d", i))
 	}
 	acancel()
-	rctx, rcancel := context.WithTimeout(context.Background(), 20*time.Second)
+	rctx, rcancel := context.WithTimeout(context.Background(), mustSucceedLimit)
 	for i := range after {
 		c.checkReadOnLeader(rctx, survivors, fmt.Sprintf("after-%02d", i), fmt.Sprintf("after-%02d", i))
 	}

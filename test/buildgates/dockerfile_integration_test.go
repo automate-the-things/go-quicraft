@@ -13,13 +13,15 @@
 // limitations under the License.
 
 // Package buildgates holds tests for the parts of the build that are not Go
-// code and therefore have no compiler and no test binary of their own: the
-// analyser-version pins the Makefile gates, and the shell in the integration
-// Dockerfile that decides whether a failed build is reported as a failure.
+// code and therefore have no compiler and no test binary of their own, such as
+// the analyser-version pins the Makefile gates, and the shell in the integration
+// Dockerfile that decides whether a failed build is reported as a failure. It
+// also holds gates that parse the repository's Go source, such as the
+// doc-comment gate.
 //
 // They are ordinary untagged Go tests, so they run in `make test` and `make
-// ci` alongside everything else. Neither builds an image nor invokes the Go
-// toolchain.
+// ci` alongside everything else. None builds an image; some run make, git or
+// the Go toolchain.
 package buildgates
 
 import (
@@ -50,15 +52,14 @@ import (
 // The fix is shell semantics, not Go, so the only honest way to guard it is to
 // RUN the shell. These tests lift the RUN body out of the real Dockerfile,
 // substitute a stub for the compile command, and assert the exit status for
-// each outcome the stub can produce. Nothing here builds an image; what is
-// under test is the operator precedence and the two post-build assertions,
-// which is exactly what regressed.
+// a failing and a succeeding stub. Nothing here builds an image; what is
+// under test is whether the step passes on the compile's exit status.
 //
-// The substitution is confined to the compile command. `set -eux`, the
-// `test -s`, the `-test.list | grep` and every redirect around them are the
-// Dockerfile's own text, so a reintroduced `|| echo ... && touch`, a restored
-// `2>/dev/null`, or a deleted assertion changes what these tests execute and
-// flips a case.
+// The substitution is confined to the compile command and the paths
+// /integration-tests and /gocache. `set -eu` and everything after the compile
+// command are the Dockerfile's own text, so a reintroduced
+// `|| echo ... && touch` or a deleted `set -e` changes what these tests
+// execute and flips a case.
 // ---------------------------------------------------------------------------
 
 // repoRoot is the module root relative to this package's directory.
@@ -84,8 +85,7 @@ func compileStart(body string) int {
 }
 
 // historicalBuildCommand is the construct that shipped a green integration
-// suite over a failing compile, reproduced verbatim from the Dockerfile's own
-// account of it. It is not read from any file: it is the counter-example these
+// suite over a failing compile. It is not read from any file: it is the counter-example these
 // tests must be able to tell apart from the current body, and pinning it as a
 // literal is what keeps that discrimination provable.
 const historicalBuildCommand = `go test -c -o /integration-tests -tags=integration ` +
@@ -93,7 +93,7 @@ const historicalBuildCommand = `go test -c -o /integration-tests -tags=integrati
 	`&& touch /integration-tests && chmod +x /integration-tests`
 
 // buildRunBody returns the shell body of the RUN instruction that compiles the
-// integration test binary, with line continuations joined as the shell sees
+// integration suites, with line continuations joined as the shell sees
 // them.
 func buildRunBody(t *testing.T) string {
 	t.Helper()
@@ -136,9 +136,9 @@ func buildRunBody(t *testing.T) string {
 // because it is what these tests exist to execute.
 var compileCommandDelimiters = []string{";", "|", "&", "2>", ">", "<", "\n"}
 
-// stubCompileCommand replaces the `go test -c ...` command in body with a call
-// to "$BUILD" and repoints the produced binary at "$BIN", leaving every other
-// token exactly as written.
+// stubCompileCommand replaces the first of compileCommands in body with a call
+// to "$BUILD", and repoints /integration-tests at "$BIN" and /gocache at
+// "$CACHE", leaving every other token exactly as written.
 func stubCompileCommand(t *testing.T, body string) string {
 	t.Helper()
 
@@ -196,8 +196,7 @@ func runStubbedBuild(t *testing.T, body, stub string) buildOutcome {
 
 	// Executed through sh, not execve directly: an empty file makes execve
 	// return ENOEXEC, and it is the SHELL's fallback to running it as a script
-	// that turned the placeholder into a silent exit 0. The container's
-	// entrypoint is `exec "$@"` from /bin/sh, so this is the real path.
+	// that turned the placeholder into a silent exit 0.
 	runs := false
 	if _, statErr := os.Stat(binPath); statErr == nil {
 		runs = exec.CommandContext(ctx, "sh", "-c", binPath).Run() == nil
@@ -208,9 +207,9 @@ func runStubbedBuild(t *testing.T, body, stub string) buildOutcome {
 // failingCompile writes nothing and reports failure, like a compile error.
 const failingCompile = "#!/bin/sh\necho 'compile error' >&2\nexit 1\n"
 
-// TestIntegrationBuildRefusesAFalseGreen runs the build step against every
-// compile outcome that would leave `docker compose --exit-code-from
-// test-runner` reporting a green integration suite that ran nothing.
+// TestIntegrationBuildRefusesAFalseGreen runs the build step against two
+// failing compiles, one silent on stdout and one that writes output first, and
+// requires the step to exit non-zero for each.
 func TestIntegrationBuildRefusesAFalseGreen(t *testing.T) {
 	// The integration stage builds no test binary: `make integration-test`
 	// runs `go test` on the baked source, which fails on its own when the

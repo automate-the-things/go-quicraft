@@ -28,8 +28,8 @@ import (
 // TestPeerRejectedFrameKeepsConnection, and it matters MORE than the data-path
 // case it mirrors.
 //
-// Heartbeats are the one thing a node emits unconditionally, every tick, to
-// every peer. If a peer's decoder refuses those frames — a deployment-ID
+// A leader sends heartbeats to every peer at each heartbeat interval. If a
+// peer's decoder refuses those frames — a deployment-ID
 // mismatch here, equally a wire-version skew — and the sender reads the
 // resulting stream reset as a dead connection, then every heartbeat tick costs
 // a connection teardown plus a re-dial, to every peer, forever. That is the

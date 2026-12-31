@@ -13,9 +13,8 @@ import (
 // and neither is bounded by the recovered HardState.Commit. With a gapped
 // entry range (firstIndex 100) and a lower commit (50), committed <=
 // lastIndex() so the commit clamp is skipped entirely, and the log came up
-// with processed 99 > committed 50. handleSnapshot's matching branch then
-// calls appliedTo(ss.Index) for an index below processed, tripping appliedTo's
-// monotonicity assertion and taking the step worker down.
+// with processed 99 > committed 50. appliedTo asserts that processed never moves
+// back, so a call for an index between the two would panic its worker.
 //
 // Found by FuzzRaftLogRecovery. Not reachable through recoverLogReader today
 // (a gapped start with no snapshot fails with ErrLogGapDetected before the

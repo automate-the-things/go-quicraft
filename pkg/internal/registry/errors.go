@@ -31,7 +31,7 @@ func (e *NodeNotFoundError) Error() string {
 	)
 }
 
-// Is reports whether target matches the sentinel ErrNodeNotFound error.
+// Is reports whether target is a *NodeNotFoundError, whatever its IDs.
 func (e *NodeNotFoundError) Is(target error) bool {
 	_, ok := target.(*NodeNotFoundError)
 	return ok

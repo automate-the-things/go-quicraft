@@ -92,10 +92,10 @@ func (e *MaxApplyEntrySizeExceededError) Error() string {
 }
 
 // MaxEntrySizeExceededError is returned when the configured MaxEntrySize
-// exceeds the wire protocol's compile-time MaxEntrySize. MaxEntrySize is
-// also the decompression ceiling on the apply path, so a value above the
-// protocol maximum would let a compressed entry expand past what the
-// deserializer will ever accept.
+// exceeds the wire protocol's compile-time MaxEntrySize. MaxEntrySize bounds
+// proposals and the requests and replies of ExecuteOnLeader; the protocol
+// maximum bounds decompression on the apply path, so a value above it would
+// admit proposals no replica can carry.
 type MaxEntrySizeExceededError struct {
 	Configured      uint64
 	ProtocolMaximum uint64

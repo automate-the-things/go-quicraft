@@ -64,7 +64,7 @@ const (
 	// corrupt or malicious length prefix could request an arbitrary (up to
 	// ~4 GiB) allocation, causing OOM/DoS on a follower.
 	//
-	// 64 MiB is a deliberately generous DoS ceiling, NOT the largest writable
+	// 64 MiB is a deliberately generous DoS ceiling, not the largest writable
 	// value. A KV value is always written inside a single proposal's Entry.Cmd,
 	// which the engine caps at proto.MaxEntrySize (8 MiB) at propose time and
 	// the WAL caps at maxCmdLen (also 8 MiB). So a legitimately-stored value can

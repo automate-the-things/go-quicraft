@@ -112,8 +112,8 @@ func waitForStartShardConfigLeader(ctx context.Context, t *testing.T, h *Host, s
 	}
 }
 
-// TestStartShardConfig_RefusesInvalidFieldAndStartsCorrected covers the
-// Validate rules StartShard enforces: each invalid config is refused with a
+// TestStartShardConfig_RefusesInvalidFieldAndStartsCorrected covers three
+// of the Validate rules StartShard enforces: each invalid config is refused with a
 // ValidationError naming the field config.Validate names, leaves no shard
 // behind, and the same shard ID then starts with the corrected config.
 func TestStartShardConfig_RefusesInvalidFieldAndStartsCorrected(t *testing.T) {

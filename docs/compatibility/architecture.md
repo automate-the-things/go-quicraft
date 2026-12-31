@@ -12,7 +12,7 @@ and deprecation" and points here.
 
 | Document | Holds |
 |---|---|
-| this file | the stability guarantee, the pinning policy, the policy from v1.0.0, the identity requirement, rejected alternatives |
+| this file | the stability guarantee, the pinning policy, the policy from v1.1.0, the identity requirement, rejected alternatives |
 | [engineering.md](engineering.md) | every version discriminator, its byte layout, its check and its error; the payload-type ladder; tests |
 | [api.md](api.md) | the interface requirements an embedder's own types must meet, and the error values each check returns |
 | [user.md](user.md) | the upgrade path, upgrade notes for every release, bootstrapping a cluster with identities |
@@ -28,23 +28,24 @@ Sources: `pkg/proto/constants.go`, `pkg/proto/membership.go`,
 `pkg/host.go`, `pkg/seal/barrier.go`, `CHANGELOG.md`, `VERSION`.
 
 The current release is the one in `VERSION` at the repository root, a release
-candidate for 1.0.0; this document does not repeat the number, so it cannot go
-stale. The first stable release will be 1.0.0.
+candidate for the first stable release; this document does not repeat the number, so it cannot go
+stale. The first stable release will be 1.1.0, and the next candidate is
+1.1.0-rc.1.
 
 ## Stability guarantee
 
-go-quicraft is pre-1.0. Under semantic versioning a minor version may break
+go-quicraft has no stable release yet. Before 1.1.0 a minor version may break
 anything. The disk and wire guarantees below hold already.
 
-| Surface | Guarantee before 1.0 |
+| Surface | Guarantee before 1.1.0 |
 |---|---|
 | Exported Go API (`pkg`, `pkg/config`, `pkg/sm`, `pkg/seal`, `pkg/logdb`, ...) | None between minor versions. Breaks are listed in the CHANGELOG under BREAKING. |
 | Run-time behaviour of an unchanged signature | None between minor versions. A change that compiles but alters what a caller observes is listed under BREAKING too. |
 | On-disk formats (WAL chunk framing and records, snapshots, `snapshot.meta`, exported artifacts, sealed root key) | Directories written by v1.0.0-rc.2 or a later candidate are read by the release right after it. Directories written by any earlier build are wiped and re-synced; see [the upgrade path](user.md#upgrade-path). |
-| Wire format between nodes | `WireVersion` bumps with every layout change, and each gate reads the closed window `{current, previous}`. Where the data directories carry over, a release is rolled out one node at a time from the release before it and a shard switches through its Raft log ([engineering.md](engineering.md#rolling-upgrade-what-v100-carries)). The upgrade from v1.0.0-rc.1 to v1.0.0-rc.2 wipes every data directory, so it is a whole-cluster cold upgrade ([user.md](user.md#upgrade-path)). Binaries built from different commits before v1.0.0-rc.1 may not interoperate. |
+| Wire format between nodes | `WireVersion` bumps with every layout change, and each gate reads the closed window `{current, previous}`. Where the data directories carry over, a release is rolled out one node at a time from the release before it and a shard switches through its Raft log ([engineering.md](engineering.md#rolling-upgrade-what-v110-carries)). The upgrade from v1.0.0-rc.1 to v1.0.0-rc.2 wipes every data directory, so it is a whole-cluster cold upgrade ([user.md](user.md#upgrade-path)). Binaries built from different commits before v1.0.0-rc.1 may not interoperate. |
 | Alphas (`-alpha` tags) | None: no data carried over, no rolling upgrade. |
 
-There is no long-term-support line. Before 1.0 the exported Go API has no
+There is no long-term-support line. Before 1.1.0 the exported Go API has no
 deprecation window and no compatibility shim. Disk formats are different: v1.0.0-rc.2
 is the first release whose data directories carry over, and each release after
 it also reads the layouts of the release before it
@@ -59,9 +60,14 @@ deliberately.
   an upgrade that keeps data.
 - An `-rc.N` tag is a candidate for staging, not a production release. A newer
   candidate supersedes the older ones.
-- A plain `vX.Y.Z` tag, from `v1.0.0`, is a production release.
-- Semantic version order is not release order: `v1.0.N-alpha` sorts above
-  `v1.0.0-rc.N`. Until `v1.0.0` is tagged, `@latest` skips both and picks an
+- A plain `vX.Y.Z` tag, from `v1.1.0`, is a production release.
+- Alphas are numbered in the line below the next stable version: `vX.Y.N-alpha`,
+  then `vX.(Y+1).0-rc.N` and `vX.(Y+1).0`. The alphas before the first stable
+  release are `v1.0.N-alpha`, and they go on under that number while `v1.1.0-rc.N`
+  candidates exist. A stable version so sorts above every alpha made before it,
+  and Go's version selection never picks an older alpha over it.
+- `v1.0.N-alpha` sorts above `v1.0.0-rc.1` and `v1.0.0-rc.2`. Until `v1.1.0` is
+  tagged, `@latest` skips every pre-release and picks an
   older 0.x release. Pin the exact version.
 - A published tag is never moved or deleted: module versions are immutable, and
   repointing a checksummed tag breaks downstream builds. A tag whose release
@@ -89,7 +95,11 @@ format. Every other text links here instead of restating it.
   `SnapshotChunk`, so it does not move `proto.WireVersion`. Its payload starts
   with a proof-version byte (`0x01`); a change to the frame or to one of its two
   TLS exporter labels is a new proof version, and a peer refuses a version it
-  does not know (`docs/quic-transport/engineering.md`, "Frame flags").
+  does not know (`docs/quic-transport/engineering.md`, "Frame flags"). The
+  second version of the exchange has its own version byte in the same frame
+  layout (`0x02`, `PeerAuthenticatorVersion`), for a request of up to 65,535
+  bytes and an authenticator of up to 262,144. The reader of each version
+  refuses the frames of the other.
 - **Disk formats were changed in place up to and including v1.0.0-rc.1.**
   Data directories written by v1.0.0-rc.1 or any earlier build are wiped, not
   upgraded. No later build promises to read them, and none refuses them for
@@ -99,15 +109,15 @@ format. Every other text links here instead of restating it.
   No disk layout changes in place: a layout change bumps that format's
   version (its version number, magic or WAL payload-type byte), and the new
   build decodes both the old and the new layout, so each candidate after
-  v1.0.0-rc.2, v1.0.0 after the last candidate, and every release after
-  v1.0.0 opens the data directories written by the release before it. An
+  v1.0.0-rc.2, v1.1.0 after the last candidate, and every release after
+  v1.1.0 opens the data directories written by the release before it. An
   operator upgrading from the release immediately before
   keeps every node's data directories ([upgrade path](user.md#upgrade-path)). Directories
   written by v1.0.0-rc.2 are the earliest the retention guarantee covers. The
   guarantee is one step: an upgrade that skips a candidate is supported only
   by upgrading through each skipped candidate in turn.
 - **The upgrade gate proves the one step, and only where it is promised.**
-  Each release from v1.0.0-rc.3 on runs the two-build upgrade test
+  Each release after v1.0.0-rc.2 runs the two-build upgrade test
   (`make test-upgrade`) from its base line: the newest earlier
   `vX.Y.Z-rc.N` or `vX.Y.Z` tag from v1.0.0-rc.2 on, never an alpha
   (`test/upgrade/previous-candidate.sh`). An alpha, and a target at or before
@@ -118,8 +128,8 @@ format. Every other text links here instead of restating it.
   verifies against the release signers file, builds that verified commit and
   the tested `main` from a pinned clean snapshot under a cleared environment
   (no release credentials), and refuses to tag unless `main` is still the
-  commit the test passed on. release.yml's upgrade job runs the same test
-  again before it publishes.
+  commit the test passed on. The upgrade job of `release-gates.yml`, which
+  `release.yml` calls, runs the same test again before `release.yml` publishes.
 - **The disk gate enforces exactly this rule.** `scripts/check-disk-format.sh`
   compares the golden fixture of every persisted layout
   ([the pinned layouts](engineering.md#pinned-layouts-and-their-golden-fixtures))
@@ -128,7 +138,7 @@ format. Every other text links here instead of restating it.
   lists for that layout is declared differently than at the tag) and the
   tag's bytes kept beside the new fixture with a test that decodes them
   through the production reader; the gate refuses a change without both, at
-  every release, v1.0.0 and later included. Against an earlier tag it
+  every release, v1.1.0 and later included. Against an earlier tag it
   reports an in-place change and passes, since those directories are wiped.
 
 The persisted version numbers today are 1 for every format except the exported
@@ -223,18 +233,18 @@ byte every replica expects at log index 1 on the first transport-only bump. The
 compile-time guard and the test that hold this are in
 [engineering.md](engineering.md#the-supremum-is-enforced-at-compile-time).
 
-## From v1.0.0
+## From v1.1.0
 
-This policy binds from the `v1.0.0` tag on; the project owner has acknowledged
+This policy binds from the `v1.1.0` tag on; the project owner has acknowledged
 it. The [format versioning](#format-versioning) rules bind already.
 
-### Semantic versioning after 1.0
+### Semantic versioning from 1.1.0
 
-| Bump | Before 1.0 | From 1.0 |
+| Bump | Before 1.1.0 | From 1.1.0 |
 |---|---|---|
 | PATCH | Bug fix, no API change | Bug fix |
 | MINOR | Added API or a breaking change | Added API, backward compatible |
-| MAJOR | Reserved for 1.0 | Breaking change. The module path gains `/vN` and every consumer's imports change, so it is taken deliberately. |
+| MAJOR | Not used | Breaking change. The module path gains `/vN` and every consumer's imports change, so it is taken deliberately. |
 
 A breaking change is an exported identifier removed or renamed, a signature
 changed, an observable run-time behaviour changed, or an on-disk or wire layout
@@ -284,7 +294,7 @@ under the rules of questions 2 to 5.
 
 ### What does not change
 
-- All transport is QUIC. There is no TCP fallback before or after 1.0.
+- All transport is QUIC. There is no TCP fallback before or after 1.1.0.
 - Node identities stay mandatory on every host with a transport
   ([Node identities are mandatory](#node-identities-are-mandatory)).
 - One discriminator per thing it protects; the persisted `Membership` version
@@ -298,7 +308,16 @@ under the rules of questions 2 to 5.
 1. **How does a break ship?** As a MAJOR under a new `/vN` module path, and
    every layer of the walk changes its imports. A format bump that keeps the
    read window of question 2 and the upgrade window of question 3 is not a break
-   and ships as MINOR; one that drops either window is MAJOR. *Why:* the
+   and ships as MINOR; one that drops either window is MAJOR. One exception: a
+   security fix may break a public surface within a MAJOR, only when no
+   compatible fix exists. The project owner approves each case, and the release
+   notes name the break, the reason and what to use instead. An approved break
+   must be an entry of the list of approved breaks, with the surface, the exact
+   change, the release, the reason, what to use instead and the reference of
+   the approval. A gate accepts exactly that change, an entry that matches no
+   difference fails the build, the project owner approves each change to the
+   list, and regenerating a golden file accepts no break. The list is slice 7
+   of [plan 1720](../plans/1720.md). *Why:* the
    [Go modules reference](https://go.dev/ref/mod) requires packages with one
    import path to stay backward compatible, and a `/vN` suffix from v2.
 2. **How many prior layouts does a release read?** Exactly one prior MINOR: a
@@ -336,7 +355,7 @@ under the rules of questions 2 to 5.
    a reverse migration is code nobody runs in normal operation.
 6. **Is there a deprecation window?** Yes. A name is marked with a
    `// Deprecated:` comment naming its replacement in a MINOR release at least
-   one release before the MAJOR that removes it, and the CHANGELOG lists it
+   two MINOR releases before the MAJOR that removes it, and the CHANGELOG lists it
    under `### Deprecated`. The name stays for the rest of that MAJOR line. A
    deprecation never removes a capability without a replacement.
 7. **How does a WAL record layout change?** It allocates the next free
@@ -345,8 +364,13 @@ under the rules of questions 2 to 5.
    through to `ErrUnknownPayloadType`. `walFormatVersion` moves only when the
    chunk or segment framing changes. *Why:* a record change bumping the framing
    version would put every record type behind one switch.
-8. **Which event starts this policy?** The `v1.0.0` tag. A plain `vX.Y.Z` is
-   always production; every `-rc.N` and `-alpha` before it is a pre-release.
+8. **Which event starts this policy?** The `v1.1.0` tag. A plain `vX.Y.Z` is
+   always production; every `-rc.N` and `-alpha` before it is a pre-release. A
+   release candidate may still change or break the exported Go API; between
+   candidates the disk and wire formats follow
+   [Format versioning](#format-versioning).
+9. **What if a draft standard a surface follows changes?** The new form is added
+   beside the old one, and both are written and tested until the old one may go.
 
 ## Node identities are mandatory
 
@@ -421,11 +445,11 @@ The procedure is in [user.md](user.md#bootstrapping-and-growing-a-cluster).
   the release right after the running one may be rolled out one node at a
   time ([Stability guarantee](#stability-guarantee)). Which data a new build
   reads is [Format versioning](#format-versioning).
-- No downgrade at any boundary before v1.0.0; from then, only what
+- No downgrade at any boundary before v1.1.0; from then, only what
   [question 5](#open-questions-for-the-owner) allows.
 - No migration of a data directory by a tool. `waldb.Reencrypt` changes the
   barrier a WAL is encrypted under; it is not a format migration.
-- No deprecation window before v1.0.0: a removed name is gone in the release
+- No deprecation window before v1.1.0: a removed name is gone in the release
   that removes it.
 
 ## Cross-references

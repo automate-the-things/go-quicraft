@@ -60,6 +60,7 @@ func TestLeader_RefusesForwardedProposalWhenFull(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			r := tc.make()
 			electLeader(r)
+			commitOwnTermEntry(t, r)
 			r.drainMessages()
 			r.rateLimited()
 
@@ -106,6 +107,7 @@ func TestLeader_FullKeepsOnlyMembershipChangesOfForwardedBatch(t *testing.T) {
 	r := newTestRaftRateLimited(1, 100)
 	r.rl.SetStoredSource(fullStoredSource)
 	electLeader(r)
+	commitOwnTermEntry(t, r)
 	r.drainMessages()
 	r.rateLimited()
 

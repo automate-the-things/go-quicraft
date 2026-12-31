@@ -33,13 +33,11 @@ func (t *QUICTransport) currentTLS() *tlsPair {
 // reload reach inbound handshakes: the listener is created once and keeps its
 // config for life.
 //
-// Each pair's server config seals session tickets with its own ticket keys
-// (the WrapSession/UnwrapSession hooks buildMTLSTLS installs), so a ticket
-// issued before a reload does not decrypt after it and the peer falls back to
-// a full handshake verified against the new pool. A session resumed across a
-// CA drop would otherwise skip chain verification. The dial side gets the
-// same property from the fresh ClientSessionCache every buildMTLSTLS call
-// creates.
+// No pair resumes a session: each server config has session tickets disabled
+// and each client config has no session cache (buildMTLSTLS), so every
+// handshake after a reload is a full one, verified against the new pool. A
+// CA dropped by the reload can therefore never be bypassed by a session
+// established before it.
 func (t *QUICTransport) listenerTLS() *tls.Config {
 	base := t.currentTLS().server.Clone()
 	base.GetConfigForClient = func(*tls.ClientHelloInfo) (*tls.Config, error) {
@@ -50,9 +48,9 @@ func (t *QUICTransport) listenerTLS() *tls.Config {
 
 // ReloadMTLS replaces this node's certificate, key and CA pool without a
 // restart. The new material is validated exactly as NewQUICTransport
-// validates it at start — presence, leaf parse and key match, a non-empty CA
-// pool, and the CA bundle's issuers when revocation checking is enabled — and
-// in addition:
+// validates it at start — presence, leaf parse, key match of a PEM pair, a
+// non-empty CA pool, and the CA bundle's issuers when revocation checking is
+// enabled — and in addition:
 //
 //   - the leaf must carry the same public key as the one in force, because
 //     the node identity peers committed is the SHA-256 of that key

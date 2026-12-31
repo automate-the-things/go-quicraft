@@ -88,8 +88,8 @@ func NewCA(t testing.TB) *CA {
 	}
 }
 
-// Leaf issues a host certificate on a FRESH keypair, covering localhost and
-// every loopback address, and returns it as the MTLSConfig a Host is started
+// Leaf issues a host certificate on a FRESH keypair, covering localhost,
+// 127.0.0.1, ::1 and ::, and returns it as the MTLSConfig a Host is started
 // with. Each call is a distinct node identity; a host that restarts must be
 // given the same MTLSConfig again to keep the identity the shard committed
 // for it.

@@ -27,6 +27,7 @@ import (
 	"time"
 
 	quicraft "github.com/jeremyhahn/go-quicraft/pkg"
+	"github.com/jeremyhahn/go-quicraft/test/applyorder"
 )
 
 const relocE2EShard = 1
@@ -84,7 +85,7 @@ func (w *relocWriter) put(key, value string) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	//quicraft:direct-propose resolved by awaitLeaderHost just above; any error retries the same key
-	rs, err := h.Propose(ctx, relocE2EShard, encodeKVPut(key, value))
+	rs, err := h.Propose(ctx, relocE2EShard, applyorder.EncodeKVPut(key, value))
 	if err != nil {
 		return false
 	}

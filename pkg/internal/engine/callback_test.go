@@ -16,6 +16,7 @@ package engine
 
 import (
 	"errors"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -34,6 +35,7 @@ type testCallback struct {
 	mu                  sync.Mutex
 	shardFailedCalls    []shardFailedCall
 	shardFailedCount    atomic.Int64
+	failureOrder        []string // OnProposalFailed and OnShardFailed, in call order; guarded by mu
 	appliedCalls        []appliedCall
 	committedCalls      []committedCall
 	leaderCalls         []leaderCall
@@ -166,7 +168,7 @@ func (c *testCallback) OnCommitted(shardID uint64, entries []proto.Entry) {
 	c.mu.Unlock()
 }
 
-func (c *testCallback) OnLeaderUpdated(shardID uint64, leaderID uint64, term uint64) {
+func (c *testCallback) OnLeaderUpdated(_ *raft.Peer, shardID, leaderID, term uint64) {
 	c.leaderCallCount.Add(1)
 	c.mu.Lock()
 	call := leaderCall{
@@ -179,7 +181,7 @@ func (c *testCallback) OnLeaderUpdated(shardID uint64, leaderID uint64, term uin
 	c.mu.Unlock()
 }
 
-func (c *testCallback) OnLeaderReady(shardID, replicaID, leaderID, term uint64) {
+func (c *testCallback) OnLeaderReady(_ *raft.Peer, shardID, replicaID, leaderID, term uint64) {
 	c.leaderReadyCount.Add(1)
 	c.mu.Lock()
 	c.leaderEvents = append(c.leaderEvents, leaderEvent{
@@ -270,7 +272,7 @@ func (c *testCallback) getCompactionCalls() []compactionCall {
 	return append([]compactionCall(nil), c.compactionCalls...)
 }
 
-func (c *testCallback) OnCampaignLaunched(shardID, replicaID, term uint64) {
+func (c *testCallback) OnCampaignLaunched(_ *raft.Peer, shardID, replicaID, term uint64) {
 	c.campaignCount.Add(1)
 	c.mu.Lock()
 	c.campaignCalls = append(c.campaignCalls, campaignCall{
@@ -319,6 +321,7 @@ func (c *testCallback) OnProposalFailed(shardID uint64, entries []proto.Entry, e
 		entries: entriesCopy,
 		err:     err,
 	})
+	c.failureOrder = append(c.failureOrder, "OnProposalFailed")
 	c.mu.Unlock()
 }
 
@@ -352,7 +355,16 @@ func (c *testCallback) OnShardFailed(shardID uint64, err error) {
 	c.shardFailedCount.Add(1)
 	c.mu.Lock()
 	c.shardFailedCalls = append(c.shardFailedCalls, shardFailedCall{shardID: shardID, err: err})
+	c.failureOrder = append(c.failureOrder, "OnShardFailed")
 	c.mu.Unlock()
+}
+
+// getFailureOrder returns the names of the OnProposalFailed and OnShardFailed
+// calls in the one order they were delivered.
+func (c *testCallback) getFailureOrder() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.failureOrder)
 }
 
 func (c *testCallback) getShardFailedCalls() []shardFailedCall {
@@ -783,7 +795,7 @@ func TestApplyWorker_ApplyError_PendingProposalsFailedImmediately(t *testing.T) 
 	node := NewNode(nil, rsmSM, nil, cfg, nil, "", nil)
 	// Seed the applied frontier so the batch below continues at
 	// lastApplied+1; otherwise the apply gap check rejects it before
-	// SM.Apply is ever called and this test would pass vacuously.
+	// SM.Apply is ever called.
 	node.SeedLastApplied(9, 1)
 
 	node.commitPending.Store(true)
@@ -875,6 +887,10 @@ func TestApplyWorker_ApplyError_PendingProposalsFailedImmediately(t *testing.T) 
 	if cb.shardFailedCount.Load() != 1 {
 		t.Errorf("OnShardFailed fired %d times for one halt, want 1", cb.shardFailedCount.Load())
 	}
+	wantOrder := []string{"OnProposalFailed", "OnShardFailed"}
+	if got := cb.getFailureOrder(); !slices.Equal(got, wantOrder) {
+		t.Errorf("failure callbacks ran in order %v, want %v", got, wantOrder)
+	}
 }
 
 // TestApplyWorker_ApplyError_NilCallbackDoesNotPanic verifies that
@@ -898,7 +914,7 @@ func TestApplyWorker_ApplyError_NilCallbackDoesNotPanic(t *testing.T) {
 	node := NewNode(nil, rsmSM, nil, cfg, nil, "", nil)
 	// Seed the applied frontier so the batch below continues at
 	// lastApplied+1; otherwise the apply gap check rejects it before
-	// SM.Apply is ever called and this test would pass vacuously.
+	// SM.Apply is ever called.
 	node.SeedLastApplied(2, 1)
 
 	node.commitPending.Store(true)

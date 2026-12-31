@@ -2,7 +2,7 @@
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg/internal/raft`,
 > `pkg/internal/engine`, and the `Host` methods that drive them ·
-> Last verified: 2026-12-23
+> Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 > Go blocks are excerpts: declarations quoted from the package, and fragments
 > that compile against the public API once `host`, `ctx`, `shardID` and the
@@ -44,7 +44,7 @@ func (h *Host) SyncPropose(ctx context.Context, shardID uint64, cmd []byte) (sm.
 |---|---|
 | Request | shard and command; `len(cmd) <= min(MaxProposalPayloadSize, MaxEntrySize)` |
 | Response | a `*RequestState` to await, or the `sm.Result` directly |
-| Errors | `*NotLeaderError`, `ErrBusy` (`*BusyError`; the global limiter's `ErrSystemBusy` matches it), `ErrDropped` (proposal queue full), `*EntryTooLargeError`, `ErrDiskFull`, `ErrShardPaused`, `ErrBarrierSealed`, `ErrShardFailed`, `ErrTransferInProgress`, `*MaybeAppliedError`, `ErrInvalidOperation` on a witness, `ErrClosed`, `ErrDraining`, `ErrShardNotFound`, `ErrShardNotReady`, `ErrTimeout` / `ErrCanceled` |
+| Errors | `*NotLeaderError`, `ErrBusy` (`*BusyError`; the global limiter's `ErrSystemBusy` matches it), `ErrDropped` (proposal queue full), `*EntryTooLargeError`, `ErrDiskFull`, `ErrShardPaused`, `ErrBarrierSealed`, `ErrShardFailed`, `ErrTransferInProgress`, `*MaybeAppliedError`, `ErrInvalidOperation` on a witness and on a replica whose configured witness role disagrees with the membership, `ErrClosed`, `ErrDraining`, `ErrShardNotFound`, `ErrShardNotReady`, `ErrTimeout` / `ErrCanceled` |
 | Permission | none in this library |
 
 Rejected before any work: a done context, a closed or draining host, an unknown
@@ -86,7 +86,7 @@ func (h *Host) StaleReadBuf(ctx context.Context, shardID uint64, key []byte) (re
 
 | | |
 |---|---|
-| Errors | `*NotLeaderError`, `ErrReadIndexNotReady`, `ErrSystemBusy` (too many reads waiting), `ErrShardPaused`, `ErrBarrierSealed`, `ErrShardFailed`, `ErrShardNotFound`, `ErrShardNotReady`, `ErrTransferInProgress`, `ErrInvalidOperation` on a witness (it stores no log data) and from the `*Buf` forms as described below, `ErrClosed`, `ErrDraining`, `ErrTimeout` / `ErrCanceled` |
+| Errors | `*NotLeaderError`, `ErrReadIndexNotReady`, `ErrSystemBusy` (too many reads waiting), `ErrShardPaused`, `ErrBarrierSealed`, `ErrShardFailed`, `ErrShardNotFound`, `ErrShardNotReady`, `ErrTransferInProgress`, `ErrInvalidOperation` on a witness (it stores no log data), on a replica whose configured witness role disagrees with the membership, and from the `*Buf` forms as described below, `ErrClosed`, `ErrDraining`, `ErrTimeout` / `ErrCanceled` |
 | Permission | none |
 
 `ErrReadIndexNotReady` means this replica has not yet seen an entry of the
@@ -186,9 +186,9 @@ func Temporary(err error) bool
 func MaybeApplied(err error) bool
 ```
 
-`Wait` returns a `*MaybeAppliedError` when its context ends after the proposal
-may have been handed to Raft, and a definite `ErrTimeout` or `ErrCanceled` when
-it was not. A caller's own `select` on `ResultC()` and the context does not tell
+`Wait` returns a `*MaybeAppliedError` when its context ends while the proposal
+is with Raft or may still reach it (queued on a running shard), and a definite
+`ErrTimeout` or `ErrCanceled` when it can no longer reach Raft. A caller's own `select` on `ResultC()` and the context does not tell
 the two cases apart.
 
 `NotLeader` extracts the leader to redirect to. The leader ID is 0 when none is
@@ -267,7 +267,7 @@ four that change behavior rather than performance:
 
 | Field | Default | Note |
 |---|---|---|
-| `CheckQuorum` | `*bool`, nil = enabled | the leader steps down without quorum |
+| `CheckQuorum` | `*bool`, nil = on | the leader steps down without quorum. Always on: `false` is refused with `*config.ValidationError` |
 | `PreVote` | `*bool`, nil = enabled | stops a partitioned node disrupting a healthy term |
 | `LeaseRead` | `false` | requires `CheckQuorum` (`config.ErrLeaseReadRequiresCheckQuorum`) |
 | `MaxClockDrift` | `0` = 1% | the clock-RATE difference between replicas the lease tolerates, as a fraction; the leader shortens its lease by it. Non-zero must be in `[config.MaxClockDriftMin, config.MaxClockDriftMax]` = `[1e-6, 0.5]`, else `*config.ValidationError` |

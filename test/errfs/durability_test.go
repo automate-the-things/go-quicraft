@@ -17,7 +17,7 @@
 // Fault modes that put the medium in a state the plain error injection cannot
 // produce, and the WAL recovery paths that only those states reach.
 //
-// The rest of this suite returns an error INSTEAD of performing the operation,
+// The sweeps in waldb_test.go return an error INSTEAD of performing the operation,
 // which models an open or an unlink faithfully and models a write or a flush
 // not at all:
 //
@@ -28,9 +28,9 @@
 //     follows it.
 //   - A failed fsync does not leave the data pending. The kernel drops the
 //     dirty pages (fsyncgate), so everything written since the last successful
-//     flush is gone. errfs.LoseUnsyncedData reproduces that, and it is the
-//     only fault under which a WAL that acknowledges before flushing behaves
-//     differently from one that flushes first.
+//     flush is gone. errfs.LoseUnsyncedData reproduces that, and under it a
+//     WAL that acknowledges before flushing behaves differently from one that
+//     flushes first.
 //
 // Both tests run with real fsyncs — WithNoSync is deliberately absent — and
 // neither closes the faulted DB: the process that owned it is modelled as
@@ -141,9 +141,9 @@ func runLength(data []byte, b byte) int {
 // the segment ends with bytes that decode to nothing. The failing batch is
 // never acknowledged, and recovery must (a) replay the acknowledged prefix
 // whole, (b) admit nothing from the fragment, and (c) CUT the fragment off the
-// segment, because a torn tail left in place is re-detected on every
-// subsequent boot and each of those boots discards the segments written since
-// the last one.
+// segment, because a torn tail left in place is no longer in the final segment
+// at the next boot, and recovery refuses to open a WAL with corruption in a
+// non-final segment.
 //
 // The rollback the write failure would normally run is faulted too. That is
 // not belt-and-braces: rollback truncates the fragment away, so with it
@@ -231,8 +231,8 @@ func TestErrorFS_WAL_ShortWriteLeavesTornTailAndIsRepaired(t *testing.T) {
 	recovered := openDB(t, dir)
 
 	// The fragment must be CUT from the segment, not merely skipped in memory.
-	// A torn tail left on disk is re-detected by every later boot, and each of
-	// those boots discards every segment written since the previous one.
+	// A torn tail left on disk is in a non-final segment at the next boot, and
+	// recovery refuses to open a WAL with corruption there.
 	if _, err := os.Stat(torn); err == nil {
 		if left := runLength(segmentBytes(t, torn), tornPattern); left >= tornPayloadSize/4 {
 			t.Fatalf("segment %s still holds a %d-byte run of the torn record after recovery: "+
@@ -279,7 +279,7 @@ func TestErrorFS_WAL_ShortWriteLeavesTornTailAndIsRepaired(t *testing.T) {
 // testable: everything SaveEntries returned nil for must come back, and the
 // batch that failed must not.
 //
-// It is also the only fault in this suite that fails when the WAL stops
+// It is also a fault that fails when the WAL stops
 // flushing. Delete the flush before the acknowledgement and the acknowledged
 // records join the lost set — the returning-an-error mode cannot tell the
 // difference, because it leaves the data on the medium either way.

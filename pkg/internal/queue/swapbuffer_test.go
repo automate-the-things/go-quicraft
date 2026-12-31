@@ -14,7 +14,10 @@
 
 package queue
 
-import "testing"
+import (
+	"slices"
+	"testing"
+)
 
 func TestSwapBuffer_SwapClearsBuffer(t *testing.T) {
 	sb := NewSwapBuffer[int](4, 0)
@@ -42,8 +45,8 @@ func TestSwapBuffer_BufferReuse(t *testing.T) {
 		t.Fatalf("first swap: expected 5 items, got %d", len(first))
 	}
 
-	// Second cycle: populate and swap. The write buffer should reuse
-	// the backing array from the first swap's result.
+	// Second cycle: populate and swap. The first swap allocated this write
+	// buffer; the second makes the first result's backing array the next one.
 	for i := range 3 {
 		sb.Add(i + 100)
 	}
@@ -57,7 +60,7 @@ func TestSwapBuffer_BufferReuse(t *testing.T) {
 		}
 	}
 
-	// Third cycle: verify data integrity after multiple reuses.
+	// Third cycle: verify data integrity in the reused backing array.
 	sb.Add(999)
 	third := sb.Swap()
 	if len(third) != 1 || third[0] != 999 {
@@ -108,6 +111,24 @@ func TestSwapBuffer_UnboundedWhenMaxLenZero(t *testing.T) {
 	items := sb.Swap()
 	if len(items) != 1000 {
 		t.Fatalf("expected 1000 items, got %d", len(items))
+	}
+}
+
+func TestSwapBuffer_ReturnedSliceValidUntilNextSwap(t *testing.T) {
+	sb := NewSwapBuffer[int](4, 0)
+	sb.Add(1)
+	sb.Add(2)
+	first := sb.Swap()
+	sb.Add(9)
+	if !slices.Equal(first, []int{1, 2}) {
+		t.Fatalf("first slice = %v after a later Add, want [1 2]", first)
+	}
+
+	// From the second Swap on, the write buffer is a recycled one.
+	second := sb.Swap()
+	sb.Add(10)
+	if !slices.Equal(second, []int{9}) {
+		t.Fatalf("second slice = %v after a later Add, want [9]", second)
 	}
 }
 

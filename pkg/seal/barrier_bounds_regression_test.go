@@ -182,6 +182,12 @@ func TestEncryptRejectsOversizedPlaintext(t *testing.T) {
 	if _, err := b.EncryptWithContext(nil, oversized, []byte("ctx")); !errors.Is(err, ErrPlaintextTooLarge) {
 		t.Fatalf("EncryptWithContext returned %v, want ErrPlaintextTooLarge", err)
 	}
+	if _, _, err := b.EncryptWithEpochContext(nil, oversized, []byte("ctx")); !errors.Is(err, ErrPlaintextTooLarge) {
+		t.Fatalf("EncryptWithEpochContext returned %v, want ErrPlaintextTooLarge", err)
+	}
+	if _, _, err := b.EncryptWithEpochPinnedContext(nil, oversized, []byte("ctx")); !errors.Is(err, ErrPlaintextTooLarge) {
+		t.Fatalf("EncryptWithEpochPinnedContext returned %v, want ErrPlaintextTooLarge", err)
+	}
 
 	// A rejected frame must not consume AEAD budget: the check runs before the
 	// nonce is drawn, recorded, or counted.
@@ -207,6 +213,17 @@ func TestDecryptRejectsOversizedCiphertext(t *testing.T) {
 	if _, err := b.Decrypt(nil, ct); err != nil {
 		t.Fatalf("round trip failed before the bound was applied: %v", err)
 	}
+	ctxAAD := []byte("ctx")
+	ctCtx, err := b.EncryptWithContext(nil, []byte("small frame"), ctxAAD)
+	if err != nil {
+		t.Fatalf("EncryptWithContext: %v", err)
+	}
+	if _, err := b.DecryptWithContext(nil, ctCtx, ctxAAD); err != nil {
+		t.Fatalf("DecryptWithContext before the bound was applied: %v", err)
+	}
+	if _, err := b.DecryptForEpochContext(nil, ctCtx, b.CurrentEpoch(), ctxAAD); err != nil {
+		t.Fatalf("DecryptForEpochContext before the bound was applied: %v", err)
+	}
 
 	// Lower the ceiling below this frame's payload and re-present it: the
 	// pre-Open gate must reject it rather than hand it to the AEAD.
@@ -216,6 +233,12 @@ func TestDecryptRejectsOversizedCiphertext(t *testing.T) {
 	}
 	if _, err := b.DecryptForEpoch(nil, ct, b.CurrentEpoch()); !errors.Is(err, ErrDecryptionFailed) {
 		t.Fatalf("DecryptForEpoch of an over-ceiling payload returned %v, want ErrDecryptionFailed", err)
+	}
+	if _, err := b.DecryptWithContext(nil, ctCtx, ctxAAD); !errors.Is(err, ErrDecryptionFailed) {
+		t.Fatalf("DecryptWithContext of an over-ceiling payload returned %v, want ErrDecryptionFailed", err)
+	}
+	if _, err := b.DecryptForEpochContext(nil, ctCtx, b.CurrentEpoch(), ctxAAD); !errors.Is(err, ErrDecryptionFailed) {
+		t.Fatalf("DecryptForEpochContext of an over-ceiling payload returned %v, want ErrDecryptionFailed", err)
 	}
 }
 

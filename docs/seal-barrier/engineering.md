@@ -1,7 +1,7 @@
 # Seal and barrier: engineering contract
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg/seal` ·
-> Last verified: 2026-12-23
+> Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 Import path: `github.com/jeremyhahn/go-quicraft/pkg/seal`
@@ -267,7 +267,7 @@ Uninitialized ──Initialize()──▶ Unsealed ──Seal()──▶ Sealed
 |---|---|---|
 | `Initialize` | Uninitialized | root key + salt generated, epoch-1 DEK derived, `HKDFVersion`/`Algorithm`/`LoadGeneration=1`/`StateMAC` stamped. **Does not call `StatePersister`.** A failed `Initialize` leaves the barrier uninitialized with no claimed load generation and no context binding, so it can be retried or a stored sealed key loaded. |
 | `SetSealedRootKey` | any | blob validated and adopted; Sealed if it was Uninitialized |
-| `Unseal` | Sealed | root key unwrapped, `StateMAC` verified **before deriving any DEK**, blob claimed (`LoadGeneration+1`), DEKs re-derived for every known epoch, invocation budget re-established |
+| `Unseal` | Sealed | root key unwrapped, `StateMAC` verified **before deriving any DEK**, blob claimed (`LoadGeneration` one above both the blob's and the highest this barrier has held), DEKs re-derived for every known epoch, invocation budget re-established. With a `StatePersister`, a generation that has no successor is refused (`ErrInvalidSealedKey`) and nothing is written |
 | `Seal` | Unsealed | every key reference dropped; delegated encryptor cleared; `binding` reset to `ContextBindingUnresolved` |
 | `Reset` | Sealed, not superseded, **an uncompleted first boot** (root key from this process's `Initialize`, no `SetSealedRootKey` since, epoch never advanced past 1), no epoch pinned in flight | Uninitialized: any remaining key enclave destroyed; in-memory sealed blob, salt, epoch, `KnownEpochs`, DEK/AEAD maps, load generation and backoff counters cleared; invocation counter reset and nonce tracker cleared. **Does not call `StatePersister`**; any persisted blob is the caller's to remove. `Initialize` may then run again and produces an unrelated root key and salt. |
 
@@ -280,8 +280,8 @@ DEK derives from a different root key and salt, so the AEAD fails closed with
 `ErrDecryptionFailed`.
 
 **`Reset` refuses anything but a first boot** (`ErrResetNotFirstBoot`).
-`SetSealedRootKey`'s in-process rollback floor is the epoch the barrier holds,
-and `Reset` discards it. On a barrier that had loaded a blob or reached epoch
+`SetSealedRootKey`'s in-process rollback floor is the highest epoch a root key
+has verified in this process, and `Reset` discards it. On a barrier that had loaded a blob or reached epoch
 N > 1, a `Reset` would let an older authentic blob load, and `Unseal`'s forced
 rotation would re-derive an epoch whose DEK was already used, with the
 invocation counter and nonce tracker freshly reset: nonce and DEK reuse. It also
@@ -335,11 +335,13 @@ derivation, then the `StateMAC` re-stamp. Neither borrow spans the sealing of
 the new DEK, which may block on a provider, and no view of the key outlives its
 borrow. Cleanup paths destroy a `Sealed` through one helper that logs a
 failed `Destroy` at WARN rather than discarding it; go-enclave documents that
-error as always nil today.
+error as always nil today. The destruction is synchronous; the warning, like that
+of a refused `ByteAccess` release, is logged on another goroutine, best effort,
+with the error itself under `error`.
 
 Check order in `rotateLocked`: sealed → superseded → hardware → nil sealed data
 → no persister → epoch already `math.MaxUint64`, which has no successor
-(`ErrInvalidSealedEpoch`, wrapped) → known-epoch set at `MaxKnownEpochs`
+(`ErrEpochExhausted`, wrapped) → known-epoch set at `MaxKnownEpochs`
 (`ErrKnownEpochsExhausted`). The epoch check comes first because no purge can
 clear it. All of them come before the root key is opened, so a refused rotation
 derives and persists nothing.
@@ -387,11 +389,18 @@ run `PurgeEpochsBefore` on its own schedule.
 
 ### `SetSealedRootKey` validation order
 
-Non-nil blob → `Epoch > 0` → rollback floor (`max(MinEpoch, b.epoch)`) →
+Non-nil blob → `Epoch > 0` → rollback floor (`max(MinEpoch, verified)`,
+where `verified` is the highest epoch a root key has verified in this process) →
 32-byte `Salt` → `len(KnownEpochs) <= MaxKnownEpochs` → no epoch `0` and none
 above `Epoch` in `KnownEpochs` → `Epoch` present in `KnownEpochs` →
-`HKDFVersion` equal to `HKDFV2` → `Algorithm` agreement → the
-load-generation fence.
+`HKDFVersion` equal to `HKDFV2` (`ErrUnsupportedHKDFVersion`; on an unsealed
+barrier the error also matches `ErrLiveReloadKeyChange`) → `Algorithm` agreement
+→ on an unsealed barrier only: the blob's `StateMAC` present and 32 bytes long,
+then verified under the loaded root key (`ErrLiveReloadKeyChange`) → the
+load-generation fence → `Epoch` and `Salt` unchanged (`ErrLiveReloadKeyChange`) →
+a blob below the claimed `LoadGeneration` refused by a superseded barrier
+(`*SupersededError`), otherwise re-stamped with the claim and written through the
+`StatePersister`, when one is configured (`*StatePersistError{Op: "claim"}`).
 
 Epoch `0` is rejected because accepting it is not inert: `Unseal` would derive
 and install a full epoch-0 DEK, the forced rotation would persist it durably, no
@@ -438,7 +447,8 @@ caches must gate on `ContextBinding().Resolved()` (or
 structurally and cannot import the `ContextBinding` type) and refuse to record an
 unresolved answer. The capability is valid only while the barrier
 stays unsealed and can legitimately change across a seal/unseal cycle.
-`IsHardwareMode()` is true for both `Unsupported` and `Plaintext` and cannot
+`IsHardwareMode()` is true for both `ContextBindingUnsupported` and
+`ContextBindingPlaintext` and cannot
 tell them apart; `IsPlaintextMode()` separates them.
 
 ### Algorithm is a property of the data
@@ -494,7 +504,9 @@ them, so the backoff does not bind someone who can edit the blob.
 
 Backoff is measured against the wall clock, so a backward clock step could
 otherwise lock a node out permanently; `Unseal` treats negative elapsed time as
-satisfying the delay and re-anchors `lastFailedAt` to now.
+satisfying the delay and re-anchors `lastFailedAt` to now. The new time is held
+in memory and stored with the claim or with a counted failure. An `Unseal`
+refused before the claim with no failure counted writes nothing.
 
 Four things deliberately do not count as a failed attempt: a `StateMAC`
 verification failure, a superseded barrier, in no-encryption mode the empty
@@ -529,13 +541,14 @@ The primary defence is the KDF's cost, not the backoff.
 | `ErrResetNotFirstBoot` | `Reset` on a barrier that loaded a blob via `SetSealedRootKey` or whose epoch advanced past 1 |
 | `ErrNoStatePersister` | `Rotate`, or a purging `PurgeEpochsBefore`, with no persister |
 | `ErrKnownEpochsExhausted` | `Rotate` while the barrier already tracks `MaxKnownEpochs` epochs, below epoch `math.MaxUint64`; call `PurgeEpochsBefore` first |
-| `ErrInvalidSealedEpoch` (wrapped) | `Rotate` at epoch `math.MaxUint64`: there is no next epoch, and the barrier keeps the one it has |
+| `ErrEpochExhausted` (wrapped) | `Rotate` at epoch `math.MaxUint64`, the largest one: there is no next epoch, and the barrier keeps the one it has |
+| `ErrLiveReloadKeyChange` | `SetSealedRootKey` on an unsealed barrier with a blob its loaded root key does not verify, or one that changes `Epoch`, `Salt` or `HKDFVersion`; seal the barrier first |
 | `ErrUnsupportedHKDFVersion` | blob names a DEK-derivation layout this build lacks |
 | `ErrInvocationLimitExceeded` | SP 800-38D budget reached for the epoch |
 | `ErrNonceReuse` | tracker has already recorded this nonce for the epoch |
 | `ErrPlaintextTooLarge` | frame exceeds the algorithm's maximum message size |
-| `ErrBarrierSuperseded` | another loader claimed the blob; encrypt/rotate/purge, `Unseal` and `Reset` refuse permanently |
-| `ErrSealedStateUnauthenticated` | blob has no `StateMAC`, or it does not verify |
+| `ErrBarrierSuperseded` | another loader claimed the blob; encrypt/rotate/purge, `Unseal` and `Reset` refuse permanently, and so does a live reload of a blob below the barrier's claim |
+| `ErrSealedStateUnauthenticated` | blob has no `StateMAC`, one that is not 32 bytes long, or one that does not verify |
 | `ErrSealedEpochRollback` | blob `Epoch` below the effective floor |
 | `ErrTooManyKnownEpochs` | `KnownEpochs` exceeds `MaxKnownEpochs` |
 | `ErrKnownEpochAboveCurrent` | `KnownEpochs` names an epoch above `Epoch` |
@@ -550,7 +563,7 @@ The primary defence is the KDF's cost, not the backoff.
 | `ErrNoRootKeyAvailable` | no-encryption mode has no root key: `RootKey`, `RootKeyProtected`, `StampSealedStateMAC`, `NoneStrategy.UnsealRootKeyProtected`; also `StampSealedStateMACWithRootKey` without a usable root key |
 | `ErrInvalidKeySize` | key size does not match the algorithm |
 | `ErrInvocationBudgetUnknown` | logged, never returned: the cause recorded when a restart cannot re-establish a provable budget |
-| `ErrInvalidSealedKey` | `NoneStrategy` was handed a nil `SealedRootKey`, or `SoftwareStrategy.UnsealRootKeyProtected` one whose payload has the wrong length |
+| `ErrInvalidSealedKey` | `NoneStrategy` was handed a nil `SealedRootKey`, or `SoftwareStrategy.UnsealRootKeyProtected` one whose payload has the wrong length; `Unseal` with a `StatePersister` found the largest `LoadGeneration`, which has no successor to claim |
 | `ErrStrategyMismatch` | a strategy was asked to unseal a blob whose `Strategy` names another |
 | `ErrStrategyClosed` | the strategy's key material was released by `Close`; re-create it |
 | `ErrEmptyCredentials` | a deferred-passphrase strategy received a zero `Credentials` |
@@ -562,8 +575,8 @@ The primary defence is the KDF's cost, not the backoff.
 | Type | Fields |
 |---|---|
 | `*KeyDerivationError` | `Epoch`, `Err` |
-| `*StatePersistError` | `Op` (`"rotate"`/`"purge"`/`"claim"`), `Epoch`, `Err` |
-| `*SupersededError` | `Observed`, `Claimed`; unwraps to `ErrBarrierSuperseded` |
+| `*StatePersistError` | `Op` (`"rotate"`/`"purge"`/`"claim"`), `Epoch`, `Err`; a value the barrier returns holds its text, built once, so goroutines may share it |
+| `*SupersededError` | `Observed` (the generation of the blob just presented or, on a barrier superseded before the call, the highest one an earlier call presented), `Claimed`; unwraps to `ErrBarrierSuperseded` |
 | `*AlgorithmMismatchError` | `Sealed`, `Configured` |
 | `*AADBindingProbeError` | `Stage`, `Err`; logged, never returned by the barrier |
 | `*TrackerError` | `Tracker`, `Op`, `Err`; for injected trackers. The barrier never returns one: a failed reset or clear is logged at WARN |
@@ -577,7 +590,10 @@ that one with `errors.As`. Match the rest with `errors.Is` / `errors.As`.
 
 - **`Decrypt` never discriminates** between an unknown epoch, a failed
   authentication and corruption, to deny an error oracle. Only a sealed barrier
-  and a frame below the minimum length have their own errors.
+  has its own error (`ErrBarrierSealed`); a frame below the minimum length
+  gives the same `ErrDecryptionFailed` as the rest. A delegated encryptor
+  answers with its own errors; see `ErrCiphertextTooShort` and
+  `ErrNoneStrategyEncryptedData` in section 3 for the `StrategyNone` case.
 - **Nonce read failure** on a caller-nonce AEAD returns an error rather than
   falling back to a weaker entropy source.
 - **`ErrPlaintextTooLarge` is checked before allocating or sealing**, because
@@ -587,11 +603,16 @@ that one with `errors.As`. Match the rest with `errors.Is` / `errors.As`.
 - **Nonce reuse** returns the error and the ciphertext never reaches the caller.
 - **`RequireContextAAD`** refuses at `Initialize`/`Unseal`, not at first write.
 - **`RequireFIPS`** refuses at `NewBarrier`.
-- **A missing `StateMAC`** refuses `Unseal` (`ErrSealedStateUnauthenticated`).
-  `SetSealedRootKey` does not check it, because the root key is not available
-  yet; `StrategyNone` has no root key and no MAC.
-- **A superseded barrier** refuses to encrypt permanently, and cannot launder
-  the state by re-sealing.
+- **A `StateMAC` that is missing or not 32 bytes long** refuses `Unseal` (`ErrSealedStateUnauthenticated`).
+  A sealed barrier has no root key yet, so its `SetSealedRootKey` does not check
+  the tag; an unsealed one checks it before it adopts anything and refuses a
+  blob without a tag of that length, before it opens the root key, with
+  `ErrLiveReloadKeyChange` (which also matches `ErrSealedStateUnauthenticated`).
+  `StrategyNone` has no root key and no MAC.
+- **A superseded barrier** refuses to encrypt permanently, cannot launder
+  the state by re-sealing, and writes no claim on a live reload.
+- **A load generation without a successor** refuses `Unseal`
+  (`ErrInvalidSealedKey`) when a `StatePersister` is configured.
 - **An unpersisted rotation or purge** aborts rather than committing.
 - **`NewSnapshotAAD`** asks `SupportsContextAAD` first and fails the write
   closed rather than silently dropping the binding.
@@ -615,12 +636,13 @@ All on `BarrierConfig`. `DefaultBarrierConfig(deploymentID)` fills the defaults;
 | `InvocationLimit` | `int64` | 0 ⇒ 2^32; `-1` disables | SP 800-38D for random 96-bit nonces |
 | `RotationThreshold` | `float64` | 0 or out of range ⇒ 95.0 (`DefaultRotationThreshold`) | percentage of the limit at which `ShouldRotateKey()` turns true |
 | `StatePersister` | `StatePersister` | nil | **required** for `Rotate` and for a purging `PurgeEpochsBefore`. Without it a post-restart `Unseal` still succeeds, but the load-generation fence is inert, and `Encrypt` with a software key is refused unless an `InvocationCounter` is injected or counting is disabled (`InvocationLimit: -1`) |
+| `VerifiedEpochHook` | `func(epoch uint64) error` | nil | told the new epoch after every finished rotation, never after an `Unseal`; raises the `MinEpoch` record. Contract in §5 |
 | `InvocationCounter` | `InvocationCounter` | nil ⇒ in-memory | an injected counter owns cross-restart persistence and seeding; seeding too low is exactly as unsound as not counting |
 | `NonceTrackerProvider` | `NonceTrackerProvider` | nil ⇒ `InMemoryNonceTracker` | keys on the full nonce verbatim, with no truncation to a 12-byte prefix, so 24-byte XChaCha20 nonces sharing a prefix are never falsely rejected |
 | `AEADProvider` | `AEADProvider` | nil ⇒ `SoftwareAEADProvider` | injected code runs on the plaintext root key during derivation, which is why `rotateLocked` defers destruction of the root-key buffer: a panic in third-party provider code that some caller recovers would otherwise strand an `mlock`'d buffer holding the root key in the clear for the life of the process |
 | `RequireContextAAD` | `bool` | false | fail closed at setup if positional binding is unavailable, `StrategyNone` included |
 | `RequireFIPS` | `bool` | false | fail closed at `NewBarrier` without the FIPS module |
-| `MinEpoch` | `uint64` | 0 (disabled) | replay floor; set to the current epoch, read from a record the attacker cannot roll back, raised, never lowered: first value `CurrentEpoch` after `Initialize` of a fresh barrier, then `Rotate`'s return after every rotation, only from a `Rotate` whose starting epoch came from `Initialize` or from an `Unseal` of the state in hand with no `SetSealedRootKey` since (a `SetSealedRootKey` on an unsealed barrier adopts an unverified epoch), which derives from the loaded blob and so is not a trusted floor and does not detect or undo a replay at or above it (#1659); never raised by the epoch read after `Unseal`, which a replayed blob at or above the floor can set (#1659 known limit), nor from the `StatePersister` (#1659); not the minimum live epoch |
+| `MinEpoch` | `uint64` | 0 (disabled) | replay floor; set to the current epoch, read from a record the attacker cannot roll back, raised, never lowered: first value `CurrentEpoch` after `Initialize` of a fresh barrier, then only the epochs `VerifiedEpochHook` reports. Such an epoch derives from the loaded blob, so it does not detect or undo a replay at or above the floor; never raised by the epoch read after `Unseal`, which a replayed blob at or above the floor can set, nor from the `StatePersister`, which a counted failed unseal hands the stored blob's unverified epoch; not the minimum live epoch |
 
 **Nonce-tracking memory.** The in-memory tracker admits at most
 `DefaultMaxTrackedNonces` (4Mi, ~160 MB) per epoch and then saturates: memory
@@ -730,15 +752,25 @@ apart, and none speaks for the others:
 
 | Target | Does | Proves |
 |---|---|---|
-| `make build-fips` | `go build` (± `-tags fips`) under `GOFIPS140=v1.0.0` | the tree compiles, nothing more: this module has no `main`, so no artifact is produced, and `GOFIPS140` alone never executes a cryptographic operation. |
-| `make verify-fips` | `GOFIPS140=latest GODEBUG=fips140=only go test -tags fips` over every package except `pkg/internal/transport/revocation/...` | everything inside the boundary, the QUIC transport included, runs under approved-only enforcement. The exclusion is a deny-list of that one tree, so a package added later is inside the gate by default. |
-| `make verify-fips-exempt` | `GOFIPS140=latest GODEBUG=fips140=on go test -tags fips` over exactly `pkg/internal/transport/revocation/...` | the excluded tree is still gated, at `on` rather than `only`: the exemption buys a weaker mode, not an unmeasured one. |
+| `make build-fips` | `go build` (± `-tags fips`) under `GOFIPS140=v1.26.0`, then `latest` | the tree compiles, nothing more: this module has no `main`, so no artifact is produced, and `GOFIPS140` alone never executes a cryptographic operation. |
+| `make verify-fips` | `GODEBUG=fips140=only go test -tags fips`, once with `GOFIPS140=v1.26.0` and once with `latest`, over every package except `pkg/internal/transport/revocation/...` | everything inside the boundary, the QUIC transport included, runs under approved-only enforcement. The exclusion is a deny-list of that one tree, so a package added later is inside the gate by default. |
+| `make verify-fips-exempt` | `GODEBUG=fips140=on go test -tags fips`, once with `GOFIPS140=v1.26.0` and once with `latest`, over exactly `pkg/internal/transport/revocation/...` | the excluded tree is still gated, at `on` rather than `only`: the exemption buys a weaker mode, not an unmeasured one. |
+
+Built on the Go Cryptographic Module v1.26.0, NIST certificate 5581, run in its approved mode.
+That sentence describes the FIPS configuration these targets build and test. This library
+ships no FIPS artifact: the build settings of the application (`GOFIPS140`, `GODEBUG`)
+decide which module is linked and in which mode it runs.
+Sources: [NIST certificate 5581](https://csrc.nist.gov/projects/cryptographic-module-validation-program/certificate/5581)
+and the [Go FIPS 140-3 page](https://go.dev/doc/security/fips140), which names it as the
+certificate of module v1.26.0.
 
 Do not read `build-fips` as a compliance gate or a shippable FIPS artifact.
 
 All three run in CI, and `test/buildgates/fips_gate_test.go` fails if the mode
-is weakened from `only`, if the exclusion list grows, or if the excluded tree
-stops being gated. The exemption itself (which primitives, under which RFCs, and
+is weakened from `only`, if the exclusion list grows, if the excluded tree
+stops being gated, if either module run of a target is dropped, if `verify-fips`
+tests without a package list, or if the Makefile or a workflow names another
+certified version. The exemption itself (which primitives, under which RFCs, and
 what it means for FedRAMP/PCI/HIPAA) is recorded in
 [`../quic-transport/architecture.md`](../quic-transport/architecture.md#fips-140-3-exemption-record).
 
@@ -782,13 +814,83 @@ type SealedRootKey struct {
 3. It runs with the write lock held and must not re-enter the barrier.
 4. Returning an error aborts the operation with the previous epoch intact. The
    one exception is a backoff-counter write, which is best effort.
+5. An error does not prove the blob was not written. The barrier assumes it was
+   not and keeps the state it had, so a persister that stored the blob and then
+   failed leaves storage one step ahead of the barrier. After a
+   `*StatePersistError` with `Op` `"claim"`, repeat the call that returned it, on
+   the same barrier:
+   - From `Unseal`, the barrier is still sealed. Call `Unseal` again and do not
+     load the blob again: the retry claims the same generation and writes it
+     again.
+   - From `SetSealedRootKey` on an unsealed barrier (a live reload), the barrier
+     is still unsealed, with the state it had, and `Unseal` would return
+     `ErrBarrierUnsealed`. Call `SetSealedRootKey` again with the blob you meant
+     to load: the retry writes it again with the generation the barrier already
+     holds.
+
+   When the store kept the first write, both retries need a persister that
+   accepts the same epoch and generation a second time. A compare-and-swap
+   persister can refuse that repeated write. In that case, first confirm that no
+   other process owns the blob, and `Seal` the old barrier if it is unsealed. Then
+   load the current durable blob into a new `Barrier`, in a restarted process or
+   in this one, and call `Unseal` on it: it claims the generation above the stored
+   one. The persister of the new barrier must compare against the blob that was
+   just loaded.
+
+   After a failed claim in `Unseal`, what loading the stored blob into the same
+   barrier with `SetSealedRootKey` does depends on the barrier. One that never
+   claimed a generation adopts the blob, and its next `Unseal` claims the
+   generation above the stored one. One that claimed a generation earlier in the
+   process finds a generation above its claim and is superseded; if
+   `ErrBarrierSuperseded` came back, restart the process, which loads the blob
+   fresh. The fence itself is unchanged: a generation above the claim is still
+   treated as another loader.
 
 Called by: `Rotate` (always), `PurgeEpochsBefore` (only when something would
 actually be purged), `Unseal` (to claim the blob, again if it rotates, and
-whenever the backoff state changes: a counted failure, the reset on the next
-success, or a backward clock step that re-anchors the time of the last failure). Not called by `Initialize` or `Reset`: the embedder persists
+whenever the backoff state changes: a counted failure or the reset on the next
+success), and `SetSealedRootKey` on an unsealed barrier (to carry the claim into
+a verified blob below it). Not called by `Initialize` or `Reset`: the embedder persists
 `SealedRootKeyData()` itself at bootstrap, and removes it itself after a
 `Reset`.
+
+**`VerifiedEpochHook` contract.** `BarrierConfig.VerifiedEpochHook`
+is a `func(epoch uint64) error`. It is the one source from which the embedder
+raises its `MinEpoch` record after `Initialize`.
+
+1. It is called once after every finished rotation, one the host starts
+   included, with the new epoch: the new sealed state is durable and the new
+   epoch is active. `Initialize`, `Unseal`, `SetSealedRootKey` and
+   `PurgeEpochsBefore` never call it, and neither does the rotation `Unseal`
+   makes at a restart. When the counter or nonce tracker panics after the epoch
+   is committed, `Rotate` still makes the one call and the panic then continues
+   unchanged; an error or panic of the hook is only logged in that case. The
+   records of `Rotate` are logged on another goroutine, so a log handler that
+   panics or uses the barrier cannot change how `Rotate` ends. They are best
+   effort: a record that finds the queue full is dropped and counted in
+   `HealthStatus.DiagnosticsDropped`. Section 7 names the field each record
+   holds an error in. The text of the hook's error is built once, after the lock
+   is released.
+2. The epoch is verified: the rotation started from an epoch that `Initialize`
+   set or whose `StateMAC` was checked. On an unsealed barrier
+   `SetSealedRootKey` therefore checks the blob's `StateMAC` under the loaded
+   root key before it adopts anything. A blob that does not verify under that
+   key is refused with `ErrLiveReloadKeyChange` and changes nothing: a loaded
+   key is replaced only by `Seal`, `SetSealedRootKey` and `Unseal`.
+3. It runs with the write lock held, so the epochs arrive in order, and must not
+   re-enter the barrier.
+4. Returning nil must mean the record is durable. An error does not undo the
+   rotation: `Rotate` returns the new epoch with the error, and the next
+   rotation reports a higher epoch.
+
+`StatePersister` keeps its job, the count of failed unseals included. Every
+epoch the barrier puts into the state it hands over is a verified one; a write
+that only counts a failed unseal carries the epoch of the stored blob unchanged.
+That write keeps the barrier's claim: when the loaded blob is the claimed state
+from before the claim, the claimed state is written with the new counters.
+
+A rotation at epoch `math.MaxUint64` is refused with `ErrEpochExhausted`, and
+`ErrInvalidSealedEpoch` names only the epoch of a loaded blob.
 
 **`KnownEpochs` is what preserves epoch history.** Without it `Unseal` would
 derive only the current epoch's DEK and prior-epoch data would be unreadable.
@@ -861,14 +963,16 @@ Targets: `make test-seal` (`./pkg/seal/...`), `make bench-seal`, `make fuzz-seal
 | `barrier_test.go` | the lifecycle state machine, encrypt/decrypt, rotation |
 | `barrier_reset_test.go` | `Reset`: first-boot only, superseded and in-flight refusals, an unrelated key afterwards |
 | `barrier_context_aad_test.go` | positional binding: right context opens, wrong context fails |
-| `barrier_hardware_aad_test.go`, `aad_binding_test.go` | the `verifyAADBinding` probe, including an encryptor that drops the AAD |
-| `load_generation_fence_test.go` | claim, supersession, permanence, the backwards-generation case, refusal of a version-1 tag |
+| `barrier_hardware_aad_test.go`, `aad_binding_test.go` | context binding through a delegated encryptor; the epoch is in the AAD |
+| `aad_probe_stages_test.go`, `barrier_hardening_test.go` | each stage of the `verifyAADBinding` probe |
+| `load_generation_fence_test.go` | claim, supersession, permanence, refusal of a version-1 tag |
 | `barrier_stamp_state_mac_test.go` | MAC coverage |
-| `barrier_bounds_regression_test.go`, `nonce_bound_regression_test.go` | the tracker ceiling and saturation |
+| `barrier_bounds_regression_test.go` | unbalanced in-flight releases, a zero known epoch, plaintext and ciphertext size limits |
+| `nonce_bound_regression_test.go` | the tracker ceiling and saturation |
 | `legacy_format_test.go` | checked-in ciphertext bytes from a caller-supplied-nonce writer decode under the current reader, proving `cipher.NewGCMWithRandomNonce` produces the same frame format |
 | `strategy_params_api_fips_test.go` | an external package, so the FIPS run fails to build if an exported symbol disappears under the tag |
 | `algorithm_table_fips_test.go` / `_nofips_test.go` | the registry contents in each build |
-| `barrier_hardening_test.go` | hardening regression tests |
+| `barrier_hardening_test.go` | hardening regression tests, including the probe on an encryptor that drops the AAD |
 
 **Fuzz**: `pkg/seal/fuzz_test.go`: `FuzzBarrierEncryptDecryptRoundTrip`,
 `FuzzBarrierDecryptGarbage`, `FuzzBarrierDecryptWrongEpoch`,
@@ -906,12 +1010,34 @@ Delegated mode logs `barrier initialized (hardware mode)` and
 
 `Decrypt` failures are returned, not logged.
 
+`Unseal`, `PurgeEpochsBefore` and `SetSealedRootKey` write their records after
+the write lock is released, in order, before they return. `Rotate` and `Reset`
+write theirs on another goroutine, in order and best effort; so do the three
+calls above when embedder code panics in them. In all of them the handler may use
+the barrier, and its panic does not reach the caller. The exceptions are the two
+errors about the AAD support of a delegated encryptor (the failed probe, and
+`RequireContextAAD` on a barrier that cannot bind): `Unseal` writes them with the
+lock held, as `Initialize` and `Seal` write their setup and lifecycle records.
+
+How a record of these calls holds an error:
+
+| Field | Records |
+|---|---|
+| `error_type`, the type alone | key rotation aborted; epoch purge aborted; load-generation claim not persisted (`Unseal` and live reload); the rotation `Unseal` forced failed; invocation counter reset or nonce tracker clear failed (`Rotate` and `Reset`); the verified epoch hook failed |
+| `error`, the text, or the `slog.LogValuer` form of an error that has one | unseal backoff state was not persisted |
+| `open_error`, the same form | sealed root key was claimed by another loader |
+| `error`, the error itself | locked memory release was refused or ran without a wipe; sealed key release failed; the verified epoch hook failed while the panic of a tracker is passed on |
+| `panic`, the value itself | the verified epoch hook panicked while the panic of a tracker is passed on |
+
+The caller gets most of the errors named by type, with their text. The errors of
+a tracker, and of the rotation `Unseal` forced, are not returned.
+
 Worth alerting on rather than merely collecting:
 
 | Level | Event | Why |
 |---|---|---|
 | ERROR | sealed root key was claimed by another loader | two processes on one data directory; the barrier has stopped encrypting |
-| ERROR | AEAD invocation budget unrecoverable, encryption refused | no `StatePersister`, or the rotation `Unseal` forced failed (the persister returned an error, or the known-epoch set is full; a separate ERROR line carries the cause); the node is read-only until the epoch rotates |
+| ERROR | AEAD invocation budget unrecoverable, encryption refused | no `StatePersister`, or the rotation `Unseal` forced failed (the persister returned an error, or the known-epoch set is full; a separate ERROR line carries the type of the error, and `known_epochs` when the set is full); the node is read-only until the epoch rotates |
 | ERROR | the known-epoch set is approaching the load-time bound | logged by the rotation `Unseal` forces, not by `Rotate`: `PurgeEpochsBefore` is not being called, or the node is crash-looping; at the bound rotation stops and the node refuses to encrypt after its next restart |
 | ERROR | sealed root key load generation went BACKWARDS | the persisted state was rolled back; the barrier keeps running |
 | WARN | unseal backoff state was not persisted | the brute-force backoff resets on restart |
@@ -922,7 +1048,9 @@ Worth alerting on rather than merely collecting:
 | WARN | barrier performs NO encryption | `StrategyNone` |
 | WARN | no `StatePersister`, so the load-generation fence is inert | a second process loading the same blob cannot be detected |
 | ERROR | unseal aborted; the load-generation claim was not persisted | the barrier stays sealed; the `StatePersister` failed |
-| ERROR | unseal refused; sealed root key carries no metadata MAC, or its metadata failed authentication | the persisted blob was altered or damaged; restore the genuine sealed state |
+| ERROR | sealed root key refused; its metadata MAC is missing or has the wrong length, or its metadata failed authentication | the persisted blob was altered or damaged; restore the genuine sealed state |
+| ERROR | unseal refused; the load generation is the largest one and has no successor to claim | the barrier stays sealed and nothing was persisted; restore the genuine sealed state |
+| ERROR | key rotated but the verified epoch hook failed, or panicked | the embedder's `MinEpoch` record is behind the barrier's epoch |
 | ERROR | sealed root key rejected; its epoch is below the rollback floor | an older blob was loaded |
 | ERROR | sealed root key rejected; `KnownEpochs` exceeds the derivation bound | the blob is damaged or forged |
 | ERROR | nonce tracker ceiling reached | reuse detection covers only the nonces already tracked |
@@ -932,6 +1060,7 @@ Worth alerting on rather than merely collecting:
 
 **No key material, no nonce and no plaintext appears in any log line.**
 
-Metrics for the barrier are exposed through the host's `SecurityMetrics`
-collector rather than from this package; see
+No metric covers the barrier: neither this package nor the host's
+`MetricsCollector` (`SecurityMetrics` included) reports one. For the metrics
+the host does report, see
 [`../observability/engineering.md`](../observability/engineering.md).

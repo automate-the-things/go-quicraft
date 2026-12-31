@@ -177,8 +177,8 @@ func TestRequestStateConcurrent_ReleaseAndResultC(t *testing.T) {
 }
 
 // TestRequestStateConcurrent_ResultCAfterRelease checks that ResultC on a
-// released NotifyCommit RequestState still returns a usable non-nil
-// channel and spawns no bridge goroutine.
+// released NotifyCommit RequestState still returns the same non-nil
+// channel to every caller and spawns no bridge goroutine.
 func TestRequestStateConcurrent_ResultCAfterRelease(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), concurrentTestTimeout)
 	defer cancel()

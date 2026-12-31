@@ -524,7 +524,7 @@ func TestInMemory_NewEntrySlice_LargeInput(t *testing.T) {
 
 // TestInMemory_AppliedLogTo_NoCompactionBelowThreshold verifies that applying
 // entries one-at-a-time does NOT trigger a reallocation when the wasted prefix
-// is below entrySliceSize and below the live entry count.
+// is below entrySliceSize and below twice the live entry count.
 func TestInMemory_AppliedLogTo_NoCompactionBelowThreshold(t *testing.T) {
 	im := newInMemory(0)
 	// Merge 1024 entries so the backing array is allocated once.
@@ -533,7 +533,7 @@ func TestInMemory_AppliedLogTo_NoCompactionBelowThreshold(t *testing.T) {
 
 	// Apply 100 entries one-at-a-time. wastedPrefix should accumulate
 	// but no compaction should occur because 100 < 512 (entrySliceSize)
-	// and 100 < 924 (remaining live entries).
+	// and 100 < 2*924 (twice the remaining live entries).
 	for i := uint64(1); i <= 100; i++ {
 		im.appliedLogTo(i)
 	}
@@ -546,7 +546,7 @@ func TestInMemory_AppliedLogTo_NoCompactionBelowThreshold(t *testing.T) {
 	}
 	// No reallocation occurred: the slice was resliced forward inside the
 	// ORIGINAL backing array, so its first element is the original array's
-	// 100th. A compaction would have copied the live entries into a fresh
+	// element at offset 100. A compaction would have copied the live entries into a fresh
 	// allocation and this identity would not hold.
 	if &im.entries[0] != &initial[100] {
 		t.Fatal("entries were reallocated; appliedLogTo compacted below the threshold")
@@ -622,38 +622,57 @@ func TestInMemory_AppliedLogTo_RetainedCommandBytesBounded(t *testing.T) {
 
 // TestInMemory_AppliedLogTo_CopiesGrowLinearly applies a long log of
 // commands one entry at a time and counts the copies of the live entries:
-// their number, and the slots they move, grow with the log's length and not
-// with its square. Copying the whole log whenever an applied entry carried a
-// command made one copy per apply, about total*total/2 slots in all.
+// the slot bytes they move never exceed the command bytes the applies
+// released, plus at most half a slot per entry for copies made by count,
+// so they grow with the log's length and not with its square. Copying the
+// whole log whenever an applied entry carried a command made one copy per
+// apply, about total*total/2 slots in all. With 64 KiB commands every apply
+// reaches minWastedCmdBytes on its own, so only the live-slot condition
+// keeps that case from copying the whole log per apply.
 func TestInMemory_AppliedLogTo_CopiesGrowLinearly(t *testing.T) {
-	const total, cmdLen = 1 << 14, 64
-	im := newInMemory(0)
-	entries := makeEntries(1, total+1, 1)
-	for i := range entries {
-		entries[i].Cmd = make([]byte, cmdLen)
-	}
-	im.merge(entries)
-	im.savedLogTo(total, 1)
+	for _, tc := range []struct {
+		name          string
+		total, cmdLen int
+	}{
+		{name: "64 B commands", total: 1 << 14, cmdLen: 64},
+		{name: "64 KiB commands", total: 1 << 13, cmdLen: 64 << 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			total, cmdLen := tc.total, tc.cmdLen
+			im := newInMemory(0)
+			entries := makeEntries(1, uint64(total)+1, 1)
+			// One shared buffer: only the commands' lengths matter here.
+			cmd := make([]byte, cmdLen)
+			for i := range entries {
+				entries[i].Cmd = cmd
+			}
+			im.merge(entries)
+			im.savedLogTo(uint64(total), 1)
 
-	resizes, copied := 0, 0
-	for i := uint64(1); i < total; i++ {
-		next := &im.entries[1]
-		im.appliedLogTo(i)
-		if &im.entries[0] != next {
-			resizes++
-			copied += len(im.entries)
-		}
-	}
-	// A copy by command bytes needs minWastedCmdBytes of applied commands
-	// and moves no more slots than those bytes pay for; a copy by count
-	// needs entrySliceSize dropped slots and moves at most half of them.
-	maxResizes := total*cmdLen/minWastedCmdBytes + total/entrySliceSize + 1
-	maxCopied := total*cmdLen/int(entrySlotBytes) + total
-	if resizes > maxResizes {
-		t.Fatalf("%d copies of the live entries over %d applies, want at most %d", resizes, total, maxResizes)
-	}
-	if copied > maxCopied {
-		t.Fatalf("the copies moved %d slots over %d applies, want at most %d", copied, total, maxCopied)
+			resizes, copied := 0, 0
+			for i := uint64(1); i < uint64(total); i++ {
+				next := &im.entries[1]
+				im.appliedLogTo(i)
+				if &im.entries[0] != next {
+					resizes++
+					copied += len(im.entries)
+				}
+			}
+			// A copy by command bytes needs minWastedCmdBytes of applied
+			// commands and moves no more slot bytes than those commands
+			// released; a copy by count needs entrySliceSize dropped slots and
+			// moves at most half of them.
+			maxResizes := total*cmdLen/minWastedCmdBytes + total/entrySliceSize + 1
+			if resizes > maxResizes {
+				t.Fatalf("%d copies of the live entries over %d applies, want at most %d", resizes, total, maxResizes)
+			}
+			copiedBytes := uint64(copied) * entrySlotBytes
+			maxBytes := uint64(total)*uint64(cmdLen) + uint64(total)*entrySlotBytes/2
+			if copiedBytes > maxBytes {
+				t.Fatalf("the copies moved %d slot bytes over %d applies releasing %d command bytes, want at most %d",
+					copiedBytes, total, total*cmdLen, maxBytes)
+			}
+		})
 	}
 }
 
@@ -742,8 +761,9 @@ func TestInMemory_AppliedLogTo_NoCompactWhenFewEntriesRemain(t *testing.T) {
 
 // TestAppliedLogToNoPathologicalResize verifies that the sequential
 // propose hot path (merge batch, apply one-at-a-time) does not trigger
-// resize on every single apply call. Compaction should only occur once
-// per entrySliceSize (512) accumulated waste, not on every apply.
+// resize on every single apply call. The waste should only be reset by a
+// compaction at entrySliceSize (512) or more dropped slots, or by the release
+// of a drained log, not on every apply.
 func TestAppliedLogToNoPathologicalResize(t *testing.T) {
 	im := newInMemory(0)
 
@@ -751,15 +771,18 @@ func TestAppliedLogToNoPathologicalResize(t *testing.T) {
 	total := uint64(entrySliceSize)
 	im.merge(makeEntries(1, total+1, 1))
 
-	// Track compaction events by monitoring wastedPrefix resets.
+	// Track compaction events by monitoring wastedPrefix resets. The release
+	// of a drained log resets it too and is counted.
 	compactions := 0
 	nextIndex := total + 1
 
-	// Run 3 full cycles of entrySliceSize applies. Each cycle:
-	// - Merge entrySliceSize entries (one batch)
-	// - Apply them one at a time
-	// Compaction should trigger exactly once per cycle (when
-	// wastedPrefix reaches entrySliceSize), not on every apply.
+	// Run 3 cycles that each merge entrySliceSize entries (one batch):
+	// - The first applies the seeded entries one at a time. The waste reaches
+	//   entrySliceSize but not twice the live entries, so nothing is compacted.
+	// - The second starts at the first entry of its own batch, so its first
+	//   apply also covers the batch before it and compacts; its last apply
+	//   drains the log.
+	// - The third starts past the last index and applies nothing.
 	for cycle := 0; cycle < 3; cycle++ {
 		im.merge(makeEntries(nextIndex, nextIndex+total, 1))
 
@@ -782,9 +805,9 @@ func TestAppliedLogToNoPathologicalResize(t *testing.T) {
 		nextIndex += total
 	}
 
-	// With entrySliceSize=512 and 3 cycles of 512 applies each (1536
-	// total applies), we expect at most a small number of compactions
-	// (roughly 1 per cycle), NOT 1536 compactions.
+	// With entrySliceSize=512 the first two cycles make 512 applies each
+	// (1024 total applies) and reset the waste twice. We allow a small
+	// number of resets, NOT one per apply.
 	if compactions > 6 {
 		t.Fatalf("expected at most 6 compactions over 1536 applies, got %d "+
 			"(pathological per-apply resize detected)", compactions)
@@ -799,7 +822,7 @@ func TestAppliedLogToNoPathologicalResize(t *testing.T) {
 func TestInMemory_WastedPrefix_ResetOnRestore(t *testing.T) {
 	im := newInMemory(0)
 	// Use 2000 entries and apply only 100 so wastedPrefix stays below both
-	// thresholds: 100 < 1900 (live) and 100 < 512 (entrySliceSize).
+	// thresholds: 100 < 2*1900 (twice live) and 100 < 512 (entrySliceSize).
 	im.merge(makeEntries(1, 2001, 1))
 	im.appliedLogTo(100)
 	if im.wastedPrefix == 0 {
@@ -897,8 +920,8 @@ func TestInMemory_Merge_AfterRestoreGap(t *testing.T) {
 }
 
 // TestInMemory_Merge_AfterRestoreGap_SavedToHigherThanNewEntries verifies
-// that the gap branch does not regress savedTo when it is already beyond
-// the new entries (should not happen in practice, but guards correctness).
+// that the gap branch resets savedTo when it is already beyond the new
+// entries (should not happen in practice, but guards correctness).
 func TestInMemory_Merge_AfterRestoreGap_SavedToHigherThanNewEntries(t *testing.T) {
 	im := newInMemory(0)
 	im.restore(proto.Snapshot{Index: 100, Term: 5})

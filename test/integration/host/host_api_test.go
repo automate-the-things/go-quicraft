@@ -20,8 +20,11 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 
 	quicraft "github.com/jeremyhahn/go-quicraft/pkg"
+	"github.com/jeremyhahn/go-quicraft/test/applyorder"
+	"github.com/jeremyhahn/go-quicraft/test/proposer"
 )
 
 // TestHostAPI_SyncRead_ThreeNode writes via leader then reads back with
@@ -33,7 +36,7 @@ func TestHostAPI_SyncRead_ThreeNode(t *testing.T) {
 	trackers := cluster.startShard(1)
 	leaderIdx := cluster.waitForClusterLeader(1, leaderElectionTimeout)
 
-	proposeToLeader(t, cluster, 1, encodeKVPut("sr-key", "sr-value"), defaultTimeout)
+	proposeToLeader(t, cluster, 1, applyorder.EncodeKVPut("sr-key", "sr-value"), defaultTimeout)
 
 	leaderSM := trackers[leaderIdx].Get(1, uint64(leaderIdx+1))
 	waitForCondition(t, defaultTimeout, "sr-key applied on leader", func() bool {
@@ -51,7 +54,8 @@ func TestHostAPI_SyncRead_ThreeNode(t *testing.T) {
 	}
 }
 
-// TestHostAPI_QueryLocalNode_ThreeNode does a local query after replication.
+// TestHostAPI_QueryLocalNode_ThreeNode does a local query on the leader after
+// the write is applied there.
 func TestHostAPI_QueryLocalNode_ThreeNode(t *testing.T) {
 	cluster := newTestCluster(t, 3)
 	defer cluster.close()
@@ -63,7 +67,7 @@ func TestHostAPI_QueryLocalNode_ThreeNode(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
 	defer cancel()
 
-	proposeToLeader(t, cluster, 1, encodeKVPut("local-key", "local-val"), defaultTimeout)
+	proposeToLeader(t, cluster, 1, applyorder.EncodeKVPut("local-key", "local-val"), defaultTimeout)
 
 	leaderSM := trackers[leaderIdx].Get(1, uint64(leaderIdx+1))
 	waitForCondition(t, defaultTimeout, "local-key applied", func() bool {
@@ -99,7 +103,7 @@ func TestHostAPI_ReadIndex_ThreeNode(t *testing.T) {
 
 	cluster.startShard(1)
 	cluster.waitForClusterLeader(1, leaderElectionTimeout)
-	proposeToLeader(t, cluster, 1, encodeKVPut("ri-warmup", "ok"), defaultTimeout)
+	proposeToLeader(t, cluster, 1, applyorder.EncodeKVPut("ri-warmup", "ok"), defaultTimeout)
 
 	index := readIndexFromLeader(t, cluster, 1, defaultTimeout)
 	if index == 0 {
@@ -129,7 +133,7 @@ func TestHostAPI_LeaderTransfer_ThreeNode(t *testing.T) {
 
 	// A transfer target must have an up-to-date log before the leader will
 	// hand over, so replicate one entry everywhere first.
-	proposeToLeader(t, cluster, 1, encodeKVPut("lt-warmup", "ok"), defaultTimeout)
+	proposeToLeader(t, cluster, 1, applyorder.EncodeKVPut("lt-warmup", "ok"), defaultTimeout)
 	waitForReplication(t, cluster, trackers, 1, "lt-warmup", "ok", defaultTimeout)
 
 	transferLeadershipTo(t, cluster, 1, targetIdx, failoverTimeout)
@@ -231,7 +235,7 @@ func TestHostAPI_MultipleShards_ThreeNode(t *testing.T) {
 		// connections between all nodes for this shard.
 		warmupKey := fmt.Sprintf("warmup-shard%d", shardID)
 		proposeToLeader(t, cluster, shardID,
-			encodeKVPut(warmupKey, "warmup"), defaultTimeout)
+			applyorder.EncodeKVPut(warmupKey, "warmup"), defaultTimeout)
 		waitForReplication(t, cluster, trackers, shardID, warmupKey, "warmup", defaultTimeout)
 	}
 
@@ -239,7 +243,7 @@ func TestHostAPI_MultipleShards_ThreeNode(t *testing.T) {
 	for shardID := uint64(1); shardID <= 3; shardID++ {
 		key := fmt.Sprintf("shard%d-key", shardID)
 		val := fmt.Sprintf("shard%d-val", shardID)
-		proposeToLeader(t, cluster, shardID, encodeKVPut(key, val), defaultTimeout)
+		proposeToLeader(t, cluster, shardID, applyorder.EncodeKVPut(key, val), defaultTimeout)
 	}
 
 	// Verify host info shows all 3 shards.
@@ -264,17 +268,42 @@ func TestHostAPI_ProposeToFollower_Forwarded(t *testing.T) {
 	trackers := cluster.startShard(1)
 	cluster.waitForClusterLeader(1, leaderElectionTimeout)
 
-	// Wait for a follower that knows the leader so it can forward proposals.
-	followerIdx := cluster.waitForFollower(1, leaderElectionTimeout)
+	// Leadership can move under a proposal on a loaded machine: the proposal
+	// is then rejected with ErrNotLeader, or commits without proving where it
+	// went. Only an attempt under one leader and term counts. The command is
+	// an idempotent put, so a second attempt is safe.
+	var lastErr error
+	forwarded := false
+	for deadline := time.Now().Add(defaultTimeout); !forwarded; {
+		if time.Now().After(deadline) {
+			t.Fatalf("no proposal was forwarded under one leader within %v (last error: %v)", defaultTimeout, lastErr)
+		}
+		// A follower that knows the leader, so it can forward proposals.
+		follower := cluster.hosts[cluster.waitForFollower(1, leaderElectionTimeout)]
+		before, err := follower.ShardInfo(1)
+		if err != nil {
+			t.Fatalf("ShardInfo on the follower: %v", err)
+		}
+		if before.IsLeader || before.LeaderID == 0 {
+			continue
+		}
 
-	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
-	defer cancel()
-
-	// Propose via follower — this should succeed via leader forwarding.
-	//quicraft:direct-propose the FOLLOWER is the subject: this asserts leader forwarding
-	_, err := cluster.hosts[followerIdx].SyncPropose(ctx, 1, encodeKVPut("fwd-key", "fwd-val"))
-	if err != nil {
-		t.Fatalf("SyncPropose via follower failed: %v", err)
+		// Propose via follower — this should succeed via leader forwarding.
+		ctx, cancel := context.WithDeadline(context.Background(), deadline)
+		//quicraft:direct-propose the FOLLOWER is the subject: this asserts leader forwarding
+		_, err = follower.SyncPropose(ctx, 1, applyorder.EncodeKVPut("fwd-key", "fwd-val"))
+		cancel()
+		after, infoErr := follower.ShardInfo(1)
+		if infoErr != nil {
+			t.Fatalf("ShardInfo on the follower: %v", infoErr)
+		}
+		steady := after.LeaderID == before.LeaderID && after.Term == before.Term
+		if err != nil && !proposer.IsNotLeaderRejection(err) {
+			t.Fatalf("SyncPropose via follower failed under leader %d of term %d: %v",
+				before.LeaderID, before.Term, err)
+		}
+		lastErr = err
+		forwarded = err == nil && steady
 	}
 
 	// Verify the value was committed and replicated.

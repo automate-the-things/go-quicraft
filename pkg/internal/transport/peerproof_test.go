@@ -87,9 +87,6 @@ func TestPeerProof_ExporterValuesAgreeOnBothEnds(t *testing.T) {
 		t.Fatalf("buildMTLSTLS: %v", err)
 	}
 	client := pair.client.Clone()
-	// Two full handshakes; a resumed one would differ too, but the claim
-	// under test is about two independent connections.
-	client.ClientSessionCache = nil
 	ln, err := quic.ListenAddr("127.0.0.1:0", pair.server, &quic.Config{HandshakeIdleTimeout: peerProofTestDeadline})
 	if err != nil {
 		t.Fatalf("quic.ListenAddr: %v", err)

@@ -28,12 +28,12 @@ import (
 // data through majority, then heal the partition and verify all nodes
 // reconverge with consistent state.
 //
-// Since the e2e test cluster uses ephemeral temp directories (t.TempDir),
-// stopped nodes cannot be restarted with their WAL state. Instead, we
+// The partition is a stop of two followers, and the e2e test cluster does
+// not restart a stopped node from its WAL directory. Instead, we
 // simulate partition healing by adding new nodes via membership changes
 // to replace the partitioned nodes. This validates that Raft's membership
-// change and snapshot transfer mechanisms correctly bring new nodes up
-// to date after a partition event.
+// change and catch-up (log replication or snapshot transfer) correctly bring
+// new nodes up to date after a partition event.
 func TestE2E_Partition_HealAndReconverge(t *testing.T) {
 	cluster := newTestCluster(t, 5)
 	defer cluster.close()

@@ -87,6 +87,22 @@ func stopOnce(t *testing.T, cleanup func()) func() {
 	return stop
 }
 
+// extendWriteDeadlines moves the write deadline of every pooled stream of tr
+// to d from now. Called from frameWriteHook, it replaces the deadline the send
+// path has just set on the stream it is about to write.
+func extendWriteDeadlines(t *testing.T, tr *QUICTransport, d time.Duration) {
+	for i := range tr.streamShards {
+		sh := &tr.streamShards[i]
+		sh.mu.RLock()
+		for _, stream := range sh.streams {
+			if err := stream.SetWriteDeadline(time.Now().Add(d)); err != nil {
+				t.Errorf("SetWriteDeadline: %v", err)
+			}
+		}
+		sh.mu.RUnlock()
+	}
+}
+
 // TestSendWorker_HeartbeatBetweenDataFrames holds the first of three data
 // frames of one batch in its write and queues a heartbeat meanwhile: the
 // worker must write the heartbeat before the second data frame, not after the
@@ -108,6 +124,10 @@ func TestSendWorker_HeartbeatBetweenDataFrames(t *testing.T) {
 			close(entered)
 			<-unblock
 		}
+		// The order of the frames is the subject, not how fast they are
+		// written: on a loaded host a 9MB write can outlast the transport's
+		// write deadline, which drops the frame.
+		extendWriteDeadlines(t, t1, 60*time.Second)
 	}
 	// 9MB each: no two fit one frame, so the batch is three frames.
 	for i := range 3 {

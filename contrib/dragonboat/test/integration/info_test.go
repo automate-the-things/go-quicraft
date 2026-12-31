@@ -33,7 +33,7 @@ func TestIntegration_DB_GetNodeHostInfo_Complete(t *testing.T) {
 	leaderIdx := cluster.waitForClusterLeader(1, leaderElectionTimeout)
 	t.Logf("leader elected at node[%d]", leaderIdx)
 
-	// Warmup entry required after election (PhD 6.4).
+	// Warmup entry: its commit is an entry of the leader's own term (PhD 6.4).
 	proposeAndWait(t, cluster, trackers, 1, "warmup", "ok")
 	waitForReplication(t, cluster, trackers, 1, "warmup", "ok", defaultTimeout)
 

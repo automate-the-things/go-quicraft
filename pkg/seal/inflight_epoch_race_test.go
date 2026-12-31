@@ -79,7 +79,8 @@ func inFlightEpochRaceCheckDecrypt(ctx context.Context, b *Barrier, f inFlightEp
 	return nil
 }
 
-// inFlightEpochRaceInFlightLen reads the in-flight table size under its lock.
+// inFlightEpochRaceInFlightLen copies the in-flight table, epoch to
+// reference count, under its lock.
 func inFlightEpochRaceInFlightLen(ctx context.Context, t *testing.T, b *Barrier) map[uint64]int {
 	t.Helper()
 	if err := ctx.Err(); err != nil {

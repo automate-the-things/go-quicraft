@@ -29,8 +29,8 @@ import (
 )
 
 // TestIntegration_DB_LeaderInfoIsReported verifies that GetNodeHostInfo
-// correctly reports the leader for each shard. Matches dragonboat's
-// TestLeaderInfoIsReported.
+// on the leader's host reports a leader for the shard and marks the replica
+// as leader. Matches dragonboat's TestLeaderInfoIsReported.
 func TestIntegration_DB_LeaderInfoIsReported(t *testing.T) {
 	cluster := newDBTestCluster(t, 3)
 	defer cluster.close()
@@ -69,7 +69,7 @@ func TestIntegration_DB_LeaderInfoIsReported(t *testing.T) {
 }
 
 // TestIntegration_DB_DroppedRequestsOnInvalidShard verifies that
-// proposals and reads on shards that aren't ready return errors.
+// proposals and reads on a shard the host does not run return errors.
 // Matches dragonboat's TestDroppedRequestsAreReported.
 func TestIntegration_DB_DroppedRequestsOnInvalidShard(t *testing.T) {
 	pki := dbTestPKIFor(t)
@@ -106,8 +106,8 @@ func TestIntegration_DB_DroppedRequestsOnInvalidShard(t *testing.T) {
 	t.Logf("SyncRead on non-existent shard: %v", readErr)
 }
 
-// TestIntegration_DB_TimeoutCanBeReturned verifies that operations
-// with a very short timeout return a timeout error. Matches
+// TestIntegration_DB_TimeoutCanBeReturned verifies that SyncPropose
+// with an already-expired context returns an error. Matches
 // dragonboat's TestTimeoutCanBeReturned.
 func TestIntegration_DB_TimeoutCanBeReturned(t *testing.T) {
 	cluster := newDBTestCluster(t, 3)
@@ -247,8 +247,8 @@ func TestIntegration_DB_GetNodeHostRegistry(t *testing.T) {
 	t.Logf("GetNodeHostRegistry correctly returns nil, false")
 }
 
-// TestIntegration_DB_GetNodeUser verifies GetNodeUser returns a
-// functional INodeUser for proposal and read operations.
+// TestIntegration_DB_GetNodeUser verifies GetNodeUser returns an
+// INodeUser for a started shard and an error for an unknown one.
 func TestIntegration_DB_GetNodeUser(t *testing.T) {
 	pki := dbTestPKIFor(t)
 	addr := kernelAddr
@@ -295,8 +295,8 @@ func TestIntegration_DB_GetNodeUser(t *testing.T) {
 		user.ShardID(), user.ReplicaID())
 }
 
-// TestIntegration_DB_SnapshotRecoveryAfterRestart verifies that a node
-// that restarts after a snapshot was taken recovers its state correctly.
+// TestIntegration_DB_SnapshotRecoveryAfterRestart verifies that a follower
+// whose shard restarts after a snapshot was taken recovers its state correctly.
 // This exercises the full snapshot lifecycle: propose, snapshot, stop,
 // restart, verify data intact.
 func TestIntegration_DB_SnapshotRecoveryAfterRestart(t *testing.T) {

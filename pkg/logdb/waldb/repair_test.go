@@ -26,9 +26,9 @@ import (
 )
 
 // corruptWALForRepair builds a WAL whose final segment has decodable records
-// after a corruption — the fail-closed condition an ordinary power loss can
-// produce — and returns the directory plus the SegmentCorruptionError Open
-// refuses it with.
+// after a corruption — the fail-closed condition damage below acknowledged
+// records produces — and returns the directory plus the SegmentCorruptionError
+// Open refuses it with.
 func corruptWALForRepair(t *testing.T, blockSize int) (string, *SegmentCorruptionError) {
 	t.Helper()
 	dir := t.TempDir()
@@ -65,9 +65,9 @@ func corruptWALForRepair(t *testing.T, blockSize int) (string, *SegmentCorruptio
 //
 // Refusing to open is the right call — truncating past records that reached the
 // medium would destroy acknowledged data — but it cannot be the ONLY outcome.
-// The condition is reachable from an ordinary power loss (a multi-block batch
-// issues one WriteAt per block before a single fdatasync, and writeback can
-// persist any subset of those pages), and "restore from peers" is no answer at
+// The condition is reachable from damage below acknowledged records (bit rot, a
+// misdirected write, a lying fsync; not an ordinary power loss, which recovery
+// truncates and boots from), and "restore from peers" is no answer at
 // all for a single-node deployment. Without an explicit exit the node is simply
 // dead, permanently, with its data sitting right there on disk.
 func TestRepair_MakesAFailClosedWALOpenableAgain(t *testing.T) {
@@ -192,7 +192,7 @@ func shardEntryNames(t *testing.T, dir string) []string {
 	return names
 }
 
-// TestRepair_RefusesAnOffsetItDidNotComputeIsTheInterlock pins the guard that
+// TestRepair_RefusesAnOffsetItDidNotCompute pins the guard that
 // makes the API safe to hand an operator: TruncateAt is a CONFIRMATION of the
 // offset the WAL named, never a free parameter.
 //
@@ -294,7 +294,7 @@ func TestRepair_DeletesSegmentsAboveTheTruncation(t *testing.T) {
 }
 
 // walShardDirByIndex returns the directory of the shard at the given INDEX
-// (walShardDir takes a Raft shard ID and hashes it).
+// (walShardDir takes a Raft shard ID and reduces it modulo DefaultShardCount).
 func walShardDirByIndex(root string, idx int) string {
 	return filepath.Join(root, shardDirName(idx))
 }
@@ -331,9 +331,8 @@ func TestRepair_RefusesTheWrongBlockSize(t *testing.T) {
 // error in discardSegmentsAbove.
 //
 // The directory fsync that makes the orphan unlinks durable must not be
-// logged and swallowed. Inside recover() a swallowed failure would be masked by
-// a second, fatal directory fsync a few lines later; Repair has no such
-// backstop. It would therefore return a RepairResult naming the segments it
+// logged and swallowed. No later directory fsync would report it. Repair would
+// return a RepairResult naming the segments it
 // had deleted while the deletions might never reach the medium — and a crash
 // would then resurrect segments holding CRC-valid records ABOVE the offset the
 // operator authorized truncating at, whose stale HardState replays and lets

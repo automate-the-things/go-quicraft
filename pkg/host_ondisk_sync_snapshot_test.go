@@ -32,8 +32,9 @@ import (
 var errInjectedSync = errors.New("injected disk sync failure")
 
 // syncEvent is one recorded call on syncOrderDiskSM. For "update" index is
-// the entry index; for "sync", "prepare" and "save" it is the state
-// machine's applied index at the time of the call.
+// the entry index; for "sync", "sync-failed" and "prepare" it is the state
+// machine's applied index at the time of the call; for "save" it is the
+// applied index PrepareSnapshot captured.
 type syncEvent struct {
 	kind  string
 	index uint64

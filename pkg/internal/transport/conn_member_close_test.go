@@ -624,6 +624,41 @@ func TestCloseMember_NextDialRunsProofAgain(t *testing.T) {
 	a.delivers(t, c, 1, 3)
 }
 
+// TestCloseMember_ReconnectIsFullHandshake: after CloseMember the member's
+// next connection, in either direction, is a full TLS handshake with no early
+// data on both of its halves, though both connections before it completed a
+// handshake and a proof exchange, which leaves time for any ticket to arrive.
+func TestCloseMember_ReconnectIsFullHandshake(t *testing.T) {
+	ms := newMembers(t, 2)
+	a, b := ms[0], ms[1]
+	ab := a.dial(t, b)
+	b.awaitInbound(t, a)
+	ba := b.dial(t, a)
+	a.awaitInbound(t, b)
+
+	a.tr.CloseMember(b.id)
+	wantClosedWith(t, "B's outbound to A", ba, true)
+	wantClosedWith(t, "A's outbound to B", ab, false)
+	halves := map[string]*quic.Conn{
+		"A's new outbound to B":  a.dial(t, b),
+		"B's new inbound from A": b.awaitInbound(t, a),
+		"B's new outbound to A":  b.dial(t, a),
+		"A's new inbound from B": a.awaitInbound(t, b),
+	}
+	for what, conn := range halves {
+		if conn == ab || conn == ba {
+			t.Fatalf("%s: the connection CloseMember closed is still in use", what)
+		}
+		cs := conn.ConnectionState()
+		if cs.TLS.DidResume {
+			t.Errorf("%s: the TLS session was resumed", what)
+		}
+		if cs.Used0RTT {
+			t.Errorf("%s: the connection used early data", what)
+		}
+	}
+}
+
 // TestCloseMember_UnknownIdentityIsNoOp: an identity no connection presents,
 // or none at all, closes nothing.
 func TestCloseMember_UnknownIdentityIsNoOp(t *testing.T) {
@@ -918,6 +953,159 @@ func TestRetryStreamOnFreshConn_UnpooledEntryIsReplaced(t *testing.T) {
 	shard.mu.Unlock()
 	if pooled != stream || owner != current {
 		t.Fatalf("pooled stream is the returned one: %v, owned by the pooled connection: %v; want both", pooled == stream, owner == current)
+	}
+	// The replaced entry's stream is closed, not only dropped: a dropped
+	// stream left open holds a stream credit on C0 for good.
+	select {
+	case <-staleStream.Context().Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("the replaced stale stream was not closed")
+	}
+}
+
+// TestConnServes_JudgesLivenessAndIdentityTogether pins the one look getStream
+// and retryStreamOnFreshConn judge a pooled entry by: while the owner is pooled
+// it is live and serves its own peer only, and once it leaves the pool the same
+// look reports it not live, so no caller goes on to judge it by the identity
+// its removal deleted.
+func TestConnServes_JudgesLivenessAndIdentityTogether(t *testing.T) {
+	ms := newMembers(t, 2)
+	a, b := ms[0], ms[1]
+	target := b.addr()
+
+	c0 := a.dial(t, b)
+	if live, served := a.tr.connServes(target, c0, b.id); !live || !served {
+		t.Fatalf("pooled owner: live %v, served %v; want both for %q", live, served, b.id)
+	}
+	if live, served := a.tr.connServes(target, c0, "another-peer"); !live || served {
+		t.Fatalf("pooled owner for another peer: live %v, served %v; want live and not served", live, served)
+	}
+
+	a.tr.removeConnection(target, c0)
+	if live, _ := a.tr.connServes(target, c0, b.id); live {
+		t.Fatal("an owner that left the pool is judged live")
+	}
+	if live, _ := a.tr.connServes(target, nil, b.id); live {
+		t.Fatal("a nil owner is judged live")
+	}
+}
+
+// TestGetStream_ReuseSiteOwnerReplacedIsNotJudgedByIdentity: at getStream's
+// reuse site, the entry at the key is owned by a connection that another
+// connection to the same peer replaced in the pool after the send looked it
+// up. The entry is judged not live by the same read that judges its
+// identity, so the send is not refused as another peer's: it gets a stream on
+// the pooled connection, and the replaced entry's stream is closed.
+func TestGetStream_ReuseSiteOwnerReplacedIsNotJudgedByIdentity(t *testing.T) {
+	ms := newMembers(t, 2)
+	a, b := ms[0], ms[1]
+	target := b.addr()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	c0 := a.dial(t, b)
+	staleStream, err := c0.OpenStreamSync(ctx)
+	if err != nil {
+		t.Fatalf("open stream on C0: %v", err)
+	}
+	idx := a.tr.streamIndexFor(1, false)
+	shard := &a.tr.streamShards[idx&(streamShardCount-1)]
+	key := streamKey{target: target, idx: idx}
+	var c1 *quic.Conn
+	var ran atomic.Bool
+	a.tr.beforeStreamInsert = func() {
+		if !ran.CompareAndSwap(false, true) {
+			return
+		}
+		shard.mu.Lock()
+		shard.put(key, staleStream, c0)
+		shard.mu.Unlock()
+		a.tr.removeConnection(target, c0)
+		c1 = a.dial(t, b)
+	}
+	defer func() { a.tr.beforeStreamInsert = nil }()
+	stream, err := a.tr.getStream(target, 1, false, b.id)
+	if !ran.Load() {
+		t.Fatal("the stream insert seam never ran")
+	}
+	if err != nil {
+		t.Fatalf("getStream: %v, want a stream on the connection that replaced the entry's owner", err)
+	}
+	current := a.pooledTo(b)
+	if current == nil || current == c0 || current != c1 {
+		t.Fatalf("pooled connection after the send: %v, want the replacing one", current)
+	}
+	shard.mu.Lock()
+	pooled, owner := shard.streams[key], shard.owners[key]
+	shard.mu.Unlock()
+	if stream == staleStream || pooled != stream || owner != current {
+		t.Fatalf("returned the stale stream: %v; pooled stream is the returned one: %v, owned by the pooled connection: %v",
+			stream == staleStream, pooled == stream, owner == current)
+	}
+	select {
+	case <-staleStream.Context().Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("the replaced entry's stream was not closed")
+	}
+}
+
+// TestRetryStreamOnFreshConn_OwnerReplacedIsNotJudgedByIdentity: at the
+// retry site, the entry at the key is owned by a connection that another
+// connection to the same peer replaced in the pool. The retry judges the
+// entry not live in the read that judges its identity and replaces it,
+// rather than refusing the send as another peer's.
+func TestRetryStreamOnFreshConn_OwnerReplacedIsNotJudgedByIdentity(t *testing.T) {
+	ms := newMembers(t, 2)
+	a, b := ms[0], ms[1]
+	target := b.addr()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	c0 := a.dial(t, b)
+	staleStream, err := c0.OpenStreamSync(ctx)
+	if err != nil {
+		t.Fatalf("open stream on C0: %v", err)
+	}
+	a.tr.removeConnection(target, c0)
+	// The send failed on a connection of its own, not on the entry's owner:
+	// the retry evicts the failed connection's streams first, so an entry
+	// owned by it would be gone before the retry could judge it.
+	failed := a.dial(t, b)
+	s0, err := failed.OpenStreamSync(ctx)
+	if err != nil {
+		t.Fatalf("open the send's stream on the failed connection: %v", err)
+	}
+	a.tr.removeConnection(target, failed)
+	c1 := a.dial(t, b)
+	if failed == c0 || c1 == c0 || c1 == failed {
+		t.Fatal("a dial returned an unpooled connection")
+	}
+
+	idx := a.tr.streamIndexFor(1, false)
+	shard := &a.tr.streamShards[idx&(streamShardCount-1)]
+	key := streamKey{target: target, idx: idx}
+	shard.mu.Lock()
+	shard.put(key, staleStream, c0)
+	shard.mu.Unlock()
+
+	stream, err := a.tr.retryStreamOnFreshConn(shard, key, 1, b.id, failed, s0)
+	if err != nil {
+		t.Fatalf("retryStreamOnFreshConn: %v, want the replaced owner's entry replaced", err)
+	}
+	if current := a.pooledTo(b); current != c1 {
+		t.Fatalf("pooled connection after the retry: %v, want the replacing one", current)
+	}
+	shard.mu.Lock()
+	pooled, owner := shard.streams[key], shard.owners[key]
+	shard.mu.Unlock()
+	if stream == staleStream || pooled != stream || owner != c1 {
+		t.Fatalf("returned the stale stream: %v; pooled stream is the returned one: %v, owned by the replacing connection: %v",
+			stream == staleStream, pooled == stream, owner == c1)
+	}
+	select {
+	case <-staleStream.Context().Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("the replaced entry's stream was not closed")
 	}
 }
 

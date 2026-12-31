@@ -167,7 +167,7 @@ func TestInMemRateLimiter_Enabled(t *testing.T) {
 
 func TestInMemRateLimiter_TickDebouncing(t *testing.T) {
 	rl := NewInMemRateLimiter(100)
-	// Advance past initial debounce.
+	// Move the tick off 0: a transition at tick 0 leaves no debounce.
 	for i := 0; i < int(ChangeTickThreshold)+2; i++ {
 		rl.Tick()
 	}
@@ -184,7 +184,7 @@ func TestInMemRateLimiter_TickDebouncing(t *testing.T) {
 		t.Fatal("expected still rate limited due to debouncing")
 	}
 
-	// Advance one tick less than threshold: still debounced.
+	// Advance exactly the threshold: still debounced.
 	for i := 0; i < int(ChangeTickThreshold); i++ {
 		rl.Tick()
 	}
@@ -220,7 +220,7 @@ func TestInMemRateLimiter_FollowerGC(t *testing.T) {
 	// Set local to 0 and verify follower 2's high value doesn't affect us.
 	rl.Set(0)
 
-	// Advance past debounce.
+	// Advance further with only follower 3 reporting.
 	for i := 0; i < int(ChangeTickThreshold)+2; i++ {
 		rl.Tick()
 		rl.SetFollowerState(3, 50) // keep alive
@@ -235,7 +235,7 @@ func TestInMemRateLimiter_Reset(t *testing.T) {
 	rl := NewInMemRateLimiter(100)
 	rl.Set(50)
 	rl.SetFollowerState(2, 200)
-	// Advance past debounce.
+	// Move the tick off 0: a transition at tick 0 leaves no debounce.
 	for i := 0; i < int(ChangeTickThreshold)+2; i++ {
 		rl.Tick()
 		rl.SetFollowerState(2, 200) // keep alive past GC
@@ -243,7 +243,7 @@ func TestInMemRateLimiter_Reset(t *testing.T) {
 	if !rl.RateLimited() {
 		t.Fatal("expected rate limited before reset")
 	}
-	tick := rl.GetTick()
+	tick := rl.tick
 
 	// Reset clears follower states and the limited flag, and keeps the
 	// local size: the entries it counts are still in memory.
@@ -260,14 +260,14 @@ func TestInMemRateLimiter_Reset(t *testing.T) {
 
 	// The tick is an opaque counter that keeps advancing across a reset.
 	rl.Tick()
-	if rl.GetTick() != tick+1 {
-		t.Fatalf("GetTick = %d, want %d (tick continues after reset)", rl.GetTick(), tick+1)
+	if rl.tick != tick+1 {
+		t.Fatalf("tick = %d, want %d (tick continues after reset)", rl.tick, tick+1)
 	}
 }
 
 func TestInMemRateLimiter_AtExactLimit(t *testing.T) {
 	rl := NewInMemRateLimiter(100)
-	// Advance past debounce.
+	// Move the tick off 0: a transition at tick 0 leaves no debounce.
 	for i := 0; i < int(ChangeTickThreshold)+2; i++ {
 		rl.Tick()
 	}
@@ -281,7 +281,7 @@ func TestInMemRateLimiter_AtExactLimit(t *testing.T) {
 
 func TestInMemRateLimiter_MultipleFollowers(t *testing.T) {
 	rl := NewInMemRateLimiter(100)
-	// Advance past debounce.
+	// Move the tick off 0: a transition at tick 0 leaves no debounce.
 	for i := 0; i < int(ChangeTickThreshold)+2; i++ {
 		rl.Tick()
 	}
@@ -315,7 +315,7 @@ func TestInMemRateLimiter_IsLimited_ReflectsRateLimited(t *testing.T) {
 		t.Fatal("IsLimited should be false initially")
 	}
 
-	// Push above threshold and advance past debounce window.
+	// Push above threshold and move the tick off 0.
 	rl.Set(200)
 	for i := 0; i < int(ChangeTickThreshold)+2; i++ {
 		rl.Tick()
@@ -342,7 +342,7 @@ func TestInMemRateLimiter_IsLimited_ReflectsRateLimited(t *testing.T) {
 
 func TestInMemRateLimiter_FollowerOverridesLocalInHysteresisCheck(t *testing.T) {
 	rl := NewInMemRateLimiter(100)
-	// Advance past debounce threshold.
+	// Move the tick off 0: a transition at tick 0 leaves no debounce.
 	for i := 0; i < int(ChangeTickThreshold)+2; i++ {
 		rl.Tick()
 	}
@@ -382,7 +382,7 @@ func TestInMemRateLimiter_FollowerOverridesLocalInHysteresisCheck(t *testing.T) 
 
 func TestInMemRateLimiter_HysteresisExitAtExact70Percent(t *testing.T) {
 	rl := NewInMemRateLimiter(100)
-	// Advance past debounce.
+	// Move the tick off 0: a transition at tick 0 leaves no debounce.
 	for i := 0; i < int(ChangeTickThreshold)+2; i++ {
 		rl.Tick()
 	}
@@ -398,7 +398,7 @@ func TestInMemRateLimiter_HysteresisExitAtExact70Percent(t *testing.T) {
 		rl.Tick()
 	}
 
-	// At exactly 70: limitedByInMemSize returns maxSz >= maxSize*7/10
+	// At exactly 70: limitedBy returns maxSz >= maxSize*7/10
 	// which is 70 >= 70 = true, so we should still be limited.
 	rl.Set(70)
 	if !rl.RateLimited() {
@@ -527,7 +527,8 @@ func BenchmarkInMemRateLimiterRateLimited(b *testing.B) {
 	rl.Set(500)
 	rl.SetFollowerState(2, 400)
 	rl.SetFollowerState(3, 300)
-	// Advance past debounce threshold so hysteresis logic is fully exercised.
+	// Advance the tick with fresh reports. Every size stays below the limit,
+	// so the benchmark measures the check without a transition.
 	for i := 0; i < int(ChangeTickThreshold)+2; i++ {
 		rl.Tick()
 		rl.SetFollowerState(2, 400)
