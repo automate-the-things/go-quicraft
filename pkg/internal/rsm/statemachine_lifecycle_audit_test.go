@@ -68,11 +68,41 @@ func (kv *closeWatchingKV) Close(ctx context.Context) error {
 	return kv.testKV.Close(ctx)
 }
 
+// waitForReaderWakeups returns once the one reader registered in readWait has
+// been woken from its wait rounds times.
+//
+// rlockContext fetches readWait.wake at the start of each round, and wakeChan
+// makes a new channel only when the field is nil. This takes the current
+// channel out without closing it, so the reader is not woken by that; a new
+// channel then means that the reader started another round, which it does only
+// after its TryRLock failed and its select returned. When the caller also
+// makes sure that nothing calls signal and that the reader's context stays
+// alive, only the poll timer can have ended that select. Two rounds or more
+// also need the timer to be armed again after it fired.
+func waitForReaderWakeups(t *testing.T, q *readWaitQueue, rounds int) {
+	t.Helper()
+	// Far more than a poll needs, for a loaded host.
+	const bound = 30 * time.Second
+	hasWake := func() bool {
+		q.mu.Lock()
+		defer q.mu.Unlock()
+		return q.wake != nil
+	}
+	waitFor(t, bound, "the reader to fetch its wake channel", hasWake)
+	for range rounds {
+		q.mu.Lock()
+		q.wake = nil
+		q.mu.Unlock()
+		waitFor(t, bound, "the poll to wake the reader parked in readWait", hasWake)
+	}
+}
+
 // TestAudit_RLockContext_ParkedReaderSeesCloseNotStaleState checks the
 // Close interaction of rlockContext: Close takes the guard's write side
 // directly and never signals readWait, so a context-aware reader parked
-// behind it must still be woken (by its poll) once Close releases the guard,
-// and must return ErrClosed rather than run against the closed state machine.
+// behind it must be woken by its poll, and once Close has released the guard
+// it must return ErrClosed rather than run against the closed state machine.
+// Close gets the guard only after the poll has woken the reader twice.
 // Both read entry points are covered.
 func TestAudit_RLockContext_ParkedReaderSeesCloseNotStaleState(t *testing.T) {
 	for _, tc := range []struct {
@@ -119,7 +149,12 @@ func TestAudit_RLockContext_ParkedReaderSeesCloseNotStaleState(t *testing.T) {
 			waitFor(t, 2*time.Second, "the reader to register in readWait", func() bool {
 				return s.readWait.waiters.Load() > 0
 			})
-			// Let Close go on. Nothing signals readWait here.
+			// Registered does not mean parked: the reader may still stand
+			// before its first retry, which would succeed once Close is done.
+			// Hold Close back until the poll has woken the reader twice;
+			// nothing signals readWait here and ctx stays alive.
+			waitForReaderWakeups(t, &s.readWait, 2)
+			// Let Close go on. It does not signal readWait either.
 			s.readGuard.RUnlock()
 
 			select {
