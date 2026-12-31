@@ -31,11 +31,12 @@ import (
 //	etcd/raft   Step:                     canVote includes
 //	                                      (m.Type == MsgPreVote && m.Term > r.Term)
 //
-// handleVoteRequest computes the pre-vote grant as `logOK && !leaderActive &&
-// msg.Term > r.term`. step() rejects msg.Term < r.term before it gets here, so
-// the term comparison decides exactly msg.Term == r.term: without it a
-// pre-candidate at term T-1 prospecting for T would be granted by a replica
-// already AT term T which has already cast its real vote for someone else in T.
+// The term check this fixture exercises is the `msg.Term > r.term` clause of the
+// pre-vote condition in handleVoteRequest. step() rejects msg.Term < r.term
+// before it gets here, so the term comparison decides exactly
+// msg.Term == r.term: without it a pre-candidate at term T-1 prospecting for T
+// would be granted by a replica already AT term T which has already cast its
+// real vote for someone else in T.
 //
 // That would cost liveness, not safety — a pre-vote is not a vote, and the real
 // RequestVote that follows is still refused by the already-voted replica — but

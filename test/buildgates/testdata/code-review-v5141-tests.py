@@ -1,5 +1,5 @@
 """code-review-v5141-tests.py -- the regression tests for code-review.yml
-v5.14.1 (owner order 2026-11-30: "Require merge queue" on every main
+v5.14.1 ("Require merge queue" on every main
 ruleset): the step `Re-arm auto-merge on the approved head` works with and
 without a merge queue on the base branch.
 
@@ -150,7 +150,7 @@ def body(log, name):
 check(re.match(r"# code-review-template: v5\.(14\.([1-9]|\d\d+)|(1[5-9]|[2-9]\d)\.\d+) ", SRC) is not None,
       "V1 line 1 is v5.14.1 or later")
 head = SRC.split("\njobs:\n", 1)[0] + "\n" + CHANGELOG
-check('\n# v5.14.1 (2026-12-01, owner order: "Require merge queue" on every main' in head,
+check('\n# v5.14.1 (2026-12-01)' in head and 'MERGE QUEUE' in head.split('\n# v5.14.1 (', 1)[1].split('\n# v5.14.0 (', 1)[0].replace('\n# ', ' '),
       "V2 the header has the v5.14.1 entry")
 
 # S

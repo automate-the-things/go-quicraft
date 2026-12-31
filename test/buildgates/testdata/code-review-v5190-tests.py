@@ -1,5 +1,4 @@
-"""Tests for code-review v5.19.0 (Tenant Agent 02:09Z 12-09, owner rulings
-1876 item 492 and 1878: no codex runner; the Tenant review blockers B1-B4)
+"""Tests for code-review v5.19.0 (no codex runner; the review blockers B1-B4)
 and code-review-claude.yml v1.2.0.
 
 Behavioural: the `runner` probe, the `norunner` step, each job's approval_of
@@ -14,7 +13,7 @@ from the workflow env. Text checks cover the wiring only.
   B1 one decision: the three approval_of copies (the folded gate, the hosted
      gate, the queue job) and norunner each call cr_head_approval and agree on
      one case table; on a sensitive path an approval passes only beside the
-     Tenant's approval of THAT head, matched by user id and type Bot, never by
+     second approver's approval of THAT head, matched by user id and type Bot, never by
      login; a file list not read in full is sensitive
   B2 cr_sensitive classes every line of code-review-v5190-paths.txt (real
      paths from the go-luks2, go-qrdb and go-quicbaas trees, the go-xkms
@@ -38,7 +37,7 @@ from the workflow env. Text checks cover the wiring only.
      a hosted `Code Review (codex)` job corroborates it
 
 GitHub's review API returns each review's user as a simple user ({login, id,
-type, ...}); it names no App. The Tenant is its App's bot account, user id
+type, ...}); it names no App. The second approver is an App's bot account, user id
 TENANT_APPROVER_ID, type Bot.
 
 Run: python3 -I software/templates/github-actions/testdata/code-review-v5190-tests.py
@@ -118,7 +117,7 @@ for k in ("REVIEW_TIER", "REVIEW_LARGE_FILES"):
     m = re.search(rf"^  {k}: '(.*)'$", WF, re.M)
     if m:
         V520[k] = m.group(1).replace("''", "'")
-V520.update({"SCOPE_RESULT": "success", "GITHUB_REPOSITORY": "o/r", "CLAUDE_DEEP_MODEL": "claude-opus-5-5",
+V520.update({"SCOPE_RESULT": "success", "GITHUB_REPOSITORY": "o/r", "CLAUDE_DEEP_MODEL": "claude-opus-5-6",
              "SCOPE": json.dumps({"skip": "false", "code": "true", "row": "true", "trusted": "true", "deps": "false", "config": "false"})})
 check("W the probe, the guard, CODEX_ATTEMPT_JQ and the head approval's env are read",
       all([PROBE, GUARD, ATTEMPT_JQ, REPO_SH] + list(HEAD.values())))
@@ -257,7 +256,7 @@ r = subprocess.run(["jq", "-c", HEAD["HEAD_APPROVAL_JQ"] + "cr_sensitive"], inpu
                    env={k: v for k, v in {**os.environ, **HEAD}.items() if k != "SENSITIVE_REPO_PATHS"})
 check("B2 an unread repository list fails", r.returncode != 0 and "unread" in r.stderr, r.stdout + r.stderr)
 
-# The seed lists: each repository's Tenant-named paths are sensitive under its own list.
+# The seed lists: each repository's listed paths are sensitive under its own list.
 SEEDS = HERE.parent / "sensitive-paths"
 seed_cases = {
     "go-luks2": ["internal/areacipher/xts.go", "internal/af/af.go", "internal/header/header.go", "internal/dm/dm.go"],
@@ -269,7 +268,7 @@ seed_cases = {
     "go-qrdb": ["pkg/tenant/t.go", "pkg/user/u.go"],
     "go-quicbaas": ["pkg/iam/iam.go", "api/proto/iam/iam.proto", "pkg/tenantctx/ctx.go"],
 }
-# v5.20.0: a repository's copy has no handbook seed directory; it reads its own list,
+# v5.20.0: a repository's copy has no seed directory; it reads its own list,
 # .github/sensitive-paths beside .github/workflows/, and checks its own case when the
 # list above names the repository (GITHUB_REPOSITORY, else the checkout's directory name).
 LOCAL_SEED = WORKFLOW.parent.parent / "sensitive-paths"
@@ -308,7 +307,7 @@ check("B2 a list file that cannot be read fails", rc == 9, log)
 
 SHA, OLD = "a" * 40, "b" * 40
 REV, TEN = "codex-bot", "automatethethings-agent[bot]"
-# The Tenant as the review API names it: its App's bot account (B1).
+# The second approver as the review API names it: an App's bot account (B1).
 TENANT = {"login": TEN, "id": int(HEAD["TENANT_APPROVER_ID"] or 0), "type": "Bot"}
 GPU_BODY = f"<!-- codex-review:verdict head={SHA} round=1 -->\n<!-- opencode-review:verdict head={SHA} -->\nok"
 
@@ -361,6 +360,8 @@ def posts(calls):
     return [c for c in calls if c["m"] == "POST" and not note(c) and "/statuses/" not in c["p"]]  # v5.21.0: nor the Code Review status
 
 
+# v5.26.2: norunner ends green once Claude's round is dispatched, and says that this is no approval.
+WAITS = "WAITING FOR A REVIEW, this is not an approval"
 # B1 (norunner): the head approval, as the gates and the queue job decide it.
 SENS = ("pkg/auth/x.go",)
 rc, log, _, calls = guard([review(REV, "APPROVED")])
@@ -389,8 +390,9 @@ rc, log, _, _ = guard([review(REV, "APPROVED"), review("automatethethings-agent"
 check("B1 norunner: a look-alike login does not count", rc == 3, log)
 rc, log, _, _ = guard([review(REV, "APPROVED"), review("other-bot", "APPROVED", i=2)], files=SENS)
 check("B1 norunner: no other approver stands in for the Tenant", rc == 3, log)
-rc, log, _, _ = guard([tenant()], files=SENS)
-check("B1 norunner: the Tenant's approval alone is no approval", rc == 3, log)
+rc, log, _, calls = guard([tenant()], files=SENS)
+check("B1 norunner: the second approver's approval alone is no approval: it waits",
+      rc == 0 and WAITS in log and bool(posts(calls)), log)
 rc, log, _, _ = guard([review(REV, "APPROVED")], files=(".github/workflows/ci.yml",))
 check("B1 norunner: a workflow file is sensitive", rc == 3 and "sensitive path" in log, log)
 rc, log, _, _ = guard([review(REV, "APPROVED")], files=("a.go", "b.go"))
@@ -403,12 +405,15 @@ check("N a standing allowlisted change request fails", rc == 3 and "requested ch
 rc, log, _, _ = guard([review(REV, "APPROVED"), review("other-bot", "CHANGES_REQUESTED", OLD, 2) | {"dismissed": True}])
 check("N a dismissed change request does not stand", rc == 0, log)
 # B4 (norunner): a GPU-marked reviewer approval approves nothing.
-rc, log, _, _ = guard([review(REV, "APPROVED", body=GPU_BODY)])
-check("B4 norunner: a GPU-marked Codex approval does not pass", rc == 3, log)
-rc, log, _, _ = guard([review(REV, "APPROVED", body=GPU_BODY), tenant()], files=SENS)
-check("B4 norunner: a GPU-marked Codex approval does not pass beside the Tenant's either", rc == 3, log)
-rc, log, _, _ = guard([review(REV, "APPROVED", i=1), review(REV, "APPROVED", body=GPU_BODY, i=3)])
-check("B4 norunner: a later GPU-marked approval stands as Codex's verdict, approving nothing", rc == 3, log)
+rc, log, _, calls = guard([review(REV, "APPROVED", body=GPU_BODY)])
+check("B4 norunner: a GPU-marked Codex approval does not pass: it waits",
+      rc == 0 and WAITS in log and bool(posts(calls)), log)
+rc, log, _, calls = guard([review(REV, "APPROVED", body=GPU_BODY), tenant()], files=SENS)
+check("B4 norunner: a GPU-marked Codex approval does not pass beside the second approver's either: it waits",
+      rc == 0 and WAITS in log and bool(posts(calls)), log)
+rc, log, _, calls = guard([review(REV, "APPROVED", i=1), review(REV, "APPROVED", body=GPU_BODY, i=3)])
+check("B4 norunner: a later GPU-marked approval stands as Codex's verdict, approving nothing: it waits",
+      rc == 0 and WAITS in log and bool(posts(calls)), log)
 
 # B1/B4 (the gates and the queue job): each job's approval_of, run as written.
 COPIES = {}
@@ -482,12 +487,14 @@ check("N the needs-owner hold fails", rc == 3 and "needs-owner" in log, log)
 rc, log, _, _ = guard([review(REV, "APPROVED")], head={"sha": OLD})
 check("N a moved head fails", rc == 3 and "moved off" in log, log)
 
-# v5.21.0 (Tenant): a push starts the round, and no label is needed for one; an edit is no round event.
+# v5.26.2: a round that went to Claude ends green and waiting (only the gate is required); a
+# round that did not start ends red.
+# v5.21.0: a push starts the round, and no label is needed for one; an edit is no round event.
 rc, log, _, calls = guard([])
-check("N no approval on a push starts the round (v5.21.0)", rc == 3 and [c["p"] for c in posts(calls)] ==
+check("N no approval on a push starts the round (v5.21.0) and waits", rc == 0 and "WAITING FOR A REVIEW, this is not an approval" in log and "::error::" not in log and [c["p"] for c in posts(calls)] ==
       ["/issues/9/comments", "/actions/workflows/code-review-claude.yml/dispatches"], log)
 rc, log, _, calls = guard([], action="ready_for_review", labels=[{"name": "task:ready"}])
-check("N no approval without code-review starts the round (v5.21.0: no label needed)", rc == 3 and [c["p"] for c in posts(calls)] ==
+check("N no approval without code-review starts the round (v5.21.0: no label needed)", rc == 0 and [c["p"] for c in posts(calls)] ==
       ["/issues/9/comments", "/actions/workflows/code-review-claude.yml/dispatches"], log)
 rc, log, _, calls = guard([], action="edited")
 check("N no approval on an edit fails and starts nothing", rc == 3 and not posts(calls), log)
@@ -495,8 +502,8 @@ rc, log, _, calls = guard([], action="ready_for_review", ci="failure")
 check("N CI Gate not green fails [ci-gate] and starts nothing", rc == 3 and "[ci-gate]" in log and not posts(calls), log)
 rc, log, _, calls = guard([], action="labeled", label="code-review")
 p = posts(calls)
-check("N a round event posts the marker and dispatches the Claude review, then fails",
-      rc == 3 and [c["p"] for c in p] == ["/issues/9/comments", "/actions/workflows/code-review-claude.yml/dispatches"],
+check("N a round event posts the marker and dispatches the Claude review, then waits",
+      rc == 0 and [c["p"] for c in p] == ["/issues/9/comments", "/actions/workflows/code-review-claude.yml/dispatches"],
       log + str(p))
 if len(p) == 2:
     body = json.loads(p[0]["d"])["body"]
@@ -508,13 +515,13 @@ if len(p) == 2:
 marker = {"id": 1, "user": {"login": "github-actions[bot]"},
           "body": f"<!-- codex-review:unavailable head={SHA} round=1 tier=deep -->\n"}
 rc, log, _, calls = guard([], action="ready_for_review", comments=[marker])
-check("N a posted marker is not posted again", rc == 3 and [c["p"] for c in posts(calls)] ==
+check("N a posted marker is not posted again", rc == 0 and [c["p"] for c in posts(calls)] ==
       ["/actions/workflows/code-review-claude.yml/dispatches"], log)
 rc, log, _, calls = guard([], action="ready_for_review", twins=[(601, "running")])
 check("N a twin on a codex runner decides: nothing starts", rc == 3 and not posts(calls), log)
 rc, log, _, calls = guard([], action="ready_for_review", twins=[(602, "waiting")])
 check("N a twin waiting for the runner is cancelled",
-      rc == 3 and "/actions/runs/602/cancel" in [c["p"] for c in posts(calls)], log)
+      rc == 0 and "/actions/runs/602/cancel" in [c["p"] for c in posts(calls)], log)
 
 # B3: code-review-claude.yml's wait step, run as written against stubbed reads.
 WAIT_JOB = job("wait", CLL)
@@ -571,6 +578,9 @@ check("B3 a marker beside its pull_request_target code-review.yml run on the def
       st == "unavailable" and "CLAUDE_REVIEW_SOCKET" in log, f"{st} {log[-400:]}")
 st, log, _ = wait([backing(path=".github/workflows/code-review.yml@refs/heads/main")])
 check("B3 the run path pinned to the default branch is taken", st == "unavailable", f"{st} {log[-300:]}")
+for concl in ("failure", "success"):
+    st, log, _ = wait([backing(conclusion=concl)], jobs=[dict(GUARD_JOB, name="Code Review (claude route)", conclusion=concl)])
+    check(f"B3 the Claude route's job is taken when it ended {concl} (code-review-claude.yml v1.3.15)", st == "unavailable", f"{st} {log[-300:]}")
 for case, kw in (("a pull_request run", {"runs": [backing(event="pull_request")]}),
                  ("a workflow_dispatch run", {"runs": [backing(event="workflow_dispatch")]}),
                  ("another workflow path", {"runs": [backing(path=".github/workflows/x.yml")]}),
@@ -580,11 +590,12 @@ for case, kw in (("a pull_request run", {"runs": [backing(event="pull_request")]
                  ("a fork's run", {"runs": [backing(head_repository={"full_name": "x/r"})]}),
                  ("a codex-labelled job", {"runs": [backing()], "jobs": [dict(GUARD_JOB, labels=["codex"])]}),
                  ("a job that succeeded", {"runs": [backing()], "jobs": [dict(GUARD_JOB, conclusion="success")]}),
+                 ("a Claude route job that was skipped", {"runs": [backing()], "jobs": [dict(GUARD_JOB, name="Code Review (claude route)", conclusion="skipped")]}),
                  ("no run", {"runs": []})):
     st, log, _ = wait(**kw)
     check(f"B3 a github-actions[bot] marker beside {case} stops on the marker",
           st == "stop" and "is github-actions[bot]'s" in log, f"{st} {log[-300:]}")
-# B5 (code-review-claude.yml v1.2.1, Tenant review of #244 09:05Z 12-09): a
+# B5 (code-review-claude.yml v1.2.1): a
 # retargeted PR, a PR into another base, or a PR that is not the only one from
 # its head branch is REFUSED (state=refused, the reason in why), which the
 # finish job posts on the PR; a sibling's timeline is never needed.
@@ -607,7 +618,7 @@ for case, kw in (("a PR into another base", {"runs": [backing(display_title=f"Co
     st, log, _ = wait(**kw)
     check(f"B5 a github-actions[bot] marker beside {case} is refused, said for the PR",
           st == "refused" and "is github-actions[bot]'s" in log, f"{st} {log[-300:]}")
-# v1.3.6 (Tenant): B5 counts the OPEN PRs from the head branch; a closed one never blocks the open PR.
+# v1.3.6: B5 counts the OPEN PRs from the head branch; a closed one never blocks the open PR.
 for case, sib in (("a closed PR from the head branch into another base",
                    [{"number": 8, "base": {"ref": "dev"}, "state": "closed"}, {"number": 9, "base": {"ref": "main"}}]),
                   ("a closed PR from the head branch into the same base",
@@ -650,16 +661,16 @@ check("C code-review-claude.yml is v1.2.1 or later", re.match(r"# code-review-cl
 FIN = job("finish", CLL)
 check("B5 the finish job posts a refused wait as the error comment",
       'success:refused) report "${WAIT_WHY:-' in FIN and 'gh_api POST "/issues/$PR_NUM/comments"' in FIN
-      and "needs.wait.outputs.state != 'stop'" not in FIN and re.search(r"permissions:\n      actions: write\n      pull-requests: write[^\n]*\n    timeout", FIN) is not None)
+      and "needs.wait.outputs.state != 'stop'" not in FIN and re.search(r"permissions:\n      actions: write\n(?:      statuses: read[^\n]*\n)?      pull-requests: write[^\n]*\n    timeout", FIN) is not None)
 check("B5 the wait job stays read-only", "write" not in re.search(r"permissions:\n((?:      .*\n)+)", WAIT_JOB).group(1))
 check("C the marker reader takes github-actions[bot]", 'github-actions[bot]' in CLL)
 check("C a github-actions[bot] marker needs a hosted Code Review (codex) job on the head",
       re.search(r'Code Review \(codex\)".*?index\("codex"\)\) == null', CLL, re.S) is not None)
 
 # B1 (the config-only class, v5.14.7): every .github path is sensitive, so a
-# config-only change passes without a Codex round only on the Tenant's
+# config-only change passes without a Codex round only on the second approver's
 # approval of its head (cr_tenant_ok); an allow-listed approver alone no longer
-# stands in for the Tenant. Each job's config-only reader, run as written.
+# stands in for the second approver. Each job's config-only reader, run as written.
 CO = {}
 for name in ("review", "gate", "queue"):
     m = re.search(r"^ +co_get\(\) \{.*?\n +# End of the config-only reader\.\n", job(name), re.S | re.M)

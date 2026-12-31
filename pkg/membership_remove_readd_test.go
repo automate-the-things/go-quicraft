@@ -96,20 +96,23 @@ func (c *removeReaddCluster) leader() (uint64, *Host) {
 }
 
 // propose commits one entry through whichever replica leads, retrying across
-// an election.
-func (c *removeReaddCluster) propose(tag string) {
+// an election, and returns the replica that completed it.
+func (c *removeReaddCluster) propose(tag string) uint64 {
 	c.t.Helper()
+	var id uint64
 	var lastErr error
 	if waitUntil(20*time.Second, func() bool {
-		_, h := c.leader()
+		var h *Host
+		id, h = c.leader()
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		_, lastErr = h.SyncPropose(ctx, removeReaddShard, []byte(tag))
 		return lastErr == nil
 	}) {
-		return
+		return id
 	}
 	c.t.Fatalf("proposal %q never committed: %v", tag, lastErr)
+	return 0
 }
 
 func (c *removeReaddCluster) lastApplied(replicaID uint64) (uint64, error) {
@@ -132,18 +135,18 @@ func (c *removeReaddCluster) mustLastApplied(replicaID uint64) uint64 {
 }
 
 // checkRemovedNotPast fails the test unless the removed replica reports a
-// LastApplied at or below removalApplied, or ErrShardNotFound because its
-// node has stopped.
-func (c *removeReaddCluster) checkRemovedNotPast(removed, removalApplied uint64, when string) {
+// LastApplied at or below bound, or ErrShardNotFound because its node has
+// stopped.
+func (c *removeReaddCluster) checkRemovedNotPast(removed, bound uint64, when string) {
 	c.t.Helper()
 	got, err := c.lastApplied(removed)
 	switch {
 	case errors.Is(err, ErrShardNotFound):
 	case err != nil:
 		c.t.Fatalf("ShardInfo(removed replica %d) %s: %v", removed, when, err)
-	case got > removalApplied:
-		c.t.Fatalf("removed replica %d applied index %d %s, past the removal at %d",
-			removed, got, when, removalApplied)
+	case got > bound:
+		c.t.Fatalf("removed replica %d applied index %d %s, past the bound %d read after its removal",
+			removed, got, when, bound)
 	}
 }
 
@@ -224,14 +227,6 @@ func TestRemoveReadd_RemovedReplicaStopsServingAndItsIDCannotBeAddedBack(t *test
 	if len(m.Nodes) != 2 {
 		t.Fatalf("membership has %d voters after the removal, want 2: %v", len(m.Nodes), m.Nodes)
 	}
-	// The remove returns only after the replica that accepted it has applied
-	// it, so that replica's LastApplied covers the removal; the removed
-	// replica may apply at most that far.
-	removalApplied := c.mustLastApplied(accepter)
-
-	for i := range 3 {
-		c.propose(fmt.Sprintf("between-%d", i))
-	}
 	survivors := make([]uint64, 0, 2)
 	for id := uint64(1); id <= 3; id++ {
 		if id != removed {
@@ -240,28 +235,88 @@ func TestRemoveReadd_RemovedReplicaStopsServingAndItsIDCannotBeAddedBack(t *test
 	}
 	if !waitUntil(10*time.Second, func() bool {
 		for _, id := range survivors {
-			if c.mustLastApplied(id) <= removalApplied {
+			local, err := c.hosts[id-1].ShardMembership(removeReaddShard)
+			if err != nil {
+				t.Fatalf("ShardMembership(replica %d): %v", id, err)
+			}
+			if _, ok := local.Removed[removed]; !ok {
 				return false
 			}
 		}
 		return true
 	}) {
-		t.Fatalf("the remaining replicas did not apply past the removal at %d", removalApplied)
+		t.Fatalf("the remaining replicas %v did not both apply the removal of %d", survivors, removed)
 	}
-	c.checkRemovedNotPast(removed, removalApplied, "while the survivors advanced")
+	// The removed replica may lead until it learns that its removal committed.
+	// Once both others applied this marker, it cannot win a vote without it; if
+	// it has the marker, it led it and stepped down on committing its removal.
+	via := c.propose("bound")
+	// The waits above have limits of their own and can outlast ctx, so the
+	// retries get a deadline that starts here.
+	markerCtx, markerCancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer markerCancel()
+	for via == removed {
+		if markerCtx.Err() != nil {
+			t.Fatalf("removed replica %d still completes proposals: %v", removed, markerCtx.Err())
+		}
+		via = c.propose("bound")
+	}
+	bound := c.mustLastApplied(via)
+	if !waitUntil(10*time.Second, func() bool {
+		for _, id := range survivors {
+			if c.mustLastApplied(id) < bound {
+				return false
+			}
+		}
+		return true
+	}) {
+		t.Fatalf("the remaining replicas did not apply up to the bound %d", bound)
+	}
 
-	_, lh = c.leader()
-	err := lh.SyncRequestAddNode(ctx, removeReaddShard, removed, c.addrs[removed], 0)
+	for i := range 3 {
+		c.propose(fmt.Sprintf("between-%d", i))
+	}
+	if !waitUntil(10*time.Second, func() bool {
+		for _, id := range survivors {
+			if c.mustLastApplied(id) <= bound {
+				return false
+			}
+		}
+		return true
+	}) {
+		t.Fatalf("the remaining replicas did not apply past the bound %d", bound)
+	}
+	c.checkRemovedNotPast(removed, bound, "while the survivors advanced")
+
+	// The waits since the removal can outlast ctx, and an ended context would
+	// hide ErrNodeRemoved behind a timeout: the re-add phase has its own.
+	readdCtx, readdCancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer readdCancel()
+	// The removed replica may still report itself as leader: ask a remaining
+	// one, and re-resolve the leader on a not-leader answer.
+	var err error
+	for {
+		var id uint64
+		id, lh = c.leader()
+		err = ErrNotLeader
+		if id != removed {
+			err = lh.SyncRequestAddNode(readdCtx, removeReaddShard, removed, c.addrs[removed], 0)
+		}
+		if !errors.Is(err, ErrNotLeader) || readdCtx.Err() != nil {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 	if !errors.Is(err, ErrNodeRemoved) {
 		t.Fatalf("SyncRequestAddNode(%d) after its removal = %v, want ErrNodeRemoved", removed, err)
 	}
 
-	m = c.membership(ctx)
+	m = c.membership(readdCtx)
 	if _, ok := m.Nodes[removed]; ok {
 		t.Fatalf("refused add still put replica %d back in the membership: %v", removed, m.Nodes)
 	}
 	for i := range 3 {
 		c.propose(fmt.Sprintf("after-%d", i))
 	}
-	c.checkRemovedNotPast(removed, removalApplied, "after the refused add")
+	c.checkRemovedNotPast(removed, bound, "after the refused add")
 }

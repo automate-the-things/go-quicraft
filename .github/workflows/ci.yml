@@ -1,12 +1,22 @@
-# ci-template: v1.91.1 — canonical CI for all first-party Go repos.
+# ci-template: v1.91.2 — canonical CI for all first-party Go repos.
+# v1.91.2 (2026-12-30): on a self-hosted runner a run uses image tags of its
+# own, <image>-r<run id>-<attempt> (CI_IMAGE_RUN_TAG; ci-image-once.sh v3
+# `tag`). The name `make -s toolchain-image` or `make -s it-image` prints is
+# the same for every run on a host, and a main or merge_group job took it off
+# an image another run was about to start a container by; that run then failed,
+# or built the image through a Make prerequisite, outside the build lock. The
+# shared name is now a cache, set only under the build lock. Every image
+# `make` builds or runs is named on its command line (TOOLCHAIN_IMAGE=,
+# IT_IMAGE=): the Makefile must not `override` them. The Lease steps take the
+# image lock, in the soak job too, and the lease carries the label
+# ci.run-image, by which reap-stale-ci-stacks.sh v8 knows a run tag in use.
+# Takes ci-image-once.sh v3 and ci-image-cache.sh v13 with it.
 # v1.91.1 (2026-12-29): two jobs that set one image tag at the same moment:
 # the one that lost built an image main had already published, and could take
 # the tag off an image that another job of the run was about to use
 # (ci-image-cache.sh v11, ci-image-once.sh v2). A pulled image is now this
 # run's image, like a built one. reap-stale-ci-stacks.sh v7: a stale image lock
 # that cannot be removed is tried once a second, and the reason is printed.
-# LOCAL: the Lease steps of this file take no image lock, so that part of the
-# template's change is in the reaper only.
 # v1.91.0 (2026-12-29): an image is built once per run on each self-hosted
 # host. The hand-over of v1.85.0 is for hosted jobs, so every self-hosted job
 # built the image itself: the test jobs of one merge group built one 10 GB
@@ -855,6 +865,7 @@ permissions:
   contents: read
 
 env:
+  CI_IMAGE_RUN_TAG: "1"       # v1.91.2: a run's images carry its own tag on a pool host
   COVERAGE_THRESHOLD: 90      # CUSTOMIZE: per testing-guidelines.md
   # CUSTOMIZE (v1.9.2): the repo's full build-tag set, SPACE separated — the go
   # tool's own form. Leave EMPTY if no package is tag-gated. Every analysis step
@@ -893,7 +904,7 @@ env:
   # in a repo that embeds or generates from docs/ (go:embed, OpenAPI, protos).
   DOCS_ONLY_PATTERN: '(\.md$|^docs/)'
   # LOCAL (#1250): markdown a _test.go reads is not docs-only (pkg/metrics_documented_test.go, contrib/dragonboat/readme_table_test.go).
-  DOCS_TESTED_PATTERN: '(^docs/observability/|^docs/multi-group-host/api\.md$|^docs/threat-model\.md$|^contrib/dragonboat/README\.md$)'
+  DOCS_TESTED_PATTERN: '(^docs/observability/|^docs/multi-group-host/api\.md$|^docs/quic-transport/engineering\.md$|^docs/threat-model\.md$|^contrib/dragonboat/README\.md$)'
   # v1.86.0 (ruling 1926: ONE template update with every optimisation):
   # scoped pull-request CI. Everything below acts on a pull_request run under
   # the merge queue (CI_MERGE_QUEUE `true`) only; the merge_group run, a push
@@ -932,7 +943,7 @@ env:
   # change selects every package, beyond the always-all set: files a test
   # reads at run time outside its own package (fixtures, schema, config).
   # LOCAL (go-quicraft): DOCS_TESTED_PATTERN's markdown, which tests read.
-  CI_AFFECTED_ALL_PATTERN: '(^docs/observability/|^docs/multi-group-host/api\.md$|^docs/threat-model\.md$|^contrib/dragonboat/README\.md$)'
+  CI_AFFECTED_ALL_PATTERN: '(^docs/observability/|^docs/multi-group-host/api\.md$|^docs/quic-transport/engineering\.md$|^docs/threat-model\.md$|^contrib/dragonboat/README\.md$)'
   # CI_IT_SHARDS: `shard=regex` lines; a shard runs on a scoped PR when a
   # selected package's directory matches its regex (list the service's
   # packages AND the shard's own test package directories; a test package
@@ -964,7 +975,7 @@ env:
   # rest of docs/, changelog.d/, assets/ and the root *.md files, which no
   # code job reads (the releasability test, which reads every tracked file,
   # runs in the lint job on such a PR). A new top-level code path is added here.
-  CODE_PATTERN: '^(\.|LICENSE$|Makefile$|VERSION$|build/|contrib/|go\.(mod|sum)$|pkg/|scripts/|test/|tools/|docs/observability/|docs/multi-group-host/api\.md$|docs/threat-model\.md$)|\.(go|mod|sum|c|h|s|proto|sh|mk)$|(^|/)(Makefile|Dockerfile[^/]*)$'
+  CODE_PATTERN: '^(\.|LICENSE$|Makefile$|VERSION$|build/|contrib/|go\.(mod|sum)$|pkg/|scripts/|test/|tools/|docs/observability/|docs/multi-group-host/api\.md$|docs/quic-transport/engineering\.md$|docs/threat-model\.md$)|\.(go|mod|sum|c|h|s|proto|sh|mk)$|(^|/)(Makefile|Dockerfile[^/]*)$'
   CLUSTERPROOF_PATTERN: '^(pkg/internal/raft/|pkg/logdb/|pkg/internal/transport/|pkg/proto/|pkg/wireswitch|test/clusterproof/|test/upgrade/)'
   # LOCAL (#1465): a PR runs the mixed-version test (make ci-nextwire) only
   # when a changed file matches: the transport, the wire protocol, the wire
@@ -3374,7 +3385,7 @@ jobs:
           # build step below does not run; a miss builds, as before.
           if scripts/ci-image-cache.sh pull; then
             echo "hit=true" >> "$GITHUB_OUTPUT"
-            echo "TOOLCHAIN_IMAGE=$(make -s toolchain-image)" >> "$GITHUB_ENV"
+            echo "TOOLCHAIN_IMAGE=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")" >> "$GITHUB_ENV"
           else
             echo "::notice title=toolchain-image::no cached toolchain image for this hash; this job builds it"
           fi
@@ -3403,10 +3414,11 @@ jobs:
           if [ -n "${DEVCACHE_GOPROXY:-}" ] && curl -s -o /dev/null --max-time 5 "$DEVCACHE_GOPROXY/"; then
             bp="GO_BUILD_PROXY=$DEVCACHE_GOPROXY|https://proxy.golang.org"
           fi
-          scripts/ci-image-once.sh build --own "$(make -s toolchain-image)" -- \
-            make docker-build-toolchain ${bp:+"$bp"} MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env"
+          tc=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")
+          scripts/ci-image-once.sh build --own "$tc" -- \
+            make docker-build-toolchain ${bp:+"$bp"} MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env" TOOLCHAIN_IMAGE="$tc"
           rm -f "$RUNNER_TEMP/gomodauth.env"
-          echo "TOOLCHAIN_IMAGE=$(make -s toolchain-image)" >> "$GITHUB_ENV"
+          echo "TOOLCHAIN_IMAGE=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")" >> "$GITHUB_ENV"
 
       # Ruling 901: the images the job built or pulled carry no private address in their history or
       # config, checked after the build and before any use, on every runner kind.
@@ -3829,7 +3841,7 @@ jobs:
           # build step below does not run; a miss builds, as before.
           if scripts/ci-image-cache.sh pull; then
             echo "hit=true" >> "$GITHUB_OUTPUT"
-            echo "TOOLCHAIN_IMAGE=$(make -s toolchain-image)" >> "$GITHUB_ENV"
+            echo "TOOLCHAIN_IMAGE=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")" >> "$GITHUB_ENV"
           else
             echo "::notice title=toolchain-image::no cached toolchain image for this hash; this job builds it"
           fi
@@ -3860,10 +3872,11 @@ jobs:
           if [ -n "${DEVCACHE_GOPROXY:-}" ] && curl -s -o /dev/null --max-time 5 "$DEVCACHE_GOPROXY/"; then
             bp="GO_BUILD_PROXY=$DEVCACHE_GOPROXY|https://proxy.golang.org"
           fi
-          scripts/ci-image-once.sh build --own "$(make -s toolchain-image)" -- \
-            make docker-build-toolchain ${bp:+"$bp"} MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env"
+          tc=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")
+          scripts/ci-image-once.sh build --own "$tc" -- \
+            make docker-build-toolchain ${bp:+"$bp"} MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env" TOOLCHAIN_IMAGE="$tc"
           rm -f "$RUNNER_TEMP/gomodauth.env"
-          echo "TOOLCHAIN_IMAGE=$(make -s toolchain-image)" >> "$GITHUB_ENV"
+          echo "TOOLCHAIN_IMAGE=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")" >> "$GITHUB_ENV"
 
       # The images the job built carry no private address in their history or
       # config, checked after the build and before any use, on every runner kind.
@@ -4107,7 +4120,7 @@ jobs:
           # build step below does not run; a miss builds, as before.
           if scripts/ci-image-cache.sh pull; then
             echo "hit=true" >> "$GITHUB_OUTPUT"
-            echo "TOOLCHAIN_IMAGE=$(make -s toolchain-image)" >> "$GITHUB_ENV"
+            echo "TOOLCHAIN_IMAGE=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")" >> "$GITHUB_ENV"
           else
             echo "::notice title=toolchain-image::no cached toolchain image for this hash; this job builds it"
           fi
@@ -4134,10 +4147,11 @@ jobs:
           if [ -n "${DEVCACHE_GOPROXY:-}" ] && curl -s -o /dev/null --max-time 5 "$DEVCACHE_GOPROXY/"; then
             bp="GO_BUILD_PROXY=$DEVCACHE_GOPROXY|https://proxy.golang.org"
           fi
-          scripts/ci-image-once.sh build --own "$(make -s toolchain-image)" -- \
-            make docker-build-toolchain ${bp:+"$bp"} MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env"
+          tc=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")
+          scripts/ci-image-once.sh build --own "$tc" -- \
+            make docker-build-toolchain ${bp:+"$bp"} MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env" TOOLCHAIN_IMAGE="$tc"
           rm -f "$RUNNER_TEMP/gomodauth.env"
-          echo "TOOLCHAIN_IMAGE=$(make -s toolchain-image)" >> "$GITHUB_ENV"
+          echo "TOOLCHAIN_IMAGE=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")" >> "$GITHUB_ENV"
 
       # v1.85.0 (ruling 1906): the hosted Go build, lint and module caches.
       # On a GitHub-hosted runner only, $RUNNER_TEMP/go-cache (gobuild/,
@@ -4405,7 +4419,7 @@ jobs:
           # build step below does not run; a miss builds, as before.
           if scripts/ci-image-cache.sh pull; then
             echo "hit=true" >> "$GITHUB_OUTPUT"
-            echo "TOOLCHAIN_IMAGE=$(make -s toolchain-image)" >> "$GITHUB_ENV"
+            echo "TOOLCHAIN_IMAGE=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")" >> "$GITHUB_ENV"
           else
             echo "::notice title=toolchain-image::no cached toolchain image for this hash; this job builds it"
           fi
@@ -4432,10 +4446,11 @@ jobs:
           if [ -n "${DEVCACHE_GOPROXY:-}" ] && curl -s -o /dev/null --max-time 5 "$DEVCACHE_GOPROXY/"; then
             bp="GO_BUILD_PROXY=$DEVCACHE_GOPROXY|https://proxy.golang.org"
           fi
-          scripts/ci-image-once.sh build --own "$(make -s toolchain-image)" -- \
-            make docker-build-toolchain ${bp:+"$bp"} MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env"
+          tc=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")
+          scripts/ci-image-once.sh build --own "$tc" -- \
+            make docker-build-toolchain ${bp:+"$bp"} MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env" TOOLCHAIN_IMAGE="$tc"
           rm -f "$RUNNER_TEMP/gomodauth.env"
-          echo "TOOLCHAIN_IMAGE=$(make -s toolchain-image)" >> "$GITHUB_ENV"
+          echo "TOOLCHAIN_IMAGE=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")" >> "$GITHUB_ENV"
 
       - name: make coverage-merge (the threshold)
         if: ${{ !cancelled() && env.TOOLCHAIN_IMAGE != '' }}
@@ -4608,7 +4623,7 @@ jobs:
           # build step below does not run; a miss builds, as before.
           if scripts/ci-image-cache.sh pull; then
             echo "hit=true" >> "$GITHUB_OUTPUT"
-            echo "TOOLCHAIN_IMAGE=$(make -s toolchain-image)" >> "$GITHUB_ENV"
+            echo "TOOLCHAIN_IMAGE=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")" >> "$GITHUB_ENV"
           else
             echo "::notice title=toolchain-image::no cached toolchain image for this hash; this job builds it"
           fi
@@ -4635,10 +4650,11 @@ jobs:
           if [ -n "${DEVCACHE_GOPROXY:-}" ] && curl -s -o /dev/null --max-time 5 "$DEVCACHE_GOPROXY/"; then
             bp="GO_BUILD_PROXY=$DEVCACHE_GOPROXY|https://proxy.golang.org"
           fi
-          scripts/ci-image-once.sh build --own "$(make -s toolchain-image)" -- \
-            make docker-build-toolchain ${bp:+"$bp"} MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env"
+          tc=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")
+          scripts/ci-image-once.sh build --own "$tc" -- \
+            make docker-build-toolchain ${bp:+"$bp"} MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env" TOOLCHAIN_IMAGE="$tc"
           rm -f "$RUNNER_TEMP/gomodauth.env"
-          echo "TOOLCHAIN_IMAGE=$(make -s toolchain-image)" >> "$GITHUB_ENV"
+          echo "TOOLCHAIN_IMAGE=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")" >> "$GITHUB_ENV"
 
       # Ruling 901: the images the job built or pulled carry no private address in their history or
       # config, checked after the build and before any use, on every runner kind.
@@ -4834,7 +4850,7 @@ jobs:
           echo "apk_index_sum=$sum" >> "$GITHUB_OUTPUT"
 
       - name: Name the integration image
-        run: echo "IT_IMAGE=$(make -s it-image)" >> "$GITHUB_ENV"
+        run: echo "IT_IMAGE=$(scripts/ci-image-once.sh tag "$(make -s it-image)")" >> "$GITHUB_ENV"
 
       # v1.85.0: main's build of this content hash, read-only.
       - name: Resolve the integration image (v1.85.0)
@@ -4901,7 +4917,7 @@ jobs:
         run: |
           if scripts/ci-image-cache.sh pull; then
             echo "hit=true" >> "$GITHUB_OUTPUT"
-            echo "TOOLCHAIN_IMAGE=$(make -s toolchain-image)" >> "$GITHUB_ENV"
+            echo "TOOLCHAIN_IMAGE=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")" >> "$GITHUB_ENV"
           else
             echo "::notice title=toolchain-image::no cached toolchain image for this hash; this job builds it"
           fi
@@ -4946,11 +4962,18 @@ jobs:
           if [ -n "${DEVCACHE_GOPROXY:-}" ] && curl -s -o /dev/null --max-time 5 "$DEVCACHE_GOPROXY/"; then
             bp="GO_BUILD_PROXY=$DEVCACHE_GOPROXY|https://proxy.golang.org"
           fi
+          # v1.91.2: each image once per run on a self-hosted host, the toolchain
+          # first, so this job and lint do not build it side by side.
+          if [ "$TOOLCHAIN_HIT" != true ]; then
+            tc=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")
+            scripts/ci-image-once.sh build --own "$tc" -- \
+              make docker-build-toolchain ${bp:+"$bp"} MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env" TOOLCHAIN_IMAGE="$tc"
+          fi
           # v1.85.2: the integration image alone (devcontainer.md §6).
           scripts/ci-image-once.sh build --own "$IT_IMAGE" -- \
             make docker-build-it ${bp:+"$bp"} MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env" IT_IMAGE="$IT_IMAGE"
           rm -f "$RUNNER_TEMP/gomodauth.env"
-          echo "TOOLCHAIN_IMAGE=$(make -s toolchain-image)" >> "$GITHUB_ENV"
+          echo "TOOLCHAIN_IMAGE=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")" >> "$GITHUB_ENV"
           echo "IT_BUILT=true" >> "$GITHUB_ENV"
 
       # LOCAL (#1418): a cancelled job is killed before BUILDX_SETUP's EXIT
@@ -5125,7 +5148,7 @@ jobs:
 
       # v1.23: the content-addressed integration image (as in the image job).
       - name: Name the integration image
-        run: echo "IT_IMAGE=$(make -s it-image)" >> "$GITHUB_ENV"
+        run: echo "IT_IMAGE=$(scripts/ci-image-once.sh tag "$(make -s it-image)")" >> "$GITHUB_ENV"
 
       - name: Wait for the freed disk (v1.86.0)
         run: scripts/ci-free-disk.sh wait
@@ -5192,38 +5215,84 @@ jobs:
       # because `docker image rm` refuses an image a container uses. Tear down
       # removes the lease; one a dead job leaves behind is a stale container,
       # which the reap step removes after the job timeout like any other.
-      # The image job built this image on its own runner, so a runner that
-      # has not got it (a cache miss) builds it here first, with the module
-      # credentials as the BuildKit secret, as the image job does. Then the
-      # lease: the step fails without one, so IT_LEASE is always set after it.
+      # An image that is missing here is built once, with the module credentials
+      # as the BuildKit secret, as the image job does; one still missing then
+      # fails the step, so IT_LEASE is always set after it. IT_LEASE_ID is the
+      # leased image's id, which the suite's step tags as IT_IMAGE before it
+      # runs. The lease and the re-tag run under the image lock.
       - name: Lease the integration image
         run: |
-          if ! docker image inspect "$IT_IMAGE" >/dev/null 2>&1; then
+          lease="${CI_STACK_PREFIX}lease-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
+          # v1.25.3: the daemon's image lock, shared with the reaper (v5) and
+          # every re-tag. The next steps source these from image-lock.sh.
+          image_lock() {
+            local lock="${CI_STACK_PREFIX}image-lock" held at t i err said=
+            for ((i = 0; i < 660; i++)); do
+              docker image inspect "$lock:base" >/dev/null 2>&1 ||
+                head -c 1024 /dev/zero | docker import - "$lock:base" >/dev/null 2>&1 || true
+              IMAGE_LOCK_ID=$(docker create --pull never --name "$lock" "$lock:base" true 2>/dev/null) && return 0
+              IMAGE_LOCK_ID=
+              if read -r held at < <(docker inspect -f '{{.Id}} {{.Created}}' "$lock" 2>/dev/null) &&
+                t=$(date -d "$at" +%s 2>/dev/null) && [ $(($(date +%s) - t)) -ge 600 ]; then
+                # v1.91.1: a failed removal says why, once, and waits a second.
+                if err=$(docker rm "$held" 2>&1 >/dev/null); then
+                  echo "removed the stale image lock $lock (created $at)"
+                  continue
+                fi
+                [ -n "$said" ] || echo "::warning::the stale image lock $lock (created $at) could not be removed: $err"
+                said=1
+              fi
+              sleep 1
+            done
+            echo "::error::the image lock $lock was not free within 660 s"
+            return 1
+          }
+          image_unlock() {
+            [ -z "${IMAGE_LOCK_ID:-}" ] || docker rm "$IMAGE_LOCK_ID" >/dev/null 2>&1 || true
+            IMAGE_LOCK_ID=
+          }
+          declare -f image_lock image_unlock > "$RUNNER_TEMP/image-lock.sh"
+          trap image_unlock EXIT
+          take_lease() {
+            id=$(docker image inspect -f '{{.Id}}' "$IT_IMAGE" 2>/dev/null) || return 1
+            docker create --pull never --name "$lease" --label "ci.run-image=$IT_IMAGE" "$id" true >/dev/null || return 1
+            [ "$(docker image inspect -f '{{.Id}}' "$IT_IMAGE" 2>/dev/null)" = "$id" ] && return 0
+            docker rm "$lease" >/dev/null 2>&1 || true
+            return 1
+          }
+          image_lock || exit 1
+          if ! take_lease; then
+            image_unlock
+            echo "integration image $IT_IMAGE is missing or went before its lease; building it once"
             ( umask 077; : > "$RUNNER_TEMP/gomodauth.env"
               for v in GOPRIVATE GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0; do
                 if [ -n "${!v:-}" ]; then printf '%s=%s\n' "$v" "${!v}" >> "$RUNNER_TEMP/gomodauth.env"; fi
               done )
-            # As in the image job: Athens first when the runner sets
-            # DEVCACHE_GOPROXY and the cache answers, then proxy.golang.org.
+            # v1.29.4: Athens first, as in the image job's build step.
             bp=
             if [ -n "${DEVCACHE_GOPROXY:-}" ] && curl -s -o /dev/null --max-time 5 "$DEVCACHE_GOPROXY/"; then
               bp="GO_BUILD_PROXY=$DEVCACHE_GOPROXY|https://proxy.golang.org"
             fi
             rc=0
+            # v1.91.0: once per run on a pool host; the other shards there wait
+            # for the one build and lease it. The integration image alone: this
+            # job never uses the toolchain image.
             scripts/ci-image-once.sh build "$IT_IMAGE" -- \
               make docker-build-it ${bp:+"$bp"} MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env" IT_IMAGE="$IT_IMAGE" || rc=$?
             rm -f "$RUNNER_TEMP/gomodauth.env"
             if [ "$rc" -ne 0 ]; then
-              echo "::error::could not build the integration image $IT_IMAGE (exit $rc)"
+              echo "::error::building the integration image $IT_IMAGE failed (exit $rc)"
               exit "$rc"
             fi
+            image_lock || exit 1
+            if ! take_lease; then
+              echo "::error::the integration image $IT_IMAGE is missing after one rebuild, so this job holds no lease on it"
+              exit 1
+            fi
           fi
-          lease="${CI_STACK_PREFIX}lease-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
-          if ! docker create --name "$lease" "$IT_IMAGE" true >/dev/null; then
-            echo "::error::could not lease the integration image $IT_IMAGE"
-            exit 1
-          fi
+          image_unlock
           echo "IT_LEASE=$lease" >> "$GITHUB_ENV"
+          echo "IT_LEASE_ID=$id" >> "$GITHUB_ENV"
 
       # CUSTOMIZE: host tuning the suite needs goes here, as in the test job.
       # >>> CUSTOMIZE (go-quicraft)
@@ -5239,8 +5308,8 @@ jobs:
       # the suite runs only when it passed.
       - name: Check the integration image carries no private address
         id: it-history
-        if: ${{ !cancelled() && env.IT_IMAGE != '' }}   # v1.85.3: on every runner kind
-        run: scripts/ci-image-history.sh "$IT_IMAGE"
+        if: ${{ !cancelled() && env.IT_LEASE_ID != '' }}   # v1.85.3: on every runner kind
+        run: scripts/ci-image-history.sh "$IT_LEASE_ID"
 
       - name: Write the module credential file
         run: |
@@ -5250,8 +5319,8 @@ jobs:
             if [ -n "${!v:-}" ]; then printf '%s=%s\n' "$v" "${!v}" >> "$RUNNER_TEMP/gomodauth.env"; fi
           done
 
-      # Its docker-build-it finds the tag the lease step found or built and
-      # builds nothing.
+      # Its docker-build-it finds the leased image under the tag this step sets
+      # and builds nothing.
       - name: make integration-test (integration image)
         if: ${{ success() && (runner.environment == 'github-hosted' || steps.it-history.outcome == 'success') }}
         env:
@@ -5259,6 +5328,11 @@ jobs:
           IT_RUN: ${{ matrix.walsync_run }}
           IT_SKIP: ${{ matrix.walsync_skip }}
         run: |
+          . "$RUNNER_TEMP/image-lock.sh"
+          trap image_unlock EXIT
+          image_lock || exit 1
+          docker tag "$IT_LEASE_ID" "$IT_IMAGE"
+          image_unlock
           if [ -n "$WALSYNC_PKGS" ]; then
             echo "integration WAL-sync leg $SHARD: $WALSYNC_PKGS${IT_RUN:+ -run $IT_RUN}${IT_SKIP:+ -skip $IT_SKIP}"
             make integration-test-walsync MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env" IT_PROJECT="$IT_PROJECT" IT_IMAGE="$IT_IMAGE" GO_BUILD_TAGS="$GO_BUILD_TAGS" IT_PKGS="$WALSYNC_PKGS" IT_RUN="$IT_RUN" IT_SKIP="$IT_SKIP"
@@ -5380,7 +5454,7 @@ jobs:
 
       # v1.23: the content-addressed integration image (as in the image job).
       - name: Name the integration image
-        run: echo "IT_IMAGE=$(make -s it-image)" >> "$GITHUB_ENV"
+        run: echo "IT_IMAGE=$(scripts/ci-image-once.sh tag "$(make -s it-image)")" >> "$GITHUB_ENV"
 
       - name: Wait for the freed disk (v1.86.0)
         run: scripts/ci-free-disk.sh wait
@@ -5447,12 +5521,84 @@ jobs:
       # because `docker image rm` refuses an image a container uses. Tear down
       # removes the lease; one a dead job leaves behind is a stale container,
       # which the reap step removes after the job timeout like any other.
+      # An image that is missing here is built once, with the module credentials
+      # as the BuildKit secret, as the image job does; one still missing then
+      # fails the step, so IT_LEASE is always set after it. IT_LEASE_ID is the
+      # leased image's id, which the suite's step tags as IT_IMAGE before it
+      # runs. The lease and the re-tag run under the image lock.
       - name: Lease the integration image
         run: |
-          if docker image inspect "$IT_IMAGE" >/dev/null 2>&1; then
-            lease="${CI_STACK_PREFIX}lease-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
-            docker create --name "$lease" "$IT_IMAGE" true >/dev/null && echo "IT_LEASE=$lease" >> "$GITHUB_ENV"
+          lease="${CI_STACK_PREFIX}lease-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
+          # v1.25.3: the daemon's image lock, shared with the reaper (v5) and
+          # every re-tag. The next steps source these from image-lock.sh.
+          image_lock() {
+            local lock="${CI_STACK_PREFIX}image-lock" held at t i err said=
+            for ((i = 0; i < 660; i++)); do
+              docker image inspect "$lock:base" >/dev/null 2>&1 ||
+                head -c 1024 /dev/zero | docker import - "$lock:base" >/dev/null 2>&1 || true
+              IMAGE_LOCK_ID=$(docker create --pull never --name "$lock" "$lock:base" true 2>/dev/null) && return 0
+              IMAGE_LOCK_ID=
+              if read -r held at < <(docker inspect -f '{{.Id}} {{.Created}}' "$lock" 2>/dev/null) &&
+                t=$(date -d "$at" +%s 2>/dev/null) && [ $(($(date +%s) - t)) -ge 600 ]; then
+                # v1.91.1: a failed removal says why, once, and waits a second.
+                if err=$(docker rm "$held" 2>&1 >/dev/null); then
+                  echo "removed the stale image lock $lock (created $at)"
+                  continue
+                fi
+                [ -n "$said" ] || echo "::warning::the stale image lock $lock (created $at) could not be removed: $err"
+                said=1
+              fi
+              sleep 1
+            done
+            echo "::error::the image lock $lock was not free within 660 s"
+            return 1
+          }
+          image_unlock() {
+            [ -z "${IMAGE_LOCK_ID:-}" ] || docker rm "$IMAGE_LOCK_ID" >/dev/null 2>&1 || true
+            IMAGE_LOCK_ID=
+          }
+          declare -f image_lock image_unlock > "$RUNNER_TEMP/image-lock.sh"
+          trap image_unlock EXIT
+          take_lease() {
+            id=$(docker image inspect -f '{{.Id}}' "$IT_IMAGE" 2>/dev/null) || return 1
+            docker create --pull never --name "$lease" --label "ci.run-image=$IT_IMAGE" "$id" true >/dev/null || return 1
+            [ "$(docker image inspect -f '{{.Id}}' "$IT_IMAGE" 2>/dev/null)" = "$id" ] && return 0
+            docker rm "$lease" >/dev/null 2>&1 || true
+            return 1
+          }
+          image_lock || exit 1
+          if ! take_lease; then
+            image_unlock
+            echo "integration image $IT_IMAGE is missing or went before its lease; building it once"
+            ( umask 077; : > "$RUNNER_TEMP/gomodauth.env"
+              for v in GOPRIVATE GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0; do
+                if [ -n "${!v:-}" ]; then printf '%s=%s\n' "$v" "${!v}" >> "$RUNNER_TEMP/gomodauth.env"; fi
+              done )
+            # v1.29.4: Athens first, as in the image job's build step.
+            bp=
+            if [ -n "${DEVCACHE_GOPROXY:-}" ] && curl -s -o /dev/null --max-time 5 "$DEVCACHE_GOPROXY/"; then
+              bp="GO_BUILD_PROXY=$DEVCACHE_GOPROXY|https://proxy.golang.org"
+            fi
+            rc=0
+            # v1.91.0: once per run on a pool host; the other shards there wait
+            # for the one build and lease it. The integration image alone: this
+            # job never uses the toolchain image.
+            scripts/ci-image-once.sh build "$IT_IMAGE" -- \
+              make docker-build-it ${bp:+"$bp"} MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env" IT_IMAGE="$IT_IMAGE" || rc=$?
+            rm -f "$RUNNER_TEMP/gomodauth.env"
+            if [ "$rc" -ne 0 ]; then
+              echo "::error::building the integration image $IT_IMAGE failed (exit $rc)"
+              exit "$rc"
+            fi
+            image_lock || exit 1
+            if ! take_lease; then
+              echo "::error::the integration image $IT_IMAGE is missing after one rebuild, so this job holds no lease on it"
+              exit 1
+            fi
           fi
+          image_unlock
+          echo "IT_LEASE=$lease" >> "$GITHUB_ENV"
+          echo "IT_LEASE_ID=$id" >> "$GITHUB_ENV"
 
       # CUSTOMIZE: host tuning the suite needs goes here, as in the test job.
       # >>> CUSTOMIZE (go-quicraft)
@@ -5461,6 +5607,12 @@ jobs:
           sudo -n sysctl -w net.core.rmem_max=7340032 net.core.wmem_max=7340032 \
             || echo "::warning::could not raise the UDP buffer limits; quic-go runs with the kernel default"
       # <<< CUSTOMIZE
+
+      # The leased integration image carries no private address in its history
+      # or config, checked before any use, on every runner kind.
+      - name: Check the integration image carries no private address
+        if: ${{ !cancelled() && env.IT_LEASE_ID != '' }}
+        run: scripts/ci-image-history.sh "$IT_LEASE_ID"
 
       - name: Write the module credential file
         run: |
@@ -5472,6 +5624,8 @@ jobs:
 
       - name: Soak (integration suite, looped)
         run: |
+          . "$RUNNER_TEMP/image-lock.sh"
+          trap image_unlock EXIT
           deadline=$(( $(date +%s) + SOAK_MINUTES * 60 ))
           i=0
           while [ "$(date +%s)" -lt "$deadline" ]; do
@@ -5479,6 +5633,9 @@ jobs:
             p="$IT_PROJECT-$i"
             echo "$p" > "$RUNNER_TEMP/soak-project"
             echo "soak iteration $i"
+            image_lock || exit 1
+            docker tag "$IT_LEASE_ID" "$IT_IMAGE"
+            image_unlock
             rc=0
             make "$SOAK_TARGET" MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env" IT_PROJECT="$p" IT_IMAGE="$IT_IMAGE" GO_BUILD_TAGS="$GO_BUILD_TAGS" || rc=$?
             GO_QUICRAFT_IT_IMAGE="$IT_IMAGE" docker compose -f build/docker/devcontainer/compose.yaml -p "$p" down --volumes || true
@@ -5489,6 +5646,12 @@ jobs:
           done
           echo "soak: $i iterations in $SOAK_MINUTES min, all green"
 
+      # LOCAL (#1418): a cancelled job is killed before BUILDX_SETUP's EXIT
+      # trap runs, which leaves the job's BuildKit builder and its state
+      # volume on the host; this step runs on a cancelled job too.
+      - name: Remove the job's BuildKit builders
+        if: always()
+        run: '[ ! -e scripts/ci-buildx-reap.sh ] || scripts/ci-buildx-reap.sh'
       - name: Tear down
         if: always()
         run: |
@@ -5772,7 +5935,7 @@ jobs:
           # build step below does not run; a miss builds, as before.
           if scripts/ci-image-cache.sh pull; then
             echo "hit=true" >> "$GITHUB_OUTPUT"
-            echo "TOOLCHAIN_IMAGE=$(make -s toolchain-image)" >> "$GITHUB_ENV"
+            echo "TOOLCHAIN_IMAGE=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")" >> "$GITHUB_ENV"
           else
             echo "::notice title=toolchain-image::no cached toolchain image for this hash; this job builds it"
           fi
@@ -5799,10 +5962,11 @@ jobs:
           if [ -n "${DEVCACHE_GOPROXY:-}" ] && curl -s -o /dev/null --max-time 5 "$DEVCACHE_GOPROXY/"; then
             bp="GO_BUILD_PROXY=$DEVCACHE_GOPROXY|https://proxy.golang.org"
           fi
-          scripts/ci-image-once.sh build --own "$(make -s toolchain-image)" -- \
-            make docker-build-toolchain ${bp:+"$bp"} MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env"
+          tc=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")
+          scripts/ci-image-once.sh build --own "$tc" -- \
+            make docker-build-toolchain ${bp:+"$bp"} MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env" TOOLCHAIN_IMAGE="$tc"
           rm -f "$RUNNER_TEMP/gomodauth.env"
-          echo "TOOLCHAIN_IMAGE=$(make -s toolchain-image)" >> "$GITHUB_ENV"
+          echo "TOOLCHAIN_IMAGE=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")" >> "$GITHUB_ENV"
 
       # v1.85.0 (ruling 1906): the hosted Go build, lint and module caches.
       # On a GitHub-hosted runner only, $RUNNER_TEMP/go-cache (gobuild/,
@@ -6027,7 +6191,7 @@ jobs:
           # build step below does not run; a miss builds, as before.
           if scripts/ci-image-cache.sh pull; then
             echo "hit=true" >> "$GITHUB_OUTPUT"
-            echo "TOOLCHAIN_IMAGE=$(make -s toolchain-image)" >> "$GITHUB_ENV"
+            echo "TOOLCHAIN_IMAGE=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")" >> "$GITHUB_ENV"
           else
             echo "::notice title=toolchain-image::no cached toolchain image for this hash; this job builds it"
           fi
@@ -6053,10 +6217,11 @@ jobs:
           if [ -n "${DEVCACHE_GOPROXY:-}" ] && curl -s -o /dev/null --max-time 5 "$DEVCACHE_GOPROXY/"; then
             bp="GO_BUILD_PROXY=$DEVCACHE_GOPROXY|https://proxy.golang.org"
           fi
-          scripts/ci-image-once.sh build --own "$(make -s toolchain-image)" -- \
-            make docker-build-toolchain ${bp:+"$bp"} MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env"
+          tc=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")
+          scripts/ci-image-once.sh build --own "$tc" -- \
+            make docker-build-toolchain ${bp:+"$bp"} MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env" TOOLCHAIN_IMAGE="$tc"
           rm -f "$RUNNER_TEMP/gomodauth.env"
-          echo "TOOLCHAIN_IMAGE=$(make -s toolchain-image)" >> "$GITHUB_ENV"
+          echo "TOOLCHAIN_IMAGE=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")" >> "$GITHUB_ENV"
 
       # v1.85.0 (ruling 1906): the hosted Go build, lint and module caches.
       # On a GitHub-hosted runner only, $RUNNER_TEMP/go-cache (gobuild/,
@@ -6347,7 +6512,7 @@ jobs:
           # build step below does not run; a miss builds, as before.
           if scripts/ci-image-cache.sh pull; then
             echo "hit=true" >> "$GITHUB_OUTPUT"
-            echo "TOOLCHAIN_IMAGE=$(make -s toolchain-image)" >> "$GITHUB_ENV"
+            echo "TOOLCHAIN_IMAGE=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")" >> "$GITHUB_ENV"
           else
             echo "::notice title=toolchain-image::no cached toolchain image for this hash; this job builds it"
           fi
@@ -6374,10 +6539,11 @@ jobs:
           if [ -n "${DEVCACHE_GOPROXY:-}" ] && curl -s -o /dev/null --max-time 5 "$DEVCACHE_GOPROXY/"; then
             bp="GO_BUILD_PROXY=$DEVCACHE_GOPROXY|https://proxy.golang.org"
           fi
-          scripts/ci-image-once.sh build --own "$(make -s toolchain-image)" -- \
-            make docker-build-toolchain ${bp:+"$bp"} MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env"
+          tc=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")
+          scripts/ci-image-once.sh build --own "$tc" -- \
+            make docker-build-toolchain ${bp:+"$bp"} MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env" TOOLCHAIN_IMAGE="$tc"
           rm -f "$RUNNER_TEMP/gomodauth.env"
-          echo "TOOLCHAIN_IMAGE=$(make -s toolchain-image)" >> "$GITHUB_ENV"
+          echo "TOOLCHAIN_IMAGE=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")" >> "$GITHUB_ENV"
 
       # v1.85.0 (ruling 1906): the hosted Go build, lint and module caches.
       # On a GitHub-hosted runner only, $RUNNER_TEMP/go-cache (gobuild/,
@@ -6586,7 +6752,7 @@ jobs:
           # build step below does not run; a miss builds, as before.
           if scripts/ci-image-cache.sh pull; then
             echo "hit=true" >> "$GITHUB_OUTPUT"
-            echo "TOOLCHAIN_IMAGE=$(make -s toolchain-image)" >> "$GITHUB_ENV"
+            echo "TOOLCHAIN_IMAGE=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")" >> "$GITHUB_ENV"
           else
             echo "::notice title=toolchain-image::no cached toolchain image for this hash; this job builds it"
           fi
@@ -6613,10 +6779,11 @@ jobs:
           if [ -n "${DEVCACHE_GOPROXY:-}" ] && curl -s -o /dev/null --max-time 5 "$DEVCACHE_GOPROXY/"; then
             bp="GO_BUILD_PROXY=$DEVCACHE_GOPROXY|https://proxy.golang.org"
           fi
-          scripts/ci-image-once.sh build --own "$(make -s toolchain-image)" -- \
-            make docker-build-toolchain ${bp:+"$bp"} MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env"
+          tc=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")
+          scripts/ci-image-once.sh build --own "$tc" -- \
+            make docker-build-toolchain ${bp:+"$bp"} MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env" TOOLCHAIN_IMAGE="$tc"
           rm -f "$RUNNER_TEMP/gomodauth.env"
-          echo "TOOLCHAIN_IMAGE=$(make -s toolchain-image)" >> "$GITHUB_ENV"
+          echo "TOOLCHAIN_IMAGE=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")" >> "$GITHUB_ENV"
 
       # v1.85.0 (ruling 1906): the hosted Go build, lint and module caches.
       # On a GitHub-hosted runner only, $RUNNER_TEMP/go-cache (gobuild/,
@@ -6836,7 +7003,7 @@ jobs:
           # build step below does not run; a miss builds, as before.
           if scripts/ci-image-cache.sh pull; then
             echo "hit=true" >> "$GITHUB_OUTPUT"
-            echo "TOOLCHAIN_IMAGE=$(make -s toolchain-image)" >> "$GITHUB_ENV"
+            echo "TOOLCHAIN_IMAGE=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")" >> "$GITHUB_ENV"
           else
             echo "::notice title=toolchain-image::no cached toolchain image for this hash; this job builds it"
           fi
@@ -6863,10 +7030,11 @@ jobs:
           if [ -n "${DEVCACHE_GOPROXY:-}" ] && curl -s -o /dev/null --max-time 5 "$DEVCACHE_GOPROXY/"; then
             bp="GO_BUILD_PROXY=$DEVCACHE_GOPROXY|https://proxy.golang.org"
           fi
-          scripts/ci-image-once.sh build --own "$(make -s toolchain-image)" -- \
-            make docker-build-toolchain ${bp:+"$bp"} MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env"
+          tc=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")
+          scripts/ci-image-once.sh build --own "$tc" -- \
+            make docker-build-toolchain ${bp:+"$bp"} MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env" TOOLCHAIN_IMAGE="$tc"
           rm -f "$RUNNER_TEMP/gomodauth.env"
-          echo "TOOLCHAIN_IMAGE=$(make -s toolchain-image)" >> "$GITHUB_ENV"
+          echo "TOOLCHAIN_IMAGE=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")" >> "$GITHUB_ENV"
 
       # v1.85.0 (ruling 1906): the hosted Go build, lint and module caches.
       # On a GitHub-hosted runner only, $RUNNER_TEMP/go-cache (gobuild/,
@@ -7077,7 +7245,7 @@ jobs:
           # build step below does not run; a miss builds, as before.
           if scripts/ci-image-cache.sh pull; then
             echo "hit=true" >> "$GITHUB_OUTPUT"
-            echo "TOOLCHAIN_IMAGE=$(make -s toolchain-image)" >> "$GITHUB_ENV"
+            echo "TOOLCHAIN_IMAGE=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")" >> "$GITHUB_ENV"
           else
             echo "::notice title=toolchain-image::no cached toolchain image for this hash; this job builds it"
           fi
@@ -7104,10 +7272,11 @@ jobs:
           if [ -n "${DEVCACHE_GOPROXY:-}" ] && curl -s -o /dev/null --max-time 5 "$DEVCACHE_GOPROXY/"; then
             bp="GO_BUILD_PROXY=$DEVCACHE_GOPROXY|https://proxy.golang.org"
           fi
-          scripts/ci-image-once.sh build --own "$(make -s toolchain-image)" -- \
-            make docker-build-toolchain ${bp:+"$bp"} MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env"
+          tc=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")
+          scripts/ci-image-once.sh build --own "$tc" -- \
+            make docker-build-toolchain ${bp:+"$bp"} MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env" TOOLCHAIN_IMAGE="$tc"
           rm -f "$RUNNER_TEMP/gomodauth.env"
-          echo "TOOLCHAIN_IMAGE=$(make -s toolchain-image)" >> "$GITHUB_ENV"
+          echo "TOOLCHAIN_IMAGE=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")" >> "$GITHUB_ENV"
 
       # v1.85.0 (ruling 1906): the hosted Go build, lint and module caches.
       # On a GitHub-hosted runner only, $RUNNER_TEMP/go-cache (gobuild/,

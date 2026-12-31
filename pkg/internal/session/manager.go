@@ -252,11 +252,10 @@ func (m *Manager) cachedResponse(clientID, seriesID, index uint64) (*clientSessi
 	// An entry BELOW the index that created this incarnation belongs to a
 	// PREVIOUS incarnation of the same clientID: the session expired and the
 	// client re-registered under an ID it had persisted (Host.RegisterSession
-	// accepts a caller-supplied ID, which is the documented way a client
-	// survives its own restart). The new incarnation starts with respondedTo
-	// zero and an empty response cache, so without this the stale entry looks
-	// brand new — seriesID > 0 and no cached result — and is applied a second
-	// time. At-most-once is broken with no error raised anywhere.
+	// accepts a caller-supplied ID). This floor is a guard only: entries apply
+	// in index order, so an entry applied after the re-registration has a
+	// higher index. An old session's proposal appended after the
+	// re-registration therefore passes and is treated as the new session's.
 	//
 	// Answering it the way an expired session is answered is the behaviour
 	// Raft PhD Figure 6.1 step 3 prescribes. The comparison is index-based, so
@@ -506,9 +505,9 @@ func marshalSession(w io.Writer, sess *clientSession) error {
 		return &MarshalError{Op: "write ownerID", Err: err}
 	}
 
-	// registeredIndex. It must survive the snapshot or the incarnation floor
-	// in CheckDuplicate disappears on restore — which is exactly the path
-	// (restart, then a stale entry commits) the floor exists to close.
+	// registeredIndex. It is part of the replicated session state and must
+	// survive the snapshot, so that a restored replica keeps the same guard in
+	// CheckDuplicate as its peers.
 	binary.LittleEndian.PutUint64(buf[:8], sess.registeredIndex)
 	if _, err := w.Write(buf[:8]); err != nil {
 		return &MarshalError{Op: "write registeredIndex", Err: err}
