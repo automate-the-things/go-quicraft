@@ -17,6 +17,7 @@ import (
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
 	"github.com/jeremyhahn/go-quicraft/pkg/internal/registry"
 	"github.com/jeremyhahn/go-quicraft/pkg/internal/transport"
+	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 	"github.com/jeremyhahn/go-quicraft/pkg/sm/kv"
 	"github.com/jeremyhahn/go-quicraft/test/testpki"
@@ -165,7 +166,7 @@ func admissionPut(t *testing.T, key, value string) []byte {
 }
 
 // log returns the entries replica id has stored.
-func (c *memberCheckCluster) log(id uint64) []proto.Entry {
+func (c *memberCheckCluster) log(id uint64) []logdb.Entry {
 	c.t.Helper()
 	db := c.host(id).logdb
 	first, n, err := db.EntryRange(observerShard, id)
@@ -365,7 +366,7 @@ func TestMemberAdmission_SameChangeCommitsWhenAdmitted(t *testing.T) {
 		if err != nil {
 			return false
 		}
-		_, voter := m.Addresses[observerID]
+		_, voter := m.Nodes[observerID]
 		return voter
 	}) {
 		t.Fatal("the admitted change never made the observer a voter")
