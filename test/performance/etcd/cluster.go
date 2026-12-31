@@ -32,8 +32,8 @@ import (
 // in a multi-node cluster.
 const clusterLeaderTimeout = 30 * time.Second
 
-// clusterConfChangeTimeout is the maximum time to wait for initial
-// configuration changes to be applied across all nodes.
+// clusterConfChangeTimeout is the maximum time to wait for one node to
+// apply the initial configuration changes; the nodes are waited for in turn.
 const clusterConfChangeTimeout = 10 * time.Second
 
 // etcdClusterNode bundles a single node in a multi-node etcd/raft cluster.
@@ -85,8 +85,11 @@ func newEtcdClusterInfra(b *testing.B, numNodes int) *etcdClusterInfra {
 		transports: make([]*raftTransport, 0, numNodes),
 		current:    make([]atomic.Pointer[etcdClusterNode], numNodes),
 	}
+	// A transport binds by address, not by inherited listener, so its port is
+	// chosen before it exists; benchutil/port.go says why it is reserved from
+	// outside the kernel's ephemeral range.
 	for slot := range numNodes {
-		infra.addrs[slot] = freeTCPPort(b)
+		infra.addrs[slot] = benchutil.MustReserveTCPPort(b.Fatalf)
 	}
 	for slot := range numNodes {
 		t, err := newRaftTransport(infra.addrs[slot], tlsCfg, func(msg *raftpb.Message) {
@@ -174,10 +177,11 @@ func (c *EtcdCluster) waitForLeader(timeout time.Duration) (*etcdClusterNode, er
 }
 
 // proposeAndWait proposes cmd (built by newRequest with id) on leader and
-// waits for its own entry to apply there. If raft rejects the proposal, for
-// instance because leadership moved, the current leader is re-discovered and
-// the proposal is retried on it once. It returns the node the proposal
-// finally went to.
+// waits for its own entry to apply there. If raft rejects the proposal, it is
+// retried once, on the current leader, if one is found within five seconds. A
+// node that is no longer the leader does not reject it: raft forwards it to
+// the leader that node knows, and while it knows none Propose blocks, before
+// the apply timeout starts. It returns the node the proposal finally went to.
 func (c *EtcdCluster) proposeAndWait(leader *etcdClusterNode, id uint64, cmd []byte) (*etcdClusterNode, error) {
 	err := proposeAndWait(leader.node, leader.proposals, id, cmd)
 	if err == nil || errors.Is(err, errApplyTimeout) {
@@ -188,16 +192,6 @@ func (c *EtcdCluster) proposeAndWait(leader *etcdClusterNode, id uint64, cmd []b
 		return leader, err
 	}
 	return newLeader, proposeAndWait(newLeader.node, newLeader.proposals, id, cmd)
-}
-
-// freeTCPPort reserves a loopback address for a cluster node's transport
-// listener. The node binds by address, not by inherited listener, so the port
-// must be chosen before the node exists; benchutil.ReserveTCPPort picks one
-// from outside the kernel's ephemeral range so no outbound connection can be
-// assigned it in the gap. See benchutil/port.go for the failure this replaced.
-func freeTCPPort(b *testing.B) string {
-	b.Helper()
-	return benchutil.MustReserveTCPPort(b.Fatalf)
 }
 
 // newEtcdCluster prepares, without starting, one raft node per infra slot,

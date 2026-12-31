@@ -59,7 +59,7 @@ func enclaveProtection(t *testing.T, e enclave.ByteAccess) (lockedmem.Protection
 // Verified by mutation: deleting the `freezeEnclave(out)` call in
 // UnsealRootKeyProtected fails here with
 //
-//	strategy_freeze_linux_test.go:81: the unsealed root key is mapped "rw-p":
+//	strategy_freeze_linux_test.go:91: the unsealed root key is mapped "rw-p":
 //	UnsealRootKeyProtected returned a WRITABLE region, so a stray write
 //	corrupts the root key instead of faulting
 func TestUnsealRootKeyProtected_ReturnsFrozenPages(t *testing.T) {

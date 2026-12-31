@@ -1,4 +1,8 @@
-# nightly-template: v1.14 — the known-red and long-horizon jobs, off the push path.
+# nightly-template: v1.15 — the known-red and long-horizon jobs, off the push path.
+# v1.15 (ci-template v1.91.2): lint-sweeps names its toolchain image by the
+# run's own tag on a pool runner and builds it through ci-image-once.sh v3,
+# as ci.yml does, so it neither takes the shared tag from another run's jobs
+# nor builds beside one.
 # v1.14 (2026-12-04, Tenant Agent order 12:40Z, ci-template v1.81): a
 # failed job is never silent. The new `failure-issue` job needs every other
 # job and, on every schedule or dispatch run on main on github.com, calls
@@ -60,6 +64,7 @@ permissions:
   contents: read
 
 env:
+  CI_IMAGE_RUN_TAG: "1"   # v1.15: as in ci.yml v1.91.2
   # Must match ci.yml's pin.
   GO_VERSION: "1.27.5"
   GOWORK: "off"
@@ -114,9 +119,11 @@ jobs:
           if [ -n "${DEVCACHE_GOPROXY:-}" ] && curl -s -o /dev/null --max-time 5 "$DEVCACHE_GOPROXY/"; then
             bp="GO_BUILD_PROXY=$DEVCACHE_GOPROXY|https://proxy.golang.org"
           fi
-          make docker-build-toolchain ${bp:+"$bp"} MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env"
+          tc=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")
+          scripts/ci-image-once.sh build --own "$tc" -- \
+            make docker-build-toolchain ${bp:+"$bp"} MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env" TOOLCHAIN_IMAGE="$tc"
           rm -f "$RUNNER_TEMP/gomodauth.env"
-          echo "TOOLCHAIN_IMAGE=$(make -s toolchain-image)" >> "$GITHUB_ENV"
+          echo "TOOLCHAIN_IMAGE=$tc" >> "$GITHUB_ENV"
 
       - name: Trim the CI caches
         if: ${{ !cancelled() && steps.probe.outputs.has_target == 'true' && env.TOOLCHAIN_IMAGE != '' }}
@@ -188,7 +195,7 @@ jobs:
 
       - name: Upload Trivy SARIF
         if: always() && github.server_url == 'https://github.com'
-        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v3
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           sarif_file: trivy-results.sarif
           category: trivy-fs
@@ -210,7 +217,7 @@ jobs:
       # download).
       - name: Install Trivy (Gitea)
         if: github.server_url != 'https://github.com'
-        run: curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin
+        run: scripts/install-trivy.sh /usr/local/bin
 
       - name: Trivy gate (Gitea)
         if: github.server_url != 'https://github.com'

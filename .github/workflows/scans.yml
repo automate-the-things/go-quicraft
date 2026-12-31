@@ -1,5 +1,8 @@
-# scans-template: v1.1.1 (customized) — the scheduled scans on main and their
+# scans-template: v1.1.2 (customized) — the scheduled scans on main and their
 # ONE fix PR.
+# v1.1.2 (ci-template v1.91.2): the images are built through ci-image-once.sh
+# v3, each under the name its `tag` prints, as in ci.yml, so a job of this
+# workflow on a self-hosted runner takes no other run's tag.
 # v1.1.0 (2026-12-03, Tenant Agent order 15:33Z; ci-template v1.80): every
 # security scan is off the pull request pipeline. ci.yml v1.80 drops
 # `make gosec` and the v1.74 govulncheck step, so this workflow is where
@@ -98,6 +101,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
+  CI_IMAGE_RUN_TAG: "1"   # v1.1.2: as in ci.yml v1.91.2
   BRANCH: ci/deps-bump
   PR_TITLE: 'deps: bump dependencies to latest (ruling 640)'
   GO_BUILD_TAGS: ""   # CUSTOMIZE: ci.yml's GO_BUILD_TAGS
@@ -155,15 +159,19 @@ jobs:
           APK_INDEX_SUM=$(. scripts/tool-pins.sh && APK_BASE_IMAGES="$GO_IMAGE" scripts/apk-index-sum.sh)
           export APK_INDEX_SUM
           echo "APK_INDEX_SUM=$APK_INDEX_SUM" >> "$GITHUB_ENV"
-          it=$(make -s it-image)
+          tc=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")
+          it=$(scripts/ci-image-once.sh tag "$(make -s it-image)")
           echo "IT_IMAGE=$it" >> "$GITHUB_ENV"
           ( umask 077; : > "$RUNNER_TEMP/gomodauth.env"
             for v in GOPRIVATE GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0; do
               if [ -n "${!v:-}" ]; then printf '%s=%s\n' "$v" "${!v}" >> "$RUNNER_TEMP/gomodauth.env"; fi
             done )
-          make docker-build MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env" IT_IMAGE="$it"
+          scripts/ci-image-once.sh build --own "$tc" -- \
+            make docker-build-toolchain MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env" TOOLCHAIN_IMAGE="$tc"
+          scripts/ci-image-once.sh build --own "$it" -- \
+            make docker-build-it MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env" IT_IMAGE="$it"
           rm -f "$RUNNER_TEMP/gomodauth.env"
-          echo "TOOLCHAIN_IMAGE=$(make -s toolchain-image)" >> "$GITHUB_ENV"
+          echo "TOOLCHAIN_IMAGE=$tc" >> "$GITHUB_ENV"
 
       # The checks that left ci.yml. Each runs to the end; FIRED lists the
       # ones that fail, and the step's own log keeps their output. trivy
@@ -408,9 +416,11 @@ jobs:
             for v in GOPRIVATE GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0; do
               if [ -n "${!v:-}" ]; then printf '%s=%s\n' "$v" "${!v}" >> "$RUNNER_TEMP/gomodauth.env"; fi
             done )
-          make docker-build-toolchain MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env"
+          tc=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")
+          scripts/ci-image-once.sh build --own "$tc" -- \
+            make docker-build-toolchain MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env" TOOLCHAIN_IMAGE="$tc"
           rm -f "$RUNNER_TEMP/gomodauth.env"
-          echo "TOOLCHAIN_IMAGE=$(make -s toolchain-image)" >> "$GITHUB_ENV"
+          echo "TOOLCHAIN_IMAGE=$tc" >> "$GITHUB_ENV"
 
       # in-toolchain-image.sh runs on a copy of the checkout, so the bump,
       # the full deps-check and the build run in one container, their output

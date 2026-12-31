@@ -26,26 +26,25 @@ import (
 	"testing"
 )
 
-// Tests for the version discriminators this package carries: that both are
-// pinned at 1 for the pre-release period, that every gate on them is an EXACT
-// match, that they are not derived from one another, and that the layout they
+// Tests for the version discriminators this package carries: that both are 1,
+// that every gate on them accepts only its closed read set, that they
+// are not derived from one another, and that the layout they
 // name is byte-stable.
 
 // TestWireVersionIsOne pins the TRANSPORT wire version at 1.
 //
-// Every format in this repository is pinned at 1 until the first production
-// release: a layout change is made IN PLACE and the consuming repos are
-// rebuilt to match (see the compatibility contract in the package comment). So
-// this test does NOT mean "the transport format has never changed" — it means
-// the number does not move for a pre-release change, and a diff that moves it
-// is either the 1.0 release or a mistake.
+// Before v1.0.0-rc.1 a layout change was made IN PLACE; from that release on,
+// one bumps WireVersion and sets PreviousWireVersion to the value it replaced
+// (see the compatibility contract in the package comment). So this test does
+// NOT mean "the transport format has never changed", and a diff that moves the
+// number is either a release that changes the wire layout or a mistake.
 //
 // It deliberately does NOT assert WireVersion == membershipFormatVersion. The
 // two namespaces stay independent so that the first post-1.0 transport-only
 // bump cannot change the version byte expected at log index 1. What it DOES
 // assert is the supremum relation — the transport number must never fall below
 // any persisted layout it carries, because MessageBatch and SnapshotChunk gate
-// on BinVer by exact equality and Membership rides inside both. That relation
+// on BinVer being in the WireWindow and Membership rides inside both. That relation
 // is also a compile-time constant assertion in membership.go; this is its
 // runtime statement, so a reader of the test file sees why the numbers are what
 // they are.
@@ -67,12 +66,10 @@ func TestWireVersionIsOne(t *testing.T) {
 // version at 1, and pins that there is exactly ONE of them.
 //
 // The value describes bytes on disk: the WAL, snapshot records, exported
-// artifacts, and the EntryInitialMembership entry at log index 1. Pre-release
-// those bytes are disposable — dev clusters are wiped and re-synced rather than
-// migrated — which is what makes an in-place layout change legitimate and an
-// exact-match decoder correct. From the first production release onward this
-// constant may only be raised together with a decode path for the outgoing
-// layout and a migration story. Neither may track WireVersion.
+// artifacts, and the EntryInitialMembership entry at log index 1. From
+// v1.0.0-rc.2 a layout change is never made in place: it raises this constant
+// together with a decode path for the outgoing layout. Neither constant may
+// track WireVersion.
 func TestPersistedMembershipVersionPinned(t *testing.T) {
 	if membershipFormatVersion != 1 {
 		t.Fatalf("membershipFormatVersion = %d, want 1", membershipFormatVersion)
@@ -248,14 +245,14 @@ func TestMembershipAcceptedVersionSetPinned(t *testing.T) {
 
 // membershipGoldenFixedHead is the head of the fixed region: ConfigChangeID
 // through RequireFullReplicaMajority. It is separate from the session policy
-// that follows it so the golden below spells the fixed region out in the two
+// that follows it so the golden below spells the fixed region out in the
 // pieces the offset constants name.
 const membershipGoldenFixedHead = "0807060504030201" + // ConfigChangeID
 	"0200000000000000" + // MaxWitnesses
 	"0100000000000000" // RequireFullReplicaMajority
 
-// membershipGoldenSessionPolicy is the replicated session policy, which closes
-// the fixed region. The values are goldenMembershipSessionPolicy.
+// membershipGoldenSessionPolicy is the replicated session policy, which only
+// WireVersion follows in the fixed region. The values are goldenMembershipSessionPolicy.
 const membershipGoldenSessionPolicy = "a086010000000000" + // SessionExpiryEntries = 100000
 	"0040000000000000" + // MaxTotalSessions = 16384
 	"8000000000000000" + // MaxResponsesPerSession = 128 (response-cache depth)
@@ -307,7 +304,7 @@ func goldenMembershipFixture() Membership {
 	}
 }
 
-// TestMembershipGoldenEncoding checks the exact bytes written, region by region; a change here requires rebuilding every consumer.
+// TestMembershipGoldenEncoding checks the exact bytes written, region by region; a change here requires a membershipFormatVersion bump and a decode path for the old layout.
 func TestMembershipGoldenEncoding(t *testing.T) {
 	m := goldenMembershipFixture()
 	m.SetSessionPolicy(goldenMembershipSessionPolicy())
@@ -413,9 +410,9 @@ func TestMembershipFullRoundTripIsByteIdentical(t *testing.T) {
 	}
 }
 
-// TestSnapshotGoldenEncodingUnchanged pins the bytes of the two embedding
-// types, so the byte-identical claim covers Membership as it actually ships:
-// nested inside a Snapshot (persisted metadata) and a SnapshotChunk (wire).
+// TestSnapshotGoldenEncodingUnchanged pins the bytes of a Snapshot and of the
+// membership section of a SnapshotChunk, so the byte-identical claim covers
+// Membership as it actually ships: nested inside both types.
 func TestSnapshotGoldenEncodingUnchanged(t *testing.T) {
 	memb := Membership{ConfigChangeID: 7, Addresses: map[uint64]string{1: "a:1"}}
 
@@ -475,7 +472,8 @@ func TestSnapshotGoldenEncodingUnchanged(t *testing.T) {
 }
 
 // TestMessageBatchRejectsWrongWireVersion verifies that a batch stamped with
-// anything other than WireVersion is rejected with a clear
+// a version outside the accept set, whose one member is WireVersion, is
+// rejected with a clear
 // ErrUnsupportedVersion instead of being misparsed. Zero is covered
 // specifically: an unstamped batch is all-zero at that offset, and admitting it
 // would admit every uninitialized or truncated buffer.
@@ -503,10 +501,9 @@ func TestMessageBatchRejectsWrongWireVersion(t *testing.T) {
 }
 
 // TestSnapshotChunkValidatesBinVer verifies that SnapshotChunk gates BinVer
-// on exact equality with WireVersion, mirroring MessageBatch. The gate was
-// one-sided (BinVer <= WireVersion), which admitted chunks whose embedded
-// Membership uses a different layout, and admitted unstamped chunks that are
-// indistinguishable from them.
+// on the accept set, whose one member is WireVersion, mirroring MessageBatch. A
+// one-sided gate (BinVer <= WireVersion) would admit unstamped chunks, whose
+// embedded Membership may use a different layout.
 func TestSnapshotChunkValidatesBinVer(t *testing.T) {
 	newChunk := func(binVer uint64) []byte {
 		sc := SnapshotChunk{
@@ -638,7 +635,7 @@ func TestConfigChangeRejectsEveryStrictPrefix(t *testing.T) {
 //
 // It is what stops the truncation check from becoming "reject anything
 // without an identity".
-// A shard added without RequestAddNodeWithIdentity commits exactly this, and
+// A replica added without a node identity commits exactly this, and
 // every RemoveNode and UpdateWitnessPolicy does too, so refusing it would leave
 // nodes unable to replay their own logs. The distinction the layout now draws
 // is between an identity that is EMPTY (a four-byte zero length prefix, chosen
@@ -788,8 +785,8 @@ func TestMembershipEmptyUnversionedEmbeddedRejected(t *testing.T) {
 }
 
 // TestMembershipVersionByteOnWire pins the version byte's position and value
-// for every shape the encoder can produce, and asserts that no other value is
-// admitted at that position.
+// for memberships from empty to all six maps set, and asserts that each one
+// round-trips. TestMembershipVersionExactMatch covers the refused values.
 func TestMembershipVersionByteOnWire(t *testing.T) {
 	shapes := []Membership{
 		{},
@@ -862,8 +859,8 @@ func TestMembershipRejectsTrailingBytesAtCallSite(t *testing.T) {
 	assertMembershipEqual(t, &m, &got)
 }
 
-// TestOverLimitSentinelsPerField verifies that each length-limited field
-// reports its own dedicated sentinel, so ErrMetadataTooLong,
+// TestOverLimitSentinelsPerField verifies that an over-limit filepath,
+// metadata or chunk data field reports the sentinel of its kind, so ErrMetadataTooLong,
 // ErrChunkDataTooLong and ErrFilepathTooLong are each reachable.
 func TestOverLimitSentinelsPerField(t *testing.T) {
 	// SnapshotFile.Filepath over MaxFilepathLen.
@@ -882,7 +879,7 @@ func TestOverLimitSentinelsPerField(t *testing.T) {
 		t.Fatalf("SnapshotFile metadata: got %v, want ErrMetadataTooLong", err)
 	}
 
-	// Snapshot.Filepath over MaxFilepathLen reports Snapshot's own sentinel.
+	// Snapshot.Filepath over MaxFilepathLen reports the same sentinel.
 	var emptyMembership Membership
 	msize := emptyMembership.Size()
 	snapBuf := make([]byte, 32+msize+4)

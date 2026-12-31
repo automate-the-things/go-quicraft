@@ -32,7 +32,7 @@ import (
 // Per-barrier (per-tenant) WAL/snapshot test helpers
 // ---------------------------------------------------------------------------
 
-// tenantBarrier is a SnapshotBarrier whose ciphertext is cryptographically
+// tenantBarrier is a SnapshotBarrier whose ciphertext is
 // bound to a per-instance id, so one tenant's barrier CANNOT decrypt another
 // tenant's frames. Unlike testBarrier (which keys purely on the epoch and is
 // therefore interchangeable across instances), tenantBarrier proves Invariant 2
@@ -358,7 +358,7 @@ func TestSnapshotPool_PerBarrier_FailSafeWithoutPerBarrierLogDB(t *testing.T) {
 	baseDir := t.TempDir()
 	bA := newTenantBarrier(1, 4)
 
-	// Plain LogDB: implements neither PerBarrierEpochAwareLogDB.
+	// Plain LogDB: does not implement PerBarrierEpochAwareLogDB.
 	ldb := newSnapshotTestLogDB()
 
 	stopC := make(chan struct{})
@@ -448,7 +448,7 @@ func TestSnapshotPool_PerBarrier_CorruptSnapshotMetaFailSafe(t *testing.T) {
 	p.shardBarriers = func(uint64) SnapshotBarrier { return bA }
 	wireSnapshotNodes(p, snapshotDirNode(baseDir, 1, 1))
 
-	// A torn snapshot metadata file whose body stops before the epoch field.
+	// A torn snapshot metadata file whose body is shorter than its header declares.
 	dir := snapshotSaveDir(baseDir, 1, 1, 100)
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		t.Fatalf("mkdir: %v", err)

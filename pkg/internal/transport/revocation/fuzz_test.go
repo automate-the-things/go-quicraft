@@ -25,13 +25,15 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"math/big"
+	"slices"
 	"testing"
 	"time"
 )
 
 // crlFuzzSeeds builds the shapes the checker tests load: one CRL, several
-// CRLs in one file, a CRL beside a non-CRL block, and a CRL block whose body
-// is not DER.
+// CRLs in one file, a CRL beside a non-CRL block, a CRL block whose body is
+// not DER, alone and after a good CRL, and a cut-off CRL block, alone and
+// before a good CRL.
 func crlFuzzSeeds(f *testing.F) [][]byte {
 	f.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -78,44 +80,46 @@ func crlFuzzSeeds(f *testing.F) [][]byte {
 	one := crl(1, 100)
 	two := append(crl(2, 200), crl(3, 300, 301)...)
 	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	notDER := pem.EncodeToMemory(&pem.Block{Type: "X509 CRL", Bytes: []byte("not DER")})
+	// Cut at a line end, so that the block after it starts a line.
+	cutOff := two[:bytes.LastIndexByte(two[:len(two)/4], '\n')+1]
 	return [][]byte{
 		one,
 		two,
 		append(append([]byte(nil), certPEM...), one...),
 		crl(4),
-		pem.EncodeToMemory(&pem.Block{Type: "X509 CRL", Bytes: []byte("not DER")}),
+		notDER,
 		one[:len(one)/2],
+		slices.Concat(one, notDER),
+		slices.Concat(cutOff, one),
 		{},
 	}
 }
 
-// FuzzParseCRLs feeds arbitrary bytes to parseCRLs. It must never panic, and
-// the CRLs it accepts must re-encode to PEM and parse back to the same DER.
+// FuzzParseCRLs feeds arbitrary bytes to parseCRLs. It must never panic. An
+// error refuses the file, but parseCRLs still returns the CRLs it could read,
+// because the caller keeps their revocations. So with or without an error, no
+// returned CRL is nil, and the returned CRLs re-encode to PEM that parses
+// without an error to the same DER.
 func FuzzParseCRLs(f *testing.F) {
 	for _, seed := range crlFuzzSeeds(f) {
 		f.Add(seed)
 	}
 	f.Fuzz(func(t *testing.T, data []byte) {
-		crls, err := parseCRLs(data)
-		if err != nil {
-			if crls != nil {
-				t.Fatalf("refused input returned %d CRLs", len(crls))
-			}
-			return
-		}
+		crls, parseErr := parseCRLs(data)
 		var enc []byte
 		for i, c := range crls {
 			if c == nil {
-				t.Fatalf("CRL %d is nil", i)
+				t.Fatalf("CRL %d is nil (parse error %v)", i, parseErr)
 			}
 			enc = append(enc, pem.EncodeToMemory(&pem.Block{Type: "X509 CRL", Bytes: c.Raw})...)
 		}
 		again, err := parseCRLs(enc)
 		if err != nil {
-			t.Fatalf("re-encoded CRLs refused: %v", err)
+			t.Fatalf("re-encoded CRLs refused: %v (first parse error %v)", err, parseErr)
 		}
 		if len(again) != len(crls) {
-			t.Fatalf("re-encoded CRL count %d, want %d", len(again), len(crls))
+			t.Fatalf("re-encoded CRL count %d, want %d (first parse error %v)", len(again), len(crls), parseErr)
 		}
 		for i := range crls {
 			if !bytes.Equal(again[i].Raw, crls[i].Raw) {

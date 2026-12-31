@@ -36,7 +36,7 @@ import (
 // (bypassing the in-flight serialization guard while snapshotDir still uses
 // the LOCAL replica ID), defeats the LogDB dedup lookup, writes a durable
 // LogDB record under a replica ID this host does not own, and reaches raft
-// through DeliverMessage, which performs no destination check of its own.
+// through DeliverLocalTo, which performs no destination check of its own.
 func TestHandleSnapshot_RejectsForeignTargetReplica(t *testing.T) {
 	eng, h, handler := newRoutingHandlerFixture(t)
 
@@ -84,12 +84,12 @@ func TestHandleSnapshot_RejectsForeignTargetReplica(t *testing.T) {
 
 	// The in-flight claim must not have been taken under either key, so an
 	// honest receive is not blocked by the rejected one.
-	for _, rid := range []uint64{localReplicaID, foreignReplicaID} {
-		key := snapshotRecvKey{shardID: shardID, replicaID: rid, index: snapIndex}
-		if _, loaded := handler.inflightSnapshotRecv.Load(key); loaded {
-			t.Errorf("rejected snapshot left an in-flight claim for replica %d", rid)
+	handler.inflightSnapshotRecv.Range(func(k, _ any) bool {
+		if key := k.(snapshotRecvKey); key.shardID == shardID && key.index == snapIndex {
+			t.Errorf("rejected snapshot left an in-flight claim for replica %d", key.replicaID)
 		}
-	}
+		return true
+	})
 }
 
 // ---------------------------------------------------------------------------
@@ -113,8 +113,8 @@ func (d *refusingInstallDeliverer) DeliverMessage(shardID uint64, msg proto.Mess
 	return d.engineDeliverer.DeliverMessage(shardID, msg)
 }
 
-// DeliverLocal refuses the InstallSnapshot on the in-process injection path
-// too: that is the path deliverSnapshotControl actually uses.
+// DeliverLocal refuses the InstallSnapshot on the in-process injection path by
+// shard ID too: that is the path deliverSnapshotControl uses for a SnapshotStatus.
 func (d *refusingInstallDeliverer) DeliverLocal(shardID uint64, msg proto.Message) bool {
 	if msg.Type == proto.InstallSnapshot {
 		return false
@@ -139,7 +139,7 @@ func (d *refusingInstallDeliverer) RequestSnapshotRecovery(shardID, replicaID ui
 }
 
 // TestHandleSnapshot_FailedInstallDeliveryFailsReceive pins that a failed
-// deliverSnapshotControl fails the receive. Logging it as a warning while the
+// InstallSnapshot delivery fails the receive. Logging it as a warning while the
 // receive still reported SUCCESS and queued state-machine recovery would leave
 // raft short of the snapshot index, so recoverSnapshot would refuse to move the
 // node markers (SnapshotRecoveryBehindError) — and because the sender was told

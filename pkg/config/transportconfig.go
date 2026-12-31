@@ -19,6 +19,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"math"
+	"net"
 	"time"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
@@ -76,10 +77,13 @@ type MTLSConfig struct {
 // RevocationConfig holds certificate revocation checking configuration.
 // When set on TransportConfig, the transport installs a VerifyConnection
 // callback that rejects revoked peer certificates at TLS handshake time.
-// VerifyConnection rather than VerifyPeerCertificate is deliberate: the
-// latter is skipped on resumed TLS sessions, which would let a peer whose
-// certificate was revoked after its first handshake keep reconnecting. CRL files are periodically reloaded from disk
-// for hot-reload support without requiring a restart.
+// No TLS session is resumed between members, so every connection, a
+// reconnect included, is a full handshake and is checked against the
+// checker's current verdict. A peer whose certificate was revoked after its
+// first handshake can therefore reconnect only until that verdict is renewed:
+// a cached OCSP "good" is used for up to OCSPCacheSeconds (5 minutes by
+// default), less if the response's NextUpdate comes first, and CRL files are
+// reloaded from disk every CheckInterval, without a restart.
 type RevocationConfig struct {
 	// CRLPaths are file paths to PEM-encoded CRL files. These files are
 	// watched for content changes on each CheckInterval tick using
@@ -130,6 +134,34 @@ type RevocationConfig struct {
 	OnCertRevoked func(serial string)
 }
 
+// AdmissionCheck decides which addresses may start a TLS handshake with this
+// host. It is an address filter and no authentication: a sender can write any
+// source address, and the transport does not validate the address before it
+// asks. Every admitted connection still passes mTLS and every later check.
+type AdmissionCheck interface {
+	// AdmitConnection is asked about a new inbound connection before its TLS
+	// handshake starts. Nil lets the handshake start; an error refuses the
+	// connection with the QUIC error CONNECTION_REFUSED and no handshake. The
+	// error's text is not sent and not logged. A panic or runtime.Goexit
+	// refuses the connection too, and is logged at a limited rate. It is not
+	// asked about connections this host dials.
+	//
+	// remote is the address the packet came from, a *net.UDPAddr. A member
+	// dials from the UDP socket it listens on, so without address translation
+	// in between it is that member's listen address.
+	//
+	// The transport makes one call at a time and accepts no other new
+	// connection until it returns; the packets of new connections wait in a
+	// bounded queue and are dropped when it is full. Stopping the transport
+	// waits for it too. So it must return fast and do no I/O. Established
+	// connections do not wait for it. It can be called before NewHost has
+	// returned, and more than once for one attempt to connect: a refusal is
+	// not remembered, and each further packet that would start the connection
+	// is asked about again. A value shared by several hosts must be safe for
+	// concurrent use.
+	AdmitConnection(remote net.Addr) error
+}
+
 // TransportConfig exposes transport-layer tuning parameters. All fields
 // have documented defaults and a zero-value TransportConfig is valid
 // after calling SetDefaults.
@@ -168,7 +200,26 @@ type TransportConfig struct {
 	MaxConcurrentSnapshotReceives int
 
 	// MaxSnapshotReceiveMemory is the total bytes allowed for in-flight
-	// snapshot receives across all connections. Default: 1 GB.
+	// snapshot receives across all connections. A receiver holds every chunk
+	// of an inbound snapshot in memory until the transfer ends, so this budget
+	// bounds the largest snapshot a peer can send, not only how many arrive
+	// at once.
+	//
+	// One peer gets at most ceil(n/2) of the n MaxConcurrentSnapshotReceives
+	// slots and the same share of this budget: ceil(n/2)/n of it, 512 MiB at
+	// the defaults (1 GiB, n = 4). A snapshot larger than its sender's share
+	// is refused on every attempt, and a follower that needs it never catches
+	// up; the receiver logs "per-peer receive memory budget exhausted". Size
+	// the budget to at least the largest snapshot (Config.MaxSnapshotSize,
+	// 4 GiB by default) times n/ceil(n/2), about twice the largest snapshot,
+	// plus a small per-chunk overhead.
+	//
+	// 0 uses the default. A value above 0 must be at least the memory one
+	// largest legal chunk needs (proto.MaxSnapshotChunkDataLen, 8 MiB, plus
+	// 64 KiB); Validate refuses a smaller one, which cannot hold one chunk of
+	// the largest legal size. A host with a smaller value must raise it even
+	// if its snapshots were small enough so far.
+	// Default: 1 GB.
 	MaxSnapshotReceiveMemory int64
 
 	// MaxMessageReceiveMemory is the total bytes allowed for in-flight inbound
@@ -261,24 +312,6 @@ type TransportConfig struct {
 	// maximum and reports no error.
 	UDPSendBufSize int
 
-	// Enable0RTT enables QUIC 0-RTT reconnection for reduced latency on
-	// resumed connections. Disabled by default because 0-RTT data is
-	// inherently replayable per RFC 9001 Section 8: an attacker who
-	// captures a 0-RTT flight can replay it to the server.
-	//
-	// Security considerations:
-	//   - Requires MTLSConfig to be set (validated at startup). Without
-	//     mutual TLS, replayed packets could execute unauthenticated
-	//     operations.
-	//   - Raft's internal idempotency provides defense-in-depth against
-	//     replay of internal messages: duplicate message detection, term
-	//     checks, and log index checks cause replayed Raft RPCs to be
-	//     harmlessly discarded. Session deduplication further protects
-	//     client proposals.
-	//   - Enable only in trusted networks where the mTLS + Raft
-	//     idempotency combination provides acceptable replay resistance.
-	Enable0RTT bool
-
 	// DisableCompression disables Snappy compression on the transport
 	// wire. By default, non-heartbeat messages are Snappy-compressed
 	// when the compressed payload is smaller than the original. Set
@@ -286,6 +319,15 @@ type TransportConfig struct {
 	// overhead without bandwidth savings, or when comparing against
 	// systems that do not compress transport messages.
 	DisableCompression bool
+
+	// AdmissionCheck, when set, is asked for every new inbound connection
+	// before its TLS handshake starts; an error refuses the connection with
+	// no handshake. See AdmissionCheck for the contract. Nil, the default,
+	// admits every address to the handshake. Set a pointer, or another
+	// comparable type: comparing two TransportConfig values with == panics
+	// when both hold the same non-comparable type here. It has no effect
+	// when the transport is disabled.
+	AdmissionCheck AdmissionCheck
 
 	// TransportDisabled indicates that the transport layer is not used.
 	// When true, MTLSConfig validation is skipped because no QUIC
@@ -301,6 +343,21 @@ type TransportConfig struct {
 	// would be exactly backwards.
 	TransportDisabled bool
 }
+
+// snapshotChunkReceiveAllowance is the memory one snapshot chunk needs beyond
+// its Data payload: the chunk's frame header and fixed fields, the longest
+// file path it may name (4 KiB) and the retained struct header the receiver
+// charges. 64 KiB covers all of them with room to spare.
+const snapshotChunkReceiveAllowance int64 = 64 * 1024
+
+// minSnapshotReceiveMemory is the smallest non-zero MaxSnapshotReceiveMemory
+// Validate accepts: the memory one chunk of the largest legal size
+// (proto.MaxSnapshotChunkDataLen, 8 MiB) needs. The receiver refuses a chunk
+// its budget cannot hold, so a smaller budget cannot hold such a chunk, and a
+// host with a smaller value must raise it even if its snapshots were small
+// enough so far. The transport package tests that this floor is at or above
+// the receiver's own largest-chunk charge.
+const minSnapshotReceiveMemory = int64(proto.MaxSnapshotChunkDataLen) + snapshotChunkReceiveAllowance
 
 // SetDefaults fills zero-valued fields with their documented defaults.
 func (tc *TransportConfig) SetDefaults() {
@@ -397,6 +454,13 @@ func (tc *TransportConfig) validateLimits() error {
 	if tc.MaxSnapshotReceiveMemory < 0 {
 		return newValidationError("TransportConfig.MaxSnapshotReceiveMemory",
 			"must be >= 0")
+	}
+	if tc.MaxSnapshotReceiveMemory > 0 && tc.MaxSnapshotReceiveMemory < minSnapshotReceiveMemory {
+		return newValidationError("TransportConfig.MaxSnapshotReceiveMemory",
+			"must be 0 (use default) or at least the memory one largest snapshot "+
+				"chunk needs (proto.MaxSnapshotChunkDataLen, 8 MiB, plus 64 KiB): a "+
+				"smaller budget cannot hold one chunk of the largest legal size; "+
+				"raise it even if snapshots were small enough so far")
 	}
 	if tc.MaxDecompressedSize != DefaultMaxDecompressedSize {
 		return newValidationError("TransportConfig.MaxDecompressedSize",

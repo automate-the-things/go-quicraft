@@ -108,7 +108,9 @@ return. Stopping a failed shard is the obvious handler to write.
 Cheaper by one channel hop, and unsafe for the reason above.
 
 The dispatcher goroutine holds no engine lock, so a listener may call any `Host`
-API including the synchronous `StopShard`. Notifications are FIFO on a single
+API except `Close`, including the synchronous `StopShard`. A listener must not
+wait for a later notification, as `ExecuteOnLeader` does while no leader is
+known; move such work to another goroutine. Notifications are FIFO on a single
 consumer, giving a total order and therefore a per-shard order.
 
 ## Read paths, and what each one costs
@@ -132,9 +134,11 @@ applies, so the event cannot run ahead of what ReadIndex will accept. On a
 follower or observer the same predicate holds with no extra protocol: a
 follower learns its commit index only from a leader, and only the leader of its
 current term T can have sent it an entry of term T, so a committed entry of
-term T on the follower proves that leader had already committed it. A forwarded
-read is therefore not refused as not-ready either. Every replica that serves
-reads gets the event; witnesses store no log and are excluded.
+term T on the follower proves that leader had already committed it. The leader
+therefore does not refuse a forwarded read under this rule either. It can still
+refuse one during a leadership transfer, and the caller then gets
+`ErrReadIndexNotReady`. Every replica that serves reads gets the event;
+witnesses store no log and are excluded.
 
 **It is published with the leader and term, as one triple.** The peer's
 leader/term seqlock carries `(leaderID, term, readReady)`, written together by
@@ -186,9 +190,11 @@ shard `Handle` resolves the ReadIndex synchronously, so registering afterwards
 would let `OnReadyToRead` complete and delete the batch key before the aliases
 were attached, stranding every aliased caller until its context deadline.
 
-The leader's heartbeat carries its own monotonic `readIndexCtx`, and **ctx 0 is
-reserved for plain heartbeats**, so an ordinary heartbeat response can never
-satisfy a ReadIndex quorum.
+The leader's heartbeat carries its own monotonic `readIndexCtx`. **Context 0
+means that no ReadIndex is pending**: a regular heartbeat carries it only then,
+so its response never counts for a read. While reads are pending, each regular
+heartbeat carries the latest `readIndexCtx` and so repeats their confirmation
+round.
 
 `LeaseRead` (PhD §6.4) resolves inline while the lease holds, with no heartbeat
 at all. It requires `CheckQuorum` (`ErrLeaseReadRequiresCheckQuorum` otherwise:
@@ -263,7 +269,7 @@ Deliberately **not**, and this is stated so nobody "fixes" it:
 - **A message from a sender not authorized for the shard is dropped** and
   counted before it reaches `Peer`; an unauthorized snapshot transfer is
   refused with `*UnauthorizedMessageError`. The gate is in
-  [`../membership-changes/engineering.md`](../membership-changes/engineering.md#per-shard-authorization-is-a-deny-list).
+  [`../membership-changes/engineering.md`](../membership-changes/engineering.md#per-shard-authorization).
 - **Rate limiting is two-level**: a global in-memory-log limiter
   (`MaxTotalInMemLogSize`, `ErrSystemBusy`) and a per-shard one
   (`MaxInMemLogSize`, `*BusyError`), both applied before a proposal is accepted.
@@ -307,7 +313,8 @@ All are `internal/`; the embedder drives them only through `pkg.Host`.
   waits on channels and selects. The exceptions are fixed backoffs: on the
   snapshot paths, a 50 µs yield while an apply drains around snapshot recovery,
   and retry backoffs (100 ms, 50 ms) when a snapshot control message or a
-  recovery request meets a full queue; on the commit path, the waits between
+  recovery request meets a full queue, or a snapshot save holds the shard's
+  snapshot slot; on the commit path, the waits between
   `LogDB.SaveState` retries (10, 50, 200, 500 ms, five attempts) before the
   shard is failed.
 - **No multi-Raft transactions.** Each shard is independent; there is no

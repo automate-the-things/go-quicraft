@@ -104,8 +104,8 @@ func TestBuildInitialMembershipEntry_WitnessPolicyIsPartOfTheInput(t *testing.T)
 }
 
 // TestInitialMembershipRoundTrip confirms the entry decodes back to the
-// configuration it was built from, with ConfigChangeID pinned to the entry's
-// own index.
+// configuration it was built from, with ConfigChangeID left at 0, not
+// stamped with the entry's index.
 func TestInitialMembershipRoundTrip(t *testing.T) {
 	src := proto.Membership{
 		Addresses:                  map[uint64]string{1: "a", 2: "b", 3: "c"},
@@ -151,8 +151,9 @@ func TestJoiningClearsWhenBootstrapEntryApplied(t *testing.T) {
 		t.Fatal("fixture: joining flag must be set")
 	}
 
-	// The joiner is following leader 1 (a founding member). The bypass clears
-	// only once it knows THIS leader is a member.
+	// The joiner is following leader 1 (a founding member). It is not a
+	// member itself, so the joining window closes only once it knows THIS leader
+	// is a member.
 	p.r.leaderID = 1
 
 	// The leader replicates the committed bootstrap entry (index 1) carrying the
@@ -233,11 +234,12 @@ func TestJoiningDoesNotClearBeforeLeaderIsKnown(t *testing.T) {
 }
 
 // TestJoiningClearsOnRestartReplayWithoutLeader is the residual-fix regression:
-// on the RESTART path, replayConfigChangesTo (SetProcessedIndex) runs BEFORE the
+// on the RESTART path, the config fold of SetProcessedIndex runs BEFORE the
 // first Tick, so leaderID is noLeader and the leader-based clear cannot fire. A
 // replica restarted with join=true whose durable log already holds the full
-// membership must still clear the bypass — via the "self is a member" signal —
-// rather than keep per-shard authorization disabled until the next snapshot.
+// membership must still clear the joining flag — via the "self is a member"
+// signal — rather than refuse to campaign until the next snapshot or config
+// change.
 func TestJoiningClearsOnRestartReplayWithoutLeader(t *testing.T) {
 	// Replica 4 comes up joining, with NO leader contact yet (leaderID == noLeader,
 	// the pre-first-Tick restart-replay state).
@@ -280,7 +282,7 @@ func TestJoiningClearsOnRestartReplayWithoutLeader(t *testing.T) {
 // joining window: a join=true replica that replays a committed RemoveNode for
 // ITSELF before any leader is known is neither a member (so the self signal is
 // false) nor following a leader (so the leader signal is false). Without an
-// explicit tombstone signal the auth bypass would persist for the whole process
+// explicit tombstone signal the joining flag would persist for the whole process
 // — and because clearJoiningIfKnown only runs on membership changes, no later
 // heartbeat would ever clear it.
 func TestJoiningClearsWhenReplayRemovesSelf(t *testing.T) {
@@ -341,9 +343,8 @@ func configChangeEntry(t *testing.T, index uint64, cc proto.ConfigChange) proto.
 // hazard as TestJoiningDoesNotClearBeforeLeaderIsKnown: a joiner that applies an
 // AddNode for ITSELF without yet holding the entry that names the rest of the
 // shard. Self-membership alone is not knowledge of the cluster. Clearing on it
-// would leave the replica with a configuration of exactly {self}, which
-// authorizes nobody — so it would reject the leader's next append and could
-// never learn more. Permanent, and self-inflicted.
+// would leave the replica free to campaign on a configuration of exactly {self},
+// and win with a quorum of one.
 func TestJoiningDoesNotClearOnSelfOnlyMembership(t *testing.T) {
 	p := newTestPeer(t, testConfigWithID(1, 6), proto.State{}, proto.Membership{})
 	p.MarkJoining()
@@ -369,8 +370,8 @@ func TestJoiningDoesNotClearOnSelfOnlyMembership(t *testing.T) {
 			"append and can never learn the rest of the membership")
 	}
 
-	// Once a second member is named, the configuration can authorize somebody
-	// and the bypass correctly ends.
+	// Once a second member is named, the configuration is no longer a quorum
+	// of one and the joining window correctly ends.
 	p.processConfigChanges(commitInLog(t, p, configChangeEntry(t, 11, proto.ConfigChange{
 		Type:      proto.AddNode,
 		ReplicaID: 2,
@@ -389,8 +390,8 @@ func TestJoiningDoesNotClearOnSelfOnlyMembership(t *testing.T) {
 // established replica keeps it set. NewPeer has already seeded the membership
 // from the persisted NodeState, so this replica knows the whole shard — but if
 // MarkJoining only ever set the flag, nothing would reconsider it. In a
-// quiescent shard (no config change, no snapshot) the bypass would then
-// authorize every replica ID for the entire lifetime of the process.
+// quiescent shard (no config change, no snapshot) the replica would
+// then refuse to campaign for the entire lifetime of the process.
 func TestMarkJoiningClearsWhenMembershipIsAlreadyKnown(t *testing.T) {
 	known := proto.Membership{
 		Addresses:      map[uint64]string{1: "a", 2: "b", 3: "c"},

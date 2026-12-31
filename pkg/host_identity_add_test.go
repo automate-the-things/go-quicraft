@@ -58,13 +58,12 @@ func TestHostIdentityAdd(t *testing.T) {
 	startShard := func(t *testing.T) *Host {
 		t.Helper()
 		h := newTestHost(t)
-		scfg := testShardConfig(1, 1)
-		scfg.CheckQuorum = config.BoolPtr(false)
+		scfg := testSteadyShardConfig(1, 1)
 		scfg.Witness.RequireFullReplicaMajority = config.BoolPtr(false)
 		if err := h.StartShard(map[uint64]string{1: "127.0.0.1:5000"}, false, testCreateFunc, scfg); err != nil {
 			t.Fatalf("StartShard failed: %v", err)
 		}
-		waitForLeader(t, h, 1)
+		electSteadyLeader(t, h, 1)
 		return h
 	}
 

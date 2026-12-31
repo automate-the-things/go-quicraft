@@ -26,12 +26,12 @@ import "fmt"
 //
 // Mode is an open uint8, so a value outside the three constants below is
 // representable — a field decoded from configuration or a wire format is the
-// ordinary way one arrives. Such a value describes NO durability guarantee:
+// ordinary way one arrives. Such a value describes no durability guarantee:
 // String reports "unknown(N)", and IsSynchronous, IsAsync and RequiresQuorum
 // all report false, so an embedder that dispatches on RequiresQuorum takes the
 // "quorum not required" branch for a Mode that in fact means nothing at all.
 // The predicates cannot report an error, so Validate is the boundary check, and
-// callers accepting a Mode from outside their own code MUST run it there.
+// callers accepting a Mode from outside their own code must run it there.
 // TestMode_UnknownValueGuaranteesNothing pins that behaviour so it cannot
 // change silently.
 type Mode uint8
@@ -54,11 +54,11 @@ const (
 	WALDurable
 
 	// Batched collects writes and proposes them as a single Raft entry.
-	// Amortized cost (~0.1-0.3ms per op), and the same QUORUM durability as
+	// Amortized cost (~0.1-0.3ms per op), and the same quorum durability as
 	// Sync once the batch commits.
 	//
-	// DELIVERY IS AT-LEAST-ONCE, NOT at-most-once. The aggregator proposes a
-	// raw encoded batch with NO client session (batch.Proposer has no session
+	// Delivery is at-least-once, not at-most-once. The aggregator proposes a
+	// raw encoded batch with no client session (batch.Proposer has no session
 	// parameter), so nothing deduplicates a retry. A flush that fails with
 	// batch.FlushError.Indeterminate may nonetheless have committed, and
 	// retrying re-applies every command in that batch — up to MaxBatchSize
@@ -66,7 +66,7 @@ const (
 	//
 	// A batched proposal also cannot report a per-item apply failure: the
 	// aggregate result is fanned out to every co-batched caller, so a command
-	// the state machine REJECTED is reported to its submitter as successful.
+	// the state machine rejected is reported to its submitter as successful.
 	//
 	// Use Sync with a client session for any operation that is not idempotent.
 	Batched
@@ -124,7 +124,7 @@ func (m Mode) String() string {
 //   - "batch" for Batched
 //
 // On failure it returns Sync alongside the error. Sync is the zero value and
-// the STRONGEST of the three modes, so a caller that ignores the error is
+// the strongest of the three modes, so a caller that ignores the error is
 // pushed toward more durability rather than less — but the error is the answer,
 // and the Mode is only meaningful when it is nil.
 func FromString(s string) (Mode, error) {
@@ -135,7 +135,7 @@ func FromString(s string) (Mode, error) {
 	// Nothing but this keeps parseModes and modeSpecs agreeing. An alias added
 	// for a Mode that modeSpecs does not describe would otherwise parse
 	// happily and then answer "unknown(N)" from String and false from every
-	// durability predicate: a configuration string this package ACCEPTS while
+	// durability predicate: a configuration string this package accepts while
 	// naming no durability guarantee at all. Validate is that check, and this
 	// is its production caller.
 	if err := mode.Validate(); err != nil {

@@ -26,7 +26,7 @@ import (
 	"testing"
 )
 
-var releaseWorkflowFile = filepath.Join(repoRoot, ".github", "workflows", "release.yml")
+var releaseWorkflowFile = filepath.Join(repoRoot, ".github", "workflows", "release-gates.yml")
 
 // buildTagSkipDirs are the trees the tag gate does not scan, relative to the
 // root: the repository's own metadata. The nested modules (contrib/...,
@@ -245,8 +245,6 @@ func goInvocationTags(line string) []string {
 	return out
 }
 
-// workflowMakeTargets returns every target a workflow under root's
-// .github/workflows runs with make, outside comment lines, sorted.
 // workflowRunKey matches a step's run key: the indentation up to the key
 // (with a list item's "- "), and the value on the key's line.
 var workflowRunKey = regexp.MustCompile(`^(\s*(?:-\s+)?)run:(?:\s+(.*))?$`)
@@ -287,6 +285,8 @@ func workflowRunLines(body string) []string {
 	return out
 }
 
+// workflowMakeTargets returns every target a workflow under root's
+// .github/workflows runs with make, outside comment lines, sorted.
 func workflowMakeTargets(root string) ([]string, error) {
 	files, err := filepath.Glob(filepath.Join(root, ".github", "workflows", "*.y*ml"))
 	if err != nil {
@@ -315,7 +315,7 @@ func workflowMakeTargets(root string) ([]string, error) {
 }
 
 // untargetedBuildTags names every quicraft_* tag under root that no recipe
-// in root's Makefile runs, sorted, with a file carrying it.
+// in root's Makefile a workflow reaches runs, sorted, with a file carrying it.
 func untargetedBuildTags(root string) ([]string, error) {
 	tags, err := treeBuildTags(root)
 	if err != nil {
@@ -340,8 +340,8 @@ func untargetedBuildTags(root string) ([]string, error) {
 }
 
 // TestEveryBuildTagIsRunByATarget fails when a quicraft_* build tag in the
-// tree has no Makefile recipe that runs it: a tagged test no target runs is
-// a test CI never runs (#1465).
+// tree has no Makefile recipe that runs it and that a workflow reaches: a
+// tagged test no such target runs is a test CI never runs (#1465).
 func TestEveryBuildTagIsRunByATarget(t *testing.T) {
 	missing, err := untargetedBuildTags(repoRoot)
 	if err != nil {
@@ -589,15 +589,15 @@ func TestNextWireCIScope(t *testing.T) {
 	}
 	for _, want := range []string{"    needs: validate\n", "run: make ci-nextwire"} {
 		if !strings.Contains(nw, want) {
-			t.Errorf("release.yml's nextwire job lacks %q", want)
+			t.Errorf("release-gates.yml's nextwire job lacks %q", want)
 		}
 	}
-	needs := regexp.MustCompile(`(?m)^  release:\n(?:(?:    |\n).*\n)*?    needs: \[([^\]]*)\]`).FindStringSubmatch(rbody)
+	needs := regexp.MustCompile(`(?m)^  build-test:\n(?:(?:    |\n).*\n)*?    needs: \[([^\]]*)\]`).FindStringSubmatch(rbody)
 	if needs == nil {
-		t.Fatalf("%s's release job has no needs list", releaseWorkflowFile)
+		t.Fatalf("%s's build-test job has no needs list", releaseWorkflowFile)
 	}
 	if !slices.Contains(strings.Split(strings.ReplaceAll(needs[1], " ", ""), ","), "nextwire") {
-		t.Errorf("release.yml's release job does not need nextwire: [%s]", needs[1])
+		t.Errorf("release-gates.yml's build-test job does not need nextwire: [%s]", needs[1])
 	}
 }
 

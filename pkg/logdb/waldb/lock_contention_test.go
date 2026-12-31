@@ -192,8 +192,8 @@ func TestReadsDoNotBlockOnFsync(t *testing.T) {
 }
 
 // TestConcurrentReadersAndWriters exercises the split locks under -race with
-// several raft groups deliberately hashed onto one WAL shard, mixing every
-// mutator against continuous readers. A reader must never observe a
+// several raft groups deliberately hashed onto one WAL shard, mixing SaveState
+// and SaveSnapshot against continuous readers. A reader must never observe a
 // half-applied batch: ErrLogGapDetected is the signature of one.
 func TestConcurrentReadersAndWriters(t *testing.T) {
 	db, err := Open(filepath.Join(t.TempDir(), "wal"), WithNoSync(true))
@@ -237,7 +237,8 @@ func TestConcurrentReadersAndWriters(t *testing.T) {
 		}(g)
 	}
 
-	// Readers hammer every accessor for the duration.
+	// Readers hammer the state, entry, snapshot and node-list accessors for
+	// the duration.
 	for r := 0; r < 6; r++ {
 		readers.Add(1)
 		go func() {

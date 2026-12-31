@@ -30,9 +30,9 @@ import (
 
 // TestBorrow_EndsWithTheCallback pins that a borrow holds the enclave only for
 // the callback's duration. A Destroy issued from another goroutine during the
-// borrow must not complete inside it, and Freeze and Destroy on the borrowing
-// goroutine must go through once borrow has returned: both wait out in-flight
-// borrows, so a borrow that outlived its callback deadlocks this test.
+// borrow must not complete inside it, and must go through once borrow has
+// returned: Destroy waits out in-flight borrows, so a borrow that outlived its
+// callback deadlocks this test.
 func TestBorrow_EndsWithTheCallback(t *testing.T) {
 	e, err := enclave.NewMemorySized(32)
 	if err != nil {
@@ -92,7 +92,7 @@ func TestBorrow_RefusedBorrowIsProtectedMemoryError(t *testing.T) {
 }
 
 // TestBorrow_CallbackErrorIsNotWrapped pins that an error produced INSIDE the
-// borrow reaches the caller as itself. SplitBytes and CombineBytes return typed
+// borrow reaches the caller as itself. SplitProtected and CombineProtected return typed
 // *SplitError and *CombineError values from inside their borrows; wrapping them
 // in a locked-memory failure would misreport a malformed share as a refused
 // lock.
@@ -142,7 +142,7 @@ func TestSplitProtectedWith_ReleasesEveryScratchOnReturn(t *testing.T) {
 }
 
 // TestCombineProtectedWith_ReleasesTheDecodeBufferOnReturn is the combine half:
-// the decode buffer is borrowed across both passes, and only the reconstructed
+// the decode buffer is borrowed once in each pass, and only the reconstructed
 // secret may still be charged once combine returns.
 func TestCombineProtectedWith_ReleasesTheDecodeBufferOnReturn(t *testing.T) {
 	a := newBudget(t, 64)

@@ -114,12 +114,7 @@ func (cr *ComparisonReport) renderTerminal(w *strings.Builder) {
 	fmt.Fprintln(w)
 
 	for _, sc := range cr.Scenarios {
-		label := ScenarioLabels[sc.Scenario]
-		if label == "" {
-			label = sc.Scenario
-		}
-
-		fmt.Fprintf(w, "  Scenario: %s\n", label)
+		fmt.Fprintf(w, "  Scenario: %s\n", ScenarioLabel(sc.Scenario))
 		fmt.Fprintln(w, thinSep)
 
 		// Header row.
@@ -220,7 +215,8 @@ func FormatDurationNs(ns int64) string {
 	}
 }
 
-// Truncate shortens a string to maxLen characters.
+// Truncate shortens a string longer than maxLen bytes to maxLen bytes, the last
+// three of them "...". It panics when it has to shorten and maxLen is below 3.
 func Truncate(s string, maxLen int) string {
 	if len(s) <= maxLen {
 		return s

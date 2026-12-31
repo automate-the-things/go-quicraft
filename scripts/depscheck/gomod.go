@@ -11,12 +11,13 @@ const (
 	kindTool    = "tool"
 )
 
-// directive is one require or replace line of a go.mod file.
+// directive is one require, replace or tool line of a go.mod file.
 type directive struct {
 	Kind string
 	Line int
-	// Path and Version name the module required, or the module replaced.
-	// A replace's Version is empty unless it replaces one version only.
+	// Path and Version name the module required, or the module replaced;
+	// a tool's Path is its package path, with no Version. A replace's
+	// Version is empty unless it replaces one version only.
 	Path    string
 	Version string
 	// NewPath and NewVersion are the replacement. NewVersion is empty when
@@ -29,8 +30,8 @@ type directive struct {
 	Comment string
 }
 
-// parseGoMod reads the require and replace directives of a go.mod file, in
-// both the single-line and the block form. A comment belongs to a line when
+// parseGoMod reads the require, replace and tool directives of a go.mod file,
+// in both the single-line and the block form. A comment belongs to a line when
 // it trails the line or sits directly above it with no blank line between;
 // a comment above a "require (" block belongs to no line in it.
 func parseGoMod(file string, data []byte) ([]directive, error) {
@@ -155,7 +156,8 @@ func splitIndirect(comment string) (bool, string) {
 	return false, comment
 }
 
-// unquote returns a go.mod path written as a Go string literal unquoted.
+// unquote returns a go.mod path written as a double-quoted Go string
+// literal unquoted, and any other path as it is.
 func unquote(path string) (string, error) {
 	if !strings.HasPrefix(path, `"`) {
 		return path, nil
@@ -180,7 +182,8 @@ type dependency struct {
 // dependencies selects what deps-check compares: every direct require that
 // no replace overrides, and every replace onto a module version. Indirect
 // requires follow from the direct ones, and a local-directory replace (the
-// intra-repo sdk/go reference) has no published version to be behind.
+// go.mod of a nested module names the root so) has no published version to
+// be behind.
 func dependencies(file string, directives []directive) []dependency {
 	replaced := make(map[string]bool)
 	var deps []dependency

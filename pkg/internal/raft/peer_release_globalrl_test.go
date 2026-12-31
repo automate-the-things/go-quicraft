@@ -94,7 +94,7 @@ func TestPeer_ReleaseGlobalRateLimit_StartStopCyclesLeaveNoOrphanedBytes(t *test
 	ctx := context.Background()
 	probe := newGlobalRLPeer(ctx, t, 1, server.NewRateLimiter(1<<30))
 	oneShare := fillGlobalRLPeer(ctx, t, probe, 8)
-	// A limit just under one shard's share: a cycle that left any of it
+	// A limit just under one shard's share: a cycle that left it
 	// behind would rate-limit the host by the end.
 	global := server.NewRateLimiter(oneShare - 1)
 

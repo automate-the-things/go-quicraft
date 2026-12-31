@@ -107,8 +107,8 @@ func (s *snapshotFileCollection) AddFile(fileID uint64, path string, metadata []
 type Type uint64
 
 const (
-	// RegularStateMachine identifies an in-memory state machine where all
-	// operations are serialized by the framework.
+	// RegularStateMachine identifies an in-memory state machine whose
+	// Update never runs alongside another of its methods.
 	RegularStateMachine Type = 1
 
 	// ConcurrentStateMachine identifies a state machine that supports

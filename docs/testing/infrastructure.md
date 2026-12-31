@@ -1,7 +1,7 @@
 # Testing infrastructure
 
 > **Status: NORMATIVE** · Scope: go-quicraft's test suites, build tags, injectors
-> and gates: `Makefile`, `test/`, `.github/workflows/` · Last verified: 2026-12-23
+> and gates: `Makefile`, `test/`, `.github/workflows/` · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 What each suite is built from, which build tag gates it, and why the gates are
@@ -47,19 +47,23 @@ ci-full` compiles and runs every tag. It leaves out `make test-upgrade`,
 
 | Suite | `ci.yml` job | Other workflows |
 |---|---|---|
-| Unit | `unit` (4 shards), then `coverage` | `release.yml` |
-| Integration | `integration` (package shards, plus WAL-sync legs) | `release.yml` (`test/integration/` only) |
-| Process crashes | `toolchain-suites` | `consensus-nightly.yml`, 50 cycles; `release.yml` (`process-crash`, with `test/durable/`) |
-| Rolling upgrade | `toolchain-suites` | `release.yml`, for a tag after `v1.0.0-rc.2` that is not an alpha |
-| Mixed wire versions | `toolchain-suites` | `release.yml` |
-| I/O fault injection | `toolchain-suites` | `release.yml` |
-| Network partition | `netfault` | `consensus-nightly.yml`, `release.yml` |
+| Unit | `unit` (4 shards), then `coverage` | `release-gates.yml` |
+| Integration | `integration` (package shards, plus WAL-sync legs) | `release-gates.yml` (`test/integration/` only) |
+| Process crashes | `toolchain-suites` | `consensus-nightly.yml`, 50 cycles; `release-gates.yml` (`process-crash`, with `test/durable/`) |
+| Rolling upgrade | `toolchain-suites` | `release-gates.yml`, for a version after `v1.0.0-rc.2` that is not an alpha |
+| Mixed wire versions | `toolchain-suites` | `release-gates.yml` |
+| I/O fault injection | `toolchain-suites` | `release-gates.yml` |
+| Network partition | `netfault` | `consensus-nightly.yml`, `release-gates.yml` |
 | Linearizability under faults | none | `consensus-nightly.yml` |
-| Simulated cluster | `unit` | `consensus-nightly.yml`, with fresh seeds |
-| Fuzz seeds and corpus | `fuzz-seeds`, on the weekly schedule and by hand only | none |
-| Fuzz mutation | none | `consensus-nightly.yml`, `release.yml`, `fuzz.yml`, `batch.yml` |
-| FIPS | `fips` | `release.yml` |
+| Simulated cluster | `unit` | `consensus-nightly.yml`, with fresh seeds; `release-gates.yml` |
+| Fuzz seeds and corpus | `fuzz-seeds`, on the weekly schedule and by hand only | `release-gates.yml` |
+| Fuzz mutation | none | `consensus-nightly.yml`, `release-gates.yml`, `fuzz.yml`, `batch.yml` |
+| FIPS | `fips` | `release-gates.yml` |
 | Soak | `soak`, on the weekly schedule and by hand only | `batch.yml` |
+
+`release-gates.yml` holds the release gates and runs only when another workflow
+calls it: `release.yml` for a candidate or final tag, and `release-on-push.yml`
+for the commit an automatic alpha is made from.
 
 `ci.yml` runs on pull requests, in the merge queue, on pushes to `main`, by
 hand, and weekly (Thursday 05:00 UTC). On a pull request the `integration`,
@@ -71,11 +75,12 @@ suites.
 
 `consensus-nightly.yml` runs daily at 02:35 UTC: fresh simulated-cluster seeds
 for 30 minutes, `make ci-netfault`, `make ci-fault-linearizability`, each raft,
-session and engine fuzz target alone for `FUZZ_TIME=360s`, and 50 cycles of
+session and engine fuzz target alone for `FUZZ_TIME=328s`, and 50 cycles of
 `make test-clusterproof` on a fresh seed. A failure opens or updates one issue,
 with the commands that replay the failing seeds.
-`nightly.yml` holds the dependency and vulnerability scans; it runs no test
-suite.
+`nightly.yml` holds the dependency and vulnerability scans, and a job that runs
+`make lint-sweeps` once the Makefile has that target; today it has none, so the
+job only looks for it. The workflow runs no test suite.
 
 ### Integration tests
 
@@ -143,7 +148,7 @@ majority; the partition primitive catches that mutant.
 | `SetLinkFaults(from, to, LinkFaults{Loss, Duplicate, Delay, Jitter})` | seeded loss, duplication and delay on one directed edge; a non-zero `Jitter` reorders messages on that edge; the zero `LinkFaults` removes the plan |
 | `Decide(shardID, from, to)` | the `Action` (drop, delay, duplicates) for the next message on an edge: a partition drop, else the edge's seeded plan; the transport calls it on every `Send` |
 | `Injected()` | `Counters` of messages dropped, delayed and duplicated since the last `Heal` |
-| `Heal()` | removes every fault, link plans, per-link sequences and counters; register it with `t.Cleanup`, because the state is process-global |
+| `Heal()` | removes every fault, link plans, per-link sequences and the `Injected` counters; register it with `t.Cleanup`, because the state is process-global. `CutDropped`, `Holds` and the snapshot counts are kept for the life of the process, and a copy already held is still in flight until `Pending()` is 0 |
 | `BlockedCount()` | number of installed faults, link plans included |
 
 Drops apply on the sending side, which can express any directed cut, and they
@@ -188,8 +193,9 @@ target runs it.
 
 `make ci-fault-linearizability` runs every `TestFaults_` case: partitions,
 loss with delay and reordering, membership churn, snapshot recovery, leadership
-transfer, and all of them at once, each under the Porcupine checker. Replay a
-failure with `QUICRAFT_FAULT_SEED=<logged seed>`.
+transfer, and all of them at once, each under the Porcupine checker, plus the
+harness checks that start no cluster. Replay a failure with
+`QUICRAFT_FAULT_SEED=<logged seed>`.
 
 `TestFaults_Partitions` runs once with ReadIndex reads and once with LeaseRead
 on. Its plan runs each kind of cut (isolated leader, minority split, one
@@ -199,15 +205,16 @@ the leader is cut off, the case waits for a majority node to lead a later term,
 writes a key through the majority and then reads it from the old leader for as
 long as that one still reports that it leads, and once more after it steps
 down. Every read is called after the write returned, so a stale answer fails
-the checker, and a refused or timed-out read still counts. The case logs how
-many reads met the old leader while it still reported that it led: those are
-the reads a lease the old leader wrongly trusted would serve, and a lease check
-forced to pass fails the LeaseRead run on them. A read sent after the
-step-down proves only that the old leader stepped down. With LeaseRead on, an
-isolated-leader phase repeats, up to four runs of each, until one probe read
-has met the old leader while it still reported that it led; a run in which
-none did is reported as skipped, since it did not test the lease, and every
-run logs how often the phase was repeated.
+the checker, and a refused or timed-out read still counts. For each
+read the case looks up what the old leader's lease check recorded for that
+read's request key. A lease it still held fails the case, whatever value the read
+returned, so a lease check forced to pass fails the LeaseRead run. A refused
+lease is the evidence that the lease was tested. That the old leader still
+reported that it led when the read was sent is not, because the read may never
+have reached the check. With LeaseRead on, an isolated-leader phase repeats, up
+to four runs of each, until the lease check has refused a probe read; a run in
+which it never did is reported as skipped, and every run logs how often the
+phase was repeated.
 
 The tests in `partition_test.go`, `asymmetric_partition_test.go` and
 `quorum_loss_test.go` use `stopNode`, so they do not cover the
@@ -224,24 +231,25 @@ times, or a short write that disturbs the delegate before returning an error.
 
 Two tiers:
 
-- 15 tests behind `quicraft_errfs` (`waldb_test.go`, 13; `durability_test.go`,
-  2) drive the WAL and LogDB through injected failures: torn tails and repair,
+- 18 tests behind `quicraft_errfs` (`waldb_test.go`, 13; `durability_test.go`,
+  2; `relocate_test.go`, 3) drive the WAL and LogDB through injected failures: torn tails and repair,
   a failed fsync losing only unacknowledged data, sync failure, a state write
   failure and a clean reopen after it, a partial batch across shards, typed
   error wrappers through recovery, command payload integrity, `Stat` failure
   during replay, `OpenFile` and `MkdirAll` failure, compaction remove and
-  readdir failure, `Reset` clearing state, and idempotent recovery.
-- 10 untagged tests in `errfs_unit_test.go` and `harness_test.go` test the
+  readdir failure, `Reset` clearing state, idempotent recovery, and a relocation
+  killed at every step or cut by a power loss.
+- 11 untagged tests in `errfs_unit_test.go` and `harness_test.go` test the
   injector: the `injectAt` argument to `New` fires on exactly the Nth operation, `OnlyOps` restricts
   and rejects unknown operations, `Times` bounds the budget, a short write
   disturbs the delegate, and every non-injecting operation delegates. They run
   in `make test`, because an injector that silently stopped injecting would
-  make the 15 tagged tests pass for the wrong reason.
+  make the 18 tagged tests pass for the wrong reason.
 
 `make errfs-waldb` runs the tagged suite with `-v`, which you want when one
 fails: the test name is the only way to tell which injection point produced the
 failure. `make ci-errfs` is the same without `-v`; CI runs it in the
-`toolchain-suites` job and in release.yml's `errfs` gate. Both keep `-race`, because a torn
+`toolchain-suites` job and in the `errfs` gate of `release-gates.yml`. Both keep `-race`, because a torn
 recovery path shows up as a race rather than a wrong answer.
 
 ### Fuzzing
@@ -252,11 +260,11 @@ Every package has a `make fuzz-<pkg>` target and the `quicraft_fuzz` tag:
 |---|---|---|
 | `pkg/proto` | `fuzz-proto` | Entry, Message, MessageBatch, State, Membership, ConfigChange, Snapshot, SnapshotChunk: round-trip and crash |
 | `pkg/logdb/waldb` | `fuzz-waldb` | WAL record codec and recovery; the replayed record payloads, the COMPACTED and RETIRED files, the WAL format marker and the snapshot record's membership maps, each through its production decoder |
-| `pkg/internal/transport` | `fuzz-transport` | frame headers, heartbeat detection, frames with payload, the message-frame receive path |
+| `pkg/internal/transport` | `fuzz-transport` | frame headers, heartbeat detection, frames with payload, the message-frame receive path, the snapshot header and chunk stream |
 | `pkg/internal/transport/revocation` | `fuzz-revocation` | certificate revocation list parsing |
 | `pkg/internal/session` | `fuzz-session` | session encoding boundaries |
 | `pkg/seal` | `fuzz-seal` | AEAD encrypt and decrypt across epochs |
-| `pkg/internal/raft` | `fuzz-raft` | adversarial step sequences, log recovery |
+| `pkg/internal/raft` | `fuzz-raft` | adversarial step sequences, log recovery, the configuration fold |
 | `pkg/internal/engine` | `fuzz-engine` | snapshot metadata |
 | `pkg/batch` | `fuzz-batch` | batch decoding |
 | `pkg/crypto/shamir` | `fuzz-shamir` | secret sharing |
@@ -286,7 +294,7 @@ Three different things are called fuzzing here:
   budget divided by `FUZZ_MUT_DIVISOR` (6). A package
   without a calibrated budget fails the gate instead of running unbounded.
 
-  The target covers the packages in `FUZZ_MUT_PKGS`; `release.yml` runs it for
+  The target covers the packages in `FUZZ_MUT_PKGS`; `release-gates.yml` runs it for
   every package in the table above, `pkg/internal/rsm` and `pkg` included.
 
 The search stays off the pull-request path: a crash it finds depends on the RNG
@@ -295,7 +303,7 @@ being trusted.
 
 | Workflow | Starts | Targets | Budget per target |
 |---|---|---|---|
-| `consensus-nightly.yml` | daily | every raft, session and engine target, one at a time (`fuzz-one`) | 360s |
+| `consensus-nightly.yml` | daily | every raft, session and engine target, one at a time (`fuzz-one`) | 328s |
 | `fuzz.yml` | by hand | the thirteen packages in the table above | a calibrated execution count, or the `execs` input |
 | `batch.yml`, `fuzz` job | by hand, `jobs` set to `all` or `fuzz` | every target, over 8 shards | the `fuzztime` input, default 20m |
 
@@ -316,7 +324,6 @@ Durations are for the default tick; they lengthen with the WAL fsync on.
 | Test (`TestLinearizability_…`) | Nodes | Clients | Duration | Fault |
 |---|---|---|---|---|
 | `3Node_Normal` | 3 | 8 | 5s | none |
-| `5Node_Normal` | 5 | 8 | 5s | none |
 | `3Node_SingleKeyContention` | 3 | 8 | 5s | none, one key |
 | `3Node_LeaseRead` | 3 | 8 | 5s | none, LeaseRead path |
 | `3Node_SessionProposal` | 3 | 4 | 5s | none, at-most-once sessions; fails unless a duplicate under a reused series returned |
@@ -328,12 +335,12 @@ Durations are for the default tick; they lengthen with the WAL fsync on.
 | `3Node_LeaderRestart` | 3 | 4 | 12s | leader restarted, rejoins as follower |
 | `5Node_MultipleLeaderFailovers` | 5 | 4 | 15s | two leaders stopped in sequence |
 | `5Node_MembershipAddRemove` | 5 | 4 | 15s | add then remove a node |
-| `5Node_RollingRestart` | 5 | 4 | 20s | each node restarted, never two down |
+| `5Node_RollingRestart` | 5 | 4 | 20s | three followers restarted in turn, never two down; the leader is not restarted |
 | `5Node_HighThroughput` | 5 | 16 | 30s | none |
 
 The rest of the package: `TestRestartedReplicaResumesReplication`
 (`catchup_probe_test.go`, a restarted replica starved by a full inflight
-window); the soaks in `soak_chaos_test.go` (`TestSoak_ChaosUnderSustainedLoad`,
+window) and `TestCatchUpCycle_SameLeadership` in the same file; the soaks in `soak_chaos_test.go` (`TestSoak_ChaosUnderSustainedLoad`,
 `TestSoak_RollingRestartUnderLoad`, `TestSoak_LeaderCloseDoesNotStallWrites`);
 `TestSoak_RollingRestart_ReadYourWrites`; `kill_restart_test.go`, which kills a
 child process with SIGKILL after acknowledgements, in mid-batch and during a
@@ -385,13 +392,13 @@ gate), `prefix` (the startup watermark is resolved but never raised) and
 invariant and its replay command:
 
 ```bash
-go test ./pkg/internal/raft -run 'TestClusterSim_Replay$' -sim.seed=1348 -sim.mode=prefix
+go test ./pkg/internal/raft -run 'TestClusterSim_Replay$' -sim.seed=1376 -sim.mode=prefix
 ```
 
 The known seeds also replay one at a time as subtests: `-run
-'TestClusterSim_KnownSeeds/seed=1348$'` (gated), `-run
-'TestClusterSim_KnownSeedsFailWithoutTheCampaignConfigFix/seed=1348$'` (prefix)
-and `-run 'TestClusterSim_FindsTwoLeadersWithoutTheConfigGate/seed=1348$'`
+'TestClusterSim_KnownSeeds/seed=1376$'` (gated), `-run
+'TestClusterSim_KnownSeedsFailWithoutTheCampaignConfigFix/seed=1376$'` (prefix)
+and `-run 'TestClusterSim_FindsTwoLeadersWithoutTheConfigGate/seed=1376$'`
 (nogate). `TestClusterSim_RandomSchedules/seed=N` covers seeds 1 to 16 only;
 the nightly run draws fresh seeds, numbered from its run ID, and stops after 30
 minutes.
@@ -399,18 +406,90 @@ minutes.
 Gated, every known seed must commit entries and a membership change, and its
 gate must meet a campaign whose log proves a config change committed above
 the watermark `NewPeer` armed; a gate that refused every campaign fails there.
+The earlier known seeds 1348, 2817, 3020, 3575 and 363 run there too; they no
+longer break an invariant without the gate. A change of the schedule, in the
+simulation or in what a `Peer` accepts, asks for a new choice of seeds.
 The negative control is `prefix`, where every known seed must break an
 invariant within 4000 steps:
 
 | Seed | Failing step (prefix) | Invariant |
 |---|---|---|
-| 1348 | 2225 | election safety: replicas 4 and 3 both led term 9 |
 | 1376 | 2956 | election safety: replicas 1 and 3 both led term 8 |
-| 2817 | 1298 | election safety: replicas 3 and 2 both led term 6 |
-| 3020 | 2783 | election safety: replicas 1 and 4 both led term 6 |
-| 3575 | 2265 | election safety: replicas 7 and 3 both led term 4 |
-| 363 | 960 | committed entries durable: leader 2 of term 4 lacks committed index 25 |
+| 4405 | 861 | election safety: replicas 4 and 3 both led term 4 |
+| 5160 | 1172 | election safety: replicas 1 and 3 both led term 6 |
+| 6990 | 1885 | election safety: replicas 3 and 1 both led term 6 |
+| 8121 | 1333 | election safety: replicas 4 and 2 both led term 5 |
 | 1021 | 785 | committed entries durable: leader 4 of term 3 lacks committed index 22 |
+| 98 | 2579 | committed entries durable: leader 2 of term 8 lacks committed index 48 |
+| 149 | 1873 | committed entries durable: leader 3 of term 8 lacks committed index 30 |
+| 384 | 1015 | committed entries durable: leader 2 of term 5 lacks committed index 27 |
+| 447 | 3432 | committed entries durable: leader 3 of term 8 lacks committed index 67 |
+| 519 | 3231 | committed entries durable: leader 4 of term 7 lacks committed index 61 |
+
+### Release candidate evidence
+
+`make candidate-evidence` runs, in rounds until `EVIDENCE_SECONDS` have passed:
+the linearizability suite under live faults (`make ci-fault-linearizability`),
+fresh simulated cluster seeds, `make ci-netfault` and mutation fuzzing. The
+first round always runs whole. `EVIDENCE_SEED` is the base of every seed and
+`EVIDENCE_JOB` numbers the job, so parallel jobs need different values of both,
+with the bases at least a million apart.
+The logs and `job-<n>.json` go to `EVIDENCE_OUT`.
+
+`candidate-evidence.yml` runs it for a candidate as 12 jobs of 5 hours, each on
+seeds of its own. Start it by hand on the candidate's tag, which must contain
+the workflow:
+
+```sh
+gh workflow run candidate-evidence.yml --ref vX.Y.Z-rc.N
+```
+
+It refuses any other ref. Each job uploads its result and logs, passed or
+failed. The last job joins the results into the record, shows it in the run's
+summary and uploads it as `<tag>.md`. The workflow commits nothing: a person
+commits that file as `docs/testing/rc-evidence/<tag>.md`. "Re-run failed jobs"
+may repeat a job that was lost without a result. Two results of one job fail
+the record, and a run cannot be repeated as a whole: start a new one.
+
+A run is evidence for one commit, so it refuses a tree with uncommitted
+changes. It counts passes: a skipped suite, a fault case without a Porcupine
+verdict, or zero operations fails the job, and so does a suite that hangs or a
+fuzz target that ran for less than the time asked. The
+two tests of the lease probe itself record no history and need no verdict. A
+fault case may skip a round that could not test its property, but it must pass
+in another round of the job.
+
+`scripts/candidate-evidence.py record` joins the job files into
+`docs/testing/rc-evidence/<tag>.md`. It writes a failing record when a job is
+missing, doubled, unreadable, failed, ran another commit or shares a seed with
+another job, and when the jobs add up to less than 60 machine-hours.
+
+`make release` runs `scripts/check-rc-evidence.sh`. A stable version is refused
+unless the newest `-rc.N` tag of that version has a passing record of at least
+60 machine-hours for its own commit, and only `VERSION`, `CHANGELOG.md`,
+`changelog.d/` and `docs/` changed since the tag. Pre-release versions need no
+record.
+
+The run catches an undone fix. On main at `1d9f7b6c5`, in a commit that was
+never merged, `NewPeer` got the gate from before the `campaign-config-current`
+fix (#1473): `r.resolveStaleConfig` folded to the commit index recovered at
+startup and no further, as `prefix` does. All four suites ran, and only the
+simulated cluster failed: `TestClusterSim_Replay`, and 11 of the 16 seeds of
+`TestClusterSim_KnownSeeds`. Shortened output, with the failures as in
+`job-1.json`:
+
+```text
+$ make candidate-evidence EVIDENCE_SECONDS=1 EVIDENCE_SEED=1376
+seed=1376 mode=gated step=2956: invariant violated: election safety: replicas 1 and 3 both led term 8
+"result": "fail"
+"suite": "simulated cluster, fixed seeds (exit 1)"
+"replay": "go test ./pkg/internal/raft/ -run '^TestClusterSim_'"
+"suite": "simulated cluster (exit 1)"
+"replay": "go test ./pkg/internal/raft/ -run '^TestClusterSim_Replay$' -sim.seed=1376"
+```
+
+The last replay command fails at the same step with the fix undone and passes
+on main.
 
 ## Shared test packages
 
@@ -426,6 +505,8 @@ invariant within 4000 steps:
 | `testpki/` | one CA per cluster and one keypair per host, so every host has a distinct node identity |
 | `electionbudget/` | the election wait budgets (`Round`, `LeaderElection`, `Failover`) every suite derives from its own `ElectionRTT` and `RTTMillisecond` |
 | `proposer/` | submits proposals and linearizable reads to whichever replica leads at the moment of the call |
+| `leaderwait/` | waits until a host names a shard's leader |
+| `applyorder/` | fails a test when one of its state machines saw a duplicate, backward or replayed apply, and encodes the put command they read |
 | `membership/` | applies membership changes through the current leader and treats the retry of an already committed change as success |
 | `lockedmem/` | reads the kernel's view of this process's mappings (Linux), so tests can assert a page is locked or read-only |
 | `buildgates/` | untagged tests for the parts of the build that are not Go: action SHA pins and analyser version pins, CI gate wiring, the integration Dockerfile, module downloads and their credentials, FIPS and fuzz budgets, release inputs and the tag guard, export-ignored private workflows, the remote staging guard; and two rules over the integration trees: route through the leader, never reserve port 0 |
@@ -451,7 +532,7 @@ CI's `unit` job runs `make coverage-shard` and its `coverage` job runs
 `make coverage-merge`, the two halves of `make coverage`, with
 `COVERAGE_THRESHOLD=90`. The one point of tolerance is the workflow's, not the
 Makefile's: a single package's flaky test contributes no coverage when it
-fails, and must not fail the gate twice. `release.yml` holds the total to 91.
+fails, and must not fail the gate twice. `release-gates.yml` holds the total to 91.
 
 The gate fails on a missing or empty profile and on any value that is not a
 number before it compares, because a comparison with an empty value can pass
@@ -512,7 +593,8 @@ OS fails before merge.
 `make remote-<target>` rsyncs the working tree to `REMOTE_HOST` (required, no
 default; optional `REMOTE_USER` and `REMOTE_WORKDIR`, default
 `~/ci/go-quicraft`) and runs `make <target>` there, streaming output back. It is
-a pattern rule, so no target needs enrolling.
+a pattern rule, so no target needs enrolling, but one that reads git
+fails there; see [the overview](overview.md#running-heavyweight-suites-off-box).
 
 Every target runs under `-race`, and the integration suites stand up multi-node
 QUIC clusters. On a busy workstation that contention expires the 30-second
@@ -525,10 +607,9 @@ tree including uncommitted edits, so a target that reads git does not work on
 the remote. Among the common testing targets, these fail:
 `check-tool-versions` (and so `ci` and `ci-full`); `test`, `coverage` and
 `coverage-shard`, which run `test/releasability`; `bench-compare` and
-`bench-baseline`, which resolve revisions; `test-upgrade`; `integration-test-sbom`; and every target that names the
-integration image (the container `integration-test` targets, `docker-build`,
-`docker-build-it`, `docker-clean`, `docker-integration-down`, `it-image`,
-`trivy-image`), whose tag hashes the files `git ls-files` lists. `api-check`
+`bench-baseline`, which resolve revisions; `test-upgrade`; and `integration-test-sbom`. The targets that name the
+integration image work: its tag hashes the files `git ls-files` lists, and
+`make remote-<target>` passes the locally computed tag (`IT_TAG`). `api-check`
 passes there without comparing anything, because it finds no release tag.
 The build output under `build/` stays behind, but `build/docker`, which the
 image targets build from, ships.

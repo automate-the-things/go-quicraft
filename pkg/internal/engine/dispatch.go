@@ -25,11 +25,12 @@ import (
 )
 
 // listenerQueueSize bounds the notification queue. Only COLD-PATH
-// notifications travel on it — leadership transitions, campaign launches and
-// terminal shard failures — so a thousand slots is several orders of magnitude
-// more than a healthy host produces between dispatcher wake-ups. The queue
-// fills only when a listener violates the documented non-blocking contract, and
-// what happens then is spelled out on dispatch.
+// notifications travel on it — leadership transitions, campaign launches,
+// snapshot and compaction events, and terminal shard failures — so a thousand
+// slots is several orders of magnitude more than a healthy host produces
+// between dispatcher wake-ups. The queue fills only when a listener violates
+// the documented non-blocking contract, and what happens then is spelled out
+// on dispatch.
 const listenerQueueSize = 1024
 
 // listenerDispatcher runs user-visible notifications on ONE dedicated goroutine
@@ -53,7 +54,9 @@ const listenerQueueSize = 1024
 // the instance: the dispatcher goroutine holds no engine lock, so a listener may
 // call any Host API, including the synchronous StopShard. The exception is
 // Host.Close: it waits for this goroutine, so a listener that calls it waits
-// for itself.
+// for itself. So does a listener that waits for a later notification, as
+// Host.ExecuteOnLeader does while no leader is known; that work belongs on
+// another goroutine.
 //
 // # Ordering guarantee
 //
@@ -64,13 +67,18 @@ const listenerQueueSize = 1024
 //
 // There is deliberately NO ordering guarantee between dispatched notifications
 // and the callbacks that remain synchronous (OnApplied, OnCommitted,
-// OnReadyToRead, OnProposalFailed, OnReadIndexBatched, OnReadIndexFailed). Those
+// OnReadyToRead, OnProposalFailed, OnProposalRejected, OnReadIndexBatched,
+// OnReadIndexFailed, OnShardFailed, and the snapshot pool's callbacks). Those
 // resolve pending client requests and have documented happens-before
 // relationships with raft.Peer.Handle — OnReadIndexBatched must register its
 // aliases before the ReadIndex reaches raft, or a single-node shard completes
 // the batch key before the aliases exist — so they cannot be queued behind user
-// code. They are also unordered with respect to each other (they run on three
+// code. They are also unordered with respect to each other (they run on
 // different worker tiers).
+//
+// Nor is there one against UnloadNode: a notification can be delivered after
+// its node was unloaded and the same replica was loaded again. The leader and
+// campaign notifications name their node's raft peer for that (see Callback).
 //
 // # Queue-full policy
 //
@@ -93,7 +101,8 @@ const listenerQueueSize = 1024
 //     on it has nothing else to wake it.
 //   - Campaign launches and shard failures are dropped, counted in
 //     ListenerNotificationsDropped, and logged at ERROR with the shard, the
-//     reason and the running total, so the event still reaches the operator's
+//     campaign's term or the failure's error, and the running total,
+//     so the event still reaches the operator's
 //     log even though it does not reach their listener. Retaining them instead
 //     would mean holding engine liveness hostage to a listener that is, by
 //     construction, not consuming.

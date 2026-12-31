@@ -281,8 +281,10 @@ type issuerSets struct {
 // are cached with configurable TTL to avoid per-handshake HTTP calls.
 //
 // Checker is safe for concurrent use by multiple goroutines. The TLS
-// handshake path (IsRevoked) uses read locks and atomic cache lookups
-// to minimize contention with the background CRL reload goroutine.
+// handshake path (IsRevokedUnder) gets its issuers from the caller and takes
+// only read locks on the CRL state and the OCSP cache, to minimize contention
+// with the background CRL reload goroutine. An OCSP cache miss takes the
+// cache's write lock for the moment it stores the verdict.
 type Checker struct {
 	// mu protects revokedSet, adminRevoked, crlHashes, and crlCurrent.
 	mu         sync.RWMutex
@@ -471,7 +473,6 @@ func containsCert(set []*x509.Certificate, cert *x509.Certificate) bool {
 	return slices.ContainsFunc(set, cert.Equal)
 }
 
-// issuerSet returns the current candidate issuers.
 // issuerSnapshot returns the current issuer sets as one value. A lookup that
 // needs both sets reads them from one snapshot. It never returns nil.
 func (c *Checker) issuerSnapshot() *issuerSets {
@@ -1762,7 +1763,7 @@ func (c *Checker) queryOCSP(cert, issuerCert *x509.Certificate) (bool, time.Time
 	// Build the OCSP request using golang.org/x/crypto/ocsp.
 	//
 	// Nonce note: this x/crypto/ocsp version cannot attach a nonce
-	// extension (RFC 8954) — CreateRequest's RequestOptions carries only a
+	// extension (RFC 8954, RFC 9654) — CreateRequest's RequestOptions carries only a
 	// Hash field and no extension support — so request/response binding via
 	// nonce is not possible here. Replay protection instead relies on the
 	// freshness validation below (validateOCSPFreshness): a captured "good"

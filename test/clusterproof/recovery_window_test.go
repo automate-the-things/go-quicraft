@@ -12,7 +12,7 @@ import (
 )
 
 // TestClusterproof_CheckerDownWindowCarryover: a write and a read begun in
-// one outage and answered in the next count in neither, and the next outage
+// one outage and answered in the next do not count in the next, which
 // still needs operations of its own.
 func TestClusterproof_CheckerDownWindowCarryover(t *testing.T) {
 	h := &harness{t: t}
@@ -165,7 +165,7 @@ func TestClusterproof_CheckerRecoveryDeadline(t *testing.T) {
 	})
 
 	// One replica's probe takes 40s; the others need two of 15s each. One
-	// after another they would take 70s.
+	// after another they would take 100s.
 	run("slow_probe_in_time", func(t *testing.T, h *harness) {
 		var probes [replicas]atomic.Int32
 		probe := func(i int) (snapStatus, error) {
@@ -217,6 +217,38 @@ func TestClusterproof_CheckerRecoveryDeadline(t *testing.T) {
 		}
 		if took != 65*time.Second {
 			t.Errorf("recoverAll gave up after %v, want 65s, the end of the slow probe", took)
+		}
+	})
+
+	// Polls fall on multiples of 20ms. The first probe of replica 3 fails at
+	// 59.965s, so only a retry in the poll at 59.980s, the next one, answers
+	// within the limit.
+	run("retry_in_last_poll", func(t *testing.T, h *harness) {
+		var probes atomic.Int32
+		probe := func(i int) (snapStatus, error) {
+			if i != 2 {
+				return recovered, nil
+			}
+			if probes.Add(1) == 1 {
+				time.Sleep(59965 * time.Millisecond)
+				return snapStatus{}, errors.New("not serving")
+			}
+			time.Sleep(10 * time.Millisecond)
+			return recovered, nil
+		}
+		writeDuring(h, time.Second)
+		recs, took, err := h.recoverAll(limit, noRestart, probe, noCheck)
+		if err != nil {
+			t.Fatalf("recoverAll = %v, want nil", err)
+		}
+		if want := [replicas]snapStatus{recovered, recovered, recovered}; recs != want {
+			t.Errorf("recoverAll records = %+v, want %+v", recs, want)
+		}
+		if took != 59990*time.Millisecond {
+			t.Errorf("recoverAll took %v, want 59.99s, the time of the retry's answer", took)
+		}
+		if n := probes.Load(); n != 2 {
+			t.Errorf("replica 3 was probed %d times, want 2", n)
 		}
 	})
 

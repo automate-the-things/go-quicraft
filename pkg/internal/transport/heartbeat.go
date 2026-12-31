@@ -22,10 +22,11 @@ import (
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 )
 
-// heartbeatBatchPrefixSize is the size of the pre-serialized MessageBatch
-// header for heartbeat frames: BinVer(8) + DeploymentID(8) + SourceAddrLen(4)
-// + SourceAddr(N). The RequestsCount(4) is appended per-send since the
-// number of messages varies.
+// heartbeatBatchFixedPrefix is the fixed part of the pre-serialized
+// MessageBatch header for heartbeat frames: BinVer(8) + DeploymentID(8) +
+// SourceEpoch(8) + MaxBinVer(8) + SourceAddrLen(4), followed by SourceAddr(N).
+// The RequestsCount(4) is appended per-send since the number of messages
+// varies.
 //
 // The full prefix size is computed at runtime from the local address length.
 const heartbeatBatchFixedPrefix = 8 + 8 + 8 + 8 + 4 // 36 bytes: BinVer+DeploymentID+SourceEpoch+MaxBinVer+AddrLen
@@ -36,12 +37,13 @@ const heartbeatBatchFixedPrefix = 8 + 8 + 8 + 8 + 4 // 36 bytes: BinVer+Deployme
 const heartbeatWriteDeadline = 2 * time.Second
 
 // initHeartbeatPrefix pre-serializes the MessageBatch header fields that
-// are identical for every heartbeat frame: BinVer, DeploymentID, and
-// SourceAddress. Called once from Start() after the local address is known.
+// are identical for every heartbeat frame: DeploymentID, SourceEpoch,
+// MaxBinVer and SourceAddress, plus a default BinVer that each send
+// overwrites. Called once from Start() after the local address is known.
 //
 // Wire layout of the prefix (must match proto.MessageBatch's fixed region):
 //
-//	[BinVer:8][DeploymentID:8][SourceEpoch:8][SourceAddrLen:4][SourceAddr:N]
+//	[BinVer:8][DeploymentID:8][SourceEpoch:8][MaxBinVer:8][SourceAddrLen:4][SourceAddr:N]
 func (t *QUICTransport) initHeartbeatPrefix() {
 	addr := t.localAddr()
 	prefixLen := heartbeatBatchFixedPrefix + len(addr)
@@ -237,7 +239,7 @@ func (t *QUICTransport) sendHeartbeatBatch(target, want string, msgs []proto.Mes
 
 // isHeartbeatBatch returns true if all messages in the batch are heartbeat
 // or heartbeat response types carrying neither entries nor a snapshot. This is
-// used by Send() to route batches to the heartbeat fast path. The fast path
+// used by sendGroup to route batches to the heartbeat fast path. The fast path
 // marshals each message into a fixed HeartbeatMessageSize slot, so a heartbeat
 // carrying ANY variable-length payload must fall through to the general
 // sendBatch path — the fixed-size buffer would otherwise overflow and the

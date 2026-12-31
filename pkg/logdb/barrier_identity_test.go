@@ -20,13 +20,18 @@ type pointerBarrier struct{ id int }
 
 type otherPointerBarrier struct{ id int }
 
-// sliceBarrier is not comparable: == on two of them panics.
+// nestedBarrier has the address of its first field.
+type nestedBarrier struct{ first pointerBarrier }
+
+// sliceBarrier is not comparable: == on two interface values that hold one
+// panics.
 type sliceBarrier struct{ labels []string }
 
 func TestSameBarrier(t *testing.T) {
 	p := &pointerBarrier{id: 1}
 	q := &pointerBarrier{id: 1}
 	o := &otherPointerBarrier{id: 1}
+	n := &nestedBarrier{first: pointerBarrier{id: 1}}
 	v := sliceBarrier{labels: []string{"a"}}
 	var typedNil *pointerBarrier
 	cases := []struct {
@@ -37,6 +42,8 @@ func TestSameBarrier(t *testing.T) {
 		{name: "same pointer", a: p, b: p, want: true},
 		{name: "equal contents, different pointers", a: p, b: q, want: false},
 		{name: "different pointer types", a: p, b: o, want: false},
+		{name: "struct and its first field, same address", a: n, b: &n.first, want: false},
+		{name: "same field pointer", a: &n.first, b: &n.first, want: true},
 		{name: "non-comparable value and its copy", a: v, b: v, want: false},
 		{name: "comparable equal values", a: pointerBarrier{id: 1}, b: pointerBarrier{id: 1}, want: false},
 		{name: "nil and pointer", a: nil, b: p, want: false},

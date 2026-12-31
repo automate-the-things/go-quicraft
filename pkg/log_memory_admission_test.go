@@ -281,6 +281,73 @@ func TestLogMemory_HostHeldBytesBounded(t *testing.T) {
 		peak.Load(), checked.Load(), most, admitted, refusals)
 }
 
+// TestHostLimit_CountsUnappliedBytes checks that the host limit counts the
+// unapplied bytes beside the stored ones. One entry is held in its apply: its
+// stored bytes alone are under the limit, as are its unapplied bytes alone,
+// and only their sum passes it. The next proposal is refused; once the entry
+// is applied, its stored bytes no longer refuse one. Snapshots are off, so
+// nothing but the apply frees any bytes.
+func TestHostLimit_CountsUnappliedBytes(t *testing.T) {
+	const (
+		shardID = 78
+		guard   = 30 * time.Second
+	)
+	cmd := make([]byte, 64<<10)
+	entry := uint64((&proto.Entry{Cmd: cmd}).Size())
+	limit := entry + entry/2
+
+	h := newLogMemoryHost(t, limit, nil)
+	machine := newHoldableSM()
+	// Registered after the host's own cleanup, so it runs before Host.Close,
+	// which joins the held apply.
+	t.Cleanup(machine.release)
+	cfg := testShardConfig(shardID, 1)
+	cfg.SnapshotLogBytes = config.NoLimit
+	create := func(_, _ uint64) interface{} { return machine }
+	if err := h.StartShard(map[uint64]string{1: "127.0.0.1:5000"}, false, create, cfg); err != nil {
+		t.Fatalf("StartShard: %v", err)
+	}
+	waitForLeader(t, h, shardID)
+	rl := h.engine.GlobalRateLimiter()
+
+	ctx, cancel := context.WithTimeout(context.Background(), guard)
+	defer cancel()
+	machine.holdUpdate.Store(true)
+	held, err := h.Propose(ctx, shardID, cmd)
+	if err != nil {
+		t.Fatalf("first proposal on an empty host: %v", err)
+	}
+	defer held.Release()
+	select {
+	case <-machine.updateIn:
+	case <-ctx.Done():
+		t.Fatalf("the first entry never reached its apply (tracked %d, stored %d)", rl.Get(), rl.Stored())
+	}
+	// The entry was stored before it was applied, and its apply is held, so
+	// neither counter moves until the release.
+	tracked, stored := rl.Get(), rl.Stored()
+	if stored < entry || stored > limit || tracked > limit || tracked+stored <= limit {
+		t.Fatalf("with one entry of %d bytes unapplied: tracked %d, stored %d; want each under the %d byte limit and their sum over it",
+			entry, tracked, stored, limit)
+	}
+
+	refusedCtx, cancelRefused := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelRefused()
+	if _, err := h.SyncPropose(refusedCtx, shardID, []byte("x")); !errors.Is(err, ErrSystemBusy) {
+		t.Fatalf("proposal with %d unapplied and %d stored bytes = %v, want ErrSystemBusy at the %d byte limit",
+			tracked, stored, err, limit)
+	}
+
+	machine.release()
+	if _, err := held.Wait(ctx); err != nil {
+		t.Fatalf("the held entry after its release: %v", err)
+	}
+	proposeUntilAdmitted(t, h, shardID, []byte("x"))
+	if got := rl.Stored(); got < stored {
+		t.Fatalf("stored bytes %d, were %d: something other than the apply freed them", got, stored)
+	}
+}
+
 // TestShardLimit_OneByteAdmitsAgainAfterSnapshot checks that a one-byte
 // shard limit gets a byte trigger: the first entry is admitted, the next is
 // refused, and once the snapshot compacts the log the shard admits again.

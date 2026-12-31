@@ -10,6 +10,8 @@
 //
 //	POST /put?k=K&v=V  commits put(K, V); 200 only once committed and applied
 //	GET  /get?k=K      a linearizable read of K: 200 with the value, 404 absent
+//	GET  /local?k=K    a read of K from this replica's own state machine, with
+//	                   no leader or quorum: 200 with the value, 404 absent
 //	GET  /all          a linearizable read of the whole state, as JSON
 //	GET  /snap         this process's snapshot record, as JSON
 //	POST /snapshot     requests a snapshot and answers its index
@@ -208,14 +210,14 @@ func main() {
 	die("serve: %v", srv.Serve(ln))
 }
 
-// checkpoint reports a step of the start-up to the harness, which reads the
-// replica's log for it. At the checkpoint holdEnv names, the process reports
-// that it holds and blocks there for good: the harness SIGKILLs it at that
-// exact step, before any later one runs (#1537).
 // holdRelease is never closed: a hold at a checkpoint ends only with the
 // SIGKILL, and a hold that returns anyway is logged as passage beyond it.
 var holdRelease = make(chan struct{})
 
+// checkpoint reports a step of the start-up to the harness, which reads the
+// replica's log for it. At the checkpoint holdEnv names, the process reports
+// that it holds and blocks there for good: the harness SIGKILLs it at that
+// exact step, before any later one runs (#1537).
 func checkpoint(name string) {
 	fmt.Fprintf(os.Stderr, "upgrade node: checkpoint %s\n", name)
 	if os.Getenv(holdEnv) == name {

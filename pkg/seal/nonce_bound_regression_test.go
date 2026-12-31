@@ -76,7 +76,8 @@ func nonceN(n uint64) []byte {
 
 // TestNonceTrackerBoundedPastCeiling pins the memory bound. The tracker
 // releases entries only via Clear, and Clear is reached only through a
-// successful Rotate — which fails closed without a StatePersister — so an
+// successful Rotate — which fails closed without a StatePersister — or a Reset,
+// which discards the root key of a sealed barrier. So an
 // unbounded tracker grows ~40 bytes per encrypt toward the 2^32 invocation
 // limit and exhausts memory long before that limit could fail closed.
 func TestNonceTrackerBoundedPastCeiling(t *testing.T) {
@@ -274,7 +275,8 @@ func TestNonceTrackerExplicitDisableNotReArmedByClear(t *testing.T) {
 // TestNewBarrierWarnsOnUnrotatableNonceTracking pins the second half of the
 // hazard: nonce tracking with neither a StatePersister nor an injected
 // InvocationCounter cannot rotate at all (Rotate fails closed with
-// ErrNoStatePersister), so the tracked set can never be released. That is the
+// ErrNoStatePersister), so the tracked set is released only by a Reset, which
+// discards the root key with it. That is the
 // combination DefaultBarrierConfig produces, so it must be reported.
 func TestNewBarrierWarnsOnUnrotatableNonceTracking(t *testing.T) {
 	logs := captureLogs(t)

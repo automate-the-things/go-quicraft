@@ -63,7 +63,7 @@ func checkoutsWithoutPersistFalse(workflow string) []string {
 // workflows default to read-only permissions, so a write scope is granted
 // per job only where that job uses it.
 func TestWorkflowsGrantLeastPrivilege(t *testing.T) {
-	for _, name := range []string{"release.yml", "scans.yml", "nightly.yml"} {
+	for _, name := range []string{"release.yml", "release-gates.yml", "release-on-push.yml", "scans.yml", "nightly.yml"} {
 		b, err := os.ReadFile(filepath.Join("..", "..", ".github", "workflows", name))
 		if err != nil {
 			t.Fatal(err)
@@ -81,8 +81,8 @@ func TestWorkflowsGrantLeastPrivilege(t *testing.T) {
 	}
 }
 
-// TestScansCheckoutsDropCredentials: no scans.yml job pushes, so no
-// checkout leaves the token in the clone's git config.
+// TestScansCheckoutsDropCredentials: no scans.yml job but bump pushes, so no
+// other checkout leaves the token in the clone's git config.
 func TestScansCheckoutsDropCredentials(t *testing.T) {
 	b, err := os.ReadFile(filepath.Join("..", "..", ".github", "workflows", "scans.yml"))
 	if err != nil {

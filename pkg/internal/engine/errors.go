@@ -25,8 +25,9 @@ import (
 // for the public API; these are the engine-internal variants.
 var (
 	// ErrShardFailed is the identity of a shard whose failure latch has
-	// tripped. It is never returned directly: *SMPanicError matches it through
-	// its own Is method, which is how the condition reaches a caller.
+	// tripped. *SMPanicError matches it through its own Is method, and a
+	// drained proposal batch the halted shard cannot take is refused with it
+	// directly (handOffRefusal).
 	//
 	// The quicraft package re-exports it as its public ErrShardFailed, so a
 	// *SMPanicError in config.ShardFailedInfo.Err matches the public sentinel;
@@ -35,7 +36,7 @@ var (
 
 	// ErrDropped reports a request a worker took out of a node and could not
 	// hand on, because user code it ran in between exited abnormally (a
-	// panic or runtime.Goexit), or because the node stopped or failed first:
+	// panic or runtime.Goexit):
 	// a proposal batch that never reached Peer.Handle, a ReadIndex key that
 	// never reached raft, a read state never delivered. The public
 	// quicraft.ErrDropped is this error, so it also covers a full proposal
@@ -53,7 +54,8 @@ var (
 	ErrStopped = errors.New("engine: operation stopped")
 
 	// ErrSnapshotCorrupt is returned when a snapshot data file has an
-	// invalid frame structure during decryption, and matched by
+	// invalid frame structure during decryption, or a length or hash other
+	// than the one its snapshot.meta records, and matched by
 	// *SnapshotMetaInvalidError. The quicraft package re-exports it as its
 	// public ErrSnapshotCorrupt so the startup and recovery integrity checks
 	// fail with one identity; hence the public prefix.
@@ -129,7 +131,11 @@ var (
 	// requested at an index the durable snapshot already covers. The save is a
 	// no-op — re-saving would truncate the artifact LogDB records — but an
 	// export caller asked for a directory that the no-op cannot produce, so the
-	// request fails instead of reporting a success with nothing exported.
+	// request fails instead of reporting a success with nothing exported. An
+	// export of a replica that has applied nothing fails with it too, and so
+	// does any save whose snapshot directory already exists and is claimed,
+	// pinned or recorded when the save is published; a save that rebuilds the
+	// recorded artifact may replace a recorded one.
 	ErrSnapshotIndexNotAdvanced = errors.New(
 		"engine: snapshot index has not advanced since the last snapshot")
 
@@ -175,8 +181,9 @@ var (
 	errBarrierWithoutIdentity = errors.New("engine: barrier has no pointer identity")
 )
 
-// SaveStateError is returned when a LogDB SaveState operation fails after
-// all retry attempts have been exhausted.
+// SaveStateError is returned when a LogDB SaveState operation fails and is
+// not retried again: all retry attempts have been exhausted, the error is one
+// a retry cannot clear (isShardRefusal), or the engine is stopping.
 type SaveStateError struct {
 	ShardID   uint64
 	ReplicaID uint64
@@ -194,7 +201,10 @@ func (e *SaveStateError) Unwrap() error {
 	return e.Err
 }
 
-// ApplyError is returned when state machine Apply fails for a shard.
+// ApplyError is returned when a committed batch is not applied: state machine
+// Apply or the decompression of an entry fails, the batch leaves a gap
+// (ErrApplyGap), the apply dispatcher panics while holding it, or it is
+// discarded unapplied.
 type ApplyError struct {
 	ShardID   uint64
 	ReplicaID uint64
@@ -261,7 +271,9 @@ func (e *SnapshotError) Unwrap() error {
 }
 
 // CommitError is returned when a Peer.Commit operation fails, typically
-// due to a log gap detected in the LogReader during entry range updates.
+// due to a log gap detected in the LogReader during entry range updates, or
+// when a worker exits abnormally after Peer.Commit advanced the processed
+// marker and before the committed entries reached the apply worker.
 type CommitError struct {
 	ShardID   uint64
 	ReplicaID uint64
@@ -677,8 +689,8 @@ func (e *SnapshotRecoveryExhaustedError) Unwrap() error {
 	return e.Err
 }
 
-// NodeNotLoadedError is returned when an operation targets a shard that
-// is not loaded in the engine.
+// NodeNotLoadedError describes an operation that targets a shard that
+// is not loaded in the engine. Nothing returns it today.
 type NodeNotLoadedError struct {
 	ShardID uint64
 }
@@ -690,9 +702,12 @@ func (e *NodeNotLoadedError) Error() string {
 
 // MessageHandleError describes a failure of Peer.Handle to process an
 // incoming Raft message. Nothing returns it today: an error from Peer.Handle
-// is logged at WARN by the step worker, or at DEBUG when it is a refusal for
-// full log memory. A logged WARN typically indicates a message from a stale
-// term, an unknown sender, or a corrupted message.
+// is logged, at a level that depends on the path. For a message handled from
+// the inbox (drainAndHandleInbox) a refusal for full log memory
+// (raft.ErrLogMemoryFull) is logged at DEBUG and every other error at WARN.
+// For a message held while a commit was pending (commitPendingPhase1Locked,
+// commitPendingPhase2Locked) every error is logged at WARN, that refusal
+// included.
 type MessageHandleError struct {
 	ShardID   uint64
 	ReplicaID uint64
@@ -712,14 +727,16 @@ func (e *MessageHandleError) Unwrap() error {
 	return e.Err
 }
 
-// WorkerPanicError is returned when a step or commit worker goroutine
-// panics. The worker ID and type identify which goroutine failed. The
+// WorkerPanicError describes a step, commit or apply worker goroutine that
+// panicked or ended in runtime.Goexit. It is logged, and is the cause given to
+// a step or commit worker's recovery (settleWorkerExit).
+// The worker ID and type identify which goroutine failed. The
 // stack trace captures the panic origin for debugging. Unlike SM panics
 // (SMPanicError), worker panics affect all shards in the worker partition,
 // not just a single shard.
 type WorkerPanicError struct {
 	WorkerID   int
-	WorkerType string // "step" or "commit"
+	WorkerType string // "step", "commit" or "apply"
 	Value      interface{}
 	Stack      []byte
 }
@@ -731,8 +748,9 @@ func (e *WorkerPanicError) Error() string {
 		e.WorkerType, e.WorkerID, e.Value)
 }
 
-// TypeAssertionError is returned when a type assertion fails on data
-// retrieved from sync.Map or other interface{} sources. This indicates
+// TypeAssertionError describes a type assertion that failed on data
+// retrieved from sync.Map or other interface{} sources. It is logged, not
+// returned. This indicates
 // an internal programming error where the stored type does not match
 // the expected type.
 type TypeAssertionError struct {

@@ -102,3 +102,58 @@ func TestSnapshotFrameWriter_LatchedFailureOutlivesClose(t *testing.T) {
 	}
 	barrier.assertBalanced(t, "frame writer latched failure after Close")
 }
+
+// failNthWriter fails only its failOn-th Write (1-based), so a caller that
+// retries after the failure succeeds and is caught.
+type failNthWriter struct {
+	failOn int
+	calls  int
+	err    error
+}
+
+func (f *failNthWriter) Write(p []byte) (int, error) {
+	f.calls++
+	if f.calls == f.failOn {
+		return 0, f.err
+	}
+	return len(p), nil
+}
+
+func TestSnapshotFrameWriter_DstWriteFailureLatchesAndReleasesPins(t *testing.T) {
+	// A frame is two destination writes: its length, then its sealed bytes.
+	tests := []struct {
+		op     string
+		failOn int
+	}{
+		{op: "write_frame", failOn: 1},
+		{op: "write_data", failOn: 2},
+	}
+	for _, tt := range tests {
+		t.Run(tt.op, func(t *testing.T) {
+			barrier := newPinCountBarrier(newTestBarrier(7))
+			dst := &failNthWriter{failOn: tt.failOn, err: errors.New("injected destination failure")}
+			w := newSnapshotFrameWriter(dst, barrier, 2, 1, 42)
+			_, werr := w.Write(make([]byte, 2*snapshotEncryptChunkSize))
+			var sealErr *SnapshotEncryptError
+			if !errors.As(werr, &sealErr) {
+				t.Fatalf("Write = %v, want a *SnapshotEncryptError", werr)
+			}
+			if sealErr.Op != tt.op || sealErr.Err != dst.err {
+				t.Fatalf("Write failed with Op %q, cause %v, want Op %q, cause %v", sealErr.Op, sealErr.Err, tt.op, dst.err)
+			}
+			if barrier.regs == 0 {
+				t.Fatal("no epoch was pinned before the destination failure")
+			}
+			barrier.assertBalanced(t, "frame writer destination failure")
+			if epochs := w.Epochs(); len(epochs) != 0 {
+				t.Errorf("Epochs = %v after a destination failure, want none", epochs)
+			}
+			if cerr := w.Close(); cerr != werr {
+				t.Errorf("Close = %v, want the latched Write failure %v", cerr, werr)
+			}
+			if dst.calls != tt.failOn {
+				t.Errorf("destination saw %d writes, want none after failed write %d", dst.calls, tt.failOn)
+			}
+		})
+	}
+}

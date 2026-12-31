@@ -23,25 +23,23 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jeremyhahn/go-quicraft/pkg/config"
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 	"github.com/jeremyhahn/go-quicraft/pkg/sm"
 )
 
 // startSingleVoterShard starts shard 1 with replica 1 as its only voter and
-// waits for it to elect itself leader. CheckQuorum is disabled so a membership
-// change that raises the voter count does not depose the leader before the
-// test finishes.
+// waits for it to elect itself leader. The shard is steady
+// (testSteadyShardConfig), so a membership change that raises the voter count
+// does not depose the leader before the test finishes.
 func startSingleVoterShard(t *testing.T) *Host {
 	t.Helper()
 	h := newTestHost(t)
-	scfg := testShardConfig(1, 1)
-	scfg.CheckQuorum = config.BoolPtr(false)
+	scfg := testSteadyShardConfig(1, 1)
 	members := map[uint64]string{1: "127.0.0.1:5000"}
 	if err := h.StartShard(members, false, testCreateFunc, scfg); err != nil {
 		t.Fatalf("StartShard failed: %v", err)
 	}
-	waitForLeader(t, h, 1)
+	electSteadyLeader(t, h, 1)
 	return h
 }
 
@@ -94,7 +92,6 @@ func TestSyncRequestRemoveNode_RemovesObserver(t *testing.T) {
 func TestMembershipChanges_NotHeldToProposalPayloadLimit(t *testing.T) {
 	h := newTestHost(t)
 	scfg := testShardConfig(1, 1)
-	scfg.CheckQuorum = config.BoolPtr(false)
 	scfg.MaxProposalPayloadSize = 63
 	if err := h.StartShard(map[uint64]string{1: "127.0.0.1:5000"}, false, testCreateFunc, scfg); err != nil {
 		t.Fatalf("StartShard failed: %v", err)
@@ -593,7 +590,6 @@ func TestOnApplied_RoutingPanicFailsClaimedProposalsInsteadOfStrandingThem(t *te
 	t.Cleanup(func() { h.Close() })
 
 	scfg := testShardConfig(1, 1)
-	scfg.CheckQuorum = config.BoolPtr(false)
 	if err := h.StartShard(map[uint64]string{1: "127.0.0.1:5000"}, false, testCreateFunc, scfg); err != nil {
 		t.Fatalf("StartShard: %v", err)
 	}

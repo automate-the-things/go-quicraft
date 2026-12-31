@@ -13,7 +13,7 @@ import (
 
 // ExampleOpen opens a WAL with a non-default segment size, saves one update,
 // and reads the hard state back after a reopen. It is the open snippet of
-// docs/log-storage/user.md ("Size it").
+// docs/log-storage/user.md ("Size the directory") without its barrier.
 func ExampleOpen() {
 	walDir, err := os.MkdirTemp("", "waldb-example-open-")
 	if err != nil {

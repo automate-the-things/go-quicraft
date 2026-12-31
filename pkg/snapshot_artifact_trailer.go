@@ -48,7 +48,7 @@ const snapshotArtifactTrailerSize = 8 + 8 + 8
 // snapshotArtifactTrailer is the integrity record that ends an exported
 // artifact: the length of the payload between the header and the trailer,
 // and the xxhash64 of every byte before the trailer — header, then payload.
-// The payload is the artifact's own bytes — the PLAINTEXT ExportSnapshot
+// The payload is the artifact's own bytes — the plaintext ExportSnapshot
 // wrote — not the source snapshot's at-rest form, so an importer checks
 // exactly what it is about to adopt.
 type snapshotArtifactTrailer struct {
@@ -98,7 +98,7 @@ func (t snapshotArtifactTrailer) check(n, sum uint64) error {
 
 // artifactPayloadWriter is the export side of the trailer. Every payload byte
 // ExportSnapshot emits passes through it, and it records the length and hash
-// of what the underlying writer ACCEPTED, so the trailer describes the bytes
+// of what the underlying writer accepted, so the trailer describes the bytes
 // that are in the artifact rather than the bytes that were offered. The hash
 // is seeded with the artifact header.
 type artifactPayloadWriter struct {
@@ -142,7 +142,7 @@ func (a *artifactPayloadWriter) trailer() []byte {
 }
 
 // artifactPayloadReader is the import side of the trailer. It yields the
-// artifact's payload — every byte after the header EXCEPT the trailing
+// artifact's payload — every byte after the header except the trailing
 // snapshotArtifactTrailerSize — hashing it as it goes, and at the end of the
 // stream checks what it yielded against the trailer it withheld. The check
 // runs inside the stream, so a mismatch fails the copy that writes the

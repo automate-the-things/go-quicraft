@@ -39,12 +39,10 @@ import (
 // TestClose_SecondCallerGetsTheSameError pins that a repeated Close reports
 // the shutdown that actually happened.
 //
-// Close's own doc says a nil return means every step succeeded, and the
-// closed-flag CAS made the SECOND caller return nil unconditionally — before
-// the first caller's shutdown had even started. The caller most likely to hit
-// that is a supervisor whose deferred Close races the explicit one in its
-// shutdown path, so the one report that reached the operator was the fabricated
-// one.
+// Close's own doc says a nil return means every step succeeded, so a repeated
+// Close must not return nil when the shutdown failed. The caller most likely to
+// hit that is a supervisor whose deferred Close races the explicit one in its
+// shutdown path.
 func TestClose_SecondCallerGetsTheSameError(t *testing.T) {
 	cfg := testHostConfig(t)
 	h, err := NewHost(cfg, WithMemoryLogDB(), WithoutTransport(), WithoutEncryption())
@@ -129,18 +127,16 @@ func TestClose_ConcurrentCallersAllWaitAndReport(t *testing.T) {
 // Snapshot error translation
 // ---------------------------------------------------------------------------
 
-// TestTranslateSnapshotError pins that the engine's internal snapshot errors
-// reach a SyncRequestSnapshot caller with an identity that caller can match.
-//
-// Before this translation the snapshot RequestState carried the engine error
-// verbatim. engine is an internal package, so no consumer of the library could
-// write an errors.Is against any of these — and the public sentinels that
-// describe these exact conditions (ErrStopped, ErrSnapshotRecoveryFailed) had
-// no producer anywhere in the library as a result.
 // errApplyRowInner is the state machine error carried by the *engine.ApplyError
 // row of TestTranslateSnapshotError.
 var errApplyRowInner = errors.New("quicraft_test: state machine refused the entry")
 
+// TestTranslateSnapshotError pins that the engine's internal snapshot errors
+// reach a SyncRequestSnapshot caller with an identity that caller can match.
+//
+// engine is an internal package, so no consumer of the library can write an
+// errors.Is against its errors; the translation gives them the public sentinels
+// that describe the same conditions (ErrStopped, ErrSnapshotRecoveryFailed).
 func TestTranslateSnapshotError(t *testing.T) {
 	tests := []struct {
 		name string
@@ -161,9 +157,10 @@ func TestTranslateSnapshotError(t *testing.T) {
 			want: ErrStopped,
 		},
 		{
-			// *engine.SMPanicError is the ONLY type the engine constructs that
-			// matches engine.ErrShardFailed (apply.go builds one in the apply
-			// worker's recover block). *engine.ApplyError, the other terminal
+			// *engine.SMPanicError is the ONLY error type of the engine that
+			// matches engine.ErrShardFailed (the apply worker and the snapshot
+			// worker build one when a state machine call does not return
+			// normally). *engine.ApplyError, the other terminal
 			// apply error, carries no Is method and so reaches the caller as
 			// itself — see the ApplyError row below.
 			name: "a latched shard becomes the public ErrShardFailed",
@@ -323,12 +320,11 @@ func TestTranslateSnapshotSubmitError(t *testing.T) {
 // TestRequestConfigChange_DrainingRejected pins that a QUORUM CHANGE is
 // refused once the host has entered drain.
 //
-// Propose, ReadIndex and the session path all refuse here; the config-change
-// funnel did not, so a membership change submitted during drain was either
-// accepted and abandoned when the drain deadline expired, or completed with
-// ErrClosed by the Close sweep. Either way the caller could not tell whether
-// the voting set had changed — the one question a config change exists to
-// answer.
+// Propose, ReadIndex and the session path refuse here too. A membership change
+// accepted during drain could be abandoned when the drain deadline expires, or
+// completed with ErrClosed by the Close sweep. Either way the caller could not
+// tell whether the voting set had changed — the one question a config change
+// exists to answer.
 func TestRequestConfigChange_DrainingRejected(t *testing.T) {
 	h := newTestHost(t)
 
@@ -381,7 +377,8 @@ func TestRequestConfigChange_DrainingRejected(t *testing.T) {
 // TestOnApplied_ShortResultsSliceDoesNotPanic pins that a results slice
 // shorter than entries is contained.
 //
-// OnApplied indexed results[i] while ranging entries. The apply worker slices
+// OnApplied completes only the entries that have a result. The apply worker
+// slices
 // results to len(entries) before calling, so a short slice is an engine
 // invariant violation — but the consequence of indexing past it is a panic
 // INSIDE the apply worker's callback, which the worker recovers as a worker
@@ -464,12 +461,10 @@ func (c *cancelOnFirstWrite) Write(p []byte) (int, error) {
 // TestExportSnapshot_EncryptedPathHonoursContext pins that an ENCRYPTED export
 // stops when the caller gives up.
 //
-// ExportSnapshot has two bodies. The plaintext one copied through
-// copyWithContext and stopped promptly; the encrypted one ran
-// decryptSnapshotFrames, which has no context parameter, and so read,
-// authenticated and re-emitted every frame of a multi-gigabyte artifact with
-// nothing looking at ctx — the LONGER of the two paths was the one that could
-// not be interrupted.
+// ExportSnapshot has two bodies. The plaintext one copies through
+// copyVerifiedWithContext, which checks ctx; the encrypted one runs
+// decryptSnapshotFrames, which has no context parameter, so ctx is checked by
+// the ctxWriter it writes to, before each write.
 func TestExportSnapshot_EncryptedPathHonoursContext(t *testing.T) {
 	cfg := testHostConfig(t)
 	db := newMockLogDB()
@@ -536,10 +531,10 @@ func (r *cancelAfterFirstRead) Read(p []byte) (int, error) {
 // write stops when the caller gives up.
 //
 // This is the single longest step of an import — it writes the whole artifact,
-// which for a disaster-recovery restore is measured in gigabytes — and it used
-// io.Copy, which cannot be interrupted at all. An operator who spotted a wrong
-// artifact had to wait for it to finish being written before the staging
-// directory was discarded.
+// which for a disaster-recovery restore is measured in gigabytes — and
+// io.Copy itself cannot be interrupted, so the reader it copies from checks
+// ctx. An operator who spots a wrong artifact does not have to wait for it to
+// finish being written before the staging directory is discarded.
 func TestWriteImportedSnapshotData_HonoursContext(t *testing.T) {
 	h := &Host{}
 	dataPath := filepath.Join(t.TempDir(), "snapshot.dat")
@@ -582,13 +577,13 @@ func (e *fixedEntropy) Read(p []byte) (int, error) {
 // carries proto.NotSessionManagedClientID.
 //
 // Zero is the value that marks an entry as carrying NO session, and the failure
-// it produced was silent in both directions: the registration entry fails
+// it would produce is silent in both directions: the registration entry fails
 // Entry.IsNewSessionRequest, so the state machine skips it and returns an empty
 // result, and NewSession's own check is `result.Value != clientID` — which
-// 0 != 0 satisfies. The call therefore REPORTED SUCCESS and handed back a
+// 0 != 0 satisfies. The call would therefore REPORT SUCCESS and hand back a
 // session whose every later proposal is unsessioned, silently turning off
-// at-most-once delivery for that client. RegisterSession already rejects a zero
-// client ID; the minting side did not.
+// at-most-once delivery for that client. RegisterSession rejects a zero client
+// ID too.
 func TestNewClientID_RejectsTheReservedZero(t *testing.T) {
 	zero := make([]byte, 8)
 	good := []byte{1, 0, 0, 0, 0, 0, 0, 0}

@@ -126,7 +126,7 @@ func TestE2E_AddRemove_RoundTrip(t *testing.T) {
 // a follower and continue accepting proposals with the remaining 2-node
 // quorum. This exercises the Raft single-configuration-change safety
 // property per PhD Section 4.1: after removing one node from a 3-node
-// cluster, quorum drops from 2 to 2 (since the membership is now 2 nodes).
+// cluster, quorum stays at 2 (the majority of 3 and of 2 is 2).
 func TestE2E_RemoveNode_ThenPropose(t *testing.T) {
 	cluster := newTestCluster(t, 3)
 	defer cluster.close()

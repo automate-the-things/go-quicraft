@@ -666,6 +666,9 @@ var (
 	fuzzFuncDecl       = regexp.MustCompile(`(?m)^func Fuzz\w*\(`)
 	// shellRef is a value that is one shell variable: $NAME or ${NAME}.
 	shellRef = regexp.MustCompile(`^\$\{?(\w+)\}?$`)
+	// wholeFuzzTime is a FUZZ_TIME the workflow's fuzz step accepts: whole
+	// seconds or whole minutes. It stops on any other duration.
+	wholeFuzzTime = regexp.MustCompile(`^[0-9]+[sm]$`)
 )
 
 // fuzzedPackages returns the packages nightlyFuzzMakeTargets fuzz, each from
@@ -895,10 +898,6 @@ func seedFromRun(run, line, val string, env map[string]string) bool {
 	})
 }
 
-// nightlyLengthProblems lists what keeps the nightly from its lengths: the
-// clusterproof job runs nightlyClusterproofCycles cycles on a seed of the
-// run, FUZZ_TIME times fuzzTargets is nightlyFuzzBudget, and each job's
-// timeout-minutes exceeds its budget by its headroom.
 // scriptLines splits a step script into its command lines as bash reads them:
 // a line that ends in an unescaped backslash goes on with the next, the
 // backslash and newline removed.
@@ -920,6 +919,11 @@ func scriptLines(run string) []string {
 	return lines
 }
 
+// nightlyLengthProblems lists what keeps the nightly from its lengths: the
+// clusterproof job runs nightlyClusterproofCycles cycles on a seed of the
+// run, FUZZ_TIME is the fewest whole seconds that give fuzzTargets targets
+// nightlyFuzzBudget together, and each job's timeout-minutes exceeds its
+// budget by its headroom.
 func nightlyLengthProblems(wf *nightlyWorkflow, fuzzTargets int) []string {
 	var problems []string
 
@@ -942,15 +946,23 @@ func nightlyLengthProblems(wf *nightlyWorkflow, fuzzTargets int) []string {
 					continue
 				}
 				ran = true
-				if m := cyclesArg.FindStringSubmatch(code); m == nil || m[1] != strconv.Itoa(nightlyClusterproofCycles) {
-					got := "none"
-					if m != nil {
-						got = m[1]
+				// The arguments the harness gets: the command's last
+				// CLUSTERPROOF_ARGS=, and in it the last of each flag.
+				args, _, err := commandAssignment(l, "CLUSTERPROOF_ARGS")
+				if err != nil {
+					problems = append(problems, fmt.Sprintf("%s: %v", nightlyClusterproofJob, err))
+				} else {
+					cycles := "none"
+					if all := cyclesArg.FindAllStringSubmatch(args, -1); len(all) > 0 {
+						cycles = all[len(all)-1][1]
 					}
-					problems = append(problems, fmt.Sprintf("%s runs %s clusterproof cycles, want %d", nightlyClusterproofJob, got, nightlyClusterproofCycles))
-				}
-				if m := seedArg.FindStringSubmatch(code); m == nil || !seedFromRun(strings.Join(lines, "\n"), l, m[1], env) {
-					problems = append(problems, nightlyClusterproofJob+" passes no -clusterproof.seed taken from the run")
+					if cycles != strconv.Itoa(nightlyClusterproofCycles) {
+						problems = append(problems, fmt.Sprintf("%s runs %s clusterproof cycles, want %d", nightlyClusterproofJob, cycles, nightlyClusterproofCycles))
+					}
+					all := seedArg.FindAllStringSubmatch(args, -1)
+					if len(all) == 0 || !seedFromRun(strings.Join(lines, "\n"), l, all[len(all)-1][1], env) {
+						problems = append(problems, nightlyClusterproofJob+" passes no -clusterproof.seed taken from the run")
+					}
 				}
 				// The timeout make test-clusterproof gets: the command's
 				// own CLUSTERPROOF_TIMEOUT=, else the environment's.
@@ -986,6 +998,13 @@ func nightlyLengthProblems(wf *nightlyWorkflow, fuzzTargets int) []string {
 			}
 			fuzzed = true
 			env := envOf(wf, j, st)
+			// The step checks its environment's FUZZ_TIME before it fuzzes,
+			// whatever the command passes to make.
+			stepTime := env["FUZZ_TIME"]
+			stepTimeOK := wholeFuzzTime.MatchString(stepTime)
+			if !stepTimeOK {
+				problems = append(problems, fmt.Sprintf("job %s: the step's FUZZ_TIME %q is not whole seconds or minutes", name, stepTime))
+			}
 			calls := 0
 			for _, l := range scriptLines(st.Run) {
 				_, code := shellWords(l)
@@ -1000,13 +1019,20 @@ func nightlyLengthProblems(wf *nightlyWorkflow, fuzzTargets int) []string {
 					problems = append(problems, fmt.Sprintf("job %s: %v", name, unresolved))
 					continue
 				}
+				if !stepTimeOK && raw == stepTime {
+					continue // reported above
+				}
 				per, err := time.ParseDuration(raw)
 				if err != nil {
 					problems = append(problems, fmt.Sprintf("job %s: FUZZ_TIME %q is not a duration", name, raw))
 					continue
 				}
+				if !wholeFuzzTime.MatchString(raw) {
+					problems = append(problems, fmt.Sprintf("job %s: FUZZ_TIME %q is not whole seconds or minutes", name, raw))
+					continue
+				}
 				total := per * time.Duration(fuzzTargets)
-				if total != nightlyFuzzBudget {
+				if total < nightlyFuzzBudget || total-nightlyFuzzBudget >= time.Duration(fuzzTargets)*time.Second {
 					problems = append(problems, fmt.Sprintf("job %s: FUZZ_TIME %s x %d targets is %s of fuzzing, want %s", name, per, fuzzTargets, total, nightlyFuzzBudget))
 				}
 				if time.Duration(j.TimeoutMinutes)*time.Minute < total+nightlyFuzzHeadroom {
@@ -1103,6 +1129,28 @@ func TestConsensusNightly_Lengths_FailOnChangedCopies(t *testing.T) {
 		{"of fuzzing, want 1h0m0s", func(wf *nightlyWorkflow) {
 			setJob(wf, "fuzz", func(j *nightlyJob) { j.Env["FUZZ_TIME"] = "180s" })
 		}},
+		// The fuzz step stops on a fraction or on mixed units before it
+		// fuzzes; both values are within the budget.
+		{`FUZZ_TIME "327.5s" is not whole seconds or minutes`, func(wf *nightlyWorkflow) {
+			setJob(wf, "fuzz", func(j *nightlyJob) { j.Env["FUZZ_TIME"] = "327.5s" })
+		}},
+		{`FUZZ_TIME "5m28s" is not whole seconds or minutes`, func(wf *nightlyWorkflow) {
+			setJob(wf, "fuzz", func(j *nightlyJob) { j.Env["FUZZ_TIME"] = "5m28s" })
+		}},
+		// The step stops on its environment's value also when the command
+		// passes make a good one of its own.
+		{`the step's FUZZ_TIME "327.5s" is not whole seconds or minutes`, func(wf *nightlyWorkflow) {
+			replaceInRuns(wf, `FUZZ_TIME="$FUZZ_TIME"`, `FUZZ_TIME=328s`)
+			setJob(wf, "fuzz", func(j *nightlyJob) { j.Env["FUZZ_TIME"] = "327.5s" })
+		}},
+		// The environment is good here: only the check of the value the
+		// command passes to make reports these two.
+		{`job fuzz: FUZZ_TIME "327.5s" is not whole seconds or minutes`, func(wf *nightlyWorkflow) {
+			replaceInRuns(wf, `FUZZ_TIME="$FUZZ_TIME"`, `FUZZ_TIME=327.5s`)
+		}},
+		{`job fuzz: FUZZ_TIME "5m28s" is not whole seconds or minutes`, func(wf *nightlyWorkflow) {
+			replaceInRuns(wf, `FUZZ_TIME="$FUZZ_TIME"`, `FUZZ_TIME=5m28s`)
+		}},
 		// The command's own FUZZ_TIME= is what make uses, whatever the
 		// environment says.
 		{"FUZZ_TIME 3m0s x", func(wf *nightlyWorkflow) {
@@ -1163,7 +1211,22 @@ func TestConsensusNightly_Lengths_FailOnChangedCopies(t *testing.T) {
 		{"CLUSTERPROOF_TIMEOUT 10m0s is under", func(wf *nightlyWorkflow) {
 			replaceInRuns(wf, `CLUSTERPROOF_TIMEOUT="$CLUSTERPROOF_TIMEOUT" `, "CLUSTERPROOF_TIMEOUT=\"$CLUSTERPROOF_TIMEOUT\" \\\n            CLUSTERPROOF_TIMEOUT=600s ")
 		}},
-		{"timeout-minutes 60 does not exceed 1h0m0s of fuzzing", func(wf *nightlyWorkflow) {
+		// make takes the last CLUSTERPROOF_ARGS, and the harness's flag
+		// parser the last value of a repeated flag.
+		{"runs 1 clusterproof cycles", func(wf *nightlyWorkflow) {
+			replaceInRuns(wf, `CLUSTERPROOF_ARGS="-clusterproof.cycles=50 -clusterproof.seed=$seed"`,
+				`CLUSTERPROOF_ARGS="-clusterproof.cycles=50 -clusterproof.seed=$seed" CLUSTERPROOF_ARGS="-clusterproof.cycles=1 -clusterproof.seed=$seed"`)
+		}},
+		{"runs 1 clusterproof cycles", func(wf *nightlyWorkflow) {
+			replaceInRuns(wf, `CLUSTERPROOF_ARGS="-clusterproof.cycles=50 `, `CLUSTERPROOF_ARGS="-clusterproof.cycles=50 -clusterproof.cycles=1 `)
+		}},
+		{"passes no -clusterproof.seed taken from the run", func(wf *nightlyWorkflow) {
+			replaceInRuns(wf, `-clusterproof.seed=$seed" `, `-clusterproof.seed=$seed -clusterproof.seed=7" `)
+		}},
+		{"assigns CLUSTERPROOF_ARGS with +=, which the gate cannot resolve", func(wf *nightlyWorkflow) {
+			replaceInRuns(wf, `CLUSTERPROOF_ARGS="-clusterproof.cycles=50 `, `CLUSTERPROOF_ARGS+="-clusterproof.cycles=50 `)
+		}},
+		{"timeout-minutes 60 does not exceed 1h0m", func(wf *nightlyWorkflow) {
 			setJob(wf, "fuzz", func(j *nightlyJob) { j.TimeoutMinutes = 60 })
 		}},
 		{"does not exceed CLUSTERPROOF_TIMEOUT", func(wf *nightlyWorkflow) {
@@ -1279,6 +1342,7 @@ func fuzzStepScript(t *testing.T) string {
 // its time is up keeps no other target from running, and the step fails; a
 // target that ran its full time passes, even when it ends on the deadline.
 func TestConsensusNightly_FuzzStepFailsOnIncompleteFuzzing(t *testing.T) {
+	t.Parallel()
 	bash, err := exec.LookPath("bash")
 	if err != nil {
 		t.Skip("no bash")
@@ -1300,14 +1364,13 @@ func TestConsensusNightly_FuzzStepFailsOnIncompleteFuzzing(t *testing.T) {
 		{"crash", false},
 	} {
 		t.Run("FuzzStop="+c.stop, func(t *testing.T) {
+			t.Parallel()
 			dir := t.TempDir()
 			bin := filepath.Join(dir, "bin")
 			if err := os.Mkdir(bin, 0o755); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(filepath.Join(bin, "make"), []byte(fuzzStepStubMake), 0o755); err != nil { // #nosec G306 -- a test stub that must run
-				t.Fatal(err)
-			}
+			writeFile(t, filepath.Join(bin, "make"), fuzzStepStubMake, 0o755)
 			// The step lists new failing inputs with git, in the checkout.
 			if out, err := exec.CommandContext(t.Context(), "git", "init", "-q", dir).CombinedOutput(); err != nil {
 				t.Fatalf("git init: %v\n%s", err, out)

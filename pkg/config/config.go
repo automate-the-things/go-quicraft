@@ -130,8 +130,8 @@ const (
 	// production mileage rather than an invention.
 	DefaultSnapshotEntries uint64 = 100000
 
-	// SnapshotsDisabled turns automatic snapshotting off. Assign it to
-	// Config.SnapshotEntries; leaving that field zero now selects
+	// SnapshotsDisabled turns the entry-count snapshot trigger off. Assign it
+	// to Config.SnapshotEntries; leaving that field zero now selects
 	// DefaultSnapshotEntries instead, for the same reason zero no longer
 	// disables session expiry — an unset field cannot mean both "I did not
 	// choose" and "never do this".
@@ -140,6 +140,11 @@ const (
 	// and accepting the three consequences named above until you do. It needs
 	// no special case: the apply path's trigger is a >= comparison against a
 	// threshold no applied index can reach.
+	//
+	// It does not turn off the byte triggers: Config.SnapshotLogBytes, which
+	// defaults to half of Config.MaxInMemLogSize when that is set, and
+	// HostConfig.MaxTotalInMemLogSize still request snapshots. Manual-only
+	// snapshots need SnapshotsDisabled and SnapshotLogBytes = NoLimit.
 	SnapshotsDisabled uint64 = math.MaxUint64
 
 	// NoLimit removes a log memory limit. Assign it to
@@ -238,15 +243,15 @@ func (w WitnessConfig) GetRequireFullReplicaMajority() bool {
 
 // Config is per-shard Raft configuration. It controls election timing,
 // log compaction, entry size limits, session limits, and compression.
-// ShardID and ReplicaID are set internally by Host.StartShard() and
-// should not be set by users directly.
+// The caller must set ShardID and ReplicaID: Host.StartShard refuses zero
+// for either.
 type Config struct {
 	// ShardID is the globally unique identifier for the Raft shard.
-	// Set internally by Host.StartShard().
+	// Must not be zero.
 	ShardID uint64
 
 	// ReplicaID is the unique identifier for this replica within the shard.
-	// Set internally by Host.StartShard().
+	// Must not be zero.
 	ReplicaID uint64
 
 	// IsObserver marks this replica as a non-voting learner that receives
@@ -355,10 +360,9 @@ type Config struct {
 	// set it explicitly.
 	RequireMemberIdentities bool
 
-	// CheckQuorum enables the leader to step down if it cannot reach a
-	// quorum within an election timeout. Defaults to true when nil.
-	// Set to BoolPtr(false) to explicitly disable for benchmarking
-	// or compatibility testing. Disabling is UNSAFE for production.
+	// CheckQuorum makes the leader step down if it cannot reach a quorum
+	// within an election timeout. It is always on: leave the field nil.
+	// BoolPtr(true) is accepted, and Validate refuses BoolPtr(false).
 	CheckQuorum *bool
 
 	// PreVote enables the pre-vote protocol extension to prevent disruptive
@@ -379,8 +383,12 @@ type Config struct {
 	// SnapshotEntries is the number of applied entries between automatic
 	// snapshots. Must be greater than CompactionOverhead.
 	//
-	// Assign SnapshotsDisabled for manual-only snapshotting via
-	// Host.RequestSnapshot. Zero does NOT disable it — SetDefaults reads an
+	// Assign SnapshotsDisabled to turn this trigger off. That alone is not
+	// manual-only snapshotting: SnapshotLogBytes, which defaults to half of
+	// MaxInMemLogSize when that is set, and HostConfig.MaxTotalInMemLogSize
+	// still request snapshots. Manual-only snapshotting via
+	// Host.RequestSnapshot needs SnapshotsDisabled and SnapshotLogBytes =
+	// NoLimit. Zero does NOT disable it — SetDefaults reads an
 	// unset field as "I did not choose" and substitutes
 	// DefaultSnapshotEntries, because never compacting the log is not a
 	// default any practical Raft deployment can live with, and it additionally
@@ -402,7 +410,9 @@ type Config struct {
 	// SnapshotLogBytes is the size in bytes of the entries the log store holds
 	// for the shard, applied ones included, at which the shard requests a
 	// snapshot so the log can be compacted and its memory freed. It is checked
-	// when entries are applied and on ticks.
+	// when entries are applied and on ticks. It triggers nothing when the log
+	// store does not implement the optional logdb.LogMemoryReporter (the
+	// built-in stores do); keep SnapshotEntries on with such a store.
 	// Zero selects the default: half of MaxInMemLogSize, and at least 1,
 	// when that limit is set, otherwise 0 (off). NoLimit turns the byte trigger off, as
 	// SnapshotsDisabled does for SnapshotEntries. When MaxInMemLogSize is
@@ -438,10 +448,14 @@ type Config struct {
 	// a tighter user-facing limit while keeping MaxEntrySize at the
 	// transport default.
 	//
-	// MaxEntrySize is a propose-time limit only: the apply path bounds
-	// decompression by proto.MaxEntrySize, the same on every replica, so a
-	// replica configured smaller than the leader still applies every
-	// committed entry. It may not exceed proto.MaxEntrySize (8 MB); Validate
+	// The same effective limit bounds the requests and the replies of
+	// ExecuteOnLeader, and the leader applies its own to a proposal or a
+	// request that another replica sends it.
+	//
+	// The apply path does not use MaxEntrySize: it bounds decompression by
+	// proto.MaxEntrySize, the same on every replica, so a replica
+	// configured smaller than the leader still applies every committed
+	// entry. It may not exceed proto.MaxEntrySize (8 MB); Validate
 	// rejects larger values with *MaxEntrySizeExceededError.
 	//
 	// Default: 8 MB.
@@ -465,6 +479,16 @@ type Config struct {
 	MaxApplyEntrySize uint64
 
 	// MaxSnapshotSize is the maximum snapshot file size in bytes.
+	//
+	// A receiver holds every chunk of an inbound snapshot in memory until the
+	// transfer ends, and one peer may use only its share of
+	// TransportConfig.MaxSnapshotReceiveMemory: ceil(n/2)/n of it for n =
+	// MaxConcurrentSnapshotReceives, 512 MiB at the defaults. A shard can save
+	// a snapshot larger than that share, and the receiver then refuses it on
+	// every attempt, so a follower that needs it never catches up. Keep this
+	// limit below that share, or raise MaxSnapshotReceiveMemory on every
+	// host to more than this limit times n/ceil(n/2).
+	//
 	// Default: 4 GB.
 	MaxSnapshotSize uint64
 
@@ -683,13 +707,12 @@ type Config struct {
 // SetDefaults fills zero-valued fields with their documented defaults.
 //
 // CheckQuorum, PreVote, and OrderedConfigChange default to true when nil.
-// The first two keep a shard available: without CheckQuorum a leader that
-// loses its quorum does not step down (and Validate refuses LeaseRead), and
-// without PreVote partitioned nodes can cause disruptive elections.
-// Explicitly setting these to BoolPtr(false) is respected but will emit a
-// warning during Validate(). OrderedConfigChange is the exception:
-// membership changes are always serialised, so BoolPtr(false) is accepted
-// and warned about but has no effect (see the field).
+// An explicit BoolPtr(false) is kept, and Validate decides about it:
+// CheckQuorum is refused, because a leader that loses its quorum must step
+// down. PreVote is accepted with a warning, because without it partitioned
+// nodes can cause disruptive elections. OrderedConfigChange is accepted with
+// a warning and has no effect: membership changes are always serialised (see
+// the field).
 func (c *Config) SetDefaults() {
 	// Safety-critical defaults: only apply when user has not explicitly set.
 	if c.CheckQuorum == nil {
@@ -716,7 +739,8 @@ func (c *Config) SetDefaults() {
 	// grows without bound, restart replay grows with it, and in this
 	// implementation the snapshot-directory GC, the epoch purge floor and the
 	// at-rest barrier all advance ONLY inside saveSnapshot. Operators who
-	// genuinely want manual-only snapshotting say so with SnapshotsDisabled.
+	// genuinely want manual-only snapshotting say so with SnapshotsDisabled
+	// and SnapshotLogBytes = NoLimit.
 	if c.SnapshotEntries == 0 {
 		c.SnapshotEntries = DefaultSnapshotEntries
 	}
@@ -921,8 +945,9 @@ func (c *Config) validateSizeLimits() error {
 	if c.MaxEntrySize == 0 {
 		return newValidationError("MaxEntrySize", "must be > 0")
 	}
-	// MaxEntrySize bounds proposals only; proto.MaxEntrySize bounds
-	// apply-path decompression, the same on every replica. A value above
+	// MaxEntrySize bounds proposals and the requests and replies of
+	// ExecuteOnLeader, not the apply path: proto.MaxEntrySize bounds
+	// decompression there, the same on every replica. A value above
 	// the protocol maximum would admit proposals no replica can carry.
 	if c.MaxEntrySize > uint64(proto.MaxEntrySize) {
 		return &MaxEntrySizeExceededError{
@@ -976,8 +1001,13 @@ func (c *Config) validateCompression() error {
 }
 
 func (c *Config) validateLeaseRead() error {
+	// Before the check of CheckQuorum itself, so LeaseRead keeps its own error.
 	if c.LeaseRead && !c.GetCheckQuorum() {
 		return &LeaseReadRequiresCheckQuorumError{}
+	}
+	if !c.GetCheckQuorum() {
+		return newValidationError("CheckQuorum",
+			"must not be false: a leader without a quorum must step down (leave it nil)")
 	}
 	if c.LeaseRead && c.ElectionRTT < 5 {
 		return newValidationError("ElectionRTT",
@@ -992,12 +1022,10 @@ func (c *Config) validateLeaseRead() error {
 	return nil
 }
 
-// warnDisabledSafetyFlags emits warnings when safety booleans are explicitly
-// disabled. These are not rejected to support benchmarking and compatibility testing.
+// warnDisabledSafetyFlags emits a warning when PreVote or OrderedConfigChange
+// is explicitly disabled. These are not rejected to support benchmarking and
+// compatibility testing. CheckQuorum is refused before this runs.
 func (c *Config) warnDisabledSafetyFlags() {
-	if c.CheckQuorum != nil && !*c.CheckQuorum {
-		slog.Warn("CheckQuorum disabled: leader will not step down on quorum loss")
-	}
 	if c.PreVote != nil && !*c.PreVote {
 		slog.Warn("PreVote disabled: partitioned nodes may cause disruptive elections")
 	}

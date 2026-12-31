@@ -30,7 +30,8 @@ func (e *ValidationError) Error() string {
 }
 
 // FileReadError is returned when a TLS certificate or key file cannot be
-// read from disk during NodeHostConfig conversion.
+// read from disk by NodeHostConfig.ReadMutualTLS, which ToQuicraft and
+// NodeHost.ReloadMutualTLS call.
 type FileReadError struct {
 	Path string
 	Err  error

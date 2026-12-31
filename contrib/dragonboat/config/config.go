@@ -49,8 +49,9 @@ type Config struct {
 	// ShardID is the globally unique identifier for the Raft shard.
 	ShardID uint64
 
-	// CheckQuorum enables the leader to step down when it cannot reach
-	// a quorum within an election timeout.
+	// CheckQuorum has no effect. It is kept for source compatibility: a
+	// leader that cannot reach a quorum within an election timeout always
+	// steps down, whatever this field says.
 	CheckQuorum bool
 
 	// PreVote enables the pre-vote protocol extension to prevent
@@ -58,7 +59,7 @@ type Config struct {
 	PreVote bool
 
 	// ElectionRTT is the election timeout measured in multiples of
-	// RTTMillisecond. Must be greater than HeartbeatRTT.
+	// RTTMillisecond. Must be greater than 2 * HeartbeatRTT.
 	ElectionRTT uint64
 
 	// HeartbeatRTT is the heartbeat interval measured in multiples of
@@ -208,7 +209,8 @@ func warnAutoCompactionsNotDisablable() {
 // ToQuicraft converts the dragonboat-compatible Config to a quicraft
 // config.Config. Boolean fields that dragonboat treats as plain bool
 // are converted to *bool pointers so that user-specified values are
-// respected rather than treated as zero-value defaults.
+// respected rather than treated as zero-value defaults. CheckQuorum is the
+// exception: the shard always runs with it on.
 func (c Config) ToQuicraft() qcConfig.Config {
 	observer := c.IsNonVoting || c.IsObserver
 
@@ -225,6 +227,12 @@ func (c Config) ToQuicraft() qcConfig.Config {
 	snapshotEntries := c.SnapshotEntries
 	compactionOverhead := c.CompactionOverhead
 	if snapshotEntries > 0 {
+		// Quicraft requires SnapshotEntries > CompactionOverhead >= 1, so
+		// the smallest interval is 2. Raise it before the overhead is
+		// derived from it: an overhead of 0 would become quicraft's default.
+		if snapshotEntries < 2 {
+			snapshotEntries = 2
+		}
 		if compactionOverhead == 0 {
 			// Dragonboat with CompactionOverhead 0 retains no extra
 			// entries after compaction. Use quicraft's default retention,
@@ -248,12 +256,8 @@ func (c Config) ToQuicraft() qcConfig.Config {
 		if c.DisableAutoCompactions {
 			warnAutoCompactionsNotDisablable()
 		}
-		// Quicraft requires SnapshotEntries > CompactionOverhead >= 1.
-		// Dragonboat accepts pairs that violate both bounds, so clamp
-		// rather than fail the shard start.
-		if snapshotEntries < 2 {
-			snapshotEntries = 2
-		}
+		// Dragonboat accepts an overhead that is not below the interval, so
+		// clamp rather than fail the shard start.
 		if compactionOverhead >= snapshotEntries {
 			compactionOverhead = snapshotEntries - 1
 		}
@@ -288,7 +292,7 @@ func (c Config) ToQuicraft() qcConfig.Config {
 		Witness: qcConfig.WitnessConfig{
 			RequireFullReplicaMajority: qcConfig.BoolPtr(false),
 		},
-		CheckQuorum:             qcConfig.BoolPtr(c.CheckQuorum),
+		CheckQuorum:             qcConfig.BoolPtr(true),
 		PreVote:                 qcConfig.BoolPtr(c.PreVote),
 		ElectionRTT:             c.ElectionRTT,
 		HeartbeatRTT:            c.HeartbeatRTT,

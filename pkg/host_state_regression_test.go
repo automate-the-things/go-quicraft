@@ -224,9 +224,9 @@ func TestRecoverLogReader_StatFailureFailsClosed(t *testing.T) {
 
 // TestImportSnapshot_StatFailureFailsClosed asserts the same fail-closed rule
 // on the import path: a FileSize of 0 recorded for a directory that does hold a
-// real snapshot.dat makes this replica stream a metadata-only snapshot once it
-// becomes leader. The staging directory must be discarded so the operator can
-// retry the restore.
+// real snapshot.dat disagrees with the artifact, so this replica cannot send
+// the snapshot once it becomes leader. The staging directory must be discarded
+// so the operator can retry the restore.
 func TestImportSnapshot_StatFailureFailsClosed(t *testing.T) {
 	const shardID, replicaID uint64 = 7, 3
 	const index uint64 = 900
@@ -496,18 +496,33 @@ func TestPendingRequests_DeadlinelessContextIsClamped(t *testing.T) {
 			snapDeadline, defaultPendingSnapshotTimeout, defaultPendingRequestTimeout)
 	}
 
-	// A caller-supplied deadline still wins, in both directions.
-	tightCtx, tightCancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer tightCancel()
-	tightRS, err := h.RequestSnapshot(tightCtx, 1, SnapshotOption{})
-	if err != nil && !errors.Is(err, ErrSnapshotInProgress) {
-		t.Fatalf("RequestSnapshot with a deadline failed: %v", err)
-	}
-	if tightRS != nil {
-		defer tightRS.Release()
-		want, _ := tightCtx.Deadline()
-		if !tightRS.Deadline().Equal(want) {
-			t.Errorf("snapshot deadline = %v, want the caller's %v", tightRS.Deadline(), want)
+	// A caller-supplied deadline still wins, in both directions. The snapshot
+	// before it may still hold the shard's one snapshot slot, so a refusal for
+	// that reason is retried until the slot is free.
+	for _, tc := range []struct {
+		name    string
+		timeout time.Duration
+	}{
+		{"shorter than the backstop", 30 * time.Second},
+		{"longer than the backstop", defaultPendingSnapshotTimeout + time.Hour},
+	} {
+		ctx, cancel := context.WithTimeout(context.Background(), tc.timeout)
+		defer cancel()
+		want, _ := ctx.Deadline()
+
+		callerRS, err := h.RequestSnapshot(ctx, 1, SnapshotOption{})
+		for giveUp := time.Now().Add(10 * time.Second); errors.Is(err, ErrSnapshotInProgress) &&
+			time.Now().Before(giveUp); {
+			time.Sleep(5 * time.Millisecond)
+			callerRS, err = h.RequestSnapshot(ctx, 1, SnapshotOption{})
+		}
+		if err != nil {
+			t.Fatalf("RequestSnapshot with a deadline %s failed: %v", tc.name, err)
+		}
+		defer callerRS.Release()
+		if !callerRS.Deadline().Equal(want) {
+			t.Errorf("snapshot deadline = %v, want the caller's %v, which is %s",
+				callerRS.Deadline(), want, tc.name)
 		}
 	}
 }

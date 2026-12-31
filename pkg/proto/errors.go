@@ -21,14 +21,17 @@ import (
 
 // Sentinel errors for wire format validation. These are returned by
 // UnmarshalFrom methods when input data is malformed, truncated, or
-// exceeds configured limits.
+// exceeds this package's fixed limits, and, for most limits, by
+// MarshalTo methods for a value UnmarshalFrom would refuse.
 var (
-	// ErrBufferTooSmall is returned when the input buffer is shorter
-	// than the minimum required size for the type being unmarshaled.
+	// ErrBufferTooSmall is returned when the input buffer ends before the
+	// value being unmarshaled does, or when the buffer passed to MarshalTo
+	// is shorter than the encoding.
 	ErrBufferTooSmall = errors.New("proto: buffer too small")
 
 	// ErrInvalidEntryType is returned when an Entry.Type field (masked
-	// with EntryTypeMask) does not match any known entry type constant.
+	// with EntryTypeMask) does not match any known entry type constant, or
+	// when the field sets a reserved bit.
 	ErrInvalidEntryType = errors.New("proto: invalid entry type")
 
 	// ErrInvalidMessageType is returned when a Message.Type field does
@@ -36,15 +39,15 @@ var (
 	ErrInvalidMessageType = errors.New("proto: invalid message type")
 
 	// ErrAddressTooLong is returned when a node address string exceeds
-	// MaxAddressLength bytes during unmarshal.
+	// MaxAddressLength bytes.
 	ErrAddressTooLong = errors.New("proto: address exceeds MaxAddressLength")
 
 	// ErrNodeIdentityTooLong is returned when a committed node identity
-	// string exceeds MaxNodeIdentityLength bytes during unmarshal.
+	// string in a ConfigChange exceeds MaxNodeIdentityLength bytes.
 	ErrNodeIdentityTooLong = errors.New("proto: node identity exceeds MaxNodeIdentityLength")
 
 	// ErrEntrySizeLimitExceeded is returned when an Entry.Cmd length
-	// exceeds MaxEntrySize during unmarshal.
+	// exceeds MaxEntrySize.
 	ErrEntrySizeLimitExceeded = errors.New("proto: entry size exceeds MaxEntrySize")
 
 	// ErrBatchSizeLimitExceeded is returned when the cumulative size
@@ -53,11 +56,11 @@ var (
 
 	// ErrTooManyMessages is returned when the message count in a
 	// MessageBatch (MaxMessagesPerBatch) or the entry count in a Message
-	// (MaxEntriesPerMessage) is exceeded during unmarshal.
+	// (MaxEntriesPerMessage) is exceeded.
 	ErrTooManyMessages = errors.New("proto: message count exceeds limit")
 
 	// ErrTooManyMembershipEntries is returned when a membership map
-	// count exceeds MaxMembershipEntries during unmarshal.
+	// count exceeds MaxMembershipEntries.
 	ErrTooManyMembershipEntries = errors.New("proto: membership entry count exceeds limit")
 
 	// ErrDuplicateMapKey is returned when a membership map on the wire
@@ -67,19 +70,17 @@ var (
 
 	// ErrInvalidConfigChangeType is returned when a ConfigChange.Type
 	// field does not match any known config change type constant
-	// (AddNode, RemoveNode, AddNonVoting, AddWitness, UpdateWitnessPolicy,
-	// UpdateWireVersion).
+	// (AddNode, RemoveNode, AddNonVoting, AddWitness,
+	// UpdateWitnessPolicy, UpdateWireVersion).
 	ErrInvalidConfigChangeType = errors.New("proto: invalid config change type")
 
 	// ErrUnsupportedVersion is returned when a version stamp in the buffer
-	// does not name a layout this build decodes. Every gate accepts a closed
-	// set of two versions, the current one and the previous one (equal to it
-	// until a release bumps the format; see the compatibility contract in the
-	// package comment), so this sentinel covers both version namespaces
-	// identically:
+	// does not name a layout this build decodes. Every gate is a closed set of
+	// the current version and the previous one, not a range:
 	//
 	//   - transport-scoped: MessageBatch.BinVer and SnapshotChunk.BinVer must
-	//     be in the WireWindow (WireVersion or PreviousWireVersion).
+	//     be in the receiver's WireWindow. WireWindow.CheckCommit returns it
+	//     too, for a version a shard may not commit.
 	//   - persisted-scoped: the Membership section's leading version byte must
 	//     be membershipFormatVersion or previousMembershipFormatVersion. That
 	//     case returns the richer *UnsupportedMembershipVersionError, which
@@ -87,19 +88,20 @@ var (
 	ErrUnsupportedVersion = errors.New("proto: unsupported wire version")
 
 	// ErrFilepathTooLong is returned when a filepath string exceeds
-	// MaxFilepathLen during unmarshal.
+	// MaxFilepathLen.
 	ErrFilepathTooLong = errors.New("proto: filepath exceeds MaxFilepathLen")
 
 	// ErrMetadataTooLong is returned when a metadata field exceeds
-	// MaxMetadataLen during unmarshal.
+	// MaxMetadataLen.
 	ErrMetadataTooLong = errors.New("proto: metadata exceeds MaxMetadataLen")
 
 	// ErrChunkDataTooLong is returned when a snapshot chunk data payload
-	// exceeds MaxSnapshotChunkDataLen during unmarshal.
+	// exceeds MaxSnapshotChunkDataLen.
 	ErrChunkDataTooLong = errors.New("proto: chunk data exceeds MaxSnapshotChunkDataLen")
 
 	// ErrChunkSizeMismatch is returned when a snapshot chunk's ChunkSize
-	// header does not equal the actual length of its Data payload. The two
+	// header is non-zero and does not equal the actual length of its Data
+	// payload. The two
 	// are written consistently by the sender, so a mismatch is a malformed
 	// or tampered chunk and is rejected rather than trusted for downstream
 	// allocation or offset math.
@@ -115,19 +117,21 @@ var (
 	ErrSnapshotWithoutPosition = errors.New("proto: snapshot has content but no log position")
 
 	// ErrLogIndexOutOfRange is returned by Snapshot.CheckBounds when the
-	// snapshot's Index is at or above MaxLogIndex, and by raft when persisted
-	// state names such an index. See MaxLogIndex.
+	// snapshot's Index is at or above MaxLogIndex, by raft for a batch or a
+	// leadership no-op that would pass that bound, and by raft when persisted
+	// state names an index at its higher open ceiling. See MaxLogIndex.
 	ErrLogIndexOutOfRange = errors.New("proto: log index at or above MaxLogIndex")
 
 	// ErrTermOutOfRange is returned by Snapshot.CheckBounds when the snapshot's
-	// Term is at or above MaxTerm, by raft when persisted state names such a
-	// term, and by raft for a replicated batch carrying an entry whose term
+	// Term is at or above MaxTerm, by raft when persisted state names a
+	// term at its higher open ceiling, and by raft for a replicated batch
+	// carrying an entry whose term
 	// is 0 or exceeds the replicating leader's. See MaxTerm.
 	ErrTermOutOfRange = errors.New("proto: term out of range")
 )
 
 // UnsupportedMembershipVersionError is returned when a persisted Membership
-// section's leading version byte is not the one version this build decodes. It
+// section's leading version byte is outside the set this build decodes. It
 // names the version found alongside the supported one so an operator reading a
 // log line can tell the two causes apart without consulting the source: a byte
 // that is a plausible version number means the data was written by a binary

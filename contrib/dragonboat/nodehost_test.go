@@ -2154,7 +2154,7 @@ func TestNodeHost_QueryRaftLog_SuccessWithEntries(t *testing.T) {
 
 	firstIdx, lastIdx := reader.GetRange()
 	if lastIdx <= firstIdx {
-		t.Skipf("no log entries available in range [%d, %d)", firstIdx, lastIdx)
+		t.Fatalf("no log entries in range [%d, %d) after five committed proposals", firstIdx, lastIdx)
 	}
 
 	rs, err := nh.QueryRaftLog(shardID, firstIdx, lastIdx, 1024*1024)

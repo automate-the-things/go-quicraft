@@ -45,7 +45,8 @@ func (e *LeaderElectionTimeoutError) Error() string {
 }
 
 const (
-	// dbShardID is the shard ID used for Dragonboat single-node benchmarks.
+	// dbShardID is the shard ID used for Dragonboat single-node and cluster
+	// benchmarks, and the first shard ID of the election ring.
 	dbShardID uint64 = 1
 
 	// dbReplicaID is the replica ID for the single-node benchmark.
@@ -140,7 +141,10 @@ func SetupDragonboatHost(b *testing.B) (*dragonboat.NodeHost, func()) {
 	}
 	certs := generateTLSCerts(b, tlsDir, 1)
 
-	addr := freeTCPPort(b)
+	// Dragonboat binds by address, not by inherited listener, so the port is
+	// chosen before the NodeHost exists; benchutil/port.go says why it is
+	// reserved from outside the kernel's ephemeral range.
+	addr := benchutil.MustReserveTCPPort(b.Fatalf)
 
 	nhCfg := nodeHostConfig(dir, addr, certs[0])
 
@@ -363,7 +367,7 @@ func BenchDragonboatCommitLatency(b *testing.B, nh *dragonboat.NodeHost, rec *pe
 }
 
 // BenchDragonboatElection benchmarks the Raft election algorithm time,
-// excluding NodeHost infrastructure setup (TLS cert generation, gRPC
+// excluding NodeHost infrastructure setup (TLS cert generation, TCP
 // transport initialization). The NodeHost is created once outside the
 // timed loop; only StartReplica + waitForLeader is measured per iteration.
 // primeElectionRing bootstraps every ring shard ID before the timer starts, so
@@ -379,7 +383,7 @@ func BenchDragonboatElection(b *testing.B, rec *perfresult.LatencyRecorder) {
 	}
 	certs := generateTLSCerts(b, tlsDir, 1)
 
-	addr := freeTCPPort(b)
+	addr := benchutil.MustReserveTCPPort(b.Fatalf)
 
 	nhCfg := nodeHostConfig(dir, addr, certs[0])
 
@@ -520,7 +524,8 @@ func (c *BenchCluster) Close() {
 	}
 }
 
-// Leader returns the NodeHost that is currently the Raft leader.
+// Leader returns the NodeHost at LeaderIdx: the leader seen by setup or by the
+// last seed call. It does not check that the host still leads.
 func (c *BenchCluster) Leader() *dragonboat.NodeHost {
 	return c.Hosts[c.LeaderIdx]
 }
@@ -529,9 +534,9 @@ func (c *BenchCluster) Leader() *dragonboat.NodeHost {
 // benchmark times reads of it, on the warmup retry budget, re-resolving the
 // leader before every attempt. The cluster was warm a moment ago, but a
 // 3-node shard on a large host can lose its leader between the warmup and
-// the first benchmark, and dragonboat does not forward: a proposal
-// addressed to the deposed leader sits for its whole 10s and reports
-// "timeout", which would take the run down with it. The retry treats that
+// the first benchmark. Dragonboat drops a proposal made on a host that knows
+// no leader, and one lost in a leader change can wait its whole 10s and report
+// "timeout"; either would take the run down with it. The retry treats that
 // the way the propose loops treat every other transient, and LeaderIdx is
 // updated so the loop that follows reads from the leader the seed actually
 // landed on.
@@ -553,17 +558,6 @@ func (c *BenchCluster) seed(b *testing.B, key []byte) {
 	if err != nil {
 		b.Fatalf("seed propose failed after %d attempts: %v", benchutil.WarmupAttempts, err)
 	}
-}
-
-// freeTCPPort reserves a loopback address for a Dragonboat transport listener.
-// Dragonboat binds by address rather than by inherited listener, so the port
-// has to be chosen before the NodeHost exists; benchutil.ReserveTCPPort picks
-// one from outside the kernel's ephemeral range so no outbound connection can
-// be assigned it in the gap. See benchutil/port.go for the failure this
-// replaced.
-func freeTCPPort(b testing.TB) string {
-	b.Helper()
-	return benchutil.MustReserveTCPPort(b.Fatalf)
 }
 
 // nodeHostConfig returns the benchmark NodeHostConfig: directories under dir, mutual TLS from cert, and Tan as the LogDB.
@@ -662,7 +656,7 @@ func SetupDragonboatCluster(b *testing.B, numNodes int) *BenchCluster {
 	// Allocate ports for all nodes before starting any of them.
 	addrs := make([]string, numNodes)
 	for i := range numNodes {
-		addrs[i] = freeTCPPort(b)
+		addrs[i] = benchutil.MustReserveTCPPort(b.Fatalf)
 	}
 
 	hosts := make([]*dragonboat.NodeHost, numNodes)
@@ -758,7 +752,7 @@ func waitForDragonboatClusterLeader(hosts []*dragonboat.NodeHost, shardID uint64
 // ---------------------------------------------------------------------------
 
 // BenchDragonboatElectionCluster benchmarks leader election time for a
-// multi-node cluster with MutualTLS. NodeHost infrastructure (TLS, gRPC
+// multi-node cluster with MutualTLS. NodeHost infrastructure (TLS, TCP
 // transport) is created once outside the timed loop, and primeElectionRing
 // bootstraps every ring shard ID before the timer starts. Each iteration
 // restarts replicas on all hosts with the next ring shard ID, waits for leader
@@ -776,7 +770,7 @@ func BenchDragonboatElectionCluster(b *testing.B, numNodes int, rec *perfresult.
 
 	addrs := make([]string, numNodes)
 	for j := range numNodes {
-		addrs[j] = freeTCPPort(b)
+		addrs[j] = benchutil.MustReserveTCPPort(b.Fatalf)
 	}
 
 	// Create all NodeHosts once outside the benchmark loop.

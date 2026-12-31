@@ -52,14 +52,14 @@ func orphanDecryptTemp(t *testing.T, dir, prefix string) string {
 // TestStartShard_ReclaimsCrashOrphanedSendDecryptPlaintext is the regression
 // guard for the send-path plaintext leak.
 //
-// transportSender.decryptSnapshotForSend decrypted the ENTIRE snapshot into a
-// scratch file created as a SIBLING of the encrypted snapshot.dat (it now
-// uses the replica's own directory, which the same sweep covers). A leader
-// killed mid-send (SIGKILL/OOM/power loss) never runs the deferred removal, so
-// a COMPLETE PLAINTEXT COPY of the state machine is left next to the
-// ciphertext. Snapshot directories are retained indefinitely, so the copy
-// survives restarts and backups — while an operator spot-checking snapshot.dat
-// still sees ciphertext.
+// transportSender.decryptSnapshotForSend decrypts the ENTIRE snapshot into a
+// scratch file in the replica's own directory, which the same sweep covers, and
+// unlinks that file before it writes to it. A file that keeps its name, as a
+// build that removed it only after the send left it, is a COMPLETE PLAINTEXT
+// COPY of the state machine next to the ciphertext when the leader is killed
+// mid-send (SIGKILL/OOM/power loss). Snapshot directories are retained
+// indefinitely, so the copy survives restarts and backups — while an operator
+// spot-checking snapshot.dat still sees ciphertext.
 //
 // The send scratch file must use a prefix the orphan sweeper matches, since no
 // other cleaner exists. This asserts a crash-ORPHANED file (not
@@ -122,8 +122,8 @@ func TestStartShard_ReclaimsCrashOrphanedSendDecryptPlaintext(t *testing.T) {
 
 // TestSnapshotScratchPatternsAreSwept is the structural guard: EVERY pattern a
 // snapshot path writes a scratch file under must be a pattern the sweeper
-// matches. It fails the moment someone introduces a new, unswept scratch-file
-// name — which is how the leak was introduced in the first place.
+// matches. It checks the patterns listed below and fails when the sweeper stops
+// matching one of them; a new pattern is checked only once it is listed here.
 //
 // The encrypt-side patterns are covered too. Their orphans hold ciphertext, so
 // the exposure is a disk leak rather than a confidentiality one, but the

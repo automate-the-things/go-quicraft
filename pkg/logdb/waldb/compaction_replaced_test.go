@@ -717,9 +717,9 @@ func (f *abnormalRemoveFS) Remove(name string) error {
 // TestOpen_PurgeRetiredAbnormalRemove opens a store holding a retired
 // replica whose segments the purge at open reclaims, with a file system
 // whose first Remove in the shard directory panics or calls runtime.Goexit.
-// The purge must not end holding the shard lock: the open returns, and a
-// second open on the plain file system succeeds with no record of the
-// retired replica.
+// The purge must not end holding the shard lock: the goroutine running
+// the open ends, and a second open on the plain file system succeeds with an
+// empty log for the retired replica.
 func TestOpen_PurgeRetiredAbnormalRemove(t *testing.T) {
 	for _, exit := range []abnormalExit{exitPanic, exitGoexit} {
 		t.Run(exit.String(), func(t *testing.T) {

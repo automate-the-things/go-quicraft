@@ -38,6 +38,62 @@ func naLookup(inner interface{}, q nalookup.Query) (interface{}, error) {
 	return result, nil
 }
 
+// adaptLookup answers query with lookup, the Lookup method of inner, or with
+// naLookup when query is a NAReadLocalNode query. inner is passed as well
+// because naLookup asserts it to IExtended.
+func adaptLookup(inner interface{}, lookup func(interface{}) (interface{}, error), query interface{}) (interface{}, error) {
+	if q, ok := query.(nalookup.Query); ok {
+		return naLookup(inner, q)
+	}
+	result, err := lookup(query)
+	if err != nil {
+		return nil, &AdapterLookupError{Cause: err}
+	}
+	return result, nil
+}
+
+// adaptBatchUpdate converts quicraft entries to dragonboat entries, applies
+// them with update, the batch Update method of the inner state machine, then
+// copies each Entry.Result back to the pre-allocated quicraft results slice.
+// update reports one error for the whole batch without naming the entry that
+// failed, so its AdapterUpdateError carries Index 0, not a Raft log index.
+func adaptBatchUpdate(update func([]Entry) ([]Entry, error), entries []qcSM.Entry, results []qcSM.Result) error {
+	dbEntries := make([]Entry, len(entries))
+	for i := range entries {
+		dbEntries[i] = Entry{
+			Index: entries[i].Index,
+			Cmd:   entries[i].Cmd,
+		}
+	}
+	updated, err := update(dbEntries)
+	if err != nil {
+		return &AdapterUpdateError{Index: 0, Cause: err}
+	}
+	// The user Update must return exactly one result per entry: a longer
+	// slice would panic indexing results, a shorter one would silently
+	// zero-fill the trailing proposals' results.
+	if len(updated) != len(entries) {
+		return &AdapterResultLengthError{Expected: len(entries), Actual: len(updated)}
+	}
+	for i := range updated {
+		results[i] = qcSM.Result{
+			Value: updated[i].Result.Value,
+			Data:  updated[i].Result.Data,
+		}
+	}
+	return nil
+}
+
+// adaptPrepareSnapshot calls prepare, the PrepareSnapshot method of the inner
+// state machine, and wraps its error.
+func adaptPrepareSnapshot(prepare func() (interface{}, error)) (interface{}, error) {
+	ctx, err := prepare()
+	if err != nil {
+		return nil, &AdapterPrepareSnapshotError{Cause: err}
+	}
+	return ctx, nil
+}
+
 // translateSnapshotControlError passes dragonboat's snapshot control-flow
 // sentinels through unwrapped. ErrSnapshotStopped and ErrSnapshotAborted
 // are not failures: dragonboat treats them as an orderly abort of an
@@ -106,14 +162,7 @@ func (a *regularAdapter) Update(_ context.Context, entries []qcSM.Entry, results
 
 // Lookup delegates to the inner IStateMachine.Lookup.
 func (a *regularAdapter) Lookup(_ context.Context, query interface{}) (interface{}, error) {
-	if q, ok := query.(nalookup.Query); ok {
-		return naLookup(a.inner, q)
-	}
-	result, err := a.inner.Lookup(query)
-	if err != nil {
-		return nil, &AdapterLookupError{Cause: err}
-	}
-	return result, nil
+	return adaptLookup(a.inner, a.inner.Lookup, query)
 }
 
 // SaveSnapshot delegates to the inner IStateMachine.SaveSnapshot.
@@ -158,58 +207,20 @@ type concurrentAdapter struct {
 	inner IConcurrentStateMachine
 }
 
-// Update converts quicraft entries to dragonboat entries, delegates to
-// the inner IConcurrentStateMachine.Update, then copies the in-place
-// Entry.Result values back to the pre-allocated quicraft results slice.
-// The inner Update reports one error for the whole batch without naming
-// the entry that failed, so its AdapterUpdateError carries Index 0, not
-// a Raft log index.
+// Update applies the batch through the inner IConcurrentStateMachine.Update;
+// see adaptBatchUpdate.
 func (a *concurrentAdapter) Update(_ context.Context, entries []qcSM.Entry, results []qcSM.Result) error {
-	dbEntries := make([]Entry, len(entries))
-	for i := range entries {
-		dbEntries[i] = Entry{
-			Index: entries[i].Index,
-			Cmd:   entries[i].Cmd,
-		}
-	}
-	updated, err := a.inner.Update(dbEntries)
-	if err != nil {
-		return &AdapterUpdateError{Index: 0, Cause: err}
-	}
-	// The user Update must return exactly one result per entry: a longer
-	// slice would panic indexing results, a shorter one would silently
-	// zero-fill the trailing proposals' results.
-	if len(updated) != len(entries) {
-		return &AdapterResultLengthError{Expected: len(entries), Actual: len(updated)}
-	}
-	for i := range updated {
-		results[i] = qcSM.Result{
-			Value: updated[i].Result.Value,
-			Data:  updated[i].Result.Data,
-		}
-	}
-	return nil
+	return adaptBatchUpdate(a.inner.Update, entries, results)
 }
 
 // Lookup delegates to the inner IConcurrentStateMachine.Lookup.
 func (a *concurrentAdapter) Lookup(_ context.Context, query interface{}) (interface{}, error) {
-	if q, ok := query.(nalookup.Query); ok {
-		return naLookup(a.inner, q)
-	}
-	result, err := a.inner.Lookup(query)
-	if err != nil {
-		return nil, &AdapterLookupError{Cause: err}
-	}
-	return result, nil
+	return adaptLookup(a.inner, a.inner.Lookup, query)
 }
 
 // PrepareSnapshot delegates to the inner IConcurrentStateMachine.PrepareSnapshot.
 func (a *concurrentAdapter) PrepareSnapshot() (interface{}, error) {
-	ctx, err := a.inner.PrepareSnapshot()
-	if err != nil {
-		return nil, &AdapterPrepareSnapshotError{Cause: err}
-	}
-	return ctx, nil
+	return adaptPrepareSnapshot(a.inner.PrepareSnapshot)
 }
 
 // SaveSnapshot delegates to the inner IConcurrentStateMachine.SaveSnapshot.
@@ -271,48 +282,15 @@ func (a *diskAdapter) Open(_ context.Context, _ string, stopper <-chan struct{})
 	return index, nil
 }
 
-// Update converts quicraft entries to dragonboat entries, delegates to
-// the inner IOnDiskStateMachine.Update, then copies Entry.Result values
-// back to the quicraft results slice. The inner Update reports one error
-// for the whole batch without naming the entry that failed, so its
-// AdapterUpdateError carries Index 0, not a Raft log index.
+// Update applies the batch through the inner IOnDiskStateMachine.Update; see
+// adaptBatchUpdate.
 func (a *diskAdapter) Update(_ context.Context, entries []qcSM.Entry, results []qcSM.Result) error {
-	dbEntries := make([]Entry, len(entries))
-	for i := range entries {
-		dbEntries[i] = Entry{
-			Index: entries[i].Index,
-			Cmd:   entries[i].Cmd,
-		}
-	}
-	updated, err := a.inner.Update(dbEntries)
-	if err != nil {
-		return &AdapterUpdateError{Index: 0, Cause: err}
-	}
-	// The user Update must return exactly one result per entry: a longer
-	// slice would panic indexing results, a shorter one would silently
-	// zero-fill the trailing proposals' results.
-	if len(updated) != len(entries) {
-		return &AdapterResultLengthError{Expected: len(entries), Actual: len(updated)}
-	}
-	for i := range updated {
-		results[i] = qcSM.Result{
-			Value: updated[i].Result.Value,
-			Data:  updated[i].Result.Data,
-		}
-	}
-	return nil
+	return adaptBatchUpdate(a.inner.Update, entries, results)
 }
 
 // Lookup delegates to the inner IOnDiskStateMachine.Lookup.
 func (a *diskAdapter) Lookup(_ context.Context, query interface{}) (interface{}, error) {
-	if q, ok := query.(nalookup.Query); ok {
-		return naLookup(a.inner, q)
-	}
-	result, err := a.inner.Lookup(query)
-	if err != nil {
-		return nil, &AdapterLookupError{Cause: err}
-	}
-	return result, nil
+	return adaptLookup(a.inner, a.inner.Lookup, query)
 }
 
 // Sync delegates to the inner IOnDiskStateMachine.Sync.
@@ -326,11 +304,7 @@ func (a *diskAdapter) Sync() error {
 
 // PrepareSnapshot delegates to the inner IOnDiskStateMachine.PrepareSnapshot.
 func (a *diskAdapter) PrepareSnapshot() (interface{}, error) {
-	ctx, err := a.inner.PrepareSnapshot()
-	if err != nil {
-		return nil, &AdapterPrepareSnapshotError{Cause: err}
-	}
-	return ctx, nil
+	return adaptPrepareSnapshot(a.inner.PrepareSnapshot)
 }
 
 // SaveSnapshot delegates to the inner IOnDiskStateMachine.SaveSnapshot.

@@ -27,7 +27,13 @@ import (
 
 const (
 	witnessPolicyShard = uint64(837)
-	witnessPolicyRTTMs = uint64(20)
+
+	// witnessPolicyRTTMs gives the shard a one second election timeout: 100 ms
+	// ticks times the default ElectionRTT of 10. With a much shorter one a
+	// scheduling delay deposes the leader between a change's proposal and its
+	// answer: the caller is told "not leader" for a change that commits, and
+	// proposing it again is refused.
+	witnessPolicyRTTMs = uint64(100)
 )
 
 // witnessPolicyCluster is three real Hosts running one shard over mTLS, plus
@@ -57,8 +63,12 @@ func newWitnessPolicyCluster(t *testing.T, spares int) *witnessPolicyCluster {
 		ids:     make(map[uint64]string, 3),
 		members: make(map[uint64]string, 3),
 	}
-	for i := range 3 + spares {
-		hcfg := config.HostConfig{
+	// The directories are created before the cleanup below is registered:
+	// cleanups run last in, first out, so the Hosts close before the
+	// directories are removed.
+	hcfgs := make([]config.HostConfig, 3+spares)
+	for i := range hcfgs {
+		hcfgs[i] = config.HostConfig{
 			WALDir:          t.TempDir(),
 			NodeHostDir:     t.TempDir(),
 			RaftAddress:     "127.0.0.1:0",
@@ -68,6 +78,17 @@ func newWitnessPolicyCluster(t *testing.T, spares int) *witnessPolicyCluster {
 			NoSyncWAL:       true,
 			TransportConfig: config.TransportConfig{MTLSConfig: leaves[i]},
 		}
+	}
+	// Registered before the first Host opens, so a later one that fails to
+	// open does not leave the earlier ones running.
+	t.Cleanup(func() {
+		for _, h := range append(c.hosts, c.spares...) {
+			if h != nil {
+				_ = h.Close()
+			}
+		}
+	})
+	for i, hcfg := range hcfgs {
 		h, err := NewHost(hcfg, WithoutEncryption())
 		if err != nil {
 			t.Fatalf("NewHost[%d]: %v", i, err)
@@ -81,13 +102,6 @@ func newWitnessPolicyCluster(t *testing.T, spares int) *witnessPolicyCluster {
 			c.spares = append(c.spares, h)
 		}
 	}
-	t.Cleanup(func() {
-		for _, h := range append(c.hosts, c.spares...) {
-			if h != nil {
-				_ = h.Close()
-			}
-		}
-	})
 	for i := range c.hosts {
 		c.startShard(i)
 	}
@@ -129,8 +143,10 @@ func (c *witnessPolicyCluster) leader() *Host {
 	var leader *Host
 	if !waitUntil(30*time.Second, func() bool {
 		for i, h := range c.hosts {
-			id, ok, err := h.LeaderID(witnessPolicyShard)
-			if err == nil && ok && id == uint64(i+1) {
+			// A leader refuses a change until it has committed an entry of
+			// its term, so a leader that is not ready is not returned.
+			id, _, ready, err := h.ShardReadReady(witnessPolicyShard)
+			if err == nil && ready && id == uint64(i+1) {
 				leader = h
 				return true
 			}
@@ -266,12 +282,19 @@ func TestWitnessPolicy_UpdateReplicatesSurvivesRestartAndRefusesAViolatedPolicy(
 			stale = ccid
 			if err := h.SyncRequestUpdateWitnessPolicy(ctx, witnessPolicyShard,
 				config.WitnessConfig{MaxWitnesses: 3, RequireFullReplicaMajority: config.BoolPtr(false)}, ccid); err != nil {
+				stale = 0
 				return fmt.Errorf("the update that moves the index: %w", err)
 			}
 		}
 		return h.SyncRequestUpdateWitnessPolicy(ctx, witnessPolicyShard,
 			config.WitnessConfig{MaxWitnesses: 2, RequireFullReplicaMajority: config.BoolPtr(true)}, stale)
 	})
+	if stale == 0 && err == nil {
+		t.Fatal("(d) the leader never reported a non-zero configChangeIndex, so no stale index was tried")
+	}
+	if stale == 0 {
+		t.Fatalf("(d) %v", err)
+	}
 	var sce *StaleConfigChangeError
 	if !errors.As(err, &sce) {
 		t.Fatalf("(d) an update with the configChangeIndex %d from before the last change: got %v, want *StaleConfigChangeError", stale, err)

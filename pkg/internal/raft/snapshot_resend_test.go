@@ -224,6 +224,61 @@ func TestSnapshotResend_StaleRejectionKeepsRetryArmed(t *testing.T) {
 	}
 }
 
+// TestSnapshotResend_AcceptedRejectionEndsRetry pins that a rejection the
+// leader accepts answers the probe after a snapshot: the transfer is reported
+// done, the follower, whose log ends at 2, rejects the probe that checks 3,
+// and the leader goes on from 2. The retry timer ends with the rejection, so
+// no second snapshot is sent when it would have expired.
+func TestSnapshotResend_AcceptedRejectionEndsRetry(t *testing.T) {
+	ld, lr := newResendLeader(t)
+	rm := ld.remotes[1]
+	retry := snapshotAckWaitMultiplier * ld.electionTimeout
+
+	ld.sendSnapshot(1)
+	ld.drainMessages()
+	if err := ld.step(proto.Message{
+		Type: proto.SnapshotStatus, Origin: proto.OriginLocal,
+		From: 1, Term: ld.term, Hint: rm.snapshotSeq,
+	}); err != nil {
+		t.Fatalf("SnapshotStatus: %v", err)
+	}
+	for i := 0; rm.state == remoteSnapshot; i++ {
+		if i > retry {
+			t.Fatalf("follower remote %s, the snapshot wait never expired", rm)
+		}
+		ld.tickSnapshotWaits()
+	}
+	ld.sendAppend(1) // the probe after the snapshot
+	ld.drainMessages()
+	if rm.state != remoteProbe || !rm.probeSent || rm.next != 4 || rm.snapshotProbeTicks != retry {
+		t.Fatalf("follower remote %s with %d retry ticks, want a probe sent at next 4 with %d",
+			rm, rm.snapshotProbeTicks, retry)
+	}
+	lr.snapshot = proto.Snapshot{Index: 5, Term: 2, Membership: threeNodeMembership()}
+
+	if err := ld.step(proto.Message{
+		Type: proto.ReplicateResp, From: 1, To: 2, Term: ld.term,
+		Reject: true, LogIndex: 3, Hint: 2,
+	}); err != nil {
+		t.Fatalf("rejection: %v", err)
+	}
+	msgs := slices.Clone(ld.drainMessages())
+	if !slices.ContainsFunc(msgs, func(m proto.Message) bool {
+		return m.To == 1 && m.Type == proto.Replicate && m.LogIndex == 2
+	}) {
+		t.Fatalf("follower remote %s, want an append that checks 2 after the accepted rejection", rm)
+	}
+
+	sent := sentSnapshots(msgs)
+	for range retry + 1 {
+		ld.tickSnapshotWaits()
+		sent = append(sent, sentSnapshots(ld.drainMessages())...)
+	}
+	if len(sent) != 0 {
+		t.Fatalf("snapshots sent after the accepted rejection %v, want none", sent)
+	}
+}
+
 // TestSnapshotResend_StaleAckKeepsRetryArmed pins that an acknowledgement
 // below the index the probe after a snapshot checks does not answer that
 // probe: the peer stays in probe with the probe outstanding, and the latest

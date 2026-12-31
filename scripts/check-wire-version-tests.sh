@@ -56,10 +56,9 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 fails=0
 
-# run_case <name> <want-exit> <tag-golden> <head-golden> [<fixture-change>]
-run_case() {
-	local name=$1 want=$2 old=$3 new=$4 fixture=${5:-}
-	local repo="$work/$(printf '%s' "$name" | tr -c 'a-zA-Z0-9' '-')"
+# init_repo <repo>: a new repository with a pinned fixture, nothing committed.
+init_repo() {
+	local repo=$1
 	mkdir -p "$repo/pkg/proto/testdata/golden"
 	git -C "$repo" init -q
 	git -C "$repo" config user.name test
@@ -67,6 +66,37 @@ run_case() {
 	git -C "$repo" config commit.gpgsign false
 	git -C "$repo" config tag.gpgsign false
 	printf 'fixture\n' >"$repo/pkg/proto/testdata/golden/f.bin"
+}
+
+# check_gate <name> <want-exit> <want-text> <repo>: runs the gate in <repo>
+# against the tag and reports the case. Each line of want-text is an extended
+# regular expression the gate's output must match; an empty text checks the
+# exit status only.
+check_gate() {
+	local name=$1 want=$2 text=$3 repo=$4 re missing=''
+	local got=0
+	(cd "$repo" && bash "$gate" v0.0.0-test) >"$repo.log" 2>&1 || got=$?
+	while IFS= read -r re; do
+		if [ -n "$re" ] && ! grep -q -E -e "$re" "$repo.log"; then missing=$re; fi
+	done <<<"$text"
+	if [ "$got" -ne "$want" ]; then
+		echo "FAIL: $name: exit $got, want $want" >&2
+		tail -n 5 "$repo.log" >&2
+		fails=$((fails + 1))
+	elif [ -n "$missing" ]; then
+		echo "FAIL: $name: output does not match /$missing/" >&2
+		tail -n 5 "$repo.log" >&2
+		fails=$((fails + 1))
+	else
+		echo "ok: $name"
+	fi
+}
+
+# run_case <name> <want-exit> <tag-golden> <head-golden> [<fixture-change>]
+run_case() {
+	local name=$1 want=$2 old=$3 new=$4 fixture=${5:-}
+	local repo="$work/$(printf '%s' "$name" | tr -c 'a-zA-Z0-9' '-')"
+	init_repo "$repo"
 	printf '%s\n' "$old" >"$repo/$golden"
 	git -C "$repo" add -A
 	git -C "$repo" commit -q -m tag
@@ -75,15 +105,7 @@ run_case() {
 	if [ -n "$fixture" ]; then printf '%s\n' "$fixture" >"$repo/pkg/proto/testdata/golden/f.bin"; fi
 	git -C "$repo" add -A
 	git -C "$repo" commit -q --allow-empty -m head
-	local got=0
-	(cd "$repo" && bash "$gate" v0.0.0-test) >"$repo.log" 2>&1 || got=$?
-	if [ "$got" -ne "$want" ]; then
-		echo "FAIL: $name: exit $got, want $want" >&2
-		tail -n 5 "$repo.log" >&2
-		fails=$((fails + 1))
-	else
-		echo "ok: $name"
-	fi
+	check_gate "$name" "$want" '' "$repo"
 }
 
 later_sha=0000000000000000000000000000000000000000000000000000000000000001
@@ -104,9 +126,11 @@ run_case "encoding change with a lower version fails" 1 \
 
 # The transport fixtures. A side is described by words key=value: wire= and
 # proof= are the declarations of WireVersion in frame.go and PeerProofVersion
-# in peerproof.go (the right-hand side, spaces as _), frame=, snap= and pp=
-# the bytes of frame.bin, snapshot-header.bin and peer_proof_frame.bin as
-# comma-separated hex. A key left out leaves its file out.
+# in peerproof.go (the right-hand side, spaces as _), auth= the one of
+# PeerAuthenticatorVersion in peerauth.go, frame=, snap=, pp= and pa= the bytes
+# of frame.bin, snapshot-header.bin, peer_proof_frame.bin and
+# peer_authenticator_frame.bin as comma-separated hex. A key left out leaves its
+# file out.
 tdir=pkg/internal/transport
 # write_side <repo> <spec>
 write_side() {
@@ -119,9 +143,11 @@ write_side() {
 		case $key in
 		wire) printf 'package transport\n\nconst (\n\t// WireVersion is the frame version.\n\tWireVersion byte = %s\n\tPreviousWireVersion byte = WireVersion\n)\n' "${val//_/ }" >"$repo/$tdir/frame.go" ;;
 		proof) printf 'package transport\n\nconst (\n\tPeerProofVersion byte = %s\n)\n' "${val//_/ }" >"$repo/$tdir/peerproof.go" ;;
+		auth) printf 'package transport\n\nconst (\n\tPeerAuthenticatorVersion byte = %s\n)\n' "${val//_/ }" >"$repo/$tdir/peerauth.go" ;;
 		frame) printf "$(printf '\\x%s' ${val//,/ })" >"$repo/$tdir/testdata/golden/frame.bin" ;;
 		snap) printf "$(printf '\\x%s' ${val//,/ })" >"$repo/$tdir/testdata/golden/snapshot-header.bin" ;;
 		pp) printf "$(printf '\\x%s' ${val//,/ })" >"$repo/$tdir/testdata/golden/peer_proof_frame.bin" ;;
+		pa) printf "$(printf '\\x%s' ${val//,/ })" >"$repo/$tdir/testdata/golden/peer_authenticator_frame.bin" ;;
 		*) echo "write_side: unknown key $key" >&2; exit 2 ;;
 		esac
 	done
@@ -133,16 +159,10 @@ write_side() {
 # Each line of want-text is an extended regular expression the gate's output
 # must match.
 run_fixture_case() {
-	local name=$1 want=$2 mode=$3 text=$4 tagside=$5 headside=$6 re missing='' head_golden=$current
+	local name=$1 want=$2 mode=$3 text=$4 tagside=$5 headside=$6 head_golden=$current
 	if [ "$mode" = changed ]; then head_golden=$(golden_with 1 encoded-fixtures "$later_sha"); fi
 	local repo="$work/fx-$(printf '%s' "$name" | tr -c 'a-zA-Z0-9' '-')"
-	mkdir -p "$repo/pkg/proto/testdata/golden"
-	git -C "$repo" init -q
-	git -C "$repo" config user.name test
-	git -C "$repo" config user.email test@example.invalid
-	git -C "$repo" config commit.gpgsign false
-	git -C "$repo" config tag.gpgsign false
-	printf 'fixture\n' >"$repo/pkg/proto/testdata/golden/f.bin"
+	init_repo "$repo"
 	if [ "$mode" != absent-at-tag ]; then printf '%s\n' "$current" >"$repo/$golden"; fi
 	write_side "$repo" "$tagside"
 	git -C "$repo" add -A
@@ -152,22 +172,7 @@ run_fixture_case() {
 	write_side "$repo" "$headside"
 	git -C "$repo" add -A
 	git -C "$repo" commit -q --allow-empty -m head
-	local got=0
-	(cd "$repo" && bash "$gate" v0.0.0-test) >"$repo.log" 2>&1 || got=$?
-	while IFS= read -r re; do
-		if [ -n "$re" ] && ! grep -q -E -e "$re" "$repo.log"; then missing=$re; fi
-	done <<<"$text"
-	if [ "$got" -ne "$want" ]; then
-		echo "FAIL: $name: exit $got, want $want" >&2
-		tail -n 5 "$repo.log" >&2
-		fails=$((fails + 1))
-	elif [ -n "$missing" ]; then
-		echo "FAIL: $name: output does not match /$missing/" >&2
-		tail -n 5 "$repo.log" >&2
-		fails=$((fails + 1))
-	else
-		echo "ok: $name"
-	fi
+	check_gate "$name" "$want" "$text" "$repo"
 }
 
 fr=51,43,01,01,00,00,00,01,aa
@@ -220,6 +225,43 @@ run_fixture_case "a frame failure and a layout failure are both named" 1 changed
 	'frame\.bin: changed, but WireVersion in pkg/internal/transport/frame\.go is not higher \(v0\.0\.0-test: 1, HEAD: 1\)'$'\n'"$layout_failure" \
 	"$base" "$v1 frame=$fr2 snap=$sh pp=$pp"
 
+# The frame of the second peer-verification version goes by its own version,
+# not by the one of the first.
+pa=51,43,01,04,00,00,00,02,02,cc
+pa_v2=51,43,02,04,00,00,00,02,02,cc
+pa_body=51,43,01,04,00,00,00,02,02,cd
+pa_both=51,43,02,04,00,00,00,02,02,cd
+auth_base="$base auth=0x02 pa=$pa"
+
+run_fixture_case "an authenticator frame absent at the tag passes as new" 0 same \
+	'peer_authenticator_frame\.bin has no fixture at v0\.0\.0-test; its layout is new' \
+	"$base" "$auth_base"
+run_fixture_case "authenticator frame unchanged passes" 0 same \
+	'peer_authenticator_frame\.bin unchanged since v0\.0\.0-test' "$auth_base" "$auth_base"
+run_fixture_case "authenticator frame removed at HEAD fails" 1 same \
+	'peer_authenticator_frame\.bin: present at v0\.0\.0-test, removed at HEAD' \
+	"$auth_base" "$base auth=0x02"
+run_fixture_case "authenticator frame changed without a bump fails" 1 same \
+	'peer_authenticator_frame\.bin: changed, but PeerAuthenticatorVersion in pkg/internal/transport/peerauth\.go is not higher \(v0\.0\.0-test: 2, HEAD: 2\)' \
+	"$auth_base" "$base auth=0x02 pa=$pa_body"
+run_fixture_case "authenticator frame changed with only a proof bump fails" 1 same \
+	'peer_authenticator_frame\.bin: changed, but PeerAuthenticatorVersion' \
+	"$auth_base" "wire=0x01 proof=0x03 auth=0x02 frame=$fr snap=$sh pp=$pp pa=$pa_body"
+run_fixture_case "authenticator frame changed with an authenticator bump passes" 0 same \
+	'peer_authenticator_frame\.bin changed since v0\.0\.0-test with a version bump' \
+	"$auth_base" "$base auth=0x03 pa=$pa_body"
+run_fixture_case "proof frame changed with only an authenticator bump fails" 1 same \
+	'peer_proof_frame\.bin: changed, but PeerProofVersion' \
+	"$auth_base" "$v1 auth=0x03 frame=$fr snap=$sh pp=$pp_body pa=$pa"
+run_fixture_case "authenticator frame changed only in the frame-version byte with a frame bump passes" 0 same \
+	'peer_authenticator_frame\.bin changed since v0\.0\.0-test with a version bump' \
+	"$auth_base" "wire=0x02 proof=0x01 auth=0x02 frame=$fr_v2 snap=$sh pp=$pp_v2 pa=$pa_v2"
+run_fixture_case "authenticator frame changed only in the frame-version byte without a bump fails" 1 same \
+	'peer_authenticator_frame\.bin: changed, but WireVersion' "$auth_base" "$base auth=0x02 pa=$pa_v2"
+run_fixture_case "authenticator frame changed elsewhere with only a frame bump fails" 1 same \
+	'peer_authenticator_frame\.bin: bytes other than the frame-version byte changed' \
+	"$auth_base" "wire=0x02 proof=0x01 auth=0x02 frame=$fr_v2 snap=$sh pp=$pp_v2 pa=$pa_both"
+
 # The accepted wire types. A side is a types spec and a version: the spec is
 # the lines of wire_types.golden with | for a newline and ! for a | inside a
 # line, or "absent"; the version
@@ -253,16 +295,10 @@ write_types() {
 # Each line of want-text is an extended regular expression the gate's output
 # must match.
 run_types_case() {
-	local name=$1 want=$2 mode=$3 text=$4 re missing='' head_golden=$current
+	local name=$1 want=$2 mode=$3 text=$4 head_golden=$current
 	if [ "$mode" = changed ]; then head_golden=$(golden_with 1 encoded-fixtures "$later_sha"); fi
 	local repo="$work/ty-$(printf '%s' "$name" | tr -c 'a-zA-Z0-9' '-')"
-	mkdir -p "$repo/pkg/proto/testdata/golden"
-	git -C "$repo" init -q
-	git -C "$repo" config user.name test
-	git -C "$repo" config user.email test@example.invalid
-	git -C "$repo" config commit.gpgsign false
-	git -C "$repo" config tag.gpgsign false
-	printf 'fixture\n' >"$repo/pkg/proto/testdata/golden/f.bin"
+	init_repo "$repo"
 	if [ "$mode" != absent-at-tag ]; then printf '%s\n' "$current" >"$repo/$golden"; fi
 	write_types "$repo" "$5" "$6"
 	git -C "$repo" add -A
@@ -272,22 +308,7 @@ run_types_case() {
 	write_types "$repo" "$7" "$8"
 	git -C "$repo" add -A
 	git -C "$repo" commit -q --allow-empty -m head
-	local got=0
-	(cd "$repo" && bash "$gate" v0.0.0-test) >"$repo.log" 2>&1 || got=$?
-	while IFS= read -r re; do
-		if [ -n "$re" ] && ! grep -q -E -e "$re" "$repo.log"; then missing=$re; fi
-	done <<<"$text"
-	if [ "$got" -ne "$want" ]; then
-		echo "FAIL: $name: exit $got, want $want" >&2
-		tail -n 5 "$repo.log" >&2
-		fails=$((fails + 1))
-	elif [ -n "$missing" ]; then
-		echo "FAIL: $name: output does not match /$missing/" >&2
-		tail -n 5 "$repo.log" >&2
-		fails=$((fails + 1))
-	else
-		echo "ok: $name"
-	fi
+	check_gate "$name" "$want" "$text" "$repo"
 }
 
 set1='message 0-29|entry 0-4,16-20|config-change 0-5'

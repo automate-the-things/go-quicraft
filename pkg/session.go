@@ -20,7 +20,7 @@ import (
 )
 
 // Session operation types used to mark the session's current intent.
-// These are internal constants used by PrepareForRegister and
+// These constants are used by PrepareForRegister and
 // PrepareForUnregister to set the seriesID to a well-known value
 // that the session manager recognizes. Values match dragonboat's
 // client.SeriesIDForRegister / SeriesIDForUnregister.
@@ -45,7 +45,7 @@ const (
 // Session represents a client session for at-most-once proposal semantics.
 // Sessions are created via Host.NewSession and closed via Host.CloseSession.
 //
-// The seriesID field advances monotonically with each proposal. The session
+// The seriesID field advances by one with each ProposalCompleted. The session
 // manager uses (clientID, seriesID) to detect and deduplicate retransmissions.
 //
 // Fields are unexported to prevent direct mutation which would break
@@ -160,8 +160,9 @@ func NewSessionWithOwner(shardID, clientID, ownerID uint64) *Session {
 }
 
 // NewNoOPSession creates a no-op session for the given shard. No-op sessions
-// use a fixed clientID of 0 and bypass session deduplication. Use for
-// idempotent operations that do not require at-most-once delivery.
+// use a fixed clientID of 0 and bypass session deduplication.
+// Host.ProposeWithSession refuses one with ErrInvalidSession; idempotent
+// operations that do not require at-most-once delivery use Host.Propose.
 func NewNoOPSession(shardID uint64) *Session {
 	return &Session{
 		shardID:  shardID,
@@ -185,8 +186,8 @@ func (s *Session) OwnerID() uint64 {
 	return s.ownerID
 }
 
-// SeriesID returns the current series ID. Each proposal increments this
-// value to ensure uniqueness within the session.
+// SeriesID returns the current series ID. ProposalCompleted increments
+// this value to ensure uniqueness within the session.
 func (s *Session) SeriesID() uint64 {
 	return s.seriesID.Load()
 }
@@ -197,7 +198,7 @@ func (s *Session) RespondedTo() uint64 {
 }
 
 // PrepareForPropose sets the session for normal proposal mode. After
-// registration completes, the caller invokes this to advance the seriesID
+// registration completes, the Host invokes this to set the seriesID
 // to SeriesIDFirstProposal so subsequent proposals use the normal range.
 //
 // Thread safety: the fields are atomics, so the Session may be read from
@@ -210,7 +211,8 @@ func (s *Session) PrepareForPropose() {
 }
 
 // ProposalCompleted advances the series ID after a proposal is applied.
-// Called by the caller after Result() returns for a normal proposal.
+// The caller of Host.ProposeWithSession calls it after Result() reports
+// success; Host.SyncProposeWithSession calls it itself.
 //
 // Uses a CAS loop to atomically claim the current seriesID and increment
 // it. respondedTo is then advanced MONOTONICALLY to the claimed value:
@@ -284,8 +286,8 @@ func (s *Session) ValidForProposal(shardID uint64) bool {
 	return s.respondedTo.Load() <= sid
 }
 
-// SetRespondedTo updates the highest acknowledged series ID. Called
-// internally when a response is received for a proposal.
+// SetRespondedTo raises the highest acknowledged series ID to seriesID. A
+// value at or below the current one is ignored.
 func (s *Session) SetRespondedTo(seriesID uint64) {
 	for {
 		current := s.respondedTo.Load()

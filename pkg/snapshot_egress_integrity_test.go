@@ -31,10 +31,10 @@ import (
 
 // ---------------------------------------------------------------------------
 // Egress integrity: a snapshot leaves the node only as the bytes its
-// snapshot.meta recorded. Recovery checked that record; the transport send and
-// ExportSnapshot did not, so a same-size bit flip in a retained plaintext
-// artifact was streamed to a lagging follower, which stamped the damaged bytes
-// with a fresh hash of its own and discarded the log the snapshot covers.
+// snapshot.meta recorded. The transport send and ExportSnapshot check that
+// record as recovery does: a same-size bit flip in a retained plaintext
+// artifact streamed to a lagging follower would be stamped there with a fresh
+// hash of the damaged bytes, and the log the snapshot covers discarded.
 // ---------------------------------------------------------------------------
 
 // writeRecordedSnapshot writes data as dir/snapshot.dat and a snapshot.meta
@@ -239,9 +239,10 @@ func TestDoSendSnapshot_EncryptedArtifactHeldToItsRecord(t *testing.T) {
 
 // TestExportSnapshot_CorruptPlaintextFails verifies ExportSnapshot checks
 // the artifact it reads against its record: a same-size corruption fails the
-// export with ErrSnapshotCorrupt, and — the artifact fitting in one copy
+// export with ErrSnapshotCorrupt, and — when the artifact fits in one copy
 // buffer — nothing at all reaches the writer, header included. The intact
-// export of the same two sizes is TestExportImportSnapshot_TrailerRoundTrip.
+// export of a one-buffer and a multi-buffer artifact is
+// TestExportImportSnapshot_TrailerRoundTrip.
 func TestExportSnapshot_CorruptPlaintextFails(t *testing.T) {
 	cases := []struct {
 		name string

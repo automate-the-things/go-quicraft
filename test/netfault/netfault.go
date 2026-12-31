@@ -39,12 +39,14 @@
 // # Model
 //
 // Drops are silent, as on a real network: the sender's connections stay up and
-// no error is surfaced. Raft cannot distinguish an unanswered message from an
-// undelivered one, and neither can this.
+// no error is surfaced. A snapshot stream is the exception: a cut ends it with
+// a stream error at the sender, as an interrupted transfer would. Raft cannot
+// distinguish an unanswered message from an undelivered one, and neither can this.
 //
-// The blocked set is published as a whole through an atomic.Pointer, so the
-// send path reads it without a lock and a test may flip a partition while
-// traffic is in flight.
+// The blocked set is published as a whole through an atomic.Pointer, so a test
+// may flip a partition while traffic is in flight. Drop reads it without a
+// lock; Decide holds a lock shared, which a mutator takes exclusively while it
+// publishes.
 //
 // # Seeded link faults
 //
@@ -59,7 +61,7 @@
 // a suite can assert its faults happened, and Inversions how many messages
 // the receiving transport took out of their send order.
 //
-// Every message a plan decides gets an identity of its own and the
+// Every message a plan does not drop gets an identity of its own and the
 // generation of the plan that decided it; a new generation begins each time
 // a link plan is installed or cleared. The transport carries both to the
 // receiver (in a quicraft_netfault build only), so a reception is judged
@@ -118,16 +120,17 @@ type Action struct {
 	// Duplicates is the number of extra copies to deliver.
 	Duplicates int
 	// Seq is the message's 1-based position in its link's send order, or 0
-	// when the link carries no plan.
+	// when the message is dropped or the link carries no plan.
 	Seq uint64
 	// ID names this one send, unique over the life of the process, or 0
-	// when the link carries no plan. Every copy of the message carries it.
+	// when the message is dropped or the link carries no plan. Every copy of
+	// the message carries it.
 	// The transport registers it with Sent and carries it to the receiver,
 	// which reports it to Received, so Inversions counts reordering as
 	// received.
 	ID uint64
 	// Gen is the generation of the plan that decided the message, or 0 when
-	// the link carries no plan.
+	// the message is dropped or the link carries no plan.
 	Gen uint64
 }
 
@@ -149,8 +152,8 @@ type Counters struct {
 
 // linkPlan is one faulted edge: its plan, the generation it was installed
 // under and the number of messages decided on it. The sequence is shared by
-// every published state until the plan is cleared, so a mutation elsewhere
-// does not restart it.
+// every published state until the plan is cleared or SetSeed restarts it, so a
+// mutation elsewhere does not restart it.
 type linkPlan struct {
 	faults LinkFaults
 	gen    uint64
@@ -258,8 +261,8 @@ func (o *deliveryOrder) addInversion() {
 var (
 	// mu serialises mutators; readers never take it.
 	mu sync.Mutex
-	// cur is nil until the first mutator runs, which keeps the send path at a
-	// single nil check for suites that never inject.
+	// cur is nil until the first mutator runs, and again after Heal: nothing
+	// is injected then.
 	cur atomic.Pointer[state]
 
 	// Injected-fault counters, reset by Heal.
@@ -334,8 +337,12 @@ var (
 	snapSeq    atomic.Uint64
 )
 
-// Drop reports whether a message must be dropped. The transport calls this on
-// every outbound message when built with quicraft_netfault.
+// Drop reports whether a partition cuts the link from->to. When built with
+// quicraft_netfault, the transport calls it before it opens a snapshot stream;
+// for every other outbound message whose target address resolved it calls
+// Decide, which applies Drop. A message whose target does not resolve is
+// skipped before Decide: it takes no link sequence number and counts as no
+// partition drop.
 //
 // shardID is accepted for symmetry with the call site and for future per-shard
 // cuts; partitions today are node-level, which is what a network partition
@@ -475,9 +482,10 @@ func Heal() {
 //
 // It exists so a test can assert its own fault setup took effect rather than
 // silently exercising a healthy cluster. That is not hypothetical: a partition
-// suite that secretly tested nothing is the reason this package exists, and a
-// suite built with the wrong tag would reproduce it exactly, because every
-// function here is inert without quicraft_netfault. Assert on this.
+// suite that secretly tested nothing is the reason this package exists. Assert
+// on this. It counts what was installed, in any build, so it does not show
+// that the transport was built with quicraft_netfault; the counts of Injected,
+// which only Decide advances, do.
 func BlockedCount() int {
 	s := cur.Load()
 	if s == nil {
@@ -535,8 +543,10 @@ func SetLinkFaults(from, to uint64, f LinkFaults) {
 
 // Decide returns the action for one outbound message on from->to. A partition
 // (BlockLink, Isolate, Partition) drops it as Drop does; otherwise the link's
-// seeded plan decides. The n-th call for a faulted link always yields the
-// same action for the same seed. Every fault returned is counted (Injected),
+// seeded plan decides. The n-th message a link's plan decides always draws the
+// same loss, delay and duplicates for the same seed and plan; a message a
+// partition drops does not count toward n. Every fault returned is counted
+// (Injected),
 // and every copy of a planned send, delayed or not, is registered as held
 // (Pending) before Decide
 // returns: the transport must Release each one once it is written to its
@@ -670,8 +680,10 @@ func Release() {
 // transport has not yet released: a copy on its timer, waiting in a send
 // queue or being written. Decide registers a copy before it returns, so after
 // Heal returns no copy can be added; a caller that has healed the network
-// waits for Pending to reach zero, and from then on no copy decided under a
-// fault plan can still reach the wire.
+// waits for Pending to reach zero, and from then on every copy decided under
+// a fault plan has been written to its stream or discarded. A written copy
+// may still arrive at the peer shortly afterwards, so no check of the window
+// that follows may rest on its absence.
 func Pending() int64 {
 	return held.Load()
 }
@@ -817,8 +829,8 @@ func recordFinished(stream uint64) {
 }
 
 // SnapshotDeliveries returns the number of snapshot streams replica to has
-// reported delivered over the life of the process: a baseline for
-// SnapshotLeaks. Heal does not reset it.
+// reported delivered over the life of the process, so a caller can take a
+// baseline and count only later deliveries. Heal does not reset it.
 func SnapshotDeliveries(to uint64) int {
 	streamsMu.Lock()
 	defer streamsMu.Unlock()

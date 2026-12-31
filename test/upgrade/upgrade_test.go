@@ -46,7 +46,7 @@ func finish(h *harness) {
 // boundary shows it reached none of them: the harness holds its raft address
 // and it owns no UDP socket, and it lacks a write they committed while it was
 // stopped (#1512, #1537). With killed set, every second replica is SIGKILLed
-// instead of stopped, and the first is SIGKILLed again on its first
+// instead of stopped, and the first is SIGKILLed on its first
 // new-build start, held at the checkpoint after StartShard has returned (its
 // WAL open, its shard started) and before it serves, and must have died by
 // that SIGKILL.
@@ -110,9 +110,9 @@ func TestUpgrade_FromPreviousCandidateKeepsAcknowledgedWrites(t *testing.T) {
 	bothModes(t, func(t *testing.T, encrypted bool) { rollingUpgrade(t, encrypted, false) })
 }
 
-// TestUpgrade_KilledDuringUpgrade: the same upgrade with SIGKILLs instead of
-// clean stops, one of them right after a replica's first start on the new
-// build.
+// TestUpgrade_KilledDuringUpgrade: the same upgrade with replica 2 SIGKILLed
+// on the old build instead of stopped, and replica 1 SIGKILLed on its first
+// start on the new build, after StartShard has returned and before it serves.
 func TestUpgrade_KilledDuringUpgrade(t *testing.T) {
 	bothModes(t, func(t *testing.T, encrypted bool) { rollingUpgrade(t, encrypted, true) })
 }

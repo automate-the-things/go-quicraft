@@ -1,7 +1,7 @@
 # State Machines — CLI
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg/sm`, `pkg/sm/kv` ·
-> Last verified: 2026-12-23
+> Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 **No CLI surface.** go-quicraft is a library and ships no binaries (there is no
@@ -31,8 +31,12 @@ Operations that look like they belong here are the embedding application's:
 hash, appliedIndex, ok, err := host.StateMachineHash(shardID)
 ```
 
-Compare across replicas at the same `appliedIndex`. A mismatch means a
-non-deterministic `Update`, which has no other symptom until a restart replays
-the log differently. `ok` is false when your state machine does not implement
+Compare across replicas at the same `appliedIndex`, with writes paused and every
+replica applied through the same final committed index: the index is read before
+the hash, so an entry applied between the two
+gives a false mismatch. A mismatch under those conditions means a
+non-deterministic `Update` or a `GetHash` that depends on iteration order. The
+other symptoms are reads that differ by replica, and a restart that replays the
+log to a different answer. `ok` is false when your state machine does not implement
 `sm.Hasher`; with a wrong method signature you get `ok == false`, not a compile
 error.

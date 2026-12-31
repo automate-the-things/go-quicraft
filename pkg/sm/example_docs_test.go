@@ -16,8 +16,9 @@ import (
 	"github.com/jeremyhahn/go-quicraft/pkg/sm"
 )
 
-// The examples in this file compile and run the snippets of
-// docs/state-machines/user.md, so the guide cannot drift from the API.
+// The examples in this file compile and run copies of the Counter, GetHash and
+// NewCachedDiskStateMachine snippets of docs/state-machines/user.md. Nothing
+// compares the copies with the guide.
 
 // Counter is the guide's "Write a basic state machine" snippet, verbatim.
 type Counter struct{ n uint64 }

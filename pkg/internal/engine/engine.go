@@ -320,11 +320,14 @@ func (e *Engine) HoldSnapshotPurge(ctx context.Context) (release func(), err err
 }
 
 // GlobalSafePurgeFloor returns the minimum barrier epoch still required by
-// any retained encrypted snapshot (across all shards) or any live WAL
+// any retained encrypted snapshot of a loaded shard, the recorded snapshot
+// of a shard that is not loaded, or any live WAL
 // record. DEKs for epochs strictly below this floor can be safely purged.
 //
 // The second return value is false when the floor cannot be determined
-// (errors scanning snapshot dirs, MinLiveEpoch failure) or when nothing
+// (errors scanning snapshot dirs or reading the LogDB's snapshot records,
+// MinLiveEpoch failure, a LogDB that reports no epoch floor and does not
+// declare its records non-durable) or when nothing
 // encrypted is retained. Callers MUST NOT purge any epoch when ok is
 // false: purging on uncertainty risks bricking encrypted data.
 func (e *Engine) GlobalSafePurgeFloor() (uint64, bool) {
@@ -363,9 +366,9 @@ func (e *Engine) Start() {
 
 	// Start commit workers with restart-on-panic. If a commit worker
 	// panics, all shards assigned to it would stall permanently without
-	// restart logic. The restart loop clears commitPending on all nodes
-	// owned by this worker to unblock them, then restarts after a brief
-	// delay to avoid tight panic loops.
+	// restart logic. The restart loop clears commitPending on the nodes of the
+	// batch the panic cut short, then restarts after a brief delay to avoid
+	// tight panic loops.
 	for _, cw := range e.commitWorkers {
 		// A worker that exited abnormally once the engine is stopping still
 		// owes its shutdown drain: persisting and forwarding what is queued
@@ -866,8 +869,9 @@ func (e *Engine) runStepWorkerOnce(sw *stepWorker) (panicked bool) {
 // the engine refused because the listener queue was full. A non-zero value means
 // a registered EventListener is violating the non-blocking contract: campaign
 // and shard-failure notifications were logged at ERROR instead of delivered.
-// Leadership changes are never counted here — they are re-published on the next
-// tick instead of dropped.
+// A refused DispatchListener call is counted too, and so is each refused attempt
+// to publish a leadership change, which is re-published on the next tick instead
+// of dropped.
 func (e *Engine) ListenerNotificationsDropped() uint64 {
 	return e.listeners.droppedCount()
 }
@@ -946,7 +950,10 @@ type SnapshotRequestOption struct {
 	// OverrideCompaction controls whether CompactionOverhead is used.
 	OverrideCompaction bool
 
-	// Exported marks this snapshot as an export operation on the metadata.
+	// Exported says that the caller asked for an export. RequestSnapshot copies
+	// it into the request, and nothing reads it there: ExportPath alone makes
+	// the save write an export, and the snapshot metadata does not record that
+	// there was one.
 	Exported bool
 
 	// RequestKey identifies the requester waiting on this snapshot. It is
@@ -1044,8 +1051,8 @@ func (e *Engine) FailShard(node *Node, err error) bool {
 // SetSender replaces the message sender on the engine, all step
 // workers, and all commit workers. This is used during Host
 // initialization when the transport is created after the engine (to
-// break a circular dependency). Must be called before Start or while
-// the engine is quiescent.
+// break a circular dependency). Must be called before Start; it panics
+// once Start has been called, even after Stop.
 func (e *Engine) SetSender(sender MessageSender) {
 	if e.started.Load() {
 		panic("engine: SetSender called after Start")
@@ -1060,8 +1067,8 @@ func (e *Engine) SetSender(sender MessageSender) {
 }
 
 // SetCallback replaces the engine callback on the engine and all step,
-// commit, apply, and snapshot workers. Must be called before Start or
-// while the engine is quiescent.
+// commit, apply, and snapshot workers. Must be called before Start; it
+// panics once Start has been called, even after Stop.
 func (e *Engine) SetCallback(callback Callback) {
 	if e.started.Load() {
 		panic("engine: SetCallback called after Start")

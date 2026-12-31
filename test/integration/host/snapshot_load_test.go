@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
+	"github.com/jeremyhahn/go-quicraft/test/applyorder"
 )
 
 // snapshotLoadShardConfig creates a per-shard config with very aggressive
@@ -57,7 +58,7 @@ func TestHostAPI_SnapshotUnderLoad_ConcurrentWriters(t *testing.T) {
 	t.Logf("leader elected at node[%d] with SnapshotEntries=50, CompactionOverhead=10", leaderIdx)
 
 	// Warmup write to establish a committed entry at the current term.
-	proposeToLeader(t, cluster, shardID, encodeKVPut("warmup", "ok"), defaultTimeout)
+	proposeToLeader(t, cluster, shardID, applyorder.EncodeKVPut("warmup", "ok"), defaultTimeout)
 
 	const (
 		numWriters       = 4
@@ -98,7 +99,7 @@ func TestHostAPI_SnapshotUnderLoad_ConcurrentWriters(t *testing.T) {
 					defer retryTicker.Stop()
 					defer retryDeadlineTimer.Stop()
 					for {
-						_, wErr := tryProposeToLeader(cluster, shardID, encodeKVPut(key, value), defaultTimeout)
+						_, wErr := tryProposeToLeader(cluster, shardID, applyorder.EncodeKVPut(key, value), defaultTimeout)
 						if wErr == nil {
 							successCount.Add(1)
 							pairsCh <- kvPair{key: key, val: value}
@@ -206,9 +207,9 @@ func TestHostAPI_SnapshotUnderLoad_ConcurrentWriters(t *testing.T) {
 // index that covers the entries written.
 //
 // The test exercises:
-// - Snapshot triggering threshold enforcement
+// - Automatic snapshots on every node
 // - Manual snapshot request after automatic snapshots
-// - LastApplied advancement consistency across nodes
+// - LastApplied of at least the number of entries written on every node
 func TestHostAPI_SnapshotUnderLoad_VerifySnapshotOccurred(t *testing.T) {
 	cluster := newTestCluster(t, 3)
 	t.Cleanup(func() { cluster.close() })
@@ -249,13 +250,21 @@ func TestHostAPI_SnapshotUnderLoad_VerifySnapshotOccurred(t *testing.T) {
 	expected["snap-marker"] = "ok"
 
 	// Request an explicit snapshot to prove the snapshot machinery works.
-	// This also confirms that the SM can serialize its state correctly
+	// This also confirms that the SM can serialize its state without an error
 	// after being modified by many entries and compactions. requestSnapshotIndex
 	// waits for the snapshot to COMPLETE — the request only being accepted
 	// proves nothing, because the save runs asynchronously.
 	leaderIdx = cluster.waitForClusterLeader(shardID, leaderElectionTimeout)
 	leaderHost := cluster.hosts[leaderIdx]
-	snapIndex := requestSnapshotIndex(t, leaderHost, shardID)
+	// An automatic snapshot saved late can cover snap-marker too, so every
+	// skipped save is followed by a new entry.
+	retryMarkers := 0
+	snapIndex := requestSnapshotIndex(t, leaderHost, shardID, func() {
+		retryMarkers++
+		key := fmt.Sprintf("snap-marker-%d", retryMarkers)
+		proposeAndWait(t, cluster, trackers, shardID, key, "ok")
+		expected[key] = "ok"
+	})
 	if snapIndex < uint64(totalEntries) {
 		t.Fatalf("explicit snapshot index = %d, want >= %d: the snapshot does not "+
 			"even cover the %d entries this test wrote", snapIndex, totalEntries, totalEntries)
@@ -263,9 +272,8 @@ func TestHostAPI_SnapshotUnderLoad_VerifySnapshotOccurred(t *testing.T) {
 	assertSnapshotArtifact(t, cluster.nodeHostDirs[leaderIdx], snapIndex, defaultTimeout)
 	t.Logf("explicit snapshot on leader node[%d] completed at index %d", leaderIdx, snapIndex)
 
-	// Verify LastApplied is reasonable on all nodes. After 200 user entries
-	// plus config entries and session entries, LastApplied should be
-	// well above 200.
+	// Verify LastApplied is reasonable on all nodes. After 200 user entries,
+	// LastApplied must be at least 200.
 	for i := range cluster.hosts {
 		if cluster.stopped[i].Load() {
 			continue
@@ -321,4 +329,41 @@ func TestHostAPI_SnapshotUnderLoad_VerifySnapshotOccurred(t *testing.T) {
 	}
 
 	t.Logf("snapshot verification complete: %d entries, snapshots triggered, all data consistent", totalEntries)
+}
+
+// TestHostAPI_ExplicitSnapshot_AdvancesAfterSkippedSave asks twice for a
+// snapshot with no entry in between. The second save has nothing new to cover
+// and is skipped, as it is when a late automatic snapshot already covers the
+// entry a test committed for its explicit one. requestSnapshotIndex must then
+// commit a new entry and complete at a higher index. One node and no automatic
+// snapshots: nothing else advances the applied index or the recorded snapshot.
+func TestHostAPI_ExplicitSnapshot_AdvancesAfterSkippedSave(t *testing.T) {
+	cluster := newTestCluster(t, 1)
+	t.Cleanup(func() { cluster.close() })
+
+	const shardID uint64 = 1
+
+	trackers := cluster.startShardWithConfig(shardID, func(shardID, replicaID uint64) config.Config {
+		return testShardConfigWithSnapshot(shardID, replicaID, config.SnapshotsDisabled, 10)
+	})
+	host := cluster.hosts[cluster.waitForClusterLeader(shardID, leaderElectionTimeout)]
+
+	commits := 0
+	commitEntry := func() {
+		commits++
+		proposeAndWait(t, cluster, trackers, shardID, fmt.Sprintf("snap-advance-%d", commits), "ok")
+	}
+
+	commitEntry()
+	first := requestSnapshotIndex(t, host, shardID, commitEntry)
+	before := commits
+	second := requestSnapshotIndex(t, host, shardID, commitEntry)
+	if commits == before {
+		t.Fatalf("second snapshot completed at index %d without a new entry: the save after the one at index %d was not skipped",
+			second, first)
+	}
+	if second <= first {
+		t.Fatalf("second snapshot index = %d, want > %d", second, first)
+	}
+	assertSnapshotArtifact(t, cluster.nodeHostDirs[0], second, defaultTimeout)
 }

@@ -9,12 +9,13 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 )
 
 // The gate job of code-review.yml must stay closed while a twin run (same
 // head, same run-name) has its `Codex review` job queued or in progress,
-// even when an older APPROVED verdict stands on the head: adding an effort
-// or model label to an approved head requests a fresh review, and a title
+// even when an older APPROVED verdict stands on the head: adding the
+// code-review label to an approved head requests a fresh review, and a title
 // edit or unrelated label that starts another run while that review is
 // pending must not pass on the old verdict. These tests run the gate's own
 // shell (fail(), the twin read through its live-base guard, and the verdict
@@ -74,8 +75,9 @@ func workflowEnv(t *testing.T, lines []string, name string) string {
 	return ""
 }
 
-// sliceFrom returns lines[i:] up to and including the first line (after i)
-// for which end returns true, with the leading indent of lines[i] removed.
+// sliceFrom returns lines[i:] up to the first line (after i) for which end
+// returns true, that line included only when inclusive is set, with the
+// leading indent of lines[i] removed. It returns false when no line ends it.
 func sliceFrom(lines []string, i int, end func(string) bool, inclusive bool) (string, bool) {
 	l := lines[i]
 	indent := l[:len(l)-len(strings.TrimLeft(l, " "))]
@@ -248,6 +250,9 @@ func runGateTwin(t *testing.T, s gateTwinScript, c gateTwinCase) (int, string) {
 		"REVIEW_RESULT=skipped",
 		"SCOPE_RESULT=success",
 		"REVIEW_SKIP=",
+		// v5.25.1: the gate sets this only when its own review job was cancelled;
+		// that job was skipped here.
+		"cancelled=",
 		// v5.16.0: the live PR the gate's holds read; approval_of takes its
 		// author, who is not the reviewer. v5.19.0 (B1): its changed_files
 		// counts the one stubbed /files entry, so the list is read in full.
@@ -266,6 +271,8 @@ func runGateTwin(t *testing.T, s gateTwinScript, c gateTwinCase) (int, string) {
 		t.Fatal(err)
 	}
 	cmd := exec.CommandContext(t.Context(), bash, path)
+	// The gate writes cr-held.json to its working directory.
+	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), s.env...)
 	var out bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &out
@@ -280,7 +287,33 @@ func runGateTwin(t *testing.T, s gateTwinScript, c gateTwinCase) (int, string) {
 	return code, out.String()
 }
 
+// packageDirState describes every entry of the package directory by name, size
+// and modification time, so a file written again with the bytes it already
+// held shows too.
+func packageDirState(t *testing.T) string {
+	t.Helper()
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var b strings.Builder
+	for _, e := range entries {
+		info, err := e.Info()
+		if err != nil {
+			t.Fatal(err)
+		}
+		fmt.Fprintf(&b, "%s %d %s\n", e.Name(), info.Size(), info.ModTime().Format(time.RFC3339Nano))
+	}
+	return b.String()
+}
+
 func TestCodeReviewGateTwin(t *testing.T) {
+	before := packageDirState(t)
+	defer func() {
+		if after := packageDirState(t); after != before {
+			t.Errorf("the gate script changed the package directory; before:\n%s\nafter:\n%s", before, after)
+		}
+	}()
 	s := extractGateTwin(t)
 	for _, c := range []gateTwinCase{
 		{name: "approved head, queued twin re-review", twinState: "queued", verdict: "APPROVED"},

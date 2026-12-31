@@ -22,9 +22,13 @@ import (
 	"github.com/jeremyhahn/go-quicraft/pkg/seal"
 )
 
-// newTestSealStrategy returns a passphrase sealing strategy with the cheapest
+// chachaCompiledIn reports whether this build contains ChaCha20-Poly1305; see
+// the fips variant of this file.
+const chachaCompiledIn = true
+
+// newTestSealStrategy returns a passphrase sealing strategy with a low-cost
 // KDF this build supports, so tests do not each hard-code one that a FIPS build
-// cannot compile.
+// cannot derive with.
 //
 // Argon2id here. A binary built with -tags fips has no Argon2id DERIVER — it is
 // behind //go:build !fips in pkg/seal — so this constructor, which exists in

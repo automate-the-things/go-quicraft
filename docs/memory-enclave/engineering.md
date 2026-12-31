@@ -1,9 +1,9 @@
 # Memory enclave: engineering contract
 
-> **Status: NORMATIVE** · Scope: go-quicraft's use of go-enclave protected memory · Last verified: 2026-12-23
+> **Status: NORMATIVE** · Scope: go-quicraft's use of go-enclave protected memory · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
-Import path: `github.com/jeremyhahn/go-enclave` (v0.13.17-alpha in `go.mod`).
+Import path: `github.com/jeremyhahn/go-enclave` (v0.13.87-alpha in `go.mod`).
 
 go-quicraft implements none of this. There is no `pkg/enclave` and no
 protected-memory type, alias or wrapper in this repository, and
@@ -43,7 +43,7 @@ func enclave.LockedSize(n int) int64
 var ErrEnclaveDestroyed, ErrEmptyEnclave, ErrInvalidSize,
     ErrLockedMemoryUnavailable, ErrReleasedWithoutWipe, ErrSealFailed,
     ErrEnclaveCorrupted, ErrOpenFailed, ErrSealedAuthentication,
-    ErrSealSourceReadOnly, ErrSealerWiped, ErrNilAllocator, ErrBudgetExhausted error
+    ErrSealSourceReadOnly, ErrSourceReadOnly, ErrSealerWiped, ErrNilAllocator, ErrBudgetExhausted error
 ```
 
 ## 2. Invariants
@@ -125,7 +125,7 @@ passes is valid for the callback alone.
   passes the caller's wherever it has one. A context that has ended fails a seal
   with an error matching `ErrSealFailed` and `ctx.Err()`, and an open with one
   matching `ErrOpenFailed` and `ctx.Err()`; neither matches
-  `ErrSealedAuthentication`. `Rotate` and `PurgeEpochsBefore` take one; the host's
+  `ErrSealedAuthentication`, unless the provider rejected the value first. `Rotate` and `PurgeEpochsBefore` take one; the host's
   rotation loop and the snapshot pool pass a context cancelled when they stop,
   and the forced rotation inside `Unseal` passes
   `context.WithoutCancel` of the unseal's context.
@@ -165,6 +165,7 @@ passes is valid for the callback alone.
 | `ErrEnclaveDestroyed` | sentinel | any read on a destroyed enclave, either type | Yes; the callback is not called |
 | `ErrLockedMemoryUnavailable` | `*LockedMemoryError` | the kernel refuses to map, lock or mprotect the pages, usually at `RLIMIT_MEMLOCK`; from `ByteAccess.Destroy`, the kernel refused the release | Yes; that allocation alone fails, and a refused release keeps the pages for a retry |
 | `ErrSealSourceReadOnly` | sentinel | `NewSealed` was given a slice the process cannot write, such as a view into a frozen enclave | Yes; nothing is sealed and nothing is wiped |
+| `ErrSourceReadOnly` | sentinel | `NewMemory` or `Allocator.New` was given such a slice | Yes; nothing is allocated and nothing is wiped |
 | `ErrEmptyEnclave` / `ErrInvalidSize` | sentinels | an enclave over no material, or a size no enclave can have | Yes; refused before anything is mapped |
 | `ErrSealFailed` | sentinel | the AEAD, the CSPRNG or the provider failed while sealing, or the seal's context ended | Yes |
 | `ErrOpenFailed` | sentinel | an open's context ended, or a `ModePerOperation` provider's infrastructure failed | Yes; the sealed value stays intact and can be opened again |
@@ -188,14 +189,21 @@ How `pkg/seal` and `pkg/crypto/shamir` translate them:
   error matching `ctx.Err()` is returned without touching the backoff counter
   — unless it also matches `enclave.ErrSealedAuthentication` or
   `seal.ErrDecryptionFailed`, which still count.
-- A refused allocation on a barrier path becomes `*seal.Error{Strategy: ...}` or
-  `*seal.UnsealError`, and the barrier stays uninitialized or sealed, never
-  half-installed. Every sealing call in `Initialize`, `Unseal` and `Rotate` runs
-  before the first state assignment for that reason.
+- A refused allocation in `Initialize`, `Unseal` or the sealing step of `Rotate`
+  becomes `*seal.Error{Strategy: ...}` (a `SoftwareStrategy` unseal reports
+  `*seal.UnsealError`). A refused open of the root key in `Rotate`,
+  `PurgeEpochsBefore`, `RootKey` and `RootKeyProtected` is returned as
+  go-enclave's own error, which matches `ErrLockedMemoryUnavailable`. The barrier
+  stays uninitialized or sealed, or, for a rotation or purge, on its previous
+  state, never half-installed. Every sealing call in `Initialize`, `Unseal` and `Rotate` runs
+  before the barrier installs a key or changes its sealed state for that reason.
 - An over-budget Shamir split is a `*SplitError` (a rejected request); a refused
   lock is a `*ProtectedMemoryError` (an exhausted host). The first is the
   caller's arithmetic, the second the machine's, and `MaxShareSetBytes` is priced
   so the first is decided before a single page is taken.
+- A read-only share value is refused by `NewProtectedShare` and
+  `NewProtectedShareWith` with `ErrSourceReadOnly` itself, not a
+  `*ProtectedMemoryError`, because the value is left as it was.
 
 On every error path the operation installs nothing: either the key material is
 inside a protected container or the call failed.
@@ -222,8 +230,9 @@ material before authenticating a peer should admit those allocations through an
 `Allocator` at its own layer, and can pass the same allocator to
 `shamir.SplitProtectedWith`, `CombineProtectedWith`, `NewProtectedShareWith`
 and `UnmarshalShareSetWith` so its budget covers share material too. A nil allocator is refused there, never treated as unbudgeted.
-`ProtectedShare.UnmarshalJSON` is the one share constructor that cannot take an
-allocator; a budgeted consumer decodes through `UnmarshalShareSetWith` instead.
+`ProtectedShare.UnmarshalJSON`, and `seal.ShamirInitResult.UnmarshalJSON` which
+decodes shares through it, cannot take an allocator; a budgeted consumer decodes
+through `UnmarshalShareSetWith` instead.
 
 ## 5. Persistence
 
@@ -244,8 +253,9 @@ material:
 |---|---|
 | `seal.TestInitializeAndUnseal_ReleaseTheirRootKeyEnclave` | the borrow discipline, against the kernel's own `VmLck` accounting: a missed `Destroy` leaks a page per cycle, which no functional assertion would catch |
 | `seal.TestNewCredentials_*` | that a caller's passphrase slice is wiped by the constructor |
-| `seal.TestSoftwareStrategy_*Protected*` | that the protected pair never copies the root key or the passphrase out of its enclave |
-| `shamir.TestSplitProtected_BudgetIsATrueUpperBound` | that `splitLockedBytes` prices every region live at the peak, by checking that every region the allocator seam handed out is still alive when the split returns |
+| `seal.TestSoftwareStrategy_*Protected*` | that the protected pair borrows the caller's enclave without consuming it, reads and writes the same blobs as the `[]byte` pair, returns a root key the caller can destroy, and refuses an unauthenticated length before it allocates (`ErrInvalidSealedKey`) |
+| `shamir.TestSplitProtected_BudgetIsATrueUpperBound` | that `splitLockedBytes` is an upper bound on what a split really locks, against the kernel's own `VmLck` (Linux) |
+| `shamir.TestSplitProtected_BudgetCountsEveryLiveRegion` | that `splitLockedBytes` equals the page-rounded sum of every region the allocator seam handed out, that the share regions are alive when the split returns, and that the working regions are destroyed |
 | `shamir.TestSplitProtected_AllocationFailureDestroysPartialShares` | that a mid-loop refusal tears down the shares already built, which the caller never receives and could never `Destroy` |
 | `shamir.TestNewProtectedShare_AllocationFailureIsNotValidation` | the ownership contract the two error types encode: a refused lock consumed the source, a validation failure did not |
 | `shamir.TestBorrow_*`, `shamir.Test{Split,Combine}ProtectedWith_Release*` | that a borrow ends with its callback, so `Freeze` and `Destroy` go through straight after it, and that every scratch split and combine borrow is released by the time they return |

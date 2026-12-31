@@ -22,9 +22,8 @@ package proto
 //	[MaxWitnesses:8][RequireFullReplicaMajority:8][WireVersion:8]
 //	[NodeIdentity:len+data]
 //
-// The type carries no version byte and needs none. Under the pre-release
-// pinning policy (see the package comment) there is one layout to decode, so
-// there is nothing for a discriminator to discriminate: a payload that does not
+// The type carries no version byte. There is one layout to decode, so there is
+// nothing for a discriminator to discriminate: a payload that does not
 // span the whole layout is refused rather than read as an earlier one. An
 // absent NodeIdentity is spelled as a four-byte zero LENGTH PREFIX, not as a
 // short buffer — the field is always present, and only its content may be
@@ -34,18 +33,25 @@ package proto
 // length-discriminated. See UnmarshalFrom.
 type ConfigChange struct {
 	// ConfigChangeID is the configuration the change is made against: the
-	// current Membership.ConfigChangeID. A nonzero ID that does not match is
-	// refused as stale; 0 skips the check unless MustMatchConfigChangeID is
-	// set. It is not the log index of the change.
+	// current Membership.ConfigChangeID. It is not the log index of the change.
+	// The leader checks it before it proposes the change, not when a committed
+	// change is applied.
+	//
+	// For an add, a remove or a witness-policy update, 0 is not checked unless
+	// MustMatchConfigChangeID is set, and any other value that is not the
+	// current ID is refused with raft.ErrStaleConfigChange. A wire-version
+	// update is always checked, 0 included, and a mismatch is refused with an
+	// error that wraps ErrPendingConfigChange.
 	ConfigChangeID uint64
 	// Type is the change type: AddNode, RemoveNode, AddNonVoting,
 	// AddWitness, UpdateWitnessPolicy, or UpdateWireVersion.
 	Type uint64
 	// ReplicaID is the target replica for the membership change.
-	// Unused (zero) for UpdateWitnessPolicy.
+	// Unused (zero) for UpdateWitnessPolicy and UpdateWireVersion.
 	ReplicaID uint64
 	// Address is the network address for the replica being added.
-	// Empty for RemoveNode and UpdateWitnessPolicy operations.
+	// Empty for RemoveNode, UpdateWitnessPolicy and UpdateWireVersion
+	// operations.
 	Address string
 	// Initialize indicates whether the replica needs initial state.
 	Initialize bool
@@ -60,8 +66,8 @@ type ConfigChange struct {
 	WireVersion uint64
 	// NodeIdentity is the stable cryptographic node identity to commit for
 	// the replica being added — the value quicraft.NodeIdentity derives from
-	// that node's leaf certificate. Empty for RemoveNode and
-	// UpdateWitnessPolicy, and empty for an add whose caller supplied none.
+	// that node's leaf certificate. Empty for RemoveNode, UpdateWitnessPolicy
+	// and UpdateWireVersion, and empty for an add whose caller supplied none.
 	//
 	// An empty value is a real, encoded state (a zero length prefix), never an
 	// absent field. There is no address-based authorization to fall back on:
@@ -88,7 +94,12 @@ type ConfigChange struct {
 	// leader's membership validator refuses the change unless the current
 	// config change ID is still 0. A non-zero ConfigChangeID is always bound
 	// and needs no marker. The marker is set by the Host's bound option and
-	// read by the validator before the change is marshaled into a log entry.
+	// kept, under the proposal key, in the memory of the replica that proposes
+	// the change; it does not reach another replica. That replica, as leader,
+	// sets it again on the decoded change before the validator reads it. If it
+	// stops leading before it processes the entry, it refuses the change with
+	// raft.ErrBoundConfigChangeNotLeader (an ErrStaleConfigChange) and the
+	// caller must read the membership again and retry on the new leader.
 	MustMatchConfigChangeID bool
 }
 
@@ -167,16 +178,17 @@ func (cc *ConfigChange) MarshalTo(buf []byte) (int, error) {
 // # Why a short buffer is an error and not a shorter layout
 //
 // Length is not a safe discriminator for a field whose absence weakens a
-// check. Were a payload ending after RequireFullReplicaMajority decoded as one
+// check. Were a payload ending after WireVersion decoded as one
 // with an EMPTY NodeIdentity, a truncated ConfigChange would be
 // byte-indistinguishable from one that genuinely carried no identity: a 61-byte
 // prefix of a valid 78-byte encoding would decode with err == nil and silently
 // drop the identity the receive-side gate checks.
 //
-// Under the pinning policy there is nothing to discriminate anyway — one
-// layout, all of it required — so the length test is a bound: anything that
-// does not span the layout is refused, and an identity-less change is spelled
-// with an explicit zero length prefix by MarshalTo.
+// The layout is fixed and every field in it is mandatory, so the length test is
+// a bound: anything that does not span the layout is refused, and an
+// identity-less change is spelled with an explicit zero length prefix by
+// MarshalTo. There is no version byte, so a later change to the layout needs a
+// way to tell an old payload from a new one.
 func (cc *ConfigChange) UnmarshalFrom(buf []byte) (int, error) {
 	if len(buf) < 24+4 { // 3 uint64 fields + address length prefix
 		return 0, ErrBufferTooSmall

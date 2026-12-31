@@ -35,8 +35,8 @@ type paddingBarrier struct {
 	overhead int
 }
 
-// innerOverhead is what the embedded test barrier itself adds: the epoch
-// prefix and the context tag.
+// paddingBarrierInnerOverhead is what the embedded test barrier itself adds:
+// the epoch prefix and the context tag.
 const paddingBarrierInnerOverhead = 8 + testAADTagLen
 
 func (b *paddingBarrier) IsHardwareMode() bool { return true }

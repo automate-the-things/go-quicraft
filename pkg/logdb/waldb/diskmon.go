@@ -44,9 +44,10 @@ type DiskUsageFunc func(dir string) (usedBytes uint64, err error)
 // configured thresholds are exceeded. Checks are throttled to every N
 // writes to avoid syscall overhead on every WAL write.
 //
-// Thread safety: all fields are either immutable after construction or
-// use atomic operations. MaybeCheck is safe to call from multiple
-// goroutines concurrently.
+// Thread safety: the configuration fields do not change after construction.
+// The counters and the two state flags are atomic, mu serializes check, and
+// notifyMu guards pending and draining. MaybeCheck is safe to call from
+// multiple goroutines concurrently.
 type DiskMonitor struct {
 	dir        string
 	maxBytes   uint64
@@ -246,13 +247,13 @@ func (dm *DiskMonitor) MaybeCheck() error {
 	// re-check on EVERY call. Otherwise the next checkEvery-1 writes are
 	// admitted UNCHECKED into an already-full disk: a follower's replication
 	// writes reach here through DB.SaveState -> MaybeCheck (the host-level
-	// diskFullFlag gates only client proposals and snapshot imports, never
-	// reads or replication), so it would keep
-	// accepting up-to-64MB batches until fdatasync hits hard ENOSPC and poisons
-	// the DB. check() keeps returning ErrDiskFull until usage drops below the
-	// threshold, and fires the recovery transition/callback on the way down —
-	// after which lastFull is false and normal throttling resumes. The extra
-	// syscall cost is confined to the already-degraded full state.
+	// diskFullFlag gates only client proposals and snapshot imports), so it
+	// would keep accepting up-to-64MB batches until fdatasync hits hard ENOSPC
+	// and poisons the DB. check() keeps returning ErrDiskFull until usage
+	// drops below the threshold, and fires the recovery transition/callback on
+	// the way down — after which lastFull is false and normal throttling
+	// resumes. The extra syscall cost is confined to the already-degraded full
+	// state.
 	if count%dm.checkEvery != 0 && !dm.lastFull.Load() {
 		return nil
 	}
@@ -330,8 +331,10 @@ func (dm *DiskMonitor) enqueue(fns ...func()) {
 	dm.notifyMu.Unlock()
 }
 
-// checkLocked samples usage and applies the transition under mu. It returns
-// the notification to run once mu is released, or nil.
+// checkLocked samples usage and applies the transition under mu, and
+// queues the sample's callbacks for drain to run once mu is released. It
+// returns ErrDiskFull when usage is at or above the full threshold, and nil
+// otherwise, also when usage cannot be read.
 func (dm *DiskMonitor) checkLocked() error {
 	dm.mu.Lock()
 	defer dm.mu.Unlock()

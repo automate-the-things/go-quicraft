@@ -112,9 +112,9 @@ const defaultReadIndexQueueSize = 4096
 // pipeline and the commitPending atomic flag. At any point in time,
 // exactly one worker tier owns the node's mutable state.
 //
-// The inboxC channel is the exception: it is written by the transport
-// (any goroutine) and read by the step worker. The buffered channel
-// provides the synchronization boundary.
+// The inboxQ, proposalQ and readIndexQ queues are the exception: they are
+// written by any goroutine and drained by the step worker. Each queue's own
+// locking provides the synchronization boundary.
 //
 // The commitPending and lastApplied fields are cache-line padded to
 // prevent false sharing between the step worker (reader) and apply
@@ -133,8 +133,10 @@ type Node struct {
 	// during Commit(). This allows the step worker to tick nodes whose
 	// commitPending is true (preserving heartbeat and checkQuorum
 	// timing) without racing on the raft state machine. The mutex is
-	// per-node so contention is limited to a single shard. Critical
-	// sections are sub-microsecond (Tick ~100ns, Commit ~200ns).
+	// per-node so contention is limited to a single shard. Tick (~100ns)
+	// and Commit (~200ns) are short; the step worker also holds it to step
+	// the queued messages of a node whose commitPending is true, for as
+	// long as that batch takes.
 	raftMu sync.Mutex
 
 	// diagEnabled gates publication of the diagnostic snapshot. The raft
@@ -143,9 +145,9 @@ type Node struct {
 	// diagnostic accessors do NOT touch the Peer directly: they read
 	// diagSnap, a snapshot the step worker publishes under raftMu during
 	// tick(). Publication only happens once a diagnostic has been
-	// requested (diagEnabled set true by the first DiagRaftState/
-	// DiagRemotes call), so steady-state cost is a single atomic load per
-	// tick.
+	// requested (diagEnabled set true by the first DiagRaftState,
+	// DiagRemotes or ReplicaProgress call), so steady-state cost is a
+	// single atomic load per tick.
 	diagEnabled atomic.Bool
 	diagSnap    atomic.Pointer[diagSnapshot]
 
@@ -171,8 +173,8 @@ type Node struct {
 
 	// proposalQ is a multi-producer single-consumer double-buffered queue
 	// for Raft proposals. Multiple Host.Propose goroutines write entries
-	// via DeliverProposal, and the step worker drains them via
-	// DrainProposals. Separating proposals from transport messages
+	// via DeliverTrackedProposal, and the step worker drains them via
+	// DrainProposalBatch. Separating proposals from transport messages
 	// eliminates the channel serialization bottleneck under high
 	// concurrent proposal load.
 	proposalQ *queue.EntryQueue[proto.Entry]
@@ -210,7 +212,8 @@ type Node struct {
 
 	// commitPending is set to true by the step worker BEFORE it sends the
 	// Update to the commit channel, and cleared by the apply worker after
-	// applying committed entries. The ordering is load-bearing, not incidental:
+	// applying committed entries, or by the worker holding the item when
+	// nothing reaches the apply worker. The ordering is load-bearing, not incidental:
 	// the flag must already be visible when the commit worker picks the item
 	// up, or the step worker could extract a second Update for the same shard
 	// and the same entries could be applied twice.
@@ -220,7 +223,7 @@ type Node struct {
 	// protocol messages under raftMu so ReadIndex quorum and elections still
 	// make progress. Nothing is re-enqueued.
 	//
-	// Padded to 128 bytes to avoid false sharing with lastApplied.
+	// Padded to at least 128 bytes to avoid false sharing with lastApplied.
 	commitPending struct {
 		atomic.Bool
 		_ [127]byte // pad to 128 bytes total (atomic.Bool = 1 byte)
@@ -230,9 +233,9 @@ type Node struct {
 	sealHeld atomic.Bool
 
 	// lastApplied tracks the highest log index applied to the state
-	// machine. Written by the apply worker, read by the step worker
-	// to determine which committed entries to include in the next
-	// GetUpdate call.
+	// machine. Written by the apply worker, read by the step worker,
+	// which passes it to GetUpdate so raft can release the applied
+	// entries it holds in memory.
 	//
 	// Padded to 128 bytes to avoid false sharing with commitPending.
 	lastApplied struct {
@@ -246,13 +249,11 @@ type Node struct {
 	// for the snapshot point while applies are quiesced by the saving gate.
 	// Recording a term that does not match lastApplied would corrupt raft log
 	// matching on InstallSnapshot; recording an index below the captured SM
-	// state would cause entries to be re-applied on recovery. Reading it here
-	// (instead of peer.AppliedToTerm under raftMu) also removes the data race
-	// with the step worker's lock-free inMemory.appliedToTerm writes.
+	// state would cause entries to be re-applied on recovery.
 	lastAppliedTerm atomic.Uint64
 
 	// committedIndex tracks the highest log index known to be committed
-	// in the Raft log. Written exclusively by the step worker (see
+	// in the Raft log. Written by the step worker and the commit worker (see
 	// publishLogMarkers) and atomically visible to user goroutines
 	// calling FollowerRead. This enables followers to serve reads
 	// without a ReadIndex round-trip while still guaranteeing the
@@ -260,8 +261,8 @@ type Node struct {
 	committedIndex atomic.Uint64
 
 	// processedIndex mirrors the Raft log's processed marker — the highest
-	// committed index already extracted for apply. Written by the step
-	// worker alongside committedIndex, it lets the snapshot pool decide
+	// committed index already extracted for apply. Written alongside
+	// committedIndex, it lets the snapshot pool decide
 	// whether the log has installed a snapshot WITHOUT reading the Peer
 	// from its own goroutine, which the Peer's single-owner invariant
 	// forbids (see the diagSnap comment above).
@@ -297,7 +298,8 @@ type Node struct {
 	// snapshotDir is the base directory for this shard's snapshots.
 	snapshotDir string
 
-	// lastSnapshotIndex tracks the log index of the last completed snapshot.
+	// lastSnapshotIndex tracks the log index of the last completed snapshot,
+	// or the recovered applied index until one completes (SeedLastApplied).
 	// Used by the apply worker to determine when auto-snapshot should trigger.
 	lastSnapshotIndex atomic.Uint64
 
@@ -342,7 +344,7 @@ type Node struct {
 	// (the gate is released before the potentially-long streaming of an
 	// on-disk/concurrent SM's snapshot, which reads an immutable prepared
 	// context and is safe to run alongside applies). While true, the apply
-	// worker skips entry application for this node — exactly like recovering —
+	// worker holds committed batches at the gate — exactly like recovering —
 	// so the snapshot read of shared in-memory state (the session manager,
 	// which is not safe for concurrent use, and a regular in-memory SM) cannot
 	// race a concurrent SM.Apply. Without this guard, SaveSnapshot's
@@ -356,7 +358,8 @@ type Node struct {
 	// applyInFlight counts apply closures that are currently executing (or
 	// about to check the recovering/saving gate) for this node. It is
 	// incremented at the very top of the per-item apply closure — BEFORE the
-	// gate check — and decremented when the closure returns. Snapshot recovery
+	// gate check — and decremented when the closure returns, and for as long as
+	// the closure waits on a raised gate. Snapshot recovery
 	// AND snapshot save use it as a drain barrier: after setting the gate, the
 	// snapshot worker waits for applyInFlight to reach 0 before touching the
 	// state machine, guaranteeing no apply is mid-`SM.Apply` when
@@ -369,9 +372,9 @@ type Node struct {
 	// stopC is closed when the node is unloaded from the engine.
 	stopC chan struct{}
 	// stopOnce guards the close of stopC so Stop() is idempotent and safe
-	// against concurrent callers (a future second caller would otherwise
-	// double-close and panic; today the sole caller is engine.Stop's serial
-	// teardown, but this makes the contract explicit and race-proof).
+	// against concurrent callers (a second caller would otherwise
+	// double-close and panic; both Engine.Stop and Engine.UnloadNode call
+	// it).
 	stopOnce sync.Once
 
 	// installMu guards installVerdicts: the verdict each locally injected
@@ -380,7 +383,7 @@ type Node struct {
 	installMu       sync.Mutex
 	installVerdicts map[uint64]chan InstallVerdict
 
-	// leaseMu admits the durable writes a snapshot receive makes on this
+	// leaseMu admits the durable writes a snapshot receive or save makes on this
 	// incarnation's behalf — publishing its directory, recording an adopted
 	// install, raising the log floor — and lets UnloadNode wait them out. A
 	// lease is a read lock taken only while the node is not stopped;
@@ -493,9 +496,20 @@ func (n *Node) SetNotifyCommit(enabled bool) {
 	n.notifyCommit = enabled
 }
 
+// SetNotifyPendingAddresses sets the callback that is told which addresses the
+// entries in this replica's log give to members the applied configuration does
+// not reflect yet; see raft.Peer.SetPendingAddressNotify. Optional. The Host
+// sets it before it loads the node into the engine; from then on it runs on the
+// shard's step or commit worker, whichever has the peer.
+func (n *Node) SetNotifyPendingAddresses(fn func(addrs map[uint64]raft.PendingAddress)) {
+	if n.peer != nil {
+		n.peer.SetPendingAddressNotify(fn)
+	}
+}
+
 // DeliverProposal adds proposal entries to the MPSC proposal queue.
-// Returns true if the entries were accepted, false if the queue is full.
-// When false is returned, the caller should return ErrSystemBusy.
+// Returns true if the entries were accepted, false if the queue is full or
+// closed (the node failed or stopped).
 //
 // DeliverProposal is safe for concurrent use by multiple goroutines
 // (Host.Propose, Host.proposeSession, config change goroutines).
@@ -687,7 +701,8 @@ func (n *Node) SnapshotSaveDir(index uint64) string {
 	return snapshotSaveDir(n.snapshotDir, n.shardID, n.replicaID, index)
 }
 
-// LastSnapshotIndex returns the log index of the last completed snapshot.
+// LastSnapshotIndex returns the log index of the last completed snapshot, or
+// the recovered applied index until one completes (SeedLastApplied).
 func (n *Node) LastSnapshotIndex() uint64 {
 	return n.lastSnapshotIndex.Load()
 }
@@ -1010,16 +1025,16 @@ func (n *Node) IsStopped() bool {
 }
 
 // CommittedIndex returns the last known committed log index.
-// Updated atomically by the step worker; safe to read from any goroutine.
+// Updated atomically by publishLogMarkers; safe to read from any goroutine.
 func (n *Node) CommittedIndex() uint64 {
 	return n.committedIndex.Load()
 }
 
 // publishLogMarkers copies the Raft log's committed and processed markers
-// out of the Peer into atomics other goroutines may read. It MUST run on
-// the step worker goroutine — the Peer's owner — because that is the only
-// race-free place to read Peer.r from (the commit worker is excluded by
-// raftMu, which tick() holds, or by commitPending).
+// out of the Peer into atomics other goroutines may read. It MUST run with
+// exclusive Peer access, the only race-free way to read Peer.r: on the step
+// worker goroutine (the commit worker is excluded by raftMu, which tick()
+// holds, or by commitPending), or on the commit worker under raftMu.
 //
 // Both markers are monotonically non-decreasing (raftLog.commitTo,
 // appliedTo's assertion, and restore's "snapshot index >= committed"
@@ -1052,7 +1067,7 @@ func (n *Node) PendingMemberIdentity(replicaID uint64) (string, bool) {
 }
 
 // LogMarkers returns the last committed and processed markers published by
-// the step worker. Safe to call from any goroutine.
+// publishLogMarkers. Safe to call from any goroutine.
 func (n *Node) LogMarkers() (committed, processed uint64) {
 	return n.committedIndex.Load(), n.processedIndex.Load()
 }
@@ -1144,14 +1159,15 @@ func (n *Node) SetRecovering(v bool) {
 // the install and that observation is unguarded — which is precisely the
 // window a leader fills with the entries that follow the snapshot.
 //
-// Withholding extraction cannot wedge the log: extraction is the only thing
-// that advances the processed marker, so the entries stay in the log and are
+// Withholding extraction cannot wedge the log: only committing an update that
+// carries entries moves the processed marker past them, so the entries stay in the log and are
 // offered again on a later cycle, once recovery seeds lastApplied (or once a
 // failed recovery fails the shard, which the step worker skips entirely).
 //
 // Outside that window the two markers cannot diverge in this direction. The
 // apply worker advances lastApplied to the batch's last index before it clears
-// commitPending, and no extraction happens while commitPending is set; an
+// commitPending, and the only extraction made while commitPending is set is the
+// commit worker's piggyback, for an update that committed no entries; an
 // apply that does NOT advance lastApplied fails the shard.
 //
 // MUST be called with the same exclusive Peer access GetUpdate requires: from
@@ -1169,8 +1185,8 @@ func (n *Node) snapshotAdoptionPending() bool {
 }
 
 // IsSaving returns true while the snapshot pool is capturing a consistent
-// point-in-time for SaveSnapshot. While saving, the apply worker skips entry
-// application for this node so the snapshot read of shared in-memory state
+// point-in-time for SaveSnapshot. While saving, the apply worker holds
+// committed batches for this node so the snapshot read of shared in-memory state
 // (session manager, regular SM) cannot race a concurrent SM.Apply.
 func (n *Node) IsSaving() bool {
 	return n.saving.Load()
@@ -1213,7 +1229,7 @@ func (n *Node) WaitForApplyDrain(stopC <-chan struct{}) bool {
 }
 
 // StopC returns a read-only channel that is closed when the node stops.
-// Used to pass cancellation to state machine operations like Open.
+// Used to end waits on the node, such as WaitForApplyDrain, when it stops.
 func (n *Node) StopC() <-chan struct{} {
 	return n.stopC
 }
@@ -1262,8 +1278,7 @@ func (n *Node) LeaderAndTerm() (uint64, uint64) {
 
 // IsJoining reports whether this node's own configuration is known-incomplete
 // (started with join=true and not yet caught up to the entries naming the
-// shard). Used by the transport handler to decide whether first-contact address
-// learning is legitimate. False when the peer is nil.
+// shard). False when the peer is nil.
 func (n *Node) IsJoining() bool {
 	if n.peer == nil {
 		return false
@@ -1305,7 +1320,7 @@ func (n *Node) IsRemovedIdentity(identity string) bool {
 	return n.peer.IsRemovedIdentity(identity)
 }
 
-// PendingRemoval reports whether a RemoveNode entry above the applied
+// PendingRemoval reports whether a committed RemoveNode entry above the applied
 // configuration removes replicaID or the holder of identity; see
 // raft.Peer.PendingRemoval. False when the peer is nil.
 func (n *Node) PendingRemoval(replicaID uint64, identity string) bool {
@@ -1327,9 +1342,9 @@ func (n *Node) IdentityHolder(identity string) (uint64, bool) {
 
 // DiagPipeline is a point-in-time snapshot of a node's pipeline state.
 //
-// It carries the three gates that can hold a shard back — commitPending, and
-// the snapshot recovering/saving gates with their apply drain counter — not
-// just commitPending. A shard whose recovering gate is up applies nothing and
+// It carries three of the gates that can hold a shard back — commitPending, and
+// the snapshot recovering/saving gates with their apply drain counter — but not
+// the pause or seal-hold gate. A shard whose recovering gate is up applies nothing and
 // extracts no committed entries for as long as user RecoverFromSnapshot code
 // runs, which is exactly the state an operator needs to see when diagnosing a
 // stalled or election-churning shard.
@@ -1487,8 +1502,11 @@ const (
 	// of bounds. Err carries the reason.
 	InstallRefused
 	// InstallSuperseded means the install was dropped before it was stepped:
-	// a newer install for the shard displaced it, or a recovered step-worker
-	// panic lost it from the inbox batch. Raft never saw it.
+	// a newer install for the shard displaced it, a paused shard discarded it,
+	// or a recovered step-worker panic lost it from the inbox batch. Raft never
+	// saw it. It is also the answer to a wait that a second
+	// AwaitInstallVerdict at the same index replaced; raft may still step that
+	// install.
 	InstallSuperseded
 	// InstallAbandoned means the node stopped or failed, or a recovered
 	// step-worker panic interrupted the install's own step, so no verdict will

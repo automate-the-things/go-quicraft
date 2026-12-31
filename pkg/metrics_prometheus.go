@@ -97,8 +97,8 @@ type PrometheusMetricsCollector struct {
 
 	// unregisteredShards tombstones every shard whose child series
 	// UnregisterShard deleted, so a residual in-flight sample cannot
-	// re-create them through the fallback path. It holds only shard IDs that
-	// have been registered and then unregistered — exactly the set that would
+	// re-create them through the fallback path. It holds the shard
+	// IDs passed to UnregisterShard and not registered since — the set that would
 	// otherwise leak a full set of Prometheus child series each — so it
 	// replaces per-shard histogram series with a single map key.
 	unregisteredShards sync.Map // map[uint64]struct{}
@@ -392,9 +392,10 @@ func NewPrometheusMetricsCollectorWithConfig(cfg config.MetricsConfig) *Promethe
 		}, []string{"shard_id", "reason"}),
 
 		// Security metrics. Low-frequency by design (every increment is a
-		// rejected injection attempt or a misconfiguration), so plain
+		// message or snapshot dropped as unauthorized), so plain
 		// WithLabelValues lookups are fine — no per-shard pre-binding.
-		// Keyed by shard_id ONLY. The dropped "from" replica id is, by
+		// Keyed by shard_id, and for messages by reason, NOT by sender.
+		// The dropped "from" replica id is, by
 		// definition, a value that is NOT a current member and is carried
 		// unauthenticated in the inbound message, so an attacker can emit
 		// arbitrarily many distinct values. Using it as a label would create
@@ -940,7 +941,7 @@ func (c *PrometheusMetricsCollector) IncMessagesReceived(shardID, from uint64, m
 }
 
 // IncSnapshotsSent records a snapshot sent for the given shard, including the
-// byte count and duration of the transfer.
+// byte count of the transfer. The duration is not recorded.
 func (c *PrometheusMetricsCollector) IncSnapshotsSent(shardID uint64, bytes int64, _ time.Duration) {
 	if sm := c.getShard(shardID); sm != nil {
 		sm.snapshotsSent.Inc()
@@ -962,7 +963,7 @@ func (c *PrometheusMetricsCollector) IncSnapshotsSent(shardID uint64, bytes int6
 }
 
 // IncSnapshotsReceived records a snapshot received for the given shard,
-// including the byte count and duration of the transfer.
+// including the byte count of the transfer. The duration is not recorded.
 func (c *PrometheusMetricsCollector) IncSnapshotsReceived(shardID uint64, bytes int64, _ time.Duration) {
 	if sm := c.getShard(shardID); sm != nil {
 		sm.snapshotsReceived.Inc()
@@ -1064,11 +1065,14 @@ type SampledMetricsCollector struct {
 	applyCounter  atomic.Uint64
 }
 
+// defaultMetricsSampleRate is the rate a SampleRate of 0 stands for.
+const defaultMetricsSampleRate = 100
+
 // NewSampledMetricsCollector wraps an existing collector with sampling.
 // sampleRate of 100 means record 1 in 100 observations.
 func NewSampledMetricsCollector(inner MetricsCollector, sampleRate uint64) *SampledMetricsCollector {
 	if sampleRate == 0 {
-		sampleRate = 100
+		sampleRate = defaultMetricsSampleRate
 	}
 	return &SampledMetricsCollector{
 		MetricsCollector: inner,
@@ -1086,9 +1090,14 @@ func (s *SampledMetricsCollector) SetLogMemorySource(total func() uint64) {
 }
 
 // shouldSample advances the given metric's own counter and reports whether
-// this observation is the one in SampleRate that gets recorded.
+// this observation is the one in SampleRate that gets recorded. A SampleRate
+// of 0, as in a collector built as a literal, is the default.
 func (s *SampledMetricsCollector) shouldSample(counter *atomic.Uint64) bool {
-	return counter.Add(1)%s.SampleRate == 0
+	rate := s.SampleRate
+	if rate == 0 {
+		rate = defaultMetricsSampleRate
+	}
+	return counter.Add(1)%rate == 0
 }
 
 // ObserveCommitLatency samples commit latency observations.

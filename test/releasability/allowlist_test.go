@@ -51,7 +51,7 @@ const benchmarkProvenance = "Benchmark provenance: profile names record which ma
 // deliberate decision, and the list is meant to shrink. Lab values were removed
 // everywhere they were removable, and the private forge's own configuration is
 // export-ignored rather than allowed (manifest_test.go: privateWorkflowFiles);
-// what remains is benchmark provenance.
+// what remains is benchmark provenance and verbatim reference text.
 var allowList = []allowRule{
 	{
 		path:    "test/performance/profiles/**",

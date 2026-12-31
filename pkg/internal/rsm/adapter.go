@@ -22,8 +22,8 @@ import (
 )
 
 // smWrapper is the internal interface that all three state machine wrapper
-// types implement. The type switch happens once at construction time,
-// eliminating interface dispatch on the hot path.
+// types implement. The type switch happens once at construction time, so the
+// hot path does not repeat it; calls are dispatched through this interface.
 type smWrapper interface {
 	Open(ctx context.Context, initialDir string, stopper <-chan struct{}) (uint64, error)
 	Update(ctx context.Context, entries []sm.Entry, results []sm.Result) error
@@ -163,6 +163,27 @@ func (w *regularSMWrapper) Type() SMType {
 	return SMTypeRegular
 }
 
+// preparedSnapshotter is the snapshot half that ConcurrentStateMachine and
+// DiskStateMachine share.
+type preparedSnapshotter interface {
+	PrepareSnapshot() (interface{}, error)
+	SaveSnapshot(ctx context.Context, snapshotCtx interface{}, w io.Writer, stopper <-chan struct{}) error
+}
+
+// savePreparedSnapshot captures the point-in-time with PrepareSnapshot, calls
+// afterCapture (when non-nil), then streams the captured snapshot to wr.
+// afterCapture is not called when the capture fails.
+func savePreparedSnapshot(ctx context.Context, src preparedSnapshotter, wr io.Writer, stopper <-chan struct{}, afterCapture func()) error {
+	snapCtx, err := src.PrepareSnapshot()
+	if err != nil {
+		return err
+	}
+	if afterCapture != nil {
+		afterCapture()
+	}
+	return src.SaveSnapshot(ctx, snapCtx, wr, stopper)
+}
+
 // concurrentSMWrapper wraps a ConcurrentStateMachine with direct method calls.
 type concurrentSMWrapper struct {
 	sm sm.ConcurrentStateMachine
@@ -213,14 +234,7 @@ func (w *concurrentSMWrapper) SaveSnapshot(ctx context.Context, wr io.Writer, st
 // apply gate), fires afterCapture to release the gate, then streams the
 // immutable snapshot concurrently with resumed applies.
 func (w *concurrentSMWrapper) saveSnapshotGated(ctx context.Context, wr io.Writer, stopper <-chan struct{}, afterCapture func()) error {
-	snapCtx, err := w.sm.PrepareSnapshot()
-	if err != nil {
-		return err
-	}
-	if afterCapture != nil {
-		afterCapture()
-	}
-	return w.sm.SaveSnapshot(ctx, snapCtx, wr, stopper)
+	return savePreparedSnapshot(ctx, w.sm, wr, stopper, afterCapture)
 }
 
 // RecoverFromSnapshot delegates to the wrapped ConcurrentStateMachine.
@@ -292,14 +306,7 @@ func (w *onDiskSMWrapper) saveSnapshotGated(ctx context.Context, wr io.Writer, s
 	if err := w.sm.Sync(); err != nil {
 		return err
 	}
-	snapCtx, err := w.sm.PrepareSnapshot()
-	if err != nil {
-		return err
-	}
-	if afterCapture != nil {
-		afterCapture()
-	}
-	return w.sm.SaveSnapshot(ctx, snapCtx, wr, stopper)
+	return savePreparedSnapshot(ctx, w.sm, wr, stopper, afterCapture)
 }
 
 // RecoverFromSnapshot delegates to the wrapped DiskStateMachine.

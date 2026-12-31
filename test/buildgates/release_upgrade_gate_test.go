@@ -27,9 +27,9 @@ func TestReleaseUpgradeGateRunsBeforeReleaseBody(t *testing.T) {
 	for _, line := range strings.Split(strings.TrimRight(recipe[1], "\n"), "\n") {
 		steps = append(steps, strings.TrimSpace(line))
 	}
-	want := []string{"$(release-preflight)", "$(release-wire-gate)", "$(release-upgrade-gate)", "$(release-body)"}
+	want := []string{"$(release-lock)", "$(release-preflight)", "$(release-wire-gate)", "$(release-upgrade-gate)", "$(release-body)", "$(release-unlock)"}
 	if strings.Join(steps, " ") != strings.Join(want, " ") {
-		t.Errorf("release-candidate runs %q, want %q: the checks of the version, the branch, the tree and main come first (#1465), and the upgrade test runs after the wire gate and before release-body writes anything", steps, want)
+		t.Errorf("release-candidate runs %q, want %q: the release lock is taken first and removed last (#1720), the checks of the version, the branch, the tree and main come next (#1465), and the upgrade test runs after the wire gate and before release-body writes anything", steps, want)
 	}
 
 	def := regexp.MustCompile(`(?m)^release-upgrade-gate = (?:.*\\\n)*.*\n`).FindString(mk)
@@ -54,6 +54,7 @@ func TestReleaseUpgradeGateRunsBeforeReleaseBody(t *testing.T) {
 // with VERSION and the release remote unchanged; an unauthenticated candidate
 // is never built or run.
 func TestReleaseUpgradeGateFailureStopsTheCandidate(t *testing.T) {
+	t.Parallel()
 	const maintainer = "release@example.invalid"
 	key, pub := newSigningKey(t)
 	strangerKey, _ := newSigningKey(t)
@@ -76,7 +77,7 @@ func TestReleaseUpgradeGateFailureStopsTheCandidate(t *testing.T) {
 		}, false},
 		{"upgrade test fails", "the upgrade test from " + upgradeFromRC + " failed", func(f *releaseFixture) {
 			f.pushUpgradeBaseline()
-			writeFile(t, filepath.Join(f.dir, "test/upgrade/fixture_test.go"),
+			writeFile(f.t, filepath.Join(f.dir, "test/upgrade/fixture_test.go"),
 				"package upgrade\n\nimport \"testing\"\n\nfunc TestFixture(t *testing.T) { t.Fatal(\"fixture upgrade failure\") }\n", 0o644)
 			f.git("add", ".")
 			f.git("commit", "-qm", "an upgrade that fails")
@@ -103,7 +104,7 @@ func TestReleaseUpgradeGateFailureStopsTheCandidate(t *testing.T) {
 			// Another terminal commits on the local main while the upgrade
 			// test runs. release-preflight has already checked main against
 			// the remote's, so only the gate's own recheck can see it.
-			writeFile(t, filepath.Join(f.dir, "test/upgrade/fixture_test.go"),
+			writeFile(f.t, filepath.Join(f.dir, "test/upgrade/fixture_test.go"),
 				"package upgrade\n\nimport (\n\t\"os/exec\"\n\t\"testing\"\n)\n\n"+
 					"func TestFixture(t *testing.T) {\n"+
 					"\targs := []string{\"-C\", "+strconv.Quote(f.dir)+", \"-c\", \"commit.gpgsign=false\", \"-c\", \"user.name=t\", \"-c\", \"user.email=t@t\", \"commit\", \"-q\", \"--allow-empty\", \"-m\", \"committed after the gate started\"}\n"+
@@ -114,6 +115,7 @@ func TestReleaseUpgradeGateFailureStopsTheCandidate(t *testing.T) {
 		}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			f := newReleaseFixture(t, true)
 			f.signWith(maintainer, key, true, true)
 			signers := writeSigners(t, maintainer+" "+pub)

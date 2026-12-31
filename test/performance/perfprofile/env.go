@@ -22,8 +22,8 @@ import (
 	"strings"
 )
 
-// NotCaptured is what a field renders as when capture-env.sh could not obtain
-// it on the target. A field that is absent must look absent: a blank table cell
+// NotCaptured is what a table cell says for a field capture-env.sh could not
+// obtain on the target, or a timestamp or version a suite left empty. A field that is absent must look absent: a blank table cell
 // reads as "nothing there", and a defaulted zero reads as a measurement.
 const NotCaptured = "**not captured**"
 
@@ -35,7 +35,7 @@ const EnvFile = "env.json"
 // specification table beside a result can never go stale.
 //
 // Every field is a string, including the counts. A field that could not be
-// obtained is the empty string and renders as NotCaptured; had the core count
+// obtained is the empty string and MarkdownTable renders it as NotCaptured; had the core count
 // been an int, an uncaptured value and a genuine zero would be the same byte on
 // disk, and the table would state a hardware fact nobody measured.
 type Env struct {

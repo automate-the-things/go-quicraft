@@ -13,4 +13,5 @@ here would be the library opening a socket in someone else's process. The
 consuming surface is the Go API in [`api.md`](api.md), and task-level wiring is
 in [`user.md`](user.md).
 
-Tests for this feature run under `make test-quicraft`.
+Tests for this feature run under `make test-quicraft` (metrics and events) and
+`make test-config` (the `LogConfig` logger).

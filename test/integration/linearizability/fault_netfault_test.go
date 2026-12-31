@@ -60,6 +60,7 @@ import (
 	"os"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1124,8 +1125,10 @@ func (w *faultWorkload) stop(minRun time.Duration, links linkFaultKind, replicas
 	if got := netfault.BlockedCount(); got != 0 {
 		w.t.Fatalf("netfault.BlockedCount() = %d after Heal: a fault plan survived", got)
 	}
-	// The window opens only once no copy decided under a fault plan is still
-	// on a timer, in a send queue or in flight: each is written or discarded.
+	// The window opens only once every copy decided under a fault plan is
+	// released: written to its stream or discarded. A written copy may still
+	// arrive at the peer shortly afterwards, so no check of the window may
+	// rest on its absence.
 	waitForCondition(w.t, 30*time.Second, "every held copy is written or discarded", func() bool {
 		return netfault.Pending() == 0
 	})
@@ -1313,18 +1316,34 @@ func requireApplied(t *testing.T, c *testCluster, idx int, shardID uint64) uint6
 	}
 }
 
-// holdCut keeps the installed cut between cut and rest in place at least hold
-// and until rest, which holds a quorum, has applied cutMargin entries past
-// everything applied anywhere when it was called; it then waits cutCatchUp and
-// fails if a node of cut has applied a write the quorum side acknowledged
-// after the cut (ackPostCutWrite) or the entry rest had reached, cannot be
-// read (requireLocalValue, requireApplied), or the injector dropped nothing
-// meanwhile. That attributes the drops to the cut: loss on the links alone
-// does not keep a replica cutMargin entries behind. Every node of cut must
-// run the data state machine: a witness has none to read the write from.
+// errCutWriteApplied is the verdict of cutEvidence that a node of cut applied
+// the write made after the cut.
+var errCutWriteApplied = errors.New("the cut held nothing back")
+
+// holdCut requires the cut between cut and rest to be installed (requireCut),
+// keeps it in place at least hold and fails unless cutEvidence shows that it
+// held.
 func holdCut(t *testing.T, c *testCluster, shardID uint64, cut, rest []int, hold time.Duration) {
 	t.Helper()
 	requireCut(t, shardID, cut, rest)
+	if err := cutEvidence(t, c, shardID, cut, rest, hold); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// cutEvidence waits at least hold and until rest, which holds a quorum, has
+// applied cutMargin entries past everything applied anywhere when it was
+// called; it then waits cutCatchUp and returns an error if a node of cut has
+// applied a write the quorum side acknowledged after the cut
+// (ackPostCutWrite; the error is errCutWriteApplied) or the entry rest had
+// reached, or if the injector dropped nothing meanwhile. That attributes the
+// drops to the cut: loss on the links alone does not keep a replica cutMargin
+// entries behind. A read or a wait that fails (requireLocalValue,
+// requireApplied) ends the test. Every node of cut must run the data state
+// machine: a witness has none to read the write from. It does not check that
+// a cut is installed; that is holdCut's part.
+func cutEvidence(t *testing.T, c *testCluster, shardID uint64, cut, rest []int, hold time.Duration) error {
+	t.Helper()
 	start := time.Now()
 	dropped := cutDrops(cut, rest)
 	var base uint64
@@ -1348,19 +1367,20 @@ func holdCut(t *testing.T, c *testCluster, shardID uint64, cut, rest []int, hold
 	sleepFor(max(cutCatchUp, hold-time.Since(start)))
 	for _, i := range cut {
 		if got := requireLocalValue(t, c, i, shardID, key); got == value {
-			t.Fatalf("node[%d] applied %s=%q, written and acknowledged after the cut went in: the cut held nothing back", i, key, value)
+			return fmt.Errorf("node[%d] applied %s=%q, written and acknowledged after the cut went in: %w", i, key, value, errCutWriteApplied)
 		}
 		a := requireApplied(t, c, i, shardID)
 		if a >= reached {
-			t.Fatalf("node[%d] applied %d, at or past %d which was committed behind the cut (applied %d when it went in): the cut dropped nothing",
+			return fmt.Errorf("node[%d] applied %d, at or past %d which was committed behind the cut (applied %d when it went in): the cut dropped nothing",
 				i, a, reached, base)
 		}
 	}
 	if got := cutDrops(cut, rest); got == dropped {
-		t.Fatalf("the cut dropped no message on its own edges while it stood")
+		return errors.New("the cut dropped no message on its own edges while it stood")
 	}
 	t.Logf("cut %v | %v held %v: quorum side reached %d from %d and acknowledged %s, which the cut side did not apply",
 		replicas(cut), replicas(rest), time.Since(start), reached, base, key)
+	return nil
 }
 
 // cutWriteSerial numbers the writes ackPostCutWrite makes, so each cut has a
@@ -2156,6 +2176,29 @@ func TestFaults_PostCutWriteReachesAnUncutNode(t *testing.T) {
 	})
 	if got := requireLocalValue(t, cluster, 2, shardID, "cut-evidence-never-written"); got != "" {
 		t.Fatalf("a key never written read back as %q, want empty", got)
+	}
+}
+
+// TestFaults_HoldCut_WriteCheckFailsWithDeliveryOn shows that the write check
+// of holdCut can fail: with every message delivered, the node taken for the
+// cut side applies the write made after the cut, and cutEvidence says so.
+func TestFaults_HoldCut_WriteCheckFailsWithDeliveryOn(t *testing.T) {
+	const shardID = 1
+	netfault.Heal()
+	t.Cleanup(netfault.Heal)
+	if n := netfault.BlockedCount(); n != 0 {
+		t.Fatalf("%d faults are installed after Heal, want 0", n)
+	}
+	cluster := newTestCluster(t, 3)
+	t.Cleanup(cluster.close)
+	cluster.startShard(shardID)
+	cluster.waitForClusterLeader(shardID, leaderElectionTimeout)
+	// cutEvidence waits until the quorum side has applied more than cutMargin
+	// further entries.
+	startFaultWorkload(t, cluster, shardID, 6, 12, &opRecorder{})
+	err := cutEvidence(t, cluster, shardID, []int{2}, []int{0, 1}, 3*time.Second)
+	if !errors.Is(err, errCutWriteApplied) || !strings.Contains(err.Error(), "node[2]") {
+		t.Fatalf("cutEvidence with every message delivered = %v, want node[2] and %q", err, errCutWriteApplied)
 	}
 }
 

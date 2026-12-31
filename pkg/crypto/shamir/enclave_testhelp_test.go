@@ -32,5 +32,3 @@ func valueCopy(s *ProtectedShare) []byte {
 	}
 	return out
 }
-
-var _ = enclave.ErrEnclaveDestroyed

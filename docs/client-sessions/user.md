@@ -30,7 +30,10 @@ if err != nil {
 	return err
 }
 defer func() {
-	if rs, err := host.CloseSession(ctx, shardID, session); err == nil {
+	// ctx may be done by now; the close needs a live context.
+	closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if rs, err := host.CloseSession(closeCtx, shardID, session); err == nil {
 		rs.Release()
 	}
 }()
@@ -38,9 +41,12 @@ defer func() {
 result, err := host.SyncProposeWithSession(ctx, session, cmd)
 ```
 
-`NewSession` registers through the log, so it can fail like any proposal.
-Keep one session per client or connection for its whole conversation with the
-shard, not one per proposal.
+`NewSession` registers through the log, so it can fail like any proposal. Keep
+one session per client or connection for its whole conversation with the shard,
+not one per proposal. If registration fails with `MaybeApplied`, the session may
+exist. `NewSession` can be called again; the unused session is removed by
+expiry. After `RegisterSession`, a retry may be refused with a `*SessionError`
+because your own first attempt holds the ID.
 
 A session carries one proposal at a time. A second concurrent call on the same
 session returns `ErrSessionBusy`. For parallel proposals, open one session per
@@ -57,7 +63,7 @@ defer rs.Release()
 
 r := <-rs.ResultC()
 if r.Err != nil {
-	return r.Err // the session is unchanged; retry with it
+	return r.Err // the session is unchanged; retry the same command with it
 }
 session.ProposalCompleted() // advance to the next series
 ```
@@ -92,6 +98,9 @@ If the first attempt was applied, the retry returns the cached result and the
 state machine is not called again. If it was not, the retry applies normally.
 Either way the command lands at most once, including when the retry reaches a
 different node after a leader change.
+
+If the first error was the deadline of `ctx`, retry with a new context: a call
+with an expired context is refused at once.
 
 Do not create a new session to retry: a new session is a new
 `(clientID, seriesID)` space and the retry will not be recognized.
@@ -175,11 +184,16 @@ or use a separate session per concurrent worker.
 **`ErrInvalidSession`.** The session is a no-op session, belongs to another
 shard, was never registered, or was closed.
 
-**`*SessionExpiredError`.** The shard has no record of this session: it went
-`SessionExpiryEntries` applied entries without activity, was closed, or was
-replaced by a re-registration. Register a new session and propose again. If it
-happens under normal traffic, the threshold is too low for the shard's rate: at
-100k entries a minute, a session expires after a minute of silence.
+**`*SessionExpiredError`.** The shard did not apply this entry, because it has
+no record of the session (it went `SessionExpiryEntries` applied entries without
+activity, or was closed), because the series was already acknowledged, or
+because the session's response cache is full. If this was the first attempt at
+the command, register a new session and propose it there. If an earlier attempt
+of the same command failed with `MaybeApplied`, that attempt may have been
+applied: read your state first, because a new session does not recognize the
+command and can apply it a second time. If it happens under normal traffic, the
+threshold is too low for the shard's rate: at 100k entries a minute, an idle
+session expires after one to two minutes.
 
 **Registrations fail with a `*SessionError`.** The shard is at
 `MaxTotalSessions` or the owner is at `MaxSessionsPerOwner`. Clients are probably
@@ -191,7 +205,9 @@ are per shard.
 
 **A proposal returned the previous command's result.** You used
 `ProposeWithSession` and did not call `ProposalCompleted` after the previous
-result, so the new command reused its series.
+result, so the new command reused its series. The same happens if a call failed
+and you then proposed a different command on that session: retry the failed
+command first.
 
 **Two clients see each other's results.** They registered the same client ID
 with `RegisterSession`. Use `NewSession`, or derive IDs from something your

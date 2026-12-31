@@ -99,9 +99,10 @@ func putBytes(buf []byte, data []byte) int {
 // getBytes reads a length-prefixed byte slice from buf: [len:4][data:N].
 // Returns the data slice (aliased into buf for zero-copy), total bytes
 // consumed, and any error. Returns nil data for zero-length payloads.
-// errOverLimit is returned when the length prefix exceeds maxLen, so each
-// call site reports its own sentinel (ErrMetadataTooLong, ErrChunkDataTooLong,
-// ...) and errors.Is matching works per field.
+// errOverLimit is returned when the length prefix exceeds maxLen (above
+// math.MaxInt32 it is ErrBufferTooSmall), so each call site
+// reports its own sentinel (ErrMetadataTooLong, ErrChunkDataTooLong, ...)
+// and errors.Is matching works per field.
 //
 // maxLen is ALWAYS applied. Treating zero as "unlimited" would be precisely
 // backwards for a decoder, because the one way a caller reaches that branch is
@@ -147,9 +148,10 @@ func putString(buf []byte, s string) int {
 // getString reads a length-prefixed string from buf: [len:4][data:N].
 // Returns the string, total bytes consumed, and any error. String data
 // is copied from buf (strings are immutable in Go). errOverLimit is
-// returned when the length prefix exceeds maxLen, so each call site
-// reports its own sentinel (ErrAddressTooLong, ErrFilepathTooLong, ...)
-// and errors.Is matching works per field.
+// returned when the length prefix exceeds maxLen (above math.MaxInt32 it
+// is ErrBufferTooSmall), so each call site reports its own sentinel
+// (ErrAddressTooLong, ErrFilepathTooLong, ...) and errors.Is
+// matching works per field.
 //
 // maxLen is ALWAYS applied; a limit of zero admits only the empty string. See
 // getBytes for why a zero limit must not mean "unlimited".
@@ -184,18 +186,8 @@ func mapSize(m map[uint64]string) int {
 	return sz
 }
 
-// sortedKeys returns the keys of a map[uint64]string sorted ascending.
-func sortedKeys(m map[uint64]string) []uint64 {
-	keys := make([]uint64, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Slice(keys, func(i, j int) bool { return keys[i] < keys[j] })
-	return keys
-}
-
-// sortedBoolKeys returns the keys of a map[uint64]bool sorted ascending.
-func sortedBoolKeys(m map[uint64]bool) []uint64 {
+// sortedKeys returns the keys of m sorted ascending.
+func sortedKeys[V any](m map[uint64]V) []uint64 {
 	keys := make([]uint64, 0, len(m))
 	for k := range m {
 		keys = append(keys, k)
@@ -280,7 +272,7 @@ func getMap(buf []byte) (map[uint64]string, int, error) {
 			return nil, 0, ErrBufferTooSmall
 		}
 		// putMap emits each key once, sorted ascending. A repeat is a
-		// non-canonical encoding this decoder never produces.
+		// non-canonical encoding this encoder never produces.
 		if _, dup := m[key]; dup {
 			return nil, 0, ErrDuplicateMapKey
 		}
@@ -331,7 +323,7 @@ func boolMapSize(m map[uint64]bool) int {
 func putBoolMap(buf []byte, m map[uint64]bool) int {
 	binary.LittleEndian.PutUint32(buf, uint32(len(m)))
 	offset := 4
-	for _, k := range sortedBoolKeys(m) {
+	for _, k := range sortedKeys(m) {
 		binary.LittleEndian.PutUint64(buf[offset:], k)
 		offset += 8
 		putBool(buf[offset:], m[k])
@@ -366,7 +358,7 @@ func getBoolMap(buf []byte) (map[uint64]bool, int, error) {
 		key := binary.LittleEndian.Uint64(buf[offset:])
 		offset += 8
 		// putBoolMap emits each key once, sorted ascending. A repeat is a
-		// non-canonical encoding this decoder never produces.
+		// non-canonical encoding this encoder never produces.
 		if _, dup := m[key]; dup {
 			return nil, 0, ErrDuplicateMapKey
 		}

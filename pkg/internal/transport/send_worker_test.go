@@ -16,6 +16,8 @@ package transport
 
 import (
 	"errors"
+	"reflect"
+	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -24,6 +26,7 @@ import (
 
 	"github.com/quic-go/quic-go"
 
+	"github.com/jeremyhahn/go-quicraft/pkg/internal/supervise"
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 )
 
@@ -84,6 +87,22 @@ func stopOnce(t *testing.T, cleanup func()) func() {
 	return stop
 }
 
+// extendWriteDeadlines moves the write deadline of every pooled stream of tr
+// to d from now. Called from frameWriteHook, it replaces the deadline the send
+// path has just set on the stream it is about to write.
+func extendWriteDeadlines(t *testing.T, tr *QUICTransport, d time.Duration) {
+	for i := range tr.streamShards {
+		sh := &tr.streamShards[i]
+		sh.mu.RLock()
+		for _, stream := range sh.streams {
+			if err := stream.SetWriteDeadline(time.Now().Add(d)); err != nil {
+				t.Errorf("SetWriteDeadline: %v", err)
+			}
+		}
+		sh.mu.RUnlock()
+	}
+}
+
 // TestSendWorker_HeartbeatBetweenDataFrames holds the first of three data
 // frames of one batch in its write and queues a heartbeat meanwhile: the
 // worker must write the heartbeat before the second data frame, not after the
@@ -105,6 +124,10 @@ func TestSendWorker_HeartbeatBetweenDataFrames(t *testing.T) {
 			close(entered)
 			<-unblock
 		}
+		// The order of the frames is the subject, not how fast they are
+		// written: on a loaded host a 9MB write can outlast the transport's
+		// write deadline, which drops the frame.
+		extendWriteDeadlines(t, t1, 60*time.Second)
 	}
 	// 9MB each: no two fit one frame, so the batch is three frames.
 	for i := range 3 {
@@ -191,6 +214,101 @@ func TestSendWorker_ClearsBatchAfterSend(t *testing.T) {
 		}
 	}
 }
+
+// failFirstSendMetrics ends the first send that counts a message as sent in a
+// panic or, with goexit set, a runtime.Goexit, on the goroutine sending it.
+// Later sends are only counted.
+type failFirstSendMetrics struct {
+	noopTransportMetrics
+	goexit bool
+	calls  atomic.Int64
+	failed chan struct{} // closed just before the first send is ended
+	resent chan struct{} // closed by the second message counted
+}
+
+func (m *failFirstSendMetrics) IncMessagesSent(_, _, _ uint64) {
+	switch m.calls.Add(1) {
+	case 1:
+		close(m.failed)
+		if m.goexit {
+			runtime.Goexit()
+		}
+		panic("metrics callback panicked")
+	case 2:
+		close(m.resent)
+	}
+}
+
+// TestSendWorker_ClearsBatchAfterFailedSend ends the send of a batch in a
+// panic or a runtime.Goexit out of a metrics callback, then sends a smaller
+// batch through the restarted worker: no slot of the queue's scratch slice may
+// still hold a message of the failed batch.
+func TestSendWorker_ClearsBatchAfterFailedSend(t *testing.T) {
+	const firstBatch = 5
+	tests := []struct {
+		name    string
+		msgType uint64
+		goexit  bool
+		queue   func(*sendQueue) chan proto.Message
+		scratch func(*sendQueue) []proto.Message
+	}{
+		{"data/panic", proto.Replicate, false, sendWorkerDataChan, sendWorkerDataScratch},
+		{"data/goexit", proto.Replicate, true, sendWorkerDataChan, sendWorkerDataScratch},
+		{"heartbeat/panic", proto.Heartbeat, false, sendWorkerHeartbeatChan, sendWorkerHeartbeatScratch},
+		{"heartbeat/goexit", proto.Heartbeat, true, sendWorkerHeartbeatChan, sendWorkerHeartbeatScratch},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			m := &failFirstSendMetrics{goexit: tc.goexit, failed: make(chan struct{}), resent: make(chan struct{})}
+			t1, t2, cleanup := transportPairWith(t, 42, newTestHandler(), newTestHandler(),
+				func(c *Config) { c.Metrics = m })
+			stop := stopOnce(t, cleanup)
+			target := t2.Addr().String()
+			q, _, _ := startIdleWorker(t1, target) // the supervised worker below drains q
+			ch := tc.queue(q)
+			for i := range firstBatch {
+				ch <- proto.Message{
+					Type: tc.msgType, ShardID: 1, From: 1, To: 2, Term: 1,
+					Entries: compressibleEntriesOfSize(t, 2, 1024, uint64(10*i+1)),
+				}
+			}
+
+			// The production supervision: only it restarts a worker a
+			// runtime.Goexit ended.
+			var wg sync.WaitGroup
+			supervise.Supervise(&wg, t1.stopC, func() { t1.sendQueueWorker(target, q) }, func() { t1.closeSendQueue(q) })
+			waitForChan(t, m.failed, 30*time.Second, "the first batch was never counted as sent")
+			ch <- proto.Message{Type: tc.msgType, ShardID: 1, From: 1, To: 2, Term: 1}
+			waitForChan(t, m.resent, 30*time.Second, "the restarted worker did not send the second batch")
+			stop()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				wg.Wait()
+			}()
+			waitForChan(t, done, 10*time.Second, "the send worker did not return after Stop")
+
+			s := tc.scratch(q)
+			if cap(s) < firstBatch {
+				t.Fatalf("the scratch slice has %d slots, want at least %d", cap(s), firstBatch)
+			}
+			for i, msg := range s[:cap(s)] {
+				if !reflect.ValueOf(msg).IsZero() {
+					t.Errorf("scratch slot %d still holds a message (type %d, %d entries) after its send failed",
+						i, msg.Type, len(msg.Entries))
+				}
+			}
+		})
+	}
+}
+
+func sendWorkerDataChan(q *sendQueue) chan proto.Message { return q.ch }
+
+func sendWorkerDataScratch(q *sendQueue) []proto.Message { return q.batch }
+
+func sendWorkerHeartbeatChan(q *sendQueue) chan proto.Message { return q.hbCh }
+
+func sendWorkerHeartbeatScratch(q *sendQueue) []proto.Message { return q.hbBatch }
 
 // TestSendWorker_AllWaitingHeartbeatsBetweenDataFrames holds the first of
 // three data frames of one batch in its write and queues more heartbeats than

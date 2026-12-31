@@ -19,7 +19,7 @@ import (
 	"time"
 )
 
-// panickingCollector panics on every method. It stands in for an embedder's
+// panickingCollector panics on the five methods below. It stands in for an embedder's
 // metrics backend that fails on a closed registry, a full buffer, or a nil
 // map — ordinary bugs a library must survive.
 type panickingCollector struct{ NoOpMetricsCollector }
@@ -33,13 +33,12 @@ func (panickingCollector) IncWriteBytes(int64)              { panic("metrics bac
 func (panickingCollector) ObserveSendLatency(time.Duration) { panic("metrics backend exploded") }
 
 // TestSafeMetricsCollector_ContainsPanics pins the barrier that keeps an
-// embedder bug from deadlocking the host.
+// embedder bug from unwinding an engine worker.
 //
-// The engine calls the collector between node.raftMu.Lock() and a plain
-// node.raftMu.Unlock() in the step and commit workers. A panic escaping there
-// leaves raftMu held forever; the worker's recover-and-restart loop then
-// blocks on it, and with it every shard that worker owns and Host.Close. The
-// symptom is a hung process with no error anywhere.
+// The step and commit workers call the collector on their own goroutines,
+// outside node.raftMu. A panic escaping there would unwind the worker, which
+// the engine then has to recover and restart, each time the metrics
+// backend fails.
 //
 // The test asserts the wrapper swallows the panic AND records it, so a broken
 // backend is visible rather than merely survived.
@@ -50,7 +49,7 @@ func TestSafeMetricsCollector_ContainsPanics(t *testing.T) {
 		t.Fatalf("newSafeMetricsCollector returned %T, want *safeMetricsCollector", wrapped)
 	}
 
-	// Each of these would take the host down if the panic escaped.
+	// Each of these would unwind its caller if the panic escaped.
 	safe.ObserveProposalBatchSize(1, 10)
 	safe.IncElection(1)
 	safe.RegisterShard(1)

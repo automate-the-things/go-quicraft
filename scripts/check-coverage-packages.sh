@@ -10,8 +10,9 @@ if [ ! -s "$profile" ]; then
 	echo "FAIL: coverage profile $profile is missing or empty"
 	exit 1
 fi
+# Digits with at most one point, as awk reads a number: 90. and .5 are numbers.
 case "$min" in
-	'' | *[!0-9.]*)
+	'' | . | *[!0-9.]* | *.*.*)
 		echo "FAIL: minimum '$min' is not a number"
 		exit 1
 		;;

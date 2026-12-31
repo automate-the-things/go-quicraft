@@ -18,6 +18,7 @@ package waldb
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
 	"syscall"
 	"testing"
@@ -82,8 +83,25 @@ func TestPlatformDiskUsage_MissingDirectory(t *testing.T) {
 // override measures the real filesystem: the statfs-backed default against a
 // real directory, which every mocked monitor test bypasses.
 func TestDiskMonitor_DefaultUsageFunc(t *testing.T) {
-	dm := NewDiskMonitor(t.TempDir(), 1<<62)
-	if _, err := dm.diskUsage(dm.dir); err != nil {
+	dir := t.TempDir()
+	// A new tmpfs has no block in use until a file holds data.
+	if err := os.WriteFile(filepath.Join(dir, "data"), make([]byte, 64<<10), 0o600); err != nil {
+		t.Fatalf("write a file to measure: %v", err)
+	}
+	dm := NewDiskMonitor(dir, 1<<62)
+	used, err := dm.diskUsage(dm.dir)
+	if err != nil {
 		t.Fatalf("default usage func: %v", err)
+	}
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(dir, &st); err != nil {
+		t.Fatalf("statfs %s: %v", dir, err)
+	}
+	unit := uint64(st.Frsize)
+	if unit == 0 {
+		unit = uint64(st.Bsize)
+	}
+	if total := st.Blocks * unit; used == 0 || used > total {
+		t.Fatalf("default usage = %d bytes, want above 0 and at most the filesystem's %d", used, total)
 	}
 }

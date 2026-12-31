@@ -50,10 +50,10 @@ func (r *recordingDeliverer) RequestSnapshotRecovery(_, _ uint64, _ *engine.Node
 // cluster node could manufacture a false quorum with another member's
 // ReplicateResp/RequestVoteResp.
 //
-// The senderAuthorized closure is per inbound CONNECTION: it answers for the
+// The transport.PeerAuth is per inbound CONNECTION: it answers for the
 // leaf certificate of the peer that opened it. The forger therefore holds its
 // OWN certificate, which is what an authenticated-but-compromised cluster node
-// has. A closure that answers true for the victim's address models an attacker
+// has. A peer that presents the victim's node identity models an attacker
 // in possession of the victim's private key, which no receive-side check can
 // defend against and which would make this test vacuous.
 func TestHostMessageHandler_HandleMessage_ForgedFromDropped(t *testing.T) {

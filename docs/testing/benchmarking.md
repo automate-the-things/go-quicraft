@@ -181,7 +181,8 @@ the ±2–3% a clock-pinned machine gives.
 ## Running in CI
 
 The harness runs unattended: no prompts, no TTY, and with `PERF_HOST` unset no
-ssh. Everything it writes is under `build/`; results stay in
+ssh. `bench-compare` writes only under `build/` (`bench-baseline` also writes its
+file under `test/performance/baselines/`); results stay in
 `build/bench-compare/`, and the baseline worktree and test binaries are removed
 on every exit path. No workflow in `.github/workflows/` runs `bench-compare`.
 The `bench` job of `batch.yml`, started by hand, runs the `./pkg/...`
@@ -243,7 +244,14 @@ systems too. Leave it unset for all of them.
 cannot be interpreted. `make perf-remote` stages the tree on the target, runs
 `capture-env.sh` there to record `env.json`, runs the suite in Docker, fetches
 results into `test/performance/profiles/<profile>/`, and regenerates that
-profile's documents. The run is detached; `make perf-remote-status` reattaches.
+profile's documents. The suite is detached on the target, while
+`make perf-remote` follows its log. If that session drops, the run continues:
+check it with `make perf-remote-status PERF_HOST=… PERF_PROFILE=…`, which prints
+the end of its log and lists its results. Then run
+`PERF_HOST=… PERF_PROFILE=… test/performance/run-remote.sh` with `wait`, `rc`,
+`fetch` and `generate` in turn (set `PERF_SYSTEMS` for `generate` if the run was
+narrowed). `rc` fails if the suite failed; `make perf-remote` stops there too and
+leaves the local profile unchanged.
 
 Inside a profile, `<system>.md` and `charts/` are generated, while
 `analysis.md` is hand-written and never touched by a tool. Generation refuses

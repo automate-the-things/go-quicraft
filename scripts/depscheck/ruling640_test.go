@@ -11,7 +11,8 @@ import (
 	"testing"
 )
 
-// Tests for -base, -vuln and -bump using fake git, govulncheck and go get over the testdata fixtures.
+// Tests for -base, -vuln and -bump using fake git, govulncheck and go get over testdata or temporary
+// modules; TestGitBase and TestPackageDir run the real git and go.
 
 // fakeBase answers GoModAt from memory.
 type fakeBase struct {
@@ -382,7 +383,7 @@ func TestBump(t *testing.T) {
 		assert.NotContains(t, stdout, "bumped")
 	})
 	t.Run("a vulnerable indirect requirement with a fix is bumped", func(t *testing.T) {
-		// testdata/pass has no lag past the 7-day window: without the scan
+		// testdata/vulnbump has no lag past the 7-day window: without the scan
 		// the bump would move nothing and the deps-check after it would
 		// fail on the vulnerable // indirect line.
 		edit := &fakeEditor{}
@@ -517,7 +518,6 @@ func (g *graphEditor) Tidy(dir string) error {
 	return nil
 }
 
-// behindFinding is a bumpable lag of the go.mod require of path.
 // goModRequires reads the require versions of dir/go.mod.
 func goModRequires(dir string) (map[string]string, error) {
 	file := filepath.Join(dir, "go.mod")
@@ -538,6 +538,7 @@ func goModRequires(dir string) (map[string]string, error) {
 	return out, nil
 }
 
+// behindFinding is a bumpable lag of the go.mod require of path.
 func behindFinding(dir, path, version, latest string) finding {
 	return finding{
 		Dep:    dependency{Kind: kindRequire, Module: path, Path: path, Version: version, File: filepath.Join(dir, "go.mod"), Line: 1},
@@ -582,7 +583,7 @@ func TestBumpFixBelowSelectionStillApplies(t *testing.T) {
 }
 
 func TestBumpTidiesLocalReplaceDependents(t *testing.T) {
-	// root/dep replaces example.com/root with ../, so none of its own
+	// root/dep replaces example.com/m with ../, so none of its own
 	// requirements is a bump candidate; the root bump still raises its
 	// floors, so it is tidied after the root moved, and only then.
 	newPair := func(t *testing.T) (string, string) {
@@ -653,10 +654,10 @@ func TestRequiredModules(t *testing.T) {
 	assert.Error(t, err)
 }
 
-// TestScanDir: a module scan runs in a package directory of the module,
+// TestPackageDir: a module scan runs in a package directory of the module,
 // because govulncheck -scan module takes no pattern and fails with "no Go
 // files" in a root that has none.
-func TestScanDir(t *testing.T) {
+func TestPackageDir(t *testing.T) {
 	if _, err := exec.LookPath("go"); err != nil {
 		t.Skip("no go command")
 	}
@@ -692,7 +693,7 @@ func TestScanDir(t *testing.T) {
 			write(t, root, tc.files)
 			t.Setenv("GOFLAGS", "-mod=mod")
 			t.Setenv("GOWORK", "off")
-			got, err := scanDir("go", tc.tags, root)
+			got, _, err := packageDir("go", tc.tags, root)
 			require.NoError(t, err)
 			want, err := filepath.EvalSymlinks(filepath.Join(root, tc.want))
 			require.NoError(t, err)
@@ -702,6 +703,6 @@ func TestScanDir(t *testing.T) {
 		})
 	}
 
-	_, err := scanDir("go", "", filepath.Join(t.TempDir(), "missing"))
+	_, _, err := packageDir("go", "", filepath.Join(t.TempDir(), "missing"))
 	assert.Error(t, err)
 }
