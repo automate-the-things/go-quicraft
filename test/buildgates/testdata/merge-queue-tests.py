@@ -31,7 +31,7 @@ AUTOMERGE = os.path.join(HERE, "..", "..", "..", ".github", "workflows", "autome
 failures = []
 # v1.90.0: the exact text before a light job's hosted runner.
 LIGHT = ("github.server_url == 'https://github.com' && vars.CI_RUNNER_POOL == 'balanced' && "
-         "(github.event_name == 'merge_group' || github.event_name == 'push' && github.ref == 'refs/heads/main' || "
+         "(github.event_name == 'push' && github.ref == 'refs/heads/main' || "
          "github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && "
          "contains(fromJSON('[\"light\",\"bigdisk\",\"bigdisk-docker\"]'), vars.CI_LIGHT_RUNNER) && "
          "fromJSON(format('[\"self-hosted\",\"linux\",\"x64\",\"{0}\",\"pr-tier\"]', vars.CI_LIGHT_RUNNER)) || ")
