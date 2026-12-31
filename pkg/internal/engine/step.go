@@ -39,9 +39,10 @@ import (
 // some refusals, and Replicate once the leader's term and vote are durable).
 // The update's other messages (VoteResp, HeartbeatResp, etc.) are
 // deferred here and sent by the commit worker after successful persist.
-// Messages produced after the update was handed out leave separately, through
-// Peer.DrainFreeOrderMessages, which can also release a HeartbeatResp early
-// when nothing the reply depends on changed or is unpersisted.
+// Of the messages produced after the update was handed out, only free-order
+// messages leave early, through Peer.DrainFreeOrderMessages, which can also
+// release a HeartbeatResp when nothing the reply depends on changed or is
+// unpersisted. The others wait in the peer for a later update.
 type commitItem struct {
 	update      proto.Update
 	node        *Node
