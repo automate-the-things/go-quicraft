@@ -61,7 +61,7 @@ func TestPendingAddress_FollowsTheLog(t *testing.T) {
 
 	l.append([]proto.Entry{addNodeEntry(t, 1, 1, 4, "spki:4"), addressEntry(t, 2, 1, 5, "a5")})
 	p.PublishPendingConfig()
-	both := map[uint64]PendingAddress{4: {"addr", 1}, 5: {"a5", 2}}
+	both := map[uint64]PendingAddress{4: {Address: "addr", Index: 1}, 5: {Address: "a5", Index: 2}}
 	v.require(1, both, "after two adds, one without an identity")
 	if _, ok := p.PendingMemberIdentity(5); ok {
 		t.Fatal("an add without an identity is reported as a pending identity")
@@ -77,7 +77,7 @@ func TestPendingAddress_FollowsTheLog(t *testing.T) {
 
 	l.append([]proto.Entry{addressEntry(t, 5, 1, 5, "b5")})
 	p.PublishPendingConfig()
-	v.require(2, map[uint64]PendingAddress{4: {"addr", 1}, 5: {"b5", 5}}, "after a second add of replica 5")
+	v.require(2, map[uint64]PendingAddress{4: {Address: "addr", Index: 1}, 5: {Address: "b5", Index: 5}}, "after a second add of replica 5")
 
 	replaceTail(t, l, 4, 1, proto.Entry{Index: 5, Term: 2, Type: proto.EntryNormal})
 	p.PublishPendingConfig()
@@ -85,7 +85,7 @@ func TestPendingAddress_FollowsTheLog(t *testing.T) {
 
 	replaceTail(t, l, 1, 1, proto.Entry{Index: 2, Term: 3, Type: proto.EntryNormal})
 	p.PublishPendingConfig()
-	v.require(4, map[uint64]PendingAddress{4: {"addr", 1}}, "after the first add was replaced")
+	v.require(4, map[uint64]PendingAddress{4: {Address: "addr", Index: 1}}, "after the first add was replaced")
 
 	l.restore(proto.Snapshot{Index: 10, Term: 3, Membership: threeNodeMembership()})
 	p.PublishPendingConfig()
@@ -101,11 +101,11 @@ func TestPendingAddress_LeavesAtTheFold(t *testing.T) {
 	p.r.log.append([]proto.Entry{addressEntry(t, 1, 1, 4, "a4"), addressEntry(t, 2, 1, 5, "a5")})
 	p.r.log.commitTo(2)
 	p.PublishPendingConfig()
-	v.require(1, map[uint64]PendingAddress{4: {"a4", 1}, 5: {"a5", 2}}, "committed and not folded")
+	v.require(1, map[uint64]PendingAddress{4: {Address: "a4", Index: 1}, 5: {Address: "a5", Index: 2}}, "committed and not folded")
 
 	p.membership.configChangeID = 1
 	p.PublishPendingConfig()
-	v.require(2, map[uint64]PendingAddress{5: {"a5", 2}}, "after the first add was applied")
+	v.require(2, map[uint64]PendingAddress{5: {Address: "a5", Index: 2}}, "after the first add was applied")
 
 	p.configFoldedThrough = 2
 	p.PublishPendingConfig()
@@ -122,7 +122,7 @@ func TestPendingAddress_ReportsTheRecoveredTail(t *testing.T) {
 	p := newTestPeerWithLog(t, testConfig(), entries, proto.State{Term: 1, Commit: 1}, threeNodeMembership())
 	v := followAddresses(t, p)
 	p.PublishPendingConfig()
-	v.require(1, map[uint64]PendingAddress{4: {"a4", 2}}, "after the restart")
+	v.require(1, map[uint64]PendingAddress{4: {Address: "a4", Index: 2}}, "after the restart")
 }
 
 // TestPendingAddress_InitialMembership checks that the bootstrap entry gives the
@@ -141,11 +141,51 @@ func TestPendingAddress_InitialMembership(t *testing.T) {
 	}
 	p.r.log.append([]proto.Entry{entry})
 	p.PublishPendingConfig()
-	v.require(1, map[uint64]PendingAddress{1: {"a1", 1}, 2: {"a2", 1}, 3: {"a3", 1}}, "with the bootstrap entry")
+	v.require(1, map[uint64]PendingAddress{1: {Address: "a1", Index: 1}, 2: {Address: "a2", Index: 1}, 3: {Address: "a3", Index: 1}}, "with the bootstrap entry")
 }
 
 // TestPendingAddress_ReportedBeforeMessages checks every way a message leaves
 // the Peer: the address must have been reported when it returns.
+// TestPendingAddress_CarriesTheProposalKey checks that the view names the
+// proposal of each entry, and that an entry of another proposal at the same
+// index and address is a change.
+func TestPendingAddress_CarriesTheProposalKey(t *testing.T) {
+	withKey := func(e proto.Entry, key uint64) proto.Entry {
+		e.Key = key
+		return e
+	}
+	t.Run("proposal", func(t *testing.T) {
+		p := newTestPeer(t, testConfig(), proto.State{Term: 1}, threeNodeMembership())
+		v := followAddresses(t, p)
+		p.r.log.append([]proto.Entry{withKey(addressEntry(t, 1, 1, 4, "a4"), 71)})
+		p.PublishPendingConfig()
+		v.require(1, map[uint64]PendingAddress{4: {Address: "a4", Index: 1, Key: 71}}, "with the first proposal")
+
+		replaceTail(t, p.r.log, 0, 0, withKey(addressEntry(t, 1, 2, 4, "a4"), 72))
+		p.PublishPendingConfig()
+		v.require(2, map[uint64]PendingAddress{4: {Address: "a4", Index: 1, Key: 72}}, "with the second in its place")
+	})
+	t.Run("bootstrap entry", func(t *testing.T) {
+		entry, err := BuildInitialMembershipEntry(proto.Membership{Addresses: map[uint64]string{1: "a1", 2: "a2"}})
+		if err != nil {
+			t.Fatalf("BuildInitialMembershipEntry: %v", err)
+		}
+		if entry.Key != 0 {
+			t.Fatalf("the bootstrap entry has the key %d, want none", entry.Key)
+		}
+		// The second key only shows that the view takes the key of the entry.
+		for _, key := range []uint64{entry.Key, 73} {
+			p := newTestPeer(t, testConfig(), proto.State{Term: 1}, proto.Membership{})
+			v := followAddresses(t, p)
+			p.r.log.append([]proto.Entry{withKey(entry, key)})
+			p.PublishPendingConfig()
+			v.require(1, map[uint64]PendingAddress{
+				1: {Address: "a1", Index: 1, Key: key}, 2: {Address: "a2", Index: 1, Key: key},
+			}, "with the bootstrap entry")
+		}
+	})
+}
+
 func TestPendingAddress_ReportedBeforeMessages(t *testing.T) {
 	for name, send := range map[string]func(p *Peer) error{
 		"DrainMessages":          func(p *Peer) error { p.DrainMessages(); return nil },
@@ -165,7 +205,7 @@ func TestPendingAddress_ReportedBeforeMessages(t *testing.T) {
 			if err := send(p); err != nil {
 				t.Fatal(err)
 			}
-			v.require(1, map[uint64]PendingAddress{4: {"a4", 2}}, "after "+name)
+			v.require(1, map[uint64]PendingAddress{4: {Address: "a4", Index: 2}}, "after "+name)
 		})
 	}
 }

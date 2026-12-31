@@ -328,7 +328,7 @@ func TestAddressOwner_ChainOfThreeFailsInAnyOrder(t *testing.T) {
 	for _, order := range [][3]int{{0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0}} {
 		var recs [3]*speculativeAddress
 		for i, addr := range addrs {
-			rec, err := h.preRegisterAddress(ns, ns.peer, proto.ConfigChange{Type: proto.AddNonVoting, ReplicaID: 2, Address: addr})
+			rec, err := h.preRegisterAddress(ns, ns.peer, proto.ConfigChange{Type: proto.AddNonVoting, ReplicaID: 2, Address: addr}, nextRequestKey())
 			if err != nil {
 				t.Fatalf("preRegisterAddress: %v", err)
 			}

@@ -217,13 +217,18 @@ type pendingAdd struct {
 	// address is the network address the entry gives the replica. An add
 	// without an identity has one too; the receive gate ignores that add.
 	address string
-	remove  bool
+	// key is the proposal key of the entry.
+	key    uint64
+	remove bool
 }
 
-// PendingAddress is the address the log entry at Index gives a replica.
+// PendingAddress is the address the log entry at Index gives a replica. Key is
+// the proposal key of that entry, the same on every replica and after a
+// restart; zero when no proposal has the entry, as for the bootstrap entry.
 type PendingAddress struct {
 	Address string
 	Index   uint64
+	Key     uint64
 }
 
 // pendingView is the pending configuration resolved above an applied
@@ -275,7 +280,7 @@ func (l *raftLog) noteConfigChanges(entries []proto.Entry) (found bool) {
 			}
 			switch cc.Type {
 			case proto.AddNode, proto.AddNonVoting, proto.AddWitness:
-				l.recordPendingAdd(cc.ReplicaID, cc.NodeIdentity, cc.Address, e.Index)
+				l.recordPendingAdd(cc.ReplicaID, cc.NodeIdentity, cc.Address, e)
 			case proto.RemoveNode:
 				l.recordPendingRemoval(cc.ReplicaID, e.Index)
 			}
@@ -295,7 +300,7 @@ func (l *raftLog) noteConfigChanges(entries []proto.Entry) (found bool) {
 			// entry applied.
 			for _, role := range []map[uint64]string{ms.Addresses, ms.Observers, ms.Witnesses} {
 				for id, address := range role {
-					l.recordPendingAdd(id, ms.Identities[id], address, e.Index)
+					l.recordPendingAdd(id, ms.Identities[id], address, e)
 				}
 			}
 		}
@@ -303,16 +308,17 @@ func (l *raftLog) noteConfigChanges(entries []proto.Entry) (found bool) {
 	return found
 }
 
-// recordPendingAdd records that the entry at index adds replicaID with identity
-// at address. An add with neither has nothing to publish.
-func (l *raftLog) recordPendingAdd(replicaID uint64, identity, address string, index uint64) {
+// recordPendingAdd records that the entry e adds replicaID with identity at
+// address. An add with neither has nothing to publish.
+func (l *raftLog) recordPendingAdd(replicaID uint64, identity, address string, e *proto.Entry) {
 	if identity == "" && address == "" {
 		return
 	}
 	if l.pendingAdds == nil {
 		l.pendingAdds = make(map[uint64][]pendingAdd)
 	}
-	l.pendingAdds[index] = append(l.pendingAdds[index], pendingAdd{replicaID: replicaID, identity: identity, address: address})
+	l.pendingAdds[e.Index] = append(l.pendingAdds[e.Index],
+		pendingAdd{replicaID: replicaID, identity: identity, address: address, key: e.Key})
 	l.pendingVersion++
 }
 
@@ -404,7 +410,7 @@ func (l *raftLog) pendingIdentities(applied uint64) *pendingView {
 				if view.addresses == nil {
 					view.addresses = make(map[uint64]PendingAddress)
 				}
-				view.addresses[change.replicaID] = PendingAddress{Address: change.address, Index: at}
+				view.addresses[change.replicaID] = PendingAddress{Address: change.address, Index: at, Key: change.key}
 			}
 			if change.identity == "" {
 				continue
