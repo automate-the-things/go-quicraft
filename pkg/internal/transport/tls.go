@@ -217,7 +217,7 @@ func buildMTLSTLS(mtls *MTLSConfig, checker *revocation.Checker) (*tlsPair, erro
 	//
 	// Which groups is build-dependent, because X25519 is not FIPS 140-3
 	// approved: a list holding nothing else fails every intra-cluster
-	// handshake with `tls: no supported elliptic curves for ECDHE` under
+	// handshake with `tls: no supported key exchange methods (CurveIDs)` under
 	// GODEBUG=fips140=on as well as =only. A `-tags fips` build offers
 	// SecP256r1MLKEM768, P-256 and P-384 and compiles every X25519 group out
 	// (tls_curves_fips.go); a standard build offers X25519MLKEM768 first and

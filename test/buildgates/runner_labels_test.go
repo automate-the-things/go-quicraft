@@ -29,7 +29,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// runnerLabelsTests is the preflight step `Runner labels (ruling 633)`'s own
+// runnerLabelsTests is the preflight step `Runner labels`'s own
 // test, from the CI template: it reads the step's python out of ci.yml, runs
 // its permitted and forbidden cases, and reads every job's runs-on in ci.yml
 // with the step's own reader.
@@ -321,10 +321,10 @@ func TestPreflightHasNoRunnerTemplateTestsStep(t *testing.T) {
 	}
 }
 
-// TestRunnerTemplateScripts runs, with the arguments the removed preflight
-// Runner template tests step gave them, the template test scripts that have
-// no Go wrapper of their own (runner-labels, runner-select and row-job have
-// theirs). It skips where python3 is absent, unless CI_REQUIRE_PYTHON3=1 is
+// TestRunnerTemplateScripts runs the template test scripts listed in cases,
+// each with its arguments (runner-labels, runner-select and row-job have Go
+// wrappers of their own). It skips where python3 is absent,
+// unless CI_REQUIRE_PYTHON3=1 is
 // set: then a missing python3 fails the test (ci-template v1.78). ci.yml's
 // template-harness job sets it on a hosted runner, so CI never passes on a
 // skip.
@@ -439,7 +439,8 @@ func workflowJSON(t *testing.T, path string) string {
 
 // TestTemplateHarnessJobRequiresPython3 pins ci.yml's template-harness job:
 // ci-template v1.78's job on a hosted ubuntu-latest runner, or on the light
-// pool when one is named (v1.90.0), with CI_REQUIRE_PYTHON3=1, running every python3 wrapper through
+// pool when one is named (v1.90.0), with CI_REQUIRE_PYTHON3=1, running the
+// wrappers that skip without python3 through
 // TEMPLATE_HARNESS_TEST, so the scripts never pass CI on a skip; CI Gate needs
 // it and checks it as code.
 func TestTemplateHarnessJobRequiresPython3(t *testing.T) {
