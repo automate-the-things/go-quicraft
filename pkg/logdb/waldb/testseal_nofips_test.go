@@ -21,8 +21,10 @@ import (
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/fips140"
 	"encoding/binary"
 	"fmt"
+	"strings"
 	"testing"
 
 	"golang.org/x/crypto/chacha20poly1305"
@@ -60,16 +62,25 @@ func openChaChaFrame(key []byte, epoch uint64, frame, callerContext []byte) ([]b
 // TestOpenChaChaFrame_RefusesAnotherCipher seals one plaintext twice under one
 // key, nonce, header and context. Only the frame ChaCha20-Poly1305 sealed may
 // open; the AES-256-GCM one carries the same header and must be reported.
-// A process in FIPS mode may refuse both ciphers of this fixture: the first is
-// not approved, and the second takes a nonce from its caller. The refusal the
-// barrier owes there is asserted by the tests that create one.
+// In FIPS 140-only mode the library refuses ChaCha20-Poly1305, and the test
+// asserts that openChaChaFrame returns that refusal for a well-formed frame. The
+// zeroed frame would fail authentication too, so the text of the error is what
+// tells the two apart. The AES-GCM half takes a nonce from its caller, which
+// that mode does not allow either, and is not reached there. In every other
+// mode, FIPS mode without enforcement included, the test runs in full.
 func TestOpenChaChaFrame_RefusesAnotherCipher(t *testing.T) {
-	if seal.FIPSEnabled() {
-		t.Skip("ChaCha20-Poly1305 is not FIPS approved: the fixture cannot seal with it in FIPS mode")
-	}
 	const epoch = 7
 	key := bytes.Repeat([]byte{0x42}, chacha20poly1305.KeySize)
 	callerContext, plaintext := []byte("position"), []byte("what was written")
+	if fips140.Enforced() {
+		frame := append(binary.BigEndian.AppendUint64(nil, epoch), byte(seal.AlgChaCha20Poly1305))
+		frame = append(frame, make([]byte, chacha20poly1305.NonceSize+chacha20poly1305.Overhead)...)
+		_, err := openChaChaFrame(key, epoch, frame, callerContext)
+		if err == nil || !strings.Contains(err.Error(), "FIPS 140-only mode") {
+			t.Fatalf("openChaChaFrame in FIPS 140-only mode: %v, want the cipher refused", err)
+		}
+		return
+	}
 	sealWith := func(aead cipher.AEAD) []byte {
 		nonce := bytes.Repeat([]byte{0x24}, aead.NonceSize())
 		frame := append(binary.BigEndian.AppendUint64(nil, epoch), byte(seal.AlgChaCha20Poly1305))
