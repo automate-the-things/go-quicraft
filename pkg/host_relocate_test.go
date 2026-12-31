@@ -1341,6 +1341,115 @@ func TestRelocate_ReplicaDirIsOldRootRefused(t *testing.T) {
 	}
 }
 
+// TestRelocate_LinkAtEachLevel puts one link at each level of the new tree (the
+// DataDir, snapshots/ under the NodeHostDir, the shard directory, the replica
+// directory) and leads it to the old root, into it, through it and past it. The
+// new tree holds the recorded snapshot in every case. A move is refused when
+// the removal of the old root would take the new path away: also when the path
+// ends outside the old root but a name on the way to it is looked up inside.
+func TestRelocate_LinkAtEachLevel(t *testing.T) {
+	levels := []struct {
+		name string
+		link string // the link, below the test's directory
+		rest string // what the link stands for, below a copy of the tree
+	}{
+		{"DataDir", "new", ""},
+		{"Snapshots", "node/snapshots", ""},
+		{"ShardDir", "new/shard-1", "shard-1"},
+		{"ReplicaDir", "new/shard-1/shard-1/replica-1", "shard-1/shard-1/replica-1"},
+	}
+	leads := []struct {
+		name   string
+		target string // of the link, with rest appended
+		whole  bool   // target is taken without rest
+		// accepted is whether the move is made; atDataDir overrides it for a
+		// link at the DataDir.
+		accepted, atDataDir bool
+	}{
+		// A second name of the old root as the DataDir moves nothing, so there
+		// is no old directory to remove.
+		{name: "ToOldRoot", target: "old", whole: true, atDataDir: true},
+		{name: "ToOldRootByLinkInside", target: "old/self", whole: true, atDataDir: true},
+		{name: "IntoOldRoot", target: "old/inner"},
+		{name: "ThroughLinkInOldRoot", target: "old/out"},
+		{name: "ThroughChainOfLinks", target: "chain"},
+		{name: "ThroughParentOfOldRoot", target: "old/../apart"},
+		{name: "RelativeThroughOldRoot", target: "old/relative"},
+		{name: "PastOldRoot", target: "apart", accepted: true, atDataDir: true},
+		{name: "PastOldRootByChain", target: "outside", accepted: true, atDataDir: true},
+	}
+	for _, snapshot := range []bool{true, false} {
+		t.Run(fmt.Sprintf("snapshot=%t", snapshot), func(t *testing.T) {
+			root, d := newRelocateDirs(t)
+			old, apart := filepath.Join(root, "old"), filepath.Join(root, "apart")
+			seedRelocateReplica(t, d, old, snapshot)
+			if err := os.MkdirAll(engine.ReplicaSnapshotDir(
+				shardSnapshotBaseDir(d.node, old, relocateShard), relocateShard, relocateReplica), 0o750); err != nil {
+				t.Fatal(err)
+			}
+			copyTree(t, old, apart)
+			copyTree(t, apart, filepath.Join(old, "inner"))
+			for _, level := range levels {
+				// The old root holds the tree below each level too.
+				copyTree(t, filepath.Join(apart, filepath.FromSlash(level.rest)), old)
+			}
+			for name, target := range map[string]string{
+				"old/out":      apart,
+				"old/relative": "../apart",
+				"old/self":     old,
+				"chain":        filepath.Join(root, "hop"),
+				"hop":          "old/out",
+				"outside":      "apart",
+			} {
+				if err := os.Symlink(target, filepath.Join(root, name)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			h := newRelocateHost(t, d)
+			defer mustCloseHost(t, h)
+			_, recorded := relocateRecords(t, h)
+			for _, level := range levels {
+				for _, lead := range leads {
+					t.Run(level.name+"/"+lead.name, func(t *testing.T) {
+						link := filepath.Join(root, filepath.FromSlash(level.link))
+						for _, dir := range []string{filepath.Join(root, "new"), link} {
+							if err := os.RemoveAll(dir); err != nil {
+								t.Fatal(err)
+							}
+						}
+						if err := os.MkdirAll(filepath.Dir(link), 0o750); err != nil {
+							t.Fatal(err)
+						}
+						// Not filepath.Join: it would take the ".." out of the target.
+						target := root + "/" + lead.target
+						if level.rest != "" && !lead.whole {
+							target += "/" + level.rest
+						}
+						if err := os.Symlink(target, link); err != nil {
+							t.Fatal(err)
+						}
+						dataDir, accepted := filepath.Join(root, "new"), lead.accepted
+						switch level.name {
+						case "DataDir":
+							accepted = lead.atDataDir
+						case "Snapshots":
+							dataDir = ""
+						}
+						if !accepted {
+							assertRelocateRefused(t, h, dataDir)
+						} else if res, err := h.RelocateReplica(relocateShard, relocateReplica, dataDir); err != nil || !res.Changed {
+							t.Errorf("RelocateReplica = %+v, %v; want changed", res, err)
+						}
+					})
+					if err := h.logdb.RelocateNode(relocateShard, relocateReplica, old, recorded); err != nil {
+						t.Fatalf("restore the records: %v", err)
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestRelocate_LegacyNestedNodeHostDirsRefused(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
