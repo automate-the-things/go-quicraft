@@ -346,13 +346,23 @@ func (r *InMemRateLimiter) countedBytes() uint64 {
 	return maxSz
 }
 
+// BelowRelease reports whether sz is a size a limited replica is released
+// at: less than 70% of the limit, or nothing at all, which releases under any
+// limit, however small. It is the one definition of the release level: the
+// limiter applies it to the largest counted size, and a quiesced follower to
+// its own, to know when the leader needs no further report from it. Safe for
+// concurrent access.
+func (r *InMemRateLimiter) BelowRelease(sz uint64) bool {
+	return sz == 0 || sz < r.rl.maxSize*7/10
+}
+
 // limitedBy performs the raw threshold check on the largest counted size
 // with asymmetric thresholds (100% to become limited, 70% to become
 // unlimited).
 func (r *InMemRateLimiter) limitedBy(maxSz uint64) bool {
 	if r.limited {
-		// To exit rate limiting: require all sizes below 70%.
-		return maxSz >= r.rl.maxSize*7/10
+		// To exit rate limiting: require all sizes below the release level.
+		return !r.BelowRelease(maxSz)
 	}
 	// To enter rate limiting: any size above 100%.
 	return maxSz > r.rl.maxSize
