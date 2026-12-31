@@ -3,7 +3,7 @@
 #
 #   usage: scripts/reap-stale-ci-stacks.sh <prefix> [min-age-seconds]
 #
-# v9.2. An integration job's `if: always()` teardown runs only while the job process lives. When the host
+# v9.3. An integration job's `if: always()` teardown runs only while the job process lives. When the host
 # or its Docker daemon dies mid-job, the job is gone and so is its teardown: the
 # compose stack stays behind, exited, with its networks and volumes. Nothing
 # else removes them, so the first step of every integration job runs this.
@@ -58,7 +58,8 @@
 # removed by age like every other container named <prefix>... (below).
 # The run tags under a registry name go too, <registry>/<owner>/<name>: a job
 # that sets IMAGE_REGISTRY (ci-registry-login.sh) builds under that name. Any
-# other tag under a registry name stays.
+# other tag under a registry name stays, and all of them where
+# GITHUB_REPOSITORY does not name the owner.
 #
 # Stale: exited or dead and finished at least <min-age-seconds> ago, or
 # created and never started at least that long ago. A project with any
@@ -243,15 +244,15 @@ else
 fi
 # Under a registry name only this repository's owner is matched: another owner
 # may have a repository of the same name. By hand, without GITHUB_REPOSITORY,
-# the owner is not known and every owner's run tags are matched.
-owner='*'
+# the owner is not known and no tag under a registry name is matched.
+owner=''
 case ${GITHUB_REPOSITORY:-} in ?*/?*) owner=${GITHUB_REPOSITORY%%/*}; owner=${owner,,} ;; esac
 # is_run_tag <ref>: a name ci-image-once.sh gave one run, <image>-r<run>-<attempt>.
 is_run_tag() { [[ $1 =~ -r[0-9]+-[0-9]+$ ]]; }
 refs=
 if [ "${REAP_DRY_RUN:-0}" = 1 ] || image_lock; then
-  refs=$(dk images --filter "reference=${prefix}it" --filter "reference=*/$owner/${prefix}it" --format '{{.Repository}}:{{.Tag}}')
-  [ -z "$tc_repo" ] || refs+=" $(dk images --filter "reference=$tc_repo" --filter "reference=*/$owner/$tc_repo" --format '{{.Repository}}:{{.Tag}}')"
+  refs=$(dk images --filter "reference=${prefix}it" ${owner:+--filter "reference=*/$owner/${prefix}it"} --format '{{.Repository}}:{{.Tag}}')
+  [ -z "$tc_repo" ] || refs+=" $(dk images --filter "reference=$tc_repo" ${owner:+--filter "reference=*/$owner/$tc_repo"} --format '{{.Repository}}:{{.Tag}}')"
 else
   echo "keep  every ${prefix}it image (the image lock was not free within ${lock_wait}s)"
 fi
