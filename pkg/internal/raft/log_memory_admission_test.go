@@ -448,3 +448,69 @@ func TestQuiesce_CompactionBeforeFirstQuiescedReport(t *testing.T) {
 		t.Error("the leader still refuses after the follower compacted")
 	}
 }
+
+// TestQuiesce_FollowerBetweenReleaseAndLimitKeepsReporting pins that a
+// quiesced follower that reported a full log keeps reporting every election
+// timeout while it holds between the release level and its limit, which the
+// leader still refuses on, and reports once more when it falls below the
+// release level, so the leader admits on that report and not when an older
+// one expires.
+func TestQuiesce_FollowerBetweenReleaseAndLimitKeepsReporting(t *testing.T) {
+	leaderR, f, stored := newFullFollowerPair(t)
+	interval := f.electionTimeout
+
+	// Active: two reports of a full log, the leader limited past its debounce.
+	if n := carryReports(t, leaderR, f, 2*interval+1, (*raft).tickRateLimit); n != 2 {
+		t.Fatalf("a full follower sent %d reports in two intervals, want 2", n)
+	}
+	leaderR.quiesce.active = true
+	f.quiesce.active = true
+
+	for _, held := range []uint64{1000, 800, 700} { // the limit, between, the release level
+		stored.Store(held)
+		if n := carryReports(t, leaderR, f, 3*interval, f.tickFunc); n != 3 {
+			t.Fatalf("a quiesced follower holding %d of 1000 bytes sent %d reports in three intervals, want 3", held, n)
+		}
+		if !leaderR.rl.IsLimited() {
+			t.Fatalf("the leader admits proposals while a follower holds %d of 1000 bytes", held)
+		}
+	}
+
+	stored.Store(699)
+	if n := carryReports(t, leaderR, f, interval, f.tickFunc); n != 1 {
+		t.Fatalf("a quiesced follower that fell below the release level sent %d reports, want one", n)
+	}
+	leaderR.tickFunc(leaderR)
+	if leaderR.rl.IsLimited() {
+		t.Fatal("the leader still refuses after the follower reported less than the release level")
+	}
+	if n := carryReports(t, leaderR, f, 3*interval, f.tickFunc); n != 0 {
+		t.Fatalf("a quiesced follower below the release level sent %d more reports, want none", n)
+	}
+}
+
+// TestQuiesce_OneByteLimitReportsEnd pins that a quiesced follower with a
+// limit so small that its release level is zero bytes stops reporting once it
+// holds nothing: the limiter admits at once then, so nothing is owed.
+func TestQuiesce_OneByteLimitReportsEnd(t *testing.T) {
+	f := newTestRaftRateLimited(2, 1)
+	f.becomeFollower(1, 1)
+	var stored atomic.Uint64
+	stored.Store(100)
+	f.rl.SetStoredSource(stored.Load)
+	f.quiesce.active = true
+	reports := func() int {
+		for range 3 * f.electionTimeout {
+			f.tickFunc(f)
+		}
+		return len(collectMessages(f, proto.RateLimit))
+	}
+	if n := reports(); n != 3 {
+		t.Fatalf("a quiesced full follower sent %d reports in three intervals, want 3", n)
+	}
+	f.drainMessages()
+	stored.Store(0)
+	if n := reports(); n != 1 {
+		t.Fatalf("a quiesced follower that holds nothing sent %d reports, want one", n)
+	}
+}
