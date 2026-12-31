@@ -22,9 +22,9 @@ import (
 	"github.com/jeremyhahn/go-quicraft/pkg/seal"
 )
 
-// newTestSealStrategy returns a passphrase sealing strategy with the cheapest
-// KDF this build supports, so tests do not each hard-code one that a FIPS build
-// cannot compile.
+// newTestSealStrategy returns a passphrase sealing strategy with a KDF this
+// build supports, so tests do not each hard-code one that a FIPS build cannot
+// run.
 //
 // Argon2id here. A binary built with -tags fips has no Argon2id DERIVER — it is
 // behind //go:build !fips in pkg/seal — so this constructor, which exists in

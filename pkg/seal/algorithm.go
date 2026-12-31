@@ -28,18 +28,18 @@ import (
 // Values are single-byte identifiers, and one is embedded in every barrier
 // ciphertext header.
 //
-// That byte does NOT select the cipher, and must not be made to. It is
-// UNAUTHENTICATED — it sits outside the AEAD tag and outside the AAD — so a
+// That byte does not select the cipher, and must not be made to. It is
+// unauthenticated — it sits outside the AEAD tag and outside the AAD — so a
 // decryptor that honoured it would be honouring an attacker-chosen algorithm
 // identifier, i.e. a downgrade oracle: flip the byte, and a reader picks a
 // different primitive for a key derived for another one. Barrier.Decrypt
-// therefore selects the AEAD from the AUTHENTICATED epoch (the epoch's DEK
+// therefore selects the AEAD from the authenticated epoch (the epoch's DEK
 // determines the primitive) and uses the header byte only to cross-check the
 // nonce width, rejecting any value whose nonce size disagrees with the active
 // cipher — see Barrier.decryptLocked. The identifier's real jobs are forensic
 // (identifying data on disk) and derivational (an HKDFV2 domain separator);
 // runtime negotiation is not one of them, and a deployment is expected to use
-// ONE algorithm for the life of its data (see SealedRootKey.Algorithm).
+// one algorithm for the life of its data (see SealedRootKey.Algorithm).
 type SymmetricAlgorithm byte
 
 const (
@@ -55,11 +55,11 @@ const (
 	// AlgChaCha20Poly1305 selects ChaCha20-Poly1305: 32-byte key, 12-byte nonce.
 	// Preferred on hardware without AES-NI acceleration.
 	//
-	// NOT AVAILABLE IN A FIPS BUILD. ChaCha20-Poly1305 is not FIPS-approved, so
+	// Not available in a FIPS build. ChaCha20-Poly1305 is not FIPS-approved, so
 	// the implementation lives in algorithm_chacha.go behind //go:build !fips and
 	// is not registered when the binary is built with -tags fips: Valid() reports
 	// false and newAEADForAlgorithm returns ErrUnsupportedAlgorithm. The
-	// identifier itself is retained in every build because it is a WIRE value
+	// identifier itself is retained in every build because it is a wire value
 	// that appears in the header of data already on disk. In a FIPS build
 	// String() returns unknown(0x04) for it, because the name comes from the
 	// registry.
@@ -68,7 +68,7 @@ const (
 	// AlgXChaCha20Poly1305 selects XChaCha20-Poly1305: 32-byte key, 24-byte nonce.
 	// The extended 192-bit nonce eliminates nonce-collision risk for large key volumes.
 	//
-	// NOT AVAILABLE IN A FIPS BUILD, for the same reason and by the same
+	// Not available in a FIPS build, for the same reason and by the same
 	// mechanism as AlgChaCha20Poly1305.
 	AlgXChaCha20Poly1305 SymmetricAlgorithm = 0x05
 )
@@ -91,7 +91,7 @@ var (
 )
 
 // AEAD per-invocation plaintext ceilings. Exceeding one of these does not
-// return an error from the underlying implementation — it PANICS inside
+// return an error from the underlying implementation — it panics inside
 // crypto/cipher or x/crypto — so the barrier has to reject the message before
 // it reaches Seal. See SymmetricAlgorithm.MaxPlaintextSize.
 const (
@@ -103,7 +103,7 @@ const (
 
 // algorithmParams holds the static parameters for a SymmetricAlgorithm.
 //
-// nonceSize is the nonce width the WIRE FORMAT carries, which is not always
+// nonceSize is the nonce width the wire format carries, which is not always
 // what the constructed cipher.AEAD reports. An AES-GCM AEAD built by newAESGCM
 // generates its own nonce and prepends it to its own Seal output, so it reports
 // NonceSize() == 0 and folds those 12 bytes into Overhead(); the frame still
@@ -122,7 +122,7 @@ type algorithmParams struct {
 // algorithmRegistry maps algorithm identifiers to their parameters and
 // constructor functions for O(1) dispatch in newAEADForAlgorithm.
 //
-// It holds ONLY FIPS-approved algorithms. The ChaCha20 family is added by the
+// It holds only FIPS-approved algorithms. The ChaCha20 family is added by the
 // init in algorithm_chacha.go, which is compiled only when the fips build tag
 // is absent, so a FIPS build has no way to reach a non-approved AEAD: the
 // registry is the single lookup every constructor, key-size check and
@@ -166,7 +166,7 @@ func (a SymmetricAlgorithm) KeySize() int {
 // FIPS build, the ChaCha20 family, which is not registered there.
 //
 // For AES-GCM this is the width of the nonce the FIPS module generates and
-// prepends to the ciphertext; it is deliberately NOT the same as the
+// prepends to the ciphertext; it is deliberately not the same as the
 // cipher.AEAD.NonceSize() of the AEAD returned by newAEADForAlgorithm, which is
 // zero because that AEAD accepts no caller nonce. See algorithmParams.
 func (a SymmetricAlgorithm) NonceSize() int {
@@ -177,11 +177,11 @@ func (a SymmetricAlgorithm) NonceSize() int {
 }
 
 // MaxPlaintextSize returns the largest plaintext, in bytes, that this algorithm
-// may seal in a SINGLE invocation. Returns 0 for unrecognised identifiers.
+// may seal in a single invocation. Returns 0 for unrecognised identifiers.
 //
 // This is a hard limit of the construction, not a policy: GCM's block counter
 // is 32 bits, and x/crypto's ChaCha20-Poly1305 reuses a 32-bit counter for both
-// nonce widths. Both implementations answer an over-long message with a PANIC
+// nonce widths. Both implementations answer an over-long message with a panic
 // rather than an error — "crypto/cipher: message too large for GCM",
 // "chacha20poly1305: plaintext too large" — so a caller that hands one an
 // oversized frame crashes the embedding process instead of receiving a
@@ -215,9 +215,9 @@ func (a SymmetricAlgorithm) Valid() bool {
 // variant (128, 192, or 256 bit) because aes.NewCipher selects the variant
 // based on key length, so the same constructor covers all three AES modes.
 //
-// It uses cipher.NewGCMWithRandomNonce, NOT cipher.NewGCM, and that choice is
+// It uses cipher.NewGCMWithRandomNonce, not cipher.NewGCM, and that choice is
 // load-bearing rather than stylistic. FIPS 140-3 (SP 800-38D §8.2.2, CMVP IG
-// C.H) requires a GCM IV to be generated INSIDE the module boundary; a nonce
+// C.H) requires a GCM IV to be generated inside the module boundary; a nonce
 // drawn by application code and stored beside the ciphertext is the exact
 // construction the requirement prohibits, and Go answers it under
 // GODEBUG=fips140=only with "use of GCM with arbitrary IVs is not allowed".
@@ -276,26 +276,26 @@ func HasAESNI() bool {
 // CPUs without hardware AES acceleration where ChaCha20 is constant-time and
 // significantly faster.
 //
-// WARNING — do NOT use this to pick the DATA-PATH algorithm of any deployment
+// Warning — do not use this to pick the data-path algorithm of any deployment
 // whose data outlives the host that wrote it. The choice depends on the local
 // CPU (AES-NI present or masked by the hypervisor), and the algorithm is both an
 // HKDFV2 domain separator and the cipher Decrypt selects by epoch: restore the
 // same sealed root key or data directory onto a host that chooses differently
 // and every read fails with the generic ErrDecryptionFailed.
 // Pin BarrierConfig.Algorithm explicitly for anything persistent, and for a
-// mixed-generation cluster pin the SAME value on every node.
+// mixed-generation cluster pin the same value on every node.
 // SealedRootKey.Algorithm records the choice so a later mismatch is refused at
 // load (AlgorithmMismatchError) instead of surfacing as unreadable data; it
 // cannot help a blob written before that field existed. This function remains
 // appropriate for ephemeral, single-host uses (a transport or session cipher).
 //
-// Under FIPS 140 mode the data-path cipher MUST be FIPS-approved:
+// Under FIPS 140 mode the data-path cipher must be FIPS-approved:
 // AES-256-GCM is returned unconditionally, even on CPUs without AES-NI.
 // ChaCha20-Poly1305 is not an approved algorithm, and a "FIPS"
 // deployment silently selecting it on non-AES-NI hardware would violate
 // the deployment's compliance claim.
 //
-// That is the RUNTIME guard, and it is retained. A binary built with -tags fips
+// That is the runtime guard, and it is retained. A binary built with -tags fips
 // additionally has no ChaCha20 to select: softwareFallbackAlgorithm returns
 // AES-256-GCM there, because the ChaCha20 implementation is not compiled in.
 func SelectOptimalAlgorithm(isHardwareBacked bool) SymmetricAlgorithm {

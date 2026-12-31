@@ -24,13 +24,14 @@ import (
 	"testing"
 )
 
-// benchBarrier creates a barrier initialized with fast Argon2id params.
+// benchBarrier creates a barrier initialized with the fast test KDF params.
 //
 // Logging is silenced for the duration. This is not cosmetic: go test
 // republishes the test binary's stderr on its own stdout, so a barrier's setup
 // logs land BETWEEN a benchmark's name and its result line and corrupt the
 // machine-readable output that every A/B comparison of this hot path depends
-// on. Nothing on the measured path logs, so no measurement is affected.
+// on. The measured path logs at most once, when the nonce tracker reaches its
+// ceiling.
 func benchBarrier(b *testing.B) *Barrier {
 	b.Helper()
 	prevLogger := slog.Default()
@@ -111,7 +112,8 @@ func BenchmarkNonceTracker_CheckAndRecordNonce(b *testing.B) {
 }
 
 // BenchmarkNonceTracker_CheckAndRecordNonce_Parallel measures admission under
-// contention, with concurrent Clears at the epoch boundaries.
+// contention, with each goroutine clearing the tracker every
+// benchTrackerClearEvery admissions.
 func BenchmarkNonceTracker_CheckAndRecordNonce_Parallel(b *testing.B) {
 	nt := NewNonceTracker(true)
 	nt.SetMaxTrackedNonces(0)

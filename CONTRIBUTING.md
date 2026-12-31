@@ -40,8 +40,21 @@ where the make targets look first, and gosec, govulncheck and nancy in Go's bin
 directory. golangci-lint is built with your Go toolchain; after a Go upgrade,
 `make install-lint` rebuilds it alone.
 
-`make lint-gates` compares the API with the newest `v*` tag reachable from your
-branch. In a clone without tags it prints a notice and compares nothing, so
+The trivy step supports only Linux on x86_64 and arm64. Elsewhere it fails and
+`make install-tools` stops there. On such a system, install the version
+`TRIVY_VERSION` in `scripts/tool-pins.sh` names yourself and put it on `PATH`,
+where the make targets find it, and install the other tools with:
+
+```bash
+make install-gosec install-govulncheck install-nancy install-lint install-actionlint
+```
+
+`make docker-make` runs the targets in an image that holds all of these tools but
+nancy.
+
+`make lint-gates` compares the API with the newest release or candidate tag
+reachable from your branch, or with an alpha tag when there is neither.
+In a clone without tags it prints a notice and compares nothing, so
 fetch them first (`git fetch --tags`).
 
 ## Make targets
@@ -57,6 +70,7 @@ fetch them first (`git fetch --tags`).
 | `make security` | gosec, govulncheck, `go mod verify`, Trivy |
 | `make coverage` | Coverage over `./...`, the total and every package under `pkg/` enforced against `COVER_MIN` (91%) |
 | `make coverage-<pkg>` | One package, against the same floor. `make coverage-packages` is an alias of `make coverage` |
+| `make coverage-report` | Prints the per-function coverage of the last `make coverage` and writes `build/coverage/total.html`; runs no tests |
 | `make ci` | `fmt`, `no-mutants`, `check-tool-versions`, `vet`, `lint`, `lint-gates`, `security`, `build`, `test` |
 | `make ci-full` | `ci` plus every nested module, built, vetted and tested natively and built and vetted for five other platforms, the integration, netfault, errfs, mixed-wire-version, fuzz-seed and fuzz-mutation suites, and the FIPS checks |
 | `make integration-test` | Multi-node integration suite in Docker |
@@ -66,6 +80,7 @@ fetch them first (`git fetch --tags`).
 | `make ci-fuzz-seeds` | Every fuzz target against its seed corpus |
 | `make fuzz-all` | Run the fuzzers |
 | `make build-fips` / `make verify-fips` | FIPS 140-3 compile check, and the FIPS boundary under `GODEBUG=fips140=only` |
+| `make bench` | Benchmarks for every package, one after another |
 | `make bench-<pkg>` | Benchmarks for one package |
 | `make bench-compare` | Interleaved comparison of the working tree with `origin/main`, with benchstat |
 | `make bench-baseline` | Store a baseline of the working tree, or of the revision `BASELINE_REF` names |
@@ -264,6 +279,8 @@ Run it on a clean `main` that equals the release remote's `main` and whose
 heading. `make release` and `make
 release-candidate` first run the wire and disk format checks, and `make
 release-candidate` also runs the upgrade test from the previous candidate.
+`make release` also requires the newest candidate's record of a passed long
+fault run, and that only `VERSION`, the changelog and `docs/` changed since.
 The recipe writes `VERSION`, pins
 `contrib/dragonboat/go.mod`'s `require github.com/jeremyhahn/go-quicraft` line
 to the version being cut, commits both, creates the annotated root,

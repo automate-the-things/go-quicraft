@@ -32,8 +32,8 @@ import (
 // in a multi-node cluster.
 const clusterLeaderTimeout = 30 * time.Second
 
-// clusterConfChangeTimeout is the maximum time to wait for initial
-// configuration changes to be applied across all nodes.
+// clusterConfChangeTimeout is the maximum time to wait for one node to
+// apply the initial configuration changes; the nodes are waited for in turn.
 const clusterConfChangeTimeout = 10 * time.Second
 
 // etcdClusterNode bundles a single node in a multi-node etcd/raft cluster.
@@ -177,10 +177,10 @@ func (c *EtcdCluster) waitForLeader(timeout time.Duration) (*etcdClusterNode, er
 }
 
 // proposeAndWait proposes cmd (built by newRequest with id) on leader and
-// waits for its own entry to apply there. If raft rejects the proposal, for
-// instance because leadership moved, the current leader is re-discovered and
-// the proposal is retried on it once. It returns the node the proposal
-// finally went to.
+// waits for its own entry to apply there. If raft rejects the proposal, the
+// current leader is re-discovered and the proposal is retried on it once. A
+// node that is no longer the leader does not reject it: raft forwards it to
+// the leader that node knows. It returns the node the proposal finally went to.
 func (c *EtcdCluster) proposeAndWait(leader *etcdClusterNode, id uint64, cmd []byte) (*etcdClusterNode, error) {
 	err := proposeAndWait(leader.node, leader.proposals, id, cmd)
 	if err == nil || errors.Is(err, errApplyTimeout) {

@@ -86,12 +86,12 @@ func (in *inflights) freeTo(index uint64) {
 	}
 }
 
-// freeFirstOne frees the oldest in-flight slot WITHOUT the acknowledgement
+// freeFirstOne frees the oldest in-flight slot without the acknowledgement
 // that would normally retire it. It exists for one situation: a peer whose
-// in-flight messages were delivered to a PREVIOUS incarnation of that peer.
+// in-flight messages were delivered to a previous incarnation of that peer.
 // Those acknowledgements can never arrive, and freeTo only frees records at
 // or below an acknowledged index, so every later ack from the restarted peer
-// (which reports a position BELOW the window) frees nothing. The window would
+// (which reports a position below the window) frees nothing. The window would
 // stay full forever, and a full window is exactly what makes isPaused report
 // true, so the leader would never send that peer another entry.
 //

@@ -19,6 +19,8 @@ package e2e_test
 import (
 	"fmt"
 	"testing"
+
+	"github.com/jeremyhahn/go-quicraft/test/applyorder"
 )
 
 // TestE2E_Failover_ProposalAfterFailover verifies that the new leader
@@ -45,7 +47,7 @@ func TestE2E_Failover_ProposalAfterFailover(t *testing.T) {
 	// Propose through the new leader.
 	// The property is that the CLUSTER still accepts writes after the
 	// failure, not that newLeaderIdx specifically does. Resolve at the point of use.
-	proposeToLeader(t, cluster, 1, encodeKVPut("after-failover", "recovered"), defaultTimeout)
+	proposeToLeader(t, cluster, 1, applyorder.EncodeKVPut("after-failover", "recovered"), defaultTimeout)
 
 	// Verify new data is replicated to all surviving nodes.
 	for i := range cluster.hosts {
@@ -115,7 +117,7 @@ func TestE2E_FiveNode_Failover_ProposalAfterFailover(t *testing.T) {
 	// Propose through the new leader.
 	// The property is that the CLUSTER still accepts writes after the
 	// failure, not that newLeaderIdx specifically does. Resolve at the point of use.
-	proposeToLeader(t, cluster, 1, encodeKVPut("f5-after-failover", "recovered"), defaultTimeout)
+	proposeToLeader(t, cluster, 1, applyorder.EncodeKVPut("f5-after-failover", "recovered"), defaultTimeout)
 
 	// Verify new data is replicated to all surviving nodes.
 	for i := range cluster.hosts {

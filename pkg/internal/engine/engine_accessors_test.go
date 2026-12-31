@@ -316,11 +316,11 @@ func TestUnloadedSet_EvictsOldestWhenFull(t *testing.T) {
 }
 
 // TestStepWorker_DrainTick_ConsumesPendingTick pins the tick anti-starvation
-// path. Under sustained proposal/transport load the work-signal case wins the
-// select every time, so drainTick is the ONLY thing that keeps the raft logical
-// clock advancing; without it the leader misses heartbeats and steps down via
-// checkQuorum. The ticker channel is driven explicitly so the assertion does
-// not depend on wall-clock timing.
+// path. Under sustained proposal/transport load the select can pick the
+// work-signal case several times in a row, so drainTick consumes a pending tick
+// on that path too; without it delayed ticks delay heartbeats and the leader
+// can step down via checkQuorum. The ticker channel is driven explicitly so the
+// assertion does not depend on wall-clock timing.
 func TestStepWorker_DrainTick_ConsumesPendingTick(t *testing.T) {
 	sender := newTestSender()
 	ws := NewWorkSignal(1)

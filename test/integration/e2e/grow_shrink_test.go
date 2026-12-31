@@ -24,6 +24,7 @@ import (
 	"time"
 
 	quicraft "github.com/jeremyhahn/go-quicraft/pkg"
+	"github.com/jeremyhahn/go-quicraft/test/applyorder"
 	"github.com/jeremyhahn/go-quicraft/test/proposer"
 )
 
@@ -139,7 +140,7 @@ func growShrinkWrite(ctx context.Context, t *testing.T, c *testCluster, shardID 
 	for i := range n {
 		key := fmt.Sprintf("%s-%03d", prefix, i)
 		value := "val-" + key
-		proposeToLeader(t, c, shardID, encodeKVPut(key, value), growShrinkLeft(ctx, t, failoverTimeout))
+		proposeToLeader(t, c, shardID, applyorder.EncodeKVPut(key, value), growShrinkLeft(ctx, t, failoverTimeout))
 		acked[key] = value
 	}
 }
@@ -250,6 +251,13 @@ func growShrinkRemove(ctx context.Context, t *testing.T, c *testCluster, shardID
 	}
 }
 
+// growShrinkLeaderReady reports whether h's leader has committed an entry of its
+// term. Until then it refuses a config change with ErrRejected.
+func growShrinkLeaderReady(h *quicraft.Host, shardID uint64) bool {
+	_, _, ready, err := h.ShardReadReady(shardID)
+	return err == nil && ready
+}
+
 // growShrinkConfigChange drives one membership change through the current
 // leader, passing that leader's Membership.ConfigChangeID on every attempt
 // so the version round trip is exercised rather than skipped (0 skips it).
@@ -267,7 +275,7 @@ func growShrinkConfigChange(ctx context.Context, t *testing.T, c *testCluster, s
 	committed, ambiguous := false, false
 	var lastErr error
 	for {
-		if h := c.leaderHost(shardID); h != nil {
+		if h := c.leaderHost(shardID); h != nil && growShrinkLeaderReady(h, shardID) {
 			m, err := h.ShardMembership(shardID)
 			switch {
 			case err != nil:

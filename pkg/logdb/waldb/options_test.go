@@ -49,9 +49,9 @@ func TestSetDefaultsPreservesExisting(t *testing.T) {
 }
 
 // TestValidateVariousBlockSizes verifies that valid power-of-two block sizes
-// pass validation while invalid ones fail.
+// pass validation.
 func TestValidateVariousBlockSizes(t *testing.T) {
-	// The smallest legal block is recordHeaderSize+1 = 12 bytes, so the first
+	// The smallest legal block is recordHeaderSize+1 = 16 bytes, so the first
 	// power of two that can hold a chunk header plus one payload byte is 16.
 	validSizes := []int{16, 32, 64, 128, 256, 512, 1024, 4096, 32768}
 	for _, bs := range validSizes {
@@ -84,7 +84,7 @@ func TestValidateEmptyDir(t *testing.T) {
 // unusable BlockSize.
 func TestValidateInvalidBlockSize(t *testing.T) {
 	// Not a power of two, zero, negative, and a power of two too small for a
-	// chunk header (7 bytes) plus one payload byte.
+	// chunk header (15 bytes) plus one payload byte.
 	for _, bs := range []int{100, 0, -1024, 4} {
 		o := &Options{
 			WALDir:      "/tmp/wal",
@@ -98,7 +98,7 @@ func TestValidateInvalidBlockSize(t *testing.T) {
 }
 
 // TestValidateInvalidMaxFileSize verifies that Validate fails when MaxFileSize
-// is zero or negative.
+// is zero, negative or above maxSegmentFileSize.
 func TestValidateInvalidMaxFileSize(t *testing.T) {
 	// Non-positive, and above what a chunk's 32-bit generation-start offset
 	// can name.

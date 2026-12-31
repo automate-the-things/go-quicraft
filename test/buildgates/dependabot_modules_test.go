@@ -83,7 +83,7 @@ func goModuleDirsUnder(root string) ([]string, error) {
 }
 
 // dependabotUpdate is the part of an updates entry these tests read. The
-// pointer and nil slice tell a missing key from an empty one.
+// pointer tells a missing directory key from an empty one.
 type dependabotUpdate struct {
 	Ecosystem   string   `yaml:"package-ecosystem"`
 	Directory   *string  `yaml:"directory"`
@@ -97,8 +97,9 @@ type dependabotModulesConfig struct {
 // dependabotGomodDirs parses the text of a dependabot configuration and
 // returns the directories of its gomod entries in the form goModuleDirsUnder
 // uses, sorted and without duplicates, and one line per problem: a file that
-// does not parse, an entry with neither directory nor directories, a
-// directory listed twice, or a pattern in place of a path.
+// does not parse, an entry with neither directory nor directories, an
+// empty or blank directory, a directory listed twice, or a pattern in place
+// of a path.
 func dependabotGomodDirs(text string) (dirs, problems []string) {
 	var cfg dependabotModulesConfig
 	if err := yaml.Unmarshal([]byte(text), &cfg); err != nil {

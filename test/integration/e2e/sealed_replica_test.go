@@ -26,12 +26,14 @@ import (
 
 	quicraft "github.com/jeremyhahn/go-quicraft/pkg"
 	"github.com/jeremyhahn/go-quicraft/pkg/seal"
+	"github.com/jeremyhahn/go-quicraft/test/applyorder"
 	"github.com/jeremyhahn/go-quicraft/test/proposer"
 )
 
-// sealedHold is how long one replica's barrier stays sealed: hundreds of Raft
-// ticks, and longer than go-qrdb's 3 s keepalive, so a sealed host that let a
-// keepalive through to its log would have done so several times over.
+// sealedHold is how long one replica's barrier stays sealed: 80 Raft
+// ticks at the harness's default 50 ms, and longer than go-qrdb's 3 s
+// keepalive, so a sealed host that let a keepalive through to its log would
+// have done so at least once.
 const sealedHold = 4 * time.Second
 
 // TestE2E_SealedFollower_IdleCluster seals a follower clients propose to, then unseals it and checks the shard serves through it again.
@@ -47,15 +49,15 @@ func TestE2E_SealedLeader_IdleCluster(t *testing.T) {
 // TestE2E_SealedFollower_ClusterUnderLoad seals a follower while the rest of
 // the cluster keeps committing, so the sealed replica must persist entries the
 // leader replicates to it. The admit check refuses client work only; Raft's
-// own writes still reach the WAL, and while #296's latch decision is open a
-// failed write there halts the replica.
+// own writes still reach the WAL, where the sealed barrier refuses them: the
+// shard is held until the unseal and the write is then retried.
 func TestE2E_SealedFollower_ClusterUnderLoad(t *testing.T) {
 	runSealedReplica(t, false, true)
 }
 
 // TestE2E_SealedLeader_ClusterUnderLoad is the same with the leader sealed:
 // proposals forwarded to it by the other replicas are Raft messages, not
-// client calls on the sealed host, so they reach its log.
+// client calls on the sealed host, so they reach its WAL, which refuses them.
 func TestE2E_SealedLeader_ClusterUnderLoad(t *testing.T) {
 	runSealedReplica(t, true, true)
 }
@@ -108,7 +110,7 @@ func runSealedReplica(t *testing.T, sealLeader, underLoad bool) {
 				// sealed replica's log.
 				key := fmt.Sprintf("load-%04d", i)
 				if _, err := proposer.Try(proposer.Pinned(cluster.hosts[healthy]), 1,
-					encodeKVPut(key, "v"), 500*time.Millisecond); err == nil {
+					applyorder.EncodeKVPut(key, "v"), 500*time.Millisecond); err == nil {
 					lastLoadKey = key
 				}
 			}
@@ -120,7 +122,7 @@ func runSealedReplica(t *testing.T, sealLeader, underLoad bool) {
 	for time.Now().Before(deadline) {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		//quicraft:direct-propose the sealed replica itself is the subject: it must refuse
-		_, propErr := host.SyncPropose(ctx, 1, encodeKVPut("sealed", "x"))
+		_, propErr := host.SyncPropose(ctx, 1, applyorder.EncodeKVPut("sealed", "x"))
 		//quicraft:direct-read the sealed replica itself is the subject: it must refuse
 		_, readErr := host.SyncRead(ctx, 1, encodeKVGet("warmup"))
 		cancel()
@@ -166,7 +168,7 @@ func runSealedReplica(t *testing.T, sealLeader, underLoad bool) {
 		waitForReplication(t, cluster.testCluster, trackers, 1, lastLoadKey, "v", defaultTimeout)
 	}
 	if _, err := proposer.TryWith(proposer.Pinned(host), 1,
-		encodeKVPut("via-unsealed", "ok"), defaultTimeout, quicraft.Temporary); err != nil {
+		applyorder.EncodeKVPut("via-unsealed", "ok"), defaultTimeout, quicraft.Temporary); err != nil {
 		t.Fatalf("propose through the unsealed %s: %v", role, err)
 	}
 	waitForReplication(t, cluster.testCluster, trackers, 1, "via-unsealed", "ok", defaultTimeout)

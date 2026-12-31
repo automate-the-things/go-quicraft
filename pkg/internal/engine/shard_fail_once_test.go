@@ -362,9 +362,9 @@ func (c *hookCallback) OnReadyToRead(shardID uint64, readyToRead []proto.ReadyTo
 // TestCriticalWindow_PiggybackCommitToApply: once the piggyback's Peer.Commit
 // has advanced raft's processed marker, its committed entries exist only in
 // the update on its way to the apply worker. User code that exits abnormally
-// in between (a metrics collector, the OnCommitted callback) must not lose
-// them silently: either the entries still reach the apply worker, or the
-// shard is failed and their proposals are failed with it.
+// in between (the OnCommitted callback) or just after the hand-off (a metrics
+// collector) must not lose them silently: either the entries still reach the
+// apply worker, or the shard is failed and their proposals are failed with it.
 func TestCriticalWindow_PiggybackCommitToApply(t *testing.T) {
 	_, restore := captureLogOutput(t)
 	t.Cleanup(restore)
@@ -420,10 +420,11 @@ func TestCriticalWindow_PiggybackCommitToApply(t *testing.T) {
 
 // TestCriticalWindow_ProposalBatchToPeerHandle: a proposal batch the step
 // worker has taken from the queue exists nowhere else until Peer.Handle
-// appends it. User code that exits abnormally in between (the batch-size
-// metric, the OnReadIndexBatched callback on the commit-pending path) must
-// not leave it lost while reported handed off: either it reached raft, or it
-// is not marked taken and its proposals are refused definitely.
+// appends it. User code that exits abnormally in between (the
+// OnReadIndexBatched callback on the commit-pending path) or just after (the
+// batch-size metric) must not leave it lost while reported handed off: either
+// it reached raft, or it is not marked taken and its proposals are refused
+// definitely.
 func TestCriticalWindow_ProposalBatchToPeerHandle(t *testing.T) {
 	_, restore := captureLogOutput(t)
 	t.Cleanup(restore)

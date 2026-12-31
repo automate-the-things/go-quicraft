@@ -1,7 +1,7 @@
 # State Machines — Architecture
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg/sm`, `pkg/sm/kv`,
-> `pkg/internal/rsm` · Last verified: 2026-12-23
+> `pkg/internal/rsm` · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 ## The problem
@@ -106,7 +106,7 @@ shipped to followers. `StateMachineHash` needs `sm.Hasher`.
         │  committed entries, in order
         ▼
    rsm adapter
-        │  config changes, no-ops and empty commands, session lifecycle ── handled here, SM not called
+        │  config changes, no-ops and empty commands without a session, session lifecycle ── handled here, SM not called
         │  session duplicate? ──────────────────────── cached result, SM not called
         ▼
    your Update(ctx, entries []sm.Entry, results []sm.Result) error

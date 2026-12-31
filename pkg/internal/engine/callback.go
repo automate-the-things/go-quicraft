@@ -15,6 +15,7 @@
 package engine
 
 import (
+	"github.com/jeremyhahn/go-quicraft/pkg/internal/raft"
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 	"github.com/jeremyhahn/go-quicraft/pkg/sm"
 )
@@ -46,15 +47,19 @@ import (
 // Which methods are inline is therefore part of the contract:
 //
 //   - Delivered by the listener dispatcher, on a goroutine holding no engine
-//     lock, in FIFO production order: OnLeaderUpdated, OnCampaignLaunched, and
-//     the node-level EventListener.OnShardFailed. These may call any Host API,
+//     lock, in FIFO production order: OnLeaderUpdated, OnLeaderReady,
+//     OnCampaignLaunched, and the node-level EventListener.OnShardFailed. These may call any Host API,
 //     including StopShard, except Close, which waits for the dispatcher, and
 //     must not wait for a later notification (Host.ExecuteOnLeader waits for
 //     one while no leader is known). They are NOT ordered relative to the
-//     inline methods.
+//     inline methods. The replica can be unloaded, and the same replica ID
+//     loaded again, before the delivery, so OnLeaderUpdated, OnLeaderReady and
+//     OnCampaignLaunched carry the raft peer of the node that produced them. A
+//     peer belongs to one start of a replica; an implementation must not apply
+//     the notification to a replica that runs on another peer.
 //   - Invoked INLINE on the producing worker: OnApplied, OnCommitted,
-//     OnReadyToRead, OnProposalFailed, OnReadIndexBatched, OnReadIndexFailed,
-//     OnShardFailed,
+//     OnReadyToRead, OnProposalRejected, OnProposalFailed, OnReadIndexBatched,
+//     OnReadIndexFailed, OnShardFailed, OnLogCompacted,
 //     OnSnapshotCompleted, OnSnapshotRequestCompleted and OnSnapshotRejected.
 //     These resolve
 //     registered client requests and carry happens-before requirements with
@@ -84,7 +89,7 @@ type Callback interface {
 	// time. Deliveries are never dropped: a refused dispatch leaves the step
 	// worker's published-leader bookkeeping uncommitted, so the change is
 	// re-published on the next tick. MUST be non-blocking.
-	OnLeaderUpdated(shardID uint64, leaderID uint64, term uint64)
+	OnLeaderUpdated(peer *raft.Peer, shardID, leaderID, term uint64)
 
 	// OnLeaderReady is called when the step worker observes that the leader of
 	// the current term, as replica replicaID knows it, has committed an entry
@@ -100,10 +105,11 @@ type Callback interface {
 	// published at most once per announced (leaderID, term) and per loaded
 	// replica, and like OnLeaderUpdated it is retried, never dropped, when the
 	// queue is full. MUST be non-blocking.
-	OnLeaderReady(shardID, replicaID, leaderID, term uint64)
+	OnLeaderReady(peer *raft.Peer, shardID, replicaID, leaderID, term uint64)
 
 	// OnReadyToRead is called by the step worker when read index
-	// requests have been confirmed by the leader via heartbeat quorum.
+	// requests have been confirmed by the leader: via heartbeat quorum, or
+	// at once under a valid leader lease or with a single voter.
 	// Each ReadyToRead carries a Key for correlation and the committed
 	// Index at which the read is linearizable. MUST be non-blocking.
 	OnReadyToRead(shardID uint64, readyToRead []proto.ReadyToRead)
@@ -112,7 +118,8 @@ type Callback interface {
 	// snapshot save or recover operation completes; op says which. For a save
 	// the index is the snapshot log index, or 0 when the save wrote no
 	// snapshot (nothing applied yet, or no progress since the last one) or
-	// failed. For a recovery it is always 0. It is delivered while the shard's
+	// failed. For a recovery it is the index of the restored snapshot, or 0
+	// when there was none to restore or it failed. It is delivered while the shard's
 	// snapshot slots are still held, so a shard's completions arrive in the
 	// order its snapshots ran. It does NOT resolve the requester; see
 	// OnSnapshotRequestCompleted. MUST be non-blocking.
@@ -124,8 +131,10 @@ type Callback interface {
 	// index and error. It is delivered AFTER the shard's snapshot slots are
 	// released, so a requester resolved here can issue its next request at
 	// once and have it admitted. It resolves only the request with that key,
-	// so a request admitted after the release is never handed this result.
-	// MUST be non-blocking.
+	// so a request admitted after the release is never handed this result. A
+	// save refused because the shard is paused gets ErrShardPaused here with no
+	// OnSnapshotCompleted, and one that panicked gets OnSnapshotRejected first
+	// instead. MUST be non-blocking.
 	OnSnapshotRequestCompleted(shardID, requestKey, index uint64, err error)
 
 	// OnLogCompacted is called by the snapshot pool worker, immediately after
@@ -143,7 +152,7 @@ type Callback interface {
 	// (counted and logged at ERROR) rather than reporting the election at the
 	// wrong time later. The election metric is incremented inline regardless,
 	// so the counter stays exact. MUST be non-blocking.
-	OnCampaignLaunched(shardID, replicaID, term uint64)
+	OnCampaignLaunched(peer *raft.Peer, shardID, replicaID, term uint64)
 
 	// OnSnapshotRejected is called when the snapshot pool refuses a request
 	// (duplicate in-flight or pool full), abandons an accepted one (the pool
@@ -168,10 +177,12 @@ type Callback interface {
 	OnReadIndexBatched(shardID uint64, batchKey uint64, aliasKeys []uint64)
 
 	// OnProposalRejected is called by the step worker when the Raft peer
-	// refuses a batch of proposals BEFORE appending any of it to the log
-	// (e.g. NotLeaderError when the leader is unknown, ErrTransferInProgress,
-	// ErrPendingConfigChange): raft validates the whole batch before it
-	// mutates anything, so none of these entries can ever commit. The
+	// refuses proposals BEFORE appending them to the log (e.g. NotLeaderError
+	// when the leader is unknown, ErrTransferInProgress,
+	// ErrPendingConfigChange), or when they never reach the peer (the shard
+	// failed or stopped, or the step worker panicked first). Raft may refuse
+	// single entries of a batch and append the rest; it is then called once
+	// for each refused entry. None of these entries can ever commit. The
 	// refusal is definite. The entries slice contains the proposals whose
 	// pendingProposals entries should be completed with the given error.
 	// MUST be non-blocking.
@@ -190,17 +201,22 @@ type Callback interface {
 	OnProposalFailed(shardID uint64, entries []proto.Entry, err error)
 
 	// OnReadIndexFailed is called by the step worker when a batched ReadIndex
-	// request fails to be submitted to the Raft peer. The keys slice contains
-	// all ReadIndex keys in the batch (batch key + alias keys) whose
-	// pendingReads entries should be completed with the given error. This
+	// request fails to be submitted to the Raft peer, when the leader refuses
+	// a forwarded one (raft.ErrReadIndexNotReady), or when the worker panics
+	// holding undelivered reads (ErrDropped). The keys slice contains the
+	// ReadIndex keys whose pendingReads entries should be completed with the
+	// given error. It holds batch key + alias keys for a failed submit, but may
+	// hold a batch key alone, whose aliases fail with it. This
 	// prevents orphaned pending reads that would otherwise block until
 	// context deadline timeout. MUST be non-blocking.
 	OnReadIndexFailed(shardID uint64, keys []uint64, err error)
 
 	// OnShardFailed is called at the moment a shard's failure latch trips —
 	// an SM.Apply error, a state-machine panic, an apply dispatcher panic, a
-	// commit or save-state failure, a step-worker GetUpdate error, or a
-	// snapshot recovery that failed or panicked — with the error that
+	// commit or save-state failure, a step-worker GetUpdate error, a
+	// step-worker panic inside a snapshot install, a snapshot recovery that
+	// failed or panicked, or a failure the host reports through
+	// Engine.FailShard — with the error that
 	// tripped it. It fires once per halt, after OnProposalFailed has
 	// completed the batch that caused it, when there was one.
 	//
@@ -228,7 +244,8 @@ const (
 // LogCompaction reports what a snapshot save's log compaction actually did.
 type LogCompaction struct {
 	// Index is the log index compaction ran through: the snapshot index less
-	// CompactionOverhead. It is non-zero only when Reader is true.
+	// the entries kept: CompactionOverhead, or the request's override, or
+	// fewer under the byte bound. It is non-zero only when Reader is true.
 	Index uint64
 	// Reader reports that THIS save advanced the log reader's compaction
 	// marker to Index, so raft no longer reads the entries at or below it. A

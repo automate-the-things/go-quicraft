@@ -2,7 +2,7 @@
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg` — the `Host`, its options,
 > `RequestState`, `Membership`, `ShardInfo`, the error and metrics vocabulary,
-> and `pkg/config` · Last verified: 2026-12-23
+> and `pkg/config` · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 > Go blocks are excerpts: abridged from the source they describe, they do not
 > compile on their own.
@@ -214,6 +214,8 @@ callback.OnReadyToRead(shardID, []ReadyToRead)
   | lastApplied >= readIndex -> rs.complete now
   | Failure latch trips while pending -> OnShardFailed drains it with
   |   ErrShardFailed (a halted shard never applies again)
+  | Witness role disagrees with the membership -> ErrInvalidOperation,
+  |   whichever event ends the read
   | Otherwise wait for OnApplied
   v
 Host.SyncRead() continues
@@ -238,7 +240,8 @@ toward the quorum that confirms one. See
 A new leader refuses a ReadIndex with `ErrReadIndexNotReady` until it has
 committed an entry of its own term (§6.4 of the Raft thesis). The edge is
 published: `EventListener.OnLeaderReady` fires once per announced (leader, term)
-on each loaded non-witness replica, and `Host.ShardReadReady` answers the same
+on each loaded replica that is neither a witness nor configured with a witness
+role the membership disagrees with, and `Host.ShardReadReady` answers the same
 question synchronously from the state those events delivered, so a caller that
 installs the listener and then queries cannot miss the transition.
 
@@ -259,8 +262,9 @@ forwarded proposal.
   the request retried under the new term, so it may run once per term across a
   leader change, and handlers must be idempotent.
 - A leader runs at most 1024 remote requests at once; beyond that it answers
-  `ErrBusy`. Request and reply are held to the proposal payload limit
-  (`*EntryTooLargeError`).
+  `ErrBusy`. Request and reply are held to the proposal payload limit: a
+  request over it gets `*EntryTooLargeError`, a reply over it
+  `*LeaderHandlerError`.
 - A leader with no handler answers `ErrLeaderHandlerNotRegistered`; a failing
   handler surfaces as `*LeaderHandlerError`; a context that ends while no leader
   is settled yields `*LeaderUnavailableError` (`ErrNoLeader` or
@@ -307,8 +311,8 @@ transport is enabled, mTLS configuration is required; validation fails with
 
 What QUIC (RFC 9000) provides here:
 
-- TLS 1.3 built in, with optional 0-RTT reconnection (off by default, because
-  0-RTT data is replayable)
+- TLS 1.3 built in; early data (0-RTT) is not available, and every reconnect
+  is a full handshake
 - multiplexed streams, so one stalled shard does not block others
 - stream 0 reserved for heartbeats, pre-opened per connection. Heartbeats also
   use a priority channel drained ahead of data, so a large replication batch
@@ -398,7 +402,8 @@ return, so they must not block or close the host. Every other `EventListener`
 callback (connection and disk events, `OnMembershipChanged`, `OnNodeReady`,
 `OnNodeUnloaded`, `OnNodeDeleted`, `OnProposalDropped`, `OnReadIndexDropped`,
 `OnNodeHostShuttingDown`) also runs synchronously, on the goroutine that
-produced the event, and must not block.
+produced the event, and must not block. `OnNodeUnloaded` and `OnNodeDeleted`
+must not call `Close` either: it waits for the call they run in.
 
 Dispatched notifications are FIFO on a single
 consumer, which gives a total order and therefore a per-shard order. There is
@@ -452,7 +457,7 @@ The full field tables, with defaults, are in
   and, with `MaxRetainedEpochs` at 0, never purging an old epoch's DEK. With a
   barrier configured, the WAL is still encrypted.
 - `CheckQuorum`, `PreVote` and `OrderedConfigChange` are `*bool`; nil means
-  enabled.
+  enabled. `CheckQuorum` cannot be disabled: validation refuses `false`.
 - `Config.Witness` and the four session limits are bootstrap seeds. The live
   values are replicated state in `proto.Membership`.
 - `MaxResponsesPerSession` bounds cached responses per session, not sessions.

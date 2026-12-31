@@ -1,7 +1,7 @@
 # Reference standards
 
 > **Status: REFERENCE** · Scope: every standard this library implements, its
-> pinned copy and the package that implements it · Last verified: 2026-12-23
+> pinned copy and the package that implements it · Last verified: 2026-12-27
 
 **Standards first:** where an industry standard such as an RFC exists,
 go-quicraft implements it precisely and designs nothing in its place. The
@@ -13,13 +13,32 @@ A standard is listed only when go-quicraft code chooses, configures or
 implements it. One a library uses internally, without this code choosing it,
 is not listed.
 
+The thesis is followed together with its author's corrections. Each correction has
+its own row below the thesis. Those files are summaries that link to the original,
+because the originals are mailing list posts and repository pages. Where a
+correction and the thesis differ, the correction applies. A row marked "statement"
+is the author's comment, not a correction, and changes no rule. The code differs
+from the thesis on two rules: a membership change
+[takes effect on commit](../membership-changes/engineering.md#a-config-change-takes-effect-on-commit),
+not on append, and a voter
+[refuses a candidate](../raft-consensus/engineering.md#vote-granting-handlevoterequest)
+that its committed configuration does not list as a voter
+([#2041](../../../../issues/2041) tracks both).
+
 | File | Standard (title, revision) | Implementing package | Pinned draft revision |
 |---|---|---|---|
 | [raft.pdf](raft.pdf) | Ongaro and Ousterhout, *In Search of an Understandable Consensus Algorithm (Extended Version)*, USENIX ATC 2014 | [pkg/internal/raft](../../pkg/internal/raft) | — |
 | [OngaroPhD.pdf](OngaroPhD.pdf) | Ongaro, *Consensus: Bridging Theory and Practice*, PhD dissertation, Stanford University, 2014 (PreVote, CheckQuorum, ReadIndex, leader transfer, membership change) | [pkg/internal/raft](../../pkg/internal/raft) | — |
+| [ongaro-single-server-change-fix.md](ongaro-single-server-change-fix.md) | Ongaro, *bug in single-server membership changes*, raft-dev, 10 July 2015; corrects thesis §4.1 (a leader commits an entry of its own term before it appends a configuration entry) | [pkg/internal/raft](../../pkg/internal/raft) | — |
+| [ongaro-last-applied.md](ongaro-last-applied.md) | Ongaro, thesis *Updates and Errata*, chapter 3, 15 September 2015; corrects thesis Figure 3.1 and applies to paper Figure 2 (`lastApplied` is as durable as the state machine) | [pkg/internal/raft](../../pkg/internal/raft) | — |
+| [ongaro-tla-specification-updates.md](ongaro-tla-specification-updates.md) | Ongaro, *raft.tla*, commit `6ecbdbcf`, 18 February 2025; updates thesis appendix B.2 (the formal specification) | [pkg/internal/raft](../../pkg/internal/raft) | — |
+| [ongaro-minor-errata.md](ongaro-minor-errata.md) | Ongaro, thesis *Updates and Errata*, commit `0c10ea1b`, 24 May 2016 (the entries that change no rule) | [pkg/internal/raft](../../pkg/internal/raft) | — |
+| [ongaro-request-vote-rule-required.md](ongaro-request-vote-rule-required.md) | Ongaro, *leader election questions*, raft-dev, 17 and 18 June 2015; statement on thesis §4.2.3 and §9.6 (the RequestVote rule is required with membership changes) | [pkg/internal/raft](../../pkg/internal/raft) | — |
 | [rfc9000.txt](rfc9000.txt) | RFC 9000, *QUIC: A UDP-Based Multiplexed and Secure Transport*, May 2021 | [pkg/internal/transport](../../pkg/internal/transport) | — |
-| [rfc9001.txt](rfc9001.txt) | RFC 9001, *Using TLS to Secure QUIC*, May 2021 (0-RTT and its §8 replay rules) | [pkg/internal/transport](../../pkg/internal/transport) | — |
-| [rfc8446.txt](rfc8446.txt) | RFC 8446, *The Transport Layer Security (TLS) Protocol Version 1.3*, August 2018 | [pkg/internal/transport](../../pkg/internal/transport) | — |
+| [rfc9001.txt](rfc9001.txt) | RFC 9001, *Using TLS to Secure QUIC*, May 2021 (0-RTT and its §9.2 replay rules) | [pkg/internal/transport](../../pkg/internal/transport) | — |
+| [rfc8446.txt](rfc8446.txt) | RFC 8446, *The Transport Layer Security (TLS) Protocol Version 1.3*, August 2018; superseded by RFC 9846 | [pkg/internal/transport](../../pkg/internal/transport) | — |
+| [rfc9261.txt](rfc9261.txt) | RFC 9261, *Exported Authenticators in TLS*, July 2022 (the exporter values of its §5.1) | [pkg/internal/transport](../../pkg/internal/transport) | — |
+| [rfc9846.txt](rfc9846.txt) | RFC 9846, *The Transport Layer Security (TLS) Protocol Version 1.3*, July 2026 | [pkg/internal/transport](../../pkg/internal/transport) | — |
 | [rfc7301.txt](rfc7301.txt) | RFC 7301, *Transport Layer Security (TLS) Application-Layer Protocol Negotiation Extension*, July 2014 (ALPN `quicraft`) | [pkg/internal/transport](../../pkg/internal/transport) | — |
 | [rfc7748.txt](rfc7748.txt) | RFC 7748, *Elliptic Curves for Security*, January 2016 (X25519, non-FIPS build) | [pkg/internal/transport](../../pkg/internal/transport) | — |
 | [NIST.SP.800-186.pdf](NIST.SP.800-186.pdf) | NIST SP 800-186, *Recommendations for Discrete Logarithm-based Cryptography: Elliptic Curve Domain Parameters*, February 2023 (P-256, P-384) | [pkg/internal/transport](../../pkg/internal/transport) | — |
@@ -47,3 +66,28 @@ The CRC32C polynomial is Castagnoli, Brauer and Herrmann, *Optimization of
 Cyclic Redundancy-Check Codes with 24 and 32 Parity Bits*, IEEE Transactions on
 Communications 41(6), 1993. That paper is not freely redistributable, so the
 copy here is RFC 7143, which specifies the same polynomial and cites the paper.
+
+RFC 9846 replaces RFC 8446 and keeps the TLS 1.3 wire version. Which of its
+requirements ask for more than go-quicraft does today is still open.
+
+## Updates and verified errata
+
+A pinned RFC is read together with the RFCs that update it and with its verified
+technical errata. This table lists both, as the
+[RFC Editor](https://www.rfc-editor.org/) publishes them; an RFC that is not
+listed has neither. An updating RFC is named because it updates the pinned
+document; the table does not say that go-quicraft implements it.
+
+| Pinned RFC | Updated by | Verified technical errata | What they concern |
+|---|---|---|---|
+| [RFC 9000](https://www.rfc-editor.org/errata/rfc9000) | — | 6811, 7861, 8240, 9274, 9281 | 6811: first sequence number in NEW_CONNECTION_ID; 7861: invalid Retry tokens; 8240: CONNECTION_CLOSE does not count toward congestion control; 9274: wording of the error code registry; 9281: packet number length in the sample algorithm |
+| [RFC 9001](https://www.rfc-editor.org/errata/rfc9001) | — | 9272 | §5.4.3 defines header protection, not packet protection |
+| [RFC 8446](https://www.rfc-editor.org/errata/rfc8446) | — (replaced by RFC 9846) | 5483, 5868, 6123, 6142, 6146, 7250, 7303, 8423, 8795, 8799, 8803 | 5483: X25519 and X448 public values; 5868: ECDSA signature encoding; 6123: only client authentication is optional; 6142, 7250, 8799: session tickets; 6146: the selected version in early data; 7303: `close_notify` is sent as a warning; 8423: minimum size of the ClientHello extensions; 8795: CertificateRequest after the handshake; 8803: PSK binders |
+| [RFC 9846](https://www.rfc-editor.org/errata/rfc9846) | — | 9040 | version negotiation without `supported_versions` |
+| [RFC 7301](https://www.rfc-editor.org/errata/rfc7301) | RFC 8447 | — | IANA registries for TLS |
+| [RFC 7748](https://www.rfc-editor.org/errata/rfc7748) | — | 4730, 7625 | 4730: curve448 base point; 7625: XOR notation in the ladder |
+| [RFC 5280](https://www.rfc-editor.org/errata/rfc5280) | RFC 6818, 8398, 8399, 9549, 9598, 9608, 9618, 9925, 10007 | 5802, 5938, 6414, 7661, 9259 | RFC 6818: general updates to the profile; RFC 9549 and 9598 (which replace 8399 and 8398): internationalized names and email addresses; RFC 9608: no revocation available; RFC 9618: policy validation; RFC 9925: unsigned certificates; RFC 10007: key usage in CRL validation; 5802, 6414: extended key usage comments; 5938: names bound by path validation; 7661: cross-certification; 9259: failure of step 6.1.5 (f) |
+| [RFC 6960](https://www.rfc-editor.org/errata/rfc6960) | RFC 8954, 9654 | 6165, 6166, 6167, 7961, 7962 | RFC 9654 (which replaces 8954): the nonce extension; 6165, 6166, 6167: what `KeyHash` covers; 7961, 7962: ASN.1 modules |
+| [RFC 8439](https://www.rfc-editor.org/errata/rfc8439) | — | 5689, 5989, 6025, 7880 | 5689, 5989, 7880: block bounds and concatenation in the pseudocode; 6025: integer size for Poly1305 arithmetic |
+| [RFC 2104](https://www.rfc-editor.org/errata/rfc2104) | RFC 6151 | — | security considerations for MD5 and HMAC-MD5 |
+| [RFC 8018](https://www.rfc-editor.org/errata/rfc8018) | RFC 9579, 9879 | 5808, 5809 | RFC 9879 (which replaces 9579): PBMAC1 in PKCS #12; 5808, 5809: ASN.1 module syntax |

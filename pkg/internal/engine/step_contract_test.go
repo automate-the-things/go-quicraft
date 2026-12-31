@@ -156,9 +156,9 @@ func TestPublishLeaderUpdate_TermChurnWithoutLeaderSilent(t *testing.T) {
 	cb := newTestCallback()
 	sw := newContractStepWorker(cb)
 	for _, term := range []uint64{5, 6, 7} {
-		sw.publishLeaderUpdate(1, 0, term)
+		sw.publishLeaderUpdate(1, &Node{}, 0, term)
 	}
-	if !sw.publishLeaderUpdate(1, 2, 7) {
+	if !sw.publishLeaderUpdate(1, &Node{}, 2, 7) {
 		t.Error("the first known leader was not reported as published")
 	}
 	cb.mu.Lock()

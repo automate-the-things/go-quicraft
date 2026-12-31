@@ -28,7 +28,7 @@ import (
 
 // The port-0 reservation rule.
 //
-// A cluster node in these suites has to be told its listen address before the
+// Some cluster nodes in these suites are told their listen address before the
 // host that binds it exists, so the address has to be chosen by the test. The
 // obvious way to choose one is to ask the kernel:
 //
@@ -76,7 +76,9 @@ import (
 //
 //   - pkg/. A transport unit test binds "127.0.0.1:0" through Config.
 //     ListenAddress and the transport keeps that socket for its lifetime;
-//     nothing is closed and handed on, so the class cannot occur.
+//     nothing is closed and handed on, so the class cannot occur there. A few
+//     tests in pkg/ do close a port-0 socket and hand its address on
+//     (freeUDPAddr in pkg/internal/transport); this gate does not see them.
 //
 // # The marker
 //

@@ -39,6 +39,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jeremyhahn/go-quicraft/test/applyorder"
 	"github.com/jeremyhahn/go-quicraft/test/proposer"
 )
 
@@ -65,7 +66,7 @@ func TestNetPartition_ProposeToLeader_ResolvesPastAnIsolatedIncumbent(t *testing
 	trackers := cluster.startShard(shardID)
 	cluster.waitForClusterLeader(shardID, leaderElectionTimeout)
 
-	proposeToLeader(t, cluster, shardID, encodeKVPut("ptl-pre", "ok"), defaultTimeout)
+	proposeToLeader(t, cluster, shardID, applyorder.EncodeKVPut("ptl-pre", "ok"), defaultTimeout)
 	waitForReplication(t, cluster, trackers, shardID, "ptl-pre", "ok", defaultTimeout)
 
 	// The observation a test would cache and then treat as fixed.
@@ -84,7 +85,7 @@ func TestNetPartition_ProposeToLeader_ResolvesPastAnIsolatedIncumbent(t *testing
 	// quorum takes the shard away from it, and the SECOND resolution — the one
 	// a cached index cannot make — finds the majority's leader.
 	result := proposeToLeader(t, cluster, shardID,
-		encodeKVPut("ptl-moved", "committed"), failoverTimeout)
+		applyorder.EncodeKVPut("ptl-moved", "committed"), failoverTimeout)
 	if result.Value != uint64(len("committed")) {
 		t.Errorf("result.Value = %d, want %d", result.Value, len("committed"))
 	}
@@ -100,7 +101,7 @@ func TestNetPartition_ProposeToLeader_ResolvesPastAnIsolatedIncumbent(t *testing
 	})
 	//quicraft:direct-propose the deposed incumbent IS the subject of this assertion
 	_, err := proposer.Once(cluster.hosts[staleIdx], shardID,
-		encodeKVPut("ptl-stale", "rejected"), 3*time.Second)
+		applyorder.EncodeKVPut("ptl-stale", "rejected"), 3*time.Second)
 	if err == nil {
 		t.Fatalf("isolated node[%d] reported a proposal as committed while cut off "+
 			"from both of its peers; a majority of 3 is 2 and it can reach neither",

@@ -24,7 +24,8 @@ import (
 // to the DIALING transport.
 //
 // The checker is attached directly rather than through Config.RevocationConfig
-// because that path requires a CRL file or an OCSP responder, and neither is
+// because that path, when it enforces or names a mode, requires a CRL file or
+// an OCSP responder, and neither is
 // needed here: the unit under test is revokeCheckConnections, and
 // AddRevokedSerial is the checker's own admin entry point. Going through the
 // config would test config validation, not connection eviction.

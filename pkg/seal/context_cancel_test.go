@@ -56,7 +56,7 @@ func (s *authFailureAfterCancelStrategy) UnsealRootKey(ctx context.Context, _ *S
 }
 
 // sealedBarrierWithPersister initializes and seals a barrier whose persister
-// counts its calls, returning both.
+// counts its calls, returning the barrier, its strategy and the counter.
 func sealedBarrierWithPersister(t *testing.T) (*Barrier, *SoftwareStrategy, *atomic.Int64) {
 	t.Helper()
 	var persisted atomic.Int64

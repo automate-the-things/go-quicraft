@@ -211,8 +211,7 @@ func startBlockedShard(t *testing.T) (*Host, func(), func()) {
 		release: make(chan struct{}),
 	}
 	h := newTestHost(t)
-	scfg := testShardConfig(1, 1)
-	scfg.CheckQuorum = config.BoolPtr(false)
+	scfg := testSteadyShardConfig(1, 1)
 	// Lets a witness join the single full replica, so witness adds are
 	// admitted and wait on the apply.
 	scfg.Witness.RequireFullReplicaMajority = config.BoolPtr(false)
@@ -223,7 +222,7 @@ func startBlockedShard(t *testing.T) (*Host, func(), func()) {
 	if err := h.StartShard(members, false, create, scfg); err != nil {
 		t.Fatalf("StartShard failed: %v", err)
 	}
-	waitForLeader(t, h, 1)
+	electSteadyLeader(t, h, 1)
 	// ExecuteOnLeader runs this handler on the local leader; it waits for its
 	// proposal to apply, so the call stays behind the held Update until its
 	// context is cancelled.

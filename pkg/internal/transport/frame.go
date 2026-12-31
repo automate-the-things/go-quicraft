@@ -65,8 +65,8 @@ const (
 	maxPoolBufSize = 256 * 1024
 
 	// batchFramingReserve is headroom reserved inside a frame for the
-	// MessageBatch header (BinVer, DeploymentID, SourceEpoch, SourceAddress,
-	// request count) and the per-message framing that sits on top of the raw
+	// MessageBatch header (BinVer, DeploymentID, SourceEpoch, MaxBinVer,
+	// SourceAddress, request count) and the per-message framing that sits on top of the raw
 	// entry payload bytes a replication batch is sized against.
 	batchFramingReserve = 64 * 1024
 )
@@ -75,8 +75,8 @@ const (
 // replication batch may carry and still fit in one transport frame.
 //
 // A message above this bound cannot be framed and is DROPPED by the send path:
-// raft does not advance the follower's next index, so it rebuilds the identical
-// oversized message on every replicate cycle and the follower can never catch
+// the follower's match index does not advance, so raft falls back to it, rebuilds
+// the identical oversized message each time and the follower can never catch
 // up (no backoff, no batch-size reduction, and no snapshot fallback because the
 // entries are still present). Configuration that sizes replication batches —
 // raft's maxReplicationPayload, i.e. Config.MaxApplyEntrySize — MUST be clamped
@@ -102,8 +102,8 @@ const (
 // Send-side framing admission control.
 //
 // A frame the peer will not accept is worse than no frame at all: the peer's
-// decoder rejects it and resets the stream, the sender reads that reset as a
-// generic write failure, and retrying the identical batch reproduces it
+// decoder rejects it and resets the stream, the sender drops the batch and
+// replaces the stream, and retrying the identical batch reproduces it
 // forever. The sender must therefore decide BEFORE writing whether a batch can
 // be carried, splitting what can be split and dropping (not retrying, and
 // never at the cost of the connection) what cannot.
@@ -246,7 +246,7 @@ func readFrameHeaderWindow(r io.Reader, w WireWindow) (length uint32, flags Fram
 
 // ValidateFrameHeader validates the 8-byte frame header in buf. Checks
 // magic bytes, wire version, flag bits (only FlagCompressed and FlagSnapshot
-// are defined), and payload length. Returns the appropriate typed error on
+// are accepted), and payload length. Returns the appropriate typed error on
 // failure.
 func ValidateFrameHeader(buf []byte) error {
 	return ValidateFrameHeaderWindow(buf, DefaultWireWindow())

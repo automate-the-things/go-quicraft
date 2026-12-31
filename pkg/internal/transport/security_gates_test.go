@@ -69,13 +69,8 @@ func (h *identityCapturingHandler) awaitIdentity(t *testing.T, d time.Duration) 
 // sender gate rests on.
 //
 // PeerAuth.Identity is what IsRemovedIdentity and the committed-sender check
-// consult; it is the fix for the msg.From quorum-forgery defect. Yet no test
-// asserted it was wired: all 41 PeerAuth references in this package's tests
-// are either `_ PeerAuth` in a handler signature or a literal `PeerAuth{}`
-// argument, so changing the construction site to `Identity: ""` left the suite
-// green. On a shard with committed identities that regression fails loudly, but
-// on an address-only shard it fails SILENTLY OPEN — a removed replica's
-// tombstone simply stops being enforced.
+// consult. The test sends a batch over a live mTLS connection and requires the
+// handler to receive the identity in the sender's certificate.
 //
 // The batch below carries an in-band From naming a DIFFERENT replica, so the
 // test also pins that the identity is taken from the connection rather than
@@ -111,13 +106,22 @@ func TestInboundPeerAuthCarriesConnectionIdentity(t *testing.T) {
 
 // TestListenerRefusesUnauthenticatedClients pins mandatory mTLS end to end.
 //
-// The existing coverage asserts on the struct FIELDS of the *tls.Config that
-// buildMTLSTLS returns — that ClientAuth is RequireAndVerifyClientCert, that
-// RootCAs is non-nil. That proves the config was built; it says nothing about
-// the config Start actually hands to Listen. Setting
-// serverTLS.ClientAuth = tls.NoClientCert at that call left every test in the
-// package passing, and no test anywhere dialled a live listener with a client
-// that genuinely lacks the property.
+// Asserting on the struct FIELDS of the *tls.Config that buildMTLSTLS returns
+// proves the config was built; it says nothing about the config Start actually
+// hands to Listen. This test dials a live listener with clients built from the
+// listener's own MTLSConfig, so they accept the listener, and each case differs
+// from an admitted client in one property:
+//
+//   - no-client-cert presents no certificate. The handshake refuses it; were a
+//     certificate not required there, refuseInboundPromiscuousCert would still
+//     refuse the connection after Accept.
+//   - foreign-ca-leaf presents a leaf of another CA. Only the listener's chain
+//     verification refuses it.
+//   - wrong-alpn offers another protocol. The listener refuses it in the
+//     handshake.
+//   - tls12-only allows no version from TLS 1.3 on. The client's own TLS
+//     library refuses that before it sends anything, so this case does not test
+//     the listener.
 //
 // NOTE on the QUIC subtlety this test is built around: under TLS 1.3 the
 // CLIENT finishes its handshake before the server has verified the client
@@ -126,7 +130,8 @@ func TestInboundPeerAuthCarriesConnectionIdentity(t *testing.T) {
 func TestListenerRefusesUnauthenticatedClients(t *testing.T) {
 	mtls := testMTLSConfig(t)
 	h := newIdentityCapturingHandler()
-	recv, sender, cleanup := transportPairWith(t, 42, h, newTestHandler())
+	recv, sender, cleanup := transportPairWith(t, 42, h, newTestHandler(),
+		func(c *Config) { c.MTLSConfig = mtls })
 	defer cleanup()
 
 	good, err := buildMTLSTLS(mtls, nil)
@@ -141,8 +146,10 @@ func TestListenerRefusesUnauthenticatedClients(t *testing.T) {
 	noCert := good.client.Clone()
 	noCert.Certificates = nil
 
-	foreignLeaf := foreign.client.Clone()
-	foreignLeaf.RootCAs = good.client.RootCAs
+	// The two test CAs have the same subject, so the client finds this leaf
+	// acceptable to the listener's CA list and does present it.
+	foreignLeaf := good.client.Clone()
+	foreignLeaf.Certificates = foreign.client.Certificates
 
 	wrongALPN := good.client.Clone()
 	wrongALPN.NextProtos = []string{"h3"}
@@ -157,7 +164,15 @@ func TestListenerRefusesUnauthenticatedClients(t *testing.T) {
 	waitForCount(t, h, before+1, 5*time.Second, "the control peer was never admitted: every negative case "+
 		"below would then pass for the wrong reason")
 
+	// SECOND CONTROL: the unmodified client configuration is admitted over the
+	// same raw dial the negative cases use, so a fault in that dial or its frame
+	// cannot make them pass.
 	target := recv.Addr().String()
+	before = h.countIdentities()
+	dialAndWriteBestEffort(t, good.client.Clone(), target)
+	waitForCount(t, h, before+1, 5*time.Second, "the raw dial with the unmodified client configuration "+
+		"was never admitted: every negative case below would then pass for the wrong reason")
+
 	for name, cfg := range map[string]*tls.Config{
 		"no-client-cert":  noCert,
 		"foreign-ca-leaf": foreignLeaf,
@@ -181,7 +196,9 @@ func TestListenerRefusesUnauthenticatedClients(t *testing.T) {
 // dialAndWriteBestEffort attempts a QUIC dial with cfg and, if it connects,
 // writes one well-formed message frame. Every failure is expected for the
 // negative cases and is therefore not an assertion — the assertion is made on
-// the SERVER side by the caller.
+// the SERVER side by the caller. The connection stays open until the test ends:
+// closing it right after the write could discard the frame before the listener
+// reads it.
 func dialAndWriteBestEffort(t *testing.T, cfg *tls.Config, target string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -191,7 +208,7 @@ func dialAndWriteBestEffort(t *testing.T, cfg *tls.Config, target string) {
 	if err != nil {
 		return // refused at handshake: the desired outcome
 	}
-	defer func() { _ = conn.CloseWithError(0, "test") }()
+	t.Cleanup(func() { _ = conn.CloseWithError(0, "test") })
 
 	stream, err := conn.OpenStreamSync(ctx)
 	if err != nil {
@@ -260,7 +277,7 @@ func peerVisibleCloseError(t *testing.T, conn *quic.Conn, timeout time.Duration)
 //
 // The phrase travels verbatim — quic-go's PackApplicationClose copies
 // ErrorMessage straight onto the wire, and only TLS-alert (crypto) closes have
-// their reason stripped — so "peer certificate revoked" was the readable answer
+// their reason stripped — so "peer certificate revoked" would be the readable answer
 // to a question the peer should have to work for. The precise verdict is still
 // logged locally at each close site; only the wire copy is removed.
 //

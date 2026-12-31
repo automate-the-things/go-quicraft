@@ -390,19 +390,31 @@ state at or above it.
 Raise the protected record durably and only ever upward; never lower it for the
 same barrier. A new barrier needs a new record
 ([Respond to a key compromise](#respond-to-a-key-compromise)).
-`CurrentEpoch` after `Initialize` of a fresh barrier is its first value, and
-after every rotation the value `Rotate` returns is the epoch to raise it to,
-but only from a `Rotate` whose starting epoch was established independently of
-the blob: by `Initialize`, or by an `Unseal` of the state in hand with no
-`SetSealedRootKey` since. `SetSealedRootKey` on an unsealed barrier (a live
-reload) adopts the blob's epoch without verifying its `StateMAC`, which only
-`Unseal` checks, and any `Rotate` before the next `Seal`, the host's scheduled
-or threshold rotation included, rotates from that epoch and restamps the state
-with a valid MAC that a later `Unseal` accepts, so an edited epoch can push the
-floor past the genuine state, which the next restart then refuses. Never load a
-blob into an unsealed barrier: quiesce the shards it serves, `Seal` it, then
-`SetSealedRootKey` and `Unseal`, and resume the shards, or raise the record
-again, only once that `Unseal` succeeds; one that fails leaves the barrier
+`CurrentEpoch` after `Initialize` of a fresh barrier is its first value. After
+that, raise it only from `BarrierConfig.VerifiedEpochHook`:
+
+```go
+cfg.VerifiedEpochHook = func(epoch uint64) error {
+	return raise(epoch) // raises your protected record durably
+}
+```
+
+The barrier calls the hook with the new epoch after every finished rotation, the
+ones the host starts included, and never after an `Unseal`, so
+`KeyRotationInterval` can stay on. Make the record durable before the hook
+returns nil. The hook runs while the barrier is locked, so it must not call the
+barrier. An error from it comes back from `Rotate` together with the new epoch:
+the barrier has already rotated and persisted its new state, so nothing is
+undone. Do not rotate again at once because of it; the record stays behind the
+barrier until the next rotation reports a higher epoch. The hook's contract is
+in [engineering.md](engineering.md#5-persistence).
+
+A barrier that is unsealed takes no blob its loaded root key does not verify,
+nor one that changes the epoch, salt or HKDF version: `SetSealedRootKey` returns
+`ErrLiveReloadKeyChange` and changes nothing. To load another blob, quiesce the
+shards the barrier serves, `Seal` it, then
+`SetSealedRootKey` and `Unseal`, and resume the shards
+only once that `Unseal` succeeds; one that fails leaves the barrier
 sealed. A successful `Unseal` does not by itself mean the barrier can write:
 with the default invocation counter, `Unseal` of a loaded blob rotates to a
 fresh epoch, and when that rotation fails (no state persister, a persister
@@ -414,18 +426,18 @@ Keep the shards paused until the barrier also has a write budget: check that
 `Limit()`; if it is not, fix the cause (for a full known-epoch set, call
 `PurgeEpochsBefore`) and `Rotate` before you resume. `TestSealBeforeReloadVerifiesTheBlob` in
 `pkg/seal/barrier_live_reload_floor_test.go` pins that order.
-The return value of `Rotate` is the only epoch the code hands you for this.
 The host also rotates the `WithBarrier` barrier itself, at start when the
 invocation budget is already spent, at the invocation threshold and on
-`KeyRotationInterval`, and its own API reports that epoch to no caller. Each
-such rotation that succeeds logs `key rotation completed` at Info with the new
+`KeyRotationInterval`. Each such rotation reaches the hook. It also logs
+`key rotation completed` at Info with the new
 epoch in its `epoch` field, but a log line is a diagnostic, not a delivery: it
 can be dropped, filtered or reordered on its way to you, so do not raise the
 record from it. Do not substitute `CurrentEpoch`: after any later `Unseal`, a
 restart included, it reports an epoch derived from the loaded blob, which must
 not raise the record (see below).
 
-To see the host's rotations, wrap the barrier you pass to `WithBarrier`. The
+Without the hook you can wrap the barrier you pass to `WithBarrier`; code
+written before the hook existed does this, and it keeps working. The
 host calls every rotation it starts through the `Barrier` interface, never
 through the concrete `*seal.Barrier`, so a wrapper that embeds `*seal.Barrier`
 and overrides only `Rotate` receives the epoch of each successful call, the
@@ -463,43 +475,34 @@ setup.
 
 Call `Rotate` on the wrapper, not on the inner barrier, for your own rotations
 too, so every rotation passes the same `record`. An error from `record` comes
-back as the rotation's error: the barrier has already rotated and persisted its
-new state, so nothing is undone, the host logs it at Error, does not log
+back as the rotation's error, like an error from the hook: the barrier has
+already rotated, the host logs the error, does not log
 `key rotation completed` and skips that rotation's retention purge, and the
 record stays behind the barrier until a later `Rotate` records a higher epoch.
 `TestHostRotation_WrapperRecordsEveryHostEpoch` and
 `TestHostRotation_WrapperRecordFailureIsReported` in
 `pkg/host_rotation_record_test.go` pin both.
 
-The wrapper narrows the window; it does not close it. The barrier's
-`StatePersister` writes the new sealed state inside the inner `Rotate`, before
-`record` runs, so between that write and the durable record, and after a crash
-or a failed `record` in that gap, the record holds the previous epoch and the
-floor still accepts the sealed state the rotation replaced. Each record write
-must therefore be durable before `record` returns. The rules above still
-apply: raise the record only from a `Rotate` whose starting epoch was
-established independently of the blob, so never load a blob into the unsealed
-barrier the wrapper serves. Without a wrapper, leave `KeyRotationInterval` at 0
-and rotate the `WithBarrier` barrier yourself with `Rotate`, often enough that
-its invocation budget never reaches the threshold. The threshold check cannot
-be turned off while invocation counting is on, so a rotation the host starts
-there can still happen; the record then stays at the epoch you last raised it
-to, and until your next `Rotate` raises it, the floor also accepts the sealed
-states between that epoch and the current one. The rotation `Unseal` performs
-at restart is not one of these: see below.
-That value is not a trusted floor: `Rotate` names the epoch after the one the
+Neither the hook nor a wrapper closes the window between the two writes. The
+barrier's `StatePersister` writes the new sealed state before the record is
+raised, so between that write and the durable record, and after a crash
+or a failed record write in that gap, the record holds the previous epoch and the
+floor still accepts the sealed state the rotation replaced. The rotation
+`Unseal` performs at restart is not reported: see below.
+The reported epoch is not a trusted floor: `Rotate` names the epoch after the one the
 barrier loaded and derives its key from the loaded sealed blob's root key and
 salt, so after a replayed blob unseals, `Rotate` can name an epoch whose key
 the node already used. Raising the record does not detect or undo a replay at
-or above the floor (tracked in #1659). `CurrentEpoch` after `Unseal` must not
+or above the floor. `CurrentEpoch` after `Unseal` must not
 raise the record beyond what it already holds: a replayed sealed blob at or
 above `MinEpoch` authenticates and unseals, and the epoch `Unseal` then
 reports, including the successor its restart rotation installs, derives from
 that blob. Until the record is raised, the previous sealed
-state still passes the floor. Known limit (tracked in #1659): the barrier
+state still passes the floor. Known limit: the barrier
 cannot tell an honest restart from a replay at or above the floor, so after a
 restart the floor stays where the record holds it until the next `Rotate`; and
-the `StatePersister` can be handed an epoch that unseal has not verified, so it
+the `StatePersister` is handed the stored blob's unverified epoch when a failed
+unseal is counted, so it
 must not raise the record from what it receives.
 
 It must be set on the config before `NewBarrier`, so a real deployment reads
@@ -514,11 +517,9 @@ newEpoch, err := barrier.Rotate(ctx)
 Or let the host do it on a schedule with `HostConfig.KeyRotationInterval` (24h
 is a reasonable production value; 0 means no scheduled rotation).
 Invocation-threshold rotation runs regardless whenever a barrier is configured.
-With `MinEpoch` set, either wrap the barrier so every rotation, the host's
-included, raises your record, or leave the schedule off and prefer your own
-`Rotate` calls: the host returns the epoch of a rotation it starts to no
-caller. Never load a blob into an unsealed
-barrier: seal it first and resume only after `Unseal` succeeds (see [Set `MinEpoch`](#set-minepoch)).
+With `MinEpoch` set, raise your record from `BarrierConfig.VerifiedEpochHook`,
+which reports every finished rotation, the host's included. To load another
+blob, seal the barrier first and resume only after `Unseal` succeeds (see [Set `MinEpoch`](#set-minepoch)).
 
 Rotation does not re-encrypt existing data. Old segments and snapshots keep
 their epoch's DEK until compaction deletes them.
@@ -599,8 +600,14 @@ replicas are not exposed by this one's key):
    its WAL with and a `snapFn` that returns the `(epoch, fileSize, err)` of
    `quicraft.ReencryptSnapshotFileSized` for each snapshot, so the migrated record
    carries the re-encrypted file's size ([log storage](../log-storage/user.md),
-   [snapshots](../snapshots/user.md)). If the copy fails or is interrupted,
-   delete the destination and start again: a partial copy opens without an error.
+   [snapshots](../snapshots/user.md)). If the copy fails part way or is
+   interrupted, delete the partial destination before you try again: a
+   partial copy opens without an error, and a second run refuses a
+   destination that is not empty. Delete it only if you know that it was
+   absent or empty before the run that failed. A run refused because the
+   destination was not empty (`dest-not-empty`) or locked (`ErrDirLocked`)
+   wrote nothing there. After either, and after any other `open-dest` error,
+   check what that directory holds before you delete anything.
 3. Verify the destination, swap it into place, and persist the new barrier's
    sealed blob (`SealedRootKeyData`). If you keep a `MinEpoch` record, start a
    new one for the new barrier, set to the new barrier's `CurrentEpoch()`.
@@ -672,8 +679,8 @@ be re-encrypted under a new AES-GCM barrier.
 
 ## Run without encryption
 
-`NewNoneStrategy()` gives you `StrategyNone`: the identity encrypter, which
-preserves the 8-byte epoch prefix so downstream readers stay well-formed but
+`NewNoneStrategy()` gives you `StrategyNone`: a pass-through encrypter, which
+adds an 8-byte zero epoch prefix so downstream readers stay well-formed but
 encrypts nothing. Snapshot artifacts are then protected only by their recorded
 length and xxhash64, and WAL records only by CRC32: both detect accidental
 corruption, not tampering.
@@ -702,7 +709,7 @@ Wire one.
 **`ErrKnownEpochsExhausted` from `Rotate`**: the barrier tracks 4096 epochs. Call
 `PurgeEpochsBefore` with the oldest epoch your data still needs, then `Rotate`.
 
-**`ErrInvalidSealedEpoch` from `Rotate`**: the epoch is already the largest
+**`ErrEpochExhausted` from `Rotate`**: the epoch is already the largest
 value it can hold, so there is no next one. Nothing was derived or persisted,
 and the current key keeps decrypting. `Rotate` reports this before
 `ErrKnownEpochsExhausted`, because a purge cannot help here. The key encrypts
@@ -729,8 +736,41 @@ process must own a sealed blob at a time; the fence detects the violation but is
 (`ErrDirLocked`), which covers a blob persisted inside them; a blob persisted
 anywhere else needs its own exclusive lock or a compare-and-swap persister.
 
+**`*StatePersistError` with `Op` `"claim"` from `Unseal`**: your
+`StatePersister` returned an error while `Unseal` claimed the blob, and the
+barrier stays sealed. The persister may still have stored the blob. Call
+`Unseal` again on the same barrier once storage works; do not load the blob
+again with `SetSealedRootKey` first. If this barrier was unsealed before in
+the same process, the stored claim then looks like a second process and the
+barrier answers `ErrBarrierSuperseded`; restart the process in that case.
+The retry writes the same epoch and generation again. When the store kept the
+first write, the retry works only with a persister that accepts a repeated
+write. If yours is a compare-and-swap persister and it refuses the retry, the
+store may hold your first write, or another process may have written the blob:
+
+1. Confirm that no other process owns the blob. If one does, stop it first.
+2. `Seal` the old barrier if it is unsealed, and stop using it.
+3. Restart the process, or build a new `Barrier`, and load the current blob from
+   the store with `SetSealedRootKey`. The persister must compare against that
+   blob.
+4. Call `Unseal` on the new barrier.
+
+**`*StatePersistError` with `Op` `"claim"` from `SetSealedRootKey`**: you loaded
+a blob into an unsealed barrier, and your `StatePersister` returned an error for
+it. The barrier stays unsealed with the state it had, so do not call `Unseal`:
+it returns `ErrBarrierUnsealed`. Once storage works, call `SetSealedRootKey`
+again with the blob you meant to load. This retry also writes the same epoch and
+generation again; if a compare-and-swap persister refuses it, follow the steps
+above.
+
+**`ErrLiveReloadKeyChange`**: you called `SetSealedRootKey` on an unsealed
+barrier with a blob that its loaded root key does not verify, or with one that
+changes the epoch, salt or HKDF version. Nothing changed. `Seal` the barrier,
+load the blob, then `Unseal`. If the blob is not genuine, that `Unseal` fails
+and the barrier stays sealed, so check where the blob came from first.
+
 **`ErrSealedEpochRollback`**: the blob you loaded is older than `MinEpoch`, or
-older than the state the barrier already holds. Either you restored a backup, or
+older than the newest state a root key has verified in this process. Either you restored a backup, or
 someone rolled the file back. Do not lower `MinEpoch` to make it load. The one
 exception is a barrier you have just replaced with a newly initialized one: its
 record starts again

@@ -29,12 +29,10 @@ import (
 // that moment every other tenant on the shard is refused at-most-once delivery
 // — not by a bug in Raft, but by a limit working exactly as written.
 //
-// The assertion is deliberately in two halves, and the SECOND half is the one
-// that matters. "Owner A is eventually refused" passes against a manager with
-// no per-owner cap at all, because A hits the shard-wide limit sooner or later;
-// what distinguishes a fixed manager from a broken one is that owner B is still
-// admitted afterwards. Without the cap, A has consumed the table and B's
-// registration fails too.
+// The assertion is deliberately in two halves. Owner A is refused one past its
+// cap while the table is far from full, which a manager with no per-owner cap
+// does not do; and owner B is still admitted afterwards, which a cap that
+// counted every owner's sessions together would not allow.
 func TestOwnerCapStopsOneOwnerExhaustingTheTable(t *testing.T) {
 	const (
 		ownerA      = 0xA
@@ -69,8 +67,8 @@ func TestOwnerCapStopsOneOwnerExhaustingTheTable(t *testing.T) {
 			"delivery.", maxPerOwner+1, err, m.Count(), maxPerOwner, maxTotal)
 	}
 
-	// The half that actually distinguishes the fix: a DIFFERENT owner is
-	// unaffected. A's refusal must be A's alone.
+	// The second half: a DIFFERENT owner is unaffected. A's refusal must be
+	// A's alone.
 	if err := m.Register(3000, ownerB, 101); err != nil {
 		t.Fatalf("Register for owner B = %v, want nil. Owner A hitting its cap "+
 			"must not consume anything B needs — that is the whole point of a "+

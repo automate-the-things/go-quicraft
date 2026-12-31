@@ -270,8 +270,8 @@ func TestSyncDirWith(t *testing.T) {
 }
 
 // seamFS is a filesystem seam for MkdirAllSyncedWith: Stat answers from a set
-// of present directories, MkdirAll adds the whole chain to it, and every call
-// is logged in order.
+// of present directories, MkdirAll adds the whole chain to it, and every
+// MkdirAll and syncDir call is logged in order.
 type seamFS struct {
 	present  map[string]bool
 	log      []string

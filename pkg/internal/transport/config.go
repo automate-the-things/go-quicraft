@@ -89,10 +89,6 @@ const (
 	// recorded.
 	snapshotRejectIO snapshotRejectReason = "io_error"
 
-	// snapshotRejectPolicy covers transfers refused by a security policy
-	// rather than by a defect, currently only arrival over 0-RTT.
-	snapshotRejectPolicy snapshotRejectReason = "policy"
-
 	// snapshotRejectUnauthorized covers transfers the handler refused from
 	// the stream header (MessageHandler.AuthorizeSnapshot), before any receive
 	// slot or memory was taken.
@@ -128,8 +124,11 @@ const (
 	// payload).
 	dropReasonMarshalFailed = "marshal_failed"
 
-	// dropReasonProtocolViolation is an inbound frame discarded before its
-	// messages could be parsed, so neither shard nor target is known.
+	// dropReasonProtocolViolation is an inbound frame refused as a protocol
+	// violation, or a peer refused by the peer verification exchange. Most
+	// frames are refused before their batch is decoded, some after (a foreign
+	// DeploymentID). A decoded batch can name several shards and targets, so
+	// every one is counted at shard 0 and target 0.
 	dropReasonProtocolViolation = "protocol_violation"
 
 	// dropReasonUnsendable is a message no peer can accept — more entries
@@ -166,7 +165,7 @@ const (
 
 	// defaultStreamReadIdleTimeout bounds how long an inbound stream read
 	// waits at a clean frame boundary before re-checking the connection's
-	// liveness. It is NOT a stream lifetime: an idle stream on a live
+	// liveness. It is not a stream lifetime: an idle stream on a live
 	// connection is kept open across re-checks (replication streams sit idle
 	// between bursts while heartbeats keep the connection alive). Only a dead
 	// connection or a half-delivered frame stall ends a stream.
@@ -178,7 +177,7 @@ const (
 	frameReadActiveTimeout = 30 * time.Second
 
 	// QUIC flow-control window sizes. These bound memory quic-go buffers
-	// BEFORE the application reads a frame, which is separate from (and
+	// before the application reads a frame, which is separate from (and
 	// additional to) MaxMessageReceiveMemory.
 	//
 	// initialStreamReceiveWindow is the starting per-stream window;
@@ -284,13 +283,6 @@ type Config struct {
 	// transport connections. Must provide CACert, Cert, and Key.
 	MTLSConfig *MTLSConfig
 
-	// Enable0RTT has no effect: early data needs a resumed TLS session, and
-	// no session is resumed between members (buildMTLSTLS keeps no session
-	// cache and issues no tickets), so no connection carries early data.
-	// It is still accepted and still requires MTLSConfig; Validate returns
-	// ErrInsecure0RTT without it. Default: false.
-	Enable0RTT bool
-
 	// StreamPoolSize is the number of streams in the pool per connection.
 	// Stream 0 is reserved for heartbeats; streams 1..N-1 carry data.
 	// Default: 16.
@@ -328,7 +320,7 @@ type Config struct {
 	// *MaxMessageReceiveMemoryTooSmallError. One peer may hold at most a
 	// quarter of the budget, floored at one maximum-frame charge.
 	//
-	// It bounds APPLICATION frame buffers only. QUIC also buffers received
+	// It bounds application frame buffers only. QUIC also buffers received
 	// bytes before the application reads them, up to MaxIncomingConnections *
 	// the per-connection receive window; that window is derived from this
 	// value (see connectionReceiveWindow), so the total inbound receive
@@ -366,11 +358,11 @@ type Config struct {
 	// Prevents decompression bombs. It must equal MaxFrameSize; zero selects
 	// that value and anything else is rejected by Validate.
 	//
-	// It is NOT a per-node tunable. MaxFrameSize is a compile-time constant
-	// and is what the SEND path admits against (messageFrameError,
+	// It is not a per-node tunable. MaxFrameSize is a compile-time constant
+	// and is what the send path admits against (messageFrameError,
 	// sendableGroup), so a receiver configured below it rejects frames every
 	// sender in the cluster considers valid. The sender treats that rejection
-	// as a frame-level failure — it drops the batch and KEEPS the connection
+	// as a frame-level failure — it drops the batch and keeps the connection
 	// (deliberately, so a wire-version mismatch cannot become a dial storm) —
 	// so the misconfigured replica simply stops making replication progress,
 	// with a 10s-rate-limited warning and a "peer_rejected" drop counter as
@@ -417,7 +409,7 @@ type Config struct {
 
 	// StreamReadIdleTimeout bounds how long an inbound stream read waits at a
 	// clean frame boundary before re-checking connection liveness. An idle
-	// stream on a LIVE connection is kept open (not abandoned), so a
+	// stream on a live connection is kept open (not abandoned), so a
 	// replication stream that sits idle between bursts is not torn down while
 	// the leader still holds and reuses it. Default: 30s.
 	StreamReadIdleTimeout time.Duration
@@ -482,6 +474,12 @@ type Config struct {
 	// the exchange, in addition to the refusal counter and the sampled log
 	// line. It must be bounded and non-blocking. Nil is a no-op.
 	OnPeerRefused func(remote string, err error)
+
+	// AdmissionCheck, when set, is asked for every new inbound connection
+	// before its TLS handshake starts; an error, a panic or a runtime.Goexit
+	// refuses the connection (see admission.go). Nil admits every address to
+	// the handshake.
+	AdmissionCheck config.AdmissionCheck
 
 	// EventListener holds optional event callbacks for connection and
 	// snapshot lifecycle events. May be nil.
@@ -678,12 +676,6 @@ func (c *Config) Validate() error {
 	}
 	if c.MaxStreamsPerConnection < 1 {
 		return ErrInvalidMaxStreamsPerConnection
-	}
-	// 0-RTT requires mTLS because 0-RTT data is replayable. Without
-	// mutual authentication, an attacker could replay captured 0-RTT
-	// packets to execute unauthorized operations.
-	if c.Enable0RTT && c.MTLSConfig == nil {
-		return ErrInsecure0RTT
 	}
 	return validateMTLSConfig(c.MTLSConfig)
 }

@@ -85,7 +85,8 @@ func (q *quiesceState) exit() {
 // reaches the leader, whether it is appended or refused, a read at the
 // leader, a proposal or a read at a follower (before it is refused for want
 // of a leader), and a Replicate a follower
-// receives. Heartbeats, responses and the other protocol messages do not
+// accepts from its leader.
+// Heartbeats, responses and the other protocol messages do not
 // count. A role change, a new term (even under the same leader), or a
 // leader that becomes unknown or another one, ends quiesce through exit instead (raft.becomeFollower and the other role
 // transitions), as does an expired quiesced election timeout or a leader

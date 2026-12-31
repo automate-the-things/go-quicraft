@@ -207,9 +207,9 @@ func TestCompactPreservesBootstrapSegment(t *testing.T) {
 		t.Fatalf("SaveBootstrap: %v", err)
 	}
 
-	// Roll the early entries into later segments by forcing several rotations.
+	// Write enough entries to force several rotations.
 	// The bootstrap record stays in the early segment while the live entries
-	// move on, leaving that segment holding only soon-to-be-compacted entries
+	// land in later ones, leaving that segment holding only soon-to-be-compacted entries
 	// plus the bootstrap.
 	big := make([]byte, 16*1024)
 	for i := uint64(1); i <= 30; i++ {
@@ -268,7 +268,7 @@ func TestRemoveNodeDataPreservesSharedSegment(t *testing.T) {
 	}
 
 	// Replica 2's State and Snapshot land in the early segment FIRST so both
-	// share the early segment files with replica 1's about-to-be-compacted
+	// share the early segment files with replica 1's soon-to-be-removed
 	// entries.
 	if err := db.SaveNodeState(1, 2, logdb.State{Term: 9, Vote: 2, Commit: 11}); err != nil {
 		t.Fatalf("SaveNodeState(replica 2): %v", err)
@@ -346,9 +346,9 @@ func TestRemoveNodeDataPreservesSharedSegment(t *testing.T) {
 
 // TestCompactRespectsCommittedHWM verifies the guard: a Compact must never
 // delete a segment that is durably written but not yet reflected in the
-// in-memory index or meta pins. SaveState releases shard.mu between its durable
-// WAL write (Phase 1) and its in-memory commit (Phase 3); a concurrent Compact
-// running in that window would otherwise GC the just-written segment.
+// in-memory index or meta pins. SaveState holds shard.mu from its durable WAL
+// write (Phase 1) to its in-memory commit (Phase 3); the guard keeps GC correct
+// without relying on that lock.
 //
 // The window is reproduced deterministically (no goroutines) by writing a
 // record directly through the shard — which is durable and may rotate to a new
@@ -540,8 +540,8 @@ func TestCompactPreservesSnapshotSegment(t *testing.T) {
 		t.Fatalf("Open: %v", err)
 	}
 
-	// Write a snapshot record FIRST so it lands in the early segment, along
-	// with a small batch of entries (1-5). The snapshot carries membership so
+	// Write a snapshot record FIRST so it lands in the early segment,
+	// before any entry. The snapshot carries membership so
 	// recovery loss would be observable.
 	ss := logdb.Snapshot{
 		Index:       5,

@@ -62,7 +62,8 @@ func (e *NoResultsError) Error() string {
 	return "no benchmark results collected"
 }
 
-// ParseFailureError indicates that JSON parsing of benchmark output failed.
+// ParseFailureError indicates that JSON parsing of benchmark output, or
+// encoding a suite as JSON, failed.
 type ParseFailureError struct {
 	Detail string
 }

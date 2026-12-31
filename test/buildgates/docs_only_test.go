@@ -37,14 +37,15 @@ var fileReadCalls = map[string]bool{
 
 // TestDocsTestedPatternCoversTestReadTargets pins DOCS_TESTED_PATTERN (#1250)
 // against the files the repository's tests read: every os.ReadFile, os.Open
-// or filepath.Glob target in a _test.go that resolves, from the test's
-// package directory, to a repository file in the docs-only class
+// or filepath.Glob target in a _test.go that testReadTargets can evaluate and
+// that resolves, from the test's package directory, to a repository file in the docs-only class
 // (DOCS_ONLY_PATTERN) must also match DOCS_TESTED_PATTERN. Otherwise a PR
 // changing only that file is classed docs-only, skips the unit job that reads
 // it, and main goes red after the merge. Removing an alternative from the
 // pattern (docs/observability/, say) makes this test name the test file and
 // the target it reads.
 func TestDocsTestedPatternCoversTestReadTargets(t *testing.T) {
+	t.Parallel()
 	wfEnv, _ := docsOnlyStep(t)
 	docsOnly := regexp.MustCompile(wfEnv["DOCS_ONLY_PATTERN"])
 	tested := regexp.MustCompile(wfEnv["DOCS_TESTED_PATTERN"])
@@ -90,10 +91,6 @@ func TestDocsTestedPatternCoversTestReadTargets(t *testing.T) {
 	}
 }
 
-// testReadTargets maps each repository-relative file a _test.go reads, by a
-// call in fileReadCalls with an argument it can evaluate, to the test files
-// that read it. Targets outside the repository (temporary directories) and
-// arguments it cannot evaluate are left out.
 // uncoveredDocReads lists, sorted, each read target in the docs-only class
 // that tested does not match, with the test files reading it.
 func uncoveredDocReads(targets map[string][]string, docsOnly, tested *regexp.Regexp) []string {
@@ -107,6 +104,10 @@ func uncoveredDocReads(targets map[string][]string, docsOnly, tested *regexp.Reg
 	return out
 }
 
+// testReadTargets maps each repository-relative file a _test.go reads, by a
+// call in fileReadCalls with an argument it can evaluate, to the test files
+// that read it. Targets outside the repository (temporary directories) and
+// arguments it cannot evaluate are left out.
 func testReadTargets(t *testing.T) map[string][]string {
 	t.Helper()
 	root, err := filepath.Abs(repoRoot)

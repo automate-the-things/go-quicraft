@@ -20,11 +20,11 @@ import (
 	"time"
 )
 
-// TestEngine_StopIsIdempotent pins the property Node.Stop already had and
-// Engine.Stop did not.
+// TestEngine_StopIsIdempotent verifies that repeated Engine.Stop calls return
+// without a panic.
 //
-// Engine.Stop closes four stop channels unconditionally, so a second call
-// panicked with "close of closed channel". That is reachable from ordinary
+// Engine.Stop closes its stop channels under a sync.Once; without it a second
+// call would panic with "close of closed channel". A second call is ordinary
 // use: Host.Close documents ITSELF as idempotent and calls Engine.Stop, and a
 // supervisor that stops the engine before closing the host — or any teardown
 // that runs both a deferred and an explicit shutdown — makes the second call.

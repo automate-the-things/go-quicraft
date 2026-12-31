@@ -73,7 +73,7 @@ func loadFixture(t *testing.T, name string) []porcupine.Event {
 
 // TestPrune_ResolvesTheCIUnknowns is the whole argument for the prune, on the
 // two histories that motivated it. Raw, each exhausts a short budget; pruned,
-// each decides Ok in milliseconds. The short raw budget keeps the test fast
+// each must decide Ok within 30s. The short raw budget keeps the test fast
 // while still demonstrating the search does not finish on its own -- key-43
 // did not finish in 30 minutes.
 func TestPrune_ResolvesTheCIUnknowns(t *testing.T) {
@@ -180,10 +180,10 @@ func strandedGetsHistory(stranded, rounds int, final string) []porcupine.Event {
 	return append(events, tail...)
 }
 
-// TestPrune_IndeterminateGets pins pruneIndeterminateGets: a history whose
-// stranded reads exhaust the raw search decides at once without them, the
-// verdict on a legal history is Ok, and a completed read that returned an
-// impossible value is still rejected as Illegal.
+// TestPrune_IndeterminateGets pins pruneIndeterminateGets: exactly the stranded
+// reads go, the history decides within 5s without them, the verdict on a legal
+// history is Ok, and a completed read that returned an impossible value is
+// still rejected as Illegal.
 func TestPrune_IndeterminateGets(t *testing.T) {
 	const stranded, rounds = 28, 12
 	last := fmt.Sprintf("a%d", rounds-1)

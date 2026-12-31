@@ -76,15 +76,15 @@ const (
 	// inboundIdleRetention is how long an INBOUND connection may carry no
 	// frame at all before it is reclaimed.
 	//
-	// Nothing else ever reclaims one. This node's own quic.Config sets
+	// Nothing else reclaims one for being idle. This node's own quic.Config sets
 	// KeepAlivePeriod (10s) below MaxIdleTimeout (30s) for BOTH roles, so the
 	// listener PINGs every accepted connection indefinitely and QUIC's idle
-	// timeout can never fire on it; cleanStaleConnections reaps only
-	// connections whose context is ALREADY dead, and CloseTarget reaches the
-	// outbound half. A peer that completes a handshake and then says nothing
-	// therefore holds one of MaxIncomingConnections (256) and one of
-	// MaxConnectionsPerIP (16) for the process lifetime, for the cost of
-	// answering a PING every 10 seconds.
+	// timeout can never fire on it; cleanStaleConnections reaps only OUTBOUND
+	// connections whose context is ALREADY dead, and CloseTarget and
+	// CloseMember act only when called for that peer. A peer that completes a
+	// handshake and then says nothing would otherwise hold one of
+	// MaxIncomingConnections (256) and one of MaxConnectionsPerIP (16) for the
+	// process lifetime, for the cost of answering a PING every 10 seconds.
 	//
 	// It is set to the same order as peerIncarnationRetention and an order of
 	// magnitude above MaxIdleTimeout: any live Raft peering is far busier than
@@ -330,7 +330,7 @@ func (t *QUICTransport) replaceUnboundPeer(target string, conn *quic.Conn, prese
 }
 
 // dialRefusalCooldown is how long a target whose peer failed the identity pin
-// is not dialed again. Refusing a peer costs a full QUIC and TLS handshake,
+// or the peer-verification exchange is not dialed again. Refusing a peer costs a full QUIC and TLS handshake,
 // and every send that misses the connection cache would otherwise pay one: a
 // handshake and log storm against that peer at the sender's message rate.
 const dialRefusalCooldown = time.Second
@@ -343,8 +343,8 @@ type dialRefusalKey struct {
 	want   string
 }
 
-// dialRefusal records a dial refused by the identity pin, for
-// dialRefusalCooldown.
+// dialRefusal records a dial refused by the identity pin or by the
+// peer-verification exchange, for dialRefusalCooldown.
 type dialRefusal struct {
 	at  time.Time
 	err error
@@ -1055,14 +1055,15 @@ func (t *QUICTransport) removeAndCloseConnection(target string, reason string) b
 // stream, send-queue and incarnation teardown, which stays keyed on a cached
 // outbound exactly as before.
 //
-// It exists because nothing else ever closes a connection to a peer that is
-// simply GONE. KeepAlivePeriod is below MaxIdleTimeout, so quic-go PINGs the
+// It exists because nothing else closes a busy or outbound connection to a peer
+// that is simply GONE. KeepAlivePeriod is below MaxIdleTimeout, so quic-go PINGs the
 // connection indefinitely and it never idle-closes; cleanStaleConnections only
 // reaps connections whose context is ALREADY dead, and a removed-but-still-
 // running member answers keep-alives forever. Without an explicit teardown the
 // connection, its streams, its epoch records and its keep-alive traffic persist
-// for the process lifetime. That is true in BOTH directions, and the inbound
-// one is not a subset of the outbound: a removed member that dialed this node
+// for the process lifetime; an inbound one goes earlier only once it has carried
+// no frame for inboundIdleRetention (reapIdleInboundConns). The inbound
+// direction is not a subset of the outbound: a removed member that dialed this node
 // while this node never dialed it has no outbound entry at all, so an
 // outbound-only teardown reclaimed exactly nothing.
 //
@@ -1071,8 +1072,8 @@ func (t *QUICTransport) removeAndCloseConnection(target string, reason string) b
 // tear down live, healthy connections, because registry entries legitimately
 // vanish (or have not appeared yet) under a healthy connection — a shard
 // teardown that precedes its own restart, a rolled-back speculative
-// pre-register, a joining replica with empty membership, bootstrap-snapshot
-// authorization by address, and multi-minute in-flight snapshot streams.
+// pre-register, a joining replica with empty membership, and multi-minute
+// in-flight snapshot streams.
 //
 // CALLER CONTRACT: one connection is keyed by ADDRESS and multiplexed across
 // every shard that talks to that host (see conns and streamIndexFor, which maps
@@ -1379,8 +1380,8 @@ func ownerIsLivePooled(owner, pooled *quic.Conn, pooledOK bool) bool {
 	return owner != nil && pooledOK && pooled == owner && owner.Context().Err() == nil
 }
 
-// closeStreamQuietly closes a stream getStream is discarding; a close error is
-// diagnostic only.
+// closeStreamQuietly closes a stream getStream or preOpenHeartbeatStream is
+// discarding; a close error is diagnostic only.
 //
 // The diagnostic is contained: getStream closes two streams back to back on
 // one path, and a log handler ending the first close's goroutine left the
@@ -1394,7 +1395,8 @@ func closeStreamQuietly(stream *quic.Stream, msg, target string, shardID uint64)
 }
 
 // getStream returns a pooled QUIC stream for the given target. Heartbeats
-// use stream index 0, data messages use (shardID % (poolSize-1)) + 1.
+// use stream index 0, data messages use (shardID % (poolSize-1)) + 1, or
+// index 0 too when the pool size is 1.
 // The stream pool is sharded across streamShardCount buckets to reduce
 // lock contention.
 //
@@ -1723,9 +1725,9 @@ func (s *inboundConnState) touch(now time.Time) {
 // This is the IDLE half of the inbound reclaim policy; closeInboundFromPeer is
 // the UNAUTHORIZED half and revokeCheckConnections the REVOKED half. All three
 // run without a goroutine of their own — the first and third on the existing
-// 30s cleanup tick, the second event-driven from CloseTarget — so post-
-// admission inbound state is bounded by one tick interval rather than by the
-// process lifetime.
+// 30s cleanup tick, the second event-driven from CloseTarget — so an idle
+// inbound connection is held for at most inboundIdleRetention plus one tick
+// interval rather than for the process lifetime.
 //
 // The close is all that is needed to reclaim the rest: it cancels the
 // connection context, AcceptStream fails, handleConnection returns, and its
@@ -1834,9 +1836,9 @@ func (t *QUICTransport) closeInboundOnShutdown() int {
 
 // cleanStaleConnections removes connections whose context is done and
 // evicts all pooled streams that targeted the dead connection. Without
-// stream eviction, subsequent getStream calls would return cached but
-// broken streams, causing repeated write failures until the stream is
-// individually evicted by sendBatch. It also reaps the incarnation records of
+// stream eviction, each broken stream would stay pooled until a getStream
+// call for its key found its connection dead and evicted it
+// (cachedStream). It also reaps the incarnation records of
 // peers that are neither connected nor talking.
 //
 // Nothing but map surgery happens under connMu. connMu is the transport's
@@ -1922,9 +1924,10 @@ func (t *QUICTransport) cleanStaleConnections() {
 }
 
 // evictStreamsForTarget removes and closes all pooled streams whose
-// streamKey targets the given address. Called when a connection dies
-// so that subsequent getStream calls will open fresh streams on a
-// new connection instead of returning stale, broken streams.
+// streamKey targets the given address, whichever connection they were
+// opened on. Called when the connection to an address is torn down as a
+// whole (CloseTarget, and dropFailedStreamConn for a stream with no known
+// owner); a dead connection's own streams go through evictStreamsOwnedBy.
 func (t *QUICTransport) evictStreamsForTarget(target string) {
 	for i := range t.streamShards {
 		shard := &t.streamShards[i]
@@ -2237,6 +2240,9 @@ func canonicalCertHost(host string) string {
 //     node by IP while its RaftAddress is a hostname, which made a node flag
 //     ITSELF.
 //
+// An EMPTY peerHost, which names no host to compare, is reported as co-located
+// too.
+//
 // Certificates are matched on host alone, so neither case can be given
 // per-node SANs; flagging them would fail single-machine and mixed-form
 // deployments while telling the operator nothing they could act on.
@@ -2257,7 +2263,7 @@ func isCoLocatedCertHost(selfHost, peerHost string) bool {
 // inboundAuthorizedFor answers "is the claimed address present in the sender's
 // certificate", and three separate controls reduce to that answer: clearing a
 // spoofed SourceAddress, deciding who may mutate peerEpoch and evict a live
-// outbound, and binding a snapshot sender to its shard identity. Presence is
+// outbound, and learning a member's route from a SourceAddress. Presence is
 // only a meaningful authorization when SANs are EXCLUSIVE per node. Issue the
 // cluster one wildcard certificate (*.raft.example.com) or one certificate
 // carrying every node's SAN — both routine, both perfectly valid against the CA
@@ -2325,22 +2331,23 @@ func verifyCertificateExclusivity(leaf *x509.Certificate, selfAddr string, peers
 // never executes them at all — it simply does not call them. Only a check on
 // what arrives can refuse a peer that did not cooperate.
 //
-// The rule, and why it is the right one: every in-band authorization the
-// transport and the message handler perform reduces to "does the sender's
+// The rule, and why it is the right one: every ADDRESS-scoped in-band decision
+// the transport and the message handler make reduces to "does the sender's
 // certificate cover this address". A leaf that covers this node's host covers
 // every OTHER member's host too under the certificate shapes that produce it —
 // a wildcard SAN (*.raft.example.com) or one shared certificate carrying every
-// node's SAN. Its holder can therefore assert any member's msg.From and have
-// forged ReplicateResp and RequestVoteResp counted toward quorum. This node
+// node's SAN. Its holder can therefore claim any member's SourceAddress. It
+// cannot assert another member's msg.From, which is bound to the peer's node
+// identity and not to its SANs (see PeerAuth). This node
 // cannot enumerate the other members here (the transport has no shard
 // membership), but it does not need to: it is itself a member, so "covers me"
 // is a sound proxy for "covers everyone", and it is a fact this node can check
 // against nothing but its own configured address.
 //
 // It is done ONCE PER CONNECTION, deliberately. The per-message alternative —
-// probing each member address through senderAuthorized — thrashes the
+// probing each member address through inboundAuthorizedForCached — thrashes the
 // 4-slot-per-connection decision cache and trips its 16-distinct-miss
-// fail-closed cap (see inboundAuthorizedForCached), which would permanently
+// fail-closed cap (srcAddrAuthMaxDistinct), which would permanently
 // kill every connection on any shard with five or more members. A certificate
 // is fixed for the life of a connection, so once is also sufficient.
 //
@@ -2653,8 +2660,8 @@ func (t *QUICTransport) releaseConnMsgRecvBudget(conn *quic.Conn, n int64) {
 	v.(*peerMsgBudget).reserved.Add(-n)
 }
 
-// ConnectionCount returns the number of active connections in the pool.
-// Used for testing and metrics.
+// ConnectionCount returns the number of outbound connections in the pool,
+// a dead one not yet removed included. Used for testing.
 func (t *QUICTransport) ConnectionCount() int {
 	t.connMu.RLock()
 	n := len(t.conns)
@@ -2663,7 +2670,7 @@ func (t *QUICTransport) ConnectionCount() int {
 }
 
 // StreamCount returns the total number of pooled streams across all shards.
-// Used for testing and metrics.
+// Used for testing.
 func (t *QUICTransport) StreamCount() int {
 	total := 0
 	for i := range t.streamShards {
@@ -2693,7 +2700,8 @@ func isPeerFrameRejection(err error) bool {
 
 // streamIndexFor returns the stream-pool index a message with the given shard
 // uses: heartbeats are pinned to index 0 so they are never queued behind a
-// replication burst, data messages are spread over the remaining indices.
+// replication burst, data messages are spread over the remaining indices. A
+// StreamPoolSize of 1 leaves none, and data shares index 0.
 func (t *QUICTransport) streamIndexFor(shardID uint64, isHeartbeat bool) uint64 {
 	if isHeartbeat {
 		return 0
@@ -2707,11 +2715,11 @@ func (t *QUICTransport) streamIndexFor(shardID uint64, isHeartbeat bool) uint64 
 
 // evictStream removes and closes exactly one pooled stream, leaving the
 // connection and every other stream on it untouched. Used when a stream is
-// individually unusable (the peer reset it) rather than when the connection is
-// suspect — evictStreamsForTarget plus removeAndCloseConnection remains the
-// response to a dead connection.
+// individually unusable (the peer reset it, or its connection is no longer the
+// pooled one) rather than when the pooled connection is suspect —
+// dropFailedStreamConn is the response to a failed write.
 //
-// The pooled entry is replaced only if it is still the same stream: a
+// The pooled entry is removed only if it is still the same stream: a
 // concurrent sender may already have opened a healthy replacement at this key,
 // and evicting that would leak it along with its flow-control credit.
 func (t *QUICTransport) evictStream(target string, shardID uint64, isHeartbeat bool, stream *quic.Stream) {

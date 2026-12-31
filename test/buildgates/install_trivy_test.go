@@ -29,8 +29,9 @@ const (
 	trivyReleaseURL   = "https://github.com/aquasecurity/trivy/releases/download/"
 )
 
-// trivyArchive is a release archive. The trivy in it leaves a file next to
-// itself when it runs, which the installer must never make it do.
+// trivyArchive is a release archive whose trivy is body. The body
+// TestInstallTrivy gives it leaves a file next to itself when it runs, which
+// the installer must never make it do.
 func trivyArchive(t *testing.T, body string) []byte {
 	t.Helper()
 	var buf bytes.Buffer
@@ -53,6 +54,19 @@ func trivyArchive(t *testing.T, body string) []byte {
 	return buf.Bytes()
 }
 
+// trivyStubCurl serves the files of $STUB_SERVE by their base name and records
+// each URL in $STUB_URLS.
+const trivyStubCurl = `#!/bin/sh
+case " $* " in *" --proto =https --tlsv1.2 "*) ;; *) echo "curl without https only: $*" >&2; exit 2 ;; esac
+while [ $# -gt 1 ]; do
+  if [ "$1" = -o ]; then out=$2; shift; fi
+  shift
+done
+echo "$1" >> "$STUB_URLS"
+[ -f "$STUB_SERVE/${1##*/}" ] || exit 22
+cat "$STUB_SERVE/${1##*/}" > "$out"
+`
+
 // trivyInstall is one run of scripts/install-trivy.sh with a stub curl, which
 // serves the files of served by their base name, and a stub uname.
 type trivyInstall struct {
@@ -60,6 +74,7 @@ type trivyInstall struct {
 	served   map[string][]byte
 	args     []string // after the install directory
 	present  string   // a trivy already in the install directory
+	stdin    bool     // send the script to `bash -s --`, as remote-tools does
 }
 
 type trivyInstallResult struct {
@@ -80,16 +95,7 @@ func (in trivyInstall) run(t *testing.T) trivyInstallResult {
 		}
 		writeFile(t, filepath.Join(res.dir, "trivy"), in.present, 0o755)
 	}
-	writeFile(t, filepath.Join(bin, "curl"), `#!/bin/sh
-case " $* " in *" --proto =https --tlsv1.2 "*) ;; *) echo "curl without https only: $*" >&2; exit 2 ;; esac
-while [ $# -gt 1 ]; do
-  if [ "$1" = -o ]; then out=$2; shift; fi
-  shift
-done
-echo "$1" >> "$STUB_URLS"
-[ -f "$STUB_SERVE/${1##*/}" ] || exit 22
-cat "$STUB_SERVE/${1##*/}" > "$out"
-`, 0o755)
+	writeFile(t, filepath.Join(bin, "curl"), trivyStubCurl, 0o755)
 	platform := in.platform
 	if platform == "" {
 		platform = "Linux x86_64"
@@ -108,6 +114,15 @@ cat "$STUB_SERVE/${1##*/}" > "$out"
 	}
 	// Run as the workflows do, so the file's mode and first line count.
 	cmd := exec.CommandContext(ctx, script, append([]string{res.dir}, in.args...)...)
+	if in.stdin {
+		f, err := os.Open(script)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		cmd = exec.CommandContext(ctx, "bash", append([]string{"-s", "--", res.dir}, in.args...)...)
+		cmd.Stdin = f
+	}
 	cmd.Dir = t.TempDir()
 	cmd.WaitDelay = 5 * time.Second
 	cmd.Env = []string{
@@ -163,6 +178,11 @@ func TestInstallTrivy(t *testing.T) {
 		{name: "aarch64", in: trivyInstall{platform: "Linux aarch64", served: served(arm, good), args: []string{"1.2.3"}}, archive: arm},
 		{name: "arm64", in: trivyInstall{platform: "Linux arm64", served: served(arm, good), args: []string{"1.2.3"}}, archive: arm},
 
+		{name: "on standard input", in: trivyInstall{served: served(amd, good), args: []string{"v1.2.3"}, stdin: true}, archive: amd},
+
+		{name: "changed archive on standard input", in: trivyInstall{
+			served: map[string][]byte{amd: trivyArchive(t, body+"# changed\n"), sums: []byte(good)}, args: []string{"1.2.3"}, stdin: true,
+		}, want: "does not match its published SHA-256"},
 		{name: "changed archive", in: trivyInstall{
 			served: map[string][]byte{amd: trivyArchive(t, body+"# changed\n"), sums: []byte(good)}, args: []string{"1.2.3"},
 		}, want: "does not match its published SHA-256"},
@@ -278,6 +298,147 @@ func TestTrivyInstallSteps(t *testing.T) {
 			}
 			if !found {
 				t.Errorf("job trivy has no step %q", trivyInstallStep)
+			}
+		})
+	}
+}
+
+const (
+	makeLocalTrivy = "\tscripts/install-trivy.sh $(TOOLS_BIN) $(TRIVY_VERSION)\n"
+	// makeLocalTrivyOld and makeRemoteTrivyOld are the steps the script replaced.
+	makeLocalTrivyOld = "\tcurl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/$(TRIVY_VERSION)/contrib/install.sh \\\n" +
+		"\t\t| sh -s -- -b $(TOOLS_BIN) $(TRIVY_VERSION)\n"
+	makeRemoteTrivy    = `bash -s -- "$$HOME/go/bin" $(TRIVY_VERSION); }`
+	makeRemoteTrivyOld = `( f="$$(mktemp)" && curl -sfL -o "$$f" ` +
+		`https://raw.githubusercontent.com/aquasecurity/trivy/$(TRIVY_VERSION)/contrib/install.sh && ` +
+		`sh "$$f" -b $$HOME/go/bin $(TRIVY_VERSION) >/dev/null; rc=$$?; rm -f "$$f"; exit $$rc ); }`
+)
+
+// makefileTrivyProblems says where a Makefile installs trivy other than through
+// scripts/install-trivy.sh at the pinned version. It reads the text and what
+// `make -n` prints for the two targets that install it.
+func makefileTrivyProblems(t *testing.T, makefile string) []string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "Makefile")
+	writeFile(t, path, makefile, 0o644)
+	root, err := filepath.Abs(repoRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pin := toolPinCopyValue(t, "TRIVY_VERSION")
+	var problems []string
+	check := func(name, text string) {
+		if strings.Contains(text, "contrib/install.sh") {
+			problems = append(problems, name+" names contrib/install.sh")
+		}
+		if len(pipedDownloads(name, text)) != 0 {
+			problems = append(problems, name+" pipes a download to a shell")
+		}
+	}
+	check("Makefile", makefile)
+	for _, target := range []struct {
+		name string
+		want []string
+	}{
+		{"install-trivy", []string{"scripts/install-trivy.sh " + filepath.Join(root, ".tools", "bin") + " " + pin + "\n"}},
+		{"remote-tools", []string{`bash -s -- "$HOME/go/bin" ` + pin + ";", "' < scripts/install-trivy.sh\n"}},
+	} {
+		stdout, stderr, err := imageTagExec(t, root, nil, "make", "--no-print-directory", "-f", path, "-n",
+			target.name, "REMOTE_HOST=host.example", "REMOTE_USER=", "FORGE_SSH_HOST=")
+		if err != nil {
+			t.Fatalf("make -n %s: %v\n%s%s", target.name, err, stdout, stderr)
+		}
+		check(target.name, stdout)
+		for _, want := range target.want {
+			if !strings.Contains(stdout, want) {
+				problems = append(problems, fmt.Sprintf("%s does not run %q", target.name, want))
+			}
+		}
+	}
+	return problems
+}
+
+// TestMakefileInstallsTrivyThroughTheScript holds install-trivy and
+// remote-tools to the script that checks the archive's SHA-256.
+func TestMakefileInstallsTrivyThroughTheScript(t *testing.T) {
+	requireTools(t, "make", "git")
+	makefile := readFile(t, filepath.Join(repoRoot, "Makefile"))
+	for _, problem := range makefileTrivyProblems(t, makefile) {
+		t.Error(problem)
+	}
+	for _, tc := range []struct{ target, from, to string }{
+		{"install-trivy", makeLocalTrivy, makeLocalTrivyOld},
+		{"remote-tools", makeRemoteTrivy, makeRemoteTrivyOld},
+	} {
+		t.Run("old recipe of "+tc.target, func(t *testing.T) {
+			got := makefileTrivyProblems(t, mustEdit(t, makefile, tc.from, tc.to))
+			for _, want := range []string{"Makefile names contrib/install.sh", tc.target + " names contrib/install.sh"} {
+				if !slices.Contains(got, want) {
+					t.Errorf("reported %q, want %q among them", got, want)
+				}
+			}
+		})
+	}
+}
+
+// TestRemoteToolsInstallsTrivyThroughTheScript runs `make remote-tools` with a
+// stub ssh that runs its command on this machine, in a temporary HOME.
+func TestRemoteToolsInstallsTrivyThroughTheScript(t *testing.T) {
+	const body = "#!/bin/sh\n"
+	pin := toolPinCopyValue(t, "TRIVY_VERSION")
+	bare := strings.TrimPrefix(pin, "v")
+	name, sums := "trivy_"+bare+"_Linux-64bit.tar.gz", "trivy_"+bare+"_checksums.txt"
+	archive := trivyArchive(t, body)
+	sum := sha256.Sum256(archive)
+	line := hex.EncodeToString(sum[:]) + "  " + name + "\n"
+
+	for _, tc := range []struct {
+		name      string
+		archive   []byte
+		present   bool // the host has a trivy
+		wantErr   string
+		downloads int
+	}{
+		{name: "installs", archive: archive, downloads: 2},
+		{name: "host has one", present: true},
+		{name: "changed archive", archive: trivyArchive(t, body+"# changed\n"), wantErr: "does not match its published SHA-256", downloads: 2},
+		{name: "no archive", wantErr: "cannot download " + trivyReleaseURL + pin + "/" + name, downloads: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newRemoteHost(t, "bash", "mktemp", "rm", "mkdir", "chmod", "sort", "cat", "tar", "gzip", "sha256sum", "install")
+			dir := newImageTagTree(t)
+			writeFile(t, filepath.Join(dir, "scripts", "install-trivy.sh"),
+				readFile(t, filepath.Join(repoRoot, "scripts", "install-trivy.sh")), 0o755)
+			serve, urls := t.TempDir(), filepath.Join(t.TempDir(), "urls")
+			writeFile(t, filepath.Join(serve, sums), line, 0o644)
+			if tc.archive != nil {
+				writeFile(t, filepath.Join(serve, name), string(tc.archive), 0o644)
+			}
+			writeFile(t, urls, "", 0o644)
+			writeFile(t, filepath.Join(h.remoteBin, "curl"), trivyStubCurl, 0o755)
+			writeFile(t, filepath.Join(h.remoteBin, "uname"), "#!/bin/sh\n[ \"$1\" = -s ] && echo Linux || echo x86_64\n", 0o755)
+			if tc.present {
+				writeFile(t, filepath.Join(h.remoteBin, "trivy"), body, 0o755)
+			}
+
+			stdout, stderr, err := imageTagExec(t, dir, append(h.env, "STUB_SERVE="+serve, "STUB_URLS="+urls),
+				"make", "--no-print-directory", "remote-tools", "REMOTE_HOST=host.example", "REMOTE_USER=", "FORGE_SSH_HOST=")
+			if ok := err == nil; ok != (tc.wantErr == "") || !strings.Contains(stderr, tc.wantErr) {
+				t.Errorf("make remote-tools: %v, want the error %q\n%s%s", err, tc.wantErr, stdout, stderr)
+			}
+			if got := strings.Contains(stdout, "remote tools ready"); got != (tc.wantErr == "") {
+				t.Errorf("reported ready: %t\n%s", got, stdout)
+			}
+			if got := strings.Fields(readFile(t, urls)); len(got) != tc.downloads {
+				t.Errorf("downloaded %q, want %d files", got, tc.downloads)
+			}
+			trivy := filepath.Join(h.home, "go", "bin", "trivy")
+			if tc.wantErr != "" || tc.present {
+				if _, err := os.Lstat(trivy); !os.IsNotExist(err) {
+					t.Errorf("trivy was installed (stat error %v)", err)
+				}
+			} else if got := readFile(t, trivy); got != body {
+				t.Errorf("installed %q, want the archive's trivy", got)
 			}
 		})
 	}

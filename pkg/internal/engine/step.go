@@ -34,8 +34,10 @@ import (
 //
 // orderedMsgs holds messages that must be sent AFTER WAL persistence
 // completes. Per Raft PhD thesis section 10.2.1, only free-order
-// messages (Replicate, Ping, Heartbeat, Quiesce) may be sent before
-// SaveState. All other messages (VoteResp, HeartbeatResp, etc.) are
+// messages may be sent before SaveState: those Peer.FreeOrder accepts
+// (Ping, Heartbeat, Quiesce, the pre-vote messages, some refusals, and
+// Replicate once the leader's term and vote are durable). All other
+// messages (VoteResp, HeartbeatResp, etc.) are
 // deferred here and sent by the commit worker after successful persist.
 type commitItem struct {
 	update      proto.Update
@@ -116,7 +118,8 @@ type stepWorker struct {
 
 	// inFlight is what this worker has taken out of a node and not yet handed
 	// on: a proposal batch from its queue (until Peer.Handle has it),
-	// ReadIndex keys (until Peer.Handle has them), and read states taken from
+	// ReadIndex keys (until Peer.Handle has them, or until the refusal of a
+	// forwarded read has been reported), and read states taken from
 	// its Peer (until OnReadyToRead has delivered them). Any of them exists
 	// nowhere else in that window, and user code — a metrics collector, a
 	// callback, a logger — runs inside it, so recoverAbnormalExit settles
@@ -233,8 +236,8 @@ func newStepWorker(
 
 // run is the main loop for the step worker. It blocks until either a
 // work notification, a tick, or a stop signal arrives. After waking,
-// it non-blocking drains the ticker to ensure tick() runs at least
-// once per processing cycle. This prevents tick starvation under
+// it non-blocking drains the ticker, so that a tick that is already due
+// runs before the processing cycle. This prevents tick starvation under
 // heavy notification load: without the drain, the Go select statement
 // picks between WaitC and ticker.C with equal probability, which
 // under sustained proposal pressure causes the ticker case to be
@@ -266,7 +269,7 @@ func (w *stepWorker) run() {
 }
 
 // drainTick non-blocking consumes a pending tick if available. This
-// ensures tick() runs at least once per processReady cycle even when
+// ensures a tick that is due runs before processReady even when
 // the work notification path is taken. Without this, sustained
 // proposal/transport load can starve the ticker case in the select
 // statement, delaying heartbeats and causing leader step-down via
@@ -279,10 +282,11 @@ func (w *stepWorker) drainTick(ticker *time.Ticker) {
 	}
 }
 
-// tick advances the Raft logical clock for all loaded nodes.
+// tick advances the Raft logical clock for the loaded nodes. A node that
+// has failed, is paused or has no peer is skipped, and so is a shard held
+// on a sealed log write (Node.sealHeld), which is frozen.
 //
-// Tick runs regardless of commitPending state — the one exception is a
-// shard held on a sealed log write (Node.sealHeld), which is frozen. This is
+// Tick runs regardless of commitPending state. This is
 // critical for leader liveness: the leader must always advance its
 // heartbeat timer and send heartbeats to followers, even while WAL
 // fsync and state machine apply are in progress. Without this, the
@@ -295,7 +299,8 @@ func (w *stepWorker) drainTick(ticker *time.Ticker) {
 // concurrent access to raft state fields. The mutex contention is
 // minimal: Tick() is ~100ns (counter increment, conditional heartbeat
 // broadcast) and Commit() is ~200ns (marker updates, inmem truncation),
-// with both running at most once per RTT interval.
+// with Tick() running at most once per RTT interval and Commit() once
+// per update.
 func (w *stepWorker) tick() {
 	w.tickNodes()
 	// Host pressure: one worker asks, once per tick, the shard whose store
@@ -386,7 +391,9 @@ func (w *stepWorker) stepInboxBeforeTick(shardID uint64, node *Node) {
 
 // tickNodeLocked advances one node's Raft clock and publishes its markers with
 // node.raftMu held for the whole call, returning whether Tick launched a
-// pre-vote campaign (and at which term) so the caller can report it.
+// pre-vote campaign (and at which term) while commitPending is set, so the
+// caller can report it. Without commitPending it returns false: the campaign
+// is reported by processCallbacks, with the update that carries it.
 //
 // The lock covers exactly Tick, the commitPending free-order drain/send, and
 // the two publications — nothing else. It is a separate method so the unlock
@@ -670,9 +677,9 @@ func (w *stepWorker) processReady() {
 }
 
 // redeliverDeferredSnapshots re-injects deferred InstallSnapshot messages
-// from a previous commitPending cycle. These were buffered in
+// from a previous commitPending cycle or recovery. These were buffered in
 // deferredSnapshots instead of re-delivered to the inbox to prevent
-// CPU-burning drain-redeliver loops during commitPending.
+// CPU-burning drain-redeliver loops while either lasts.
 func (w *stepWorker) redeliverDeferredSnapshots(shardID uint64, node *Node) {
 	deferred, ok := w.deferredSnapshots[shardID]
 	if !ok || len(deferred) == 0 {
@@ -720,11 +727,11 @@ func (w *stepWorker) discardPaused(shardID uint64, node *Node) {
 }
 
 // deferSnapshot buffers an InstallSnapshot message for redelivery once
-// commitPending clears, keeping only the HIGHEST-index snapshot per shard.
+// commitPending clears and any recovery ends, keeping only the HIGHEST-index snapshot per shard.
 // A leader retransmits InstallSnapshot every retry interval while it waits
 // for an ack, and each message carries its own membership maps; appending
 // them all would grow the buffer without bound for as long as the shard stays
-// in commitPending. An older snapshot is strictly superseded by a newer one,
+// in commitPending or recovery. An older snapshot is strictly superseded by a newer one,
 // so keeping the latest loses nothing.
 //
 // It only ever compares LOCAL-origin installs: filterSnapshots drops wire-origin
@@ -753,11 +760,13 @@ func (w *stepWorker) deferSnapshot(node *Node, shardID uint64, msg proto.Message
 	w.deferredSnapshots[shardID] = buf[:1]
 }
 
-// filterSnapshots moves every InstallSnapshot message in msgs into the
-// shard's deferred-snapshot buffer and returns the remaining messages.
-// The input slice is filtered in place into a fresh header, so the caller
-// must use the returned slice. When msgs holds no snapshot it is returned
-// unchanged and nothing is allocated.
+// filterSnapshots moves every local-origin InstallSnapshot message in msgs
+// into the shard's deferred-snapshot buffer, drops every wire-origin one, and
+// returns the remaining messages.
+// When msgs holds a snapshot, the remaining messages are copied to a new
+// slice, which the first append allocates; msgs itself is not changed, so the
+// caller must use the returned slice. When msgs holds no snapshot it is
+// returned as it is and nothing is allocated.
 func (w *stepWorker) filterSnapshots(shardID uint64, node *Node, msgs []proto.Message) []proto.Message {
 	hasSnapshot := false
 	for i := range msgs {
@@ -826,11 +835,12 @@ func dropForwardedProposals(shardID uint64, msgs []proto.Message) []proto.Messag
 // ReadIndex, etc.) from inboxQ and handles them individually through
 // the Raft peer.
 //
-// While recovering is true, InstallSnapshot messages are deferred instead
-// of handled: handleSnapshot restores the raft log onto a NEWER snapshot
+// While recovering is true, local InstallSnapshot messages are deferred instead
+// of handled (filterSnapshots drops one from the wire): handleSnapshot restores the raft log onto a NEWER snapshot
 // index while the pool is still installing an older one into the state
 // machine, which would leave lastApplied permanently below the log's
-// snapshot floor and fail the shard with an apply gap. Every other message
+// snapshot floor and fail the shard with an apply gap. Forwarded
+// proposals are dropped (dropForwardedProposals). Every other message
 // type is pure Raft protocol and is safe to step during recovery.
 func (w *stepWorker) drainAndHandleInbox(shardID uint64, node *Node, recovering bool) {
 	w.inboxBuf = node.DrainInbox(w.inboxBuf)
@@ -1025,7 +1035,7 @@ func installVerdictFor(node *Node, index, committedBefore uint64, err error) Ins
 
 // enqueueForCommit splits update messages by persistence ordering and
 // queues the update for the commit worker. Per Raft spec (PhD thesis
-// 10.2.1), free-order messages (Replicate, Ping, Heartbeat, Quiesce)
+// 10.2.1), free-order messages (those Peer.FreeOrder accepts, see commitItem)
 // are sent immediately to overlap QUIC transport with WAL fsync.
 // Ordered messages (VoteResp, HeartbeatResp, etc.) are deferred to the
 // commit worker and sent only after SaveState completes. Returns true
@@ -1186,8 +1196,8 @@ func (w *stepWorker) drainAndHandleReadIndex(shardID uint64, node *Node) {
 	}
 }
 
-// publishLeaderChange fires OnLeaderUpdated when this shard's leader differs
-// from the last value published, and is the ONLY way ns.isLeader — and
+// publishLeaderChange fires OnLeaderUpdated when this shard's (leader, term)
+// pair differs from the last one published, and is the ONLY way ns.isLeader — and
 // therefore Host.ShardInfo().IsLeader — ever changes.
 //
 // It must be reachable from every path that can change leadership, not just
@@ -1198,7 +1208,7 @@ func (w *stepWorker) drainAndHandleReadIndex(shardID uint64, node *Node) {
 // updates would leave a real Raft leader that the public API reports as a
 // follower, and a stepped-down node that keeps reporting itself leader —
 // clients route writes by exactly this flag.
-// The leader and term are read as a PAIR (Peer.LeaderTermReady). All three
+// The leader and term are read as a PAIR (Peer.LeaderTermReady). All
 // publish sites run outside raftMu, so reading the two mirrors separately could
 // report a combination that never co-existed — telling a listener a replica led
 // in a term it never led.
@@ -1215,7 +1225,9 @@ func (w *stepWorker) drainAndHandleReadIndex(shardID uint64, node *Node) {
 // a listener that reacts to a leadership change by stopping the shard would
 // re-enter nodesMu.Lock() on this very goroutine. The (leader, term) pair is
 // captured here, so what the listener eventually sees is the state at detection
-// time, not a later re-read.
+// time, not a later re-read. So is the raft peer, which names the start of the
+// replica the notification is about: the shard can be stopped and started again
+// before the dispatcher delivers it (see Callback).
 func (w *stepWorker) publishLeaderChange(shardID uint64, node *Node) {
 	if w.callback == nil || node.peer == nil {
 		return
@@ -1223,7 +1235,7 @@ func (w *stepWorker) publishLeaderChange(shardID uint64, node *Node) {
 	// One consistent triple: the readiness published below belongs to exactly
 	// the (leader, term) pair published first.
 	currentLeader, term, readReady := node.peer.LeaderTermReady()
-	if !w.publishLeaderUpdate(shardID, currentLeader, term) {
+	if !w.publishLeaderUpdate(shardID, node, currentLeader, term) {
 		return
 	}
 	if readReady {
@@ -1235,7 +1247,9 @@ func (w *stepWorker) publishLeaderChange(shardID uint64, node *Node) {
 // differs from the last published pair, and reports whether the published pair
 // now IS (currentLeader, term) — which is what publishLeaderReady requires, so
 // readiness is never announced for a pair the listener has not been told of.
-func (w *stepWorker) publishLeaderUpdate(shardID, currentLeader, term uint64) bool {
+// While no leader is known before or now, a new term is recorded without being
+// published; a later call with that leaderless pair returns true.
+func (w *stepWorker) publishLeaderUpdate(shardID uint64, node *Node, currentLeader, term uint64) bool {
 	// Compare the (leader, term) PAIR: a same-leader re-election at a higher
 	// term (leader unchanged, term advanced) is a real leadership event that
 	// keying on the leader ID alone would silently swallow.
@@ -1260,8 +1274,9 @@ func (w *stepWorker) publishLeaderUpdate(shardID, currentLeader, term uint64) bo
 	// (queue full) re-publish on the next tick instead of losing the event.
 	// This is why the queue-full policy for leadership is retry, not drop.
 	cb := w.callback
+	peer := node.peer
 	if !w.listeners.dispatch(func() {
-		cb.OnLeaderUpdated(shardID, currentLeader, term)
+		cb.OnLeaderUpdated(peer, shardID, currentLeader, term)
 	}) {
 		slog.Warn("leader update notification deferred: listener queue full",
 			"shard_id", shardID,
@@ -1290,8 +1305,9 @@ func (w *stepWorker) publishLeaderReady(shardID uint64, node *Node, leaderID, te
 	}
 	cb := w.callback
 	replicaID := node.replicaID
+	peer := node.peer
 	if !w.listeners.dispatch(func() {
-		cb.OnLeaderReady(shardID, replicaID, leaderID, term)
+		cb.OnLeaderReady(peer, shardID, replicaID, leaderID, term)
 	}) {
 		slog.Warn("leader ready notification deferred: listener queue full",
 			"shard_id", shardID,
@@ -1363,8 +1379,9 @@ func scanPreVoteCampaign(msgs []proto.Message) (term uint64, launched bool) {
 // fireCampaign delivers the campaign-launch observability callbacks. The
 // listener notification goes through the dispatcher — OnCampaignLaunched runs
 // arbitrary user listener code and this is called from tick(), which holds
-// nodesMu.RLock — while the metric is incremented inline (IncElection is engine
-// code with no reentrancy hazard, and keeping it here keeps the counter exact
+// nodesMu.RLock — while the metric is incremented inline (IncElection
+// reaches the configured metrics collector on this goroutine, and keeping it
+// here keeps the counter exact
 // even when the notification queue is full).
 //
 // Queue-full policy for campaigns is DROP: dispatch counts and reports it, and
@@ -1376,8 +1393,9 @@ func (w *stepWorker) fireCampaign(shardID uint64, node *Node, term uint64) {
 	}
 	cb := w.callback
 	replicaID := node.ReplicaID()
+	peer := node.peer
 	if !w.listeners.dispatch(func() {
-		cb.OnCampaignLaunched(shardID, replicaID, term)
+		cb.OnCampaignLaunched(peer, shardID, replicaID, term)
 	}) {
 		slog.Error("campaign notification dropped: listener queue full",
 			"shard_id", shardID,
@@ -1393,8 +1411,8 @@ func (w *stepWorker) fireCampaign(shardID uint64, node *Node, term uint64) {
 
 // reportFreeOrderCampaign fires the campaign-launch callbacks when a
 // RequestPreVote is present among free-order messages drained OUTSIDE the normal
-// GetUpdate/processCallbacks path (the commitPending drains and the commitC-full
-// skip). PreVote is free-order, so a campaign launched under commitPending
+// GetUpdate/processCallbacks path (the commitPending drains and the skip on a
+// full commitC, or applyC in memory mode). PreVote is free-order, so a campaign launched under commitPending
 // reaches the wire through these drains; without this scan it would be invisible
 // to OnCampaignLaunched/IncElection. Safe only when called outside raftMu.
 func (w *stepWorker) reportFreeOrderCampaign(shardID uint64, node *Node, msgs []proto.Message) {
@@ -1412,8 +1430,8 @@ func (w *stepWorker) reportFreeOrderCampaign(shardID uint64, node *Node, msgs []
 // applyC. Returns true if the caller (processReady) should return (stop
 // signal received); returns false to continue the loop.
 //
-// Message ordering: free-order messages (Replicate, Heartbeat, Ping,
-// Quiesce) are sent before Commit to overlap network I/O with Commit
+// Message ordering: free-order messages (those Peer.FreeOrder accepts,
+// see commitItem) are sent before Commit to overlap network I/O with Commit
 // processing. Ordered messages (VoteResp, HeartbeatResp, etc.) are
 // sent after Commit completes. Although memory mode has no WAL
 // persistence and therefore no crash-recovery concern, applying the
@@ -1499,7 +1517,7 @@ func (w *stepWorker) commitMemoryMode(node *Node, update proto.Update) bool {
 // the commit+apply pipeline to finish, which can take 200us-1ms+.
 //
 // ReadIndex Prioritization: HeartbeatResp messages (which confirm ReadIndex
-// quorum) are processed FIRST, and ReadIndex completions are delivered
+// quorum) are processed before proposals, and ReadIndex completions are delivered
 // IMMEDIATELY before processing new proposals. This ensures read latency
 // is not blocked by proposal processing time. The processing order is:
 //
@@ -1509,8 +1527,9 @@ func (w *stepWorker) commitMemoryMode(node *Node, update proto.Update) bool {
 //  4. Proposals (pipelining)
 //  5. Other inbox messages
 //
-// InstallSnapshot messages are explicitly filtered out and deferred to the
-// node's deferredSnapshots (deferSnapshot), not re-delivered to the inbox;
+// InstallSnapshot messages are explicitly filtered out: one from the wire is
+// dropped, a local one is deferred to the worker's deferredSnapshots for the
+// shard (deferSnapshot), not re-delivered to the inbox;
 // redeliverDeferredSnapshots hands them back once the pipeline drains.
 // handleSnapshot triggers log.restore() which resets committed,
 // processed, and entries. If the apply worker has in-flight entries from
@@ -1531,7 +1550,8 @@ func (w *stepWorker) commitMemoryMode(node *Node, update proto.Update) bool {
 // owns those fields.
 //
 // Proposal Pipelining: Proposals ARE drained during commitPending to enable
-// parallel pipeline throughput. While the previous update is being committed
+// parallel pipeline throughput, except while the node is recovering, when
+// proposals and ReadIndex requests stay queued. While the previous update is being committed
 // (WAL fsync + apply), new proposals are drained and appended to the Raft log.
 // When commitPending clears, the next GetUpdate immediately captures all
 // accumulated entries without waiting for another step cycle.
@@ -1827,8 +1847,8 @@ func (w *stepWorker) commitPendingPhase1Locked(
 
 // commitPendingPhase2Locked appends the batched proposals and steps the
 // remaining inbox messages into the peer with node.raftMu held, returning the
-// free-order messages to send, any further ReadIndex completions, and the
-// proposal submit error.
+// free-order messages to send, any further ReadIndex completions, the keys of
+// forwarded reads the leader refused, and the proposal submit error.
 //
 // proposeErr is returned rather than acted on here for a concrete reason:
 // peer.Handle(Propose) on a leaderless follower returns NotLeaderError, which
@@ -1838,8 +1858,7 @@ func (w *stepWorker) commitPendingPhase1Locked(
 // afterwards; none of them may move into this method.
 //
 // The locked region is a method so the unlock can be deferred without
-// extending the hold: a panic in peer.Handle, or in the metrics collector the
-// proposal path calls, would otherwise strand node.raftMu and deadlock the
+// extending the hold: a panic in peer.Handle would otherwise strand node.raftMu and deadlock the
 // restarted step worker against every shard it owns.
 func (w *stepWorker) commitPendingPhase2Locked(
 	shardID uint64,
@@ -1987,7 +2006,8 @@ type stepInFlight struct {
 	// refusal is the error raft refused the whole batch with, when it did:
 	// proposals are then not handed off and are refused with it.
 	refusal error
-	// readKeys are ReadIndex keys drained and not yet given to Peer.Handle.
+	// readKeys are ReadIndex keys drained and not yet given to Peer.Handle, or
+	// keys of forwarded reads the leader refused, not yet reported.
 	readKeys []uint64
 	// readStates were taken from the Peer and not yet delivered.
 	readStates []proto.ReadyToRead
@@ -2144,8 +2164,8 @@ func (w *stepWorker) recoverAbnormalExit(cause error) {
 // clearStepCommitPending unwedges the ONE node that was mid hand-off to the
 // commit pipeline (enqueueForCommit or commitMemoryMode) when a step-worker
 // panic hit: its commitPending is set but its item never reached commitC/applyC,
-// so nothing else will ever clear it. Called by the engine's restart loop; it is
-// the ONLY thing that recovery does to the pipeline, because items already in
+// so nothing else will ever clear it. Called by recoverAbnormalExit,
+// which leaves commitC alone: items already in
 // commitC are owned by the commit worker and are committed normally after the
 // restart.
 //
@@ -2184,8 +2204,8 @@ func (w *stepWorker) clearStepCommitPending() {
 // candidate.
 //
 // The lost readStates are not recoverable here — they were drained out of the
-// Peer by the same GetUpdate — and those ReadIndex callers are completed by the
-// host's sweeper. Durability of the hard state is the part that cannot be left
+// Peer by the same GetUpdate — and those ReadIndex callers are failed by
+// settleInFlight, which runs before this. Durability of the hard state is the part that cannot be left
 // to heal on its own.
 //
 // Runs on the step-worker goroutine during the panic unwind, which is the same

@@ -107,13 +107,19 @@ func (b *Barrier) Unseal(ctx context.Context, strategy SealingStrategy, creds Cr
 |---|---|
 | Request | the persisted blob, then the strategy and credentials |
 | Response | Unsealed, with a DEK re-derived for every known epoch |
-| Errors (`SetSealedRootKey`) | `ErrNilSealedData`, `ErrInvalidSealedEpoch`, `ErrSealedEpochRollback`, `ErrInvalidSealedSalt`, `ErrTooManyKnownEpochs`, `ErrKnownEpochAboveCurrent`, `ErrInvalidSealedEpochs`, `ErrUnsupportedHKDFVersion`, `*AlgorithmMismatchError`, `ErrBarrierSuperseded` |
-| Errors (`Unseal`) | `ErrBarrierNotInit`, `ErrBarrierUnsealed`, `ErrBarrierSuperseded`, `ErrUnsealBackoff`, `ErrSealedStateUnauthenticated`, `ErrContextAADUnsupported`, `*UnsealError`, `*KeyDerivationError`, `*StatePersistError{Op:"claim"}`, `ErrInvalidRootKeySize`, `ErrNoBarrierEncryptor`, `*Error{Strategy:"unseal"}`, `ctx.Err()`, and errors from the strategy or the `AEADProvider` |
+| Errors (`SetSealedRootKey`) | `ErrNilSealedData`, `ErrInvalidSealedEpoch`, `ErrSealedEpochRollback`, `ErrInvalidSealedSalt`, `ErrTooManyKnownEpochs`, `ErrKnownEpochAboveCurrent`, `ErrInvalidSealedEpochs`, `ErrUnsupportedHKDFVersion`, `*AlgorithmMismatchError`, `ErrBarrierSuperseded`, `ErrLiveReloadKeyChange` (the barrier is unsealed, and its root key does not verify the blob or the blob changes the epoch, salt or HKDF version; a changed HKDF version also matches `ErrUnsupportedHKDFVersion`), `*StatePersistError{Op:"claim"}` (the barrier is unsealed, and the claim carried into a blob below it was not persisted), and a root-key open error. On an unsealed barrier `ErrBarrierSuperseded` also covers a blob below the claim of a barrier that is already superseded |
+| Errors (`Unseal`) | `ErrBarrierNotInit`, `ErrBarrierUnsealed`, `ErrBarrierSuperseded`, `ErrUnsealBackoff`, `ErrSealedStateUnauthenticated`, `ErrContextAADUnsupported`, `*UnsealError`, `*KeyDerivationError`, `ErrInvalidSealedKey` (a `StatePersister` is configured and the largest `LoadGeneration` has no successor to claim), `*StatePersistError{Op:"claim"}`, `ErrInvalidRootKeySize`, `ErrNoBarrierEncryptor`, `*Error{Strategy:"unseal"}`, `ctx.Err()`, and errors from the strategy or the `AEADProvider` |
 | Permission | the credential |
 
-**`Unseal` writes**: it claims the blob (`LoadGeneration+1`) before the barrier
-will encrypt, and usually rotates. Both need a `StatePersister`. A counted failed
-attempt also writes its backoff counters through the persister.
+**`Unseal` writes**: it claims the blob (a `LoadGeneration` one above both the
+blob's and the highest this barrier has held) before the barrier will encrypt,
+and usually rotates. Both need a `StatePersister`. A counted failed attempt also
+writes its backoff counters through the persister, and keeps the claim when the
+loaded blob is the claimed state from before it. An `Unseal` refused before the
+claim without a counted failure writes nothing. `SetSealedRootKey` writes only
+on an unsealed barrier, and only for a verified blob below the barrier's claim:
+it persists the blob with the claimed generation before it adopts it. A
+superseded barrier refuses that blob and writes nothing.
 
 ### Encrypt at rest
 
@@ -177,8 +183,8 @@ func (b *Barrier) DeregisterInFlightEpoch(epoch uint64)
 
 | | |
 |---|---|
-| `Rotate` response | the new epoch |
-| `Rotate` errors | `ErrBarrierSealed`, `ErrBarrierSuperseded`, `ErrHardwareMode`, `ErrNilSealedData`, `ErrNoStatePersister`, `ErrKnownEpochsExhausted` (the barrier tracks `MaxKnownEpochs` epochs; purge first), `ErrInvalidSealedEpoch` (the epoch is already the largest a `uint64` holds; nothing is derived or persisted), then a root-key open error, `*KeyDerivationError` or the `AEADProvider`'s own error (building the new epoch's cipher), `*Error{Strategy:"rotate"}` (sealing the new DEK), `*Error{Strategy:"state-mac"}` (re-stamping the state MAC) and `*StatePersistError{Op:"rotate"}`, in that order |
+| `Rotate` response | the new epoch, also when `VerifiedEpochHook` returned an error; 0 with every other error |
+| `Rotate` errors | `ErrBarrierSealed`, `ErrBarrierSuperseded`, `ErrHardwareMode`, `ErrNilSealedData`, `ErrNoStatePersister`, `ErrEpochExhausted` (the epoch is already the largest a `uint64` holds; nothing is derived or persisted), `ErrKnownEpochsExhausted` (the barrier tracks `MaxKnownEpochs` epochs; purge first), then a root-key open error, `*KeyDerivationError` or the `AEADProvider`'s own error (building the new epoch's cipher), `*Error{Strategy:"rotate"}` (sealing the new DEK), `*Error{Strategy:"state-mac"}` (re-stamping the state MAC) and `*StatePersistError{Op:"rotate"}`, in that order; last, once the rotation stands, the error of `VerifiedEpochHook`, wrapped. When a tracker panics after the commit, `Rotate` does not return: the hook is told the epoch and the panic continues |
 | `PurgeEpochsBefore` response | the number of epochs dropped |
 | `PurgeEpochsBefore` errors | `ErrBarrierSealed`, `ErrBarrierSuperseded`, `ErrHardwareMode`, `ErrPurgeCurrentEpoch` (`minEpoch` above the current epoch), then, only when something would be purged, `ErrNilSealedData`, `ErrNoStatePersister`, a root-key open error, `*Error{Strategy:"state-mac"}` and `*StatePersistError{Op:"purge"}` |
 | Permission | none |
@@ -310,9 +316,11 @@ Implementer obligations:
 - **`BarrierEncryptor` returning `(nil, nil)` is correct and intended.** It
   means "I seal only the root key; the barrier derives epoch DEKs and does all
   bulk encryption itself." `SoftwareStrategy` returns it. `NoneStrategy` does
-  not: it returns a non-nil identity encryptor, and a strategy with the ID
+  not: it returns a non-nil pass-through encryptor, which adds an 8-byte zero
+  epoch prefix and encrypts nothing, and a strategy with the ID
   `StrategyNone` that returns nil is refused by `Unseal` with
-  `ErrNoBarrierEncryptor`. A non-nil return delegates the entire data path; see [`architecture.md`](architecture.md).
+  `ErrNoBarrierEncryptor`. A non-nil return delegates the entire data path;
+  see [`architecture.md`](architecture.md).
 - `Available()` is a startup diagnostic, not an auto-selection mechanism. There
   is no default strategy and no preference order anywhere in `pkg/seal`;
   selection is always explicit at barrier or tenant setup.
