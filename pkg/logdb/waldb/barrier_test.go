@@ -21,8 +21,11 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
@@ -1258,7 +1261,10 @@ func TestAtRestProtection_ChaChaBarrierIsEncrypted(t *testing.T) {
 	// ChaCha20-Poly1305 and seals with another cipher does not pass.
 	sealed := barrier.SealedRootKeyData()
 	key := chachaEpochKey(t, strategy, sealed, cfg.DeploymentID)
-	frames := sealedWALFrames(t, raw, 1024)
+	frames, err := sealedWALFrames(raw, 1024)
+	if err != nil {
+		t.Fatalf("%s: %v", seg0, err)
+	}
 	if len(frames) != len(entries) {
 		t.Fatalf("%s (%d bytes) holds %d sealed frames, want %d", seg0, len(raw), len(frames), len(entries))
 	}
@@ -1315,43 +1321,118 @@ func chachaEpochKey(t *testing.T, strategy seal.SealingStrategy, sealed *seal.Se
 }
 
 // sealedWALFrames walks a segment file chunk by chunk and returns its sealed
-// frames, each joined from its chunks. The one chunk that is not sealed is the
-// sync mark, which must carry no data.
-func sealedWALFrames(t *testing.T, raw []byte, blockSize int) [][]byte {
-	t.Helper()
+// frames, each joined from its chunks. Every byte that is not zero padding must
+// belong to a returned frame or to an empty sync mark, so a chunk that does not
+// continue what came before it is an error and never dropped.
+//
+// A sync mark may not stand inside an open frame: segment.Write emits every
+// chunk of a record in one call and never syncs between them, and only a
+// completed Sync appends a mark.
+func sealedWALFrames(raw []byte, blockSize int) ([][]byte, error) {
 	var frames [][]byte
 	var partial []byte
+	// inFrame and not partial != nil: a first chunk may carry no data.
+	inFrame := false
 	for start := 0; start < len(raw); start += blockSize {
 		block := raw[start:min(start+blockSize, len(raw))]
 		for len(bytes.Trim(block, "\x00")) > 0 {
 			data, recordType, _, _, n, err := decodeRecord(block)
 			if err != nil {
-				t.Fatalf("the chunk %d bytes before the end of block %d: %v", len(block), start/blockSize, err)
+				return nil, fmt.Errorf("the chunk %d bytes before the end of block %d: %w", len(block), start/blockSize, err)
+			}
+			continues := recordType == RecordMiddle || recordType == RecordLast
+			if continues && !inFrame {
+				return nil, fmt.Errorf("a chunk of type %d has no first chunk before it", recordType)
+			}
+			if !continues && inFrame {
+				return nil, fmt.Errorf("a chunk of type %d stands inside an open frame", recordType)
 			}
 			switch recordType {
 			case RecordFull:
 				frames = append(frames, data)
 			case RecordFirst:
-				partial = append([]byte{}, data...)
+				partial, inFrame = append([]byte{}, data...), true
 			case RecordMiddle:
 				partial = append(partial, data...)
 			case RecordLast:
 				frames = append(frames, append(partial, data...))
-				partial = nil
+				partial, inFrame = nil, false
 			case RecordSyncMark:
 				if len(data) != 0 {
-					t.Fatalf("a sync mark carries %d bytes outside a sealed frame", len(data))
+					return nil, fmt.Errorf("a sync mark carries %d bytes outside a sealed frame", len(data))
 				}
 			default:
-				t.Fatalf("a chunk of type %d is neither part of a sealed frame nor a sync mark", recordType)
+				return nil, fmt.Errorf("a chunk of type %d is neither part of a sealed frame nor a sync mark", recordType)
 			}
 			block = block[n:]
 		}
 	}
-	if partial != nil {
-		t.Fatalf("the segment ends inside a frame, after %d bytes of it", len(partial))
+	if inFrame {
+		return nil, fmt.Errorf("the segment ends inside a frame, after %d bytes of it", len(partial))
 	}
-	return frames
+	return frames, nil
+}
+
+// TestSealedWALFrames_RefusesInvalidChunkOrder gives the walk hand-made chunk
+// sequences. One that a segment cannot hold must be an error: a chunk the walk
+// dropped would be on disk without any test having authenticated it.
+func TestSealedWALFrames_RefusesInvalidChunkOrder(t *testing.T) {
+	type chunk struct {
+		recordType byte
+		data       string
+	}
+	tests := []struct {
+		name    string
+		chunks  []chunk
+		want    []string
+		wantErr string
+	}{
+		{name: "full", chunks: []chunk{{RecordFull, "a"}, {RecordFull, "b"}}, want: []string{"a", "b"}},
+		{name: "first middle last", chunks: []chunk{{RecordFirst, "a"}, {RecordMiddle, "b"}, {RecordLast, "c"}}, want: []string{"abc"}},
+		{name: "empty first", chunks: []chunk{{RecordFirst, ""}, {RecordMiddle, "b"}, {RecordLast, "c"}}, want: []string{"bc"}},
+		{name: "sync mark between frames", chunks: []chunk{{RecordFull, "a"}, {RecordSyncMark, ""}, {RecordFirst, "b"}, {RecordLast, "c"}, {RecordSyncMark, ""}}, want: []string{"a", "bc"}},
+
+		{name: "middle without first", chunks: []chunk{{RecordMiddle, "x"}, {RecordFirst, "a"}, {RecordLast, "b"}}, wantErr: "type 3 has no first chunk"},
+		{name: "last without first", chunks: []chunk{{RecordLast, "x"}, {RecordFull, "a"}}, wantErr: "type 4 has no first chunk"},
+		{name: "middle after a complete frame", chunks: []chunk{{RecordFirst, "a"}, {RecordLast, "b"}, {RecordMiddle, "x"}}, wantErr: "type 3 has no first chunk"},
+		{name: "first inside a frame", chunks: []chunk{{RecordFirst, "x"}, {RecordFirst, "a"}, {RecordLast, "b"}}, wantErr: "type 2 stands inside an open frame"},
+		{name: "first after an empty first", chunks: []chunk{{RecordFirst, ""}, {RecordFirst, "a"}, {RecordLast, "b"}}, wantErr: "type 2 stands inside an open frame"},
+		{name: "full inside a frame", chunks: []chunk{{RecordFirst, "a"}, {RecordFull, "x"}, {RecordLast, "b"}}, wantErr: "type 1 stands inside an open frame"},
+		{name: "sync mark inside a frame", chunks: []chunk{{RecordFirst, "a"}, {RecordSyncMark, ""}, {RecordLast, "b"}}, wantErr: "type 5 stands inside an open frame"},
+		{name: "sync mark with data", chunks: []chunk{{RecordSyncMark, "x"}}, wantErr: "a sync mark carries 1 bytes"},
+		{name: "end after an empty first", chunks: []chunk{{RecordFirst, ""}}, wantErr: "ends inside a frame, after 0 bytes"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			// Room for two chunks of one byte in a block, so a frame crosses
+			// blocks and each block ends in padding.
+			const blockSize = 2*(recordHeaderSize+1) + 3
+			raw := make([]byte, blockSize*len(tc.chunks))
+			for i, c := range tc.chunks {
+				at := i/2*blockSize + i%2*(recordHeaderSize+len(tc.chunks[i-i%2].data))
+				if _, err := encodeRecord(raw[at:(i/2+1)*blockSize], c.recordType, 0, 0, []byte(c.data)); err != nil {
+					t.Fatalf("encodeRecord(chunk %d): %v", i, err)
+				}
+			}
+			frames, err := sealedWALFrames(raw, blockSize)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("sealedWALFrames = %q, %v; want an error with %q", frames, err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("sealedWALFrames: %v", err)
+			}
+			got := make([]string, len(frames))
+			for i, frame := range frames {
+				got[i] = string(frame)
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("sealedWALFrames = %q, want %q", got, tc.want)
+			}
+		})
+	}
 }
 
 // walEntryPayload is the plaintext of a record that holds one entry.

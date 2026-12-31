@@ -59,7 +59,13 @@ func openChaChaFrame(key []byte, epoch uint64, frame, callerContext []byte) ([]b
 // TestOpenChaChaFrame_RefusesAnotherCipher seals one plaintext twice under one
 // key, nonce, header and context. Only the frame ChaCha20-Poly1305 sealed may
 // open; the AES-256-GCM one carries the same header and must be reported.
+// A process in FIPS mode may refuse both ciphers of this fixture: the first is
+// not approved, and the second takes a nonce from its caller. The refusal the
+// barrier owes there is asserted by the tests that create one.
 func TestOpenChaChaFrame_RefusesAnotherCipher(t *testing.T) {
+	if seal.FIPSEnabled() {
+		t.Skip("ChaCha20-Poly1305 is not FIPS approved: the fixture cannot seal with it in FIPS mode")
+	}
 	const epoch = 7
 	key := bytes.Repeat([]byte{0x42}, chacha20poly1305.KeySize)
 	callerContext, plaintext := []byte("position"), []byte("what was written")
