@@ -740,3 +740,45 @@ func TestRecoveryRedrive_DamagedArtifactStillExhausts(t *testing.T) {
 	f.attempt(t)
 	f.requireExhausted(t, nil)
 }
+
+// TestRecoveryRedrive_FirstRetryAfterUnsealVerifies: the first attempt after
+// the unseal checks the artifact although the last verification is recent and
+// the file attributes are unchanged. Damaged metadata is an ordinary
+// corruption, found before the state machine is touched.
+func TestRecoveryRedrive_FirstRetryAfterUnsealVerifies(t *testing.T) {
+	barrier := newTestBarrier(3)
+	f := newSealedRedriveFixture(t, barrier, barrier, false)
+	f.setSealed(barrier, true)
+	f.attempts(t, 2)
+	f.requireWaiting(t, 0, 1)
+
+	path := filepath.Join(f.recorded(nil).Filepath, snapshotMetadataFile)
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta[len(meta)-1] ^= 0xFF
+	writeAt(t, path, meta, before.ModTime())
+	after, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !sameFileState(before, after) {
+		t.Fatal("fixture: the damage changed the attributes of the metadata file")
+	}
+	// Still sealed and within the interval: the damage is not seen yet.
+	f.attempt(t)
+	f.requireWaiting(t, 0, 1)
+
+	f.setSealed(barrier, false)
+	f.attempt(t)
+	f.requireWaiting(t, 1, 1)
+	f.requireCause(t, ErrSnapshotCorrupt)
+	if got := f.ss.state.Load(); got != 0 {
+		t.Fatalf("the state machine was restored to %d from a damaged artifact", got)
+	}
+}
