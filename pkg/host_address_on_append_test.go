@@ -27,6 +27,8 @@ type scriptedLeader struct {
 	last logPosition
 	// committed is the last commit index the test sent.
 	committed uint64
+	// key is the proposal key of the entries the test sends.
+	key uint64
 }
 
 // scriptedMembers are the bootstrap members of the scripted shard.
@@ -79,7 +81,7 @@ func (l *scriptedLeader) appendAt(prev logPosition, commit uint64, changes ...pr
 		}
 		l.last = logPosition{index: l.last.index + 1, term: l.term}
 		msg.Entries = append(msg.Entries, proto.Entry{
-			Index: l.last.index, Term: l.last.term, Type: proto.EntryConfigChange, Cmd: cmd,
+			Index: l.last.index, Term: l.last.term, Type: proto.EntryConfigChange, Key: l.key, Cmd: cmd,
 		})
 	}
 	l.committed = commit
@@ -368,18 +370,39 @@ func startWithLoggedProposal(t *testing.T) *scriptedLeader {
 // savedAt waits until the entry at index is on disk and returns its position.
 func (l *scriptedLeader) savedAt(index uint64) logPosition {
 	l.t.Helper()
-	pos := logPosition{index: index}
+	pos, _ := l.savedEntry(index)
+	return pos
+}
+
+// savedEntry is savedAt that returns the proposal key of the entry too.
+func (l *scriptedLeader) savedEntry(index uint64) (pos logPosition, key uint64) {
+	l.t.Helper()
+	pos.index = index
 	if !waitUntil(addressOwnerWait, func() bool {
 		saved, _, err := l.h.logdb.IterateEntries(nil, 0, 1, 1, index, index+1, 1<<20)
 		if err != nil || len(saved) != 1 {
 			return false
 		}
-		pos.term = saved[0].Term
+		pos.term, key = saved[0].Term, saved[0].Key
 		return true
 	}) {
 		l.t.Fatalf("entry %d was never saved", index)
 	}
-	return pos
+	return pos, key
+}
+
+// waitNotLogged waits until the host has followed a log in which no entry gives
+// replica an address.
+func (l *scriptedLeader) waitNotLogged(replica uint64) {
+	l.t.Helper()
+	if !waitUntil(addressOwnerWait, func() bool {
+		l.ns.lifecycleMu.Lock()
+		defer l.ns.lifecycleMu.Unlock()
+		_, logged := l.ns.pendingAddrs[replica]
+		return !logged
+	}) {
+		l.t.Fatalf("an entry still gives replica %d an address", replica)
+	}
 }
 
 // TestAppendedConfigChange_SharesTheRecordOfItsProposal lets a proposal of this
@@ -461,6 +484,35 @@ func TestTruncatedConfigChange_ReplacedProposal(t *testing.T) {
 		endRequest(t, l, request, appendedAddr)
 		l.truncateAfter(prev)
 		l.waitAddress(2, "", "after the add was replaced again")
+	})
+	t.Run("the entry returns before that of a second request", func(t *testing.T) {
+		l := startWithLoggedProposal(t)
+		prev := l.savedAt(l.last.index - 1)
+		_, key := l.savedEntry(l.last.index)
+		// The first request ends, and its entry stays in the log.
+		l.h.sweepPendingProposals(l.ns, time.Now().Add(time.Hour))
+		var second *heldRollback
+		beforeNextDelivery(t, func() {
+			second = sweepAndHoldRollback(t, l.h, l.ns)
+			l.appendAt(prev, l.committed, addOf(proto.AddNonVoting, 2, laterAddr))
+			l.waitAddress(2, laterAddr, "after another add replaced the one of the first request")
+			l.key = key
+			l.appendAt(prev, l.committed, addOf(proto.AddNonVoting, 2, appendedAddr))
+			l.key = 0
+			l.waitAddress(2, appendedAddr, "with the add of the first request in the log again")
+			l.truncateAfter(prev)
+			l.waitNotLogged(2)
+			requireAddress(t, l.h, 2, appendedAddr, "with the second request not ended")
+			requireSpeculativeRecords(t, l.ns, 1)
+		})
+		ctx, cancel := context.WithTimeout(context.Background(), 2*addressOwnerWait)
+		defer cancel()
+		rs, err := l.h.RequestAddObserver(ctx, 1, 2, appendedAddr, 0)
+		if err != nil {
+			t.Fatalf("second RequestAddObserver: %v", err)
+		}
+		defer rs.Release()
+		endRequest(t, l, second, "")
 	})
 }
 
