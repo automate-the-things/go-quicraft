@@ -613,8 +613,17 @@ func (b *Barrier) ShouldRotateKey() bool {
 	return b.invocations.ShouldRotate()
 }
 
-// Config returns the barrier's configuration.
+// Config returns the barrier's configuration as it was given: an unset
+// Algorithm reads as unset. Algorithm returns the one in force.
 func (b *Barrier) Config() BarrierConfig { return b.config }
+
+// Algorithm returns the AEAD in force: that of the current epoch after
+// Initialize or SetSealedRootKey, and before both the one a new barrier takes.
+func (b *Barrier) Algorithm() SymmetricAlgorithm {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.algorithm
+}
 
 // Initialize generates a 32-byte root key, derives the initial DEK via
 // HKDF-SHA256, seals the root key using the provided strategy, and
@@ -3755,7 +3764,7 @@ func StampSealedStateMACWithRootKey(rootKey []byte, deploymentID uint64, sealed 
 //   - Algorithm, when recorded, must match the barrier's configured algorithm.
 //     A barrier with none configured takes the recorded one, which this build
 //     and mode must allow, and refuses a blob that records none with
-//     ErrUnsupportedAlgorithm.
+//     ErrUnsupportedAlgorithm, except the marker of StrategyNone.
 //   - Epoch must not go BACKWARDS: it must be at least BarrierConfig.MinEpoch
 //     and, on a barrier that already holds state, at least the epoch it already
 //     holds.
@@ -3914,13 +3923,13 @@ func (b *Barrier) setSealedRootKeyLocked(sealed *SealedRootKey) error {
 	// same way: this build derives under currentHKDFVersion only.
 	// On an unsealed barrier it also changes the active key's derivation.
 	if sealed.HKDFVersion != currentHKDFVersion {
-		if b.changesActiveKeyLocked(sealed) {
+		if b.changesActiveKeyLocked(sealed, sealed.Algorithm) {
 			return fmt.Errorf("%w: %w", ErrLiveReloadKeyChange, ErrUnsupportedHKDFVersion)
 		}
 		return ErrUnsupportedHKDFVersion
 	}
 
-	alg, err := b.loadedAlgorithm(sealed.Algorithm)
+	alg, err := b.loadedAlgorithm(sealed)
 	if err != nil {
 		return err
 	}
@@ -3942,7 +3951,7 @@ func (b *Barrier) setSealedRootKeyLocked(sealed *SealedRootKey) error {
 	// leave that cipher in place while Encrypt labels its output with the new epoch,
 	// so the record could not be read back, here or after a restart. The
 	// derivation inputs change only through Seal, SetSealedRootKey and Unseal.
-	if b.changesActiveKeyLocked(sealed) {
+	if b.changesActiveKeyLocked(sealed, alg) {
 		blobEpoch, epoch := sealed.Epoch, b.epoch
 		b.recordLocked(func() {
 			slog.Error("quicraft/seal: live reload refused; it changes the active key's derivation inputs",
@@ -4028,17 +4037,25 @@ func (b *Barrier) setSealedRootKeyLocked(sealed *SealedRootKey) error {
 	return nil
 }
 
-// loadedAlgorithm returns the AEAD of a sealed root key that records recorded, 0
-// when it records none: the configured algorithm when one is set, which a record
-// must not contradict, and the recorded one otherwise. Without this check a
-// mismatch surfaces only as ErrDecryptionFailed on every read, which names
-// nothing the operator could act on.
-func (b *Barrier) loadedAlgorithm(recorded SymmetricAlgorithm) (SymmetricAlgorithm, error) {
+// loadedAlgorithm returns the AEAD of a sealed root key: the configured
+// algorithm when one is set, which a record must not contradict, and the
+// recorded one otherwise. Without this check a mismatch surfaces only as
+// ErrDecryptionFailed on every read, which names nothing the operator could act
+// on.
+//
+// The marker of StrategyNone records no algorithm, because nothing is encrypted
+// under one, and loads with the default. The unauthenticated Strategy field
+// gives the load and nothing more: Unseal asks the constructed strategy.
+func (b *Barrier) loadedAlgorithm(sealed *SealedRootKey) (SymmetricAlgorithm, error) {
+	recorded := sealed.Algorithm
 	if configured := b.config.Algorithm; configured != 0 {
 		if recorded != 0 && recorded != configured {
 			return 0, &AlgorithmMismatchError{Sealed: recorded, Configured: configured}
 		}
 		return configured, nil
+	}
+	if recorded == 0 && sealed.Strategy == StrategyNone {
+		return SelectOptimalAlgorithm(false), nil
 	}
 	if !recorded.Valid() {
 		return 0, ErrUnsupportedAlgorithm
@@ -4081,12 +4098,13 @@ func (b *Barrier) carryClaimLocked(sealed *SealedRootKey) error {
 }
 
 // changesActiveKeyLocked reports whether the barrier is unsealed with a root
-// key and sealed names another epoch, salt, HKDF version or algorithm than the
-// ones its active cipher was derived from. Caller must hold b.mu (write lock).
-func (b *Barrier) changesActiveKeyLocked(sealed *SealedRootKey) bool {
+// key and sealed, loaded under alg, names another epoch, salt, HKDF version or
+// algorithm than the ones its active cipher was derived from. Caller must hold
+// b.mu (write lock).
+func (b *Barrier) changesActiveKeyLocked(sealed *SealedRootKey, alg SymmetricAlgorithm) bool {
 	return b.state == barrierUnsealed && !b.plaintextMode &&
 		(sealed.Epoch != b.epoch || !hmac.Equal(sealed.Salt, b.salt) || sealed.HKDFVersion != b.hkdfVersion ||
-			(sealed.Algorithm != 0 && sealed.Algorithm != b.algorithm))
+			alg != b.algorithm)
 }
 
 // backoffStateLocked returns the brute-force backoff counters in the form a

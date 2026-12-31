@@ -270,7 +270,7 @@ with no configured algorithm uses the recorded one; `SetSealedRootKey` refuses
 the blob with `*AlgorithmMismatchError` when a different one is configured. A zero
 `Algorithm` means the field was not written: the blob loads under the barrier's
 configured algorithm, and is refused with `ErrUnsupportedAlgorithm` when none is
-configured. `SetSealedRootKey` rejects a blob whose
+configured, except the marker of the strategy `none`. `SetSealedRootKey` rejects a blob whose
 `HKDFVersion` is not the current `HKDFV2` (`ErrUnsupportedHKDFVersion`; the value
 1 is retired and 0 is refused). The built-in software strategy neither sets nor
 reads `Version` and `KDFVersion`. It keeps its KDF version in `Metadata[0]`

@@ -8,9 +8,11 @@
   `DefaultBarrierConfig` leaves `BarrierConfig.Algorithm` unset. A set
   `Algorithm` works as before. A sealed root key that records no algorithm now
   needs `Algorithm` set to load; without it `SetSealedRootKey` returns
-  `ErrUnsupportedAlgorithm`.
+  `ErrUnsupportedAlgorithm`. The marker of the strategy `none` still loads.
+  `Barrier.Config().Algorithm` reads as unset when it was not set.
 
 ### Added
 
+- seal: `(*Barrier).Algorithm()` returns the AEAD in force (#2028).
 - seal: `SymmetricAlgorithmByName` finds an algorithm by its name, for settings
   files (#2028).

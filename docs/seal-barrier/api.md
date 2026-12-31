@@ -107,7 +107,7 @@ func (b *Barrier) Unseal(ctx context.Context, strategy SealingStrategy, creds Cr
 |---|---|
 | Request | the persisted blob, then the strategy and credentials |
 | Response | Unsealed, with a DEK re-derived for every known epoch |
-| Errors (`SetSealedRootKey`) | `ErrNilSealedData`, `ErrInvalidSealedEpoch`, `ErrSealedEpochRollback`, `ErrInvalidSealedSalt`, `ErrTooManyKnownEpochs`, `ErrKnownEpochAboveCurrent`, `ErrInvalidSealedEpochs`, `ErrUnsupportedHKDFVersion`, `*AlgorithmMismatchError`, `ErrUnsupportedAlgorithm` and `ErrAlgorithmNotFIPSApproved` (no algorithm is configured, and the blob records none, or one this build or FIPS mode does not allow), `ErrBarrierSuperseded`, `ErrLiveReloadKeyChange` (the barrier is unsealed, and its root key does not verify the blob or the blob changes the epoch, salt, HKDF version or algorithm; a changed HKDF version also matches `ErrUnsupportedHKDFVersion`), `*StatePersistError{Op:"claim"}` (the barrier is unsealed, and the claim carried into a blob below it was not persisted), and a root-key open error. On an unsealed barrier `ErrBarrierSuperseded` also covers a blob below the claim of a barrier that is already superseded |
+| Errors (`SetSealedRootKey`) | `ErrNilSealedData`, `ErrInvalidSealedEpoch`, `ErrSealedEpochRollback`, `ErrInvalidSealedSalt`, `ErrTooManyKnownEpochs`, `ErrKnownEpochAboveCurrent`, `ErrInvalidSealedEpochs`, `ErrUnsupportedHKDFVersion`, `*AlgorithmMismatchError`, `ErrUnsupportedAlgorithm` and `ErrAlgorithmNotFIPSApproved` (no algorithm is configured, and the blob records none and is not the marker of the strategy `none`, or records one this build or FIPS mode does not allow), `ErrBarrierSuperseded`, `ErrLiveReloadKeyChange` (the barrier is unsealed, and its root key does not verify the blob or the blob changes the epoch, salt, HKDF version or algorithm; a changed HKDF version also matches `ErrUnsupportedHKDFVersion`), `*StatePersistError{Op:"claim"}` (the barrier is unsealed, and the claim carried into a blob below it was not persisted), and a root-key open error. On an unsealed barrier `ErrBarrierSuperseded` also covers a blob below the claim of a barrier that is already superseded |
 | Errors (`Unseal`) | `ErrBarrierNotInit`, `ErrBarrierUnsealed`, `ErrBarrierSuperseded`, `ErrUnsealBackoff`, `ErrSealedStateUnauthenticated`, `ErrContextAADUnsupported`, `*UnsealError`, `*KeyDerivationError`, `ErrInvalidSealedKey` (a `StatePersister` is configured and the largest `LoadGeneration` has no successor to claim), `*StatePersistError{Op:"claim"}`, `ErrInvalidRootKeySize`, `ErrNoBarrierEncryptor`, `*Error{Strategy:"unseal"}`, `ctx.Err()`, and errors from the strategy or the `AEADProvider` |
 | Permission | the credential |
 
@@ -233,7 +233,8 @@ func (b *Barrier) SupportsContextAAD() bool
 func (b *Barrier) ContextBinding() ContextBinding
 func (b *Barrier) ContextBindingResolved() bool
 func (b *Barrier) LoadGeneration() uint64
-func (b *Barrier) Config() BarrierConfig
+func (b *Barrier) Config() BarrierConfig         // as given; an unset Algorithm reads as unset
+func (b *Barrier) Algorithm() SymmetricAlgorithm // the AEAD in force
 func (b *Barrier) InvocationCounter() InvocationCounter
 func (b *Barrier) NonceTracker() NonceTrackerProvider
 func (b *Barrier) UnsealedC() <-chan struct{}

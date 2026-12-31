@@ -61,6 +61,7 @@ func (b *Barrier) ShouldRotateKey() bool
 
 ```go
 func (b *Barrier) Config() BarrierConfig
+func (b *Barrier) Algorithm() SymmetricAlgorithm
 func (b *Barrier) IsInitialized() bool
 func (b *Barrier) IsSealed() bool
 func (b *Barrier) UnsealedC() <-chan struct{}
@@ -466,6 +467,16 @@ that differs from the record is refused by `SetSealedRootKey` with
 `*AlgorithmMismatchError` naming both. A zero `SealedRootKey.Algorithm` means
 "unrecorded": it loads under the configured algorithm, and is refused with
 `ErrUnsupportedAlgorithm` when none is configured.
+
+The marker of the strategy `none` never records an algorithm and is the one
+exception: it loads with none configured. `SealedRootKey.Strategy` is not
+authenticated at that point, so it gives the load and nothing more. `Unseal`
+asks the strategy it is given, and a sealed root key whose field was changed to
+`none` stays sealed.
+
+`Config()` returns the configuration as given, so an unset `Algorithm` reads as
+unset. `Algorithm()` returns the AEAD in force: that of the current epoch after
+`Initialize` or a load, and before both the one a new barrier takes.
 
 ### HKDF info layout
 

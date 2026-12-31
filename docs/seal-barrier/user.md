@@ -51,7 +51,11 @@ The algorithm is part of the key derivation, so it cannot change for existing
 data: `SetSealedRootKey` refuses a set `Algorithm` that differs from the recorded
 one with `*AlgorithmMismatchError`, which names both. A sealed root key that
 records no algorithm loads only with `Algorithm` set to the one its data was
-written with; with none set it is refused with `ErrUnsupportedAlgorithm`.
+written with; with none set it is refused with `ErrUnsupportedAlgorithm`. The
+marker of the strategy `none` holds no key and loads either way.
+
+`barrier.Algorithm()` returns the algorithm in use. `barrier.Config().Algorithm`
+is what you set, and stays unset when you set nothing.
 
 ## Minimal correct setup
 

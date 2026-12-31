@@ -299,7 +299,8 @@ type SealedRootKey struct {
 	//
 	// A zero value means "unrecorded" — a blob written before this field
 	// existed. It loads under the algorithm the barrier is configured with. A
-	// barrier with none configured refuses it with ErrUnsupportedAlgorithm.
+	// barrier with none configured refuses it with ErrUnsupportedAlgorithm,
+	// unless Strategy is StrategyNone: that marker never records one.
 	Algorithm SymmetricAlgorithm `json:"algorithm,omitempty"`
 
 	// StateMAC authenticates this blob's METADATA under the root key it

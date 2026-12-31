@@ -89,7 +89,11 @@ type BarrierConfig struct {
 	// When it is set, SetSealedRootKey refuses a sealed root key that records
 	// another algorithm with *AlgorithmMismatchError. Set it to load a sealed
 	// root key that records none: with none configured either, that one is
-	// refused with ErrUnsupportedAlgorithm.
+	// refused with ErrUnsupportedAlgorithm, except the marker of StrategyNone,
+	// which encrypts nothing.
+	//
+	// Barrier.Config leaves an unset value unset; Barrier.Algorithm returns the
+	// algorithm in force.
 	Algorithm SymmetricAlgorithm
 
 	// DeploymentID is bound into the HKDF info parameter to ensure that two
