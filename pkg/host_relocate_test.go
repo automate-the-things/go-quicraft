@@ -698,6 +698,105 @@ func TestRelocate_KilledAtEveryDestinationSync(t *testing.T) {
 	}
 }
 
+// TestRelocate_SyncsDirectoriesOfLinks: a new path that passes symbolic links
+// is durable only when every directory that holds a link and every directory
+// above a link's target is. Each of them is synced before the record: with
+// each sync failed in turn the call is refused and no record changes.
+func TestRelocate_SyncsDirectoriesOfLinks(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		old, new string // DataDirs below the test's directory
+		// links are made in order after the copy; a target that does not
+		// exist yet takes what lies at the link's place.
+		links [][2]string // name, target
+		want  []string    // directories below the test's directory
+	}{
+		{
+			name: "ChainToDestinationWithLinkedShardDir", old: "a", new: "x/b",
+			links: [][2]string{
+				{"x/b", "far/deep/dest"},
+				{"mid/hop", "far/deep/dest"},
+				{"x/b", "mid/hop"},
+				{"far/deep/dest/shard-1", "shards/of/one"},
+			},
+			want: []string{"far/deep/dest", "far/deep", "far", "mid", "x", "shards/of", "shards", "."},
+		},
+		{
+			// The old path passes the link too, but nothing shows that the
+			// link's entry was ever flushed.
+			name: "LinkAboveBothDirectories", old: "l/a", new: "l/b",
+			links: [][2]string{{"l", "disk/of/l"}},
+			want:  []string{"disk/of/l", "disk/of", "disk", "."},
+		},
+	} {
+		for _, snapshot := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/snapshot=%t", tc.name, snapshot), func(t *testing.T) {
+				root, d := newRelocateDirs(t)
+				old, dataDir := filepath.Join(root, tc.old), filepath.Join(root, tc.new)
+				seedRelocateReplica(t, d, old, snapshot)
+				if err := os.MkdirAll(filepath.Join(old, "shard-1"), 0o750); err != nil {
+					t.Fatal(err)
+				}
+				copyTree(t, old, dataDir)
+				for _, l := range tc.links {
+					name, target := filepath.Join(root, l[0]), filepath.Join(root, l[1])
+					for _, dir := range []string{filepath.Dir(name), filepath.Dir(target)} {
+						if err := os.MkdirAll(dir, 0o750); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if _, err := os.Lstat(target); errors.Is(err, fs.ErrNotExist) {
+						if err := os.Rename(name, target); err != nil {
+							t.Fatal(err)
+						}
+					} else if err := os.RemoveAll(name); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Symlink(target, name); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				rfs := &syncRecordFS{}
+				h := newRelocateHost(t, d, withSnapshotFS(rfs))
+				defer mustCloseHost(t, h)
+				_, recorded := relocateRecords(t, h)
+				var synced []string
+				for at := 1; ; at++ {
+					rfs.arm(at)
+					res, err := h.RelocateReplica(relocateShard, relocateReplica, dataDir)
+					rfs.mu.Lock()
+					fired := rfs.fired
+					synced = slices.Clone(rfs.synced)
+					rfs.mu.Unlock()
+					if !fired {
+						if err != nil || !res.Changed {
+							t.Fatalf("RelocateReplica without a fault = %+v, %v; want changed", res, err)
+						}
+						break
+					}
+					var re *RelocateReplicaError
+					if !errors.As(err, &re) || !errors.Is(err, errInjectedRelocateSync) {
+						t.Fatalf("sync %d (%s) failed: RelocateReplica = %+v, %v; want the injected error", at, synced[at-1], res, err)
+					}
+					if gotDir, gotSnapshot := relocateRecords(t, h); gotDir != old || gotSnapshot != recorded {
+						t.Fatalf("records after sync %d failed = %q, %q; want %q, %q", at, gotDir, gotSnapshot, old, recorded)
+					}
+				}
+				realRoot, err := filepath.EvalSymlinks(root)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, dir := range tc.want {
+					if want := filepath.Join(realRoot, filepath.FromSlash(dir)); !slices.Contains(synced, want) {
+						t.Errorf("RelocateReplica did not sync %s; synced %v", want, synced)
+					}
+				}
+			})
+		}
+	}
+}
+
 // TestRelocate_NestedNodeHostDirsRefused: with an empty DataDir the trees
 // compared are NodeHostDir/snapshots, which do not nest when one NodeHostDir
 // lies in the other. Removing the old NodeHostDir once the replica caught up
@@ -1308,6 +1407,180 @@ func TestRelocate_NewTreeReachesIntoOldRootRefused(t *testing.T) {
 				t.Fatalf("RelocateReplica to a directory apart from both = %+v, %v; want changed", res, err)
 			}
 		})
+	}
+}
+
+// TestRelocate_ReplicaDirIsOldRootRefused: the new tree lies apart from the old
+// root, but its replica directory is a link to the old root itself, which holds
+// the recorded snapshot there too. Removing the old directory would remove the
+// replica's directory, so the call is refused and no record changes.
+func TestRelocate_ReplicaDirIsOldRootRefused(t *testing.T) {
+	for _, snapshot := range []bool{true, false} {
+		t.Run(fmt.Sprintf("snapshot=%t", snapshot), func(t *testing.T) {
+			root, d := newRelocateDirs(t)
+			dirA, dirB := filepath.Join(root, "a"), filepath.Join(root, "b")
+			seedRelocateReplica(t, d, dirA, snapshot)
+			h := newRelocateHost(t, d)
+			defer mustCloseHost(t, h)
+			if _, recorded := relocateRecords(t, h); snapshot {
+				copyTree(t, recorded, filepath.Join(dirA, filepath.Base(recorded)))
+			} else if err := os.MkdirAll(dirA, 0o750); err != nil {
+				t.Fatal(err)
+			}
+			replicaDir := engine.ReplicaSnapshotDir(
+				shardSnapshotBaseDir(d.node, dirB, relocateShard), relocateShard, relocateReplica)
+			if err := os.MkdirAll(filepath.Dir(replicaDir), 0o750); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(dirA, replicaDir); err != nil {
+				t.Fatal(err)
+			}
+			assertRelocateRefused(t, h, dirB)
+		})
+	}
+}
+
+// TestRelocate_LinkAtEachLevel puts one link at each level of the new tree (the
+// DataDir, snapshots/ under the NodeHostDir, the shard directory, the replica
+// directory) and leads it to the old root, into it, through it and past it. The
+// new tree holds the recorded snapshot in every case. A move is refused when
+// the removal of the old root would take the new path away: also when the path
+// ends outside the old root but a name on the way to it is looked up inside.
+func TestRelocate_LinkAtEachLevel(t *testing.T) {
+	levels := []struct {
+		name string
+		link string // the link, below the test's directory
+		rest string // what the link stands for, below a copy of the tree
+	}{
+		{"DataDir", "new", ""},
+		{"Snapshots", "node/snapshots", ""},
+		{"ShardDir", "new/shard-1", "shard-1"},
+		{"ReplicaDir", "new/shard-1/shard-1/replica-1", "shard-1/shard-1/replica-1"},
+	}
+	leads := []struct {
+		name   string
+		target string // of the link, with rest appended
+		whole  bool   // target is taken without rest
+		// accepted is whether the move is made; atDataDir overrides it for a
+		// link at the DataDir.
+		accepted, atDataDir bool
+	}{
+		// A second name of the old root as the DataDir moves nothing, so there
+		// is no old directory to remove.
+		{name: "ToOldRoot", target: "old", whole: true, atDataDir: true},
+		{name: "ToOldRootByLinkInside", target: "old/self", whole: true, atDataDir: true},
+		{name: "IntoOldRoot", target: "old/inner"},
+		{name: "ThroughLinkInOldRoot", target: "old/out"},
+		{name: "ThroughChainOfLinks", target: "chain"},
+		{name: "ThroughParentOfOldRoot", target: "old/../apart"},
+		{name: "RelativeThroughOldRoot", target: "old/relative"},
+		{name: "PastOldRoot", target: "apart", accepted: true, atDataDir: true},
+		{name: "PastOldRootByChain", target: "outside", accepted: true, atDataDir: true},
+	}
+	for _, snapshot := range []bool{true, false} {
+		t.Run(fmt.Sprintf("snapshot=%t", snapshot), func(t *testing.T) {
+			root, d := newRelocateDirs(t)
+			old, apart := filepath.Join(root, "old"), filepath.Join(root, "apart")
+			seedRelocateReplica(t, d, old, snapshot)
+			if err := os.MkdirAll(engine.ReplicaSnapshotDir(
+				shardSnapshotBaseDir(d.node, old, relocateShard), relocateShard, relocateReplica), 0o750); err != nil {
+				t.Fatal(err)
+			}
+			copyTree(t, old, apart)
+			copyTree(t, apart, filepath.Join(old, "inner"))
+			for _, level := range levels {
+				// The old root holds the tree below each level too.
+				copyTree(t, filepath.Join(apart, filepath.FromSlash(level.rest)), old)
+			}
+			for name, target := range map[string]string{
+				"old/out":      apart,
+				"old/relative": "../apart",
+				"old/self":     old,
+				"chain":        filepath.Join(root, "hop"),
+				"hop":          "old/out",
+				"outside":      "apart",
+			} {
+				if err := os.Symlink(target, filepath.Join(root, name)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			h := newRelocateHost(t, d)
+			defer mustCloseHost(t, h)
+			_, recorded := relocateRecords(t, h)
+			for _, level := range levels {
+				for _, lead := range leads {
+					t.Run(level.name+"/"+lead.name, func(t *testing.T) {
+						link := filepath.Join(root, filepath.FromSlash(level.link))
+						for _, dir := range []string{filepath.Join(root, "new"), link} {
+							if err := os.RemoveAll(dir); err != nil {
+								t.Fatal(err)
+							}
+						}
+						if err := os.MkdirAll(filepath.Dir(link), 0o750); err != nil {
+							t.Fatal(err)
+						}
+						// Not filepath.Join: it would take the ".." out of the target.
+						target := root + "/" + lead.target
+						if level.rest != "" && !lead.whole {
+							target += "/" + level.rest
+						}
+						if err := os.Symlink(target, link); err != nil {
+							t.Fatal(err)
+						}
+						dataDir, accepted := filepath.Join(root, "new"), lead.accepted
+						switch level.name {
+						case "DataDir":
+							accepted = lead.atDataDir
+						case "Snapshots":
+							dataDir = ""
+						}
+						if !accepted {
+							assertRelocateRefused(t, h, dataDir)
+						} else if res, err := h.RelocateReplica(relocateShard, relocateReplica, dataDir); err != nil || !res.Changed {
+							t.Errorf("RelocateReplica = %+v, %v; want changed", res, err)
+						}
+					})
+					if err := h.logdb.RelocateNode(relocateShard, relocateReplica, old, recorded); err != nil {
+						t.Fatalf("restore the records: %v", err)
+					}
+				}
+			}
+		})
+	}
+}
+
+// TestLookupDirectories_LinkLimit: a path with as many links as the limit is
+// followed to its end; one more, or a link to itself, is refused.
+func TestLookupDirectories_LinkLimit(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	end := filepath.Join(root, "end")
+	if err := os.MkdirAll(filepath.Join(end, "in"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	target := "end"
+	for i := range maxRelocateLinks + 1 {
+		name := fmt.Sprintf("link-%d", i+1)
+		if err := os.Symlink(target, filepath.Join(root, name)); err != nil {
+			t.Fatal(err)
+		}
+		target = name
+	}
+	if err := os.Symlink("loop", filepath.Join(root, "loop")); err != nil {
+		t.Fatal(err)
+	}
+	atLimit := filepath.Join(root, fmt.Sprintf("link-%d", maxRelocateLinks), "in")
+	dirs, linked, err := lookupDirectories(atLimit)
+	if err != nil || len(dirs) == 0 || dirs[len(dirs)-1] != end || len(linked) == 0 || linked[0] != root {
+		t.Errorf("lookupDirectories with %d links = %v, %v, %v; want the last directory %s and the first link in %s",
+			maxRelocateLinks, dirs, linked, err, end, root)
+	}
+	for _, name := range []string{fmt.Sprintf("link-%d", maxRelocateLinks+1), "loop"} {
+		if dirs, _, err := lookupDirectories(filepath.Join(root, name, "in")); !errors.Is(err, ErrInvalidOperation) {
+			t.Errorf("lookupDirectories through %s = %v, %v; want ErrInvalidOperation", name, dirs, err)
+		}
 	}
 }
 
