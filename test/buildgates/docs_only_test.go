@@ -38,28 +38,30 @@ var fileReadCalls = map[string]bool{
 // TestDocsTestedPatternCoversTestReadTargets pins DOCS_TESTED_PATTERN (#1250)
 // against the files the repository's tests read: every os.ReadFile, os.Open
 // or filepath.Glob target in a _test.go that testReadTargets can evaluate and
-// that resolves, from the test's package directory, to a repository file in the docs-only class
-// (DOCS_ONLY_PATTERN) must also match DOCS_TESTED_PATTERN. Otherwise a PR
-// changing only that file is classed docs-only, skips the unit job that reads
+// that resolves, from the test's package directory, to a repository file in the
+// docs-only class (docsOnlyClass) must also match DOCS_TESTED_PATTERN.
+// Otherwise a change of only that file is classed docs-only, skips the unit job that reads
 // it, and main goes red after the merge. Removing an alternative from the
 // pattern (docs/observability/, say) makes this test name the test file and
 // the target it reads.
 func TestDocsTestedPatternCoversTestReadTargets(t *testing.T) {
 	t.Parallel()
 	wfEnv, _ := docsOnlyStep(t)
-	docsOnly := regexp.MustCompile(wfEnv["DOCS_ONLY_PATTERN"])
-	tested := regexp.MustCompile(wfEnv["DOCS_TESTED_PATTERN"])
-	if wfEnv["DOCS_ONLY_PATTERN"] == "" || wfEnv["DOCS_TESTED_PATTERN"] == "" {
-		t.Fatalf("%s: DOCS_ONLY_PATTERN and DOCS_TESTED_PATTERN must both be set in env", ciWorkflowPath)
+	for _, k := range []string{"DOCS_ONLY_PATTERN", "DOCS_ONLY_EXCLUDE", "DOCS_PUSH_PATTERN", "DOCS_TESTED_PATTERN"} {
+		if wfEnv[k] == "" {
+			t.Fatalf("%s: %s must be set in env", ciWorkflowPath, k)
+		}
 	}
+	docsOnly := docsOnlyClass(wfEnv)
+	tested := regexp.MustCompile(wfEnv["DOCS_TESTED_PATTERN"])
 
 	targets := testReadTargets(t)
 	for _, miss := range uncoveredDocReads(targets, docsOnly, tested) {
-		t.Errorf("%s, which DOCS_ONLY_PATTERN classes as docs but DOCS_TESTED_PATTERN %q does not list", miss, tested.String())
+		t.Errorf("%s, which ci.yml classes as docs but DOCS_TESTED_PATTERN %q does not list", miss, tested.String())
 	}
 	var docs []string
 	for target := range targets {
-		if docsOnly.MatchString(target) {
+		if docsOnly(target) {
 			docs = append(docs, target)
 		}
 	}
@@ -91,12 +93,24 @@ func TestDocsTestedPatternCoversTestReadTargets(t *testing.T) {
 	}
 }
 
+// docsOnlyClass reports whether ci.yml classes a file as documentation on
+// either event: on a pull request when DOCS_ONLY_PATTERN matches it and
+// DOCS_ONLY_EXCLUDE does not, on a push to main when DOCS_PUSH_PATTERN does.
+func docsOnlyClass(wfEnv map[string]string) func(string) bool {
+	only := regexp.MustCompile(wfEnv["DOCS_ONLY_PATTERN"])
+	exclude := regexp.MustCompile(wfEnv["DOCS_ONLY_EXCLUDE"])
+	push := regexp.MustCompile(wfEnv["DOCS_PUSH_PATTERN"])
+	return func(file string) bool {
+		return only.MatchString(file) && !exclude.MatchString(file) || push.MatchString(file)
+	}
+}
+
 // uncoveredDocReads lists, sorted, each read target in the docs-only class
 // that tested does not match, with the test files reading it.
-func uncoveredDocReads(targets map[string][]string, docsOnly, tested *regexp.Regexp) []string {
+func uncoveredDocReads(targets map[string][]string, docsOnly func(string) bool, tested *regexp.Regexp) []string {
 	var out []string
 	for target, readers := range targets {
-		if docsOnly.MatchString(target) && !tested.MatchString(target) {
+		if docsOnly(target) && !tested.MatchString(target) {
 			out = append(out, strings.Join(readers, ", ")+" reads "+target)
 		}
 	}

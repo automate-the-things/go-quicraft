@@ -193,7 +193,7 @@ def run_select(changed, event="pull_request", env=None, listings=None, fail=Fals
             fh.write("\n".join(changed) + "\n")
         out = os.path.join(d, ".out")
         e = {k: v for k, v in os.environ.items() if not k.startswith(("CI_", "GO_BUILD", "DOCS_"))}
-        e.update({"GO_BUILD_TAGS": "", "DOCS_ONLY_PATTERN": r"(\.md$|^docs/)", "CI_MERGE_QUEUE": "true"})
+        e.update({"GO_BUILD_TAGS": "", "DOCS_ONLY_PATTERN": r"\.(md|txt|png|jpe?g|gif|webp|avif|bmp|ico|tiff?)$", "CI_MERGE_QUEUE": "true"})
         e.update(env or {})
         r = subprocess.run([sys.executable, "-I", SCRIPT, "select", "--event", event,
                             "--workdir", d, "--golist-cmd", cmd, "--changed-file", cf,
@@ -630,7 +630,8 @@ def components_case():
             open(os.path.join(d, "go.mod"), "w").write(gomod)
             out = os.path.join(d, "out")
             env = dict(os.environ, PATH=d + ":" + os.environ["PATH"], BASE="b", HEAD="h", EVENT=event, MERGE_QUEUE=queue,
-                       CI_FULL_LABEL="false", INTEGRATION_PATTERN=".", DOCS_ONLY_PATTERN=r"(\.md$|^docs/)", CODE_PATTERN=".",
+                       CI_FULL_LABEL="false", INTEGRATION_PATTERN=".", DOCS_ONLY_PATTERN=r"\.(md|txt|png|jpe?g|gif|webp|avif|bmp|ico|tiff?)$",
+                       DOCS_ONLY_EXCLUDE=r"^\.github/|(^|/)\.claude/|(^|/)testdata/|(^|/)(CLAUDE|CLAUDE\.local|AGENTS|SKILL)\.md$|(^|/)(CMakeLists|requirements)\.txt$", CODE_PATTERN=".",
                        LINT_GATES_PATTERN=".", CI_COMPONENTS=comps, CI_AFFECTED_ALL_PATTERN=extra_all, GITHUB_OUTPUT=out)
             subprocess.run(["bash", "-c", script], env=env, cwd=d, capture_output=True, text=True)
             return dict(l.split("=", 1) for l in open(out).read().split())
