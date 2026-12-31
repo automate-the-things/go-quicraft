@@ -723,30 +723,12 @@ func TestReloadMTLS_ConcurrentWithHandshakes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
-	defer func() { _ = ln.Close() }()
-	go func() {
-		for {
-			c, aerr := ln.Accept(context.Background())
-			if aerr != nil {
-				return
-			}
-			_ = c.CloseWithError(0, "")
-		}
-	}()
+	acceptAndHold(t, ln, nil)
 	peerLn, err := quic.ListenAddr("127.0.0.1:0", peer.server, &quic.Config{HandshakeIdleTimeout: 3 * time.Second})
 	if err != nil {
 		t.Fatalf("listen peer: %v", err)
 	}
-	defer func() { _ = peerLn.Close() }()
-	go func() {
-		for {
-			c, aerr := peerLn.Accept(context.Background())
-			if aerr != nil {
-				return
-			}
-			_ = c.CloseWithError(0, "")
-		}
-	}()
+	acceptAndHold(t, peerLn, nil)
 
 	stop := make(chan struct{})
 	var reloads sync.WaitGroup
