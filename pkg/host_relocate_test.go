@@ -1450,6 +1450,41 @@ func TestRelocate_LinkAtEachLevel(t *testing.T) {
 	}
 }
 
+// TestLookupDirectories_LinkLimit: a path with as many links as the limit is
+// followed to its end; one more, or a link to itself, is refused.
+func TestLookupDirectories_LinkLimit(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	end := filepath.Join(root, "end")
+	if err := os.MkdirAll(filepath.Join(end, "in"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	target := "end"
+	for i := range maxRelocateLinks + 1 {
+		name := fmt.Sprintf("link-%d", i+1)
+		if err := os.Symlink(target, filepath.Join(root, name)); err != nil {
+			t.Fatal(err)
+		}
+		target = name
+	}
+	if err := os.Symlink("loop", filepath.Join(root, "loop")); err != nil {
+		t.Fatal(err)
+	}
+	atLimit := filepath.Join(root, fmt.Sprintf("link-%d", maxRelocateLinks), "in")
+	dirs, linked, err := lookupDirectories(atLimit)
+	if err != nil || len(dirs) == 0 || dirs[len(dirs)-1] != end || len(linked) == 0 || linked[0] != root {
+		t.Errorf("lookupDirectories with %d links = %v, %v, %v; want the last directory %s and the first link in %s",
+			maxRelocateLinks, dirs, linked, err, end, root)
+	}
+	for _, name := range []string{fmt.Sprintf("link-%d", maxRelocateLinks+1), "loop"} {
+		if dirs, _, err := lookupDirectories(filepath.Join(root, name, "in")); !errors.Is(err, ErrInvalidOperation) {
+			t.Errorf("lookupDirectories through %s = %v, %v; want ErrInvalidOperation", name, dirs, err)
+		}
+	}
+}
+
 func TestRelocate_LegacyNestedNodeHostDirsRefused(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

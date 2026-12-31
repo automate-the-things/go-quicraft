@@ -215,8 +215,8 @@ func (h *Host) sameDirectory(a, b string) (bool, error) {
 // refused, as are a retired one, a pending RemoveData, a running import, a
 // relative dataDir, a missing dataDir, old and new trees or roots (the
 // DataDir, or with none the NodeHostDir) that lie one inside the other, one
-// snapshot tree under two roots, and a new tree that links into an old root.
-// Directories are compared by name and on disk, so a symbolic link does not
+// snapshot tree under two roots, and a new tree that links to an old root, into
+// it or through it. Directories are compared by name and on disk, so a symbolic link does not
 // hide one; a second name of the old root itself is accepted, and then there
 // is no old directory to remove.
 func (h *Host) RelocateReplica(shardID, replicaID uint64, dataDir string) (RelocateResult, error) {
@@ -474,7 +474,8 @@ func (h *Host) checkOldRoot(p *relocatePlan, oldRoot, oldTree, newRoot, newTree 
 		return p.refuse("old and new directories hold one snapshot tree", newRoot, ErrInvalidOperation)
 	}
 	// Roots that lie apart can still share data, through a link in the new
-	// tree that leads to the old root itself or into it.
+	// tree that leads to the old root itself or into it, and a link that
+	// passes through the old root to a place outside breaks with it.
 	for _, path := range live {
 		if same, err := h.oneDirectory(path, oldRoot); err != nil {
 			return p.refuse("compare new tree and old directory", path, err)
@@ -512,15 +513,17 @@ func (h *Host) directoriesNest(a, b string) (bool, error) {
 	return h.directoryWithin(b, a)
 }
 
-// directoryWithin reports whether inner lies strictly below
-// outer, by text or on disk: whether a directory above inner is outer under
-// any name. The directories above inner are those of its text and those of
-// its text with the symbolic links resolved, since removing outer takes inner
-// away through either. A directory that does not exist is passed over, so an
-// outer that is gone holds nothing and an inner not yet made is judged by the
-// directories that exist above it; any other lookup error is returned, so the
-// caller refuses rather than guesses. A mount of a directory inside outer
-// at another place is not recognised: nothing above the mount leads to outer.
+// directoryWithin reports whether inner lies strictly below outer, by text or
+// on disk: whether a name on the way to inner is looked up in outer under any
+// name, so that removing outer takes inner away. The directories looked at are
+// those above the text of inner and those lookupDirectories meets while it
+// follows each symbolic link: a link inside outer that leads out of it counts.
+// A second name of outer itself does not lie below it, whatever links it
+// passes. A directory that does not exist is passed over, so an outer that is
+// gone holds nothing and an inner not yet made is judged by the directories
+// that exist on the way to it; any other lookup error is returned, so the
+// caller refuses rather than guesses. A mount of a directory inside outer at
+// another place is not recognised: nothing above the mount leads to outer.
 func (h *Host) directoryWithin(inner, outer string) (bool, error) {
 	// A relative NodeHostDir against an absolute DataDir is otherwise never
 	// nested.
@@ -538,23 +541,102 @@ func (h *Host) directoryWithin(inner, outer string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	// destinationClaimKey resolves the links of the part of a path that
-	// exists and keeps the rest.
-	for _, path := range []string{inner, destinationClaimKey(inner)} {
-		for dir := path; ; dir = filepath.Dir(dir) {
-			info, err := h.snapshotFsys().Stat(dir)
-			if err != nil && !errors.Is(err, fs.ErrNotExist) {
-				return false, err
-			}
-			if err == nil && dir != path && os.SameFile(info, outerInfo) {
-				return true, nil
-			}
-			if dir == filepath.Dir(dir) {
-				break
-			}
+	isOuter := func(dir string) (bool, error) {
+		info, err := h.snapshotFsys().Stat(dir)
+		if errors.Is(err, fs.ErrNotExist) {
+			return false, nil
+		}
+		return err == nil && os.SameFile(info, outerInfo), err
+	}
+	for dir := inner; dir != filepath.Dir(dir); {
+		dir = filepath.Dir(dir)
+		if found, err := isOuter(dir); err != nil || found {
+			return found, err
+		}
+	}
+	if same, err := isOuter(inner); err != nil || same {
+		return false, err
+	}
+	dirs, _, err := lookupDirectories(inner)
+	if err != nil {
+		return false, err
+	}
+	for _, dir := range dirs {
+		if found, err := isOuter(dir); err != nil || found {
+			return found, err
 		}
 	}
 	return false, nil
+}
+
+// maxRelocateLinks is how many symbolic links lookupDirectories follows on one
+// path, as many as Linux does.
+const maxRelocateLinks = 40
+
+// lookupDirectories follows path name by name as the operating system does and
+// returns every directory a name is looked up in, in that order, each by its
+// path without symbolic links. A link sends the walk on to its target, from the
+// directory that holds the link when the target is relative. linked is the tail
+// of dirs that starts with the directory holding the first link, empty without
+// one. The walk ends at the first name that does not exist. More than
+// maxRelocateLinks links are refused with ErrInvalidOperation; any other lookup
+// error is returned.
+func lookupDirectories(path string) (dirs, linked []string, err error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	const sep = string(filepath.Separator)
+	dir := filepath.VolumeName(abs) + sep
+	rest := strings.TrimPrefix(abs, dir)
+	firstLink, links := -1, 0
+	for rest != "" {
+		var name string
+		name, rest, _ = strings.Cut(rest, sep)
+		if name == "" || name == "." {
+			continue
+		}
+		dirs = append(dirs, dir)
+		if name == ".." {
+			dir = filepath.Dir(dir)
+			continue
+		}
+		next := filepath.Join(dir, name)
+		info, err := os.Lstat(next)
+		if errors.Is(err, fs.ErrNotExist) {
+			break
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		if info.Mode()&fs.ModeSymlink == 0 {
+			dir = next
+			continue
+		}
+		if links++; links > maxRelocateLinks {
+			return nil, nil, fmt.Errorf("%w: more than %d symbolic links on the way to %s",
+				ErrInvalidOperation, maxRelocateLinks, path)
+		}
+		if firstLink < 0 {
+			firstLink = len(dirs) - 1
+		}
+		target, err := os.Readlink(next)
+		if err != nil {
+			return nil, nil, err
+		}
+		target = filepath.FromSlash(target)
+		if filepath.IsAbs(target) {
+			dir = filepath.VolumeName(target) + sep
+			target = strings.TrimPrefix(target, dir)
+		}
+		// The target is not cleaned: a ".." in it is taken from where the
+		// names before it lead.
+		rest = target + sep + rest
+	}
+	if firstLink < 0 {
+		return dirs, nil, nil
+	}
+	return dirs, dirs[firstLink:], nil
 }
 
 // absolutePair returns a and b as absolute paths, so that pathWithin
