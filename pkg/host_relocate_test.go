@@ -823,12 +823,494 @@ func TestRelocate_RelativeNodeHostDirSameDirectory(t *testing.T) {
 	}
 }
 
+// TestRelocate_NodeHostDirAndItsSnapshotsDirRefused changes the recorded
+// DataDir between the NodeHostDir ("") and the snapshots directory in it. The
+// snapshot tree is the same directory either way, so removing the old
+// directory after the call would remove the live data: both are refused.
+func TestRelocate_NodeHostDirAndItsSnapshotsDirRefused(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		snapshot     bool
+		relativeNode bool // the snapshot is recorded under the relative NodeHostDir
+		toSnapshots  bool // from "" to the snapshots directory, else the reverse
+	}{
+		{name: "SnapshotsDirToNodeHostDir", snapshot: true},
+		{name: "SnapshotsDirToNodeHostDirWithoutSnapshot"},
+		{name: "SnapshotsDirToRelativeNodeHostDir", snapshot: true, relativeNode: true},
+		{name: "NodeHostDirToSnapshotsDir", snapshot: true, toSnapshots: true},
+		{name: "NodeHostDirToSnapshotsDirWithoutSnapshot", toSnapshots: true},
+		{name: "RelativeNodeHostDirToSnapshotsDir", snapshot: true, relativeNode: true, toSnapshots: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			t.Chdir(root)
+			d := relocateDirs{wal: filepath.Join(root, "wal"), node: filepath.Join(root, "node")}
+			if tc.relativeNode {
+				d.node = "node"
+			}
+			seedRelocateReplica(t, d, "", tc.snapshot)
+			snapshots := filepath.Join(root, "node", "snapshots")
+			if err := os.MkdirAll(snapshots, 0o750); err != nil {
+				t.Fatal(err)
+			}
+			h := newRelocateHost(t, d)
+			defer mustCloseHost(t, h)
+			recordedSnapshot := func() string {
+				ss, err := h.logdb.GetSnapshot(relocateShard, relocateReplica)
+				if err != nil && (tc.snapshot || !errors.Is(err, logdb.ErrNoSnapshot)) {
+					t.Fatalf("GetSnapshot: %v", err)
+				}
+				return ss.Filepath
+			}
+			before := recordedSnapshot()
+			from, to := snapshots, ""
+			if tc.toSnapshots {
+				from, to = "", snapshots
+			} else if err := h.logdb.RelocateNode(relocateShard, relocateReplica, snapshots, before); err != nil {
+				t.Fatalf("RelocateNode: %v", err)
+			}
+
+			res, err := h.RelocateReplica(relocateShard, relocateReplica, to)
+			var re *RelocateReplicaError
+			if !errors.As(err, &re) || !errors.Is(err, ErrInvalidOperation) {
+				t.Fatalf("RelocateReplica from %q to %q = %+v, %v; want *RelocateReplicaError matching ErrInvalidOperation", from, to, res, err)
+			}
+			if after := recordedSnapshot(); after != before {
+				t.Fatalf("snapshot record after the refusal = %q, want %q", after, before)
+			}
+			bs, ok, err := h.logdb.GetBootstrap(relocateShard, relocateReplica)
+			if err != nil || !ok || bs.DataDir != from {
+				t.Fatalf("bootstrap DataDir after the refusal = %q, %v, %v; want %q", bs.DataDir, ok, err, from)
+			}
+		})
+	}
+}
+
+// relocateRecords returns the DataDir and the snapshot path the log records
+// for the relocation tests' replica ("" for a record that does not exist).
+func relocateRecords(t *testing.T, h *Host) (dataDir, snapshot string) {
+	t.Helper()
+	bs, _, err := h.logdb.GetBootstrap(relocateShard, relocateReplica)
+	if err != nil {
+		t.Fatalf("GetBootstrap: %v", err)
+	}
+	ss, err := h.logdb.GetSnapshot(relocateShard, relocateReplica)
+	if err != nil && !errors.Is(err, logdb.ErrNoSnapshot) {
+		t.Fatalf("GetSnapshot: %v", err)
+	}
+	return bs.DataDir, ss.Filepath
+}
+
+// assertRelocateRefused relocates the replica to dataDir and wants a refusal
+// matching ErrInvalidOperation that leaves both records as they were.
+func assertRelocateRefused(t *testing.T, h *Host, dataDir string) {
+	t.Helper()
+	wantDataDir, wantSnapshot := relocateRecords(t, h)
+	res, err := h.RelocateReplica(relocateShard, relocateReplica, dataDir)
+	var re *RelocateReplicaError
+	if !errors.As(err, &re) || !errors.Is(err, ErrInvalidOperation) {
+		t.Errorf("RelocateReplica from %q (snapshot %q) to %q = %+v, %v; want *RelocateReplicaError matching ErrInvalidOperation",
+			wantDataDir, wantSnapshot, dataDir, res, err)
+	}
+	if gotDataDir, gotSnapshot := relocateRecords(t, h); gotDataDir != wantDataDir || gotSnapshot != wantSnapshot {
+		t.Errorf("records after the refusal = %q, %q; want %q, %q", gotDataDir, gotSnapshot, wantDataDir, wantSnapshot)
+	}
+}
+
+// TestRelocate_WithoutSnapshotNestedWithNodeHostDirRefused: a replica with
+// the recorded DataDir "" and no snapshot ran in the host's NodeHostDir, so a
+// DataDir inside that directory, or one holding it, is refused: removing the
+// NodeHostDir later would remove the snapshots the replica takes there.
+// foldNameFS is a snapshot filesystem on which the names of one directory
+// entry, real and alias, reach one directory, as two spellings do on a
+// case-insensitive filesystem.
+type foldNameFS struct {
+	osSnapshotFS
+	parent, real, alias string
+}
+
+func (f foldNameFS) fold(name string) string {
+	alias := filepath.Join(f.parent, f.alias)
+	if name == alias || pathWithin(name, alias) {
+		return filepath.Join(f.parent, f.real) + name[len(alias):]
+	}
+	return name
+}
+
+func (f foldNameFS) Stat(name string) (fs.FileInfo, error) {
+	return f.osSnapshotFS.Stat(f.fold(name))
+}
+
+func (f foldNameFS) Open(name string) (snapshotFile, error) {
+	return f.osSnapshotFS.Open(f.fold(name))
+}
+
+// TestRelocate_SnapshotsDirBySecondNameRefused: a replica with the recorded
+// DataDir "" is not relocated to the snapshots directory of its NodeHostDir,
+// whatever name reaches that directory: nothing was copied, and removing the
+// NodeHostDir would remove the live data.
+func TestRelocate_SnapshotsDirBySecondNameRefused(t *testing.T) {
+	symlink := func(t *testing.T, target, name string) {
+		t.Helper()
+		if err := os.Symlink(target, name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		// arrange returns the second name of node/snapshots and the
+		// filesystem of the host.
+		arrange func(t *testing.T, root, node string) (string, snapshotFS)
+	}{
+		{"LinkToNodeHostDir", func(t *testing.T, root, node string) (string, snapshotFS) {
+			link := filepath.Join(root, "link")
+			symlink(t, node, link)
+			return filepath.Join(link, "snapshots"), osSnapshotFS{}
+		}},
+		{"LinkToSnapshotsDir", func(t *testing.T, root, node string) (string, snapshotFS) {
+			link := filepath.Join(root, "link")
+			symlink(t, filepath.Join(node, "snapshots"), link)
+			return link, osSnapshotFS{}
+		}},
+		{"SnapshotsDirIsALink", func(t *testing.T, root, node string) (string, snapshotFS) {
+			snapshots, disk := filepath.Join(node, "snapshots"), filepath.Join(root, "disk")
+			if err := os.Rename(snapshots, disk); err != nil {
+				t.Fatal(err)
+			}
+			symlink(t, disk, snapshots)
+			return disk, osSnapshotFS{}
+		}},
+		{"OtherCase", func(_ *testing.T, root, _ string) (string, snapshotFS) {
+			return filepath.Join(root, "Node", "snapshots"), foldNameFS{parent: root, real: "node", alias: "Node"}
+		}},
+	} {
+		for _, snapshot := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/snapshot=%t", tc.name, snapshot), func(t *testing.T) {
+				root, d := newRelocateDirs(t)
+				seedRelocateReplica(t, d, "", snapshot)
+				if err := os.MkdirAll(filepath.Join(d.node, "snapshots"), 0o750); err != nil {
+					t.Fatal(err)
+				}
+				second, fsys := tc.arrange(t, root, d.node)
+				h := newRelocateHost(t, d, withSnapshotFS(fsys))
+				defer mustCloseHost(t, h)
+				assertRelocateRefused(t, h, second)
+			})
+		}
+	}
+}
+
+// statFailPathFS fails Stat of one name with an error other than "does not
+// exist".
+type statFailPathFS struct {
+	osSnapshotFS
+	name string
+}
+
+func (f statFailPathFS) Stat(name string) (fs.FileInfo, error) {
+	if name == f.name {
+		return nil, errStatInjected
+	}
+	return f.osSnapshotFS.Stat(name)
+}
+
+// TestRelocate_DirectoryLookupFailureRefused: a directory whose identity
+// cannot be read may be the old one, so the call refuses.
+func TestRelocate_DirectoryLookupFailureRefused(t *testing.T) {
+	for _, name := range []string{"a", "x"} { // the old root; a parent of the new one
+		t.Run(name, func(t *testing.T) {
+			root, d := newRelocateDirs(t)
+			dirA, dirB := filepath.Join(root, "a"), filepath.Join(root, "x", "b")
+			seedRelocateReplica(t, d, dirA, false)
+			if err := os.MkdirAll(dirB, 0o750); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(dirA, 0o750); err != nil {
+				t.Fatal(err)
+			}
+			h := newRelocateHost(t, d, withSnapshotFS(statFailPathFS{name: filepath.Join(root, name)}))
+			defer mustCloseHost(t, h)
+			_, err := h.RelocateReplica(relocateShard, relocateReplica, dirB)
+			var re *RelocateReplicaError
+			if !errors.As(err, &re) || !errors.Is(err, errStatInjected) {
+				t.Errorf("RelocateReplica = %v, want *RelocateReplicaError wrapping the lookup failure", err)
+			}
+			if dataDir, _ := relocateRecords(t, h); dataDir != dirA {
+				t.Errorf("recorded DataDir after the refusal = %q, want %q", dataDir, dirA)
+			}
+		})
+	}
+}
+
+func TestRelocate_WithoutSnapshotNestedWithNodeHostDirRefused(t *testing.T) {
+	for _, tc := range []struct{ name, dataDir string }{
+		{"Inside", filepath.Join("above", "node", "tenant")},
+		{"Above", "above"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			d := relocateDirs{wal: filepath.Join(root, "wal"), node: filepath.Join(root, "above", "node")}
+			seedRelocateReplica(t, d, "", false)
+			dataDir := filepath.Join(root, tc.dataDir)
+			if err := os.MkdirAll(dataDir, 0o750); err != nil {
+				t.Fatal(err)
+			}
+			h := newRelocateHost(t, d)
+			defer mustCloseHost(t, h)
+			assertRelocateRefused(t, h, dataDir)
+		})
+	}
+}
+
+// TestRelocate_EmptyDataDirWithoutSnapshotSyncsToFilesystemRoot: nothing
+// shows that the entries above a NodeHostDir are durable, so a move away from
+// it without a snapshot flushes every directory above the new one.
+func TestRelocate_EmptyDataDirWithoutSnapshotSyncsToFilesystemRoot(t *testing.T) {
+	root, d := newRelocateDirs(t)
+	seedRelocateReplica(t, d, "", false)
+	dirB := filepath.Join(root, "x", "b")
+	if err := os.MkdirAll(dirB, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	rfs := &syncRecordFS{}
+	h := newRelocateHost(t, d, withSnapshotFS(rfs))
+	defer mustCloseHost(t, h)
+	rfs.arm(0)
+	if res, err := h.RelocateReplica(relocateShard, relocateReplica, dirB); err != nil || !res.Changed {
+		t.Fatalf("RelocateReplica = %+v, %v; want changed", res, err)
+	}
+	rfs.mu.Lock()
+	synced := slices.Clone(rfs.synced)
+	rfs.mu.Unlock()
+	for dir := dirB; ; dir = filepath.Dir(dir) {
+		if !slices.Contains(synced, dir) {
+			t.Errorf("RelocateReplica did not sync %s; synced %v", dir, synced)
+		}
+		if dir == filepath.Dir(dir) {
+			break
+		}
+	}
+}
+
 // TestRelocate_LegacyNestedNodeHostDirsRefused (plan 1706, R6): a replica
 // recorded without a bootstrap and with DataDir "" has its snapshot under the
 // original NodeHostDir's snapshots/ tree. The old root is that NodeHostDir,
 // derived from the recorded snapshot's tree, not the tree itself: a new
 // NodeHostDir inside the original would go when the original is removed, so
 // the call is refused. A sibling NodeHostDir is still accepted.
+// openRelocateHost opens a host on d; without a bootstrap record (boot false)
+// its log hides the replica's, as for a replica that joined before joins were
+// recorded.
+func openRelocateHost(t *testing.T, d relocateDirs, boot bool) *Host {
+	t.Helper()
+	wal, err := waldb.Open(d.wal)
+	if err != nil {
+		t.Fatalf("waldb.Open: %v", err)
+	}
+	w := &legacyBootstrapLogDB{LogDB: wal}
+	if !boot {
+		w.hide()
+	}
+	return newRelocateHost(t, d, WithLogDB(w))
+}
+
+// TestRelocate_OldRootAgainstNewDirectory holds every kind of replica record
+// against a new directory above, equal to, inside and apart from the old root
+// (above/old, the recorded DataDir or the NodeHostDir): a move is accepted
+// only when removing the old root leaves the new tree, or when the new name is
+// one of the old directory itself.
+func TestRelocate_OldRootAgainstNewDirectory(t *testing.T) {
+	const refused, changed, unchanged = "refused", "changed", "unchanged"
+	targets := []struct {
+		name string
+		path string // below the test's directory; "" is DataDir ""
+		// The outcome for a recorded DataDir and for "", each with a
+		// bootstrap record and without one.
+		dir, dirNoBoot, empty, emptyNoBoot string
+	}{
+		{"Above", "above", refused, refused, refused, refused},
+		{"Root", "above/old", unchanged, unchanged, refused, refused},
+		{"RootBySecondName", "link", changed, changed, refused, refused},
+		{"Snapshots", "above/old/snapshots", refused, refused, refused, unchanged},
+		{"SnapshotsBySecondName", "link/snapshots", refused, refused, refused, changed},
+		{"Inside", "above/old/inner", refused, refused, refused, refused},
+		{"InsideBySecondName", "link/inner", refused, refused, refused, refused},
+		{"LinkInsideBySecondName", "link/out", refused, refused, refused, refused},
+		{"ApartShardLinkedIntoOld", "shardlink", refused, refused, refused, refused},
+		{"Apart", "apart", changed, changed, changed, changed},
+		{"EmptyDataDir", "", changed, changed, unchanged, unchanged},
+	}
+	for _, recorded := range []string{"dir", "empty"} {
+		for _, snapshot := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/snapshot=%t", recorded, snapshot), func(t *testing.T) {
+				root := t.TempDir()
+				old := filepath.Join(root, "above", "old")
+				d := relocateDirs{wal: filepath.Join(root, "wal"), node: old}
+				dataDir, oldTree := "", filepath.Join(old, "snapshots")
+				if recorded == "dir" {
+					d.node, dataDir, oldTree = filepath.Join(root, "node"), old, old
+				}
+				seedRelocateReplica(t, d, dataDir, snapshot)
+				if err := os.MkdirAll(oldTree, 0o750); err != nil {
+					t.Fatal(err)
+				}
+				copyTree(t, oldTree, filepath.Join(root, "apart"))
+				if recorded == "dir" {
+					copyTree(t, oldTree, filepath.Join(d.node, "snapshots"))
+				}
+				for _, dir := range []string{filepath.Join(old, "snapshots"), filepath.Join(old, "inner"), filepath.Join(root, "shardlink")} {
+					if err := os.MkdirAll(dir, 0o750); err != nil {
+						t.Fatal(err)
+					}
+				}
+				for name, target := range map[string]string{
+					"link":              old,
+					"above/old/out":     filepath.Join(root, "apart"),
+					"shardlink/shard-1": filepath.Join(oldTree, "shard-1"),
+				} {
+					if err := os.Symlink(target, filepath.Join(root, name)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				for _, boot := range []bool{true, false} {
+					if !boot && !snapshot {
+						continue // the log holds no record of the replica
+					}
+					h := openRelocateHost(t, d, boot)
+					_, recordedSnapshot := relocateRecords(t, h)
+					for _, tc := range targets {
+						want := tc.dir
+						switch {
+						case recorded == "empty" && boot:
+							want = tc.empty
+						case recorded == "empty":
+							want = tc.emptyNoBoot
+						case !boot:
+							want = tc.dirNoBoot
+						}
+						target := ""
+						if tc.path != "" {
+							target = filepath.Join(root, filepath.FromSlash(tc.path))
+						}
+						t.Run(fmt.Sprintf("%s/boot=%t", tc.name, boot), func(t *testing.T) {
+							if want == refused {
+								assertRelocateRefused(t, h, target)
+							} else if res, err := h.RelocateReplica(relocateShard, relocateReplica, target); err != nil || res.Changed != (want == changed) {
+								t.Errorf("RelocateReplica to %q = %+v, %v; want %s", target, res, err, want)
+							}
+						})
+						if err := h.logdb.RelocateNode(relocateShard, relocateReplica, dataDir, recordedSnapshot); err != nil {
+							t.Fatalf("restore the records: %v", err)
+						}
+					}
+					mustCloseHost(t, h)
+				}
+			})
+		}
+	}
+}
+
+// TestRelocate_OldTreeGoneWithoutSnapshot: without a snapshot nothing is read
+// from the old directory, so a move is accepted when it is gone, by a name
+// below a link too, and refused when the new directory would have held it.
+func TestRelocate_OldTreeGoneWithoutSnapshot(t *testing.T) {
+	root, d := newRelocateDirs(t)
+	disk, apart := filepath.Join(root, "disk"), filepath.Join(root, "apart")
+	for _, dir := range []string{disk, apart} {
+		if err := os.Mkdir(dir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(disk, filepath.Join(root, "link")); err != nil {
+		t.Fatal(err)
+	}
+	old := filepath.Join(root, "link", "old")
+	seedRelocateReplica(t, d, old, false)
+	if err := os.RemoveAll(old); err != nil {
+		t.Fatal(err)
+	}
+	h := newRelocateHost(t, d)
+	defer mustCloseHost(t, h)
+	assertRelocateRefused(t, h, disk)
+	if res, err := h.RelocateReplica(relocateShard, relocateReplica, apart); err != nil || !res.Changed {
+		t.Fatalf("RelocateReplica away from a directory that is gone = %+v, %v; want changed", res, err)
+	}
+}
+
+// TestRelocate_NewTreeReachesIntoOldRootRefused: the roots lie apart, and the
+// new tree still leads into a directory that is removed with an old one.
+func TestRelocate_NewTreeReachesIntoOldRootRefused(t *testing.T) {
+	link := func(t *testing.T, target, name string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(name), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A host reopened on another NodeHostDir whose snapshots directory is a
+	// link into the old one.
+	for _, inOld := range []string{"snapshots", "copy"} {
+		for _, boot := range []bool{true, false} {
+			t.Run(fmt.Sprintf("NodeHostDirLinksTo_%s/boot=%t", inOld, boot), func(t *testing.T) {
+				root, d := newRelocateDirs(t)
+				seedRelocateReplica(t, d, "", true)
+				if inOld == "copy" {
+					copyTree(t, filepath.Join(d.node, "snapshots"), filepath.Join(d.node, "copy"))
+				}
+				moved := relocateDirs{wal: d.wal, node: filepath.Join(root, "moved")}
+				link(t, filepath.Join(d.node, inOld), filepath.Join(moved.node, "snapshots"))
+				h := openRelocateHost(t, moved, boot)
+				defer mustCloseHost(t, h)
+				assertRelocateRefused(t, h, "")
+			})
+		}
+	}
+	t.Run("SnapshotFilesAreLinks", func(t *testing.T) {
+		root, d := newRelocateDirs(t)
+		dirA, dirB := filepath.Join(root, "a"), filepath.Join(root, "b")
+		seedRelocateReplica(t, d, dirA, true)
+		h := newRelocateHost(t, d)
+		defer mustCloseHost(t, h)
+		_, recorded := relocateRecords(t, h)
+		rel, err := filepath.Rel(dirA, recorded)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{"snapshot.dat", "snapshot.meta"} {
+			link(t, filepath.Join(recorded, name), filepath.Join(dirB, rel, name))
+		}
+		assertRelocateRefused(t, h, dirB)
+	})
+	// Split records: the snapshot lies in a, the bootstrap record names b (or
+	// the NodeHostDir, by ""). Both are old directories.
+	for _, dataDir := range []string{"b", ""} {
+		t.Run(fmt.Sprintf("InsideRecordedDataDir/%q", dataDir), func(t *testing.T) {
+			root, d := newRelocateDirs(t)
+			dirA, recorded, named := filepath.Join(root, "a"), "", d.node
+			if dataDir != "" {
+				recorded = filepath.Join(root, dataDir)
+				named = recorded
+			}
+			seedRelocateReplica(t, d, dirA, true)
+			h := newRelocateHost(t, d)
+			defer mustCloseHost(t, h)
+			_, snapshot := relocateRecords(t, h)
+			if err := h.logdb.RelocateNode(relocateShard, relocateReplica, recorded, snapshot); err != nil {
+				t.Fatalf("split the records: %v", err)
+			}
+			inner, apart := filepath.Join(named, "inner"), filepath.Join(root, "apart")
+			copyTree(t, dirA, inner)
+			copyTree(t, dirA, apart)
+			assertRelocateRefused(t, h, inner)
+			if res, err := h.RelocateReplica(relocateShard, relocateReplica, apart); err != nil || !res.Changed {
+				t.Fatalf("RelocateReplica to a directory apart from both = %+v, %v; want changed", res, err)
+			}
+		})
+	}
+}
+
 func TestRelocate_LegacyNestedNodeHostDirsRefused(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -2020,15 +2502,24 @@ func TestStartShard_UnknownLayoutInsideStarts(t *testing.T) {
 func TestStartShard_UnknownLayoutInsideRelativeNodeHostDirStarts(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
-		absolute bool
-	}{{"Relative", false}, {"Absolute", true}} {
+		recorded bool // the record is written under the absolute NodeHostDir
+		absolute bool // the host is reopened with the absolute NodeHostDir
+	}{
+		{name: "Relative"},
+		{name: "Absolute", absolute: true},
+		{name: "RecordedAbsoluteReopenedRelative", recorded: true},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
 			t.Chdir(root)
 			d := relocateDirs{wal: filepath.Join(root, "wal"), node: "node"}
+			if tc.recorded {
+				d.node = filepath.Join(root, "node")
+			}
 			want := seedRelocateReplica(t, d, "", true)
 			recordUnknownLayout(t, d, "",
 				filepath.Join(shardSnapshotBaseDir(d.node, "", relocateShard), "elsewhere"))
+			d.node = "node"
 			if tc.absolute {
 				d.node = filepath.Join(root, "node")
 			}
