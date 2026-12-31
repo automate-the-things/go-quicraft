@@ -4695,7 +4695,8 @@ func (r *raft) tickRateLimit() {
 // falling below the release level. The leader admits on its next tick after
 // that report, but not before it has refused for more than
 // server.ChangeTickThreshold ticks: with an election timeout shorter than
-// that, the limiter's own minimum decides.
+// that, the limiter's own minimum decides. Only when every size it counts is
+// zero does it admit without that minimum.
 func (r *raft) tickQuiescedRateLimit() {
 	if r.rl == nil || !r.rl.Enabled() {
 		return
