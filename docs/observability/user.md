@@ -151,6 +151,10 @@ Don't page on these:
 committed membership has no identity for a member. Wipe and re-bootstrap that
 shard.
 
+`reason="refused_entry"` appears only on a host with `WithMemberAdmission`: an
+authenticated member forwarded an entry your check refuses. Alert on it if no
+member should send one; the WARN line names the member and its role.
+
 ## React to events in code
 
 ```go

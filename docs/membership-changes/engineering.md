@@ -622,6 +622,33 @@ truncated leaves a replica believing in a configuration no quorum agreed to.
 replay guard; the convergent-apply path is exercised by restarting a replica
 whose membership was seeded from the `StartShard` members map.
 
+## What a member may forward
+
+Every member may forward an entry to the leader, an observer included, and the
+entry may be a membership change. The membership calls of an observer's own host
+answer `NotLeaderError` before anything is sent, but that is the sender's own
+build: a member that sends the message itself is not held to it. An embedder that
+does not trust every member alike sets `WithMemberAdmission`.
+
+- `MemberAdmission.Entry` is asked in `authorizeInbound`, after the sender
+  binding, so `ForwardedEntry.ReplicaID` is the authenticated sender. It is asked
+  on every replica: a follower passes a proposal on under its own replica ID, and
+  only the first host that receives the entry knows who proposed it. Every host
+  of the shard therefore needs the same check.
+- `Kind` is `EntryKindCommand`, `EntryKindSession` (a client session registered
+  or closed) or `EntryKindMembershipChange`, whose `Command` is an encoded
+  `proto.ConfigChange`. Refuse a kind the check does not know.
+- `Role` is the sender's role in the configuration this replica has applied. A
+  replica that lags may still see an observer that was promoted, or
+  `ReplicaRoleUnknown`; the proposer tries again.
+- `Command` is what the member proposed. The leader compresses an entry only
+  after it accepted it. A forwarded entry that carries the compression flag,
+  another reserved bit or a type only a replica writes is taken out unasked and
+  never decompressed; without a check, Raft refuses it (`ErrReservedEntryType`).
+- A refused entry is taken out of its message and the others go on in order. A
+  message left empty still goes on, because it wakes a leader from quiesce. The
+  proposer is told nothing and sees its own deadline.
+
 ## Observability
 
 **Metrics.** `SecurityMetrics.IncUnauthorizedMessageDropped(shardID, from,
@@ -632,7 +659,9 @@ removes),
 `removed_identity` (a removed keypair claiming another replica ID; alert on
 it), `misrouted`, `unknown_member` (the benign window before a config change
 reaches this replica), `identity_mismatch` (a forged sender or a stale identity
-after a key change; never routine) and `missing_identity`. A message for a
+after a key change; never routine), `missing_identity` and `refused_entry` (an
+entry the `WithMemberAdmission` check refused, counted once for each entry). A
+message for a
 shard that is not loaded here is dropped at DEBUG and not counted. There is no
 dedicated membership collector; watch the voting-member count against the 64
 cap.
