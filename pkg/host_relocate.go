@@ -282,6 +282,7 @@ type relocatePlan struct {
 	ss              logdb.Snapshot
 	hasBoot         bool
 	hasSnapshot     bool
+	nodeHostDir     string // this host's NodeHostDir
 	oldReplicaDir   string
 	newReplicaDir   string
 }
@@ -333,6 +334,7 @@ func (h *Host) planRelocate(shardID, replicaID uint64, dataDir string) (*relocat
 		ss:          ss,
 		hasBoot:     hasBoot,
 		hasSnapshot: hasSnapshot,
+		nodeHostDir: h.cfg.NodeHostDir,
 		newReplicaDir: engine.ReplicaSnapshotDir(
 			shardSnapshotBaseDir(h.cfg.NodeHostDir, dataDir, shardID), shardID, replicaID),
 	}
@@ -427,16 +429,7 @@ func (h *Host) checkRelocateTrees(p *relocatePlan, newRoot string) error {
 	// holding snapshots/, must not nest either. That holds for one tree too:
 	// between a NodeHostDir and its own snapshots/ as DataDir the tree stays,
 	// and removing the old root would remove the live data.
-	oldRoot, known := p.oldRoot()
-	if !known && sameTree {
-		// No snapshot and no DataDir: the old tree was derived from this
-		// host's NodeHostDir.
-		oldRoot, known = h.cfg.NodeHostDir, true
-	}
-	if !known {
-		return nil
-	}
-	oldAbs, newAbs, err := absolutePair(oldRoot, newRoot)
+	oldAbs, newAbs, err := absolutePair(p.oldRoot(), newRoot)
 	if err != nil {
 		return p.refuse("absolute directories", newRoot, ErrInvalidOperation)
 	}
@@ -473,25 +466,26 @@ func absolutePair(a, b string) (string, string, error) {
 // snapshots/ that is not the current host's may be the original NodeHostDir's
 // (LE after the caller moved the NodeHostDir), so the root is derived from the
 // tree as for any snapshot, and a tree named snapshots/ gives its parent.
-// known is false for a replica with neither, whose old NodeHostDir nothing
-// records.
-func (p *relocatePlan) oldRoot() (root string, known bool) {
+// A replica with a bootstrap record, DataDir "" and no snapshot has its old
+// tree derived from this host's NodeHostDir, so that is its root: a DataDir
+// inside it would be removed with it.
+func (p *relocatePlan) oldRoot() string {
 	if p.hasBoot && p.previousDataDir != "" {
 		// Absolute paths are compared: the snapshot may be recorded under a
 		// relative NodeHostDir and the DataDir under its absolute name.
 		replicaAbs, dataAbs, err := absolutePair(p.oldReplicaDir, p.previousDataDir)
 		if !p.hasSnapshot || (err == nil && pathWithin(replicaAbs, dataAbs)) {
-			return filepath.Clean(p.previousDataDir), true
+			return filepath.Clean(p.previousDataDir)
 		}
 	}
 	if p.hasSnapshot {
 		tree := filepath.Dir(filepath.Dir(filepath.Dir(p.oldReplicaDir)))
 		if filepath.Base(tree) != "snapshots" {
-			return tree, true
+			return tree
 		}
-		return filepath.Dir(tree), true
+		return filepath.Dir(tree)
 	}
-	return "", false
+	return filepath.Clean(p.nodeHostDir)
 }
 
 // applyRelocate checks the new tree and the snapshot in it, then writes the
@@ -509,8 +503,7 @@ func (h *Host) applyRelocate(p *relocatePlan, result RelocateResult) (RelocateRe
 			return RelocateResult{}, p.refuse("locate snapshot in new tree", p.ss.Filepath, err)
 		}
 		newSnapshotPath = filepath.Join(p.newReplicaDir, rel)
-		oldRoot, _ := p.oldRoot() // known: the replica has a snapshot record
-		if err := h.checkRelocatedSnapshot(p.shardID, p.replicaID, newSnapshotPath, newRoot, oldRoot, p.ss); err != nil {
+		if err := h.checkRelocatedSnapshot(p.shardID, p.replicaID, newSnapshotPath, newRoot, p.oldRoot(), p.ss); err != nil {
 			return RelocateResult{}, err
 		}
 		if err := h.matchRecordedSnapshot(p, newSnapshotPath); err != nil {
@@ -518,13 +511,19 @@ func (h *Host) applyRelocate(p *relocatePlan, result RelocateResult) (RelocateRe
 		}
 	} else {
 		// Without a snapshot the record names the new root alone: it, and
-		// every directory above it up to the one it shares with the old root
-		// (the filesystem root when none is known), are made durable first.
-		oldRoot, _ := p.oldRoot()
+		// every directory above it up to the one it shares with the old root,
+		// are made durable first. With DataDir "" the old root is this host's
+		// NodeHostDir, which may have been created under a new directory just
+		// before the host opened: what lies above it is not known to be
+		// durable, so it is no anchor and the flush goes to the filesystem root.
+		anchor := ""
+		if p.previousDataDir != "" {
+			anchor = p.oldRoot()
+		}
 		if err := syncDir(h.snapshotFsys(), newRoot); err != nil {
 			return RelocateResult{}, p.refuse("sync new directory", newRoot, err)
 		}
-		if dir, err := syncRelocateAncestors(h.snapshotFsys(), newRoot, oldRoot); err != nil {
+		if dir, err := syncRelocateAncestors(h.snapshotFsys(), newRoot, anchor); err != nil {
 			return RelocateResult{}, p.refuse("sync new directory's ancestors", dir, err)
 		}
 	}
