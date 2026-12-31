@@ -462,8 +462,8 @@ func workflowJSON(t *testing.T, path string) string {
 // CI on a skip; CI Gate needs it and checks it as code. It takes the light pool
 // (v1.90.0) only under the condition of lightRunsOn: on github.com, with
 // CI_RUNNER_POOL=balanced and CI_LIGHT_RUNNER naming one of the three permitted
-// labels, for a merge_group run, a push to main or a pull request from this
-// repository. Otherwise it falls back to the hosted ubuntu-latest runner on
+// labels, for a push to main or a pull request from this repository. Otherwise,
+// in a merge_group run too, it falls back to the hosted ubuntu-latest runner on
 // github.com, and to `batch` anywhere else.
 func TestTemplateHarnessJobRequiresPython3(t *testing.T) {
 	raw, err := os.ReadFile(ciWorkflowPath)

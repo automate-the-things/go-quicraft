@@ -1,4 +1,13 @@
 # ci-template: v1.91.2 — canonical CI for all first-party Go repos.
+# v1.94.0 (2026-12-31), taken alone: v1.92.0 to v1.93.1 are not in this copy.
+# Every job of a merge_group run is hosted, ubuntu-latest, under every
+# CI_RUNNER_POOL value, so the self-hosted runners are left to pull requests
+# and pushes to main. The runner selection decides it before it reads anything
+# else, the light jobs no longer name merge_group in their runs-on, and
+# CI_QUEUE_RUNNER_LABEL is no longer read. No check is dropped. The entries
+# below that place a merge_group job on a self-hosted runner are history.
+# testdata/runner-select-tests.py, runner-labels-tests.py and
+# merge-queue-tests.py.
 # v1.91.2 (2026-12-30): on a self-hosted runner a run uses image tags of its
 # own, <image>-r<run id>-<attempt> (CI_IMAGE_RUN_TAG; ci-image-once.sh v3
 # `tag`). The name `make -s toolchain-image` or `make -s it-image` prints is
@@ -1127,11 +1136,11 @@ jobs:
     # and Queue sweep) takes a self-hosted runner when CI_RUNNER_POOL is
     # `balanced` and the repository variable CI_LIGHT_RUNNER names its pool
     # label: `light`, `bigdisk` or `bigdisk-docker`. The runner must also carry
-    # `pr-tier`. Only a push to main, a merge_group run and a pull request from
-    # this repository take it: a fork never does. Unset, or any other value:
-    # ubuntu-latest. The value picks from three literals, so it cannot add a
+    # `pr-tier`. Only a push to main and a pull request from this repository
+    # take it: a fork never does, nor a merge_group run (v1.94.0). Unset, or any
+    # other value: ubuntu-latest. The value picks from three literals, so it cannot add a
     # label. The Runner labels step accepts this exact text in ci.yml alone.
-    runs-on: ${{ github.server_url == 'https://github.com' && vars.CI_RUNNER_POOL == 'balanced' && (github.event_name == 'merge_group' || github.event_name == 'push' && github.ref == 'refs/heads/main' || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON('["light","bigdisk","bigdisk-docker"]'), vars.CI_LIGHT_RUNNER) && fromJSON(format('["self-hosted","linux","x64","{0}","pr-tier"]', vars.CI_LIGHT_RUNNER)) || 'ubuntu-latest' }}   # v1.90.0: a light job
+    runs-on: ${{ github.server_url == 'https://github.com' && vars.CI_RUNNER_POOL == 'balanced' && (github.event_name == 'push' && github.ref == 'refs/heads/main' || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON('["light","bigdisk","bigdisk-docker"]'), vars.CI_LIGHT_RUNNER) && fromJSON(format('["self-hosted","linux","x64","{0}","pr-tier"]', vars.CI_LIGHT_RUNNER)) || 'ubuntu-latest' }}   # v1.90.0: a light job
     # v1.26: a draft PR runs no CI; every job that needs this one skips with it.
     # v1.67: no job-level `if:`. A draft's run reaches the hold step, which
     # holds it (verdict `held`), so CI Gate reports it held, not failed.
@@ -1501,8 +1510,7 @@ jobs:
       #     tie self-hosted.
       # HS, C1 and C2 no longer decide for a public repository: they are
       # checked and printed. A repository that is not public goes hosted only
-      # below HS, because its hosted minutes are paid. A merge_group run with
-      # the queue label keeps v1.89.0. The step sees this repository's jobs
+      # below HS, because its hosted minutes are paid. The step sees this repository's jobs
       # only, so runs that start together can make the same choice; the next
       # run sees their queue.
       # It outputs `runner` and `runner_docker` as runs-on JSON:
@@ -1534,8 +1542,11 @@ jobs:
       # v1.68: on a merge_group run, CI_QUEUE_RUNNER_LABEL
       # replaces the pool label in each self-hosted list (<label>-docker for
       # bigdisk-docker); a push to main never takes it. Tests: part Q.
-      # v1.82 (Tenant Agent order 2026-12-09 03:34Z): it is appended to each
+      # v1.82: it is appended to each
       # self-hosted list instead, beside the pool label. Tests: part Q.
+      # v1.94.0 replaces v1.66, v1.68, v1.82 and v1.89.0 for a merge_group run:
+      # every job of it is hosted under every CI_RUNNER_POOL value, and
+      # CI_QUEUE_RUNNER_LABEL is not read.
       - name: Balanced runner pool (ruling 1137)
         id: runner
         if: ${{ steps.guard.outputs.verdict != 'held' }}   # v1.67
@@ -1550,43 +1561,22 @@ jobs:
           JOB_TOKEN: ${{ github.token }}
           HS: ${{ vars.CI_HOSTED_SHARE }}
           PRIVATE: ${{ github.event.repository.private }}
-          OW: 90                                              # merge queue overflow (v1.89.0)
           C1: ${{ vars.CI_SELF_HOSTED_BIGDISK }}
           C2: ${{ vars.CI_SELF_HOSTED_BIGDISK_DOCKER }}
           POOL: ${{ vars.CI_RUNNER_POOL }}                    # v1.64
           ML: ${{ vars.CI_MAIN_RUNNER_LABEL }}                # v1.63
           MLD: ${{ vars.CI_MAIN_RUNNER_LABEL_DOCKER }}        # v1.63
-          QL: ${{ vars.CI_QUEUE_RUNNER_LABEL }}               # v1.67; v1.68 merge_group only
           PL: ${{ vars.CI_PR_RUNNER_LABEL }}                  # v1.88.0 pull request and push to main only
         run: |
           set -uo pipefail
           HOSTED='"ubuntu-latest"'
-          # v1.68 (the Infra Department, 20:15Z; it replaces
-          # v1.67's append): on a merge_group run with CI_QUEUE_RUNNER_LABEL
-          # (QL) set and valid, each self-hosted label list this step outputs
-          # is replaced by the queue label: a host-Docker list (bigdisk-docker)
-          # becomes [self-hosted, linux, x64, QL-docker], every other
-          # self-hosted list [self-hosted, linux, x64, QL]. The queue units
-          # carry those labels, so a queue job runs only there, and no pull
-          # request job, which never asks for them, can take a queue unit. A
-          # push to main never takes QL: its lists are v1.66's (main-only or
-          # the pool); v1.67 appended QL to the main-only lists, which no
-          # runner matched. Unset or empty: unchanged, as in v1.66 (a label no
-          # runner has yet would leave the jobs waiting for ever). An invalid
-          # value: unchanged, with a ::warning. A pull request and a hosted
-          # selection never take it. v1.82: appended beside the pool label,
-          # not in its place; see queued() below.
+          # v1.88.0: on a pull request or a push to main with
+          # CI_PR_RUNNER_LABEL (PL) set and valid, that label is appended to
+          # each self-hosted label list this step outputs, beside the pool
+          # label; see labelled() below. Unset or empty: unchanged. An invalid
+          # value: unchanged, with a ::warning.
           QEXTRA=
           case "$EVENT" in
-            merge_group)
-              if [ -n "${QL:-}" ]; then
-                if [[ "$QL" =~ ^[a-z0-9][a-z0-9-]{0,38}$ ]]; then
-                  QEXTRA=$QL
-                else
-                  shown=$(printf '%s' "$QL" | tr -c 'A-Za-z0-9._-' '?' | cut -c1-60)
-                  echo "::warning::runner selection: CI_QUEUE_RUNNER_LABEL='$shown' is not a runner label (^[a-z0-9][a-z0-9-]{0,38}\$); the queue label is not used (ci-template v1.68)"
-                fi
-              fi ;;
             # v1.88.0: a pull request or push job asks for one more label,
             # which no merge queue unit carries, so it cannot take one.
             pull_request|pull_request_target|push)
@@ -1600,14 +1590,12 @@ jobs:
               fi ;;
           esac
           selfhosted() { printf '["self-hosted","linux","x64","%s"]' "$1"; }
-          # queued <runs-on JSON>: v1.82 (Tenant Agent order 2026-12-09
-          # 03:34Z) appends the queue label to a self-hosted list and keeps
-          # its pool label: [self-hosted, linux, x64, bigdisk, QEXTRA] and
-          # [self-hosted, linux, x64, bigdisk-docker, QEXTRA]. Only a runner
-          # that carries both labels takes the job. v1.68 replaced the pool
-          # label with QEXTRA or QEXTRA-docker, which no runner carried. A
-          # hosted value is unchanged.
-          queued() {
+          # labelled <runs-on JSON>: appends QEXTRA to a self-hosted list and
+          # keeps its pool label: [self-hosted, linux, x64, bigdisk, QEXTRA]
+          # and [self-hosted, linux, x64, bigdisk-docker, QEXTRA]. Only a
+          # runner that carries both labels takes the job. A hosted value is
+          # unchanged.
+          labelled() {
             case "$1" in
               '['*']') printf '%s,"%s"]' "${1%]}" "$QEXTRA" ;;
               *) printf '%s' "$1" ;;
@@ -1616,12 +1604,8 @@ jobs:
           emit() {
             local r=$1 rd=$2
             if [ -n "$QEXTRA" ] && { [ "${r:0:1}" = "[" ] || [ "${rd:0:1}" = "[" ]; }; then
-              r=$(queued "$r") rd=$(queued "$rd")
-              if [ "$EVENT" != merge_group ]; then
-                echo "::notice::runner selection: a $EVENT run; every self-hosted job of this run runs only on a runner with its pool label and the label $QEXTRA from CI_PR_RUNNER_LABEL, which no merge queue runner carries (ci-template v1.88.0)"
-              else
-                echo "::notice::runner selection: a merge_group run; every self-hosted job of this run runs only on a runner with its pool label and the queue runner label $QEXTRA from CI_QUEUE_RUNNER_LABEL (ci-template v1.82)"
-              fi
+              r=$(labelled "$r") rd=$(labelled "$rd")
+              echo "::notice::runner selection: a $EVENT run; every self-hosted job of this run runs only on a runner with its pool label and the label $QEXTRA from CI_PR_RUNNER_LABEL, which no merge queue runner carries (ci-template v1.88.0)"
             fi
             echo "runner: $r; runner_docker: $rd"
             { echo "runner=$r"; echo "runner_docker=$rd"; } >> "$GITHUB_OUTPUT"
@@ -1634,6 +1618,15 @@ jobs:
           }
           if [ "$SERVER" != https://github.com ]; then
             echo "not github.com: each job keeps its forge label (bigdisk, ci-gate); no selection"
+            emit "$HOSTED" "$HOSTED"
+            exit 0
+          fi
+          # v1.94.0: a merge_group run: every job hosted, whatever
+          # CI_RUNNER_POOL says. It comes before the value is checked, so no
+          # setting of the variable can put a merge group on a self-hosted
+          # runner.
+          if [ "$EVENT" = merge_group ]; then
+            echo "::notice::runner selection: a merge_group run; every job of this run takes the GitHub-hosted default, ubuntu-latest, under every CI_RUNNER_POOL value (ci-template v1.94.0)"
             emit "$HOSTED" "$HOSTED"
             exit 0
           fi
@@ -1663,15 +1656,12 @@ jobs:
                 exit 0
               fi ;;
           esac
-          # The self-hosted runners take a push to main, a pull request and
-          # (v1.66) a merge_group run on its queue ref,
-          # balanced below like a same-repository pull request: a queue ref
-          # is this repository's, never a fork head. Every other event stays
-          # hosted.
+          # The self-hosted runners take a push to main and a pull request of
+          # this repository. Every other event stays hosted.
           case "$EVENT:$REF" in
-            push:refs/heads/main | pull_request:* | merge_group:refs/heads/gh-readonly-queue/*) ;;
+            push:refs/heads/main | pull_request:*) ;;
             *)
-              echo "::notice::runner selection: event $EVENT on $REF is not a push to main, a pull request or a merge queue run, which the self-hosted runners refuse; every job of this run takes the GitHub-hosted default, ubuntu-latest"
+              echo "::notice::runner selection: event $EVENT on $REF is not a push to main or a pull request, which the self-hosted runners refuse; every job of this run takes the GitHub-hosted default, ubuntu-latest"
               emit "$HOSTED" "$HOSTED"
               exit 0 ;;
           esac
@@ -1769,16 +1759,14 @@ jobs:
           # queued bigdisk and bigdisk-docker job has waited (0 for none,
           # v1.62). A job of this run is not counted.
           # v1.79: HW, the seconds the oldest queued hosted job has waited.
-          # v1.89.0: QW, the same for a job that asks for the queue label.
           # v1.90.0: SQ, W1 and W2 count only the jobs that ask for the label
           # this run would ask for (QEXTRA): the others wait for other units.
-          read -r H S1 S2 HQ SQ W1 W2 HW QW < <(jq -rs --arg ql "$QEXTRA" --argjson run "$RUN_ID" --argjson now "$(date -u +%s)" '
+          read -r H S1 S2 HQ SQ W1 W2 HW < <(jq -rs --arg ql "$QEXTRA" --argjson run "$RUN_ID" --argjson now "$(date -u +%s)" '
               [.[] | select(.run_id != $run and (.status == "queued" or .status == "in_progress"))
                    | (.labels // []) as $l
                    | {q: (.status == "queued"),
                       w: ((try (.created_at | sub("\\.[0-9]+"; "") | fromdateiso8601) catch $now) as $c
                           | if $now > $c then ($now - $c | floor) else 0 end),
-                      m: ($ql != "" and ($l | any(. == "self-hosted")) and ($l | any(. == $ql))),
                       a: ($ql == "" or ($l | any(. == $ql))),
                       p: (if ($l | any(. == "self-hosted")) then
                             (if ($l | any(. == "bigdisk-docker")) then "s2"
@@ -1790,29 +1778,18 @@ jobs:
                n((.p == "s1" or .p == "s2") and .q and .a),
                ([$j[] | select(.p == "s1" and .q and .a) | .w] | max // 0),
                ([$j[] | select(.p == "s2" and .q and .a) | .w] | max // 0),
-               ([$j[] | select(.p == "h" and .q) | .w] | max // 0),
-               ([$j[] | select(.m and .q) | .w] | max // 0)]
+               ([$j[] | select(.p == "h" and .q) | .w] | max // 0)]
               | map(tostring) | join(" ")' "$RUNNER_TEMP/sel-jobs.jsonl") || hosted "the job list could not be counted"
-          [ -n "${QW:-}" ] || hosted "the job list could not be counted"
+          [ -n "${HW:-}" ] || hosted "the job list could not be counted"
           echo "this repository: hosted $H of CI_HOSTED_SHARE=$HS ($HQ queued); bigdisk $S1 of CI_SELF_HOSTED_BIGDISK=$C1, bigdisk-docker $S2 of CI_SELF_HOSTED_BIGDISK_DOCKER=$C2 ($SQ self-hosted queued); oldest queued bigdisk ${W1}s, bigdisk-docker ${W2}s"
           # v1.59: a short listing is a lower bound; still choose.
           [ -z "$SHORT" ] || echo "::notice::runner selection: the listing returned fewer entries than its total ($SHORT); the counts are a lower bound and the choice below uses them (ci-template v1.59)"
           pick=hosted
-          [[ "${OW:-}" =~ ^[0-9]{1,6}$ ]] || OW=90
           # OQ: the longest wait on the self-hosted units this run would use.
           OQ=$W1; [ "$W2" -le "$OQ" ] || OQ=$W2
-          # v1.89.0: a merge_group run with the queue label: the queue units
-          # first, whatever the counts of the other events' jobs say.
-          if [ "$EVENT" = merge_group ] && [ -n "$QEXTRA" ]; then
-            if [ "$QW" -gt "$OW" ] && [ "$HW" -lt "$QW" ]; then
-              why="merge queue overflow (v1.89.0): the oldest queued job that asks for $QEXTRA waited ${QW}s, past ${OW}s, and the oldest queued hosted job ${HW}s"
-            else
-              pick=self
-              why="merge queue units first (v1.89.0): the oldest queued job that asks for $QEXTRA waited ${QW}s (overflow past ${OW}s when hosted waits less), the oldest queued hosted job ${HW}s"
-            fi
           # v1.90.0: measured, not a
           # fixed share. A queued job is the measure of a full pool.
-          elif [ "$SQ" -eq 0 ]; then
+          if [ "$SQ" -eq 0 ]; then
             pick=self
             why="own runners free (v1.90.0): no self-hosted job of this repository waits for the units this run would use (hosted: $H of $HS, $HQ queued)"
           elif [ "$HQ" -eq 0 ] && { [ "${PRIVATE:-}" = false ] || [ "$H" -lt "$HS" ]; }; then
@@ -2707,13 +2684,13 @@ jobs:
 
           # v1.90.0: the light jobs of
           # ci.yml put exactly this in front of their old runs-on. It gives a
-          # self-hosted list only under `balanced`, on a push to main, a
-          # merge_group run or a same-repository pull request, and only from the
+          # self-hosted list only under `balanced`, on a push to main or
+          # a same-repository pull request, and only from the
           # three literals. The text is matched whole and taken off; what is
           # left is checked as before. One character more or less is not matched.
           LIGHT = (
               "github.server_url == 'https://github.com' && vars.CI_RUNNER_POOL == 'balanced' && "
-              "(github.event_name == 'merge_group' || github.event_name == 'push' && github.ref == 'refs/heads/main' || "
+              "(github.event_name == 'push' && github.ref == 'refs/heads/main' || "
               "github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && "
               "contains(fromJSON('[\"light\",\"bigdisk\",\"bigdisk-docker\"]'), vars.CI_LIGHT_RUNNER) && "
               "fromJSON(format('[\"self-hosted\",\"linux\",\"x64\",\"{0}\",\"pr-tier\"]', vars.CI_LIGHT_RUNNER)) || ")
@@ -7424,8 +7401,8 @@ jobs:
     # CI Gate alone and automerge v13.4's `Restart a held CI run` re-runs it
     # when the hold label comes off.
     needs: [preflight]
-    # LOCAL: in a merge_group run the preflight runner selection, as CI Gate;
-    # it needs git, ssh-keygen, curl and jq, which the queue runners have.
+    # LOCAL: in a merge_group run the preflight runner selection, which is
+    # hosted since v1.94.0.
     runs-on: ${{ github.event_name == 'merge_group' && fromJSON(needs.preflight.outputs.runner || '"ubuntu-latest"') || 'ubuntu-latest' }}
     if: ${{ !github.event.pull_request.draft && needs.preflight.outputs.verdict != 'held' }}
     timeout-minutes: 25       # v1.89.2: room for a slow checkout
@@ -7476,7 +7453,7 @@ jobs:
   row:
     name: Row [one SPEC row per pull request]
     needs: [preflight]
-    runs-on: ${{ github.server_url == 'https://github.com' && vars.CI_RUNNER_POOL == 'balanced' && (github.event_name == 'merge_group' || github.event_name == 'push' && github.ref == 'refs/heads/main' || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON('["light","bigdisk","bigdisk-docker"]'), vars.CI_LIGHT_RUNNER) && fromJSON(format('["self-hosted","linux","x64","{0}","pr-tier"]', vars.CI_LIGHT_RUNNER)) || github.server_url == 'https://github.com' && fromJSON(needs.preflight.outputs.runner || '"ubuntu-latest"') || 'ci-gate' }}   # v1.90.0: a light job
+    runs-on: ${{ github.server_url == 'https://github.com' && vars.CI_RUNNER_POOL == 'balanced' && (github.event_name == 'push' && github.ref == 'refs/heads/main' || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON('["light","bigdisk","bigdisk-docker"]'), vars.CI_LIGHT_RUNNER) && fromJSON(format('["self-hosted","linux","x64","{0}","pr-tier"]', vars.CI_LIGHT_RUNNER)) || github.server_url == 'https://github.com' && fromJSON(needs.preflight.outputs.runner || '"ubuntu-latest"') || 'ci-gate' }}   # v1.90.0: a light job
     # v1.67: never on a held run (preflight's verdict `held`).
     if: ${{ github.event_name == 'pull_request' && !github.event.pull_request.draft && needs.preflight.outputs.verdict != 'held' }}
     timeout-minutes: 25       # v1.89.2: room for a slow checkout
@@ -7565,7 +7542,7 @@ jobs:
   template-harness:
     name: Template Harness [hosted, python3]
     needs: [preflight]
-    runs-on: ${{ github.server_url == 'https://github.com' && vars.CI_RUNNER_POOL == 'balanced' && (github.event_name == 'merge_group' || github.event_name == 'push' && github.ref == 'refs/heads/main' || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON('["light","bigdisk","bigdisk-docker"]'), vars.CI_LIGHT_RUNNER) && fromJSON(format('["self-hosted","linux","x64","{0}","pr-tier"]', vars.CI_LIGHT_RUNNER)) || github.server_url == 'https://github.com' && 'ubuntu-latest' || 'batch' }}   # v1.90.0: a light job, python3 on the runner
+    runs-on: ${{ github.server_url == 'https://github.com' && vars.CI_RUNNER_POOL == 'balanced' && (github.event_name == 'push' && github.ref == 'refs/heads/main' || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON('["light","bigdisk","bigdisk-docker"]'), vars.CI_LIGHT_RUNNER) && fromJSON(format('["self-hosted","linux","x64","{0}","pr-tier"]', vars.CI_LIGHT_RUNNER)) || github.server_url == 'https://github.com' && 'ubuntu-latest' || 'batch' }}   # v1.90.0: a light job, python3 on the runner
     # v1.80: a merge_group run skips it when a green PR run of the same tree proved it.
     # v1.84.0: nor on a PR under the merge queue whose diff misses CODE_PATTERN.
     if: ${{ needs.preflight.outputs.verdict == 'run' && needs.preflight.outputs.docs_only != 'true' && needs.preflight.outputs.code_paths != 'false' && !contains(needs.preflight.outputs.mq_skip, ',template-harness,') }}
@@ -7653,7 +7630,7 @@ jobs:
   gitleaks:
     name: Gitleaks [pull request diff]
     needs: [preflight]
-    runs-on: ${{ github.server_url == 'https://github.com' && vars.CI_RUNNER_POOL == 'balanced' && (github.event_name == 'merge_group' || github.event_name == 'push' && github.ref == 'refs/heads/main' || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON('["light","bigdisk","bigdisk-docker"]'), vars.CI_LIGHT_RUNNER) && fromJSON(format('["self-hosted","linux","x64","{0}","pr-tier"]', vars.CI_LIGHT_RUNNER)) || github.server_url == 'https://github.com' && 'ubuntu-latest' || 'batch' }}   # v1.90.0: a light job
+    runs-on: ${{ github.server_url == 'https://github.com' && vars.CI_RUNNER_POOL == 'balanced' && (github.event_name == 'push' && github.ref == 'refs/heads/main' || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON('["light","bigdisk","bigdisk-docker"]'), vars.CI_LIGHT_RUNNER) && fromJSON(format('["self-hosted","linux","x64","{0}","pr-tier"]', vars.CI_LIGHT_RUNNER)) || github.server_url == 'https://github.com' && 'ubuntu-latest' || 'batch' }}   # v1.90.0: a light job
     if: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && !github.event.pull_request.draft && needs.preflight.outputs.verdict == 'run' && !contains(needs.preflight.outputs.mq_skip, ',gitleaks,') }}
     timeout-minutes: 25       # v1.90.0: as preflight; it was 10
     permissions:
@@ -7712,7 +7689,7 @@ jobs:
   # devops.md §8a: the alpha regime).
   ci-gate:
     name: CI Gate
-    runs-on: ${{ github.server_url == 'https://github.com' && vars.CI_RUNNER_POOL == 'balanced' && (github.event_name == 'merge_group' || github.event_name == 'push' && github.ref == 'refs/heads/main' || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON('["light","bigdisk","bigdisk-docker"]'), vars.CI_LIGHT_RUNNER) && fromJSON(format('["self-hosted","linux","x64","{0}","pr-tier"]', vars.CI_LIGHT_RUNNER)) || github.server_url == 'https://github.com' && fromJSON(needs.preflight.outputs.runner || '"ubuntu-latest"') || 'ci-gate' }}   # v1.90.0: a light job
+    runs-on: ${{ github.server_url == 'https://github.com' && vars.CI_RUNNER_POOL == 'balanced' && (github.event_name == 'push' && github.ref == 'refs/heads/main' || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON('["light","bigdisk","bigdisk-docker"]'), vars.CI_LIGHT_RUNNER) && fromJSON(format('["self-hosted","linux","x64","{0}","pr-tier"]', vars.CI_LIGHT_RUNNER)) || github.server_url == 'https://github.com' && fromJSON(needs.preflight.outputs.runner || '"ubuntu-latest"') || 'ci-gate' }}   # v1.90.0: a light job
     # v1.29.3: on a schedule run the schedule guard decides. `busy` skips the
     # gate, so `CI / CI Gate (schedule)` posts `skipped` (Gitea 1.27.1 posts a
     # skipped job as `skipped`, not `success`), never a green nightly. Every
@@ -7968,7 +7945,7 @@ jobs:
   # nothing out and runs no repository code. Not in CI Gate's needs.
   queue-sweep:
     name: Queue sweep [merge_group, v1.86.0]
-    runs-on: ${{ github.server_url == 'https://github.com' && vars.CI_RUNNER_POOL == 'balanced' && (github.event_name == 'merge_group' || github.event_name == 'push' && github.ref == 'refs/heads/main' || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON('["light","bigdisk","bigdisk-docker"]'), vars.CI_LIGHT_RUNNER) && fromJSON(format('["self-hosted","linux","x64","{0}","pr-tier"]', vars.CI_LIGHT_RUNNER)) || 'ubuntu-latest' }}   # v1.90.0: a light job, API calls only
+    runs-on: ${{ github.server_url == 'https://github.com' && vars.CI_RUNNER_POOL == 'balanced' && (github.event_name == 'push' && github.ref == 'refs/heads/main' || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON('["light","bigdisk","bigdisk-docker"]'), vars.CI_LIGHT_RUNNER) && fromJSON(format('["self-hosted","linux","x64","{0}","pr-tier"]', vars.CI_LIGHT_RUNNER)) || 'ubuntu-latest' }}   # v1.90.0: a light job, API calls only
     if: ${{ github.event_name == 'merge_group' && github.server_url == 'https://github.com' }}
     timeout-minutes: 5
     permissions:

@@ -963,7 +963,7 @@ def light_value(ev, ref, head, pool, runner, server="https://github.com"):
         "format": lambda f, *a: re.sub(r"\{(\d)\}", lambda m: a[int(m.group(1))], f)})
 
 
-OWN = {"push to main", "same-repository pull_request", "merge_group"}
+OWN = {"push to main", "same-repository pull_request"}   # merge_group is hosted (v1.94.0)
 BAD9 = []
 for label, ev, ref, head in L_EVENTS + (("a deleted fork's pull_request", "pull_request", "refs/pull/1/merge", None),
                                         ("workflow_run", "workflow_run", "refs/heads/main", None),
@@ -976,7 +976,7 @@ for label, ev, ref, head in L_EVENTS + (("a deleted fork's pull_request", "pull_
                         and runner in ("light", "bigdisk", "bigdisk-docker") and server == "https://github.com" else False)
                 if (got or False) != want:
                     BAD9.append(f"{label}, {pool9!r}, {runner!r}, {server}: {got}, wanted {want}")
-check9("L9 LIGHT names an own unit for a push to main, a same-repository pull request and merge_group alone, "
+check9("L9 LIGHT names an own unit for a push to main and a same-repository pull request alone, "
        "with the pool balanced and one of three labels, and is false otherwise", not BAD9, "; ".join(BAD9[:6]))
 
 print(f"{'ALL PASS' if not FAILS else f'{FAILS} FAILED'}")

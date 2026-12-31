@@ -65,12 +65,12 @@ var hostedOnlyWorkflows = []string{"ci.yml", "release.yml", "release-gates.yml",
 // selection step writes, hostedRunner unless it picks the self-hosted pool.
 // The preflight step `Runner labels` checks what each can pick.
 // lightRunsOn is the start of a light job's expression (ci-template v1.90.0):
-// under CI_RUNNER_POOL=balanced a push to main, a merge_group run and a pull
-// request from this repository take the self-hosted pool CI_LIGHT_RUNNER
-// names, one of three literals. Unset, or on a fork's pull request, the job
-// keeps the expression that follows it.
+// under CI_RUNNER_POOL=balanced a push to main and a pull request from this
+// repository take the self-hosted pool CI_LIGHT_RUNNER names, one of three
+// literals. Unset, on a fork's pull request or in a merge_group run (hosted
+// since ci-template v1.94.0), the job keeps the expression that follows it.
 const (
-	lightRunsOn     = `github.server_url == 'https://github.com' && vars.CI_RUNNER_POOL == 'balanced' && (github.event_name == 'merge_group' || github.event_name == 'push' && github.ref == 'refs/heads/main' || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON('["light","bigdisk","bigdisk-docker"]'), vars.CI_LIGHT_RUNNER) && fromJSON(format('["self-hosted","linux","x64","{0}","pr-tier"]', vars.CI_LIGHT_RUNNER)) || `
+	lightRunsOn     = `github.server_url == 'https://github.com' && vars.CI_RUNNER_POOL == 'balanced' && (github.event_name == 'push' && github.ref == 'refs/heads/main' || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON('["light","bigdisk","bigdisk-docker"]'), vars.CI_LIGHT_RUNNER) && fromJSON(format('["self-hosted","linux","x64","{0}","pr-tier"]', vars.CI_LIGHT_RUNNER)) || `
 	preflightRunsOn = `${{ vars.CI_RUNNER_POOL == 'balanced' && (github.server_url == 'https://github.com' && github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.CI_MAIN_RUNNER_LABEL && vars.CI_MAIN_RUNNER_LABEL_DOCKER && 'ubuntu-latest' || github.server_url == 'https://github.com' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || github.event_name == 'merge_group') && fromJSON(vars.CI_PREFLIGHT_RUNS_ON || '["self-hosted","linux","x64","bigdisk"]') || 'ubuntu-latest') || 'ubuntu-latest' }}`
 	dockerRunsOn    = `${{ github.server_url == 'https://github.com' && fromJSON(needs.preflight.outputs.runner_docker) || 'bigdisk' }}`
 	gateRunsOn      = `${{ github.server_url == 'https://github.com' && fromJSON(needs.preflight.outputs.runner || '"ubuntu-latest"') || 'ci-gate' }}`
@@ -304,6 +304,7 @@ func TestRunnerProblems(t *testing.T) {
 		{"the light runner on a job the template gives none", ci("signatures", ciRunnerSelection["preflight"]), "ci.yml job signatures runs on an expression"},
 		{"the light runner before a job's selection", ci("lint", "${{ "+lightRunsOn+strings.TrimPrefix(dockerRunsOn, "${{ ")), "ci.yml job lint runs on an expression"},
 		{"the light runner without its fork check", ci("preflight", strings.Replace(ciRunnerSelection["preflight"], " && github.event.pull_request.head.repo.full_name == github.repository", "", 1)), "ci.yml job preflight runs on an expression"},
+		{"the light runner in a merge_group run", ci("preflight", strings.Replace(ciRunnerSelection["preflight"], "(github.event_name == 'push' && ", "(github.event_name == 'merge_group' || github.event_name == 'push' && ", 1)), "ci.yml job preflight runs on an expression"},
 		{"the light runner with a fourth label", ci("gitleaks", strings.Replace(ciRunnerSelection["gitleaks"], `"bigdisk-docker"]`, `"bigdisk-docker","release"]`, 1)), "ci.yml job gitleaks runs on an expression"},
 		{"another job's selection", ci("lint", gateRunsOn), "ci.yml job lint runs on an expression"},
 		{"preflight's expression on another job", ci("ci-gate", preflightRunsOn), "ci.yml job ci-gate runs on an expression"},
