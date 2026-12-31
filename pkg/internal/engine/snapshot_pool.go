@@ -601,6 +601,7 @@ func (p *snapshotPool) settleRecovery(req snapshotRequest, err error, stopped bo
 			"snapshot_index", stale.SnapshotIndex,
 			"last_applied", stale.LastApplied,
 		)
+		req.node.redrive.endSealedWait()
 	case errors.As(err, &rejectBy):
 		// NOT a shard failure: the recovery stopped before the state
 		// machine's RecoverFromSnapshot was invoked (LogDB read, artifact
@@ -614,7 +615,8 @@ func (p *snapshotPool) settleRecovery(req snapshotRequest, err error, stopped bo
 		// recovery succeeds (Node.snapshotAdoptionPending), so the untouched
 		// state machine is never applied onto with a hole beneath it.
 		// A refusal by a sealed barrier is not an attempt: it is re-driven
-		// the same way, uncounted, until the barrier is unsealed.
+		// the same way, uncounted, until the barrier is unsealed or the
+		// artifact is found lost or changed.
 		if p.settleSealedRecovery(req, rejectBy.err) {
 			waiting = true
 			break
@@ -2530,11 +2532,12 @@ func (p *snapshotPool) recoverSnapshotIndex(req snapshotRequest) (index uint64, 
 		return 0, err
 	}
 
-	// A recovery already waiting for the unseal polls the barrier before it
-	// reads the artifact, or every poll would hash the whole file. The attempt
-	// after the unseal makes every check below.
-	if p.sealedWaitContinues(req, logdbSnap.Epoch) {
-		return 0, sealedBarrierRefusal(req, ErrSnapshotEncryptedBarrierUnavailable)
+	// A recovery already waiting for the unseal does not hash the whole file on
+	// every poll. It compares the record and the files with what it verified,
+	// and makes every check below when they differ, when the last verification
+	// is too long ago, and once the barrier is unsealed.
+	if verified := p.sealedWaitContinues(req, snapshotDir, logdbSnap); verified != nil {
+		return 0, sealedBarrierRefusal(req, verified, ErrSnapshotEncryptedBarrierUnavailable)
 	}
 
 	// When the snapshot was encrypted at rest (non-zero epoch) and a barrier
@@ -2565,6 +2568,7 @@ func (p *snapshotPool) recoverSnapshotIndex(req snapshotRequest) (index uint64, 
 	// ErrSnapshotArtifactMissing FIRST, before its snapshot.meta is consulted:
 	// a directory lost whole has no record either, and the missing artifact is
 	// the actionable fact (see the open below).
+	artifact := describeSealedArtifact(snapshotDir, logdbSnap)
 	if _, statErr := os.Stat(dataPath); os.IsNotExist(statErr) {
 		return 0, &SnapshotError{
 			ShardID:   req.shardID,
@@ -2581,6 +2585,7 @@ func (p *snapshotPool) recoverSnapshotIndex(req snapshotRequest) (index uint64, 
 			Err:       verifyErr,
 		}
 	}
+	artifact.verifiedAt = time.Now()
 
 	// Sweep stale scratch files, then retry the reclaim of import staging
 	// directories — both left by a crash — before this recovery writes its own.
@@ -2611,7 +2616,7 @@ func (p *snapshotPool) recoverSnapshotIndex(req snapshotRequest) (index uint64, 
 	SweepStaleDecryptTmp(snapshotDir)
 	SweepStaleImportStageDirs(node.SnapshotDir(), req.shardID, req.replicaID)
 
-	barrier, barrierErr := p.recoveryBarrier(req, logdbSnap.Epoch)
+	barrier, barrierErr := p.recoveryBarrier(req, artifact)
 	if barrierErr != nil {
 		return 0, barrierErr
 	}
@@ -2630,7 +2635,7 @@ func (p *snapshotPool) recoverSnapshotIndex(req snapshotRequest) (index uint64, 
 			// does not turn the refusal into a fault, and a seal since does
 			// not turn a fault into a refusal.
 			if isSealedRefusal(decryptErr) {
-				return 0, sealedBarrierRefusal(req, decryptErr)
+				return 0, sealedBarrierRefusal(req, artifact, decryptErr)
 			}
 			return 0, &SnapshotError{
 				ShardID:   req.shardID,

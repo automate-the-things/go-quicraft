@@ -17,10 +17,13 @@ package engine
 import (
 	"errors"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
 	"github.com/jeremyhahn/go-quicraft/pkg/seal"
 )
 
@@ -42,7 +45,8 @@ import (
 // rejection in that sense: the seal is an operator's state, not a fault, and
 // the snapshot can be read as soon as the barrier is unsealed. It waits, as a
 // paused shard's recovery does: re-driven at the backoff of the current count
-// without raising or clearing that count (settleSealedRecovery).
+// without raising or clearing that count (settleSealedRecovery). An artifact
+// lost or changed meanwhile is a rejection like any other (sealedArtifact).
 const (
 	// maxRecoveryAttempts counts every attempt in one holding episode, the
 	// recovery the snapshot receive queued included. The last rejection fails
@@ -52,6 +56,13 @@ const (
 	// later one doubles it, up to recoveryRedriveMaxBackoff.
 	recoveryRedriveBaseBackoff = 100 * time.Millisecond
 	recoveryRedriveMaxBackoff  = 5 * time.Second
+	// sealedWaitVerifyInterval is how long a recovery waiting for the unseal
+	// goes by the artifact's file attributes before it reads the whole
+	// artifact again: a change that keeps the size, the time and the file is
+	// seen in no other way. A seal can last for days and an artifact can be
+	// many gigabytes, so the interval is far above recoveryRedriveMaxBackoff,
+	// which keeps the reading a small part of the wait.
+	sealedWaitVerifyInterval = 10 * time.Minute
 )
 
 // recoveryRedriveBackoff returns the wait before re-driving a recovery whose
@@ -77,18 +88,21 @@ type recoveryRedrive struct {
 	dueAt time.Time
 	// sealedWait is set while the recovery waits for the barrier to be
 	// unsealed: from the first sealed refusal, which is the one logged, until
-	// an attempt gets past the check of the barrier.
-	sealedWait bool
+	// an attempt gets past the check of the barrier or ends in any other way.
+	// It describes the artifact as it was last verified.
+	sealedWait *sealedArtifact
 }
 
 // reject records a rejected attempt and reports how many have been rejected in
 // the current holding episode. While that is below maxRecoveryAttempts it arms
 // a re-drive after the backoff; at the limit it reports exhausted and arms
-// nothing, and the caller fails the shard.
+// nothing, and the caller fails the shard. A rejection ends a sealed wait, so
+// the next attempt makes every check again.
 func (r *recoveryRedrive) reject(now time.Time) (rejected int, exhausted bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.rejected++
+	r.sealedWait = nil
 	if r.rejected >= maxRecoveryAttempts {
 		r.armed.Store(false)
 		return r.rejected, true
@@ -124,30 +138,30 @@ func (r *recoveryRedrive) deferred(now time.Time) {
 }
 
 // deferSealed re-arms the re-drive of a recovery a sealed barrier refused, as
-// deferred does, and reports whether this refusal began the wait.
-func (r *recoveryRedrive) deferSealed(now time.Time) (began bool) {
+// deferred does, and reports whether this refusal began the wait. artifact is
+// what the recovery verified.
+func (r *recoveryRedrive) deferSealed(now time.Time, artifact *sealedArtifact) (began bool) {
 	r.deferred(now)
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	began = !r.sealedWait
-	r.sealedWait = true
+	began = r.sealedWait == nil
+	r.sealedWait = artifact
 	return began
 }
 
-// waitingForUnseal reports whether the last attempt that reached the barrier
-// was refused because it was sealed.
-func (r *recoveryRedrive) waitingForUnseal() bool {
+// waitingForUnseal returns the artifact as last verified when the last attempt
+// was refused because the barrier was sealed, and nil otherwise.
+func (r *recoveryRedrive) waitingForUnseal() *sealedArtifact {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.sealedWait
 }
 
-// barrierPassed ends a sealed wait: an attempt got past the check of the
-// barrier, so a later seal begins a new wait.
-func (r *recoveryRedrive) barrierPassed() {
+// endSealedWait ends a sealed wait, so that a later seal begins a new one.
+func (r *recoveryRedrive) endSealedWait() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.sealedWait = false
+	r.sealedWait = nil
 }
 
 // claim disarms the owed re-drive for the attempt about to be queued. It MUST
@@ -167,7 +181,7 @@ func (r *recoveryRedrive) claim() {
 func (r *recoveryRedrive) reset() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.rejected, r.dueAt, r.sealedWait = 0, time.Time{}, false
+	r.rejected, r.dueAt, r.sealedWait = 0, time.Time{}, nil
 	r.armed.Store(false)
 }
 
@@ -184,11 +198,64 @@ func adoptedSnapshotIndex(node *Node) (uint64, bool) {
 	return processed, processed > node.LastApplied()
 }
 
+// sealedArtifact describes a recorded snapshot and its files as they were just
+// before a recovery verified them. A recovery waiting for the unseal compares
+// it with the present on every poll, instead of reading the whole artifact.
+type sealedArtifact struct {
+	dir string
+	// index, term, epoch and fileSize are those of the snapshot record.
+	index, term, epoch, fileSize uint64
+	// data and meta are the attributes of snapshot.dat and snapshot.meta, nil
+	// for a file that could not be examined.
+	data, meta os.FileInfo
+	// verifiedAt is when the last verification of the whole artifact ended.
+	verifiedAt time.Time
+}
+
+// describeSealedArtifact examines the artifact of rec in dir. It MUST run
+// before the artifact is verified: a change made during the verification is
+// then a difference at the next poll.
+func describeSealedArtifact(dir string, rec logdb.Snapshot) *sealedArtifact {
+	attributes := func(name string) os.FileInfo {
+		info, err := os.Stat(filepath.Join(dir, name))
+		if err != nil {
+			return nil // the verification reports it
+		}
+		return info
+	}
+	return &sealedArtifact{
+		dir:      dir,
+		index:    rec.Index,
+		term:     rec.Term,
+		epoch:    rec.Epoch,
+		fileSize: rec.FileSize,
+		data:     attributes(snapshotDataFile),
+		meta:     attributes(snapshotMetadataFile),
+	}
+}
+
+// matches reports that a and b describe the same record and the same files,
+// unchanged as far as their attributes tell.
+func (a *sealedArtifact) matches(b *sealedArtifact) bool {
+	return a.dir == b.dir && a.index == b.index && a.term == b.term &&
+		a.epoch == b.epoch && a.fileSize == b.fileSize &&
+		sameFileState(a.data, b.data) && sameFileState(a.meta, b.meta)
+}
+
+// sameFileState reports that a and b are the same file with the same size and
+// modification time. A file that could not be examined is never the same.
+func sameFileState(a, b os.FileInfo) bool {
+	return a != nil && b != nil && os.SameFile(a, b) &&
+		a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
+}
+
 // sealedRecoveryError marks the cause of a recovery that was refused only
-// because the shard's barrier is sealed. It adds nothing to the text and
-// unwraps to the cause, so callers see the error they would see without it.
+// because the shard's barrier is sealed, and carries the artifact the recovery
+// verified. It adds nothing to the text and unwraps to the cause, so callers
+// see the error they would see without it.
 type sealedRecoveryError struct {
-	err error
+	err      error
+	artifact *sealedArtifact
 }
 
 func (e *sealedRecoveryError) Error() string { return e.err.Error() }
@@ -196,13 +263,13 @@ func (e *sealedRecoveryError) Error() string { return e.err.Error() }
 func (e *sealedRecoveryError) Unwrap() error { return e.err }
 
 // sealedBarrierRefusal is the recovery error for cause, marked as the work of
-// a sealed barrier.
-func sealedBarrierRefusal(req snapshotRequest, cause error) error {
+// a sealed barrier that refused the verified artifact.
+func sealedBarrierRefusal(req snapshotRequest, artifact *sealedArtifact, cause error) error {
 	return &SnapshotError{
 		ShardID:   req.shardID,
 		ReplicaID: req.replicaID,
 		Save:      false,
-		Err:       &sealedRecoveryError{err: cause},
+		Err:       &sealedRecoveryError{err: cause, artifact: artifact},
 	}
 }
 
@@ -222,19 +289,29 @@ func isSealedRefusal(err error) bool {
 	return true
 }
 
-// sealedWaitContinues reports whether the node's recovery is waiting for the
-// unseal, needs the barrier for a snapshot written at epoch, and still finds
-// the barrier sealed.
-func (p *snapshotPool) sealedWaitContinues(req snapshotRequest, epoch uint64) bool {
-	if epoch == 0 || !req.node.redrive.waitingForUnseal() {
-		return false
+// sealedWaitContinues returns the verified artifact when the node's recovery is
+// waiting for the unseal, still finds the barrier sealed, and need not read the
+// artifact in dir again: its record and files are the ones verified, no longer
+// than sealedWaitVerifyInterval ago. Otherwise it returns nil and the attempt
+// makes every check.
+func (p *snapshotPool) sealedWaitContinues(req snapshotRequest, dir string, rec logdb.Snapshot) *sealedArtifact {
+	verified := req.node.redrive.waitingForUnseal()
+	if verified == nil || rec.Epoch == 0 {
+		return nil
 	}
 	barrier, err := p.barrierForShard(req.shardID)
-	return err == nil && barrier != nil && barrier.IsSealed()
+	if err != nil || barrier == nil || !barrier.IsSealed() {
+		return nil
+	}
+	if time.Since(verified.verifiedAt) >= sealedWaitVerifyInterval ||
+		!verified.matches(describeSealedArtifact(dir, rec)) {
+		return nil
+	}
+	return verified
 }
 
-// recoveryBarrier returns the barrier for recovering a snapshot written at
-// epoch, 0 for a plaintext one.
+// recoveryBarrier returns the barrier for recovering the verified artifact,
+// whose epoch is 0 when it is plaintext.
 //
 // An encrypted artifact with no usable barrier fails CLOSED, matching
 // Host.StartShard on the identical predicate. Falling through would hand the
@@ -242,13 +319,13 @@ func (p *snapshotPool) sealedWaitContinues(req snapshotRequest, epoch uint64) bo
 // sealed or torn down between the snapshot receive and the (asynchronous,
 // retried) recovery. A sealed barrier makes the recovery wait for the unseal;
 // a missing one is an ordinary rejection.
-func (p *snapshotPool) recoveryBarrier(req snapshotRequest, epoch uint64) (SnapshotBarrier, error) {
+func (p *snapshotPool) recoveryBarrier(req snapshotRequest, artifact *sealedArtifact) (SnapshotBarrier, error) {
 	barrier, err := p.barrierForShard(req.shardID)
-	if err == nil && epoch > 0 {
+	if err == nil && artifact.epoch > 0 {
 		if barrier == nil {
 			err = ErrSnapshotEncryptedBarrierUnavailable
 		} else if barrier.IsSealed() {
-			return nil, sealedBarrierRefusal(req, ErrSnapshotEncryptedBarrierUnavailable)
+			return nil, sealedBarrierRefusal(req, artifact, ErrSnapshotEncryptedBarrierUnavailable)
 		}
 	}
 	if err != nil {
@@ -259,7 +336,7 @@ func (p *snapshotPool) recoveryBarrier(req snapshotRequest, epoch uint64) (Snaps
 			Err:       err,
 		}
 	}
-	req.node.redrive.barrierPassed()
+	req.node.redrive.endSealedWait()
 	return barrier, nil
 }
 
@@ -277,7 +354,7 @@ func (p *snapshotPool) settleSealedRecovery(req snapshotRequest, cause error) (w
 	if !holding {
 		return false
 	}
-	if req.node.redrive.deferSealed(time.Now()) {
+	if req.node.redrive.deferSealed(time.Now(), sealed.artifact) {
 		slog.Warn("snapshot recovery waits for the seal barrier to be unsealed; "+
 			"the replica applies nothing until then",
 			"shard_id", req.shardID,

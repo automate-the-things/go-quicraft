@@ -488,6 +488,75 @@ func TestRecoveryRedrive_ArtifactRestoredDuringSealedWait(t *testing.T) {
 	f.requireRecovered(t)
 }
 
+// TestRecoveryRedrive_SealedWaitVerifiesAtInterval: while the recovery waits,
+// the artifact is not read on every poll, but it is read again when the last
+// verification is sealedWaitVerifyInterval ago. That is what finds a change
+// that keeps the file, its size and its time.
+func TestRecoveryRedrive_SealedWaitVerifiesAtInterval(t *testing.T) {
+	barrier := newTestBarrier(3)
+	f := newSealedRedriveFixture(t, barrier, barrier, false)
+	f.setSealed(barrier, true)
+	f.attempt(t)
+	f.requireWaiting(t, 0, 1)
+	// age makes the last verification d older and returns when it was.
+	age := func(d time.Duration) time.Time {
+		f.node.redrive.mu.Lock()
+		defer f.node.redrive.mu.Unlock()
+		wait := f.node.redrive.sealedWait
+		wait.verifiedAt = wait.verifiedAt.Add(-d)
+		return wait.verifiedAt
+	}
+
+	// An unchanged artifact read again goes on waiting, in the same wait, and
+	// the interval starts anew.
+	before := age(sealedWaitVerifyInterval)
+	f.attempt(t)
+	f.requireWaiting(t, 0, 1)
+	verifiedAt := age(0)
+	if verifiedAt.Sub(before) < sealedWaitVerifyInterval {
+		t.Fatalf("the artifact was not read again after the interval: verified at %v, before %v", verifiedAt, before)
+	}
+
+	path := filepath.Join(f.recorded(nil).Filepath, snapshotDataFile)
+	writeAt(t, path, damagedSnapshotData(t, filepath.Dir(path)), modTime(t, path))
+	f.attempts(t, 2*maxRecoveryAttempts)
+	f.requireWaiting(t, 0, 1)
+	if at := age(0); !at.Equal(verifiedAt) {
+		t.Fatalf("the artifact was read again within the interval: verified at %v, before %v", at, verifiedAt)
+	}
+
+	age(sealedWaitVerifyInterval)
+	f.attempt(t)
+	f.requireWaiting(t, 1, 1)
+	f.requireCause(t, ErrSnapshotCorrupt)
+}
+
+// TestRecoveryRedrive_SealedWaitEndsWithAnyOutcome: a recovery that ends in a
+// rejection, or is declined as stale, keeps nothing of the wait before it.
+func TestRecoveryRedrive_SealedWaitEndsWithAnyOutcome(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"rejected", &recoveryRejectedError{err: errors.New("test: rejected")}},
+		{"stale", &SnapshotRecoveryStaleError{ShardID: 1, ReplicaID: 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			barrier := newTestBarrier(3)
+			f := newSealedRedriveFixture(t, barrier, barrier, false)
+			f.setSealed(barrier, true)
+			f.attempt(t)
+			if f.node.redrive.waitingForUnseal() == nil {
+				t.Fatal("fixture: the recovery is not waiting for the unseal")
+			}
+			f.pool.settleRecovery(snapshotRequest{shardID: 1, replicaID: 1, node: f.node}, tc.err, false)
+			if f.node.redrive.waitingForUnseal() != nil {
+				t.Fatal("the record of the wait outlived the wait")
+			}
+		})
+	}
+}
+
 // sealOnDecryptBarrier is sealed by the decryption of a frame while arm is
 // set, and refuses that frame as seal.Barrier does, with ErrBarrierSealed,
 // joined with fault when one is set. With reopen it is unsealed again before
