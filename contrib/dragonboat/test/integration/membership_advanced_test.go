@@ -67,7 +67,9 @@ func TestIntegration_DB_OrderedMembershipChange(t *testing.T) {
 	// bootstrapped shard that ID is 0, which the adapter documents as "do not
 	// check", so this first change is the unchecked path and produces the
 	// first non-zero ID.
-	cluster.addReplicaToLeader(t, 1, 10, "127.10.0.1:59999", dbIdentityFor(10), initialID, membershipTimeout)
+	joiner10 := cluster.startJoiner(t, 1, 10)
+	defer joiner10.Close()
+	cluster.addReplicaToLeader(t, 1, 10, joiner10.RaftAddress(), joiner10.NodeIdentity(), initialID, membershipTimeout)
 	t.Logf("SyncRequestAddReplica with ConfigChangeID=%d landed", initialID)
 
 	freshID := cluster.membershipFromLeader(t, 1, membershipTimeout).ConfigChangeID
@@ -78,7 +80,9 @@ func TestIntegration_DB_OrderedMembershipChange(t *testing.T) {
 
 	// A change against the fresh, non-zero ID must land. This is the ordered
 	// path proper, and it leaves freshID stale.
-	cluster.addReplicaToLeader(t, 1, 11, "127.10.0.1:59998", dbIdentityFor(11), freshID, membershipTimeout)
+	joiner11 := cluster.startJoiner(t, 1, 11)
+	defer joiner11.Close()
+	cluster.addReplicaToLeader(t, 1, 11, joiner11.RaftAddress(), joiner11.NodeIdentity(), freshID, membershipTimeout)
 	t.Logf("SyncRequestAddReplica with ConfigChangeID=%d landed", freshID)
 
 	// A change against the now-stale ID must be refused, and refused FOR
@@ -249,6 +253,13 @@ func TestIntegration_DB_ConcurrentConfigChangeRejected(t *testing.T) {
 	leaderHost := cluster.hosts[leaderIdx]
 	leaderReplicaID := uint64(leaderIdx + 1)
 
+	// The two replicas the changes add run in join mode, with state machines
+	// the gate does not hold.
+	joiner10 := cluster.startJoiner(t, 1, 10)
+	defer joiner10.Close()
+	joiner11 := cluster.startJoiner(t, 1, 11)
+	defer joiner11.Close()
+
 	// Get the current ConfigChangeID. Both overlapping changes use it: apply
 	// is about to be parked, so the shard's configChangeIndex cannot advance
 	// and the Host-level staleness check passes for both. That is deliberate —
@@ -299,7 +310,7 @@ func TestIntegration_DB_ConcurrentConfigChangeRejected(t *testing.T) {
 	//quicraft:direct-config-change this change must enter THIS leader's log, the one
 	// whose apply loop is parked: it is the first half of the overlap under test, and
 	// a helper that re-resolved could submit it to a replica whose latch is not armed
-	rs1, err := leaderHost.RequestAddReplicaWithIdentity(1, 10, "127.10.0.1:59990", dbIdentityFor(10), configChangeID, defaultTimeout)
+	rs1, err := leaderHost.RequestAddReplicaWithIdentity(1, 10, joiner10.RaftAddress(), joiner10.NodeIdentity(), configChangeID, defaultTimeout)
 	if err != nil {
 		t.Fatalf("first RequestAddReplica failed: %v", err)
 	}
@@ -321,7 +332,7 @@ func TestIntegration_DB_ConcurrentConfigChangeRejected(t *testing.T) {
 	//quicraft:direct-config-change the overlap's REJECTION is the test; an idempotent
 	// helper retries ErrRejected (a pending config change clears on its own) and would
 	// wait out the very latch this assertion exists to observe
-	rs2, secondErr := leaderHost.RequestAddReplicaWithIdentity(1, 11, "127.10.0.1:59991", dbIdentityFor(11), configChangeID, defaultTimeout)
+	rs2, secondErr := leaderHost.RequestAddReplicaWithIdentity(1, 11, joiner11.RaftAddress(), joiner11.NodeIdentity(), configChangeID, defaultTimeout)
 	if secondErr != nil {
 		// The submission path may reject synchronously; it must still be a
 		// rejection and not some unrelated failure.
@@ -389,8 +400,8 @@ func TestIntegration_DB_ConcurrentConfigChangeRejected(t *testing.T) {
 	//quicraft:direct-config-change positive control: an ErrRejected here means the latch
 	// stuck armed after the rejection, which is the finding, and the idempotent helper
 	// would retry it away as a pending config change
-	if addErr := leaderHost.SyncRequestAddReplicaWithIdentity(seqCtx, 1, 11, "127.10.0.1:59991",
-		dbIdentityFor(11), updatedMembership.ConfigChangeID); addErr != nil {
+	if addErr := leaderHost.SyncRequestAddReplicaWithIdentity(seqCtx, 1, 11, joiner11.RaftAddress(),
+		joiner11.NodeIdentity(), updatedMembership.ConfigChangeID); addErr != nil {
 		t.Fatalf("sequential config change after the first applied must succeed, got: %v", addErr)
 	}
 

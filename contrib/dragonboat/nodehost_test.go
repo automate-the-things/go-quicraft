@@ -2251,32 +2251,23 @@ func TestNodeHost_NewNodeHostWithOptions_Success(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestNodeHost_RequestAddReplica_Success(t *testing.T) {
-	nh := newTestNodeHost(t)
-	shardID := uint64(1)
-	replicaID := uint64(1)
-	startTestShard(t, nh, shardID, replicaID)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), contractTimeout)
 	defer cancel()
+	p := newAddVoterPair(ctx, t)
+	p.startJoiner(t)
 
-	m, err := nh.SyncGetShardMembership(ctx, shardID)
+	m, err := p.leader.SyncGetShardMembership(ctx, contractShardID)
 	if err != nil {
 		t.Fatalf("SyncGetShardMembership: %v", err)
 	}
 
-	rs, err := nh.RequestAddReplica(shardID, 2, "localhost:9999", m.ConfigChangeID, 5*time.Second)
+	rs, err := p.leader.RequestAddReplicaWithIdentity(contractShardID, 2,
+		p.joiner.RaftAddress(), p.joiner.NodeIdentity(), m.ConfigChangeID, contractTimeout)
 	if err != nil {
-		t.Fatalf("RequestAddReplica: %v", err)
+		t.Fatalf("RequestAddReplicaWithIdentity: %v", err)
 	}
-	defer rs.Release()
-
-	select {
-	case result := <-rs.ResultC():
-		if !result.Completed() {
-			t.Logf("RequestAddReplica result code: %d", result.code)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out")
+	if r := awaitResult(t, "add of a running replica", rs); !r.Completed() {
+		t.Fatalf("add of a running replica: result code %v, want RequestCompleted", r.code)
 	}
 }
 

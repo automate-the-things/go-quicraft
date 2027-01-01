@@ -187,6 +187,9 @@ func TestConfigChange_UnboundZeroIndexUnchecked(t *testing.T) {
 			if id := currentConfigChangeID(t, h); id != 0 {
 				t.Fatalf("precondition: initial ConfigChangeID = %d, want 0", id)
 			}
+			if kind.name == "voter" {
+				standInReplica(t, h, 1, 50)
+			}
 			fired := interleaveConfigChange(ctx, t, h)
 			if err := kind.add(ctx, h, 50, "127.0.0.1:6050", 0); err != nil {
 				t.Fatalf("unbound %s add at 0: %v", kind.name, err)
@@ -208,6 +211,9 @@ func TestConfigChange_BoundZeroIndexAccepted(t *testing.T) {
 			defer cancel()
 			if id := currentConfigChangeID(t, h); id != 0 {
 				t.Fatalf("precondition: initial ConfigChangeID = %d, want 0", id)
+			}
+			if kind.name == "voter" {
+				standInReplica(t, h, 1, 50)
 			}
 			if err := kind.add(ctx, h, 50, "127.0.0.1:6050", 0, WithBoundConfigChangeIndex()); err != nil {
 				t.Fatalf("bound %s add at 0: %v", kind.name, err)

@@ -119,6 +119,7 @@ func sentinelTable() []sentinelClassification {
 		{"ErrShardNotStopped", ErrShardNotStopped, false},
 		{"ErrReplicaRetired", ErrReplicaRetired, false},
 		{"ErrStaleConfigChange", ErrStaleConfigChange, false},
+		{"ErrCatchUp", ErrCatchUp, false},
 		{"ErrReplicaNotFound", ErrReplicaNotFound, false},
 		{"ErrInvalidRange", ErrInvalidRange, false},
 		{"ErrInvalidMember", ErrInvalidMember, false},

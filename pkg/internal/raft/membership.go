@@ -916,7 +916,8 @@ func (e *StaleConfigChangeError) Is(target error) bool {
 }
 
 // validateAddNode checks whether adding a full voting member would succeed
-// without mutating the membership. Returns the same errors as handleAddNode.
+// without mutating the membership. Returns the same errors as handleAddNode,
+// plus the refusals that are made at validate time only.
 func validateAddNode(m *membership, cc proto.ConfigChange) error {
 	if err := checkConfigChangeBound(m, cc); err != nil {
 		return err
@@ -945,7 +946,13 @@ func validateAddNode(m *membership, cc proto.ConfigChange) error {
 	if err := validateMemberIdentity(m, cc); err != nil {
 		return err
 	}
-	// Observer promotion is allowed, so no error for isObserver.
+	// An observer is promoted under the identity it joined with. Progress is
+	// tracked by replica ID, so the observer would complete the catch-up for a
+	// server with another key, which then holds a vote without the log.
+	if known := m.identities[cc.ReplicaID]; m.isObserver(cc.ReplicaID) &&
+		known != "" && cc.NodeIdentity != "" && cc.NodeIdentity != known {
+		return ErrNodeAlreadyExists
+	}
 	return nil
 }
 

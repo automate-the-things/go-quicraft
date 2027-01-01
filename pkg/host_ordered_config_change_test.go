@@ -58,11 +58,9 @@ func runOrderedConfigChangeSequence(ctx context.Context, t *testing.T, ordered *
 	}
 	electSteadyLeader(t, h, 1)
 
-	// (a) Replica 2 is never started: once this commits the shard needs
-	// two votes and nothing further can commit.
-	if err := h.SyncRequestAddNode(ctx, 1, 2, "127.0.0.1:5002", 0); err != nil {
-		t.Fatalf("(a) SyncRequestAddNode(2): %v", err)
-	}
+	// (a) Replica 2 does not run after its add: once this commits the shard
+	// needs two votes and nothing further can commit.
+	addAbsentVoter(ctx, t, h, 1, 2, "127.0.0.1:5002")
 	before, err := h.ShardMembership(1)
 	if err != nil {
 		t.Fatalf("ShardMembership: %v", err)

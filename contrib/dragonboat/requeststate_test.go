@@ -154,6 +154,7 @@ func TestTranslateResultCode(t *testing.T) {
 		{name: "duplicate_member_address", err: quicraft.ErrDuplicateMemberAddress, want: RequestRejected},
 		{name: "duplicate_member_identity", err: quicraft.ErrDuplicateMemberIdentity, want: RequestRejected},
 		{name: "member_identity_required", err: quicraft.ErrMemberIdentityRequired, want: RequestRejected},
+		{name: "voter_not_caught_up", err: &quicraft.CatchUpError{ShardID: 1, ReplicaID: 2}, want: RequestRejected},
 		{name: "wrapped_node_not_found", err: fmt.Errorf("shard 1: %w", quicraft.ErrNodeNotFound), want: RequestRejected},
 	}
 	for _, tc := range tests {

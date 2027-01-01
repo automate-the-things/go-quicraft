@@ -29,10 +29,10 @@ func identityAddMembership(ctx context.Context, t *testing.T, nh *NodeHost, shar
 }
 
 // identityAddLocalMembership waits until the replica's local membership
-// satisfies ok and returns it. The last add on a single-host shard makes the
-// new member a voter that is not running, so the leader loses quorum and a
-// linearizable SyncGetShardMembership cannot answer; the committed change is
-// still in the local membership, which is what this reads.
+// satisfies ok and returns it. The add of a witness that is not running
+// leaves the leader of a single-voter shard without quorum, so a linearizable
+// SyncGetShardMembership cannot answer; the committed change is still in the
+// local membership, which is what this reads.
 func identityAddLocalMembership(t *testing.T, nh *NodeHost, shardID uint64, ok func(*Membership, *quicraft.Membership) bool) (*Membership, *quicraft.Membership) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
@@ -61,10 +61,11 @@ func identityAddMembers(m *Membership) int {
 // duplicate identity is refused with an error that still matches
 // quicraft.ErrDuplicateMemberIdentity.
 //
-// A witness votes, so adding one to a single-voter shard whose other replicas
-// are not running leaves the leader without quorum, as adding a voter does.
-// Each of those adds is therefore the last on its shard: the witness gets a
-// shard of its own, and the voter closes the main shard.
+// A witness votes at once, so adding one that is not running to a
+// single-voter shard leaves the leader without quorum. That add is therefore
+// the last on its shard, and the witness gets a shard of its own. A voter is
+// promoted only once it has caught up, so that add has a shard whose second
+// server runs.
 func TestNodeHost_IdentityAdd(t *testing.T) {
 	nh := newTestNodeHost(t)
 	const (
@@ -72,7 +73,6 @@ func TestNodeHost_IdentityAdd(t *testing.T) {
 		witnessShardID = uint64(908)
 		id2            = "identity-replica-2"
 		id3            = "identity-replica-3"
-		id5            = "identity-replica-5"
 	)
 	startTestShard(t, nh, shardID, 1)
 	startTestShard(t, nh, witnessShardID, 1)
@@ -153,18 +153,15 @@ func TestNodeHost_IdentityAdd(t *testing.T) {
 	})
 
 	t.Run("voter added with identity", func(t *testing.T) {
-		if err := nh.SyncRequestAddReplicaWithIdentity(ctx, shardID, 5, "localhost:63005", id5, 0); err != nil {
-			t.Fatalf("SyncRequestAddReplicaWithIdentity: %v", err)
+		p := newAddVoterPair(ctx, t)
+		p.startJoiner(t)
+		p.addJoiner(ctx, t)
+		m, qm := identityAddMembership(ctx, t, p.leader, contractShardID)
+		if _, ok := m.Nodes[2]; !ok {
+			t.Fatalf("replica 2 not in Nodes: %+v", m)
 		}
-		m, qm := identityAddLocalMembership(t, nh, shardID, func(m *Membership, _ *quicraft.Membership) bool {
-			_, ok := m.Nodes[5]
-			return ok
-		})
-		if _, ok := m.Nodes[5]; !ok {
-			t.Fatalf("replica 5 not in Nodes: %+v", m)
-		}
-		if got := qm.Identities[5]; got != id5 {
-			t.Fatalf("Identities[5] = %q, want %q", got, id5)
+		if got, want := qm.Identities[2], p.joiner.NodeIdentity(); got != want {
+			t.Fatalf("Identities[2] = %q, want %q", got, want)
 		}
 	})
 }

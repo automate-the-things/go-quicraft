@@ -49,12 +49,14 @@ func TestIntegration_DB_AsyncRequestAddReplica(t *testing.T) {
 	}
 	configChangeID := membership.ConfigChangeID
 
-	// Use async RequestAddReplica to add a replica ID 10 (non-existent
-	// address, but the config change should still commit).
+	// Use async RequestAddReplica to add replica 10, which already runs in
+	// join mode.
+	joiner := cluster.startJoiner(t, 1, 10)
+	defer joiner.Close()
 	//quicraft:direct-config-change the async RequestState/ResultC contract is under
 	// test: the assertion reads the result the request produces, which a synchronous
 	// idempotent helper would consume
-	rs, err := leaderHost.RequestAddReplicaWithIdentity(1, 10, "127.10.0.1:59999", dbIdentityFor(10), configChangeID, defaultTimeout)
+	rs, err := leaderHost.RequestAddReplicaWithIdentity(1, 10, joiner.RaftAddress(), joiner.NodeIdentity(), configChangeID, defaultTimeout)
 	if err != nil {
 		t.Fatalf("RequestAddReplica failed: %v", err)
 	}

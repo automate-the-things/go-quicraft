@@ -1170,6 +1170,42 @@ func TestVoteGrantedByAJoiningReplica(t *testing.T) {
 	}
 }
 
+// TestValidate_PromotionKeepsTheObserversIdentity: an observer is promoted
+// under the identity it joined with. Another one is refused at validate time
+// only; a committed entry always applies.
+func TestValidate_PromotionKeepsTheObserversIdentity(t *testing.T) {
+	m := newMembershipWithPolicy(proto.Membership{
+		Addresses:  map[uint64]string{1: "a1"},
+		Observers:  map[uint64]string{5: "a5", 6: "a6"},
+		Identities: map[uint64]string{1: "spki:1", 5: "spki:5"},
+	}, false)
+	for _, tc := range []struct {
+		name     string
+		replica  uint64
+		identity string
+		want     error
+	}{
+		{"the committed identity", 5, "spki:5", nil},
+		{"no identity", 5, "", nil},
+		{"another identity", 5, "spki:7", ErrNodeAlreadyExists},
+		{"another member's identity", 5, "spki:1", ErrDuplicateMemberIdentity},
+		{"a first identity", 6, "spki:6", nil},
+	} {
+		cc := proto.ConfigChange{Type: proto.AddNode, ReplicaID: tc.replica, Address: "a", NodeIdentity: tc.identity}
+		if err := m.validate(cc); !errors.Is(err, tc.want) {
+			t.Errorf("%s: validate = %v, want %v", tc.name, err, tc.want)
+		}
+	}
+
+	committed := proto.ConfigChange{Type: proto.AddNode, ReplicaID: 5, Address: "a5", NodeIdentity: "spki:7"}
+	if err := m.apply(committed, 9); err != nil {
+		t.Fatalf("apply of a committed promotion with another identity = %v, want nil", err)
+	}
+	if !m.isVoter(5) || m.identities[5] != "spki:7" {
+		t.Fatalf("after the apply: voter %v with identity %q, want a voter with spki:7", m.isVoter(5), m.identities[5])
+	}
+}
+
 // TestValidate_RequireIdentitiesRefusesIdentitylessAdds pins the local
 // admission policy: under requireIdentities every add of a NET-NEW
 // member must carry a node identity, at validate time only — the apply path

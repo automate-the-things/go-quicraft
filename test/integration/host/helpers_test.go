@@ -1403,8 +1403,8 @@ type addNodeResult struct {
 	idx     int
 }
 
-// addNodeToCluster creates a new host, requests a membership addition from
-// the leader, and starts the shard in join mode. The new host is appended
+// addNodeToCluster creates a new host, starts the shard on it in join mode,
+// and requests a membership addition from the leader. The new host is appended
 // to the cluster's hosts/addrs/trackers/stopped slices.
 func addNodeToCluster(
 	t *testing.T,
@@ -1438,9 +1438,10 @@ func addObserverToCluster(
 // shard; membership.TryAddNode and membership.TryAddObserver are the two.
 type joinAdd func(resolve proposer.Resolver, shardID, replicaID uint64, addr, identity string, budget time.Duration) error
 
-// joinNodeToCluster is the add-first join both helpers above share: build a
-// host under its own leaf, commit its admission with add, then start the
-// shard in join mode.
+// joinNodeToCluster is the join both helpers above share: build a host under
+// its own leaf, start the shard in join mode, then commit its admission with
+// add. An add of a voter returns once the new replica has caught up and votes,
+// so the replica runs before the add.
 func joinNodeToCluster(
 	t *testing.T,
 	cluster *testCluster,
@@ -1460,15 +1461,6 @@ func joinNodeToCluster(
 	}
 	addr := h.RaftAddress()
 
-	// Request the membership addition — with the new node's identity —
-	// through whichever node leads the shard at each attempt, and accept only
-	// a change a linearizable membership read confirms. See test/membership
-	// for why neither the leader nor "did it commit" may be sampled once.
-	if err := add(cluster.leaderHost, shardID, newReplicaID, addr, h.NodeIdentity(), membershipTimeout); err != nil {
-		h.Close()
-		t.Fatal(err)
-	}
-
 	// Start the shard in join mode on the new host, anchored to the live
 	// members: the bootstrap snapshot may come from whichever of them leads.
 	createFn, tracker := kvCreateFunc()
@@ -1477,6 +1469,15 @@ func joinNodeToCluster(
 	if err := h.StartShard(nil, true, createFn, scfg); err != nil {
 		h.Close()
 		t.Fatalf("StartShard(join=true) for replica=%d failed: %v", newReplicaID, err)
+	}
+
+	// Request the membership addition — with the new node's identity —
+	// through whichever node leads the shard at each attempt, and accept only
+	// a change a linearizable membership read confirms. See test/membership
+	// for why neither the leader nor "did it commit" may be sampled once.
+	if err := add(cluster.leaderHost, shardID, newReplicaID, addr, h.NodeIdentity(), membershipTimeout); err != nil {
+		h.Close()
+		t.Fatal(err)
 	}
 
 	// Append to cluster tracking slices.

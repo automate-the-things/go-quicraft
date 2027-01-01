@@ -5,12 +5,14 @@ package quicraft
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/jeremyhahn/go-quicraft/pkg/config"
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 	"github.com/jeremyhahn/go-quicraft/pkg/sm"
 )
@@ -69,6 +71,54 @@ func sweepAndHoldRollback(t *testing.T, h *Host, ns *nodeState) *heldRollback {
 	return r
 }
 
+// waitingRollback is one rollback holdRollbacks holds until proceed.
+type waitingRollback struct {
+	claimed chan struct{}
+	proceed func()
+}
+
+// waitClaimed returns once the rollback waits.
+func (r *waitingRollback) waitClaimed(t *testing.T) {
+	t.Helper()
+	select {
+	case <-r.claimed:
+	case <-time.After(addressOwnerWait):
+		t.Fatalf("no rollback started within %v", addressOwnerWait)
+	}
+}
+
+// holdRollbacks makes each of the next n address rollbacks, in the order they
+// start, wait for its proceed. Later ones run through. They belong to calls on
+// h that add a voter, and the test cancels the context of those calls before it
+// returns.
+func holdRollbacks(t *testing.T, h *Host, n int) []*waitingRollback {
+	t.Helper()
+	held := make([]*waitingRollback, n)
+	gates := make([]chan struct{}, n)
+	for i := range held {
+		gate := make(chan struct{})
+		gates[i] = gate
+		held[i] = &waitingRollback{claimed: make(chan struct{}), proceed: sync.OnceFunc(func() { close(gate) })}
+	}
+	var started atomic.Int64
+	testHookBeforePreRegisterRollback = func(proto.ConfigChange) {
+		if i := int(started.Add(1)) - 1; i < n {
+			close(held[i].claimed)
+			<-gates[i]
+		}
+	}
+	t.Cleanup(func() {
+		for _, r := range held {
+			r.proceed()
+		}
+		// A test that failed can leave a call behind that has yet to read the
+		// hook. Its context is canceled, so it ends.
+		h.voterAddWG.Wait()
+		testHookBeforePreRegisterRollback = nil
+	})
+	return held
+}
+
 // beforeNextDelivery runs fn in the next membership proposal, after its
 // address is registered and before its entry reaches the step worker. fn runs
 // on the goroutine of the proposal.
@@ -97,24 +147,20 @@ func requireAddress(t *testing.T, h *Host, replica uint64, want, when string) {
 	}
 }
 
-// restartSingleVoterShard stops shard 1 and starts it again on its kept log.
-func restartSingleVoterShard(t *testing.T, h *Host) {
+// restartSingleVoterShard stops shard 1 and starts it again with scfg on its
+// kept log.
+func restartSingleVoterShard(t *testing.T, h *Host, scfg config.Config) {
 	t.Helper()
 	if err := h.StopShard(1); err != nil {
 		t.Errorf("StopShard: %v", err)
 		return
 	}
-	scfg := testSteadyShardConfig(1, 1)
 	if err := h.StartShard(map[uint64]string{1: "127.0.0.1:5000"}, false, testCreateFunc, scfg); err != nil {
 		t.Errorf("StartShard on the kept log: %v", err)
 		return
 	}
-	// The leader refuses a membership change until it has committed an entry of
-	// its new term, so being elected is not enough for the callers.
-	if !campaignUntilLeader(h, 1, addressOwnerWait) || !waitUntil(addressOwnerWait, func() bool {
-		leader, _, ready, err := h.ShardReadReady(1)
-		return err == nil && ready && leader == 1
-	}) {
+	if !campaignUntilLeader(h, 1, addressOwnerWait) ||
+		!waitUntil(addressOwnerWait, func() bool { return leadsReady(h) }) {
 		t.Errorf("the restarted shard was not a ready leader within %v", addressOwnerWait)
 	}
 }
@@ -162,7 +208,7 @@ func TestAddressOwner_LateRollbackLeavesRestartedShard(t *testing.T) {
 		var held *heldRollback
 		beforeNextDelivery(t, func() {
 			held = sweepAndHoldRollback(t, h, ns)
-			restartSingleVoterShard(t, h)
+			restartSingleVoterShard(t, h, testSteadyShardConfig(1, 1))
 			if err := h.SyncRequestAddObserver(ctx, 1, 2, addr, 0); err != nil {
 				t.Errorf("SyncRequestAddObserver on the restarted shard: %v", err)
 			}
@@ -181,32 +227,46 @@ func TestAddressOwner_LateRollbackLeavesRestartedShard(t *testing.T) {
 	t.Run("later promotion not committed", func(t *testing.T) {
 		const committed, promoted = "127.0.0.1:6303", "127.0.0.1:6304"
 		h := startSingleVoterShard(t)
-		ns := testLoadNode(h, 1)
 		ctx, cancel := context.WithTimeout(context.Background(), 2*addressOwnerWait)
 		defer cancel()
 		if err := h.SyncRequestAddObserver(ctx, 1, 2, committed, 0); err != nil {
 			t.Fatalf("SyncRequestAddObserver: %v", err)
 		}
 
-		beforeNextDelivery(t, func() {
-			held := sweepAndHoldRollback(t, h, ns)
-			restartSingleVoterShard(t, h)
-			requireAddress(t, h, 2, committed, "after the restart")
-			beforeNextDelivery(t, func() {
-				held.finish(t)
-				requireAddress(t, h, 2, promoted, "after the late rollback")
-			})
-			rs, err := h.RequestAddNode(ctx, 1, 2, promoted, 0)
-			if err != nil {
-				t.Errorf("RequestAddNode on the restarted shard: %v", err)
-				return
-			}
-			rs.Release()
-		})
-		if rs, err := h.RequestAddNode(ctx, 1, 2, promoted, 0); err == nil {
-			rs.Release()
+		// Replica 2 does not run, so neither promotion gets into the log: the
+		// stop ends the first, and the leader gives up on the second. It does
+		// so after one election timeout, which is minutes in the first shard,
+		// so that only the stop can end the first promotion, and a few
+		// milliseconds in the restarted one. Each waits with its rollback
+		// until its turn.
+		held := holdRollbacks(t, h, 2)
+		first, err := h.RequestAddNode(ctx, 1, 2, promoted, 0)
+		if err != nil {
+			t.Fatalf("RequestAddNode: %v", err)
+		}
+		defer first.Release()
+		restartSingleVoterShard(t, h, testShardConfig(1, 1))
+		held[0].waitClaimed(t)
+		requireAddress(t, h, 2, committed, "after the restart")
+
+		second, err := h.RequestAddNode(ctx, 1, 2, promoted, 0)
+		if err != nil {
+			t.Fatalf("RequestAddNode on the restarted shard: %v", err)
+		}
+		defer second.Release()
+		held[0].proceed()
+		if _, err := first.Result(); err == nil {
 			t.Error("the promotion on the stopped incarnation succeeded, want an error")
 		}
+		// The leader may have given up on the second promotion by now. Its
+		// address is still there: the rollback that takes it back waits for
+		// held[1], and the call ends only after that rollback.
+		requireAddress(t, h, 2, promoted, "after the late rollback")
+		held[1].proceed()
+		if _, err := second.Result(); !errors.Is(err, ErrCatchUp) {
+			t.Errorf("the promotion of a replica that does not run = %v, want ErrCatchUp", err)
+		}
+		requireAddress(t, h, 2, committed, "after both rollbacks")
 	})
 }
 
@@ -271,9 +331,7 @@ func TestAddressOwner_RefusedAddKeepsPendingAddress(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*addressOwnerWait)
 			defer cancel()
 			// A second voter that does not run: nothing commits from here on.
-			if err := h.SyncRequestAddNode(ctx, 1, 3, "127.0.0.1:6310", 0); err != nil {
-				t.Fatalf("SyncRequestAddNode: %v", err)
-			}
+			addAbsentVoter(ctx, t, h, 1, 3, "127.0.0.1:6310")
 
 			pending, err := h.RequestAddObserver(ctx, 1, 2, pendingAddr, 0)
 			if err != nil {
@@ -539,21 +597,26 @@ func TestAddressOwner_RemovalReleasesConnectionAfterRollback(t *testing.T) {
 		t.Fatalf("%d connections after the add, want 1", h.transport.ConnectionCount())
 	}
 
-	beforeNextDelivery(t, func() {
-		gate.holdApplyWith(ctx, t, h, func() (*RequestState, error) {
-			return h.RequestRemoveNode(ctx, 1, 2, 0)
-		})
-		if !waitUntil(addressOwnerWait, func() bool { return ns.peer.IsRemoved(2) }) {
-			t.Fatalf("the removal did not commit within %v", addressOwnerWait)
-		}
-		h.sweepPendingProposals(ns, time.Now().Add(time.Hour))
-		requireAddress(t, h, 2, "", "after the rollback of the promotion")
-		if n := h.transport.ConnectionCount(); n != 1 {
-			t.Errorf("fixture: %d connections before the removal applied, want 1", n)
-		}
+	// Replica 2 does not run, so the promotion cannot get into the log.
+	held := holdRollbacks(t, h, 1)
+	promotion, err := h.RequestAddNodeWithIdentity(ctx, 1, 2, addr, identity, 0)
+	if err != nil {
+		t.Fatalf("RequestAddNodeWithIdentity: %v", err)
+	}
+	defer promotion.Release()
+	gate.holdApplyWith(ctx, t, h, func() (*RequestState, error) {
+		return h.RequestRemoveNode(ctx, 1, 2, 0)
 	})
-	if rs, err := h.RequestAddNodeWithIdentity(ctx, 1, 2, addr, identity, 0); err == nil {
-		rs.Release()
+	if !waitUntil(addressOwnerWait, func() bool { return ns.peer.IsRemoved(2) }) {
+		t.Fatalf("the removal did not commit within %v", addressOwnerWait)
+	}
+	held[0].proceed()
+	if _, err := promotion.Result(); err == nil {
+		t.Error("the promotion of a removed member succeeded, want an error")
+	}
+	requireAddress(t, h, 2, "", "after the rollback of the promotion")
+	if n := h.transport.ConnectionCount(); n != 1 {
+		t.Errorf("fixture: %d connections before the removal applied, want 1", n)
 	}
 	open()
 	if !waitUntil(addressOwnerWait, func() bool { return h.transport.ConnectionCount() == 0 }) {

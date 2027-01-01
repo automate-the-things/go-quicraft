@@ -160,17 +160,17 @@ func TestHostAPI_SnapshotTransferEvents(t *testing.T) {
 		t.Fatalf("NewHost (joiner) failed: %v", err)
 	}
 	joinerAddr := joinerHost.RaftAddress()
-	if err := membership.TryAddNode(cluster.leaderHost, shardID, joinerReplicaID,
-		joinerAddr, joinerHost.NodeIdentity(), membershipTimeout); err != nil {
-		joinerHost.Close()
-		t.Fatal(err)
-	}
 	createFn, joinerTracker := kvCreateFunc()
 	scfg := snapshotCfg(shardID, joinerReplicaID)
 	scfg.MemberIdentities = cluster.identities()
 	if err := joinerHost.StartShard(nil, true, createFn, scfg); err != nil {
 		joinerHost.Close()
 		t.Fatalf("StartShard(join=true) for replica %d failed: %v", joinerReplicaID, err)
+	}
+	if err := membership.TryAddNode(cluster.leaderHost, shardID, joinerReplicaID,
+		joinerAddr, joinerHost.NodeIdentity(), membershipTimeout); err != nil {
+		joinerHost.Close()
+		t.Fatal(err)
 	}
 	cluster.hostsMu.Lock()
 	cluster.hosts = append(cluster.hosts, joinerHost)

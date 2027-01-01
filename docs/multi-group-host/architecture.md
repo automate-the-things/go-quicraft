@@ -725,10 +725,10 @@ initial-membership entry itself.
 learns one by replicating the log. Its `MemberIdentities` is the operator
 anchor: it must name at least one other replica it may accept the bootstrap
 snapshot from. On an existing member, an operator adds the joiner with
-`RequestAddNodeWithIdentity` (or `SyncRequestAddNodeWithIdentity`), and the
-config change commits before the joiner catches up. The joiner can be started
-before that, as [Usage](user.md) does, so the larger quorum never waits for a
-replica that is not running.
+`RequestAddNodeWithIdentity` (or `SyncRequestAddNodeWithIdentity`). The joiner
+is started before that, as [Usage](user.md) does: the leader adds it as an
+observer and makes it a voter once it has caught up, so the larger quorum never
+waits for a replica that is not running.
 
 A replica configured as a witness (`cfg.IsWitness`) or observer
 (`cfg.IsObserver`) must not appear in `members` on a first start: that map seeds

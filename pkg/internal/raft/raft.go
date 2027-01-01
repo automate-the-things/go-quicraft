@@ -664,6 +664,12 @@ type raft struct {
 	// Read only when the tick interval is set (setTickInterval), so it sits
 	// last, clear of the fields the step and tick paths touch.
 	leaseDriftPPM uint64
+
+	// catchUps are the new servers this leader brings up to date before it
+	// promotes them; snapshotStream is Peer.SetSnapshotStreamSource's function,
+	// nil when none is set. See catch_up.go.
+	catchUps       []*catchUp
+	snapshotStream func(replicaID uint64) uint64
 }
 
 // newRaft creates a new raft state machine with the given configuration
@@ -3703,6 +3709,7 @@ func (r *raft) handleAppendResp(msg proto.Message) error {
 		return nil
 	}
 	rm.setActive()
+	r.noteCatchUpAnswer(msg.From)
 
 	if msg.Reject {
 		slog.Debug("append entries rejected",
@@ -4028,6 +4035,7 @@ func (r *raft) handleHeartbeatResp(msg proto.Message) error {
 		return nil
 	}
 	rm.setActive()
+	r.noteCatchUpAnswer(msg.From)
 
 	// Track heartbeat ack for both lease-based reads and ReadIndex
 	// leadership confirmation. Since witnesses vote in elections, the
@@ -4568,6 +4576,11 @@ func (r *raft) handleSnapshotStatus(msg proto.Message) error {
 	rm := r.getRemote(msg.From)
 	if rm == nil {
 		return nil
+	}
+	if msg.Reject {
+		// Before the check below: the report of a stream that outlived its
+		// wait is stale there and still ends that stream.
+		r.noteCatchUpSnapshot(msg.From, msg.Hint)
 	}
 	if rm.state != remoteSnapshot || msg.Hint != rm.snapshotSeq {
 		return nil

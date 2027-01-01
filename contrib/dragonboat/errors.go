@@ -300,14 +300,20 @@ var errorMappings = []errorMapping{
 	// so the host's refusal is mapped too. The native error stays reachable
 	// (see mappingsKeepingNative).
 	{quicraft.ErrReplicaRetired, ErrReplicaRemoved},
+	// The leader gave up on a new voter that does not run or is too slow.
+	// Dragonboat has no such error. The replica is a non-voting member and
+	// the identical request ends the same way until it runs, so this is the
+	// refusal IsTempError does not retry. The native error stays reachable.
+	{quicraft.ErrCatchUp, ErrRejected},
 }
 
 // mappingsKeepingNative lists the quicraft sentinels whose translation keeps
 // the native error reachable with errors.Is alongside the dragonboat
-// sentinel, because the native error carries detail (the retired shard and
-// replica IDs) a caller can still act on.
+// sentinel, because the native error carries detail (the shard and replica
+// IDs, and why a new voter was given up) a caller can still act on.
 var mappingsKeepingNative = map[error]bool{
 	quicraft.ErrReplicaRetired: true,
+	quicraft.ErrCatchUp:        true,
 }
 
 // translatedError is a dragonboat sentinel that keeps the native quicraft

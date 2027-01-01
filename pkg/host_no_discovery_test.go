@@ -2,6 +2,7 @@ package quicraft
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -104,6 +105,23 @@ func awaitSendsEnded(t *testing.T, h *Host, metrics *strangerDropMetrics, addr s
 			snapshotStreamCount(h.sender.(*transportSender)) == 0
 	}) {
 		t.Fatalf("the sends to %s that were under way did not end", addr)
+	}
+}
+
+// addRunningVoter adds a replica that runs as a voter through h, the leader.
+// The leader gives up with ErrCatchUp on a replica it cannot connect within an
+// election timeout, which a loaded machine can take longer for: the call is
+// then made again, as CatchUpError documents, until ctx ends.
+func addRunningVoter(ctx context.Context, t *testing.T, h *Host, shardID, replicaID uint64, addr, identity string) {
+	t.Helper()
+	for {
+		err := h.SyncRequestAddNodeWithIdentity(ctx, shardID, replicaID, addr, identity, 0)
+		if err == nil {
+			return
+		}
+		if !errors.Is(err, ErrCatchUp) || ctx.Err() != nil {
+			t.Fatalf("SyncRequestAddNodeWithIdentity(%d): %v (context: %v)", replicaID, err, ctx.Err())
+		}
 	}
 }
 
@@ -222,10 +240,7 @@ func TestStartShard_RegistryHoldsOnlyMemberMap(t *testing.T) {
 	dialsBefore := dials[leaderID-1].to(addrs[stranger])
 	ctx, cancel := context.WithTimeout(context.Background(), transferWait)
 	defer cancel()
-	if err := hosts[leaderID-1].SyncRequestAddNodeWithIdentity(ctx, transferShard, stranger,
-		addrs[stranger], ids[stranger], 0); err != nil {
-		t.Fatalf("SyncRequestAddNodeWithIdentity: %v", err)
-	}
+	addRunningVoter(ctx, t, hosts[leaderID-1], transferShard, stranger, addrs[stranger], ids[stranger])
 	if !waitUntil(transferWait, func() bool { return inbound.received.Load() != 0 }) {
 		t.Fatal("the admitted replica received no message")
 	}

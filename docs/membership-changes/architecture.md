@@ -30,6 +30,13 @@ One change at a time, applied on commit, proved by the log.
 - **Applied on commit, not on append**, so a config change that is later
   truncated never took effect. Log truncation therefore needs no membership
   rollback.
+- **A new voter has the log before it votes** (PhD §4.2.1). `AddNode` commits the
+  replica as an observer first. The leader then sends it the log in ten rounds,
+  each up to the end of its own log when the round began, and proposes the
+  promotion when the last round was shorter than an election timeout. A replica
+  that stores nothing for an election timeout, or is too slow, stays an
+  observer. So no quorum waits for a voter that lacks the log. The rounds run
+  on the leader that took the call; another leader starts none.
 - **`configChangeIndex` is a replay guard.** A change names the configuration
   index it expects to follow; a stale one is refused with
   `*StaleConfigChangeError` rather than applied out of order. The leader checks
@@ -105,8 +112,8 @@ member set.
 The role is replicated state. `IsObserver` only says what a replica starts as:
 once the committed membership names the replica, the membership decides. An
 observer promoted with `AddNode` becomes a voter in place, without a restart,
-as etcd promotes a learner. `IsWitness` cannot change in place, because a
-witness has no state machine; a disagreement between it and the membership is
+as etcd promotes a learner, once the leader has caught it up. `IsWitness`
+cannot change in place, because a witness has no state machine; a disagreement between it and the membership is
 latched and the replica refuses to campaign or serve reads.
 
 The leader's progress view carries all three roles. `ShardInfo.Replicas` lists
@@ -207,9 +214,10 @@ added here. This layer changes an already-formed group.
   multicast, DNS SRV, token) and the discover → quorum → `StartShard` sequence
   live in go-qrdb.
 - **No automatic membership.** Nothing adds or removes a replica on its own: no
-  failure detector that evicts, no autoscaler that joins. The one change a
-  leader proposes by itself is the wire-version switch, which leaves the member
-  set as it is; see
+  failure detector that evicts, no autoscaler that joins. The leader proposes
+  the promotion of a new voter only while the `AddNode` call for it waits. The
+  one change it proposes by itself is the wire-version switch, which leaves the
+  member set as it is; see
   [`../compatibility/architecture.md`](../compatibility/architecture.md).
 - **No joint consensus**, so no multi-member reconfiguration in one step.
 - **No certificate issuance or rotation.** Identity is a pin over a certificate

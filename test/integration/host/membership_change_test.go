@@ -57,8 +57,8 @@ func TestHostAPI_MembershipChange_AddAndRemoveNode(t *testing.T) {
 	t.Logf("phase 1 complete: 10 entries replicated to all 3 nodes")
 
 	// Phase 2: Add a 4th node to the cluster. The addNodeToCluster helper
-	// creates a new Host, requests the membership change from the leader,
-	// and starts the shard in join mode.
+	// creates a new Host, starts the shard in join mode, and requests the
+	// membership change from the leader.
 	const newReplicaID uint64 = 4
 	result := addNodeToCluster(t, cluster, shardID, newReplicaID, testShardConfig)
 	t.Logf("phase 2: added node[%d] (replica=%d) at %s", result.idx, newReplicaID, result.addr)

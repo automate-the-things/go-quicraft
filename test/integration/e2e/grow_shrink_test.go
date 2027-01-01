@@ -145,9 +145,9 @@ func growShrinkWrite(ctx context.Context, t *testing.T, c *testCluster, shardID 
 	}
 }
 
-// growShrinkAdd builds a host for replicaID, adds it as a voter with its node
-// identity and the leader's current ConfigChangeID, starts the shard on it in
-// join mode, and appends it to c. It returns the new replica's tracker.
+// growShrinkAdd builds a host for replicaID, starts the shard on it in join
+// mode, adds it as a voter with its node identity and the leader's current
+// ConfigChangeID, and appends it to c. It returns the new replica's tracker.
 func growShrinkAdd(ctx context.Context, t *testing.T, c *testCluster, shardID, replicaID uint64) *smTracker {
 	t.Helper()
 	leaf := c.ca.Leaf(t)
@@ -156,13 +156,20 @@ func growShrinkAdd(ctx context.Context, t *testing.T, c *testCluster, shardID, r
 	if err != nil {
 		t.Fatalf("NewHost for replica %d: %v", replicaID, err)
 	}
-	started := false
+	added := false
 	defer func() {
-		if !started {
+		if !added {
 			h.Close()
 		}
 	}()
 	addr, id := h.RaftAddress(), h.NodeIdentity()
+
+	createFn, tracker := kvCreateFunc()
+	scfg := testShardConfig(shardID, replicaID)
+	scfg.MemberIdentities = c.identities()
+	if err := h.StartShard(nil, true, createFn, scfg); err != nil {
+		t.Fatalf("StartShard(join) for replica %d: %v", replicaID, err)
+	}
 
 	m := growShrinkConfigChange(ctx, t, c, shardID,
 		fmt.Sprintf("SyncRequestAddNodeWithIdentity(replica=%d, addr=%s)", replicaID, addr),
@@ -179,14 +186,7 @@ func growShrinkAdd(ctx context.Context, t *testing.T, c *testCluster, shardID, r
 	if m.Identities[replicaID] != id {
 		t.Fatalf("replica %d committed identity %q, want %q", replicaID, m.Identities[replicaID], id)
 	}
-
-	createFn, tracker := kvCreateFunc()
-	scfg := testShardConfig(shardID, replicaID)
-	scfg.MemberIdentities = c.identities()
-	if err := h.StartShard(nil, true, createFn, scfg); err != nil {
-		t.Fatalf("StartShard(join) for replica %d: %v", replicaID, err)
-	}
-	started = true
+	added = true
 
 	c.hostsMu.Lock()
 	c.hosts = append(c.hosts, h)

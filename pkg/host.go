@@ -544,7 +544,7 @@ type transportSender struct {
 	// streamsMu guards streams, the (shard, target) pairs with a snapshot
 	// transfer running. At most one runs per pair; see SendSnapshot.
 	streamsMu sync.Mutex
-	streams   map[snapshotStreamKey]struct{}
+	streams   map[snapshotStreamKey]uint64 // the transfer's sequence (msg.Hint)
 	// fsys routes snapshot decrypt-for-send I/O; nil means the real
 	// filesystem. Test-only injection, mirroring Host.fsys.
 	fsys snapshotFS
@@ -1033,7 +1033,7 @@ func (s *transportSender) SendSnapshot(msg proto.Message) {
 		}()
 	}
 	key := snapshotStreamKey{shardID: msg.ShardID, to: msg.To}
-	if !s.beginSnapshotStream(key) {
+	if !s.beginSnapshotStream(key, msg.Hint) {
 		refuse()
 		return
 	}
@@ -1122,19 +1122,27 @@ type snapshotStreamKey struct {
 	to      uint64
 }
 
-// beginSnapshotStream claims key for a new transfer. It reports false when
-// a transfer to the same shard and replica is still running.
-func (s *transportSender) beginSnapshotStream(key snapshotStreamKey) bool {
+// beginSnapshotStream claims key for the transfer with sequence seq. It
+// reports false when a transfer to the same shard and replica is still running.
+func (s *transportSender) beginSnapshotStream(key snapshotStreamKey, seq uint64) bool {
 	s.streamsMu.Lock()
 	defer s.streamsMu.Unlock()
 	if _, running := s.streams[key]; running {
 		return false
 	}
 	if s.streams == nil {
-		s.streams = make(map[snapshotStreamKey]struct{})
+		s.streams = make(map[snapshotStreamKey]uint64)
 	}
-	s.streams[key] = struct{}{}
+	s.streams[key] = seq
 	return true
+}
+
+// runningSnapshotStream returns the sequence of the transfer that runs for
+// key, 0 when none does.
+func (s *transportSender) runningSnapshotStream(key snapshotStreamKey) uint64 {
+	s.streamsMu.Lock()
+	defer s.streamsMu.Unlock()
+	return s.streams[key]
 }
 
 // endSnapshotStream releases a key claimed by beginSnapshotStream.
@@ -2134,6 +2142,10 @@ type pendingProposal struct {
 	// lock and read only through node.ProposalTaken.
 	node       *engine.Node
 	enqueuedAt uint64
+
+	// withdraw takes back an added voter's promotion that is not in the log
+	// yet (voterAdd.withdraw). Nil for everything else.
+	withdraw func() bool
 }
 
 // proposalMayReachRaft reports whether pp has been handed to raft, or may
@@ -4086,6 +4098,7 @@ type Host struct {
 	// Close joins into its own result.
 	stopWG         sync.WaitGroup
 	importWG       sync.WaitGroup
+	voterAddWG     sync.WaitGroup // running voterAdd goroutines; Close joins them too
 	stopCloseErrMu sync.Mutex
 	stopCloseErr   error
 	// wireSwitchFault is hostOptions.wireSwitchFault.
@@ -6039,6 +6052,12 @@ func (h *Host) StartShard(members map[uint64]string, join bool, create sm.Create
 		peer.SetLogMemorySource(func() uint64 { return rep.LogMemory(shardID, replicaID) })
 	}
 	h.logShardLimitBelowTwoFrames(cfg)
+	if sender, ok := h.sender.(*transportSender); ok {
+		shardID := cfg.ShardID
+		peer.SetSnapshotStreamSource(func(replicaID uint64) uint64 {
+			return sender.runningSnapshotStream(snapshotStreamKey{shardID: shardID, to: replicaID})
+		})
+	}
 	// A recovered membership already switched past this build's window is
 	// a shard this build cannot rejoin; refuse it before it runs.
 	if err := peer.SetWireWindow(h.wire.Proto); err != nil {
@@ -7471,6 +7490,9 @@ func (h *Host) awaitCloseWaiters() error {
 		"ShutdownTimeout does not bound this wait")
 	h.waitWarnSlow(h.importWG.Wait, "host close still waiting for running snapshot imports; "+
 		"each was cancelled and ends when its reader's Read returns, and "+
+		"ShutdownTimeout does not bound this wait")
+	h.waitWarnSlow(h.voterAddWG.Wait, "host close still waiting for running voter adds; "+
+		"each was cancelled and ends when its catch-up is withdrawn, and "+
 		"ShutdownTimeout does not bound this wait")
 	h.stopCloseErrMu.Lock()
 	defer h.stopCloseErrMu.Unlock()
@@ -14106,10 +14128,24 @@ func (h *Host) ReloadMTLS(mtls *config.MTLSConfig) error {
 	return h.transport.ReloadMTLS(tm, h.cfg.RaftAddress, peers)
 }
 
-// RequestAddNode proposes adding a replica to the shard via a Raft
-// config change. The configChangeIndex should be obtained from
-// SyncGetShardMembership().ConfigChangeID to ensure ordered config
-// changes. A non-zero index is checked twice: early by the Host, and again
+// RequestAddNode adds a voter to the shard. It is answered by the shard's
+// leader, and the new replica must be running (StartShard with join set): the
+// leader first commits it as an observer, sends it the log in rounds, and
+// promotes it to a voter when a round was shorter than an election timeout.
+// The request completes when the promotion is committed. A replica that is an
+// observer already skips the first change.
+//
+// The leader gives up with *CatchUpError (errors.Is
+// ErrCatchUp) on a replica that does not catch up. The replica is
+// then an observer, not a voter, as it is when ctx ends or the leader changes
+// before the promotion; a further call goes on from there, and
+// RequestRemoveNode takes the replica out. ctx bounds the whole call,
+// including the time after RequestAddNode has returned.
+//
+// The configChangeIndex guards the first change of the call only: the add of
+// the observer, or the promotion when the replica is an observer already. It
+// should be obtained from SyncGetShardMembership().ConfigChangeID to ensure
+// ordered config changes. A non-zero index is checked twice: early by the Host, and again
 // by the leader's worker immediately before the change enters the log, so a
 // change that commits between the two is refused with
 // *StaleConfigChangeError (errors.Is ErrStaleConfigChange) and nothing is
@@ -14197,6 +14233,10 @@ func boundConfigChange(opts []ConfigChangeOption) bool {
 // An empty identity means "commit no identity", which is exactly
 // RequestAddNode, with the same refusal behind a transport.
 //
+// An observer is promoted under the identity it joined with. The call returns
+// ErrNodeAlreadyExists when identity is another one: remove that replica and
+// add the server under a new replica ID.
+//
 // CONSIDERED AND REJECTED: capturing the identity from the joining node's own
 // connection instead of taking it as an argument. It reads as the more
 // convenient design and it is unsound in precisely the threat model identities
@@ -14206,8 +14246,7 @@ func boundConfigChange(opts []ConfigChangeOption) bool {
 // claims the target's address, and has ITS OWN identity committed for that
 // replica ID. That is worse than no identity at all: the attacker becomes the
 // replica permanently, and the legitimate node is locked out by the very
-// mechanism meant to protect it. It is also not usually possible — a node is
-// customarily added BEFORE it is started, so there is no connection to capture.
+// mechanism meant to protect it.
 // The identity must therefore come from outside the cluster, from the operator
 // or the provisioning system that issued the certificate.
 func (h *Host) RequestAddNodeWithIdentity(ctx context.Context, shardID, replicaID uint64,
@@ -14224,7 +14263,8 @@ func (h *Host) RequestAddNodeWithIdentity(ctx context.Context, shardID, replicaI
 }
 
 // SyncRequestAddNodeWithIdentity adds a replica together with its committed
-// node identity and blocks until the membership change is committed. See
+// node identity and blocks until it is a voter, or until the leader gives up
+// on it. See
 // RequestAddNodeWithIdentity for what the identity buys and why it is an
 // argument rather than something the leader discovers.
 //
@@ -14233,7 +14273,7 @@ func (h *Host) SyncRequestAddNodeWithIdentity(ctx context.Context, shardID, repl
 	addr, identity string, configChangeIndex uint64, opts ...ConfigChangeOption) error {
 
 	rs, err := h.RequestAddNodeWithIdentity(ctx, shardID, replicaID, addr, identity, configChangeIndex, opts...)
-	return awaitConfigChange(ctx, rs, err)
+	return awaitVoterAdd(ctx, rs, err)
 }
 
 // awaitConfigChange is the body every Sync* membership call shares: it takes
@@ -14262,13 +14302,14 @@ func (h *Host) RequestRemoveNode(ctx context.Context, shardID, replicaID uint64,
 }
 
 // SyncRequestAddNode adds a replica to the shard's membership and blocks
-// until the membership change is committed. This is a convenience wrapper
-// around RequestAddNode for callers that prefer a synchronous API.
+// until it is a voter, or until the leader gives up on it. This is a
+// convenience wrapper around RequestAddNode for callers that prefer a
+// synchronous API.
 //
 // The context must carry a deadline or timeout to bound the wait.
 func (h *Host) SyncRequestAddNode(ctx context.Context, shardID, replicaID uint64, addr string, configChangeIndex uint64, opts ...ConfigChangeOption) error {
 	rs, err := h.RequestAddNode(ctx, shardID, replicaID, addr, configChangeIndex, opts...)
-	return awaitConfigChange(ctx, rs, err)
+	return awaitVoterAdd(ctx, rs, err)
 }
 
 // SyncRequestRemoveNode removes a replica from the shard's membership and
@@ -14995,6 +15036,13 @@ func (h *Host) requestConfigChange(ctx context.Context, shardID uint64, cc proto
 		return nil, err
 	}
 
+	// A new voter joins as an observer first (see voterAdd).
+	if cc.Type == proto.AddNode {
+		if _, observer := engNode.Peer().GetMembership().Observers[cc.ReplicaID]; !observer {
+			return h.startVoterAdd(ctx, ns, engNode, cc, nextRequestKey(), func() {}, true)
+		}
+	}
+
 	// Re-run the certificate-exclusivity precondition for the address this
 	// change introduces.
 	//
@@ -15070,6 +15118,9 @@ func (h *Host) requestConfigChange(ctx context.Context, shardID uint64, cc proto
 			}
 			h.rollbackPreRegisteredAddress(ns, peer, cc.ReplicaID, rec)
 		}
+	}
+	if cc.Type == proto.AddNode {
+		return h.startVoterAdd(ctx, ns, engNode, cc, proposalKey, rollbackPreRegister, false)
 	}
 
 	buf := make([]byte, cc.Size())
@@ -15156,6 +15207,262 @@ func (h *Host) requestConfigChange(ctx context.Context, shardID uint64, cc proto
 
 	h.engine.NotifyWork(shardID)
 	return rs, nil
+}
+
+// The states of a voterAdd: the promotion is not in the log yet, its entry is
+// registered and decides the outcome, or it will never be in the log.
+const (
+	voterAddWaiting int32 = iota
+	voterAddPromoting
+	voterAddWithdrawn
+)
+
+// voterAdd is one call that adds a voter (Raft thesis Section 4.2.1). The new
+// server joins as an observer, the leader catches it up in rounds
+// (raft.CatchUp), and only then promotes it, so the shard never waits for a
+// voter that lacks the log. Until the promotion is in the log every end of the
+// call is definite: the server is an observer, and a further call goes on from
+// there.
+type voterAdd struct {
+	h        *Host
+	ns       *nodeState
+	node     *engine.Node
+	change   proto.ConfigChange // the promotion
+	rs       *RequestState      // the caller's request; its key is the promotion's
+	deadline time.Time
+	rollback func() // takes the pre-registered address back
+	state    atomic.Int32
+	ended    chan error // receives once: what the catch-up came to
+}
+
+// startVoterAdd starts the voterAdd for cc, which requestConfigChange has
+// checked, and returns its request. With join it first submits the change that
+// adds the server as an observer, whose refusal is returned directly.
+//
+// key is the key of the request and of the log entry of the promotion
+// (raft.CatchUp.Key). A caller that pre-registered the address passes the key of
+// that record, because the entry finds the record by it
+// (holdLoggedAddressLocked). The join has a key of its own.
+func (h *Host) startVoterAdd(ctx context.Context, ns *nodeState, node *engine.Node, cc proto.ConfigChange, key uint64, rollback func(), join bool) (*RequestState, error) {
+	if !h.admitCloseWaiter(&h.voterAddWG) {
+		rollback()
+		return nil, ErrClosed
+	}
+	if err := h.admitPendingOp(); err != nil {
+		h.voterAddWG.Done()
+		rollback()
+		return nil, err
+	}
+	var joined *RequestState
+	if join {
+		observer := cc
+		observer.Type = proto.AddNonVoting
+		var err error
+		if joined, err = h.requestConfigChange(ctx, ns.shardID, observer); err != nil {
+			h.completePendingOp()
+			h.voterAddWG.Done()
+			return nil, err
+		}
+		// The caller's index guards the first change of the call. That was the
+		// join, which moved the configuration on. Without a join it is the
+		// promotion, and the leader compares the index again at the append.
+		cc.ConfigChangeID, cc.MustMatchConfigChangeID = 0, false
+	}
+
+	// A catch-up takes as long as the state is large, like a snapshot.
+	deadline := pendingDeadlineWithin(ctx, defaultPendingSnapshotTimeout)
+	a := &voterAdd{
+		h:        h,
+		ns:       ns,
+		node:     node,
+		change:   cc,
+		rs:       newRequestState(ns.requestPool, key, deadline, h.metrics != nil),
+		deadline: deadline,
+		rollback: rollback,
+		ended:    make(chan error, 1),
+	}
+	a.rs.acquireRef()
+	if joined != nil {
+		// A wait lost during the join is classified as the join's.
+		a.rs.proposal.Store(joined.proposal.Load())
+	} else {
+		a.awaitPromotion()
+	}
+	runCtx, cancel := context.WithDeadline(ctx, deadline)
+	go func() {
+		defer h.voterAddWG.Done()
+		defer cancel()
+		a.run(runCtx, joined)
+	}()
+	return a.rs, nil
+}
+
+// awaitPromotion publishes to the request that its promotion can be withdrawn.
+func (a *voterAdd) awaitPromotion() {
+	a.rs.proposal.Store(&pendingProposal{rs: a.rs, withdraw: a.withdraw})
+}
+
+// run waits for the join, if there is one, and then for the catch-up. A
+// failure before the promotion is registered completes the request here; from
+// then on the pending proposal holds the request.
+func (a *voterAdd) run(ctx context.Context, joined *RequestState) {
+	err := a.joined(ctx, joined)
+	if err == nil {
+		if joined != nil {
+			a.awaitPromotion()
+		}
+		a.node.Peer().StartCatchUp(raft.CatchUp{
+			Change:        a.change,
+			Key:           a.rs.key,
+			Abandoned:     func() bool { return a.state.Load() == voterAddWithdrawn },
+			BeforePromote: a.register,
+			Ended:         func(err error) { a.ended <- err },
+		})
+		a.h.engine.NotifyWork(a.ns.shardID)
+		if err = a.caughtUp(ctx); err == nil {
+			return
+		}
+	}
+	a.rollback()
+	a.rs.complete(RequestResult{Err: err})
+	a.rs.releaseRef()
+	a.h.completePendingOp()
+}
+
+// joined waits until the server is an observer.
+func (a *voterAdd) joined(ctx context.Context, rs *RequestState) error {
+	if rs == nil {
+		return nil
+	}
+	defer rs.Release()
+	select {
+	case result := <-rs.ResultC():
+		return result.Err
+	case <-ctx.Done():
+		return rs.lostWait(mapContextError(ctx.Err()))
+	case <-a.h.closeStartC:
+		return rs.lostWait(ErrClosed)
+	}
+}
+
+// caughtUp waits for the end of the catch-up. It returns nil once the pending
+// proposal holds the request, otherwise why there is no promotion.
+func (a *voterAdd) caughtUp(ctx context.Context) error {
+	for {
+		// Taken before the latches are read, so that no wake is missed.
+		wake := a.ns.leaderChanged()
+		var reason error
+		switch {
+		case a.h.closed.Load():
+			reason = ErrClosed
+		case a.ns.stopped.Load():
+			reason = ErrAborted
+		case a.node.IsFailed():
+			reason = ErrShardFailed
+		default:
+			select {
+			case err := <-a.ended:
+				return a.end(err)
+			case <-ctx.Done():
+				reason = mapContextError(ctx.Err())
+			case <-a.h.closeStartC:
+				reason = ErrClosed
+			case <-a.node.StopC():
+				reason = ErrAborted
+			case <-wake:
+				continue
+			}
+		}
+		if a.withdraw() {
+			return reason
+		}
+		// The step worker is appending the promotion and says at once what
+		// came of it.
+		return a.end(<-a.ended)
+	}
+}
+
+// end takes what the catch-up came to: nil when the promotion is in the log.
+func (a *voterAdd) end(err error) error {
+	if err == nil {
+		return nil
+	}
+	err = a.h.translateVoterAddError(a.ns, a.change.ReplicaID, err)
+	if a.withdraw() {
+		return err
+	}
+	// The leader refused the registered entry. A drain that claimed it first
+	// has completed the request.
+	if v, ok := a.ns.pendingProposals.LoadAndDelete(a.rs.key); ok {
+		if pp, ok := v.(*pendingProposal); ok {
+			a.h.failClaimedProposal(pp, err, false)
+		}
+	}
+	return nil
+}
+
+// withdraw reports whether the promotion will never be in the log, and sees to
+// it when that is still open. Safe from any goroutine.
+func (a *voterAdd) withdraw() bool {
+	return a.state.CompareAndSwap(voterAddWaiting, voterAddWithdrawn) || a.state.Load() == voterAddWithdrawn
+}
+
+// register makes the promotion a pending proposal immediately before the step
+// worker appends it, and reports whether to append. Like
+// registerPendingProposal it looks at the terminal states after the store,
+// because their drain may have run. The request's reference and its count in
+// pendingOps pass to the pending proposal. Without a node the proposal counts
+// as handed to raft, which it is.
+func (a *voterAdd) register() bool {
+	pp := &pendingProposal{
+		rs:        a.rs,
+		deadline:  a.deadline,
+		floor:     a.node.CommittedIndex(),
+		onFailure: a.rollback,
+	}
+	if !a.state.CompareAndSwap(voterAddWaiting, voterAddPromoting) {
+		return false
+	}
+	a.rs.proposal.Store(pp)
+	a.ns.pendingProposals.Store(a.rs.key, pp)
+	if !a.h.closed.Load() && !a.ns.stopped.Load() && !a.node.IsFailed() {
+		return true
+	}
+	if _, removed := a.ns.pendingProposals.LoadAndDelete(a.rs.key); !removed {
+		a.ended <- nil
+		return false
+	}
+	a.state.Store(voterAddWithdrawn)
+	a.ended <- ErrAborted
+	return false
+}
+
+// translateVoterAddError is translateProposalError with the reasons a leader
+// has for giving up on the new server replicaID.
+func (h *Host) translateVoterAddError(ns *nodeState, replicaID uint64, err error) error {
+	noProgress := errors.Is(err, raft.ErrCatchUpNoProgress)
+	if noProgress || errors.Is(err, raft.ErrCatchUpTooSlow) {
+		return &CatchUpError{ShardID: ns.shardID, ReplicaID: replicaID, NoProgress: noProgress}
+	}
+	return h.translateProposalError(ns, err)
+}
+
+// awaitVoterAdd is awaitConfigChange for a call that adds a voter. A context
+// that ends before the promotion is in the log withdraws it, and the error is
+// then definite.
+func awaitVoterAdd(ctx context.Context, rs *RequestState, err error) error {
+	if err != nil {
+		return err
+	}
+	defer rs.Release()
+	_, err = awaitResult(ctx, rs)
+	if ctx.Err() == nil || !MaybeApplied(err) {
+		return err
+	}
+	if pp := rs.proposal.Load(); pp != nil && pp.withdraw != nil && pp.withdraw() {
+		return mapContextError(ctx.Err())
+	}
+	return err
 }
 
 // getNode retrieves the nodeState for a shard, returning ErrShardNotFound

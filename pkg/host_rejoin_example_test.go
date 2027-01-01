@@ -23,17 +23,15 @@ import (
 func rejoinReplica(ctx context.Context, leader, joiner *Host, shardID uint64, joinerAddr string,
 	members map[uint64]string, create sm.CreateFunc, cfg config.Config) error {
 	members[9] = joiner.NodeIdentity() // members: replica ID -> identity of every member
-	addErr := leader.SyncRequestAddNodeWithIdentity(ctx, shardID, 9, joinerAddr, members[9], 0)
-	if addErr != nil && !MaybeApplied(addErr) {
-		return addErr // refused: this call changed nothing
-	}
-	// The add committed, or it may have: start the joiner in both cases.
 	cfg.ReplicaID = 9
 	cfg.MemberIdentities = maps.Clone(members)
+	// Start the joiner first: the add waits until it has caught up.
 	if err := joiner.StartShard(nil, true, create, cfg); err != nil {
-		return errors.Join(err, addErr)
+		return err
 	}
-	return addErr // not nil: reconcile the membership before any other add
+	// Not nil: leave the joiner running, read the membership, and make this
+	// call again unless replica 9 is a voter.
+	return leader.SyncRequestAddNodeWithIdentity(ctx, shardID, 9, joinerAddr, members[9], 0)
 }
 
 // TestRejoinExample_AddsTheJoinerUnderItsNewReplicaID runs the documented
@@ -48,8 +46,12 @@ func TestRejoinExample_AddsTheJoinerUnderItsNewReplicaID(t *testing.T) {
 	// cfg is the joiner's shard config before the example sets its replica ID
 	// and identities: the replica ID it holds here is not the joiner's.
 	cfg := testShardConfig(removeDataShard, 1)
-	if err := rejoinReplica(ctx, c.hosts[0], c.hosts[1], removeDataShard, c.addrs[1],
-		members, kv.NewMemoryCreateFunc(), cfg); err != nil {
+	err := rejoinReplica(ctx, c.hosts[0], c.hosts[1], removeDataShard, c.addrs[1],
+		members, kv.NewMemoryCreateFunc(), cfg)
+	if errors.Is(err, ErrCatchUp) {
+		// The joiner runs and is an observer: only the add is made again.
+		addRunningVoter(ctx, t, c.hosts[0], removeDataShard, 9, c.addrs[1], members[9])
+	} else if err != nil {
 		t.Fatalf("rejoin example: %v", err)
 	}
 	if got := c.replicaOf(1); got != 9 {
@@ -59,9 +61,10 @@ func TestRejoinExample_AddsTheJoinerUnderItsNewReplicaID(t *testing.T) {
 }
 
 // TestRejoinExample_StartsTheJoinerWhenTheAddMayHaveCommitted runs the example
-// with an add whose deadline passes before raft takes it, and which commits
-// after that: the example starts the joiner, returns the add's error, and the
-// two members then commit a proposal together.
+// with an add whose deadline passes before raft takes its first change, which
+// commits after that: the example returns the add's error with the joiner
+// running as an observer. The same call then makes it a voter, and the two
+// members commit a proposal together.
 func TestRejoinExample_StartsTheJoinerWhenTheAddMayHaveCommitted(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -96,7 +99,9 @@ func TestRejoinExample_StartsTheJoinerWhenTheAddMayHaveCommitted(t *testing.T) {
 	if got := c.replicaOf(1); got != 9 {
 		t.Fatalf("the joiner runs replica %d, want 9", got)
 	}
-	// With replica 9 a member the quorum is both hosts.
+	awaitLocalMembership(ctx, t, leader, removeDataShard, isObserver(9))
+	addRunningVoter(ctx, t, leader, removeDataShard, 9, c.addrs[1], members[9])
+	// With replica 9 a voter the quorum is both hosts.
 	c.waitRejoinedListed(ctx)
 	c.waitServing(ctx, []int{0, 1})
 }
@@ -107,6 +112,10 @@ func newRejoinExampleCluster(ctx context.Context, t *testing.T) *removeDataClust
 	t.Helper()
 	c := newRemoveDataClusterWith(t, nil)
 	scfg := testShardConfig(removeDataShard, 1)
+	// The leader gives a joiner up after an election timeout. A long one lets
+	// the example's first add succeed on most loaded machines; the tests make
+	// the add again when it does not.
+	scfg.ElectionRTT = 100
 	scfg.MemberIdentities = map[uint64]string{1: c.hosts[0].NodeIdentity()}
 	if err := c.hosts[0].StartShard(map[uint64]string{1: c.addrs[0]}, false,
 		kv.NewMemoryCreateFunc(), scfg); err != nil {

@@ -256,9 +256,7 @@ func TestSyncWitnessChanges_ContextEndsUncommittedWait(t *testing.T) {
 		h := startSingleVoterShard(t)
 		setupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		if err := h.SyncRequestAddNode(setupCtx, 1, 4, "127.0.0.1:6001", 0); err != nil {
-			t.Fatalf("SyncRequestAddNode: %v", err)
-		}
+		addAbsentVoter(setupCtx, t, h, 1, 4, "127.0.0.1:6001")
 		members, err := h.ShardMembership(1)
 		if err != nil {
 			t.Fatalf("ShardMembership: %v", err)

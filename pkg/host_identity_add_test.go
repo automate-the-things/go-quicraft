@@ -149,6 +149,7 @@ func TestHostIdentityAdd(t *testing.T) {
 	t.Run("voter add commits the identity", func(t *testing.T) {
 		h := startShard(t)
 		ctx := newCtx(t)
+		standInReplica(t, h, 1, 5)
 		if err := h.SyncRequestAddNodeWithIdentity(ctx, 1, 5, "127.0.0.1:6005", testIdentity(5), 0); err != nil {
 			t.Fatalf("SyncRequestAddNodeWithIdentity(5): %v", err)
 		}

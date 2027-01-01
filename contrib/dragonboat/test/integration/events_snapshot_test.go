@@ -327,8 +327,6 @@ func TestIntegration_DB_SnapshotEvents_RecoveredOnLaggingReplica(t *testing.T) {
 	defer newHost.Close()
 
 	const newReplicaID = 4
-	cluster.addReplicaToLeader(t, 1, newReplicaID, newHost.RaftAddress(), newHost.NodeIdentity(),
-		membership.ConfigChangeID, membershipTimeout)
 	createFn, _ := dbKVCreateFunc()
 	// SnapshotEntries 0: no automatic save may capture the applied index
 	// before the explicit request, which would then return index 0.
@@ -337,6 +335,8 @@ func TestIntegration_DB_SnapshotEvents_RecoveredOnLaggingReplica(t *testing.T) {
 	if err := newHost.StartReplica(nil, true, createFn, cfg); err != nil {
 		t.Fatalf("StartReplica on the 4th host failed: %v", err)
 	}
+	cluster.addReplicaToLeader(t, 1, newReplicaID, newHost.RaftAddress(), newHost.NodeIdentity(),
+		membership.ConfigChangeID, membershipTimeout)
 
 	recovered := waitForSnapEvent(ctx, t, newListener, snapEvRecovered, 1, snapIdx)
 	if recovered.replicaID != newReplicaID {

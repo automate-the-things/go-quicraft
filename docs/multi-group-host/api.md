@@ -716,7 +716,7 @@ func (h *Host) RequestAddWitness(ctx context.Context, shardID, replicaID uint64,
 
 | Method | Config change type | Effect |
 |---|---|---|
-| `RequestAddNode` | `AddNode` | add a voter, or promote an existing observer in place |
+| `RequestAddNode` | `AddNonVoting`, then `AddNode` | add a voter: the running replica joins as an observer and is promoted when it has caught up. For an existing observer only the promotion, in place |
 | `RequestRemoveNode` | `RemoveNode` | remove a replica |
 | `RequestAddObserver` | `AddNonVoting` | add a non-voting observer |
 | `RequestAddWitness` | `AddWitness` | add a voting witness (no state machine) |
@@ -725,6 +725,11 @@ On a host with a transport, these identity-less forms return
 `ErrMemberIdentityRequired`, unless the shard's configuration already holds an
 identity for that replica, for example when promoting an observer; use the
 `WithIdentity` forms below.
+
+`RequestAddNode` completes when the promotion has committed. A replica that does
+not catch up stays an observer and the request ends with
+`*CatchUpError`; the rules are in
+[membership-changes](../membership-changes/api.md#capability-add-a-voting-member).
 
 Each serializes a `proto.ConfigChange`, wraps it in an `EntryConfigChange`
 entry and delivers it through the engine. The change takes effect at commit, not
@@ -765,7 +770,7 @@ Match these with `errors.Is`; they match through any wrapping:
 | `ErrZeroReplicaID` | `replicaID == 0` |
 | `ErrEmptyAddress` | Add with an empty address |
 | `ErrNodeNotFound` | Remove targets a replica that is not a current member |
-| `ErrNodeAlreadyExists` | Add targets a replica that is already a member, in any role. Only promoting an observer with `RequestAddNode` is allowed |
+| `ErrNodeAlreadyExists` | Add targets a replica that is already a member, in any role. Only promoting an observer with `RequestAddNode` is allowed, under the identity it joined with |
 | `ErrNodeRemoved` | Add targets a replica ID carrying a removal tombstone. Removing such a replica again returns `ErrNodeNotFound` |
 | `ErrTooManyVotingMembers` | The add would exceed `raft.MaxVotingMembers` (64), the width of the ReadIndex quorum bitfield |
 | `ErrRemoveLastVoter` | Remove targets a witness that is the last voting member. Removing the only full replica returns `ErrRemoveLastFullReplica` |
@@ -775,6 +780,7 @@ Match these with `errors.Is`; they match through any wrapping:
 | `ErrDuplicateMemberAddress` | The add names a new replica at an address another active member already holds. Promoting an observer at its own address is allowed |
 | `ErrDuplicateMemberIdentity` | The add binds a node identity another active member already holds. There is no co-location exception |
 | `ErrSharedPeerCertificate` / `*SharedPeerCertificateError` | This node's own certificate also covers the host of the replica being added; issue one certificate per node |
+| `ErrCatchUp` / `*CatchUpError` | The leader gave up on the replica `RequestAddNode` names: it is not running, not reachable or too slow. It is an observer; call again to go on, or remove it |
 
 **Other errors:** the delivery errors `Propose` returns (`ErrClosed`,
 `ErrDraining`, `ErrShardNotFound`, `ErrShardPaused`, `ErrBarrierSealed`,
@@ -820,8 +826,7 @@ that issued the certificate. It is deliberately not captured from the joining
 node's connection. At that point the only evidence is the certificate's address
 coverage, so a holder of a promiscuous certificate could claim the target's
 address and have its own identity committed for that replica ID, locking the
-real node out. A node is also usually added before it is started, so there is
-often no connection to capture.
+real node out.
 
 An empty `identity` behaves like the non-identity form, and on a host with a
 transport both are refused with `ErrMemberIdentityRequired`, unless the shard's
@@ -1076,8 +1081,8 @@ an import made without its checks can lose acknowledged writes. In summary:
    or past the end of every survivor's stored log, then start the shard and check
    its data.
 6. Only then, on each other host, remove the old replica's data and add the host
-   back under a new replica ID, one at a time, with `RequestAddNodeWithIdentity`
-   and `StartShard` with `join=true`.
+   back under a new replica ID, one at a time, with `StartShard` with `join=true`
+   and then `RequestAddNodeWithIdentity`.
 
 The map is the complete new voting set. The artifact's observers and witnesses
 are dropped; shard policy (session limits, witness policy) is kept. On a host
@@ -2201,6 +2206,7 @@ look retryable and are not:
 | `ErrCanceled` | the caller's own decision. A deadline that elapses server-side surfaces as `ErrTimeout`, which is temporary |
 | `ErrDraining` | a one-way move into shutdown. Retry a different host |
 | `ErrStaleConfigChange` | the identical request fails forever. Re-read membership and build a new request |
+| `ErrCatchUp` | the new replica is not running or too slow for the load, and a retry changes neither |
 | `ErrSessionLimitExceeded` | clearing depends on `SessionExpiryEntries` and on clients closing sessions; a retry loop against a leaking client spins forever |
 | `ErrBarrierSealed` | needs an operator unseal |
 | `ErrShardBarrierUnresolved` | may mean "tenant not provisioned yet" (clears) or "misconfigured" (never clears), and the error cannot tell which |
@@ -2316,6 +2322,7 @@ Validation:
 | `ErrInvalidNodeIdentity` | `CloseMemberConnections` was given a string that is not `"spki:"` and 64 hex digits |
 | `ErrEntryTooLarge` | sentinel form of `*EntryTooLargeError` |
 | `ErrStaleConfigChange` | sentinel form of `*StaleConfigChangeError` |
+| `ErrCatchUp` | sentinel form of `*CatchUpError` |
 | `ErrNonVotingRoleInMembers` | sentinel form of `*NonVotingRoleInMembersError` |
 | `ErrInvalidSnapshotOption` | sentinel form of `*SnapshotOptionError` |
 | `ErrRecoveredTermUnknown` | an on-disk SM's recovered applied index has no resolvable Raft term. Seeding term 0 would let the replica grant a vote to every candidate, so the start fails |
@@ -2440,6 +2447,7 @@ Each type below implements `error`; those with an `Err` field implement
 | `RelocateReplicaError` | `ShardID`, `ReplicaID`, `Op`, `Path`, `Err` | `RelocateReplica` could not check the new directory, or it does not qualify; see [Relocating a replica](#relocating-a-replica) |
 | `SnapshotOutsideDataDirError` | `ShardID`, `ReplicaID`, `RecordedDir`, `ConfiguredDir` | `StartShard` of a replica whose recorded snapshot lies in another tree than the Config selects. Matches `ErrInvalidOperation` |
 | `StaleConfigChangeError` | `ShardID`, `Expected`, `Got` | The `configChangeIndex` guard failed. Matches `ErrStaleConfigChange`. Re-read membership; the identical request fails forever |
+| `CatchUpError` | `ShardID`, `ReplicaID`, `NoProgress` | The leader gave up on a new voter, which stays an observer. `NoProgress`: it stored nothing for an election timeout; otherwise its last round took that long. Matches `ErrCatchUp` |
 | `HostInitError` | `Field`, `Err` | A component failed in `NewHost` or `StartShard`; `Field` names it. Session registration also returns one, `session_rand`, when no client ID could be drawn, and membership calls return one with `Field` `witness_policy` or `config_change_marshal`. `Err` is a public value: a stdlib or `pkg/logdb`/`pkg/proto`/`pkg/config` error, the state machine's own error, or one of the re-exports in this section (for example `snapshot_integrity` carries `*SnapshotMetaInvalidError` or `ErrSnapshotSizeMismatch`, `snapshot_decrypt` a `*SnapshotEncryptError`, `transport` a `*CACertificateParseError` or `ErrInvalidCertKeyPair`) |
 | `SnapshotSendError` | `ShardID`, `ReplicaID`, `Op`, `Err` | A snapshot send failed; `Op` names the step |
 | `SnapshotReceiveError` | `ShardID`, `ReplicaID`, `Op`, `Err` | A snapshot receive failed; `Op` names the step |
@@ -3569,7 +3577,8 @@ return err
 ### Membership change
 
 Read the membership first so the change carries a `configChangeIndex` and a
-concurrent change is rejected rather than merged blindly.
+concurrent change is rejected rather than merged blindly. The new replica is
+already running, started with `join=true`.
 
 ```go
 mship, err := host.SyncGetShardMembership(ctx, shardID)
@@ -3581,6 +3590,9 @@ err = host.SyncRequestAddNodeWithIdentity(ctx, shardID, newReplicaID,
     "node4.example.com:63100", newNodeIdentity, mship.ConfigChangeID)
 if errors.Is(err, quicraft.ErrStaleConfigChange) {
     // the membership changed underneath; re-read and rebuild
+}
+if errors.Is(err, quicraft.ErrCatchUp) {
+    // the replica is an observer: check that it runs, then call again
 }
 return err
 ```

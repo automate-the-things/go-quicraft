@@ -1576,8 +1576,8 @@ type addNodeResult struct {
 	idx     int
 }
 
-// addNodeToCluster creates a new host, requests a membership addition from
-// the leader, and starts the shard in join mode. The new host is appended
+// addNodeToCluster creates a new host, starts the shard on it in join mode,
+// and requests a membership addition from the leader. The new host is appended
 // to the cluster's hosts/addrs/trackers/stopped slices.
 //
 // opts state the new host's at-rest encryption. With none it declares
@@ -1607,9 +1607,6 @@ func addNodeToCluster(
 	}
 	addr := h.RaftAddress()
 
-	// Request membership addition from whichever node is currently the leader,
-	// retrying a re-election rather than failing on it.
-	//
 	// h is closed on the failure path via defer: syncAddNode calls t.Fatalf,
 	// which runs Goexit and would otherwise leak the host just constructed.
 	added := false
@@ -1618,8 +1615,6 @@ func addNodeToCluster(
 			h.Close()
 		}
 	}()
-	syncAddNode(t, cluster, shardID, newReplicaID, addr, h.NodeIdentity(), membershipTimeout)
-	added = true
 
 	// Start the shard in join mode on the new host, anchored to the live
 	// members: the bootstrap snapshot may come from whichever of them leads.
@@ -1627,9 +1622,13 @@ func addNodeToCluster(
 	scfg := cfgFn(shardID, newReplicaID)
 	scfg.MemberIdentities = cluster.identities()
 	if err := h.StartShard(nil, true, createFn, scfg); err != nil {
-		added = false
 		t.Fatalf("StartShard(join=true) for replica=%d failed: %v", newReplicaID, err)
 	}
+
+	// Request membership addition from whichever node is currently the leader,
+	// retrying a re-election rather than failing on it.
+	syncAddNode(t, cluster, shardID, newReplicaID, addr, h.NodeIdentity(), membershipTimeout)
+	added = true
 
 	// Append to cluster tracking slices.
 	cluster.hostsMu.Lock()
@@ -1660,7 +1659,8 @@ func addNodeToCluster(
 // membership") is accepted ONLY after an attempt in the same loop was
 // genuinely submitted to raft AND a linearizable membership read shows the
 // replica as a full voter at exactly addr. This is the binding of that
-// decision to testCluster.leaderHost, nothing more.
+// decision to testCluster.leaderHost, nothing more. The replica must run
+// already: the add returns once it has caught up and votes.
 func syncAddNode(t *testing.T, cluster *testCluster, shardID, replicaID uint64, addr, identity string, timeout time.Duration) {
 	t.Helper()
 	membership.AddNode(t, cluster.leaderHost, shardID, replicaID, addr, identity, timeout)

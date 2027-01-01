@@ -8003,6 +8003,7 @@ func TestSyncRequestAddNode_Success(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
+	standInReplica(t, h, 1, 4)
 	err = h.SyncRequestAddNode(ctx, 1, 4, "addr4", 0)
 	if err != nil {
 		t.Fatalf("SyncRequestAddNode failed: %v", err)
@@ -15396,9 +15397,7 @@ func TestSyncGetShardMembership_DeadlineExceeded(t *testing.T) {
 
 	setupCtx, setupCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer setupCancel()
-	if err := h.SyncRequestAddNode(setupCtx, 1, 4, "127.0.0.1:6001", 0); err != nil {
-		t.Fatalf("SyncRequestAddNode: %v", err)
-	}
+	addAbsentVoter(setupCtx, t, h, 1, 4, "127.0.0.1:6001")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()

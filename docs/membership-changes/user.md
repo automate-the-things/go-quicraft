@@ -20,6 +20,8 @@ as described here; see
 - The new node needs a certificate signed by the cluster's CA whose SAN covers
   the address you will advertise for it. See
   [`../quic-transport/user.md`](../quic-transport/user.md).
+- Start the new replica before you add it as a voter: the call waits until it
+  has caught up.
 
 ## The pattern every membership change follows
 
@@ -60,31 +62,41 @@ changes, each with a fresh `ConfigChangeID`.
 
 ## Add a voting member
 
-```go
-err := host.SyncRequestAddNodeWithIdentity(ctx, shardID,
-    replicaID, "node4.example.com:4001", identity, m.ConfigChangeID)
-```
-
-Then start the shard on the new node with `join = true` and an empty member
-map, anchored to the replicas it may take its first configuration from (the
-leader at least, or every member if leadership may move):
+Start the shard on the new node with `join = true` and an empty member map,
+anchored to the replicas it may take its first configuration from (the leader
+at least, or every member if leadership may move):
 
 ```go
 cfg.MemberIdentities = map[uint64]string{leaderReplicaID: leaderIdentity}
 err := newHost.StartShard(nil, true, createFn, cfg)
 ```
 
-Add first, then start. A node started with `join = true` before the cluster
-knows about it has nobody to catch up from.
+Then add it through the leader:
 
-**Growing a shard that has one voter** is how every shard of several nodes comes
-about: the add commits at once and the quorum
-becomes 2, so the shard commits nothing, not even a removal, until the new voter
-runs with the identity you committed and is reachable. When the shard has one
-voter, or cannot spare one, add the node as an observer, wait for its `Match`,
-then promote it, as in
-[Replace a replica](#replace-a-replica-learner-first-then-promote). An observer
-that was added with a wrong value can still be removed.
+```go
+err := host.SyncRequestAddNodeWithIdentity(ctx, shardID,
+    replicaID, "node4.example.com:4001", identity, m.ConfigChangeID)
+```
+
+Start first, then add. This is how every shard of several nodes comes about. The
+leader adds the replica as an observer, sends it the log in rounds, and makes it a
+voter when it has caught up. The call returns after that, so give `ctx` the time
+that a transfer of the shard's state takes.
+Until the replica is a voter it counts toward no quorum, so the shard goes on
+committing without it, also when it had one voter before.
+
+The call can end before the replica is a voter:
+
+| Error | Meaning |
+|---|---|
+| `*CatchUpError` (`ErrCatchUp`), `NoProgress` true | the replica stored nothing for an election timeout. It is not running, not reachable, or it runs with another identity than the one you committed |
+| `*CatchUpError`, `NoProgress` false | the replica takes the log, but its last round took an election timeout or longer: it is too slow for the load |
+| `ErrTimeout`, `ErrCanceled`, `*NotLeaderError`, `ErrAborted` | `ctx` ended, the leader changed or the shard stopped. When `MaybeApplied` is true, the change under way may still commit |
+
+Read the membership then. When it lists the replica under `Observers`, remove
+the cause, read `ConfigChangeID` again and make the same call again: it goes on
+from the observer. Or remove the replica with `SyncRequestRemoveNode`. A wrong
+address or identity cannot be corrected: remove the replica.
 
 The identity is required whenever the host has a transport. `RequestAddNode`
 without one returns `ErrMemberIdentityRequired`, and a joiner started without
@@ -121,8 +133,9 @@ observer or a witness that is listed in it with `*NonVotingRoleInMembersError`.
 
 ## Promote an observer to a voter
 
-Once the observer has caught up, add it again as a voting member with the same
-replica ID, address and identity:
+Add the running observer again as a voting member with the same replica ID,
+address and identity. The leader waits until it has caught up, as for a new
+voter, and then promotes it:
 
 ```go
 err := host.SyncRequestAddNodeWithIdentity(ctx, shardID,
@@ -134,6 +147,14 @@ can be elected leader, and serves linearizable reads. Do not restart it.
 `ShardInfo.IsObserver` on its host turns `false` when the change is applied
 there. Restarting it later with `IsObserver` still set is harmless; that bit is
 only consulted while the membership does not name the replica.
+
+The index guards the promotion until it is in the log. When another change
+commits while the leader waits, the call returns `*StaleConfigChangeError`: read
+the membership again and repeat the call.
+
+The identity must be the one the observer joined with; another one is refused
+with `ErrNodeAlreadyExists`. To use a server with another key, remove the
+observer and add the server under a new replica ID.
 
 A witness cannot be promoted; the add is refused with `ErrNodeAlreadyExists`.
 
@@ -152,17 +173,17 @@ on the leader's next tick, so the first call after a leader change can be empty.
 To swap a machine out without ever shrinking the voting set below what the
 shard needs:
 
-1. Add the new machine as an observer (`SyncRequestAddObserverWithIdentity`) and
-   start it with `join = true` and `IsObserver` set.
+1. Start the new machine with `join = true` and `IsObserver` set, and add it as
+   an observer (`SyncRequestAddObserverWithIdentity`).
 2. Poll the leader's `ShardInfo.Replicas` until the observer's `Match` reaches
    the leader's last log index.
 3. Promote it (the `AddNode` above), then remove the old replica, transferring
    leadership away first if the old replica leads.
 
-Each step is a separate change with a fresh `ConfigChangeID`. Skipping the wait
-in step 2 still works, since the observer is promoted in place and catches up
-as a voter, but until it has caught up it counts toward every quorum without
-holding the log.
+Each step is a separate change with a fresh `ConfigChangeID`. One
+`AddNode` for a running replica that is no member yet adds it as an observer,
+waits until it has caught up and promotes it. The separate steps let you watch
+the progress and choose the moment of the promotion.
 
 **On the same host.** A host has one key for all its shards, and removing a
 replica bans that key in the shard, so the steps above need another host or a new
@@ -315,9 +336,9 @@ policy.
 
 **`ErrInvalidOperation` on a propose or read**: you are talking to a witness.
 
-**A newly added node never catches up.** Check, in order: was it added before
-it was started with `join = true`; does its certificate SAN cover the address
-you advertised; does the identity you committed for it match the one it
+**`ErrCatchUp`, or a newly added node never catches up.** Check, in
+order: is the replica running, started with `join = true`; does its certificate
+SAN cover the address you advertised; does the identity you committed for it match the one it
 reports from `NodeIdentity()` (an `identity_mismatch` reason on the
 unauthorized-drop counter says it does not). `host.DiagRemotes(shardID)` on
 the leader shows whether it is replicating to the node at all.

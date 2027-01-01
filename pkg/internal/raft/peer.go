@@ -320,6 +320,9 @@ type Peer struct {
 	deferredTimeoutNow        proto.Message
 	hasDeferredTimeoutNow     bool
 	deferredTimeoutNowChecked bool
+
+	// catchUps receives the new servers to bring up to date (StartCatchUp).
+	catchUps catchUpInbox
 }
 
 // NewPeer creates a new Peer for the given shard configuration and log
@@ -753,6 +756,7 @@ func (p *Peer) Tick() {
 	}
 	p.replayDeferredTimeoutNow()
 	p.r.tickFunc(p.r)
+	p.tickCatchUps()
 	p.syncLeaderID()
 }
 

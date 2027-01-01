@@ -128,11 +128,10 @@ same path. To do it yourself, for a three-node cluster:
 3. On each node, call `NewHost` and record what `host.NodeIdentity()` returns.
 4. On node 1, found the shard: call `StartShard` with a member map that names
    node 1 alone. Wait for `host.ShardReadReady(shardID)` to report `ready`.
-5. On node 2, start the shard with `join = true` and `IsObserver` set, and with
-   node 1's identity in `MemberIdentities`.
-6. On the leader, add node 2 as an observer, wait until its `Match` has reached
-   the leader's last log index, and promote it
-   ([Promote an observer to a voter](../membership-changes/user.md#promote-an-observer-to-a-voter)).
+5. On node 2, start the shard with `join = true` and with node 1's identity in
+   `MemberIdentities`. Start it before the add: the leader has to catch it up.
+6. On the leader, add node 2 with `SyncRequestAddNodeWithIdentity`. The call adds
+   it as an observer, waits until it has caught up and promotes it to a voter.
 7. Do steps 5 and 6 for node 3, whose `MemberIdentities` names nodes 1 and 2.
 
 Found the shard on a host with a transport, so that the shard records node 1's
@@ -174,7 +173,6 @@ On node 2, with its own `hostCfg` and the same shard settings:
 shardCfg := config.Config{
     ShardID:          100,
     ReplicaID:        2,
-    IsObserver:       true,
     MemberIdentities: map[uint64]string{1: node1Identity},
 }
 if err := host.StartShard(nil, true, sm.NewCreateFunc(newStore), shardCfg); err != nil {
@@ -182,20 +180,11 @@ if err := host.StartShard(nil, true, sm.NewCreateFunc(newStore), shardCfg); err 
 }
 ```
 
-On the leader, the add, and the promotion once node 2 has caught up:
+Then one call on the leader, which returns once node 2 is a voter:
 
 ```go
 m, err := host.SyncGetShardMembership(ctx, 100)
 if err != nil {
-    return err
-}
-if err := host.SyncRequestAddObserverWithIdentity(ctx, 100, 2,
-    "node2.example.com:63100", node2Identity, m.ConfigChangeID,
-    quicraft.WithBoundConfigChangeIndex()); err != nil {
-    return err
-}
-// Wait: ShardInfo(100).Replicas lists replica 2 with a Match at the last index.
-if m, err = host.SyncGetShardMembership(ctx, 100); err != nil {
     return err
 }
 err = host.SyncRequestAddNodeWithIdentity(ctx, 100, 2,
@@ -203,13 +192,16 @@ err = host.SyncRequestAddNodeWithIdentity(ctx, 100, 2,
     quicraft.WithBoundConfigChangeIndex())
 ```
 
+`ErrCatchUp` means that node 2 did not catch up in time. It is an observer then,
+and the shard goes on without its vote. Check that node 2 runs and is reachable,
+read the membership again, because the first call moved `ConfigChangeID` on, and
+repeat the add: it goes on from the observer.
+
 **Name only the founder in the founding map.** The initial membership,
 identities, witness policy and session limits are committed as the shard's first
 log entry, which the founder writes. The other nodes learn them from the log.
-Planned (#1463): a first
-start whose founding map names more than one voter is refused with
-`*MultipleFoundersError`, and the call that adds a voter does the observer step, the wait and the promotion
-itself.
+Planned (#1463): a first start whose founding map names more than one voter is
+refused with `*MultipleFoundersError`.
 
 `DeploymentID` keeps clusters from talking to each other by accident. It is not a
 security boundary; give each cluster its own CA for that.
@@ -246,7 +238,7 @@ entry of its own term, gets `ErrRejected`: retry it.
 
 | Task | Call |
 |---|---|
-| add a voter | `SyncRequestAddNodeWithIdentity` |
+| add a voter, which must be running | `SyncRequestAddNodeWithIdentity` |
 | add an observer (replicates, does not vote) | `SyncRequestAddObserverWithIdentity` |
 | add a witness (votes, stores no data) | `SyncRequestAddWitnessWithIdentity` |
 | promote an observer to voter | `SyncRequestAddNodeWithIdentity` with the same replica ID, address and identity |
@@ -262,7 +254,10 @@ Each `Sync*` call has an async `Request*` form returning a `*RequestState`.
    `Config.MemberIdentities` must name at least one existing replica (the
    anchor), which is who it will accept the shard's state from. Naming the
    current leader, or every member, is safest.
-2. On the leader, add it with the matching `...WithIdentity` call.
+2. On the leader, add it with the matching `...WithIdentity` call. The add of a
+   voter returns once the replica has caught up and votes, or with
+   `*CatchUpError` while it is still an observer; see
+   [add a voting member](../membership-changes/user.md#add-a-voting-member).
 3. `host.IsShardJoining(shardID)` on the new node turns false once it has
    received its first snapshot. A joiner that catches up from the log without a
    snapshot keeps reporting true, so do not wait on it alone: check the replica's

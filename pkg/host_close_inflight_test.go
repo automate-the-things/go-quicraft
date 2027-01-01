@@ -42,6 +42,8 @@ func startLostQuorumShard(t *testing.T, h *Host) *engine.Node {
 
 	addCtx, addCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer addCancel()
+	// The add completes once replica 2 has caught up, so it answers until then.
+	stopReplica2 := standInReplica(t, h, 1, 2)
 	rs, err := h.RequestAddNode(addCtx, 1, 2, "127.0.0.1:9999", 0)
 	if err != nil {
 		t.Fatalf("RequestAddNode: %v", err)
@@ -54,6 +56,7 @@ func startLostQuorumShard(t *testing.T, h *Host) *engine.Node {
 	case <-addCtx.Done():
 		t.Fatal("RequestAddNode did not complete")
 	}
+	stopReplica2()
 	rs.Release()
 	// deliverProposal completes the result before it decrements pendingOps,
 	// so wait for the membership operation's count to drain before the
@@ -65,11 +68,14 @@ func startLostQuorumShard(t *testing.T, h *Host) *engine.Node {
 		}
 		time.Sleep(time.Millisecond)
 	}
-	// The snapshot that lists replica 2 was taken after the add applied, so the
-	// last index read from it or from a later one counts the add.
+	// The snapshot that lists replica 2 as a voter was taken after the add
+	// applied, so the last index read from it or from a later one counts the add.
 	node := h.engine.GetNode(1)
-	if !waitUntil(10*time.Second, func() bool { return len(node.ReplicaProgress()) == 1 }) {
-		t.Fatalf("replica progress = %v, want replica 2 only", node.ReplicaProgress())
+	if !waitUntil(10*time.Second, func() bool {
+		progress := node.ReplicaProgress()
+		return len(progress) == 1 && !progress[0].IsObserver
+	}) {
+		t.Fatalf("replica progress = %v, want the voter 2 only", node.ReplicaProgress())
 	}
 	return node
 }

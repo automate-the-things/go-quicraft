@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1227,6 +1228,24 @@ func (c *dbTestCluster) startOnDiskShard(shardID uint64) []*dbOnDiskSMTracker {
 	return trackers
 }
 
+// startJoiner starts replicaID of shardID on a host of its own, in join mode.
+// An add of a voter returns once the new replica has caught up and votes, so
+// the replica runs before the add names it. The caller closes the host.
+func (c *dbTestCluster) startJoiner(t *testing.T, shardID, replicaID uint64) *dragonboat.NodeHost {
+	t.Helper()
+	nh, err := dragonboat.NewNodeHostWithOptions(dbTestNodeHostConfig(t, kernelAddr, c.pki.leaf(t)),
+		quicraft.WithMemoryLogDB(), quicraft.WithoutEncryption())
+	if err != nil {
+		t.Fatalf("NewNodeHostWithOptions for replica %d failed: %v", replicaID, err)
+	}
+	createFn, _ := dbKVCreateFunc()
+	if err := nh.StartReplica(nil, true, createFn, c.shardConfig(shardID, replicaID)); err != nil {
+		nh.Close()
+		t.Fatalf("StartReplica(join) of replica %d failed: %v", replicaID, err)
+	}
+	return nh
+}
+
 // close shuts down all hosts in the cluster.
 //
 // NodeHost.Close returns nothing: the dragonboat API it mirrors has a void
@@ -1864,7 +1883,10 @@ func (e *membershipConflictError) Error() string {
 //
 // For an add, the replica ID must be present in exactly the requested role at
 // exactly the requested address; found in any other role, or at any other
-// address, it is a conflict. Peer.validateAddNode answers "already exists"
+// address, it is a conflict. The exception is a voter requested and a
+// non-voting member found at the requested address: the add of a voter passes
+// through that state, so the change has not landed yet and the next attempt
+// goes on from there. Peer.validateAddNode answers "already exists"
 // from the replica ID alone, so "already exists" is also what a genuine
 // replica-ID collision looks like, and confirming the ID without the address
 // would turn that membership bug into a green test. For a delete, the replica
@@ -1878,6 +1900,9 @@ func (cc configChange) landed(m *dragonboat.Membership) (bool, error) {
 		return role == roleNone, nil
 	}
 	if role == roleNone {
+		return false, nil
+	}
+	if cc.kind == addReplica && role == roleNonVoting && addr == cc.addr {
 		return false, nil
 	}
 	if role != want || addr != cc.addr {
@@ -1958,7 +1983,9 @@ func configChangeMaybeSubmitted(err error) bool {
 // producer is raft.ErrPendingConfigChange, which Host.translateProposalError
 // maps and documents as retryable -- nothing entered the log, so re-proposing
 // once the pending change commits, or a new leader has committed an entry of
-// its term, succeeds. It is NOT retried by the proposal
+// its term, succeeds. An add of a voter the leader gave up on
+// (quicraft.ErrCatchUp) reads the same, and a second add goes on with the
+// replica, which is a non-voting member by then. It is NOT retried by the proposal
 // helpers, where ErrRejected is also what an expired session maps to.
 //
 // ErrStaleConfigChange, "already exists" and "not found" are deliberately
@@ -2013,6 +2040,21 @@ func driveConfigChange(
 	attempt func(context.Context) error,
 	readMembership func(context.Context) (*dragonboat.Membership, error),
 ) error {
+	return driveOrderedConfigChange(cc, budget,
+		func(ctx context.Context, _ configChange) error { return attempt(ctx) }, readMembership)
+}
+
+// driveOrderedConfigChange is driveConfigChange for an attempt that submits
+// the change it is given. That is cc, with one difference: when an attempt left
+// the new voter a non-voting member, its join moved the configuration on, and
+// the next attempt names the index the membership read returns. An index that
+// is stale at the first attempt is refused and stays refused.
+func driveOrderedConfigChange(
+	cc configChange,
+	budget time.Duration,
+	attempt func(context.Context, configChange) error,
+	readMembership func(context.Context) (*dragonboat.Membership, error),
+) error {
 	deadline := time.Now().Add(budget)
 	retry := time.NewTicker(leaderRetryInterval)
 	defer retry.Stop()
@@ -2020,6 +2062,7 @@ func driveConfigChange(
 	defer expiry.Stop()
 
 	submitted := false
+	joined := false // an attempt ended with the new voter a non-voting member
 	lastErr := errNoLeaderObserved
 
 	for {
@@ -2028,7 +2071,7 @@ func driveConfigChange(
 			return &configChangeExhaustedError{change: cc, budget: budget, last: lastErr}
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), min(remaining, defaultTimeout))
-		err := attempt(ctx)
+		err := attempt(ctx, cc)
 		cancel()
 		if err == nil {
 			return nil
@@ -2040,15 +2083,23 @@ func driveConfigChange(
 		if configChangeMaybeSubmitted(err) {
 			submitted = true
 		}
+		// Not a submission: the leader says that it appended no promotion, and
+		// a voter found after that is not this change.
+		if errors.Is(err, quicraft.ErrCatchUp) {
+			joined = true
+		}
 
-		if submitted {
-			landed, conflict, readErr := observeConfigChange(cc, deadline, readMembership)
+		moved := false
+		if submitted || joined {
+			next, landed, conflict, readErr := observeConfigChange(cc, deadline, readMembership)
 			if conflict != nil {
 				return &configChangeFailedError{change: cc, err: conflict}
 			}
-			if landed {
+			if landed && submitted {
 				return nil
 			}
+			moved = next != cc
+			cc = next
 			// A read that failed transiently is not evidence either way, so
 			// a refusal it was meant to check is not final yet: ask again.
 			if readErr != nil {
@@ -2056,7 +2107,9 @@ func driveConfigChange(
 			}
 		}
 
-		if !configChangeRetryable(err) {
+		// An attempt made after a failed read still named the old index.
+		staleByJoin := moved && errors.Is(err, quicraft.ErrStaleConfigChange)
+		if !staleByJoin && !configChangeRetryable(err) {
 			return &configChangeFailedError{change: cc, err: err}
 		}
 		lastErr = err
@@ -2069,22 +2122,80 @@ func driveConfigChange(
 }
 
 // observeConfigChange takes one linearizable membership read and asks whether
-// cc has landed in it. A read that fails is reported as readErr rather than
-// as an answer.
+// cc has landed in it. next is the change the next attempt submits: cc, at the
+// current index when it is an ordered add of a voter that has joined as a
+// non-voting member. A read that fails is reported as readErr rather than as an
+// answer.
 func observeConfigChange(
 	cc configChange,
 	deadline time.Time,
 	readMembership func(context.Context) (*dragonboat.Membership, error),
-) (landed bool, conflict, readErr error) {
+) (next configChange, landed bool, conflict, readErr error) {
 	ctx, cancel := context.WithTimeout(context.Background(), max(min(time.Until(deadline), defaultTimeout), minLeaderAttempt))
 	defer cancel()
 
 	m, err := readMembership(ctx)
 	if err != nil {
-		return false, nil, err
+		return cc, false, nil, err
+	}
+	next = cc
+	role, addr := roleOf(m, cc.replicaID)
+	if cc.kind == addReplica && cc.configChangeID != 0 && role == roleNonVoting && addr == cc.addr {
+		next.configChangeID = m.ConfigChangeID
 	}
 	landed, conflict = cc.landed(m)
-	return landed, conflict, nil
+	return next, landed, conflict, nil
+}
+
+// TestIntegration_DB_ConfigChangeRetry_OrderedVoterAddNamesTheMovedIndex: the
+// first attempt of an ordered add makes the replica a non-voting member and
+// goes no further, so the second one names the index that the join moved on to.
+// An index that is stale from the start is refused at the first attempt.
+func TestIntegration_DB_ConfigChangeRetry_OrderedVoterAddNamesTheMovedIndex(t *testing.T) {
+	const first, moved = 4, 5
+	add := addTen()
+	add.configChangeID = first
+	joined := &dragonboat.Membership{
+		ConfigChangeID: moved,
+		NonVotings:     map[uint64]dragonboat.Target{add.replicaID: add.addr},
+	}
+	gaveUp := errors.Join(dragonboat.ErrRejected, quicraft.ErrCatchUp)
+	for _, tc := range []struct {
+		name     string
+		answers  []error
+		readFail int // reads that fail before one succeeds
+		want     []uint64
+		wantErr  error
+	}{
+		{"catch-up gave up", []error{gaveUp, nil}, 0, []uint64{first, moved}, nil},
+		{"interrupted", []error{dragonboat.ErrTimeout, nil}, 0, []uint64{first, moved}, nil},
+		{"membership not read at first", []error{gaveUp, quicraft.ErrStaleConfigChange, nil}, 1, []uint64{first, first, moved}, nil},
+		{"stale from the start", []error{quicraft.ErrStaleConfigChange}, 0, []uint64{first}, quicraft.ErrStaleConfigChange},
+		{"stale again", []error{gaveUp, quicraft.ErrStaleConfigChange}, 0, []uint64{first, moved}, quicraft.ErrStaleConfigChange},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var got []uint64
+			reads := 0
+			err := driveOrderedConfigChange(add, helperBudget, func(_ context.Context, cc configChange) error {
+				got = append(got, cc.configChangeID)
+				if len(got) > len(tc.answers) {
+					return errors.New("an attempt too many")
+				}
+				return tc.answers[len(got)-1]
+			}, func(context.Context) (*dragonboat.Membership, error) {
+				if reads++; reads <= tc.readFail {
+					return nil, errNoLeaderObserved
+				}
+				return joined, nil
+			})
+			if !errors.Is(err, tc.wantErr) || (err == nil) != (tc.wantErr == nil) {
+				t.Fatalf("the add = %v, want %v", err, tc.wantErr)
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("the attempts named the indexes %v, want %v", got, tc.want)
+			}
+		})
+	}
 }
 
 // leaderResolver names the replica leading shardID at the moment of the
@@ -2099,14 +2210,14 @@ type leaderResolver func(shardID uint64) (*dragonboat.NodeHost, int)
 // point of use; a moment with no leader is errNoLeaderObserved, which the
 // loop treats as "ask again" and never as a submission.
 func configChangeVia(resolve leaderResolver, cc configChange, budget time.Duration) error {
-	attempt := func(ctx context.Context) error {
+	attempt := func(ctx context.Context, cc configChange) error {
 		nh, _ := resolve(cc.shardID)
 		if nh == nil {
 			return errNoLeaderObserved
 		}
 		return configChangeSubmitters[cc.kind](ctx, nh, cc)
 	}
-	return driveConfigChange(cc, budget, attempt, membershipReaderVia(resolve, cc.shardID))
+	return driveOrderedConfigChange(cc, budget, attempt, membershipReaderVia(resolve, cc.shardID))
 }
 
 // tryConfigChangeToLeader is configChangeVia over the cluster's own leader

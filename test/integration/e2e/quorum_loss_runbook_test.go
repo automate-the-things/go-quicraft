@@ -461,7 +461,6 @@ func runQuorumLossRunbook(t *testing.T, sc runbookScenario) {
 			t.Fatalf("SyncRemoveData on survivor node[%d]: %v", idx, err)
 		}
 		newID := restoreID + uint64(k+1)
-		syncAddNode(t, cluster, shardID, newID, cluster.addrs[idx], h.NodeIdentity(), membershipTimeout)
 		identities[newID] = h.NodeIdentity()
 		createFn, tracker := kvCreateFunc()
 		scfg := testShardConfig(shardID, newID)
@@ -469,6 +468,7 @@ func runQuorumLossRunbook(t *testing.T, sc runbookScenario) {
 		if err := h.StartShard(nil, true, createFn, scfg); err != nil {
 			t.Fatalf("StartShard(join) of replica %d on node[%d]: %v", newID, idx, err)
 		}
+		syncAddNode(t, cluster, shardID, newID, cluster.addrs[idx], h.NodeIdentity(), membershipTimeout)
 		cluster.hostsMu.Lock()
 		cluster.trackers[idx] = tracker
 		cluster.hostsMu.Unlock()

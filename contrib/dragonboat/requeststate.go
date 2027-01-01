@@ -234,6 +234,9 @@ var resultCodeMappings = [...]resultCodeMapping{
 	{quicraft.ErrDuplicateMemberAddress, RequestRejected},
 	{quicraft.ErrDuplicateMemberIdentity, RequestRejected},
 	{quicraft.ErrMemberIdentityRequired, RequestRejected},
+	// The leader gave up on a new voter before its promotion entered the
+	// log; the same request ends the same way until the replica runs.
+	{quicraft.ErrCatchUp, RequestRejected},
 	// Leader-unavailable / shard-not-ready failures. Dragonboat documents
 	// Dropped() as "the leader is unavailable or not ready yet ... can
 	// usually be retried", which is exactly what these report; mapping them

@@ -386,9 +386,42 @@ func TestRetry_PendingConfigChangeIsRetried(t *testing.T) {
 	}
 }
 
+// TestDriveVoterAdd_CatchUpThatGaveUpIsRetried: a new voter that started slowly
+// is an observer after the first attempt, and the second one completes the add
+// of the same replica. A real refusal ends at the first attempt, and so does
+// every other membership change that reports a catch-up.
+func TestDriveVoterAdd_CatchUpThatGaveUpIsRetried(t *testing.T) {
+	const addr = "127.0.0.1:59436"
+	gaveUp := &quicraft.CatchUpError{ShardID: 1, ReplicaID: 11, NoProgress: true}
+	observer := &quicraft.Membership{Observers: map[uint64]string{11: addr}}
+	for _, tc := range []struct {
+		name    string
+		drive   func(string, time.Duration, func(context.Context) error, func(context.Context) (*quicraft.Membership, error), membership.Confirm) error
+		first   error
+		calls   int
+		wantErr error
+	}{
+		{"gave up", membership.DriveVoterAdd, gaveUp, 2, nil},
+		{"refused", membership.DriveVoterAdd, quicraft.ErrNodeRemoved, 1, quicraft.ErrNodeRemoved},
+		{"another change", membership.Drive, gaveUp, 1, quicraft.ErrCatchUp},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			err := tc.drive("add", 2*time.Second, scriptedAttempt(&calls, tc.first, nil),
+				fixedMembership(observer), membership.PromoteNodeLanded(11, addr))
+			if !errors.Is(err, tc.wantErr) || (err == nil) != (tc.wantErr == nil) {
+				t.Fatalf("the change = %v, want %v", err, tc.wantErr)
+			}
+			if calls != tc.calls {
+				t.Errorf("attempts = %d, want %d", calls, tc.calls)
+			}
+		})
+	}
+}
+
 // TestRetry_SuccessNeedsNoRead: an attempt that returns nil ends the loop
-// without a read. A second voter added to a one-voter shard leaves no quorum for
-// a read until the caller starts that voter, after Drive returned.
+// without a read. A witness added to a one-voter shard leaves no quorum for a
+// read until the caller starts that witness, after Drive returned.
 func TestRetry_SuccessNeedsNoRead(t *testing.T) {
 	calls, reads := 0, 0
 	read := func(context.Context) (*quicraft.Membership, error) {

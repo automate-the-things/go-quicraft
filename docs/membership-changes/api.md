@@ -28,7 +28,8 @@ configuration is refused with `*StaleConfigChangeError`; 0 skips the check,
 unless an add passes `WithBoundConfigChangeIndex()`. The Host makes the check
 when it takes the request, and the leader repeats it right before the change
 enters the log. `Sync*` forms block until the change commits. A context without a deadline is
-bounded by the host's 5-minute pending-request backstop.
+bounded by the host's 5-minute pending-request backstop, and by one hour for an
+`AddNode`.
 
 ### Capability: add a voting member
 
@@ -57,7 +58,30 @@ unless the configuration already holds an identity for the replica (a role
 change such as promotion). The identity-less forms exist for transportless
 hosts.
 
-`AddNode` on an existing observer promotes it to a voter in place.
+The new replica must be running, started with `join = true`. The leader adds it
+as an observer, sends it the log in ten rounds and then promotes it to a voter
+(Raft thesis 4.2.1). Each round ends when the replica has stored what was in the
+leader's log when the round began; the promotion needs a last round shorter than
+an election timeout. The call completes when the promotion has committed, and
+`ctx` bounds all of it, also after `RequestAddNode` has returned. `AddNode` on
+an existing observer goes on from there and promotes it in place.
+
+The `configChangeIndex` guards the first change of the call. For a replica that
+is no member that is the add of the observer, and the promotion follows whatever
+has committed since. For an existing observer it is the promotion: a change that
+commits during the catch-up ends the call with `*StaleConfigChangeError`, and
+the replica stays an observer.
+
+An observer is promoted under the identity it joined with. An `identity` that
+differs is refused with `ErrNodeAlreadyExists`; an empty one keeps the committed
+identity. A server with another key is another member: remove the observer and add
+the server under a new replica ID.
+
+The leader gives up with `*CatchUpError` when the replica stores
+nothing for an election timeout and no snapshot is on its way to it
+(`NoProgress` true), or when the last round takes an election timeout or longer.
+The replica then stays an observer, as it does when `ctx` ends or the leader
+changes before the promotion is in the log. Call again to go on, or remove it.
 
 A shard that has had no config change reports `ConfigChangeID` 0. Pass
 `WithBoundConfigChangeIndex()` with every add, so that the first one is guarded
@@ -90,7 +114,7 @@ The leader reports the new member's catch-up through `Host.ShardInfo`:
 `ShardInfo.Replicas` holds a `ReplicaProgress` for every remote member it
 tracks, observers and witnesses included, and `ReplicaProgress.Role` is one of
 `ReplicaRoleVoter`, `ReplicaRoleObserver` or `ReplicaRoleWitness`. An embedder
-replacing a replica by learner-then-promote waits for the observer's `Match` to
+replacing a replica by learner-then-promote can watch the observer's `Match`
 reach the leader's index before the promoting `AddNode`. `Replicas` is empty on
 a follower, on a paused replica, on a failed one, on one held on a log write the
 sealed barrier refused, and for the first call on a shard; the full type is in
@@ -221,7 +245,9 @@ may still commit. Re-read the membership with `SyncGetShardMembership` before
 proposing again; a retry against a configuration the change already altered is
 refused with `*StaleConfigChangeError` when it carries the old
 `configChangeIndex`. A refusal from the table below is definite (nothing
-entered the log) and is never wrapped. `ErrRejected` is delivered through the
+entered the log) and is never wrapped, except that an `AddNode` may have added
+the replica as an observer before it (`ErrCatchUp` always means that).
+`ErrRejected` and `ErrCatchUp` are delivered through the
 `*RequestState` rather than returned by the call; `*StaleConfigChangeError` can
 arrive either way, because the leader checks the index again.
 
@@ -229,13 +255,14 @@ arrive either way, because the leader checks the index again.
 |---|---|
 | `*StaleConfigChangeError` (`ErrStaleConfigChange`) | the `configChangeIndex` did not match; another change landed first. Re-read `Membership.ConfigChangeID` and retry. An add bound at index 0 that reaches Raft after this replica lost the leadership matches `ErrStaleConfigChange` only, not the type. |
 | `ErrRejected` | another config change is still uncommitted, or the leader has not committed an entry of its term yet. Retry once the change commits, or after `OnLeaderReady`. |
+| `*CatchUpError` (`ErrCatchUp`) | the leader gave up on the replica an `AddNode` names, which is an observer now. `NoProgress`: it is not running or not reachable; otherwise it is too slow for the load. Not temporary: remove the cause, then call again |
 | `ErrTransferInProgress` | a leadership transfer is running. It is temporary; retry. |
 | `ErrMemberIdentityRequired` | an add without a node identity on a host with a transport |
 | `ErrRemovedMemberIdentity` | the add binds an identity this shard has removed, under any replica ID; see `Membership.RemovedIdentities` |
 | `ErrDuplicateMemberAddress` | the add names a new replica at an address another active member holds |
 | `ErrDuplicateMemberIdentity` | the add binds an identity another active member holds |
 | `ErrSharedPeerCertificate` / `*SharedPeerCertificateError` | this host's own certificate also covers the added replica's host |
-| `ErrNodeAlreadyExists` | the add targets an existing member: `AddNode` on a voter or a witness (a witness cannot be promoted), an observer or witness add on any member |
+| `ErrNodeAlreadyExists` | the add targets an existing member: `AddNode` on a voter or a witness (a witness cannot be promoted), or on an observer that joined with another identity; an observer or witness add on any member |
 | `ErrNodeRemoved` | the replica ID was removed from this shard; IDs are never reused |
 | `ErrNodeNotFound` | a removal targets a replica that is not a member |
 | `ErrRemoveLastFullReplica`, `ErrRemoveLastVoter` | the removal would leave the shard unable to elect |

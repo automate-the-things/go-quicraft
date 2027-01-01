@@ -159,9 +159,7 @@ func TestSyncRequestRemoveNode_ContextEndsUncommittedWait(t *testing.T) {
 
 			setupCtx, setupCancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer setupCancel()
-			if err := h.SyncRequestAddNode(setupCtx, 1, 4, "127.0.0.1:6001", 0); err != nil {
-				t.Fatalf("SyncRequestAddNode: %v", err)
-			}
+			addAbsentVoter(setupCtx, t, h, 1, 4, "127.0.0.1:6001")
 			// Read locally: the shard has no quorum.
 			members, err := h.ShardMembership(1)
 			if err != nil {

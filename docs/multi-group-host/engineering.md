@@ -254,7 +254,7 @@ identity:
 2. Remove it (`RequestRemoveNode` or `SyncRequestRemoveNode`) and wait for the
    change to commit.
 3. `RemoveData` on its host, which retires the replica ID.
-4. Re-add it under a **new replica ID** with
+4. Start it under a **new replica ID** with `join=true` and add it with
    `RequestAddNodeWithIdentity`. The removal tombstones the node's identity as
    well, so it also needs a **new keypair** (certificate and key); its old
    identity is refused with `ErrRemovedMemberIdentity`.
@@ -718,52 +718,55 @@ Procedure:
 6. **Add the other replicas back with new IDs, one at a time.** On each
    survivor's host, and only once step 5 has confirmed that the artifact's
    header index covers the exporter's committed boundary, remove the old replica's data (`SyncRemoveData` with its old
-   replica ID). Add it through the leader with `SyncRequestAddNodeWithIdentity`
-   under a replica ID the shard has never used, start it with
+   replica ID). Start it under a replica ID the shard has never used with
    `StartShard(nil, true, create, cfg)`, where `cfg.MemberIdentities` names the
-   identity of every replica already a member plus the new one, and wait until its membership lists
-   the new member before adding the next. Each catches up from the restored
-   replica. Replacements for the lost hosts are added the same way. The joiner's
+   identity of every replica already a member plus the new one. Then add it
+   through the leader with `SyncRequestAddNodeWithIdentity`, which returns once
+   it has caught up from the restored replica and is a voter, and wait until its
+   membership lists the new member before adding the next. Replacements for the
+   lost hosts are added the same way. The joiner's
    `cfg.ReplicaID` is the new replica ID. `rejoinReplica` in
    `pkg/host_rejoin_example_test.go`, which
-   `TestRejoinExample_AddsTheJoinerUnderItsNewReplicaID` runs, makes the same add
-   and start. `TestRejoinExample_StartsTheJoinerWhenTheAddMayHaveCommitted` runs
-   it with an add that returns `ErrTimeout` and commits afterwards: the joiner
-   starts, the add's error is returned, and a proposal that needs both members
+   `TestRejoinExample_AddsTheJoinerUnderItsNewReplicaID` runs, makes the same start
+   and add. `TestRejoinExample_StartsTheJoinerWhenTheAddMayHaveCommitted` runs
+   it with an add that returns `ErrTimeout` and whose first change commits
+   afterwards: the joiner is running, the add's error is returned, the add made
+   again makes the joiner a voter, and a proposal that needs both members
    commits:
 
    ```go
    members[9] = joiner.NodeIdentity() // members: replica ID -> identity of every member
-   addErr := leader.SyncRequestAddNodeWithIdentity(ctx, shardID, 9, joinerAddr, members[9], 0)
-   if addErr != nil && !quicraft.MaybeApplied(addErr) {
-       return addErr // refused: this call changed nothing
-   }
-   // The add committed, or it may have: start the joiner in both cases.
    cfg.ReplicaID = 9
    cfg.MemberIdentities = maps.Clone(members)
+   // Start the joiner first: the add waits until it has caught up.
    if err := joiner.StartShard(nil, true, create, cfg); err != nil {
-       return errors.Join(err, addErr)
+       return err
    }
-   return addErr // not nil: reconcile the membership before any other add
+   // Not nil: leave the joiner running, read the membership, and make this
+   // call again unless replica 9 is a voter.
+   return leader.SyncRequestAddNodeWithIdentity(ctx, shardID, 9, joinerAddr, members[9], 0)
    ```
 
-   When `MaybeApplied` is true for the add's error, the add may have committed or
-   may still commit. If it did, the restored replica needs the joiner for quorum,
-   and until the joiner runs even `SyncGetShardMembership` can time out. So start
-   the joiner first, with the replica ID, address and identity of the add. Then
-   call `SyncGetShardMembership` on the leader, with a new context, until it
-   answers. If `Nodes` lists the joiner, the add is done. If not, repeat the same
-   add, with the same replica ID, address and identity, and leave the joiner
-   running; `ErrNodeAlreadyExists` then means the first add has committed, so
-   read the membership again. Do not add another replica until `Nodes` lists
-   this one.
+   When the add returns an error, the joiner can be no member, an observer or,
+   if `MaybeApplied` is true for the error, a voter. Leave it running: once it is
+   a voter, the restored replica needs it for quorum. Call
+   `SyncGetShardMembership` on the leader, with a new context, until it answers.
+   If `Nodes` lists the joiner, the add is done. If not, repeat the same add,
+   with the same replica ID, address and identity: it goes on from an observer.
+   `ErrNodeAlreadyExists` does not prove that the joiner is a voter: an observer
+   that joined with another identity and a witness get it too. Read the
+   membership again and check the joiner's role, address and identity. It is done
+   only when `Nodes` lists the replica ID at the joiner's address and
+   `Identities` has the joiner's identity for it. `ErrCatchUp` means that the
+   joiner did not catch up: check that it runs and is reachable first. Do not add
+   another replica until `Nodes` lists this one.
 
    Open each closed host again with `NewHost` before `SyncRemoveData`, which a
    closed host refuses with `ErrClosed`. If step 2.1 used a network block, lift
-   it only after that host's old data is removed. Once the first add commits, the
-   shard needs both replicas for quorum, so start the joiner at once. If you are
-   interrupted before that start, start the same new replica ID; do not add
-   another one and do not remove data.
+   it only after that host's old data is removed. Once the first add returns nil,
+   the shard needs both replicas for quorum, so keep the joiner running. If you
+   are interrupted, go on with the same new replica ID; do not add another one
+   and do not remove data.
 
 `TestE2E_QuorumLossRunbook` (`test/integration/e2e`) walks these steps on a
 five-replica shard left with one survivor and with two. It reads `K` before the

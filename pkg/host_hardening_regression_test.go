@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
+	"github.com/jeremyhahn/go-quicraft/pkg/internal/engine"
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
 )
 
@@ -88,6 +89,79 @@ func failAddBeforeItsEntry(t *testing.T, h *Host, replicaID uint64, addr string,
 	}
 	if _, resultErr := rs.Result(); !errors.Is(resultErr, ErrNotLeader) {
 		t.Fatalf("the failed request = %v, want ErrNotLeader", resultErr)
+	}
+}
+
+// TestRequestConfigChange_LoggedPromotionKeepsItsAddress fails the request for
+// a promotion whose entry is in the log. The entry can still commit, so the
+// address it gives the observer stays.
+func TestRequestConfigChange_LoggedPromotionKeepsItsAddress(t *testing.T) {
+	const observerID = uint64(3)
+	const observerAddr = "127.0.0.1:7002"
+	const promotedAddr = "127.0.0.1:7099"
+
+	h := startSingleVoterShard(t)
+	seedCtx, seedCancel := context.WithTimeout(context.Background(), addVoterWait)
+	defer seedCancel()
+	// Replica 3 joins as an observer first, while an add still commits.
+	if err := h.SyncRequestAddObserver(seedCtx, 1, observerID, observerAddr, 0); err != nil {
+		t.Fatalf("SyncRequestAddObserver: %v", err)
+	}
+	addAbsentVoter(seedCtx, t, h, 1, 2, "127.0.0.1:7001")
+
+	// The observer acknowledges everything that is committed, so the leader
+	// finds it caught up and appends its promotion. That entry cannot commit:
+	// it needs both voters, and replica 2 does not run.
+	standInReplica(t, h, 1, observerID)
+	ctx, cancel := context.WithTimeout(context.Background(), addVoterWait)
+	defer cancel()
+	node := h.engine.GetNode(1)
+	rs := requestPromotionInLog(ctx, t, h, node, observerID, promotedAddr)
+	defer rs.Release()
+	_, last := node.LogReader().IndexRange()
+	if committed := node.CommittedIndex(); committed >= last {
+		t.Fatalf("the promotion at index %d is committed (index %d)", last, committed)
+	}
+	ns := testLoadNode(h, 1)
+	if !waitUntil(addressOwnerWait, func() bool { return ns.loggedCount.Load() == 1 }) {
+		t.Fatal("the entry of the promotion was never followed")
+	}
+	requireAddress(t, h, observerID, promotedAddr, "with the promotion in the log")
+
+	h.failPendingRequests(ns, &NotLeaderError{ShardID: 1})
+	if _, resultErr := rs.Result(); resultErr == nil {
+		t.Fatal("the promotion succeeded, want the failure of a deposed leader")
+	}
+	requireAddress(t, h, observerID, promotedAddr, "after the request failed")
+}
+
+// requestPromotionInLog asks for the promotion of replicaID, an observer of
+// node's shard, to a voter at addr and returns the request once its entry is
+// the last one in the log.
+func requestPromotionInLog(ctx context.Context, t *testing.T, h *Host, node *engine.Node, replicaID uint64, addr string) *RequestState {
+	t.Helper()
+	for {
+		rs, err := h.RequestAddNode(ctx, node.ShardID(), replicaID, addr, 0)
+		if err != nil {
+			t.Fatalf("RequestAddNode: %v", err)
+		}
+		for ended := false; !ended; {
+			_, last := node.LogReader().IndexRange()
+			entries, err := node.LogReader().GetRangeCopy(last, last+1, 1<<20)
+			if err == nil && len(entries) == 1 && entries[0].Key == rs.key {
+				return rs
+			}
+			select {
+			case res := <-rs.ResultC():
+				// The ticks of a loaded machine can outrun the stand-in.
+				if !errors.Is(res.Err, ErrCatchUp) {
+					t.Fatalf("the promotion ended before it was in the log: %v", res.Err)
+				}
+				ended = true
+			case <-time.After(time.Millisecond):
+			}
+		}
+		rs.Release()
 	}
 }
 

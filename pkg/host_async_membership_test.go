@@ -182,6 +182,9 @@ func TestAsyncMembership_CompletesWithTheSyncEffect(t *testing.T) {
 			results := make(map[uint64]*Membership, 2)
 			for _, sid := range []uint64{asyncShard, syncShard} {
 				startAsyncMembershipShard(t, h, sid)
+				if tc.name == "AddNode" {
+					standInReplica(t, h, sid, tc.replica)
+				}
 				if tc.setup != nil {
 					if err := tc.setup(ctx, h, sid); err != nil {
 						t.Fatalf("setup on shard %d: %v", sid, err)
