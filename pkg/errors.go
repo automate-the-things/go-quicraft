@@ -668,15 +668,12 @@ var ErrNodeIdentityChanged = transport.ErrNodeIdentityChanged
 // naming the identity in force and the refused one.
 type NodeIdentityChangedError = transport.NodeIdentityChangedError
 
-// ErrSnapshotSendRateTooLow is matched by every *SnapshotSendRateTooLowError.
-var ErrSnapshotSendRateTooLow = transport.ErrSnapshotSendRateTooLow
-
-// SnapshotSendRateTooLowError is the error behind ErrSnapshotSendRateTooLow: a
-// snapshot this host did not send, because TransportConfig.MaxSnapshotSendRate
-// cannot pass one frame of it in the time a receiver waits. NeededRate is the
-// least rate that sends it. The host logs it with the failed send and counts
-// it in IncMessagesDropped with the reason "snapshot_send_rate". It is an alias
-// of the transport type.
+// SnapshotSendRateTooLowError reports a snapshot this host did not send,
+// because TransportConfig.MaxSnapshotSendRate cannot pass one frame of it in the
+// time a receiver waits. NeededRate is the least rate that sends it. No call of
+// this package returns it: the host logs it with the failed send and counts it
+// in IncMessagesDropped with the reason "snapshot_send_rate". It is an alias of
+// the transport type.
 type SnapshotSendRateTooLowError = transport.SnapshotSendRateTooLowError
 
 // PeerVerifier is the host's peer-verification hook, set with
