@@ -569,6 +569,42 @@ func TestParameters_NoneStrategyHasNoRecord(t *testing.T) {
 	}
 }
 
+// TestParameters_NoneStrategyWithARecordIsRefused checks that a record beside
+// the strategy none is refused at load, on a sealed barrier and a live one, and
+// that no key is used.
+func TestParameters_NoneStrategyWithARecordIsRefused(t *testing.T) {
+	ctx := context.Background()
+	plaintext := []byte("data")
+	genuine, s, ct := sealedUnder(t, AlgAES256GCM, plaintext)
+	changed := cloneSealedRootKey(genuine)
+	changed.Strategy = StrategyNone
+
+	b := MustNewBarrier(testBarrierConfig(1))
+	if err := b.SetSealedRootKey(changed); !errors.Is(err, ErrInvalidSealedParameters) {
+		t.Fatalf("SetSealedRootKey = %v, want ErrInvalidSealedParameters", err)
+	}
+	strategy := &countingStrategy{SealingStrategy: s}
+	if err := b.Unseal(ctx, strategy, Credentials{}); err == nil || strategy.opened != 0 {
+		t.Fatalf("Unseal after the refusal = %v with %d strategy calls, want an error and none", err, strategy.opened)
+	}
+
+	if err := b.SetSealedRootKey(genuine); err != nil {
+		t.Fatalf("SetSealedRootKey: %v", err)
+	}
+	if err := b.Unseal(ctx, s, Credentials{}); err != nil {
+		t.Fatalf("Unseal: %v", err)
+	}
+	live := b.SealedRootKeyData()
+	live.Strategy = StrategyNone
+	if err := b.StampSealedStateMAC(ctx, live); err != nil {
+		t.Fatalf("StampSealedStateMAC: %v", err)
+	}
+	if err := b.SetSealedRootKey(live); !errors.Is(err, ErrInvalidSealedParameters) {
+		t.Fatalf("SetSealedRootKey on an unsealed barrier = %v, want ErrInvalidSealedParameters", err)
+	}
+	mustDecrypt(t, b, ct, plaintext)
+}
+
 // TestParameters_StampFillsTheBarriersRecord covers an embedder that seals the
 // root key again and copies only the fields it knows.
 func TestParameters_StampFillsTheBarriersRecord(t *testing.T) {
