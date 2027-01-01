@@ -643,6 +643,11 @@ replica IDs on empty storage with a freshly initialised barrier
 the old key then protects nothing the node still holds. Start a new `MinEpoch`
 record for that barrier too.
 
+To change a passphrase and keep the costs of the derivation, build the new
+strategy from `PassphraseParameters()` of the current blob with
+`NewDeferredSoftwareStrategyFromParameters`. A strategy built without them seals
+with its own costs.
+
 Re-wrapping the sealed root key (a passphrase change, a rekey, a new share
 split) protects the blob against future theft but does not change the root key,
 so it is no remedy once the root key itself is out. Custody of the root key,
@@ -850,7 +855,14 @@ timed-out `Unseal` deliberately do not count toward it.
 
 **Unseal is slow**: that is the Argon2id KDF (4 passes over 128 MiB, 4 threads
 by default), once at startup, and it is the primary defence against offline
-attack on the sealed blob.
+attack on the sealed blob. The costs come from the blob, not from the strategy
+you configure, so a host with less memory than the blob names cannot unseal it:
+check `PassphraseParameters()` before you move a blob to a smaller machine.
+
+**`ErrKDFExcessiveParams` or `ErrKDFWeakParams` from `Unseal`**: the costs are
+outside the bounds this library derives with. For a blob that records its costs,
+no build seals with such values, so the blob was changed: restore the genuine
+one. For a blob of v1.0.0-rc.2 or earlier the costs are your strategy's own.
 
 **`SupportsContextAAD()` returned false and my consumer disabled binding
 forever**: do not cache that answer. False means either "cannot bind" or
