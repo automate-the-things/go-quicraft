@@ -44,9 +44,10 @@ func (m *targetedPoisonSM) Update(ctx context.Context, entries []sm.Entry, resul
 }
 
 // poisonableLeader starts a cluster and waits for a leader x that publishes
-// follower progress. before is that leader's ShardInfo; poison fails its state
-// machine with a proposal and returns the proposal's error.
-func poisonableLeader(t *testing.T) (c *transferCluster, x uint64, before *ShardInfo, poison func() error) {
+// follower progress. before is that leader's ShardInfo; poison fails the state
+// machine of the replica victim with a proposal to x and returns the
+// proposal's error.
+func poisonableLeader(t *testing.T) (c *transferCluster, x uint64, before *ShardInfo, poison func(victim uint64) error) {
 	t.Helper()
 	target := &atomic.Uint64{}
 	c = newStatusCluster(t, nil, func(_, replicaID uint64) interface{} {
@@ -58,8 +59,8 @@ func poisonableLeader(t *testing.T) (c *transferCluster, x uint64, before *Shard
 	if err != nil {
 		t.Fatalf("ShardInfo before the failure: %v", err)
 	}
-	return c, x, before, func() error {
-		target.Store(x)
+	return c, x, before, func(victim uint64) error {
+		target.Store(victim)
 		ctx, cancel := context.WithTimeout(context.Background(), transferProposeTTL)
 		defer cancel()
 		_, proposeErr := h.SyncPropose(ctx, transferShard, poisonCmd)
@@ -75,7 +76,7 @@ func failLeader(t *testing.T) (c *transferCluster, x uint64, before *ShardInfo, 
 	t.Helper()
 	c, x, before, poison := poisonableLeader(t)
 	h := c.hosts[x-1]
-	proposeErr := poison()
+	proposeErr := poison(x)
 	if proposeErr == nil {
 		return c, x, before, false
 	}
@@ -91,6 +92,67 @@ func failLeader(t *testing.T) (c *transferCluster, x uint64, before *ShardInfo, 
 		t.Fatalf("leader %d never reported ShardError; proposal: %v", x, proposeErr)
 	}
 	return c, x, before, len(h.engine.GetNode(transferShard).ReplicaProgress()) > 0
+}
+
+// failFollower trips the failure latch of a follower that knows its leader and
+// returns the follower. ok is false when the proposal failed or the follower
+// knew no other replica as leader when the latch tripped; the caller tries
+// again.
+func failFollower(t *testing.T) (c *transferCluster, y uint64, ok bool) {
+	t.Helper()
+	c, x, _, poison := poisonableLeader(t)
+	y = x%uint64(len(c.hosts)) + 1
+	h := c.hosts[y-1]
+	if poison(y) != nil {
+		return c, y, false
+	}
+	if !waitUntil(transferWait, h.engine.GetNode(transferShard).IsFailed) {
+		t.Fatalf("follower %d never failed on the committed command", y)
+	}
+	leaderID, _, isLeader := testLoadNode(h, transferShard).leaderAndTerm()
+	return c, y, leaderID != 0 && !isLeader
+}
+
+// shardReport is one of the Host calls that report a shard, reduced to its
+// ShardInfo of transferShard.
+type shardReport struct {
+	name   string
+	report func(h *Host) (*ShardInfo, error)
+}
+
+// shardReports returns every Host call that reports a shard.
+func shardReports() []shardReport {
+	only := func(shards []ShardInfo) (*ShardInfo, error) {
+		if len(shards) != 1 {
+			return nil, fmt.Errorf("%d shards reported, want 1", len(shards))
+		}
+		return &shards[0], nil
+	}
+	return []shardReport{
+		{"ShardInfo", func(h *Host) (*ShardInfo, error) { return h.ShardInfo(transferShard) }},
+		{"NodeHostInfo", func(h *Host) (*ShardInfo, error) {
+			return only(h.NodeHostInfo(NodeHostInfoOption{SkipLogInfo: true}).ShardInfoList)
+		}},
+		{"HealthCheck", func(h *Host) (*ShardInfo, error) { return only(h.HealthCheck().Shards) }},
+	}
+}
+
+// assertReportsFailed fails the test unless report shows the failed shard of h
+// with Health ShardError, no leader and no follower progress.
+func assertReportsFailed(t *testing.T, h *Host, r shardReport) {
+	t.Helper()
+	info, err := r.report(h)
+	if err != nil {
+		t.Errorf("%s after the failure: %v", r.name, err)
+		return
+	}
+	if info.Health != ShardError {
+		t.Errorf("%s: Health after the failure = %v, want %v", r.name, info.Health, ShardError)
+	}
+	if info.LeaderID != 0 || info.IsLeader || len(info.Replicas) > 0 {
+		t.Errorf("%s: LeaderID = %d, IsLeader = %v, %d Replicas after the failure; want no leadership",
+			r.name, info.LeaderID, info.IsLeader, len(info.Replicas))
+	}
 }
 
 // failDuringReport calls report on a leader that publishes follower progress
@@ -115,7 +177,7 @@ func failDuringReport(t *testing.T, report func(h *Host) (*ShardInfo, error)) (c
 		if engNode.IsFailed() || !leads() || len(engNode.ReplicaProgress()) == 0 {
 			return
 		}
-		proposeErr := poison()
+		proposeErr := poison(x)
 		ok = waitUntil(transferWait, engNode.IsFailed)
 		if !ok && leads() {
 			t.Fatalf("leader %d never failed; proposal: %v", x, proposeErr)
@@ -138,22 +200,7 @@ func failDuringReport(t *testing.T, report func(h *Host) (*ShardInfo, error)) (c
 // progress; the next report shows the failed shard.
 func TestShardInfo_FailureDuringReport(t *testing.T) {
 	const attempts = 5
-	only := func(shards []ShardInfo) (*ShardInfo, error) {
-		if len(shards) != 1 {
-			return nil, fmt.Errorf("%d shards reported, want 1", len(shards))
-		}
-		return &shards[0], nil
-	}
-	for _, tc := range []struct {
-		name   string
-		report func(h *Host) (*ShardInfo, error)
-	}{
-		{"ShardInfo", func(h *Host) (*ShardInfo, error) { return h.ShardInfo(transferShard) }},
-		{"NodeHostInfo", func(h *Host) (*ShardInfo, error) {
-			return only(h.NodeHostInfo(NodeHostInfoOption{SkipLogInfo: true}).ShardInfoList)
-		}},
-		{"HealthCheck", func(h *Host) (*ShardInfo, error) { return only(h.HealthCheck().Shards) }},
-	} {
+	for _, tc := range shardReports() {
 		t.Run(tc.name, func(t *testing.T) {
 			var (
 				c   *transferCluster
@@ -174,13 +221,7 @@ func TestShardInfo_FailureDuringReport(t *testing.T) {
 					got.Health, got.LeaderID, got.IsLeader, len(got.Replicas))
 			}
 
-			next, err := tc.report(c.hosts[x-1])
-			if err != nil {
-				t.Fatalf("report after the failure: %v", err)
-			}
-			if next.Health != ShardError {
-				t.Errorf("Health after the failure = %v, want %v", next.Health, ShardError)
-			}
+			assertReportsFailed(t, c.hosts[x-1], tc)
 			c.assertLeadsNothing(x, "failed")
 		})
 	}
@@ -210,6 +251,9 @@ func TestShardInfo_FailedLeaderReportsNoLeadership(t *testing.T) {
 	ns := testLoadNode(h, transferShard)
 
 	c.assertLeadsNothing(x, "failed")
+	for _, r := range shardReports() {
+		assertReportsFailed(t, h, r)
+	}
 
 	info, err := h.ShardInfo(transferShard)
 	if err != nil {
@@ -243,4 +287,28 @@ func TestShardInfo_FailedLeaderReportsNoLeadership(t *testing.T) {
 	if status := h.HealthCheck().Status; status != "degraded" {
 		t.Errorf("HealthCheck Status = %q, want %q", status, "degraded")
 	}
+}
+
+// TestShardInfo_FailedFollowerReportsNoLeader fails the state machine of a
+// follower that knows its leader. Every report shows the failed replica with no
+// leader and no follower progress, though its last view still names the leader.
+func TestShardInfo_FailedFollowerReportsNoLeader(t *testing.T) {
+	const attempts = 5
+	var (
+		c  *transferCluster
+		y  uint64
+		ok bool
+	)
+	for range attempts {
+		if c, y, ok = failFollower(t); ok {
+			break
+		}
+	}
+	if !ok {
+		t.Fatalf("no follower failed while it knew its leader in %d attempts", attempts)
+	}
+	for _, r := range shardReports() {
+		assertReportsFailed(t, c.hosts[y-1], r)
+	}
+	c.assertLeadsNothing(y, "failed")
 }

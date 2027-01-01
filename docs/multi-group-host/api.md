@@ -164,6 +164,7 @@ transport listener are running before it returns.
 | `WithLogger(l)` | `*slog.Logger` | Custom logger. Default: built from `LogConfig` |
 | `WithoutTransport()` | | No-op sender; messages are dropped. Single-node testing only |
 | `WithPeerVerifier(v)` | `PeerVerifier` | The one peer-verification hook every transport connection runs, in both directions, before any Raft message; see [Peer verification](../quic-transport/api.md#peer-verification). `NewHost` refuses a nil `v` (`ErrNilPeerVerifier`) and the option with `WithoutTransport` (`ErrPeerVerifierWithoutTransport`) |
+| `WithPeerAuthenticator(a)` | `PeerAuthenticator` | The hook of the second version of that exchange, with a request and an authenticator from each end; see [`PeerAuthenticator`](../quic-transport/api.md#peerauthenticator). A host takes this or `WithPeerVerifier`: `NewHost` refuses both (`ErrPeerHookConflict`), a nil `a` (`ErrNilPeerAuthenticator`) and the option with `WithoutTransport` (`ErrPeerAuthenticatorWithoutTransport`) |
 | `WithNextWireWindow()` | | Test binaries only. The host advertises the wire window of the next build, so an upgrade can be tested with one binary. `NewHost` refuses it in any other binary (`ErrNextWireWindowOutsideTest`) |
 
 **At-rest encryption is stated, never defaulted.** Every host passes
@@ -180,6 +181,26 @@ type PeerVerifier interface {
 }
 
 const MaxPeerProofSize = 65535 // largest proof, in bytes
+
+type PeerAuthenticator interface {
+    Begin(ctx context.Context, conn PeerConnection) (PeerAuthentication, error)
+}
+
+type PeerAuthentication interface {
+    Request(ctx context.Context) ([]byte, error)
+    Authenticate(ctx context.Context, request []byte) ([]byte, error)
+    Verify(ctx context.Context, authenticator []byte) error
+}
+
+type PeerConnection struct {
+    Dialer bool
+    TLS    tls.ConnectionState
+}
+
+const (
+    MaxPeerRequestSize       = 65535  // largest request, in bytes
+    MaxPeerAuthenticatorSize = 262144 // largest authenticator, in bytes
+)
 ```
 
 A `PeerVerifier` proves this node to the peer and checks the peer's proof, both
@@ -187,6 +208,11 @@ over a 32-byte value exported from the TLS session. `chain` is the peer's
 verified certificate chain, leaf first. A proof is never empty and never longer
 than `MaxPeerProofSize`. Both calls are bounded by the 5-second dial timeout and
 may run concurrently for different connections.
+
+A `PeerAuthenticator` does the same with a request and an answer from each end.
+`Begin` gets the connection's role and TLS state and returns the calls of that
+one connection, which never overlap. The same timeout bounds all of them
+together, and no request or authenticator is empty or longer than its limit.
 
 **`WithShardBarriers`** seals each shard under its own barrier, so one tenant's
 key purge can never remove an epoch another tenant's snapshots reference. It is
@@ -1223,8 +1249,8 @@ runs the TLS handshake and the [peer proof](../quic-transport/api.md#peer-verifi
 again. The call is local to this host; to cut a member off from a whole
 cluster, call it on every host.
 
-To refuse the member, change what the `PeerVerifier` answers for it first,
-then call. A connection that was not yet registered when the call swept the
+To refuse the member, change what the peer-verification hook answers for it
+first, then call. A connection that was not yet registered when the call swept the
 connections is not closed; its `Verify` starts after the sweep and sees the
 new answer.
 
@@ -1235,8 +1261,8 @@ transport, or one with no connection to that identity, returns `(0, nil)`.
 
 `NodeIdentityFromCertificate` returns the identity of a leaf certificate, the
 value a `PeerVerifier` compares against: in `Verify`,
-`NodeIdentityFromCertificate(chain[0])` names the peer. It returns `""` for a
-nil leaf.
+`NodeIdentityFromCertificate(chain[0])` names the peer. A `PeerAuthenticator`
+passes `conn.TLS.VerifiedChains[0][0]`. It returns `""` for a nil leaf.
 
 The member that is cut off sees its connections close with application code
 `0xB`. Its next send dials at once. If this host now refuses it, the refusal
@@ -1731,7 +1757,8 @@ call enables publication, so it reports `(diagnostics warming up)`.
 `not leader` elsewhere, including on a paused replica, on a failed one and on
 one held on a log write the sealed barrier refused; use `ShardInfo.Replicas` for
 the same state structured. On a failed replica `DiagRaftState` keeps the last
-state it published.
+state published before the failure. A failed replica publishes nothing more, so
+when none was published before, it stays at `(diagnostics warming up)`.
 Neither `State` nor `Text` is a format to parse.
 
 `DiagShardGates` reports the two gates that suspend state machine work. While
@@ -2308,26 +2335,30 @@ in [Membership validation errors](#membership-validation-errors)):
 Certificate exclusivity (re-exported from the internal transport package):
 `ErrSharedPeerCertificate`, the sentinel form of `*SharedPeerCertificateError`.
 
-Peer verification (`WithPeerVerifier`):
+Peer verification (`WithPeerVerifier`, `WithPeerAuthenticator`):
 
 | Error | Returned when |
 |---|---|
 | `ErrNilPeerVerifier` | `NewHost` was given a nil verifier |
 | `ErrPeerVerifierWithoutTransport` | the option combined with `WithoutTransport` |
+| `ErrNilPeerAuthenticator` | `NewHost` was given a nil authenticator |
+| `ErrPeerAuthenticatorWithoutTransport` | the option combined with `WithoutTransport` |
+| `ErrPeerHookConflict` | `NewHost` was given both options |
 | `ErrPeerVerification` | sentinel form of `*PeerVerificationError` |
 
-`PeerVerificationReason` names the step that refused the peer:
+`PeerVerificationReason` names the step that refused the peer. With a
+`PeerAuthenticator`, a proof below is a request or an authenticator:
 
 | Reason | Meaning |
 |---|---|
 | `PeerVerificationNoProof` | the peer sent no proof frame, another frame first, an empty proof or a malformed frame |
 | `PeerVerificationHookRefused` | this node's `Verify` refused the peer's proof |
-| `PeerVerificationProveFailed` | this node's `Prove` returned an error, an empty proof or one over `MaxPeerProofSize` |
-| `PeerVerificationProofTooLarge` | the peer's frame declares a proof over `MaxPeerProofSize` |
-| `PeerVerificationUnknownVersion` | the peer's proof carries a version this build does not know |
+| `PeerVerificationProveFailed` | this node's `Prove`, `Begin`, `Request` or `Authenticate` returned an error, nothing, or a proof over its limit |
+| `PeerVerificationProofTooLarge` | the peer's frame declares a proof over its limit |
+| `PeerVerificationUnknownVersion` | the peer's proof carries another version than this node's hook: the other kind of hook, or a version this build does not know |
 | `PeerVerificationTimedOut` | the exchange did not finish in time |
 | `PeerVerificationRefusedByPeer` | the peer closed the connection because it refused this node's proof |
-| `PeerVerificationNoBinding` | the TLS state gave no exporter value or no verified peer chain |
+| `PeerVerificationNoBinding` | the TLS state gave no exporter value or no verified peer chain or, with a `PeerAuthenticator`, names no local certificate |
 
 Sessions:
 
@@ -3234,7 +3265,7 @@ System events:
 | `OnNodeHostShuttingDown` | none | host shutdown started |
 | `OnConnectionEstablished` | `ConnectionInfo` | this host dialed a peer and the QUIC connection was established; an accepted inbound connection fires nothing |
 | `OnConnectionFailed` | `ConnectionInfo` | a dial to a peer failed (`Err` is the cause), or the periodic sweep found a pooled outbound connection dead (`Err` is nil). A dead connection that a send or a receive replaces before the sweep is not reported, so do not count open connections from these events |
-| `OnPeerVerificationFailed` | `ConnectionInfo` | the peer-verification hook (`WithPeerVerifier`) refused a peer, inbound or outbound; `Err` is a `*PeerVerificationError` |
+| `OnPeerVerificationFailed` | `ConnectionInfo` | the peer-verification exchange (`WithPeerVerifier` or `WithPeerAuthenticator`) refused a peer, inbound or outbound; `Err` is a `*PeerVerificationError` |
 | `OnSnapshotSendStarted` | `SnapshotInfo` | a snapshot transfer started |
 | `OnSnapshotSent` | `SnapshotInfo` | a snapshot transfer was sent |
 | `OnSnapshotSendAborted` | `SnapshotInfo` | a snapshot transfer was abandoned |

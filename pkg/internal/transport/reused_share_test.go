@@ -165,50 +165,40 @@ func (p *reusedShareProcess) finish(t *testing.T) {
 	}
 }
 
-// wireTap relays the datagrams of one QUIC connection and keeps a copy of each.
+// wireTap relays the datagrams of QUIC connections, one after the other, that a
+// client dials at one address. The server behind it can change between them.
 type wireTap struct {
 	front net.PacketConn // the client talks to this end
-	back  *net.UDPConn   // and the server to this one
+	wg    sync.WaitGroup
 
-	mu       sync.Mutex
-	client   net.Addr
-	toServer [][]byte
+	mu     sync.Mutex
+	client net.Addr
+	now    *tappedConn // the connection the client's datagrams belong to
+	next   *tappedConn // takes over with the next Initial packet of the client
+}
+
+// tappedConn is one connection that crosses a wireTap, with a copy of each of
+// its datagrams.
+type tappedConn struct {
+	tap  *wireTap
+	back *net.UDPConn // the server talks to this end
+
+	toServer [][]byte // guarded by tap.mu, as is toClient
 	toClient [][]byte
 }
 
-// newWireTap starts a relay to server.
-func newWireTap(t *testing.T, server string) *wireTap {
+// newWireTap starts a relay. It drops what it receives until connectTo has named
+// a server.
+func newWireTap(t *testing.T) *wireTap {
 	t.Helper()
-	addr, err := net.ResolveUDPAddr("udp", server)
-	if err != nil {
-		t.Fatalf("resolve %q: %v", server, err)
-	}
 	w := &wireTap{}
-	if w.back, err = net.DialUDP("udp", nil, addr); err != nil {
-		t.Fatalf("relay to %s: %v", server, err)
-	}
 	var lc net.ListenConfig
+	var err error
 	if w.front, err = lc.ListenPacket(t.Context(), "udp", "127.0.0.1:0"); err != nil {
-		_ = w.back.Close()
 		t.Fatalf("relay: %v", err)
 	}
-	var wg sync.WaitGroup
-	// A read fails for good only when the relay is closed: an ICMP error from
-	// a side that has gone away is reported once.
-	relay := func(read func([]byte) (int, error), write func([]byte)) {
-		buf := make([]byte, 65536)
-		for {
-			n, err := read(buf)
-			if errors.Is(err, net.ErrClosed) {
-				return
-			}
-			if err == nil {
-				write(bytes.Clone(buf[:n]))
-			}
-		}
-	}
-	wg.Go(func() {
-		relay(func(buf []byte) (int, error) {
+	w.wg.Go(func() {
+		relayDatagrams(func(buf []byte) (int, error) {
 			n, from, err := w.front.ReadFrom(buf)
 			if err == nil {
 				w.mu.Lock()
@@ -216,41 +206,95 @@ func newWireTap(t *testing.T, server string) *wireTap {
 				w.mu.Unlock()
 			}
 			return n, err
-		}, func(datagram []byte) {
-			w.mu.Lock()
-			w.toServer = append(w.toServer, datagram)
-			w.mu.Unlock()
-			_, _ = w.back.Write(datagram)
-		})
+		}, w.fromClient)
 	})
-	wg.Go(func() {
-		relay(w.back.Read, func(datagram []byte) {
+	t.Cleanup(func() {
+		_ = w.front.Close()
+		w.wg.Wait()
+	})
+	return w
+}
+
+// relayDatagrams passes each datagram of read to write. It returns when the
+// socket is closed: any other error of a read is temporary, because an ICMP
+// error from a side that has gone away is reported once.
+func relayDatagrams(read func([]byte) (int, error), write func([]byte)) {
+	buf := make([]byte, 65536)
+	for {
+		n, err := read(buf)
+		if errors.Is(err, net.ErrClosed) {
+			return
+		}
+		if err == nil {
+			write(bytes.Clone(buf[:n]))
+		}
+	}
+}
+
+// connectTo makes the next connection of the client go to server, and returns
+// the record of that connection. Call it again only when the server has
+// completed the handshake of the connection before. The relay keeps the order,
+// so all Initial packets of that connection have then passed, and the next one
+// belongs to the new connection. What the client still sends on the old one
+// before that goes to the old server. A packet that comes even later has a short
+// header, which shares does not read.
+func (w *wireTap) connectTo(t *testing.T, server string) *tappedConn {
+	t.Helper()
+	addr, err := net.ResolveUDPAddr("udp", server)
+	if err != nil {
+		t.Fatalf("resolve %q: %v", server, err)
+	}
+	c := &tappedConn{tap: w}
+	if c.back, err = net.DialUDP("udp", nil, addr); err != nil {
+		t.Fatalf("relay to %s: %v", server, err)
+	}
+	w.wg.Go(func() {
+		relayDatagrams(c.back.Read, func(datagram []byte) {
 			w.mu.Lock()
-			w.toClient = append(w.toClient, datagram)
+			c.toClient = append(c.toClient, datagram)
 			client := w.client
 			w.mu.Unlock()
 			_, _ = w.front.WriteTo(datagram, client)
 		})
 	})
-	t.Cleanup(func() {
-		_ = w.front.Close()
-		_ = w.back.Close()
-		wg.Wait()
-	})
-	return w
+	// This runs before the cleanup of the relay, which waits for the goroutine.
+	t.Cleanup(func() { _ = c.back.Close() })
+	w.mu.Lock()
+	w.next = c
+	w.mu.Unlock()
+	return c
+}
+
+// fromClient records a datagram of the client and passes it to the server of the
+// connection it belongs to.
+func (w *wireTap) fromClient(datagram []byte) {
+	// The long header form, and the packet type of an Initial packet.
+	initial := len(datagram) > 0 && datagram[0]&0xb0 == 0x80
+	w.mu.Lock()
+	if w.next != nil && initial {
+		w.now, w.next = w.next, nil
+	}
+	c := w.now
+	if c != nil {
+		c.toServer = append(c.toServer, datagram)
+	}
+	w.mu.Unlock()
+	if c != nil {
+		_, _ = c.back.Write(datagram)
+	}
 }
 
 // shares returns the key shares for group that crossed the relay. It reads them
 // from the Initial packets, whose keys follow from the first connection ID the
 // client has chosen (RFC 9001 §5.2).
-func (w *wireTap) shares(t *testing.T, group tls.CurveID) (client, server []byte) {
+func (c *tappedConn) shares(t *testing.T, group tls.CurveID) (client, server []byte) {
 	t.Helper()
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if len(w.toServer) == 0 || len(w.toServer[0]) < 6 {
+	c.tap.mu.Lock()
+	defer c.tap.mu.Unlock()
+	if len(c.toServer) == 0 || len(c.toServer[0]) < 6 {
 		t.Fatal("no Initial packet crossed the relay")
 	}
-	rest := w.toServer[0][5:] // after the first byte and the version
+	rest := c.toServer[0][5:] // after the first byte and the version
 	dcid := takeBytes(t, &rest, uint64(takeBytes(t, &rest, 1)[0]))
 	hello := func(label string, datagrams [][]byte) []byte {
 		var keys initialKeys
@@ -267,8 +311,8 @@ func (w *wireTap) shares(t *testing.T, group tls.CurveID) (client, server []byte
 		}
 		return message
 	}
-	client = clientHelloShare(t, hello("client in", w.toServer), group)
-	chosen, server := serverKeyShare(t, hello("server in", w.toClient))
+	client = clientHelloShare(t, hello("client in", c.toServer), group)
+	chosen, server := serverKeyShare(t, hello("server in", c.toClient))
 	if chosen != group {
 		t.Fatalf("the ServerHello has a share of %v, want %v", chosen, group)
 	}
@@ -341,6 +385,10 @@ func ecdhShare(t *testing.T, group tls.CurveID, share []byte) (tls.CurveID, []by
 // verified, with a peer that sends the same key share twice (RFC 9846 §4.3.8).
 // The shares are read from the wire, and those of the production side differ.
 //
+// The production client dials one address both times. Its first connection has
+// ended by then, as when the peer there has restarted. While a connection is
+// open, a dial to its address returns it and there is no second handshake.
+//
 // The groups are the hybrid this build prefers and the ECDH group in it, the two
 // a dial sends a share for. A server's hybrid share holds an ML-KEM ciphertext
 // for the key of the client. The production client renews that key, so of a
@@ -361,9 +409,10 @@ func TestUpdatingRFCs_ReusedShareHandshakes(t *testing.T) {
 	peerMTLS := mtlsFor(t, ca, newReloadKey(t), 3, ca)
 	peer := reusedSharePeer{CA: peerMTLS.CACert, Cert: peerMTLS.Cert, Key: peerMTLS.Key}
 
-	// Each of these runs one connection with the peer and returns its relay.
-	toListener := func(t *testing.T, peer reusedSharePeer) *wireTap {
-		tap := newWireTap(t, tr.Addr().String())
+	// Each of these runs one connection with the peer and returns its record.
+	toListener := func(t *testing.T, peer reusedSharePeer) *tappedConn {
+		tap := newWireTap(t)
+		wire := tap.connectTo(t, tr.Addr().String())
 		peer.Addr = tap.front.LocalAddr().String()
 		proc := peer.start(t)
 		defer proc.finish(t)
@@ -371,27 +420,37 @@ func TestUpdatingRFCs_ReusedShareHandshakes(t *testing.T) {
 		var conn *quic.Conn
 		pollUntil(t, 10*time.Second, 5*time.Millisecond, "the listener did not accept the peer", func() bool {
 			for c := range losingDialInbound(tr) {
-				if c.RemoteAddr().String() == tap.back.LocalAddr().String() {
+				if c.RemoteAddr().String() == wire.back.LocalAddr().String() {
 					conn = c
 				}
 			}
 			return conn != nil
 		})
 		wantReusedShareHandshake(t, conn, peer.Group)
-		return tap
+		return wire
 	}
-	fromClient := func(t *testing.T, peer reusedSharePeer) *wireTap {
+	// fromClient dials the relay, which has the peer behind it. The connection
+	// has ended when it returns, and before is the one of the dial before.
+	fromClient := func(t *testing.T, peer reusedSharePeer, tap *wireTap, before *quic.Conn) (*quic.Conn, *tappedConn) {
 		proc := peer.start(t)
 		defer proc.finish(t)
-		tap := newWireTap(t, proc.line(t))
-		conn, err := tr.dialForTest(tap.front.LocalAddr().String())
+		wire := tap.connectTo(t, proc.line(t))
+		address := tap.front.LocalAddr().String()
+		// The dial of a send, which looks for a connection to the address first.
+		conn, err := tr.getConnection(address, "")
 		if err != nil {
 			t.Fatalf("dial the peer: %v", err)
 		}
 		defer func() { _ = conn.CloseWithError(0, "") }()
+		if conn == before {
+			t.Fatal("the second dial returned the first connection")
+		}
+		if got := conn.RemoteAddr().String(); got != address {
+			t.Fatalf("the connection goes to %s, want %s", got, address)
+		}
 		wantReusedShareHandshake(t, conn, peer.Group)
 		proc.wantDone(t)
-		return tap
+		return conn, wire
 	}
 
 	hybrid := handshakeCurves()[0]
@@ -406,8 +465,11 @@ func TestUpdatingRFCs_ReusedShareHandshakes(t *testing.T) {
 			wantFreshShare(t, fresh, freshAgain)
 		})
 		t.Run("client/"+peer.Group.String(), func(t *testing.T) {
-			fresh, reused := fromClient(t, peer).shares(t, peer.Group)
-			freshAgain, reusedAgain := fromClient(t, peer).shares(t, peer.Group)
+			tap := newWireTap(t)
+			first, firstWire := fromClient(t, peer, tap, nil)
+			_, secondWire := fromClient(t, peer, tap, first)
+			fresh, reused := firstWire.shares(t, peer.Group)
+			freshAgain, reusedAgain := secondWire.shares(t, peer.Group)
 			_, reused = ecdhShare(t, peer.Group, reused)
 			_, reusedAgain = ecdhShare(t, peer.Group, reusedAgain)
 			if !bytes.Equal(reused, reusedAgain) {
