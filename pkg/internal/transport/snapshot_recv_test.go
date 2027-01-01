@@ -3296,3 +3296,19 @@ func TestSnapshotTransfer_LeastRateTwoDefaultReceiversFinish(t *testing.T) {
 		}
 	})
 }
+
+// TestSnapshotTransfer_LeastRateEightDefaultReceiversFinish sends as many
+// snapshots at once as a host may from one with the least rate. Each gets an
+// eighth of it.
+func TestSnapshotTransfer_LeastRateEightDefaultReceiversFinish(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		transfers := make([]*testTransfer, config.MaxConcurrentSnapshotSends)
+		for i := range transfers {
+			transfers[i] = newTestTransfer(uint64(i+1), 500*config.MinSnapshotSendChunkSize, config.MinSnapshotSendChunkSize)
+		}
+		took := runPacedTransfers(t, leastRate, transfers...)
+		if took < time.Hour {
+			t.Fatalf("the transfers took %v, the test needs them longer than an hour", took)
+		}
+	})
+}
