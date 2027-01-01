@@ -84,10 +84,16 @@ state in a directory; no daemon, no network.
   O28 a pull request run: five jobs, one build.
   O29 the reaper keeps a job's image while the job runs, also when the other
       leg's is removed, and removes it after REAP_IMAGE_MIN_AGE.
+  O30 the reaper's image lock: a holder removes it between the reaper's
+      `docker create` and its `docker inspect`, which then prints an empty
+      line. The reaper removes nothing, warns of nothing and takes the lock on
+      the next round. A lock without a creation time is not removed, nor is
+      one younger than 600 s; an older one is.
 
   CI_IMAGE_TEST_TOP names another copy of the templates: O15 to O18 and O21
   fail on those of v1.91.1, O22 and O23 on those of v1.93.0, O24 on those with
-  ci-image-cache.sh v16.1, O25, O26 and O29 on those with ci-image-once.sh v5.
+  ci-image-cache.sh v16.1, O25, O26 and O29 on those with ci-image-once.sh v5,
+  O30 on those with reap-stale-ci-stacks.sh v9.3.
 
   python3 -I test/buildgates/testdata/ci-image-once-tests.py [o1 o2 ...]
 """
@@ -948,6 +954,9 @@ def o28(h):
 
 # What the reaper asks beyond the stub above: a tag's times are those of its
 # file, a container's those of its `created` file.
+# STUB_LOCK_INSPECT, for the reaper's look at the image lock: `gone` removes the
+# lock before the first look, which prints an empty line and fails, as docker
+# does; `untimed` gives its id and no creation time.
 REAP_DOCKER = r"""#!/bin/bash
 S=$STUB_DIR
 utc() { date -u -d "@$(stat -c %Y "$1")" "+%Y-%m-%d %H:%M:%S.5 +0000 UTC"; }
@@ -961,6 +970,11 @@ case "$*" in
 "ps -a "*) exit 0 ;;
 "inspect -f {{.State.Status}}"*) for c in "$S"/ctr/*; do [ "$(cat "$c/id")" != "${!#}" ] || { echo "created - $(cat "$c/created")"; exit 0; }; done; exit 1 ;;
 "rm -v "*) exec "$S/bin/docker-base" rm "$3" ;;
+"inspect -f {{.Id}} {{.Created}} repo-ci-image-lock")
+  case ${STUB_LOCK_INSPECT:-} in
+  gone) if mkdir "$S/gone" 2>/dev/null; then "$S/bin/docker-base" rm c-held; echo; exit 1; fi ;;
+  untimed) echo "c-held "; exit 0 ;;
+  esac ;;
 esac
 exec "$S/bin/docker-base" "$@"
 """
@@ -1011,8 +1025,38 @@ def o29(h):
         check(h.image(b) is None and h.image(TAG), f"O29 {event}: left {h.image(b)}, shared {h.image(TAG)}: {out}")
 
 
+def o30(h):
+    os.rename(os.path.join(h.d, "bin/docker"), os.path.join(h.d, "bin/docker-base"))
+    h.write("bin/docker", REAP_DOCKER)
+    # `date -d ""` is the last local midnight. In a zone where it is about noon
+    # that is hours ago, so an empty creation time reads as stale at any hour.
+    zone = f"X{time.gmtime().tm_hour - 12:+d}"
+    for what, age, taken, removed in (("gone", 5, True, False), ("untimed", 5, False, False),
+                                      ("", 500, False, False), ("", 700, True, True)):
+        h.forget("image-lock")
+        os.mkdir(os.path.join(h.d, "ctr/repo-ci-image-lock"))
+        for n, v in (("id", "c-held"), ("image", "x"), ("label", ""),
+                     ("created", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - age)))):
+            h.write(f"ctr/repo-ci-image-lock/{n}", v + "\n", 0o644)
+        h.write("log", "", 0o644)
+        p = subprocess.run(["bash", os.path.join(TOP, "scripts", "reap-stale-ci-stacks.sh"), "repo-ci-"], text=True, timeout=60,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           env=h.env("8", GITHUB_REPOSITORY="o/repo", REAP_LOCK_WAIT="3", TZ=zone, STUB_LOCK_INSPECT=what))
+        log = open(os.path.join(h.d, "log")).read().split("\n")
+        creates = sum(c.startswith("create ") for c in log)
+        # The stub's own removal of the lock in `gone` is in the log too.
+        rms = [c for c in log if c.startswith("rm ") and not c.startswith("rm c-repo-ci-image-lock-")]
+        held = os.path.exists(os.path.join(h.d, "ctr/repo-ci-image-lock"))
+        name = f"O30 {what or 'a lock'} {age} s old"
+        check(p.returncode == 0 and "could not be removed" not in p.stdout, f"{name}: {p.returncode} {p.stdout}")
+        check(rms == (["rm c-held"] if removed or what == "gone" else []), f"{name}: removals {rms}: {p.stdout}")
+        check(("removed the stale" in p.stdout) == removed, f"{name}: {p.stdout}")
+        check(creates == (2 if taken else 3) and ("was not free" in p.stdout) != taken and held != taken,
+              f"{name}: {creates} tries, still held: {held}: {p.stdout}")
+
+
 HOST_CASES = (o1, o2, o3, o4, o4b, o5, o5b, o6, o7, o8, o9, o11, o12, o13, o14, o15, o16, o17, o18, o19, o20, o22, o23, o24,
-              o25, o26, o27, o28, o29)
+              o25, o26, o27, o28, o29, o30)
 FILE_CASES = (o10, o21)
 asked = sys.argv[1:]
 unknown = set(asked) - {c.__name__ for c in HOST_CASES + FILE_CASES}
@@ -1027,4 +1071,4 @@ for case in FILE_CASES:
 if failures:
     print("\n".join("FAIL " + f for f in failures))
     raise SystemExit(1)
-print("ok: ci-image-once.sh " + (" ".join(asked) or "O1 to O29"))
+print("ok: ci-image-once.sh " + (" ".join(asked) or "O1 to O30"))

@@ -1,4 +1,4 @@
-# release-on-push: v1.2. One -alpha release per green push to main, tagged
+# release-on-push: v1.3. One -alpha release per green push to main, tagged
 # only after its release gates passed. scripts/release-publish.sh does the
 # planning and the publishing; failure-issue.yml reports a failed release.
 #
@@ -17,6 +17,10 @@
 #   sign     the signatures of the SBOMs; the one job with the signing key
 #   publish  checks the signatures, then: draft release with every asset ->
 #            tags -> image tags -> published
+#
+# A green `publish` job may have published nothing: it stops when main's
+# workflow files changed during the run (release-publish.sh). A job a project
+# adds after `publish` must ask for `needs.publish.outputs.published == 'true'`.
 #
 # Why the tag is last: a workflow that tags first and runs the gates in
 # release.yml afterwards leaves a tag with no release whenever a gate fails,
@@ -409,6 +413,8 @@ jobs:
     permissions:
       contents: write         # the tags and the release
       packages: write         # the version tag on the images
+    outputs:
+      published: ${{ steps.publish.outputs.published }}
     steps:
       # LOCAL (go-quicraft): actions/checkout v7.0.1 ahead of template ci-template v1.86.0, from Dependabot #1415; drop when an adoption reaches it.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -534,6 +540,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
       - name: Draft, tag, publish
+        id: publish
         env:
           RELEASE_TAG: ${{ needs.plan.outputs.tag }}
           RELEASE_SHA: ${{ needs.plan.outputs.sha }}
@@ -557,10 +564,11 @@ jobs:
           exit 1
 
   # A failed release is never silent: ONE issue, closed by the next published
-  # release. A run that had nothing to release neither opens nor closes it.
+  # release. A run that had nothing to release, or whose release stopped because
+  # main's workflow files changed, neither opens nor closes it.
   failure-issue:
     needs: [plan, gates, build, sign, publish, cut-off]
-    if: ${{ always() && github.server_url == 'https://github.com' && (contains(needs.*.result, 'failure') || needs.publish.result == 'success' || needs.plan.outputs.finished != '') }}
+    if: ${{ always() && github.server_url == 'https://github.com' && (contains(needs.*.result, 'failure') || needs.publish.outputs.published == 'true' || needs.plan.outputs.finished != '') }}
     permissions:
       issues: write
     uses: ./.github/workflows/failure-issue.yml
