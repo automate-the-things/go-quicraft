@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -72,6 +73,41 @@ func TestSnapshotDirHolds_PinsNest(t *testing.T) {
 	}
 	if got := sparedSnapshotDirHolds(ctx, t, n); len(got) != 0 {
 		t.Fatalf("spared %v after every unpin, want none", got)
+	}
+}
+
+// TestSnapshotDirHolds_PinnedDuringTheCleanUp: an engine worker pins a
+// directory while the clean-up holds the snapshot-directory lock, and the
+// clean-up, which read what to spare before that, still leaves it alone.
+func TestSnapshotDirHolds_PinnedDuringTheCleanUp(t *testing.T) {
+	ctx := context.Background()
+	n := newSnapshotDirHoldsNode(ctx, t)
+	var dirs []string
+	for i := uint64(1); i <= 5; i++ { // two more than the clean-up keeps
+		dir := n.SnapshotSaveDir(i * 100)
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		dirs = append(dirs, dir)
+	}
+	n.LockSnapshotDir()
+	defer n.UnlockSnapshotDir()
+	spare := n.GCSparedSnapshotDirs()
+	asked := 0
+	pinned := func(dir string) bool {
+		if asked++; asked == 1 {
+			n.PinSnapshotDir(dirs[1]) // while the clean-up is at the first one
+		}
+		return n.IsSnapshotDirPinned(dir)
+	}
+	if err := GCUnheldSnapshotDirs(n.SnapshotDir(), n.ShardID(), n.ReplicaID(), "", pinned, spare...); err != nil {
+		t.Fatalf("GCUnheldSnapshotDirs: %v", err)
+	}
+	if _, err := os.Stat(dirs[0]); !os.IsNotExist(err) {
+		t.Fatalf("the clean-up spared a directory nobody holds (stat err %v)", err)
+	}
+	if _, err := os.Stat(dirs[1]); err != nil {
+		t.Fatalf("the clean-up removed a directory pinned while it ran: %v", err)
 	}
 }
 
