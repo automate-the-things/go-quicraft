@@ -9,8 +9,10 @@ import (
 	"encoding/asn1"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"math/big"
 	"net"
+	"slices"
 	"testing"
 	"time"
 
@@ -185,27 +187,124 @@ func TestNoRevAvailContradiction_RefusedInHandshake(t *testing.T) {
 	}
 }
 
-// TestNoRevAvailContradiction_UnreadableAccessInformation: next to noRevAvail,
-// an authority information access extension that cannot be read is refused,
-// because it can hide an OCSP location.
-func TestNoRevAvailContradiction_UnreadableAccessInformation(t *testing.T) {
+// accessInfo returns an authority information access extension that lists the
+// entries, each given by its encoded elements.
+func accessInfo(entries ...[]byte) pkix.Extension {
+	var list []byte
+	for _, e := range entries {
+		list = append(list, derElement(0x30, e...)...)
+	}
+	return pkix.Extension{Id: ocspNameExt.Id, Value: derElement(0x30, list...)}
+}
+
+// derElement encodes an element with a content of less than 128 bytes.
+func derElement(tag byte, content ...byte) []byte {
+	return append([]byte{tag, byte(len(content))}, content...)
+}
+
+// TestNoRevAvailContradiction_AccessInformationEntries: next to noRevAvail, an
+// authority information access extension is accepted only when each entry has
+// the form of RFC 5280 §4.2.2.1 and none is an OCSP location. One that cannot be
+// read is refused, because it can hide such a location.
+func TestNoRevAvailContradiction_AccessInformationEntries(t *testing.T) {
+	const unreadable, ocsp = "unreadable authority information access", "OCSP location"
+	var (
+		// The content of id-ad-ocsp and id-ad-caIssuers.
+		ocspID   = []byte{0x2b, 6, 1, 5, 5, 7, 0x30, 1}
+		issuerID = []byte{0x2b, 6, 1, 5, 5, 7, 0x30, 2}
+		method   = derElement(6, issuerID...)
+		uri      = derElement(0x86, []byte("http://ca.example/ca.cer")...)
+		issuer   = slices.Concat(method, uri)
+	)
+	type entryCase struct {
+		name string
+		ext  pkix.Extension
+		// conflict is what the refusal names; empty for an accepted extension.
+		conflict string
+		// handshake is set when crypto/x509 accepts the certificate, so that
+		// only this check can refuse it in a handshake.
+		handshake bool
+	}
+	cases := []entryCase{
+		{name: "CA issuer", ext: accessInfo(issuer), handshake: true},
+		{name: "two CA issuers", ext: accessInfo(issuer, issuer), handshake: true},
+		// 1.3.2147483647: the largest component crypto/x509 reads.
+		{name: "method with a large component", handshake: true,
+			ext: accessInfo(slices.Concat(derElement(6, 0x2b, 0x87, 0xff, 0xff, 0xff, 0x7f), uri))},
+		// encoding/asn1 and crypto/x509 refuse this component of 70 bits.
+		{name: "method with a huge component",
+			ext: accessInfo(slices.Concat(derElement(6, 0x2b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f), uri))},
+
+		{name: "cut short", ext: pkix.Extension{Id: ocspNameExt.Id, Value: ocspNameExt.Value[:len(ocspNameExt.Value)-1]}, conflict: unreadable},
+		{name: "data after the list", ext: pkix.Extension{Id: ocspNameExt.Id, Value: append(accessInfo(issuer).Value, 5, 0)}, conflict: unreadable},
+		{name: "OCSP location after an empty list", ext: pkix.Extension{Id: ocspNameExt.Id, Value: append([]byte{0x30, 0}, ocspNameExt.Value...)}, conflict: unreadable},
+		{name: "not a list", ext: pkix.Extension{Id: ocspNameExt.Id, Value: derElement(0x31, derElement(0x30, issuer...)...)}, conflict: unreadable},
+		{name: "empty list", ext: accessInfo(), conflict: unreadable, handshake: true},
+		{name: "entry that is no sequence", ext: pkix.Extension{Id: ocspNameExt.Id, Value: derElement(0x30, derElement(0x31, issuer...)...)}, conflict: unreadable},
+
+		{name: "empty entry", ext: accessInfo(nil), conflict: unreadable},
+		{name: "method missing", ext: accessInfo(uri), conflict: unreadable},
+		{name: "method of another type", ext: accessInfo(slices.Concat(derElement(4, issuerID...), uri)), conflict: unreadable},
+		{name: "method without content", ext: accessInfo(slices.Concat(derElement(6), uri)), conflict: unreadable},
+		{name: "method cut inside a component", ext: accessInfo(slices.Concat(derElement(6, 0x2b, 0x86), uri)), conflict: unreadable},
+		{name: "method with a padded component", ext: accessInfo(slices.Concat(derElement(6, 0x2b, 0x80, 1), uri)), conflict: unreadable},
+		{name: "method with a length of two bytes", ext: accessInfo(slices.Concat([]byte{6, 0x81, 8}, issuerID, uri)), conflict: unreadable},
+
+		{name: "location missing", ext: accessInfo(method), conflict: unreadable, handshake: true},
+		{name: "OCSP location missing", ext: accessInfo(derElement(6, ocspID...)), conflict: unreadable, handshake: true},
+		{name: "location of a universal type", ext: accessInfo(slices.Concat(method, derElement(0x16, 'c', 'a'))), conflict: unreadable, handshake: true},
+		{name: "location with tag 9", ext: accessInfo(slices.Concat(method, derElement(0x89, 'c', 'a'))), conflict: unreadable, handshake: true},
+		{name: "location cut short", ext: accessInfo(slices.Concat(method, []byte{0x82, 3, 'c', 'a'})), conflict: unreadable, handshake: true},
+
+		{name: "element after the location", ext: accessInfo(slices.Concat(issuer, derElement(5))), conflict: unreadable, handshake: true},
+		{name: "OCSP location after the location", ext: accessInfo(slices.Concat(issuer, derElement(6, ocspID...), uri)), conflict: unreadable, handshake: true},
+		{name: "unreadable entry after a CA issuer", ext: accessInfo(issuer, method), conflict: unreadable, handshake: true},
+	}
+	// The name forms of RFC 5280 §4.2.1.6: 0x80 is context-specific, 0x20
+	// constructed.
+	for tag, form := range []byte{0xa0, 0x81, 0x82, 0xa3, 0xa4, 0xa5, 0x86, 0x87, 0x88} {
+		name := fmt.Sprintf("name form %d", tag)
+		location, other := derElement(form, 5, 0), derElement(form^0x20, 5, 0)
+		cases = append(cases,
+			entryCase{name: name, ext: accessInfo(slices.Concat(method, location)), handshake: true},
+			entryCase{name: name + " of an OCSP location", ext: accessInfo(slices.Concat(derElement(6, ocspID...), location)), conflict: ocsp, handshake: true},
+			entryCase{name: name + " primitive for constructed or the reverse", ext: accessInfo(slices.Concat(method, other)), conflict: unreadable, handshake: true},
+		)
+	}
+
 	ca := newReloadCA(t, "norevavail-ca")
-	pair := peerPair(t, mtlsFor(t, ca, newReloadKey(t), 2, ca))
-	if pair.server.VerifyConnection == nil {
+	judge := peerPair(t, mtlsFor(t, ca, newReloadKey(t), 2, ca))
+	if judge.server.VerifyConnection == nil || judge.client.VerifyConnection == nil {
 		t.Fatal("no VerifyConnection callback without a revocation checker")
 	}
-	for name, value := range map[string][]byte{
-		"cut short":     ocspNameExt.Value[:len(ocspNameExt.Value)-1],
-		"trailing data": append([]byte{0x30, 0}, ocspNameExt.Value...),
-	} {
-		leaf := &x509.Certificate{
-			SerialNumber: big.NewInt(20),
-			Extensions:   []pkix.Extension{noRevAvailExt, {Id: ocspNameExt.Id, Value: value}},
-		}
-		state := tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{leaf, ca.cert}}}
-		if err := pair.server.VerifyConnection(state); !errors.Is(err, ErrNoRevAvailContradiction) {
-			t.Errorf("%s: VerifyConnection = %v, want ErrNoRevAvailContradiction", name, err)
-		}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			check := func(role string, err error) {
+				t.Helper()
+				if tc.conflict == "" {
+					if err != nil {
+						t.Errorf("%s refused an acceptable certificate: %v", role, err)
+					}
+					return
+				}
+				var refusal *NoRevAvailContradictionError
+				if !errors.As(err, &refusal) || refusal.Conflict != tc.conflict {
+					t.Errorf("%s's verdict = %v, want a refusal that names %q", role, err, tc.conflict)
+				}
+			}
+			leaf := &x509.Certificate{SerialNumber: big.NewInt(20), Extensions: []pkix.Extension{noRevAvailExt, tc.ext}}
+			state := tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{leaf, ca.cert}}}
+			check("listener callback", judge.server.VerifyConnection(state))
+			check("dialer callback", judge.client.VerifyConnection(state))
+			if !tc.handshake {
+				return
+			}
+			peer := peerPair(t, presenting(ca, noRevAvailCert(t, ca, 21, withExtensions(noRevAvailExt, tc.ext))))
+			serverErr, _ := updatingRFCsHandshake(t, judge.server, peer.client)
+			_, clientErr := updatingRFCsHandshake(t, peer.server, judge.client)
+			check("listener", serverErr)
+			check("dialer", clientErr)
+		})
 	}
 }
 
