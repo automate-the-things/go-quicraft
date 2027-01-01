@@ -355,12 +355,15 @@ carries the messages and never reads them:
   that one connection, whose methods are called one after another.
 - **The order.** Four frames cross on the connection's first stream. The dialer
   calls `Begin` and `Request` and sends its request. The acceptor waits for the
-  completed handshake, reads that request, and only then calls `Begin` and
-  `Request` and sends its own, so a peer that sends something else costs it no
-  hook call. The dialer calls `Authenticate` with the acceptor's request and
-  sends its authenticator. The acceptor calls `Verify`, and only when that
-  returned nil gives the dialer's request to `Authenticate` and sends the
-  result, so a refused dialer gets no authenticator. The dialer calls `Verify`.
+  completed handshake, reads that frame, and only then calls `Begin` and
+  `Request` and sends its own. Before those calls it checks only the framing of
+  the first frame: the header, the length, the version byte and that a request
+  is there. A peer whose first frame fails that check costs it no hook call; a
+  well-framed request of any content costs it `Begin` and `Request`. The dialer
+  calls `Authenticate` with the acceptor's request and sends its authenticator.
+  The acceptor calls `Verify`. Its hook gets the dialer's request only after
+  that call returned nil, as the argument of `Authenticate`, and the result is
+  sent, so a refused dialer gets no authenticator. The dialer calls `Verify`.
 - **Limits.** A request is 1 to `MaxPeerRequestSize` (65,535) bytes and an
   authenticator 1 to `MaxPeerAuthenticatorSize` (262,144). A hook that returns
   an empty or longer message refuses the peer (`PeerVerificationProveFailed`),
