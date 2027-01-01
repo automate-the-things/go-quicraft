@@ -117,8 +117,8 @@ func TestHostAPI_FullClusterRestart_KeepsAcknowledgedWrites(t *testing.T) {
 	assertExactData(ctx, t, cluster, shardID, acked)
 }
 
-// waitForSingleLeader waits until exactly one live host reports itself
-// leader of shardID and every live host names that same replica as leader.
+// waitForSingleLeader waits until every host is live, exactly one reports
+// itself leader of shardID and every host names that same replica as leader.
 // It returns the leader's index and fails the test when ctx ends first.
 func waitForSingleLeader(ctx context.Context, t *testing.T, cluster *testCluster, shardID uint64) int {
 	t.Helper()
@@ -141,8 +141,8 @@ func waitForSingleLeader(ctx context.Context, t *testing.T, cluster *testCluster
 	}
 }
 
-// singleLeader returns the index of the one live host leading shardID when
-// all live hosts agree on it, else -1 and a description of the disagreement.
+// singleLeader returns the index of the one host leading shardID when every
+// host is live and all agree on it, else -1 and a description of what differs.
 func singleLeader(cluster *testCluster, shardID uint64) (int, string) {
 	live := cluster.liveNodeIndexes()
 	if len(live) != len(cluster.addrs) {

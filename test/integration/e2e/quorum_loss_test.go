@@ -181,8 +181,8 @@ noLeaderLoop:
 		}
 
 		// Use a short timeout so we don't block the test for long.
-		// The proposal should fail quickly with ErrTimeout, ErrClosed,
-		// or context.DeadlineExceeded.
+		// The proposal should fail at once with ErrNotLeader, because the
+		// node knows no leader to forward it to.
 		propCtx, propCancel := context.WithTimeout(context.Background(), 2*time.Second)
 		cmd := applyorder.EncodeKVPut("should-fail-leaderless", "never-committed")
 		//quicraft:direct-propose every surviving node in turn must refuse; there is no leader to find
@@ -207,7 +207,7 @@ noLeaderLoop:
 //  1. Start 5-node cluster, write initial data
 //  2. Stop 3 nodes (quorum lost)
 //  3. Verify writes are rejected
-//  4. Add replacement nodes to restore quorum via membership changes
+//  4. Start a fresh host for one stopped replica to restore quorum
 //  5. Verify the restored cluster elects a leader and accepts writes
 //  6. Verify pre-quorum-loss data is intact on all live nodes
 func TestE2E_QuorumLoss_Recovery(t *testing.T) {
@@ -240,8 +240,8 @@ func TestE2E_QuorumLoss_Recovery(t *testing.T) {
 		len(expected), leaderIdx)
 
 	// Identify which nodes to stop: 2 followers only.
-	// Keep the leader alive so we can perform membership changes
-	// through it once quorum is restored.
+	// Keep the leader alive so the write proposed after quorum is lost
+	// goes through the replica that led the shard.
 	stoppedNodes := make([]int, 0, 2)
 	for i := range cluster.hosts {
 		if i == leaderIdx || len(stoppedNodes) >= 2 {
@@ -283,8 +283,9 @@ func TestE2E_QuorumLoss_Recovery(t *testing.T) {
 	}
 
 	// Wait for the leader to detect quorum loss and step down.
-	// The leader checks quorum on every heartbeat interval (~1 tick),
-	// so it needs a few ticks to notice the lost peers.
+	// The leader checks quorum once per election timeout (ElectionRTT
+	// ticks) and counts the peers heard since the previous check, so it
+	// can need two checks to notice the lost peers.
 	waitForCondition(t, failoverTimeout,
 		"leader steps down after quorum loss",
 		func() bool {

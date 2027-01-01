@@ -11,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jeremyhahn/go-quicraft/pkg/config"
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 	"github.com/jeremyhahn/go-quicraft/pkg/sm"
 )
@@ -105,15 +104,14 @@ func restartSingleVoterShard(t *testing.T, h *Host) {
 		t.Errorf("StopShard: %v", err)
 		return
 	}
-	scfg := testShardConfig(1, 1)
-	scfg.CheckQuorum = config.BoolPtr(false)
+	scfg := testSteadyShardConfig(1, 1)
 	if err := h.StartShard(map[uint64]string{1: "127.0.0.1:5000"}, false, testCreateFunc, scfg); err != nil {
 		t.Errorf("StartShard on the kept log: %v", err)
 		return
 	}
 	// The leader refuses a membership change until it has committed an entry of
 	// its new term, so being elected is not enough for the callers.
-	if !waitUntil(addressOwnerWait, func() bool {
+	if !campaignUntilLeader(h, 1, addressOwnerWait) || !waitUntil(addressOwnerWait, func() bool {
 		leader, _, ready, err := h.ShardReadReady(1)
 		return err == nil && ready && leader == 1
 	}) {
@@ -259,8 +257,8 @@ func TestAddressOwner_LaterProposalOwnsAddress(t *testing.T) {
 
 // TestAddressOwner_RefusedAddKeepsPendingAddress keeps an add appended and
 // uncommitted while the leader refuses a second add of the same replica. The
-// pending add can still commit, so its address must stay registered until it
-// fails too.
+// pending add can still commit, so its address must stay registered, also when
+// its request fails with the entry still in the log.
 func TestAddressOwner_RefusedAddKeepsPendingAddress(t *testing.T) {
 	const pendingAddr = "127.0.0.1:6308"
 	for _, tc := range []struct{ name, addr string }{
@@ -291,7 +289,14 @@ func TestAddressOwner_RefusedAddKeepsPendingAddress(t *testing.T) {
 			}
 
 			h.sweepPendingProposals(ns, time.Now().Add(time.Hour))
-			requireAddress(t, h, 2, "", "after the pending add failed")
+			// Waits: the entry is followed on the step worker, maybe after the sweep.
+			if !waitUntil(addressOwnerWait, func() bool {
+				got, err := h.registry.Resolve(1, 2)
+				return err == nil && got == pendingAddr && ns.loggedCount.Load() == 1
+			}) {
+				t.Error("the entry of the failed request holds no address")
+			}
+			requireAddress(t, h, 2, pendingAddr, "after the request of the pending add failed")
 			requireSpeculativeRecords(t, ns, 0)
 		})
 	}
@@ -323,7 +328,7 @@ func TestAddressOwner_ChainOfThreeFailsInAnyOrder(t *testing.T) {
 	for _, order := range [][3]int{{0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0}} {
 		var recs [3]*speculativeAddress
 		for i, addr := range addrs {
-			rec, err := h.preRegisterAddress(ns, ns.peer, proto.ConfigChange{Type: proto.AddNonVoting, ReplicaID: 2, Address: addr})
+			rec, err := h.preRegisterAddress(ns, ns.peer, proto.ConfigChange{Type: proto.AddNonVoting, ReplicaID: 2, Address: addr}, nextRequestKey())
 			if err != nil {
 				t.Fatalf("preRegisterAddress: %v", err)
 			}
@@ -408,13 +413,12 @@ func startGatedShard(t *testing.T) (h *Host, gate *updateGateSM, open func()) {
 	open = sync.OnceFunc(func() { close(gate.release) })
 	h = newTestHost(t)
 	t.Cleanup(open)
-	scfg := testShardConfig(1, 1)
-	scfg.CheckQuorum = config.BoolPtr(false)
+	scfg := testSteadyShardConfig(1, 1)
 	if err := h.StartShard(map[uint64]string{1: "127.0.0.1:5000"}, false,
 		func(_, _ uint64) interface{} { return gate }, scfg); err != nil {
 		t.Fatalf("StartShard: %v", err)
 	}
-	waitForLeader(t, h, 1)
+	electSteadyLeader(t, h, 1)
 	return h, gate, open
 }
 
@@ -517,14 +521,13 @@ func TestAddressOwner_RemovalReleasesConnectionAfterRollback(t *testing.T) {
 	gate := &updateGateSM{entered: make(chan struct{}, 8), release: make(chan struct{})}
 	open := sync.OnceFunc(func() { close(gate.release) })
 	t.Cleanup(open)
-	scfg := testShardConfig(1, 1)
-	scfg.CheckQuorum = config.BoolPtr(false)
+	scfg := testSteadyShardConfig(1, 1)
 	scfg.MemberIdentities = map[uint64]string{1: c.ids[1]}
 	if err := h.StartShard(map[uint64]string{1: c.nodes[0].addr}, false,
 		func(_, _ uint64) interface{} { return gate }, scfg); err != nil {
 		t.Fatalf("StartShard: %v", err)
 	}
-	waitForLeader(t, h, 1)
+	electSteadyLeader(t, h, 1)
 	ns := testLoadNode(h, 1)
 	ctx, cancel := context.WithTimeout(context.Background(), 4*addressOwnerWait)
 	defer cancel()

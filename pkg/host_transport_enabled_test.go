@@ -17,6 +17,7 @@ package quicraft
 import (
 	"context"
 	"net"
+	"reflect"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -70,7 +71,7 @@ func assertTransportHostServesShard(t *testing.T, h *Host) {
 }
 
 // TestNewHost_TransportEnabledWithBarrierAndMetrics exercises the default
-// production wiring that every other test in this package opts out of: a real
+// production wiring that most other tests in this package opt out of: a real
 // QUIC transport, a host-wide at-rest barrier, and a metrics collector. It
 // asserts the transport is created and started, and that a shard on this host
 // can elect, commit, and serve reads through the fully wired pipeline.
@@ -105,6 +106,24 @@ func TestNewHost_TransportEnabledWithBarrierAndMetrics(t *testing.T) {
 	assertTransportHostServesShard(t, h)
 }
 
+// assertFuncInstalled fails unless the function field owner.part.field is set.
+// The fields are unexported in other packages, so they are read by reflection;
+// a renamed field fails the test rather than passing it.
+func assertFuncInstalled(t *testing.T, owner any, part, field string) {
+	t.Helper()
+	inner := reflect.ValueOf(owner).Elem().FieldByName(part)
+	if !inner.IsValid() || inner.Kind() != reflect.Pointer || inner.IsNil() {
+		t.Fatalf("%T has no usable field %s", owner, part)
+	}
+	fn := inner.Elem().FieldByName(field)
+	if !fn.IsValid() || fn.Kind() != reflect.Func {
+		t.Fatalf("%T.%s has no function field %s", owner, part, field)
+	}
+	if fn.IsNil() {
+		t.Fatalf("%T.%s.%s is nil: the per-shard barrier resolver was not installed", owner, part, field)
+	}
+}
+
 // TestNewHost_TransportEnabledWithShardBarriers covers the per-shard barrier
 // wiring on the transport path: the resolver must be installed on both the
 // engine (snapshot encryption) and the transport (in-flight epoch pinning),
@@ -137,6 +156,9 @@ func TestNewHost_TransportEnabledWithShardBarriers(t *testing.T) {
 	if h.transport == nil {
 		t.Fatal("transport was not created although mTLS is configured")
 	}
+
+	assertFuncInstalled(t, h.engine, "snapshots", "shardBarriers")
+	assertFuncInstalled(t, h.transport, "snapshotRecv", "epochTrackerForShard")
 
 	// barrierForShard is the host-side view of the same routing the engine
 	// and transport resolvers use.

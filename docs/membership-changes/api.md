@@ -1,6 +1,6 @@
 # Membership changes: API
 
-> **Status: NORMATIVE** · Scope: go-quicraft membership · Last verified: 2026-12-23
+> **Status: NORMATIVE** · Scope: go-quicraft membership · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 > Go blocks are excerpts: declarations quoted from the package, and fragments
 > that compile against the public API once `host`, `ctx`, `shardID` and the
@@ -92,8 +92,8 @@ tracks, observers and witnesses included, and `ReplicaProgress.Role` is one of
 `ReplicaRoleVoter`, `ReplicaRoleObserver` or `ReplicaRoleWitness`. An embedder
 replacing a replica by learner-then-promote waits for the observer's `Match` to
 reach the leader's index before the promoting `AddNode`. `Replicas` is empty on
-a follower, on a paused replica, on one held on a log write the sealed barrier
-refused, and for the first call on a shard; the full type is in
+a follower, on a paused replica, on a failed one, on one held on a log write the
+sealed barrier refused, and for the first call on a shard; the full type is in
 [`../multi-group-host/api.md`](../multi-group-host/api.md#replicaprogress).
 `Host.DiagRemotes` renders the same state as text with a `role=` field.
 
@@ -178,8 +178,12 @@ it, then remove its data.
 - `RemoveData` on a running replica returns `*ShardNotStoppedError`, and so
   does one called before the stopped state machine's `Close` has returned.
   While the replica is still stopping, or a start holds the shard, it returns
-  `ErrShardNotReady`; while an import does, `ErrImportInProgress`. Wait for the
+  `ErrShardNotReady`; while an import, a `RelocateReplica` or another
+  `RemoveData` does, `ErrImportInProgress`. Wait for the
   stop to finish and call it again.
+- `RemoveData` returns an error matching `ErrInvalidOperation`, and changes
+  nothing, when the replica's snapshot record lies in another directory than its
+  bootstrap record selects.
 - A removal that fails part-way has recorded its intent durably. Call
   `RemoveData` again to finish it.
 - `RemoveData` retires the replica ID on this host. From then on `StartShard`
@@ -223,7 +227,7 @@ arrive either way, because the leader checks the index again.
 
 | Error | Meaning |
 |---|---|
-| `*StaleConfigChangeError` (`ErrStaleConfigChange`) | the `configChangeIndex` did not match; another change landed first. Re-read `Membership.ConfigChangeID` and retry. |
+| `*StaleConfigChangeError` (`ErrStaleConfigChange`) | the `configChangeIndex` did not match; another change landed first. Re-read `Membership.ConfigChangeID` and retry. An add bound at index 0 that reaches Raft after this replica lost the leadership matches `ErrStaleConfigChange` only, not the type. |
 | `ErrRejected` | another config change is still uncommitted, or the leader has not committed an entry of its term yet. Retry once the change commits, or after `OnLeaderReady`. |
 | `ErrTransferInProgress` | a leadership transfer is running. It is temporary; retry. |
 | `ErrMemberIdentityRequired` | an add without a node identity on a host with a transport |

@@ -64,8 +64,9 @@ func TestRecoverFromSnapshot_RejectsOversizedLengths(t *testing.T) {
 }
 
 // TestRecoverAcceptsExactMaxKeyAndValueLength holds the inclusive side of the
-// length bounds: a pair whose key and value are exactly as long as Update
-// admits must come back from a snapshot, for both KV backends. It is not
+// length bounds: a pair whose key is MaxKeyLength and whose value is
+// MaxValueLength bytes long must come back from a snapshot, for both KV
+// backends. It is not
 // parallel because each recovery holds a value of MaxValueLength bytes.
 func TestRecoverAcceptsExactMaxKeyAndValueLength(t *testing.T) {
 	key := bytes.Repeat([]byte("k"), MaxKeyLength)

@@ -193,8 +193,8 @@ func TestRemoteSyncSendsBuildDocker(t *testing.T) {
 	}
 }
 
-// TestMakefileInstallsNoLatest: every `go install` and `go get` in a recipe
-// names a pinned version, so a host install cannot drift from the image's.
+// TestMakefileInstallsNoLatest: no line of the Makefile but a comment names
+// @latest, which would let a host install drift from the image's.
 func TestMakefileInstallsNoLatest(t *testing.T) {
 	body := readRepoFile(t, filepath.Join(repoRoot, "Makefile"))
 	installs := 0

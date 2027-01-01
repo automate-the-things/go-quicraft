@@ -21,20 +21,19 @@ import (
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 )
 
-// The wire-forwarded Propose was the unvalidated path into the membership
+// The wire-forwarded Propose skips the Host's validation of the membership
 //
-// proto.Propose is exempt from the transport's sender binding — a follower
-// legitimately forwards client work to the leader — so a Propose reaches
-// handleLeaderPropose with msg.From whatever the sender chose, and r.send
-// rewrites From to the forwarding replica's own ID on the way, so a forged one
-// arrives wearing an honest follower's identity.
+// The host's sender binding covers proto.Propose like every other type, but it
+// vouches only for the replica that sent the message, not for the entries: a
+// follower legitimately forwards client work to the leader, and r.send writes
+// the forwarding replica's own ID into From on the way.
 //
-// handleLeaderPropose sanitised the entry TYPE and enforced the one-pending-
-// config-change rule, then ran validateConfigChangePolicy: the voting-member cap
-// and the witness policy. Nothing else. No duplicate identity, no duplicate
-// address, no Removed tombstone, no empty address. And an undecodable payload
-// logged a warning and returned nil, so it entered the log having been judged by
-// nothing at all.
+// Besides the entry TYPE and the one-pending-config-change rule,
+// handleLeaderPropose runs the full membership validator on each config change.
+// validateConfigChangePolicy alone would make none of the four structural
+// checks tested here: duplicate identity, duplicate address, Removed tombstone,
+// empty address. An undecodable payload is
+// refused, because it would enter the log having been judged by nothing at all.
 //
 // Duplicate identity is the sharpest of these. committedSenderBinding
 // authenticates purely on peer.Identity == binding.Identity, so two replica IDs
@@ -43,10 +42,10 @@ import (
 // independent, and quorum intersection — the property every Raft safety argument
 // rests on — is gone.
 //
-// The fix is the leader's propose-time gate running the FULL membership
-// validator, and nowhere else. It must NOT move to the apply path: handleAddNode
-// deliberately does not re-validate, because refusing an already-committed
-// config change makes replicas diverge.
+// The gate is the leader's propose-time run of the FULL membership validator.
+// It must NOT move to the apply path: handleAddNode deliberately does not
+// re-check the cap, the identity or a duplicate address, because refusing an
+// already-committed config change makes replicas diverge.
 
 // leaderPeerWithMembership returns a single-voter Peer that has been elected
 // leader, seeded with ms. A single-voter shard elects itself, which keeps these
@@ -86,15 +85,15 @@ func proposeConfigChangeOverTheWire(t *testing.T, p *Peer, cc proto.ConfigChange
 //   - duplicate_identity is the quorum-forgery case. The configuration already
 //     binds "identity-1" to replica 1; adding replica 7 with the SAME identity
 //     lets one keypair authenticate as two independent members of the quorum.
-//   - duplicate_address is the address-path equivalent: a certificate is
-//     matched on the address alone, so two active replicas at one committed
-//     address let the single host behind it speak as both.
+//   - duplicate_address is the address-path equivalent: two active replicas at
+//     one committed address are one endpoint, counted as two independent
+//     members of the quorum.
 //   - removed_replica is the tombstone. The Removed set is the per-shard
-//     DENY-list; re-adding a tombstoned replica un-removes it on every
-//     replica, because the apply path converges on the committed entry.
-//   - empty_address is the structural rule: an AddNode with no address commits
-//     a voter nothing can reach, changing the quorum denominator with no way
-//     to satisfy it.
+//     DENY-list; the apply path refuses to re-add a tombstoned replica, so the
+//     entry would commit and change nothing.
+//   - empty_address is the structural rule: a voter with no address is one
+//     nothing can reach. The apply path refuses the entry too, so it would
+//     commit and change nothing.
 func TestWirePropose_InvalidConfigChangeIsRefused(t *testing.T) {
 	quietLogs(t)
 
@@ -251,12 +250,11 @@ func TestWirePropose_NormalEntriesAreUntouched(t *testing.T) {
 }
 
 // TestApplyPath_StillAcceptsACommittedDuplicateIdentity is the divergence
-// control, and it is the reason the fix lives at the propose gate and NOWHERE
-// else. Once an entry is COMMITTED it is agreed replicated state: a replica that
-// refuses it holds a membership the rest of the shard does not, and nothing
-// later repairs it (configChangeID never advances past a skipped entry). The
-// apply path must therefore stay convergent even for a change the propose gate
-// would have rejected — an older leader, a rolling upgrade, or a log written
+// control, and it is the reason the rule lives at the propose gate and not on
+// the apply path. Once an entry is COMMITTED it is agreed replicated state: a
+// replica that refuses it holds a membership the rest of the shard does not, and
+// nothing later repairs it (a committed entry is folded once). The apply path
+// must therefore stay convergent even for a change the propose gate would have rejected — an older leader, a rolling upgrade, or a log written
 // before the gate existed can all produce one.
 func TestApplyPath_StillAcceptsACommittedDuplicateIdentity(t *testing.T) {
 	quietLogs(t)

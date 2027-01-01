@@ -229,8 +229,8 @@ func TestSendBatch_StreamUnavailableDropsBatch(t *testing.T) {
 func TestSendBatch_OversizedFrameDropsBatch(t *testing.T) {
 	tr, rec := newDropTransport(t)
 
-	// Incompressible payload just past MaxFrameSize, so Snappy cannot shrink
-	// it back under the cap and MarshalFrame must reject it.
+	// Payload just past MaxFrameSize: the sendability check measures the
+	// uncompressed message, so it refuses this one before Snappy runs.
 	cmd := make([]byte, int(MaxFrameSize)+64*1024)
 	if _, err := rand.Read(cmd); err != nil {
 		t.Fatalf("rand.Read failed: %v", err)
@@ -327,9 +327,9 @@ func TestCopySnapshotRefs_DetachesEveryReference(t *testing.T) {
 	}
 }
 
-// TestCopySnapshotRefs_PreservesNilDistinction pins the wire-format detail that
-// a nil map and an empty map are NOT interchangeable: the encoder distinguishes
-// them, so materialising empty maps here would change the bytes on the wire.
+// TestCopySnapshotRefs_PreservesNilDistinction pins that the copy keeps a nil
+// map nil and an empty map empty. The encoder writes a zero count for both, so
+// the bytes on the wire are the same either way.
 func TestCopySnapshotRefs_PreservesNilDistinction(t *testing.T) {
 	s := proto.Snapshot{Index: 1}
 	copySnapshotRefs(&s)

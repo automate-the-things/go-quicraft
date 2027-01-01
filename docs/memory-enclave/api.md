@@ -1,6 +1,6 @@
 # Memory enclave: API
 
-> **Status: NORMATIVE** · Scope: go-quicraft's use of go-enclave protected memory · Last verified: 2026-12-23
+> **Status: NORMATIVE** · Scope: go-quicraft's use of go-enclave protected memory · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 ## Transport coverage
@@ -22,7 +22,7 @@ feature exists to prevent.
 
 ## Go API
 
-Import: `github.com/jeremyhahn/go-enclave` (go-quicraft requires v0.13.24-alpha).
+Import: `github.com/jeremyhahn/go-enclave` (go-quicraft requires v0.13.87-alpha).
 
 All of the surface belongs to go-enclave. go-quicraft declares no
 protected-memory type, alias or wrapper, and re-exports nothing: consumers
@@ -67,7 +67,7 @@ type Freezer interface {
 |---|---|
 | Request | none |
 | Response | none |
-| Errors | `ErrEnclaveDestroyed` on a nil or destroyed enclave; `ErrLockedMemoryUnavailable` when the kernel refuses the `mprotect` |
+| Errors | `ErrEnclaveDestroyed` on a destroyed enclave; `ErrLockedMemoryUnavailable` when the kernel refuses the `mprotect` |
 | Permission | none |
 
 Idempotent and irreversible; there is no way to unfreeze. It takes the write
@@ -184,7 +184,7 @@ each borrow to the code that uses the bytes, and copy nothing out of it.
 No accessor returns the slice outside a borrow, and none returns the material
 as a string.
 
-`Destroy` returns `nil` for a successful release, for a nil enclave and for
+`Destroy` returns `nil` for a successful release and for
 every call after a successful release. It returns `ErrReleasedWithoutWipe` when
 a denied `mprotect` on a frozen enclave forced a bare unmap (the pages are
 gone; a writable enclave was wiped before the `mprotect` and returns `nil`), and

@@ -33,8 +33,8 @@ const LockFilePerms = 0o600
 
 // DirLock is an exclusive lock on a directory, held through a lock file
 // inside it until Close. The lock is advisory and taken on an open file
-// description (flock on unix, LockFileEx on Windows), so it is refused to a
-// second open in the same process as well as to another process, and the
+// description (flock on unix other than aix, LockFileEx on Windows; LockDir
+// fails on every other platform), so it is refused to a second open in the same process as well as to another process, and the
 // kernel drops it when the holder dies: a crash never leaves a stale lock.
 //
 // The lock file is never removed. Removing it on Close would let an opener
@@ -49,8 +49,8 @@ type DirLock struct {
 
 // LockDir takes the exclusive lock on dir through the file name inside it,
 // creating the file (mode LockFilePerms) when absent and fsyncing dir so the
-// created entry is durable. dir must exist. A directory already held fails
-// immediately with an error wrapping ErrDirLocked and naming the path; it
+// created entry is durable. dir must exist. A directory already held through
+// the same name fails immediately with an error wrapping ErrDirLocked and naming the path; it
 // never waits.
 func LockDir(dir, name string) (*DirLock, error) {
 	path := filepath.Join(dir, name)

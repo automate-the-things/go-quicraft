@@ -151,7 +151,7 @@ func TestCleanStaleConnections(t *testing.T) {
 		t.Fatalf("expected 1 connection, got %d", t1.ConnectionCount())
 	}
 
-	// Close the connection from the remote side.
+	// Close the connection locally.
 	conn.CloseWithError(0, "test close")
 	waitForChan(t, conn.Context().Done(), 5*time.Second, "closed connection context not done")
 
@@ -187,7 +187,8 @@ func TestGetStreamReusesExisting(t *testing.T) {
 	}
 }
 
-// TestGetStreamHeartbeatUsesIndexZero verifies heartbeat stream index.
+// TestGetStreamHeartbeatUsesIndexZero verifies that heartbeats and data of
+// one shard get different streams.
 func TestGetStreamHeartbeatUsesIndexZero(t *testing.T) {
 	t1, t2, _, _, cleanup := transportPair(t, 42)
 	defer cleanup()
@@ -288,14 +289,14 @@ func TestDialConnectionServerNameExtraction(t *testing.T) {
 	})
 
 	t.Run("falls back to localhost for empty host", func(t *testing.T) {
-		// Addresses like ":4001" have empty host, which should default
-		// to "localhost". This test verifies no error on parse.
+		// Addresses like ":4001" have empty host, which the dial refuses
+		// with ErrEmptyDialHost. This test does not dial one.
 		t1, t2, _, _, cleanup := transportPair(t, 42)
 		defer cleanup()
 
-		// The actual transport pair uses resolved addresses (127.0.0.1:PORT),
-		// so we test the empty host fallback indirectly: verify getConnection
-		// works with an address that resolves to the peer.
+		// The actual transport pair uses resolved addresses (127.0.0.1:PORT):
+		// verify getConnection works with an address that resolves to the
+		// peer.
 		target := t2.Addr().String()
 		conn, err := t1.getConnection(target, "")
 		if err != nil {
@@ -386,7 +387,7 @@ func TestCleanStaleConnectionsEvictsStreams(t *testing.T) {
 		t.Fatal("expected pooled streams before connection death")
 	}
 
-	// Kill the connection from the remote side.
+	// Kill the connection locally.
 	conn, err := t1.getConnection(target, "")
 	if err != nil {
 		t.Fatalf("getConnection failed: %v", err)
@@ -461,7 +462,7 @@ func TestCleanStaleConnectionsKeepsLiveStreams(t *testing.T) {
 	target2 := t2.Addr().String()
 	target3 := t3.Addr().String()
 
-	// Create streams to both t2 and t3. dialConnection also pre-opens a
+	// Create streams to both t2 and t3. dialAndPool also pre-opens a
 	// heartbeat stream (index 0) asynchronously for each new connection.
 	_, err = t1.getStream(target2, 1, false, "")
 	if err != nil {
@@ -513,7 +514,7 @@ func TestGetConnectionDeadEvictsStreams(t *testing.T) {
 
 	target := t2.Addr().String()
 
-	// Create a data stream on the connection. dialConnection also
+	// Create a data stream on the connection. dialAndPool also
 	// pre-opens a heartbeat stream asynchronously.
 	_, err := t1.getStream(target, 1, false, "")
 	if err != nil {
@@ -585,7 +586,7 @@ func TestEvictStreamsForTargetNonExistent(t *testing.T) {
 	}
 }
 
-// TestPreOpenHeartbeatStream verifies that dialConnection proactively opens
+// TestPreOpenHeartbeatStream verifies that dialAndPool proactively opens
 // a heartbeat stream (index 0) so that the first heartbeat send on a new
 // connection does not pay the OpenStreamSync latency.
 func TestPreOpenHeartbeatStream(t *testing.T) {
@@ -614,8 +615,7 @@ func TestPreOpenHeartbeatStream(t *testing.T) {
 		return ok
 	})
 
-	// Verify getStream returns the pre-opened heartbeat stream without
-	// needing to open a new one (cache hit path).
+	// Verify getStream returns a heartbeat stream once one is pre-opened.
 	stream, err := t1.getStream(target, 1, true, "")
 	if err != nil {
 		t.Fatalf("getStream(heartbeat) failed: %v", err)
@@ -664,9 +664,9 @@ func TestPreOpenHeartbeatStreamNoRaceWithGetStream(t *testing.T) {
 }
 
 // TestPreOpenHeartbeatStreamDeadConnection verifies that preOpenHeartbeatStream
-// handles a dead connection gracefully (non-fatal failure). We use a separate
-// target address that has never been dialed by the transport, so no async
-// preOpenHeartbeatStream goroutine from dialConnection is in flight.
+// handles a dead connection gracefully (non-fatal failure). The test waits for
+// the pre-open of its own dial first, so no async preOpenHeartbeatStream
+// goroutine from dialAndPool is in flight.
 func TestPreOpenHeartbeatStreamDeadConnection(t *testing.T) {
 	t1, t2, _, _, cleanup := transportPair(t, 42)
 	defer cleanup()
@@ -679,13 +679,13 @@ func TestPreOpenHeartbeatStreamDeadConnection(t *testing.T) {
 		t.Fatalf("getConnection failed: %v", err)
 	}
 
-	// Wait for the async preOpenHeartbeatStream from dialConnection to
+	// Wait for the async preOpenHeartbeatStream from dialAndPool to
 	// complete so it does not interfere with our test.
 	pollUntil(t, 5*time.Second, 5*time.Millisecond, "heartbeat stream not pre-opened", func() bool {
 		return countStreamsForTarget(t1, target) == 1
 	})
 
-	// Evict any streams that were pre-opened by dialConnection.
+	// Evict any streams that were pre-opened by dialAndPool.
 	t1.evictStreamsForTarget(target)
 
 	// Close the connection so OpenStreamSync will fail.
@@ -710,8 +710,8 @@ func TestPreOpenHeartbeatStreamDeadConnection(t *testing.T) {
 	}
 }
 
-// TestStreamCount verifies the StreamCount method returns the correct
-// count across all shards.
+// TestStreamCount verifies the StreamCount method returns zero before any
+// stream is opened and a non-zero count after.
 func TestStreamCount(t *testing.T) {
 	t1, t2, _, _, cleanup := transportPair(t, 42)
 	defer cleanup()
@@ -738,8 +738,7 @@ func TestStreamCount(t *testing.T) {
 
 // TestPreOpenHeartbeatStreamTrackedByWaitGroup verifies that the
 // preOpenHeartbeatStream goroutine is tracked by the transport's WaitGroup.
-// Without tracking, Stop() could complete before the goroutine finishes,
-// causing it to access cleared stream shard maps and potentially panic.
+// Without tracking, Stop() could complete before the goroutine finishes.
 func TestPreOpenHeartbeatStreamTrackedByWaitGroup(t *testing.T) {
 	t1, t2, _, _, cleanup := transportPair(t, 42)
 	_ = cleanup // we manually stop
@@ -784,7 +783,7 @@ func TestPreOpenHeartbeatStreamExitsEarlyWhenStopped(t *testing.T) {
 		t.Fatalf("getConnection failed: %v", err)
 	}
 
-	// Wait for the initial preOpenHeartbeatStream from dialConnection.
+	// Wait for the initial preOpenHeartbeatStream from dialAndPool.
 	pollUntil(t, 5*time.Second, 5*time.Millisecond, "heartbeat stream not pre-opened", func() bool {
 		return countStreamsForTarget(t1, target) == 1
 	})
@@ -797,7 +796,7 @@ func TestPreOpenHeartbeatStreamExitsEarlyWhenStopped(t *testing.T) {
 	// immediately without opening a stream.
 	t1.stopped.Store(true)
 
-	// Call preOpenHeartbeatStream directly (simulating what dialConnection does).
+	// Call preOpenHeartbeatStream directly (simulating what dialAndPool does).
 	// With the stopped check, it should return without creating a stream.
 	t1.wg.Add(1) // manually add since we call directly
 	t1.preOpenHeartbeatStream(target, conn)
@@ -812,7 +811,7 @@ func TestPreOpenHeartbeatStreamExitsEarlyWhenStopped(t *testing.T) {
 	}
 }
 
-// TestEvictStaleOutboundEmptyTarget verifies that evictStaleOutbound
+// TestEvictStaleOutboundEmptyTarget verifies that evictStaleOutboundOnRecv
 // returns immediately for an empty target string without touching the
 // connection pool.
 func TestEvictStaleOutboundEmptyTarget(t *testing.T) {
@@ -828,7 +827,7 @@ func TestEvictStaleOutboundEmptyTarget(t *testing.T) {
 	}
 }
 
-// TestEvictStaleOutboundNoConnection verifies that evictStaleOutbound
+// TestEvictStaleOutboundNoConnection verifies that evictStaleOutboundOnRecv
 // is safe when the target has no cached connection. This is the common
 // case when we receive a message from a peer we have never dialed.
 func TestEvictStaleOutboundNoConnection(t *testing.T) {
@@ -844,9 +843,9 @@ func TestEvictStaleOutboundNoConnection(t *testing.T) {
 	}
 }
 
-// TestEvictStaleOutboundAliveConnection verifies that evictStaleOutbound
-// does not evict a connection that is still alive. The fast path checks the
-// connection context and returns without modification.
+// TestEvictStaleOutboundAliveConnection verifies that evictStaleOutboundOnRecv
+// does not evict a connection that is still alive when the batch carries no
+// boot epoch.
 func TestEvictStaleOutboundAliveConnection(t *testing.T) {
 	t1, t2, _, _, cleanup := transportPair(t, 42)
 	defer cleanup()
@@ -870,7 +869,7 @@ func TestEvictStaleOutboundAliveConnection(t *testing.T) {
 
 	// Let the stream pool reach steady state BEFORE snapshotting it.
 	//
-	// dialConnection pre-opens the heartbeat stream in a goroutine
+	// dialAndPool pre-opens the heartbeat stream in a goroutine
 	// (`go t.preOpenHeartbeatStream(...)`) and nothing here joins it, so the
 	// count reaches its final value asynchronously. Snapshotting first and
 	// asserting equality afterwards made the assertion a race against that
@@ -895,7 +894,7 @@ func TestEvictStaleOutboundAliveConnection(t *testing.T) {
 	connsBefore := t1.ConnectionCount()
 	streamsBefore := t1.StreamCount()
 
-	// evictStaleOutbound should detect the connection is alive and skip eviction.
+	// evictStaleOutboundOnRecv should detect the connection is alive and skip eviction.
 	t1.evictStaleOutboundOnRecv(target, 0, nil)
 
 	if t1.ConnectionCount() != connsBefore {
@@ -908,7 +907,7 @@ func TestEvictStaleOutboundAliveConnection(t *testing.T) {
 	}
 }
 
-// TestEvictStaleOutboundDeadConnection verifies that evictStaleOutbound
+// TestEvictStaleOutboundDeadConnection verifies that evictStaleOutboundOnRecv
 // removes a dead connection and evicts all associated pooled streams. This
 // is the primary code path: a peer restarted, the old outbound connection
 // context is cancelled, and we clean up on the receive path.
@@ -948,7 +947,7 @@ func TestEvictStaleOutboundDeadConnection(t *testing.T) {
 	conn.CloseWithError(0, "simulate peer restart")
 	waitForChan(t, conn.Context().Done(), 5*time.Second, "closed connection context not done")
 
-	// evictStaleOutbound should detect the dead context and clean up.
+	// evictStaleOutboundOnRecv should detect the dead context and clean up.
 	t1.evictStaleOutboundOnRecv(target, 0, nil)
 
 	if t1.ConnectionCount() != 0 {
@@ -1138,10 +1137,8 @@ func countStreamsForTarget(tr *QUICTransport, target string) int {
 }
 
 // TestGetStreamReturnesFreshStreamAfterEviction verifies that getStream does
-// not return a stale stream when the connection is evicted between the stream
-// lookup and the connection lookup. This exercises the re-verification guard
-// that detects when a cached stream has been removed by evictStreamsForTarget
-// during the window between the two reads.
+// not return a stale stream after the connection and its streams were evicted.
+// The eviction is complete before getStream runs, so the stream lookup misses.
 func TestGetStreamReturnesFreshStreamAfterEviction(t *testing.T) {
 	t1, t2, _, _, cleanup := transportPair(t, 42)
 	defer cleanup()
@@ -1169,12 +1166,11 @@ func TestGetStreamReturnesFreshStreamAfterEviction(t *testing.T) {
 	}
 	conn.CloseWithError(0, "test kill for stale stream race")
 
-	// Remove the connection and evict all streams, simulating the race
-	// where another goroutine evicts between stream read and conn read.
+	// Remove the connection and evict all streams.
 	t1.removeConnection(target, conn)
 	t1.evictStreamsForTarget(target)
 
-	// Now getStream should detect the stale stream and fall through to
+	// Now getStream should find no cached stream and fall through to
 	// the slow path, dialing a new connection and opening a fresh stream.
 	s2, err := t1.getStream(target, 1, false, "")
 	if err != nil {
@@ -1191,8 +1187,8 @@ func TestGetStreamReturnesFreshStreamAfterEviction(t *testing.T) {
 // TestGetStreamFreshStreamUnderConcurrentEviction uses concurrent goroutines
 // to exercise the race window between stream lookup and connection lookup in
 // getStream. One goroutine repeatedly evicts the connection and streams while
-// another calls getStream. The test verifies no stale streams are returned
-// and no data races occur (run with -race).
+// another calls getStream. The test verifies no nil stream is returned without
+// an error and no data races occur (run with -race).
 func TestGetStreamFreshStreamUnderConcurrentEviction(t *testing.T) {
 	t1, t2, _, _, cleanup := transportPair(t, 42)
 	defer cleanup()
@@ -1458,9 +1454,8 @@ func TestGetStreamReturnsPromptlyOnShutdown(t *testing.T) {
 		t.Fatalf("getConnection failed: %v", err)
 	}
 
-	// Take the pre-opened heartbeat stream out of the pool, so getStream
-	// takes the slow path and nothing but the shutdown can release the open
-	// below.
+	// Take the pre-opened heartbeat stream out of the pool, so nothing but
+	// the shutdown can release the open below.
 	takeHeartbeatStream(t, t1, target)
 
 	// Use up the peer's stream credit so OpenStreamSync blocks until its
@@ -1493,10 +1488,10 @@ func TestGetStreamReturnsPromptlyOnShutdown(t *testing.T) {
 	}
 }
 
-// TestDialConnectionReturnsPromptlyOnShutdown verifies that dialConnection
+// TestDialConnectionReturnsPromptlyOnShutdown verifies that dialAndPool
 // returns promptly when shutdownCtx is cancelled, rather than blocking for
 // the full dialTimeout. This guards against the regression where
-// dialConnection used context.Background() instead of t.shutdownCtx.
+// dialAndPool used context.Background() instead of t.shutdownCtx.
 func TestDialConnectionReturnsPromptlyOnShutdown(t *testing.T) {
 	handler := newTestHandler()
 	reg := registry.NewRegistry()
@@ -1535,7 +1530,7 @@ func TestDialConnectionReturnsPromptlyOnShutdown(t *testing.T) {
 	waitBlockedIn(t, idC, "quic-go.(*Transport).Dial", 5*time.Second)
 
 	// Cancel shutdownCtx by stopping the transport. This should unblock
-	// dialConnection promptly.
+	// dialAndPool promptly.
 	start := time.Now()
 	tr.Stop()
 
@@ -1602,7 +1597,7 @@ func TestRemoveAndCloseConnection_WithExistingConnection(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// getStream edge cases (conn.go:215 - 67.6% coverage)
+// getStream edge cases
 // ---------------------------------------------------------------------------
 
 // TestGetStream_StoppedTransportReturnsError verifies getStream returns
@@ -1631,7 +1626,7 @@ func TestGetStream_StoppedTransportReturnsError(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// connectionCleanupOnce panic path (conn.go:384 - 66.7% coverage)
+// connectionCleanupOnce panic path
 // ---------------------------------------------------------------------------
 
 // TestConnectionCleanupOnce_PanicReturnsTrueAndRecovers verifies that
@@ -1705,7 +1700,7 @@ func TestConnectionCleanupOnce_StopCReturnsFalse(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// connectionCleanup restart loop (conn.go:363 - 62.5% coverage)
+// connectionCleanup restart loop
 // ---------------------------------------------------------------------------
 
 // TestConnectionCleanup_ExitsOnStopAfterNormalReturn verifies the outer
@@ -1741,24 +1736,6 @@ func TestConnectionCleanup_ExitsOnStopAfterNormalReturn(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// sendQueueWorkerOnce heartbeat drain paths (quic.go:620 - 74.4% coverage)
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// localAddr (quic.go:1177-1182)
-// ---------------------------------------------------------------------------
-
-// TestLocalAddr_BeforeStart verifies that localAddr falls back to the
-// configured address before Start is called.
-
-// ---------------------------------------------------------------------------
-// Send with deep-copy of entries (quic.go:496-507)
-// ---------------------------------------------------------------------------
-
-// TestSend_DeepCopyEntries verifies that Send deep-copies entries to break
-// alias with the caller's slice.
-
 func TestDialConnection_InvalidTarget(t *testing.T) {
 	handler := newTestHandler()
 	reg := registry.NewRegistry()
@@ -1780,16 +1757,6 @@ func TestDialConnection_InvalidTarget(t *testing.T) {
 		t.Fatal("expected error for invalid target")
 	}
 }
-
-// TestDialConnection_EmptyHost verifies that an empty host in the target
-// defaults to "localhost".
-
-// ---------------------------------------------------------------------------
-// SendSnapshotStreaming round-trip (quic.go:1053 - 17.5% coverage)
-// ---------------------------------------------------------------------------
-
-// TestSendSnapshotStreaming_RoundTrip verifies that SendSnapshotStreaming
-// correctly streams chunks to the receiver and the snapshot is processed.
 
 // TestDialConnection_WithEventListener verifies that connection events
 // are fired when an event listener is configured.
@@ -1850,13 +1817,12 @@ func TestDialConnection_WithEventListener(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// connectionCleanup panic-restart path (conn.go:371-377)
+// connectionCleanup panic-restart path
 // ---------------------------------------------------------------------------
 
 // TestConnectionCleanup_PanicRestartsAndExitsOnStop verifies that the
-// connectionCleanup loop restarts after a panic and then exits cleanly
-// when stopC is closed. This exercises the panic restart + shutdown check
-// path at conn.go:371-377.
+// connectionCleanup loop enters its restart delay after a panic and exits
+// cleanly, without a restart, when stopC is closed during that delay.
 
 func TestConnectionCleanup_PanicRestartsAndExitsOnStop(t *testing.T) {
 	handler := newTestHandler()
@@ -1901,15 +1867,6 @@ func TestConnectionCleanup_PanicRestartsAndExitsOnStop(t *testing.T) {
 		t.Fatal("connectionCleanup did not exit after panic restart + stop")
 	}
 }
-
-// ---------------------------------------------------------------------------
-// sendQueueWorker panic-restart path (quic.go:607-613)
-// ---------------------------------------------------------------------------
-
-// TestSendQueueWorker_PanicRestartsAndExitsOnStop verifies that the
-// sendQueueWorker loop restarts after a panic and exits when stopC
-// is closed. This exercises the panic restart + shutdown check path
-// at quic.go:607-613.
 
 func TestEvictStaleOutboundOnRecv_PeerRestartDetected(t *testing.T) {
 	mtls := testMTLSConfig(t)
@@ -1985,14 +1942,6 @@ func TestEvictStaleOutboundOnRecv_PeerRestartDetected(t *testing.T) {
 	})
 }
 
-// ---------------------------------------------------------------------------
-// sendHeartbeatBatch error paths (heartbeat.go:108-127)
-// ---------------------------------------------------------------------------
-
-// TestSendHeartbeatBatch_MarshalErrorReturnsBuffer verifies that
-// if MarshalTo fails during heartbeat batch serialization, the
-// buffer is returned to the pool.
-
 func TestRemoveAndCloseConnection_ConnectionAlreadyClosed(t *testing.T) {
 	t1, t2, _, handler2, cleanup := transportPair(t, 42)
 	defer cleanup()
@@ -2006,7 +1955,6 @@ func TestRemoveAndCloseConnection_ConnectionAlreadyClosed(t *testing.T) {
 	target := t2.Addr().String()
 
 	// Close the underlying connection first, then call removeAndCloseConnection.
-	// This should trigger the closeErr != nil path.
 	t1.connMu.RLock()
 	conn := t1.conns[target]
 	t1.connMu.RUnlock()
@@ -2015,7 +1963,7 @@ func TestRemoveAndCloseConnection_ConnectionAlreadyClosed(t *testing.T) {
 		conn.CloseWithError(0, "pre-close")
 	}
 
-	// Now removeAndCloseConnection should handle the close error gracefully.
+	// Now removeAndCloseConnection should remove the closed connection.
 	t1.removeAndCloseConnection(target, "already closed test")
 
 	if t1.ConnectionCount() != 0 {
@@ -2024,7 +1972,7 @@ func TestRemoveAndCloseConnection_ConnectionAlreadyClosed(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// getStream slow path with stale dedup (conn.go:287-356)
+// getStream slow path with stale dedup
 // ---------------------------------------------------------------------------
 
 // TestGetStream_StaleConnectionFastPathEviction verifies that getStream
@@ -2103,14 +2051,6 @@ func TestGetStream_StaleConnectionFastPathEviction(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// handleConnection error paths - connection close and stream error
-// (recv.go:242-279)
-// ---------------------------------------------------------------------------
-
-// TestHandleConnection_ConnectionContextCancelled verifies that the
-// connection handler exits when the connection context is cancelled.
-
 func TestEvictStreamsForTarget_WithMultipleStreams(t *testing.T) {
 	t1, t2, _, handler2, cleanup := transportPair(t, 42)
 	defer cleanup()
@@ -2145,14 +2085,6 @@ func TestEvictStreamsForTarget_WithMultipleStreams(t *testing.T) {
 		t.Fatal("expected non-nil stream after eviction")
 	}
 }
-
-// ---------------------------------------------------------------------------
-// receiveChunks validateChunk failure (snapshot_recv.go:232-241)
-// ---------------------------------------------------------------------------
-
-// TestReceiveChunks_ValidateChunkFailure verifies that a chunk failing
-// validation causes receiveChunks to return early without delivering
-// any chunks to the handler.
 
 func TestGetStream_SlowPathStaleDedup(t *testing.T) {
 	mtls := testMTLSConfig(t)
@@ -2194,9 +2126,8 @@ func TestGetStream_SlowPathStaleDedup(t *testing.T) {
 	})
 	handler2.waitBatch(t, 10*time.Second)
 
-	// Now evict the fast-path cached stream so the next getStream
-	// enters the slow path, but leave a stale stream in the shard map
-	// by stopping t2 (killing the connection) without evicting streams.
+	// Leave a stale stream in the shard map by stopping t2 (killing the
+	// connection) without evicting streams.
 	t1.connMu.RLock()
 	dead := t1.conns[t2Addr]
 	t1.connMu.RUnlock()
@@ -2208,7 +2139,7 @@ func TestGetStream_SlowPathStaleDedup(t *testing.T) {
 	// now-dead connection.
 	t1.removeConnection(t2Addr, dead)
 
-	// Restart t2 on the same address so the retry can succeed.
+	// Restart t2 on the same address so the dial can succeed.
 	t2b, err := NewQUICTransport(Config{
 		ListenAddress: t2Addr,
 		DeploymentID:  42,
@@ -2223,10 +2154,10 @@ func TestGetStream_SlowPathStaleDedup(t *testing.T) {
 	defer t2b.Stop()
 
 	// getStream should:
-	// 1. Miss the fast path (connection removed)
-	// 2. Enter slow path, dial fresh connection
-	// 3. Find existing stale stream in shard
-	// 4. Detect it's stale (!connOK), discard + retry
+	// 1. Find the stale stream, whose connection is no longer pooled
+	// 2. Drop it from the shard
+	// 3. Enter slow path, dial fresh connection
+	// 4. Open and pool a new stream
 	stream, err := t1.getStream(t2Addr, 1, false, "")
 	if err != nil {
 		t.Fatalf("getStream stale dedup retry failed: %v", err)
@@ -2234,15 +2165,6 @@ func TestGetStream_SlowPathStaleDedup(t *testing.T) {
 		t.Fatal("expected non-nil stream from stale dedup retry")
 	}
 }
-
-// ---------------------------------------------------------------------------
-// handleMessageFrame compressed path with entries (covers bulk Cmd copy +
-// compressed flag + snappy pool return all in one flow)
-// ---------------------------------------------------------------------------
-
-// TestHandleMessageFrame_CompressedMultiMessageWithEntries exercises the
-// full compressed receive path with multiple messages containing entries,
-// hitting bulk Cmd copy, compressed flag handling, and snappy pool return.
 
 func TestEvictStaleOutboundOnRecv_InboundChanged(t *testing.T) {
 	mtls := testMTLSConfig(t)
@@ -2300,7 +2222,7 @@ func TestEvictStaleOutboundOnRecv_InboundChanged(t *testing.T) {
 	t1.evictStaleOutboundOnRecv(t2Addr, 1, outbound)
 
 	// Drop the cache entry (without forgetting the peer epoch) so
-	// dialConnection produces a DISTINCT second connection: its dial-race
+	// dialAndPool produces a DISTINCT second connection: its dial-race
 	// re-check would otherwise reuse the cached live outbound.
 	t1.connMu.Lock()
 	delete(t1.conns, t2Addr)
@@ -2329,13 +2251,6 @@ func TestEvictStaleOutboundOnRecv_InboundChanged(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// sendBatch snappy pool get nil path and pool return (quic.go:779-822)
-// ---------------------------------------------------------------------------
-
-// TestSendBatch_DirectCallSnappyPoolPaths verifies the snappy encode pool
-// get/put paths by directly calling sendBatch with compression enabled.
-
 // TestEvictStaleOutboundOnRecv_InboundChangedKeepsAliveOutbound documents the
 // corrected behaviour after fixing a regression where an inbound identity
 // change was treated as a peer-restart signal. In small clusters that
@@ -2344,10 +2259,11 @@ func TestEvictStaleOutboundOnRecv_InboundChanged(t *testing.T) {
 // B redials -> A observes new inbound -> ... ) that starved leader election.
 //
 // The contract is now: while the outbound's own context is still alive,
-// evictStaleOutboundOnRecv must leave it alone even if the inbound identity
-// changes. Peer restarts naturally kill the outbound (MaxIdleTimeout /
-// keepalive / explicit close) which flips the context to Done and is
-// handled by the dead-connection branch.
+// evictStaleOutboundOnRecv must leave it alone if only the inbound identity
+// changes. A peer restart shows as a boot epoch other than the one the
+// outbound was dialed under, or as the end of the outbound's context
+// (MaxIdleTimeout / keepalive / explicit close), which is handled by the
+// dead-connection branch.
 func TestEvictStaleOutboundOnRecv_InboundChangedKeepsAliveOutbound(t *testing.T) {
 	mtls := testMTLSConfig(t)
 	handler1 := newTestHandler()
@@ -2511,14 +2427,15 @@ func TestEvictStaleOutboundOnRecv_UnauthorizedAddressIgnored(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// getStream stale dedup via direct shard injection (conn.go:288-341)
+// getStream dedup via direct shard injection
 // ---------------------------------------------------------------------------
 
-// TestGetStream_StaleStreamInShardDedupRetry exercises the slow-path stale
-// dedup in getStream by directly injecting a stale stream into the shard
-// map. When getStream enters the slow path, opens a new stream, and finds
-// the injected stale stream during the dedup check, it detects the missing
-// connection backing the stale stream and retries with a fresh connection.
+// TestGetStream_StaleStreamInShardDedupRetry exercises the slow-path dedup in
+// getStream by directly injecting a stale stream without an owner into the
+// shard map. When getStream enters the slow path, opens a new stream, and finds
+// the injected stream during the dedup check, it judges that stream by the
+// connection it has just dialed, closes the new stream and returns the injected
+// one.
 
 func TestGetStream_StaleStreamInShardDedupRetry(t *testing.T) {
 	mtls := testMTLSConfig(t)
@@ -2584,8 +2501,7 @@ func TestGetStream_StaleStreamInShardDedupRetry(t *testing.T) {
 
 	// Step 5: Remove the connection from conns but leave the stale stream
 	// in the shard map. This is the key setup: getStream slow path will
-	// find this stale stream during dedup, detect no connection in conns,
-	// and trigger the retry path.
+	// find this stale stream during dedup.
 	t1.removeConnection(t2Addr, dead)
 	// Also evict all streams, then re-inject just the stale one.
 	t1.evictStreamsForTarget(t2Addr)
@@ -2616,8 +2532,8 @@ func TestGetStream_StaleStreamInShardDedupRetry(t *testing.T) {
 	// 2. Dial fresh connection to t2b
 	// 3. Open new stream
 	// 4. Find injected stale stream in shard dedup check
-	// 5. Detect stale (!connOK since we removed the original conn)
-	// 6. Retry with fresh connection
+	// 5. Judge it by the fresh connection, since it has no owner
+	// 6. Close the new stream and return the injected one
 	stream, err := t1.getStream(t2Addr, shardID, false, "")
 	if err != nil {
 		t.Fatalf("getStream stale dedup retry failed: %v", err)
@@ -2626,14 +2542,6 @@ func TestGetStream_StaleStreamInShardDedupRetry(t *testing.T) {
 		t.Fatal("expected non-nil stream from stale dedup retry")
 	}
 }
-
-// ---------------------------------------------------------------------------
-// sendQueueWorkerOnce panic recovery (quic.go:621-637)
-// ---------------------------------------------------------------------------
-
-// TestSendQueueWorkerOnce_StopSignalCleanExit verifies that
-// sendQueueWorkerOnce returns panicked=false when the stop signal fires
-// cleanly. This covers the normal exit path at quic.go:678-679.
 
 func TestCleanStaleConnections_EventListenerOnConnectionFailedDirect(t *testing.T) {
 	mtls := testMTLSConfig(t)
@@ -2709,13 +2617,6 @@ func TestCleanStaleConnections_EventListenerOnConnectionFailedDirect(t *testing.
 	}
 }
 
-// ---------------------------------------------------------------------------
-// Send with empty messages (quic.go:485-486)
-// ---------------------------------------------------------------------------
-
-// TestSend_EmptyOrNilMessagesIsNoop verifies that Send with nil/empty
-// slice returns without side effects.
-
 func TestDialConnection_OnConnectionFailedEvent(t *testing.T) {
 	var failedCalled bool
 	handler := newTestHandler()
@@ -2750,11 +2651,11 @@ func TestDialConnection_OnConnectionFailedEvent(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// dialConnection with host="" (conn.go:95-97)
+// dialAndPool with host=""
 // ---------------------------------------------------------------------------
 
-// TestDialConnection_EmptyHostUsesLocalhost verifies that dialConnection
-// treats empty host as "localhost", covering conn.go:95-97.
+// TestDialConnection_EmptyHostRejected verifies that dialAndPool rejects an
+// empty host with ErrEmptyDialHost.
 
 func TestDialConnection_EmptyHostRejected(t *testing.T) {
 	handler := newTestHandler()
@@ -2774,20 +2675,12 @@ func TestDialConnection_EmptyHostRejected(t *testing.T) {
 
 	// ":12345" has an empty host. Rather than silently verifying the peer
 	// certificate against a hardcoded "localhost" ServerName (masking a
-	// misconfiguration), dialConnection must reject it with ErrEmptyDialHost.
+	// misconfiguration), dialAndPool must reject it with ErrEmptyDialHost.
 	_, err = tr.dialForTest(":12345")
 	if !errors.Is(err, ErrEmptyDialHost) {
 		t.Fatalf("expected ErrEmptyDialHost for empty-host target, got %v", err)
 	}
 }
-
-// ---------------------------------------------------------------------------
-// receiveSnapshot with snapshotTracker shutdown (snapshot_recv.go:128-133)
-// ---------------------------------------------------------------------------
-
-// TestReceiveSnapshot_ShutdownTrackerRejectsNew verifies that
-// receiveSnapshot returns immediately when the snapshotTracker
-// has been shut down.
 
 func TestEvictStreamsForTarget_StreamCloseError(t *testing.T) {
 	mtls := testMTLSConfig(t)
@@ -2840,7 +2733,7 @@ func TestEvictStreamsForTarget_StreamCloseError(t *testing.T) {
 	conn.CloseWithError(0, "pre-close for stream error test")
 	waitForChan(t, conn.Context().Done(), 5*time.Second, "closed connection context not done")
 
-	// Now evict streams - they should fail to close since connection is dead.
+	// Now evict streams, whose connection is dead.
 	t1.evictStreamsForTarget(t2Addr)
 	if n := countStreamsForTarget(t1, t2Addr); n != 0 {
 		t.Fatalf("expected no pooled streams after eviction despite close errors, got %d", n)
@@ -2848,15 +2741,6 @@ func TestEvictStreamsForTarget_StreamCloseError(t *testing.T) {
 
 	t2.Stop()
 }
-
-// ---------------------------------------------------------------------------
-// handleMessageFrame unmarshal error on compressed path
-// ---------------------------------------------------------------------------
-
-// TestHandleMessageFrame_CompressedInvalidBatchUnmarshal verifies that
-// when a compressed payload decompresses successfully but contains
-// invalid protobuf data, the unmarshal error path returns the snappy
-// buffer to the pool.
 
 func TestGetStream_ConcurrentDedupReturnsCachedStream(t *testing.T) {
 	mtls := testMTLSConfig(t)
@@ -2908,7 +2792,7 @@ func TestGetStream_ConcurrentDedupReturnsCachedStream(t *testing.T) {
 		t1.evictStreamsForTarget(t2Addr)
 
 		// Launch many concurrent getStream calls for the same key.
-		// All miss the fast path (no stream cached), all enter the slow
+		// Those that miss the fast path (no stream cached) enter the slow
 		// path, and race to store their stream. The losers find the
 		// winner's stream during the shard.mu.Lock dedup check.
 		const numGoroutines = 50
@@ -2924,10 +2808,10 @@ func TestGetStream_ConcurrentDedupReturnsCachedStream(t *testing.T) {
 	}
 }
 
-// TestGetStream_StaleDedup_ConnRemovedDuringSlowPath exercises the stale
-// dedup path by racing removeConnection against getStream. When the
-// connection is removed between getConnection (line 273) and the dedup
-// check (line 293-294), connOK is false, triggering the stale=true path.
+// TestGetStream_StaleDedup_ConnRemovedDuringSlowPath races removeConnection
+// against getStream. When the connection is removed between getConnection and
+// the insert of the new stream, getStream closes that stream and retries once
+// on a fresh connection.
 
 func TestGetStream_StaleDedup_ConnRemovedDuringSlowPath(t *testing.T) {
 	mtls := testMTLSConfig(t)
@@ -2973,14 +2857,13 @@ func TestGetStream_StaleDedup_ConnRemovedDuringSlowPath(t *testing.T) {
 	handler2.waitBatch(t, 10*time.Second)
 
 	// Strategy: repeatedly evict streams and race getStream with
-	// removeConnection. Some iterations should hit the stale dedup
-	// where the stream exists in the shard but the connection was
-	// removed from conns.
+	// removeConnection. In some iterations the connection may be removed
+	// from conns before getStream inserts its stream.
 	for attempt := 0; attempt < 10; attempt++ {
 		// Evict all streams but keep the connection.
 		t1.evictStreamsForTarget(t2Addr)
 
-		// Inject a "stale" stream into the shard.
+		// Locate the shard entry of the data stream.
 		shardID := uint64(1)
 		poolSize := uint64(4)
 		idx := (shardID % (poolSize - 1)) + 1
@@ -2988,7 +2871,7 @@ func TestGetStream_StaleDedup_ConnRemovedDuringSlowPath(t *testing.T) {
 		shard := &t1.streamShards[shardIdx]
 		key := streamKey{target: t2Addr, idx: idx}
 
-		// Get a fresh stream to inject.
+		// Get a fresh stream, which getStream pools.
 		s, getErr := t1.getStream(t2Addr, shardID, false, "")
 		if getErr != nil {
 			continue
@@ -3012,9 +2895,9 @@ func TestGetStream_StaleDedup_ConnRemovedDuringSlowPath(t *testing.T) {
 
 		go func() {
 			defer wg.Done()
-			// Repeatedly evict and re-inject, then call getStream.
+			// Repeatedly look up the entry, then call getStream.
 			for i := 0; i < 50; i++ {
-				// Inject a stale entry.
+				// Read the entry; the shard is not changed.
 				shard.mu.Lock()
 				if existing, ok := shard.streams[key]; ok {
 					// Leave it.
@@ -3029,18 +2912,6 @@ func TestGetStream_StaleDedup_ConnRemovedDuringSlowPath(t *testing.T) {
 		wg.Wait()
 	}
 }
-
-// ---------------------------------------------------------------------------
-// Send with getOrCreateSendQueue returning nil (quic.go:513-515)
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// SendSnapshot OpenStreamSync error (quic.go:921-924)
-// ---------------------------------------------------------------------------
-
-// TestSendSnapshot_OpenStreamSyncError exercises the OpenStreamSync error
-// path by closing the connection after getConnection succeeds but before
-// OpenStreamSync completes.
 
 func TestGetStream_FastPathEvictionBetweenReads(t *testing.T) {
 	t1, t2, _, handler2, cleanup := transportPair(t, 42)
@@ -3067,7 +2938,7 @@ func TestGetStream_FastPathEvictionBetweenReads(t *testing.T) {
 	// the shard map.
 	t1.evictStreamsForTarget(t2Addr)
 
-	// Now getStream should detect the stream was evicted and fall
+	// Now getStream should find no cached stream and fall
 	// through to the slow path, opening a new stream.
 	stream2, err := t1.getStream(t2Addr, 1, false, "")
 	if err != nil {
@@ -3079,7 +2950,7 @@ func TestGetStream_FastPathEvictionBetweenReads(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// getStream fast path dead connection (conn.go:246-249)
+// getStream fast path dead connection
 // ---------------------------------------------------------------------------
 
 // TestGetStream_FastPathDeadConnection exercises the path in getStream
@@ -3123,7 +2994,7 @@ func TestGetStream_FastPathDeadConnection(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// getStream OpenStreamSync error (conn.go:282-284)
+// getStream OpenStreamSync error
 // ---------------------------------------------------------------------------
 
 // TestGetStream_OpenStreamSyncError exercises the path in getStream
@@ -3183,14 +3054,6 @@ func TestGetStream_OpenStreamSyncError(t *testing.T) {
 	t2.Stop()
 }
 
-// ---------------------------------------------------------------------------
-// sendBatch metrics and debug logging (quic.go:858-872)
-// ---------------------------------------------------------------------------
-
-// TestSendBatch_WithMetricsAndDebugLogging exercises the send metrics
-// recording and debug log path at the end of sendBatch by configuring
-// both Metrics and enabling debug-level logging.
-
 func TestDialConnection_ShutdownContextCanceled(t *testing.T) {
 	handler := newTestHandler()
 	reg := registry.NewRegistry()
@@ -3211,7 +3074,7 @@ func TestDialConnection_ShutdownContextCanceled(t *testing.T) {
 	// Cancel the shutdown context.
 	tr.shutdownCancel()
 
-	// dialConnection should fail because the context is canceled.
+	// dialAndPool should fail because the context is canceled.
 	_, err = tr.dialForTest("127.0.0.1:39999")
 	if err == nil {
 		t.Fatal("expected error from dialConnection with canceled context")
@@ -3221,7 +3084,7 @@ func TestDialConnection_ShutdownContextCanceled(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// dialConnection dial-race re-check (conn.go)
+// dialAndPool dial-race re-check (conn.go)
 // ---------------------------------------------------------------------------
 
 // TestDialConnection_ReusesCachedWinner verifies the dial-race fix: a dial

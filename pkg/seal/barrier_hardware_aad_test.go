@@ -27,7 +27,7 @@ import (
 // mockAADEncryptor is a delegated encryptor that DOES authenticate
 // caller-supplied AAD, so it implements AADSymmetricEncrypter. It stands in for
 // a hardware/KMS encryptor whose API carries AAD end to end. The AEAD is real
-// (AES-256-GCM under a fixed test key) precisely so that a wrong AAD fails the
+// (AES-256-GCM under a random test key) precisely so that a wrong AAD fails the
 // way a real one would, instead of being detected by a bespoke comparison.
 type mockAADEncryptor struct {
 	aead cipher.AEAD
@@ -79,8 +79,8 @@ func (m *mockAADEncryptor) DecryptWithAAD(ciphertext, aad []byte) ([]byte, error
 	return pt, nil
 }
 
-// Compile-time proof that the capable mock declares the capability and the
-// legacy mock deliberately does NOT.
+// Compile-time proof that the capable mock declares the capability and that the
+// legacy mock is a SymmetricEncrypter.
 var (
 	_ AADSymmetricEncrypter = (*mockAADEncryptor)(nil)
 	_ SymmetricEncrypter    = (*mockHWEncryptor)(nil)
@@ -98,8 +98,8 @@ func hwBarrier(t *testing.T, cfg BarrierConfig, enc SymmetricEncrypter) (*Barrie
 // TestBarrier_HardwareAAD_RoundTripAndMismatch is the point of the whole
 // change: a hardware barrier whose encryptor implements AADSymmetricEncrypter
 // gets the SAME positional binding a software barrier gets. A frame sealed under
-// one context must not open under another, which is what makes moving, splicing
-// or truncating a frame detectable.
+// one context must not open under another, which is what makes moving or
+// splicing a frame detectable.
 func TestBarrier_HardwareAAD_RoundTripAndMismatch(t *testing.T) {
 	b, err := hwBarrier(t, testBarrierConfig(1), newMockAADEncryptor(t))
 	if err != nil {
@@ -138,7 +138,7 @@ func TestBarrier_HardwareAAD_RoundTripAndMismatch(t *testing.T) {
 }
 
 // TestBarrier_HardwareAAD_EpochVariantsCarryContext covers the epoch-returning
-// and pinning variants, which snapshot and WAL callers actually use.
+// and pinning variants. Snapshot and WAL callers use the pinning one.
 func TestBarrier_HardwareAAD_EpochVariantsCarryContext(t *testing.T) {
 	b, err := hwBarrier(t, testBarrierConfig(1), newMockAADEncryptor(t))
 	if err != nil {

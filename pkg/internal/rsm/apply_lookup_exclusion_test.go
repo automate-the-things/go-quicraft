@@ -28,8 +28,8 @@ import (
 )
 
 // overlapDetectorSM is a basic sm.StateMachine written EXACTLY to the contract
-// its interface publishes: "QuicRaft serializes all method calls -- Update and
-// Lookup are never called concurrently." It therefore holds no lock of its own.
+// its interface publishes: "Update never runs concurrently with any other
+// method." It therefore holds no lock of its own.
 //
 // Instead of guarding state, it reports whether the contract was honoured. A
 // counter is raised on entry to Update and lowered on exit; Lookup and GetHash
@@ -170,9 +170,8 @@ func TestApplyExcludesLookupOnBasicTier(t *testing.T) {
 	close(stop)
 	wg.Wait()
 
-	// Guard against a vacuous pass: if the readers never actually ran, zero
-	// violations would prove nothing. Apply must have been observed at least
-	// once as having completed, and the detector must have been consulted.
+	// No Update may still be counted as in progress. This does not show that a
+	// reader ran, and without one zero violations would prove nothing.
 	if got := detector.inUpdate.Load(); got != 0 {
 		t.Fatalf("Update counter did not settle: %d", got)
 	}

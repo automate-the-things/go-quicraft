@@ -31,10 +31,11 @@ const maxErrorRate = 0.20
 //
 // Go's benchmark runner invokes every benchmark first with b.N=1, and only
 // launches the larger calibrated runs if that invocation returns without
-// failing. At b.N=1 the sequential loops make ONE operation and the concurrent
-// helpers make eight (one per goroutine), so a single transient refusal is a
-// 100% or 12.5% error rate -- and a rate-based floor would call b.Fatal on the
-// calibration probe and abort the whole benchmark before it measured anything.
+// failing. At b.N=1 the sequential loops and etcd's concurrent helpers make ONE
+// operation and the other concurrent helpers make eight (one per goroutine), so
+// two transient refusals of eight are a 25% error rate -- and a rate-based
+// floor would call b.Fatal on the calibration probe and abort the whole
+// benchmark before it measured anything.
 //
 // A rate is not meaningful over a handful of attempts anyway. Below this many,
 // the floor applies only the zero-completions check (a probe that could not
@@ -43,7 +44,7 @@ const maxErrorRate = 0.20
 const minFloorSample = 100
 
 // RequireFloor fails the benchmark unless enough of its operations completed
-// for the recorded latencies to mean anything. Every engine's harness calls it
+// for the recorded latencies to mean anything. Every Go harness calls it
 // after each loop that counts failures and continues, so the three Go
 // harnesses end a run on the same rule.
 //

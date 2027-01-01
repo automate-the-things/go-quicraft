@@ -164,7 +164,7 @@ func TestUnseal_MultiEpochRederivation(t *testing.T) {
 // TestSoftwareStrategy_UseAfterCloseReturnsTypedError is the regression
 // test for the nil-passphrase panic: Close() nils the passphrase enclave,
 // and a subsequent seal/unseal must fail with ErrStrategyClosed instead of
-// panicking on a nil *ProtectedKey dereference.
+// panicking on a nil passphrase dereference.
 func TestSoftwareStrategy_UseAfterCloseReturnsTypedError(t *testing.T) {
 	s := testStrategy(t)
 
@@ -496,6 +496,11 @@ func TestUnseal_StrategyFieldDowngradeRejected(t *testing.T) {
 
 	// Attacker flips the plaintext strategy field.
 	sealed.Strategy = StrategyNone
+	// With its record the blob is refused at load; the earlier form reaches Unseal.
+	if err := MustNewBarrier(DefaultBarrierConfig(1)).SetSealedRootKey(sealed); !errors.Is(err, ErrInvalidSealedParameters) {
+		t.Fatalf("SetSealedRootKey with a record = %v, want ErrInvalidSealedParameters", err)
+	}
+	sealed.HKDFVersion, sealed.Parameters = HKDFV2, nil
 
 	b2 := MustNewBarrier(DefaultBarrierConfig(1))
 	if err := b2.SetSealedRootKey(sealed); err != nil {
@@ -592,11 +597,11 @@ func TestSetSealedRootKey_RefusesRetiredHKDFVersions(t *testing.T) {
 	b, s, _ := testPersistingBarrier(t)
 	defer s.Close()
 	sealed := b.SealedRootKeyData()
-	if sealed.HKDFVersion != currentHKDFVersion {
-		t.Fatalf("Initialize stamped HKDFVersion %d, want %d", sealed.HKDFVersion, currentHKDFVersion)
+	if sealed.HKDFVersion != sealedRootKeyVersion {
+		t.Fatalf("Initialize stamped HKDFVersion %d, want %d", sealed.HKDFVersion, sealedRootKeyVersion)
 	}
 
-	for _, v := range []HKDFVersion{0, 1, currentHKDFVersion + 1} {
+	for _, v := range []HKDFVersion{0, 1, sealedRootKeyVersion + 1} {
 		blob := b.SealedRootKeyData()
 		blob.HKDFVersion = v
 		b2 := MustNewBarrier(DefaultBarrierConfig(1))
@@ -732,12 +737,11 @@ func TestBarrier_ContextBinding_UnresolvedBeforeUnseal(t *testing.T) {
 
 // --- SetSealedRootKey structural bounds ---
 
-// TestSetSealedRootKey_BoundsKnownEpochs is the DoS regression: KnownEpochs is
-// plaintext, unauthenticated metadata, and Unseal derives one HKDF DEK, one
-// AEAD and one mlock'd enclave PER ENTRY. An attacker with write access to the
-// persisted blob — the same attacker the sealing strategies already defend
-// against — could rewrite it to millions of epochs and hang or OOM the node on
-// every start, with no passphrase required.
+// TestSetSealedRootKey_BoundsKnownEpochs pins the bound on KnownEpochs: it is
+// plaintext metadata, and Unseal derives one HKDF DEK, one AEAD and one mlock'd
+// enclave PER ENTRY. A sealed barrier cannot check the StateMAC that covers it
+// before Unseal has the root key, so SetSealedRootKey refuses an oversized or
+// inconsistent set by its shape alone.
 func TestSetSealedRootKey_BoundsKnownEpochs(t *testing.T) {
 	src, _ := testInitializedBarrier(t)
 	base := src.SealedRootKeyData()
@@ -773,7 +777,7 @@ func TestSetSealedRootKey_BoundsKnownEpochs(t *testing.T) {
 		},
 		{
 			// The forged shape from the report: a small current epoch padded
-			// with millions of derivations. Rejected on size before a single
+			// with thousands of derivations. Rejected on size before a single
 			// DEK is derived.
 			name:        "inflated set on epoch 1",
 			epoch:       1,
@@ -861,6 +865,7 @@ func TestSetSealedRootKey_RejectsAlgorithmMismatch(t *testing.T) {
 	// with. Dev clusters hold exactly such blobs.
 	legacy := cloneSealedRootKey(blob)
 	legacy.Algorithm = 0
+	legacy.HKDFVersion, legacy.Parameters = HKDFV2, nil
 	if err := MustNewBarrier(readerCfg).SetSealedRootKey(legacy); err != nil {
 		t.Fatalf("unrecorded-algorithm blob rejected: %v", err)
 	}

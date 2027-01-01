@@ -517,8 +517,8 @@ func TestExecuteOnLeader_ReplyFromAnEarlierTermIsRejected(t *testing.T) {
 	c.wantRuns(map[uint64][]uint64{5: {1}, 6: {3}})
 }
 
-// TestExecuteOnLeader_RefusalFromAnEarlierTermIsRetried: as above, for every
-// refusal. A handler failure, a missing handler, a busy leader or a "not
+// TestExecuteOnLeader_RefusalFromAnEarlierTermIsRetried: as above, for
+// refusals. A handler failure, a missing handler, a busy leader or a "not
 // leader" from a term the caller's view has already moved past is the answer
 // of a deposed leader. It is discarded, not returned, and the request is
 // retried under the new term.
@@ -548,15 +548,71 @@ func TestExecuteOnLeader_RefusalFromAnEarlierTermIsRetried(t *testing.T) {
 	}
 }
 
+// expiringCtx is a caller's context with a deadline whose end the test
+// decides. ExecuteOnLeader answers a context that has already ended with the
+// context's error alone, and rightly: that call waited for nothing. A short
+// timeout started before the call gives that answer whenever the calling
+// goroutine is scheduled late, so a test about a wait the deadline ends must
+// end the context itself, once the call is known to have come that far. The
+// deadline it reports is far off; without one the call adds its own bound.
+type expiringCtx struct {
+	deadline time.Time
+	done     chan struct{}
+	asked    chan struct{} // closed once Done has been asked for
+	askOnce  sync.Once
+}
+
+func newExpiringCtx() *expiringCtx {
+	return &expiringCtx{
+		deadline: time.Now().Add(time.Hour),
+		done:     make(chan struct{}),
+		asked:    make(chan struct{}),
+	}
+}
+
+func (c *expiringCtx) Deadline() (time.Time, bool) { return c.deadline, true }
+func (c *expiringCtx) Value(any) any               { return nil }
+
+func (c *expiringCtx) Done() <-chan struct{} {
+	c.askOnce.Do(func() { close(c.asked) })
+	return c.done
+}
+
+func (c *expiringCtx) Err() error {
+	select {
+	case <-c.done:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+
+// expire ends the context as its deadline would. Call it once.
+func (c *expiringCtx) expire() { close(c.done) }
+
+// awaitWait returns once the call made with c has asked for Done, which
+// ExecuteOnLeader does only to wait.
+func (c *expiringCtx) awaitWait(t *testing.T) {
+	t.Helper()
+	select {
+	case <-c.asked:
+	case <-time.After(10 * time.Second):
+		t.Fatal("ExecuteOnLeader never waited on its context")
+	}
+}
+
 // TestExecuteOnLeader_NoLeader: with no leader known, the request waits for
 // one and reports ErrNoLeader when its context ends first.
 func TestExecuteOnLeader_NoLeader(t *testing.T) {
 	c := newExecCluster(t)
 	c.serve(nil)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-	defer cancel()
-	err := c.result(c.execute(ctx, 2, "req")).err
+	// With no leader known the first wait is the wait for one.
+	ctx := newExpiringCtx()
+	res := c.execute(ctx, 2, "req")
+	ctx.awaitWait(t)
+	ctx.expire()
+	err := c.result(res).err
 
 	var unavailable *LeaderUnavailableError
 	if !errors.As(err, &unavailable) || unavailable.ShardID != execShard {
@@ -581,11 +637,13 @@ func TestExecuteOnLeader_LeadershipChanged(t *testing.T) {
 	c.view(2, 1, 5)
 	c.view(1, 3, 6)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-	defer cancel()
+	ctx := newExpiringCtx()
 	res := c.execute(ctx, 2, "req")
 	c.deliver(c.expect(proto.LeaderExec, 2, 1, 5))
 	c.deliver(c.expect(proto.LeaderExecResp, 1, 2, 5))
+	// The refusal is in the call's hands and wins over the context's end, so
+	// what the context ends is the wait for the view to move.
+	ctx.expire()
 
 	err := c.result(res).err
 	var unavailable *LeaderUnavailableError
@@ -603,10 +661,10 @@ func TestExecuteOnLeader_DeadlineWithAnAttemptInFlight(t *testing.T) {
 	c.serve(nil)
 	c.elect(1, 5, 1, 2, 3)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-	defer cancel()
+	ctx := newExpiringCtx()
 	res := c.execute(ctx, 2, "req")
 	c.expect(proto.LeaderExec, 2, 1, 5) // lost
+	ctx.expire()
 
 	err := c.result(res).err
 	var unavailable *LeaderUnavailableError
@@ -797,8 +855,9 @@ func TestExecuteOnLeader_PausedOrSealedLeaderRefuses(t *testing.T) {
 	}
 }
 
-// TestExecuteOnLeader_Preflight covers the checks made before anything is
-// sent or executed.
+// TestExecuteOnLeader_Preflight: an ended context, an unknown shard, an
+// oversized request, and a draining or closed host are refused before anything
+// is sent or executed.
 func TestExecuteOnLeader_Preflight(t *testing.T) {
 	c := newExecCluster(t)
 	c.serve(nil)

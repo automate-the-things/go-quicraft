@@ -29,9 +29,9 @@ import (
 // pinCountBarrier wraps a SnapshotBarrier and records the RAW net in-flight
 // reference count per epoch, INCLUDING negatives.
 //
-// The production Barrier (and the engine's testBarrier) delete an epoch's entry
-// once its count drops to <= 0, which makes a double-free indistinguishable
-// from a balanced release. That erasure is exactly what a leak/double-free
+// The engine's testBarrier deletes an epoch's entry once its count drops to
+// <= 0, and the production Barrier removes it at zero and ignores (logging at
+// ERROR) a further release, so neither count shows a double-free. That erasure is exactly what a leak/double-free
 // audit must not inherit: an epoch released once too often can drop a count
 // another concurrent writer still needs to 1 -> 0, letting PurgeEpochsBefore
 // drop a live DEK. This wrapper therefore keeps the running sum and the LOWEST
@@ -82,7 +82,7 @@ func (b *pinCountBarrier) held(epoch uint64) int {
 	return b.net[epoch]
 }
 
-// snapshot returns a stable rendering of the net counts for failure messages.
+// snapshotCounts returns a stable rendering of the net counts for failure messages.
 func (b *pinCountBarrier) snapshotCounts() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -291,10 +291,10 @@ func TestPinBalance_SaveSnapshot_FullCycleReturnsToZero(t *testing.T) {
 }
 
 // TestPinBalance_SaveSnapshot_EncryptFailureReturnsToZero is the error twin:
-// the encrypt fails after a frame was already pinned, saveSnapshot discards the
+// the first encrypt fails before any frame is pinned, saveSnapshot discards the
 // save directory and returns, and the accounting must still be flat. Both the
-// loop's own release and the caller's deferred release run on this path, so it
-// is where a double-free would surface.
+// frame writer's own release and the caller's deferred release run on this path
+// with no pin held, so a release of an epoch never pinned would surface here.
 func TestPinBalance_SaveSnapshot_EncryptFailureReturnsToZero(t *testing.T) {
 	snapDir := t.TempDir()
 	cfg := config.Config{ShardID: 11, ReplicaID: 1, CompactionOverhead: 50}
@@ -329,9 +329,9 @@ func TestPinBalance_SaveSnapshot_EncryptFailureReturnsToZero(t *testing.T) {
 
 // bulkThenFailSnapshotter writes n bytes successfully and then fails.
 //
-// The size matters: it must be at least one snapshotEncryptChunkSize so the
+// The size matters: it must be more than one snapshotEncryptChunkSize so the
 // frame writer has actually EMITTED a frame — and therefore pinned an epoch —
-// before the failure. A snapshotter that fails without filling the chunk buffer
+// before the failure. A snapshotter that fails without overflowing the chunk buffer
 // leaks nothing, and a test built on one would pass against the defect.
 type bulkThenFailSnapshotter struct {
 	snapshotTestSnapshotter
@@ -367,7 +367,7 @@ func (s *bulkThenFailSnapshotter) SaveSnapshotGated(_ context.Context, w io.Writ
 // never retire a DEK that still has an in-flight reference, so the key material
 // is retained for the life of the process.
 //
-// It is reachable whenever a state machine writes a full chunk and then fails,
+// It is reachable whenever a state machine writes more than a full chunk and then fails,
 // which is why the fixture writes snapshotEncryptChunkSize+1 bytes rather than
 // a token payload.
 func TestPinBalance_SaveSnapshot_StateMachineFailureReturnsToZero(t *testing.T) {
@@ -417,10 +417,9 @@ func TestPinBalance_SaveSnapshot_StateMachineFailureReturnsToZero(t *testing.T) 
 // of those four paths a test can trigger deterministically: an artifact that
 // exceeds MaxSnapshotSize.
 //
-// The payload is deliberately larger than one snapshotEncryptChunkSize, so the
-// writer has actually emitted a frame and pinned an epoch before the size check
-// refuses the save. A smaller payload leaks nothing and would pass against the
-// defect.
+// The size check runs after the frame writer's Close, which always seals a
+// terminal frame, so the writer has pinned an epoch before the check refuses
+// the save, whatever the payload's size.
 func TestPinBalance_SaveSnapshot_SizeLimitReturnReturnsToZero(t *testing.T) {
 	snapDir := t.TempDir()
 	cfg := config.Config{ShardID: 13, ReplicaID: 1, CompactionOverhead: 50}

@@ -99,7 +99,7 @@ func fuzzPackagesInTree(t *testing.T) []string {
 	return pkgs
 }
 
-// makeVariable returns the words of a Makefile `name ?=` or `name :=`
+// makeVariable returns the words of a Makefile `name ?=`, `name :=` or `name =`
 // assignment, continuation lines included; ok is false when there is none.
 func makeVariable(makefile, name string) (words []string, ok bool) {
 	lines := strings.Split(makefile, "\n")
@@ -434,7 +434,7 @@ func unconditionalProblems(what string, st releaseStep, job gatesJob, wf gatesWo
 }
 
 // processCrashProblems checks the release gate for the process-crash suites
-// and that the build and publish jobs wait for it.
+// and that the releaseGateJobsAfterGates jobs wait for it.
 func processCrashProblems(releaseYML string) []string {
 	wf, err := parseGatesWorkflow(releaseYML)
 	if err != nil {
@@ -445,7 +445,7 @@ func processCrashProblems(releaseYML string) []string {
 
 // processCrashWorkflowProblems is processCrashProblems on a parsed workflow:
 // both suites run in the process-crash job, unconditionally, fail it when they
-// fail, and the build and publish jobs need it.
+// fail, and the releaseGateJobsAfterGates jobs need it.
 func processCrashWorkflowProblems(wf gatesWorkflow) []string {
 	var problems []string
 	job, ok := wf.Jobs[processCrashJob]
@@ -492,8 +492,8 @@ func processCrashWorkflowProblems(wf gatesWorkflow) []string {
 	return problems
 }
 
-// TestReleaseGates_ProcessCrashSuites fails if the tag can be built or
-// published without the process-crash suites having passed on it.
+// TestReleaseGates_ProcessCrashSuites fails if release-gates.yml can pass, or
+// its build-test job can run, without the process-crash suites having passed.
 func TestReleaseGates_ProcessCrashSuites(t *testing.T) {
 	releaseYML := string(readWorkflow(t, "release-gates.yml"))
 	for _, p := range processCrashProblems(releaseYML) {
@@ -928,13 +928,9 @@ func perfRemoteProblems(t *testing.T, makefile, script string) []string {
 		}
 	}
 	for name, body := range perfRemoteStubs {
-		if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
-			t.Fatal(err)
-		}
+		writeFile(t, filepath.Join(bin, name), "#!/bin/sh\n"+body+"\n", 0o755)
 	}
-	if err := os.WriteFile(filepath.Join(perfDir, "run-remote.sh"), []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	writeFile(t, filepath.Join(perfDir, "run-remote.sh"), script, 0o755)
 	mk := filepath.Join(tmp, "Makefile")
 	if err := os.WriteFile(mk, []byte(makefile), 0o600); err != nil {
 		t.Fatal(err)
@@ -981,6 +977,7 @@ func perfRemoteProblems(t *testing.T, makefile, script string) []string {
 // the local generate as --systems=a,b: the Makefile must quote PERF_SYSTEMS
 // into run-remote.sh's environment, and run-remote.sh must join it with commas.
 func TestPerfSystemsIsOneForm_Remote(t *testing.T) {
+	t.Parallel()
 	const scriptPath = "../../test/performance/run-remote.sh"
 	makefile := readRepoFile(t, makefilePath)
 	script := readRepoFile(t, scriptPath)

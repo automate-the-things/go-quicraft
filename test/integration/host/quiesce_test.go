@@ -130,9 +130,7 @@ func quiesceSnapshot(logs []*quiesceLog) [][2]int {
 // They are the observable signals of quiesce: a leader entering quiesce
 // broadcasts Quiesce, and while quiesced it heartbeats only once per
 // liveness interval instead of every heartbeat RTT. Heartbeats are counted
-// on receipt: the transport's heartbeat fast path (sendHeartbeatBatch) does
-// not report its sends to IncMessagesSent, while the receive path reports
-// every request of every frame.
+// on receipt, so a count holds only the heartbeats that arrived.
 type quiesceMetrics struct {
 	quicraft.NoOpMetricsCollector
 	heartbeatsReceived atomic.Uint64
@@ -457,10 +455,6 @@ func proposeWithin(t *testing.T, c *testCluster, idx int, key, value string, bud
 	return time.Since(start)
 }
 
-// TestQuiesce_IdleShardKeepsLeaderAndWakes drives the documented Quiesce
-// behaviour on three Hosts over the real QUIC transport: an idle shard
-// keeps its leader without elections, wakes on the next proposal and read,
-// and a quiesced follower still elects a new leader when the leader dies.
 // TestQuiesceMetrics_BaselineIsTakenWhenQuiesceArrives checks that each
 // Quiesce keeps the heartbeat count of its own arrival, whatever arrives
 // before it is read.
@@ -495,6 +489,10 @@ func TestQuiesceMetrics_BaselineIsTakenWhenQuiesceArrives(t *testing.T) {
 	}
 }
 
+// TestQuiesce_IdleShardKeepsLeaderAndWakes drives the documented Quiesce
+// behaviour on three Hosts over the real QUIC transport: an idle shard
+// keeps its leader without elections, wakes on the next proposal and read,
+// and a quiesced follower still elects a new leader when the leader dies.
 func TestQuiesce_IdleShardKeepsLeaderAndWakes(t *testing.T) {
 	logs := []*quiesceLog{{}, {}, {}}
 	ms := []*quiesceMetrics{{}, {}, {}}

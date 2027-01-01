@@ -3,6 +3,7 @@ package quicraft
 import (
 	"context"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -17,6 +18,15 @@ import (
 type strangerDropMetrics struct {
 	NoOpMetricsCollector
 	refused atomic.Uint64
+	// probes counts, by replica ID, the messages of drainProbeShard the host's
+	// send queues got to: see awaitSendsEnded.
+	probes [2]atomic.Uint64
+}
+
+func (m *strangerDropMetrics) IncMessagesDropped(shardID, to uint64, reason string) {
+	if shardID == drainProbeShard && reason == "identity_mismatch" && to < uint64(len(m.probes)) {
+		m.probes[to].Add(1)
+	}
 }
 
 func (m *strangerDropMetrics) IncUnauthorizedMessageDropped(_, _ uint64, reason string) {
@@ -36,6 +46,67 @@ func (d *inboundCounter) DeliverMessage(shardID uint64, msg proto.Message) bool 
 	return d.engineDeliverer.DeliverMessage(shardID, msg)
 }
 
+// dialCounter counts a host's outbound connection attempts by destination
+// address, whether or not the peer let the connection through.
+type dialCounter struct {
+	mu    sync.Mutex
+	dials map[string]int
+}
+
+func (d *dialCounter) record(info config.ConnectionInfo) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.dials == nil {
+		d.dials = make(map[string]int)
+	}
+	d.dials[info.Address]++
+}
+
+func (d *dialCounter) to(addr string) int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.dials[addr]
+}
+
+// listener has every dial of a host recorded in d. A dial is recorded when it
+// ends, in one of the two events; awaitSendsEnded waits for the ones under way.
+func (d *dialCounter) listener() *config.EventListener {
+	return &config.EventListener{OnConnectionEstablished: d.record, OnConnectionFailed: d.record}
+}
+
+// drainProbeShard is a shard no host runs. No identity is bound to its
+// replicas, so a send queue drops a message for one of them without a dial.
+const drainProbeShard = transferShard + 1000
+
+// awaitSendsEnded waits until h has finished every send to addr it had queued
+// or running, and so has reported every dial those sends made. metrics is h's
+// collector.
+//
+// The worker of an address's send queue handles one batch at a time, and a
+// send returns only once its dial has been reported. A probe queued behind the
+// messages already there is therefore dropped after their dials ended. Data
+// and heartbeats wait in separate channels, so each gets a probe. Snapshots
+// bypass the queue and are waited for by their stream count. A dial ends
+// within the transport's DialTimeout, which bounds the wait; transferWait
+// fails the test if it does not.
+func awaitSendsEnded(t *testing.T, h *Host, metrics *strangerDropMetrics, addr string) {
+	t.Helper()
+	var want [2]uint64
+	for to, msgType := range []uint64{proto.Replicate, proto.Heartbeat} {
+		replica := uint64(to)
+		want[to] = metrics.probes[to].Load() + 1
+		h.registry.Register(drainProbeShard, replica, addr)
+		h.sender.Send([]proto.Message{{Type: msgType, ShardID: drainProbeShard, To: replica}})
+		h.registry.Remove(drainProbeShard, replica)
+	}
+	if !waitUntil(transferWait, func() bool {
+		return metrics.probes[0].Load() >= want[0] && metrics.probes[1].Load() >= want[1] &&
+			snapshotStreamCount(h.sender.(*transportSender)) == 0
+	}) {
+		t.Fatalf("the sends to %s that were under way did not end", addr)
+	}
+}
+
 // A shard knows the replicas of its member map and no others: a host outside
 // the map that runs the same shard ID and contacts the members is not
 // registered, not added and sent nothing, until a config change admits it.
@@ -49,6 +120,7 @@ func TestStartShard_RegistryHoldsOnlyMemberMap(t *testing.T) {
 		}
 	})
 	var refusals [3]strangerDropMetrics
+	var dials [3]dialCounter
 	addrs := make(map[uint64]string, 3)
 	ids := make(map[uint64]string, 3)
 	gate := make(handlerGate)
@@ -61,6 +133,7 @@ func TestStartShard_RegistryHoldsOnlyMemberMap(t *testing.T) {
 			RTTMillisecond:  transferRTTMillis,
 			DeploymentID:    1,
 			NoSyncWAL:       true,
+			EventListener:   dials[i].listener(),
 			TransportConfig: config.TransportConfig{MTLSConfig: leaves[i]},
 		}, WithoutEncryption(), WithMetrics(&refusals[i]), WithPeerVerifier(gate))
 		if err != nil {
@@ -79,6 +152,12 @@ func TestStartShard_RegistryHoldsOnlyMemberMap(t *testing.T) {
 	members := map[uint64]string{1: addrs[1], 2: addrs[2]}
 	start := func(replicaID uint64, members map[uint64]string) {
 		scfg := testShardConfig(transferShard, replicaID)
+		// The members need a leader that stays. The stranger only ever calls
+		// elections, and those are the contact awaited below, so it keeps the
+		// short default timeout.
+		if replicaID != stranger {
+			steadyElections(&scfg)
+		}
 		scfg.MemberIdentities = make(map[uint64]string, len(members))
 		for id := range members {
 			scfg.MemberIdentities[id] = ids[id]
@@ -108,6 +187,15 @@ func TestStartShard_RegistryHoldsOnlyMemberMap(t *testing.T) {
 				len(m.Observers) != 0 || len(m.Witnesses) != 0 {
 				t.Errorf("%s: host %d has membership %+v, want exactly the member map", when, i+1, m)
 			}
+			// Counted at the member, so a contact the stranger refuses
+			// before it reads a message is seen too. The served read shows
+			// that the replica's worker is past the sends it had begun, and
+			// after the wait no dial is still to be counted.
+			awaitSyncReadServed(t, h, when)
+			awaitSendsEnded(t, h, &refusals[i], addrs[stranger])
+			if n := dials[i].to(addrs[stranger]); n != 0 {
+				t.Errorf("%s: host %d tried to connect to the stranger %d times, want none", when, i+1, n)
+			}
 		}
 	}
 
@@ -127,13 +215,16 @@ func TestStartShard_RegistryHoldsOnlyMemberMap(t *testing.T) {
 			refusals[0].refused.Load(), refusals[1].refused.Load())
 	}
 	awaitSyncReadServed(t, hosts[0], "members while the stranger runs")
+	leaderID, _ := pair.agreedLeader(transferWait)
 	assertOnlyMembers("while the stranger runs")
 	if n := inbound.received.Load(); n != 0 {
 		t.Errorf("the stranger received %d messages, want none", n)
 	}
 
 	// Admitted by a config change, the same host is registered and receives.
-	leaderID, _ := pair.agreedLeader(transferWait)
+	// Every earlier dial has ended and is in the baseline, so a higher count
+	// is an attempt that began after the check above.
+	dialsBefore := dials[leaderID-1].to(addrs[stranger])
 	ctx, cancel := context.WithTimeout(context.Background(), transferWait)
 	defer cancel()
 	if err := hosts[leaderID-1].SyncRequestAddNodeWithIdentity(ctx, transferShard, stranger,
@@ -142,6 +233,9 @@ func TestStartShard_RegistryHoldsOnlyMemberMap(t *testing.T) {
 	}
 	if !waitUntil(transferWait, func() bool { return inbound.received.Load() != 0 }) {
 		t.Fatal("the admitted replica received no message")
+	}
+	if !waitUntil(transferWait, func() bool { return dials[leaderID-1].to(addrs[stranger]) > dialsBefore }) {
+		t.Fatal("no connection attempt of the leader to the admitted replica was counted")
 	}
 	if addr, err := hosts[leaderID-1].registry.Resolve(transferShard, stranger); err != nil || addr != addrs[stranger] {
 		t.Errorf("leader resolves the admitted replica to %q (err %v), want %q", addr, err, addrs[stranger])

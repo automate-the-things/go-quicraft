@@ -96,7 +96,6 @@ func TestRestartLeaderView_QueuedNoticeOfStoppedReplica(t *testing.T) {
 	start := func(shardID uint64) {
 		t.Helper()
 		scfg := testShardConfig(shardID, 1)
-		scfg.CheckQuorum = config.BoolPtr(false)
 		if err := h.StartShard(map[uint64]string{1: "127.0.0.1:5000"}, false, testCreateFunc, scfg); err != nil {
 			t.Fatalf("StartShard(%d): %v", shardID, err)
 		}

@@ -42,7 +42,7 @@ sealed or uninitialised. The WAL resolves the capability once and writes every
 record against it, so it must tell "cannot bind" from "cannot say yet".
 `*seal.Barrier` implements it.
 
-### `seal.ContextBinding`'s zero value is `Unresolved`
+### `seal.ContextBinding`'s zero value is `ContextBindingUnresolved`
 
 | Constant | Value | Meaning |
 |---|---|---|
@@ -120,7 +120,9 @@ follows an upgrade across a wipe boundary, see the
 | `*AlgorithmMismatchError` | `pkg/seal` | a sealed root key's `Algorithm` disagrees with the barrier configuration |
 | `ErrKDFUnsupportedVersion` | `pkg/seal` | a passphrase-sealed root key carries no KDF version byte, or one naming no known KDF; or a `-tags fips` build reads a key sealed under Argon2id |
 | `ErrStrategyMismatch` | `pkg/seal` | a sealed root key's `Strategy` is empty or names another strategy |
-| `ErrUnsupportedHKDFVersion` | `pkg/seal` | a sealed root key's `HKDFVersion` is not the current one |
+| `ErrUnsupportedHKDFVersion` | `pkg/seal` | a sealed root key's `HKDFVersion` is neither `HKDFV2` nor `HKDFV3` |
+| `ErrInvalidSealedParameters` | `pkg/seal` | a sealed root key's record of algorithms is missing from an `HKDFV3` one, present in an `HKDFV2` one, or does not fit its epochs |
+| `*UnsupportedParameterError` | `pkg/seal` | a sealed root key names an AEAD, a key derivation or a MAC this build does not have; matches `ErrUnsupportedAlgorithm` |
 | `*WireVersionMismatchError` | `pkg` | logged, not returned to a caller: a peer's versions are outside this host's window; matches `proto.ErrUnsupportedVersion` |
 | `*ImportWireVersionError` | `pkg` | an imported artifact's membership carries a wire version outside this host's window |
 | `ErrMemberIdentityRequired` | `pkg` | a member is added without an identity on a host that has a transport, or a `WithIdentity` form is given an empty one |
@@ -142,8 +144,8 @@ follows an upgrade across a wipe boundary, see the
   [format versioning rule](architecture.md#format-versioning).
   An embedder compares against `proto.WireVersion` and
   `proto.PreviousWireVersion`. Of the persisted formats only the sealed root
-  key exports version constants: `seal.HKDFV2`, `seal.KDFArgon2id` and
-  `seal.KDFPbkdf2SHA256`.
+  key exports version constants: `seal.HKDFV2`, `seal.HKDFV3`,
+  `seal.KDFArgon2id` and `seal.KDFPbkdf2SHA256`.
 - `Membership.WireVersion` reports the shard's committed wire version (zero:
   never switched, read as the previous version). The host moves it on its
   own; there is no API to propose `UpdateWireVersion`, and nothing for an

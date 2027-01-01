@@ -158,11 +158,11 @@ func TestStepWorker_Tick_PublishesCheckQuorumStepDown(t *testing.T) {
 // site inside processCommitPendingInbox.
 //
 // While commitPending is set the step worker never calls GetUpdate, so
-// processCallbacks — the other publish site — cannot run at all. A node that
-// wins its election from inside this path (the vote response is stepped in
+// processCallbacks — processReady's publish site — cannot run at all. A node
+// that wins its election from inside this path (the vote response is stepped in
 // phase 2) would therefore be a real Raft leader that the Host reports as a
-// follower, rejecting every write with NotLeaderError, for as long as the
-// write load keeps commitPending set.
+// follower, rejecting every write with NotLeaderError, until the next tick
+// publishes.
 func TestStepWorker_CommitPendingInbox_PublishesLeaderChange(t *testing.T) {
 	sender := newTestSender()
 	ws := NewWorkSignal(1)
@@ -179,8 +179,8 @@ func TestStepWorker_CommitPendingInbox_PublishesLeaderChange(t *testing.T) {
 	node := NewNode(peer, newTestApplier(newTestSM()), lr, cfg, nil, "", nil)
 	sw.loadNode(node)
 
-	// Campaign to pre-candidate/candidate WITHOUT the winning vote, using only
-	// the tick path so nothing is published yet.
+	// Campaign to pre-candidate/candidate WITHOUT the winning vote, driving
+	// the peer directly so nothing is published yet.
 	for range 400 {
 		peer.Tick()
 		if err := peer.Handle(proto.Message{
@@ -220,8 +220,7 @@ func TestStepWorker_CommitPendingInbox_PublishesLeaderChange(t *testing.T) {
 	// not a HeartbeatResp, so it is sorted into otherMsgs and stepped in phase
 	// 2 — after the phase 1 publish has already run. With publishing done only
 	// at the end of phase 1, this node stayed a real Raft leader that the Host
-	// reported as a follower until some later cycle happened to publish, and
-	// under sustained write load commitPending keeps that cycle from coming.
+	// reported as a follower until a later cycle or tick happened to publish.
 	if got := lastLeader(cb); got != 1 {
 		t.Fatalf("leadership won under commitPending was never published "+
 			"(last published leader=%d, raft leaderID=%d): the Host reports this "+

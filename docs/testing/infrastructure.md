@@ -1,7 +1,7 @@
 # Testing infrastructure
 
 > **Status: NORMATIVE** · Scope: go-quicraft's test suites, build tags, injectors
-> and gates: `Makefile`, `test/`, `.github/workflows/` · Last verified: 2026-12-23
+> and gates: `Makefile`, `test/`, `.github/workflows/` · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 What each suite is built from, which build tag gates it, and why the gates are
@@ -75,11 +75,12 @@ suites.
 
 `consensus-nightly.yml` runs daily at 02:35 UTC: fresh simulated-cluster seeds
 for 30 minutes, `make ci-netfault`, `make ci-fault-linearizability`, each raft,
-session and engine fuzz target alone for `FUZZ_TIME=360s`, and 50 cycles of
+session and engine fuzz target alone for `FUZZ_TIME=328s`, and 50 cycles of
 `make test-clusterproof` on a fresh seed. A failure opens or updates one issue,
 with the commands that replay the failing seeds.
-`nightly.yml` holds the dependency and vulnerability scans; it runs no test
-suite.
+`nightly.yml` holds the dependency and vulnerability scans, and a job that runs
+`make lint-sweeps` once the Makefile has that target; today it has none, so the
+job only looks for it. The workflow runs no test suite.
 
 ### Integration tests
 
@@ -230,19 +231,20 @@ times, or a short write that disturbs the delegate before returning an error.
 
 Two tiers:
 
-- 15 tests behind `quicraft_errfs` (`waldb_test.go`, 13; `durability_test.go`,
-  2) drive the WAL and LogDB through injected failures: torn tails and repair,
+- 18 tests behind `quicraft_errfs` (`waldb_test.go`, 13; `durability_test.go`,
+  2; `relocate_test.go`, 3) drive the WAL and LogDB through injected failures: torn tails and repair,
   a failed fsync losing only unacknowledged data, sync failure, a state write
   failure and a clean reopen after it, a partial batch across shards, typed
   error wrappers through recovery, command payload integrity, `Stat` failure
   during replay, `OpenFile` and `MkdirAll` failure, compaction remove and
-  readdir failure, `Reset` clearing state, and idempotent recovery.
-- 10 untagged tests in `errfs_unit_test.go` and `harness_test.go` test the
+  readdir failure, `Reset` clearing state, idempotent recovery, and a relocation
+  killed at every step or cut by a power loss.
+- 11 untagged tests in `errfs_unit_test.go` and `harness_test.go` test the
   injector: the `injectAt` argument to `New` fires on exactly the Nth operation, `OnlyOps` restricts
   and rejects unknown operations, `Times` bounds the budget, a short write
   disturbs the delegate, and every non-injecting operation delegates. They run
   in `make test`, because an injector that silently stopped injecting would
-  make the 15 tagged tests pass for the wrong reason.
+  make the 18 tagged tests pass for the wrong reason.
 
 `make errfs-waldb` runs the tagged suite with `-v`, which you want when one
 fails: the test name is the only way to tell which injection point produced the
@@ -258,11 +260,11 @@ Every package has a `make fuzz-<pkg>` target and the `quicraft_fuzz` tag:
 |---|---|---|
 | `pkg/proto` | `fuzz-proto` | Entry, Message, MessageBatch, State, Membership, ConfigChange, Snapshot, SnapshotChunk: round-trip and crash |
 | `pkg/logdb/waldb` | `fuzz-waldb` | WAL record codec and recovery; the replayed record payloads, the COMPACTED and RETIRED files, the WAL format marker and the snapshot record's membership maps, each through its production decoder |
-| `pkg/internal/transport` | `fuzz-transport` | frame headers, heartbeat detection, frames with payload, the message-frame receive path |
+| `pkg/internal/transport` | `fuzz-transport` | frame headers, heartbeat detection, frames with payload, the message-frame receive path, the snapshot header and chunk stream |
 | `pkg/internal/transport/revocation` | `fuzz-revocation` | certificate revocation list parsing |
 | `pkg/internal/session` | `fuzz-session` | session encoding boundaries |
 | `pkg/seal` | `fuzz-seal` | AEAD encrypt and decrypt across epochs |
-| `pkg/internal/raft` | `fuzz-raft` | adversarial step sequences, log recovery |
+| `pkg/internal/raft` | `fuzz-raft` | adversarial step sequences, log recovery, the configuration fold |
 | `pkg/internal/engine` | `fuzz-engine` | snapshot metadata |
 | `pkg/batch` | `fuzz-batch` | batch decoding |
 | `pkg/crypto/shamir` | `fuzz-shamir` | secret sharing |
@@ -301,7 +303,7 @@ being trusted.
 
 | Workflow | Starts | Targets | Budget per target |
 |---|---|---|---|
-| `consensus-nightly.yml` | daily | every raft, session and engine target, one at a time (`fuzz-one`) | 360s |
+| `consensus-nightly.yml` | daily | every raft, session and engine target, one at a time (`fuzz-one`) | 328s |
 | `fuzz.yml` | by hand | the thirteen packages in the table above | a calibrated execution count, or the `execs` input |
 | `batch.yml`, `fuzz` job | by hand, `jobs` set to `all` or `fuzz` | every target, over 8 shards | the `fuzztime` input, default 20m |
 
@@ -338,7 +340,7 @@ Durations are for the default tick; they lengthen with the WAL fsync on.
 
 The rest of the package: `TestRestartedReplicaResumesReplication`
 (`catchup_probe_test.go`, a restarted replica starved by a full inflight
-window); the soaks in `soak_chaos_test.go` (`TestSoak_ChaosUnderSustainedLoad`,
+window) and `TestCatchUpCycle_SameLeadership` in the same file; the soaks in `soak_chaos_test.go` (`TestSoak_ChaosUnderSustainedLoad`,
 `TestSoak_RollingRestartUnderLoad`, `TestSoak_LeaderCloseDoesNotStallWrites`);
 `TestSoak_RollingRestart_ReadYourWrites`; `kill_restart_test.go`, which kills a
 child process with SIGKILL after acknowledgements, in mid-batch and during a
@@ -404,8 +406,8 @@ minutes.
 Gated, every known seed must commit entries and a membership change, and its
 gate must meet a campaign whose log proves a config change committed above
 the watermark `NewPeer` armed; a gate that refused every campaign fails there.
-The earlier known seeds 1348, 2817, 3020, 3575 and 363 run there too; they no
-longer break an invariant without the gate. A change of the schedule, in the
+The former known seeds 1348, 2817, 3020, 3575, 363, 149 and 519 run there too;
+they no longer break an invariant without the gate. A change of the schedule, in the
 simulation or in what a `Peer` accepts, asks for a new choice of seeds.
 The negative control is `prefix`, where every known seed must break an
 invariant within 4000 steps:
@@ -415,14 +417,14 @@ invariant within 4000 steps:
 | 1376 | 2956 | election safety: replicas 1 and 3 both led term 8 |
 | 4405 | 861 | election safety: replicas 4 and 3 both led term 4 |
 | 5160 | 1172 | election safety: replicas 1 and 3 both led term 6 |
-| 6990 | 1885 | election safety: replicas 3 and 1 both led term 6 |
+| 6990 | 1907 | election safety: replicas 3 and 7 both led term 6 |
 | 8121 | 1333 | election safety: replicas 4 and 2 both led term 5 |
-| 1021 | 785 | committed entries durable: leader 4 of term 3 lacks committed index 22 |
-| 98 | 2579 | committed entries durable: leader 2 of term 8 lacks committed index 48 |
-| 149 | 1873 | committed entries durable: leader 3 of term 8 lacks committed index 30 |
-| 384 | 1015 | committed entries durable: leader 2 of term 5 lacks committed index 27 |
-| 447 | 3432 | committed entries durable: leader 3 of term 8 lacks committed index 67 |
-| 519 | 3231 | committed entries durable: leader 4 of term 7 lacks committed index 61 |
+| 1021 | 785 | committed entries durable: leader 4 of term 3 holds {Term:3 Type:0 Cmd:} at committed index 22, committed as {Term:2 Type:0 Cmd:seed1021-cmd20} |
+| 98 | 2579 | committed entries durable: leader 2 of term 8 holds {Term:8 Type:0 Cmd:} at committed index 48, committed as {Term:6 Type:0 Cmd:seed98-cmd56} |
+| 962 | 3023 | committed entries durable: leader 4 of term 9 holds {Term:9 Type:0 Cmd:} at committed index 82, committed as {Term:8 Type:0 Cmd:} |
+| 384 | 1015 | committed entries durable: leader 2 of term 5 holds {Term:5 Type:0 Cmd:} at committed index 27, committed as {Term:4 Type:0 Cmd:seed384-cmd26} |
+| 447 | 3432 | committed entries durable: leader 3 of term 8 holds {Term:8 Type:0 Cmd:} at committed index 67, committed as {Term:7 Type:0 Cmd:seed447-cmd63} |
+| 1265 | 2160 | committed entries durable: leader 2 of term 6 holds {Term:6 Type:0 Cmd:} at committed index 28, committed as {Term:5 Type:0 Cmd:seed1265-cmd28} |
 
 ### Release candidate evidence
 
@@ -468,6 +470,27 @@ unless the newest `-rc.N` tag of that version has a passing record of at least
 `changelog.d/` and `docs/` changed since the tag. Pre-release versions need no
 record.
 
+The run catches an undone fix. On main at `1d9f7b6c5`, in a commit that was
+never merged, `NewPeer` got the gate from before the `campaign-config-current`
+fix (#1473): `r.resolveStaleConfig` folded to the commit index recovered at
+startup and no further, as `prefix` does. All four suites ran, and only the
+simulated cluster failed: `TestClusterSim_Replay`, and 11 of the 16 seeds of
+`TestClusterSim_KnownSeeds`. Shortened output, with the failures as in
+`job-1.json`:
+
+```text
+$ make candidate-evidence EVIDENCE_SECONDS=1 EVIDENCE_SEED=1376
+seed=1376 mode=gated step=2956: invariant violated: election safety: replicas 1 and 3 both led term 8
+"result": "fail"
+"suite": "simulated cluster, fixed seeds (exit 1)"
+"replay": "go test ./pkg/internal/raft/ -run '^TestClusterSim_'"
+"suite": "simulated cluster (exit 1)"
+"replay": "go test ./pkg/internal/raft/ -run '^TestClusterSim_Replay$' -sim.seed=1376"
+```
+
+The last replay command fails at the same step with the fix undone and passes
+on main.
+
 ## Shared test packages
 
 | Directory | What it is |
@@ -482,6 +505,8 @@ record.
 | `testpki/` | one CA per cluster and one keypair per host, so every host has a distinct node identity |
 | `electionbudget/` | the election wait budgets (`Round`, `LeaderElection`, `Failover`) every suite derives from its own `ElectionRTT` and `RTTMillisecond` |
 | `proposer/` | submits proposals and linearizable reads to whichever replica leads at the moment of the call |
+| `leaderwait/` | waits until a host names a shard's leader |
+| `applyorder/` | fails a test when one of its state machines saw a duplicate, backward or replayed apply, and encodes the put command they read |
 | `membership/` | applies membership changes through the current leader and treats the retry of an already committed change as success |
 | `lockedmem/` | reads the kernel's view of this process's mappings (Linux), so tests can assert a page is locked or read-only |
 | `buildgates/` | untagged tests for the parts of the build that are not Go: action SHA pins and analyser version pins, CI gate wiring, the integration Dockerfile, module downloads and their credentials, FIPS and fuzz budgets, release inputs and the tag guard, export-ignored private workflows, the remote staging guard; and two rules over the integration trees: route through the leader, never reserve port 0 |
@@ -582,10 +607,9 @@ tree including uncommitted edits, so a target that reads git does not work on
 the remote. Among the common testing targets, these fail:
 `check-tool-versions` (and so `ci` and `ci-full`); `test`, `coverage` and
 `coverage-shard`, which run `test/releasability`; `bench-compare` and
-`bench-baseline`, which resolve revisions; `test-upgrade`; `integration-test-sbom`; and every target that names the
-integration image (the container `integration-test` targets, `docker-build`,
-`docker-build-it`, `docker-clean`, `docker-integration-down`, `it-image`,
-`trivy-image`), whose tag hashes the files `git ls-files` lists. `api-check`
+`bench-baseline`, which resolve revisions; `test-upgrade`; and `integration-test-sbom`. The targets that name the
+integration image work: its tag hashes the files `git ls-files` lists, and
+`make remote-<target>` passes the locally computed tag (`IT_TAG`). `api-check`
 passes there without comparing anything, because it finds no release tag.
 The build output under `build/` stays behind, but `build/docker`, which the
 image targets build from, ships.

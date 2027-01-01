@@ -46,13 +46,18 @@ type snapshotRecvSpy struct {
 	// recovery refuses a recovery request with the error it returns.
 	recovery func(call int) error
 
-	installs   []proto.Message
-	recoveries int
+	// installs are the installs given to a node through DeliverLocalTo;
+	// installsByShardID are those that arrived through DeliverLocal.
+	// installNodes holds the node of each entry of installs.
+	installs          []proto.Message
+	installNodes      []*engine.Node
+	installsByShardID []proto.Message
+	recoveries        int
 }
 
 func (s *snapshotRecvSpy) DeliverLocal(shardID uint64, msg proto.Message) bool {
 	if msg.Type == proto.InstallSnapshot {
-		s.installs = append(s.installs, msg)
+		s.installsByShardID = append(s.installsByShardID, msg)
 		if s.keepRedelivery {
 			return true
 		}
@@ -63,8 +68,12 @@ func (s *snapshotRecvSpy) DeliverLocal(shardID uint64, msg proto.Message) bool {
 func (s *snapshotRecvSpy) DeliverLocalTo(node *engine.Node, msg proto.Message) bool {
 	if msg.Type == proto.InstallSnapshot {
 		s.installs = append(s.installs, msg)
+		s.installNodes = append(s.installNodes, node)
 		if s.install != nil {
 			return s.install(node, msg)
+		}
+		if s.keepRedelivery {
+			return true
 		}
 	}
 	return s.engineDeliverer.DeliverLocalTo(node, msg)
@@ -341,10 +350,16 @@ func TestHandleSnapshot_OlderThanRecordRedeliversTheRecord(t *testing.T) {
 	if ss.Index != recorded || ss.Filepath != dir {
 		t.Errorf("record = index %d at %s, want index %d at %s", ss.Index, ss.Filepath, recorded, dir)
 	}
+	if n := len(spy.installsByShardID); n != 0 {
+		t.Errorf("%d installs delivered by shard ID, want 0: a restarted shard's new node could take them", n)
+	}
 	if len(spy.installs) != 1 {
 		t.Fatalf("%d installs delivered, want 1", len(spy.installs))
 	}
 	if got := spy.installs[0].Snapshot.Index; got != recorded {
 		t.Errorf("installed snapshot index = %d, want the recorded %d", got, recorded)
+	}
+	if got := spy.installNodes[0]; got != node {
+		t.Errorf("install delivered to node %p, want %p, the node that admitted the receive", got, node)
 	}
 }

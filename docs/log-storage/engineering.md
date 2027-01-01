@@ -1,7 +1,7 @@
 # Log Storage — Engineering Contract
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg/logdb`, `pkg/logdb/waldb`,
-> `pkg/logdb/memdb` · Last verified: 2026-12-25
+> `pkg/logdb/memdb` · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 Import paths:
@@ -1486,7 +1486,7 @@ filesystem call. `osFS` is the production implementation; `osFile.Sync` is
 |---|---|
 | `make test-waldb`, `make test-logdb` | unit and conformance tests, including crash simulation on an in-process crash filesystem (`crashfs_test.go`, `crash_durability_test.go`), durability generations (`durability_seq_test.go`), torn blocks and holes, mid-segment corruption, repair, retirement (`retired_test.go`, `node_retired_test.go`), poisoning, rollback under concurrency, aliasing and gap hardening |
 | `make ci-errfs` | `test/errfs`: an `FS` that injects I/O errors into a real filesystem, exercising every error path through the public API |
-| `make fuzz-waldb` | fuzzing of the chunk, entry, state and bootstrap codecs, the address and removed maps, and segment replay |
+| `make fuzz-waldb` | fuzzing of the chunk, entry, state and bootstrap codecs, the address and removed maps, record and segment replay, and the `WALFORMAT`, `COMPACTED` and `RETIRED` files |
 | `make bench-waldb` | write, sync, compaction and read benchmarks |
 
 `pkg/logdb/conformance_test.go` runs the same contract suite against

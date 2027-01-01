@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -23,18 +24,42 @@ const (
 // runs the real evidence gate. It also returns the public half of the key.
 func newEvidenceFixture(t *testing.T, withRemote bool) (f *releaseFixture, pub string) {
 	t.Helper()
-	key, pub := newSigningKey(t)
-	f = newReleaseFixture(t, withRemote)
+	requireTools(t, "ssh-keygen")
+	f = copyFixture(t, fixtureKind{remote: withRemote, evidence: true})
+	fields := strings.Fields(readFile(t, filepath.Join(filepath.Dir(f.dir), fixtureKey+".pub")))
+	return f, fields[0] + " " + fields[1]
+}
+
+// addEvidenceGate makes f, the release fixture built in root, the fixture
+// newEvidenceFixture copies. The signing key is part of it, so a copy signs
+// with a file of its own.
+func addEvidenceGate(t *testing.T, f *releaseFixture, root string) {
+	t.Helper()
+	made, _ := newSigningKey(t)
+	key := filepath.Join(root, fixtureKey)
+	writeFile(t, key, readFile(t, made), 0o600)
+	writeFile(t, key+".pub", readFile(t, made+".pub"), 0o644)
 	f.signWith(evidenceMaintainer, key, true, true)
 	writeFile(t, filepath.Join(f.dir, evidenceGateScript), readFile(t, filepath.Join(repoRoot, evidenceGateScript)), 0o755)
 	f.git("commit", "-qam", "the real evidence gate")
-	return f, pub
 }
 
-// evidenceRecord writes the record of a passing run of tag at commit, as
+// evidenceRecords holds what evidenceRecord returned, by tag and commit. The
+// copies of one prepared fixture have the same commit.
+var evidenceRecords struct {
+	sync.Mutex
+	made map[[2]string]string
+}
+
+// evidenceRecord returns the record of a passing run of tag at commit, as
 // candidate-evidence.py record writes it: 12 jobs of 5 hours each.
 func evidenceRecord(t *testing.T, tag, commit string) string {
 	t.Helper()
+	evidenceRecords.Lock()
+	defer evidenceRecords.Unlock()
+	if made, ok := evidenceRecords.made[[2]string{tag, commit}]; ok {
+		return made
+	}
 	dir := t.TempDir()
 	for job := 1; job <= 12; job++ {
 		raw, err := json.Marshal(map[string]any{
@@ -51,6 +76,10 @@ func evidenceRecord(t *testing.T, tag, commit string) string {
 	if err != nil {
 		t.Fatalf("record of 12 passing jobs: %v\n%s", err, out)
 	}
+	if evidenceRecords.made == nil {
+		evidenceRecords.made = map[[2]string]string{}
+	}
+	evidenceRecords.made[[2]string{tag, commit}] = out
 	return out
 }
 
@@ -59,6 +88,7 @@ func evidenceRecord(t *testing.T, tag, commit string) string {
 func joinRecord(t *testing.T, dir, tag, commit string) (string, error) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "record.md")
+	defer holdCommandSlot()()
 	cmd := exec.CommandContext(t.Context(), "python3", filepath.Join(repoRoot, evidenceRunScript), "record",
 		"--tag", tag, "--commit", commit, "--jobs", "12", "--jobs-dir", dir, "--run-url", "https://example.invalid/run", "--out", path)
 	out, err := cmd.CombinedOutput()
@@ -177,6 +207,7 @@ func TestReleaseNeedsCandidateEvidence(t *testing.T) {
 			if v == "" {
 				v = version
 			}
+			defer holdCommandSlot()()
 			cmd := exec.CommandContext(t.Context(), "bash", filepath.Join(f.dir, evidenceGateScript), v)
 			cmd.Dir, cmd.Env = f.dir, isolatedEnv()
 			out, err := cmd.CombinedOutput()
@@ -375,7 +406,9 @@ func runEvidence(t *testing.T, stubs evidenceStubs) (evidenceJob, error) {
 	cmd := exec.CommandContext(t.Context(), "python3", args...)
 	cmd.Dir = f.dir
 	cmd.Env = append(isolatedEnv(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	release := holdCommandSlot()
 	log, err := cmd.CombinedOutput()
+	release()
 	raw, readErr := os.ReadFile(filepath.Join(out, "job-3.json"))
 	if readErr != nil {
 		t.Fatalf("no job file: %v\n%s", err, log)
@@ -392,7 +425,8 @@ func runEvidence(t *testing.T, stubs evidenceStubs) (evidenceJob, error) {
 
 // TestCandidateEvidenceRun pins what makes a job pass and what fails it: a
 // verdict other than Ok, a case with no verdict, a suite that skipped, checked
-// nothing, failed or hung each fail the job, with the command to replay.
+// nothing, failed or hung each fail the job. A suite that failed in a round is
+// named with the command to replay it.
 func TestCandidateEvidenceRun(t *testing.T) {
 	t.Parallel()
 	t.Run("passes", func(t *testing.T) {
@@ -556,6 +590,7 @@ func TestCandidateEvidenceSuitesExist(t *testing.T) {
 // missing, doubled, unreadable or failed job, repeated seeds, another commit,
 // too few hours or a suite that never ran says fail.
 func TestCandidateEvidenceRecordFails(t *testing.T) {
+	t.Parallel()
 	const commit = "0123456789012345678901234567890123456789"
 	for _, tc := range []struct {
 		name   string

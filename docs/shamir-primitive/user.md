@@ -89,7 +89,7 @@ shares, err := shamir.SplitProtected(rootKey, 3, 5)
 if err != nil {
 	return err
 }
-// Destroy as each is consumed: locked memory is a finite kernel resource.
+// Destroy every share on return: locked memory is a finite kernel resource.
 defer func() {
 	for _, s := range shares {
 		s.Destroy()
@@ -248,9 +248,12 @@ Y-byte budget` from `UnmarshalShareSet`): the whole set does not fit
 `MaxShareSetBytes`. Use a smaller secret (share a key, not a
 payload) or fewer shares.
 
-**A `*ProtectedMemoryError`**: the process is out of locked memory
+**A `*ProtectedMemoryError`**: usually the process is out of locked memory
 (`RLIMIT_MEMLOCK`) or your allocator's budget. Destroy shares you no longer need,
-or raise the limit. The input was fine; for `NewProtectedShare`, the source buffer
+or raise the limit. It can also mean that the allocator's memory lacks a needed
+capability, and then more locked memory does not help: inspect the wrapped
+`*enclave.CapabilityError` with `errors.As`, and use an allocator whose memory
+supports freezing. The input was fine; for `NewProtectedShare`, the source buffer
 has already been wiped.
 
 **`share N has zero x-coordinate`**: a malformed or hand-edited share. `x = 0` is

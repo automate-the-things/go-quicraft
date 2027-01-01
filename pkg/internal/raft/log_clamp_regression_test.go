@@ -19,7 +19,7 @@ import (
 // acknowledgement was already on the wire.
 //
 // Reachable from a torn WAL batch that kept the state record while losing
-// entries behind it, or a snapshot record that outlived them.
+// entries behind it.
 //
 // The clamp is recorded for the Host to
 // log on its own logger (Peer.RecoveryClamp), with the recovered values, and
@@ -156,18 +156,21 @@ func TestTotalEntryLoss_NoPhantomReplicateAck(t *testing.T) {
 }
 
 // TG-3. The INNER clamp — processed down to the clamped committed — has its
-// own reachable case, and TestNewRaftLog_RecordsRecoveryClamp does not
+// own case, and TestNewRaftLog_RecordsRecoveryClamp does not
 // reach it: that fixture has no snapshot, so processed is derived as
-// firstIndex-1 == 0 and `processed > committed` compares 0 against 5. The
+// firstIndex-1 == 0 and `processed > committed` compares 0 against 3. The
 // assertion there is vacuously true and would survive deleting the clamp.
 //
-// The real case is a SNAPSHOT record that outlives the entries it was taken
-// over: processed is seeded from the snapshot index, committed is raised to it
+// The case is a SNAPSHOT record ahead of the last entry the log holds. Recovery
+// does not produce it, because recoverLogReader applies the snapshot to the
+// LogReader first, which moves its last index up to the snapshot; the fixture
+// sets the record directly. processed is seeded from the snapshot index,
+// committed is raised to it
 // (a snapshot index is committed by construction), and the outer clamp then
 // pulls committed back down to the last entry the log actually holds. Without
 // the inner clamp processed is left ABOVE committed, which is the exact state
-// commitUpdate asserts against — the first Commit after restart panics and
-// takes the commit worker, and with it every shard on that worker, down.
+// commitUpdate asserts against — the first Commit after restart panics the
+// commit worker.
 func TestNewRaftLog_SnapshotAheadOfEntries_ClampsProcessedToCommitted(t *testing.T) {
 	// Entries 1..5 survived; the snapshot record claims index 10.
 	entries := []proto.Entry{

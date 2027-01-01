@@ -14,10 +14,11 @@
 
 // Package seal provides encryption primitives for the QuicRaft barrier/seal/unseal
 // pattern. The Barrier holds a root key, derives data encryption keys (DEKs) via
-// HKDF-SHA256, and provides AES-256-GCM encrypt/decrypt operations for all at-rest data.
+// HKDF-SHA256, and provides AEAD encrypt/decrypt operations for at-rest data under
+// BarrierConfig.Algorithm.
 //
 // Sealing strategies abstract the key-wrapping mechanism. The built-in software
-// (passphrase) strategy uses Argon2id + AES-GCM. Hardware/cloud strategies
+// (passphrase) strategy uses Argon2id (PBKDF2-SHA256 in FIPS mode) + AES-GCM. Hardware/cloud strategies
 // (PKCS#11, TPM2, AWS/GCP/Azure KMS, Vault) live in go-xkms; the Shamir
 // strategy lives in go-qrdb. This package defines only StrategyPassphrase and
 // StrategyNone.
@@ -145,13 +146,13 @@ func NewCredentials(ctx context.Context, secret []byte) (Credentials, error) {
 
 // SealingStrategy defines the interface for wrapping and unwrapping the root key.
 // Implementations protect the root key at rest using different backends:
-// software (passphrase + Argon2id), PKCS#11 (HSM), TPM2, or cloud KMS.
+// software (passphrase + Argon2id or PBKDF2), PKCS#11 (HSM), TPM2, or cloud KMS.
 //
 // WHETHER AN IMPLEMENTATION HONOURS creds IS IMPLEMENTATION-DEFINED, and it is
 // part of the deployment's authentication posture rather than an internal
 // detail. A cloud-KMS strategy typically ignores Credentials and relies on
 // ambient credentials; SoftwareStrategy honours them only when constructed by
-// NewDeferredSoftwareStrategy, and ignores them when the passphrase was bound
+// NewDeferredSoftwareStrategy or NewDeferredSoftwareStrategyWithParams, and ignores them when the passphrase was bound
 // at construction.
 //
 // So REPLACING a registered strategy with a differently-constructed one — when
@@ -228,12 +229,15 @@ type SealedRootKey struct {
 	Metadata []byte `json:"metadata,omitempty"`
 
 	// KnownEpochs lists all epoch numbers whose DEKs should be re-derived
-	// on unseal. Populated by Initialize and Rotate, persisted by the caller.
+	// on unseal. Populated by Initialize and Rotate and trimmed by
+	// PurgeEpochsBefore. The caller persists what Initialize produced; the
+	// other two persist through BarrierConfig.StatePersister.
 	KnownEpochs []uint64 `json:"known_epochs,omitempty"`
 
 	// LoadGeneration counts how many times this blob has been claimed by a
-	// barrier. Initialize stamps 1; every subsequent Unseal that can persist
-	// increments it and writes it back BEFORE the barrier will encrypt.
+	// barrier. Initialize stamps 1; every subsequent Unseal that derives epoch
+	// DEKs (not delegated or no-encryption mode) and can persist increments it
+	// and writes it back BEFORE the barrier will encrypt.
 	//
 	// It is the load-generation fence, and it exists because nothing else in
 	// this package can tell a barrier that another process has taken its sealed
@@ -270,41 +274,51 @@ type SealedRootKey struct {
 	// Added in v2; zero value preserves backward compatibility with v1 data.
 	LastFailedUnixNano int64 `json:"last_failed_unix_nano,omitempty"`
 
-	// KDFVersion identifies the KDF algorithm used when sealing. Allows
-	// unseal to select the correct KDF regardless of the current FIPS mode.
+	// KDFVersion identifies the KDF algorithm used when sealing. The strategies
+	// in this package neither set nor read it: SoftwareStrategy records the KDF
+	// in Metadata[0] and selects by that byte on unseal.
 	KDFVersion int `json:"kdf_version,omitempty"`
 
-	// HKDFVersion identifies the info-string layout used to derive epoch
-	// DEKs from the root key. Stamped by Initialize. HKDFV2 is the only
-	// accepted value: any other, including the retired v1 layout and the zero
-	// value of a blob that predates the field, is refused on load with
-	// ErrUnsupportedHKDFVersion.
+	// HKDFVersion identifies the info-string layout used to derive epoch DEKs
+	// from the root key, and with it the form of this record. HKDFV3 has
+	// Parameters and is what Initialize writes; HKDFV2 has none and is the
+	// earlier form and that of StrategyNone. Any other value, including the
+	// retired v1 layout and the zero value of a blob that predates the field, is
+	// refused on load with ErrUnsupportedHKDFVersion.
 	HKDFVersion HKDFVersion `json:"hkdf_version,omitempty"`
 
 	// Algorithm records the data-path AEAD this deployment's epoch DEKs were
-	// derived for and encrypted with. Stamped by Initialize from
-	// BarrierConfig.Algorithm; SetSealedRootKey rejects a blob whose Algorithm
-	// disagrees with the barrier's configuration (AlgorithmMismatchError).
+	// derived for and encrypted with. Stamped by Initialize; a barrier with no
+	// configured algorithm follows it, and SetSealedRootKey rejects a blob whose
+	// Algorithm disagrees with a configured one (AlgorithmMismatchError).
 	//
 	// It is recorded because the algorithm is NOT recoverable from the data:
 	// it is an HKDF domain separator, and Decrypt selects
 	// the AEAD by EPOCH rather than from the ciphertext header's algID. Without
-	// this field, a data directory restored onto a host whose CPU makes
-	// SelectOptimalAlgorithm choose differently reads back as ErrDecryptionFailed
-	// with nothing on disk naming the algorithm that would work.
+	// this field, a barrier configured for another algorithm reads the data back
+	// as ErrDecryptionFailed with nothing on disk naming the one that would work.
 	//
 	// A zero value means "unrecorded" — a blob written before this field
-	// existed. It loads without complaint under whatever algorithm the barrier
-	// is configured with, which is exactly the pre-existing behavior; such a
-	// deployment keeps carrying the original risk and should pin
-	// BarrierConfig.Algorithm explicitly rather than rely on auto-selection.
+	// existed. It loads under the algorithm the barrier is configured with. A
+	// barrier with none configured refuses it with ErrUnsupportedAlgorithm,
+	// unless Strategy is StrategyNone: that marker never records one.
+	//
+	// With Parameters it names the AEAD of the current epoch, and a zero value
+	// or any other disagreement is refused with ErrInvalidSealedParameters.
 	Algorithm SymmetricAlgorithm `json:"algorithm,omitempty"`
 
+	// Parameters names the algorithms of every epoch and the MAC of StateMAC.
+	// An HKDFV3 sealed root key without it and an HKDFV2 one with it are both
+	// refused with ErrInvalidSealedParameters. An embedder that copies a sealed
+	// root key copies this field too; StampSealedStateMAC fills a missing one.
+	Parameters *Parameters `json:"parameters,omitempty"`
+
 	// StateMAC authenticates this blob's METADATA under the root key it
-	// describes. It is HMAC-SHA256 over a canonical, length-prefixed encoding
-	// of a MAC-format version byte, Strategy, Version, the barrier's
-	// BarrierConfig.DeploymentID, Epoch, LoadGeneration, Salt, KnownEpochs,
-	// HKDFVersion, Algorithm, Ciphertext, Metadata, Nonce and HardwarePayload,
+	// describes. It is the MAC Parameters names, and HMAC-SHA256 without
+	// Parameters, over a canonical, length-prefixed encoding of a MAC-format
+	// version byte, Strategy, Version, the barrier's BarrierConfig.DeploymentID,
+	// Epoch, LoadGeneration, Salt, KnownEpochs, HKDFVersion, Algorithm,
+	// Ciphertext, Metadata, Nonce, HardwarePayload and, for HKDFV3, Parameters,
 	// keyed by a key HKDF'd from the root key; see sealedStateMAC.
 	//
 	// It exists because the wrapping AEAD covers only Ciphertext — its AAD is
@@ -346,6 +360,7 @@ type SealedRootKey struct {
 	// (e.g., TPM2 sealed blob, PKCS#11 key handle metadata).
 	HardwarePayload []byte `json:"hardware_payload,omitempty"`
 
-	// CreatedAt is the time the sealed root key was created.
+	// CreatedAt is the time the sealed root key was created, when the strategy
+	// sets it. SoftwareStrategy leaves it zero.
 	CreatedAt time.Time `json:"created_at,omitempty"`
 }

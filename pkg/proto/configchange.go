@@ -94,7 +94,12 @@ type ConfigChange struct {
 	// leader's membership validator refuses the change unless the current
 	// config change ID is still 0. A non-zero ConfigChangeID is always bound
 	// and needs no marker. The marker is set by the Host's bound option and
-	// read by the validator before the change is marshaled into a log entry.
+	// kept, under the proposal key, in the memory of the replica that proposes
+	// the change; it does not reach another replica. That replica, as leader,
+	// sets it again on the decoded change before the validator reads it. If it
+	// stops leading before it processes the entry, it refuses the change with
+	// raft.ErrBoundConfigChangeNotLeader (an ErrStaleConfigChange) and the
+	// caller must read the membership again and retry on the new leader.
 	MustMatchConfigChangeID bool
 }
 
@@ -173,7 +178,7 @@ func (cc *ConfigChange) MarshalTo(buf []byte) (int, error) {
 // # Why a short buffer is an error and not a shorter layout
 //
 // Length is not a safe discriminator for a field whose absence weakens a
-// check. Were a payload ending after RequireFullReplicaMajority decoded as one
+// check. Were a payload ending after WireVersion decoded as one
 // with an EMPTY NodeIdentity, a truncated ConfigChange would be
 // byte-indistinguishable from one that genuinely carried no identity: a 61-byte
 // prefix of a valid 78-byte encoding would decode with err == nil and silently

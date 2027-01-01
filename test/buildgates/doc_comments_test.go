@@ -503,7 +503,9 @@ func fieldBaselineViolations(gaps []docGap, baseline map[string]bool) (unlisted 
 }
 
 // undocumentedDecls returns the exported top-level declarations in file
-// (repository-relative path rel) that carry no doc comment.
+// (repository-relative path rel), the exported methods of its exported
+// interfaces and the exported, named fields of its exported structs that carry
+// no doc comment. A trailing line comment documents a field too.
 func undocumentedDecls(fset *token.FileSet, rel string, file *ast.File) []docGap {
 	var gaps []docGap
 	add := func(pos token.Pos, what string) {

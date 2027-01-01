@@ -34,9 +34,6 @@ import (
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 )
 
-// hostMessageHandler routes inbound Raft messages from the transport
-// layer to the engine for processing. It implements the
-// transport.MessageHandler interface.
 // engineDeliverer is the narrow engine surface the host message handler depends
 // on. Depending on this interface rather than the concrete *engine.Engine keeps
 // the inbound message/snapshot routing unit-testable with a capturing fake
@@ -51,9 +48,15 @@ type engineDeliverer interface {
 	RequestSnapshotRecovery(shardID, replicaID uint64, node *engine.Node) error
 }
 
+// hostMessageHandler routes inbound Raft messages from the transport
+// layer to the engine for processing. It implements the
+// transport.MessageHandler interface.
 type hostMessageHandler struct {
 	engine engineDeliverer
 	host   *Host
+
+	// admitEntry is MemberAdmission.Entry; nil admits every forwarded entry.
+	admitEntry func(ForwardedEntry) error
 
 	// dropLogStamp and dropsSinceLog rate-limit the per-message
 	// authorization warnings (see warnDrop).
@@ -458,14 +461,15 @@ func (h *hostMessageHandler) receiveWireRefusal() *WireVersionMismatchError {
 // authorizeInbound decides whether one inbound message may reach raft, and
 // performs the address learning that must follow that decision. It reports true
 // when the message may be delivered; every false return has already logged the
-// reason and counted the drop.
+// reason and, unless the shard is not loaded here, counted the drop.
 //
 // Three gates run:
 //
 //  1. Removal deny-list: a sender this shard has COMMITTED a removal for.
 //  2. Destination: a message addressed to a different replica of this shard.
-//  3. Sender binding: a QUORUM-BEARING message must come from the peer this
-//     shard's COMMITTED MEMBERSHIP names as msg.From.
+//  3. Sender binding: EVERY message must come from the peer that the committed
+//     configuration, a pending one in this replica's log, or the operator
+//     anchor names as msg.From (see senderBinding).
 //
 // Gate 3 deliberately does not consult the address registry. The registry is a
 // mutable routing cache that inbound traffic itself writes, so anything an
@@ -589,8 +593,8 @@ func (h *hostMessageHandler) authorizeInbound(msg *proto.Message, sourceAddress 
 	//
 	// From travels in-band and is otherwise trusted verbatim. mTLS authenticates
 	// the HOST, not the replica ID, and neither gate above binds the two: the
-	// deny-list inspects the CLAIMED From, so it does not even stop a replica
-	// this shard has already REMOVED from asserting a live member's ID. Without
+	// deny-list refuses only removed replica IDs and removed identities, so it
+	// does not stop any other peer from asserting a live member's ID. Without
 	// this check any host holding a valid cluster certificate can open a normal
 	// mTLS connection and send ReplicateResp{From: 2}, ReplicateResp{From: 3},
 	// ... Each is accepted and counted, so the leader advances commitIndex over
@@ -669,14 +673,20 @@ func (h *hostMessageHandler) authorizeInbound(msg *proto.Message, sourceAddress 
 	// learnSourceAddress can tell a no-op from a genuine replacement. It is NOT
 	// an authorization input — see the gate above.
 	h.learnFromSource(node, msg, h.registeredAddress(msg.ShardID, msg.From), sourceAddress, peer)
+
+	// The embedder's check comes last: it is told who the sender is, so the
+	// binding above must have proved it.
+	if h.admitEntry != nil && msg.Type == proto.Propose {
+		h.admitForwardedEntries(node, msg, peer.Certificate)
+	}
 	return true
 }
 
 // committedSenderBinding decides whether the peer that sent this message is the
 // replica the shard's COMMITTED MEMBERSHIP calls replicaID.
 //
-// It is THE sender-binding predicate, and it is deliberately the only one:
-// HandleMessage and HandleSnapshot both call it, so the two paths cannot drift
+// It is the first step of senderBinding, the only sender-binding predicate:
+// HandleMessage and HandleSnapshot both reach it there, so the two cannot drift
 // apart. If the snapshot path resolved the mutable address registry while the
 // message path did not, a poisoned routing entry would become snapshot install
 // rights and therefore a rewrite of the very membership this predicate reads.
@@ -707,7 +717,7 @@ func (h *hostMessageHandler) authorizeInbound(msg *proto.Message, sourceAddress 
 // It returns the committed identity it judged (empty when the configuration
 // holds none) and the REASON to refuse, empty when the sender is bound.
 // Returning the reason rather than a bool is what keeps the log line, the
-// metric label and the decision in one place for both callers, so neither drop
+// metric label and the decision in one place for both paths, so neither drop
 // site can judge a sender on weaker evidence than the other.
 func committedSenderBinding(node *engine.Node, replicaID uint64, peer transport.PeerAuth) (string, string) {
 	if node == nil {
@@ -821,13 +831,13 @@ func (h *hostMessageHandler) registeredAddress(shardID, replicaID uint64) string
 // Drop reasons for countUnauthorizedDrop. They are metric LABEL values, so the
 // set is closed and none of them is derived from anything a sender supplies.
 //
-// The two quorum-gate reasons are split because they mean opposite things to an
-// operator. dropUnknownMember is the benign config-change window: msg.From is a
-// replica this host's committed configuration does not name YET, which is the
+// These two sender-binding reasons are split because they mean opposite things to
+// an operator. dropUnknownMember is the benign config-change window: msg.From is a
+// replica no configuration this host holds, nor its anchor, names YET, which is the
 // normal state of a replica between a config change committing elsewhere and
 // replicating here — it rises and falls on its own. dropIdentityMismatch is a
-// sender the configuration DOES name, arriving on a connection whose
-// authenticated identity is not the one committed for it: a forged From, or a
+// sender one of them DOES name, arriving on a connection whose authenticated
+// identity is not the one named, or is committed for another replica: a forged From, or a
 // stale identity after a key rotation. One aggregate counter makes an attack
 // indistinguishable from a rolling membership change.
 //
@@ -847,6 +857,10 @@ const (
 	dropUnknownMember    = "unknown_member"
 	dropIdentityMismatch = "identity_mismatch"
 	dropMissingIdentity  = "missing_identity"
+	// dropRefusedEntry counts one entry, not one message: the embedder's check
+	// (WithMemberAdmission) refused it, or a check is set and the entry is of
+	// a type no member may forward. The sender is an authenticated member.
+	dropRefusedEntry = "refused_entry"
 )
 
 // unauthorizedDropDescriptions gives each reason the sentence an operator reads
@@ -859,6 +873,7 @@ var unauthorizedDropDescriptions = map[string]string{
 	dropUnknownMember:    "no configuration this replica holds names the sender (not committed, not pending in its own log, not in Config.MemberIdentities); if this persists for a leader, this replica missed the config change that added it — restart it with a Config.MemberIdentities that names the leader",
 	dropIdentityMismatch: "the connection's authenticated node identity is not the one committed membership assigns this replica",
 	dropMissingIdentity:  "committed membership records no node identity for this replica; a member is authorized by its identity and by nothing else",
+	dropRefusedEntry:     "this host's member admission check does not let the sender forward it",
 }
 
 // dropLogInterval bounds how often a per-message authorization drop is
@@ -900,8 +915,8 @@ func (h *hostMessageHandler) countUnauthorizedDrop(shardID, from uint64, reason 
 // arbitrary replicaID in From cannot be verified as a real member until the
 // shard is loaded with its configured membership.
 //
-// What it writes is ROUTING state only. authorizeInbound binds quorum-bearing
-// messages to the committed membership, never to this mapping, so a poisoned
+// What it writes is ROUTING state only. authorizeInbound binds every
+// message by node identity (senderBinding), never by this mapping, so a poisoned
 // entry cannot admit a message — it can only misdirect what this host SENDS,
 // which is a liveness problem (the real member is black-holed until a config
 // change or its own later traffic corrects the entry), not an authorization
@@ -990,18 +1005,15 @@ func routingOverwriteAuthorized(node *engine.Node, replicaID uint64, peer transp
 // to send VoteResp. A no-overwrite policy here strands a recovered-at-new-address
 // node for every message this host tries to send it.
 //
-// It authorizes nothing. Quorum-bearing messages are bound to the COMMITTED
-// MEMBERSHIP (see authorizeInbound), which no inbound message can write, so the
-// worst an authenticated peer achieves by claiming another replicaID's From here
-// is to re-point that member's ROUTING at itself — a black-hole, corrected by the
-// next committed config change or by the victim's own later traffic, and never a
-// path to having a forged response tallied. A member that recovers at a new
+// It authorizes nothing. Every message is bound to its sender's node identity
+// before it gets here (see authorizeInbound), never by this mapping, and an
+// existing entry is replaced only when mayOverwrite says the sender may. A member that recovers at a new
 // address is served in full: its responses are counted as soon as it is
 // reachable, because a sender is bound by the node identity its certificate
 // carries, not by the address membership records.
 //
-// Callers reach here only for a sender that is a member of a loaded shard
-// (IsMember) or for a shard this replica is still joining, and the transport has
+// Callers reach here only for a sender that senderBinding bound to replicaID on
+// a loaded shard, and the transport has
 // already bound `address` to the sender's verified TLS certificate
 // (handleMessageFrame clears any SourceAddress not covered by the peer cert's
 // SANs), which learnFromSource re-checks. A peer can therefore only ever offer an
@@ -1087,8 +1099,9 @@ func (h *hostMessageHandler) admitSnapshotSender(shardID, replicaID, fromReplica
 	//  2. The snapshot must be addressed to THIS replica.
 	//  3. The claimed From must be bound to the verified TLS certificate of
 	//     the connection the snapshot arrived on, through the node identity
-	//     the shard's COMMITTED MEMBERSHIP assigns it — the identical predicate
-	//     the message path applies, senderBinding.
+	//     the committed or pending configuration or the operator anchor
+	//     assigns it — the identical predicate the message path applies,
+	//     senderBinding.
 	//
 	// Gate 3 is the whole reason this is not a routing-registry lookup. A
 	// snapshot REPLACES this replica's membership (raft.Peer.Handle adopts
@@ -1128,9 +1141,9 @@ func (h *hostMessageHandler) admitSnapshotSender(shardID, replicaID, fromReplica
 	// yet everything downstream keys off it: a foreign value splits the
 	// snapshotRecvKey so the inflight serialization guard is bypassed while
 	// snapshotDir still uses the LOCAL replica ID (two concurrent receives
-	// O_TRUNC and interleave into the same snapshot.dat), defeats the
+	// publish onto the same directory), defeats the
 	// LogDB dedup lookup, writes a durable LogDB record under a replica ID
-	// this host does not own, and reaches raft through DeliverMessage,
+	// this host does not own, and reaches raft through DeliverLocalTo,
 	// which performs no destination check of its own.
 	if replicaID != node.ReplicaID() {
 		return reject("snapshot addressed to a different replica")
@@ -1225,7 +1238,7 @@ func (h *hostMessageHandler) AuthorizeSnapshot(shardID, replicaID, from, index u
 	_, err := h.admitSnapshotSender(shardID, replicaID, from, index, peer)
 	var notAccepting *SnapshotReceiveError
 	if errors.As(err, &notAccepting) {
-		// A failed or stopping shard: an ordinary state, which the transport
+		// A failed, paused or stopping shard: an ordinary state, which the transport
 		// reports quietly and apart from unauthorized transfers.
 		return fmt.Errorf("%w: %w", transport.ErrSnapshotNotAccepting, err)
 	}
@@ -1346,9 +1359,9 @@ func (h *hostMessageHandler) HandleSnapshot(chunks []proto.SnapshotChunk, peer t
 		// Fail closed when the lookup itself fails. Only ErrNoSnapshot means
 		// "nothing recorded"; any other error leaves it UNKNOWN whether LogDB
 		// already durably references this index. The snapshot directory is a
-		// pure function of the index and the failure path below removes it
-		// wholesale, so proceeding on an unknown would let a failed receive
-		// delete a committed snapshot. The leader re-sends after the ack
+		// pure function of the index, and the publish below refuses a
+		// directory the record may name, so nothing is staged on an
+		// unknown. The leader re-sends after the ack
 		// timeout, and the dedup answers it once LogDB reads again.
 		if err != nil && !errors.Is(err, logdb.ErrNoSnapshot) {
 			return &SnapshotReceiveError{
@@ -1631,7 +1644,7 @@ func (h *hostMessageHandler) HandleSnapshot(chunks []proto.SnapshotChunk, peer t
 	// nothing and removes the window the two-step form could not close: a
 	// process killed between the plaintext fsync and the re-encryption left a
 	// COMPLETE PLAINTEXT STATE MACHINE durably under the canonical
-	// snapshot-<index> name. The deferred RemoveAll below covers error returns,
+	// snapshot-<index> name. The deferred RemoveAll above covers error returns,
 	// not a kill, and snapshot GC only reclaims a directory once
 	// maxSnapshotsRetained NEWER snapshots exist — on a follower that catches up
 	// once and never snapshots again, never.
@@ -1928,7 +1941,7 @@ func (h *hostMessageHandler) HandleSnapshot(chunks []proto.SnapshotChunk, peer t
 			FileSize:   onDiskSize,
 			Membership: first.Membership,
 			// Deliver the RECEIVER's at-rest epoch (from the encryption above,
-			// persisted to LogDB), NOT the wire epoch (first.Epoch is 0 —
+			// recorded in LogDB below), NOT the wire epoch (first.Epoch is 0 —
 			// the sender streamed plaintext). Peer.Commit applies this snapshot to
 			// the LogReader; using first.Epoch would make the in-memory raft layer
 			// advertise the encrypted on-disk snapshot as plaintext until restart,
@@ -1936,7 +1949,7 @@ func (h *hostMessageHandler) HandleSnapshot(chunks []proto.SnapshotChunk, peer t
 			// and stream ciphertext that followers cannot recover.
 			Epoch: recvEpoch,
 			// The compression CLASSIFIED from the received bytes, and the
-			// sender's on-disk cursor, both as persisted to LogDB just above —
+			// sender's on-disk cursor, both as recorded in LogDB below —
 			// so the LogReader's copy and the durable record describe the same
 			// artifact.
 			Compression: uint64(recvCompression),
@@ -2067,8 +2080,8 @@ func (h *hostMessageHandler) HandleSnapshot(chunks []proto.SnapshotChunk, peer t
 			// would discard a policy-only membership, and dropping any of the
 			// replicated fields would persist this snapshot with state that
 			// disagrees with every peer after a restart — a zeroed witness
-			// quorum, an identity-free configuration authorized by address
-			// alone, or an unset session policy whose apply path falls back to
+			// quorum, an identity-free configuration whose members are
+			// all refused, or an unset session policy whose apply path falls back to
 			// this node's own Config.
 			//
 			// This is the ONLY membership a replica bootstrapped by an

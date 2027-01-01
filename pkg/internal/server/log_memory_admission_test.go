@@ -97,7 +97,7 @@ func TestRateLimiter_EmptyShardAdmitsOneLargeEntry(t *testing.T) {
 	if !rl.RateLimited() {
 		t.Fatal("a follower's bytes are not counted")
 	}
-	// Everything compacted: admits at once, inside the debounce window.
+	// Everything compacted: admits at once.
 	rl.SetFollowerState(2, 0)
 	if rl.RateLimited() {
 		t.Fatal("a shard with zero counted bytes is still limited")
@@ -105,7 +105,7 @@ func TestRateLimiter_EmptyShardAdmitsOneLargeEntry(t *testing.T) {
 	if rl.IsLimited() {
 		t.Fatal("IsLimited with zero counted bytes")
 	}
-	// It admits one entry again: after the debounce, it limits again.
+	// It admits one entry again, and that entry limits it again.
 	for i := 0; i < int(ChangeTickThreshold)+1; i++ {
 		rl.Tick()
 		rl.SetFollowerState(2, 0)
@@ -124,7 +124,7 @@ func TestRateLimiter_EmptyShardReleaseLeavesNoDebounce(t *testing.T) {
 	var stored atomic.Uint64
 	rl := NewInMemRateLimiter(1)
 	rl.SetStoredSource(stored.Load)
-	// Past the first debounce window, so the tick is not 0.
+	// Move the tick off 0: a transition at tick 0 leaves no debounce.
 	for i := 0; i < int(ChangeTickThreshold)+1; i++ {
 		rl.Tick()
 	}

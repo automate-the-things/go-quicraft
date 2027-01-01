@@ -140,9 +140,10 @@ func wantTypeAssertion(t *testing.T, r slog.Record) {
 	}
 }
 
-// TestHostRuntimeLog_NodeStateTypeAssertions pins that the ERROR every engine
-// callback and host method logs on a malformed nodes-map value reaches the
-// Host's logger with its shard and its TypeAssertionError.
+// TestHostRuntimeLog_NodeStateTypeAssertions pins that the ERROR each engine
+// callback and host method below logs on a malformed nodes-map value reaches the
+// Host's logger with its TypeAssertionError, and with its shard where the case
+// names one.
 func TestHostRuntimeLog_NodeStateTypeAssertions(t *testing.T) {
 	logs := &hostLogs{}
 	h := newLoggedTestHost(t, logs)

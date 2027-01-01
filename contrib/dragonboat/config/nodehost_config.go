@@ -29,7 +29,8 @@ import (
 // It is converted to quicraft's HostConfig via ToQuicraft().
 type NodeHostConfig struct {
 	// NodeHostID is the user-specified unique identity for this NodeHost
-	// instance. When empty, the system generates one automatically.
+	// instance. When empty, the ID stored in NodeHostDir is used; if there
+	// is none, one is generated and stored there.
 	NodeHostID string
 
 	// DeploymentID is the cluster identity token that prevents
@@ -75,9 +76,9 @@ type NodeHostConfig struct {
 	EnableMetrics bool
 
 	// MaxSendQueueSize is the maximum outbound message queue size.
-	// NOT supported by quicraft: accepted for dragonboat API
-	// compatibility only and ignored by ToQuicraft. Quicraft sizes its
-	// transport send queues internally.
+	// Accepted for dragonboat API compatibility only and ignored by
+	// ToQuicraft, which leaves quicraft's HostConfig.MaxSendQueueSize at
+	// its default.
 	MaxSendQueueSize uint64
 
 	// MaxReceiveQueueSize is the maximum inbound message queue size.
@@ -422,7 +423,8 @@ func (c NodeHostConfig) ToQuicraft() (qcConfig.HostConfig, error) {
 
 	// Map Expert.Engine fields to quicraft worker counts. ExecShards
 	// maps to NumWorkers (general engine parallelism) and ApplyShards
-	// maps to MaxApplyWorkers (per-shard apply concurrency).
+	// maps to MaxApplyWorkers (Update calls one apply worker runs at once,
+	// each for a different shard).
 	if c.Expert.Engine.ExecShards > 0 {
 		hc.NumWorkers = c.Expert.Engine.ExecShards
 	}

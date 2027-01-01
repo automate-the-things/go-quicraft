@@ -15,8 +15,10 @@
 package waldb
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -170,6 +172,109 @@ func TestSaveAndGetEntries(t *testing.T) {
 			t.Fatalf("GetEntries[%d]: Cmd=%q, want %q", i, e.Cmd, "cmd")
 		}
 	}
+}
+
+// TestDefaultShardCountIsSixteen pins the on-disk layout: 16 directories, and
+// a shard's log in directory shardID mod 16. Both numbers are literals here,
+// because a data directory written with another count is read from the wrong
+// place.
+func TestDefaultShardCountIsSixteen(t *testing.T) {
+	if DefaultShardCount != 16 {
+		t.Fatalf("DefaultShardCount = %d, want 16", DefaultShardCount)
+	}
+
+	dir := t.TempDir()
+	db, err := Open(dir, WithNoSync(true), WithBlockSize(1024), WithMaxFileSize(64*1024))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	// Each directory gets two shards, and shard-5 a third one. The number in a
+	// marker has a fixed width, so no marker is a part of another.
+	sampled := []uint64{37}
+	for shardID := uint64(0); shardID < 32; shardID++ {
+		sampled = append(sampled, shardID)
+	}
+	marker := func(shardID uint64) string { return fmt.Sprintf("LAYOUT-MARKER-OF-SHARD-%03d", shardID) }
+	for _, shardID := range sampled {
+		entry := logdb.Entry{Index: 1, Term: 1, Cmd: []byte(marker(shardID))}
+		if err := db.SaveEntries(shardID, 1, []logdb.Entry{entry}); err != nil {
+			t.Fatalf("SaveEntries(shard %d): %v", shardID, err)
+		}
+	}
+	readAll := func(when string) {
+		t.Helper()
+		for _, shardID := range sampled {
+			got, err := db.GetEntries(shardID, 1, 1, 2, 0)
+			if err != nil {
+				t.Fatalf("GetEntries(shard %d) %s: %v", shardID, when, err)
+			}
+			if len(got) != 1 || string(got[0].Cmd) != marker(shardID) {
+				t.Fatalf("GetEntries(shard %d) %s = %+v, want the entry saved for it", shardID, when, got)
+			}
+		}
+	}
+	readAll("before the close")
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	want := map[string]bool{
+		"shard-0": true, "shard-1": true, "shard-2": true, "shard-3": true,
+		"shard-4": true, "shard-5": true, "shard-6": true, "shard-7": true,
+		"shard-8": true, "shard-9": true, "shard-10": true, "shard-11": true,
+		"shard-12": true, "shard-13": true, "shard-14": true, "shard-15": true,
+	}
+	dirEntries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	found := 0
+	for _, e := range dirEntries {
+		if !e.IsDir() {
+			continue
+		}
+		found++
+		if !want[e.Name()] {
+			t.Errorf("unexpected directory %q in the data directory", e.Name())
+		}
+	}
+	if found != 16 {
+		t.Errorf("the data directory holds %d directories, want 16", found)
+	}
+
+	// Every file is read for every marker, so an entry is shown to be in its
+	// own directory and in no other.
+	files, err := filepath.Glob(filepath.Join(dir, "shard-*", "*"))
+	if err != nil {
+		t.Fatalf("Glob: %v", err)
+	}
+	holders := map[uint64][]string{}
+	for _, path := range files {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("ReadFile: %v", err)
+		}
+		for _, shardID := range sampled {
+			if bytes.Contains(raw, []byte(marker(shardID))) {
+				holders[shardID] = append(holders[shardID], filepath.Base(filepath.Dir(path)))
+			}
+		}
+	}
+	for _, shardID := range sampled {
+		wantDir := fmt.Sprintf("shard-%d", shardID%16)
+		if got := holders[shardID]; len(got) != 1 || got[0] != wantDir {
+			t.Errorf("the entry of shard %d is in %v, want only %s", shardID, got, wantDir)
+		}
+	}
+
+	// GetEntries always answers from memory. The read from disk is the replay
+	// of the reopen, which fills that memory from each shard's directory.
+	db, err = Open(dir, WithNoSync(true), WithBlockSize(1024), WithMaxFileSize(64*1024))
+	if err != nil {
+		t.Fatalf("Open after the close: %v", err)
+	}
+	readAll("after the reopen")
 }
 
 // TestGetEntriesNonExistentNode verifies GetEntries returns empty for
@@ -2498,8 +2603,8 @@ func TestWriteEntriesFailurePreservesInMemoryState(t *testing.T) {
 	if idx == nil {
 		t.Fatal("index should exist after initial write")
 	}
-	if idx.Len() != 3 {
-		t.Fatalf("index length: got %d, want 3", idx.Len())
+	if indexLen(idx) != 3 {
+		t.Fatalf("index length: got %d, want 3", indexLen(idx))
 	}
 
 	nodeEntries := shard.entries[key]
@@ -2708,8 +2813,8 @@ func TestWriteEntriesFailureOnEmptyDBPreservesCleanState(t *testing.T) {
 	defer shard.mu.Unlock()
 
 	idx := shard.indexes[key]
-	if idx != nil && idx.Len() != 0 {
-		t.Fatalf("index for new shard: expected nil or empty, got length %d", idx.Len())
+	if idx != nil && indexLen(idx) != 0 {
+		t.Fatalf("index for new shard: expected nil or empty, got length %d", indexLen(idx))
 	}
 
 	nodeEntries := shard.entries[key]
@@ -2790,10 +2895,10 @@ func TestSaveUpdatePartialFailurePreservesEntries(t *testing.T) {
 	defer shard.mu.Unlock()
 
 	idx := shard.indexes[key]
-	if idx == nil || idx.Len() != 2 {
+	if idx == nil || indexLen(idx) != 2 {
 		var n int
 		if idx != nil {
-			n = idx.Len()
+			n = indexLen(idx)
 		}
 		t.Fatalf("index after failed combined update: got %d entries, want 2", n)
 	}

@@ -46,6 +46,7 @@ func benchCompareCleanCheck(t *testing.T) string {
 // benchmark builds, so a tree holding one is not clean, even when the
 // repository's config hides untracked files from `git status`.
 func TestBenchCompareCountsUntrackedFiles(t *testing.T) {
+	t.Parallel()
 	requireTools(t, "bash", "git")
 	check := benchCompareCleanCheck(t)
 	env := gitIsolatedEnv()

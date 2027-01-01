@@ -239,8 +239,9 @@ func (t *raftTransport) acceptLoop() {
 
 // handleConn reads length-prefixed protobuf frames from an inbound
 // connection and delivers each decoded message via the recvFn callback.
-// The loop exits when the connection is closed, the stop channel is
-// signaled, or a non-timeout read error occurs.
+// It returns when the handshake fails, the connection is closed, the stop
+// channel is signaled, a frame is oversized or does not decode, or a read
+// fails; only a timeout while waiting for a length prefix is retried.
 func (t *raftTransport) handleConn(conn net.Conn) {
 	defer t.done.Done()
 	// An inbound connection is only read from, so nothing is lost if its
@@ -307,7 +308,8 @@ func (t *raftTransport) handleConn(conn net.Conn) {
 // Messages are grouped by target peer and sent in parallel: one
 // goroutine per distinct target. Within each target, messages are
 // sent sequentially over the cached or newly-dialed TLS connection.
-// This prevents a slow peer from blocking sends to all other peers.
+// This prevents a slow peer from blocking the batch's sends to all other
+// peers; send itself returns only when every target's sends have finished.
 func (t *raftTransport) send(msgs []*raftpb.Message) {
 	// Fast path: single target (common case: 1 heartbeat response).
 	if len(msgs) <= 1 {

@@ -333,8 +333,7 @@ func TestSingleWriterUnaffectedByFence(t *testing.T) {
 // guard. LoadGeneration is carried through a JSON encode/decode, through
 // cloneSealedRootKey (which copies field by field and silently drops anything
 // not listed), and through the rotate and purge persists — a field that
-// vanishes in any one of those compiles cleanly and disables the fence without
-// a single test failing anywhere else.
+// vanishes in any one of those still compiles cleanly.
 func TestLoadGenerationSurvivesPersistenceRoundTrip(t *testing.T) {
 	captureLogs(t)
 	store := bootstrapFenced(t, 105)
@@ -589,7 +588,7 @@ func v1StateMAC(t *testing.T, deploymentID uint64, s *SealedRootKey) []byte {
 // TestSealedStateMACReadWindowIsClosed pins the sealed-state MAC read window
 // (docs/compatibility, "The accept sets"): a tag computed by the right root key
 // at any encoding version other than sealedStateMACVersion and
-// previousSealedStateMACVersion (equal in v1.0) is refused with the error an
+// previousSealedStateMACVersion is refused with the error an
 // unauthenticated blob gets today. 1 is the retired v1 version byte.
 func TestSealedStateMACReadWindowIsClosed(t *testing.T) {
 	const deploymentID = 931

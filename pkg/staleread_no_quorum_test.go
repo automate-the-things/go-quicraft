@@ -52,8 +52,9 @@ func (s *noQuorumSM) Close(_ context.Context) error { return nil }
 
 // TestStaleReadNoQuorum pins the guarantee split between the two reads: a
 // replica that has lost its quorum still answers StaleRead from its applied
-// state, while SyncRead, which must confirm a quorum, fails within its
-// deadline with the documented timeout error. Closing the hosts afterwards
+// state, while SyncRead, which must confirm a quorum, fails with ErrTimeout or
+// ErrCanceled, or with ErrNotLeader once the replica has stepped down.
+// Closing the hosts afterwards
 // leaves no goroutine behind.
 func TestStaleReadNoQuorum(t *testing.T) {
 	baseline := runtime.NumGoroutine()
@@ -157,12 +158,11 @@ func TestStaleReadNoQuorum(t *testing.T) {
 	}
 }
 
-// proposeOnLeader commits one proposal through whichever host leads.
 // assertNoQuorumReads checks, on a replica cut off from its quorum, that
 // StaleRead answers the applied count within 1s and that SyncRead with a
 // 500ms deadline refuses: with ErrTimeout or ErrCanceled when the wait for a
-// quorum runs out, or with ErrNotLeader when the replica steps down during
-// the read or already knows no leader. It never answers a value.
+// quorum runs out, or, only if allowNotLeader is set, with ErrNotLeader. It
+// never answers a value.
 func assertNoQuorumReads(t *testing.T, h *Host, phase string, want uint64, allowNotLeader bool) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -220,6 +220,7 @@ func assertStillLeads(t *testing.T, h *Host, what string) {
 	}
 }
 
+// proposeOnLeader commits one proposal through whichever host leads.
 func proposeOnLeader(t *testing.T, hosts []*Host, tag string) {
 	t.Helper()
 	var lastErr error

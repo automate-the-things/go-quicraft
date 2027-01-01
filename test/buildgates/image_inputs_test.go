@@ -276,7 +276,8 @@ func TestStageClosureFollowsFromAndCopyFrom(t *testing.T) {
 
 // itTagTree makes a git repository in a temporary directory with this tree's
 // Makefile and .dockerignore, every file IT_INPUTS names and a few files under
-// pkg and test, all in the index, and returns its path.
+// pkg and test, all in the index, and returns its path. Its .dockerignore
+// excludes pkg/a/out as well.
 func itTagTree(t *testing.T) string {
 	t.Helper()
 	requireTools(t, "make", "git", "sha256sum")
@@ -297,6 +298,7 @@ func itTagTree(t *testing.T) string {
 	for _, f := range copied {
 		files[f] = readRepoFile(t, filepath.Join(repoRoot, filepath.FromSlash(f)))
 	}
+	files[".dockerignore"] += "pkg/a/out/\n"
 	for f, body := range files {
 		writeTreeFile(t, dir, f, body)
 	}
@@ -341,19 +343,20 @@ func runTreeGit(t *testing.T, dir string, args ...string) {
 }
 
 // runItImage runs `make it-image` in dir, apart from the caller's repository
-// and image variables.
-func runItImage(t *testing.T, dir string) (stdout, stderr string, err error) {
+// and image variables. Each of args is a variable on make's command line.
+func runItImage(t *testing.T, dir string, args ...string) (stdout, stderr string, err error) {
 	t.Helper()
 	env := childMakeEnv(gitIsolatedEnv(), "IT_IMAGE", "IT_TAG", "IT_INPUTS")
-	return runChildMake(t, dir, append(env, "GIT_CEILING_DIRECTORIES="+filepath.Dir(dir)), "it-image")
+	return runChildMake(t, dir, append(env, "GIT_CEILING_DIRECTORIES="+filepath.Dir(dir)), append(args, "it-image")...)
 }
 
 var itImageLine = regexp.MustCompile(`^go-quicraft-ci-it:[0-9a-f]{16}\n$`)
 
-// itImage returns the image name `make it-image` prints in dir.
-func itImage(t *testing.T, dir string) string {
+// itImage returns the image name `make it-image` prints in dir, with args on
+// make's command line.
+func itImage(t *testing.T, dir string, args ...string) string {
 	t.Helper()
-	out, errOut, err := runItImage(t, dir)
+	out, errOut, err := runItImage(t, dir, args...)
 	if err != nil {
 		t.Fatalf("make it-image failed: %v\n%s%s", err, out, errOut)
 	}
@@ -399,8 +402,9 @@ func TestIntegrationTagFailsOnAMissingInput(t *testing.T) {
 }
 
 // TestIntegrationTagFailsOnAFailedListingOrHash breaks one step of the tag at
-// a time, in a tree whose required files are all present.
+// a time, in a tree that holds every path IT_INPUTS names.
 func TestIntegrationTagFailsOnAFailedListingOrHash(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, cause string
 		breakTree   func(t *testing.T, dir string)
@@ -427,16 +431,17 @@ func TestIntegrationTagFailsOnAFailedListingOrHash(t *testing.T) {
 	}
 }
 
-// TestIntegrationTagFollowsWhatDockerCopies adds, changes or deletes one file
-// under pkg or test: the tag changes when Docker's copy does, by .dockerignore
+// TestIntegrationTagFollowsWhatDockerCopies adds, changes or deletes one file,
+// in every case but the last under pkg or test: the tag changes when Docker's copy does, by .dockerignore
 // and not by .gitignore, and stays when it does not.
 func TestIntegrationTagFollowsWhatDockerCopies(t *testing.T) {
 	t.Parallel()
-	for _, tc := range []struct {
+	type tagCase struct {
 		name, file string
 		remove     bool
 		changes    bool
-	}{
+	}
+	cases := []tagCase{
 		{name: "tracked file changed", file: "pkg/a/a.go", changes: true},
 		{name: "tracked file deleted", file: "pkg/a/b.go", remove: true, changes: true},
 		{name: "untracked file", file: "pkg/a/new.go", changes: true},
@@ -446,9 +451,18 @@ func TestIntegrationTagFollowsWhatDockerCopies(t *testing.T) {
 		{name: "root-only .dockerignore pattern below the root", file: "pkg/a/go.work", changes: true},
 		{name: "directory .dockerignore excludes", file: "pkg/a/data/x.go"},
 		{name: "file .dockerignore excludes", file: "test/t/CLAUDE.md"},
-		{name: "path .dockerignore excludes", file: "test/performance/openraft/target/x"},
+		{name: "path .dockerignore excludes", file: "pkg/a/out/x"},
 		{name: "file no stage copies", file: "scripts/unused.sh"},
-	} {
+		{name: "benchmark, which no stage copies", file: "test/performance/bench.go"},
+		{name: "directory named like the benchmarks", file: "test/performance2/x.go", changes: true},
+	}
+	ins := dockerInstructions(readRepoFile(t, filepath.Join(repoRoot, toolchainDockerfile)))
+	for _, src := range contextCopies(ins, map[string]bool{"integration": true}) {
+		if strings.HasPrefix(src, "test") {
+			cases = append(cases, tagCase{name: "file under " + src, file: src + "/new.go", changes: true})
+		}
+	}
+	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			dir := itTagTree(t)
@@ -463,6 +477,44 @@ func TestIntegrationTagFollowsWhatDockerCopies(t *testing.T) {
 				t.Fatalf("%s: tag changed = %v, want %v (before %safter %s)", tc.file, changed, tc.changes, before, after)
 			}
 		})
+	}
+}
+
+// TestIntegrationTagIgnoresTheTestFilter: IT_SKIP chooses the tests of the
+// WAL-sync pass and no file of the image, so a filter on make's command line,
+// as ci.yml gives one, neither changes the tag nor hides a copied file from it.
+func TestIntegrationTagIgnoresTheTestFilter(t *testing.T) {
+	t.Parallel()
+	for _, filter := range []string{"IT_SKIP=test/t", "IT_SKIP="} {
+		t.Run(filter, func(t *testing.T) {
+			t.Parallel()
+			dir := itTagTree(t)
+			writeTreeFile(t, dir, "test/performance/bench.go", "package bench\n")
+			before := itImage(t, dir)
+			filtered := itImage(t, dir, filter)
+			if filtered != before {
+				t.Errorf("%s changes the tag: got %swant %s", filter, filtered, before)
+			}
+			writeTreeFile(t, dir, "test/t/t_test.go", "package changed\n")
+			if after := itImage(t, dir, filter); after == filtered {
+				t.Errorf("with %s an edit of test/t/t_test.go keeps the tag %s", filter, filtered)
+			}
+		})
+	}
+}
+
+// TestIntegrationTagExclusionIsNoTestFilter: the WAL-sync pass skips no test
+// unless IT_SKIP asks for it, and one from the environment counts.
+func TestIntegrationTagExclusionIsNoTestFilter(t *testing.T) {
+	t.Parallel()
+	requireTools(t, "make")
+	env := childMakeEnv(os.Environ(), "IT_RUN", "IT_SKIP")
+	if got := makeWords(t, repoRoot, "IT_WALSYNC_FILTER", env); len(got) != 0 {
+		t.Errorf("IT_WALSYNC_FILTER is %q by default, want it empty", got)
+	}
+	want := []string{"-skip", "TestSlow"}
+	if got := makeWords(t, repoRoot, "IT_WALSYNC_FILTER", append(env, "IT_SKIP=TestSlow")); !slices.Equal(got, want) {
+		t.Errorf("IT_WALSYNC_FILTER is %q with IT_SKIP=TestSlow in the environment, want %q", got, want)
 	}
 }
 

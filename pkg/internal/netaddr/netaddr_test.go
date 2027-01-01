@@ -17,7 +17,8 @@ package netaddr
 import "testing"
 
 // TestCanonicalHost_MatchesVerifyHostnameSemantics pins the normalisations
-// x509.VerifyHostname performs. Anything it treats as one host must canonicalise
+// x509.VerifyHostname performs, and the trimming of surrounding space, which it
+// does not perform. Anything it treats as one host must canonicalise
 // to one string, or a caller deciding "is this the same endpoint?" by comparison
 // disagrees with the certificate match it is standing in for.
 func TestCanonicalHost_MatchesVerifyHostnameSemantics(t *testing.T) {

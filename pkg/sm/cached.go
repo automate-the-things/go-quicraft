@@ -42,13 +42,13 @@ type EntryAppliedFunc func(cmd []byte, result Result) bool
 //
 // # Conditional writes
 //
-// The cache is populated from the value ExtractKV pulls out of the COMMAND,
+// The cache is populated from the value ExtractKV pulls out of the command,
 // not from the store. For an unconditional write those agree. For a
-// CONDITIONAL write — compare-and-set, put-if-absent, delete-if-match — they
+// conditional write — compare-and-set, put-if-absent, delete-if-match — they
 // do not: the command carries a value the store may have declined to take,
 // and caching it would let a later Lookup return a value the store never held.
 //
-// A state machine with conditional operations MUST therefore set EntryApplied.
+// A state machine with conditional operations must therefore set EntryApplied.
 // Nothing here can infer the answer, because the outcome encoding is the state
 // machine's own (`kv.OpPutIfAbsent`, for instance, reports its verdict as
 // `kv.ResultStored` vs `kv.ResultNotStored`, both successful applications).
@@ -143,7 +143,7 @@ type cachePair struct {
 // cache is repopulated, so caching an earlier value of the key, even for a
 // moment, would let a concurrent Lookup return a value already replaced.
 //
-// The invalidation MUST happen before the inner write: if the cache were
+// The invalidation must happen before the inner write: if the cache were
 // only repopulated afterwards, a Lookup racing with Update could return the
 // stale pre-write value from the cache while the write is already durable
 // in the inner SM. Deleting first degrades that window to a cache miss that
@@ -291,7 +291,7 @@ func (c *CachedDiskStateMachine) SaveSnapshot(ctx context.Context, snapshotCtx i
 
 // RecoverFromSnapshot clears the cache and restores the inner SM state.
 //
-// The cache MUST be cleared before the inner recovery: lookups run beside it,
+// The cache must be cleared before the inner recovery: lookups run beside it,
 // and a key still cached would return its replaced value while a key that is
 // not cached already returns the new one. Nothing fills the cache again before
 // the recovery returns, because only Update does and it never runs beside a

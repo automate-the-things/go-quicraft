@@ -67,12 +67,13 @@ const listenerQueueSize = 1024
 //
 // There is deliberately NO ordering guarantee between dispatched notifications
 // and the callbacks that remain synchronous (OnApplied, OnCommitted,
-// OnReadyToRead, OnProposalFailed, OnReadIndexBatched, OnReadIndexFailed). Those
+// OnReadyToRead, OnProposalFailed, OnProposalRejected, OnReadIndexBatched,
+// OnReadIndexFailed, OnShardFailed, and the snapshot pool's callbacks). Those
 // resolve pending client requests and have documented happens-before
 // relationships with raft.Peer.Handle — OnReadIndexBatched must register its
 // aliases before the ReadIndex reaches raft, or a single-node shard completes
 // the batch key before the aliases exist — so they cannot be queued behind user
-// code. They are also unordered with respect to each other (they run on three
+// code. They are also unordered with respect to each other (they run on
 // different worker tiers).
 //
 // Nor is there one against UnloadNode: a notification can be delivered after
@@ -100,7 +101,8 @@ const listenerQueueSize = 1024
 //     on it has nothing else to wake it.
 //   - Campaign launches and shard failures are dropped, counted in
 //     ListenerNotificationsDropped, and logged at ERROR with the shard, the
-//     reason and the running total, so the event still reaches the operator's
+//     campaign's term or the failure's error, and the running total,
+//     so the event still reaches the operator's
 //     log even though it does not reach their listener. Retaining them instead
 //     would mean holding engine liveness hostage to a listener that is, by
 //     construction, not consuming.

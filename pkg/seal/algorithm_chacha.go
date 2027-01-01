@@ -18,7 +18,7 @@
 // the golang.org/x/crypto/chacha20poly1305 dependency — is excluded from a
 // binary built with -tags fips. Nothing about that exclusion is advisory: the
 // algorithms are absent from algorithmRegistry, which is the only place a
-// SymmetricAlgorithm becomes an executable cipher, so a FIPS build CANNOT
+// SymmetricAlgorithm becomes an executable cipher, so a FIPS build cannot
 // perform ChaCha20-Poly1305 rather than merely declining to. That is the whole
 // point of the tag over a runtime check — a runtime check leaves the primitive
 // in the shipped artefact and asks an auditor to trust a branch.
@@ -29,7 +29,7 @@ import "golang.org/x/crypto/chacha20poly1305"
 
 const (
 	// maxPlaintextChaCha is the ChaCha20-Poly1305 ceiling used by x/crypto for
-	// BOTH the 12-byte-nonce and the extended-nonce (X) construction, ~256 GiB.
+	// both the 12-byte-nonce and the extended-nonce (X) construction, ~256 GiB.
 	// x/crypto panics with "chacha20poly1305: plaintext too large" beyond it.
 	maxPlaintextChaCha uint64 = (1 << 38) - 64
 )
@@ -53,8 +53,3 @@ func init() {
 		newAEAD:      chacha20poly1305.NewX,
 	}
 }
-
-// softwareFallbackAlgorithm returns the algorithm SelectOptimalAlgorithm picks
-// for a software-only path on a CPU without AES-NI, where ChaCha20 is both
-// constant-time and considerably faster than a table-driven AES.
-func softwareFallbackAlgorithm() SymmetricAlgorithm { return AlgChaCha20Poly1305 }

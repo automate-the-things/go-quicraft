@@ -83,7 +83,7 @@ func goModuleDirsUnder(root string) ([]string, error) {
 }
 
 // dependabotUpdate is the part of an updates entry these tests read. The
-// pointer and nil slice tell a missing key from an empty one.
+// pointer tells a missing directory key from an empty one.
 type dependabotUpdate struct {
 	Ecosystem   string   `yaml:"package-ecosystem"`
 	Directory   *string  `yaml:"directory"`

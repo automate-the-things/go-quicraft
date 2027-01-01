@@ -25,8 +25,7 @@ import (
 
 var ciWorkflowPath = filepath.Join(repoRoot, ".github", "workflows", "ci.yml")
 
-// gateJobName is the job branch protection requires, as
-// `CI / CI Gate (pull_request)`.
+// gateJobName is the job that publishes the one required check, `CI Gate`.
 const gateJobName = "ci-gate"
 
 // ciJobs returns every top-level job id in ci.yml, in file order.
@@ -55,14 +54,14 @@ func ciJobs(t *testing.T, body string) []string {
 
 // TestCIGateDependsOnEveryJobAndChecksEveryDependency is the gate's own gate.
 //
-// Branch protection can require exactly ONE status context, so `CI Gate` speaks
+// Exactly ONE check is required, so `CI Gate` speaks
 // for the whole pipeline. Two ways that claim rots, both silent:
 //
 //   - a NEW JOB is added and not wired into `needs`. The gate goes green while
 //     that job is red, which is worse than having no gate: the rollup's whole
 //     value is that a reader can trust one context.
 //   - a job IS in `needs` but has no `check` line. `needs` only orders
-//     execution; with `if: always()` the gate runs regardless of the
+//     execution; with gateIf the gate runs regardless of the
 //     dependency's result, so an unchecked dependency is decorative.
 //
 // The second is the nastier one, because the job appears in the workflow and
@@ -139,12 +138,11 @@ func TestCIGateDependsOnEveryJobAndChecksEveryDependency(t *testing.T) {
 	}
 }
 
-// TestCIGateRunsEvenWhenADependencyFails pins `if: always()`.
+// TestCIGateRunsEvenWhenADependencyFails pins gateIf.
 //
-// Without it the gate is SKIPPED when any dependency fails. A skipped job never
-// publishes its status, so a required `CI Gate` context would simply never
-// arrive and the merge would block on silence rather than fail on a verdict —
-// from the outside, identical to a pipeline that never ran.
+// Without a status function in its `if:` the gate is SKIPPED when any
+// dependency fails. A skipped required check counts as passed, so the merge
+// would go through on a failed job.
 func TestCIGateRunsEvenWhenADependencyFails(t *testing.T) {
 	raw, err := os.ReadFile(ciWorkflowPath)
 	if err != nil {
@@ -159,7 +157,8 @@ func TestCIGateRunsEvenWhenADependencyFails(t *testing.T) {
 			"Without it the gate is skipped when a dependency fails, publishes no "+
 			"status, and a required context never arrives.", gateJobName, gateIf, gate)
 	}
-	// Fail-closed: anything that is not success must be treated as failure.
+	// Fail-closed: anything that is not success, or a skip the job's tier
+	// excuses, must be treated as failure.
 	// ci-template v1.21 breaks the line after `in`.
 	if !regexp.MustCompile(`case "\$2" in\s+success\)`).MatchString(gate) {
 		t.Errorf("%s's check does not compare against `success` explicitly. It must "+
@@ -181,7 +180,7 @@ const fullLabelEnv = `contains(github.event.pull_request.labels.*.name, 'ci:full
 
 // pullIf is the Row job's condition (ci-template v1.55, v1.67): a non-draft
 // pull request whose run preflight did not hold. CI Gate checks it as `pull`.
-const pullIf = `github.event_name == 'pull_request' && ` + notDraft + ` && ` + notHeld
+const pullIf = `github.event_name == 'pull_request' && ` + notDraft + ` && ` + notHeld + ` && ` + docsOnlySkip
 
 // nightlyIf is the condition every nightly job carries: schedule and workflow_dispatch only.
 const nightlyIf = `github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'`
@@ -243,17 +242,18 @@ const fullTierEnv = fullTierIf
 // only on a proven tree.
 const guardRun = `needs.preflight.outputs.verdict == 'run'`
 
-// gateIf is ci-gate's condition (ci-template v1.29.3): always(), except that a
+// gateIf is ci-gate's condition (ci-template v1.29.3): !cancelled(), except that a
 // busy schedule run skips the gate so it never posts a green nightly. v1.64: a
-// merge_group run keeps always(), so a cancelled queue run posts a failing
-// gate, never a skip the queue could read as passed. v1.67: with the
-// repository variable CI_MERGE_QUEUE `true`, a pull request takes
-// !cancelled(); the merge_group run, which guards main, keeps always().
+// merge_group run takes always(), so a cancelled queue run posts a failing
+// gate, never a skip the queue could read as passed. v1.67: a pull request
+// takes always() too, unless the repository variable CI_MERGE_QUEUE is `true`.
+// v1.73: with it `true`, a run preflight held as a draft skips the gate.
 const gateIf = `${{ ((github.event_name == 'merge_group' || (startsWith(github.event_name, 'pull_request') && vars.CI_MERGE_QUEUE != 'true')) && always() || !cancelled()) && (github.event_name != 'schedule' || needs.preflight.outputs.verdict != 'busy') && !(github.event_name == 'pull_request' && vars.CI_MERGE_QUEUE == 'true' && needs.preflight.result == 'success' && needs.preflight.outputs.verdict == 'held' && startsWith(needs.preflight.outputs.hold, 'draft')) }}`
 
-// outsideGate is the job ci-gate does not need (ci-template v1.30):
-// publish-images runs on a push to main alone, after the gate's verdict
-// matters, and gates nothing. ci-template v1.81: failure-issue runs after
+// outsideGate is the jobs ci-gate does not need (ci-template v1.30):
+// publish-images and publish-integration-image publish from main alone,
+// queue-sweep cancels superseded merge_group runs, and affected-audit judges
+// the day's runs on a schedule run. ci-template v1.81: failure-issue runs after
 // the gate (it needs ci-gate) to file an issue for a failed schedule run;
 // TestCIFailureIssueCallerShape holds it to its own rules.
 var outsideGate = map[string]bool{"publish-images": true, "failure-issue": true, "publish-integration-image": true, "queue-sweep": true, "affected-audit": true}
@@ -329,15 +329,13 @@ func jobCondition(job string) (string, bool) {
 // mqSkipTerm is the v1.80 merge queue proof term a job ANDs onto its `if:`.
 var mqSkipTerm = regexp.MustCompile(` && !contains\(needs\.preflight\.outputs\.mq_skip, ',[a-z-]+,'\)`)
 
-// imageProvenPrefix opens the `if:` of a job that needs image (LOCAL v1.80):
-// it runs when image succeeded or was skipped as proven by the merge queue.
 // cancelFunc is GitHub Actions' status function that is true once a run is
 // canceled.
 const cancelFunc = "cancelled()"
 
 const (
 	// handoverTerms (ci-template v1.85.0, v1.85.1 adoption note (b)) are the
-	// terms every job that needs toolchain carries after its tier's terms;
+	// terms a tier's job that needs toolchain carries before or after its tier's terms;
 	// without them Actions skips the job whenever toolchain skips on a hit.
 	handoverTerms = "!" + cancelFunc + ` && needs.preflight.result == 'success' && contains(fromJSON('["success","skipped"]'), needs.toolchain.result)`
 	// integrationImageMQSkip skips integration-image on a merge_group run
@@ -358,20 +356,24 @@ const (
 	toolchainIf = `github.server_url == 'https://github.com' && ` + guardRun + ` && needs.preflight.outputs.toolchain_hit == 'false' && needs.preflight.outputs.docs_push != 'true' && !contains(needs.preflight.outputs.runner_docker, 'self-hosted')`
 )
 
+// imageProvenPrefix opens the `if:` of a job that needs image (LOCAL v1.80):
+// it runs when image succeeded or was skipped as proven by the merge queue.
 const imageProvenPrefix = `!cancelled() && (needs.image.result == 'success' || (needs.image.result == 'skipped' && contains(needs.preflight.outputs.mq_skip, ',image,'))) && `
 
 // diffIf is the v1.80 gitleaks job's condition (CI Gate tier `diff`), with
 // the schedule guard's verdict and the merge queue proof term removed.
 const diffIf = `(github.event_name == 'pull_request' || github.event_name == 'merge_group') && ` + notDraft
 
-// TestCIGateTiersMatchTheJobs pins the three tiers to the gate.
+// TestCIGateTiersMatchTheJobs pins each job's tier to the gate.
 //
-// ci-gate passes a skipped job only when its check line tags it `full` and
-// the run did not select the full tier, or tags it `nightly` and the run is
-// neither scheduled nor dispatched. Two drifts would break that: a job tagged
-// `full` or `nightly` whose `if:` differs from the gate's expression, so the
+// ci-gate passes a skipped job only when the tier on its check line excuses the
+// skip in that run (a `full` job when the run did not select the full tier, a
+// `nightly` job when it is neither scheduled nor dispatched), when the push to
+// main is docs-only, or when another run proved the tree. Two drifts would break
+// that: a job whose `if:` differs from its tier's condition, so the
 // gate excuses a skip in a run that should have executed it; and a PR-tier
-// job that gains an `if:`, so it skips on some event and fails the gate there.
+// job that gains an `if:` beyond the draft guard, the verdict and the held
+// skip, so it skips on some event and fails the gate there.
 func TestCIGateTiersMatchTheJobs(t *testing.T) {
 	raw, err := os.ReadFile(ciWorkflowPath)
 	if err != nil {
@@ -439,7 +441,7 @@ func TestCIGateTiersMatchTheJobs(t *testing.T) {
 	}
 	// LOCAL (#1302): the chaos harness is a required, path-scoped suite.
 	// LOCAL (CI wave 1): it is a step of toolchain-suites, checked as
-	// `suites`, with errfs, zero-rtt and modules; none of the four old jobs
+	// `suites`, with errfs and modules; none of the four old jobs
 	// is left.
 	if tiers["toolchain-suites"] != "suites" {
 		t.Errorf("%s checks toolchain-suites as %q; want suites (CI wave 1)", gateJobName, tiers["toolchain-suites"])
@@ -475,7 +477,8 @@ func TestCIGateTiersMatchTheJobs(t *testing.T) {
 				t.Errorf("job %q is tagged nightly in %s but lacks `if: ${{ %s }}`", j, gateJobName, nightlyIf)
 			}
 		case "code":
-			// A code job skips on a docs-only PR alone.
+			// A code job skips on a docs-only PR, or on one whose diff
+			// the path scopes leave out.
 			if !strings.Contains(cond, "needs.preflight.outputs.docs_only != 'true'") {
 				t.Errorf("job %q is tagged code in %s but its `if:` does not skip on docs_only", j, gateJobName)
 			}
@@ -485,7 +488,7 @@ func TestCIGateTiersMatchTheJobs(t *testing.T) {
 				t.Errorf("job %q is tagged scoped in %s but its `if:` does not test lint_gates", j, gateJobName)
 			}
 		case "clusterproof":
-			// LOCAL (#1302): the clusterproof job skips on a docs-only PR
+			// LOCAL (#1302): a clusterproof job skips on a docs-only PR
 			// and when no changed file matches CLUSTERPROOF_PATTERN.
 			if !strings.Contains(cond, "needs.preflight.outputs.clusterproof == 'true'") ||
 				!strings.Contains(cond, "needs.preflight.outputs.docs_only != 'true'") {
@@ -521,7 +524,7 @@ func TestCIGateTiersMatchTheJobs(t *testing.T) {
 			}
 			cpStep := strings.Replace(cp, pathSuitesSelection, "needs.preflight.outputs.clusterproof == 'true'", 1)
 			nwStep := "(" + full + ") || (" + strings.Replace(cp, pathSuitesSelection, "needs.preflight.outputs.nextwire == 'true'", 1) + ")"
-			for id, half := range map[string]string{"errfs": full, "zero-rtt": full, "modules": full, "clusterproof": cpStep, "nextwire": nwStep} {
+			for id, half := range map[string]string{"errfs": full, "modules": full, "clusterproof": cpStep, "nextwire": nwStep} {
 				want := "        id: " + id + "\n        if: ${{ !cancelled() && env.TOOLCHAIN_IMAGE != '' && " + half + " }}\n"
 				if !strings.Contains(job, want) {
 					t.Errorf("job %q has no %s step under its old job's condition; want:\n%s", j, id, want)
@@ -532,7 +535,8 @@ func TestCIGateTiersMatchTheJobs(t *testing.T) {
 				t.Errorf("job %q is tagged once in %s but lacks `if: ${{ %s }}`", j, gateJobName, toolchainIf)
 			}
 		case "pull":
-			// The Row job runs on a non-draft pull request only.
+			// The Row job runs only on a non-draft pull request with a
+			// file outside the docs-only class.
 			if cond != pullIf {
 				t.Errorf("job %q is tagged pull in %s but lacks `if: ${{ %s }}`", j, gateJobName, pullIf)
 			}
@@ -556,12 +560,12 @@ func TestCIGateTiersMatchTheJobs(t *testing.T) {
 	}
 }
 
-// splitSuitesCondition splits a `suites` job's `(<full>) || (<clusterproof>)`
-// condition (LOCAL, CI wave 1) into its two halves.
 // pathSuitesSelection is the toolchain-suites path half's selection term:
 // the cluster proof's paths or the mixed-version test's (LOCAL #1465).
 const pathSuitesSelection = "(needs.preflight.outputs.clusterproof == 'true' || needs.preflight.outputs.nextwire == 'true')"
 
+// splitSuitesCondition splits a `suites` job's `(<full>) || (<clusterproof>)`
+// condition (LOCAL, CI wave 1) into its two halves.
 func splitSuitesCondition(cond string) (full, cp string, ok bool) {
 	const sep = ") || ("
 	if !strings.HasPrefix(cond, "(") || !strings.HasSuffix(cond, ")") || strings.Count(cond, sep) != 1 {

@@ -195,8 +195,8 @@ func TestSaveState_RolledBackBatchDoesNotLowerEpochFloor(t *testing.T) {
 // TestEpochFloorTracksCommittedWrites is the counterweight to
 // TestSaveState_RolledBackBatchDoesNotLowerEpochFloor: deferring the epoch
 // update to each writer's durability point must not stop tracking epochs.
-// Every path that writes a WAL record is covered, because each applies the
-// floor at its own commit point.
+// SaveState, SaveSnapshot, SaveBootstrap and RemoveEntriesTo are covered, because
+// each applies the floor at its own commit point.
 func TestEpochFloorTracksCommittedWrites(t *testing.T) {
 	const shardID, replicaID = uint64(1), uint64(1)
 
@@ -296,8 +296,9 @@ func TestEpochFloorTracksCommittedWrites(t *testing.T) {
 }
 
 // TestWriteRecord_SealEpochPinnedUntilCommit checks that a record's seal epoch
-// is held against PurgeEpochsBefore from the moment it is sealed until it is in
-// the shard's epoch floor, or until the record is proven gone. Between the seal
+// is held against PurgeEpochsBefore from the moment it is sealed, and stays held
+// by the shard after the commit, or until the record is proven gone.
+// Between the seal
 // and the commit point the epoch is in neither the floor nor the barrier's
 // in-flight set unless writeRecord pins it, so a rotation plus a purge in that
 // window would drop the DEK of a record the write then acknowledges.

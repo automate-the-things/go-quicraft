@@ -24,7 +24,7 @@ import "testing"
 // alone passes against a layout whose size constant is too large — the encoder
 // writes into a buffer with slack and the decoder reads the right offsets — and
 // the slack then silently shifts every map in the six-map region for any OTHER
-// consumer that computes offsets from the same constant. A size assertion alone
+// consumer that computes offsets from the field widths. A size assertion alone
 // passes against a field that is never written. The failure this pair exists to
 // catch is a field added to the struct but missed in Size(), MarshalTo, or
 // UnmarshalFrom, which is durable corruption rather than a decode error:
@@ -111,7 +111,7 @@ func TestSessionPolicyLayoutRoundTrip(t *testing.T) {
 	}
 
 	// An empty membership is exactly the fixed region plus six empty map count
-	// headers, which is the number waldb's minMembershipSize mirrors.
+	// headers.
 	empty := Membership{}
 	if got, want := empty.Size(), wantFixed+6*4; got != want {
 		t.Fatalf("empty Membership Size() = %d, want %d", got, want)
@@ -121,10 +121,10 @@ func TestSessionPolicyLayoutRoundTrip(t *testing.T) {
 // TestEntryOwnerIDRoundTrip pins Entry.OwnerID through the entry wire format
 // and pins the header size against the field widths.
 //
-// Entry is the hottest structure in the system and its header size is
-// duplicated as a literal in several decoders, so a field added without moving
-// entryHeaderSize does not fail to compile — it reads CmdLen out of the middle
-// of OwnerID and produces a command of nonsense length.
+// Entry is the hottest structure in the system and its codec writes the field
+// offsets as literals, so a field added without moving entryHeaderSize does not
+// fail to compile — Cmd is copied over the end of the header, CmdLen included,
+// and the decoder reads a command of nonsense length.
 func TestEntryOwnerIDRoundTrip(t *testing.T) {
 	const wantHeader = 8*8 + 4 // 68
 	if entryHeaderSize != wantHeader {
@@ -178,7 +178,7 @@ func TestEntryOwnerIDRoundTrip(t *testing.T) {
 			got.Cmd, want.Cmd)
 	}
 
-	// Reset must clear it too, or a pooled entry carries the previous
+	// Reset must clear it too, or a reused entry carries the previous
 	// proposal's owner into the next registration.
 	got.Reset()
 	if got.OwnerID != 0 {

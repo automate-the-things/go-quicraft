@@ -239,7 +239,7 @@ func (t *QUICTransport) sendHeartbeatBatch(target, want string, msgs []proto.Mes
 
 // isHeartbeatBatch returns true if all messages in the batch are heartbeat
 // or heartbeat response types carrying neither entries nor a snapshot. This is
-// used by Send() to route batches to the heartbeat fast path. The fast path
+// used by sendGroup to route batches to the heartbeat fast path. The fast path
 // marshals each message into a fixed HeartbeatMessageSize slot, so a heartbeat
 // carrying ANY variable-length payload must fall through to the general
 // sendBatch path — the fixed-size buffer would otherwise overflow and the

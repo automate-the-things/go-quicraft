@@ -22,12 +22,12 @@ import (
 	"testing"
 )
 
-// candidateCIFixture is one run of the validate step for a hand-made tag.
+// candidateCIFixture is one run of the validate step for one version.
 type candidateCIFixture struct {
 	commit    any    // the commits API document, or a raw string
 	runs      any    // the runs API document for the parent, or a raw string
 	tagged    any    // the runs API document for the tagged commit; nil is no run
-	exitAPI   string // "commit", "runs" or "tagged" makes that call fail
+	exitAPI   string // "commit" or "tagged" makes that call fail, "runs" both runs calls
 	offMain   bool   // the parent is not an ancestor of main
 	overrides []string
 }
@@ -89,7 +89,7 @@ esac
 	sha := strings.Repeat("a", 40)
 	parent := strings.Repeat("b", 40)
 	repo := "example/quicraft"
-	// The patches a release commit makes; {{V}} is the tag's version.
+	// The patches of the files the commits below change; {{V}} is the tag's version.
 	patches := map[string]string{
 		"VERSION":                   "@@ -1 +1 @@\n-1.0.0-rc.2\n+{{V}}",
 		"contrib/dragonboat/go.mod": "@@ -11,7 +11,7 @@ go 1.25\n \n-require github.com/jeremyhahn/go-quicraft v1.0.0-rc.2\n+require github.com/jeremyhahn/go-quicraft v{{V}}\n \n require (",

@@ -127,7 +127,7 @@ func CheckSuccessor(prev, next logdb.State) error {
 
 // Merge returns the hard state replay restores when a record holding next
 // follows one or more records that rebuilt cur. Replay keeps the highest
-// term, and in that term the LAST record that names a vote: a log an earlier
+// term, and in that term the last record that names a vote: a log an earlier
 // build wrote can hold a state that goes back after a newer one. The last
 // vote, not the first, because the open writes the merged state as the new
 // last record, and compaction may then delete an older segment and keep a

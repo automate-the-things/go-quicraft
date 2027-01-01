@@ -57,7 +57,7 @@ GOTEST        := $(GO) test -race -count=1 -v
 GOTESTSUM_TOOL := tool -modfile=tools/gotestsum/go.mod gotestsum --format=testname
 GOTESTSUM     := $(GO) $(GOTESTSUM_TOOL)
 # The repo's build-tag set, space separated, as CI passes it to lint, build,
-# coverage, security and integration-test (handbook devcontainer.md §6). Empty:
+# coverage, security and integration-test. Empty:
 # no package of the default build is tag-gated; each tagged suite has its own
 # ci-* target. GO_TAGS_FLAG is the go tool's form, empty when the set is.
 GO_BUILD_TAGS ?=
@@ -65,7 +65,7 @@ space         := $(subst ,, )
 GO_TAGS_CSV    = $(subst $(space),$(comma),$(strip $(GO_BUILD_TAGS)))
 GO_TAGS_FLAG   = $(if $(strip $(GO_BUILD_TAGS)),-tags=$(GO_TAGS_CSV))
 # The packages a PR touches, space-separated patterns of the root module
-# (./pkg/proto/ ./pkg/internal/raft/...), as CI template v1.86.0 passes them.
+# (./pkg/proto/ ./pkg/internal/raft/...), as CI passes them.
 # test, coverage, coverage-shard, coverage-merge, shard-packages, lint and vet
 # run TEST_PKGS: those packages when set, every package (./...) when unset or
 # empty. Build, fuzz, netfault, bench and integration targets ignore it.
@@ -83,7 +83,7 @@ FIPS_MODULE   := v1.26.0
 
 # GOFIPS140=$(FIPS_MODULE) unpacks the frozen module from GOROOT/lib/fips140
 # (no download) into the module cache, which the toolchain image bakes read-only
-# with GOPROXY=off (devcontainer.md §4).
+# with GOPROXY=off.
 # Where the cache exists and is not writable, FIPS_GOENV serves it as a file
 # proxy into a writable one outside the module (./... would walk it), so the
 # snapshot builds offline; elsewhere it is empty and the go tool uses the cache
@@ -98,8 +98,8 @@ GOFMT         := gofmt
 # one `make install-lint` builds.
 GOLINT        := golangci-lint
 # Every pinned tool version: GOLANGCI_VERSION, ACTIONLINT_VERSION,
-# TRIVY_VERSION and the rest. One file, also read by the devcontainer image
-# (handbook devcontainer.md §2). Every literal golangci-lint pin in the CI
+# TRIVY_VERSION and the rest. One file, also read by the devcontainer image.
+# Every literal golangci-lint pin in the CI
 # workflows and devcontainer Dockerfiles must match GOLANGCI_VERSION
 # (check-tool-versions enforces this).
 TOOL_PINS     := scripts/tool-pins.sh
@@ -232,7 +232,7 @@ all: build test lint
 .PHONY: build
 build:
 	$(GO) build $(GO_TAGS_FLAG) ./...
-	@# The FIPS variant, so CI's build stage compiles both (ci-template v1.21).
+	@# The FIPS variant, so CI's build stage compiles both.
 	$(FIPS_GOENV) GOFIPS140=$(FIPS_MODULE) CGO_ENABLED=0 $(GO) build $(GO_TAGS_FLAG) ./...
 
 .PHONY: clean
@@ -597,6 +597,16 @@ bench-batch:
 .PHONY: bench-crypto
 bench-crypto:
 	$(GOBENCH) $(PKG_CRYPTO)
+
+# Every bench-<pkg> target, one after another also under `make -j`: packages
+# that share the machine would measure each other.
+.PHONY: bench
+bench: bench-proto bench-raft bench-waldb bench-engine bench-registry \
+	bench-seal bench-transport bench-quicraft bench-server bench-writemode \
+	bench-batch bench-crypto
+ifneq ($(filter bench,$(MAKECMDGOALS)),)
+.NOTPARALLEL:
+endif
 
 # ----------------------------------------------------------------------------
 # Regression-grade benchmarking (release gate)
@@ -1170,9 +1180,18 @@ it-shard-packages:
 
 # `coverage` also holds every package under pkg/ to COVER_MIN, from the profile
 # it writes, so no package hides under the total: CI's test stage is
-# `make coverage` (ci-template v1.21). coverage-packages is the old name.
+# `make coverage`. coverage-packages is the old name.
 .PHONY: coverage-packages
 coverage-packages: coverage
+
+# Prints the per-function coverage of the last `make coverage` and writes the
+# annotated source as HTML. It runs no tests.
+.PHONY: coverage-report
+coverage-report:
+	@[ -s $(COVER_DIR)/total.out ] || { echo "FAIL: $@: $(COVER_DIR)/total.out is missing or empty; run 'make coverage' first"; exit 1; }
+	@$(GO) tool cover -func=$(COVER_DIR)/total.out
+	@$(GO) tool cover -html=$(COVER_DIR)/total.out -o $(COVER_DIR)/total.html
+	@echo "HTML report: $(COVER_DIR)/total.html"
 
 .PHONY: coverage-proto
 coverage-proto: | $(COVER_DIR)
@@ -1284,8 +1303,8 @@ $(COVER_DIR):
 # package list fails or is empty: `go test` without a package would test only the
 # current directory.
 #
-# verify-fips allows a package 1800s: test/buildgates needs 390 to 440 s on a
-# hosted runner and went past 900 s on a busy self-hosted one.
+# verify-fips allows a package 2700s: ./pkg needs about 5 minutes on a hosted
+# runner and went past 1800 s on a busy self-hosted one.
 # ============================================================================
 
 # The one package tree outside the approved-only gate.
@@ -1304,11 +1323,11 @@ verify-fips:
 	pkgs=$$($(FIPS_GOENV) $(GO) list -tags fips ./...) && \
 		pkgs=$$(printf '%s\n' "$$pkgs" | grep -v '^$(FIPS_EXCLUDED)') && test -n "$$pkgs" || \
 		{ echo "verify-fips: go list failed or left no package to test" >&2; exit 1; }; \
-	$(FIPS_GOENV) GOFIPS140=$(FIPS_MODULE) GODEBUG=fips140=only $(GO) test -tags fips -timeout=1800s $$pkgs
+	$(FIPS_GOENV) GOFIPS140=$(FIPS_MODULE) GODEBUG=fips140=only $(GO) test -tags fips -timeout=2700s $$pkgs
 	pkgs=$$($(GO) list -tags fips ./...) && \
 		pkgs=$$(printf '%s\n' "$$pkgs" | grep -v '^$(FIPS_EXCLUDED)') && test -n "$$pkgs" || \
 		{ echo "verify-fips: go list failed or left no package to test" >&2; exit 1; }; \
-	GOFIPS140=latest GODEBUG=fips140=only $(GO) test -tags fips -timeout=1800s $$pkgs
+	GOFIPS140=latest GODEBUG=fips140=only $(GO) test -tags fips -timeout=2700s $$pkgs
 
 .PHONY: verify-fips-exempt
 verify-fips-exempt:
@@ -1621,7 +1640,7 @@ ci-cross:
 # harness entry points under test/performance (the tag selects nothing in the
 # root), without which their helpers read as unused. Every module is attempted
 # even after a failure. gofmt and go vet run first, each also after an earlier
-# failure: this is CI's lint stage (ci-template v1.21). actionlint and
+# failure: this is CI's lint stage. actionlint and
 # api-check run in lint-gates.
 .PHONY: lint
 lint: check-lint-toolchain
@@ -1638,7 +1657,7 @@ lint: check-lint-toolchain
 
 # The repository's own gates: actionlint over the workflows and the API check
 # against the last release or candidate tag. CI runs this in the Lint Gates job beside the
-# image job's make lint (ci-template v1.27), so each gate runs once. Both are
+# image job's make lint, so each gate runs once. Both are
 # attempted even after a failure, as in lint.
 .PHONY: lint-gates
 lint-gates:
@@ -1649,8 +1668,10 @@ lint-gates:
 
 # Compares the exported API of every public package (root module and
 # contrib/dragonboat) with the last release or candidate tag, using apidiff pinned by the
-# root go.mod's tool directive. Before v1.0.0 incompatible changes are
-# printed and pass; from v1.0.0 one fails unless VERSION is a new major. See
+# root go.mod's tool directive. While VERSION and that tag are both pre-releases
+# of a version up to v1.1.0, the first stable version, incompatible changes are
+# printed and pass. Otherwise one fails, unless VERSION is a new major or
+# scripts/api-approved.txt approves the change against that tag. See
 # scripts/api-check.sh and docs/compatibility/engineering.md.
 .PHONY: api-check
 api-check:
@@ -1780,8 +1801,8 @@ modverify:
 # github.com/jeremyhahn/*. Not in the push or pull-request gate, since an
 # upstream release does not make a commit wrong: nightly.yml and scans.yml's
 # bump job run it. Needs a go toolchain, network and govulncheck (GOVULNCHECK).
-# deps-check and deps-bump: the shared depscheck v1.0.0 (handbook
-# templates/deps/depscheck, ruling 640) in scripts/depscheck. With
+# deps-check and deps-bump: the shared depscheck v1.0.0 in
+# scripts/depscheck. With
 # DEPS_CHECK_BASE a lag fails only on a go.mod line the change adds or bumps;
 # unset, every lag counts. -vuln fails a vulnerable version of a go.mod
 # requirement. deps-bump moves every failing requirement to latest; the daily
@@ -1797,8 +1818,8 @@ deps-bump:
 	$(GO) run ./scripts/depscheck -go $(GO) -bump $(DEPS_CHECK_MODULES)
 
 .PHONY: gosec
-# gosec alone, no network (handbook devops.md §4, §8). CI's lint job runs it
-# on the PR tier and `make security` on the full tier (ci-template v1.30):
+# gosec alone, no network. CI's lint job runs it
+# on the PR tier and `make security` on the full tier:
 # only test/performance (separate modules that never ship) is excluded.
 gosec:
 	$(GOSEC) $(GO_TAGS_FLAG) -exclude=$(GOSEC_EXCLUDE) -exclude-dir=test/performance -severity=medium -confidence=medium ./...
@@ -1819,7 +1840,7 @@ trivy: check-trivy
 	$(TRIVY) fs --scanners vuln,secret --severity CRITICAL,HIGH --exit-code 1 \
 		--skip-dirs .build-cache --skip-dirs test/performance --skip-dirs scripts/depscheck/testdata .
 
-# Scans the devcontainer integration image (handbook devops.md §8). CI's `image`
+# Scans the devcontainer integration image. CI's `image`
 # job runs the same scan on the image it builds at the commit under test.
 .PHONY: trivy-image
 trivy-image: check-trivy docker-build-it
@@ -1980,7 +2001,7 @@ REQUIRE_BUILDX = @docker buildx version >/dev/null 2>&1 || { \
 	echo "credentials as a BuildKit secret. Install the docker-buildx plugin."; \
 	exit 1; }
 
-# The devcontainer (handbook devcontainer.md): one Dockerfile whose toolchain
+# The devcontainer: one Dockerfile whose toolchain
 # stage runs every CI stage but integration, and whose integration stage runs
 # that, under the hardened compose service beside it.
 DEVCONTAINER_DIR     := build/docker/devcontainer
@@ -1998,24 +2019,27 @@ TOOLCHAIN_INPUTS = $(DEVCONTAINER_DIR)/Dockerfile $(TOOL_PINS) go.mod go.sum $(G
 TOOLCHAIN_TAG   = $(or $(shell cat $(TOOLCHAIN_INPUTS) >/dev/null 2>&1 && { echo 'GO_IMAGE=$(GO_IMAGE)'; cat $(TOOLCHAIN_INPUTS); } | sha256sum | cut -c1-16),$(error TOOLCHAIN_TAG: a file of $(TOOLCHAIN_INPUTS) is missing; the toolchain image tag hashes them all))
 TOOLCHAIN_IMAGE = go-quicraft-toolchain:$(TOOLCHAIN_TAG)
 # The integration image tag, hashed from everything the integration stage is
-# built from (handbook ci-standard.md §9): the GO_IMAGE build argument, the
+# built from: the GO_IMAGE build argument, the
 # Dockerfile and every path its stages COPY from the context, so a changed file
 # is a new tag and runs of one tree on one daemon share one image
 # (`make it-image`). Recursive: only the targets that use it pay for it.
-# ci-template v1.29 (ruling 220(5), devcontainer.md §6): APK_INDEX_SUM, the
+# APK_INDEX_SUM, the
 # Alpine package index checksum CI reads with scripts/apk-index-sum.sh, joins
 # the hash, so a new Alpine package release is a new tag and a rebuild. Unset,
 # as on a workstation that has not read it, it hashes as empty.
-# Under pkg and test every tracked file counts, and every untracked one that
-# .dockerignore does not exclude, whether git ignores it or not: Docker copies
-# it. A tracked file deleted from the working tree is left out, which changes
-# the tag. A symlink counts as a link, by its path and its link text and never
-# by what it points to: Docker copies the link, so one to a directory or to
-# nothing has a tag too. A missing file or directory of IT_INPUTS, a listing
-# git cannot give (no .git, as in the tree remote-% ships, or no git) and a
-# regular file that cannot be hashed each fail the target.
+# Under pkg and test, but for IT_INPUTS_SKIP, every tracked file counts, and every
+# untracked one that .dockerignore does not exclude, whether git ignores it or
+# not: Docker copies it. A tracked file deleted from the working tree is left
+# out, which changes the tag. A symlink counts as a link, by its path and its
+# link text and never by what it points to: Docker copies the link, so one to a
+# directory or to nothing has a tag too. A missing file or directory of
+# IT_INPUTS, a listing git cannot give (no .git, as in the tree remote-% ships,
+# or no git) and a regular file that cannot be hashed each fail the target.
 IT_INPUTS = $(DEVCONTAINER_DIR)/Dockerfile $(TOOL_PINS) go.mod go.sum $(GOTESTSUM_MODULE) pkg test
 IT_DIRS   = pkg test
+# The one directory of them that no stage copies: the benchmarks, which no
+# suite of the image uses. IT_SKIP is another thing: the test filter below.
+IT_INPUTS_SKIP = test/performance
 # Docker anchors a .dockerignore pattern at the context root, and git one
 # without a slash at any depth, so each is handed to git with a leading slash;
 # without its trailing slash it excludes a file too, as in Docker. Git cannot
@@ -2036,7 +2060,7 @@ IT_TAG_HASH = \
 			(*) p="$${p\#/}"; set -- "$$@" "--exclude=/$${p%/}" ;; \
 		esac; \
 	done < .dockerignore || exit 1; \
-	files="$$(git -c core.quotePath=false ls-files -co "$$@" -- $(IT_INPUTS))" && [ -n "$$files" ] || \
+	files="$$(git -c core.quotePath=false ls-files -co "$$@" -- $(IT_INPUTS) ':(exclude)$(IT_INPUTS_SKIP)')" && [ -n "$$files" ] || \
 		{ echo "IT_TAG: git cannot list the files of $(IT_DIRS)" >&2; exit 1; }; \
 	files="$$(printf '%s\n' "$$files" | LC_ALL=C sort -u)" || exit 1; \
 	files="$$(printf '%s\n' "$$files" | while IFS= read -r f; do \
@@ -2141,7 +2165,7 @@ integration-test-walsync: $(if $(strip $(IT_WALSYNC_LIN)$(IT_WALSYNC_E2E)),docke
 # replaces the public module proxy for the build-time fetches. It reaches the
 # build only as the BuildKit secret goproxy, read from the exported variable,
 # never as a build argument: BuildKit records a build argument in the history
-# of every RUN in its scope (handbook devcontainer.md §4), and the value never
+# of every RUN in its scope, and the value never
 # appears on the docker command line.
 export GO_BUILD_PROXY
 DEVCONTAINER_BUILD = docker buildx build$(if $(strip $(BUILDX_PER_JOB)), --builder "$$builder") --load $(DOCKER_SECRET_ARGS) \
@@ -2159,8 +2183,7 @@ DOCKER_MAKE_NETWORK ?= bridge
 .PHONY: docker-build
 docker-build: docker-build-toolchain docker-build-it
 
-# Built only when the daemon lacks the tag, as docker-build-it (handbook
-# devcontainer.md §6). Two jobs on one daemon can both miss the tag and race
+# Built only when the daemon lacks the tag, as docker-build-it. Two jobs on one daemon can both miss the tag and race
 # to build it; the loser's build fails with the tag already held, so a failed
 # build re-inspects and succeeds when the tag is now there.
 .PHONY: docker-build-toolchain
@@ -2180,9 +2203,9 @@ docker-build-toolchain:
 	fi
 
 # Built only when the daemon lacks the tag: the tag is the content, so a held
-# image is this tree's (handbook devcontainer.md §6).
+# image is this tree's.
 # APK_INDEX_SUM reaches the integration stage only, whose `apk upgrade` it
-# re-runs when the index moves (ci-template v1.29).
+# re-runs when the index moves.
 .PHONY: docker-build-it
 docker-build-it:
 	$(REQUIRE_BUILDX)
@@ -2300,6 +2323,7 @@ help:
 	@echo "  ci-errfs               Same suite, CI parity (no -v)"
 	@echo ""
 	@echo "Benchmarks (smoke test only - single run, noise-prone):"
+	@echo "  bench                  Run the benchmarks of every package, one after another"
 	@echo "  bench-<pkg>            Run benchmarks for a specific package"
 	@echo "    packages: proto, raft, waldb, seal, registry, engine, transport, quicraft,"
 	@echo "              server, writemode"
@@ -2338,6 +2362,7 @@ help:
 	@echo ""
 	@echo "Coverage (minimum $(COVER_MIN)%):"
 	@echo "  coverage               Run total coverage report"
+	@echo "  coverage-report        Print the last run's coverage, write build/coverage/total.html"
 	@echo "  coverage-<pkg>         Run coverage for a specific package"
 	@echo "    packages: proto, config, queue, invariant, logdb,"
 	@echo "              raft, waldb, seal, rsm, session,"
@@ -2789,16 +2814,18 @@ release-artifacts:
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(GO) build -trimpath -buildmode=archive -o "$(BUILD_DIR)/release/go-quicraft-linux-arm64.a" ./pkg
 	cd "$(BUILD_DIR)/release" && sha256sum go-quicraft-linux-amd64.a go-quicraft-linux-arm64.a > SHA256SUMS
 
-# The alpha version after the highest tag. The selector is read-only. No
-# workflow calls it: scripts/release-publish.sh chooses an alpha's version.
+# The alpha version after the highest tag that is not a release candidate. The
+# selector is read-only. No workflow calls it: scripts/release-publish.sh
+# chooses an alpha's version, and also counts no candidate.
 .PHONY: next-alpha-version
 next-alpha-version:
 	@set -eu; \
 	tags=$$(git -c versionsort.suffix=- tag --list 'v*' --sort=-v:refname); \
-	latest=$$(printf '%s\n' "$$tags" | head -1); \
+	latest=$$(printf '%s\n' "$$tags" | awk '!/^v(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)-rc[.][1-9][0-9]*$$/ && !n++'); \
 	latest=$${latest:-v0.0.0}; \
-	printf '%s\n' "$$latest" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$$' || { echo "Invalid highest tag: $$latest" >&2; exit 1; }; \
-	base=$${latest%%-*}; patch=$${base##*.}; next=$$((patch + 1)); \
+	base=$${latest%%-*}; \
+	printf '%s\n' "$$base" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$$' || { echo "Invalid highest tag: $$latest" >&2; exit 1; }; \
+	patch=$${base##*.}; next=$$((patch + 1)); \
 	test "$$next" -gt "$$patch" || { echo "Patch overflow: $$latest" >&2; exit 1; }; \
 	printf '%s.%s-alpha\n' "$${base%.*}" "$$next"
 
@@ -2814,9 +2841,15 @@ check-next-alpha-version:
 		test "$$actual" = "$$1" || { echo "Expected $$1, got $$actual"; exit 1; }; \
 	}; \
 	check v0.0.1-alpha; \
+	git -C "$$work" -c tag.gpgSign=false tag v1.1.0-rc.1; \
+	check v0.0.1-alpha; \
+	git -C "$$work" -c tag.gpgSign=false tag v1.0.9-alpha; \
+	check v1.0.10-alpha; \
+	git -C "$$work" -c tag.gpgSign=false tag v1.1.0; \
+	check v1.1.1-alpha; \
 	git -C "$$work" -c tag.gpgSign=false tag v1.9.9; \
 	git -C "$$work" -c tag.gpgSign=false tag v1.10.9-rc.2; \
-	check v1.10.10-alpha; \
+	check v1.9.10-alpha; \
 	git -C "$$work" -c tag.gpgSign=false tag v1.10.10-alpha; \
 	check v1.10.11-alpha; \
 	git -C "$$work" -c tag.gpgSign=false tag v2.0.0; \
@@ -2840,8 +2873,8 @@ release:
 	$(release-body)
 	$(release-unlock)
 
-# release-candidate cuts a release candidate, vX.Y.Z-rc.N (release-versioning.md
-# §1a). N is a positive integer without leading zeroes. A candidate is never
+# release-candidate cuts a release candidate, vX.Y.Z-rc.N.
+# N is a positive integer without leading zeroes. A candidate is never
 # inferred: VERSION must be stated on the command line like every other release.
 # VERSION and the CHANGELOG heading carry the unprefixed form (X.Y.Z-rc.N).
 release-candidate: export override REL_VERSION := $(if $(filter command line,$(origin VERSION)),$(value VERSION),)

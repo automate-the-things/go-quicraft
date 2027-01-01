@@ -14,7 +14,11 @@
 
 package transport
 
-import "github.com/jeremyhahn/go-quicraft/pkg/proto"
+import (
+	"crypto/x509"
+
+	"github.com/jeremyhahn/go-quicraft/pkg/proto"
+)
 
 // PeerAuth is everything the handler may use to bind a message's IN-BAND
 // claims — msg.From, the batch SourceAddress, a snapshot chunk's From — to the
@@ -36,7 +40,7 @@ import "github.com/jeremyhahn/go-quicraft/pkg/proto"
 // wildcard or shared certificate satisfies it for every member. It still gates
 // the address-scoped decisions: learning a route from a message's source
 // address, and the transport's in-band address checks (SourceAddress clearing,
-// peer-epoch changes, live-outbound eviction, snapshot-sender binding). That is
+// peer-epoch changes, live-outbound eviction). That is
 // why StartShard and every membership add refuse a certificate shared between
 // members (ErrSharedPeerCertificate).
 //
@@ -55,6 +59,11 @@ type PeerAuth struct {
 	// as "cannot be identified", never as a wildcard.
 	Identity string
 
+	// Certificate is the verified leaf Identity was derived from, or nil when
+	// the connection presents none. It is the TLS connection's own copy: read
+	// it only.
+	Certificate *x509.Certificate
+
 	// AuthorizesAddress reports whether the verified TLS certificate of the
 	// connection this call arrived on covers the given network address. A nil
 	// func must be treated as unauthorized for every address.
@@ -72,7 +81,7 @@ func (p PeerAuth) Authorizes(address string) bool {
 }
 
 // MessageHandler defines the interface for handling inbound Raft messages
-// and snapshots. The engine implements this interface to receive messages
+// and snapshots. The host implements this interface to receive messages
 // from the transport layer.
 type MessageHandler interface {
 	// HandleMessage processes an inbound batch of Raft messages.

@@ -2,7 +2,7 @@
 
 > **Status: REFERENCE** · Scope: what must be true before, at and after the
 > final v1.1.0 release candidate, how it is cut, and what `release.yml`
-> publishes · Last verified: 2026-12-23
+> publishes · Last verified: 2026-12-27
 
 go-quicraft stops at its release candidate: nothing is tagged v1 before
 go-trusted-platform is ready. The v1.1.0 conditions are in
@@ -15,10 +15,9 @@ repository today; the rows' plans are in [`docs/plans/`](../plans/).
 
 ## What is not automated
 
-- The long fault-injection run of item 14. No workflow runs it and no script
-  records it.
-- The check that nothing but `VERSION`, the changelog and `docs/` changed since
-  the candidate (item 20). `make release` does not make it.
+- The long fault-injection run of item 14. `candidate-evidence.yml` runs it only
+  when a person starts it on the candidate's tag, and a person commits the
+  record it makes, `docs/testing/rc-evidence/<rc>.md`.
 - The linearizability suite under faults (`make ci-fault-linearizability`) on
   the release tag. `release.yml` does not run it; its process-crash gate runs
   only `make test-clusterproof` and `test/durable`.
@@ -37,10 +36,10 @@ repository today; the rows' plans are in [`docs/plans/`](../plans/).
 |---|---|---|---|
 | 1 | A replica never campaigns with an outdated membership | `make test-raft`; `TestClusterSim_FindsTwoLeadersWithoutTheConfigGate` | yes |
 | 2 | A replica that lost its log cannot cost acknowledged writes | `TestLostLog_*` in `make ci-netfault`; `TestRepair_*` in `make test` | only `TestRepair_*` |
-| 3 | Log memory is bounded by default, and a full shard recovers | `TestLogMemory_*` in `make test` and in `make ci-integration` | only the ones in `make test` |
+| 3 | Log memory is bounded by default, and a full shard recovers | `TestLogMemory_*` in `make test` and in `make ci-integration` | yes |
 | 4 | The two-build upgrade test runs in CI, and so does a test for every build tag | `make ci-nextwire`, `make test-upgrade`, `TestEveryBuildTagIsRunByATarget` | yes |
 | 5 | The checker runs under live faults | `make ci-fault-linearizability` | yes |
-| 5a | A stopped replica continues under another data directory with the same replica ID, and a moved directory started without the call is refused (adds record type `0x10` before formats freeze) | `TestRelocate*` in `make test`, `TestRelocate_KilledAtEveryStep` in `make ci-errfs`, `TestRelocate_ThreeReplicasUnderLoad` in `make ci-integration` | no |
+| 5a | A stopped replica continues under another data directory with the same replica ID, and a moved directory started without the call is refused (adds record type `0x10` before formats freeze) | `TestRelocate*` in `make test`, `TestRelocate_KilledAtEveryStep` in `make ci-errfs`, `TestRelocate_ThreeReplicasUnderLoad` in `make ci-integration` | yes |
 | 5b | With a peer-verification hook on both sides a cluster elects and replicates; a peer with no proof, a failing proof or a proof from another connection is refused; a build with no hook and rc.2 still form one cluster | `TestPeerProof_*` in `make test`, `TestPeerVerifier_*` in `make ci-integration`; `make test-upgrade` | yes |
 | 5c | A log segment that ends before the point its successor names is refused (adds record type `0x11` before formats freeze) | `TestSegmentLink_*` in `make test`, `TestSegmentLink_EveryCrashPointOpens` in `make ci-errfs` | no |
 | 6 | The consensus nightly is green 7 nights in a row on `main` | `consensus-nightly.yml` | yes |
@@ -84,7 +83,10 @@ already hold a section for the version. The recipe:
    and reads them back.
 
 `make release` does the same for a final version, without step 2; the workflow's
-`upgrade` job makes that check on the tag. Step 3 makes every check of step 0
+`upgrade` job makes that check on the tag. In place of step 2
+`scripts/check-rc-evidence.sh` requires a record of a passed long fault run on
+the newest candidate's commit, and that only `VERSION`, the changelog and
+`docs/` changed since. Step 3 makes every check of step 0
 again, because time passes while the gates run. One commit is checked, gated
 and released: the upgrade test runs only on the recorded commit, and step 3
 writes nothing unless `main` is still that commit, so a `main` that moves while
@@ -109,11 +111,18 @@ tags a commit only after the release gates passed on it:
 1. **Plan.** `scripts/release-publish.sh` first finishes an interrupted
    release, if there is one. Then it chooses the version: the highest version
    tag with its patch number raised by one, or the version in `VERSION` when
-   that is higher, with the suffix `-alpha`. A commit that a release already
-   contains gets none, so rerunning its CI run releases nothing. Planned
-   ([#1720](../plans/1720.md), slice 4): a candidate counts neither as the highest
-   tag nor as the version in `VERSION`, so the alphas go on as `v1.0.N-alpha`
-   beside `v1.1.0-rc.N`, and as `v1.1.N-alpha` after `v1.1.0`.
+   that is higher, with the suffix `-alpha`. A release candidate counts neither
+   as the highest tag nor as the version in `VERSION`: the alphas go on as
+   `v1.0.N-alpha` beside `v1.1.0-rc.N`, and as `v1.1.N-alpha` after `v1.1.0`.
+   `make next-alpha-version` prints the version after the highest tag by the
+   same rule, without reading `VERSION`. A commit that the highest tag already
+   contains gets none, so rerunning its CI run releases nothing. A commit that
+   a candidate or a stable tag names or contains gets none either, also when its
+   CI run ends after that tag. A commit that
+   changes only `.md` files and `docs/` gets none of its own: the job then looks
+   for the newest commit with code since the highest tag and takes the first
+   commit from there on that has a CI run on `main`, if that run is green.
+   Otherwise it releases nothing.
 2. **Gates.** `release-gates.yml` runs every release gate on that commit.
 3. **Build.** The job builds and scans the assets and the images, and pushes
    each image as `sha-<commit>`, not under the version. It hands on the
@@ -170,8 +179,10 @@ commit. Two cases differ:
 - The draft was deleted. The next run gates and builds the tagged commit again
   under its existing tags. The new commit gets no version in that run; the next
   release contains it.
-- A higher version tag was pushed in between. The workflow looks only at the
-  highest tag, so a maintainer publishes the older draft by hand.
+- A higher alpha or stable version tag was pushed in between. The workflow
+  looks only at the highest tag that is not a release candidate, so a
+  maintainer publishes the older draft by hand. A higher candidate tag
+  (`-rc.N`) needs no such step: the next run still finishes the draft.
 
 ### What `release.yml` does with the tag
 
@@ -190,7 +201,7 @@ version.
 The gates are in `release-gates.yml`, which `release.yml` and
 `release-on-push.yml` both call. They are lint, security, trivy,
 integration, netfault, errfs, mixed wire
-versions, upgrade, process-crash, FIPS, 0-RTT, fuzz, the nested modules and
+versions, upgrade, process-crash, FIPS, fuzz, the nested modules and
 `contrib/dragonboat`, and the race suite with a 91% coverage
 floor.
 
@@ -254,6 +265,35 @@ module paths are encoded in the asset names. On a clean
 checkout, `make integration-test-sbom` exercises SBOM generation for the
 actual modules and signature verification with a temporary test key.
 
+### Find the source of a program in an image
+
+`toolchain.cdx.json` and `integration.cdx.json` hold the source address of
+every GPL and LGPL program and library in the two images, at the exact version
+the image holds, as an external reference of the type `source-distribution`:
+
+- an Alpine package: its directory in Alpine's `aports` repository at the
+  commit it was built from. The `APKBUILD` file there names the upstream
+  archive with its checksum, and the patches lie beside it;
+- a program built with Go: the archive of its main module on the public module
+  proxy. Every such program has the address, whatever its licence. The
+  programs of the Go distribution itself have none: they are not under the GPL
+  or the LGPL.
+
+To print name, version and address:
+
+```sh
+jq -r '.components[] | . as $c | .externalReferences[]?
+  | select(.type == "source-distribution") | [$c.name, $c.version, .url] | @tsv' \
+  toolchain.cdx.json integration.cdx.json
+```
+
+`scripts/release-sbom.py image` adds the addresses in the step "Scan and
+inventory release images" of both release workflows. An Alpine package counts
+as GPL or LGPL when the scanner's inventory or the image's own package database
+(`/lib/apk/db/installed`) says so. A GPL or LGPL component that the command can
+give no address stops the release before the push, and so does an Alpine package
+that is missing from one of the two records or has no licence there.
+
 ## C. On the candidate's own commit
 
 | # | What must be true | Proof | Exists |
@@ -282,5 +322,5 @@ and all of B and C again.
 |---|---|---|---|
 | 19 | go-enclave has a public release: its types are part of go-quicraft's public API | The release | no |
 | 20 | Nothing but `VERSION`, the changelog and `docs/` changed since `<rc>` | `scripts/check-rc-evidence.sh`, run by `make release`. If anything else changed, cut a new candidate and repeat B and C | yes |
-| 21 | Formats are frozen from this release | `TestWireLayoutGolden`, and a disk-format gate that treats v1.1.0 as the frozen baseline | only `TestWireLayoutGolden` |
+| 21 | Formats are frozen from this release | `TestWireLayoutGolden`, and `scripts/check-disk-format.sh`, run by `make release` and `make release-candidate` against the newest release or candidate tag, which is v1.1.0 for the release after it | yes |
 | 22 | The owner signs off | Then `make release VERSION=v1.1.0` | by hand |

@@ -205,8 +205,8 @@ func TestEntryQueue_AddOneAndAddMixed(t *testing.T) {
 }
 
 // TestEntryQueue_TakenTracksTheSwapThatTookTheItems: AddTracked records where
-// items entered the queue, and Taken reports them taken exactly once a Swap
-// has taken them; a never-added item is never taken.
+// items entered the queue, and Taken reports them taken only once the batch a
+// Swap took them in is handed off; a never-added item is never taken.
 func TestEntryQueue_TakenTracksTheSwapThatTookTheItems(t *testing.T) {
 	q := NewEntryQueue[int](4, 16)
 	var first, second, never uint64

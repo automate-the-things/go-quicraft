@@ -32,7 +32,7 @@ import (
 type blockingConcurrentSM struct {
 	streaming chan struct{} // closed once SaveSnapshot has started
 	release   chan struct{} // closed by the test to let SaveSnapshot finish
-	applied   chan uint64   // every applied index, buffered
+	applied   chan uint64   // applied indexes, dropped once the buffer is full
 }
 
 func newBlockingConcurrentSM() *blockingConcurrentSM {
@@ -78,22 +78,21 @@ func (b *blockingConcurrentSM) RecoverFromSnapshot(_ context.Context, r io.Reade
 
 func (b *blockingConcurrentSM) Close(_ context.Context) error { return nil }
 
-// TestAppliesResumeWhileSnapshotStreams pins the reason streamGuard exists.
+// TestAppliesResumeWhileSnapshotStreams pins that applies run during a stream.
 //
 // SaveSnapshotGated captures a point-in-time, fires afterCapture so the engine
 // releases its apply gate, and then streams. The whole purpose of that split is
 // that a large snapshot does not pause the shard: applies must run alongside the
-// stream. Two guards make that possible — readGuard covers the capture and is
-// dropped at afterCapture, while streamGuard is held across the stream purely to
-// keep Close out.
+// stream. Separate guards make that possible — readGuard and applyMu cover the
+// capture and are dropped at afterCapture, while streamGuard is held across the
+// stream purely to keep Close out.
 //
-// Collapsing those two roles into readGuard alone is not a hypothetical: it is
-// what this code did when Apply became a write-lock holder, and the effect was a
-// shard-wide stall for the duration of every transfer. With one guard doing both
-// jobs, the Apply below blocks until the stream finishes, the stream does not
-// finish until the test releases it, and the test releases it only after the
-// Apply returns — so a regression deadlocks here and is reported as a timeout
-// rather than passing quietly.
+// Holding applyMu, which excludes Apply on every tier, until the stream ends
+// would stall the shard for the duration of every transfer. The Apply below
+// would then block until the stream finishes, the stream does not finish until
+// the test releases it, and the test releases it only after the Apply returns
+// or its deadline passes — so a regression is reported as a timeout rather than
+// passing quietly.
 func TestAppliesResumeWhileSnapshotStreams(t *testing.T) {
 	blocking := newBlockingConcurrentSM()
 	createFn := func(uint64, uint64) interface{} { return blocking }
@@ -130,9 +129,9 @@ func TestAppliesResumeWhileSnapshotStreams(t *testing.T) {
 	}
 
 	// The stream is now parked inside the user SM. An apply must still get
-	// through. If streamGuard's job were folded back into readGuard, this Apply
-	// would wait on the stream, which waits on a release that only happens after
-	// this Apply returns.
+	// through. If applyMu were held until the stream ends, this Apply would wait
+	// on the stream, which waits on a release that only happens after this Apply
+	// returns or its deadline passes.
 	applyDone := make(chan error, 1)
 	go func() {
 		entries := []proto.Entry{{
@@ -206,7 +205,7 @@ func TestCloseWaitsForStreamingSnapshot(t *testing.T) {
 	// Close must still be waiting: the snapshot has not finished streaming.
 	// This window is a deliberate wait, not a condition timeout: the test
 	// checks that Close does NOT return, and there is no event to wait on for
-	// something that must not happen. Every other wait in this file is a
+	// something that must not happen. Every other timeout in this file is a
 	// deadline on a condition.
 	select {
 	case <-closeReturned:
@@ -230,8 +229,8 @@ func TestCloseWaitsForStreamingSnapshot(t *testing.T) {
 
 // TestGetHashAfterCloseReturnsErrClosed pins the guard GetHash takes.
 //
-// Without a guard Host.StateMachineHash could hash a user SM concurrently with
-// Apply — a replica-divergence check reporting a
+// Without a guard Host.StateMachineHash could hash a basic-tier user SM
+// concurrently with Apply — a replica-divergence check reporting a
 // mismatch that does not exist — or read one that Close had already torn down.
 // The Apply exclusion is covered by TestApplyExcludesLookupOnBasicTier, which
 // drives GetHash alongside Lookup; this covers the closed case.

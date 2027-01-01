@@ -1,7 +1,7 @@
 # Multi-Group Host — Engineering Contract
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg` — host lifecycle, startup,
-> crash recovery, shutdown, and the performance contract · Last verified: 2026-11-12
+> crash recovery, shutdown, and the performance contract · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 > Go blocks are excerpts: abridged from the source they describe, they do not
 > compile on their own.
@@ -127,9 +127,10 @@ StartShard(members, join, create, cfg)
   |     First start only: a witness or observer listed in members is
   |     refused (*NonVotingRoleInMembersError). On a restart the anchor
   |     is checked against the recovered identities
-  |  8. raft.NewPeer(cfg, lr, globalRateLimiter)
+  |  8. raft.NewPeer(cfg, lr, engine.GlobalRateLimiter())
   |  9. Create the replica's snapshot directory; rsm.NewStateMachine(...)
-  |     (type detection DiskSM > ConcurrentSM > StateMachine); Open
+  |     (type detection DiskStateMachine > ConcurrentStateMachine >
+  |     StateMachine); Open
   | 10. Recover the recorded snapshot, if any: in-memory tiers always, an
   |     on-disk state machine only when Open returned 0 or an index below
   |     the snapshot's
@@ -726,7 +727,10 @@ Procedure:
    `cfg.ReplicaID` is the new replica ID. `rejoinReplica` in
    `pkg/host_rejoin_example_test.go`, which
    `TestRejoinExample_AddsTheJoinerUnderItsNewReplicaID` runs, makes the same add
-   and start:
+   and start. `TestRejoinExample_StartsTheJoinerWhenTheAddMayHaveCommitted` runs
+   it with an add that returns `ErrTimeout` and commits afterwards: the joiner
+   starts, the add's error is returned, and a proposal that needs both members
+   commits:
 
    ```go
    members[9] = joiner.NodeIdentity() // members: replica ID -> identity of every member
@@ -796,7 +800,9 @@ To verify, `ShardInfo.Replicas` on the leader reports each remote member's `Role
 (`voter`, `observer`, `witness`), `Match`, `Next`, `State` (`probe`, `replicate`, `snapshot`), `Paused`, `Active` and
 `Inflights`. The slice is empty on a follower, on a replica that is paused or held on a
 sealed log write, and on the first call for a shard, so an empty `Replicas` means "ask the leader, and ask again". Compare
-`Host.StateMachineHash` across replicas only at the same `appliedIndex`.
+`Host.StateMachineHash` across replicas only at the same `appliedIndex`,
+with writes paused and every compared replica applied through the same final
+committed index.
 
 ## Graceful shutdown
 
@@ -808,8 +814,9 @@ returns the same error.
 ```
 Host.Close()
   |  1. Set the closed flag (new work is refused with ErrClosed), then fire
-  |     OnNodeHostShuttingDown; then close closeStartC, which cancels every
-  |     running ImportSnapshot
+  |     OnNodeHostShuttingDown; stop every StartShard still in
+  |     DiskStateMachine.Open or its start-up restore, without waiting for
+  |     it; then close closeStartC, which cancels every running ImportSnapshot
   |  2. Hand leadership of every led, unpaused shard with at least two voters
   |     to the active voter with the highest match index, all shards at once,
   |     each for at most one election timeout; then drain: wait for accepted
@@ -835,8 +842,8 @@ Host.Close()
   |     passes; a WARN after 2s)
   |  8. transport.Stop()
   |  9. For each shard: claim teardown (a concurrent StopShard owns a shard it
-  |     claimed first), mark unloaded, cancel an in-progress
-  |     DiskStateMachine.Open, fail pending proposals, reads and snapshots
+  |     claimed first), mark unloaded, close the stopper its
+  |     DiskStateMachine.Open was given, fail pending proposals, reads and snapshots
   |     with ErrClosed; a second sweep catches requests registered during
   |     the first; close each state machine. Then take and release admitMu
   |     (a barrier for a call between its closed check and its count)
@@ -917,8 +924,9 @@ a state machine still writing.
 
 `Node.Stop()` closes `stopC` once (`sync.Once`), closes the node's proposal
 queue and answers any install a snapshot receive is awaiting. Closing `stopC` cancels
-`SaveSnapshot`, `RecoverFromSnapshot` and an in-progress `Open`, all of which
-select on the stopper.
+`SaveSnapshot` and a running replica's `RecoverFromSnapshot`, which select on the
+stopper. An `Open` or a start-up restore still in progress has no node yet: only
+`Host.Close` stops it, and `StopShard` cannot.
 
 ## StopShard
 
@@ -928,7 +936,7 @@ select on the stopper.
 StopShard(shardID)
   |  1. Claim teardown (mark the node stopped); wake ExecuteOnLeader callers
   |     waiting on the shard, which return ErrStopped
-  |  2. Mark ShardUnloaded; cancel an in-progress DiskStateMachine.Open
+  |  2. Mark ShardUnloaded; close the stopper DiskStateMachine.Open was given
   |  3. engine.UnloadNode(shardID)
   |     - mark the node unloaded, then node.Stop(); awaited installs answered
   |     - node.awaitWriteLeases(): a snapshot receive's staging-directory
@@ -1033,6 +1041,7 @@ Client
   v
 Step worker (tick or work notification)
   | drain queues -> peer.Handle(...)
+  | commitC full: send free-order messages only, skip this shard this pass
   | peer.GetUpdate() -> Update:
   |   EntriesToSave, CommittedEntries, Messages, State, ReadyToRead
   | send free-order messages (pipelined with persist); InstallSnapshot goes
@@ -1056,6 +1065,30 @@ Apply dispatcher -> per-shard goroutine (ordered per shard)
   |   SnapshotLogBytes is reached (the step tick also checks SnapshotLogBytes)
   | commitPending.Store(false); notify step worker
 ```
+
+Who may call a shard's `Peer` follows `commitPending`. While no commit is
+pending (the flag is clear), the step worker owns the `Peer` alone and calls it
+without a lock, except for `Tick`, which always takes `raftMu`. One exception is
+the resume of a paused shard: `Engine.ResumeNode`, called by `Host.ResumeShard`
+on the caller's goroutine, moves the `Peer` back to follower
+(`Peer.RejoinAfterPause`) whether or not a commit is pending. It holds the write
+lock of the step worker's `nodesMu`, which every step iteration holds for
+reading, and the shard's `raftMu`, which keeps the commit worker out. While a
+commit is pending, the step and commit workers share the `Peer`, and every call
+that can overlap holds the per-shard `raftMu`; the step worker extracts no
+further `Update` until the commit or apply worker that finishes the cycle clears
+the flag. The few accessors that read published atomics (leader, term, membership)
+need neither.
+
+A full `commitC` (in memory mode, a full `applyC`) does not block the step
+worker. Before `GetUpdate`, the worker checks the channel; when it is full it
+sends that shard's free-order messages (`Peer.DrainFreeOrderMessages`:
+heartbeats, `Ping`, `Quiesce`, pre-vote traffic, refusals that depend on no
+saved state, `Replicate` once the term and vote are on stable storage, and a
+`HeartbeatResp` whose step changed nothing that must be saved) so the shard's
+followers and leader keep hearing from it, extracts no `Update`, and moves on to
+the next shard. Ordered messages wait for a later cycle. The blocking send
+with the `stopC` escape is reached only once the check has passed.
 
 ## Error handling and shard failure
 
@@ -1098,9 +1131,10 @@ Raft (a failed `SaveState`, commit or apply, or a committed batch discarded
 unapplied) may still commit and apply, so its error is wrapped in
 `*MaybeAppliedError` and still matches its own type and sentinel. A proposal
 Raft refused before appending it (no leader, a transfer or config change in
-progress) gets the bare error. When the failure latch trips, every proposal and
+progress, a config change before the leader has committed an entry of its term) gets the bare error. When the failure latch trips, every proposal and
 read still pending on the shard is failed with `ErrShardFailed`: a proposal's
-wrapped in `*MaybeAppliedError`, a read's bare. Snapshot requests are answered
+wrapped in `*MaybeAppliedError` if it was handed to Raft and bare if it was
+still queued, a read's bare. Snapshot requests are answered
 by the snapshot pool.
 
 **Abnormal exits in user code.** Every long-lived goroutine that runs user code
@@ -1118,12 +1152,13 @@ fail with `ErrDropped`.
 ## Key invariants
 
 1. **One caller of the peer, one update in flight.** `Peer` is not thread-safe.
-   While `commitPending` is false only the step worker touches it. While it is
-   true, the step, commit and tick calls that can overlap are made under the
-   node's `raftMu`; taking `raftMu` alone does not make a call from any other
-   goroutine safe. `commitPending` limits a shard to one update in flight. While
-   it is true, `tick()` still advances Raft's clock (except for a shard that is
-   paused or held on a sealed log write), but `processReady()` does not call
+   While `commitPending` is false only the step worker touches it, except that
+   `Tick` always runs under the node's `raftMu`. While it is true, the step,
+   commit and tick calls that can overlap are made under `raftMu`; taking
+   `raftMu` alone does not make a call from any other goroutine safe.
+   `commitPending` limits a shard to one update in flight. While it is true,
+   `tick()` still advances Raft's clock (except for a shard that is paused or
+   held on a sealed log write), but `processReady()` does not call
    `GetUpdate`. It does not re-enqueue
    the shard, which would spin and starve the downstream workers.
 2. **Ordered shutdown.** Per-tier stop channels and WaitGroups drain each tier
@@ -1225,7 +1260,8 @@ Propose
   -> per-shard limiter         *BusyError
   -> proposalQ (256 entries)   full: ErrDropped
   -> step worker
-  -> commitC (CommitCBufferSize)  full: step worker skips the shard and retries
+  -> commitC (CommitCBufferSize)  full: step worker skips the shard, sends its
+                                  free-order messages and retries
   -> LogDB.SaveState           fsync latency bounds throughput
   -> applyC                    full: commit worker blocks
   -> StateMachine.Update
@@ -1244,7 +1280,7 @@ share one heartbeat round; see [architecture](architecture.md#read-path-lineariz
 **LeaseRead.** With `Config.LeaseRead`, the leader records, per voter, the send
 time of the newest heartbeat round it acked (`remoteLastAck`). The lease holds
 while a quorum's acked rounds were sent less than `ElectionRTT - 2` ticks of real
-time ago, less 1% for clock drift, on the leader's monotonic clock, and only
+time ago, less `MaxClockDrift` (default 1%), on the leader's monotonic clock, and only
 acks whose promised vote window covers the lease count. A paused leader loses
 the lease. A valid lease serves ReadIndex with no heartbeat round; otherwise the
 heartbeat path is used. See
@@ -1302,7 +1338,8 @@ and rotation is between the other two from then on.
   behind a large Replicate. Lookup is double-checked: a read lock for an existing
   stream, a write lock with a re-check to open one. A peer that rejects a frame
   costs only that stream (`evictStream`); a write failure or dead connection
-  evicts every stream for the target (`evictStreamsForTarget`).
+  evicts only the streams opened on that connection (`evictStreamsOwnedBy`), not
+  those of one that has replaced it.
 - **Send path.** `Send()` walks the messages once, deep-copies entries and
   snapshot references (breaking the alias with the step worker's reused
   buffers), resolves the target, and enqueues on that target's queues (data
@@ -1332,7 +1369,8 @@ default is a trap:
 | `HostConfig.MaxRetainedEpochs` | 0 (no purge after a rotation) | see [seal-barrier](../seal-barrier/user.md) |
 | `Config.SnapshotEntries` | 100000 | zero selects the default; use `config.SnapshotsDisabled`, and for manual snapshots only also set `Config.SnapshotLogBytes` to `config.NoLimit` |
 | `Config.SessionExpiryEntries` | 100000 | zero selects the default; use `config.SessionExpiryDisabled` |
-| `Config.CheckQuorum`, `PreVote` | nil = enabled | use `config.BoolPtr(false)` to disable; each logs a warning |
+| `Config.CheckQuorum` | nil = on | always on; `config.BoolPtr(false)` is refused |
+| `Config.PreVote` | nil = enabled | use `config.BoolPtr(false)` to disable; it logs a warning |
 | `Config.OrderedConfigChange` | nil = enabled | no effect: membership changes are always serialised; `config.BoolPtr(false)` is accepted and logs a warning |
 | `Config.MaxResponsesPerSession` | 128 | bounds cached responses per session, not sessions |
 | `Config.LeaseRead` | false | requires `CheckQuorum` (`ErrLeaseReadRequiresCheckQuorum`) |
@@ -1349,7 +1387,7 @@ are in each feature folder's `cli.md`.
 | Layer | Command | Covers |
 |---|---|---|
 | unit | `make test` | every package, under the race detector (`go test -race ./...`, no build tags) |
-| fuzz | `make fuzz-all` | every `Fuzz*` target of the proto, transport, waldb, seal, session, raft, batch, shamir, engine, revocation, kv and rsm packages |
+| fuzz | `make fuzz-all` | every `Fuzz*` target of the host (`pkg`), proto, transport, waldb, seal, session, raft, batch, shamir, engine, revocation, kv and rsm packages |
 | integration | `make integration-test` | real clusters in containers |
 | linearizability | `make integration-test-linearizability` | observed histories are linearizable |
 | I/O faults | `make ci-errfs` | the `test/errfs` harness |

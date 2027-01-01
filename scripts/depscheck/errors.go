@@ -11,7 +11,8 @@ import (
 // not report that everything is current.
 var ErrLookupDisabled = errors.New("depscheck: GOPROXY=off disables module version lookup, so the latest release of each dependency cannot be known; run make deps-check with access to the module proxy")
 
-// ErrUsage is returned when no module directory is given.
+// ErrUsage is returned when no module directory is given, or when -bump is
+// given with -base or -vuln.
 var ErrUsage = errors.New("depscheck: usage: depscheck [-go <go command>] [-first-party <module path prefix>] [-base <commit>] [-vuln [-govulncheck <command>] [-vuln-tags <tags>]] [-bump] <module dir> [<module dir> ...]")
 
 // ParseError reports a go.mod line the parser does not understand.
@@ -61,7 +62,7 @@ func (e *LookupError) Error() string {
 	return fmt.Sprintf("depscheck: cannot look up the latest version of %s: %s", e.Module, e.Reason)
 }
 
-// BaseError reports a merge-base go.mod that could not be read: a bad
+// BaseError reports a -base commit's go.mod that could not be read: a bad
 // commit or a failed git command. A missing file is not one (a new module).
 type BaseError struct {
 	Dir    string

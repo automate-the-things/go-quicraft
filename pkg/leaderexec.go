@@ -36,9 +36,15 @@ import (
 // term is the leadership term the request is executed under: the handler
 // runs only while this replica leads the shard in that term and the leader
 // has committed an entry of it, so every entry committed in an earlier term
-// is committed here too (its apply may still be in flight). ctx ends with the
-// caller's deadline (five minutes from the call when the caller gives none),
-// or when the host closes; a handler must honour it.
+// is committed here too (its apply may still be in flight).
+//
+// ctx ends when the host that runs the handler closes; a handler must honour
+// it. For a call made on the leader it also ends with the caller's ctx, or
+// five minutes from the call when that has no deadline. For a request
+// forwarded from another replica it does not follow the caller's ctx: the
+// caller sends the time it has left, and the leader starts a new timeout of
+// that length, at most five minutes, when it receives the request. The
+// handler can so run on after the caller gave up.
 //
 // An error is returned to the caller as a *LeaderHandlerError carrying its
 // text. Handlers for different requests run concurrently.
@@ -62,15 +68,15 @@ const (
 	leaderExecOK uint64 = iota
 	// leaderExecNotLeader: refused BEFORE execution. The replica did not lead
 	// the shard in the request's term, or left it while waiting to be ready,
-	// or its shard has stopped or failed.
+	// or ctx ended during that wait, or its shard has stopped or failed.
 	leaderExecNotLeader
 	// leaderExecDeposed: the handler ran but leadership or the shard was lost, or the shard paused, by its return; the answer is withheld.
 	leaderExecDeposed
 	// leaderExecNoHandler: refused before execution by the ready leader of
 	// the request's term; no handler registered.
 	leaderExecNoHandler
-	// leaderExecHandlerFailed: the handler ran and failed; the payload is
-	// its error text.
+	// leaderExecHandlerFailed: the handler ran and failed, or its reply is
+	// over the payload limit; the payload is the error text.
 	leaderExecHandlerFailed
 	// leaderExecBusy: refused before execution; leaderExecMaxInflight
 	// requests are already executing.
@@ -114,7 +120,7 @@ type leaderExecOutcome struct {
 
 	// ctxEnded marks a handler failure that is the handler's context
 	// ending, the caller's or the host's, rather than an answer of its own.
-	// It is set only by an in-process execution and never crosses the wire:
+	// It never crosses the wire:
 	// a forwarded answer's context is the leader's, not this host's.
 	ctxEnded bool
 }

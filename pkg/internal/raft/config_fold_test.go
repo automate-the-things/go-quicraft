@@ -82,7 +82,7 @@ func configFoldSeeds() [][]byte {
 		{0, 0x16, 2, 3, 3, 1, 5, 1, 6, 0, 5, 0, 3, 3, 6, 0, 3, 3},
 		// A new leader replaces an uncommitted tail with other changes.
 		{0, 0x16, 2, 3, 4, 0, 2, 3, 3, 3, 4, 0x05, 3, 3},
-		// A snapshot is adopted, then the log grows past it.
+		// A snapshot of the leader's whole log is adopted, then a restart.
 		{0, 0x16, 2, 3, 3, 1, 0, 0x26, 3, 4, 3, 4, 7, 0, 2, 3, 3, 3, 6, 0, 3, 3},
 		// Everything at once.
 		{0, 0x16, 2, 3, 3, 1, 5, 1, 0, 0x26, 4, 1, 3, 2, 6, 0, 3, 4, 7, 0, 5, 3, 3, 3, 6, 1},

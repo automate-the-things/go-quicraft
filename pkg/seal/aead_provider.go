@@ -20,7 +20,8 @@ import "crypto/cipher"
 var _ AEADProvider = (*SoftwareAEADProvider)(nil)
 
 // SoftwareAEADProvider creates cipher.AEAD instances using the standard Go
-// crypto library. It delegates to the algorithm registry (newAEADForAlgorithm)
+// crypto library for AES-GCM and golang.org/x/crypto for the ChaCha20-Poly1305
+// family. It delegates to the algorithm registry (newAEADForAlgorithm)
 // which selects the appropriate implementation for each SymmetricAlgorithm.
 //
 // This is the default AEADProvider when no hardware-backed provider is
@@ -32,8 +33,8 @@ func NewSoftwareAEADProvider() *SoftwareAEADProvider {
 	return &SoftwareAEADProvider{}
 }
 
-// NewAEAD creates a cipher.AEAD for the given algorithm and key using the
-// standard Go crypto library. Returns ErrUnsupportedAlgorithm if alg is not
+// NewAEAD creates a cipher.AEAD for the given algorithm and key in software.
+// Returns ErrUnsupportedAlgorithm if alg is not
 // registered, or ErrInvalidKeySize if the key length does not match the
 // algorithm's requirements.
 func (p *SoftwareAEADProvider) NewAEAD(alg SymmetricAlgorithm, key []byte) (cipher.AEAD, error) {

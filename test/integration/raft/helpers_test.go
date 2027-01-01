@@ -47,7 +47,7 @@ import (
 // Test State Machine: KV Store
 // ---------------------------------------------------------------------------
 
-// kvCommand is the wire format for a key-value command. The first byte is
+// The operation types of a key-value command. The first byte of a command is
 // the operation type, followed by a 2-byte key length, the key bytes, and
 // optionally the value bytes (for put operations).
 const (
@@ -60,8 +60,8 @@ const (
 // ---------------------------------------------------------------------------
 
 // kvStateMachine is a simple in-memory key-value store that implements
-// StateMachine for integration testing. It supports put and get
-// operations and full snapshot save/recover.
+// StateMachine for integration testing. It supports put commands, lookups
+// by key and full snapshot save/recover.
 type kvStateMachine struct {
 	mu   sync.RWMutex
 	data map[string]string
@@ -163,7 +163,7 @@ func (kv *kvStateMachine) SaveSnapshot(_ context.Context, w io.Writer, stopper <
 		return err
 	}
 
-	// Format: [applied:uint64][count:uint32][key_len:uint16][key][val_len:uint32][val]...
+	// Format: [applied:uint64][count:uint32]([key_len:uint16][val_len:uint32][key][val])...
 	countBuf := make([]byte, 4)
 	binary.BigEndian.PutUint32(countBuf, uint32(len(kv.data)))
 	if _, err := w.Write(countBuf); err != nil {
@@ -301,12 +301,12 @@ func (kv *kvStateMachine) SnapshotBytes() ([]byte, error) {
 var _ sm.StateMachine = (*kvStateMachine)(nil)
 
 // ---------------------------------------------------------------------------
-// Counter State Machine (for stress tests)
+// Counter State Machine
 // ---------------------------------------------------------------------------
 
 // counterStateMachine is a simple counter that increments for every
-// applied entry. Used for stress tests where we only care about
-// counting applied entries, not their content.
+// applied entry, whatever its content. No test in this suite starts a
+// shard with it.
 type counterStateMachine struct {
 	mu      sync.Mutex
 	count   atomic.Int64
@@ -442,8 +442,8 @@ func (t *smTracker) Get(shardID, replicaID uint64) *kvStateMachine {
 // Wait helpers
 // ---------------------------------------------------------------------------
 
-// waitForLeader polls until the engine node for the shard elects a leader.
-// For single-node clusters, self-election happens within a few RTT ticks.
+// waitForLeader polls until h knows the leader of the shard. A single-node
+// cluster elects itself once its randomised election timer fires.
 func waitForLeader(t *testing.T, h *quicraft.Host, shardID uint64, timeout time.Duration) {
 	t.Helper()
 	leaderwait.ForLeader(t, h, shardID, timeout)
@@ -487,16 +487,16 @@ func waitForCondition(t *testing.T, timeout time.Duration, desc string, predicat
 // budget is supposed to describe. A literal cannot follow a config change and
 // gives no signal when it stops matching; a derivation cannot drift at all.
 //
-// The derivation is the one contrib/dragonboat and test/integration/e2e use,
-// mirrored on purpose: the suites
-// keep separate copies because each owns its own helpers and its own config
-// builders; the shape is shared, the constants are not.
+// The derivation is test/electionbudget's, which contrib/dragonboat and the
+// other integration suites use too. Each suite keeps its own constants and its
+// own pin test, because each owns its own config builders.
 // ---------------------------------------------------------------------------
 
 // defaultTimeout is the standard budget for a single Raft operation that is
 // NOT an election: a proposal round trip, a lookup, a membership query. It is
-// deliberately not expressed in election rounds, because none of its callers
-// is waiting for an election.
+// deliberately not expressed in election rounds, because its callers address a
+// shard that has already elected a leader; a requested leadership transfer is
+// bounded by it too.
 const defaultTimeout = 10 * time.Second
 
 // testRTTMillisecond is the Raft tick interval, in milliseconds, that
@@ -528,9 +528,9 @@ var (
 
 // pollInterval is the cadence of every retry loop in this file that waits on
 // something outside its own goroutine. It is one constant, and a ticker rather
-// than a sleep, because the suite does not use time.Sleep and because a single
+// than a sleep, because a single
 // cadence is one thing to change when a runner turns out to be slower than
-// this. waitForLeader, waitForApplied and waitForCondition keep their own
+// this. waitForLeader and waitForCondition keep their own
 // tighter cadences: they poll cheap in-process state, not a network round trip
 // or a directory walk.
 const pollInterval = 20 * time.Millisecond

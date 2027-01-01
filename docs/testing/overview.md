@@ -1,7 +1,7 @@
 # Testing overview
 
 > **Status: REFERENCE** · Scope: how this repository's suites are organised and
-> run: `Makefile`, `test/`, `.github/workflows/ci.yml` · Last verified: 2026-12-23
+> run: `Makefile`, `test/`, `.github/workflows/ci.yml` · Last verified: 2026-12-27
 
 The commands, the common test patterns and the Makefile target reference. What
 each suite is built from, which build tag gates it, and why each gate is shaped
@@ -46,7 +46,7 @@ clusters; on a loaded machine they time out, so run them on an idle one.
 | Linearizability under faults | `integration quicraft_netfault` | `make ci-fault-linearizability` |
 | I/O fault injection | `quicraft_errfs` | `make errfs-waldb`, `make ci-errfs` |
 | Fuzz | `quicraft_fuzz` | `make fuzz-<pkg>`, `make ci-fuzz-seeds`, `make ci-fuzz-mutation` |
-| Benchmarks | none | `make bench-<pkg>` (smoke), `make bench-compare` (regression) |
+| Benchmarks | none | `make bench`, `make bench-<pkg>` (smoke), `make bench-compare` (regression) |
 | Cross-system performance | none | `make perf-*` |
 
 `GOTEST := go test -race -count=1 -v`, so every unit and coverage run has the
@@ -57,7 +57,7 @@ passes `-short`, so no `testing.Short()` guard skips a test there.
 
 Unit tests keep filesystem state in `t.TempDir()` and never modify the host. Most use the in-memory LogDB or a mock.
 `make test` runs `go test ./...` with no build tags, which also picks up the
-untagged tests under `test/` (the injector self-tests, the `test/netport`,
+untagged tests under `test/` (the injector self-tests, the `test/applyorder`, `test/netport`,
 `test/proposer`, `test/membership`, `test/electionbudget`, `test/leaderwait` and (on Linux)
 `test/lockedmem` helpers' own tests, `test/upgrade`, `test/upgrade/node`,
 `test/buildgates` and the `test/releasability` gate).
@@ -67,7 +67,9 @@ untagged tests under `test/` (the injector self-tests, the `test/netport`,
 Four packages under `test/integration/`, plus `test/clusterproof/` and
 `test/durable/`, all behind `//go:build integration`. Every target runs with
 `-race -count=1`. The package table and the reasoning behind `-p 1` and the timeouts are in
-[infrastructure.md](infrastructure.md#integration-tests).
+[infrastructure.md](infrastructure.md#integration-tests). Which SPEC feature each
+test proves, and what no integration test covers, is in
+[COVERAGE.md](../../test/integration/COVERAGE.md).
 
 | Target | Runs | Timeout | Where |
 |---|---|---|---|
@@ -95,7 +97,8 @@ clusters, so the container contributes the pinned toolchain, not topology.
 
 `GOBENCH := go test -run=^$ -bench=. -benchmem`. The `bench-<pkg>` targets are
 single unreplicated runs and cannot detect a regression; spread on a loaded
-machine reaches 5x. Use `make bench-compare` for that. See
+machine reaches 5x. `make bench` runs all of them one after another, also under
+`make -j`. Use `make bench-compare` for that. See
 [Benchmark regression testing](benchmarking.md).
 
 `test/performance/` compares QuicRaft against dragonboat, etcd/raft and
@@ -150,7 +153,7 @@ Host-level error paths.
 stores `[op:1][keyLen:2 big-endian][key][value]` updates in a map and snapshots
 the whole map. `checkIndexLocked` enforces strict forward progress of the
 applied index: a repeated or rolled-back index records an apply violation, and
-a jump records a gap counted by `ApplyGaps()`. `RecoverCount()` reports how many
+a jump records a gap counted by `ApplyGaps()`. In the e2e copy, `RecoverCount()` reports how many
 times the machine was rebuilt from a snapshot. A duplicate or reordered apply
 therefore fails on its own terms instead of being masked by a later write.
 
@@ -223,6 +226,9 @@ election budget and the WAL-sync mode.
 | `propose_to_leader_netfault_test.go` | `quicraft_netfault`: a proposal resolves past an isolated incumbent leader |
 | `grow_shrink_test.go` | a cluster grown from one replica to five and shrunk back to one |
 | `peer_verifier_test.go` | an application peer verifier: the cluster elects and replicates; a node without the hook stays out |
+| `peer_authenticator_test.go` | the second version of the peer check, with a request and an authenticator: the cluster elects and replicates; a member on the first version stays out |
+| `member_close_test.go` | closing one member's connections leaves the others connected; a refused member cannot reconnect |
+| `relocate_test.go` | replica directories moved under load, each in turn, and one moved there and back |
 
 `partition_test.go`, `asymmetric_partition_test.go` and `quorum_loss_test.go`
 build their topologies with `stopNode`, a process kill. Only the netfault files
@@ -261,7 +267,9 @@ point below the local floor, so a single package's flaky test (which
 contributes no coverage when it fails) does not also fail the coverage gate.
 
 Profiles land in `build/coverage/<label>.out`; open one with
-`go tool cover -html=build/coverage/<label>.out`. The fail-closed guards and the
+`go tool cover -html=build/coverage/<label>.out`. `make coverage-report` prints
+the per-function coverage of the last `make coverage` and writes
+`build/coverage/total.html`; it runs no tests and fails without a profile. The fail-closed guards and the
 `-coverpkg` decision are in
 [infrastructure.md](infrastructure.md#the-coverage-gate-fails-closed).
 
@@ -279,7 +287,7 @@ make remote-tools REMOTE_HOST=build-host.example   # one-time scanner install
 ```
 
 `.git` is not copied, so a target that reads git does not work there: `ci`,
-`ci-full`, `test`, `coverage` and the container `integration-test` targets are
+`ci-full`, `test` and `coverage` are
 among those that fail. The list of common testing targets that fail is in
 [infrastructure.md](infrastructure.md#running-heavyweight-suites-off-box).
 
@@ -332,6 +340,8 @@ meet the per-package coverage floor. `GO_TEST_PKGS=./pkg/seal` narrows `test`,
 | `ci-fault-linearizability` | `integration quicraft_netfault` | every `TestFaults_` case: loss, delay, duplication, reordering and partitions under a linearizability check. `QUICRAFT_FAULT_SEED=<logged seed>` replays one |
 | `fuzz-host`, `fuzz-proto`, `fuzz-transport`, `fuzz-waldb`, `fuzz-seal`, `fuzz-session`, `fuzz-raft`, `fuzz-batch`, `fuzz-shamir`, `fuzz-engine`, `fuzz-revocation`, `fuzz-kv`, `fuzz-rsm` | `quicraft_fuzz` | every target in the package, one at a time, for `FUZZ_TIME` (60s) each |
 | `fuzz-all` | `quicraft_fuzz` | all of the above |
+| `fuzz-list` | `quicraft_fuzz` | prints the fuzz targets of `FUZZ_PKG` |
+| `fuzz-one` | `quicraft_fuzz` | the one target `FUZZ_TARGET` of `FUZZ_PKG`, for `FUZZ_TIME` |
 | `ci-fuzz-seeds` | `quicraft_fuzz` | `-run=Fuzz` over `./...`: seeds and committed corpus only |
 | `ci-fuzz-mutation` | `quicraft_fuzz` | a fixed execution count per target, over the packages in `FUZZ_MUT_PKGS` |
 
@@ -343,6 +353,9 @@ meet the per-package coverage floor. `GO_TEST_PKGS=./pkg/seal` narrows `test`,
 | `ci-full` | `ci`, then `ci-modules`, `ci-cross`, `ci-errfs`, `ci-nextwire`, `ci-fuzz-seeds`, `ci-fuzz-mutation`, `ci-integration`, `ci-netfault`, `build-fips`, `verify-fips`, `verify-fips-exempt`. Run it before opening a pull request. It does not run `test-upgrade` or `ci-fault-linearizability`. |
 | `ci-modules` | `go build` and `go vet` (also with `-tags=benchmark`) in every `go.mod` directory except `tools/`, and `go test` in the nested ones, with `GOWORK=off` |
 | `ci-cross` | `go build` and `go vet` in the same modules for each of `CROSS_PLATFORMS`: linux/arm64, linux/386, windows/amd64, darwin/arm64, freebsd/amd64 |
+| `build-fips` | `go build ./...` under the Go Cryptographic Module, with and without the `fips` tag |
+| `verify-fips` | `go test -tags fips` under `GODEBUG=fips140=only`, over every package outside `pkg/internal/transport/revocation/` |
+| `verify-fips-exempt` | the tests of `pkg/internal/transport/revocation/` under `GODEBUG=fips140=on` |
 | `remote-<target>` | `<target>` on `REMOTE_HOST` |
 | `remote-tools` | installs the remote host's scanners |
 
@@ -353,14 +366,16 @@ meet the per-package coverage floor. `GO_TEST_PKGS=./pkg/seal` narrows `test`,
 | `fmt` | fails if `gofmt -l .` lists anything |
 | `vet` | `go vet ./...` |
 | `lint` | `check-lint-toolchain`, `fmt`, `go vet`, then `golangci-lint run --build-tags benchmark` in the same modules as `ci-modules` with the root's config |
+| `check-tool-versions` | `check-lint-toolchain`, then fails if a `golangci-lint` pin in `.github`, the devcontainer or the Makefile differs from `GOLANGCI_VERSION` |
 | `lint-gates` | `actionlint`, then `api-check` |
 | `actionlint` | the pinned actionlint, with `shellcheck`, over `.github/workflows/`; `code-review.yml` is checked without `shellcheck` |
-| `api-check` | the exported API of every public package (root module and `contrib/dragonboat`) against the last `v*` tag with the pinned `apidiff`; from v1.0.0 an incompatible change fails unless `VERSION` is a new major, or the change is approved and `VERSION` and the tag are pre-releases up to v1.1.0 ([compatibility/engineering.md](../compatibility/engineering.md#exported-api-gate)) |
+| `api-check` | the exported API of every public package (root module and `contrib/dragonboat`) against the last release or candidate tag (an `-alpha` tag only when there is neither; `API_BASE` overrides it) with the pinned `apidiff`; an incompatible change is printed and passes while `VERSION` and the tag are both pre-releases up to v1.1.0, the first stable version, and against a tag of major 0 whatever `VERSION` is; otherwise it fails unless `VERSION` is a new major or the change is approved against that tag ([compatibility/engineering.md](../compatibility/engineering.md#exported-api-gate)) |
 | `no-mutants` | fails if `if false {`, `MUTANT` or `MUTATION` appears in non-test Go under `pkg/`, `test/`, `contrib/` |
 | `security` | `gosec`, `vuln` (govulncheck), `modverify` (`go mod verify`), `trivy` (filesystem scan) |
 | `trivy-image`, `nancy`, `security-sarif` | opt-in scans outside `ci` |
 | `integration-test-sbom` | the release SBOM tests, then the release SBOM generator on the checkout |
 | `deps-check` | every module's direct dependencies: fails when a newer release is at least 7 days old, or when a version in use has a known vulnerability |
+| `deps-bump` | moves each outdated requirement `deps-check` fails to its latest version, and any other vulnerable requirement to the highest fixed version its advisories name, or leaves it when an earlier upgrade already moved it to that version or past it. One advisory without a published fix stops the vulnerability upgrade of its module, so run `deps-check` again afterwards for what remains |
 
 ### Docker
 

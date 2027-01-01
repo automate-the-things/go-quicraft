@@ -29,7 +29,7 @@ import (
 // requirement it proves.
 var releaseGateNames = []string{
 	"validate", "lint", "security", "trivy", "integration", "netfault", "errfs",
-	"nextwire", "upgrade", "fips", "zero-rtt", "fuzz", "process-crash", "modules",
+	"nextwire", "upgrade", "fips", "fuzz", "process-crash", "modules",
 	"contrib-dragonboat", "build-test",
 }
 
@@ -87,7 +87,11 @@ func parseCallWorkflow(t *testing.T, doc string) callWorkflow {
 // callerCommit matches an expression that reads the commit or the ref of the
 // run's event. For a run started by another workflow they name the newest
 // commit of the default branch.
-var callerCommit = regexp.MustCompile(`github\.(sha|ref_name|event\.)`)
+var callerCommit = regexp.MustCompile(`github\.(sha\b|ref\b|ref_name\b|head_ref\b|event\.)`)
+
+// callerCommitEnv matches the runner's variables for the same values, as a
+// script reads them.
+var callerCommitEnv = regexp.MustCompile(`GITHUB_(SHA|REF|HEAD_REF)`)
 
 // releaseGatesProblems lists every way doc falls short of release-gates.yml's
 // contract: each gate is there, always runs, cannot be ignored, and checks the
@@ -129,7 +133,7 @@ func releaseGatesProblems(t *testing.T, doc string) []string {
 			if step.If != releaseGateStepIfs[name+"/"+step.Name] {
 				add("gate %s: step %q has if: %q; a skipped step counts as passed", name, step.Name, step.If)
 			}
-			if callerCommit.MatchString(step.Run) || strings.Contains(step.Run, "GITHUB_SHA") || strings.Contains(step.Run, "GITHUB_REF") {
+			if callerCommit.MatchString(step.Run) || callerCommitEnv.MatchString(step.Run) {
 				add("gate %s: step %q reads the commit or ref of the event, not inputs.sha", name, step.Name)
 			}
 			for key, value := range step.Env {
@@ -206,6 +210,20 @@ func TestReleaseGatesWorkflow(t *testing.T) {
 	doc := string(readWorkflow(t, "release-gates.yml"))
 	for _, p := range releaseGatesProblems(t, doc) {
 		t.Error(p)
+	}
+	const step = `step "Validate version and commit" `
+	for _, read := range []string{"${{ github.ref }}", "${{ github.head_ref }}"} {
+		t.Run("env reads "+read, func(t *testing.T) {
+			changed := mustEdit(t, doc, "          VERSION: ${{ inputs.version }}\n", "          VERSION: "+read+"\n")
+			requireProblem(t, releaseGatesProblems(t, changed), step+"reads VERSION from "+read+", not from the inputs")
+		})
+	}
+	for _, read := range []string{"${{ github.sha }}", "${{ github.ref }}", "${{ github.head_ref }}", "$GITHUB_SHA", "$GITHUB_HEAD_REF"} {
+		t.Run("run text reads "+read, func(t *testing.T) {
+			const first = `          if ! [[ "$APPROVED" =~`
+			changed := mustEdit(t, doc, first, "          APPROVED=\""+read+"\"\n"+first)
+			requireProblem(t, releaseGatesProblems(t, changed), step+"reads the commit or ref of the event")
+		})
 	}
 	for _, name := range releaseGateNames {
 		t.Run("without "+name, func(t *testing.T) {

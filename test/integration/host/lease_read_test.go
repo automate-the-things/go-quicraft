@@ -36,7 +36,8 @@ import (
 // Typed Errors for LeaseRead Tests
 // ---------------------------------------------------------------------------
 
-// StaleReadError is returned when a read observes a value older than one already observed.
+// StaleReadError is returned when a read observes a value older than one already observed,
+// or no value for a key already committed.
 type StaleReadError struct {
 	ReaderID int
 	Key      string
@@ -175,8 +176,8 @@ func TestHostAPI_LeaseRead_MonotonicReadsAfterLeaderFailover(t *testing.T) {
 		}
 		successCount++
 
-		// Once we have multiple successful reads returning the expected
-		// value, the lease is established and reads are stable.
+		// Stop after at least five successful reads, once one of them has
+		// returned the expected value.
 		if successCount >= 5 && lastObserved == lastVal {
 			break
 		}
@@ -193,7 +194,7 @@ func TestHostAPI_LeaseRead_MonotonicReadsAfterLeaderFailover(t *testing.T) {
 		successCount, retryCount, lastObserved)
 
 	// After stabilization, verify all entries are readable through
-	// the new leader.
+	// the current leader.
 	for i := range numEntries {
 		key := fmt.Sprintf("failover-key-%03d", i)
 		expectedVal := fmt.Sprintf("failover-val-%03d", i)
@@ -218,7 +219,7 @@ func TestHostAPI_LeaseRead_MonotonicReadsAfterLeaderFailover(t *testing.T) {
 // configured). The test runs for 5 seconds and then verifies:
 //   - All reads returned monotonically non-decreasing values per key.
 //   - No stale reads were observed across any reader goroutine.
-//   - After all writers complete, final reads match the last written values.
+//   - After all writers complete, final reads are at or past the last committed write.
 func TestHostAPI_LeaseRead_ConcurrentWritersAndReaders(t *testing.T) {
 	cluster := newTestCluster(t, 3)
 	t.Cleanup(func() { cluster.close() })
@@ -293,8 +294,8 @@ func TestHostAPI_LeaseRead_ConcurrentWritersAndReaders(t *testing.T) {
 				totalWrites.Add(1)
 
 				// Update the max written tracker before publishing the key as
-				// written, so a reader that sees keyWritten also sees a
-				// maxWritten it can compare the read value against.
+				// written, so a reader that sees keyWritten also sees the
+				// maxWritten it reports when the read value is empty.
 				for {
 					cur := maxWritten[keyIdx].Load()
 					newVal := int64(seq)
@@ -331,8 +332,8 @@ func TestHostAPI_LeaseRead_ConcurrentWritersAndReaders(t *testing.T) {
 
 					result, rErr := tryReadFromLeader(cluster, shardID, key, 3*time.Second)
 					if rErr != nil {
-						// Retriable errors are expected during normal
-						// operation under load; skip and retry.
+						// Read errors are expected during normal operation
+						// under load; skip any of them and retry.
 						continue
 					}
 					val, valOK := result.(string)

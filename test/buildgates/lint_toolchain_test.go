@@ -91,10 +91,11 @@ func runGuard(t *testing.T, toolsBin string, extraEnv ...string) (string, bool) 
 	return string(out), err == nil
 }
 
-// moduleGoDirective returns the `go` directive from go.mod, which is the floor
-// the guard compares an analyser's build toolchain against.
+// goDirective matches the `go` directive line of a go.mod.
 var goDirective = regexp.MustCompile(`(?m)^go\s+(\S+)`)
 
+// moduleGoDirective returns the `go` directive from go.mod, which is the floor
+// the guard compares an analyser's build toolchain against.
 func moduleGoDirective(t *testing.T) string {
 	t.Helper()
 

@@ -22,8 +22,8 @@ import (
 )
 
 // smWrapper is the internal interface that all three state machine wrapper
-// types implement. The type switch happens once at construction time,
-// eliminating interface dispatch on the hot path.
+// types implement. The type switch happens once at construction time, so the
+// hot path does not repeat it; calls are dispatched through this interface.
 type smWrapper interface {
 	Open(ctx context.Context, initialDir string, stopper <-chan struct{}) (uint64, error)
 	Update(ctx context.Context, entries []sm.Entry, results []sm.Result) error
