@@ -35,6 +35,16 @@ const (
 // condition holds.
 const autoSnapWaitBound = 2 * time.Minute
 
+// autoSnapCloseMargin is the part of the test binary's time limit that the
+// waits leave for the close of the host.
+const autoSnapCloseMargin = 30 * time.Second
+
+// autoSnapDeadline returns when a wait that starts at now ends. binary is the
+// time limit of the test binary, which has one only if limited is true.
+func autoSnapDeadline(now, binary time.Time, limited bool) time.Time {
+	return now.Add(autoSnapWaitBound)
+}
+
 // autoSnapSM is a key/value state machine that counts SaveSnapshot calls and
 // records the applied index each one captured. Every command is "key=value".
 type autoSnapSM struct {
@@ -228,6 +238,31 @@ func settleAutoSnap(t *testing.T, h *Host, s *autoSnapSM, minSaves int) []uint64
 // TestAutoSnapshot_TriggersAtSnapshotEntries checks (a): fewer than
 // SnapshotEntries applied entries take no snapshot; SnapshotEntries more take
 // one on their own, with no RequestSnapshot call.
+// TestAutoSnapDeadline_EndsBeforeTheTestBinary checks that a wait ends at its
+// own bound or autoSnapCloseMargin before the limit of the test binary,
+// whichever is first, so that a slow host ends the test with its own message
+// and not with the stack dump of the binary's time limit.
+func TestAutoSnapDeadline_EndsBeforeTheTestBinary(t *testing.T) {
+	now := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name    string
+		binary  time.Time
+		limited bool
+		want    time.Time
+	}{
+		{"no limit", time.Time{}, false, now.Add(autoSnapWaitBound)},
+		{"limit an hour away", now.Add(time.Hour), true, now.Add(autoSnapWaitBound)},
+		{"limit a minute away", now.Add(time.Minute), true, now.Add(time.Minute - autoSnapCloseMargin)},
+		{"limit nearer than the margin", now.Add(autoSnapCloseMargin / 2), true, now.Add(-autoSnapCloseMargin / 2)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := autoSnapDeadline(now, tc.binary, tc.limited); !got.Equal(tc.want) {
+				t.Errorf("the wait ends %v after its start, want %v", got.Sub(now), tc.want.Sub(now))
+			}
+		})
+	}
+}
+
 func TestAutoSnapshot_TriggersAtSnapshotEntries(t *testing.T) {
 	s := &autoSnapSM{}
 	h := startAutoSnapHost(t, t.TempDir(), t.TempDir(), s, autoSnapEntries)
