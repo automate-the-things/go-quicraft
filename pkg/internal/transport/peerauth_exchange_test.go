@@ -20,9 +20,11 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -260,9 +262,21 @@ func runOn(t *testing.T, dialConn, acceptConn *quic.Conn, dial, accept exchangeS
 	return dialErr, <-done
 }
 
-// rawPeer is an end without a hook: it opens or accepts the first stream, runs
-// script on it, and then keeps the connection until the other end closes it.
+// rawPeer is an end without a hook: it runs script on the first stream, and
+// then keeps the connection until the other end closes it.
 func rawPeer(dialer bool, script func(s *quic.Stream) error) exchangeSide {
+	return func(ctx context.Context, conn *quic.Conn) error {
+		if err := scripted(dialer, script)(ctx, conn); err != nil {
+			return err
+		}
+		<-conn.Context().Done()
+		return nil
+	}
+}
+
+// scripted is an end without a hook that is over once script has run on the
+// first stream, which it opens or accepts.
+func scripted(dialer bool, script func(s *quic.Stream) error) exchangeSide {
 	return func(ctx context.Context, conn *quic.Conn) error {
 		open := conn.AcceptStream
 		if dialer {
@@ -272,11 +286,7 @@ func rawPeer(dialer bool, script func(s *quic.Stream) error) exchangeSide {
 		if err != nil {
 			return err
 		}
-		if err := script(s); err != nil {
-			return err
-		}
-		<-conn.Context().Done()
-		return nil
+		return script(s)
 	}
 }
 
@@ -1162,6 +1172,187 @@ func wantRedactedClose(t *testing.T, err error) {
 
 // strangers returns two nodes whose hooks refuse each other, the hook of the
 // first, and the error of its dial to the second.
+// exchangeVersion is one version of the exchange: a real end whose hook accepts
+// every peer, and the frames of such an end written and read by hand.
+type exchangeVersion struct {
+	name   string
+	real   func(dialer bool) exchangeSide
+	frames func(s *quic.Stream, dialer bool) error
+}
+
+func exchangeVersions() []exchangeVersion {
+	proves := hookFunc{
+		prove:  func(context.Context, []byte) ([]byte, error) { return []byte("p"), nil },
+		verify: func(context.Context, []*x509.Certificate, []byte, []byte) error { return nil },
+	}
+	authenticates := fixedAuthenticator{request: []byte("r"), authenticator: []byte("a")}
+	return []exchangeVersion{
+		{
+			name: "version 1",
+			real: func(dialer bool) exchangeSide { return hooked(proves, dialer) },
+			frames: func(s *quic.Stream, dialer bool) error {
+				if !dialer {
+					if _, err := readPeerProofFrame(s, DefaultWireWindow()); err != nil {
+						return err
+					}
+					return writePeerProofFrame(s, DefaultWireWindow(), []byte("p"))
+				}
+				if err := writePeerProofFrame(s, DefaultWireWindow(), []byte("p")); err != nil {
+					return err
+				}
+				_, err := readPeerProofFrame(s, DefaultWireWindow())
+				return err
+			},
+		},
+		{
+			name: "version 2",
+			real: func(dialer bool) exchangeSide { return authenticated(authenticates, dialer) },
+			frames: func(s *quic.Stream, dialer bool) error {
+				if !dialer {
+					if _, err := receiveRequest(s); err != nil {
+						return err
+					}
+					if err := sendRequest(s, []byte("r")); err != nil {
+						return err
+					}
+					if _, err := receiveAuthenticator(s); err != nil {
+						return err
+					}
+					return sendAuthenticator(s, []byte("a"))
+				}
+				if err := sendRequest(s, []byte("r")); err != nil {
+					return err
+				}
+				if _, err := receiveRequest(s); err != nil {
+					return err
+				}
+				if err := sendAuthenticator(s, []byte("a")); err != nil {
+					return err
+				}
+				_, err := receiveAuthenticator(s)
+				return err
+			},
+		},
+	}
+}
+
+// eachExchangeEnd runs test once for each end of each version.
+func eachExchangeEnd(t *testing.T, test func(t *testing.T, v exchangeVersion, dialer bool)) {
+	t.Helper()
+	for _, v := range exchangeVersions() {
+		for _, dialer := range []bool{true, false} {
+			t.Run(v.name+"/"+sideName(dialer), func(t *testing.T) { test(t, v, dialer) })
+		}
+	}
+}
+
+// connWithStreamLimit returns both ends of one connection on which each end
+// may have limit streams open at a time.
+func connWithStreamLimit(t *testing.T, limit int64) (dialConn, acceptConn *quic.Conn) {
+	t.Helper()
+	pair, err := buildMTLSTLS(testMTLSConfig(t), nil)
+	if err != nil {
+		t.Fatalf("buildMTLSTLS: %v", err)
+	}
+	conf := &quic.Config{HandshakeIdleTimeout: peerProofTestDeadline, MaxIncomingStreams: limit}
+	ln, err := quic.ListenAddr("127.0.0.1:0", pair.server, conf)
+	if err != nil {
+		t.Fatalf("quic.ListenAddr: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	ctx, cancel := context.WithTimeout(context.Background(), peerProofTestDeadline)
+	defer cancel()
+	dialConn, err = quic.DialAddr(ctx, ln.Addr().String(), pair.client.Clone(), conf)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(func() { _ = dialConn.CloseWithError(0, "") })
+	acceptConn, err = ln.Accept(ctx)
+	if err != nil {
+		t.Fatalf("accept: %v", err)
+	}
+	t.Cleanup(func() { _ = acceptConn.CloseWithError(0, "") })
+	return dialConn, acceptConn
+}
+
+// TestPeerExchange_StreamLeavesTheLimit: once the exchange has passed, each end
+// can open every stream the other end's limit allows it. The proof stream is
+// the dialer's, so it holds a place until the acceptor is done with it in both
+// directions.
+func TestPeerExchange_StreamLeavesTheLimit(t *testing.T) {
+	const limit = 2
+	eachExchangeEnd(t, func(t *testing.T, v exchangeVersion, dialer bool) {
+		dialConn, acceptConn := connWithStreamLimit(t, limit)
+		dErr, aErr := runOn(t, dialConn, acceptConn, v.real(true), v.real(false))
+		if dErr != nil || aErr != nil {
+			t.Fatalf("dialer %v, acceptor %v", dErr, aErr)
+		}
+		conn := acceptConn
+		if dialer {
+			conn = dialConn
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		for i := range limit {
+			if _, err := conn.OpenStreamSync(ctx); err != nil {
+				t.Fatalf("open stream %d of %d after the exchange: %v", i+1, limit, err)
+			}
+		}
+	})
+}
+
+// TestPeerExchange_BytesAfterTheLastFrameRefused: each end closes its side of
+// the stream and then reads the other side to its end, so what follows the last
+// frame is seen, and is a malformed exchange.
+func TestPeerExchange_BytesAfterTheLastFrameRefused(t *testing.T) {
+	eachExchangeEnd(t, func(t *testing.T, v exchangeVersion, dialer bool) {
+		peer := scripted(!dialer, func(s *quic.Stream) error {
+			if err := v.frames(s, !dialer); err != nil {
+				return err
+			}
+			// The end under test has closed its side before this returns.
+			if rest, err := io.ReadAll(s); err != nil || len(rest) != 0 {
+				return fmt.Errorf("read the end of the stream: %d bytes, %w", len(rest), err)
+			}
+			if _, err := s.Write([]byte{0}); err != nil {
+				return err
+			}
+			return s.Close()
+		})
+		wantReason(t, sideName(dialer), runSide(t, dialer, v.real(dialer), peer), PeerVerificationNoProof)
+	})
+}
+
+// TestPeerExchange_PeerThatOnlyClosesPasses: a peer of a build that closes its
+// side after the last frame and reads no further passes.
+func TestPeerExchange_PeerThatOnlyClosesPasses(t *testing.T) {
+	eachExchangeEnd(t, func(t *testing.T, v exchangeVersion, dialer bool) {
+		peer := scripted(!dialer, func(s *quic.Stream) error {
+			if err := v.frames(s, !dialer); err != nil {
+				return err
+			}
+			return s.Close()
+		})
+		if err := runSide(t, dialer, v.real(dialer), peer); err != nil {
+			t.Fatalf("%s: %v", sideName(dialer), err)
+		}
+	})
+}
+
+// TestPeerExchange_StreamNeverEndedTimesOut: the wait for the peer's end of the
+// stream is part of the exchange and ends with it.
+func TestPeerExchange_StreamNeverEndedTimesOut(t *testing.T) {
+	eachExchangeEnd(t, func(t *testing.T, v exchangeVersion, dialer bool) {
+		side := func(ctx context.Context, conn *quic.Conn) error {
+			ctx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+			defer cancel()
+			return v.real(dialer)(ctx, conn)
+		}
+		peer := scripted(!dialer, func(s *quic.Stream) error { return v.frames(s, !dialer) })
+		wantReason(t, sideName(dialer), runSide(t, dialer, side, peer), PeerVerificationTimedOut)
+	})
+}
+
 func strangers(t *testing.T) (hook *testAuthenticator, d, a *peerNode, err error) {
 	t.Helper()
 	mtls := testMTLSConfig(t)
