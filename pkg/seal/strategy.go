@@ -315,11 +315,10 @@ type SealedRootKey struct {
 
 	// StateMAC authenticates this blob's METADATA under the root key it
 	// describes. It is the MAC Parameters names, and HMAC-SHA256 without
-	// Parameters, over a canonical, length-prefixed encoding
-	// of a MAC-format version byte, Strategy, Version, the barrier's
-	// BarrierConfig.DeploymentID, Epoch, LoadGeneration, Salt, KnownEpochs,
-	// HKDFVersion, Algorithm, Ciphertext, Metadata, Nonce, HardwarePayload and,
-	// for HKDFV3, Parameters,
+	// Parameters, over a canonical, length-prefixed encoding of a MAC-format
+	// version byte, Strategy, Version, the barrier's BarrierConfig.DeploymentID,
+	// Epoch, LoadGeneration, Salt, KnownEpochs, HKDFVersion, Algorithm,
+	// Ciphertext, Metadata, Nonce, HardwarePayload and, for HKDFV3, Parameters,
 	// keyed by a key HKDF'd from the root key; see sealedStateMAC.
 	//
 	// It exists because the wrapping AEAD covers only Ciphertext — its AAD is
