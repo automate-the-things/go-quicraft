@@ -364,6 +364,9 @@ func (h *Host) planRelocate(shardID, replicaID uint64, dataDir string) (*relocat
 		// record of it means the host was opened on another log (an empty
 		// or a foreign WALDir): refuse rather than answer "Unchanged", since
 		// the start would run the replica without its log.
+		if err := p.refuseTooManyLinks(p.newReplicaDir); err != nil {
+			return nil, RelocateResult{}, true, err
+		}
 		snapDir, found, scanErr := replicaSnapshotOnDisk(p.newReplicaDir)
 		if scanErr != nil {
 			return nil, RelocateResult{}, true, p.refuse("scan the new tree for snapshots", p.newReplicaDir, scanErr)
@@ -414,11 +417,28 @@ func (h *Host) planRelocate(shardID, replicaID uint64, dataDir string) (*relocat
 	return p, result, false, nil
 }
 
-// checkRelocateTrees refuses a new root that is missing or not a directory,
-// and a new tree that would not outlive the removal of an old directory.
-// newSnapshotDir is where the recorded snapshot must lie in the new tree, ""
-// without one.
+// refuseTooManyLinks refuses new paths that lookupDirectories refuses for their
+// links: more than maxRelocateLinks, or a cycle. It comes before the first
+// lookup by the operating system, whose own limit gives another error. Any
+// other failure is left to the lookups that follow, which name their step.
+func (p *relocatePlan) refuseTooManyLinks(paths ...string) error {
+	for _, path := range paths {
+		if _, _, _, err := lookupDirectories(path); errors.Is(err, ErrInvalidOperation) {
+			return p.refuse("follow the links of the new path", path, err)
+		}
+	}
+	return nil
+}
+
+// checkRelocateTrees refuses a new path with too many links, a new root that is
+// missing or not a directory, and a new tree that would not outlive the removal
+// of an old directory. newSnapshotDir is where the recorded snapshot must lie in
+// the new tree, "" without one.
 func (h *Host) checkRelocateTrees(p *relocatePlan, newRoot, newSnapshotDir string) error {
+	live := p.livePaths(newSnapshotDir)
+	if err := p.refuseTooManyLinks(append([]string{newRoot}, live...)...); err != nil {
+		return err
+	}
 	if info, err := h.snapshotFsys().Stat(newRoot); err != nil {
 		return p.refuse("stat new directory", newRoot, err)
 	} else if !info.IsDir() {
@@ -440,7 +460,6 @@ func (h *Host) checkRelocateTrees(p *relocatePlan, newRoot, newSnapshotDir strin
 			return nil
 		}
 	}
-	live := p.livePaths(newSnapshotDir)
 	if err := h.checkOldRoot(p, p.oldRoot(), oldTree, newRoot, newTree, live); err != nil || !p.hasBoot {
 		return err
 	}
