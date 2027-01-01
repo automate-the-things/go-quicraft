@@ -289,20 +289,8 @@ func writeWALFormat(filesystem FS, dir string, blockSize int, noSync bool) error
 	binary.LittleEndian.PutUint32(buf[8:12], walFormatVersion)
 	binary.LittleEndian.PutUint32(buf[12:16], uint32(blockSize))
 
-	tmp := filepath.Join(dir, walFormatTempFilename)
-	if err := writeMarkerTemp(filesystem, tmp, buf, noSync); err != nil {
-		removeMarkerTemp(filesystem, tmp)
-		return err
-	}
-	if err := filesystem.Rename(tmp, filepath.Join(dir, walFormatFilename)); err != nil {
-		removeMarkerTemp(filesystem, tmp)
-		return err
-	}
-	if noSync {
-		return nil
-	}
-	// The rename is durable only once the directory it published into is.
-	return syncDirFS(filesystem, dir)
+	_, err := publishFile(filesystem, dir, walFormatFilename, walFormatTempFilename, buf, noSync)
+	return err
 }
 
 // writeMarkerTemp fills the temporary marker file and leaves its contents

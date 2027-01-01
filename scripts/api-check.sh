@@ -34,9 +34,17 @@ check_version() {
 }
 
 [ -f VERSION ] || fail "no VERSION file"
-version=$(cat VERSION)
+version=$(cat VERSION) || fail "cannot read VERSION"
 version=${version#v}
 check_version "VERSION '$version'" "$version"
+# The substitution above drops NUL bytes and every newline at the end, so the
+# file itself is read for what is in it beside the version: one newline or
+# nothing.
+rest=$(LC_ALL=C tr -d '0-9A-Za-z.+-' <VERSION | od -An -v -tx1 | tr -d ' \n')
+case $rest in
+'' | 0a) ;;
+*) fail "VERSION is not one line: it holds a NUL byte or more than one newline" ;;
+esac
 
 base=${API_BASE:-}
 if [ -z "$base" ]; then
@@ -52,8 +60,12 @@ if [ -z "$base" ]; then
 	echo "api-check: no release tag (v*) is reachable from HEAD; there is no released API to compare against"
 	exit 0
 fi
-git rev-parse -q --verify "$base^{commit}" >/dev/null 2>&1 || fail "base $base is not a commit"
 check_version "base '$base'" "${base#v}"
+# Only a tag is a released API. show-ref takes the exact ref name, where
+# rev-parse would also find a branch.
+base_ref=refs/tags/$base
+git show-ref --verify --quiet "$base_ref" || fail "base $base is not a tag"
+git rev-parse -q --verify "$base_ref^{commit}" >/dev/null 2>&1 || fail "base $base is not the tag of a commit"
 
 base_major=${base#v}
 base_major=${base_major%%.*}
@@ -70,7 +82,7 @@ else
 fi
 
 mkdir "$tmp/base"
-git archive --format=tar "$base" | tar -x -C "$tmp/base" || fail "cannot extract $base"
+git archive --format=tar "$base_ref" | tar -x -C "$tmp/base" || fail "cannot extract $base"
 
 # public_packages lists the module's public packages, one import path a line.
 # It returns non-zero when go list fails. The explicit return is needed: set -e

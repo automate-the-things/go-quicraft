@@ -140,7 +140,8 @@ func TestSetupRecords(t *testing.T) {
 		s.(*hwStrategy).hwEnc = newLyingAADEncryptor(t)
 	}
 
-	algorithm := DefaultBarrierConfig(1).Algorithm.String()
+	// DefaultBarrierConfig leaves the algorithm unset; the record names the one in use.
+	algorithm := AlgAES256GCM.String()
 	probe := probeRecord((&AADBindingProbeError{Stage: "decrypt-wrong-aad", Err: ErrAADProbeNotBound}).Error())
 	hardware := func(message string, binding ContextBinding) string {
 		return wantRecord(slog.LevelInfo, message, "epoch", uint64(1), "context_binding", binding.String())

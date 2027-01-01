@@ -22,9 +22,15 @@ import (
 	"github.com/jeremyhahn/go-quicraft/pkg/seal"
 )
 
-// newTestSealStrategy returns a passphrase sealing strategy with the cheapest
-// KDF this build supports. See the !fips variant of this file: Argon2id is not
-// compiled into a -tags fips build, so tests seal with PBKDF2-SHA256 there.
+// chachaCompiledIn reports whether this build contains ChaCha20-Poly1305. It
+// comes from the build tag, not from the seal package, so a cipher missing from
+// that package's registry is a failure and not an expected refusal.
+const chachaCompiledIn = false
+
+// newTestSealStrategy returns a passphrase sealing strategy with a low-cost
+// KDF setting, below the production floor of 100,000 iterations. See the !fips
+// variant of this file: Argon2id is not compiled into a -tags fips build, so
+// tests seal with PBKDF2-SHA256 there.
 // Callers must have enabled seal.AllowWeakKDFParams.
 func newTestSealStrategy(passphrase []byte) (*seal.SoftwareStrategy, error) {
 	return seal.NewSoftwareStrategyFIPS(context.Background(), passphrase, 1000)

@@ -82,11 +82,11 @@ check("github.server_url != 'https://github.com'" in pi and "RELEASE_RUNNER" not
       "C7 publish-images runs off github.com only")
 
 # ---- ci-image-cache.sh v5 ---------------------------------------------------
-check(CACHE.startswith("#!/usr/bin/env bash\n# ci-image-cache.sh v11 "), "S1 the script is v11")
+check(CACHE.startswith("#!/usr/bin/env bash\n# ci-image-cache.sh v18 "), "S1 the script is v18")
 check('https://github.com) ghcr "$@" ;;' in CACHE, "S2 github.com takes the ghcr.io path")
 # v6: the github.com path is content_hash, ghcr_digest and ghcr.
 g = CACHE[CACHE.index("content_hash() {"):CACHE.index("\n}\n", CACHE.index("ghcr() {"))]
-check('docker pull -q "ghcr.io/$path@$digest"' in g, "S3 pull pulls by digest")
+check('pull_image "ghcr.io/$path@$digest"' in g, "S3 pull pulls by digest")
 check("make docker-build" not in g.split("publish)")[0], "S4 pull never builds")
 check("--password-stdin" in g and "-K -" in g, "S5 the token reaches docker and curl on stdin")
 check(not re.search(r"(-u|--user|-p|--password)\s+\"?\$\{?GHCR_TOKEN", g) and "Bearer $tok\"" not in g.replace("Bearer %s", ""),

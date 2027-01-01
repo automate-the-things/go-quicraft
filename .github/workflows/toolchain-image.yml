@@ -38,7 +38,7 @@ on:
   push:
     branches: [main]
     # A push that changes documentation only starts no run
-    # (2026-12-26). The same rule as ci.yml's DOCS_ONLY_PATTERN;
+    # (2026-12-26). The same rule as ci.yml's DOCS_PUSH_PATTERN;
     # testdata/ci-docs-push-tests.py compares the two.
     paths-ignore: ['**.md', 'docs/**']
   workflow_dispatch:

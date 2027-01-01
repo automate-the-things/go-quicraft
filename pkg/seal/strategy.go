@@ -287,22 +287,20 @@ type SealedRootKey struct {
 	HKDFVersion HKDFVersion `json:"hkdf_version,omitempty"`
 
 	// Algorithm records the data-path AEAD this deployment's epoch DEKs were
-	// derived for and encrypted with. Stamped by Initialize from
-	// BarrierConfig.Algorithm; SetSealedRootKey rejects a blob whose Algorithm
-	// disagrees with the barrier's configuration (AlgorithmMismatchError).
+	// derived for and encrypted with. Stamped by Initialize; a barrier with no
+	// configured algorithm follows it, and SetSealedRootKey rejects a blob whose
+	// Algorithm disagrees with a configured one (AlgorithmMismatchError).
 	//
 	// It is recorded because the algorithm is NOT recoverable from the data:
 	// it is an HKDF domain separator, and Decrypt selects
 	// the AEAD by EPOCH rather than from the ciphertext header's algID. Without
-	// this field, a data directory restored onto a host whose CPU makes
-	// SelectOptimalAlgorithm choose differently reads back as ErrDecryptionFailed
-	// with nothing on disk naming the algorithm that would work.
+	// this field, a barrier configured for another algorithm reads the data back
+	// as ErrDecryptionFailed with nothing on disk naming the one that would work.
 	//
 	// A zero value means "unrecorded" — a blob written before this field
-	// existed. It loads without complaint under whatever algorithm the barrier
-	// is configured with, which is exactly the pre-existing behavior; such a
-	// deployment keeps carrying the original risk and should pin
-	// BarrierConfig.Algorithm explicitly rather than rely on auto-selection.
+	// existed. It loads under the algorithm the barrier is configured with. A
+	// barrier with none configured refuses it with ErrUnsupportedAlgorithm,
+	// unless Strategy is StrategyNone: that marker never records one.
 	Algorithm SymmetricAlgorithm `json:"algorithm,omitempty"`
 
 	// StateMAC authenticates this blob's METADATA under the root key it

@@ -1673,8 +1673,9 @@ func (o netFaultObserver) HandleMessage(batch proto.MessageBatch, peer PeerAuth)
 	return o.MessageHandler.HandleMessage(batch, peer)
 }
 
-// netFaultKey hashes what the wire carries of m, so the sender and the
-// receiver of one message compute the same key. Origin never crosses the
+// netFaultKey hashes what the wire carries of m. Only the sending side uses it:
+// offer files the identity of a queued message under this key, and take finds it
+// again when the queue's worker takes the message. Origin never crosses the
 // wire and is left out.
 func netFaultKey(m *proto.Message) uint64 {
 	h := fnv.New64a()

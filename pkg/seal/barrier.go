@@ -144,10 +144,9 @@ const (
 // authentication (ErrDecryptionFailed). The embedded algID exists for
 // nonce-sizing and forensic/diagnostic purposes, not for runtime negotiation.
 // Because that one algorithm is a property of the DATA and not of the host,
-// Initialize records it in SealedRootKey.Algorithm and SetSealedRootKey refuses
-// a blob that disagrees with BarrierConfig.Algorithm, so a data directory moved
-// to a host whose CPU would auto-select differently is rejected by name rather
-// than read back as ErrDecryptionFailed on every record.
+// Initialize records it in SealedRootKey.Algorithm. A barrier with no configured
+// algorithm follows that record, and SetSealedRootKey refuses a blob that
+// disagrees with a configured one.
 //
 // Wire format (v2):
 //
@@ -265,11 +264,14 @@ type Barrier struct {
 	// via BarrierConfig.AEADProvider.
 	aeadProvider AEADProvider
 
-	// maxPlaintext is the configured algorithm's single-invocation plaintext
-	// ceiling, resolved once at construction because the algorithm is fixed for
-	// the barrier's lifetime (SetSealedRootKey refuses a blob that disagrees
-	// with it). It exists as a field rather than a call per Encrypt so the bound
-	// is one named value at the single place that enforces it; see
+	// algorithm is the AEAD in force: BarrierConfig.Algorithm, or when that is
+	// unset AES-256-GCM until a sealed root key is loaded and then the one it
+	// records. Guarded by mu.
+	algorithm SymmetricAlgorithm
+
+	// maxPlaintext is algorithm's single-invocation plaintext ceiling, set
+	// together with it. It exists as a field rather than a call per Encrypt so
+	// the bound is one named value at the single place that enforces it; see
 	// SymmetricAlgorithm.MaxPlaintextSize for why a bound is required at all.
 	maxPlaintext uint64
 
@@ -515,7 +517,8 @@ type EpochBarrier = Barrier
 // derivation, ensuring cryptographic isolation between clusters. Two clusters
 // with identical root keys but different deployment IDs produce independent DEKs.
 //
-// The config.Algorithm selects the symmetric encryption algorithm. Both AEAD
+// The config.Algorithm selects the symmetric encryption algorithm; unset follows
+// the sealed root key (see BarrierConfig.Algorithm). Both AEAD
 // safety trackers (InvocationCounter and NonceTracker) are initialized from config.
 //
 // It returns the error from BarrierConfig.Validate when the configuration is
@@ -569,6 +572,11 @@ func NewBarrier(config BarrierConfig) (*Barrier, error) {
 		ap = NewSoftwareAEADProvider()
 	}
 
+	alg := config.Algorithm
+	if alg == 0 {
+		alg = SelectOptimalAlgorithm(false)
+	}
+
 	return &Barrier{
 		config:         config,
 		state:          barrierUninitialized,
@@ -581,7 +589,8 @@ func NewBarrier(config BarrierConfig) (*Barrier, error) {
 		invocations:    ic,
 		nonceTracker:   nt,
 		aeadProvider:   ap,
-		maxPlaintext:   config.Algorithm.MaxPlaintextSize(),
+		algorithm:      alg,
+		maxPlaintext:   alg.MaxPlaintextSize(),
 		timeNow:        time.Now,
 		randReader:     rand.Reader,
 		lockRootKey:    enclave.NewMemorySized,
@@ -638,8 +647,17 @@ func (b *Barrier) ShouldRotateKey() bool {
 	return b.invocations.ShouldRotate()
 }
 
-// Config returns the barrier's configuration.
+// Config returns the barrier's configuration as it was given: an unset
+// Algorithm reads as unset. Algorithm returns the one in force.
 func (b *Barrier) Config() BarrierConfig { return b.config }
+
+// Algorithm returns the AEAD in force: that of the current epoch after
+// Initialize or SetSealedRootKey, and before both the one a new barrier takes.
+func (b *Barrier) Algorithm() SymmetricAlgorithm {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.algorithm
+}
 
 // Initialize generates a 32-byte root key, derives the initial DEK via
 // HKDF-SHA256, seals the root key using the provided strategy, and
@@ -745,10 +763,9 @@ func (b *Barrier) initializeWithRootKey(ctx context.Context, strategy SealingStr
 	sealed.HKDFVersion = b.hkdfVersion
 	// Record the data-path AEAD. It is a derivation input (HKDFV2 domain
 	// separator) and the cipher Decrypt selects by epoch, and nothing else on
-	// disk names it, so a blob that does not carry it cannot be moved to a host
-	// whose CPU makes SelectOptimalAlgorithm choose differently without every
-	// read failing as ErrDecryptionFailed. See SealedRootKey.Algorithm.
-	sealed.Algorithm = b.config.Algorithm
+	// disk names it: a barrier with no configured algorithm follows this record.
+	// See SealedRootKey.Algorithm.
+	sealed.Algorithm = b.algorithm
 	// Authenticate the metadata just written. Everything above this line is
 	// plaintext beside the root-key ciphertext and covered by nothing; the MAC
 	// is what makes Epoch and KnownEpochs unforgeable to anyone who does not
@@ -867,7 +884,7 @@ func (b *Barrier) initializeWithRootKey(ctx context.Context, strategy SealingStr
 	// advances or another blob is loaded over it.
 	b.firstBoot = true
 
-	algorithm := b.config.Algorithm.String()
+	algorithm := b.algorithm.String()
 	b.recordLocked(func() { slog.Info("barrier initialized", "epoch", initialEpoch, "algorithm", algorithm) })
 	return nil
 }
@@ -1444,7 +1461,7 @@ func (b *Barrier) unsealWithRootKey(ctx context.Context, strategy SealingStrateg
 	// encrypt under the loaded one.
 	b.resolveInvocationBudget(ctx)
 
-	epoch, algorithm := b.epoch, b.config.Algorithm.String()
+	epoch, algorithm := b.epoch, b.algorithm.String()
 	b.recordLocked(func() { slog.Info("barrier unsealed", "epoch", epoch, "algorithm", algorithm) })
 	return nil
 }
@@ -2202,7 +2219,7 @@ func (b *Barrier) encryptLocked(dst, plaintext []byte, epoch uint64, aead cipher
 	binary.BigEndian.PutUint64(out[:epochSize], epoch)
 
 	// Write algorithm identifier.
-	out[epochSize] = byte(b.config.Algorithm)
+	out[epochSize] = byte(b.algorithm)
 
 	payloadStart := epochSize + algIDSize
 
@@ -2243,7 +2260,7 @@ func (b *Barrier) encryptLocked(dst, plaintext []byte, epoch uint64, aead cipher
 
 	// A module-nonce AEAD reveals its nonce only in its output, so reuse is checked after Seal and the ciphertext withheld.
 	if wireNonceSize == 0 && b.nonceTracker != nil {
-		n := b.config.Algorithm.NonceSize()
+		n := b.algorithm.NonceSize()
 		if n > 0 && len(out) >= payloadStart+n {
 			if err := b.nonceTracker.CheckAndRecordNonce(out[payloadStart : payloadStart+n]); err != nil {
 				return nil, err
@@ -2440,12 +2457,12 @@ func (b *Barrier) decryptLocked(dst, ciphertext []byte, aead cipher.AEAD, alg Sy
 	//
 	// activeNonceSize is the nonce WIDTH of the cipher in force, which the
 	// module-nonce AEAD cannot report (it accepts no caller nonce and answers
-	// zero), so the barrier's CONFIGURED algorithm fixes it instead — the header
+	// zero), so the barrier's algorithm IN FORCE fixes it instead — the header
 	// byte cannot be trusted to, and is compared against it below.
 	wireNonceSize := aead.NonceSize()
 	activeNonceSize := wireNonceSize
 	if activeNonceSize == 0 {
-		activeNonceSize = b.config.Algorithm.NonceSize()
+		activeNonceSize = b.algorithm.NonceSize()
 	}
 
 	// alg comes from the UNAUTHENTICATED algID header byte and never selects the
@@ -2949,7 +2966,7 @@ func (b *Barrier) rotateLocked(ctx context.Context) (uint64, error) {
 		}
 	}
 
-	algorithm := b.config.Algorithm.String()
+	algorithm := b.algorithm.String()
 	b.recordLocked(func() {
 		slog.Info("key rotated", "from_epoch", oldEpoch, "to_epoch", newEpoch, "algorithm", algorithm)
 	})
@@ -3826,6 +3843,9 @@ func StampSealedStateMACWithRootKey(rootKey []byte, deploymentID uint64, sealed 
 //   - KnownEpochs must contain the current Epoch, must name no epoch above it,
 //     and must hold at most MaxKnownEpochs entries.
 //   - Algorithm, when recorded, must match the barrier's configured algorithm.
+//     A barrier with none configured takes the recorded one, which this build
+//     and mode must allow, and refuses a blob that records none with
+//     ErrUnsupportedAlgorithm, except the marker of StrategyNone.
 //   - Epoch must not go BACKWARDS: it must be at least BarrierConfig.MinEpoch
 //     and, on a barrier that already holds state, at least the epoch it already
 //     holds.
@@ -3984,19 +4004,15 @@ func (b *Barrier) setSealedRootKeyLocked(sealed *SealedRootKey) error {
 	// same way: this build derives under currentHKDFVersion only.
 	// On an unsealed barrier it also changes the active key's derivation.
 	if sealed.HKDFVersion != currentHKDFVersion {
-		if b.changesActiveKeyLocked(sealed) {
+		if b.changesActiveKeyLocked(sealed, sealed.Algorithm) {
 			return fmt.Errorf("%w: %w", ErrLiveReloadKeyChange, ErrUnsupportedHKDFVersion)
 		}
 		return ErrUnsupportedHKDFVersion
 	}
 
-	// Reject a data-path algorithm this barrier is not configured for. Without
-	// this the mismatch surfaces only as ErrDecryptionFailed on every read,
-	// which is indistinguishable from tampering and names nothing the operator
-	// could act on. A zero Algorithm is a blob written before the field existed
-	// and is accepted as "unrecorded".
-	if sealed.Algorithm != 0 && sealed.Algorithm != b.config.Algorithm {
-		return &AlgorithmMismatchError{Sealed: sealed.Algorithm, Configured: b.config.Algorithm}
+	alg, err := b.loadedAlgorithm(sealed)
+	if err != nil {
+		return err
 	}
 
 	// An UNSEALED barrier adopts the replacement metadata live: Rotate then
@@ -4012,11 +4028,11 @@ func (b *Barrier) setSealedRootKeyLocked(sealed *SealedRootKey) error {
 	}
 
 	// An unsealed barrier encrypts under the cipher it derived from b.epoch,
-	// b.salt and b.hkdfVersion. A blob that changes any of them would leave
-	// that cipher in place while Encrypt labels its output with the new epoch,
+	// b.salt, b.hkdfVersion and b.algorithm. A blob that changes any of them would
+	// leave that cipher in place while Encrypt labels its output with the new epoch,
 	// so the record could not be read back, here or after a restart. The
 	// derivation inputs change only through Seal, SetSealedRootKey and Unseal.
-	if b.changesActiveKeyLocked(sealed) {
+	if b.changesActiveKeyLocked(sealed, alg) {
 		blobEpoch, epoch := sealed.Epoch, b.epoch
 		b.recordLocked(func() {
 			slog.Error("quicraft/seal: live reload refused; it changes the active key's derivation inputs",
@@ -4045,6 +4061,7 @@ func (b *Barrier) setSealedRootKeyLocked(sealed *SealedRootKey) error {
 	b.sealed = sealed
 	b.salt = sealed.Salt
 	b.epoch = sealed.Epoch
+	b.algorithm, b.maxPlaintext = alg, alg.MaxPlaintextSize()
 	if verified {
 		b.raiseVerifiedEpochFloorLocked(sealed.Epoch)
 	}
@@ -4101,6 +4118,32 @@ func (b *Barrier) setSealedRootKeyLocked(sealed *SealedRootKey) error {
 	return nil
 }
 
+// loadedAlgorithm returns the AEAD of a sealed root key: the configured
+// algorithm when one is set, which a record must not contradict, and the
+// recorded one otherwise. Without this check a mismatch surfaces only as
+// ErrDecryptionFailed on every read, which names nothing the operator could act
+// on.
+//
+// The marker of StrategyNone records no algorithm, because nothing is encrypted
+// under one, and loads with the default. The unauthenticated Strategy field
+// gives the load and nothing more: Unseal asks the constructed strategy.
+func (b *Barrier) loadedAlgorithm(sealed *SealedRootKey) (SymmetricAlgorithm, error) {
+	recorded := sealed.Algorithm
+	if configured := b.config.Algorithm; configured != 0 {
+		if recorded != 0 && recorded != configured {
+			return 0, &AlgorithmMismatchError{Sealed: recorded, Configured: configured}
+		}
+		return configured, nil
+	}
+	if recorded == 0 && sealed.Strategy == StrategyNone {
+		return SelectOptimalAlgorithm(false), nil
+	}
+	if !recorded.Valid() {
+		return 0, ErrUnsupportedAlgorithm
+	}
+	return recorded, checkFIPSApproved(recorded)
+}
+
 // carryClaimLocked raises sealed, a private copy of a verified blob below this
 // barrier's claim, to the claimed load generation, re-stamps it and hands it to
 // the StatePersister when one is configured. Only the current holder of the
@@ -4136,11 +4179,13 @@ func (b *Barrier) carryClaimLocked(sealed *SealedRootKey) error {
 }
 
 // changesActiveKeyLocked reports whether the barrier is unsealed with a root
-// key and sealed names another epoch, salt or HKDF version than the ones its
-// active cipher was derived from. Caller must hold b.mu (write lock).
-func (b *Barrier) changesActiveKeyLocked(sealed *SealedRootKey) bool {
+// key and sealed, loaded under alg, names another epoch, salt, HKDF version or
+// algorithm than the ones its active cipher was derived from. Caller must hold
+// b.mu (write lock).
+func (b *Barrier) changesActiveKeyLocked(sealed *SealedRootKey, alg SymmetricAlgorithm) bool {
 	return b.state == barrierUnsealed && !b.plaintextMode &&
-		(sealed.Epoch != b.epoch || !hmac.Equal(sealed.Salt, b.salt) || sealed.HKDFVersion != b.hkdfVersion)
+		(sealed.Epoch != b.epoch || !hmac.Equal(sealed.Salt, b.salt) || sealed.HKDFVersion != b.hkdfVersion ||
+			alg != b.algorithm)
 }
 
 // backoffStateLocked returns the brute-force backoff counters in the form a
@@ -4284,11 +4329,11 @@ func deriveDEK(rootKey, salt []byte, deploymentID, epoch uint64, alg SymmetricAl
 }
 
 // deriveEpochCipher derives a DEK for the given epoch using the barrier's
-// configured algorithm and creates the corresponding AEAD cipher. On error,
+// algorithm in force and creates the corresponding AEAD cipher. On error,
 // any partially-derived key material is zeroed. This method reduces
 // duplication across Initialize, Unseal, and Rotate.
 func (b *Barrier) deriveEpochCipher(rootKey, salt []byte, epoch uint64) ([]byte, cipher.AEAD, error) {
-	alg := b.config.Algorithm
+	alg := b.algorithm
 	dek, err := deriveDEK(rootKey, salt, b.config.DeploymentID, epoch, alg, b.hkdfVersion)
 	if err != nil {
 		return nil, nil, err

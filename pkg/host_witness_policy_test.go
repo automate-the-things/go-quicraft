@@ -63,8 +63,12 @@ func newWitnessPolicyCluster(t *testing.T, spares int) *witnessPolicyCluster {
 		ids:     make(map[uint64]string, 3),
 		members: make(map[uint64]string, 3),
 	}
-	for i := range 3 + spares {
-		hcfg := config.HostConfig{
+	// The directories are created before the cleanup below is registered:
+	// cleanups run last in, first out, so the Hosts close before the
+	// directories are removed.
+	hcfgs := make([]config.HostConfig, 3+spares)
+	for i := range hcfgs {
+		hcfgs[i] = config.HostConfig{
 			WALDir:          t.TempDir(),
 			NodeHostDir:     t.TempDir(),
 			RaftAddress:     "127.0.0.1:0",
@@ -74,6 +78,17 @@ func newWitnessPolicyCluster(t *testing.T, spares int) *witnessPolicyCluster {
 			NoSyncWAL:       true,
 			TransportConfig: config.TransportConfig{MTLSConfig: leaves[i]},
 		}
+	}
+	// Registered before the first Host opens, so a later one that fails to
+	// open does not leave the earlier ones running.
+	t.Cleanup(func() {
+		for _, h := range append(c.hosts, c.spares...) {
+			if h != nil {
+				_ = h.Close()
+			}
+		}
+	})
+	for i, hcfg := range hcfgs {
 		h, err := NewHost(hcfg, WithoutEncryption())
 		if err != nil {
 			t.Fatalf("NewHost[%d]: %v", i, err)
@@ -87,13 +102,6 @@ func newWitnessPolicyCluster(t *testing.T, spares int) *witnessPolicyCluster {
 			c.spares = append(c.spares, h)
 		}
 	}
-	t.Cleanup(func() {
-		for _, h := range append(c.hosts, c.spares...) {
-			if h != nil {
-				_ = h.Close()
-			}
-		}
-	})
 	for i := range c.hosts {
 		c.startShard(i)
 	}

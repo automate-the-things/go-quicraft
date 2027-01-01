@@ -2814,16 +2814,18 @@ release-artifacts:
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(GO) build -trimpath -buildmode=archive -o "$(BUILD_DIR)/release/go-quicraft-linux-arm64.a" ./pkg
 	cd "$(BUILD_DIR)/release" && sha256sum go-quicraft-linux-amd64.a go-quicraft-linux-arm64.a > SHA256SUMS
 
-# The alpha version after the highest tag. The selector is read-only. No
-# workflow calls it: scripts/release-publish.sh chooses an alpha's version.
+# The alpha version after the highest tag that is not a release candidate. The
+# selector is read-only. No workflow calls it: scripts/release-publish.sh
+# chooses an alpha's version, and also counts no candidate.
 .PHONY: next-alpha-version
 next-alpha-version:
 	@set -eu; \
 	tags=$$(git -c versionsort.suffix=- tag --list 'v*' --sort=-v:refname); \
-	latest=$$(printf '%s\n' "$$tags" | head -1); \
+	latest=$$(printf '%s\n' "$$tags" | awk '!/^v(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)-rc[.][1-9][0-9]*$$/ && !n++'); \
 	latest=$${latest:-v0.0.0}; \
-	printf '%s\n' "$$latest" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$$' || { echo "Invalid highest tag: $$latest" >&2; exit 1; }; \
-	base=$${latest%%-*}; patch=$${base##*.}; next=$$((patch + 1)); \
+	base=$${latest%%-*}; \
+	printf '%s\n' "$$base" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$$' || { echo "Invalid highest tag: $$latest" >&2; exit 1; }; \
+	patch=$${base##*.}; next=$$((patch + 1)); \
 	test "$$next" -gt "$$patch" || { echo "Patch overflow: $$latest" >&2; exit 1; }; \
 	printf '%s.%s-alpha\n' "$${base%.*}" "$$next"
 
@@ -2839,9 +2841,15 @@ check-next-alpha-version:
 		test "$$actual" = "$$1" || { echo "Expected $$1, got $$actual"; exit 1; }; \
 	}; \
 	check v0.0.1-alpha; \
+	git -C "$$work" -c tag.gpgSign=false tag v1.1.0-rc.1; \
+	check v0.0.1-alpha; \
+	git -C "$$work" -c tag.gpgSign=false tag v1.0.9-alpha; \
+	check v1.0.10-alpha; \
+	git -C "$$work" -c tag.gpgSign=false tag v1.1.0; \
+	check v1.1.1-alpha; \
 	git -C "$$work" -c tag.gpgSign=false tag v1.9.9; \
 	git -C "$$work" -c tag.gpgSign=false tag v1.10.9-rc.2; \
-	check v1.10.10-alpha; \
+	check v1.9.10-alpha; \
 	git -C "$$work" -c tag.gpgSign=false tag v1.10.10-alpha; \
 	check v1.10.11-alpha; \
 	git -C "$$work" -c tag.gpgSign=false tag v2.0.0; \

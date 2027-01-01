@@ -719,15 +719,24 @@ func campaignUntilLeader(h *Host, shardID uint64, wait time.Duration) bool {
 		if time.Now().Before(next) {
 			return false
 		}
-		next = time.Now().Add(20 * time.Millisecond)
-		// The replica drops a request that names no term.
-		if h.engine.DeliverLocalTo(node, proto.Message{
-			Type: proto.TimeoutNow, ShardID: shardID, Term: node.Peer().Term(),
-		}) {
-			h.engine.NotifyWork(shardID)
-		}
+		next = time.Now().Add(campaignRequestPause)
+		requestCampaign(h, node, node.Peer().Term())
 		return false
 	})
+}
+
+// campaignRequestPause is the least time between two requests to campaign.
+const campaignRequestPause = 20 * time.Millisecond
+
+// requestCampaign asks node's replica to campaign at once. term is the term the
+// caller saw the replica in: the replica drops a request that names no term or
+// one it has left.
+func requestCampaign(h *Host, node *engine.Node, term uint64) {
+	if h.engine.DeliverLocalTo(node, proto.Message{
+		Type: proto.TimeoutNow, ShardID: node.ShardID(), Term: term,
+	}) {
+		h.engine.NotifyWork(node.ShardID())
+	}
 }
 
 // testIdentity is the node identity a unit test commits for replicaID: the
@@ -967,37 +976,83 @@ func TestHostClose_ConcurrentDrainKeepsCloseDeadline(t *testing.T) {
 	<-proposed
 }
 
-// waitForLeader waits until the engine's Raft peer for the given shard
-// becomes leader via single-node self-election. For a single-node cluster
-// the election completes within ~20ms (election timeout 10 ticks at 1ms).
-// The function also syncs the Host's cached leader state.
+// waitForLeader waits until the engine's Raft peer for the given shard leads
+// and the first entry of its term is applied, and syncs the Host's cached
+// leader state. A shard's only voter is asked to campaign, so the wait does not
+// depend on its election timeout, which is counted in ticks: a process stalled
+// by a CPU quota runs few of them. Any other replica is only waited for.
 func waitForLeader(t *testing.T, h *Host, shardID uint64) {
 	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
+	var next time.Time
+	for ; time.Now().Before(deadline); time.Sleep(time.Millisecond) {
 		engNode := h.engine.GetNode(shardID)
-		if engNode != nil && engNode.Peer() != nil && engNode.Peer().IsLeader() {
-			// Sync the host's cached leader state.
-			h.updateNodeLeader(shardID, engNode.Peer().LeaderID(), 0)
-			// The leader's no-op commits asynchronously on the persistence
-			// edge, and ReadIndex serves only after an entry from the CURRENT
-			// term is committed (PhD 6.4). Under config-in-log a founding
-			// leader's log is bootstrap@1 (term 1) then no-op@2 (current term),
-			// so waiting for the first apply (lastApplied>=1) is not enough —
-			// that is the bootstrap entry, whose term is not current, and
-			// ReadIndex would still be unready. Wait for lastApplied>=2 so the
-			// current-term no-op is applied before Sync* calls that follow.
-			if v, ok := h.nodes.Load(shardID); ok {
-				if ns, nsOK := v.(*nodeState); nsOK && ns.lastApplied.Load() < 2 {
-					runtime.Gosched()
-					continue
-				}
-			}
-			return
+		if engNode == nil || engNode.Peer() == nil {
+			continue
 		}
-		runtime.Gosched()
+		peer := engNode.Peer()
+		if !peer.IsLeader() {
+			// The only voter wins in the step that handles the request, so a
+			// later request cannot replace its campaign: it names a term the
+			// replica has left. A refused request (committed configuration not
+			// read yet, vote window still owed) is repeated.
+			leaderID, term := peer.LeaderAndTerm()
+			if leaderID == 0 && !engNode.IsPaused() && isOnlyVoter(engNode) && !time.Now().Before(next) {
+				next = time.Now().Add(campaignRequestPause)
+				requestCampaign(h, engNode, term)
+			}
+			continue
+		}
+		// Sync the host's cached leader state.
+		h.updateNodeLeader(shardID, peer.LeaderID(), 0)
+		// The leader's no-op commits asynchronously on the persistence
+		// edge, and ReadIndex serves only after an entry from the CURRENT
+		// term is committed (PhD 6.4). Under config-in-log a founding
+		// leader's log is bootstrap@1 (term 1) then no-op@2 (current term),
+		// so waiting for the first apply (lastApplied>=1) is not enough —
+		// that is the bootstrap entry, whose term is not current, and
+		// ReadIndex would still be unready. After a restart lastApplied
+		// starts at the recovered index, so the term is compared too. Wait
+		// so the current-term no-op is applied before Sync* calls that
+		// follow.
+		if v, ok := h.nodes.Load(shardID); ok {
+			if ns, nsOK := v.(*nodeState); nsOK && ns.lastApplied.Load() < 2 {
+				continue
+			}
+		}
+		if engNode.LastAppliedTerm() != peer.Term() {
+			continue
+		}
+		return
 	}
 	t.Fatalf("timed out waiting for shard %d to elect leader", shardID)
+}
+
+// isOnlyVoter reports whether node's replica is the one voter of its shard, by
+// the membership it has applied. A witness votes, so it counts.
+func isOnlyVoter(node *engine.Node) bool {
+	m := node.Peer().GetMembership()
+	_, voter := m.Addresses[node.ReplicaID()]
+	return voter && len(m.Addresses) == 1 && len(m.Witnesses) == 0
+}
+
+// TestWaitForLeader_DoesNotWaitForTheElectionTimeout verifies that
+// waitForLeader elects the leader of a single-replica shard whose election
+// timeout is far longer than the test.
+func TestWaitForLeader_DoesNotWaitForTheElectionTimeout(t *testing.T) {
+	h := newTestHost(t)
+	if err := h.StartShard(map[uint64]string{1: "127.0.0.1:5000"}, false, testCreateFunc,
+		testSteadyShardConfig(1, 1)); err != nil {
+		t.Fatalf("StartShard: %v", err)
+	}
+	waitForLeader(t, h, 1)
+	node := h.engine.GetNode(1)
+	if !node.Peer().IsLeader() {
+		t.Fatal("waitForLeader returned and the only voter does not lead")
+	}
+	if applied, term := node.LastAppliedTerm(), node.Peer().Term(); applied != term {
+		t.Fatalf("waitForLeader returned with term %d applied last, want the leader's term %d", applied, term)
+	}
 }
 
 // waitForLeaderReport waits until the host has handled the engine's report of
@@ -1017,6 +1072,53 @@ func waitForLeaderReport(t *testing.T, h *Host, shardID uint64) {
 	}) {
 		t.Fatalf("shard %d: the report of its first election did not arrive within %v", shardID, mustSucceedLimit)
 	}
+}
+
+// leaderReportLimit bounds one wait for a leader report of a single-member
+// shard. Three such waits in a row fit inside the 20 s context of a pause test.
+const leaderReportLimit = 5 * time.Second
+
+// waitForLeaderReportAfter waits until the host has handled the engine's report
+// that its replica leads the shard, read-ready, in a term above term. A test
+// that resumes a paused single-member shard reads term from the paused replica
+// and calls it before it proposes or reads. waitForLeaderReport is not enough
+// there: until the report that the pause ended the leadership arrives, the view
+// still holds the leader and read-ready marks of the old term, and that report
+// fails every read and proposal then pending, however new. The resumed
+// replica leads again only in a later term, and the reports arrive in order, so
+// once the later term is seen the report of the loss has been handled.
+func waitForLeaderReportAfter(t *testing.T, h *Host, shardID, term uint64) {
+	t.Helper()
+	last, ok := awaitLeaderReportAfter(testLoadNode(h, shardID), term, leaderReportLimit, nil)
+	if !ok {
+		t.Fatalf("shard %d: no report of a read-ready leader after term %d within %v; last view: %+v",
+			shardID, term, leaderReportLimit, last)
+	}
+}
+
+// leaderView is one consistent reading of a host's leadership view of a shard.
+type leaderView struct {
+	leaderID, term      uint64
+	isLeader, readReady bool
+}
+
+// awaitLeaderReportAfter is the wait of waitForLeaderReportAfter. It returns
+// the last view it read and whether that view ended the wait within limit.
+// refused, when not nil, is called on the caller's goroutine with every view
+// that does not end the wait.
+func awaitLeaderReportAfter(ns *nodeState, term uint64, limit time.Duration, refused func(leaderView)) (leaderView, bool) {
+	var v leaderView
+	ok := waitUntil(limit, func() bool {
+		v.leaderID, v.term, v.isLeader, v.readReady = ns.leaderTermReady()
+		if v.isLeader && v.readReady && v.term > term {
+			return true
+		}
+		if refused != nil {
+			refused(v)
+		}
+		return false
+	})
+	return v, ok
 }
 
 // waitForApplied waits until the Host's applied mirror for the shard

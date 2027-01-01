@@ -61,6 +61,7 @@ func (b *Barrier) ShouldRotateKey() bool
 
 ```go
 func (b *Barrier) Config() BarrierConfig
+func (b *Barrier) Algorithm() SymmetricAlgorithm
 func (b *Barrier) IsInitialized() bool
 func (b *Barrier) IsSealed() bool
 func (b *Barrier) UnsealedC() <-chan struct{}
@@ -197,6 +198,7 @@ const AlgChaCha20Poly1305 SymmetricAlgorithm = 0x04
 const AlgXChaCha20Poly1305 SymmetricAlgorithm = 0x05
 
 func SelectOptimalAlgorithm(isHardwareBacked bool) SymmetricAlgorithm
+func SymmetricAlgorithmByName(name string) (SymmetricAlgorithm, error)
 func HasAESNI() bool
 func FIPSEnabled() bool
 
@@ -460,12 +462,24 @@ tell them apart; `IsPlaintextMode()` separates them.
 under HKDFV2 the algorithm is an HKDF domain separator. A deployment therefore
 uses one algorithm for the life of its data, and nothing in the WAL or a
 snapshot names it in a form a reader can act on. `Initialize` records the choice
-in `SealedRootKey.Algorithm`; `SetSealedRootKey` rejects a mismatch with
-`*AlgorithmMismatchError` naming both. A zero `Algorithm` means "unrecorded" and
-loads under whatever the barrier is configured with.
+in `SealedRootKey.Algorithm`.
 
-**Pin `BarrierConfig.Algorithm`.** The default reads the local CPU, which is a
-trap for any data directory that outlives the host that wrote it.
+**An unset `BarrierConfig.Algorithm` follows the data.** A new barrier uses
+AES-256-GCM on every machine, and a loaded one the recorded algorithm. A set one
+that differs from the record is refused by `SetSealedRootKey` with
+`*AlgorithmMismatchError` naming both. A zero `SealedRootKey.Algorithm` means
+"unrecorded": it loads under the configured algorithm, and is refused with
+`ErrUnsupportedAlgorithm` when none is configured.
+
+The marker of the strategy `none` never records an algorithm and is the one
+exception: it loads with none configured. `SealedRootKey.Strategy` is not
+authenticated at that point, so it gives the load and nothing more. `Unseal`
+asks the strategy it is given, and a sealed root key whose field was changed to
+`none` stays sealed.
+
+`Config()` returns the configuration as given, so an unset `Algorithm` reads as
+unset. `Algorithm()` returns the AEAD in force: that of the current epoch after
+`Initialize` or a load, and before both the one a new barrier takes.
 
 ### HKDF info layout
 
@@ -623,7 +637,7 @@ that one with `errors.As`. Match the rest with `errors.Is` / `errors.As`.
 The one path that fails open without configuration: FIPS detection is
 environmental, so `FIPSEnabled() == false` means either "not requested" or
 "requested but this binary has no module", and the second quietly wraps the
-root key with Argon2id and may encrypt with ChaCha20-Poly1305. `RequireFIPS`
+root key with Argon2id and accepts ChaCha20-Poly1305. `RequireFIPS`
 turns that into a refusal. Set it if you need FIPS.
 
 ## 4. Configuration
@@ -633,7 +647,7 @@ All on `BarrierConfig`. `DefaultBarrierConfig(deploymentID)` fills the defaults;
 
 | Field | Type | Default | Notes |
 |---|---|---|---|
-| `Algorithm` | `SymmetricAlgorithm` | `SelectOptimalAlgorithm(false)` via `DefaultBarrierConfig`; reads the local CPU | **Pin it.** See §2. |
+| `Algorithm` | `SymmetricAlgorithm` | unset: AES-256-GCM for a new barrier, the recorded algorithm for a loaded one | See §2. |
 | `DeploymentID` | `uint64` | none | bound into HKDF info; two clusters sharing a root key get independent DEKs |
 | `NonceTracking` | `*bool` | nil ⇒ true | a `*bool` so the zero value means "unset", not "off"; with a plain `bool` every hand-built config would silently get no tracker. Read via `GetNonceTracking()`; disable with `BoolPtr(false)`. |
 | `InvocationLimit` | `int64` | 0 ⇒ 2^32; `-1` disables | SP 800-38D for random 96-bit nonces |
@@ -702,16 +716,15 @@ backup.
 needs the module itself, so setting the `GOFIPS140` variable at run time does not
 satisfy it. `FIPSEnabled()` constrains the KDF
 (`DefaultKDFVersion` selects PBKDF2-SHA256, `DeriveKey` refuses Argon2id) and
-the data-path cipher (`SelectOptimalAlgorithm` returns AES-256-GCM
-unconditionally, `Validate` rejects the ChaCha20 family with
-`ErrAlgorithmNotFIPSApproved`).
+the data-path cipher (`Validate`, and `SetSealedRootKey` for a recorded
+algorithm, reject the ChaCha20 family with `ErrAlgorithmNotFIPSApproved`).
 
 A FIPS build (`-tags fips`) is the stronger form: the non-approved algorithms
 are not compiled in at all:
 
 | Removed | File | Effect |
 |---|---|---|
-| ChaCha20-Poly1305, XChaCha20-Poly1305 (and the `x/crypto/chacha20poly1305` dependency) | `pkg/seal/algorithm_chacha.go` | absent from `algorithmRegistry`; `Valid()` false, sizes zero, `newAEADForAlgorithm` and `Validate` return `ErrUnsupportedAlgorithm`; `SelectOptimalAlgorithm` falls back to AES-256-GCM on a CPU without AES-NI |
+| ChaCha20-Poly1305, XChaCha20-Poly1305 (and the `x/crypto/chacha20poly1305` dependency) | `pkg/seal/algorithm_chacha.go` | absent from `algorithmRegistry`; `Valid()` false, sizes zero, `newAEADForAlgorithm` and `Validate` return `ErrUnsupportedAlgorithm` |
 | Argon2id (and `x/crypto/argon2`) | `pkg/seal/kdf_argon2.go` | absent from `kdfDispatchers`; `DeriveKey(…, KDFArgon2id, …)` returns `ErrKDFUnsupportedVersion`; `DefaultKDFVersion` returns `KDFPbkdf2SHA256` whatever `GOFIPS140` says |
 
 The wire identifiers `AlgChaCha20Poly1305`, `AlgXChaCha20Poly1305` and
