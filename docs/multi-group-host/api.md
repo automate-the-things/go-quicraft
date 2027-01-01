@@ -1757,7 +1757,8 @@ call enables publication, so it reports `(diagnostics warming up)`.
 `not leader` elsewhere, including on a paused replica, on a failed one and on
 one held on a log write the sealed barrier refused; use `ShardInfo.Replicas` for
 the same state structured. On a failed replica `DiagRaftState` keeps the last
-state it published.
+state published before the failure. A failed replica publishes nothing more, so
+when none was published before, it stays at `(diagnostics warming up)`.
 Neither `State` nor `Text` is a format to parse.
 
 `DiagShardGates` reports the two gates that suspend state machine work. While
