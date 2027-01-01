@@ -293,7 +293,8 @@ type Barrier struct {
 
 	// cipherParams holds the algorithms the ciphers were derived with. It differs
 	// from params after a live reload that names fewer epochs, which keeps the
-	// ciphers. An epoch a rotation opens continues its last entry. Guarded by mu.
+	// ciphers. An epoch Rotate opens continues its last entry, and RotateTo with
+	// another AEAD adds one. The value is replaced and never changed. Guarded by mu.
 	cipherParams *sealAlgorithms
 
 	// maxPlaintext is algorithm's single-invocation plaintext ceiling, set
@@ -695,8 +696,8 @@ func (b *Barrier) ShouldRotateKey() bool {
 
 // Config returns the barrier's configuration as it was given, except that a
 // successful RotateTo gives an Algorithm that is set the new value. An unset
-// Algorithm reads as unset, always. The method
-// Algorithm returns the software barrier's for the current epoch.
+// Algorithm always reads as unset; the method Algorithm returns the AEAD of the
+// software barrier for the current epoch.
 func (b *Barrier) Config() BarrierConfig {
 	config := b.config
 	config.Algorithm = SymmetricAlgorithm(b.configuredAlgorithm.Load())
@@ -2957,15 +2958,17 @@ func nextParameters(params *sealAlgorithms, next SymmetricAlgorithm, epoch uint6
 	return &sealAlgorithms{epochs: append(slices.Clone(params.epochs), entry), stateMAC: params.stateMAC}
 }
 
-// adoptParametersLocked installs what nextParameters returned, with what follows
-// from the AEAD of the new epoch. It cannot fail. The caller must hold b.mu
-// (write lock) and install the epoch and its cipher under the same hold.
-func (b *Barrier) adoptParametersLocked(params *sealAlgorithms) {
+// adoptParametersLocked installs what nextParameters returned for epoch, with
+// what follows from the AEAD of that epoch. It cannot fail. The caller must hold
+// b.mu (write lock) and install the epoch and its cipher under the same hold.
+func (b *Barrier) adoptParametersLocked(params *sealAlgorithms, epoch uint64) {
 	if params == b.params {
 		return
 	}
 	b.params = params
 	b.algorithm = params.epochs[len(params.epochs)-1].alg
+	// Extended on its own: it may hold epochs params no longer names.
+	b.cipherParams = nextParameters(b.cipherParams, b.algorithm, epoch)
 	b.maxPlaintext = b.algorithm.MaxPlaintextSize()
 	if b.configuredAlgorithm.Load() != 0 {
 		b.configuredAlgorithm.Store(uint32(b.algorithm))
@@ -3110,7 +3113,7 @@ func (b *Barrier) rotateLocked(ctx context.Context, next SymmetricAlgorithm) (ui
 	// under the held write lock. After this point the NEW key is active and the
 	// rotation has succeeded; the trackers below are reset against the new epoch.
 	b.epoch = newEpoch
-	b.adoptParametersLocked(params)
+	b.adoptParametersLocked(params, newEpoch)
 	// The persister reported the new state durable and the root key stamped its
 	// StateMAC: the new epoch is verified. The floor rises with the epoch,
 	// before the caller's trackers run below.
@@ -4009,7 +4012,7 @@ func (b *Barrier) restampStateMACFromEnclaveLocked(ctx context.Context, s *Seale
 // configured cipher, and the blob keeps the 0. An epoch's algorithms are those of
 // the cipher the barrier keeps for it, also when a live reload left the epoch out
 // of its record. An epoch above the current one has those of the record's last
-// entry, as a rotation gives it.
+// entry, as Rotate gives it.
 //
 // Parameters are compared by what they say for each epoch in KnownEpochs, so an
 // entry may start at an epoch the blob does not name, and are stamped as given.
@@ -4085,7 +4088,7 @@ func (b *Barrier) StampSealedStateMAC(ctx context.Context, sealed *SealedRootKey
 // epoch the loaded blob names they are those of its record, which for a kept
 // cipher are the ones it was derived with: a live reload that changes them is
 // refused. For an epoch it does not name they are those of the cipher the barrier
-// keeps. An epoch above the current one continues the last entry, as a rotation
+// keeps. An epoch above the current one continues the last entry, as Rotate
 // does. It reports false for any other epoch, also when an entry of the record
 // reaches over it. Caller must hold b.mu.
 func (b *Barrier) epochParametersLocked(epoch uint64) (epochAlgorithms, bool) {
