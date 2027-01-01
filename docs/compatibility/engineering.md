@@ -304,7 +304,7 @@ length:
 | `Metadata` | Associated data of the wrap | Costs of the derivation | Written by |
 |---|---|---|---|
 | KDF version byte and a JSON record | strategy name and `Metadata` | the recorded ones | every `SealRootKey` |
-| KDF version byte alone | strategy name | the strategy's | builds up to v1.0.0-rc.2 |
+| KDF version byte alone | strategy name | the strategy's; the defaults of the named KDF when the strategy has the other one | builds up to v1.0.0-rc.2 |
 
 Both open. An unseal keeps the form, and the next `SealRootKey` writes the record
 ([the record](../seal-barrier/engineering.md#the-record-of-the-passphrase-derivation)).

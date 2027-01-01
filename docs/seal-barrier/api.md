@@ -466,7 +466,8 @@ unknown name, and `ErrInvalidSealedParameters` for a blob without a record or
 with a malformed one.
 
 **A blob of a build up to v1.0.0-rc.2 has the version byte alone** and can only be
-unsealed by a strategy with the costs it was sealed with. Read them off the
+unsealed by a strategy with the costs it was sealed with. A strategy of the other
+derivation unseals it only if it was sealed with the default costs. Read them off the
 strategy in hand, with no branch on the algorithm:
 
 ```go
