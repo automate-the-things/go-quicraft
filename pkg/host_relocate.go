@@ -537,8 +537,9 @@ func (h *Host) oneDirectory(a, b string) (bool, error) {
 
 // directoriesNest reports whether the old or the new directory lies strictly
 // inside the other, or the path of the new one passes through the old one. The
-// reverse, an old path that only passes a link standing in the new directory,
-// is no nesting: nothing of the new path depends on the old directory.
+// reverse, an old path that only passes a link standing in the new directory or
+// a second name of the new directory, is no nesting: nothing of the new path
+// depends on the old directory.
 func (h *Host) directoriesNest(oldDir, newDir string) (bool, error) {
 	if within, err := h.directoryWithin(oldDir, newDir, false); err != nil || within {
 		return within, err
@@ -547,12 +548,13 @@ func (h *Host) directoriesNest(oldDir, newDir string) (bool, error) {
 }
 
 // directoryWithin reports whether inner lies strictly below outer, by text or
-// on disk. The directories looked at are those above the text of inner and
-// those above the directory inner leads to. With everyHop they are also all
-// those lookupDirectories meets while it follows each symbolic link of inner,
-// so a link inside outer that leads out of it counts: whether a name on the way
-// to inner is looked up in outer under any name, and removing outer takes inner
-// away. A second name of outer itself does not lie below it, whatever links it
+// on disk. The directories looked at on disk are those above the directory inner
+// leads to; a second name of outer that inner only passes on the way to a
+// directory elsewhere does not count. With everyHop they are those above the
+// text of inner and all those lookupDirectories meets while it follows each
+// symbolic link of inner, so a link inside outer that leads out of it counts:
+// whether a name on the way to inner is looked up in outer under any name, and
+// removing outer takes inner away. A second name of outer itself does not lie below it, whatever links it
 // passes. A directory that does not exist is passed over, so an outer that is
 // gone holds nothing and an inner not yet made is judged by the directories
 // that exist on the way to it; any other lookup error is returned, so the
@@ -582,10 +584,12 @@ func (h *Host) directoryWithin(inner, outer string, everyHop bool) (bool, error)
 		}
 		return err == nil && os.SameFile(info, outerInfo), err
 	}
-	for dir := inner; dir != filepath.Dir(dir); {
-		dir = filepath.Dir(dir)
-		if found, err := isOuter(dir); err != nil || found {
-			return found, err
+	if everyHop {
+		for dir := inner; dir != filepath.Dir(dir); {
+			dir = filepath.Dir(dir)
+			if found, err := isOuter(dir); err != nil || found {
+				return found, err
+			}
 		}
 	}
 	if same, err := isOuter(inner); err != nil || same {
