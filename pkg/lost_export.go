@@ -53,8 +53,9 @@ const DataLossAdmissionFile = "data-loss-admission.json"
 type LostExportConfig struct {
 	// WALDir is the waldb directory of the stopped host (HostConfig.WALDir).
 	WALDir string
-	// ShardID and ReplicaID name the lost replica.
-	ShardID   uint64
+	// ShardID is the shard of the lost replica.
+	ShardID uint64
+	// ReplicaID is the lost replica.
 	ReplicaID uint64
 	// DeploymentID is the host's HostConfig.DeploymentID. It is only copied
 	// into the record: the store does not hold it.
@@ -79,11 +80,12 @@ type LostExportConfig struct {
 	// and must otherwise be empty. The call leaves its content behind, which
 	// is application data in plaintext: remove it afterwards.
 	WorkDir string
-	// AdmittedBy is the person who admits the loss and Reason is why. Both
-	// are required with Artifact. go-quicraft cannot check the name: pass the
-	// person the application has authenticated.
+	// AdmittedBy is the person who admits the loss. It is required with
+	// Artifact. go-quicraft cannot check the name: pass the person the
+	// application has authenticated.
 	AdmittedBy string
-	Reason     string
+	// Reason is why the loss is admitted. It is required with Artifact.
+	Reason string
 
 	// Logger gets the record at ERROR once the export is complete. Nil means
 	// slog.Default().
@@ -122,25 +124,28 @@ type DataLossDamage struct {
 // DataLossAdmission records what ExportLostReplica took from a lost replica
 // and who admitted that the rest is lost.
 type DataLossAdmission struct {
-	// AdmittedBy and Reason are the caller's, empty in a run without an
-	// artifact.
+	// AdmittedBy is the caller's, empty in a run without an artifact.
 	AdmittedBy string `json:"admitted_by,omitempty"`
-	Reason     string `json:"reason,omitempty"`
+	// Reason is the caller's, empty in a run without an artifact.
+	Reason string `json:"reason,omitempty"`
 	// Time is when the store was read, in UTC.
 	Time time.Time `json:"time"`
 
-	// DeploymentID, ShardID and ReplicaID name the lost replica.
+	// DeploymentID is the deployment the caller named.
 	DeploymentID uint64 `json:"deployment_id"`
-	ShardID      uint64 `json:"shard_id"`
-	ReplicaID    uint64 `json:"replica_id"`
+	// ShardID is the shard of the lost replica.
+	ShardID uint64 `json:"shard_id"`
+	// ReplicaID is the lost replica.
+	ReplicaID uint64 `json:"replica_id"`
 
 	// Cause is how the store shows the loss.
 	Cause DataLossCause `json:"cause"`
-	// Index and Term are those of the last entry the store can prove. Of
-	// several lost stores, the one with the highest Term, and among equal
-	// terms the highest Index, holds the most.
+	// Index is the index of the last entry the store can prove. Of several
+	// lost stores, the one with the highest Term, and among equal terms the
+	// highest Index, holds the most.
 	Index uint64 `json:"index"`
-	Term  uint64 `json:"term"`
+	// Term is the term of that entry.
+	Term uint64 `json:"term"`
 	// SnapshotIndex is the index of the replica's snapshot, 0 without one.
 	SnapshotIndex uint64 `json:"snapshot_index"`
 	// CommitIndex is the last saved commit index the store can still read.

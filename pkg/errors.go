@@ -1835,8 +1835,9 @@ func (r LostExportRefusal) String() string {
 // LostExportError is returned by ExportLostReplica for a replica it does not
 // export. No artifact was written.
 type LostExportError struct {
-	// ShardID and ReplicaID name the refused replica.
-	ShardID   uint64
+	// ShardID is the shard of the refused replica.
+	ShardID uint64
+	// ReplicaID is the refused replica.
 	ReplicaID uint64
 	// Refusal is the reason.
 	Refusal LostExportRefusal

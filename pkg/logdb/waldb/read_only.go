@@ -31,24 +31,27 @@ type ClosedReplica struct {
 	// records are not part of the store any more, so every other field is zero.
 	Retired bool
 
-	// HasSnapshot says the store holds a snapshot record, which is Snapshot.
-	// The record names the snapshot file; this read does not open that file.
+	// HasSnapshot says the store holds a snapshot record.
 	HasSnapshot bool
-	Snapshot    logdb.Snapshot
+	// Snapshot is that record. It names the snapshot file; this read does not
+	// open that file.
+	Snapshot logdb.Snapshot
 
-	// HasState says the store holds a hard state record. State is the state
-	// Open would return.
+	// HasState says the store holds a hard state record.
 	HasState bool
-	State    logdb.State
+	// State is the state Open would return.
+	State logdb.State
 
 	// HasBootstrap says the store holds a bootstrap record.
 	HasBootstrap bool
-	Bootstrap    logdb.Bootstrap
+	// Bootstrap is that record.
+	Bootstrap logdb.Bootstrap
 
 	// HasHold says the store holds the record that holds the replica back
 	// from voting and campaigning (logdb.LogHold).
 	HasHold bool
-	Hold    logdb.LogHold
+	// Hold is that record.
+	Hold logdb.LogHold
 
 	// Entries is the run of log entries that starts right above the snapshot,
 	// or at the first entry of the log when there is no snapshot. It has no
