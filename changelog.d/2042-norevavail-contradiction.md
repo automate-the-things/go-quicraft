@@ -1,8 +1,10 @@
 ### Added
 
-- `quicraft.NoRevAvailContradictionError` names the serial number of a
-  certificate that the next entry describes, and what contradicts its
-  `noRevAvail` extension. The error of a refused dial wraps it (#2042).
+- `quicraft.ErrNoRevAvailContradiction` is the sentinel for a peer refused for
+  a certificate that the next entry describes.
+  `quicraft.NoRevAvailContradictionError` names the serial number of that
+  certificate and what contradicts its `noRevAvail` extension. The error of a
+  refused dial matches both (#2042).
 
 ### Changed
 

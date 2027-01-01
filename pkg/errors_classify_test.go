@@ -15,17 +15,28 @@
 package quicraft
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/asn1"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"math/big"
+	"net"
 	"os"
 	"regexp"
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/jeremyhahn/go-quicraft/pkg/config"
 	"github.com/jeremyhahn/go-quicraft/pkg/internal/raft"
 )
 
@@ -156,6 +167,8 @@ func sentinelTable() []sentinelClassification {
 		// operator supplies different material.
 		{"ErrMTLSReload", ErrMTLSReload, false},
 		{"ErrNodeIdentityChanged", ErrNodeIdentityChanged, false},
+		// The peer's certificate is invalid until it is issued again.
+		{"ErrNoRevAvailContradiction", ErrNoRevAvailContradiction, false},
 		{"ErrNilPeerVerifier", ErrNilPeerVerifier, false},
 		{"ErrPeerVerifierWithoutTransport", ErrPeerVerifierWithoutTransport, false},
 		{"ErrPeerVerification", ErrPeerVerification, false},
@@ -508,5 +521,95 @@ func TestClassify_SnapshotSizeMismatchErrorMatchesSentinel(t *testing.T) {
 		if Temporary(err) {
 			t.Errorf("Temporary(%v) = true, want false: a size mismatch is permanent", err)
 		}
+	}
+}
+
+// selfSignedMember returns a self-signed CA certificate for a loopback host,
+// with the extensions extra, and its key, both in PEM.
+func selfSignedMember(t *testing.T, serial int64, extra ...pkix.Extension) (certPEM, keyPEM []byte) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(serial),
+		Subject:               pkix.Name{CommonName: fmt.Sprintf("member-%d", serial)},
+		IPAddresses:           []net.IP{net.IPv4(127, 0, 0, 1)},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+		ExtraExtensions:       extra,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("create certificate: %v", err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		t.Fatalf("marshal key: %v", err)
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
+		pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+}
+
+// TestHost_NoRevAvailContradictionMatchesSentinel checks that the error
+// OnConnectionFailed gets for a dialed peer whose certificate has the
+// noRevAvail extension and the CA flag matches the exported sentinel and type,
+// and is permanent.
+func TestHost_NoRevAvailContradictionMatchesSentinel(t *testing.T) {
+	noRevAvail := pkix.Extension{Id: asn1.ObjectIdentifier{2, 5, 29, 56}, Value: []byte{5, 0}}
+	cert, key := selfSignedMember(t, 1)
+	badCert, badKey := selfSignedMember(t, 2, noRevAvail)
+	bundle := append(append([]byte{}, cert...), badCert...)
+
+	var events pvEvents
+	dialer, err := NewHost(pvHostConfig(t, &config.MTLSConfig{CACert: bundle, Cert: cert, Key: key},
+		events.listener()), WithoutEncryption())
+	if err != nil {
+		t.Fatalf("NewHost(dialer): %v", err)
+	}
+	defer dialer.Close()
+	peer, err := NewHost(pvHostConfig(t, &config.MTLSConfig{CACert: bundle, Cert: badCert, Key: badKey},
+		nil), WithoutEncryption())
+	if err != nil {
+		t.Fatalf("NewHost(peer): %v", err)
+	}
+	defer peer.Close()
+
+	members := map[uint64]string{1: dialer.RaftAddress(), 2: peer.RaftAddress()}
+	scfg := testShardConfig(ppShard, 1)
+	scfg.MemberIdentities = map[uint64]string{1: dialer.NodeIdentity(), 2: peer.NodeIdentity()}
+	if err := dialer.StartShard(members, false, testCreateFunc, scfg); err != nil {
+		t.Fatalf("StartShard: %v", err)
+	}
+
+	var refusal error
+	if !waitUntil(20*time.Second, func() bool {
+		events.mu.Lock()
+		defer events.mu.Unlock()
+		for _, err := range events.failures {
+			if errors.Is(err, ErrNoRevAvailContradiction) {
+				refusal = err
+			}
+		}
+		return refusal != nil
+	}) {
+		events.mu.Lock()
+		defer events.mu.Unlock()
+		if len(events.failures) == 0 {
+			t.Fatal("the dialer reported no failed connection")
+		}
+		t.Fatalf("no failed connection matches ErrNoRevAvailContradiction; the first is: %v", events.failures[0])
+	}
+	var typed *NoRevAvailContradictionError
+	if !errors.As(refusal, &typed) || typed.Serial != "2" {
+		t.Errorf("refusal = %v, want a *NoRevAvailContradictionError for serial 2", refusal)
+	}
+	if Temporary(refusal) {
+		t.Errorf("Temporary(%v) = true, want false", refusal)
 	}
 }
