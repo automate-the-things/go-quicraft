@@ -372,13 +372,12 @@ const (
 	frontTailMin       = snapshotChunkTailBytes + 4
 	frontMembershipMin = membershipFixedSize + membershipMaps*4 + frontTailMin
 
-	// frontEntryBytes is what one entry of a membership map takes decoded,
-	// apart from its value. It is the cost of the worst map, which has one
-	// entry and room for eight.
-	frontEntryBytes = 256
-	// frontFixedBytes is what six empty maps take, and the rounding of the
-	// strings beside them.
-	frontFixedBytes = 512
+	// frontEntryBytes is more than an entry of a membership map takes decoded,
+	// apart from its value.
+	frontEntryBytes = 128
+	// frontFixedBytes is what the maps take whatever they hold: the smallest
+	// has room for eight entries.
+	frontFixedBytes = 1024
 )
 
 // Scan reads on in buf, which holds the chunk from its first byte, and returns
