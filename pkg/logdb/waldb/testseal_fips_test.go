@@ -46,13 +46,15 @@ func newTestSealStrategy(passphrase []byte) (*seal.SoftwareStrategy, error) {
 	return seal.NewSoftwareStrategyFIPS(context.Background(), passphrase, 1000)
 }
 
-// TestChaChaFrameRefusedByBarrier hands a barrier of this build a well-formed
-// frame that names ChaCha20-Poly1305. Every failed decryption returns the same
-// ErrDecryptionFailed, so the error alone does not separate a refused algorithm
-// from a failed authentication. The frame is therefore one the barrier sealed
-// itself, with only the algorithm byte changed: AES-256-GCM has the same nonce
-// and tag lengths, and the byte is not authenticated, which the AES-128-GCM case
-// shows. Nothing but the algorithm is left to refuse.
+// TestChaChaFrameRefusedByBarrier is the refusal of ChaCha20-Poly1305 by a
+// barrier of this build. Its first part holds in every build: a frame whose
+// algorithm byte does not name the cipher of its epoch is refused. Every failed
+// decryption returns the same ErrDecryptionFailed, so the frame is one the
+// barrier sealed itself and that opens unchanged. The byte is outside the
+// associated data, so with only the byte changed the frame would still
+// authenticate, and the comparison of the byte is what refuses it. The second
+// part is special to a FIPS build: no barrier gets an epoch of ChaCha20-Poly1305,
+// neither from its configuration nor from a sealed root key.
 func TestChaChaFrameRefusedByBarrier(t *testing.T) {
 	t.Cleanup(seal.AllowWeakKDFParams())
 	cfg := testBarrierConfig(1)
@@ -83,18 +85,52 @@ func TestChaChaFrameRefusedByBarrier(t *testing.T) {
 		frame[algorithmOffset] = byte(alg)
 		return barrier.DecryptWithContext(nil, frame, callerContext)
 	}
-	for _, alg := range []seal.SymmetricAlgorithm{seal.AlgAES256GCM, seal.AlgAES128GCM} {
-		if got, err := openAs(alg); err != nil || !bytes.Equal(got, plaintext) {
-			t.Fatalf("the frame that names %v opened as %q, %v; want %q", alg, got, err, plaintext)
+	if got, err := openAs(seal.AlgAES256GCM); err != nil || !bytes.Equal(got, plaintext) {
+		t.Fatalf("the unchanged frame opened as %q, %v; want %q", got, err, plaintext)
+	}
+	for _, alg := range []seal.SymmetricAlgorithm{seal.AlgAES128GCM, seal.AlgChaCha20Poly1305} {
+		if got, err := openAs(alg); !errors.Is(err, seal.ErrDecryptionFailed) {
+			t.Errorf("the frame with algorithm byte %#x opened as %q, %v; want %v", byte(alg), got, err, seal.ErrDecryptionFailed)
 		}
 	}
-	if got, err := openAs(seal.AlgChaCha20Poly1305); !errors.Is(err, seal.ErrDecryptionFailed) {
-		t.Fatalf("the frame that names ChaCha20-Poly1305 opened as %q, %v; want %v", got, err, seal.ErrDecryptionFailed)
-	}
 
-	// Where the cipher is configured, the refusal has an error of its own.
 	cfg.Algorithm = seal.AlgChaCha20Poly1305
 	if _, err := seal.NewBarrier(cfg); !errors.Is(err, seal.ErrUnsupportedAlgorithm) {
-		t.Fatalf("NewBarrier with ChaCha20-Poly1305 = %v, want %v", err, seal.ErrUnsupportedAlgorithm)
+		t.Errorf("NewBarrier with ChaCha20-Poly1305 = %v, want %v", err, seal.ErrUnsupportedAlgorithm)
+	}
+
+	// A barrier with no configured algorithm follows the sealed root key. The
+	// unchanged one loads, so only the cipher it names is left to refuse.
+	cfg.Algorithm = 0
+	load := func(change func(*seal.SealedRootKey)) error {
+		t.Helper()
+		follower, err := seal.NewBarrier(cfg)
+		if err != nil {
+			t.Fatalf("NewBarrier with no algorithm: %v", err)
+		}
+		rootKey := barrier.SealedRootKeyData()
+		change(rootKey)
+		return follower.SetSealedRootKey(rootKey)
+	}
+	if err := load(func(*seal.SealedRootKey) {}); err != nil {
+		t.Fatalf("SetSealedRootKey with the unchanged sealed root key: %v", err)
+	}
+	err = load(func(k *seal.SealedRootKey) {
+		k.Algorithm = seal.AlgChaCha20Poly1305
+		k.Parameters.Epochs[0].AEAD = "ChaCha20-Poly1305"
+	})
+	want := seal.UnsupportedParameterError{Kind: "aead", Name: "ChaCha20-Poly1305"}
+	var unsupported *seal.UnsupportedParameterError
+	if !errors.As(err, &unsupported) || *unsupported != want {
+		t.Errorf("SetSealedRootKey with a ChaCha20-Poly1305 epoch = %v, want %v", err, &want)
+	}
+	// The earlier form has no record and names one cipher for all its epochs.
+	err = load(func(k *seal.SealedRootKey) {
+		k.HKDFVersion = seal.HKDFV2
+		k.Parameters = nil
+		k.Algorithm = seal.AlgChaCha20Poly1305
+	})
+	if !errors.Is(err, seal.ErrUnsupportedAlgorithm) {
+		t.Errorf("SetSealedRootKey with ChaCha20-Poly1305 and no record = %v, want %v", err, seal.ErrUnsupportedAlgorithm)
 	}
 }
