@@ -570,11 +570,11 @@ func (h *Host) directoriesNest(oldDir, newDir string) (bool, error) {
 // text of inner and all those lookupDirectories meets while it follows each
 // symbolic link of inner, so a link inside outer that leads out of it counts:
 // whether a name on the way to inner is looked up in outer under any name, and
-// removing outer takes inner away. A second name of outer itself does not lie below it, whatever links it
-// passes. A directory that does not exist is passed over, so an outer that is
-// gone holds nothing and an inner not yet made is judged by the directories
-// that exist on the way to it; any other lookup error is returned, so the
-// caller refuses rather than guesses. A mount of a directory inside outer at
+// removing outer takes inner away. A second name of outer itself does not lie
+// below it, whatever links it passes. A directory that does not exist is passed
+// over, so an outer that is gone holds nothing and an inner not yet made is
+// judged by the directories that exist on the way to it; any other lookup error
+// is returned, so the caller refuses rather than guesses. A mount of a directory inside outer at
 // another place is not recognised: nothing above the mount leads to outer.
 func (h *Host) directoryWithin(inner, outer string, everyHop bool) (bool, error) {
 	// A relative NodeHostDir against an absolute DataDir is otherwise never
