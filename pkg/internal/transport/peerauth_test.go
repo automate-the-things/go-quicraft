@@ -20,6 +20,8 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"io"
+	"runtime"
 	"testing"
 
 	"github.com/quic-go/quic-go"
@@ -137,6 +139,96 @@ func TestPeerAuth_ExporterValuesAgreeOnBothEnds(t *testing.T) {
 			}
 			seen[string(dialed[i])] = name + ", " + label
 		}
+	}
+}
+
+// peerFrameMessages are the messages a peer-proof frame carries, with the
+// version and the limit of each.
+var peerFrameMessages = []struct {
+	name    string
+	version byte
+	limit   uint32
+}{
+	{"proof of the first version", PeerProofVersion, MaxPeerProofSize},
+	{"request", PeerAuthenticatorVersion, MaxPeerRequestSize},
+	{"authenticator", PeerAuthenticatorVersion, MaxPeerAuthenticatorSize},
+}
+
+// headerOnlyReader delivers a frame header and then ends. allocated is what
+// the process allocated from the moment the header was delivered to the first
+// read of the payload.
+type headerOnlyReader struct {
+	header        []byte
+	before, after runtime.MemStats
+	allocated     uint64
+}
+
+func (r *headerOnlyReader) Read(p []byte) (int, error) {
+	if len(r.header) == 0 {
+		runtime.ReadMemStats(&r.after)
+		r.allocated = r.after.TotalAlloc - r.before.TotalAlloc
+		return 0, io.EOF
+	}
+	n := copy(p, r.header)
+	r.header = r.header[n:]
+	runtime.ReadMemStats(&r.before)
+	return n, nil
+}
+
+// TestPeerFrame_DeclaredLengthTakesNoMemory checks, for both versions, that
+// the reader takes no memory for a payload of which no byte has arrived.
+func TestPeerFrame_DeclaredLengthTakesNoMemory(t *testing.T) {
+	for _, tc := range peerFrameMessages {
+		t.Run(tc.name, func(t *testing.T) {
+			// The fewest of several runs, so an allocation made elsewhere at
+			// the same time does not count.
+			least := ^uint64(0)
+			for range 20 {
+				r := &headerOnlyReader{header: peerProofFrameBytes(FlagPeerProof, 1+tc.limit, nil)}
+				_, err := readPeerFrame(r, DefaultWireWindow(), tc.version, tc.limit)
+				if !errors.Is(err, errPeerProofMissing) || !errors.Is(err, io.EOF) {
+					t.Fatalf("err = %v, want errPeerProofMissing and io.EOF", err)
+				}
+				least = min(least, r.allocated)
+			}
+			if least != 0 {
+				t.Fatalf("a declared length of %d with no payload took %d bytes, want 0", 1+tc.limit, least)
+			}
+		})
+	}
+}
+
+// pieceReader delivers at most size bytes of r a read.
+type pieceReader struct {
+	r    io.Reader
+	size int
+}
+
+func (p *pieceReader) Read(b []byte) (int, error) {
+	return p.r.Read(b[:min(len(b), p.size)])
+}
+
+// TestPeerFrame_LargestMessageTakesNoMoreThanItsLimit checks, for both
+// versions, that a message of exactly the limit is held in no more space than
+// the limit, whether it arrives at once or in pieces.
+func TestPeerFrame_LargestMessageTakesNoMoreThanItsLimit(t *testing.T) {
+	for _, tc := range peerFrameMessages {
+		t.Run(tc.name, func(t *testing.T) {
+			largest := bytes.Repeat([]byte{0xA5}, int(tc.limit))
+			raw := peerProofFrameBytes(FlagPeerProof, 1+tc.limit, append([]byte{tc.version}, largest...))
+			for name, r := range map[string]io.Reader{
+				"at once":   bytes.NewReader(raw),
+				"in pieces": &pieceReader{r: bytes.NewReader(raw), size: 1200},
+			} {
+				got, err := readPeerFrame(r, DefaultWireWindow(), tc.version, tc.limit)
+				if err != nil || !bytes.Equal(got, largest) {
+					t.Fatalf("%s: err %v, equal %v", name, err, bytes.Equal(got, largest))
+				}
+				if cap(got) > int(tc.limit) {
+					t.Fatalf("%s: a message of %d bytes is held in %d, want at most the limit", name, len(got), cap(got))
+				}
+			}
+		})
 	}
 }
 
