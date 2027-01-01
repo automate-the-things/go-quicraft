@@ -80,9 +80,16 @@ takes the new form depends on the strategy and the `StatePersister`:
 | Barrier | `HKDFVersion` after the first unseal |
 |---|---|
 | the strategy gives it a software epoch key, with a `StatePersister` | `HKDFV3`, written by that unseal |
+| the same, but the sealed root key records no algorithm | `HKDFV2`, as stored |
 | the same without a `StatePersister` | `HKDFV2`, as stored |
 | delegated: a hardware strategy encrypts for it | `HKDFV2`, as stored |
 | the plaintext marker of the strategy `none` | `HKDFV2`, always |
+
+A sealed root key that records no algorithm keeps its form through rotations and
+purges too. The unseal succeeds with a wrong `Algorithm`, and only reading data
+shows the mistake. The sealed root key does not record the wrong value, so set
+the right one and load it again. What the barrier encrypted in between opens only
+under the wrong one.
 
 A build up to v1.0.0-rc.2 refuses `HKDFV3` with `ErrUnsupportedHKDFVersion`, so
 keep a verified backup if you may have to go back.

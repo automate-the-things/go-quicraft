@@ -285,11 +285,21 @@ Both check `sealed.Parameters` before they use the key. An unknown name is an
 `SetSealedRootKey` does, so a blob with the strategy `none`, or with an `Algorithm` its record does
 not name last, is `ErrInvalidSealedParameters` too. For an `HKDFV3` blob without `Parameters`,
 `StampSealedStateMAC` fills in the barrier's own, for the epochs in
-`sealed.KnownEpochs`, and refuses `Parameters` that differ from them with
-`ErrInvalidSealedParameters`. An `HKDFV2` blob means its `Algorithm` for every
-epoch in `KnownEpochs`; `StampSealedStateMAC` writes the barrier's current one
-into a blob whose `Algorithm` is 0, and refuses the blob with the same error when
-the barrier has other algorithms for one of its epochs.
+`sealed.KnownEpochs`. `Parameters` that are set are compared by what they say for
+each of those epochs and are stamped as given: an entry may start at an epoch the
+blob does not name. Those that name another algorithm for one of the epochs, or
+start at epoch 0 where the barrier's do not, are refused with
+`ErrInvalidSealedParameters`.
+
+An `HKDFV2` blob means its `Algorithm` for every epoch in `KnownEpochs`, and is
+refused with the same error when the barrier has other algorithms for one of
+them. `StampSealedStateMAC` writes the barrier's current algorithm into a blob
+whose `Algorithm` is 0 when the barrier's own sealed root key records one. When
+that records none either, the blob keeps the 0: nothing has proven that the
+configured algorithm is the one the data was written with.
+
+Both functions refuse a blob of either version that names an epoch 0 in
+`KnownEpochs` with `ErrInvalidSealedParameters`.
 
 The barrier's algorithms for an epoch are those of the cipher it keeps for it,
 also when a live reload left the epoch out of its record. An epoch above the
@@ -536,8 +546,12 @@ XChaCha20-Poly1305 with `ErrAlgorithmNotFIPSApproved`, and a FIPS build with
 - **`HKDFVersion`**: `HKDFV3` is the current form and has `Parameters`.
   `HKDFV2`, the form of builds up to v1.0.0-rc.2, has none; it is read, and the
   first unseal with a `StatePersister` writes the blob as `HKDFV3` when the
-  strategy gives the barrier a software epoch key. A delegated unseal leaves the
-  form as it is, and the marker of the strategy `none` is always `HKDFV2`. Every other
+  strategy gives the barrier a software epoch key and the blob records an
+  `Algorithm`. A blob with an `Algorithm` of 0 keeps its form and its 0, also
+  through a rotation and a purge. A delegated barrier leaves the form as it is,
+  and the marker of the strategy `none` is always `HKDFV2`. Once a barrier has
+  written `HKDFV3`, a live reload of the same load generation in the earlier form
+  does not take it back. Every other
   value is refused with `ErrUnsupportedHKDFVersion`, and so is `HKDFV3` by a
   build up to v1.0.0-rc.2.
 - **`StateMAC` covered-field encoding**: version byte `3` for an `HKDFV3` blob and
