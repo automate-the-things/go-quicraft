@@ -1711,9 +1711,14 @@ func assertSnapshotArtifact(t *testing.T, dir string, minIndex uint64, timeout t
 // be taken or notice that it failed.
 //
 // A snapshot whose index does not advance past the recorded one is a no-op
-// that reports index 0 (snapshot_pool.go), so callers must make the applied
-// index advance before asking; a zero index here is treated as a failure.
-func requestSnapshotIndex(t *testing.T, host *quicraft.Host, shardID uint64) uint64 {
+// that reports index 0 (snapshot_pool.go). An entry the caller committed
+// before asking does not rule that out: an automatic snapshot saved late can
+// cover it too, and then no save advances until something new is applied. So
+// commitEntry, which must commit one new entry on the shard, is called after
+// every attempt that reported index 0, before the next one. It is nil only
+// where a new entry would break what the test proves; such a caller must keep
+// automatic snapshots off. Index 0 on every attempt fails the test.
+func requestSnapshotIndex(t *testing.T, host *quicraft.Host, shardID uint64, commitEntry func()) uint64 {
 	t.Helper()
 
 	const maxAttempts = 20
@@ -1745,13 +1750,15 @@ func requestSnapshotIndex(t *testing.T, host *quicraft.Host, shardID uint64) uin
 			t.Fatalf("snapshot on shard %d did not complete: %v", shardID, resErr)
 		}
 		if result.Value == 0 {
-			// Index 0 is what a SKIPPED save reports. Retry rather than fail
-			// on the first one: the host completes every pending snapshot
-			// request for a shard from any one completion, so a concurrent
-			// automatic no-op can resolve this request. An engine that never
-			// snapshots reports 0 every time and still fails below.
+			// Index 0 is what a SKIPPED save reports: the recorded snapshot
+			// already covers everything applied. Asking again changes nothing
+			// until a new entry is applied, so commit one first. An engine
+			// that never snapshots reports 0 every time and still fails below.
 			t.Logf("snapshot on shard %d reported index 0 (skipped save), retrying (attempt %d/%d)",
 				shardID, attempt+1, maxAttempts)
+			if commitEntry != nil {
+				commitEntry()
+			}
 			retryTimer := time.NewTimer(retryInterval)
 			<-retryTimer.C
 			retryTimer.Stop()

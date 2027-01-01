@@ -265,11 +265,12 @@ trailer is refused; export it again with a current build.
 ### Sealed root key
 
 `seal.SealedRootKey` carries `Version`, `KDFVersion`, `HKDFVersion` and
-`Algorithm`. `Algorithm` records the AEAD the data was encrypted with. On a host
-whose CPU would auto-select a different one, `SetSealedRootKey` refuses the blob
-with `*AlgorithmMismatchError`; set `BarrierConfig.Algorithm` to the recorded
-value. A zero `Algorithm` means the field was not written, and the blob loads
-under the barrier's configured algorithm. `SetSealedRootKey` rejects a blob whose
+`Algorithm`. `Algorithm` records the AEAD the data was encrypted with. A barrier
+with no configured algorithm uses the recorded one; `SetSealedRootKey` refuses
+the blob with `*AlgorithmMismatchError` when a different one is configured. A zero
+`Algorithm` means the field was not written: the blob loads under the barrier's
+configured algorithm, and is refused with `ErrUnsupportedAlgorithm` when none is
+configured, except the marker of the strategy `none`. `SetSealedRootKey` rejects a blob whose
 `HKDFVersion` is not the current `HKDFV2` (`ErrUnsupportedHKDFVersion`; the value
 1 is retired and 0 is refused). The built-in software strategy neither sets nor
 reads `Version` and `KDFVersion`. It keeps its KDF version in `Metadata[0]`
@@ -619,8 +620,11 @@ up to v1.1.0 is one of 1.0.x or of 1.1.0 itself. The gate fails as soon as eithe
 side is past that: `1.1.0` against `v1.1.0-rc.1`, and `1.1.1` or `1.1.1-rc.1`
 against `v1.1.0`. A comparison that could not run exits 2 in every row, and so
 does a `VERSION` or a base that is not `MAJOR.MINOR.PATCH` with an optional
-pre-release or build part, whether or not the API changed. A base may start with
-`v`; one that is not a version tag, such as a commit, is refused.
+pre-release or build part, whether or not the API changed. The `VERSION` file is
+that one line: a NUL byte or a second newline in it also exits 2, and the newline
+at its end may be missing. The base is the exact name of a tag, with its `v`; a
+branch or a commit is refused with exit 2, and where a tag and a branch have the
+same name the tag is compared.
 
 An approval is for a security fix that has no compatible form and that the
 project owner approved. It is one line of `scripts/api-approved.txt`:

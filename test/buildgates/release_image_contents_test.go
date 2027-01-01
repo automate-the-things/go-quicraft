@@ -19,6 +19,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/json"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -30,6 +31,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/fstest"
 )
 
 // toolchainCallers names, for each package of the toolchain image's install
@@ -106,26 +108,56 @@ func TestToolchainImageInstallsOnlyCalledTools(t *testing.T) {
 	}
 }
 
+// imageCopy is one path of the build context that a COPY puts into the image.
+type imageCopy struct {
+	src, dest string
+	intoDir   bool // dest is a directory by its form, so a file keeps its name in it
+}
+
+// integrationCopies returns what the integration stage of a Dockerfile copies
+// from the build context: one entry for each source of each COPY.
+func integrationCopies(dockerfile string) []imageCopy {
+	var copies []imageCopy
+	for _, in := range dockerInstructions(dockerfile) {
+		srcs := contextCopies([]dockerInstruction{in}, map[string]bool{"integration": true})
+		if len(srcs) == 0 {
+			continue
+		}
+		words := strings.Fields(in.args)
+		dest := words[len(words)-1]
+		// path.Clean removes the slash that makes dest a directory.
+		intoDir := len(srcs) > 1 || strings.HasSuffix(dest, "/")
+		for _, src := range srcs {
+			copies = append(copies, imageCopy{src: src, dest: path.Clean(dest), intoDir: intoDir})
+		}
+	}
+	return copies
+}
+
+// repoIntegrationCopies returns the integrationCopies of the project's image.
+func repoIntegrationCopies(t *testing.T) []imageCopy {
+	t.Helper()
+	copies := integrationCopies(readRepoFile(t, filepath.Join(repoRoot, toolchainDockerfile)))
+	if len(copies) == 0 {
+		t.Fatalf("the integration stage of %s copies no path; the check proves nothing", toolchainDockerfile)
+	}
+	return copies
+}
+
 // TestIntegrationImageHoldsNoBenchmark keeps test/performance, which no
 // integration suite uses, out of the integration image, and every other
 // directory of test in it. Each has a COPY of its own: one COPY of several
 // directories would put their files into one.
 func TestIntegrationImageHoldsNoBenchmark(t *testing.T) {
 	const benchmark = "test/performance"
-	copies := map[string]string{} // context path to destination
-	for _, in := range dockerInstructions(readRepoFile(t, filepath.Join(repoRoot, toolchainDockerfile))) {
-		if in.stage != "integration" || in.op != "COPY" {
-			continue
+	copies := repoIntegrationCopies(t)
+	for _, c := range copies {
+		src := c.src
+		if strings.ContainsAny(src, "*?[") {
+			t.Errorf("the integration image copies the pattern %s; name each path", src)
 		}
-		words := strings.Fields(in.args)
-		for _, src := range contextCopies([]dockerInstruction{in}, map[string]bool{"integration": true}) {
-			copies[src] = path.Clean(words[len(words)-1])
-			if strings.ContainsAny(src, "*?[") {
-				t.Errorf("the integration image copies the pattern %s; name each path", src)
-			}
-			if src == "." || src == benchmark || strings.HasPrefix(benchmark, src+"/") || strings.HasPrefix(src, benchmark+"/") {
-				t.Errorf("the integration image copies %s, which takes %s along", src, benchmark)
-			}
+		if src == "." || src == benchmark || strings.HasPrefix(benchmark, src+"/") || strings.HasPrefix(src, benchmark+"/") {
+			t.Errorf("the integration image copies %s, which takes %s along", src, benchmark)
 		}
 	}
 	entries, err := os.ReadDir(filepath.Join(repoRoot, "test"))
@@ -139,7 +171,7 @@ func TestIntegrationImageHoldsNoBenchmark(t *testing.T) {
 			seen = true
 			continue
 		}
-		if e.IsDir() && copies[dir] != dir {
+		if e.IsDir() && !slices.ContainsFunc(copies, func(c imageCopy) bool { return c.src == dir && c.dest == dir }) {
 			t.Errorf("the integration image does not copy %s to ./%s", dir, dir)
 		}
 	}
@@ -148,12 +180,120 @@ func TestIntegrationImageHoldsNoBenchmark(t *testing.T) {
 	}
 }
 
+// inventorySuffix returns the ending that makes the image scanner read a file
+// of that name as an inventory, or "" when the name has none.
+func inventorySuffix(name string) string {
+	for _, suffix := range []string{".cdx", ".cdx.json", ".spdx", ".spdx.json"} {
+		if strings.HasSuffix(name, suffix) {
+			return suffix
+		}
+	}
+	return ""
+}
+
+// inventoryNames returns the names of an inventory that c brings into the
+// image, and how many files of the build context it copies. It judges the name
+// of each file and, when c copies one file to a name, that name too.
+func inventoryNames(buildContext fs.FS, c imageCopy) (names []string, files int, err error) {
+	err = fs.WalkDir(buildContext, c.src, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		files++
+		if inventorySuffix(p) != "" {
+			names = append(names, p)
+		}
+		if p == c.src && !c.intoDir && inventorySuffix(c.dest) != "" {
+			names = append(names, c.dest)
+		}
+		return nil
+	})
+	return names, files, err
+}
+
+// TestIntegrationImageHoldsNoInventory keeps files with the name of an
+// inventory out of the integration image. The image scanner reads such a file
+// as an inventory of the image it lies in, so the packages it lists count as
+// installed there, and the release stops at one that is not (#2369).
+func TestIntegrationImageHoldsNoInventory(t *testing.T) {
+	for _, c := range repoIntegrationCopies(t) {
+		names, files, err := inventoryNames(os.DirFS(repoRoot), c)
+		if err != nil {
+			t.Fatalf("walk %s, which the integration image copies: %v", c.src, err)
+		}
+		for _, name := range names {
+			t.Errorf("the COPY of %s to %s in the integration image names %s, which the image scanner reads as an inventory of the image; give it a name that does not end in %s", c.src, c.dest, name, inventorySuffix(name))
+		}
+		if files == 0 {
+			t.Errorf("%s, which the integration image copies, holds no file; the check proves nothing", c.src)
+		}
+	}
+}
+
+// TestIntegrationImageInventoryNames proves the rule of
+// TestIntegrationImageHoldsNoInventory on small Dockerfiles.
+func TestIntegrationImageInventoryNames(t *testing.T) {
+	t.Parallel()
+	buildContext := fstest.MapFS{
+		"image.json":            {},
+		"go.mod":                {},
+		"recorded.cdx.json":     {},
+		"plain/image.json":      {},
+		"mixed/image.json":      {},
+		"mixed/deep/a.spdx":     {},
+		"mixed/deep/image.cdxs": {},
+	}
+	for _, tc := range []struct {
+		name, copies string
+		want         []string
+	}{
+		{"file to .cdx", "COPY image.json ./image.cdx", []string{"image.cdx"}},
+		{"file to .cdx.json", "COPY --chown=root:root image.json ./out/image.cdx.json", []string{"out/image.cdx.json"}},
+		{"file to .spdx", "COPY image.json /src/image.spdx", []string{"/src/image.spdx"}},
+		{"file to .spdx.json", "COPY image.json image.spdx.json", []string{"image.spdx.json"}},
+		{"file to a plain name", "COPY image.json ./out/image.json", nil},
+		{"file with the name of an inventory", "COPY recorded.cdx.json ./", []string{"recorded.cdx.json"}},
+		{"file into a directory", "COPY image.json ./image.cdx/", nil},
+		{"files into a directory", "COPY image.json go.mod ./image.cdx/", nil},
+		{"one of several files", "COPY go.mod recorded.cdx.json ./out/", []string{"recorded.cdx.json"}},
+		{"directory", "COPY plain ./plain.cdx", nil},
+		{"directory with an inventory", "COPY mixed ./mixed", []string{"mixed/deep/a.spdx"}},
+		{"one file twice, plain name last", "COPY image.json ./image.cdx\nCOPY image.json ./image.json", []string{"image.cdx"}},
+		{"another stage", "COPY go.mod ./\nFROM base AS other\nCOPY image.json ./image.cdx", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			copies := integrationCopies("FROM base AS integration\n" + tc.copies + "\n")
+			if len(copies) == 0 {
+				t.Fatal("no COPY found; the case proves nothing")
+			}
+			var got []string
+			for _, c := range copies {
+				names, files, err := inventoryNames(buildContext, c)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if files == 0 {
+					t.Errorf("%s holds no file", c.src)
+				}
+				got = append(got, names...)
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("inventory names %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 // recordedImage returns the inventory and the package database in
 // testdata/licences: a few packages and programs of a real toolchain image.
 func recordedImage(t *testing.T) (inventory, packages string) {
 	t.Helper()
 	dir := filepath.Join("testdata", "licences")
-	return readFile(t, filepath.Join(dir, "image.cdx.json")), readFile(t, filepath.Join(dir, "apk-installed"))
+	return readFile(t, filepath.Join(dir, "image-inventory.json")), readFile(t, filepath.Join(dir, "apk-installed"))
 }
 
 // recordedOrigins are the source packages of recordedImage by the Alpine

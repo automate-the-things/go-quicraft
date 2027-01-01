@@ -65,19 +65,9 @@ def script(job):
     return "\n".join(out) + "\n"
 
 
-# v1.90.0: the exact text before a light job's hosted runner.
-LIGHT = ("github.server_url == 'https://github.com' && vars.CI_RUNNER_POOL == 'balanced' && "
-         "(github.event_name == 'merge_group' || github.event_name == 'push' && github.ref == 'refs/heads/main' || "
-         "github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && "
-         "contains(fromJSON('[\"light\",\"bigdisk\",\"bigdisk-docker\"]'), vars.CI_LIGHT_RUNNER) && "
-         "fromJSON(format('[\"self-hosted\",\"linux\",\"x64\",\"{0}\",\"pr-tier\"]', vars.CI_LIGHT_RUNNER)) || ")
-
-
 def shape(text, job):
-    # v1.90.0: a light job's self-hosted
-    # unit comes first, under balanced with CI_LIGHT_RUNNER set; else hosted.
-    check("runs-on: ${{ " + LIGHT + "github.server_url == 'https://github.com' && 'ubuntu-latest' || 'batch' }}" in job,
-          "H0 the job runs on a hosted ubuntu-latest runner on github.com unless balanced and CI_LIGHT_RUNNER name a light unit")
+    check("runs-on: ${{ github.server_url == 'https://github.com' && 'ubuntu-latest' || 'batch' }}" in job,
+          "H0 the job runs on a hosted ubuntu-latest runner on github.com")
     check("needs: [preflight]\n" in job, "H0 the job needs preflight only")
     # v1.80: a merge_group run also skips it when a green pull_request run of
     # the same tree proved it (the merge queue proof).

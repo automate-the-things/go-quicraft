@@ -177,10 +177,11 @@ func (c *EtcdCluster) waitForLeader(timeout time.Duration) (*etcdClusterNode, er
 }
 
 // proposeAndWait proposes cmd (built by newRequest with id) on leader and
-// waits for its own entry to apply there. If raft rejects the proposal, the
-// current leader is re-discovered and the proposal is retried on it once. A
+// waits for its own entry to apply there. If raft rejects the proposal, it is
+// retried once, on the current leader, if one is found within five seconds. A
 // node that is no longer the leader does not reject it: raft forwards it to
-// the leader that node knows. It returns the node the proposal finally went to.
+// the leader that node knows, and while it knows none Propose blocks, before
+// the apply timeout starts. It returns the node the proposal finally went to.
 func (c *EtcdCluster) proposeAndWait(leader *etcdClusterNode, id uint64, cmd []byte) (*etcdClusterNode, error) {
 	err := proposeAndWait(leader.node, leader.proposals, id, cmd)
 	if err == nil || errors.Is(err, errApplyTimeout) {

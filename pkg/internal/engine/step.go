@@ -34,11 +34,14 @@ import (
 //
 // orderedMsgs holds messages that must be sent AFTER WAL persistence
 // completes. Per Raft PhD thesis section 10.2.1, only free-order
-// messages may be sent before SaveState: those Peer.FreeOrder accepts
-// (Ping, Heartbeat, Quiesce, the pre-vote messages, some refusals, and
-// Replicate once the leader's term and vote are durable). All other
-// messages (VoteResp, HeartbeatResp, etc.) are
+// messages of the update may be sent before its SaveState: those
+// Peer.FreeOrder accepts (Ping, Heartbeat, Quiesce, the pre-vote messages,
+// some refusals, and Replicate once the leader's term and vote are durable).
+// The update's other messages (VoteResp, HeartbeatResp, etc.) are
 // deferred here and sent by the commit worker after successful persist.
+// Messages produced after the update was handed out leave separately, through
+// Peer.DrainFreeOrderMessages, which can also release a HeartbeatResp early
+// when nothing the reply depends on changed or is unpersisted.
 type commitItem struct {
 	update      proto.Update
 	node        *Node
@@ -453,7 +456,8 @@ func (w *stepWorker) tickNodeLocked(node *Node) (campaignTerm uint64, campaignLa
 // the previous one is still being committed/applied; their inbox, proposals
 // and reads are drained by processCommitPendingInbox instead. Note: tick()
 // runs for commitPending nodes too, to maintain leader heartbeat liveness. A
-// sealHeld node is neither ticked nor has its inbox stepped.
+// sealHeld node is neither ticked nor has its inbox stepped; only a snapshot
+// recovery it owes is re-driven.
 func (w *stepWorker) processReady() {
 	// Swap the ready set to clear it. We iterate all loaded nodes
 	// below rather than just the notified ones, because tick-driven
@@ -514,7 +518,14 @@ func (w *stepWorker) processReady() {
 		// its inbox and proposal queue are bounded and fill, as a paused
 		// replica's would, until the unseal retries its write.
 		if node.commitPending.Load() {
-			if node.peer != nil && !node.sealHeld.Load() {
+			// Only a snapshot recovery that is owed goes on beside the held
+			// write, so that its artifact is still checked while the barrier
+			// is sealed (redriveHeldRecovery).
+			switch {
+			case node.peer == nil:
+			case node.sealHeld.Load():
+				w.redriveHeldRecovery(node)
+			default:
 				w.processCommitPendingInbox(shardID, node)
 			}
 			continue

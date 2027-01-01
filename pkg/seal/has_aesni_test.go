@@ -51,34 +51,13 @@ func TestHasAESNI_Stable(t *testing.T) {
 }
 
 // TestHasAESNI_SelectOptimalAlgorithm asserts that SelectOptimalAlgorithm
-// picks AES-256-GCM whenever HasAESNI is true or the operation is hardware
-// backed, and the build's software fallback otherwise; in FIPS mode it picks
-// AES-256-GCM unconditionally.
+// picks AES-256-GCM whatever HasAESNI reports and whether or not the operation
+// is hardware backed.
 func TestHasAESNI_SelectOptimalAlgorithm(t *testing.T) {
-	if FIPSEnabled() {
-		for _, hw := range []bool{false, true} {
-			if got := SelectOptimalAlgorithm(hw); got != AlgAES256GCM {
-				t.Fatalf("FIPS mode: SelectOptimalAlgorithm(%v) = %s, want %s", hw, got, AlgAES256GCM)
-			}
+	for _, hw := range []bool{false, true} {
+		if got := SelectOptimalAlgorithm(hw); got != AlgAES256GCM {
+			t.Fatalf("SelectOptimalAlgorithm(%v) with HasAESNI()=%v = %s, want %s",
+				hw, HasAESNI(), got, AlgAES256GCM)
 		}
-		return
 	}
-
-	t.Run("software path follows HasAESNI", func(t *testing.T) {
-		want := softwareFallbackAlgorithm()
-		if HasAESNI() {
-			want = AlgAES256GCM
-		}
-		if got := SelectOptimalAlgorithm(false); got != want {
-			t.Fatalf("SelectOptimalAlgorithm(false) with HasAESNI()=%v = %s, want %s",
-				HasAESNI(), got, want)
-		}
-	})
-
-	t.Run("hardware backed is AES-256-GCM either way", func(t *testing.T) {
-		if got := SelectOptimalAlgorithm(true); got != AlgAES256GCM {
-			t.Fatalf("SelectOptimalAlgorithm(true) with HasAESNI()=%v = %s, want %s",
-				HasAESNI(), got, AlgAES256GCM)
-		}
-	})
 }

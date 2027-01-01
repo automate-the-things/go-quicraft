@@ -39,13 +39,15 @@ def job(text, name):
 # ---- toolchain-image.yml ----------------------------------------------------
 on = re.search(r"\non:\n((?:  .*\n)+)", WF)
 triggers = re.findall(r"^  ([a-z_]+):", on.group(1), re.M) if on else []
-check(triggers == ["push", "workflow_dispatch"], f"T1 the triggers are push and workflow_dispatch only: {triggers}")
+# v3: the schedule runs the third-party mirror alone (ci-third-party-tests.py).
+check(triggers == ["push", "workflow_dispatch", "schedule"], f"T1 the triggers are push, workflow_dispatch and the mirror's schedule: {triggers}")
 check(re.search(r"\n  push:\n    branches: \[main\]\n", WF) is not None, "T2 push is on main only")
 pub = job(WF, "publish")
 check("github.ref == 'refs/heads/main'" in pub, "T3 the job runs on refs/heads/main only (a dispatch elsewhere skips)")
 check(re.search(r"\npermissions:\n  contents: read\n\n", WF) is not None, "T4 the workflow-level permissions are contents: read alone")
 check(re.search(r"    permissions:\n      contents: read\n      packages: write ", pub) is not None, "T5 packages: write is on the publish job")
-check(code(WF).count("packages: write") == 1, "T6 packages: write appears once")
+check(code(WF).count("packages: write") == 2 and "packages: write" in job(WF, "mirror"),
+      "T6 packages: write appears on publish and, v3, on mirror only")
 secrets = sorted(set(re.findall(r"secrets\.([A-Za-z_]+)", WF)))
 check(secrets == ["GITHUB_TOKEN"], f"T7 the only secret is GITHUB_TOKEN: {secrets}")
 check("release" not in re.findall(r"runs-on: (.*)", WF)[0], "T8 the job never takes the release label")
@@ -82,11 +84,11 @@ check("github.server_url != 'https://github.com'" in pi and "RELEASE_RUNNER" not
       "C7 publish-images runs off github.com only")
 
 # ---- ci-image-cache.sh v5 ---------------------------------------------------
-check(CACHE.startswith("#!/usr/bin/env bash\n# ci-image-cache.sh v11 "), "S1 the script is v11")
+check(CACHE.startswith("#!/usr/bin/env bash\n# ci-image-cache.sh v18 "), "S1 the script is v18")
 check('https://github.com) ghcr "$@" ;;' in CACHE, "S2 github.com takes the ghcr.io path")
 # v6: the github.com path is content_hash, ghcr_digest and ghcr.
 g = CACHE[CACHE.index("content_hash() {"):CACHE.index("\n}\n", CACHE.index("ghcr() {"))]
-check('docker pull -q "ghcr.io/$path@$digest"' in g, "S3 pull pulls by digest")
+check('pull_image "ghcr.io/$path@$digest"' in g, "S3 pull pulls by digest")
 check("make docker-build" not in g.split("publish)")[0], "S4 pull never builds")
 check("--password-stdin" in g and "-K -" in g, "S5 the token reaches docker and curl on stdin")
 check(not re.search(r"(-u|--user|-p|--password)\s+\"?\$\{?GHCR_TOKEN", g) and "Bearer $tok\"" not in g.replace("Bearer %s", ""),
