@@ -19,6 +19,8 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"os"
+	"os/exec"
 	"runtime/debug"
 	"slices"
 	"strings"
@@ -269,10 +271,6 @@ func TestSetupRecords(t *testing.T) {
 	}
 }
 
-// TestSetupRecordsHoldTheProbeError pins how the record of a failed probe holds
-// an error of the encryptor: it is formatted when the lock is released, the
-// logged form of an error that has one stands for its text, and a text method
-// that panics loses no record.
 // groupedError is an error whose logged form is a group with a member that has a
 // logged form of its own, one level down or, when nested, two and three.
 type groupedError struct{ nested bool }
@@ -314,6 +312,10 @@ func TestProbeRecordAsksTheHandlerOnce(t *testing.T) {
 	h.wantOne(t, probeRecordMessage, "(*Barrier).contextBindingFor.func")
 }
 
+// TestSetupRecordsHoldTheProbeError pins how the record of a failed probe holds
+// an error of the encryptor: it is formatted when the lock is released, the
+// logged form of an error that has one stands for its text, and a text method
+// that panics loses no record.
 func TestSetupRecordsHoldTheProbeError(t *testing.T) {
 	for _, c := range []struct {
 		name  string
@@ -340,6 +342,265 @@ func TestSetupRecordsHoldTheProbeError(t *testing.T) {
 			want := probeRecord((&AADBindingProbeError{Stage: "encrypt", Err: errors.New(c.want)}).Error())
 			if len(h.records) != 3 || h.records[0] != want {
 				t.Fatalf("the records are\n%s\nwant 3, the first being\n%s", strings.Join(h.records, "\n"), want)
+			}
+		})
+	}
+}
+
+// notResolvedFurther stands in a record for a member that is not resolved.
+const notResolvedFurther = "(logged form not resolved further)"
+
+// logValueLimit is the number of LogValue calls along one path.
+const logValueLimit = 100
+
+// formError is an error whose logged form is what form returns. It counts the
+// calls and ends by itself at the call after the last one it allows, so that a
+// test of a form without an end reports its failure.
+type formError struct {
+	form  func(e *formError) slog.Value
+	last  int
+	calls int
+}
+
+func (*formError) Error() string { return "the sealed text" }
+
+func (e *formError) LogValue() slog.Value {
+	e.calls++
+	if e.calls > e.last {
+		return slog.StringValue("the form was asked for too often")
+	}
+	return e.form(e)
+}
+
+// newValueError is an error whose logged form is a group of width members, each
+// a new error of the same kind. All of them count in calls and end by themselves
+// as a formError does.
+type newValueError struct {
+	id    int
+	width int
+	last  int
+	calls *int
+}
+
+func (*newValueError) Error() string { return "the sealed text" }
+
+func (e *newValueError) LogValue() slog.Value {
+	*e.calls++
+	if *e.calls > e.last {
+		return slog.StringValue("the form was asked for too often")
+	}
+	members := make([]slog.Attr, e.width)
+	for i := range members {
+		members[i] = slog.Any("next", &newValueError{id: *e.calls, width: e.width, last: e.last, calls: e.calls})
+	}
+	return slog.GroupValue(members...)
+}
+
+// sliceError is an error of a type that cannot be compared. Its logged form
+// holds the error itself. It counts and ends by itself as a formError does.
+type sliceError []*int
+
+func (sliceError) Error() string { return "the sealed text" }
+
+func (e sliceError) LogValue() slog.Value {
+	*e[0]++
+	if *e[0] > 3*logValueLimit {
+		return slog.StringValue("the form was asked for too often")
+	}
+	return slog.GroupValue(slog.Any("self", e))
+}
+
+// wrappedSliceError is an error of a type that can be compared, with a value
+// that cannot. Its logged form holds the error itself.
+type wrappedSliceError struct{ inner any }
+
+func (wrappedSliceError) Error() string { return "the sealed text" }
+
+func (e wrappedSliceError) LogValue() slog.Value {
+	calls := e.inner.([]*int)[0]
+	*calls++
+	if *calls > 3*logValueLimit {
+		return slog.StringValue("the form was asked for too often")
+	}
+	return slog.GroupValue(slog.Any("self", e))
+}
+
+// shorten keeps the message of a failed test readable.
+func shorten(text string) string {
+	if len(text) <= 400 {
+		return text
+	}
+	return text[:200] + " ... " + text[len(text)-200:]
+}
+
+// probeRecords returns the records of an Initialize whose probe fails with
+// cause.
+func probeRecords(t *testing.T, cause error) []string {
+	t.Helper()
+	b := MustNewBarrier(DefaultBarrierConfig(1))
+	enc := newFaultyAADEncryptor(context.Background(), t)
+	enc.encryptErr = cause
+	h := &setupHandler{b: b}
+	out := callWithHandler(t, h, func() (uint64, error) {
+		return 0, b.Initialize(context.Background(), &hwStrategy{hwEnc: enc}, Credentials{})
+	})
+	if out != (rotateOutcome{}) {
+		t.Fatalf("Initialize ended with %+v, want a plain return", out)
+	}
+	return h.records
+}
+
+// TestProbeRecordOfAFormWithoutEnd pins that the record of a probe error whose
+// logged form leads back to itself is written once and holds a fixed text in
+// place of the member that does.
+func TestProbeRecordOfAFormWithoutEnd(t *testing.T) {
+	self := &formError{last: 3 * logValueLimit, form: func(e *formError) slog.Value {
+		return slog.GroupValue(slog.Int("code", 7), slog.Any("self", e))
+	}}
+	direct := &formError{last: 3 * logValueLimit, form: func(e *formError) slog.Value { return slog.AnyValue(e) }}
+	second := &formError{last: 3 * logValueLimit}
+	first := &formError{last: 3 * logValueLimit, form: func(*formError) slog.Value {
+		return slog.GroupValue(slog.Any("second", second))
+	}}
+	second.form = func(*formError) slog.Value { return slog.GroupValue(slog.Any("first", first), slog.Int("code", 7)) }
+
+	for _, c := range []struct {
+		name  string
+		cause error
+		want  string
+	}{
+		{"member", self, "[code=7 self=" + notResolvedFurther + "]"},
+		{"itself", direct, notResolvedFurther},
+		{"through another error", first, "[second=[first=" + notResolvedFurther + " code=7]]"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			records := probeRecords(t, c.cause)
+			want := probeRecord((&AADBindingProbeError{Stage: "encrypt", Err: errors.New(c.want)}).Error())
+			if len(records) != 3 || records[0] != want {
+				t.Fatalf("%d records, want 3; the first is\n%s\nwant\n%s", len(records), shorten(records[0]), want)
+			}
+		})
+	}
+}
+
+// groupInItselfProcess is the environment variable that marks the process
+// TestProbeRecordOfAGroupInItself starts.
+const groupInItselfProcess = "QUICRAFT_SEAL_TEST_GROUP_IN_ITSELF"
+
+// TestProbeRecordOfAGroupInItself pins the record of a probe error whose logged
+// form is a group that is a member of itself. The group has no method that counts
+// and ends by itself, so the check runs in a process of its own.
+func TestProbeRecordOfAGroupInItself(t *testing.T) {
+	if os.Getenv(groupInItselfProcess) == "" {
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatalf("Executable: %v", err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, exe, "-test.run=^TestProbeRecordOfAGroupInItself$")
+		cmd.Env = append(os.Environ(), groupInItselfProcess+"=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("the process ended with %v:\n%s", err, shorten(string(out)))
+		}
+		return
+	}
+
+	debug.SetMaxStack(16 << 20)
+	// GroupValue keeps the array of its members, so this group holds itself.
+	group := make([]slog.Attr, 2)
+	group[1] = slog.Int("code", 7)
+	group[0] = slog.Attr{Key: "group", Value: slog.GroupValue(group...)}
+	records := probeRecords(t, &formError{last: 1, form: func(*formError) slog.Value { return slog.GroupValue(group...) }})
+	text := "[group=" + notResolvedFurther + " code=7]"
+	want := probeRecord((&AADBindingProbeError{Stage: "encrypt", Err: errors.New(text)}).Error())
+	if len(records) != 3 || records[0] != want {
+		t.Fatalf("%d records, want 3; the first is\n%s\nwant\n%s", len(records), shorten(records[0]), want)
+	}
+}
+
+// TestProbeRecordLimitsLogValueCalls pins that a path of LogValue calls ends
+// after logValueLimit calls when no value on it can be recognised, and that the
+// comparison of values that cannot be compared does not panic.
+func TestProbeRecordLimitsLogValueCalls(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		cause func(calls *int) error
+	}{
+		{"new value each time", func(calls *int) error { return &newValueError{width: 1, last: 3 * logValueLimit, calls: calls} }},
+		{"type without comparison", func(calls *int) error { return sliceError{calls} }},
+		{"value without comparison", func(calls *int) error { return wrappedSliceError{[]*int{calls}} }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			calls := 0
+			records := probeRecords(t, c.cause(&calls))
+			if len(records) != 3 || strings.Count(records[0], notResolvedFurther) != 1 {
+				t.Errorf("%d records, want 3, the first with %q once:\n%s", len(records), notResolvedFurther, shorten(records[0]))
+			}
+			if calls != logValueLimit {
+				t.Errorf("LogValue ran %d times, want %d", calls, logValueLimit)
+			}
+		})
+	}
+}
+
+// TestProbeRecordEndsForABranchingForm pins that a logged form whose every group
+// holds two new errors ends as well, and that a member beside one without an end
+// is still resolved.
+func TestProbeRecordEndsForABranchingForm(t *testing.T) {
+	const last = 50 * logValueLimit
+	calls := 0
+	records := probeRecords(t, &newValueError{width: 2, last: last, calls: &calls})
+	if len(records) != 3 || !strings.Contains(records[0], notResolvedFurther) {
+		t.Errorf("%d records, want 3, the first with %q:\n%s", len(records), notResolvedFurther, shorten(records[0]))
+	}
+	if calls > last {
+		t.Errorf("LogValue ran more than %d times", last)
+	}
+
+	calls = 0
+	beside := &formError{last: 1, form: func(*formError) slog.Value {
+		return slog.GroupValue(
+			slog.Any("endless", &newValueError{width: 1, last: 3 * logValueLimit, calls: &calls}),
+			slog.Any("cause", &redactedError{}))
+	}}
+	records = probeRecords(t, beside)
+	if !strings.Contains(records[0], notResolvedFurther) || !strings.Contains(records[0], "cause=the text for logs]") {
+		t.Errorf("the record does not hold both members:\n%s", shorten(records[0]))
+	}
+}
+
+// TestProbeRecordKeepsAFiniteForm pins that every member of a finite logged form
+// is resolved: the same error twice side by side, and the innermost member of
+// more nested groups than the limit on LogValue calls.
+func TestProbeRecordKeepsAFiniteForm(t *testing.T) {
+	shared := &formError{last: 2, form: func(*formError) slog.Value {
+		return slog.GroupValue(slog.Any("cause", &redactedError{}))
+	}}
+	twice := &formError{last: 1, form: func(*formError) slog.Value {
+		return slog.GroupValue(slog.Any("a", shared), slog.Any("b", shared))
+	}}
+	const depth = 3 * logValueLimit
+	deep := &formError{last: 1, form: func(*formError) slog.Value {
+		v := slog.AnyValue(&redactedError{})
+		for range depth {
+			v = slog.GroupValue(slog.Attr{Key: "in", Value: v})
+		}
+		return v
+	}}
+	for _, c := range []struct {
+		name  string
+		cause error
+		want  string
+	}{
+		{"side by side", twice, "[a=[cause=the text for logs] b=[cause=the text for logs]]"},
+		{"deep groups", deep, strings.Repeat("[in=", depth) + "the text for logs" + strings.Repeat("]", depth)},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			records := probeRecords(t, c.cause)
+			want := probeRecord((&AADBindingProbeError{Stage: "encrypt", Err: errors.New(c.want)}).Error())
+			if len(records) != 3 || records[0] != want {
+				t.Fatalf("%d records, want 3; the first is\n%s\nwant\n%s", len(records), shorten(records[0]), shorten(want))
 			}
 		})
 	}
