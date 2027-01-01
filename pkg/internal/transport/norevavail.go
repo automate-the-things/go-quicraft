@@ -5,6 +5,9 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/asn1"
+
+	"golang.org/x/crypto/cryptobyte"
+	cryptobyte_asn1 "golang.org/x/crypto/cryptobyte/asn1"
 )
 
 // The extensions RFC 9608 Section 3 names, by object identifier.
@@ -15,8 +18,8 @@ var (
 	oidAuthorityInfoAccess   = asn1.ObjectIdentifier{1, 3, 6, 1, 5, 5, 7, 1, 1}
 )
 
-// ocspMethodDER is the encoding of id-ad-ocsp, 1.3.6.1.5.5.7.48.1.
-var ocspMethodDER = []byte{0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01}
+// ocspMethod is the encoded content of id-ad-ocsp, 1.3.6.1.5.5.7.48.1.
+var ocspMethod = []byte{0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01}
 
 // refuseNoRevAvailContradiction returns a *NoRevAvailContradictionError when a
 // certificate of the verified chains has noRevAvail together with something RFC
@@ -68,24 +71,69 @@ func noRevAvailConflict(cert *x509.Certificate) string {
 }
 
 // ocspConflict looks for an OCSP location, of any name form, in the value of an
-// authority information access extension. A value that cannot be read is a
-// conflict too: it can hide such a location.
+// authority information access extension. A value that does not have the form of
+// RFC 5280 Section 4.2.2.1 is a conflict too: it can hide such a location.
+// crypto/x509 accepts some of those values.
+//
+// An empty list is such a value: the RFC asks for at least one entry.
 func ocspConflict(value []byte) string {
-	// The method stays encoded: encoding/asn1 refuses an identifier with a
-	// large component, which another method may have.
-	var descriptions []struct {
-		Method   asn1.RawValue
-		Location asn1.RawValue
+	const unreadable = "unreadable authority information access"
+	in := cryptobyte.String(value)
+	var list cryptobyte.String
+	if !in.ReadASN1(&list, cryptobyte_asn1.SEQUENCE) || !in.Empty() || list.Empty() {
+		return unreadable
 	}
-	if rest, err := asn1.Unmarshal(value, &descriptions); err != nil || len(rest) != 0 {
-		return "unreadable authority information access"
-	}
-	for _, d := range descriptions {
-		if bytes.Equal(d.Method.FullBytes, ocspMethodDER) {
+	for !list.Empty() {
+		var entry, method cryptobyte.String
+		if !list.ReadASN1(&entry, cryptobyte_asn1.SEQUENCE) ||
+			!entry.ReadASN1(&method, cryptobyte_asn1.OBJECT_IDENTIFIER) || !wellFormedOID(method) ||
+			!skipGeneralName(&entry) || !entry.Empty() {
+			return unreadable
+		}
+		if bytes.Equal(method, ocspMethod) {
 			return "OCSP location"
 		}
 	}
 	return ""
+}
+
+// wellFormedOID reports whether content is the content of an object identifier:
+// one or more components, each complete and without padding (X.690 Section
+// 8.19.2). It sets no limit on a component. The decoders of encoding/asn1 and
+// cryptobyte do, and a method other than OCSP may have a larger one.
+func wellFormedOID(content []byte) bool {
+	start := true // the next byte is the first one of a component
+	for _, b := range content {
+		if start && b == 0x80 {
+			return false
+		}
+		start = b&0x80 == 0
+	}
+	return len(content) > 0 && start
+}
+
+// skipGeneralName reads one GeneralName (RFC 5280 Section 4.2.1.6) and reports
+// whether there was one. It checks the tag and the length, not the name itself:
+// the method alone decides about an entry.
+func skipGeneralName(in *cryptobyte.String) bool {
+	var name cryptobyte.String
+	var tag cryptobyte_asn1.Tag
+	if !in.ReadAnyASN1(&name, &tag) {
+		return false
+	}
+	switch tag {
+	case cryptobyte_asn1.Tag(0).ContextSpecific().Constructed(), // otherName
+		cryptobyte_asn1.Tag(1).ContextSpecific(),               // rfc822Name
+		cryptobyte_asn1.Tag(2).ContextSpecific(),               // dNSName
+		cryptobyte_asn1.Tag(3).ContextSpecific().Constructed(), // x400Address
+		cryptobyte_asn1.Tag(4).ContextSpecific().Constructed(), // directoryName
+		cryptobyte_asn1.Tag(5).ContextSpecific().Constructed(), // ediPartyName
+		cryptobyte_asn1.Tag(6).ContextSpecific(),               // uniformResourceIdentifier
+		cryptobyte_asn1.Tag(7).ContextSpecific(),               // iPAddress
+		cryptobyte_asn1.Tag(8).ContextSpecific():               // registeredID
+		return true
+	}
+	return false
 }
 
 // extension returns the extension of cert with the identifier id, or nil.
