@@ -16,7 +16,16 @@
 
 package engine
 
+import "errors"
+
 // chachaCompiledIn reports whether this build contains ChaCha20-Poly1305. It
 // comes from the build tag, not from the seal package, so a cipher missing from
 // that package's registry is a failure and not an expected refusal.
 const chachaCompiledIn = false
+
+// openChaChaFrame has no cipher to open a frame with in this build; see the
+// !fips variant of this file. The tests stop at the barrier's refusal before
+// they reach it.
+func openChaChaFrame(_ []byte, _ uint64, _, _ []byte) ([]byte, error) {
+	return nil, errors.New("ChaCha20-Poly1305 is not part of a FIPS build")
+}
