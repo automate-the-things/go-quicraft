@@ -312,8 +312,9 @@ func engineView(h *Host, shardID uint64) (*ShardInfo, error) {
 // caughtUpLeader chooses between the full replicas 0 and 1: it returns the one
 // that leads once the other has applied all the leader had applied after a
 // linearizable read, with both applied indexes. info reports a replica's view
-// of the shard and read runs the read on it. When wait ends first, the error
-// is that of the last attempt, and the replica is -1 if none ever led.
+// of the shard and read runs the read on it. Nothing is accepted once wait is
+// over: no attempt starts then, and one that is still running fails. The error
+// is then that of the last attempt, and the replica is -1 if none ever led.
 //
 // The read returns once the leader has applied an entry of its own term, so
 // its applied index then covers all it inherited or appended on its election.
@@ -381,11 +382,24 @@ func caughtUpLeader(wait time.Duration, info func(replica int) (*ShardInfo, erro
 		}) {
 			return errors.New("the other full replica stayed behind")
 		}
-		return stop
+		if stop != nil {
+			return stop
+		}
+		// waitUntil calls its condition before it reads the clock.
+		if !time.Now().Before(deadline) {
+			return errors.New("the other full replica was seen caught up only after the deadline")
+		}
+		return nil
 	}
 
 	lead = -1
 	waitUntil(wait, func() bool {
+		if !time.Now().Before(deadline) {
+			if err == nil {
+				err = errors.New("no attempt started before the deadline")
+			}
+			return true
+		}
 		err = attempt()
 		return err == nil
 	})
