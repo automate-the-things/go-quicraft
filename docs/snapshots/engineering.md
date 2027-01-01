@@ -446,6 +446,13 @@ artifact is then rejected, reported and counted while the barrier is still
 sealed, and that rejection ends the wait. An artifact that passes goes on
 waiting. The attempt after the unseal makes every check.
 
+A log write of the same shard can be held at the same sealed barrier. The shard
+is then frozen, but the step worker still re-drives the waiting recovery, so the
+checks above go on. The held write stays as it is until the unseal. If the
+barrier is unsealed in the middle of an attempt, the write completes while the
+snapshot is restored, and no committed entry is applied before the restore ends.
+A commit or an apply that is in progress, and not held, keeps a re-drive out.
+
 The limit of five holds for every other refusal, including an encrypted snapshot
 with no barrier configured and an artifact that does not decrypt under an
 unsealed barrier.

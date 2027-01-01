@@ -29,9 +29,11 @@ const DefaultReportInterval uint64 = 10
 // report interval: two intervals.
 const gcTick = 2 * DefaultReportInterval
 
-// ChangeTickThreshold is the number of ticks that must be exceeded between
-// rate limit state transitions, preventing thrashing when load oscillates
-// around the threshold. InMemRateLimiter names the exceptions.
+// ChangeTickThreshold is the number of ticks a rate limit state must
+// outlast before the next transition, preventing thrashing when load
+// oscillates around the threshold. The comparison is strict: a limiter that
+// became limited releases on the eleventh tick after that at the earliest,
+// whatever the report interval. InMemRateLimiter names the two exceptions.
 const ChangeTickThreshold uint64 = 10
 
 // RateLimiter provides simple atomic size tracking with a hard limit.
@@ -166,11 +168,10 @@ type followerState struct {
 // Hysteresis prevents thrashing: the rate limiter becomes limited when
 // any tracked size exceeds 100% of maxSize, and becomes unlimited only
 // when all tracked sizes drop below 70% of maxSize. State transitions
-// are debounced by ChangeTickThreshold ticks. Two exceptions: LimitNow
-// limits at once, and when every counted size is zero the limiter is
-// unlimited at once, so a shard that
-// holds nothing always admits one entry, however large, and a small limit
-// cannot wedge it.
+// are debounced: a state lasts more than ChangeTickThreshold ticks. Two
+// exceptions: LimitNow limits at once, and when every counted size is zero
+// the limiter is unlimited at once, so a shard that holds nothing always
+// admits one entry, however large, and a small limit cannot wedge it.
 //
 // The local size counts the shard's unapplied in-memory entries; the
 // held bytes add what the log store reports through SetStoredSource.
@@ -344,13 +345,23 @@ func (r *InMemRateLimiter) countedBytes() uint64 {
 	return maxSz
 }
 
+// BelowRelease reports whether sz is a size a limited replica is released
+// at: less than 70% of the limit, or nothing at all, which releases under any
+// limit, however small. It is the one definition of the release level: the
+// limiter applies it to the largest counted size, and a quiesced follower to
+// its own, to know when the leader needs no further report from it. Safe for
+// concurrent access.
+func (r *InMemRateLimiter) BelowRelease(sz uint64) bool {
+	return sz == 0 || sz < r.rl.maxSize*7/10
+}
+
 // limitedBy performs the raw threshold check on the largest counted size
 // with asymmetric thresholds (100% to become limited, 70% to become
 // unlimited).
 func (r *InMemRateLimiter) limitedBy(maxSz uint64) bool {
 	if r.limited {
-		// To exit rate limiting: require all sizes below 70%.
-		return maxSz >= r.rl.maxSize*7/10
+		// To exit rate limiting: require all sizes below the release level.
+		return !r.BelowRelease(maxSz)
 	}
 	// To enter rate limiting: any size above 100%.
 	return maxSz > r.rl.maxSize

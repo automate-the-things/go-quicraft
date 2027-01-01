@@ -481,6 +481,13 @@ type Config struct {
 	// on the wire. It is set once and never changed while the transport runs.
 	PeerVerifier PeerVerifier
 
+	// PeerAuthenticator, when set, runs the second version of that exchange
+	// in its place (see peerauth.go): each end asks the other for an
+	// authenticator and checks the one it gets. The refusals are those of
+	// PeerVerifier. A peer that runs the first version, or none, is refused.
+	// A configuration with both hooks is refused with ErrPeerHookConflict.
+	PeerAuthenticator PeerAuthenticator
+
 	// OnPeerRefused, when set, is told of every peer refused by the
 	// peer-verification exchange, inbound or outbound: remote is the
 	// connection's remote address and err is a *PeerVerificationError. It is
@@ -693,6 +700,9 @@ func (c *Config) Validate() error {
 	}
 	if c.MaxStreamsPerConnection < 1 {
 		return ErrInvalidMaxStreamsPerConnection
+	}
+	if c.PeerVerifier != nil && c.PeerAuthenticator != nil {
+		return ErrPeerHookConflict
 	}
 	return validateMTLSConfig(c.MTLSConfig)
 }
