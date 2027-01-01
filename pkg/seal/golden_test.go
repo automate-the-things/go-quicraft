@@ -244,21 +244,26 @@ func TestGoldenSealedStateMAC(t *testing.T) {
 
 // TestGoldenSealedStateMAC_LastCandidate reads the version-2 MAC v1.0.0-rc.2
 // wrote: HMAC-SHA256 over the same fields without a record. The fixture is
-// never regenerated.
+// never regenerated. It calls the verifier's own computation, which
+// scripts/check-disk-format.sh recognises as a reader of the kept bytes;
+// TestGoldenSealedStateMAC_LastCandidateVerifies goes through the barrier.
 func TestGoldenSealedStateMAC_LastCandidate(t *testing.T) {
 	raw := golden.Load(t, "sealed-state-mac.v1.0.0-rc.2.bin")
 	state := goldenSealedState()
 	state.StateMAC = raw
-	b := MustNewBarrier(DefaultBarrierConfig(goldenDeploymentID))
-	if err := b.verifyStateMACOf(goldenRootKey, state, "read the kept fixture"); err != nil {
-		t.Fatalf("verifyStateMACOf: %v", err)
-	}
-	checkGoldenStateMAC(t, raw, goldenSealedState())
-	again, err := sealedStateMAC(goldenRootKey, goldenDeploymentID, goldenSealedState())
+	want, err := sealedStateMAC(goldenRootKey, goldenDeploymentID, state)
 	if err != nil {
 		t.Fatalf("sealedStateMAC: %v", err)
 	}
-	checkGoldenReencoded(t, "sealed-state-mac.v1.0.0-rc.2.bin", again)
+	if !bytes.Equal(raw, want) {
+		t.Fatalf("state MAC of the last candidate = %x, computed %x", raw, want)
+	}
+}
+
+// TestGoldenSealedStateMAC_LastCandidateVerifies checks the kept MAC through
+// the barrier.
+func TestGoldenSealedStateMAC_LastCandidateVerifies(t *testing.T) {
+	checkGoldenStateMAC(t, golden.Load(t, "sealed-state-mac.v1.0.0-rc.2.bin"), goldenSealedState())
 }
 
 // goldenSealedJSON returns the stored form of a whole sealed root key that the
