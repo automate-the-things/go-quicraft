@@ -231,7 +231,8 @@ func NewDeferredSoftwareStrategy() *SoftwareStrategy {
 // does. A sealed root key names the work factor it was sealed at, so any
 // strategy with the passphrase unseals it; the factor given here is what this
 // strategy seals with. The exception is a key sealed by v1.0.0-rc.2 or earlier,
-// which names none and opens only with a strategy carrying the SAME factor.
+// which names none and opens only with a strategy carrying the SAME factor, or,
+// when it was sealed at the defaults, with a strategy of the other KDF.
 // NewDeferredSoftwareStrategyFromParameters takes the factor from a sealed key.
 func NewDeferredSoftwareStrategyWithParams(version KDFVersion, params KDFParams) (*SoftwareStrategy, error) {
 	// Same order, and the same two errors, as newSoftwareStrategy: absence of
@@ -382,7 +383,8 @@ func (s *SoftwareStrategy) KDFVersion() KDFVersion { return s.kdfVersion }
 // These are the costs of what this strategy SEALS. A sealed root key names the
 // costs it was sealed at, which can be others; read those with
 // SealedRootKey.PassphraseParameters. Only a key sealed by v1.0.0-rc.2 or earlier
-// names none. It opens with the costs returned here, and nothing else holds them.
+// names none. It opens with the costs returned here, or with the defaults of its
+// KDF when that is not this strategy's, and nothing else holds them.
 //
 // KDFParams is a plain value struct, so the caller gets a copy and cannot mutate
 // the strategy through it.
