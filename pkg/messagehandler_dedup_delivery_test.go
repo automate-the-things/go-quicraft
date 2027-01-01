@@ -26,8 +26,8 @@ import (
 // TestHandleSnapshot_DedupReportsFailedReDelivery: a repeated snapshot is
 // answered by giving the recorded one to raft again. When raft's queue takes
 // none of the attempts the receive fails, as a first delivery does, so the
-// sender does not count a transfer that raft never saw; the recovery a replica
-// behind the snapshot needs is requested all the same.
+// transport does not report a snapshot that raft never saw as received; the
+// recovery a replica behind the snapshot needs is requested all the same.
 func TestHandleSnapshot_DedupReportsFailedReDelivery(t *testing.T) {
 	const shardID, localID, fromID, index = uint64(76), uint64(1), uint64(2), uint64(700)
 	refuse := func(int, *engine.Node) bool { return false }

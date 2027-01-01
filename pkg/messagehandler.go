@@ -1441,8 +1441,10 @@ func (h *hostMessageHandler) HandleSnapshot(chunks []proto.SnapshotChunk, peer t
 			//
 			// A delivery raft's queue refused to the end of the retries fails
 			// the receive, as a first delivery does: answered with nil, the
-			// sender would count a transfer raft never saw. The error is
-			// returned only after the recovery below is requested.
+			// transport would report a snapshot raft never saw as received.
+			// The sender is not told either way; it sends again when its wait
+			// for raft's acknowledgement ends. The error is returned only
+			// after the recovery below is requested.
 			var deliverErr error
 			if !deliverWithRetry(
 				func() bool { return h.engine.DeliverLocalTo(node, installMsg) },
