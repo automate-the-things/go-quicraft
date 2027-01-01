@@ -312,14 +312,22 @@ func (p *relocatePlan) livePaths(newSnapshotDir string) []string {
 	return live
 }
 
-// checkRelocateArguments refuses a loaded or retired replica, a pending
-// RemoveData and a relative dataDir, in that order.
+// checkRelocateArguments refuses a loaded or retired replica, with an empty
+// dataDir a NodeHostDir with too many links, a pending RemoveData and a relative
+// dataDir, in that order. The links come before the removal record because its
+// lookup goes through NodeHostDir.
 func (h *Host) checkRelocateArguments(shardID, replicaID uint64, dataDir string) error {
 	if err := h.refuseLoadedReplica(shardID, replicaID); err != nil {
 		return err
 	}
 	if err := h.refuseRetiredReplica(shardID, replicaID); err != nil {
 		return err
+	}
+	if dataDir == "" {
+		p := &relocatePlan{shardID: shardID, replicaID: replicaID}
+		if err := p.refuseTooManyLinks(relocateRoot(h.cfg.NodeHostDir, dataDir)); err != nil {
+			return err
+		}
 	}
 	if _, pending, err := h.readRemoveDataIntent(shardID, replicaID); err != nil {
 		return err
