@@ -1170,15 +1170,27 @@ The `snapshotReceiver` enforces host-wide limits:
 - **MaxConcurrentSnapshotReceives** (default 4): parallel inbound transfers,
   across every peer.
 - **MaxSnapshotReceiveMemory** (default 1 GB): total in-flight chunk memory.
-  `receiveChunks` keeps every accepted chunk for the whole transfer, and its
-  data is charged for that long. The file path and the membership, which every
-  chunk repeats, are kept and charged once for each file of the snapshot
-  (`chunkFile`). The fixed record of a chunk, its `proto.SnapshotChunk` struct
-  and fixed fields, is charged to an allowance of its own on top of the budget:
-  one sixty-fourth of it, and for one peer one sixty-fourth of its share. So a
-  snapshot the budget admits in 2 MiB chunks is admitted in the 64 KiB chunks of
-  a host with the least send rate. A flood of minimum-size chunks ends at the
-  allowance. While a chunk is read, its whole frame and struct are reserved.
+  `receiveChunks` keeps every accepted chunk for the whole transfer, and what it
+  keeps is charged for that long. A chunk frame of up to 512 KiB is read into one
+  buffer of the transfer (`chunkFile`), which every such frame uses again. Its
+  data is copied into memory of its own length, and nothing else refers to the
+  buffer. The file path and the membership, which every chunk repeats, are kept
+  and charged once for each file of the snapshot. A digest of them is compared
+  for every further chunk. A larger frame is kept whole, because its data is a
+  part of it, and is charged whole. While a chunk is read, its whole frame and
+  its `proto.SnapshotChunk` struct are reserved, so memory is charged before it
+  is filled.
+
+  An allowance on top of the budget (`reserveAllowance`) has two parts. The
+  record of each chunk, its struct and fixed fields, counts against one
+  sixty-fourth of the budget, and for one peer one sixty-fourth of its share. The
+  buffers have 512 KiB for each transfer that may run at once, and for one peer
+  for each of its transfers. Neither part can use the other, so a flood of
+  minimum-size chunks ends at the sixty-fourth. Received snapshots use at most
+  the sum: `MaxSnapshotReceiveMemory` × 65/64 +
+  `MaxConcurrentSnapshotReceives` × 512 KiB. A snapshot the budget admits in
+  2 MiB chunks is admitted in the 64 KiB chunks of a host with the least send
+  rate.
   `TransportConfig.Validate` refuses a value above 0 but below
   `proto.MaxSnapshotChunkDataLen` plus 64 KiB, the memory one largest chunk
   needs; 0 selects the default. Every rejection names
@@ -1271,28 +1283,47 @@ start does not make up for a standstill later. And the whole transfer has a limi
 (`transferLimit`), the longer of two: what the declared work takes at
 `MaxSnapshotReceiveRate` times 16, between 5 minutes and an hour
 (`transferBudget`), and 16 s for each declared chunk, which can pass the hour.
-The second is there for a host that paces what it sends: a chunk carries what
-its rate passes in one second, and one of eight transfers gets every eighth, so
-16 s is twice what an honest chunk takes. The declared count is bounded by
+The second is there for a host that paces what it sends: each of its frames is
+on its way for 8 s at the most (see the send rate below), so 16 s is twice what
+an honest chunk takes. The declared count is bounded by
 `maxAdmissibleChunkCount`, so the limit is too.
 
 **Send rate:** `MaxSnapshotSendRate` puts everything a host sends in snapshots
 under one `snapshotSendBudget`, `SendSnapshotStreaming` and `SendSnapshot`
-alike. A transfer first takes one of eight turns; a ninth waits before it opens
-its stream, until a turn is free or the transport closes. Before each chunk the
-transfer waits until the rate has passed that frame. The transfers take the rate
-in pieces of about one second each, one behind the other, so they share it
-evenly, and when one ends the others get its part. The wait holds no lock, and
-the write deadline of a chunk starts after it. Snapshots have streams of their
-own, so heartbeats, votes and log entries never wait for the budget. A snapshot
-producer asks `SnapshotSendChunkSize` once for each transfer: the header
-declares the number of chunks before the first one is sent. With the setting at
-0 there is no budget, no turn and no wait.
+alike. What counts is the encoded frame, with the path and the membership that
+every chunk repeats. A snapshot producer asks `SnapshotSendChunkSize` once for
+each transfer, because the header declares the number of chunks before the first
+one is sent. The frame is what the rate passes in one second, between 64 KiB and
+2 MiB, and never less than twice what it repeats, so at least half of it is data.
+With the setting at 0 the data of a chunk is 2 MiB, and there is no
+budget, no turn and no wait.
+
+A transfer first takes a turn (`begin`). As many run at once as leave each frame
+8 s (`snapshotFrameSeconds`) on its way, against the 30 s a receiver waits for
+it: eight with frames of the usual size, fewer when the largest frame of any of
+them is larger, one at the least. At 64 KB/s, eight transfers with frames of
+64 KiB run at once, and four with frames of 128 KiB. A further transfer waits
+before it opens its stream, until it is its turn or the transport closes. The
+turns go in the order the transfers came, and none with small frames passes one
+with large ones, so each gets its turn.
+
+A frame that takes longer than 8 s with no other transfer running is never
+started. The send ends with `SnapshotSendRateTooLowError`, which names the rate
+it needs, one eighth of the frame for each second. The host logs it, and
+`IncMessagesDropped` counts it with the reason `snapshot_send_rate`. At the least
+rate that is a path and membership of more than 256 KiB.
+
+Before each chunk the transfer waits until the rate has passed that frame. The
+transfers take the rate in quarters of a usual frame, one behind the other, so
+they share it evenly, and when one ends the others get its part. The wait holds
+no lock, and the write deadline of a chunk starts after it. Snapshots have
+streams of their own, so heartbeats, votes and log entries never wait for the
+budget.
 
 Source: `pkg/internal/transport/snapshot_send_rate.go`
 
 **Memory budget safety:** `receiveChunks` uses a `defer` statement to restore
-`charged` and `records` to the memory budgets on all exit paths, including early
+`charged` and `beside` to the memory budget and its allowance on all exit paths, including early
 returns on error. Without this, early returns after processing N>0 chunks would
 permanently leak the budget for those chunks, eventually starving other
 snapshot receives.
@@ -1884,7 +1915,7 @@ label values from them creates unbounded Prometheus child series.
 | Counter | Reasons |
 |---------|---------|
 | `IncSnapshotsRejected` | `shutdown`, `concurrency_limit`, `memory_budget`, `liveness`, `malformed`, `io_error`, `unauthorized`, `not_accepting` |
-| `IncMessagesDropped` | `unresolved_target`, `queue_full`, `stream_unavailable`, `write_failed`, `marshal_failed`, `protocol_violation`, `unsendable`, `peer_rejected`, `identity_mismatch` |
+| `IncMessagesDropped` | `unresolved_target`, `queue_full`, `stream_unavailable`, `write_failed`, `marshal_failed`, `protocol_violation`, `unsendable`, `peer_rejected`, `identity_mismatch`, `snapshot_send_rate` |
 
 `shardID` is 0 for `IncSnapshotsRejected` when the transfer was rejected before
 its sender was authorized, since until then the shard the header names is
@@ -1946,6 +1977,7 @@ The signals worth alerting on:
 |---|---|
 | `IncMessagesDropped` with `queue_full` | a peer that cannot keep up shows here before it shows as a Raft timeout |
 | `IncMessagesDropped` with `identity_mismatch` | a destination replica's bound identity is not what the peer at its address presents |
+| `IncMessagesDropped` with `snapshot_send_rate` | `MaxSnapshotSendRate` is too low for a snapshot, and the replica that needs it does not get it until the rate is raised |
 | `IncSnapshotsRejected` with `concurrency_limit` or `memory_budget` | snapshot transfers are being shed |
 | `IncUnauthorizedMessageDropped` with `identity_mismatch` | a forged `From`, or a stale identity after a key rotation; never routine |
 | `IncUnauthorizedMessageDropped` with `missing_identity` | committed membership names the sender but records no node identity for it, so nothing can authorize it; every message from that member is dropped |
