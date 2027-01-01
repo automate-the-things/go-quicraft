@@ -186,12 +186,10 @@ func TestUnsetAlgorithm_UnusableRecordIsRefused(t *testing.T) {
 // barrier refuses a sealed root key that names another algorithm, even one its
 // root key authenticates: its active cipher is not derived for that algorithm.
 func TestUnsetAlgorithm_LiveReloadKeepsTheAlgorithm(t *testing.T) {
-	b, _ := testInitializedBarrier(t)
+	b, s := testInitializedBarrier(t)
 	changed := b.SealedRootKeyData()
 	changed.Algorithm = AlgAES128GCM
-	if err := b.StampSealedStateMAC(context.Background(), changed); err != nil {
-		t.Fatalf("StampSealedStateMAC: %v", err)
-	}
+	restampUnchecked(t, s, b.config.DeploymentID, changed)
 	if err := b.SetSealedRootKey(changed); !errors.Is(err, ErrLiveReloadKeyChange) {
 		t.Fatalf("SetSealedRootKey on an unsealed barrier = %v, want ErrLiveReloadKeyChange", err)
 	}
@@ -216,9 +214,7 @@ func TestUnsetAlgorithm_LiveReloadOfANoneMarkerKeepsTheAlgorithm(t *testing.T) {
 	changed := b.SealedRootKeyData()
 	changed.Strategy = StrategyNone
 	changed.Algorithm = 0
-	if err := b.StampSealedStateMAC(ctx, changed); err != nil {
-		t.Fatalf("StampSealedStateMAC: %v", err)
-	}
+	restampUnchecked(t, s, 1, changed)
 	if err := b.SetSealedRootKey(changed); !errors.Is(err, ErrLiveReloadKeyChange) {
 		t.Fatalf("SetSealedRootKey on an unsealed barrier = %v, want ErrLiveReloadKeyChange", err)
 	}
