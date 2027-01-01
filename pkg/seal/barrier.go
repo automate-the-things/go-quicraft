@@ -3765,6 +3765,8 @@ func (b *Barrier) restampStateMACFromEnclaveLocked(ctx context.Context, s *Seale
 // version, are refused with ErrInvalidSealedParameters. So is an HKDFV2 blob
 // whose Algorithm, which it means for every epoch in its KnownEpochs, is not the
 // barrier's for one of them; an Algorithm of 0 means the barrier's current one.
+// An HKDFV3 blob whose Strategy is StrategyNone, or whose Algorithm is not the one
+// its record names for the current epoch, is refused as a load refuses it.
 // A refused blob is unchanged.
 //
 // The barrier must be unsealed, because the root key is the MAC key. A
@@ -3827,14 +3829,14 @@ func (b *Barrier) hasEarlierFormParametersLocked(sealed *SealedRootKey) bool {
 }
 
 // checkStampedParameters refuses, before a key is used, to stamp a blob whose
-// version and Parameters do not belong together or that names an algorithm this
-// build does not have. SetSealedRootKey judges everything else.
+// version and Parameters do not belong together. An HKDFV3 blob is judged as a
+// load judges it, by recordedParameters. SetSealedRootKey judges everything else,
+// an epoch 0 in KnownEpochs included: no record describes that epoch.
 func checkStampedParameters(s *SealedRootKey) error {
 	if s.HKDFVersion == HKDFV3 {
-		if s.Parameters == nil {
-			return ErrInvalidSealedParameters
-		}
-		_, err := resolveParameters(s.Parameters)
+		judged := *s
+		judged.KnownEpochs = slices.DeleteFunc(slices.Clone(s.KnownEpochs), func(epoch uint64) bool { return epoch == 0 })
+		_, err := recordedParameters(&judged)
 		return err
 	}
 	if s.Parameters != nil {
@@ -3860,7 +3862,8 @@ func checkStampedParameters(s *SealedRootKey) error {
 // cluster.
 //
 // There is no barrier to ask for the algorithms: an HKDFV3 blob without
-// Parameters is refused with ErrInvalidSealedParameters.
+// Parameters is refused with ErrInvalidSealedParameters, and so is one whose
+// Parameters a load would refuse.
 //
 // The same ordering rule applies: stamp only once every covered field has its
 // final value. See StampSealedStateMAC for the full list.
