@@ -1122,11 +1122,11 @@ func TestLostExport_ImportsUnderANewReplicaID(t *testing.T) {
 	defer cancel()
 	walDir := t.TempDir()
 	old := startAutoSnapHost(t, walDir, t.TempDir(), &autoSnapSM{}, 0)
-	proposeAutoSnap(ctx, t, old, 0, 10)
+	proposeAutoSnap(t, old, 0, 10)
 	if _, err := old.SyncRequestSnapshot(ctx, autoSnapShardID, SnapshotOption{}); err != nil {
 		t.Fatalf("SyncRequestSnapshot: %v", err)
 	}
-	proposeAutoSnap(ctx, t, old, 10, 20)
+	proposeAutoSnap(t, old, 10, 20)
 	mustCloseHost(t, old)
 	changeLostStore(t, walDir, func(db *waldb.DB) error {
 		return db.SaveLogHold(autoSnapShardID, autoSnapReplicaID,
@@ -1141,7 +1141,7 @@ func TestLostExport_ImportsUnderANewReplicaID(t *testing.T) {
 	}
 
 	h := importLost(ctx, t, cfg)
-	proposeAutoSnap(ctx, t, h, 20, 21)
+	proposeAutoSnap(t, h, 20, 21)
 	got, err := h.SyncRead(ctx, autoSnapShardID, nil)
 	if err != nil {
 		t.Fatalf("SyncRead: %v", err)
