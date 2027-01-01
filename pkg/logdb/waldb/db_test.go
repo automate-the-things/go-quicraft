@@ -202,15 +202,19 @@ func TestDefaultShardCountIsSixteen(t *testing.T) {
 			t.Fatalf("SaveEntries(shard %d): %v", shardID, err)
 		}
 	}
-	for _, shardID := range sampled {
-		got, err := db.GetEntries(shardID, 1, 1, 2, 0)
-		if err != nil {
-			t.Fatalf("GetEntries(shard %d): %v", shardID, err)
-		}
-		if len(got) != 1 || string(got[0].Cmd) != marker(shardID) {
-			t.Fatalf("GetEntries(shard %d) = %+v, want the entry just saved", shardID, got)
+	readAll := func(when string) {
+		t.Helper()
+		for _, shardID := range sampled {
+			got, err := db.GetEntries(shardID, 1, 1, 2, 0)
+			if err != nil {
+				t.Fatalf("GetEntries(shard %d) %s: %v", shardID, when, err)
+			}
+			if len(got) != 1 || string(got[0].Cmd) != marker(shardID) {
+				t.Fatalf("GetEntries(shard %d) %s = %+v, want the entry saved for it", shardID, when, got)
+			}
 		}
 	}
+	readAll("before the close")
 	if err := db.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
@@ -263,6 +267,14 @@ func TestDefaultShardCountIsSixteen(t *testing.T) {
 			t.Errorf("the entry of shard %d is in %v, want only %s", shardID, got, wantDir)
 		}
 	}
+
+	// GetEntries always answers from memory. The read from disk is the replay
+	// of the reopen, which fills that memory from each shard's directory.
+	db, err = Open(dir, WithNoSync(true), WithBlockSize(1024), WithMaxFileSize(64*1024))
+	if err != nil {
+		t.Fatalf("Open after the close: %v", err)
+	}
+	readAll("after the reopen")
 }
 
 // TestGetEntriesNonExistentNode verifies GetEntries returns empty for

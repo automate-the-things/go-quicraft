@@ -226,6 +226,7 @@ election budget and the WAL-sync mode.
 | `propose_to_leader_netfault_test.go` | `quicraft_netfault`: a proposal resolves past an isolated incumbent leader |
 | `grow_shrink_test.go` | a cluster grown from one replica to five and shrunk back to one |
 | `peer_verifier_test.go` | an application peer verifier: the cluster elects and replicates; a node without the hook stays out |
+| `peer_authenticator_test.go` | the second version of the peer check, with a request and an authenticator: the cluster elects and replicates; a member on the first version stays out |
 | `member_close_test.go` | closing one member's connections leaves the others connected; a refused member cannot reconnect |
 | `relocate_test.go` | replica directories moved under load, each in turn, and one moved there and back |
 

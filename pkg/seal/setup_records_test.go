@@ -273,6 +273,47 @@ func TestSetupRecords(t *testing.T) {
 // an error of the encryptor: it is formatted when the lock is released, the
 // logged form of an error that has one stands for its text, and a text method
 // that panics loses no record.
+// groupedError is an error whose logged form is a group with a member that has a
+// logged form of its own, one level down or, when nested, two and three.
+type groupedError struct{ nested bool }
+
+func (*groupedError) Error() string { return "the sealed text" }
+
+func (e *groupedError) LogValue() slog.Value {
+	cause := slog.Any("cause", &redactedError{})
+	if !e.nested {
+		return slog.GroupValue(slog.Int("code", 7), cause)
+	}
+	return slog.GroupValue(slog.Int("code", 7), slog.Group("inner", cause, slog.Group("again", cause)))
+}
+
+// TestLoggedCauseLeavesTheGroup pins that the text of a cause is made without a
+// change to the group its LogValue method returned.
+func TestLoggedCauseLeavesTheGroup(t *testing.T) {
+	member := slog.Any("cause", &redactedError{})
+	group := slog.GroupValue(member)
+	if got := resolveMembers(group).String(); got != "[cause=the text for logs]" {
+		t.Fatalf("the resolved group is %q", got)
+	}
+	if kind := group.Group()[0].Value.Kind(); kind != slog.KindLogValuer {
+		t.Fatalf("the member of the group is now of kind %v, want it unresolved", kind)
+	}
+}
+
+// TestProbeRecordAsksTheHandlerOnce pins that the record of a failed probe
+// reaches a handler that admits only the first question for its level.
+func TestProbeRecordAsksTheHandlerOnce(t *testing.T) {
+	b := MustNewBarrier(DefaultBarrierConfig(1))
+	h := &firstAskedHandler{level: slog.LevelError}
+	out := callWithHandler(t, h, func() (uint64, error) {
+		return 0, b.Initialize(context.Background(), &hwStrategy{hwEnc: newLyingAADEncryptor(t)}, Credentials{})
+	})
+	if out != (rotateOutcome{}) {
+		t.Fatalf("Initialize ended with %+v, want a plain return", out)
+	}
+	h.wantOne(t, probeRecordMessage, "(*Barrier).contextBindingFor.func")
+}
+
 func TestSetupRecordsHoldTheProbeError(t *testing.T) {
 	for _, c := range []struct {
 		name  string
@@ -281,6 +322,8 @@ func TestSetupRecordsHoldTheProbeError(t *testing.T) {
 	}{
 		{"reads the barrier", func(b *Barrier) error { return &epochReadingError{b} }, "failed at epoch 1"},
 		{"logged form", func(*Barrier) error { return &redactedError{} }, "the text for logs"},
+		{"group", func(*Barrier) error { return &groupedError{} }, "[code=7 cause=the text for logs]"},
+		{"nested group", func(*Barrier) error { return &groupedError{nested: true} }, "[code=7 inner=[cause=the text for logs again=[cause=the text for logs]]]"},
 		{"panics", func(*Barrier) error { return &panickingError{"no text"} }, "%!v(PANIC=Error method: no text)"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
