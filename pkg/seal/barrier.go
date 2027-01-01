@@ -2754,6 +2754,13 @@ func (b *Barrier) Rotate(ctx context.Context) (uint64, error) {
 // anything else is checked, and no epoch is opened. After any error that comes
 // with epoch 0 the current epoch, its AEAD and the configuration are as before.
 //
+// A sealed root key that records no algorithm, an HKDFV2 one whose Algorithm is
+// 0, has no place for a second AEAD. Another name than the current one is then
+// ErrInvalidSealedParameters, before a key is derived or a state persisted. To
+// record the algorithm, first prove the configured one by reading data written
+// before, then set Algorithm to it in a copy from SealedRootKeyData, call
+// StampSealedStateMAC and load the copy with SetSealedRootKey.
+//
 // After a successful call a BarrierConfig.Algorithm that was set has the new
 // value in this barrier, so Seal, SetSealedRootKey and Unseal go on working; an
 // unset one stays unset. The caller's stored setting is the caller's to change:
@@ -3027,6 +3034,13 @@ func (b *Barrier) rotateLocked(ctx context.Context, next SymmetricAlgorithm) (ui
 	oldEpoch := b.epoch
 	newEpoch := b.epoch + 1
 	params := nextParameters(b.params, next, newEpoch)
+	// Only a second AEAD needs a record: a rotation that keeps the current one
+	// goes on in the earlier form.
+	if params != b.params && !b.writesCurrentFormLocked(b.sealed) {
+		return 0, fmt.Errorf("%w: it records no algorithm, so it cannot name a second one; read existing data to prove "+
+			"the configured algorithm, set SealedRootKey.Algorithm to it, call StampSealedStateMAC and SetSealedRootKey, "+
+			"then call RotateTo again", ErrInvalidSealedParameters)
+	}
 
 	// Step 1: derive the new DEK and cipher. Open the root key enclave
 	// temporarily for HKDF derivation.
@@ -3088,7 +3102,7 @@ func (b *Barrier) rotateLocked(ctx context.Context, next SymmetricAlgorithm) (ui
 	candidate := cloneSealedRootKey(b.sealed)
 	candidate.Epoch = newEpoch
 	candidate.KnownEpochs = sortedEpochsWith(b.knownEpochs, newEpoch)
-	// The last entry of the record holds for the new epoch.
+	// The last entry of params holds for the new epoch.
 	b.writeFormLocked(candidate, params)
 	// Re-authenticate the metadata: Epoch and KnownEpochs both changed, and a
 	// blob whose MAC still covered the OLD values would be rejected by the next
