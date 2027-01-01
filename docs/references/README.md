@@ -107,7 +107,7 @@ RFC 10007 has no result here yet.
 |---|---|---|
 | RFC 9846 | §4.3.8: a client uses no key share on two connections | applies, met: `TestClientKeySharesFresh_QUIC` |
 | RFC 9846 | §4.3.8: a server uses no key share on two connections | applies, met: `TestUpdatingRFCs_KeyShareReuse` |
-| RFC 9846 | §4.3.8: client and server permit a peer that reuses its share | applies, shown for the start of the handshake only: `TestUpdatingRFCs_KeyShareReuse`; see [reused key shares](#reused-key-shares) |
+| RFC 9846 | §4.3.8: client and server permit a peer that reuses its share | applies, met: `TestUpdatingRFCs_ReusedShareHandshakes`; see [reused key shares](#reused-key-shares) |
 | RFC 9846 | §4.7.1: a client without resumption ignores tickets | applies, met: `TestUpdatingRFCs_ProductionClientReceivesTicket` |
 | RFC 9846 | §5.5: keys change before the usage limit | does not apply: the limit counts TLS records, and QUIC protects packets in their place (RFC 9001 §5); see [packet limits](#packet-limits) |
 | RFC 9846 | §4.7.3: limit on the number of KeyUpdate messages | does not apply: QUIC forbids the message (RFC 9001 §6) |
@@ -143,15 +143,18 @@ RFC 10007 has no result here yet.
 
 #### Reused key shares
 
-No test here completes a handshake with a peer that reuses its key share.
-`TestUpdatingRFCs_KeyShareReuse` shows this much:
+`TestUpdatingRFCs_ReusedShareHandshakes` has a peer that sends the same key share
+on two QUIC connections. The running production listener completes both
+handshakes, and so does the production dial. Each side verifies the certificate of
+the other. The test reads the shares from the packets: those of the peer are equal,
+and those of go-quicraft differ.
 
-- The production listener gets the same client share on two QUIC connections and
-  answers each with a ServerHello. The test stops there.
-- Two clients with the production TLS configuration get the same ServerHello, and
-  each derives handshake keys from it. They are crypto/tls without quic-go. The
-  test stops before the rest of the server's handshake messages, so it does not
-  show that a client can decrypt and authenticate them.
+- The result holds for the hybrid group that a build prefers and for the ECDH
+  group in it: X25519MLKEM768 and X25519 in a standard build, SecP256r1MLKEM768
+  and P-256 in a `-tags fips` build. The other groups of the build are not tested.
+- A client can reuse a whole hybrid share. A server can reuse only the ECDH part:
+  the other part is an ML-KEM ciphertext for the client's key, which go-quicraft
+  renews for each connection.
 
 #### Packet limits
 
@@ -179,6 +182,14 @@ For Initial and Handshake keys:
   for each key, so this requirement is not met.
 - It counts the packets that fail authentication with each key, and closes the
   connection with AEAD_LIMIT_REACHED at 2^32 − 1 of them.
+
+RFC 9001 §6.6 asks for one count of failed authentications over all keys of a
+connection, Initial and Handshake keys included. quic-go does not keep one. It
+counts each Initial, Handshake and 0-RTT key on its own
+(`internal/handshake/aead.go`), and sets the limit of the 1-RTT count lower by
+four times 2^32 − 1, the limits of two Initial keys, the Handshake key and the
+0-RTT key (`internal/handshake/updatable_aead.go`). So the counts together do not
+pass the integrity limit before the connection closes, as the RFC requires.
 
 #### Internationalized names
 
