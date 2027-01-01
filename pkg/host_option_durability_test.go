@@ -36,15 +36,16 @@ var hostOptionsWeakeningDurability = map[string]string{
 // hostOptionsNeutralToDurability names each exported HostOption that leaves
 // the default durability guarantee unchanged, with the reason.
 var hostOptionsNeutralToDurability = map[string]string{
-	"WithBarrier":         "encrypts what the WAL and snapshots store; when a write is acknowledged is unchanged",
-	"WithShardBarriers":   "encrypts each shard under its own barrier; when a write is acknowledged is unchanged",
-	"WithMetrics":         "observes the pipelines; it does not change when a write is synced or acknowledged",
-	"WithLogger":          "chooses where log lines go",
-	"WithoutEncryption":   "stores the log in plaintext; the WAL is still synced before acknowledgement",
-	"WithoutTransport":    "drops remote messages, so a multi-replica shard cannot reach a quorum and acknowledges nothing; it never acknowledges earlier",
-	"WithPeerVerifier":    "refuses unverified peers; it does not change what a quorum persists",
-	"WithMemberAdmission": "refuses entries other members forward; it does not change what a quorum persists",
-	"WithNextWireWindow":  "changes the wire version window, refused outside test binaries; storage is unchanged",
+	"WithBarrier":           "encrypts what the WAL and snapshots store; when a write is acknowledged is unchanged",
+	"WithShardBarriers":     "encrypts each shard under its own barrier; when a write is acknowledged is unchanged",
+	"WithMetrics":           "observes the pipelines; it does not change when a write is synced or acknowledged",
+	"WithLogger":            "chooses where log lines go",
+	"WithoutEncryption":     "stores the log in plaintext; the WAL is still synced before acknowledgement",
+	"WithoutTransport":      "drops remote messages, so a multi-replica shard cannot reach a quorum and acknowledges nothing; it never acknowledges earlier",
+	"WithPeerAuthenticator": "refuses unauthenticated peers; it does not change what a quorum persists",
+	"WithPeerVerifier":      "refuses unverified peers; it does not change what a quorum persists",
+	"WithNextWireWindow":    "changes the wire version window, refused outside test binaries; storage is unchanged",
+	"WithMemberAdmission":   "refuses entries other members forward; it does not change what a quorum persists",
 }
 
 // exportedHostOptions parses the non-test Go files in dir and returns the

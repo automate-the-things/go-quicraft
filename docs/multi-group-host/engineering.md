@@ -727,7 +727,10 @@ Procedure:
    `cfg.ReplicaID` is the new replica ID. `rejoinReplica` in
    `pkg/host_rejoin_example_test.go`, which
    `TestRejoinExample_AddsTheJoinerUnderItsNewReplicaID` runs, makes the same add
-   and start:
+   and start. `TestRejoinExample_StartsTheJoinerWhenTheAddMayHaveCommitted` runs
+   it with an add that returns `ErrTimeout` and commits afterwards: the joiner
+   starts, the add's error is returned, and a proposal that needs both members
+   commits:
 
    ```go
    members[9] = joiner.NodeIdentity() // members: replica ID -> identity of every member
