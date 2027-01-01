@@ -456,7 +456,8 @@ func (w *stepWorker) tickNodeLocked(node *Node) (campaignTerm uint64, campaignLa
 // the previous one is still being committed/applied; their inbox, proposals
 // and reads are drained by processCommitPendingInbox instead. Note: tick()
 // runs for commitPending nodes too, to maintain leader heartbeat liveness. A
-// sealHeld node is neither ticked nor has its inbox stepped.
+// sealHeld node is neither ticked nor has its inbox stepped; only a snapshot
+// recovery it owes is re-driven.
 func (w *stepWorker) processReady() {
 	// Swap the ready set to clear it. We iterate all loaded nodes
 	// below rather than just the notified ones, because tick-driven
@@ -517,7 +518,14 @@ func (w *stepWorker) processReady() {
 		// its inbox and proposal queue are bounded and fill, as a paused
 		// replica's would, until the unseal retries its write.
 		if node.commitPending.Load() {
-			if node.peer != nil && !node.sealHeld.Load() {
+			// Only a snapshot recovery that is owed goes on beside the held
+			// write, so that its artifact is still checked while the barrier
+			// is sealed (redriveHeldRecovery).
+			switch {
+			case node.peer == nil:
+			case node.sealHeld.Load():
+				w.redriveHeldRecovery(node)
+			default:
 				w.processCommitPendingInbox(shardID, node)
 			}
 			continue

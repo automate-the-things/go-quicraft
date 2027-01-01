@@ -1573,7 +1573,9 @@ not recognise a directory inside the old one that is mounted at a second place
 
 The call is idempotent: when the records already name `dataDir` and the same
 replica directory it returns `Changed: false` and writes nothing, so a
-deployment can make it before every start. A replica with neither a bootstrap
+deployment can make it before every start. Even then it refuses, with
+`ErrInvalidOperation`, a path to the replica's files that has more than 40
+symbolic links or a link cycle. A replica with neither a bootstrap
 record nor a snapshot record naming a file is unchanged too (nothing is
 written to a log that holds no record of the replica), unless the snapshot tree
 under `dataDir` holds a snapshot of the replica: the host is then open on
@@ -1726,8 +1728,10 @@ human-readable role with its timers (`leader(hb=1 et=4)`), followed by
 `DiagRemotes` read the snapshot the step worker publishes each tick; the first
 call enables publication, so it reports `(diagnostics warming up)`.
 `RemotesDiag.Text` renders the leader's view of each remote, and is
-`not leader` elsewhere, including on a paused replica and on one held on a log
-write the sealed barrier refused; use `ShardInfo.Replicas` for the same state structured.
+`not leader` elsewhere, including on a paused replica, on a failed one and on
+one held on a log write the sealed barrier refused; use `ShardInfo.Replicas` for
+the same state structured. On a failed replica `DiagRaftState` keeps the last
+state it published.
 Neither `State` nor `Text` is a format to parse.
 
 `DiagShardGates` reports the two gates that suspend state machine work. While
@@ -3363,9 +3367,12 @@ for the current term.
 
 `Replicas` covers every remote member the leader tracks: voters, observers
 (learners) and witnesses, each tagged with its `Role`. It is empty on a
-follower, which tracks no such state, on a paused replica and on one held on a
-log write the sealed barrier refused, which lead nothing, and on the first call
-for a shard, because it is published on the next tick. A held replica, like a
+follower, which tracks no such state, on a paused replica, on a failed one and
+on one held on a log write the sealed barrier refused, which lead nothing, and
+on the first call for a shard, because it is published on the next tick. A
+failed replica reports `LeaderID` 0, `IsLeader` false and `Health` `ShardError`
+until the shard is stopped and started again; `Term`, `LastApplied` and `Nodes`
+keep their last values. A held replica, like a
 paused one, reports `LeaderID` 0, `IsLeader` false and, unless a snapshot or the
 failure latch says more, `Health` `ShardNoLeader` until the refused write is
 retried after the unseal. A barrier that gives no unseal notification is retried

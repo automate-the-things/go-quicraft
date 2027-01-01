@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"sync"
 	"testing"
 	"time"
 
@@ -34,10 +35,52 @@ type curveListener struct {
 	states chan tls.ConnectionState
 }
 
+// acceptAndHold accepts every connection of ln, calls accepted (if not nil)
+// with it, and keeps it open until its client closes it or the test ends. The
+// server must not close first: quic.DialAddr waits for the completed handshake
+// and for the end of the connection in one select, so a close that arrives
+// early can fail a dial whose handshake succeeded. When the test ends, ln and
+// the connections left on it are closed and every goroutine is waited for.
+func acceptAndHold(tb testing.TB, ln *quic.Listener, accepted func(*quic.Conn)) {
+	tb.Helper()
+	ended := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			// A closed listener still hands out the connections in its queue
+			// before it returns an error, so none is left open.
+			conn, err := ln.Accept(context.Background())
+			if err != nil {
+				return
+			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				defer func() { _ = conn.CloseWithError(0, "") }()
+				if accepted != nil {
+					accepted(conn)
+				}
+				select {
+				case <-conn.Context().Done():
+				case <-ended:
+				}
+			}()
+		}
+	}()
+	tb.Cleanup(func() {
+		_ = ln.Close()
+		close(ended)
+		wg.Wait()
+	})
+}
+
 // listenWithCurves starts a QUIC listener offering serverCurves and returns
 // it with a client config, from the same mTLS material, offering
 // clientCurves. Every accepted connection's server-side TLS state is sent on
-// states once its handshake completes, then the connection is closed.
+// states once its handshake completes; the connection then stays open until
+// the client closes it or the test ends.
 func listenWithCurves(tb testing.TB, clientCurves, serverCurves []tls.CurveID) *curveListener {
 	tb.Helper()
 
@@ -57,27 +100,19 @@ func listenWithCurves(tb testing.TB, clientCurves, serverCurves []tls.CurveID) *
 		tb.Fatalf("quic.ListenAddr: %v", err)
 	}
 	cl := &curveListener{ln: ln, client: clientCfg, states: make(chan tls.ConnectionState, 1)}
-	go func() {
-		for {
-			conn, acceptErr := ln.Accept(context.Background())
-			if acceptErr != nil {
-				return
-			}
-			// The client may close first, which ends the connection before
-			// the handshake completes here; that is not a state to report.
-			select {
-			case <-conn.HandshakeComplete():
-			case <-conn.Context().Done():
-				continue
-			}
-			select {
-			case cl.states <- conn.ConnectionState().TLS:
-			default:
-			}
-			_ = conn.CloseWithError(0, "")
+	acceptAndHold(tb, ln, func(conn *quic.Conn) {
+		// The client may close first, which ends the connection before
+		// the handshake completes here; that is not a state to report.
+		select {
+		case <-conn.HandshakeComplete():
+		case <-conn.Context().Done():
+			return
 		}
-	}()
-	tb.Cleanup(func() { _ = ln.Close() })
+		select {
+		case cl.states <- conn.ConnectionState().TLS:
+		default:
+		}
+	})
 	return cl
 }
 

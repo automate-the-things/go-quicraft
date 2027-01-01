@@ -54,8 +54,21 @@ records no algorithm loads only with `Algorithm` set to the one its data was
 written with; with none set it is refused with `ErrUnsupportedAlgorithm`. The
 marker of the strategy `none` holds no key and loads either way.
 
-`barrier.Algorithm()` returns the algorithm in use. `barrier.Config().Algorithm`
-is what you set, and stays unset when you set nothing.
+`barrier.Algorithm()` returns the software barrier's algorithm.
+`barrier.Config().Algorithm` is what you set, and stays unset when you set
+nothing.
+
+`Algorithm()` returns a value even when the barrier does not encrypt with it.
+Before you report it as active, check the mode of the unsealed barrier:
+
+| `IsHardwareMode()` | `IsPlaintextMode()` | What the barrier writes |
+|---|---|---|
+| false | false | ciphertext under `Algorithm()` |
+| true | false | the output of a delegated encryptor, which chooses its own cipher; the barrier does not know which |
+| true | true | plaintext (strategy `none`) |
+
+Both are false while the barrier is sealed, whatever the strategy, so ask after
+`Initialize` or `Unseal`.
 
 ## Minimal correct setup
 
@@ -353,12 +366,18 @@ After `Unseal` returns nil, the same calls work again with no restart, so
 `ErrBarrierSealed` is safe to retry once the barrier is unsealed. A shard whose
 log write was refused while sealed writes that update once and resumes, and its
 `LeaseRead` lease is dropped, so its first linearizable read goes through
-`ReadIndex`. A replica that received an encrypted snapshot while sealed applies
-nothing above it until the unseal, then restores it by itself. That wait uses up
-none of the five recovery attempts, which still limit every other refusal, such
-as a full disk or a snapshot file lost or damaged, also while the barrier is
-sealed. A shard halted by any other write fault (`ErrShardFailed`) still
-needs `StopShard` and then `StartShard`. That is not enough after the default
+`ReadIndex`.
+
+A sealed replica refuses a snapshot transfer: it stores nothing of it, and the
+leader sends the snapshot again later. A replica that had already received and
+recorded an encrypted snapshot when its barrier was sealed, but had not yet
+restored it, applies nothing above it until the unseal, then restores it by
+itself. That wait uses up none of the five recovery attempts, which still limit
+every other refusal, such as a full disk or a snapshot file lost or damaged,
+also while the barrier is sealed.
+
+A shard halted by any other write fault (`ErrShardFailed`) still needs
+`StopShard` and then `StartShard`. That is not enough after the default
 write-ahead log fails an fsync: it then refuses every write with
 `ErrDBPoisoned` until the host is closed and a new one reopens the log.
 

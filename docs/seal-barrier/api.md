@@ -234,7 +234,7 @@ func (b *Barrier) ContextBinding() ContextBinding
 func (b *Barrier) ContextBindingResolved() bool
 func (b *Barrier) LoadGeneration() uint64
 func (b *Barrier) Config() BarrierConfig         // as given; an unset Algorithm reads as unset
-func (b *Barrier) Algorithm() SymmetricAlgorithm // the AEAD in force
+func (b *Barrier) Algorithm() SymmetricAlgorithm // the software barrier's AEAD, in every mode
 func (b *Barrier) InvocationCounter() InvocationCounter
 func (b *Barrier) NonceTracker() NonceTrackerProvider
 func (b *Barrier) UnsealedC() <-chan struct{}
@@ -247,7 +247,8 @@ func (c ContextBinding) Resolved() bool // false only for ContextBindingUnresolv
 [`engineering.md`](engineering.md) §2. `IsHardwareMode()` is
 true whenever the strategy supplied its own encryptor (`ContextBindingDelegated`,
 `ContextBindingUnsupported` and `ContextBindingPlaintext`); `IsPlaintextMode()`
-picks out the last.
+picks out the last. `Algorithm()` names the cipher of new data only on an unsealed
+barrier where `IsHardwareMode()` is false.
 
 `UnsealedC()` returns a channel that is closed once the barrier is unsealed, and
 is already closed if it is unsealed now. Each sealed period has its own channel:
@@ -487,13 +488,19 @@ A saturated tracker admits no new nonces and still rejects a repeat of one it
 holds. The sentinel and typed errors of the package are listed in
 [`engineering.md`](engineering.md) §3, and the configuration fields in §4.
 
-| Algorithm | ID | Key | Nonce | Auto-selected |
+| Algorithm | ID | Key | Nonce | Default of a new barrier |
 |---|---|---|---|---|
-| `AlgAES128GCM` | 0x01 | 16 | 12 | never |
-| `AlgAES192GCM` | 0x02 | 24 | 12 | never |
-| `AlgAES256GCM` | 0x03 | 32 | 12 | yes, with hardware AES or under FIPS |
-| `AlgChaCha20Poly1305` | 0x04 | 32 | 12 | yes, without hardware AES and outside FIPS mode (absent in a FIPS build) |
-| `AlgXChaCha20Poly1305` | 0x05 | 32 | 24 | never (absent in a FIPS build) |
+| `AlgAES128GCM` | 0x01 | 16 | 12 | no |
+| `AlgAES192GCM` | 0x02 | 24 | 12 | no |
+| `AlgAES256GCM` | 0x03 | 32 | 12 | yes, on every CPU |
+| `AlgChaCha20Poly1305` | 0x04 | 32 | 12 | no (absent in a FIPS build) |
+| `AlgXChaCha20Poly1305` | 0x05 | 32 | 24 | no (absent in a FIPS build) |
+
+The default applies to a new barrier whose `BarrierConfig.Algorithm` is unset. A
+barrier that loads a sealed root key with `Algorithm` unset adopts the recorded
+algorithm instead. FIPS mode refuses a recorded ChaCha20-Poly1305 or
+XChaCha20-Poly1305 with `ErrAlgorithmNotFIPSApproved`, and a FIPS build with
+`ErrUnsupportedAlgorithm`.
 
 ## Versioning and deprecation
 
