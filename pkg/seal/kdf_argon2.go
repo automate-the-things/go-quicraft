@@ -40,17 +40,25 @@ const (
 	minArgon2Time      = 2
 	minArgon2MemoryKiB = 32 * 1024 // 32 MiB
 	minArgon2Threads   = 1
+
+	// Ceilings for the Argon2id work factors. See maxPBKDF2Iter in kdf.go.
+	maxArgon2Time      = 100
+	maxArgon2MemoryKiB = 4 * 1024 * 1024 // 4 GiB
 )
 
-// Register Argon2id as a deriver and its work-factor floor. This runs after
-// kdfDispatchers and kdfFloorChecks are initialised, because package-level
-// variables are initialised before init functions.
+// Register Argon2id as a deriver, and its work-factor floor and ceiling. This
+// runs after kdfDispatchers, kdfFloorChecks and kdfCeilingChecks are
+// initialised, because package-level variables are initialised before init
+// functions.
 func init() {
 	kdfDispatchers[KDFArgon2id] = deriveArgon2id
 	kdfFloorChecks[KDFArgon2id] = func(params KDFParams) bool {
 		return params.Time < minArgon2Time ||
 			params.Memory < minArgon2MemoryKiB ||
 			params.Threads < minArgon2Threads
+	}
+	kdfCeilingChecks[KDFArgon2id] = func(params KDFParams) bool {
+		return params.Time > maxArgon2Time || params.Memory > maxArgon2MemoryKiB
 	}
 }
 

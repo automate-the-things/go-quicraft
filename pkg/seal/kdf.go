@@ -57,6 +57,12 @@ const (
 	// build that cannot derive with Argon2id also carries no dead floor for it.
 	minKDFKeyLen  = 16
 	minPBKDF2Iter = 100_000
+
+	// maxPBKDF2Iter is the PBKDF2 ceiling. A sealed root key names its own
+	// costs and is not authenticated before the derivation has run, so without
+	// a ceiling a changed one could keep a host busy without end. The Argon2id
+	// ceilings are in kdf_argon2.go.
+	maxPBKDF2Iter = 100_000_000
 )
 
 // allowWeakKDFParams, when true, bypasses the production KDF work-factor
@@ -83,10 +89,15 @@ func AllowWeakKDFParams() func() {
 	return func() { allowWeakKDFParams.Store(prev) }
 }
 
-// validateKDFParams enforces the production work-factor floors for the
-// selected KDF version. Returns ErrKDFWeakParams when a parameter is
-// below its floor, unless the test-only bypass is active.
+// validateKDFParams enforces the work-factor ceilings and the production
+// floors for the selected KDF version. Returns ErrKDFExcessiveParams when a
+// parameter is above its ceiling, and ErrKDFWeakParams when one is below its
+// floor, unless the test-only bypass is active. The bypass does not lift the
+// ceilings.
 func validateKDFParams(version KDFVersion, params KDFParams) error {
+	if above, ok := kdfCeilingChecks[version]; ok && above(params) {
+		return ErrKDFExcessiveParams
+	}
 	if allowWeakKDFParams.Load() {
 		return nil
 	}
@@ -103,6 +114,12 @@ func validateKDFParams(version KDFVersion, params KDFParams) error {
 // into a state where a version is derivable but unbounded.
 var kdfFloorChecks = map[KDFVersion]func(KDFParams) bool{
 	KDFPbkdf2SHA256: func(params KDFParams) bool { return params.Iterations < minPBKDF2Iter },
+}
+
+// kdfCeilingChecks holds, per KDF version, the predicate reporting whether a
+// work factor is above its ceiling. It is registered beside kdfFloorChecks.
+var kdfCeilingChecks = map[KDFVersion]func(KDFParams) bool{
+	KDFPbkdf2SHA256: func(params KDFParams) bool { return params.Iterations > maxPBKDF2Iter },
 }
 
 // kdfParamsBelowFloor reports whether the parameters fall below the
@@ -218,7 +235,9 @@ func DefaultKDFVersion() KDFVersion {
 
 // DeriveKey derives a cryptographic key from a passphrase and salt using
 // the specified KDF version and parameters. The returned key length is
-// determined by params.KeyLen.
+// determined by params.KeyLen. Work factors below the floor are refused with
+// ErrKDFWeakParams and ones above the ceiling with ErrKDFExcessiveParams,
+// before any work is done.
 //
 // FIPS: when FIPSEnabled() reports the module active, KDFArgon2id is REFUSED
 // with ErrKDFNotFIPSApproved. Argon2id is not a FIPS-approved KDF, and the

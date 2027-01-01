@@ -115,9 +115,9 @@ func TestSoftwareStrategy_SealUnsealRoundTrip(t *testing.T) {
 	if sealed.Salt != nil {
 		t.Fatalf("expected nil Salt from strategy, got %d bytes", len(sealed.Salt))
 	}
-	// Metadata must contain the KDF version byte.
-	if len(sealed.Metadata) != metadataKDFVersionLen {
-		t.Fatalf("expected %d-byte metadata, got %d bytes", metadataKDFVersionLen, len(sealed.Metadata))
+	// Metadata must contain the KDF version byte and the record of the costs.
+	if p, err := sealed.PassphraseParameters(); err != nil || p.KeyLength != s.KDFParams().KeyLen {
+		t.Fatalf("PassphraseParameters = %+v, %v", p, err)
 	}
 	if KDFVersion(sealed.Metadata[0]) != testKDFVersion {
 		t.Fatalf("expected KDF version %d in metadata, got %d", testKDFVersion, sealed.Metadata[0])
@@ -448,9 +448,9 @@ func TestSoftwareStrategyFIPS_SealUnsealRoundTrip(t *testing.T) {
 		t.Fatalf("Seal failed: %v", err)
 	}
 
-	// Verify metadata stores PBKDF2 version.
-	if len(sealed.Metadata) != metadataKDFVersionLen {
-		t.Fatalf("expected %d-byte metadata, got %d bytes", metadataKDFVersionLen, len(sealed.Metadata))
+	// Verify metadata stores PBKDF2 version and the iterations.
+	if p, err := sealed.PassphraseParameters(); err != nil || p.Iterations != 1000 {
+		t.Fatalf("PassphraseParameters = %+v, %v, want 1000 iterations", p, err)
 	}
 	if KDFVersion(sealed.Metadata[0]) != KDFPbkdf2SHA256 {
 		t.Fatalf("expected KDFPbkdf2SHA256 in metadata, got %d", sealed.Metadata[0])

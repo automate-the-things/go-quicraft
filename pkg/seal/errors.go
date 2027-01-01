@@ -255,8 +255,10 @@ var (
 
 	// ErrInvalidSealedParameters is returned when the record of algorithms in a
 	// SealedRootKey is missing, is present where the version allows none, or does
-	// not fit the epochs and the Algorithm beside it. A name this build does not
-	// have is an *UnsupportedParameterError instead.
+	// not fit the epochs and the Algorithm beside it. It is also returned when the
+	// passphrase strategy's record in Metadata is malformed, and by
+	// PassphraseParameters when Metadata has none. A name this build does not have
+	// is an *UnsupportedParameterError instead.
 	ErrInvalidSealedParameters = errors.New("quicraft/seal: sealed root key has invalid algorithm parameters")
 
 	// ErrKDFInvalidPassphrase is returned when DeriveKey receives an
@@ -272,6 +274,13 @@ var (
 	// Memory=1KiB, or PBKDF2 Iterations=1). The sealed root key is an
 	// offline attack target, so a near-free wrapping key is rejected.
 	ErrKDFWeakParams = errors.New("quicraft/seal: KDF parameters below the production work-factor floor")
+
+	// ErrKDFExcessiveParams is returned when DeriveKey receives work-factor
+	// parameters above the ceiling: Argon2id with more than 4 GiB of memory or
+	// 100 passes, PBKDF2 with more than 100,000,000 iterations. A sealed root
+	// key names its own costs, so the ceiling bounds what a changed one can ask
+	// of a host.
+	ErrKDFExcessiveParams = errors.New("quicraft/seal: KDF parameters above the work-factor ceiling")
 
 	// ErrNoStatePersister is returned by Rotate (and by a PurgeEpochsBefore
 	// that would actually purge) when BarrierConfig.StatePersister is nil.
@@ -488,7 +497,7 @@ func (e *AlgorithmMismatchError) Error() string {
 // UnsupportedParameterError is returned when a sealed root key names an algorithm
 // this build does not have. It matches ErrUnsupportedAlgorithm.
 type UnsupportedParameterError struct {
-	// Kind is what the name stands for: "aead", "kdf" or "mac".
+	// Kind is what the name stands for: "aead", "kdf", "mac" or "hash".
 	Kind string
 	// Name is the name as it was recorded.
 	Name string
