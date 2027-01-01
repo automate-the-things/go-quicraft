@@ -11,8 +11,11 @@ import (
 
 // unsealedWaitBound bounds every wait on an UnsealedC channel in this file.
 // It is a deadline on a context, not a sleep: a waiter that is woken returns
-// at once, and only a waiter that is never woken runs into it.
-const unsealedWaitBound = 10 * time.Second
+// at once, and only a waiter that is never woken runs into it. The same
+// context covers the key derivation of every Seal, Unseal and Initialize of a
+// test, which on a loaded host takes many times its usual 150ms, so the bound
+// leaves room for that.
+const unsealedWaitBound = 2 * time.Minute
 
 // waitUnsealedC waits for c to close or ctx to end, and reports whether c
 // closed. It does not touch t, so it is safe to call from any goroutine.

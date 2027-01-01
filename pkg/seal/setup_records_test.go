@@ -1,0 +1,352 @@
+// Copyright 2026 Jeremy Hahn
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package seal
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"log/slog"
+	"runtime/debug"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// setupHandler reads the barrier for each record and keeps the record's text,
+// the binding it read, and whether the caller's goroutine wrote it. With panics
+// set it then panics.
+type setupHandler struct {
+	b      *Barrier
+	panics bool
+
+	mu        sync.Mutex
+	records   []string
+	bindings  []ContextBinding
+	elsewhere int
+}
+
+func (*setupHandler) Enabled(context.Context, slog.Level) bool { return true }
+func (h *setupHandler) WithAttrs([]slog.Attr) slog.Handler     { return h }
+func (h *setupHandler) WithGroup(string) slog.Handler          { return h }
+
+func (h *setupHandler) Handle(_ context.Context, r slog.Record) error {
+	binding := h.b.ContextBinding()
+	text := recordText(r)
+	// callWithHandler starts the goroutine of the call.
+	onCaller := strings.Contains(string(debug.Stack()), "seal.callWithHandler")
+	h.mu.Lock()
+	h.records = append(h.records, text)
+	h.bindings = append(h.bindings, binding)
+	if !onCaller {
+		h.elsewhere++
+	}
+	h.mu.Unlock()
+	if h.panics {
+		panic("log handler")
+	}
+	return nil
+}
+
+// recordText is the level, the message and the fields of r.
+func recordText(r slog.Record) string {
+	var out bytes.Buffer
+	r.Time = time.Time{}
+	if err := slog.NewTextHandler(&out, nil).Handle(context.Background(), r); err != nil {
+		return err.Error()
+	}
+	return strings.TrimSpace(out.String())
+}
+
+// wantRecord is recordText of the record that slog makes of its arguments.
+func wantRecord(level slog.Level, message string, args ...any) string {
+	r := slog.NewRecord(time.Time{}, level, message, 0)
+	r.Add(args...)
+	return recordText(r)
+}
+
+const probeRecordMessage = "quicraft/seal: delegated encryptor declares seal.AADSymmetricEncrypter but does not " +
+	"authenticate the AAD; treating it as incapable of positional binding"
+
+func probeRecord(errText string) string {
+	return wantRecord(slog.LevelError, probeRecordMessage,
+		"error", errText,
+		"consequence", "caller context is refused with ErrHardwareMode instead of being silently dropped; "+
+			"RequireContextAAD will refuse this barrier")
+}
+
+func refusalRecord(binding ContextBinding) string {
+	return wantRecord(slog.LevelError,
+		"quicraft/seal: barrier setup refused; RequireContextAAD is set but the barrier cannot authenticate caller context",
+		"binding", binding.String(),
+		"deployment_id", uint64(1),
+		"remedy", "supply an encryptor implementing seal.AADSymmetricEncrypter, select a software sealing strategy, or clear RequireContextAAD")
+}
+
+func delegatedRecord(phase string, binding ContextBinding) string {
+	return wantRecord(slog.LevelWarn,
+		"quicraft/seal: barrier sealing is delegated to an external encryptor; barrier-side AEAD safeguards are bypassed",
+		"phase", phase,
+		"binding", binding.String(),
+		"delegated", "epoch DEK derivation, epoch ciphertext header, nonce-reuse tracking, NIST SP 800-38D invocation counting",
+		"context_binding_available", binding.Binds(),
+		"strategy", "test-hw",
+		"hardware_backed", true,
+		"epoch", uint64(1))
+}
+
+// TestSetupRecords pins the records of Initialize, of the seal step and of the
+// check of a delegated encryptor's AAD support: the caller's goroutine writes
+// them when the lock is released and the state is final, in order and with their
+// level and fields, and a log handler that panics changes neither the result nor
+// the records after it.
+func TestSetupRecords(t *testing.T) {
+	ctx := context.Background()
+	software := func(t *testing.T) SealingStrategy { return testStrategy(t) }
+	none := func(*testing.T) SealingStrategy { return NewNoneStrategy() }
+	honest := func(t *testing.T) SealingStrategy { return &hwStrategy{hwEnc: newHonestAADEncryptor(t)} }
+	lying := func(t *testing.T) SealingStrategy { return &hwStrategy{hwEnc: newLyingAADEncryptor(t)} }
+
+	initialize := func(b *Barrier, s SealingStrategy) error { return b.Initialize(ctx, s, Credentials{}) }
+	unseal := func(b *Barrier, s SealingStrategy) error { return b.Unseal(ctx, s, Credentials{}) }
+	sealStep := func(b *Barrier, _ SealingStrategy) error { return b.Seal() }
+
+	initializeOnly := func(t *testing.T, b *Barrier, s SealingStrategy) {
+		if err := b.Initialize(ctx, s, Credentials{}); err != nil {
+			t.Fatalf("Initialize: %v", err)
+		}
+	}
+	// sealedThenLying leaves b sealed and makes s return an encryptor that drops
+	// the AAD from then on.
+	sealedThenLying := func(t *testing.T, b *Barrier, s SealingStrategy) {
+		initializeOnly(t, b, s)
+		if err := b.Seal(); err != nil {
+			t.Fatalf("Seal: %v", err)
+		}
+		s.(*hwStrategy).hwEnc = newLyingAADEncryptor(t)
+	}
+
+	// DefaultBarrierConfig leaves the algorithm unset; the record names the one in use.
+	algorithm := AlgAES256GCM.String()
+	probe := probeRecord((&AADBindingProbeError{Stage: "decrypt-wrong-aad", Err: ErrAADProbeNotBound}).Error())
+	hardware := func(message string, binding ContextBinding) string {
+		return wantRecord(slog.LevelInfo, message, "epoch", uint64(1), "context_binding", binding.String())
+	}
+
+	for _, c := range []struct {
+		name       string
+		strategy   func(t *testing.T) SealingStrategy
+		requireAAD bool
+		// prepare, when set, runs before call without the handler.
+		prepare func(t *testing.T, b *Barrier, s SealingStrategy)
+		call    func(b *Barrier, s SealingStrategy) error
+		want    error
+		state   barrierState
+		// binding is what the handler reads.
+		binding ContextBinding
+		records []string
+	}{
+		{
+			name: "initialize, software", strategy: software, call: initialize,
+			state: barrierUnsealed, binding: ContextBindingBarrier,
+			records: []string{wantRecord(slog.LevelInfo, "barrier initialized", "epoch", uint64(1), "algorithm", algorithm)},
+		},
+		{
+			name: "initialize, delegated", strategy: honest, call: initialize,
+			state: barrierUnsealed, binding: ContextBindingDelegated,
+			records: []string{
+				delegatedRecord("initialize", ContextBindingDelegated),
+				hardware("barrier initialized (hardware mode)", ContextBindingDelegated),
+			},
+		},
+		{
+			name: "initialize, no encryption", strategy: none, call: initialize,
+			state: barrierUnsealed, binding: ContextBindingPlaintext,
+			records: []string{
+				wantRecord(slog.LevelWarn, "quicraft/seal: barrier performs NO encryption; at-rest data is stored in plaintext",
+					"phase", "initialize", "binding", "plaintext", "strategy", "none", "epoch", uint64(1)),
+				hardware("barrier initialized (hardware mode)", ContextBindingPlaintext),
+			},
+		},
+		{
+			name: "seal, software", strategy: software, prepare: initializeOnly, call: sealStep,
+			state: barrierSealed, binding: ContextBindingUnresolved,
+			records: []string{wantRecord(slog.LevelInfo, "barrier sealed")},
+		},
+		{
+			name: "seal, delegated", strategy: honest, prepare: initializeOnly, call: sealStep,
+			state: barrierSealed, binding: ContextBindingUnresolved,
+			records: []string{wantRecord(slog.LevelInfo, "barrier sealed")},
+		},
+		{
+			name: "initialize, failed probe", strategy: lying, call: initialize,
+			state: barrierUnsealed, binding: ContextBindingUnsupported,
+			records: []string{
+				probe,
+				delegatedRecord("initialize", ContextBindingUnsupported),
+				hardware("barrier initialized (hardware mode)", ContextBindingUnsupported),
+			},
+		},
+		{
+			name: "initialize, refused", strategy: lying, requireAAD: true, call: initialize,
+			want: ErrContextAADUnsupported, state: barrierUninitialized, binding: ContextBindingUnresolved,
+			records: []string{probe, refusalRecord(ContextBindingUnsupported)},
+		},
+		{
+			name: "initialize, no encryption refused", strategy: none, requireAAD: true, call: initialize,
+			want: ErrContextAADUnsupported, state: barrierUninitialized, binding: ContextBindingUnresolved,
+			records: []string{refusalRecord(ContextBindingPlaintext)},
+		},
+		{
+			name: "unseal, failed probe", strategy: honest, prepare: sealedThenLying, call: unseal,
+			state: barrierUnsealed, binding: ContextBindingUnsupported,
+			records: []string{
+				probe,
+				delegatedRecord("unseal", ContextBindingUnsupported),
+				hardware("barrier unsealed (hardware mode)", ContextBindingUnsupported),
+			},
+		},
+		{
+			name: "unseal, refused", strategy: honest, requireAAD: true, prepare: sealedThenLying, call: unseal,
+			want: ErrContextAADUnsupported, state: barrierSealed, binding: ContextBindingUnresolved,
+			records: []string{probe, refusalRecord(ContextBindingUnsupported)},
+		},
+	} {
+		for _, handler := range []string{"reads the barrier", "panics"} {
+			t.Run(c.name+"/handler "+handler, func(t *testing.T) {
+				s := c.strategy(t)
+				t.Cleanup(func() { _ = s.Close() })
+				cfg := DefaultBarrierConfig(1)
+				cfg.RequireContextAAD = c.requireAAD
+				b := MustNewBarrier(cfg)
+				if c.prepare != nil {
+					c.prepare(t, b, s)
+				}
+
+				h := &setupHandler{b: b, panics: handler == "panics"}
+				atReturn := 0
+				out := callWithHandlerAt(t, h, func() (uint64, error) { return 0, c.call(b, s) }, func() {
+					h.mu.Lock()
+					defer h.mu.Unlock()
+					atReturn = len(h.records)
+				})
+				if atReturn != len(c.records) {
+					t.Errorf("%d record(s) were written when the call returned, want %d", atReturn, len(c.records))
+				}
+				if out.panicked != nil || !errors.Is(out.err, c.want) {
+					t.Fatalf("the call ended with %+v, want error %v", out, c.want)
+				}
+				if b.state != c.state {
+					t.Errorf("the barrier is in state %v, want %v", b.state, c.state)
+				}
+				if !slices.Equal(h.records, c.records) {
+					t.Errorf("the records are\n%s\nwant\n%s", strings.Join(h.records, "\n"), strings.Join(c.records, "\n"))
+				}
+				if h.elsewhere != 0 {
+					t.Errorf("%d record(s) came from another goroutine than the caller's", h.elsewhere)
+				}
+				for i, got := range h.bindings {
+					if got != c.binding {
+						t.Errorf("the handler of record %d read the binding %v, want %v", i, got, c.binding)
+					}
+				}
+			})
+		}
+	}
+}
+
+// TestSetupRecordsHoldTheProbeError pins how the record of a failed probe holds
+// an error of the encryptor: it is formatted when the lock is released, the
+// logged form of an error that has one stands for its text, and a text method
+// that panics loses no record.
+func TestSetupRecordsHoldTheProbeError(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		cause func(b *Barrier) error
+		want  string
+	}{
+		{"reads the barrier", func(b *Barrier) error { return &epochReadingError{b} }, "failed at epoch 1"},
+		{"logged form", func(*Barrier) error { return &redactedError{} }, "the text for logs"},
+		{"panics", func(*Barrier) error { return &panickingError{"no text"} }, "%!v(PANIC=Error method: no text)"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			b := MustNewBarrier(DefaultBarrierConfig(1))
+			enc := newFaultyAADEncryptor(context.Background(), t)
+			enc.encryptErr = c.cause(b)
+			h := &setupHandler{b: b}
+			out := callWithHandler(t, h, func() (uint64, error) {
+				return 0, b.Initialize(context.Background(), &hwStrategy{hwEnc: enc}, Credentials{})
+			})
+			if out != (rotateOutcome{}) {
+				t.Fatalf("Initialize ended with %+v, want a plain return", out)
+			}
+			want := probeRecord((&AADBindingProbeError{Stage: "encrypt", Err: errors.New(c.want)}).Error())
+			if len(h.records) != 3 || h.records[0] != want {
+				t.Fatalf("the records are\n%s\nwant 3, the first being\n%s", strings.Join(h.records, "\n"), want)
+			}
+		})
+	}
+}
+
+// TestReplaceAttrRecognisesTheProbeError pins that the log handler gets the
+// error of a failed probe with its type and finds the encryptor's error in it by
+// type, also when that one has a logged form of its own. No method of the
+// encryptor's error runs when the handler replaces the attribute.
+func TestReplaceAttrRecognisesTheProbeError(t *testing.T) {
+	plain, logged := &typedError{}, &loggedTypedError{}
+	for _, c := range []struct {
+		name  string
+		cause error
+		// found reports whether err holds cause, looked up by type.
+		found func(err error) bool
+		calls *int
+	}{
+		{"plain", plain, func(err error) bool {
+			var e *typedError
+			return errors.As(err, &e) && e == plain
+		}, &plain.calls},
+		{"logged form", logged, func(err error) bool {
+			var e *loggedTypedError
+			return errors.As(err, &e) && e == logged
+		}, &logged.calls},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			b := MustNewBarrier(DefaultBarrierConfig(1))
+			enc := newFaultyAADEncryptor(context.Background(), t)
+			enc.encryptErr = c.cause
+			var logs bytes.Buffer
+			h := slog.NewTextHandler(&logs, &slog.HandlerOptions{ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
+				if err, ok := a.Value.Any().(*AADBindingProbeError); ok && err.Stage == "encrypt" && c.found(err) {
+					a.Value = slog.StringValue("recognised")
+				}
+				return a
+			}})
+			out := callWithHandler(t, h, func() (uint64, error) {
+				return 0, b.Initialize(context.Background(), &hwStrategy{hwEnc: enc}, Credentials{})
+			})
+			if out != (rotateOutcome{}) {
+				t.Fatalf("Initialize ended with %+v, want a plain return", out)
+			}
+			if line := recordWith(t, logs.String(), "does not authenticate the AAD"); !strings.Contains(line, " error=recognised") {
+				t.Fatalf("record %q does not hold the replaced error", line)
+			}
+			if *c.calls != 0 {
+				t.Fatalf("a method of the encryptor's error ran %d time(s), want none", *c.calls)
+			}
+		})
+	}
+}
