@@ -16,6 +16,7 @@ package seal
 
 import (
 	"crypto/sha256"
+	"fmt"
 	"hash"
 	"slices"
 )
@@ -178,8 +179,13 @@ func recordedParameters(s *SealedRootKey) (*sealAlgorithms, error) {
 	// its neighbour, so a record that has either gets shorter. An entry not below
 	// the next one covers none, so the entries left are in ascending order.
 	if a.epochs[0].From > slices.Min(s.KnownEpochs) ||
-		len(a.forEpochs(s.KnownEpochs).epochs) != len(a.epochs) ||
-		a.epochs[len(a.epochs)-1].alg != s.Algorithm {
+		len(a.forEpochs(s.KnownEpochs).epochs) != len(a.epochs) {
+		return nil, ErrInvalidSealedParameters
+	}
+	if a.epochs[len(a.epochs)-1].alg != s.Algorithm {
+		if err := checkUsable(s.Algorithm); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrInvalidSealedParameters, err)
+		}
 		return nil, ErrInvalidSealedParameters
 	}
 	return a, nil

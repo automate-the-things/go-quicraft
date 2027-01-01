@@ -4162,20 +4162,25 @@ func (b *Barrier) setSealedRootKeyLocked(sealed *SealedRootKey) error {
 // algorithms of every epoch a sealed root key names. HKDFVersion alone decides
 // where they come from: the record of an HKDFV3 blob, which it must have, or for
 // an HKDFV2 blob, which must have none, the AEAD of Algorithm with the default
-// names. A StrategyNone marker is an HKDFV2 blob. No other reading is tried. sealed.KnownEpochs must be checked before.
+// names. A StrategyNone marker is an HKDFV2 blob. No other reading is tried. A record
+// is checked before the configured algorithm is compared with it, so a name this
+// build does not have is reported by that name. sealed.KnownEpochs must be checked before.
 // The caller must hold b.mu.
 func (b *Barrier) loadedParametersLocked(sealed *SealedRootKey) (SymmetricAlgorithm, *sealAlgorithms, error) {
 	switch sealed.HKDFVersion {
 	case HKDFV3:
+		params, err := recordedParameters(sealed)
+		if err != nil {
+			if sealed.Algorithm != b.algorithm && b.holdsActiveKeyLocked() {
+				err = fmt.Errorf("%w: %w", ErrLiveReloadKeyChange, err)
+			}
+			return 0, nil, err
+		}
 		alg, err := b.loadedAlgorithm(sealed)
 		if err != nil {
 			return 0, nil, err
 		}
-		params, err := recordedParameters(sealed)
-		if err != nil && alg != b.algorithm && b.holdsActiveKeyLocked() {
-			err = fmt.Errorf("%w: %w", ErrLiveReloadKeyChange, err)
-		}
-		return alg, params, err
+		return alg, params, nil
 	case HKDFV2:
 		if sealed.Parameters != nil {
 			return 0, nil, ErrInvalidSealedParameters
@@ -4214,10 +4219,16 @@ func (b *Barrier) loadedAlgorithm(sealed *SealedRootKey) (SymmetricAlgorithm, er
 	if recorded == 0 && sealed.Strategy == StrategyNone {
 		return SelectOptimalAlgorithm(false), nil
 	}
-	if !recorded.Valid() {
-		return 0, ErrUnsupportedAlgorithm
+	return recorded, checkUsable(recorded)
+}
+
+// checkUsable returns the error a configuration gets when it names alg and this
+// build or mode does not allow it.
+func checkUsable(alg SymmetricAlgorithm) error {
+	if !alg.Valid() {
+		return ErrUnsupportedAlgorithm
 	}
-	return recorded, checkFIPSApproved(recorded)
+	return checkFIPSApproved(alg)
 }
 
 // carryClaimLocked raises sealed, a private copy of a verified blob below this
