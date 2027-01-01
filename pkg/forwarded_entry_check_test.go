@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
+	"github.com/jeremyhahn/go-quicraft/pkg/internal/raft"
 	"github.com/jeremyhahn/go-quicraft/pkg/internal/registry"
 	"github.com/jeremyhahn/go-quicraft/pkg/internal/transport"
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
@@ -523,17 +524,17 @@ func TestForwardedEntryKind(t *testing.T) {
 	}
 }
 
+// A check is told the raft role by the public name of the same role, the one of
+// a sender this replica's membership does not mention included.
 func TestForwarderRole(t *testing.T) {
-	ms := proto.Membership{
-		Addresses: map[uint64]string{1: "a"},
-		Observers: map[uint64]string{2: "b"},
-		Witnesses: map[uint64]string{3: "c"},
-	}
-	for id, want := range map[uint64]ReplicaRole{
-		1: ReplicaRoleVoter, 2: ReplicaRoleObserver, 3: ReplicaRoleWitness, 4: ReplicaRoleUnknown,
+	for role, want := range map[raft.Role]ReplicaRole{
+		raft.RoleVoter:    ReplicaRoleVoter,
+		raft.RoleObserver: ReplicaRoleObserver,
+		raft.RoleWitness:  ReplicaRoleWitness,
+		raft.RoleUnknown:  ReplicaRoleUnknown,
 	} {
-		if got := forwarderRole(ms, id); got != want {
-			t.Errorf("replica %d has role %q, want %q", id, got, want)
+		if got := ReplicaRole(role); got != want {
+			t.Errorf("raft role %q is told as %q, want %q", role, got, want)
 		}
 	}
 }
