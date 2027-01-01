@@ -286,6 +286,31 @@ func TestMemberAdmission_EveryRefusedEntryIsCounted(t *testing.T) {
 	}
 }
 
+// The sender's role is read without a copy of the membership, which would cost
+// the receive path one allocation for each map for each message.
+func TestMemberAdmission_RoleIsReadWithoutACopy(t *testing.T) {
+	_, h, _ := identityRig(t, proto.Membership{
+		Addresses:  map[uint64]string{1: "10.0.0.1:5000"},
+		Observers:  map[uint64]string{observerID: "10.0.0.4:5000"},
+		Identities: map[uint64]string{1: "spki:one", observerID: "spki:four"},
+	})
+	var role ReplicaRole
+	h.admitEntry = func(e ForwardedEntry) error {
+		role = e.Role
+		return nil
+	}
+	node := h.engine.GetNode(1)
+	msg := proto.Message{
+		Type: proto.Propose, ShardID: 1, From: observerID, To: 1, Entries: commandEntries([]byte("command")),
+	}
+	if n := testing.AllocsPerRun(100, func() { h.admitForwardedEntries(node, &msg, nil) }); n != 0 {
+		t.Errorf("%v allocations for a message with no refused entry, want 0", n)
+	}
+	if role != ReplicaRoleObserver {
+		t.Errorf("the check was told the role %q, want %q", role, ReplicaRoleObserver)
+	}
+}
+
 // An entry whose type no member may forward is taken out before the check, and
 // is not decompressed for it.
 func TestMemberAdmission_CompressedForwardedEntryRefusedUnasked(t *testing.T) {
