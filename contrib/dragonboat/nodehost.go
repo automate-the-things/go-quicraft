@@ -1087,6 +1087,11 @@ func (nh *NodeHost) Propose(session *dbClient.Session, cmd []byte, timeout time.
 	return wrapShardRequestState(rs, session.ShardID, cancel, nh.config.NotifyCommit), nil
 }
 
+// lookupSessionShard is the one shard lookup of ProposeSession. It is
+// Host.ShardInfo; tests replace it to order a stop of the shard right after
+// the lookup found it, which the public API cannot stage.
+var lookupSessionShard = (*quicraft.Host).ShardInfo
+
 // ProposeSession submits a session proposal (registration or
 // unregistration) asynchronously. Returns a RequestState that the caller
 // polls for the result. In dragonboat, this is used to register or
