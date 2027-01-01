@@ -471,6 +471,11 @@ offset the caller gave.
 because of `cause` with nothing left behind: the error wraps `cause` and carries
 no poisoned store, failed rollback or failed segment recovery.
 
+`ErrDBPoisoned` means that the store takes no more writes until it is opened
+again: a flush failed, a rollback could not finish, or a write did not return
+because a log handler or a `DiskMonitor` callback panicked or called
+`runtime.Goexit`. Records that were acknowledged before are kept.
+
 When each is raised, and which fail closed:
 [engineering.md](engineering.md#recovery-error-reference).
 

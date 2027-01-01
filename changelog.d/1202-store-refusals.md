@@ -32,5 +32,12 @@
   when its compression is unknown (#1202).
 - logdb/waldb: the fsync latency reported for closing a segment is that of the
   sync alone, and a close that fails before the sync reports none (#1202).
+- logdb/waldb: a write or its rollback that a panic or an ended goroutine stops,
+  for example in a log handler or a disk monitor callback, now stops the store
+  with `ErrDBPoisoned` and keeps the encryption epochs of its records; before,
+  the store took later writes above records that were not committed (#1202).
+- logdb/waldb: a segment collection that ends before it removed anything no
+  longer leaves a directory flush for the next one, whose failure would have
+  stopped the store (#1202).
 - A snapshot import whose compaction stopped the log store now logs that the
   host must be restarted (#1202).
