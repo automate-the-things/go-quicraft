@@ -1225,9 +1225,10 @@ close that:
 
 | Bound | Value | Purpose |
 |-------|-------|---------|
-| `transferBudget` | derived, clamped to [`minSnapshotTransferDuration` 5 min, `maxSnapshotTransferDuration` 1 h] | Absolute deadline: `snapshotProgressGracePeriod` plus `snapshotTransferRateMultiple` (16) times the time the declared chunks take at the configured rate limit |
+| `transferLimit` | `transferBudget`, or 16 s (`chunkAllowance`) for each declared chunk when that is longer | Absolute deadline |
+| `transferBudget` | derived, clamped to [`minSnapshotTransferDuration` 5 min, `maxSnapshotTransferDuration` 1 h] | What the declared work takes at this host's own rate: `snapshotProgressGracePeriod` plus `snapshotTransferRateMultiple` (16) times the time the declared chunks take at the configured rate limit |
 | `snapshotProgressGracePeriod` | 60 s | Grace before the throughput floor applies, absorbing stream setup and sender disk reads |
-| `minSnapshotReceiveBytesPerSec` | 1024 | Average throughput required past the grace period; far below any real link, it only evicts a peer trickling bytes to hold a slot |
+| `minSnapshotReceiveBytesPerSec` | 4096 | Average throughput required over the last minute (`snapshotProgressWindow`), past the grace period; half of what a transfer gets that shares the least send rate with seven others, so it only evicts a peer trickling bytes to hold a slot |
 | `maxConsecutiveZeroLengthFrames` | 8 | A legitimate sender emits none, so a run of them is a peer burning the declared `ChunkCount` |
 
 Two drops come before the snapshot header is read and neither increments

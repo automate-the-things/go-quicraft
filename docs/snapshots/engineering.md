@@ -196,6 +196,7 @@ workers, so a large save or recovery cannot stall step, commit or apply.
 | `*SnapshotFailedError` | the save failed | yes |
 | `*SnapshotTooLargeError` | the state machine's output exceeds `MaxSnapshotSize`, measured after compression and before sealing; or an import artifact holds more than 4 GiB of data, whatever `MaxSnapshotSize` is | yes |
 | `*SnapshotSendError` / `*SnapshotReceiveError` | the transfer failed | yes |
+| `*SnapshotSendRateTooLowError` | `MaxSnapshotSendRate` cannot pass one frame of the snapshot in eight seconds; logged and counted in `IncMessagesDropped` as `snapshot_send_rate`, never returned | yes; nothing is sent |
 | `*SnapshotArtifactError` | an export artifact is malformed or fails verification: bad header, missing or malformed trailer, or a payload that does not match its trailer (which also matches `ErrSnapshotCorrupt`) | yes |
 | `*SnapshotOptionError` (`ErrInvalidSnapshotOption`) | `SnapshotOption.Validate` rejected the request | yes |
 | `*SnapshotDestinationError` | the source has a `snapshot.meta` and the re-encryption destination already holds `snapshot.dat` (`fs.ErrExist`), the destination cannot be looked up, or the source or destination path is not in clean form (`fs.ErrInvalid`); refused before anything is written | yes |
@@ -248,8 +249,9 @@ Per host, on `config.TransportConfig`:
 | Field | Default | Meaning |
 |---|---|---|
 | `MaxSnapshotReceiveRate` | 256 MiB/s | inbound bandwidth limit of each transfer |
+| `MaxSnapshotSendRate` | 0 (no limit) | bytes per second this host sends in snapshots, over all its transfers together |
 | `MaxConcurrentSnapshotReceives` | 4 | concurrent inbound transfers |
-| `MaxSnapshotReceiveMemory` | 1 GiB | total receive buffer pool; a transfer is held in memory. One sending host gets ceil(n/2) of the n receive slots and the same share of this pool. Validate refuses a value above 0 but below one chunk (`proto.MaxSnapshotChunkDataLen` plus 64 KiB) |
+| `MaxSnapshotReceiveMemory` | 1 GiB | total receive buffer pool; a transfer is held in memory, and the records of the chunks and one frame buffer for each transfer have an allowance on top. One sending host gets ceil(n/2) of the n receive slots and the same share of this pool. Validate refuses a value above 0 but below one chunk (`proto.MaxSnapshotChunkDataLen` plus 64 KiB) |
 
 With the defaults that share is 512 MiB, and a larger snapshot is refused on
 every attempt. Size the pool at more than n/ceil(n/2) (about 2) times the
@@ -353,6 +355,7 @@ Run with `go test ./pkg/ ./pkg/internal/engine/` (both are part of `make test`).
 | `snapshot_reencrypt_test.go`, `snapshot_reencrypt_commit_test.go` | migration, including the committed-not-durable case |
 | `snapshot_recv_staging_test.go` | staging and publishing a received snapshot |
 | `internal/transport/snapshot_recv_test.go` | the bounds on a receive: chunk checks, memory budget, truncated transfers |
+| `internal/transport/snapshot_send_rate_test.go` | the send rate: frame size, turns, even sharing, and a snapshot the rate is too low for |
 | `snapshot_sender_test.go` | chunked send |
 | `snapshot_option_validate_test.go` | `SnapshotOption.Validate` |
 | `host_import_*_test.go` | import: artifact, compaction, layout, lock lifetime, member list, membership, non-destructive, ordering, retry, staging sweep, start exclusion, term, typed errors |

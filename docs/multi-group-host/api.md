@@ -1784,7 +1784,9 @@ running, which returns `ErrClosed`, and waits for it before it releases
 snapshot send still running when the engine stops is waited for with no
 timeout; it ends when it completes or a chunk deadline passes, so a large send
 that keeps making progress holds `Close` for the whole transfer, and `Close`
-logs a WARN once the wait passes 2 seconds.
+logs a WARN once the wait passes 2 seconds. With `MaxSnapshotSendRate` set that
+is the time the rate gives the transfer, and a send that still waits for its turn
+is waited for too.
 
 Because `Close` waits for these, it must not be called from an
 `OnNodeUnloaded` or `OnNodeDeleted` listener, from a state machine's `Close`, or
@@ -2408,6 +2410,7 @@ Each type below implements `error`; those with an `Err` field implement
 | `StaleConfigChangeError` | `ShardID`, `Expected`, `Got` | The `configChangeIndex` guard failed. Matches `ErrStaleConfigChange`. Re-read membership; the identical request fails forever |
 | `HostInitError` | `Field`, `Err` | A component failed in `NewHost` or `StartShard`; `Field` names it. Session registration also returns one, `session_rand`, when no client ID could be drawn, and membership calls return one with `Field` `witness_policy` or `config_change_marshal`. `Err` is a public value: a stdlib or `pkg/logdb`/`pkg/proto`/`pkg/config` error, the state machine's own error, or one of the re-exports in this section (for example `snapshot_integrity` carries `*SnapshotMetaInvalidError` or `ErrSnapshotSizeMismatch`, `snapshot_decrypt` a `*SnapshotEncryptError`, `transport` a `*CACertificateParseError` or `ErrInvalidCertKeyPair`) |
 | `SnapshotSendError` | `ShardID`, `ReplicaID`, `Op`, `Err` | A snapshot send failed; `Op` names the step |
+| `SnapshotSendRateTooLowError` | `ShardID`, `ReplicaID`, `FrameBytes`, `Rate`, `NeededRate` | A snapshot was not sent: `TransportConfig.MaxSnapshotSendRate` (`Rate`) cannot pass one frame of it in the time a receiver waits. `NeededRate` is the least rate that sends it. No call returns it: it is logged, and counted in `IncMessagesDropped` as `snapshot_send_rate` |
 | `SnapshotReceiveError` | `ShardID`, `ReplicaID`, `Op`, `Err` | A snapshot receive failed; `Op` names the step |
 | `SnapshotChunkError` | `ChunkID`, `ChunkCount`, `Reason` | Cause inside a `SnapshotReceiveError` with `Op` "validate": the delivered chunks are not one snapshot |
 | `SnapshotSizeMismatchError` | `Declared`, `Actual` | Cause inside a `SnapshotReceiveError` with `Op` "validate": the reassembled bytes do not add up to the declared `FileSize`. Matches `ErrSnapshotSizeMismatch` |
@@ -2522,7 +2525,7 @@ as labels and never derive new values from them.
 | Method | `reason` values |
 |---|---|
 | `IncSnapshotsRejected` | `shutdown`, `concurrency_limit`, `memory_budget`, `liveness`, `malformed`, `io_error`, `policy`, `unauthorized`, `not_accepting` |
-| `IncMessagesDropped` | `unresolved_target`, `queue_full`, `stream_unavailable`, `write_failed`, `marshal_failed`, `protocol_violation`, `unsendable`, `peer_rejected`, `identity_mismatch` |
+| `IncMessagesDropped` | `unresolved_target`, `queue_full`, `stream_unavailable`, `write_failed`, `marshal_failed`, `protocol_violation`, `unsendable`, `peer_rejected`, `identity_mismatch`, `snapshot_send_rate` |
 
 A transfer cut short by the sender or the network counts as `io_error`, and one
 cut short by a shutdown of this host as `shutdown`. Both fire
@@ -2537,7 +2540,9 @@ no peer can accept (more entries than `proto.MaxEntriesPerMessage`, or larger
 alone than a frame), refused before it is written, so retrying it unchanged
 never succeeds. `peer_rejected` is a batch the peer's decoder refused with a
 stream reset: the connection is fine and only the frame was unacceptable, which
-usually means version skew.
+usually means version skew. `snapshot_send_rate` is a snapshot this host did not
+send, because `TransportConfig.MaxSnapshotSendRate` is too low for its frames;
+the log has the `*SnapshotSendRateTooLowError` that names the rate it needs.
 
 `SecurityMetrics` (2 methods):
 
@@ -2849,8 +2854,9 @@ Source: `pkg/config/transportconfig.go`. Behaviour is documented in
 | `MaxStreamsPerConnection` | `int` | `256` | inbound streams one connection serves at once, snapshot transfers not counted. The stream limit advertised to the peer adds `MaxConcurrentSnapshotReceives` and is never below `StreamPoolSize` plus 4 |
 | `StreamReadIdleTimeout` | `time.Duration` | `30s` | how long a read waits for the next frame before it checks the connection again; an idle stream on a live connection stays open |
 | `MaxSnapshotReceiveRate` | `int64` | `256 MiB/s` | bandwidth limit of each inbound snapshot transfer; transfers running at once (at most `MaxConcurrentSnapshotReceives`) each get the full rate; floor `MinMaxSnapshotReceiveRate` (64 KiB/s) |
+| `MaxSnapshotSendRate` | `int64` | `0` (no limit) | what this host sends in snapshots, in bytes per second, over all its transfers together, which share it evenly; at most `MaxConcurrentSnapshotSends` (8) run at once, and a further one waits for its turn. Votes, heartbeats and log entries are not counted. Same floor as `MaxSnapshotReceiveRate`. See [the transport API](../quic-transport/api.md) |
 | `MaxConcurrentSnapshotReceives` | `int` | `4` | concurrent inbound snapshots |
-| `MaxSnapshotReceiveMemory` | `int64` | `1 GiB` | total snapshot receive buffer; a transfer is held in memory. One sending host gets ceil(n/2) of the n = `MaxConcurrentSnapshotReceives` slots and the same share of this budget (512 MiB at the defaults); a larger snapshot is refused on every attempt. Set it to more than n/ceil(n/2) (about 2) times your largest snapshot. Validate refuses a value above 0 but below one chunk (`proto.MaxSnapshotChunkDataLen` plus 64 KiB); `0` selects the default |
+| `MaxSnapshotReceiveMemory` | `int64` | `1 GiB` | total snapshot receive buffer; a transfer is held in memory. The records of the chunks, up to one sixty-fourth of it, and a buffer of up to 512 KiB for each transfer come on top. One sending host gets ceil(n/2) of the n = `MaxConcurrentSnapshotReceives` slots and the same share of this budget (512 MiB at the defaults); a larger snapshot is refused on every attempt. Set it to more than n/ceil(n/2) (about 2) times your largest snapshot. Validate refuses a value above 0 but below one chunk (`proto.MaxSnapshotChunkDataLen` plus 64 KiB); `0` selects the default |
 | `MaxMessageReceiveMemory` | `int64` | `512 MiB` (derived) | total inbound message-frame heap budget; zero derives `MessageReceiveBudgetFrames` maximum-size frame charges (128 MiB each), and an explicit value below one charge fails validation. One peer may hold at most a quarter of the budget, and never less than one maximum-size frame |
 | `MessageReceiveBudgetFrames` | `int` | `4` | maximum-size frames the derived `MaxMessageReceiveMemory` default admits; ignored when the budget is set |
 | `MaxDecompressedSize` | `uint32` | `16 MiB` | must equal `DefaultMaxDecompressedSize` (the frame size); any other value fails validation |
