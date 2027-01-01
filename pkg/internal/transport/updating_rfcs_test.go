@@ -22,6 +22,7 @@ import (
 	"crypto/hkdf"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -214,12 +215,18 @@ func TestUpdatingRFCs_LeafRefusedInHandshake(t *testing.T) {
 // initialSCID is the connection ID exchangeInitials sends as its own.
 var initialSCID = []byte{0xc1, 0xd2, 0xe3, 0xf4, 5, 6, 7, 8}
 
-// initialKeys protects the Initial packets of one direction (RFC 9001 §5).
+// initialKeys protects the Initial packets of one direction with AES-GCM (RFC
+// 9001 §5). Under GODEBUG=fips140=only crypto/cipher has no GCM that takes the
+// nonce of its caller, which the nonce of a QUIC packet is. It has counter mode,
+// so the tag is computed here.
 type initialKeys struct {
-	aead cipher.AEAD
-	iv   []byte
-	hp   cipher.Block
+	key cipher.Block
+	iv  []byte
+	hp  cipher.Block
 }
+
+// initialTagSize is the size of the authentication tag of a packet.
+const initialTagSize = aes.BlockSize
 
 // newInitialKeys derives the keys of the direction label names, "client in" or
 // "server in", from the client's first destination connection ID, as RFC 9001
@@ -252,18 +259,62 @@ func newInitialKeys(t *testing.T, dcid []byte, label string) initialKeys {
 		return b
 	}
 	secret = expand(secret, label, sha256.Size)
-	aead, err := cipher.NewGCM(block(expand(secret, "quic key", 16)))
-	if err != nil {
-		t.Fatalf("AES-GCM: %v", err)
+	return initialKeys{
+		key: block(expand(secret, "quic key", 16)),
+		iv:  expand(secret, "quic iv", 12),
+		hp:  block(expand(secret, "quic hp", 16)),
 	}
-	return initialKeys{aead: aead, iv: expand(secret, "quic iv", 12), hp: block(expand(secret, "quic hp", 16))}
 }
 
-func (k initialKeys) nonce(number uint32) []byte {
+// counter returns the given counter block of a packet: its nonce (RFC 9001
+// §5.3) and the number of the block. Block 1 masks the tag, and the data starts
+// at block 2 (NIST SP 800-38D §7.1).
+func (k initialKeys) counter(number, block uint32) []byte {
 	nonce := bytes.Clone(k.iv)
 	tail := nonce[len(nonce)-4:]
 	binary.BigEndian.PutUint32(tail, binary.BigEndian.Uint32(tail)^number)
-	return nonce
+	return binary.BigEndian.AppendUint32(nonce, block)
+}
+
+// crypt encrypts or decrypts the payload of a packet.
+func (k initialKeys) crypt(number uint32, payload []byte) []byte {
+	out := make([]byte, len(payload))
+	cipher.NewCTR(k.key, k.counter(number, 2)).XORKeyStream(out, payload)
+	return out
+}
+
+// tag returns the authentication tag of a packet (NIST SP 800-38D §6.4, §7.1).
+func (k initialKeys) tag(number uint32, header, ciphertext []byte) []byte {
+	var hashKey, hash [aes.BlockSize]byte
+	k.key.Encrypt(hashKey[:], hashKey[:])
+	lengths := binary.BigEndian.AppendUint64(nil, uint64(len(header))*8)
+	lengths = binary.BigEndian.AppendUint64(lengths, uint64(len(ciphertext))*8)
+	for _, part := range [][]byte{header, ciphertext, lengths} {
+		for len(part) > 0 { // a short last block counts as padded with zeros
+			part = part[subtle.XORBytes(hash[:], hash[:], part):]
+			hash = gcmMultiply(hash, hashKey)
+		}
+	}
+	tag := make([]byte, initialTagSize)
+	k.key.Encrypt(tag, k.counter(number, 1))
+	subtle.XORBytes(tag, tag, hash[:])
+	return tag
+}
+
+// gcmMultiply multiplies two blocks in the field of GCM (NIST SP 800-38D §6.3).
+func gcmMultiply(x, y [aes.BlockSize]byte) (product [aes.BlockSize]byte) {
+	var high, low uint64
+	yHigh, yLow := binary.BigEndian.Uint64(y[:8]), binary.BigEndian.Uint64(y[8:])
+	for i := range 8 * len(x) {
+		if x[i/8]>>(7-i%8)&1 == 1 {
+			high, low = high^yHigh, low^yLow
+		}
+		reduce := yLow & 1 * 0xe1 << 56
+		yHigh, yLow = yHigh>>1^reduce, yLow>>1|yHigh<<63
+	}
+	binary.BigEndian.PutUint64(product[:8], high)
+	binary.BigEndian.PutUint64(product[8:], low)
+	return product
 }
 
 // mask returns the header protection mask for the packet whose packet number
@@ -290,13 +341,15 @@ func (k initialKeys) sealInitial(t *testing.T, dcid []byte, number uint32, offse
 	payload := quicvarint.Append([]byte{6}, uint64(offset)) // CRYPTO
 	payload = quicvarint.Append(payload, uint64(len(data)))
 	payload = append(payload, data...)
-	padding := datagramSize - len(packet) - len(payload) - k.aead.Overhead()
+	padding := datagramSize - len(packet) - len(payload) - initialTagSize
 	if padding < 0 {
 		t.Fatalf("setup: %d bytes of CRYPTO data do not fit in one datagram", len(data))
 	}
 	payload = append(payload, make([]byte, padding)...)
 
-	packet = k.aead.Seal(packet, k.nonce(number), payload, packet)
+	ciphertext := k.crypt(number, payload)
+	tag := k.tag(number, packet, ciphertext)
+	packet = append(append(packet, ciphertext...), tag...)
 	mask := k.mask(packet, numberAt)
 	packet[0] ^= mask[0] & 0x0f
 	for i := range numberSize {
@@ -308,7 +361,7 @@ func (k initialKeys) sealInitial(t *testing.T, dcid []byte, number uint32, offse
 // openInitial returns the frames of a packet that ends where the slice ends.
 func (k initialKeys) openInitial(t *testing.T, packet []byte, numberAt int) []byte {
 	t.Helper()
-	if len(packet) < numberAt+4+aes.BlockSize {
+	if len(packet) < numberAt+4+initialTagSize {
 		t.Fatalf("an Initial packet of %d bytes is too short", len(packet))
 	}
 	mask := k.mask(packet, numberAt)
@@ -319,11 +372,11 @@ func (k initialKeys) openInitial(t *testing.T, packet []byte, numberAt int) []by
 		packet[i] ^= mask[1+i-numberAt]
 		number = number<<8 | uint32(packet[i])
 	}
-	frames, err := k.aead.Open(nil, k.nonce(number), packet[payloadAt:], packet[:payloadAt])
-	if err != nil {
-		t.Fatalf("open an Initial packet: %v", err)
+	header, ciphertext := packet[:payloadAt], packet[payloadAt:len(packet)-initialTagSize]
+	if !bytes.Equal(k.tag(number, header, ciphertext), packet[len(packet)-initialTagSize:]) {
+		t.Fatal("open an Initial packet: the authentication tag does not match")
 	}
-	return frames
+	return k.crypt(number, ciphertext)
 }
 
 // initialAnswer is what a listener has said in its Initial packets.
@@ -454,7 +507,9 @@ func exchangeInitials(t *testing.T, addr string, hello []byte) *initialAnswer {
 	}
 	defer func() { _ = conn.Close() }()
 
-	dcid := make([]byte, 8)
+	// The longest ID there is. It is the input key of the key derivation, and
+	// GODEBUG=fips140=only accepts none below 14 bytes.
+	dcid := make([]byte, 20)
 	if _, err := rand.Read(dcid); err != nil {
 		t.Fatalf("connection ID: %v", err)
 	}
@@ -550,10 +605,14 @@ func serverKeyShare(t *testing.T, hello []byte) (tls.CurveID, []byte) {
 }
 
 // TestUpdatingRFCs_KeyShareReuse checks the listener's half of RFC 9846 §4.3.8,
-// and for both sides that a peer may reuse its share. The listener is the
-// running production one: the test derives the keys of its Initial packets from
-// RFC 9001 §5.2 and reads the ServerHello from them. The client half of the
-// first rule is TestClientKeySharesFresh_QUIC.
+// and for both sides that they take the share of a peer that reuses it. The
+// listener is the running production one: the test derives the keys of its
+// Initial packets from RFC 9001 §5.2 and reads the ServerHello from them. The
+// client half of the first rule is TestClientKeySharesFresh_QUIC.
+//
+// No handshake with a reused share completes here. The listener is followed up
+// to its ServerHello. The client is crypto/tls with the production configuration,
+// without quic-go, and is followed until it has handshake keys.
 func TestUpdatingRFCs_KeyShareReuse(t *testing.T) {
 	ca := newReloadCA(t, "updating-rfcs-ca")
 	tr := newReloadTransport(t, mtlsFor(t, ca, newReloadKey(t), 2, ca), nil)
@@ -562,7 +621,7 @@ func TestUpdatingRFCs_KeyShareReuse(t *testing.T) {
 	cfg.ServerName = "127.0.0.1"
 
 	// Both connections bring the same client share. A ServerHello on each says
-	// that the listener permits it.
+	// that the listener has taken it.
 	_, hello := startQUICClient(t, cfg)
 	first := exchangeInitials(t, tr.Addr().String(), hello).message()
 	second := exchangeInitials(t, tr.Addr().String(), hello).message()
@@ -583,7 +642,7 @@ func TestUpdatingRFCs_KeyShareReuse(t *testing.T) {
 
 	// The client half of the second rule: two connections get the same
 	// ServerHello. A client that has taken the share holds the handshake keys.
-	t.Run("client permits a reused share", func(t *testing.T) {
+	t.Run("client takes a reused share", func(t *testing.T) {
 		for i := range 2 {
 			client, _ := startQUICClient(t, cfg)
 			if err := client.HandleData(tls.QUICEncryptionLevelInitial, bytes.Clone(first)); err != nil {
@@ -729,12 +788,15 @@ func TestUpdatingRFCs_ProductionClientReceivesTicket(t *testing.T) {
 	})
 }
 
-// TestUpdatingRFCs_InternationalizedNames checks how the production client
-// treats a host name with letters outside ASCII (RFC 9549 §2.3). The dial path
-// hands the configured host to crypto/tls as it stands, and a certificate
-// carries such a name as A-labels. An A-label is compared without regard to
-// case and as a whole name. A name in another form is not converted: it matches
-// no certificate, so the dial fails.
+// TestUpdatingRFCs_InternationalizedNames checks how the production TLS
+// configuration verifies a certificate for a host name with letters outside
+// ASCII (RFC 9549 §2.3). A certificate carries such a name as A-labels. An
+// A-label is compared without regard to case and as a whole name. A name in
+// another form is not converted: it matches no certificate.
+//
+// The result is that of the certificate check only. The test sets the server
+// name itself and runs the handshake over TCP, so it shows neither how a dial
+// resolves such a host nor that the dial hands it to crypto/tls as it stands.
 func TestUpdatingRFCs_InternationalizedNames(t *testing.T) {
 	ca := newReloadCA(t, "updating-rfcs-ca")
 	constrained := constrainedCA(t, "XN--BCHER-KVA.example")
@@ -787,7 +849,7 @@ func TestUpdatingRFCs_InternationalizedNames(t *testing.T) {
 				return
 			}
 			if !tc.refused(clientErr) {
-				t.Fatalf("dialer's verdict on the name = %v (%T)", clientErr, clientErr)
+				t.Fatalf("client's verdict on the name = %v (%T)", clientErr, clientErr)
 			}
 		})
 	}
