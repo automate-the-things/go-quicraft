@@ -15,3 +15,7 @@
   declares, also when that is longer than an hour, which was the most before. A
   transfer must move at least 4 KB/s on average over the last minute, once its
   first minute is over, where 1 KB/s over its whole time was enough (#2420).
+- A snapshot in small chunks takes no more of `MaxSnapshotReceiveMemory` than
+  one in large chunks: the file path and the membership count once for each
+  file, and the record of each chunk counts against an allowance of its own, one
+  sixty-fourth of the setting on top of it (#2420).

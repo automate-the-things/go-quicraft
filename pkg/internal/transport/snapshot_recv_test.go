@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"reflect"
 	"runtime"
 	"slices"
 	"strings"
@@ -28,6 +29,7 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+	"unsafe"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
 	"github.com/jeremyhahn/go-quicraft/pkg/internal/registry"
@@ -2938,6 +2940,7 @@ type testTransfer struct {
 	chunkSize uint64
 	size      uint64
 	filepath  string
+	members   proto.Membership
 	handler   *testHandler
 	rejected  error
 	ended     time.Time
@@ -2967,7 +2970,7 @@ func (x *testTransfer) frameOf(t *testing.T, i uint64, data []byte) sentChunk {
 	chunk := proto.SnapshotChunk{
 		BinVer: proto.WireVersion, ShardID: x.header.ShardID, ReplicaID: x.header.ReplicaID, From: x.header.From,
 		Index: x.header.Index, Term: x.header.Term, ChunkID: i, ChunkCount: x.header.ChunkCount,
-		ChunkSize: uint64(len(data)), FileSize: x.size, Filepath: x.filepath,
+		ChunkSize: uint64(len(data)), FileSize: x.size, Filepath: x.filepath, Membership: x.members,
 		FileChunkID: i, FileChunkCount: x.header.ChunkCount, Data: data,
 	}
 	payload := make([]byte, chunk.Size())
@@ -3096,6 +3099,139 @@ func TestSnapshotReceive_FastStartThenStandstillEnds(t *testing.T) {
 		}
 		if took := x.ended.Sub(start); took > 2*time.Minute {
 			t.Fatalf("the transfer ended after %v, want the second minute", took)
+		}
+	})
+}
+
+// testMembership is the membership of a shard of five, as every chunk of a
+// snapshot repeats it. change tells one membership from the next.
+func testMembership(change uint64) proto.Membership {
+	m := proto.Membership{
+		ConfigChangeID: change,
+		Addresses:      make(map[uint64]string),
+		Identities:     make(map[uint64]string),
+	}
+	for id := uint64(1); id <= 5; id++ {
+		m.Addresses[id] = fmt.Sprintf("replica-%d.example.test:7000", id)
+		m.Identities[id] = fmt.Sprintf("%064x", id)
+	}
+	return m
+}
+
+// checkBudgetRestored fails the test unless sr holds no memory and no peer.
+func checkBudgetRestored(t *testing.T, sr *snapshotReceiver) {
+	t.Helper()
+	if got := sr.AvailableMemory(); got != sr.maxMemory {
+		t.Errorf("%d bytes of the budget are left after the transfer, want %d", got, sr.maxMemory)
+	}
+	if got := sr.recordMemory.Load(); got != 0 {
+		t.Errorf("the allowance for records still holds %d bytes after the transfer", got)
+	}
+	if len(sr.peerUse) != 0 {
+		t.Errorf("the peer still holds %+v after the transfer", sr.peerUse["peer"])
+	}
+}
+
+// TestSnapshotReceive_SmallChunksFitTheSameBudget receives a snapshot one MiB
+// under what the default budget gives one peer, in the largest chunks a host
+// sends and in the smallest. The receiver admits the one as the other.
+func TestSnapshotReceive_SmallChunksFitTheSameBudget(t *testing.T) {
+	for name, chunkSize := range map[string]uint64{
+		"2 MiB": 2 << 20, "64 KiB": config.MinSnapshotSendChunkSize,
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				sr := defaultSnapshotReceiver(t)
+				x := newTestTransfer(1, uint64(sr.maxPerPeerMemory)-1<<20, chunkSize)
+				x.filepath = "/var/lib/quicraft/snapshots/1/2/9"
+				x.members = testMembership(1)
+				go x.receive(sr)
+				x.send(t, nil)
+				<-x.link.gone
+				x.checkReceived(t)
+				checkBudgetRestored(t, sr)
+			})
+		})
+	}
+}
+
+// TestSnapshotReceive_RepeatedFieldsAreKeptOnce receives a snapshot of three
+// files of three chunks: the second differs from the first in its path only,
+// the third from the second in its membership only. Every chunk arrives with the path, the membership and
+// the data it was sent with, and the chunks of a file hold one path between
+// them and nothing but their own data.
+func TestSnapshotReceive_RepeatedFieldsAreKeptOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sr := defaultSnapshotReceiver(t)
+		const chunkSize, perFile = 1000, 3
+		x := newTestTransfer(1, 3*perFile*chunkSize, chunkSize)
+		file := func(i uint64) (string, proto.Membership) {
+			n := i / perFile
+			return fmt.Sprintf("/snapshots/file-%d", min(n, 1)), testMembership(max(n, 1))
+		}
+		data := func(i uint64) []byte { return bytes.Repeat([]byte{byte(i + 1)}, chunkSize) }
+		go x.receive(sr)
+		for i := range x.header.ChunkCount {
+			x.filepath, x.members = file(i)
+			if !x.link.send(x.frameOf(t, i, data(i))) {
+				break
+			}
+		}
+		<-x.link.gone
+		x.checkReceived(t)
+		checkBudgetRestored(t, sr)
+		if t.Failed() {
+			return
+		}
+		chunks := x.handler.snapshots[0]
+		for i := range chunks {
+			c := &chunks[i]
+			path, members := file(uint64(i))
+			if c.ChunkID != uint64(i) || c.ChunkSize != chunkSize || c.Filepath != path ||
+				!reflect.DeepEqual(c.Membership.Addresses, members.Addresses) ||
+				!reflect.DeepEqual(c.Membership.Identities, members.Identities) ||
+				c.Membership.ConfigChangeID != members.ConfigChangeID || !bytes.Equal(c.Data, data(uint64(i))) {
+				t.Errorf("chunk %d did not arrive as it was sent: %+v", i, c)
+			}
+			if i%perFile == 0 {
+				continue
+			}
+			if unsafe.StringData(c.Filepath) != unsafe.StringData(chunks[i-1].Filepath) {
+				t.Errorf("chunk %d holds a path of its own", i)
+			}
+			if cap(c.Data) != chunkSize {
+				t.Errorf("chunk %d holds %d bytes for %d bytes of data", i, cap(c.Data), chunkSize)
+			}
+		}
+	})
+}
+
+// TestSnapshotReceive_RecordsHaveTheirOwnAllowance sends chunks without data.
+// What the receiver keeps of them does not touch the budget for the data, and
+// ends the transfer at one sixty-fourth of it.
+func TestSnapshotReceive_RecordsHaveTheirOwnAllowance(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sr := defaultSnapshotReceiver(t)
+		fit := uint64(sr.maxPerPeerMemory / 64 / minSnapshotChunkResidentBytes)
+		for _, count := range []uint64{fit, fit + 1} {
+			x := newTestTransfer(1, count, 1)
+			go x.receive(sr)
+			for i := range count {
+				if !x.link.send(x.frameOf(t, i, nil)) {
+					break
+				}
+			}
+			<-x.link.gone
+			checkBudgetRestored(t, sr)
+			if count == fit {
+				x.checkReceived(t)
+				continue
+			}
+			var over *SnapshotMemoryBudgetExceededError
+			if !errors.As(x.rejected, &over) || over.Budget != sr.maxPerPeerMemory/64 {
+				t.Errorf("the transfer of %d chunks ended with %v, want the allowance of %d bytes exceeded",
+					count, x.rejected, sr.maxPerPeerMemory/64)
+			}
 		}
 	})
 }

@@ -1170,15 +1170,19 @@ The `snapshotReceiver` enforces host-wide limits:
 - **MaxConcurrentSnapshotReceives** (default 4): parallel inbound transfers,
   across every peer.
 - **MaxSnapshotReceiveMemory** (default 1 GB): total in-flight chunk memory.
-  A chunk is charged its frame length *plus* its retained
-  `proto.SnapshotChunk` struct, because `receiveChunks` accumulates every
-  accepted chunk for the whole transfer. Charging the frame length alone
-  under-counts residency by roughly 2.6x for minimum-size chunks and lets
-  concurrent transfers hold multiples of the configured budget.
+  `receiveChunks` keeps every accepted chunk for the whole transfer, and its
+  data is charged for that long. The file path and the membership, which every
+  chunk repeats, are kept and charged once for each file of the snapshot
+  (`chunkFile`). The fixed record of a chunk, its `proto.SnapshotChunk` struct
+  and fixed fields, is charged to an allowance of its own on top of the budget:
+  one sixty-fourth of it, and for one peer one sixty-fourth of its share. So a
+  snapshot the budget admits in 2 MiB chunks is admitted in the 64 KiB chunks of
+  a host with the least send rate. A flood of minimum-size chunks ends at the
+  allowance. While a chunk is read, its whole frame and struct are reserved.
   `TransportConfig.Validate` refuses a value above 0 but below
   `proto.MaxSnapshotChunkDataLen` plus 64 KiB, the memory one largest chunk
-  needs; 0 selects the default. Both budget rejections name
-  `MaxSnapshotReceiveMemory`, and the per-peer one names the share.
+  needs; 0 selects the default. Every rejection names
+  `MaxSnapshotReceiveMemory`, and the per-peer ones say that they are.
 - **MaxSnapshotReceiveRate** (default 256 MB/s): the receive loop paces chunk
   reads by sleeping proportional to each chunk's size (`rateLimitChunkSleep`).
   This one is not host-wide: it paces each transfer separately, so the
@@ -1288,8 +1292,8 @@ declares the number of chunks before the first one is sent. With the setting at
 Source: `pkg/internal/transport/snapshot_send_rate.go`
 
 **Memory budget safety:** `receiveChunks` uses a `defer` statement to restore
-`charged` to the memory budgets on all exit paths, including early returns
-on error. Without this, early returns after processing N>0 chunks would
+`charged` and `records` to the memory budgets on all exit paths, including early
+returns on error. Without this, early returns after processing N>0 chunks would
 permanently leak the budget for those chunks, eventually starving other
 snapshot receives.
 

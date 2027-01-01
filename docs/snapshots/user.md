@@ -338,7 +338,8 @@ times 16, between 5 minutes and an hour, or 16 seconds for each declared chunk
 when that is longer. A host at the least rate keeps within all three.
 
 Older releases do not have the limit of 16 seconds for each chunk and end a slow
-transfer too early. So first upgrade every host that receives snapshots, and only
+transfer too early. They also count more of every small chunk against their
+memory, and refuse a large snapshot sooner. So first upgrade every host that receives snapshots, and only
 then give a host that sends to them a rate. After that the hosts can take the
 setting one after another, in any order.
 
@@ -353,7 +354,9 @@ every host to more than twice the size of your largest snapshot, and make sure
 the host has that memory. Validate refuses a value above 0 but below the memory
 one largest chunk needs (`proto.MaxSnapshotChunkDataLen` plus 64 KiB); 0 selects
 the default. The refusal is logged naming `MaxSnapshotReceiveMemory` and counted
-in the rejected-transfers metric with the reason `memory_budget`.
+in the rejected-transfers metric with the reason `memory_budget`. The size of the
+chunks does not matter for this: what the receiver notes about each chunk has an
+allowance of its own on top, one sixty-fourth of the setting.
 
 ## Watch the right things
 
