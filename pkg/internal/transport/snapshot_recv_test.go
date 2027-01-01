@@ -3057,12 +3057,12 @@ func defaultSnapshotReceiver(t *testing.T) *snapshotReceiver {
 }
 
 // TestSnapshotReceive_LimitAllowsAPacedSender receives a snapshot in the
-// smallest chunks a paced sender uses, one each time the last of eight
-// transfers gets its share of the least rate. It takes longer than an hour.
+// smallest chunks a paced sender uses, each as long on its way as a frame may
+// be. It takes longer than an hour.
 func TestSnapshotReceive_LimitAllowsAPacedSender(t *testing.T) {
 	sr := defaultSnapshotReceiver(t)
 	synctest.Test(t, func(t *testing.T) {
-		const share = config.MaxConcurrentSnapshotSends * time.Second
+		const share = 15 * time.Second
 		x := newTestTransfer(1, 500*config.MinSnapshotSendChunkSize, config.MinSnapshotSendChunkSize)
 		start := time.Now()
 		go x.receive(sr)
@@ -3411,7 +3411,7 @@ func TestSnapshotReceive_RecordsHaveTheirOwnAllowance(t *testing.T) {
 
 // runPacedTransfers sends every transfer from one host at rate, each to a
 // receiver with the default configuration, and checks that all of them are
-// received, that no frame is on its way for longer than eight seconds once its
+// received, that no frame is on its way for longer than 15 seconds once its
 // transfer has its turn, and that the host stays within the rate. It returns
 // how long that took.
 func runPacedTransfers(t *testing.T, rate int64, transfers ...*testTransfer) time.Duration {
@@ -3455,7 +3455,7 @@ func runPacedTransfers(t *testing.T, rate int64, transfers ...*testTransfer) tim
 	senders.Wait()
 	for i, x := range transfers {
 		x.checkReceived(t)
-		if silence := x.link.longestSilence(turns[i], x.ended); silence > 8*time.Second+time.Millisecond {
+		if silence := x.link.longestSilence(turns[i], x.ended); silence > 15*time.Second+time.Millisecond {
 			t.Errorf("a frame of the transfer for shard %d was on its way for %v", x.header.ShardID, silence)
 		}
 	}
@@ -3507,6 +3507,27 @@ func TestSnapshotTransfer_LeastRateEightDefaultReceiversFinish(t *testing.T) {
 	})
 }
 
+// TestSnapshotSend_TwoLargeMembershipsAtTheLeastRateRunTogether sends two
+// snapshots at once from a host with the least rate, each with 160 KiB that
+// every frame repeats. Both receive from the first minute on, and the shorter
+// one is not held up until the longer one is through.
+func TestSnapshotSend_TwoLargeMembershipsAtTheLeastRateRunTogether(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		members := longMembership(611)
+		long := newPacedTestTransfer(1, 8<<20, leastRate, members)
+		short := newPacedTestTransfer(2, 4<<20, leastRate, members)
+		if repeated := long.chunkSize; repeated < 160<<10 || repeated > 161<<10 {
+			t.Fatalf("a frame repeats %d bytes, the test needs 160 KiB", repeated)
+		}
+		took := runPacedTransfers(t, leastRate, long, short)
+		checkReceivesFromTheFirstMinute(t, start, long, short)
+		if short.ended.Sub(start) >= took {
+			t.Errorf("the shorter transfer ended after %v, with the longer one", short.ended.Sub(start))
+		}
+	})
+}
+
 // TestSnapshotTransfer_LargeMembershipAtTheLeastRateFinishes sends snapshots
 // whose chunks repeat a large membership from a host with the least rate, more
 // of them than may run at once, and the largest membership that rate sends.
@@ -3516,7 +3537,7 @@ func TestSnapshotTransfer_LargeMembershipAtTheLeastRateFinishes(t *testing.T) {
 		runPacedTransfers(t, leastRate,
 			newPacedTestTransfer(1, 4<<20, leastRate, longMembership(400)),
 			newPacedTestTransfer(2, 6<<20, leastRate, longMembership(400)),
-			newPacedTestTransfer(3, 4<<20, leastRate, longMembership(970)),
+			newPacedTestTransfer(3, 4<<20, leastRate, longMembership(1830)),
 			newPacedTestTransfer(4, 4<<20, leastRate, longMembership(400)),
 			newPacedTestTransfer(5, 1<<20, leastRate, testMembership(1)))
 	})
