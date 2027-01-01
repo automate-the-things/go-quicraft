@@ -98,20 +98,6 @@ func forwardedEntryKind(e *proto.Entry) (EntryKind, bool) {
 	}
 }
 
-// forwarderRole returns the role ms gives replicaID.
-func forwarderRole(ms proto.Membership, replicaID uint64) ReplicaRole {
-	if _, ok := ms.Addresses[replicaID]; ok {
-		return ReplicaRoleVoter
-	}
-	if _, ok := ms.Observers[replicaID]; ok {
-		return ReplicaRoleObserver
-	}
-	if _, ok := ms.Witnesses[replicaID]; ok {
-		return ReplicaRoleWitness
-	}
-	return ReplicaRoleUnknown
-}
-
 // entryCheckPanicError refuses an entry whose check panicked. It makes its text
 // only when asked: the value is the check's, and its String or Error method can
 // block, which the receive path must not wait for.
@@ -135,7 +121,7 @@ func (h *hostMessageHandler) admitForwardedEntries(node *engine.Node, msg *proto
 	asked := ForwardedEntry{
 		ShardID:   msg.ShardID,
 		ReplicaID: msg.From,
-		Role:      forwarderRole(node.Peer().GetMembership(), msg.From),
+		Role:      ReplicaRole(node.Peer().MemberRole(msg.From)),
 		Peer:      peer,
 	}
 	var kept []proto.Entry // set once an entry is refused

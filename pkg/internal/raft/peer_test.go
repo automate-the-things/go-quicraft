@@ -1635,6 +1635,38 @@ func TestPeer_IsWitness_True(t *testing.T) {
 	}
 }
 
+// --- MemberRole ---
+
+func TestPeer_MemberRole(t *testing.T) {
+	p := newTestPeer(t, testConfig(), proto.State{}, proto.Membership{
+		Addresses: map[uint64]string{1: "addr1"},
+		Observers: map[uint64]string{2: "addr2"},
+		Witnesses: map[uint64]string{3: "addr3"},
+	})
+	for _, tc := range []struct {
+		name      string
+		replicaID uint64
+		want      Role
+	}{
+		{"voter", 1, RoleVoter},
+		{"observer", 2, RoleObserver},
+		{"witness", 3, RoleWitness},
+		{"unknown", 4, RoleUnknown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := p.MemberRole(tc.replicaID); got != tc.want {
+				t.Errorf("replica %d has role %q, want %q", tc.replicaID, got, tc.want)
+			}
+		})
+	}
+
+	t.Run("no membership published", func(t *testing.T) {
+		if got := new(Peer).MemberRole(1); got != RoleUnknown {
+			t.Errorf("role %q, want %q", got, RoleUnknown)
+		}
+	})
+}
+
 // --- GetMembership ---
 
 func TestPeer_GetMembership_ReflectsMutations(t *testing.T) {
