@@ -105,7 +105,8 @@ with `waldb.WithMetrics`.
   implementation:
   - `IncMessagesDropped`: `unresolved_target`, `queue_full`,
     `stream_unavailable`, `write_failed`, `marshal_failed`,
-    `protocol_violation`, `unsendable`, `peer_rejected`, `identity_mismatch`.
+    `protocol_violation`, `unsendable`, `peer_rejected`, `identity_mismatch`,
+    `snapshot_send_rate`.
     `shardID` and `to` are both 0 for `protocol_violation`, which counts a
     whole frame or a peer refused by peer verification, not one message.
   - `IncSnapshotsRejected`: `shutdown`, `concurrency_limit`, `memory_budget`,
@@ -178,9 +179,9 @@ included), sum and count of a histogram:
 | **total** | **2** | **116** |
 
 In both modes each distinct `reason` recorded for the shard adds one series:
-up to 9 on `messages_dropped`, 9 on `snapshots_rejected`, 6 on
+up to 10 on `messages_dropped`, 9 on `snapshots_rejected`, 6 on
 `unauthorized_messages_dropped`, and 1 for `unauthorized_snapshots_dropped`, so
-27 and 141 at most. Host-level series and the per-message counters are extra.
+28 and 142 at most. Host-level series and the per-message counters are extra.
 
 `MetricsConfig` is passed to `NewPrometheusMetricsCollectorWithConfig`; it is
 not a `HostConfig` field. The mode is reported as
