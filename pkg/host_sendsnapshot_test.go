@@ -531,13 +531,13 @@ func TestDoSendSnapshot_RateTooLowIsLogged(t *testing.T) {
 	f.sender.logger = slog.New(slog.NewTextHandler(&log, nil))
 
 	msg := randomSnapshotMsg(t, 100)
-	msg.Snapshot.Membership = longMembership(1000)
+	msg.Snapshot.Membership = longMembership(2000)
 	sendSnapshotSync(f.sender, msg)
 
 	f.expectSnapshotStatus(t, true, 1)
 	repeated := emptySnapshotChunk(msg, &msg.Snapshot)
 	frame := 2 * (repeated.Size() + transport.FrameHeaderSize)
-	if want := fmt.Sprintf("set at least %d B/s", (frame+7)/8); !strings.Contains(log.String(), want) {
+	if want := fmt.Sprintf("set at least %d B/s", (frame+14)/15); !strings.Contains(log.String(), want) {
 		t.Errorf("the log does not say %q", want)
 	}
 	want := droppedMessage{shardID: 1, to: 2, reason: "snapshot_send_rate"}
