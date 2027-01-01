@@ -1,0 +1,721 @@
+// Copyright 2026 Jeremy Hahn
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package seal
+
+import (
+	"bytes"
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"reflect"
+	"testing"
+)
+
+// defaultEpoch is an entry with the default key derivation.
+func defaultEpoch(from uint64, alg SymmetricAlgorithm) EpochParameters {
+	return EpochParameters{From: from, AEAD: alg.String(), KDF: "HKDF-SHA-256"}
+}
+
+// defaultRecord is a record of epochs with the default MAC.
+func defaultRecord(epochs ...EpochParameters) *SealParameters {
+	return &SealParameters{Epochs: epochs, StateMAC: MACParameters{MAC: "HMAC-SHA-256", KDF: "HKDF-SHA-256"}}
+}
+
+// checkRecord checks that sealed has the current form with the record want.
+func checkRecord(t *testing.T, when string, sealed *SealedRootKey, want *SealParameters) {
+	t.Helper()
+	if sealed.HKDFVersion != HKDFV3 || !reflect.DeepEqual(sealed.Parameters, want) {
+		t.Fatalf("%s: version %d with record %+v, want version %d with %+v",
+			when, sealed.HKDFVersion, sealed.Parameters, HKDFV3, want)
+	}
+}
+
+// restamp gives sealed a genuine state MAC under the root key s opens it with.
+func restamp(t *testing.T, s SealingStrategy, deploymentID uint64, sealed *SealedRootKey) {
+	t.Helper()
+	rootKey, err := s.UnsealRootKey(context.Background(), sealed, Credentials{})
+	if err != nil {
+		t.Fatalf("UnsealRootKey: %v", err)
+	}
+	if err := StampSealedStateMACWithRootKey(rootKey, deploymentID, sealed); err != nil {
+		t.Fatalf("StampSealedStateMACWithRootKey: %v", err)
+	}
+}
+
+// earlierForm returns sealed as the last candidate wrote it: HKDFV2 without a
+// record, under a genuine version-2 state MAC.
+func earlierForm(t *testing.T, s SealingStrategy, deploymentID uint64, sealed *SealedRootKey) *SealedRootKey {
+	t.Helper()
+	earlier := cloneSealedRootKey(sealed)
+	earlier.HKDFVersion, earlier.Parameters = HKDFV2, nil
+	restamp(t, s, deploymentID, earlier)
+	return earlier
+}
+
+// countingStrategy counts how often a root key was asked for.
+type countingStrategy struct {
+	SealingStrategy
+	opened int
+}
+
+func (c *countingStrategy) UnsealRootKey(ctx context.Context, sealed *SealedRootKey, creds Credentials) ([]byte, error) {
+	c.opened++
+	return c.SealingStrategy.UnsealRootKey(ctx, sealed, creds)
+}
+
+// TestParameters_InitializeRecordsEveryName checks the record Initialize writes
+// for every AEAD of the build, and that a rotation and a purge keep it.
+func TestParameters_InitializeRecordsEveryName(t *testing.T) {
+	ctx := context.Background()
+	for _, alg := range []SymmetricAlgorithm{AlgAES128GCM, AlgAES192GCM, AlgAES256GCM, AlgChaCha20Poly1305, AlgXChaCha20Poly1305} {
+		t.Run(alg.String(), func(t *testing.T) {
+			if refusedInFIPSMode(t, alg) {
+				return
+			}
+			p := &recordingPersister{}
+			cfg := DefaultBarrierConfig(1)
+			cfg.Algorithm = alg
+			cfg.StatePersister = p.persist
+			b := MustNewBarrier(cfg)
+			if err := b.Initialize(ctx, testStrategy(t), Credentials{}); err != nil {
+				t.Fatalf("Initialize: %v", err)
+			}
+			want := defaultRecord(defaultEpoch(1, alg))
+			checkRecord(t, "after Initialize", b.SealedRootKeyData(), want)
+			for range 2 {
+				if _, err := b.Rotate(ctx); err != nil {
+					t.Fatalf("Rotate: %v", err)
+				}
+			}
+			persisted, _ := p.snapshot()
+			checkRecord(t, "after two rotations", persisted, want)
+			if _, err := b.PurgeEpochsBefore(ctx, 3); err != nil {
+				t.Fatalf("PurgeEpochsBefore: %v", err)
+			}
+			persisted, _ = p.snapshot()
+			checkRecord(t, "after the purge", persisted, want)
+		})
+	}
+}
+
+// mixedBarrier returns an unsealed barrier that knows epoch 1 under AES-128-GCM
+// and epoch 2 under AES-256-GCM, its persister, its strategy and a ciphertext
+// of epoch 1.
+func mixedBarrier(t *testing.T, provider AEADProvider, plaintext []byte) (*Barrier, *recordingPersister, *SoftwareStrategy, []byte) {
+	t.Helper()
+	sealed, s, ct := sealedUnder(t, AlgAES128GCM, plaintext)
+	sealed.Epoch, sealed.KnownEpochs, sealed.Algorithm = 2, []uint64{1, 2}, AlgAES256GCM
+	sealed.Parameters = defaultRecord(defaultEpoch(1, AlgAES128GCM), defaultEpoch(2, AlgAES256GCM))
+	restamp(t, s, 1, sealed)
+
+	p := &recordingPersister{}
+	cfg := DefaultBarrierConfig(1)
+	cfg.StatePersister = p.persist
+	cfg.AEADProvider = provider
+	b := MustNewBarrier(cfg)
+	if err := b.SetSealedRootKey(sealed); err != nil {
+		t.Fatalf("SetSealedRootKey: %v", err)
+	}
+	if err := b.Unseal(context.Background(), s, Credentials{}); err != nil {
+		t.Fatalf("Unseal: %v", err)
+	}
+	return b, p, s, ct
+}
+
+// TestParameters_EachEpochHasItsOwn checks that an epoch is read with the AEAD
+// its entry names, that a rotation continues the last entry, and that a purge
+// removes an entry only when no known epoch uses it any more.
+func TestParameters_EachEpochHasItsOwn(t *testing.T) {
+	ctx := context.Background()
+	old := []byte("written in epoch 1")
+	b, p, _, ct := mixedBarrier(t, nil, old)
+	mustDecrypt(t, b, ct, old)
+	second, _ := mustRoundTrip(t, b, []byte("written in epoch 2"))
+	checkHeaderAlgorithm(t, second, AlgAES256GCM)
+
+	both := defaultRecord(defaultEpoch(1, AlgAES128GCM), defaultEpoch(2, AlgAES256GCM))
+	if _, err := b.Rotate(ctx); err != nil {
+		t.Fatalf("Rotate: %v", err)
+	}
+	persisted, _ := p.snapshot()
+	checkRecord(t, "after the rotation", persisted, both)
+	mustDecrypt(t, b, ct, old)
+
+	if _, err := b.PurgeEpochsBefore(ctx, 2); err != nil {
+		t.Fatalf("PurgeEpochsBefore: %v", err)
+	}
+	persisted, _ = p.snapshot()
+	checkRecord(t, "after the purge of epoch 1", persisted, defaultRecord(defaultEpoch(2, AlgAES256GCM)))
+	mustDecrypt(t, b, second, []byte("written in epoch 2"))
+}
+
+// TestParameters_PurgeKeepsWhatAnEpochUses checks the entries that stay for
+// every set of known epochs a purge can leave.
+func TestParameters_PurgeKeepsWhatAnEpochUses(t *testing.T) {
+	a, err := resolveParameters(defaultRecord(
+		defaultEpoch(1, AlgAES128GCM), defaultEpoch(3, AlgAES192GCM), defaultEpoch(4, AlgAES128GCM), defaultEpoch(6, AlgAES256GCM)))
+	if err != nil {
+		t.Fatalf("resolveParameters: %v", err)
+	}
+	for _, tc := range []struct {
+		known []uint64
+		want  []EpochParameters
+	}{
+		{[]uint64{1, 2, 3, 4, 5, 6}, a.record().Epochs},
+		{[]uint64{2, 3, 5, 6}, a.record().Epochs},
+		{[]uint64{6, 5, 3}, []EpochParameters{defaultEpoch(3, AlgAES192GCM), defaultEpoch(4, AlgAES128GCM), defaultEpoch(6, AlgAES256GCM)}},
+		{[]uint64{2, 5, 7}, []EpochParameters{defaultEpoch(1, AlgAES128GCM), defaultEpoch(6, AlgAES256GCM)}},
+		{[]uint64{9}, []EpochParameters{defaultEpoch(6, AlgAES256GCM)}},
+	} {
+		kept := a.forEpochs(tc.known)
+		if got := kept.record().Epochs; !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("entries for epochs %v = %+v, want %+v", tc.known, got, tc.want)
+		}
+		for _, epoch := range tc.known {
+			before, _ := a.at(epoch)
+			after, ok := kept.at(epoch)
+			if !ok || after.alg != before.alg {
+				t.Errorf("epochs %v: epoch %d has %s after the purge, want %s", tc.known, epoch, after.alg, before.alg)
+			}
+		}
+	}
+}
+
+// TestParameters_ChangedNameIsRefused changes every field of the record of a
+// genuine sealed root key. A change the load cannot see is refused by the state
+// MAC, before a cipher is made.
+func TestParameters_ChangedNameIsRefused(t *testing.T) {
+	ctx := context.Background()
+	b, _, s, _ := mixedBarrier(t, nil, []byte("data"))
+	if _, err := b.Rotate(ctx); err != nil {
+		t.Fatalf("Rotate: %v", err)
+	}
+	genuine := b.SealedRootKeyData() // epochs 1, 2 and 3
+	for _, tc := range []struct {
+		name   string
+		change func(*SealedRootKey)
+		want   error
+	}{
+		{"from", func(k *SealedRootKey) { k.Parameters.Epochs[1].From = 3 }, ErrSealedStateUnauthenticated},
+		{"from of the first entry", func(k *SealedRootKey) { k.Parameters.Epochs[0].From = 0 }, ErrSealedStateUnauthenticated},
+		{"aead of an earlier epoch", func(k *SealedRootKey) { k.Parameters.Epochs[0].AEAD = "AES-192-GCM" }, ErrSealedStateUnauthenticated},
+		{"aead of the current epoch", func(k *SealedRootKey) {
+			k.Parameters.Epochs[1].AEAD, k.Algorithm = "AES-192-GCM", AlgAES192GCM
+		}, ErrSealedStateUnauthenticated},
+		{"entry removed", func(k *SealedRootKey) { k.Parameters.Epochs = k.Parameters.Epochs[:1]; k.Algorithm = AlgAES128GCM }, ErrSealedStateUnauthenticated},
+		{"entry added", func(k *SealedRootKey) {
+			k.Parameters.Epochs = append(k.Parameters.Epochs, defaultEpoch(3, AlgAES192GCM))
+			k.Algorithm = AlgAES192GCM
+		}, ErrSealedStateUnauthenticated},
+		{"kdf of an epoch", func(k *SealedRootKey) { k.Parameters.Epochs[0].KDF = "HKDF-SHA-512" }, ErrUnsupportedAlgorithm},
+		{"mac", func(k *SealedRootKey) { k.Parameters.StateMAC.MAC = "HMAC-SHA-512" }, ErrUnsupportedAlgorithm},
+		{"kdf of the mac", func(k *SealedRootKey) { k.Parameters.StateMAC.KDF = "HKDF-SHA-512" }, ErrUnsupportedAlgorithm},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			changed := cloneSealedRootKey(genuine)
+			tc.change(changed)
+			provider := &recordingAEADProvider{}
+			cfg := testBarrierConfig(1)
+			cfg.AEADProvider = provider
+			b := MustNewBarrier(cfg)
+			err := b.SetSealedRootKey(changed)
+			if err == nil {
+				err = b.Unseal(ctx, s, Credentials{})
+			}
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("the changed record gives %v, want %v", err, tc.want)
+			}
+			if !b.IsSealed() || provider.callCount() != 0 {
+				t.Fatalf("sealed = %t after %d ciphers were made, want true after none", b.IsSealed(), provider.callCount())
+			}
+		})
+	}
+}
+
+// TestParameters_StateMACCoversEveryName checks the encoding directly, for the
+// names the load refuses before the MAC could.
+func TestParameters_StateMACCoversEveryName(t *testing.T) {
+	rootKey := bytes.Repeat([]byte{7}, rootKeySize)
+	tag := func(change func(*SealedRootKey)) string {
+		k := goldenSealedState()
+		k.HKDFVersion = HKDFV3
+		k.Parameters = defaultRecord(defaultEpoch(7, AlgAES128GCM), defaultEpoch(9, AlgAES256GCM))
+		change(k)
+		mac, err := sealedStateMAC(rootKey, 1, k)
+		if err != nil {
+			t.Fatalf("sealedStateMAC: %v", err)
+		}
+		return string(mac)
+	}
+	seen := map[string]string{tag(func(*SealedRootKey) {}): "the genuine record"}
+	for name, change := range map[string]func(*SealedRootKey){
+		"from":         func(k *SealedRootKey) { k.Parameters.Epochs[1].From = 8 },
+		"aead":         func(k *SealedRootKey) { k.Parameters.Epochs[0].AEAD = "AES-192-GCM" },
+		"kdf":          func(k *SealedRootKey) { k.Parameters.Epochs[0].KDF = "HKDF-SHA-512" },
+		"order":        func(k *SealedRootKey) { e := k.Parameters.Epochs; e[0], e[1] = e[1], e[0] },
+		"fewer":        func(k *SealedRootKey) { k.Parameters.Epochs = k.Parameters.Epochs[:1] },
+		"moved length": func(k *SealedRootKey) { e := &k.Parameters.Epochs[0]; e.AEAD, e.KDF = e.AEAD+e.KDF[:1], e.KDF[1:] },
+	} {
+		got := tag(change)
+		if other, ok := seen[got]; ok {
+			t.Errorf("the change %q has the tag of %s", name, other)
+		}
+		seen[got] = name
+	}
+}
+
+// TestParameters_RemovedRecordIsRefused checks that the version and the record
+// belong together in both directions, and that neither form passes as the
+// other.
+func TestParameters_RemovedRecordIsRefused(t *testing.T) {
+	ctx := context.Background()
+	genuine, s, _ := sealedUnder(t, AlgAES256GCM, []byte("data"))
+	earlier := earlierForm(t, s, 1, genuine)
+
+	for name, change := range map[string]func(*SealedRootKey){
+		"HKDFV3 without a record": func(k *SealedRootKey) { k.Parameters = nil },
+		"HKDFV2 with a record":    func(k *SealedRootKey) { k.HKDFVersion = HKDFV2 },
+	} {
+		for _, sealed := range []bool{true, false} {
+			base := genuine
+			b := MustNewBarrier(testBarrierConfig(1))
+			if !sealed {
+				if err := b.SetSealedRootKey(genuine); err != nil {
+					t.Fatalf("SetSealedRootKey: %v", err)
+				}
+				if err := b.Unseal(ctx, s, Credentials{}); err != nil {
+					t.Fatalf("Unseal: %v", err)
+				}
+				base = b.SealedRootKeyData()
+			}
+			changed := cloneSealedRootKey(base)
+			change(changed)
+			if err := b.SetSealedRootKey(changed); !errors.Is(err, ErrInvalidSealedParameters) {
+				t.Errorf("%s, sealed = %t: SetSealedRootKey = %v, want ErrInvalidSealedParameters", name, sealed, err)
+			}
+		}
+	}
+
+	asEarlier := cloneSealedRootKey(genuine)
+	asEarlier.HKDFVersion, asEarlier.Parameters = HKDFV2, nil
+	asCurrent := cloneSealedRootKey(earlier)
+	asCurrent.HKDFVersion, asCurrent.Parameters = HKDFV3, genuine.Parameters.clone()
+	for name, changed := range map[string]*SealedRootKey{"HKDFV3 made HKDFV2": asEarlier, "HKDFV2 made HKDFV3": asCurrent} {
+		b := MustNewBarrier(testBarrierConfig(1))
+		if err := b.SetSealedRootKey(changed); err != nil {
+			t.Fatalf("%s: SetSealedRootKey: %v", name, err)
+		}
+		if err := b.Unseal(ctx, s, Credentials{}); !errors.Is(err, ErrSealedStateUnauthenticated) {
+			t.Errorf("%s: Unseal = %v, want ErrSealedStateUnauthenticated", name, err)
+		}
+	}
+}
+
+// TestParameters_UnknownNameUsesNoKey checks that a name this build does not
+// have, for any use and for any epoch, is refused before the strategy or the
+// AEAD provider is called, and that the error says which name it is.
+func TestParameters_UnknownNameUsesNoKey(t *testing.T) {
+	ctx := context.Background()
+	b, _, s, _ := mixedBarrier(t, nil, []byte("data"))
+	genuine := b.SealedRootKeyData()
+	for _, tc := range []struct {
+		name   string
+		change func(*SealParameters)
+		want   UnsupportedParameterError
+	}{
+		{"aead of an earlier epoch", func(p *SealParameters) { p.Epochs[0].AEAD = "AEGIS-256" }, UnsupportedParameterError{"aead", "AEGIS-256"}},
+		{"aead in lower case", func(p *SealParameters) { p.Epochs[1].AEAD = "aes-256-gcm" }, UnsupportedParameterError{"aead", "aes-256-gcm"}},
+		{"no aead", func(p *SealParameters) { p.Epochs[1].AEAD = "" }, UnsupportedParameterError{"aead", ""}},
+		{"kdf of an earlier epoch", func(p *SealParameters) { p.Epochs[0].KDF = "HKDF-MD5" }, UnsupportedParameterError{"kdf", "HKDF-MD5"}},
+		{"mac", func(p *SealParameters) { p.StateMAC.MAC = "HMAC-MD5" }, UnsupportedParameterError{"mac", "HMAC-MD5"}},
+		{"kdf of the mac", func(p *SealParameters) { p.StateMAC.KDF = "" }, UnsupportedParameterError{"kdf", ""}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			changed := cloneSealedRootKey(genuine)
+			tc.change(changed.Parameters)
+			provider := &recordingAEADProvider{}
+			cfg := testBarrierConfig(1)
+			cfg.AEADProvider = provider
+			b := MustNewBarrier(cfg)
+			strategy := &countingStrategy{SealingStrategy: s}
+
+			check := func(what string, err error) {
+				t.Helper()
+				var unknown *UnsupportedParameterError
+				if !errors.As(err, &unknown) || *unknown != tc.want || !errors.Is(err, ErrUnsupportedAlgorithm) {
+					t.Fatalf("%s = %v, want %+v matching ErrUnsupportedAlgorithm", what, err, tc.want)
+				}
+			}
+			check("SetSealedRootKey", b.SetSealedRootKey(changed))
+			if err := b.Unseal(ctx, strategy, Credentials{}); err == nil {
+				t.Fatal("Unseal opened a barrier that refused its sealed root key")
+			}
+			if strategy.opened != 0 || provider.callCount() != 0 {
+				t.Fatalf("strategy called %d times and provider %d times, want neither", strategy.opened, provider.callCount())
+			}
+			tag := bytes.Clone(changed.StateMAC)
+			check("StampSealedStateMACWithRootKey", StampSealedStateMACWithRootKey(make([]byte, rootKeySize), 1, changed))
+			if !bytes.Equal(changed.StateMAC, tag) {
+				t.Fatal("the refused stamp changed the state MAC")
+			}
+		})
+	}
+}
+
+// TestParameters_ShapeIsRefused checks that the entries must describe exactly
+// the known epochs, and that what does is accepted.
+func TestParameters_ShapeIsRefused(t *testing.T) {
+	genuine, _, _ := sealedUnder(t, AlgAES256GCM, []byte("data"))
+	a, b := AlgAES128GCM, AlgAES256GCM
+	for _, tc := range []struct {
+		name   string
+		epochs []EpochParameters
+		valid  bool
+	}{
+		{"one entry", []EpochParameters{defaultEpoch(2, b)}, true},
+		{"first entry below the lowest epoch", []EpochParameters{defaultEpoch(1, a), defaultEpoch(3, b)}, true},
+		{"an entry from an epoch that is gone", []EpochParameters{defaultEpoch(2, a), defaultEpoch(4, b)}, true},
+		{"no entry", nil, false},
+		{"first entry above the lowest epoch", []EpochParameters{defaultEpoch(3, b)}, false},
+		{"descending", []EpochParameters{defaultEpoch(2, a), defaultEpoch(1, b)}, false},
+		{"one epoch twice", []EpochParameters{defaultEpoch(2, a), defaultEpoch(2, b)}, false},
+		{"equal neighbours", []EpochParameters{defaultEpoch(2, b), defaultEpoch(3, b)}, false},
+		{"last entry above the current epoch", []EpochParameters{defaultEpoch(2, a), defaultEpoch(6, b)}, false},
+		{"first entry covers no known epoch", []EpochParameters{defaultEpoch(1, a), defaultEpoch(2, b)}, false},
+		{"middle entry covers no known epoch", []EpochParameters{defaultEpoch(2, b), defaultEpoch(4, a), defaultEpoch(5, b)}, false},
+		{"last entry is not the algorithm", []EpochParameters{defaultEpoch(2, b), defaultEpoch(5, a)}, false},
+		{"more entries than epochs", []EpochParameters{defaultEpoch(1, b), defaultEpoch(2, a), defaultEpoch(3, b), defaultEpoch(5, b)}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			changed := cloneSealedRootKey(genuine)
+			changed.Epoch, changed.KnownEpochs = 5, []uint64{5, 2, 3}
+			changed.Parameters.Epochs = tc.epochs
+			err := MustNewBarrier(testBarrierConfig(1)).SetSealedRootKey(changed)
+			if tc.valid && err != nil {
+				t.Fatalf("SetSealedRootKey = %v, want it accepted", err)
+			}
+			if !tc.valid && !errors.Is(err, ErrInvalidSealedParameters) {
+				t.Fatalf("SetSealedRootKey = %v, want ErrInvalidSealedParameters", err)
+			}
+		})
+	}
+}
+
+// TestParameters_ChaChaNameFollowsTheMode checks that an earlier epoch under a
+// ChaCha20 name is refused in FIPS mode with the error of a configuration, and
+// loads outside it.
+func TestParameters_ChaChaNameFollowsTheMode(t *testing.T) {
+	sealed, _, _ := sealedUnder(t, AlgAES256GCM, []byte("data"))
+	sealed.Epoch, sealed.KnownEpochs = 2, []uint64{1, 2}
+	sealed.Parameters = defaultRecord(defaultEpoch(1, AlgChaCha20Poly1305), defaultEpoch(2, AlgAES256GCM))
+	named := BarrierConfig{Algorithm: AlgChaCha20Poly1305, DeploymentID: 1}
+	want := named.Validate()
+	if err := MustNewBarrier(testBarrierConfig(1)).SetSealedRootKey(sealed); !errors.Is(err, want) {
+		t.Fatalf("SetSealedRootKey = %v, want %v", err, want)
+	}
+}
+
+// TestParameters_NoneStrategyHasNoRecord checks that the strategy none, which
+// uses no algorithm, keeps HKDFV2 without a record, also after a restart.
+func TestParameters_NoneStrategyHasNoRecord(t *testing.T) {
+	ctx := context.Background()
+	p := &recordingPersister{}
+	cfg := DefaultBarrierConfig(1)
+	cfg.StatePersister = p.persist
+	b := MustNewBarrier(cfg)
+	if err := b.Initialize(ctx, NewNoneStrategy(), Credentials{}); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	marker, err := NewNoneStrategy().SealRootKey(ctx, nil, Credentials{})
+	if err != nil {
+		t.Fatalf("SealRootKey: %v", err)
+	}
+	check := func(when string, k *SealedRootKey) {
+		t.Helper()
+		if k.HKDFVersion != HKDFV2 || k.Parameters != nil {
+			t.Fatalf("%s: version %d with record %+v, want version %d without one", when, k.HKDFVersion, k.Parameters, HKDFV2)
+		}
+	}
+	check("marker", marker)
+	check("Initialize", b.SealedRootKeyData())
+	for _, k := range []*SealedRootKey{marker, b.SealedRootKeyData()} {
+		b := MustNewBarrier(cfg)
+		if err := b.SetSealedRootKey(k); err != nil {
+			t.Fatalf("SetSealedRootKey: %v", err)
+		}
+		if err := b.Unseal(ctx, NewNoneStrategy(), Credentials{}); err != nil {
+			t.Fatalf("Unseal: %v", err)
+		}
+		check("after Unseal", b.SealedRootKeyData())
+	}
+	if persisted, _ := p.snapshot(); persisted != nil {
+		check("persisted", persisted)
+	}
+}
+
+// TestParameters_StampFillsTheBarriersRecord covers an embedder that seals the
+// root key again and copies only the fields it knows.
+func TestParameters_StampFillsTheBarriersRecord(t *testing.T) {
+	ctx := context.Background()
+	old := []byte("written in epoch 1")
+	b, _, s, ct := mixedBarrier(t, nil, old)
+	own := b.SealedRootKeyData()
+
+	resealed := cloneSealedRootKey(own)
+	resealed.Parameters = nil
+	if err := b.StampSealedStateMAC(ctx, resealed); err != nil {
+		t.Fatalf("StampSealedStateMAC without a record: %v", err)
+	}
+	checkRecord(t, "after the stamp", resealed, own.Parameters)
+	next := MustNewBarrier(testBarrierConfig(1))
+	if err := next.SetSealedRootKey(resealed); err != nil {
+		t.Fatalf("SetSealedRootKey: %v", err)
+	}
+	if err := next.Unseal(ctx, s, Credentials{}); err != nil {
+		t.Fatalf("Unseal: %v", err)
+	}
+	mustDecrypt(t, next, ct, old)
+
+	// Only the epochs the blob names are described.
+	fewer := cloneSealedRootKey(own)
+	fewer.Parameters, fewer.KnownEpochs = nil, []uint64{2}
+	if err := b.StampSealedStateMAC(ctx, fewer); err != nil {
+		t.Fatalf("StampSealedStateMAC for one epoch: %v", err)
+	}
+	checkRecord(t, "for one epoch", fewer, defaultRecord(defaultEpoch(2, AlgAES256GCM)))
+
+	for name, change := range map[string]func(*SealedRootKey){
+		"another aead":   func(k *SealedRootKey) { k.Parameters.Epochs[0].AEAD = "AES-192-GCM" },
+		"another from":   func(k *SealedRootKey) { k.Parameters.Epochs[0].From = 0 },
+		"one entry less": func(k *SealedRootKey) { k.Parameters.Epochs = k.Parameters.Epochs[1:] },
+		"HKDFV2":         func(k *SealedRootKey) { k.HKDFVersion = HKDFV2 },
+	} {
+		changed := cloneSealedRootKey(own)
+		change(changed)
+		before := cloneSealedRootKey(changed)
+		if err := b.StampSealedStateMAC(ctx, changed); !errors.Is(err, ErrInvalidSealedParameters) {
+			t.Errorf("%s: StampSealedStateMAC = %v, want ErrInvalidSealedParameters", name, err)
+		}
+		if !reflect.DeepEqual(changed, before) {
+			t.Errorf("%s: the refused stamp changed the sealed root key", name)
+		}
+	}
+}
+
+// TestParameters_StampWithRootKeyNeedsTheRecord checks the stamp that has no
+// barrier to ask for a missing record.
+func TestParameters_StampWithRootKeyNeedsTheRecord(t *testing.T) {
+	genuine, s, _ := sealedUnder(t, AlgAES256GCM, []byte("data"))
+	rootKey, err := s.UnsealRootKey(context.Background(), genuine, Credentials{})
+	if err != nil {
+		t.Fatalf("UnsealRootKey: %v", err)
+	}
+	complete := cloneSealedRootKey(genuine)
+	complete.StateMAC = nil
+	if err := StampSealedStateMACWithRootKey(rootKey, 1, complete); err != nil {
+		t.Fatalf("StampSealedStateMACWithRootKey: %v", err)
+	}
+	if !bytes.Equal(complete.StateMAC, genuine.StateMAC) {
+		t.Fatal("the stamp is not the one Initialize wrote")
+	}
+	for name, change := range map[string]func(*SealedRootKey){
+		"HKDFV3 without a record": func(k *SealedRootKey) { k.Parameters = nil },
+		"HKDFV2 with a record":    func(k *SealedRootKey) { k.HKDFVersion = HKDFV2 },
+	} {
+		changed := cloneSealedRootKey(genuine)
+		change(changed)
+		if err := StampSealedStateMACWithRootKey(rootKey, 1, changed); !errors.Is(err, ErrInvalidSealedParameters) {
+			t.Errorf("%s: StampSealedStateMACWithRootKey = %v, want ErrInvalidSealedParameters", name, err)
+		}
+	}
+}
+
+// TestDecrypt_HeaderAlgorithmMustBeTheEpochs checks that the algorithm byte of
+// a frame is compared with its epoch's AEAD and selects nothing.
+func TestDecrypt_HeaderAlgorithmMustBeTheEpochs(t *testing.T) {
+	provider := &recordingAEADProvider{}
+	old, current := []byte("written in epoch 1"), []byte("written in epoch 2")
+	b, _, _, first := mixedBarrier(t, provider, old)
+	second, _ := mustRoundTrip(t, b, current)
+	mustDecrypt(t, b, first, old)
+	made := provider.callCount()
+	for _, tc := range []struct {
+		name string
+		ct   []byte
+		alg  SymmetricAlgorithm
+	}{{"epoch 1", first, AlgAES128GCM}, {"epoch 2", second, AlgAES256GCM}} {
+		for id := range 256 {
+			if SymmetricAlgorithm(id) == tc.alg {
+				continue
+			}
+			changed := bytes.Clone(tc.ct)
+			changed[epochSize] = byte(id)
+			if pt, err := b.Decrypt(nil, changed); !errors.Is(err, ErrDecryptionFailed) || pt != nil {
+				t.Fatalf("%s with algorithm byte %#x: Decrypt = %q, %v, want ErrDecryptionFailed", tc.name, id, pt, err)
+			}
+		}
+	}
+	if got := provider.callCount(); got != made {
+		t.Fatalf("Decrypt made %d ciphers", got-made)
+	}
+}
+
+// TestParameters_KeyOfAnEpochIsUnchanged checks epoch keys against values
+// computed outside this package, for both versions.
+func TestParameters_KeyOfAnEpochIsUnchanged(t *testing.T) {
+	salt := bytes.Repeat([]byte{0x11}, hkdfSaltSize)
+	for alg, want := range map[SymmetricAlgorithm]string{
+		AlgAES128GCM: "c698e9dae6e26a9f083ea308e7dcbddb",
+		AlgAES256GCM: "a7f7904b2d750f582ae1372cb916320198e89bc5cbb5c3942d0f876d1fd92db0",
+	} {
+		for _, version := range []HKDFVersion{HKDFV2, HKDFV3} {
+			p, ok := defaultParameters(alg, 1).at(goldenEpoch)
+			if !ok {
+				t.Fatal("the default parameters do not cover the epoch")
+			}
+			dek, err := p.deriveKey(goldenRootKey, salt, goldenDeploymentID, goldenEpoch, p.alg, version)
+			if err != nil {
+				t.Fatalf("derive the key of %s: %v", alg, err)
+			}
+			if got := hex.EncodeToString(dek); got != want {
+				t.Errorf("version %d key of %s = %s, want %s", version, alg, got, want)
+			}
+		}
+	}
+}
+
+// TestEarlierForm_OpensAndIsWrittenAnew checks the first unseal of a sealed root
+// key the last candidate wrote: its data is readable, and the one persister call
+// that claims it also writes the record.
+func TestEarlierForm_OpensAndIsWrittenAnew(t *testing.T) {
+	ctx := context.Background()
+	for _, alg := range []SymmetricAlgorithm{AlgAES128GCM, AlgAES256GCM} {
+		t.Run(alg.String(), func(t *testing.T) {
+			plaintext := []byte("written by the last candidate")
+			current, s, ct := sealedUnder(t, alg, plaintext)
+			earlier := earlierForm(t, s, 1, current)
+
+			refuse := errors.New("test: disk full")
+			failing := DefaultBarrierConfig(1)
+			failing.StatePersister = func(*SealedRootKey) error { return refuse }
+			failed := MustNewBarrier(failing)
+			if err := failed.SetSealedRootKey(earlier); err != nil {
+				t.Fatalf("SetSealedRootKey: %v", err)
+			}
+			if err := failed.Unseal(ctx, s, Credentials{}); !errors.Is(err, refuse) {
+				t.Fatalf("Unseal with a failing persister = %v, want its error", err)
+			}
+			if kept := failed.SealedRootKeyData(); kept.HKDFVersion != HKDFV2 || kept.Parameters != nil {
+				t.Fatalf("the failed write left version %d with record %+v", kept.HKDFVersion, kept.Parameters)
+			}
+
+			store := &fenceStore{}
+			store.save(t, earlier)
+			var writes []*SealedRootKey
+			cfg := DefaultBarrierConfig(1)
+			cfg.StatePersister = func(k *SealedRootKey) error {
+				writes = append(writes, cloneSealedRootKey(k))
+				store.save(t, k)
+				return nil
+			}
+			b := MustNewBarrier(cfg)
+			if err := b.SetSealedRootKey(store.read(t)); err != nil {
+				t.Fatalf("SetSealedRootKey: %v", err)
+			}
+			if err := b.Unseal(ctx, s, Credentials{}); err != nil {
+				t.Fatalf("Unseal: %v", err)
+			}
+			mustDecrypt(t, b, ct, plaintext)
+			if len(writes) == 0 {
+				t.Fatal("Unseal wrote nothing")
+			}
+			// The first write is the claim; no write has one without the other.
+			for i, k := range writes {
+				checkRecord(t, fmt.Sprintf("write %d", i), k, defaultRecord(defaultEpoch(1, alg)))
+				if k.LoadGeneration != earlier.LoadGeneration+1 || k.Algorithm != alg {
+					t.Fatalf("write %d has load generation %d and %s, want %d and %s",
+						i, k.LoadGeneration, k.Algorithm, earlier.LoadGeneration+1, alg)
+				}
+			}
+			written := store.read(t)
+
+			// A backup of the earlier form loaded over the claim does not bring
+			// the earlier form back.
+			backup := b.SealedRootKeyData()
+			backup.LoadGeneration--
+			backup = earlierForm(t, s, 1, backup)
+			if err := b.SetSealedRootKey(backup); err != nil {
+				t.Fatalf("SetSealedRootKey of the earlier form on the unsealed barrier: %v", err)
+			}
+			checkRecord(t, "after the reload", store.read(t), written.Parameters)
+			mustDecrypt(t, b, ct, plaintext)
+
+			again := fenceBarrier(t, 1, store)
+			if err := again.Unseal(ctx, s, Credentials{}); err != nil {
+				t.Fatalf("second Unseal: %v", err)
+			}
+			mustDecrypt(t, again, ct, plaintext)
+		})
+	}
+}
+
+// TestEarlierForm_StaysWithoutAPersister checks that a barrier that cannot
+// write keeps the form it read.
+func TestEarlierForm_StaysWithoutAPersister(t *testing.T) {
+	ctx := context.Background()
+	plaintext := []byte("written by the last candidate")
+	current, s, ct := sealedUnder(t, AlgAES256GCM, plaintext)
+	earlier := earlierForm(t, s, 1, current)
+	b := MustNewBarrier(DefaultBarrierConfig(1))
+	if err := b.SetSealedRootKey(earlier); err != nil {
+		t.Fatalf("SetSealedRootKey: %v", err)
+	}
+	if err := b.Unseal(ctx, s, Credentials{}); err != nil {
+		t.Fatalf("Unseal: %v", err)
+	}
+	mustDecrypt(t, b, ct, plaintext)
+	kept := b.SealedRootKeyData()
+	if kept.HKDFVersion != HKDFV2 || kept.Parameters != nil {
+		t.Fatalf("version %d with record %+v, want version %d without one", kept.HKDFVersion, kept.Parameters, HKDFV2)
+	}
+	if err := b.StampSealedStateMAC(ctx, kept); err != nil {
+		t.Fatalf("StampSealedStateMAC: %v", err)
+	}
+	if kept.Parameters != nil || MustNewBarrier(DefaultBarrierConfig(1)).SetSealedRootKey(kept) != nil {
+		t.Fatalf("the stamped earlier form does not load: %+v", kept)
+	}
+}
+
+// TestParameters_JSON checks the stored names of the fields, and that a sealed
+// root key without a record stores no field for it.
+func TestParameters_JSON(t *testing.T) {
+	got, err := json.Marshal(defaultRecord(defaultEpoch(3, AlgAES256GCM)))
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	const want = `{"epochs":[{"from":3,"aead":"AES-256-GCM","kdf":"HKDF-SHA-256"}],"state_mac":{"mac":"HMAC-SHA-256","kdf":"HKDF-SHA-256"}}`
+	if string(got) != want {
+		t.Fatalf("record = %s\nwant     %s", got, want)
+	}
+	without, err := json.Marshal(&SealedRootKey{HKDFVersion: HKDFV2})
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	if bytes.Contains(without, []byte("parameters")) {
+		t.Fatalf("a sealed root key without a record stores %s", without)
+	}
+}

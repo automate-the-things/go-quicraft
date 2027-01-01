@@ -285,10 +285,18 @@ func (f fieldBlindStrategy) UnsealRootKey(ctx context.Context, sealed *SealedRoo
 // TestUnsetAlgorithm_StrategyChangedToNoneStaysSealed checks that a sealed root
 // key of another strategy whose Strategy field was changed to none, and whose
 // algorithm was removed, loads and opens nothing: the strategy refuses it, and
-// where one does not look at the field, the StateMAC does.
+// where one does not look at the field, the StateMAC does. The earlier form has
+// no record; one with a record is refused at load, because its last entry does
+// not name the missing algorithm.
 func TestUnsetAlgorithm_StrategyChangedToNoneStaysSealed(t *testing.T) {
 	blob, s, ct := sealedUnder(t, AlgAES256GCM, []byte("data"))
-	changed := cloneSealedRootKey(blob)
+	recorded := cloneSealedRootKey(blob)
+	recorded.Strategy = StrategyNone
+	recorded.Algorithm = 0
+	if err := MustNewBarrier(testBarrierConfig(1)).SetSealedRootKey(recorded); !errors.Is(err, ErrInvalidSealedParameters) {
+		t.Fatalf("SetSealedRootKey with a record = %v, want ErrInvalidSealedParameters", err)
+	}
+	changed := earlierForm(t, s, 1, blob)
 	changed.Strategy = StrategyNone
 	changed.Algorithm = 0
 
