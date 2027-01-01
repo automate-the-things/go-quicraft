@@ -280,7 +280,9 @@ no-encryption mode. `StampSealedStateMACWithRootKey` returns
 
 Both check `sealed.Parameters` before they use the key. An unknown name is an
 `*UnsupportedParameterError`, and `Parameters` in an `HKDFV2` blob is
-`ErrInvalidSealedParameters`. For an `HKDFV3` blob without `Parameters`,
+`ErrInvalidSealedParameters`. Both judge the record of an `HKDFV3` blob as
+`SetSealedRootKey` does, so a blob with the strategy `none`, or with an `Algorithm` its record does
+not name last, is `ErrInvalidSealedParameters` too. For an `HKDFV3` blob without `Parameters`,
 `StampSealedStateMAC` fills in the barrier's own, for the epochs in
 `sealed.KnownEpochs`, and refuses `Parameters` that differ from them with
 `ErrInvalidSealedParameters`. An `HKDFV2` blob means its `Algorithm` for every
