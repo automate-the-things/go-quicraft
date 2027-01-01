@@ -113,7 +113,12 @@ func sealSharesUsersOf(t *testing.T, dir string, recurse bool) []string {
 	err := walkLibraryFiles(dir, recurse, parser.SkipObjectResolution, func(p string, file *ast.File) error {
 		local := ""
 		for _, spec := range file.Imports {
-			if spec.Path.Value != strconv.Quote(sealImportPath) {
+			// Unquoted, so that a raw or escaped spelling counts too.
+			imported, err := strconv.Unquote(spec.Path.Value)
+			if err != nil {
+				return err
+			}
+			if imported != sealImportPath {
 				continue
 			}
 			local = "seal"
@@ -278,6 +283,8 @@ func TestShamirNotImportedByEngineOrLogDB(t *testing.T) {
 		"host_result.go":            "package p\n\nimport " + sealImport + "var r seal.ShamirInitResult\n",
 		"internal/engine/result.go": "package p\n\nimport s " + sealImport + "func f(r *s.ShamirInitResult) { _ = r.Shares }\n",
 		"logdb/waldb/result.go":     "package p\n\nimport . " + sealImport + "var r ShamirInitResult\n",
+		"logdb/waldb/raw.go":        "package p\n\nimport `" + sealImportPath + "`\n\nvar r seal.ShamirInitResult\n",
+		"logdb/waldb/escaped.go":    "package p\n\nimport \"" + strings.Replace(sealImportPath, "/", `\x2f`, 1) + "\"\n\nvar r seal.ShamirInitResult\n",
 		"logdb/waldb/clean.go":      "package p\n\nimport " + sealImport + "var r seal.Other\n",
 		"seal/result.go":            "package p\n\nimport " + sealImport + "var r seal.ShamirInitResult\n",
 	} {
@@ -293,6 +300,8 @@ func TestShamirNotImportedByEngineOrLogDB(t *testing.T) {
 		"host_shares.go imports " + shamirImportPath,
 		"internal/engine/result.go names seal.ShamirInitResult",
 		"internal/engine/shares.go imports " + shamirImportPath,
+		"logdb/waldb/escaped.go names seal.ShamirInitResult",
+		"logdb/waldb/raw.go names seal.ShamirInitResult",
 		"logdb/waldb/result.go names seal.ShamirInitResult",
 		"logdb/waldb/shares.go imports " + shamirImportPath,
 	}
