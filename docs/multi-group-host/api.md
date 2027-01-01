@@ -1573,7 +1573,9 @@ not recognise a directory inside the old one that is mounted at a second place
 
 The call is idempotent: when the records already name `dataDir` and the same
 replica directory it returns `Changed: false` and writes nothing, so a
-deployment can make it before every start. A replica with neither a bootstrap
+deployment can make it before every start. Even then it refuses, with
+`ErrInvalidOperation`, a path to the replica's files that has more than 40
+symbolic links or a link cycle. A replica with neither a bootstrap
 record nor a snapshot record naming a file is unchanged too (nothing is
 written to a log that holds no record of the replica), unless the snapshot tree
 under `dataDir` holds a snapshot of the replica: the host is then open on
