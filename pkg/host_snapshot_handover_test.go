@@ -389,13 +389,28 @@ func TestSnapshotSend_HeartbeatsAreNotDelayed(t *testing.T) {
 				t.Fatalf("SplitHostPort: %v", err)
 			}
 			// The leader has a connection to the host. Another spelling of its
-			// address makes the transfer dial.
+			// address makes the transfer dial. Every message of the host would
+			// teach the leader the old spelling again, maybe before the
+			// transfer reads the address: the lock such a write takes is held
+			// until the stall ends.
+			lead := c.hosts[c.leader-1]
 			redial := sync.OnceFunc(func() {
+				lead.peerAdmitMu.Lock()
+				go func() {
+					<-s.release
+					lead.peerAdmitMu.Unlock()
+				}()
 				s.armed.Store(true)
-				c.hosts[c.leader-1].registry.Register(transferShard, c.behind, net.JoinHostPort("localhost", port))
+				lead.registry.Register(transferShard, c.behind, net.JoinHostPort("localhost", port))
 			})
 			c.fs[c.leader-1].onOpen.Store(&redial)
-			return func() { s.awaitHit(t, "the dial") }, s.end
+			return func() {
+				s.awaitHit(t, "the dial")
+				// A heartbeat may have begun the dial; the transfer waits for it.
+				if err := waitForGoroutineIn(transferWait, "SendSnapshotStreamingOf", "getConnection"); err != nil {
+					t.Fatal(err)
+				}
+			}, s.end
 		}},
 		{name: "the first chunk", stall: func(t *testing.T, c *handoverCluster) (func(), func()) {
 			s := c.fs[c.leader-1].read
