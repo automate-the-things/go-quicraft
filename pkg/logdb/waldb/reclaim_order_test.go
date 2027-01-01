@@ -43,6 +43,8 @@ type reclaimFS struct {
 	failFlush   func(flush, unlinked int) bool
 	failReadDir func(unlinked int) bool
 	failRemove  func(unlinked int) bool
+	// beforeReadDir runs before a read of the directory, without mu held.
+	beforeReadDir func()
 	// afterRemove runs once a file is gone; Remove returns its error.
 	afterRemove func() error
 }
@@ -53,6 +55,7 @@ func (f *reclaimFS) arm(dir string, set func(f *reclaimFS)) {
 	defer f.mu.Unlock()
 	f.dir, f.unlinked, f.flushes = dir, 0, 0
 	f.failFlush, f.failReadDir, f.failRemove, f.afterRemove = nil, nil, nil, nil
+	f.beforeReadDir = nil
 	if set != nil {
 		set(f)
 	}
@@ -77,7 +80,11 @@ func (f *reclaimFS) Open(name string) (File, error) {
 func (f *reclaimFS) ReadDir(name string) ([]fs.DirEntry, error) {
 	f.mu.Lock()
 	fail := name == f.dir && f.failReadDir != nil && f.failReadDir(f.unlinked)
+	before := f.beforeReadDir
 	f.mu.Unlock()
+	if before != nil && name == f.dir {
+		before()
+	}
 	if fail {
 		return nil, errReclaimFault
 	}
@@ -244,6 +251,58 @@ func TestReclaim_AbnormalLogHandlerLeavesStoreStopped(t *testing.T) {
 				}
 				assertStopped(t, db, true)
 			})
+		}
+	}
+}
+
+// TestReclaim_AbnormalReadOwesNoFlush ends the directory read of a collection
+// abnormally, before any removal. The pass has unlinked nothing, so the next
+// one owes what was owed before it: no flush, or the flush of an earlier
+// unlink.
+func TestReclaim_AbnormalReadOwesNoFlush(t *testing.T) {
+	for _, p := range reclaimPaths {
+		for _, exit := range []abnormalExit{exitPanic, exitGoexit} {
+			for _, owed := range []bool{false, true} {
+				name := p.name + "/" + exit.String() + "/nothing owed before"
+				if owed {
+					name = p.name + "/" + exit.String() + "/flush owed before"
+				}
+				t.Run(name, func(t *testing.T) {
+					fsys := &reclaimFS{FS: defaultFS()}
+					db := openReplacedDB(t, t.TempDir(), WithFS(fsys))
+					defer func() { _ = db.Close() }()
+					// Both replicas share the active segment, so no pass
+					// has a segment to unlink.
+					mustSave(t, db, replicaA, makeEntries(1, 5, 1))
+					mustSave(t, db, replicaB, makeEntries(1, 5, 1))
+					shard := db.getShard(replacedShardID)
+					shard.mu.Lock()
+					shard.unlinkUnsynced = owed
+					shard.mu.Unlock()
+
+					trip := &tripOnce{exit: exit}
+					fsys.arm(shard.dir, func(f *reclaimFS) { f.beforeReadDir = trip.trip })
+					runAbnormal(t, p.name, func() { _ = p.run(db) })
+					if !trip.fired.Load() {
+						t.Fatal("the pass did not read the directory")
+					}
+
+					want := 0
+					if owed {
+						want = 1
+					}
+					fsys.arm(shard.dir, func(f *reclaimFS) {
+						f.failFlush = func(int, int) bool { return !owed }
+					})
+					if err := db.Compact(replacedShardID, replicaB); err != nil {
+						t.Errorf("Compact: %v", err)
+					}
+					if n, flushes := fsys.counts(); n != 0 || flushes != want {
+						t.Errorf("the next pass unlinked %d segments with %d flushes, want 0 and %d", n, flushes, want)
+					}
+					assertStopped(t, db, false)
+				})
+			}
 		}
 	}
 }
