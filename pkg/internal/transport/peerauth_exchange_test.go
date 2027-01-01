@@ -1170,8 +1170,6 @@ func wantRedactedClose(t *testing.T, err error) {
 	}
 }
 
-// strangers returns two nodes whose hooks refuse each other, the hook of the
-// first, and the error of its dial to the second.
 // exchangeVersion is one version of the exchange: a real end whose hook accepts
 // every peer, and the frames of such an end written and read by hand.
 type exchangeVersion struct {
@@ -1379,6 +1377,8 @@ func TestPeerExchange_RefusedAfterTheLastFrame(t *testing.T) {
 	})
 }
 
+// strangers returns two nodes whose hooks refuse each other, the hook of the
+// first, and the error of its dial to the second.
 func strangers(t *testing.T) (hook *testAuthenticator, d, a *peerNode, err error) {
 	t.Helper()
 	mtls := testMTLSConfig(t)

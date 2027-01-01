@@ -518,11 +518,11 @@ func peerProofInputs(state tls.ConnectionState) (peerProofBindings, []*x509.Cert
 // peerProofReason refines the step's reason from its error: a frame too
 // large or of an unknown version, the peer's QUICErrPeerProof close, and a
 // done ctx each have their own reason. A framing error keeps its reason
-// whatever ended since: on the acceptor ctx ends with the connection. A peer's QUICErrPeerProof close that
-// ended the exchange while this side was inside a hook is read from conn's
-// context and reported as refused by the peer, not as timed out, when the
-// exchange ctx ended or err is a context error; a hook's own refusal stays
-// the hook's.
+// whatever ended since: on the acceptor ctx ends with the connection. A
+// peer's QUICErrPeerProof close that ended the exchange while this side was
+// inside a hook is read from conn's context and reported as refused by the
+// peer, not as timed out, when the exchange ctx ended or err is a context
+// error; a hook's own refusal stays the hook's.
 func peerProofReason(ctx context.Context, conn *quic.Conn, step PeerVerificationReason, err error) PeerVerificationReason {
 	var appErr *quic.ApplicationError
 	switch {
