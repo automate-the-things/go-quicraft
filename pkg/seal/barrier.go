@@ -3920,14 +3920,16 @@ func (b *Barrier) restampStateMACFromEnclaveLocked(ctx context.Context, s *Seale
 // its KnownEpochs, so an embedder that copies the fields it knows loses nothing.
 // An HKDFV2 blob with an Algorithm of 0 gets the barrier's current one, unless the
 // barrier's own sealed root key records none either: then nothing has proven the
-// configured cipher, and the blob keeps the 0. An epoch's algorithms are those of the cipher the barrier keeps for it, also when
-// a live reload left the epoch out of its record. An epoch above the current one
-// has those of the record's last entry, as a rotation gives it.
+// configured cipher, and the blob keeps the 0. An epoch's algorithms are those of
+// the cipher the barrier keeps for it, also when a live reload left the epoch out
+// of its record. An epoch above the current one has those of the record's last
+// entry, as a rotation gives it.
 //
 // Parameters are compared by what they say for each epoch in KnownEpochs, so an
 // entry may start at an epoch the blob does not name, and are stamped as given.
-// Parameters that name other algorithms than the barrier has, and Parameters in a blob of another
-// version, are refused with ErrInvalidSealedParameters. So is an HKDFV2 blob
+// Parameters that name other algorithms than the barrier has, or start at epoch 0
+// where the barrier's do not, and Parameters in a blob of another version, are
+// refused with ErrInvalidSealedParameters. So is an HKDFV2 blob
 // whose Algorithm, which it means for every epoch in its KnownEpochs, is not the
 // barrier's for one of them, and a blob of either version that names an epoch up
 // to the current one for which the barrier has neither a record nor a cipher.
@@ -3972,8 +3974,15 @@ func (b *Barrier) StampSealedStateMAC(ctx context.Context, sealed *SealedRootKey
 	if err := checkStampedParameters(&stamped); err != nil {
 		return err
 	}
-	if sealed.HKDFVersion == HKDFV3 && !stamped.Parameters.sameFor(sealed.KnownEpochs, own) {
-		return ErrInvalidSealedParameters
+	if sealed.HKDFVersion == HKDFV3 {
+		if !stamped.Parameters.sameFor(sealed.KnownEpochs, own) {
+			return ErrInvalidSealedParameters
+		}
+		// There is no epoch 0 for an entry to start at, except where the record
+		// this barrier loaded already does.
+		if stamped.Parameters.Epochs[0].From == 0 && own.Epochs[0].From != 0 {
+			return ErrInvalidSealedParameters
+		}
 	}
 	if sealed.HKDFVersion == HKDFV2 && !b.hasEarlierFormParametersLocked(&stamped) {
 		return ErrInvalidSealedParameters
