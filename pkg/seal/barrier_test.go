@@ -212,7 +212,7 @@ func TestBarrier_RootKeyInEnclave(t *testing.T) {
 	}
 	buf.Destroy()
 
-	// Root key returned by RootKey() should match.
+	// Root key returned by RootKey() should have the same size.
 	rk, err := b.RootKey(context.Background())
 	if err != nil {
 		t.Fatalf("RootKey() failed: %v", err)
@@ -504,7 +504,7 @@ func TestBarrier_EncryptEmptyPlaintext(t *testing.T) {
 	b, s := testInitializedBarrier(t)
 	defer s.Close()
 
-	// AES-GCM supports encrypting empty plaintext (produces just epoch + nonce + tag).
+	// AES-GCM supports encrypting empty plaintext (produces just epoch + algID + nonce + tag).
 	ciphertext, err := b.Encrypt(nil, []byte{})
 	if err != nil {
 		t.Fatalf("Encrypt empty plaintext failed: %v", err)
@@ -1388,7 +1388,7 @@ func TestBarrier_SealedRootKeyDataWithMetadata(t *testing.T) {
 	}
 }
 
-// TestBarrier_EncryptDstReuse verifies that pre-allocated dst buffer is properly reused.
+// TestBarrier_EncryptDstReuse verifies the ciphertext length when Encrypt gets an oversized dst.
 func TestBarrier_EncryptDstReuse(t *testing.T) {
 	b, s := testInitializedBarrier(t)
 	defer s.Close()
@@ -1401,7 +1401,7 @@ func TestBarrier_EncryptDstReuse(t *testing.T) {
 		t.Fatalf("Encrypt failed: %v", err)
 	}
 
-	// Verify the returned slice uses the same backing array.
+	// Verify the returned slice is cut to the ciphertext length.
 	expectedLen := epochSize + algIDSize + 12 + len(plaintext) + 16
 	if len(ct) != expectedLen {
 		t.Fatalf("expected ciphertext length=%d, got %d", expectedLen, len(ct))
@@ -1457,6 +1457,7 @@ func TestBarrier_UnsealInvalidRootKeySize(t *testing.T) {
 			Epoch:       1,
 			Salt:        make([]byte, 32),
 			HKDFVersion: HKDFV2,
+			Algorithm:   AlgAES256GCM,
 			Ciphertext:  make([]byte, 64),
 			KnownEpochs: []uint64{1},
 		},
@@ -1504,7 +1505,8 @@ func (f *fixedKeyStrategy) Close() error {
 	return nil
 }
 
-// TestBarrier_BruteForceLogging verifies that the error-level threshold is hit.
+// TestBarrier_BruteForceHighFailureCount verifies that the failure count reaches
+// the error-level threshold.
 func TestBarrier_BruteForceHighFailureCount(t *testing.T) {
 	b := MustNewBarrier(DefaultBarrierConfig(1))
 	s := testStrategy(t)
@@ -1526,7 +1528,7 @@ func TestBarrier_BruteForceHighFailureCount(t *testing.T) {
 	}
 	defer wrong.Close()
 
-	// Exceed the error threshold (20 failures).
+	// Reach the error threshold (20 failures).
 	for i := 0; i < bruteForceErrorThreshold; i++ {
 		now = now.Add(bruteForceMaxDelay + time.Second) // Skip past any backoff.
 		_ = b.Unseal(context.Background(), wrong, Credentials{})
@@ -1537,8 +1539,8 @@ func TestBarrier_BruteForceHighFailureCount(t *testing.T) {
 	}
 }
 
-// TestBarrier_ConcurrentSealDuringEncrypt verifies that a seal during
-// concurrent encrypt operations returns ErrBarrierSealed.
+// TestBarrier_ConcurrentSealDuringEncrypt verifies that an Encrypt that fails
+// while the barrier is sealed concurrently returns ErrBarrierSealed.
 func TestBarrier_ConcurrentSealDuringEncrypt(t *testing.T) {
 	b, s := testInitializedBarrier(t)
 	defer s.Close()
@@ -1674,7 +1676,7 @@ func TestBarrier_EncryptDoesNotDrawTheNonceFromRandReader(t *testing.T) {
 	}
 }
 
-// failingSealStrategy always returns an error from Seal.
+// failingSealStrategy always returns an error from SealRootKey and UnsealRootKey.
 type failingSealStrategy struct{}
 
 func (f *failingSealStrategy) ID() StrategyID       { return "test" }
@@ -1695,7 +1697,7 @@ func (f *failingSealStrategy) UnsealRootKey(_ context.Context, sealed *SealedRoo
 
 func (f *failingSealStrategy) Close() error { return nil }
 
-// TestBarrier_InitializeStrategyFails verifies Initialize handles strategy.Seal failure.
+// TestBarrier_InitializeStrategyFails verifies Initialize handles strategy.SealRootKey failure.
 func TestBarrier_InitializeStrategyFails(t *testing.T) {
 	b := MustNewBarrier(DefaultBarrierConfig(1))
 	err := b.Initialize(context.Background(), &failingSealStrategy{}, Credentials{})
@@ -1962,7 +1964,7 @@ func TestBarrier_PurgeSkipsInFlightEpochs(t *testing.T) {
 		}
 	}
 
-	// Encrypt at epoch 1 (still has DEK in the map).
+	// Epoch 1 still has its DEK in the map.
 	// Register epoch 1 as in-flight.
 	b.RegisterInFlightEpoch(1)
 
@@ -2504,8 +2506,8 @@ func TestBarrier_BackoffPersistFailureKeepsUnsealError(t *testing.T) {
 }
 
 func TestBarrier_BackoffPersistenceZeroValuesBackwardCompat(t *testing.T) {
-	// Verify that a v1 sealed key (zero FailedAttempts/LastFailedUnixNano)
-	// results in no backoff, preserving backward compatibility.
+	// Verify that a sealed key with zero FailedAttempts/LastFailedUnixNano
+	// results in no backoff.
 	b := MustNewBarrier(DefaultBarrierConfig(1))
 	s := testStrategy(t)
 	defer s.Close()
@@ -2517,7 +2519,7 @@ func TestBarrier_BackoffPersistenceZeroValuesBackwardCompat(t *testing.T) {
 	}
 	sealed := src.SealedRootKeyData()
 
-	// Explicitly zero backoff fields (simulating v1 data).
+	// Explicitly zero backoff fields.
 	sealed.FailedAttempts = 0
 	sealed.LastFailedUnixNano = 0
 
@@ -2645,6 +2647,7 @@ func TestBarrier_SetSealedRootKey_AcceptsValidMultiEpoch(t *testing.T) {
 		Epoch:       3,
 		Salt:        make([]byte, 32),
 		HKDFVersion: HKDFV2,
+		Algorithm:   AlgAES256GCM,
 		Ciphertext:  []byte("dummy"),
 		KnownEpochs: []uint64{1, 2, 3},
 	})
@@ -2771,7 +2774,7 @@ func TestBarrier_PurgeEpochsBeforeZeroEpochNothingRemoved(t *testing.T) {
 		t.Fatalf("expected 0 epochs purged with threshold 0, got %d", purged)
 	}
 
-	// All epochs should still decrypt.
+	// The current epoch should still encrypt and decrypt.
 	plaintext := []byte("test data")
 	ct, err := b.Encrypt(nil, plaintext)
 	if err != nil {
@@ -3093,8 +3096,6 @@ func TestBarrier_Config(t *testing.T) {
 	}
 }
 
-// TestBarrier_Config_DifferentDeploymentIDs verifies Config() returns the
-// correct DeploymentID for barriers created with different IDs.
 // --- Rotate resets trackers ---
 
 // TestBarrier_RotateResetsBothTrackers verifies that after a successful
@@ -3231,7 +3232,6 @@ func TestNewBarrier_ReturnsErrorOnInvalidAlgorithm(t *testing.T) {
 		alg  SymmetricAlgorithm
 	}{
 		{"unknown algorithm", SymmetricAlgorithm(0xFF)},
-		{"zero value algorithm", SymmetricAlgorithm(0x00)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -3257,8 +3257,6 @@ func TestNewBarrier_ReturnsErrorOnInvalidAlgorithm(t *testing.T) {
 	}
 }
 
-// TestNewBarrier_ValidConfig asserts the success path returns a usable barrier
-// and a nil error, so the two-value signature is not merely error-shaped.
 // TestMustNewBarrier_PanicsOnInvalidAlgorithm pins the MustXxx half of the
 // pair: the panic still exists, but only behind the name that advertises it.
 func TestMustNewBarrier_PanicsOnInvalidAlgorithm(t *testing.T) {
@@ -3288,8 +3286,6 @@ func TestMustNewBarrier_PanicsOnInvalidAlgorithm(t *testing.T) {
 	MustNewBarrier(cfg)
 }
 
-// TestMustNewBarrier_ValidConfig asserts the Must form returns the barrier
-// rather than only being defined for its panic.
 // --- persistBackoffState with nil sealed ---
 
 func TestBarrier_PersistBackoffState_NilSealed(t *testing.T) {

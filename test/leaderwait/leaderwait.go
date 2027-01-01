@@ -13,7 +13,7 @@
 // limitations under the License.
 
 // Package leaderwait waits in a test until a host names a shard's leader. The
-// integration suites that start real hosts share it instead of each holding a
+// host and raft integration suites share it instead of each holding a
 // copy.
 package leaderwait
 

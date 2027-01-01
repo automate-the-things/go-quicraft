@@ -35,10 +35,10 @@ import (
 // floor, so the follower kept its old entries BELOW the snapshot while appending
 // above it. Its durable entry index became {1..k} U {N+1..M} — a hole. EntryRange
 // checks the stored count against the first..last span and correctly reports
-// ErrLogGapDetected; recoverLogReader turns that into a StartShard failure, so
-// the replica can NEVER be started again. There is no self-heal (SnapshotEntries
-// has no default, so this replica never compacts on its own) and no repair path
-// (RequestCompaction on an unloaded shard only runs segment GC).
+// ErrLogGapDetected; unless recoverLogReader repairs the hole, that is a
+// StartShard failure on every start. A replica that does not start never
+// compacts on its own, and RequestCompaction on an unloaded shard only runs
+// segment GC.
 //
 // The fix advances the floor on receive, exactly as the local save path and
 // ImportSnapshot do. This test drives the LogDB shape directly so it pins the
@@ -84,8 +84,8 @@ func TestSnapshotCatchUp_LeavesNoHoleInTheEntryIndex(t *testing.T) {
 		t.Fatalf("post-snapshot replication: %v", err)
 	}
 
-	// The restart. EntryRange is what recoverLogReader consults, and a holed
-	// index makes StartShard fail permanently.
+	// The restart. EntryRange is what recoverLogReader consults, and it reports
+	// a holed index as ErrLogGapDetected.
 	first, count, err := db.EntryRange(shardID, replicaID)
 	if errors.Is(err, logdb.ErrLogGapDetected) {
 		t.Fatalf("the entry index is HOLED after a snapshot catch-up "+
@@ -107,9 +107,10 @@ func TestSnapshotCatchUp_LeavesNoHoleInTheEntryIndex(t *testing.T) {
 // rescues replicas ALREADY wedged in the field.
 //
 // A replica whose log floor was never advanced past a snapshot it recorded holds
-// {1..k} U {N+1..M}. EntryRange reports ErrLogGapDetected and StartShard fails
-// forever — nothing compacts it and RequestCompaction cannot run on an unloaded
-// shard. Two ways in: the receive path before it advanced the floor, and a crash
+// {1..k} U {N+1..M}. EntryRange reports ErrLogGapDetected and, without the
+// repair, StartShard fails forever: a replica that does not start never
+// compacts on its own, and RequestCompaction on an unloaded shard only runs
+// segment GC. Two ways in: the receive path before it advanced the floor, and a crash
 // inside ImportSnapshot between recording the snapshot and advancing the floor,
 // a window that still exists by construction. A write-path fix alone cannot help
 // a replica that is already in this state, so recovery repairs it: the snapshot
@@ -276,12 +277,10 @@ func (d *floorFailLogDB) RemoveEntriesTo(_, _, _ uint64) error { return d.err }
 // invariant that the log-floor advance must never be able to destroy a snapshot
 // LogDB already durably references.
 //
-// The advance runs inside the block that precedes committed = true, so returning
-// an error from it would send the deferred rollback through RemoveAll on the very
-// directory SaveSnapshot just recorded: the shard could then not start (its LogDB
-// record points at a deleted directory) and every leader re-send would be refused
-// by the dedup branch — a permanent wedge, which is the exact failure the floor
-// advance exists to prevent.
+// The advance runs after committed = true, so the deferred rollback leaves the
+// directory SaveSnapshot just recorded in place. Were it removed, the shard could
+// not start (its LogDB record would point at a deleted directory) and every leader
+// re-send would be answered by the dedup branch — a permanent wedge.
 //
 // The advance is therefore non-fatal: the receive genuinely succeeded (the
 // snapshot is durable and installed), and the hole left below it is precisely

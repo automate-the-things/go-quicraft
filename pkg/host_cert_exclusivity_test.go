@@ -80,10 +80,10 @@ func sanHostConfig(t *testing.T, raftAddress string, dnsNames ...string) config.
 // TestStartShard_RejectsCertificateCoveringPeers is the regression guard for the
 // in-band authorization collapse under a shared/wildcard cluster certificate.
 //
-// Three transport controls reduce to "is the claimed host present in the
-// sender's verified certificate": clearing a spoofed SourceAddress, deciding who
-// may mutate peerEpoch and evict a live outbound, and binding a snapshot sender
-// to a shard member. Presence is only an authorization when SANs are EXCLUSIVE
+// Two transport controls reduce to "is the claimed host present in the sender's
+// verified certificate": clearing a spoofed SourceAddress, and deciding who may
+// mutate peerEpoch and evict a live outbound. (A snapshot's sender is bound by
+// its node identity, not by certificate addresses.) Presence is only an authorization when SANs are EXCLUSIVE
 // per node; under one wildcard certificate every check succeeds for every peer,
 // so one compromised replica can claim any peer's address with a fresh
 // SourceEpoch per batch and drive every node to evict its healthy outbound to a
@@ -175,15 +175,14 @@ func TestStartShard_ColocatedReplicasNotRejected(t *testing.T) {
 	}
 }
 
-// The grow-by-join flow never evaluated the precondition at all.
+// StartShard's check alone does not cover the grow-by-join flow.
 //
 // StartShard checks the INITIAL members map. A cluster grown by join starts
 // its seed node with members={self} — the peer list is empty after
 // self-filtering, so the check returns nil — and every joiner with members={},
 // which returns nil on the len()==0 guard. Under a wildcard certificate the
-// deployment the check exists to refuse therefore comes up entirely clean, and
-// the addresses that DO arrive later, through RequestAddNode, were never
-// looked at.
+// deployment the check exists to refuse therefore starts entirely clean, and
+// RequestAddNode has to check the addresses that arrive later.
 func TestRequestAddNode_RejectsCertificateCoveringTheNewPeer(t *testing.T) {
 	cfg := sanHostConfig(t, "node-a.raft.test:5000", "*.raft.test")
 
@@ -207,9 +206,9 @@ func TestRequestAddNode_RejectsCertificateCoveringTheNewPeer(t *testing.T) {
 	_, addErr := h.RequestAddNodeWithIdentity(ctx, 1, 2, "node-b.raft.test:5000", testIdentity(2), 0)
 	if addErr == nil {
 		t.Fatal("RequestAddNode accepted a peer this node's own wildcard " +
-			"certificate covers: every in-band transport authorization " +
-			"(SourceAddress clearing, peerEpoch/eviction, snapshot-sender " +
-			"binding) now succeeds for that address from any replica")
+			"certificate covers: the transport's address checks " +
+			"(SourceAddress clearing, peerEpoch/eviction) now succeed for " +
+			"that address from any replica")
 	}
 	if !errors.Is(addErr, ErrSharedPeerCertificate) {
 		t.Fatalf("RequestAddNode error = %v, want ErrSharedPeerCertificate", addErr)
@@ -289,16 +288,16 @@ func TestRequestAddNode_ColocatedPeerNotRejected(t *testing.T) {
 // One address may name only one member of a shard
 // ---------------------------------------------------------------------------
 
-// TestStartShard_RejectsDuplicateMemberAddress covers quorum forgery that needs
-// no forged message and no certificate abuse at all.
+// TestStartShard_RejectsDuplicateMemberAddress covers two replica IDs seeded at
+// one address.
 //
-// Inbound authorization is replica ID -> committed address -> certificate. Seed
-// two replica IDs at ONE address and the single host behind it legitimately
-// authenticates as both: it sends ReplicateResp{From: 2} and
-// ReplicateResp{From: 3}, both pass every check, both advance a remote match
-// index, and tryCommit counts them as two independent replicas. It also casts
-// two votes. The same rule is enforced on the config-change path by
-// raft.membership.addressHolder; this is the seeding path.
+// Routing is per address: a host dials a member at its committed address and
+// learns, replaces and evicts routes by address. Two replica IDs at one address
+// would share one route, and the transport's address checks could not tell them
+// apart. It is not a second vote: a sender is bound to its replica ID by node
+// identity, and a repeated identity is refused by a rule of its own
+// (ErrDuplicateMemberIdentity). The address rule is enforced on the
+// config-change path by raft.membership.addressHolder; this is the seeding path.
 func TestStartShard_RejectsDuplicateMemberAddress(t *testing.T) {
 	cfg := sanHostConfig(t, "node-a.raft.test:5000", "*.raft.test")
 
@@ -315,24 +314,22 @@ func TestStartShard_RejectsDuplicateMemberAddress(t *testing.T) {
 	}
 	startErr := h.StartShard(members, false, testCreateFunc, testShardConfigWithIdentities(h, 1, 1, members))
 	if startErr == nil {
-		t.Fatal("StartShard accepted two replica IDs at one address: the single host " +
-			"behind it authenticates as both, so it holds two votes and two match " +
-			"indices in a quorum that believes they are independent")
+		t.Fatal("StartShard accepted two replica IDs at one address: they share one " +
+			"route, and the transport's address checks cannot tell them apart")
 	}
 	if !errors.Is(startErr, ErrInvalidMember) {
 		t.Fatalf("StartShard error = %v, want ErrInvalidMember", startErr)
 	}
 }
 
-// TestStartShard_RejectsSpellingVariantDuplicateAddress closes the residual the
-// literal string compare left in the seeding path.
+// TestStartShard_RejectsSpellingVariantDuplicateAddress covers the duplicate a
+// literal string compare would miss in the seeding path.
 //
 // "node-b.raft.test:5000" and "NODE-B.RAFT.TEST:5000" are two distinct strings
-// and ONE host to x509.VerifyHostname, which is what the receive-side gate
-// ultimately matches on. Seeding both is the same quorum forgery as seeding the
-// identical spelling twice — one host, two committed replica IDs, two votes —
-// and the seeding path must refuse it for the same reason
-// raft.membership.addressHolder refuses the config-change form.
+// and one endpoint: a dial reaches the same host, and a certificate check
+// ignores the case of a DNS name. Seeding both is the same shared route as
+// seeding the identical spelling twice, so the seeding path compares addresses in
+// canonical form, as raft.membership.addressHolder does for a config change.
 func TestStartShard_RejectsSpellingVariantDuplicateAddress(t *testing.T) {
 	cfg := sanHostConfig(t, "node-a.raft.test:5000", "*.raft.test")
 
@@ -349,9 +346,9 @@ func TestStartShard_RejectsSpellingVariantDuplicateAddress(t *testing.T) {
 	}
 	startErr := h.StartShard(members, false, testCreateFunc, testShardConfigWithIdentities(h, 1, 1, members))
 	if startErr == nil {
-		t.Fatal("StartShard accepted two spellings of one address: the certificate " +
-			"cannot tell the two replica IDs apart, so the single host behind them " +
-			"holds two votes and two match indices")
+		t.Fatal("StartShard accepted two spellings of one address: the two replica " +
+			"IDs share one route, and the transport's address checks cannot tell " +
+			"them apart")
 	}
 	if !errors.Is(startErr, ErrInvalidMember) {
 		t.Fatalf("StartShard error = %v, want ErrInvalidMember", startErr)
@@ -359,7 +356,7 @@ func TestStartShard_RejectsSpellingVariantDuplicateAddress(t *testing.T) {
 }
 
 // TestHostNodeIdentity_ReportsThisNodesOwnIdentity pins the operator-facing end
-// of the migration: the value a node reports must be the value its PEERS will
+// of the identity binding: the value a node reports must be the value its PEERS will
 // see on its connections and therefore the value they must commit. If the two
 // were derived differently, committing what a node reports would produce a
 // permanent identity_mismatch on every message it sends.

@@ -84,10 +84,11 @@ type remote struct {
 	// stream. Only meaningful when state is remoteSnapshot.
 	snapshotSeq uint64
 
-	// snapshotWaitTicks is the ack/retry countdown armed after the
-	// snapshot transfer reports its outcome; see snapshotDone. Only
-	// meaningful when state is remoteSnapshot; zero means the transfer
-	// is still in flight (no countdown armed).
+	// snapshotWaitTicks is the countdown to the fallback to probe. It is
+	// armed when the transfer starts (snapshotTransferTicks) and set again
+	// when the transfer reports its outcome; see snapshotDone. Only
+	// meaningful when state is remoteSnapshot; zero means no countdown is
+	// armed.
 	snapshotWaitTicks int
 
 	// probeSent indicates whether a probe message has been sent and
@@ -152,10 +153,9 @@ func newRemote(next uint64, maxInflight int) *remote {
 }
 
 // String returns a human-readable representation of the remote state.
-// snapshotwait distinguishes a snapshot transfer in flight (0) from one
-// whose outcome was reported and is awaiting the peer's ack or the
-// countdown fallback (>0) — without it, a peer stuck in Snapshot state
-// gives an operator no clue which phase it is in.
+// snapshotwait is the number of leader ticks left before a peer in Snapshot
+// state falls back to probe, both while the transfer is in flight and after
+// its outcome was reported; it is 0 in every other state.
 func (r *remote) String() string {
 	return fmt.Sprintf("match:%d,next:%d,state:%s,snapshot:%d,snapshotwait:%d",
 		r.match, r.next, r.state, r.snapshotIndex, r.snapshotWaitTicks)
@@ -210,23 +210,19 @@ func (r *remote) becomeProbe() {
 	r.inflights.reset()
 }
 
-// becomeSnapshot transitions to the snapshot state, recording the index
-// of the snapshot being sent and the sequence identifying this transfer
-// attempt (see snapshotSeq). The inflights tracker is reset.
 // snapshotTransferTicks bounds how long a transfer may sit in remoteSnapshot
 // with no status report before the peer falls back to probe.
 //
 // remoteSnapshot is the only state whose isPaused() is unconditionally true,
-// and it was also the only one entered with no countdown armed:
-// snapshotWaitTicks == 0 is tickSnapshotWait's sentinel for "in flight, do not
-// count down". The countdown was armed only by handleSnapshotStatus. But
-// SnapshotStatus is a one-shot control message with no protocol-level
-// retransmission — deliverSnapshotControl gives it 5 attempts at 100ms and
-// then discards it — so losing it (the leader's own inbox saturated for half a
-// second, which is exactly the load that made the follower fall behind) left
-// the peer paused for the rest of the term. It received nothing further, its
-// match froze, and it silently stopped contributing to the commit quorum while
-// the leader still reported it healthy. Only a leadership change recovered it.
+// so becomeSnapshot arms the countdown on entry: snapshotWaitTicks == 0 is
+// tickSnapshotWait's sentinel for "do not count down". SnapshotStatus, which
+// sets the countdown again, is a one-shot control message with no
+// protocol-level retransmission — deliverSnapshotControl gives it 5 attempts
+// at 100ms and then discards it. Without this bound, losing it (the leader's
+// own inbox saturated for half a second, which is exactly the load that made
+// the follower fall behind) would leave a peer that never acknowledges the
+// snapshot paused for the rest of the term, its match frozen and out of the
+// commit quorum.
 //
 // The bound is a backstop, not a schedule: a real status report overwrites it
 // (snapshotDone/snapshotFailed SET this field rather than adding to it). It
@@ -240,6 +236,9 @@ func (r *remote) becomeProbe() {
 // own report carries the older snapshotSeq and is ignored as stale.
 const snapshotTransferTicks = 60
 
+// becomeSnapshot transitions to the snapshot state, recording the index
+// of the snapshot being sent and the sequence identifying this transfer
+// attempt (see snapshotSeq). The inflights tracker is reset.
 func (r *remote) becomeSnapshot(snapshotIndex, seq uint64) {
 	r.state = remoteSnapshot
 	r.snapshotIndex = snapshotIndex
@@ -295,12 +294,14 @@ func (r *remote) respondedTo() {
 
 // declineFrom handles a rejected append at the given rejected index.
 // The hintIndex is the follower's min(msg.LogIndex, lastIndex), used
-// for index-based backtracking: next = min(rejectedIndex, hintIndex+1).
+// for index-based backtracking in probe and snapshot state:
+// next = min(rejectedIndex, hintIndex+1), at least 1. In replicate state
+// the hint is not used and next falls back to match+1.
 // This gives O(entries) convergence, matching the dragonboat reference
 // implementation's decreaseTo(rejected, last) formula.
 //
-// Returns true if the next index was actually changed (false means
-// the rejection was stale and should be ignored).
+// Returns true if the rejection was accepted, even when next keeps its
+// value (false means the rejection was stale and should be ignored).
 func (r *remote) declineFrom(rejectedIndex, hintIndex uint64) bool {
 	if r.state == remoteReplicate {
 		// In replicate state, a rejection means our optimistic next
@@ -377,10 +378,10 @@ func (r *remote) snapshotFailed(waitTicks int) {
 }
 
 // tickSnapshotWait advances the snapshot ack/retry countdown by one leader
-// tick. Returns true when the countdown expires, meaning the peer never
-// acknowledged the transfer outcome and the caller should fall back to
-// probe. Returns false when no countdown is armed (transfer still in
-// flight) or ticks remain.
+// tick. Returns true when the countdown expires, meaning the peer did not
+// acknowledge the snapshot in time (the transfer may still be in flight) and
+// the caller should fall back to probe. Returns false when no countdown is
+// armed or ticks remain.
 func (r *remote) tickSnapshotWait() bool {
 	if r.state != remoteSnapshot || r.snapshotWaitTicks == 0 {
 		return false

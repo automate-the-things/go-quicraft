@@ -10,6 +10,7 @@ import (
 
 	quicraft "github.com/jeremyhahn/go-quicraft/pkg"
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
+	"github.com/jeremyhahn/go-quicraft/test/applyorder"
 	"github.com/jeremyhahn/go-quicraft/test/testpki"
 )
 
@@ -105,7 +106,7 @@ func (l *connLog) String() string {
 // survivor reports OnConnectionFailed for a peer that closes, and no event
 // ever names the host's own address.
 func TestConnectionEvents_PeerAddress(t *testing.T) {
-	assertApplyOrder(t)
+	applyorder.Assert(t)
 	const n = 2
 	ca := testpki.NewCA(t)
 	leaves := ca.Leaves(t, n)

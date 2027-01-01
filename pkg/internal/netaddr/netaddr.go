@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package netaddr canonicalises Raft node addresses so that two SPELLINGS of
+// Package netaddr canonicalises Raft node addresses so that two spellings of
 // one endpoint compare equal.
 //
 // It exists because the same normalisation is needed by two packages that must
@@ -26,7 +26,7 @@
 // data types through pkg/proto and pkg/config), so the normalisation lives
 // here, below both.
 //
-// Everything here is a PURE STRING FUNCTION. Nothing resolves DNS, consults
+// Everything here is a pure string function. Nothing resolves DNS, consults
 // the network, or reads any state. That is a hard requirement, not an
 // accident: raft uses these results inside config-change validation, which is
 // replicated-state logic that must produce the identical answer on every
@@ -41,12 +41,12 @@ import (
 )
 
 // CanonicalHost normalises a host the way x509.VerifyHostname compares it, so
-// two spellings of the SAME host are recognised as one.
+// two spellings of the same host are recognised as one.
 //
 // VerifyHostname lower-cases DNS names, tolerates a single trailing dot (the
 // absolute-FQDN form), and parses an IP literal before matching it against the
 // IPAddresses SANs. Any check that decides "is this the same host?" with a raw
-// string compare while the MATCH is done by VerifyHostname is inconsistent by
+// string compare while the match is done by VerifyHostname is inconsistent by
 // construction: it will call two names different that the certificate calls
 // the same. That inconsistency is what made the certificate-exclusivity check
 // reject legitimate deployments — N1.EXAMPLE.COM against n1.example.com, the
@@ -56,7 +56,7 @@ import (
 // the IPv4-mapped IPv6 form (::ffff:127.0.0.1) onto its IPv4 spelling. An
 // empty host stays empty; callers treat that as "no host to check".
 //
-// It deliberately does NOT resolve names: a hostname and the IP it currently
+// It deliberately does not resolve names: a hostname and the IP it currently
 // resolves to stay distinct. Folding them would make the result depend on DNS
 // at the moment of the call, which config-change validation cannot tolerate.
 func CanonicalHost(host string) string {
@@ -97,7 +97,7 @@ func Host(address string) string {
 // so is written unbracketed. An address with no port (including a bare or
 // bracketed IPv6 literal) canonicalises as a bare, unbracketed host.
 //
-// The PORT is part of the result, unlike Host. Two replicas on one machine at
+// The port is part of the result, unlike Host. Two replicas on one machine at
 // different ports are a supported deployment and are genuinely distinct
 // endpoints, so a duplicate-address check must compare the whole address —
 // while still recognising that "NODE-B:5001" and "node-b:5001" are one of them,
@@ -118,7 +118,7 @@ func Canonical(address string) string {
 	return host + ":" + port
 }
 
-// canonicalPort normalises a port NUMERICALLY rather than accepting whatever
+// canonicalPort normalises a port numerically rather than accepting whatever
 // spelling the caller used.
 //
 // "5001", "05001" and "+5001" all resolve to the same UDP endpoint —

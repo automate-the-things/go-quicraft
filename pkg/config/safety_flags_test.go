@@ -144,10 +144,9 @@ func TestSafetyFlag_ValidateWarnsPerDisabledFlag(t *testing.T) {
 		cfg   Config
 		flags []string
 	}{
-		{"CheckQuorum", safetyFlagConfig(off(), nil, nil), []string{"CheckQuorum"}},
 		{"PreVote", safetyFlagConfig(nil, off(), nil), []string{"PreVote"}},
 		{"OrderedConfigChange", safetyFlagConfig(nil, nil, off()), []string{"OrderedConfigChange"}},
-		{"all", safetyFlagConfig(off(), off(), off()), []string{"CheckQuorum", "PreVote", "OrderedConfigChange"}},
+		{"both", safetyFlagConfig(nil, off(), off()), []string{"PreVote", "OrderedConfigChange"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

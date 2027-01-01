@@ -38,9 +38,9 @@ func workflowsNeedReview(t *testing.T, workflow string) bool {
 	return !regexp.MustCompile(m[1]).MatchString(".github/workflows/ci.yml")
 }
 
-// TestReviewRunsWhereTheGateNeedsIt: code-review.yml v5.12.1's review job
-// skips a change InfoSec's guard (the scope job) clears; if a workflow file
-// were code, a guard-cleared workflow edit would get no review and could
+// TestReviewRunsWhereTheGateNeedsIt: were the review job to skip a change
+// InfoSec's guard (the scope job) clears, and a workflow file to count as
+// code, a guard-cleared workflow edit would get no review and could
 // never pass the gate (Codex P1 on #1170). While the gate requires workflow
 // reviews, the review job's `if:` must not skip on the scope job's verdict.
 func TestReviewRunsWhereTheGateNeedsIt(t *testing.T) {

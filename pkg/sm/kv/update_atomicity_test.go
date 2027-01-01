@@ -24,7 +24,7 @@ import (
 	"github.com/jeremyhahn/go-quicraft/pkg/sm"
 )
 
-// TestUpdate_MalformedEntryYieldsResultNotError is the regression test for
+// TestUpdate_MalformedEntryYieldsResultNotError covers malformed entries.
 // A committed entry whose payload cannot be decoded (e.g. a single
 // stray byte) must produce the reserved sm.ResultInvalidCommand result for
 // that entry only. Update must return nil and the remaining entries in the

@@ -44,6 +44,7 @@ func TestBarrier_UnsealWrongSizeRootKeyIsCountedAndWiped(t *testing.T) {
 		Epoch:       1,
 		Salt:        make([]byte, 32),
 		HKDFVersion: HKDFV2,
+		Algorithm:   AlgAES256GCM,
 		Ciphertext:  make([]byte, 64),
 		KnownEpochs: []uint64{1},
 	}); err != nil {

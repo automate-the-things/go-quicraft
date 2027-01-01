@@ -18,7 +18,7 @@
 //
 // # Why this exists
 //
-// go-enclave's Memory.Freeze mprotects a filled region read-only, which
+// go-enclave's Freezer.Freeze mprotects a filled region read-only, which
 // is what turns a stray write through a retained slice from silent corruption of
 // key material into a fault. This repository freezes at three sites — a share
 // value, a reconstructed secret, an unsealed root key — and a MISSING Freeze is
@@ -51,7 +51,7 @@ import (
 type Protection string
 
 // ReadOnly reports whether the mapping is readable and NOT writable, which is
-// the state Memory.Freeze establishes.
+// the state Freezer.Freeze establishes.
 func (p Protection) ReadOnly() bool {
 	return len(p) >= 2 && p[0] == 'r' && p[1] == '-'
 }
@@ -60,10 +60,11 @@ func (p Protection) ReadOnly() bool {
 // first byte.
 //
 // b must alias memory this process has mapped — in practice a slice taken from
-// Memory.WithBytes, whose backing pages are the enclave's own. It reports an
+// ByteAccess.WithBytes, whose backing pages are the enclave's own. It reports an
 // error when /proc/self/maps cannot be read or lists no mapping covering the
 // address; both are "this kernel cannot answer", which callers should skip on
 // rather than fail on, since neither says anything about the code under test.
+// An empty b is an error too, and that one is the caller's.
 //
 // It reads the address ONLY — it never dereferences b — so it is safe against a
 // region whose protections are exactly what is in question.
@@ -80,7 +81,7 @@ func ProtectionOf(b []byte) (Protection, error) {
 	defer func() { _ = f.Close() }()
 
 	sc := bufio.NewScanner(f)
-	// A process with many mappings produces long lines; the default 64 KiB
+	// A mapping of a file with a long path produces a long line; the default 64 KiB
 	// buffer is ample, but a truncated scan would silently report "not found",
 	// so the limit is raised rather than trusted.
 	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)

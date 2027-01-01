@@ -22,7 +22,7 @@ import (
 )
 
 // newRateLimitedInMemory builds an in-memory log wired to a per-shard limiter
-// and the SHARED global limiter, the way newRaft wires them.
+// and the SHARED global limiter, the way newRaft and NewPeer wire them.
 func newRateLimitedInMemory(global *server.RateLimiter) *inMemory {
 	im := newInMemory(0)
 	im.rl = server.NewInMemRateLimiter(1 << 30)
@@ -149,7 +149,7 @@ func TestGlobalRateLimiter_ReleasedOnShardTeardown(t *testing.T) {
 		shard := newRateLimitedInMemory(global)
 		shard.merge(rlEntries(1, 8))
 		// Teardown: the engine releases the shard's share before the peer is
-		// dropped (stepWorker.unloadNode -> Peer.ReleaseGlobalRateLimit).
+		// dropped (Engine.UnloadNode -> Peer.ReleaseGlobalRateLimit).
 		shard.setGlobalSize(0)
 	}
 

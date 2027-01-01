@@ -267,7 +267,7 @@ func closeRaceRound(ctx context.Context, t *testing.T) int64 {
 // TestCloseRaceReadersAndWritersSeeNilOrErrClosed races readers and writers on
 // eight shards against two Close calls: every error is nil or ErrClosed, no
 // goroutine panics, a SaveState reported saved is visible whole to a later
-// read, and once both Close calls return every method returns ErrClosed.
+// read, and once both Close calls return every raced method returns ErrClosed.
 func TestCloseRaceReadersAndWritersSeeNilOrErrClosed(t *testing.T) {
 	ctx := context.Background()
 	var hits int64

@@ -108,7 +108,8 @@ func waitHashAtLeast(ctx context.Context, t *testing.T, h *Host, minApplied uint
 }
 
 // restartOverheadHost closes h, reopens a Host on the same directories and
-// checks it recovers the same state machine hash and LogRange.FirstIndex.
+// checks it recovers the same state machine hash and a LogRange whose first and
+// last index are not lower than before.
 func restartOverheadHost(ctx context.Context, t *testing.T, h *Host, cfg config.HostConfig, lr LogRange, what string) *Host {
 	t.Helper()
 	hash := waitHashAtLeast(ctx, t, h, lr.LastIndex, what+" before restart")

@@ -20,11 +20,13 @@ import (
 // remote, not only from the local tags: a --no-tags or single-branch clone
 // must not skip the gate, and an unreachable remote is not an absent baseline.
 func TestReleaseWireGateFetchesItsBaseline(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ target, version string }{
 		{"release", "v0.9.5"},
 		{"release-candidate", "v0.9.5-rc.1"},
 	} {
 		t.Run(tc.target, func(t *testing.T) {
+			t.Parallel()
 			for _, sc := range []struct {
 				name, localTag string
 				// pruneTags sets these git config keys to true in the fixture
@@ -43,6 +45,7 @@ func TestReleaseWireGateFetchesItsBaseline(t *testing.T) {
 				{"remote pruneTags keeps local-only tags", "v0.9.9-rc.1", []string{"remote." + fixtureRemote + ".pruneTags", "remote." + fixtureRemote + ".prune"}},
 			} {
 				t.Run(sc.name, func(t *testing.T) {
+					t.Parallel()
 					key, pub := newSigningKey(t)
 					const maintainer = "release@example.invalid"
 					f := newReleaseFixture(t, true)
@@ -97,6 +100,7 @@ func TestReleaseWireGateFetchesItsBaseline(t *testing.T) {
 				})
 			}
 			t.Run("unreachable remote is refused", func(t *testing.T) {
+				t.Parallel()
 				key, pub := newSigningKey(t)
 				const maintainer = "release@example.invalid"
 				f := newReleaseFixture(t, true)
@@ -122,6 +126,7 @@ func TestReleaseWireGateFetchesItsBaseline(t *testing.T) {
 			// compare against. A tree that holds the wire layout golden has a
 			// wire format to protect, so the gate refuses rather than skips.
 			t.Run("no baseline with the golden is refused", func(t *testing.T) {
+				t.Parallel()
 				key, pub := newSigningKey(t)
 				const maintainer = "release@example.invalid"
 				f := newReleaseFixture(t, true)
@@ -150,6 +155,7 @@ func TestReleaseWireGateFetchesItsBaseline(t *testing.T) {
 			// A tree without the golden has no wire layout to compare, so the
 			// gate is skipped.
 			t.Run("no baseline without the golden is skipped", func(t *testing.T) {
+				t.Parallel()
 				key, pub := newSigningKey(t)
 				const maintainer = "release@example.invalid"
 				f := newReleaseFixture(t, true)
@@ -169,6 +175,7 @@ func TestReleaseWireGateFetchesItsBaseline(t *testing.T) {
 			// the fetch passes --refmap=. A forced tag mapping must not
 			// overwrite a local baseline tag that differs from the remote's.
 			t.Run("forced tag mapping keeps a clashing local tag", func(t *testing.T) {
+				t.Parallel()
 				key, pub := newSigningKey(t)
 				const maintainer = "release@example.invalid"
 				f := newReleaseFixture(t, true)
@@ -208,15 +215,13 @@ func TestReleaseWireGateFetchesItsBaseline(t *testing.T) {
 	}
 }
 
-// pushWireBaseline tags the fixture's HEAD as a non-alpha release, pushes
-// the tag to the fixture remote and deletes it locally, so the wire version
+// pushWireBaseline makes tag, a non-alpha release at the fixture's HEAD, on the
+// fixture remote and not in the checkout, so the wire version
 // gate has a baseline (the unchanged golden) and a test that drives a
 // release past the gate does not trip its no-baseline refusal.
 func (f *releaseFixture) pushWireBaseline(tag string) {
 	f.t.Helper()
-	f.git("-c", "tag.gpgsign=false", "tag", tag)
-	f.git("push", "-q", fixtureRemote, "refs/tags/"+tag)
-	f.git("tag", "-d", tag)
+	f.git("push", "-q", fixtureRemote, "HEAD:refs/tags/"+tag)
 }
 
 // TestReleaseChecksMainBeforeAnyGate pins the order of make release and make
@@ -227,6 +232,7 @@ func (f *releaseFixture) pushWireBaseline(tag string) {
 // checks pass, the gate scripts run in a detached temporary worktree of the
 // checked commit, not in the checkout, and the worktree is gone afterwards.
 func TestReleaseChecksMainBeforeAnyGate(t *testing.T) {
+	t.Parallel()
 	const maintainer = "release@example.invalid"
 	key, pub := newSigningKey(t)
 
@@ -242,11 +248,11 @@ func TestReleaseChecksMainBeforeAnyGate(t *testing.T) {
 			{"dirty tree", "working tree not clean", func(f *releaseFixture) {
 				f.pushMain()
 				// An uncommitted edit to a gate script: it must never run.
-				appendFile(t, filepath.Join(f.dir, "scripts/check-wire-version.sh"), "echo edited >> \"$marker\"\n")
+				appendFile(f.t, filepath.Join(f.dir, "scripts/check-wire-version.sh"), "echo edited >> \"$marker\"\n")
 			}},
 			{"main the remote does not hold", "is not " + fixtureRemote + "'s main", func(f *releaseFixture) {
 				f.pushMain()
-				appendFile(t, filepath.Join(f.dir, "scripts/check-wire-version.sh"), "echo local >> \"$marker\"\n")
+				appendFile(f.t, filepath.Join(f.dir, "scripts/check-wire-version.sh"), "echo local >> \"$marker\"\n")
 				f.git("add", ".")
 				f.git("commit", "-qm", "a gate script change that never landed")
 			}},
@@ -255,6 +261,7 @@ func TestReleaseChecksMainBeforeAnyGate(t *testing.T) {
 			}},
 		} {
 			t.Run(tc.target+"/"+sc.name, func(t *testing.T) {
+				t.Parallel()
 				f := newReleaseFixture(t, true)
 				f.signWith(maintainer, key, true, true)
 				signers := writeSigners(t, maintainer+" "+pub)
@@ -334,6 +341,7 @@ func TestReleaseChecksMainBeforeAnyGate(t *testing.T) {
 // remote holds main and the CHANGELOG names the version. Only the moved wire
 // layout stands between it and a published tag.
 func TestReleaseWireGateFailureStopsTheRelease(t *testing.T) {
+	t.Parallel()
 	const maintainer = "release@example.invalid"
 	key, pub := newSigningKey(t)
 
@@ -350,6 +358,7 @@ func TestReleaseWireGateFailureStopsTheRelease(t *testing.T) {
 		{"release-candidate", "v0.9.5-rc.2", "\n## [0.9.5-rc.2] - 2026-01-02\n\n- fixture rc\n"},
 	} {
 		t.Run(tc.target, func(t *testing.T) {
+			t.Parallel()
 			f := newReleaseFixture(t, true)
 			f.signWith(maintainer, key, true, true)
 			signers := writeSigners(t, maintainer+" "+pub)

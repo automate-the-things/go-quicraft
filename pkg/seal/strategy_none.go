@@ -23,9 +23,10 @@ import (
 
 // NoneStrategy disables barrier encryption: SealRootKey records a marker
 // SealedRootKey with no ciphertext, UnsealRootKey returns an empty key, and
-// BarrierEncryptor returns an identity SymmetricEncrypter that passes bytes
-// through unchanged. Operators select this strategy explicitly via
-// --barrier-strategy=none; it is never auto-selected.
+// BarrierEncryptor returns a pass-through SymmetricEncrypter that encrypts
+// nothing and prepends an 8-byte zero epoch. The embedder selects this
+// strategy explicitly by passing it to the barrier; nothing in this module
+// selects it automatically.
 //
 // Use cases: development, integration testing, and deployments where the
 // underlying storage already provides at-rest encryption (OS full-disk
@@ -123,7 +124,8 @@ func (s *NoneStrategy) SealRootKeyProtected(ctx context.Context, rootKey enclave
 // UnsealRootKey returns an empty []byte because the barrier's no-encryption
 // branch wants a length-zero key it can carry through the same code path, and
 // there is no such thing as a protected buffer holding nothing — go-enclave
-// refuses a zero-length allocation with ErrEmptyEnclave, and an enclave that
+// refuses empty material with ErrEmptyEnclave and a zero size with
+// ErrInvalidSize, and an enclave that
 // "held" an empty key would be a protected wrapper around a fiction.
 //
 // So the honest answer to "give me the root key, protected" in no-encryption

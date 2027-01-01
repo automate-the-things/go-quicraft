@@ -674,10 +674,10 @@ func TestOpenValidatesFunctionalOptions(t *testing.T) {
 // TestOpenFailsOnMalformedMetadataRecords verifies that a parse failure in
 // ANY record type is fatal, not a warn-and-skip. Every record here already
 // passed its chunk CRC, so a decode failure is corruption or format skew: a
-// skipped State record lets an OLDER state win last-writer-wins (Term/Vote
+// skipped State record can drop the highest term and its vote (Term/Vote
 // regression => double vote in one term), a skipped Snapshot record boots the
-// node with empty membership, a skipped compaction marker resets the floor to
-// 0, and a skipped tombstone resurrects a removed replica.
+// node with empty membership, and a skipped compaction marker resets the floor
+// to 0.
 func TestOpenFailsOnMalformedMetadataRecords(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -721,7 +721,7 @@ func TestOpenFailsOnMalformedMetadataRecords(t *testing.T) {
 			want:    ErrTruncatedSnapshotRecord,
 		},
 		{
-			// Base header only: the writer ALWAYS emits at least 33
+			// Base header only: the writer ALWAYS emits at least 82
 			// membership bytes, so a wholly absent section is corruption.
 			name:    "snapshot missing membership section",
 			payload: append([]byte{payloadTypeSnapshot}, make([]byte, snapshotRecordBaseSize)...),

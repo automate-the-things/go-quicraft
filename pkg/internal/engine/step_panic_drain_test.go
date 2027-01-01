@@ -25,7 +25,7 @@ import (
 // regression test for the step-worker recovery stealing in-flight items from the
 // LIVE commit worker.
 //
-// Were the recovery to call drainCommitC(sw.commitC) — the SAME channel
+// Were the recovery to drain sw.commitC — the SAME channel
 // commitWorkers[i] is concurrently consuming — then for every item it won the
 // race for it would mark that item's node permanently failed, fire
 // OnShardFailed and fail its proposals. With the default CommitCBufferSize of 64, one panic

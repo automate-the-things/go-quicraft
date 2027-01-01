@@ -124,15 +124,14 @@ func asyncMembershipCases() []asyncMembershipCase {
 // for it to elect itself.
 func startAsyncMembershipShard(t *testing.T, h *Host, shardID uint64) {
 	t.Helper()
-	scfg := testShardConfig(shardID, 1)
-	scfg.CheckQuorum = config.BoolPtr(false)
+	scfg := testSteadyShardConfig(shardID, 1)
 	// A witness beside the one voter leaves full replicas without a majority
 	// of the voting set, which the default witness policy refuses.
 	scfg.Witness.RequireFullReplicaMajority = config.BoolPtr(false)
 	if err := h.StartShard(map[uint64]string{1: "127.0.0.1:5000"}, false, testCreateFunc, scfg); err != nil {
 		t.Fatalf("StartShard(%d): %v", shardID, err)
 	}
-	waitForLeader(t, h, shardID)
+	electSteadyLeader(t, h, shardID)
 }
 
 // awaitLocalMembership polls the local ShardMembership until cond holds. A

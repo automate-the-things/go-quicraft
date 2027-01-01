@@ -266,14 +266,9 @@ func BenchmarkProtoUpdatesToLogDBReuse_LargeBatch(b *testing.B) {
 // TestProtoMembershipToLogDB_CarriesEveryField checks every membership field
 // survives the conversion.
 //
-// That test left MaxWitnesses, RequireFullReplicaMajority, Identities,
-// RemovedIdentities and all three session-policy fields at ZERO on both
-// sides, so deleting any of them from the converter changed nothing it
-// observed — every relevant package stayed green. The one round-trip test in
-// the repo that DOES assert them
-// (TestMembershipConvertersRoundTripIdentities) exercises the identically
+// TestMembershipConvertersRoundTripIdentities exercises the identically
 // named function in package quicraft, not this one. This is the converter
-// snapshotPool.save actually uses, so a dropped field here means a restarted
+// saveSnapshot actually uses, so a dropped field here means a restarted
 // replica computes a different witness quorum than its peers, or expires
 // sessions at log indexes they do not.
 //
@@ -330,9 +325,9 @@ func TestProtoMembershipToLogDB_CarriesEveryField(t *testing.T) {
 }
 
 // TestProtoMembershipToLogDB_MapsAreDeepCopied pins the aliasing contract.
-// The converter must not hand LogDB the caller's maps: the proto membership
-// it is given is raft's live copy, and a backend that stores the reference
-// would see it mutate underneath a persisted record.
+// The converter must not hand LogDB the caller's maps: a snapshot save gives
+// the same proto membership to the LogReader, and a backend that stores the
+// reference would see a change to it underneath a persisted record.
 func TestProtoMembershipToLogDB_MapsAreDeepCopied(t *testing.T) {
 	pm := proto.Membership{
 		Addresses:         map[uint64]string{1: "a1"},
@@ -358,7 +353,7 @@ func TestProtoMembershipToLogDB_MapsAreDeepCopied(t *testing.T) {
 // TestLogDBMembershipFieldCount fails when a field is added to
 // logdb.Membership, so the addition cannot be made without also deciding
 // whether every converter carries it. The converters are hand-written in four
-// places; this is what stops a fifth field from silently reaching only some
+// places; this is what stops a new field from silently reaching only some
 // of them.
 func TestLogDBMembershipFieldCount(t *testing.T) {
 	const mapped = 14
@@ -410,16 +405,13 @@ func TestEntryFieldCount(t *testing.T) {
 // round-trips as ZERO, and for this type zero is a meaningful value in every
 // case: Compression zero means "uncompressed", so a snappy artifact is handed
 // to the state machine as garbage; Epoch zero means "plaintext", so ciphertext
-// is handed to it raw; FileSize zero makes this replica ship a metadata-only
-// snapshot that erases the receiving follower's state.
+// is handed to it raw; FileSize zero disagrees with a non-empty artifact on
+// disk, so the send path refuses to ship a plaintext snapshot.
 //
 // The counts differ on purpose. proto.Snapshot carries the identity pair
 // ShardID/ReplicaID, which has no logdb counterpart (LogDB keys records by
-// shard and replica instead of storing them), while logdb.Snapshot carries a
-// Type this side does not (proto.Snapshot.Type was removed: it had no writer
-// anywhere, so it round-tripped as zero on every snapshot the engine ever
-// produced). So the guard pins each side separately rather than requiring
-// them to match.
+// shard and replica instead of storing them). So the guard pins each side
+// separately rather than requiring them to match.
 func TestSnapshotFieldCount(t *testing.T) {
 	const protoMapped = 10
 	if got := reflect.TypeOf(proto.Snapshot{}).NumField(); got != protoMapped {

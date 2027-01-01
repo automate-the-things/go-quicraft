@@ -183,10 +183,14 @@ type ShardInfo struct {
 	// leader understands it: voters, observers (learners) and witnesses, each
 	// tagged with its Role. Callers that want voters only, for quorum or
 	// health arithmetic, must filter on ReplicaProgress.Role. It is empty on a
-	// follower, which tracks no such state; empty on a paused replica and on
-	// one held on a log write the sealed barrier refused, which lead nothing;
-	// and empty on the first call for a shard because publication is opt-in
-	// and the next tick has not run yet.
+	// follower, which tracks no such state; empty on a paused replica, on one
+	// held on a log write the sealed barrier refused and on a failed one,
+	// which lead nothing; and empty on the first call for a shard because
+	// publication is opt-in and the next tick has not run yet.
+	//
+	// A failed replica reports LeaderID 0, IsLeader false and Health
+	// ShardError until the shard is stopped and started again; Term,
+	// LastApplied and Nodes keep their last values.
 	//
 	// A replica held on such a write reports LeaderID 0, IsLeader false and,
 	// unless a snapshot gate or the failure latch gives a more specific
@@ -345,9 +349,10 @@ type RemotesDiag struct {
 	// "r<id>[role= match= next= state= paused= active= inflights=]",
 	// space-separated in replica-ID order. The leader does not list itself,
 	// so it is "" on a leader with no remotes (a single-replica shard). It is
-	// "not leader" on a replica that is not the leader and
-	// "(diagnostics warming up)" before the first publication. It is for humans; ShardInfo.Replicas carries the same
-	// state structured.
+	// "not leader" on a replica that is not the leader, on a paused or failed
+	// one and on one held on a log write the sealed barrier refused, and
+	// "(diagnostics warming up)" before the first publication. It is for
+	// humans; ShardInfo.Replicas carries the same state structured.
 	Text string `json:"text"`
 }
 

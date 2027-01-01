@@ -64,8 +64,8 @@ func setTestShardBarrier(p *snapshotPool, barrier SnapshotBarrier) {
 }
 
 // saveEncryptedTestSnapshot saves one snapshot for shard/replica under the
-// given barrier and returns the pool that wrote it, so a later pool can be
-// pointed at a different (or absent) barrier for the recovery half.
+// given barrier with a pool of its own, so a later pool can be pointed at a
+// different (or absent) barrier for the recovery half.
 func saveEncryptedTestSnapshot(t *testing.T, baseDir string, ldb *snapshotTestLogDB,
 	barrier SnapshotBarrier, shardID, replicaID, state uint64, compression config.CompressionType) {
 	t.Helper()

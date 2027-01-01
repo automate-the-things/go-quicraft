@@ -407,7 +407,7 @@ func TestKV_GetHash_OrderIndependent(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// MemoryStore-specific tests
+// Query types, Get in Update, stopped snapshots and lookup buffers
 // ---------------------------------------------------------------------------
 
 func TestKV_LookupQueryTypes(t *testing.T) {
@@ -695,7 +695,7 @@ func TestNewConcurrentCreateFunc(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// Multiple operations in single Update
+// Delete of a missing key and snapshot stream errors
 // ---------------------------------------------------------------------------
 
 func TestKV_DeleteNonexistentKey(t *testing.T) {
@@ -774,7 +774,7 @@ func TestKV_RecoverFromSnapshotTruncated(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// Key-too-long error coverage
+// Key-too-long errors and overwrites
 // ---------------------------------------------------------------------------
 
 func TestProtocol_Encode_KeyTooLong(t *testing.T) {

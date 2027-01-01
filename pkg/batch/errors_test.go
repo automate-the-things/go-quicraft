@@ -65,7 +65,7 @@ func TestErrors_Error(t *testing.T) {
 func TestErrorTypes_AreDistinct(t *testing.T) {
 	t.Parallel()
 
-	// asOf reports whether err matches the concrete type this entry names.
+	// matches reports whether err matches the concrete type this entry names.
 	// Each closure allocates its own target so a match cannot leak between
 	// table rows.
 	cases := []struct {
@@ -103,8 +103,3 @@ func TestErrorTypes_AreDistinct(t *testing.T) {
 		}
 	}
 }
-
-// TestFlushError_ErrorIndeterminate covers FlushError.Error's indeterminate
-// branch, which no test reached. The wording is the caller's only signal that a
-// retry may apply the whole batch a second time — the aggregator has no
-// at-most-once path — so it must not read like the definite-failure message.

@@ -27,17 +27,16 @@ import (
 )
 
 // TestStop_AnnouncesShutdownOnAcceptedConnections pins the half of Stop that
-// was missing: the connections the transport ACCEPTED.
+// closes the connections the transport ACCEPTED.
 //
-// stop() closed t.conns — the connections this node DIALED — and then
-// t.quicTr.Close(), which destroys quic-go's remaining connections LOCALLY
-// (Transport.close calls handler.destroy) without putting a CONNECTION_CLOSE on
-// the wire. A peer that had dialed this node therefore learnt nothing at all: a
-// poll on the sender's cached conn.Context() ran its full 10s bound and failed,
-// so a leader went on enqueuing to a follower that had shut down cleanly until
-// MaxIdleTimeout expired or its own next write happened to fail. Both of those
-// can be much later than the shutdown, and cleanStaleConnections cannot evict a
-// connection it never sees as stale.
+// t.conns holds only the connections this node DIALED, and t.quicTr.Close()
+// destroys quic-go's remaining connections LOCALLY (Transport.close calls
+// handler.destroy) without putting a CONNECTION_CLOSE on the wire. Without
+// closeInboundOnShutdown between the two, a peer that had dialed this node
+// would learn nothing at all: a leader would go on enqueuing to a follower that
+// had shut down cleanly until MaxIdleTimeout expired or its own next write
+// happened to fail. Both of those can be much later than the shutdown, and
+// cleanStaleConnections cannot evict a connection it never sees as stale.
 //
 // The assertion is deliberately in three parts, because "the context is done"
 // alone is too weak: a LOCAL teardown of the sender satisfies it, and so does
@@ -135,8 +134,8 @@ func TestStop_AnnouncesShutdownOnAcceptedConnections(t *testing.T) {
 // t.quicTr.Close() destroys every remaining connection locally and tears down
 // the shared UDP socket. quic-go's close is once-only, so a CloseWithError
 // issued afterwards is a silent no-op: an inbound close sequenced BELOW the
-// transport close would leave the defect exactly as it was while looking fixed
-// in the diff. The test drives stop()'s two steps by hand in the WRONG order and
+// transport close would announce nothing to the peer. The test drives
+// stop()'s two steps by hand in the WRONG order and
 // requires the peer to observe nothing, which is what makes the assertion in
 // TestStop_AnnouncesShutdownOnAcceptedConnections attributable to the ordering
 // rather than to luck.

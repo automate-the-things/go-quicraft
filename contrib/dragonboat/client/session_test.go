@@ -199,7 +199,7 @@ func TestValidForSessionOp_RejectsRegularSession(t *testing.T) {
 
 func TestValidForSessionOp_RejectsUninitializedSession(t *testing.T) {
 	s := NewSession(10, &testRNG{val: 500})
-	// SeriesID is 0 initially (NoOPSeriesID), not a register/unregister sentinel.
+	// SeriesID is 0 initially, not a register/unregister sentinel.
 	if s.ValidForSessionOp(10) {
 		t.Error("ValidForSessionOp must reject session with SeriesID 0")
 	}

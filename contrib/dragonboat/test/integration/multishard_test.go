@@ -110,7 +110,7 @@ func TestIntegration_DB_MultiShard(t *testing.T) {
 	}
 	t.Logf("shard independence verified: shard 1 and shard 2 data are completely isolated")
 
-	// Cross-verify with a linearizable read that each shard only sees its own
+	// Cross-verify with a linearizable read that each shard returns its own
 	// data. The leader is resolved PER READ and per shard: findLeader once per
 	// shard was a value taken before a loop long enough to outlive it, and the
 	// two shards elect independently.

@@ -24,7 +24,7 @@ import (
 
 // liveConn establishes a real loopback QUIC connection and returns the
 // sender-side *quic.Conn. The connection's context is live (not cancelled), so
-// it is a valid inboundConn argument for handoffToSnapSem's select. The caller
+// it passes handoffToSnapSem's connection check. The caller
 // runs under the transportPair cleanup, so no extra teardown is needed.
 func liveConn(t *testing.T) (*QUICTransport, *quic.Conn) {
 	t.Helper()
@@ -108,14 +108,14 @@ func TestHandoffToSnapSem_SnapSemFull(t *testing.T) {
 
 // TestHandoffToSnapSem_ConnContextCancelled verifies that when the connection
 // is closing, the handoff releases streamSem, returns false, and acquires no
-// snapSem slot. This exercises the inboundConn.Context().Done() branch of the
-// select deterministically by closing the connection before the handoff.
+// snapSem slot. The connection is closed, and its context cancelled, before the
+// handoff.
 func TestHandoffToSnapSem_ConnContextCancelled(t *testing.T) {
 	tr, conn := liveConn(t)
 
-	// Fill snapSem so the non-blocking send cannot succeed; this forces the
-	// select to choose between the cancelled-context case and default. With the
-	// context cancelled, the cancellation case is taken.
+	// Fill snapSem so the non-blocking send cannot succeed either.
+	// handoffToSnapSem checks the connection context before it tries snapSem,
+	// so with the context cancelled the send is not reached.
 	streamSem := make(chan struct{}, 1)
 	snapSem := make(chan struct{}, 1)
 	streamSem <- struct{}{}
@@ -146,9 +146,9 @@ func TestHandoffToSnapSem_ConnContextCancelled(t *testing.T) {
 // (non-snapshot) data stream only ever consumes the data-stream budget and
 // never enters the snapshot handoff. It drives a real data message end to end
 // through handleConnection/handleStream over a live loopback connection and
-// asserts the receiver's snapshot handler is never invoked, which is the
-// externally observable proof that snapSem (touched only by handoffToSnapSem,
-// reachable only under FlagSnapshot) was never used.
+// asserts that every frame reaches HandleMessage and the snapshot handler is
+// never invoked. A frame that took the handoff (reachable only under
+// FlagSnapshot) goes to handleSnapshotStream, never to HandleMessage.
 func TestDataStreamNeverUsesSnapSem(t *testing.T) {
 	t1, _, _, handler2, cleanup := transportPair(t, 42)
 	defer cleanup()
@@ -162,9 +162,7 @@ func TestDataStreamNeverUsesSnapSem(t *testing.T) {
 		handler2.waitBatch(t, 10*time.Second)
 	}
 
-	// A data stream must never be dispatched to the snapshot handler. If the
-	// snapshot handoff had ever been taken for a data frame, HandleSnapshot
-	// would have fired.
+	// A data stream must never be dispatched to the snapshot handler.
 	if got := handler2.snapshotCount.Load(); got != 0 {
 		t.Fatalf("data streams must not invoke the snapshot path, snapshotCount=%d", got)
 	}

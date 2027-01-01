@@ -22,8 +22,8 @@ import (
 )
 
 // rlockPollInterval bounds how long a registered reader sleeps between
-// TryRLock attempts when no unlockApply wakes it: writers other than the
-// apply stream (snapshot recovery, Close) do not signal readWait.
+// TryRLock attempts when no unlockApply wakes it: Close takes the write lock
+// too and does not signal readWait.
 const rlockPollInterval = time.Millisecond
 
 // readWaitQueue lets context-aware readers take readGuard fairly without a
@@ -76,8 +76,9 @@ func (q *readWaitQueue) wakeChan() <-chan struct{} {
 	return w
 }
 
-// pending returns a channel closed once the readers registered now have all
-// left, or nil when none is registered.
+// pending returns a channel closed when the registered set next becomes empty,
+// or nil when none is registered. A reader that joins before then is waited
+// for too.
 func (q *readWaitQueue) pending() <-chan struct{} {
 	if q.waiters.Load() == 0 {
 		return nil
@@ -104,17 +105,18 @@ func (q *readWaitQueue) signal() {
 // rlockContext takes the read guard. When the guard is free it takes it at
 // once without checking ctx, so a context that is already done does not stop
 // the read; it returns ctx.Err() only when ctx is done while the read is
-// waiting for the guard. Update holds the guard's write side for the whole
-// user SM Update call, so a plain RLock would keep a cancelled read waiting
-// for as long as that Update runs.
+// waiting for the guard. On the basic tier Apply holds the guard's write side
+// for the whole user SM Update call, so a plain RLock would keep a cancelled
+// read waiting for as long as that Update runs.
 //
 // When the guard is not free at once the caller registers in readWait and
 // retries TryRLock on its own goroutine, woken by each unlockApply (or every
 // rlockPollInterval): nothing is left blocked in RLock behind an abandoned
 // read, so repeated cancelled reads against a stalled Update cost no
 // goroutines. lockApply yields to the registered readers, so a continuous
-// Update stream cannot starve the read either, and the readers it yields to
-// were registered before it, so reads cannot starve Update. A queued read
+// Update stream cannot starve the read either, and while it yields a new read
+// takes the free guard without registering, so reads cannot starve Update.
+// A queued read
 // rechecks ctx after each acquisition and releases the guard when it was
 // cancelled, so a cancelled read never reaches the lookup.
 //

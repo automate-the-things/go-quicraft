@@ -42,7 +42,7 @@ const (
 	NonceSize = 12
 
 	// DefaultMaxTrackedNonces bounds InMemoryNonceTracker. Entries are
-	// released only by Clear, which only a successful Rotate calls, so a
+	// released only by Clear, which only a successful Rotate or a Reset calls, so a
 	// deployment that cannot rotate (no StatePersister) would otherwise grow
 	// the tracker toward the 2^32 invocation limit — roughly 170 GB — and
 	// exhaust memory long before that limit could fail closed. This ceiling is
@@ -236,7 +236,7 @@ func (ic *InMemoryInvocationCounter) Close() error {
 	return nil
 }
 
-// InMemoryNonceTracker provides lock-free detection of nonce reuse for AEAD
+// InMemoryNonceTracker provides detection of nonce reuse for AEAD
 // ciphers (AES-GCM, ChaCha20-Poly1305).
 //
 // Nonce reuse in AEAD ciphers is catastrophic: reusing a nonce with the same key
@@ -260,13 +260,13 @@ func (ic *InMemoryInvocationCounter) Close() error {
 // never insert into the new set while counting against the old, or saturate a
 // fresh epoch with a ceiling crossing from the one it replaced.
 //
-// Thread-safe and lock-free: reads use sync.Map's lock-free fast path; writes
-// use sync.Map's internal sharding. The enabled flag is protected by atomic
+// Thread-safe: looking up a recorded nonce takes no lock; recording a new one
+// takes a lock inside sync.Map. The enabled flag is protected by atomic
 // operations.
 //
 // COVERAGE IS A PREFIX, NOT AN EPOCH. Memory is bounded by maxTracked, and
-// entries are released only by Clear, which is reached only through a successful
-// key rotation. Past the ceiling the tracker becomes SATURATED: it stops
+// entries are released only by Clear, which the barrier calls only from a
+// successful key rotation or a Reset. Past the ceiling the tracker becomes SATURATED: it stops
 // ADMITTING new nonces — which is the only thing that would grow memory — and
 // keeps CHECKING every presented nonce against the set it already holds, which
 // is free. Exact detection therefore covers the first maxTracked encryptions of

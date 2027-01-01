@@ -49,7 +49,7 @@ type tlsPair struct {
 	server *tls.Config
 	client *tls.Config
 
-	// leaf is this node's OWN parsed end-entity certificate — the same
+	// leaf is this node's own parsed end-entity certificate — the same
 	// certificate peers see in both the server and client roles. It is kept so
 	// the startup exclusivity check (VerifyPeerAddressExclusivity) can ask
 	// whether this node's SANs also cover other members' hosts, which would
@@ -165,7 +165,7 @@ func buildMTLSTLS(mtls *MTLSConfig, checker *revocation.Checker) (*tlsPair, erro
 		}
 		onRevoked := checker.OnCertRevoked()
 		verifyConn = func(cs tls.ConnectionState) error {
-			// Only revocation-check the LEAF certificate (PeerCertificates[0]).
+			// Only revocation-check the leaf certificate (PeerCertificates[0]).
 			// The leaf is the end-entity cert that authenticates the peer; it is
 			// the certificate that can be individually revoked when a node is
 			// decommissioned or compromised. Checking the entire presented chain
@@ -177,7 +177,7 @@ func buildMTLSTLS(mtls *MTLSConfig, checker *revocation.Checker) (*tlsPair, erro
 			// Every handshake is a full one, so PeerCertificates is the chain
 			// the peer presented and the trust pool verified in this handshake.
 			//
-			// Fail CLOSED on an empty peer-certificate set. With mTLS
+			// Fail closed on an empty peer-certificate set. With mTLS
 			// (RequireAndVerifyClientCert + RootCAs on both ends) this is
 			// unreachable, but returning nil here would mean "no cert ⇒
 			// accept", a latent fail-open if the TLS config ever changed.
@@ -215,9 +215,9 @@ func buildMTLSTLS(mtls *MTLSConfig, checker *revocation.Checker) (*tlsPair, erro
 	// The larger hybrid key share spans two QUIC Initial packets, which
 	// quic-go reassembles (TestHandshakeCurves_QUIC).
 	//
-	// WHICH groups is build-dependent, because X25519 is not FIPS 140-3
+	// Which groups is build-dependent, because X25519 is not FIPS 140-3
 	// approved: a list holding nothing else fails every intra-cluster
-	// handshake with `tls: no supported elliptic curves for ECDHE` under
+	// handshake with `tls: no supported key exchange methods (CurveIDs)` under
 	// GODEBUG=fips140=on as well as =only. A `-tags fips` build offers
 	// SecP256r1MLKEM768, P-256 and P-384 and compiles every X25519 group out
 	// (tls_curves_fips.go); a standard build offers X25519MLKEM768 first and

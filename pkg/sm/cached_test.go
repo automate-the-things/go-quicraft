@@ -451,9 +451,10 @@ func TestCachedDiskStateMachine_RecoverFromSnapshotError(t *testing.T) {
 		t.Fatal("expected RecoverFromSnapshot error for truncated data")
 	}
 
-	// Cache should NOT be cleared on error (recovery failed, old state preserved).
-	if cached.cache.Len() != 1 {
-		t.Errorf("cache should be preserved when RecoverFromSnapshot fails, got len=%d", cached.cache.Len())
+	// The cache is empty after a failed recovery too: the inner machine may
+	// have replaced part of its state, and a miss reads what it holds now.
+	if cached.cache.Len() != 0 {
+		t.Errorf("cache should be empty when RecoverFromSnapshot fails, got len=%d", cached.cache.Len())
 	}
 }
 
@@ -1286,8 +1287,8 @@ func TestCachedDiskStateMachine_DeclinedConditionalWriteNotCached(t *testing.T) 
 			"so the cache reports a value the store never held", got, "first")
 	}
 
-	// The inner SM must agree — proving the read above came from a source that
-	// matches the store, not from a cache that happened to be empty.
+	// The inner SM must agree: the store kept the first value. The read above
+	// missed the cache, because Update dropped the key and did not refill it.
 	direct, err := inner.Lookup(ctx, "k")
 	if err != nil {
 		t.Fatalf("inner Lookup: %v", err)

@@ -21,8 +21,9 @@ import (
 // The accept loop exits as soon as it sees t.stopped, and its Accept runs on
 // t.shutdownCtx, which stop() cancels first, so a connection still queued in
 // the listener when Stop runs is never published in inboundConns. The inbound
-// sweep cannot reach it, quicTr.Close destroys it locally without a
-// CONNECTION_CLOSE, and the dialer holds it until MaxIdleTimeout (30s).
+// sweep cannot reach it, and unless stop() drained the queue, quicTr.Close
+// would destroy it locally without a CONNECTION_CLOSE and the dialer would
+// hold it until MaxIdleTimeout (30s).
 //
 // The test parks the accept loop on a first connection (inside the admission
 // refusal hook), queues a second one behind it, starts Stop, and only lets the
@@ -59,7 +60,7 @@ func TestStop_AnnouncesEveryQueuedConnectionWhenTheDrainOutlastsASecond(t *testi
 // queued connections' dialer ends once Stop has returned.
 //
 // Each queued connection is dialed with a qlog tracer and the dial waits for
-// the dialer's handshake_confirmed event, so its handshake has failed or
+// the dialer's handshake_confirmed event, so its handshake has
 // completed on the server. Handshake completion alone does not queue it:
 // quic-go moves the connection into the accept queue from a separate
 // goroutine afterwards, and a connection not yet queued when Stop closes the

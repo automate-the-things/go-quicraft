@@ -21,15 +21,15 @@ import (
 	"fmt"
 )
 
-// Sentinel errors are pre-allocated for zero-alloc hot path returns and
-// use with errors.Is(). Each error uses the "quicraft/batch:" prefix for
-// clear provenance in error chains.
+// Sentinel errors are for use with errors.Is(): the package returns the
+// typed errors below, which match them. Each error uses the
+// "quicraft/batch:" prefix for clear provenance in error chains.
 var (
 	// ErrClosed is returned when Submit is called on a closed aggregator.
 	ErrClosed = errors.New("quicraft/batch: aggregator closed")
 
-	// ErrQueueFull is returned when the proposal queue has reached its
-	// configured capacity and cannot accept new submissions.
+	// ErrQueueFull is returned when the proposal queue, or the number of
+	// proposals waiting for a result, has reached its limit (see Submit).
 	ErrQueueFull = errors.New("quicraft/batch: queue full")
 
 	// ErrNilProposer is returned when NewAggregator is called with a
@@ -61,8 +61,9 @@ func (e *ClosedError) Is(target error) bool {
 	return target == ErrClosed
 }
 
-// QueueFullError is returned when the proposal queue has reached capacity.
-// It carries the current queue size for diagnostics.
+// QueueFullError is returned when the proposal queue, or the number of
+// proposals waiting for a result, has reached its limit (see Submit).
+// It carries the configured Config.QueueSize for diagnostics.
 type QueueFullError struct {
 	QueueSize int
 }
@@ -93,15 +94,17 @@ func (e *NilProposerError) Is(target error) bool {
 
 // FlushError wraps a flush failure with shard context for diagnostics.
 // The ShardID identifies which shard's batch failed to flush, and the
-// underlying Err contains the proposer's error, which Unwrap exposes so
-// callers can match the proposer's own sentinels with errors.Is.
+// underlying Err contains the proposer's error, the caller's context error
+// or an EncodeError. Unwrap exposes it so callers can match the proposer's
+// own sentinels with errors.Is.
 type FlushError struct {
 	ShardID uint64
 	Err     error
 
 	// Indeterminate reports that the outcome of the proposal is UNKNOWN
-	// rather than a definite rejection: the proposer timed out or was
-	// canceled, or the proposer reported the proposal may already be
+	// rather than a definite rejection: the caller's context ended while it
+	// waited for the result, the proposer timed out or was canceled, or
+	// the proposer reported the proposal may already be
 	// applied (quicraft.MaybeApplied), so the batch may already be
 	// replicated and may still apply.
 	// A caller that retries an indeterminate flush must be prepared for the

@@ -204,6 +204,8 @@ jobs:
             echo "\`\`\`"
             echo ""
             echo "See [docs/compatibility/architecture.md](https://github.com/${GITHUB_REPOSITORY}/blob/v$VERSION/docs/compatibility/architecture.md) for the API-stability guarantee and the upgrade path."
+            echo ""
+            echo "The addresses of the sources of the GPL and LGPL programs in the container images are in \`toolchain.cdx.json\` and \`integration.cdx.json\`, attached to this release. [Find the source of a program](https://github.com/${GITHUB_REPOSITORY}/blob/v$VERSION/docs/release/engineering.md#find-the-source-of-a-program-in-an-image) shows how to list them."
           } >> release-notes.md
 
       - name: Build release artifacts and checksums
@@ -234,7 +236,10 @@ jobs:
           set -euo pipefail
           test -n "$APPROVED"
           work="$(mktemp -d .release-images.XXXXXX)"
-          trap 'rm -rf "$work"' EXIT
+          # The containers are created to copy files out of the images and are
+          # never started.
+          boxes=()
+          trap 'rm -rf "${work:?}"; if [ "${#boxes[@]}" -gt 0 ]; then docker rm -f -v "${boxes[@]}"; fi' EXIT
           output="$RUNNER_TEMP/release-image-sboms"
           mkdir "$output"
           for family in toolchain integration; do
@@ -254,13 +259,21 @@ jobs:
               trivy image --input "$archive" --ignore-unfixed --skip-dirs /opt/go/mod --severity CRITICAL,HIGH --exit-code 1
             scripts/in-toolchain-image.sh "$TOOLCHAIN_IMAGE" \
               trivy image --input "$archive" --format cyclonedx > "$work/$family.json"
+            # Each GPL and LGPL component gets the address of its source, or
+            # the release stops here, before the push.
+            box="$(docker create "$id")"
+            boxes+=("$box")
+            docker cp "$box:/lib/apk/db/installed" "$work/$family.packages"
+            docker cp "$box:/etc/apk/repositories" "$work/$family.repositories"
+            python3 scripts/release-sbom.py image "$work/$family.json" \
+              "$work/$family.packages" "$work/$family.repositories" "$work/$family.sources.json"
             jq -e --arg id "$id" --arg commit "$APPROVED" '
               select(.bomFormat == "CycloneDX" and .metadata.component.type == "container")
               | .metadata.component.properties += [
                   {"name": "go-quicraft:image-id", "value": $id},
                   {"name": "go-quicraft:source-commit", "value": $commit}
                 ]
-              ' "$work/$family.json" > "$output/$family.cdx.json"
+              ' "$work/$family.sources.json" > "$output/$family.cdx.json"
             rm "$archive"
             case "$family" in
               toolchain) echo "TOOLCHAIN_IMAGE_ID=$id" >> "$GITHUB_ENV" ;;
@@ -426,7 +439,7 @@ jobs:
       # executable step between: it only covers the window it precedes.
       - name: Create GitHub Release
         # LOCAL (go-quicraft): softprops/action-gh-release v3.0.5 ahead of template ci-template v1.86.0, from Dependabot #1415; drop when an adoption reaches it.
-        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
           tag_name: ${{ github.ref_name }}
           name: v${{ needs.validate.outputs.version }}

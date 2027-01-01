@@ -12,13 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build fips
+package quicraft
 
-package seal
+import "testing"
 
-// softwareFallbackAlgorithm returns AES-256-GCM. A FIPS build has no
-// non-approved AEAD compiled in (see algorithm_chacha.go), so there is no
-// ChaCha20 fallback to take on a CPU without AES-NI: such a host runs the
-// software AES-GCM implementation, more slowly, rather than running an
-// algorithm this build is not permitted to execute.
-func softwareFallbackAlgorithm() SymmetricAlgorithm { return AlgAES256GCM }
+// TestNewMembership_IdentityMapsInitialized: the identity maps, like the
+// address maps, can be written to without a nil check.
+func TestNewMembership_IdentityMapsInitialized(t *testing.T) {
+	m := NewMembership()
+	if m.Identities == nil {
+		t.Error("Identities map is nil")
+	}
+	if m.RemovedIdentities == nil {
+		t.Error("RemovedIdentities map is nil")
+	}
+}

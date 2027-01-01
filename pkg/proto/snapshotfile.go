@@ -28,8 +28,8 @@ type SnapshotFile struct {
 	// Metadata is application-defined metadata for this file. After
 	// UnmarshalFrom, Metadata aliases the source buffer (zero-copy), like
 	// Entry.Cmd. The caller must copy if the data needs to outlive the
-	// buffer — on the receive path the buffer is pooled and is returned
-	// before the handler runs.
+	// buffer. On the receive path that is the chunk's own buffer, which is
+	// not pooled.
 	Metadata []byte
 }
 

@@ -319,7 +319,7 @@ func TestVotingMemberCapRejectsSixtyFifthVoter(t *testing.T) {
 	r := newTestRaftWithMembers(1, members)
 	r.becomeCandidate()
 	r.becomeLeader()
-	r.drainMessages()
+	commitOwnTermEntry(t, r)
 
 	if len(r.remotes)+1 != maxVotingMembers {
 		t.Fatalf("fixture: expected %d voting members, got %d",

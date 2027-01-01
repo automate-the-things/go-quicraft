@@ -80,8 +80,8 @@ func netFaultSnapshotReceived(from, to, stream uint64) {
 }
 
 // netFaultSnapshotDelivered tells the injector the receiver of the link
-// from->to completed the snapshot stream identified stream and is about to
-// hand it to the recovery path.
+// from->to completed the snapshot stream identified stream and its handler
+// accepted the snapshot.
 func netFaultSnapshotDelivered(from, to, stream uint64) {
 	netfault.SnapshotDelivered(from, to, stream)
 }

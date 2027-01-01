@@ -37,11 +37,12 @@ import (
 //
 // The snapshot tree is ORDERED by that name, not merely labelled by it:
 // engine.listSnapshotDirs parses "snapshot-<index>" and sorts ascending,
-// gcSnapshotDirs deletes everything but the last maxSnapshotsRetained, and
+// gcSnapshotDirs deletes everything but the last maxSnapshotsRetained and the
+// directories it is told to spare (the recorded one among them), and
 // latestSnapshotDir — the recovery fallback — takes the highest. A directory
 // named from a per-host import sequence number starting at 1 would land a
 // disaster-recovery restore onto a node that already had snapshots as the
-// OLDEST directory in the tree: first in line for GC, and never the one the
+// OLDEST directory in the tree: first in GC's removal window, and never the one the
 // recovery fallback picks, which would prefer a stale but higher-numbered
 // directory over the restore.
 //
@@ -99,7 +100,7 @@ func TestImportSnapshot_DirectoryOrdersByIndexAmongExistingSnapshots(t *testing.
 	// imported directory's own name included, whatever it turned out to be —
 	// so this asserts the ordering GC and the recovery fallback actually see.
 	//
-	// ImportSnapshot now runs snapshot GC once the artifact is recorded, and
+	// ImportSnapshot runs snapshot GC once the artifact is recorded, and
 	// the GC retains the last three directories — so the four here become
 	// three, with the OLDEST reclaimed. That the restore is not the one
 	// reclaimed is the property this test is about, and it is asserted

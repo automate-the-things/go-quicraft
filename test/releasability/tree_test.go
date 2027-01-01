@@ -29,8 +29,8 @@ import (
 // gitattributesEntries are the .gitattributes entries that keep the private
 // forge's own workflows and the private release trust anchor
 // (privateWorkflowFiles) out of every archive of the tree; nothing else is
-// export-ignored. dockerignoreEntries keep the agent files and those files out
-// of every image build context: an image runs the code, so it carries no
+// export-ignored. dockerignoreEntries keep the agent files, those files and
+// automerge.yml out of every image build context: an image runs the code, so it carries no
 // development tooling, published or not.
 var (
 	gitattributesEntries = []string{
@@ -83,8 +83,8 @@ func TestTheTrackedTreeIsPubliclyReleasable(t *testing.T) {
 	}
 }
 
-// TestThePlantedViolationIsCaught proves the gate above can fail. It plants one
-// value of each class, in the kinds of file this repository ships, scans them
+// TestThePlantedViolationIsCaught proves the gate above can fail. It plants at
+// least one value of each class, in the kinds of file this repository ships, scans them
 // under the real allow-list, and asserts every class comes back.
 func TestThePlantedViolationIsCaught(t *testing.T) {
 	planted := map[string]string{
@@ -149,7 +149,7 @@ func TestTheAllowListDoesNotReachTheValuesThisChangeRemoved(t *testing.T) {
 	}
 }
 
-// agentFilesAndWorkflows are the tracked agent file and CI workflows this repository publishes.
+// agentFilesAndWorkflows are the tracked agent file and some of the CI workflows this repository publishes.
 var agentFilesAndWorkflows = []string{
 	".serena/project.yml",
 	".github/workflows/batch.yml",

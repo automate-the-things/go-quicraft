@@ -1,6 +1,6 @@
 # Wire Protocol — Architecture
 
-> **Status: NORMATIVE** · Scope: go-quicraft `pkg/proto` · Last verified: 2026-12-23
+> **Status: NORMATIVE** · Scope: go-quicraft `pkg/proto` · Last verified: 2026-12-27
 > Conflicts with this document are defects. Fix them here first.
 
 ## The problem
@@ -74,7 +74,7 @@ stated here rather than left in a code comment.
 
 | Namespace | Constant | Stamped into | Lifetime of the bytes |
 |---|---|---|---|
-| **Transport-scoped** | `WireVersion` | `MessageBatch.BinVer`, `SnapshotChunk.BinVer`, mirrored by the frame header byte in the transport | both ends are live processes; a mismatch costs one rejected connection and nothing durable |
+| **Transport-scoped** | `WireVersion` | `MessageBatch.BinVer`, `SnapshotChunk.BinVer` | both ends are live processes; a mismatch costs one rejected connection and nothing durable |
 | **Persisted-scoped** | `membershipFormatVersion` | the leading byte of every `Membership` section, including the `Cmd` of the `EntryInitialMembership` entry at log index 1 (stored in the WAL) and the header of an exported snapshot artifact | outlives the process, and the binary, that wrote it |
 
 Both are `1` today and **must not be derived from each other**. `Membership` is

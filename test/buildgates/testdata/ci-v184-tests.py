@@ -130,7 +130,9 @@ def scenario(files, event="pull_request", full="false", queue="true", code=r"\.g
         out = os.path.join(d, "out")
         env = dict(os.environ, BASE=("0" * 40 if bad_base else base), HEAD=head, EVENT=event,
                    CI_FULL_LABEL=full, MERGE_QUEUE=queue, GITHUB_OUTPUT=out, CODE_PATTERN=code,
-                   DOCS_ONLY_PATTERN=r"(\.md$|^docs/)", DOCS_TESTED_PATTERN=r"^docs/tested/", LINT_GATES_PATTERN=r"^scripts/",
+                   DOCS_ONLY_PATTERN=r"\.(md|txt|png|jpe?g|gif|webp|avif|bmp|ico|tiff?)$",
+                   DOCS_ONLY_EXCLUDE=r"^\.github/|(^|/)\.claude/|(^|/)testdata/|(^|/)(CLAUDE|CLAUDE\.local|AGENTS|SKILL)\.md$|(^|/)(CMakeLists|requirements)\.txt$",
+                   DOCS_TESTED_PATTERN=r"^docs/tested/", LINT_GATES_PATTERN=r"^scripts/",
                    INTEGRATION_PATTERN=integ)
         r = subprocess.run(["bash", "-e", "-c", DIFF], cwd=d, env=env, capture_output=True, text=True)
         o = dict(l.split("=", 1) for l in open(out).read().split()) if os.path.exists(out) else {}

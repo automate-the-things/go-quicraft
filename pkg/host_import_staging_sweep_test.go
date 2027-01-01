@@ -35,9 +35,10 @@ import (
 // and earlier builds did so with one too, re-encrypting afterwards. A process
 // killed during the import leaves the state machine in the staging directory.
 //
-// Only a dedicated sweep reclaims it. Every other sweep and every scan on the
-// host enumerates through engine.listSnapshotDirs, which skips any name without
-// the "snapshot-" prefix — the property that deliberately hides a half-written
+// Only a dedicated sweep reclaims it. The receive and save staging sweeps match
+// only their own prefixes, and every scan on the host enumerates through
+// engine.listSnapshotDirs, which skips any name without the "snapshot-" prefix —
+// the property that deliberately hides a half-written
 // import from snapshot GC, from the recovery fallback and from the DEK
 // purge-floor scan. Without the sweep the staging name would convert a
 // plaintext exposure that GC would eventually have reclaimed (a partial write under an index-named directory is

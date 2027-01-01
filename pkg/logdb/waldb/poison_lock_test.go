@@ -196,16 +196,16 @@ func (f *heldSyncFile) Sync() error {
 	return f.fs.err
 }
 
+// queuedWait bounds how long the held poison step waits for a queued
+// retirement that, with the fix, cannot run until the step returns.
+const queuedWait = 500 * time.Millisecond
+
 // TestRetirementQueuedBehindDirSyncFailure covers a second retirement, of a
 // replica on another shard, that waits for the registry lock while the first
 // retirement's directory fsync fails after its rename. The first must poison
 // the DB before it releases the lock: otherwise the second passes its gate
 // and rewrites the registry from the in-memory set, which lacks the first
 // retirement, and a reopen no longer finds the first replica retired.
-// queuedWait bounds how long the held poison step waits for a queued
-// retirement that, with the fix, cannot run until the step returns.
-const queuedWait = 500 * time.Millisecond
-
 func TestRetirementQueuedBehindDirSyncFailure(t *testing.T) {
 	dir := t.TempDir()
 	hfs := &heldDirSyncFS{FS: defaultFS(), entered: make(chan struct{}), release: make(chan struct{}), err: errors.New("injected directory fsync failure")}

@@ -158,8 +158,9 @@ func TestDiagRaftState_ReportsUnreadableLogDenials(t *testing.T) {
 // unelectable state.
 //
 // selfRemoved makes startElection return immediately, and nothing this replica
-// does can clear it — only a config change that re-adds it, applied from a
-// leader it may never hear from. That is a terminal condition, and it is
+// does can clear it — only a configuration that lists it, from a committed
+// config change or a leader's snapshot, and neither may ever arrive.
+// That is a terminal condition, and it is
 // EXPECTED for a replica that was just removed but a serious fault for one
 // that was not (an empty or truncated membership restored from a damaged
 // snapshot). Only an operator can tell those apart, and Debug-level logging

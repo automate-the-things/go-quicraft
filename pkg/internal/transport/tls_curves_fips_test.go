@@ -23,8 +23,9 @@ import (
 	"testing"
 )
 
-// otherBuildCurves is the list a standard build offers, pinned literally in
-// tls_curves_nofips_test.go's assertHandshakeCurves.
+// otherBuildCurves is the list a standard build offers.
+// tls_curves_nofips_test.go's assertHandshakeCurves pins its first group and
+// the presence of SecP256r1MLKEM768 and P-256, not the whole list.
 var otherBuildCurves = []tls.CurveID{
 	tls.X25519MLKEM768,
 	tls.SecP256r1MLKEM768,
