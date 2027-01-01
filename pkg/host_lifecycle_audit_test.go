@@ -21,6 +21,7 @@ import (
 	"os"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -192,6 +193,67 @@ func waitForGoroutineIn(timeout time.Duration, frames ...string) error {
 				" after " + timeout.String())
 		}
 		time.Sleep(time.Millisecond)
+	}
+}
+
+// parkOnMutex waits for mu below depth more frames of its own, which makes its
+// entry in the goroutine dump long.
+func parkOnMutex(mu *sync.Mutex, depth int) {
+	if depth > 0 {
+		parkOnMutex(mu, depth-1)
+		return
+	}
+	mu.Lock()
+	defer mu.Unlock()
+}
+
+// TestWaitForGoroutine_FindsTheLastOfALongDump: a host starts workers by the
+// number of CPUs, so the goroutine dump of a few hosts on a large machine is
+// longer than 1 MiB. Both waits find a goroutine that stands beyond that.
+func TestWaitForGoroutine_FindsTheLastOfALongDump(t *testing.T) {
+	const goroutines, depth, long = 400, 40, 1 << 20
+	var mu sync.Mutex
+	var parked sync.WaitGroup
+	mu.Lock()
+	defer parked.Wait()
+	defer mu.Unlock()
+	for range goroutines {
+		parked.Go(func() { parkOnMutex(&mu, depth) })
+	}
+
+	// The last goroutine of the dump, once every one of them is parked.
+	var header string
+	var at int
+	buf := make([]byte, 32*long)
+	if !waitUntil(contextCancelBound, func() bool {
+		dump := string(buf[:runtime.Stack(buf, true)])
+		waiting := 0
+		for start, next := 0, 0; start < len(dump); start = next {
+			next = len(dump)
+			if i := strings.Index(dump[start:], "\n\n"); i >= 0 {
+				next = start + i + 2
+			}
+			g := dump[start:next]
+			if strings.Contains(g, "parkOnMutex(") && strings.Contains(g, "sync.(*Mutex).Lock") {
+				waiting++
+				at = start
+				header = g[:strings.Index(g, "[")+1]
+			}
+		}
+		return waiting == goroutines
+	}) {
+		t.Fatalf("not every one of %d goroutines waits for the mutex", goroutines)
+	}
+	if at <= long {
+		t.Fatalf("the goroutine stands at byte %d of the dump, want it beyond %d", at, long)
+	}
+
+	// It is parked already, so one look has to be enough.
+	if err := waitForGoroutineIn(0, header, "parkOnMutex("); err != nil {
+		t.Errorf("waitForGoroutineIn: %v", err)
+	}
+	if err := waitForGoroutineBlockedOnMutex(0, header, "parkOnMutex("); err != nil {
+		t.Errorf("waitForGoroutineBlockedOnMutex: %v", err)
 	}
 }
 
