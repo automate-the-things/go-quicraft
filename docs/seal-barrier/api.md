@@ -188,7 +188,7 @@ func (b *Barrier) DeregisterInFlightEpoch(epoch uint64)
 | `Rotate` errors | `ErrBarrierSealed`, `ErrBarrierSuperseded`, `ErrHardwareMode`, `ErrNilSealedData`, `ErrNoStatePersister`, `ErrEpochExhausted` (the epoch is already the largest a `uint64` holds; nothing is derived or persisted), `ErrKnownEpochsExhausted` (the barrier tracks `MaxKnownEpochs` epochs; purge first), then a root-key open error, `*KeyDerivationError` or the `AEADProvider`'s own error (building the new epoch's cipher), `*Error{Strategy:"rotate"}` (sealing the new DEK), the error of a state MAC computation that failed and `*StatePersistError{Op:"rotate"}`, in that order; last, once the rotation stands, the error of `VerifiedEpochHook`, wrapped. When a tracker panics after the commit, `Rotate` does not return: the hook is told the epoch and the panic continues |
 | `RotateTo` input | `name`: the AEAD of the next epoch, as `SymmetricAlgorithm.String` returns it, e.g. `AES-128-GCM`. With the name of the current AEAD it is `Rotate` |
 | `RotateTo` response | that of `Rotate` |
-| `RotateTo` errors | first `ErrUnsupportedAlgorithm` (the build has no such AEAD) or `ErrAlgorithmNotFIPSApproved` (FIPS mode does not allow it), on a sealed barrier too; then those of `Rotate` |
+| `RotateTo` errors | first `ErrUnsupportedAlgorithm` (the build has no such AEAD) or `ErrAlgorithmNotFIPSApproved` (FIPS mode does not allow it), on a sealed barrier too; then those of `Rotate`, and right before its root-key open error `ErrInvalidSealedParameters` (the sealed root key records no algorithm and `name` is not the current AEAD; nothing is derived or persisted) |
 | `PurgeEpochsBefore` response | the number of epochs dropped |
 | `PurgeEpochsBefore` errors | `ErrBarrierSealed`, `ErrBarrierSuperseded`, `ErrHardwareMode`, `ErrPurgeCurrentEpoch` (`minEpoch` above the current epoch), then, only when something would be purged, `ErrNilSealedData`, `ErrNoStatePersister`, a root-key open error, the error of a state MAC computation that failed and `*StatePersistError{Op:"purge"}` |
 | Permission | none |
@@ -198,6 +198,11 @@ readable under its own AEAD, `Algorithm()` returns the new one, and
 `Config().Algorithm` returns it too if it was set. `quicraft.Barrier` and `Host`
 have no `RotateTo`: call it on the `*seal.Barrier`. See
 [Move to another AEAD](user.md#move-to-another-aead).
+
+A sealed root key that records no algorithm, an `HKDFV2` one with an `Algorithm`
+of 0, has no place for a second AEAD. `RotateTo` another one is refused until the
+algorithm is recorded ([how](user.md#record-the-algorithm-first)). `Rotate`, every
+automatic rotation and `RotateTo` with the current name go on.
 
 `PurgeEpochsBefore` never drops the current
 epoch or an epoch with a non-zero in-flight refcount, and returns `(0, nil)`
@@ -313,7 +318,7 @@ Both functions refuse a blob of either version that names an epoch 0 in
 
 The barrier's algorithms for an epoch are those of the cipher it keeps for it,
 also when a live reload left the epoch out of its record. An epoch above the
-current one has those of the record's last entry, as a rotation gives it. For any
+current one has those of the record's last entry, as `Rotate` gives it. For any
 other epoch the barrier has neither a record nor a cipher, and
 `StampSealedStateMAC` refuses a blob that names one with
 `ErrInvalidSealedParameters`.
@@ -558,7 +563,7 @@ XChaCha20-Poly1305 with `ErrAlgorithmNotFIPSApproved`, and a FIPS build with
   first unseal with a `StatePersister` writes the blob as `HKDFV3` when the
   strategy gives the barrier a software epoch key and the blob records an
   `Algorithm`. A blob with an `Algorithm` of 0 keeps its form and its 0, also
-  through a rotation and a purge. A delegated barrier leaves the form as it is,
+  through a rotation and a purge, and refuses `RotateTo` another AEAD. A delegated barrier leaves the form as it is,
   and the marker of the strategy `none` is always `HKDFV2`. Once a barrier has
   written `HKDFV3`, a live reload of the same load generation in the earlier form
   does not take it back. Every other
