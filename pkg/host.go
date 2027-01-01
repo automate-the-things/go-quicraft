@@ -480,7 +480,7 @@ func (s *noopSender) SendSnapshot(_ proto.Message) {}
 var _ engine.MessageSender = (*noopSender)(nil)
 
 // snapshotChunkSize is the byte size of each chunk when splitting a
-// snapshot file for transport, unless a send rate asks for smaller ones
+// snapshot file for transport, unless a send rate asks for other ones
 // (transport.QUICTransport.SnapshotSendChunkSize). Matches dragonboat's
 // default of 2MB.
 const snapshotChunkSize = config.MaxSnapshotSendChunkSize
@@ -1254,8 +1254,9 @@ func (s *transportSender) doSendSnapshot(msg proto.Message, src *verifiedSnapsho
 	// For a plaintext artifact source IS src, so the check src.Verify makes
 	// runs over the bytes being streamed. For a decrypted one it was already
 	// made, and repeating it before the last chunk costs a comparison.
-	meta, producer := outboundSnapshot(source, msg, uint64(s.transport.SnapshotSendChunkSize()), src.Verify)
-	if err := s.transport.SendSnapshotStreaming(meta, producer); err != nil {
+	repeated := emptySnapshotChunk(msg, &msg.Snapshot)
+	meta, producer := outboundSnapshot(source, msg, uint64(s.transport.SnapshotSendChunkSize(&repeated)), src.Verify)
+	if err := s.transport.SendSnapshotStreamingOf(meta, &repeated, producer); err != nil {
 		s.logger.Warn("snapshot send failed",
 			"shard", msg.ShardID,
 			"to", msg.To,

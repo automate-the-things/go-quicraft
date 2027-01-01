@@ -53,16 +53,19 @@ const (
 	MinMaxSnapshotReceiveRate int64 = 64 * 1024 // 64 KB/s
 
 	// MaxConcurrentSnapshotSends is how many snapshot transfers of one host
-	// run at once when MaxSnapshotSendRate is set. They share the rate evenly,
-	// so each has at least this fraction of it. A further transfer waits for
-	// its turn before it opens its stream. With no rate set there is no such
-	// limit.
+	// run at once, at most, when MaxSnapshotSendRate is set. They share the
+	// rate evenly. Each of their frames has this many seconds, so fewer run
+	// at once when the frames are larger than the rate passes in one second. A
+	// further transfer waits for its turn before it opens its stream. With no
+	// rate set there is no such limit.
 	MaxConcurrentSnapshotSends = 8
 
-	// MinSnapshotSendChunkSize and MaxSnapshotSendChunkSize bound the data
-	// one snapshot chunk carries when MaxSnapshotSendRate is set: between
-	// them a chunk is what the rate passes in one second. With no rate set
-	// every chunk but the last carries MaxSnapshotSendChunkSize.
+	// MinSnapshotSendChunkSize and MaxSnapshotSendChunkSize bound the frame
+	// of one snapshot chunk when MaxSnapshotSendRate is set: between them it
+	// is what the rate passes in one second. Every chunk repeats the path and
+	// the membership of the snapshot, and a frame is at least twice as large
+	// as these. With no rate set the data of every chunk but the last is
+	// MaxSnapshotSendChunkSize.
 	MinSnapshotSendChunkSize = 64 * 1024       // 64 KB
 	MaxSnapshotSendChunkSize = 2 * 1024 * 1024 // 2 MB
 
@@ -215,10 +218,16 @@ type TransportConfig struct {
 
 	// MaxSnapshotSendRate is what this host sends in snapshots, in bytes per
 	// second, over all transfers that run at once. The transfers share it
-	// evenly. At most MaxConcurrentSnapshotSends run at once; a further one
-	// waits for its turn. Votes, heartbeats and log entries are neither
-	// counted nor delayed. Zero, the default, is no limit. A rate must be at
-	// least MinMaxSnapshotReceiveRate (64 KB/s).
+	// evenly. At most MaxConcurrentSnapshotSends run at once, and fewer with
+	// a large membership; a further one waits for its turn. Votes, heartbeats
+	// and log entries are neither counted nor delayed. Zero, the default, is
+	// no limit. A rate must be at least MinMaxSnapshotReceiveRate (64 KB/s).
+	//
+	// Every chunk repeats the path and the membership of the snapshot. A
+	// snapshot for which these are so large that the rate does not pass one
+	// frame in eight seconds is not sent; the log names the rate it needs. At
+	// 64 KB/s that is more than 256 KiB, about 1000 members with addresses of
+	// 256 bytes.
 	//
 	// Set it only when every host that receives snapshots from this one runs
 	// a release that has this field: an older receiver allows a transfer less
@@ -483,7 +492,7 @@ func (tc *TransportConfig) validateLimits() error {
 		return newValidationError("TransportConfig.MaxSnapshotSendRate",
 			"must be >= 0")
 	}
-	// Below the least rate a chunk takes longer than its receiver waits for
+	// Below the least rate a frame takes longer than its receiver waits for
 	// it when MaxConcurrentSnapshotSends transfers share the rate, so no
 	// snapshot would ever arrive.
 	if tc.MaxSnapshotSendRate > 0 && tc.MaxSnapshotSendRate < MinMaxSnapshotReceiveRate {

@@ -858,6 +858,35 @@ func (e *SnapshotProgressStalledError) Is(target error) bool {
 	return target == ErrSnapshotProgressStalled
 }
 
+// ErrSnapshotSendRateTooLow is the sentinel for SnapshotSendRateTooLowError.
+var ErrSnapshotSendRateTooLow = errors.New("transport: snapshot send rate too low")
+
+// SnapshotSendRateTooLowError reports a snapshot that was not sent because
+// Config.MaxSnapshotSendRate, Rate here, cannot pass one frame of it before the
+// receiver gives the transfer up, even with no other transfer. Every frame
+// repeats the path and the membership of the snapshot, so a large membership
+// makes the frame large. NeededRate is the least rate, in bytes per second,
+// that sends this snapshot. ReplicaID is the receiving replica.
+type SnapshotSendRateTooLowError struct {
+	ShardID    uint64
+	ReplicaID  uint64
+	FrameBytes int64
+	Rate       int64
+	NeededRate int64
+}
+
+// Error returns a human-readable description with the rate that is needed.
+func (e *SnapshotSendRateTooLowError) Error() string {
+	return fmt.Sprintf(
+		"transport: snapshot of shard %d for replica %d not sent: MaxSnapshotSendRate %d B/s is too low for its frames of %d bytes, set at least %d B/s",
+		e.ShardID, e.ReplicaID, e.Rate, e.FrameBytes, e.NeededRate)
+}
+
+// Is reports whether target matches the sentinel ErrSnapshotSendRateTooLow.
+func (e *SnapshotSendRateTooLowError) Is(target error) bool {
+	return target == ErrSnapshotSendRateTooLow
+}
+
 // SnapshotZeroLengthFrameFloodError reports an inbound snapshot stream that
 // emitted a run of zero-length chunk frames.
 type SnapshotZeroLengthFrameFloodError struct {

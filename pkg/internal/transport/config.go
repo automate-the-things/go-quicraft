@@ -146,6 +146,11 @@ const (
 	// bound to a node identity other than the one the peer connected at its
 	// routed address presents (Config.ReplicaIdentity).
 	dropReasonIdentityMismatch = "identity_mismatch"
+
+	// dropReasonSnapshotSendRate is a snapshot that was not sent because one
+	// frame of it takes longer than a receiver waits at
+	// Config.MaxSnapshotSendRate (SnapshotSendRateTooLowError).
+	dropReasonSnapshotSendRate = "snapshot_send_rate"
 )
 
 // Default configuration values for QUICTransport.
