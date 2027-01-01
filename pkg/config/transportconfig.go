@@ -251,9 +251,11 @@ type TransportConfig struct {
 	// up; the receiver logs "per-peer receive memory budget exhausted". Size
 	// the budget to at least the largest snapshot (Config.MaxSnapshotSize,
 	// 4 GiB by default) times n/ceil(n/2), about twice the largest snapshot,
-	// plus what the file path and the membership in each of its files take. The
-	// fixed record of each chunk does not count against the budget but against
-	// an allowance on top, one sixty-fourth of it.
+	// plus what the file path and the membership in each of its files take.
+	//
+	// The fixed record of each chunk and one frame buffer for each transfer
+	// count against an allowance on top of the budget: one sixty-fourth of it,
+	// and 512 KiB for each of MaxConcurrentSnapshotReceives.
 	//
 	// 0 uses the default. A value above 0 must be at least the memory one
 	// largest legal chunk needs (proto.MaxSnapshotChunkDataLen, 8 MiB, plus

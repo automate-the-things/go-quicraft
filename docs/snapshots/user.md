@@ -338,10 +338,10 @@ With a rate set:
   Each frame gets through in eight seconds, so with a membership large enough to
   need larger frames fewer run at once, down to one. A further transfer waits,
   and the waiting ones get their turn in the order they came.
-- **A snapshot the rate is too low for is not sent.** Even with no other transfer, one
-  of its frames would take longer than eight seconds. At the least rate that is a
-  path and membership of more than 256 KiB, hundreds of members with the longest
-  addresses. The log then has a `SnapshotSendRateTooLowError` that names
+- **A snapshot the rate is too low for is not sent.** Even with no other transfer,
+  one of its frames would take longer than eight seconds. At the least rate that
+  is a path and membership of more than 256 KiB, hundreds of members with the
+  longest addresses. The log then has a `SnapshotSendRateTooLowError` that names
   the rate to set, and the dropped-messages metric counts it with the reason
   `snapshot_send_rate`. Nothing is lost: the follower gets its snapshot once the
   rate is high enough.
@@ -351,13 +351,14 @@ when a chunk takes longer than 30 seconds, when the transfer, after its first
 minute, moved less than 4 KB/s on average over the last minute, or when it
 passes its limit. The limit is the time the declared chunks take at the
 receiver's own `MaxSnapshotReceiveRate` times 16, between 5 minutes and an hour,
-or 16 seconds for each declared chunk when that is longer. A host at the least rate keeps within all three.
+or 16 seconds for each declared chunk when that is longer. A host at the least
+rate keeps within all three.
 
 Older releases do not have the limit of 16 seconds for each chunk and end a slow
 transfer too early. They also count more of every small chunk against their
 memory, and refuse a large snapshot sooner. So first upgrade every host that
-receives snapshots, and only then give a host that sends to them a rate. After that the hosts can take the
-setting one after another, in any order.
+receives snapshots, and only then give a host that sends to them a rate. After
+that the hosts can take the setting one after another, in any order.
 
 A whole snapshot transfer is held in memory while it is received. With
 n = `MaxConcurrentSnapshotReceives`, one sending host may use ceil(n/2) of the
