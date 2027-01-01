@@ -481,7 +481,8 @@ that differs from the record is refused by `SetSealedRootKey` with
 `*AlgorithmMismatchError` naming both. A zero `SealedRootKey.Algorithm` means
 "unrecorded": an `HKDFV2` blob loads under the configured algorithm, and is
 refused with `ErrUnsupportedAlgorithm` when none is configured. An `HKDFV3` blob
-is refused, because its record names an algorithm.
+is refused, because its record names an algorithm. `StampSealedStateMAC` writes
+the barrier's algorithm into an `HKDFV2` blob that records none.
 
 The marker of the strategy `none` never records an algorithm and is the one
 exception: it loads with none configured. `SealedRootKey.Strategy` is not
@@ -629,7 +630,7 @@ The primary defence is the KDF's cost, not the backoff.
 | `ErrEpochExhausted` (wrapped) | `Rotate` at epoch `math.MaxUint64`, the largest one: there is no next epoch, and the barrier keeps the one it has |
 | `ErrLiveReloadKeyChange` | `SetSealedRootKey` on an unsealed barrier with a blob its loaded root key does not verify, or one that changes `Epoch`, `Salt` or the algorithms of an epoch whose cipher the barrier holds and the blob still names; seal the barrier first |
 | `ErrUnsupportedHKDFVersion` | blob names a form this build does not read: neither `HKDFV2` nor `HKDFV3` |
-| `ErrInvalidSealedParameters` | the record of algorithms is missing, is in a blob whose version or strategy has none, or does not fit the blob's epochs or `Algorithm`; also from the two stamp functions, and from `StampSealedStateMAC` for a blob of either version that describes an epoch otherwise than the barrier |
+| `ErrInvalidSealedParameters` | the record of algorithms is missing, is in a blob whose version or strategy has none, or does not fit the blob's epochs or `Algorithm`; also from the two stamp functions, and from `StampSealedStateMAC` for a blob of either version that describes an epoch otherwise than the barrier, or names one for which the barrier has neither a record nor a cipher |
 | `*UnsupportedParameterError` | the record names an AEAD, KDF or MAC the build does not have; `Kind` is `aead`, `kdf` or `mac`. Matches `ErrUnsupportedAlgorithm` |
 | `ErrInvocationLimitExceeded` | SP 800-38D budget reached for the epoch |
 | `ErrNonceReuse` | tracker has already recorded this nonce for the epoch |

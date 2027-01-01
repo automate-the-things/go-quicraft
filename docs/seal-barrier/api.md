@@ -287,12 +287,21 @@ not name last, is `ErrInvalidSealedParameters` too. For an `HKDFV3` blob without
 `StampSealedStateMAC` fills in the barrier's own, for the epochs in
 `sealed.KnownEpochs`, and refuses `Parameters` that differ from them with
 `ErrInvalidSealedParameters`. An `HKDFV2` blob means its `Algorithm` for every
-epoch in `KnownEpochs`, or the barrier's current one when it names none;
-`StampSealedStateMAC` refuses it with the same error when the barrier has other
-algorithms for one of them. `StampSealedStateMACWithRootKey` has no barrier to
-ask: it refuses an `HKDFV3` blob without `Parameters` with
-`ErrInvalidSealedParameters` and does not compare an `HKDFV2` one. A refused
-blob is not changed.
+epoch in `KnownEpochs`; `StampSealedStateMAC` writes the barrier's current one
+into a blob whose `Algorithm` is 0, and refuses the blob with the same error when
+the barrier has other algorithms for one of its epochs.
+
+The barrier's algorithms for an epoch are those of the cipher it keeps for it,
+also when a live reload left the epoch out of its record. An epoch above the
+current one has those of the record's last entry, as a rotation gives it. For any
+other epoch the barrier has neither a record nor a cipher, and
+`StampSealedStateMAC` refuses a blob that names one with
+`ErrInvalidSealedParameters`.
+
+`StampSealedStateMACWithRootKey` has no barrier to ask: it refuses an `HKDFV3`
+blob without `Parameters` with `ErrInvalidSealedParameters`, and neither compares
+an `HKDFV2` blob nor fills in its `Algorithm`. Neither function changes a blob it
+refuses.
 
 `RootKey`, `RootKeyProtected` and `StampSealedStateMAC` open the sealed root key,
 and `ctx` bounds that open: go-enclave hands
