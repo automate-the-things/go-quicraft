@@ -3151,7 +3151,7 @@ func checkBudgetRestored(t *testing.T, sr *snapshotReceiver) {
 	if got := sr.AvailableMemory(); got != sr.maxMemory {
 		t.Errorf("%d bytes of the budget are left after the transfer, want %d", got, sr.maxMemory)
 	}
-	if got := sr.recordsUsed.Load() + sr.buffersUsed.Load(); got != 0 {
+	if got := sr.recordsUsed.Load(); got != 0 {
 		t.Errorf("the allowance still holds %d bytes after the transfer", got)
 	}
 	if len(sr.peerUse) != 0 {
@@ -3206,8 +3206,8 @@ func TestSnapshotReceive_ChangedMembershipIsMalformed(t *testing.T) {
 					}
 				}
 				<-x.link.gone
-				if x.rejected == nil || x.handler.snapshotCount.Load() != 0 {
-					t.Errorf("a snapshot with two memberships was received")
+				if !errors.Is(x.rejected, proto.ErrSnapshotMembershipChanged) || x.handler.snapshotCount.Load() != 0 {
+					t.Errorf("the transfer ended with %v, want %v", x.rejected, proto.ErrSnapshotMembershipChanged)
 				}
 				if got := rec.rejects(); len(got) != 1 || got[0].reason != string(snapshotRejectMalformed) {
 					t.Errorf("the transfer was counted as %+v, want one %q", got, snapshotRejectMalformed)
@@ -3460,24 +3460,23 @@ func TestSnapshotReceive_SmallChunksFitTheSameBudget(t *testing.T) {
 }
 
 // TestSnapshotReceive_RepeatedFieldsAreKeptOnce receives a snapshot of three
-// files of three chunks: the second differs from the first in its path only,
-// the third from the second in its membership only. Every chunk arrives with the path, the membership and
-// the data it was sent with, and the chunks of a file hold one path between
-// them and nothing but their own data.
+// files of three chunks with a path each. Every chunk arrives with the path, the
+// membership and the data it was sent with, and the chunks of a file hold one
+// path between them, those of the snapshot one membership, and nothing else but
+// their own data.
 func TestSnapshotReceive_RepeatedFieldsAreKeptOnce(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		sr := defaultSnapshotReceiver(t)
 		const chunkSize, perFile = 1000, 3
 		x := newTestTransfer(1, 3*perFile*chunkSize, chunkSize)
-		file := func(i uint64) (string, proto.Membership) {
-			n := i / perFile
-			return fmt.Sprintf("/snapshots/file-%d", min(n, 1)), testMembership(max(n, 1))
-		}
+		x.members = testMembership(1)
+		path := func(i uint64) string { return fmt.Sprintf("/snapshots/file-%d", i/perFile) }
 		data := func(i uint64) []byte { return bytes.Repeat([]byte{byte(i + 1)}, chunkSize) }
 		go x.receive(sr)
 		for i := range x.header.ChunkCount {
-			x.filepath, x.members = file(i)
-			if !x.link.send(x.frameOf(t, i, data(i))) {
+			c := x.chunk(i, data(i))
+			c.Filepath, c.FileChunkID, c.FileChunkCount = path(i), i%perFile, perFile
+			if !x.link.send(frameOfChunk(t, &c)) {
 				break
 			}
 		}
@@ -3490,12 +3489,15 @@ func TestSnapshotReceive_RepeatedFieldsAreKeptOnce(t *testing.T) {
 		chunks := x.handler.snapshots[0]
 		for i := range chunks {
 			c := &chunks[i]
-			path, members := file(uint64(i))
-			if c.ChunkID != uint64(i) || c.ChunkSize != chunkSize || c.Filepath != path ||
-				!reflect.DeepEqual(c.Membership.Addresses, members.Addresses) ||
-				!reflect.DeepEqual(c.Membership.Identities, members.Identities) ||
-				c.Membership.ConfigChangeID != members.ConfigChangeID || !bytes.Equal(c.Data, data(uint64(i))) {
+			if c.ChunkID != uint64(i) || c.ChunkSize != chunkSize || c.Filepath != path(uint64(i)) ||
+				c.FileChunkID != uint64(i%perFile) || !bytes.Equal(c.Data, data(uint64(i))) ||
+				!reflect.DeepEqual(c.Membership.Addresses, x.members.Addresses) ||
+				!reflect.DeepEqual(c.Membership.Identities, x.members.Identities) ||
+				c.Membership.ConfigChangeID != x.members.ConfigChangeID {
 				t.Errorf("chunk %d did not arrive as it was sent: %+v", i, c)
+			}
+			if reflect.ValueOf(c.Membership.Addresses).Pointer() != reflect.ValueOf(chunks[0].Membership.Addresses).Pointer() {
+				t.Errorf("chunk %d holds a membership of its own", i)
 			}
 			if i%perFile == 0 {
 				continue
@@ -3524,11 +3526,11 @@ func memoryCount() (inUse, allocated int64) {
 	return int64(m.HeapAlloc), int64(m.TotalAlloc)
 }
 
-// chargedMemory is what every transfer of sr has charged, to the budget and to
-// the allowance for buffers. The records are left out: they are charged for a
-// slice that is made before the first chunk comes.
+// chargedMemory is what every transfer of sr has charged to the budget. The
+// records are left out: they are charged for a slice that is made before the
+// first chunk comes.
 func chargedMemory(sr *snapshotReceiver) int64 {
-	return sr.maxMemory - sr.AvailableMemory() + sr.buffersUsed.Load()
+	return sr.maxMemory - sr.AvailableMemory()
 }
 
 // TestSnapshotReceive_DataKeepsNoFrame receives frames with 64 KiB, 1 MiB and
@@ -3585,76 +3587,103 @@ func TestSnapshotReceive_DataKeepsNoFrame(t *testing.T) {
 	})
 }
 
-// TestSnapshotReceive_BuffersStayInTheAllowance fills every receive slot with
-// transfers that repeat a large membership in every chunk. Wherever the frames
-// are cut, the memory in use is covered by what is charged, and that stays in
-// the budget and the allowance. Only a membership that needs a buffer of more
-// than 512 KiB takes some of it from the budget, until the transfer ends.
-func TestSnapshotReceive_BuffersStayInTheAllowance(t *testing.T) {
-	const slots, budget, chunks, data = 4, 32 << 20, 3, 64 << 10
-	for members, overflows := range map[int]bool{400: false, 3000: true} {
-		t.Run(fmt.Sprintf("%d members", members), func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				handler := newTestHandler()
-				sr := newSnapshotReceiver(slots, budget, 0, 0, handler)
-				transfers := make([]*testTransfer, slots)
-				frames := make([][]sentChunk, slots)
-				membership := longMembership(members)
-				for i := range transfers {
-					x := newTestTransfer(uint64(i+1), chunks*data, data)
-					x.members = membership
-					for c := range uint64(chunks) {
-						frames[i] = append(frames[i], x.frame(t, c))
+// membershipEntryBytes is what an entry of a decoded membership takes at most
+// beyond its encoded length.
+const membershipEntryBytes = (proto.SnapshotChunkReserveBytes - proto.SnapshotChunkWindowBytes) /
+	(6 * proto.MaxMembershipEntries)
+
+// TestSnapshotReceive_MemoryStaysInTheSum fills every receive slot with
+// transfers of 400 members with long addresses. Wherever the frames are cut, the
+// memory in use is what is charged, and for each slot a window and the decoded
+// membership. So it is within the budget, the allowance and the reserves.
+func TestSnapshotReceive_MemoryStaysInTheSum(t *testing.T) {
+	const slots, budget, chunks, data, members = 4, 32 << 20, 3, 64 << 10, 400
+	synctest.Test(t, func(t *testing.T) {
+		handler := newTestHandler()
+		sr := newSnapshotReceiver(slots, budget, 0, 0, handler)
+		transfers := make([]*testTransfer, slots)
+		frames := make([][]sentChunk, slots)
+		for i := range transfers {
+			x := newTestTransfer(uint64(i+1), chunks*data, data)
+			x.members = longMembership(members)
+			for c := range uint64(chunks) {
+				frames[i] = append(frames[i], x.frame(t, c))
+			}
+			transfers[i] = x
+		}
+		front := len(frames[0][0]) - data - FrameHeaderSize
+		base, _ := memoryCount()
+		for i, x := range transfers {
+			go x.receiveFrom(sr, fmt.Sprintf("peer-%d", i%2))
+		}
+		for c := range chunks {
+			cuts := []int{0, 1000, front / 3, front - 1, front + data/2, len(frames[0][c])}
+			for k := 1; k < len(cuts); k++ {
+				for i, x := range transfers {
+					if !x.link.send(frames[i][c][cuts[k-1]:cuts[k]]) {
+						t.Fatalf("transfer %d ended at chunk %d", i, c)
 					}
-					transfers[i] = x
-					go x.receiveFrom(sr, fmt.Sprintf("peer-%d", i%2))
 				}
-				front := int64(len(frames[0][0]) - data - FrameHeaderSize)
 				synctest.Wait()
-				base, _ := memoryCount()
-				for c := range chunks {
-					cuts := []int{0, 1000, int(front) / 3, int(front) - 1, int(front) + data/2, len(frames[0][c])}
-					for k := 1; k < len(cuts); k++ {
-						for i, x := range transfers {
-							if !x.link.send(frames[i][c][cuts[k-1]:cuts[k]]) {
-								t.Fatalf("transfer %d ended at chunk %d", i, c)
-							}
-						}
-						synctest.Wait()
-						if c == chunks-1 && k == len(cuts)-1 {
-							break // the transfers have ended
-						}
-						inUse, _ := memoryCount()
-						if got, most := inUse-base, chargedMemory(sr); got > most+slots*memorySlack {
-							t.Errorf("chunk %d up to %d: %d bytes are in use, %d are charged", c, cuts[k], got, most)
-						}
-						if got := sr.buffersUsed.Load(); got > slots*512<<10 || (c > 0 && got < slots*min(front, 512<<10)) {
-							t.Errorf("chunk %d up to %d: the buffers are charged %d bytes, each holds %d", c, cuts[k], got, front)
-						}
-						if got, want := sr.recordsUsed.Load(), slots*int64(c+1)*minSnapshotChunkResidentBytes; got != want || got > budget/64 {
-							t.Errorf("chunk %d up to %d: the records are charged %d bytes, want %d", c, cuts[k], got, want)
-						}
-						if c == 1 && k == 1 {
-							// One chunk is complete and the next has no data
-							// yet, so the rest of the charge is the buffer's.
-							own := (budget-sr.AvailableMemory())/slots - data - 2*front - int64(members)*128
-							if overflows && own < front-512<<10 || !overflows && own > memorySlack {
-								t.Errorf("the budget is charged %d bytes for a buffer of %d", own, front)
-							}
-						}
-					}
+				if c == chunks-1 && k == len(cuts)-1 {
+					break // the transfers have ended
 				}
-				for _, x := range transfers {
-					<-x.link.gone
+				inUse, _ := memoryCount()
+				charged, records := chargedMemory(sr), sr.recordsUsed.Load()
+				const reserved = slots * (proto.SnapshotChunkWindowBytes + members*membershipEntryBytes + memorySlack)
+				if got := inUse - base; got > charged+records+reserved {
+					t.Errorf("chunk %d up to %d: %d bytes are in use, %d are charged", c, cuts[k], got, charged+records)
 				}
-				runtime.KeepAlive(frames)
-				if got := handler.snapshotCount.Load(); got != slots {
-					t.Errorf("%d snapshots received, want %d", got, slots)
+				if reserved > slots*snapshotSlotReserveBytes || charged > budget || records > budget/snapshotRecordShare {
+					t.Errorf("chunk %d up to %d: %d and %d bytes are charged, %d beside them", c, cuts[k], charged, records, int64(reserved))
 				}
-				checkBudgetRestored(t, sr)
-			})
-		})
-	}
+				if want := slots * int64(c+1) * minSnapshotChunkResidentBytes; records != want {
+					t.Errorf("chunk %d up to %d: the records are charged %d bytes, want %d", c, cuts[k], records, want)
+				}
+			}
+		}
+		for _, x := range transfers {
+			<-x.link.gone
+		}
+		runtime.KeepAlive(frames)
+		if got := handler.snapshotCount.Load(); got != slots {
+			t.Errorf("%d snapshots received, want %d", got, slots)
+		}
+		checkBudgetRestored(t, sr)
+	})
+}
+
+// TestSnapshotReceive_LargestMembershipFitsTheReserve receives the longest
+// membership the format has. What it takes beyond what it is charged stays in
+// the reserve of its slot.
+func TestSnapshotReceive_LargestMembershipFitsTheReserve(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sr := defaultSnapshotReceiver(t)
+		x := newTestTransfer(1, 2, 1)
+		x.members = largestMembership()
+		frames := []sentChunk{x.frame(t, 0), x.frame(t, 1)}
+		base, before := memoryCount()
+		go x.receive(sr)
+		for i, frame := range frames {
+			x.link.send(frame)
+			synctest.Wait()
+			inUse, allocated := memoryCount()
+			if got, charged := inUse-base, int64(len(frame)); got > charged+snapshotSlotReserveBytes {
+				t.Errorf("chunk %d: %d bytes are in use, %d are charged and %d reserved", i, got, charged, int64(snapshotSlotReserveBytes))
+			}
+			if got := allocated - before; i == 1 && got > memorySlack {
+				t.Errorf("the repeated membership took %d bytes", got)
+			}
+			before = allocated
+			if i == 0 && chargedMemory(sr) > int64(len(frame)) {
+				t.Errorf("%d bytes are charged for a frame of %d", chargedMemory(sr), len(frame))
+			}
+		}
+		<-x.link.gone
+		runtime.KeepAlive(frames)
+		x.checkReceived(t)
+		checkBudgetRestored(t, sr)
+	})
 }
 
 // metadataTransfer is a transfer of count chunks with one byte of data each,
@@ -3715,60 +3744,51 @@ func TestSnapshotReceive_RepeatedMetadataIsNotDecoded(t *testing.T) {
 	})
 }
 
-// TestSnapshotReceive_ChangedMetadataIsReservedFirst changes the path, the file
-// record or the membership in the second chunk. The receiver needs the encoded
-// length and 128 bytes for each member to be free before it decodes the change.
-// With less it ends the transfer and has decoded nothing.
-func TestSnapshotReceive_ChangedMetadataIsReservedFirst(t *testing.T) {
-	for name, change := range map[string]func(*proto.SnapshotChunk){
-		"path":       func(c *proto.SnapshotChunk) { c.Filepath = "/snapshots/file-1" },
-		"record":     func(c *proto.SnapshotChunk) { c.FileInfo.Metadata[7]++ },
-		"membership": func(c *proto.SnapshotChunk) { c.Membership.Addresses[400] = strings.Repeat("x", 256) },
-	} {
-		for _, short := range []int64{0, 1} {
-			t.Run(fmt.Sprintf("%s, %d bytes short", name, short), func(t *testing.T) {
-				synctest.Test(t, func(t *testing.T) {
-					sr := defaultSnapshotReceiver(t)
-					x, frames := metadataTransfer(t, 2, func(i uint64, c *proto.SnapshotChunk) {
-						if i == 1 {
-							change(c)
-						}
-					})
-					var front proto.SnapshotChunkFront
-					if more, err := front.Scan(frames[1][FrameHeaderSize:], proto.DefaultWireWindow()); more != 0 || err != nil {
-						t.Fatalf("Scan: %d, %v", more, err)
-					}
-					if least := front.MetadataLen() + 400*64; front.DecodedSize() < least {
-						t.Fatalf("the decoded copy is taken for %d bytes, the members alone need %d", front.DecodedSize(), least)
-					}
-					go x.receive(sr)
-					x.link.send(frames[0])
-					synctest.Wait()
-
-					// Another transfer leaves what the decoded copy and the
-					// byte of data take, less what the case is short of.
-					other := sr.AvailableMemory() - int64(front.DecodedSize()) - 1 + 2*short
-					sr.memoryBudget.Add(-other)
-					_, before := memoryCount()
-					x.link.send(frames[1])
-					<-x.link.gone
-					_, after := memoryCount()
-					sr.memoryBudget.Add(other)
-					checkBudgetRestored(t, sr)
-					if short == 0 {
-						x.checkReceived(t)
-						return
-					}
-					var over *SnapshotMemoryBudgetExceededError
-					if !errors.As(x.rejected, &over) || over.Budget != sr.maxMemory {
-						t.Errorf("the transfer ended with %v, want the budget of %d bytes exceeded", x.rejected, sr.maxMemory)
-					}
-					if got := after - before; got > memorySlack {
-						t.Errorf("%d bytes were allocated for a change that was refused", got)
+// TestSnapshotReceive_NextFileIsReservedFirst sends a second chunk that is the
+// first of another file, with another path and a long file record. The receiver
+// needs their encoded length to be free before it keeps them. With one byte less
+// it ends the transfer and has taken nothing.
+func TestSnapshotReceive_NextFileIsReservedFirst(t *testing.T) {
+	const path, metadata = "/snapshots/file-1", 2 * memorySlack
+	for _, short := range []int64{0, 1} {
+		t.Run(fmt.Sprintf("%d bytes short", short), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				sr := defaultSnapshotReceiver(t)
+				var record int64
+				x, frames := metadataTransfer(t, 2, func(i uint64, c *proto.SnapshotChunk) {
+					if i == 1 {
+						c.Filepath, c.FileChunkID = path, 0
+						c.FileInfo.Metadata = make([]byte, metadata)
+						record = int64(c.FileInfo.Size())
 					}
 				})
+				go x.receive(sr)
+				x.link.send(frames[0])
+				synctest.Wait()
+
+				// Another transfer leaves room for the file and the byte of
+				// data, or for less than the file.
+				other := sr.AvailableMemory() - int64(len(path)) - record - 1 + 2*short
+				sr.memoryBudget.Add(-other)
+				_, before := memoryCount()
+				x.link.send(frames[1])
+				<-x.link.gone
+				_, after := memoryCount()
+				sr.memoryBudget.Add(other)
+				checkBudgetRestored(t, sr)
+				if short == 0 {
+					x.checkReceived(t)
+					return
+				}
+				var over *SnapshotMemoryBudgetExceededError
+				if !errors.As(x.rejected, &over) || over.Budget != sr.maxMemory {
+					t.Errorf("the transfer ended with %v, want the budget of %d bytes exceeded", x.rejected, sr.maxMemory)
+				}
+				if got := after - before; got > memorySlack {
+					t.Errorf("%d bytes were allocated for a file that was refused", got)
+				}
 			})
-		}
+		})
 	}
 }
 
@@ -3809,7 +3829,7 @@ func TestSnapshotReceive_DeclaredDataIsCheckedFirst(t *testing.T) {
 }
 
 // TestSnapshotReceive_BytesAfterTheChunkAreDropped sends frames that go on
-// after their chunk, by less and by more than the buffer holds.
+// after their chunk, by less and by more than the window holds.
 func TestSnapshotReceive_BytesAfterTheChunkAreDropped(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		sr := defaultSnapshotReceiver(t)
@@ -3829,38 +3849,6 @@ func TestSnapshotReceive_BytesAfterTheChunkAreDropped(t *testing.T) {
 		<-x.link.gone
 		x.checkReceived(t)
 		checkBudgetRestored(t, sr)
-	})
-}
-
-// TestSnapshotReceive_RecordsHaveTheirOwnAllowance sends chunks without data.
-// What the receiver keeps of them does not touch the budget for the data. It
-// ends the transfer at one sixty-fourth of it, and takes nothing of what the
-// buffers are allowed.
-func TestSnapshotReceive_RecordsHaveTheirOwnAllowance(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		sr := defaultSnapshotReceiver(t)
-		allowance := sr.maxPerPeerMemory / 64
-		fit := uint64(allowance / minSnapshotChunkResidentBytes)
-		for _, count := range []uint64{fit, fit + 1} {
-			x := newTestTransfer(1, count, 1)
-			go x.receive(sr)
-			for i := range count {
-				if !x.link.send(x.frameOf(t, i, nil)) {
-					break
-				}
-			}
-			<-x.link.gone
-			checkBudgetRestored(t, sr)
-			if count == fit {
-				x.checkReceived(t)
-				continue
-			}
-			var over *SnapshotMemoryBudgetExceededError
-			if !errors.As(x.rejected, &over) || over.Budget != allowance {
-				t.Errorf("the transfer of %d chunks ended with %v, want the allowance of %d bytes exceeded",
-					count, x.rejected, allowance)
-			}
-		}
 	})
 }
 

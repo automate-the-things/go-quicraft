@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"reflect"
 	"strings"
 	"testing"
@@ -209,8 +210,8 @@ func assertSnapshotChunkEqual(t *testing.T, want, got *SnapshotChunk) {
 	}
 }
 
-// frontTestChunk returns a chunk that uses every field, with n addresses.
-func frontTestChunk(n int) SnapshotChunk {
+// readerTestChunk returns a chunk that uses every field, with n addresses.
+func readerTestChunk(n int) SnapshotChunk {
 	addresses := make(map[uint64]string, n)
 	for i := range n {
 		addresses[uint64(i+1)] = fmt.Sprintf("node-%d.example:7000", i)
@@ -237,7 +238,7 @@ func frontTestChunk(n int) SnapshotChunk {
 	}
 }
 
-func marshalFrontTestChunk(t *testing.T, sc *SnapshotChunk) []byte {
+func marshalReaderTestChunk(t *testing.T, sc *SnapshotChunk) []byte {
 	t.Helper()
 	buf := make([]byte, sc.Size())
 	if _, err := sc.MarshalTo(buf); err != nil {
@@ -246,90 +247,91 @@ func marshalFrontTestChunk(t *testing.T, sc *SnapshotChunk) []byte {
 	return buf
 }
 
-// decodeFront decodes a whole frame through the front, the way a reader of a
-// stream does, and returns the error UnmarshalFrom would.
-func decodeFront(sc *SnapshotChunk, frame []byte) error {
-	var front SnapshotChunkFront
-	more, err := front.Scan(frame, DefaultWireWindow())
-	if err != nil {
-		return err
-	}
-	if more > 0 || front.DataLen() > len(frame)-front.Len() {
-		return ErrBufferTooSmall
-	}
-	sc.UnmarshalFront(frame, &front)
-	if err := sc.UnmarshalFrontMetadata(frame, &front); err != nil {
-		return err
-	}
-	if n := front.DataLen(); n > 0 {
-		sc.Data = frame[front.Len():][:n]
-	}
-	return nil
+// reserveAll admits everything a reader asks for.
+func reserveAll(int64) error { return nil }
+
+// readOneChunk reads the first chunk of a snapshot from its frame.
+func readOneChunk(frame []byte) (SnapshotChunk, error) {
+	sc, _, err := NewSnapshotChunkReader(bytes.NewReader(frame), DefaultWireWindow(), reserveAll).ReadChunk(len(frame))
+	return sc, err
 }
 
-// A reader that takes exactly the bytes Scan asks for holds the front and not
-// one byte of the data, and decodes from it what UnmarshalFrom decodes.
-func TestSnapshotChunkFront_StopsBeforeTheData(t *testing.T) {
-	plain := frontTestChunk(0)
+// fencedReader gives a frame and remembers a read that begins before the fence
+// and asks for bytes behind it.
+type fencedReader struct {
+	frame       []byte
+	at, fence   int
+	reads, over int
+}
+
+func (r *fencedReader) Read(p []byte) (int, error) {
+	r.reads++
+	if r.at < r.fence {
+		r.over = max(r.over, r.at+len(p)-r.fence)
+	}
+	n := copy(p, r.frame[r.at:])
+	r.at += n
+	if n == 0 && len(p) > 0 {
+		return 0, io.EOF
+	}
+	return n, nil
+}
+
+// The reader decodes what UnmarshalFrom decodes, and no read that takes what
+// stands before the data takes a byte of the data too.
+func TestSnapshotChunkReader_ReadsNoDataAhead(t *testing.T) {
+	plain := readerTestChunk(0)
 	plain.HasFileInfo, plain.FileInfo = false, SnapshotFile{}
-	empty := frontTestChunk(3)
+	empty := readerTestChunk(3)
 	empty.ChunkSize, empty.Data = 0, nil
+	metadata := readerTestChunk(3)
+	metadata.FileInfo.Metadata = bytes.Repeat([]byte("m"), int(MaxMetadataLen))
+	long := readerTestChunk(3)
+	long.Filepath = strings.Repeat("p", MaxFilepathLen)
+	long.FileInfo.Filepath = strings.Repeat("q", MaxFilepathLen)
 	for name, sc := range map[string]SnapshotChunk{
-		"no file record": plain, "no data": empty,
-		"few members": frontTestChunk(3), "many members": frontTestChunk(2000),
+		"no file record": plain, "no data": empty, "much metadata": metadata, "long paths": long,
+		"few members": readerTestChunk(3), "many members": readerTestChunk(MaxMembershipEntries),
 	} {
 		t.Run(name, func(t *testing.T) {
-			frame := marshalFrontTestChunk(t, &sc)
-			var front SnapshotChunkFront
-			held, reads := 0, 0
-			for {
-				more, err := front.Scan(frame[:held], DefaultWireWindow())
-				if err != nil {
-					t.Fatalf("Scan: %v", err)
-				}
-				if more == 0 {
-					break
-				}
-				held += more
-				reads++
-				if held > len(frame)-len(sc.Data) {
-					t.Fatalf("Scan asked for %d bytes, the front has %d", held, len(frame)-len(sc.Data))
-				}
+			frame := marshalReaderTestChunk(t, &sc)
+			fence := len(frame) - len(sc.Data)
+			r := &fencedReader{frame: frame, fence: fence}
+			d := NewSnapshotChunkReader(r, DefaultWireWindow(), reserveAll)
+			got, trailer, err := d.ReadChunk(len(frame))
+			if err != nil {
+				t.Fatalf("ReadChunk: %v", err)
 			}
-			if held != front.Len() || held != len(frame)-len(sc.Data) || front.DataLen() != len(sc.Data) {
-				t.Fatalf("held %d, Len %d, DataLen %d; the frame has %d bytes and %d of data",
-					held, front.Len(), front.DataLen(), len(frame), len(sc.Data))
+			if r.over > 0 {
+				t.Errorf("a read went %d bytes into the data", r.over)
 			}
-			if reads > 200 {
-				t.Errorf("the front took %d reads", reads)
+			if r.at != len(frame) || trailer != nil {
+				t.Errorf("read %d of %d bytes, trailer of %d", r.at, len(frame), len(trailer))
 			}
-			var want, got SnapshotChunk
+			if most := 20 + fence/8192; r.reads > most {
+				t.Errorf("%d bytes before the data took %d reads, want at most %d", fence, r.reads, most)
+			}
+			var want SnapshotChunk
 			if _, err := want.UnmarshalFrom(frame); err != nil {
 				t.Fatalf("UnmarshalFrom: %v", err)
 			}
-			if err := decodeFront(&got, frame); err != nil {
-				t.Fatalf("decode: %v", err)
-			}
 			if !reflect.DeepEqual(got, want) {
-				t.Fatalf("got %+v, want %+v", got, want)
+				t.Errorf("ReadChunk and UnmarshalFrom differ")
 			}
 		})
 	}
 }
 
-// What UnmarshalFrom refuses, the front refuses with the same error: for every
-// length a frame can be cut to, and for a wrong value at every position.
-func TestSnapshotChunkFront_RefusesWhatTheDecoderRefuses(t *testing.T) {
-	sc := frontTestChunk(2)
-	frame := marshalFrontTestChunk(t, &sc)
+// What UnmarshalFrom refuses, the reader refuses with the same error: for every
+// length a frame can have, and for a wrong value at every position.
+func TestSnapshotChunkReader_RefusesWhatTheDecoderRefuses(t *testing.T) {
+	sc := readerTestChunk(2)
+	frame := marshalReaderTestChunk(t, &sc)
 	check := func(t *testing.T, name string, frame []byte) {
 		t.Helper()
-		var want, got SnapshotChunk
+		var want SnapshotChunk
 		_, wantErr := want.UnmarshalFrom(frame)
-		err := decodeFront(&got, frame)
-		if errors.Is(err, ErrChunkSizeMismatch) && errors.Is(wantErr, ErrBufferTooSmall) {
-			return // the front names the wrong length before the data is missed
-		}
+		got, err := readOneChunk(frame)
 		if (err == nil) != (wantErr == nil) || (err != nil && err.Error() != wantErr.Error()) {
 			t.Errorf("%s: got %v, want %v", name, err, wantErr)
 		} else if err == nil && !reflect.DeepEqual(got, want) {
@@ -355,115 +357,226 @@ func TestSnapshotChunkFront_RefusesWhatTheDecoderRefuses(t *testing.T) {
 	}
 }
 
-// A second frame with the same path, file record and membership has equal
-// metadata, whatever its own numbers are; a change in any of the three does
-// not. Scan and the comparison allocate nothing.
-func TestSnapshotChunkFront_ComparesMetadataOnly(t *testing.T) {
-	first := frontTestChunk(3)
-	frame := marshalFrontTestChunk(t, &first)
-	var front SnapshotChunkFront
-	if _, err := front.Scan(frame, DefaultWireWindow()); err != nil {
-		t.Fatal(err)
+// A stream that ends inside a frame is a failure of the stream, wherever it
+// ends, in the first chunk and in a further one.
+func TestSnapshotChunkReader_NamesAFailureOfTheStream(t *testing.T) {
+	sc := readerTestChunk(2)
+	frame := marshalReaderTestChunk(t, &sc)
+	for n := range frame {
+		for _, before := range []int{0, 1} {
+			stream := append(bytes.Repeat(frame, before), frame[:n]...)
+			d := NewSnapshotChunkReader(bytes.NewReader(stream), DefaultWireWindow(), reserveAll)
+			for range before {
+				if _, _, err := d.ReadChunk(len(frame)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, _, err := d.ReadChunk(len(frame))
+			var failed *SnapshotChunkReadError
+			if !errors.As(err, &failed) || (!errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF)) {
+				t.Errorf("chunk %d cut at %d: got %v, want a failure of the stream", before, n, err)
+			}
+		}
 	}
-	kept := front.AppendMetadata(nil, frame)
-	if len(kept) != front.MetadataLen() {
-		t.Fatalf("metadata has %d bytes, MetadataLen says %d", len(kept), front.MetadataLen())
-	}
+}
 
+// A further chunk has to have the membership of the first one, to the byte. Its
+// own numbers and its data are free.
+func TestSnapshotChunkReader_RefusesAnotherMembership(t *testing.T) {
 	for name, tc := range map[string]struct {
 		change func(*SnapshotChunk)
-		equal  bool
+		want   error
 	}{
 		"own numbers": {func(sc *SnapshotChunk) {
 			sc.ShardID, sc.ReplicaID, sc.From, sc.Index, sc.Term = 90, 91, 92, 93, 94
 			sc.ChunkID, sc.ChunkCount, sc.ChunkSize, sc.FileSize = 95, 96, 1, 97
 			sc.FileChunkID, sc.FileChunkCount = 98, 99
 			sc.OnDiskIndex, sc.DeploymentID, sc.Epoch, sc.Data = 90, 91, 92, []byte("x")
-		}, true},
-		"path":        {func(sc *SnapshotChunk) { sc.Filepath = "snapshot.daT" }, false},
-		"longer path": {func(sc *SnapshotChunk) { sc.Filepath += "x" }, false},
-		"no record":   {func(sc *SnapshotChunk) { sc.HasFileInfo = false }, false},
-		"record":      {func(sc *SnapshotChunk) { sc.FileInfo.FileID++ }, false},
-		"membership":  {func(sc *SnapshotChunk) { sc.Membership.ConfigChangeID++ }, false},
-		"address":     {func(sc *SnapshotChunk) { sc.Membership.Addresses[3] = "node-9.example:7000" }, false},
-		"last entry":  {func(sc *SnapshotChunk) { sc.Membership.RemovedIdentities[100003] = "gonE" }, false},
+		}, nil},
+		"number":     {func(sc *SnapshotChunk) { sc.Membership.ConfigChangeID++ }, ErrSnapshotMembershipChanged},
+		"address":    {func(sc *SnapshotChunk) { sc.Membership.Addresses[3] = "node-9.example:7000" }, ErrSnapshotMembershipChanged},
+		"last entry": {func(sc *SnapshotChunk) { sc.Membership.RemovedIdentities[100003] = "gonE" }, ErrSnapshotMembershipChanged},
+		"longer":     {func(sc *SnapshotChunk) { sc.Membership.Addresses[4] = "node-4.example:7000" }, ErrSnapshotMembershipChanged},
+		"shorter":    {func(sc *SnapshotChunk) { delete(sc.Membership.Addresses, 3) }, ErrSnapshotMembershipChanged},
+		"none":       {func(sc *SnapshotChunk) { sc.Membership = Membership{} }, ErrSnapshotMembershipChanged},
 	} {
 		t.Run(name, func(t *testing.T) {
-			sc := frontTestChunk(3)
-			tc.change(&sc)
-			next := marshalFrontTestChunk(t, &sc)
-			var equal bool
-			allocs := testing.AllocsPerRun(10, func() {
-				var front SnapshotChunkFront
-				_, _ = front.Scan(next, DefaultWireWindow())
-				equal = front.MetadataEqual(next, kept)
-			})
-			if equal != tc.equal {
-				t.Errorf("MetadataEqual = %v, want %v", equal, tc.equal)
+			first, next := readerTestChunk(3), readerTestChunk(3)
+			tc.change(&next)
+			frames := [][]byte{marshalReaderTestChunk(t, &first), marshalReaderTestChunk(t, &next)}
+			d := NewSnapshotChunkReader(bytes.NewReader(bytes.Join(frames, nil)), DefaultWireWindow(), reserveAll)
+			if _, _, err := d.ReadChunk(len(frames[0])); err != nil {
+				t.Fatal(err)
 			}
-			if allocs != 0 {
-				t.Errorf("scan and comparison made %v allocations", allocs)
+			got, _, err := d.ReadChunk(len(frames[1]))
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("got %v, want %v", err, tc.want)
+			}
+			if err == nil && !reflect.DeepEqual(got, next) {
+				t.Errorf("got %+v, want %+v", got, next)
 			}
 		})
 	}
 }
 
-// DecodedSize is known before anything is decoded and is never under what
-// decoding the metadata allocates.
-func TestSnapshotChunkFront_DecodedSizeCoversTheCopy(t *testing.T) {
-	membership := func(n, valueLen int, all bool) Membership {
-		values := make(map[uint64]string, n)
-		removed := make(map[uint64]bool, n)
-		for i := range n {
-			values[uint64(i)] = strings.Repeat("v", valueLen)
-			removed[uint64(i)] = true
+// The chunks of one file get the path and the file record its first chunk has,
+// and the first chunk of the next file brings new ones. Nothing a chunk holds
+// is part of the window: all are as they were when the last one is read.
+func TestSnapshotChunkReader_KeepsTheRecordOfEachFile(t *testing.T) {
+	var frames [][]byte
+	var want []SnapshotChunk
+	for file := range 3 {
+		for part := range 4 {
+			sc := readerTestChunk(3)
+			sc.FileChunkID = uint64(part)
+			sc.Filepath = fmt.Sprintf("file-%d", file)
+			sc.HasFileInfo = file != 1
+			sc.FileInfo.FileID, sc.FileInfo.Metadata = uint64(file), []byte{byte(file), 1, 2}
+			sc.Data = []byte{byte(file), byte(part), 0, 0, 0}
+			if !sc.HasFileInfo {
+				sc.FileInfo = SnapshotFile{}
+			}
+			want = append(want, sc)
+			if part > 0 {
+				sc.Filepath, sc.FileInfo.FileID, sc.FileInfo.Metadata = "another", 99, []byte("another")
+			}
+			frames = append(frames, marshalReaderTestChunk(t, &sc))
 		}
-		m := Membership{Addresses: values}
-		if all {
-			m.Observers, m.Witnesses, m.Removed = values, values, removed
-			m.Identities, m.RemovedIdentities = values, values
-		}
-		return m
 	}
-	for _, n := range []int{0, 1, 2, 7, 8, 9, 14, 15, 28, 29, 57, 113, 400, 897, 1793, 10000} {
-		for _, valueLen := range []int{0, 1, 17, 200, 256} {
+	d := NewSnapshotChunkReader(bytes.NewReader(bytes.Join(frames, nil)), DefaultWireWindow(), reserveAll)
+	var got []SnapshotChunk
+	for i, frame := range frames {
+		sc, _, err := d.ReadChunk(len(frame))
+		if err != nil {
+			t.Fatalf("chunk %d: %v", i, err)
+		}
+		got = append(got, sc)
+	}
+	clear(d.window)
+	for i := range want {
+		if !reflect.DeepEqual(got[i], want[i]) {
+			t.Errorf("chunk %d: got %+v, want %+v", i, got[i], want[i])
+		}
+	}
+}
+
+// reserve is asked for the variable length of the first chunk, for the data of
+// a further one, and for the path and the record of a new file. What it refuses
+// ends the read with its own error.
+func TestSnapshotChunkReader_AsksForWhatItKeeps(t *testing.T) {
+	first, further, file := readerTestChunk(30), readerTestChunk(30), readerTestChunk(30)
+	first.FileChunkID, file.FileChunkID = 0, 0
+	frame := marshalReaderTestChunk(t, &first)
+	stream := bytes.Join([][]byte{
+		frame, marshalReaderTestChunk(t, &further), marshalReaderTestChunk(t, &file),
+	}, nil)
+	record := len(file.Filepath) + file.FileInfo.Size()
+	want := []int64{int64(len(frame) - snapshotChunkFixedBytes), 5, int64(5 + record)}
+
+	refused := errors.New("refused")
+	for call := 0; ; call++ {
+		calls, asked := 0, make([]int64, len(want))
+		var err error
+		chunk := 0
+		d := NewSnapshotChunkReader(bytes.NewReader(stream), DefaultWireWindow(), func(n int64) error {
+			if calls++; calls == call {
+				return refused
+			}
+			asked[chunk] += n
+			return nil
+		})
+		for ; chunk < len(want) && err == nil; chunk++ {
+			_, _, err = d.ReadChunk(len(frame))
+		}
+		if call > 0 && calls >= call {
+			if !errors.Is(err, refused) || calls != call {
+				t.Fatalf("call %d of %d refused: got %v", call, calls, err)
+			}
+			continue
+		}
+		if err != nil || !reflect.DeepEqual(asked, want) {
+			t.Fatalf("asked for %v, want %v: %v", asked, want, err)
+		}
+		if call > 0 {
+			return
+		}
+	}
+}
+
+// A chunk takes no more memory than it was asked for and the constant reserve,
+// whatever the members are like, and a repeated membership takes none.
+func TestSnapshotChunkReader_TakesNoMoreThanItsReserve(t *testing.T) {
+	for _, n := range []int{0, 1, 2, 8, 9, 15, 29, 113, 400, 897, 1793, MaxMembershipEntries} {
+		for _, valueLen := range []int{0, 1, 17, 200, MaxAddressLength} {
 			for _, all := range []bool{false, true} {
-				sc := frontTestChunk(0)
-				sc.Membership = membership(n, valueLen, all)
-				sc.FileInfo.Metadata = make([]byte, 4096)
-				frame := marshalFrontTestChunk(t, &sc)
-				var front SnapshotChunkFront
-				if _, err := front.Scan(frame, DefaultWireWindow()); err != nil {
-					t.Fatal(err)
+				values := make(map[uint64]string, n)
+				removed := make(map[uint64]bool, n)
+				for i := range n {
+					values[uint64(i)] = strings.Repeat("v", valueLen)
+					removed[uint64(i)] = true
 				}
-				var got SnapshotChunk
-				used := allocBytesPerOp(t, 3, func() {
-					if err := got.UnmarshalFrontMetadata(frame, &front); err != nil {
+				sc := readerTestChunk(0)
+				sc.Membership = Membership{Addresses: values}
+				if all {
+					sc.Membership = Membership{
+						Addresses: values, Observers: values, Witnesses: values,
+						Removed: removed, Identities: values, RemovedIdentities: values,
+					}
+				}
+				sc.FileInfo.Metadata = make([]byte, 4096)
+				sc.ChunkSize, sc.Data = 0, nil
+				frame := marshalReaderTestChunk(t, &sc)
+				stream := bytes.NewReader(frame)
+				var asked int64
+				var d *SnapshotChunkReader
+				used := allocBytesPerOp(t, 1, func() {
+					asked = 0
+					stream.Reset(frame)
+					d = NewSnapshotChunkReader(stream, DefaultWireWindow(), func(n int64) error { asked += n; return nil })
+					if _, _, err := d.ReadChunk(len(frame)); err != nil {
 						t.Fatal(err)
 					}
 				})
-				if used > uint64(front.DecodedSize()) {
-					t.Errorf("%d entries of %d bytes, in all maps %v: decoding took %d bytes, DecodedSize says %d",
-						n, valueLen, all, used, front.DecodedSize())
+				if most := uint64(asked) + SnapshotChunkReserveBytes; used > most {
+					t.Errorf("%d entries of %d bytes, in all maps %v: reading took %d bytes, asked for %d and a reserve of %d",
+						n, valueLen, all, used, asked, SnapshotChunkReserveBytes)
+				}
+				if again := testing.AllocsPerRun(1, func() {
+					stream.Reset(frame)
+					if _, _, err := d.ReadChunk(len(frame)); err != nil {
+						t.Fatal(err)
+					}
+				}); again != 0 {
+					t.Errorf("%d entries of %d bytes, in all maps %v: the same membership again made %v allocations",
+						n, valueLen, all, again)
 				}
 			}
 		}
 	}
 }
 
-// Nothing the decoded metadata holds is part of the buffer it came from: a
-// reader uses that buffer again for the next frame.
-func TestSnapshotChunkFront_DecodedMetadataIsItsOwn(t *testing.T) {
-	sc := frontTestChunk(3)
-	frame := marshalFrontTestChunk(t, &sc)
-	var got SnapshotChunk
-	if err := decodeFront(&got, frame); err != nil {
-		t.Fatal(err)
-	}
-	got.Data = nil
-	clear(frame)
-	sc.Data = nil
-	if !reflect.DeepEqual(got, sc) {
-		t.Fatalf("the decoded chunk changed with its buffer: got %+v, want %+v", got, sc)
+// What a frame has after its chunk is given back when it fits the window and
+// passed by otherwise. The next frame is read from its first byte either way.
+func TestSnapshotChunkReader_PassesWhatFollowsTheChunk(t *testing.T) {
+	sc := readerTestChunk(3)
+	frame := marshalReaderTestChunk(t, &sc)
+	for _, n := range []int{0, 1, 8, SnapshotChunkWindowBytes, SnapshotChunkWindowBytes + 1, 3*SnapshotChunkWindowBytes + 5} {
+		rest := bytes.Repeat([]byte("r"), n)
+		stream := bytes.NewReader(bytes.Join([][]byte{frame, rest, frame}, nil))
+		d := NewSnapshotChunkReader(stream, DefaultWireWindow(), reserveAll)
+		_, trailer, err := d.ReadChunk(len(frame) + n)
+		if err != nil {
+			t.Fatalf("%d bytes after the chunk: %v", n, err)
+		}
+		want := rest
+		if n > SnapshotChunkWindowBytes {
+			want = nil
+		}
+		if !bytes.Equal(trailer, want) {
+			t.Errorf("%d bytes after the chunk: the trailer has %d, want %d", n, len(trailer), len(want))
+		}
+		if got, _, err := d.ReadChunk(len(frame)); err != nil || !reflect.DeepEqual(got, sc) {
+			t.Errorf("%d bytes after the chunk: the next chunk is %+v, %v", n, got, err)
+		}
 	}
 }
