@@ -407,7 +407,7 @@ func streamedChunks(t *testing.T, rate int64, msg proto.Message) []proto.Snapsho
 	defer func() { _ = src.Close() }()
 
 	repeated := emptySnapshotChunk(msg, &msg.Snapshot)
-	size := newTestTransportAtRate(t, nil, rate).SnapshotSendChunkSize(&repeated)
+	size := newTestTransportAtRate(t, nil, rate).SnapshotSendChunkSize(&repeated, msg.Snapshot.FileSize)
 	header, produce := outboundSnapshot(src, msg, uint64(size), func() error { return nil })
 	var chunks []proto.SnapshotChunk
 	var got []byte
@@ -540,6 +540,30 @@ func TestDoSendSnapshot_RateTooLowIsLogged(t *testing.T) {
 	if want := fmt.Sprintf("set at least %d B/s", (frame+14)/15); !strings.Contains(log.String(), want) {
 		t.Errorf("the log does not say %q", want)
 	}
+	want := droppedMessage{shardID: 1, to: 2, reason: "snapshot_send_rate"}
+	if drops := f.metrics.drops(); len(drops) != 1 || drops[0] != want {
+		t.Errorf("counted %+v, want %+v", drops, want)
+	}
+}
+
+// TestDoSendSnapshot_RateTooLowForTheSize sends a snapshot of 1 TiB, a file
+// with nothing on the disk, at the least rate. A receiver admits about a million
+// chunks, and the rate is too low for chunks that large, so the sender has to
+// tell the transport the size of the file.
+func TestDoSendSnapshot_RateTooLowForTheSize(t *testing.T) {
+	f := newSnapshotSendFixture(t, nil)
+	reg := registry.NewRegistry()
+	reg.Register(1, 2, "127.0.0.1:1")
+	f.sender.transport = newTestTransportOf(t, f.metrics, 64<<10, reg)
+
+	msg := randomSnapshotMsg(t, 100)
+	msg.Snapshot.FileSize = 1 << 40
+	if err := os.Truncate(msg.Snapshot.Filepath, 1<<40); err != nil {
+		t.Fatalf("size the snapshot: %v", err)
+	}
+	sendSnapshotSync(f.sender, msg)
+
+	f.expectSnapshotStatus(t, true, 1)
 	want := droppedMessage{shardID: 1, to: 2, reason: "snapshot_send_rate"}
 	if drops := f.metrics.drops(); len(drops) != 1 || drops[0] != want {
 		t.Errorf("counted %+v, want %+v", drops, want)

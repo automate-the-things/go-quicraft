@@ -46,10 +46,12 @@ const snapshotQuantumsPerFrame = 4
 // never less than twice what it repeats, so half of it at the least is data.
 // With no rate the data alone is config.MaxSnapshotSendChunkSize.
 //
+// size is how many bytes of data the snapshot has.
+//
 // A sender takes the size once for each transfer, because the header declares
 // the number of chunks before the first is sent.
-func (t *QUICTransport) SnapshotSendChunkSize(repeated *proto.SnapshotChunk) int {
-	return snapshotSendDataSize(t.cfg.MaxSnapshotSendRate, snapshotRepeatedBytes(repeated))
+func (t *QUICTransport) SnapshotSendChunkSize(repeated *proto.SnapshotChunk, size uint64) int {
+	return snapshotSendDataSize(t.cfg.MaxSnapshotSendRate, snapshotRepeatedBytes(repeated), size)
 }
 
 // snapshotFrameBytes is the length on the wire of the frame that holds chunk.
@@ -81,7 +83,7 @@ func snapshotSendFrameBase(bytesPerSec int64) int64 {
 // snapshotSendDataSize is SnapshotSendChunkSize for the rate bytesPerSec and
 // frames that repeat that many bytes. No chunk carries more data than
 // maxSnapshotChunkDataLen, the most a receiver takes.
-func snapshotSendDataSize(bytesPerSec, repeated int64) int {
+func snapshotSendDataSize(bytesPerSec, repeated int64, _ uint64) int {
 	if bytesPerSec <= 0 {
 		return config.MaxSnapshotSendChunkSize
 	}
