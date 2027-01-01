@@ -664,10 +664,9 @@ it), `misrouted`, `unknown_member` (the benign window before a config change
 reaches this replica), `identity_mismatch` (a forged sender or a stale identity
 after a key change; never routine), `missing_identity` and `refused_entry` (an
 entry the `WithMemberAdmission` check refused, counted once for each entry). A
-message for a
-shard that is not loaded here is dropped at DEBUG and not counted. There is no
-dedicated membership collector; watch the voting-member count against the 64
-cap.
+message for a shard that is not loaded here is dropped at DEBUG and not counted.
+There is no dedicated membership collector; watch the voting-member count
+against the 64 cap.
 
 **Diagnostics.** `Host.DiagRemotes(shardID)` reports per-remote replication
 state, which tells a newly added replica that is catching up from one that is
