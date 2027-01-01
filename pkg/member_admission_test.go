@@ -45,7 +45,7 @@ type memberCheckCluster struct {
 	checks map[uint64]*admissionRecorder // by replica ID
 }
 
-// newCheckedCluster starts an memberCheckCluster whose checks all answer with
+// newCheckedCluster starts a memberCheckCluster whose checks all answer with
 // decide.
 func newCheckedCluster(t *testing.T, compression config.CompressionType, decide func(ForwardedEntry) error) *memberCheckCluster {
 	t.Helper()
@@ -301,6 +301,42 @@ func TestMemberAdmission_ForwardedMembershipChangeReachesTheCheck(t *testing.T) 
 
 // The change of TestMemberAdmission_ForwardedMembershipChangeReachesTheCheck
 // commits when the check admits it, so the refusal is what kept it out.
+// A refused membership change between two commands of one proposal is taken out
+// alone: both commands are appended in their order, and the configuration stays.
+func TestMemberAdmission_RefusedChangeBesideAcceptedCommands(t *testing.T) {
+	c := newCheckedCluster(t, config.NoCompression, func(e ForwardedEntry) error {
+		if e.Kind == EntryKindMembershipChange {
+			return errAdmissionRefused
+		}
+		return nil
+	})
+	before, err := c.host(memberCheckLeader).ShardMembership(observerShard)
+	if err != nil {
+		t.Fatalf("ShardMembership: %v", err)
+	}
+
+	change, changeCmd := c.promoteObserver()
+	first := admissionPut(t, "before-the-change", "1")
+	last := admissionPut(t, "after-the-change", "1")
+	entries := commandEntries(first, last)
+	c.fromObserver(memberCheckLeader, []proto.Entry{entries[0], change, entries[1]})
+	c.waitInEveryLog(last)
+	// The leader has applied everything before this write when it returns.
+	c.settle("applied")
+
+	c.requireLogs([][]byte{first, changeCmd, last}, [][]byte{first, last})
+	requireAsked(t, c.checks[memberCheckLeader], first, observerID, ReplicaRoleObserver, EntryKindCommand)
+	requireAsked(t, c.checks[memberCheckLeader], changeCmd, observerID, ReplicaRoleObserver, EntryKindMembershipChange)
+	requireAsked(t, c.checks[memberCheckLeader], last, observerID, ReplicaRoleObserver, EntryKindCommand)
+	after, err := c.host(memberCheckLeader).ShardMembership(observerShard)
+	if err != nil {
+		t.Fatalf("ShardMembership: %v", err)
+	}
+	if fmt.Sprint(after) != fmt.Sprint(before) {
+		t.Errorf("the configuration is %v after a refused change, want %v", after, before)
+	}
+}
+
 func TestMemberAdmission_SameChangeCommitsWhenAdmitted(t *testing.T) {
 	c := newCheckedCluster(t, config.NoCompression, nil)
 
