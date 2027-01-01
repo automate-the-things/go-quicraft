@@ -3924,7 +3924,9 @@ func (b *Barrier) restampStateMACFromEnclaveLocked(ctx context.Context, s *Seale
 // a live reload left the epoch out of its record. An epoch above the current one
 // has those of the record's last entry, as a rotation gives it.
 //
-// Parameters that differ from the barrier's, and Parameters in a blob of another
+// Parameters are compared by what they say for each epoch in KnownEpochs, so an
+// entry may start at an epoch the blob does not name, and are stamped as given.
+// Parameters that name other algorithms than the barrier has, and Parameters in a blob of another
 // version, are refused with ErrInvalidSealedParameters. So is an HKDFV2 blob
 // whose Algorithm, which it means for every epoch in its KnownEpochs, is not the
 // barrier's for one of them, and a blob of either version that names an epoch up
@@ -3970,7 +3972,7 @@ func (b *Barrier) StampSealedStateMAC(ctx context.Context, sealed *SealedRootKey
 	if err := checkStampedParameters(&stamped); err != nil {
 		return err
 	}
-	if sealed.HKDFVersion == HKDFV3 && !stamped.Parameters.equal(own) {
+	if sealed.HKDFVersion == HKDFV3 && !stamped.Parameters.sameFor(sealed.KnownEpochs, own) {
 		return ErrInvalidSealedParameters
 	}
 	if sealed.HKDFVersion == HKDFV2 && !b.hasEarlierFormParametersLocked(&stamped) {
