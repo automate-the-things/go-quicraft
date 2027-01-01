@@ -1801,6 +1801,11 @@ sees its `ctx` end and is waited for), stop the engine, drain in-flight snapshot
 requests with `ErrClosed`, close state machines, wait for running `RemoveData`
 calls, close LogDB, seal the host-wide barrier and every per-shard barrier the
 resolver returned (each once), release the `NodeHostDir` lock.
+
+A proposal or read that Raft has not taken yet when the hand-off begins ends
+with `ErrTransferInProgress`, not `ErrClosed`. The same call made again on this
+host returns `ErrClosed`; send it to the shard's new leader.
+
 The engine stops before the transport because its step workers are the only
 producers of snapshot sends; stopping them first means the send drain races no
 new sends while the transport is still up.
