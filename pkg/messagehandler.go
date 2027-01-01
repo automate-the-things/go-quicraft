@@ -882,17 +882,24 @@ const dropLogInterval = 10 * time.Second
 
 // warnDrop logs a per-message authorization drop, rate-limited. A batch
 // carries up to proto.MaxMessagesPerBatch messages, so one frame from a peer
-// the shard does not admit would otherwise write that many lines — each a
-// synchronous write that serialises every other log call in the process (see
+// the shard does not admit would otherwise write that many lines, each of
+// which serialises every other log call in the process (see
 // transport.LogSampled). The sampled line reports how many drops it stands
 // for; countUnauthorizedDrop still counts each one.
+//
+// The line is written through supervise.LogContained: a log handler, or the
+// text of a value in args, that blocks or panics must not hold up the messages
+// and entries that were not dropped. args are read after warnDrop returns, so
+// the caller must not change what they refer to.
 func (h *hostMessageHandler) warnDrop(msg string, args ...any) {
 	n := h.dropsSinceLog.Add(1)
 	if !transport.LogSampled(&h.dropLogStamp, dropLogInterval) {
 		return
 	}
 	h.dropsSinceLog.Add(-n)
-	slog.Warn(msg, append(args, "drops_since_last_log", n)...)
+	supervise.LogContained(func() {
+		slog.Warn(msg, append(args, "drops_since_last_log", n)...)
+	})
 }
 
 // countUnauthorizedDrop records a message this handler refused, when metrics
