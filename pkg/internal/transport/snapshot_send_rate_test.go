@@ -17,6 +17,8 @@ package transport
 import (
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -145,10 +147,10 @@ func sendPacedOf(tr *QUICTransport, clock *drivenClock, shardID, n uint64, membe
 	repeated := proto.SnapshotChunk{
 		ShardID: shardID, ReplicaID: 2, From: 1, Index: 9, Term: 1, ChunkCount: n, Membership: members,
 	}
-	data := make([]byte, tr.SnapshotSendChunkSize(&repeated))
+	data := make([]byte, tr.SnapshotSendChunkSize(&repeated, 0))
 	go func() {
 		p.end(clock, tr.SendSnapshotStreamingOf(
-			SnapshotHeader{ShardID: shardID, ReplicaID: 2, From: 1, Index: 9, Term: 1, ChunkCount: n}, &repeated,
+			SnapshotHeader{ShardID: shardID, ReplicaID: 2, From: 1, Index: 9, Term: 1, ChunkCount: n}, &repeated, len(data),
 			func(emit func(proto.SnapshotChunk) error) error {
 				p.started.Store(true)
 				defer p.produced.Store(true)
@@ -386,7 +388,7 @@ func TestSnapshotSend_RateTooLowForOneFrameIsNamed(t *testing.T) {
 
 	repeated := proto.SnapshotChunk{ShardID: 3, ReplicaID: 2, From: 1, Membership: longMembership(1900)}
 	header := SnapshotHeader{ShardID: 3, ReplicaID: 2, From: 1, ChunkCount: 1}
-	err = tr.SendSnapshotStreamingOf(header, &repeated, func(func(proto.SnapshotChunk) error) error {
+	err = tr.SendSnapshotStreamingOf(header, &repeated, tr.SnapshotSendChunkSize(&repeated, 1), func(func(proto.SnapshotChunk) error) error {
 		t.Error("the snapshot was begun")
 		return nil
 	})
@@ -418,10 +420,80 @@ func TestSnapshotSend_RateTooLowForOneFrameIsNamed(t *testing.T) {
 		{want.NeededRate, frame / 2, true},
 		{want.NeededRate - 1, frame / 2, false},
 	} {
-		largest := tt.repeated + int64(snapshotSendDataSize(tt.rate, tt.repeated))
+		largest := tt.repeated + int64(snapshotSendDataSize(tt.rate, tt.repeated, 0))
 		if sent := neededRate(largest) <= tt.rate; sent != tt.sent {
 			t.Errorf("at %d B/s a chunk that repeats %d bytes is sent: %t, want %t", tt.rate, tt.repeated, sent, tt.sent)
 		}
+	}
+}
+
+// TestSnapshotSend_RateForMoreChunksThanAdmitted sends snapshots of more than
+// 32 GiB at the least rate. Frames of the usual size would be more chunks than a
+// receiver admits, so they are longer, and where the rate does not get frames of
+// that length through in time the error names the rate that does.
+func TestSnapshotSend_RateForMoreChunksThanAdmitted(t *testing.T) {
+	clock := newDrivenClock()
+	tr, received := pacedPair(t, leastRate, clock, 1)
+	repeated := proto.SnapshotChunk{ShardID: 1, ReplicaID: 2, From: 1, Index: 9, Term: 1, ChunkCount: 1, Membership: longMembership(123)}
+	usual := tr.SnapshotSendChunkSize(&repeated, 1<<30)
+	if most := int64(usual) * defaultMaxSnapshotChunkCount; most < 32<<30 || most > 33<<30 {
+		t.Fatalf("chunks of %d bytes hold %d bytes at the most, the test needs 32 GiB", usual, most)
+	}
+
+	// The file has no content on the disk, and only its first chunk is read.
+	path := filepath.Join(t.TempDir(), "snapshot.dat")
+	file, err := os.Create(path)
+	if err != nil {
+		t.Fatalf("create the snapshot: %v", err)
+	}
+	t.Cleanup(func() { _ = file.Close() })
+	sized := func(size int64) uint64 {
+		t.Helper()
+		if err := file.Truncate(size); err != nil {
+			t.Fatalf("size the snapshot: %v", err)
+		}
+		return uint64(size)
+	}
+	chunks := func(size uint64, data int) uint64 { return (size-1)/uint64(data) + 1 }
+
+	for _, size := range []uint64{sized(33 << 30), sized(40<<30 + 1), sized(500 << 30)} {
+		data := tr.SnapshotSendChunkSize(&repeated, size)
+		if n := chunks(size, data); n > defaultMaxSnapshotChunkCount {
+			t.Errorf("%d bytes are sent in %d chunks of %d, a receiver admits %d", size, n, data, defaultMaxSnapshotChunkCount)
+		}
+		if n := chunks(size, data-1); n <= defaultMaxSnapshotChunkCount {
+			t.Errorf("%d bytes are sent in chunks of %d, one byte less would do", size, data)
+		}
+	}
+
+	size := sized(40 << 30)
+	chunk := repeated
+	chunk.Data = make([]byte, tr.SnapshotSendChunkSize(&repeated, size))
+	chunk.ChunkSize = uint64(len(chunk.Data))
+	if _, err := file.ReadAt(chunk.Data, 0); err != nil {
+		t.Fatalf("read the first chunk: %v", err)
+	}
+	p := &pacedTransfer{}
+	header := SnapshotHeader{ShardID: 1, ReplicaID: 2, From: 1, Index: 9, Term: 1, ChunkCount: 1}
+	go func() {
+		p.end(clock, tr.SendSnapshotStreamingOf(header, &repeated, len(chunk.Data),
+			func(emit func(proto.SnapshotChunk) error) error { return emit(chunk) }))
+	}()
+	for settle(t, clock, p) > 0 {
+		clock.advanceToNext(t)
+	}
+	if p.err != nil {
+		t.Fatalf("a frame of a snapshot of 40 GiB was not sent: %v", p.err)
+	}
+	awaitSnapshots(t, received, 1)
+
+	size = sized(1 << 40)
+	frame := snapshotRepeatedBytes(&repeated) + 1<<20
+	err = tr.SendSnapshotStreamingOf(header, &repeated, tr.SnapshotSendChunkSize(&repeated, size),
+		func(func(proto.SnapshotChunk) error) error { return errors.New("the snapshot was begun") })
+	var tooLow *SnapshotSendRateTooLowError
+	if !errors.As(err, &tooLow) || tooLow.FrameBytes != frame || tooLow.NeededRate != neededRate(frame) {
+		t.Fatalf("a snapshot of 1 TiB ended with %v, want the rate a frame of %d bytes needs", err, frame)
 	}
 }
 
@@ -555,7 +627,7 @@ func TestSnapshotSend_ZeroIsNoLimit(t *testing.T) {
 		}
 	}
 	awaitSnapshots(t, received, int64(transfers))
-	if got := tr.SnapshotSendChunkSize(&proto.SnapshotChunk{}); got != config.MaxSnapshotSendChunkSize {
+	if got := tr.SnapshotSendChunkSize(&proto.SnapshotChunk{}, 1<<40); got != config.MaxSnapshotSendChunkSize {
 		t.Fatalf("chunk size with no rate = %d, want %d", got, config.MaxSnapshotSendChunkSize)
 	}
 }
@@ -731,7 +803,7 @@ func TestSnapshotSendDataSize(t *testing.T) {
 		{1 << 62, 3 << 20, 3 << 20},
 		{1 << 62, 9 << 20, 8 << 20},
 	} {
-		if got := snapshotSendDataSize(tt.rate, tt.repeated); got != tt.want {
+		if got := snapshotSendDataSize(tt.rate, tt.repeated, 0); got != tt.want {
 			t.Errorf("snapshotSendDataSize(%d, %d) = %d, want %d", tt.rate, tt.repeated, got, tt.want)
 		}
 	}
@@ -743,7 +815,7 @@ func TestSnapshotSendBudget_FrameIsThroughInTime(t *testing.T) {
 	for _, rate := range []int64{leastRate, 100_003, 1 << 20, 3 << 20, 1 << 62} {
 		b := newSnapshotSendBudget(rate, newDrivenClock())
 		for repeated := int64(200); repeated <= 4<<20; repeated = repeated*5/4 + 1 {
-			frame := repeated + int64(snapshotSendDataSize(rate, repeated))
+			frame := repeated + int64(snapshotSendDataSize(rate, repeated, 0))
 			n := b.atOnce(frame)
 			if n < 1 || n > config.MaxConcurrentSnapshotSends {
 				t.Fatalf("%d transfers at once at %d B/s with frames of %d bytes", n, rate, frame)

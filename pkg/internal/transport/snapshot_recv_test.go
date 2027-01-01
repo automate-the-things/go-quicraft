@@ -2964,7 +2964,7 @@ func newTestTransfer(shardID, size, chunkSize uint64) *testTransfer {
 func newPacedTestTransfer(shardID, size uint64, rate int64, members proto.Membership) *testTransfer {
 	const path = "/var/lib/quicraft/snapshots/1/2/9"
 	repeated := proto.SnapshotChunk{Filepath: path, Membership: members}
-	x := newTestTransfer(shardID, size, uint64(snapshotSendDataSize(rate, snapshotRepeatedBytes(&repeated))))
+	x := newTestTransfer(shardID, size, uint64(snapshotSendDataSize(rate, snapshotRepeatedBytes(&repeated), size)))
 	x.filepath, x.members = path, members
 	return x
 }
