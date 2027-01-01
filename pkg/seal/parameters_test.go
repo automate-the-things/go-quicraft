@@ -1413,6 +1413,42 @@ func TestEarlierForm_ReloadOfTheClaimedGenerationKeepsTheForm(t *testing.T) {
 	})
 }
 
+// TestEarlierForm_DelegatedBarrierKeepsIt checks that a barrier whose strategy
+// encrypts for it writes the earlier form back as it was, with its claim.
+func TestEarlierForm_DelegatedBarrierKeepsIt(t *testing.T) {
+	ctx := context.Background()
+	s := &hwStrategy{hwEnc: &mockHWEncryptor{prefix: []byte("HW:")}}
+	src := MustNewBarrier(DefaultBarrierConfig(1))
+	if err := src.Initialize(ctx, s, Credentials{}); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	state := src.SealedRootKeyData()
+	state.LoadGeneration = 3
+	loaded := earlierForm(t, s, 1, state)
+	state.LoadGeneration = 2
+	backup := earlierForm(t, s, 1, state)
+
+	p := &recordingPersister{}
+	cfg := DefaultBarrierConfig(1)
+	cfg.StatePersister = p.persist
+	b := MustNewBarrier(cfg)
+	if err := b.SetSealedRootKey(loaded); err != nil {
+		t.Fatalf("SetSealedRootKey: %v", err)
+	}
+	if err := b.Unseal(ctx, s, Credentials{}); err != nil {
+		t.Fatalf("Unseal: %v", err)
+	}
+	if err := b.SetSealedRootKey(backup); err != nil {
+		t.Fatalf("SetSealedRootKey below the claim: %v", err)
+	}
+	last, calls := p.snapshot()
+	if calls != 1 || last.LoadGeneration != 3 {
+		t.Fatalf("%d writes, the last %+v, want one with load generation 3", calls, last)
+	}
+	checkEarlierForm(t, "the carried claim", last, loaded.Algorithm)
+	checkEarlierForm(t, "the barrier's own", b.SealedRootKeyData(), loaded.Algorithm)
+}
+
 // TestParameters_JSON checks the stored names of the fields, and that a sealed
 // root key without a record stores no field for it.
 func TestParameters_JSON(t *testing.T) {
