@@ -22,6 +22,7 @@ import (
 	"io"
 	"net"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -341,16 +342,11 @@ func TestContract_ProposeCopiesCommand(t *testing.T) {
 		// All n are in flight together, so the last one may wait behind
 		// the others. The limit of a step applies to the wait for each result.
 		rs, err := nh.Propose(session, buf, n*contractTimeout)
-		if err != nil {
-			t.Fatalf("Propose %d: %v", i, err)
-		}
-		// Whatever ends the test, also a failure before this result is
-		// awaited. Release may be called again after awaitResult.
+		states = append(states, contractRequest(t, fmt.Sprintf("Propose %d", i), rs, err))
 		t.Cleanup(rs.Release)
 		for j := range buf {
 			buf[j] = 0xFF
 		}
-		states = append(states, rs)
 	}
 	for i, rs := range states {
 		if r := awaitResult(t, fmt.Sprintf("Propose %d", i), rs); !r.Completed() {
@@ -638,8 +634,18 @@ func stopUnderRequests(t *testing.T, issue func(nh *NodeHost, sessions []*dbClie
 	}
 }
 
+// contractRequest returns the request of a submission, and fails the test when
+// the submission returned an error.
+func contractRequest(t testing.TB, what string, rs *RequestState, err error) *RequestState {
+	t.Helper()
+	if err != nil {
+		t.Fatalf("%s: %v", what, err)
+	}
+	return rs
+}
+
 // awaitResult waits for rs's result, with a deadline and a message.
-func awaitResult(t *testing.T, what string, rs *RequestState) RequestResult {
+func awaitResult(t testing.TB, what string, rs *RequestState) RequestResult {
 	t.Helper()
 	defer rs.Release()
 	select {
@@ -649,6 +655,102 @@ func awaitResult(t *testing.T, what string, rs *RequestState) RequestResult {
 		t.Fatalf("%s: no result before the deadline", what)
 	}
 	return RequestResult{}
+}
+
+// batchTB records what a batch of requests does with its test. Its Fatalf ends
+// the goroutine of the batch and leaves the real test running.
+type batchTB struct {
+	testing.TB
+	cleanups []func()
+	failure  string
+}
+
+func (b *batchTB) Helper() {}
+
+func (b *batchTB) Cleanup(f func()) { b.cleanups = append(b.cleanups, f) }
+
+func (b *batchTB) Fatalf(format string, args ...any) {
+	b.failure = fmt.Sprintf(format, args...)
+	runtime.Goexit()
+}
+
+// TestContractRequest_ReleasedWhenABatchEndsEarly: a test that submits several
+// requests and fails before it awaited them all still releases every request
+// it submitted, by the cleanup that contractRequest registers.
+func TestContractRequest_ReleasedWhenABatchEndsEarly(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// batch submits requests made by accept and ends with a failure.
+		batch    func(tb testing.TB, accept func() *RequestState)
+		accepted int
+		failure  string
+	}{
+		{
+			name: "a later submission fails",
+			batch: func(tb testing.TB, accept func() *RequestState) {
+				contractRequest(tb, "request 1", accept(), nil)
+				contractRequest(tb, "request 2", accept(), nil)
+				contractRequest(tb, "request 3", nil, ErrShardNotFound)
+			},
+			accepted: 2,
+			failure:  fmt.Sprintf("request 3: %v", ErrShardNotFound),
+		},
+		{
+			name: "an earlier result fails",
+			batch: func(tb testing.TB, accept func() *RequestState) {
+				first := contractRequest(tb, "request 1", accept(), nil)
+				contractRequest(tb, "request 2", accept(), nil)
+				contractRequest(tb, "request 3", accept(), nil)
+				if r := awaitResult(tb, "request 1", first); !r.Completed() {
+					tb.Fatalf("request 1: result code %v", r.code)
+				}
+			},
+			accepted: 3,
+			failure:  fmt.Sprintf("request 1: result code %v", RequestTerminated),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tb := &batchTB{TB: t}
+			var accepted []*RequestState
+			ended := make(chan struct{})
+			go func() {
+				defer close(ended)
+				tc.batch(tb, func() *RequestState {
+					rs := newResolvedRequestState(RequestResult{code: RequestTerminated})
+					accepted = append(accepted, rs)
+					return rs
+				})
+			}()
+			<-ended
+
+			unreleased := func() int {
+				n := 0
+				for _, rs := range accepted {
+					rs.mu.Lock()
+					if !rs.released {
+						n++
+					}
+					rs.mu.Unlock()
+				}
+				return n
+			}
+			if tb.failure != tc.failure {
+				t.Fatalf("the batch failed with %q, want %q", tb.failure, tc.failure)
+			}
+			if len(accepted) != tc.accepted {
+				t.Fatalf("the batch submitted %d requests, want %d", len(accepted), tc.accepted)
+			}
+			if unreleased() == 0 {
+				t.Fatal("every request was released when the batch ended: nothing is left for the cleanup")
+			}
+			for i := len(tb.cleanups) - 1; i >= 0; i-- {
+				tb.cleanups[i]()
+			}
+			if n := unreleased(); n != 0 {
+				t.Fatalf("%d of %d requests were not released after the cleanup", n, len(accepted))
+			}
+		})
+	}
 }
 
 // TestContract_StopShardEndsRequests: through the public calls, a config
@@ -682,11 +784,8 @@ func TestContract_StopShardEndsRequests(t *testing.T) {
 	terminated := func(r RequestResult) bool { return r.Terminated() }
 	stopUnderRequests(t, func(nh *NodeHost, sessions []*dbClient.Session) {
 		add := func(what string, rs *RequestState, err error, want func(RequestResult) bool) {
-			if err != nil {
-				t.Fatalf("%s: %v", what, err)
-			}
+			async = append(async, pending{what, contractRequest(t, what, rs, err), want})
 			t.Cleanup(rs.Release)
-			async = append(async, pending{what, rs, want})
 		}
 		rs, err := nh.RequestAddNonVoting(contractShardID, 2, "localhost:9998", 0, contractTimeout)
 		add("RequestAddNonVoting", rs, err, terminated)
