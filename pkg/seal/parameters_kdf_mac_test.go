@@ -33,8 +33,8 @@ func kdfEpoch(from uint64, kdf string) EpochParameters {
 }
 
 // namedRecord is a record whose state MAC has the names mac and kdf.
-func namedRecord(mac, kdf string, epochs ...EpochParameters) *SealParameters {
-	return &SealParameters{Epochs: epochs, StateMAC: MACParameters{MAC: mac, KDF: kdf}}
+func namedRecord(mac, kdf string, epochs ...EpochParameters) *Parameters {
+	return &Parameters{Epochs: epochs, StateMAC: MACParameters{MAC: mac, KDF: kdf}}
 }
 
 // namedConfig is a configuration with the names kdf and mac and a persister.

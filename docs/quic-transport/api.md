@@ -25,18 +25,20 @@ package. There is deliberately no `Transport` interface, no exported transport
 type, and no way to substitute an implementation; see
 [`architecture.md`](architecture.md).
 
-What an embedder controls is configuration and two host options:
+What an embedder controls is configuration and three host options:
 
 ```go
 func WithoutTransport() HostOption
 func WithPeerVerifier(v PeerVerifier) HostOption
+func WithPeerAuthenticator(a PeerAuthenticator) HostOption
 ```
 
 `WithoutTransport` disables the transport entirely: the QUIC transport is not
 constructed, and mTLS validation is skipped because there is nothing to
 validate. This is "no transport", not "QUIC without TLS". Use it for
-single-node embedded deployments and tests. `WithPeerVerifier` installs a check
-of each peer that runs after the mTLS handshake.
+single-node embedded deployments and tests. `WithPeerVerifier` and
+`WithPeerAuthenticator` each install a check of every peer that runs after the
+mTLS handshake; a host takes one of them.
 
 ## Configuration surface
 
@@ -230,9 +232,35 @@ It has no effect on a host without a transport. See
 
 ### Peer verification
 
-`quicraft.WithPeerVerifier(v quicraft.PeerVerifier) quicraft.HostOption` sets
-the host's one peer-verification hook. It is set once, when the host is built,
-and is never changed while it runs.
+The exchange has two versions, and a host runs the one its hook belongs to:
+
+| Option | Hook | What each end sends |
+|---|---|---|
+| `WithPeerVerifier(v)` | `PeerVerifier` | one proof over a TLS exporter value |
+| `WithPeerAuthenticator(a)` | `PeerAuthenticator` | one request, and one authenticator that answers the peer's request |
+
+A host takes one hook. It is set once, when the host is built, and is never
+changed while it runs. Without a hook nothing is sent or expected.
+
+Both ends of a connection must run the same version. A host with a hook and a
+host without one refuse each other in both directions, and so do a host with a
+`PeerVerifier` and a host with a `PeerAuthenticator`: the accepting end reports
+`PeerVerificationUnknownVersion` and the dialing end
+`PeerVerificationRefusedByPeer`. See
+[the usage guide](user.md#task-verify-every-peer-with-a-hook).
+
+`NewHost` refuses these before it touches the disk:
+
+| Refused | Error |
+|---|---|
+| a nil hook, or a nil pointer in the interface | `quicraft.ErrNilPeerVerifier`, `quicraft.ErrNilPeerAuthenticator` |
+| both hooks | `quicraft.ErrPeerHookConflict` |
+| a hook on a host without a transport (`WithoutTransport` or `TransportConfig.TransportDisabled`) | `quicraft.ErrPeerVerifierWithoutTransport`, `quicraft.ErrPeerAuthenticatorWithoutTransport` |
+
+`ReloadMTLS` leaves live connections and what they proved alone; a connection
+made after it runs the exchange again.
+
+#### `PeerVerifier`
 
 ```go
 type PeerVerifier interface {
@@ -258,16 +286,60 @@ peer. The exporter labels, `EXPERIMENTAL quicraft peer proof v1 dialer` and
 and versioned; see [Peer verification](engineering.md#peer-verification) and
 [Frame flags](engineering.md#frame-flags).
 
-Without the option nothing is sent or expected. A host with a hook and a host
-without one refuse each other in both directions; see
-[the usage guide](user.md#task-verify-every-peer-with-a-hook).
+#### `PeerAuthenticator`
 
-`NewHost` refuses `WithPeerVerifier(nil)` with `quicraft.ErrNilPeerVerifier`,
-and the option on a host without a transport (`WithoutTransport` or
-`TransportConfig.TransportDisabled`) with
-`quicraft.ErrPeerVerifierWithoutTransport`, before it touches the disk.
-`ReloadMTLS` leaves live connections and their proofs alone; a connection made
-after it runs the exchange again.
+This version carries what an exported authenticator (RFC 9261) needs: a request
+from each end, and the TLS state from which the hook derives its own exporter
+values.
+
+```go
+type PeerAuthenticator interface {
+	// Begin starts the authentication of one connection.
+	Begin(ctx context.Context, conn PeerConnection) (PeerAuthentication, error)
+}
+
+type PeerAuthentication interface {
+	// Request returns the request this end sends to the peer.
+	Request(ctx context.Context) ([]byte, error)
+	// Authenticate answers the peer's request with this end's authenticator.
+	Authenticate(ctx context.Context, request []byte) ([]byte, error)
+	// Verify checks the authenticator the peer sent for this end's request.
+	Verify(ctx context.Context, authenticator []byte) error
+}
+
+type PeerConnection struct {
+	Dialer bool                // true on the end that dialed, the TLS client
+	TLS    tls.ConnectionState // the completed TLS 1.3 handshake
+}
+```
+
+`PeerConnection.TLS` gives the exporter (`ExportKeyingMaterial`), the cipher
+suite, the peer's verified chain (`VerifiedChains`) and the certificate this
+end presented (`LocalCertificate`). Do not modify what it refers to.
+
+On every connection, in both directions, after the TLS 1.3 handshake and before
+any Raft message is accepted:
+
+1. The dialer calls `Begin` and `Request` and sends its request.
+2. The acceptor, once that request has arrived, calls `Begin` and `Request` and
+   sends its own.
+3. The dialer calls `Authenticate` with the acceptor's request and sends the
+   authenticator.
+4. The acceptor calls `Verify` and, only if it accepts, `Authenticate`, and
+   sends its authenticator.
+5. The dialer calls `Verify`.
+
+A nil error from `Verify` accepts the peer. The calls of one connection never
+overlap; calls for different connections may run concurrently. All of them run
+under the exchange's context: the handshake and both ends' calls share one
+5-second dial timeout, and a call that outlives it refuses the peer.
+
+A request is 1 to `quicraft.MaxPeerRequestSize` (65,535) bytes and an
+authenticator 1 to `quicraft.MaxPeerAuthenticatorSize` (262,144) bytes. The
+transport never reads either, and go-quicraft names no algorithm. So the
+transport cannot tell whether an authenticator belongs to its connection: the
+hook must bind it to the exporter values, the certificate and the role of
+`PeerConnection`, and to the request it answers.
 
 ### Closing one member's connections
 
@@ -278,7 +350,8 @@ code `0xB` (`QUICErrMemberClosed`), and returns how many open connections it
 closed. Connections with every other peer are not touched, and membership is
 not consulted or changed. The call is local to the host it runs on.
 `quicraft.NodeIdentityFromCertificate(leaf)` gives a leaf's identity, so a
-`Verify` names its peer with `NodeIdentityFromCertificate(chain[0])`.
+`Verify` names its peer with `NodeIdentityFromCertificate(chain[0])`; a
+`PeerAuthenticator` has the leaf in `PeerConnection.TLS.VerifiedChains[0][0]`.
 
 The order is: change what the hook answers for the member first, then call.
 A connection not yet registered when the call sweeps is not closed; its
@@ -306,6 +379,8 @@ snapshot being sent to it is aborted and sent again. See
 | `EventListener.OnConnectionFailed` | an outbound dial failed after its address resolved, including TLS refusals, a peer presenting the wrong identity and a peer the peer-verification exchange refused; or, with a nil `Err`, the 30-second sweep found an established outbound connection dead. An address that does not resolve gives no event, nor does a target without a host such as `":5000"`. A loss that a send notices first is followed by a re-dial without this event |
 | `quicraft.ErrInvalidNodeIdentity` | `Host.CloseMemberConnections` was given a string that is not `"spki:"` and 64 hex digits |
 | `quicraft.ErrNilPeerVerifier`, `quicraft.ErrPeerVerifierWithoutTransport` | `NewHost` was given `WithPeerVerifier(nil)`, or the option on a host without a transport |
+| `quicraft.ErrNilPeerAuthenticator`, `quicraft.ErrPeerAuthenticatorWithoutTransport` | the same for `WithPeerAuthenticator` |
+| `quicraft.ErrPeerHookConflict` | `NewHost` was given `WithPeerVerifier` and `WithPeerAuthenticator` |
 | `EventListener.OnPeerVerificationFailed` (`ConnectionInfo.Err` is a `*quicraft.PeerVerificationError`, matching `quicraft.ErrPeerVerification`) | the peer-verification exchange refused a peer, inbound or outbound; `Reason` names the step (`PeerVerificationNoProof`, `PeerVerificationHookRefused`, `PeerVerificationProveFailed`, `PeerVerificationProofTooLarge`, `PeerVerificationUnknownVersion`, `PeerVerificationTimedOut`, `PeerVerificationRefusedByPeer`, `PeerVerificationNoBinding`) and `Err` the cause, the hook's own error included. The connection is closed with application code `0xA`, and none of the peer's Raft messages is processed. |
 
 Host-level errors and the full vocabulary are in

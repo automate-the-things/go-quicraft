@@ -137,8 +137,9 @@ current term T can have sent it an entry of term T, so a committed entry of
 term T on the follower proves that leader had already committed it. The leader
 therefore does not refuse a forwarded read under this rule either. It can still
 refuse one during a leadership transfer, and the caller then gets
-`ErrReadIndexNotReady`. Every replica that serves reads gets the event;
-witnesses store no log and are excluded.
+`ErrReadIndexNotReady`. Every replica that serves reads gets the event.
+A witness gets none because it cannot serve reads: its log keeps the index and
+term of each entry and the configuration entries, but no command data.
 
 **It is published with the leader and term, as one triple.** The peer's
 leader/term seqlock carries `(leaderID, term, readReady)`, written together by

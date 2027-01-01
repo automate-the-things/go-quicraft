@@ -20,11 +20,16 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"runtime"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/jeremyhahn/go-enclave"
 )
 
 // heldError is an error whose text method waits for release and then writes to
@@ -197,8 +202,10 @@ var persistFailures = []struct {
 }
 
 // failPersist runs case i of persistFailures with a persister that returns
-// cause(b). It returns how the call ended, its log records, and that error.
-func failPersist(t *testing.T, i int, cause func(b *Barrier) error) (rotateOutcome, string, error) {
+// cause(b), and atReturn at the moment the call returns. It returns how the call
+// ended, its log records, and that error. It fails the test when a record of a
+// call other than Rotate comes after the return.
+func failPersist(t *testing.T, i int, cause func(b *Barrier) error, atReturn func()) (rotateOutcome, string, error) {
 	t.Helper()
 	c := persistFailures[i]
 	s := testStrategy(t)
@@ -210,9 +217,19 @@ func failPersist(t *testing.T, i int, cause func(b *Barrier) error) (rotateOutco
 	}
 	store.err = cause(b)
 	var logs bytes.Buffer
-	out := callWithHandler(t, slog.NewTextHandler(&logs, nil), func() (uint64, error) {
+	var written string
+	out := callWithHandlerAt(t, slog.NewTextHandler(&logs, nil), func() (uint64, error) {
 		return 0, c.call(b, s, older)
+	}, func() {
+		atReturn()
+		// The records of Rotate are written on another goroutine.
+		if c.op != "rotate" {
+			written = logs.String()
+		}
 	})
+	if c.op != "rotate" && (written == "" || written != logs.String()) {
+		t.Errorf("the records at the return are\n%s\nand later\n%s", written, logs.String())
+	}
 	return out, logs.String(), store.err
 }
 
@@ -229,7 +246,11 @@ func TestStatePersistErrorIsReadByManyGoroutines(t *testing.T) {
 	for i, c := range persistFailures {
 		t.Run(c.name, func(t *testing.T) {
 			lazy := &lazyError{}
-			out, _, _ := failPersist(t, i, func(*Barrier) error { return lazy })
+			formatted := 0
+			out, _, _ := failPersist(t, i, func(*Barrier) error { return lazy }, func() { formatted = lazy.calls })
+			if formatted != 1 {
+				t.Fatalf("the persister's error was formatted %d time(s) when the call returned, want 1", formatted)
+			}
 			var persistErr *StatePersistError
 			if out.panicked != nil || !errors.As(out.err, &persistErr) || !errors.Is(out.err, lazy) {
 				t.Fatalf("the call ended with %+v, want a *StatePersistError that wraps the persister's", out)
@@ -265,7 +286,7 @@ func TestStatePersistErrorIsReadByManyGoroutines(t *testing.T) {
 func TestStatePersistErrorCauseMayUseTheBarrier(t *testing.T) {
 	for i, c := range persistFailures {
 		t.Run(c.name, func(t *testing.T) {
-			out, logs, cause := failPersist(t, i, func(b *Barrier) error { return &epochReadingError{b} })
+			out, logs, cause := failPersist(t, i, func(b *Barrier) error { return &epochReadingError{b} }, func() {})
 			if out.panicked != nil || !errors.Is(out.err, cause) {
 				t.Fatalf("the call ended with %+v, want the persister's error", out)
 			}
@@ -294,7 +315,7 @@ func TestStatePersistErrorWhoseCausePanics(t *testing.T) {
 	} {
 		for i, c := range persistFailures {
 			t.Run(p.name+"/"+c.name, func(t *testing.T) {
-				out, _, cause := failPersist(t, i, func(*Barrier) error { return &panickingError{p.value} })
+				out, _, cause := failPersist(t, i, func(*Barrier) error { return &panickingError{p.value} }, func() {})
 				if out.panicked != nil || !errors.Is(out.err, cause) {
 					t.Fatalf("the call panicked with %v or lost the persister's error", out.panicked)
 				}
@@ -328,36 +349,78 @@ func (refusingStrategy) UnsealRootKey(context.Context, *SealedRootKey, Credentia
 	return nil, ErrDecryptionFailed
 }
 
-// TestStatePersistFailureIsLoggedWithItsText pins the two records that hold the
-// text of an error: it is built when the lock is released, and an error with a
-// logged form of its own is logged as that.
-func TestStatePersistFailureIsLoggedWithItsText(t *testing.T) {
-	for _, c := range []struct {
-		name, message, key string
-		// call makes the unsealed barrier b meet value.
-		call func(b *Barrier, s SealingStrategy, store *reloadStore, newer *SealedRootKey, value error) error
-		want error
-	}{
-		{
-			name: "backoff", message: "unseal backoff state was not persisted", key: "error", want: ErrDecryptionFailed,
-			call: func(b *Barrier, s SealingStrategy, store *reloadStore, _ *SealedRootKey, value error) error {
-				if err := b.Seal(); err != nil {
-					return err
-				}
-				store.err = value
-				return b.Unseal(context.Background(), refusingStrategy{s}, Credentials{})
-			},
+// valueRecords are the calls whose record holds an error of the embedder's code
+// itself, under key.
+var valueRecords = []struct {
+	name, message, key string
+	// call makes the unsealed barrier b meet value.
+	call func(b *Barrier, s SealingStrategy, store *reloadStore, newer *SealedRootKey, value error) error
+	want error
+}{
+	{
+		name: "backoff", message: "unseal backoff state was not persisted", key: "error", want: ErrDecryptionFailed,
+		call: func(b *Barrier, s SealingStrategy, store *reloadStore, _ *SealedRootKey, value error) error {
+			if err := b.Seal(); err != nil {
+				return err
+			}
+			store.err = value
+			return b.Unseal(context.Background(), refusingStrategy{s}, Credentials{})
 		},
-		{
-			name: "superseded", message: "claimed by another loader", key: "open_error", want: ErrBarrierSuperseded,
-			call: func(b *Barrier, _ SealingStrategy, _ *reloadStore, newer *SealedRootKey, value error) error {
-				opens := 0
-				b.rootKey = failingOpenSealed{Sealed: b.rootKey, opens: &opens, err: value}
-				newer.LoadGeneration++
-				return b.SetSealedRootKey(newer)
-			},
+	},
+	{
+		name: "superseded", message: "claimed by another loader", key: "open_error", want: ErrBarrierSuperseded,
+		call: func(b *Barrier, _ SealingStrategy, _ *reloadStore, newer *SealedRootKey, value error) error {
+			opens := 0
+			b.rootKey = failingOpenSealed{Sealed: b.rootKey, opens: &opens, err: value}
+			newer.LoadGeneration++
+			return b.SetSealedRootKey(newer)
 		},
-	} {
+	},
+	{
+		name: "release", message: "sealed key release failed", key: "error",
+		call: func(b *Barrier, _ SealingStrategy, _ *reloadStore, _ *SealedRootKey, value error) error {
+			b.rootKey = refusingSealedWith{b.rootKey, value}
+			return b.Seal()
+		},
+	},
+}
+
+// refusingSealedWith is a sealed key whose release fails with err after it is
+// done.
+type refusingSealedWith struct {
+	enclave.Sealed
+	err error
+}
+
+func (r refusingSealedWith) Destroy() error {
+	if err := r.Sealed.Destroy(); err != nil {
+		return err
+	}
+	return r.err
+}
+
+// callForValue runs case i of valueRecords with h as the log handler, and atReturn at the moment the
+// call returns. value makes the error it meets.
+func callForValue(t *testing.T, i int, h slog.Handler, value func(b *Barrier) error, atReturn func()) {
+	t.Helper()
+	c := valueRecords[i]
+	s := testStrategy(t)
+	t.Cleanup(func() { _ = s.Close() })
+	store := &reloadStore{}
+	b, _, newer := store.twoClaims(t, s)
+	out := callWithHandlerAt(t, h, func() (uint64, error) {
+		return 0, c.call(b, s, store, newer, value(b))
+	}, atReturn)
+	if out.panicked != nil || !errors.Is(out.err, c.want) {
+		t.Fatalf("the call ended with %+v, want %v", out, c.want)
+	}
+}
+
+// TestRecordHoldsTheErrorItself pins the records that hold an error of the
+// embedder's code: it is formatted when the lock is released and before the call
+// returns, and an error with a logged form of its own is logged as that.
+func TestRecordHoldsTheErrorItself(t *testing.T) {
+	for i, c := range valueRecords {
 		for _, v := range []struct {
 			name  string
 			value func(b *Barrier) error
@@ -367,23 +430,622 @@ func TestStatePersistFailureIsLoggedWithItsText(t *testing.T) {
 			{"logged form", func(*Barrier) error { return &redactedError{} }, "the text for logs"},
 		} {
 			t.Run(c.name+"/"+v.name, func(t *testing.T) {
-				s := testStrategy(t)
-				t.Cleanup(func() { _ = s.Close() })
-				store := &reloadStore{}
-				b, _, newer := store.twoClaims(t, s)
 				var logs bytes.Buffer
-				out := callWithHandler(t, slog.NewTextHandler(&logs, nil), func() (uint64, error) {
-					return 0, c.call(b, s, store, newer, v.value(b))
-				})
-				if out.panicked != nil || !errors.Is(out.err, c.want) {
-					t.Fatalf("the call ended with %+v, want %v", out, c.want)
-				}
+				var written string
+				callForValue(t, i, slog.NewTextHandler(&logs, nil), v.value, func() { written = logs.String() })
 				want := fmt.Sprintf(" %s=%q", c.key, v.want)
-				if line := recordWith(t, logs.String(), c.message); !strings.Contains(line, want) {
+				if line := recordWith(t, written, c.message); !strings.Contains(line, want) {
 					t.Fatalf("record %q does not contain %q", line, want)
 				}
 			})
 		}
+	}
+}
+
+// typedError is an error a log handler recognises by its type. It counts the
+// calls of its text method.
+type typedError struct{ calls int }
+
+func (e *typedError) Error() string {
+	e.calls++
+	return "the sealed text"
+}
+
+// TestReplaceAttrRecognisesTheErrorByType pins that the log handler gets the
+// error with its type: a ReplaceAttr that replaces it leaves its text method
+// uncalled.
+func TestReplaceAttrRecognisesTheErrorByType(t *testing.T) {
+	for i, c := range valueRecords {
+		t.Run(c.name, func(t *testing.T) {
+			value := &typedError{}
+			var logs bytes.Buffer
+			h := slog.NewTextHandler(&logs, &slog.HandlerOptions{ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
+				if err, ok := a.Value.Any().(*typedError); ok && err == value {
+					a.Value = slog.StringValue("recognised")
+				}
+				return a
+			}})
+			callForValue(t, i, h, func(*Barrier) error { return value }, func() {
+				if value.calls != 0 {
+					t.Errorf("the replaced error was formatted %d time(s), want none", value.calls)
+				}
+			})
+			if line := recordWith(t, logs.String(), c.message); !strings.Contains(line, " "+c.key+"=recognised") {
+				t.Fatalf("record %q does not hold the replaced error", line)
+			}
+		})
+	}
+}
+
+// loggedTypedError is a typedError with a logged form, whose calls it counts too.
+type loggedTypedError struct{ typedError }
+
+func (e *loggedTypedError) LogValue() slog.Value {
+	e.calls++
+	return slog.StringValue("the text for logs")
+}
+
+// TestDisabledLevelCallsNoMethodOfTheError pins that a record of a level that is
+// not enabled calls neither the text method nor the LogValue method of its error
+// and does not take the turn for them.
+func TestDisabledLevelCallsNoMethodOfTheError(t *testing.T) {
+	for i, c := range valueRecords {
+		t.Run(c.name, func(t *testing.T) {
+			plain, logged := &typedError{}, &loggedTypedError{}
+			for _, value := range []error{plain, logged} {
+				callForValue(t, i, slog.DiscardHandler, func(*Barrier) error { return value }, func() {
+					if plain.calls != 0 && value == error(plain) || logged.calls != 0 {
+						t.Errorf("the methods of the errors were called %d and %d time(s), want none", plain.calls, logged.calls)
+					}
+				})
+			}
+		})
+	}
+	b := MustNewBarrier(DefaultBarrierConfig(1))
+	callWithHandler(t, slog.DiscardHandler, func() (uint64, error) {
+		b.writeValueRecord(slog.LevelError, &typedError{}, func(logFunc, any) { t.Error("a record of a disabled level was written") })
+		return 0, nil
+	})
+}
+
+// firstAskedHandler admits a record of level only at the first question for that
+// level, and keeps the records of the level it is given. Other levels are off.
+type firstAskedHandler struct {
+	level slog.Level
+
+	mu      sync.Mutex
+	asked   int
+	records []slog.Record
+}
+
+func (h *firstAskedHandler) Enabled(_ context.Context, level slog.Level) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if level != h.level {
+		return false
+	}
+	h.asked++
+	return h.asked == 1
+}
+
+func (h *firstAskedHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *firstAskedHandler) WithGroup(string) slog.Handler      { return h }
+
+func (h *firstAskedHandler) Handle(_ context.Context, r slog.Record) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.records = append(h.records, r)
+	return nil
+}
+
+// wantOne checks that h was asked once and got one record, that the record has
+// the level of h and message, and that source, a function of this package, is
+// its source position.
+func (h *firstAskedHandler) wantOne(t *testing.T, message, source string) {
+	t.Helper()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.asked != 1 || len(h.records) != 1 {
+		t.Fatalf("the handler was asked %d time(s) and got %d record(s), want 1 and 1", h.asked, len(h.records))
+	}
+	r := h.records[0]
+	if r.Level != h.level || !strings.Contains(r.Message, message) || r.Time.IsZero() {
+		t.Errorf("the record is %q of level %v at %v, want %q of level %v with a time", r.Message, r.Level, r.Time, message, h.level)
+	}
+	frame, _ := runtime.CallersFrames([]uintptr{r.PC}).Next()
+	if !strings.Contains(frame.Function, "/pkg/seal."+source) {
+		t.Errorf("the source of the record is %s, want %s", frame.Function, source)
+	}
+}
+
+// TestHandlerIsAskedOncePerRecord pins that a record that holds an error value
+// reaches a handler that admits only the first question for its level, and that
+// its source position is the function that logs.
+func TestHandlerIsAskedOncePerRecord(t *testing.T) {
+	wants := map[string]struct {
+		level  slog.Level
+		source string
+	}{
+		"backoff":    {slog.LevelWarn, "(*Barrier).persistBackoffState.func"},
+		"superseded": {slog.LevelError, "(*Barrier).supersedeLocked.func"},
+		"release":    {slog.LevelWarn, "warnSealedRelease"},
+	}
+	for i, c := range valueRecords {
+		t.Run(c.name, func(t *testing.T) {
+			want, ok := wants[c.name]
+			if !ok {
+				t.Fatal("no level and source for this record")
+			}
+			h := &firstAskedHandler{level: want.level}
+			callForValue(t, i, h, func(*Barrier) error { return errReleaseRefused }, func() {})
+			h.wantOne(t, c.message, want.source)
+		})
+	}
+}
+
+// openingSealed is a sealed key whose opened buffers fail their release with err
+// after it is done.
+type openingSealed struct {
+	enclave.Sealed
+	err error
+}
+
+func (o openingSealed) Open(ctx context.Context) (enclave.ByteAccess, error) {
+	buf, err := o.Sealed.Open(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return refusingBufferWith{buf, o.err}, nil
+}
+
+type refusingBufferWith struct {
+	enclave.ByteAccess
+	err error
+}
+
+func (r refusingBufferWith) Destroy() error {
+	if err := r.ByteAccess.Destroy(); err != nil {
+		return err
+	}
+	return r.err
+}
+
+// TestRootKeyReleaseWarningTakesTheTurn pins that a RootKey and a
+// PurgeEpochsBefore whose opened root key was refused its release with the same
+// error do not run the LogValue method of that error at once, whichever of them
+// logs first, and that RootKey does not wait for the log handler. Under -race
+// the write in heldValue.LogValue reports two calls that overlap.
+func TestRootKeyReleaseWarningTakesTheTurn(t *testing.T) {
+	ctx := context.Background()
+	for _, rootKeyFirst := range []bool{true, false} {
+		t.Run(fmt.Sprintf("root key first=%t", rootKeyFirst), func(t *testing.T) {
+			s := testStrategy(t)
+			t.Cleanup(func() { _ = s.Close() })
+			b, _, _ := (&reloadStore{}).twoClaims(t, s)
+			if _, err := b.Rotate(ctx); err != nil {
+				t.Fatalf("Rotate: %v", err)
+			}
+			value := &heldValue{entered: make(chan struct{}, 2), release: make(chan struct{})}
+			release := sync.OnceFunc(func() { close(value.release) })
+			defer release()
+			b.rootKey = openingSealed{b.rootKey, value}
+			persisted := make(chan struct{}, 1)
+			b.config.StatePersister = func(*SealedRootKey) error {
+				persisted <- struct{}{}
+				return nil
+			}
+
+			var logs bytes.Buffer
+			out := callWithHandler(t, slog.NewTextHandler(&logs, nil), func() (uint64, error) {
+				// A failed step must not leave the log handler held.
+				defer release()
+				wait := func(ch <-chan struct{}, what string) error {
+					select {
+					case <-ch:
+						return nil
+					case <-time.After(5 * time.Second):
+						return errors.New(what)
+					}
+				}
+				entered := func() error { return wait(value.entered, "the first record did not ask for the logged form") }
+				// rootKey returns while the log handler is held.
+				rootKey := func() error {
+					ended := make(chan struct{})
+					var err error
+					go func() {
+						defer close(ended)
+						_, err = b.RootKey(ctx)
+					}()
+					if werr := wait(ended, "RootKey waited for the log handler"); werr != nil {
+						return werr
+					}
+					return err
+				}
+				purged := make(chan error, 1)
+				purge := func() error {
+					go func() {
+						_, err := b.PurgeEpochsBefore(ctx, 2)
+						purged <- err
+					}()
+					return wait(persisted, "PurgeEpochsBefore did not persist its state")
+				}
+
+				steps := []func() error{rootKey, entered, purge}
+				if !rootKeyFirst {
+					steps = []func() error{purge, entered, rootKey}
+				}
+				for _, step := range steps {
+					if err := step(); err != nil {
+						return 0, err
+					}
+				}
+				select {
+				case <-value.entered:
+					return 0, errors.New("two records asked for the logged form at once")
+				case <-time.After(50 * time.Millisecond):
+				}
+				release()
+				select {
+				case err := <-purged:
+					return 0, err
+				case <-time.After(5 * time.Second):
+					return 0, errors.New("PurgeEpochsBefore did not end")
+				}
+			})
+			if out != (rotateOutcome{}) {
+				t.Fatalf("the calls ended with %+v, want a plain return", out)
+			}
+			want := `msg="quicraft/seal: locked memory release was refused or ran without a wipe" enclave="root key" error="the text for logs"`
+			if got := strings.Count(logs.String(), want); got != 2 {
+				t.Errorf("%d record(s) hold the logged form, want 2; logs:\n%s", got, logs.String())
+			}
+			if value.calls != 2 {
+				t.Errorf("LogValue ran %d time(s), want 2", value.calls)
+			}
+		})
+	}
+}
+
+// TestRootKeyReleaseWarningAsksOnce pins level, source and the single question
+// to the handler for the warning of RootKey.
+func TestRootKeyReleaseWarningAsksOnce(t *testing.T) {
+	s := testStrategy(t)
+	t.Cleanup(func() { _ = s.Close() })
+	b, _, _ := (&reloadStore{}).twoClaims(t, s)
+	b.rootKey = openingSealed{b.rootKey, errReleaseRefused}
+	h := &firstAskedHandler{level: slog.LevelWarn}
+	out := callWithHandler(t, h, func() (uint64, error) {
+		_, err := b.RootKey(context.Background())
+		return 0, err
+	})
+	if out != (rotateOutcome{}) {
+		t.Fatalf("RootKey ended with %+v, want a plain return", out)
+	}
+	h.wantOne(t, "locked memory release was refused", "warnEnclaveRelease")
+}
+
+// heldValue is an error whose LogValue method announces itself on entered, waits
+// for release and then writes to the error.
+type heldValue struct {
+	entered chan struct{}
+	release chan struct{}
+	calls   int
+}
+
+func (*heldValue) Error() string { return "the sealed text" }
+
+func (e *heldValue) LogValue() slog.Value {
+	e.entered <- struct{}{}
+	<-e.release
+	e.calls++
+	return slog.StringValue("the text for logs")
+}
+
+// TestFailedUnsealsLogOneErrorAtATime pins that two failed Unseal calls whose
+// persister returned the same error do not run its LogValue method at once, and
+// that the second call writes its record with the type of the error when the
+// first does not finish in time. Under -race the write in heldValue.LogValue
+// reports two calls that overlap.
+func TestFailedUnsealsLogOneErrorAtATime(t *testing.T) {
+	for _, late := range []bool{false, true} {
+		t.Run(fmt.Sprintf("late=%t", late), func(t *testing.T) {
+			s := testStrategy(t)
+			t.Cleanup(func() { _ = s.Close() })
+			value := &heldValue{entered: make(chan struct{}, 2), release: make(chan struct{})}
+			release := sync.OnceFunc(func() { close(value.release) })
+			defer release()
+			b, _, _ := (&reloadStore{}).twoClaims(t, s)
+			if err := b.Seal(); err != nil {
+				t.Fatalf("Seal: %v", err)
+			}
+			persists := make(chan struct{}, 2)
+			b.config.StatePersister = func(*SealedRootKey) error {
+				persists <- struct{}{}
+				return value
+			}
+
+			var logs bytes.Buffer
+			callWithHandler(t, slog.NewTextHandler(&logs, nil), func() (uint64, error) {
+				ended := make(chan error, 2)
+				unseal := func() { ended <- b.Unseal(context.Background(), refusingStrategy{s}, Credentials{}) }
+				// wait reports whether ch gave a value.
+				wait := func(ch <-chan struct{}, what string) {
+					select {
+					case <-ch:
+					case <-time.After(5 * time.Second):
+						t.Error(what)
+					}
+				}
+				go unseal()
+				wait(persists, "the first Unseal did not persist its failure")
+				wait(value.entered, "the first record did not ask for the logged form")
+				go unseal()
+				wait(persists, "the second Unseal did not persist its failure")
+				first := 0
+				if late {
+					// The first call is still in LogValue, so this is the second.
+					if err := <-ended; !errors.Is(err, ErrDecryptionFailed) {
+						t.Errorf("Unseal = %v, want ErrDecryptionFailed", err)
+					}
+					first = 1
+				} else {
+					select {
+					case <-value.entered:
+						t.Error("two records asked for the logged form at once")
+					case <-time.After(50 * time.Millisecond):
+					}
+				}
+				release()
+				for range 2 - first {
+					if err := <-ended; !errors.Is(err, ErrDecryptionFailed) {
+						t.Errorf("Unseal = %v, want ErrDecryptionFailed", err)
+					}
+				}
+				return 0, nil
+			})
+
+			second, calls := `failed_attempts=2 error="the text for logs"`, 2
+			if late {
+				second, calls = "failed_attempts=2 error=*seal.heldValue", 1
+			}
+			for _, want := range []string{`failed_attempts=1 error="the text for logs"`, second} {
+				if !strings.Contains(logs.String(), want) {
+					t.Errorf("the records do not contain %q:\n%s", want, logs.String())
+				}
+			}
+			if value.calls != calls {
+				t.Errorf("LogValue ran %d time(s), want %d", value.calls, calls)
+			}
+		})
+	}
+}
+
+// TestNilStatePersistErrorIsReturnedUnchanged pins that a nil *StatePersistError
+// a provider returns as its error reaches the caller as it is.
+func TestNilStatePersistErrorIsReturnedUnchanged(t *testing.T) {
+	ctx := context.Background()
+	for name, call := range map[string]func(b *Barrier) error{
+		"rotate": func(b *Barrier) error {
+			_, err := b.Rotate(ctx)
+			return err
+		},
+		"purge": func(b *Barrier) error {
+			_, err := b.PurgeEpochsBefore(ctx, 2)
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := testStrategy(t)
+			t.Cleanup(func() { _ = s.Close() })
+			b, _, _ := (&reloadStore{}).twoClaims(t, s)
+			if _, err := b.Rotate(ctx); err != nil {
+				t.Fatalf("Rotate: %v", err)
+			}
+			opens := 0
+			var none *StatePersistError
+			b.rootKey = failingOpenSealed{Sealed: b.rootKey, opens: &opens, err: none}
+			err := call(b)
+			if err != error(none) || opens != 1 {
+				t.Fatalf("the call returned a %T after %d open(s), want the nil *StatePersistError of the provider after 1", err, opens)
+			}
+		})
+	}
+}
+
+// messageHandler calls onRecord for every record, and holds no lock meanwhile.
+type messageHandler struct {
+	onRecord func(r slog.Record)
+}
+
+func (messageHandler) Enabled(context.Context, slog.Level) bool { return true }
+func (h messageHandler) WithAttrs([]slog.Attr) slog.Handler     { return h }
+func (h messageHandler) WithGroup(string) slog.Handler          { return h }
+
+func (h messageHandler) Handle(_ context.Context, r slog.Record) error {
+	h.onRecord(r)
+	return nil
+}
+
+// TestLogHandlerMayCallAMethodThatWritesRecords pins the nested call: the records
+// of a PurgeEpochsBefore that the handler of an Unseal record makes reach the
+// handler before that purge returns.
+func TestLogHandlerMayCallAMethodThatWritesRecords(t *testing.T) {
+	ctx := context.Background()
+	s := testStrategy(t)
+	t.Cleanup(func() { _ = s.Close() })
+	b, _, _ := (&reloadStore{}).twoClaims(t, s)
+	if _, err := b.Rotate(ctx); err != nil {
+		t.Fatalf("Rotate: %v", err)
+	}
+	if err := b.Seal(); err != nil {
+		t.Fatalf("Seal: %v", err)
+	}
+	want := []string{"barrier unsealed", "old DEK purged"}
+	var messages, nested []string
+	h := messageHandler{onRecord: func(r slog.Record) {
+		messages = append(messages, r.Message)
+		if r.Message != want[0] {
+			return
+		}
+		if purged, err := b.PurgeEpochsBefore(ctx, 2); purged != 1 || err != nil {
+			t.Errorf("PurgeEpochsBefore in the handler = (%d, %v), want (1, nil)", purged, err)
+		}
+		nested = slices.Clone(messages)
+	}}
+	out := callWithHandler(t, h, func() (uint64, error) { return 0, b.Unseal(ctx, s, Credentials{}) })
+	if out != (rotateOutcome{}) {
+		t.Fatalf("Unseal ended with %+v, want a plain return", out)
+	}
+	if !slices.Equal(nested, want) || !slices.Equal(messages, want) {
+		t.Fatalf("the records are %q when the purge returned and %q at the end, want %q", nested, messages, want)
+	}
+}
+
+// TestLogHandlerOfAnErrorMayMeetTheSameError pins that a handler that makes a
+// second record with the same error, while it handles the first, does not block:
+// the inner record names the error by its type.
+func TestLogHandlerOfAnErrorMayMeetTheSameError(t *testing.T) {
+	s := testStrategy(t)
+	t.Cleanup(func() { _ = s.Close() })
+	store := &reloadStore{}
+	b, _, _ := store.twoClaims(t, s)
+	if err := b.Seal(); err != nil {
+		t.Fatalf("Seal: %v", err)
+	}
+	store.err = &lazyError{}
+	unseal := func() error { return b.Unseal(context.Background(), refusingStrategy{s}, Credentials{}) }
+	var logs bytes.Buffer
+	text := slog.NewTextHandler(&logs, nil)
+	h := messageHandler{onRecord: func(r slog.Record) {
+		if logs.Len() == 0 {
+			// The record of the outer call, written first to end the nesting.
+			_ = text.Handle(context.Background(), r)
+			if err := unseal(); !errors.Is(err, ErrDecryptionFailed) {
+				t.Errorf("Unseal in the handler = %v, want ErrDecryptionFailed", err)
+			}
+			return
+		}
+		_ = text.Handle(context.Background(), r)
+	}}
+	out := callWithHandler(t, h, func() (uint64, error) { return 0, unseal() })
+	if out.panicked != nil || !errors.Is(out.err, ErrDecryptionFailed) {
+		t.Fatalf("Unseal ended with %+v, want ErrDecryptionFailed", out)
+	}
+	for _, want := range []string{
+		`failed_attempts=1 error="epoch record is not writable"`,
+		"failed_attempts=2 error=*seal.lazyError",
+	} {
+		if !strings.Contains(logs.String(), want) {
+			t.Errorf("the records do not contain %q:\n%s", want, logs.String())
+		}
+	}
+}
+
+// TestCallsWaitForTheLogHandler pins which calls return after the log handler has
+// finished with their records: Reset does not, as its records are written on
+// another goroutine.
+func TestCallsWaitForTheLogHandler(t *testing.T) {
+	ctx := context.Background()
+	for _, c := range []struct {
+		name string
+		// prepare makes the unsealed barrier b ready for call.
+		prepare func(b *Barrier) error
+		call    func(b *Barrier, s SealingStrategy, older *SealedRootKey) error
+		waits   bool
+	}{
+		{
+			name: "unseal", prepare: (*Barrier).Seal, waits: true,
+			call: func(b *Barrier, s SealingStrategy, _ *SealedRootKey) error { return b.Unseal(ctx, s, Credentials{}) },
+		},
+		{
+			name: "purge", waits: true,
+			prepare: func(b *Barrier) error {
+				_, err := b.Rotate(ctx)
+				return err
+			},
+			call: func(b *Barrier, _ SealingStrategy, _ *SealedRootKey) error {
+				_, err := b.PurgeEpochsBefore(ctx, 2)
+				return err
+			},
+		},
+		{
+			name: "live reload", prepare: func(*Barrier) error { return nil }, waits: true,
+			call: func(b *Barrier, _ SealingStrategy, older *SealedRootKey) error { return b.SetSealedRootKey(older) },
+		},
+		{
+			name: "reset", prepare: (*Barrier).Seal,
+			call: func(b *Barrier, _ SealingStrategy, _ *SealedRootKey) error { return b.Reset() },
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s := testStrategy(t)
+			t.Cleanup(func() { _ = s.Close() })
+			b, older, _ := (&reloadStore{}).twoClaims(t, s)
+			if err := c.prepare(b); err != nil {
+				t.Fatalf("prepare: %v", err)
+			}
+			// A call that waits cannot return while its handler does.
+			limit := 5 * time.Second
+			if c.waits {
+				limit = 50 * time.Millisecond
+			}
+			returned := make(chan struct{})
+			var handled atomic.Int64
+			var returnedFirst atomic.Bool
+			h := messageHandler{onRecord: func(slog.Record) {
+				select {
+				case <-returned:
+					returnedFirst.Store(true)
+				case <-time.After(limit):
+				}
+				handled.Add(1)
+			}}
+			var atReturn int64
+			out := callWithHandlerAt(t, h, func() (uint64, error) { return 0, c.call(b, s, older) }, func() {
+				atReturn = handled.Load()
+				close(returned)
+			})
+			if out != (rotateOutcome{}) {
+				t.Fatalf("the call ended with %+v, want a plain return", out)
+			}
+			if handled.Load() == 0 {
+				t.Fatal("the call wrote no record")
+			}
+			if waited := atReturn == handled.Load() && !returnedFirst.Load(); waited != c.waits {
+				t.Fatalf("the call returned after %d of %d record(s), waited = %t, want %t", atReturn, handled.Load(), waited, c.waits)
+			}
+		})
+	}
+}
+
+// TestReleaseWarningDuringAPanicLeavesThePanic pins that the warning of a
+// deferred release that runs while an operation panics is written on another
+// goroutine, and that the panic reaches the caller.
+func TestReleaseWarningDuringAPanicLeavesThePanic(t *testing.T) {
+	sealed, err := enclave.NewSealed(context.Background(), []byte("a data key of thirty-two bytes!!"))
+	if err != nil {
+		t.Fatalf("NewSealed: %v", err)
+	}
+	b := MustNewBarrier(DefaultBarrierConfig(1))
+	var messages []string
+	onCaller := false
+	h := messageHandler{onRecord: func(r slog.Record) {
+		messages = append(messages, r.Message)
+		onCaller = onCaller || strings.Contains(string(debug.Stack()), "seal.callWithHandler")
+		_ = b.CurrentEpoch()
+		panic("log handler")
+	}}
+	out := callWithHandler(t, h, func() (uint64, error) {
+		return 0, b.runLocked(func() error {
+			defer b.releaseSealedLocked(refusingSealed{sealed}, "test key")
+			panic("operation")
+		})
+	})
+	if out.panicked != "operation" {
+		t.Fatalf("the caller got the panic %v, want the operation's", out.panicked)
+	}
+	if !slices.Equal(messages, []string{"quicraft/seal: sealed key release failed"}) || onCaller {
+		t.Fatalf("the records are %q, on the caller's goroutine: %t; want the warning on another", messages, onCaller)
 	}
 }
 
@@ -418,9 +1080,12 @@ func TestLogHandlerMayReadTheBarrier(t *testing.T) {
 		call func(b *Barrier, s SealingStrategy, store *reloadStore, older *SealedRootKey) (call func() error, want error)
 		// messages are the starts of the records, in order.
 		messages []string
+		// later is set when the records are written on another goroutine; the
+		// other calls return after all of them.
+		later bool
 	}{
 		{
-			name: "reset with failing trackers",
+			name: "reset with failing trackers", later: true,
 			call: func(b *Barrier, _ SealingStrategy, _ *reloadStore, _ *SealedRootKey) (func() error, error) {
 				b.invocations = &mockInvocationCounter{resetErr: errPersist}
 				b.nonceTracker = &mockNonceTracker{clearErr: errPersist}
@@ -464,6 +1129,30 @@ func TestLogHandlerMayReadTheBarrier(t *testing.T) {
 			messages: []string{"old DEK purged"},
 		},
 		{
+			name: "purge with refused releases",
+			call: func(b *Barrier, _ SealingStrategy, _ *reloadStore, _ *SealedRootKey) (func() error, error) {
+				_, err := b.Rotate(ctx)
+				b.rootKey, b.deks[1] = refusingSealed{b.rootKey}, refusingSealed{b.deks[1]}
+				return func() error {
+					_, err := b.PurgeEpochsBefore(ctx, 2)
+					return err
+				}, err
+			},
+			messages: []string{
+				"quicraft/seal: locked memory release was refused",
+				"quicraft/seal: sealed key release failed",
+				"old DEK purged",
+			},
+		},
+		{
+			name: "seal with a refused release",
+			call: func(b *Barrier, _ SealingStrategy, _ *reloadStore, _ *SealedRootKey) (func() error, error) {
+				b.rootKey = refusingSealed{b.rootKey}
+				return b.Seal, nil
+			},
+			messages: []string{"quicraft/seal: sealed key release failed", "barrier sealed"},
+		},
+		{
 			name: "live reload of an older blob",
 			call: func(b *Barrier, _ SealingStrategy, _ *reloadStore, older *SealedRootKey) (func() error, error) {
 				return func() error { return b.SetSealedRootKey(older) }, nil
@@ -483,8 +1172,17 @@ func TestLogHandlerMayReadTheBarrier(t *testing.T) {
 			h := &serialHandler{b: b}
 			// The records of the preparation come before the ones of the call.
 			callWithHandler(t, slog.DiscardHandler, func() (uint64, error) { return 0, nil })
-			if out := callWithHandler(t, h, func() (uint64, error) { return 0, call() }); out != (rotateOutcome{}) {
+			var atReturn []string
+			out := callWithHandlerAt(t, h, func() (uint64, error) { return 0, call() }, func() {
+				h.mu.Lock()
+				defer h.mu.Unlock()
+				atReturn = slices.Clone(h.messages)
+			})
+			if out != (rotateOutcome{}) {
 				t.Fatalf("the call ended with %+v, want a plain return", out)
+			}
+			if !c.later && !slices.Equal(atReturn, h.messages) {
+				t.Errorf("the records at the return are %q, and later %q", atReturn, h.messages)
 			}
 			if !slices.EqualFunc(h.messages, c.messages, strings.HasPrefix) {
 				t.Fatalf("the records are\n%s\nwant\n%s", strings.Join(h.messages, "\n"), strings.Join(c.messages, "\n"))
@@ -507,11 +1205,12 @@ func TestLogHandlerPanicLeavesAnUnsealAsItWas(t *testing.T) {
 		records++
 		panic("log handler")
 	}}
-	out := callWithHandler(t, h, func() (uint64, error) {
+	atReturn := 0
+	out := callWithHandlerAt(t, h, func() (uint64, error) {
 		return 0, b.Unseal(context.Background(), s, Credentials{})
-	})
-	if out != (rotateOutcome{}) || records != 1 {
-		t.Fatalf("Unseal ended with %+v after %d record(s), want a plain return after 1", out, records)
+	}, func() { atReturn = records })
+	if out != (rotateOutcome{}) || atReturn != 1 || records != 1 {
+		t.Fatalf("Unseal ended with %+v after %d of %d record(s), want a plain return after 1 of 1", out, atReturn, records)
 	}
 	if _, err := b.Encrypt(nil, []byte("usable")); err != nil {
 		t.Fatalf("Encrypt after the unseal: %v", err)

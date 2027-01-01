@@ -74,13 +74,34 @@ name the build does not have is refused with `*UnsupportedParameterError` before
 any key is used. If your code copies a sealed root key field by field, copy
 `Parameters` too.
 
-A directory written by v1.0.0-rc.2 opens as it is. The first unseal writes its
-sealed root key in the new form when the barrier has a `StatePersister`. An
-earlier build refuses that form with `ErrUnsupportedHKDFVersion`, so keep a
-verified backup if you may have to go back.
+A directory written by v1.0.0-rc.2 opens as it is. Whether its sealed root key
+takes the new form depends on the strategy and the `StatePersister`:
 
-`barrier.Algorithm()` returns the algorithm in use. `barrier.Config().Algorithm`
-is what you set, and stays unset when you set nothing.
+| Barrier | `HKDFVersion` after the first unseal |
+|---|---|
+| the strategy gives it a software epoch key, with a `StatePersister` | `HKDFV3`, written by that unseal |
+| the same without a `StatePersister` | `HKDFV2`, as stored |
+| delegated: a hardware strategy encrypts for it | `HKDFV2`, as stored |
+| the plaintext marker of the strategy `none` | `HKDFV2`, always |
+
+A build up to v1.0.0-rc.2 refuses `HKDFV3` with `ErrUnsupportedHKDFVersion`, so
+keep a verified backup if you may have to go back.
+
+`barrier.Algorithm()` returns the software barrier's algorithm.
+`barrier.Config().Algorithm` is what you set, and stays unset when you set
+nothing.
+
+`Algorithm()` returns a value even when the barrier does not encrypt with it.
+Before you report it as active, check the mode of the unsealed barrier:
+
+| `IsHardwareMode()` | `IsPlaintextMode()` | What the barrier writes |
+|---|---|---|
+| false | false | ciphertext under `Algorithm()` |
+| true | false | the output of a delegated encryptor, which chooses its own cipher; the barrier does not know which |
+| true | true | plaintext (strategy `none`) |
+
+Both are false while the barrier is sealed, whatever the strategy, so ask after
+`Initialize` or `Unseal`.
 
 ## Minimal correct setup
 
@@ -378,12 +399,18 @@ After `Unseal` returns nil, the same calls work again with no restart, so
 `ErrBarrierSealed` is safe to retry once the barrier is unsealed. A shard whose
 log write was refused while sealed writes that update once and resumes, and its
 `LeaseRead` lease is dropped, so its first linearizable read goes through
-`ReadIndex`. A replica that received an encrypted snapshot while sealed applies
-nothing above it until the unseal, then restores it by itself. That wait uses up
-none of the five recovery attempts, which still limit every other refusal, such
-as a full disk or a snapshot file lost or damaged, also while the barrier is
-sealed. A shard halted by any other write fault (`ErrShardFailed`) still
-needs `StopShard` and then `StartShard`. That is not enough after the default
+`ReadIndex`.
+
+A sealed replica refuses a snapshot transfer: it stores nothing of it, and the
+leader sends the snapshot again later. A replica that had already received and
+recorded an encrypted snapshot when its barrier was sealed, but had not yet
+restored it, applies nothing above it until the unseal, then restores it by
+itself. That wait uses up none of the five recovery attempts, which still limit
+every other refusal, such as a full disk or a snapshot file lost or damaged,
+also while the barrier is sealed.
+
+A shard halted by any other write fault (`ErrShardFailed`) still needs
+`StopShard` and then `StartShard`. That is not enough after the default
 write-ahead log fails an fsync: it then refuses every write with
 `ErrDBPoisoned` until the host is closed and a new one reopens the log.
 
@@ -441,7 +468,8 @@ barrier until the next rotation reports a higher epoch. The hook's contract is
 in [engineering.md](engineering.md#5-persistence).
 
 A barrier that is unsealed takes no blob its loaded root key does not verify,
-nor one that changes the epoch, salt, HKDF version or algorithm: `SetSealedRootKey` returns
+nor one that changes the epoch, the salt or the algorithms of an epoch it still
+names: `SetSealedRootKey` returns
 `ErrLiveReloadKeyChange` and changes nothing. To load another blob, quiesce the
 shards the barrier serves, `Seal` it, then
 `SetSealedRootKey` and `Unseal`, and resume the shards
@@ -796,7 +824,8 @@ above.
 
 **`ErrLiveReloadKeyChange`**: you called `SetSealedRootKey` on an unsealed
 barrier with a blob that its loaded root key does not verify, or with one that
-changes the epoch, salt, HKDF version or algorithm. Nothing changed. `Seal` the barrier,
+changes the epoch, the salt or the algorithms of an epoch it still names, or has
+an HKDF version this build does not read. Nothing changed. `Seal` the barrier,
 load the blob, then `Unseal`. If the blob is not genuine, that `Unseal` fails
 and the barrier stays sealed, so check where the blob came from first.
 

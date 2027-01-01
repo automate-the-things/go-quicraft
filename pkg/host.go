@@ -229,6 +229,10 @@ type hostOptions struct {
 	// peerVerifierSet so NewHost can refuse WithPeerVerifier(nil).
 	peerVerifier    transport.PeerVerifier
 	peerVerifierSet bool
+	// peerAuthenticator is the hook of the second version of that exchange,
+	// set only by WithPeerAuthenticator, in the same way.
+	peerAuthenticator    transport.PeerAuthenticator
+	peerAuthenticatorSet bool
 }
 
 // HostOption configures optional Host dependencies.
@@ -342,15 +346,15 @@ func isNilMetricsCollector(c MetricsCollector) bool {
 	}
 }
 
-// isNilPeerVerifier reports whether v is nil or a typed-nil interface
-// wrapping a nil pointer/map/etc., as isNilMetricsCollector does: a typed
-// nil would pass a plain nil check and then fail, or panic, on the first
-// connection.
-func isNilPeerVerifier(v PeerVerifier) bool {
-	if v == nil {
+// isNilPeerHook reports whether hook, a PeerVerifier or a PeerAuthenticator,
+// is nil or a typed-nil interface wrapping a nil pointer/map/etc., as
+// isNilMetricsCollector does: a typed nil would pass a plain nil check and
+// then fail, or panic, on the first connection.
+func isNilPeerHook(hook any) bool {
+	if hook == nil {
 		return true
 	}
-	rv := reflect.ValueOf(v)
+	rv := reflect.ValueOf(hook)
 	switch rv.Kind() {
 	case reflect.Pointer, reflect.Map, reflect.Chan, reflect.Func, reflect.Slice, reflect.Interface:
 		return rv.IsNil()
@@ -431,12 +435,41 @@ func withWireWindow(w transport.WireWindow) HostOption {
 // this option no proof is sent or expected. A host with a hook and a host
 // without one refuse each other, so a running cluster is converted with every
 // node at once, not by rolling restart (docs/quic-transport/user.md, "Peer
-// verification"). NewHost refuses a nil v (ErrNilPeerVerifier) and the
-// option on a host without a transport (ErrPeerVerifierWithoutTransport).
+// verification"). NewHost refuses a nil v (ErrNilPeerVerifier), the option on
+// a host without a transport (ErrPeerVerifierWithoutTransport) and the option
+// together with WithPeerAuthenticator (ErrPeerHookConflict).
 func WithPeerVerifier(v PeerVerifier) HostOption {
 	return func(o *hostOptions) {
 		o.peerVerifier = v
 		o.peerVerifierSet = true
+	}
+}
+
+// WithPeerAuthenticator sets the host's peer-verification hook for the second
+// version of the exchange, in which each end sends a request and answers the
+// request of the other, as the exported authenticators of RFC 9261 need. It
+// runs on every transport connection, in both directions, after the TLS 1.3
+// handshake and before any Raft message is accepted. a.Begin gets the
+// connection's role and TLS state and returns the calls of that connection:
+// Request makes this end's request, Authenticate answers the peer's request
+// and Verify checks the peer's answer. A peer whose answer is missing or
+// refused is refused with a *PeerVerificationError and none of its Raft
+// messages is processed; EventListener.OnPeerVerificationFailed reports it.
+// The transport treats requests and authenticators as bytes: it names no
+// algorithm, and it is the hook that binds an authenticator to its connection.
+//
+// The hook is set once and is never changed while the host runs. A host takes
+// this option or WithPeerVerifier, not both. A host with this hook refuses a
+// host with a PeerVerifier and a host without a hook, so a running cluster is
+// converted with every node at once, not by rolling restart
+// (docs/quic-transport/user.md, "Peer verification"). NewHost refuses a nil a
+// (ErrNilPeerAuthenticator), both hooks together (ErrPeerHookConflict) and
+// the option on a host without a transport
+// (ErrPeerAuthenticatorWithoutTransport).
+func WithPeerAuthenticator(a PeerAuthenticator) HostOption {
+	return func(o *hostOptions) {
+		o.peerAuthenticator = a
+		o.peerAuthenticatorSet = true
 	}
 }
 
@@ -4510,16 +4543,21 @@ func NewHost(cfg config.HostConfig, opts ...HostOption) (*Host, error) {
 	transportDisabled := options.disableTransport || cfg.TransportConfig.TransportDisabled
 
 	// A peer-verification hook is a security decision the caller states: a
-	// nil one, or a nil pointer in the interface, would silently run no exchange, and one on a host without a
-	// transport would check nothing. Both are refused before anything
-	// touches the disk.
-	if options.peerVerifierSet {
-		switch {
-		case isNilPeerVerifier(options.peerVerifier):
-			return nil, ErrNilPeerVerifier
-		case transportDisabled:
-			return nil, ErrPeerVerifierWithoutTransport
-		}
+	// nil one, or a nil pointer in the interface, would silently run no
+	// exchange, one on a host without a transport would check nothing, and of
+	// two hooks one would not run. All are refused before anything touches the
+	// disk.
+	switch {
+	case options.peerVerifierSet && isNilPeerHook(options.peerVerifier):
+		return nil, ErrNilPeerVerifier
+	case options.peerAuthenticatorSet && isNilPeerHook(options.peerAuthenticator):
+		return nil, ErrNilPeerAuthenticator
+	case options.peerVerifierSet && options.peerAuthenticatorSet:
+		return nil, ErrPeerHookConflict
+	case options.peerVerifierSet && transportDisabled:
+		return nil, ErrPeerVerifierWithoutTransport
+	case options.peerAuthenticatorSet && transportDisabled:
+		return nil, ErrPeerAuthenticatorWithoutTransport
 	}
 
 	cfg.SetDefaults()
@@ -4698,6 +4736,7 @@ func NewHost(cfg config.HostConfig, opts ...HostOption) (*Host, error) {
 		trCfg := buildTransportConfig(cfg)
 		trCfg.Wire = wire
 		trCfg.PeerVerifier = options.peerVerifier
+		trCfg.PeerAuthenticator = options.peerAuthenticator
 		// Wire transport metrics when a MetricsCollector is provided. The
 		// transport's internal TransportMetrics interface matches the
 		// public MetricsCollector's TransportMetrics methods.
@@ -12565,10 +12604,10 @@ func (h *Host) DiagRemotes(shardID uint64) (RemotesDiag, error) {
 	if engNode == nil {
 		return RemotesDiag{}, ErrShardNotReady
 	}
-	// A paused replica, or one held on a sealed log write, leads nothing (see
-	// buildShardInfo): its last published progress is stale, so it answers
-	// as a follower does.
-	if engNode.IsSealHeld() {
+	// A paused replica, one held on a sealed log write, or a failed one leads
+	// nothing (see buildShardInfo): its last published progress is stale, so
+	// it answers as a follower does.
+	if engNode.IsSealHeld() || engNode.IsFailed() {
 		return RemotesDiag{Text: "not leader"}, nil
 	}
 	if ns, err := h.loadNode(shardID); err == nil && ns.paused.Load() {
@@ -13945,7 +13984,8 @@ func (h *Host) NodeIdentity() string {
 // certificate, in the form Host.NodeIdentity and the membership calls use:
 // "spki:" and the lower-case hex SHA-256 of its SubjectPublicKeyInfo. A
 // PeerVerifier that holds only the chain passed to Verify uses it on the leaf,
-// chain[0], to name the member. It returns "" for a nil certificate.
+// chain[0], to name the member; a PeerAuthenticator uses it on the leaf of
+// PeerConnection.TLS.VerifiedChains[0]. It returns "" for a nil certificate.
 func NodeIdentityFromCertificate(leaf *x509.Certificate) string {
 	return transport.NodeIdentityFromCertificate(leaf)
 }
@@ -13961,12 +14001,13 @@ const (
 // the member that presents identity, in both directions, and returns how many
 // it closed. The member stays a member: its send queue, its registry entry
 // and its shards on this host are untouched. Its next connection, in either
-// direction, runs a new handshake and, with a PeerVerifier, the peer proof
-// again, and is refused if the PeerVerifier now refuses it.
+// direction, runs a new handshake and, with a PeerVerifier or a
+// PeerAuthenticator, peer verification again, and is refused if the hook now
+// refuses it.
 //
-// Order: change what the PeerVerifier answers for the member first, then
+// Order: change what the hook answers for the member first, then
 // call. A connection not yet registered when the call sweeps the connections
-// is not closed; with a PeerVerifier configured, its Verify starts after the
+// is not closed; with a hook configured, its Verify starts after the
 // sweep and sees the new answer. A caller that calls first and changes the
 // answer afterwards can let the member straight back in. A caller that only
 // wants a new proof calls without changing anything.
@@ -15148,6 +15189,12 @@ func (h *Host) loadNode(shardID uint64) (*nodeState, error) {
 	return ns, nil
 }
 
+// testHookBeforeShardHealth, when non-nil, is called by buildShardInfo after it
+// has read the shard's leadership, follower progress and failure latch, and
+// directly before it decides the reported health. Tests only; nil in
+// production.
+var testHookBeforeShardHealth func(shardID uint64)
+
 // buildShardInfo creates a ShardInfo snapshot from a nodeState.
 func (h *Host) buildShardInfo(ns *nodeState) *ShardInfo {
 	ns.nodesMu.RLock()
@@ -15178,20 +15225,33 @@ func (h *Host) buildShardInfo(ns *nodeState) *ShardInfo {
 	// same way until the write is retried after the unseal: it steps, ticks
 	// and campaigns nothing, so its published leadership is as stale as a
 	// paused one's and is reported the same way.
-	frozen := paused || h.shardSealHeld(ns.shardID)
-	if frozen {
-		leaderID, isLeader = 0, false
-	}
+	engNode := h.engine.GetNode(ns.shardID)
+	frozen := paused || (engNode != nil && engNode.IsSealHeld())
 	// A frozen replica's last published follower progress describes a
 	// leadership it no longer exercises, so it reports none.
 	var replicas []ReplicaProgress
 	if !frozen {
-		replicas = h.replicaProgress(ns.shardID)
+		replicas = replicaProgress(engNode)
 	}
 	lastApplied := ns.lastApplied.Load()
+	// A replica whose failure latch has tripped is frozen for good, until the
+	// shard is reloaded. The latch is read once, after the leadership and the
+	// progress, and shardHealth gets that reading: a failure during the report
+	// shows as a failed shard that leads nothing or not at all, never as
+	// ShardError beside a leader.
+	failed := engNode != nil && engNode.IsFailed()
+	if failed {
+		frozen, replicas = true, nil
+	}
+	if frozen {
+		leaderID, isLeader = 0, false
+	}
 	var logMemory uint64
 	if rep, ok := h.logdb.(logdb.LogMemoryReporter); ok {
 		logMemory = rep.LogMemory(ns.shardID, ns.replicaID)
+	}
+	if testHookBeforeShardHealth != nil {
+		testHookBeforeShardHealth(ns.shardID)
 	}
 
 	return &ShardInfo{
@@ -15207,7 +15267,7 @@ func (h *Host) buildShardInfo(ns *nodeState) *ShardInfo {
 		Pending:              pending,
 		LogMemory:            logMemory,
 		Nodes:                nodesCopy,
-		Health:               h.shardHealth(ns, leaderID, lastApplied),
+		Health:               shardHealth(ns, engNode, failed, leaderID, lastApplied),
 		LastApplied:          lastApplied,
 		ConfigChangeIndex:    ns.configChangeIndex.Load(),
 		Paused:               paused,
@@ -15237,8 +15297,7 @@ func (h *Host) shardIsObserver(ns *nodeState) bool {
 // It reads the snapshot the step worker publishes rather than the Peer, so it
 // takes no raft lock: ShardInfo is an operator call and must not be able to
 // queue behind a SaveState.
-func (h *Host) replicaProgress(shardID uint64) []ReplicaProgress {
-	engNode := h.engine.GetNode(shardID)
+func replicaProgress(engNode *engine.Node) []ReplicaProgress {
 	if engNode == nil {
 		return nil
 	}
@@ -15264,13 +15323,6 @@ func (h *Host) replicaProgress(shardID uint64) []ReplicaProgress {
 	return out
 }
 
-// shardSealHeld reports whether shardID's engine node is held on a log write
-// the sealed barrier refused (see engine.Node.IsSealHeld).
-func (h *Host) shardSealHeld(shardID uint64) bool {
-	engNode := h.engine.GetNode(shardID)
-	return engNode != nil && engNode.IsSealHeld()
-}
-
 // shardLaggingThreshold is the number of committed-but-unapplied entries at
 // which a loaded, led shard is reported as ShardLagging. It is deliberately
 // generous: a healthy shard under load carries a small apply backlog, so the
@@ -15283,13 +15335,15 @@ const shardLaggingThreshold uint64 = 1000
 // derived here from the engine node so that a wedged shard is not reported
 // as healthy. Only a stored ShardHealthy is refined — ShardUnloaded is a
 // terminal lifecycle state and must not be overridden.
-func (h *Host) shardHealth(ns *nodeState, leaderID, lastApplied uint64) ShardHealth {
+//
+// failed is the caller's one reading of engNode's failure latch, the same one
+// its leadership fields follow; shardHealth must not read the latch again.
+func shardHealth(ns *nodeState, engNode *engine.Node, failed bool, leaderID, lastApplied uint64) ShardHealth {
 	stored := ShardHealth(ns.health.Load())
 	if stored != ShardHealthy {
 		return stored
 	}
 
-	engNode := h.engine.GetNode(ns.shardID)
 	if engNode == nil {
 		// No engine node to derive live state from; report the stored value.
 		return stored
@@ -15297,7 +15351,7 @@ func (h *Host) shardHealth(ns *nodeState, leaderID, lastApplied uint64) ShardHea
 	// The engine trips node.failed on a Peer.Commit error or an apply gap
 	// (the shard failure latch). The shard is wedged at that point: every
 	// proposal times out, so HealthCheck must report degraded rather than ok.
-	if engNode.IsFailed() {
+	if failed {
 		return ShardError
 	}
 	// A snapshot gate is the most specific answer available: while it is up
