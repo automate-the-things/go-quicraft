@@ -168,9 +168,10 @@ func (t *QUICTransport) getConnection(target, want string) (*quic.Conn, error) {
 	// The coalesced dial runs no event listener and no log handler: the
 	// connection event is reported by the goroutine that ran the dial, after
 	// Do has returned, so a listener that re-enters the transport finds no
-	// singleflight entry held (see dialAndPool). A configured PeerVerifier
-	// does run inside the dial, since the verification exchange is part of
-	// establishing the connection, so it runs while the flight is held. report stays nil on a goroutine whose Do only waited for
+	// singleflight entry held (see dialAndPool). A configured PeerVerifier or
+	// PeerAuthenticator does run inside the dial, since the verification
+	// exchange is part of establishing the connection, so it runs while the
+	// flight is held. report stays nil on a goroutine whose Do only waited for
 	// another's dial; that goroutine waits on reported, which the dialing
 	// goroutine closes once report has returned.
 	//
@@ -474,11 +475,11 @@ func (t *QUICTransport) dialAndPool(target, want string) (*quic.Conn, func(), er
 		})
 		defer stop()
 	}
-	if err == nil && t.peerVerifier != nil {
-		// The exchange runs before the connection enters the pool, so no
+	if err == nil {
+		// The exchange, when the host has a hook, runs before the connection enters the pool, so no
 		// stream is handed out and no frame is sent on a connection whose
 		// peer has not passed. The dial's own context bounds it.
-		if perr := verifyPeerOutbound(ctx, conn, t.peerVerifier, t.cfg.Wire); perr != nil {
+		if perr := t.verifyPeer(ctx, conn, true); perr != nil {
 			if !t.takePending(conn) {
 				// CloseMember took the connection while its exchange ran, and
 				// closed it: the exchange failed because of that close, not

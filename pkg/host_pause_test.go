@@ -434,6 +434,10 @@ func TestPauseShard_LeaderWithNoVoterSendsNoHeartbeat(t *testing.T) {
 		t.Fatalf("replica %d is a transfer target, want no reachable voter", target)
 	}
 
+	var before [4]uint64
+	for id := range before {
+		before[id] = beats[id].Load()
+	}
 	// Without a transfer target PauseShard waits one election timeout, as long
 	// as the leader takes to step down. A short ctx ends that wait early and
 	// still leaves the shard pausing; the second call waits for the pause.
@@ -464,15 +468,16 @@ func TestPauseShard_LeaderWithNoVoterSendsNoHeartbeat(t *testing.T) {
 	}) {
 		t.Fatalf("paused leader %d was never silent for %v: %d heartbeats received so far", leaderID, quiet, last)
 	}
-	// The same tap sees the heartbeats of the leader the others elect. They
-	// elect it by timeout, so the wait is counted in ticks: a randomized timeout
-	// is under 2*electionRTT of them, 6 s at the nominal rate. A process stalled
-	// in every 100 ms period of its CPU quota runs as few as one tick a period
-	// (15 a second were measured), so each tick is allowed 100 ms.
+	// The same tap sees the heartbeats of the leader the others elect, more
+	// than any of them sent before the pause. They elect it by timeout, so the
+	// wait is counted in ticks: a randomized timeout is under 2*electionRTT of
+	// them, 6 s at the nominal rate. A process stalled in every 100 ms period of
+	// its CPU quota runs as few as one tick a period (15 a second were
+	// measured), so each tick is allowed 100 ms.
 	const electWait = 2 * electionRTT * 100 * time.Millisecond
 	if !waitUntil(electWait, func() bool {
 		for id := uint64(1); id <= 3; id++ {
-			if id != leaderID && beats[id].Load() != 0 {
+			if id != leaderID && beats[id].Load() > before[id] {
 				return true
 			}
 		}
