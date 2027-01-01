@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"log/slog"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jeremyhahn/go-quicraft/pkg/config"
 	"github.com/jeremyhahn/go-quicraft/pkg/internal/registry"
 	"github.com/jeremyhahn/go-quicraft/pkg/internal/transport"
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
@@ -338,39 +340,51 @@ func (p *peerRecorder) AuthorizeSnapshot(_, _, _, _ uint64, peer transport.PeerA
 	return nil
 }
 
+// startCheckTransports starts two transports over loopback, which know each
+// other as replicas 1, the sender, and 2, the receiver, of shard 1. handler
+// makes the receiver's handler from the sender's node identity.
+func startCheckTransports(
+	t *testing.T, leaves []*config.MTLSConfig, handler func(senderIdentity string) transport.MessageHandler,
+) (sender, receiver *transport.QUICTransport) {
+	t.Helper()
+	start := func(leaf *config.MTLSConfig, h transport.MessageHandler) (*transport.QUICTransport, *registry.Registry) {
+		t.Helper()
+		mtls := transport.MTLSConfig(*leaf)
+		reg := registry.NewRegistry()
+		tr, err := transport.NewQUICTransport(transport.Config{
+			ListenAddress: "127.0.0.1:0",
+			DeploymentID:  1,
+			MTLSConfig:    &mtls,
+			DialTimeout:   memberCheckWait,
+		}, h, reg)
+		if err != nil {
+			t.Fatalf("NewQUICTransport: %v", err)
+		}
+		t.Cleanup(func() { _ = tr.Stop() })
+		if err := tr.Start(); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		return tr, reg
+	}
+	// Nothing is sent to the sender.
+	sender, senderPeers := start(leaves[0], &peerRecorder{})
+	receiver, receiverPeers := start(leaves[1], handler(sender.LocalNodeIdentity()))
+	senderPeers.Register(1, 2, receiver.Addr().String())
+	receiverPeers.Register(1, 1, sender.Addr().String())
+	return sender, receiver
+}
+
 // The certificate a check is given is the verified leaf of the connection the
 // message came on; the transport gives a snapshot stream's the same way.
 func TestMemberAdmission_CheckSeesTheConnectionsCertificate(t *testing.T) {
 	t.Run("transport", func(t *testing.T) {
-		leaves := testpki.NewCA(t).Leaves(t, 2)
 		rec := &peerRecorder{
 			messages:  make(chan *x509.Certificate, 16),
 			headers:   make(chan *x509.Certificate, 16),
 			snapshots: make(chan *x509.Certificate, 16),
 		}
-		var transports [2]*transport.QUICTransport
-		var registries [2]*registry.Registry
-		for i := range transports {
-			mtls := transport.MTLSConfig(*leaves[i])
-			registries[i] = registry.NewRegistry()
-			tr, err := transport.NewQUICTransport(transport.Config{
-				ListenAddress: "127.0.0.1:0",
-				DeploymentID:  1,
-				MTLSConfig:    &mtls,
-				DialTimeout:   memberCheckWait,
-			}, rec, registries[i])
-			if err != nil {
-				t.Fatalf("NewQUICTransport[%d]: %v", i, err)
-			}
-			t.Cleanup(func() { _ = tr.Stop() })
-			if err := tr.Start(); err != nil {
-				t.Fatalf("Start[%d]: %v", i, err)
-			}
-			transports[i] = tr
-		}
-		sender, receiver := transports[0], transports[1]
-		registries[0].Register(1, 2, receiver.Addr().String())
-		registries[1].Register(1, 1, sender.Addr().String())
+		leaves := testpki.NewCA(t).Leaves(t, 2)
+		sender, _ := startCheckTransports(t, leaves, func(string) transport.MessageHandler { return rec })
 
 		sender.Send([]proto.Message{{
 			Type: proto.Propose, ShardID: 1, ReplicaID: 1, From: 1, To: 2,
@@ -399,6 +413,41 @@ func TestMemberAdmission_CheckSeesTheConnectionsCertificate(t *testing.T) {
 			case <-time.After(memberCheckWait):
 				t.Errorf("%s was never called", name)
 			}
+		}
+	})
+
+	t.Run("check", func(t *testing.T) {
+		leaves := testpki.NewCA(t).Leaves(t, 2)
+		asked := make(chan ForwardedEntry, 16)
+		sender, receiver := startCheckTransports(t, leaves, func(senderIdentity string) transport.MessageHandler {
+			members := proto.Membership{
+				Addresses:  map[uint64]string{1: "127.0.0.1:1", 2: "127.0.0.1:2"},
+				Identities: map[uint64]string{1: senderIdentity, 2: "spki:two"},
+			}
+			eng, h, _ := identityRig(t, members)
+			eng.node = newEngineNodeWithFullMembership(t, 1, 2, members)
+			h.admitEntry = func(e ForwardedEntry) error {
+				asked <- e
+				return nil
+			}
+			return h
+		})
+		sender.Send([]proto.Message{{
+			Type: proto.Propose, ShardID: 1, ReplicaID: 1, From: 1, To: 2,
+			Entries: commandEntries([]byte("command")),
+		}})
+		select {
+		case e := <-asked:
+			leaf, _ := pem.Decode(leaves[0].Cert)
+			if e.Peer == nil || !bytes.Equal(e.Peer.Raw, leaf.Bytes) {
+				t.Errorf("the check was given the certificate of %q, want the sender's leaf, of %q",
+					NodeIdentityFromCertificate(e.Peer), sender.LocalNodeIdentity())
+			}
+			if e.ReplicaID != 1 {
+				t.Errorf("the check was asked about replica %d, want the sender, 1", e.ReplicaID)
+			}
+		case <-time.After(memberCheckWait):
+			t.Errorf("the check was never asked about the proposal sent to %s", receiver.Addr())
 		}
 	})
 }
