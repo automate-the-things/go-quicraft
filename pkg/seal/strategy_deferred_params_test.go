@@ -24,8 +24,8 @@ import (
 // TestKDFParams_RoundTripsEveryConstructor pins that KDFParams() reports what
 // the strategy was actually built with, for every constructor that exists.
 //
-// The work factor is not recoverable any other way: a sealed blob records the KDF VERSION byte and nothing else, so the
-// live strategy object is the only place the number exists.
+// A sealed blob of the earlier form records the KDF version byte and nothing
+// else, so the live strategy object is the only place its work factor exists.
 func TestKDFParams_RoundTripsEveryConstructor(t *testing.T) {
 	restore := AllowWeakKDFParams()
 	defer restore()
@@ -113,8 +113,9 @@ func TestNewDeferredSoftwareStrategyWithParams_ComposesWithKDFParams(t *testing.
 // reset, so it proves nothing.
 //
 // A blob sealed at a NON-default work factor must unseal through a strategy
-// carrying that same factor, and must FAIL through one built at the defaults.
-// The second half is what distinguishes "preserved" from "reset".
+// carrying that same factor. One of the earlier form, which does not record the
+// factor, must FAIL through a strategy built at the defaults. The second half is
+// what distinguishes "preserved" from "reset".
 func TestDeferredStrategy_NonDefaultWorkFactorIsPreservedAcrossSealUnseal(t *testing.T) {
 	restore := AllowWeakKDFParams()
 	defer restore()
@@ -161,15 +162,19 @@ func TestDeferredStrategy_NonDefaultWorkFactorIsPreservedAcrossSealUnseal(t *tes
 	}
 
 	// Defaults: must FAIL. This is the half that catches a reset work factor —
-	// the blob's metadata records only the KDF version, so a strategy at the
-	// wrong factor derives a different wrapping key and AES-GCM refuses it.
+	// the metadata of the earlier form records only the KDF version, so a strategy
+	// at the wrong factor derives a different wrapping key and AES-GCM refuses it.
+	earlier := earlierPassphraseForm(t, "the-deferred-passphrase-value", KDFPbkdf2SHA256, tuned)
+	if _, err := unsealer.UnsealRootKey(context.Background(), earlier, creds); err != nil {
+		t.Fatalf("UnsealRootKey of the earlier form with the preserved work factor: %v", err)
+	}
 	reset := NewDeferredSoftwareStrategy()
 	defer reset.Close()
 	if reset.KDFParams() == tuned {
 		t.Fatal("the default strategy somehow carries the tuned factor")
 	}
 
-	if _, err := reset.UnsealRootKey(context.Background(), sealed, creds); err == nil {
+	if _, err := reset.UnsealRootKey(context.Background(), earlier, creds); err == nil {
 		t.Fatal("a strategy built at the DEFAULT work factor unsealed a blob " +
 			"sealed at a tuned one: the work factor is not actually being used, " +
 			"so preserving it would be meaningless")
