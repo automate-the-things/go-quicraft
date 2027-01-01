@@ -180,7 +180,7 @@ type heldPacketConn struct {
 
 func newHeldPacketConn(t *testing.T) *heldPacketConn {
 	t.Helper()
-	udp, err := net.ListenPacket("udp", "127.0.0.1:0")
+	udp, err := new(net.ListenConfig).ListenPacket(t.Context(), "udp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen for the client: %v", err)
 	}
