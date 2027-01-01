@@ -347,21 +347,24 @@ func startWithLoggedProposal(t *testing.T) *scriptedLeader {
 	l := &scriptedLeader{t: t, h: h, ns: testLoadNode(h, 1), from: 3}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*addressOwnerWait)
 	t.Cleanup(cancel)
-	if err := h.SyncRequestAddNode(ctx, 1, 3, "127.0.0.1:6404", 0); err != nil {
-		t.Fatalf("SyncRequestAddNode: %v", err)
-	}
+	addAbsentVoter(ctx, t, h, 1, 3, "127.0.0.1:6404")
 	pending, err := h.RequestAddObserver(ctx, 1, 2, appendedAddr, 0)
 	if err != nil {
 		t.Fatalf("RequestAddObserver: %v", err)
 	}
 	t.Cleanup(pending.Release)
-	if !waitUntil(addressOwnerWait, func() bool { return l.ns.loggedCount.Load() == 1 }) {
+	// The entry is looked up by its replica: the count of logged addresses can
+	// still be that of the promotion of replica 3.
+	var index uint64
+	if !waitUntil(addressOwnerWait, func() bool {
+		l.ns.lifecycleMu.Lock()
+		defer l.ns.lifecycleMu.Unlock()
+		index = l.ns.pendingAddrs[2].Index
+		return index != 0
+	}) {
 		t.Fatal("the entry of the add was never followed")
 	}
 	requireAddress(t, h, 2, appendedAddr, "with the add in the log")
-	l.ns.lifecycleMu.Lock()
-	index := l.ns.pendingAddrs[2].Index
-	l.ns.lifecycleMu.Unlock()
 	l.last = l.savedAt(index)
 	l.committed = index - 1
 	return l
