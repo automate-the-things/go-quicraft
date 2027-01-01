@@ -207,9 +207,15 @@ func TestGoldenSealedRootKey(t *testing.T) {
 
 // TestGoldenSealedRootKey_LastCandidate opens the ciphertext v1.0.0-rc.2 wrote:
 // one byte of Metadata, and the strategy's name alone as the associated data.
-// The fixture is never regenerated.
+// The fixture is never regenerated. The strategy is made here and not by
+// goldenStrategy, so that scripts/check-disk-format.sh recognises the test as a
+// reader of the kept bytes.
 func TestGoldenSealedRootKey_LastCandidate(t *testing.T) {
-	s := goldenStrategy(t)
+	s, err := NewSoftwareStrategyFIPS(context.Background(), goldenPassphrase, minPBKDF2Iter)
+	if err != nil {
+		t.Fatalf("NewSoftwareStrategyFIPS: %v", err)
+	}
+	defer s.Close()
 	raw := golden.Load(t, "sealed-root-key.v1.0.0-rc.2.bin")
 	sealed := &SealedRootKey{
 		Strategy:   StrategyPassphrase,
