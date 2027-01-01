@@ -236,9 +236,9 @@ func TestParameters_ChangedNameIsRefused(t *testing.T) {
 			k.Parameters.Epochs = append(k.Parameters.Epochs, defaultEpoch(3, AlgAES192GCM))
 			k.Algorithm = AlgAES192GCM
 		}, ErrSealedStateUnauthenticated},
-		{"kdf of an epoch", func(k *SealedRootKey) { k.Parameters.Epochs[0].KDF = "HKDF-SHA-512" }, ErrUnsupportedAlgorithm},
-		{"mac", func(k *SealedRootKey) { k.Parameters.StateMAC.MAC = "HMAC-SHA-512" }, ErrUnsupportedAlgorithm},
-		{"kdf of the mac", func(k *SealedRootKey) { k.Parameters.StateMAC.KDF = "HKDF-SHA-512" }, ErrUnsupportedAlgorithm},
+		{"kdf of an epoch", func(k *SealedRootKey) { k.Parameters.Epochs[0].KDF = "HKDF-SHA-512" }, ErrSealedStateUnauthenticated},
+		{"mac", func(k *SealedRootKey) { k.Parameters.StateMAC.MAC = "HMAC-SHA-512" }, ErrSealedStateUnauthenticated},
+		{"kdf of the mac", func(k *SealedRootKey) { k.Parameters.StateMAC.KDF = "HKDF-SHA-512" }, ErrSealedStateUnauthenticated},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			changed := cloneSealedRootKey(genuine)
