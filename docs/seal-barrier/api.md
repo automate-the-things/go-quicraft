@@ -39,7 +39,7 @@ func (c *BarrierConfig) GetNonceTracking() bool
 |---|---|
 | Request | a `BarrierConfig`; see [`engineering.md`](engineering.md) §4 for every field |
 | Response | `*Barrier` in the Uninitialized state |
-| Errors | `ErrUnsupportedAlgorithm`, `ErrAlgorithmNotFIPSApproved` or `ErrFIPSUnavailable`, the only failures `Validate` returns |
+| Errors | `ErrUnsupportedAlgorithm`, `*UnsupportedParameterError` (an unknown `KDF` or `MAC` name), `ErrAlgorithmNotFIPSApproved` or `ErrFIPSUnavailable`, the only failures `Validate` returns |
 | Permission | none; in-process call |
 
 `MustNewBarrier` panics instead of returning an error and is for

@@ -15,7 +15,7 @@ The barrier keeps those two problems fully separate, so they compose freely:
 
 | Layer | Responsibility |
 |---|---|
-| **`Barrier`** | derives DEKs from a root key via HKDF-SHA256, encrypts and decrypts WAL records and snapshot frames with an AEAD, manages epoch rotation, and enforces the AEAD safety bounds |
+| **`Barrier`** | derives DEKs from a root key via HKDF, on SHA-256 unless configured otherwise, encrypts and decrypts WAL records and snapshot frames with an AEAD, manages epoch rotation, and enforces the AEAD safety bounds |
 | **`SealingStrategy`** | protects the root key at rest. Anything that can wrap and unwrap 32 bytes qualifies. |
 
 A TPM-wrapped root key in a Raft-backed store, a passphrase-wrapped key in a
@@ -73,7 +73,7 @@ the custodian.
 
 1. One root key, generated at `Initialize`, never changing.
 2. An epoch counter starting at 1, incremented by `Rotate`.
-3. `DEK(epoch) = HKDF-SHA256(rootKey, salt, "quicraft/barrier/v1/" ‖
+3. `DEK(epoch) = HKDF(rootKey, salt, "quicraft/barrier/v1/" ‖
    deploymentID ‖ epoch ‖ algID ‖ keyLen)`.
 4. Writes always use the current epoch's DEK.
 5. Reads take the epoch from the ciphertext header and look up that epoch's DEK.
@@ -287,11 +287,13 @@ nothing.
 
 ### `StateMAC`: authenticating the metadata
 
-HMAC-SHA-256 over a canonical, length-prefixed encoding, keyed by
+By default HMAC-SHA-256 over a canonical, length-prefixed encoding, keyed by
 `HKDF-SHA-256(rootKey, info="quicraft/barrier/state-mac/v3/HMAC-SHA-256")`.
-`Parameters.StateMAC` names both algorithms, and the info string ends in the name
-of the MAC. A blob without `Parameters` has the same two algorithms and the info
-string `quicraft/barrier/state-mac/v1`. Every variable-length field carries a
+`Parameters.StateMAC` names both algorithms; `BarrierConfig.MAC` and
+`BarrierConfig.KDF` choose the SHA-384 and SHA-512 forms. The info string ends in
+the name of the MAC, so two MACs never share a key, and the key is as long as the
+output of the MAC's hash. A blob without `Parameters` has the two defaults and
+the info string `quicraft/barrier/state-mac/v1`. Every variable-length field carries a
 fixed 8-byte big-endian length prefix, so no field's contents can imitate
 another's boundary.
 
