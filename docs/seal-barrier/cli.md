@@ -55,7 +55,7 @@ embedding application, not as flags:
 
 | Lever | Field | Why an operator cares |
 |---|---|---|
-| algorithm | `Algorithm` | leave it unset: new data uses AES-256-GCM and existing data keeps its recorded algorithm. A set value that differs from the recorded one is refused with `*AlgorithmMismatchError`; `RotateTo` moves existing data to another one. `SymmetricAlgorithmByName` parses a name |
+| algorithm | `Algorithm` | leave it unset: new data uses AES-256-GCM and existing data keeps its recorded algorithm. A set value that differs from the recorded one is refused with `*AlgorithmMismatchError`; `RotateTo` opens the next epoch under another one, once the algorithm is recorded. `SymmetricAlgorithmByName` parses a name |
 | replay floor | `MinEpoch` | refuses a rolled-back sealed blob |
 | positional binding | `RequireContextAAD` | refuses a deployment that cannot bind frame position |
 | FIPS | `RequireFIPS` | turns a silent non-FIPS downgrade into a startup refusal |

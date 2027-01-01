@@ -328,8 +328,9 @@ A persister error aborts the rotation entirely: no DEK installed, no
 stays fully active and `Rotate` returns `(0, *StatePersistError{Op: "rotate"})`.
 
 `RotateTo` is the same code with another AEAD for the new epoch. The commit
-switches the epoch, its cipher, the AEAD its frames name, the plaintext limit and
-a set `Algorithm` under one hold of the write lock, so a frame is written under
+switches the epoch, its cipher, the AEAD its frames name, the one a live reload
+compares with, the plaintext limit and a set `Algorithm` under one hold of the
+write lock, so a frame is written under
 one epoch and its own AEAD from start to end. The invocation count and the nonces
 start anew with the epoch and so belong to its AEAD alone.
 
@@ -360,7 +361,8 @@ strategies it is logged on another goroutine, best effort.
 Check order in `rotateLocked`: sealed → superseded → hardware → nil sealed data
 → no persister → epoch already `math.MaxUint64`, which has no successor
 (`ErrEpochExhausted`, wrapped) → known-epoch set at `MaxKnownEpochs`
-(`ErrKnownEpochsExhausted`). The epoch check comes first because no purge can
+(`ErrKnownEpochsExhausted`) → for `RotateTo` another AEAD, a sealed root key that
+records no algorithm (`ErrInvalidSealedParameters`, wrapped). The epoch check comes first because no purge can
 clear it. All of them come before the root key is opened, so a refused rotation
 derives and persists nothing. `RotateTo` checks the name before all of these and
 before it takes the lock.
@@ -590,6 +592,13 @@ under any configured algorithm, and only a frame shows a wrong one. A record of
 the configured algorithm would then refuse the right one, so the blob keeps its
 form and its 0.
 
+That form means one AEAD for every epoch. `rotateLocked` therefore refuses
+`RotateTo` another AEAD while the rule leaves the blob in `HKDFV2`: the persisted
+state could not name the AEAD of the new epoch, and a restart would open its
+frames with the wrong one. A rotation that keeps the AEAD needs no record and is
+never refused for it. Once the algorithm is recorded, with `StampSealedStateMAC`
+and a live reload, the next rotation or purge writes `HKDFV3`.
+
 A live reload of the claimed load generation in `HKDFV2` carries the claim on, as
 one of a lower generation does, so that the next write has the claimed form.
 
@@ -657,7 +666,7 @@ The primary defence is the KDF's cost, not the backoff.
 | `ErrEpochExhausted` (wrapped) | `Rotate` or `RotateTo` at epoch `math.MaxUint64`, the largest one: there is no next epoch, and the barrier keeps the one it has |
 | `ErrLiveReloadKeyChange` | `SetSealedRootKey` on an unsealed barrier with a blob its loaded root key does not verify, or one that changes `Epoch`, `Salt` or the algorithms of an epoch whose cipher the barrier holds and the blob still names; seal the barrier first |
 | `ErrUnsupportedHKDFVersion` | blob names a form this build does not read: neither `HKDFV2` nor `HKDFV3` |
-| `ErrInvalidSealedParameters` | the record of algorithms is missing, is in a blob whose version or strategy has none, or does not fit the blob's epochs or `Algorithm`; also from the two stamp functions, and from `StampSealedStateMAC` for a blob of either version that describes an epoch otherwise than the barrier, or names one for which the barrier has neither a record nor a cipher |
+| `ErrInvalidSealedParameters` | the record of algorithms is missing, is in a blob whose version or strategy has none, or does not fit the blob's epochs or `Algorithm`; also from the two stamp functions, and from `StampSealedStateMAC` for a blob of either version that describes an epoch otherwise than the barrier, or names one for which the barrier has neither a record nor a cipher; and, wrapped, from `RotateTo` another AEAD while the sealed root key records no algorithm |
 | `*UnsupportedParameterError` | the record names an AEAD, KDF or MAC the build does not have; `Kind` is `aead`, `kdf` or `mac`. Matches `ErrUnsupportedAlgorithm` |
 | `ErrInvocationLimitExceeded` | SP 800-38D budget reached for the epoch |
 | `ErrNonceReuse` | tracker has already recorded this nonce for the epoch |
@@ -746,7 +755,7 @@ All on `BarrierConfig`. `DefaultBarrierConfig(deploymentID)` fills the defaults;
 
 | Field | Type | Default | Notes |
 |---|---|---|---|
-| `Algorithm` | `SymmetricAlgorithm` | unset: AES-256-GCM for a new barrier, the algorithm recorded for the current epoch for a loaded one | See §2. `RotateTo` changes it for existing data |
+| `Algorithm` | `SymmetricAlgorithm` | unset: AES-256-GCM for a new barrier, the algorithm recorded for the current epoch for a loaded one | See §2. `RotateTo` changes it for the epochs that follow |
 | `DeploymentID` | `uint64` | none | bound into HKDF info; two clusters sharing a root key get independent DEKs |
 | `NonceTracking` | `*bool` | nil ⇒ true | a `*bool` so the zero value means "unset", not "off"; with a plain `bool` every hand-built config would silently get no tracker. Read via `GetNonceTracking()`; disable with `BoolPtr(false)`. |
 | `InvocationLimit` | `int64` | 0 ⇒ 2^32; `-1` disables | SP 800-38D for random 96-bit nonces |

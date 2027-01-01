@@ -48,8 +48,9 @@ cfg.Algorithm = seal.AlgChaCha20Poly1305
 name in a settings file.
 
 The algorithm is part of the key derivation, so the setting cannot change it for
-existing data; [`RotateTo`](#move-to-another-aead) does. `SetSealedRootKey` refuses a set `Algorithm` that differs from the recorded
-one with `*AlgorithmMismatchError`, which names both. A sealed root key that
+an existing data directory; [`RotateTo`](#move-to-another-aead) does, for what is
+written from then on. `SetSealedRootKey` refuses a set `Algorithm` that differs
+from the recorded one with `*AlgorithmMismatchError`, which names both. A sealed root key that
 records no algorithm loads only with `Algorithm` set to the one its data was
 written with; with none set it is refused with `ErrUnsupportedAlgorithm`. The
 marker of the strategy `none` holds no key and loads either way.
@@ -75,15 +76,15 @@ A sealed root key that records no algorithm keeps its form through rotations and
 purges too. The unseal succeeds with a wrong `Algorithm`, and only reading data
 shows the mistake. The sealed root key does not record the wrong value, so set
 the right one and load it again. What the barrier encrypted in between opens only
-under the wrong one.
+under the wrong one. Such a sealed root key cannot name a second AEAD, so
+[record the algorithm](#record-the-algorithm-first) before you move to another.
 
 A build up to v1.0.0-rc.2 refuses `HKDFV3` with `ErrUnsupportedHKDFVersion`, so
 keep a verified backup if you may have to go back.
 
 `barrier.Algorithm()` returns the software barrier's algorithm for the current
-epoch.
-`barrier.Config().Algorithm` is what you set, and stays unset when you set
-nothing.
+epoch. `barrier.Config().Algorithm` is what you set, or the new one after a
+`RotateTo`, and stays unset when you set nothing.
 
 `Algorithm()` returns a value even when the barrier does not encrypt with it.
 Before you report it as active, check the mode of the unsealed barrier:
@@ -619,6 +620,34 @@ says so. This matters before a move to a FIPS build, which has no ChaCha20 and
 refuses a sealed root key that names it: on the ordinary build, move to AES-GCM
 with `RotateTo`, finish with the purge, and only then change the build.
 
+### Record the algorithm first
+
+`RotateTo` another AEAD returns `ErrInvalidSealedParameters` and opens no epoch
+when the sealed root key records no algorithm: `HKDFVersion` is `HKDFV2` and
+`Algorithm` is 0. That form means one AEAD for all epochs. `Rotate`, the automatic
+rotations and `RotateTo` with the current name still work. Record the algorithm
+on the unsealed barrier, and then call `RotateTo`:
+
+1. Read data that was written before this barrier was configured, from every epoch
+   you still need. Nothing else proves that `Algorithm` is set to the right
+   value, and a wrong value that is recorded refuses the right setting afterwards.
+2. Write the proven value into the barrier's own state and load it again:
+
+   ```go
+   sealed := barrier.SealedRootKeyData()
+   sealed.Algorithm = barrier.Algorithm()
+   if err := barrier.StampSealedStateMAC(ctx, sealed); err != nil {
+       return err
+   }
+   if err := barrier.SetSealedRootKey(sealed); err != nil {
+       return err // a rotation came in between: start this step again
+   }
+   ```
+
+3. Call `RotateTo`. Your `StatePersister` gets the recorded algorithm with that
+   rotation. If the process stops before it, the stored state is the old one:
+   start again at step 1.
+
 ## Purge old DEKs
 
 ```go
@@ -795,6 +824,10 @@ as not counting at all.
 
 **`ErrNoStatePersister` from `Rotate` or `RotateTo`**: the barrier has no `StatePersister`.
 Wire one.
+
+**`ErrInvalidSealedParameters` from `RotateTo`**: the sealed root key records no
+algorithm, so it cannot name a second one. Nothing was derived or persisted.
+[Record the algorithm first](#record-the-algorithm-first).
 
 **`ErrKnownEpochsExhausted` from `Rotate`**: the barrier tracks 4096 epochs. Call
 `PurgeEpochsBefore` with the oldest epoch your data still needs, then `Rotate`.
