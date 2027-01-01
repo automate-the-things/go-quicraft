@@ -24,7 +24,7 @@ the interfaces an embedder's own types must satisfy are in [api.md](api.md).
 | 7 | at-rest snapshot frame context (`QRSNAP1`, `SnapshotFrameAADLen`) | 40 bytes | encrypted snapshot frames | authenticated |
 | 8 | exported artifact (`QRSNAP01`, `snapshotArtifactVersion`) | 2 | `ExportSnapshot` / `ImportSnapshot` | header version plus trailer |
 | 8a | `RETIRED` (`QRRETIRE`), `COMPACTED` (`QRFLOORS`) and `host.identity` (`QRHOSTID`) magics | 8 bytes | the auxiliary files of the WAL directory and `NodeHostDir` | a damaged or unknown file fails the open |
-| 9 | sealed root key (`Version`, `KDFVersion`, `HKDFVersion`, `Algorithm`) and state MAC (`sealedStateMACVersion`) | MAC version 2 | the sealed root key blob | see [Sealed root key](#sealed-root-key) |
+| 9 | sealed root key (`Version`, `KDFVersion`, `HKDFVersion`, `Algorithm`, `Parameters`) and state MAC (`sealedStateMACVersion`) | `HKDFVersion` 3 and MAC version 3; 2 and 2 are read | the sealed root key blob | see [Sealed root key](#sealed-root-key) |
 
 ### 1–2. Transport versions
 
@@ -264,18 +264,37 @@ trailer is refused; export it again with a current build.
 
 ### Sealed root key
 
-`seal.SealedRootKey` carries `Version`, `KDFVersion`, `HKDFVersion` and
-`Algorithm`. `Algorithm` records the AEAD the data was encrypted with. A barrier
+`seal.SealedRootKey` carries `Version`, `KDFVersion`, `HKDFVersion`,
+`Algorithm` and `Parameters`. `HKDFVersion` names the form, and the form alone
+decides how the rest is read; no second reading is tried:
+
+| `HKDFVersion` | `Parameters` | State MAC | Written by |
+|---|---|---|---|
+| `HKDFV3` = 3 | required | version 3 | `Initialize`, and every later write of a barrier that holds a root key |
+| `HKDFV2` = 2 | refused (`ErrInvalidSealedParameters`) | version 2 | builds up to v1.0.0-rc.2; today only the marker of the strategy `none`, which has no MAC |
+| any other | | | refused with `ErrUnsupportedHKDFVersion`; 1 is retired and 0 was never written |
+
+`Parameters` names the AEAD and the key derivation of every epoch, and the MAC
+of the state MAC with the derivation of its key
+([the record](../seal-barrier/engineering.md#the-record-of-algorithms)). Both
+forms derive the same key for an epoch, so the data needs no rewrite.
+
+A sealed root key of the earlier form opens, and the first unseal with a
+`StatePersister` writes it in the new form, in the same write as the load
+generation it claims. Without a `StatePersister` the persisted key keeps its
+form. **An earlier build refuses the new form** with `ErrUnsupportedHKDFVersion`,
+so there is no way back to it for that directory.
+
+`Algorithm` records the AEAD of the current epoch. A barrier
 with no configured algorithm uses the recorded one; `SetSealedRootKey` refuses
 the blob with `*AlgorithmMismatchError` when a different one is configured. A zero
 `Algorithm` means the field was not written: the blob loads under the barrier's
 configured algorithm, and is refused with `ErrUnsupportedAlgorithm` when none is
-configured, except the marker of the strategy `none`. `SetSealedRootKey` rejects a blob whose
-`HKDFVersion` is not the current `HKDFV2` (`ErrUnsupportedHKDFVersion`; the value
-1 is retired and 0 is refused). The built-in software strategy neither sets nor
-reads `Version` and `KDFVersion`. It keeps its KDF version in `Metadata[0]`
-(below), so a blob unseals after a FIPS-mode change when the recorded KDF is
-allowed in the new mode.
+configured, except the marker of the strategy `none`. With `Parameters` a zero
+`Algorithm` is refused, because it must be the AEAD the last entry names. The
+built-in software strategy neither sets nor reads `Version` and `KDFVersion`. It
+keeps its KDF version in `Metadata[0]` (below), so a blob unseals after a
+FIPS-mode change when the recorded KDF is allowed in the new mode.
 
 The software strategy names itself in `SealedRootKey.Strategy` and refuses a
 blob whose field is empty or names another strategy with `ErrStrategyMismatch`.
@@ -290,11 +309,13 @@ A `LogDB` backend persists `DataDir` in every bootstrap record, so
 shard's layout and refuses a contradicting `WithImportDataDir`; there is no
 per-record flag for a record that does not state it.
 
-`sealedStateMACVersion` is 2: the metadata MAC covers `LoadGeneration`, because
+`sealedStateMACVersion` is 3: the metadata MAC covers every field of version 2
+in the same order, then `Parameters`. Version 2 covers `LoadGeneration`, because
 the barrier refuses to encrypt on the strength of that counter and an
 unauthenticated field would be a passphrase-free way to stop a node writing.
-The gate is `{sealedStateMACVersion}`: `previousSealedStateMACVersion` equals
-it, so a tag over any other field set, including version 1, is refused with
+The gate is `{sealedStateMACVersion, previousSealedStateMACVersion}` = {3, 2}.
+`HKDFVersion` selects one of the two and the other is not tried, so a tag over
+any other field set, including version 1, is refused with
 `ErrSealedStateUnauthenticated`.
 
 A blob with no MAC at all is refused with the same error, and there is no
@@ -307,7 +328,9 @@ Embedders that re-wrap the root key themselves (password change, rekey, key
 import, Shamir re-split) must stamp the MAC last, after the ciphertext:
 `(*Barrier).StampSealedStateMAC(ctx, sealed)` with the barrier unsealed, or
 `StampSealedStateMACWithRootKey(rootKey, deploymentID, sealed)` when only the
-root key is in hand.
+root key is in hand. The first fills in `Parameters` when an `HKDFV3` blob has
+none, from the barrier's own record; the second has no barrier to ask and
+refuses such a blob with `ErrInvalidSealedParameters`, so copy the field.
 
 ## Rolling upgrade: what v1.1.0 carries
 
@@ -556,7 +579,11 @@ the owning package's `testdata/golden/`.
 | `NodeHostDir/host.identity` (`QRHOSTID`) | `marshalHostIdentity` | `parseHostIdentity`, read on every start by `checkHostIdentity` | `pkg/testdata/golden/host-identity.bin` |
 | barrier ciphertext frame (epoch, algorithm, nonce, ciphertext and tag) | `(*Barrier).encryptLocked` | `(*Barrier).decryptLocked` | `pkg/seal/testdata/golden/barrier-frame.bin` |
 | sealed root key ciphertext (salt, nonce, wrapped key and tag) | `(*SoftwareStrategy).sealedFromCipher` | `(*SoftwareStrategy).UnsealRootKey` | `pkg/seal/testdata/golden/sealed-root-key.bin` |
-| sealed state MAC (version 2) | `sealedStateMAC` | `verifySealedStateMAC` | `pkg/seal/testdata/golden/sealed-state-mac.bin` |
+| sealed root key as JSON (`HKDFV3`, with `Parameters`) | `encoding/json` over `SealedRootKey` | `encoding/json`, then `(*Barrier).SetSealedRootKey` and `Unseal` | `pkg/seal/testdata/golden/sealed-root-key-json.bin` |
+| sealed state MAC (version 3) | `sealedStateMAC` | `verifySealedStateMAC` | `pkg/seal/testdata/golden/sealed-state-mac.bin` |
+
+The bytes v1.0.0-rc.2 wrote in the earlier form of the last two stay beside them
+as `sealed-root-key-json.v1.0.0-rc.2.bin` and `sealed-state-mac.v1.0.0-rc.2.bin`.
 
 ### Regenerating a fixture
 
