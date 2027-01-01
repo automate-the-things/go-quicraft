@@ -3018,12 +3018,42 @@ func (x *testTransfer) receiveFrom(sr *snapshotReceiver, peer string) {
 	close(x.link.gone)
 }
 
+// frameBuffers holds the bytes of the frames one sender writes, so that a large
+// snapshot costs the test the memory the receiver takes for it and no copies of
+// each chunk. A testLink takes a frame only after it has read the whole of the
+// one before, so the frame before the last one sent is free to be written over.
+type frameBuffers struct {
+	data    []byte // zeros, as in the frames of testTransfer.frame
+	payload []byte
+	frames  [2]bytes.Buffer
+}
+
+// frame is the frame of chunk i of x. It holds until the call after the next.
+func (b *frameBuffers) frame(t *testing.T, x *testTransfer, i uint64) sentChunk {
+	t.Helper()
+	if b.data == nil {
+		b.data = make([]byte, min(x.chunkSize, x.size))
+	}
+	chunk := x.chunk(i, b.data[:min(x.chunkSize, x.size-i*x.chunkSize)])
+	b.payload = slices.Grow(b.payload[:0], chunk.Size())[:chunk.Size()]
+	if _, err := chunk.MarshalTo(b.payload); err != nil {
+		t.Errorf("marshal chunk %d: %v", i, err)
+	}
+	frame := &b.frames[i%2]
+	frame.Reset()
+	if err := WriteFrame(frame, b.payload, FlagNone); err != nil {
+		t.Errorf("write the frame of chunk %d: %v", i, err)
+	}
+	return frame.Bytes()
+}
+
 // send writes every chunk, each after wait, which is given the bytes of its
 // frame and may be nil.
 func (x *testTransfer) send(t *testing.T, wait func(i uint64, frame int)) {
 	t.Helper()
+	var frames frameBuffers
 	for i := range x.header.ChunkCount {
-		frame := x.frame(t, i)
+		frame := frames.frame(t, x, i)
 		if wait != nil {
 			wait(i, len(frame))
 		}
@@ -3470,6 +3500,8 @@ func TestSnapshotReceive_SmallChunksFitTheSameBudget(t *testing.T) {
 				checkBudgetRestored(t, sr)
 			})
 		})
+		// The next size takes as much as this one: let it have the same memory.
+		runtime.GC()
 	}
 }
 
