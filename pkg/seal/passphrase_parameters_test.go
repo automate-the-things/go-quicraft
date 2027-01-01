@@ -618,3 +618,141 @@ func TestPassphrase_Argon2idRecordIsRefusedInFIPSMode(t *testing.T) {
 		t.Fatalf("NewDeferredSoftwareStrategyFromParameters = %v, want ErrKDFNotFIPSApproved", err)
 	}
 }
+
+// barrierWithWrites returns a barrier and the sealed root keys it persists, or
+// one without a StatePersister.
+func barrierWithWrites(persists bool) (*Barrier, *[]*SealedRootKey) {
+	writes := new([]*SealedRootKey)
+	cfg := DefaultBarrierConfig(1)
+	cfg.Algorithm = AlgAES256GCM
+	if persists {
+		cfg.StatePersister = func(k *SealedRootKey) error {
+			*writes = append(*writes, cloneSealedRootKey(k))
+			return nil
+		}
+	}
+	return MustNewBarrier(cfg), writes
+}
+
+// TestPassphrase_RecordStaysBesideTheEarlierForm takes a sealed root key that
+// stays HKDFV2, because it records no algorithm, through Unseal, Rotate and
+// PurgeEpochsBefore. The record of the costs is in Metadata and not in
+// Parameters, so every write keeps it and a strategy with other costs opens it.
+func TestPassphrase_RecordStaysBesideTheEarlierForm(t *testing.T) {
+	ctx := context.Background()
+	passphrase := []byte("record-beside-the-earlier-form")
+	strategy := func(iterations int) *SoftwareStrategy {
+		s, err := NewSoftwareStrategyFIPS(ctx, passphrase, iterations)
+		if err != nil {
+			t.Fatalf("NewSoftwareStrategyFIPS: %v", err)
+		}
+		t.Cleanup(func() { _ = s.Close() })
+		return s
+	}
+	sealer, other := strategy(pbkdf2RecordCosts.Iterations), strategy(pbkdf2RecordCosts.Iterations+1)
+	first, _ := barrierWithWrites(false)
+	if err := first.Initialize(ctx, sealer, Credentials{}); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	unrecorded := first.SealedRootKeyData()
+	unrecorded.Algorithm = 0
+	unrecorded = earlierForm(t, sealer, 1, unrecorded)
+
+	want := recordMetadata(KDFPbkdf2SHA256, pbkdf2Record)
+	check := func(what string, k *SealedRootKey) {
+		t.Helper()
+		checkEarlierForm(t, what, k, 0)
+		if !bytes.Equal(k.Metadata, want) {
+			t.Errorf("%s: Metadata = %q, want %q", what, k.Metadata, want)
+		}
+	}
+	load := func(k *SealedRootKey, persists bool) (*Barrier, *[]*SealedRootKey) {
+		t.Helper()
+		b, writes := barrierWithWrites(persists)
+		if err := b.SetSealedRootKey(k); err != nil {
+			t.Fatalf("SetSealedRootKey: %v", err)
+		}
+		if err := b.Unseal(ctx, other, Credentials{}); err != nil {
+			t.Fatalf("Unseal by a strategy with other costs: %v", err)
+		}
+		return b, writes
+	}
+
+	unpersisted, _ := load(unrecorded, false)
+	check("unsealed without a StatePersister", unpersisted.SealedRootKeyData())
+
+	b, writes := load(unrecorded, true)
+	if len(*writes) == 0 {
+		t.Fatal("the unseal wrote nothing")
+	}
+	check("unsealed", b.SealedRootKeyData())
+	// step runs do, which must write.
+	step := func(what string, do func() error) {
+		t.Helper()
+		before := len(*writes)
+		if err := do(); err != nil {
+			t.Fatalf("%s: %v", what, err)
+		}
+		if len(*writes) == before {
+			t.Fatalf("%s wrote nothing", what)
+		}
+		check(what, b.SealedRootKeyData())
+	}
+	step("Rotate", func() error {
+		_, err := b.Rotate(ctx)
+		return err
+	})
+	step("PurgeEpochsBefore", func() error {
+		_, err := b.PurgeEpochsBefore(ctx, b.CurrentEpoch())
+		return err
+	})
+	for i, k := range *writes {
+		check(fmt.Sprintf("write %d", i), k)
+	}
+
+	restarted, _ := load((*writes)[len(*writes)-1], true)
+	check("unsealed after a restart", restarted.SealedRootKeyData())
+}
+
+// TestPassphrase_LastCandidateOpensInABarrier opens a sealed root key as
+// v1.0.0-rc.2 wrote it. Only a StatePersister moves it to HKDFV3, and neither
+// way gives it a record of the costs: that is part of the wrap.
+func TestPassphrase_LastCandidateOpensInABarrier(t *testing.T) {
+	ctx := context.Background()
+	const passphrase = "last-candidate-in-a-barrier"
+	creds := mustCreds(t, passphrase)
+	earlier := earlierPassphraseForm(t, passphrase, KDFPbkdf2SHA256, pbkdf2RecordCosts)
+	earlier.Epoch, earlier.KnownEpochs = 1, []uint64{1}
+	earlier.Salt = bytes.Repeat([]byte{0x55}, 32)
+	earlier.Algorithm, earlier.HKDFVersion = AlgAES256GCM, HKDFV2
+	if err := StampSealedStateMACWithRootKey(goldenRootKey, 1, earlier); err != nil {
+		t.Fatalf("StampSealedStateMACWithRootKey: %v", err)
+	}
+	s := passphraseSealer(t, KDFPbkdf2SHA256, pbkdf2RecordCosts)
+	for _, tc := range []struct {
+		name     string
+		persists bool
+		want     HKDFVersion
+	}{
+		{"with a StatePersister", true, HKDFV3},
+		{"without a StatePersister", false, HKDFV2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sealed := earlier
+			for _, start := range []string{"first", "second"} {
+				b, _ := barrierWithWrites(tc.persists)
+				if err := b.SetSealedRootKey(sealed); err != nil {
+					t.Fatalf("SetSealedRootKey at the %s start: %v", start, err)
+				}
+				if err := b.Unseal(ctx, s, creds); err != nil {
+					t.Fatalf("Unseal at the %s start: %v", start, err)
+				}
+				sealed = b.SealedRootKeyData()
+				if sealed.HKDFVersion != tc.want || !bytes.Equal(sealed.Metadata, earlier.Metadata) {
+					t.Fatalf("after the %s start: version %d with Metadata %q, want version %d with %q",
+						start, sealed.HKDFVersion, sealed.Metadata, tc.want, earlier.Metadata)
+				}
+			}
+		})
+	}
+}
