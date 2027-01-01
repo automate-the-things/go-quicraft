@@ -254,9 +254,11 @@ var (
 	ErrUnsupportedHKDFVersion = errors.New("quicraft/seal: unsupported HKDF info version")
 
 	// ErrInvalidSealedParameters is returned when the record of algorithms in a
-	// SealedRootKey is missing, is present where the version allows none, or does
-	// not fit the epochs and the Algorithm beside it. A name this build does not
-	// have is an *UnsupportedParameterError instead.
+	// SealedRootKey is missing, is present where the version or StrategyNone
+	// allows none, or does not fit the epochs and the Algorithm beside it. A stamp
+	// returns it for a blob, with a record or without, that describes the epochs
+	// otherwise than the barrier. A name this build does not have is an
+	// *UnsupportedParameterError instead.
 	ErrInvalidSealedParameters = errors.New("quicraft/seal: sealed root key has invalid algorithm parameters")
 
 	// ErrKDFInvalidPassphrase is returned when DeriveKey receives an
