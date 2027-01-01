@@ -206,12 +206,12 @@ var (
 	// ErrLiveReloadKeyChange is returned by SetSealedRootKey on an unsealed
 	// barrier when the loaded root key does not verify the blob's StateMAC (the
 	// error then also matches the cause, e.g. ErrSealedStateUnauthenticated), or
-	// when the blob changes what derives the active data key (Epoch,
-	// Salt or HKDFVersion). Nothing changes. The barrier keeps encrypting under the keys it
-	// derived at Unseal, so adopting new derivation inputs live would label
-	// ciphertext with an epoch whose key it was not written under. Seal, load
-	// the blob, then Unseal.
-	ErrLiveReloadKeyChange = errors.New("quicraft/seal: an unsealed barrier takes no blob that its root key does not verify or that changes the epoch, salt or HKDF version; seal first")
+	// when the blob changes what derives a data key the barrier holds: Epoch,
+	// Salt, an HKDFVersion this build does not read, or the algorithms of a known
+	// epoch. Nothing changes. The barrier keeps the keys it derived at Unseal, so
+	// adopting new derivation inputs live would describe ciphertext by a key or
+	// cipher it was not written under. Seal, load the blob, then Unseal.
+	ErrLiveReloadKeyChange = errors.New("quicraft/seal: an unsealed barrier takes no blob that its root key does not verify or that changes the epoch, the salt, the HKDF version or the algorithms of a known epoch; seal first")
 
 	// ErrEpochExhausted is returned (wrapped) by Rotate when the current epoch is
 	// the largest representable one (math.MaxUint64): one more would wrap to
