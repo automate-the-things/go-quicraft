@@ -274,7 +274,7 @@ func TestWitnessReplica_KeepsQuorumWithoutApplyingAndTheWitnessLimitHolds(t *tes
 func leaderWithCaughtUpPeer(t *testing.T, nodes []*witnessReplicaNode) int {
 	t.Helper()
 	info := func(i int) (*ShardInfo, error) {
-		return nodes[i].host.ShardInfo(witnessReplicaShard)
+		return engineView(nodes[i].host, witnessReplicaShard)
 	}
 	read := func(ctx context.Context, i int) error {
 		_, err := nodes[i].host.SyncRead(ctx, witnessReplicaShard, "k")
@@ -289,6 +289,11 @@ func leaderWithCaughtUpPeer(t *testing.T, nodes []*witnessReplicaNode) int {
 			2-lead, applied[1-lead], lead+1, applied[lead], err)
 	}
 	return lead
+}
+
+// engineView returns h's report of the shard.
+func engineView(h *Host, shardID uint64) (*ShardInfo, error) {
+	return h.ShardInfo(shardID)
 }
 
 // caughtUpLeader chooses between the full replicas 0 and 1: it returns the one
@@ -417,6 +422,69 @@ func TestCaughtUpLeader_TermChangeStartsANewAttempt(t *testing.T) {
 				t.Fatalf("caughtUpLeader = replica %d, applied %v, want replica 0, applied %v", lead, got, want)
 			}
 		})
+	}
+}
+
+// TestEngineView_LeaderAndTermDoNotWaitForTheHostNotice checks that engineView
+// reports the leader and the term the raft peer has, while the host's own view
+// still shows the term before the election. It also checks what that is for: an
+// attempt of caughtUpLeader that began in the older term is not accepted, and
+// the next one, in the engine's term, is.
+func TestEngineView_LeaderAndTermDoNotWaitForTheHostNotice(t *testing.T) {
+	h := newTestHost(t)
+	if err := h.StartShard(map[uint64]string{autoSnapReplicaID: "127.0.0.1:5000"}, false, testCreateFunc,
+		testShardConfig(autoSnapShardID, autoSnapReplicaID)); err != nil {
+		t.Fatalf("StartShard: %v", err)
+	}
+	// No report of the election may arrive after the store below. Not
+	// waitForLeader: it stores the host's view by hand, with term 0, and the
+	// report that the leader is read-ready is then refused.
+	waitForLeaderReport(t, h, autoSnapShardID)
+	leaderID, term := h.engine.GetNode(autoSnapShardID).LeaderAndTerm()
+	if leaderID != autoSnapReplicaID {
+		t.Fatalf("the engine reports leader %d in term %d, want replica %d", leaderID, term, autoSnapReplicaID)
+	}
+
+	h.updateNodeLeader(autoSnapShardID, autoSnapReplicaID, term-1)
+	cached, err := h.ShardInfo(autoSnapShardID)
+	if err != nil {
+		t.Fatalf("ShardInfo: %v", err)
+	}
+	if cached.Term != term-1 {
+		t.Fatalf("the host's view shows term %d, want the older term %d", cached.Term, term-1)
+	}
+	v, err := engineView(h, autoSnapShardID)
+	if err != nil {
+		t.Fatalf("engineView: %v", err)
+	}
+	if v.LeaderID != leaderID || v.Term != term || !v.IsLeader {
+		t.Errorf("engineView = leader %d, term %d, IsLeader %v; want leader %d, term %d, IsLeader true",
+			v.LeaderID, v.Term, v.IsLeader, leaderID, term)
+	}
+
+	reads := 0
+	info := func(i int) (*ShardInfo, error) {
+		v, err := engineView(h, autoSnapShardID)
+		if err != nil {
+			return nil, err
+		}
+		if i == 1 {
+			v.IsLeader = false
+		} else if reads == 0 {
+			v.Term = term - 1
+		}
+		return v, nil
+	}
+	read := func(context.Context, int) error {
+		reads++
+		return nil
+	}
+	lead, _, err := caughtUpLeader(witnessReplicaWait, info, read)
+	if err != nil {
+		t.Fatalf("caughtUpLeader: %v", err)
+	}
+	if lead != 0 || reads != 2 {
+		t.Fatalf("caughtUpLeader = replica %d after %d reads, want replica 0 after 2: one per term", lead, reads)
 	}
 }
 
