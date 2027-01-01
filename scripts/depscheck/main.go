@@ -17,7 +17,9 @@
 // requires, touched or not; a finding on the standard library, the
 // toolchain or a module with no require line is reported, not failed. -bump
 // moves every failing require to latest and every vulnerable requirement
-// to its fixed version with `go get`, runs `go mod tidy`, prints what moved
+// to at least its fixed version with `go get` (an advisory that names no
+// fix skips only the upgrade the vulnerability asks for, not a move to
+// latest), runs `go mod tidy`, prints what moved
 // and any replace that needs a hand edit, and exits 0 unless a step failed;
 // the caller then re-runs the check. It is refused with -base or -vuln.
 //

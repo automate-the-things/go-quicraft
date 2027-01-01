@@ -180,7 +180,7 @@ const fullLabelEnv = `contains(github.event.pull_request.labels.*.name, 'ci:full
 
 // pullIf is the Row job's condition (ci-template v1.55, v1.67): a non-draft
 // pull request whose run preflight did not hold. CI Gate checks it as `pull`.
-const pullIf = `github.event_name == 'pull_request' && ` + notDraft + ` && ` + notHeld
+const pullIf = `github.event_name == 'pull_request' && ` + notDraft + ` && ` + notHeld + ` && ` + docsOnlySkip
 
 // nightlyIf is the condition every nightly job carries: schedule and workflow_dispatch only.
 const nightlyIf = `github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'`
@@ -535,7 +535,8 @@ func TestCIGateTiersMatchTheJobs(t *testing.T) {
 				t.Errorf("job %q is tagged once in %s but lacks `if: ${{ %s }}`", j, gateJobName, toolchainIf)
 			}
 		case "pull":
-			// The Row job runs on a non-draft pull request only.
+			// The Row job runs only on a non-draft pull request with a
+			// file outside the docs-only class.
 			if cond != pullIf {
 				t.Errorf("job %q is tagged pull in %s but lacks `if: ${{ %s }}`", j, gateJobName, pullIf)
 			}

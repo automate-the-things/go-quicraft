@@ -50,7 +50,7 @@ CHANGELOG = _CL.read_text().split("```text\n", 1)[-1].rsplit("```", 1)[0] if _CL
 _ENV = WORKFLOW.read_text()
 
 
-# v5.19.0 (Tenant review B1): the head approval's env, HEAD_APPROVAL_JQ and
+# v5.19.0 (B1): the head approval's env, HEAD_APPROVAL_JQ and
 # its inputs, read from the workflow; every approval_of reads it.
 def head_env(src):
     out = {}
@@ -80,7 +80,7 @@ def head_env(src):
 
 
 HEAD_ENV = head_env(_ENV)
-# The Tenant as GitHub's review API names it: its App's bot account, by id.
+# The second approver as GitHub's review API names it: an App's bot account, by id.
 TENANT_USER = {"login": "automatethethings-agent[bot]", "id": int(HEAD_ENV["TENANT_APPROVER_ID"] or 0), "type": "Bot"}
 NON_CODE = re.search(r"\n  NON_CODE_PATHS: '([^']*)'\n", _ENV).group(1)
 # v5.14.7: the paths never read as no-code, which the code step and the gates read with NON_CODE_PATHS.
@@ -284,7 +284,7 @@ def main():
           "S2 the gate's permissions give actions: write")
     names = re.findall(r"\n      - name: ([^\n]*)", gate)
     check(names == [STEP1, STEP2], f"S3 the handoff is the gate's second and last step ({names})")
-    check(re.search(r"(?:^|\n)        if: success\(\) && env\.FORGE == 'github'\n", s2_text) is not None,
+    check(re.search(r"(?:^|\n)        if: success\(\) && env\.FORGE == 'github'(?: && steps\.require\.outputs\.waiting != 'true')?\n", s2_text) is not None,
           "S4 the handoff runs only after a pass, only on GitHub")
     writes = re.findall(r"api (POST|PUT|PATCH|DELETE) \"([^\"]*)\"", s2)
     check(writes == [("POST", "/actions/jobs/$gate/rerun")], f"S5 the handoff's only write is the gate job re-run ({writes})")
@@ -306,7 +306,7 @@ def main():
     other = [(93, 503, "completed", f"Code Review: PR #8 into main at {HEAD}")]
     rc, out, reqs = run(s2, handoff_routes(other, {93: gate_jobs("failure")}))
     check(rc == 0 and not posts(reqs), f"H5 another PR's run on the same sha is left alone (rc {rc})")
-    # v5.12.11 (ruling 1079): a newer run still in progress is polled until
+    # v5.12.11: a newer run still in progress is polled until
     # it ends, never only warned about; H6 is superseded by
     # code-review-v51211-tests.py and applies only below it.
     v51211 = re.search(r"^# code-review-template: v5\.(?:12\.(?:1[1-9]|[2-9]\d)|1[3-9]\.|[2-9]\d\.|[6-9]\.)", src, re.M) is not None

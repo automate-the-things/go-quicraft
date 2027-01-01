@@ -1542,19 +1542,45 @@ reopened on a new `NodeHostDir` is opened with the same `WALDir` as before. The 
 `dataDir`, checks it as `StartShard` would (artifact checksum and recorded
 size) and against the original, flushes it, its directories and every new
 directory above `dataDir` to disk, and then rewrites the bootstrap
-`DataDir` and the snapshot path in one atomic log record. It copies, moves and
+`DataDir` and the snapshot path in one atomic log record. Where the new path
+passes symbolic links, it also flushes the directories between `dataDir` and the
+first link, the directory that holds each link and the directories above the
+link's target, up to the filesystem root for an
+absolute target; a directory it cannot open or flush refuses the call. It copies, moves and
 deletes nothing, apart from plaintext scratch files a crashed decrypt left in
 the old tree. Remove the old directory only once every replica whose
 records name it has been relocated, started from its new place and caught
 up: a `NodeHostDir` holds the snapshots of every shard without a `DataDir`,
 and each of their relocations needs its original. A `dataDir` (or, for `""`, a `NodeHostDir`)
 inside the old one, or containing it, is refused with `ErrInvalidOperation`:
-removing the original would remove the copy. The check compares path names, so
-name both directories without symbolic links.
+removing the original would remove the copy. The old directory is the one that
+holds the recorded snapshot and, for a replica with a bootstrap record, also its
+recorded `DataDir`; a recorded `DataDir` of `""` stands for the host's present
+`NodeHostDir`, so a replica without a snapshot cannot move to a directory inside
+it either. (No record names a `NodeHostDir` the host used before: with no
+snapshot, do not choose a directory inside that one.) So is a change of the recorded
+`DataDir` between `""` and the `snapshots` directory of that `NodeHostDir`, in
+either direction: both select the same snapshot tree, nothing was copied, and
+removing the old directory would remove the live data. Keep the recorded
+`DataDir`, or copy to a separate directory. A separate directory whose snapshot
+tree or snapshot files are symbolic links to the old one, into it, or through it
+to a place outside is refused for the same reason: a link that lies in the old
+directory is removed with it. A replica without a bootstrap
+record has no recorded `DataDir` to change, so either name is accepted for the
+tree it already lies in; there is then no old directory to remove. The same
+holds for any replica when `dataDir` is only a second name of its old directory:
+the records take the new name and nothing has moved, so do not remove the
+directory. The check compares the path names and the directories they lead
+to, and follows the new path link by link (at most 40 links), so a symbolic link or, on a filesystem that ignores case, another spelling does not
+hide the old directory; a directory it cannot look up refuses the call. It does
+not recognise a directory inside the old one that is mounted at a second place
+(a bind mount): name such a directory by its place in the old one.
 
 The call is idempotent: when the records already name `dataDir` and the same
 replica directory it returns `Changed: false` and writes nothing, so a
-deployment can make it before every start. A replica with neither a bootstrap
+deployment can make it before every start. Even then it refuses, with
+`ErrInvalidOperation`, a path to the replica's files that has more than 40
+symbolic links or a link cycle. A replica with neither a bootstrap
 record nor a snapshot record naming a file is unchanged too (nothing is
 written to a log that holds no record of the replica), unless the snapshot tree
 under `dataDir` holds a snapshot of the replica: the host is then open on
@@ -1595,7 +1621,9 @@ for a replica `RemoveData` retired; LogDB errors; and `*RelocateReplicaError`,
 which names the step and path and wraps the cause. It matches
 `ErrInvalidOperation` for a pending `RemoveData`, a relative `dataDir`, a
 snapshot of a replica the host's log has no record of, a
-`dataDir` that is not a directory, old and new trees nested in each other, a
+`dataDir` that is not a directory, old and new directories nested in each other
+or sharing one snapshot tree, a new tree that links to the old directory, into it or through it, a new path
+of more than 40 symbolic links, a
 snapshot path in no known layout moved to another `DataDir`, or one outside the
 shard's snapshot tree under `dataDir` (it then also wraps the
 `*SnapshotOutsideDataDirError` `StartShard` would return). It matches
@@ -1705,8 +1733,10 @@ human-readable role with its timers (`leader(hb=1 et=4)`), followed by
 `DiagRemotes` read the snapshot the step worker publishes each tick; the first
 call enables publication, so it reports `(diagnostics warming up)`.
 `RemotesDiag.Text` renders the leader's view of each remote, and is
-`not leader` elsewhere, including on a paused replica and on one held on a log
-write the sealed barrier refused; use `ShardInfo.Replicas` for the same state structured.
+`not leader` elsewhere, including on a paused replica, on a failed one and on
+one held on a log write the sealed barrier refused; use `ShardInfo.Replicas` for
+the same state structured. On a failed replica `DiagRaftState` keeps the last
+state it published.
 Neither `State` nor `Text` is a format to parse.
 
 `DiagShardGates` reports the two gates that suspend state machine work. While
@@ -1781,6 +1811,11 @@ sees its `ctx` end and is waited for), stop the engine, drain in-flight snapshot
 requests with `ErrClosed`, close state machines, wait for running `RemoveData`
 calls, close LogDB, seal the host-wide barrier and every per-shard barrier the
 resolver returned (each once), release the `NodeHostDir` lock.
+
+A proposal or read that Raft has not taken yet when the hand-off begins ends
+with `ErrTransferInProgress`, not `ErrClosed`. The same call made again on this
+host returns `ErrClosed`; send it to the shard's new leader.
+
 The engine stops before the transport because its step workers are the only
 producers of snapshot sends; stopping them first means the send drain races no
 new sends while the transport is still up.
@@ -3340,9 +3375,12 @@ for the current term.
 
 `Replicas` covers every remote member the leader tracks: voters, observers
 (learners) and witnesses, each tagged with its `Role`. It is empty on a
-follower, which tracks no such state, on a paused replica and on one held on a
-log write the sealed barrier refused, which lead nothing, and on the first call
-for a shard, because it is published on the next tick. A held replica, like a
+follower, which tracks no such state, on a paused replica, on a failed one and
+on one held on a log write the sealed barrier refused, which lead nothing, and
+on the first call for a shard, because it is published on the next tick. A
+failed replica reports `LeaderID` 0, `IsLeader` false and `Health` `ShardError`
+until the shard is stopped and started again; `Term`, `LastApplied` and `Nodes`
+keep their last values. A held replica, like a
 paused one, reports `LeaderID` 0, `IsLeader` false and, unless a snapshot or the
 failure latch says more, `Health` `ShardNoLeader` until the refused write is
 retried after the unseal. A barrier that gives no unseal notification is retried

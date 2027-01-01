@@ -425,9 +425,15 @@ still lists it as an observer, and the shard may need its vote for that server
 (PhD 4.1, p. 36). The candidate's own configuration counts the votes: it says
 which replies count and how many are needed. A candidate that is not a voter
 does not campaign (`checkSelfRole`), and one that campaigns all the same cannot
-unseat a working leader: a replica that heard from its leader within the minimum
-election timeout changes neither its term nor its vote (PhD 4.2.3, p. 42;
-`dropHighTermVote` and `leaderActive`).
+unseat a working leader with ordinary requests: under CheckQuorum, a replica
+that heard from its leader within the minimum election timeout changes neither
+its term nor its vote (PhD 4.2.3, p. 42; `dropHighTermVote` and `leaderActive`).
+
+A RequestVote with the transfer hint (`Hint == From`) at exactly `r.term + 1` is
+not held off by a working leader. The replica moves to the new term and grants
+the vote if the candidate's log is up to date and the `LeaseRead` rules above
+allow it. The leader's `TimeoutNow` starts that campaign (`handleTimeoutNow`,
+`campaign`).
 
 A granted PreVote response echoes `msg.Term` (the prospective term) so the
 pre-candidate counts it at the term it is campaigning for. A REJECTED PreVote

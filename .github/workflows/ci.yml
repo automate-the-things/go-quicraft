@@ -1,4 +1,46 @@
-# ci-template: v1.90.0 — canonical CI for all first-party Go repos.
+# ci-template: v1.95.0 — canonical CI for all first-party Go repos.
+# v1.93.0 (2026-12-28), taken after v1.95.0: third-party images come from
+# ghcr.io/<owner>/third-party/, by the digest pinned in scripts/tool-pins.sh
+# (THIRD_PARTY_IMAGES). Preflight resolves the copies once (output
+# `third_party`; a missing copy fails it) and the toolchain, lint, image,
+# lint-gates, integration-image, integration and soak jobs take them as
+# MAKEFLAGS. LOCAL: the pin file here lists none, so the output is empty and
+# Preflight prints a notice. testdata/ci-third-party-tests.py.
+# v1.92.0 (2026-12-06), taken after v1.95.0: a
+# pull request of documentation alone (DOCS_ONLY_PATTERN, less
+# DOCS_ONLY_EXCLUDE) skips the Go steps of Lint, Lint Gates and Row, and CI Gate
+# reads those skips as passed. A push to main keeps its own rule,
+# DOCS_PUSH_PATTERN. A change of CI files alone needs no row (ROW_CI_BRANCHES,
+# ROW_CI_TITLE, ROW_CI_PATHS). The new preflight step `No Docker image cleanup in
+# job paths` refuses a prune in a workflow, a Makefile or a script; a line no CI
+# job runs may carry `# prune-ok: <reason>`. testdata/ci-v1920-tests.py.
+# v1.95.0 (2026-12-31), taken with v1.94.0. CI_LIGHT_RUNNER moves the Preflight of a pull request alone, and only on
+# a run's first attempt. Row, Template Harness, Gitleaks, CI Gate and Queue sweep
+# have their runs-on from before v1.90.0 again, and a push to main is hosted. A
+# queued job never moves to another runner, so a run that finds no unit is
+# cancelled and re-run, and its re-run is hosted. No check is dropped.
+# testdata/runner-labels-tests.py L9, merge-queue-tests.py M7 and
+# template-harness-tests.py H0.
+# v1.94.0 (2026-12-31):
+# Every job of a merge_group run is hosted, ubuntu-latest, under every
+# CI_RUNNER_POOL value, so the self-hosted runners are left to pull requests
+# and pushes to main. The runner selection decides it before it reads anything
+# else, the light jobs no longer name merge_group in their runs-on, and
+# CI_QUEUE_RUNNER_LABEL is no longer read. No check is dropped. The entries
+# below that place a merge_group job on a self-hosted runner are history.
+# testdata/runner-select-tests.py, runner-labels-tests.py and
+# merge-queue-tests.py.
+# v1.91.2 (2026-12-30): on a self-hosted runner a run uses image tags of its
+# own, <image>-r<run id>-<attempt> (CI_IMAGE_RUN_TAG; ci-image-once.sh `tag`).
+# The shared name is a cache, set only under the build lock. Every image `make`
+# builds or runs is named on its command line (TOOLCHAIN_IMAGE=, IT_IMAGE=):
+# the Makefile must not `override` them. The Lease steps take the image lock.
+# v1.91.1 (2026-12-29): a pulled image is this run's image, like a built one,
+# and a job that loses the race for a tag does not build it again.
+# v1.91.0 (2026-12-29): an image is built once per run on each self-hosted
+# host, through scripts/ci-image-once.sh build <image> -- <command>. An image
+# of another run is refused in a main or merge_group run.
+# testdata/ci-image-once-tests.py.
 # v1.90.0 (2026-12-27): two changes under CI_RUNNER_POOL=balanced, because the
 # account runs a limited number of hosted jobs at once and every run waited for
 # a hosted slot to start. (1) The light jobs (Preflight, Row, Template Harness,
@@ -23,29 +65,16 @@
 # LOCAL: Lint also runs the SPEC and ROADMAP agreement check of v1.56
 # (scripts/spec-roadmap-check.py), on every event.
 # testdata/spec-roadmap-check-tests.py.
-# v1.89.0 (2026-12-26): a merge_group run took the hosted pool first while the
-# merge queue runners stood ready, and its jobs waited for a hosted runner.
-# With CI_QUEUE_RUNNER_LABEL set and valid under `balanced`, the runner
-# selection sends a merge_group run to the self-hosted queue runners first.
-# Hosted is the overflow: only when a job of this repository that asks for the
-# queue label has waited past CI_OVERFLOW_WAIT_SECONDS and longer than its
-# oldest queued hosted job. The jobs of pull requests and pushes no longer
-# count against a merge_group run. Label unset, or another event: unchanged.
-# testdata/runner-select-tests.py part M.
-# LOCAL: Signatures follows the selection in a merge_group run. In that run
-# Preflight, Gitleaks, Queue sweep, Template harness, OpenRaft benchmark TLS
-# and Toolchain (which runs only when the hosted pool is picked) are hosted.
-# v1.88.0 (2026-12-26): GitHub hands a runner any queued job whose labels it
-# covers, so a merge queue runner took older pull request and push jobs, and
-# merge_group jobs waited. With the repository variable CI_PR_RUNNER_LABEL
-# set, the runner selection appends it to each self-hosted list of a pull
-# request and of a push to main, beside the pool label; no merge queue runner
-# carries it. Unset or empty changes nothing. A merge_group run, a hosted
-# selection and the main-only lists never take it.
+# v1.89.0 (2026-12-26): a merge_group run took the self-hosted queue runners
+# first under CI_QUEUE_RUNNER_LABEL; ended by v1.94.0.
+# LOCAL: Signatures follows the selection in a merge_group run.
+# v1.88.0 (2026-12-26): with the repository variable CI_PR_RUNNER_LABEL set, the
+# runner selection appends it to each self-hosted list of a pull request and of
+# a push to main, beside the pool label. Unset or empty changes nothing.
 # testdata/runner-select-tests.py part P.
 # v1.87.0 (2026-12-26): a push to main whose diff from the
 # previous main commit (github.event.before) is documentation only, by
-# DOCS_ONLY_PATTERN and the same file list a pull request uses, runs only the
+# DOCS_PUSH_PATTERN and the same file list a pull request uses, runs only the
 # docs checks: preflight, Signatures, and Lint without the steps that need the toolchain
 # image. No toolchain image, build, test or integration job runs, and CI Gate
 # counts those skips as passed (output docs_push). LOCAL: a document a test
@@ -836,6 +865,7 @@ permissions:
   contents: read
 
 env:
+  CI_IMAGE_RUN_TAG: "1"       # v1.91.2: a run's images carry its own tag on a pool host
   COVERAGE_THRESHOLD: 90      # CUSTOMIZE: per testing-guidelines.md
   # CUSTOMIZE (v1.9.2): the repo's full build-tag set, SPACE separated — the go
   # tool's own form. Leave EMPTY if no package is tag-gated. Every analysis step
@@ -870,11 +900,16 @@ env:
   # suites and their data), the integration image and compose inputs
   # (build/docker/, scripts/, Makefile) and this workflow; docs-only changes miss it.
   INTEGRATION_PATTERN: '\.go$|(^|/)go\.(mod|sum)$|^pkg/|^test/|^Makefile$|^build/docker/|^scripts/|^\.github/workflows/ci\.yml$'
-  # v1.24: the files a docs-only PR may touch. CUSTOMIZE: narrow it
-  # in a repo that embeds or generates from docs/ (go:embed, OpenAPI, protos).
-  DOCS_ONLY_PATTERN: '(\.md$|^docs/)'
+  # v1.24, v1.92.0: a pull request is docs-only when every changed file matches
+  # DOCS_ONLY_PATTERN and none matches DOCS_ONLY_EXCLUDE. CUSTOMIZE: narrow it
+  # in a repo that embeds or generates from them (go:embed, OpenAPI, protos).
+  DOCS_ONLY_PATTERN: '\.(md|txt|png|jpe?g|gif|webp|avif|bmp|ico|tiff?)$'
+  # LOCAL: scripts/ and test/ hold text files that make api-check and the benchmark comparison read.
+  DOCS_ONLY_EXCLUDE: '^\.github/|(^|/)\.claude/|(^|/)testdata/|(^|/)(CLAUDE|CLAUDE\.local|AGENTS|SKILL)\.md$|(^|/)(CMakeLists|requirements)\.txt$|^scripts/|^test/'
+  # v1.92.0: the files of a docs-only push to main (v1.87.0's rule, unchanged).
+  DOCS_PUSH_PATTERN: '(\.md$|^docs/)'
   # LOCAL (#1250): markdown a _test.go reads is not docs-only (pkg/metrics_documented_test.go, contrib/dragonboat/readme_table_test.go).
-  DOCS_TESTED_PATTERN: '(^docs/observability/|^docs/multi-group-host/api\.md$|^docs/threat-model\.md$|^contrib/dragonboat/README\.md$)'
+  DOCS_TESTED_PATTERN: '(^docs/observability/|^docs/multi-group-host/api\.md$|^docs/quic-transport/engineering\.md$|^docs/threat-model\.md$|^contrib/dragonboat/README\.md$)'
   # v1.86.0 (ruling 1926: ONE template update with every optimisation):
   # scoped pull-request CI. Everything below acts on a pull_request run under
   # the merge queue (CI_MERGE_QUEUE `true`) only; the merge_group run, a push
@@ -913,7 +948,7 @@ env:
   # change selects every package, beyond the always-all set: files a test
   # reads at run time outside its own package (fixtures, schema, config).
   # LOCAL (go-quicraft): DOCS_TESTED_PATTERN's markdown, which tests read.
-  CI_AFFECTED_ALL_PATTERN: '(^docs/observability/|^docs/multi-group-host/api\.md$|^docs/threat-model\.md$|^contrib/dragonboat/README\.md$)'
+  CI_AFFECTED_ALL_PATTERN: '(^docs/observability/|^docs/multi-group-host/api\.md$|^docs/quic-transport/engineering\.md$|^docs/threat-model\.md$|^contrib/dragonboat/README\.md$)'
   # CI_IT_SHARDS: `shard=regex` lines; a shard runs on a scoped PR when a
   # selected package's directory matches its regex (list the service's
   # packages AND the shard's own test package directories; a test package
@@ -945,7 +980,7 @@ env:
   # rest of docs/, changelog.d/, assets/ and the root *.md files, which no
   # code job reads (the releasability test, which reads every tracked file,
   # runs in the lint job on such a PR). A new top-level code path is added here.
-  CODE_PATTERN: '^(\.|LICENSE$|Makefile$|VERSION$|build/|contrib/|go\.(mod|sum)$|pkg/|scripts/|test/|tools/|docs/observability/|docs/multi-group-host/api\.md$|docs/threat-model\.md$)|\.(go|mod|sum|c|h|s|proto|sh|mk)$|(^|/)(Makefile|Dockerfile[^/]*)$'
+  CODE_PATTERN: '^(\.|LICENSE$|Makefile$|VERSION$|build/|contrib/|go\.(mod|sum)$|pkg/|scripts/|test/|tools/|docs/observability/|docs/multi-group-host/api\.md$|docs/quic-transport/engineering\.md$|docs/threat-model\.md$)|\.(go|mod|sum|c|h|s|proto|sh|mk)$|(^|/)(Makefile|Dockerfile[^/]*)$'
   CLUSTERPROOF_PATTERN: '^(pkg/internal/raft/|pkg/logdb/|pkg/internal/transport/|pkg/proto/|pkg/wireswitch|test/clusterproof/|test/upgrade/)'
   # LOCAL (#1465): a PR runs the mixed-version test (make ci-nextwire) only
   # when a changed file matches: the transport, the wire protocol, the wire
@@ -1093,15 +1128,16 @@ jobs:
     # v1.76: ubuntu-latest on every
     # event. The v1.65/v1.66 CI_RUNNER_POOL=balanced placement and the
     # CI_PREFLIGHT_RUNS_ON fallback described above are withdrawn here.
-    # v1.90.0: a light job (this one, Row, Template Harness, Gitleaks, CI Gate
-    # and Queue sweep) takes a self-hosted runner when CI_RUNNER_POOL is
-    # `balanced` and the repository variable CI_LIGHT_RUNNER names its pool
-    # label: `light`, `bigdisk` or `bigdisk-docker`. The runner must also carry
-    # `pr-tier`. Only a push to main, a merge_group run and a pull request from
-    # this repository take it: a fork never does. Unset, or any other value:
-    # ubuntu-latest. The value picks from three literals, so it cannot add a
-    # label. The Runner labels step accepts this exact text in ci.yml alone.
-    runs-on: ${{ github.server_url == 'https://github.com' && vars.CI_RUNNER_POOL == 'balanced' && (github.event_name == 'merge_group' || github.event_name == 'push' && github.ref == 'refs/heads/main' || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON('["light","bigdisk","bigdisk-docker"]'), vars.CI_LIGHT_RUNNER) && fromJSON(format('["self-hosted","linux","x64","{0}","pr-tier"]', vars.CI_LIGHT_RUNNER)) || 'ubuntu-latest' }}   # v1.90.0: a light job
+    # v1.95.0: in a pull request from this repository, this job alone takes a
+    # self-hosted runner when CI_RUNNER_POOL is `balanced` and the repository
+    # variable CI_LIGHT_RUNNER names its pool label: `light`, `bigdisk` or
+    # `bigdisk-docker`. The runner must also carry `pr-tier`. A merge_group run,
+    # a push and a fork never take it. Unset, or any other value: ubuntu-latest.
+    # Only a run's first attempt takes it: a queued job never moves to another
+    # runner, so a run that finds no unit is cancelled and re-run, and its re-run
+    # is hosted. The value picks from three literals, so it cannot add a label.
+    # The Runner labels step accepts this exact text in ci.yml alone.
+    runs-on: ${{ github.server_url == 'https://github.com' && vars.CI_RUNNER_POOL == 'balanced' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.run_attempt == 1 && contains(fromJSON('["light","bigdisk","bigdisk-docker"]'), vars.CI_LIGHT_RUNNER) && fromJSON(format('["self-hosted","linux","x64","{0}","pr-tier"]', vars.CI_LIGHT_RUNNER)) || 'ubuntu-latest' }}   # v1.90.0: a light job
     # v1.26: a draft PR runs no CI; every job that needs this one skips with it.
     # v1.67: no job-level `if:`. A draft's run reaches the hold step, which
     # holds it (verdict `held`), so CI Gate reports it held, not failed.
@@ -1147,6 +1183,9 @@ jobs:
       # `toolchain_hit` false (a miss, which the toolchain job builds once).
       toolchain_ref: ${{ steps.toolchain.outputs.ref }}
       toolchain_hit: ${{ steps.toolchain.outputs.hit }}
+      # v1.93.0: `NAME=ghcr.io/<owner>/third-party/<path>:<tag>@<digest>` for
+      # each third-party pin, one line: the image jobs' MAKEFLAGS.
+      third_party: ${{ steps.third_party.outputs.makeflags }}
     steps:
       # v1.67 (Tenant Agent order 2026-12-01 18:17Z): a pull_request run is
       # held, and ends here, when the PR is a draft, conflicts with its base
@@ -1471,8 +1510,7 @@ jobs:
       #     tie self-hosted.
       # HS, C1 and C2 no longer decide for a public repository: they are
       # checked and printed. A repository that is not public goes hosted only
-      # below HS, because its hosted minutes are paid. A merge_group run with
-      # the queue label keeps v1.89.0. The step sees this repository's jobs
+      # below HS, because its hosted minutes are paid. The step sees this repository's jobs
       # only, so runs that start together can make the same choice; the next
       # run sees their queue.
       # It outputs `runner` and `runner_docker` as runs-on JSON:
@@ -1504,8 +1542,11 @@ jobs:
       # v1.68: on a merge_group run, CI_QUEUE_RUNNER_LABEL
       # replaces the pool label in each self-hosted list (<label>-docker for
       # bigdisk-docker); a push to main never takes it. Tests: part Q.
-      # v1.82 (Tenant Agent order 2026-12-09 03:34Z): it is appended to each
+      # v1.82: it is appended to each
       # self-hosted list instead, beside the pool label. Tests: part Q.
+      # v1.94.0 replaces v1.66, v1.68, v1.82 and v1.89.0 for a merge_group run:
+      # every job of it is hosted under every CI_RUNNER_POOL value, and
+      # CI_QUEUE_RUNNER_LABEL is not read.
       - name: Balanced runner pool (ruling 1137)
         id: runner
         if: ${{ steps.guard.outputs.verdict != 'held' }}   # v1.67
@@ -1520,43 +1561,22 @@ jobs:
           JOB_TOKEN: ${{ github.token }}
           HS: ${{ vars.CI_HOSTED_SHARE }}
           PRIVATE: ${{ github.event.repository.private }}
-          OW: 90                                              # merge queue overflow (v1.89.0)
           C1: ${{ vars.CI_SELF_HOSTED_BIGDISK }}
           C2: ${{ vars.CI_SELF_HOSTED_BIGDISK_DOCKER }}
           POOL: ${{ vars.CI_RUNNER_POOL }}                    # v1.64
           ML: ${{ vars.CI_MAIN_RUNNER_LABEL }}                # v1.63
           MLD: ${{ vars.CI_MAIN_RUNNER_LABEL_DOCKER }}        # v1.63
-          QL: ${{ vars.CI_QUEUE_RUNNER_LABEL }}               # v1.67; v1.68 merge_group only
           PL: ${{ vars.CI_PR_RUNNER_LABEL }}                  # v1.88.0 pull request and push to main only
         run: |
           set -uo pipefail
           HOSTED='"ubuntu-latest"'
-          # v1.68 (the Infra Department, 20:15Z; it replaces
-          # v1.67's append): on a merge_group run with CI_QUEUE_RUNNER_LABEL
-          # (QL) set and valid, each self-hosted label list this step outputs
-          # is replaced by the queue label: a host-Docker list (bigdisk-docker)
-          # becomes [self-hosted, linux, x64, QL-docker], every other
-          # self-hosted list [self-hosted, linux, x64, QL]. The queue units
-          # carry those labels, so a queue job runs only there, and no pull
-          # request job, which never asks for them, can take a queue unit. A
-          # push to main never takes QL: its lists are v1.66's (main-only or
-          # the pool); v1.67 appended QL to the main-only lists, which no
-          # runner matched. Unset or empty: unchanged, as in v1.66 (a label no
-          # runner has yet would leave the jobs waiting for ever). An invalid
-          # value: unchanged, with a ::warning. A pull request and a hosted
-          # selection never take it. v1.82: appended beside the pool label,
-          # not in its place; see queued() below.
+          # v1.88.0: on a pull request or a push to main with
+          # CI_PR_RUNNER_LABEL (PL) set and valid, that label is appended to
+          # each self-hosted label list this step outputs, beside the pool
+          # label; see labelled() below. Unset or empty: unchanged. An invalid
+          # value: unchanged, with a ::warning.
           QEXTRA=
           case "$EVENT" in
-            merge_group)
-              if [ -n "${QL:-}" ]; then
-                if [[ "$QL" =~ ^[a-z0-9][a-z0-9-]{0,38}$ ]]; then
-                  QEXTRA=$QL
-                else
-                  shown=$(printf '%s' "$QL" | tr -c 'A-Za-z0-9._-' '?' | cut -c1-60)
-                  echo "::warning::runner selection: CI_QUEUE_RUNNER_LABEL='$shown' is not a runner label (^[a-z0-9][a-z0-9-]{0,38}\$); the queue label is not used (ci-template v1.68)"
-                fi
-              fi ;;
             # v1.88.0: a pull request or push job asks for one more label,
             # which no merge queue unit carries, so it cannot take one.
             pull_request|pull_request_target|push)
@@ -1570,14 +1590,12 @@ jobs:
               fi ;;
           esac
           selfhosted() { printf '["self-hosted","linux","x64","%s"]' "$1"; }
-          # queued <runs-on JSON>: v1.82 (Tenant Agent order 2026-12-09
-          # 03:34Z) appends the queue label to a self-hosted list and keeps
-          # its pool label: [self-hosted, linux, x64, bigdisk, QEXTRA] and
-          # [self-hosted, linux, x64, bigdisk-docker, QEXTRA]. Only a runner
-          # that carries both labels takes the job. v1.68 replaced the pool
-          # label with QEXTRA or QEXTRA-docker, which no runner carried. A
-          # hosted value is unchanged.
-          queued() {
+          # labelled <runs-on JSON>: appends QEXTRA to a self-hosted list and
+          # keeps its pool label: [self-hosted, linux, x64, bigdisk, QEXTRA]
+          # and [self-hosted, linux, x64, bigdisk-docker, QEXTRA]. Only a
+          # runner that carries both labels takes the job. A hosted value is
+          # unchanged.
+          labelled() {
             case "$1" in
               '['*']') printf '%s,"%s"]' "${1%]}" "$QEXTRA" ;;
               *) printf '%s' "$1" ;;
@@ -1586,12 +1604,8 @@ jobs:
           emit() {
             local r=$1 rd=$2
             if [ -n "$QEXTRA" ] && { [ "${r:0:1}" = "[" ] || [ "${rd:0:1}" = "[" ]; }; then
-              r=$(queued "$r") rd=$(queued "$rd")
-              if [ "$EVENT" != merge_group ]; then
-                echo "::notice::runner selection: a $EVENT run; every self-hosted job of this run runs only on a runner with its pool label and the label $QEXTRA from CI_PR_RUNNER_LABEL, which no merge queue runner carries (ci-template v1.88.0)"
-              else
-                echo "::notice::runner selection: a merge_group run; every self-hosted job of this run runs only on a runner with its pool label and the queue runner label $QEXTRA from CI_QUEUE_RUNNER_LABEL (ci-template v1.82)"
-              fi
+              r=$(labelled "$r") rd=$(labelled "$rd")
+              echo "::notice::runner selection: a $EVENT run; every self-hosted job of this run runs only on a runner with its pool label and the label $QEXTRA from CI_PR_RUNNER_LABEL, which no merge queue runner carries (ci-template v1.88.0)"
             fi
             echo "runner: $r; runner_docker: $rd"
             { echo "runner=$r"; echo "runner_docker=$rd"; } >> "$GITHUB_OUTPUT"
@@ -1604,6 +1618,15 @@ jobs:
           }
           if [ "$SERVER" != https://github.com ]; then
             echo "not github.com: each job keeps its forge label (bigdisk, ci-gate); no selection"
+            emit "$HOSTED" "$HOSTED"
+            exit 0
+          fi
+          # v1.94.0: a merge_group run: every job hosted, whatever
+          # CI_RUNNER_POOL says. It comes before the value is checked, so no
+          # setting of the variable can put a merge group on a self-hosted
+          # runner.
+          if [ "$EVENT" = merge_group ]; then
+            echo "::notice::runner selection: a merge_group run; every job of this run takes the GitHub-hosted default, ubuntu-latest, under every CI_RUNNER_POOL value (ci-template v1.94.0)"
             emit "$HOSTED" "$HOSTED"
             exit 0
           fi
@@ -1633,15 +1656,12 @@ jobs:
                 exit 0
               fi ;;
           esac
-          # The self-hosted runners take a push to main, a pull request and
-          # (v1.66) a merge_group run on its queue ref,
-          # balanced below like a same-repository pull request: a queue ref
-          # is this repository's, never a fork head. Every other event stays
-          # hosted.
+          # The self-hosted runners take a push to main and a pull request of
+          # this repository. Every other event stays hosted.
           case "$EVENT:$REF" in
-            push:refs/heads/main | pull_request:* | merge_group:refs/heads/gh-readonly-queue/*) ;;
+            push:refs/heads/main | pull_request:*) ;;
             *)
-              echo "::notice::runner selection: event $EVENT on $REF is not a push to main, a pull request or a merge queue run, which the self-hosted runners refuse; every job of this run takes the GitHub-hosted default, ubuntu-latest"
+              echo "::notice::runner selection: event $EVENT on $REF is not a push to main or a pull request, which the self-hosted runners refuse; every job of this run takes the GitHub-hosted default, ubuntu-latest"
               emit "$HOSTED" "$HOSTED"
               exit 0 ;;
           esac
@@ -1739,16 +1759,14 @@ jobs:
           # queued bigdisk and bigdisk-docker job has waited (0 for none,
           # v1.62). A job of this run is not counted.
           # v1.79: HW, the seconds the oldest queued hosted job has waited.
-          # v1.89.0: QW, the same for a job that asks for the queue label.
           # v1.90.0: SQ, W1 and W2 count only the jobs that ask for the label
           # this run would ask for (QEXTRA): the others wait for other units.
-          read -r H S1 S2 HQ SQ W1 W2 HW QW < <(jq -rs --arg ql "$QEXTRA" --argjson run "$RUN_ID" --argjson now "$(date -u +%s)" '
+          read -r H S1 S2 HQ SQ W1 W2 HW < <(jq -rs --arg ql "$QEXTRA" --argjson run "$RUN_ID" --argjson now "$(date -u +%s)" '
               [.[] | select(.run_id != $run and (.status == "queued" or .status == "in_progress"))
                    | (.labels // []) as $l
                    | {q: (.status == "queued"),
                       w: ((try (.created_at | sub("\\.[0-9]+"; "") | fromdateiso8601) catch $now) as $c
                           | if $now > $c then ($now - $c | floor) else 0 end),
-                      m: ($ql != "" and ($l | any(. == "self-hosted")) and ($l | any(. == $ql))),
                       a: ($ql == "" or ($l | any(. == $ql))),
                       p: (if ($l | any(. == "self-hosted")) then
                             (if ($l | any(. == "bigdisk-docker")) then "s2"
@@ -1760,29 +1778,18 @@ jobs:
                n((.p == "s1" or .p == "s2") and .q and .a),
                ([$j[] | select(.p == "s1" and .q and .a) | .w] | max // 0),
                ([$j[] | select(.p == "s2" and .q and .a) | .w] | max // 0),
-               ([$j[] | select(.p == "h" and .q) | .w] | max // 0),
-               ([$j[] | select(.m and .q) | .w] | max // 0)]
+               ([$j[] | select(.p == "h" and .q) | .w] | max // 0)]
               | map(tostring) | join(" ")' "$RUNNER_TEMP/sel-jobs.jsonl") || hosted "the job list could not be counted"
-          [ -n "${QW:-}" ] || hosted "the job list could not be counted"
+          [ -n "${HW:-}" ] || hosted "the job list could not be counted"
           echo "this repository: hosted $H of CI_HOSTED_SHARE=$HS ($HQ queued); bigdisk $S1 of CI_SELF_HOSTED_BIGDISK=$C1, bigdisk-docker $S2 of CI_SELF_HOSTED_BIGDISK_DOCKER=$C2 ($SQ self-hosted queued); oldest queued bigdisk ${W1}s, bigdisk-docker ${W2}s"
           # v1.59: a short listing is a lower bound; still choose.
           [ -z "$SHORT" ] || echo "::notice::runner selection: the listing returned fewer entries than its total ($SHORT); the counts are a lower bound and the choice below uses them (ci-template v1.59)"
           pick=hosted
-          [[ "${OW:-}" =~ ^[0-9]{1,6}$ ]] || OW=90
           # OQ: the longest wait on the self-hosted units this run would use.
           OQ=$W1; [ "$W2" -le "$OQ" ] || OQ=$W2
-          # v1.89.0: a merge_group run with the queue label: the queue units
-          # first, whatever the counts of the other events' jobs say.
-          if [ "$EVENT" = merge_group ] && [ -n "$QEXTRA" ]; then
-            if [ "$QW" -gt "$OW" ] && [ "$HW" -lt "$QW" ]; then
-              why="merge queue overflow (v1.89.0): the oldest queued job that asks for $QEXTRA waited ${QW}s, past ${OW}s, and the oldest queued hosted job ${HW}s"
-            else
-              pick=self
-              why="merge queue units first (v1.89.0): the oldest queued job that asks for $QEXTRA waited ${QW}s (overflow past ${OW}s when hosted waits less), the oldest queued hosted job ${HW}s"
-            fi
           # v1.90.0: measured, not a
           # fixed share. A queued job is the measure of a full pool.
-          elif [ "$SQ" -eq 0 ]; then
+          if [ "$SQ" -eq 0 ]; then
             pick=self
             why="own runners free (v1.90.0): no self-hosted job of this repository waits for the units this run would use (hosted: $H of $HS, $HQ queued)"
           elif [ "$HQ" -eq 0 ] && { [ "${PRIVATE:-}" = false ] || [ "$H" -lt "$HS" ]; }; then
@@ -1843,7 +1850,11 @@ jobs:
           if [ "$EVENT" = pull_request ] && [ "$CI_FULL_LABEL" != true ]; then
             if files=$(git diff --name-only --no-renames "$BASE...$HEAD") && [ -n "$files" ]; then
               # LOCAL (#1250): a changed file a test reads (DOCS_TESTED_PATTERN) keeps docs_only false.
-              if ! printf '%s\n' "$files" | grep -qvE "$DOCS_ONLY_PATTERN" &&
+              # v1.92.0: every file in DOCS_ONLY_PATTERN and none in DOCS_ONLY_EXCLUDE; only grep's "no line" (1) counts.
+              dp=0 dx=0
+              grep -qvE "$DOCS_ONLY_PATTERN" <<<"$files" || dp=$?
+              grep -qE "${DOCS_ONLY_EXCLUDE:-}" <<<"$files" || dx=$?
+              if [ "$dp" = 1 ] && [ "$dx" = 1 ] &&
                 ! printf '%s\n' "$files" | grep -qE "$DOCS_TESTED_PATTERN"; then
                 docs_only=true
               fi
@@ -1877,7 +1888,10 @@ jobs:
                timeout 120 git fetch -q --no-tags --depth=1 origin "$BEFORE" &&
                files=$(git diff --name-only --no-renames "$BEFORE" "$PUSH_SHA") && [ -n "$files" ]; then
               # LOCAL (#1250): a changed file a test reads (DOCS_TESTED_PATTERN) runs everything.
-              if ! printf '%s\n' "$files" | grep -qvE "$DOCS_ONLY_PATTERN" &&
+              # v1.92.0: a push keeps its own pattern; an empty one turns the rule off.
+              dp=0
+              [ -z "${DOCS_PUSH_PATTERN:-}" ] || grep -qvE "$DOCS_PUSH_PATTERN" <<<"$files" || dp=$?
+              if [ "$dp" = 1 ] &&
                 ! printf '%s\n' "$files" | grep -qE "$DOCS_TESTED_PATTERN"; then
                 docs_push=true docs_only=true lint_gates=false
                 printf '%s\n' "$files"
@@ -1916,7 +1930,11 @@ jobs:
           if [ "$EVENT" = pull_request ] && [ "$MERGE_QUEUE" = true ]; then
             if files=$(git diff --name-only --no-renames "$BASE...$HEAD") && [ -n "$files" ]; then
               if [ "$CI_FULL_LABEL" = true ]; then
-                if ! printf '%s\n' "$files" | grep -qvE "$DOCS_ONLY_PATTERN" &&
+                # v1.92.0: every file in DOCS_ONLY_PATTERN and none in DOCS_ONLY_EXCLUDE; only grep's "no line" (1) counts.
+                dp=0 dx=0
+                grep -qvE "$DOCS_ONLY_PATTERN" <<<"$files" || dp=$?
+                grep -qE "${DOCS_ONLY_EXCLUDE:-}" <<<"$files" || dx=$?
+                if [ "$dp" = 1 ] && [ "$dx" = 1 ] &&
                   ! printf '%s\n' "$files" | grep -qE "$DOCS_TESTED_PATTERN"; then
                   docs_only=true
                 fi
@@ -1954,7 +1972,10 @@ jobs:
                 [ "$rc" = 1 ] || { all=true; echo "component scope off: $f"; break; }
               fi
               rc=0; m "$DOCS_ONLY_PATTERN" "$f" || rc=$?
-              [ "$rc" != 0 ] || continue
+              if [ "$rc" = 0 ]; then   # v1.92.0: an excluded file is no documentation
+                rc=0; m "${DOCS_ONLY_EXCLUDE:-.}" "$f" || rc=$?
+                [ "$rc" != 1 ] || continue
+              fi
               hit=
               while IFS= read -r line; do
                 line=$(printf '%s' "$line" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')
@@ -2675,16 +2696,16 @@ jobs:
           PRE_SELS = PRE_SELS + tuple("bal-" + x for x in PRE_SELS)
 
 
-          # v1.90.0: the light jobs of
-          # ci.yml put exactly this in front of their old runs-on. It gives a
-          # self-hosted list only under `balanced`, on a push to main, a
-          # merge_group run or a same-repository pull request, and only from the
+          # v1.95.0: the preflight job of
+          # ci.yml puts exactly this in front of ubuntu-latest. It gives a
+          # self-hosted list only under `balanced`, on the first attempt of
+          # a same-repository pull request, and only from the
           # three literals. The text is matched whole and taken off; what is
           # left is checked as before. One character more or less is not matched.
           LIGHT = (
               "github.server_url == 'https://github.com' && vars.CI_RUNNER_POOL == 'balanced' && "
-              "(github.event_name == 'merge_group' || github.event_name == 'push' && github.ref == 'refs/heads/main' || "
-              "github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && "
+              "github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && "
+              "github.run_attempt == 1 && "
               "contains(fromJSON('[\"light\",\"bigdisk\",\"bigdisk-docker\"]'), vars.CI_LIGHT_RUNNER) && "
               "fromJSON(format('[\"self-hosted\",\"linux\",\"x64\",\"{0}\",\"pr-tier\"]', vars.CI_LIGHT_RUNNER)) || ")
 
@@ -2888,10 +2909,10 @@ jobs:
                               elif key == "if":
                                   cond = body(lines, k, inline)
                           where = f"{path}:{job}"
-                          if ro is not None and path.replace("\\", "/").rsplit("/", 1)[-1] in SEL_FILES:
-                              ro = ro.replace(OPEN + " " + LIGHT, OPEN + " ", 1)  # v1.90.0
+                          if ro is not None and path.replace("\\", "/").rsplit("/", 1)[-1] in SEL_FILES and job == PRE_JOB:
+                              ro = ro.replace(OPEN + " " + LIGHT, OPEN + " ", 1)  # v1.95.0
                           if ro is not None and re.search(r"(?<![\w.])vars\.CI_LIGHT_RUNNER(?![\w-])", ro, re.I):
-                              bad.append(f"{where}: (c) reads CI_LIGHT_RUNNER in its runs-on outside the exact v1.90.0 text of ci.yml's light jobs")
+                              bad.append(f"{where}: (c) reads CI_LIGHT_RUNNER in its runs-on outside the exact text of ci.yml's preflight job")
                               continue
                           if ro is not None and not names_release(ro):
                               # v1.43: hosted first.
@@ -3019,6 +3040,47 @@ jobs:
           fi
           echo "OK: no go-objstore import outside the storage seam"
 
+      - name: No Docker image cleanup in job paths
+        if: ${{ steps.guard.outputs.verdict != 'held' }}
+        run: |
+          python3 -I - <<'PY'
+          import glob, os, re, sys
+
+          PRUNE = re.compile(r"\bdocker\s+(?:(?:image|system|builder|buildx|container|volume|network)\s+)?prune\b", re.I)
+          OK_MARK = re.compile(r"#\s*prune-ok:\s*\S")
+          SKIP = {".git", "vendor", "node_modules"}
+          files = set(glob.glob(".github/workflows/*.yml") + glob.glob(".github/workflows/*.yaml"))
+          for root, dirs, names in os.walk("."):
+              dirs[:] = sorted(d for d in dirs if d not in SKIP)
+              top = os.path.relpath(root, ".").split(os.sep)[0]
+              for n in names:
+                  path = os.path.relpath(os.path.join(root, n), ".")
+                  if n in ("Makefile", "GNUmakefile") or n.endswith(".mk"):
+                      files.add(path)
+                  elif n.endswith(".sh") and top in ("scripts", "build", "ci", "test"):
+                      files.add(path)
+          hits = []
+          for f in sorted(files):
+              try:
+                  lines = open(f, encoding="utf-8", errors="replace").read().splitlines()
+              except OSError as e:
+                  hits.append(f"{f}: cannot be read ({e})")
+                  continue
+              for i, line in enumerate(lines, 1):
+                  if line.lstrip().startswith("#") or OK_MARK.search(line):
+                      continue
+                  if PRUNE.search(line):
+                      hits.append(f"{f}:{i}: {line.strip()[:160]}")
+          for h in hits:
+              print(f"::error::{h}")
+          if hits:
+              print(f"{len(hits)} prune line(s) for Docker in job paths: a prune on a shared "
+                    "runner host deletes every other job's pull lease. Remove only what the job created, by name; "
+                    "a local developer target no CI job calls may carry `# prune-ok: <reason>`.")
+              sys.exit(1)
+          print(f"OK: {len(files)} job-path file(s); no prune for Docker")
+          PY
+
       - name: Mask the LAN addresses
         if: ${{ steps.guard.outputs.verdict != 'held' && steps.guard.outputs.verdict == 'run' && github.server_url == 'https://github.com' }}   # v1.85.0
         run: scripts/ci-mask-lan.sh
@@ -3037,6 +3099,23 @@ jobs:
             echo "hit=false" >> "$GITHUB_OUTPUT"
             echo "::notice title=toolchain-image::no published toolchain image for this content hash; the toolchain job builds it once for this run"
           fi
+
+      # Every third-party image a gate pulls is the ghcr.io copy of its pin in
+      # scripts/tool-pins.sh, by digest; a missing copy fails here. A pin file
+      # with no THIRD_PARTY_IMAGES line gives an empty line.
+      - name: Resolve the third-party images
+        id: third_party
+        if: ${{ steps.guard.outputs.verdict != 'held' && steps.guard.outputs.verdict == 'run' && github.server_url == 'https://github.com' }}
+        run: |
+          if ! grep -q '^THIRD_PARTY_IMAGES=' scripts/tool-pins.sh 2>/dev/null; then
+            echo "makeflags=" >> "$GITHUB_OUTPUT"
+            echo "::notice title=third-party::scripts/tool-pins.sh lists no THIRD_PARTY_IMAGES"
+            exit 0
+          fi
+          line=$(scripts/ci-image-cache.sh resolve third-party)
+          echo "makeflags=$line" >> "$GITHUB_OUTPUT"
+          tr ' ' '\n' <<<"$line"
+
   # v1.85.0 (Tenant Agent order, rulings 1894 and 1901): the toolchain image
   # is built AT MOST ONCE per run, and normally not at all. Preflight
   # resolves main's `<hash>-main` once (read-only); on a hit every job pulls
@@ -3065,6 +3144,8 @@ jobs:
     if: ${{ github.server_url == 'https://github.com' && needs.preflight.outputs.verdict == 'run' && needs.preflight.outputs.toolchain_hit == 'false' && needs.preflight.outputs.docs_push != 'true' && !contains(needs.preflight.outputs.runner_docker, 'self-hosted') }}
     runs-on: ubuntu-latest
     timeout-minutes: 60       # CUSTOMIZE: ceil(1.5 x a cold toolchain build's p95)
+    env:
+      MAKEFLAGS: ${{ needs.preflight.outputs.third_party }}   # the third-party copies
     permissions:
       contents: read
     outputs:
@@ -3233,6 +3314,7 @@ jobs:
     if: ${{ !cancelled() && needs.preflight.result == 'success' && contains(fromJSON('["success","skipped"]'), needs.toolchain.result) && !github.event.pull_request.draft && needs.preflight.outputs.verdict == 'run' && !contains(needs.preflight.outputs.mq_skip, ',lint,') }}
     timeout-minutes: 60
     env:
+      MAKEFLAGS: ${{ needs.preflight.outputs.third_party }}   # the third-party copies
       CI_STACK_PREFIX: ${{ github.event.repository.name }}-ci-
       CI_CACHE_CLASS: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && 'main' || github.event_name == 'merge_group' && 'mq' || 'pr' }}   # v1.85.0: merge_group is `mq`
       CI_IMAGE_NAMESPACE: ci-images
@@ -3307,7 +3389,7 @@ jobs:
       # builds from its host's cache instead.
       - name: Download the run's toolchain image (v1.85.0)
         id: dl_toolchain
-        if: ${{ needs.toolchain.outputs.artifact != '' && runner.environment == 'github-hosted' }}
+        if: ${{ needs.toolchain.outputs.artifact != '' && runner.environment == 'github-hosted' && (needs.preflight.outputs.docs_only != 'true' || env.RELEASABILITY_TEST != '') }}   # v1.92.0
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         timeout-minutes: 10       # v1.86.2: a stalled download fails the step, not the job's ceiling
         continue-on-error: true   # v1.86.3: a failed try is retried once
@@ -3316,7 +3398,7 @@ jobs:
           path: ${{ runner.temp }}/handoff-toolchain
       - name: Download the run's toolchain image (v1.85.0), retried once (v1.86.3)
         id: dl_toolchain_retry
-        if: ${{ (needs.toolchain.outputs.artifact != '' && runner.environment == 'github-hosted') && steps.dl_toolchain.outcome != 'success' }}
+        if: ${{ (needs.toolchain.outputs.artifact != '' && runner.environment == 'github-hosted' && (needs.preflight.outputs.docs_only != 'true' || env.RELEASABILITY_TEST != '')) && steps.dl_toolchain.outcome != 'success' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         timeout-minutes: 10       # v1.86.2: a stalled download fails the step, not the job's ceiling
         continue-on-error: true   # v1.86.3: after a failed retry the job goes on to the registry pull
@@ -3324,7 +3406,7 @@ jobs:
           name: ${{ needs.toolchain.outputs.artifact }}
           path: ${{ runner.temp }}/handoff-toolchain
       - name: Record the download path (v1.86.3)
-        if: ${{ needs.toolchain.outputs.artifact != '' && runner.environment == 'github-hosted' }}
+        if: ${{ needs.toolchain.outputs.artifact != '' && runner.environment == 'github-hosted' && (needs.preflight.outputs.docs_only != 'true' || env.RELEASABILITY_TEST != '') }}   # v1.92.0
         env:
           WHAT: "Download the run's toolchain image (v1.85.0)"
           FIRST: ${{ steps.dl_toolchain.outcome }}
@@ -3341,7 +3423,7 @@ jobs:
       # later step that needs one (env.TOOLCHAIN_IMAGE) skips.
       - name: Pull the toolchain image from the registry cache
         id: tcache
-        if: ${{ needs.preflight.outputs.docs_push != 'true' }}   # v1.87.0
+        if: ${{ needs.preflight.outputs.docs_push != 'true' && (needs.preflight.outputs.docs_only != 'true' || env.RELEASABILITY_TEST != '') }}   # v1.87.0, v1.92.0
         env:
           GHCR_TOKEN: ${{ github.server_url == 'https://github.com' && secrets.GITHUB_TOKEN || '' }}   # v1.77: packages: read
           # v1.85.0: the digest preflight resolved once, or the run's one build
@@ -3355,7 +3437,7 @@ jobs:
           # build step below does not run; a miss builds, as before.
           if scripts/ci-image-cache.sh pull; then
             echo "hit=true" >> "$GITHUB_OUTPUT"
-            echo "TOOLCHAIN_IMAGE=$(make -s toolchain-image)" >> "$GITHUB_ENV"
+            echo "TOOLCHAIN_IMAGE=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")" >> "$GITHUB_ENV"
           else
             echo "::notice title=toolchain-image::no cached toolchain image for this hash; this job builds it"
           fi
@@ -3363,7 +3445,7 @@ jobs:
       # v1.30: the toolchain image alone (`make docker-build-toolchain`,
       # devcontainer.md §6), which skips when the daemon holds its tag.
       - name: Build the toolchain image
-        if: ${{ needs.preflight.outputs.docs_push != 'true' && steps.tcache.outputs.hit != 'true' }}   # v1.77, v1.87.0
+        if: ${{ needs.preflight.outputs.docs_push != 'true' && steps.tcache.outputs.hit != 'true' && (needs.preflight.outputs.docs_only != 'true' || env.RELEASABILITY_TEST != '') }}   # v1.77, v1.87.0, v1.92.0
         env:
           HANDED_OVER: ${{ needs.preflight.outputs.toolchain_ref || needs.toolchain.outputs.artifact }}   # v1.85.0
         run: |
@@ -3384,9 +3466,11 @@ jobs:
           if [ -n "${DEVCACHE_GOPROXY:-}" ] && curl -s -o /dev/null --max-time 5 "$DEVCACHE_GOPROXY/"; then
             bp="GO_BUILD_PROXY=$DEVCACHE_GOPROXY|https://proxy.golang.org"
           fi
-          make docker-build-toolchain ${bp:+"$bp"} MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env"
+          tc=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")
+          scripts/ci-image-once.sh build --own "$tc" -- \
+            make docker-build-toolchain ${bp:+"$bp"} MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env" TOOLCHAIN_IMAGE="$tc"
           rm -f "$RUNNER_TEMP/gomodauth.env"
-          echo "TOOLCHAIN_IMAGE=$(make -s toolchain-image)" >> "$GITHUB_ENV"
+          echo "TOOLCHAIN_IMAGE=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")" >> "$GITHUB_ENV"
 
       # Ruling 901: the images the job built or pulled carry no private address in their history or
       # config, checked after the build and before any use, on every runner kind.
@@ -3454,7 +3538,7 @@ jobs:
       # main and the nightly test every package with the full tag set.
       - name: Affected packages (v1.86.0)
         id: affected
-        if: ${{ !cancelled() && env.TOOLCHAIN_IMAGE != '' && github.event_name == 'pull_request' }}
+        if: ${{ !cancelled() && env.TOOLCHAIN_IMAGE != '' && needs.preflight.outputs.docs_only != 'true' && github.event_name == 'pull_request' }}
         env:
           EVENT: ${{ github.event_name }}
           CI_MERGE_QUEUE: ${{ vars.CI_MERGE_QUEUE }}
@@ -3462,7 +3546,7 @@ jobs:
         run: python3 -I scripts/ci-affected.py select --event "$EVENT" --image "$TOOLCHAIN_IMAGE" --makefile-var GO_LINT_PKGS
 
       - name: make lint
-        if: ${{ !cancelled() && env.TOOLCHAIN_IMAGE != '' && steps.affected.outputs.scope != 'scoped' }}
+        if: ${{ !cancelled() && env.TOOLCHAIN_IMAGE != '' && needs.preflight.outputs.docs_only != 'true' && steps.affected.outputs.scope != 'scoped' }}
         # >>> CUSTOMIZE (go-quicraft)
         # make lint runs golangci-lint in every module; the nested modules'
         # dependencies are not in the image's module cache.
@@ -3484,7 +3568,7 @@ jobs:
       # every module directory), so the selector answers `full` and this
       # step does not run.
       - name: make lint (affected packages, v1.86.0)
-        if: ${{ !cancelled() && env.TOOLCHAIN_IMAGE != '' && steps.affected.outputs.scope == 'scoped' && steps.affected.outputs.pkgs != '' }}
+        if: ${{ !cancelled() && env.TOOLCHAIN_IMAGE != '' && needs.preflight.outputs.docs_only != 'true' && steps.affected.outputs.scope == 'scoped' && steps.affected.outputs.pkgs != '' }}
         env:
           IN_IMAGE_NETWORK: bridge   # LOCAL (go-quicraft): as make lint
           PKGS: ${{ steps.affected.outputs.pkgs }}
@@ -3495,7 +3579,7 @@ jobs:
       # embeds a file of a CI_COMPONENTS component would let a component-only
       # pull request skip the Go jobs that read it.
       - name: Component contract (v1.86.0)
-        if: ${{ !cancelled() && env.TOOLCHAIN_IMAGE != '' && env.CI_COMPONENTS != '' }}
+        if: ${{ !cancelled() && env.TOOLCHAIN_IMAGE != '' && needs.preflight.outputs.docs_only != 'true' && env.CI_COMPONENTS != '' }}
         run: python3 -I scripts/ci-affected.py contract --image "$TOOLCHAIN_IMAGE"
 
       # v1.26.1 (Tenant Agent m1128 (9)): a docs-only PR skips make coverage, so
@@ -3530,7 +3614,7 @@ jobs:
       # database, so the stage gets the network. The tag list takes commas
       # (devops.md §8).
       - name: govulncheck (go.mod or go.sum changed, v1.81)
-        if: ${{ !cancelled() && env.TOOLCHAIN_IMAGE != '' && github.event_name == 'pull_request' && needs.preflight.outputs.gomod == 'true' }}
+        if: ${{ !cancelled() && env.TOOLCHAIN_IMAGE != '' && needs.preflight.outputs.docs_only != 'true' && github.event_name == 'pull_request' && needs.preflight.outputs.gomod == 'true' }}
         env:
           IN_IMAGE_NETWORK: bridge
         run: |
@@ -3654,6 +3738,7 @@ jobs:
     if: ${{ !cancelled() && needs.preflight.result == 'success' && contains(fromJSON('["success","skipped"]'), needs.toolchain.result) && needs.preflight.outputs.verdict == 'run' && needs.preflight.outputs.docs_only != 'true' && needs.preflight.outputs.code_paths != 'false' && (needs.preflight.outputs.go_paths != 'false' || needs.preflight.outputs.clusterproof == 'true' || needs.preflight.outputs.nextwire == 'true') && !contains(needs.preflight.outputs.mq_skip, ',image,') }}
     timeout-minutes: 120     # hosted runner: both image builds cold, build, security and trivy image (6 h cap)
     env:
+      MAKEFLAGS: ${{ needs.preflight.outputs.third_party }}   # the third-party copies
       CI_IMAGE_NAMESPACE: ci-images   # v1.30
       CI_STACK_PREFIX: ${{ github.event.repository.name }}-ci-
       # v1.22: the cache volumes' trust class. Only a push to main writes the
@@ -3809,7 +3894,7 @@ jobs:
           # build step below does not run; a miss builds, as before.
           if scripts/ci-image-cache.sh pull; then
             echo "hit=true" >> "$GITHUB_OUTPUT"
-            echo "TOOLCHAIN_IMAGE=$(make -s toolchain-image)" >> "$GITHUB_ENV"
+            echo "TOOLCHAIN_IMAGE=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")" >> "$GITHUB_ENV"
           else
             echo "::notice title=toolchain-image::no cached toolchain image for this hash; this job builds it"
           fi
@@ -3840,9 +3925,11 @@ jobs:
           if [ -n "${DEVCACHE_GOPROXY:-}" ] && curl -s -o /dev/null --max-time 5 "$DEVCACHE_GOPROXY/"; then
             bp="GO_BUILD_PROXY=$DEVCACHE_GOPROXY|https://proxy.golang.org"
           fi
-          make docker-build-toolchain ${bp:+"$bp"} MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env"
+          tc=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")
+          scripts/ci-image-once.sh build --own "$tc" -- \
+            make docker-build-toolchain ${bp:+"$bp"} MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env" TOOLCHAIN_IMAGE="$tc"
           rm -f "$RUNNER_TEMP/gomodauth.env"
-          echo "TOOLCHAIN_IMAGE=$(make -s toolchain-image)" >> "$GITHUB_ENV"
+          echo "TOOLCHAIN_IMAGE=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")" >> "$GITHUB_ENV"
 
       # The images the job built carry no private address in their history or
       # config, checked after the build and before any use, on every runner kind.
@@ -4086,7 +4173,7 @@ jobs:
           # build step below does not run; a miss builds, as before.
           if scripts/ci-image-cache.sh pull; then
             echo "hit=true" >> "$GITHUB_OUTPUT"
-            echo "TOOLCHAIN_IMAGE=$(make -s toolchain-image)" >> "$GITHUB_ENV"
+            echo "TOOLCHAIN_IMAGE=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")" >> "$GITHUB_ENV"
           else
             echo "::notice title=toolchain-image::no cached toolchain image for this hash; this job builds it"
           fi
@@ -4113,9 +4200,11 @@ jobs:
           if [ -n "${DEVCACHE_GOPROXY:-}" ] && curl -s -o /dev/null --max-time 5 "$DEVCACHE_GOPROXY/"; then
             bp="GO_BUILD_PROXY=$DEVCACHE_GOPROXY|https://proxy.golang.org"
           fi
-          make docker-build-toolchain ${bp:+"$bp"} MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env"
+          tc=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")
+          scripts/ci-image-once.sh build --own "$tc" -- \
+            make docker-build-toolchain ${bp:+"$bp"} MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env" TOOLCHAIN_IMAGE="$tc"
           rm -f "$RUNNER_TEMP/gomodauth.env"
-          echo "TOOLCHAIN_IMAGE=$(make -s toolchain-image)" >> "$GITHUB_ENV"
+          echo "TOOLCHAIN_IMAGE=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")" >> "$GITHUB_ENV"
 
       # v1.85.0 (ruling 1906): the hosted Go build, lint and module caches.
       # On a GitHub-hosted runner only, $RUNNER_TEMP/go-cache (gobuild/,
@@ -4383,7 +4472,7 @@ jobs:
           # build step below does not run; a miss builds, as before.
           if scripts/ci-image-cache.sh pull; then
             echo "hit=true" >> "$GITHUB_OUTPUT"
-            echo "TOOLCHAIN_IMAGE=$(make -s toolchain-image)" >> "$GITHUB_ENV"
+            echo "TOOLCHAIN_IMAGE=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")" >> "$GITHUB_ENV"
           else
             echo "::notice title=toolchain-image::no cached toolchain image for this hash; this job builds it"
           fi
@@ -4410,9 +4499,11 @@ jobs:
           if [ -n "${DEVCACHE_GOPROXY:-}" ] && curl -s -o /dev/null --max-time 5 "$DEVCACHE_GOPROXY/"; then
             bp="GO_BUILD_PROXY=$DEVCACHE_GOPROXY|https://proxy.golang.org"
           fi
-          make docker-build-toolchain ${bp:+"$bp"} MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env"
+          tc=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")
+          scripts/ci-image-once.sh build --own "$tc" -- \
+            make docker-build-toolchain ${bp:+"$bp"} MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env" TOOLCHAIN_IMAGE="$tc"
           rm -f "$RUNNER_TEMP/gomodauth.env"
-          echo "TOOLCHAIN_IMAGE=$(make -s toolchain-image)" >> "$GITHUB_ENV"
+          echo "TOOLCHAIN_IMAGE=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")" >> "$GITHUB_ENV"
 
       - name: make coverage-merge (the threshold)
         if: ${{ !cancelled() && env.TOOLCHAIN_IMAGE != '' }}
@@ -4451,9 +4542,10 @@ jobs:
     # schedule guard's `run`. v1.30: only on `run` on every event, and on a PR
     # only when a changed file matches LINT_GATES_PATTERN (fix 3).
     # v1.80: a merge_group run skips it when a green PR run of the same tree proved it.
-    if: ${{ !cancelled() && needs.preflight.result == 'success' && contains(fromJSON('["success","skipped"]'), needs.toolchain.result) && !github.event.pull_request.draft && needs.preflight.outputs.verdict == 'run' && needs.preflight.outputs.lint_gates != 'false' && !contains(needs.preflight.outputs.mq_skip, ',lint-gates,') }}
+    if: ${{ !cancelled() && needs.preflight.result == 'success' && contains(fromJSON('["success","skipped"]'), needs.toolchain.result) && !github.event.pull_request.draft && needs.preflight.outputs.verdict == 'run' && needs.preflight.outputs.lint_gates != 'false' && needs.preflight.outputs.docs_only != 'true' && !contains(needs.preflight.outputs.mq_skip, ',lint-gates,') }}
     timeout-minutes: 90      # hosted runner: a cold toolchain image build, then the gates (6 h cap)
     env:
+      MAKEFLAGS: ${{ needs.preflight.outputs.third_party }}   # the third-party copies
       CI_STACK_PREFIX: ${{ github.event.repository.name }}-ci-
       # v1.22: the cache volumes' trust class (as in the image job).
       CI_CACHE_CLASS: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && 'main' || github.event_name == 'merge_group' && 'mq' || 'pr' }}   # v1.85.0: merge_group is `mq`
@@ -4585,7 +4677,7 @@ jobs:
           # build step below does not run; a miss builds, as before.
           if scripts/ci-image-cache.sh pull; then
             echo "hit=true" >> "$GITHUB_OUTPUT"
-            echo "TOOLCHAIN_IMAGE=$(make -s toolchain-image)" >> "$GITHUB_ENV"
+            echo "TOOLCHAIN_IMAGE=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")" >> "$GITHUB_ENV"
           else
             echo "::notice title=toolchain-image::no cached toolchain image for this hash; this job builds it"
           fi
@@ -4612,9 +4704,11 @@ jobs:
           if [ -n "${DEVCACHE_GOPROXY:-}" ] && curl -s -o /dev/null --max-time 5 "$DEVCACHE_GOPROXY/"; then
             bp="GO_BUILD_PROXY=$DEVCACHE_GOPROXY|https://proxy.golang.org"
           fi
-          make docker-build-toolchain ${bp:+"$bp"} MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env"
+          tc=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")
+          scripts/ci-image-once.sh build --own "$tc" -- \
+            make docker-build-toolchain ${bp:+"$bp"} MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env" TOOLCHAIN_IMAGE="$tc"
           rm -f "$RUNNER_TEMP/gomodauth.env"
-          echo "TOOLCHAIN_IMAGE=$(make -s toolchain-image)" >> "$GITHUB_ENV"
+          echo "TOOLCHAIN_IMAGE=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")" >> "$GITHUB_ENV"
 
       # Ruling 901: the images the job built or pulled carry no private address in their history or
       # config, checked after the build and before any use, on every runner kind.
@@ -4728,6 +4822,7 @@ jobs:
       apk_index_sum: ${{ steps.index.outputs.apk_index_sum }}
       it_shards: ${{ steps.affected.outputs.shards }}   # v1.86.0: empty means every shard
     env:
+      MAKEFLAGS: ${{ needs.preflight.outputs.third_party }}   # the third-party copies
       CI_STACK_PREFIX: ${{ github.event.repository.name }}-ci-
       CI_IMAGE_NAMESPACE: ${{ vars.CI_IMAGE_NAMESPACE }}
       CI_CACHE_CLASS: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && 'main' || github.event_name == 'merge_group' && 'mq' || 'pr' }}   # v1.85.0: merge_group is `mq`
@@ -4810,7 +4905,7 @@ jobs:
           echo "apk_index_sum=$sum" >> "$GITHUB_OUTPUT"
 
       - name: Name the integration image
-        run: echo "IT_IMAGE=$(make -s it-image)" >> "$GITHUB_ENV"
+        run: echo "IT_IMAGE=$(scripts/ci-image-once.sh tag "$(make -s it-image)")" >> "$GITHUB_ENV"
 
       # v1.85.0: main's build of this content hash, read-only.
       - name: Resolve the integration image (v1.85.0)
@@ -4877,7 +4972,7 @@ jobs:
         run: |
           if scripts/ci-image-cache.sh pull; then
             echo "hit=true" >> "$GITHUB_OUTPUT"
-            echo "TOOLCHAIN_IMAGE=$(make -s toolchain-image)" >> "$GITHUB_ENV"
+            echo "TOOLCHAIN_IMAGE=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")" >> "$GITHUB_ENV"
           else
             echo "::notice title=toolchain-image::no cached toolchain image for this hash; this job builds it"
           fi
@@ -4922,10 +5017,18 @@ jobs:
           if [ -n "${DEVCACHE_GOPROXY:-}" ] && curl -s -o /dev/null --max-time 5 "$DEVCACHE_GOPROXY/"; then
             bp="GO_BUILD_PROXY=$DEVCACHE_GOPROXY|https://proxy.golang.org"
           fi
+          # v1.91.2: each image once per run on a self-hosted host, the toolchain
+          # first, so this job and lint do not build it side by side.
+          if [ "$TOOLCHAIN_HIT" != true ]; then
+            tc=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")
+            scripts/ci-image-once.sh build --own "$tc" -- \
+              make docker-build-toolchain ${bp:+"$bp"} MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env" TOOLCHAIN_IMAGE="$tc"
+          fi
           # v1.85.2: the integration image alone (devcontainer.md §6).
-          make docker-build-it ${bp:+"$bp"} MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env" IT_IMAGE="$IT_IMAGE"
+          scripts/ci-image-once.sh build --own "$IT_IMAGE" -- \
+            make docker-build-it ${bp:+"$bp"} MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env" IT_IMAGE="$IT_IMAGE"
           rm -f "$RUNNER_TEMP/gomodauth.env"
-          echo "TOOLCHAIN_IMAGE=$(make -s toolchain-image)" >> "$GITHUB_ENV"
+          echo "TOOLCHAIN_IMAGE=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")" >> "$GITHUB_ENV"
           echo "IT_BUILT=true" >> "$GITHUB_ENV"
 
       # LOCAL (#1418): a cancelled job is killed before BUILDX_SETUP's EXIT
@@ -5018,6 +5121,7 @@ jobs:
           - shard: walsync-e2e
             walsync: ./test/integration/e2e
     env:
+      MAKEFLAGS: ${{ needs.preflight.outputs.third_party }}   # the third-party copies
       # LOCAL (#1418): the legs share GITHUB_JOB; the leg's index keeps its
       # BuildKit builder apart, so its reap leaves a sibling leg's alone.
       BUILDX_LEG: ${{ strategy.job-index }}
@@ -5100,7 +5204,7 @@ jobs:
 
       # v1.23: the content-addressed integration image (as in the image job).
       - name: Name the integration image
-        run: echo "IT_IMAGE=$(make -s it-image)" >> "$GITHUB_ENV"
+        run: echo "IT_IMAGE=$(scripts/ci-image-once.sh tag "$(make -s it-image)")" >> "$GITHUB_ENV"
 
       - name: Wait for the freed disk (v1.86.0)
         run: scripts/ci-free-disk.sh wait
@@ -5167,37 +5271,84 @@ jobs:
       # because `docker image rm` refuses an image a container uses. Tear down
       # removes the lease; one a dead job leaves behind is a stale container,
       # which the reap step removes after the job timeout like any other.
-      # The image job built this image on its own runner, so a runner that
-      # has not got it (a cache miss) builds it here first, with the module
-      # credentials as the BuildKit secret, as the image job does. Then the
-      # lease: the step fails without one, so IT_LEASE is always set after it.
+      # An image that is missing here is built once, with the module credentials
+      # as the BuildKit secret, as the image job does; one still missing then
+      # fails the step, so IT_LEASE is always set after it. IT_LEASE_ID is the
+      # leased image's id, which the suite's step tags as IT_IMAGE before it
+      # runs. The lease and the re-tag run under the image lock.
       - name: Lease the integration image
         run: |
-          if ! docker image inspect "$IT_IMAGE" >/dev/null 2>&1; then
+          lease="${CI_STACK_PREFIX}lease-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
+          # v1.25.3: the daemon's image lock, shared with the reaper (v5) and
+          # every re-tag. The next steps source these from image-lock.sh.
+          image_lock() {
+            local lock="${CI_STACK_PREFIX}image-lock" held at t i err said=
+            for ((i = 0; i < 660; i++)); do
+              docker image inspect "$lock:base" >/dev/null 2>&1 ||
+                head -c 1024 /dev/zero | docker import - "$lock:base" >/dev/null 2>&1 || true
+              IMAGE_LOCK_ID=$(docker create --pull never --name "$lock" "$lock:base" true 2>/dev/null) && return 0
+              IMAGE_LOCK_ID=
+              if read -r held at < <(docker inspect -f '{{.Id}} {{.Created}}' "$lock" 2>/dev/null) &&
+                t=$(date -d "$at" +%s 2>/dev/null) && [ $(($(date +%s) - t)) -ge 600 ]; then
+                # v1.91.1: a failed removal says why, once, and waits a second.
+                if err=$(docker rm "$held" 2>&1 >/dev/null); then
+                  echo "removed the stale image lock $lock (created $at)"
+                  continue
+                fi
+                [ -n "$said" ] || echo "::warning::the stale image lock $lock (created $at) could not be removed: $err"
+                said=1
+              fi
+              sleep 1
+            done
+            echo "::error::the image lock $lock was not free within 660 s"
+            return 1
+          }
+          image_unlock() {
+            [ -z "${IMAGE_LOCK_ID:-}" ] || docker rm "$IMAGE_LOCK_ID" >/dev/null 2>&1 || true
+            IMAGE_LOCK_ID=
+          }
+          declare -f image_lock image_unlock > "$RUNNER_TEMP/image-lock.sh"
+          trap image_unlock EXIT
+          take_lease() {
+            id=$(docker image inspect -f '{{.Id}}' "$IT_IMAGE" 2>/dev/null) || return 1
+            docker create --pull never --name "$lease" --label "ci.run-image=$IT_IMAGE" "$id" true >/dev/null || return 1
+            [ "$(docker image inspect -f '{{.Id}}' "$IT_IMAGE" 2>/dev/null)" = "$id" ] && return 0
+            docker rm "$lease" >/dev/null 2>&1 || true
+            return 1
+          }
+          image_lock || exit 1
+          if ! take_lease; then
+            image_unlock
+            echo "integration image $IT_IMAGE is missing or went before its lease; building it once"
             ( umask 077; : > "$RUNNER_TEMP/gomodauth.env"
               for v in GOPRIVATE GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0; do
                 if [ -n "${!v:-}" ]; then printf '%s=%s\n' "$v" "${!v}" >> "$RUNNER_TEMP/gomodauth.env"; fi
               done )
-            # As in the image job: Athens first when the runner sets
-            # DEVCACHE_GOPROXY and the cache answers, then proxy.golang.org.
+            # v1.29.4: Athens first, as in the image job's build step.
             bp=
             if [ -n "${DEVCACHE_GOPROXY:-}" ] && curl -s -o /dev/null --max-time 5 "$DEVCACHE_GOPROXY/"; then
               bp="GO_BUILD_PROXY=$DEVCACHE_GOPROXY|https://proxy.golang.org"
             fi
             rc=0
-            make docker-build-it ${bp:+"$bp"} MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env" IT_IMAGE="$IT_IMAGE" || rc=$?
+            # v1.91.0: once per run on a pool host; the other shards there wait
+            # for the one build and lease it. The integration image alone: this
+            # job never uses the toolchain image.
+            scripts/ci-image-once.sh build "$IT_IMAGE" -- \
+              make docker-build-it ${bp:+"$bp"} MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env" IT_IMAGE="$IT_IMAGE" || rc=$?
             rm -f "$RUNNER_TEMP/gomodauth.env"
             if [ "$rc" -ne 0 ]; then
-              echo "::error::could not build the integration image $IT_IMAGE (exit $rc)"
+              echo "::error::building the integration image $IT_IMAGE failed (exit $rc)"
               exit "$rc"
             fi
+            image_lock || exit 1
+            if ! take_lease; then
+              echo "::error::the integration image $IT_IMAGE is missing after one rebuild, so this job holds no lease on it"
+              exit 1
+            fi
           fi
-          lease="${CI_STACK_PREFIX}lease-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
-          if ! docker create --name "$lease" "$IT_IMAGE" true >/dev/null; then
-            echo "::error::could not lease the integration image $IT_IMAGE"
-            exit 1
-          fi
+          image_unlock
           echo "IT_LEASE=$lease" >> "$GITHUB_ENV"
+          echo "IT_LEASE_ID=$id" >> "$GITHUB_ENV"
 
       # CUSTOMIZE: host tuning the suite needs goes here, as in the test job.
       # >>> CUSTOMIZE (go-quicraft)
@@ -5213,8 +5364,8 @@ jobs:
       # the suite runs only when it passed.
       - name: Check the integration image carries no private address
         id: it-history
-        if: ${{ !cancelled() && env.IT_IMAGE != '' }}   # v1.85.3: on every runner kind
-        run: scripts/ci-image-history.sh "$IT_IMAGE"
+        if: ${{ !cancelled() && env.IT_LEASE_ID != '' }}   # v1.85.3: on every runner kind
+        run: scripts/ci-image-history.sh "$IT_LEASE_ID"
 
       - name: Write the module credential file
         run: |
@@ -5224,8 +5375,8 @@ jobs:
             if [ -n "${!v:-}" ]; then printf '%s=%s\n' "$v" "${!v}" >> "$RUNNER_TEMP/gomodauth.env"; fi
           done
 
-      # Its docker-build-it finds the tag the lease step found or built and
-      # builds nothing.
+      # Its docker-build-it finds the leased image under the tag this step sets
+      # and builds nothing.
       - name: make integration-test (integration image)
         if: ${{ success() && (runner.environment == 'github-hosted' || steps.it-history.outcome == 'success') }}
         env:
@@ -5233,6 +5384,11 @@ jobs:
           IT_RUN: ${{ matrix.walsync_run }}
           IT_SKIP: ${{ matrix.walsync_skip }}
         run: |
+          . "$RUNNER_TEMP/image-lock.sh"
+          trap image_unlock EXIT
+          image_lock || exit 1
+          docker tag "$IT_LEASE_ID" "$IT_IMAGE"
+          image_unlock
           if [ -n "$WALSYNC_PKGS" ]; then
             echo "integration WAL-sync leg $SHARD: $WALSYNC_PKGS${IT_RUN:+ -run $IT_RUN}${IT_SKIP:+ -skip $IT_SKIP}"
             make integration-test-walsync MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env" IT_PROJECT="$IT_PROJECT" IT_IMAGE="$IT_IMAGE" GO_BUILD_TAGS="$GO_BUILD_TAGS" IT_PKGS="$WALSYNC_PKGS" IT_RUN="$IT_RUN" IT_SKIP="$IT_SKIP"
@@ -5276,6 +5432,7 @@ jobs:
     # <<< CUSTOMIZE
     timeout-minutes: 180     # hosted runner: a cold image build, SOAK_MINUTES, then one iteration (6 h cap)
     env:
+      MAKEFLAGS: ${{ needs.preflight.outputs.third_party }}   # the third-party copies
       SOAK_MINUTES: 30        # CUSTOMIZE
       SOAK_TARGET: integration-test   # CUSTOMIZE: a make target of the integration image
       CI_STACK_PREFIX: ${{ github.event.repository.name }}-ci-
@@ -5354,7 +5511,7 @@ jobs:
 
       # v1.23: the content-addressed integration image (as in the image job).
       - name: Name the integration image
-        run: echo "IT_IMAGE=$(make -s it-image)" >> "$GITHUB_ENV"
+        run: echo "IT_IMAGE=$(scripts/ci-image-once.sh tag "$(make -s it-image)")" >> "$GITHUB_ENV"
 
       - name: Wait for the freed disk (v1.86.0)
         run: scripts/ci-free-disk.sh wait
@@ -5421,12 +5578,84 @@ jobs:
       # because `docker image rm` refuses an image a container uses. Tear down
       # removes the lease; one a dead job leaves behind is a stale container,
       # which the reap step removes after the job timeout like any other.
+      # An image that is missing here is built once, with the module credentials
+      # as the BuildKit secret, as the image job does; one still missing then
+      # fails the step, so IT_LEASE is always set after it. IT_LEASE_ID is the
+      # leased image's id, which the suite's step tags as IT_IMAGE before it
+      # runs. The lease and the re-tag run under the image lock.
       - name: Lease the integration image
         run: |
-          if docker image inspect "$IT_IMAGE" >/dev/null 2>&1; then
-            lease="${CI_STACK_PREFIX}lease-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
-            docker create --name "$lease" "$IT_IMAGE" true >/dev/null && echo "IT_LEASE=$lease" >> "$GITHUB_ENV"
+          lease="${CI_STACK_PREFIX}lease-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
+          # v1.25.3: the daemon's image lock, shared with the reaper (v5) and
+          # every re-tag. The next steps source these from image-lock.sh.
+          image_lock() {
+            local lock="${CI_STACK_PREFIX}image-lock" held at t i err said=
+            for ((i = 0; i < 660; i++)); do
+              docker image inspect "$lock:base" >/dev/null 2>&1 ||
+                head -c 1024 /dev/zero | docker import - "$lock:base" >/dev/null 2>&1 || true
+              IMAGE_LOCK_ID=$(docker create --pull never --name "$lock" "$lock:base" true 2>/dev/null) && return 0
+              IMAGE_LOCK_ID=
+              if read -r held at < <(docker inspect -f '{{.Id}} {{.Created}}' "$lock" 2>/dev/null) &&
+                t=$(date -d "$at" +%s 2>/dev/null) && [ $(($(date +%s) - t)) -ge 600 ]; then
+                # v1.91.1: a failed removal says why, once, and waits a second.
+                if err=$(docker rm "$held" 2>&1 >/dev/null); then
+                  echo "removed the stale image lock $lock (created $at)"
+                  continue
+                fi
+                [ -n "$said" ] || echo "::warning::the stale image lock $lock (created $at) could not be removed: $err"
+                said=1
+              fi
+              sleep 1
+            done
+            echo "::error::the image lock $lock was not free within 660 s"
+            return 1
+          }
+          image_unlock() {
+            [ -z "${IMAGE_LOCK_ID:-}" ] || docker rm "$IMAGE_LOCK_ID" >/dev/null 2>&1 || true
+            IMAGE_LOCK_ID=
+          }
+          declare -f image_lock image_unlock > "$RUNNER_TEMP/image-lock.sh"
+          trap image_unlock EXIT
+          take_lease() {
+            id=$(docker image inspect -f '{{.Id}}' "$IT_IMAGE" 2>/dev/null) || return 1
+            docker create --pull never --name "$lease" --label "ci.run-image=$IT_IMAGE" "$id" true >/dev/null || return 1
+            [ "$(docker image inspect -f '{{.Id}}' "$IT_IMAGE" 2>/dev/null)" = "$id" ] && return 0
+            docker rm "$lease" >/dev/null 2>&1 || true
+            return 1
+          }
+          image_lock || exit 1
+          if ! take_lease; then
+            image_unlock
+            echo "integration image $IT_IMAGE is missing or went before its lease; building it once"
+            ( umask 077; : > "$RUNNER_TEMP/gomodauth.env"
+              for v in GOPRIVATE GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0; do
+                if [ -n "${!v:-}" ]; then printf '%s=%s\n' "$v" "${!v}" >> "$RUNNER_TEMP/gomodauth.env"; fi
+              done )
+            # v1.29.4: Athens first, as in the image job's build step.
+            bp=
+            if [ -n "${DEVCACHE_GOPROXY:-}" ] && curl -s -o /dev/null --max-time 5 "$DEVCACHE_GOPROXY/"; then
+              bp="GO_BUILD_PROXY=$DEVCACHE_GOPROXY|https://proxy.golang.org"
+            fi
+            rc=0
+            # v1.91.0: once per run on a pool host; the other shards there wait
+            # for the one build and lease it. The integration image alone: this
+            # job never uses the toolchain image.
+            scripts/ci-image-once.sh build "$IT_IMAGE" -- \
+              make docker-build-it ${bp:+"$bp"} MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env" IT_IMAGE="$IT_IMAGE" || rc=$?
+            rm -f "$RUNNER_TEMP/gomodauth.env"
+            if [ "$rc" -ne 0 ]; then
+              echo "::error::building the integration image $IT_IMAGE failed (exit $rc)"
+              exit "$rc"
+            fi
+            image_lock || exit 1
+            if ! take_lease; then
+              echo "::error::the integration image $IT_IMAGE is missing after one rebuild, so this job holds no lease on it"
+              exit 1
+            fi
           fi
+          image_unlock
+          echo "IT_LEASE=$lease" >> "$GITHUB_ENV"
+          echo "IT_LEASE_ID=$id" >> "$GITHUB_ENV"
 
       # CUSTOMIZE: host tuning the suite needs goes here, as in the test job.
       # >>> CUSTOMIZE (go-quicraft)
@@ -5435,6 +5664,12 @@ jobs:
           sudo -n sysctl -w net.core.rmem_max=7340032 net.core.wmem_max=7340032 \
             || echo "::warning::could not raise the UDP buffer limits; quic-go runs with the kernel default"
       # <<< CUSTOMIZE
+
+      # The leased integration image carries no private address in its history
+      # or config, checked before any use, on every runner kind.
+      - name: Check the integration image carries no private address
+        if: ${{ !cancelled() && env.IT_LEASE_ID != '' }}
+        run: scripts/ci-image-history.sh "$IT_LEASE_ID"
 
       - name: Write the module credential file
         run: |
@@ -5446,6 +5681,8 @@ jobs:
 
       - name: Soak (integration suite, looped)
         run: |
+          . "$RUNNER_TEMP/image-lock.sh"
+          trap image_unlock EXIT
           deadline=$(( $(date +%s) + SOAK_MINUTES * 60 ))
           i=0
           while [ "$(date +%s)" -lt "$deadline" ]; do
@@ -5453,6 +5690,9 @@ jobs:
             p="$IT_PROJECT-$i"
             echo "$p" > "$RUNNER_TEMP/soak-project"
             echo "soak iteration $i"
+            image_lock || exit 1
+            docker tag "$IT_LEASE_ID" "$IT_IMAGE"
+            image_unlock
             rc=0
             make "$SOAK_TARGET" MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env" IT_PROJECT="$p" IT_IMAGE="$IT_IMAGE" GO_BUILD_TAGS="$GO_BUILD_TAGS" || rc=$?
             GO_QUICRAFT_IT_IMAGE="$IT_IMAGE" docker compose -f build/docker/devcontainer/compose.yaml -p "$p" down --volumes || true
@@ -5463,6 +5703,12 @@ jobs:
           done
           echo "soak: $i iterations in $SOAK_MINUTES min, all green"
 
+      # LOCAL (#1418): a cancelled job is killed before BUILDX_SETUP's EXIT
+      # trap runs, which leaves the job's BuildKit builder and its state
+      # volume on the host; this step runs on a cancelled job too.
+      - name: Remove the job's BuildKit builders
+        if: always()
+        run: '[ ! -e scripts/ci-buildx-reap.sh ] || scripts/ci-buildx-reap.sh'
       - name: Tear down
         if: always()
         run: |
@@ -5746,7 +5992,7 @@ jobs:
           # build step below does not run; a miss builds, as before.
           if scripts/ci-image-cache.sh pull; then
             echo "hit=true" >> "$GITHUB_OUTPUT"
-            echo "TOOLCHAIN_IMAGE=$(make -s toolchain-image)" >> "$GITHUB_ENV"
+            echo "TOOLCHAIN_IMAGE=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")" >> "$GITHUB_ENV"
           else
             echo "::notice title=toolchain-image::no cached toolchain image for this hash; this job builds it"
           fi
@@ -5773,9 +6019,11 @@ jobs:
           if [ -n "${DEVCACHE_GOPROXY:-}" ] && curl -s -o /dev/null --max-time 5 "$DEVCACHE_GOPROXY/"; then
             bp="GO_BUILD_PROXY=$DEVCACHE_GOPROXY|https://proxy.golang.org"
           fi
-          make docker-build-toolchain ${bp:+"$bp"} MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env"
+          tc=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")
+          scripts/ci-image-once.sh build --own "$tc" -- \
+            make docker-build-toolchain ${bp:+"$bp"} MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env" TOOLCHAIN_IMAGE="$tc"
           rm -f "$RUNNER_TEMP/gomodauth.env"
-          echo "TOOLCHAIN_IMAGE=$(make -s toolchain-image)" >> "$GITHUB_ENV"
+          echo "TOOLCHAIN_IMAGE=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")" >> "$GITHUB_ENV"
 
       # v1.85.0 (ruling 1906): the hosted Go build, lint and module caches.
       # On a GitHub-hosted runner only, $RUNNER_TEMP/go-cache (gobuild/,
@@ -6000,7 +6248,7 @@ jobs:
           # build step below does not run; a miss builds, as before.
           if scripts/ci-image-cache.sh pull; then
             echo "hit=true" >> "$GITHUB_OUTPUT"
-            echo "TOOLCHAIN_IMAGE=$(make -s toolchain-image)" >> "$GITHUB_ENV"
+            echo "TOOLCHAIN_IMAGE=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")" >> "$GITHUB_ENV"
           else
             echo "::notice title=toolchain-image::no cached toolchain image for this hash; this job builds it"
           fi
@@ -6026,9 +6274,11 @@ jobs:
           if [ -n "${DEVCACHE_GOPROXY:-}" ] && curl -s -o /dev/null --max-time 5 "$DEVCACHE_GOPROXY/"; then
             bp="GO_BUILD_PROXY=$DEVCACHE_GOPROXY|https://proxy.golang.org"
           fi
-          make docker-build-toolchain ${bp:+"$bp"} MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env"
+          tc=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")
+          scripts/ci-image-once.sh build --own "$tc" -- \
+            make docker-build-toolchain ${bp:+"$bp"} MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env" TOOLCHAIN_IMAGE="$tc"
           rm -f "$RUNNER_TEMP/gomodauth.env"
-          echo "TOOLCHAIN_IMAGE=$(make -s toolchain-image)" >> "$GITHUB_ENV"
+          echo "TOOLCHAIN_IMAGE=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")" >> "$GITHUB_ENV"
 
       # v1.85.0 (ruling 1906): the hosted Go build, lint and module caches.
       # On a GitHub-hosted runner only, $RUNNER_TEMP/go-cache (gobuild/,
@@ -6319,7 +6569,7 @@ jobs:
           # build step below does not run; a miss builds, as before.
           if scripts/ci-image-cache.sh pull; then
             echo "hit=true" >> "$GITHUB_OUTPUT"
-            echo "TOOLCHAIN_IMAGE=$(make -s toolchain-image)" >> "$GITHUB_ENV"
+            echo "TOOLCHAIN_IMAGE=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")" >> "$GITHUB_ENV"
           else
             echo "::notice title=toolchain-image::no cached toolchain image for this hash; this job builds it"
           fi
@@ -6346,9 +6596,11 @@ jobs:
           if [ -n "${DEVCACHE_GOPROXY:-}" ] && curl -s -o /dev/null --max-time 5 "$DEVCACHE_GOPROXY/"; then
             bp="GO_BUILD_PROXY=$DEVCACHE_GOPROXY|https://proxy.golang.org"
           fi
-          make docker-build-toolchain ${bp:+"$bp"} MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env"
+          tc=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")
+          scripts/ci-image-once.sh build --own "$tc" -- \
+            make docker-build-toolchain ${bp:+"$bp"} MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env" TOOLCHAIN_IMAGE="$tc"
           rm -f "$RUNNER_TEMP/gomodauth.env"
-          echo "TOOLCHAIN_IMAGE=$(make -s toolchain-image)" >> "$GITHUB_ENV"
+          echo "TOOLCHAIN_IMAGE=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")" >> "$GITHUB_ENV"
 
       # v1.85.0 (ruling 1906): the hosted Go build, lint and module caches.
       # On a GitHub-hosted runner only, $RUNNER_TEMP/go-cache (gobuild/,
@@ -6557,7 +6809,7 @@ jobs:
           # build step below does not run; a miss builds, as before.
           if scripts/ci-image-cache.sh pull; then
             echo "hit=true" >> "$GITHUB_OUTPUT"
-            echo "TOOLCHAIN_IMAGE=$(make -s toolchain-image)" >> "$GITHUB_ENV"
+            echo "TOOLCHAIN_IMAGE=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")" >> "$GITHUB_ENV"
           else
             echo "::notice title=toolchain-image::no cached toolchain image for this hash; this job builds it"
           fi
@@ -6584,9 +6836,11 @@ jobs:
           if [ -n "${DEVCACHE_GOPROXY:-}" ] && curl -s -o /dev/null --max-time 5 "$DEVCACHE_GOPROXY/"; then
             bp="GO_BUILD_PROXY=$DEVCACHE_GOPROXY|https://proxy.golang.org"
           fi
-          make docker-build-toolchain ${bp:+"$bp"} MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env"
+          tc=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")
+          scripts/ci-image-once.sh build --own "$tc" -- \
+            make docker-build-toolchain ${bp:+"$bp"} MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env" TOOLCHAIN_IMAGE="$tc"
           rm -f "$RUNNER_TEMP/gomodauth.env"
-          echo "TOOLCHAIN_IMAGE=$(make -s toolchain-image)" >> "$GITHUB_ENV"
+          echo "TOOLCHAIN_IMAGE=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")" >> "$GITHUB_ENV"
 
       # v1.85.0 (ruling 1906): the hosted Go build, lint and module caches.
       # On a GitHub-hosted runner only, $RUNNER_TEMP/go-cache (gobuild/,
@@ -6806,7 +7060,7 @@ jobs:
           # build step below does not run; a miss builds, as before.
           if scripts/ci-image-cache.sh pull; then
             echo "hit=true" >> "$GITHUB_OUTPUT"
-            echo "TOOLCHAIN_IMAGE=$(make -s toolchain-image)" >> "$GITHUB_ENV"
+            echo "TOOLCHAIN_IMAGE=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")" >> "$GITHUB_ENV"
           else
             echo "::notice title=toolchain-image::no cached toolchain image for this hash; this job builds it"
           fi
@@ -6833,9 +7087,11 @@ jobs:
           if [ -n "${DEVCACHE_GOPROXY:-}" ] && curl -s -o /dev/null --max-time 5 "$DEVCACHE_GOPROXY/"; then
             bp="GO_BUILD_PROXY=$DEVCACHE_GOPROXY|https://proxy.golang.org"
           fi
-          make docker-build-toolchain ${bp:+"$bp"} MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env"
+          tc=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")
+          scripts/ci-image-once.sh build --own "$tc" -- \
+            make docker-build-toolchain ${bp:+"$bp"} MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env" TOOLCHAIN_IMAGE="$tc"
           rm -f "$RUNNER_TEMP/gomodauth.env"
-          echo "TOOLCHAIN_IMAGE=$(make -s toolchain-image)" >> "$GITHUB_ENV"
+          echo "TOOLCHAIN_IMAGE=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")" >> "$GITHUB_ENV"
 
       # v1.85.0 (ruling 1906): the hosted Go build, lint and module caches.
       # On a GitHub-hosted runner only, $RUNNER_TEMP/go-cache (gobuild/,
@@ -7046,7 +7302,7 @@ jobs:
           # build step below does not run; a miss builds, as before.
           if scripts/ci-image-cache.sh pull; then
             echo "hit=true" >> "$GITHUB_OUTPUT"
-            echo "TOOLCHAIN_IMAGE=$(make -s toolchain-image)" >> "$GITHUB_ENV"
+            echo "TOOLCHAIN_IMAGE=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")" >> "$GITHUB_ENV"
           else
             echo "::notice title=toolchain-image::no cached toolchain image for this hash; this job builds it"
           fi
@@ -7073,9 +7329,11 @@ jobs:
           if [ -n "${DEVCACHE_GOPROXY:-}" ] && curl -s -o /dev/null --max-time 5 "$DEVCACHE_GOPROXY/"; then
             bp="GO_BUILD_PROXY=$DEVCACHE_GOPROXY|https://proxy.golang.org"
           fi
-          make docker-build-toolchain ${bp:+"$bp"} MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env"
+          tc=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")
+          scripts/ci-image-once.sh build --own "$tc" -- \
+            make docker-build-toolchain ${bp:+"$bp"} MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env" TOOLCHAIN_IMAGE="$tc"
           rm -f "$RUNNER_TEMP/gomodauth.env"
-          echo "TOOLCHAIN_IMAGE=$(make -s toolchain-image)" >> "$GITHUB_ENV"
+          echo "TOOLCHAIN_IMAGE=$(scripts/ci-image-once.sh tag "$(make -s toolchain-image)")" >> "$GITHUB_ENV"
 
       # v1.85.0 (ruling 1906): the hosted Go build, lint and module caches.
       # On a GitHub-hosted runner only, $RUNNER_TEMP/go-cache (gobuild/,
@@ -7223,8 +7481,8 @@ jobs:
     # CI Gate alone and automerge v13.4's `Restart a held CI run` re-runs it
     # when the hold label comes off.
     needs: [preflight]
-    # LOCAL: in a merge_group run the preflight runner selection, as CI Gate;
-    # it needs git, ssh-keygen, curl and jq, which the queue runners have.
+    # LOCAL: in a merge_group run the preflight runner selection, which is
+    # hosted since v1.94.0.
     runs-on: ${{ github.event_name == 'merge_group' && fromJSON(needs.preflight.outputs.runner || '"ubuntu-latest"') || 'ubuntu-latest' }}
     if: ${{ !github.event.pull_request.draft && needs.preflight.outputs.verdict != 'held' }}
     timeout-minutes: 25       # v1.89.2: room for a slow checkout
@@ -7267,6 +7525,11 @@ jobs:
   # added passes; when they cannot be read, the event's labels are used with
   # a ::warning. pull_request has no `labeled` type (v1.25.4), so a label
   # takes effect on the next push or a rerun of this job.
+  # v1.92.0: a CI-only change passes too: a branch under ROW_CI_BRANCHES or a
+  # title starting ROW_CI_TITLE, with every changed path (renames included, read
+  # from the pulls files API) matching ROW_CI_PATHS. A failed read leaves the
+  # exemption off. The job skips on a docs-only pull request, and CI Gate reads
+  # that skip as passed.
   # LOCAL: a pull request dependabot[bot] opens is exempt (ROW_EXEMPT_AUTHORS):
   # a dependency bump names no SPEC row; the login comes from the event.
   # LOCAL: a successful lookup replaces the event's labels, so a label
@@ -7275,9 +7538,9 @@ jobs:
   row:
     name: Row [one SPEC row per pull request]
     needs: [preflight]
-    runs-on: ${{ github.server_url == 'https://github.com' && vars.CI_RUNNER_POOL == 'balanced' && (github.event_name == 'merge_group' || github.event_name == 'push' && github.ref == 'refs/heads/main' || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON('["light","bigdisk","bigdisk-docker"]'), vars.CI_LIGHT_RUNNER) && fromJSON(format('["self-hosted","linux","x64","{0}","pr-tier"]', vars.CI_LIGHT_RUNNER)) || github.server_url == 'https://github.com' && fromJSON(needs.preflight.outputs.runner || '"ubuntu-latest"') || 'ci-gate' }}   # v1.90.0: a light job
-    # v1.67: never on a held run (preflight's verdict `held`).
-    if: ${{ github.event_name == 'pull_request' && !github.event.pull_request.draft && needs.preflight.outputs.verdict != 'held' }}
+    runs-on: ${{ github.server_url == 'https://github.com' && fromJSON(needs.preflight.outputs.runner || '"ubuntu-latest"') || 'ci-gate' }}
+    # v1.67: never on a held run (preflight's verdict `held`). v1.92.0: nor on a docs-only PR.
+    if: ${{ github.event_name == 'pull_request' && !github.event.pull_request.draft && needs.preflight.outputs.verdict != 'held' && needs.preflight.outputs.docs_only != 'true' }}
     timeout-minutes: 25       # v1.89.2: room for a slow checkout
     permissions:
       contents: read
@@ -7286,6 +7549,12 @@ jobs:
       ROW_EXEMPT_LABELS: 'ci main-fix std'   # space-separated; CUSTOMIZE only by Tenant Agent order
       ROW_EXEMPT_BRANCHES: 'merge-train/'    # space-separated branch prefixes
       ROW_EXEMPT_AUTHORS: 'dependabot[bot]'  # LOCAL: a dependency bump names no SPEC row; space-separated pull request author logins
+      # v1.92.0: a CI-only change. A branch under ROW_CI_BRANCHES, or a title
+      # starting ROW_CI_TITLE, passes when every changed path matches one of
+      # the space-separated regexes in ROW_CI_PATHS.
+      ROW_CI_BRANCHES: 'fix/ ci/'
+      ROW_CI_TITLE: 'ci:'
+      ROW_CI_PATHS: '^\.github/ ^test/ci/ ^test/buildgates/'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -7301,6 +7570,8 @@ jobs:
           EVENT_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
           LABELS_URL: ${{ github.api_url }}/repos/${{ github.repository }}/issues/${{ github.event.pull_request.number }}/labels?per_page=100
           JOB_TOKEN: ${{ github.token }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          FILES_URL: ${{ github.api_url }}/repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files?per_page=100
         run: |
           python3 -I - <<'PY'
           import json, os, re, subprocess, sys, urllib.request
@@ -7336,9 +7607,48 @@ jobs:
           if author and author in set(os.environ.get("ROW_EXEMPT_AUTHORS", "").split()):  # LOCAL
               print(f"Row: exempt author '{author}'; no row is required")  # LOCAL
               sys.exit(0)  # LOCAL
+          # v1.92.0: a CI-only change (ROW_CI_BRANCHES or ROW_CI_TITLE, every path in ROW_CI_PATHS).
+          title = os.environ.get("PR_TITLE", "")
+          ci_ti = os.environ.get("ROW_CI_TITLE", "")
+          ci_br = [p for p in os.environ.get("ROW_CI_BRANCHES", "").split() if head.startswith(p)]
+          if not head.startswith("row/") and (ci_br or (ci_ti and title.lower().startswith(ci_ti.lower()))):
+              what = f"branch prefix '{ci_br[0]}'" if ci_br else f"title prefix '{ci_ti}'"
+              pats = [re.compile(p) for p in os.environ.get("ROW_CI_PATHS", "").split()]
+              furl = os.environ.get("FILES_URL", "")
+              files, err = [], None
+              if not (furl and tok and pats):
+                  err = "no files URL, token or ROW_CI_PATHS"
+              else:
+                  for page in range(1, 31):
+                      try:
+                          req = urllib.request.Request(f"{furl}&page={page}", headers={"Authorization": "Bearer " + tok,
+                                                                                       "Accept": "application/vnd.github+json"})
+                          with urllib.request.urlopen(req, timeout=20) as r:
+                              got = json.load(r)
+                          for f in got:
+                              files.append(str(f["filename"]))
+                              if f.get("previous_filename"):
+                                  files.append(str(f["previous_filename"]))
+                      except Exception as e:
+                          err = type(e).__name__
+                          break
+                      if len(got) < 100:
+                          break
+                  else:
+                      err = "more than 3000 files"
+              if err is None and not files:
+                  err = "no changed files"
+              if err is not None:
+                  print(f"::warning::Row: {what}, but the changed files could not be read ({err}); the CI-only exemption does not apply")
+              else:
+                  outside = [f for f in files if not any(p.search(f) for p in pats)]
+                  if not outside:
+                      print(f"Row: CI-only change ({what}): all {len(files)} changed paths match ROW_CI_PATHS; no row is required")
+                      sys.exit(0)
+                  print(f"Row: {what}, but {len(outside)} changed path(s) are outside ROW_CI_PATHS, first {outside[0]}; the CI-only exemption does not apply")
           m = re.match(r"row/(\d+)-", head)
           if not m:
-              print(f"::error::Row: head branch '{head}' is not row/<n>-* and the pull request carries none of the labels {' '.join(sorted(exempt))}; {rule}")
+              print(f"::error::Row: head branch '{head}' is not row/<n>-*, the pull request carries none of the labels {' '.join(sorted(exempt))}, and it is not a CI-only change (ROW_CI_BRANCHES or ROW_CI_TITLE with every path in ROW_CI_PATHS); {rule}")
               sys.exit(1)
           if not re.fullmatch(r"[0-9a-f]{40}", base):
               print(f"::error::Row: no base commit to read ('{base}'); {rule}")
@@ -7364,7 +7674,7 @@ jobs:
   template-harness:
     name: Template Harness [hosted, python3]
     needs: [preflight]
-    runs-on: ${{ github.server_url == 'https://github.com' && vars.CI_RUNNER_POOL == 'balanced' && (github.event_name == 'merge_group' || github.event_name == 'push' && github.ref == 'refs/heads/main' || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON('["light","bigdisk","bigdisk-docker"]'), vars.CI_LIGHT_RUNNER) && fromJSON(format('["self-hosted","linux","x64","{0}","pr-tier"]', vars.CI_LIGHT_RUNNER)) || github.server_url == 'https://github.com' && 'ubuntu-latest' || 'batch' }}   # v1.90.0: a light job, python3 on the runner
+    runs-on: ${{ github.server_url == 'https://github.com' && 'ubuntu-latest' || 'batch' }}   # python3 on the runner
     # v1.80: a merge_group run skips it when a green PR run of the same tree proved it.
     # v1.84.0: nor on a PR under the merge queue whose diff misses CODE_PATTERN.
     if: ${{ needs.preflight.outputs.verdict == 'run' && needs.preflight.outputs.docs_only != 'true' && needs.preflight.outputs.code_paths != 'false' && !contains(needs.preflight.outputs.mq_skip, ',template-harness,') }}
@@ -7452,7 +7762,7 @@ jobs:
   gitleaks:
     name: Gitleaks [pull request diff]
     needs: [preflight]
-    runs-on: ${{ github.server_url == 'https://github.com' && vars.CI_RUNNER_POOL == 'balanced' && (github.event_name == 'merge_group' || github.event_name == 'push' && github.ref == 'refs/heads/main' || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON('["light","bigdisk","bigdisk-docker"]'), vars.CI_LIGHT_RUNNER) && fromJSON(format('["self-hosted","linux","x64","{0}","pr-tier"]', vars.CI_LIGHT_RUNNER)) || github.server_url == 'https://github.com' && 'ubuntu-latest' || 'batch' }}   # v1.90.0: a light job
+    runs-on: ${{ github.server_url == 'https://github.com' && 'ubuntu-latest' || 'batch' }}
     if: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && !github.event.pull_request.draft && needs.preflight.outputs.verdict == 'run' && !contains(needs.preflight.outputs.mq_skip, ',gitleaks,') }}
     timeout-minutes: 25       # v1.90.0: as preflight; it was 10
     permissions:
@@ -7511,7 +7821,7 @@ jobs:
   # devops.md §8a: the alpha regime).
   ci-gate:
     name: CI Gate
-    runs-on: ${{ github.server_url == 'https://github.com' && vars.CI_RUNNER_POOL == 'balanced' && (github.event_name == 'merge_group' || github.event_name == 'push' && github.ref == 'refs/heads/main' || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON('["light","bigdisk","bigdisk-docker"]'), vars.CI_LIGHT_RUNNER) && fromJSON(format('["self-hosted","linux","x64","{0}","pr-tier"]', vars.CI_LIGHT_RUNNER)) || github.server_url == 'https://github.com' && fromJSON(needs.preflight.outputs.runner || '"ubuntu-latest"') || 'ci-gate' }}   # v1.90.0: a light job
+    runs-on: ${{ github.server_url == 'https://github.com' && fromJSON(needs.preflight.outputs.runner || '"ubuntu-latest"') || 'ci-gate' }}
     # v1.29.3: on a schedule run the schedule guard decides. `busy` skips the
     # gate, so `CI / CI Gate (schedule)` posts `skipped` (Gitea 1.27.1 posts a
     # skipped job as `skipped`, not `success`), never a green nightly. Every
@@ -7672,7 +7982,7 @@ jobs:
                   echo "SKIP $1 (tree tested by pull_request run ${MQ_PROOF})"
                 elif [ "$3" = diff ] && [ "${DIFF_EVENT}" != true ]; then
                   echo "SKIP $1 (pull_request and merge_group only)"
-                elif [ "$3" = code ] && [ "${DOCS_ONLY}" = true ]; then
+                elif [ "${DOCS_ONLY}" = true ] && { [ "$3" = code ] || [ "$3" = scoped ] || [ "$3" = pull ]; }; then   # v1.92.0: never lint (pr) or gitleaks (diff)
                   echo "SKIP $1 (docs-only pull request)"
                 elif [ "$3" = code ] && [ "${PULL}" = true ] && [ "${CODE_SEL}" != true ]; then
                   echo "SKIP $1 (no changed file matches CODE_PATTERN; the merge queue runs it)"
@@ -7767,7 +8077,7 @@ jobs:
   # nothing out and runs no repository code. Not in CI Gate's needs.
   queue-sweep:
     name: Queue sweep [merge_group, v1.86.0]
-    runs-on: ${{ github.server_url == 'https://github.com' && vars.CI_RUNNER_POOL == 'balanced' && (github.event_name == 'merge_group' || github.event_name == 'push' && github.ref == 'refs/heads/main' || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON('["light","bigdisk","bigdisk-docker"]'), vars.CI_LIGHT_RUNNER) && fromJSON(format('["self-hosted","linux","x64","{0}","pr-tier"]', vars.CI_LIGHT_RUNNER)) || 'ubuntu-latest' }}   # v1.90.0: a light job, API calls only
+    runs-on: ubuntu-latest   # API calls only
     if: ${{ github.event_name == 'merge_group' && github.server_url == 'https://github.com' }}
     timeout-minutes: 5
     permissions:

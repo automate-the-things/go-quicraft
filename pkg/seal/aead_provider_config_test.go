@@ -138,7 +138,7 @@ func TestAEADProvider_InitializeUsesProvider(t *testing.T) {
 	if p.callCount() < 1 {
 		t.Fatalf("provider calls after Initialize = %d, want >= 1", p.callCount())
 	}
-	p.checkCallsSince(t, 0, b.Config().Algorithm)
+	p.checkCallsSince(t, 0, b.Algorithm())
 	mustRoundTrip(t, b, []byte("initialize payload"))
 }
 
@@ -161,7 +161,7 @@ func TestAEADProvider_RotateUsesProvider(t *testing.T) {
 	if p.callCount() <= before {
 		t.Fatalf("provider not called by Rotate (calls %d before, %d after)", before, p.callCount())
 	}
-	p.checkCallsSince(t, before, b.Config().Algorithm)
+	p.checkCallsSince(t, before, b.Algorithm())
 
 	ct2, got := mustRoundTrip(t, b, []byte("epoch two"))
 	if got != e2 {
@@ -258,7 +258,7 @@ func TestAEADProvider_SealUnsealReadsOldData(t *testing.T) {
 	if p.callCount() <= before {
 		t.Fatalf("provider not called by Unseal (calls %d before, %d after)", before, p.callCount())
 	}
-	p.checkCallsSince(t, 0, b.Config().Algorithm)
+	p.checkCallsSince(t, 0, b.Algorithm())
 	mustDecrypt(t, b, ct1, []byte("pre-rotate"))
 	mustDecrypt(t, b, ct2, []byte("post-rotate"))
 	mustRoundTrip(t, b, []byte("post-unseal"))
@@ -302,7 +302,7 @@ func TestAEADProvider_NilMeansSoftwareProvider(t *testing.T) {
 // with the documented errors.
 func TestAEADProvider_SoftwareProviderErrors(t *testing.T) {
 	p := NewSoftwareAEADProvider()
-	alg := DefaultBarrierConfig(1).Algorithm
+	alg := SelectOptimalAlgorithm(false)
 
 	if _, err := p.NewAEAD(SymmetricAlgorithm(250), make([]byte, alg.KeySize())); !errors.Is(err, ErrUnsupportedAlgorithm) {
 		t.Errorf("unknown algorithm: err = %v, want %v", err, ErrUnsupportedAlgorithm)

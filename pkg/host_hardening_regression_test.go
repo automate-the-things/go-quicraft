@@ -43,87 +43,96 @@ import (
 // until the next committed config change, a snapshot recovery, or a restart.
 //
 // The rollback must restore the PRIOR address instead. This exercises the
-// failure-completion wiring too: the config change is appended but never
-// commits (the leader is deposed), and failPendingRequests runs the hook.
+// failure-completion wiring too: the request fails before its entry reaches the
+// log, and failPendingRequests runs the hook.
 func TestRequestConfigChange_RollbackRestoresPriorAddress(t *testing.T) {
-	h := newTestHost(t)
-
-	const shardID, localReplicaID, observerID = uint64(1), uint64(1), uint64(3)
+	const observerID = uint64(3)
 	const observerAddr = "127.0.0.1:7002"
 	const promotedAddr = "127.0.0.1:7099"
 
-	// This node is deliberately left as the only live member of a two-voter
-	// shard below, and must stay leader for the duration rather than stepping
-	// down on lost quorum.
-	scfg := testSteadyShardConfig(shardID, localReplicaID)
+	h := startSingleVoterShard(t)
 
-	if err := h.StartShard(map[uint64]string{localReplicaID: "127.0.0.1:5000"},
-		false, testCreateFunc, scfg); err != nil {
-		t.Fatalf("StartShard: %v", err)
+	// The observer is already replicating under its own address.
+	h.registry.Register(1, observerID, observerAddr)
+
+	failAddBeforeItsEntry(t, h, observerID, promotedAddr, func() {
+		requireAddress(t, h, observerID, observerAddr, "after the rollback of the promotion")
+	})
+}
+
+// failAddBeforeItsEntry requests an add of replicaID and fails it as the
+// teardown of a shard does, after its address is registered and before its
+// entry is handed to raft, and then runs check. The entry cannot be in the log
+// at that moment. Once it is, the address belongs to the entry and stays with
+// it: see TestAppendedConfigChange_OutlivesItsProposal.
+func failAddBeforeItsEntry(t *testing.T, h *Host, replicaID uint64, addr string, check func()) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*addressOwnerWait)
+	defer cancel()
+
+	ran := false
+	beforeNextDelivery(t, func() {
+		ran = true
+		// The leader must be able to resolve the replica the moment the entry
+		// commits, so the address is visible before the entry is delivered.
+		requireAddress(t, h, replicaID, addr, "before the request failed")
+		h.failPendingRequests(testLoadNode(h, 1), &NotLeaderError{ShardID: 1})
+		check()
+	})
+	rs, err := h.RequestAddNode(ctx, 1, replicaID, addr, 0)
+	if err != nil {
+		t.Fatalf("RequestAddNode: %v", err)
 	}
-	electSteadyLeader(t, h, shardID)
+	defer rs.Release()
+	if !ran {
+		t.Fatal("the request was delivered without the failure under test")
+	}
+	if _, resultErr := rs.Result(); !errors.Is(resultErr, ErrNotLeader) {
+		t.Fatalf("the failed request = %v, want ErrNotLeader", resultErr)
+	}
+}
 
-	// Commit a second voter so quorum becomes 2. This entry commits under
-	// the OLD single-voter config, but from here on nothing else can commit:
-	// replica 2 does not exist, so no further entry ever reaches quorum.
-	// That makes "appended but never committed" DETERMINISTIC — without it
-	// the shard is single-node, the config change below commits immediately,
-	// and the rollback under test never runs.
-	seedCtx, seedCancel := context.WithTimeout(context.Background(), 5*time.Second)
+// TestRequestConfigChange_LoggedPromotionKeepsItsAddress fails the request for
+// a promotion whose entry is in the log. The entry can still commit, so the
+// address it gives the observer stays.
+func TestRequestConfigChange_LoggedPromotionKeepsItsAddress(t *testing.T) {
+	const observerID = uint64(3)
+	const observerAddr = "127.0.0.1:7002"
+	const promotedAddr = "127.0.0.1:7099"
+
+	h := startSingleVoterShard(t)
+	seedCtx, seedCancel := context.WithTimeout(context.Background(), addVoterWait)
 	defer seedCancel()
-	//
-	// Replica 3 joins as an observer first, while an add still commits, and is
-	// replicated to under its own address from then on.
-	if err := h.SyncRequestAddObserver(seedCtx, shardID, observerID, observerAddr, 0); err != nil {
+	// Replica 3 joins as an observer first, while an add still commits.
+	if err := h.SyncRequestAddObserver(seedCtx, 1, observerID, observerAddr, 0); err != nil {
 		t.Fatalf("SyncRequestAddObserver: %v", err)
 	}
-	addAbsentVoter(seedCtx, t, h, shardID, 2, "127.0.0.1:7001")
+	addAbsentVoter(seedCtx, t, h, 1, 2, "127.0.0.1:7001")
 
 	// The observer acknowledges everything that is committed, so the leader
 	// finds it caught up and appends its promotion. That entry cannot commit:
-	// it needs both voters, replica 2 does not exist, and the acknowledgement
-	// of an observer does not count towards the quorum.
-	standInReplica(t, h, shardID, observerID)
+	// it needs both voters, and replica 2 does not run.
+	standInReplica(t, h, 1, observerID)
 	ctx, cancel := context.WithTimeout(context.Background(), addVoterWait)
 	defer cancel()
-	node := h.engine.GetNode(shardID)
+	node := h.engine.GetNode(1)
 	rs := requestPromotionInLog(ctx, t, h, node, observerID, promotedAddr)
+	defer rs.Release()
 	_, last := node.LogReader().IndexRange()
 	if committed := node.CommittedIndex(); committed >= last {
 		t.Fatalf("the promotion at index %d is committed (index %d)", last, committed)
 	}
-
-	// Guard the premise: the entry must still be uncommitted, or the
-	// rollback path under test is not the one being exercised.
-	select {
-	case <-rs.ResultC():
-		t.Fatal("config change resolved before the rollback could run; " +
-			"the quorum-blocking premise of this test no longer holds")
-	default:
+	ns := testLoadNode(h, 1)
+	if !waitUntil(addressOwnerWait, func() bool { return ns.loggedCount.Load() == 1 }) {
+		t.Fatal("the entry of the promotion was never followed")
 	}
+	requireAddress(t, h, observerID, promotedAddr, "with the promotion in the log")
 
-	// The speculative pre-registration must be visible so the leader can
-	// resolve the promoted replica the moment the entry commits.
-	if got, resolveErr := h.registry.Resolve(shardID, observerID); resolveErr != nil || got != promotedAddr {
-		t.Fatalf("pre-registered address = %q (err %v), want %q", got, resolveErr, promotedAddr)
-	}
-
-	// The entry never commits: the leader is deposed and every pending
-	// request is failed. The rollback must run and restore the prior address.
-	h.failPendingRequests(testLoadNode(h, shardID), &NotLeaderError{ShardID: shardID})
-
+	h.failPendingRequests(ns, &NotLeaderError{ShardID: 1})
 	if _, resultErr := rs.Result(); resultErr == nil {
-		t.Fatal("config change resolved successfully; expected the deposed-leader failure")
+		t.Fatal("the promotion succeeded, want the failure of a deposed leader")
 	}
-	rs.Release()
-
-	got, resolveErr := h.registry.Resolve(shardID, observerID)
-	if resolveErr != nil {
-		t.Fatalf("registry entry for the existing observer was DELETED by the rollback: %v", resolveErr)
-	}
-	if got != observerAddr {
-		t.Fatalf("address after rollback = %q, want the prior %q", got, observerAddr)
-	}
+	requireAddress(t, h, observerID, promotedAddr, "after the request failed")
 }
 
 // requestPromotionInLog asks for the promotion of replicaID, an observer of
@@ -156,66 +165,19 @@ func requestPromotionInLog(ctx context.Context, t *testing.T, h *Host, node *eng
 	}
 }
 
-// TestRequestConfigChange_RollbackRemovesFirstTimeAdd is the other half of
-// When the target replica had NO prior registry entry, the rollback of a
-// never-committed add must remove the speculative entry rather than leave a
-// mapping for a replica that never became a member.
+// TestRequestConfigChange_RollbackRemovesFirstTimeAdd is the other half: when
+// the target replica had NO prior registry entry, the rollback of an add whose
+// entry has not reached the log must remove the speculative entry rather than
+// leave a mapping for a replica that never became a member.
 func TestRequestConfigChange_RollbackRemovesFirstTimeAdd(t *testing.T) {
-	h := newTestHost(t)
+	const newReplicaID = uint64(3)
 
-	const shardID, localReplicaID, newReplicaID = uint64(1), uint64(1), uint64(3)
-	const newAddr = "127.0.0.1:7003"
+	h := startSingleVoterShard(t)
+	requireAddress(t, h, newReplicaID, "", "before the add")
 
-	// The single live voter must stay leader for the test's duration rather
-	// than stepping down on lost quorum.
-	scfg := testSteadyShardConfig(shardID, localReplicaID)
-
-	if err := h.StartShard(map[uint64]string{localReplicaID: "127.0.0.1:5000"},
-		false, testCreateFunc, scfg); err != nil {
-		t.Fatalf("StartShard: %v", err)
-	}
-	electSteadyLeader(t, h, shardID)
-
-	// Commit a second voter so quorum becomes 2. This entry commits under
-	// the OLD single-voter config, but from here on nothing else can commit:
-	// replica 2 does not exist, so no further entry ever reaches quorum.
-	// That makes "appended but never committed" DETERMINISTIC — without it
-	// the shard is single-node and the add below can commit before
-	// failPendingRequests runs (observed flaking in CI). Mirrors the
-	// sibling promotion-rollback test above.
-	seedCtx, seedCancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer seedCancel()
-	addAbsentVoter(seedCtx, t, h, shardID, 2, "127.0.0.1:7001")
-
-	if _, resolveErr := h.registry.Resolve(shardID, newReplicaID); resolveErr == nil {
-		t.Fatal("precondition: the new replica must have no registry entry")
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	rs, err := h.RequestAddNode(ctx, shardID, newReplicaID, newAddr, 0)
-	if err != nil {
-		t.Fatalf("RequestAddNode: %v", err)
-	}
-
-	// Guard the premise: the entry must still be uncommitted, or the
-	// rollback path under test is not the one being exercised.
-	select {
-	case <-rs.ResultC():
-		t.Fatal("config change resolved before the rollback could run; " +
-			"the quorum-blocking premise of this test no longer holds")
-	default:
-	}
-
-	h.failPendingRequests(testLoadNode(h, shardID), &NotLeaderError{ShardID: shardID})
-	if _, resultErr := rs.Result(); resultErr == nil {
-		t.Fatal("config change resolved successfully; expected the deposed-leader failure")
-	}
-	rs.Release()
-
-	if got, resolveErr := h.registry.Resolve(shardID, newReplicaID); resolveErr == nil {
-		t.Fatalf("stale registry entry %q left for a replica that was never added", got)
-	}
+	failAddBeforeItsEntry(t, h, newReplicaID, "127.0.0.1:7003", func() {
+		requireAddress(t, h, newReplicaID, "", "after the rollback of an add that never reached the log")
+	})
 }
 
 // ---------------------------------------------------------------------------

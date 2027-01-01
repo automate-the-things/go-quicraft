@@ -84,7 +84,7 @@ func runDocsOnlyStep(t *testing.T, wfEnv map[string]string, script string, files
 		"HEAD=head",
 		"CI_FULL_LABEL=false",
 	}
-	for _, k := range []string{"DOCS_ONLY_PATTERN", "DOCS_TESTED_PATTERN", "LINT_GATES_PATTERN"} {
+	for _, k := range []string{"DOCS_ONLY_PATTERN", "DOCS_ONLY_EXCLUDE", "DOCS_PUSH_PATTERN", "DOCS_TESTED_PATTERN", "LINT_GATES_PATTERN"} {
 		if v, ok := wfEnv[k]; ok {
 			cmd.Env = append(cmd.Env, k+"="+v)
 		}
@@ -107,7 +107,9 @@ func runDocsOnlyStep(t *testing.T, wfEnv map[string]string, script string, files
 
 // TestDocsOnlyExcludesMarkdownTestsRead holds #1250: markdown a _test.go
 // reads (pkg/metrics_documented_test.go, contrib/dragonboat/readme_table_test.go)
-// is not documentation, so a PR changing only it runs the unit jobs.
+// is not documentation, so a PR changing only it runs the unit jobs. The same
+// holds for a text file under scripts/ or testdata/ and for CLAUDE.md, which
+// DOCS_ONLY_EXCLUDE names, and for a Go file under docs/.
 func TestDocsOnlyExcludesMarkdownTestsRead(t *testing.T) {
 	wfEnv, script := docsOnlyStep(t)
 	for _, tc := range []struct {
@@ -119,9 +121,15 @@ func TestDocsOnlyExcludesMarkdownTestsRead(t *testing.T) {
 		{[]string{"docs/observability/metrics.md"}, "false"},
 		{[]string{"docs/observability/engineering.md"}, "false"},
 		{[]string{"docs/multi-group-host/api.md"}, "false"},
+		{[]string{"docs/quic-transport/engineering.md"}, "false"},
 		{[]string{"contrib/dragonboat/README.md"}, "false"},
 		{[]string{"docs/guide.md", "contrib/dragonboat/README.md"}, "false"},
 		{[]string{"pkg/host.go"}, "false"},
+		{[]string{"docs/references/rfc9000.txt"}, "true"},
+		{[]string{"docs/guide.md", "CLAUDE.md"}, "false"},
+		{[]string{"docs/x.go"}, "false"},
+		{[]string{"scripts/api-approved.txt"}, "false"},
+		{[]string{"pkg/testdata/golden.txt"}, "false"},
 	} {
 		if got := runDocsOnlyStep(t, wfEnv, script, tc.files); got != tc.want {
 			t.Errorf("changed files %v: docs_only=%s, want %s", tc.files, got, tc.want)

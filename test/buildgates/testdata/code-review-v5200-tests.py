@@ -1,7 +1,6 @@
-"""Tests for code-review v5.20.0 and code-review-claude.yml v1.3.0 (owner order
-12-09: labels and variables choose the review, with no workflow change), and
+"""Tests for code-review v5.20.0 and code-review-claude.yml v1.3.0 (labels and variables choose the review, with no workflow change), and
 v5.20.1 / v1.3.1 (the security re-review of #253, N1-N5), v5.20.2 / v1.3.2
-(ruling 1900: a pull request comment needs pull-requests: write), v5.20.5
+(a pull request comment needs pull-requests: write), v5.20.5
 (the codex job only on a round or carry event), and v1.3.3 (the two trust
 lists may come from repository variables; carried from #254).
 
@@ -167,7 +166,7 @@ def run(script, routes, env):
 OWNER, TENANT_APP, AUTHOR, MALLORY = "jeremyhahn", "automatethethings-agent[bot]", "go-x-agent[bot]", "mallory"
 ROUTES = {"reviewers": ["codex", "claude", "gpu"],
           "codex": {"models": ["gpt-6.2-sol", "gpt-6.2-astra"], "efforts": ["medium", "high"]},
-          "claude": {"model": "claude-opus-5-5", "models": ["claude-opus-5-5", "claude-sonnet-5-5"],
+          "claude": {"model": "claude-opus-5-6", "models": ["claude-opus-5-6", "claude-sonnet-5-6"],
                      "efforts": ["high"], "accounts": ["token-2", "token-5"]}}
 
 
@@ -198,7 +197,7 @@ def route(labels=(), events=None, by=TENANT_APP, routes=ROUTES, default="", auth
 r = route()
 check("R no label, no variable: codex, Claude's defaults, nothing kept, no note",
       r.get("reviewer") == "codex" and r.get("gpu") is False and r.get("keep") == [] and r.get("notes") == []
-      and r.get("claude_model") == "claude-opus-5-5" and r.get("codex_model") == "", str(r))
+      and r.get("claude_model") == "claude-opus-5-6" and r.get("codex_model") == "", str(r))
 r = route(routes="")
 check("R unset REVIEW_ROUTES is v5.19.0's route: codex, no note", r.get("reviewer") == "codex" and r.get("notes") == [], str(r))
 r = route(default="claude")
@@ -212,17 +211,17 @@ check("R review:gpu: the default reviewer, and the advisory GPU review",
       r.get("reviewer") == "codex" and r.get("gpu") is True and r.get("notes") == [], str(r))
 r = route(["review:claude", "review:gpu"])
 check("R review:claude and review:gpu together: claude, and the GPU review", r.get("reviewer") == "claude" and r.get("gpu") is True, str(r))
-r = route(["review:claude", "model:claude-sonnet-5-5", "effort:high", "account:token-5"])
+r = route(["review:claude", "model:claude-sonnet-5-6", "effort:high", "account:token-5"])
 check("R Claude's model, effort and account from allowed labels",
-      (r.get("claude_model"), r.get("claude_effort"), r.get("account")) == ("claude-sonnet-5-5", "high", "token-5")
+      (r.get("claude_model"), r.get("claude_effort"), r.get("account")) == ("claude-sonnet-5-6", "high", "token-5")
       and r.get("keep") == [] and r.get("notes") == [], str(r))
 r = route(["model:gpt-6.2-astra", "effort:high", "agent:codex"])
 check("R Codex's allowed model and effort labels are kept for the guard",
       r.get("reviewer") == "codex" and sorted(r.get("keep", [])) == ["agent:codex", "effort:high", "model:gpt-6.2-astra"], str(r))
-r = route(routes=dict(ROUTES, codex={"model": "gpt-6.2-astra"}, claude={"model": "claude-sonnet-5-5", "effort": "high", "account": "token-2"}))
+r = route(routes=dict(ROUTES, codex={"model": "gpt-6.2-astra"}, claude={"model": "claude-sonnet-5-6", "effort": "high", "account": "token-2"}))
 check("R the variable's per-reviewer defaults",
       (r.get("codex_model"), r.get("claude_model"), r.get("claude_effort"), r.get("account"))
-      == ("gpt-6.2-astra", "claude-sonnet-5-5", "high", "token-2"), str(r))
+      == ("gpt-6.2-astra", "claude-sonnet-5-6", "high", "token-2"), str(r))
 # Refused values: the default, and a note.
 r = route(["review:claude"], routes={"reviewers": ["codex"]})
 check("R a reviewer REVIEW_ROUTES does not allow: the default, and a note",
@@ -237,12 +236,12 @@ check("R two counted reviewers: the default, and a note",
       r.get("reviewer") == "claude" and any("both" in n for n in r.get("notes", [])), str(r))
 r = route(["review:claude", "model:claude-fable-5-2"])
 check("R a Claude model off the allowlist: the default model, and a note",
-      r.get("claude_model") == "claude-opus-5-5" and any("models" in n for n in r.get("notes", [])), str(r))
+      r.get("claude_model") == "claude-opus-5-6" and any("models" in n for n in r.get("notes", [])), str(r))
 r = route(["model:gpt-6-luna"])
 check("R a Codex model off the allowlist: not kept, and a note", r.get("keep") == [] and r.get("notes"), str(r))
 r = route(["review:claude", "model:gpt-6.2-astra"])
 check("R a Codex model under review:claude: Claude's default, and a note",
-      r.get("claude_model") == "claude-opus-5-5" and r.get("notes"), str(r))
+      r.get("claude_model") == "claude-opus-5-6" and r.get("notes"), str(r))
 r = route(["effort:low"])
 check("R an effort off the allowlist: not kept, and a note", r.get("keep") == [] and r.get("notes"), str(r))
 r = route(["review:claude", "account:token-4"])
@@ -288,10 +287,10 @@ check("R N1 the owner's login as another account type is not trusted", r.get("re
 r = route(["review:claude"], by=AUTHOR, author_id=7)
 check("R N1 the author App's login with another id is not trusted on its own PR", r.get("reviewer") == "codex", str(r))
 # N3: a repository's REVIEW_ROUTES_REPO only narrows the organisation's REVIEW_ROUTES.
-r = route(["review:claude", "model:claude-sonnet-5-5"], repo={"claude": {"models": ["claude-opus-5-5"]}})
-check("R N3 a repository may narrow Claude's models", r.get("claude_model") == "claude-opus-5-5" and r.get("notes"), str(r))
-r = route(["review:claude", "model:claude-fable-5-2"], repo={"claude": {"models": ["claude-fable-5-2", "claude-opus-5-5"]}})
-check("R N3 a repository may not add a model the organisation does not allow", r.get("claude_model") == "claude-opus-5-5", str(r))
+r = route(["review:claude", "model:claude-sonnet-5-6"], repo={"claude": {"models": ["claude-opus-5-6"]}})
+check("R N3 a repository may narrow Claude's models", r.get("claude_model") == "claude-opus-5-6" and r.get("notes"), str(r))
+r = route(["review:claude", "model:claude-fable-5-2"], repo={"claude": {"models": ["claude-fable-5-2", "claude-opus-5-6"]}})
+check("R N3 a repository may not add a model the organisation does not allow", r.get("claude_model") == "claude-opus-5-6", str(r))
 r = route(["review:claude"], repo={"reviewers": ["codex"]})
 check("R N3 a repository may narrow the reviewers", r.get("reviewer") == "codex", str(r))
 r = route(["review:gpu"], repo={"reviewers": ["codex", "claude", "gpu", "opencode"]}, routes={"reviewers": ["codex"]})
@@ -306,7 +305,7 @@ check("R N4 a default account of token-4 is dropped", r.get("account") == "", st
 # N5: no `@` reaches a note.
 r = route(["model:@octocat"], by=MALLORY)
 check("R N5 a label's @ is defused in the notes", all("@" not in n for n in r.get("notes", [])), str(r))
-# Ruling 1900: opencode and the GPU route, only when allowed; the fallback marker routes to Codex.
+# opencode and the GPU route, only when allowed; the fallback marker routes to Codex.
 r = route(["review:opencode"], routes={"reviewers": ["codex", "claude"]})
 check("R opencode off the allowlist: no GPU job (ruling 1900)", r.get("gpu") is False and r.get("notes"), str(r))
 r = route(["review:opencode"], routes={"reviewers": ["codex", "opencode"]})
@@ -376,7 +375,7 @@ check("B4 when the route cannot be decided, the fallback honours REVIEW_DEFAULT=
       rc == 0 and o.get("reviewer") == "claude" and "could not be decided" in log, log[-300:] + str(o))
 rc, log, o, w = route_step(["review:claude"], [ev("review:claude", OWNER)], env={"REVIEW_ROUTE_JQ": "error(\"broken\")"})
 check("B4 ... and REVIEW_DEFAULT unset is codex", rc == 0 and o.get("reviewer") == "codex", str(o))
-# Ruling 1900: Claude's unedited fallback marker on this head, bound to its Claude run (v5.20.1, N3), routes it to Codex.
+# Claude's unedited fallback marker on this head, bound to its Claude run (v5.20.1, N3), routes it to Codex.
 
 
 def crun(repo="o/r", **k):
@@ -434,7 +433,7 @@ def review(login, state, i=1, body=""):
             "submitted_at": f"2026-12-09T00:00:{i:02d}Z", "body": body}
 
 
-def norunner(reviews=(), files=("cmd/main.go",), reviewer="claude", effort="", model="claude-sonnet-5-5", account="token-2",
+def norunner(reviews=(), files=("cmd/main.go",), reviewer="claude", effort="", model="claude-sonnet-5-6", account="token-2",
              action="labeled", label="code-review", scope=None, scope_result="success", repo="o/go-luks2", comments=(), extra=None,
              env_extra=None):
     p = {"base": {"ref": "main"}, "head": {"sha": SHA}, "changed_files": len(files), "user": {"login": "dev-agent"},
@@ -465,20 +464,20 @@ def marker(p):
 
 rc, log, p, notes = norunner(files=("cmd/main.go",))
 check("N the route to Claude: the selected marker, the dispatch, and the status comment",
-      rc == 3 and [c["p"] for c in p] == ["/issues/9/comments", "/actions/workflows/code-review-claude.yml/dispatches"]
+      rc == 0 and "WAITING FOR A REVIEW, this is not an approval" in log and [c["p"] for c in p] == ["/issues/9/comments", "/actions/workflows/code-review-claude.yml/dispatches"]
       and notes and "Claude reviews" in notes[-1], log + str(p))
 body = marker(p)
 check("N the marker and its route line (off a security path, the labels' choice stands)",
       body.startswith(f"<!-- codex-review:selected head={SHA} round=1 reviewer=claude run=500 -->\n"
-                      "<!-- review-route model=claude-sonnet-5-5 effort=- account=token-2 tier=default -->\n"), body)
+                      "<!-- review-route model=claude-sonnet-5-6 effort=- account=token-2 tier=default -->\n"), body)
 # B1: a deep path is reviewed deep on the Claude route: the deep model at high effort, whatever the labels say.
 for case, files, repo in (("a code file under pkg/luks2/", ("pkg/luks2/x.go",), "o/go-luks2"),
                           ("a code file under internal/kdf/", ("internal/kdf/k.go",), "o/go-luks2")):
-    rc, log, p, _ = norunner(files=files, repo=repo, effort="low", model="claude-sonnet-5-5")
+    rc, log, p, _ = norunner(files=files, repo=repo, effort="low", model="claude-sonnet-5-6")
     body = marker(p)
     check(f"B1 {case} with effort:low and a cheaper model: the deep model at high effort",
-          "model=claude-opus-5-5 effort=high account=token-2 tier=deep" in body, body or log[-300:])
-rc, log, p, _ = norunner(files=("cmd/main.go",), repo="o/no-such-repo", effort="low", model="claude-sonnet-5-5")
+          "model=claude-opus-5-6 effort=high account=token-2 tier=deep" in body, body or log[-300:])
+rc, log, p, _ = norunner(files=("cmd/main.go",), repo="o/no-such-repo", effort="low", model="claude-sonnet-5-6")
 check("B1 ruling 2029 (d): a repository with no DEEP_REVIEW_PATHS entry is not deep", marker(p) and "tier=deep" not in marker(p),
       marker(p) or log[-300:])
 rc, log, p, _ = norunner(files=tuple(f"cmd/f{i}.go" for i in range(300)), effort="low")
@@ -526,7 +525,7 @@ check("N v5.20.4 with both on older heads, the other approver's change request s
 rc, log, p, notes = norunner(reviews=[on(review(REV, "CHANGES_REQUESTED", i=1)), review(REV, "APPROVED", i=2)])
 check("N v5.20.4 the reviewer's approval of the moved head passes, nothing starts", rc == 0 and not p, log)
 check("N v5.20.4 the gates and the queue job keep the unfiltered reader",
-      WF.count("v5.20.4: $REVIEWER's change request on an older head is no bar here") == 1)
+      WF.count("# $REVIEWER's change request on an older head is no bar here") == 1)
 rc, log, p, notes = norunner(action="synchronize", label="")
 check("N a push starts the round (v5.21.0: no label is required)", [c["p"] for c in p][-1:] == ["/actions/workflows/code-review-claude.yml/dispatches"], log)
 rc, log, p, _ = norunner(reviewer="codex")
@@ -562,7 +561,7 @@ def wait(comments, reviews=(), files=("cmd/main.go",), labels=(), events=(), rou
                                                   "status": "completed", "conclusion": "success"}]}], **(extra or {})}
     e = {"REVIEWER": REV, "PR_NUM": "9", "EVENT_SHA": SHA, "GITHUB_REPOSITORY": repo, "DEFAULT_BRANCH": "main",
            "CLAUDE_WAIT": "60", "POLL": "0", "GH_READ": "t", "CLAUDE_REVIEW_SOCKET": "/run/x.sock",
-           "CLAUDE_REVIEW_IMAGE": IMG, "CLAUDE_MODEL": "claude-opus-5-5",
+           "CLAUDE_REVIEW_IMAGE": IMG, "CLAUDE_MODEL": "claude-opus-5-6",
            "REVIEW_DEFAULT": "", "REVIEW_ROUTES": json.dumps(ROUTES if routes is None else routes), "REVIEW_ROUTES_REPO": "", **(env or {})}
     rc, log, out, _ = run(WAIT, rt, e)
     return dict(l.split("=", 1) for l in out.splitlines() if "=" in l), log
@@ -575,15 +574,15 @@ def mk(cause="selected", edited=False, extra="", who=REV, run=""):
             "body": f"<!-- codex-review:{cause} head={SHA} round=2 {tail} -->\n{extra}x"}
 
 
-LABS = ("review:claude", "model:claude-sonnet-5-5", "effort:high", "account:token-5")
+LABS = ("review:claude", "model:claude-sonnet-5-6", "effort:high", "account:token-5")
 EVS = [ev(l, OWNER) for l in LABS]
 o, log = wait([mk()], labels=LABS, events=EVS)
 check("C B3: the route is recomputed from the labels' timeline and REVIEW_ROUTES",
       (o.get("state"), o.get("cause"), o.get("model"), o.get("effort"), o.get("account"), o.get("round"))
-      == ("review", "selected", "claude-sonnet-5-5", "high", "token-5", "2"), str(o) + log[-400:])
+      == ("review", "selected", "claude-sonnet-5-6", "high", "token-5", "2"), str(o) + log[-400:])
 o, log = wait([mk(extra="<!-- review-route model=claude-fable-5-2 effort=low account=token-4 -->\n")], labels=LABS, events=EVS)
 check("C B3: the marker's route line is never read (an edit to it changes nothing)",
-      (o.get("model"), o.get("effort"), o.get("account")) == ("claude-sonnet-5-5", "high", "token-5"), str(o))
+      (o.get("model"), o.get("effort"), o.get("account")) == ("claude-sonnet-5-6", "high", "token-5"), str(o))
 o, log = wait([mk(edited=True)], labels=LABS, events=EVS)
 check("C B3: an edited marker is refused, and said on the PR", o.get("state") == "refused" and "edited" in o.get("why", ""), str(o))
 o, log = wait([mk(cause="unavailable", edited=True)], labels=LABS, events=EVS)
@@ -593,14 +592,14 @@ o, log = wait([mk()], labels=("review:claude", "account:token-4"), events=[ev("r
 check("C N4: token-4 is never sent to the executor", o.get("state") == "review" and o.get("account") == "-", str(o) + log[-300:])
 o, log = wait([mk()], labels=("review:claude", "account:token-9"), events=[ev("review:claude", OWNER), ev("account:token-9", OWNER)])
 check("C B3: an account off the allowlist is not sent", o.get("account") == "-", str(o))
-o, log = wait([mk()], files=("pkg/luks2/x.go",), labels=("review:claude", "effort:low", "model:claude-sonnet-5-5"),
-              events=[ev("review:claude", OWNER), ev("effort:low", OWNER), ev("model:claude-sonnet-5-5", OWNER)],
+o, log = wait([mk()], files=("pkg/luks2/x.go",), labels=("review:claude", "effort:low", "model:claude-sonnet-5-6"),
+              events=[ev("review:claude", OWNER), ev("effort:low", OWNER), ev("model:claude-sonnet-5-6", OWNER)],
               routes=dict(ROUTES, claude=dict(ROUTES["claude"], efforts=["low", "high"])))
 check("C B1/B3: a deep path: the deep model at high effort, whatever the labels say",
-      (o.get("model"), o.get("effort")) == ("claude-opus-5-5", "high"), str(o) + log[-300:])
+      (o.get("model"), o.get("effort")) == ("claude-opus-5-6", "high"), str(o) + log[-300:])
 o, log = wait([mk(cause="unavailable")])
 check("C the reviewer account's unavailable marker: the defaults", (o.get("state"), o.get("cause"), o.get("model")) ==
-      ("review", "unavailable", "claude-opus-5-5"), str(o) + log[-300:])
+      ("review", "unavailable", "claude-opus-5-6"), str(o) + log[-300:])
 o, log = wait([mk(), FB | {"id": 2}], extra=crun("o/go-luks2"))
 check("C ruling 1900: Claude is not tried twice on a head (both out, refused and said)",
       o.get("state") == "refused" and "both reviewers are out" in o.get("why", ""), str(o))
@@ -624,7 +623,7 @@ REQ = "".join(l[10:] for l in m.group(1).splitlines(True)) if m else ""
 def request(effort, account):
     with tempfile.TemporaryDirectory() as d:
         env = {**os.environ, "CW": d, "GITHUB_REPOSITORY": "o/r", "PR_NUM": "9", "EVENT_SHA": SHA, "GITHUB_RUN_ID": "1",
-               "GITHUB_RUN_ATTEMPT": "1", "CLAUDE_MODEL": "claude-sonnet-5-5", "CLAUDE_REVIEW_IMAGE": IMG,
+               "GITHUB_RUN_ATTEMPT": "1", "CLAUDE_MODEL": "claude-sonnet-5-6", "CLAUDE_REVIEW_IMAGE": IMG,
                "CLAUDE_EFFORT": effort, "CLAUDE_ACCOUNT": account, "REVIEWER": REV, "ROUND": "2", "BASE_REF": "main",
                "CAUSE": "selected", "RUN_URL": "u"}
         subprocess.run(["bash", "-e", "-c", "nonce=abc\n" + REQ], env=env, check=True)
@@ -633,7 +632,7 @@ def request(effort, account):
 
 q = request("-", "-")
 check("C the request is v1, with no effort or account when the route sets none, and the filing order",
-      q.get("v") == 1 and "effort" not in q and "account" not in q and q.get("model") == "claude-sonnet-5-5"
+      q.get("v") == 1 and "effort" not in q and "account" not in q and q.get("model") == "claude-sonnet-5-6"
       and q.get("file") == {"reviewer": REV, "round": 2, "base_ref": "main", "cause": "selected", "run_url": "u"}, str(q))
 q = request("high", "token-5")
 check("C the request names the effort and the account when the route sets them",
@@ -645,15 +644,15 @@ check("C ruling 1900: no job posts with the reviewer token; the executor files a
 # N1: no variable or label lowers the deep floor. CLAUDE_DEEP_MODEL is a literal; the wait job takes it from the
 # default branch's code-review.yml, so a variable set to a cheaper model reaches no review.
 check("V N1 CLAUDE_DEEP_MODEL is a literal in code-review.yml, as CODEX_DEEP_MODEL is",
-      env_plain("CLAUDE_DEEP_MODEL") == "claude-opus-5-5" and env_plain("CODEX_DEEP_MODEL") != "")
+      env_plain("CLAUDE_DEEP_MODEL") == "claude-opus-5-6" and env_plain("CODEX_DEEP_MODEL") != "")
 check("V N1 neither workflow reads a CLAUDE_DEEP_MODEL variable", "vars.CLAUDE_DEEP_MODEL" not in WF + CLL)
 check("V N1 the wait job reads CLAUDE_DEEP_MODEL from the default branch's code-review.yml",
       re.search(r"for k in [^;]*\bCLAUDE_DEEP_MODEL\b[^;]*; do", WAIT) is not None)
-DEEPL = ("review:claude", "model:claude-sonnet-5-5")
+DEEPL = ("review:claude", "model:claude-sonnet-5-6")
 o, log = wait([mk()], files=("pkg/luks2/x.go",), labels=DEEPL, events=[ev(l, OWNER) for l in DEEPL],
               env={"CLAUDE_DEEP_MODEL": "claude-haiku-4-5"})
-check("V N1 a deep path with CLAUDE_DEEP_MODEL set to a cheaper model in the environment: still claude-opus-5-5 at high",
-      (o.get("state"), o.get("model"), o.get("effort")) == ("review", "claude-opus-5-5", "high"), str(o) + log[-300:])
+check("V N1 a deep path with CLAUDE_DEEP_MODEL set to a cheaper model in the environment: still claude-opus-5-6 at high",
+      (o.get("state"), o.get("model"), o.get("effort")) == ("review", "claude-opus-5-6", "high"), str(o) + log[-300:])
 
 # N2: an edited fallback marker is ignored, and said, by all three readers.
 FBE = FB | {"updated_at": "2026-12-09T01:00:00Z"}
@@ -663,7 +662,7 @@ check("V N2 the route ignores an edited fallback marker and says so in review-st
       o.get("reviewer") == "claude" and b.startswith(NOTE) and "fallback comment 5 was edited" in b, log[-300:] + str(w))
 rc, log, p, notes = norunner(reviewer="codex", comments=[FBE | {"id": 3}], extra=crun("o/go-luks2"))
 check("V N2 norunner ignores an edited fallback marker (no wedge: Claude is dispatched) and says so",
-      rc == 3 and [c["p"] for c in p][-1:] == ["/actions/workflows/code-review-claude.yml/dispatches"]
+      rc == 0 and "WAITING FOR A REVIEW, this is not an approval" in log and [c["p"] for c in p][-1:] == ["/actions/workflows/code-review-claude.yml/dispatches"]
       and notes and "fallback comment 3 was edited" in notes[-1], log[-400:] + str(notes))
 o, log = wait([mk(), FBE | {"id": 2}], labels=("review:claude",), events=[ev("review:claude", OWNER)], extra=crun("o/go-luks2"))
 check("V N2 the wait job ignores an edited fallback marker (Claude reviews) and hands the note to the finish job",
@@ -693,7 +692,7 @@ rc, log, o, w = route_step(["review:claude"], [ev("review:claude", OWNER)], comm
 check("V N3 an unread run: no fallback is read, and the note says the comments are unread",
       o.get("reviewer") == "claude" and "unread" in (json.loads(w[-1]["d"])["body"] if w else ""), log[-300:] + str(w))
 rc, log, p, notes = norunner(reviewer="codex", comments=[FB | {"id": 3, "body": f"<!-- review-fallback head={SHA} to=codex -->\nx"}])
-check("V N3 norunner ignores an unbound fallback marker and says so", rc == 3 and notes and "names no Claude run" in notes[-1]
+check("V N3 norunner ignores an unbound fallback marker and says so", rc == 0 and "WAITING FOR A REVIEW, this is not an approval" in log and notes and "names no Claude run" in notes[-1]
       and [c["p"] for c in p][-1:] == ["/actions/workflows/code-review-claude.yml/dispatches"], log[-300:])
 o, log = wait([mk(), FB | {"id": 2}], labels=("review:claude",), events=[ev("review:claude", OWNER)], extra=crun("o/go-luks2", head_branch="feat"))
 check("V N3 the wait job ignores an unbound fallback marker", o.get("state") == "review" and "fallback comment 2" in o.get("notes", ""), str(o))
@@ -728,7 +727,7 @@ def claude_step(rt, lag_rt=None):
             rc, log, out, calls = run(script, {"POST /v1/review": [200, {"exit": 0, "stdout": "{}"}], **rt},
                                       {"RUNNER_TEMP": d, "CLAUDE_REVIEW_SOCKET": sp, "CLAUDE_REVIEW_IMAGE": IMG, "LAG": lag,
                                        "REVIEWER": REV, "PR_NUM": "9", "EVENT_SHA": SHA, "GH_READ": "t", "GITHUB_REPOSITORY": "o/r",
-                                       "GITHUB_RUN_ID": "1", "GITHUB_RUN_ATTEMPT": "1", "CLAUDE_MODEL": "claude-opus-5-5",
+                                       "GITHUB_RUN_ID": "1", "GITHUB_RUN_ATTEMPT": "1", "CLAUDE_MODEL": "claude-opus-5-6",
                                        "CLAUDE_EFFORT": "high", "CLAUDE_ACCOUNT": "-", "ROUND": "2", "BASE_REF": "main",
                                        "CAUSE": "selected", "RUN_URL": "u", "CLAUDE_EXEC_TIMEOUT": "60"})
         finally:
@@ -741,7 +740,7 @@ def rv(i, login="someone", body="x", sha=SHA):
     return {"id": i, "user": {"login": login}, "commit_id": sha, "state": "COMMENTED", "submitted_at": "2099-01-01T00:00:00Z", "body": body}
 
 
-FILED = rv(1000, REV, f"<!-- claude-review:verdict head={SHA} model=claude-opus-5-5 -->\nVERDICT: APPROVE") | {"state": "APPROVED"}
+FILED = rv(1000, REV, f"<!-- claude-review:verdict head={SHA} model=claude-opus-5-6 -->\nVERDICT: APPROVE") | {"state": "APPROVED"}
 OTHERS = [rv(i) for i in range(100)]
 o, log = claude_step({"GET /pulls/9/reviews?per_page=100": [200, OTHERS], "GET /pulls/9/reviews?per_page=100&page=2": [200, [FILED]]})
 check("V N4 the filed review on the second page of reviews is found (more than 100 reviews)", o.get("verdict") == "APPROVE", str(o) + log[-400:])
@@ -789,8 +788,11 @@ check("V N5 a named run for another head is not re-run", rc == 1 and not any("/r
 rc, log, w = finish({"WAIT_STATE": "unavailable", "WAIT_WHY": "vars.CLAUDE_REVIEW_SOCKET is not set", "CLAUDE_RESULT": "skipped", "CLAUDE_VERDICT": ""})
 check("V N5 a chosen Claude unavailable before the review falls back to Codex (not both out)",
       rc == 0 and [c["p"] for c in w if "/actions/runs/" in c["p"]] == ["/actions/runs/300/rerun"], log[-300:] + str(w))
-rc, log, w = finish({"WAIT_NOTES": "fallback comment 2 was edited after it was posted: ignored", "CLAUDE_VERDICT": "REQUEST_CHANGES"})
+rc, log, w = finish({"WAIT_NOTES": "fallback comment 2 was edited after it was posted: ignored", "CLAUDE_VERDICT": "REQUEST_CHANGES"},
+                    extra={"GET /actions/runs/400/jobs": [200, {"jobs": [{"id": 41, "name": "Code Review (codex)", "conclusion": "success", "labels": ["ubuntu-latest"]}]}]})
 st = [json.loads(c["d"])["body"] for c in w if c["d"] and json.loads(c["d"])["body"].startswith("<!-- review-status:claude -->")]
+check("V N2 a change request re-runs the gate that waited (#437), nothing else",
+      [c["p"] for c in w if "/actions/" in c["p"]] == ["/actions/jobs/41/rerun"], log[-300:] + str(w))
 check("V N2 the finish job says the ignored fallback markers in review-status:claude", rc == 0 and st and "was edited" in st[0], log[-300:] + str(w))
 o, log = wait([mk(run="300")], env={"CLAUDE_REVIEW_SOCKET": ""})
 check("V N5 the wait job hands the finish job the cause and the round's run on every state",
@@ -798,7 +800,7 @@ check("V N5 the wait job hands the finish job the cause and the round's run on e
 rc, log, p, _ = norunner(files=("cmd/main.go",))
 check("V N5 norunner's marker names the run that carried the round", f"reviewer=claude run=500 -->" in marker(p), marker(p))
 
-# ---- X: no silent failure (ruling 1900) -------------------------------------------------
+# ---- X: no silent failure -------------------------------------------------
 # Every way the Claude route ends without a review leaves the one status comment: norunner's fail() posts
 # <!-- review-status:claude -->, the wait job's stop/refuse/unavailable reach the finish job's note, report or
 # fallback comment, and the route's notes post <!-- review-status:route -->.
@@ -931,12 +933,12 @@ def from_vars(keys, expr="${{{{ vars.{k} }}}}"):
 VARS = {"VARS_TRUSTED_AUTHORS": LIT["TRUSTED_AUTHORS"], "VARS_REVIEW_LABELERS": LIT["REVIEW_LABELERS"]}
 o, log = wait([mk()], labels=LABS, events=EVS, extra=from_vars(LIT), env=VARS)
 check("T both lists from their variables: the route is recomputed as from the literals",
-      (o.get("state"), o.get("model"), o.get("effort"), o.get("account")) == ("review", "claude-sonnet-5-5", "high", "token-5"),
+      (o.get("state"), o.get("model"), o.get("effort"), o.get("account")) == ("review", "claude-sonnet-5-6", "high", "token-5"),
       str(o) + log[-400:])
 o, log = wait([mk()], labels=LABS, events=EVS, extra=from_vars(["REVIEW_LABELERS"]),
               env={"VARS_REVIEW_LABELERS": f"{MALLORY}:1:User", "REVIEW_DEFAULT": "claude"})
 check("T the variable is the list the route reads: a labeller only the literal named is not trusted",
-      o.get("state") == "review" and o.get("model") == "claude-opus-5-5" and o.get("account") == "-", str(o) + log[-400:])
+      o.get("state") == "review" and o.get("model") == "claude-opus-5-6" and o.get("account") == "-", str(o) + log[-400:])
 o, log = wait([mk()], labels=LABS, events=EVS, extra=from_vars(["REVIEW_LABELERS"]),
               env={"VARS_REVIEW_LABELERS": f"{MALLORY}:1:User"})
 check("T ... and with REVIEW_DEFAULT unset the untrusted review:claude label starts no Claude round",
@@ -1017,8 +1019,9 @@ def e_jobs(ctx):
     return ran
 
 
-ROUND = [("ready_for_review", ""), ("synchronize", ""), ("labeled", "code-review"), ("unlabeled", "needs-owner")]
-OTHER = [("opened", ""), ("reopened", ""), ("labeled", "task:ready"), ("labeled", "effort:high"), ("labeled", "model:x"),
+# v5.26.0: an open and a reopen too.
+ROUND = [("opened", ""), ("reopened", ""), ("ready_for_review", ""), ("synchronize", ""), ("labeled", "code-review"), ("unlabeled", "needs-owner")]
+OTHER = [("labeled", "task:ready"), ("labeled", "effort:high"), ("labeled", "model:x"),
          ("labeled", "agent:opencode"), ("labeled", "ci:full"), ("labeled", "needs-owner"), ("unlabeled", "code-review"),
          ("unlabeled", "task:in-progress"), ("unlabeled", "ci:full")]
 for a, l in ROUND:
@@ -1064,7 +1067,7 @@ check("W the GPU review stays advisory: its job needs the route, and nothing rea
 check("W the runner job's one write scope is pull-requests: write, for the route step's notice (v5.20.2)",
       RUNNER.split("outputs:", 1)[0].count(": write") == 1 and "issues: write" not in RUNNER)
 size = len(WF.encode())
-# The handbook's template is held to 450,000 bytes so that a repository's local
+# The central template is held to 450,000 bytes so that a repository's local
 # lines fit under the 480,000-byte ceiling (workflow-size-tests.py). A
 # repository's copy already carries those lines, so it is held to the ceiling.
 if HANDBOOK:

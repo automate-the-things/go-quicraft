@@ -21,7 +21,7 @@ R  The opencode log tail and error text are redacted of the model endpoint.
 H  The post-time holds: retarget, needs-owner, task:in-progress.
 P  An APPROVE whose body names a P0 or P1 is refused.
 K  review-opencode's concurrency group: one review per PR and head.
-X  The ruling: Codex reviews a head the local model approved; while Codex
+X  Codex reviews a head the local model approved; while Codex
    is unavailable the fallback approval stands.
 
 Expressions are evaluated by the v5.12.10 tests' evaluator (loaded through
@@ -118,7 +118,7 @@ def ctx(server=GH, fork=False, result="success", agent="codex", ran="true", unav
                        "event": {"action": "synchronize", "pull_request": pr}},
             "vars": {"CODEX_REVIEWER": "review-codex[bot]", "OLLAMA_URL": "http://ollama.example:11434",
                      "REVIEW_GPU": "on"},  # v5.16.2: the switch on
-            # v5.20.0 (ruling 1900): the route's gpu output, the only switch.
+            # v5.20.0: the route's gpu output, the only switch.
             "needs": {"runner": {"result": "success", "outputs": {"gpu": "true"}}, "review": {"result": result, "outputs": {
                 "agent": agent, "model": "m", "codex_ran": ran, "codex_unavailable": unavailable, "round": "1"}}}}
 
@@ -127,7 +127,7 @@ def V517(src):
     """v5.17.0 moved the fallback out of review-opencode: the GPU reviews
     first and code-review-claude.yml files the fallback verdict. Sections C, E,
     T, P, Z and H are superseded by code-review-v5170-tests.py (Z's size
-    refusal is removed by the owner order) and apply only below it."""
+    refusal is removed) and apply only below it."""
     return re.match(r"# code-review-template: v5\.(1[7-9]|[2-9]\d)\.\d+ ", src) is not None
 
 
@@ -304,8 +304,12 @@ def section_v(src):
     check("\n# v5.15.0 (" in head and head.find("\n# v5.15.0 (") < head.find("\n# v5.14.8 ("),
           "V2 the v5.15.0 changelog entry comes before v5.14.8's")
     entry = head[head.find("\n# v5.15.0 ("):head.find("\n# v5.14.8 (")]
-    check("OLLAMA_URL" in entry and "code-review-v5150-tests.py" in entry,
-          "V3 the entry names the OLLAMA_URL choice and this test file")
+    # The central template names this suite in the entry. A repository's
+    # copy may trim that pointer line (go-luks2); its entry still names the OLLAMA_URL choice.
+    template = WORKFLOW.resolve() == (HERE.parent / "code-review.yml").resolve() and \
+        HERE.parent.parts[-3:] == ("software", "templates", "github-actions")
+    check("OLLAMA_URL" in entry and ("code-review-v5150-tests.py" in entry or not template),
+          "V3 the entry names the OLLAMA_URL choice" + (" and this test file" if template else " (a repository's copy)"))
     check(re.search(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", src) is None, "V4 the workflow holds no IP address")
     check(re.search(r"\bCA\b", entry) is None, "V5 the entry says Tenant Agent, never the abbreviation")
 
