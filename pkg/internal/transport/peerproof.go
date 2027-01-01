@@ -113,10 +113,11 @@ var (
 	errPeerProofTrailing = errors.New("transport: bytes after the last peer proof frame")
 )
 
-// peerFramingError marks err as the fault of bytes that arrived: a frame that
-// was read as far as its fault, or bytes where the exchange has none. It
-// stands whatever becomes of the connection afterwards, unlike an input or
-// output error, which the end of the connection can be the cause of.
+// peerFramingError marks err as the fault of what the peer sent: a frame that
+// was read as far as its fault, one the peer ended its stream inside, or bytes
+// where the exchange has none. It stands whatever becomes of the connection
+// afterwards, unlike an input or output error, which the end of the connection
+// can be the cause of.
 type peerFramingError struct{ err error }
 
 func (e *peerFramingError) Error() string { return e.err.Error() }
@@ -232,14 +233,19 @@ const peerFrameScratch = 1024
 // payload must start with version and carry at least one more byte. The
 // length is checked before the payload is read, and memory is taken for the
 // bytes that arrived, never beyond that length, so a peer that only declares
-// a length makes this end allocate nothing for it. A frame refused for what it
-// holds is a *peerFramingError; one that did not arrive whole is not.
+// a length makes this end allocate nothing for it.
+//
+// A frame refused for what it holds is a *peerFramingError, and so is one the
+// peer ended its stream inside (io.ErrUnexpectedEOF). One that did not arrive
+// whole for another reason, the end of the connection for one, is not. Nor is a
+// stream that ended before the first byte of the frame (io.EOF): no frame was
+// begun, and a host without a hook that is stopping ends the stream so.
 func readPeerFrame(r io.Reader, w WireWindow, version byte, limit uint32) ([]byte, error) {
 	// scratch takes the header and then each piece of the payload.
 	var scratch [peerFrameScratch]byte
 	header := scratch[:FrameHeaderSize]
 	if _, err := io.ReadFull(r, header); err != nil {
-		return nil, fmt.Errorf("%w: read peer proof frame header: %w", errPeerProofMissing, err)
+		return nil, peerFrameCut("header", err)
 	}
 	if header[0] != MagicByte0 || header[1] != MagicByte1 {
 		return nil, peerFramingErrorf("read peer proof frame: %w", ErrInvalidMagic)
@@ -264,10 +270,11 @@ func readPeerFrame(r io.Reader, w WireWindow, version byte, limit uint32) ([]byt
 	for size := int(length); len(payload) < size; {
 		piece := scratch[:min(len(scratch), size-len(payload))]
 		if _, err := io.ReadFull(r, piece); err != nil {
-			if len(payload) > 0 && errors.Is(err, io.EOF) {
+			if errors.Is(err, io.EOF) {
+				// The stream ended between two pieces, still inside the frame.
 				err = io.ErrUnexpectedEOF
 			}
-			return nil, fmt.Errorf("%w: read peer proof frame payload: %w", errPeerProofMissing, err)
+			return nil, peerFrameCut("payload", err)
 		}
 		if need := len(payload) + len(piece); need > cap(payload) {
 			grown := make([]byte, len(payload), min(max(need, 2*cap(payload)), size))
@@ -284,6 +291,17 @@ func readPeerFrame(r io.Reader, w WireWindow, version byte, limit uint32) ([]byt
 		return nil, peerFramingErrorf("%w: peer proof frame carries an empty proof", errPeerProofMissing)
 	}
 	return payload[1:], nil
+}
+
+// peerFrameCut returns the error of readPeerFrame for a frame whose part, its
+// header or its payload, did not arrive whole because its read failed with err:
+// a *peerFramingError when the peer ended its stream inside the frame.
+func peerFrameCut(part string, err error) error {
+	err = fmt.Errorf("%w: read peer proof frame %s: %w", errPeerProofMissing, part, err)
+	if errors.Is(err, io.ErrUnexpectedEOF) {
+		return &peerFramingError{err: err}
+	}
+	return err
 }
 
 // readPeerStreamEnd reads the end of the proof stream from r. A byte after the
@@ -613,7 +631,10 @@ const peerProofLostGrace = 100 * time.Millisecond
 // because conn itself ended, or nil when the failure stands as a refusal.
 // Only a failure to receive the proof, or to finish in time, can be a lost
 // connection: a proof that arrived and was refused, a malformed or foreign
-// frame, and a failure of this side's own hook stay refusals. The decision is
+// frame, a frame the peer ended its stream inside, and a failure of this side's
+// own hook stay refusals. A stream that ended before a frame began says nothing
+// about why, so there the connection decides, as for a read that failed with
+// the connection. The decision is
 // made by conn.Context's cause, never by an error's text, and a close by the
 // peer carrying QUICErrPeerProof is the peer refusing this host, which stays
 // a refusal too.
