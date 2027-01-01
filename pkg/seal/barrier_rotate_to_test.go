@@ -593,6 +593,102 @@ func TestRotateTo_LiveReloadOfTheOwnState(t *testing.T) {
 	}
 }
 
+// A sealed root key that records no algorithm stays HKDFV2, which means one AEAD
+// for every epoch. RotateTo with another one is refused before it changes
+// anything, until the algorithm is recorded; the rotations that keep the AEAD go
+// on.
+func TestRotateTo_UnrecordedAlgorithmIsRefused(t *testing.T) {
+	ctx := context.Background()
+	current, s, first := sealedUnder(t, AlgAES128GCM, []byte("the first"))
+	current.Algorithm = 0
+	p, provider := &recordingPersister{}, &recordingAEADProvider{}
+	cfg := DefaultBarrierConfig(1)
+	cfg.Algorithm = AlgAES128GCM
+	cfg.StatePersister = p.persist
+	cfg.AEADProvider = provider
+	b := restartBudgetRestore(ctx, t, cfg, earlierForm(t, s, 1, current), s)
+	frames := map[string][]byte{"the first": first}
+	write := func(text string, want SymmetricAlgorithm) {
+		t.Helper()
+		frames[text], _ = mustRoundTrip(t, b, []byte(text))
+		checkHeaderAlgorithm(t, frames[text], want)
+	}
+	readAll := func(b *Barrier) {
+		t.Helper()
+		for text, ct := range frames {
+			mustDecrypt(t, b, ct, []byte(text))
+		}
+	}
+	checkRefused := func(when string) {
+		t.Helper()
+		epoch, state := b.CurrentEpoch(), mustJSON(t, b.SealedRootKeyData())
+		_, persists := p.snapshot()
+		derived, count := provider.callCount(), b.InvocationCounter().Count()
+		for _, tc := range usableAlgorithms(t) {
+			if tc.alg == AlgAES128GCM {
+				continue
+			}
+			if got, err := b.RotateTo(ctx, tc.name); got != 0 || !errors.Is(err, ErrInvalidSealedParameters) {
+				t.Fatalf("RotateTo(%s) %s = %d, %v, want 0 and ErrInvalidSealedParameters", tc.name, when, got, err)
+			}
+		}
+		if got := provider.callCount(); got != derived {
+			t.Fatalf("the refused RotateTo %s derived %d keys", when, got-derived)
+		}
+		if _, got := p.snapshot(); got != persists {
+			t.Fatalf("the refused RotateTo %s persisted %d states", when, got-persists)
+		}
+		if b.CurrentEpoch() != epoch || mustJSON(t, b.SealedRootKeyData()) != state {
+			t.Fatalf("the refused RotateTo %s changed the state of epoch %d", when, epoch)
+		}
+		if got := b.InvocationCounter().Count(); got != count {
+			t.Fatalf("%d invocations after the refused RotateTo %s, want %d", got, when, count)
+		}
+		checkAlgorithm(t, b, when, AlgAES128GCM)
+		checkConfigured(t, b, when, AlgAES128GCM)
+		readAll(b)
+	}
+
+	// The rotation Unseal makes was not refused: it opened this epoch.
+	if got := b.CurrentEpoch(); got != current.Epoch+1 {
+		t.Fatalf("Unseal left epoch %d, want it to open epoch %d", got, current.Epoch+1)
+	}
+	write("before the refusal", AlgAES128GCM)
+	checkRefused("after Unseal")
+	write("after the refusal", AlgAES128GCM)
+
+	if _, err := b.Rotate(ctx); err != nil {
+		t.Fatalf("Rotate: %v", err)
+	}
+	checkOwnState(t, b, p, "after Rotate")
+	checkEarlierForm(t, "after Rotate", b.SealedRootKeyData(), 0)
+	mustRotateTo(t, b, AlgAES128GCM)
+	checkOwnState(t, b, p, "after RotateTo with the current name")
+	checkEarlierForm(t, "after RotateTo with the current name", b.SealedRootKeyData(), 0)
+	write("after the rotations", AlgAES128GCM)
+	checkRefused("after the rotations")
+
+	// The frame written before this barrier was made is readable, so the
+	// configured algorithm is the right one and may be recorded.
+	recorded := b.SealedRootKeyData()
+	recorded.Algorithm = b.Algorithm()
+	if err := b.StampSealedStateMAC(ctx, recorded); err != nil {
+		t.Fatalf("StampSealedStateMAC: %v", err)
+	}
+	if err := b.SetSealedRootKey(recorded); err != nil {
+		t.Fatalf("SetSealedRootKey with the algorithm recorded: %v", err)
+	}
+	checkEarlierForm(t, "the recorded state", b.SealedRootKeyData(), AlgAES128GCM)
+	epoch := mustRotateTo(t, b, AlgAES256GCM)
+	checkOwnState(t, b, p, "after RotateTo")
+	persisted, _ := p.snapshot()
+	checkRecord(t, "after RotateTo", persisted, defaultRecord(defaultEpoch(1, AlgAES128GCM), defaultEpoch(epoch, AlgAES256GCM)))
+	checkConfigured(t, b, "after RotateTo", AlgAES256GCM)
+	write("under the new one", AlgAES256GCM)
+	readAll(b)
+	readAll(restartBudgetRestore(ctx, t, testBarrierConfig(1), persisted, s))
+}
+
 // TestRotateTo_HookErrorKeepsTheNewEpoch checks that the error of the verified
 // epoch hook comes with the new epoch, which stands with its AEAD.
 func TestRotateTo_HookErrorKeepsTheNewEpoch(t *testing.T) {
