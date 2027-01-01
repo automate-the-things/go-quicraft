@@ -146,7 +146,7 @@ func mixedBarrier(t *testing.T, provider AEADProvider, plaintext []byte) (*Barri
 func TestParameters_EachEpochHasItsOwn(t *testing.T) {
 	ctx := context.Background()
 	old := []byte("written in epoch 1")
-	b, p, _, ct := mixedBarrier(t, nil, old)
+	b, p, s, ct := mixedBarrier(t, nil, old)
 	mustDecrypt(t, b, ct, old)
 	second, _ := mustRoundTrip(t, b, []byte("written in epoch 2"))
 	checkHeaderAlgorithm(t, second, AlgAES256GCM)
@@ -165,6 +165,17 @@ func TestParameters_EachEpochHasItsOwn(t *testing.T) {
 	persisted, _ = p.snapshot()
 	checkRecord(t, "after the purge of epoch 1", persisted, defaultRecord(defaultEpoch(2, AlgAES256GCM)))
 	mustDecrypt(t, b, second, []byte("written in epoch 2"))
+
+	// A barrier that only knows the one entry reads what the mixed one wrote, so
+	// epoch 2 had the key and the cipher its own entry names.
+	reopened := MustNewBarrier(testBarrierConfig(1))
+	if err := reopened.SetSealedRootKey(persisted); err != nil {
+		t.Fatalf("SetSealedRootKey: %v", err)
+	}
+	if err := reopened.Unseal(ctx, s, Credentials{}); err != nil {
+		t.Fatalf("Unseal: %v", err)
+	}
+	mustDecrypt(t, reopened, second, []byte("written in epoch 2"))
 }
 
 // TestParameters_PurgeKeepsWhatAnEpochUses checks the entries that stay for

@@ -170,13 +170,9 @@ func recordedParameters(s *SealedRootKey) (*sealAlgorithms, error) {
 	if err != nil {
 		return nil, err
 	}
-	for i := 1; i < len(a.epochs); i++ {
-		if a.epochs[i].From <= a.epochs[i-1].From {
-			return nil, ErrInvalidSealedParameters
-		}
-	}
 	// forEpochs drops an entry that covers no known epoch and one that repeats
-	// its neighbour, so a record that has either gets shorter.
+	// its neighbour, so a record that has either gets shorter. An entry not below
+	// the next one covers none, so the entries left are in ascending order.
 	if a.epochs[0].From > slices.Min(s.KnownEpochs) ||
 		len(a.forEpochs(s.KnownEpochs).epochs) != len(a.epochs) ||
 		a.epochs[len(a.epochs)-1].alg != s.Algorithm {
