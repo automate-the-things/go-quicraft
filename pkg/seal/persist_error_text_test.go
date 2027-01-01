@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"runtime"
 	"runtime/debug"
 	"slices"
 	"strings"
@@ -502,9 +503,223 @@ func TestDisabledLevelCallsNoMethodOfTheError(t *testing.T) {
 	}
 	b := MustNewBarrier(DefaultBarrierConfig(1))
 	callWithHandler(t, slog.DiscardHandler, func() (uint64, error) {
-		b.writeValueRecord(slog.LevelError, &typedError{}, func(any) { t.Error("a record of a disabled level was written") })
+		b.writeValueRecord(slog.LevelError, &typedError{}, func(logFunc, any) { t.Error("a record of a disabled level was written") })
 		return 0, nil
 	})
+}
+
+// firstAskedHandler admits a record of level only at the first question for that
+// level, and keeps the records of the level it is given. Other levels are off.
+type firstAskedHandler struct {
+	level slog.Level
+
+	mu      sync.Mutex
+	asked   int
+	records []slog.Record
+}
+
+func (h *firstAskedHandler) Enabled(_ context.Context, level slog.Level) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if level != h.level {
+		return false
+	}
+	h.asked++
+	return h.asked == 1
+}
+
+func (h *firstAskedHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *firstAskedHandler) WithGroup(string) slog.Handler      { return h }
+
+func (h *firstAskedHandler) Handle(_ context.Context, r slog.Record) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.records = append(h.records, r)
+	return nil
+}
+
+// wantOne checks that h was asked once and got one record, that the record has
+// the level of h and message, and that source, a function of this package, is
+// its source position.
+func (h *firstAskedHandler) wantOne(t *testing.T, message, source string) {
+	t.Helper()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.asked != 1 || len(h.records) != 1 {
+		t.Fatalf("the handler was asked %d time(s) and got %d record(s), want 1 and 1", h.asked, len(h.records))
+	}
+	r := h.records[0]
+	if r.Level != h.level || !strings.Contains(r.Message, message) || r.Time.IsZero() {
+		t.Errorf("the record is %q of level %v at %v, want %q of level %v with a time", r.Message, r.Level, r.Time, message, h.level)
+	}
+	frame, _ := runtime.CallersFrames([]uintptr{r.PC}).Next()
+	if !strings.Contains(frame.Function, "/pkg/seal."+source) {
+		t.Errorf("the source of the record is %s, want %s", frame.Function, source)
+	}
+}
+
+// TestHandlerIsAskedOncePerRecord pins that a record that holds an error value
+// reaches a handler that admits only the first question for its level, and that
+// its source position is the function that logs.
+func TestHandlerIsAskedOncePerRecord(t *testing.T) {
+	wants := map[string]struct {
+		level  slog.Level
+		source string
+	}{
+		"backoff":    {slog.LevelWarn, "(*Barrier).persistBackoffState.func"},
+		"superseded": {slog.LevelError, "(*Barrier).supersedeLocked.func"},
+		"release":    {slog.LevelWarn, "warnSealedRelease"},
+	}
+	for i, c := range valueRecords {
+		t.Run(c.name, func(t *testing.T) {
+			want, ok := wants[c.name]
+			if !ok {
+				t.Fatal("no level and source for this record")
+			}
+			h := &firstAskedHandler{level: want.level}
+			callForValue(t, i, h, func(*Barrier) error { return errReleaseRefused }, func() {})
+			h.wantOne(t, c.message, want.source)
+		})
+	}
+}
+
+// openingSealed is a sealed key whose opened buffers fail their release with err
+// after it is done.
+type openingSealed struct {
+	enclave.Sealed
+	err error
+}
+
+func (o openingSealed) Open(ctx context.Context) (enclave.ByteAccess, error) {
+	buf, err := o.Sealed.Open(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return refusingBufferWith{buf, o.err}, nil
+}
+
+type refusingBufferWith struct {
+	enclave.ByteAccess
+	err error
+}
+
+func (r refusingBufferWith) Destroy() error {
+	if err := r.ByteAccess.Destroy(); err != nil {
+		return err
+	}
+	return r.err
+}
+
+// TestRootKeyReleaseWarningTakesTheTurn pins that a RootKey and a
+// PurgeEpochsBefore whose opened root key was refused its release with the same
+// error do not run the LogValue method of that error at once, whichever of them
+// logs first, and that RootKey does not wait for the log handler. Under -race
+// the write in heldValue.LogValue reports two calls that overlap.
+func TestRootKeyReleaseWarningTakesTheTurn(t *testing.T) {
+	ctx := context.Background()
+	for _, rootKeyFirst := range []bool{true, false} {
+		t.Run(fmt.Sprintf("root key first=%t", rootKeyFirst), func(t *testing.T) {
+			s := testStrategy(t)
+			t.Cleanup(func() { _ = s.Close() })
+			b, _, _ := (&reloadStore{}).twoClaims(t, s)
+			if _, err := b.Rotate(ctx); err != nil {
+				t.Fatalf("Rotate: %v", err)
+			}
+			value := &heldValue{entered: make(chan struct{}, 2), release: make(chan struct{})}
+			release := sync.OnceFunc(func() { close(value.release) })
+			defer release()
+			b.rootKey = openingSealed{b.rootKey, value}
+			persisted := make(chan struct{}, 1)
+			b.config.StatePersister = func(*SealedRootKey) error {
+				persisted <- struct{}{}
+				return nil
+			}
+
+			var logs bytes.Buffer
+			out := callWithHandler(t, slog.NewTextHandler(&logs, nil), func() (uint64, error) {
+				wait := func(ch <-chan struct{}, what string) error {
+					select {
+					case <-ch:
+						return nil
+					case <-time.After(5 * time.Second):
+						return errors.New(what)
+					}
+				}
+				entered := func() error { return wait(value.entered, "the first record did not ask for the logged form") }
+				// rootKey returns while the log handler is held.
+				rootKey := func() error {
+					ended := make(chan struct{})
+					var err error
+					go func() {
+						defer close(ended)
+						_, err = b.RootKey(ctx)
+					}()
+					if werr := wait(ended, "RootKey waited for the log handler"); werr != nil {
+						return werr
+					}
+					return err
+				}
+				purged := make(chan error, 1)
+				purge := func() error {
+					go func() {
+						_, err := b.PurgeEpochsBefore(ctx, 2)
+						purged <- err
+					}()
+					return wait(persisted, "PurgeEpochsBefore did not persist its state")
+				}
+
+				steps := []func() error{rootKey, entered, purge}
+				if !rootKeyFirst {
+					steps = []func() error{purge, entered, rootKey}
+				}
+				for _, step := range steps {
+					if err := step(); err != nil {
+						return 0, err
+					}
+				}
+				select {
+				case <-value.entered:
+					return 0, errors.New("two records asked for the logged form at once")
+				case <-time.After(50 * time.Millisecond):
+				}
+				release()
+				select {
+				case err := <-purged:
+					return 0, err
+				case <-time.After(5 * time.Second):
+					return 0, errors.New("PurgeEpochsBefore did not end")
+				}
+			})
+			if out != (rotateOutcome{}) {
+				t.Fatalf("the calls ended with %+v, want a plain return", out)
+			}
+			want := `msg="quicraft/seal: locked memory release was refused or ran without a wipe" enclave="root key" error="the text for logs"`
+			if got := strings.Count(logs.String(), want); got != 2 {
+				t.Errorf("%d record(s) hold the logged form, want 2; logs:\n%s", got, logs.String())
+			}
+			if value.calls != 2 {
+				t.Errorf("LogValue ran %d time(s), want 2", value.calls)
+			}
+		})
+	}
+}
+
+// TestRootKeyReleaseWarningAsksOnce pins level, source and the single question
+// to the handler for the warning of RootKey.
+func TestRootKeyReleaseWarningAsksOnce(t *testing.T) {
+	s := testStrategy(t)
+	t.Cleanup(func() { _ = s.Close() })
+	b, _, _ := (&reloadStore{}).twoClaims(t, s)
+	b.rootKey = openingSealed{b.rootKey, errReleaseRefused}
+	h := &firstAskedHandler{level: slog.LevelWarn}
+	out := callWithHandler(t, h, func() (uint64, error) {
+		_, err := b.RootKey(context.Background())
+		return 0, err
+	})
+	if out != (rotateOutcome{}) {
+		t.Fatalf("RootKey ended with %+v, want a plain return", out)
+	}
+	h.wantOne(t, "locked memory release was refused", "warnEnclaveRelease")
 }
 
 // heldValue is an error whose LogValue method announces itself on entered, waits
@@ -628,8 +843,7 @@ func TestNilStatePersistErrorIsReturnedUnchanged(t *testing.T) {
 			var none *StatePersistError
 			b.rootKey = failingOpenSealed{Sealed: b.rootKey, opens: &opens, err: none}
 			err := call(b)
-			got := &StatePersistError{}
-			if err == nil || !errors.As(err, &got) || got != nil || opens != 1 {
+			if err != error(none) || opens != 1 {
 				t.Fatalf("the call returned a %T after %d open(s), want the nil *StatePersistError of the provider after 1", err, opens)
 			}
 		})
