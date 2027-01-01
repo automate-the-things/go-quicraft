@@ -480,8 +480,10 @@ func (s *noopSender) SendSnapshot(_ proto.Message) {}
 var _ engine.MessageSender = (*noopSender)(nil)
 
 // snapshotChunkSize is the byte size of each chunk when splitting a
-// snapshot file for transport. Matches dragonboat's default of 2MB.
-const snapshotChunkSize = 2 * 1024 * 1024
+// snapshot file for transport, unless a send rate asks for smaller ones
+// (transport.QUICTransport.SnapshotSendChunkSize). Matches dragonboat's
+// default of 2MB.
+const snapshotChunkSize = config.MaxSnapshotSendChunkSize
 
 // maxSnapshotFrameLen bounds a single encrypted snapshot frame read during
 // send/export decryption. Frames are written by the engine at a 64 KiB
@@ -1246,38 +1248,13 @@ func (s *transportSender) doSendSnapshot(msg proto.Message, src *verifiedSnapsho
 	// Stream snapshot chunks directly to the transport. The producer reads
 	// one chunk at a time from the open file, and SendSnapshotStreaming
 	// writes it to the wire immediately, so at most one chunk
-	// (snapshotChunkSize = 2MB) is held in memory at any point rather than
-	// the entire snapshot file.
-	snap := &msg.Snapshot
-	fileSize := snap.FileSize
-	var chunkCount uint64
-	if snap.Filepath == "" || fileSize == 0 {
-		chunkCount = 1
-	} else {
-		chunkCount = (fileSize-1)/snapshotChunkSize + 1
-	}
-
-	meta := transport.SnapshotHeader{
-		ShardID:    msg.ShardID,
-		ReplicaID:  msg.To,
-		Index:      snap.Index,
-		Term:       snap.Term,
-		ChunkCount: chunkCount,
-		Epoch:      snap.Epoch,
-		From:       msg.From,
-	}
-
-	producer := func(emit func(proto.SnapshotChunk) error) error {
-		// A snapshot with no data file is the one metadata-only transfer.
-		if snap.Filepath == "" {
-			return emit(emptySnapshotChunk(msg, snap))
-		}
-		// For a plaintext artifact source IS src, so the check runs over the
-		// bytes being streamed. For a decrypted one it was already made, and
-		// repeating it before the last chunk costs a comparison.
-		return streamSnapshotChunks(source, msg, emit, src.Verify)
-	}
-
+	// (at most 2MB) is held in memory at any point rather than the entire
+	// snapshot file.
+	//
+	// For a plaintext artifact source IS src, so the check src.Verify makes
+	// runs over the bytes being streamed. For a decrypted one it was already
+	// made, and repeating it before the last chunk costs a comparison.
+	meta, producer := outboundSnapshot(source, msg, uint64(s.transport.SnapshotSendChunkSize()), src.Verify)
 	if err := s.transport.SendSnapshotStreaming(meta, producer); err != nil {
 		s.logger.Warn("snapshot send failed",
 			"shard", msg.ShardID,
@@ -1559,6 +1536,44 @@ func (s *transportSender) notifySnapshotStatus(shardID, localReplicaID, targetRe
 	}
 }
 
+// snapshotChunkCount is how many chunks of chunkSize data bytes carry fileSize
+// bytes. A snapshot with no data is one empty chunk.
+func snapshotChunkCount(fileSize, chunkSize uint64) uint64 {
+	if fileSize == 0 {
+		return 1
+	}
+	return (fileSize-1)/chunkSize + 1
+}
+
+// outboundSnapshot returns the stream header and the chunk producer of the
+// transfer msg asks for, both for the same chunkSize, so the count the header
+// declares is the count sent. source is read and verify called as
+// streamSnapshotChunks does; neither is used for a snapshot with no data file.
+func outboundSnapshot(
+	source snapshotFile, msg proto.Message, chunkSize uint64, verify func() error,
+) (transport.SnapshotHeader, transport.SnapshotChunkProducer) {
+	snap := &msg.Snapshot
+	header := transport.SnapshotHeader{
+		ShardID:    msg.ShardID,
+		ReplicaID:  msg.To,
+		Index:      snap.Index,
+		Term:       snap.Term,
+		ChunkCount: 1,
+		Epoch:      snap.Epoch,
+		From:       msg.From,
+	}
+	// A snapshot with no data file is the one metadata-only transfer.
+	if snap.Filepath == "" {
+		return header, func(emit func(proto.SnapshotChunk) error) error {
+			return emit(emptySnapshotChunk(msg, snap))
+		}
+	}
+	header.ChunkCount = snapshotChunkCount(snap.FileSize, chunkSize)
+	return header, func(emit func(proto.SnapshotChunk) error) error {
+		return streamSnapshotChunksOf(chunkSize, source, msg, emit, verify)
+	}
+}
+
 // emptySnapshotChunk builds the single metadata-only chunk that represents a
 // snapshot with no data: a witness snapshot (no Filepath) or a data file that
 // is genuinely zero bytes.
@@ -1653,8 +1668,14 @@ func forEachSnapshotChunk(fsys snapshotFS, msg proto.Message, emit func(proto.Sn
 	return nil
 }
 
-// streamSnapshotChunks streams an ALREADY-OPEN snapshot data file as chunks,
-// after verifying that its size is the one msg declares. Only one chunk's
+// streamSnapshotChunks is streamSnapshotChunksOf with the largest chunk size,
+// the one of a host that sends snapshots with no rate set.
+func streamSnapshotChunks(f snapshotFile, msg proto.Message, emit func(proto.SnapshotChunk) error, verify func() error) error {
+	return streamSnapshotChunksOf(snapshotChunkSize, f, msg, emit, verify)
+}
+
+// streamSnapshotChunksOf streams an ALREADY-OPEN snapshot data file as chunks
+// of chunkSize data bytes, after verifying that its size is the one msg declares. Only one chunk's
 // worth of data is held in memory at a time, avoiding OOM on large snapshots
 // (up to DefaultMaxSnapshotSize = 4GB).
 //
@@ -1668,7 +1689,9 @@ func forEachSnapshotChunk(fsys snapshotFS, msg proto.Message, emit func(proto.Sn
 // send that fails here delivers nothing the follower can install — which is
 // what lets the integrity check ride along with the one read the stream makes
 // instead of costing a second pass over the file.
-func streamSnapshotChunks(f snapshotFile, msg proto.Message, emit func(proto.SnapshotChunk) error, verify func() error) error {
+func streamSnapshotChunksOf(
+	chunkSize uint64, f snapshotFile, msg proto.Message, emit func(proto.SnapshotChunk) error, verify func() error,
+) error {
 	snap := &msg.Snapshot
 	filePath := snap.Filepath
 	fileSize := snap.FileSize
@@ -1701,14 +1724,10 @@ func streamSnapshotChunks(f snapshotFile, msg proto.Message, emit func(proto.Sna
 		return emit(emptySnapshotChunk(msg, snap))
 	}
 
-	chunkCount := (fileSize-1)/snapshotChunkSize + 1
+	chunkCount := snapshotChunkCount(fileSize, chunkSize)
 
 	for i := uint64(0); i < chunkCount; i++ {
-		remaining := fileSize - i*snapshotChunkSize
-		chunkLen := uint64(snapshotChunkSize)
-		if remaining < chunkLen {
-			chunkLen = remaining
-		}
+		chunkLen := min(chunkSize, fileSize-i*chunkSize)
 		chunkData := make([]byte, chunkLen)
 		if _, err := io.ReadFull(f, chunkData); err != nil {
 			return &SnapshotSendError{
