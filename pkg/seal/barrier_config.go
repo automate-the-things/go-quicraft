@@ -105,6 +105,11 @@ type BarrierConfig struct {
 	// write derives the key of the state MAC with it. An epoch that exists keeps
 	// the derivation SealedRootKey.Parameters names for it, so a sealed root key
 	// that records another name loads and its data stays readable.
+	//
+	// It has no effect while the sealed root key keeps the HKDFV2 form, which has
+	// no place for the name: without a StatePersister, without a recorded
+	// Algorithm, with a strategy that encrypts for the barrier, and in the marker
+	// of StrategyNone. Once the form is HKDFV3 it is used from the next epoch on.
 	KDF string
 
 	// MAC names the MAC of SealedRootKey.StateMAC: "HMAC-SHA-256",
@@ -114,6 +119,9 @@ type BarrierConfig struct {
 	// A set name is used from the next time the barrier writes the sealed root
 	// key. With a StatePersister that is the next Unseal. A sealed root key that
 	// records another name loads and is verified with that one.
+	//
+	// It has no effect while the sealed root key keeps the HKDFV2 form, as KDF
+	// has none. The write that gives it the HKDFV3 form uses it.
 	MAC string
 
 	// DeploymentID is bound into the HKDF info parameter to ensure that two

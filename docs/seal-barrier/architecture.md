@@ -290,9 +290,9 @@ nothing.
 By default HMAC-SHA-256 over a canonical, length-prefixed encoding, keyed by
 `HKDF-SHA-256(rootKey, info="quicraft/barrier/state-mac/v3/HMAC-SHA-256")`.
 `Parameters.StateMAC` names both algorithms; `BarrierConfig.MAC` and
-`BarrierConfig.KDF` choose the SHA-384 and SHA-512 forms. The info string ends in
-the name of the MAC, so two MACs never share a key, and the key is as long as the
-output of the MAC's hash. A blob without `Parameters` has the two defaults and
+`BarrierConfig.KDF` choose the SHA-384 and SHA-512 forms, for an `HKDFV3` blob
+only. The info string ends in the name of the MAC, so two MACs never share a key,
+and the key is as long as the output of the MAC's hash. A blob without `Parameters` has the two defaults and
 the info string `quicraft/barrier/state-mac/v1`. Every variable-length field carries a
 fixed 8-byte big-endian length prefix, so no field's contents can imitate
 another's boundary.
