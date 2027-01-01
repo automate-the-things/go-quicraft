@@ -18,11 +18,13 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/quic-go/quic-go"
+	"github.com/quic-go/quic-go/quicvarint"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 )
@@ -166,11 +168,79 @@ func TestHeartbeatWrittenOnStreamZeroOnly(t *testing.T) {
 	}
 }
 
+// heldPacketConn is a client's socket that hands over no packet of the server
+// until release is called, so the handshake cannot complete before that.
+type heldPacketConn struct {
+	net.PacketConn
+	released  chan struct{}
+	release   func()
+	earlySent chan struct{} // closed once a 0-RTT packet has been written
+	markEarly func()
+}
+
+func newHeldPacketConn(t *testing.T) *heldPacketConn {
+	t.Helper()
+	udp, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen for the client: %v", err)
+	}
+	c := &heldPacketConn{PacketConn: udp, released: make(chan struct{}), earlySent: make(chan struct{})}
+	c.release = sync.OnceFunc(func() { close(c.released) })
+	c.markEarly = sync.OnceFunc(func() { close(c.earlySent) })
+	return c
+}
+
+func (c *heldPacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
+	n, addr, err := c.PacketConn.ReadFrom(b)
+	<-c.released
+	return n, addr, err
+}
+
+func (c *heldPacketConn) WriteTo(b []byte, addr net.Addr) (int, error) {
+	n, err := c.PacketConn.WriteTo(b, addr)
+	if err == nil && carriesEarlyData(b) {
+		c.markEarly()
+	}
+	return n, err
+}
+
+// carriesEarlyData reports whether one of the packets in a QUIC version 1
+// datagram is a 0-RTT packet (RFC 9000, section 17.2).
+func carriesEarlyData(datagram []byte) bool {
+	const typeInitial, typeZeroRTT = 0, 1
+	for b := datagram; len(b) > 5 && b[0]&0x80 != 0; {
+		packetType := b[0] >> 4 & 3
+		if packetType == typeZeroRTT {
+			return true
+		}
+		b = b[5:]     // first byte and version
+		for range 2 { // the two connection IDs
+			if len(b) == 0 || len(b) <= int(b[0]) {
+				return false
+			}
+			b = b[1+int(b[0]):]
+		}
+		lengths := 1 // the packet's own; an Initial has its token's before it
+		if packetType == typeInitial {
+			lengths = 2
+		}
+		for range lengths {
+			length, n, err := quicvarint.Parse(b)
+			if err != nil || length > uint64(len(b)-n) {
+				return false
+			}
+			b = b[n+int(length):]
+		}
+	}
+	return false
+}
+
 // TestEarlyData_OfferedWithTicketGetsFullHandshake: a client that offers a
-// session ticket and early data to a node gets a full handshake and neither
-// of the two. The ticket comes from a stand-in that shares the node's
-// certificate and ticket keys, so the node could open it; the same client
-// resumes with early data on the stand-in, which shows that it offers both.
+// session ticket and sends a message as early data to a node gets a full
+// handshake, and the node never delivers that message. The ticket comes from a
+// stand-in that shares the node's certificate and ticket keys, so the node
+// could open it; the same client resumes on the stand-in, which reads the same
+// early message before the handshake completes.
 func TestEarlyData_OfferedWithTicketGetsFullHandshake(t *testing.T) {
 	node := newPeerNode(t, testMTLSConfig(t), nil)
 	pair := node.tr.currentTLS()
@@ -187,42 +257,133 @@ func TestEarlyData_OfferedWithTicketGetsFullHandshake(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), peerProofTestDeadline)
 	defer cancel()
-	client, cache := cachingClient(pair.client)
-	dial := func(what, addr string) *quic.Conn {
-		t.Helper()
-		conn, err := quic.DialAddrEarly(ctx, addr, client, qcfg)
-		if err != nil {
-			t.Fatalf("%s: dial: %v", what, err)
+	log := &heartbeatStreamLog{seen: map[uint64]map[quic.StreamID]int{}}
+	go func() {
+		for {
+			conn, err := standIn.Accept(ctx)
+			if err != nil {
+				return
+			}
+			go func() {
+				for {
+					stream, err := conn.AcceptStream(ctx)
+					if err != nil {
+						return
+					}
+					go log.readFrames(stream)
+				}
+			}()
 		}
-		t.Cleanup(func() { _ = conn.CloseWithError(0, "done") })
+	}()
+
+	client, cache := cachingClient(pair.client)
+	client.ServerName = "127.0.0.1"
+	awaitTicket := func(what string) {
+		t.Helper()
+		select {
+		case <-cache.put:
+		case <-ctx.Done():
+			t.Fatalf("control: the stand-in sent no session ticket on the %s", what)
+		}
+	}
+	awaitHandshake := func(what string, conn *quic.Conn) {
+		t.Helper()
 		select {
 		case <-conn.HandshakeComplete():
 		case <-ctx.Done():
 			t.Fatalf("%s: the handshake did not complete", what)
 		}
-		return conn
+	}
+	// writeProbe writes a heartbeat of replica from on a new stream of conn.
+	writeProbe := func(what string, conn *quic.Conn, from uint64) {
+		t.Helper()
+		batch := proto.MessageBatch{
+			BinVer:       proto.WireVersion,
+			DeploymentID: node.tr.cfg.DeploymentID,
+			Requests:     []proto.Message{{Type: proto.Heartbeat, ShardID: 1, From: from, To: 2, Term: 1}},
+		}
+		payload := make([]byte, batch.Size())
+		n, err := batch.MarshalTo(payload)
+		if err != nil {
+			t.Fatalf("%s: marshal the probe: %v", what, err)
+		}
+		stream, err := conn.OpenStream()
+		if err != nil {
+			t.Fatalf("%s: open a stream: %v", what, err)
+		}
+		if err := WriteFrame(stream, payload[:n], FlagNone); err != nil {
+			t.Fatalf("%s: write the probe: %v", what, err)
+		}
+	}
+	const earlyFrom, lateFrom = 7, 8
+	// dialHeld dials addr with the server's packets held back and returns once
+	// a probe has left as early data.
+	dialHeld := func(what string, addr net.Addr) (*quic.Conn, *heldPacketConn) {
+		t.Helper()
+		socket := newHeldPacketConn(t)
+		tr := &quic.Transport{Conn: socket}
+		t.Cleanup(func() {
+			socket.release()
+			_ = tr.Close()
+			_ = socket.Close()
+		})
+		conn, err := tr.DialEarly(ctx, addr, client, qcfg)
+		if err != nil {
+			t.Fatalf("%s: the client offered no early data: %v", what, err)
+		}
+		writeProbe(what, conn, earlyFrom)
+		select {
+		case <-socket.earlySent:
+		case <-ctx.Done():
+			t.Fatalf("%s: the probe did not leave as early data", what)
+		}
+		return conn, socket
 	}
 
-	dial("first dial of the stand-in", standIn.Addr().String())
-	select {
-	case <-cache.put:
-	case <-ctx.Done():
-		t.Fatal("control: the stand-in sent no session ticket")
+	first, err := quic.DialAddrEarly(ctx, standIn.Addr().String(), client, qcfg)
+	if err != nil {
+		t.Fatalf("first dial of the stand-in: %v", err)
 	}
-	control := dial("second dial of the stand-in", standIn.Addr().String()).ConnectionState()
-	if !control.TLS.DidResume || !control.Used0RTT {
+	defer func() { _ = first.CloseWithError(0, "done") }()
+	awaitHandshake("first dial of the stand-in", first)
+	awaitTicket("first dial")
+
+	conn, socket := dialHeld("second dial of the stand-in", standIn.Addr())
+	pollUntil(t, peerProofTestDeadline, 5*time.Millisecond,
+		"control: the stand-in did not read the probe before the handshake completed",
+		func() bool { return len(log.streams(t, proto.Heartbeat)) != 0 })
+	socket.release()
+	awaitHandshake("second dial of the stand-in", conn)
+	if control := conn.ConnectionState(); !control.TLS.DidResume || !control.Used0RTT {
 		t.Fatalf("control: resumed=%t used0RTT=%t, want both: the client does not offer them",
 			control.TLS.DidResume, control.Used0RTT)
 	}
+	awaitTicket("second dial")
 
-	if _, ok := cache.Get("127.0.0.1"); !ok {
-		t.Fatal("the client holds no ticket to offer to the node")
-	}
-	got := dial("dial of the node", node.addr()).ConnectionState()
+	conn, socket = dialHeld("dial of the node", node.tr.Addr())
+	socket.release()
+	awaitHandshake("dial of the node", conn)
+	got := conn.ConnectionState()
 	if got.TLS.DidResume {
 		t.Error("the node resumed the TLS session")
 	}
 	if got.Used0RTT {
 		t.Error("the node accepted early data")
+	}
+
+	// The node delivers the same message sent after the handshake. Stop waits
+	// for its receivers, so nothing is delivered after the check.
+	if conn, err = conn.NextConnection(ctx); err != nil {
+		t.Fatalf("dial of the node: continue after the handshake: %v", err)
+	}
+	writeProbe("dial of the node", conn, lateFrom)
+	pollUntil(t, peerProofTestDeadline, 5*time.Millisecond,
+		"the node did not deliver the probe written after the handshake",
+		func() bool { return node.sendersSeen()[lateFrom] })
+	if err := node.tr.Stop(); err != nil {
+		t.Fatalf("stop the node: %v", err)
+	}
+	if node.sendersSeen()[earlyFrom] {
+		t.Error("the node delivered the probe sent as early data")
 	}
 }
